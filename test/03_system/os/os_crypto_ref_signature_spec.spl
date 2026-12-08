@@ -130,17 +130,34 @@ fn _sign_rsa512(pkcs8: [u8], msg: [u8]) -> [u8]:
 
 fn _sign_ecdsa_p256(pkcs8: [u8], msg: [u8]) -> [u8]:
     """Return the raw ECDSA P-256 fixed-width signature bytes, or [] on error."""
-    ecdsa_p256_sign(pkcs8, msg)
+    _unwrap_bytes(ecdsa_p256_sign(pkcs8, msg))
 
 fn _openssl_signature_present() -> bool:
     """OpenSSL 3+ is required for the signature CLI forms used below."""
     openssl_present() and (openssl_major_version() >= 3)
 
-fn _unwrap_bytes(maybe: [u8]) -> [u8]:
-    if val bytes = maybe:
-        bytes
-    else:
-        []
+fn _unwrap_bytes(maybe: Result<[u8], text>) -> [u8]:
+    match maybe:
+        Ok(bytes): bytes
+        Err(_): []
+
+fn _verify_ok(result: Result<bool, text>) -> bool:
+    """Return true iff verification returned Ok(true)."""
+    match result:
+        Ok(valid): valid
+        Err(_): false
+
+fn _verify_mismatch(result: Result<bool, text>) -> bool:
+    """Return true iff verification returned Ok(false) (valid framing, bad sig/msg/key)."""
+    match result:
+        Ok(valid): not valid
+        Err(_): false
+
+fn _verify_rejected(result: Result<bool, text>) -> bool:
+    """Return true iff verification rejected malformed/empty input (Ok(false) or Err)."""
+    match result:
+        Ok(valid): not valid
+        Err(_): true
 
 fn _flip_first_byte(bytes: [u8], mask: i64) -> [u8]:
     var out: [u8] = []
@@ -332,7 +349,7 @@ describe "os_crypto_ref_signature: RSA-SHA2-256 OpenSSL cross-check":
             val msg = _msg_hello()
             val sig = _sign_rsa256(pkcs8, msg)
             assert_true(sig.len() > 0)
-            val ok = rsa_sha256_verify(spki, msg, sig)
+            val ok = _verify_ok(rsa_sha256_verify(spki, msg, sig))
             assert_true(ok)
 
     it "cross-verify: Simple sign -> openssl verify -> success":
@@ -359,8 +376,7 @@ describe "os_crypto_ref_signature: RSA-SHA2-256 OpenSSL cross-check":
                 assert_true(false)
             else:
                 val bad_sig = _flip_first_byte(sig, 0xFF)
-                val ok = rsa_sha256_verify(spki, msg, bad_sig)
-                assert_false((ok))
+                assert_true(_verify_mismatch(rsa_sha256_verify(spki, msg, bad_sig)))
 
     it "large (4 KiB) message: sign + verify succeed":
         if not _openssl_signature_present():
@@ -371,7 +387,7 @@ describe "os_crypto_ref_signature: RSA-SHA2-256 OpenSSL cross-check":
             val msg = _make_64kb()
             val sig = _sign_rsa256(pkcs8, msg)
             assert_true(sig.len() > 0)
-            val ok = rsa_sha256_verify(spki, msg, sig)
+            val ok = _verify_ok(rsa_sha256_verify(spki, msg, sig))
             assert_true(ok)
 
 
@@ -424,7 +440,7 @@ describe "os_crypto_ref_signature: RSA-SHA2-512 OpenSSL cross-check":
             val msg = _msg_hello()
             val sig = _sign_rsa512(pkcs8, msg)
             assert_true(sig.len() > 0)
-            val ok = rsa_sha512_verify(spki, msg, sig)
+            val ok = _verify_ok(rsa_sha512_verify(spki, msg, sig))
             assert_true(ok)
 
     it "cross-verify: Simple sign -> openssl verify -> success":
@@ -451,8 +467,7 @@ describe "os_crypto_ref_signature: RSA-SHA2-512 OpenSSL cross-check":
                 assert_true(false)
             else:
                 val bad_sig = _flip_first_byte(sig, 0xFF)
-                val ok = rsa_sha512_verify(spki, msg, bad_sig)
-                assert_false((ok))
+                assert_true(_verify_mismatch(rsa_sha512_verify(spki, msg, bad_sig)))
 
     it "large (4 KiB) message: sign + verify succeed":
         if not _openssl_signature_present():
@@ -463,7 +478,7 @@ describe "os_crypto_ref_signature: RSA-SHA2-512 OpenSSL cross-check":
             val msg = _make_64kb()
             val sig = _sign_rsa512(pkcs8, msg)
             assert_true(sig.len() > 0)
-            val ok = rsa_sha512_verify(spki, msg, sig)
+            val ok = _verify_ok(rsa_sha512_verify(spki, msg, sig))
             assert_true(ok)
 
 
@@ -490,7 +505,7 @@ describe "os_crypto_ref_signature: ECDSA-SHA2-NISTP256 cross-check":
             expect(sig1.len()).to_equal(64)
             expect(sig2.len()).to_equal(64)
             # Non-deterministic: sigs should differ (astronomically unlikely to collide)
-            expect(not (_bytes_eq(sig1, sig2)))
+            assert_false(_bytes_eq(sig1, sig2))
 
     it "sign then Simple verify -> true (sig1)":
         if not _openssl_signature_present():
@@ -501,7 +516,7 @@ describe "os_crypto_ref_signature: ECDSA-SHA2-NISTP256 cross-check":
             val msg = _msg_hello()
             val sig = _sign_ecdsa_p256(pkcs8, msg)
             expect(sig.len()).to_equal(64)
-            val ok = ecdsa_p256_verify(spki, msg, sig)
+            val ok = _verify_ok(ecdsa_p256_verify(spki, msg, sig))
             assert_true(ok)
 
     it "second independent signature also verifies via Simple":
@@ -513,8 +528,8 @@ describe "os_crypto_ref_signature: ECDSA-SHA2-NISTP256 cross-check":
             val msg = _msg_hello()
             val sig = _sign_ecdsa_p256(pkcs8, msg)
             val sig2 = _sign_ecdsa_p256(pkcs8, msg)
-            val ok1 = ecdsa_p256_verify(spki, msg, sig)
-            val ok2 = ecdsa_p256_verify(spki, msg, sig2)
+            val ok1 = _verify_ok(ecdsa_p256_verify(spki, msg, sig))
+            val ok2 = _verify_ok(ecdsa_p256_verify(spki, msg, sig2))
             assert_true(ok1)
             assert_true(ok2)
 
@@ -554,8 +569,7 @@ describe "os_crypto_ref_signature: ECDSA-SHA2-NISTP256 cross-check":
             val sig = _sign_ecdsa_p256(pkcs8, msg)
             # Corrupt first byte of message
             val bad_msg = _flip_first_byte(msg, 0x01)
-            val ok = ecdsa_p256_verify(spki, bad_msg, sig)
-            assert_false((ok))
+            assert_true(_verify_mismatch(ecdsa_p256_verify(spki, bad_msg, sig)))
 
     it "empty message: ECDSA sign + Simple verify succeed":
         if not _openssl_signature_present():
@@ -566,7 +580,7 @@ describe "os_crypto_ref_signature: ECDSA-SHA2-NISTP256 cross-check":
             val msg = _msg_empty()
             val sig = _sign_ecdsa_p256(pkcs8, msg)
             expect(sig.len()).to_equal(64)
-            val ok = ecdsa_p256_verify(spki, msg, sig)
+            val ok = _verify_ok(ecdsa_p256_verify(spki, msg, sig))
             assert_true(ok)
 
     it "large (4 KiB) message: ECDSA sign + Simple verify succeed":
@@ -578,7 +592,7 @@ describe "os_crypto_ref_signature: ECDSA-SHA2-NISTP256 cross-check":
             val msg = _make_64kb()
             val sig = _sign_ecdsa_p256(pkcs8, msg)
             expect(sig.len()).to_equal(64)
-            val ok = ecdsa_p256_verify(spki, msg, sig)
+            val ok = _verify_ok(ecdsa_p256_verify(spki, msg, sig))
             assert_true(ok)
 
 
@@ -602,7 +616,7 @@ describe "os_crypto_ref_signature: Ed25519 verify cross-check":
         val pk = hex_to_bytes(ED25519_PK_HEX)
         val msg = hex_to_bytes(ED25519_MSG_HEX)
         val sig = hex_to_bytes(ED25519_SIG_HEX)
-        val ok = ed25519_verify_native(pk, msg, sig)
+        val ok = _verify_ok(ed25519_verify_native(pk, msg, sig))
         assert_true(ok)
 
     it "RFC 8032 TEST 2: openssl pkeyutl -verify returns success":
@@ -626,8 +640,7 @@ describe "os_crypto_ref_signature: Ed25519 verify cross-check":
         while i < 32:
             bad_pk.push((pk[i].to_i64() xor 0xFF).to_u8())
             i = i + 1
-        val ok = ed25519_verify_native(bad_pk, msg, sig)
-        assert_false((ok))
+        assert_true(_verify_mismatch(ed25519_verify_native(bad_pk, msg, sig)))
 
     it "negative: corrupted signature -> ed25519_verify = false":
         val pk = hex_to_bytes(ED25519_PK_HEX)
@@ -639,8 +652,7 @@ describe "os_crypto_ref_signature: Ed25519 verify cross-check":
         while i < sig.len():
             bad_sig.push(sig[i])
             i = i + 1
-        val ok = ed25519_verify_native(pk, msg, bad_sig)
-        assert_false((ok))
+        assert_true(_verify_mismatch(ed25519_verify_native(pk, msg, bad_sig)))
 
     it "negative: modified message -> ed25519_verify = false":
         val pk = hex_to_bytes(ED25519_PK_HEX)
@@ -648,8 +660,7 @@ describe "os_crypto_ref_signature: Ed25519 verify cross-check":
         val sig = hex_to_bytes(ED25519_SIG_HEX)
         var bad_msg: [u8] = []
         bad_msg.push((msg[0].to_i64() xor 0x01).to_u8())
-        val ok = ed25519_verify_native(pk, bad_msg, sig)
-        assert_false((ok))
+        assert_true(_verify_mismatch(ed25519_verify_native(pk, bad_msg, sig)))
 
 
 describe "os_crypto_ref_signature: edge cases and negative coverage":
@@ -706,8 +717,7 @@ describe "os_crypto_ref_signature: edge cases and negative coverage":
         val spki = hex_to_bytes(RSA_SPKI_HEX)
         val msg = _msg_hello()
         var empty_sig: [u8] = []
-        val ok = rsa_sha256_verify(spki, msg, empty_sig)
-        assert_false((ok))
+        assert_true(_verify_rejected(rsa_sha256_verify(spki, msg, empty_sig)))
 
     it "ECDSA verify with truncated 63-byte signature -> false":
         val spki = hex_to_bytes(EC_SPKI_HEX)
@@ -717,12 +727,10 @@ describe "os_crypto_ref_signature: edge cases and negative coverage":
         while i < 63:
             bad_sig.push(0xAA)
             i = i + 1
-        val ok = ecdsa_p256_verify(spki, msg, bad_sig)
-        assert_false((ok))
+        assert_true(_verify_rejected(ecdsa_p256_verify(spki, msg, bad_sig)))
 
     it "ed25519 verify with empty signature -> false":
         val pk = hex_to_bytes(ED25519_PK_HEX)
         val msg = hex_to_bytes(ED25519_MSG_HEX)
         var empty_sig: [u8] = []
-        val ok = ed25519_verify_native(pk, msg, empty_sig)
-        assert_false((ok))
+        assert_true(_verify_rejected(ed25519_verify_native(pk, msg, empty_sig)))

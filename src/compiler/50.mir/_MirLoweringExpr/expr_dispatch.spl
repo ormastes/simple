@@ -4523,7 +4523,11 @@ impl MirLowering:
                         case _: ()
             case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_):
                 # rt_to_string of an array always allocates (never the
-                # argument string itself): the result is a fresh temp.
+                # argument string itself): the result is a fresh temp. Its
+                # element enums render through their registered render
+                # functions (emit_enum_name_registrations_of_type_v1).
+                var slot_done: Dict<i64, bool> = {}
+                self.emit_enum_name_registrations_of_type_v1(slot_type, slot_done)
                 rendered = self.emit_interp_raw_render(value, "rt_to_string", MirType.i64())
             case HirTypeKind.Named(_, _):
                 # The slot's own type arguments (`Hold<i64>`, or `Hold<T>`
@@ -4542,14 +4546,19 @@ impl MirLowering:
         recurses. A char box is a tagged int (renders its code), an f32 box
         is widened to f64 (renders the long form), a u64 above 2^63 boxes
         as a signed wide int, an int wider than 64 bits has no lossless box
-        (a tagged int or a 64-bit wide box holds at most 64 bits), records /
-        enums have no runtime name: those stay `<?>`."""
+        (a tagged int or a 64-bit wide box holds at most 64 bits), records
+        have no runtime name: those stay `<?>`. A user enum element with a
+        variant table renders through its registered render function
+        (rt_enum_register_renderer, emitted before the rt_to_string)."""
         match array_type.kind:
             case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
                 match element.kind:
                     case HirTypeKind.Int(bits, signed): return bits <= 64 and (signed or bits < 64)
                     case HirTypeKind.Float(64) | HirTypeKind.Bool | HirTypeKind.Str: return true
                     case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_): return self.enum_payload_array_self_describing_v1(element)
+                    case HirTypeKind.Named(_, _):
+                        val element_owner = self.interp_enum_owner_id(element)
+                        return element_owner >= 0 and self.enum_render_table_key_v1(element_owner) != ""
                     case _: ()
             case _: ()
         false
@@ -4793,9 +4802,12 @@ impl MirLowering:
         every PAYLOADLESS variant of each user enum its static element types
         name (rt_enum_register_name, arity 0), so rt_core_format_enum prints
         `[Color::Red, Color::Green]` instead of the opaque fallback (TODO
-        1007 c). Payload variants are never registered: the runtime would
-        render their payload with rt_to_string over a raw scalar word, and a
-        bare name would drop the payload; they keep the opaque fallback.
+        1007 c). Payload variants are never registered by name: the runtime
+        would render their payload with rt_to_string over a raw scalar word,
+        and a bare name would drop the payload. Instead each enum's shared
+        render function (enum_render_function_v1) is registered by address
+        (rt_enum_register_renderer), and rt_core_format_enum calls it, so
+        `[Shape::Circle(2.0), Shape::Dot]` renders every variant (TODO 1007).
         Registered here, at the cold render site, never next to rt_enum_new:
         construction stays a single runtime call (the FV2 region contract
         admits only rt_enum_new / _discriminant / _payload there)."""
@@ -4809,7 +4821,12 @@ impl MirLowering:
     me emit_enum_name_registrations_of_type_v1(ty: HirType, done: Dict<i64, bool>):
         """emit_enum_name_registrations_v1 over one static type: array /
         slice elements, dict keys and values, tuple members and Optional
-        payloads recurse; each user enum is registered once per site."""
+        payloads recurse; each user enum is registered once per site. The
+        renderer registered is the instantiation-free one (instance None):
+        the runtime table is keyed by enum id alone, which every
+        instantiation of a generic enum shares, so an instantiation's own
+        function could decode another instantiation's raw `T` slot; the
+        instantiation-free function renders such a slot as `<?>`."""
         match ty.kind:
             case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element) | HirTypeKind.Optional(element):
                 self.emit_enum_name_registrations_of_type_v1(element, done)
@@ -4836,6 +4853,24 @@ impl MirLowering:
                 val enum_id = self.enum_runtime_id(key)
                 val i32_type = MirType(kind: MirTypeKind.I32)
                 val bytes_type = MirType(kind: MirTypeKind.Ptr(MirType(kind: MirTypeKind.U8), false))
+                # Resolve (and on first demand lower) the render function
+                # BEFORE taking the builder: enum_render_function_v1 swaps
+                # self.builder while it lowers the body.
+                val render_name = self.enum_render_function_v1(owner, None)
+                if render_name != "":
+                    val render_sig = MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)
+                    val render_type = MirType(kind: MirTypeKind.FuncPtr(render_sig))
+                    val register_renderer_fn = MirOperand(kind: MirOperandKind.Const(
+                        MirConstValue.Str("rt_enum_register_renderer"),
+                        MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [i32_type, render_type], return_type: MirType.unit(), is_variadic: false)))
+                    ), call_origin: MirCallOrigin.Runtime)
+                    var b_render = self.builder
+                    val render_id_local = b_render.new_temp(i32_type)
+                    b_render.emit_const(render_id_local, MirConstValue.Int(enum_id), i32_type)
+                    val render_addr = b_render.new_temp(render_type)
+                    b_render.emit_const(render_addr, MirConstValue.Str(render_name), render_type)
+                    b_render.emit_call(register_renderer_fn, [mir_operand_copy(render_id_local), mir_operand_copy(render_addr)], MirType.unit())
+                    self.builder = b_render
                 val register_fn = MirOperand(kind: MirOperandKind.Const(
                     MirConstValue.Str("rt_enum_register_name"),
                     MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [i32_type, i32_type, bytes_type, MirType.i64(), MirType.i64()], return_type: MirType.unit(), is_variadic: false)))
@@ -8007,14 +8042,50 @@ impl MirLowering:
         val target_os = self.get_target_os()
         target_os == "linux" or target_os == "macos" or target_os == "windows" or target_os == "freebsd"
 
+    me divisor_is_nonzero_int_const_v1(divisor: LocalId) -> bool:
+        """The divisor's latest definition in the block being built is a
+        non-zero i64 constant (`val N = 8` folds to one), so it cannot be
+        zero when the Div/Rem runs. Only side-effect-free definitions of
+        other locals are stepped over; anything else keeps the guard."""
+        val pending = self.builder.instructions
+        var idx = pending.len() - 1
+        while idx >= 0:
+            match pending[idx].kind:
+                case MirInstKind.Const(dest, value, type_):
+                    if dest.id == divisor.id:
+                        match type_.kind:
+                            case MirTypeKind.I64:
+                                match value:
+                                    case MirConstValue.Int(known): return known != 0
+                                    case _: return false
+                            case _: return false
+                case MirInstKind.Copy(dest, _):
+                    if dest.id == divisor.id: return false
+                case MirInstKind.Move(dest, _):
+                    if dest.id == divisor.id: return false
+                case MirInstKind.BinOp(dest, _, _, _):
+                    if dest.id == divisor.id: return false
+                case MirInstKind.UnaryOp(dest, _, _):
+                    if dest.id == divisor.id: return false
+                case MirInstKind.Cast(dest, _, _):
+                    if dest.id == divisor.id: return false
+                case MirInstKind.LoadGlobal(dest, _):
+                    if dest.id == divisor.id: return false
+                case _: return false
+            idx = idx - 1
+        false
+
     me emit_int_div_zero_trap_v1(divisor: LocalId, is_modulo: bool):
         """Native twin of the interpreter's integer division-by-zero error and
         of the seed JIT guard (codegen/instr/core.rs): a zero integer divisor
         calls rt_trap_div_zero (reports, exit 1) instead of running on with the
         hardware answer (aarch64 sdiv/udiv yield 0) or a SIGFPE. The caller
         emits the Div/Rem in the ok block. Callers skip float operands and
-        non-zero literal divisors."""
+        non-zero literal divisors; a divisor lowered to a non-zero constant
+        (module `val`) is skipped here (todo 1108)."""
         if not self.int_div_zero_trap_target_v1():
+            return
+        if self.divisor_is_nonzero_int_const_v1(divisor):
             return
         var b = self.builder
         var divisor_word = divisor

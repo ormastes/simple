@@ -1,0 +1,69 @@
+# @cover src/lib/gc_async_mut/gpu/engine2d/backend_vulkan.spl
+# @cover src/lib/nogc_sync_mut/gpu/engine2d/sffi_vulkan.spl
+# @cover src/lib/nogc_async_mut/gpu/engine2d/sffi_vulkan.spl
+# @tag: unit, gpu, engine2d, vulkan, readback
+
+use std.spec.{describe, it, expect}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.backend_vulkan.{VulkanBackend}
+use std.nogc_sync_mut.gpu.engine2d.sffi_vulkan.{
+    vulkan_sffi_provider_loaded,
+    vulkan_sffi_readback_calls, vulkan_sffi_reset_readback_counters,
+    vulkan_sffi_readback_u32_alloc, vulkan_sffi_readback_u32_alloc_checksum,
+    vulkan_sffi_readback_u32_alloc_take_checksum
+}
+use std.nogc_async_mut.gpu.engine2d.sffi_vulkan.{
+    vulkan_sffi_selected_device_index, vulkan_sffi_selected_device_name
+}
+
+describe "Vulkan single-pass readback checksum and provider device routing":
+
+    it "routes selected device facades cleanly in both interpreter and JIT provider modes":
+        val idx = vulkan_sffi_selected_device_index()
+        val name = vulkan_sffi_selected_device_name()
+        if vulkan_sffi_provider_loaded():
+            val probe = Engine2D.probe_backend_viable("vulkan")
+            if probe.available:
+                var backend = VulkanBackend.create()
+                expect(backend.init(16, 16)).to_equal(true)
+                expect(vulkan_sffi_selected_device_index()).to_be_greater_than(-1)
+                expect(vulkan_sffi_selected_device_name().len()).to_be_greater_than(0)
+                backend.shutdown()
+        else:
+            # Interpreter fallback contract: returns sentinel without erroring.
+            expect(idx).to_equal(-1)
+            expect(name).to_equal("")
+
+    it "reuses alloc readback checksum once without a second full-buffer readback pass":
+        val probe = Engine2D.probe_backend_viable("vulkan")
+        if not probe.available:
+            print "[skip] vulkan probe not available on this host"
+        else:
+            var backend = VulkanBackend.create()
+            expect(backend.init(64, 64)).to_equal(true)
+            backend.clear(0xFF224466u32)
+            backend.draw_rect_filled(8, 8, 24, 24, 0xFF88AACCu32)
+
+            vulkan_sffi_reset_readback_counters()
+            val rb = backend.read_pixels_with_source()
+            val calls = vulkan_sffi_readback_calls()
+            expect(rb.source).to_equal("device_readback")
+            expect(rb.pixel_count).to_equal(64 * 64)
+            expect(rb.checksum).to_be_greater_than(-1)
+
+            val expected_chk = vulkan_sffi_readback_u32_alloc_checksum(backend.d_framebuffer, 64 * 64, 0)
+            expect(rb.checksum).to_equal(expected_chk)
+
+            if vulkan_sffi_provider_loaded():
+                expect(calls).to_equal(1)
+
+            # Verify direct alloc + take_checksum single-consume & invalidation semantics.
+            vulkan_sffi_reset_readback_counters()
+            val px = vulkan_sffi_readback_u32_alloc(backend.d_framebuffer, 64 * 64, 0)
+            if px.len() == 64 * 64:
+                val c1 = vulkan_sffi_readback_u32_alloc_take_checksum(backend.d_framebuffer, 64 * 64, 0)
+                expect(c1).to_equal(expected_chk)
+                # Mismatched parameters must not hit cache and must fall back cleanly.
+                val c2 = vulkan_sffi_readback_u32_alloc_take_checksum(backend.d_framebuffer, 32 * 32, 0)
+                expect(c2).to_be_greater_than(-1)
+            backend.shutdown()

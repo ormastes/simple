@@ -1,6 +1,6 @@
 # V3 virtio-gpu QEMU capset smoke needs a guest probe image (2026-08-08)
 
-Status: fix-implemented-verification-pending
+Status: wait-verify
 ## Open 2026-09-16 — needs owner triage
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
@@ -117,7 +117,7 @@ resolved.
 
 ## Fix & Host Verification Status (2026-11-29)
 
-Status: fix-implemented-verification-pending
+Status: wait-verify
 
 - **Code & packaging fixes (2026-11-29):**
   - `examples/09_embedded/simple_os/arch/x86_64/virtio_gpu_capset_probe_entry.spl`: OVMF multiboot entry calling `gpu_capset_probe_main(8u32)`.
@@ -125,3 +125,11 @@ Status: fix-implemented-verification-pending
   - `scripts/check/check-virtio-gpu-capset-qemu.shs`: added `--self-test` mode validating probe entry, packaging `--plan`, and capset log accept/reject boundaries.
 - **Host verification:** `sh scripts/check/check-virtio-gpu-capset-qemu.shs --self-test` PASS.
 - **Pending:** build disk image with full cross-compiler + boot under OVMF `qemu-system-x86_64 -device virtio-gpu-pci`.
+
+## 2026-12-08 ARM64 Linux verification (A3-V3)
+
+- **Status:** `wait-verify`
+- `sh scripts/check/check-virtio-gpu-capset-qemu.shs --self-test`: PASS.
+- `test/01_unit/os/wm_bf10/bf10_virtio_capset_and_gpu_probe_spec.spl`: 3/3 PASS (`--mode=interpreter`).
+- `test/01_unit/os/drivers/virtio/virtio_gpu_capset_spec.spl`: 46/46 PASS (`--mode=interpreter`).
+- Pending: live OVMF QEMU boot of the guest probe disk image.

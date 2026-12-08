@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** fix-implemented-verification-pending (Core-C crash handler implemented 2026-11-26; awaits admitted Stage-4 macOS run of `crash_bundle_spec.spl`)
+**Status:** wait-verify (Core-C crash handler implemented 2026-11-26; confirmed in tree 2026-12-08; awaits admitted Stage-4 macOS run of `crash_bundle_spec.spl`)
 **Found:** 2026-09-06, macOS aarch64 (Darwin 25.5.0)
 **Binary under test:** `src/compiler_rust/target/debug/simple` (the only binary
 this lane is permitted to use; a bootstrap is forbidden this session)

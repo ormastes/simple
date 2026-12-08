@@ -1,6 +1,6 @@
 # llm_caret env-gated system specs have no honest BLOCKED outcome (2026-11-12)
 
-Status: open. Severity: P2 (suite signal, not a product defect).
+Status: FIXED. Severity: P2 (suite signal, not a product defect).
 
 ## Repro (Windows host, phase-1 seed, release/1.0.0)
 
@@ -49,3 +49,19 @@ bin/simple.exe test test/03_system/app/llm_caret/infra_servers_system_spec.spl -
 - Native evidence: run the smux specs on Linux with a provisioned fixture.
 
 No skip was added and no spec was weakened.
+
+## 2026-12-08 ARM64 verification & close
+
+- **Status:** `FIXED` (`89624058669` implemented `outcome=BLOCKED`, `blocked=N`, exit code 6, `parse_blocked_examples`, and `TestRunOutcome.BlockedScenario`).
+- `close_evidence`:
+  - reproducer: `test/01_unit/app/test_daemon/blocked_outcome_spec.spl` (**12/12 PASS**, `--mode=interpreter`)
+  - prevention: `test/01_unit/app/test_daemon/blocked_outcome_prevention_spec.spl` (**3/3 PASS**, `--mode=interpreter`)
+- Live ARM64 Linux (`--mode=interpreter`) outcomes on all 7 affected specs:
+  - `test/03_system/app/llm_caret/feature/smux_capability_socket_spec.spl`: `outcome=BLOCKED` (0 passed, 0 failed, 1 blocked, exit 6)
+  - `test/03_system/app/llm_caret/feature/smux_configured_binding_socket_spec.spl`: `outcome=BLOCKED` (0 passed, 0 failed, 1 blocked, exit 6)
+  - `test/03_system/app/llm_caret/feature/smux_owned_terminal_transport_spec.spl`: `outcome=BLOCKED` (0 passed, 0 failed, 1 blocked, exit 6)
+  - `test/03_system/app/llm_caret/feature/smux_runtime_control_socket_spec.spl`: `outcome=BLOCKED` (0 passed, 0 failed, 1 blocked, exit 6)
+  - `test/03_system/app/llm_caret/feature/smux_signed_binding_socket_spec.spl`: `outcome=BLOCKED` (0 passed, 0 failed, 1 blocked, exit 6)
+  - `test/03_system/app/llm_caret/feature/smux_runtime_terminal_transport_spec.spl`: `outcome=OK` (1 passed, 0 failed, `/bin/sh` & `/bin/sleep` present on Linux)
+  - `test/03_system/app/llm_caret/infra_servers_system_spec.spl`: `outcome=BLOCKED` (1 passed, 0 failed, 3 blocked, exit 6)
+- Note: provisioning `SMUX_*_TEST_CONFIG` with delegated cgroup v2 for live SMUX socket execution remains future test-infra work; missing env configs now surface honestly as `BLOCKED` instead of `ERROR` or false-green `OK`.

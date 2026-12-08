@@ -241,12 +241,18 @@ impl LlvmBackend {
         if module.get_function(&boxed_name).is_some() {
             return Ok(());
         }
-        let resolved = self
-            .use_map
-            .get(name)
-            .or_else(|| self.import_map.get(name))
-            .map(|s| s.as_str())
-            .unwrap_or(name);
+        // A raw variant-test value binds the runtime symbol, never another
+        // unit's body through `use_map`/`import_map`; mangle_mir already
+        // renamed a value of this unit's own body (todo 927/1111).
+        let resolved = if crate::mir::VARIANT_TESTS.contains(&name) {
+            name
+        } else {
+            self.use_map
+                .get(name)
+                .or_else(|| self.import_map.get(name))
+                .map(|s| s.as_str())
+                .unwrap_or(name)
+        };
         let sanitized = resolved.replace('.', "_dot_");
         if self.data_exports.contains(resolved) || self.data_exports.contains(&sanitized) {
             return Ok(());
@@ -259,7 +265,17 @@ impl LlvmBackend {
             .unwrap_or_else(|| {
                 let param_tys: Vec<inkwell::types::BasicMetadataTypeEnum> =
                     user_params.iter().map(|_| rv.into()).collect();
-                let fn_ty = rv.fn_type(&param_tys, false);
+                // Thunks run before bodies: declare a runtime variant test
+                // with its `bool` (i8) return, as direct-call lowering does,
+                // so a later call reusing this declaration reads only `al`.
+                let returns_i8 = crate::mir::VARIANT_TESTS.contains(&name)
+                    && crate::codegen::runtime_sffi::spec_for_target(&self.target, name)
+                        .is_some_and(|spec| spec.returns == [cranelift_codegen::ir::types::I8]);
+                let fn_ty = if returns_i8 {
+                    self.context_ref().i8_type().fn_type(&param_tys, false)
+                } else {
+                    rv.fn_type(&param_tys, false)
+                };
                 let f = module.add_function(&sanitized, fn_ty, Some(Linkage::External));
                 let _ = mir;
                 f
@@ -530,5 +546,110 @@ mod tests {
         assert!(ir.contains("@rt_closure_func_ptr("), "expected rt_closure_func_ptr in IndirectCall:\n{ir}");
         assert!(ir.contains("@rt_value_unbox_int("), "expected rt_value_unbox_int in $boxed:\n{ir}");
         assert!(ir.contains("@rt_value_bool("), "expected rt_value_bool in $boxed:\n{ir}");
+    }
+
+    /// todo 1111: an importer's function VALUE of a variant test that
+    /// mangle_mir left raw (no own body) must bind the runtime symbol in its
+    /// `$boxed` thunk, never another unit's `a__rt_*` body via `use_map`; an
+    /// own body (`b__rt_*`, mangled by mangle_mir) stays bound. A non-variant
+    /// import (`helper`) still resolves through `use_map`.
+    #[test]
+    fn variant_test_fn_value_thunk_never_binds_another_units_body() {
+        use crate::hir::HirType;
+        use crate::mir::{MirInst, Terminator, VReg, Visibility};
+        let mut failures: Vec<String> = Vec::new();
+        for (rt, arity, via_import_map) in [
+            ("rt_enum_check_variant", 3, false),
+            ("rt_is_some", 1, false),
+            ("rt_is_none", 1, false),
+            ("rt_enum_check_variant", 3, true),
+            ("rt_is_some", 1, true),
+            ("rt_is_none", 1, true),
+        ] {
+            let rt_case = format!("{rt} via_import_map={via_import_map}");
+            let own = format!("b__{rt}");
+            let mut mir = MirModule::new();
+            mir.name = Some("b".to_string());
+            let fn_ty = mir.type_registry.register(HirType::Function {
+                params: vec![TypeId::I64; arity],
+                ret: TypeId::BOOL,
+            });
+            let helper_ty = mir.type_registry.register(HirType::Function {
+                params: vec![TypeId::I64],
+                ret: TypeId::I64,
+            });
+            let mut body = MirFunction::new(own.clone(), TypeId::BOOL, Visibility::Public);
+            for i in 0..arity {
+                body.params.push(crate::mir::MirLocal {
+                    name: format!("p{i}"),
+                    ty: TypeId::I64,
+                    kind: crate::mir::LocalKind::Parameter,
+                    is_ghost: false,
+                });
+            }
+            let rv = VReg(arity as u32);
+            body.blocks[0].instructions.push(MirInst::ConstBool { dest: rv, value: true });
+            body.blocks[0].terminator = Terminator::Return(Some(rv));
+
+            let mut main = MirFunction::new("main".to_string(), TypeId::I64, Visibility::Public);
+            let b = &mut main.blocks[0].instructions;
+            b.push(MirInst::GlobalLoad { dest: VReg(0), global_name: rt.to_string(), ty: fn_ty });
+            b.push(MirInst::GlobalLoad { dest: VReg(1), global_name: own.clone(), ty: fn_ty });
+            b.push(MirInst::GlobalLoad { dest: VReg(2), global_name: "helper".to_string(), ty: helper_ty });
+            // A direct call of the same raw name in this unit shares the declaration.
+            b.push(MirInst::Call {
+                dest: Some(VReg(3)),
+                target: crate::mir::CallTarget::from_name(rt),
+                args: vec![VReg(2); arity],
+            });
+            main.blocks[0].terminator = Terminator::Return(Some(VReg(0)));
+            mir.functions = vec![main, body];
+
+            let mut backend = LlvmBackend::new(Target::new(TargetArch::X86_64, TargetOS::Linux)).unwrap();
+            backend.set_module_prefix("b".to_string());
+            let map = std::collections::HashMap::from([
+                (rt.to_string(), format!("a__{rt}")),
+                ("helper".to_string(), "a__helper".to_string()),
+            ]);
+            if via_import_map {
+                backend.set_import_map(std::sync::Arc::new(map));
+            } else {
+                backend.set_use_map(map);
+            }
+            backend.compile(&mir).unwrap();
+            if let Err(e) = backend.verify() {
+                failures.push(format!("{rt_case}: verify failed: {e:?}"));
+                continue;
+            }
+            let ir = backend.get_ir().unwrap();
+            let thunk = |name: &str| {
+                let header = format!("@\"{name}$boxed\"(");
+                ir.split("\ndefine")
+                    .find(|d| d.lines().next().is_some_and(|l| l.contains(&header)))
+                    .map(|d| d.split("\n}").next().unwrap_or(d).to_string())
+                    .unwrap_or_default()
+            };
+            if ir.contains(&format!("@a__{rt}")) {
+                failures.push(format!("{rt_case}: importer bound another unit's body a__{rt}:\n{ir}"));
+            }
+            let raw = thunk(rt);
+            if !raw.contains(&format!("@{rt}(")) {
+                failures.push(format!("{rt_case}: raw thunk must call the runtime symbol:\n{raw}\n--- full IR:\n{ir}"));
+            }
+            let own_thunk = thunk(&own);
+            if own_thunk.is_empty() || own_thunk.contains(&format!("@{rt}(")) {
+                failures.push(format!("{rt_case}: own thunk must bind {own}:\n{own_thunk}\n--- full IR:\n{ir}"));
+            }
+            // The thunk is emitted before bodies; it must declare the runtime
+            // test with its `bool` (i8) return, as a direct call does, or the
+            // call in `main` reuses an i64 declaration and reads garbage bits.
+            if !ir.contains(&format!("declare i8 @{rt}(")) {
+                failures.push(format!("{rt_case}: runtime test must be declared with its i8 return:\n{ir}"));
+            }
+            if !thunk("helper").contains("@a__helper(") {
+                failures.push(format!("{rt_case}: non-variant import must still resolve via use_map:\n{ir}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
     }
 }

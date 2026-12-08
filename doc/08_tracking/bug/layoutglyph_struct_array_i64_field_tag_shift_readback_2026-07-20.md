@@ -1,7 +1,7 @@
 # LayoutGlyph struct-in-array i64 fields read back tag-shifted on the freestanding native lane — zero glyph quads, no text on SimpleOS desktop
 
 - **ID:** layoutglyph_struct_array_i64_field_tag_shift_readback_2026-07-20
-- **Status:** ROOT-FIXED on the hosted native-build path (x86_64-unknown-linux-gnu, self-hosted `src/compiler/50.mir` MIR lowering + `src/compiler_rust` seed driver); the per-site scalar-mirror workaround in `_prepare_text_active` is now redundant but was left in place (out of scope for this change — see Root-fix note below); freestanding/OVMF x86_64-unknown-none NOT independently re-verified in this change (same target-independent MIR lowering code path, so expected to carry over, but the SimpleOS desktop boot/OVMF gate was not re-run — flag for a follow-up board-runnable check per `.claude/rules/board-runnable.md`)
+- **Status:** wait-verify (2026-12-08 ARM64 audit; ROOT-FIXED on hosted x86_64 native-build path; freestanding/OVMF x86_64-unknown-none & native-build gate re-verification pending)
 - **Severity:** P1 — silently killed ALL glyph text on the SimpleOS x86_64 desktop (taskbar clock, window titles, taskbar labels); no crash, no diagnostic
 - **Lane:** native-build (Rust seed frontend, cranelift, `--entry-closure`, x86_64-unknown-none), OVMF/GRUB multiboot boot
 - **Class:** the documented "BoxInt <<3 / tag-shifted views of one boxed integer" codegen family (see GLYPH-FIX-3 retraction note in `src/lib/nogc_sync_mut/text_layout/font_renderer.spl` and `baremetal_option_field_unwrap_faults_class_2026-07-18.md` for siblings)
@@ -233,4 +233,9 @@ workaround is still in place pending that board re-verification; the
 glyph-cache notdef residual is a separate struct-in-container defect. The
 tracked bug — LayoutGlyph struct-in-array i64 tag-shift readback — is fixed
 on the hosted native-build lane and the fix is target-independent MIR
-lowering. Status: RESOLVED.
+lowering. Status: wait-verify (pending native-build & OVMF gate verification).
+
+## Verification 2026-12-08 (ARM64 Linux, goal-a2-v4)
+
+- `test/01_unit/compiler/codegen/struct_array_i64_field_precision_spec.spl`: `6/6` PASS (`RC=0`) via `bin/local/simple --mode=interpreter`.
+- Remains `wait-verify` pending native-build execution of `test/03_system/native/struct_array_push_i64_field_tagshift.spl` and freestanding OVMF SimpleOS re-verification.

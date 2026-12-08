@@ -1,7 +1,7 @@
 # DrawIR tiled 8K software evidence exceeds watchdog — 2026-08-11
 
-Status: fix-implemented-verification-pending
-Updated: 2026-11-27
+Status: wait-verify (2026-12-08: tiled specs 6/6 + 1/1 + 4/4 + 10/10 PASS on ARM64 Linux; deployed native 8K benchmark p95 <= 12.5 ms pending)
+Updated: 2026-12-08
 
 The production tiled DrawIR opaque-barrier benchmark cannot complete an 8K
 optimized-plus-unculled oracle comparison inside the 180-second watchdog.

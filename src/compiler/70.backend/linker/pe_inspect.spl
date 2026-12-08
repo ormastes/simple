@@ -95,7 +95,7 @@ struct PeInspector:
 # Parsing Functions
 # ============================================================================
 
-fn _read_section_name(data: [u8], offset: i64) -> Result<text, text>:
+fn _read_section_name(data: [u8], offset: i64, header: PeHeader) -> Result<text, text>:
     if offset < 0 or offset >= data.len():
         return Ok("")
     val limit = if offset + 8 < data.len(): offset + 8 else: data.len()
@@ -104,7 +104,29 @@ fn _read_section_name(data: [u8], offset: i64) -> Result<text, text>:
         end = end + 1
     if end <= offset:
         return Ok("")
-    linker_name_text(data[offset:end], "PE section name at file offset {offset}")
+    val short_name = linker_name_text(data[offset:end], "PE section name at file offset {offset}")?
+    if short_name.starts_with("/") and header.symbol_table_offset > 0:
+        val digits = short_name.substring(1, short_name.len())
+        if digits != "":
+            var str_off: i64 = 0
+            var valid_digits = true
+            var di: i64 = 0
+            while di < digits.byte_len():
+                val ch = digits.byte_at(di) as i64
+                if ch < 48 or ch > 57:
+                    valid_digits = false
+                    break
+                str_off = str_off * 10 + (ch - 48)
+                di = di + 1
+            if valid_digits:
+                val strtab_start = header.symbol_table_offset + header.symbol_count * 18
+                val target = strtab_start + str_off
+                if target >= strtab_start and target < data.len():
+                    var s_end = target
+                    while s_end < data.len() and data[s_end] != 0:
+                        s_end = s_end + 1
+                    return linker_name_text(data[target:s_end], "PE string-table section name at {target}")
+    Ok(short_name)
 
 fn pe_parse_header(data: [u8]) -> Result<PeHeader, text>:
     val summary = parse_pe_header_summary(data)
@@ -155,6 +177,18 @@ fn pe_parse_header(data: [u8]) -> Result<PeHeader, text>:
         opt_reader.skip(8)
         opt_reader.skip(4)
         data_directory_count = opt_reader.read_u32(order) ?? 0
+    elif optional_magic == IMAGE_OPTIONAL_MAGIC_PE32:
+        opt_reader.skip(14)
+        entry_point_rva = opt_reader.read_u32(order) ?? 0
+        opt_reader.skip(8)
+        image_base = opt_reader.read_u32(order) ?? 0
+        section_alignment = opt_reader.read_u32(order) ?? 0
+        file_alignment = opt_reader.read_u32(order) ?? 0
+        opt_reader.skip(16)
+        size_of_image = opt_reader.read_u32(order) ?? 0
+        size_of_headers = opt_reader.read_u32(order) ?? 0
+        opt_reader.skip(24)
+        data_directory_count = opt_reader.read_u32(order) ?? 0
 
     Ok(PeHeader(
         machine: machine,
@@ -186,7 +220,7 @@ fn pe_parse_sections(data: [u8], header: PeHeader) -> Result<[PeSectionHeader], 
         if sec_off + PE_SECTION_HEADER_SIZE > data.len():
             break
 
-        val name: text = match _read_section_name(data, sec_off):
+        val name: text = match _read_section_name(data, sec_off, header):
             case Ok(v): v
             case Err(e): return Err("PE section {i}: {e}")
         var reader = BinaryReader.new(data)

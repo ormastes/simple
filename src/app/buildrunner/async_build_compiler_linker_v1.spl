@@ -1,0 +1,823 @@
+# Carbon Fully Async BuildRunner + Compiler + Linker Pipeline Orchestrator (v1)
+#
+# Invariants:
+# - One source file to `.o` (`read -> parse -> HIR -> MIR -> codegen -> emit_obj`)
+#   executes in a single OS process / single fiber by default in every situation
+#   (`unit_subprocess_spawns == 0`). External worker splitting is opt-in only.
+# - `fibers_per_process` is configurable as `default` (`2`), explicit `N >= 1`,
+#   or `auto`, and recorded in the SDN receipt (`fiber_mode`, `resolved_fibers_per_process`).
+# - Reuses `std.common.task_runner.fiber_scheduler` (`ByteTokenPipelineV1`,
+#   `CarbonProcessPoolV1`) and `std.common.task_runner.compiler_service` directly.
+# - Bounded byte-token & max-inflight backpressure, streaming `codegen -> link_ready -> linked`,
+#   deterministic parent-authoritative commit sorted by `unit_id`, explicit cancellation
+#   cleanup, SDN receipt by default, zero module-global lazy arrays, and zero direct
+#   `rt_env_get` / `rt_process_run` calls.
+
+use std.common.crypto.sha256.{sha256_text}
+use std.common.task_runner.compiler_service.{
+    RUNNER_MODE_ON_WARM,
+    CompilerServiceUnitV1, CompilerServiceRequestV1,
+    compiler_concurrency_policy_default_v1, compiler_service_request_validate_v1,
+    compiler_service_request_digest_v1
+}
+use std.common.task_runner.fiber_scheduler.{
+    PIPELINE_STAGE_READ, PIPELINE_STAGE_PARSE_IFACE, PIPELINE_STAGE_SEMANTIC_SCC,
+    PIPELINE_STAGE_LOWER_CODEGEN, PIPELINE_STAGE_ASYNC_WRITE, PIPELINE_STAGE_DONE,
+    PIPELINE_STAGE_CANCELLED,
+    PipelineUnitV1, ByteTokenPipelineConfigV1, ByteTokenPipelineV1,
+    pipeline_config_default_v1, pipeline_new_v1, pipeline_poll_ready_v1,
+    pipeline_complete_stage_v1, pipeline_cancel_cleanup_v1, pipeline_all_done_v1,
+    CarbonProcessPoolConfigV1, CarbonProcessPoolV1,
+    carbon_pool_config_default, carbon_pool_new, carbon_pool_receipt_sdn
+}
+
+pub val ASYNC_FIBER_MODE_DEFAULT: text = "default"
+pub val ASYNC_FIBER_MODE_EXPLICIT: text = "explicit"
+pub val ASYNC_FIBER_MODE_AUTO: text = "auto"
+pub val ASYNC_DEFAULT_FIBERS_PER_PROCESS: i64 = 2
+
+pub val ASYNC_UNIT_STATE_QUEUED: text = "queued"
+pub val ASYNC_UNIT_STATE_READING: text = "reading"
+pub val ASYNC_UNIT_STATE_PARSING: text = "parsing"
+pub val ASYNC_UNIT_STATE_HIR_MIR: text = "hir_mir"
+pub val ASYNC_UNIT_STATE_CODEGEN: text = "codegen"
+pub val ASYNC_UNIT_STATE_LINK_READY: text = "link_ready"
+pub val ASYNC_UNIT_STATE_LINKED: text = "linked"
+pub val ASYNC_UNIT_STATE_CANCELLED: text = "cancelled"
+pub val ASYNC_UNIT_STATE_FAILED: text = "failed"
+
+pub val ASYNC_LINKER_INTERNAL_ELF: text = "internal:elf"
+pub val ASYNC_LINKER_INTERNAL_COFF: text = "internal:coff"
+
+@allow(primitive_api) # reason: pipeline bounds and explicit fiber count configuration scalars
+pub struct AsyncBuildConfigV1:
+    fiber_mode: text
+    requested_fibers_per_process: i64
+    host_workers: i64
+    io_concurrency: i64
+    mem_budget: i64
+    max_byte_tokens: i64
+    max_inflight: i64
+    target_os: text
+    allow_external_worker_split: bool
+
+@allow(primitive_api) # reason: resolved fiber concurrency mode and count scalar
+pub struct AsyncFiberResolutionV1:
+    ok: bool
+    fiber_mode: text
+    resolved_fibers_per_process: i64
+    error: text
+
+@allow(primitive_api) # reason: unit descriptor carrying byte estimate, IO token budget, and barrier flags
+pub struct AsyncBuildUnitSpecV1:
+    unit_id: text
+    source_path: text
+    source_digest: text
+    scc_id: text
+    est_bytes: i64
+    io_tokens: i64
+    has_macro_barrier: bool
+    has_aop_barrier: bool
+    dependencies: [text]
+
+@allow(primitive_api) # reason: per-unit async runtime tracking state, spawns, held tokens/bytes, and completion order
+pub struct AsyncUnitRuntimeV1:
+    unit_id: text
+    state: text
+    unit_subprocess_spawns: i64
+    held_tokens: i64
+    held_mem: i64
+    object_handle: text
+    object_digest: text
+    object_bytes: i64
+    completion_seq: i64
+    error: text
+
+@allow(primitive_api) # reason: deterministic parent-authoritative commit entry carrying byte count, order, and zero-spawn proof
+pub struct AsyncCommitEntryV1:
+    unit_id: text
+    source_digest: text
+    object_digest: text
+    object_bytes: i64
+    commit_order: i64
+    unit_subprocess_spawns: i64
+
+@allow(primitive_api) # reason: orchestrator state over ByteTokenPipelineV1 and CarbonProcessPoolV1
+pub struct AsyncPipelineStateV1:
+    cfg: AsyncBuildConfigV1
+    fiber_res: AsyncFiberResolutionV1
+    linker_mode: text
+    request_digest: text
+    units: [AsyncBuildUnitSpecV1]
+    unit_states: [AsyncUnitRuntimeV1]
+    pipeline: ByteTokenPipelineV1
+    pool: CarbonProcessPoolV1
+    active_inflight: i64
+    peak_inflight: i64
+    active_byte_tokens: i64
+    peak_byte_tokens: i64
+    active_mem_bytes: i64
+    backpressure_stalls: i64
+    cleaned_tokens: i64
+    cleaned_mem_bytes: i64
+    steps_executed: i64
+    next_completion_seq: i64
+    link_ready_events: [text]
+    linked_events: [text]
+    commits: [AsyncCommitEntryV1]
+    cancelled: bool
+    failed: bool
+    error: text
+
+@allow(primitive_api) # reason: final build outcome and SDN receipt carrying bounded pipeline telemetry
+pub struct AsyncBuildOutcomeV1:
+    ok: bool
+    cancelled: bool
+    exit_code: i64
+    fiber_mode: text
+    resolved_fibers_per_process: i64
+    unit_subprocess_spawns: i64
+    linker_mode: text
+    request_digest: text
+    peak_byte_tokens: i64
+    peak_inflight: i64
+    backpressure_stalls: i64
+    link_ready_count: i64
+    linked_count: i64
+    cleaned_tokens: i64
+    cleaned_mem_bytes: i64
+    cleaned_handles_count: i64
+    link_ready_events: [text]
+    linked_events: [text]
+    unit_states: [AsyncUnitRuntimeV1]
+    commits: [AsyncCommitEntryV1]
+    pipeline: ByteTokenPipelineV1
+    pool_receipt_sdn: text
+    receipt_sdn: text
+    error: text
+
+pub fn async_linker_mode_for_os_v1(target_os: text) -> text:
+    val norm = target_os.trim().to_lower()
+    if norm == "windows" or norm == "win32" or norm == "win64":
+        return ASYNC_LINKER_INTERNAL_COFF
+    ASYNC_LINKER_INTERNAL_ELF
+
+pub fn async_build_config_default_v1(target_os: text) -> AsyncBuildConfigV1:
+    val os_norm = if target_os == "": "linux" else: target_os
+    AsyncBuildConfigV1(
+        fiber_mode: ASYNC_FIBER_MODE_DEFAULT,
+        requested_fibers_per_process: ASYNC_DEFAULT_FIBERS_PER_PROCESS,
+        host_workers: 4,
+        io_concurrency: 4,
+        mem_budget: 1048576,
+        max_byte_tokens: 65536,
+        max_inflight: 4,
+        target_os: os_norm,
+        allow_external_worker_split: false)
+
+pub fn async_resolve_fibers_per_process_v1(cfg: AsyncBuildConfigV1) -> AsyncFiberResolutionV1:
+    val raw_mode = cfg.fiber_mode.trim().to_lower()
+    val mode = if raw_mode == "": ASYNC_FIBER_MODE_DEFAULT else: raw_mode
+    if mode == ASYNC_FIBER_MODE_DEFAULT:
+        return AsyncFiberResolutionV1(
+            ok: true,
+            fiber_mode: ASYNC_FIBER_MODE_DEFAULT,
+            resolved_fibers_per_process: ASYNC_DEFAULT_FIBERS_PER_PROCESS,
+            error: "")
+    if mode == ASYNC_FIBER_MODE_EXPLICIT:
+        if cfg.requested_fibers_per_process < 1:
+            return AsyncFiberResolutionV1(
+                ok: false,
+                fiber_mode: ASYNC_FIBER_MODE_EXPLICIT,
+                resolved_fibers_per_process: 0,
+                error: "explicit fibers_per_process must be >= 1")
+        return AsyncFiberResolutionV1(
+            ok: true,
+            fiber_mode: ASYNC_FIBER_MODE_EXPLICIT,
+            resolved_fibers_per_process: cfg.requested_fibers_per_process,
+            error: "")
+    if mode == ASYNC_FIBER_MODE_AUTO:
+        val w = if cfg.host_workers > 0: cfg.host_workers else: 1
+        val inf = if cfg.max_inflight > 0: cfg.max_inflight else: w
+        val tok_cap = if cfg.max_byte_tokens >= 1024: cfg.max_byte_tokens / 1024 else: 1
+        var resolved = if w < inf: w else: inf
+        if tok_cap < resolved:
+            resolved = tok_cap
+        if resolved < 1:
+            resolved = 1
+        return AsyncFiberResolutionV1(
+            ok: true,
+            fiber_mode: ASYNC_FIBER_MODE_AUTO,
+            resolved_fibers_per_process: resolved,
+            error: "")
+    AsyncFiberResolutionV1(
+        ok: false,
+        fiber_mode: mode,
+        resolved_fibers_per_process: 0,
+        error: "invalid fiber_mode: " + cfg.fiber_mode)
+
+@allow(primitive_api) # reason: maps internal ByteTokenPipelineV1 stage ID to async unit lifecycle state label
+pub fn async_pipeline_unit_stage_to_state_v1(stage: i64) -> text:
+    if stage == PIPELINE_STAGE_READ: return ASYNC_UNIT_STATE_READING
+    if stage == PIPELINE_STAGE_PARSE_IFACE: return ASYNC_UNIT_STATE_PARSING
+    if stage == PIPELINE_STAGE_SEMANTIC_SCC: return ASYNC_UNIT_STATE_HIR_MIR
+    if stage == PIPELINE_STAGE_LOWER_CODEGEN: return ASYNC_UNIT_STATE_CODEGEN
+    if stage == PIPELINE_STAGE_ASYNC_WRITE: return ASYNC_UNIT_STATE_LINK_READY
+    if stage == PIPELINE_STAGE_DONE: return ASYNC_UNIT_STATE_LINKED
+    if stage == PIPELINE_STAGE_CANCELLED: return ASYNC_UNIT_STATE_CANCELLED
+    ASYNC_UNIT_STATE_FAILED
+
+fn _async_target_triple(target_os: text) -> text:
+    if async_linker_mode_for_os_v1(target_os) == ASYNC_LINKER_INTERNAL_COFF:
+        return "x86_64-pc-windows-msvc"
+    "x86_64-unknown-linux-gnu"
+
+fn _async_compute_request_digest(cfg: AsyncBuildConfigV1, units: [AsyncBuildUnitSpecV1], resolved_fibers: i64) -> Result<text, text>:
+    val w = if cfg.host_workers > 0: cfg.host_workers else: 1
+    val io = if cfg.io_concurrency > 0: cfg.io_concurrency else: 1
+    val policy = compiler_concurrency_policy_default_v1(
+        RUNNER_MODE_ON_WARM, w, resolved_fibers, io)
+    var cs_units: [CompilerServiceUnitV1] = []
+    for u in units:
+        val src_dig = if u.source_digest != "": u.source_digest else: sha256_text("src:" + u.unit_id)
+        val if_dig = sha256_text("iface:" + u.unit_id)
+        cs_units = cs_units.push(CompilerServiceUnitV1(
+            unit_id: u.unit_id,
+            source_path: u.source_path,
+            source_digest: src_dig,
+            iface_digest: if_dig,
+            est_bytes: u.est_bytes,
+            scc_id: u.scc_id,
+            has_macro_barrier: u.has_macro_barrier,
+            has_aop_barrier: u.has_aop_barrier,
+            dependencies: u.dependencies,
+            outputs: [u.unit_id + ".o"]))
+    val req = CompilerServiceRequestV1(
+        target_triple: _async_target_triple(cfg.target_os),
+        backend: "cranelift",
+        build_profile: "release",
+        producer_digest: sha256_text("carbon-async-producer-v1"),
+        toolchain_digest: sha256_text("carbon-async-toolchain-v1"),
+        concurrency: policy,
+        units: cs_units,
+        previous_verified_digest: "")
+    val err = compiler_service_request_validate_v1(req)
+    if err != "":
+        return Err(err)
+    Ok(compiler_service_request_digest_v1(req))
+
+fn _async_sort_commits_deterministic(items: [AsyncCommitEntryV1]) -> [AsyncCommitEntryV1]:
+    var arr: [AsyncCommitEntryV1] = []
+    for item in items:
+        arr = arr.push(item)
+    var i = 1
+    while i < arr.len():
+        val key = arr[i]
+        var j = i - 1
+        while j >= 0:
+            val cur = arr[j]
+            if cur.unit_id > key.unit_id:
+                arr[j + 1] = cur
+                j = j - 1
+            else:
+                break
+        arr[j + 1] = key
+        i = i + 1
+    var finalized: [AsyncCommitEntryV1] = []
+    for idx in 0..arr.len():
+        val item = arr[idx]
+        finalized = finalized.push(AsyncCommitEntryV1(
+            unit_id: item.unit_id,
+            source_digest: item.source_digest,
+            object_digest: item.object_digest,
+            object_bytes: item.object_bytes,
+            commit_order: idx,
+            unit_subprocess_spawns: item.unit_subprocess_spawns))
+    finalized
+
+fn _async_sdn_escape(s: text) -> text:
+    s.replace("\"", "'").replace("\n", " ").replace("\r", " ")
+
+pub fn async_pipeline_receipt_sdn_v1(out: AsyncBuildOutcomeV1) -> text:
+    val status_str = if out.cancelled:
+        "cancelled"
+    elif out.ok:
+        "ok"
+    else:
+        "failed"
+    val cancel_str = if out.cancelled: "true" else: "false"
+    var lines: [text] = [
+        "schema: \"simple-carbon-async-pipeline-receipt/v1\"",
+        "status: \"" + status_str + "\"",
+        "fiber_mode: \"" + _async_sdn_escape(out.fiber_mode) + "\"",
+        "resolved_fibers_per_process: " + str(out.resolved_fibers_per_process),
+        "unit_subprocess_spawns: " + str(out.unit_subprocess_spawns),
+        "linker_mode: \"" + _async_sdn_escape(out.linker_mode) + "\"",
+        "request_digest: \"" + _async_sdn_escape(out.request_digest) + "\"",
+        "units_total: " + str(out.unit_states.len()),
+        "link_ready_count: " + str(out.link_ready_count),
+        "linked_count: " + str(out.linked_count),
+        "peak_byte_tokens: " + str(out.peak_byte_tokens),
+        "peak_inflight: " + str(out.peak_inflight),
+        "backpressure_stalls: " + str(out.backpressure_stalls),
+        "cleaned_tokens: " + str(out.cleaned_tokens),
+        "cleaned_mem_bytes: " + str(out.cleaned_mem_bytes),
+        "cleaned_handles_count: " + str(out.cleaned_handles_count),
+        "cancelled: " + cancel_str,
+        "",
+        "commits |unit_id, source_digest, object_digest, object_bytes, commit_order, unit_subprocess_spawns|"
+    ]
+    for c in out.commits:
+        lines = lines.push(
+            "    " + _async_sdn_escape(c.unit_id) + ", " +
+            _async_sdn_escape(c.source_digest) + ", " +
+            _async_sdn_escape(c.object_digest) + ", " +
+            str(c.object_bytes) + ", " +
+            str(c.commit_order) + ", " +
+            str(c.unit_subprocess_spawns))
+    lines.join("\n") + "\n"
+
+pub fn async_pipeline_init_v1(
+    cfg: AsyncBuildConfigV1,
+    units: [AsyncBuildUnitSpecV1]
+) -> AsyncPipelineStateV1:
+    val fiber_res = async_resolve_fibers_per_process_v1(cfg)
+    val linker_mode = async_linker_mode_for_os_v1(cfg.target_os)
+    var init_err = if not fiber_res.ok: fiber_res.error else: ""
+    if init_err == "" and cfg.allow_external_worker_split:
+        init_err = "default pipeline forbids external worker subprocess splitting"
+    if init_err == "" and (cfg.max_inflight <= 0 or cfg.max_byte_tokens <= 0 or cfg.mem_budget <= 0):
+        init_err = "pipeline bounds must be positive"
+    val resolved_fibers = if fiber_res.resolved_fibers_per_process > 0: fiber_res.resolved_fibers_per_process else: ASYNC_DEFAULT_FIBERS_PER_PROCESS
+    val p_cfg = pipeline_config_default_v1(
+        resolved_fibers,
+        if cfg.io_concurrency > 0: cfg.io_concurrency else: 1,
+        if cfg.mem_budget > 0: cfg.mem_budget else: 1048576,
+        if cfg.max_byte_tokens > 0: cfg.max_byte_tokens else: 65536)
+    var p_units: [PipelineUnitV1] = []
+    var unit_states: [AsyncUnitRuntimeV1] = []
+    var weights: [i64] = []
+    for u in units:
+        val est = if u.est_bytes > 0: u.est_bytes else: 1024
+        val tok = if u.io_tokens > 0: u.io_tokens else: est
+        p_units = p_units.push(PipelineUnitV1(
+            unit_id: u.unit_id,
+            scc_id: u.scc_id,
+            est_bytes: est,
+            io_tokens: tok,
+            has_macro_barrier: u.has_macro_barrier,
+            has_aop_barrier: u.has_aop_barrier,
+            dependencies: u.dependencies))
+        unit_states = unit_states.push(AsyncUnitRuntimeV1(
+            unit_id: u.unit_id,
+            state: ASYNC_UNIT_STATE_QUEUED,
+            unit_subprocess_spawns: 0,
+            held_tokens: 0,
+            held_mem: 0,
+            object_handle: "",
+            object_digest: "",
+            object_bytes: 0,
+            completion_seq: -1,
+            error: ""))
+        weights = weights.push(est)
+    val pipeline = pipeline_new_v1(p_cfg, p_units)
+    if init_err == "" and pipeline.error != "":
+        init_err = pipeline.error
+    # Single OS process (pool_size = 1) running resolved_fibers_per_process fibers by default.
+    val pool_cfg = carbon_pool_config_default(1, resolved_fibers)
+    val pool = carbon_pool_new(pool_cfg, weights)
+    var req_digest = ""
+    if init_err == "":
+        match _async_compute_request_digest(cfg, units, resolved_fibers):
+            case Ok(d): req_digest = d
+            case Err(reason): init_err = reason
+    AsyncPipelineStateV1(
+        cfg: cfg,
+        fiber_res: fiber_res,
+        linker_mode: linker_mode,
+        request_digest: req_digest,
+        units: units,
+        unit_states: unit_states,
+        pipeline: pipeline,
+        pool: pool,
+        active_inflight: 0,
+        peak_inflight: 0,
+        active_byte_tokens: 0,
+        peak_byte_tokens: 0,
+        active_mem_bytes: 0,
+        backpressure_stalls: 0,
+        cleaned_tokens: 0,
+        cleaned_mem_bytes: 0,
+        steps_executed: 0,
+        next_completion_seq: 0,
+        link_ready_events: [],
+        linked_events: [],
+        commits: [],
+        cancelled: false,
+        failed: init_err != "",
+        error: init_err)
+
+fn _async_unit_deps_link_ready(state: AsyncPipelineStateV1, u_idx: i64) -> bool:
+    val deps = state.pipeline.unit_dep_indices[u_idx]
+    for d in deps:
+        val st = state.unit_states[d].state
+        if st != ASYNC_UNIT_STATE_LINK_READY and st != ASYNC_UNIT_STATE_LINKED:
+            return false
+    true
+
+@allow(primitive_api) # reason: boolean terminal completion predicate across all async pipeline units
+pub fn async_pipeline_all_units_linked_v1(state: AsyncPipelineStateV1) -> bool:
+    for us in state.unit_states:
+        if us.state != ASYNC_UNIT_STATE_LINKED:
+            return false
+    true
+
+pub fn async_pipeline_cancel_v1(
+    state: AsyncPipelineStateV1,
+    reason: text
+) -> AsyncPipelineStateV1:
+    val msg = if reason != "": reason else: "cancelled"
+    val cleaned_pipeline = pipeline_cancel_cleanup_v1(state.pipeline, msg)
+    var next_cleaned_tok = state.cleaned_tokens
+    var next_cleaned_mem = state.cleaned_mem_bytes
+    var next_states: [AsyncUnitRuntimeV1] = []
+    for us in state.unit_states:
+        next_cleaned_tok = next_cleaned_tok + us.held_tokens
+        next_cleaned_mem = next_cleaned_mem + us.held_mem
+        val next_st = if us.state == ASYNC_UNIT_STATE_LINKED or us.state == ASYNC_UNIT_STATE_FAILED:
+            us.state
+        else:
+            ASYNC_UNIT_STATE_CANCELLED
+        next_states = next_states.push(AsyncUnitRuntimeV1(
+            unit_id: us.unit_id,
+            state: next_st,
+            unit_subprocess_spawns: us.unit_subprocess_spawns,
+            held_tokens: 0,
+            held_mem: 0,
+            object_handle: us.object_handle,
+            object_digest: us.object_digest,
+            object_bytes: us.object_bytes,
+            completion_seq: us.completion_seq,
+            error: if next_st == ASYNC_UNIT_STATE_CANCELLED: msg else: us.error))
+    AsyncPipelineStateV1(
+        cfg: state.cfg,
+        fiber_res: state.fiber_res,
+        linker_mode: state.linker_mode,
+        request_digest: state.request_digest,
+        units: state.units,
+        unit_states: next_states,
+        pipeline: cleaned_pipeline,
+        pool: state.pool,
+        active_inflight: 0,
+        peak_inflight: state.peak_inflight,
+        active_byte_tokens: 0,
+        peak_byte_tokens: state.peak_byte_tokens,
+        active_mem_bytes: 0,
+        backpressure_stalls: state.backpressure_stalls,
+        cleaned_tokens: next_cleaned_tok,
+        cleaned_mem_bytes: next_cleaned_mem,
+        steps_executed: state.steps_executed,
+        next_completion_seq: state.next_completion_seq,
+        link_ready_events: state.link_ready_events,
+        linked_events: state.linked_events,
+        commits: _async_sort_commits_deterministic(state.commits),
+        cancelled: true,
+        failed: state.failed,
+        error: msg)
+
+pub fn async_pipeline_to_outcome_v1(state: AsyncPipelineStateV1) -> AsyncBuildOutcomeV1:
+    var total_spawns: i64 = 0
+    for us in state.unit_states:
+        total_spawns = total_spawns + us.unit_subprocess_spawns
+    val ok_flag = (not state.cancelled) and (not state.failed) and (state.error == "") and async_pipeline_all_units_linked_v1(state)
+    val code = if state.cancelled:
+        130
+    elif ok_flag:
+        0
+    else:
+        1
+    val sorted_commits = _async_sort_commits_deterministic(state.commits)
+    val draft = AsyncBuildOutcomeV1(
+        ok: ok_flag,
+        cancelled: state.cancelled,
+        exit_code: code,
+        fiber_mode: state.fiber_res.fiber_mode,
+        resolved_fibers_per_process: state.fiber_res.resolved_fibers_per_process,
+        unit_subprocess_spawns: total_spawns,
+        linker_mode: state.linker_mode,
+        request_digest: state.request_digest,
+        peak_byte_tokens: state.peak_byte_tokens,
+        peak_inflight: state.peak_inflight,
+        backpressure_stalls: if state.backpressure_stalls > state.pipeline.backpressure_stalls: state.backpressure_stalls else: state.pipeline.backpressure_stalls,
+        link_ready_count: state.link_ready_events.len(),
+        linked_count: state.linked_events.len(),
+        cleaned_tokens: state.cleaned_tokens,
+        cleaned_mem_bytes: state.cleaned_mem_bytes,
+        cleaned_handles_count: state.pipeline.cleaned_handles.len(),
+        link_ready_events: state.link_ready_events,
+        linked_events: state.linked_events,
+        unit_states: state.unit_states,
+        commits: sorted_commits,
+        pipeline: state.pipeline,
+        pool_receipt_sdn: carbon_pool_receipt_sdn(state.pool),
+        receipt_sdn: "",
+        error: state.error)
+    val sdn = async_pipeline_receipt_sdn_v1(draft)
+    AsyncBuildOutcomeV1(
+        ok: draft.ok,
+        cancelled: draft.cancelled,
+        exit_code: draft.exit_code,
+        fiber_mode: draft.fiber_mode,
+        resolved_fibers_per_process: draft.resolved_fibers_per_process,
+        unit_subprocess_spawns: draft.unit_subprocess_spawns,
+        linker_mode: draft.linker_mode,
+        request_digest: draft.request_digest,
+        peak_byte_tokens: draft.peak_byte_tokens,
+        peak_inflight: draft.peak_inflight,
+        backpressure_stalls: draft.backpressure_stalls,
+        link_ready_count: draft.link_ready_count,
+        linked_count: draft.linked_count,
+        cleaned_tokens: draft.cleaned_tokens,
+        cleaned_mem_bytes: draft.cleaned_mem_bytes,
+        cleaned_handles_count: draft.cleaned_handles_count,
+        link_ready_events: draft.link_ready_events,
+        linked_events: draft.linked_events,
+        unit_states: draft.unit_states,
+        commits: draft.commits,
+        pipeline: draft.pipeline,
+        pool_receipt_sdn: draft.pool_receipt_sdn,
+        receipt_sdn: sdn,
+        error: draft.error)
+
+@allow(primitive_api) # reason: step limit scalar for deterministic cancellation testing
+pub fn async_pipeline_execute_v1(
+    cfg: AsyncBuildConfigV1,
+    units: [AsyncBuildUnitSpecV1],
+    cancel_after_steps: i64,
+    stage_fn: fn(AsyncBuildUnitSpecV1, text) -> Result<(text, i64), text>
+) -> AsyncBuildOutcomeV1:
+    var state = async_pipeline_init_v1(cfg, units)
+    if state.error != "":
+        return async_pipeline_to_outcome_v1(state)
+    while not pipeline_all_done_v1(state.pipeline):
+        var round_items: [(i64, i64)] = []
+        var can_admit = true
+        while can_admit:
+            if cancel_after_steps >= 0 and state.steps_executed >= cancel_after_steps:
+                state = async_pipeline_cancel_v1(state, "cancelled")
+                return async_pipeline_to_outcome_v1(state)
+            if round_items.len() >= state.cfg.max_inflight:
+                can_admit = false
+                break
+            val disp = pipeline_poll_ready_v1(state.pipeline)
+            state = AsyncPipelineStateV1(
+                cfg: state.cfg,
+                fiber_res: state.fiber_res,
+                linker_mode: state.linker_mode,
+                request_digest: state.request_digest,
+                units: state.units,
+                unit_states: state.unit_states,
+                pipeline: disp.pipeline,
+                pool: state.pool,
+                active_inflight: state.active_inflight,
+                peak_inflight: state.peak_inflight,
+                active_byte_tokens: state.active_byte_tokens,
+                peak_byte_tokens: state.peak_byte_tokens,
+                active_mem_bytes: state.active_mem_bytes,
+                backpressure_stalls: state.backpressure_stalls,
+                cleaned_tokens: state.cleaned_tokens,
+                cleaned_mem_bytes: state.cleaned_mem_bytes,
+                steps_executed: state.steps_executed,
+                next_completion_seq: state.next_completion_seq,
+                link_ready_events: state.link_ready_events,
+                linked_events: state.linked_events,
+                commits: state.commits,
+                cancelled: state.cancelled,
+                failed: state.failed,
+                error: state.error)
+            if not disp.admitted:
+                can_admit = false
+            else:
+                val u_idx = disp.unit_index
+                val st = disp.stage
+                val u_spec = state.units[u_idx]
+                val u_tok = if u_spec.io_tokens > 0: u_spec.io_tokens else: (if u_spec.est_bytes > 0: u_spec.est_bytes else: 1024)
+                val u_mem = if u_spec.est_bytes > 0: u_spec.est_bytes else: 1024
+                val delta_tok = if st == PIPELINE_STAGE_READ: u_tok else: 0
+                val delta_mem = if st == PIPELINE_STAGE_READ: u_mem else: 0
+                val next_active_tok = state.active_byte_tokens + delta_tok
+                val next_active_mem = state.active_mem_bytes + delta_mem
+                val next_peak_tok = if next_active_tok > state.peak_byte_tokens: next_active_tok else: state.peak_byte_tokens
+                val new_inf = round_items.len() + 1
+                val next_peak = if new_inf > state.peak_inflight: new_inf else: state.peak_inflight
+                var next_ustates = state.unit_states
+                val cur_us = next_ustates[u_idx]
+                next_ustates[u_idx] = AsyncUnitRuntimeV1(
+                    unit_id: cur_us.unit_id,
+                    state: async_pipeline_unit_stage_to_state_v1(st),
+                    unit_subprocess_spawns: 0,
+                    held_tokens: cur_us.held_tokens + delta_tok,
+                    held_mem: cur_us.held_mem + delta_mem,
+                    object_handle: cur_us.object_handle,
+                    object_digest: cur_us.object_digest,
+                    object_bytes: cur_us.object_bytes,
+                    completion_seq: cur_us.completion_seq,
+                    error: cur_us.error)
+                state = AsyncPipelineStateV1(
+                    cfg: state.cfg,
+                    fiber_res: state.fiber_res,
+                    linker_mode: state.linker_mode,
+                    request_digest: state.request_digest,
+                    units: state.units,
+                    unit_states: next_ustates,
+                    pipeline: state.pipeline,
+                    pool: state.pool,
+                    active_inflight: new_inf,
+                    peak_inflight: next_peak,
+                    active_byte_tokens: next_active_tok,
+                    peak_byte_tokens: next_peak_tok,
+                    active_mem_bytes: next_active_mem,
+                    backpressure_stalls: state.backpressure_stalls,
+                    cleaned_tokens: state.cleaned_tokens,
+                    cleaned_mem_bytes: state.cleaned_mem_bytes,
+                    steps_executed: state.steps_executed + 1,
+                    next_completion_seq: state.next_completion_seq,
+                    link_ready_events: state.link_ready_events,
+                    linked_events: state.linked_events,
+                    commits: state.commits,
+                    cancelled: state.cancelled,
+                    failed: state.failed,
+                    error: state.error)
+                round_items = round_items.push((u_idx, st))
+        if round_items.len() == 0:
+            break
+        for pair in round_items:
+            val u_idx = pair.0
+            val st = pair.1
+            val u_spec = state.units[u_idx]
+            val stage_label = async_pipeline_unit_stage_to_state_v1(st)
+            if st == PIPELINE_STAGE_ASYNC_WRITE and not _async_unit_deps_link_ready(state, u_idx):
+                val fail_msg = "linker admission blocked on unready dependency for " + u_spec.unit_id
+                var next_ustates = state.unit_states
+                val prev = next_ustates[u_idx]
+                next_ustates[u_idx] = AsyncUnitRuntimeV1(
+                    unit_id: prev.unit_id, state: ASYNC_UNIT_STATE_FAILED,
+                    unit_subprocess_spawns: 0, held_tokens: prev.held_tokens, held_mem: prev.held_mem,
+                    object_handle: prev.object_handle, object_digest: prev.object_digest,
+                    object_bytes: prev.object_bytes, completion_seq: prev.completion_seq,
+                    error: fail_msg)
+                state = AsyncPipelineStateV1(
+                    cfg: state.cfg, fiber_res: state.fiber_res, linker_mode: state.linker_mode,
+                    request_digest: state.request_digest, units: state.units,
+                    unit_states: next_ustates, pipeline: state.pipeline, pool: state.pool,
+                    active_inflight: 0, peak_inflight: state.peak_inflight,
+                    active_byte_tokens: state.active_byte_tokens, peak_byte_tokens: state.peak_byte_tokens,
+                    active_mem_bytes: state.active_mem_bytes, backpressure_stalls: state.backpressure_stalls,
+                    cleaned_tokens: state.cleaned_tokens, cleaned_mem_bytes: state.cleaned_mem_bytes,
+                    steps_executed: state.steps_executed, next_completion_seq: state.next_completion_seq,
+                    link_ready_events: state.link_ready_events, linked_events: state.linked_events,
+                    commits: state.commits, cancelled: false, failed: true, error: fail_msg)
+                state = async_pipeline_cancel_v1(state, fail_msg)
+                return async_pipeline_to_outcome_v1(state)
+            match stage_fn(u_spec, stage_label):
+                case Ok(res):
+                    val next_pl = pipeline_complete_stage_v1(state.pipeline, u_idx, st)
+                    var next_ustates = state.unit_states
+                    val cur_us = next_ustates[u_idx]
+                    var next_state_str = cur_us.state
+                    var next_obj_handle = cur_us.object_handle
+                    var next_obj_digest = cur_us.object_digest
+                    var next_obj_bytes = cur_us.object_bytes
+                    var next_seq = cur_us.completion_seq
+                    var next_seq_ctr = state.next_completion_seq
+                    var next_lr_events = state.link_ready_events
+                    var next_lk_events = state.linked_events
+                    var next_commits = state.commits
+                    var next_held_tok = cur_us.held_tokens
+                    var next_held_mem = cur_us.held_mem
+                    var next_active_tok = state.active_byte_tokens
+                    var next_active_mem = state.active_mem_bytes
+                    var next_cleaned_tok = state.cleaned_tokens
+                    var next_cleaned_mem = state.cleaned_mem_bytes
+                    if st == PIPELINE_STAGE_LOWER_CODEGEN:
+                        next_state_str = ASYNC_UNIT_STATE_LINK_READY
+                        next_obj_handle = if res.0 != "": res.0 else: "obj://" + u_spec.unit_id + ".o"
+                        next_obj_bytes = if res.1 > 0: res.1 else: u_spec.est_bytes
+                        next_obj_digest = sha256_text(next_obj_handle + ":" + str(next_obj_bytes) + ":" + u_spec.source_digest)
+                        next_lr_events = next_lr_events.push(u_spec.unit_id)
+                    elif st == PIPELINE_STAGE_ASYNC_WRITE:
+                        next_state_str = ASYNC_UNIT_STATE_LINKED
+                        if next_obj_handle == "":
+                            next_obj_handle = if res.0 != "": res.0 else: "obj://" + u_spec.unit_id + ".o"
+                        if next_obj_bytes <= 0:
+                            next_obj_bytes = if res.1 > 0: res.1 else: u_spec.est_bytes
+                        if next_obj_digest == "":
+                            next_obj_digest = sha256_text(next_obj_handle + ":" + str(next_obj_bytes) + ":" + u_spec.source_digest)
+                        next_seq = next_seq_ctr
+                        next_seq_ctr = next_seq_ctr + 1
+                        next_lk_events = next_lk_events.push(u_spec.unit_id)
+                        next_commits = next_commits.push(AsyncCommitEntryV1(
+                            unit_id: u_spec.unit_id,
+                            source_digest: u_spec.source_digest,
+                            object_digest: next_obj_digest,
+                            object_bytes: next_obj_bytes,
+                            commit_order: next_seq,
+                            unit_subprocess_spawns: 0))
+                        next_active_tok = if next_active_tok > next_held_tok: next_active_tok - next_held_tok else: 0
+                        next_active_mem = if next_active_mem > next_held_mem: next_active_mem - next_held_mem else: 0
+                        next_cleaned_tok = next_cleaned_tok + next_held_tok
+                        next_cleaned_mem = next_cleaned_mem + next_held_mem
+                        next_held_tok = 0
+                        next_held_mem = 0
+                    next_ustates[u_idx] = AsyncUnitRuntimeV1(
+                        unit_id: cur_us.unit_id,
+                        state: next_state_str,
+                        unit_subprocess_spawns: 0,
+                        held_tokens: next_held_tok,
+                        held_mem: next_held_mem,
+                        object_handle: next_obj_handle,
+                        object_digest: next_obj_digest,
+                        object_bytes: next_obj_bytes,
+                        completion_seq: next_seq,
+                        error: "")
+                    state = AsyncPipelineStateV1(
+                        cfg: state.cfg,
+                        fiber_res: state.fiber_res,
+                        linker_mode: state.linker_mode,
+                        request_digest: state.request_digest,
+                        units: state.units,
+                        unit_states: next_ustates,
+                        pipeline: next_pl,
+                        pool: state.pool,
+                        active_inflight: if state.active_inflight > 0: state.active_inflight - 1 else: 0,
+                        peak_inflight: state.peak_inflight,
+                        active_byte_tokens: next_active_tok,
+                        peak_byte_tokens: state.peak_byte_tokens,
+                        active_mem_bytes: next_active_mem,
+                        backpressure_stalls: state.backpressure_stalls,
+                        cleaned_tokens: next_cleaned_tok,
+                        cleaned_mem_bytes: next_cleaned_mem,
+                        steps_executed: state.steps_executed,
+                        next_completion_seq: next_seq_ctr,
+                        link_ready_events: next_lr_events,
+                        linked_events: next_lk_events,
+                        commits: next_commits,
+                        cancelled: state.cancelled,
+                        failed: state.failed,
+                        error: state.error)
+                case Err(reason):
+                    var next_ustates = state.unit_states
+                    val cur_us = next_ustates[u_idx]
+                    next_ustates[u_idx] = AsyncUnitRuntimeV1(
+                        unit_id: cur_us.unit_id,
+                        state: ASYNC_UNIT_STATE_FAILED,
+                        unit_subprocess_spawns: 0,
+                        held_tokens: cur_us.held_tokens,
+                        held_mem: cur_us.held_mem,
+                        object_handle: cur_us.object_handle,
+                        object_digest: cur_us.object_digest,
+                        object_bytes: cur_us.object_bytes,
+                        completion_seq: cur_us.completion_seq,
+                        error: reason)
+                    state = AsyncPipelineStateV1(
+                        cfg: state.cfg,
+                        fiber_res: state.fiber_res,
+                        linker_mode: state.linker_mode,
+                        request_digest: state.request_digest,
+                        units: state.units,
+                        unit_states: next_ustates,
+                        pipeline: state.pipeline,
+                        pool: state.pool,
+                        active_inflight: 0,
+                        peak_inflight: state.peak_inflight,
+                        active_byte_tokens: state.active_byte_tokens,
+                        peak_byte_tokens: state.peak_byte_tokens,
+                        active_mem_bytes: state.active_mem_bytes,
+                        backpressure_stalls: state.backpressure_stalls,
+                        cleaned_tokens: state.cleaned_tokens,
+                        cleaned_mem_bytes: state.cleaned_mem_bytes,
+                        steps_executed: state.steps_executed,
+                        next_completion_seq: state.next_completion_seq,
+                        link_ready_events: state.link_ready_events,
+                        linked_events: state.linked_events,
+                        commits: state.commits,
+                        cancelled: false,
+                        failed: true,
+                        error: reason)
+                    state = async_pipeline_cancel_v1(state, reason)
+                    return async_pipeline_to_outcome_v1(state)
+    async_pipeline_to_outcome_v1(state)
+
+export ASYNC_FIBER_MODE_DEFAULT, ASYNC_FIBER_MODE_EXPLICIT, ASYNC_FIBER_MODE_AUTO
+export ASYNC_DEFAULT_FIBERS_PER_PROCESS
+export ASYNC_UNIT_STATE_QUEUED, ASYNC_UNIT_STATE_READING, ASYNC_UNIT_STATE_PARSING
+export ASYNC_UNIT_STATE_HIR_MIR, ASYNC_UNIT_STATE_CODEGEN, ASYNC_UNIT_STATE_LINK_READY
+export ASYNC_UNIT_STATE_LINKED, ASYNC_UNIT_STATE_CANCELLED, ASYNC_UNIT_STATE_FAILED
+export ASYNC_LINKER_INTERNAL_ELF, ASYNC_LINKER_INTERNAL_COFF
+export AsyncBuildConfigV1, AsyncFiberResolutionV1, AsyncBuildUnitSpecV1
+export AsyncUnitRuntimeV1, AsyncCommitEntryV1, AsyncPipelineStateV1, AsyncBuildOutcomeV1
+export async_linker_mode_for_os_v1, async_build_config_default_v1
+export async_resolve_fibers_per_process_v1, async_pipeline_unit_stage_to_state_v1
+export async_pipeline_receipt_sdn_v1, async_pipeline_init_v1
+export async_pipeline_all_units_linked_v1, async_pipeline_cancel_v1
+export async_pipeline_to_outcome_v1, async_pipeline_execute_v1

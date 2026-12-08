@@ -209,10 +209,9 @@ fn parse_request(line: text) -> Result<DbRequest, text>:
         val eq = token.index_of("=")
         if eq < 1:
             return Err("bad argument: {token}")
-        val key = token[0..eq]
-        # index_of() and text slicing both use byte offsets.  Ending this
-        # slice at chars().len() truncates any multibyte UTF-8 value.
-        val value = token[(eq + 1)..token.len()]
+        val key = token.slice(0, eq)
+        # index_of() and slice() both use byte offsets.
+        val value = token.slice(eq + 1, token.byte_len())
         if key == "":
             return Err("empty argument key")
         if args.contains_key(key):
@@ -249,3 +248,117 @@ fn encode_response(response: DbResponse) -> text:
         val value: text = response.fields[key]
         parts.push(key + "=" + quote_value(value))
     parts.join(" ")
+
+# ============================================================================
+# Client wire encoding / response parsing / lossless value escaping
+# ============================================================================
+
+fn escape_wire_value(raw: text) -> text:
+    var out: [text] = []
+    for ch in raw.chars():
+        if ch == "%":
+            out.push("%25")
+        elif ch == "\n":
+            out.push("%0A")
+        elif ch == "\r":
+            out.push("%0D")
+        elif ch == "\"":
+            out.push("%22")
+        else:
+            out.push(ch)
+    out.join("")
+
+fn unescape_wire_value(encoded: text) -> text:
+    val cs = encoded.chars()
+    var out: [text] = []
+    var i = 0
+    while i < cs.len():
+        val ch = cs[i]
+        if ch == "%" and i + 2 < cs.len():
+            val code = cs[i + 1] + cs[i + 2]
+            if code == "25":
+                out.push("%")
+                i = i + 3
+                continue
+            elif code == "0A":
+                out.push("\n")
+                i = i + 3
+                continue
+            elif code == "0D":
+                out.push("\r")
+                i = i + 3
+                continue
+            elif code == "22":
+                out.push("\"")
+                i = i + 3
+                continue
+        out.push(ch)
+        i = i + 1
+    out.join("")
+
+fn encode_request(op: text, args: Dict<text, text>) -> text:
+    var parts: [text] = [op]
+    var keys: [text] = []
+    for (key, _value) in args:
+        keys.push(key)
+    keys.sort()
+    for key in keys:
+        val value: text = args[key]
+        parts.push(key + "=" + quote_value(value))
+    parts.join(" ")
+
+fn parse_response(line: text) -> Result<DbResponse, text>:
+    if line.bytes().len() > MAX_RESPONSE_BYTES:
+        return Err("response exceeds {MAX_RESPONSE_BYTES} bytes")
+    val trimmed = line.trim()
+    if trimmed == "":
+        return Err("empty response")
+    var tokens: [text] = []
+    match tokenize(trimmed):
+        Ok(list):
+            tokens = list
+        Err(msg):
+            return Err(msg)
+    if tokens.len() == 0:
+        return Err("empty response")
+    val kind = tokens[0]
+    if kind != "OK" and kind != "ERR":
+        return Err("invalid response status: {kind}")
+    var fields: Dict<text, text> = {}
+    var i = 1
+    while i < tokens.len():
+        val token: text = tokens[i]
+        val eq = token.index_of("=")
+        if eq < 1:
+            return Err("bad response argument: {token}")
+        val key = token.slice(0, eq)
+        val value = token.slice(eq + 1, token.byte_len())
+        fields[key] = value
+        i = i + 1
+    if kind == "OK":
+        Ok(DbResponse(ok: true, code: "", fields: fields))
+    else:
+        val code = if fields.contains_key("code"): fields["code"] else: ERR_MALFORMED
+        Ok(DbResponse(ok: false, code: code, fields: fields))
+
+fn is_valid_wire_ident(value: text) -> bool:
+    val bs = value.bytes()
+    if bs.len() == 0:
+        return false
+    for raw_b in bs:
+        val b = raw_b as i64
+        # Reject controls, whitespace, Del (0x7F), '"', '=', ','
+        if b <= 32 or b == 127 or b == 34 or b == 61 or b == 44:
+            return false
+    true
+
+export ERR_MALFORMED, ERR_UNKNOWN_OP, ERR_MISSING_ARG, ERR_NO_SESSION, ERR_DENIED
+export ERR_NO_TXN, ERR_TXN_OPEN, ERR_CONFLICT, ERR_NO_TABLE, ERR_NOT_FOUND
+export ERR_DURABILITY, ERR_CRASHED, ERR_SERVE_BOUND, ERR_AUTH, ERR_LIMIT
+export MAX_REQUEST_BYTES, MAX_REQUEST_ARGS, MAX_BATCH_ITEMS, MAX_RESPONSE_BYTES
+export MAX_COMMIT_ID_BYTES, MAX_RANGE_SCAN_ROWS, MAX_OPEN_SESSIONS, MAX_TXN_WRITES
+export CommitIdentity, BoundedQuery, DbRequest, DbResponse
+export server_query_bounds, valid_commit_id, validated_commit_identity
+export known_ops, is_known_op, new_request, ok_response, ok_with, err_response
+export tokenize, parse_request, quote_value, encode_response
+export escape_wire_value, unescape_wire_value, encode_request, parse_response, is_valid_wire_ident

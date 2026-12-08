@@ -3,7 +3,7 @@
 - **Id:** std_tier_resolver_orders_disagree_2026-12-01
 - **Severity:** P2 (the same tier-less import can bind a different module
   depending on which resolver runs; no wrong value observed yet)
-- **Status:** open. Owner decision D2 (2026-12-01): new and migrated code uses
+- **Status:** OPEN (P2) — owner decision D2 (2026-12-01): new and migrated code uses
   tier-explicit imports (`std.nogc_async_mut.X`, `std.gc_async_mut.X`); the
   resolvers are left as they are until this record is resolved.
 - **Observed:** 2026-12-01, by reading source at `origin/release/1.0.0`
@@ -57,3 +57,11 @@ Either one shared order (one literal in `00.common`, consumed by every
 resolver including the seed's two lists), or a rule that `std.X` must be
 tier-explicit wherever more than one tier defines X. Until then: name the
 tier (D2).
+
+## 2026-12-08 ARM64 Verification
+
+Verified on ARM64 Linux (`bin/local/simple` seed `f900ca27a82`, `--mode=interpreter`):
+
+- `test/01_unit/compiler/bootstrap/tier_resolution_order_source_spec.spl`: 1/1 PASS (pins the 6-tier `nogc_async_mut`-first list in `src/compiler/00.common/source_root_resolution.spl:9-11`, `src/compiler/20.hir/`, and `src/compiler_rust/`).
+- `test/01_unit/compiler/module_resolver/tierless_std_import_order_spec.spl`: 12/12 PASS (pins the 5-tier `common`-first `TIER_PRECEDENCE` list in `src/compiler/99.loader/module_resolver/resolution.spl:716-722`).
+- `src/compiler/10.frontend/core/interpreter/module_loader_resolve.spl:87-98` (`_LIB_FAMILIES`) continues to use a 10-entry family list. Kept open awaiting owner decision D2 to either unify all pure-Simple and `src/compiler_rust/` lists or forbid ambiguous tier-less `std.X` imports.

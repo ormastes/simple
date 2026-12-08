@@ -217,3 +217,11 @@ Spec: test/01_unit/lib/text/text_unit_parity_scanner_spec.spl
 - Not a defect (verified): sdn/value.spl _sdn_index (any non-ASCII byte is
   reached before the len() bound and rejected), structural_inline_lexer_v2
   (caller rejects non-ASCII before lexing).
+
+## 2026-12-08 ARM64 verification
+
+- **Status:** `open` (caller migration ongoing; Rule 4 ratchet active).
+- `scripts/check/text_len_bounded_byte_scan_baseline.txt`: **779** baselined rows remaining (down from 952).
+- `test/01_unit/lib/text/text_unit_parity_scanner_spec.spl` (`--mode=interpreter`): **3/3 PASS** (`outcome=OK`).
+- `test/01_unit/compiler/lint/text_len_byte_offset_nonascii_spec.spl` (`--mode=interpreter`): **4/4 PASS** (`outcome=OK`).
+- `scripts/check/check-text-len-unit-mix.shs --selftest`: selftest fixtures OK (20 unsafe typed-binding, 17 struct-field receiver, 4 named-field pattern fixtures).

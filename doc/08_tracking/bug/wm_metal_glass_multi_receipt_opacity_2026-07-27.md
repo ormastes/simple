@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** source fixed and independently accepted / runtime unverified
+**Status:** wait-verify (2026-12-08 ARM64: `backend_metal_device_identity_spec.spl` 2/2 PASS, `backend_readback_handle_contract_spec.spl` 1/1 PASS, `backend_metal_readback_provenance_and_glass_spec.spl` 4/4 PASS; waiting-for: macOS Metal host verification)
 **Affected lane:** hosted WM `DrawIrComposition -> Engine2D -> Metal`
 
 The rejected WM glass candidate had three source defects:

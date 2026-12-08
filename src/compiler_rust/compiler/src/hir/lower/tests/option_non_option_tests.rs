@@ -498,3 +498,42 @@ fn validate(x: [i64]) -> bool:
     let msg = flattened_shape_check(src, &owners).expect("agreeing array callees must be rejected");
     assert!(msg.contains("SPL-PAT-001"), "unexpected diagnostic `{msg}`");
 }
+
+#[test]
+fn spl_pat_001_location_names_defining_module_not_importer_file() {
+    use std::path::PathBuf;
+
+    let entry_path = PathBuf::from("src/app/entry_main.spl");
+    let imported_owner = "src/app/imported_helpers.spl";
+    let cases = [
+        ("stmt Some", "fn bad_stmt_some(x: i64) -> i64:\n    match x:\n        case Some(v): v\n        case _: 0\n"),
+        ("stmt nil", "fn bad_stmt_nil(x: i64) -> i64:\n    match x:\n        case nil: 1\n        case _: 0\n"),
+        ("expr Some", "fn bad_expr_some(x: i64) -> i64:\n    val r = match x:\n        case Some(v): v\n        case _: 0\n    r\n"),
+        ("expr nil", "fn bad_expr_nil(x: i64) -> i64:\n    val r = match x:\n        case nil: 1\n        case _: 0\n    r\n"),
+    ];
+
+    for (label, imported_src) in cases {
+        let mut entry_ast = Parser::new("fn main() -> i64:\n    0\n").parse().expect("parse entry");
+        let imported_ast = Parser::new(imported_src).parse().expect("parse imported");
+        for mut item in imported_ast.items {
+            if let simple_parser::ast::Node::Function(f) = &mut item {
+                crate::interpreter::tag_function_module_owner(f, imported_owner);
+            }
+            entry_ast.items.push(item);
+        }
+        let resolver = crate::hir::lower::ModuleResolver::single_file(&entry_path);
+        let err = crate::hir::lower::Lowerer::with_module_resolver(resolver, entry_path.clone())
+            .lower_module(&entry_ast)
+            .expect_err(&format!("{label}: must fail SPL-PAT-001"));
+        let msg = err.to_string();
+        assert!(msg.contains("SPL-PAT-001"), "{label}: expected SPL-PAT-001, got: {msg}");
+        assert!(
+            msg.contains(imported_owner),
+            "{label}: expected defining module `{imported_owner}` in diagnostic, got: {msg}"
+        );
+        assert!(
+            !msg.contains("entry_main.spl"),
+            "{label}: diagnostic must not name importer `entry_main.spl`, got: {msg}"
+        );
+    }
+}

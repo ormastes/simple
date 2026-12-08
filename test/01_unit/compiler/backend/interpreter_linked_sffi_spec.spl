@@ -1,0 +1,122 @@
+# @req REQ-SFFI-RUN-LINK
+# @cover src/compiler/70.backend/backend/interpreter_linked_sffi.spl
+# @cover src/compiler/70.backend/backend/interpreter_run_abi.spl
+"""
+# Interpreter Linked SFFI Registry and Dynamic Dispatch
+
+Verifies that the pure-Simple interpreter SFFI layer (`interpreter_linked_sffi`
++ `interpreter_run_abi`) loads shared libraries via `spl_dlopen`, resolves symbols
+via `spl_dlsym`, marshals i64/bool/text arguments, and invokes foreign functions
+via `spl_wffi_call_i64`.
+"""
+
+use std.spec.{describe, it, expect, fail, step}
+use compiler.backend.backend_types.{Value, BackendError}
+use compiler.backend.interpreter_linked_sffi.{
+    interpreter_register_linked_library,
+    interpreter_clear_linked_libraries,
+    interpreter_has_linked_libraries,
+    interpreter_linked_library_paths,
+    interpreter_has_linked_library_symbol,
+    interpreter_try_call_linked_library
+}
+use compiler.backend.interpreter_run_abi.{interpreter_run_abi}
+use std.platform.{temp_dir, is_windows, lib_ext}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_write}
+use std.nogc_sync_mut.io.process_ops.{process_run_direct}
+
+fn find_c_compiler() -> text:
+    for cc in ["clang", "gcc", "cc"]:
+        val (_out, _err, code) = process_run_direct(cc, ["--version"])
+        if code == 0:
+            return cc
+    ""
+
+fn build_test_shared_lib(dir: text, cc: text) -> text:
+    val c_path = dir + "/linked_sffi_test.c"
+    val so_path = dir + "/liblinked_sffi_test" + lib_ext()
+    val nl = "\n"
+    val c_src =
+        "#include <stdint.h>" + nl +
+        "#include <string.h>" + nl +
+        "int64_t sffi_link_add(int64_t a, int64_t b) { return a + b; }" + nl +
+        "int64_t sffi_link_negate(int64_t x) { return -x; }" + nl +
+        "int64_t sffi_link_flag_val(int64_t flag) { return flag ? 100 : 200; }" + nl +
+        "int64_t sffi_link_str_len(const char* s) { return s ? (int64_t)strlen(s) : -1; }" + nl
+    if not file_write(c_path, c_src):
+        return ""
+    val pic = if is_windows(): "-fvisibility=default" else: "-fPIC"
+    val (_out, _err, code) = process_run_direct(cc, ["-shared", pic, "-o", so_path, c_path])
+    if code != 0 or not file_exists(so_path):
+        return ""
+    so_path
+
+fn linked_abi_error(result: Result<Value, BackendError>?) -> text:
+    match result:
+        case Some(Err(err)): err.message
+        case _: ""
+
+describe "Interpreter linked SFFI (--link) dispatch":
+    it "rejects empty and nonexistent shared library paths":
+        interpreter_clear_linked_libraries()
+        expect(interpreter_has_linked_libraries()).to_equal(false)
+        match interpreter_register_linked_library(""):
+            case Err(msg): expect(msg).to_contain("--link requires")
+            case Ok(_): fail("empty path must fail")
+        match interpreter_register_linked_library("/nonexistent/lib_missing_linked_sffi.so"):
+            case Err(msg): expect(msg).to_contain("failed to load linked shared library")
+            case Ok(_): fail("missing library must fail")
+        expect(interpreter_has_linked_libraries()).to_equal(false)
+
+    it "loads a shared library and dispatches extern calls through interpreter_run_abi":
+        interpreter_clear_linked_libraries()
+        val cc = find_c_compiler()
+        if cc == "":
+            return "skip: no C compiler available"
+        val work_dir = temp_dir().replace("\\", "/") + "/simple_linked_sffi_spec"
+        val _clean = dir_remove_all(work_dir)
+        expect(dir_create_all(work_dir)).to_equal(true)
+        val so_path = build_test_shared_lib(work_dir, cc)
+        if so_path == "":
+            val _rm = dir_remove_all(work_dir)
+            fail("failed to compile test shared library with " + cc)
+            return
+
+        step("register shared library and verify deduplication")
+        match interpreter_register_linked_library(so_path):
+            case Ok(_): ()
+            case Err(msg):
+                val _rm = dir_remove_all(work_dir)
+                fail("register failed: " + msg)
+                return
+        match interpreter_register_linked_library(so_path):
+            case Ok(_): ()
+            case Err(msg):
+                val _rm = dir_remove_all(work_dir)
+                fail("duplicate register failed: " + msg)
+                return
+        expect(interpreter_has_linked_libraries()).to_equal(true)
+        expect(interpreter_linked_library_paths().len()).to_equal(1)
+        expect(interpreter_has_linked_library_symbol("sffi_link_add")).to_equal(true)
+        expect(interpreter_has_linked_library_symbol("sffi_link_missing")).to_equal(false)
+
+        step("invoke integer, bool, and C-string externs through interpreter_run_abi")
+        expect(interpreter_run_abi("sffi_link_add", "test.linked", true, [Value.Int(17), Value.Int(25)], [])).to_equal(Some(Ok(Value.Int(42))))
+        expect(interpreter_run_abi("sffi_link_negate", "test.linked", true, [Value.Int(42)], [])).to_equal(Some(Ok(Value.Int(-42))))
+        expect(interpreter_run_abi("sffi_link_flag_val", "test.linked", true, [Value.Bool(true)], [])).to_equal(Some(Ok(Value.Int(100))))
+        expect(interpreter_run_abi("sffi_link_str_len", "test.linked", true, [Value.String("simple-link")], [])).to_equal(Some(Ok(Value.Int(11))))
+
+        step("return None for unexported symbol and reject invalid args")
+        expect(interpreter_run_abi("sffi_link_missing", "test.linked", true, [Value.Int(1)], [])).to_equal(None)
+        val too_many = interpreter_try_call_linked_library("sffi_link_add", [
+            Value.Int(1), Value.Int(2), Value.Int(3), Value.Int(4),
+            Value.Int(5), Value.Int(6), Value.Int(7), Value.Int(8), Value.Int(9)
+        ])
+        expect(linked_abi_error(too_many)).to_contain("max 8 supported")
+        val nul_err = interpreter_try_call_linked_library("sffi_link_str_len", [Value.String("ab\0cd")])
+        expect(linked_abi_error(nul_err)).to_contain("interior NUL")
+
+        interpreter_clear_linked_libraries()
+        expect(interpreter_has_linked_libraries()).to_equal(false)
+        val _rm2 = dir_remove_all(work_dir)

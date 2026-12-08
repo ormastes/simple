@@ -136,7 +136,8 @@ fn elf_exec_seg_flags(seg: i64) -> i64:
 
 fn elf_exec_is_relro(name: text) -> bool:
     name == ".preinit_array" or name == ".init_array" or name == ".fini_array" or
-        name == ".data.rel.ro" or name == ".dynamic" or name == ".got"
+        name == ".data.rel.ro" or name.starts_with(".data.rel.ro.") or
+        name == ".dynamic" or name == ".got"
 
 # ============================================================================
 # Planning
@@ -164,6 +165,7 @@ fn elf_exec_plan_class_x(secs: [ElfOutSec], base: i64, page: i64, class32: bool,
     var exidx: i64 = -1
     var prev_seg: i64 = 0
     var seen_nobits = false
+    var seen_non_relro_rw = false
     for s in secs:
         if s.align > page:
             return Err("section {s.name} alignment {s.align} exceeds page size {page}")
@@ -182,7 +184,13 @@ fn elf_exec_plan_class_x(secs: [ElfOutSec], base: i64, page: i64, class32: bool,
         if s.name == ".dynamic":
             has_dynamic = true
         if elf_exec_is_relro(s.name):
+            if s.seg != ELF_SEG_RW:
+                return Err("RELRO section {s.name} must be placed in ELF_SEG_RW")
+            if seen_non_relro_rw:
+                return Err("RELRO section {s.name} cannot follow non-RELRO RW section")
             has_relro = true
+        elif s.seg == ELF_SEG_RW:
+            seen_non_relro_rw = true
         if s.sh_flags & SHF_TLS != 0:
             has_tls = true
         if s.name == ".eh_frame_hdr":
@@ -227,11 +235,22 @@ fn elf_exec_plan_class_x(secs: [ElfOutSec], base: i64, page: i64, class32: bool,
             var filesz: i64 = 0
             var memsz: i64 = 0
             var v = base + off
+            var seen_relro_in_seg = false
+            var relro_padded_in_seg = false
+            var seg_relro_end_v: i64 = 0
             while i < secs.len() and secs[i].seg == seg:
                 val s = secs[i]
                 var al = s.align
                 if al < 1:
                     al = 1
+                val is_relro_sec = seg == ELF_SEG_RW and elf_exec_is_relro(s.name)
+                if seg == ELF_SEG_RW and seen_relro_in_seg and not is_relro_sec and not relro_padded_in_seg:
+                    # Page-align boundary between RELRO and writable RW sections so
+                    # PT_GNU_RELRO sealing cannot turn adjacent .data/.got.plt/.bss read-only.
+                    v = align_up(v, page)
+                    if s.sh_type != SHT_NOBITS_E:
+                        off = align_up(off, page)
+                    relro_padded_in_seg = true
                 if s.sh_type == SHT_NOBITS_E:
                     val bv = align_up(v, al)
                     if not started:
@@ -260,10 +279,17 @@ fn elf_exec_plan_class_x(secs: [ElfOutSec], base: i64, page: i64, class32: bool,
                     v = sv + s.size
                     filesz = off - seg_off
                     memsz = v - seg_v
+                if is_relro_sec:
+                    seen_relro_in_seg = true
+                    seg_relro_end_v = v
                 i = i + 1
             if seg == ELF_SEG_R:
                 filesz = off
                 memsz = off
+            if seg == ELF_SEG_RW and seen_relro_in_seg:
+                val aligned_relro_end_v = align_up(seg_relro_end_v, page)
+                if seg_v + memsz < aligned_relro_end_v:
+                    memsz = aligned_relro_end_v - seg_v
             loads.push(ElfExecSegment(p_type: PT_LOAD, p_flags: elf_exec_seg_flags(seg), p_offset: seg_off,
                 p_vaddr: seg_v, p_paddr: seg_v, p_filesz: filesz, p_memsz: memsz, p_align: page))
             vend = seg_v + memsz
@@ -303,9 +329,10 @@ fn elf_exec_plan_class_x(secs: [ElfOutSec], base: i64, page: i64, class32: bool,
         var end_off = offsets[last]
         if secs[last].sh_type != SHT_NOBITS_E:
             end_off = end_off + secs[last].size
+        val relro_end_v = align_up(end_v, page)
         segs.push(ElfExecSegment(p_type: PT_GNU_RELRO, p_flags: PF_R,
             p_offset: offsets[first], p_vaddr: vaddrs[first], p_paddr: vaddrs[first],
-            p_filesz: end_off - offsets[first], p_memsz: end_v - vaddrs[first], p_align: 1))
+            p_filesz: end_off - offsets[first], p_memsz: relro_end_v - vaddrs[first], p_align: 1))
     if has_tls:
         var first: i64 = -1
         var last: i64 = -1

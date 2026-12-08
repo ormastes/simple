@@ -1,0 +1,58 @@
+# @tag:in-development
+# @req REQ-SSPEC-APP
+# design: doc/05_design/app/debug_session_broker/design.md ; brief: impl_brief.md (item C)
+# Written FIRST (TDD). Expected RED until src/app/debug_broker/selection.spl lands.
+use std.spec.{describe, it, expect}
+use app.debug_broker.selection.{
+    SelectionInputV1, select_session, ModeInputV1, DebugModeV1, select_mode,
+    ResourceKindV1, classify_inspect_resource,
+}
+
+fn sel(explicit: text, qid: text, task_d: text, task_s: text, current: text) -> SelectionInputV1:
+    SelectionInputV1(explicit_daemon: explicit, qualified_id: qid, task_daemon: task_d, task_session: task_s, current_daemon: current)
+
+fn mode(bg: bool, inter: bool, ci: bool, env_ci: text, agent: bool, in_tty: bool, out_tty: bool) -> ModeInputV1:
+    ModeInputV1(flag_bg: bg, flag_interactive: inter, flag_ci: ci, env_ci: env_ci, agent_ctx: agent, stdin_tty: in_tty, stdout_tty: out_tty)
+
+describe "debug broker session selection order":
+    it "requires an explicit daemon and a qualified id to agree":
+        match select_session(sel("lab", "host/d17", "", "", "host")):
+            case Ok(_): expect("mismatch accepted").to_equal("")
+            case Err(reason): expect(reason.contains("mismatch")).to_equal(true)
+        match select_session(sel("host", "host/d17", "", "", "lab")):
+            case Err(reason): expect(reason).to_equal("")
+            case Ok(s): expect(s.daemon).to_equal("host")
+
+    it "prefers qualified id over task context over local default":
+        match select_session(sel("", "host/d17", "lab", "lab/t9", "other")):
+            case Err(reason): expect(reason).to_equal("")
+            case Ok(s): expect(s.session).to_equal("host/d17")
+        match select_session(sel("", "", "lab", "lab/t9", "other")):
+            case Err(reason): expect(reason).to_equal("")
+            case Ok(s): expect(s.session).to_equal("lab/t9")
+        match select_session(sel("", "", "", "", "other")):
+            case Err(reason): expect(reason).to_equal("")
+            case Ok(s):
+                expect(s.daemon).to_equal("other")
+                expect(s.session).to_equal("")
+
+describe "debug mode auto-select":
+    it "orders explicit flag > CI env > agent context > tty > script":
+        expect(select_mode(mode(false, true, false, "true", true, false, false)).unwrap() == DebugModeV1.Interactive).to_equal(true)
+        expect(select_mode(mode(false, false, false, "true", true, true, true)).unwrap() == DebugModeV1.Ci).to_equal(true)
+        expect(select_mode(mode(false, false, false, "false", true, true, true)).unwrap() == DebugModeV1.Background).to_equal(true)
+        expect(select_mode(mode(false, false, false, "", false, true, true)).unwrap() == DebugModeV1.Interactive).to_equal(true)
+
+    it "never treats a missing TTY alone as an agent":
+        expect(select_mode(mode(false, false, false, "", false, false, false)).unwrap() == DebugModeV1.Script).to_equal(true)
+
+    it "rejects two explicit mode flags":
+        expect(select_mode(mode(true, true, false, "", false, true, true)).is_err()).to_equal(true)
+
+describe "inspect resource disambiguation":
+    it "treats a grammar-valid id that is not on disk as a session and everything else as a bundle":
+        expect(classify_inspect_resource("host/d17", false, false) == ResourceKindV1.SessionRef).to_equal(true)
+        expect(classify_inspect_resource("host/d17", false, true) == ResourceKindV1.BundlePath).to_equal(true)
+        expect(classify_inspect_resource("out/bundle", false, false) == ResourceKindV1.BundlePath).to_equal(true)
+        # --session escape forces the session reading even when a same-named path exists
+        expect(classify_inspect_resource("host/d17", true, true) == ResourceKindV1.SessionRef).to_equal(true)

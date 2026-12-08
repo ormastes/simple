@@ -7,6 +7,8 @@ No charset is inferred from POSIX, environment variables or locale.
 """
 use std.nogc_async_mut.io_runtime.{env_get_nullable, env_set_process, env_remove_process}
 use std.nogc_sync_mut.sffi.env.{env_cwd_nullable_raw}
+use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_end}
+use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
 use std.nogc_async_mut.sosix.text_boundary.{sosix_require_environment_text_provider}
 use std.nogc_sync_mut.io.external_text_io.{TextIoError, io_text_error_message}
 use std.nogc_async_mut.sosix.text_boundary.{sosix_admit_utf8, sosix_admit_c_string}
@@ -22,11 +24,61 @@ fn sosix_env_get_checked(key: text) -> Result<text?, TextIoError>:
         return Ok(Some(value))
     Ok(nil)
 
+# Admission (UTF-8 widening, scalar validation, ExternalText) builds byte
+# arrays and a Result per lookup and keeps none of them: the admitted text is
+# the caller's key and the provider's value carrier. Outside a transient scope
+# the no-GC runtime never frees that scratch: 54 objects / ~20 KiB per native
+# read (doc/08_tracking/bug/native_build_worker_rss_growth_tip_builder_2026-12-07.md §6).
+# So each admission runs in its own scratch scope and only its verdict leaves.
+# The provider read stays outside, so the returned value is ordinary heap.
+# Under a caller's scope, or when no scope opens, the plain path runs; a
+# refused admission also re-runs plain so the panic carries its message.
+# Lookups run plain until one runs with no scope active, so any table the
+# admission fills lazily is persistent before a scope could free it.
+var _sosix_env_scratch_warm: bool = false
+
+fn _sosix_env_admit_key_ok(key: text) -> bool:
+    match sosix_admit_c_string(key, true):
+        case Ok(_):
+            match sosix_require_environment_text_provider():
+                case Ok(_): true
+                case Err(_): false
+        case Err(_): false
+
+fn _sosix_env_admit_value_ok(value: text) -> bool:
+    match sosix_admit_utf8(value):
+        case Ok(_): true
+        case Err(_): false
+
+# True only when a fresh scratch scope admitted `value` (key when `is_key`).
+fn _sosix_env_scratch_admits(value: text, is_key: bool) -> bool:
+    if transient_array_scope_state_v1() != 0 or not transient_scope_begin():
+        return false
+    val ok = if is_key: _sosix_env_admit_key_ok(value) else: _sosix_env_admit_value_ok(value)
+    val ended = transient_scope_end()
+    ok and ended
+
 fn sosix_env_get_nullable(key: text) -> text?:
+    if not _sosix_env_scratch_warm:
+        val first = _sosix_env_get_nullable_plain(key)
+        # Under a caller's scope the warm-up itself would be freed with it.
+        if transient_array_scope_state_v1() == 0:
+            _sosix_env_scratch_warm = true
+        return first
+    if not _sosix_env_scratch_admits(key, true):
+        return _sosix_env_get_nullable_plain(key)
+    val raw = env_get_nullable(key)
+    if val present = raw:
+        if not _sosix_env_scratch_admits(present, false):
+            return _sosix_env_get_nullable_plain(key)
+        return Some(present)
+    # Absent: the provider's own absence, as the plain path returns it.
+    raw
+
+fn _sosix_env_get_nullable_plain(key: text) -> text?:
     match sosix_env_get_checked(key):
         case Ok(value): value
         case Err(error): panic(io_text_error_message(error))
-
 fn sosix_env_get(key: text) -> text:
     sosix_env_get_nullable(key) ?? ""
 

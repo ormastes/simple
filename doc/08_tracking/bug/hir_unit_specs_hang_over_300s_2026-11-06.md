@@ -1,5 +1,6 @@
 # HIR unit specs run longer than 300 s (hang) on the seed
 
+- **Status:** wait-verify (bitfield hang fix verified; heavy HIR specs gated on native/fast runner)
 - **Found:** 2026-11-06 during the W2b before/after directory runs (data plan W2b).
 - **Seed:** a Rust seed built from release `4d7dda0c117`, which includes the W2a change.
 - **Tree:** the unmodified base `4d7dda0c117`, so the hangs are pre-existing and do not come from W2b.
@@ -88,3 +89,10 @@ identity, not codegen.
 `flat_pool_codec_roundtrip_spec` 18/18 and `bitfield_bare_width_spec` 4/4 pass.
 `decl_metadata_lifetime_spec` (1 failure) and `facet_flat_decl_codec_spec`
 (2 failures) fail identically with and without this change.
+
+## ARM64 Audit (2026-12-08, A2-V3)
+
+- `test/01_unit/compiler/parser/bitfield_bare_width_spec.spl`: `4/4 PASS` (interpreter mode, ARM64).
+- `test/01_unit/compiler/hir/field_index_erased_receiver_spec.spl`: timed out at 60s (`exit 124`) in seed interpreter (shells out to `native-build`).
+- `test/01_unit/compiler/hir/module_surface_semantic_projection_spec.spl`: timed out at 60s (`exit 124`) in seed interpreter (full frontend load).
+- Disposition: `wait-verify` (gated on Stage-2/3 native verification of the two heavy specs).

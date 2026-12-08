@@ -33,6 +33,8 @@ use compiler.common.diagnostics.span.{Span}
 use compiler.common.diagnostics.diagnostic_v1.{DiagnosticV1, DiagnosticFix, DiagnosticFixConfidence}
 use compiler.common.diagnostics.severity.{Severity}
 use compiler.common.visibility.{effective_visibility}
+use compiler.hir.abi_interface.{HirInterfaceSchemaBundleV1, HirCtorSchemaV1,
+    HirCtorFieldSchemaV1, HirCallableReadinessSchemaV1}
 use std.nogc_sync_mut.io_runtime.{env_get_opt}
 
 pub val E_ATTR_REQUIRED_UNINIT = "E_ATTR_REQUIRED_UNINIT"
@@ -46,8 +48,29 @@ pub val E_INIT_CAPABILITY_ESCAPE = "E_INIT_CAPABILITY_ESCAPE"
 # PROVISIONAL, default off: E_INIT_CAPABILITY_ESCAPE runs only when this is "on".
 pub val INIT_CAPABILITY_ESCAPE_ENV = "SIMPLE_INIT_CAPABILITY_ESCAPE"
 
+# Cached latch for init_capability_escape_enabled_v1():
+# 0 = unread, 1 = off (default), 2 = on.
+var _init_capability_escape_state: i64 = 0
+
+fn init_capability_escape_rank_v1(raw: text) -> i64:
+    if raw == "on":
+        return 2
+    1
+
+pub fn init_capability_escape_mode_reload_v1():
+    _init_capability_escape_state = init_capability_escape_rank_v1(env_get_opt(INIT_CAPABILITY_ESCAPE_ENV) ?? "")
+
+pub fn init_capability_escape_mode_v1() -> text:
+    if _init_capability_escape_state == 0:
+        init_capability_escape_mode_reload_v1()
+    if _init_capability_escape_state == 2:
+        return "on"
+    "off"
+
 fn init_capability_escape_enabled_v1() -> bool:
-    (env_get_opt(INIT_CAPABILITY_ESCAPE_ENV) ?? "") == "on"
+    if _init_capability_escape_state == 0:
+        init_capability_escape_mode_reload_v1()
+    _init_capability_escape_state == 2
 
 # Library-level async producer binding (plan section 3.1 fallback): the
 # construction argument is a call to this name. P3 replaces the name with the
@@ -98,6 +121,12 @@ pub struct RequiredInitFieldV1:
     type_key: text
     type_: HirType
     span: Span
+    # reason: retains field default bit for imported constructor validation
+    @allow(primitive_api)
+    has_default: bool = false
+    # reason: fails closed when constructor field schema metadata is absent
+    @allow(primitive_api)
+    schema_known: bool = true
 
 pub struct RequiredInitClassV1:
     name: text
@@ -108,6 +137,16 @@ pub struct RequiredInitClassV1:
     tree: text
     fields: [RequiredInitFieldV1]
     span: Span
+    # reason: fails closed when constructor schema metadata is absent
+    @allow(primitive_api)
+    schema_known: bool = true
+    # reason: distinguishes callable readiness contracts from constructor entries
+    @allow(primitive_api)
+    is_callable_contract: bool = false
+    requires_ready_fields: [text] = []
+    param_names: [text] = []
+    method_readiness: Dict<text, [text]> = {}
+    method_param_names: Dict<text, [text]> = {}
 
 pub struct RequiredInitDiagnosticV1:
     code: text
@@ -137,6 +176,18 @@ pub fn hir_async_immutable_attr_v1(attributes: [Attribute]) -> (bool, [text]):
                     names.push(name)
             return (true, names)
     (false, [])
+
+# `@requires_ready("f", ...)` or `@requires_ready("param.f", ...)` on a
+# function, method, or trait declaration.
+pub fn hir_requires_ready_attr_v1(attributes: [Attribute]) -> [text]:
+    var names: [text] = []
+    for attr in attributes:
+        if attr.name == "requires_ready":
+            for arg in attr.args:
+                val name = extract_string_arg(arg)
+                if name.len() > 0 and not required_init_contains_v1(names, name):
+                    names.push(name)
+    names
 
 # Canonical key of a declared field type, for the same-name/same-type rule.
 fn required_init_type_key_v1(symbols: SymbolTable, ty: HirType) -> text:
@@ -174,13 +225,23 @@ fn required_init_is_optional_v1(ty: HirType) -> bool:
         case HirTypeKind.Optional(_): true
         case _: false
 
-# Accepts the declared field name and default bit shared by local HIR and imported surfaces.
+# reason: accepts the declared field name and default bit shared by local HIR and imported surfaces
 @allow(primitive_api)
 pub fn hir_required_init_field_v1(symbols: SymbolTable, name: text, type_: HirType,
                                   has_default: bool) -> RequiredInitFieldV1:
     RequiredInitFieldV1(name: name,
         required: (not has_default) and (not required_init_is_optional_v1(type_)),
-        type_key: required_init_type_key_v1(symbols, type_), type_: type_, span: type_.span)
+        type_key: required_init_type_key_v1(symbols, type_), type_: type_, span: type_.span,
+        has_default: has_default, schema_known: true)
+
+# reason: scalar flags preserve field default and schema-completeness across module surfaces and cached interfaces
+@allow(primitive_api)
+pub fn hir_required_init_field_with_schema_v1(symbols: SymbolTable, name: text, type_: HirType,
+                                              has_default: bool, schema_known: bool) -> RequiredInitFieldV1:
+    RequiredInitFieldV1(name: name,
+        required: (not schema_known) or ((not has_default) and (not required_init_is_optional_v1(type_))),
+        type_key: required_init_type_key_v1(symbols, type_), type_: type_, span: type_.span,
+        has_default: has_default, schema_known: schema_known)
 
 fn required_init_fields_v1(symbols: SymbolTable, fields: [HirField]) -> [RequiredInitFieldV1]:
     var out: [RequiredInitFieldV1] = []
@@ -290,6 +351,7 @@ class RequiredInitCollectorV1:
     ready_names: Dict<i64, [text]> = {}
     # The function being visited is a `me` method: its `self` is mutable state.
     in_me_method: bool = false
+    callable_contracts: Dict<i64, RequiredInitClassV1> = {}
 
     fn async_binding_symbol(e: HirExpr) -> HirSymbol?:
         match e.kind:
@@ -305,7 +367,16 @@ class RequiredInitCollectorV1:
             case _: None
 
     fn is_async_binding(e: HirExpr) -> bool:
-        self.async_binding_symbol(e).?
+        match e.kind:
+            case HirExprKind.Call(callee, _, _):
+                val callee_id = self.direct_callee_symbol(callee)
+                if callee_id < 0:
+                    return false
+                if val present = self.symbols.get_symbol_raw(callee_id):
+                    val sym: HirSymbol = present
+                    return sym.name == REQUIRED_INIT_ASYNC_BINDING_NAME
+                false
+            case _: false
 
     fn async_binding_return_type(e: HirExpr) -> HirType?:
         if val binding = self.async_binding_symbol(e):
@@ -354,6 +425,12 @@ class RequiredInitCollectorV1:
     # argument supplies every field the site does not name.
     me check_site(cls: RequiredInitClassV1, supplied: [(text, HirExpr)], has_spread: bool, span: Span):
         self.sites_judged = self.sites_judged + 1
+        if not cls.schema_known:
+            self.report(E_ATTR_REQUIRED_UNINIT, cls, "", span,
+                "constructor schema metadata for `{cls.name}` is missing or legacy; cannot verify field defaults or readiness safely",
+                [required_init_fix_v1("required_init:schema:{cls.name}",
+                    "recompile `{cls.name}` owner to emit complete constructor schema metadata")])
+            return
         var supplied_names: [text] = []
         for entry in supplied:
             supplied_names.push(entry.0)
@@ -495,10 +572,118 @@ class RequiredInitCollectorV1:
             case _: -1
 
     fn pending_origin_of(e: HirExpr) -> i64:
-        val local_id = self.local_symbol_of(e)
-        if self.pending_origins.contains_key(local_id):
-            return self.pending_origins[local_id]
+        var cursor = e
+        var steps = 0
+        while steps < 16:
+            steps = steps + 1
+            val local_id = self.local_symbol_of(cursor)
+            if local_id >= 0:
+                if self.pending_origins.contains_key(local_id):
+                    return self.pending_origins[local_id]
+                return -1
+            match cursor.kind:
+                case HirExprKind.MethodCall(recv, method_name, args, _):
+                    if method_name == "immutable" and args.len() == 0:
+                        cursor = recv
+                    else:
+                        return -1
+                case _:
+                    return -1
         -1
+
+    fn is_field_ready_for_origin(origin: i64, field_name: text) -> bool:
+        if origin < 0 or not self.pending_names.contains_key(origin):
+            return true
+        if not required_init_contains_v1(self.pending_names[origin], field_name):
+            return true
+        self.ready_names.contains_key(origin) and required_init_contains_v1(self.ready_names[origin], field_name)
+
+    me report_not_ready_field(cls: RequiredInitClassV1, field_name: text, span: Span, reason: text):
+        self.report(E_ATTR_NOT_READY, cls, field_name, span, reason,
+            [required_init_fix_v1("required_init:await:{field_name}",
+                "suspend explicitly: `await <node>.{field_name}`"),
+             required_init_fix_v1("required_init:sync-bind:{field_name}",
+                "initialize `{field_name}` synchronously at the construction")])
+
+    me check_method_contract(owner_cls: RequiredInitClassV1, method_name: text, recv: HirExpr, args: [HirCallArg], span: Span):
+        if not owner_cls.schema_known:
+            val recv_origin = self.pending_origin_of(recv)
+            if recv_origin >= 0 and self.pending_names.contains_key(recv_origin):
+                val rcls = self.pending_class[recv_origin]
+                for pf in self.pending_names[recv_origin]:
+                    if not self.is_field_ready_for_origin(recv_origin, pf):
+                        self.report_not_ready_field(rcls, pf, span,
+                            "method `{owner_cls.name}.{method_name}` lacks readiness schema; `{rcls.name}.{pf}` must be awaited first")
+            for arg in args:
+                val arg_origin = self.pending_origin_of(arg.value)
+                if arg_origin >= 0 and self.pending_names.contains_key(arg_origin):
+                    val acls = self.pending_class[arg_origin]
+                    for pf in self.pending_names[arg_origin]:
+                        if not self.is_field_ready_for_origin(arg_origin, pf):
+                            self.report_not_ready_field(acls, pf, arg.value.span,
+                                "method `{owner_cls.name}.{method_name}` lacks readiness schema; `{acls.name}.{pf}` must be awaited first")
+            return
+        if not owner_cls.method_readiness.contains_key(method_name):
+            return
+        val pnames = owner_cls.method_param_names.get(method_name) ?? []
+        val recv_origin = self.pending_origin_of(recv)
+        for req_spec in owner_cls.method_readiness[method_name]:
+            val dot_idx = req_spec.index_of(".")
+            if dot_idx >= 0:
+                val target_param = req_spec.substring(0, dot_idx)
+                val target_field = req_spec.substring(dot_idx + 1)
+                var idx = 0
+                for arg in args:
+                    var matches_param = false
+                    if arg.has_name and arg.name == target_param:
+                        matches_param = true
+                    elif (not arg.has_name) and idx < pnames.len() and pnames[idx] == target_param:
+                        matches_param = true
+                    if matches_param:
+                        val arg_origin = self.pending_origin_of(arg.value)
+                        if arg_origin >= 0 and not self.is_field_ready_for_origin(arg_origin, target_field):
+                            val acls = self.pending_class[arg_origin]
+                            self.report_not_ready_field(acls, target_field, arg.value.span,
+                                "`{acls.name}.{target_field}` is bound to an async producer and must be awaited before calling `{owner_cls.name}.{method_name}`")
+                    idx = idx + 1
+            elif recv_origin >= 0 and not self.is_field_ready_for_origin(recv_origin, req_spec):
+                val rcls = self.pending_class[recv_origin]
+                self.report_not_ready_field(rcls, req_spec, span,
+                    "`{rcls.name}.{req_spec}` is bound to an async producer and must be awaited before calling `.{method_name}()`")
+
+    me check_callable_readiness(contract: RequiredInitClassV1, args: [HirCallArg], span: Span):
+        if not contract.schema_known:
+            for arg in args:
+                val origin = self.pending_origin_of(arg.value)
+                if origin >= 0 and self.pending_names.contains_key(origin):
+                    val cls = self.pending_class[origin]
+                    for pf in self.pending_names[origin]:
+                        if not self.is_field_ready_for_origin(origin, pf):
+                            self.report_not_ready_field(cls, pf, arg.value.span,
+                                "callable `{contract.name}` lacks interface readiness schema; `{cls.name}.{pf}` cannot be passed without prior `await`")
+            return
+        for req_spec in contract.requires_ready_fields:
+            var target_param = ""
+            var target_field = req_spec
+            val dot_idx = req_spec.index_of(".")
+            if dot_idx >= 0:
+                target_param = req_spec.substring(0, dot_idx)
+                target_field = req_spec.substring(dot_idx + 1)
+            var idx = 0
+            for arg in args:
+                var matches_param = target_param == ""
+                if not matches_param:
+                    if arg.has_name and arg.name == target_param:
+                        matches_param = true
+                    elif (not arg.has_name) and idx < contract.param_names.len() and contract.param_names[idx] == target_param:
+                        matches_param = true
+                if matches_param:
+                    val origin = self.pending_origin_of(arg.value)
+                    if origin >= 0 and not self.is_field_ready_for_origin(origin, target_field):
+                        val cls = self.pending_class[origin]
+                        self.report_not_ready_field(cls, target_field, arg.value.span,
+                            "`{cls.name}.{target_field}` is bound to an async producer and must be awaited before calling `{contract.name}`")
+                idx = idx + 1
 
 impl HirVisitor for RequiredInitCollectorV1:
     me on_expr(node: HirExpr):
@@ -520,10 +705,43 @@ impl HirVisitor for RequiredInitCollectorV1:
                     val supplied = self.supplied_from_args(cls, args)
                     val has_spread = required_init_args_have_spread_v1(args)
                     self.check_site(cls, supplied, has_spread, node.span)
-                elif val present = self.symbols.get_symbol_raw(callee_id):
-                    val sym: HirSymbol = present
-                    if sym.kind == SymbolKind.Class or sym.kind == SymbolKind.Struct:
-                        self.sites_unjudged = self.sites_unjudged + 1
+                else:
+                    if self.callable_contracts.contains_key(callee_id):
+                        self.check_callable_readiness(self.callable_contracts[callee_id], args, node.span)
+                    if val present = self.symbols.get_symbol_raw(callee_id):
+                        val sym: HirSymbol = present
+                        if sym.kind == SymbolKind.Class or sym.kind == SymbolKind.Struct:
+                            self.sites_unjudged = self.sites_unjudged + 1
+            case HirExprKind.MethodCall(recv, method_name, args, resolution):
+                val origin = self.pending_origin_of(recv)
+                var checked_owner_id: i64 = -1
+                if origin >= 0 and self.pending_names.contains_key(origin):
+                    val cls = self.pending_class[origin]
+                    if args.len() == 0 and (method_name == "snapshot" or method_name == "frozen_copy"):
+                        for pf in self.pending_names[origin]:
+                            if not self.is_field_ready_for_origin(origin, pf):
+                                self.report_not_ready_field(cls, pf, node.span,
+                                    "`{cls.name}.{pf}` is bound to an async producer and must be awaited before `.{method_name}()`")
+                    elif cls.method_readiness.contains_key(method_name) or not cls.schema_known:
+                        self.check_method_contract(cls, method_name, recv, args, node.span)
+                        checked_owner_id = cls.symbol_id
+                match resolution:
+                    case MethodResolution.InstanceMethod(owner_sym, m_sym):
+                        if self.callable_contracts.contains_key(m_sym.id):
+                            self.check_callable_readiness(self.callable_contracts[m_sym.id], args, node.span)
+                        if owner_sym.id != checked_owner_id and self.class_of_symbol.contains_key(owner_sym.id):
+                            self.check_method_contract(self.class_of_symbol[owner_sym.id], method_name, recv, args, node.span)
+                    case MethodResolution.StaticMethod(owner_sym2, m_sym2):
+                        if self.callable_contracts.contains_key(m_sym2.id):
+                            self.check_callable_readiness(self.callable_contracts[m_sym2.id], args, node.span)
+                        if owner_sym2.id != checked_owner_id and self.class_of_symbol.contains_key(owner_sym2.id):
+                            self.check_method_contract(self.class_of_symbol[owner_sym2.id], method_name, recv, args, node.span)
+                    case MethodResolution.TraitMethod(trait_sym, m_sym3):
+                        if self.callable_contracts.contains_key(m_sym3.id):
+                            self.check_callable_readiness(self.callable_contracts[m_sym3.id], args, node.span)
+                        if self.class_of_symbol.contains_key(trait_sym.id):
+                            self.check_method_contract(self.class_of_symbol[trait_sym.id], method_name, recv, args, node.span)
+                    case _: ()
             case HirExprKind.Await(inner):
                 # The operand is visited next (pre-order): `await n.f` is the
                 # explicit suspension that proves `f` ready.
@@ -600,53 +818,230 @@ fn required_init_tree_conflicts_v1(module_path: text, classes: [RequiredInitClas
                 seen_class[key] = cls
                 seen_span[key] = f.span
 
+# Build imported constructor & callable readiness entries from a verified cached interface schema bundle.
+# reason: accepts explicit module path for visibility attribution when adapting decoded ABI schemas
+@allow(primitive_api)
+pub fn hir_required_init_classes_from_schema_v1(symbols: SymbolTable, module: HirModule,
+        bundle: HirInterfaceSchemaBundleV1, module_path: text) -> Dict<i64, RequiredInitClassV1>:
+    var out: Dict<i64, RequiredInitClassV1> = {}
+    var ctor_by_name: Dict<text, HirCtorSchemaV1> = {}
+    if bundle.schema_facts_present:
+        for c in bundle.constructors:
+            ctor_by_name[c.name] = c
+    for cls in module.classes.values():
+        var req_fields: [RequiredInitFieldV1] = []
+        var schema_ok = bundle.schema_facts_present and ctor_by_name.contains_key(cls.name)
+        var eff_pub = effective_visibility(cls.name, module_path, cls.is_public)
+        var async_en = false
+        var async_fs: [text] = []
+        var tree = ""
+        if schema_ok:
+            val ctor = ctor_by_name[cls.name]
+            schema_ok = ctor.schema_facts_present
+            eff_pub = ctor.effective_public
+            async_en = ctor.async_enabled
+            async_fs = ctor.async_fields
+            tree = ctor.tree
+            var f_by_name: Dict<text, HirCtorFieldSchemaV1> = {}
+            for sf in ctor.fields:
+                f_by_name[sf.name] = sf
+            for raw_f in cls.fields:
+                val hf: HirField = raw_f
+                if f_by_name.contains_key(hf.name):
+                    val sf = f_by_name[hf.name]
+                    val f_ok = sf.has_default_known and sf.required_known
+                    req_fields.push(hir_required_init_field_with_schema_v1(symbols, hf.name, hf.type_, sf.has_default, f_ok))
+                else:
+                    schema_ok = false
+                    req_fields.push(hir_required_init_field_with_schema_v1(symbols, hf.name, hf.type_, false, false))
+        else:
+            for raw_f in cls.fields:
+                val hf: HirField = raw_f
+                req_fields.push(hir_required_init_field_with_schema_v1(symbols, hf.name, hf.type_, false, false))
+        out[cls.symbol.id] = RequiredInitClassV1(
+            name: cls.name, symbol_id: cls.symbol.id, public: eff_pub,
+            async_enabled: async_en, async_fields: async_fs, tree: tree,
+            fields: req_fields, span: cls.span, schema_known: schema_ok)
+    for st in module.structs.values():
+        var req_fields: [RequiredInitFieldV1] = []
+        var schema_ok = bundle.schema_facts_present and ctor_by_name.contains_key(st.name)
+        var eff_pub = effective_visibility(st.name, module_path, st.is_public)
+        if schema_ok:
+            val ctor = ctor_by_name[st.name]
+            schema_ok = ctor.schema_facts_present
+            eff_pub = ctor.effective_public
+            var f_by_name: Dict<text, HirCtorFieldSchemaV1> = {}
+            for sf in ctor.fields:
+                f_by_name[sf.name] = sf
+            for raw_f in st.fields:
+                val hf: HirField = raw_f
+                if f_by_name.contains_key(hf.name):
+                    val sf = f_by_name[hf.name]
+                    val f_ok = sf.has_default_known and sf.required_known
+                    req_fields.push(hir_required_init_field_with_schema_v1(symbols, hf.name, hf.type_, sf.has_default, f_ok))
+                else:
+                    schema_ok = false
+                    req_fields.push(hir_required_init_field_with_schema_v1(symbols, hf.name, hf.type_, false, false))
+        else:
+            for raw_f in st.fields:
+                val hf: HirField = raw_f
+                req_fields.push(hir_required_init_field_with_schema_v1(symbols, hf.name, hf.type_, false, false))
+        out[st.symbol.id] = RequiredInitClassV1(
+            name: st.name, symbol_id: st.symbol.id, public: eff_pub,
+            async_enabled: false, async_fields: [], tree: "",
+            fields: req_fields, span: st.span, schema_known: schema_ok)
+    var call_by_name: Dict<text, HirCallableReadinessSchemaV1> = {}
+    if bundle.schema_facts_present:
+        for cr in bundle.callables:
+            call_by_name[cr.name] = cr
+    for func in module.functions.values():
+        if bundle.schema_facts_present and call_by_name.contains_key(func.name):
+            val cr = call_by_name[func.name]
+            if cr.requires_ready_fields.len() > 0 or not cr.schema_facts_present:
+                out[func.symbol.id] = RequiredInitClassV1(
+                    name: func.name, symbol_id: func.symbol.id, public: func.is_public,
+                    async_enabled: false, async_fields: [], tree: "", fields: [],
+                    span: func.span, schema_known: cr.schema_facts_present,
+                    is_callable_contract: true,
+                    requires_ready_fields: cr.requires_ready_fields,
+                    param_names: cr.param_names)
+        elif (not bundle.schema_facts_present) or func.is_public:
+            out[func.symbol.id] = RequiredInitClassV1(
+                name: func.name, symbol_id: func.symbol.id, public: func.is_public,
+                async_enabled: false, async_fields: [], tree: "", fields: [],
+                span: func.span, schema_known: false,
+                is_callable_contract: true,
+                requires_ready_fields: [],
+                param_names: [])
+    out
+
 # Local-only verifier entry used by focused callers without module surfaces.
 pub fn hir_required_field_init_check_v1(module_name: text, module_path: text, symbols: SymbolTable,
                                         parser_classes: Dict<text, ParserClass>,
                                         classes: Dict<SymbolId, HirClass>,
                                         structs: Dict<SymbolId, HirStruct>,
                                         functions: Dict<SymbolId, HirFunction>) -> RequiredInitReportV1:
+    init_capability_escape_mode_reload_v1()
     val imported_classes: Dict<i64, RequiredInitClassV1> = {}
     hir_required_field_init_check_with_imports_v1(module_name, module_path, symbols,
         parser_classes, classes, structs, functions, imported_classes)
 
 # Walk function bodies in name and symbol order, as in attr_access_sites.
-# Accepts the original module name and path for source-derived visibility and diagnostics.
+# reason: accepts explicit module name, path, and optional parser function/impl metadata for visibility and readiness checks
 @allow(primitive_api)
 pub fn hir_required_field_init_check_with_imports_v1(module_name: text, module_path: text,
         symbols: SymbolTable, parser_classes: Dict<text, ParserClass>,
         classes: Dict<SymbolId, HirClass>, structs: Dict<SymbolId, HirStruct>,
         functions: Dict<SymbolId, HirFunction>,
-        imported_classes: Dict<i64, RequiredInitClassV1>) -> RequiredInitReportV1:
+        imported_classes: Dict<i64, RequiredInitClassV1>,
+        parser_functions: Dict<text, ParserFunction> = {},
+        parser_impls: [Impl] = []) -> RequiredInitReportV1:
     var class_of_symbol: Dict<i64, RequiredInitClassV1> = {}
+    var callable_contracts: Dict<i64, RequiredInitClassV1> = {}
     for symbol_id in imported_classes.keys():
-        class_of_symbol[symbol_id] = imported_classes[symbol_id]
+        val entry = imported_classes[symbol_id]
+        if entry.is_callable_contract:
+            callable_contracts[symbol_id] = entry
+        else:
+            class_of_symbol[symbol_id] = entry
+    for func in functions.values():
+        if parser_functions.contains_key(func.name):
+            val pfn = parser_functions[func.name]
+            val reqs = hir_requires_ready_attr_v1(pfn.attributes)
+            if reqs.len() > 0:
+                var pnames: [text] = []
+                for rp in func.params:
+                    val hp: HirParam = rp
+                    pnames.push(hp.name)
+                callable_contracts[func.symbol.id] = RequiredInitClassV1(
+                    name: func.name, symbol_id: func.symbol.id, public: func.is_public,
+                    async_enabled: false, async_fields: [], tree: "", fields: [],
+                    span: func.span, schema_known: true, is_callable_contract: true,
+                    requires_ready_fields: reqs, param_names: pnames)
+    var impl_method_readiness: Dict<text, Dict<text, [text]>> = {}
+    var impl_method_params: Dict<text, Dict<text, [text]>> = {}
+    for raw_impl in parser_impls:
+        val imp: Impl = raw_impl
+        val target_name = parser_type_kind_named_name(imp.type_.kind)
+        if target_name != "":
+            var mr_map: Dict<text, [text]> = if impl_method_readiness.contains_key(target_name):
+                impl_method_readiness[target_name]
+            else:
+                {}
+            var mp_map: Dict<text, [text]> = if impl_method_params.contains_key(target_name):
+                impl_method_params[target_name]
+            else:
+                {}
+            for m_name in imp.methods.keys():
+                val im: ParserFunction = imp.methods[m_name]
+                val m_reqs = hir_requires_ready_attr_v1(im.attributes)
+                if m_reqs.len() > 0:
+                    mr_map[m_name] = m_reqs
+                    var impnames: [text] = []
+                    for raw_mp in im.params:
+                        val mp: Param = raw_mp
+                        impnames.push(mp.name)
+                    mp_map[m_name] = impnames
+            impl_method_readiness[target_name] = mr_map
+            impl_method_params[target_name] = mp_map
     var declared: [RequiredInitClassV1] = []
     for cls in classes.values():
         var async_enabled = false
         var async_fields: [text] = []
         var tree = ""
+        var method_readiness: Dict<text, [text]> = if impl_method_readiness.contains_key(cls.name):
+            impl_method_readiness[cls.name]
+        else:
+            {}
+        var method_param_names: Dict<text, [text]> = if impl_method_params.contains_key(cls.name):
+            impl_method_params[cls.name]
+        else:
+            {}
         if parser_classes.contains_key(cls.name):
-            val attrs = parser_classes[cls.name].attributes
+            val pcls = parser_classes[cls.name]
+            val attrs = pcls.attributes
             val marked = hir_async_immutable_attr_v1(attrs)
             async_enabled = marked.0
             async_fields = marked.1
             tree = hir_node_tree_attr_v1(attrs)
+            for m_name in pcls.methods.keys():
+                val pm: ParserFunction = pcls.methods[m_name]
+                val m_reqs = hir_requires_ready_attr_v1(pm.attributes)
+                if m_reqs.len() > 0:
+                    method_readiness[m_name] = m_reqs
+                    var mpnames: [text] = []
+                    for raw_mp in pm.params:
+                        val mp: Param = raw_mp
+                        mpnames.push(mp.name)
+                    method_param_names[m_name] = mpnames
         val meta = RequiredInitClassV1(name: cls.name, symbol_id: cls.symbol.id,
             public: effective_visibility(cls.name, module_path, cls.is_public),
             async_enabled: async_enabled, async_fields: async_fields, tree: tree,
-            fields: required_init_fields_v1(symbols, cls.fields), span: cls.span)
+            fields: required_init_fields_v1(symbols, cls.fields), span: cls.span,
+            method_readiness: method_readiness,
+            method_param_names: method_param_names)
         class_of_symbol[cls.symbol.id] = meta
         declared.push(meta)
     for st in structs.values():
+        val st_mr: Dict<text, [text]> = if impl_method_readiness.contains_key(st.name):
+            impl_method_readiness[st.name]
+        else:
+            {}
+        val st_mp: Dict<text, [text]> = if impl_method_params.contains_key(st.name):
+            impl_method_params[st.name]
+        else:
+            {}
         val meta = RequiredInitClassV1(name: st.name, symbol_id: st.symbol.id,
             public: effective_visibility(st.name, module_path, st.is_public),
             async_enabled: false, async_fields: [], tree: "",
-            fields: required_init_fields_v1(symbols, st.fields), span: st.span)
+            fields: required_init_fields_v1(symbols, st.fields), span: st.span,
+            method_readiness: st_mr,
+            method_param_names: st_mp)
         class_of_symbol[st.symbol.id] = meta
         declared.push(meta)
     var collector = RequiredInitCollectorV1(module_path: module_path, symbols: symbols,
-        class_of_symbol: class_of_symbol, rows: [], sites_judged: 0, sites_unjudged: 0)
+        class_of_symbol: class_of_symbol, rows: [], sites_judged: 0, sites_unjudged: 0,
+        callable_contracts: callable_contracts)
     required_init_tree_conflicts_v1(module_path, declared, collector)
     var order: [HirFunction] = []
     for f in functions.values():

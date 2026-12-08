@@ -1,6 +1,6 @@
 # Three nvme_gen_* specs exceed the test-runner per-file budget
 
-Status: OPEN. Filed 2026-09-01 by the NVMe matrix re-scoring change.
+Status: wait-verify
 Scope: `test/03_system/app/nvme_firmware/generated/` (generated; do not hand-edit).
 Owner of the fix: whoever owns the binding set in `src/app/nvme_spec_import/obligations.spl`.
 
@@ -137,3 +137,7 @@ Verified on Linux aarch64 (Rust seed `f43f68c218e`):
 - `SIMPLE_LIB=src bin/simple run examples/09_embedded/simpleos_nvme_fw/fw/task_pool_fail_closed_check.spl`: still fails fast with `error: semantic: examples/09_embedded/simpleos_nvme_fw/fw/task_pool_fail_closed_check.spl:52:9: method 'sq_effective_depth' not found on type 'NvmeQueues'`.
 - `SIMPLE_LIB=src bin/simple test test/03_system/app/nvme_firmware/generated/nvme_gen_status_code_reporting_spec.spl --mode=interpreter --clean --fail-fast`: runner honored `# @timeout_secs 1200` (`--timeout 1200`), but `nvme_multiblock_witness_check.spl` exceeded the 1200s budget on the Rust-seed interpreter (`reason=daemon-no-response budget_ms=1200000`, `20m4.188s`).
 - Status stays `fix-implemented-verification-pending` (budget scaling is implemented and prevention specs pass, but end-to-end `nvme_gen_*` execution remains blocked on `nvme_multiblock_witness_check.spl` runtime cost under the seed and the `NvmeQueues.sq_effective_depth` firmware defect, plus pure-Simple CLI unavailability here).
+
+## 2026-12-08 ARM64 Linux verification (A3-V2)
+
+- **Status:** `wait-verify` — `nvme_gen_budget_prevention_spec.spl` 6/6 PASS and `seed_timeout_directive_spec.spl` 1/1 PASS; `task_pool_fail_closed_check.spl` still fails fast on `NvmeQueues.sq_effective_depth`; full `nvme_gen_*` green awaits firmware fix and compiled self-hosted binary.

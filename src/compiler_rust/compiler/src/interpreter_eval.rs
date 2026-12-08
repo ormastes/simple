@@ -185,8 +185,13 @@ pub(crate) fn record_resolved_import_binding(importer: &str, local_name: &str, s
         entries.insert(local_name.to_owned(), binding);
     }
     let importer: Arc<str> = Arc::from(importer);
+    let glob = local_name == "*";
     for (local_name, binding) in entries {
-        crate::interpreter::record_owner_binding(Arc::clone(&importer), local_name, binding);
+        if glob {
+            crate::interpreter::record_owner_glob_binding(Arc::clone(&importer), local_name, binding);
+        } else {
+            crate::interpreter::record_owner_binding(Arc::clone(&importer), local_name, binding);
+        }
     }
 }
 

@@ -1,6 +1,7 @@
 # Resource wrapper double-close on a genuinely-acquired handle is untested (Image + FileLock)
 
-Status: RESOLVED for `Image` 2026-11-05 (verified 2026-11-25, see bottom);
+Status: wait-verify (2026-12-08 A3-V1: `image_sffi_resource_wrapper_spec.spl` 13/13 PASS and `file_lock_resource_wrapper_spec.spl` 6/6 PASS on `thor`; `SffiFileLock.close()` at `src/lib/nogc_sync_mut/sffi/io.spl:229` still plain `fn close()` and `rt_file_lock` unimplemented in interpreter — wait-verify/follow-up owner lane).
+RESOLVED for `Image` 2026-11-05 (verified 2026-11-25, see bottom);
 the `SffiFileLock.close()` mutation-persistence remainder noted in the
 2026-11-05 section is still open and tracked there.
 Status re-verified 2026-08-17 by source inspection (triage shard 01).

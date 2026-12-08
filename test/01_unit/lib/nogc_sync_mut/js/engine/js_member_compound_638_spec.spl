@@ -1,0 +1,60 @@
+# Regression tests for JS engine TODO #638:
+# JS tree-walker and bytecode-tier member compound ops (`o.n += 2; o.n++` from `{n: 1}` -> `4`).
+
+use std.spec.*
+use std.js.engine.js_error.{JsLogger, LogLevel}
+use std.js.engine.parser.{JsParser}
+use std.js.engine.interpreter_types.{js_to_string}
+use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter_exec.*
+use std.nogc_sync_mut.js.engine.runtime.{JsRuntime}
+
+fn eval_rt(source: text) -> text:
+    var rt = JsRuntime.new(JsLogger.new("js-638-spec", LogLevel.Error))
+    match rt.eval(source):
+        Ok(v): js_to_string(v)
+        Err(e): "ERR: {e.message}"
+
+fn eval_tier(source: text, bytecode: bool) -> text:
+    val logger = JsLogger.new("js-638-tier-spec", LogLevel.Error)
+    val interp = JsInterpreter.new(logger)
+    interp.setup_globals()
+    var cache = interp.bytecode
+    cache.enabled = bytecode
+    interp.bytecode = cache
+    match JsParser.new(source, logger).parse_program():
+        Ok(stmts):
+            match interp.execute(stmts):
+                Ok(_):
+                    match interp.lookup_global_value("r"):
+                        Some(v): js_to_string(v)
+                        None: "<no r>"
+                Err(e): "ERR: {e.message}"
+        Err(e): "PARSE-ERR: {e.message}"
+
+fn both_tiers(source: text) -> text:
+    val w = eval_tier(source, false)
+    val b = eval_tier(source, true)
+    if w == b:
+        return w
+    "DIFF walker={w} bytecode={b}"
+
+describe "JS engine member compound ops (#638)":
+    it "runs o.n += 2; o.n++ from {n: 1} to 4 in JsRuntime and bare JsInterpreter":
+        expect(eval_rt(r"var o = {n: 1}; o.n += 2; o.n++; o.n")).to_equal("4")
+        expect(eval_rt(r"var o = {n: 1}; var a = (o.n += 2); var b = o.n++; [a, b, o.n].join(',')")).to_equal("3,3,4")
+        expect(both_tiers(r"var o = {n: 1}; o.n += 2; o.n++; var r = o.n;")).to_equal("4")
+        expect(both_tiers(r"var o = {n: 1}; var a = (o.n += 2); var b = o.n++; var r = [a, b, o.n].join(',');")).to_equal("3,3,4")
+
+    it "agrees between tree-walker and bytecode tier inside functions and loops":
+        expect(both_tiers(r"function f() { var o = {n: 1}; o.n += 2; o.n++; return o.n; } var r = f();")).to_equal("4")
+        expect(both_tiers(r"function f() { var o = {n: 1}; var a = (o.n += 2); var b = o.n++; var c = ++o.n; var d = o.n--; var e = --o.n; return [a, b, c, d, e, o.n].join(','); } var r = f();")).to_equal("3,3,5,5,3,3")
+        expect(both_tiers(r"function f() { var o = {n: 1}; for (var i = 0; i < 3; i++) { o.n += 2; o.n++; } return o.n; } var r = f();")).to_equal("10")
+
+    it "handles computed members, arrays, single-eval keys, accessors, and string coercion":
+        expect(both_tiers(r"var o = {n: 1}; o['n'] += 2; o['n']++; ++o['n']; o['n'] -= 1; o['n']--; var r = o['n'];")).to_equal("3")
+        expect(both_tiers(r"var i = 0; var a = [1, 10]; a[i++] += 2; a[i++]++; var r = [a[0], a[1], i].join(',');")).to_equal("3,11,2")
+        expect(both_tiers(r"var c = 0; var o = {n: 1}; function getO() { c++; return o; } getO().n += 2; getO().n++; var r = [o.n, c].join(',');")).to_equal("4,2")
+        expect(both_tiers(r"var o = { _n: 1, get n() { return this._n; }, set n(v) { this._n = v; } }; o.n += 2; o.n++; var r = o.n;")).to_equal("4")
+        expect(both_tiers(r"var o = {n: '5'}; var old = o.n++; var r = [old, typeof old, o.n, typeof o.n].join(',');")).to_equal("5,number,6,number")
+        expect(both_tiers(r"var o = {a: 0, b: 1, c: null}; o.a ||= 5; o.b &&= 9; o.c ??= 12; var r = [o.a, o.b, o.c].join(',');")).to_equal("5,9,12")

@@ -92,7 +92,7 @@ this correction supersedes.
 - Date: 2026-08-31
 - Host: macOS aarch64 (aarch64-apple-darwin), `/Users/ormastes/simple`
 - Area: deploy slot + parser/grammar. **Not** `src/compiler/50.mir/**` or `src/compiler/20.hir/**`.
-- Status: FIX-IMPLEMENTED-VERIFICATION-PENDING (all source/launcher/wrapper defects fixed and covered by macOS contract tests 2026-11-26; Stage-4 macOS full-CLI deploy verification remains owned by the Stage-4 bootstrap pipeline). Two independent defects originally blocked the documented test path.
+- Status: wait-verify
 
 ## Binary identities (recorded, since slots are repointed mid-session)
 
@@ -289,3 +289,7 @@ Audited on macOS arm64 (`work/fix-macos-test-deploy-slot-20261126`):
    - Added and ran `test/01_unit/scripts/macos_deploy_slot_contract_test.shs`: RED (`FAIL: check 4: symlinked bin/simple generation launcher failed (got '')`, rc=1) -> GREEN (`PASS: 18 macOS deploy-slot contract checks`, rc=0).
    - Verified `PATH="/usr/bin:/bin:/usr/sbin:/sbin" sh scripts/check/check-deployed-simple-runnable.shs --selftest`: RED (`selftest: value-less --bin exited 127, expected 2`, rc=2) -> GREEN (`PASS — 8 selftest fixture(s) executed, all classified correctly`, rc=0).
 4. **Status**: `fix-implemented-verification-pending` (source, launcher, setup, and contract test fixes implemented; Stage-4 macOS full-CLI deploy + live test-runner execution remains part of the Stage-4 bootstrap pipeline).
+
+## 2026-12-08 ARM64 Linux verification (A3-V2)
+
+- **Status:** `wait-verify` — `unsafe_inline_body_parser_spec.spl` 5/5 PASS and `macos_deploy_slot_contract_test.shs` 18/18 PASS on ARM64 Linux; awaits Stage-4 macOS full-CLI deploy verification.

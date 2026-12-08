@@ -666,6 +666,8 @@ int64_t  rt_file_view_map_ro_open_v1(int64_t handle);
 int64_t  rt_file_view_map_ro_size_v1(int64_t map_handle);
 int64_t  rt_file_view_map_ro_read_slice_v1(int64_t map_handle, uint64_t offset, uint64_t length);
 int64_t  rt_file_view_map_ro_read_u32_le_v1(int64_t map_handle, uint64_t offset);
+int64_t  rt_file_view_map_ro_read_u64_le_v1(int64_t map_handle, uint64_t offset);
+int64_t  rt_file_view_map_ro_read_utf8_v1(int64_t map_handle, uint64_t offset, uint64_t byte_len);
 int8_t   rt_file_view_map_ro_close_v1(int64_t map_handle);
 int64_t  rt_pinned_archive_open_beneath_v1(int64_t root, int64_t path);
 int64_t  rt_pinned_archive_device_v1(int64_t handle);
@@ -1016,6 +1018,9 @@ int64_t  rt_enum_new_none(int32_t enum_id, int32_t discriminant, int64_t payload
 int64_t  rt_enum_id(int64_t value);
 int64_t  rt_enum_discriminant(int64_t value);
 int64_t  rt_enum_payload(int64_t value);
+/* Register enum `enum_id`'s compiler-generated render function
+ * (`__enum_to_text_*`: enum handle -> text); first registration wins. */
+void     rt_enum_register_renderer(int32_t enum_id, int64_t (*render)(int64_t));
 /* Free a compiler-proven dropped enum box; refuses (0) shared/scoped boxes. */
 int64_t  rt_enum_release_fresh(int64_t value);
 /* Free a compiler-proven dropped HeapFloat box; refuses (0) non-float/scoped boxes. */
@@ -1523,7 +1528,7 @@ bool     rt_process_kill(int64_t pid);
 /* C lane of the rt_pty_* family's liveness probe. POSIX takes the pty MASTER
    fd and answers from POLLHUP; Windows answers from this lane's own ConPTY
    session table. See runtime_process.c for the full contract. */
-#if defined(_WIN32) || defined(__linux__)
+#if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
 /* Hosted PTY owners use RuntimeValue strings. */
 int32_t  rt_pty_open(int32_t rows, int32_t cols);
 int64_t  rt_pty_spawn(int32_t handle, int64_t program);
@@ -1610,6 +1615,9 @@ SplArray* rt_process_owned_v3_set_capture_limits_value(int64_t handle,
  * io_write_bytes, pids_peak, termination_signal, eintr_retries, errno]. */
 SplArray* rt_process_owned_v3_observation_value(int64_t handle);
 SplArray* rt_process_owned_v3_poll_value(int64_t handle, int64_t wait_ms,
+                                         int64_t stdout_capacity,
+                                         int64_t stderr_capacity);
+int64_t*  rt_process_owned_v3_poll_tuple(int64_t handle, int64_t wait_ms,
                                          int64_t stdout_capacity,
                                          int64_t stderr_capacity);
 SplArray* rt_process_owned_v3_input_value(int64_t handle);
@@ -2061,6 +2069,9 @@ int64_t     rt_file_view_map_ro_size_v1(int64_t map_handle);
 int64_t     rt_file_view_map_ro_read_slice_v1(int64_t map_handle, uint64_t offset,
                                               uint64_t length);
 int64_t     rt_file_view_map_ro_read_u32_le_v1(int64_t map_handle, uint64_t offset);
+int64_t     rt_file_view_map_ro_read_u64_le_v1(int64_t map_handle, uint64_t offset);
+int64_t     rt_file_view_map_ro_read_utf8_v1(int64_t map_handle, uint64_t offset,
+                                             uint64_t byte_len);
 int8_t      rt_file_view_map_ro_close_v1(int64_t map_handle);
 int64_t     rt_pinned_archive_open_beneath_v1(int64_t root_value,
                                                int64_t path_value);

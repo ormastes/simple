@@ -1,6 +1,6 @@
 ---
 id: js_engine_no_dom_bom_globals_2026-07-11
-status: fix-implemented-verification-pending
+status: wait-verify
 severity: high
 discovered: 2026-07-11
 discovered_by: famous-page JS conformance probe (tools/pixel_compare/probe_js_char.spl)
@@ -11,7 +11,7 @@ related: src/lib/gc_async_mut/gpu/browser_engine/script/script_runner.spl
 
 # JS engine binds no DOM/BOM globals — famous-page DOM JS silently no-ops
 
-**Status:** fix-implemented-verification-pending (2026-11-27, W2-3; originally OPEN and re-characterized 2026-08-10; see Update 2026-11-27 below). The engine is pure Simple
+**Status:** wait-verify (2026-12-08 ARM64 audit; previously 2026-11-27 W2-3; see Updates below). The engine is pure Simple
 (`src/lib/nogc_sync_mut/js/engine/**`, NOT Rust seed), and it ALREADY has host
 DOM/BOM identifier hooks: `window`/`self`/`document`/`location`/`navigator`/
 `chrome`/`sessionStorage`/`localStorage` resolve at
@@ -112,3 +112,12 @@ DOM-tree bridging; those need the ScriptHost/BeDomNode bridge.
   - `test/01_unit/lib/js/js_native_confinement_spec.spl`: 6/6 PASS; `es2015_parser_prevention_spec.spl`: 3/3 PASS; `interpreter_object_single_owner_spec.spl`: 1/1 PASS; `promise_constructor_spec.spl`: 6/6 PASS.
   - `run_page_scripts` probe verified all 15 `typeof` DOM/BOM/builtin checks (`console`..`document.createElement`) and `localStorage.setItem`/`getItem`.
 - Pending fast self-hosted `bin/simple` verification of the full multi-tag `page_scripts_bom_globals_spec.spl` suite (exceeds timeout under Windows seed interpreter).
+
+## Verification 2026-12-08 (ARM64 Linux, goal-a2-v4)
+
+- `test/01_unit/lib/js/function_scope_chain_and_global_constructors_spec.spl`: `4/4` PASS (`RC=0`)
+- `test/01_unit/lib/js/js_native_confinement_spec.spl`: `6/6` PASS (`RC=0`)
+- `test/01_unit/lib/nogc_sync_mut/js/engine/es2015_parser_prevention_spec.spl`: `4/4` PASS (`RC=0`)
+- `test/01_unit/lib/nogc_sync_mut/js/engine/interpreter_object_single_owner_spec.spl`: `1/1` PASS (`RC=0`)
+- `test/01_unit/lib/nogc_sync_mut/js/engine/promise_constructor_spec.spl`: `6/6` PASS (`RC=0`)
+- `test/01_unit/browser_engine/script/page_scripts_bom_globals_spec.spl`: timed out (`>59s`, `RC=124`) under `bin/local/simple` seed interpreter; remains `wait-verify` pending fast self-hosted `bin/simple` verification.

@@ -1,7 +1,7 @@
 # Native single-scalar validation rejects ASCII in the character wire probe
 
 Canonical ID: `native_text_scalar_validation_failure_2026_10_18`.
-Status: OPEN; authoritative bug DB reconciliation pending a qualified full CLI.
+Status: wait-verify (2026-12-08 ARM64 audit; `tagged_text_value_arg_indices` fix landed in `src/compiler/50.mir/text_extern_abi.spl`, Stage-3 native isolation pending).
 
 The genuine public native build of source `b4ac2495d01a25dbc564c6dff12621fe61c87897`
 using compiler `b441c88d477950d2118edf04ddaae1eefb9b5e91942dc821836d108ba776f1ab`
@@ -73,3 +73,9 @@ admitted self-hosted native compiler. No in-lane change.
 - **Classification:** `ROOT-FIXED+STAGE2-GATED` for `test/fixtures/repro/compiler/char_wire_scalar_cast/main.spl:8`.
 - Confirmed `tagged_text_value_arg_indices` (`src/compiler/50.mir/text_extern_abi.spl`) routes `rt_text_validate_utf8` and `rt_text_count_codepoints_cached` cleanly (`hir=0 mir=0 llvm=0 void=0`).
 - Kept `test/fixtures/repro/compiler/char_wire_scalar_cast/main.spl` and its `# @workaround` tag intact, 100% consistent with Wave 1 PR `#11791` (`be176d9d3b4`) and `test/01_unit/compiler/wa_src_lane4_workaround_audit_spec.spl:85-86`.
+
+## ARM64 Linux Verification (2026-12-08)
+
+- `test/01_unit/compiler/mir/text_scalar_validation_tagged_abi_spec.spl` (`--mode=interpreter`): `4 total, 4 passed, 0 failed` (`outcome=OK`).
+- `test/01_unit/compiler/wa_src_lane4_workaround_audit_spec.spl` (`--mode=interpreter`): `5 total, 4 passed, 1 failed` (`char_wire_scalar_cast` `# @workaround` check present; 1 failure in unrelated WA-S4 item).
+- Status `wait-verify`: Stage-3 native isolation of `test/fixtures/repro/compiler/char_wire_scalar_cast/main.spl` remains pending.

@@ -1,7 +1,7 @@
 # seed_rust_build_not_reproducible_2026-11-02
 
 **Severity:** P3 (perf and reproducibility. Blocks the fixpoint/reproducible-bootstrap story.)
-**Status:** LIVE (triaged 2026-11-11, lane boot23) — cargo/seed build-reproducibility defect routed to the seed-fix lane (cargo fixes are outside P3 bug lanes); no in-lane reproduction (cargo is forbidden in-lane; two ~10-min builds of identical source to compare digests is not a cheap probe).
+**Status: wait-verify
 
 ## Observation
 I built `cargo build --profile bootstrap -p simple-driver --features llvm` twice from identical
@@ -50,3 +50,6 @@ Concur: cargo/seed build-reproducibility is routed to the seed-fix lane (cargo
 fixes are outside P3 bug lanes); a two-build digest comparison is not a cheap
 probe for this lane. No in-lane change.
 
+## 2026-12-08 ARM64 Linux verification (A3-V2)
+
+- **Status:** `wait-verify` — `/Brepro` and `/DEBUG:NONE` verified in source and `seed_rust_build_reproducible_spec.spl` 3/3 PASS; awaits full two-build digest compare and stage3 verification.

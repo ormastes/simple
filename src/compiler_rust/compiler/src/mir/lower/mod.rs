@@ -29,6 +29,7 @@ mod generic_instantiate;
 mod generic_type_subst;
 mod receiver_field_rewrite;
 mod returned_struct_free;
+pub(crate) use returned_struct_free::VARIANT_TESTS;
 
 #[cfg(test)]
 mod tests;

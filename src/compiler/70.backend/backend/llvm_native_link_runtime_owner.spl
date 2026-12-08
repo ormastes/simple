@@ -14,8 +14,13 @@
 use compiler.backend.linker.coff.coff_runtime_owner.{runtime_owner_object_definitions_v1, runtime_owner_cede_archive_file_v1, runtime_owner_cede_archive_file_for_machine_v1, runtime_owner_write_bytes_v1, runtime_owner_object_machine_v1}
 @end
 use compiler.backend.linker.coff_feature.{COFF_NOT_BUILT_ERROR}
+@when(os = "macos" or feature = "macho"):
+use compiler.backend.linker.macho.macho_runtime_owner.{macho_runtime_owner_target_cputype_v1, macho_runtime_owner_object_cputype_v1, macho_runtime_owner_strong_definitions_v1, macho_runtime_owner_cede_archive_file_v1, macho_runtime_owner_write_bytes_v1}
+@end
+use compiler.backend.linker.macho_feature.{MACHO_NOT_BUILT_ERROR}
 use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
-use std.nogc_sync_mut.io_runtime.{env_get, file_copy, file_delete, file_exists, file_hash_sha256_or_empty, file_read_bytes, file_read, file_write, file_size_raw, dir_create_all, process_run}
+use std.common.text_bytes.{text_to_utf8_bytes}
+use std.nogc_sync_mut.io_runtime.{env_get, file_copy, file_delete, file_exists, file_hash_sha256_or_empty, file_read_bytes, file_read, file_rename, file_write, file_size_raw, dir_create_all, process_run}
 use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
 use std.nogc_sync_mut.io.dir_ops.{dir_remove}
 use std.nogc_sync_mut.io.native_tool_authority_v1.{native_tool_strict_requested_v1, native_tool_absolute_v1}
@@ -232,6 +237,110 @@ pub fn llvm_runtime_owner_c_gnu_archive_v1(native_all: text, c_objects: [text],
     return Err(COFF_NOT_BUILT_ERROR)
     @end
 
+# reason: Target routing helper maps compiler triple/os/arch strings to Mach-O cputype
+@allow(primitive_api)
+pub fn llvm_runtime_owner_macho_cputype_v1(hosted_os: text, target: text, hosted_arch: text) -> i64:
+    if target.contains("-apple-darwin"):
+        if target.starts_with("aarch64-") or target.starts_with("arm64-"):
+            return 16777228 # CPU_TYPE_ARM64
+        if target.starts_with("x86_64-"):
+            return 16777223 # CPU_TYPE_X86_64
+        return 0
+    if (target == "" or target == "host" or target == "native") and (hosted_os == "macos" or hosted_os == "darwin"):
+        if hosted_arch == "aarch64" or hosted_arch == "arm64":
+            return 16777228
+        if hosted_arch == "x86_64":
+            return 16777223
+    0
+
+fn _runtime_owner_cleanup_staging_v1(staged: text, staging: text):
+    if file_exists(staged):
+        file_delete(staged)
+    dir_remove(staging, false)
+
+# reason: Darwin Mach-O runtime-owner projection takes target cputype code and file paths
+@allow(primitive_api)
+pub fn llvm_runtime_owner_c_macho_archive_v1(native_all: text, c_objects: [text],
+        cache_root: text, target: text, expected_cputype: i64) -> Result<text, text>:
+    """C-owned Mach-O projection, weakening C-owned strong symbols in native_all.
+
+    Unlike COFF, Mach-O ld64 has no --allow-multiple-definition flag; marking
+    C-strongly-owned N_SECT definitions as N_WEAK_DEF in a cached derived copy
+    and neutralizing coexisting __LLVM bitcode headers keeps C as the sole
+    strong owner while Rust retains all Rust-only symbols and C weak-stub
+    fallbacks are preserved.
+    """
+    if expected_cputype == 0:
+        return Err("runtime owner c: unsupported Mach-O target {target}")
+    if c_objects.len() == 0:
+        return Err("runtime owner c: Mach-O projection requires C objects")
+    val source_digest = file_hash_sha256_or_empty(native_all)
+    if not _runtime_owner_digest_valid_v1(source_digest):
+        return Err("runtime owner c: cannot hash Mach-O archive {native_all}")
+    @when(os = "macos" or feature = "macho"):
+    var identity_parts: [text] = [
+        "runtime-owner-macho-c-v1", target, "{expected_cputype}", source_digest
+    ]
+    var objects: [[u8]] = []
+    for object in c_objects:
+        val digest = file_hash_sha256_or_empty(object)
+        val bytes: [u8] = file_read_bytes(object)
+        if not _runtime_owner_digest_valid_v1(digest) or sha256_u8_hex(bytes) != digest:
+            return Err("runtime owner c: cannot bind C object {object}")
+        if macho_runtime_owner_object_cputype_v1(bytes) != expected_cputype:
+            return Err("runtime owner c: C object cputype differs from Mach-O target: {object}")
+        identity_parts.push(digest)
+        objects.push(bytes)
+    val identity = identity_parts.join(";")
+    val key = sha256_u8_hex(text_to_utf8_bytes(identity))
+    val dir = cache_root + "/runtime_owner_macho_c/" + key
+    val derived = dir + "/libsimple_native_all.a"
+    val seal = dir + "/projection.sdn"
+    val header = "schema: runtime-owner-macho-c-cache-v1\ninput_identity_sha256: {key}\narchive_sha256: "
+    val strict_requested = native_tool_strict_requested_v1()
+    val source_size = file_size_raw(native_all)
+    if not strict_requested and file_exists(derived) and file_exists(seal) and source_size > 0 and file_size_raw(derived) == source_size:
+        val cached_digest = file_hash_sha256_or_empty(derived)
+        if _runtime_owner_digest_valid_v1(cached_digest) and file_read(seal) == header + cached_digest + "\n":
+            return Ok(derived)
+
+    val owned = macho_runtime_owner_strong_definitions_v1(objects)
+    val ceded = match macho_runtime_owner_cede_archive_file_v1(native_all, owned, expected_cputype):
+        case Ok(result): result
+        case Err(reason): return Err(reason)
+    if file_hash_sha256_or_empty(native_all) != source_digest:
+        return Err("runtime owner c: Mach-O source archive changed during projection")
+    if ceded.parsed == 0:
+        return Err("runtime owner c: no Mach-O object member of {native_all} could be parsed; refusing to link unceded")
+    if ceded.weakened == 0 and ceded.bitcode_neutralized == 0:
+        return Ok(native_all)
+    if strict_requested:
+        return Err("runtime owner c: Mach-O archive {native_all} still requires ceding (weakened={ceded.weakened}, bitcode_neutralized={ceded.bitcode_neutralized}); managed links require a pre-ceded authority")
+    if not dir_create_all(dir):
+        return Err("runtime owner c: cannot create {dir}")
+    val staging = secure_temp_dir(dir, ".stage-")?
+    val staged = staging.replace("\\", "/") + "/libsimple_native_all.a"
+    if not macho_runtime_owner_write_bytes_v1(staged, ceded.bytes):
+        _runtime_owner_cleanup_staging_v1(staged, staging)
+        return Err("runtime owner c: cannot stage Mach-O projection {staged}")
+    val digest = file_hash_sha256_or_empty(staged)
+    if not _runtime_owner_digest_valid_v1(digest):
+        _runtime_owner_cleanup_staging_v1(staged, staging)
+        return Err("runtime owner c: cannot hash Mach-O projection {derived}")
+    if not file_rename(staged, derived):
+        _runtime_owner_cleanup_staging_v1(staged, staging)
+        return Err("runtime owner c: cannot write Mach-O projection {derived}")
+    if file_hash_sha256_or_empty(derived) != digest or not file_write(seal, header + digest + "\n"):
+        _runtime_owner_cleanup_staging_v1(staged, staging)
+        return Err("runtime owner c: cannot seal Mach-O projection {derived}")
+    _runtime_owner_cleanup_staging_v1(staged, staging)
+    print "[runtime-owner] c (mach-o): weakened {ceded.weakened} Rust definitions and neutralized {ceded.bitcode_neutralized} __LLVM sections in {ceded.members} members -> {derived}"
+    return Ok(derived)
+    @else:
+    return Err(MACHO_NOT_BUILT_ERROR)
+    @end
+
 export llvm_runtime_owner_v1, llvm_runtime_owner_compile_bundle_v1, llvm_runtime_owner_compile_owner_v1
 export llvm_runtime_owner_c_archive_v1
 export llvm_runtime_owner_coff_flavor_v1, llvm_runtime_owner_gnu_machine_v1, llvm_runtime_owner_c_gnu_archive_v1
+export llvm_runtime_owner_macho_cputype_v1, llvm_runtime_owner_c_macho_archive_v1

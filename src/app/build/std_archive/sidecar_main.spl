@@ -1,29 +1,185 @@
-# Write the <archive>.lib.sdn sidecar for a freshly built std archive.
-# Usage: bin/simple run src/app/build/std_archive/sidecar_main.spl -- \
-#            <archive> <semver> <triple> <cpu_tier> <producer>
-#        bin/simple run src/app/build/std_archive/sidecar_main.spl -- \
-#            --check <archive> <triple> <cpu_tier>     (admit only, never rewrite)
-# Called by scripts/build/build-stdlib-static.shs after llvm-ar wrote <archive>.
+# Write the <archive>.lib.sdn sidecar for a freshly built std or Carbon pack archive.
+# Usage:
+#   sidecar_main.spl -- --pack <name> [--packs-config <path>] [--root <dir>]
+#       [--semantic-mode <m>] [--build-profile <p>] [--compiler-id <c>] [--runtime-id <r>]
+#       <archive> [<semver>] <triple> <cpu_tier> [<producer>]
+#   sidecar_main.spl -- --emit-pack <name> ... (alias for --pack <name>)
+#   sidecar_main.spl -- --pack-digests --pack <name> [--packs-config <path>] [--root <dir>]
+#   sidecar_main.spl -- <archive> <semver> <triple> <cpu_tier> <producer> [--iface-root <dir>] [--unit <file>]...
+#   sidecar_main.spl -- --check <archive> <triple> <cpu_tier>     (admit only, never rewrite)
+# Called by scripts/build/build-stdlib-static.shs and scripts/build/build-carbon-libs.shs.
 
 use std.cli.cli_util.{get_cli_args}
-use std.common.crypto.sha256.{sha256_text}
 use std.nogc_sync_mut.io_runtime.{file_exists, file_read, file_hash_sha256_or_empty}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
-use compiler.driver.libver.prebuilt.{prebuilt_combine_source_layers_v1}
-use app.build.std_archive.std_archive.{StdArchiveSidecar, std_archive_render_sidecar,
+use compiler.driver.libver.identity.{LibIdentity}
+use compiler.driver.libver.prebuilt.{
+    CACHE_LAYER_ARCHIVE, CarbonLibPackDefV1, PrebuiltSourceLayersV1, PrebuiltSidecarV1,
+    prebuilt_combine_source_layers_v1, prebuilt_parse_carbon_packs_sdn_v1,
+    libver_emit_prebuilt_sidecar_v1
+}
+use app.build.std_archive.std_archive.{
     std_archive_sidecar_path, std_archive_admit_strict_v1,
-    std_archive_collect_unit_paths_v1}
+    std_archive_collect_unit_paths_v1
+}
 
-fn _sidecar_compute_iface_digest(unit_paths: [text], archive_sha: text) -> text:
+fn _normalize_rel_path(path: text, repo_root: text) -> text:
+    val norm = path.replace("\\", "/")
+    if repo_root == "" or repo_root == ".":
+        return norm
+    val clean_root = repo_root.replace("\\", "/")
+    val prefix = if clean_root.ends_with("/"): clean_root else: clean_root + "/"
+    if norm.starts_with(prefix):
+        return norm[prefix.len():]
+    norm
+
+fn _collect_named_sources(unit_paths: [text], repo_root: text) -> [(text, text)]:
+    var seen: Dict<text, bool> = {}
+    var sorted_paths: [text] = []
+    for raw_p in unit_paths:
+        val p = raw_p.replace("\\", "/")
+        if p != "" and file_exists(p) and not seen.contains_key(p):
+            seen[p] = true
+            sorted_paths.push(p)
+    sorted_paths.sort()
     var named_sources: [(text, text)] = []
-    for p in unit_paths:
-        if file_exists(p):
-            named_sources.push((p, file_read(p)))
-    if named_sources.len() > 0:
-        val layers = prebuilt_combine_source_layers_v1(named_sources)
-        if layers.iface_digest != "":
-            return layers.iface_digest
-    sha256_text("std-archive-iface-fallback:" + archive_sha)
+    for p in sorted_paths:
+        val rel = _normalize_rel_path(p, repo_root)
+        named_sources.push((rel, file_read(p)))
+    named_sources
+
+fn _find_pack_def(packs_config_path: text, pack_name: text) -> Result<CarbonLibPackDefV1, text>:
+    if not file_exists(packs_config_path):
+        return Err("std-archive-refused: missing-packs-config: " + packs_config_path)
+    val parsed = prebuilt_parse_carbon_packs_sdn_v1(file_read(packs_config_path))
+    if parsed.is_err():
+        return Err("std-archive-refused: invalid-packs-config: " + parsed.unwrap_err())
+    for pack in parsed.unwrap():
+        if pack.name == pack_name:
+            return Ok(pack)
+    Err("std-archive-refused: unknown-pack: " + pack_name)
+
+fn _collect_pack_unit_paths(pack: CarbonLibPackDefV1, repo_root: text) -> [text]:
+    var collected: [text] = []
+    val clean_root = repo_root.replace("\\", "/")
+    for r in pack.roots:
+        val norm_r = r.replace("\\", "/")
+        val abs_r = if clean_root != "" and clean_root != ".":
+            clean_root + "/" + norm_r
+        else:
+            norm_r
+        for p in std_archive_collect_unit_paths_v1(abs_r):
+            collected.push(p)
+    collected
+
+pub fn sidecar_compute_pack_layers_v1(
+    pack_name: text,
+    packs_config_path: text,
+    repo_root: text = "",
+    explicit_units: [text] = []
+) -> Result<(CarbonLibPackDefV1, PrebuiltSourceLayersV1, [text]), text>:
+    val pack_res = _find_pack_def(packs_config_path, pack_name)
+    if pack_res.is_err():
+        return Err(pack_res.unwrap_err())
+    val pack = pack_res.unwrap()
+    val unit_paths = if explicit_units.len() > 0:
+        explicit_units
+    else:
+        _collect_pack_unit_paths(pack, repo_root)
+    val named_sources = _collect_named_sources(unit_paths, repo_root)
+    if named_sources.len() == 0:
+        return Err("std-archive-refused: missing-unit-sources: " + pack_name)
+    val layers = prebuilt_combine_source_layers_v1(named_sources)
+    if layers.iface_digest == "":
+        return Err("std-archive-refused: empty-iface-digest: " + pack_name)
+    var rel_paths: [text] = []
+    for item in named_sources:
+        rel_paths.push(item.0)
+    Ok((pack, layers, rel_paths))
+
+pub fn sidecar_build_prebuilt_v1(
+    name: text,
+    semver: text,
+    abi_major_text: text,
+    abi_minor_text: text,
+    triple: text,
+    cpu_tier: text,
+    producer: text,
+    archive_sha: text,
+    layers: PrebuiltSourceLayersV1,
+    deps: [text],
+    semantic_mode: text = "checked",
+    build_profile: text = "release",
+    compiler_id: text = "carbon-compiler/v1",
+    runtime_id: text = "carbon-runtime/v1"
+) -> PrebuiltSidecarV1:
+    val abi_maj = abi_major_text.to_int() ?? 1
+    val abi_min = abi_minor_text.to_int() ?? 0
+    val id = LibIdentity(
+        name: name,
+        semver: semver,
+        abi_major: abi_maj,
+        abi_minor: abi_min,
+        iface_digest: layers.iface_digest,
+        iface_parts: layers.exports_index,
+        producer: producer,
+        triple: triple,
+        cpu_tier: cpu_tier,
+        sha256: archive_sha
+    )
+    PrebuiltSidecarV1(
+        id: id,
+        source_sha256: layers.source_digest,
+        spec_facts_digest: layers.spec_facts_digest,
+        semantic_mode: semantic_mode,
+        build_profile: build_profile,
+        compiler_identity: compiler_id,
+        runtime_identity: runtime_id,
+        cache_layer: CACHE_LAYER_ARCHIVE,
+        exports_index: layers.exports_index,
+        deps: deps
+    )
+
+pub fn sidecar_emit_pack_v1(
+    archive: text,
+    pack_name: text,
+    packs_config_path: text,
+    repo_root: text,
+    triple: text,
+    cpu_tier: text,
+    producer: text,
+    semantic_mode: text = "checked",
+    build_profile: text = "release",
+    compiler_id: text = "carbon-compiler/v1",
+    runtime_id: text = "carbon-runtime/v1",
+    explicit_units: [text] = [],
+    semver_override: text = ""
+) -> Result<PrebuiltSidecarV1, text>:
+    val sha = file_hash_sha256_or_empty(archive)
+    if sha.len() == 0:
+        return Err("std-archive-refused: missing-archive: " + archive)
+    val layers_res = sidecar_compute_pack_layers_v1(
+        pack_name, packs_config_path, repo_root, explicit_units
+    )
+    if layers_res.is_err():
+        return Err(layers_res.unwrap_err())
+    val (pack, layers, _paths) = layers_res.unwrap()
+    val eff_semver = if semver_override != "": semver_override else: pack.semver
+    val sc = sidecar_build_prebuilt_v1(
+        pack.name, eff_semver, "{pack.abi_major}", "{pack.abi_minor}",
+        triple, cpu_tier, producer, sha, layers, pack.deps,
+        semantic_mode, build_profile, compiler_id, runtime_id
+    )
+    val rendered = libver_emit_prebuilt_sidecar_v1(sc)
+    if not file_atomic_write(std_archive_sidecar_path(archive), rendered):
+        return Err("std-archive: cannot write sidecar for " + archive)
+    val v = std_archive_admit_strict_v1(archive, triple, cpu_tier)
+    if not v.ok:
+        return Err(v.refusal)
+    Ok(sc)
+
+fn _usage_text() -> text:
+    "usage: sidecar_main [--pack <name> | --emit-pack <name>] [--packs-config <path>] [--root <dir>] [--semantic-mode <m>] [--build-profile <p>] [--compiler-id <c>] [--runtime-id <r>] [--iface-root <dir>] [--unit <file>]... <archive> [<semver>] <triple> <cpu_tier> [<producer>]"
 
 fn main() -> i64:
     val raw = get_cli_args()
@@ -32,6 +188,21 @@ fn main() -> i64:
     var args: [text] = []
     var explicit_units: [text] = []
     var iface_root = ""
+    var pack_name = ""
+    var packs_config = ""
+    var repo_root = ""
+    var semantic_mode = "checked"
+    var build_profile = "release"
+    var compiler_id = "carbon-compiler/v1"
+    var runtime_id = "carbon-runtime/v1"
+    var producer_flag = ""
+    var triple_flag = ""
+    var tier_flag = ""
+    var semver_flag = ""
+    var archive_flag = ""
+    var digests_only = false
+    var exports_out = ""
+
     var idx = 0
     while idx < raw_tail.len():
         val a = raw_tail[idx]
@@ -43,8 +214,65 @@ fn main() -> i64:
             iface_root = raw_tail[idx + 1]
             idx = idx + 2
             continue
+        if (a == "--pack" or a == "--emit-pack") and idx + 1 < raw_tail.len():
+            pack_name = raw_tail[idx + 1]
+            idx = idx + 2
+            continue
+        if a == "--packs-config" and idx + 1 < raw_tail.len():
+            packs_config = raw_tail[idx + 1]
+            idx = idx + 2
+            continue
+        if a == "--root" and idx + 1 < raw_tail.len():
+            repo_root = raw_tail[idx + 1]
+            idx = idx + 2
+            continue
+        if a == "--semantic-mode" and idx + 1 < raw_tail.len():
+            semantic_mode = raw_tail[idx + 1]
+            idx = idx + 2
+            continue
+        if (a == "--build-profile" or a == "--profile") and idx + 1 < raw_tail.len():
+            build_profile = raw_tail[idx + 1]
+            idx = idx + 2
+            continue
+        if a == "--compiler-id" and idx + 1 < raw_tail.len():
+            compiler_id = raw_tail[idx + 1]
+            idx = idx + 2
+            continue
+        if a == "--runtime-id" and idx + 1 < raw_tail.len():
+            runtime_id = raw_tail[idx + 1]
+            idx = idx + 2
+            continue
+        if a == "--producer" and idx + 1 < raw_tail.len():
+            producer_flag = raw_tail[idx + 1]
+            idx = idx + 2
+            continue
+        if a == "--triple" and idx + 1 < raw_tail.len():
+            triple_flag = raw_tail[idx + 1]
+            idx = idx + 2
+            continue
+        if a == "--tier" and idx + 1 < raw_tail.len():
+            tier_flag = raw_tail[idx + 1]
+            idx = idx + 2
+            continue
+        if a == "--semver" and idx + 1 < raw_tail.len():
+            semver_flag = raw_tail[idx + 1]
+            idx = idx + 2
+            continue
+        if a == "--archive" and idx + 1 < raw_tail.len():
+            archive_flag = raw_tail[idx + 1]
+            idx = idx + 2
+            continue
+        if a == "--exports-out" and idx + 1 < raw_tail.len():
+            exports_out = raw_tail[idx + 1]
+            idx = idx + 2
+            continue
+        if a == "--pack-digests" or a == "--digests-only":
+            digests_only = true
+            idx = idx + 1
+            continue
         args.push(a)
         idx = idx + 1
+
     if args.len() == 4 and args[0] == "--check":
         val c = std_archive_admit_strict_v1(args[1], args[2], args[3])
         if not c.ok:
@@ -52,9 +280,74 @@ fn main() -> i64:
             return 1
         print("std-archive: cached " + args[1])
         return 0
+
+    if pack_name != "":
+        val eff_cfg = if packs_config != "":
+            packs_config
+        elif repo_root != "" and repo_root != ".":
+            repo_root.replace("\\", "/") + "/config/build/carbon_lib_packs.sdn"
+        else:
+            "config/build/carbon_lib_packs.sdn"
+
+        if digests_only:
+            val layers_res = sidecar_compute_pack_layers_v1(
+                pack_name, eff_cfg, repo_root, explicit_units
+            )
+            if layers_res.is_err():
+                print(layers_res.unwrap_err())
+                return 1
+            val (_pack, layers, rel_paths) = layers_res.unwrap()
+            if exports_out != "":
+                val _we = file_atomic_write(exports_out, layers.exports_index.join("\n") + "\n")
+            print("{rel_paths.len()}\t{layers.source_digest}\t{layers.iface_digest}\t{layers.spec_facts_digest}")
+            return 0
+
+        var archive = archive_flag
+        var semver = semver_flag
+        var triple = triple_flag
+        var cpu_tier = tier_flag
+        var producer = if producer_flag != "": producer_flag else: "carbon-lib-builder/v1"
+        if archive == "" and args.len() >= 3:
+            archive = args[0]
+            if args.len() == 3:
+                if triple == "":
+                    triple = args[1]
+                if cpu_tier == "":
+                    cpu_tier = args[2]
+            elif args.len() == 4:
+                if triple == "":
+                    triple = args[1]
+                if cpu_tier == "":
+                    cpu_tier = args[2]
+                if producer_flag == "":
+                    producer = args[3]
+            else:
+                if semver == "":
+                    semver = args[1]
+                if triple == "":
+                    triple = args[2]
+                if cpu_tier == "":
+                    cpu_tier = args[3]
+                if producer_flag == "":
+                    producer = args[4]
+        if archive == "" or triple == "" or cpu_tier == "":
+            print(_usage_text())
+            return 2
+        val emit_res = sidecar_emit_pack_v1(
+            archive, pack_name, eff_cfg, repo_root, triple, cpu_tier, producer,
+            semantic_mode, build_profile, compiler_id, runtime_id,
+            explicit_units, semver
+        )
+        if emit_res.is_err():
+            print(emit_res.unwrap_err())
+            return 1
+        print("std-archive: ready " + archive)
+        return 0
+
     if args.len() < 5:
-        print("usage: sidecar_main <archive> <semver> <triple> <cpu_tier> <producer> [--iface-root <dir>] [--unit <file>]...")
+        print(_usage_text())
         return 2
+
     val archive = args[0]
     val sha = file_hash_sha256_or_empty(archive)
     if sha.len() == 0:
@@ -64,11 +357,19 @@ fn main() -> i64:
         val root = if iface_root != "": iface_root elif file_exists("src/lib/std_archive_root.spl"): "src/lib/std_archive_root.spl" else: ""
         if root != "":
             explicit_units = std_archive_collect_unit_paths_v1(root)
-    val iface_digest = _sidecar_compute_iface_digest(explicit_units, sha)
-    var none: [text] = []
-    val s = StdArchiveSidecar("libsimple_std", args[1], "1", "0", iface_digest,
-        args[4], args[2], args[3], sha, none)
-    if not file_atomic_write(std_archive_sidecar_path(archive), std_archive_render_sidecar(s)):
+    val named_sources = _collect_named_sources(explicit_units, repo_root)
+    if named_sources.len() == 0:
+        print("std-archive-refused: missing-unit-sources: " + archive)
+        return 1
+    val layers = prebuilt_combine_source_layers_v1(named_sources)
+    if layers.iface_digest == "":
+        print("std-archive-refused: empty-iface-digest: " + archive)
+        return 1
+    val sc = sidecar_build_prebuilt_v1(
+        "simple_std", args[1], "1", "0", args[2], args[3], args[4], sha,
+        layers, [], semantic_mode, build_profile, compiler_id, runtime_id
+    )
+    if not file_atomic_write(std_archive_sidecar_path(archive), libver_emit_prebuilt_sidecar_v1(sc)):
         print("std-archive: cannot write sidecar for " + archive)
         return 2
     val v = std_archive_admit_strict_v1(archive, args[2], args[3])

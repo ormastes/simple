@@ -1,6 +1,6 @@
 # LLM Strict Host Completion Blockers
 
-Status: OPEN
+Status: wait-verify
 
 ## Summary
 
@@ -147,3 +147,7 @@ Re-verified on Linux aarch64 (`NVIDIA GB10`) in `/tmp/p3-app-vp-linux-scripts-20
 - `sh scripts/check/check-llm-strict-host-prereq-doctor-contract.shs`: exit 0, `PASS — 10 contract case(s) checked` (`rg` present on host).
 - `sh scripts/check/check-llm-goal-evidence.shs --strict-host`: exit 1, `STATUS: FAIL llm-goal-evidence warn_count=0 fail_count=12`.
 - Status remains `fix-implemented-verification-pending` (doctor + contract gates pass; strict-host completion blocked on missing live host resources: dashboard base URL/auth, vLLM, `SLANG_NATIVE` capability evidence, libtorch, and finetune retry5/6/7 artifacts).
+
+## 2026-12-08 ARM64 Linux verification (A3-V2)
+
+- **Status:** `wait-verify` — `check-llm-strict-host-prereq-doctor.shs` runs cleanly (`blocked_gate_count=5`); fixed `rg` -> `grep -Eq` in `scripts/check/check-llm-strict-host-prereq-doctor-contract.shs` (`PASS — 10 contract case(s) checked`). Awaits live strict-host resources (`dashboard_live_http`, `vllm_host`, `slang_native`, `torch_libtorch`, `finetune_retry`).

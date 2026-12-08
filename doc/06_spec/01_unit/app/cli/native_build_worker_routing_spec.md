@@ -35,3 +35,9 @@ exited 0. Both receipts are quiescent with the 5 GiB cap enforced. The imported
 routing helper blob is unchanged across the rebase. These are executed helper
 checks; the seven SSpec scenarios and end-to-end full-CLI dispatch remain UNRUN.
 Phase3 admission remains blocked by the subsequent compiler build failure.
+
+## Inherited closure protocol
+
+The marked fixed worker route uses read-only inherited admission when the parent published a request. A required but missing request, partial path/digest, or unmarked route is refused, never downgraded to a fresh admission. The executable scenario exercises the actual protocol classifier. The production owner checks source generation, package index, producer, entry, roots, selected records and typed policy before dispatching parse, HIR/MIR or final compile workers. A source-matched rebuilt producer running the end-to-end native worker ladder is pending; no execution pass is claimed.
+
+The route classifier examines the decoded user argv (skipping option operands). Closure and emit-closure flags require a request even when optional environment markers are missing; HIR shard admission always requires a frozen closure. Independently supported bulk parse/MIR and explicitly enabled TLDR routes retain their independent admission contract. The test checks an actual closure+parse-shard payload, HIR/MIR payloads, an operand that merely resembles a flag, and the explicit TLDR distinction.

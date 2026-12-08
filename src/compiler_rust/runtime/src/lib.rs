@@ -148,6 +148,7 @@ fn register_static_runtime_symbols_with_abi() {
     register_static_runtime_symbols();
 }
 pub mod parallel;
+pub mod phase_cell_wait;
 pub mod packed_byte_adapters;
 pub mod sdl_native_bridge;
 pub mod sandbox;
@@ -1061,6 +1062,7 @@ pub use value::{
     rt_enum_new_none,
     rt_is_none_variant,
     rt_enum_register_name,
+    rt_enum_register_renderer,
     rt_enum_payload,
     rt_enum_release_fresh,
     rt_float_release_fresh,
@@ -1396,6 +1398,9 @@ pub use parallel::{
     KernelContext,
     KernelFn,
 };
+
+// Re-export 32-bit phase-cell futex/parking primitives
+pub use phase_cell_wait::{rt_phase_cell_wait_u32_v1, rt_phase_cell_wake_v1};
 
 // Re-export coverage instrumentation types and SFFI functions
 pub use coverage::{

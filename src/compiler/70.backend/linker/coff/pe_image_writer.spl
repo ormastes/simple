@@ -41,6 +41,7 @@ struct PeImagePolicy:
     image_version_minor: i64
     subsystem_version_major: i64
     subsystem_version_minor: i64
+    strip_debug: bool = true
 
 impl PeImagePolicy:
     static fn default() -> PeImagePolicy:
@@ -288,7 +289,45 @@ fn pe_write_image_policy(sections: [PeImageSection], entry_rva: i64,
     if pe32:
         file_characteristics = file_characteristics | 0x0100
 
-    val total_size = next_raw
+    val total_raw_end = next_raw
+    var string_table: [u8] = []
+    var long_name_offsets: {text: i64} = {}
+    var section_header_names: [text] = []
+    for section in sections:
+        if section.name.byte_len() == 0:
+            return Err("PE section name must contain at least 1 byte")
+        if section.name.byte_len() <= 8:
+            section_header_names = section_header_names.push(section.name)
+        elif policy.strip_debug:
+            return Err("PE section name must contain 1..8 bytes")
+        else:
+            var name_offset: i64 = 0
+            if long_name_offsets.has(section.name):
+                name_offset = long_name_offsets[section.name]
+            else:
+                if string_table.len() == 0:
+                    string_table = [0u8; 4]
+                name_offset = string_table.len()
+                long_name_offsets[section.name] = name_offset
+                var ni: i64 = 0
+                while ni < section.name.byte_len():
+                    string_table = string_table.push(section.name.byte_at(ni) as u8)
+                    ni = ni + 1
+                string_table = string_table.push(0 as u8)
+            val encoded_name = "/{name_offset}"
+            if encoded_name.byte_len() > 8:
+                return Err("PE string table offset exceeds 8-byte section name field")
+            section_header_names = section_header_names.push(encoded_name)
+    var pointer_to_symbol_table: i64 = 0
+    if string_table.len() > 0:
+        val table_size = string_table.len()
+        string_table[0] = (table_size & 0xff) as u8
+        string_table[1] = ((table_size >> 8) & 0xff) as u8
+        string_table[2] = ((table_size >> 16) & 0xff) as u8
+        string_table[3] = ((table_size >> 24) & 0xff) as u8
+        pointer_to_symbol_table = total_raw_end
+
+    val total_size = total_raw_end + string_table.len()
     var output: [u8] = [0u8; total_size]
     output[0] = 0x4d as u8
     output[1] = 0x5a as u8
@@ -306,6 +345,9 @@ fn pe_write_image_policy(sections: [PeImageSection], entry_rva: i64,
     output[pos + 1] = ((machine >> 8) & 0xff) as u8
     output[pos + 2] = (sections.len() & 0xff) as u8
     output[pos + 3] = ((sections.len() >> 8) & 0xff) as u8
+    if pointer_to_symbol_table > 0:
+        for sh in [0, 8, 16, 24]:
+            output[pos + 8 + (sh / 8)] = ((pointer_to_symbol_table >> sh) & 0xff) as u8
     pos = pos + 16
     output[pos] = (optional_header_size & 0xff) as u8
     output[pos + 1] = ((optional_header_size >> 8) & 0xff) as u8
@@ -377,11 +419,10 @@ fn pe_write_image_policy(sections: [PeImageSection], entry_rva: i64,
     var section_index: i64 = 0
     while section_index < sections.len():
         val section = sections[section_index]
-        if section.name.byte_len() == 0 or section.name.byte_len() > 8:
-            return Err("PE section name must contain 1..8 bytes")
+        val header_name = section_header_names[section_index]
         var ni: i64 = 0
-        while ni < section.name.byte_len():
-            output[pos + ni] = section.name.byte_at(ni) as u8
+        while ni < header_name.byte_len():
+            output[pos + ni] = header_name.byte_at(ni) as u8
             ni = ni + 1
         pos = pos + 8
         val sec_vals = [section.virtual_size, section.virtual_address,
@@ -404,6 +445,9 @@ fn pe_write_image_policy(sections: [PeImageSection], entry_rva: i64,
         if output.write_span(sec_data, raw_ptr, 0, count) != count:
             return Err("PE section payload copy failed for '{sections[section_index].name}'")
         section_index = section_index + 1
+    if string_table.len() > 0:
+        if output.write_span(string_table, total_raw_end, 0, string_table.len()) != string_table.len():
+            return Err("PE string table write failed")
     Ok(output)
 
 fn pe_write_console(sections: [PeImageSection], entry_rva: i64,

@@ -1,7 +1,7 @@
 # SMF `EnumDef` serializes variant NAMES only — arity, types, field names and discriminants are dropped
 
 - **Filed:** 2026-08-21
-- **Status:** fix-implemented-verification-pending (2026-12-03 re-verified, writer spec 3/3; close blocked by `check-bug-close-evidence.shs`, which needs a distinct prevention spec) — fixed by b5821b5daa2; reader path deleted with monomorphization; see last section
+- **Status:** wait-verify (2026-12-03 re-verified, writer spec 3/3; close blocked by `check-bug-close-evidence.shs`, which needs a distinct prevention spec) — fixed by b5821b5daa2; reader path deleted with monomorphization; see last section
 - **Severity:** medium (silent metadata loss across a module boundary)
 - **Area:** `src/compiler/80.driver/smf_serialization.spl`,
   `src/compiler/40.mono/monomorphize/deferred_deserialize.spl`,
@@ -183,3 +183,9 @@ the close gate still needs a second, distinct existing `_spec.spl`:
 - `smf_enums_spec.spl` covers the Platform/Arch/compression enums, not `EnumDef`.
 - The earlier `close_evidence ... prevention=src/compiler/80.driver/smf_serialization.spl`
   is not a spec, so the gate rejects it.
+
+## 2026-12-08 ARM64 Linux verification (A3-V3)
+
+- **Status:** `wait-verify`
+- `test/01_unit/compiler/linker/smf_enum_def_payload_writer_spec.spl`: 3/3 PASS (`--mode=interpreter`).
+- Pending: a second distinct existing `EnumDef` prevention `_spec.spl` to satisfy `check-bug-close-evidence.shs`.

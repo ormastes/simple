@@ -790,6 +790,63 @@ fn fiber_sched_wake(s: FiberSchedV1, token: i64) -> FiberSchedV1:
         queued_bytes: s.queued_bytes, max_queued_bytes: s.max_queued_bytes,
         peak_queued_bytes: s.peak_queued_bytes, backpressure_pauses: s.backpressure_pauses)
 
+# Registered upward wakeup hooks for external wait-port tokens (deps: none).
+# Upper layers (nogc_async_mut / driver carriers) register a scalar token hook
+# so wait-port settle notifications wake parked fibers without simple_common
+# importing any nogc_* package.
+var _fs_ext_wake_hooks: [fn(i64) -> i64] = []
+var _fs_ext_wake_tokens: [i64] = []
+
+# reason: registers an upward scalar wake hook without introducing cross-pack deps
+@allow(primitive_api)
+pub fn fiber_sched_register_wake_hook(hook: fn(i64) -> i64) -> i64:
+    """Register an external wake hook invoked with parked token (> 0); returns hook index."""
+    _fs_ext_wake_hooks = _fs_ext_wake_hooks.push(hook)
+    _fs_ext_wake_hooks.len() - 1
+
+pub fn fiber_sched_clear_wake_hooks():
+    """Clear registered external wake hooks and pending wake tokens (for tests)."""
+    _fs_ext_wake_hooks = []
+    _fs_ext_wake_tokens = []
+
+# reason: notifies registered fiber wake hooks for scalar wait-port token > 0
+@allow(primitive_api)
+pub fn fiber_sched_notify_wake_token(token: i64) -> i64:
+    """Notify registered wake hooks and enqueue `token` for fiber_sched_drain_wake_tokens."""
+    if token <= 0:
+        return 0
+    var already = false
+    for existing in _fs_ext_wake_tokens:
+        if existing == token:
+            already = true
+            break
+    if not already:
+        _fs_ext_wake_tokens = _fs_ext_wake_tokens.push(token)
+    var notified: i64 = 0
+    for hook in _fs_ext_wake_hooks:
+        if hook(token) > 0:
+            notified = notified + 1
+    notified
+
+# reason: returns the number of externally notified tokens awaiting drain
+@allow(primitive_api)
+pub fn fiber_sched_pending_wake_tokens_count() -> i64:
+    """Return the count of externally notified wake tokens not yet drained."""
+    _fs_ext_wake_tokens.len()
+
+pub fn fiber_sched_drain_wake_tokens(s: FiberSchedV1) -> FiberSchedV1:
+    """Drain all externally notified wake tokens and requeue matching parked fibers."""
+    if _fs_ext_wake_tokens.len() == 0:
+        return s
+    var tokens: [i64] = []
+    for t in _fs_ext_wake_tokens:
+        tokens = tokens.push(t)
+    _fs_ext_wake_tokens = []
+    var next_sched = s
+    for token in tokens:
+        next_sched = fiber_sched_wake(next_sched, token)
+    next_sched
+
 fn fiber_sched_abort(s: FiberSchedV1) -> FiberSchedV1:
     """Terminalize all work after the carrier has drained its external work."""
     var next_state = s.fiber_state
@@ -1917,6 +1974,8 @@ export fiber_sched_adapt_lane_caps, fiber_sched_cancel_cleanup
 export fiber_sched_submit, fiber_sched_submit_in_lane, fiber_sched_prioritize
 export fiber_sched_sort_pending_lpt, fiber_sched_reclassify
 export fiber_sched_admit, fiber_sched_pick, fiber_sched_complete, fiber_sched_wake, fiber_sched_abort
+export fiber_sched_register_wake_hook, fiber_sched_clear_wake_hooks
+export fiber_sched_notify_wake_token, fiber_sched_pending_wake_tokens_count, fiber_sched_drain_wake_tokens
 export fiber_sched_runnable_count, fiber_sched_parked_count, fiber_sched_all_done, fiber_sched_run_round
 export fiber_sched_lane_inflight, fiber_sched_lane_peak, fiber_sched_lane_completed
 export fiber_sched_carbon_receipt_sdn

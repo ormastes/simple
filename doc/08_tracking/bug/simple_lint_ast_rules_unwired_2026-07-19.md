@@ -1,6 +1,6 @@
 # Production `simple lint` omits semantic AST rules
 
-- **Status:** PARTIALLY FIXED / STAGE 4 QUALIFICATION PENDING.
+- **Status:** wait-verify (PARTIALLY FIXED / STAGE 4 QUALIFICATION PENDING).
 - **Observed:** the CLI `Linter` registers ARG/STUB codes but its `lint_source` path only executes line/source and EasyFix checks. A zero-parameter default-return function can exit clean without STUB002.
 - **Cause:** production lint and query diagnostics use different adapters over the shared `compiler.semantics.lint.*` leaves; neither adapter was a whole shared owner.
 - **Implemented slice:** the CLI-owned lint path parses once and translates
@@ -68,3 +68,13 @@ Not exercised: ARG001/ARG002 (parameter-count threshold). The fixture had a
 call-arity mismatch, which is not what ARG001 checks, so it gives no evidence
 either way. Kept as **fix-implemented-verification-pending**, because Stage 4
 qualification is still the unmet acceptance bar.
+
+## 2026-12-08 ARM64 Linux verification (A3-V3)
+
+- **Status:** `wait-verify`
+- `test/01_unit/compiler/lint/lint_cli_stub_impl_contract_check.spl`: PASS (`STUB001`/`STUB002`).
+- `test/01_unit/compiler/lint/lint_cli_argument_count_contract_check.spl` and `lint_cli_wide_public_contract_check.spl`: FAIL (`entry_and_fixes.spl` demotes `ParsedStructural`/`SourcePattern` `Deny` -> `Warn`).
+- `test/01_unit/compiler/lint/lint_cli_collection_dtyp_contract_check.spl`: FAIL (`src/compiler/35.semantics/lint/duplicate_typed_args.spl:96` nil `.len`).
+- `test/01_unit/compiler/lint/lint_cli_star_export_contract_check.spl` and `test/03_system/app/lint_cli_contract_spec.spl`: timed out (>50s).
+- `test/01_unit/app/lint_cli_session_contract_spec.spl`: 6/8 PASS (2 unrelated `lint_checks.spl` drift failures).
+- Pending: Stage 4 binary qualification and ARG00x end-to-end verification.

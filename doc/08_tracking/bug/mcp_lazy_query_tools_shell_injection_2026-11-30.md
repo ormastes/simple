@@ -2,7 +2,7 @@
 
 - **ID:** mcp_lazy_query_tools_shell_injection_2026-11-30
 - **Severity:** P2 (security — command injection across the MCP trust boundary)
-- **Status:** fix-implemented-verification-pending (all client-field sites converted; see Remaining sites)
+- **Status:** wait-verify (2026-12-08 ARM64 Linux: fixed `std.nogc_sync_mut.env.variables` `sffi_env_get` alias lookup broken by `67da73ebaaa`; `lazy_tools_argv_injection_spec.spl` 8/8 PASS, `lazy_handler_argv_smoke_spec.spl` 3/3 PASS, `lazy_query_argv_injection_spec.spl` 4/5 PASS [positive control requires `rg`]; Windows C-runtime batch-shim verification pending)
 - **Created:** 2026-11-30
 - **File:** `src/lib/nogc_async_mut/mcp/main_lazy_query_tools.spl`
 - **Reachable via:** `src/lib/nogc_async_mut/mcp/main_lazy.spl:67` (`use lazy ... main_lazy_query_tools`)

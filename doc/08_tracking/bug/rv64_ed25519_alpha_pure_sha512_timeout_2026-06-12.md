@@ -1,7 +1,7 @@
 # RV64 SSH alpha Ed25519 runtime/pure mismatch
 
 Date: 2026-06-12
-Status: fix-implemented-verification-pending (2026-11-26 BF-7: fixed `rt_byte_array_new_len`/`rt_array_get` tagged-vs-raw ABI bug across 5 RV64 boot C crypto helpers + restored `ed25519_probe_entry.spl`; live RV64 QEMU/SSH lane pending Linux self-hosted build)
+Status: wait-verify (2026-11-26 BF-7: fixed `rt_byte_array_new_len`/`rt_array_get` tagged-vs-raw ABI bug across 5 RV64 boot C crypto helpers + restored `ed25519_probe_entry.spl`; live RV64 QEMU/SSH lane pending Linux self-hosted build)
 Area: SimpleOS RV64 SSH, crypto dual-backend alpha
 
 ## Summary
@@ -745,4 +745,11 @@ UNVERIFIED; disassembling the indexed `[u64]` store site needs a built object.
   ```sh
   SIMPLE_LIB=src bin/simple test test/03_system/os/rv64_ssh_live_login_in_qemu_spec.spl
   ```
+
+## 2026-12-08 ARM64 Linux verification (A2-V8)
+
+- **Status:** `wait-verify`
+- `test/01_unit/os/crypto/dual_backend_alpha_spec.spl`: 4/4 PASS (`--mode=interpreter`).
+- `CLANG_BIN=gcc sh test/01_unit/os/riscv_bf7/verify_rv64_crypto_helpers.shs`: PASS (`STATUS: PASS verify_rv64_crypto_helpers binaries=5 all_helpers=5`; default without `CLANG_BIN` exits 2 `clang-missing`).
+- Live RV64 QEMU/SSH execution and Linux self-hosted build remain pending.
 

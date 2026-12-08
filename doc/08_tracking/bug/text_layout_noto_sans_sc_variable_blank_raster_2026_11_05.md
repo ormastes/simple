@@ -1,4 +1,6 @@
+# NotoSansSC[wght] blank raster in Draw IR fast lane (2026-11-05)
 
+- **Status:** OPEN (P3)
 
 Round 15 update: spec test/01_unit/lib/nogc_sync_mut/text_layout/noto_sans_sc_atlas_ink_spec.spl (Han glyph staged at 16px leaves non-zero atlas alpha) passes on the stock seed AND on a seed with the new rt_font_glyph_bitmap_index/advance_index interpreter bridges, so the blank atlas is NOT reproduced in the interpreter; the bridges close a real gap (shaped-run index path had no interpreter backing) but are not shown to be the cause. Remaining suspect: native/GPU atlas upload. Needs a native run on the 2026-11-05 browser_renderer lane.
 
@@ -59,3 +61,11 @@ lane. Browser and GPU work is postponed for this sweep.
   unchanged.
 - In the shard, the status moved from `fixing` to `open`. I released the stale
   2026-11-09 claim: it had no session and no heartbeat for 20 days.
+
+---
+
+## 2026-12-08 — ARM64 Linux P3 audit (a3-5)
+
+- `noto_sans_sc_variable_raster_ink_spec.spl`: `1/1 PASS` (`outcome=OK`) via `bin/local/simple test --mode=interpreter`.
+- `noto_sans_sc_atlas_ink_spec.spl`: `0/2 FAIL` (`semantic: undefined field '_handle': cannot access field on value of type 'i64'` under `bin/local/simple` in `font_renderer.spl`).
+- Status stays `OPEN (P3)`: native/GPU atlas-upload verification and `runtime_font.c` (`stb_truetype` variable `wght` instancing) remain open.

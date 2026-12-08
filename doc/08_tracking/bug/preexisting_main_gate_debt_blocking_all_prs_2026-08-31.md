@@ -179,3 +179,8 @@ main-gate debt ledger; bookkeeping record, not a per-lane fix.
 - **Offender 1 (guard wiring):** `check-guard-wiring.shs` selftest passed
   45/45, but the scan hit the 1500 s timeout on this host. Only the
   2026-11-29 Linux PASS stands as evidence.
+
+## Update 2026-12-08 (ARM64 Linux audit)
+
+- Verified `sh scripts/check/check-context-pack-reduces.shs`: selftest `4/4` passed (whole-tree scan exited `2` in worktree lacking `bin/simple`).
+- Repo-hygiene forbidden-extension debt remains `open`.

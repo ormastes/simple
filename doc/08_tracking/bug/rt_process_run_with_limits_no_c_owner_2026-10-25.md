@@ -1,6 +1,6 @@
 # rt_process_run_with_limits has no C runtime owner
 
-Status: fix-implemented-verification-pending (P2)
+Status: wait-verify (P2)
 
 ## Summary
 
@@ -30,3 +30,10 @@ Either implement a C owner in `runtime_process.c` (setrlimit for
 memory/cpu/fds/procs around the existing `posix_process_run_capture`) plus a
 `rt_process_run_with_limits_tuple` facade with a Rust twin and both backend
 remaps, or retire the extern if no native consumer needs it.
+
+## 2026-12-08 ARM64 Linux verification (A2-V8)
+
+- **Status:** `wait-verify`
+- `test/01_unit/compiler/backend/native_runtime_tuple_result_abi_spec.spl`: 7/7 PASS (`--mode=interpreter`).
+- `test/01_unit/compiler/backend/runtime_tuple_result_facade_census_spec.spl`: timed out at 55s (`rc=124`).
+- Still awaiting rebuilt core-C / Stage-4 runtime bundle end-to-end execution check.

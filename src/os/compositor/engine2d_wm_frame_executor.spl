@@ -35,7 +35,7 @@ use common.gpu.simpleos_host_gpu_stream_protocol.{
 use common.ui.draw_ir.{
     DRAW_IR_BACKEND_CPU, DRAW_IR_BACKEND_GPU, DRAW_IR_COMMAND_IMAGE,
     DRAW_IR_COMMAND_RECT, DRAW_IR_COMMAND_TEXT, DrawIrBatch, DrawIrCommand,
-    DrawIrComposition, draw_ir_batch_with_source, draw_ir_composition, draw_ir_embedding_config
+    DrawIrComposition, draw_ir_batch_with_source, draw_ir_composition
 }
 use common.ui.taskbar_model.{TaskbarModel}
 use common.ui.wm_chrome_theme.{
@@ -59,7 +59,7 @@ use common.ui.window_scene_draw_ir.{
     shared_wm_scene_window_content_rect_with_titlebar
 }
 use std.nogc_sync_mut.ui.window_scene_draw_ir_font.{
-    shared_wm_scene_draw_ir_composition_with_content
+    shared_wm_scene_draw_ir_composition_with_content_font
 }
 use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
 use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{
@@ -346,36 +346,6 @@ fn _wm_prune_non_parent_batch_for_rects(batch: DrawIrBatch, rects: [i64]) -> Dra
         kept.push(cmd)
     draw_ir_batch_with_source(batch.batch_id, batch.backend_target, batch.embedding, kept, batch.source)
 
-fn _wm_translate_batch(batch: DrawIrBatch, dx: i32, dy: i32) -> DrawIrBatch:
-    if dx == 0 and dy == 0:
-        return batch
-    val emb = batch.embedding
-    val shifted = draw_ir_embedding_config(
-        emb.surface_id,
-        emb.component_id,
-        emb.x + dx,
-        emb.y + dy,
-        emb.width,
-        emb.height,
-        emb.layer,
-        emb.opacity_milli,
-        emb.clip
-    )
-    draw_ir_batch_with_source(batch.batch_id, batch.backend_target, shifted, batch.commands, batch.source)
-
-fn _wm_translate_rects(rects: [i64], dx: i64, dy: i64) -> [i64]:
-    if dx == 0 and dy == 0:
-        return rects
-    var out: [i64] = []
-    var i: i64 = 0
-    while i + 3 < rects.len():
-        out.push(rects[i] + dx)
-        out.push(rects[i + 1] + dy)
-        out.push(rects[i + 2])
-        out.push(rects[i + 3])
-        i = i + 4
-    out
-
 fn _wm_exec_rect_covered(rx: i32, ry: i32, rw: i32, rh: i32, ox: [i32], oy: [i32], ow: [i32], oh: [i32], start: i32) -> bool:
     if rw <= 0 or rh <= 0:
         return true
@@ -477,33 +447,12 @@ fn _wm_replay_parent_sampling_composition(
         bi = bi + 1
     if pre_batches.len() == 0:
         return _WmRetainedParentReplay(engine: engine, ok: false, ops_rendered: 0, ops_skipped: 0, reason: "missing-backdrop-batches")
-    var bbox_x0: i64 = w64
-    var bbox_y0: i64 = h64
-    var bbox_x1: i64 = 0
-    var bbox_y1: i64 = 0
-    var pbi: i64 = 0
-    while pbi + 3 < padded_rects.len():
-        val prx0 = padded_rects[pbi]
-        val pry0 = padded_rects[pbi + 1]
-        val prx1 = prx0 + padded_rects[pbi + 2]
-        val pry1 = pry0 + padded_rects[pbi + 3]
-        if prx0 < bbox_x0: bbox_x0 = prx0
-        if pry0 < bbox_y0: bbox_y0 = pry0
-        if prx1 > bbox_x1: bbox_x1 = prx1
-        if pry1 > bbox_y1: bbox_y1 = pry1
-        pbi = pbi + 4
-    val bbox_w = bbox_x1 - bbox_x0
-    val bbox_h = bbox_y1 - bbox_y0
-    if bbox_w <= 0 or bbox_h <= 0:
-        return _WmRetainedParentReplay(engine: engine, ok: false, ops_rendered: 0, ops_skipped: 0, reason: "empty-padded-bbox")
-    val shift_x = 0 - bbox_x0.to_i32()
-    val shift_y = 0 - bbox_y0.to_i32()
-    val shifted_padded = _wm_translate_rects(padded_rects, 0 - bbox_x0, 0 - bbox_y0)
-    var shifted_pre_batches: [DrawIrBatch] = []
-    for pb in pre_batches:
-        shifted_pre_batches.push(_wm_translate_batch(pb, shift_x, shift_y))
+    # Scratch must keep full-frame coordinates: shifting root embeddings to a
+    # smaller bbox causes negative/oversized bounds that fail
+    # _engine2d_draw_ir_fresh_device_reason and break fills_target_exactly
+    # parent-backdrop sampling on Vulkan.
     var scratch = engine
-    match engine.draw_ir_create_offscreen_engine(bbox_w.to_i32(), bbox_h.to_i32()):
+    match engine.draw_ir_create_offscreen_engine(w64.to_i32(), h64.to_i32()):
         Err(reason):
             return _WmRetainedParentReplay(engine: engine, ok: false, ops_rendered: 0, ops_skipped: 0, reason: "parent-material-offscreen-unavailable:{reason}")
         Ok(created):
@@ -515,9 +464,9 @@ fn _wm_replay_parent_sampling_composition(
         local_composition.composition_id,
         local_composition.scene_key,
         local_composition.backend_target,
-        shifted_pre_batches
+        pre_batches
     )
-    val pre_out = engine2d_draw_ir_render_composition_damaged_with_images(scratch, pre_comp, images, shifted_padded, false)
+    val pre_out = engine2d_draw_ir_render_composition_damaged_with_images(scratch, pre_comp, images, padded_rects, false)
     scratch = pre_out.engine
     if pre_out.unsupported_kinds != "none" or pre_out.ops_rendered <= 0:
         scratch.shutdown()
@@ -530,11 +479,10 @@ fn _wm_replay_parent_sampling_composition(
         if not _wm_rects_overlap_bounds(padded_rects, emb.x.to_i64(), emb.y.to_i64(), emb.width.to_i64(), emb.height.to_i64()):
             bi = bi + 1
             continue
-        val pruned = if _wm_batch_samples_parent(b): b else: _wm_prune_non_parent_batch_for_rects(b, padded_rects)
-        if pruned.commands.len() == 0:
+        val batch_to_run = if _wm_batch_samples_parent(b): b else: _wm_prune_non_parent_batch_for_rects(b, padded_rects)
+        if batch_to_run.commands.len() == 0:
             bi = bi + 1
             continue
-        val batch_to_run = _wm_translate_batch(pruned, shift_x, shift_y)
         val b_res = engine2d_draw_ir_adv_batch_owner_with_images(scratch, batch_to_run, false, images)
         scratch = b_res.engine
         if b_res.result.fallback_required or b_res.result.skipped_command_count != 0 or b_res.result.rendered_command_count <= 0:
@@ -554,7 +502,7 @@ fn _wm_replay_parent_sampling_composition(
         val ry = damage_rects[ri + 1].to_i32()
         val rw = damage_rects[ri + 2].to_i32()
         val rh = damage_rects[ri + 3].to_i32()
-        val patch_rb = scratch.read_pixels_region(rx - bbox_x0.to_i32(), ry - bbox_y0.to_i32(), rw, rh)
+        val patch_rb = scratch.read_pixels_region(rx, ry, rw, rh)
         if patch_rb.pixels.len() != rw.to_i64() * rh.to_i64():
             scratch.shutdown()
             return _WmRetainedParentReplay(engine: engine, ok: false, ops_rendered: 0, ops_skipped: 0, reason: "patch-readback-size-mismatch")
@@ -1212,7 +1160,7 @@ class Engine2dWmFrameExecutor:
                     host_images.push(simpleos_host_gpu_image_resource(image_uri, frame.width, frame.height, frame.pixels))
                 good_content_frames.push(frame)
         if _WM_TRACE: _engine2d_wm_log("[wm-exec] at=composition-begin")
-        val composition = shared_wm_scene_draw_ir_composition_with_content(filtered_scene, taskbar, good_content_frames, self.draw_ir_backend_target, 1000, clock_label, 0)
+        val composition = shared_wm_scene_draw_ir_composition_with_content_font(filtered_scene, taskbar, good_content_frames, self.draw_ir_backend_target, 1000, clock_label, 0)
         if _WM_TRACE: _engine2d_wm_log("[wm-exec] at=composition-end")
         if has_ivshmem:
             if self._render_host_gpu(composition, host_images, scene_revision):
@@ -1243,7 +1191,7 @@ class Engine2dWmFrameExecutor:
         # CPU/CPU-SIMD target so Engine2D receives honest fallback semantics.
         var local_composition = composition
         if engine2d_wm_draw_ir_local_recompose_required(self.draw_ir_backend_target, self.local_draw_ir_backend_target):
-            local_composition = shared_wm_scene_draw_ir_composition_with_content(filtered_scene, taskbar, good_content_frames, self.local_draw_ir_backend_target, 1000, clock_label, 0)
+            local_composition = shared_wm_scene_draw_ir_composition_with_content_font(filtered_scene, taskbar, good_content_frames, self.local_draw_ir_backend_target, 1000, clock_label, 0)
         if _WM_TRACE: _engine2d_wm_log("[wm-exec] at=present-begin")
         # Retained old/new damage wiring (external review F2): when a prior
         # successful frame exists and the plan proves a LOCAL region, replay

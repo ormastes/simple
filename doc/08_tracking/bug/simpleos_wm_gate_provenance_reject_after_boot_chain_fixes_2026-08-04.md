@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-- Status: fix-implemented-verification-pending (was: OPEN)
+- Status: wait-verify (was: fix-implemented-verification-pending)
 - Date: 2026-08-04
 - Lane: `scripts/check/check-simpleos-wm-fullscreen-evidence.shs` (x86_64, OVMF pflash, macOS arm64 TCG host)
 - Owner note: the rejecting code path is in the WM theme/provenance plumbing that has
@@ -78,3 +78,10 @@ Out of lane: needs a QEMU OVMF pflash boot to verify the WM content-provenance r
   - `SIMPLE_LIB=.../src simple.exe test test/01_unit/os/wm_bf10/bf10_theme_css_provenance_spec.spl --mode=interpreter` (`5 passed, 0 failed`)
 - **QEMU Verification Needed:**
   - Re-run the SimpleOS WM QEMU boot/capture gate and confirm rendered desktop/app frames pass provenance markers, theme identity, and non-empty URI checks.
+
+## 2026-12-08 ARM64 Linux Audit (`goal-a2-v11`)
+
+- **Disposition:** `wait-verify` (QEMU OVMF gate `scripts/check/check-simpleos-wm-fullscreen-evidence.shs` cannot run in this lane).
+- **Checks on ARM64 Linux (`bin/local/simple --mode=interpreter`):**
+  - `test/01_unit/os/wm_bf10/bf10_theme_css_provenance_spec.spl`: `2 passed, 3 failed` (`semantic: undefined field '_handle': cannot access field on value of type 'i64'`, triggered by unrelated `sffi/concurrent.spl` `mutex_new` signature collision).
+  - `test/01_unit/os/compositor/simple_web_window_renderer_spec.spl`: timed out (`>50s`).

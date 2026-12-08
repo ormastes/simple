@@ -103,3 +103,9 @@ Verified on Linux aarch64 (`NVIDIA GB10`, Rust seed `f43f68c218e`) in both daemo
   - Direct mode (`SIMPLE_BINARY=.../bin/simple`): `32 total, 0 passed, 32 failed`.
 - Backing wrapper (`BUILD_DIR=build/test-gui-renderdoc-feature-coverage-fast REPORT_PATH=build/test-gui-renderdoc-feature-coverage-fast/report.md GUI_RENDERDOC_AGGREGATE_PRINT_ENV=0 sh scripts/check/check-gui-renderdoc-feature-coverage-status.shs`): exit 1 with `gui_renderdoc_feature_coverage_status=fail`, `gui_renderdoc_feature_coverage_reason=missing-behavior-evidence` (HTML/CSS SSpec `behavior.env` absent), and `blocked_completion_gate_count=17` (missing RenderDoc/Electron/Chrome/4K/8K artifacts).
 - Daemon timeout did not reproduce on Linux, but both specs fail on missing behavior evidence / blocked platform artifacts and run on the Rust seed. Status stays `open`.
+
+
+## Update 2026-12-08 (ARM64 Linux, lane a3-2)
+
+- Re-verified on ARM64 Linux (`thor`, HEAD `4892c7549c3`, seed `f900ca27a8 --mode=interpreter`): `test/03_system/check/gui_renderdoc_feature_coverage_fast_gate_spec.spl` -> `1 total, 1 passed, 0 failed` (`SIMPLE_BIN` bypasses daemon).
+- `gui_renderdoc_feature_coverage_status_spec.spl` remains blocked on RenderDoc/Electron/Chrome/4K/8K artifacts and trusted-runner behavior evidence (`check-html-css-sspec-traceability.shs` `evidence-blocked`). Status stays `open`.

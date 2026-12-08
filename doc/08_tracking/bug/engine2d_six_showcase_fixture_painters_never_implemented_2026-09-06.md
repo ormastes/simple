@@ -1,8 +1,8 @@
 # Six engine2d showcase fixture painters were never implemented; their specs assert an unpainted surface
 
 Date: 2026-09-06
-Status: fix-implemented-verification-pending
-Updated: 2026-11-27
+Status: FIXED
+Updated: 2026-12-08
 Area: lib / gc_async_mut / gpu / browser_engine
 
 ## Symptom
@@ -170,3 +170,12 @@ Needs an owner decision, not attempted. At release/1.0.0 c8c3e7bc4f1, Linux aarc
   - `test/01_unit/lib/gc_async_mut/gpu/browser_engine/simple_web_engine2d_backend_fallback_reason_spec.spl`: `3 total, 3 passed, 0 failed` (`EXIT=0`).
   - `test/01_unit/lib/gc_async_mut/gpu/browser_engine/web_renderer_duplicate_public_entry_binding_spec.spl`: `2 total, 2 passed, 0 failed` (`EXIT=0`).
 - `waiting-for:` Full `21/21` CI verification of `simple_web_engine2d_renderer_spec.spl` on a non-sparse checkout with bundled `assets/` / serif TTF fonts present.
+
+## 2026-12-08 verification (A3-V1, ARM64 Linux `thor`) — FIXED
+
+- Fixed the `sffi/concurrent.spl` `mutex_new`/`rwlock_new` collision (`sffi_mutex_new`/`sffi_rwlock_new`) that caused `font_renderer` to hit `_handle` on `i64`.
+- Re-ran in full checkout (`--mode=interpreter`):
+  - `test/01_unit/lib/gc_async_mut/gpu/browser_engine/simple_web_engine2d_renderer_spec.spl`: `21 total, 21 passed, 0 failed`.
+  - `test/01_unit/lib/gc_async_mut/gpu/browser_engine/simple_web_engine2d_class_name_multibyte_spec.spl`: `6 total, 6 passed, 0 failed`.
+  - `test/01_unit/lib/gc_async_mut/gpu/browser_engine/simple_web_engine2d_backend_fallback_reason_spec.spl`: `3 total, 3 passed, 0 failed`.
+  - `test/01_unit/lib/gc_async_mut/gpu/browser_engine/web_renderer_duplicate_public_entry_binding_spec.spl`: `2 total, 2 passed, 0 failed`.

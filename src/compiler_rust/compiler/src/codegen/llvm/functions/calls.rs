@@ -2686,8 +2686,15 @@ impl LlvmBackend {
                 || !module_has_method_leaf(module, func_name_raw)
         };
         let lookup_guarded = |name: &str| module.get_function(name).filter(|f| bare_leaf_arity_ok(f, name));
+        // A variant-test call mangle_mir bound to this unit's OWN body
+        // (`<prefix>__rt_is_some`, todo 927) must reach that body, not the
+        // prefix-stripped runtime symbol an earlier call declared (todo 1112).
+        let own_variant_body = (func_name_raw != sffi_name && crate::mir::VARIANT_TESTS.contains(&sffi_name))
+            .then(|| lookup_guarded(func_name_raw))
+            .flatten();
         // Get or declare the called function (with suffix matching safety net)
-        let called_func = lookup_guarded(sffi_name)
+        let called_func = own_variant_body
+            .or_else(|| lookup_guarded(sffi_name))
             .or_else(|| lookup_guarded(resolved_name))
             .or_else(|| lookup_guarded(&resolved_dotted))
             .or_else(|| lookup_guarded(func_name_raw))
@@ -3885,5 +3892,71 @@ mod tests {
             assert!(ir.contains(expected_decl), "expected `{expected_decl}` in IR:\n{ir}");
             backend.verify().unwrap();
         }
+    }
+
+    /// todo 1112: once the untyped `is_ok` fallback (or a raw call) has
+    /// declared the runtime variant test, a call that mangle_mir bound to this
+    /// unit's OWN body (`m__rt_*`, todo 927) must still reach that body, not
+    /// the prefix-stripped runtime symbol. Covers all three `VARIANT_TESTS`
+    /// and both an i64- and a bool-returning own body; failures are collected
+    /// so a red run reports every case.
+    #[test]
+    fn variant_test_call_binds_own_mangled_body_over_runtime() {
+        use crate::codegen::backend_trait::NativeBackend;
+        use crate::mir::{CallTarget, LocalKind, MirLocal};
+        let mut failures: Vec<String> = Vec::new();
+        // (runtime name, call that declares the runtime first, its arity)
+        for (rt, first_call, arity) in [
+            ("rt_enum_check_variant", "is_ok", 3),
+            ("rt_is_some", "rt_is_some", 1),
+            ("rt_is_none", "rt_is_none", 1),
+        ] {
+            for ret_bool in [false, true] {
+                let own = format!("m__{rt}");
+                let ret_ty = if ret_bool { T::BOOL } else { T::I64 };
+                let mut body = MirFunction::new(own.clone(), ret_ty, Visibility::Public);
+                for i in 0..arity {
+                    body.params.push(MirLocal { name: format!("p{i}"), ty: T::I64, kind: LocalKind::Parameter, is_ghost: false });
+                }
+                let rv = VReg(arity as u32);
+                body.blocks[0].instructions.push(if ret_bool {
+                    MirInst::ConstBool { dest: rv, value: true }
+                } else {
+                    MirInst::ConstInt { dest: rv, value: 7 }
+                });
+                body.blocks[0].terminator = Terminator::Return(Some(rv));
+
+                let mut main = MirFunction::new("main".to_string(), T::I64, Visibility::Public);
+                let b = &mut main.blocks[0].instructions;
+                b.push(MirInst::ConstInt { dest: VReg(0), value: 0 });
+                b.push(MirInst::Call { dest: Some(VReg(1)), target: CallTarget::from_name(first_call), args: vec![VReg(0)] });
+                b.push(MirInst::Call { dest: Some(VReg(2)), target: CallTarget::from_name(&own), args: vec![VReg(0); arity] });
+                main.blocks[0].terminator = Terminator::Return(Some(VReg(2)));
+
+                // `main` first: its calls are lowered before the own body's definition.
+                let mut backend = LlvmBackend::new(Target::parse("x86_64-unknown-linux-gnu").unwrap()).unwrap();
+                let mut mir_module = MirModule::new();
+                mir_module.name = Some("own_variant_body".to_string());
+                mir_module.functions = vec![main, body];
+                backend.compile(&mir_module).unwrap();
+                if let Err(e) = backend.verify() {
+                    failures.push(format!("{rt} bool={ret_bool}: verify failed: {e:?}"));
+                    continue;
+                }
+
+                let ir = backend.get_ir().unwrap();
+                let main_ir = ir.split("define").find(|d| d.contains("@main(")).unwrap_or_else(|| panic!("{ir}"));
+                let calls = |callee: &str| main_ir.lines().filter(|l| l.contains("call") && l.contains(callee)).count();
+                if calls(&format!("@{rt}(")) != 1 {
+                    failures.push(format!("{rt} bool={ret_bool}: expected exactly 1 runtime call: {main_ir}"));
+                }
+                // The optimiser may inline the own body: then main returns its constant.
+                let inlined_ret = if ret_bool { "ret i64 1" } else { "ret i64 7" };
+                if calls(&format!("@{own}(")) != 1 && !main_ir.contains(inlined_ret) {
+                    failures.push(format!("{rt} bool={ret_bool}: own body must be called: {main_ir}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
     }
 }

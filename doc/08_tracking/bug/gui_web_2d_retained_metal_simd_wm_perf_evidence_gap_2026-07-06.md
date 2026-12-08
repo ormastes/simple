@@ -1,7 +1,7 @@
 # GUI Web 2D retained Metal/SIMD WM perf evidence gap
 
 - **Date:** 2026-07-06
-- **Status:** open
+- **Status:** wait-verify
 - **Severity:** high
 - **Area:** GUI Web 2D, Engine2D Metal/SIMD, hosted WM, SimpleOS/QEMU WM
 
@@ -120,3 +120,9 @@ by `sh scripts/check/check-wm-retained-web2d-perf-evidence.shs --self-test`
 the hosted seed, interpreter mode). The live Metal/CPU SIMD hosted-WM and
 SimpleOS/QEMU campaigns still need a GPU-capable host with an admitted
 self-hosted binary; this change does not claim live performance verification.
+
+## ARM64 Audit (2026-12-08, A2-V3)
+
+- `test/03_system/check/wm_retained_web2d_perf_receipt_spec.spl`: `5/5 PASS` (interpreter mode, ARM64).
+- `sh scripts/check/check-wm-retained-web2d-perf-evidence.shs --self-test`: `PASS` (`wm_retained_web2d_perf_capture_self_test_status=pass`).
+- Disposition: `wait-verify` (still gated on live macOS Metal and SimpleOS QEMU WM perf capture campaigns).

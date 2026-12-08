@@ -24,7 +24,7 @@ within this pass's budget either way. Left OPEN, no doc content changed
 beyond this line.
 
 **Date:** 2026-08-15
-**Status:** OPEN
+**Status:** wait-verify (2026-12-08: `mir::lower::tests::coverage_tests` 10/10 PASS on ARM64 Linux; deployed binary rebuild pending)
 **Severity:** P3 — coverage measurement blind spot, not a runtime defect
 
 ## Symptom

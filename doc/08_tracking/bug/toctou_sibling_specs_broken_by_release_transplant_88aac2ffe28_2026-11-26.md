@@ -1,7 +1,7 @@
 # Three TOCTOU sibling specs were left uncompilable by the 2026-10-01 release/1.0 transplant
 
 - **Date:** 2026-11-26
-- **Status:** FIXED (2026-11-27, work/bug-toctou-siblings-20261127) — restored from `d921e11599e`; see Resolution
+- **Status:** FIXED — verified 2026-12-08 on ARM64 Linux (`backend_probe_spec.spl` 6/6 PASS after `host_path.spl` `_host_env_get_nilable` collision fix and `feature_gate` `"apple_metal"` alignment, `proc_draw_combo_spec.spl` 12/12 PASS, `web_render_pixel_backend_queue_spec.spl` 4/4 PASS after `sffi/concurrent.spl` `sffi_mutex_new`/`sffi_rwlock_new` collision fix)
 - **Introduced by:** `88aac2ffe28` "rebase(main): transplant current main tree onto release/1.0"
   (2026-10-01). It is the last commit to touch each of the three files.
 - **Blocks:** final verification of `gpu_probe_then_create_toctou_2026-08-04`.

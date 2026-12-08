@@ -1,7 +1,7 @@
 # Safety checker's `case Some` arms never match — E1047 and transfer checks are silently skipped
 
 - **Filed:** 2026-08-31
-- **Status:** OPEN — not reproducible on the interpreter/JIT lanes (2026-11-30); native lane unverified, see last section
+- **Status:** blocked — interpreter lane fires 18/18 (E1047/E1048/transfer); native lane unverified, blocked on self-hosted native compiler (2026-12-08 ARM64 audit)
 - **Severity:** correctness. Diagnostics that are supposed to fire never fire.
 - **Component:** `src/compiler/35.semantics/safety_checker.spl`, `safety_checker_expr.spl`, `safety_checker_transfer.spl`
 
@@ -131,3 +131,9 @@ No source change.
   self-hosted compiler. If it misses, convert the 9 readers (see "Sites") to
   `.?` + `.unwrap()`. Then count the new E1047/E1048 rejections over `src/`
   with that compiler.
+
+
+## 2026-12-08 — ARM64 Linux P3 audit (a3-6)
+
+- Re-verified on ARM64 Linux (`--mode=interpreter`): `param_mutability_semantic_spec.spl` `5/5 PASS`, `iterator_invalidation_spec.spl` `5/5 PASS`, `transfer_share_semantic_spec.spl` `8/8 PASS` (`18/18`).
+- `safety_checker.spl:203-317` and `safety_checker_transfer.spl:169` still match `case Some(...)` over nullable helpers; native behavior and `src/` rejection count remain unverified without a self-hosted native compiler. Status set to `blocked`.

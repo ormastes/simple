@@ -127,4 +127,17 @@ policy and QEMU guest evidence.
   - Added `native_stack_protector_flags_for_preset(platform, preset)` (`"baremetal"` and `"embedded_with_heap"` opt out cleanly; hosted/default delegates to `native_stack_protector_flags(platform)`).
   - Extracted `native_c_object_compile_flags_for_preset(platform, sanitize, preset)` (kept `native_c_object_compile_flags` delegating with `"hosted"`) and `native_c_source_compile_flags(platform, sanitize, opt_level, use_lto, march_target, preset)` (used directly by `compile_native_source`) so core-C source flags are pure and unit-testable without shelling out.
 - **Host unit verification:** Extended `test/01_unit/app/compile/native_hardening_spec.spl` (`7 total, 7 passed, 0 failed`, `--mode=interpreter` on seed). Note: `test/01_unit/compiler/backend/simpleos_ssp_codegen_spec.spl` remains `1 passed, 4 failed` under the Windows seed interpreter (`MirToLlvm.create_explicit_target_with_hardening` returns `nil`; `src/compiler/**` out of W4-8 scope).
-- **Status:** `fix-implemented-verification-pending` — `waiting-for:` Cranelift SSP codegen under `src/compiler/**` and QEMU guest execution of `test/03_system/os/qemu/os/harden/pie_ssp_relro_preset_spec.spl`.
+- **Status:** OPEN (P2) — reverted from `fix-implemented-verification-pending` on 2026-12-08: `native.spl` C flags + LLVM `sspstrong` exist (`native_hardening_spec.spl` 7/7 PASS, `simpleos_ssp_codegen_spec.spl` 1/5 failed), but Cranelift SSP codegen under `src/compiler/**` remains unimplemented.
+
+
+## FIX-P2-OS-SSP Update (2026-12-08)
+
+- **LLVM SSP codegen spec repaired:** `test/01_unit/compiler/backend/simpleos_ssp_codegen_spec.spl` previously failed 4/5 (`method 'starts_with' not found on type 'nil'`) because `ssp_probe_module` constructed `MirFunction(...)` directly without newer required fields (`export_name`, etc.) and imported `MirToLlvm` from `compiler.backend` instead of `compiler.backend.mir_to_llvm`. Updated `ssp_probe_module` to build the MIR probe via `MirBuilder` and fixed the import; verified `5 total, 5 passed, 0 failed` (`--mode=interpreter`).
+- **Adjacent verified specs (all PASS, `--mode=interpreter`):**
+  - `test/01_unit/app/compile/native_hardening_spec.spl`: `7 total, 7 passed, 0 failed`
+  - `test/01_unit/compiler/hardening_preset_policy_spec.spl`: `12 total, 12 passed, 0 failed`
+  - `test/01_unit/os/libc/simpleos_cxxabi_canary_width_spec.spl`: `5 total, 5 passed, 0 failed`
+  - `test/01_unit/compiler/backend/simpleos_userland_link_plan_spec.spl`: `12 total, 12 passed, 0 failed`
+- **Why status stays `OPEN (P2)`:**
+  - Cranelift 0.116 (`src/compiler_rust/compiler/src/codegen/cranelift_sffi.rs`) has no stack-smashing protector setting or frame-slot canary placement (only `enable_probestack`), so Cranelift SSP codegen under `src/compiler/**` remains unimplemented and cannot be added cleanly in pure-Simple alone.
+  - QEMU guest execution of `test/03_system/os/qemu/os/harden/pie_ssp_relro_preset_spec.spl` remains blocked on this ARM64 host (`clang`, `ld.lld`, `qemu-system-x86_64` absent; `examples/09_embedded/simple_os/arch/x86_64/harden_probe_entry.spl:51` still prints `[hardening] link-time PIE/RELRO/SSP UNVERIFIED`).

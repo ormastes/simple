@@ -1,7 +1,7 @@
 # Traceability: no C-level unit test for the Windows owned-process handle adapter
 
 - **Filed:** 2026-11-06
-- **Status:** fix-implemented-verification-pending (Windows native facade/owner contract pending)
+- **Status:** wait-verify (Windows native facade/owner contract pending)
 - **Area:** `src/runtime/runtime_process_owned.c`, `src/runtime/test/runtime_process_owned_windows_adapter_selfcheck.c`
 
 ## Summary
@@ -15,3 +15,9 @@ Checked on Linux aarch64 (`work/p3-app-remainder-20261129`):
 - `src/runtime/test/runtime_process_owned_windows_adapter_selfcheck.c` is present in-tree and guards `RT_OWNED_WIN32_V3_ADAPTER` in `src/runtime/runtime_process_owned.c`.
 - `cc -Wall -Wextra -I src/runtime src/runtime/test/runtime_process_owned_windows_adapter_selfcheck.c -o /tmp/win_adapter_selfcheck && /tmp/win_adapter_selfcheck` compiled with 0 warnings and exited `77` (`UNSUPPORTED: native Windows required`).
 - Remaining gate is Windows-only (native Windows Simple process facade integration/owner contract); status stays `fix-implemented-verification-pending`.
+
+## 2026-12-08 ARM64 Linux verification (A3-V3)
+
+- **Status:** `wait-verify`
+- Re-verified `src/runtime/test/runtime_process_owned_windows_adapter_selfcheck.c` compiles cleanly with `cc -Wall -Wextra` (0 warnings) and exits `77` (`UNSUPPORTED: native Windows required`).
+- Pending: Windows-only native Simple process facade integration and owner contract.

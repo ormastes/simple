@@ -492,4 +492,66 @@ main()
             errors
         );
     }
+
+    /// Bug str_literal_brace_group_with_escaped_quote_skips_escapes_2026-11-28:
+    /// A literal `{...}` group holding `\"` must not swallow subsequent `\n`
+    /// escapes through a later `{...}` group containing `\"`.
+    #[test]
+    fn test_literal_brace_group_with_escaped_quote_decodes_escapes() {
+        let source = r##"val sheet = "#m{font-family:\"x\\\"/*y\";height:34px}\n#n{height:36px}\n#q{font-family:\"x/*k\n;height:42px}\n""##;
+        let errors = find_errors(source);
+        assert!(errors.is_empty(), "Expected no lex errors, got: {:?}", errors);
+        let tokens = get_fstring_tokens(source);
+        assert_eq!(tokens.len(), 1);
+        match &tokens[0] {
+            TokenKind::FString(parts) => {
+                assert_eq!(
+                    parts,
+                    &vec![
+                        FStringToken::Literal("#m{font-family:\"x\\\"/*y\";height:34px}\n#n".to_string()),
+                        FStringToken::Expr("height:36px".to_string()),
+                        FStringToken::Literal("\n#q{font-family:\"x/*k\n;height:42px}\n".to_string()),
+                    ]
+                );
+            }
+            other => panic!("Expected FString, got: {:?}", other),
+        }
+        let expr_src = r##""#m{font-family:\"x\\\"/*y\";height:34px}\n#n{height:36px}\n#q{font-family:\"x/*k\n;height:42px}\n""##;
+        let mut parser = Parser::new_expression(expr_src);
+        let parsed = parser.parse_expression().expect("sheet literal should parse");
+        match parsed {
+            Expr::FString { parts, .. } => {
+                let mut combined = String::new();
+                for part in parts {
+                    match part {
+                        FStringPart::Literal(s) => combined.push_str(&s),
+                        other => panic!("Expected all parts literalized, got: {other:?}"),
+                    }
+                }
+                assert_eq!(
+                    combined,
+                    "#m{font-family:\"x\\\"/*y\";height:34px}\n#n{height:36px}\n#q{font-family:\"x/*k\n;height:42px}\n"
+                );
+            }
+            other => panic!("Expected Expr::FString, got: {other:?}"),
+        }
+    }
+
+    /// Escaped quotes in operand position inside an interpolation must still work,
+    /// including an escaped inner quote before `}`.
+    #[test]
+    fn test_escaped_quote_in_operand_interpolation_still_works() {
+        let source = r#"val s = "j={xs.join(\"-\")}\n""#;
+        let errors = find_errors(source);
+        assert!(errors.is_empty(), "Expected no lex errors, got: {:?}", errors);
+        let tokens = get_fstring_tokens(source);
+        assert_eq!(
+            tokens,
+            vec![TokenKind::FString(vec![
+                FStringToken::Literal("j=".to_string()),
+                FStringToken::Expr("xs.join(\"-\")".to_string()),
+                FStringToken::Literal("\n".to_string()),
+            ])]
+        );
+    }
 }

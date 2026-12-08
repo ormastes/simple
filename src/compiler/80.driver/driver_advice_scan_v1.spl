@@ -3,38 +3,128 @@ use compiler.frontend.core.lexer_struct.{make_core_lexer, core_lexer_next_token,
     core_token_slot_state_take, core_token_slot_state_install,
     core_token_env_save_enabled, core_token_env_save_set}
 
-fn advice_source_tokens_may_declare_v1(source: text) -> bool:
+pub fn advice_source_may_declare_v1(source: text) -> bool:
+    # This length-aware cheap filter avoids lexing files with no candidate.
+    # It is only a filter: the marker inside this string is not a declaration.
+    if not source.contains("pc{"): return false
+    advice_scan_barriers_v1(source).may_declare_advice
+
+# reason: lexical barrier flags summarize scan outcomes as booleans for O(|source|) pre-dispatch classification
+@allow(primitive_api)
+pub struct AdviceBarrierScanV1:
+    may_declare_advice: bool
+    has_macro_def: bool
+    has_macro_use: bool
+    has_legacy_import: bool
+    lexer_error: bool
+
+fn _advice_skip_inline_ws_v1(source_chars: [text], start_pos: i64) -> i64:
+    var pos = start_pos
+    val end = source_chars.len()
+    while pos < end:
+        val ch = source_chars[pos]
+        if ch != " " and ch != "\t": break
+        pos = pos + 1
+    pos
+
+fn _advice_has_inline_pc_brace_v1(source_chars: [text], start_pos: i64) -> bool:
+    val pos = _advice_skip_inline_ws_v1(source_chars, start_pos)
+    val end = source_chars.len()
+    if pos == start_pos or pos + 2 >= end:
+        return false
+    source_chars[pos] == "p" and source_chars[pos + 1] == "c" and source_chars[pos + 2] == "{"
+
+fn _advice_is_ident_start_v1(ch: text) -> bool:
+    (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or ch == "_"
+
+fn _advice_has_inline_ident_v1(source_chars: [text], start_pos: i64) -> bool:
+    val pos = _advice_skip_inline_ws_v1(source_chars, start_pos)
+    val end = source_chars.len()
+    if pos == start_pos or pos >= end:
+        return false
+    _advice_is_ident_start_v1(source_chars[pos])
+
+fn _advice_scan_barriers_tokens_v1(source: text, maybe_advice: bool, maybe_macro_kw: bool,
+        maybe_macro_use: bool, maybe_import: bool) -> AdviceBarrierScanV1:
+    var may_declare_advice = false
+    var has_macro_def = false
+    var has_macro_use = false
+    var has_legacy_import = false
+    var lexer_error = false
+    var at_stmt_start = true
+    var after_vis = false
+    var in_vis_paren = false
     var lexer = make_core_lexer(source)
     while true:
         # Keep imported instance dispatch in the lexer declaration owner.
         val (updated, kind) = core_lexer_next_token(lexer)
         lexer = updated
-        if kind == 190: return false
-        # A failed lexical scan cannot prove the absence of a declaration.
-        if kind == 0 or kind == 191: return true
-        if kind != 6 or lexer.cur_text != "on": continue
-        # Match current_ident_is_on_advice_decl exactly: at least one inline
-        # space/tab, followed immediately by the pointcut name and opening brace.
-        var pos = lexer.pos
-        val end = lexer.source_chars.len()
-        while pos < end:
-            val ch = lexer.source_chars[pos]
-            if ch != " " and ch != "\t": break
-            pos = pos + 1
-        if pos == lexer.pos or pos + 2 >= end: continue
-        if lexer.source_chars[pos] == "p" and lexer.source_chars[pos + 1] == "c" and
-                lexer.source_chars[pos + 2] == "{":
-            return true
-    false
+        if kind == 190:
+            break
+        # A failed lexical scan cannot prove the absence of a barrier.
+        if kind == 0 or kind == 191:
+            lexer_error = true
+            if maybe_advice: may_declare_advice = true
+            if maybe_macro_kw: has_macro_def = true
+            if maybe_macro_use: has_macro_use = true
+            if maybe_import: has_legacy_import = true
+            break
+        if ((kind == 6 and lexer.cur_text == "on") or kind == 216 or kind == 217 or kind == 218):
+            if _advice_has_inline_pc_brace_v1(lexer.source_chars, lexer.pos):
+                may_declare_advice = true
+        if kind == 6 and lexer.cur_text == "macro" and (at_stmt_start or (after_vis and not in_vis_paren)):
+            if _advice_has_inline_ident_v1(lexer.source_chars, lexer.pos):
+                has_macro_def = true
+        if kind == 6:
+            val end = lexer.source_chars.len()
+            if lexer.pos + 1 < end and lexer.source_chars[lexer.pos] == "!" and lexer.source_chars[lexer.pos + 1] == "(":
+                has_macro_use = true
+        if kind == 28 and at_stmt_start:
+            has_legacy_import = true
+        if kind == 180 or kind == 181 or kind == 182 or kind == 163:
+            at_stmt_start = true
+            after_vis = false
+            in_vis_paren = false
+        elif at_stmt_start and (kind == 29 or kind == 26):
+            at_stmt_start = false
+            after_vis = true
+            in_vis_paren = false
+        elif after_vis and kind == 140:
+            in_vis_paren = true
+        elif in_vis_paren:
+            if kind == 141:
+                in_vis_paren = false
+        else:
+            at_stmt_start = false
+            after_vis = false
+            in_vis_paren = false
+    AdviceBarrierScanV1(
+        may_declare_advice: may_declare_advice,
+        has_macro_def: has_macro_def,
+        has_macro_use: has_macro_use,
+        has_legacy_import: has_legacy_import,
+        lexer_error: lexer_error)
 
-pub fn advice_source_may_declare_v1(source: text) -> bool:
-    # This length-aware cheap filter avoids lexing files with no candidate.
-    # It is only a filter: the marker inside this string is not a declaration.
-    if not source.contains("pc{"): return false
+# Single-pass lexical scan for advice, macro declarations/invocations, and legacy
+# imports outside comments and string literals (fail-closed on lexer errors).
+pub fn advice_scan_barriers_v1(source: text) -> AdviceBarrierScanV1:
+    val maybe_advice = source.contains("pc{")
+    val maybe_macro_kw = source.contains("macro")
+    val maybe_macro_use = source.contains("!(")
+    val maybe_import = source.contains("import")
+    if not maybe_advice and not maybe_macro_kw and not maybe_macro_use and not maybe_import:
+        return AdviceBarrierScanV1(
+            may_declare_advice: false,
+            has_macro_def: false,
+            has_macro_use: false,
+            has_legacy_import: false,
+            lexer_error: false)
     val saved_slots = core_token_slot_state_take()
     val saved_env = core_token_env_save_enabled()
     core_token_env_save_set(false)
-    val found = advice_source_tokens_may_declare_v1(source)
+    val scanned = _advice_scan_barriers_tokens_v1(source, maybe_advice, maybe_macro_kw, maybe_macro_use, maybe_import)
     core_token_slot_state_install(saved_slots)
     core_token_env_save_set(saved_env)
-    found
+    scanned
+
+export advice_source_may_declare_v1, AdviceBarrierScanV1, advice_scan_barriers_v1

@@ -1,6 +1,6 @@
 # for_in_unresolved_if_match_route_type
 
-Status: workaround applied, root fix open. Found in Phase-3 run-11 (8ab7cd693d8) MIR stage.
+Status: wait-verify (workaround retired; unit specs pass, native Stage-3 verification pending). Found in Phase-3 run-11 (8ab7cd693d8) MIR stage.
 
 Symptom: for-in over non-array iterables unsupported (#143), collection mir type I64 (driver_source_pipeline_loading.spl:568,577,654): 'val route = if..: match..Ok(v): v else: call()' initializer type unresolved, so route.* fields are I64.
 
@@ -43,3 +43,10 @@ Retired `@workaround bug=for_in_unresolved_if_match_route_type_2026-10-24`,
 removed the `: PackageIndexRouteV1` annotation and its now-unused import in
 `src/compiler/80.driver/driver_source_pipeline_loading.spl`, and added a
 regression pin in `test/01_unit/compiler/driver/wa_src_lane6_driver_workarounds_spec.spl`.
+
+## ARM64 Audit (2026-12-08, A2-V3)
+
+- `test/01_unit/compiler/50.mir/if_merge_arm_struct_name_spec.spl`: `8/8 PASS` (interpreter mode, ARM64).
+- `test/01_unit/compiler/driver/wa_src_lane6_driver_workarounds_spec.spl`: `3/3 PASS` (interpreter mode, ARM64).
+- `test/01_unit/compiler/50.mir/for_in_if_match_cross_module_route_spec.spl`: timed out at 60s (`exit 124`) in seed interpreter.
+- Disposition: `wait-verify` (gated on Stage-3 native compiler verification).

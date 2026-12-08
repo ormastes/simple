@@ -1,7 +1,7 @@
 # push-runtime-api-regression charges upstream removals to a rebased force-push (stale base 1dc81da08c2)
 
 - **ID:** `push_runtime_api_gate_rebased_push_stale_base_2026-11-07`
-- **Status:** Repair landed (`0d48d24c6e0`). Verified on Windows (2026-11-10) and on Linux aarch64 (2026-11-27, see the last section).
+- **Status:** wait-verify — Repair landed (`0d48d24c6e0`). Verified on Windows (2026-11-10) and on Linux aarch64 (2026-11-27, 2026-12-08).
 - **Priority:** P2
 - **Area:** `scripts/check/check-push-must-pass.shs` (`rebased_push_published_base`, ~line 1304), which feeds `check-runtime-api-regression-push.shs`
 
@@ -94,3 +94,8 @@ The repair `0d48d24c6e0` is on `release/1.0.0`. On Linux aarch64 at
 Red control: a temporary copy with only the two product hunks of
 `0d48d24c6e0` reverted exits 2 with
 `failed release fetch selected a stale base: FAIL`.
+
+## 2026-12-08 ARM64 Linux verification (A2-V8)
+
+- `sh scripts/check/check-push-must-pass.shs --self-test-release-base`: `rc=0`, 25/25 PASS.
+- Status set to `wait-verify`: shell push-gate script lacks 2 distinct executable `_spec.spl` files for `close_evidence`.

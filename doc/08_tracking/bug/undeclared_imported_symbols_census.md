@@ -5,7 +5,7 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 **Status:** OPEN — enumerated, triaged, not fixed (confirmed still accurate,
-re-verified 2026-08-10)
+re-verified 2026-08-10; 2026-12-08 ARM64 Linux audit: `undeclared_imported_symbol_diagnostic_spec.spl` 4/4 PASS for staged warning / strict-opt-in, default-on hard error waits on ~1,226-site census burn-down)
 **Filed:** 2026-08-05
 **Scope:** owned `src/**` + `test/**` `.spl` (39,984 files). Vendored excluded:
 `src/compiler_rust/vendor/**`, `src/runtime/vendor/**`,

@@ -401,10 +401,10 @@ pub(crate) fn compile_binop<M: Module>(
         }
         BinOp::Mod => {
             if is_float {
-                // Float modulo: a - floor(a/b) * b
+                // Float modulo: a - trunc(a/b) * b (truncated remainder, matching C fmod / interpreter / LLVM)
                 let div = builder.ins().fdiv(lhs, rhs);
-                let floored = builder.ins().floor(div);
-                let prod = builder.ins().fmul(floored, rhs);
+                let truncated = builder.ins().trunc(div);
+                let prod = builder.ins().fmul(truncated, rhs);
                 builder.ins().fsub(lhs, prod)
             } else {
                 if unsigned_divide {

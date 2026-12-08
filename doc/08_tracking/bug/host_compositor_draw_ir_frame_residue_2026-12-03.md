@@ -134,3 +134,16 @@ for each Vulkan dispatch (for example the `_pixels_to_bytes` calls in
 
 Both Draw IR lanes of the spec within a quarter content frame per frame, at
 0 px, with `SIMPLE_MEM_HARDEN=1` and `SIMPLE_ARRAY_FREE_QUARANTINE=1` clean.
+
+## 2026-12-08 ARM64 Part 1 fix & verification
+
+- **Status:** `open` (Part 1 trait-dispatch defect fixed; Part 2 ~612 KB/frame per-draw scratch + seed JIT/Vulkan verification remain open).
+- **Part 1 fix (`src/lib/gc_async_mut/gpu/engine2d/backend_software.spl`):** Moved `read_pixels_damaged` and `invalidate_damage_mirror` into `impl RenderBackend for SoftwareBackend:` (removing duplicates from inherent `impl SoftwareBackend:`, with `invalidate_mirror` delegating to `invalidate_damage_mirror`) so `Engine2D.backend` trait dispatch invokes `SoftwareBackend`'s retained mirror instead of `RenderBackend`'s full-frame `read_pixels()` default.
+- Added regression test in `test/01_unit/gpu/engine2d_invalidate_damage_mirror_spec.spl` proving `Engine2D` (`"software"`) retains the mirror across `present()` and reseeds after `invalidate_damage_mirror()`.
+- Live ARM64 Linux runs:
+  - `test/01_unit/gpu/engine2d_invalidate_damage_mirror_spec.spl` (`--mode=interpreter`): **2/2 PASS** (`outcome=OK`).
+  - `test/01_unit/lib/gc_async_mut/gpu/engine2d/backend_software_outline_damage_spec.spl` (`--mode=interpreter`): **5/5 PASS** (`outcome=OK`).
+  - `test/01_unit/lib/gpu/engine2d/backend_software_damage_spec.spl` (`--mode=interpreter`): **22/22 PASS** (`outcome=OK`).
+  - `test/01_unit/lib/gpu/engine2d/engine_retained_cpu_readback_spec.spl` (`--mode=interpreter`): **1/1 PASS** (`outcome=OK`).
+  - `test/01_unit/lib/nogc_sync_mut/text_layout/managed_face_memo_spec.spl` (`--mode=interpreter`): **0/1 FAIL** (`undefined field '_handle': cannot access field on value of type 'i64'` due to `mutex_new` collision on Dec 5 seed).
+  - `test/05_perf/memory/host_compositor_gui_frame_memory_spec.spl`: `0/3` FAIL under `SIMPLE_JIT_SPEC_ENTRY=1 simple run` (`undefined field '_handle': cannot access field on value of type 'i64'`); `executed=0` (`0/0`) under `--mode=interpreter` (`HIR lowering error: ambiguous call to env_get`).

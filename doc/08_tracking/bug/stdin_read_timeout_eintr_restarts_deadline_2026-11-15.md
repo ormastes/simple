@@ -1,5 +1,7 @@
 # `rt_stdin_read_timeout_v1` restarts its deadline after `EINTR`
 
+- Status: wait-verify
+
 ## Symptom
 
 The Linux implementation polls stdin with the full caller timeout every time
@@ -44,3 +46,8 @@ checks stdin is a TTY, enters raw mode, and enforces one console handle owner.
 The test substitutes an unread pipe to make EINTR timing deterministic. This
 does not establish a competing-reader race after poll readiness, so the
 post-read EINTR retry remains outside this finding.
+
+## 2026-12-08 ARM64 Linux Audit (`goal-a2-v11`)
+
+- **Disposition:** `wait-verify` (lacks 2 distinct existing `_spec.spl` files and native C runtime binary rebuild verification).
+- **C selfcheck on ARM64 Linux:** `CC=gcc RT_STDIN_TIMEOUT_OUT=/tmp/rt-stdin-timeout-eintr sh scripts/check/check-rt-stdin-read-timeout-eintr.shs` -> `PASS` (`elapsed_ms=301 signals=8 timeout_ms=300`, 9/9 checks pass).

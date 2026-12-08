@@ -166,6 +166,11 @@ class HirCodecWriter:
     charged_allocation_bytes: i64
     charged_work_units: i64
     audit_events: i64
+    # Interface-projection reference collector: when set, every
+    # SymbolId.id this writer encodes is recorded in symbol_ids (see
+    # hir_interface_symbol_references_v1). Off for every cache writer.
+    collect_symbol_ids: bool
+    symbol_ids: Dict<i64, bool>
 
     static fn create() -> HirCodecWriter:
         HirCodecWriter(parts: [], chunks: [], ok: true, unsupported: "",
@@ -174,7 +179,16 @@ class HirCodecWriter:
             max_depth: 0, current_depth: 0, maximum_depth: 0, entered_nodes: 0,
             output_bytes: 0, current_part_bytes: 0,
             charged_allocation_bytes: 0, charged_work_units: 0,
-            audit_events: 0)
+            audit_events: 0, collect_symbol_ids: false, symbol_ids: {})
+
+    # A plain writer that also records every SymbolId it encodes. The
+    # generated encoder writes each SymbolId through one site
+    # (`put_i64_field(node.id, "SymbolId.id")`), so the record is complete for
+    # every SymbolId-typed field by construction.
+    static fn create_symbol_id_collector() -> HirCodecWriter:
+        var writer = HirCodecWriter.create()
+        writer.collect_symbol_ids = true
+        writer
 
     static fn create_canonical() -> HirCodecWriter:
         HirCodecWriter.create_canonical_bounded(
@@ -194,7 +208,8 @@ class HirCodecWriter:
             max_work_units: max_work_units, max_depth: max_depth,
             current_depth: 0, maximum_depth: 0, entered_nodes: 0, output_bytes: 0,
             current_part_bytes: 0, charged_allocation_bytes: 0,
-            charged_work_units: 0, audit_events: 0)
+            charged_work_units: 0, audit_events: 0,
+            collect_symbol_ids: false, symbol_ids: {})
         if (max_output_bytes < 0 or max_allocation_bytes < 0 or
                 max_work_units < 0 or max_depth < 0):
             writer.reject_bounds("invalid_writer_limits")
@@ -281,6 +296,9 @@ class HirCodecWriter:
 
     me _append_line(line: text):
         if not self.ok:
+            return
+        # A reference collector keeps no text: only symbol_ids is read.
+        if self.collect_symbol_ids:
             return
         val bytes = text_byte_len(line)
         self.parts.push(line)
@@ -444,6 +462,8 @@ class HirCodecWriter:
         if _hc_rendered_i64_is_absent(rendered):
             self.reject("nil_in_non_optional_scalar:" + owner_field)
             return
+        if self.collect_symbol_ids and owner_field == "SymbolId.id":
+            self.symbol_ids[v] = true
         if self._can_append_i64():
             self._append_present_i64(rendered)
 

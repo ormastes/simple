@@ -89,3 +89,35 @@ fn error_text_that_starts_with_panic_is_not_a_panic() {
     let result = run_program(main);
     assert!(result.is_err(), "only a real panic is caught, got {result:?}");
 }
+
+#[test]
+fn isolated_worker_thread_panic_is_caught_by_spec_catch_panic() {
+    let main = "extern fn rt_thread_spawn_isolated(closure: Any, data: Any) -> i64
+extern fn rt_thread_join(handle: i64) -> Any
+extern fn rt_thread_free(handle: i64)
+
+class Cell:
+    v: i64
+    me complete(x: i64):
+        self.v = x
+
+fn panicking_worker() -> i64:
+    panic(\"worker boom\")
+    0
+
+fn publish(f: fn() -> i64, cell: Cell) -> i64:
+    cell.complete(f())
+    1
+
+fn main() -> i64:
+    val cell = Cell(v: 0)
+    val m = spec_catch_panic(fn():
+        val h = rt_thread_spawn_isolated(\\d: publish(panicking_worker, cell), nil)
+        val res = rt_thread_join(h)
+        rt_thread_free(h)
+        res
+    )
+    if (m ?? \"\") == \"worker boom\": 7 else: 1
+";
+    assert_eq!(run_program(main), Ok(7));
+}

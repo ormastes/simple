@@ -1,0 +1,126 @@
+# @req REQ-SFFI-RUN-LINK
+# @cover src/app/io/_CliCommands/run_link_options.spl
+# @cover src/app/io/_CliCommands/handler_commands.spl
+# @cover src/app/io/_CliCommands/run_commands.spl
+# @cover src/app/run/main.spl
+"""
+# `simple run --link` CLI Argument Parsing and Preload Validation
+
+Verifies pure-Simple `parse_cli_run_args`, `cli_run_help_text`,
+`cli_register_linked_libraries`, and `app.run.main` wrapper option validation
+for `--link <path>` and `--link=<path>`.
+"""
+
+use std.spec.{describe, it, expect, fail, step}
+use app.io._CliCommands.run_link_options.{
+    parse_cli_run_args, cli_run_help_text, cli_register_linked_libraries
+}
+use compiler.backend.interpreter_linked_sffi.{
+    interpreter_clear_linked_libraries, interpreter_has_linked_libraries,
+    interpreter_linked_library_paths
+}
+use app.run.main.{run_clean_log_args, run_wrapper_option_error, run_requests_help}
+use std.platform.{temp_dir, is_windows, lib_ext}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_write}
+use std.nogc_sync_mut.io.process_ops.{process_run_direct}
+
+fn find_c_compiler_for_cli() -> text:
+    for cc in ["clang", "gcc", "cc"]:
+        val (_out, _err, code) = process_run_direct(cc, ["--version"])
+        if code == 0:
+            return cc
+    ""
+
+describe "pure-Simple simple run --link CLI parsing":
+    it "parses --link before and after the script path and preserves -- passthrough":
+        step("parse --link before script")
+        val before = parse_cli_run_args(["--link", "liba.so", "prog.spl", "arg1"])
+        expect(before.error).to_equal("")
+        expect(before.show_help).to_equal(false)
+        expect(before.file_path).to_equal("prog.spl")
+        expect(before.link_libs.len()).to_equal(1)
+        expect(before.link_libs[0]).to_equal("liba.so")
+        expect(before.program_args.len()).to_equal(1)
+        expect(before.program_args[0]).to_equal("arg1")
+
+        step("parse repeatable --link and --link= around script and after --")
+        val mixed = parse_cli_run_args([
+            "prog.spl", "--link", "liba.so", "--link=libb.so", "p1", "--", "--link", "ignored.so"
+        ])
+        expect(mixed.error).to_equal("")
+        expect(mixed.file_path).to_equal("prog.spl")
+        expect(mixed.link_libs.len()).to_equal(2)
+        expect(mixed.link_libs[0]).to_equal("liba.so")
+        expect(mixed.link_libs[1]).to_equal("libb.so")
+        expect(mixed.program_args.len()).to_equal(4)
+        expect(mixed.program_args[0]).to_equal("p1")
+        expect(mixed.program_args[1]).to_equal("--")
+        expect(mixed.program_args[2]).to_equal("--link")
+        expect(mixed.program_args[3]).to_equal("ignored.so")
+
+    it "rejects missing or empty --link values and leaves file_path empty when absent":
+        val missing = parse_cli_run_args(["--link"])
+        expect(missing.error).to_contain("--link requires")
+        val empty_eq = parse_cli_run_args(["--link=", "prog.spl"])
+        expect(empty_eq.error).to_contain("--link= requires")
+        val no_file = parse_cli_run_args(["--link", "liba.so"])
+        expect(no_file.error).to_equal("")
+        expect(no_file.file_path).to_equal("")
+        expect(no_file.link_libs.len()).to_equal(1)
+
+    it "handles --help before file while forwarding --help after file":
+        val help_before = parse_cli_run_args(["--help"])
+        expect(help_before.show_help).to_equal(true)
+        expect(cli_run_help_text()).to_contain("--link <path>")
+        expect(cli_run_help_text()).to_contain("--link=<path>")
+
+        val help_after = parse_cli_run_args(["prog.spl", "--help"])
+        expect(help_after.show_help).to_equal(false)
+        expect(help_after.file_path).to_equal("prog.spl")
+        expect(help_after.program_args.len()).to_equal(1)
+        expect(help_after.program_args[0]).to_equal("--help")
+
+        val dot_help = parse_cli_run_args(["./--help"])
+        expect(dot_help.show_help).to_equal(false)
+        expect(dot_help.file_path).to_equal("./--help")
+
+    it "fails closed on missing shared libraries and registers compiled shared libraries":
+        interpreter_clear_linked_libraries()
+        match cli_register_linked_libraries(["/nonexistent/libmissing_sffi_link.so"]):
+            case Err(msg): expect(msg).to_contain("failed to load linked shared library")
+            case Ok(_): fail("missing library must fail")
+        expect(interpreter_has_linked_libraries()).to_equal(false)
+
+        val cc = find_c_compiler_for_cli()
+        if cc != "":
+            val work_dir = temp_dir().replace("\\", "/") + "/simple_cli_link_preload_spec"
+            val _clean = dir_remove_all(work_dir)
+            expect(dir_create_all(work_dir)).to_equal(true)
+            val c_path = work_dir + "/preload.c"
+            val so_path = work_dir + "/libpreload" + lib_ext()
+            expect(file_write(c_path, "#include <stdint.h>\nint64_t cli_preload_ping(void) { return 7; }\n")).to_equal(true)
+            val pic = if is_windows(): "-fvisibility=default" else: "-fPIC"
+            val (_o, _e, rc) = process_run_direct(cc, ["-shared", pic, "-o", so_path, c_path])
+            expect(rc).to_equal(0)
+            expect(file_exists(so_path)).to_equal(true)
+            match cli_register_linked_libraries([so_path]):
+                case Ok(_): ()
+                case Err(msg): fail("preload failed: " + msg)
+            expect(interpreter_has_linked_libraries()).to_equal(true)
+            expect(interpreter_linked_library_paths().len()).to_equal(1)
+            interpreter_clear_linked_libraries()
+            val _rm = dir_remove_all(work_dir)
+
+    it "preserves and validates --link in app.run.main wrapper helpers":
+        val cleaned = run_clean_log_args(["--json", "--link", "liba.so", "prog.spl", "--link=libb.so"])
+        expect(cleaned.len()).to_equal(4)
+        expect(cleaned[0]).to_equal("--link")
+        expect(cleaned[1]).to_equal("liba.so")
+        expect(cleaned[2]).to_equal("prog.spl")
+        expect(cleaned[3]).to_equal("--link=libb.so")
+        expect(run_wrapper_option_error(["--link"])).to_contain("--link requires")
+        expect(run_wrapper_option_error(["--link="])).to_contain("--link= requires")
+        expect(run_wrapper_option_error(["--link", "liba.so", "prog.spl"])).to_equal("")
+        expect(run_requests_help(["--link", "liba.so", "--help"])).to_equal(true)
+        expect(run_requests_help(["--link", "liba.so", "prog.spl", "--help"])).to_equal(false)

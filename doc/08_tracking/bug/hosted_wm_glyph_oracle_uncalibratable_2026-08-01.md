@@ -297,3 +297,11 @@ unpacked without root: the gate rejects the only available compiler
 script line 889; no pure-Simple `bin/release/<triple>/simple` exists here),
 and `admit_runtime_provider` has no admitted `libsimple_runtime.so`
 (`src/compiler_rust/target/bootstrap/deps/` is empty in this worktree).
+
+
+## FIX-P2-OS-SSP Re-check (2026-12-08, Linux aarch64)
+
+- `GLYPH_RGB_SHA256=pending` remains intentionally fail-closed at `scripts/check/check-linux-hosted-wm-live-window-evidence.shs:30` (cannot be fabricated without a real X11 capture).
+- `sh scripts/check/check-linux-hosted-wm-live-window-evidence.shs --self-test`: **PASS** (exit 0, `linux_hosted_wm_live_window_self_test_status=pass`).
+- `test/03_system/gui/linux_hosted_wm_live_window_spec.spl --mode=interpreter`: `3 total, 1 passed, 2 failed` (`outcome=ERROR`; Example 1 requires `build/linux-hosted-wm-font-event-current/evidence.env`, Example 2 also fails on unescaped `{comp.render_revision}` at line 288, Example 3 passes).
+- Host remains blocked for live X11 calibration (`xdotool`, `Xvfb`, ImageMagick `import`/`convert`/`magick`, `clang` absent; `SIMPLE_BIN` is the Rust bootstrap seed). Status remains `OPEN (P2)`.

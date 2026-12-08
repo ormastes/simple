@@ -1,7 +1,7 @@
 # Server compiler bootstrap blocked by moving Rust inputs
 
 Date: 2026-08-12  
-Status: fix-implemented-verification-pending (PR #7925 pins bootstrap to a git-archive snapshot so Rust inputs cannot move mid-run; selftest covers live-tree mutation; full bootstrap from snapshot not yet verified)
+Status: wait-verify (PR #7925 pins bootstrap to a git-archive snapshot so Rust inputs cannot move mid-run; selftest covers live-tree mutation; full bootstrap from snapshot not yet verified)
 
 The strict native web and PostgreSQL-mimic server gates require an admitted
 pure-Simple compiler. Three bounded bootstrap cycles were attempted against
@@ -29,3 +29,9 @@ sanity and deployment receipts, then run the strict web and DB native gates.
 ## Addendum 2026-11-13 — lane p3-comp1 (worktree p3comp1-wt, branch work/p3-compiler-p1-20261113)
 
 Concurs with the recorded triage in the body: the moving-Rust-inputs bootstrap blocker stands as filed; resolution belongs to the sanctioned bootstrap lane. No in-lane change.
+
+## 2026-12-08 ARM64 Linux verification (A3-V3)
+
+- **Status:** `wait-verify`
+- `sh scripts/bootstrap/bootstrap-pin-archive.shs --selftest`: `PASS — 11 selftest assertion(s) checked, pinned snapshot is a git checkout isolated from live edits`.
+- Pending: full snapshot bootstrap and strict web/DB native server gates.

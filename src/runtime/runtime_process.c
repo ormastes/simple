@@ -2947,7 +2947,9 @@ static SplArray* posix_process_run_capture_admission_v1(const char* cmd, uint64_
         int null_fd = open("/dev/null", O_RDONLY);
         if ((null_fd < 0 || dup2(null_fd, STDIN_FILENO) < 0) && isolated_capture) {
             const unsigned char rejected = 4;
-            (void)write(3, &rejected, 1); rt_fork_child_exit(126);
+            ssize_t ignored = write(3, &rejected, 1);
+            (void)ignored;
+            rt_fork_child_exit(126);
         }
         if (null_fd >= 0 && null_fd != STDIN_FILENO) close(null_fd);
         (void)unsetenv("_SIMPLE_STACK_SET");
@@ -5466,7 +5468,9 @@ static int input_now_v1(int64_t* out){
     struct timespec t;if(clock_gettime(CLOCK_MONOTONIC,&t)!=0||t.tv_sec<0||t.tv_nsec<0||t.tv_nsec>=1000000000L||
         (uint64_t)t.tv_sec>(uint64_t)INPUT_IMMEDIATE_MAX_V1/1000000000)return 0;
     int64_t n=(int64_t)t.tv_sec*1000000000+t.tv_nsec;
-    if(!input_positive_v1(n))return 0;*out=n;return 1;
+    if(!input_positive_v1(n))return 0;
+    *out=n;
+    return 1;
 }
 static int input_pair_v1(const char* t,int64_t tl,const char* n,int64_t nl){
     return byte_endpoint_binding_v1(t,tl)&&byte_endpoint_binding_v1(n,nl);

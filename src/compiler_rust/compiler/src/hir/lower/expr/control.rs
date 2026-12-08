@@ -1246,13 +1246,14 @@ impl Lowerer {
                             ty: TypeId::BOOL,
                         });
                     }
+                    let diag_file = self.body_diagnostic_file();
                     crate::hir::lower::option_pattern_shape_diag::report_if_never_option_with_owner(
                         None,
                         "nil",
                         self.module.types.get(subject_ty),
                         "expression form",
                         crate::hir::lower::option_pattern_shape_diag::DiagLocation {
-                            file: self.current_file.as_deref(),
+                            file: (!diag_file.is_empty()).then_some(std::path::Path::new(&diag_file)),
                             function: self.current_function_name.as_deref(),
                             line: self.current_pattern_span.map(|(line, _)| line),
                             column: self.current_pattern_span.map(|(_, column)| column),
@@ -1360,13 +1361,14 @@ impl Lowerer {
                 // hir/lower/stmt_lowering.rs; reached for
                 // `val x = match subj: case Some(v)`. See
                 // hir/lower/option_pattern_shape_diag.rs.
+                let diag_file = self.body_diagnostic_file();
                 crate::hir::lower::option_pattern_shape_diag::report_if_never_option_with_owner(
                     Some(pattern_enum.as_str()),
                     variant,
                     self.module.types.get(subject_ty),
                     "expression form",
                     crate::hir::lower::option_pattern_shape_diag::DiagLocation {
-                        file: self.current_file.as_deref(),
+                        file: (!diag_file.is_empty()).then_some(std::path::Path::new(&diag_file)),
                         function: self.current_function_name.as_deref(),
                         line: self.current_pattern_span.map(|(line, _)| line),
                         column: self.current_pattern_span.map(|(_, column)| column),
@@ -3696,6 +3698,78 @@ impl Lowerer {
                 pattern: Pattern::Identifier(name.clone()),
                 ty: None,
                 value: Some(Expr::Array(vec![])),
+                mutability: Mutability::Mutable,
+                storage_class: ast::StorageClass::Auto,
+                is_ghost: false,
+                is_suspend: false,
+            }),
+            ast::Node::For(ast::ForStmt {
+                span,
+                pattern: pattern.clone(),
+                iterable: iterable.clone(),
+                body: ast::Block {
+                    span,
+                    statements: body_stmts,
+                },
+                simd_requested: false,
+                is_suspend: false,
+                invariants: vec![],
+                label: None,
+            }),
+            ast::Node::Expression(Expr::Identifier(name)),
+        ];
+        self.lower_do_block(&stmts, ctx)
+    }
+
+    /// Desugar `{k: v for pat in iter [if cond]}` into:
+    ///   `do: var __dict_comp_N = {}; for pat in iter: [if cond:] __dict_comp_N[k] = v; __dict_comp_N`
+    ///
+    /// Mirrors `lower_list_comprehension` so dict comprehensions lower in HIR
+    /// without triggering whole-program interpreter fallback.
+    pub(super) fn lower_dict_comprehension(
+        &mut self,
+        key: &Expr,
+        value: &Expr,
+        pattern: &Pattern,
+        iterable: &Expr,
+        condition: Option<&Expr>,
+        ctx: &mut FunctionContext,
+    ) -> LowerResult<HirExpr> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static DICT_COMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let name = format!("__dict_comp_{}", DICT_COMP_COUNTER.fetch_add(1, Ordering::Relaxed));
+        let span = ast::Span::new(0, 0, 0, 0);
+
+        let assign_stmt = ast::Node::Assignment(ast::AssignmentStmt {
+            span,
+            target: Expr::Index {
+                receiver: Box::new(Expr::Identifier(name.clone())),
+                index: Box::new(key.clone()),
+            },
+            op: ast::AssignOp::Assign,
+            value: value.clone(),
+        });
+        let body_stmts = match condition {
+            Some(cond) => vec![ast::Node::If(ast::IfStmt {
+                span,
+                let_pattern: None,
+                condition: cond.clone(),
+                then_block: ast::Block {
+                    span,
+                    statements: vec![assign_stmt],
+                },
+                elif_branches: vec![],
+                else_block: None,
+                is_suspend: false,
+            })],
+            None => vec![assign_stmt],
+        };
+        let stmts = vec![
+            ast::Node::Let(ast::LetStmt {
+                span,
+                pattern: Pattern::Identifier(name.clone()),
+                ty: None,
+                value: Some(Expr::Dict(vec![])),
                 mutability: Mutability::Mutable,
                 storage_class: ast::StorageClass::Auto,
                 is_ghost: false,

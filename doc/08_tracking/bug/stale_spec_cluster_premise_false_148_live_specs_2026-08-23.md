@@ -209,3 +209,8 @@ trait, impl) goes through `parse_visibility`, and the top-level special case in 
 fields; a field named `pri` stays a field): 3/4 with the fix stashed, 4/4 with it
 (`C:/dev/keep/seeds/simple-local-20261127l.exe test test/01_unit/compiler/parser/treesitter_visibility_spec.spl`).
 The cluster as a whole stays open.
+
+
+## 2026-12-08 — ARM64 Linux P3 audit (a3-6)
+
+- Verified on ARM64 Linux (`--mode=interpreter`): `treesitter_visibility_spec.spl` `4/4 PASS`, `wasm_mir_to_wat_spec.spl` `48/48 PASS`, `aggregate_return_backend_spec.spl` `1/1 PASS`; `bootstrap_mir_to_llvm_owner_mutation_source_spec.spl` `12/21` (9 fail, source-text drift); `cuda_source_global_pointer_abi_spec.spl` and `flat_imported_method_resolution_spec.spl` timed out at 50s (`rc=124`). Cluster remains `open` (148-row table absent, named residuals unresolved).

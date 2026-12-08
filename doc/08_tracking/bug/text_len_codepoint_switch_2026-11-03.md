@@ -1,7 +1,7 @@
 # text.len() returns bytes, violating ADR-005 (row text_len_codepoint_switch_2026-11-03)
 
+- **Status:** OPEN (P2) — residual rule-2 `len()` migration, `char_code_at`, and Stage-2/3 self-hosted parity still open
 - **ID:** text_len_codepoint_switch_2026-11-03 (existing staging row; audit added 2026-11-06)
-- **Severity:** P2 — **Status:** open (switch held until phase 3 passes)
 - **Decision:** ADR-005 (`doc/04_architecture/adr/ADR-005-text-index-yields-char.md`, owner 2026-11-06):
   `s.len()` = code points, `s.byte_len()` = bytes. No new methods, no `count()` alias.
 - **Related:** JIT `byte_len` boxing fix (separate PR, other worker).
@@ -230,3 +230,14 @@ Still open:
   `len()` is still used as a byte width. These are wrong for a non-ASCII
   needle or prefix, under either unit.
 - `char_code_at` is unchanged, as in the previous note.
+
+## 2026-12-08 ARM64 Linux Audit (`goal-a2-v11`)
+
+- **Disposition:** `open` (23 rule-2 `len()` callers, `char_code_at`, and Stage-2/3 self-hosted parity remain open).
+- **Specs (`bin/local/simple --mode=interpreter`):**
+  - `test/01_unit/lib/text/text_len_codepoint_spec.spl`: `6 passed, 0 failed`.
+  - `test/01_unit/lib/text/text_len_units_spec.spl`: `4 passed, 0 failed`.
+  - `test/01_unit/compiler/mir/text_len_units_lowering_spec.spl`: `4 passed, 0 failed`.
+  - `test/01_unit/language/text_index_branches/text_len_slice_native_adr005_spec.spl`: `11 passed, 0 failed`.
+  - `test/01_unit/lib/text/text_byte_len_jit_boxing_spec.spl`: `3 passed, 0 failed`.
+  - `test/01_unit/compiler/mir/text_byte_len_compiler_sources_lowering_spec.spl`: timed out (`>50s`).

@@ -23,7 +23,7 @@ the known `unknown decorator '@representation_boundary'` source/binary
 inconsistency.
 
 - **Date:** 2026-07-20
-- **Status:** open (found triaging `test/feature/usage/parser_type_annotations_spec.spl`)
+- **Status:** wait-verify (2026-12-08 ARM64 Linux: `mut_type_param_reference_propagation_spec.spl` 5/5 PASS, `ssa_alloca_borrow_spec.spl` 3/3 PASS, `parser_type_annotations_spec.spl` 33/33 PASS, inline `mut i64` probe prints `n=42`; `mut_primitive_param_by_reference_spec.spl` timed out at 55s bound; Stage 2/3 native rebuild and execution pending)
 - **Area:** `mut T` parameter annotation semantics (interpreter — pass-by-value
   vs pass-by-reference for primitives), deployed seed at
   `bin/release/x86_64-unknown-linux-gnu/simple`

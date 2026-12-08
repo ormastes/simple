@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** fix-implemented-verification-pending (2026-12-03: gate wired by 414c8f11e76, all six IPC confinement specs pass; only the live SimpleOS QEMU boot is outstanding). History: partially resolved 2026-09-16 — named IPC live; endpoint generations and
+**Status:** wait-verify (2026-12-08: all 6 IPC confinement specs PASS on ARM64 Linux after `user_copy.spl` hosted fallback; live SimpleOS QEMU boot pending)
 exact-endpoint shims landed and statically verified 2026-11-11 (lane ne4);
 confinement-spec execution BLOCKED on VirtMemManager tri-def (see addendum)
 

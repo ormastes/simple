@@ -855,6 +855,51 @@ pub(in crate::interpreter) fn function_declared_by(
 ///  - the bound candidate does not accept these arguments
 ///    (`overload_score` None): programs that today lean on a different-arity
 ///    same-named function from another module keep working.
+/// Walk re-export facades from the binding (`source_owner`, `source_name`)
+/// to the module that actually DECLARES the function, mirroring the bounded
+/// chain walk HIR lowering performs in `collect_flattened_import_aliases`.
+/// At each hop, a candidate declared by the current owner wins; otherwise
+/// follow the owner's own binding for the symbol, or its recorded glob edge
+/// ("*" -- `export use m.*`), whose per-name expansion cannot see plain
+/// functions. A hop that lands back on the CALLING module is refused: a
+/// poisoned facade binding pointing at the caller's own wrapper is exactly
+/// the recursion trap the aliased-import fallback documents. Bounded so a
+/// cyclic facade graph cannot hang. Returns the declaring (owner, name) and
+/// its first definition.
+fn walk_import_binding_to_declaration(
+    current: &Arc<str>,
+    mut source_owner: Arc<str>,
+    mut source_name: String,
+    functions: &HashMap<String, Arc<FunctionDef>>,
+) -> Option<(Arc<str>, String, Arc<FunctionDef>)> {
+    for _ in 0..16 {
+        let target = functions
+            .get(&crate::interpreter::flatten_owner_mangled_name(&source_owner, &source_name))
+            .cloned()
+            .or_else(|| candidate_declared_by(&source_owner, &source_name, functions));
+        if let Some(target) = target {
+            return Some((source_owner, source_name, target));
+        }
+        let hop = crate::interpreter::owner_bindings(&source_owner).and_then(|bindings| {
+            bindings
+                .get(&source_name)
+                .map(std::borrow::Cow::into_owned)
+                .filter(|next| *next.0 != *source_owner || next.1 != source_name)
+                .or_else(|| bindings.get("*").map(|glob| (Arc::clone(&glob.0), source_name.clone())))
+        });
+        match hop {
+            Some((next_owner, next_name))
+                if *next_owner != **current && (*next_owner != *source_owner || next_name != source_name) =>
+            {
+                source_owner = next_owner;
+                source_name = next_name;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 fn import_bound_candidate(
     name: &str,
     functions: &HashMap<String, Arc<FunctionDef>>,
@@ -886,51 +931,70 @@ fn import_bound_candidate(
             b.as_ref().and_then(|t| t.get(name).map(std::borrow::Cow::into_owned))
         );
     }
-    let Some((mut source_owner, mut source_name)) =
-        crate::interpreter::owner_bindings(&current).and_then(|bindings| bindings.get(name).map(std::borrow::Cow::into_owned))
-    else {
+    let Some(bindings) = crate::interpreter::owner_bindings(&current) else {
         return Ok(None);
     };
-    // Walk re-export facades to the module that actually DECLARES the
-    // function, mirroring the bounded chain walk HIR lowering performs in
-    // `collect_flattened_import_aliases`. At each hop, a candidate declared
-    // by the current owner wins; otherwise follow the owner's own binding for
-    // the symbol, or its recorded glob edge ("*" -- `export use m.*`), whose
-    // per-name expansion cannot see plain functions. A hop that lands back on
-    // the CALLING module is refused: a poisoned facade binding pointing at the
-    // caller's own wrapper is exactly the recursion trap the aliased-import
-    // fallback below documents. Bounded so a cyclic facade graph cannot hang.
-    let mut target: Option<Arc<FunctionDef>> = None;
-    for _ in 0..16 {
-        target = functions
-            .get(&crate::interpreter::flatten_owner_mangled_name(
-                &source_owner,
-                &source_name,
-            ))
-            .cloned()
-            .or_else(|| candidate_declared_by(&source_owner, &source_name, functions));
-        if target.is_some() {
-            break;
-        }
-        let hop = crate::interpreter::owner_bindings(&source_owner).and_then(|bindings| {
-            bindings
-                .get(&source_name)
-                .map(std::borrow::Cow::into_owned)
-                .filter(|next| *next.0 != *source_owner || next.1 != source_name)
-                .or_else(|| bindings.get("*").map(|glob| (Arc::clone(&glob.0), source_name.clone())))
-        });
-        match hop {
-            Some((next_owner, next_name))
-                if *next_owner != *current && (*next_owner != *source_owner || next_name != source_name) =>
-            {
-                source_owner = next_owner;
-                source_name = next_name;
+    let Some(binding) = bindings.get(name).map(std::borrow::Cow::into_owned) else {
+        return Ok(None);
+    };
+    // Two glob imports (`use a.*`, `use b.*`) that both provide `name`, with
+    // no explicit import of it and no own definition: the HIR lane refuses
+    // the call (`flatten_owned_callable` rule 3 / `flatten_ambiguous_callable`).
+    // The latest layer used to win silently here -- `use` order chose the
+    // definition. Same rule as the JIT: distinct visible DECLARATIONS count
+    // (two facades re-exporting one function are one), and public ones are
+    // preferred over private ones. Bug:
+    // seed_interp_glob_evicts_selective_import_and_option_arg_unchecked_2026-12-08.
+    let mut resolved = None;
+    if own.is_none() {
+        let offered = bindings.layer_bindings(name);
+        if offered.len() > 1 {
+            let mut declarers: Vec<(Arc<str>, String, Arc<FunctionDef>)> = Vec::new();
+            for (owner, source_name) in offered {
+                if let Some((decl_owner, decl_name, target)) =
+                    walk_import_binding_to_declaration(&current, owner, source_name, functions)
+                {
+                    let visible = crate::interpreter::interpreter_module::is_fn_visible_to(&decl_name, &decl_owner, &current);
+                    if visible && !declarers.iter().any(|(o, n, _)| *o == decl_owner && *n == decl_name) {
+                        declarers.push((decl_owner, decl_name, target));
+                    }
+                }
             }
-            _ => break,
+            if declarers.len() > 1 {
+                let public: Vec<_> = declarers
+                    .iter()
+                    .filter(|(o, n, _)| !crate::interpreter::interpreter_module::is_private_fn_of(o, n))
+                    .cloned()
+                    .collect();
+                if !public.is_empty() {
+                    declarers = public;
+                }
+            }
+            if declarers.len() > 1 {
+                let mut owners: Vec<String> = declarers.iter().map(|(o, _, _)| o.to_string()).collect();
+                owners.sort();
+                owners.dedup();
+                return Err(CompileError::semantic(format!(
+                    "ambiguous call to `{name}`: {} glob imports of `{current}` provide it ({}) and the module \
+                     neither defines nor selectively imports it, so no definition can be selected. Qualify \
+                     the reference with a selective import (`use <module>.{{{name}}}`) naming the intended \
+                     definition, or rename the duplicate definitions to unique names. \
+                     [compiler_cross_module_private_symbol_collision]",
+                    owners.len(),
+                    owners.join(", "),
+                )));
+            }
+            if let [(decl_owner, decl_name, target)] = declarers.as_slice() {
+                resolved = Some((Arc::clone(decl_owner), decl_name.clone(), Arc::clone(target)));
+            }
         }
     }
-    let Some(target) = target else {
-        return Ok(None);
+    let (source_owner, source_name, target) = match resolved {
+        Some(found) => found,
+        None => match walk_import_binding_to_declaration(&current, binding.0, binding.1, functions) {
+            Some(found) => found,
+            None => return Ok(None),
+        },
     };
     // The binding names a module, and that module may declare several
     // overloads of the name (`fn kind<T>(v: T)` beside `fn kind(o: Other)`):

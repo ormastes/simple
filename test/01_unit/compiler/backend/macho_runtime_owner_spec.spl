@@ -1,0 +1,319 @@
+use std.spec.*
+use compiler.backend.linker.macho.macho_runtime_owner.{
+    MACHO_OWNER_CPU_ARM64, MACHO_OWNER_CPU_X86_64,
+    macho_runtime_owner_target_cputype_v1,
+    macho_runtime_owner_object_cputype_v1,
+    macho_runtime_owner_strong_definitions_v1,
+    macho_runtime_owner_cede_archive_file_v1,
+    macho_runtime_owner_write_bytes_v1}
+use compiler.backend.llvm_native_link_runtime_owner.{
+    llvm_runtime_owner_macho_cputype_v1,
+    llvm_runtime_owner_c_macho_archive_v1}
+use compiler.backend.linker.macho_feature.{MACHO_NOT_BUILT_ERROR, macho_support_built}
+use std.nogc_sync_mut.io_runtime.{dir_create_all, file_exists, env_get, env_set, env_remove_process}
+
+fn _append_ascii(buf: [u8], text_val: text) -> [u8]:
+    var out = buf
+    var i: i64 = 0
+    while i < text_val.len():
+        out.push(text_val.char_code_at(i) as u8)
+        i = i + 1
+    out
+
+fn _append_u32_le(buf: [u8], value: i64) -> [u8]:
+    var out = buf
+    out.push((value & 0xff) as u8)
+    out.push(((value >> 8) & 0xff) as u8)
+    out.push(((value >> 16) & 0xff) as u8)
+    out.push(((value >> 24) & 0xff) as u8)
+    out
+
+fn _append_u64_le(buf: [u8], value: i64) -> [u8]:
+    var out = _append_u32_le(buf, value)
+    out = _append_u32_le(out, 0)
+    out
+
+fn _append_zeros(buf: [u8], count: i64) -> [u8]:
+    var out = buf
+    var i: i64 = 0
+    while i < count:
+        out.push(0 as u8)
+        i = i + 1
+    out
+
+fn _append_fixed_cstr(buf: [u8], text_val: text, width: i64) -> [u8]:
+    var out = _append_ascii(buf, text_val)
+    _append_zeros(out, width - text_val.len())
+
+fn _pad_decimal_right(value: i64, width: i64) -> text:
+    val s = "{value}"
+    var out = s
+    while out.len() < width:
+        out = out + " "
+    out
+
+# Build a minimal valid 64-bit Mach-O MH_OBJECT.
+# Each entry in `sym_specs` is [name, n_type_i64, n_sect_i64, n_desc_i64, n_value_i64].
+fn _build_macho_obj(cputype: i64, include_text_sec: bool, include_llvm_sec: bool, sym_specs: [[text]]) -> [u8]:
+    var nsects: i64 = 0
+    if include_text_sec:
+        nsects = nsects + 1
+    if include_llvm_sec:
+        nsects = nsects + 1
+    val seg_cmdsize: i64 = 72 + nsects * 80
+    val sym_cmdsize: i64 = 24
+    val sizeofcmds: i64 = seg_cmdsize + sym_cmdsize
+    val nsyms: i64 = sym_specs.len()
+    val symoff: i64 = 32 + sizeofcmds
+    val stroff: i64 = symoff + nsyms * 16
+
+    var strtab: [u8] = [0 as u8]
+    var sym_offsets: [i64] = []
+    for spec in sym_specs:
+        val name = spec[0]
+        if name == "":
+            sym_offsets.push(0)
+        else:
+            sym_offsets.push(strtab.len())
+            strtab = _append_ascii(strtab, name)
+            strtab.push(0 as u8)
+
+    var out: [u8] = []
+    # mach_header_64 (32 bytes)
+    out = _append_u32_le(out, 4277009103) # MH_MAGIC_64 = 0xfeedfacf
+    out = _append_u32_le(out, cputype)
+    out = _append_u32_le(out, 0)          # cpusubtype
+    out = _append_u32_le(out, 1)          # MH_OBJECT
+    out = _append_u32_le(out, 2)          # ncmds
+    out = _append_u32_le(out, sizeofcmds)
+    out = _append_u32_le(out, 0)          # flags
+    out = _append_u32_le(out, 0)          # reserved
+
+    # LC_SEGMENT_64 (25)
+    out = _append_u32_le(out, 25)
+    out = _append_u32_le(out, seg_cmdsize)
+    out = _append_zeros(out, 16)         # segname ""
+    out = _append_zeros(out, 32)         # vmaddr, vmsize, fileoff, filesize
+    out = _append_u32_le(out, 7)          # maxprot
+    out = _append_u32_le(out, 7)          # initprot
+    out = _append_u32_le(out, nsects)
+    out = _append_u32_le(out, 0)          # flags
+
+    if include_text_sec:
+        out = _append_fixed_cstr(out, "__text", 16)
+        out = _append_fixed_cstr(out, "__TEXT", 16)
+        out = _append_zeros(out, 48)
+    if include_llvm_sec:
+        out = _append_fixed_cstr(out, "__bitcode", 16)
+        out = _append_fixed_cstr(out, "__LLVM", 16)
+        out = _append_zeros(out, 48)
+
+    # LC_SYMTAB (2)
+    out = _append_u32_le(out, 2)
+    out = _append_u32_le(out, sym_cmdsize)
+    out = _append_u32_le(out, symoff)
+    out = _append_u32_le(out, nsyms)
+    out = _append_u32_le(out, stroff)
+    out = _append_u32_le(out, strtab.len())
+
+    # nlist_64 entries (16 bytes each)
+    var idx: i64 = 0
+    while idx < nsyms:
+        val spec = sym_specs[idx]
+        val n_type = spec[1].to_int() ?? 0
+        val n_sect = spec[2].to_int() ?? 0
+        val n_desc = spec[3].to_int() ?? 0
+        val n_value = spec[4].to_int() ?? 0
+        out = _append_u32_le(out, sym_offsets[idx])
+        out.push((n_type & 0xff) as u8)
+        out.push((n_sect & 0xff) as u8)
+        out.push((n_desc & 0xff) as u8)
+        out.push(((n_desc >> 8) & 0xff) as u8)
+        out = _append_u64_le(out, n_value)
+        idx = idx + 1
+
+    # String table
+    for b in strtab:
+        out.push(b)
+    out
+
+fn _build_bsd_archive(members: [[text]], objs: [[u8]]) -> [u8]:
+    var out: [u8] = _append_ascii([], "!<arch>\n")
+    var i: i64 = 0
+    while i < members.len():
+        val name = members[i][0]
+        var padded_name = name
+        while (padded_name.len() % 4) != 0:
+            padded_name = padded_name + "\0"
+        val ext_len = padded_name.len()
+        val obj = objs[i]
+        val raw_size = ext_len + obj.len()
+        val header_name = "#1/" + _pad_decimal_right(ext_len, 13)
+        out = _append_ascii(out, header_name)
+        out = _append_ascii(out, "0           ")
+        out = _append_ascii(out, "0     ")
+        out = _append_ascii(out, "0     ")
+        out = _append_ascii(out, "644     ")
+        out = _append_ascii(out, _pad_decimal_right(raw_size, 10))
+        out = _append_ascii(out, "`\n")
+        out = _append_ascii(out, padded_name)
+        for b in obj:
+            out.push(b)
+        if (raw_size % 2) != 0:
+            out.push(10 as u8)
+        i = i + 1
+    out
+
+describe "Darwin Mach-O runtime owner switch":
+    it "maps Darwin triples and host OS/arch to expected Mach-O cputype":
+        expect(macho_runtime_owner_target_cputype_v1("linux", "aarch64-apple-darwin", "x86_64")).to_equal(MACHO_OWNER_CPU_ARM64)
+        expect(macho_runtime_owner_target_cputype_v1("linux", "x86_64-apple-darwin", "aarch64")).to_equal(MACHO_OWNER_CPU_X86_64)
+        expect(macho_runtime_owner_target_cputype_v1("macos", "host", "aarch64")).to_equal(MACHO_OWNER_CPU_ARM64)
+        expect(macho_runtime_owner_target_cputype_v1("macos", "", "x86_64")).to_equal(MACHO_OWNER_CPU_X86_64)
+        expect(macho_runtime_owner_target_cputype_v1("linux", "host", "aarch64")).to_equal(0)
+        expect(macho_runtime_owner_target_cputype_v1("macos", "x86_64-unknown-linux-gnu", "aarch64")).to_equal(0)
+        expect(llvm_runtime_owner_macho_cputype_v1("macos", "aarch64-apple-darwin", "aarch64")).to_equal(MACHO_OWNER_CPU_ARM64)
+
+    it "extracts only strong non-private external definitions from C Mach-O objects":
+        # 0x0f = N_EXT | N_SECT, 0x1f = N_PEXT | N_EXT | N_SECT, 0x0e = N_SECT (local), 0x01 = N_EXT | N_UNDF
+        val c_obj = _build_macho_obj(MACHO_OWNER_CPU_ARM64, true, false, [
+            ["_rt_strong", "15", "1", "0", "0"],
+            ["_rt_weak_stub", "15", "1", "128", "0"],
+            ["_rt_priv", "31", "1", "0", "0"],
+            ["_rt_local", "14", "1", "0", "0"],
+            ["_rt_undef", "1", "0", "0", "0"]
+        ])
+        expect(macho_runtime_owner_object_cputype_v1(c_obj)).to_equal(MACHO_OWNER_CPU_ARM64)
+        val defs = macho_runtime_owner_strong_definitions_v1([c_obj, [1 as u8, 2 as u8]])
+        expect(defs.has("_rt_strong")).to_equal(true)
+        expect(defs.has("_rt_weak_stub")).to_equal(false)
+        expect(defs.has("_rt_priv")).to_equal(false)
+        expect(defs.has("_rt_local")).to_equal(false)
+        expect(defs.has("_rt_undef")).to_equal(false)
+
+    it "weakens C-owned strong symbols and neutralizes __LLVM sections in BSD Mach-O archives":
+        val dir = "build/test_tmp/macho_runtime_owner"
+        expect(dir_create_all(dir)).to_equal(true)
+        val rust_obj = _build_macho_obj(MACHO_OWNER_CPU_ARM64, true, true, [
+            ["_rt_strong", "15", "1", "0", "0"],
+            ["_rt_rust_only", "15", "1", "0", "0"],
+            ["_rt_weak_stub", "15", "1", "0", "0"]
+        ])
+        val archive = _build_bsd_archive([["__.SYMDEF"], ["rust_member.o"]], [[0 as u8, 0 as u8, 0 as u8, 0 as u8], rust_obj])
+        val path = dir + "/native_all.a"
+        expect(macho_runtime_owner_write_bytes_v1(path, archive)).to_equal(true)
+
+        val owned: {text: bool} = {"_rt_strong": true, "_rt_absent": true}
+        val first = macho_runtime_owner_cede_archive_file_v1(path, owned, MACHO_OWNER_CPU_ARM64).unwrap()
+        expect(first.parsed).to_equal(1)
+        expect(first.members).to_equal(1)
+        expect(first.weakened).to_equal(1)
+        expect(first.bitcode_neutralized).to_equal(1)
+        expect(first.bytes.len()).to_equal(archive.len())
+        # Verify "__LLVM\0" segment name was overwritten in-place with "__LD\0\0\0".
+        # __.SYMDEF member header (60) + name (12) + 4B payload = 76; archive hdr starts at 84;
+        # next member starts at 84: header (60) + ext_name (16) + mach_header_64 (32) + seg header (72) + text_sec (80) = 344;
+        # segname starts at +16 = 360: '_' '_' 'L' 'D' 0 0
+        expect(first.bytes[360] as i64).to_equal(95)
+        expect(first.bytes[361] as i64).to_equal(95)
+        expect(first.bytes[362] as i64).to_equal(76)
+        expect(first.bytes[363] as i64).to_equal(68)
+        expect(first.bytes[364] as i64).to_equal(0)
+        expect(first.bytes[365] as i64).to_equal(0)
+
+        val ceded_path = dir + "/native_all.ceded.a"
+        expect(macho_runtime_owner_write_bytes_v1(ceded_path, first.bytes)).to_equal(true)
+        val second = macho_runtime_owner_cede_archive_file_v1(ceded_path, owned, MACHO_OWNER_CPU_ARM64).unwrap()
+        expect(second.parsed).to_equal(1)
+        expect(second.weakened).to_equal(0)
+        expect(second.bitcode_neutralized).to_equal(0)
+
+    it "rejects mismatched cputype, bitcode-only, raw bitcode, and malformed ar members":
+        val dir = "build/test_tmp/macho_runtime_owner"
+        expect(dir_create_all(dir)).to_equal(true)
+        val arm_obj = _build_macho_obj(MACHO_OWNER_CPU_ARM64, true, false, [["_rt_a", "15", "1", "0", "0"]])
+        val mismatch_path = dir + "/mismatch.a"
+        expect(macho_runtime_owner_write_bytes_v1(mismatch_path, _build_bsd_archive([["a.o"]], [arm_obj]))).to_equal(true)
+        expect(macho_runtime_owner_cede_archive_file_v1(mismatch_path, {}, MACHO_OWNER_CPU_X86_64).is_err()).to_equal(true)
+
+        val bc_only_obj = _build_macho_obj(MACHO_OWNER_CPU_ARM64, false, true, [["_rt_a", "15", "1", "0", "0"]])
+        val bc_path = dir + "/bc_only.a"
+        expect(macho_runtime_owner_write_bytes_v1(bc_path, _build_bsd_archive([["bc.o"]], [bc_only_obj]))).to_equal(true)
+        expect(macho_runtime_owner_cede_archive_file_v1(bc_path, {}, MACHO_OWNER_CPU_ARM64).is_err()).to_equal(true)
+
+        val raw_bc_path = dir + "/raw_bc.a"
+        val raw_bc: [u8] = [222 as u8, 192 as u8, 23 as u8, 11 as u8, 0 as u8, 0 as u8]
+        expect(macho_runtime_owner_write_bytes_v1(raw_bc_path, _build_bsd_archive([["raw.o"]], [raw_bc]))).to_equal(true)
+        expect(macho_runtime_owner_cede_archive_file_v1(raw_bc_path, {}, MACHO_OWNER_CPU_ARM64).is_err()).to_equal(true)
+
+        # Malformed ar trailer byte (+58) and trailing garbage (< 60 bytes)
+        var bad_trailer = _build_bsd_archive([["a.o"]], [arm_obj])
+        bad_trailer[8 + 58] = 88 as u8
+        val bad_trailer_path = dir + "/bad_trailer.a"
+        expect(macho_runtime_owner_write_bytes_v1(bad_trailer_path, bad_trailer)).to_equal(true)
+        expect(macho_runtime_owner_cede_archive_file_v1(bad_trailer_path, {}, MACHO_OWNER_CPU_ARM64).is_err()).to_equal(true)
+
+        var bad_size = _build_bsd_archive([["a.o"]], [arm_obj])
+        bad_size[8 + 48] = 120 as u8 # 'x'
+        val bad_size_path = dir + "/bad_size.a"
+        expect(macho_runtime_owner_write_bytes_v1(bad_size_path, bad_size)).to_equal(true)
+        expect(macho_runtime_owner_cede_archive_file_v1(bad_size_path, {}, MACHO_OWNER_CPU_ARM64).is_err()).to_equal(true)
+
+        var trailing = _build_bsd_archive([["a.o"]], [arm_obj])
+        trailing.push(1 as u8)
+        val trailing_path = dir + "/trailing.a"
+        expect(macho_runtime_owner_write_bytes_v1(trailing_path, trailing)).to_equal(true)
+        expect(macho_runtime_owner_cede_archive_file_v1(trailing_path, {}, MACHO_OWNER_CPU_ARM64).is_err()).to_equal(true)
+
+        # Odd-sized archive member padding followed by another valid Mach-O member
+        val arm_obj_odd = _build_macho_obj(MACHO_OWNER_CPU_ARM64, true, false, [["_rt_odd", "15", "1", "0", "0"]])
+        expect((arm_obj_odd.len() % 2)).to_equal(1)
+        val odd_path = dir + "/odd_pad.a"
+        expect(macho_runtime_owner_write_bytes_v1(odd_path, _build_bsd_archive([["first.o"], ["second.o"]], [arm_obj_odd, arm_obj]))).to_equal(true)
+        val odd_res = macho_runtime_owner_cede_archive_file_v1(odd_path, {"_rt_odd": true, "_rt_a": true}, MACHO_OWNER_CPU_ARM64).unwrap()
+        expect(odd_res.parsed).to_equal(2)
+        expect(odd_res.weakened).to_equal(2)
+
+    it "derives, seals, caches, and refuses unceded archives under strict authority":
+        val dir = "build/test_tmp/macho_runtime_owner"
+        expect(dir_create_all(dir)).to_equal(true)
+        val c_obj = _build_macho_obj(MACHO_OWNER_CPU_ARM64, true, false, [["_rt_shared", "15", "1", "0", "0"]])
+        val c_path = dir + "/runtime_c.o"
+        expect(macho_runtime_owner_write_bytes_v1(c_path, c_obj)).to_equal(true)
+
+        val rust_obj = _build_macho_obj(MACHO_OWNER_CPU_ARM64, true, true, [
+            ["_rt_shared", "15", "1", "0", "0"],
+            ["_rt_rust_unique", "15", "1", "0", "0"]
+        ])
+        val na_path = dir + "/libsimple_native_all.a"
+        expect(macho_runtime_owner_write_bytes_v1(na_path, _build_bsd_archive([["r.o"]], [rust_obj]))).to_equal(true)
+
+        val cache_dir = dir + "/cache"
+        val prev_auth = env_get("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_PATH")
+        env_remove_process("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_PATH")
+        val res = llvm_runtime_owner_c_macho_archive_v1(na_path, [c_path], cache_dir, "aarch64-apple-darwin", MACHO_OWNER_CPU_ARM64)
+        if not macho_support_built():
+            if prev_auth == "":
+                env_remove_process("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_PATH")
+            else:
+                env_set("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_PATH", prev_auth)
+            expect(res.is_err()).to_equal(true)
+            expect(res.unwrap_err()).to_equal(MACHO_NOT_BUILT_ERROR)
+        else:
+            val first = res.unwrap()
+            expect(file_exists(first)).to_equal(true)
+            val second = llvm_runtime_owner_c_macho_archive_v1(na_path, [c_path], cache_dir, "aarch64-apple-darwin", MACHO_OWNER_CPU_ARM64).unwrap()
+            expect(second).to_equal(first)
+            val third = llvm_runtime_owner_c_macho_archive_v1(first, [c_path], cache_dir, "aarch64-apple-darwin", MACHO_OWNER_CPU_ARM64).unwrap()
+            expect(third).to_equal(first)
+
+            # Warm cache must NEVER bypass strict managed-authority refusal on an unceded archive.
+            env_set("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_PATH", "/managed/authority")
+            val strict_unceded = llvm_runtime_owner_c_macho_archive_v1(na_path, [c_path], cache_dir, "aarch64-apple-darwin", MACHO_OWNER_CPU_ARM64)
+            val strict_ceded = llvm_runtime_owner_c_macho_archive_v1(first, [c_path], cache_dir, "aarch64-apple-darwin", MACHO_OWNER_CPU_ARM64)
+            if prev_auth == "":
+                env_remove_process("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_PATH")
+            else:
+                env_set("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_PATH", prev_auth)
+            expect(strict_unceded.is_err()).to_equal(true)
+            expect(strict_ceded.unwrap()).to_equal(first)

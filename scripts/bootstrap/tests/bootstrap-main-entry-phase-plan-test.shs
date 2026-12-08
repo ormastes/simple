@@ -382,4 +382,116 @@ if [ "${OS:-}" = "Windows_NT" ] && command -v cmd.exe >/dev/null 2>&1; then
   fi
 fi
 
+# 12. --verify / --verify-only post-deploy production-readiness gate
+run --help; [ "$code" -eq 0 ] || fail "help exit after verify"
+grep -q -- '--verify' "$log" || fail "--help missing --verify"
+grep -q -- '--verify-only' "$log" || fail "--help missing --verify-only"
+
+run --dry-run --verify
+[ "$code" -eq 0 ] || fail "dry-run --verify exit $code"
+[ "$(phases)" = "4 5" ] || fail "dry-run --verify phases altered: $(phases)"
+grep -q '^VERIFY_PLAN|script=bootstrap\.shs|.*checks=.*artifact-audit' "$log" || fail "dry-run --verify missing VERIFY_PLAN"
+
+run --dry-run --verify-only
+[ "$code" -eq 0 ] || fail "dry-run --verify-only exit $code"
+[ -z "$(phases)" ] || fail "dry-run --verify-only must not plan build phases"
+grep -q '^VERIFY_PLAN|script=bootstrap\.shs|' "$log" || fail "dry-run --verify-only missing VERIFY_PLAN"
+
+run --dry-run --verify-only --full; [ "$code" -eq 2 ] || fail "verify-only+full conflict exit $code"
+run --dry-run --verify-only --from=4; [ "$code" -eq 2 ] || fail "verify-only+from conflict exit $code"
+run --dry-run --verify-runtime; [ "$code" -eq 2 ] || fail "missing --verify-runtime value exit $code"
+
+PATH="$poison:$PATH" run --path-check --verify
+[ "$code" -eq 0 ] || fail "path-check --verify exit $code"
+grep -q '^PATH_ACTION|script=bootstrap\.shs|.*|phase=verify|step=post-deploy-verify|' "$log" || fail "path-check --verify action missing"
+
+vfx=$(mktemp -d "$fixture/vfx.XXXXXX")
+mkdir -p "$vfx/scripts/bootstrap" "$vfx/scripts/lib" "$vfx/scripts/check/lib" "$vfx/scripts/audit" \
+  "$vfx/test/02_integration/app" "$vfx/test/01_unit/compiler/driver" "$vfx/vbin"
+cp "$entry" "$vfx/scripts/bootstrap/"
+cp "$repo/scripts/lib/host.shs" "$vfx/scripts/lib/"
+cp "$repo/scripts/check/lib/bootstrap-planner-admission-bound.shs" "$vfx/scripts/check/lib/"
+printf '#!/bin/sh\nexit 0\n' >"$vfx/scripts/bootstrap/phase4.shs"
+printf '#!/bin/sh\nexit 0\n' >"$vfx/scripts/bootstrap/phase5.shs"
+printf '#!/bin/sh\necho "AUDIT:$1" >>"%s/calls.log"\n' "$vfx" >"$vfx/scripts/audit/direct-env-runtime-guard.shs"
+chmod +x "$vfx/scripts/audit/direct-env-runtime-guard.shs"
+: >"$vfx/test/02_integration/app/mcp_stdio_integration_spec.spl"
+: >"$vfx/test/01_unit/compiler/driver/slim_core_closure_ratchet_spec.spl"
+: >"$vfx/test/01_unit/compiler/driver/stage4_mock_spec.spl"
+cat >"$vfx/vbin/simple" <<EOF_VRT
+#!/bin/sh
+echo "RT:\$*" >>"$vfx/calls.log"
+if [ "\${1:-}" = "native-build" ]; then
+  out=""
+  prev=""
+  for a in "\$@"; do
+    case "\$prev" in --output) out=\$a ;; esac
+    prev=\$a
+  done
+  [ -n "\$out" ] && printf 'shlib\n' >"\$out"
+fi
+exit 0
+EOF_VRT
+chmod +x "$vfx/vbin/simple"
+printf '#!/bin/sh\nexit 0\n' >"$vfx/vbin/readelf"
+cat >"$vfx/vbin/otool" <<'EOF_OTOOL'
+#!/bin/sh
+cat <<'EOF_M'
+Load command 0
+      cmd LC_MAIN
+  cmdsize 24
+stacksize 67108864
+EOF_M
+EOF_OTOOL
+chmod +x "$vfx/vbin/readelf" "$vfx/vbin/otool"
+
+# Verify gate fails closed when runtime is missing
+code=0; sh "$vfx/scripts/bootstrap/bootstrap.shs" --verify-only --verify-runtime="$vfx/missing-rt" --output="$vfx/out-miss" >"$log" 2>&1 || code=$?
+[ "$code" -eq 1 ] || fail "verify missing runtime exit $code"
+grep -q '^VERIFY_RESULT|status=FAIL|exit=1|step=missing-runtime$' "$log" || fail "verify missing runtime verdict"
+grep -q 'verify, fail, 1, missing-runtime' "$vfx/out-miss/summary.sdn" || fail "verify missing runtime summary"
+
+# Verify passes on Linux ELF mock + checks exact Step 4 invocations
+: >"$vfx/calls.log"
+code=0; PATH="$vfx/vbin:$PATH" sh "$vfx/scripts/bootstrap/bootstrap.shs" --verify --verify-runtime="$vfx/vbin/simple" --output="$vfx/out-ok" >"$log" 2>&1 || code=$?
+[ "$code" -eq 0 ] || fail "verify full pass exit $code"
+grep -q '^PHASE_RESULT|phase=4|status=PASS$' "$log" || fail "verify p4 pass"
+grep -q '^PHASE_RESULT|phase=5|status=PASS$' "$log" || fail "verify p5 pass"
+grep -q '^VERIFY_RESULT|status=PASS$' "$log" || fail "verify result pass"
+grep -q 'verify, pass, 0, -' "$vfx/out-ok/summary.sdn" || fail "verify summary pass row"
+for expected_call in \
+  "RT:check src/compiler" \
+  "RT:check src/lib" \
+  "RT:check src/app/mcp" \
+  "RT:check src/app/simple_lsp_mcp" \
+  "RT:test test/02_integration/app/mcp_stdio_integration_spec.spl --mode=interpreter" \
+  "RT:test test/01_unit/compiler/driver/slim_core_closure_ratchet_spec.spl --mode=interpreter" \
+  "RT:test test/01_unit/compiler/driver/stage4_mock_spec.spl --mode=interpreter" \
+  "AUDIT:--working" \
+  "AUDIT:--staged"; do
+  grep -Fq "$expected_call" "$vfx/calls.log" || fail "verify missing call: $expected_call"
+done
+grep -Fq -- '--emit-shared' "$vfx/calls.log" || fail "verify missing --emit-shared smoke"
+
+# Verify simulated macOS Mach-O audit: passes with 67108864 + 0 __LLVM, fails when __LLVM present
+code=0; PATH="$vfx/vbin:$PATH" sh "$vfx/scripts/bootstrap/bootstrap.shs" --verify-only --simulate-host=macos-aarch64 --verify-runtime="$vfx/vbin/simple" --output="$vfx/out-mac-ok" >"$log" 2>&1 || code=$?
+[ "$code" -eq 0 ] || fail "verify macos ok exit $code"
+grep -q '^VERIFY_RESULT|status=PASS$' "$log" || fail "verify macos ok verdict"
+
+cat >"$vfx/vbin/otool" <<'EOF_OTOOL_BAD'
+#!/bin/sh
+cat <<'EOF_M'
+Load command 0
+  segname __LLVM
+Load command 1
+      cmd LC_MAIN
+stacksize 67108864
+EOF_M
+EOF_OTOOL_BAD
+chmod +x "$vfx/vbin/otool"
+code=0; PATH="$vfx/vbin:$PATH" sh "$vfx/scripts/bootstrap/bootstrap.shs" --verify-only --simulate-host=macos-aarch64 --verify-runtime="$vfx/vbin/simple" --output="$vfx/out-mac-bad" >"$log" 2>&1 || code=$?
+[ "$code" -eq 1 ] || fail "verify macos __LLVM fail exit $code"
+grep -q '^VERIFY_RESULT|status=FAIL|exit=1|step=artifact-audit$' "$log" || fail "verify macos __LLVM fail step"
+grep -q 'verify, fail, 1, artifact-audit' "$vfx/out-mac-bad/summary.sdn" || fail "verify macos __LLVM fail summary"
+
 echo "PASS - bootstrap main entry phase plan contract"

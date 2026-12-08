@@ -1,0 +1,53 @@
+# @tag:in-development
+# @req REQ-SSPEC-APP
+# design: doc/05_design/app/debug_session_broker/design.md ; brief: impl_brief.md (item B)
+# Written FIRST (TDD). Expected RED until src/app/debug_broker/protocol_v1.spl lands.
+use std.spec.{describe, it, expect}
+use std.common.debug.contracts_v1.{debug_wire_v1}
+use app.debug_broker.protocol_v1.{
+    BrokerRequestV1, BrokerStatusV1, broker_request_v1, request_encode, request_decode,
+    reply_encode, reply_decode, broker_reply_v1, validate_request, payload_digest,
+}
+
+fn resume_request(expected_gen: i64) -> BrokerRequestV1:
+    # (request_id, op, daemon, sid, incarnation, core, expected_stop_gen, after_cursor, timeout_ms, wire)
+    broker_request_v1("req-1", "resume", "host", "d17", 2, "", expected_gen, 0, 5000,
+        debug_wire_v1("req-1", "host/d17", "control", "debug", "resume", "text", ""))
+
+describe "debug broker protocol v1":
+    it "round-trips header and inner DebugWireV1 through DaemonRequest fields":
+        val req = resume_request(1)
+        val encoded = request_encode(req)
+        expect(encoded.fields["broker_protocol"]).to_equal("debug-broker-v1")
+        expect(encoded.id).to_equal("req-1")
+        match request_decode(encoded):
+            case Err(reason): expect(reason).to_equal("")
+            case Ok(back):
+                expect(back.op).to_equal("resume")
+                expect(back.incarnation).to_equal(2)
+                expect(back.expected_stop_gen).to_equal(1)
+                expect(back.wire.version).to_equal("debug-wire-v1")
+                expect(payload_digest(back)).to_equal(payload_digest(req))
+
+    it "answers version_unsupported for another protocol major":
+        var encoded = request_encode(resume_request(1))
+        encoded.fields["broker_protocol"] = "debug-broker-v2"
+        match validate_request(encoded):
+            case Ok(_): expect("accepted v2").to_equal("")
+            case Err(status): expect(status == BrokerStatusV1.VersionUnsupported).to_equal(true)
+
+    it "rejects a mutation that carries no expected stop generation":
+        val encoded = request_encode(resume_request(-1))
+        match validate_request(encoded):
+            case Ok(_): expect("accepted mutation without gen").to_equal("")
+            case Err(status): expect(status == BrokerStatusV1.Error).to_equal(true)
+
+    it "round-trips a reply with exactly one fully qualified Next hint":
+        val reply = broker_reply_v1("req-1", BrokerStatusV1.Ok, "", None, 3, 1001,
+            "simple debug inspect host/d17 --stop 1")
+        match reply_decode(reply_encode(reply)):
+            case Err(reason): expect(reason).to_equal("")
+            case Ok(back):
+                expect(back.cursor).to_equal(3)
+                expect(back.next_hint.starts_with("simple debug ")).to_equal(true)
+                expect(back.next_hint.contains("host/d17")).to_equal(true)

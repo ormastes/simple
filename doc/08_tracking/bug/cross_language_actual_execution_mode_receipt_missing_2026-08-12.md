@@ -1,6 +1,6 @@
 # Cross-language source/SMF actual execution mode receipt missing
 
-Status: BLOCKED (P3) — 2026-11-11 (lane intne1, batch p3-intne1-20261111): receipt owner present in source but runtime receipt unproven on the Rust seed host; verbatim grant below.
+Status: wait-verify (2026-12-08: contract tests PASS 14/14 + 3/3 + shell PASS on ARM64 Linux; live Stage 3/4 self-hosted runtime receipt verification pending)
 Status re-verified 2026-08-17 by source inspection (triage shard 00).
 execution remains required before the rows are release-admitted.
 

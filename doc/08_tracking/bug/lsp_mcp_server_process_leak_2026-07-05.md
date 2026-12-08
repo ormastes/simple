@@ -1,6 +1,6 @@
 ---
 id: lsp_mcp_server_process_leak_2026-07-05
-status: OPEN
+status: wait-verify (2026-12-08 ARM64 unit specs 32/32 PASS; native lsp_process_lifecycle_test.cjs awaits qualified native simple_lsp_mcp_server binary)
 severity: high
 discovered: 2026-07-05
 discovered_by: Manual process audit (pkill)

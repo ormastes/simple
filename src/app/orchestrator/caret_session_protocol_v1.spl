@@ -74,22 +74,36 @@ pub fn orchestrator_caret_write_frame_v1(stream: TcpStream, payload: text) -> Re
             line_bytes = line_bytes + 1
     if line_count <= 0 or line_count > 4096:
         return Err("orchestrator-caret-frame-lines-invalid")
-    match stream.write_text(line_count.to_text() + "\n" + normalized):
-        case Ok(_): Ok(true)
-        case Err(_): Err("orchestrator-caret-write-failed")
+    val frame = line_count.to_text() + "\n" + normalized
+    val total = frame.byte_len()
+    var offset: i64 = 0
+    while offset < total:
+        match stream.write_text_partial(frame.substring(offset, total)):
+            case Ok(written):
+                if written <= 0:
+                    return Err("orchestrator-caret-write-failed")
+                offset = offset + written
+            case Err(_):
+                return Err("orchestrator-caret-write-failed")
+    Ok(true)
 
 pub fn orchestrator_caret_read_frame_v1(stream: TcpStream) -> Result<text, text>:
     val header = match stream.read_line_bounded(64):
         case Ok(line): line.trim()
         case Err(_): return Err("orchestrator-caret-read-header-failed")
     val count = header.to_i64() ?? 0
-    if count <= 0 or count > 4096:
+    if count <= 0 or count > 4096 or header != count.to_text():
         return Err("orchestrator-caret-frame-count-invalid")
     var out = ""
+    var total_bytes: i64 = 0
     var i = 0
     while i < count:
         match stream.read_line_bounded(65536):
-            case Ok(line): out = out + line
+            case Ok(line):
+                total_bytes = total_bytes + line.byte_len()
+                if total_bytes > 262144:
+                    return Err("orchestrator-caret-frame-too-large")
+                out = out + line
             case Err(_): return Err("orchestrator-caret-read-body-failed")
         i = i + 1
     Ok(out)
@@ -160,6 +174,8 @@ pub fn orchestrator_caret_client_call_v1(runtime_dir: text, config_arg: text,
     val stream = match TcpStream.connect_timeout(info.listen_addr, 10000):
         case Ok(s): s
         case Err(_): return Err("orchestrator-caret-connect-failed")
+    val _rt = stream.set_read_timeout(Some(10000))
+    val _wt = stream.set_write_timeout(Some(10000))
     var arg_vals: [SdnValue] = []
     for a in args:
         arg_vals.push(SdnValue.String(a))

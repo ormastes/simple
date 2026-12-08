@@ -1,6 +1,6 @@
 # `.unwrap()` still rebinds to `Poll.unwrap` at closure scale via a second route (2026-09-13)
 
-Status: OPEN. Residual of
+Status: wait-verify — resolver guards landed in-tree; awaiting LLVM Stage-2 bootstrap bl-edge verification (2026-12-08 ARM64 audit). Residual of
 `stage2_sanity_link_fails_with_nil_error_payload_2026-09-13.md` (PR #750), which
 is RESOLVED for the site it names and NOT for the whole population.
 
@@ -289,3 +289,9 @@ Not attempted: leading hypothesis is in seed mangle.rs; acceptance needs a fresh
    - Disassembly (`llvm-objdump -d`) of `compiler__common___Attributes__layout_attrs__parse_platform_attrs` (one of the 109 named survivor functions) shows every `.unwrap()` lowering to `rt_unwrap_or_self`, `rt_unwrap_or_trap`, and `rt_enum_payload`.
    - Across all 504 compiled modules, **0** `*_dot_unwrap` references appear (`Poll.unwrap` itself was also replaced by free `fn poll_unwrap` in `src/lib/nogc_async_mut/async/poll.spl`).
 3. **Why still blocked:** Acceptance requires counting `bl` edges to `Poll.unwrap` (or replacement `*_dot_unwrap` methods such as `FailSafeResult.unwrap`) in a **full LLVM-backend Stage-2 bootstrap binary** (`--backend llvm`). On this Windows seed (`native backend 'llvm' is not available in this build; rebuild the Rust driver with --features llvm`), `--backend llvm` is unavailable, so the LLVM Stage-2 `bl`-edge emitter hypothesis from Runs 18/19 cannot be confirmed or retired here. Remains OPEN (`blocked`) for an LLVM-enabled Stage-2 bootstrap lane.
+
+
+## 2026-12-08 — ARM64 Linux P3 audit (a3-6)
+
+- Source-verified all enum-helper resolver guards (`is_enum_helper_method` in `src/compiler_rust/compiler/src/pipeline/native_project/mangle.rs:821,984,1223,1507,1637` and `is_enum_helper_method_name` in `src/compiler_rust/compiler/src/codegen/instr/closures_structs.rs:1474,1611`) are present in-tree.
+- Status set to `wait-verify` (`waiting_verify`) pending LLVM Stage-2 self-host bootstrap `bl`-edge disassembly verification.

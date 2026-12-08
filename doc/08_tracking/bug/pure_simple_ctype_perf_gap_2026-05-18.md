@@ -588,3 +588,8 @@ reproducible gain: per-call interpreter overhead dominates the predicate
 body. `src/lib/common/ctype.spl` is left unchanged. Native AOT measurement is
 still pending (no native lane on this host), and the open work is still
 backend static-data and branch codegen, as recorded above.
+
+## Update 2026-12-08 (ARM64 Linux verification)
+
+- Re-verified `test/01_unit/lib/common/ctype_spec.spl` via `bin/local/simple --mode=interpreter`: `9 total, 9 passed, 0 failed`.
+- `src/lib/common/ctype.spl` still uses direct range checks; remaining Cranelift AOT inlining and static-LUT checksum work stays `open`.

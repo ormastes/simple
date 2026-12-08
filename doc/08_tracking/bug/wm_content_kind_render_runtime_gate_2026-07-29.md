@@ -1,6 +1,6 @@
 # WM content-kind render runtime gate
 
-Status: fix-implemented-verification-pending — shell routes through the shared frame executor and HostCompositor routes GUI/pixel owners safely; Linux host pixel evidence 2026-11-26; SimpleOS guest gate outstanding.
+Status: wait-verify (2026-12-08 ARM64: `bf10_host_compositor_content_owner_spec.spl` 3/3 PASS, `wm_shell_content_dispatch_spec.spl` 6/6 PASS; SimpleOS guest QEMU frame gate and hosted live GUI producer outstanding)
 
 ## Current source truth
 

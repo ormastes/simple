@@ -1,7 +1,7 @@
 # SCV source manifest membership rejects non-ASCII paths
 
 **Bug ID:** `source_manifest_membership_unicode_byte_slice_2026_11_14`
-**Status:** fix-implemented-verification-pending
+**Status:** wait-verify
 **Severity:** P2
 
 ## Symptom
@@ -110,3 +110,10 @@ qualify the helper's native behavior, not full SCV admission or the full unit
 spec. The full unit SSpec and a full compiler admission build after this source
 fix remain unrun. The earlier changed-scope entrywrite build used the old
 helper, passed source admission, and timed out before completing codegen.
+
+## 2026-12-08 ARM64 Linux Audit (`goal-a2-v11`)
+
+- **Disposition:** `wait-verify` (full SCV compiler admission `native-build` using a rebuilt CLI remains rebuild-gated).
+- **Specs (`bin/local/simple --mode=interpreter`):**
+  - `test/01_unit/app/compiler_entrypoint/source_manifest_membership_spec.spl`: `1 passed, 0 failed` (covers >32-row non-ASCII batch).
+  - `test/01_unit/app/compiler_entrypoint/source_manifest_ordered_merge_spec.spl`: `6 passed, 0 failed`.

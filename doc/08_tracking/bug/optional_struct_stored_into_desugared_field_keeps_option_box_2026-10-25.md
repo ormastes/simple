@@ -1,7 +1,7 @@
 # A `T?` struct value stored into a desugared `has_x / x: T` field keeps the Option enum box (Stage 3 B7)
 
 - **Date:** 2026-10-25
-- **Status:** workaround in source (declaration_lowering.spl, class_declaration_lowering.spl); compiler fix OPEN
+- **Status:** wait-verify (2026-12-08 ARM64 audit; `lower_struct_construct` unwrap fix verified in interpreter specs, HIR workarounds retained pending rebuilt stage3 native verification).
 - **Severity:** P0 for Phase 3 Stage 3 (hello world SEGV in HIR encode, right after B6)
 - **Producer:** Stage 2 (p2shard-17), Cranelift aarch64
 
@@ -83,3 +83,9 @@ spec `test/01_unit/compiler/50.mir/optional_record_into_field_unwrap_spec.spl`
 runs 2/2 on the seed. Stays OPEN only pending the rebuilt stage3 producer
 native repro (field-ASSIGNMENT form `h.attr = parsed` is still not covered).
 No in-lane change.
+
+## ARM64 Linux Verification (2026-12-08)
+
+- `test/01_unit/compiler/50.mir/optional_struct_into_desugared_field_spec.spl` (`--mode=interpreter`): `2 total, 2 passed, 0 failed` (`outcome=OK`).
+- `test/01_unit/compiler/50.mir/optional_record_into_field_unwrap_spec.spl` (`--mode=interpreter`): `2 total, 2 passed, 0 failed` (`outcome=OK`).
+- Status `wait-verify`: rebuilt stage3 native repro of `native_stored_optional_record_owner` and `optional_record_nil_branch_join` and retirement of HIR workarounds remain pending (field-assignment `h.attr = parsed` remains uncovered).

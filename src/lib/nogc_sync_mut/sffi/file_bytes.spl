@@ -14,9 +14,57 @@ extern fn rt_file_write_bytes_array<P, D>(path: P, data: D) -> bool
 
 @unsafe(reason: "native atomic file writer borrows the path and byte-array values synchronously; false means the provider rejected or failed the write", capabilities: [ffi])
 extern fn rt_file_atomic_write_bytes_array<P, D>(path: P, data: D) -> bool
+@unsafe(reason: "raw runtime ABI for rt_atomic_int_new; contract: 0 means allocation failed", capabilities: [ffi])
+extern fn rt_atomic_int_new(initial: i64) -> i64
+@unsafe(reason: "raw runtime ABI for rt_atomic_int_free; contract: total handle teardown, no result", capabilities: [ffi])
+extern fn rt_atomic_int_free(handle: i64)
+@unsafe(reason: "interpreter-bound byte-array file writer; contract: false means write failed", capabilities: [ffi])
+extern fn rt_file_write_bytes(path: text, data: [u8]) -> bool
+@unsafe(reason: "interpreter-bound file move; contract: false means move failed", capabilities: [ffi])
+extern fn rt_file_move(src: text, dst: text) -> bool
+@unsafe(reason: "interpreter-bound file delete; contract: false means delete failed", capabilities: [ffi])
+extern fn rt_file_delete(path: text) -> bool
+
+var _file_bytes_runtime_mode: i64 = 0
+var _file_bytes_atomic_seq: i64 = 0
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _file_bytes_is_pure_hir_interpreter", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn _file_bytes_is_pure_hir_interpreter() -> bool:
+    if _file_bytes_runtime_mode == 0:
+        val probe = unsafe(capabilities: [ffi]):
+            rt_atomic_int_new(0)
+        val is_hir = probe >= 2097152 and probe < 3145728
+        if probe != 0:
+            unsafe(capabilities: [ffi]):
+                rt_atomic_int_free(probe)
+        _file_bytes_runtime_mode = if is_hir: 2 else: 1
+    _file_bytes_runtime_mode == 2
+
+fn _file_bytes_valid_u8_slice(data: [u8]) -> bool:
+    var i: i64 = 0
+    while i < data.len():
+        val b = data[i] as i64
+        if b < 0 or b > 255:
+            return false
+        i = i + 1
+    true
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in file_atomic_write_bytes_tagged_native", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 pub fn file_atomic_write_bytes_tagged_native(path: text, data: [u8]) -> bool:
+    if _file_bytes_is_pure_hir_interpreter():
+        if path == "" or not _file_bytes_valid_u8_slice(data): return false
+        _file_bytes_atomic_seq = _file_bytes_atomic_seq + 1
+        val tmp = path + ".interp-atomic." + "{_file_bytes_atomic_seq}"
+        val wrote = unsafe(capabilities: [ffi]):
+            rt_file_write_bytes(tmp, data)
+        if not wrote: return false
+        val moved = unsafe(capabilities: [ffi]):
+            rt_file_move(tmp, path)
+        if not moved:
+            unsafe(capabilities: [ffi]):
+                rt_file_delete(tmp)
+            return false
+        return true
     val count = unsafe(capabilities: [ffi]):
         rt_array_bytes_validate(data)
     if count < 0 or count != data.len(): return false
@@ -25,6 +73,10 @@ pub fn file_atomic_write_bytes_tagged_native(path: text, data: [u8]) -> bool:
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in file_write_bytes_tagged_native", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 pub fn file_write_bytes_tagged_native(path: text, data: [u8]) -> bool:
+    if _file_bytes_is_pure_hir_interpreter():
+        if path == "" or not _file_bytes_valid_u8_slice(data): return false
+        return unsafe(capabilities: [ffi]):
+            rt_file_write_bytes(path, data)
     val count = unsafe(capabilities: [ffi]):
         rt_array_bytes_validate(data)
     if count < 0 or count != data.len(): return false

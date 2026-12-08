@@ -1,6 +1,6 @@
 # v1 credential records are never rewritten: no config writer owns the upgrade
 
-Status: RESOLVED 2026-11-25 — upgrade-on-write owner landed (see dated note at bottom)
+Status: FIXED (2026-12-08 — verified on ARM64 Linux; upgrade-on-write owner and atomic 0600 persistence pass 5/5 + 13/13)
 Update 2026-11-06: persist spec 11/12 -> 12/12; spec declared unregistered extern rt_ensure_dir, replaced by std.io_runtime dir_create_all.
 Status re-verified 2026-08-17 by source inspection (triage shard 00).
 
@@ -121,3 +121,10 @@ LIMIT: spec re-execution environment-blocked on this host — pinned seed
 `@representation_boundary` annotations (`cfd89933699`) and aborts before any
 spec loads. Closure rests on the inspection above plus the 2026-11-06
 12/12 pass recorded in the header.
+
+## Verification 2026-12-08 (A3-V1, ARM64 Linux `thor`) — FIXED
+
+Verified all pure-Simple upgrade-on-write and atomic POSIX persistence specs on ARM64 Linux (`--mode=interpreter`):
+- `test/01_unit/lib/terminal/credential_config_upgrade_on_write_spec.spl`: 5/5 PASS
+- `test/01_unit/lib/terminal/credential_upgrade_persist_spec.spl`: 13/13 PASS (including `0600` mode and byte-intact failure checks)
+- `test/01_unit/lib/terminal/credential_store_cbc_migration_spec.spl`: 8/8 PASS

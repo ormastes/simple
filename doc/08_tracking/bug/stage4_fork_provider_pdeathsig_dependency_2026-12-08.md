@@ -53,8 +53,11 @@ construction (guarded by a null check at runtime).
   production provider build, and runs the symbol contract. Red before the fix
   with the verbatim production error (`unexpected runtime dependency
   'rt_child_set_pdeathsig'`), green after.
-- Sibling `stage4_sqlite_demand_archive_spec.spl` still passes (validator
-  plumbing untouched).
+- Sibling `stage4_sqlite_demand_archive_spec.spl` fails identically with and
+  without this change (pre-existing Rust-seed limitation: `process_run` there
+  reports "(not implemented)"; re-confirmed on clean tip 2026-12-08). The new
+  fork spec passes under the same seed runner, so it is the live regression
+  vehicle for this gate.
 
 ## Follow-up
 

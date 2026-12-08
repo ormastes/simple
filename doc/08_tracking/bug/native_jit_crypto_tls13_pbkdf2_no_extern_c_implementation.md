@@ -206,3 +206,9 @@ The repo already tracks them as `unbacked` in `config/api/api_registry.sdn`,
 Also `RUNTIME_SYMBOL_NAMES` lists `rt_ed25519_sign_seed` and
 `rt_tls13_ed25519_sign` twice (`runtime_symbols.rs:1532-1533` and `:2281-2282`).
 That is harmless and was left for a seed pass. Status stays `open`.
+
+## Update 2026-12-08 (ARM64 Linux verification)
+
+- Re-verified `sh scripts/check/check-runtime-symbol-lane-divergence.shs`: exit `0` (`runtime_symbols_scanned=2003`, `runtime_symbol_lane_divergence_new=0`, `runtime_symbol_lane_divergence_ok=true`).
+- Re-verified `test/01_unit/lib/database/codec/sqlcipher4_keys_native_link_spec.spl` (`bin/local/simple --mode=interpreter`): `3 total, 3 passed, 0 failed`.
+- Hosted C twins for TLS1.3/Ed25519 and PBKDF2/SIMD rows remain open. Status stays `open`.

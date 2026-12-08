@@ -1,7 +1,7 @@
 # Self-hosted Stage-2 reads a garbage `HirType` from the symbol table — three reader fixes were all treating a symptom
 
 - **Filed:** 2026-08-31
-- **Status:** OPEN — root cause localised, not fixed
+- **Status:** blocked — root cause localised, blocked on macOS-aarch64 Stage-2 bootstrap (2026-12-08 ARM64 audit)
 - **Blocks:** Stage-2 admission (`bootstrap_stage2_positional_stage3_route`), therefore Stages 3/4/5
 - **Platform:** aarch64-apple-darwin. NOT shown to be macOS-specific.
 
@@ -411,3 +411,8 @@ Concurs with the recorded status: OPEN — root cause localised (symbol-table Hi
 ## Lane disposition 2026-11-13 (live-p3-l4, work/live-p3-l4-20261113, base f790f7f266e)
 
 Concurs with p3-comp1: OPEN — the title's frame was already refuted in-record (the HirType graph is intact at rest on both sides; the corruption happens DURING lowering — a use-after-free/reuse in the self-hosted binary only; the Rust seed measures 0 across N=10). Every reader-side fix landed against it treated a symptom, and the next designed probe (two-sided tag re-read after each `lower_function` returns) requires a ~22-min cold stage-2 rebuild per iteration plus the bimodal-count N>=10 protocol — not convergable inside a per-bug P3 box. The `rt_core_transient_add` classify==0 fail-open remains the priority mechanism to instrument. No in-lane change. Owner: stage-2 codegen lane with the preserved rejected-binary harness.
+
+
+## 2026-12-08 — ARM64 Linux P3 audit (a3-6)
+
+- Source-verified `rt_heap_ref_wellformed` diagnostic wiring remains in `src/compiler/50.mir/`. Reproducing and isolating the lowering-time use-after-free requires a macOS-aarch64 Stage-2 bootstrap rebuild and N>=10 tag probe unavailable on Linux ARM64; status set to `blocked`.

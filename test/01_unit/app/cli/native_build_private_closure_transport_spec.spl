@@ -1,0 +1,43 @@
+# @tag: unit, cli
+use std.spec.{describe, it, expect, step}
+use app.cli.native_build_parse_closure_owner.{
+    native_build_private_closure_parent_v1, native_build_private_closure_finish_v1}
+use app.cli.native_build_main.{native_build_private_closure_exit_unconfirmed_v1}
+use app.cli.native_build_env_restore_v1.{native_build_env_saved_v1, native_build_env_restore_v1}
+use app.io.env_ops.{env_get, env_set}
+use app.io.file_ops.{file_create_exclusive}
+use std.io_runtime.{dir_exists, file_exists}
+
+describe "Invocation-private no-cache closure transport":
+    it "creates independent temporary owners without configuring the frontend cache":
+        val frontend = env_get("SIMPLE_FRONTEND_CACHE_DIR")
+        val retained = native_build_env_saved_v1("SIMPLE_KEEP_CLOSURE_REQUEST")
+        expect(env_set("SIMPLE_KEEP_CLOSURE_REQUEST", "0")).to_equal(true)
+        val first = native_build_private_closure_parent_v1().unwrap()
+        val second = native_build_private_closure_parent_v1().unwrap()
+        expect(first == second).to_equal(false)
+        expect(dir_exists(first)).to_equal(true)
+        expect(dir_exists(second)).to_equal(true)
+        expect(env_get("SIMPLE_FRONTEND_CACHE_DIR")).to_equal(frontend)
+        step("Retain the owner's files while any worker join is unconfirmed")
+        expect(file_create_exclusive(first + "/lifetime-probe", "owned bytes")).to_equal(true)
+        expect(native_build_private_closure_finish_v1(first, false)).to_equal(true)
+        expect(file_exists(first + "/lifetime-probe")).to_equal(true)
+        step("Retire only the confirmed owner; the other invocation is untouched")
+        expect(native_build_private_closure_finish_v1(first, true)).to_equal(true)
+        expect(dir_exists(first)).to_equal(false)
+        expect(dir_exists(second)).to_equal(true)
+        expect(native_build_private_closure_finish_v1(second, true)).to_equal(true)
+        expect(dir_exists(second)).to_equal(false)
+        native_build_env_restore_v1("SIMPLE_KEEP_CLOSURE_REQUEST", retained)
+
+describe "Private closure join confirmation":
+    it "treats only abnormal worker exits as unconfirmed joins":
+        step("A normal exit is confirmed whatever its stderr says (incl. [TIMEOUT: text)")
+        expect(native_build_private_closure_exit_unconfirmed_v1(0)).to_equal(false)
+        expect(native_build_private_closure_exit_unconfirmed_v1(1)).to_equal(false)
+        step("Wrapper timeouts, wait failures and kill exits stay unconfirmed")
+        expect(native_build_private_closure_exit_unconfirmed_v1(-1)).to_equal(true)
+        expect(native_build_private_closure_exit_unconfirmed_v1(4294967295)).to_equal(true)
+        expect(native_build_private_closure_exit_unconfirmed_v1(-2)).to_equal(true)
+        expect(native_build_private_closure_exit_unconfirmed_v1(124)).to_equal(true)

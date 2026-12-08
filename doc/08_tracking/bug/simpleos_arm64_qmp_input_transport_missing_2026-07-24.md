@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** fix-implemented-verification-pending
+**Status:** wait-verify
 **Scope:** `arm64-desktop-engine2d` and `riscv64-display-smoke` on QEMU `virt`
 **Observed:** 2026-07-24
 
@@ -168,3 +168,14 @@ Status: fix-implemented-verification-pending
 
 - **Host harness verification added:** `scripts/check/check-qmp-send-virtio-input.shs` verifies `scripts/check/qmp-send-virtio-input.shs` over a real `AF_UNIX` QMP mock socket (capabilities handshake, 16-event `input-send-event` sequence, `--capture-only` `stop` + `screendump` + strict `P6` PPM single-whitespace parse, and uniform capture rejection) — PASS.
 - **Pending:** live QEMU ARM64/RV64 boot with QMP input + `pmemsave`/`screendump` correlation.
+
+## 2026-12-08 ARM64 Linux verification (A3-V3)
+
+- **Status:** `wait-verify`
+- `sh scripts/check/check-qmp-send-virtio-input.shs --selftest`: PASS.
+- `test/01_unit/os/drivers/input/virtio_input_mmio_contract_spec.spl`: 8/8 PASS (`--mode=interpreter`).
+- `test/01_unit/os/compositor/arm64_virtio_input_backend_spec.spl`: 7/7 PASS (`--mode=interpreter`).
+- `test/01_unit/os/drivers/virtio/virtio_input_ops_spec.spl`: 21/21 PASS (`--mode=interpreter`).
+- `test/01_unit/os/drivers/dma/direct_io_spec.spl`: 2/2 PASS (`--mode=interpreter`).
+- `test/01_unit/os/desktop/arm64_rv64_wm_input_ingress_constructor_spec.spl`: 3/3 PASS (`--mode=interpreter`).
+- Pending: live QEMU ARM64/RV64 guest boot with QMP input + `pmemsave`/`screendump` correlation.

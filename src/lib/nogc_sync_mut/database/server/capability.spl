@@ -44,6 +44,9 @@ struct AuthenticatedPrincipal:
 fn grant_key(table: text, access: text) -> text:
     table + ":" + access
 
+fn deny_op_key(table: text, op: text) -> text:
+    table + ":deny:" + op
+
 fn empty_capability(principal: text) -> DbCapability:
     DbCapability(principal: principal, grants: {})
 
@@ -70,13 +73,22 @@ fn capability_allows(capability: DbCapability, table: text, access: text) -> boo
     if access == "":
         # Session-control ops (OPEN/BEGIN/COMMIT/PING/...) reach no data.
         return true
-    if table == "":
-        # A data op with no table named is not "unrestricted" — it is denied.
+    if table == "" or table.contains(":"):
+        # A data op with no table named or reserved delimiter is denied.
         return false
     capability.grants.contains_key(grant_key(table, access))
 
 # Convenience: check a whole request shape at once.
 fn capability_allows_op(capability: DbCapability, op: text, table: text) -> bool:
+    if table != "":
+        if table.contains(":"):
+            return false
+        if capability.grants.contains_key(deny_op_key(table, op)):
+            return false
+        if op == "BATCH_PUT" and capability.grants.contains_key(deny_op_key(table, "PUT")):
+            return false
+        if op == "BATCH_GET" and capability.grants.contains_key(deny_op_key(table, "GET")):
+            return false
     capability_allows(capability, table, op_access(op))
 
 # ============================================================================
@@ -183,3 +195,8 @@ class CapabilityTable:
                 capability
             nil:
                 empty_capability(principal)
+
+export ACCESS_READ, ACCESS_WRITE, op_access
+export DbCapability, AuthenticatedPrincipal, CapabilityTable
+export grant_key, deny_op_key, empty_capability, capability_with, capability_grant
+export capability_allows, capability_allows_op

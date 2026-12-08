@@ -889,3 +889,29 @@ fn absence_guard_narrowing_keeps_option_view_for_aliases_statements_and_non_dive
     assert_eq!(run("n11"), 3, "`break` guard narrows the loop binding");
     assert_eq!(run("n12"), 42, "reassignment after the guard keeps the Option type");
 }
+
+#[test]
+fn f64_mod_is_truncated_in_jit() {
+    let source = "
+fn rem_of(a: f64, b: f64) -> f64:
+    a % b
+
+fn probe() -> i64:
+    if rem_of(-17.0, 5.0) == -2.0 and rem_of(7.0, -3.0) == 1.0:
+        return 1
+    0
+";
+    let jit = jit_compile(source).expect("compile f64 % in JIT");
+    let rem_bits = |a: f64, b: f64| -> f64 {
+        let raw = unsafe { jit.call_i64_i64_i64("rem_of", a.to_bits() as i64, b.to_bits() as i64) }
+            .expect("call rem_of");
+        f64::from_bits(raw as u64)
+    };
+    assert_eq!(rem_bits(-17.0, 5.0), -2.0);
+    assert_eq!(rem_bits(7.0, -3.0), 1.0);
+    assert_eq!(rem_bits(-7.5, 2.0), -1.5);
+    assert_eq!(rem_bits(7.5, -2.0), 1.5);
+    assert_eq!(rem_bits(-7.5, -2.0), -1.5);
+    assert_eq!(rem_bits(17.0, 5.0), 2.0);
+    assert_eq!(unsafe { jit.call_i64_void("probe").expect("call probe") }, 1);
+}

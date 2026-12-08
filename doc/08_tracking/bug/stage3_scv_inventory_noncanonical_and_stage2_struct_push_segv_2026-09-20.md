@@ -1,7 +1,7 @@
 # Stage 3 SCV inventory noncanonical; stage 2 compiler SEGV on struct push
 
 - **Date:** 2026-09-20
-- **Status:** OPEN — triaged 2026-11-11 (lane boot14). **Section 2 (Stage-2 struct-push
+- **Status:** wait-verify — triaged 2026-11-11 (lane boot14). **Section 2 (Stage-2 struct-push
   SEGV): FIXED (PR #1144).** **Section 1 (SCV inventory noncanonical sort): fix implemented
   and interpreter-verified** (sort rewritten to a stable bytewise merge sort; regression
   specs pass 9/9 and 3/3, seed-smoke) — end-to-end FreeBSD Stage-2→Stage-3 cold-init remeasure
@@ -165,3 +165,12 @@ Re-checked on Linux aarch64 (`work/p3-app-remainder-20261129`):
   - `test/01_unit/lib/scv/compile_source_inventory_startup_perf_spec.spl`: 6/6 PASS
   - `test/01_unit/lib/scv/compile_source_inventory_spec.spl`: 22/22 PASS
 - End-to-end FreeBSD Stage-2 -> Stage-3 cold-init remeasure (`SIMPLE_SCV_INVENTORY_COLD_INIT=1`) remains blocked without a Stage-3-capable FreeBSD binary; status stays `fix-implemented-verification-pending`.
+
+## 2026-12-08 ARM64 Linux verification (A3-V3)
+
+- **Status:** `wait-verify`
+- `test/01_unit/lib/scv/compile_source_inventory_cold_spec.spl`: 9/9 PASS (`--mode=interpreter`).
+- `test/01_unit/lib/scv/compile_source_inventory_verified_digest_spec.spl`: 3/3 PASS (`--mode=interpreter`).
+- `test/01_unit/lib/scv/compile_source_inventory_startup_perf_spec.spl`: 7/7 PASS (`--mode=interpreter`).
+- `test/01_unit/lib/scv/compile_source_inventory_spec.spl`: 22/22 PASS (`--mode=interpreter`).
+- Pending: FreeBSD Stage-2 -> Stage-3 `SIMPLE_SCV_INVENTORY_COLD_INIT=1` cold-init remeasure and canonical readback.

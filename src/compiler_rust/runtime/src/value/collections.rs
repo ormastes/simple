@@ -141,10 +141,15 @@ static TRANSIENT_HEAP_NEXT_ID: std::sync::atomic::AtomicU32 = std::sync::atomic:
 /// Objects owned by a build session (doc/05_design/compiler/memory/
 /// build_session_memory_model_v1.md §2-§4). Rust objects carry no scope tag,
 /// so ownership is membership: `owned` holds header addresses for O(1) checks.
+/// It is the only record, and a freed object leaves it at once. A second
+/// ordered list of the same objects used to sit beside it (8 bytes per
+/// adoption, never removed by a free). At the end of parse on a full-CLI
+/// frontend worker it held 11.0 M entries, 84 MiB resident; about 10.2 M of
+/// them duplicated live objects the set already recorded, about 0.8 M were
+/// stale entries for freed objects.
 struct SessionHeap {
     id: u32,
     alloc_depth: i32,
-    objects: Vec<RuntimeValue>,
     owned: super::heap::HeapPtrSet<usize>,
     inbox: Arc<ForeignUntrackInbox>,
     inbox_reg: Option<InboxRegistration>,
@@ -169,31 +174,39 @@ impl SessionHeap {
 
     fn adopt(&mut self, value: RuntimeValue) {
         self.drain_pending();
-        if value.is_heap() && self.owned.insert(value.as_heap_ptr() as usize) {
-            self.objects.push(value);
+        if value.is_heap() {
+            self.owned.insert(value.as_heap_ptr() as usize);
         }
     }
 
     /// Drop every session-owned object whose exact value bits are in
-    /// `reachable` (it became an rc root's graph). Entries are tombstoned to
-    /// NIL, as the module scope does, so `free_transient_objects` skips them.
-    /// O(objects) per call; shares are rare (dataset puts), adopts are not.
+    /// `reachable` (it became an rc root's graph).
     fn release_reachable(&mut self, reachable: &super::heap::HeapPtrSet<u64>) {
-        let mut removed = false;
         for bits in reachable.iter() {
             let value = RuntimeValue(*bits);
-            if value.is_heap() && self.owned.remove(&(value.as_heap_ptr() as usize)) {
-                removed = true;
+            if value.is_heap() {
+                self.owned.remove(&(value.as_heap_ptr() as usize));
             }
         }
-        if !removed {
-            return;
-        }
-        for object in self.objects.iter_mut() {
-            if object.is_heap() && reachable.contains(&object.0) {
-                *object = RuntimeValue::NIL;
-            }
-        }
+    }
+
+    /// Ends the session's ownership record and returns what it still owned.
+    /// A heap address has one RuntimeValue representation, so the values
+    /// are rebuilt from the addresses. They are returned in ascending address
+    /// order, so session-end frees do not depend on the set's iteration order
+    /// (ahash keys are random per process). `free_transient_objects` then
+    /// groups them by registry shard, a fixed function of the address, so the
+    /// whole free order is a function of the set of addresses alone. It is
+    /// also faster than hash order: ending a session of 1 M live arrays took
+    /// ~375 ms in hash order and ~138 ms sorted, the sort itself ~10 ms
+    /// (tests/session_heap_end_sweep_timing.rs, `session_end_sweep_timing`).
+    fn take_owned_objects(&mut self) -> Vec<RuntimeValue> {
+        let mut addrs: Vec<usize> = std::mem::take(&mut self.owned).into_iter().collect();
+        addrs.sort_unstable();
+        addrs
+            .into_iter()
+            .map(|addr| RuntimeValue(addr as u64 | super::tags::TAG_HEAP))
+            .collect()
     }
 }
 
@@ -1134,6 +1147,9 @@ fn neon_byte_split_ranges(haystack: &str, delimiter: &str) -> Vec<(usize, usize)
 // Heap-allocated collection structures
 // ============================================================================
 
+/// Sentinel stored in [`RuntimeString::cp_len`] meaning "not computed yet".
+pub(crate) const STRING_CP_LEN_UNCOMPUTED: i64 = -1;
+
 /// A heap-allocated string
 #[repr(C)]
 pub struct RuntimeString {
@@ -1142,6 +1158,10 @@ pub struct RuntimeString {
     pub len: u64,
     /// Cached hash value
     pub hash: u64,
+    /// Cached Unicode scalar (code point) count, or `STRING_CP_LEN_UNCOMPUTED` (`-1`).
+    /// Computed lazily on first `rt_string_char_count` / `rt_len` / `rt_slice`
+    /// so repeated `.len()` calls on non-ASCII text stay O(1).
+    pub cp_len: std::sync::atomic::AtomicI64,
     // Followed by UTF-8 bytes (flexible array member)
 }
 
@@ -1178,6 +1198,7 @@ pub(crate) unsafe fn alloc_runtime_string(len: u64) -> Option<*mut RuntimeString
     }
     (*ptr).header = HeapHeader::new(HeapObjectType::String, size as u32);
     (*ptr).len = len;
+    std::ptr::addr_of_mut!((*ptr).cp_len).write(std::sync::atomic::AtomicI64::new(STRING_CP_LEN_UNCOMPUTED));
     Some(ptr)
 }
 
@@ -4408,7 +4429,6 @@ pub extern "C" fn rt_session_heap_begin() -> u32 {
         *slot = Some(SessionHeap {
             id,
             alloc_depth: 0,
-            objects: Vec::new(),
             owned: Default::default(),
             inbox,
             inbox_reg: Some(inbox_reg),
@@ -4441,12 +4461,10 @@ pub extern "C" fn rt_session_heap_end(session: u32) -> bool {
     let mut heap = heap;
     heap.inbox_reg.take();
     heap.drain_pending();
-    let owned = std::mem::take(&mut heap.owned);
-    heap.objects
-        .retain(|object| object.is_heap() && owned.contains(&(object.as_heap_ptr() as usize)));
-    drop(owned);
-    free_transient_objects(&heap.objects);
-    // Release the session's own Vec/HashSet allocations before asking libc to
+    let objects = heap.take_owned_objects();
+    free_transient_objects(&objects);
+    drop(objects);
+    // Release the session's own allocations before asking libc to
     // return unused arena pages. The TLS borrow and object registry locks are
     // already released; no live object ownership changes at this boundary.
     drop(heap);
@@ -4517,7 +4535,6 @@ pub fn sandbox_heap_new() -> Option<SandboxHeap> {
     Some(SandboxHeap(SessionHeap {
         id,
         alloc_depth: 1,
-        objects: Vec::new(),
         owned: Default::default(),
         inbox,
         inbox_reg: Some(inbox_reg),
@@ -4541,11 +4558,8 @@ pub fn sandbox_heap_free(heap: SandboxHeap) {
     let mut heap = heap.0;
     heap.inbox_reg.take();
     heap.drain_pending();
-    let owned = std::mem::take(&mut heap.owned);
-    heap.objects
-        .retain(|object| object.is_heap() && owned.contains(&(object.as_heap_ptr() as usize)));
-    drop(owned);
-    free_transient_objects(&heap.objects);
+    let objects = heap.take_owned_objects();
+    free_transient_objects(&objects);
     drop(heap);
 }
 
@@ -5653,6 +5667,23 @@ pub(crate) fn text_is_ascii_memo(string: RuntimeValue, bytes: &[u8]) -> bool {
 
 #[inline]
 pub(crate) fn text_cp_len_memo(string: RuntimeValue, bytes: &[u8]) -> usize {
+    if let Some(str_ptr) = get_typed_ptr::<RuntimeString>(string, HeapObjectType::String) {
+        unsafe {
+            let cached = (*str_ptr).cp_len.load(std::sync::atomic::Ordering::Relaxed);
+            if cached >= 0 {
+                return cached as usize;
+            }
+            let cp = if text_is_ascii_memo(string, bytes) {
+                bytes.len()
+            } else {
+                bytes.iter().filter(|b| (**b & 0xC0) != 0x80).count()
+            };
+            if let Ok(cp_i64) = i64::try_from(cp) {
+                (*str_ptr).cp_len.store(cp_i64, std::sync::atomic::Ordering::Relaxed);
+            }
+            return cp;
+        }
+    }
     if text_is_ascii_memo(string, bytes) {
         return bytes.len();
     }
@@ -5666,20 +5697,33 @@ pub(crate) fn text_cp_len_memo(string: RuntimeValue, bytes: &[u8]) -> usize {
 /// non-text receiver, matching `rt_string_len` and `rt_len`.
 #[no_mangle]
 pub extern "C" fn rt_string_char_count(string: RuntimeValue) -> i64 {
-    let len = rt_string_len(string);
-    if len < 0 {
-        return -1;
+    let str_ptr = as_typed_ptr!(string, HeapObjectType::String, RuntimeString, -1);
+    unsafe {
+        let cached = (*str_ptr).cp_len.load(std::sync::atomic::Ordering::Relaxed);
+        if cached >= 0 {
+            return cached;
+        }
+        let len = (*str_ptr).len;
+        if len == 0 {
+            (*str_ptr).cp_len.store(0, std::sync::atomic::Ordering::Relaxed);
+            return 0;
+        }
+        // Count lead bytes on the RAW bytes, like the C runtime's
+        // `spl_core_string_cp_len`: a byte-offset `substring`/`slice` that cuts
+        // inside a code point yields text that is not valid UTF-8, and its
+        // `len()` must not be the -1 "not text" answer.
+        let bytes = (*str_ptr).as_bytes();
+        let cp = if text_is_ascii_memo(string, bytes) {
+            bytes.len()
+        } else {
+            bytes.iter().filter(|b| (**b & 0xC0) != 0x80).count()
+        };
+        if let Ok(cp_i64) = i64::try_from(cp) {
+            (*str_ptr).cp_len.store(cp_i64, std::sync::atomic::Ordering::Relaxed);
+            return cp_i64;
+        }
+        cp as i64
     }
-    let data = rt_string_data(string);
-    if len == 0 || data.is_null() {
-        return 0;
-    }
-    // Count lead bytes on the RAW bytes, like the C runtime's
-    // `spl_core_string_cp_len`: a byte-offset `substring`/`slice` that cuts
-    // inside a code point yields text that is not valid UTF-8, and its
-    // `len()` must not be the -1 "not text" answer.
-    let bytes = unsafe { std::slice::from_raw_parts(data, len as usize) };
-    text_cp_len_memo(string, bytes) as i64
 }
 
 /// `to_digit` on a one-character text (ADR-005): `Some(0..=9)` for an ASCII
@@ -8043,7 +8087,7 @@ pub extern "C" fn rt_slice(collection: RuntimeValue, start: i64, end: i64, step:
                 // `s[i]` and `index_of` use. ASCII text (one word-wise scan)
                 // keeps byte == code point, so the copy below is unchanged.
                 let ascii = text_is_ascii_memo(collection, src);
-                let len = if ascii { byte_len } else { text_cp_len_bytes(src) as i64 };
+                let len = if ascii { byte_len } else { text_cp_len_memo(collection, src) as i64 };
                 let start = normalize_index(start, len).max(0).min(len);
                 let end = normalize_index(end, len).max(0).min(len);
 
@@ -11465,6 +11509,30 @@ mod text_len_slice_codepoint_tests {
     }
 
     #[test]
+    fn non_ascii_len_caches_cp_count_after_first_call() {
+        for (unit, count) in [("\u{e9}", 1024usize), ("\u{1F600}", 70_000usize)] {
+            let owned = unit.repeat(count);
+            let rv = t(&owned);
+            let ptr = get_typed_ptr::<RuntimeString>(rv, HeapObjectType::String).unwrap();
+            unsafe {
+                assert_eq!(
+                    (*ptr).cp_len.load(std::sync::atomic::Ordering::Relaxed),
+                    STRING_CP_LEN_UNCOMPUTED
+                );
+            }
+            assert_eq!(rt_string_char_count(rv), count as i64);
+            unsafe {
+                assert_eq!(
+                    (*ptr).cp_len.load(std::sync::atomic::Ordering::Relaxed),
+                    count as i64
+                );
+            }
+            assert_eq!(rt_string_char_count(rv), count as i64);
+            assert_eq!(rt_len(rv), count as i64);
+        }
+    }
+
+    #[test]
     fn ascii_len_fast_path_is_unchanged() {
         let s = t("hello world");
         assert_eq!(rt_string_char_count(s), 11);
@@ -11780,6 +11848,28 @@ mod transient_scope_stale_entry_tests {
             assert!(!scope.objects.iter().any(|o| o.is_heap() && o.as_heap_ptr() as usize == addr));
         });
         assert!(rt_transient_array_scope_end());
+    }
+
+    /// Session end must free in a reproducible order: ascending address,
+    /// not the per-process-seeded hash-set order. Freed-object bookkeeping
+    /// is pinned by tests/session_heap_freed_object_bytes.rs (net bytes).
+    #[test]
+    fn session_end_frees_in_address_order() {
+        let session = rt_session_heap_begin();
+        assert_ne!(session, 0);
+        let live: Vec<RuntimeValue> = (0..512).map(|_| rt_array_new(4)).collect();
+        let taken = SESSION_HEAP.with(|slot| slot.borrow_mut().as_mut().unwrap().take_owned_objects());
+        assert!(
+            taken.windows(2).all(|pair| pair[0].to_raw() < pair[1].to_raw()),
+            "session-end objects must come back in ascending address order"
+        );
+        let mut expected: Vec<u64> = live.iter().map(|value| value.to_raw()).collect();
+        expected.sort_unstable();
+        let got: Vec<u64> = taken.iter().map(|value| value.to_raw()).collect();
+        assert_eq!(got, expected);
+        free_transient_objects(&taken);
+        assert!(rt_session_heap_end(session));
+        assert!(!super::super::heap::is_registered_heap_ptr(live[0].as_heap_ptr()));
     }
 }
 

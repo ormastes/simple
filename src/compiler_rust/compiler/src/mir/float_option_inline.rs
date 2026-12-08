@@ -99,8 +99,15 @@ pub fn apply_float_option_inline_to_module(
     if disabled() {
         return stats;
     }
+    let mut scratch: Vec<MirInst> = Vec::new();
+    let mut addrs: Vec<Option<VReg>> = Vec::new();
     for func in functions.iter_mut() {
-        stats.merge(apply_float_option_inline(func, registry));
+        stats.merge(apply_float_option_inline_with_scratch(
+            func,
+            registry,
+            &mut scratch,
+            &mut addrs,
+        ));
     }
     stats
 }
@@ -117,12 +124,23 @@ fn call(dest: VReg, name: &str, args: Vec<VReg>) -> MirInst {
     }
 }
 
+fn alloc_vreg(next_vreg: &mut u32) -> VReg {
+    let reg = VReg(*next_vreg);
+    *next_vreg += 1;
+    reg
+}
+
 /// Address vreg of a hidden local, emitted once per block.
-fn hidden_addr(func: &mut MirFunction, out: &mut Vec<MirInst>, addrs: &mut [Option<VReg>], local: usize) -> VReg {
+fn hidden_addr(
+    next_vreg: &mut u32,
+    out: &mut Vec<MirInst>,
+    addrs: &mut [Option<VReg>],
+    local: usize,
+) -> VReg {
     if let Some(existing) = addrs[local] {
         return existing;
     }
-    let dest = func.new_vreg();
+    let dest = alloc_vreg(next_vreg);
     out.push(MirInst::LocalAddr {
         dest,
         local_index: local,
@@ -131,17 +149,26 @@ fn hidden_addr(func: &mut MirFunction, out: &mut Vec<MirInst>, addrs: &mut [Opti
     dest
 }
 
-fn const_int(func: &mut MirFunction, out: &mut Vec<MirInst>, value: i64) -> VReg {
-    let dest = func.new_vreg();
+fn const_int(next_vreg: &mut u32, out: &mut Vec<MirInst>, value: i64) -> VReg {
+    let dest = alloc_vreg(next_vreg);
     out.push(MirInst::ConstInt { dest, value });
+    dest
+}
+
+fn cached_const(next_vreg: &mut u32, out: &mut Vec<MirInst>, slot: &mut Option<VReg>, value: i64) -> VReg {
+    if let Some(existing) = *slot {
+        return existing;
+    }
+    let dest = const_int(next_vreg, out, value);
+    *slot = Some(dest);
     dest
 }
 
 /// `tag | 8`: ask `rt_option_float_pack` for the erased payload form (a boxed
 /// float, or nil) instead of the one-word optional.
-fn erased_tag(func: &mut MirFunction, out: &mut Vec<MirInst>, tag: VReg) -> VReg {
-    let flag = const_int(func, out, 8);
-    let erased = func.new_vreg();
+fn erased_tag(next_vreg: &mut u32, out: &mut Vec<MirInst>, tag: VReg) -> VReg {
+    let flag = const_int(next_vreg, out, 8);
+    let erased = alloc_vreg(next_vreg);
     out.push(MirInst::BinOp {
         dest: erased,
         op: BinOp::BitOr,
@@ -208,6 +235,17 @@ struct Forms {
 
 /// Run the rewrite over one function.
 pub fn apply_float_option_inline(func: &mut MirFunction, registry: &TypeRegistry) -> FloatOptionInlineStats {
+    let mut scratch = Vec::new();
+    let mut addrs = Vec::new();
+    apply_float_option_inline_with_scratch(func, registry, &mut scratch, &mut addrs)
+}
+
+fn apply_float_option_inline_with_scratch(
+    func: &mut MirFunction,
+    registry: &TypeRegistry,
+    scratch: &mut Vec<MirInst>,
+    addrs: &mut Vec<Option<VReg>>,
+) -> FloatOptionInlineStats {
     let mut stats = FloatOptionInlineStats::default();
     if disabled()
         || func.blocks.is_empty()
@@ -618,6 +656,7 @@ pub fn apply_float_option_inline(func: &mut MirFunction, registry: &TypeRegistry
     };
 
     let mut consumed = vec![false; vreg_bound];
+    let mut next_vreg = func.new_vreg().0;
     for block_index in 0..func.blocks.len() {
         // Leave blocks that touch no pair local as they are.
         let touched = func.blocks[block_index].instructions.iter().any(|inst| match inst {
@@ -630,24 +669,29 @@ pub fn apply_float_option_inline(func: &mut MirFunction, registry: &TypeRegistry
         if !touched {
             continue;
         }
-        let old = std::mem::take(&mut func.blocks[block_index].instructions);
-        let mut out: Vec<MirInst> = Vec::with_capacity(old.len());
-        // One address vreg per hidden local per block.
-        let mut addrs: Vec<Option<VReg>> = vec![None; total_locals];
-        for inst in old {
+        // Reuse the block's existing Vec<MirInst> buffer in place and share a
+        // single scratch/addrs buffer across blocks and functions.
+        addrs.resize(total_locals, None);
+        addrs.fill(None);
+        let mut zero_vreg: Option<VReg> = None;
+        let mut mask3_vreg: Option<VReg> = None;
+        scratch.clear();
+        scratch.extend(func.blocks[block_index].instructions.drain(..));
+        let out = &mut func.blocks[block_index].instructions;
+        for inst in scratch.drain(..) {
             match &inst {
                 MirInst::LocalAddr { dest, .. } if is_candidate_addr(dest) => {}
                 MirInst::Load { dest, .. } if pair_vregs.contains(dest) => {
                     let (tag, bits) = pair_vregs.get(dest).unwrap();
                     let orig_local = pair_local.get(dest).unwrap();
                     let (tag_local, bits_local) = hidden[orig_local].unwrap();
-                    let tag_addr = hidden_addr(func, &mut out, &mut addrs, tag_local);
+                    let tag_addr = hidden_addr(&mut next_vreg, out, addrs, tag_local);
                     out.push(MirInst::Load {
                         dest: tag,
                         addr: tag_addr,
                         ty: TypeId::I64,
                     });
-                    let bits_addr = hidden_addr(func, &mut out, &mut addrs, bits_local);
+                    let bits_addr = hidden_addr(&mut next_vreg, out, addrs, bits_local);
                     out.push(MirInst::Load {
                         dest: bits,
                         addr: bits_addr,
@@ -656,8 +700,8 @@ pub fn apply_float_option_inline(func: &mut MirFunction, registry: &TypeRegistry
                     if forms.needs_box[dest.0 as usize] {
                         // The word built at the store (a local read before
                         // any store has none: tag 0 packs to nil).
-                        let word_addr = hidden_addr(func, &mut out, &mut addrs, word_local[orig_local].unwrap());
-                        let word = func.new_vreg();
+                        let word_addr = hidden_addr(&mut next_vreg, out, addrs, word_local[orig_local].unwrap());
+                        let word = alloc_vreg(&mut next_vreg);
                         out.push(MirInst::Load {
                             dest: word,
                             addr: word_addr,
@@ -688,33 +732,38 @@ pub fn apply_float_option_inline(func: &mut MirFunction, registry: &TypeRegistry
                             // payload with a self-cast.
                             Some(Def::Some(payload)) if matches!(def_kind.get(&payload), Some(Def::F64Cast)) => {
                                 consumed[value.0 as usize] = true;
-                                (const_int(func, &mut out, 1), payload)
+                                (const_int(&mut next_vreg, out, 1), payload)
                             }
                             Some(Def::BoxFloat(float)) => {
                                 consumed[value.0 as usize] = true;
-                                let bits = func.new_vreg();
+                                let bits = alloc_vreg(&mut next_vreg);
                                 out.push(MirInst::Cast {
                                     dest: bits,
                                     source: float,
                                     from_ty: TypeId::F64,
                                     to_ty: TypeId::F64,
                                 });
-                                (const_int(func, &mut out, 2), bits)
+                                (const_int(&mut next_vreg, out, 2), bits)
                             }
                             kind @ (Some(Def::Nil) | Some(Def::NoneEnum)) => {
                                 let none_enum = matches!(kind, Some(Def::NoneEnum));
                                 if none_enum {
                                     consumed[value.0 as usize] = true;
                                 }
-                                let bits = func.new_vreg();
+                                let bits = alloc_vreg(&mut next_vreg);
                                 out.push(MirInst::ConstFloat { dest: bits, value: 0.0 });
-                                (const_int(func, &mut out, if none_enum { 4 } else { 0 }), bits)
+                                let tag = if none_enum {
+                                    const_int(&mut next_vreg, out, 4)
+                                } else {
+                                    cached_const(&mut next_vreg, out, &mut zero_vreg, 0)
+                                };
+                                (tag, bits)
                             }
                             // Any other one-word form: classify and read once.
                             _ => {
-                                let tag = func.new_vreg();
-                                let raw = func.new_vreg();
-                                let bits = func.new_vreg();
+                                let tag = alloc_vreg(&mut next_vreg);
+                                let raw = alloc_vreg(&mut next_vreg);
+                                let bits = alloc_vreg(&mut next_vreg);
                                 word = Some(*value);
                                 out.push(call(tag, "rt_option_float_tag", vec![*value]));
                                 out.push(call(raw, "rt_option_float_bits", vec![*value]));
@@ -740,13 +789,13 @@ pub fn apply_float_option_inline(func: &mut MirFunction, registry: &TypeRegistry
                     {
                         word = Some(*value);
                     }
-                    let tag_addr = hidden_addr(func, &mut out, &mut addrs, tag_local);
+                    let tag_addr = hidden_addr(&mut next_vreg, out, addrs, tag_local);
                     out.push(MirInst::Store {
                         addr: tag_addr,
                         value: tag,
                         ty: TypeId::I64,
                     });
-                    let bits_addr = hidden_addr(func, &mut out, &mut addrs, bits_local);
+                    let bits_addr = hidden_addr(&mut next_vreg, out, addrs, bits_local);
                     out.push(MirInst::Store {
                         addr: bits_addr,
                         value: bits,
@@ -756,13 +805,13 @@ pub fn apply_float_option_inline(func: &mut MirFunction, registry: &TypeRegistry
                         let word = match word {
                             Some(word) => word,
                             None => {
-                                let none = const_int(func, &mut out, 0);
-                                let boxed = func.new_vreg();
+                                let none = cached_const(&mut next_vreg, out, &mut zero_vreg, 0);
+                                let boxed = alloc_vreg(&mut next_vreg);
                                 out.push(call(boxed, "rt_option_float_pack", vec![none, tag, bits]));
                                 boxed
                             }
                         };
-                        let word_addr = hidden_addr(func, &mut out, &mut addrs, word_index);
+                        let word_addr = hidden_addr(&mut next_vreg, out, addrs, word_index);
                         out.push(MirInst::Store {
                             addr: word_addr,
                             value: word,
@@ -780,15 +829,15 @@ pub fn apply_float_option_inline(func: &mut MirFunction, registry: &TypeRegistry
                     match target.name() {
                         name @ ("rt_is_some" | "rt_is_none") => {
                             // Presence is the tag alone: `(tag & 3) != 0`.
-                            let mask = const_int(func, &mut out, 3);
-                            let present = func.new_vreg();
+                            let mask = cached_const(&mut next_vreg, out, &mut mask3_vreg, 3);
+                            let present = alloc_vreg(&mut next_vreg);
                             out.push(MirInst::BinOp {
                                 dest: present,
                                 op: BinOp::BitAnd,
                                 left: tag,
                                 right: mask,
                             });
-                            let zero = const_int(func, &mut out, 0);
+                            let zero = cached_const(&mut next_vreg, out, &mut zero_vreg, 0);
                             out.push(MirInst::BinOp {
                                 dest: *dest,
                                 op: if name == "rt_is_some" { BinOp::NotEq } else { BinOp::Eq },
@@ -800,8 +849,8 @@ pub fn apply_float_option_inline(func: &mut MirFunction, registry: &TypeRegistry
                             out.push(MirInst::Copy { dest: *dest, src: bits });
                         }
                         "rt_unwrap_or_self" if is_read && forms.erased_payload[dest.0 as usize] => {
-                            let tag = erased_tag(func, &mut out, tag);
-                            let no_word = const_int(func, &mut out, 0);
+                            let tag = erased_tag(&mut next_vreg, out, tag);
+                            let no_word = cached_const(&mut next_vreg, out, &mut zero_vreg, 0);
                             out.push(call(*dest, "rt_option_float_pack", vec![no_word, tag, bits]));
                         }
                         "rt_unwrap_or_self" if is_read && !forms.kept_payload[dest.0 as usize] => {}
@@ -820,9 +869,8 @@ pub fn apply_float_option_inline(func: &mut MirFunction, registry: &TypeRegistry
                 _ => out.push(inst),
             }
         }
-        out.shrink_to_fit();
-        func.blocks[block_index].instructions = out;
     }
+    func.set_vreg_counter(next_vreg);
 
     // Drop producers whose only consumer was a pair store.
     if consumed.iter().any(|&c| c) {
@@ -1037,5 +1085,70 @@ fn f(x: f64) -> f64:
             }
         }
         assert_eq!(packs, 2, "one cache lookup per escaping read");
+    }
+
+    #[test]
+    fn rewrites_blocks_in_place_and_hoists_presence_constants() {
+        let mut registry = TypeRegistry::new();
+        let f64_opt_ty = registry.register_optional(TypeId::F64);
+        let mut func = MirFunction::new("opt_probe".to_string(), TypeId::BOOL, crate::mir::Visibility::Public);
+        func.locals.push(MirLocal {
+            name: "c".to_string(),
+            ty: f64_opt_ty,
+            kind: LocalKind::Local,
+            is_ghost: false,
+        });
+        let addr = func.new_vreg();
+        let none_v = func.new_vreg();
+        let r1 = func.new_vreg();
+        let p1 = func.new_vreg();
+        let r2 = func.new_vreg();
+        let p2 = func.new_vreg();
+        let mut insts = Vec::with_capacity(64);
+        insts.push(MirInst::LocalAddr {
+            dest: addr,
+            local_index: 0,
+        });
+        insts.push(MirInst::OptionNone { dest: none_v });
+        insts.push(MirInst::Store {
+            addr,
+            value: none_v,
+            ty: f64_opt_ty,
+        });
+        insts.push(MirInst::Load {
+            dest: r1,
+            addr,
+            ty: f64_opt_ty,
+        });
+        insts.push(call(p1, "rt_is_some", vec![r1]));
+        insts.push(MirInst::Load {
+            dest: r2,
+            addr,
+            ty: f64_opt_ty,
+        });
+        insts.push(call(p2, "rt_is_none", vec![r2]));
+        func.blocks[0].instructions = insts;
+        func.blocks[0].terminator = super::super::blocks::Terminator::Return(Some(p2));
+
+        let ptr_before = func.blocks[0].instructions.as_ptr();
+        let stats = apply_float_option_inline_to_module(std::slice::from_mut(&mut func), &registry);
+        assert_eq!(stats.locals_inlined, 1);
+        assert_eq!(
+            func.blocks[0].instructions.as_ptr(),
+            ptr_before,
+            "touched block with sufficient capacity must reuse buffer in place"
+        );
+        let const_zeros = func.blocks[0]
+            .instructions
+            .iter()
+            .filter(|i| matches!(i, MirInst::ConstInt { value: 0, .. }))
+            .count();
+        let const_threes = func.blocks[0]
+            .instructions
+            .iter()
+            .filter(|i| matches!(i, MirInst::ConstInt { value: 3, .. }))
+            .count();
+        assert_eq!(const_zeros, 1, "zero presence constant must be hoisted once per block");
+        assert_eq!(const_threes, 1, "mask3 presence constant must be hoisted once per block");
     }
 }

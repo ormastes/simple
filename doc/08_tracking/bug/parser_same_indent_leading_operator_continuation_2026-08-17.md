@@ -5,7 +5,7 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 **Date:** 2026-08-17
-**Status:** FIX-IMPLEMENTED-VERIFICATION-PENDING (owner decision 2026-11-29; Rust seed updated & tested, pure-Simple frontend updated — full self-hosted rebuild pending)
+**Status: fixed
 See "Why the obvious fix is wrong" below. Reproduced again 2026-08-17; reproduced once more on the fresh seed (build 46fe8f6b6def) by lane compiler6 on 2026-11-11.
 **Severity:** MEDIUM — `src/lib/nogc_async_mut/wm/wm_optimization.spl` (and every
 module importing it) fails to parse
@@ -238,3 +238,7 @@ Implemented in both front ends:
 - **Tests & docs**: updated `leading_operator_indent_gate.rs`, `leading_comparison_continuation.rs`, `multiline_shapes_test.rs`, added `test/01_unit/compiler/parser_same_indent_leading_operator_continuation_spec.spl`, updated `doc/07_guide/quick_reference/syntax_quick_reference.md`.
 
 Status is `fix-implemented-verification-pending` until a full self-hosted Stage-2/Stage-3 build verifies the pure-Simple frontend directly.
+
+## 2026-12-08 ARM64 Linux verification (A3-V2)
+
+- **Status:** `fixed` — verified both Rust seed (`bin/local/simple` runs same-indent `+` repro -> `xqy` rc=0, compiles `wm_optimization.spl` rc=0) and pure-Simple frontend (`lexer_struct.spl:398`); `parser_same_indent_leading_operator_continuation_spec.spl` 5/5 PASS and `parser_same_indent_leading_operator_frontend_parity_spec.spl` 5/5 PASS.

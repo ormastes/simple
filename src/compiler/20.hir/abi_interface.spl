@@ -223,11 +223,14 @@ impl HirAbiInterfaceEncoderV1:
         var ordinal = 0
         for raw_field in fields:
             val field: HirField = raw_field
+            val req_bit = if field.has_default or abi_field_type_is_optional_v1(field.type_): 0 else: 1
             rows.push(canon_seq([
                 canon_field("ordinal", canon_nat(ordinal)),
                 canon_field("name", canon_str(field.name)),
                 canon_field("type", self.type_identity(field.type_)),
                 canon_field("public", canon_nat(if field.is_public: 1 else: 0)),
+                canon_field("has-default", canon_nat(if field.has_default: 1 else: 0)),
+                canon_field("required", canon_nat(req_bit)),
                 canon_field("volatile", canon_nat(if field.is_volatile: 1 else: 0)),
                 canon_field("bits", canon_str(if field.has_bits_attr: field.bits_width.to_text() else: "none")),
                 canon_field("fixed-address", canon_str(if field.has_fixed_address: field.fixed_address.to_text() else: "none"))
@@ -439,3 +442,479 @@ pub fn hir_abi_function_digest_v1(module: HirModule, function: HirFunction) -> R
     if encoder.error != "":
         return Err(encoder.error)
     Ok(sha256_text(canon_field("simple/function-abi/v1", identity)))
+
+pub val HIR_INTERFACE_SCHEMA_HEADER_V1 = "simple.hir-iface-schema/v1"
+
+# reason: cached ABI field schema carrier preserves default and requiredness bits
+@allow(primitive_api)
+pub struct HirCtorFieldSchemaV1:
+    name: text
+    has_default: bool
+    required: bool
+    type_identity: text
+    has_default_known: bool
+    required_known: bool
+
+# reason: cached ABI constructor schema carrier preserves visibility and async flags
+@allow(primitive_api)
+pub struct HirCtorSchemaV1:
+    name: text
+    kind: text
+    effective_public: bool
+    async_enabled: bool
+    async_fields: [text]
+    tree: text
+    fields: [HirCtorFieldSchemaV1]
+    schema_facts_present: bool
+
+# reason: cached ABI callable readiness carrier preserves schema completeness flag
+@allow(primitive_api)
+pub struct HirCallableReadinessSchemaV1:
+    name: text
+    requires_ready_fields: [text]
+    param_names: [text]
+    schema_facts_present: bool
+
+# reason: cached ABI schema bundle carries version and completeness metadata
+@allow(primitive_api)
+pub struct HirInterfaceSchemaBundleV1:
+    schema_version: i64
+    module_name: text
+    constructors: [HirCtorSchemaV1]
+    callables: [HirCallableReadinessSchemaV1]
+    schema_facts_present: bool
+
+fn abi_field_type_is_optional_v1(ty: HirType) -> bool:
+    match ty.kind:
+        case HirTypeKind.Optional(_): true
+        case _: false
+
+fn _iface_escape_text(raw: text) -> text:
+    var out = ""
+    var i = 0
+    while i < raw.len():
+        val ch = raw[i:i + 1]
+        if ch == "\\": out = out + "\\\\"
+        elif ch == "\"": out = out + "\\\""
+        elif ch == "\n": out = out + "\\n"
+        elif ch == "\t": out = out + "\\t"
+        else: out = out + ch
+        i = i + 1
+    out
+
+fn _iface_unescape_text(raw: text) -> text:
+    var out = ""
+    var i = 0
+    while i < raw.byte_len():
+        val ch = raw.substring(i, i + 1)
+        if ch == "\\" and i + 1 < raw.byte_len():
+            val nxt = raw.substring(i + 1, i + 2)
+            if nxt == "n": out = out + "\n"
+            elif nxt == "t": out = out + "\t"
+            else: out = out + nxt
+            i = i + 2
+        else:
+            out = out + ch
+            i = i + 1
+    out
+
+fn _iface_escape_csv_item(raw: text) -> text:
+    var out = ""
+    var i = 0
+    while i < raw.byte_len():
+        val ch = raw.substring(i, i + 1)
+        if ch == "\\": out = out + "\\\\"
+        elif ch == "\"": out = out + "\\\""
+        elif ch == ",": out = out + "\\,"
+        elif ch == "\n": out = out + "\\n"
+        elif ch == "\t": out = out + "\\t"
+        else: out = out + ch
+        i = i + 1
+    out
+
+fn _iface_split_csv(raw: text) -> [text]:
+    if raw == "":
+        return []
+    var items: [text] = []
+    var current = ""
+    var i = 0
+    while i < raw.byte_len():
+        val ch = raw.substring(i, i + 1)
+        if ch == "\\" and i + 1 < raw.byte_len():
+            current = current + raw.substring(i, i + 2)
+            i = i + 2
+        elif ch == ",":
+            if current != "":
+                items.push(_iface_unescape_text(current))
+                current = ""
+            i = i + 1
+        else:
+            current = current + ch
+            i = i + 1
+    if current != "":
+        items.push(_iface_unescape_text(current))
+    items
+
+fn _iface_join_csv(items: [text]) -> text:
+    var escaped: [text] = []
+    for item in items:
+        escaped.push(_iface_escape_csv_item(item))
+    escaped.join(",")
+
+fn _iface_find_attr_marker(line: text, marker: text) -> i64:
+    var start = 0
+    while start <= line.byte_len() - marker.byte_len():
+        val sub = line.substring(start)
+        val rel = sub.index_of(marker)
+        if rel < 0:
+            return -1
+        val idx = start + rel
+        if idx == 0:
+            return idx
+        val prev = line.substring(idx - 1, idx)
+        if prev == " " or prev == "\t":
+            return idx
+        start = idx + 1
+    -1
+
+fn _iface_extract_attr_str(line: text, key: text) -> text?:
+    val marker = key + "=\""
+    val idx = _iface_find_attr_marker(line, marker)
+    if idx < 0:
+        return None
+    var pos = idx + marker.byte_len()
+    var raw = ""
+    while pos < line.byte_len():
+        val ch = line.substring(pos, pos + 1)
+        if ch == "\\":
+            if pos + 1 >= line.byte_len():
+                return None
+            raw = raw + line.substring(pos, pos + 2)
+            pos = pos + 2
+        elif ch == "\"":
+            return Some(_iface_unescape_text(raw))
+        else:
+            raw = raw + ch
+            pos = pos + 1
+    None
+
+fn _iface_extract_attr_bit(line: text, key: text) -> bool?:
+    val marker = key + "="
+    val idx = _iface_find_attr_marker(line, marker)
+    if idx < 0:
+        return None
+    val start = idx + marker.byte_len()
+    if start >= line.byte_len():
+        return None
+    val ch = line.substring(start, start + 1)
+    if ch == "1":
+        return Some(true)
+    if ch == "0":
+        return Some(false)
+    None
+
+fn _iface_parse_nat_text(digits: text) -> i64?:
+    if digits == "":
+        return None
+    var acc: i64 = 0
+    var i = 0
+    while i < digits.byte_len():
+        val ch = digits.substring(i, i + 1)
+        if ch < "0" or ch > "9":
+            return None
+        val d = if ch == "0": 0
+            elif ch == "1": 1
+            elif ch == "2": 2
+            elif ch == "3": 3
+            elif ch == "4": 4
+            elif ch == "5": 5
+            elif ch == "6": 6
+            elif ch == "7": 7
+            elif ch == "8": 8
+            else: 9
+        acc = acc * 10 + d
+        i = i + 1
+    Some(acc)
+
+fn _iface_extract_attr_nat(line: text, key: text) -> i64?:
+    val marker = key + "="
+    val idx = _iface_find_attr_marker(line, marker)
+    if idx < 0:
+        return None
+    var pos = idx + marker.byte_len()
+    var digits = ""
+    while pos < line.byte_len():
+        val ch = line.substring(pos, pos + 1)
+        if ch >= "0" and ch <= "9":
+            digits = digits + ch
+            pos = pos + 1
+        else:
+            break
+    _iface_parse_nat_text(digits)
+
+pub fn hir_interface_schema_from_module_v1(
+    module: HirModule,
+    async_classes: Dict<text, (bool, [text], text)>,
+    effective_public_by_name: Dict<text, bool>,
+    callable_readiness: Dict<text, [text]>
+) -> Result<HirInterfaceSchemaBundleV1, text>:
+    var encoder = HirAbiInterfaceEncoderV1.new(module)
+    var constructors: [HirCtorSchemaV1] = []
+    var ctor_names: [text] = []
+    var ctor_by_name: Dict<text, HirCtorSchemaV1> = {}
+    val class_keys: [SymbolId] = module.classes.keys()
+    for dk in class_keys:
+        var class_absent = false
+        unsafe:
+            class_absent = module.classes[dk] == nil
+        if class_absent:
+            continue
+        val cls: HirClass = module.classes[dk]
+        var fields: [HirCtorFieldSchemaV1] = []
+        for raw_field in cls.fields:
+            val f: HirField = raw_field
+            val req = (not f.has_default) and (not abi_field_type_is_optional_v1(f.type_))
+            val ty_id = encoder.type_identity(f.type_)
+            if encoder.error != "":
+                return Err(encoder.error + ":class=" + cls.name + "." + f.name)
+            fields.push(HirCtorFieldSchemaV1(
+                name: f.name, has_default: f.has_default, required: req,
+                type_identity: ty_id, has_default_known: true, required_known: true))
+        var async_enabled = false
+        var async_fields: [text] = []
+        var tree = ""
+        if async_classes.contains_key(cls.name):
+            val entry = async_classes[cls.name]
+            async_enabled = entry.0
+            async_fields = entry.1
+            tree = entry.2
+        val eff_pub = if effective_public_by_name.contains_key(cls.name):
+            effective_public_by_name[cls.name]
+        else:
+            cls.is_public
+        ctor_by_name[cls.name] = HirCtorSchemaV1(
+            name: cls.name, kind: "class", effective_public: eff_pub,
+            async_enabled: async_enabled, async_fields: async_fields,
+            tree: tree, fields: fields, schema_facts_present: true)
+        ctor_names.push(cls.name)
+    val struct_keys: [SymbolId] = module.structs.keys()
+    for dk in struct_keys:
+        var struct_absent = false
+        unsafe:
+            struct_absent = module.structs[dk] == nil
+        if struct_absent:
+            continue
+        val st: HirStruct = module.structs[dk]
+        var fields: [HirCtorFieldSchemaV1] = []
+        for raw_field in st.fields:
+            val f: HirField = raw_field
+            val req = (not f.has_default) and (not abi_field_type_is_optional_v1(f.type_))
+            val ty_id = encoder.type_identity(f.type_)
+            if encoder.error != "":
+                return Err(encoder.error + ":struct=" + st.name + "." + f.name)
+            fields.push(HirCtorFieldSchemaV1(
+                name: f.name, has_default: f.has_default, required: req,
+                type_identity: ty_id, has_default_known: true, required_known: true))
+        val eff_pub = if effective_public_by_name.contains_key(st.name):
+            effective_public_by_name[st.name]
+        else:
+            st.is_public
+        ctor_by_name[st.name] = HirCtorSchemaV1(
+            name: st.name, kind: "struct", effective_public: eff_pub,
+            async_enabled: false, async_fields: [], tree: "",
+            fields: fields, schema_facts_present: true)
+        ctor_names.push(st.name)
+    for cname in canonical_identity_sort_texts(ctor_names):
+        constructors.push(ctor_by_name[cname])
+    var callables: [HirCallableReadinessSchemaV1] = []
+    var fn_names: [text] = []
+    var fn_by_name: Dict<text, HirCallableReadinessSchemaV1> = {}
+    val fn_keys: [SymbolId] = module.functions.keys()
+    for dk in fn_keys:
+        var fn_absent = false
+        unsafe:
+            fn_absent = module.functions[dk] == nil
+        if fn_absent:
+            continue
+        val func: HirFunction = module.functions[dk]
+        if func.is_public:
+            var pnames: [text] = []
+            for raw_p in func.params:
+                val p: HirParam = raw_p
+                pnames.push(p.name)
+            val reqs = if callable_readiness.contains_key(func.name):
+                callable_readiness[func.name]
+            else:
+                []
+            fn_by_name[func.name] = HirCallableReadinessSchemaV1(
+                name: func.name, requires_ready_fields: reqs,
+                param_names: pnames, schema_facts_present: true)
+            fn_names.push(func.name)
+    for fname in canonical_identity_sort_texts(fn_names):
+        callables.push(fn_by_name[fname])
+    Ok(HirInterfaceSchemaBundleV1(
+        schema_version: 1, module_name: module.name,
+        constructors: constructors, callables: callables,
+        schema_facts_present: true))
+
+pub fn hir_interface_schema_encode_v1(bundle: HirInterfaceSchemaBundleV1) -> text:
+    var lines: [text] = [
+        "schema: \"" + HIR_INTERFACE_SCHEMA_HEADER_V1 + "\"",
+        "schema_version: " + bundle.schema_version.to_text(),
+        "module: \"" + _iface_escape_text(bundle.module_name) + "\""
+    ]
+    for ctor in bundle.constructors:
+        val ep = if ctor.effective_public: "1" else: "0"
+        val ae = if ctor.async_enabled: "1" else: "0"
+        lines.push("ctor name=\"" + _iface_escape_text(ctor.name) +
+            "\" kind=\"" + _iface_escape_text(ctor.kind) +
+            "\" eff_pub=" + ep +
+            " async=" + ae +
+            " tree=\"" + _iface_escape_text(ctor.tree) +
+            "\" async_fields=\"" + _iface_join_csv(ctor.async_fields) +
+            "\" field_count=" + ctor.fields.len().to_text())
+        for f in ctor.fields:
+            val hd = if f.has_default: "1" else: "0"
+            val rq = if f.required: "1" else: "0"
+            lines.push("  field name=\"" + _iface_escape_text(f.name) +
+                "\" has_default=" + hd +
+                " required=" + rq +
+                " type=\"" + _iface_escape_text(f.type_identity) + "\"")
+    for fn_item in bundle.callables:
+        lines.push("callable name=\"" + _iface_escape_text(fn_item.name) +
+            "\" params=\"" + _iface_join_csv(fn_item.param_names) +
+            "\" requires_ready=\"" + _iface_join_csv(fn_item.requires_ready_fields) + "\"")
+    lines.join("\n")
+
+pub fn hir_interface_schema_decode_v1(raw: text) -> Result<HirInterfaceSchemaBundleV1, text>:
+    if raw.trim() == "":
+        return Err("legacy_interface_missing_schema_facts: empty schema")
+    var saw_schema = false
+    var version = 0
+    var module_name = ""
+    var constructors: [HirCtorSchemaV1] = []
+    var callables: [HirCallableReadinessSchemaV1] = []
+    var has_current_ctor = false
+    var cur_name = ""
+    var cur_kind = ""
+    var cur_eff_pub = false
+    var cur_async = false
+    var cur_tree = ""
+    var cur_async_fields: [text] = []
+    var cur_expected_fields: i64 = 0
+    var cur_fields: [HirCtorFieldSchemaV1] = []
+    for raw_line in raw.split("\n"):
+        val line = raw_line.trim()
+        if line == "":
+            continue
+        if line.starts_with("schema:"):
+            if not line.contains(HIR_INTERFACE_SCHEMA_HEADER_V1):
+                return Err("legacy_interface_missing_schema_facts: invalid schema header")
+            saw_schema = true
+        elif line.starts_with("schema_version:"):
+            val ver_txt = line.substring("schema_version:".byte_len()).trim()
+            if val parsed_ver = _iface_parse_nat_text(ver_txt):
+                version = parsed_ver
+            else:
+                return Err("legacy_interface_missing_schema_facts: missing schema_version")
+        elif line.starts_with("module:"):
+            val m_val = _iface_extract_attr_str(line, "module")
+            if m_val == None:
+                val rest = line.substring("module:".byte_len()).trim()
+                if rest.starts_with("\"") and rest.ends_with("\"") and rest.byte_len() >= 2:
+                    module_name = _iface_unescape_text(rest.substring(1, rest.byte_len() - 1))
+                else:
+                    return Err("legacy_interface_missing_schema_facts: malformed module header")
+            else:
+                module_name = m_val ?? ""
+        elif line.starts_with("ctor "):
+            if has_current_ctor:
+                if cur_fields.len() != cur_expected_fields:
+                    return Err("legacy_interface_missing_schema_facts: field_count mismatch on " + cur_name)
+                constructors.push(HirCtorSchemaV1(
+                    name: cur_name, kind: cur_kind, effective_public: cur_eff_pub,
+                    async_enabled: cur_async, async_fields: cur_async_fields,
+                    tree: cur_tree, fields: cur_fields, schema_facts_present: true))
+            val n_opt = _iface_extract_attr_str(line, "name")
+            val k_opt = _iface_extract_attr_str(line, "kind")
+            val ep_opt = _iface_extract_attr_bit(line, "eff_pub")
+            val ae_opt = _iface_extract_attr_bit(line, "async")
+            val tr_opt = _iface_extract_attr_str(line, "tree")
+            val af_opt = _iface_extract_attr_str(line, "async_fields")
+            val fc_opt = _iface_extract_attr_nat(line, "field_count")
+            if n_opt == None or k_opt == None or ep_opt == None or ae_opt == None or tr_opt == None or af_opt == None or fc_opt == None:
+                return Err("legacy_interface_missing_schema_facts: incomplete constructor entry")
+            has_current_ctor = true
+            cur_name = n_opt ?? ""
+            cur_kind = k_opt ?? ""
+            cur_eff_pub = ep_opt ?? false
+            cur_async = ae_opt ?? false
+            cur_tree = tr_opt ?? ""
+            cur_async_fields = _iface_split_csv(af_opt ?? "")
+            cur_expected_fields = fc_opt ?? 0
+            cur_fields = []
+        elif line.starts_with("field "):
+            if not has_current_ctor:
+                return Err("legacy_interface_missing_schema_facts: orphan field entry")
+            val fn_opt = _iface_extract_attr_str(line, "name")
+            val hd_opt = _iface_extract_attr_bit(line, "has_default")
+            val rq_opt = _iface_extract_attr_bit(line, "required")
+            val ty_opt = _iface_extract_attr_str(line, "type")
+            if fn_opt == None or hd_opt == None or rq_opt == None or ty_opt == None:
+                return Err("legacy_interface_missing_schema_facts: missing field default or requiredness")
+            cur_fields.push(HirCtorFieldSchemaV1(
+                name: fn_opt ?? "", has_default: hd_opt ?? false,
+                required: rq_opt ?? true, type_identity: ty_opt ?? "",
+                has_default_known: true, required_known: true))
+        elif line.starts_with("callable "):
+            val cn_opt = _iface_extract_attr_str(line, "name")
+            val pr_opt = _iface_extract_attr_str(line, "params")
+            val rr_opt = _iface_extract_attr_str(line, "requires_ready")
+            if cn_opt == None or pr_opt == None or rr_opt == None:
+                return Err("legacy_interface_missing_schema_facts: incomplete callable readiness entry")
+            callables.push(HirCallableReadinessSchemaV1(
+                name: cn_opt ?? "", requires_ready_fields: _iface_split_csv(rr_opt ?? ""),
+                param_names: _iface_split_csv(pr_opt ?? ""), schema_facts_present: true))
+        else:
+            return Err("legacy_interface_missing_schema_facts: unrecognized schema line")
+    if has_current_ctor:
+        if cur_fields.len() != cur_expected_fields:
+            return Err("legacy_interface_missing_schema_facts: field_count mismatch on " + cur_name)
+        constructors.push(HirCtorSchemaV1(
+            name: cur_name, kind: cur_kind, effective_public: cur_eff_pub,
+            async_enabled: cur_async, async_fields: cur_async_fields,
+            tree: cur_tree, fields: cur_fields, schema_facts_present: true))
+    if not saw_schema or version != 1:
+        return Err("legacy_interface_missing_schema_facts: unsupported or missing schema version")
+    Ok(HirInterfaceSchemaBundleV1(
+        schema_version: version, module_name: module_name,
+        constructors: constructors, callables: callables,
+        schema_facts_present: true))
+
+# reason: validation predicate returns boolean presence or legacy-schema refusal reason
+@allow(primitive_api)
+pub fn hir_abi_interface_has_field_schema_v1(encoded_abi: text) -> Result<bool, text>:
+    if encoded_abi.trim() == "":
+        return Err("legacy_abi_interface_missing_field_schema: empty")
+    if not encoded_abi.contains(HIR_ABI_INTERFACE_DOMAIN_V1):
+        return Err("legacy_abi_interface_missing_field_schema: missing domain")
+    if encoded_abi.contains("F7:ordinal"):
+        val canon_rows = encoded_abi.split("F7:ordinal")
+        var ci = 1
+        while ci < canon_rows.len():
+            val crow = canon_rows[ci]
+            if not crow.contains("F11:has-defaultN") or not crow.contains("F8:requiredN"):
+                return Err("legacy_abi_interface_missing_field_schema: canonical field row lacks has-default/required")
+            ci = ci + 1
+    elif encoded_abi.contains("F6:fieldsQ") and not encoded_abi.contains("F6:fieldsQ0:"):
+        return Err("legacy_abi_interface_missing_field_schema: canonical non-empty fields lack ordinal")
+    val field_rows = encoded_abi.split("field(")
+    if encoded_abi.contains("ordinal(") and field_rows.len() <= 1:
+        return Err("legacy_abi_interface_missing_field_schema: ordinal row missing field framing")
+    var ri = 1
+    while ri < field_rows.len():
+        val row = field_rows[ri]
+        if not row.contains("ordinal(") or not row.contains("has-default(") or not row.contains("required("):
+            return Err("legacy_abi_interface_missing_field_schema: field row lacks ordinal/has-default/required")
+        ri = ri + 1
+    Ok(true)

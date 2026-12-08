@@ -38,3 +38,8 @@ accepted unless the owner extends the rule.
   `src/compiler/90.tools/fix/rules/impl_/lint_str_brace.spl`. Order:
   codemod (re-run the census to 0), then the flip, plus a spec that a
   malformed `{` is an error.
+
+
+## 2026-12-08 — ARM64 Linux P3 audit (a3-6)
+
+- Live-reproduced on ARM64 Linux (`bin/local/simple run` probe): `"a {x y} b"` prints `warning: W-STR-BRACE-001` and exits `0`. Promoting to error remains blocked on corpus-wide codemod; stays `open`.

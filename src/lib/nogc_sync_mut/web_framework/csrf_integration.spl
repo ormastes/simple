@@ -25,6 +25,7 @@ use std.http_server.types.{HttpRequestData}
 # digest. `hmac_sha256_bytes` is the only definition of its name in the tree.
 # See doc/08_tracking/bug/hmac_sha256_name_collision_wrong_digest_2026-08-18.md
 use std.common.crypto.hmac.{hmac_sha256_bytes}
+use std.common.crypto.constant_time.{constant_time_compare}
 use std.common.crypto.types.{crypto_text_to_bytes as text_to_bytes}
 
 # ============================================================================
@@ -77,34 +78,93 @@ fn verify_csrf_token(request: HttpRequestData, session_id: text, secret: text) -
     if method == "GET" or method == "HEAD" or method == "OPTIONS":
         return true
 
+    if session_id == "" or secret == "":
+        return false
+
     val expected = csrf_token_for_session(session_id, secret)
 
-    # Check form field
-    val form_token = request.params.get("_csrf_token") ?? ""
-    if form_token.len() > 0 and form_token == expected:
+    # Check form field (_csrf_token or _csrf)
+    var form_token = request.params.get("_csrf_token") ?? ""
+    if form_token == "":
+        form_token = request.params.get("_csrf") ?? ""
+    if form_token.len() > 0 and constant_time_compare(form_token, expected):
         return true
 
     # Check header
     val header_token = get_csrf_header(request)
-    if header_token.len() > 0 and header_token == expected:
+    if header_token.len() > 0 and constant_time_compare(header_token, expected):
         return true
 
     false
 
-fn verify_csrf_from_body(body_params: Dict<text, text>, session_id: text, secret: text) -> bool:
-    """Verify CSRF token from parsed body parameters.
-
-    Args:
-        body_params: Parsed form body parameters
-        session_id: Session identifier
-        secret: Application secret key
-
-    Returns:
-        true if _csrf_token matches expected value
-    """
+fn verify_csrf_token_value(session_id: text, secret: text, presented: text) -> bool:
+    """Verify a presented CSRF token against session_id + secret in constant time."""
+    if session_id == "" or secret == "" or presented == "":
+        return false
     val expected = csrf_token_for_session(session_id, secret)
-    val token = body_params.get("_csrf_token") ?? ""
-    token.len() > 0 and token == expected
+    constant_time_compare(presented, expected)
+
+fn verify_csrf_from_body(body_params: Dict<text, text>, session_id: text, secret: text) -> bool:
+    """Verify CSRF token from parsed body parameters (_csrf_token or _csrf)."""
+    if session_id == "" or secret == "":
+        return false
+    val expected = csrf_token_for_session(session_id, secret)
+    var token = body_params.get("_csrf_token") ?? ""
+    if token == "":
+        token = body_params.get("_csrf") ?? ""
+    token.len() > 0 and constant_time_compare(token, expected)
+
+fn _is_safe_host_header(host: text) -> bool:
+    val bs = host.bytes()
+    if bs.len() == 0:
+        return false
+    for raw_b in bs:
+        val b = raw_b as i64
+        # Reject controls, whitespace, '@', '/', '\'
+        if b <= 32 or b >= 127 or b == 64 or b == 47 or b == 92:
+            return false
+    true
+
+fn check_origin_matches_host(headers: [(text, text)]) -> bool:
+    """Verify Origin or Referer matches Host header when present; fail closed on duplicates/malformed headers."""
+    var host = ""
+    var host_count: i64 = 0
+    var origin = ""
+    var origin_count: i64 = 0
+    var referer = ""
+    var referer_count: i64 = 0
+    for pair in headers:
+        val k = pair.0.to_lower()
+        if k == "host":
+            host = pair.1.trim()
+            host_count = host_count + 1
+        elif k == "origin":
+            origin = pair.1.trim()
+            origin_count = origin_count + 1
+        elif k == "referer":
+            referer = pair.1.trim()
+            referer_count = referer_count + 1
+    if host_count > 1 or origin_count > 1 or referer_count > 1:
+        return false
+    val host_lower = host.to_lower()
+    if origin_count == 1:
+        if origin == "" or not _is_safe_host_header(host_lower):
+            return false
+        val origin_lower = origin.to_lower()
+        return origin_lower == "http://{host_lower}" or origin_lower == "https://{host_lower}"
+    if referer_count == 1:
+        if referer == "" or not _is_safe_host_header(host_lower):
+            return false
+        val ref_lower = referer.to_lower()
+        return (
+            ref_lower.starts_with("http://{host_lower}/") or
+            ref_lower.starts_with("https://{host_lower}/") or
+            ref_lower.starts_with("http://{host_lower}?") or
+            ref_lower.starts_with("https://{host_lower}?") or
+            ref_lower == "http://{host_lower}" or
+            ref_lower == "https://{host_lower}"
+        )
+    true
 
 # ============================================================================
 # HTML Helpers
@@ -165,3 +225,6 @@ fn _webfw_digest_to_hex(bytes: [u8]) -> text:
         parts.push(digits.char_at((b / 16) % 16))
         parts.push(digits.char_at(b % 16))
     parts.join("")
+
+export csrf_token_for_session, verify_csrf_token, verify_csrf_token_value, verify_csrf_from_body
+export check_origin_matches_host, csrf_hidden_field, csrf_meta_tag, get_csrf_header

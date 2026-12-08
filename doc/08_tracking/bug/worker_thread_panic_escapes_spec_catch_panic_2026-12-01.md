@@ -3,7 +3,7 @@
 - **Id:** worker_thread_panic_escapes_spec_catch_panic_2026-12-01
 - **Severity:** P3. Test-only reach: a spec cannot observe state after a worker
   panic, so the async_host "worker body raises" slot-release path is unpinned.
-- **Status:** open.
+- **Status:** wait-verify (2026-12-08: `src/compiler_rust` fix committed + `cargo test` PASS; awaiting seed rebuild/redeploy of `bin/local/simple`).
 - **Observed:** 2026-12-01, Rust seed `f43f68c218e`, `simple test`
   (interpreter), `release/1.0.0` after #13366.
 
@@ -52,3 +52,14 @@ neither carrying an `E3017` panic payload. No spec in `test/` covers the
 join / let `panic_payload()` see through the `name_callee` wrapper) and its
 verification require seed (Rust) changes and a seed rebuild; nothing in pure
 Simple can change what `spec_catch_panic` observes. Not fixed in this lane.
+
+
+## 2026-12-08 — ARM64 Linux P3 audit (a3-6)
+
+- Source-verified `join_isolated_thread` in `src/compiler_rust/compiler/src/interpreter_extern/concurrency.rs:582` still turns worker panics into `CompileError::Runtime("isolated thread {handle_id} panicked")` without an `E3017` panic payload. Remains `open` (Rust seed change + rebuild required).
+
+## 2026-12-08 — FIX-P3-SEED-QUICK (`wait-verify`)
+
+- Updated `join_isolated_thread` in `src/compiler_rust/compiler/src/interpreter_extern/concurrency.rs` to extract Rust `&str`/`String` worker panic payloads and propagate them via `CompileError::panic_raised` (`E3017`).
+- Added `join_isolated_thread_propagates_e3017_panic_payload` in `concurrency.rs` and `isolated_worker_thread_panic_is_caught_by_spec_catch_panic` in `src/compiler_rust/compiler/tests/spec_catch_panic_boundary.rs`.
+- Verified: `cargo test -p simple-compiler --lib join_isolated_thread_propagates_e3017_panic_payload` (1 passed, 0 failed), `backend_aware_spawn_tests` (4 passed, 0 failed), and `--test spec_catch_panic_boundary` (11 passed, 0 failed). Awaiting seed rebuild/redeploy of `bin/local/simple`.

@@ -1,9 +1,7 @@
 # Cached phase2 resolves the resource-scope shell local as a function
 
 Canonical ID: `phase2_resource_scope_shell_shadow_2026_10_28`
-Status: FIX IMPLEMENTED, VERIFICATION PENDING (T0 hosted); source workaround
-still active pending original-name native retirement; authoritative DB row
-updated 2026-11-09.
+Status: wait-verify (2026-12-08 ARM64 audit; HIR/MIR/runtime specs verified, source workaround still active pending original-name native retirement on rebuilt producer).
 Owner: compiler local-name/function-value resolution; next admitted compiler rebuild.
 
 After PR #5170 repaired capture pointer/length transport, the native runner still
@@ -142,3 +140,9 @@ Honest limits:
   preference on the identifier-read path), while the callee ladder binds the
   module's own definition. Not the local-vs-function defect this bug tracks;
   no spec pins it here.
+
+## ARM64 Linux Verification (2026-12-08)
+
+- `test/01_unit/compiler/20.hir/bootstrap_regressions/local_shadows_function_name_spec.spl` (`--mode=interpreter`): `5 total, 5 passed, 0 failed` (`outcome=OK`).
+- `test/01_unit/interpreter/resource_scope_shell_shadow_runtime_spec.spl` (`--mode=interpreter`): `6 total, 6 passed, 0 failed` (`outcome=OK`).
+- Status `wait-verify`: original-name native regression + retirement of `limit_shell_path` / `candidate_shell_path` workarounds in `src/lib/nogc_sync_mut/io/resource_scope.spl` on a rebuilt admitted producer remain pending.

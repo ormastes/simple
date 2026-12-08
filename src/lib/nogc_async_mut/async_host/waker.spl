@@ -4,6 +4,30 @@
 
 use std.nogc_async_mut.async_sffi.{waker_signal}
 
+var _waker_ext_hooks: [fn(usize, usize) -> i64] = []
+
+# reason: registers a scalar (scheduler_ref, task_id) wakeup hook for wait-port notifications
+@allow(primitive_api)
+pub fn waker_register_hook(hook: fn(usize, usize) -> i64) -> i64:
+    """Register a callback invoked when Waker.wake() or waker_notify_task() fires."""
+    _waker_ext_hooks = _waker_ext_hooks.push(hook)
+    _waker_ext_hooks.len() - 1
+
+pub fn waker_clear_hooks():
+    """Clear all registered waker hooks (for tests)."""
+    _waker_ext_hooks = []
+
+# reason: signals waker_sffi and notifies registered hooks for (scheduler_ref, task_id)
+@allow(primitive_api)
+pub fn waker_notify_task(scheduler_ref: usize, task_id: usize) -> i64:
+    """Signal scheduler via SFFI and notify registered hooks; returns hook notifications."""
+    waker_signal(scheduler_ref, task_id)
+    var notified: i64 = 0
+    for hook in _waker_ext_hooks:
+        if hook(scheduler_ref, task_id) > 0:
+            notified = notified + 1
+    notified
+
 struct Waker:
     """Waker for notifying scheduler when task is ready.
 
@@ -19,8 +43,8 @@ struct Waker:
     me wake():
         """Wake the associated task."""
         self.wake_count = self.wake_count + 1
-        # Signal scheduler via SFFI
-        waker_signal(self.scheduler_ref, self.task_id)
+        # Signal scheduler via SFFI and notify registered wait-port hooks
+        waker_notify_task(self.scheduler_ref, self.task_id)
 
     me wake_by_ref():
         """Wake without consuming waker."""
