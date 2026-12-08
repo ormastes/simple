@@ -7,6 +7,7 @@ source and required qualification, not admitted artifacts or measured support.
 |---|---|
 | `FILE.md` | Layout ownership |
 | `products.sdn` | `src/app/release/product_inventory.spl` |
+| `error_report_tools.sdn` | `std.common.incident.error_report_policy_v1` (all 23 shipped tools `gh` error-report capability catalog, `default_way: not`) |
 
 SPipe remains in its existing submodule lifecycle. T32 version input/tag belongs
 to its release workflow. Payload closures and platform rows must come from exact

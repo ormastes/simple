@@ -1,0 +1,215 @@
+# @tag:in-development
+# @cover src/lib/common/incident/github_adapter_v1.spl 80%
+"""
+## Purpose and audience
+Acceptance specification and operator manual for opt-in remote error reporting grouped by publisher organization and overridden per tool in SDN configuration, covering default `not` privacy, `gh`/URL dispatch, `npm install` consent hooks, `simple` self-install initialization, and the interactive settings menu.
+Audience: Simple CLI users, org maintainers, package authors, and QA engineers verifying privacy-first remote reporting contracts before enabling Wave W1-W6 production owners.
+Requirements covered: REQ-RER-001, REQ-RER-002, REQ-RER-003, REQ-RER-004, REQ-RER-005, REQ-RER-006, REQ-RER-007.
+
+## Operator workflow
+Run with `bin/simple test test/03_system/app/spm/feature/remote_error_report_org_config_acceptance_spec.spl` once Waves W1-W4 implement the target SDN store, dispatcher, installer hooks, and interactive menu, then regenerate the Markdown manual via `spipe-docgen`.
+
+## Compatibility and limitations
+Tagged in-development: new helpers fail explicitly at the acceptance boundary until the approved user requirement option is implemented. Requires GitHub CLI (`gh`) or Node.js only for the external `gh` and `npm install` boundary scenarios; non-TTY / `CI=true` environments must always stay non-blocking and default to `not`.
+
+## Verification guidance and troubleshooting
+Inspect retained SDN fixtures under `~/.config/simple/error_report.sdn` and `.simple/error_report.sdn` plus masked draft previews emitted in dry-run mode. Any network call when resolved `way == not` or `DO_NOT_TRACK=1` is a privacy-gate failure.
+"""
+# Lifecycle: doc/01_research/local/remote_error_report_and_spm_deploy.md ; doc/03_plan/remote_error_report_and_spm_deploy_plan.md ; doc/04_architecture/remote_error_report_and_spm_deploy.md ; doc/05_design/remote_error_report_and_spm_deploy.md
+# @manual_section: primary
+
+use std.spec.*
+use std.spec.step
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded}
+use std.common.incident.model_v1.{
+    FingerprintV1, IncidentComponentV1, IncidentSeverity
+}
+use std.common.incident.github_adapter_v1.{
+    GitHubOutboxUncertaintyV1, GitHubPolicyV1, GitHubPublicationInputV1,
+    GitHubPublishModeV1, GitHubReconcileActionV1, GitHubRepoSlugV1,
+    GitHubTargetStateV1, github_default_policy_v1, github_plan_publication_v1
+}
+
+# ============================================================================
+# Shared Step Helpers (Frozen Acceptance Contracts)
+# ============================================================================
+
+# @step: Inspect effective error-report policy without prior config
+fn inspect_error_report_default_policy(org: text, tool: text) -> text:
+    fail("unimplemented acceptance contract: error_report_store_v1 / resolve_effective_error_report_policy_v1")
+
+# @step: Persist org-grouped and per-tool SDN policy overrides
+fn configure_org_and_tool_error_report_policy(org: text, org_way: text, tool: text, tool_way: text, method: text, level: text, target: text) -> text:
+    fail("unimplemented acceptance contract: save_error_report_config_v1")
+
+# @step: Run npm postinstall consent check for an org and tool
+fn run_npm_install_consent_hook(org: text, tool: text, interactive: bool, choice: text, preconfigured_org: bool) -> text:
+    fail("unimplemented acceptance contract: tools/npm-shared/error_report_postinstall.js")
+
+# @step: Initialize user SDN config during simple self-installation
+fn run_simple_self_install_config_init(user_cfg_path: text, existing_content: text) -> text:
+    fail("unimplemented acceptance contract: bootstrap_simple_self_install_config_v1")
+
+# @step: Inspect the canonical catalog declaring GitHub error-report defaults across all shipped tools
+fn inspect_shipped_tools_gh_catalog(path: text) -> (i64, text):
+    val content = match file_read_regular_no_follow_bounded(path, 65536):
+        case Ok(txt): txt
+        case Err(reason): return (0, "error:{reason}")
+    var count: i64 = 0
+    var in_table = false
+    var all_gh_enabled = true
+    var all_default_not = true
+    var names: [text] = []
+    for raw_line in content.replace("\r\n", "\n").split("\n"):
+        val line = raw_line.trim()
+        if line == "" or line.starts_with("#"):
+            continue
+        if line.starts_with("shipped_tools |"):
+            in_table = true
+            continue
+        if in_table:
+            val cols = line.split(",")
+            if cols.len() == 10:
+                val tool_name = cols[0].trim()
+                val support_flag = cols[4].trim()
+                val default_way = cols[5].trim()
+                val method = cols[6].trim()
+                val repo = cols[8].trim()
+                count = count + 1
+                names.push(tool_name)
+                if support_flag != "true" or method != "gh" or repo != "ormastes/simple":
+                    all_gh_enabled = false
+                if default_way != "not":
+                    all_default_not = false
+    val summary = "count={count};all_gh={all_gh_enabled};all_default_not={all_default_not};tools=" + names.join(",")
+    (count, summary)
+
+# @step: Edit org and tool reporting settings via the interactive menu
+fn open_error_report_policy_menu(scripted_actions: text) -> text:
+    fail("unimplemented acceptance contract: run_error_report_menu_command")
+
+# @step: Plan a redacted GitHub draft preview using github_adapter_v1
+fn dispatch_redacted_github_report_preview(repo: text, mode_dry_run: bool) -> text:
+    val base_policy = github_default_policy_v1(repo)
+    val policy = if mode_dry_run:
+        GitHubPolicyV1(mode: GitHubPublishModeV1.DryRun, repo: GitHubRepoSlugV1(value: repo), label_prefix: base_policy.label_prefix)
+    else:
+        base_policy
+    val sample_input = GitHubPublicationInputV1(
+        bug_id: "bug_rer_accept_1",
+        fingerprint: FingerprintV1(value: "fp-v1:1122334455667788"),
+        title: "Crash token ghp_0123456789abcdefghijklmnopqrstuvwxyz in loader",
+        summary: "Bearer topsecrettokenvalue999 triggered panic",
+        component: IncidentComponentV1(value: "app.spm"),
+        severity: IncidentSeverity.Critical,
+        target_state: GitHubTargetStateV1.Open,
+        regression_test_id: "",
+        normalized_frames: ["frame_0 API_KEY=secretvalue"],
+        evidence_lines: ["Authorization: Bearer abcdef123456"],
+        existing_issue: None,
+        outbox_uncertainty: GitHubOutboxUncertaintyV1.Clear,
+        outbox_status: None,
+        reconcile_note: ""
+    )
+    match github_plan_publication_v1(policy, sample_input):
+        case GitHubReconcileActionV1.BlockedPolicy(reason):
+            "blocked:{reason}"
+        case GitHubReconcileActionV1.DryRunPreview(draft):
+            "preview:{draft.repo.value}:{draft.title}\n{draft.body}"
+        case _:
+            "unexpected"
+
+# ============================================================================
+# Scenarios
+# ============================================================================
+
+describe "Remote Error Report Org/Tool Policy, Install Hooks & Menu":
+
+    it "defaults error reporting to not across all orgs and tools when unconfigured":
+        # @req REQ-RER-001
+        # @capture(exec): effective default policy resolution output
+        step("Resolve the effective policy when no user or project SDN config exists")
+        val resolved = inspect_error_report_default_policy("ormastes", "caret")
+        step("Verify that remote reporting is disabled by default with zero outbound calls")
+        expect(resolved).to_contain("way=not")
+        expect(resolved).to_contain("network_calls=0")
+
+    it "inherits org-grouped SDN settings and applies per-tool overrides for method, level, and URL":
+        # @req REQ-RER-002
+        # @capture(artifact): ~/.config/simple/error_report.sdn org and tool hierarchy
+        step("Configure org 'ormastes' default way=ask method=gh level=severe and override tool 'simple_mcp_server' to always/http/warn/custom URL")
+        val summary = configure_org_and_tool_error_report_policy(
+            "ormastes", "ask", "simple_mcp_server", "always", "http", "warn", "https://errors.example.invalid/ingest"
+        )
+        step("Verify that 'caret' inherits org ask/gh/severe while 'simple_mcp_server' uses always/http/warn/custom URL")
+        expect(summary).to_contain("caret:way=ask,method=gh,level=severe")
+        expect(summary).to_contain("simple_mcp_server:way=always,method=http,level=warn")
+
+    it "produces a secret-redacted GitHub issue draft when dry-run enabled and stays blocked by default policy":
+        # @req REQ-RER-003
+        step("Confirm the baseline GitHub adapter blocks publication before opt-in")
+        val blocked = dispatch_redacted_github_report_preview("ormastes/simple", false)
+        expect(blocked).to_start_with("blocked:")
+        # @capture(text): sanitized GitHub issue dry-run preview body
+        step("Preview the redacted GitHub issue draft and ensure raw credentials never appear")
+        val preview = dispatch_redacted_github_report_preview("ormastes/simple", true)
+        expect(preview).to_start_with("preview:ormastes/simple:")
+        expect(preview).to_contain("simple-idempotency-key:gh:ormastes/simple:bug_rer_accept_1")
+        expect(preview.contains("ghp_0123456789abcdefghijklmnopqrstuvwxyz")).to_equal(false)
+
+    it "prompts during interactive npm install for org vs tool choice and skips if org is already configured":
+        # @req REQ-RER-004
+        # @capture(exec): npm postinstall interactive prompt and already-configured skip log
+        step("Run the npm postinstall consent hook on a fresh TTY offering Not, Tool-only, and Org scopes")
+        val first_install = run_npm_install_consent_hook("ormastes", "simple_mcp_server", true, "org:not", false)
+        expect(first_install).to_contain("scope=org")
+        expect(first_install).to_contain("way=not")
+        step("Install another tool under the same pre-configured org and verify the prompt is skipped")
+        val second_install = run_npm_install_consent_hook("ormastes", "simple_lsp_mcp_server", true, "ignored", true)
+        expect(second_install).to_contain("skipped_prompt=org_already_configured")
+
+    it "initializes simple self-install user SDN to not once without re-asking configured installations":
+        # @req REQ-RER-005
+        # @capture(artifact): initial user error_report.sdn written by spk-installer
+        step("Run simple self-installer against an empty config path to seed default way=not")
+        val fresh_init = run_simple_self_install_config_init("/tmp/fresh/error_report.sdn", "")
+        expect(fresh_init).to_contain("default_way=not")
+        expect(fresh_init).to_contain("prompted=false")
+        step("Re-run simple self-installer when user config already exists and confirm it preserves existing settings without prompting")
+        val existing_init = run_simple_self_install_config_init("/tmp/existing/error_report.sdn", "default_way: always")
+        expect(existing_init).to_contain("preserved=true")
+        expect(existing_init).to_contain("prompted=false")
+
+    it "updates org and tool reporting policy through the interactive settings menu":
+        # @req REQ-RER-006
+        # @capture(exec): simple error-report menu session output and saved SDN summary
+        step("Launch the error-report settings menu and change org 'ormastes' from not to ask with method gh and level severe")
+        val menu_out = open_error_report_policy_menu("edit-org:ormastes:ask:gh:severe;save;quit")
+        expect(menu_out).to_contain("org=ormastes")
+        expect(menu_out).to_contain("way=ask")
+        expect(menu_out).to_contain("saved=true")
+
+    it "rejects invalid reporting policies, plain http URLs, and DO_NOT_TRACK overrides fail-closed":
+        # @req REQ-RER-001
+        # @req REQ-RER-002
+        # @capture(exec): fail-closed validation rejection output
+        step("Attempt to configure an invalid delivery method and insecure http target URL")
+        val rejected = configure_org_and_tool_error_report_policy(
+            "ormastes", "always", "caret", "invalid_way", "http", "warn", "http://insecure.example.invalid"
+        )
+        expect(rejected).to_contain("rejected")
+        val dnt_blocked = inspect_error_report_default_policy("ormastes", "simple_mcp_server_with_dnt")
+        expect(dnt_blocked).to_contain("way=not")
+
+    it "enables gh error-report support across all twenty-three shipped tools while keeping every default way set to not":
+        # @req REQ-RER-007
+        # @capture(artifact): config/tools/error_report_tools.sdn all-tools gh catalog
+        step("Read the canonical shipped-tools GitHub error-report catalog and verify every tool")
+        val (tool_count, summary) = inspect_shipped_tools_gh_catalog("config/tools/error_report_tools.sdn")
+        expect(tool_count).to_equal(23)  # oracle: config/tools/error_report_tools.sdn defines 23 shipped tools
+        expect(summary).to_contain("all_gh=true")
+        expect(summary).to_contain("all_default_not=true")
+        expect(summary).to_contain("simple_mcp_server")
+        expect(summary).to_contain("caret")
+        expect(summary).to_contain("spm")
+        expect(summary).to_contain("smux")
