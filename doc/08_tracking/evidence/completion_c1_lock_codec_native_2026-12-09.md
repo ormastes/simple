@@ -16,3 +16,14 @@ Both runs used the admitted attempt-six Stage 2 compiler SHA-256 `11634635f66634
 The facade receipt covers a post-write read through the atomic writer, not concurrent atomicity or interruption recovery. Astra found the first fixture relied on its external scratch directory. The corrected fixture exclusively allocates its own directory, returns parse failures through cleanup, and removes only its own file and empty directory. The corrected facade run executed successfully, and the outer scratch directory retained exactly one file: the synthetic caller lock, SHA-256 `3bbef7d5583c72575ade8aa02dbbf47222e490c1b5ac86b570c24ff78a2fbfd8` before and after. Codec/facade and both fixture bytes are identical in the rebased tree `6c4e710da8e` (release base `c2ddc1fcd77a58614b9a1b267fbfef42b9a3e176`). No real project lock was touched.
 
 Cold/cache/offline package installation, artifact verification, unavailable target, interrupted generation recovery and all platform routes remain open. No installed-toolchain or whole C1 qualification is claimed.
+
+## Final explicit Option absence revision
+
+The first push of the extraction was blocked by the added-`nil` ratchet: three moved legacy absence returns were counted as new in the codec file. Source `b2242575ebec354ec7c926cd40889b50b2e076ac` replaces those three returns with explicit `None` and adds exact missing lookup, non-dict and nameless-dict assertions. Production and fixture bytes are identical in rebased tree `362f0c13729` (release base `eeb112ed2e96c6831406293def36a775d2e6be34`). The nil ratchet passed; both diagnostics were recompiled and executed with the same admitted compiler.
+
+| Final diagnostic | Actual result and SHA-256 |
+|---|---|
+| Pure codec | Build 0, run 0; binary `30dcc22ecaa189e7ad96f08eb30ff5af2c234b397191213d2270b5cee3931d2b`; build log `761bdf6fa4a7b35ac97dff40a88d6460e04cbc663037b90e338a88096fbd5eae`; run log `59a7b3400ea0970a868bc4b1a17622892d2581508bddd3472d7b532cade74caf`. All previous assertions plus three absence assertions passed. |
+| Existing facade and scratch isolation | Build 0, run 0, isolation 0; binary `edeb1401e143806cb09313e2713b2ea72d6db9b1e9d355eca1430afa4c588e3a`; build log `4ca79a4a046084294e5b23bbf54c70da508777abd16f2509e70a0f065963ea70`; run log `9c9cd1689a02a8d0876b1a8e23089547f16e70ee1a3d2d2d2a604cc2cfdecdab`. Synthetic caller lock SHA unchanged (`3bbef7d5583c72575ade8aa02dbbf47222e490c1b5ac86b570c24ff78a2fbfd8`), only entry retained. |
+
+The final facade build published its executable but also warned that its postbuild binary receipt was already settled with different bytes. The retained ready receipt names the pure codec executable digest, not the facade digest. Actual local execution and SHA-256 observations above remain valid; durable postbuild receipt admission is **not** qualified. See [C6 postbuild identity bug](../bug/native_postbuild_receipt_entry_collision_2026-12-09.md).
