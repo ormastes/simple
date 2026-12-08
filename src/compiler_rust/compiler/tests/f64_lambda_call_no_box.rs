@@ -331,3 +331,31 @@ fn main() -> i64:
 ";
     check_both(&[("i64 extremes through fn(i64, f64) -> i64", src, 1111)]);
 }
+
+/// A call with the wrong argument count is refused as before (verifier
+/// error, then the interpreter's diagnostic) and never panics the compiler:
+/// the raw path indexed the signature by argument position.
+#[test]
+fn wrong_arity_f64_lambda_call_is_refused_without_a_compiler_panic() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for call in ["f(1.0, 2.0)", "f()"] {
+        let src = format!(
+            "fn m(c: bool) -> f64:
+    var f: fn(f64) -> f64 = \\x: x * 2.0
+    if c:
+        f = \\x: x * 3.0
+    {call}
+
+fn main() -> i64:
+    if m(true) > 0.0:
+        return 1
+    0
+"
+        );
+        let err = match jit_compile(&src) {
+            Ok(_) => panic!("`{call}` on fn(f64) -> f64 must not compile"),
+            Err(e) => e,
+        };
+        assert!(!err.contains("panic"), "`{call}` panicked the compiler: {err}");
+    }
+}

@@ -680,8 +680,16 @@ pub(crate) fn compile_indirect_call<M: Module>(
     // Raw-ABI fast path for a float signature (see `raw_lambda_candidates`):
     // one entry-pointer compare per candidate lambda; a miss falls through to
     // the boxed door below, which every other callee keeps.
+    // A call whose argument count is not the signature's (a program the
+    // interpreter rejects with "too many arguments") gets no fast path: the
+    // boxed call below fails verification, as it always did.
+    let candidates = if args.len() == param_types.len() {
+        raw_lambda_candidates(ctx, param_types, return_type)
+    } else {
+        Vec::new()
+    };
     let mut direct_blocks = Vec::new();
-    for (boxed_id, body_id) in raw_lambda_candidates(ctx, param_types, return_type) {
+    for (boxed_id, body_id) in candidates {
         let boxed_ref = ctx.module.declare_func_in_func(boxed_id, builder.func);
         let boxed_addr = builder.ins().func_addr(types::I64, boxed_ref);
         let is_this = builder.ins().icmp(IntCC::Equal, fn_ptr, boxed_addr);
