@@ -510,3 +510,173 @@ against 1098). What owns that step's growth is not attributed. The fix takes
 the end to 1759-1783 MiB (PASS, 20 MiB under the budget) and the highest mark
 to 2502-2515. The high budget goes down from 390 to 360 KiB/row (2657 MiB);
 the end budget stays at 240. Target 220 (1660 MiB) is not reached.
+
+## Registry freeze: what pins the freed memory (2026-12-08)
+
+Runtime owner (b) above said the ~619 MiB of freed memory left resident after the
+freeze scope is sub-page holes between promoted survivors, so returning it
+needs a scope region with survivors copied out. Measured, most of it is
+pinned by something else: small objects born while the scope is **paused**.
+No fix lands with this section; it records the mechanism and the designs.
+
+Route as in "Runtime owners (a) and (b)": full CLI, MIR shard 0, tree
+release/1.0.0 `5af46195328`, stage2 `d1bee03891aff803`. Its runtime archive
+carries #15377. Later runtime changes (#15379 and the other session-heap edits to
+`value/collections.rs` up to `24cdc0a68cd`) are not in it.
+`module_surface_registry.spl` and `driver_source_parse_streaming.spl` are
+unchanged from `5af46195328` to `24cdc0a68cd`.
+
+Probe: an `LD_PRELOAD` shim, not committed.
+- It tags every allocation made after `phase2:surface:loop:done`.
+- It records whether the calling thread's transient scope was running. It
+  reads the C raw-scope flags `rt_transient_raw_active` and `_paused`. These
+  are static thread-locals in the non-PIE stage2's `.tbss` (symtab offsets
+  0x11320/0x11330), read at `tpidr_el0` + the TCB (16 B, aligned to the
+  `PT_TLS` alignment) + the offset. The read was checked against a synthetic
+  binary with known `__thread` flags. There is no resume, so a scope runs,
+  then pauses, then ends.
+- At the phase marks it walks the glibc main heap chunk by chunk, uses
+  `mincore` to find resident pages, and charges each resident page's free bytes
+  to the live chunks on that page.
+
+One run per row; page size 4 KiB. Values are truncated to whole MiB, so the
+three parts below (274 + 375 + 37 = 686) differ from the 687 total by rounding.
+
+| `registry:done` (after the scope-end trim) | MiB |
+|---|---|
+| main heap resident | 3005 |
+| resident free, pages pinned only by freeze-born chunks | 687 |
+| of which pinned only by chunks born while the scope **ran** (promoted survivors) | 274 |
+| of which pinned only by chunks born while it was **paused** or outside it | 375 |
+| of which pinned by both | 37 |
+| resident free pinned by pre-freeze chunks | 2 |
+| freeze-born live bytes: running-born / other | 180 / 24 |
+
+At `loop:done` only 84 MiB of free memory is resident: the per-file loop
+leaves free memory in 15 K large chunks that are trimmed, not in holes. At
+`registry:freeze:done` (scope paused, nothing freed yet) 7 MiB is free in
+253,669 chunks, about 28 B each, spread across the scope's pages.
+
+**Mechanism.** Mid-scope frees leave about 253 K small holes, one in nearly every page
+the scope touched. After the pause, `module_surfaces_promote_reason` builds
+promote-root carriers. While the scope is paused and a build session heap is
+live (`build-session: id=1` in this run's log), `track_transient_heap` hands
+new objects to the session (`allocation_uses_session_v1`). The carriers
+therefore live until session end. Without a live session they would be
+untracked, which means permanent. glibc serves these small requests from
+the holes. At scope end everything else on those pages is freed, and one carrier
+per page keeps the page resident.
+
+**What-if, measured.** The same shim served every allocation of 512 B or less
+made while the scope was paused from its own mmap pool instead of glibc
+(free is a no-op there, realloc copies out):
+
+| mark | glibc | paused-born pool | delta |
+|---|---|---|---|
+| `registry:done` heap resident | 3005 | 2582 | -423 |
+| `registry:done` resident free, paused-pinned + both | 412 | 0 | |
+| `parse:returned` heap resident | 3033 | 2617 | -416 |
+| `parse:returned` resident free, run-only | 229 | 251 | |
+
+The table counts **main-heap resident memory only. -423 MiB is not a net RSS
+saving.** The pool sits outside the heap and is not in these rows. Its free is
+a no-op and every block carries a 96 B probe header, so by `registry:done` it
+had bumped through 247 MiB (340 MiB by `parse:returned`). Neither its resident
+size nor process RSS was recorded. A real allocator would reuse freed blocks;
+the live payload was 12 MiB.
+
+The pool ended with 392,294 live blocks, 12 MiB in total (354,787 of them 32 B
+or less), out of 2.54 M paused-born allocations.
+
+**Attribution: 45 % measured, the rest inferred.** Only the top 15 stacks were
+printed. Every one starts in `module_surface_manifest_roots_v1` (8 stacks) or
+`module_surface_promote_fields` (7 stacks), in
+`20.hir/hir_lowering/module_surface_registry.spl`, called from
+`module_surfaces_promote_reason`. Those 15 stacks hold 176 K of the 392 K
+blocks (45 %). The remaining 55 % is **inferred** from the code to come from
+the same carriers, not measured.
+
+The carriers, per surface (x 4,292 surfaces):
+- `promote_fields`: 44 direct `fields.push(ModuleSurfaceRoot.X(...))`
+  shells.
+- `manifest_roots_v1`: 4 base roots, plus one `Texts([...])` per read, plus
+  `ManifestPolicy` + `Texts([...])` + 10 `Texts(values)` per policy. Every
+  literal `Texts([a, ...])` also allocates a fresh list.
+- **The outer arrays.** `module_surface_promote_fields` ends with
+  `rt_transient_heap_promote(fields)` (line 653) and never frees `fields`. Its
+  copy of `manifest_roots_v1`'s array is not freed either. Only
+  `module_surface_promote_roots`, the registry-level path, calls
+  `rt_array_free`, and only on the outer array. So each surface also leaves its
+  outer `[ModuleSurfaceRoot]` arrays and their data buffers behind as
+  paused-born survivors, beside the enum shells and fresh lists inside them.
+
+One surviving carrier pins its page, so a fix has to cover every carrier site,
+not just the largest.
+
+**Fix A (owning lane: HIR lowering / parse registry, not the runtime).** Stop
+the carriers outliving the promote. Two options:
+1. Promote each root value directly inside the existing promote-share window,
+   instead of wrapping it in a `ModuleSurfaceRoot` shell. Nothing is then
+   allocated while the scope is paused. Costs:
+   - **The promote call count rises.** `module_surface_promote_fields`
+     deliberately makes one batched promote per surface. Linux S3-1, recorded in
+     its docstring, was a 45-minute stall at ~46 GB RSS that the batching fixed.
+     Option 1 goes back to 48 or more calls per surface, plus one per text for
+     every `Texts([...])` list.
+   - **The pinning spec must change.**
+     `test/01_unit/compiler/hir/module_surface_promote_field_batching_spec.spl`
+     pins the batching.
+   - **The failure signal is lost.** The carrier's promote verdict is the only
+     one this path gives: promoting a field that is already retained yields no
+     verdict (see that function's docstring).
+
+   Possibly, the per-call O(N) cost behind S3-1 is now deferred to one compaction at
+   scope end (`rt_transient_array_scope_end`, `value/collections.rs` ~4330,
+   BSM P0). That is not verified, and it does not restore the lost verdict.
+2. Keep the carriers, and after the promote succeeds free everything the
+   function allocated itself, never the payloads:
+   - the enum shells;
+   - the fresh `Texts([...])` lists;
+   - the outer `[ModuleSurfaceRoot]` arrays and their data buffers. This
+     includes `fields` in `module_surface_promote_fields`, which is never freed
+     today.
+
+   No enum-shell free extern exists today (only `rt_array_free` /
+   `rt_object_free`), so this needs a new runtime entry. It also frees objects
+   the session owns, and the session must drop them, as it does for
+   `rt_array_free` since #15377. Option 2 keeps the batching and the verdict.
+
+The file's own docstrings record promote changes there going red on other
+lanes and at Stage 3 (C runtime), so either option needs that lane's
+verification. **Expected gain: at most the measured ~416-423 MiB of main-heap
+resident at `registry:done`/`parse:returned`. That is an upper bound:** the
+what-if pooled every paused-born allocation of 512 B or less, not only these
+carriers. It is also main-heap only, not net RSS (see above), and it needs
+every carrier site covered.
+
+**Fix B (runtime, not built).** The runtime could serve allocations of 512 B or
+less, made while this thread's scope is paused, from a separate size-class pool. That
+is the what-if above made real. It was not built because it is much larger than fix A:
+- `track_transient_heap` runs after allocation, so the pool would need a
+  `#[global_allocator]` that reads a const thread-local flag.
+- Every free path (`free_transient_heap` / `dealloc_erased_transient` call
+  `std::alloc::dealloc` directly, the foreign-untrack inbox frees from other
+  threads, session end) would need address-range routing.
+- The pool needs reuse and page release, and lockless cross-thread frees.
+- It needs a C-runtime twin for Stage 3+.
+- It works around ~390 K objects that should not outlive the promote.
+
+**Residual: ~229-274 MiB pinned by promoted survivors.** These are
+running-born objects reachable from the retained registry, promoted in place.
+Returning their pages needs a moving promote. The current contract rules that
+out: `rt_transient_heap_promote` returns `bool`, callers keep the original
+pointer, and persistent containers may hold scope-born children with no write
+barrier. A region per scope without moving does not help, because survivors
+and garbage are interleaved inside the same scope allocations.
+
+Not measured:
+- What frees the 253 K small holes in the middle of the freeze (the holes the
+  carriers fill).
+- Fix A itself: no stage2 with it was built.
+- Its time cost.
+- This tip's numbers: the run is on `5af46195328`.
