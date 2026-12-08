@@ -62,5 +62,10 @@ functions and methods (`imported_call_site_defaults`), and
   `val LIMIT = 3` as its "cannot be materialised" fixture, from before any
   literal global was fillable. It now uses `val LIMIT = base_limit()`.
 - Seed `native-build --entry-closure` of an entry that imports the five
-  scheduler modules: before, `compiled=193 failed=5` with the error above in
-  each; after, `compiled=198 failed=0`.
+  scheduler modules (`--target x86_64-unknown-linux-gnu --backend cranelift
+  --runtime-bundle core-c-bootstrap`, branch base `6dda367a4ec`): before,
+  `compiled=193 failed=5` with the error above in each; after,
+  `compiled=198 failed=0`. This is compile-phase proof. The link step was not
+  completed: building the core-C runtime archive for an explicit `--target`
+  fails on this host with `bits/libc-header-start.h` not found, and a hello
+  entry fails the same way with the pre-fix seed.
