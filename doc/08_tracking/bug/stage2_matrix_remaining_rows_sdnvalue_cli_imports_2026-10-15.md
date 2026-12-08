@@ -579,7 +579,7 @@ The full CLI tool-build row still failed before MIR with
 and zero MIR verdicts. Build log SHA-256
 `24d09d31c08722e06e6fb7fb46f6b1fe0da5995a1eb807fca0423dcd642f1547`.
 The test-runner row was still running when this CLI failure was observed.
-This is the same symptom after the explicit (std.sdn) enum-origin change;
+This is the same symptom after the explicit `std.sdn` enum-origin change;
 the previous reduced facade fixture did not reproduce it.
 
 Astra's read-only route review found the exact frozen facade contains both
