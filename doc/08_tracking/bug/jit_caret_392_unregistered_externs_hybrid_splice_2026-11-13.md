@@ -1,7 +1,7 @@
 # Caret JIT run splices 392 externs through the interpreter (unregistered JIT symbols)
 
 - **Filed:** 2026-11-13
-- **Status:** fix-implemented-verification-pending (392 -> 309 after waves 1-3; 309 -> 53 after wave 4; 2026-12-07 wave 5 partial: `@when` platform_event gating + 45 `RUNTIME_SYMBOL_NAMES` added, manifest missing 55 -> 10; awaiting seed rebuild + `linux_machine_policy_owner_v1.spl` `getpid` HIR fix).
+- **Status:** wait-verify (392 -> 309 after waves 1-3; 309 -> 53 after wave 4; 2026-12-07 wave 5 partial: `@when` platform_event gating + 45 `RUNTIME_SYMBOL_NAMES` added, manifest missing 55 -> 10; 2026-12-08 ARM64: `event_backend_matrix_spec.spl` 8/8 PASS, `platform_event_host_cfg_prune_spec.spl` 1/1 PASS; awaiting seed rebuild + `linux_machine_policy_owner_v1.spl` `getpid` HIR fix + live `llm_caret` JIT run).
 - **Related:** `doc/05_design/compiler/jit/jit_trait_dispatch_and_cross_module_link.md` (row 5)
 
 ## Symptom

@@ -1,7 +1,7 @@
 # JIT HIR lowering: module-alias references and `panic` intrinsic unsupported
 
 Date: 2026-07-02
-Status: open (workarounds in place)
+Status: wait-verify (2026-12-08 ARM64 audit; `_det_panic` workaround still in `det_guard.spl`, JIT run without workaround pending)
 Severity: P2 (every affected program silently falls back to the interpreter)
 Related: doc/08_tracking/bug/jit_lowering_clamp_f_engine_color_2026-07-02.md
 
@@ -29,3 +29,9 @@ HIR lowering should resolve `alias.member` exactly as the interpreter does,
 and `panic` should lower to the runtime abort path. Until then, any library
 using module aliases quietly loses JIT for the whole program — the perf
 cliff is ~100x (one breakout frame: <1 s JIT-target vs >280 s interpreted).
+
+## Verification 2026-12-08 (ARM64 Linux, goal-a2-v4)
+
+- Status synced to `wait-verify`.
+- `test/01_unit/lib/nogc_async_mut/game2d/time/game2d_time_facade_spec.spl`: `1/1` PASS (`RC=0`) via `bin/local/simple --mode=interpreter`.
+- `src/lib/nogc_async_mut/game2d/time/det_guard.spl:31` still retains `_det_panic`; JIT verification with `_det_panic` removed remains pending.

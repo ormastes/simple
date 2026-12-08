@@ -1,6 +1,6 @@
 # Interpreter `uN op Int` arithmetic vs JIT: the JIT is the divergent lane, no HIR rule to copy (2026-11-06)
 
-Status: fix-implemented-verification-pending — narrow source candidates exist; native acceptance and mixed/literal promotion residuals remain open. The original round-10 interpreter premise was disproven; no interpreter rule was changed.
+Status: wait-verify — 2026-12-08 ARM64 audit; narrow source candidates exist; native acceptance and mixed/literal promotion residuals remain open. The original round-10 interpreter premise was disproven; no interpreter rule was changed.
 
 ## Measurement (seed from release tip, `SIMPLE_EXECUTION_MODE=jit`)
 
@@ -178,3 +178,13 @@ MIR/IR specs and required core/MCP/fixedpoint/cachehash qualification remain
 UNRUN. This is source cycle4 of the six-cycle budget, after two Opus FAILs and
 one Astra FAIL. The next exact head requires Astra acceptance; PR7847 remains
 draft, verification pending, and must not land over these findings.
+
+## 2026-12-08 ARM64 Linux verification (goal-a2-v4)
+
+- Status: `wait-verify`
+- `test/01_unit/bugs/jit_narrow_unsigned_wrap_spec.spl`: `4/4` PASS (`RC=0`)
+- `test/01_unit/bugs/u8_times_wider_int_widens_spec.spl`: `2/2` PASS (`RC=0`)
+- `test/01_unit/compiler/interpreter/u32_wrap_arith_spec.spl`: `15/15` PASS (`RC=0`)
+- `test/01_unit/compiler/mir/same_width_unsigned_binop_spec.spl`: `8/8` PASS (`RC=0`)
+- `test/01_unit/compiler/backend/narrow_unsigned_consumer_widening_spec.spl`: `11/12` (`RC=1`; `preserves high-bit indices in the bounds-check intrinsic` expects `@__simple_intrinsic_bounds_check` while `aggregate_intrinsics.spl` emits `@simple.bounds.guard`)
+- Remaining gate: native LLVM/Cranelift 56-check differential verification and mixed-literal promotion residuals.
