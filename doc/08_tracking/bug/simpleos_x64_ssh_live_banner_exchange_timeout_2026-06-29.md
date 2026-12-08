@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-- status: open
+- Status: wait-verify (was: open)
 - date: 2026-06-29
 - lane: SimpleOS hardening / SSH FS exec evidence
 
@@ -56,4 +56,9 @@ while banner exchange fails.
   ```sh
   sh scripts/os/ssh_multi_cmd.shs
   ```
+
+## 2026-12-08 ARM64 Linux Audit (`goal-a2-v11`)
+
+- **Disposition:** `wait-verify` (live x86_64 QEMU verification remains QEMU-gated).
+- **Host spec (`bin/local/simple --mode=interpreter`):** `test/01_unit/os/kernel_bf9/bf9_x64_ssh_banner_facade_spec.spl` -> `4 passed, 0 failed`.
 

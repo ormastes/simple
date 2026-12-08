@@ -6,7 +6,7 @@ across RV64/x86_32/ARM32/Windows/FreeBSD/macOS guests, each blocker requiring
 a real or QEMU-emulated target host and an admitted Stage-4 CLI build. Not
 reproducible or actionable from a pure-Simple bugfix worktree. Left OPEN.
 
-Status: fix-implemented-verification-pending (re-verified 2026-11-26; scripts/qemu fixes landed, cross-target QEMU/Stage-4 matrix pending)
+Status: OPEN (P2) — cross-target QEMU/Stage-4 matrix and SOSIX positioned-I/O backend remain unimplemented/QEMU-gated
 
 Canonical plan:
 [`sosix_parallel_qemu_refactor.md`](../../03_plan/agent_tasks/sosix_parallel_qemu_refactor.md)
@@ -101,3 +101,10 @@ Grants carried verbatim from this record for the sanctioned lanes:
   the generated `doc/10_metrics/test/hal_branch_source_manifest.sdn` (whose sha
   for that row was already stale) name the path.
 - Not covered: the Stage-4 / canonical Linux RV64 QEMU row above. Status unchanged.
+
+## 2026-12-08 ARM64 Linux Audit (`goal-a2-v11`)
+
+- **Disposition:** `open` (cross-target QEMU/Stage-4 matrix and SOSIX positioned-I/O production backend remain unimplemented/QEMU-gated).
+- **Checks on ARM64 Linux:**
+  - `test/01_unit/os/wm_bf10/bf10_wm_pin_and_evidence_gates_spec.spl`: `4 passed, 0 failed`.
+  - `sh scripts/qemu/simple-qemu-settings.shs --self-test`: `simple_qemu_settings_self_test=pass`.
