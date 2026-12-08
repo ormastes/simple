@@ -700,3 +700,66 @@ Not measured:
   run (end +1,704 MiB, peak +2,759 MiB at 7,286 rows): FAIL at 360 (2,657
   MiB), PASS at 390 (2,870 MiB), so restoring 390 fails the selftest
   (checked). The fix fixture is the tighter run F4 (end +1,783 MiB).
+- Native run of the interner change, same route, 35-character pin path:
+  stage2 `9bc69429db3cfc9d` (`6c1f3b09299` + #15422 + this change; the
+  release tip and `6da7310af59` do not build with seed `c688899df5f4d1b1`)
+  against base `e01369285938728b` (`6c1f3b09299` + #15422). `parse:returned
+  ok=true errors=0` in both; parse end +1521 against +1522 MiB, highest +2503
+  against +2505 MiB. Gate PASS on both (1803 / 2657 MiB budgets).
+
+## The 601 -> 864 MiB `loop:done` -> `registry:done` step is the checkout path, not a commit (2026-12-08)
+
+The "At the release tip" runs (B3/B4 at `6c1f3b09299`, the runtime-owner
+runs at `5af46195328`) measured the step from `surface:loop:done` to
+`surface:registry:done` at 838-863 MiB, against 601-610 in the path-cap runs
+on `099747a0c47`. The loop itself was the same (about +1097 MiB), and so was
+the freeze peak (about +2755 MiB). Only the RSS left after the freeze scope ended
+differed. Bisected on the same route (full CLI, MIR shard 0, seed
+`c688899df5f4d1b1`, frozen archive `e652ad86afc9eebd`, cold caches,
+`swap_kib=0`), the cause is the pin checkout path (five paths measured, not monotonic in length; see below):
+
+| stage2 | built from | pin checkout (path length) | step MiB | parse end MiB |
+|---|---|---|---|---|
+| `ba0214c81a120eeb` | `099747a0c47` + path-cap fix | `simple-preg-pin-5af4` (35) | 611 | 1715 |
+| `8f137a71fe0c75cc` | `e5a1695909d` | same | 609 | 1708 |
+| `f7f6daf1bf2480b6` | `5af46195328` | same | 609 | 1714 |
+| `4623a1b3cae562d3` (B3 itself) | `6c1f3b09299` | same | 614 | 1716 |
+| `f7f6daf1bf2480b6` | `5af46195328` | `simple-parse-frontend-pin` (40) | **856** | **1950** |
+
+Every pin was a detached worktree at `5af46195328` under `/home/yoon/dev/`.
+The `f7f6daf1bf2480b6` short-path row ran with one untracked probe spec
+(`test/02_integration/compiler/preg_tb_probe.spl`) in the pin, outside the
+entry closure (rows stayed 7286); the other short-path rows ran on a clean pin. The good path-cap runs used `simple-parse-frag-pin` (36
+characters). The bad runs used `simple-parse-runtime-pin` (39) and
+`simple-parse-frontend-pin` (40). The same binary on the same tree moves 247
+MiB, from 1714 to 1950 at parse end, when only the checkout path changes (35 to
+40 characters). The B3 binary that read 863 reads 614 from the shorter
+path. Variants of `5af46195328`'s `text_bytes.spl` change built and measured
+before the control was run (reverted, probe stubbed, probe traced) all read
+609-611. They are not evidence: the clean build reads the same.
+
+Mechanism (not measured apart, inferred from "Registry freeze: what pins the
+freed memory" above): every source path, and the SCV snapshot path built from
+the checkout root, is a string in the surfaces and in the freeze's paused-born
+promote carriers. A different root length moves many of these strings into
+other malloc size classes, so the holes the freeze scope leaves are filled and
+pinned differently, and the trim after the scope returns less.
+
+Consequences:
+- No commit between `099747a0c47` and `6c1f3b09299` regressed parse. The
+  per-row budgets were not raised.
+- An RSS figure for this gate depends on the checkout path, by about 250 MiB
+  on the full CLI. A before/after pair is only comparable from the same path,
+  and a record should state it. The 1956 -> 1759/1783 MiB pair in "Per-file
+  parse scratch" used one pin path for both sides, so its delta stands. Its
+  absolute values are the long-path ones.
+- The path sensitivity itself is the pinned-hole problem of the freeze. Fix A
+  there (free the promote carriers and wrappers) should shrink it. That is not
+  done in this change.
+- The effect is not monotonic in length. Stage2 `e01369285938728b`
+  (`6c1f3b09299` + #15422) on the same tree: parse end +1522 MiB (step 675)
+  from the 35-character pin and +1378 MiB (step 514) from a 52-character one
+  (`simple-preg-pin-5af4-longer-path-probe`). The same change measured from a
+  40-character pin read +1759 / +1783 (F3, F4). So one build swings about
+  400 MiB at parse end with the checkout path alone. The 20 MiB margin of
+  F4 under the end budget is a property of that path, not of the build.
