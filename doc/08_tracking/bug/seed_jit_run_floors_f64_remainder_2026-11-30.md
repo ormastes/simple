@@ -1,6 +1,6 @@
 # Seed `run` (JIT) floors f64 `%`; every `test` mode truncates (2026-11-30)
 
-Status: OPEN. Found while reviewing PR #13036 (JS engine `%`).
+Status: wait-verify (2026-12-08: `src/compiler_rust` fix committed + `cargo test` PASS; awaiting seed rebuild/redeploy of `bin/local/simple`). Found while reviewing PR #13036 (JS engine `%`).
 
 ## Symptom
 
@@ -62,3 +62,9 @@ spec that runs the JIT tier and asserts `rem_of(-17.0, 5.0) == -2.0`.
 ## 2026-12-08 — ARM64 Linux P3 audit (a3-6)
 
 - Live-reproduced on ARM64 Linux (`bin/local/simple run`): `rem_of(-17.0, 5.0)` prints `REM=3.0` (floored). `test/01_unit/lib/nogc_sync_mut/js/engine/js_arith_sort_spec.spl` timed out at 50s (`rc=124`) under `--mode=interpreter`. Seed JIT `f64 %` lowering remains unfixed; stays `open`.
+
+## 2026-12-08 — FIX-P3-SEED-QUICK (`wait-verify`)
+
+- Switched float `BinOp::Mod` lowering in `src/compiler_rust/compiler/src/codegen/instr/core.rs` from `floor(a/b)` to `trunc(a/b)` so the seed Cranelift/JIT backend computes `a - trunc(a/b)*b` (truncated remainder matching C `fmod`, LLVM `frem`, and the interpreter; pure-Simple `cranelift_codegen_adapter.spl` already calls `fmod`).
+- Added `f64_mod_is_truncated_in_jit` in `src/compiler_rust/compiler/src/codegen/jit_tests.rs` checking `rem_of(-17.0, 5.0) == -2.0` and all operand-sign combinations.
+- Verified: `cargo test -p simple-compiler --lib f64_mod_is_truncated_in_jit` (1 passed, 0 failed) and `codegen::jit::tests` (38 passed, 0 failed). Awaiting seed rebuild/redeploy of `bin/local/simple`.

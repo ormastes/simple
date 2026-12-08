@@ -1246,13 +1246,14 @@ impl Lowerer {
                             ty: TypeId::BOOL,
                         });
                     }
+                    let diag_file = self.body_diagnostic_file();
                     crate::hir::lower::option_pattern_shape_diag::report_if_never_option_with_owner(
                         None,
                         "nil",
                         self.module.types.get(subject_ty),
                         "expression form",
                         crate::hir::lower::option_pattern_shape_diag::DiagLocation {
-                            file: self.current_file.as_deref(),
+                            file: (!diag_file.is_empty()).then_some(std::path::Path::new(&diag_file)),
                             function: self.current_function_name.as_deref(),
                             line: self.current_pattern_span.map(|(line, _)| line),
                             column: self.current_pattern_span.map(|(_, column)| column),
@@ -1360,13 +1361,14 @@ impl Lowerer {
                 // hir/lower/stmt_lowering.rs; reached for
                 // `val x = match subj: case Some(v)`. See
                 // hir/lower/option_pattern_shape_diag.rs.
+                let diag_file = self.body_diagnostic_file();
                 crate::hir::lower::option_pattern_shape_diag::report_if_never_option_with_owner(
                     Some(pattern_enum.as_str()),
                     variant,
                     self.module.types.get(subject_ty),
                     "expression form",
                     crate::hir::lower::option_pattern_shape_diag::DiagLocation {
-                        file: self.current_file.as_deref(),
+                        file: (!diag_file.is_empty()).then_some(std::path::Path::new(&diag_file)),
                         function: self.current_function_name.as_deref(),
                         line: self.current_pattern_span.map(|(line, _)| line),
                         column: self.current_pattern_span.map(|(_, column)| column),
