@@ -270,7 +270,10 @@ The `[hir-cache]` summary reports `scopes_pruned=` and
 ### Measured (native, full CLI MIR shard 0/8, 16 GB cap, unprofiled)
 
 Same replay as 4a (tree 099747a0c47, 1,895 hits, 1 miss). Stage 2 of
-24cdc0a68cd plus a local build-only patch (see gaps): base sha256
+24cdc0a68cd plus a local, uncommitted build-only patch (690ad2a60ab made
+`native_build_main.spl` use `selected_compiler` before its declaration, so
+24cdc0a68cd does not build, fixed upstream by 9a84749b639; the patch
+passes `None` there): base sha256
 355e7a2c12234062, fix 4b3a56da981ec243. Order: fix, base, fix.
 
 | | base (RB1) | fix (RF1) | fix (RF2) |
