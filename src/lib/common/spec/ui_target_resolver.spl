@@ -55,6 +55,14 @@ fn resolve_err(code: text, message: text) -> UiResolveResult:
 #       actions: click, focus
 #       source_file: src/app/office/sheets/toolbar.spl
 #       source_line: 12
+# and the committed lock form written by src/app/ui_manifest/main.spl
+# (config/ui-locks/*.ui.sdn), a keyed map ending at the next top-level key:
+#   nodes:
+#       btn_save:
+#           kind: button
+#           actions: activate
+#           source_file: src/app/office/sheets/sheets_app.spl
+#           source_line: 53
 
 fn value_after(line: text, key: text) -> text:
     val t = line.trim()
@@ -77,6 +85,22 @@ fn parse_actions(raw: text) -> [text]:
             out.push(a)
     out
 
+fn indent_of(line: text) -> i64:
+    var n = 0
+    while n < line.len() and line[n] == ' ':
+        n = n + 1
+    n
+
+# Keyed node entry of the committed lock form: a bare `<id>:` line one level
+# under `nodes:` (all entries share the first entry's indent).
+fn keyed_node_id(trimmed: text) -> text:
+    if not trimmed.ends_with(":") or trimmed.starts_with("- ") or trimmed.starts_with("#"):
+        return ""
+    val key = trimmed[0:trimmed.len() - 1].trim()
+    if key == "" or key.contains(":") or key.contains(" "):
+        return ""
+    key
+
 pub fn parse_ui_manifest(source: text) -> UiManifest:
     var app_id = ""
     var nodes: [UiManifestNode] = []
@@ -86,13 +110,42 @@ pub fn parse_ui_manifest(source: text) -> UiManifest:
     var cur_file = ""
     var cur_line = 0
     var has_cur = false
+    # Keyed-map state (committed config/ui-locks/*.ui.sdn form).
+    var in_nodes = false
+    var nodes_indent = 0
+    var entry_indent = -1
+    var list_form = false
     val lines = source.split("\n")
     for line in lines:
+        val trimmed = line.trim()
+        if trimmed == "":
+            continue
+        val ind = indent_of(line)
+        if in_nodes and ind <= nodes_indent:
+            in_nodes = false
+            if not list_form:
+                if has_cur and cur_id != "":
+                    nodes.push(UiManifestNode(id: cur_id, kind: cur_kind, actions: cur_actions, source_file: cur_file, source_line: cur_line))
+                has_cur = false
+                cur_id = ""
+        if trimmed == "nodes:":
+            in_nodes = true
+            nodes_indent = ind
+            entry_indent = -1
+            continue
         val app = value_after(line, "app_id")
         if app != "" and app_id == "":
             app_id = app
-        val nid = value_after(line, "id")
-        if line.trim().starts_with("- id:") and nid != "":
+        if trimmed.starts_with("- id:"):
+            list_form = true
+        var keyed = ""
+        if in_nodes and not list_form and (entry_indent < 0 or ind == entry_indent):
+            keyed = keyed_node_id(trimmed)
+        var nid = value_after(line, "id")
+        if keyed != "":
+            nid = keyed
+            entry_indent = ind
+        if (keyed != "" or trimmed.starts_with("- id:")) and nid != "":
             if has_cur and cur_id != "":
                 nodes.push(UiManifestNode(id: cur_id, kind: cur_kind, actions: cur_actions, source_file: cur_file, source_line: cur_line))
             cur_id = nid

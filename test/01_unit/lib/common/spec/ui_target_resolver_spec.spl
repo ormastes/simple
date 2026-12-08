@@ -2,6 +2,7 @@
 # negative fixtures (misspelled, duplicate, ambiguous, unsupported action).
 # Contract: doc/04_architecture/ui/testing/typed_ui_interface_arch.md §Identity
 use std.spec.{describe, it, expect}
+use std.io.{file_read}
 use std.common.spec.ui_target.{ui_target_symbol, ui_target_qualified, ui_target_pattern, ui_target_focused, ui_target_runtime, ui_target_name}
 use std.common.spec.ui_target_resolver.{parse_ui_manifest, resolve, resolve_action, check_duplicate_ids, did_you_mean, edit_distance}
 
@@ -138,3 +139,81 @@ describe "negative fixture: unsupported action (UIE1003)":
         expect(r.code).to_equal("UIE1003")
         assert_true(r.message.contains("toolbar.save"))
         assert_true(r.message.contains("click"))
+
+# Committed lock format: config/ui-locks/*.ui.sdn is written by
+# src/app/ui_manifest/main.spl as a KEYED map (`nodes:` -> `<id>:` -> fields),
+# not the `- id:` list form above. Both forms must parse.
+fn keyed_manifest_text() -> text:
+    var s = "schema_version: 1\n"
+    s = s + "app_id: demo\n"
+    s = s + "nodes:\n"
+    s = s + "    ok_btn:\n"
+    s = s + "        kind: button\n"
+    s = s + "        actions: \n"
+    s = s + "        source_file: src/app/demo.spl\n"
+    s = s + "        source_line: 7\n"
+    s = s + "    name_field:\n"
+    s = s + "        kind: text\n"
+    s = s + "        actions: type, clear\n"
+    s = s + "        source_file: src/app/demo.spl\n"
+    s = s + "        source_line: 9\n"
+    s = s + "trailer:\n"
+    s = s + "    kind: ignored\n"
+    s
+
+fn list_with_empty_field_text() -> text:
+    var s = "app_id: demo\n"
+    s = s + "nodes:\n"
+    s = s + "  - id: a\n"
+    s = s + "    kind: label\n"
+    s = s + "    actions:\n"
+    s = s + "    source_line: 3\n"
+    s = s + "  - id: b\n"
+    s = s + "    kind: button\n"
+    s = s + "    actions: click\n"
+    s
+
+describe "committed keyed lock format":
+    # @req REQ-WP02-005
+    it "parses the real committed calc lock file into its ten nodes":
+        val m = parse_ui_manifest(file_read("config/ui-locks/app.office.calc.ui.sdn"))
+        expect(m.app_id).to_equal("app.office.calc")
+        expect(m.nodes.len()).to_equal(10)  # oracle: the lock lists ten node keys
+        expect(m.nodes[0].id).to_equal("btn_save")
+        expect(m.nodes[0].kind).to_equal("button")
+        expect(m.nodes[0].actions.len()).to_equal(1)
+        expect(m.nodes[0].actions[0]).to_equal("activate")
+        expect(m.nodes[0].source_file).to_equal("src/app/office/sheets/sheets_app.spl")
+        expect(m.nodes[0].source_line).to_equal(53)
+        expect(m.nodes[2].id).to_equal("cell_ref_label")
+        expect(m.nodes[2].actions.len()).to_equal(0)  # oracle: `actions: ` is empty
+        expect(m.nodes[9].id).to_equal("status")
+        expect(m.nodes[9].source_line).to_equal(77)
+
+    it "resolves a supported action against the committed calc lock":
+        # @req REQ-WP02-005
+        val m = parse_ui_manifest(file_read("config/ui-locks/app.office.calc.ui.sdn"))
+        val r = resolve_action(ui_target_symbol("btn_save"), "activate", m)
+        assert_true(r.ok)
+        val bad = resolve_action(ui_target_symbol("cell_grid"), "activate", m)
+        expect(bad.code).to_equal("UIE1003")
+
+    it "stops the keyed node block at the next top-level key":
+        # @req REQ-WP02-005
+        val m = parse_ui_manifest(keyed_manifest_text())
+        expect(m.nodes.len()).to_equal(2)
+        expect(m.nodes[0].id).to_equal("ok_btn")
+        expect(m.nodes[0].actions.len()).to_equal(0)
+        expect(m.nodes[1].id).to_equal("name_field")
+        expect(m.nodes[1].kind).to_equal("text")
+        expect(m.nodes[1].actions.len()).to_equal(2)
+        expect(m.nodes[1].source_line).to_equal(9)
+
+    it "does not read an empty list-form field as a keyed node":
+        # @req REQ-WP02-005
+        val m = parse_ui_manifest(list_with_empty_field_text())
+        expect(m.nodes.len()).to_equal(2)
+        expect(m.nodes[0].id).to_equal("a")
+        expect(m.nodes[0].actions.len()).to_equal(0)
+        expect(m.nodes[0].source_line).to_equal(3)
+        expect(m.nodes[1].id).to_equal("b")

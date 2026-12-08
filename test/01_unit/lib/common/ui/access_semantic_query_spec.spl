@@ -17,8 +17,8 @@ real `UiAccessSnapshot` and parse a real manifest text with
 
 ## Compatibility and limitations
 
-Caps are 100 rows and depth 32; a larger request is clamped and reported, a
-non-positive limit is a typed error. Cursors anchor on canonical ids, so they
+Caps are 100 rows, depth 32 and 65536 bytes; a larger request is clamped and reported, a
+non-positive limit or byte budget is a typed error. Cursors anchor on canonical ids, so they
 stay valid only while the anchor node remains in the match set.
 
 ## Verification guidance and troubleshooting
@@ -38,10 +38,12 @@ use common.ui.access.{
     UiAccessSurface,
     UiAccessSnapshot,
     UI_ACCESS_SEMANTIC_MAX_ROWS,
+    UI_ACCESS_SEMANTIC_MAX_BYTES,
     ui_access_semantic_query,
     ui_access_semantic_actions
 }
 use std.common.spec.ui_target_resolver.{parse_ui_manifest}
+use std.io.{file_read}
 
 fn _sem_node(id: text, kind: text, children: [text]) -> UiAccessNode:
     var child_ids: [text] = []
@@ -105,18 +107,18 @@ describe "common.ui.access semantic query and actions":
         val snap = _sem_snapshot()
         # @capture(action_trace): page row ids and next cursors for three pages of size 2
         step("Query the first page of table nodes with limit 2")
-        val p1 = ui_access_semantic_query(snap, "table", "", "", 2, 8)
+        val p1 = ui_access_semantic_query(snap, "table", "", "", 2, 8, 4096)
         expect(p1.ok).to_equal(true)
         expect(_sem_page_ids(p1.rows)).to_equal("cell_grid,t2,")
         expect(p1.next_cursor).to_equal("after:calc:main#t2")
         step("Follow the cursor to the second and last pages")
-        val p2 = ui_access_semantic_query(snap, "table", "", p1.next_cursor, 2, 8)
+        val p2 = ui_access_semantic_query(snap, "table", "", p1.next_cursor, 2, 8, 4096)
         expect(_sem_page_ids(p2.rows)).to_equal("t3,t4,")
-        val p3 = ui_access_semantic_query(snap, "table", "", p2.next_cursor, 2, 8)
+        val p3 = ui_access_semantic_query(snap, "table", "", p2.next_cursor, 2, 8, 4096)
         expect(_sem_page_ids(p3.rows)).to_equal("t5,")
         expect(p3.next_cursor).to_equal("")
         step("Re-issue the second-page cursor and get the identical page")
-        val p2_again = ui_access_semantic_query(snap, "table", "", p1.next_cursor, 2, 8)
+        val p2_again = ui_access_semantic_query(snap, "table", "", p1.next_cursor, 2, 8, 4096)
         expect(_sem_page_ids(p2_again.rows)).to_equal(_sem_page_ids(p2.rows))
         expect(p3.total_matches).to_equal(5)  # oracle: fixture has five table nodes
 
@@ -125,18 +127,18 @@ describe "common.ui.access semantic query and actions":
         val snap = _sem_snapshot()
         # @capture(action_trace): effective vs requested limit and depth after clamping
         step("Request more rows and depth than the hard caps allow")
-        val page = ui_access_semantic_query(snap, "", "", "", 5000, 999)
+        val page = ui_access_semantic_query(snap, "", "", "", 5000, 999, 4096)
         expect(page.ok).to_equal(true)
         expect(page.limit).to_equal(UI_ACCESS_SEMANTIC_MAX_ROWS)
         expect(page.requested_limit).to_equal(5000)  # oracle: echo of the request
         expect(page.limit_clamped).to_equal(true)
         expect(page.depth_clamped).to_equal(true)
         step("Prune nodes below the requested depth")
-        val shallow = ui_access_semantic_query(snap, "table", "", "", 10, 1)
+        val shallow = ui_access_semantic_query(snap, "table", "", "", 10, 1, 4096)
         expect(_sem_page_ids(shallow.rows)).to_equal("cell_grid,t2,t3,t4,")
         expect(shallow.depth_pruned).to_equal(1)  # oracle: only t5 sits at depth 2
         step("Reject a zero limit with a typed error")
-        val bad = ui_access_semantic_query(snap, "table", "", "", 0, 4)
+        val bad = ui_access_semantic_query(snap, "table", "", "", 0, 4, 4096)
         expect(bad.ok).to_equal(false)
         expect(bad.error.code()).to_equal("invalid_limit")
 
@@ -167,13 +169,66 @@ describe "common.ui.access semantic query and actions":
         val act = ui_access_semantic_actions(snap, manifest, "calc:main#nope")
         expect(act.ok).to_equal(false)
         expect(act.error.code()).to_equal("unknown_node")
-        val q = ui_access_semantic_query(snap, "", "nope", "", 5, 4)
+        val q = ui_access_semantic_query(snap, "", "nope", "", 5, 4, 4096)
         expect(q.error.code()).to_equal("unknown_node")
         step("Pass a malformed cursor and a cursor whose anchor is outside the match set")
-        val malformed = ui_access_semantic_query(snap, "table", "", "garbage", 5, 4)
+        val malformed = ui_access_semantic_query(snap, "table", "", "garbage", 5, 4, 4096)
         expect(malformed.error.code()).to_equal("bad_cursor")
-        val stale = ui_access_semantic_query(snap, "table", "", "after:calc:main#btn_save", 5, 4)
+        val stale = ui_access_semantic_query(snap, "table", "", "after:calc:main#btn_save", 5, 4, 4096)
         expect(stale.error.code()).to_equal("bad_cursor")
         step("Ask for actions of a tree node the manifest does not declare")
+        val missing = ui_access_semantic_actions(snap, manifest, "t3")
+        expect(missing.error.code()).to_equal("not_in_manifest")
+
+    it "stops a page before it exceeds the byte budget and continues on the next cursor":
+        # @req REQ-WP02-006
+        val snap = _sem_snapshot()
+        # Row bytes = byte length of canonical id + surface id + widget id + kind
+        # + text value + prop keys/values + child ids + action names.
+        # Fixture: cell_grid 56, t2 35, t3 35, t4 47 (one child id), t5 35.
+        # @capture(action_trace): rows, page_bytes and bytes_clamped per page under a 100-byte budget
+        step("Query tables with a 100-byte budget and a row limit that never binds")
+        val p1 = ui_access_semantic_query(snap, "table", "", "", 10, 8, 100)
+        expect(p1.ok).to_equal(true)
+        expect(_sem_page_ids(p1.rows)).to_equal("cell_grid,t2,")
+        expect(p1.page_bytes).to_equal(91)  # oracle: 56 + 35; adding t3 would make 126
+        expect(p1.bytes_clamped).to_equal(true)
+        expect(p1.next_cursor).to_equal("after:calc:main#t2")
+        step("Follow the cursor until the last page")
+        val p2 = ui_access_semantic_query(snap, "table", "", p1.next_cursor, 10, 8, 100)
+        expect(_sem_page_ids(p2.rows)).to_equal("t3,t4,")
+        expect(p2.page_bytes).to_equal(82)  # oracle: 35 + 47; adding t5 would make 117
+        expect(p2.bytes_clamped).to_equal(true)
+        val p3 = ui_access_semantic_query(snap, "table", "", p2.next_cursor, 10, 8, 100)
+        expect(_sem_page_ids(p3.rows)).to_equal("t5,")
+        expect(p3.page_bytes).to_equal(35)
+        expect(p3.bytes_clamped).to_equal(false)
+        expect(p3.next_cursor).to_equal("")
+        step("Clamp a budget above the hard byte cap and reject unusable budgets")
+        val big = ui_access_semantic_query(snap, "table", "", "", 10, 8, 10000000)
+        expect(big.max_bytes).to_equal(UI_ACCESS_SEMANTIC_MAX_BYTES)
+        expect(big.requested_bytes).to_equal(10000000)  # oracle: echo of the request
+        expect(big.page_bytes).to_equal(208)  # oracle: 56 + 35 + 35 + 47 + 35
+        expect(big.bytes_clamped).to_equal(false)
+        val zero = ui_access_semantic_query(snap, "table", "", "", 10, 8, 0)
+        expect(zero.error.code()).to_equal("invalid_bytes")
+        val tiny = ui_access_semantic_query(snap, "table", "", "", 10, 8, 40)
+        expect(tiny.error.code()).to_equal("row_too_large")  # oracle: cell_grid alone is 56 bytes
+
+    it "derives action descriptors from the committed calc lock file":
+        # @req REQ-WP02-005
+        val snap = _sem_snapshot()
+        val manifest = parse_ui_manifest(file_read("config/ui-locks/app.office.calc.ui.sdn"))
+        # @capture(action_trace): descriptors read from config/ui-locks/app.office.calc.ui.sdn
+        step("List actions for the grid and the save button from the real lock")
+        val grid = ui_access_semantic_actions(snap, manifest, "cell_grid")
+        expect(grid.ok).to_equal(true)
+        expect(grid.actions.len()).to_equal(1)  # oracle: lock declares `actions: select`
+        expect(grid.actions[0].action).to_equal("select")
+        expect(grid.actions[0].source_line).to_equal(64)
+        val save = ui_access_semantic_actions(snap, manifest, "btn_save")
+        expect(save.actions[0].action).to_equal("activate")
+        expect(save.actions[0].source_line).to_equal(53)
+        step("A tree node absent from the lock stays a typed error")
         val missing = ui_access_semantic_actions(snap, manifest, "t3")
         expect(missing.error.code()).to_equal("not_in_manifest")
