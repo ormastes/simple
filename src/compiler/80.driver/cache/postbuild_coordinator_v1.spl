@@ -14,6 +14,8 @@
 use std.nogc_sync_mut.io.disk_admission.{disk_publish_admitted}
 use std.nogc_sync_mut.io.file_ops.{file_publish_noreplace}
 use std.io_runtime.{file_exists, file_read, file_write, file_delete, dir_create_all, getpid}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.common.crypto.sha256.{sha256_text}
 
 var _postbuild_publish_seq: i64 = 0
 
@@ -72,6 +74,9 @@ pub fn postbuild_record_v1(root: text, current_generation: text, job_generation:
         return "postbuild: invalid state {state} for kind {kind}"
     val path = postbuild_path_v1(root, current_generation, kind)
     val content = _postbuild_render_v1(current_generation, kind, state, digest)
+    _postbuild_publish_immutable_v1(path, content)
+
+fn _postbuild_publish_immutable_v1(path: text, content: text) -> text:
     if file_exists(path):
         if file_read(path) == content:
             return ""
@@ -140,3 +145,92 @@ pub fn postbuild_wait_required_v1(root: text, generation: text, tier: text) -> b
 
 export POSTBUILD_SCHEMA_V1, PostbuildViewV1
 export postbuild_path_v1, postbuild_record_v1, postbuild_load_v1, postbuild_wait_required_v1
+
+
+# V2 binary receipts name an admitted output action, not merely one source tree.
+# Source-only TLDR/tests and historical V1 records stay in their own namespace.
+# Final action identity includes the complete validated closure and link-input
+# witness. The output digest is deliberately excluded: different bytes for
+# the same action must remain an immutable conflict, not distinct identities.
+fn _postbuild_witness_rows_valid_v2(rows: [text]) -> bool:
+    if rows.len() == 0: return false
+    var previous = ""
+    for row in rows:
+        val tab = row.last_index_of("\t")
+        if tab <= 0: return false
+        val path = row.substring(0, tab)
+        val digest = row.substring(tab + 1)
+        if path.contains("\t") or path.contains("\n") or path.contains("\r") or not sha256_lower_hex_valid(digest):
+            return false
+        if previous != "" and path <= previous: return false
+        previous = path
+    true
+
+fn _postbuild_frame_v2(value: text) -> text:
+    value.byte_len().to_text() + ":" + value
+
+@allow(primitive_api, unnamed_duplicate_typed_args) # framed receipt wire rows and digest
+pub fn postbuild_final_action_key_v2(preflight_key: text, source_rows: [text], input_rows: [text]) -> text:
+    if not sha256_lower_hex_valid(preflight_key) or not _postbuild_witness_rows_valid_v2(source_rows) or not _postbuild_witness_rows_valid_v2(input_rows):
+        return ""
+    var frames = ["simple.postbuild-final-action/2:", _postbuild_frame_v2(preflight_key), _postbuild_frame_v2(source_rows.len().to_text())]
+    for row in source_rows: frames.push(_postbuild_frame_v2(row))
+    frames.push(_postbuild_frame_v2(input_rows.len().to_text()))
+    for row in input_rows: frames.push(_postbuild_frame_v2(row))
+    sha256_text(frames.join(""))
+
+pub struct PostbuildVerifiedOutputV2:
+    source_generation: text
+    final_action_key: text
+    artifact_digest: text
+
+pub struct PostbuildBinaryIdentityV2:
+    source_generation: text
+    action_key: text
+
+pub struct PostbuildBinaryViewV2:
+    identity: PostbuildBinaryIdentityV2
+    state: text
+    digest: text
+
+fn _postbuild_binary_identity_valid_v2(identity: PostbuildBinaryIdentityV2) -> bool:
+    sha256_lower_hex_valid(identity.source_generation) and sha256_lower_hex_valid(identity.action_key)
+
+pub fn postbuild_binary_path_v2(root: text, identity: PostbuildBinaryIdentityV2) -> text:
+    if not _postbuild_binary_identity_valid_v2(identity): return ""
+    root + "/postbuild/binary-v2/" + identity.source_generation + "/" + identity.action_key + ".sdn"
+
+fn _postbuild_binary_render_v2(identity: PostbuildBinaryIdentityV2, digest: text) -> text:
+    "schema: simple.postbuild-binary/2\n" +
+        "source_generation: " + identity.source_generation + "\n" +
+        "action_key: " + identity.action_key + "\n" +
+        "state: ready\n" + "digest: " + digest + "\n"
+
+# Only a published artifact can settle an output action. Failed attempts stay
+# in their attempt evidence and cannot prevent a later successful immutable
+# output receipt. No source-only fallback or promotion of historical V1 output.
+@allow(primitive_api, unnamed_duplicate_typed_args) # root/source/artifact digest are existing receipt wire fields
+pub fn postbuild_record_binary_v2(root: text, current_source: text,
+        identity: PostbuildBinaryIdentityV2, digest: text) -> text:
+    if current_source != identity.source_generation:
+        return "postbuild: stale binary source generation"
+    val path = postbuild_binary_path_v2(root, identity)
+    if path == "" or not sha256_lower_hex_valid(digest):
+        return "postbuild: missing or invalid admitted binary identity/digest"
+    _postbuild_publish_immutable_v1(path, _postbuild_binary_render_v2(identity, digest))
+
+pub fn postbuild_load_binary_v2(root: text, identity: PostbuildBinaryIdentityV2) -> PostbuildBinaryViewV2:
+    val pending = PostbuildBinaryViewV2(identity: identity, state: "pending", digest: "")
+    val path = postbuild_binary_path_v2(root, identity)
+    if path == "" or not file_exists(path): return pending
+    val bytes = file_read(path)
+    val digest = _postbuild_field_v1(bytes, "digest")
+    # Exact canonical record check rejects foreign, duplicate or extra fields.
+    if not sha256_lower_hex_valid(digest) or bytes != _postbuild_binary_render_v2(identity, digest):
+        return pending
+    PostbuildBinaryViewV2(identity: identity, state: "ready", digest: digest)
+
+# A cold producer cannot qualify a published pathname from its own later hash.
+@allow(primitive_api, unnamed_duplicate_typed_args) # exact digest equality predicate
+pub fn postbuild_output_witness_matches_v2(private_digest: text, observed_digest: text) -> bool:
+    sha256_lower_hex_valid(private_digest) and private_digest == observed_digest

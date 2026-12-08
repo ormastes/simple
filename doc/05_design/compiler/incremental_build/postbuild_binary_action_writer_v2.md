@@ -1,0 +1,13 @@
+# Postbuild immutable action receipt writer (C6/A2)
+
+The source-only [collision](../../../08_tracking/bug/native_postbuild_receipt_entry_collision_2026-12-09.md) remains open in the current CLI. The native compiler's postbuild coordinator now has a separate v2 contract for binding source generation, final action key and actual artifact digest. Historical v1 source-only records remain unchanged and cannot qualify v2 artifacts.
+
+A v2 binary ready record uses the canonical path `<cache>/postbuild/binary-v2/<source-generation>/<action-key>.sdn`. All three digests are exact lowercase SHA-256. Identical ready bytes replay without overwrite; a different artifact digest for the same source/action conflicts. The final action helper frames the preflight digest plus complete validated closure and external link-input witness rows, excluding the output digest from the action key so nondeterminism still conflicts. The helper checks witness shape; it does not independently observe a compiler process. The private-output witness predicate requires an exact valid digest. The caller must establish actual source/action authority and measure the artifact produced by that action.
+
+This change deliberately lands only the qualified coordinator contract and its tests. It does not change the native CLI's current publication hook. A separate integration must derive the admitted action and exact linker output, validate the copied artifact before cold promotion, and retain proof for a warm restore. Old v1 aggregate tier helpers are not authority for v2 binary outcomes.
+
+## Actual direct native diagnostic
+
+At `217c4337dbcb04c7b3074181cdf4dd9d7870a41e`, admitted Stage2 compiler SHA-256 `11634635f66634cc8f8f56a6a5667d63ddc17f98282b99c747e570e225c53464`, Linux x86-64, direct native entry `test/fixtures/compiler/postbuild_binary_action/main.spl`: build and execution exit 0, reporting distinct actions, replay/conflict, stale/invalid and legacy isolation. Binary SHA-256 `f921c18b85ddedb213519938b8c82ca090eb127b0a2115e04fff6b0d93658fce`; build log `c58af74848d4634739944f9b5757dfd4388cb622735ab557ea49a85c9c8f38ce`; run log `de8f3f4ac53af750b7baafaab52d1520cb26bcc7c61e88f1d4974062a3388668`. The coordinator and diagnostic source are retained byte-for-byte. The producer is not an installed SDK.
+
+The separate cold/warm integration diagnostic at `b5ef3ac5f1b` exited 124 after a 1,500-second build bound, with final logged HIR progress 382/613 and no executed assertion. That attempt did not qualify the CLI integration. Do not use this partial coordinator result as a release artifact admission or claim the collision fixed end-to-end.

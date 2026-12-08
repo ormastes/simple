@@ -1,0 +1,48 @@
+# Native diagnostic of actual immutable receipt writer and loader. No CLI rebuild.
+use compiler.driver.cache.postbuild_coordinator_v1.{PostbuildBinaryIdentityV2, postbuild_binary_path_v2, postbuild_record_binary_v2, postbuild_load_binary_v2, postbuild_final_action_key_v2, postbuild_output_witness_matches_v2, postbuild_record_v1, postbuild_load_v1}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove}
+use std.io_runtime.{file_read, file_write}
+
+fn _exercise(root: text) -> i64:
+    val source = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    val a = PostbuildBinaryIdentityV2(source_generation: source, action_key: "1111111111111111111111111111111111111111111111111111111111111111")
+    val b = PostbuildBinaryIdentityV2(source_generation: source, action_key: "2222222222222222222222222222222222222222222222222222222222222222")
+    val d1 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    val d2 = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    val preflight = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+    val closure = ["source.spl\t" + d1]
+    val action1 = postbuild_final_action_key_v2(preflight, closure, ["plugin.so\t" + d1])
+    val action2 = postbuild_final_action_key_v2(preflight, closure, ["plugin.so\t" + d2])
+    if action1 == "" or action2 == "" or action1 == action2 or postbuild_final_action_key_v2(preflight, closure, ["plugin.so\t" + d1]) != action1: return 14
+    if postbuild_final_action_key_v2(preflight, closure, []) != "": return 15
+    val derived1 = PostbuildBinaryIdentityV2(source_generation: source, action_key: action1)
+    val derived2 = PostbuildBinaryIdentityV2(source_generation: source, action_key: action2)
+    if postbuild_record_binary_v2(root, source, derived1, d1) != "" or postbuild_record_binary_v2(root, source, derived2, d2) != "": return 16
+    if postbuild_load_binary_v2(root, derived1).digest != d1 or postbuild_load_binary_v2(root, derived2).digest != d2: return 17
+    if not postbuild_output_witness_matches_v2(d1, d1) or postbuild_output_witness_matches_v2(d1, d2) or postbuild_output_witness_matches_v2("", d1): return 18
+    val invalid = PostbuildBinaryIdentityV2(source_generation: source, action_key: "")
+    if postbuild_record_binary_v2(root, "stale", a, d1) == "" or postbuild_record_binary_v2(root, source, invalid, d1) == "" or postbuild_record_binary_v2(root, source, a, "") == "":
+        return 1
+    if postbuild_load_binary_v2(root, a).state != "pending": return 2
+    if postbuild_record_v1(root, source, source, "binary", "ready", d1) != "": return 3
+    if postbuild_load_binary_v2(root, a).state != "pending": return 4
+    if postbuild_binary_path_v2(root, a) == postbuild_binary_path_v2(root, b): return 5
+    if postbuild_record_binary_v2(root, source, a, d1) != "" or postbuild_record_binary_v2(root, source, b, d2) != "": return 6
+    if postbuild_load_binary_v2(root, a).digest != d1 or postbuild_load_binary_v2(root, b).digest != d2: return 7
+    if postbuild_record_binary_v2(root, source, a, d1) != "" or postbuild_record_binary_v2(root, source, a, d2) == "": return 8
+    if postbuild_load_binary_v2(root, a).digest != d1 or postbuild_load_v1(root, source).binary_digest != d1: return 9
+    val path = postbuild_binary_path_v2(root, b)
+    if not file_write(path, file_read(path) + "extra: invalid\n"): return 10
+    if postbuild_load_binary_v2(root, b).state != "pending" or postbuild_load_binary_v2(root, a).state != "ready": return 11
+    0
+
+fn main() -> i64:
+    val root = match secure_temp_dir(".", "simple-postbuild-action-"):
+        case Ok(path): path
+        case Err(_): return 12
+    val result = _exercise(root)
+    if not dir_remove(root, true): return 13
+    if result == 0:
+        print "PASS postbuild binary action receipts: distinct actions, replay/conflict, stale/invalid and legacy isolation"
+    result
