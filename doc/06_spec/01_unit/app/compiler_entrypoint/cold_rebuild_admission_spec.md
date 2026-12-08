@@ -32,3 +32,14 @@ judged against the parent's generation, not CURRENT's. A malformed or empty
 digest, bytes that do not hash to the digest, and a deleted snapshot each fail
 closed with `inherited-package-index-snapshot-unavailable:<reason>`, and
 `CURRENT` is left untouched.
+
+The pending cold-rebuild scenarios close the same race for a parent that
+admitted `cold-rebuild-pending`. Its admission pins the stale graph it judged
+in `SIMPLE_PACKAGE_INDEX_PENDING_BASE_DIGEST`, and the worker re-judges the
+pending transition against that content-addressed generation. After a
+concurrent publish re-points `CURRENT` to a complete graph that already binds
+the new revision, the in-flight worker still admits. A missing or malformed
+pin, a deleted pinned snapshot, a pin naming a generation that binds the new
+revision or an entry-less binding generation, a pin leaked into a bound
+(`pending=0`) worker, and a missing rebuild marker all fail closed; none falls
+back to `CURRENT` or fresh admission.
