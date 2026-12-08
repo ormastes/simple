@@ -378,6 +378,9 @@ impl Linter:
             val header_indent = indent_width(line)
             var j = i + 1
             var body: [String] = []
+            val inline_stmt = extract_inline_example_body(trimmed)
+            if inline_stmt != "":
+                body.push(inline_stmt)
             var body_in_triple_quote = in_triple_quote
             while j < lines.len():
                 val body_line = lines[j]
@@ -782,14 +785,18 @@ fn collect_asserting_helpers(lines: [String]) -> Dict<String, bool>:
             i = i + 1
             continue
         val trimmed = line.trim()
-        if not (trimmed.starts_with("fn ") or trimmed.starts_with("me ")):
+        val fn_header = _strip_helper_fn_modifiers(trimmed)
+        if fn_header == "":
             i = i + 1
             continue
-        val open_paren = trimmed.find("(")
+        val open_paren = fn_header.find("(")
         if open_paren < 4:
             i = i + 1
             continue
-        val name = trimmed.slice(3, open_paren).trim()
+        var name = fn_header.slice(3, open_paren).trim()
+        val lt = name.find("<")
+        if lt > 0:
+            name = name.slice(0, lt).trim()
         if name == "" or name.contains(" "):
             i = i + 1
             continue
@@ -862,6 +869,59 @@ fn collect_asserting_helpers(lines: [String]) -> Dict<String, bool>:
                 good[caller] = true
                 queue.push(caller)
     good
+
+fn extract_inline_example_body(trimmed: String) -> String:
+    """Extract the inline statement after `it \"...\":` or `slow_it \"...\":`."""
+    var k = 0
+    if trimmed.starts_with("it \""):
+        k = 4
+    elif trimmed.starts_with("slow_it \""):
+        k = 9
+    else:
+        return ""
+    val n = trimmed.len()
+    var closed = false
+    while k < n:
+        val ch = trimmed.slice(k, k + 1)
+        if ch == "\\":
+            k = k + 2
+            continue
+        if ch == "\"":
+            closed = true
+            k = k + 1
+            break
+        k = k + 1
+    if not closed:
+        return ""
+    val rest = trimmed.slice(k).trim()
+    if not rest.starts_with(":"):
+        return ""
+    val after_colon = rest.slice(1).trim()
+    if after_colon == "" or after_colon.starts_with("#"):
+        return ""
+    after_colon
+
+fn _strip_helper_fn_modifiers(trimmed: String) -> String:
+    """Strip leading visibility/storage modifiers before a helper `fn` or `me` header."""
+    var rest = trimmed
+    var changed = true
+    while changed:
+        changed = false
+        if rest.starts_with("pub "):
+            rest = rest.slice(4).trim()
+            changed = true
+        elif rest.starts_with("pri "):
+            rest = rest.slice(4).trim()
+            changed = true
+        elif rest.starts_with("static "):
+            rest = rest.slice(7).trim()
+            changed = true
+        elif rest.starts_with("async "):
+            rest = rest.slice(6).trim()
+            changed = true
+    if rest.starts_with("fn ") or rest.starts_with("me "):
+        return rest
+    ""
 
 fn calls_asserting_helper(
     normalized: String, helper_names: Dict<String, bool>
