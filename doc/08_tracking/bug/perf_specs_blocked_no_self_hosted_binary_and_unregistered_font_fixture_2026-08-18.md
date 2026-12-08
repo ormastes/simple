@@ -1,6 +1,6 @@
 # Two perf specs blocked: no self-hosted Simple binary, and an unregistered font fixture (2026-08-18)
 
-Status: fix-implemented-verification-pending (updated 2026-11-27; prior 2026-11-11 BLOCKED note below) —
+Status: wait-verify
 registered test font-fixture provenance support and unit verification implemented; remaining blocker is deployment of a
 pure-Simple self-hosted binary plus host-pinned baseline env, both outside a
 P3 lane's grant.
@@ -169,3 +169,7 @@ Tip `79445b063c4`, Rust seed sha256 prefix `fb80903917d6d5f5`.
   - `test/05_perf/graphics_2d/simple_2d_vector_fonts_perf_spec.spl`: vector-cache assertions pass (`cold_p50_ns=12986450`, `warm_p50_ns=5167211`, `warm_hits=217/217`, `warm_misses=0`, `checksum=562346002`, `checksum_mismatches=0`), failing 4 assertions solely due to unset `SIMPLE_2D_BITMAP_BASELINE_NS` / `SIMPLE_2D_BITMAP_BASELINE_CHECKSUM`.
   - `test/05_perf/stress/multicore_green_fanout_spec.spl`: `3 total, 1 passed, 2 failed`, both failures solely on `expect(stderr).to_equal("")` caused by the seed's mandatory stderr banner.
 - Still waiting for a deployed pure-Simple `bin/release/<triple>/simple` binary and host-pinned `SIMPLE_2D_BITMAP_BASELINE_*` values.
+
+## 2026-12-08 ARM64 Linux verification (A3-V2)
+
+- **Status:** `wait-verify` — fixed `src/lib/nogc_sync_mut/text_layout/font_renderer.spl` (`mutex_new_gate`/`mutex_unlock_gate` avoiding `mutex_new -> i64` collision): `font_fixture_registration_spec.spl` 2/2 PASS (was 0/2 FAIL), `font_registry_metadata_path_spec.spl` 2/2 PASS; `simple_2d_vector_fonts_perf_spec.spl` renders (`warm_hits=217/217`) failing only on unset `SIMPLE_2D_BITMAP_BASELINE_*`; `multicore_green_fanout_spec.spl` 1/3 fails 2 on seed stderr banner. Awaits deployed pure-Simple binary and host-pinned baseline env.

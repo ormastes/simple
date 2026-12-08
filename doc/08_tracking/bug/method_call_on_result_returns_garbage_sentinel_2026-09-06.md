@@ -5,7 +5,7 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 **Date:** 2026-09-06
-**Status:** OPEN (re-verified LIVE 2026-11-11, lane ne15 — see addendum)
+**Status: wait-verify
 **Found by:** orchestrator, while re-running the caret_workbench RED-before
 reproductions — a stale probe accessed `.content` on a `Result<MuxCapture,text>`
 and produced two FALSE test failures that looked like live defects.
@@ -130,3 +130,7 @@ Seed: `reject_unknown_result_method` in `hir/lower/expr/mod.rs` raises `LowerErr
 - UFCS free functions (`fn describe(r: Result<..>)` called as `r.describe()`) are admitted: the seed check now also matches BARE names (`k == method`, `f.name == method`, `imported_fn_owners`, `fn_param_defaults`). Pin: `ufcs_free_function_on_result_is_not_rejected`. The pure-Simple guard sits behind `not has_resolved_method`, and UFCS free functions resolve as `FreeFunction`, so they already escape it.
 - A Result type that came from a suffix-GUESSED method return is now tagged in `suffix_guessed_return_types` and never rejected.
 - **Known limit:** the "declared anywhere" escape is loose. Any loaded module declaring a same-named method (e.g. `X.len`) re-admits `r.len()`, so the fix mostly fires in import-free programs and does not yet cover the full stdlib-loaded case. Tightening needs receiver-typed resolution (follow-up).
+
+## 2026-12-08 ARM64 Linux verification (A3-V2)
+
+- **Status:** `wait-verify` — seed `reject_unknown_result_method` verified live on `bin/local/simple` (`r.len()` exits 1 with HIR lowering error); pure-Simple `result_builtin_method_name` present in `inference_expr_calls.spl`; awaits self-hosted native verification and 2 distinct `_spec.spl` close evidence files.

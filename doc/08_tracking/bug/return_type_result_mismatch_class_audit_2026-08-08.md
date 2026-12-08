@@ -1,6 +1,6 @@
 # Audit: non-`Result` declared return type, body returns `Ok()`/`Err()`
 
-- **Status:** AUDITED, partial fix landed
+- **Status: wait-verify
 - **Found:** 2026-08-08, follow-up to
   `try_operator_early_return_matches_neither_ok_nor_err_2026-08-07.md`
 - **Claimed count going in:** 1,385 repo-wide / 888 in `src/` (unverified,
@@ -366,3 +366,7 @@ signature that ends `-> Result<(), CompileError>`. `95.interp/execution/mod.spl`
 is clean, and no `linker_context.spl` exists any more. Classifier limits: it
 skips signatures longer than 15 lines and `fn` lines it cannot match to a
 `-> T:` return type.
+
+## 2026-12-08 ARM64 Linux verification (A3-V2)
+
+- **Status:** `wait-verify` — `effect_validation_result_spec.spl` 4/4 PASS, `macro_contracts_spec.spl` 10/10 PASS, `linker_wrapper_lib_support_spec.spl` 3/3 PASS; awaits typed `bin/simple check src/compiler` verification.

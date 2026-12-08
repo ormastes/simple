@@ -1,6 +1,6 @@
 # Gen2 Stateful Frontend Needs an Architectural Retirement Producer Contract
 
-Status: fix-implemented-verification-pending — 2026-11-26 BF-7 landed pure hardware Gen2 capture-to-RetireRecord lineage oracle (`src/hardware/riscv_common/core/gen2_retire_lineage.spl` + 7/7 spec + lint PASS); compiler-side `sequential.spl` wiring and admitted self-hosted RV32/RV64 GHDL vector run remain pending target/out-of-lane compiler verification.
+Status: wait-verify
 
 ## Observation
 
@@ -64,3 +64,7 @@ capture through retirement and reset, has landed at tip. Status: OPEN.
   sh scripts/check/check-riscv-rtl-sby-proof.shs
   SIMPLE_LIB=src bin/simple test test/03_system/app/hardware/feature/riscv_gen2_hwir_foundation_spec.spl
   ```
+
+## 2026-12-08 ARM64 Linux verification (A3-V2)
+
+- **Status:** `wait-verify` — `riscv_gen2_retire_lineage_spec.spl` 8/8 PASS and `riscv_formal_contract_spec.spl` 13/13 PASS; awaits `sequential.spl` wiring and GHDL RV32/RV64 vector verification.
