@@ -1,6 +1,6 @@
 # push-stage2-parent-runtime-inheritance FAILs under parallel push-batch load (Windows)
 
-- Status: open
+- Status: wait-verify (2026-12-08 A1-V7: single-worker in-process hash + scoped /proc/self/stat landed in authority.shs; Windows Git Bash 12x parallel push-batch load verification pending)
 - Severity: P2
 - Found: 2026-11-14, Windows host (Git Bash), worktree `C:/dev/wt/lbs-20261114`
 - Script: `scripts/check/check-stage2-parent-runtime-inheritance.shs`
@@ -24,3 +24,14 @@ snapshot/verify pair depends on something that is not stable between two calls
 
 Root cause not investigated (out of scope for the push-budget lane). Reproduce by
 running the gate 10x concurrently with `SELFTEST_GREEN_MARKER_DIR=none`.
+
+## 2026-12-08 Fix & ARM64 Audit (`A1-V7`)
+
+- **Disposition:** `wait-verify` (script fix landed; ARM64 Linux 1x + 10x concurrent and snapshot contract/streaming tests PASS; Windows Git Bash parallel push-batch load verification pending).
+- **Root-cause fix (`scripts/check/lib/bootstrap-stage3/authority.shs`):**
+  1. `bootstrap_stage3_hash_bound_path_list` now runs `workers == 1` (when `BOOTSTRAP_STAGE3_TEST_FORK_FAIL_AT` is unset) directly in-process without calling Perl `fork()`, avoiding MSYS2/Cygwin `fork()` emulation failures on small directories (such as `check-stage2-parent-runtime-inheritance.shs`'s 2-file fixture) during 12-way parallel push-batch execution.
+  2. `bootstrap_stage3_directory_snapshot` now reads `/proc/self/stat` only when the root matches `/proc/*/fd/[1-9]*` instead of on ordinary filesystem paths.
+- **Verification on ARM64 Linux:**
+  - `SELFTEST_GREEN_MARKER_DIR=none sh scripts/check/check-stage2-parent-runtime-inheritance.shs`: `PASS — 5 control(s) checked` (1x and 10/10 concurrent).
+  - `sh test/01_unit/scripts/bootstrap_stage3_snapshot_path_contract_test.shs`: `PASS: newline paths, stability binding, and transactional worker cleanup`.
+  - `sh test/01_unit/scripts/bootstrap_stage3_directory_snapshot_streaming_test.shs`: `PASS: bootstrap Stage 3 directory snapshot streams large authorities`.
