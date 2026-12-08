@@ -219,25 +219,68 @@ fn _build_chat_completion_chunk(model: text, role: text, content: text, finish_r
     r = r + _RB()
     r
 
+# Canonical HTTP SSE response head for incremental chunked delivery.
+fn sse_response_head() -> text:
+    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n\r\n"
+
+# Split completion text into incremental token chunks while preserving every
+# character and whitespace verbatim so joining all deltas equals `content`.
+fn split_stream_tokens(content: text) -> [text]:
+    if content == "":
+        return []
+    var chunks: [text] = []
+    var cur = ""
+    var seen_ws = false
+    var i = 0
+    while i < content.len():
+        val ch = content[i]
+        val is_ws = ch == " " or ch == "\n" or ch == "\r" or ch == "\t"
+        if (seen_ws and not is_ws) or cur.len() >= 16:
+            chunks.push(cur)
+            cur = ""
+            seen_ws = false
+        cur = cur + ch
+        if is_ws:
+            seen_ws = true
+        i = i + 1
+    if cur != "":
+        chunks.push(cur)
+    chunks
+
+fn _openai_sse_role_frame(model: text) -> text:
+    "data: " + _build_chat_completion_chunk(model, "assistant", "", "") + "\n\n"
+
+fn _openai_sse_delta_frame(model: text, delta: text) -> text:
+    "data: " + _build_chat_completion_chunk(model, "", delta, "") + "\n\n"
+
+fn _openai_sse_finish_frame(model: text, finish_reason: text) -> text:
+    "data: " + _build_chat_completion_chunk(model, "", "", finish_reason) + "\n\n"
+
+# Incremental OpenAI-compatible SSE frame emitter: flushes role frame, one frame
+# per token chunk, terminal finish_reason frame, and `data: [DONE]` sentinel.
+fn emit_chat_completion_stream_frames(content: text, model: text, finish_reason: text,
+        emit: fn(text) -> bool) -> bool:
+    if not emit(_openai_sse_role_frame(model)):
+        return false
+    for tok in split_stream_tokens(content):
+        if not emit(_openai_sse_delta_frame(model, tok)):
+            return false
+    if not emit(_openai_sse_finish_frame(model, finish_reason)):
+        return false
+    emit("data: [DONE]\n\n")
+
 # Full OpenAI-compatible SSE byte stream: role frame, content frame (if any),
 # terminal finish_reason frame, and the literal `data: [DONE]` sentinel.
-# TODO: [llm-caret-server][P2] The whole SSE body is built and returned at once; real SDK streaming wants chunked token-by-token delivery. Frame shapes are already correct, so this is a transport change, not a format one
 fn build_chat_completion_stream_response(content: text, model: text, finish_reason: text) -> text:
     var out = ""
-    out = out + "data: " + _build_chat_completion_chunk(model, "assistant", "", "") + "\n\n"
+    out = out + _openai_sse_role_frame(model)
     if content != "":
-        out = out + "data: " + _build_chat_completion_chunk(model, "", content, "") + "\n\n"
-    out = out + "data: " + _build_chat_completion_chunk(model, "", "", finish_reason) + "\n\n"
+        out = out + _openai_sse_delta_frame(model, content)
+    out = out + _openai_sse_finish_frame(model, finish_reason)
     out = out + "data: [DONE]\n\n"
     out
 
-# Full Anthropic-compatible SSE byte stream: message_start, content_block_start,
-# content_block_delta, content_block_stop, message_delta, message_stop -- each
-# frame is `event: <name>\ndata: {...}\n\n`.
-fn build_anthropic_stream_response(content: text, model: text, stop_reason: text,
-        input_tokens: i64, output_tokens: i64) -> text:
-    var out = ""
-    # message_start
+fn _anthropic_message_start_frame(model: text, input_tokens: i64) -> text:
     var msg = _LB()
     msg = msg + _Q() + "id" + _Q() + ":" + _Q() + "msg_llm_caret" + _Q() + ","
     msg = msg + _Q() + "type" + _Q() + ":" + _Q() + "message" + _Q() + ","
@@ -254,8 +297,9 @@ fn build_anthropic_stream_response(content: text, model: text, stop_reason: text
     start_data = start_data + _Q() + "type" + _Q() + ":" + _Q() + "message_start" + _Q() + ","
     start_data = start_data + _Q() + "message" + _Q() + ":" + msg
     start_data = start_data + _RB()
-    out = out + "event: message_start\ndata: " + start_data + "\n\n"
-    # content_block_start
+    "event: message_start\ndata: " + start_data + "\n\n"
+
+fn _anthropic_content_block_start_frame() -> text:
     var block0 = _LB()
     block0 = block0 + _Q() + "type" + _Q() + ":" + _Q() + "text" + _Q() + ","
     block0 = block0 + _Q() + "text" + _Q() + ":" + _Q() + _Q()
@@ -265,25 +309,28 @@ fn build_anthropic_stream_response(content: text, model: text, stop_reason: text
     cbs = cbs + _Q() + "index" + _Q() + ":0,"
     cbs = cbs + _Q() + "content_block" + _Q() + ":" + block0
     cbs = cbs + _RB()
-    out = out + "event: content_block_start\ndata: " + cbs + "\n\n"
-    # content_block_delta
+    "event: content_block_start\ndata: " + cbs + "\n\n"
+
+fn _anthropic_content_block_delta_frame(delta_text: text) -> text:
     var delta = _LB()
     delta = delta + _Q() + "type" + _Q() + ":" + _Q() + "text_delta" + _Q() + ","
-    delta = delta + _Q() + "text" + _Q() + ":" + _Q() + _escape_json(content) + _Q()
+    delta = delta + _Q() + "text" + _Q() + ":" + _Q() + _escape_json(delta_text) + _Q()
     delta = delta + _RB()
     var cbd = _LB()
     cbd = cbd + _Q() + "type" + _Q() + ":" + _Q() + "content_block_delta" + _Q() + ","
     cbd = cbd + _Q() + "index" + _Q() + ":0,"
     cbd = cbd + _Q() + "delta" + _Q() + ":" + delta
     cbd = cbd + _RB()
-    out = out + "event: content_block_delta\ndata: " + cbd + "\n\n"
-    # content_block_stop
+    "event: content_block_delta\ndata: " + cbd + "\n\n"
+
+fn _anthropic_content_block_stop_frame() -> text:
     var cbe = _LB()
     cbe = cbe + _Q() + "type" + _Q() + ":" + _Q() + "content_block_stop" + _Q() + ","
     cbe = cbe + _Q() + "index" + _Q() + ":0"
     cbe = cbe + _RB()
-    out = out + "event: content_block_stop\ndata: " + cbe + "\n\n"
-    # message_delta
+    "event: content_block_stop\ndata: " + cbe + "\n\n"
+
+fn _anthropic_message_delta_frame(stop_reason: text, output_tokens: i64) -> text:
     var delta2 = _LB()
     delta2 = delta2 + _Q() + "stop_reason" + _Q() + ":" + _Q() + stop_reason + _Q()
     delta2 = delta2 + _RB()
@@ -295,12 +342,48 @@ fn build_anthropic_stream_response(content: text, model: text, stop_reason: text
     md = md + _Q() + "delta" + _Q() + ":" + delta2 + ","
     md = md + _Q() + "usage" + _Q() + ":" + usage1
     md = md + _RB()
-    out = out + "event: message_delta\ndata: " + md + "\n\n"
-    # message_stop
+    "event: message_delta\ndata: " + md + "\n\n"
+
+fn _anthropic_message_stop_frame() -> text:
     var ms = _LB()
     ms = ms + _Q() + "type" + _Q() + ":" + _Q() + "message_stop" + _Q()
     ms = ms + _RB()
-    out = out + "event: message_stop\ndata: " + ms + "\n\n"
+    "event: message_stop\ndata: " + ms + "\n\n"
+
+# Incremental Anthropic-compatible SSE emitter: flushes each event frame as it is
+# produced, splitting content across `content_block_delta` token frames.
+fn emit_anthropic_stream_frames(content: text, model: text, stop_reason: text,
+        input_tokens: i64, output_tokens: i64, emit: fn(text) -> bool) -> bool:
+    if not emit(_anthropic_message_start_frame(model, input_tokens)):
+        return false
+    if not emit(_anthropic_content_block_start_frame()):
+        return false
+    val tokens = split_stream_tokens(content)
+    if tokens.len() == 0:
+        if not emit(_anthropic_content_block_delta_frame("")):
+            return false
+    else:
+        for tok in tokens:
+            if not emit(_anthropic_content_block_delta_frame(tok)):
+                return false
+    if not emit(_anthropic_content_block_stop_frame()):
+        return false
+    if not emit(_anthropic_message_delta_frame(stop_reason, output_tokens)):
+        return false
+    emit(_anthropic_message_stop_frame())
+
+# Full Anthropic-compatible SSE byte stream: message_start, content_block_start,
+# content_block_delta, content_block_stop, message_delta, message_stop -- each
+# frame is `event: <name>\ndata: {...}\n\n`.
+fn build_anthropic_stream_response(content: text, model: text, stop_reason: text,
+        input_tokens: i64, output_tokens: i64) -> text:
+    var out = ""
+    out = out + _anthropic_message_start_frame(model, input_tokens)
+    out = out + _anthropic_content_block_start_frame()
+    out = out + _anthropic_content_block_delta_frame(content)
+    out = out + _anthropic_content_block_stop_frame()
+    out = out + _anthropic_message_delta_frame(stop_reason, output_tokens)
+    out = out + _anthropic_message_stop_frame()
     out
 
 fn build_error_response(error_msg: text, status_code: i64) -> text:

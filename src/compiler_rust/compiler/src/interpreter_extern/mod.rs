@@ -461,6 +461,7 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_transient_heap_promote", memory::rt_transient_heap_promote);
     insert_simple!("rt_transient_heap_promote_share_begin", memory::rt_transient_heap_promote_share_begin);
     insert_simple!("rt_transient_heap_promote_share_end", memory::rt_transient_heap_promote_share_end);
+    insert_simple!("rt_enum_box_free", memory::rt_enum_box_free);
     insert_simple!("rt_rc_share", memory::rt_rc_share);
     insert_simple!("rt_rc_retain", memory::rt_rc_retain);
     insert_simple!("rt_rc_release", memory::rt_rc_release);

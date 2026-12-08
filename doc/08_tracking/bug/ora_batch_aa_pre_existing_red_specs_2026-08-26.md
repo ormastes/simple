@@ -259,3 +259,34 @@ Verified via `bin/local/simple test <spec> --mode=interpreter`:
   - `test/03_system/os/vulkan/board_vulkan_img_bxe_submit_readback_system_spec.spl`: 0/0 (1 skipped)
   - `test/03_system/feature/compiler/x86_avx2_custom_native_execution_spec.spl`: 0/0 (1 skipped)
 - Status remains `open`.
+
+## Update 2026-12-08 — FIX-P3-SPEC-CORPUS (ARM64 Linux verification & exact remaining red reconciliation)
+
+Re-verified on ARM64 Linux (`SIMPLE_LIB=src SIMPLE_BIN=/home/yoon/dev/simple/bin/local/simple timeout 50 /home/yoon/dev/simple/bin/local/simple test <spec> --mode=interpreter`):
+
+- **16 previously-listed/re-pathed specs verified 100% PASS (`<50s`, `--mode=interpreter`):**
+  - `test/01_unit/app/mcp_unit/fileio_protection_spec.spl`: `27/27` PASS
+  - `test/01_unit/os/kernel/arch/syscall_dispatch_spec.spl`: `11/11` PASS
+  - `test/03_system/app/ui/feature/backend_isolation_gate_spec.spl`: `9/9` PASS
+  - `test/03_system/app/lib/feature/common_compression_framework_spec.spl`: `6/6` PASS
+  - `test/01_unit/compiler/common/config_spec.spl`: `6/6` PASS
+  - `test/03_system/app/compiler/feature/all_regions_spec.spl`: `4/4` PASS (and `test/01_unit/compiler/all_regions_spec.spl`: `1/1` PASS)
+  - `test/02_integration/rendering/winit_ordered_committed_text_spec.spl`: `3/3` PASS
+  - `test/03_system/feature/usage/actors_spec.spl`: `3/3` PASS (and `test/feature/usage/actors_spec.spl`: `3/3` PASS)
+  - `test/03_system/app/simpleos/feature/simpleos_wine_process_tls_dispatch_spec.spl`: `2/2` PASS
+  - `test/01_unit/os/qemu_runner_tool_validator_spec.spl`: `2/2` PASS
+  - `test/01_unit/compiler/hir/bootstrap_expr_args_source_spec.spl`: `1/1` PASS
+  - `test/01_unit/app/test_runner/driver_spec.spl`: `1/1` PASS
+  - `test/03_system/check/simpleos_arm64_evidence_tooling_spec.spl`: `1/1` PASS
+  - `test/01_unit/os/dma_driver_spec.spl`: `1/1` PASS
+  - `test/01_unit/os/scheduler_isolation_spec.spl`: `1/1` PASS
+- **Verified blocked / skipped / host-blocked / feature-gap (still open, not weakened):**
+  - `test/03_system/app/mcp_cmdline/mcp_cmdline_handshake_spec.spl`: `BLOCKED` (`0 total, 3 blocked` — requires pure Stage 2 runtime / `PURE_STAGE2_SIMPLE`)
+  - `test/03_system/app/compiler/feature/host_cpu_runtime_variants_spec.spl`: `10/11` (`cargo test -p simple-simd` fails with rc=127/no clang linker in host environment)
+  - `test/03_system/app/simpleos/feature/simpleos_proton_substrate_spec.spl`: `7/10` (`proton_non_wine_feature_evidence` lacks 5-subsystem strings; handoff expectation mismatch vs `exec-dispatched`)
+  - `test/01_unit/lib/std/parser/error_recovery_spec.spl`: `2/44` (targets absent `ContextualSyntaxError` / `FixSuggestion` / `ErrorBuilder` API; nested `it` syntax drift)
+  - `test/02_integration/storage/dbfs/nvfs_hosted_no_regression_spec.spl`: `2/5` (`mount_path_canonical` rejects `/nvfs/`; fresh volume lacks `README.TXT`)
+  - `test/03_system/os/os_network_spec.spl`: `0/1` (`outcome=ERROR reason=zero-examples` — QEMU baremetal `os_network_test()` entrypoint, not an SPipe host spec)
+  - `test/03_system/os/wm/simple_wm_render_provenance_spec.spl` (`0/5`), `test/03_system/app/spipe/feature/spipe_knowledge_compiler_spec.spl` (`0/5`), `test/03_system/app/spipe/feature/spipe_knowledge_compiler_refactor_spec.spl` (`0/3`): deliberate `DESIGN-SCAFFOLD` fail-fast specs
+  - `test/01_unit/app/test_runner/quickcheck_spec.spl`: path removed from `test/01_unit/app/test_runner/` (only `quickcheck/summary.txt` remains on disk)
+- Status remains `open`.

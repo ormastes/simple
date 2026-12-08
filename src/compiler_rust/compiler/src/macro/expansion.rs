@@ -174,7 +174,7 @@ fn expand_user_macro_inner(
                     let hygienic_block = apply_macro_hygiene_block(&expanded_block, &mut hygiene_ctx, false);
                     let _expected_target_guard = crate::interpreter::push_expected_target_type(None);
                     let executed = exec_block_fn(&hygienic_block, &mut local_env, functions, classes, enums, impl_methods)?;
-                    publish_emitted_enum_statics(&hygienic_block.statements, functions);
+                    publish_emitted_enum_statics(&hygienic_block.statements, functions, env);
                     executed
                 };
 
@@ -242,7 +242,7 @@ fn expand_user_macro_inner(
                     Control::Break(..) | Control::Continue(_) => {}
                     Control::Next => {}
                 }
-                publish_emitted_enum_statics(std::slice::from_ref(&hygienic_node), functions);
+                publish_emitted_enum_statics(std::slice::from_ref(&hygienic_node), functions, env);
             }
         }
     }
@@ -383,15 +383,32 @@ pub fn preprocess_macro_contract_at_definition(
     Ok(true)
 }
 
-/// An enum a macro emits is a module item, but `exec_node` binds its statics
-/// only in the expansion's `local_env`, which ends with the expansion: publish
-/// them in the module-wide table as `Enum__m`.
-fn publish_emitted_enum_statics(nodes: &[simple_parser::ast::Node], functions: &mut HashMap<String, Arc<FunctionDef>>) {
+/// An enum a macro emits at module level stays module-visible (`Enum__m` in
+/// `functions`), whereas inside a function or block body it binds as a
+/// block-local enum in `caller_env` and `BLOCK_SCOPED_ENUMS` so it cannot
+/// clobber a module-level enum's statics.
+fn publish_emitted_enum_statics(
+    nodes: &[simple_parser::ast::Node],
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    caller_env: &mut Env,
+) {
+    let in_local_scope = crate::interpreter::in_local_block_scope();
     for node in nodes {
         if let simple_parser::ast::Node::Enum(e) = node {
-            for method in &e.methods {
-                if crate::interpreter::is_enum_static(method) {
-                    functions.insert(format!("{}__{}", e.name, method.name), Arc::new(method.clone()));
+            crate::interpreter::insert_block_scoped_enum(e.name.clone(), Arc::new(e.clone()));
+            caller_env.insert(
+                e.name.clone(),
+                Value::EnumType {
+                    enum_name: e.name.clone(),
+                },
+            );
+            if in_local_scope {
+                crate::interpreter::bind_block_enum_statics(e, caller_env);
+            } else {
+                for method in &e.methods {
+                    if crate::interpreter::is_enum_static(method) {
+                        functions.insert(format!("{}__{}", e.name, method.name), Arc::new(method.clone()));
+                    }
                 }
             }
         }

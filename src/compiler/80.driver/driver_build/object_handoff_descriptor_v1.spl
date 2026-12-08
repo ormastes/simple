@@ -11,8 +11,11 @@
 
 use compiler.driver.driver_build.smf_object_spool_v1.{SmfObjectSpoolV1, smf_object_spool_has_v1}
 use compiler.driver.cache.binary_object_cas.{BINARY_OBJECT_CAS_MAX_BYTES,
-    binary_object_magic_valid, binary_object_cas_blob_path,
-    binary_object_cas_verify, binary_object_cas_put}
+    binary_object_magic_valid, binary_object_is_llvm_bitcode_v1,
+    binary_object_cas_blob_path,
+    binary_object_cas_verify, binary_object_cas_put,
+    binary_object_cas_lookup_verified_v1,
+    binary_object_cas_verify_bitcode_v1, binary_object_cas_put_bitcode_v1}
 use std.common.task_runner.fiber_scheduler.{FiberSchedV1,
     fiber_sched_set_max_queued_bytes, fiber_sched_queue_bytes_add,
     fiber_sched_queue_bytes_release}
@@ -188,6 +191,49 @@ pub fn object_handoff_queue_new_v1(policy: ObjectHandoffPolicyV1,
         cas_root: cas_root
     )
 
+fn _ohd_copy_descriptors(src: [ObjectHandoffDescriptorV1]) -> [ObjectHandoffDescriptorV1]:
+    var out: [ObjectHandoffDescriptorV1] = []
+    for d in src:
+        out.push(d)
+    out
+
+fn _ohd_append_pinned_descriptor(
+    queue: ObjectHandoffQueueV1,
+    kind: i64,
+    target_abi: text,
+    logical_name: text,
+    logical_position: i64,
+    group_id: i64,
+    file_path: text,
+    range_offset: i64,
+    range_length: i64,
+    digest: text
+) -> ObjectHandoffQueueResultV1:
+    var out = queue
+    out.descriptors = _ohd_copy_descriptors(queue.descriptors)
+    val lease_id = out.next_pin_lease_id
+    out.next_pin_lease_id = lease_id + 1
+    val desc = ObjectHandoffDescriptorV1(
+        kind: kind,
+        target_abi: target_abi,
+        logical_name: logical_name,
+        size_bytes: range_length,
+        content_digest: digest,
+        logical_position: logical_position,
+        group_id: group_id,
+        backing_kind: OBJ_BACKING_PINNED_FILE_RANGE,
+        file_path: file_path,
+        range_offset: range_offset,
+        range_length: range_length,
+        is_cache_hit: true,
+        pin_lease_id: lease_id,
+        owned_bytes: []
+    )
+    out.descriptors.push(desc)
+    out.cache_hit_direct_count = out.cache_hit_direct_count + 1
+    out.active_pins = out.active_pins + 1
+    ObjectHandoffQueueResultV1(ok: true, error: "", queue: out, descriptor: desc)
+
 # Pre-emission route choice: decide backing before allocating large emission buffers.
 # reason: scalar size estimate and stored-hit boolean on boundary
 @allow(primitive_api)
@@ -226,33 +272,15 @@ pub fn object_handoff_admit_cached_v1(queue: ObjectHandoffQueueV1, kind: i64,
             if kind == OBJ_INPUT_NATIVE and not binary_object_magic_valid(slice):
                 return ObjectHandoffQueueResultV1(ok: false, error: "cached-invalid-object-magic",
                     queue: queue, descriptor: _ohd_empty_descriptor())
+            if kind == OBJ_INPUT_BITCODE and not binary_object_is_llvm_bitcode_v1(slice):
+                return ObjectHandoffQueueResultV1(ok: false, error: "cached-invalid-bitcode-magic",
+                    queue: queue, descriptor: _ohd_empty_descriptor())
             val digest = sha256_u8_hex(slice)
             if expected_digest != "" and digest != expected_digest:
                 return ObjectHandoffQueueResultV1(ok: false, error: "cached-digest-mismatch",
                     queue: queue, descriptor: _ohd_empty_descriptor())
-            var out = queue
-            val lease_id = out.next_pin_lease_id
-            out.next_pin_lease_id = lease_id + 1
-            val desc = ObjectHandoffDescriptorV1(
-                kind: kind,
-                target_abi: target_abi,
-                logical_name: logical_name,
-                size_bytes: range_length,
-                content_digest: digest,
-                logical_position: logical_position,
-                group_id: group_id,
-                backing_kind: OBJ_BACKING_PINNED_FILE_RANGE,
-                file_path: file_path,
-                range_offset: range_offset,
-                range_length: range_length,
-                is_cache_hit: true,
-                pin_lease_id: lease_id,
-                owned_bytes: []
-            )
-            out.descriptors.push(desc)
-            out.cache_hit_direct_count = out.cache_hit_direct_count + 1
-            out.active_pins = out.active_pins + 1
-            ObjectHandoffQueueResultV1(ok: true, error: "", queue: out, descriptor: desc)
+            _ohd_append_pinned_descriptor(queue, kind, target_abi, logical_name,
+                logical_position, group_id, file_path, range_offset, range_length, digest)
 
 # Adapt an already-recorded SMF spool entry straight to a file-range descriptor
 # without rewriting or copying its object bytes.
@@ -286,6 +314,7 @@ pub fn object_handoff_enqueue_owned_buffer_v1(queue: ObjectHandoffQueueV1,
             queue: queue, descriptor: _ohd_empty_descriptor())
     val digest = sha256_u8_hex(bytes)
     var out = queue
+    out.descriptors = _ohd_copy_descriptors(queue.descriptors)
     val lease_id = out.next_pin_lease_id
     out.next_pin_lease_id = lease_id + 1
     val desc = ObjectHandoffDescriptorV1(
@@ -331,19 +360,30 @@ pub fn object_handoff_publish_file_v1(queue: ObjectHandoffQueueV1, kind: i64,
     if kind == OBJ_INPUT_NATIVE and not binary_object_magic_valid(bytes):
         return ObjectHandoffQueueResultV1(ok: false, error: "invalid-object-magic",
             queue: queue, descriptor: _ohd_empty_descriptor())
+    if kind == OBJ_INPUT_BITCODE and not binary_object_is_llvm_bitcode_v1(bytes):
+        return ObjectHandoffQueueResultV1(ok: false, error: "invalid-bitcode-magic",
+            queue: queue, descriptor: _ohd_empty_descriptor())
 
     var final_path = ""
     var digest = ""
     if queue.cas_root != "":
-        val cas_digest = binary_object_cas_put(queue.cas_root, bytes)
-        if cas_digest == "":
-            return ObjectHandoffQueueResultV1(ok: false, error: "cas-publish-failed",
-                queue: queue, descriptor: _ohd_empty_descriptor())
-        if not binary_object_cas_verify(queue.cas_root, cas_digest):
-            return ObjectHandoffQueueResultV1(ok: false, error: "cas-verify-failed",
-                queue: queue, descriptor: _ohd_empty_descriptor())
-        final_path = binary_object_cas_blob_path(queue.cas_root, cas_digest)
-        digest = cas_digest
+        if kind == OBJ_INPUT_BITCODE and binary_object_is_llvm_bitcode_v1(bytes):
+            val bc_res = binary_object_cas_put_bitcode_v1(queue.cas_root, bytes)
+            if bc_res.digest == "" or not binary_object_cas_verify_bitcode_v1(queue.cas_root, bc_res.digest):
+                return ObjectHandoffQueueResultV1(ok: false, error: "cas-bitcode-publish-failed",
+                    queue: queue, descriptor: _ohd_empty_descriptor())
+            final_path = bc_res.blob_path
+            digest = bc_res.digest
+        else:
+            val cas_digest = binary_object_cas_put(queue.cas_root, bytes)
+            if cas_digest == "":
+                return ObjectHandoffQueueResultV1(ok: false, error: "cas-publish-failed",
+                    queue: queue, descriptor: _ohd_empty_descriptor())
+            if not binary_object_cas_verify(queue.cas_root, cas_digest):
+                return ObjectHandoffQueueResultV1(ok: false, error: "cas-verify-failed",
+                    queue: queue, descriptor: _ohd_empty_descriptor())
+            final_path = binary_object_cas_blob_path(queue.cas_root, cas_digest)
+            digest = cas_digest
     else:
         if queue.spool_root == "":
             return ObjectHandoffQueueResultV1(ok: false, error: "spool-root-empty",
@@ -362,9 +402,9 @@ pub fn object_handoff_publish_file_v1(queue: ObjectHandoffQueueV1, kind: i64,
             return ObjectHandoffQueueResultV1(ok: false, error: "spool-stage-write-failed",
                 queue: queue, descriptor: _ohd_empty_descriptor())
         val dest = "{queue.spool_root}/{digest}.o"
-        val pub = file_publish_noreplace_raw(staged, dest)
+        val pub_status = file_publish_noreplace_raw(staged, dest)
         dir_remove(stage_dir, true)
-        if pub != 1 and pub != 0:
+        if pub_status != 1 and pub_status != 0:
             return ObjectHandoffQueueResultV1(ok: false, error: "spool-publish-failed",
                 queue: queue, descriptor: _ohd_empty_descriptor())
         match file_read_regular_no_follow_bounded_bytes(dest, BINARY_OBJECT_CAS_MAX_BYTES):
@@ -378,6 +418,7 @@ pub fn object_handoff_publish_file_v1(queue: ObjectHandoffQueueV1, kind: i64,
         final_path = dest
 
     var out = queue
+    out.descriptors = _ohd_copy_descriptors(queue.descriptors)
     val lease_id = out.next_pin_lease_id
     out.next_pin_lease_id = lease_id + 1
     val desc = ObjectHandoffDescriptorV1(
@@ -501,12 +542,16 @@ pub fn object_window_index_descriptor_v1(session: ObjectWindowSessionV1,
             val header_slice = _ohd_slice_bytes(raw, desc.range_offset, hdr_len)
             val magic_ok = if desc.kind == OBJ_INPUT_NATIVE:
                 binary_object_magic_valid(header_slice)
+            elif desc.kind == OBJ_INPUT_BITCODE:
+                binary_object_is_llvm_bitcode_v1(header_slice)
             else:
                 true
             var next_peak = session.peak_window_bytes
             if hdr_len > next_peak:
                 next_peak = hdr_len
-            var next_entries = session.entries
+            var next_entries: {text: ObjectWindowIndexEntryV1} = {}
+            for k in session.entries.keys():
+                next_entries[k] = session.entries[k]
             next_entries[desc.logical_name] = ObjectWindowIndexEntryV1(
                 logical_name: desc.logical_name,
                 content_digest: desc.content_digest,
@@ -577,12 +622,70 @@ pub fn object_handoff_stats_sdn_v1(queue: ObjectHandoffQueueV1) -> text:
     ]
     lines.join("\n")
 
+# Zero-copy admission of an existing verified CAS blob by SHA-256 digest
+# (`payload_writes_on_hit == 0`). Fails closed if `cas_root` is empty, digest
+# is invalid, or blob magic/digest verification fails.
+# reason: raw kind, ordering position/group, and target ABI
+@allow(primitive_api)
+pub fn object_handoff_admit_cas_digest_v1(queue: ObjectHandoffQueueV1, kind: i64,
+        target_abi: text, logical_name: text, logical_position: i64, group_id: i64,
+        object_digest: text) -> ObjectHandoffQueueResultV1:
+    if queue.cas_root == "":
+        return ObjectHandoffQueueResultV1(ok: false, error: "cas-root-empty",
+            queue: queue, descriptor: _ohd_empty_descriptor())
+    val blob_path = binary_object_cas_blob_path(queue.cas_root, object_digest)
+    if blob_path == "":
+        return ObjectHandoffQueueResultV1(ok: false, error: "cas-invalid-digest",
+            queue: queue, descriptor: _ohd_empty_descriptor())
+    match file_read_regular_no_follow_bounded_bytes(blob_path, BINARY_OBJECT_CAS_MAX_BYTES):
+        case Err(_):
+            ObjectHandoffQueueResultV1(ok: false, error: "cas-miss",
+                queue: queue, descriptor: _ohd_empty_descriptor())
+        case Ok(raw):
+            if raw.len() <= 0:
+                return ObjectHandoffQueueResultV1(ok: false, error: "invalid-cached-backing",
+                    queue: queue, descriptor: _ohd_empty_descriptor())
+            if kind == OBJ_INPUT_NATIVE and not binary_object_magic_valid(raw):
+                return ObjectHandoffQueueResultV1(ok: false, error: "cas-invalid-magic",
+                    queue: queue, descriptor: _ohd_empty_descriptor())
+            if kind == OBJ_INPUT_BITCODE and not binary_object_is_llvm_bitcode_v1(raw):
+                return ObjectHandoffQueueResultV1(ok: false, error: "cas-invalid-bitcode-magic",
+                    queue: queue, descriptor: _ohd_empty_descriptor())
+            if sha256_u8_hex(raw) != object_digest:
+                return ObjectHandoffQueueResultV1(ok: false, error: "cas-digest-mismatch",
+                    queue: queue, descriptor: _ohd_empty_descriptor())
+            _ohd_append_pinned_descriptor(queue, kind, target_abi, logical_name,
+                logical_position, group_id, blob_path, 0, raw.len(), object_digest)
+
+# Publishes `bytes` into CAS/spool or reuses an already-verified CAS blob
+# without writing payload bytes (`payload_writes_on_hit == 0`).
+# reason: raw kind, positions, free-space simulation scalar, and cancellation flag
+@allow(primitive_api)
+pub fn object_handoff_publish_or_reuse_cas_v1(queue: ObjectHandoffQueueV1, kind: i64,
+        target_abi: text, logical_name: text, logical_position: i64, group_id: i64,
+        bytes: [u8], free_bytes_available: i64, cancelled: bool) -> ObjectHandoffQueueResultV1:
+    if cancelled:
+        return ObjectHandoffQueueResultV1(ok: false, error: "handoff-cancelled",
+            queue: queue, descriptor: _ohd_empty_descriptor())
+    if bytes.len() < 4 or bytes.len() > BINARY_OBJECT_CAS_MAX_BYTES:
+        return ObjectHandoffQueueResultV1(ok: false, error: "invalid-object-size",
+            queue: queue, descriptor: _ohd_empty_descriptor())
+    if queue.cas_root != "":
+        val digest = sha256_u8_hex(bytes)
+        if ((kind == OBJ_INPUT_NATIVE and binary_object_cas_verify(queue.cas_root, digest)) or
+                (kind == OBJ_INPUT_BITCODE and binary_object_cas_verify_bitcode_v1(queue.cas_root, digest))):
+            return object_handoff_admit_cas_digest_v1(queue, kind, target_abi,
+                logical_name, logical_position, group_id, digest)
+    object_handoff_publish_file_v1(queue, kind, target_abi, logical_name,
+        logical_position, group_id, bytes, free_bytes_available, cancelled)
+
 export OBJ_INPUT_NATIVE, OBJ_INPUT_BITCODE, OBJ_INPUT_ARCHIVE, OBJ_INPUT_SCRIPT, OBJ_INPUT_DEBUG
 export OBJ_BACKING_PINNED_FILE_RANGE, OBJ_BACKING_OWNED_BUFFER, OBJ_BACKING_SPOOL_FILE
 export ObjectHandoffDescriptorV1, ObjectHandoffPolicyV1, ObjectHandoffQueueV1
 export ObjectHandoffQueueResultV1, ObjectWindowIndexEntryV1, ObjectWindowSessionV1, ObjectWindowReadResultV1
 export object_handoff_policy_default_v1, object_handoff_queue_new_v1
 export object_handoff_choose_route_v1, object_handoff_admit_cached_v1
+export object_handoff_admit_cas_digest_v1, object_handoff_publish_or_reuse_cas_v1
 export object_handoff_from_smf_spool_v1, object_handoff_enqueue_owned_buffer_v1
 export object_handoff_publish_file_v1, object_handoff_retire_pin_v1
 export object_handoff_ordered_descriptors_v1, object_handoff_linker_input_paths_v1

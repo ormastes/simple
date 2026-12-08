@@ -41,7 +41,7 @@
 # EXIT CODES (repo pre-push guard convention)
 #   0 PASS / 1 FAIL / 2 ERROR (nothing measured — NOT a pass)
 #
-# Usage: sh scripts/check/check-jit-unresolved-symbol-guard.shs
+# Usage: sh scripts/check/check-jit-unresolved-symbol-guard.shs [--selftest]
 # Env:   JIT_GUARD_BIN=<path> override the binary under test (used by the
 #        sabotage self-check; defaults to bin/simple).
 set -u
@@ -49,6 +49,55 @@ set -u
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 REPO_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)"
 cd "$REPO_ROOT" || { echo "ERROR — nothing was checked (cannot cd to repo root)"; exit 2; }
+
+if [ "${1:-}" = "--selftest" ]; then
+    ST_DIR=$(mktemp -d) || { echo "ERROR — nothing was checked (mktemp failed)"; exit 2; }
+    trap 'rm -rf "$ST_DIR"' EXIT HUP INT TERM
+    cat >"$ST_DIR/good_bin" <<'EOF'
+#!/bin/sh
+case "${1:-}" in
+    *control.spl*) echo "CONTROL=OK"; exit 0 ;;
+    *) echo "error: unresolved symbol: dummy" >&2; exit 1 ;;
+esac
+EOF
+    cat >"$ST_DIR/silent_bin" <<'EOF'
+#!/bin/sh
+case "${1:-}" in
+    *control.spl*) echo "CONTROL=OK"; exit 0 ;;
+    *) exit 0 ;;
+esac
+EOF
+    cat >"$ST_DIR/crash_bin" <<'EOF'
+#!/bin/sh
+case "${1:-}" in
+    *control.spl*) echo "CONTROL=OK"; exit 0 ;;
+    *) exit 139 ;;
+esac
+EOF
+    chmod +x "$ST_DIR/good_bin" "$ST_DIR/silent_bin" "$ST_DIR/crash_bin"
+    st_out=$(JIT_GUARD_BIN="$ST_DIR/good_bin" sh "$0" 2>&1); st_rc=$?
+    if [ "$st_rc" -ne 0 ] || ! printf '%s\n' "$st_out" | grep -q '^PASS —'; then
+        echo "FAIL — selftest good_bin expected rc=0 PASS, got rc=$st_rc: $st_out"
+        exit 1
+    fi
+    st_out=$(JIT_GUARD_BIN="$ST_DIR/silent_bin" sh "$0" 2>&1); st_rc=$?
+    if [ "$st_rc" -ne 1 ] || ! printf '%s\n' "$st_out" | grep -q '^FAIL —'; then
+        echo "FAIL — selftest silent_bin expected rc=1 FAIL, got rc=$st_rc: $st_out"
+        exit 1
+    fi
+    st_out=$(JIT_GUARD_BIN="$ST_DIR/crash_bin" sh "$0" 2>&1); st_rc=$?
+    if [ "$st_rc" -ne 1 ] || ! printf '%s\n' "$st_out" | grep -q '^FAIL —'; then
+        echo "FAIL — selftest crash_bin expected rc=1 FAIL, got rc=$st_rc: $st_out"
+        exit 1
+    fi
+    st_out=$(JIT_GUARD_BIN="$ST_DIR/missing_bin" sh "$0" 2>&1); st_rc=$?
+    if [ "$st_rc" -ne 2 ] || ! printf '%s\n' "$st_out" | grep -q '^ERROR —'; then
+        echo "FAIL — selftest missing_bin expected rc=2 ERROR, got rc=$st_rc: $st_out"
+        exit 1
+    fi
+    echo "PASS — check-jit-unresolved-symbol-guard selftest verified (4 fixtures)"
+    exit 0
+fi
 
 FIXTURE_DIR="test/fixtures/jit_unresolved_symbol_guard"
 SIMPLE_BIN="${JIT_GUARD_BIN:-$REPO_ROOT/bin/simple}"

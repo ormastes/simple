@@ -33,7 +33,7 @@ use std.common.debug.session_core.{DebugSessionCore, AttachOpts}
 use std.common.debug.debug_profiler.{DebugProfiler}
 use std.common.svmg.assembler.{svmg_asm}
 use std.common.svmg.ref_vm.{SvmgVm, build_arena}
-use std.common.svmg.sgp.{decode_sgp_header}
+use std.common.svmg.sgp.{decode_sgp_header, sgp_header_new}
 use std.common.svmg.mailbox_const.{ARENA_DATA_SIZE, RAM_SENTINEL_OFFSET, SENTINEL_TIMEOUT}
 
 extern fn rt_time_now_nanos() -> i64
@@ -88,7 +88,8 @@ fn _without(list: [i64], value: i64) -> [i64]:
 # The target
 # ============================================================================
 
-class RefDebugTarget:
+@allow(primitive_api)  # RefDebugTarget pre-existing DebugTarget ABI fields/methods newly exported for DAP SVM-G attach
+pub class RefDebugTarget:
     """One attached SVM-G program, single-stepped under host control.
 
     Implements `DebugTarget`, `ProfileTarget`, AND the `DebugProfiler`
@@ -442,3 +443,23 @@ pub fn ref_debug_profiler(session: RefDebugSession) -> Option<DebugProfiler>:
     if s.profile().is_none():
         return None
     s.target
+
+@allow(primitive_api)  # SVM-G VM arena step_budget, entry_pc, log_cap, profile parameters match AttachOpts ABI
+pub fn ref_debug_target_from_code(code: [u8], step_budget: i64, entry_pc: i64, log_cap: i64, profile: bool) -> RefDebugTarget:
+    """Construct an attached `RefDebugTarget` directly from lowered SVM-G bytecode."""
+    val arena = build_arena(code, [], step_budget, entry_pc, log_cap)
+    val header = decode_sgp_header(arena)
+    val vm = SvmgVm.new(header, code, arena)
+    RefDebugTarget.new(vm, profile)
+
+pub fn ref_debug_target_idle() -> RefDebugTarget:
+    """An unattached `RefDebugTarget` matching `HostDebugTarget` idle contract."""
+    val arena = build_arena([], [], 0, 0, 0)
+    val header = sgp_header_new(0, 0, 0, 0, 0, 0)
+    val vm = SvmgVm.new(header, [], arena)
+    var t = RefDebugTarget.new(vm, false)
+    t.detach()
+    t
+
+export REF_KIND, RefDebugTarget, RefDebugSession, ref_debug_profiler
+export ref_debug_target_from_code, ref_debug_target_idle

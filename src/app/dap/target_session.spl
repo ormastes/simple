@@ -35,9 +35,13 @@
 # Design: doc/05_design/app/tools/unified_debug_profile_capability_architecture_2026-08-09.md §8
 
 use app.dap.host_debug_target.{HostDebugTarget}
+use compiler.backend.svmg_lowering.{SvmgHelperFn, LoweredProgram, lower_svmg_program, lower_svmg_hir_module}
+use compiler.hir.hir_types.{HirModule}
+use compiler.hir.hir_definitions.{HirBlock}
 use std.common.debug.capability.{CapLevel, cap_level_name}
 use std.common.debug.debug_target.{DebugState}
 use std.nogc_sync_mut.debug.host_profile_target.{HostProfileTarget}
+use std.nogc_sync_mut.debug.ref_debug_session.{RefDebugTarget, ref_debug_target_from_code, ref_debug_target_idle}
 use std.common.debug.profile_target.{ProfileReport, profile_report_unavailable}
 use std.common.debug.session_core.{AttachOpts, attach_opts_default}
 use std.common.debug.contracts_v1.{
@@ -229,6 +233,9 @@ pub class TargetDapSession:
     # Class-typed capability values held DIRECTLY (see ALIASING NOTE above).
     target: HostDebugTarget
     profiler: HostProfileTarget
+    svmg_target: RefDebugTarget
+    @allow(primitive_api)  # internal dispatch flag read by TargetDapSession SVM-G attach tests
+    is_svmg: bool
     program: text
     # "" for the host lane; the canonical composite spec for a GPU lane.
     mode_spec: text
@@ -252,6 +259,8 @@ impl TargetDapSession:
         TargetDapSession(
             target: HostDebugTarget.over(_idle_host_session()),
             profiler: HostProfileTarget(armed: false, running: false, begin_ns: 0),
+            svmg_target: ref_debug_target_idle(),
+            is_svmg: false,
             program: "",
             mode_spec: "",
             target_kind: TARGET_HOST,
@@ -266,7 +275,7 @@ impl TargetDapSession:
         self.target_kind == TARGET_HOST and self.mode_spec == ""
 
     fn is_usable() -> bool:
-        self.launched and self.error == "" and self.is_host()
+        self.launched and self.error == "" and (self.is_host() or self.is_svmg)
 
     # --- routing ----------------------------------------------------------
     #
@@ -293,19 +302,13 @@ impl TargetDapSession:
             self.launched = false
             return
         if not self.is_host():
-            # The resolver named a GPU lane. Routing is complete and correct,
-            # but there is no attach path from a `.spl` program path to a GPU
-            # `DebugTarget`: the GPU sessions
-            # (src/lib/gc_async_mut/gpu_lane/{cuda,vulkan}_debug_session.spl)
-            # attach SVM-G assembly plus a kernel artifact, and no `.spl` ->
-            # SVM-G lowering exists. Report that verbatim rather than falling
-            # back to the host, which would silently debug the WRONG thing.
-            # TODO(P9-gpu-attach): wire the GPU DebugTarget once a `.spl` ->
-            # SVM-G lowering exists; until then this path is honest, not done.
+            # The resolver named a GPU lane. A raw `.spl` path without checked
+            # HIR still refuses to silently fall back to the host; callers with
+            # checked HIR use `launch_svmg_with_policy` / `launch_svmg_module_with_policy`
+            # which lower via `lower_svmg_program` into `RefDebugTarget`.
             self.error = "gpu target resolved to '{self.target_kind}' " +
                 "(mode spec '{self.mode_spec}') but no DAP attach path exists " +
-                "for a GPU target: the GPU debug sessions attach SVM-G source " +
-                "plus a kernel artifact, and no .spl -> SVM-G lowering exists"
+                "for a raw .spl path without checked HIR (use target_dap_session_launch_svmg)"
             self.launched = false
             return
         if self.program == "":
@@ -334,10 +337,85 @@ impl TargetDapSession:
             return
         self.target = HostDebugTarget.launch(self.program)
         self.profiler = HostProfileTarget(armed: opts.profile, running: false, begin_ns: 0)
+        self.is_svmg = false
         self.launched = true
         central_debug_service_v1_record(
             self.session_id, DebugRootOperationV1.Control,
             DebugPerturbationV1.Cooperative, "dap.launch", true, true, "")
+
+    me _attach_lowered_svmg(lowered: LoweredProgram, opts: AttachOpts, policy: DebugPolicyV1):
+        if not lowered.ok:
+            self.error = "gpu attach: SVM-G lowering failed: " + lowered.error
+            self.launched = false
+            return
+        if self.build_id == "":
+            self.build_id = "unverified-svmg:" + self.program
+        val opened = central_debug_service_v1_open(self.build_id, policy)
+        match opened:
+            case Err(reason):
+                self.error = "launch: debug service refused session: " + reason
+                self.launched = false
+                return
+            case Ok(id):
+                self.session_id = id
+                self.session_open = true
+        val launch_receipt = central_debug_service_v1_authorize(
+            self.session_id, DebugRootOperationV1.Control,
+            DebugPerturbationV1.Cooperative, "dap.launch")
+        if not launch_receipt.allowed:
+            self.error = "launch: DebugServiceV1 denied launch: " + launch_receipt.reason
+            self.launched = false
+            return
+        self.svmg_target = ref_debug_target_from_code(
+            lowered.code, lowered.step_budget, lowered.entry_pc,
+            opts.log_cap, opts.profile)
+        self.is_svmg = true
+        self.launched = true
+        central_debug_service_v1_record(
+            self.session_id, DebugRootOperationV1.Control,
+            DebugPerturbationV1.Cooperative, "dap.launch", true, true, "")
+
+    me launch_svmg_with_policy(launch_json: text, config: GpuConfig, probe: GpuBackendProbe,
+            main_body: HirBlock, helpers: [SvmgHelperFn], opts: AttachOpts, policy: DebugPolicyV1):
+        """Lower a checked HIR program via `lower_svmg_program` and attach it
+        to the resolved GPU lane's SVM-G `RefDebugTarget`."""
+        self.program = json_string_field(launch_json, "program")
+        self.build_id = json_string_field(launch_json, "buildId")
+        self.route(launch_json, config, probe)
+        if self.error != "":
+            self.launched = false
+            return
+        if self.is_host():
+            self.error = "gpu attach requires a GPU target; launch config resolved to host"
+            self.launched = false
+            return
+        if self.program == "":
+            self.error = "launch: no 'program' in the launch configuration"
+            self.launched = false
+            return
+        val lowered = lower_svmg_program(main_body, helpers, opts.step_budget)
+        self._attach_lowered_svmg(lowered, opts, policy)
+
+    me launch_svmg_module_with_policy(launch_json: text, config: GpuConfig, probe: GpuBackendProbe,
+            module: HirModule, entry_name: text, opts: AttachOpts, policy: DebugPolicyV1):
+        """Lower a checked `HirModule` via `lower_svmg_hir_module` ->
+        `lower_svmg_program` and attach it to the resolved GPU lane."""
+        self.program = json_string_field(launch_json, "program")
+        self.build_id = json_string_field(launch_json, "buildId")
+        self.route(launch_json, config, probe)
+        if self.error != "":
+            self.launched = false
+            return
+        if self.is_host():
+            self.error = "gpu attach requires a GPU target; launch config resolved to host"
+            self.launched = false
+            return
+        if self.program == "":
+            self.error = "launch: no 'program' in the launch configuration"
+            self.launched = false
+            return
+        val lowered = lower_svmg_hir_module(module, entry_name, opts.step_budget)
+        self._attach_lowered_svmg(lowered, opts, policy)
 
     me launch_with(launch_json: text, config: GpuConfig, probe: GpuBackendProbe, opts: AttachOpts):
         self.launch_with_policy(launch_json, config, probe, opts,
@@ -389,7 +467,7 @@ impl TargetDapSession:
             val denied = self.denied_response(seq, command, DebugRootOperationV1.Control,
                 DebugPerturbationV1.Stopping, "dap." + command)
             if denied != "": return denied
-            val stepped = self.target.step()
+            val stepped = if self.is_svmg: self.svmg_target.step() else: self.target.step()
             central_debug_service_v1_record(self.session_id, DebugRootOperationV1.Control,
                 DebugPerturbationV1.Stopping, "dap." + command + ".outcome", true, true, "")
             return success_response(seq, command, self.state_body_of(stepped))
@@ -397,7 +475,7 @@ impl TargetDapSession:
             val denied = self.denied_response(seq, command, DebugRootOperationV1.Control,
                 DebugPerturbationV1.Stopping, "dap.continue")
             if denied != "": return denied
-            val resumed = self.target.resume()
+            val resumed = if self.is_svmg: self.svmg_target.resume() else: self.target.resume()
             central_debug_service_v1_record(self.session_id, DebugRootOperationV1.Control,
                 DebugPerturbationV1.Stopping, "dap.continue.outcome", true, true, "")
             return success_response(seq, command, self.state_body_of(resumed))
@@ -427,7 +505,8 @@ impl TargetDapSession:
     # subtlety in the shared contract, and a renderer that ignores it will
     # mislabel GPU program counters as source lines.
     fn state_body() -> text:
-        self.state_body_of(self.target.state())
+        val current = if self.is_svmg: self.svmg_target.state() else: self.target.state()
+        self.state_body_of(current)
 
     # The body is rendered from the state the ADVANCING call returned, not
     # from a fresh `state()` read: `state()` is a pure read and always reports
@@ -448,10 +527,13 @@ impl TargetDapSession:
         accepted -- a line the target rejected comes back verified:false
         rather than being silently reported as set."""
         val requested = json_all_int_fields(request_json, "line")
-        var existing = self.target.breakpoints()
+        var existing = if self.is_svmg: self.svmg_target.breakpoints() else: self.target.breakpoints()
         var i = 0
         while i < existing.len():
-            self.target.clear_breakpoint(existing[i])
+            if self.is_svmg:
+                self.svmg_target.clear_breakpoint(existing[i])
+            else:
+                self.target.clear_breakpoint(existing[i])
             i = i + 1
         var body = "{\"breakpoints\":["
         var j = 0
@@ -459,7 +541,7 @@ impl TargetDapSession:
             if j > 0:
                 body = body + ","
             val line = requested[j]
-            val added = self.target.set_breakpoint(line)
+            val added = if self.is_svmg: self.svmg_target.set_breakpoint(line) else: self.target.set_breakpoint(line)
             body = body + "{\"verified\":" + (if added: "true" else: "false") + ",\"line\":{line}}"
             j = j + 1
         body + "]}"
@@ -469,6 +551,11 @@ impl TargetDapSession:
     me profile_begin_body() -> text:
         if not self.launched:
             return "{\"armed\":false,\"reason\":\"" + json_escape(self.not_ready_reason()) + "\"}"
+        if self.is_svmg:
+            self.svmg_target.profile_begin()
+            val lvl = cap_level_name(self.svmg_target.profile_level())
+            return "{\"armed\":" + (if lvl == "unavailable": "false" else: "true") +
+                ",\"level\":\"" + lvl + "\"}"
         self.profiler.profile_begin()
         "{\"armed\":" + (if cap_level_name(self.profiler.profile_level()) == "unavailable": "false" else: "true") +
         ",\"level\":\"" + cap_level_name(self.profiler.profile_level()) + "\"}"
@@ -477,6 +564,8 @@ impl TargetDapSession:
         if not self.launched:
             return profile_report_unavailable(
                 "target=dap; profileEnd on a session that is not launched: " + self.not_ready_reason())
+        if self.is_svmg:
+            return self.svmg_target.profile_end()
         self.profiler.profile_end()
 
     me detach() -> text:
@@ -485,7 +574,7 @@ impl TargetDapSession:
         var reason = ""
         if self.launched:
             self.launched = false
-            reason = self.target.detach()
+            reason = if self.is_svmg: self.svmg_target.detach() else: self.target.detach()
         central_debug_service_v1_record(
             self.session_id, DebugRootOperationV1.Control,
             DebugPerturbationV1.Cooperative, "dap.detach", reason == "",
@@ -559,6 +648,40 @@ impl GpuBackendProbe for NeverProbe:
 fn _never_probe() -> NeverProbe:
     NeverProbe(calls: 0)
 
+pub fn target_dap_session_launch_svmg(launch_json: text, config: GpuConfig,
+        probe: GpuBackendProbe, main_body: HirBlock, helpers: [SvmgHelperFn],
+        opts: AttachOpts) -> TargetDapSession:
+    var session = TargetDapSession.idle()
+    session.launch_svmg_with_policy(launch_json, config, probe, main_body, helpers,
+        opts, debug_policy_development_v1())
+    session
+
+pub fn target_dap_session_launch_svmg_with_policy(launch_json: text, config: GpuConfig,
+        probe: GpuBackendProbe, main_body: HirBlock, helpers: [SvmgHelperFn],
+        opts: AttachOpts, policy: DebugPolicyV1) -> TargetDapSession:
+    var session = TargetDapSession.idle()
+    session.launch_svmg_with_policy(launch_json, config, probe, main_body, helpers,
+        opts, policy)
+    session
+
+pub fn target_dap_session_launch_svmg_module(launch_json: text, config: GpuConfig,
+        probe: GpuBackendProbe, module: HirModule, entry_name: text,
+        opts: AttachOpts) -> TargetDapSession:
+    var session = TargetDapSession.idle()
+    session.launch_svmg_module_with_policy(launch_json, config, probe, module,
+        entry_name, opts, debug_policy_development_v1())
+    session
+
+pub fn target_dap_session_launch_svmg_module_with_policy(launch_json: text, config: GpuConfig,
+        probe: GpuBackendProbe, module: HirModule, entry_name: text,
+        opts: AttachOpts, policy: DebugPolicyV1) -> TargetDapSession:
+    var session = TargetDapSession.idle()
+    session.launch_svmg_module_with_policy(launch_json, config, probe, module,
+        entry_name, opts, policy)
+    session
+
 export TargetDapSession, target_dap_session_launch, target_dap_session_launch_with_opts
 export target_dap_session_launch_with_policy
+export target_dap_session_launch_svmg, target_dap_session_launch_svmg_with_policy
+export target_dap_session_launch_svmg_module, target_dap_session_launch_svmg_module_with_policy
 export target_dap_session_host, profile_report_json, success_response, error_response

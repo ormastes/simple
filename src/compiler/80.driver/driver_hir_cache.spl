@@ -85,6 +85,16 @@ use compiler.driver.driver_parse_shard_hash.{driver_parse_shard_hash}
 use compiler.driver.driver_hir_recovery.{hir_shard_recovery_claim, hir_shard_recovery_terminal, hir_shard_recovery_complete, hir_shard_recovery_block, hir_shard_recovery_blocked, hir_shard_claim_reason_v1, HIR_SHARD_CLAIM_LEDGER_BLOCKED_V1}
 use compiler.driver.driver_hir_recovery.{hir_shard_recovery_inventory, hir_shard_recovery_inventory_mismatch_v1}
 use compiler.driver.driver_build.native_file_worker_v1.{native_file_worker_hir_records_publish_v1, file_worker_module_scoped_selected_v1}
+use compiler.driver.driver_compiler_type.{
+    driver_ir_shm_policy_cached_v1, driver_ir_shm_memo_reset_v1}
+use compiler.hir.frozen_provider_mmap_v1.{
+    FPT2_VERSION_V1, FrozenProviderMmapPortV1, FrozenProviderMappedHandleV1,
+    frozen_provider_mmap_detach_v1}
+use compiler.hir.frozen_provider_mmap_live_port_v1.{frozen_provider_mmap_port_live_v1}
+use compiler.hir.frozen_provider_table_v1.{
+    FPT_DECL_STRUCT, FPT_DECL_CLASS, Fpt2ResolvedDeclV1,
+    frozen_provider_fpt2_attach_artifact_v1, frozen_provider_fpt2_lookup_module_v1,
+    frozen_provider_fpt2_lookup_decl_v1}
 
 extern fn rt_file_hash_sha256(path: text) -> text?
 extern fn rt_hash_text(content: text) -> i64
@@ -2088,6 +2098,12 @@ export hir_shard_levels, hir_shard_level_count, hir_shard_visit_order, hir_shard
 export hir_shard_deps_wanted_v1, hir_shard_publish_records_v1, hir_shard_dep_source_indices_v1
 export hir_shard_begin, hir_shard_finish, hir_shard_complete, hir_shard_guard_block, hir_shard_claim_failure_reason_v1
 export hir_shard_inventory
+export hir_cache_ir_shm_enabled_v1, hir_cache_ir_shm_memo_reset_v1
+export hir_fpt2_provider_attach_v1, hir_fpt2_provider_register_handle_v1, hir_fpt2_provider_clear_v1
+export hir_fpt2_provider_has_module_v1, hir_fpt2_provider_lookup_decl_v1
+export hir_fpt2_provider_verify_required_nominals_v1
+export hir_fpt2_provider_hits_v1, hir_fpt2_provider_misses_v1, hir_fpt2_provider_inline_loads_v1
+export hir_unit_import_interface_fpt2_or_load_v1
 
 export hir_cache_parser_binding_v1, hir_cache_last_parser_objectless
 export hir_cache_load_parsed_v1
@@ -2235,3 +2251,203 @@ pub fn hir_shard_provider_settle_wait_v1(queue: text, path: text, budget_ms: i64
         if current_time_ms() >= deadline: return false
         sleep_ms(15)
     false
+
+# ============================================================================
+# FPT2 Mapped Interface-HIR Provider Integration (SHM Phase 2 / Lane C)
+# ============================================================================
+
+var _hir_cache_ir_shm_memo_v1: i64 = -1
+var _hir_fpt2_handles_v1: [FrozenProviderMappedHandleV1] = []
+var _hir_fpt2_hits_v1: i64 = 0
+var _hir_fpt2_misses_v1: i64 = 0
+var _hir_fpt2_inline_loads_v1: i64 = 0
+
+pub fn hir_cache_ir_shm_memo_reset_v1():
+    _hir_cache_ir_shm_memo_v1 = -1
+    driver_ir_shm_memo_reset_v1()
+
+# reason: memoized boolean gate checking SIMPLE_IR_SHM and ir_shm_policy.sdn once per process
+@allow(primitive_api)
+pub fn hir_cache_ir_shm_enabled_v1() -> bool:
+    if _hir_cache_ir_shm_memo_v1 < 0:
+        val policy = driver_ir_shm_policy_cached_v1()
+        if not policy.valid:
+            _hir_cache_ir_shm_memo_v1 = 0
+        else:
+            val raw = hir_cache_env_scratch_v1("SIMPLE_IR_SHM").trim()
+            if raw == "0" or raw == "false" or raw == "off":
+                _hir_cache_ir_shm_memo_v1 = 0
+            elif raw == "1" or raw == "true" or raw == "on":
+                _hir_cache_ir_shm_memo_v1 = 1
+            elif raw != "":
+                _hir_cache_ir_shm_memo_v1 = 0
+            else:
+                _hir_cache_ir_shm_memo_v1 = if policy.enabled: 1 else: 0
+    _hir_cache_ir_shm_memo_v1 == 1
+
+fn _hir_fpt2_has_registered_handle_v1(rel_path: text, content_digest: text, generation: i64) -> bool:
+    for existing in _hir_fpt2_handles_v1:
+        if existing.open and existing.backing_path == rel_path and existing.generation == generation:
+            if content_digest == "" or existing.content_digest == content_digest:
+                return true
+    false
+
+# reason: integer generation and verify_trailer boolean configure mapped FPT2 provider attach
+@allow(primitive_api)
+pub fn hir_fpt2_provider_attach_v1(
+    root_dir: text,
+    rel_path: text,
+    pack_id: text,
+    generation: i64,
+    content_digest: text = "",
+    verify_trailer: bool = true
+) -> bool:
+    if not hir_cache_ir_shm_enabled_v1():
+        return false
+    if _hir_fpt2_has_registered_handle_v1(rel_path, content_digest, generation):
+        return true
+    val policy = driver_ir_shm_policy_cached_v1()
+    if not policy.valid:
+        return false
+    val eff_verify = verify_trailer or policy.require_trailer_sha256
+    val port = frozen_provider_mmap_port_live_v1()
+    val att_res = frozen_provider_fpt2_attach_artifact_v1(
+        port, root_dir, rel_path, pack_id, generation, content_digest, eff_verify
+    )
+    if att_res.is_err():
+        return false
+    match att_res.unwrap().mapped_handle:
+        case Some(h):
+            if _hir_fpt2_has_registered_handle_v1(h.backing_path, h.content_digest, h.generation):
+                _ = frozen_provider_mmap_detach_v1(port, h)
+                return true
+            hir_fpt2_provider_register_handle_v1(h)
+        case None:
+            false
+
+# reason: returns boolean registration status for an already-opened FPT2 mapped handle
+@allow(primitive_api)
+pub fn hir_fpt2_provider_register_handle_v1(handle: FrozenProviderMappedHandleV1) -> bool:
+    if not handle.open or not handle.magic_valid or handle.format_version != FPT2_VERSION_V1:
+        return false
+    var next: [FrozenProviderMappedHandleV1] = []
+    for existing in _hir_fpt2_handles_v1:
+        if existing.backing_path == handle.backing_path and existing.content_digest == handle.content_digest and existing.generation == handle.generation:
+            return true
+        next.push(existing)
+    next.push(handle)
+    _hir_fpt2_handles_v1 = next
+    true
+
+pub fn hir_fpt2_provider_clear_v1(port_opt: FrozenProviderMmapPortV1? = None):
+    val port = port_opt ?? frozen_provider_mmap_port_live_v1()
+    for h in _hir_fpt2_handles_v1:
+        if h.open:
+            _ = frozen_provider_mmap_detach_v1(port, h)
+    _hir_fpt2_handles_v1 = []
+    _hir_fpt2_hits_v1 = 0
+    _hir_fpt2_misses_v1 = 0
+    _hir_fpt2_inline_loads_v1 = 0
+
+# reason: boolean presence predicate checking attached FPT2 slabs for a module id
+@allow(primitive_api)
+pub fn hir_fpt2_provider_has_module_v1(
+    module_id: text,
+    port_opt: FrozenProviderMmapPortV1? = None
+) -> bool:
+    if not hir_cache_ir_shm_enabled_v1() or module_id == "" or _hir_fpt2_handles_v1.len() == 0:
+        return false
+    val port = port_opt ?? frozen_provider_mmap_port_live_v1()
+    for h in _hir_fpt2_handles_v1:
+        if h.open and h.magic_valid and h.format_version == FPT2_VERSION_V1:
+            val res = frozen_provider_fpt2_lookup_module_v1(port, h, module_id)
+            if res.is_ok():
+                return true
+            val err = res.unwrap_err()
+            if err != "module-not-found":
+                return false
+    false
+
+pub fn hir_fpt2_provider_lookup_decl_v1(
+    module_id: text,
+    decl_name: text,
+    port_opt: FrozenProviderMmapPortV1? = None
+) -> Result<Fpt2ResolvedDeclV1, text>:
+    if not hir_cache_ir_shm_enabled_v1() or _hir_fpt2_handles_v1.len() == 0:
+        return Err("fpt2-inactive")
+    if module_id == "" or decl_name == "":
+        return Err("invalid-lookup-args")
+    val port = port_opt ?? frozen_provider_mmap_port_live_v1()
+    for h in _hir_fpt2_handles_v1:
+        if h.open and h.magic_valid and h.format_version == FPT2_VERSION_V1:
+            val res = frozen_provider_fpt2_lookup_decl_v1(port, h, module_id, decl_name)
+            if res.is_ok():
+                _hir_fpt2_hits_v1 = _hir_fpt2_hits_v1 + 1
+                return res
+            val err = res.unwrap_err()
+            if err != "module-not-found" and err != "decl-not-found":
+                _hir_fpt2_misses_v1 = _hir_fpt2_misses_v1 + 1
+                return Err(err)
+    _hir_fpt2_misses_v1 = _hir_fpt2_misses_v1 + 1
+    Err("decl-not-found")
+
+# reason: boolean verification checking required nominal types exist in attached FPT2 slabs
+@allow(primitive_api)
+pub fn hir_fpt2_provider_verify_required_nominals_v1(
+    module_id: text,
+    required_nominals: [text],
+    port_opt: FrozenProviderMmapPortV1? = None
+) -> bool:
+    if not hir_cache_ir_shm_enabled_v1():
+        return false
+    if not hir_fpt2_provider_has_module_v1(module_id, port_opt):
+        return false
+    if required_nominals.len() == 0:
+        return true
+    val port = port_opt ?? frozen_provider_mmap_port_live_v1()
+    for nom in required_nominals:
+        var expected_kind = 0
+        var dname = ""
+        if nom.starts_with("class "):
+            expected_kind = FPT_DECL_CLASS
+            dname = nom.substring(6).trim()
+        elif nom.starts_with("struct "):
+            expected_kind = FPT_DECL_STRUCT
+            dname = nom.substring(7).trim()
+        if dname == "" or expected_kind == 0:
+            return false
+        val r = hir_fpt2_provider_lookup_decl_v1(module_id, dname, Some(port))
+        if r.is_err():
+            return false
+        if r.unwrap().decl.kind != expected_kind:
+            return false
+    true
+
+# reason: scalar FPT2 provider lookup hit counter
+@allow(primitive_api)
+pub fn hir_fpt2_provider_hits_v1() -> i64:
+    _hir_fpt2_hits_v1
+
+# reason: scalar FPT2 provider lookup miss counter
+@allow(primitive_api)
+pub fn hir_fpt2_provider_misses_v1() -> i64:
+    _hir_fpt2_misses_v1
+
+# reason: scalar FPT2 inline body load counter (0 for ordinary declarations)
+@allow(primitive_api)
+pub fn hir_fpt2_provider_inline_loads_v1() -> i64:
+    _hir_fpt2_inline_loads_v1
+
+# reason: wait_ms budget matches sibling hir_unit_import_interface_load_v1
+@allow(primitive_api)
+pub fn hir_unit_import_interface_fpt2_or_load_v1(
+    queue: text,
+    path: text,
+    module_id: text,
+    library_mode: text = "",
+    wait_ms: i64 = 0
+) -> (bool, HirModule?):
+    if hir_cache_ir_shm_enabled_v1() and hir_fpt2_provider_has_module_v1(module_id):
+        return (true, None)
+    val loaded = hir_unit_import_interface_load_v1(queue, path, library_mode, wait_ms)
+    (loaded.is_some(), loaded)

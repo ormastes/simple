@@ -118,6 +118,7 @@ int main(int argc, char **argv) {
     assert(recovered > 0);
     assert(rt_file_lock_owned_release_v2(recovered) == 1);
     assert(unlink(path) == 0 && rmdir(root) == 0);
+    printf("PASS: runtime_file_lock_owned_v2_test\n");
     return 0;
 }
 #else

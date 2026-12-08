@@ -3,6 +3,8 @@
 # Written FIRST (TDD). Expected RED until src/app/debug_broker/protocol_v1.spl lands.
 use std.spec.{describe, it, expect}
 use std.common.debug.contracts_v1.{debug_wire_v1}
+use app.debug_broker.ids.{QualifiedSessionId, DaemonName, qualified_id_with_incarnation}
+use app.debug_broker.state.{record_new, record_on_stop}
 use app.debug_broker.protocol_v1.{
     BrokerRequestV1, BrokerStatusV1, broker_request_v1, request_encode, request_decode,
     reply_encode, reply_decode, broker_reply_v1, validate_request, payload_digest,
@@ -50,3 +52,19 @@ describe "debug broker protocol v1":
                 expect(back.cursor).to_equal(3)
                 expect(back.next_hint.starts_with("simple debug ")).to_equal(true)
                 expect(back.next_hint.contains("host/d17")).to_equal(true)
+
+    it "round-trips a session record through reply_encode and reply_decode":
+        val id = qualified_id_with_incarnation(QualifiedSessionId(daemon: DaemonName(value: "host"), sid: "d17", incarnation: 0), 2)
+        val record = record_on_stop(record_new(id, "simple", 1000), 1001)
+        val reply = broker_reply_v1("req-1", BrokerStatusV1.StaleStop, "stale", Some(record), 3, 1001, "")
+        match reply_decode(reply_encode(reply)):
+            case Err(reason): expect(reason).to_equal("")
+            case Ok(back):
+                match back.record:
+                    case None: expect("record lost").to_equal("")
+                    case Some(r):
+                        expect(r.id.daemon.value).to_equal("host")
+                        expect(r.id.sid).to_equal("d17")
+                        expect(r.id.incarnation).to_equal(2)
+                        expect(r.stop_generation).to_equal(1)
+                        expect(r.backend).to_equal("simple")

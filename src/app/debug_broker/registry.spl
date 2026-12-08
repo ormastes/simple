@@ -1,0 +1,106 @@
+# reason: design §2/§4 fixes i64 pid/incarnation/timestamp signatures for the daemon record.
+#![allow(primitive_api)]
+# Debug broker daemon registry (design §2, item D): `.simple/debug/daemons/<name>.sdn` + `current`.
+# Lockless: every write is temp file + rename publish.
+use std.io_runtime.{cwd, env_get_or, file_read, file_write, file_exists, file_rename, mkdir_p, dir_list_or_empty}
+use app.debug_broker.ids.{daemon_name_ok}
+
+pub struct DaemonRecordV1:
+    name: text
+    endpoint_dir: text
+    pid: i64
+    incarnation: i64
+    started_at: i64
+
+# SIMPLE_DEBUG_ROOT, else `.simple/debug` under the workspace root (cwd).
+pub fn registry_root() -> text:
+    val env = env_get_or("SIMPLE_DEBUG_ROOT", "")
+    if env != "":
+        return env
+    "{cwd()}/.simple/debug"
+
+fn daemons_dir(root: text) -> text:
+    "{root}/daemons"
+
+fn publish_text(path: text, content: text) -> Result<bool, text>:
+    val tmp = "{path}.tmp"
+    if not file_write(tmp, content):
+        return Err("cannot write {tmp}")
+    if not file_rename(tmp, path):
+        return Err("cannot publish {path}")
+    Ok(true)
+
+fn record_text(r: DaemonRecordV1) -> text:
+    "name: {r.name}\nendpoint_dir: {r.endpoint_dir}\npid: {r.pid}\nincarnation: {r.incarnation}\nstarted_at: {r.started_at}\n"
+
+fn record_parse(raw: text) -> Result<DaemonRecordV1, text>:
+    var name = ""
+    var endpoint_dir = ""
+    var pid = 0
+    var incarnation = 0
+    var started_at = 0
+    for line in raw.split("\n"):
+        if not line.contains(": "):
+            continue
+        # DELIBERATE SHORTCUT (workaround): contains/split instead of index_of/is_none(),
+        # which misbehave under the seed interpreter. Remove once
+        # doc/08_tracking/bug/seed_interp_text_index_of_option_is_none_wrong_2026-12-09.md is fixed.
+        val parts = line.split(": ")
+        val key = parts[0]
+        var value = parts[1]
+        var i = 2
+        while i < parts.len():
+            value = "{value}: {parts[i]}"
+            i = i + 1
+        if key == "name":
+            name = value
+        elif key == "endpoint_dir":
+            endpoint_dir = value
+        elif key == "pid":
+            pid = value.to_int() ?? 0
+        elif key == "incarnation":
+            incarnation = value.to_int() ?? 0
+        elif key == "started_at":
+            started_at = value.to_int() ?? 0
+    if not daemon_name_ok(name):
+        return Err("bad daemon record: invalid name '{name}'")
+    Ok(DaemonRecordV1(name: name, endpoint_dir: endpoint_dir, pid: pid, incarnation: incarnation, started_at: started_at))
+
+pub fn registry_publish(root: text, record: DaemonRecordV1) -> Result<bool, text>:
+    if not daemon_name_ok(record.name):
+        return Err("invalid daemon name '{record.name}': expected ^[a-z][a-z0-9_-]{{0,31}}$")
+    val dir = daemons_dir(root)
+    if not mkdir_p(dir):
+        return Err("cannot create {dir}")
+    publish_text("{dir}/{record.name}.sdn", record_text(record))
+
+# Records sorted by name; unreadable or malformed files are skipped.
+pub fn registry_list(root: text) -> [DaemonRecordV1]:
+    val dir = daemons_dir(root)
+    var names: [text] = []
+    for entry in dir_list_or_empty(dir):
+        if entry.ends_with(".sdn"):
+            names.push(entry)
+    names.sort()
+    var out: [DaemonRecordV1] = []
+    for entry in names:
+        match record_parse(file_read("{dir}/{entry}")):
+            case Ok(r): out.push(r)
+            case Err(_): pass
+    out
+
+# Empty text when no daemon has been selected.
+pub fn registry_current(root: text) -> text:
+    val path = "{daemons_dir(root)}/current"
+    if not file_exists(path):
+        return ""
+    file_read(path).trim()
+
+pub fn registry_use(root: text, name: text) -> Result<bool, text>:
+    var known = false
+    for r in registry_list(root):
+        if r.name == name:
+            known = true
+    if not known:
+        return Err("unknown daemon '{name}'; run `simple daemon list`")
+    publish_text("{daemons_dir(root)}/current", "{name}\n")

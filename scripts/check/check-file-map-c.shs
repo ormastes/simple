@@ -7,9 +7,41 @@
 # Selfcheck: src/runtime/test/rt_file_map_selfcheck.c
 # Verdict is the last stdout line: PASS exit 0 / FAIL exit 1.
 set -eu
+if [ "${1:-}" = "--selftest" ]; then
+    st=$(mktemp -d "${TMPDIR:-/tmp}/file-map-selftest.XXXXXX")
+    trap 'rm -rf "$st"' EXIT HUP INT TERM
+    cat >"$st/pass_cc" <<'EOF'
+#!/bin/sh
+prev=""; out=""
+for a in "$@"; do
+    if [ "$prev" = "-o" ]; then out="$a"; fi
+    prev="$a"
+done
+[ -n "$out" ] && printf '#!/bin/sh\necho "PASS: rt_file_map actual-read + prefetch + bounds contract"\n' >"$out" && chmod +x "$out"
+EOF
+    cat >"$st/silent_cc" <<'EOF'
+#!/bin/sh
+prev=""; out=""
+for a in "$@"; do
+    if [ "$prev" = "-o" ]; then out="$a"; fi
+    prev="$a"
+done
+[ -n "$out" ] && printf '#!/bin/sh\nexit 0\n' >"$out" && chmod +x "$out"
+EOF
+    chmod +x "$st/pass_cc" "$st/silent_cc"
+    rc=0; out=$(CC="$st/pass_cc" sh "$0" 2>&1) || rc=$?
+    [ "$rc" -eq 0 ] && printf '%s\n' "$out" | grep -q '^PASS —' || { echo "FAIL — selftest pass_cc failed (rc=$rc): $out"; exit 1; }
+    rc=0; out=$(CC="$st/silent_cc" sh "$0" 2>&1) || rc=$?
+    [ "$rc" -eq 1 ] && printf '%s\n' "$out" | grep -q '^FAIL —' || { echo "FAIL — selftest silent_cc expected rc=1 FAIL, got rc=$rc: $out"; exit 1; }
+    rc=0; out=$(CC="$st/missing_cc" sh "$0" 2>&1) || rc=$?
+    [ "$rc" -eq 2 ] && printf '%s\n' "$out" | grep -q '^ERROR —' || { echo "FAIL — selftest missing_cc expected rc=2 ERROR, got rc=$rc: $out"; exit 1; }
+    echo "PASS — check-file-map-c selftest verified (3 fixtures)"
+    exit 0
+fi
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 selfcheck="$root/src/runtime/test/rt_file_map_selfcheck.c"
 cc=${CC:-cc}
+command -v "$cc" >/dev/null 2>&1 || { echo "ERROR — nothing was checked (C compiler '$cc' not found)"; exit 2; }
 work=${TMPDIR:-/tmp}
 for provider in runtime.c runtime_native.c; do
     out=$(mktemp "$work/simple-file-map.XXXXXX")
@@ -19,12 +51,18 @@ for provider in runtime.c runtime_native.c; do
     # self-consistent shim for that owner (see the .c for why).
     shim=""
     [ "$provider" = "runtime.c" ] && shim="-DRT_FILE_MAP_SELFCHECK_STRING_SHIM=1"
-    "$cc" -std=gnu11 -O0 -ffunction-sections -fdata-sections \
+    if ! "$cc" -std=gnu11 -O0 -ffunction-sections -fdata-sections \
         -DSIMPLE_RUNTIME_TESTING $shim -I"$root/src/runtime" \
         "$root/src/runtime/$provider" "$selfcheck" \
-        -Wl,--gc-sections -ldl -lm -lpthread -o "$out"
-    if ! "$out"; then
-        echo "FAIL — rt_file_map selfcheck failed against $provider"
+        -Wl,--gc-sections -ldl -lm -lpthread -o "$out"; then
+        echo "FAIL — rt_file_map selfcheck failed to compile against $provider"
+        exit 1
+    fi
+    rc=0
+    run_out=$("$out" 2>&1) || rc=$?
+    printf '%s\n' "$run_out"
+    if [ "$rc" -ne 0 ] || ! printf '%s\n' "$run_out" | grep -q 'PASS: rt_file_map'; then
+        echo "FAIL — rt_file_map selfcheck failed or exited silently against $provider (rc=$rc)"
         exit 1
     fi
     rm -f "$out"

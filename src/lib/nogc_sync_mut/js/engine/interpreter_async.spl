@@ -310,7 +310,6 @@ impl JsInterpreter:
         while _get_obj_id(JsValue.Object(id: promise_id)) != promise_id or promise_id % 10 == 9:
             promise_id = self.create_object()
         val proto_id = self._ensure_promise_proto()
-        self.object_store.sync_prop_slots()
         self.object_store.append_hidden_slot(promise_id, "__proto__", JsValue.Object(id: proto_id))
         self.object_store.append_hidden_slot(promise_id, "__simple_promise_host", JsValue.Boolean(v: true))
         self.object_store.append_hidden_slot(promise_id, "__simple_state", JsValue.String(v: state))
@@ -458,7 +457,15 @@ impl JsInterpreter:
                 self.promise_reg_tails[reg_p] = prev_s
         self.promise_handler_live_count = self.promise_handler_live_count - 1
         if self.promise_handler_live_count <= 0:
-            self._reset_promise_handler_storage()
+            # Reset slot-indexed handler storage, but keep promise_reg_heads /
+            # promise_reg_tails (whose entries are already -1) so sequential
+            # promise chains do not rebuild 0..promise_id in O(N^2).
+            self.promise_handler_live_count = 0
+            self.promise_handlers = []
+            self.promise_handler_registrations = []
+            self.promise_handler_free_slots = []
+            self.promise_reg_prev = []
+            self.promise_reg_next = []
             return
         self.promise_handlers[slot] = PromiseHandlerRecord.create(-1, -1, -1, -1, "")
         self.promise_handler_registrations[slot] = PromiseHandlerRegistration.create(-1, -1, -1, -1, -1, "")
@@ -505,15 +512,28 @@ impl JsInterpreter:
         self._resolve_promise_value(next_promise_id, value)
         true
 
+    me _promise_state(obj_id: i64) -> text:
+        match self.object_store.read_property(obj_id, "__simple_state"):
+            JsValue.String(v): v
+            _: ""
+
+    me _promise_value(obj_id: i64) -> JsValue:
+        self.object_store.read_property(obj_id, "__simple_value")
+
     me _settle_promise(promise_id: i64, value: JsValue, rejected: bool):
-        if _simple_fetch_state(promise_id, self.object_store) != "pending":
+        if self._promise_state(promise_id) != "pending":
             return
-        self.set_object_property(
-            promise_id,
-            "__simple_state",
-            JsValue.String(v: if rejected: "rejected" else: "fulfilled")
-        )
-        self.set_object_property(promise_id, "__simple_value", value)
+        val next_state = JsValue.String(v: if rejected: "rejected" else: "fulfilled")
+        val state_slot = self.object_store.find_prop_slot(promise_id, "__simple_state")
+        if state_slot >= 0:
+            self.object_store.update_slot(state_slot, next_state)
+        else:
+            self.set_object_property(promise_id, "__simple_state", next_state)
+        val val_slot = self.object_store.find_prop_slot(promise_id, "__simple_value")
+        if val_slot >= 0:
+            self.object_store.update_slot(val_slot, value)
+        else:
+            self.set_object_property(promise_id, "__simple_value", value)
         var reactions = 0
         if promise_id >= 0 and promise_id < self.promise_reg_heads.len():
             var cur = self.promise_reg_heads[promise_id]
@@ -528,14 +548,14 @@ impl JsInterpreter:
             self._track_unhandled_rejection(promise_id)
 
     me _run_promise_task(promise_id: i64, handler_id: i64):
-                        val state = _simple_fetch_state(promise_id, self.object_store)
-                        var settled_value = _simple_fetch_value(promise_id, self.object_store)
+                        val state = self._promise_state(promise_id)
+                        var settled_value = self._promise_value(promise_id)
                         match settled_value:
                             JsValue.Object(id: settled_obj_id):
-                                match self.get_object_property(settled_obj_id, "__simple_promise_host"):
+                                match self.object_store.read_property(settled_obj_id, "__simple_promise_host"):
                                     JsValue.Boolean(is_host):
-                                        if is_host and _simple_fetch_state(settled_obj_id, self.object_store) == "fulfilled":
-                                            settled_value = _simple_fetch_value(settled_obj_id, self.object_store)
+                                        if is_host and self._promise_state(settled_obj_id) == "fulfilled":
+                                            settled_value = self._promise_value(settled_obj_id)
                                     _:
                                         pass_dn
                             _:

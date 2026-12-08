@@ -24,7 +24,7 @@ use app.protocol.mcp_request_envelope.{mcp_parse_request_envelope_v1}
 use std.common.json.tokenizer.{json_tokenizer_table}
 use std.nogc_sync_mut.io.stderr_ops.{stderr_write, stderr_flush}
 use .mcp_log_options
-use app.io.minimal_runtime_ops.{stdin_read_line_text, stdin_read_chars_text}
+use app.io.minimal_runtime_ops.{stdin_read_line_text, stdin_read_chars_text, file_read_text}
 use .main_stdio_fallback.{mcp_needs_stdin_fallback, mcp_fallback_read_line, mcp_fallback_read_chars, mcp_fallback_line_too_long}
 use app.protocol.wire_stdout.{wire_stdout_write as print_raw}
 use std.nogc_sync_mut.sffi.diag.{stdout_flush as sosix_stdout_flush}
@@ -95,7 +95,139 @@ var _MCP_EXIT_REQUESTED: i64 = 0
 var _MCP_FRAMING_ERROR: i64 = 0
 var _MCP_DAP_TOUCHED: i64 = 0
 var _MCP_CANCELLED_IDS: [text] = []
+var _MCP_PINNED_PACK_GENERATION: text = ""
+var _MCP_PACK_GEN_POISONED: text = ""
 const _MCP_MAX_CANCELLED_IDS: i64 = 256
+const _MCP_MAX_PACK_MANIFEST_BYTES: i64 = 1048576
+
+fn _mcp_pinned_pack_gen_get() -> text:
+    _MCP_PINNED_PACK_GENERATION
+
+fn _mcp_pinned_pack_gen_set(gen_id: text):
+    _MCP_PINNED_PACK_GENERATION = gen_id
+
+fn _mcp_pack_gen_poisoned_get() -> text:
+    _MCP_PACK_GEN_POISONED
+
+fn _mcp_pack_gen_poisoned_set(reason: text):
+    _MCP_PACK_GEN_POISONED = reason
+
+pub fn mcp_pinned_pack_generation_id() -> text:
+    _mcp_pinned_pack_gen_get()
+
+pub fn mcp_pin_pack_generation_v1(generation_id: text) -> text:
+    val poisoned = _mcp_pack_gen_poisoned_get()
+    if poisoned != "":
+        return poisoned
+    val gen = generation_id.trim()
+    if gen == "":
+        return "PACK_GENERATION_MISMATCH: simple-mcp empty pack_generation_id"
+    val cur = _mcp_pinned_pack_gen_get()
+    if cur != "" and cur != gen:
+        return "PACK_GENERATION_MISMATCH: simple-mcp pinned=" + cur + " presented=" + gen
+    _mcp_pinned_pack_gen_set(gen)
+    ""
+
+pub fn mcp_check_pack_generation_v1(presented_generation_id: text) -> text:
+    val poisoned = _mcp_pack_gen_poisoned_get()
+    if poisoned != "":
+        return poisoned
+    val cur = _mcp_pinned_pack_gen_get()
+    val presented = presented_generation_id.trim()
+    if cur == "":
+        if presented == "":
+            return ""
+        return "PACK_GENERATION_MISMATCH: simple-mcp unpinned while request requires " + presented
+    if presented != "" and presented != cur:
+        return "PACK_GENERATION_MISMATCH: simple-mcp pinned=" + cur + " presented=" + presented
+    ""
+
+pub fn mcp_unpin_pack_generation_v1():
+    _mcp_pinned_pack_gen_set("")
+
+fn _mcp_strip_quotes(raw: text) -> text:
+    val s = raw.trim()
+    val blen = s.byte_len()
+    if blen >= 2 and s.starts_with("\"") and s.ends_with("\""):
+        return s.substring(1, blen - 1)
+    s
+
+fn _mcp_colon_byte_offset(line: text) -> i64:
+    val n = line.byte_len()
+    var i = 0
+    while i < n:
+        if (line.byte_at(i) as i64) == 58:
+            return i
+        i = i + 1
+    -1
+
+fn _mcp_read_manifest_generation(path: text) -> Result<text, text>:
+    if not file_exists(path):
+        return Err("pack_manifest.sdn missing at " + path)
+    val content = file_read_text(path)
+    if content.trim() == "":
+        return Err("pack_manifest.sdn unreadable or empty at " + path)
+    if content.byte_len() > _MCP_MAX_PACK_MANIFEST_BYTES:
+        return Err("pack_manifest.sdn exceeds size limit at " + path)
+    var schema = ""
+    var gen_id = ""
+    var has_rt_core = false
+    var has_packs = false
+    for raw_line in content.split("\n"):
+        val line = raw_line.trim()
+        if line == "" or line.starts_with("#"):
+            continue
+        if line.starts_with("packs ") and line.contains("|"):
+            has_packs = true
+            continue
+        val colon = _mcp_colon_byte_offset(line)
+        if colon <= 0:
+            continue
+        val k = line.substring(0, colon).trim()
+        val v = _mcp_strip_quotes(line.substring(colon + 1, line.byte_len()))
+        if k == "schema":
+            schema = v
+        elif k == "generation_id":
+            gen_id = v
+        elif k == "rt_core_pack":
+            has_rt_core = true
+    if schema != "simple.carbon-pack-manifest/v1" or gen_id == "" or not has_rt_core or not has_packs:
+        return Err("malformed pack_manifest.sdn at " + path)
+    Ok(gen_id)
+
+fn _mcp_resolve_env_pack_generation() -> Result<text, text>:
+    val env_gen = env_get("SIMPLE_PACK_GENERATION_ID").trim()
+    val man_path = env_get("SIMPLE_PACK_MANIFEST").trim()
+    var man_gen = ""
+    if man_path != "":
+        man_gen = _mcp_read_manifest_generation(man_path)?
+    if env_gen != "" and man_gen != "" and env_gen != man_gen:
+        return Err("PACK_GENERATION_MISMATCH: simple-mcp manifest=" + man_gen + " env=" + env_gen)
+    if man_gen != "":
+        return Ok(man_gen)
+    Ok(env_gen)
+
+fn _mcp_pin_pack_generation_from_env() -> text:
+    match _mcp_resolve_env_pack_generation():
+        case Err(msg): msg
+        case Ok(gen_id):
+            if gen_id == "":
+                return ""
+            mcp_pin_pack_generation_v1(gen_id)
+
+fn _mcp_verify_pack_generation_from_env() -> text:
+    val poisoned = _mcp_pack_gen_poisoned_get()
+    if poisoned != "":
+        return poisoned
+    match _mcp_resolve_env_pack_generation():
+        case Err(msg): msg
+        case Ok(gen_id): mcp_check_pack_generation_v1(gen_id)
+
+fn _mcp_fail_closed_pack_gen(id: text, err: text) -> text:
+    _mcp_pack_gen_poisoned_set(err)
+    mcp_unpin_pack_generation_v1()
+    _mcp_set_exit_flag(1)
+    make_error(id, -32002, err)
 
 fn _mcp_shutdown_flag() -> i64:
     _MCP_SHUTDOWN_REQUESTED
@@ -174,6 +306,8 @@ pub fn mcp_reset_lifecycle_state():
     _mcp_set_framing_error_flag(0)
     _mcp_set_dap_touched_flag(0)
     _mcp_cancelled_ids_set([])
+    _mcp_pack_gen_poisoned_set("")
+    mcp_unpin_pack_generation_v1()
 
 # reason: JSON-RPC shutdown lifecycle predicate exposed for unit lifecycle specs
 @allow(primitive_api)
@@ -520,11 +654,17 @@ fn main() -> i64:
     # inside a transient heap scope (opt-out via SIMPLE_MCP_REQUEST_SCOPE=0)
     # with persistent cross-request globals promoted before teardown.
     mcp_reset_lifecycle_state()
+    val pin_err = _mcp_pin_pack_generation_from_env()
+    if pin_err != "":
+        _mcp_error("mcp", pin_err)
+        exit(1)
+        return 1
     val _tok_warm = json_tokenizer_table()
     val request_scope_enabled = (env_get("SIMPLE_MCP_REQUEST_SCOPE") ?? "") != "0"
     var running = true
     while running:
         running = _mcp_serve_one_iteration(request_scope_enabled)
+    mcp_unpin_pack_generation_v1()
     if _mcp_dap_touched_flag() == 1:
         mcp_cleanup_dap_sessions()
     val code = mcp_exit_code()
@@ -537,6 +677,8 @@ fn _mcp_end_request_scope(scoped: bool, touched_log_level: bool, touched_static_
     val _paused = transient_scope_pause()
     val _p_mode = transient_promote(_MCP_TRANSPORT_MODE)
     val _p_tok = transient_promote(json_tokenizer_table())
+    val _p_gen = transient_promote(_mcp_pinned_pack_gen_get())
+    val _p_poison = transient_promote(_mcp_pack_gen_poisoned_get())
     if touched_log_level:
         val _p_log = transient_promote(MCP_LOG_LEVEL)
     if touched_cancelled:
@@ -580,10 +722,18 @@ pub fn mcp_handle_message(msg: text) -> text:
     if method == "initialize":
         return make_json_result(id, _mcp_initialize_result())
     if method == "tools/call":
+        val env_gen_err = _mcp_verify_pack_generation_from_env()
+        if env_gen_err != "":
+            return _mcp_fail_closed_pack_gen(id, env_gen_err)
         val params = if envelope.params_raw.starts_with(LB()): envelope.params_raw else: ""
         var tool_name = ""
         var args_raw = "{}"
         if params != "":
+            val req_gen = extract_field(json: params, key: "pack_generation_id")
+            if req_gen != "":
+                val req_gen_err = mcp_check_pack_generation_v1(req_gen)
+                if req_gen_err != "":
+                    return _mcp_fail_closed_pack_gen(id, req_gen_err)
             tool_name = extract_field(json: params, key: "name")
             val extracted_args = _mcp_request_obj(params, "arguments")
             if extracted_args != "":
@@ -669,3 +819,7 @@ export mcp_exit_requested
 export mcp_exit_code
 export mcp_is_request_cancelled
 export mcp_handle_message
+export mcp_pinned_pack_generation_id
+export mcp_pin_pack_generation_v1
+export mcp_check_pack_generation_v1
+export mcp_unpin_pack_generation_v1

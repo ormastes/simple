@@ -1183,8 +1183,8 @@ pub(crate) fn exec_node(
             Ok(Control::Next)
         }
         Node::Enum(e) => {
-            // Register enum type in local scope via thread-local
-            BLOCK_SCOPED_ENUMS.with(|cell| cell.borrow_mut().insert(e.name.clone(), Arc::new(e.clone())));
+            // Register enum type in local scope via thread-local (restored on block/match exit)
+            crate::interpreter::insert_block_scoped_enum(e.name.clone(), Arc::new(e.clone()));
             env.insert(
                 e.name.clone(),
                 Value::EnumType {
@@ -1308,8 +1308,10 @@ fn try_assign_module_global_index(
     container_name: &str,
     index_val: &Value,
     value: Value,
+    env: &mut Env,
 ) -> Result<Option<Value>, CompileError> {
-    MODULE_GLOBALS.with(|cell| {
+    let mut synced_container: Option<Value> = None;
+    let result = MODULE_GLOBALS.with(|cell| {
         let mut globals = cell.borrow_mut();
         let Some(container) = globals.get_mut(container_name) else {
             return Ok(Some(value));
@@ -1319,12 +1321,14 @@ fn try_assign_module_global_index(
                 let idx = index_val.as_int()? as usize;
                 let arr = Arc::make_mut(arc);
                 arr.assign_index(idx, value);
+                synced_container = Some(container.clone());
                 Ok(None)
             }
             Value::Dict(dict) => {
                 let key = index_val.to_key_string();
                 let stored = Value::wrap_dict_entry(index_val, value);
                 crate::interpreter::interpreter_call::namespace_make_mut_for_write(dict)?.insert(key, stored);
+                synced_container = Some(container.clone());
                 Ok(None)
             }
             Value::Tuple(tuple) => {
@@ -1344,11 +1348,27 @@ fn try_assign_module_global_index(
                     ));
                 }
                 tuple[idx] = value;
+                synced_container = Some(container.clone());
                 Ok(None)
             }
             _ => Ok(Some(value)),
         }
-    })
+    })?;
+    if let Some(updated) = synced_container {
+        // Entry-script functions are tagged `<entry>` and read globals from
+        // `MODULE_GLOBALS_BY_OWNER`, while module functions read from their
+        // `CURRENT_EXEC_MODULE` store. Keep that owned store in step with the
+        // flat map so `dict[k] = v` / `arr[i] = v` inside a spec `it` block
+        // persists to helper functions in the same file.
+        let owner = crate::interpreter::CURRENT_EXEC_MODULE
+            .with(|cell| cell.borrow().clone())
+            .unwrap_or_else(|| Arc::from("<entry>"));
+        crate::interpreter::set_owned_global(&owner, container_name, updated, false);
+        if env.scope().is_some() {
+            env.refresh_scope(crate::interpreter::owned_globals_snapshot());
+        }
+    }
+    Ok(result)
 }
 
 /// The class of `obj_name` when it is a class/struct value with no field
@@ -2234,7 +2254,7 @@ pub(crate) fn exec_assignment(
                 && env.global_binding(container_name).is_none();
 
             if is_module_global {
-                if let Some(unhandled_value) = try_assign_module_global_index(container_name, &index_val, value)? {
+                if let Some(unhandled_value) = try_assign_module_global_index(container_name, &index_val, value, env)? {
                     value = unhandled_value;
                 } else {
                     return Ok(Control::Next);
@@ -2469,14 +2489,13 @@ pub(crate) fn exec_assignment(
 
                 // Update the correct storage
                 if is_module_global {
-                    // Publish exactly once. The non-local env entry is only a
-                    // module-load snapshot; identifier reads intentionally use
-                    // MODULE_GLOBALS for it. Avoid cloning `new_container`
-                    // merely to refresh that stale mirror (important for
-                    // tuple values, whose clone is O(n)).
-                    MODULE_GLOBALS.with(|cell| {
-                        cell.borrow_mut().insert(container_name.clone(), new_container);
-                    });
+                    // Publish to both MODULE_GLOBALS and the owning store (`<entry>`
+                    // or CURRENT_EXEC_MODULE). The non-local env entry remains as
+                    // the module-load name-precedence snapshot.
+                    super::interpreter_helpers::sync_flat_global(container_name, &new_container);
+                    if env.scope().is_some() {
+                        env.refresh_scope(crate::interpreter::owned_globals_snapshot());
+                    }
                 } else {
                     env.insert(container_name.clone(), new_container);
                 }
@@ -3962,6 +3981,46 @@ mod module_global_index_assignment_tests {
             8,
             "a rejected index conversion must not change Env lookup state"
         );
+        MODULE_GLOBALS.with(|cell| cell.borrow_mut().clear());
+    }
+
+    #[test]
+    fn it_block_dict_and_array_index_assign_syncs_entry_owned_store() {
+        MODULE_GLOBALS.with(|cell| cell.borrow_mut().clear());
+        let entry_owner: Arc<str> = Arc::from("<entry>");
+        let init_dict = Value::dict(HashMap::new());
+        let init_arr = Value::array(vec![Value::Int(0), Value::Int(0), Value::Int(0)]);
+        let mut env = Env::new();
+        install_module_snapshot(&mut env, "_it_dict", init_dict.clone());
+        install_module_snapshot(&mut env, "_it_arr", init_arr.clone());
+        crate::interpreter::set_owned_global(&entry_owner, "_it_dict", init_dict, true);
+        crate::interpreter::set_owned_global(&entry_owner, "_it_arr", init_arr, true);
+
+        let mut test_env = env.clone();
+        let dict_assign = simple_parser::ast::AssignmentStmt {
+            span: Span::new(0, 0, 0, 0),
+            target: Expr::Index {
+                receiver: Box::new(Expr::Identifier("_it_dict".to_string())),
+                index: Box::new(Expr::String("k".to_string())),
+            },
+            op: AssignOp::Assign,
+            value: Expr::Integer(2),
+        };
+        let arr_assign = assignment("_it_arr", 1, AssignOp::Assign, Expr::Integer(7));
+        exec(&dict_assign, &mut test_env).expect("dict index assign inside it env");
+        exec(&arr_assign, &mut test_env).expect("array index assign inside it env");
+
+        let owned_dict = crate::interpreter::owned_global(&entry_owner, "_it_dict")
+            .expect("entry owned _it_dict");
+        match owned_dict {
+            Value::Dict(map) => {
+                assert_eq!(map.get("k"), Some(&Value::Int(2)));
+            }
+            other => panic!("expected dict, got {:?}", other),
+        }
+        let owned_arr = crate::interpreter::owned_global(&entry_owner, "_it_arr")
+            .expect("entry owned _it_arr");
+        assert_eq!(array_elem(&owned_arr, 1), 7);
         MODULE_GLOBALS.with(|cell| cell.borrow_mut().clear());
     }
 }

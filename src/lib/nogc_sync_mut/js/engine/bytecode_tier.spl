@@ -862,7 +862,7 @@ class JsCodeBuilder:
     fin_val_regs: [i64]
     fin_target_regs: [i64]
     fin_patch_jmps: [[i64]]
-    pending_loop_label: text
+    pending_loop_labels: [text]
     ok: bool
     expr_depth: i64
 
@@ -1769,13 +1769,17 @@ class JsCodeBuilder:
             self.loop_break_jmps[tidx] = bj
 
     me init_scope_cells(scope_id: i64):
+        self.init_scope_cells_except(scope_id, "")
+
+    me init_scope_cells_except(scope_id: i64, skip_name: text):
         if scope_id < 0:
             return
         val decls = self.analysis.scopes_decls[scope_id]
         for did in decls:
             if not self.analysis.decls_is_global[did] and not self.analysis.decls_is_param[did] and self.analysis.decls_captured[did]:
-                val reg = self.analysis.decls_reg[did]
-                self.emit(JS_BC_NEW_CELL, reg, -1, 0, 0, 0)
+                if skip_name == "" or self.analysis.decls_name[did] != skip_name:
+                    val reg = self.analysis.decls_reg[did]
+                    self.emit(JS_BC_NEW_CELL, reg, -1, 0, 0, 0)
 
     me compile_optional_scope(stmts: [JsStatement], extra_name: text, extra_reg_out: i64, extra_captured: bool, track_result: bool):
         val sc = self.next_block_scope()
@@ -1803,10 +1807,26 @@ class JsCodeBuilder:
         if track_result and self.analysis.is_script and vreg != self.result_reg:
             self.emit(JS_BC_MOVE, self.result_reg, vreg, 0, 0, 0)
 
+    me push_loop_labels(labels: [text], is_loop: bool, is_switch: bool) -> i64:
+        if labels.len() == 0:
+            self.push_loop("", is_loop, is_switch)
+            return 1
+        var i = 0
+        while i < labels.len():
+            self.push_loop(labels[i], is_loop, is_switch)
+            i = i + 1
+        labels.len()
+
+    me pop_loop_count(count: i64, break_pc: i64, cont_pc: i64):
+        var i = 0
+        while i < count:
+            self.pop_loop(break_pc, cont_pc)
+            i = i + 1
+
     me compile_statement(stmt: JsStatement, track_result: bool):
         self.next_register = self.analysis.fixed_reg_count
-        val my_label = self.pending_loop_label
-        self.pending_loop_label = ""
+        var my_labels = self.pending_loop_labels
+        self.pending_loop_labels = []
         match stmt:
             JsStatement.VarDecl(name, init):
                 self.compile_var_bind(name, init, 1, track_result)
@@ -1857,21 +1877,30 @@ class JsCodeBuilder:
                         self.emit_break_or_continue(true, label)
                         return
                     JsStatement.For(_, _, _, _):
-                        self.pending_loop_label = label
+                        my_labels.push(label)
+                        self.pending_loop_labels = my_labels
                         self.compile_statement(body, track_result)
                         return
                     JsStatement.While(_, _):
-                        self.pending_loop_label = label
+                        my_labels.push(label)
+                        self.pending_loop_labels = my_labels
                         self.compile_statement(body, track_result)
                         return
                     JsStatement.DoWhile(_, _):
-                        self.pending_loop_label = label
+                        my_labels.push(label)
+                        self.pending_loop_labels = my_labels
+                        self.compile_statement(body, track_result)
+                        return
+                    JsStatement.LabeledStmt(_, _):
+                        my_labels.push(label)
+                        self.pending_loop_labels = my_labels
                         self.compile_statement(body, track_result)
                         return
                     _:
-                        self.push_loop(label, false, false)
+                        my_labels.push(label)
+                        val lcount = self.push_loop_labels(my_labels, false, false)
                         self.compile_statement(body, track_result)
-                        self.pop_loop(self.here(), self.here())
+                        self.pop_loop_count(lcount, self.here(), self.here())
                         return
             JsStatement.If(cond, then_body, else_body):
                 val to_else = self.compile_cond_jmpf(cond)
@@ -1881,16 +1910,16 @@ class JsCodeBuilder:
                 self.compile_optional_scope(else_body, "", -1, false, track_result)
                 self.patch(to_end, 1, self.here())
             JsStatement.While(cond, body):
-                self.push_loop(my_label, true, false)
+                val lcount = self.push_loop_labels(my_labels, true, false)
                 val top = self.here()
                 val to_end = self.compile_cond_jmpf(cond)
                 self.compile_optional_scope(body, "", -1, false, track_result)
                 self.emit(JS_BC_JMP, top, 0, 0, 0, 0)
                 val end_pc = self.here()
                 self.patch_cond_jmp(to_end, end_pc)
-                self.pop_loop(end_pc, top)
+                self.pop_loop_count(lcount, end_pc, top)
             JsStatement.DoWhile(cond, body):
-                self.push_loop(my_label, true, false)
+                val lcount = self.push_loop_labels(my_labels, true, false)
                 val top = self.here()
                 self.compile_optional_scope(body, "", -1, false, track_result)
                 val cont_pc = self.here()
@@ -1899,7 +1928,7 @@ class JsCodeBuilder:
                 self.emit(JS_BC_JMP, top, 0, 0, 0, 0)
                 val end_pc = self.here()
                 self.patch_cond_jmp(to_end, end_pc)
-                self.pop_loop(end_pc, cont_pc)
+                self.pop_loop_count(lcount, end_pc, cont_pc)
             JsStatement.For(init, cond, update, body):
                 val hdr_sc = self.next_block_scope()
                 val prev_sc = self.cur_scope
@@ -1917,7 +1946,7 @@ class JsCodeBuilder:
                             self.compile_statement(s, false)
                     _:
                         self.compile_statement(init, false)
-                self.push_loop(my_label, true, false)
+                val lcount = self.push_loop_labels(my_labels, true, false)
                 val cond_pc = self.here()
                 self.next_register = self.analysis.fixed_reg_count
                 val to_end = self.compile_cond_jmpf(cond)
@@ -1937,7 +1966,7 @@ class JsCodeBuilder:
                 self.emit(JS_BC_JMP, cond_pc, 0, 0, 0, 0)
                 val end_pc = self.here()
                 self.patch_cond_jmp(to_end, end_pc)
-                self.pop_loop(end_pc, upd_pc)
+                self.pop_loop_count(lcount, end_pc, upd_pc)
                 self.cur_scope = prev_sc
             JsStatement.Block(stmts):
                 self.compile_optional_scope(stmts, "", -1, false, track_result)
@@ -2024,12 +2053,15 @@ class JsCodeBuilder:
                     var ccell = false
                     if catch_sc >= 0:
                         self.cur_scope = catch_sc
-                        self.init_scope_cells(catch_sc)
                         if catch_param != "":
                             val cdid = self.resolve_decl(catch_param)
                             if cdid >= 0:
                                 creg = self.analysis.decls_reg[cdid]
                                 ccell = self.analysis.decls_captured[cdid]
+                                if ccell:
+                                    # Box the caught error value placed in `creg` by the unwinder.
+                                    self.emit(JS_BC_NEW_CELL, creg, creg, 0, 0, 0)
+                        self.init_scope_cells_except(catch_sc, catch_param)
                     val cidx = self.try_starts.len()
                     self.try_starts.push(try_start)
                     self.try_ends.push(try_end)
@@ -2178,7 +2210,7 @@ fn _js_compile_inner(params: [text], body: [JsStatement], is_arrow: bool, is_scr
         fin_val_regs: [],
         fin_target_regs: [],
         fin_patch_jmps: [],
-        pending_loop_label: "",
+        pending_loop_labels: [],
         ok: true,
         expr_depth: 0
     )

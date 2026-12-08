@@ -983,12 +983,14 @@ impl Lowerer {
                     self.bind_uninferred_local(local_index, value.as_ref(), ctx);
                 }
                 ctx.locals[local_index].trait_dispatch_owner = trait_dispatch_owner;
-                if let Some(HirExprKind::Lambda { params, body, .. }) = value.as_ref().map(|v| &v.kind) {
-                    let fn_ty = self.module.types.register(HirType::Function {
-                        params: params.iter().map(|(_, ty)| *ty).collect(),
-                        ret: body.ty,
-                    });
-                    ctx.lambda_local_fn_types.insert(local_index, fn_ty);
+                // A lambda, or a block yielding one (`val h = f >> g`).
+                if let Some(v) = value
+                    .as_ref()
+                    .filter(|v| matches!(v.kind, HirExprKind::Lambda { .. } | HirExprKind::Block(_)))
+                {
+                    if let Some(fn_ty) = self.function_value_type(v, ctx) {
+                        ctx.lambda_local_fn_types.insert(local_index, fn_ty);
+                    }
                 }
                 self.record_optional_trait_payload(let_stmt.ty.as_ref().or(pattern_type), local_index, ctx);
                 if let Some(result_payload_types) = result_projection_type {
@@ -1606,38 +1608,18 @@ impl Lowerer {
                     // why the temp itself is saved too.
                     let mut destructured_shadowed: Vec<(String, Option<usize>)> = Vec::new();
 
-                    // Create let bindings for each sequence element
+                    // Create let bindings for each sequence element (nested
+                    // tuple/array patterns recurse through their own temps)
                     let mut destructure_stmts = Vec::new();
-                    for (i, pattern) in patterns.iter().enumerate() {
-                        let elem_ty = self.sequence_destructure_element_ty(element_ty, i);
-
-                        // Create an index expression: __for_tuple_temp[i]
-                        let index_expr = HirExpr {
-                            kind: HirExprKind::Index {
-                                receiver: Box::new(HirExpr {
-                                    kind: HirExprKind::Local(temp_idx),
-                                    ty: element_ty,
-                                }),
-                                index: Box::new(HirExpr {
-                                    kind: HirExprKind::Integer(i as i64),
-                                    ty: TypeId::I64,
-                                }),
-                            },
-                            ty: elem_ty,
-                        };
-
-                        // Extract variable name from pattern
-                        if let Some(name) = Self::extract_pattern_name(pattern) {
-                            destructured_shadowed.push((name.clone(), ctx.lookup(&name)));
-                            let local_idx = ctx.add_local(name, elem_ty, Mutability::Immutable);
-                            destructure_stmts.push(HirStmt::Let {
-                                local_index: local_idx,
-                                ty: elem_ty,
-                                value: Some(index_expr),
-                            });
-                        }
-                        // Wildcards are ignored
-                    }
+                    self.bind_sequence_destructure(
+                        temp_idx,
+                        element_ty,
+                        patterns,
+                        Mutability::Immutable,
+                        ctx,
+                        &mut destructure_stmts,
+                        &mut destructured_shadowed,
+                    );
 
                     // Lower the body with destructured variables in scope
                     let mut body = self.lower_block(&for_stmt.body, ctx)?;
@@ -1650,7 +1632,8 @@ impl Lowerer {
 
                     // Restore every name this loop bound, now that the body and
                     // invariants (which may reference them) are lowered.
-                    for (name, shadowed) in destructured_shadowed {
+                    // Reverse order: a nested temp name can be bound twice.
+                    for (name, shadowed) in destructured_shadowed.into_iter().rev() {
                         ctx.restore_name_binding(&name, shadowed);
                     }
                     ctx.restore_name_binding(&temp_name, temp_shadowed);
@@ -4243,8 +4226,13 @@ impl Lowerer {
         // lambda, and a local, call or field holding one, with the lambda
         // BODY's type, so those stay allowed whatever their type says. That
         // includes the function-valued operators (`x |> mk` where `mk` returns
-        // a closure, `f >> g`, layer `~>`, parallel): HIR types their result from an
-        // operand, not as a function.
+        // a closure, layer `~>`, parallel): HIR types their result from an
+        // operand, not as a function. `f >> g` never reaches here as a Binary:
+        // the parser emits ShiftRight, and `lower_binary` desugars it to a
+        // closure-yielding block whenever an operand is a function value, so a
+        // `>>` still Binary here is an integer shift and is rejected (it used
+        // to exempt `BinOp::Compose`, which nothing produced, and so rejected
+        // `f = first >> second` with E1003 while the interpreter composed).
         if !matches!(
             value.kind,
             HirExprKind::Integer(_)
@@ -4258,7 +4246,7 @@ impl Lowerer {
         ) && !matches!(
             value.kind,
             HirExprKind::Binary { op, .. }
-                if !matches!(op, BinOp::PipeForward | BinOp::Compose | BinOp::LayerConnect | BinOp::Parallel)
+                if !matches!(op, BinOp::PipeForward | BinOp::LayerConnect | BinOp::Parallel)
         ) {
             return Ok(());
         }
@@ -4305,17 +4293,40 @@ impl Lowerer {
             value: Some(value),
         }];
 
-        // For each pattern element, create a let binding
+        let mut bound = Vec::new();
+        self.bind_sequence_destructure(temp_idx, tuple_ty, patterns, let_stmt.mutability, ctx, &mut stmts, &mut bound);
+
+        Ok(stmts)
+    }
+
+    /// Bind each element of the sequence held in local `seq_idx` to its
+    /// sub-pattern: a name becomes a `Let` of `seq[i]` with `mutability`, a
+    /// nested tuple/array pattern goes through a fresh immutable temp and
+    /// recurses (`val ((x, a), b) = ...` used to leave `x`/`a` unbound:
+    /// "Unknown variable"), wildcards bind nothing. Every name this adds to
+    /// `ctx` is pushed onto `bound` with its previous binding, in binding
+    /// order, so a scoped caller (`for`) can restore them in reverse.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn bind_sequence_destructure(
+        &mut self,
+        seq_idx: usize,
+        seq_ty: TypeId,
+        patterns: &[Pattern],
+        mutability: Mutability,
+        ctx: &mut FunctionContext,
+        stmts: &mut Vec<HirStmt>,
+        bound: &mut Vec<(String, Option<usize>)>,
+    ) {
         for (i, pattern) in patterns.iter().enumerate() {
             // Get the element type (Tuple, LabeledTuple, Array) or fall back to ANY
-            let elem_ty = self.sequence_destructure_element_ty(tuple_ty, i);
+            let elem_ty = self.sequence_destructure_element_ty(seq_ty, i);
 
-            // Create an index expression: __tuple_temp[i]
+            // Create an index expression: seq[i]
             let index_expr = HirExpr {
                 kind: HirExprKind::Index {
                     receiver: Box::new(HirExpr {
-                        kind: HirExprKind::Local(temp_idx),
-                        ty: tuple_ty,
+                        kind: HirExprKind::Local(seq_idx),
+                        ty: seq_ty,
                     }),
                     index: Box::new(HirExpr {
                         kind: HirExprKind::Integer(i as i64),
@@ -4325,9 +4336,23 @@ impl Lowerer {
                 ty: elem_ty,
             };
 
-            // Extract variable name from pattern
-            if let Some(name) = Self::extract_pattern_name(pattern) {
-                let local_idx = ctx.add_local(name, elem_ty, let_stmt.mutability);
+            let inner = match pattern {
+                Pattern::Typed { pattern, .. } => pattern.as_ref(),
+                p => p,
+            };
+            if let Pattern::Tuple(sub) | Pattern::Array(sub) = inner {
+                let temp_name = "__tuple_temp".to_string();
+                bound.push((temp_name.clone(), ctx.lookup(&temp_name)));
+                let sub_idx = ctx.add_local(temp_name, elem_ty, Mutability::Immutable);
+                stmts.push(HirStmt::Let {
+                    local_index: sub_idx,
+                    ty: elem_ty,
+                    value: Some(index_expr),
+                });
+                self.bind_sequence_destructure(sub_idx, elem_ty, sub, mutability, ctx, stmts, bound);
+            } else if let Some(name) = Self::extract_pattern_name(pattern) {
+                bound.push((name.clone(), ctx.lookup(&name)));
+                let local_idx = ctx.add_local(name, elem_ty, mutability);
                 stmts.push(HirStmt::Let {
                     local_index: local_idx,
                     ty: elem_ty,
@@ -4336,8 +4361,6 @@ impl Lowerer {
             }
             // Wildcards are ignored
         }
-
-        Ok(stmts)
     }
 
     /// Try to lower a statement-position host/GPU lane marker.

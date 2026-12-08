@@ -38,6 +38,7 @@ use std.common.task_runner.append_journal.{TaskJournalBatchV1, task_journal_batc
 use app.buildrunner.runner.{build_runner_start, build_runner_task_index, build_runner_ready, build_runner_dependencies_ready, build_runner_host_slots, build_runner_dispatch, build_runner_reap, build_runner_unresolved, build_runner_accept, build_runner_resume, build_runner_done, build_runner_succeeded, build_runner_output_error, build_runner_decode_v1,
     build_runner_decode_with_wal_v1, build_runner_journal_manifest_digest_v1, build_runner_encode_bound_journal_v1}
 use app.buildrunner.host_slots_v1.{build_runner_live_host_slots_v1}
+use app.buildrunner.unit_offload_cas_v1.{unit_offload_dispatch_cli_v1}
 use app.bootstrap_builder.worker.{builder_worker_execute_v1, builder_worker_environment_digest_v1}
 use app.bootstrap_builder.failure_policy.{builder_failure_class_v1}
 use app.bootstrap_builder.phase_admission.{managed_phase_cli_v1}
@@ -858,14 +859,16 @@ fn builder_cli_verify_locked_v1(run: BuildRunV1, resolved: BuilderCliV1,
     print "builder: verified tasks={state.tasks.len()}"
     0
 
-fn build_runner_cli_main_v1(process: BuilderProcessPortV1,
+fn build_runner_cli_dispatch_args_v1(raw_slice: [text], process: BuilderProcessPortV1,
         phase_capacity: NativeGroupedCapacityV1? = None) -> i64:
-    # Compiled native application argv; avoid the general CLI command facade,
-    # which links unrelated compiler/formatter command providers into this tool.
-    val raw_args = get_args()
     var args: [text] = []
-    for index in 1..raw_args.len():
-        args = args.push(raw_args[index])
+    var skip_sep = raw_slice.len() > 0 and raw_slice[0] == "--"
+    for idx in 0..raw_slice.len():
+        if skip_sep and idx == 0:
+            continue
+        args = args.push(raw_slice[idx])
+    if args.len() > 0 and (args[0] == "offload-dispatch" or args.contains("--offload-dispatch")):
+        return unit_offload_dispatch_cli_v1(args)
     if args.len() > 0 and (args[0] == "managed-phases" or args[0] == "managed-phases-verify" or args[0] == "managed-tasks" or args[0] == "managed-tasks-verify" or args[0] == "managed-tasks-phase1-barrier" or args[0] == "managed-tasks-next-producer" or args[0] == "managed-tasks-next-hello"):
         if phase_capacity.is_none():
             print "builder: composed phase capacity authority is unavailable"
@@ -908,6 +911,7 @@ fn build_runner_cli_main_v1(process: BuilderProcessPortV1,
         print "buildrunner check --manifest FILE"
         print "buildrunner rt-map-checks"
         print "buildrunner worker --request FILE --attempt-root DIR --host ID"
+        print "buildrunner --offload-dispatch FILE [--offload-receipt FILE] [--linker-plan FILE] [--cas-root DIR] [--spool-root DIR]"
         return 0
     if config.command == "worker":
         return builder_worker_execute_v1(config.request, config.attempt_root, config.host, config.trace_stages)
@@ -923,7 +927,18 @@ fn build_runner_cli_main_v1(process: BuilderProcessPortV1,
             if config.command == "verify-settled": return build_runner_verify_settled_v1(run, config, process, scv_options.session_file)
             return builder_cli_run_v1(run, config, process, scv_options.session_file)
 
+fn build_runner_cli_main_v1(process: BuilderProcessPortV1,
+        phase_capacity: NativeGroupedCapacityV1? = None) -> i64:
+    # Compiled native application argv; avoid the general CLI command facade,
+    # which links unrelated compiler/formatter command providers into this tool.
+    val raw_args = get_args()
+    var args: [text] = []
+    for index in 1..raw_args.len():
+        args = args.push(raw_args[index])
+    build_runner_cli_dispatch_args_v1(args, process, phase_capacity)
+
 export build_runner_cli_main_v1
+export build_runner_cli_dispatch_args_v1
 export build_runner_verify_settled_v1
 export builder_cli_verify_v1
 export builder_cli_validate_and_archive_scv_receipt_v1

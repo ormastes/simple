@@ -1,0 +1,104 @@
+# reason: design section 6 fixes i64 incarnation/timeout/ping-count signatures; sibling items D-H consume them.
+#![allow(primitive_api)]
+# Debug broker file-IPC transport (client side) and owner health (design section 6).
+# Lockless: the only exclusion is the SDK's exclusive-create PID lock; requests and
+# responses are unique files published by temp+rename (std.daemon_sdk.protocol).
+use std.daemon_sdk.types.{DaemonConfig, DaemonRequest, DaemonResponse, daemon_config_new}
+use std.daemon_sdk.client.{daemon_submit_and_wait}
+use std.daemon_sdk.lock.{is_daemon_running, try_acquire_daemon_lock_owned, release_daemon_lock_owned, DaemonLockReceiptV1}
+use std.io_runtime.{read_file_text, file_exists, mkdir_p, dir_list_or_empty, getpid, time_now_unix_micros}
+use app.debug_broker.protocol_v1.{BrokerRequestV1, BrokerReplyV1, BrokerStatusV1, broker_request_v1, broker_reply_v1, request_encode, reply_decode, reply_from_spool_timeout}
+use std.common.debug.contracts_v1.{debug_wire_v1}
+
+pub enum OwnerHealthV1:
+    Live(incarnation: i64)
+    Unresponsive(pings_failed: i64, incarnation: i64, outstanding_sessions: i64)
+    Absent
+
+# Layout: <root>/<daemon>/{lock, req/, res/, incarnation, sessions/*.sdn}
+pub fn broker_dir(root: text, daemon: text) -> text:
+    "{root}/{daemon}"
+
+pub fn broker_config(root: text, daemon: text) -> DaemonConfig:
+    val d = broker_dir(root, daemon)
+    daemon_config_new("{d}/lock", "{d}/req", "{d}/res")
+
+fn config_dir(cfg: DaemonConfig) -> text:
+    val i = cfg.lock_path.last_index_of("/")
+    if i < 0:
+        return "."
+    cfg.lock_path.substring(0, i)
+
+# Private spool dirs for this daemon. Idempotent.
+pub fn broker_prepare_dirs(cfg: DaemonConfig) -> bool:
+    mkdir_p(cfg.request_dir) and mkdir_p(cfg.response_dir) and mkdir_p("{config_dir(cfg)}/sessions")
+
+# Exclusive owner creation: exactly one caller gets acquired == true.
+pub fn broker_owner_claim(cfg: DaemonConfig) -> DaemonLockReceiptV1:
+    mkdir_p(config_dir(cfg))
+    try_acquire_daemon_lock_owned(cfg.lock_path)
+
+pub fn broker_owner_release(receipt: DaemonLockReceiptV1) -> bool:
+    release_daemon_lock_owned(receipt)
+
+fn is_mutation(op: text) -> bool:
+    op == "resume" or op == "step" or op == "close"
+
+# One call, one request id. A lost ack on a mutation is OutcomeUnknown under the SAME
+# id; the client never mints a replacement id (a retry is the caller re-sending `req`).
+pub fn broker_call(cfg: DaemonConfig, req: BrokerRequestV1, timeout_ms: i64) -> BrokerReplyV1:
+    broker_prepare_dirs(cfg)
+    val resp = daemon_submit_and_wait(request_encode(req), cfg, timeout_ms)
+    if resp.request_id == "" and resp.status == -1:
+        if is_mutation(req.op):
+            return reply_from_spool_timeout(req)
+        return broker_reply_v1(req.request_id, BrokerStatusV1.Error, "no reply within deadline", None, 0, 0, "")
+    match reply_decode(resp):
+        case Ok(r): r
+        case Err(e): broker_reply_v1(req.request_id, BrokerStatusV1.Error, "bad reply: {e}", None, 0, 0, "")
+
+pub fn broker_read_incarnation(cfg: DaemonConfig) -> i64:
+    val p = "{config_dir(cfg)}/incarnation"
+    if not file_exists(p):
+        return 0
+    read_file_text(p).trim().to_i64() ?? 0
+
+pub fn broker_outstanding_sessions(cfg: DaemonConfig) -> i64:
+    var n: i64 = 0
+    for name in dir_list_or_empty("{config_dir(cfg)}/sessions"):
+        if name.ends_with(".sdn"):
+            n = n + 1
+    n
+
+fn ping_request(daemon: text, id: text) -> BrokerRequestV1:
+    broker_request_v1(id, "ping", daemon, "", 0, "", 0, 0, 0,
+        debug_wire_v1(id, "", "control", "debug", "ping", "text", ""))
+
+# Ping ids are "<prefix>-<i>"; the prefix must be unique per caller.
+pub fn broker_owner_health_with(cfg: DaemonConfig, daemon: text, pings: i64, id_prefix: text) -> OwnerHealthV1:
+    if not is_daemon_running(cfg.lock_path):
+        return OwnerHealthV1.Absent
+    var failed: i64 = 0
+    var i: i64 = 0
+    while i < pings:
+        val reply = broker_call(cfg, ping_request(daemon, "{id_prefix}-{i}"), cfg.poll_interval_ms)
+        var ok = false
+        match reply.status:
+            case BrokerStatusV1.Ok: ok = true
+            case _: ok = false
+        if ok:
+            return OwnerHealthV1.Live(broker_read_incarnation(cfg))
+        failed = failed + 1
+        i = i + 1
+    OwnerHealthV1.Unresponsive(failed, broker_read_incarnation(cfg), broker_outstanding_sessions(cfg))
+
+# Never calls daemon_ensure_responsive and never kills a pid.
+pub fn broker_owner_health(cfg: DaemonConfig, daemon: text, pings: i64) -> OwnerHealthV1:
+    broker_owner_health_with(cfg, daemon, pings, "ping-{getpid()}-{time_now_unix_micros()}")
+
+# Only a proven-absent owner may be replaced automatically. A failed ping, even N of
+# them, with a live lock holder never authorizes replacement (design section 6).
+pub fn broker_may_replace_owner(h: OwnerHealthV1) -> bool:
+    match h:
+        case OwnerHealthV1.Absent: true
+        case _: false

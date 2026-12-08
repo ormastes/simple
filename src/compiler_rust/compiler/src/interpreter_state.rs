@@ -878,6 +878,13 @@ thread_local! {
     pub(crate) static MACRO_DEFINITION_ORDER: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// Block-scoped enums (for enums defined inside closures like `it` blocks)
     pub(crate) static BLOCK_SCOPED_ENUMS: RefCell<HashMap<String, Arc<EnumDef>>> = RefCell::new(HashMap::new());
+    /// Nesting depth of local function/block/match-arm scopes for enum scoping.
+    static BLOCK_ENUM_SCOPE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Cached length of `BLOCK_ENUM_UNDO` so blocks that declare no enum pay one Cell read.
+    static BLOCK_ENUM_UNDO_LEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Undo log of block-local enum registrations (`BLOCK_SCOPED_ENUMS` / `GLOBAL_ENUMS`).
+    static BLOCK_ENUM_UNDO: RefCell<Vec<(usize, EnumScopeTable, String, Option<Arc<EnumDef>>)>> =
+        const { RefCell::new(Vec::new()) };
     /// Bitfield definitions visible to the interpreter.
     pub(crate) static BITFIELDS: RefCell<HashMap<String, Arc<BitfieldDef>>> = RefCell::new(HashMap::new());
     /// Newtype definitions visible to the interpreter.
@@ -1524,6 +1531,9 @@ pub fn clear_interpreter_state() {
 
     // Clear block-scoped enums
     BLOCK_SCOPED_ENUMS.with(|cell| cell.borrow_mut().clear());
+    BLOCK_ENUM_SCOPE_DEPTH.with(|cell| cell.set(0));
+    BLOCK_ENUM_UNDO_LEN.with(|cell| cell.set(0));
+    BLOCK_ENUM_UNDO.with(|cell| cell.borrow_mut().clear());
 
     // Clear global enum definitions
     GLOBAL_ENUMS.with(|cell| cell.borrow_mut().clear());
@@ -1852,6 +1862,112 @@ macro_rules! interpreter_thread_state {
             }
         }
     };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EnumScopeTable {
+    Scoped,
+    Global,
+}
+
+/// True when executing inside a function, block, match arm, or closure scope
+/// (rather than module top-level evaluation).
+pub(crate) fn in_local_block_scope() -> bool {
+    BLOCK_ENUM_SCOPE_DEPTH.with(|cell| cell.get() > 0)
+}
+
+/// RAII scope guard that restores `BLOCK_SCOPED_ENUMS` (and block-local entries
+/// in `GLOBAL_ENUMS`) on every exit, including early returns and errors.
+pub(crate) struct BlockEnumScopeGuard {
+    previous_depth: usize,
+}
+
+impl Drop for BlockEnumScopeGuard {
+    fn drop(&mut self) {
+        let previous_depth = self.previous_depth;
+        BLOCK_ENUM_SCOPE_DEPTH.with(|cell| cell.set(previous_depth));
+        if BLOCK_ENUM_UNDO_LEN.with(|cell| cell.get()) == 0 {
+            return;
+        }
+        BLOCK_ENUM_UNDO.with(|cell| {
+            let mut undo = cell.borrow_mut();
+            while let Some(&(depth, _, _, _)) = undo.last() {
+                if depth <= previous_depth {
+                    break;
+                }
+                let (_, table, name, prior) = undo.pop().expect("checked last");
+                match table {
+                    EnumScopeTable::Scoped => BLOCK_SCOPED_ENUMS.with(|map| {
+                        let mut map = map.borrow_mut();
+                        match prior {
+                            Some(def) => {
+                                map.insert(name, def);
+                            }
+                            None => {
+                                map.remove(&name);
+                            }
+                        }
+                    }),
+                    EnumScopeTable::Global => GLOBAL_ENUMS.with(|map| {
+                        let mut map = map.borrow_mut();
+                        match prior {
+                            Some(def) => {
+                                map.insert(name, def);
+                            }
+                            None => {
+                                map.remove(&name);
+                            }
+                        }
+                    }),
+                }
+            }
+            BLOCK_ENUM_UNDO_LEN.with(|len_cell| len_cell.set(undo.len()));
+        });
+    }
+}
+
+pub(crate) fn enter_block_enum_scope() -> BlockEnumScopeGuard {
+    let previous_depth = BLOCK_ENUM_SCOPE_DEPTH.with(|cell| {
+        let prev = cell.get();
+        cell.set(prev + 1);
+        prev
+    });
+    BlockEnumScopeGuard { previous_depth }
+}
+
+fn record_block_enum_undo(depth: usize, table: EnumScopeTable, name: String, prior: Option<Arc<EnumDef>>) {
+    BLOCK_ENUM_UNDO.with(|cell| {
+        let mut undo = cell.borrow_mut();
+        let already_recorded = undo
+            .iter()
+            .rev()
+            .take_while(|(d, _, _, _)| *d == depth)
+            .any(|(_, t, n, _)| *t == table && *n == name);
+        if !already_recorded {
+            undo.push((depth, table, name, prior));
+            BLOCK_ENUM_UNDO_LEN.with(|len_cell| len_cell.set(undo.len()));
+        }
+    });
+}
+
+/// Insert an enum into `BLOCK_SCOPED_ENUMS` and record an undo entry if inside a
+/// local block/function/match-arm scope.
+pub(crate) fn insert_block_scoped_enum(name: String, def: Arc<EnumDef>) {
+    let prior = BLOCK_SCOPED_ENUMS.with(|cell| cell.borrow_mut().insert(name.clone(), def));
+    let depth = BLOCK_ENUM_SCOPE_DEPTH.with(|cell| cell.get());
+    if depth > 0 {
+        record_block_enum_undo(depth, EnumScopeTable::Scoped, name, prior);
+    }
+}
+
+/// Insert an enum into `GLOBAL_ENUMS` and record an undo entry if inside a
+/// local block/function/match-arm scope.
+pub(crate) fn insert_block_global_enum(name: String, def: Arc<EnumDef>) {
+    let prior = GLOBAL_ENUMS.with(|cell| cell.borrow_mut().insert(name.clone(), def));
+    let depth = BLOCK_ENUM_SCOPE_DEPTH.with(|cell| cell.get());
+    if depth > 0 {
+        record_block_enum_undo(depth, EnumScopeTable::Global, name, prior);
+    }
 }
 
 interpreter_thread_state! {

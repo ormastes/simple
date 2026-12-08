@@ -12,7 +12,8 @@ use app.bootstrap_builder.worker.builder_worker_verify_inputs_v1
 use std.common.build_manager.contracts.{BuildTaskV1, BuildHostV1, BuildResultV1, builder_task_identity_v1}
 use std.common.contracts.distributed_control_codec_v2.{distributed_encode_operation_v2,
     distributed_grant_digest_v2}
-use std.common.crypto.sha256.sha256_text
+use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
 use std.common.crypto.ed25519.{pure_ed25519_keypair_from_seed, pure_ed25519_sign}
 
 struct RemoteCompletionBundleV1:
@@ -98,4 +99,37 @@ fn remote_host_start_v1(task: BuildTaskV1, host: BuildHostV1, source_root: text,
     if attempt.error != "": return Err(attempt.error)
     Ok(RemoteHostExecutionV1(task, policy, attempt, request_digest, grant_digest, false, false))
 
-export RemoteCompletionBundleV1, RemoteHostExecutionV1, remote_host_start_v1
+pub struct RemoteUnitObjectResultV1:
+    bundle: RemoteCompletionBundleV1
+    object_digest: text
+    object_bytes: [u8]
+    object_path: text
+
+pub fn remote_host_verify_collected_object_v1(
+    bundle: RemoteCompletionBundleV1,
+    object_bytes: [u8],
+    expected_object_digest: text,
+    object_path: text
+) -> Result<RemoteUnitObjectResultV1, text>:
+    if bundle.result.status != "OK" or bundle.result.exit_code != 0:
+        return Err("REMOTE_UNIT_EXECUTION_FAILED")
+    if not bundle.completion.tree_reaped:
+        return Err("REMOTE_TREE_NOT_REAPED")
+    if object_bytes.len() < 4:
+        return Err("REMOTE_OBJECT_EMPTY")
+    if not sha256_lower_hex_valid(expected_object_digest):
+        return Err("REMOTE_OBJECT_DIGEST_MISMATCH")
+    if bundle.completion.output_inventory_digest != expected_object_digest:
+        return Err("REMOTE_OBJECT_DIGEST_MISMATCH")
+    val obs_digest = sha256_u8_hex(object_bytes)
+    if obs_digest != expected_object_digest:
+        return Err("REMOTE_OBJECT_DIGEST_MISMATCH")
+    Ok(RemoteUnitObjectResultV1(
+        bundle: bundle,
+        object_digest: obs_digest,
+        object_bytes: object_bytes,
+        object_path: object_path
+    ))
+
+export RemoteCompletionBundleV1, RemoteHostExecutionV1, RemoteUnitObjectResultV1
+export remote_host_start_v1, remote_host_verify_collected_object_v1

@@ -80,3 +80,34 @@ pub fn build_runner_live_host_slots_v1(state: TaskRunnerV1, host_id: text,
     val cg_spare = if cap.cgroup_readable and cap.cgroup_headroom_kib >= 0: cap.cgroup_headroom_kib else: -1
     build_runner_dynamic_host_slots_v1(configured, active, cap.cpus, cap.cpu_quota,
         idle, cap.mem_available_kib, cg_spare, reserve_kib, eff_worker_kib, host_max)
+
+# Offload slot admission for BuildRunner unit offload dispatch (`unit_offload_cas_v1`).
+# Uses live host capacity probing for `"local"` transport (`1200 MiB` pure-unit estimate
+# vs `3300 MiB` fallback estimate) and returns `configured_slots` for enrolled remote hosts.
+# reason: slot budget gate accepts integer slot cap and worker MiB estimate
+@allow(primitive_api)
+pub fn build_runner_offload_slot_budget_v1(configured_slots: i64, worker_est_mib: i64,
+        transport: text = "local") -> i64:
+    if configured_slots <= 0:
+        return 0
+    if transport != "local":
+        return configured_slots
+    host_limits_cache_reset_v1()
+    val cap = host_capacity_probe_v1()
+    val max_jobs_cfg = host_limit_i64("max_build_jobs", 0)
+    val host_max = if max_jobs_cfg > 0: max_jobs_cfg else: host_limit_i64("max_threads", 0)
+    val default_reserve = if cap.mem_total_kib > 0:
+        val quarter = cap.mem_total_kib / 4
+        if quarter < 25165824: quarter else: 25165824
+    else:
+        8388608
+    val reserve_kib = host_limit_mem_reserve_free_kib(default_reserve)
+    val eff_worker_mib = if worker_est_mib > 0: worker_est_mib else: 1200
+    val eff_worker_kib = eff_worker_mib * 1024
+    val idle = host_capacity_idle_cpu_v1(cap, 0)
+    val cg_spare = if cap.cgroup_readable and cap.cgroup_headroom_kib >= 0: cap.cgroup_headroom_kib else: -1
+    build_runner_dynamic_host_slots_v1(configured_slots, 0, cap.cpus, cap.cpu_quota,
+        idle, cap.mem_available_kib, cg_spare, reserve_kib, eff_worker_kib, host_max)
+
+export build_runner_dynamic_host_slots_v1, build_runner_live_host_slots_v1
+export build_runner_offload_slot_budget_v1

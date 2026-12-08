@@ -1,0 +1,198 @@
+"""
+## Purpose and audience
+Calc and Slides save-as must never lose content silently. Each export format
+declares the model features it can represent; `calc_save_as` and
+`slides_save_as` compute the features the workbook or deck uses that the
+target cannot carry and refuse the save with the shared typed
+`WriterSaveError.LossySave(dropped)` unless the caller passes
+`allow_lossy: true`, in which case the file is written (atomically) and the
+same dropped list is returned as the warning. Audience: office app and macro
+authors exporting spreadsheets and decks, and reviewers of the
+universal-platform plan WP-15 "format round-trip; never silently lossy".
+## Operator workflow
+bin/simple run test/01_unit/app/office/calc_slides_lossy_save_spec.spl
+## Compatibility and limitations
+Calc formats: swbk (native: every sheet + formula text), xlsx/ods/fods (the
+active sheet with formulas), csv (display values of the active sheet).
+No Calc exporter writes cell styles or hidden rows. Slides formats: deck
+(native text) and pptx. pdf/odp have no exporter and are UnsupportedFormat.
+## Verification guidance and troubleshooting
+A refused save writes no file; compare the dropped list against
+`calc_format_features` / `slides_format_features` in
+src/app/office/office_api.spl.
+"""
+# doc-path: doc/03_plan/app/universal_platform/simple_universal_software_infrastructure_plan_2026-12-08.md
+# @manual_section: calc-slides-lossy-save
+
+use std.spec
+use std.io_runtime.{env_get, mkdir_p, file_exists, file_delete, read_file}
+use app.office.sheets.spreadsheet.{Sheet, Workbook}
+use app.office.sheets.cell.{CellValue, cell_display_text}
+use app.office.sheets.workbook_codec.{workbook_load}
+use app.office.file_formats.{recalculate_formula_cells}
+use app.office.slides.slide.{Slide, SlideElement, SlideElementKind}
+use app.office.slides.deck_format.{parse_deck}
+use app.office.office_api.{WriterSaveError, calc_save_as, calc_native_format, slides_save_as, slides_native_format}
+
+fn _scratch(name: text) -> text:
+    val t = env_get("TEMP")
+    val base = if t != "": t else: "/tmp"
+    val dir = "{base}/simple_wp15_lossy_save"
+    mkdir_p(dir)
+    val path = "{dir}/{name}"
+    if file_exists(path):
+        file_delete(path)
+    path
+
+fn _joined(items: [text]) -> text:
+    var out = ""
+    for s in items:
+        out = if out == "": s else: "{out},{s}"
+    out
+
+fn _outcome(r: Result<[text], WriterSaveError>) -> text:
+    """`ok:<dropped>` or `lossy:<dropped>` / `unsupported:<fmt>` / `write_failed`."""
+    match r:
+        Ok(dropped): return "ok:{_joined(dropped)}"
+        Err(e):
+            match e:
+                WriterSaveError.LossySave(dropped): return "lossy:{_joined(dropped)}"
+                WriterSaveError.UnsupportedFormat(format): return "unsupported:{format}"
+                WriterSaveError.WriteFailed(path): return "write_failed"
+
+fn _values_sheet(name: text) -> Sheet:
+    var s = Sheet.new(name)
+    s.set_value("A1", "21")
+    s.set_value("B1", "apples")
+    s
+
+fn _formula_workbook() -> Workbook:
+    """Two sheets, each holding a formula over a typed value."""
+    var first = Sheet.new("Data")
+    first.set_value("A1", "21")
+    first.set_value("A2", "=A1*2")
+    var second = Sheet.new("Totals")
+    second.set_value("A1", "5")
+    second.set_value("B1", "=A1+1")
+    Workbook(title: "book", sheets: [recalculate_formula_cells(first), recalculate_formula_cells(second)], active_sheet: 0)
+
+fn _cell_payload(sheet: Sheet, ref_str: text) -> text:
+    val cell = sheet.get_cell(ref_str)
+    match cell.value:
+        CellValue.FormulaVal(expr, cached_display): return "f({expr})={cell_display_text(cell)}"
+        _: return cell_display_text(cell)
+
+fn _workbook_payload(wb: Workbook) -> text:
+    """Sheet names and every used cell's formula text and value."""
+    var parts: [text] = []
+    for sheet in wb.sheets:
+        parts.push("{sheet.name}[A1={_cell_payload(sheet, "A1")};A2={_cell_payload(sheet, "A2")};B1={_cell_payload(sheet, "B1")}]")
+    _joined(parts)
+
+fn _deck_payload(deck: [Slide]) -> text:
+    var parts: [text] = []
+    for s in deck:
+        var texts: [text] = []
+        for el in s.elements:
+            match el.kind:
+                SlideElementKind.TextBox(content): texts.push("{el.id}:{content}")
+                SlideElementKind.TableEl(rows): texts.push("{el.id}:table({rows})")
+                _: texts.push("{el.id}:other")
+        parts.push("{_joined(texts)}|notes={s.notes}|transition={s.transition}")
+    parts.join(";")
+
+val _DECK_TEXT = "Plan\nShip the release\n| a | b |\n|---|---|\n| 1 | 2 |\n@notes: speak slowly\n@transition: fade"
+
+describe "Calc save-as: lossy exports are refused or reported, never silent":
+
+    it "refuses a multi-sheet formula workbook to CSV naming the dropped features and writes no file":
+        # @req REQ-WP15-001
+        step("Export a two-sheet workbook with formulas to CSV without opting in")
+        val path = _scratch("book.csv")
+        val outcome = _outcome(calc_save_as(_formula_workbook(), path, "csv", false))
+        # @capture(text): outcome string naming every dropped feature
+        step("Verify the save was refused naming multiple sheets and formulas")
+        expect(outcome).to_equal("lossy:multiple_sheets,formulas")
+        step("Verify no file was written")
+        expect(file_exists(path)).to_equal(false)
+
+    it "writes the lossy CSV when allow_lossy is set and returns the same dropped list":
+        # @req REQ-WP15-002
+        step("Export the same workbook to CSV with allow_lossy")
+        val path = _scratch("book_lossy.csv")
+        val outcome = _outcome(calc_save_as(_formula_workbook(), path, "csv", true))
+        # @capture(text): warning list returned with the written file
+        step("Verify the save succeeded and reported multiple sheets and formulas")
+        expect(outcome).to_equal("ok:multiple_sheets,formulas")
+        step("Verify the file holds the active sheet's computed values")
+        expect(read_file(path)).to_equal("21\n42")
+
+    it "saves a single-sheet values-only workbook to CSV without any warning":
+        # @req REQ-WP15-003
+        step("Export a one-sheet workbook of plain values to CSV")
+        val path = _scratch("values.csv")
+        val wb = Workbook(title: "vals", sheets: [_values_sheet("Only")], active_sheet: 0)
+        val outcome = _outcome(calc_save_as(wb, path, "csv", false))
+        # @capture(text): outcome string for the lossless export
+        step("Verify the save succeeded with an empty dropped list")
+        expect(outcome).to_equal("ok:")
+        expect(read_file(path)).to_equal("21,apples")
+
+    it "refuses a single-sheet XLSX of a multi-sheet workbook and rejects PDF as unsupported":
+        # @req REQ-WP15-004
+        step("Export the two-sheet workbook to XLSX, then to PDF")
+        val xlsx = _scratch("book.xlsx")
+        val xlsx_outcome = _outcome(calc_save_as(_formula_workbook(), xlsx, "xlsx", false))
+        val pdf_outcome = _outcome(calc_save_as(_formula_workbook(), _scratch("book.pdf"), "pdf", true))
+        # @capture(text): outcomes for the XLSX and PDF exports
+        step("Verify XLSX reports only the extra sheets and PDF has no exporter")
+        expect(xlsx_outcome).to_equal("lossy:multiple_sheets")
+        expect(file_exists(xlsx)).to_equal(false)
+        expect(pdf_outcome).to_equal("unsupported:pdf")
+
+    it "keeps every sheet and formula through a native round trip":
+        # @req REQ-WP15-005
+        step("Save the two-sheet formula workbook in the native format")
+        val path = _scratch("book.swbk")
+        val original = _formula_workbook()
+        val outcome = _outcome(calc_save_as(original, path, calc_native_format(), false))
+        expect(outcome).to_equal("ok:")
+        step("Reload the file and compare sheet names, formula text and values")
+        var back_payload = "load-failed"
+        match workbook_load(read_file(path)):
+            Ok(back): back_payload = _workbook_payload(back)
+            Err(e): back_payload = "load-failed:{e}"
+        # @capture(text): sheet/formula payload of the reloaded workbook
+        expect(back_payload).to_equal(_workbook_payload(original))
+        expect(back_payload).to_contain("Totals[A1=5;A2=;B1=f(")
+
+describe "Slides save-as: lossy exports are refused or reported, never silent":
+
+    it "refuses a PPTX of a deck with a shape and a background and writes no file":
+        # @req REQ-WP15-006
+        step("Build a slide with a background colour and a shape element")
+        var deck = parse_deck(_DECK_TEXT)
+        var s = deck[0]
+        var els = s.elements
+        els.push(SlideElement(id: "shape1", kind: SlideElementKind.ShapeEl(shape_type: "rect", fill_color: "#ff0000"), x: 10, y: 10, width: 50, height: 50))
+        deck[0] = Slide(id: s.id, layout: s.layout, elements: els, notes: s.notes, background: "#112233", transition: s.transition)
+        step("Export it to PPTX without opting in")
+        val path = _scratch("deck.pptx")
+        val outcome = _outcome(slides_save_as(deck, path, "pptx", false))
+        # @capture(text): outcome string naming every dropped slide feature
+        step("Verify the save was refused naming shape and background, and no file exists")
+        expect(outcome).to_equal("lossy:shape,background")
+        expect(file_exists(path)).to_equal(false)
+
+    it "keeps notes, transition and table through a native deck round trip":
+        # @req REQ-WP15-007
+        step("Save a deck with speaker notes, a fade transition and a table natively")
+        val deck = parse_deck(_DECK_TEXT)
+        val path = _scratch("deck.sdeck")
+        val outcome = _outcome(slides_save_as(deck, path, slides_native_format(), false))
+        expect(outcome).to_equal("ok:")
+        step("Reload the file and compare slide content, notes and transition")
+        val back = _deck_payload(parse_deck(read_file(path)))
+        # @capture(text): content payload of the reloaded deck
+        expect(back).to_equal(_deck_payload(deck))
+        expect(back).to_contain("notes=speak slowly|transition=fade")

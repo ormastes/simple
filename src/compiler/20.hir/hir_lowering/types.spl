@@ -760,6 +760,12 @@ class HirLowering:
     reexport_root_memo_promoted_item_len_v1: i64 = -1
     imported_const_inferred_ids: [i64] = []
     imported_const_inferred_types: [HirType] = []
+    # Explicit `use mod.{name}` / `use mod.name` items that resolved `mod`
+    # but were declared/re-exported nowhere on it (bug=undeclared_imported_symbols_census).
+    # Scalar parallel arrays (BOOT-20 safe) reset on module boundary.
+    undeclared_import_owner: text = ""
+    undeclared_import_locals: [text] = []
+    undeclared_import_origins: [text] = []
 
 struct HirDeclaredPatternEnumSlots:
     # Declaration-only metadata: no field symbols/default expressions.
@@ -1600,6 +1606,34 @@ impl HirLowering:
         after `errors_before` diagnostics; see `lower_named_instance_kind`."""
         self.lower_named_kind(name, hir_args, span)
 
+    me record_undeclared_import(local_name: text, origin: text):
+        if self.undeclared_import_owner != self.module_filename:
+            self.undeclared_import_owner = self.module_filename
+            self.undeclared_import_locals = []
+            self.undeclared_import_origins = []
+        var i = 0
+        while i < self.undeclared_import_locals.len():
+            if self.undeclared_import_locals[i] == local_name:
+                self.undeclared_import_origins[i] = origin
+                return
+            i = i + 1
+        self.undeclared_import_locals = self.undeclared_import_locals.push(local_name)
+        self.undeclared_import_origins = self.undeclared_import_origins.push(origin)
+
+    fn lookup_undeclared_import(local_name: text) -> text:
+        if self.undeclared_import_owner != self.module_filename:
+            return ""
+        var i = 0
+        while i < self.undeclared_import_locals.len():
+            if self.undeclared_import_locals[i] == local_name:
+                return self.undeclared_import_origins[i]
+            i = i + 1
+        ""
+
+    me warn_undeclared_import_fallback(name: text, undecl_origin: text, span: Span):
+        if undecl_origin != "":
+            self.warning("[W-HIR-UNDECL-IMPORT-002] type `{name}` uses undeclared import `{undecl_origin}`", span)
+
     me lower_resolved_named_kind(symbol_id: SymbolId, hir_args: [HirType], span: Span) -> HirTypeKind:
         """Named type whose base resolved to `symbol_id`.
 
@@ -1819,7 +1853,11 @@ impl HirLowering:
                 if symbol_id.is_valid():
                     if custom_primitive_is_name(name):
                         custom_primitive_bind_symbol(name, symbol_id.id)
-                    self.lower_resolved_named_kind(symbol_id, hir_args, span)
+                    return self.lower_resolved_named_kind(symbol_id, hir_args, span)
+                val undecl_import_origin = self.lookup_undeclared_import(name)
+                if undecl_import_origin != "" and (hir_type_env_get("SIMPLE_STRICT_IMPORTS") ?? "") == "1":
+                    self.error("[E-HIR-UNDECL-IMPORT-002] undeclared imported type `{name}` (imported from `{undecl_import_origin}`)", span)
+                    return HirTypeKind.Error
                 # `nil` (p2_28, unresolved_type_declared_nowhere_family
                 # 2026-08-01): the canonical no-value annotation the frontend
                 # advertises (parser keyword TOK_KW_NIL -> TYPE_NIL,
@@ -1845,7 +1883,7 @@ impl HirLowering:
                 # one tagged SplValue word, constant 3). Zero arguments:
                 # `nil<T>` is not a generic; an argument list is an author
                 # error, reported rather than ignored.
-                elif name == "nil":
+                if name == "nil":
                     if hir_args.len() != 0:
                         self.error("nil type takes no type arguments", span)
                         HirTypeKind.Error
@@ -1876,6 +1914,7 @@ impl HirLowering:
                 # type-parameter spellings that reach here when the generic
                 # binder did not register them; the seed erases them to ANY.
                 elif name.len() == 1 and _seed_parity_is_ascii_upper(name):
+                    self.warn_undeclared_import_fallback(name, undecl_import_origin, span)
                     HirTypeKind.Any
                 # Bare `tuple` -> the empty tuple type. Seed: registers
                 # `HirType::Tuple(vec![])` (type_resolver.rs:178). Element types
@@ -1883,6 +1922,7 @@ impl HirLowering:
                 # none -- so an empty element list is the faithful mapping, not
                 # a widening to Any.
                 elif name == "tuple":
+                    self.warn_undeclared_import_fallback(name, undecl_import_origin, span)
                     HirTypeKind.Tuple([])
                 # Bare container names left over from annotations that dropped
                 # their generic arguments. Seed maps `Map`/`HashMap` WITH two
@@ -1891,11 +1931,13 @@ impl HirLowering:
                 # 2-arg form reuses the same HirTypeKind.Dict the existing
                 # `Dict` arm above builds.
                 elif name == "Map" or name == "HashMap":
+                    self.warn_undeclared_import_fallback(name, undecl_import_origin, span)
                     if hir_args.len() == 2:
                         HirTypeKind.Dict(hir_args[0], hir_args[1])
                     else:
                         HirTypeKind.Any
                 elif name == "dict" or name == "set":
+                    self.warn_undeclared_import_fallback(name, undecl_import_origin, span)
                     HirTypeKind.Any
                 # CAPITALIZED-DIALECT ALIAS (2026-08-01) -- Class B of the bug
                 # doc, and the one family here that is NOT seed parity.
@@ -1958,10 +2000,13 @@ impl HirLowering:
                 # pre-existing defect filed in the bug doc). An arm for either
                 # would be dead code that only added shadowing risk.
                 elif name == "Int":
+                    self.warn_undeclared_import_fallback(name, undecl_import_origin, span)
                     HirTypeKind.Int(64, true)
                 elif name == "Bool":
+                    self.warn_undeclared_import_fallback(name, undecl_import_origin, span)
                     HirTypeKind.Bool
                 elif name == "Char":
+                    self.warn_undeclared_import_fallback(name, undecl_import_origin, span)
                     HirTypeKind.Char
                 else:
                     if name == "Any" or (name == "Option" and hir_args.len() == 0):
@@ -1989,7 +2034,10 @@ impl HirLowering:
                                         gate_decl_first = self.module_surfaces.surfaces[gate_i].module_name
                                 gate_i = gate_i + 1
                             eprint("[strict-gate] name={name} lowering={self.module_filename} surfaces={self.module_surfaces.surfaces.len()} decl_count={gate_decl_count} decl_first={gate_decl_first}")
-                        self.error("unresolved type: {name}", span)
+                        if undecl_import_origin != "":
+                            self.error("unresolved type: {name} (undeclared import from `{undecl_import_origin}`)", span)
+                        else:
+                            self.error("unresolved type: {name}", span)
                     HirTypeKind.Error
 
     me lower_type_list(types: [Type]) -> [HirType]:

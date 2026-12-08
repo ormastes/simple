@@ -314,6 +314,13 @@ Traps:
 - `rt_transient_heap_promote` adopts heap objects in place, so heap-profile
   stacks under `hc_dec_*` are the promoted projection, not leaked scratch.
 - The phase sampler prints KiB, not MiB.
+- Anything allocated while a scope is PAUSED and a session is live is
+  session-owned and lives until session end: promote carriers built after a
+  pause pin every page the scope frees. Free them after the promote
+  (`rt_enum_box_free` frees an enum box, never its payload, and is allowed for
+  session-owned boxes; `rt_enum_release_fresh` refuses that case). Example:
+  `module_surface_root_carrier_free` in
+  `src/compiler/20.hir/hir_lowering/module_surface_registry.spl`.
 
 Still open: symbol-table replicas (about 6 MiB per module) and
 `struct_prescan` (+2.8 GiB). Record:

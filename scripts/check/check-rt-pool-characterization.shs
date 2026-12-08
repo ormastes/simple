@@ -10,14 +10,61 @@ repo_root=$(cd "$(dirname "$0")/../.." && pwd)
 . "$repo_root/scripts/lib/host.shs"
 san=none
 out=""
+selftest=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --sanitize) san=$2; shift 2 ;;
         --out) out=$2; shift 2 ;;
-        *) echo "usage: $0 [--sanitize none|tsan|asan] [--out DIR]" >&2; exit 2 ;;
+        --selftest) selftest=1; shift ;;
+        *) echo "usage: $0 [--sanitize none|tsan|asan] [--out DIR] [--selftest]" >&2; exit 2 ;;
     esac
 done
-CC=${CC:-clang}
+if [ "$selftest" -eq 1 ]; then
+    st=$(mktemp -d) || { echo "ERROR — nothing was checked (mktemp failed)"; exit 2; }
+    trap 'rm -rf "$st"' EXIT HUP INT TERM
+    cat >"$st/pass_cc" <<'EOF'
+#!/bin/sh
+prev=""; out=""
+for a in "$@"; do
+    if [ "$prev" = "-o" ]; then out="$a"; fi
+    prev="$a"
+done
+[ -n "$out" ] && printf '#!/bin/sh\necho "PASS: 12 checks, 0 failures"\n' >"$out" && chmod +x "$out"
+EOF
+    cat >"$st/zero_cc" <<'EOF'
+#!/bin/sh
+prev=""; out=""
+for a in "$@"; do
+    if [ "$prev" = "-o" ]; then out="$a"; fi
+    prev="$a"
+done
+[ -n "$out" ] && printf '#!/bin/sh\necho "PASS: 0 checks, 0 failures"\n' >"$out" && chmod +x "$out"
+EOF
+    cat >"$st/silent_cc" <<'EOF'
+#!/bin/sh
+prev=""; out=""
+for a in "$@"; do
+    if [ "$prev" = "-o" ]; then out="$a"; fi
+    prev="$a"
+done
+[ -n "$out" ] && printf '#!/bin/sh\nexit 0\n' >"$out" && chmod +x "$out"
+EOF
+    chmod +x "$st/pass_cc" "$st/zero_cc" "$st/silent_cc"
+    st_out=$(CC="$st/pass_cc" sh "$0" --out "$st/o1" 2>&1); rc=$?
+    [ "$rc" -eq 0 ] && printf '%s\n' "$st_out" | grep -q '^PASS —' || { echo "FAIL — selftest pass_cc failed (rc=$rc): $st_out"; exit 1; }
+    st_out=$(CC="$st/zero_cc" sh "$0" --out "$st/o2" 2>&1); rc=$?
+    [ "$rc" -eq 1 ] && printf '%s\n' "$st_out" | grep -q '^FAIL —' || { echo "FAIL — selftest zero_cc expected rc=1 FAIL, got rc=$rc: $st_out"; exit 1; }
+    st_out=$(CC="$st/silent_cc" sh "$0" --out "$st/o3" 2>&1); rc=$?
+    [ "$rc" -eq 1 ] && printf '%s\n' "$st_out" | grep -q '^FAIL —' || { echo "FAIL — selftest silent_cc expected rc=1 FAIL, got rc=$rc: $st_out"; exit 1; }
+    st_out=$(CC="$st/missing_cc" sh "$0" --out "$st/o4" 2>&1); rc=$?
+    [ "$rc" -eq 2 ] && printf '%s\n' "$st_out" | grep -q '^ERROR —' || { echo "FAIL — selftest missing_cc expected rc=2 ERROR, got rc=$rc: $st_out"; exit 1; }
+    echo "PASS — check-rt-pool-characterization selftest verified (4 fixtures)"
+    exit 0
+fi
+if [ -z "${CC:-}" ]; then
+    CC=$(command -v clang || command -v cc || true)
+fi
+command -v "$CC" >/dev/null 2>&1 || { echo "ERROR — nothing was checked (C compiler '$CC' not found)"; exit 2; }
 [ -n "$out" ] || out=$(mktemp -d)
 mkdir -p "$out"
 rt="$repo_root/src/runtime"
@@ -52,9 +99,15 @@ for lane in A B; do
         echo "lane $lane: BUILD FAILED"; failed="$failed $lane"; continue
     fi
     ran=$((ran + 1))
-    "$bin" $arg
+    "$bin" $arg >"$out/lane_${lane}.log" 2>&1
     rc=$?
-    if [ "$rc" -ne 0 ]; then echo "lane $lane: FAIL rc=$rc"; failed="$failed $lane"; else echo "lane $lane: PASS"; fi
+    cat "$out/lane_${lane}.log"
+    if [ "$rc" -ne 0 ] || ! grep -Eq 'PASS: [1-9][0-9]* checks, 0 failures' "$out/lane_${lane}.log"; then
+        echo "lane $lane: FAIL rc=$rc"
+        failed="$failed $lane"
+    else
+        echo "lane $lane: PASS"
+    fi
 done
 if [ "$ran" -eq 0 ]; then echo "ERROR — nothing was checked"; exit 2; fi
 if [ -n "$failed" ]; then echo "FAIL — lanes failed:$failed (sanitize=$san)"; exit 1; fi

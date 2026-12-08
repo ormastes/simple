@@ -202,3 +202,18 @@ gave `Results: 13 total, 13 passed, 0 failed`.
 - Re-verified on ARM64 Linux (`thor`, HEAD `4892c7549c3`, seed `f900ca27a8 --mode=interpreter`):
   - `test/01_unit/app/test_runner_new/daemon_backlog_bypass_spec.spl` -> `13 total, 13 passed, 0 failed`.
 - `src/app/test_daemon/light_daemon.spl` bounded worker pool (fix 1) and high-queue-depth empty-read sub-question remain `open`.
+
+## Update 2026-12-08 (ARM64 Linux — bounded worker pool implemented)
+
+- Implemented Fix 1 (bounded concurrent worker pool) in `src/app/test_daemon/light_daemon.spl` and `src/app/test_daemon/light_protocol.spl`:
+  - Added `LIGHT_DAEMON_DEFAULT_WORKERS = 4`, `LIGHT_DAEMON_MAX_WORKERS = 8`, `light_daemon_resolve_worker_limit`, and `light_daemon_collect_claimable`.
+  - Replaced the blocking `process_run_bounded` loop in `light_daemon.spl` with `_launch_request` (non-blocking `process_spawn_session` / `process_spawn_async`) and non-blocking `process_wait(w.pid, 1)` + deadline enforcement (`process_kill_tree`) across active workers.
+  - Preserved `light_atomic_publish` + `if not file_exists(req_path): return` guard against withdrawn/empty reads and preserved `worker_cache` + `daemon_backlog_bypass` (threshold 1).
+- Verified (`--mode=interpreter`, ARM64 Linux):
+  - `test/01_unit/app/test_daemon/light_daemon_worker_pool_spec.spl`: `4 total, 4 passed, 0 failed` (includes live two-worker barrier rendezvous proving simultaneous execution inside `light_daemon.spl`).
+  - `test/01_unit/app/test_daemon/light_daemon_worker_cache_spec.spl`: `4 total, 4 passed, 0 failed`.
+  - `test/01_unit/app/test_runner_new/daemon_backlog_bypass_spec.spl`: `13 total, 13 passed, 0 failed`.
+  - `test/01_unit/app/test_daemon/light_daemon_pinned_bypass_spec.spl`: `3 total, 3 passed, 0 failed`.
+  - `test/01_unit/app/test_daemon/light_request_claim_spec.spl`: `2 total, 2 passed, 0 failed`.
+- Note: `test/05_perf/test_runner/light_daemon_wakeup_no_idle_shell_spec.spl` could not complete its strace check on this container (`strace` not installed, `SIMPLE_BIN` override bypassed nested daemon lane).
+- Status: `fixed` (note: historical pre-bypass 2026-08-21 empty-read snapshot was not re-run; current atomic-publish + withdrawn-file check + worker pool + backlog bypass prevent both serialization and empty-read clobbering).

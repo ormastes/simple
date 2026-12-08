@@ -2459,7 +2459,7 @@ pub(super) fn is_release_index_ty(ty: TypeId) -> bool {
 }
 
 /// Functions that initialise module globals; never release there.
-fn is_module_init_function(name: &str) -> bool {
+pub(super) fn is_module_init_function(name: &str) -> bool {
     name.starts_with("__module_init") || name.starts_with("__dyninit_part_")
 }
 
@@ -4279,8 +4279,16 @@ pub(super) fn collect_local_uses_stmt(stmt: &HirStmt, out: &mut Vec<usize>) {
                 }
             }
         }
-        HirStmt::While { condition, body, .. } => {
+        HirStmt::While {
+            condition,
+            invariants,
+            body,
+            ..
+        } => {
             collect_local_uses_expr(condition, out);
+            for c in invariants {
+                collect_local_uses_expr(&c.condition, out);
+            }
             for s in body {
                 collect_local_uses_stmt(s, out);
             }
@@ -4293,6 +4301,7 @@ pub(super) fn collect_local_uses_stmt(stmt: &HirStmt, out: &mut Vec<usize>) {
         HirStmt::For {
             pattern_local,
             iterable,
+            invariants,
             body,
             ..
         } => {
@@ -4300,6 +4309,9 @@ pub(super) fn collect_local_uses_stmt(stmt: &HirStmt, out: &mut Vec<usize>) {
                 out.push(*idx);
             }
             collect_local_uses_expr(iterable, out);
+            for c in invariants {
+                collect_local_uses_expr(&c.condition, out);
+            }
             for s in body {
                 collect_local_uses_stmt(s, out);
             }
@@ -4465,18 +4477,27 @@ fn stmt_param_escapes(stmt: &HirStmt, p: usize, ex: &EscapeExempt) -> bool {
                     .as_ref()
                     .is_some_and(|b| b.iter().any(|s| stmt_param_escapes(s, p, ex)))
         }
-        HirStmt::While { condition, body, .. } => {
-            expr_param_escapes(condition, p, ex) || body.iter().any(|s| stmt_param_escapes(s, p, ex))
+        HirStmt::While {
+            condition,
+            invariants,
+            body,
+            ..
+        } => {
+            expr_param_escapes(condition, p, ex)
+                || invariants.iter().any(|c| expr_mentions_local(&c.condition, p))
+                || body.iter().any(|s| stmt_param_escapes(s, p, ex))
         }
         HirStmt::Loop { body, .. } | HirStmt::Defer { body } => body.iter().any(|s| stmt_param_escapes(s, p, ex)),
         HirStmt::For {
             pattern_local,
             iterable,
+            invariants,
             body,
             ..
         } => {
             *pattern_local == Some(p)
                 || expr_param_escapes(iterable, p, ex)
+                || invariants.iter().any(|c| expr_mentions_local(&c.condition, p))
                 || body.iter().any(|s| stmt_param_escapes(s, p, ex))
         }
         HirStmt::Assign { .. }

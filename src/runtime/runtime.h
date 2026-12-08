@@ -1028,6 +1028,9 @@ int64_t  rt_enum_payload(int64_t value);
 void     rt_enum_register_renderer(int32_t enum_id, int64_t (*render)(int64_t));
 /* Free a compiler-proven dropped enum box; refuses (0) shared/scoped boxes. */
 int64_t  rt_enum_release_fresh(int64_t value);
+/* Free a caller-owned enum box (never its payload), session/scope-owned too;
+ * refuses (0) unit singletons, interned boxes and non-enums. */
+int64_t  rt_enum_box_free(int64_t value);
 /* Free a compiler-proven dropped HeapFloat box; refuses (0) non-float/scoped boxes. */
 int64_t  rt_float_release_fresh(int64_t value);
 /* Formation probe for heap-typed enum/Option payloads at fail-closed
@@ -2588,6 +2591,33 @@ int64_t  rt_sdl2_get_display_usable_h(int64_t index);
 #  define SPL_WEAK
 #else
 #  define SPL_WEAK __attribute__((weak))
+#endif
+
+/* Hosted ELF C runtime linked BESIDE the Rust archive libsimple_native_all.a.
+ * That link (Linux/FreeBSD native_all) always carries
+ * --allow-multiple-definition with the C objects first, so a STRONG C
+ * definition owns its name, but a WEAK one silently loses to the Rust strong
+ * copy whenever that archive member is pulled in for any other symbol, while
+ * the C allocator / string / array owners stay C (builder3, 2026-12-08: 26
+ * weak C rt_* names lost; PR #15521). It is the only hosted ELF composer that
+ * passes SIMPLE_RUNTIME_MEMORY_OWNER without SIMPLE_CORE_C_STANDALONE
+ * (runtime_compiler.spl); Stage4, core-C, alloc-observer, dynload and the
+ * cargo-built runtime_sffi_c all differ, and SimpleOS (__simpleos__) and
+ * non-hosted builds keep their pure-Simple owners. Mach-O/COFF are not ELF:
+ * they cede strong C names from the Rust archive at link time instead.
+ * SPL_RUST_PEER_WEAK: weak everywhere it was weak before, strong in exactly
+ * this composition. Use it for a C definition whose family (handle,
+ * string, array or per-thread state) the C runtime owns. Deliberate
+ * "a real provider may replace this" fallbacks stay plain weak and are
+ * listed in scripts/check/hosted_rust_peer_weak_allowlist.txt, which
+ * scripts/check/check-hosted-rust-peer-weak-owner.shs enforces. */
+#if defined(__ELF__) && defined(SIMPLE_RUNTIME_MEMORY_OWNER) && \
+    !defined(SIMPLE_CORE_C_STANDALONE) && !defined(__simpleos__) && \
+    defined(__STDC_HOSTED__) && __STDC_HOSTED__
+#  define SPL_HOSTED_RUST_ARCHIVE_PEER 1
+#  define SPL_RUST_PEER_WEAK
+#else
+#  define SPL_RUST_PEER_WEAK SPL_WEAK
 #endif
 
 #ifdef _MSC_VER

@@ -1640,7 +1640,18 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
         val budget_ms = if timeout_ms > 0: timeout_ms else: 3600000
         val deadline = time_now_monotonic_ms() + budget_ms
         match worker_hir_profile_admit_v1(base[2:], selection[0], selection[1:], deadline):
-            case Ok(profile): hir_profiles = [profile]
+            case Ok(profile):
+                hir_profiles = [profile]
+                val shared_pin = worker_hir_shared_exec_pin_open_v1(hir_profiles[0], simple_bin)
+                if shared_pin.is_unavailable_v1():
+                    native_build_env_restore_v1(queue_env, old_queue)
+                    val raw_reason = shared_pin.refusal_reason_v1()
+                    val reason = if raw_reason != "": raw_reason else: "HIR worker shared launch pin unavailable"
+                    val pre_spawn_clean = not shared_pin.is_uncertain_launch_v1()
+                    eprint("[hir-shard] BLOCKED: " + reason)
+                    return LedgerShardRunV1(code: 1, failed_modules: 0, total_claims: 0,
+                        blocked_reason: reason, all_stopped: pre_spawn_clean, refused_before_spawn: pre_spawn_clean)
+                hir_shared_pins = [shared_pin]
             case Err(reason):
                 native_build_env_restore_v1(queue_env, old_queue)
                 eprint("[hir-shard] profile admission rejected: " + reason)
@@ -1839,8 +1850,6 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                 var shard_args = base
                 shard_args = shard_args.push("{flag}={index}/{count}")
                 if label == "hir-shard":
-                    if hir_shared_pins.is_empty():
-                        hir_shared_pins = [worker_hir_shared_exec_pin_open_v1(hir_profiles[0], simple_bin)]
                     val profile = worker_hir_profile_for_owner_v1(hir_profiles[0], owner, est_kib * 1024)
                     val hir_owner = worker_hir_owner_start_borrowed_v1(
                         profile, simple_bin, "{index}/{count}", hir_shared_pins[0])

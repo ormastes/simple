@@ -447,6 +447,7 @@ mod fam_bump {
 
     pub static GROWS: AtomicUsize = AtomicUsize::new(0);
     pub static ALLOCS: AtomicUsize = AtomicUsize::new(0);
+    pub static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     const HDR: usize = 2; // {u32 type|u32 size, u32 len|u32 cap}
 
@@ -581,6 +582,7 @@ fn jit_fam_module(source: &str, entry: &str) -> i64 {
 #[test]
 fn fam_grow_loop_fused_push_survives_moving_realloc() {
     use std::sync::atomic::Ordering;
+    let _guard = fam_bump::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     fam_bump::GROWS.store(0, Ordering::SeqCst);
     fam_bump::ALLOCS.store(0, Ordering::SeqCst);
     let rc = jit_fam_module(
@@ -602,6 +604,7 @@ fn fam_grow_loop_fused_push_survives_moving_realloc() {
 #[test]
 fn fam_grow_loop_statement_push_survives_moving_realloc() {
     use std::sync::atomic::Ordering;
+    let _guard = fam_bump::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     fam_bump::GROWS.store(0, Ordering::SeqCst);
     fam_bump::ALLOCS.store(0, Ordering::SeqCst);
     let len = jit_fam_module(
@@ -618,6 +621,7 @@ fn fam_grow_loop_statement_push_survives_moving_realloc() {
 #[test]
 fn fam_grow_loop_typed_u8_push_survives_moving_realloc() {
     use std::sync::atomic::Ordering;
+    let _guard = fam_bump::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     fam_bump::GROWS.store(0, Ordering::SeqCst);
     fam_bump::ALLOCS.store(0, Ordering::SeqCst);
     let len = jit_fam_module(
@@ -636,6 +640,7 @@ fn fam_grow_loop_typed_u8_push_survives_moving_realloc() {
 #[test]
 fn fam_module_init_zero_fill_loop_produces_len_n_array() {
     use std::sync::atomic::Ordering;
+    let _guard = fam_bump::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     fam_bump::GROWS.store(0, Ordering::SeqCst);
     fam_bump::ALLOCS.store(0, Ordering::SeqCst);
     let rc = jit_fam_module(
