@@ -1,0 +1,84 @@
+# Value semantics of the two per-file parse scratch owners that moved into the
+# file's transient scope (doc/08_tracking/bug/parse_phase_rss_growth_2026-12-07.md):
+# the token interner's dictionary and the representation declaration frames.
+# The allocation side is test/02_integration/compiler/parse_scope_scratch_alloc_probe.spl
+# (native only).
+use std.spec.*
+use compiler.frontend.core.lexer_struct.{core_reference_tokens_v1, core_token_text_intern_reset,
+    core_token_text_intern_begin_source}
+use compiler.frontend.core.representation_declarations_v1.{parse_representation_source_v1,
+    representation_parser_has_metadata_v1, representation_parser_metadata_v1,
+    representation_parser_release_frames_v1, representation_checked_parse_receipt_v1}
+
+val TOKEN_SOURCE = "fn alpha(beta: i64) -> i64:\n    val gamma = beta + 41\n    gamma\n"
+val OTHER_SOURCE = "fn delta(alpha: text) -> text:\n    alpha\n"
+val BOUNDARY_SOURCE = "@representation_boundary(kind: \"ffi\", reason: \"spec fixture\", reviewers: [\"a\", \"b\"], capabilities: [\"ffi\"])\nfn raw_call() -> i64:\n    1\n\nfn plain() -> i64:\n    2\n"
+
+fn spellings(source: text) -> text:
+    var out = ""
+    for token in core_reference_tokens_v1(source, 1000).unwrap():
+        out = out + "{token.kind}:{token.spelling}|"
+    out
+
+describe "token interner owner":
+    it "returns the same tokens whichever dictionary owner is installed":
+        core_token_text_intern_reset()
+        val plain = spellings(TOKEN_SOURCE)
+        expect(plain.contains(":alpha|")).to_equal(true)
+        expect(plain.contains(":gamma|")).to_equal(true)
+        # A lexer that starts inside a running scope takes a fresh dictionary.
+        core_token_text_intern_begin_source(true)
+        expect(spellings(TOKEN_SOURCE)).to_equal(plain)
+        # A second source in the same scope keeps that dictionary.
+        core_token_text_intern_begin_source(true)
+        val other = spellings(OTHER_SOURCE)
+        expect(other.contains(":delta|")).to_equal(true)
+        expect(spellings(TOKEN_SOURCE)).to_equal(plain)
+        # Back outside a scope without a reset: the scope's dictionary is not reused.
+        core_token_text_intern_begin_source(false)
+        expect(spellings(TOKEN_SOURCE)).to_equal(plain)
+        expect(spellings(OTHER_SOURCE)).to_equal(other)
+        core_token_text_intern_reset()
+        expect(spellings(TOKEN_SOURCE)).to_equal(plain)
+
+    it "does not confuse equal-length identifiers after an owner change":
+        core_token_text_intern_reset()
+        val first = spellings("val abcd = 1\n")
+        core_token_text_intern_begin_source(true)
+        val second = spellings("val abce = 1\n")
+        expect(first.contains(":abcd|")).to_equal(true)
+        expect(second.contains(":abce|")).to_equal(true)
+        expect(second.contains(":abcd|")).to_equal(false)
+        core_token_text_intern_reset()
+
+describe "representation frames release":
+    it "drops the frames and keeps the checked-parse receipt":
+        val declarations = parse_representation_source_v1(BOUNDARY_SOURCE, "spec/boundary.spl", "pkg", "spec.boundary")
+        expect(declarations.len()).to_equal(2)
+        expect(representation_parser_has_metadata_v1()).to_equal(true)
+        expect(representation_parser_metadata_v1().len()).to_equal(2)
+        representation_parser_release_frames_v1()
+        expect(representation_parser_has_metadata_v1()).to_equal(false)
+        expect(representation_parser_metadata_v1().len()).to_equal(0)
+        # The copies handed out before the release are unaffected.
+        expect(declarations[0].components.name).to_equal("raw_call")
+        expect(declarations[0].manifest.is_some()).to_equal(true)
+        expect(declarations[1].components.name).to_equal("plain")
+        # The receipt answers for exactly the parsed source and path.
+        val receipt = representation_checked_parse_receipt_v1(BOUNDARY_SOURCE, "spec/boundary.spl")
+        expect(receipt.is_some()).to_equal(true)
+        expect(receipt.unwrap()).to_equal(false)
+        expect(representation_checked_parse_receipt_v1(OTHER_SOURCE, "spec/boundary.spl").is_some()).to_equal(false)
+        expect(representation_checked_parse_receipt_v1(BOUNDARY_SOURCE, "spec/other.spl").is_some()).to_equal(false)
+
+    it "leaves the next parse its own frames":
+        val first = parse_representation_source_v1(BOUNDARY_SOURCE, "spec/boundary.spl", "pkg", "spec.boundary")
+        representation_parser_release_frames_v1()
+        val second = parse_representation_source_v1(BOUNDARY_SOURCE, "spec/again.spl", "pkg", "spec.again")
+        expect(second.len()).to_equal(first.len())
+        expect(second[0].components.name).to_equal("raw_call")
+        expect(representation_parser_has_metadata_v1()).to_equal(true)
+        # A source without a boundary block has no metadata to release.
+        expect(parse_representation_source_v1(OTHER_SOURCE, "spec/plain.spl", "pkg", "spec.plain").len()).to_equal(0)
+        representation_parser_release_frames_v1()
+        expect(representation_parser_has_metadata_v1()).to_equal(false)

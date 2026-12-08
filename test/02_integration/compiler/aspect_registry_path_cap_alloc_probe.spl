@@ -1,5 +1,6 @@
-# Native probe: a parse begin past the aspect registry's 1,024-path cap must
-# not rebuild the path and row containers.
+# Native probe: a parse begin must not rebuild the aspect registry's path, row
+# and claim containers: not past the 1,024-path cap, not for a path that is
+# already recorded, and not while the table fills.
 #
 # Each iteration follows the streaming parse loop: open a transient scope,
 # reset the registry for the file's path, pause, promote the registry owners,
@@ -16,6 +17,10 @@
 #     --entry test/02_integration/compiler/aspect_registry_path_cap_alloc_probe.spl -o <out> && <out>
 #   release tip 099747a0c47: FAIL reason=aux-bytes-grew-22020096-over-256-begins
 #   with the fix:            PASS late_begins=256 aux_grown=1015808 objects_grown=2050
+# Second change (2026-12-08, seed c688899df5f4d1b1), which also covers a known
+# path beginning again, the fill below the cap and the claim containers:
+#   release tip 5af46195328: FAIL reason=@@RED@@
+#   with the change:         @@GREEN@@
 # A stage2 native-build of this entry stopped with "closure request differs from
 # inherited source authority" (a src/ entry built from the same tree; not investigated).
 use std.spec.{describe, it, expect}
@@ -30,11 +35,14 @@ extern fn rt_heap_aux_live_bytes() -> i64
 extern fn rt_heap_registry_count() -> i64
 
 # 256 begins past the cap. Old cost per begin: one 1,024-entry dict (40 B per
-# slot) and 1,024 boxed states. The claim containers of reset_module are still
-# rebuilt per begin (seven small containers); the bounds leave room for them.
+# slot) and 1,024 boxed states, plus seven claim containers from reset_module.
+# Now a begin allocates no container at all; the bounds leave room for the
+# scope's own bookkeeping only.
 val PROBE_LATE_BEGINS: i64 = 256
-val PROBE_AUX_BOUND_BYTES: i64 = 2097152
-val PROBE_OBJECT_BOUND: i64 = 32768
+val PROBE_AUX_BOUND_BYTES: i64 = 65536
+val PROBE_OBJECT_BOUND: i64 = 512
+# Filling the table: the old rebuild copied k states at the k-th begin.
+val PROBE_FILL_AUX_BOUND_BYTES: i64 = 4194304
 
 fn probe_fail(message: text) -> i32:
     print("aspect_registry_path_cap_alloc_probe=FAIL reason=" + message)
@@ -65,12 +73,14 @@ fn probe_scoped_begin(path: text, records: i64, seal: bool) -> text:
 fn run_aspect_registry_path_cap_alloc_probe() -> i32:
     aspect_registry_reset()
     # Fill the registry to the cap. path0 carries two rows.
+    val fill_aux_before = rt_heap_aux_live_bytes()
     var index = 0
     while index < 1024:
         val step = probe_scoped_begin("probe/path{index}.spl", if index == 0: 2 else: 0, true)
         if step != "":
             return probe_fail("fill-{step}-{index}")
         index = index + 1
+    val fill_aux_grown = rt_heap_aux_live_bytes() - fill_aux_before
     # The first begin past the cap sets the sticky overflow.
     val warm = probe_scoped_begin("probe/warm.spl", 0, false)
     if warm != "":
@@ -97,12 +107,45 @@ fn run_aspect_registry_path_cap_alloc_probe() -> i32:
         return probe_fail("aux-bytes-grew-{aux_grown}-over-{PROBE_LATE_BEGINS}-begins")
     if objects_grown > PROBE_OBJECT_BOUND:
         return probe_fail("objects-grew-{objects_grown}-over-{PROBE_LATE_BEGINS}-begins")
-    print("aspect_registry_path_cap_alloc_probe=PASS late_begins={PROBE_LATE_BEGINS} aux_grown={aux_grown} objects_grown={objects_grown}")
+    if fill_aux_grown > PROBE_FILL_AUX_BOUND_BYTES:
+        return probe_fail("fill-aux-bytes-grew-{fill_aux_grown}-over-1024-begins")
+    # Paths that are already recorded begin again at the cap (a second parse
+    # of the same file). Each is admitted again with a pending state.
+    val known_aux_before = rt_heap_aux_live_bytes()
+    val known_objects_before = rt_heap_registry_count()
+    var known = 0
+    while known < PROBE_LATE_BEGINS:
+        val step = probe_scoped_begin("probe/path{known + 1}.spl", 0, false)
+        if step != "":
+            return probe_fail("known-{step}-{known}")
+        known = known + 1
+    val known_aux_grown = rt_heap_aux_live_bytes() - known_aux_before
+    val known_objects_grown = rt_heap_registry_count() - known_objects_before
+    val still = aspect_registry_parser_inventory_v2("probe/path0.spl")
+    if still.rows.len() != 2 or still.rows[0].handler != "handler0":
+        return probe_fail("path0-rows-lost-after-known-begins")
+    if known_aux_grown > PROBE_AUX_BOUND_BYTES:
+        return probe_fail("known-aux-bytes-grew-{known_aux_grown}-over-{PROBE_LATE_BEGINS}-begins")
+    if known_objects_grown > PROBE_OBJECT_BOUND:
+        return probe_fail("known-objects-grew-{known_objects_grown}-over-{PROBE_LATE_BEGINS}-begins")
+    # A whole-registry reset clears the overflow; a known path that begins
+    # again is pending until it is sealed, and its neighbours stay sealed.
+    aspect_registry_reset()
+    if probe_scoped_begin("probe/a.spl", 1, true) != "" or probe_scoped_begin("probe/b.spl", 0, true) != "":
+        return probe_fail("refill")
+    if probe_scoped_begin("probe/b.spl", 0, false) != "":
+        return probe_fail("rebegin")
+    if aspect_registry_parser_inventory_v2("probe/b.spl").advice_family_complete:
+        return probe_fail("rebegun-path-still-complete")
+    val neighbour = aspect_registry_parser_inventory_v2("probe/a.spl")
+    if not neighbour.advice_family_complete or neighbour.rows.len() != 1:
+        return probe_fail("neighbour-lost")
+    print("aspect_registry_path_cap_alloc_probe=PASS late_begins={PROBE_LATE_BEGINS} aux_grown={aux_grown} objects_grown={objects_grown} fill_aux_grown={fill_aux_grown} known_aux_grown={known_aux_grown} known_objects_grown={known_objects_grown}")
     0
 
 fn main() -> i32:
     run_aspect_registry_path_cap_alloc_probe()
 
 describe "aspect registry path cap allocation probe":
-    it "keeps the registry containers across begins past the path cap":
+    it "keeps the registry containers across parse begins":
         expect(run_aspect_registry_path_cap_alloc_probe()).to_equal(0)

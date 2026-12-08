@@ -30,7 +30,13 @@ fn rt_criticality_claim_fn(key: text) -> text:
     if parts.len() > 1: return parts[1]
     ""
 
+# True while an owner snapshot may still hold the live containers. A module
+# reset then replaces every owner before any mutation, as the snapshot
+# contract requires; without a borrower it keeps them when nothing is dropped.
+var rt_criticality_owners_borrowed_v1: bool = false
+
 fn rt_criticality_reset():
+    rt_criticality_owners_borrowed_v1 = false
     rt_criticality_keys = []
     rt_criticality_profiles = {}
     rt_criticality_reasons = {}
@@ -39,6 +45,16 @@ fn rt_criticality_reset():
 
 fn rt_criticality_reset_module(path: text):
     val prefix = path + "|"
+    # Five fresh containers per parse are promoted and never freed. With
+    # nothing to drop the rebuild would produce equal containers.
+    if not rt_criticality_owners_borrowed_v1:
+        var claimed = false
+        for key in rt_criticality_keys:
+            if key.starts_with(prefix):
+                claimed = true
+                break
+        if not claimed:
+            return
     var keys: [text] = []
     var profiles: Dict<text, text> = {}
     var reasons: Dict<text, text> = {}
@@ -56,6 +72,7 @@ fn rt_criticality_reset_module(path: text):
     rt_criticality_reasons = reasons
     rt_criticality_bounds = bounds
     rt_criticality_hal_tags = hal_tags
+    rt_criticality_owners_borrowed_v1 = false
 
 fn rt_criticality_promote_transient_owner() -> bool:
     _rt_criticality_promote_raw(rt_criticality_keys) and
@@ -131,9 +148,11 @@ struct RtCriticalityRegistryOwnerSnapshotV1:
     hal_tags: Dict<text, bool>
 
 fn rt_criticality_registry_owner_snapshot_v1() -> RtCriticalityRegistryOwnerSnapshotV1:
+    rt_criticality_owners_borrowed_v1 = true
     RtCriticalityRegistryOwnerSnapshotV1(rt_criticality_keys, rt_criticality_profiles, rt_criticality_reasons, rt_criticality_bounds, rt_criticality_hal_tags)
 
 fn rt_criticality_registry_owner_restore_v1(snapshot: RtCriticalityRegistryOwnerSnapshotV1):
+    rt_criticality_owners_borrowed_v1 = true
     rt_criticality_keys = snapshot.keys
     rt_criticality_profiles = snapshot.profiles
     rt_criticality_reasons = snapshot.reasons

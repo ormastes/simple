@@ -214,3 +214,113 @@ describe "parser advice declaration inventory":
         inventory_record("after-reset")
         expect(aspect_registry_seal_parser_inventory_v2("late", true)).to_equal(true)
         expect(aspect_registry_parser_inventory_v2("late").rows.len()).to_equal(1)
+
+    it "admits a known path without rows again at the path cap and resets its state":
+        aspect_registry_reset()
+        var index = 0
+        while index < 1024:
+            val path = "path{index}"
+            aspect_registry_reset_module(path)
+            if index == 3:
+                inventory_record("kept")
+            expect(aspect_registry_seal_parser_inventory_v2(path, true)).to_equal(true)
+            index = index + 1
+        # path9 is sealed and has no rows. With 1,023 other paths it is
+        # admitted again, pending, and the overflow flag stays clear.
+        aspect_registry_reset_module("path9")
+        expect(aspect_registry_parser_inventory_v2("path9").advice_family_complete).to_equal(false)
+        inventory_record("second-parse")
+        expect(aspect_registry_seal_parser_inventory_v2("path9", true)).to_equal(true)
+        val again = aspect_registry_parser_inventory_v2("path9")
+        expect(again.rows.len()).to_equal(1)
+        expect(again.rows[0].handler).to_equal("second-parse")
+        expect(again.rows[0].family_inventory_index).to_equal(0)
+        expect(again.advice_family_complete).to_equal(true)
+        val other = aspect_registry_parser_inventory_v2("path3")
+        expect(other.rows.len()).to_equal(1)
+        expect(other.rows[0].handler).to_equal("kept")
+        expect(other.advice_family_complete).to_equal(true)
+        # The table is still full: an unknown path is refused and sets overflow.
+        aspect_registry_reset_module("late")
+        expect(aspect_registry_seal_parser_inventory_v2("late", true)).to_equal(false)
+        expect(aspect_registry_parser_inventory_v2("path9").advice_family_complete).to_equal(false)
+
+    it "resets a failed known path to pending when it begins again":
+        aspect_registry_reset()
+        aspect_registry_reset_module("a")
+        expect(aspect_registry_seal_parser_inventory_v2("a", false)).to_equal(false)
+        aspect_registry_reset_module("b")
+        expect(aspect_registry_seal_parser_inventory_v2("b", true)).to_equal(true)
+        aspect_registry_reset_module("a")
+        expect(aspect_registry_parser_inventory_v2("a").advice_family_complete).to_equal(false)
+        expect(aspect_registry_seal_parser_inventory_v2("a", true)).to_equal(true)
+        expect(aspect_registry_parser_inventory_v2("a").advice_family_complete).to_equal(true)
+        expect(aspect_registry_parser_inventory_v2("b").advice_family_complete).to_equal(true)
+        # Only the active path can be sealed.
+        expect(aspect_registry_seal_parser_inventory_v2("b", true)).to_equal(false)
+
+    it "refuses an empty or oversized path without touching recorded paths":
+        aspect_registry_reset()
+        aspect_registry_reset_module("a")
+        inventory_record("kept")
+        expect(aspect_registry_seal_parser_inventory_v2("a", true)).to_equal(true)
+        aspect_registry_reset_module("")
+        expect(aspect_registry_seal_parser_inventory_v2("", true)).to_equal(false)
+        # The refusal is a sticky overflow; the rows stay readable.
+        val kept = aspect_registry_parser_inventory_v2("a")
+        expect(kept.rows.len()).to_equal(1)
+        expect(kept.advice_family_complete).to_equal(false)
+        aspect_registry_reset_module("b")
+        expect(aspect_registry_seal_parser_inventory_v2("b", true)).to_equal(false)
+
+    it "keeps a snapshot's containers unchanged by later module resets":
+        aspect_registry_reset()
+        aspect_registry_reset_module("a")
+        inventory_record("original")
+        aspect_registry_declare("a", "advice_fn", "forward", "target", "", true, true, true)
+        expect(aspect_registry_seal_parser_inventory_v2("a", true)).to_equal(true)
+        aspect_registry_reset_module("b")
+        expect(aspect_registry_seal_parser_inventory_v2("b", true)).to_equal(true)
+        val snapshot = aspect_registry_owner_snapshot_v1()
+        # No whole-registry reset here: the module resets themselves must
+        # replace the borrowed containers before they write.
+        aspect_registry_reset_module("b")
+        inventory_record("replayed")
+        aspect_registry_declare("b", "replay_fn", "forward", "target", "", true, true, true)
+        expect(aspect_registry_seal_parser_inventory_v2("b", false)).to_equal(false)
+        aspect_registry_reset_module("c")
+        expect(aspect_is_declared("b", "replay_fn")).to_equal(true)
+        aspect_registry_owner_restore_v1(snapshot)
+        expect(aspect_registry_parser_inventory_v2("a").rows.len()).to_equal(1)
+        expect(aspect_registry_parser_inventory_v2("a").advice_family_complete).to_equal(true)
+        val restored = aspect_registry_parser_inventory_v2("b")
+        expect(restored.rows.len()).to_equal(0)
+        expect(restored.advice_family_complete).to_equal(true)
+        expect(aspect_registry_parser_inventory_v2("c").advice_family_complete).to_equal(false)
+        expect(aspect_is_declared("a", "advice_fn")).to_equal(true)
+        expect(aspect_is_declared("b", "replay_fn")).to_equal(false)
+        expect(aspect_registry_claim_keys().len()).to_equal(1)
+        # After the restore the roots are borrowed again: the next module
+        # reset must not write into them either.
+        aspect_registry_reset_module("b")
+        inventory_record("after-restore")
+        aspect_registry_declare("b", "late_fn", "forward", "target", "", true, true, true)
+        aspect_registry_owner_restore_v1(snapshot)
+        expect(aspect_registry_parser_inventory_v2("b").rows.len()).to_equal(0)
+        expect(aspect_registry_parser_inventory_v2("b").advice_family_complete).to_equal(true)
+        expect(aspect_registry_claim_keys().len()).to_equal(1)
+
+    it "keeps other modules' claims when a module without claims is reset":
+        aspect_registry_reset()
+        aspect_registry_reset_module("a")
+        aspect_registry_declare("a", "advice_fn", "forward", "target", "", true, false, true)
+        aspect_registry_reset_module("b")
+        aspect_registry_reset_module("ab")
+        expect(aspect_registry_claim_keys().len()).to_equal(1)
+        expect(aspect_registry_kind_of("a", "advice_fn")).to_equal("forward")
+        expect(aspect_registry_mode_of("a", "advice_fn")).to_equal("static")
+        expect(aspect_registry_readonly_of_key(aspect_claim_key("a", "advice_fn"))).to_equal(true)
+        expect(aspect_registry_noalloc_of_key(aspect_claim_key("a", "advice_fn"))).to_equal(false)
+        aspect_registry_reset_module("a")
+        expect(aspect_registry_claim_keys().len()).to_equal(0)
+        expect(aspect_registry_kind_of("a", "advice_fn")).to_equal("")
