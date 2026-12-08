@@ -92,6 +92,92 @@ check_receipt() {
         return 1
     fi
 
+    _require_shm=${2:-0}
+    _mapped_cache=$(field_val "$_path" "mapped_cache_kib")
+    _mapped_pd=$(field_val "$_path" "mapped_private_dirty_kib")
+    _pss_red=$(field_val "$_path" "worker_pss_reduction_pct")
+    _attach_ms=$(field_val "$_path" "warm_attach_ms")
+    _lookup_us=$(field_val "$_path" "decl_lookup_p95_us")
+    _leaked_maps=$(field_val "$_path" "leaked_map_handles")
+    _inline_loads=$(field_val "$_path" "inline_body_loads")
+    _foreign_resets=$(field_val "$_path" "blocked_foreign_resets")
+    _leaked_fds=$(field_val "$_path" "leaked_fds")
+    _shm_verdict=$(field_val "$_path" "shm_overall_verdict")
+    _stage3_status=$(field_val "$_path" "stage3_live_status")
+    _stage3_reason=$(field_val "$_path" "stage3_unavailable_reason")
+
+    if [ "$_require_shm" -eq 1 ]; then
+        for _req_k in "$_mapped_cache" "$_mapped_pd" "$_pss_red" "$_attach_ms" "$_lookup_us" "$_leaked_maps" "$_inline_loads" "$_foreign_resets" "$_leaked_fds" "$_shm_verdict" "$_stage3_status"; do
+            if [ -z "$_req_k" ] || [ "$_req_k" = "null" ]; then
+                echo "STATUS: FAIL carbon-memory-qualification-gate missing required SHM telemetry field"
+                return 1
+            fi
+        done
+        if [ "$_shm_verdict" != "pass" ]; then
+            echo "STATUS: FAIL carbon-memory-qualification-gate shm_overall_verdict=$_shm_verdict (required pass)"
+            return 1
+        fi
+        if [ "$_stage3_status" != "pass" ] || [ -n "$_stage3_reason" ]; then
+            echo "STATUS: FAIL carbon-memory-qualification-gate stage3_live_status=$_stage3_status reason=$_stage3_reason"
+            return 1
+        fi
+    fi
+
+    if [ -n "$_mapped_cache" ]; then
+        if ! is_uint "$_mapped_cache" || [ "$_mapped_cache" -le 0 ]; then
+            echo "STATUS: FAIL carbon-memory-qualification-gate mapped_cache_kib=$_mapped_cache (must be > 0)"
+            return 1
+        fi
+    fi
+    if [ -n "$_mapped_pd" ]; then
+        if ! is_uint "$_mapped_pd" || [ "$_mapped_pd" -gt 1024 ]; then
+            echo "STATUS: FAIL carbon-memory-qualification-gate mapped_private_dirty_kib=$_mapped_pd (limit 1024)"
+            return 1
+        fi
+    fi
+    if [ -n "$_pss_red" ] && [ "$_pss_red" != "null" ]; then
+        if ! is_uint "$_pss_red" || [ "$_pss_red" -lt 70 ]; then
+            echo "STATUS: FAIL carbon-memory-qualification-gate worker_pss_reduction_pct=$_pss_red (min 70)"
+            return 1
+        fi
+    fi
+    if [ -n "$_attach_ms" ]; then
+        if ! is_uint "$_attach_ms" || [ "$_attach_ms" -gt 150 ]; then
+            echo "STATUS: FAIL carbon-memory-qualification-gate warm_attach_ms=$_attach_ms (limit 150)"
+            return 1
+        fi
+    fi
+    if [ -n "$_lookup_us" ]; then
+        if ! is_uint "$_lookup_us" || [ "$_lookup_us" -gt 50 ]; then
+            echo "STATUS: FAIL carbon-memory-qualification-gate decl_lookup_p95_us=$_lookup_us (limit 50)"
+            return 1
+        fi
+    fi
+    if [ -n "$_leaked_maps" ] && [ "$_leaked_maps" != "0" ]; then
+        echo "STATUS: FAIL carbon-memory-qualification-gate leaked_map_handles=$_leaked_maps"
+        return 1
+    fi
+    if [ -n "$_inline_loads" ] && [ "$_inline_loads" != "0" ]; then
+        echo "STATUS: FAIL carbon-memory-qualification-gate inline_body_loads=$_inline_loads"
+        return 1
+    fi
+    if [ -n "$_foreign_resets" ] && [ "$_foreign_resets" != "0" ]; then
+        echo "STATUS: FAIL carbon-memory-qualification-gate blocked_foreign_resets=$_foreign_resets"
+        return 1
+    fi
+    if [ -n "$_leaked_fds" ] && [ "$_leaked_fds" != "0" ]; then
+        echo "STATUS: FAIL carbon-memory-qualification-gate leaked_fds=$_leaked_fds"
+        return 1
+    fi
+    if [ -n "$_shm_verdict" ] && [ "$_shm_verdict" != "pass" ]; then
+        echo "STATUS: FAIL carbon-memory-qualification-gate shm_overall_verdict=$_shm_verdict"
+        return 1
+    fi
+    if [ -n "$_stage3_status" ] && [ "$_stage3_status" != "pass" ]; then
+        echo "STATUS: FAIL carbon-memory-qualification-gate stage3_live_status=$_stage3_status"
+        return 1
+    fi
+
     echo "STATUS: PASS carbon-memory-qualification-gate $_path"
     return 0
 }
@@ -130,8 +216,54 @@ peer_qualification_v2:
 EOF
 }
 
+write_shm_receipt() {
+    _out=$1
+    _peak=$2
+    _pss_red=$3
+    _mapped_cache=$4
+    _mapped_pd=$5
+    _attach_ms=$6
+    _lookup_us=$7
+    _leaked_maps=$8
+    _inline_loads=$9
+    _foreign_resets=${10}
+    _leaked_fds=${11}
+    cat > "$_out" <<EOF
+peer_qualification_v2:
+  schema: "peer-qualification-v2"
+  workload_id: "test_runner_260_closure"
+  release_sha: "test-sha"
+  activation_mode: "default-ready"
+  stage3_default_ready: true
+  overall_verdict: "pass"
+  p50_delta_bps: -180
+  p95_delta_bps: -150
+  warm_lib_build_ms: 340
+  closure_peak_mib: ${_peak}
+  closure_peak_unavailable_reason: ""
+  worker_pss_reduction_pct: ${_pss_red}
+  worker_pss_unavailable_reason: ""
+  post_batch_live_mir: 0
+  leaked_pins: 0
+  payload_writes_on_hit: 0
+  steady_state_block_growth_bytes: 0
+  mapped_cache_kib: ${_mapped_cache}
+  mapped_cache_unavailable_reason: ""
+  mapped_private_dirty_kib: ${_mapped_pd}
+  warm_attach_ms: ${_attach_ms}
+  decl_lookup_p95_us: ${_lookup_us}
+  leaked_map_handles: ${_leaked_maps}
+  inline_body_loads: ${_inline_loads}
+  blocked_foreign_resets: ${_foreign_resets}
+  leaked_fds: ${_leaked_fds}
+  shm_overall_verdict: "pass"
+  stage3_live_status: "pass"
+  stage3_unavailable_reason: ""
+EOF
+}
+
 run_selftest() {
-    _tmp=$(mktemp -d)
+    _tmp=$(mktemp -d "${TMPDIR:-/tmp}/carbon-qual-gate-XXXXXX") || exit 1
     trap 'rm -rf "$_tmp"' EXIT HUP INT TERM
 
     write_receipt "$_tmp/pass.sdn" "pass" "true" "5120" "120" "200" "340" "0" "0" "0" "0"
@@ -141,21 +273,72 @@ run_selftest() {
     write_receipt "$_tmp/fail_pin.sdn" "pass" "true" "5120" "120" "200" "340" "0" "1" "0" "0"
     write_receipt "$_tmp/fail_unavail.sdn" "pass" "true" "null" "120" "200" "340" "0" "0" "0" "0"
 
-    check_receipt "$_tmp/pass.sdn" || { echo "selftest: expected pass"; return 1; }
-    if check_receipt "$_tmp/fail_rss.sdn" >/dev/null 2>&1; then
+    check_receipt "$_tmp/pass.sdn" 0 || { echo "selftest: expected pass"; return 1; }
+    if check_receipt "$_tmp/fail_rss.sdn" 0 >/dev/null 2>&1; then
         echo "selftest: rss > 6144 must fail"; return 1
     fi
-    if check_receipt "$_tmp/fail_lat.sdn" >/dev/null 2>&1; then
+    if check_receipt "$_tmp/fail_lat.sdn" 0 >/dev/null 2>&1; then
         echo "selftest: latency > 500 bps must fail"; return 1
     fi
-    if check_receipt "$_tmp/fail_write.sdn" >/dev/null 2>&1; then
+    if check_receipt "$_tmp/fail_write.sdn" 0 >/dev/null 2>&1; then
         echo "selftest: hit writes > 0 must fail"; return 1
     fi
-    if check_receipt "$_tmp/fail_pin.sdn" >/dev/null 2>&1; then
+    if check_receipt "$_tmp/fail_pin.sdn" 0 >/dev/null 2>&1; then
         echo "selftest: leaked pins > 0 must fail"; return 1
     fi
-    if check_receipt "$_tmp/fail_unavail.sdn" >/dev/null 2>&1; then
+    if check_receipt "$_tmp/fail_unavail.sdn" 0 >/dev/null 2>&1; then
         echo "selftest: null closure_peak_mib must fail"; return 1
+    fi
+
+    write_shm_receipt "$_tmp/pass_shm.sdn" "5420" "87" "24576" "148" "42" "11" "0" "0" "0" "0"
+    write_shm_receipt "$_tmp/fail_shm_mapped_zero.sdn" "5420" "87" "0" "148" "42" "11" "0" "0" "0" "0"
+    write_shm_receipt "$_tmp/fail_shm_private_dirty.sdn" "5420" "87" "24576" "2048" "42" "11" "0" "0" "0" "0"
+    write_shm_receipt "$_tmp/fail_shm_pss_red.sdn" "5420" "65" "24576" "148" "42" "11" "0" "0" "0" "0"
+    write_shm_receipt "$_tmp/fail_shm_attach_ms.sdn" "5420" "87" "24576" "148" "200" "11" "0" "0" "0" "0"
+    write_shm_receipt "$_tmp/fail_shm_lookup_us.sdn" "5420" "87" "24576" "148" "42" "65" "0" "0" "0" "0"
+    write_shm_receipt "$_tmp/fail_shm_leaked_maps.sdn" "5420" "87" "24576" "148" "42" "11" "1" "0" "0" "0"
+    write_shm_receipt "$_tmp/fail_shm_inline_loads.sdn" "5420" "87" "24576" "148" "42" "11" "0" "3" "0" "0"
+    write_shm_receipt "$_tmp/fail_shm_foreign_resets.sdn" "5420" "87" "24576" "148" "42" "11" "0" "0" "1" "0"
+    write_shm_receipt "$_tmp/fail_shm_leaked_fds.sdn" "5420" "87" "24576" "148" "42" "11" "0" "0" "0" "2"
+    sed 's/stage3_live_status: "pass"/stage3_live_status: "unavailable"/' "$_tmp/pass_shm.sdn" > "$_tmp/fail_shm_stage3_unavail.sdn"
+    grep -v 'shm_overall_verdict:' "$_tmp/pass_shm.sdn" > "$_tmp/fail_shm_missing_verdict.sdn"
+
+    check_receipt "$_tmp/pass_shm.sdn" 1 || { echo "selftest: expected pass_shm"; return 1; }
+    if check_receipt "$_tmp/pass.sdn" 1 >/dev/null 2>&1; then
+        echo "selftest: --require-shm must reject receipt without SHM fields"; return 1
+    fi
+    if check_receipt "$_tmp/fail_shm_mapped_zero.sdn" 1 >/dev/null 2>&1; then
+        echo "selftest: mapped_cache_kib == 0 must fail"; return 1
+    fi
+    if check_receipt "$_tmp/fail_shm_private_dirty.sdn" 1 >/dev/null 2>&1; then
+        echo "selftest: mapped_private_dirty_kib > 1024 must fail"; return 1
+    fi
+    if check_receipt "$_tmp/fail_shm_pss_red.sdn" 1 >/dev/null 2>&1; then
+        echo "selftest: worker_pss_reduction_pct < 70 must fail"; return 1
+    fi
+    if check_receipt "$_tmp/fail_shm_attach_ms.sdn" 1 >/dev/null 2>&1; then
+        echo "selftest: warm_attach_ms > 150 must fail"; return 1
+    fi
+    if check_receipt "$_tmp/fail_shm_lookup_us.sdn" 1 >/dev/null 2>&1; then
+        echo "selftest: decl_lookup_p95_us > 50 must fail"; return 1
+    fi
+    if check_receipt "$_tmp/fail_shm_leaked_maps.sdn" 1 >/dev/null 2>&1; then
+        echo "selftest: leaked_map_handles > 0 must fail"; return 1
+    fi
+    if check_receipt "$_tmp/fail_shm_inline_loads.sdn" 1 >/dev/null 2>&1; then
+        echo "selftest: inline_body_loads > 0 must fail"; return 1
+    fi
+    if check_receipt "$_tmp/fail_shm_foreign_resets.sdn" 1 >/dev/null 2>&1; then
+        echo "selftest: blocked_foreign_resets > 0 must fail"; return 1
+    fi
+    if check_receipt "$_tmp/fail_shm_leaked_fds.sdn" 1 >/dev/null 2>&1; then
+        echo "selftest: leaked_fds > 0 must fail"; return 1
+    fi
+    if check_receipt "$_tmp/fail_shm_stage3_unavail.sdn" 1 >/dev/null 2>&1; then
+        echo "selftest: stage3_live_status != pass must fail under --require-shm"; return 1
+    fi
+    if check_receipt "$_tmp/fail_shm_missing_verdict.sdn" 1 >/dev/null 2>&1; then
+        echo "selftest: missing shm_overall_verdict must fail under --require-shm"; return 1
     fi
 
     echo "STATUS: PASS carbon-memory-qualification-gate --selftest"
@@ -168,13 +351,17 @@ case "${1:-}" in
         ;;
     --receipt)
         if [ $# -lt 2 ]; then
-            echo "usage: $0 --receipt <path.sdn>" >&2
+            echo "usage: $0 --receipt <path.sdn> [--require-shm]" >&2
             exit 2
         fi
-        check_receipt "$2"
+        _req_shm=0
+        if [ "${3:-}" = "--require-shm" ]; then
+            _req_shm=1
+        fi
+        check_receipt "$2" "$_req_shm"
         ;;
     *)
-        echo "usage: $0 [--selftest | --receipt <path.sdn>]" >&2
+        echo "usage: $0 [--selftest | --receipt <path.sdn> [--require-shm]]" >&2
         exit 2
         ;;
 esac

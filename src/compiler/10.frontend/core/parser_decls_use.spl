@@ -21,7 +21,7 @@ use compiler.core.tokens.{TOK_INDENT, TOK_DEDENT, TOK_EOF}
 use compiler.core.tokens.{TOK_NEWLINE, TOK_SEMICOLON}
 use compiler.core.parser_decls.{parse_type_params, parse_type_param_constraint_list, parser_skip_mut_if_present}
 use compiler.core.parser_decls.{parser_expect_param_name}
-use compiler.core.parser_decls.{parser_parse_member_attribute, parser_is_class_decl_v1}
+use compiler.core.parser_decls.{parser_parse_member_attribute, parser_is_class_decl_v1, parser_pending_member_asm_placement, parser_clear_pending_member_attrs_v1, parser_record_unsafe_annotation, parser_reset_pending_unsafe}
 use compiler.core.parser_decls.{parser_record_file_generic_constraint}
 use compiler.frontend.core.parser_expr.{parse_expr}
 use compiler.core.tokens.{TOK_KW_GENERIC, TOK_KW_LIMITS, TOK_KW_CANDIDATES}
@@ -40,7 +40,7 @@ use compiler.core.parser.{parser_skip_newlines, parser_skip_newlines_and_semicol
 use compiler.frontend.core.parser_stmts.{parse_block}
 use compiler.frontend.core.parser_stmts.{struct_zero_expr_v1, fixed_array_no_init_default_expr, var_no_init_default_expr, noinit_robust_mode_v1}
 use compiler.core.ast.{expr_int_lit}
-use compiler.core.ast.{decl_use_import, decl_set_lazy, decl_export_names}
+use compiler.core.ast.{decl_use_import, decl_set_lazy, decl_export_names, decl_set_asm_placement}
 use compiler.frontend.core.static_lock_level_metadata.{lock_level_pending_take, lock_level_record}
 use compiler.frontend.core.lock_level_parser.{lock_level_reject_non_function}
 use compiler.core.ast.{decl_get_imports, decl_get_name, module_add_decl}
@@ -961,22 +961,44 @@ fn parse_impl_decl() -> i64:
 
         # Skip docstrings in impl body
         if par_kind_get() == 3:
+            parser_clear_pending_member_attrs_v1()
+            parser_reset_pending_unsafe()
             parser_advance()
             parser_skip_newlines_and_semicolons()
             continue
         if par_kind_get() == 30:
             val sm_id = parse_class_body_method_typed(target_name, true, false, target_type)
             if sm_id >= 0:
+                val sm_attrs = parser_pending_member_asm_placement()
+                if sm_attrs != "":
+                    decl_set_asm_placement(sm_id, sm_attrs)
                 method_ids.push(sm_id)
+                parser_record_unsafe_annotation(sm_id)
+            parser_clear_pending_member_attrs_v1()
+            parser_reset_pending_unsafe()
         elif par_kind_get() == 20:
             val fm_id = parse_class_body_method_typed(target_name, false, false, target_type)
             if fm_id >= 0:
+                val fm_attrs = parser_pending_member_asm_placement()
+                if fm_attrs != "":
+                    decl_set_asm_placement(fm_id, fm_attrs)
                 method_ids.push(fm_id)
+                parser_record_unsafe_annotation(fm_id)
+            parser_clear_pending_member_attrs_v1()
+            parser_reset_pending_unsafe()
         elif par_kind_get() == 34:
             val mm_id = parse_class_body_method_typed(target_name, false, true, target_type)
             if mm_id >= 0:
+                val mm_attrs = parser_pending_member_asm_placement()
+                if mm_attrs != "":
+                    decl_set_asm_placement(mm_id, mm_attrs)
                 method_ids.push(mm_id)
+                parser_record_unsafe_annotation(mm_id)
+            parser_clear_pending_member_attrs_v1()
+            parser_reset_pending_unsafe()
         elif par_kind_get() == TOK_KW_TYPE:
+            parser_clear_pending_member_attrs_v1()
+            parser_reset_pending_unsafe()
             parser_advance()
             var at_name = ""
             if par_kind_get() == TOK_IDENT:
@@ -1011,8 +1033,12 @@ fn parse_impl_decl() -> i64:
                 continue
         else:
             # Skip unknown tokens in impl body gracefully
+            parser_clear_pending_member_attrs_v1()
+            parser_reset_pending_unsafe()
             parser_advance()
 
+    parser_clear_pending_member_attrs_v1()
+    parser_reset_pending_unsafe()
     if inherent_target_opaque and trait_name == "":
         impl_type_tag = named_generic_instance_register(target_name, [TYPE_ANY])
     val impl_idx = decl_impl_block_typed(target_name, method_ids, 0, impl_type_tag)

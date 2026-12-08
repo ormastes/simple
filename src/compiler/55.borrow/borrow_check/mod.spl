@@ -133,8 +133,8 @@ class BorrowChecker:
         # Build CFG from MIR
         val cfg_error = self.cfg_identity_error(func, entry_block_id)
         if cfg_error != "":
-            val error = NLLError(message: cfg_error, has_primary_span: false,
-                primary_span: 0, secondary_spans: [], has_help: false, help: "")
+            val error = NLLError(message: cfg_error, primary_span: None,
+                secondary_spans: [], help: None)
             self.errors = self.errors.push(error)
             return BorrowCheckResult.Errors([error])
         val cfg = self.build_cfg(func, entry_block_id)
@@ -151,7 +151,7 @@ class BorrowChecker:
         self.local_declarations = {}
         for local in func.locals:
             if self.local_declarations.contains_key(local.id.id):
-                nll.errors = nll.errors.push(NLLError(message: "ownership MIR has duplicate local type declarations", has_primary_span: false, primary_span: 0, secondary_spans: [], has_help: false, help: ""))
+                nll.errors = nll.errors.push(NLLError(message: "ownership MIR has duplicate local type declarations", primary_span: None, secondary_spans: [], help: None))
             self.local_declarations[local.id.id] = local
             if local.short_borrow:
                 val kind = if local.short_mutable: BorrowKind.Mutable else: BorrowKind.Shared
@@ -611,7 +611,7 @@ class BorrowChecker:
                 # Unsupported operand-bearing opcodes must not silently erase
                 # move/loan facts. Add an adapter before admitting the opcode.
                 if self.nogc_strict:
-                    nll.errors = nll.errors.push(NLLError(message: "ownership MIR adapter does not support this instruction in a strict module", has_primary_span: true, primary_span: point, secondary_spans: [], has_help: false, help: ""))
+                    nll.errors = nll.errors.push(NLLError(message: "ownership MIR adapter does not support this instruction in a strict module", primary_span: Some(point), secondary_spans: [], help: None))
 
     me analyze_terminator(term: MirTerminator, nll: NLLChecker, point: i64):
         """Analyze a block terminator for the use/move facts its operands carry.
@@ -664,7 +664,7 @@ class BorrowChecker:
                     # here without erasing a move on the other edge. Until
                     # edge events exist, reject rather than invent a refill.
                     if self.nogc_strict:
-                        nll.errors = nll.errors.push(NLLError(message: "ownership MIR adapter requires edge-specific call result definitions for unwinding calls", has_primary_span: true, primary_span: point, secondary_spans: [], has_help: false, help: ""))
+                        nll.errors = nll.errors.push(NLLError(message: "ownership MIR adapter requires edge-specific call result definitions for unwinding calls", primary_span: Some(point), secondary_spans: [], help: None))
                 if unwind_payload_dest.is_some() or unwind_type_tag_dest.is_some():
                     # Exception values can retain arbitrary call inputs.
                     for arg in args:
@@ -783,7 +783,7 @@ class BorrowChecker:
         if admitted: return
 
         if self.nogc_strict:
-            nll.errors = nll.errors.push(NLLError(message: "strict indirect call requires an admitted non-retaining invocation contract", has_primary_span: true, primary_span: point, secondary_spans: [], has_help: false, help: ""))
+            nll.errors = nll.errors.push(NLLError(message: "strict indirect call requires an admitted non-retaining invocation contract", primary_span: Some(point), secondary_spans: [], help: None))
         # An unadmitted call may retain every input. Record that conservatively
         # even outside strict mode so an unknown call cannot hide an escape.
         for argument in args:
@@ -800,7 +800,7 @@ class BorrowChecker:
             if classification == 0: return false
             if classification == 1: return true
         if self.nogc_strict:
-            nll.errors = nll.errors.push(NLLError(message: "ownership MIR result requires an authoritative reference-bearing or scalar destination type", has_primary_span: true, primary_span: point, secondary_spans: [], has_help: false, help: ""))
+            nll.errors = nll.errors.push(NLLError(message: "ownership MIR result requires an authoritative reference-bearing or scalar destination type", primary_span: Some(point), secondary_spans: [], help: None))
         return true
 
     me record_operand_loan_copy(op: MirOperand, destination: Place, nll: NLLChecker, point: i64):
@@ -858,12 +858,12 @@ class BorrowChecker:
         var result: [text] = []
         for err in self.errors:
             var msg = "error[E0502]: {err.message}"
-            if err.has_primary_span:
-                msg = "{msg}\n  --> location:{err.primary_span}"
+            if val primary = err.primary_span:
+                msg = "{msg}\n  --> location:{primary}"
             for span_label in err.secondary_spans:
                 msg = "{msg}\n  | {span_label.label} at {span_label.span}"
-            if err.has_help:
-                msg = "{msg}\n  = help: {err.help}"
+            if val help_text = err.help:
+                msg = "{msg}\n  = help: {help_text}"
             result = result.push(msg)
         result
 
@@ -893,12 +893,12 @@ fn nll_error_with_source_v1(err: NLLError, body: MirBody, function_name: text, f
     located.function_name = function_name
     var line = function_span.line
     var col = function_span.col
-    if err.has_primary_span:
+    if val target_point = err.primary_span:
         var cursor = 0
         var found = false
         for block in body.blocks:
             for inst in block.instructions:
-                if not found and cursor == err.primary_span:
+                if not found and cursor == target_point:
                     found = true
                     if val inst_span = inst.span:
                         if inst_span.line > 0:

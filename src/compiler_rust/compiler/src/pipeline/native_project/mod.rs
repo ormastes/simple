@@ -2644,7 +2644,13 @@ impl InterfaceSliceIndex {
             index.add(&key_name_parts(owner), hash_one(&("ern", owner, runtime_name)), Vec::new(), false);
         }
         for m in result.data_exports.iter() {
-            index.add(&key_name_parts(m), hash_one(&("data", m)), Vec::new(), false);
+            // A literal global is inlined wherever a default names it, so its
+            // value is part of the row (a literal-only edit reaches callers).
+            let row = match result.data_literals.get(m) {
+                Some(literal) => hash_one(&("data", m, &span_free_debug(literal))),
+                None => hash_one(&("data", m)),
+            };
+            index.add(&key_name_parts(m), row, Vec::new(), false);
         }
         for (m, arity) in result.fn_arities.iter() {
             index.add(&key_name_parts(m), hash_one(&("arity", m, arity)), Vec::new(), false);

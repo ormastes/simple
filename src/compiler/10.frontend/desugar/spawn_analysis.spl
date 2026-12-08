@@ -190,7 +190,8 @@ fn find_init_functions(module: ParserModule) -> [text]:
     These are the roots for init-reachable computation.
     """
     var init_fns = []
-    for func in module.functions:
+    for fn_name in module.functions.keys():
+        val func: ParserFunction = module.functions[fn_name]
         val attrs = parse_function_attrs(func.attributes)
         if attrs.is_entry or attrs.is_boot:
             init_fns.push(func.name)
@@ -207,7 +208,8 @@ fn build_call_graph_callers(module: ParserModule) -> [text]:
     Each entry is a (caller, callee) pair.
     """
     var callers = []
-    for func in module.functions:
+    for fn_name in module.functions.keys():
+        val func: ParserFunction = module.functions[fn_name]
         val callees = extract_callees_from_block(func.body)
         for callee in callees:
             callers.push(func.name)
@@ -219,7 +221,8 @@ fn build_call_graph_callees(module: ParserModule) -> [text]:
     Returns parallel array with build_call_graph_callers.
     """
     var callees_out = []
-    for func in module.functions:
+    for fn_name in module.functions.keys():
+        val func: ParserFunction = module.functions[fn_name]
         val callees = extract_callees_from_block(func.body)
         for callee in callees:
             callees_out.push(callee)
@@ -242,19 +245,18 @@ fn extract_callees_from_stmt(stmt: Stmt) -> [text]:
             for c in extract_callees_from_expr(expr):
                 callees.push(c)
         case StmtKind.Val(_, _, value):
-            if value != nil:
-                for c in extract_callees_from_expr(value):
-                    callees.push(c)
+            for c in extract_callees_from_expr(value):
+                callees.push(c)
         case StmtKind.Var(_, _, value):
-            if value != nil:
-                for c in extract_callees_from_expr(value):
+            if val init_expr = value:
+                for c in extract_callees_from_expr(init_expr):
                     callees.push(c)
         case StmtKind.Assign(_, _, value):
             for c in extract_callees_from_expr(value):
                 callees.push(c)
         case StmtKind.Return(value):
-            if value != nil:
-                for c in extract_callees_from_expr(value):
+            if val ret_expr = value:
+                for c in extract_callees_from_expr(ret_expr):
                     callees.push(c)
         case StmtKind.While(cond, body):
             for c in extract_callees_from_expr(cond):
@@ -297,10 +299,11 @@ fn extract_callees_from_expr(expr: Expr) -> [text]:
         case ExprKind.If(cond, then_e, else_e):
             for c in extract_callees_from_expr(cond):
                 callees.push(c)
-            for c in extract_callees_from_expr(then_e):
+            for c in extract_callees_from_block(then_e):
                 callees.push(c)
-            if else_e.is_some():
-                for c in extract_callees_from_expr(else_e):
+            val else_opt: Block? = else_e
+            if val else_block = else_opt:
+                for c in extract_callees_from_block(else_block):
                     callees.push(c)
         case ExprKind.IfChain(arms, else_):
             for arm in arms:
@@ -369,7 +372,8 @@ fn find_spawn_sites(module: ParserModule) -> [SpawnSite]:
     tracking whether an await has been seen before the spawn.
     """
     var sites = []
-    for func in module.functions:
+    for fn_name in module.functions.keys():
+        val func: ParserFunction = module.functions[fn_name]
         val result = scan_block_for_spawns(func.body, func.name)
         for s in result.sites:
             sites.push(s)
@@ -402,15 +406,14 @@ fn scan_stmt_for_spawns(stmt: Stmt, caller: text, seen_await: bool) -> ScanResul
             if result.found_await:
                 found_await = true
         case StmtKind.Val(_, _, value):
-            if value != nil:
-                val result = scan_expr_for_spawns(value, caller, found_await)
-                for s in result.sites:
-                    sites.push(s)
-                if result.found_await:
-                    found_await = true
+            val result = scan_expr_for_spawns(value, caller, found_await)
+            for s in result.sites:
+                sites.push(s)
+            if result.found_await:
+                found_await = true
         case StmtKind.Var(_, _, value):
-            if value != nil:
-                val result = scan_expr_for_spawns(value, caller, found_await)
+            if val init_expr = value:
+                val result = scan_expr_for_spawns(init_expr, caller, found_await)
                 for s in result.sites:
                     sites.push(s)
                 if result.found_await:
@@ -533,12 +536,13 @@ fn scan_expr_for_spawns(expr: Expr, caller: text, seen_await: bool) -> ScanResul
 fn collect_task_infos(module: ParserModule) -> [TaskInfo]:
     """Find all @task-annotated functions in the module."""
     var infos = []
-    for func in module.functions:
+    for fn_name in module.functions.keys():
+        val func: ParserFunction = module.functions[fn_name]
         val task_attr = parse_task_attr(func.attributes)
         if task_attr.is_some():
             val ta = task_attr ?? TaskAttr(
                 instances: 1,
-                group: nil,
+                group: None,
                 frame: None,
                 wait_nodes: 0,
                 policy: "fair",

@@ -330,8 +330,9 @@ fn non_literal_or_ill_typed_val_defaults_stay_rejected() {
     let cases = [
         // out of range for the annotation
         "val B: u8 = 300\nfn mk(a: text, c: u8 = B) -> text:\n    a\n",
-        // negative under an unsigned annotation
+        // a negative literal under any annotation (unary minus is not inlined)
         "val B: u64 = -1\nfn mk(a: text, c: u64 = B) -> text:\n    a\n",
+        "val B: i32 = -5\nfn mk(a: text, c: i32 = B) -> text:\n    a\n",
         // annotation disagrees with the literal's kind
         "val B: f64 = 1\nfn mk(a: text, c: f64 = B) -> text:\n    a\n",
         // bound to a call

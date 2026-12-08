@@ -1,0 +1,97 @@
+# DevHub project operation gate. The authority store and permit issuer remain
+# the existing security owners. This module never creates a session or permit.
+use std.common.contracts.security.authority_v1.{AuthenticatedSessionV1, ExecutionPermitV1,
+    AuthorizationDenialV1, AuditDurabilityObligation, PrincipalId, SessionId, RealmId}
+use std.nogc_sync_mut.security.ssod.authority_store_v1.{AuthorityStoreV1}
+
+pub enum DevHubProjectOperationV1:
+    Read
+    Edit
+    WikiPromote
+    MessengerSend
+    MailSend
+    GithubPublish
+    ContainerExecute
+
+# Trusted resolver output, not accepted from a request body.
+@allow(primitive_api)  # Exact SSOD policy_revision wire scalar; no translation at admission.
+pub struct DevHubProjectScopeV1:
+    realm: RealmId
+    project_id: text
+    policy_revision: i64
+
+# Audit attribution for immediate domain dispatch; not a new permit or lease.
+@allow(primitive_api)  # Preserve authority session_generation/policy_revision scalars for receipts.
+pub struct DevHubProjectAdmissionV1:
+    principal: PrincipalId
+    session_id: SessionId
+    project_id: text
+    resource: text
+    operation: text
+    permit_id: text
+    session_generation: i64
+    policy_revision: i64
+
+pub fn devhub_project_operation_v1(operation: DevHubProjectOperationV1) -> text:
+    match operation:
+        case DevHubProjectOperationV1.Read: "devhub.project.read"
+        case DevHubProjectOperationV1.Edit: "devhub.project.edit"
+        case DevHubProjectOperationV1.WikiPromote: "devhub.wiki.promote"
+        case DevHubProjectOperationV1.MessengerSend: "devhub.messenger.send"
+        case DevHubProjectOperationV1.MailSend: "devhub.mail.send"
+        case DevHubProjectOperationV1.GithubPublish: "devhub.github.publish"
+        case DevHubProjectOperationV1.ContainerExecute: "devhub.container.execute"
+
+pub fn devhub_project_resource_v1(scope: DevHubProjectScopeV1) -> text:
+    # Length framing prevents a delimiter inside an identity from changing its
+    # realm/project mapping. The resolver owns canonical identity selection.
+    "devhub.project.v1:{scope.realm.value.byte_len()}:{scope.realm.value}:{scope.project_id.byte_len()}:{scope.project_id}"
+
+fn _devhub_project_denial_v1(code: text, operation: text, resource: text, revision: i64) -> AuthorizationDenialV1:
+    AuthorizationDenialV1(code: code, reason: code, operation: operation,
+        resource: resource, policy_revision: revision)
+
+# Called within the authority owner's trusted read/transaction boundary.
+# caller is a verified transport-bound session snapshot; permit comes from
+# CapabilityGate/the admitted authority, not from untrusted serialized input.
+# Revalidate against the current store at immediate effect admission. A returned
+# observation is not authority to perform a deferred or unrelated operation.
+@allow(primitive_api)  # Same millisecond clock scalar as AuthenticatedSessionV1.is_active_at.
+pub fn devhub_project_authorize_v1(store: AuthorityStoreV1, caller: AuthenticatedSessionV1,
+        scope: DevHubProjectScopeV1, operation: DevHubProjectOperationV1,
+        permit: ExecutionPermitV1, now_ms: i64) -> Result<DevHubProjectAdmissionV1, AuthorizationDenialV1>:
+    val op = devhub_project_operation_v1(operation)
+    val resource = devhub_project_resource_v1(scope)
+    val revision = store.policy_revision
+    if now_ms <= 0 or revision <= 0 or scope.project_id == "" or scope.realm.value == "" or scope.realm.value != store.realm:
+        return Err(_devhub_project_denial_v1("INVALID_PROJECT_SCOPE", op, resource, revision))
+    if scope.policy_revision != revision:
+        return Err(_devhub_project_denial_v1("STALE_PROJECT_POLICY", op, resource, revision))
+    # Session IDs are local to a realm; matching a bare ID is not caller proof.
+    if caller.realm.value != store.realm:
+        return Err(_devhub_project_denial_v1("CALLER_REALM_MISMATCH", op, resource, revision))
+    if caller.session_id.value == "" or not store.sessions.contains_key(caller.session_id.value):
+        return Err(_devhub_project_denial_v1("SESSION_NOT_ACTIVE", op, resource, revision))
+    val session: AuthenticatedSessionV1 = store.sessions[caller.session_id.value]
+    if session.session_id.value != caller.session_id.value or session.realm.value != scope.realm.value or
+            session.device_id.value == "" or session.assurance == "" or session.session_generation <= 0 or
+            session.policy_revision != revision or not store.principals.contains_key(session.principal.value) or
+            not session.is_active_at(now_ms, session.session_generation, revision):
+        return Err(_devhub_project_denial_v1("SESSION_NOT_ACTIVE", op, resource, revision))
+    if caller.principal.value != session.principal.value or caller.device_id.value != session.device_id.value or
+            caller.assurance != session.assurance or caller.policy_revision != revision or
+            not caller.is_active_at(now_ms, session.session_generation, revision):
+        return Err(_devhub_project_denial_v1("CALLER_SESSION_MISMATCH", op, resource, revision))
+    if permit.session_id.value != session.session_id.value or permit.principal.value != session.principal.value:
+        return Err(_devhub_project_denial_v1("PERMIT_CALLER_MISMATCH", op, resource, revision))
+    # The common permit supports wildcard resources for other owners; DevHub
+    # project operations never admit them or any implicit operation hierarchy.
+    if permit.resource != resource or not permit.is_valid_at(now_ms, session.session_generation, revision, op, resource) or
+            permit.expires_at_ms > session.expires_at_ms:
+        return Err(_devhub_project_denial_v1("PERMIT_SCOPE_DENIED", op, resource, revision))
+    if operation != DevHubProjectOperationV1.Read and permit.durability != AuditDurabilityObligation.DurableIntentBeforeEffect:
+        return Err(_devhub_project_denial_v1("DURABLE_INTENT_REQUIRED", op, resource, revision))
+    Ok(DevHubProjectAdmissionV1(principal: session.principal, session_id: session.session_id,
+        project_id: scope.project_id, resource: resource, operation: op,
+        permit_id: permit.permit_id, session_generation: session.session_generation,
+        policy_revision: revision))

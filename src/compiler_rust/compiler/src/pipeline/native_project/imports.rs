@@ -80,6 +80,11 @@ pub(crate) struct ImportMapResult {
     /// get incorrectly routed through the function-import fast path and
     /// `GlobalLoad` returns the symbol's address instead of its value.
     pub data_exports: std::collections::HashSet<String>,
+    /// Mangled module global -> the scalar literal a call site inlines for it
+    /// when a default names it (`const_literal_census`). Hashed into the
+    /// global's interface-slice row, so a literal-only edit reaches every
+    /// caller whose slice names the global.
+    pub data_literals: std::collections::HashMap<String, simple_parser::ast::Expr>,
     /// Mangled function name → declared parameter count. Used by the codegen
     /// backend to strip the spurious nil receiver that HIR→MIR lowering adds
     /// to module-qualified free function calls (`mod.func(args)` → MIR args
@@ -404,6 +409,7 @@ pub(crate) fn build_import_map(
     let mut enum_runtime_collision = None;
     let mut duplicate_enum_defs: HashSet<String> = HashSet::new();
     let mut data_exports: HashSet<String> = HashSet::new();
+    let mut data_literals: HashMap<String, simple_parser::ast::Expr> = HashMap::new();
     let mut fn_arities: HashMap<String, usize> = HashMap::new();
     let mut trait_impls: HashMap<String, Vec<String>> = HashMap::new();
     let mut vtable_type_owners: HashSet<String> = HashSet::new();
@@ -474,6 +480,7 @@ pub(crate) fn build_import_map(
         Data {
             name: String,
             mangled: String,
+            literal: Option<simple_parser::ast::Expr>,
         },
         Struct {
             name: String,
@@ -702,7 +709,8 @@ pub(crate) fn build_import_map(
                     simple_parser::ast::Node::Let(l) => {
                         if let Some(name) = extract_let_name(&l.pattern) {
                             let mangled = format!("{}__{}", prefix, name);
-                            items.push(ItemSummary::Data { name, mangled });
+                            let literal = own_consts.get(&(None, name.clone())).cloned().flatten();
+                            items.push(ItemSummary::Data { name, mangled, literal });
                         }
                     }
                     simple_parser::ast::Node::Const(c) => {
@@ -710,6 +718,7 @@ pub(crate) fn build_import_map(
                         items.push(ItemSummary::Data {
                             name: c.name.clone(),
                             mangled,
+                            literal: own_consts.get(&(None, c.name.clone())).cloned().flatten(),
                         });
                     }
                     simple_parser::ast::Node::Static(s) => {
@@ -717,6 +726,7 @@ pub(crate) fn build_import_map(
                         items.push(ItemSummary::Data {
                             name: s.name.clone(),
                             mangled,
+                            literal: None,
                         });
                     }
                     simple_parser::ast::Node::Struct(s) => {
@@ -1023,7 +1033,10 @@ pub(crate) fn build_import_map(
                         raw_to_mangled.entry(bare).or_default().push(mangled);
                     }
                 }
-                ItemSummary::Data { name, mangled } => {
+                ItemSummary::Data { name, mangled, literal } => {
+                    if let Some(literal) = literal {
+                        data_literals.insert(mangled.clone(), literal);
+                    }
                     raw_to_mangled.entry(name).or_default().push(mangled.clone());
                     data_exports.insert(mangled);
                 }
@@ -1574,6 +1587,7 @@ pub(crate) fn build_import_map(
         enum_runtime_names,
         enum_runtime_collision,
         data_exports,
+        data_literals,
         fn_arities,
         fn_return_types,
     }

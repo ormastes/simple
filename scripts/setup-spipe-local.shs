@@ -6,8 +6,9 @@ case "$(uname -s 2>/dev/null)" in MINGW*|MSYS*|CYGWIN*) MSYS=winsymlinks:natives
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 if ROOT="$(git -C "$SCRIPT_DIR/.." rev-parse --show-toplevel 2>/dev/null)"; then
-  :
+  IN_GIT=1
 else
+  IN_GIT=0
   ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
 fi
 # Expand only the documented home prefix; never evaluate path contents.
@@ -18,11 +19,115 @@ expand_home() {
     *) printf '%s\n' "$1" ;;
   esac
 }
-COMMON_HOME=$(expand_home "${SPIPE_HOME:-$HOME/.spipe}")
-PRIVATE_HOME=$(expand_home "${SPIPE_WORKSPACE:-$HOME/spipe}")
+# This pre-SDK bootstrap wrapper uses the existing host JSON parser rather
+# than mistaking an arbitrary nested string for a package identity.
+if ! command -v jq >/dev/null 2>&1; then
+  echo "setup-spipe-local: jq is required to validate the core package manifest during bootstrap" >&2
+  exit 3
+fi
+is_spipe_identity() {
+  [ -f "$1/package.json" ] &&
+    jq -e -s 'length == 1 and (.[0] | type == "object" and .name == "@simple-lang/spipe")' "$1/package.json" >/dev/null 2>&1
+}
+is_spipe_core() {
+  is_spipe_identity "$1" && [ -f "$1/scripts/setup-local-knowledge.sh" ]
+}
+# Resolve existing symlinked ancestors even when the final directory is absent.
+physical_path() {
+  if [ -d "$1" ]; then (CDPATH= cd -- "$1" && pwd -P); return; fi
+  if [ -e "$1" ] || [ -L "$1" ]; then return 1; fi
+  parent=$(dirname -- "$1")
+  [ "$parent" != "$1" ] || return 1
+  base=$(basename -- "$1")
+  case "$base" in .|..) echo "setup-spipe-local: normalize explicit paths first" >&2; return 1;; esac
+  parent_path=$(physical_path "$parent") || return 1
+  case "$parent_path" in /|//) printf '/%s\n' "$base" ;; *) printf '%s/%s\n' "$parent_path" "$base" ;; esac
+}
+require_distinct_roots() {
+  core_path=$(physical_path "$1") || exit 3
+  private_path=$(physical_path "$2") || exit 3
+  case "$core_path" in /|//) echo "setup-spipe-local: filesystem root cannot be core" >&2; exit 3 ;; esac
+  case "$private_path" in /|//) echo "setup-spipe-local: filesystem root cannot be private workspace" >&2; exit 3 ;; esac
+  case "$private_path/" in "$core_path/"*) echo "setup-spipe-local: private workspace is inside core" >&2; exit 3;; esac
+  case "$core_path/" in "$private_path/"*) echo "setup-spipe-local: core is inside private workspace" >&2; exit 3;; esac
+  if is_spipe_identity "$2"; then
+    echo "setup-spipe-local: private workspace contains legacy core; migrate existing data explicitly" >&2
+    exit 3
+  fi
+}
+# A recorded project gitlink is an authority pin, not a home fallback.
+# Never create a global route inside it or silently replace its revision.
+PINNED_ROUTE=""
+PINNED_OID=""
+for relative in .spipe/common .spipe/spipe .spipe/spipe_project .spipe; do
+  [ "$IN_GIT" -eq 1 ] || continue
+  all_records=$(git -C "$ROOT" ls-files --stage -- "$relative") || exit 3
+  records=$(printf '%s\n' "$all_records" | awk -F '\t' -v path="$relative" '$2 == path { print $1 }')
+  [ -n "$records" ] || continue
+  gitlinks=$(printf '%s\n' "$records" | awk '$1 == "160000" {print $2 " " $3}')
+  [ -n "$gitlinks" ] || continue
+  count=$(printf '%s\n' "$gitlinks" | wc -l | tr -d ' ')
+  oid=$(printf '%s\n' "$gitlinks" | awk '$2 == "0" {print $1}')
+  if [ "$count" != 1 ] || [ -z "$oid" ] || [ -n "$PINNED_ROUTE" ]; then
+    echo "setup-spipe-local: ambiguous or unresolved project common gitlink; preserve recorded pins" >&2
+    exit 3
+  fi
+  PINNED_ROUTE="$relative"
+  PINNED_OID="$oid"
+done
+if [ -n "$PINNED_ROUTE" ]; then
+  pinned="$ROOT/$PINNED_ROUTE"
+  if [ -L "$ROOT/.spipe" ] || [ -L "$pinned" ] || [ -L "$pinned/.git" ]; then
+    echo "setup-spipe-local: recorded common gitlink is a symlink; preserve and repair explicitly" >&2
+    exit 3
+  fi
+  pinned_private=$(expand_home "${SPIPE_WORKSPACE:-$HOME/.spipe}")
+  if [ -z "${SPIPE_HOME:-}" ] && [ -z "${SPIPE_WORKSPACE:-}" ] && is_spipe_core "$HOME/.spipe" && ! is_spipe_core "$HOME/spipe"; then
+    pinned_private="$HOME/spipe"
+  fi
+  require_distinct_roots "$pinned" "$pinned_private"
+  needs_checkout=1
+  if [ -e "$pinned/.git" ]; then
+    dirty=$(git -C "$pinned" status --porcelain=v1 --untracked-files=all) || exit 3
+    if [ -n "$dirty" ]; then
+      echo "setup-spipe-local: recorded common checkout is dirty; preserve it before setup" >&2
+      exit 3
+    fi
+    current=$(git -C "$pinned" rev-parse HEAD) || exit 3
+    if [ "$current" = "$PINNED_OID" ]; then
+      needs_checkout=0
+    else
+      including_ignored=$(git -C "$pinned" status --porcelain=v1 --untracked-files=all --ignored=matching) || exit 3
+      if [ -n "$including_ignored" ]; then
+        echo "setup-spipe-local: changing recorded common pin could overwrite ignored local content; preserve it" >&2
+        exit 3
+      fi
+    fi
+  fi
+  if [ "$needs_checkout" -eq 1 ]; then
+    git -C "$ROOT" submodule update --init --checkout -- "$PINNED_ROUTE" || exit 3
+  fi
+  actual=$(git -C "$pinned" rev-parse HEAD) || exit 3
+  if [ "$actual" != "$PINNED_OID" ] || ! is_spipe_core "$pinned"; then
+    echo "setup-spipe-local: recorded common pin or package identity is invalid" >&2
+    exit 3
+  fi
+  SPIPE_HOME="$pinned" SPIPE_WORKSPACE="$pinned_private" exec sh "$pinned/scripts/setup-local-knowledge.sh" --mode project --destination "$ROOT" "$@"
+fi
+
+COMMON_HOME=$(expand_home "${SPIPE_HOME:-$HOME/spipe}")
+PRIVATE_HOME=$(expand_home "${SPIPE_WORKSPACE:-$HOME/.spipe}")
+# Older reversed home layouts are discoverable in place, only when neither
+# root was explicitly selected. Do not move or rewrite their existing data.
+if [ -z "${SPIPE_HOME:-}" ] && [ -z "${SPIPE_WORKSPACE:-}" ] &&
+    ! is_spipe_core "$COMMON_HOME" && is_spipe_core "$HOME/.spipe"; then
+  COMMON_HOME="$HOME/.spipe"
+  PRIVATE_HOME="$HOME/spipe"
+  echo "setup-spipe-local: using existing reversed home layout; migrate explicitly" >&2
+fi
 PRIVATE_ROUTE="$PRIVATE_HOME/common"
 COMMON_ROUTE="$ROOT/.spipe/common"
-if [ -f "$COMMON_HOME/package.json" ] && grep -Eq '"name"[[:space:]]*:[[:space:]]*"@simple-lang/spipe"' "$COMMON_HOME/package.json"; then
+if is_spipe_core "$COMMON_HOME"; then
   link_core() {
     route="$1"
     target="$2"
@@ -35,30 +140,10 @@ if [ -f "$COMMON_HOME/package.json" ] && grep -Eq '"name"[[:space:]]*:[[:space:]
       exit 3
     fi
   }
-  # Resolve existing symlinked ancestors even when the final directory is absent.
-  physical_path() {
-    if [ -d "$1" ]; then (CDPATH= cd -- "$1" && pwd -P); return; fi
-    parent=$(dirname -- "$1")
-    [ "$parent" != "$1" ] || return 1
-    base=$(basename -- "$1")
-    case "$base" in .|..) echo "setup-spipe-local: normalize explicit paths first" >&2; return 1;; esac
-    printf '%s/%s\n' "$(physical_path "$parent")" "$base"
-  }
-  core_path=$(physical_path "$COMMON_HOME")
-  private_path=$(physical_path "$PRIVATE_HOME")
-  case "$private_path/" in "$core_path/"*) echo "setup-spipe-local: private workspace is inside core" >&2; exit 3;; esac
-  case "$core_path/" in "$private_path/"*) echo "setup-spipe-local: core is inside private workspace" >&2; exit 3;; esac
-  if [ -f "$PRIVATE_HOME/package.json" ] && grep -Eq '"name"[[:space:]]*:[[:space:]]*"@simple-lang/spipe"' "$PRIVATE_HOME/package.json"; then
-    echo "setup-spipe-local: private workspace contains legacy core; migrate existing data explicitly" >&2
-    exit 3
-  fi
+  require_distinct_roots "$COMMON_HOME" "$PRIVATE_HOME"
   link_core "$PRIVATE_ROUTE" "$COMMON_HOME"
   link_core "$COMMON_ROUTE" "$PRIVATE_ROUTE"
   SPIPE_HOME="$COMMON_HOME" SPIPE_WORKSPACE="$PRIVATE_HOME" exec sh "$COMMON_HOME/scripts/setup-local-knowledge.sh" --mode project --destination "$ROOT" "$@"
 fi
-if git -C "$ROOT" ls-files --stage -- .spipe/spipe | grep -q '^160000 '; then
-  git -C "$ROOT" submodule update --init -- .spipe/spipe
-  exec sh "$ROOT/.spipe/spipe/scripts/setup-local-knowledge.sh" --mode project --destination "$ROOT" "$@"
-fi
-echo "setup-spipe-local: install canonical common at ${SPIPE_HOME:-$HOME/.spipe}; no usable legacy submodule is recorded" >&2
+echo "setup-spipe-local: install canonical common at ${SPIPE_HOME:-$HOME/spipe}; no usable project common gitlink is recorded" >&2
 exit 3

@@ -481,6 +481,8 @@ Items 1-4 of "What remains" (frontend side):
   replaces the containers before any write.
 - The token interner takes a dictionary born in the running scope
   (`core_token_text_intern_begin_source`, from `lex_init_with_path`).
+  Replaced 2026-12-09 by an owner check on every interned lookup; see
+  "Interner owner follow-ups (2026-12-09)".
 - The streaming surface loop releases the representation frames
   (`representation_parser_release_frames_v1`) and the flat declaration pools'
   contents (`decl_pools_release_parse_scratch_v1`) inside the scope, before
@@ -621,16 +623,20 @@ blocks (45 %). The remaining 55 % is **inferred** from the code to come from
 the same carriers, not measured.
 
 The carriers, per surface (x 4,292 surfaces):
-- `promote_fields`: 44 direct `fields.push(ModuleSurfaceRoot.X(...))`
-  shells.
+- `promote_fields`: 43 direct `fields.push(ModuleSurfaceRoot.X(...))`
+  shells, plus one loop push (`for root in module_surface_manifest_roots_v1(...):
+  fields.push(root)`) that copies the manifest roots' shells into `fields`.
+  (Corrected 2026-12-09: this said 44 direct shells.)
 - `manifest_roots_v1`: 4 base roots, plus one `Texts([...])` per read, plus
   `ManifestPolicy` + `Texts([...])` + 10 `Texts(values)` per policy. Every
   literal `Texts([a, ...])` also allocates a fresh list.
 - **The outer arrays.** `module_surface_promote_fields` ends with
   `rt_transient_heap_promote(fields)` (line 653) and never frees `fields`. Its
-  copy of `manifest_roots_v1`'s array is not freed either. Only
-  `module_surface_promote_roots`, the registry-level path, calls
-  `rt_array_free`, and only on the outer array. So each surface also leaves its
+  copy of `manifest_roots_v1`'s array is not freed either. Only two functions
+  in the file call `rt_array_free`: `module_surface_promote_roots`, the
+  registry-level path, on its outer array only, and
+  `module_surface_promote_scope_sentinel`, on its own probe array. Neither
+  frees a per-surface carrier. So each surface also leaves its
   outer `[ModuleSurfaceRoot]` arrays and their data buffers behind as
   paused-born survivors, beside the enum shells and fresh lists inside them.
 
@@ -666,7 +672,10 @@ the carriers outliving the promote. Two options:
      today.
 
    No enum-shell free extern exists today (only `rt_array_free` /
-   `rt_object_free`), so this needs a new runtime entry. It also frees objects
+   `rt_object_free`), so this needs a new runtime entry. `rt_array_free_deep`
+   is not one: it refuses the whole call when an element is an enum (or a
+   dict, tuple, object, closure or foreign pointer), freeing nothing, so it
+   cannot reclaim an array of `ModuleSurfaceRoot` shells. The new entry also frees objects
    the session owns, and the session must drop them, as it does for
    `rt_array_free` since #15377. Option 2 keeps the batching and the verdict.
 
@@ -716,6 +725,11 @@ Not measured:
   scope the dictionary of an earlier scope": with the bool comparison it FAILs
   (`expected 11 to equal 12`), with the identity it PASSes (5 of 5, seed
   `c51f041049ac5486`).
+  **Corrected 2026-12-09:** owner 0 is not process-lived. With a live build
+  session, an allocation made outside a running scope (none, or paused)
+  belongs to the session and is freed at `rt_session_heap_end`. The owner is
+  now the allocator's signed owner key; see "Interner owner follow-ups
+  (2026-12-09)" below.
 - `decl_pools_release_parse_scratch_v1`'s comment no longer claims more than it
   does: a nil pool gets a fresh `[]`, a native out-of-range read may return 0
   instead of failing, and `module_decl_slots` and the declaration environment
@@ -730,6 +744,8 @@ Not measured:
   against base `e01369285938728b` (`6c1f3b09299` + #15422). `parse:returned
   ok=true errors=0` in both; parse end +1521 against +1522 MiB, highest +2503
   against +2505 MiB. Gate PASS on both (1803 / 2657 MiB budgets).
+  These native numbers are for stage2s built from `6c1f3b09299` plus the
+  patches named, not for the release tip, and each figure is a single run.
 
 ## The 601 -> 864 MiB `loop:done` -> `registry:done` step is the checkout path, not a commit (2026-12-08)
 
@@ -787,3 +803,86 @@ Consequences:
   40-character pin read +1759 / +1783 (F3, F4). So one build swings about
   400 MiB at parse end with the checkout path alone. The 20 MiB margin of
   F4 under the end budget is a property of that path, not of the build.
+  The `e01369285938728b` figures are single runs of a stage2 built from
+  `6c1f3b09299` plus #15422, not of the release tip.
+
+## Interner owner follow-ups (2026-12-09)
+
+Fable post-merge review of #15422 / #15526.
+
+- **Owner key.** The interner records its dictionary's owner as the
+  allocator's signed owner key, `allocation_owner_key_v1()` (new scalar form
+  of `allocation_owner_identity_v1()`: 0 process, +id transient scope, -id
+  build session; ids never reissued). The scope identity with 0 for none or
+  paused was wrong under a live build session: `track_transient_heap` gives
+  every allocation outside a running scope to the session, which frees it at
+  `rt_session_heap_end`, so an owner-0 dictionary could be reused after its
+  session ended. An invalid key skips interning; reset records the current
+  owner.
+- **Check per lookup.** The owner check moved into `CoreLexer.char_slice`'s
+  interned branch (`core_token_text_intern_claim_v1`), so direct
+  `make_core_lexer` users (`core_reference_tokens_v1`, `outline_lexer`,
+  `lexer.spl`, `run_commands`, `sprof`) can no longer insert into a freed
+  table, and an owner change inside one lexer's life is caught.
+  `core_token_text_intern_begin_source` and its `lex_init_with_path` call are
+  deleted.
+- **Scope ends.** `module_assembly.spl`'s own streaming scope end now calls
+  `core_token_text_intern_reset()`. The other scope ends that do not reset
+  (driver resolver scratch, alias ownership scratch, worker admitted-graph
+  scope, cache-blob serialization) were not shown to run no lexer (only read,
+  not traced by caller); the per-lookup check covers them regardless.
+- Red/green: `test/01_unit/compiler/frontend/token_intern_owner_lifetime_spec.spl`
+  (scope end, session end, reset under a session, same owner keeps its table,
+  paused scope, session allocation window inside a scope) fails 6 of 6 on
+  base `e29f4077340` (e.g. `expected 0 to equal -1`, `expected 10 to equal 4`)
+  and passes 6 of 6 with the change (seed interpreter `c51f041049ac5486`).
+  `parse_scratch_scope_owner_spec.spl` now uses real scopes instead of fake
+  ids 7/11/12 (5 of 5).
+- Byte identity. Base stage2 `07f901c6431300e9` (`e29f4077340`) and fix
+  stage2 `a4db34879455f3eb` (same tree plus this change), both
+  `--full-bootstrap --stop-after-stage2` from seed inputs of the same tree,
+  aarch64. Each compiled the same pinned `e29f4077340` tree
+  (`native-build --target aarch64-unknown-linux-gnu --backend llvm
+  --runtime-bundle core-c-bootstrap --entry-closure --mode dynload
+  src/app/test_runner_new/main.spl`, `SIMPLE_FILE_WORKERS=0`, 8 MIR shards,
+  fresh cache at one path). 233 of 233 objects and the linked binary are
+  byte-identical. The one SMF part differs in 2 bytes, trailer `platform` /
+  `arch`, which also differ between two base runs:
+  `smf_trailer_platform_arch_nondeterministic_2026-12-09.md`.
+- Parse RSS, same binaries, one checkout
+  (`/home/yoon/dev/simple-lexer-intern-base-20261209`, 48 characters), runs
+  base, fix, fix, base, `swap_kib=0`:
+  - `test_runner_new` (505 rows, gate PASS on all four): parse end growth
+    base 114,096 / 114,436 KiB, fix 114,108 / 114,620 KiB; highest base
+    220,880 / 220,988, fix 220,880 / 220,936. Parse wall time base 32.65 /
+    33.05 s, fix 33.35 / 33.77 s (+2 %, the per-lookup owner call is the
+    likely cost; not measured apart).
+  - Full CLI: phase 2 not reached, so the parse-phase gate could not judge
+    it. On the `e29f4077340` pin all four runs stop in phase 1 on the same
+    parse error (`src/lib/gc_async_mut/ui/gui_content_renderer.spl:1384:25:
+    expected ), got Ident`), base and fix alike. On a `5af46195328` pin (the
+    record's tree, before that file changed; 51-character path
+    `/home/yoon/dev/simple-lexer-intern-pin-5af46195328`) all four are
+    OOM-killed by the 12 GB cgroup right after
+    `phase1:load_sources:interface_index:done`, base and fix alike: the
+    `SIMPLE_FILE_WORKERS=0` route keeps the whole program in one process.
+    The cap was not raised.
+  - Phase 1, full CLI. `e29f4077340` pin: peak base 847,472 / 847,548 KiB,
+    fix 848,740 / 849,876 KiB. The ~2 MiB difference is a constant offset
+    from the first phase line to file 4,346 of 4,347, not per-file growth,
+    and it does not reproduce on the `5af46195328` pin:
+    `interface_index:done` base 838,264 / 839,976 KiB, fix 839,856 /
+    838,716 KiB.
+  - Route: the default per-file worker pool could not run with these
+    stage2s. `native-build --entry <file> ...` (and the positional form)
+    failed in every worker child with `ERROR: file not found: --entry` /
+    `--target` and `Core commands unavailable: generated CLI surface is
+    stale`, base and fix alike, so all runs above used
+    `SIMPLE_FILE_WORKERS=0`. Their figures are not comparable with this
+    record's earlier per-file-route figures.
+  - Seed interpreter, lexing an unchanged 165,680-token file 10 times
+    (`core_reference_tokens_v1`): base 14.32 / 13.81 s, fix 14.24 / 13.87 s.
+- `parse_phase_rss_budget.shs`: `--checkout <dir>` puts `[checkout path
+  length <n>: <dir>]` on the PASS/FAIL line (`[... unrecorded]` and a NOTE
+  without it); `--compare <base.log> <dir> <fix.log> <dir>` is an ERROR when
+  the lengths differ. Budgets unchanged; selftest 43 fixtures.

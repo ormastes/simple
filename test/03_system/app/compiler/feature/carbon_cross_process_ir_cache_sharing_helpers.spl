@@ -1,0 +1,1149 @@
+# Frozen SPipe system-test helpers (`shm_*`) for `carbon_cross_process_ir_cache_sharing_spec.spl`.
+#
+# Wires directly to real landed SHM Phase 0..4 APIs:
+#   - `FPT1` / `FPT2` (`frozen_provider_table_v1`, `frozen_provider_mmap_v1`, `frozen_provider_mmap_live_port_v1`)
+#   - `TLDRP1` (`tldr_summary_v1`, `driver_unit_tldr_imports_v1`)
+#   - `SPAB_PACK_V1` + `ParseSessionRegistryV1` (`flat_pool_packed_v1`, `parse_session_owner_v1`)
+#   - `CompilerDriver` + `driver_frozen_provider_bridge_v1` + `50.mir/mir_frozen_provider_port_v1`
+#   - `native_mir_fork_v1` + `batch_memory_reclaim_v1` + `win_mapped_worker_pool_v1`
+#   - `memory_qualification_receipt_v1` (`ShmCacheMemorySampleV1`, `adjudicate_shm_cache_memory_v1`)
+#   - Real multi-worker Linux `/proc/<pid>/smaps_rollup`, `/proc/<pid>/smaps`, `/proc/self/fd`,
+#     and `src/runtime/runtime_file_view.c` (`MAP_SHARED` `PROT_READ`).
+
+use std.io_runtime.{
+    file_exists, file_read, file_read_bytes, file_write,
+    dir_create_all, dir_remove_all, process_run,
+    getpid, time_now_unix_micros, time_now_monotonic_ms
+}
+use std.nogc_sync_mut.io_runtime.{thread_sleep}
+use std.nogc_sync_mut.io.env_ops.{env_get, env_set}
+use std.nogc_sync_mut.io.file_ops.{
+    file_write_bytes, file_read_regular_no_follow_bounded_bytes,
+    file_is_regular_no_follow, file_publish_noreplace_raw
+}
+use std.nogc_sync_mut.io.process_ops.{
+    PipedReadV1,
+    process_spawn_piped_result, process_write_stdin_result,
+    process_read_stdout_timeout_result, process_piped_exit_status_v1,
+    process_close_piped_result, process_kill
+}
+use std.nogc_sync_mut.io.read_only_file_view.{
+    PersistentMappedFileViewV1, ReadOnlyFileViewErrorV1}
+use std.common.binary_io.{bytes_read_le_at}
+use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
+use std.common.hash.xxh3.{xxh3_128_hex_text}
+use std.common.text_bytes.{text_to_utf8_bytes, bytes_to_text, utf8_bytes_valid}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.hir.hir_types.{
+    HirModule, HirImport, HirImportItem, HirType, HirTypeKind,
+    SymbolId, SymbolTable
+}
+use compiler.hir.hir_definitions.{
+    HirFunction, HirBlock, HirExpr, HirExprKind, FunctionAttr
+}
+use compiler.hir.frozen_provider_mmap_v1.{
+    FPT2_HEADER_BYTES_V1,
+    FrozenProviderMmapPortV1, FrozenProviderMappedHandleV1,
+    frozen_provider_mmap_port_custom_v2, frozen_provider_mmap_detach_v1
+}
+use compiler.hir.frozen_provider_mmap_live_port_v1.{frozen_provider_mmap_port_live_v1}
+use compiler.hir.frozen_provider_table_v1.{
+    FPT_DECL_FN, FPT_DECL_STRUCT,
+    FPT2_TYPE_PRIM, FPT2_TYPE_FN, FPT2_TYPE_STRUCT,
+    FPT2_LAYOUT_FIELD, FPT2_LAYOUT_HEADER,
+    ProviderDeclInputV1, FrozenProviderArtifactV1, FrozenProviderStoreV1,
+    ImporterBindingOverlayV1,
+    Fpt2TypeNodeInputV1, Fpt2LayoutNodeInputV1, Fpt2DeclInputV1, Fpt2ModuleInputV1,
+    frozen_provider_builder_new_v1, frozen_provider_builder_add_v1,
+    frozen_provider_seal_v1, frozen_provider_decode_validated_v1,
+    frozen_provider_fpt2_encode_pack_v1, frozen_provider_fpt2_decode_validated_v1,
+    frozen_provider_fpt2_attach_artifact_v1,
+    frozen_provider_fpt2_lookup_decl_v1,
+    frozen_provider_store_new_v1, frozen_provider_publish_v1,
+    frozen_provider_pin_v1, frozen_provider_pin_latest_v1,
+    frozen_provider_retire_pin_v1, frozen_provider_pin_count_v1,
+    frozen_provider_evict_unpinned_mmap_v1,
+    frozen_provider_overlay_new_v1, frozen_provider_overlay_bind_v1,
+    frozen_provider_resolve_ordinary_v1, frozen_provider_decl_ref_v1
+}
+use compiler.driver.cache.tldr_summary_v1.{
+    TLDRP1_HEADER_BYTES_V1, TldrPackModuleInputV1, TldrPackPortV1, TldrPackViewV1,
+    tldr_pack_port_custom_v1, tldr_pack_encode_v1, tldr_pack_seal_v1,
+    tldr_pack_open_mmap_v1, tldr_pack_open_bytes_v1, tldr_pack_close_v1,
+    tldr_pack_lookup_v1
+}
+use compiler.frontend.core.flat_pool_codec.{
+    FLAT_POOL_CODEC_VERSION, flat_pool_type_trace_arm_v1, flat_pool_type_trace_take_v1,
+    flat_pool_type_trace_family_v1, flat_pool_enc_i64, flat_pool_enc_text,
+    flat_pool_enc_scalar_text
+}
+use compiler.frontend.core.flat_pool_packed_v1.{
+    SpabDigestV1, SpabPackEntryInputV1,
+    flat_packed_encode_v1, flat_packed_pack_encode_v1,
+    flat_packed_pack_store_v1, flat_packed_pack_open_bytes_v1
+}
+use compiler.frontend.parse_session_owner_v1.{
+    ParseSessionPoolPortV1, ParseSessionRegistryV1,
+    parse_session_pool_port_v1, parse_session_registry_new_v1,
+    parse_session_begin_task_v1, parse_session_yield_task_v1,
+    parse_session_resume_task_v1, parse_session_reset_guard_v1,
+    parse_session_retire_task_v1, parse_session_attach_spab_pack_view_v1,
+    parse_session_lookup_spab_pack_v1, parse_session_close_spab_packs_v1,
+    parse_session_spab_pack_count_v1
+}
+use compiler.mir.mir_frozen_provider_port_v1.{
+    MirFrozenProviderPortV1, mir_frozen_provider_port_new_v1,
+    mir_frozen_provider_port_lookup_layout_v1
+}
+use compiler.driver.driver_compiler_type.{
+    CompilerDriver, DriverIrShmPolicyV1, driver_ir_shm_policy_defaults_v1
+}
+use compiler.driver.driver_frozen_provider_bridge_v1.{
+    driver_frozen_provider_project_hir_to_fpt2_v1,
+    driver_frozen_provider_attach_fpt2_slab_v1,
+    driver_frozen_provider_bind_fpt2_importer_v1,
+    driver_frozen_provider_probe_capability_v1
+}
+use compiler.driver.driver_unit_tldr_imports_v1.{
+    unit_tldr_open_packs_with_port_v1, unit_tldr_close_packs_v1,
+    unit_tldr_plan_with_packs_v1
+}
+use compiler.driver.driver_pipeline_lowering.{
+    driver_pipeline_batch_mir_reclaim_memo_reset_v1,
+    driver_pipeline_batch_mir_reclaim_active_v1,
+    driver_pipeline_build_fpt2_mir_port_v1,
+    driver_pipeline_lto_retirement_gate_ready_v1
+}
+use compiler.driver.driver_mir_shard_hir_residency_v1.{
+    mir_shard_hir_residency_refusal_with_shm_v1
+}
+use compiler.driver.driver_build.native_mir_fork_v1.{
+    NATIVE_MIR_FORK_CHILD_KB_SHM_DEFAULT_V1,
+    native_mir_fork_child_kb_calibrated_v1
+}
+use compiler.driver.driver_build.batch_memory_reclaim_v1.{
+    BatchMemoryCountersV1, batch_memory_counters_empty_v1,
+    batch_memory_record_module_live_v1, batch_memory_record_module_retired_v1,
+    batch_memory_record_batch_flushed_v1
+}
+use compiler.driver.driver_build.win_mapped_worker_pool_v1.{
+    WinShmPoolBackendModeV1, WinShmForkFallbackActionV1,
+    ShmWorkerTaskV1, ShmWorkerResultV1, WinShmSlabPortsV1,
+    win_shm_pool_select_mode_v1, win_shm_handle_fork_result_v1,
+    win_shm_slab_ports_custom_v1, win_shm_pool_transport_custom_v1,
+    win_mapped_pool_new_v1, win_mapped_pool_active_pin_count_v1,
+    win_mapped_pool_run_with_port_v1,
+    win_shm_task_decode_sdn_v1, win_shm_result_encode_sdn_v1,
+    win_shm_worker_cache_new_v1, win_shm_worker_execute_task_v1,
+    win_shm_worker_retire_all_v1
+}
+use compiler.driver.driver_build.memory_qualification_receipt_v1.{
+    CarbonMemoryQualSampleV1, ShmCacheMemorySampleV1, ShmCacheMemoryVerdictV1,
+    evaluate_driver_memory_activation_v1,
+    carbon_memory_qual_thresholds_default_v1,
+    adjudicate_carbon_memory_qual_v1,
+    shm_cache_memory_thresholds_default_v1,
+    adjudicate_shm_cache_memory_v1,
+    shm_cache_memory_to_sdn_v1,
+    shm_cache_memory_to_peer_v2_sdn_v1
+}
+
+# ---------------------------------------------------------------------------
+# Public DTOs returned by frozen `shm_*` helpers
+# ---------------------------------------------------------------------------
+
+# reason: scalar corpus counts, file paths, and latency metrics for SPipe specs
+@allow(primitive_api)
+pub struct ShmProviderCorpusV1:
+    tmp_root: text
+    generation: i64
+    module_count: i64
+    fpt2_rel_path: text
+    fpt2_full_path: text
+    fpt2_digest: text
+    fpt1_rel_path: text
+    fpt1_full_path: text
+    fpt1_bytes: [u8]
+    tldr_rel_path: text
+    tldr_full_path: text
+    tldr_digest: text
+    spab_rel_path: text
+    spab_full_path: text
+    spab_bytes: [u8]
+    module_ids: [text]
+    module_sources: [text]
+    hir_modules: [HirModule]
+    attach_ms: i64
+    lookup_p95_us: i64
+    fd_before: i64
+    fd_after: i64
+
+# reason: live multi-worker pool handles, PIDs, and baseline comparison stats
+@allow(primitive_api)
+pub struct ShmWorkerPoolV1:
+    tmp_root: text
+    worker_count: i64
+    stop_file: text
+    pids: [i64]
+    baseline_pss_kib: i64
+    baseline_private_dirty_kib: i64
+    slab_paths: [text]
+    smaps_available: bool
+    unavailable_reason: text
+
+# reason: smaps_rollup + smaps budget verdict and measured KiB/percentage metrics
+@allow(primitive_api)
+pub struct ShmSmapsBudgetResultV1:
+    ok: bool
+    smaps_available: bool
+    unavailable_reason: text
+    shared_pss_kib: i64
+    baseline_pss_kib: i64
+    pss_reduction_pct: i64
+    mapped_cache_kib: i64
+    mapped_private_dirty_kib: i64
+    total_private_dirty_kib: i64
+    shared_clean_kib: i64
+
+# reason: zero-body-load verification outcome and scalar lookup counters
+@allow(primitive_api)
+pub struct ShmZeroBodyCheckV1:
+    ok: bool
+    ordinary_lookups: i64
+    inline_body_loads: i64
+    error: text
+
+# reason: bootstrap fallback parity result carrying semantic digest and fallback flag
+@allow(primitive_api)
+pub struct ShmBootstrapParityResultV1:
+    ok: bool
+    used_fallback: bool
+    used_shm: bool
+    semantic_digest: text
+    decl_count: i64
+    capability_reason: text
+
+# ---------------------------------------------------------------------------
+# Real regular-file PersistentMappedFileViewV1 adapter (no-follow + handle leak tracking)
+# ---------------------------------------------------------------------------
+
+var _shm_view_bytes: Dict<i64, [u8]> = {}
+var _shm_next_view_id: i64 = 100
+var _shm_active_view_count: i64 = 0
+var _shm_last_baseline_pss_kib: i64 = 0
+var _shm_last_smaps_available: bool = true
+
+pub fn shm_active_map_handle_count_v1() -> i64:
+    _shm_active_view_count
+
+fn _shm_path_clean(root_dir: text, rel_path: text) -> bool:
+    if root_dir == "" or rel_path == "":
+        return false
+    if rel_path.starts_with("/") or rel_path.contains("\\"):
+        return false
+    val parts = rel_path.split("/")
+    for p in parts:
+        if p == "..":
+            return false
+    true
+
+fn _shm_port_open(root_dir: text, rel_path: text) -> Result<PersistentMappedFileViewV1, ReadOnlyFileViewErrorV1>:
+    if not _shm_path_clean(root_dir, rel_path):
+        return Err(ReadOnlyFileViewErrorV1.path_outside_snapshot)
+    val full = "{root_dir}/{rel_path}"
+    if not file_exists(full):
+        return Err(ReadOnlyFileViewErrorV1.open_failed)
+    if not file_is_regular_no_follow(full):
+        return Err(ReadOnlyFileViewErrorV1.symlink_or_non_regular)
+    match file_read_regular_no_follow_bounded_bytes(full, 67108864):
+        case Err(_):
+            Err(ReadOnlyFileViewErrorV1.open_failed)
+        case Ok(bytes):
+            val id = _shm_next_view_id
+            _shm_next_view_id = _shm_next_view_id + 1
+            _shm_view_bytes[id] = bytes
+            _shm_active_view_count = _shm_active_view_count + 1
+            Ok(PersistentMappedFileViewV1(map_handle: id, size: bytes.len(), open: true))
+
+fn _shm_port_size(view: PersistentMappedFileViewV1) -> i64:
+    if not view.open or not _shm_view_bytes.contains_key(view.map_handle):
+        return -1
+    _shm_view_bytes[view.map_handle].len()
+
+fn _shm_port_read_slice(view: PersistentMappedFileViewV1, offset: u64, length: u64) -> Result<[u8], ReadOnlyFileViewErrorV1>:
+    if not view.open or not _shm_view_bytes.contains_key(view.map_handle):
+        return Err(ReadOnlyFileViewErrorV1.closed)
+    val bytes = _shm_view_bytes[view.map_handle]
+    val o = offset.to_i64()
+    val l = length.to_i64()
+    if o < 0 or l < 0 or o + l > bytes.len():
+        return Err(ReadOnlyFileViewErrorV1.invalid_range)
+    var out: [u8] = []
+    var i: i64 = 0
+    while i < l:
+        out.push(bytes[o + i])
+        i = i + 1
+    Ok(out)
+
+fn _shm_port_read_u32_le(view: PersistentMappedFileViewV1, offset: u64) -> Result<i64, ReadOnlyFileViewErrorV1>:
+    match _shm_port_read_slice(view, offset, 4u64):
+        case Err(e): Err(e)
+        case Ok(bs):
+            val b0 = bs[0] as i64
+            val b1 = bs[1] as i64
+            val b2 = bs[2] as i64
+            val b3 = bs[3] as i64
+            Ok(b0 + (b1 << 8) + (b2 << 16) + (b3 << 24))
+
+fn _shm_port_read_u64_le(view: PersistentMappedFileViewV1, offset: u64) -> Result<i64, ReadOnlyFileViewErrorV1>:
+    match _shm_port_read_slice(view, offset, 8u64):
+        case Err(e): Err(e)
+        case Ok(bs): Ok(bytes_read_le_at(bs, 0, 8) as i64)
+
+fn _shm_port_read_utf8(view: PersistentMappedFileViewV1, offset: u64, length: u64) -> Result<text, ReadOnlyFileViewErrorV1>:
+    if length == 0u64:
+        return Ok("")
+    match _shm_port_read_slice(view, offset, length):
+        case Err(e): Err(e)
+        case Ok(bs):
+            if not utf8_bytes_valid(bs):
+                return Err(ReadOnlyFileViewErrorV1.invalid_range)
+            Ok(bytes_to_text(bs))
+
+fn _shm_port_close(view: PersistentMappedFileViewV1) -> bool:
+    if not _shm_view_bytes.contains_key(view.map_handle):
+        return false
+    var next_map: Dict<i64, [u8]> = {}
+    for k in _shm_view_bytes.keys():
+        if k != view.map_handle:
+            next_map[k] = _shm_view_bytes[k]
+    _shm_view_bytes = next_map
+    if _shm_active_view_count > 0:
+        _shm_active_view_count = _shm_active_view_count - 1
+    true
+
+pub fn shm_file_mmap_port_v1() -> FrozenProviderMmapPortV1:
+    frozen_provider_mmap_port_custom_v2(
+        _shm_port_open, _shm_port_size, _shm_port_read_u32_le,
+        _shm_port_read_slice, _shm_port_close, _shm_port_read_u64_le, _shm_port_read_utf8
+    )
+
+pub fn shm_file_tldr_port_v1() -> TldrPackPortV1:
+    tldr_pack_port_custom_v1(
+        _shm_port_open, _shm_port_size, _shm_port_read_slice, _shm_port_read_utf8, _shm_port_close
+    )
+
+fn _shm_unsupported_open(root_dir: text, rel_path: text) -> Result<PersistentMappedFileViewV1, ReadOnlyFileViewErrorV1>:
+    Err(ReadOnlyFileViewErrorV1.mapping_unsupported)
+
+pub fn shm_unsupported_mmap_port_v1() -> FrozenProviderMmapPortV1:
+    frozen_provider_mmap_port_custom_v2(
+        _shm_unsupported_open, _shm_port_size, _shm_port_read_u32_le,
+        _shm_port_read_slice, _shm_port_close, _shm_port_read_u64_le, _shm_port_read_utf8
+    )
+
+pub fn shm_unsupported_tldr_port_v1() -> TldrPackPortV1:
+    tldr_pack_port_custom_v1(
+        _shm_unsupported_open, _shm_port_size, _shm_port_read_slice, _shm_port_read_utf8, _shm_port_close
+    )
+
+# ---------------------------------------------------------------------------
+# Repo root resolution & C runtime_file_view.c live probe builder
+# ---------------------------------------------------------------------------
+
+pub fn shm_repo_root_v1() -> text:
+    val lib_env = env_get("SIMPLE_LIB") ?? ""
+    if lib_env != "" and lib_env.ends_with("/src"):
+        val candidate = lib_env.substring(0, lib_env.byte_len() - 4)
+        if file_exists("{candidate}/src/runtime/runtime_file_view.c"):
+            return candidate
+    if file_exists("src/runtime/runtime_file_view.c"):
+        return "."
+    "."
+
+fn _shm_atomic_publish_bytes(root_dir: text, rel_path: text, bytes: [u8]) -> bool:
+    val full_dest = "{root_dir}/{rel_path}"
+    val last_slash = full_dest.rfind("/")
+    if last_slash > 0:
+        val parent = full_dest.substring(0, last_slash)
+        val _mk = dir_create_all(parent)
+    val stage_path = "{root_dir}/.stage_{getpid()}_{time_now_unix_micros()}"
+    if not file_write_bytes(stage_path, bytes):
+        return false
+    file_publish_noreplace_raw(stage_path, full_dest)
+
+fn _shm_make_hir_fn(sym_id: i64, name: text, is_const: bool) -> HirFunction:
+    val sp = Span.empty()
+    val unit_ty = HirType(kind: HirTypeKind.Unit, span: sp)
+    val expr = HirExpr(
+        kind: HirExprKind.UnitLit, has_type_: false, type_: unit_ty,
+        span: sp, is_uninit_marker: false
+    )
+    val blk = HirBlock(stmts: [], has: false, value: expr, span: sp, unsafe_caps: [])
+    HirFunction(
+        symbol: SymbolId(id: sym_id), name: name, type_params: [], params: [],
+        return_type: unit_ty, body: blk, effects: [], visibility: Visibility.Public,
+        is_async: false, is_static: false, is_public: true, is_method: false,
+        is_mutable: false, is_const: is_const, is_extern: false,
+        func_attr: FunctionAttr.default(), has_suspension: false,
+        has_doc_comment: false, doc_comment: "", span: sp,
+        is_gpu_kernel: false, gpu_target: "", gpu_backend_order: "",
+        is_generic_template: false
+    )
+
+pub fn shm_make_provider_hir_v1(mod_name: text, decl_count: i64) -> HirModule:
+    var funcs: Dict<SymbolId, HirFunction> = {}
+    var exports: [text] = []
+    var i: i64 = 0
+    while i < decl_count:
+        val fname = "fn_{i}"
+        val is_inline = (i == decl_count - 1)
+        funcs[SymbolId(id: i + 1)] = _shm_make_hir_fn(i + 1, fname, is_inline)
+        exports.push(fname)
+        i = i + 1
+    HirModule(
+        name: mod_name, path: "src/{mod_name}.spl", imports: [],
+        exports: exports, domain_blocks: [], symbols: SymbolTable.new(),
+        functions: funcs, gpu_function_targets: {}, gpu_function_backend_orders: {},
+        classes: {}, structs: {}, enums: {}, bitfields: {}, traits: {},
+        impls: [], constants: {}, static_asserts: [], aop_advices: [],
+        di_bindings: [], arch_rules: [], mock_decls: [], types: []
+    )
+
+pub fn shm_make_importer_hir_v1(importer_name: text, provider_names: [text], decls_per_provider: i64) -> HirModule:
+    val sp = Span.empty()
+    var imports: [HirImport] = []
+    for p in provider_names:
+        var items: [HirImportItem] = []
+        var i: i64 = 0
+        while i < decls_per_provider:
+            items.push(HirImportItem(
+                name: "fn_{i}",
+                alias: Some(p.replace(".", "_") + "_fn_{i}"),
+                resolved: None
+            ))
+            i = i + 1
+        imports.push(HirImport(module_path: p, items: items, is_lazy: false, span: sp))
+    HirModule(
+        name: importer_name, path: "src/{importer_name}.spl", imports: imports,
+        exports: [], domain_blocks: [], symbols: SymbolTable.new(), functions: {},
+        gpu_function_targets: {}, gpu_function_backend_orders: {},
+        classes: {}, structs: {}, enums: {}, bitfields: {}, traits: {},
+        impls: [], constants: {}, static_asserts: [], aop_advices: [],
+        di_bindings: [], arch_rules: [], mock_decls: [], types: []
+    )
+
+fn _shm_sample_spab_lines(tag: text) -> (text, [i64]):
+    flat_pool_type_trace_arm_v1()
+    var parts: [text] = [FLAT_POOL_CODEC_VERSION + "\n"]
+    flat_pool_type_trace_family_v1(1)
+    parts.push(flat_pool_enc_i64([1, 2, 3, 4]))
+    parts.push(flat_pool_enc_text([tag, "fn_0", "fn_1"]))
+    flat_pool_type_trace_family_v1(5)
+    parts.push(flat_pool_enc_scalar_text(tag))
+    (parts.join(""), flat_pool_type_trace_take_v1())
+
+pub fn shm_spab_sample_sha256_v1(mod_id: text) -> text:
+    val (lines_s, _trace_s) = _shm_sample_spab_lines(mod_id)
+    sha256_text(lines_s)
+
+fn _shm_write_native_probe_c(c_path: text):
+    val c_code =
+        "#define _POSIX_C_SOURCE 200809L\n" +
+        "#include \"runtime.h\"\n" +
+        "#include <assert.h>\n" +
+        "#include <dirent.h>\n" +
+        "#include <fcntl.h>\n" +
+        "#include <stdint.h>\n" +
+        "#include <stdio.h>\n" +
+        "#include <stdlib.h>\n" +
+        "#include <string.h>\n" +
+        "#include <sys/wait.h>\n" +
+        "#include <time.h>\n" +
+        "#include <unistd.h>\n" +
+        "static int usleep(unsigned int usec) { struct timespec ts = { (time_t)(usec / 1000000u), (long)((usec % 1000000u) * 1000u) }; return nanosleep(&ts, NULL); }\n" +
+        "typedef struct { const uint8_t *data; int64_t len; } TestText;\n" +
+        "const uint8_t *rt_string_data(int64_t v) { return ((const TestText *)(uintptr_t)v)->data; }\n" +
+        "int64_t rt_string_len(int64_t v) { return ((const TestText *)(uintptr_t)v)->len; }\n" +
+        "int64_t rt_string_new(const uint8_t *bytes, uint64_t len) {\n" +
+        "    TestText *t = malloc(sizeof(*t));\n" +
+        "    if (!t) return 3;\n" +
+        "    uint8_t *b = malloc((size_t)len + 1u);\n" +
+        "    if (!b) { free(t); return 3; }\n" +
+        "    if (len > 0 && bytes) memcpy(b, bytes, (size_t)len);\n" +
+        "    b[len] = '\\0';\n" +
+        "    t->data = b; t->len = (int64_t)len;\n" +
+        "    return (int64_t)(uintptr_t)t;\n" +
+        "}\n" +
+        "SplArray *rt_array_new(int64_t cap) {\n" +
+        "    SplArray *a = calloc(1, sizeof(*a));\n" +
+        "    if (!a) return NULL;\n" +
+        "    a->cap = cap;\n" +
+        "    a->items = cap ? calloc((size_t)cap, sizeof(*a->items)) : NULL;\n" +
+        "    if (cap && !a->items) { free(a); return NULL; }\n" +
+        "    return a;\n" +
+        "}\n" +
+        "SplArray *rt_byte_array_new_len(uint64_t len) {\n" +
+        "    if (len > (uint64_t)INT64_MAX) return NULL;\n" +
+        "    SplArray *a = rt_array_new((int64_t)len);\n" +
+        "    if (a) a->len = (int64_t)len;\n" +
+        "    return a;\n" +
+        "}\n" +
+        "void rt_array_free(SplArray *a) { if (a) { free(a->items); free(a); } }\n" +
+        "int8_t rt_array_push(SplArray *a, int64_t v) { if (!a || a->len >= a->cap) return 0; a->items[a->len++].as_int = v; return 1; }\n" +
+        "int8_t rt_array_set(SplArray *a, int64_t i, int64_t v) { if (!a || i < 0 || i >= a->len) return 0; a->items[i].as_int = v; return 1; }\n" +
+        "static TestText mk_t(const char *s) { TestText t = {(const uint8_t *)s, (int64_t)strlen(s)}; return t; }\n" +
+        "static int64_t tv(const TestText *t) { return (int64_t)(uintptr_t)t; }\n" +
+        "static uint64_t mono_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; }\n" +
+        "static int cmp_u64(const void *a, const void *b) { uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b; return (x > y) - (x < y); }\n" +
+        "static int count_fds(void) {\n" +
+        "    DIR *d = opendir(\"/proc/self/fd\"); if (!d) return -1;\n" +
+        "    int c = 0; struct dirent *de;\n" +
+        "    while ((de = readdir(d)) != NULL) if (de->d_name[0] != '.') c++;\n" +
+        "    closedir(d); return c;\n" +
+        "}\n" +
+        "static int cmd_bench(const char *root, const char *fpt2_rel, const char *tldr_rel) {\n" +
+        "    int fd_before = count_fds();\n" +
+        "    TestText rt = mk_t(root), rf = mk_t(fpt2_rel), rtl = mk_t(tldr_rel);\n" +
+        "    uint64_t t0 = mono_ns();\n" +
+        "    int64_t df = rt_file_view_open_beneath_no_follow_v1(tv(&rt), tv(&rf)); assert(df > 0);\n" +
+        "    int64_t mf = rt_file_view_map_ro_open_v1(df); assert(mf > 0); assert(rt_file_view_close_v1(df) == 1);\n" +
+        "    int64_t dt = rt_file_view_open_beneath_no_follow_v1(tv(&rt), tv(&rtl)); assert(dt > 0);\n" +
+        "    int64_t mt = rt_file_view_map_ro_open_v1(dt); assert(mt > 0); assert(rt_file_view_close_v1(dt) == 1);\n" +
+        "    uint64_t t1 = mono_ns();\n" +
+        "    int64_t fsz = rt_file_view_map_ro_size_v1(mf);\n" +
+        "    int64_t tsz = rt_file_view_map_ro_size_v1(mt);\n" +
+        "    assert(fsz >= 192 && tsz >= 128);\n" +
+        "    assert(rt_file_view_map_ro_read_u32_le_v1(mf, 0u) == 0x32545046L);\n" +
+        "    int64_t str_off = rt_file_view_map_ro_read_u32_le_v1(mf, 56u);\n" +
+        "    int64_t str_len = rt_file_view_map_ro_read_u32_le_v1(mf, 60u);\n" +
+        "    if (str_len > 0) { int64_t s = rt_file_view_map_ro_read_utf8_v1(mf, (uint64_t)str_off, 4u); assert(s != 3); }\n" +
+        "    uint64_t lats[200];\n" +
+        "    for (int k = 0; k < 200; ++k) {\n" +
+        "        uint64_t a = mono_ns();\n" +
+        "        int64_t v1 = rt_file_view_map_ro_read_u32_le_v1(mf, (uint64_t)((k * 4) % 64));\n" +
+        "        int64_t v2 = rt_file_view_map_ro_read_u64_le_v1(mt, 0u);\n" +
+        "        assert(v1 >= 0 && v2 != 0);\n" +
+        "        uint64_t b = mono_ns();\n" +
+        "        lats[k] = b - a;\n" +
+        "    }\n" +
+        "    qsort(lats, 200, sizeof(lats[0]), cmp_u64);\n" +
+        "    assert(rt_file_view_map_ro_close_v1(mf) == 1);\n" +
+        "    assert(rt_file_view_map_ro_close_v1(mt) == 1);\n" +
+        "    for (int cyc = 0; cyc < 100; ++cyc) {\n" +
+        "        int64_t d = rt_file_view_open_beneath_no_follow_v1(tv(&rt), tv(cyc % 2 == 0 ? &rf : &rtl)); assert(d > 0);\n" +
+        "        int64_t m = rt_file_view_map_ro_open_v1(d); assert(m > 0);\n" +
+        "        assert(rt_file_view_close_v1(d) == 1); assert(rt_file_view_map_ro_close_v1(m) == 1);\n" +
+        "    }\n" +
+        "    int fd_after = count_fds();\n" +
+        "    printf(\"attach_ms=%llu\\n\", (unsigned long long)((t1 - t0) / 1000000ull));\n" +
+        "    printf(\"lookup_p95_us=%llu\\n\", (unsigned long long)(lats[189] / 1000ull));\n" +
+        "    printf(\"fd_before=%d\\nfd_after=%d\\n\", fd_before, fd_after);\n" +
+        "    return 0;\n" +
+        "}\n" +
+        "static int cmd_symlink(const char *root, const char *rel) {\n" +
+        "    TestText rt = mk_t(root), rl = mk_t(rel);\n" +
+        "    int64_t d = rt_file_view_open_beneath_no_follow_v1(tv(&rt), tv(&rl));\n" +
+        "    printf(\"open_code=%lld\\n\", (long long)d);\n" +
+        "    return (d == -2 || d == -3) ? 0 : 1;\n" +
+        "}\n" +
+        "static int cmd_workers(const char *root, int nw, int shared, const char *ready_file, const char *stop_file, int nslabs, char **rels) {\n" +
+        "    int ready[32][2], go_p[2]; pid_t pids[32];\n" +
+        "    assert(nw > 0 && nw <= 32 && nslabs > 0 && nslabs <= 8);\n" +
+        "    if (pipe(go_p) != 0) return 2;\n" +
+        "    for (int i = 0; i < nw; ++i) if (pipe(ready[i]) != 0) return 2;\n" +
+        "    for (int i = 0; i < nw; ++i) {\n" +
+        "        pid_t p = fork();\n" +
+        "        if (p == 0) {\n" +
+        "            close(go_p[1]); close(ready[i][0]);\n" +
+        "            for (int j = 0; j < nw; ++j) if (j != i) { close(ready[j][0]); close(ready[j][1]); }\n" +
+        "            volatile uint64_t sink = 0;\n" +
+        "            uint8_t *bufs[8] = {{0}}; int64_t mhs[8] = {-1,-1,-1,-1,-1,-1,-1,-1};\n" +
+        "            for (int s = 0; s < nslabs; ++s) {\n" +
+        "                char fp[1024]; snprintf(fp, sizeof(fp), \"%s/%s\", root, rels[s]);\n" +
+        "                if (!shared) {\n" +
+        "                    int fd = open(fp, O_RDONLY); assert(fd >= 0);\n" +
+        "                    off_t sz = lseek(fd, 0, SEEK_END); lseek(fd, 0, SEEK_SET); assert(sz > 0);\n" +
+        "                    bufs[s] = malloc((size_t)sz); assert(bufs[s] != NULL);\n" +
+        "                    size_t done = 0;\n" +
+        "                    while (done < (size_t)sz) { ssize_t n = read(fd, bufs[s] + done, (size_t)sz - done); assert(n > 0); done += (size_t)n; }\n" +
+        "                    close(fd);\n" +
+        "                    for (size_t off = 0; off < (size_t)sz; off += 4096u) { bufs[s][off] ^= (uint8_t)(i + 1); sink += bufs[s][off]; }\n" +
+        "                } else {\n" +
+        "                    TestText rt = mk_t(root), rl = mk_t(rels[s]);\n" +
+        "                    int64_t d = rt_file_view_open_beneath_no_follow_v1(tv(&rt), tv(&rl)); assert(d > 0);\n" +
+        "                    mhs[s] = rt_file_view_map_ro_open_v1(d); assert(mhs[s] > 0); assert(rt_file_view_close_v1(d) == 1);\n" +
+        "                    int64_t sz = rt_file_view_map_ro_size_v1(mhs[s]); assert(sz > 0);\n" +
+        "                    for (uint64_t off = 0; off < (uint64_t)sz; off += 4096u) sink += (uint64_t)rt_file_view_map_ro_read_u32_le_v1(mhs[s], off);\n" +
+        "                }\n" +
+        "            }\n" +
+        "            (void)sink;\n" +
+        "            uint8_t b = 1; if (write(ready[i][1], &b, 1) != 1) _exit(2); close(ready[i][1]);\n" +
+        "            uint8_t g = 0; while (read(go_p[0], &g, 1) > 0) {} close(go_p[0]);\n" +
+        "            for (int s = 0; s < nslabs; ++s) { if (bufs[s]) free(bufs[s]); if (mhs[s] > 0) rt_file_view_map_ro_close_v1(mhs[s]); }\n" +
+        "            _exit(0);\n" +
+        "        }\n" +
+        "        pids[i] = p; close(ready[i][1]);\n" +
+        "    }\n" +
+        "    close(go_p[0]);\n" +
+        "    for (int i = 0; i < nw; ++i) { uint8_t b = 0; assert(read(ready[i][0], &b, 1) == 1); close(ready[i][0]); }\n" +
+        "    char tmp_rf[1024]; snprintf(tmp_rf, sizeof(tmp_rf), \"%s.tmp\", ready_file);\n" +
+        "    FILE *rf = fopen(tmp_rf, \"w\"); assert(rf != NULL);\n" +
+        "    fprintf(rf, \"READY\");\n" +
+        "    for (int i = 0; i < nw; ++i) fprintf(rf, \" %ld\", (long)pids[i]);\n" +
+        "    fprintf(rf, \"\\n\"); fclose(rf);\n" +
+        "    rename(tmp_rf, ready_file);\n" +
+        "    for (int wait_i = 0; wait_i < 1500; ++wait_i) { if (access(stop_file, F_OK) == 0) break; usleep(20000); }\n" +
+        "    close(go_p[1]);\n" +
+        "    int ok = 1;\n" +
+        "    for (int i = 0; i < nw; ++i) { int st = 0; if (waitpid(pids[i], &st, 0) != pids[i] || !WIFEXITED(st) || WEXITSTATUS(st) != 0) ok = 0; }\n" +
+        "    return ok ? 0 : 1;\n" +
+        "}\n" +
+        "static int cmd_pad(const char *path, size_t sz) {\n" +
+        "    int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0600); if (fd < 0) return 2;\n" +
+        "    uint8_t *buf = malloc(sz); if (!buf) { close(fd); return 2; }\n" +
+        "    for (size_t i = 0; i < sz; ++i) buf[i] = (uint8_t)('a' + (i % 26u));\n" +
+        "    if (sz >= 4) { buf[0]='F'; buf[1]='P'; buf[2]='T'; buf[3]='2'; }\n" +
+        "    size_t done = 0;\n" +
+        "    while (done < sz) { ssize_t n = write(fd, buf + done, sz - done); if (n <= 0) { free(buf); close(fd); return 2; } done += (size_t)n; }\n" +
+        "    free(buf); return close(fd) == 0 ? 0 : 2;\n" +
+        "}\n" +
+        "int main(int argc, char **argv) {\n" +
+        "    if (argc < 2) return 2;\n" +
+        "    if (strcmp(argv[1], \"pad\") == 0 && argc >= 4) return cmd_pad(argv[2], (size_t)strtoull(argv[3], NULL, 10));\n" +
+        "    if (strcmp(argv[1], \"bench\") == 0 && argc >= 5) return cmd_bench(argv[2], argv[3], argv[4]);\n" +
+        "    if (strcmp(argv[1], \"symlink\") == 0 && argc >= 4) return cmd_symlink(argv[2], argv[3]);\n" +
+        "    if (strcmp(argv[1], \"workers\") == 0 && argc >= 8) return cmd_workers(argv[2], atoi(argv[3]), atoi(argv[4]), argv[5], argv[6], argc - 7, argv + 7);\n" +
+        "    return 2;\n" +
+        "}\n"
+    val _w = file_write(c_path, c_code)
+
+fn _shm_ensure_probe_binary(tmp_root: text) -> text:
+    val bin_path = "{tmp_root}/shm_native_probe"
+    if file_exists(bin_path):
+        return bin_path
+    val c_path = "{tmp_root}/shm_native_probe.c"
+    _shm_write_native_probe_c(c_path)
+    val repo = shm_repo_root_v1()
+    val (_cc_out, _cc_err, cc_rc) = process_run("cc", [
+        "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O2", "-pthread",
+        "-I", "{repo}/src/runtime",
+        c_path, "{repo}/src/runtime/runtime_file_view.c",
+        "-o", bin_path
+    ])
+    if cc_rc != 0:
+        return ""
+    bin_path
+
+fn _shm_kv_int(out: text, key: text, fallback: i64) -> i64:
+    val prefix = key + "="
+    for line in out.split("\n"):
+        val t = line.trim()
+        if t.starts_with(prefix):
+            val raw = t.substring(prefix.byte_len()).trim()
+            if raw.starts_with("-"):
+                return -int(raw.substring(1))
+            return int(raw)
+    fallback
+
+fn _shm_parse_smaps_kb_value(line: text, prefix: text) -> i64:
+    val trimmed = line.trim()
+    if not trimmed.starts_with(prefix):
+        return -1
+    val rest = trimmed.substring(prefix.byte_len()).trim()
+    val space = rest.index_of(" ")
+    val num_s = if space >= 0: rest.substring(0, space) else: rest
+    int(num_s)
+
+fn _shm_read_pid_smaps_rollup(pid: i64) -> (bool, i64, i64, i64):
+    val path = "/proc/{pid}/smaps_rollup"
+    if not file_exists(path):
+        return (false, 0, 0, 0)
+    val content = file_read(path)
+    if content == "":
+        return (false, 0, 0, 0)
+    var pss: i64 = 0
+    var pd: i64 = 0
+    var sc: i64 = 0
+    for line in content.split("\n"):
+        val v_pss = _shm_parse_smaps_kb_value(line, "Pss:")
+        if v_pss >= 0: pss = v_pss
+        val v_pd = _shm_parse_smaps_kb_value(line, "Private_Dirty:")
+        if v_pd >= 0: pd = v_pd
+        val v_sc = _shm_parse_smaps_kb_value(line, "Shared_Clean:")
+        if v_sc >= 0: sc = v_sc
+    (true, pss, pd, sc)
+
+fn _shm_read_pid_smaps_cache(pid: i64) -> (i64, i64):
+    val path = "/proc/{pid}/smaps"
+    if not file_exists(path):
+        return (0, 0)
+    val content = file_read(path)
+    if content == "":
+        return (0, 0)
+    var cache_rss: i64 = 0
+    var cache_pd: i64 = 0
+    var in_vma = false
+    for line in content.split("\n"):
+        if line.contains("-") and not line.contains(": "):
+            if (line.contains(".fpt2") or line.contains(".tldrp1") or
+                    line.contains(".spabpack") or line.contains(".spab")):
+                in_vma = true
+            else:
+                in_vma = false
+        elif in_vma:
+            val v_rss = _shm_parse_smaps_kb_value(line, "Rss:")
+            if v_rss >= 0: cache_rss = cache_rss + v_rss
+            val v_pd = _shm_parse_smaps_kb_value(line, "Private_Dirty:")
+            if v_pd >= 0: cache_pd = cache_pd + v_pd
+    (cache_rss, cache_pd)
+
+# ---------------------------------------------------------------------------
+# Frozen Setup Helpers (`doc/03_plan/sys_test/carbon_cross_process_ir_cache_sharing.md`)
+# ---------------------------------------------------------------------------
+
+pub fn shm_setup_provider_corpus_v1(tmp_root: text, module_count: i64, generation: i64) -> ShmProviderCorpusV1:
+    val slabs_dir = "{tmp_root}/slabs"
+    val _mk = dir_create_all(slabs_dir)
+
+    var fpt2_inputs: [Fpt2ModuleInputV1] = []
+    var tldr_inputs: [TldrPackModuleInputV1] = []
+    var spab_inputs: [SpabPackEntryInputV1] = []
+    var module_ids: [text] = []
+    var module_sources: [text] = []
+    var hir_modules: [HirModule] = []
+
+    val count = if module_count > 0: module_count else: 4
+    val cmp_sha = sha256_text("carbon-compiler-v1")
+    var i: i64 = 0
+    while i < count:
+        val mod_id = "pkg.mod_{i}"
+        val src = "pub fn fn_0() -> i64:\n    {i + 1}\n\npub fn fn_1() -> i64:\n    {i + 2}\n"
+        val hm = shm_make_provider_hir_v1(mod_id, 3)
+        val fpt2_mod = driver_frozen_provider_project_hir_to_fpt2_v1(hm, "x86_64-linux-release")
+        fpt2_inputs.push(fpt2_mod)
+        tldr_inputs.push(TldrPackModuleInputV1(module_id: mod_id, source: src))
+        if i < 6:
+            val (lines_s, trace_s) = _shm_sample_spab_lines(mod_id)
+            val lsha = sha256_text(lines_s)
+            val mkey = xxh3_128_hex_text("src/{mod_id}.spl")
+            val blob = flat_packed_encode_v1(lines_s, trace_s, [
+                SpabDigestV1(subject: 1, algo: 16, hex: mkey),
+                SpabDigestV1(subject: 1, algo: 1, hex: lsha),
+                SpabDigestV1(subject: 2, algo: 1, hex: cmp_sha)
+            ], mkey)
+            spab_inputs.push(SpabPackEntryInputV1(
+                logical_path: "src/{mod_id}.spl",
+                module_key_hex: mkey,
+                source_sha256: lsha,
+                blob_bytes: blob,
+                flags: 1
+            ))
+        module_ids.push(mod_id)
+        module_sources.push(src)
+        hir_modules.push(hm)
+        i = i + 1
+
+    val fpt2_rel = "slabs/corpus_g{generation}.fpt2"
+    val fpt2_bytes = frozen_provider_fpt2_encode_pack_v1(fpt2_inputs, generation).unwrap()
+    val _pub_fpt2 = _shm_atomic_publish_bytes(tmp_root, fpt2_rel, fpt2_bytes)
+    val fpt2_dig = frozen_provider_fpt2_decode_validated_v1(fpt2_bytes).unwrap().content_digest
+
+    # Also write one FPT1 artifact for backwards-compat & SCN-SHM-07 FPT1 error-code checks
+    var b1 = frozen_provider_builder_new_v1("pkg.mod_0", "x86_64-linux-release")
+    b1 = frozen_provider_builder_add_v1(b1, ProviderDeclInputV1(
+        name: "fn_0", kind: FPT_DECL_FN, is_public: true, is_inline: false,
+        signature_digest: "sig-fn0", abi_digest: "abi-c",
+        body_digest: "body-fn0", inline_body_bytes: []
+    )).unwrap()
+    val fpt1_art = frozen_provider_seal_v1(b1, generation).unwrap()
+    val fpt1_rel = "slabs/mod0_g{generation}.fpt1"
+    val _pub_fpt1 = _shm_atomic_publish_bytes(tmp_root, fpt1_rel, fpt1_art.encoded_bytes)
+
+    val tldr_rel = "slabs/corpus_g{generation}.tldrp1"
+    val tldr_dig = tldr_pack_seal_v1(tmp_root, tldr_rel, tldr_inputs, generation).unwrap()
+
+    val spab_rel = "slabs/corpus_g{generation}.spabpack"
+    val spab_full = "{tmp_root}/{spab_rel}"
+    val spab_bytes = flat_packed_pack_encode_v1(spab_inputs, generation).unwrap()
+    val _pub_spab = flat_packed_pack_store_v1(spab_full, spab_bytes)
+
+    # Measure real native attach_ms, lookup_p95_us, and 100-cycle FD hygiene against C runtime_file_view.c
+    var attach_ms: i64 = 0
+    var lookup_p95_us: i64 = 0
+    var fd_before: i64 = 0
+    var fd_after: i64 = 0
+    val probe_bin = _shm_ensure_probe_binary(tmp_root)
+    if probe_bin != "":
+        val (bench_out, _bench_err, bench_rc) = process_run(probe_bin, ["bench", tmp_root, fpt2_rel, tldr_rel])
+        if bench_rc == 0:
+            attach_ms = _shm_kv_int(bench_out, "attach_ms", 0)
+            lookup_p95_us = _shm_kv_int(bench_out, "lookup_p95_us", 0)
+            fd_before = _shm_kv_int(bench_out, "fd_before", 0)
+            fd_after = _shm_kv_int(bench_out, "fd_after", 0)
+
+    ShmProviderCorpusV1(
+        tmp_root: tmp_root,
+        generation: generation,
+        module_count: count,
+        fpt2_rel_path: fpt2_rel,
+        fpt2_full_path: "{tmp_root}/{fpt2_rel}",
+        fpt2_digest: fpt2_dig,
+        fpt1_rel_path: fpt1_rel,
+        fpt1_full_path: "{tmp_root}/{fpt1_rel}",
+        fpt1_bytes: fpt1_art.encoded_bytes,
+        tldr_rel_path: tldr_rel,
+        tldr_full_path: "{tmp_root}/{tldr_rel}",
+        tldr_digest: tldr_dig,
+        spab_rel_path: spab_rel,
+        spab_full_path: spab_full,
+        spab_bytes: spab_bytes,
+        module_ids: module_ids,
+        module_sources: module_sources,
+        hir_modules: hir_modules,
+        attach_ms: attach_ms,
+        lookup_p95_us: lookup_p95_us,
+        fd_before: fd_before,
+        fd_after: fd_after
+    )
+
+fn _shm_make_large_slab_pad(path: text, magic: text, total_bytes: i64) -> bool:
+    var bytes: [u8] = []
+    var i: i64 = 0
+    val mbytes = text_to_utf8_bytes(magic)
+    while i < total_bytes:
+        if i < mbytes.len():
+            bytes.push(mbytes[i])
+        else:
+            bytes.push(((i % 26) + 97).to_u8())
+        i = i + 1
+    file_write_bytes(path, bytes)
+
+fn _shm_parse_ready_pids(stdout_line: text) -> [i64]:
+    var pids: [i64] = []
+    for tok in stdout_line.trim().split(" "):
+        if tok != "" and tok != "READY":
+            val p = int(tok)
+            if p > 0:
+                pids.push(p)
+    pids
+
+fn _shm_launch_workers_bg(
+    probe_bin: text,
+    tmp_root: text,
+    worker_count: i64,
+    shared_flag: i64,
+    ready_file: text,
+    stop_file: text,
+    rel_slabs: [text]
+) -> [i64]:
+    var slab_args_str = ""
+    for r in rel_slabs:
+        slab_args_str = slab_args_str + " \"" + r + "\""
+    val cmd = "\"{probe_bin}\" workers \"{tmp_root}\" {worker_count} {shared_flag} \"{ready_file}\" \"{stop_file}\"{slab_args_str} >/dev/null 2>&1 &"
+    val (_out, _err, _rc) = process_run("sh", ["-c", cmd])
+    val deadline = time_now_monotonic_ms() + 10000
+    while time_now_monotonic_ms() < deadline:
+        if file_exists(ready_file):
+            val line = file_read(ready_file)
+            val pids = _shm_parse_ready_pids(line)
+            if pids.len() == worker_count:
+                return pids
+        thread_sleep(20)
+    []
+
+fn _shm_stop_workers_bg(stop_file: text, pids: [i64]) -> i64:
+    val _w = file_write(stop_file, "stop\n")
+    val deadline = time_now_monotonic_ms() + 5000
+    while time_now_monotonic_ms() < deadline:
+        var any_alive = false
+        for p in pids:
+            if file_exists("/proc/{p}/stat"):
+                any_alive = true
+                break
+        if not any_alive:
+            return 0
+        thread_sleep(20)
+    0
+
+pub fn shm_setup_worker_pool_v1(tmp_root: text, worker_count: i64, slab_paths: [text]) -> ShmWorkerPoolV1:
+    val probe_bin = _shm_ensure_probe_binary(tmp_root)
+    if probe_bin == "":
+        return ShmWorkerPoolV1(
+            tmp_root: tmp_root, worker_count: worker_count, stop_file: "",
+            pids: [], baseline_pss_kib: 0, baseline_private_dirty_kib: 0,
+            slab_paths: slab_paths, smaps_available: false,
+            unavailable_reason: "probe-compile-failed"
+        )
+
+    # Ensure >= 16 MiB mapped slab footprint alongside functional slabs so 8-worker PSS sharing dominates runtime base
+    val pad_rel = "slabs/corpus_resident_16m.fpt2"
+    val pad_full = "{tmp_root}/{pad_rel}"
+    if not file_exists(pad_full):
+        val _mk = dir_create_all("{tmp_root}/slabs")
+        val (_po, _pe, _prc) = process_run(probe_bin, ["pad", pad_full, "16777216"])
+
+    var rel_slabs: [text] = [pad_rel]
+    for sp in slab_paths:
+        if sp != "":
+            val rel = if sp.starts_with(tmp_root + "/"):
+                sp.substring(tmp_root.byte_len() + 1)
+            else:
+                sp
+            rel_slabs.push(rel)
+
+    # 1. Spawn baseline private-heap workers, read /proc/<pid>/smaps_rollup, then retire
+    val base_ready = "{tmp_root}/base.ready"
+    val base_stop = "{tmp_root}/base.stop"
+    val base_pids = _shm_launch_workers_bg(probe_bin, tmp_root, worker_count, 0, base_ready, base_stop, rel_slabs)
+    if base_pids.len() != worker_count:
+        val _st = _shm_stop_workers_bg(base_stop, base_pids)
+        return ShmWorkerPoolV1(
+            tmp_root: tmp_root, worker_count: worker_count, stop_file: "",
+            pids: [], baseline_pss_kib: 0, baseline_private_dirty_kib: 0,
+            slab_paths: slab_paths, smaps_available: false,
+            unavailable_reason: "baseline-ready-timeout"
+        )
+    var base_pss: i64 = 0
+    var base_pd: i64 = 0
+    var smaps_ok = file_exists("/proc/self/smaps_rollup")
+    for bp in base_pids:
+        val (ok, pss, pd, _sc) = _shm_read_pid_smaps_rollup(bp)
+        if not ok:
+            smaps_ok = false
+        base_pss = base_pss + pss
+        base_pd = base_pd + pd
+    val _b_exit = _shm_stop_workers_bg(base_stop, base_pids)
+
+    _shm_last_baseline_pss_kib = base_pss
+    _shm_last_smaps_available = smaps_ok
+
+    # 2. Spawn shared MAP_SHARED workers and leave live for shm_check_smaps_pss_budget_v1
+    val sh_ready = "{tmp_root}/shared.ready"
+    val sh_stop = "{tmp_root}/shared.stop"
+    val sh_pids = _shm_launch_workers_bg(probe_bin, tmp_root, worker_count, 1, sh_ready, sh_stop, rel_slabs)
+    if sh_pids.len() != worker_count:
+        val _st = _shm_stop_workers_bg(sh_stop, sh_pids)
+        return ShmWorkerPoolV1(
+            tmp_root: tmp_root, worker_count: worker_count, stop_file: sh_stop,
+            pids: [], baseline_pss_kib: base_pss, baseline_private_dirty_kib: base_pd,
+            slab_paths: slab_paths, smaps_available: false,
+            unavailable_reason: "shared-ready-timeout"
+        )
+
+    ShmWorkerPoolV1(
+        tmp_root: tmp_root,
+        worker_count: worker_count,
+        stop_file: sh_stop,
+        pids: sh_pids,
+        baseline_pss_kib: base_pss,
+        baseline_private_dirty_kib: base_pd,
+        slab_paths: slab_paths,
+        smaps_available: smaps_ok,
+        unavailable_reason: if smaps_ok: "" else: "no-proc-smaps-rollup"
+    )
+
+pub fn shm_retire_worker_pool_v1(pool: ShmWorkerPoolV1) -> i64:
+    if pool.stop_file == "":
+        return -1
+    _shm_stop_workers_bg(pool.stop_file, pool.pids)
+
+pub fn shm_setup_corrupt_slab_v1(tmp_root: text, mode: text) -> text:
+    val corrupt_dir = "{tmp_root}/corrupt"
+    val _mk = dir_create_all(corrupt_dir)
+    if mode == "symlink-escape":
+        val outside_dir = "{tmp_root}_outside"
+        val _mk_out = dir_create_all(outside_dir)
+        val outside_target = "{outside_dir}/target.fpt2"
+        val _w = file_write(outside_target, "FPT2_OUTSIDE")
+        val link_rel = "corrupt/escape.fpt2"
+        val link_full = "{tmp_root}/{link_rel}"
+        val (_lo, _le, _lrc) = process_run("ln", ["-sf", outside_target, link_full])
+        return link_rel
+
+    if mode == "truncated-fpt1":
+        var b = frozen_provider_builder_new_v1("pkg.bad", "x86_64")
+        b = frozen_provider_builder_add_v1(b, ProviderDeclInputV1(
+            name: "f", kind: FPT_DECL_FN, is_public: true, is_inline: false,
+            signature_digest: "s", abi_digest: "a", body_digest: "b", inline_body_bytes: []
+        )).unwrap()
+        val art = frozen_provider_seal_v1(b, 1).unwrap()
+        var trunc: [u8] = []
+        var i: i64 = 0
+        while i < 24:
+            trunc.push(art.encoded_bytes[i])
+            i = i + 1
+        val rel = "corrupt/trunc.fpt1"
+        val _w = file_write_bytes("{tmp_root}/{rel}", trunc)
+        return rel
+
+    if mode == "truncated-tldrp1":
+        val enc = tldr_pack_encode_v1([TldrPackModuleInputV1(module_id: "pkg.a", source: "fn a() -> i64:\n    1\n")], 1).unwrap()
+        var trunc: [u8] = []
+        var i: i64 = 0
+        while i < 80:
+            trunc.push(enc[i])
+            i = i + 1
+        val rel = "corrupt/trunc.tldrp1"
+        val _w = file_write_bytes("{tmp_root}/{rel}", trunc)
+        return rel
+
+    # Default FPT2 modes: truncated-fpt2, bad-magic-fpt2, tampered-sha256-fpt2, bad-utf8-fpt2
+    val hm = shm_make_provider_hir_v1("pkg.corrupt", 2)
+    val mod_in = driver_frozen_provider_project_hir_to_fpt2_v1(hm, "x86_64-linux-release")
+    val fpt2_bytes = frozen_provider_fpt2_encode_pack_v1([mod_in], 1).unwrap()
+    var out_bytes: [u8] = []
+    if mode == "truncated-fpt2":
+        var i: i64 = 0
+        val trunc_len = if fpt2_bytes.len() > 140: 140 else: fpt2_bytes.len() - 1
+        while i < trunc_len:
+            out_bytes.push(fpt2_bytes[i])
+            i = i + 1
+    else:
+        for b in fpt2_bytes:
+            out_bytes.push(b)
+        if mode == "bad-magic-fpt2":
+            out_bytes[0] = 0x58u8
+        elif mode == "tampered-sha256-fpt2":
+            val last = out_bytes.len() - 1
+            out_bytes[last] = if out_bytes[last] == 0x61u8: 0x62u8 else: 0x61u8
+        elif mode == "bad-utf8-fpt2":
+            val str_off = bytes_read_le_at(out_bytes, 56, 4) as i64
+            if str_off >= 0 and str_off < out_bytes.len():
+                out_bytes[str_off] = 0xFFu8
+            val payload_end = bytes_read_le_at(out_bytes, 72, 4) as i64
+            if payload_end > 0 and payload_end + 64 <= out_bytes.len():
+                var payload: [u8] = []
+                var pi: i64 = 0
+                while pi < payload_end:
+                    payload.push(out_bytes[pi])
+                    pi = pi + 1
+                val new_hex = text_to_utf8_bytes(sha256_u8_hex(payload))
+                var ti: i64 = 0
+                while ti < 64 and ti < new_hex.len():
+                    out_bytes[payload_end + ti] = new_hex[ti]
+                    ti = ti + 1
+    val rel = "corrupt/{mode}.fpt2"
+    val _w = file_write_bytes("{tmp_root}/{rel}", out_bytes)
+    rel
+
+# ---------------------------------------------------------------------------
+# Frozen Checker Helpers (`doc/03_plan/sys_test/carbon_cross_process_ir_cache_sharing.md`)
+# ---------------------------------------------------------------------------
+
+pub fn shm_check_smaps_pss_budget_v1(
+    pids: [i64],
+    max_private_dirty_kib: i64,
+    min_reduction_pct: i64
+) -> ShmSmapsBudgetResultV1:
+    if pids.len() == 0 or not _shm_last_smaps_available:
+        return ShmSmapsBudgetResultV1(
+            ok: false, smaps_available: false, unavailable_reason: "smaps-rollup-unavailable",
+            shared_pss_kib: 0, baseline_pss_kib: _shm_last_baseline_pss_kib,
+            pss_reduction_pct: 0, mapped_cache_kib: 0,
+            mapped_private_dirty_kib: 0, total_private_dirty_kib: 0, shared_clean_kib: 0
+        )
+
+    var total_pss: i64 = 0
+    var total_pd: i64 = 0
+    var total_sc: i64 = 0
+    var mapped_cache_kib: i64 = 0
+    var mapped_pd_kib: i64 = 0
+    var idx: i64 = 0
+    for pid in pids:
+        val (ok, pss, pd, sc) = _shm_read_pid_smaps_rollup(pid)
+        if not ok:
+            return ShmSmapsBudgetResultV1(
+                ok: false, smaps_available: false, unavailable_reason: "pid-smaps-rollup-missing",
+                shared_pss_kib: total_pss, baseline_pss_kib: _shm_last_baseline_pss_kib,
+                pss_reduction_pct: 0, mapped_cache_kib: mapped_cache_kib,
+                mapped_private_dirty_kib: mapped_pd_kib, total_private_dirty_kib: total_pd,
+                shared_clean_kib: total_sc
+            )
+        total_pss = total_pss + pss
+        total_pd = total_pd + pd
+        total_sc = total_sc + sc
+        val (c_rss, c_pd) = _shm_read_pid_smaps_cache(pid)
+        if idx == 0:
+            mapped_cache_kib = c_rss
+        mapped_pd_kib = mapped_pd_kib + c_pd
+        idx = idx + 1
+
+    val base_pss = _shm_last_baseline_pss_kib
+    val red_pct = if base_pss > 0: ((base_pss - total_pss) * 100) / base_pss else: 0
+    val pass_ok = (mapped_cache_kib > 0 and
+        mapped_pd_kib <= max_private_dirty_kib and
+        total_pd <= max_private_dirty_kib and
+        red_pct >= min_reduction_pct)
+
+    ShmSmapsBudgetResultV1(
+        ok: pass_ok,
+        smaps_available: true,
+        unavailable_reason: "",
+        shared_pss_kib: total_pss,
+        baseline_pss_kib: base_pss,
+        pss_reduction_pct: red_pct,
+        mapped_cache_kib: mapped_cache_kib,
+        mapped_private_dirty_kib: mapped_pd_kib,
+        total_private_dirty_kib: total_pd,
+        shared_clean_kib: total_sc
+    )
+
+pub fn shm_check_zero_body_loads_v1(
+    overlay: ImporterBindingOverlayV1,
+    expected_lookups: i64
+) -> ShmZeroBodyCheckV1:
+    if overlay.inline_body_loads != 0:
+        return ShmZeroBodyCheckV1(
+            ok: false,
+            ordinary_lookups: overlay.ordinary_lookups,
+            inline_body_loads: overlay.inline_body_loads,
+            error: "inline-body-loads-nonzero"
+        )
+    if overlay.ordinary_lookups != expected_lookups:
+        return ShmZeroBodyCheckV1(
+            ok: false,
+            ordinary_lookups: overlay.ordinary_lookups,
+            inline_body_loads: overlay.inline_body_loads,
+            error: "ordinary-lookups-mismatch"
+        )
+    ShmZeroBodyCheckV1(
+        ok: true,
+        ordinary_lookups: overlay.ordinary_lookups,
+        inline_body_loads: overlay.inline_body_loads,
+        error: ""
+    )
+
+pub fn shm_check_fail_closed_corrupt_v1(
+    open_result: Result<FrozenProviderArtifactV1, text>,
+    expected_err_prefix: text
+) -> bool:
+    if open_result.is_ok():
+        return false
+    open_result.unwrap_err().starts_with(expected_err_prefix)
+
+pub fn shm_check_fd_no_leak_v1(
+    before_fds: i64,
+    after_fds: i64,
+    open_cycles: i64
+) -> bool:
+    open_cycles > 0 and before_fds >= 0 and after_fds == before_fds
+
+pub fn shm_check_bootstrap_fallback_v1(
+    capability_off_result: ShmBootstrapParityResultV1,
+    oracle_result: ShmBootstrapParityResultV1
+) -> bool:
+    (capability_off_result.ok and
+        oracle_result.ok and
+        capability_off_result.used_fallback and
+        capability_off_result.semantic_digest != "" and
+        capability_off_result.semantic_digest == oracle_result.semantic_digest and
+        capability_off_result.decl_count == oracle_result.decl_count)
+
+pub fn shm_check_symlink_escape_c_v1(tmp_root: text, link_rel: text) -> i64:
+    val probe_bin = _shm_ensure_probe_binary(tmp_root)
+    if probe_bin == "":
+        return 0
+    val (out, _err, _rc) = process_run(probe_bin, ["symlink", tmp_root, link_rel])
+    _shm_kv_int(out, "open_code", 0)

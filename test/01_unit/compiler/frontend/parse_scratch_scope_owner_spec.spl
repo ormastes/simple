@@ -5,12 +5,14 @@
 # (native only).
 use std.spec.*
 use compiler.frontend.core.lexer_struct.{core_reference_tokens_v1, core_token_text_intern_reset,
-    core_token_text_intern_begin_source, core_token_text_intern_owner_scope_v1,
+    core_token_text_intern_owner_scope_v1,
     core_token_text_intern_size_v1}
 use compiler.frontend.core.representation_declarations_v1.{parse_representation_source_v1,
     representation_parser_has_metadata_v1, representation_parser_metadata_v1,
     representation_parser_release_frames_v1, representation_checked_parse_receipt_v1}
 use compiler.frontend.core._Ast.decl_nodes.{decl_pools_release_parse_scratch_v1}
+use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_identity_v1}
+use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_end}
 
 val TOKEN_SOURCE = "fn alpha(beta: i64) -> i64:\n    val gamma = beta + 41\n    gamma\n"
 val OTHER_SOURCE = "fn delta(alpha: text) -> text:\n    alpha\n"
@@ -28,26 +30,28 @@ describe "token interner owner":
         val plain = spellings(TOKEN_SOURCE)
         expect(plain.contains(":alpha|")).to_equal(true)
         expect(plain.contains(":gamma|")).to_equal(true)
-        # A lexer that starts inside a running scope takes a fresh dictionary.
-        core_token_text_intern_begin_source(7)
-        expect(spellings(TOKEN_SOURCE)).to_equal(plain)
+        # A lexer inside a running scope takes a fresh, scope-born dictionary.
+        expect(transient_scope_begin()).to_equal(true)
+        val in_scope = spellings(TOKEN_SOURCE)
         # A second source in the same scope keeps that dictionary.
-        core_token_text_intern_begin_source(7)
-        val other = spellings(OTHER_SOURCE)
-        expect(other.contains(":delta|")).to_equal(true)
-        expect(spellings(TOKEN_SOURCE)).to_equal(plain)
+        val other_in_scope = spellings(OTHER_SOURCE)
+        val again_in_scope = spellings(TOKEN_SOURCE)
+        expect(transient_scope_end()).to_equal(true)
+        expect(in_scope).to_equal(plain)
+        expect(other_in_scope.contains(":delta|")).to_equal(true)
+        expect(again_in_scope).to_equal(plain)
         # Back outside a scope without a reset: the scope's dictionary is not reused.
-        core_token_text_intern_begin_source(0)
         expect(spellings(TOKEN_SOURCE)).to_equal(plain)
-        expect(spellings(OTHER_SOURCE)).to_equal(other)
+        expect(spellings(OTHER_SOURCE)).to_equal(other_in_scope)
         core_token_text_intern_reset()
         expect(spellings(TOKEN_SOURCE)).to_equal(plain)
 
     it "does not confuse equal-length identifiers after an owner change":
         core_token_text_intern_reset()
         val first = spellings("val abcd = 1\n")
-        core_token_text_intern_begin_source(7)
+        expect(transient_scope_begin()).to_equal(true)
         val second = spellings("val abce = 1\n")
+        expect(transient_scope_end()).to_equal(true)
         expect(first.contains(":abcd|")).to_equal(true)
         expect(second.contains(":abce|")).to_equal(true)
         expect(second.contains(":abcd|")).to_equal(false)
@@ -55,25 +59,40 @@ describe "token interner owner":
 
     it "never hands a later scope the dictionary of an earlier scope":
         core_token_text_intern_reset()
-        core_token_text_intern_begin_source(11)
         val first = spellings(TOKEN_SOURCE)
-        expect(core_token_text_intern_owner_scope_v1()).to_equal(11)
-        expect(core_token_text_intern_size_v1() > 0).to_equal(true)
-        # Scope 11 ended (its dictionary is freed); a lexer in scope 12 starts
-        # without a reset in between. It must not reuse scope 11's dictionary.
-        core_token_text_intern_begin_source(12)
-        expect(core_token_text_intern_owner_scope_v1()).to_equal(12)
-        expect(core_token_text_intern_size_v1()).to_equal(0)
-        expect(spellings(TOKEN_SOURCE)).to_equal(first)
+        val alone = core_token_text_intern_size_v1()
+        core_token_text_intern_reset()
+        expect(transient_scope_begin()).to_equal(true)
+        val scope_a = transient_array_scope_identity_v1()
+        val in_a = spellings(TOKEN_SOURCE)
+        val owner_a = core_token_text_intern_owner_scope_v1()
+        val size_a = core_token_text_intern_size_v1()
+        expect(transient_scope_end()).to_equal(true)
+        # Scope A ended (its dictionary is freed); a lexer in scope B starts
+        # without a reset in between. It must not reuse scope A's dictionary.
+        expect(transient_scope_begin()).to_equal(true)
+        val scope_b = transient_array_scope_identity_v1()
+        val in_b = spellings(TOKEN_SOURCE)
+        val owner_b = core_token_text_intern_owner_scope_v1()
+        val size_b = core_token_text_intern_size_v1()
         # The same scope again keeps its own dictionary.
-        val size = core_token_text_intern_size_v1()
-        core_token_text_intern_begin_source(12)
-        expect(core_token_text_intern_size_v1()).to_equal(size)
-        # Outside any scope: a process-lived dictionary, owner 0.
-        core_token_text_intern_begin_source(0)
-        expect(core_token_text_intern_owner_scope_v1()).to_equal(0)
+        val _again = spellings(TOKEN_SOURCE)
+        val size_b_again = core_token_text_intern_size_v1()
+        expect(transient_scope_end()).to_equal(true)
+        expect(in_a).to_equal(first)
+        expect(in_b).to_equal(first)
+        expect(scope_a != scope_b).to_equal(true)
+        expect(owner_a).to_equal(scope_a)
+        expect(owner_b).to_equal(scope_b)
+        expect(size_a).to_equal(alone)
+        expect(size_b).to_equal(alone)
+        expect(size_b_again).to_equal(alone)
+        # Outside any scope: a process-owned dictionary, owner 0; the ended
+        # scope's dictionary reads as empty, never as scope B's entries.
+        expect(core_token_text_intern_owner_scope_v1()).to_equal(scope_b)
         expect(core_token_text_intern_size_v1()).to_equal(0)
         core_token_text_intern_reset()
+        expect(core_token_text_intern_owner_scope_v1()).to_equal(0)
 
 describe "representation frames release":
     it "drops the frames and keeps the checked-parse receipt":
