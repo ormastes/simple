@@ -1,0 +1,124 @@
+"""
+## Purpose and audience
+Acceptance oracles for WP-00 of the universal software infrastructure plan:
+the capability-owner registry `config/api/capability_owners.sdn`.
+Audience: an engineer about to add a module, who reads the registry to find
+the canonical owner, and the WP-00 reviewer who must trust that every listed
+owner and duplicate candidate is a real path in this tree.
+## Operator workflow
+bin/simple test test/01_unit/app/universal_platform/capability_owner_registry_spec.spl
+## Compatibility and limitations
+Checks registry structure and on-disk existence only. It does not prove a
+path is the behaviourally correct owner; that decision is the WP-00 ownership
+ADR. Unsupported: duplicate detection across sibling repositories.
+## Verification guidance and troubleshooting
+A failure names the capability row and the missing path or rule broken. A
+moved module means updating its registry row in the same change.
+"""
+# doc-path: doc/03_plan/app/universal_platform/simple_universal_software_infrastructure_plan_2026-12-08.md
+# Lifecycle: doc/01_research/app/office/office_enterprise_suite_audit_architecture_parallel_plan_2026-08-20.md ;
+# doc/03_plan/app/universal_platform/simple_universal_software_infrastructure_plan_2026-12-08.md ;
+# doc/04_architecture/compiler/mdsoc/mdsoc_architecture_tobe.md
+# @manual_section: capability-registry
+
+use std.spec.*
+use std.io_runtime.{file_read, file_exists}
+use std.common.sdn.parser.{parse}
+
+val registry_path = "config/api/capability_owners.sdn"
+
+class CapRow:
+    id: text
+    status: text
+    owner: text
+    candidates: [text]
+
+fn unquote(s: text) -> text:
+    s.trim().replace("\"", "")
+
+fn registry_rows(src: text) -> [CapRow]:
+    var rows: [CapRow] = []
+    var in_table = false
+    for line in src.split("\n"):
+        if line.starts_with("capabilities |"):
+            in_table = true
+        elif in_table and line.starts_with("    "):
+            val cols = line.trim().split(", ")
+            if cols.len() >= 4:
+                val cand = unquote(cols[3])
+                var cands: [text] = []
+                if cand != "-":
+                    cands = cand.split(";")
+                rows = rows + [CapRow(id: cols[0].trim(), status: cols[1].trim(), owner: unquote(cols[2]), candidates: cands)]
+        elif in_table and line.trim() != "":
+            in_table = false
+    rows
+
+# Returns one message per violated rule; empty means the registry is valid.
+fn registry_problems(src: text) -> [text]:
+    var problems: [text] = []
+    var seen: [text] = []
+    val rows = registry_rows(src)
+    if rows.len() == 0:
+        problems = problems + ["no capability rows"]
+    for r in rows:
+        if seen.contains(r.id):
+            problems = problems + ["duplicate id " + r.id]
+        seen = seen + [r.id]
+        if r.status == "owned":
+            if r.owner == "-" or not file_exists(r.owner):
+                problems = problems + [r.id + ": owner missing " + r.owner]
+        elif r.status == "duplicate_candidates":
+            if r.owner != "-":
+                problems = problems + [r.id + ": undecided row names an owner"]
+            if r.candidates.len() < 2:
+                problems = problems + [r.id + ": fewer than two candidates"]
+            for c in r.candidates:
+                if not file_exists(c):
+                    problems = problems + [r.id + ": candidate missing " + c]
+        elif r.status == "gap":
+            if r.owner != "-":
+                problems = problems + [r.id + ": gap row names an owner"]
+        else:
+            problems = problems + [r.id + ": unknown status " + r.status]
+    problems
+
+describe "Capability-owner registry (WP-00)":
+
+    it "every registered owner and duplicate candidate exists in this tree":
+        # @req REQ-UAK-WP00-001
+        step("Read the capability-owner registry")
+        val src = file_read(registry_path)
+        step("Confirm the registry is well-formed SDN")
+        expect(parse(src).is_ok()).to_be(true)
+        # @capture(statistics): list of rule violations found by registry_problems
+        step("Check every row against the ownership rules and the filesystem")
+        expect(registry_problems(src)).to_equal([])
+
+    it "lists the duplicate owners and gaps WP-00 must resolve":
+        # @req REQ-UAK-WP00-002
+        step("Read the registry rows")
+        val rows = registry_rows(file_read(registry_path))
+        var dup_ids: [text] = []
+        var gap_ids: [text] = []
+        for r in rows:
+            if r.status == "duplicate_candidates":
+                dup_ids = dup_ids + [r.id]
+            if r.status == "gap":
+                gap_ids = gap_ids + [r.id]
+        # @capture(statistics): ids of undecided and missing capabilities
+        step("Verify the known tier duplicates and missing engines are tracked")
+        expect(dup_ids).to_contain("linalg")
+        expect(dup_ids).to_contain("text_layout")
+        expect(gap_ids).to_contain("text_rope")
+        expect(gap_ids).to_contain("collaboration_sync")
+
+    it "rejects a registry with a repeated id and a nonexistent owner path":
+        # @req REQ-UAK-WP00-003
+        step("Build a registry that repeats an id and points at a missing path")
+        val bad = "capabilities |id, status, owner, candidates, evidence|\n    a, owned, \"src/lib/common/sdn\", \"-\", D1\n    a, owned, \"src/no/such/owner.spl\", \"-\", D1\n"
+        val problems = registry_problems(bad)
+        # @capture(statistics): rule violations reported for the broken registry
+        step("Verify both violations are reported by name")
+        expect(problems).to_contain("duplicate id a")
+        expect(problems).to_contain("a: owner missing src/no/such/owner.spl")

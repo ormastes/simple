@@ -6,7 +6,7 @@ Configuration files for build, test, packaging, and tooling.
 
 | Entry | Description |
 |---|---|
-| `api` | API group registry (`api_registry.sdn`) — one schema for every callable API surface |
+| `api` | API group registry (`api_registry.sdn`) — one schema for every callable API surface; capability-owner registry (`capability_owners.sdn`, WP-00 universal platform plan) |
 | `bootstrap.sdn` | Bootstrap configuration |
 | `ci` | CI registries: `components.sdn` (separately built kernels/plugins/SIMD variants, read by scripts/ci/plan-components.shs) |
 | `ci_platform_tiers.sdn` | Whole-platform CI tier classification across GitHub Actions RC, Tools & MCP, and Release workflows |
