@@ -10,13 +10,14 @@
 # over the live socket; specs run it over scripted transcripts. AUTH is
 # reachable ONLY after a successful upgrade, so credentials never cross the
 # wire in cleartext and a missing STARTTLS is an error, never a downgrade.
-# (IMAP-with-STARTTLS on 143 is negotiated here but not yet wired in infra_mail.)
+# IMAP on 143 is driven the same way by ImapLoginState: CAPABILITY -> STARTTLS
+# -> OK -> <TLS upgrade> -> CAPABILITY -> LOGIN.
 #
 # Phases (SMTP): EHLO -> parse 250 multiline for "STARTTLS" -> STARTTLS -> 220
 # Phases (IMAP): CAPABILITY -> "* CAPABILITY ... STARTTLS" + tagged OK -> STARTTLS -> tagged OK
 
 use std.nogc_sync_mut.imap.{
-    ImapTag, imap_tag_to_text, imap_build_capability, imap_build_starttls,
+    ImapTag, imap_tag_to_text, imap_build_capability, imap_build_starttls, imap_build_login,
     imap_parse_capability_tokens, imap_parse_tagged_response, imap_status_is_ok
 }
 use std.nogc_sync_mut.smtp.connect.{smtp_command_ehlo}
@@ -249,7 +250,111 @@ fn smtp_submit_run_script(client_name: text, auth_wire: text, replies: [[text]],
             return _submit_fail(st, "transcript ended before the server answered '" + st.next_command.trim() + "'")
     st
 
+# ============================================================================
+# IMAP on 143 (RFC 3501 6.2.1, RFC 2595): CAPABILITY -> STARTTLS -> OK ->
+# upgrade -> CAPABILITY over TLS -> LOGIN
+# ============================================================================
+#
+# Same driver contract as SmtpSubmitState (the caller has already read the
+# greeting). Tags are A1 CAPABILITY, A2 STARTTLS, A3 CAPABILITY, A4 LOGIN; the
+# session continues at IMAP_LOGIN_NEXT_SEQ. LOGIN is reachable ONLY after a
+# successful upgrade.
+
+val IMAP_LOGIN_TLS_UPGRADE = "<tls-upgrade>"
+val IMAP_LOGIN_NEXT_SEQ = 5
+
+val LOGIN_NEGOTIATE = 0      # plaintext CAPABILITY / STARTTLS in flight
+val LOGIN_UPGRADE = 1        # tagged OK to STARTTLS: caller must upgrade
+val LOGIN_CAPA_TLS = 2       # CAPABILITY over TLS in flight
+val LOGIN_AUTH = 3           # LOGIN over TLS in flight
+val LOGIN_DONE = 4
+
+struct ImapLoginState:
+    negotiation: StarttlsState
+    phase: i64
+    user: text
+    password: text
+    tag: text
+    next_command: text
+    need_upgrade: bool
+    trace: [text]
+    done: bool
+    error: text
+
+fn _login(st: ImapLoginState, neg: StarttlsState, phase: i64, tag: text, cmd: text, upgrade: bool, trace: [text], done: bool, err: text) -> ImapLoginState:
+    ImapLoginState(negotiation: neg, phase: phase, user: st.user, password: st.password, tag: tag,
+        next_command: cmd, need_upgrade: upgrade, trace: trace, done: done, error: err)
+
+fn _login_fail(st: ImapLoginState, msg: text) -> ImapLoginState:
+    _login(st, st.negotiation, LOGIN_DONE, st.tag, "", false, st.trace, true, msg)
+
+fn imap_login_begin(user: text, password: text) -> ImapLoginState:
+    val neg = starttls_begin(STARTTLS_IMAP, "")
+    ImapLoginState(negotiation: neg, phase: LOGIN_NEGOTIATE, user: user, password: password, tag: neg.tag,
+        next_command: neg.next_command, need_upgrade: false, trace: [neg.next_command], done: false, error: "")
+
+fn imap_login_feed(st: ImapLoginState, reply: [text]) -> ImapLoginState:
+    if st.done:
+        return st
+    if st.phase == LOGIN_NEGOTIATE:
+        val neg = starttls_feed(st.negotiation, reply)
+        if neg.error != "":
+            return _login(st, neg, LOGIN_DONE, st.tag, "", false, st.trace, true, neg.error)
+        if neg.ready:
+            return _login(st, neg, LOGIN_UPGRADE, st.tag, "", true, st.trace, false, "")
+        var trace = st.trace
+        trace.push(neg.next_command)
+        return _login(st, neg, LOGIN_NEGOTIATE, neg.tag, neg.next_command, false, trace, false, "")
+    if st.phase == LOGIN_CAPA_TLS:
+        if not _imap_tagged_ok(reply, st.tag):
+            return _login_fail(st, "imap starttls: CAPABILITY over TLS was not accepted")
+        val tag = ImapTag(seq: 4)
+        val cmd = imap_build_login(tag, st.user, st.password)
+        var trace = st.trace
+        trace.push(cmd)
+        return _login(st, st.negotiation, LOGIN_AUTH, imap_tag_to_text(tag), cmd, false, trace, false, "")
+    if st.phase == LOGIN_AUTH:
+        if not _imap_tagged_ok(reply, st.tag):
+            return _login_fail(st, "imap login failed for user '" + st.user + "'")
+        return _login(st, st.negotiation, LOGIN_DONE, st.tag, "", false, st.trace, true, "")
+    _login_fail(st, "imap starttls: reply received while the TLS upgrade was pending")
+
+fn imap_login_upgraded(st: ImapLoginState, ok: bool, err: text) -> ImapLoginState:
+    if st.done:
+        return st
+    if st.phase != LOGIN_UPGRADE:
+        return _login_fail(st, "imap starttls: upgrade reported before the server said OK")
+    if not ok:
+        return _login_fail(st, "imap starttls: TLS upgrade failed: " + err)
+    val tag = ImapTag(seq: 3)
+    val cmd = imap_build_capability(tag)
+    var trace = st.trace
+    trace.push(IMAP_LOGIN_TLS_UPGRADE)
+    trace.push(cmd)
+    _login(st, st.negotiation, LOGIN_CAPA_TLS, imap_tag_to_text(tag), cmd, false, trace, false, "")
+
+# Scripted driver: one reply group per wire command; `upgrade_ok` is the
+# outcome the fake transport reports at the upgrade point.
+fn imap_login_run_script(user: text, password: text, replies: [[text]], upgrade_ok: bool) -> ImapLoginState:
+    var st = imap_login_begin(user, password)
+    var i = 0
+    var guard = 0
+    while not st.done and guard < 16:
+        guard = guard + 1
+        if st.need_upgrade:
+            if upgrade_ok:
+                st = imap_login_upgraded(st, true, "")
+            else:
+                st = imap_login_upgraded(st, false, "scripted handshake failure")
+        elif i < replies.len():
+            st = imap_login_feed(st, replies[i])
+            i = i + 1
+        else:
+            return _login_fail(st, "transcript ended before the server answered '" + st.next_command.trim() + "'")
+    st
+
 export STARTTLS_SMTP, STARTTLS_IMAP
+export IMAP_LOGIN_TLS_UPGRADE, IMAP_LOGIN_NEXT_SEQ, ImapLoginState, imap_login_begin, imap_login_feed, imap_login_upgraded, imap_login_run_script
 export StarttlsState, starttls_begin, starttls_feed, starttls_run_script
 export smtp_ehlo_advertises_starttls, imap_capability_advertises_starttls
 export SMTP_SUBMIT_TLS_UPGRADE, SmtpSubmitState, smtp_submit_begin, smtp_submit_feed, smtp_submit_upgraded, smtp_submit_run_script

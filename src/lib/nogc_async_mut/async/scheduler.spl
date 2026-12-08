@@ -78,3 +78,164 @@ class Scheduler:
         self.normal_priority.len() +
         self.low_priority.len()
 
+
+# ============================================================================
+# Priority job kernel contract (WP-03, plan §4.1)
+#
+# A deterministic, pure model of the UI job scheduler: no threads, no clock.
+# The real executor drives it (enqueue on submit, pick when a worker is free,
+# publish when a result returns). One owner mutates it; it holds no locks.
+# ============================================================================
+
+enum JobClass:
+    """Priority classes, most urgent first (plan §4.1)."""
+    UrgentInput        # urgent input / present
+    InteractiveQuery   # interactive queries
+    VisiblePreview     # visible preview
+    SaveProtection     # save / transaction protection
+    Background         # background indexing / export / compilation
+
+impl JobClass:
+    fn rank() -> i64:
+        """0 = most urgent; larger = less urgent."""
+        match self:
+            case JobClass.UrgentInput: 0
+            case JobClass.InteractiveQuery: 1
+            case JobClass.VisiblePreview: 2
+            case JobClass.SaveProtection: 3
+            case JobClass.Background: 4
+
+enum JobSchedulerError:
+    """Typed admission errors (backpressure)."""
+    QueueFull(capacity: i64)
+
+struct JobRequest:
+    """A job offered to the scheduler.
+
+    scope: cancellation scope name. coalesce_key: "" = not coalescable;
+    otherwise a newer request with the same key and class replaces the queued
+    one in place (latest wins). revision: the document revision the job reads.
+    """
+    label: text
+    job_class: JobClass
+    scope: text
+    coalesce_key: text
+    revision: i64
+
+struct QueuedJob:
+    """A job held in the queue."""
+    id: i64
+    label: text
+    rank: i64
+    scope: text
+    coalesce_key: text
+    revision: i64
+    enqueued_at_pick: i64
+
+struct JobResult:
+    """A finished job's output, tagged with the revision it was computed from."""
+    job_id: i64
+    revision: i64
+    value: text
+
+enum PublishDecision:
+    Published
+    DroppedStale
+
+class PriorityJobScheduler:
+    """Bounded priority queue with aging, coalescing and cancellation scopes.
+
+    pick(): a job whose wait (picks since enqueue) reached aging_bound is
+    served first (oldest first), so no class starves; otherwise the most
+    urgent class is served, FIFO within a class.
+    """
+    capacity: i64
+    aging_bound: i64
+    jobs: [QueuedJob]
+    next_id: i64
+    picks: i64
+
+impl PriorityJobScheduler:
+    static fn create(capacity: i64, aging_bound: i64) -> PriorityJobScheduler:
+        """Create an empty scheduler holding at most `capacity` jobs."""
+        PriorityJobScheduler(capacity: capacity, aging_bound: aging_bound, jobs: [], next_id: 1, picks: 0)
+
+    fn len() -> i64:
+        """Number of queued jobs."""
+        self.jobs.len()
+
+    fn pick_count() -> i64:
+        """Number of picks served so far (absolute pick index of the next pick)."""
+        self.picks
+
+    me enqueue(req: JobRequest) -> Result<i64, JobSchedulerError>:
+        """Admit a job. Returns its id, or QueueFull when at capacity.
+
+        A coalescable request replaces a queued job with the same key and
+        class in place; it needs no free slot.
+        """
+        val rank = req.job_class.rank()
+        val id = self.next_id
+        if req.coalesce_key != "":
+            var i: i64 = 0
+            while i < self.jobs.len():
+                val q = self.jobs[i]
+                if q.coalesce_key == req.coalesce_key and q.rank == rank:
+                    self.jobs[i] = QueuedJob(id: id, label: req.label, rank: rank, scope: req.scope, coalesce_key: req.coalesce_key, revision: req.revision, enqueued_at_pick: q.enqueued_at_pick)
+                    self.next_id = id + 1
+                    return Ok(id)
+                i = i + 1
+        if self.jobs.len() >= self.capacity:
+            return Err(JobSchedulerError.QueueFull(capacity: self.capacity))
+        self.jobs.push(QueuedJob(id: id, label: req.label, rank: rank, scope: req.scope, coalesce_key: req.coalesce_key, revision: req.revision, enqueued_at_pick: self.picks))
+        self.next_id = id + 1
+        Ok(id)
+
+    me pick() -> QueuedJob?:
+        """Remove and return the next job to run, or None when empty."""
+        if self.jobs.len() == 0:
+            return None
+        var best: i64 = -1
+        # Aged jobs first, oldest enqueue first.
+        var i: i64 = 0
+        while i < self.jobs.len():
+            val q = self.jobs[i]
+            if self.picks - q.enqueued_at_pick >= self.aging_bound:
+                if best < 0 or q.enqueued_at_pick < self.jobs[best].enqueued_at_pick:
+                    best = i
+            i = i + 1
+        if best < 0:
+            best = 0
+            i = 1
+            while i < self.jobs.len():
+                if self.jobs[i].rank < self.jobs[best].rank:
+                    best = i
+                i = i + 1
+        val chosen = self.jobs[best]
+        var rest: [QueuedJob] = []
+        i = 0
+        while i < self.jobs.len():
+            if i != best:
+                rest.push(self.jobs[i])
+            i = i + 1
+        self.jobs = rest
+        self.picks = self.picks + 1
+        Some(chosen)
+
+    me cancel_scope(scope: text) -> i64:
+        """Drop every queued job of `scope`; returns how many were dropped."""
+        var rest: [QueuedJob] = []
+        var dropped: i64 = 0
+        for q in self.jobs:
+            if q.scope == scope:
+                dropped = dropped + 1
+            else:
+                rest.push(q)
+        self.jobs = rest
+        dropped
+
+    fn publish(result: JobResult, current_revision: i64) -> PublishDecision:
+        """Publish only results computed from the current revision."""
+        if result.revision == current_revision:
+            return PublishDecision.Published
+        PublishDecision.DroppedStale
