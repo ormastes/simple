@@ -5,6 +5,8 @@ use app.editor.trace_view_host.{TraceEvidenceBundleV2}
 use app.traceability.query_scenario_matrix_v1.{cell_hit_status_name}
 use std.common.traceability.trace_ids_v1.{TracePageCompletenessV1}
 use std.common.traceability.selection_v1.{TraceRevisionPinModeV1}
+use std.common.traceability.model.{node_kind_name}
+use std.common.traceability.envelope_types_v1.{TraceCompletenessV1}
 use std.common.traceability.case_events.{trace_capture_completeness_name}
 use std.common.traceability.obligations.{trace_qualification_status_name, trace_test_kind_name}
 use std.common.traceability.coverage_v1.{trace_coverage_status_name_v1, trace_coverage_status_v1}
@@ -64,6 +66,8 @@ pub fn trace_a2ui_evidence_projection_v1(bundle: TraceEvidenceBundleV2) -> Resul
     val s = bundle.selection
     if s.repository_id == "" or s.snapshot_id == "" or s.graph_generation_id == "" or s.entity_id == "":
         return Err("trace_a2ui_missing_selection_identity")
+    if s.repository_id != bundle.graph.subject.repository_id or s.snapshot_id != bundle.graph.subject.snapshot_id or s.graph_generation_id != bundle.graph.generation_id:
+        return Err("trace_a2ui_selection_graph_mismatch")
     val partial = bundle.page_complete == TracePageCompletenessV1.Partial
     if partial and bundle.next_cursor == "": return Err("trace_a2ui_missing_page_cursor")
     if not partial and bundle.next_cursor != "": return Err("trace_a2ui_unexpected_page_cursor")
@@ -72,9 +76,14 @@ pub fn trace_a2ui_evidence_projection_v1(bundle: TraceEvidenceBundleV2) -> Resul
         _trace_data_text("/view/trace/snapshot", s.snapshot_id),
         _trace_data_text("/view/trace/graph_generation", s.graph_generation_id),
         _trace_data_text("/view/trace/entity", s.entity_id),
-        _trace_data_text("/view/trace/selected_attempt", s.attempt_id ?? ""),
+        _trace_data_text("/view/trace/entity_kind", node_kind_name(s.entity_kind)),
+        _trace_data_text("/view/trace/worktree_or_agent", s.worktree_or_agent_id),
+        A2uiDataEntry(path: "/view/trace/selected_attempt", value: if val attempt = s.attempt_id: A2uiValue.Text(attempt) else: A2uiValue.Null),
+        A2uiDataEntry(path: "/view/trace/selected_step", value: if val step = s.step_index: A2uiValue.Int(step) else: A2uiValue.Null),
+        A2uiDataEntry(path: "/view/trace/back_depth", value: A2uiValue.Int(s.back_stack.len())),
         _trace_data_text("/view/trace/target_profile", s.target_profile),
         _trace_data_text("/view/trace/feature_filter", s.filters.feature_key),
+        _trace_data_text("/view/trace/filter_target_profile", s.filters.target_profile),
         _trace_data_bool("/view/trace/only_gaps", s.filters.only_gaps),
         _trace_data_bool("/view/trace/show_inferred_edges", s.filters.show_inferred_edges),
         _trace_data_bool("/view/trace/pinned", s.pin_mode == TraceRevisionPinModeV1.PinnedSnapshot),
@@ -92,6 +101,7 @@ pub fn trace_a2ui_evidence_projection_v1(bundle: TraceEvidenceBundleV2) -> Resul
     var cells: [KeyedRowRecord] = []
     var modules: [KeyedRowRecord] = []
     var obligations: [KeyedRowRecord] = []
+    var qualifications: [KeyedRowRecord] = []
     var diagnostics: [KeyedRowRecord] = []
     var coverage: [KeyedRowRecord] = []
     var exclusions: [KeyedRowRecord] = []
@@ -137,11 +147,24 @@ pub fn trace_a2ui_evidence_projection_v1(bundle: TraceEvidenceBundleV2) -> Resul
                     _trace_bool_field("arch_violation", module.arch_violation)
                 ]))
     for qualification in bundle.quals:
+        if qualifications.len() >= TRACE_A2UI_ROWS_MAX_V1: return Err("trace_a2ui_page_bound")
+        if qualification.subject_id == "": return Err("trace_a2ui_missing_qualification_identity")
+        val qualification_key = prefix + _trace_frame(qualification.subject_id) + _trace_frame(qualification.run_id)
+        qualifications.push(KeyedRowRecord(key: qualification_key, fields: [
+            _trace_text_field("subject_id", qualification.subject_id),
+            _trace_text_field("run_id", qualification.run_id),
+            _trace_text_field("completeness", if qualification.complete == TraceCompletenessV1.Complete: "complete" else: "incomplete"),
+            _trace_int_field("structural_covered", qualification.structural_covered.value),
+            _trace_int_field("structural_total", qualification.structural_total.value),
+            _trace_int_field("execution_covered", qualification.execution_covered.value),
+            _trace_int_field("execution_total", qualification.execution_total.value)
+        ]))
         for result in qualification.results:
             if obligations.len() >= TRACE_A2UI_ROWS_MAX_V1: return Err("trace_a2ui_page_bound")
             if qualification.subject_id == "" or result.obligation_id == "": return Err("trace_a2ui_missing_obligation_identity")
-            val key = prefix + _trace_frame(qualification.subject_id) + _trace_frame(qualification.run_id) + _trace_frame(result.obligation_id)
+            val key = qualification_key + _trace_frame(result.obligation_id)
             obligations.push(KeyedRowRecord(key: key, fields: [
+                _trace_text_field("qualification_key", qualification_key),
                 _trace_text_field("subject_id", qualification.subject_id),
                 _trace_text_field("run_id", qualification.run_id),
                 _trace_text_field("obligation_id", result.obligation_id),
@@ -202,6 +225,7 @@ pub fn trace_a2ui_evidence_projection_v1(bundle: TraceEvidenceBundleV2) -> Resul
         _trace_collection("/view/trace/attempts", attempts)?,
         _trace_collection("/view/trace/cells", cells)?,
         _trace_collection("/view/trace/modules", modules)?,
+        _trace_collection("/view/trace/qualifications", qualifications)?,
         _trace_collection("/view/trace/obligations", obligations)?,
         _trace_collection("/view/trace/diagnostics", diagnostics)?,
         _trace_collection("/view/trace/coverage", coverage)?,
