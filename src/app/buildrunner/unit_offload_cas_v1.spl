@@ -1,0 +1,576 @@
+# BuildRunner External Unit Offload Consumer, Zero-Copy CAS Lookup & Fail-Closed Authority (CO-W4).
+#
+# Design: doc/05_design/compiler/perf/carbon_large_app_offload_codegen_design_v1.md §2.3, §2.4, §4.2, §4.3
+#
+# Consumes `unit_offload_dispatch.sdn` (`UnitOffloadDispatchPlanV1`), performs
+# zero-copy CAS lookups (`unit_offload_cas_lookup_v1`, `payload_writes_on_hit == 0`),
+# gates host slot admission via `host_slots_v1.spl`, verifies remote completions
+# via Ed25519 + request_digest + CAS SHA-256 (`remote_authority_v1.spl` /
+# `remote_host_v1.spl` / `distributed_submission.spl`), falls back deterministically
+# when remote authority is absent or verification fails, and emits
+# `unit_offload_receipt.sdn` + `linker_transport_plan.sdn`.
+
+use app.io.file_ops.{file_exists, file_read, file_atomic_write}
+use app.io.dir_ops.{dir_create_all}
+use app.io.env_ops.{env_get}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
+use std.common.build_manager.contracts.{BuildTaskV1, BuildHostV1}
+use std.common.contracts.distributed_control_v2.{ExecutionGrantV2, OperationEnvelopeV2, ExecutionEnvironmentV2}
+use std.common.task_runner.compiler_service.{compiler_service_coalesce_units_v1}
+use std.nogc_sync_mut.task_runner.distributed_operation_journal_v2.{DistributedOperationJournalV2}
+use compiler.driver.driver_build.unit_action_key_v1.{
+    UnitOffloadDispatchUnitV1, UnitOffloadDispatchPlanV1, UnitOffloadReceiptV1,
+    unit_offload_dispatch_parse_sdn_v1, unit_offload_receipt_empty_v1,
+    unit_offload_receipt_to_sdn_v1, unit_action_normalize_path_v1
+}
+use compiler.driver.cache.binary_object_cas.{
+    BINARY_OBJECT_CAS_MAX_BYTES, BinaryObjectCasHitV1,
+    binary_object_magic_valid, binary_object_cas_lookup_verified_v1,
+    binary_object_cas_put_zero_copy_v1
+}
+use compiler.driver.cache.cas_store.{
+    ResultManifest, ResultManifestVerifyV1, cas_open,
+    result_manifest_put_object_v1, result_manifest_lookup_verified_v1
+}
+use compiler.driver.driver_build.object_handoff_descriptor_v1.{
+    OBJ_INPUT_NATIVE, OBJ_BACKING_PINNED_FILE_RANGE,
+    ObjectHandoffPolicyV1, ObjectHandoffQueueV1,
+    object_handoff_policy_default_v1, object_handoff_queue_new_v1,
+    object_handoff_admit_cas_digest_v1
+}
+use compiler.backend.linker.object_handoff_link_bridge_v1.{
+    LinkerTransportPlanV1, linker_transport_config_external_v1,
+    linker_transport_plan_from_queue_v1, linker_transport_plan_to_sdn_v1,
+    linker_transport_attach_recipe_v1
+}
+use compiler.backend.linker.link_recipe_cache.{
+    LINKER_KIND_NATIVE_V1, link_resolve_strategy_v1
+}
+use app.buildrunner.host_slots_v1.{build_runner_offload_slot_budget_v1}
+use app.buildrunner.compiler_service_adapter.{compiler_service_dispatch_units_to_service_units_v1}
+use app.buildrunner.remote_authority_v1.{
+    RemoteCompletionEnvelopeV1, RemoteUnitOffloadAuthV1,
+    remote_verify_unit_offload_completion_v1
+}
+use app.llm_caret.workbench.distributed_grant_verification_v2.{DistributedAuthorityKeyV2}
+use app.buildrunner.remote_host_v1.{
+    RemoteCompletionBundleV1, RemoteUnitObjectResultV1,
+    remote_host_verify_collected_object_v1
+}
+use app.buildrunner.distributed_submission.{
+    ManagedBuildAdmissionV2, distributed_build_submit_v2,
+    distributed_build_begin_v2, distributed_build_complete_v2
+}
+
+# reason: CAS lookup result exposes hit flag, byte length, and zero-copy write counter
+@allow(primitive_api)
+pub struct UnitOffloadCasLookupResultV1:
+    hit: bool
+    action_digest: text
+    object_digest: text
+    blob_path: text
+    byte_len: i64
+    payload_writes_on_hit: i64
+    reason: text
+
+# reason: remote offload attempt bundles availability flag alongside raw object bytes
+@allow(primitive_api)
+pub struct UnitOffloadRemoteAttemptV1:
+    available: bool
+    reason: text
+    envelope: RemoteCompletionEnvelopeV1?
+    auth: RemoteUnitOffloadAuthV1?
+    object_bytes: [u8]
+
+# reason: parent-owned authority trust root carries integer epoch and policy revision fences
+@allow(primitive_api)
+pub struct RemoteUnitOffloadTrustRootV1:
+    issuer: DistributedAuthorityKeyV2
+    approver: DistributedAuthorityKeyV2
+    host_key: DistributedAuthorityKeyV2
+    policy_revision: i64
+    revocation_epoch: i64
+    session_generation: i64
+
+# reason: execution outcome carries ok flag, slot counts, coalesced batch count, and SDN receipt
+@allow(primitive_api)
+pub struct UnitOffloadExecOutcomeV1:
+    ok: bool
+    error: text
+    local_slots: i64
+    remote_slots: i64
+    coalesced_batches: i64
+    receipt: UnitOffloadReceiptV1
+    transport_plan: LinkerTransportPlanV1?
+    diagnostics: [text]
+
+fn _uoc_unit_id_valid(unit_id: text) -> bool:
+    if unit_id == "":
+        return false
+    if (unit_id.contains("..") or unit_id.contains("/") or
+            unit_id.contains("\\") or unit_id.contains("\0")):
+        return false
+    true
+
+fn _uoc_auth_matches_trust_root(auth: RemoteUnitOffloadAuthV1, trust: RemoteUnitOffloadTrustRootV1) -> bool:
+    if auth.issuer.identity != trust.issuer.identity or auth.issuer.public_key != trust.issuer.public_key:
+        return false
+    if auth.approver.identity != trust.approver.identity or auth.approver.public_key != trust.approver.public_key:
+        return false
+    if auth.host_key.identity != trust.host_key.identity or auth.host_key.public_key != trust.host_key.public_key:
+        return false
+    if (auth.policy_revision != trust.policy_revision or
+            auth.revocation_epoch != trust.revocation_epoch or
+            auth.session_generation != trust.session_generation):
+        return false
+    true
+
+fn _uoc_miss_lookup(action_digest: text, reason: text) -> UnitOffloadCasLookupResultV1:
+    UnitOffloadCasLookupResultV1(
+        hit: false,
+        action_digest: action_digest,
+        object_digest: "",
+        blob_path: "",
+        byte_len: 0,
+        payload_writes_on_hit: 0,
+        reason: reason
+    )
+
+pub fn unit_offload_cas_lookup_v1(cas_root: text, action_digest: text) -> UnitOffloadCasLookupResultV1:
+    if cas_root == "":
+        return _uoc_miss_lookup(action_digest, "cas-root-empty")
+    if not sha256_lower_hex_valid(action_digest):
+        return _uoc_miss_lookup(action_digest, "invalid-action-digest")
+    val manifest_res = result_manifest_lookup_verified_v1(cas_root, action_digest)
+    if not manifest_res.hit:
+        return _uoc_miss_lookup(action_digest, manifest_res.reason)
+    val manifest = manifest_res.manifest.unwrap()
+    val obj_digest = manifest.artifact_digests[0]
+    val obj_res = binary_object_cas_lookup_verified_v1(cas_root, obj_digest)
+    if not obj_res.hit:
+        return _uoc_miss_lookup(action_digest, obj_res.reason)
+    UnitOffloadCasLookupResultV1(
+        hit: true,
+        action_digest: action_digest,
+        object_digest: obj_res.digest,
+        blob_path: obj_res.blob_path,
+        byte_len: obj_res.byte_len,
+        payload_writes_on_hit: 0,
+        reason: "cas-hit-zero-copy"
+    )
+
+pub fn unit_offload_cas_store_v1(
+    cas_root: text,
+    action_digest: text,
+    object_bytes: [u8],
+    output_fingerprint: text = "",
+    dep_manifest: text = ""
+) -> Result<UnitOffloadCasLookupResultV1, text>:
+    if cas_root == "":
+        return Err("cas-root-empty")
+    if not sha256_lower_hex_valid(action_digest):
+        return Err("invalid-action-digest")
+    if object_bytes.len() < 4 or object_bytes.len() > BINARY_OBJECT_CAS_MAX_BYTES:
+        return Err("invalid-object-size")
+    if not binary_object_magic_valid(object_bytes):
+        return Err("invalid-object-magic")
+    if not cas_open(cas_root):
+        return Err("cas-open-failed")
+    val put_res = binary_object_cas_put_zero_copy_v1(cas_root, object_bytes)
+    if put_res.digest == "":
+        return Err(put_res.reason)
+    val fp = if output_fingerprint != "": output_fingerprint else: put_res.digest
+    val dm = if dep_manifest != "": dep_manifest else: action_digest
+    val rm = ResultManifest(
+        action_digest: action_digest,
+        result_kind: "unit-object-v1",
+        artifact_digests: [put_res.digest],
+        output_fingerprint: fp,
+        dependency_manifest: dm,
+        producer_schema: 1
+    )
+    if not result_manifest_put_object_v1(cas_root, action_digest, rm):
+        return Err("result-manifest-put-failed")
+    Ok(UnitOffloadCasLookupResultV1(
+        hit: put_res.hit,
+        action_digest: action_digest,
+        object_digest: put_res.digest,
+        blob_path: put_res.blob_path,
+        byte_len: put_res.byte_len,
+        payload_writes_on_hit: 0,
+        reason: put_res.reason
+    ))
+
+# Verifies and commits a WAL-tracked remote unit offload execution, then stores
+# its verified object in CAS and admits it zero-copy into `ObjectHandoffQueueV1`.
+# On verification failure, transitions WAL to `"failed"` without polluting CAS.
+# reason: WAL verification gate takes logical_position and integer epoch/time bounds
+@allow(primitive_api)
+pub fn unit_offload_verify_and_admit_wal_v1(
+    owner: DistributedOperationJournalV2,
+    grant: ExecutionGrantV2,
+    request: OperationEnvelopeV2,
+    task: BuildTaskV1,
+    host: BuildHostV1,
+    requested: ExecutionEnvironmentV2,
+    observed: ExecutionEnvironmentV2,
+    now: i64,
+    policy_revision: i64,
+    revocation_epoch: i64,
+    session_generation: i64,
+    bundle: RemoteCompletionBundleV1,
+    auth: RemoteUnitOffloadAuthV1,
+    object_bytes: [u8],
+    cas_root: text,
+    queue: ObjectHandoffQueueV1,
+    logical_name: text,
+    logical_position: i64,
+    target_abi: text
+) -> Result<(DistributedOperationJournalV2, ObjectHandoffQueueV1, UnitOffloadCasLookupResultV1), text>:
+    if not _uoc_unit_id_valid(logical_name):
+        return Err("OFFLOAD_INVALID_UNIT_ID")
+    if target_abi == "" or logical_position < 0:
+        return Err("OFFLOAD_INVALID_HANDOFF_TARGET")
+    if (auth.request.id != request.id or auth.request.payload_digest != request.payload_digest or
+            auth.request.host_id != request.host_id or auth.request.operation != request.operation or
+            auth.request.environment_digest != request.environment_digest or
+            auth.signed.grant.id != grant.id or auth.signed.grant.environment_digest != grant.environment_digest or
+            auth.task.id != task.id or auth.task.cache_key != task.cache_key or
+            auth.task.producer_digest != task.producer_digest or
+            auth.expected.host_id != host.id or auth.expected.operation_id != request.id or
+            auth.now != now or auth.policy_revision != policy_revision or
+            auth.revocation_epoch != revocation_epoch or
+            auth.session_generation != session_generation):
+        return Err("OFFLOAD_WAL_AUTH_BINDING_MISMATCH")
+    val admitted = distributed_build_submit_v2(
+        owner, grant, request, task, host, requested, observed,
+        now, policy_revision, revocation_epoch, session_generation)?
+    val executing_journal = distributed_build_begin_v2(
+        admitted.journal, grant, request, task, host, requested, observed,
+        now, policy_revision, revocation_epoch, session_generation)?
+    match remote_host_verify_collected_object_v1(
+            bundle, object_bytes, auth.expected_object_digest, logical_name):
+        case Err(obj_err):
+            val fail_digest = sha256_text("ACCEPT_FAIL:" + obj_err)
+            val _failed_j = distributed_build_complete_v2(
+                executing_journal, grant, request, task, host, requested, observed,
+                now, policy_revision, revocation_epoch, session_generation, fail_digest, false)
+            return Err(obj_err)
+        case Ok(verified_obj):
+            match remote_verify_unit_offload_completion_v1(
+                    verified_obj.bundle.completion, auth, verified_obj.object_bytes):
+                case Err(auth_err):
+                    val fail_digest = sha256_text("ACCEPT_FAIL:" + auth_err)
+                    val _failed_j = distributed_build_complete_v2(
+                        executing_journal, grant, request, task, host, requested, observed,
+                        now, policy_revision, revocation_epoch, session_generation, fail_digest, false)
+                    return Err(auth_err)
+                case Ok(_env):
+                    val cas_res = match unit_offload_cas_store_v1(
+                            cas_root, auth.expected_action_digest, verified_obj.object_bytes,
+                            bundle.completion.result_digest, bundle.completion.output_inventory_digest):
+                        case Err(store_err):
+                            val fail_digest = sha256_text("CAS_FAIL:" + store_err)
+                            val _failed_j = distributed_build_complete_v2(
+                                executing_journal, grant, request, task, host, requested, observed,
+                                now, policy_revision, revocation_epoch, session_generation, fail_digest, false)
+                            return Err(store_err)
+                        case Ok(r): r
+                    val admitted_q = object_handoff_admit_cas_digest_v1(
+                        queue, OBJ_INPUT_NATIVE, target_abi, logical_name,
+                        logical_position, 0, cas_res.object_digest)
+                    if not admitted_q.ok:
+                        val fail_digest = sha256_text("HANDOFF_FAIL:" + admitted_q.error)
+                        val _failed_j = distributed_build_complete_v2(
+                            executing_journal, grant, request, task, host, requested, observed,
+                            now, policy_revision, revocation_epoch, session_generation, fail_digest, false)
+                        return Err("handoff-admit-failed:" + admitted_q.error)
+                    val done_journal = distributed_build_complete_v2(
+                        executing_journal, grant, request, task, host, requested, observed,
+                        now, policy_revision, revocation_epoch, session_generation,
+                        cas_res.object_digest, true)?
+                    Ok((done_journal, admitted_q.queue, cas_res))
+
+fn _uoc_offline_fetch(u: UnitOffloadDispatchUnitV1, plan: UnitOffloadDispatchPlanV1) -> UnitOffloadRemoteAttemptV1:
+    UnitOffloadRemoteAttemptV1(
+        available: false,
+        reason: "remote-authority-absent",
+        envelope: None,
+        auth: None,
+        object_bytes: []
+    )
+
+# reason: slot limits and remote authority flag parameterize unit offload dispatch execution
+@allow(primitive_api)
+pub fn unit_offload_execute_dispatch_plan_v1(
+    plan: UnitOffloadDispatchPlanV1,
+    cas_root: text,
+    spool_root: text,
+    configured_slots: i64,
+    remote_slots: i64,
+    has_remote_authority: bool,
+    remote_fetch_fn: fn(UnitOffloadDispatchUnitV1, UnitOffloadDispatchPlanV1) -> UnitOffloadRemoteAttemptV1,
+    trusted_authority: RemoteUnitOffloadTrustRootV1? = None
+) -> UnitOffloadExecOutcomeV1:
+    val local_slots = build_runner_offload_slot_budget_v1(
+        if configured_slots > 0: configured_slots else: 4, 1200, "local")
+    val eff_remote_slots = if has_remote_authority and remote_slots > 0:
+        build_runner_offload_slot_budget_v1(remote_slots, 1200, "remote")
+    else:
+        0
+    var receipt = unit_offload_receipt_empty_v1(plan.request_digest)
+    receipt.total_units = plan.total_dirty_units
+    receipt.pure_ordinary_offload_count = plan.pure_ordinary_count
+    receipt.macro_barrier_local_count = plan.macro_barrier_count
+    receipt.aop_weave_local_count = plan.aop_weave_count
+    receipt.tldr_fallback_local_count = plan.tldr_fallback_count
+
+    var remote_units: [UnitOffloadDispatchUnitV1] = []
+    var uid_list: [text] = []
+    var sp_list: [text] = []
+    var bytes_list: [i64] = []
+    var mac_list: [bool] = []
+    var aop_list: [bool] = []
+    for u in plan.units:
+        if u.remote_eligible:
+            remote_units.push(u)
+            uid_list.push(u.unit_id)
+            sp_list.push(u.source_path)
+            bytes_list.push(u.est_bytes)
+            mac_list.push(false)
+            aop_list.push(false)
+
+    val svc_units = compiler_service_dispatch_units_to_service_units_v1(
+        uid_list, sp_list, bytes_list, mac_list, aop_list)
+    val batches = compiler_service_coalesce_units_v1(svc_units, 65536, 8)
+    receipt.remote_offload_attempted = remote_units.len()
+
+    var queue = object_handoff_queue_new_v1(
+        object_handoff_policy_default_v1(false), spool_root, cas_root)
+    var diagnostics: [text] = []
+
+    for u in remote_units:
+        if not _uoc_unit_id_valid(u.unit_id):
+            receipt.remote_local_fallback_count = receipt.remote_local_fallback_count + 1
+            receipt.fallback_unit_ids.push(u.unit_id)
+            diagnostics.push("local-fallback:{u.unit_id}:OFFLOAD_INVALID_UNIT_ID")
+            continue
+
+        val cas_hit = unit_offload_cas_lookup_v1(cas_root, u.action_digest)
+        if cas_hit.hit:
+            val admitted = object_handoff_admit_cas_digest_v1(
+                queue, OBJ_INPUT_NATIVE, plan.target_triple,
+                u.unit_id, u.logical_position, 0, cas_hit.object_digest)
+            if admitted.ok:
+                queue = admitted.queue
+                receipt.cas_hits_zero_copy = receipt.cas_hits_zero_copy + 1
+                receipt.remote_offload_verified = receipt.remote_offload_verified + 1
+                receipt.verified_unit_ids.push(u.unit_id)
+                diagnostics.push("cas-hit:{u.unit_id}:{cas_hit.object_digest}")
+                continue
+            diagnostics.push("cas-admit-failed:{u.unit_id}:{admitted.error}")
+
+        if not has_remote_authority or eff_remote_slots <= 0:
+            receipt.remote_local_fallback_count = receipt.remote_local_fallback_count + 1
+            receipt.fallback_unit_ids.push(u.unit_id)
+            val reason = if not has_remote_authority: "remote-authority-absent" else: "remote-slots-exhausted"
+            diagnostics.push("local-fallback:{u.unit_id}:{reason}")
+            continue
+
+        val attempt = remote_fetch_fn(u, plan)
+        if not attempt.available:
+            receipt.remote_local_fallback_count = receipt.remote_local_fallback_count + 1
+            receipt.fallback_unit_ids.push(u.unit_id)
+            val reason = if attempt.reason != "": attempt.reason else: "remote-host-offline"
+            diagnostics.push("local-fallback:{u.unit_id}:{reason}")
+            continue
+
+        if attempt.envelope.is_none() or attempt.auth.is_none():
+            receipt.remote_local_fallback_count = receipt.remote_local_fallback_count + 1
+            receipt.fallback_unit_ids.push(u.unit_id)
+            diagnostics.push("local-fallback:{u.unit_id}:remote-missing-authority-bundle")
+            continue
+
+        val env = attempt.envelope.unwrap()
+        val auth = attempt.auth.unwrap()
+        if auth.expected_unit_request_digest != plan.request_digest or auth.task.producer_digest != plan.request_digest:
+            receipt.remote_local_fallback_count = receipt.remote_local_fallback_count + 1
+            receipt.fallback_unit_ids.push(u.unit_id)
+            diagnostics.push("local-fallback:{u.unit_id}:OFFLOAD_REQUEST_DIGEST_MISMATCH")
+            continue
+        if auth.expected_action_digest != u.action_digest or auth.task.cache_key != u.action_digest:
+            receipt.remote_local_fallback_count = receipt.remote_local_fallback_count + 1
+            receipt.fallback_unit_ids.push(u.unit_id)
+            diagnostics.push("local-fallback:{u.unit_id}:OFFLOAD_ACTION_DIGEST_MISMATCH")
+            continue
+        if auth.task.source_digest != u.source_digest:
+            receipt.remote_local_fallback_count = receipt.remote_local_fallback_count + 1
+            receipt.fallback_unit_ids.push(u.unit_id)
+            diagnostics.push("local-fallback:{u.unit_id}:OFFLOAD_SOURCE_DIGEST_MISMATCH")
+            continue
+        if val trust = trusted_authority:
+            if not _uoc_auth_matches_trust_root(auth, trust):
+                receipt.remote_local_fallback_count = receipt.remote_local_fallback_count + 1
+                receipt.fallback_unit_ids.push(u.unit_id)
+                diagnostics.push("local-fallback:{u.unit_id}:OFFLOAD_UNTRUSTED_AUTHORITY")
+                continue
+        match remote_verify_unit_offload_completion_v1(env, auth, attempt.object_bytes):
+            case Err(verify_err):
+                # Fail closed: never store unverified or tampered remote payloads into CAS.
+                receipt.remote_local_fallback_count = receipt.remote_local_fallback_count + 1
+                receipt.fallback_unit_ids.push(u.unit_id)
+                diagnostics.push("local-fallback:{u.unit_id}:{verify_err}")
+                continue
+            case Ok(_verified):
+                if not binary_object_magic_valid(attempt.object_bytes):
+                    receipt.remote_local_fallback_count = receipt.remote_local_fallback_count + 1
+                    receipt.fallback_unit_ids.push(u.unit_id)
+                    diagnostics.push("local-fallback:{u.unit_id}:OFFLOAD_INVALID_OBJECT_MAGIC")
+                    continue
+                match unit_offload_cas_store_v1(
+                        cas_root, u.action_digest, attempt.object_bytes,
+                        plan.request_digest, u.source_digest):
+                    case Err(store_err):
+                        receipt.remote_local_fallback_count = receipt.remote_local_fallback_count + 1
+                        receipt.fallback_unit_ids.push(u.unit_id)
+                        diagnostics.push("local-fallback:{u.unit_id}:{store_err}")
+                    case Ok(stored):
+                        val admitted = object_handoff_admit_cas_digest_v1(
+                            queue, OBJ_INPUT_NATIVE, plan.target_triple,
+                            u.unit_id, u.logical_position, 0, stored.object_digest)
+                        if admitted.ok:
+                            queue = admitted.queue
+                            receipt.remote_offload_verified = receipt.remote_offload_verified + 1
+                            receipt.verified_unit_ids.push(u.unit_id)
+                            diagnostics.push("remote-verified:{u.unit_id}:{stored.object_digest}")
+                        else:
+                            receipt.remote_local_fallback_count = receipt.remote_local_fallback_count + 1
+                            receipt.fallback_unit_ids.push(u.unit_id)
+                            diagnostics.push("local-fallback:{u.unit_id}:{admitted.error}")
+
+    receipt.payload_writes_on_hit = queue.payload_writes_on_hit
+    var transport_plan: LinkerTransportPlanV1? = None
+    if queue.descriptors.len() > 0:
+        val lcfg = linker_transport_config_external_v1(plan.target_triple, "", 4096)
+        val raw_plan = linker_transport_plan_from_queue_v1(queue, lcfg)
+        val strat = link_resolve_strategy_v1("auto", "", queue.descriptors.len())
+        val attached = linker_transport_attach_recipe_v1(
+            raw_plan, LINKER_KIND_NATIVE_V1, strat, plan.request_digest)
+        transport_plan = Some(attached)
+
+    UnitOffloadExecOutcomeV1(
+        ok: true,
+        error: "",
+        local_slots: local_slots,
+        remote_slots: eff_remote_slots,
+        coalesced_batches: batches.len(),
+        receipt: receipt,
+        transport_plan: transport_plan,
+        diagnostics: diagnostics
+    )
+
+# reason: configured_slots bounds local fallback slot admission
+@allow(primitive_api)
+pub fn unit_offload_execute_cas_and_fallback_v1(
+    plan: UnitOffloadDispatchPlanV1,
+    cas_root: text,
+    spool_root: text,
+    configured_slots: i64 = 4
+) -> UnitOffloadExecOutcomeV1:
+    unit_offload_execute_dispatch_plan_v1(
+        plan, cas_root, spool_root, configured_slots, 0, false, _uoc_offline_fetch)
+
+fn _uoc_parent_dir(path: text) -> text:
+    val norm = unit_action_normalize_path_v1(path)
+    val slash = norm.rfind("/")
+    if slash <= 0:
+        return "."
+    norm.substring(0, slash)
+
+# reason: CLI offload-dispatch entrypoint returns POSIX process exit status code
+@allow(primitive_api)
+pub fn unit_offload_dispatch_cli_v1(args: [text]) -> i64:
+    var dispatch_path = ""
+    var receipt_path = ""
+    var linker_plan_path = ""
+    var cas_root = ""
+    var spool_root = ""
+    var max_jobs: i64 = 4
+    var i: i64 = 0
+    while i < args.len():
+        val arg = args[i]
+        if arg == "offload-dispatch":
+            i = i + 1
+            continue
+        if (arg == "--offload-dispatch" or arg == "--offload-receipt" or
+                arg == "--linker-plan" or arg == "--cas-root" or
+                arg == "--spool-root" or arg == "--max-jobs"):
+            if i + 1 >= args.len():
+                print "buildrunner: missing option value for {arg}"
+                return 2
+            val v = args[i + 1]
+            if arg == "--offload-dispatch": dispatch_path = v
+            elif arg == "--offload-receipt": receipt_path = v
+            elif arg == "--linker-plan": linker_plan_path = v
+            elif arg == "--cas-root": cas_root = v
+            elif arg == "--spool-root": spool_root = v
+            elif arg == "--max-jobs":
+                match v.to_i64():
+                    case Some(n):
+                        if n > 0: max_jobs = n
+                    case None:
+                        print "buildrunner: invalid --max-jobs value: {v}"
+                        return 2
+            i = i + 2
+        elif arg == "--help" or arg == "-h":
+            print "buildrunner --offload-dispatch FILE [--offload-receipt FILE] [--linker-plan FILE] [--cas-root DIR] [--spool-root DIR] [--max-jobs N]"
+            return 0
+        else:
+            print "buildrunner: unknown offload-dispatch option: {arg}"
+            return 2
+
+    if dispatch_path == "" or not file_exists(dispatch_path):
+        print "buildrunner: offload dispatch file missing: {dispatch_path}"
+        return 2
+
+    val dispatch_dir = _uoc_parent_dir(dispatch_path)
+    if receipt_path == "":
+        receipt_path = "{dispatch_dir}/unit_offload_receipt.sdn"
+    if linker_plan_path == "":
+        linker_plan_path = "{dispatch_dir}/linker_transport_plan.sdn"
+    if cas_root == "":
+        val env_cas = (env_get("SIMPLE_OFFLOAD_CAS_ROOT") ?? "").trim()
+        cas_root = if env_cas != "": env_cas else: "{dispatch_dir}/cas"
+    if spool_root == "":
+        spool_root = "{dispatch_dir}/spool"
+
+    val plan = match unit_offload_dispatch_parse_sdn_v1(file_read(dispatch_path)):
+        case Ok(p): p
+        case Err(msg):
+            print "buildrunner: invalid unit_offload_dispatch.sdn: {msg}"
+            return 2
+
+    val _mk_r = dir_create_all(_uoc_parent_dir(receipt_path))
+    val outcome = unit_offload_execute_cas_and_fallback_v1(
+        plan, cas_root, spool_root, max_jobs)
+
+    if not file_atomic_write(receipt_path, unit_offload_receipt_to_sdn_v1(outcome.receipt)):
+        print "buildrunner: failed to write unit_offload_receipt.sdn: {receipt_path}"
+        return 2
+
+    if val lplan = outcome.transport_plan:
+        val _mk_lp = dir_create_all(_uoc_parent_dir(linker_plan_path))
+        if not file_atomic_write(linker_plan_path, linker_transport_plan_to_sdn_v1(lplan)):
+            print "buildrunner: failed to write linker_transport_plan.sdn: {linker_plan_path}"
+            return 2
+
+    print "buildrunner: offload-dispatch verified={outcome.receipt.remote_offload_verified} cas_hits={outcome.receipt.cas_hits_zero_copy} fallback={outcome.receipt.remote_local_fallback_count} payload_writes_on_hit={outcome.receipt.payload_writes_on_hit}"
+    0
+
+export UnitOffloadCasLookupResultV1, UnitOffloadRemoteAttemptV1, UnitOffloadExecOutcomeV1
+export RemoteUnitOffloadTrustRootV1
+export unit_offload_cas_lookup_v1, unit_offload_cas_store_v1
+export unit_offload_verify_and_admit_wal_v1
+export unit_offload_execute_dispatch_plan_v1, unit_offload_execute_cas_and_fallback_v1
+export unit_offload_dispatch_cli_v1

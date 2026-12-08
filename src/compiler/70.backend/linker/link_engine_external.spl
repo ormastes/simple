@@ -27,7 +27,9 @@ use compiler.backend.linker.link_recipe_cache.{
     LinkRecipeKeyInputV1, LinkRecipeV1, LinkRecipeLookupResultV1, LinkRecipeCacheStoreV1,
     LINKER_KIND_SIMPLE_INTERNAL_V1, LINKER_KIND_LLD_V1, LINKER_KIND_MOLD_V1, LINKER_KIND_NATIVE_V1,
     link_recipe_build_v1, link_recipe_gc_flags_for_linker_v1,
-    link_resolve_strategy_v1, link_replay_manifest_write_if_requested_v1
+    link_recipe_input_graph_digest_v1, link_recipe_resolve_or_build_v1,
+    link_resolve_strategy_v1, link_strategy_linker_flags_v1,
+    link_replay_manifest_write_if_requested_v1
 }
 
 var _g_external_link_recipe_cache_v1: LinkRecipeCacheStoreV1 = LinkRecipeCacheStoreV1.new()
@@ -619,12 +621,18 @@ pub fn link_request_config_with_shared_packs_v1(
         pie: config.pie,
         debug: config.debug,
         strip_output: config.strip_output,
+        prefer_size_linker: config.prefer_size_linker,
         verbose: config.verbose,
         allow_duplicate_definitions: config.allow_duplicate_definitions,
         allow_cc_fallback: config.allow_cc_fallback,
         retained_symbols: retained,
         extra_flags: extra,
-        runtime_bundle: config.runtime_bundle
+        runtime_bundle: config.runtime_bundle,
+        lto_mode: config.lto_mode,
+        debug_info_level: config.debug_info_level,
+        debug_storage: config.debug_storage,
+        cc_hint: config.cc_hint,
+        link_strategy: config.link_strategy
     ))
 
 pub fn link_request_to_native_with_shared_packs_v1(
@@ -646,6 +654,171 @@ pub fn link_request_to_native_with_shared_packs_v1(
             objs.push(o)
     link_request_to_native_with_config(req, policy, cfg_res.unwrap(), objs, output)
 
+# reason: recipe preview record carries boolean ok and cache_hit flags alongside linker/recipe metadata
+@allow(primitive_api)
+pub struct LinkTransportRecipePreviewV1:
+    ok: bool
+    error: text
+    linker_kind: text
+    link_strategy: text
+    recipe_key: text
+    cache_hit: bool
+    cache_reason: text
+    resolved_args: [text]
+    gc_flags: [text]
+
+fn _link_preview_error_v1(error: text) -> LinkTransportRecipePreviewV1:
+    LinkTransportRecipePreviewV1(
+        ok: false,
+        error: error,
+        linker_kind: "",
+        link_strategy: "",
+        recipe_key: "",
+        cache_hit: false,
+        cache_reason: "rejected",
+        resolved_args: [],
+        gc_flags: []
+    )
+
+# reason: transport recipe preview accepts boolean inputs_ordered and gc_sections flags
+@allow(primitive_api)
+pub fn link_engine_plan_recipe_preview_v1(
+    req: LinkRequestV1,
+    config: NativeLinkConfig,
+    ordered_external_paths: [text],
+    inputs_ordered: bool,
+    shared_packs: [SharedPackLinkInputV1],
+    rpath_entries: [text],
+    gc_sections: bool,
+    archive_digests: [text],
+    input_graph_digest: text,
+    mut cache: LinkRecipeCacheStoreV1
+) -> LinkTransportRecipePreviewV1:
+    if not inputs_ordered:
+        return _link_preview_error_v1("transport-inputs-unordered")
+    if ordered_external_paths.len() == 0:
+        return _link_preview_error_v1("transport-empty-inputs")
+    for p in ordered_external_paths:
+        if p == "":
+            return _link_preview_error_v1("transport-empty-input-path")
+    val req_status = link_request_v1_validate(req, requirement_from_header(req.header))
+    if req_status != "":
+        return _link_preview_error_v1("request-rejected:" + req_status)
+    val target_error = link_request_target_error_v1(req.target)
+    if target_error != "":
+        return _link_preview_error_v1("target-rejected:" + target_error)
+    val cfg_res = if shared_packs.len() > 0 or rpath_entries.len() > 0:
+        link_request_config_with_shared_packs_v1(req, config, shared_packs, rpath_entries)
+    else:
+        val triple = if config.target_triple != "": config.target_triple else: link_target_triple(req.target)
+        val abi = if config.linker_abi != "": config.linker_abi else: native_linker_abi_for_target(triple)
+        var libs: [text] = []
+        for lib in config.libraries: libs.push(lib)
+        var lib_paths: [text] = []
+        for lp in config.library_paths: lib_paths.push(lp)
+        var retained: [text] = []
+        for sym in config.retained_symbols: retained.push(sym)
+        var extra: [text] = []
+        for ef in config.extra_flags: extra.push(ef)
+        Ok(NativeLinkConfig(
+            libraries: libs,
+            library_paths: lib_paths,
+            runtime_path: config.runtime_path,
+            target_triple: triple,
+            linker_abi: abi,
+            pie: config.pie,
+            debug: config.debug,
+            strip_output: config.strip_output,
+            prefer_size_linker: config.prefer_size_linker,
+            verbose: config.verbose,
+            allow_duplicate_definitions: config.allow_duplicate_definitions,
+            allow_cc_fallback: config.allow_cc_fallback,
+            retained_symbols: retained,
+            extra_flags: extra,
+            runtime_bundle: config.runtime_bundle,
+            lto_mode: config.lto_mode,
+            debug_info_level: config.debug_info_level,
+            debug_storage: config.debug_storage,
+            cc_hint: config.cc_hint,
+            link_strategy: config.link_strategy
+        ))
+    if cfg_res.is_err():
+        return _link_preview_error_v1("shared-pack-rejected:" + cfg_res.unwrap_err())
+    val eff_cfg = cfg_res.unwrap()
+    val pre_kind = link_request_classify_linker_kind_v1(requested_linker_override(), "")
+    val resolved_strategy = link_resolve_strategy_v1(
+        eff_cfg.link_strategy, env_get("SIMPLE_LINK_STRATEGY") ?? "", ordered_external_paths.len())
+    val strategy_flags = link_strategy_linker_flags_v1(resolved_strategy, pre_kind)
+    var resolved_args: [text] = []
+    for p in ordered_external_paths:
+        resolved_args.push(p)
+    for sf in strategy_flags:
+        if not resolved_args.contains(sf):
+            resolved_args.push(sf)
+    for ef in eff_cfg.extra_flags:
+        resolved_args.push(ef)
+    val eff_graph_digest = if input_graph_digest != "":
+        input_graph_digest
+    else:
+        link_recipe_input_graph_digest_v1(ordered_external_paths, [], [])
+    val key_input = link_request_recipe_key_input_v1(
+        req, eff_cfg, pre_kind, "", "", gc_sections, archive_digests, eff_graph_digest)
+    val (lookup, recipe) = link_recipe_resolve_or_build_v1(
+        cache, key_input, resolved_args, "", eff_graph_digest)
+    LinkTransportRecipePreviewV1(
+        ok: true,
+        error: "",
+        linker_kind: pre_kind,
+        link_strategy: resolved_strategy,
+        recipe_key: recipe.recipe_key,
+        cache_hit: lookup.hit,
+        cache_reason: lookup.reason,
+        resolved_args: recipe.resolved_args,
+        gc_flags: recipe.gc_flags
+    )
+
+# reason: transport execution adapter accepts boolean inputs_ordered and gc_sections flags
+@allow(primitive_api)
+pub fn link_request_to_native_with_transport_v1(
+    req: LinkRequestV1,
+    policy: LinkExecutionPolicyV1,
+    config: NativeLinkConfig,
+    ordered_external_paths: [text],
+    inputs_ordered: bool,
+    shared_packs: [SharedPackLinkInputV1],
+    rpath_entries: [text],
+    gc_sections: bool,
+    archive_digests: [text],
+    input_graph_digest: text,
+    output: text
+) -> LinkReceiptV1:
+    if not inputs_ordered or ordered_external_paths.len() == 0:
+        debug("link-engine-external", "transport link rejected: unordered or empty external inputs")
+        return base_receipt(req, policy, "none", LinkOutcomeV1.InputError, LinkAccountingClassV1.NotCertified)
+    var objs: [text] = []
+    for o in ordered_external_paths:
+        if o == "":
+            debug("link-engine-external", "transport link rejected: empty external path")
+            return base_receipt(req, policy, "none", LinkOutcomeV1.InputError, LinkAccountingClassV1.NotCertified)
+        objs.push(o)
+    val cfg_res = if shared_packs.len() > 0 or rpath_entries.len() > 0:
+        link_request_config_with_shared_packs_v1(req, config, shared_packs, rpath_entries)
+    else:
+        Ok(config)
+    if cfg_res.is_err():
+        debug("link-engine-external", "transport shared-pack plan rejected: {cfg_res.unwrap_err()}")
+        return base_receipt(req, policy, "none", LinkOutcomeV1.InputError, LinkAccountingClassV1.NotCertified)
+    val eff_cfg = cfg_res.unwrap()
+    val pre_kind = link_request_classify_linker_kind_v1(requested_linker_override(), "")
+    val eff_graph_digest = if input_graph_digest != "":
+        input_graph_digest
+    else:
+        link_recipe_input_graph_digest_v1(objs, [], [])
+    val _preview_res = link_request_recipe_resolve_v1(
+        req, eff_cfg, pre_kind, "", "", gc_sections, archive_digests, eff_graph_digest,
+        _g_external_link_recipe_cache_v1)
+    link_request_to_native_with_config(req, policy, eff_cfg, objs, output)
+
 export LINK_ARCH_X86_64, LINK_ARCH_AARCH64
 export LINK_OS_LINUX, LINK_OS_MACOS, LINK_OS_FREEBSD, LINK_OS_WINDOWS
 export LINK_ABI_GNU, LINK_ABI_MSVC
@@ -657,6 +830,7 @@ export link_request_target_error_v1
 export classify_link_error
 export link_request_classify_linker_kind_v1, link_request_recipe_key_input_v1
 export link_request_recipe_resolve_v1, link_request_recipe_record_v1, link_external_recipe_cache_v1
-export SharedPackLinkKindV1, SharedPackLinkInputV1
+export SharedPackLinkKindV1, SharedPackLinkInputV1, LinkTransportRecipePreviewV1
 export shared_pack_link_kind_for_triple_v1, shared_pack_validate_inputs_v1, shared_pack_link_args_v1
 export link_request_config_with_shared_packs_v1, link_request_to_native_with_shared_packs_v1
+export link_engine_plan_recipe_preview_v1, link_request_to_native_with_transport_v1

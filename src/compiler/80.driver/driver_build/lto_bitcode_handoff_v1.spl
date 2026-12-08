@@ -11,7 +11,10 @@
 use compiler.driver.driver_build.batch_memory_reclaim_v1.{BatchMemoryCountersV1}
 use compiler.driver.driver_build.object_handoff_descriptor_v1.{
     OBJ_INPUT_BITCODE, OBJ_BACKING_PINNED_FILE_RANGE, OBJ_BACKING_SPOOL_FILE,
-    ObjectHandoffDescriptorV1}
+    ObjectHandoffDescriptorV1, ObjectHandoffQueueV1,
+    object_handoff_admit_cached_v1, object_handoff_publish_file_v1}
+use compiler.driver.cache.binary_object_cas.{BINARY_OBJECT_CAS_MAX_BYTES}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded_bytes}
 
 pub val LTO_MODE_NONE: i64 = 0
 pub val LTO_MODE_THIN: i64 = 1
@@ -126,7 +129,9 @@ pub fn lto_handoff_admit_unit_v1(session: LtoHandoffSessionV1, unit: LtoBitcodeU
             error: "invalid-bitcode-unit",
             session: session
         )
-    var next_units = session.units
+    var next_units: [LtoBitcodeUnitV1] = []
+    for existing in session.units:
+        next_units.push(existing)
     next_units.push(unit)
     val next_cache_used = if unit.is_cache_hit:
         session.backend_cache_used_bytes + unit.bitcode_bytes
@@ -263,13 +268,16 @@ pub fn lto_handoff_to_handoff_descriptors_v1(session: LtoHandoffSessionV1,
         ))
     descriptors
 
+fn _lto_sdn_escape(s: text) -> text:
+    s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+
 pub fn lto_handoff_receipt_sdn_v1(session: LtoHandoffSessionV1,
         plan: LtoHandoffPlanResultV1) -> text:
     var lines: [text] = [
         "lto_handoff_receipt:",
         "  mode: {session.policy.mode}",
         "  plan_ok: {plan.ok}",
-        "  error: \"{plan.error}\"",
+        "  error: \"{_lto_sdn_escape(plan.error)}\"",
         "  units: {session.units.len()}",
         "  total_bitcode_bytes: {session.total_bitcode_bytes}",
         "  total_summary_bytes: {session.total_summary_bytes}",
@@ -285,9 +293,44 @@ pub fn lto_handoff_receipt_sdn_v1(session: LtoHandoffSessionV1,
     ]
     lines.join("\n")
 
+# Feeds MIR-retired bitcode units from an `LtoHandoffSessionV1` into an
+# `ObjectHandoffQueueV1` in deterministic `logical_position` order, keeping
+# cached hits zero-copy (`payload_writes_on_hit == 0`). Fails closed if producer
+# MIR retirement has not been verified.
+pub fn lto_handoff_enqueue_into_queue_v1(session: LtoHandoffSessionV1,
+        queue: ObjectHandoffQueueV1, target_abi: text) -> Result<ObjectHandoffQueueV1, text>:
+    if session.policy.require_mir_retired_before_lto and not session.producer_retire_verified:
+        return Err("producer-mir-not-retired")
+    if target_abi == "":
+        return Err("empty-target-abi")
+    val descs = lto_handoff_to_handoff_descriptors_v1(session, target_abi)
+    var q = queue
+    for d in descs:
+        if d.is_cache_hit:
+            val admitted = object_handoff_admit_cached_v1(
+                q, OBJ_INPUT_BITCODE, target_abi, d.logical_name,
+                d.logical_position, d.group_id, d.file_path,
+                d.range_offset, d.range_length, d.content_digest)
+            if not admitted.ok:
+                return Err("lto-cached-admit-failed:{d.logical_name}:{admitted.error}")
+            q = admitted.queue
+        else:
+            match file_read_regular_no_follow_bounded_bytes(d.file_path, BINARY_OBJECT_CAS_MAX_BYTES):
+                case Err(_):
+                    return Err("lto-bitcode-read-failed:{d.logical_name}")
+                case Ok(bytes):
+                    val pub_res = object_handoff_publish_file_v1(
+                        q, OBJ_INPUT_BITCODE, target_abi, d.logical_name,
+                        d.logical_position, d.group_id, bytes, -1, false)
+                    if not pub_res.ok:
+                        return Err("lto-bitcode-publish-failed:{d.logical_name}:{pub_res.error}")
+                    q = pub_res.queue
+    Ok(q)
+
 export LTO_MODE_NONE, LTO_MODE_THIN, LTO_MODE_FULL
 export LtoBudgetPolicyV1, LtoBitcodeUnitV1, LtoHandoffSessionV1
 export LtoHandoffAdmitResultV1, LtoHandoffPlanResultV1
 export lto_budget_policy_default_v1, lto_handoff_session_new_v1
 export lto_handoff_admit_unit_v1, lto_handoff_compute_plan_v1
-export lto_handoff_to_handoff_descriptors_v1, lto_handoff_receipt_sdn_v1
+export lto_handoff_to_handoff_descriptors_v1, lto_handoff_enqueue_into_queue_v1
+export lto_handoff_receipt_sdn_v1

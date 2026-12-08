@@ -42,12 +42,12 @@ fn binary_object_magic_valid(bytes: [u8]) -> bool:
     binary_object_magic_kind(bytes) != ""
 
 fn binary_object_cas_blob_path(root: text, digest: text) -> text:
-    if not sha256_lower_hex_valid(digest):
+    if root == "" or not sha256_lower_hex_valid(digest):
         return ""
     "{root}/objects/sha256/{digest.substring(0, 2)}/{digest.substring(2, 64)}"
 
 fn binary_object_cas_read(root: text, digest: text, max_bytes: i64) -> [u8]?:
-    if max_bytes < 4 or max_bytes > BINARY_OBJECT_CAS_MAX_BYTES:
+    if root == "" or max_bytes < 4 or max_bytes > BINARY_OBJECT_CAS_MAX_BYTES:
         return None
     val path = binary_object_cas_blob_path(root, digest)
     if path == "":
@@ -67,11 +67,13 @@ fn binary_object_cas_verify(root: text, digest: text) -> bool:
     false
 
 fn binary_object_cas_put(root: text, bytes: [u8]) -> text:
-    if (bytes.len() < 4 or bytes.len() > BINARY_OBJECT_CAS_MAX_BYTES or
+    if (root == "" or bytes.len() < 4 or bytes.len() > BINARY_OBJECT_CAS_MAX_BYTES or
             not binary_object_magic_valid(bytes)):
         return ""
     val digest = sha256_u8_hex(bytes)
     val destination = binary_object_cas_blob_path(root, digest)
+    if destination == "":
+        return ""
     val parent = "{root}/objects/sha256/{digest.substring(0, 2)}"
     if not dir_create_all(parent):
         return ""
@@ -109,7 +111,160 @@ fn binary_object_cas_put(root: text, bytes: [u8]) -> text:
         return digest
     ""
 
+# reason: verified CAS hit/put result carries boolean hit flag, byte length, and write counter
+@allow(primitive_api)
+pub struct BinaryObjectCasHitV1:
+    hit: bool
+    digest: text
+    blob_path: text
+    byte_len: i64
+    payload_writes: i64
+    reason: text
+
+# reason: bitcode magic predicate returns boolean header validity
+@allow(primitive_api)
+pub fn binary_object_is_llvm_bitcode_v1(bytes: [u8]) -> bool:
+    if bytes.len() < 4:
+        return false
+    val b0 = bytes[0].to_i64()
+    val b1 = bytes[1].to_i64()
+    val b2 = bytes[2].to_i64()
+    val b3 = bytes[3].to_i64()
+    # Raw LLVM bitcode ("BC\xc0\xde") or Darwin bitcode wrapper (0x0B17C0DE LE)
+    ((b0 == 0x42 and b1 == 0x43 and b2 == 0xC0 and b3 == 0xDE) or
+     (b0 == 0xDE and b1 == 0xC0 and b2 == 0x17 and b3 == 0x0B))
+
+pub fn binary_object_cas_lookup_verified_v1(root: text, digest: text) -> BinaryObjectCasHitV1:
+    if root == "" or not sha256_lower_hex_valid(digest):
+        return BinaryObjectCasHitV1(
+            hit: false, digest: "", blob_path: "", byte_len: 0,
+            payload_writes: 0, reason: "cas-invalid-digest")
+    val path = binary_object_cas_blob_path(root, digest)
+    if path == "":
+        return BinaryObjectCasHitV1(
+            hit: false, digest: "", blob_path: "", byte_len: 0,
+            payload_writes: 0, reason: "cas-invalid-path")
+    match file_read_regular_no_follow_bounded_bytes(path, BINARY_OBJECT_CAS_MAX_BYTES):
+        case Err(_):
+            BinaryObjectCasHitV1(
+                hit: false, digest: "", blob_path: "", byte_len: 0,
+                payload_writes: 0, reason: "cas-miss")
+        case Ok(bytes):
+            if not binary_object_magic_valid(bytes):
+                return BinaryObjectCasHitV1(
+                    hit: false, digest: "", blob_path: "", byte_len: 0,
+                    payload_writes: 0, reason: "cas-invalid-magic")
+            if sha256_u8_hex(bytes) != digest:
+                return BinaryObjectCasHitV1(
+                    hit: false, digest: "", blob_path: "", byte_len: 0,
+                    payload_writes: 0, reason: "cas-digest-mismatch")
+            BinaryObjectCasHitV1(
+                hit: true, digest: digest, blob_path: path, byte_len: bytes.len(),
+                payload_writes: 0, reason: "cas-hit-zero-copy")
+
+pub fn binary_object_cas_put_zero_copy_v1(root: text, bytes: [u8]) -> BinaryObjectCasHitV1:
+    if root == "":
+        return BinaryObjectCasHitV1(
+            hit: false, digest: "", blob_path: "", byte_len: 0,
+            payload_writes: 0, reason: "cas-root-empty")
+    if bytes.len() < 4 or bytes.len() > BINARY_OBJECT_CAS_MAX_BYTES or not binary_object_magic_valid(bytes):
+        return BinaryObjectCasHitV1(
+            hit: false, digest: "", blob_path: "", byte_len: 0,
+            payload_writes: 0, reason: "cas-invalid-object")
+    val digest = sha256_u8_hex(bytes)
+    val path = binary_object_cas_blob_path(root, digest)
+    if path == "":
+        return BinaryObjectCasHitV1(
+            hit: false, digest: "", blob_path: "", byte_len: 0,
+            payload_writes: 0, reason: "cas-invalid-path")
+    if binary_object_cas_verify(root, digest):
+        return BinaryObjectCasHitV1(
+            hit: true, digest: digest, blob_path: path, byte_len: bytes.len(),
+            payload_writes: 0, reason: "cas-dedup-zero-write")
+    val stored = binary_object_cas_put(root, bytes)
+    if stored == "":
+        return BinaryObjectCasHitV1(
+            hit: false, digest: "", blob_path: "", byte_len: 0,
+            payload_writes: 0, reason: "cas-store-failed")
+    BinaryObjectCasHitV1(
+        hit: false, digest: stored, blob_path: path, byte_len: bytes.len(),
+        payload_writes: 1, reason: "cas-stored")
+
+# reason: verified CAS bitcode predicate returns boolean digest and magic validity
+@allow(primitive_api)
+pub fn binary_object_cas_verify_bitcode_v1(root: text, digest: text) -> bool:
+    if root == "" or not sha256_lower_hex_valid(digest):
+        return false
+    val path = binary_object_cas_blob_path(root, digest)
+    if path == "":
+        return false
+    match file_read_regular_no_follow_bounded_bytes(path, BINARY_OBJECT_CAS_MAX_BYTES):
+        case Err(_): false
+        case Ok(bytes):
+            binary_object_is_llvm_bitcode_v1(bytes) and sha256_u8_hex(bytes) == digest
+
+pub fn binary_object_cas_put_bitcode_v1(root: text, bytes: [u8]) -> BinaryObjectCasHitV1:
+    if root == "":
+        return BinaryObjectCasHitV1(
+            hit: false, digest: "", blob_path: "", byte_len: 0,
+            payload_writes: 0, reason: "cas-root-empty")
+    if bytes.len() < 4 or bytes.len() > BINARY_OBJECT_CAS_MAX_BYTES or not binary_object_is_llvm_bitcode_v1(bytes):
+        return BinaryObjectCasHitV1(
+            hit: false, digest: "", blob_path: "", byte_len: 0,
+            payload_writes: 0, reason: "cas-invalid-bitcode")
+    val digest = sha256_u8_hex(bytes)
+    val path = binary_object_cas_blob_path(root, digest)
+    if path == "":
+        return BinaryObjectCasHitV1(
+            hit: false, digest: "", blob_path: "", byte_len: 0,
+            payload_writes: 0, reason: "cas-invalid-path")
+    if binary_object_cas_verify_bitcode_v1(root, digest):
+        return BinaryObjectCasHitV1(
+            hit: true, digest: digest, blob_path: path, byte_len: bytes.len(),
+            payload_writes: 0, reason: "cas-bitcode-dedup-zero-write")
+    val parent = "{root}/objects/sha256/{digest.substring(0, 2)}"
+    if not dir_create_all(parent):
+        return BinaryObjectCasHitV1(
+            hit: false, digest: "", blob_path: "", byte_len: 0,
+            payload_writes: 0, reason: "cas-dir-failed")
+    val stage_dir = secure_temp_dir_raw(parent, "simple-bitcode-cas")
+    if stage_dir == "":
+        return BinaryObjectCasHitV1(
+            hit: false, digest: "", blob_path: "", byte_len: 0,
+            payload_writes: 0, reason: "cas-stage-failed")
+    val staged = stage_dir + "/bitcode.bc"
+    if not file_write_bytes(staged, bytes):
+        dir_remove(stage_dir, true)
+        return BinaryObjectCasHitV1(
+            hit: false, digest: "", blob_path: "", byte_len: 0,
+            payload_writes: 0, reason: "cas-write-failed")
+    match file_read_regular_no_follow_bounded_bytes(staged, BINARY_OBJECT_CAS_MAX_BYTES):
+        case Err(_):
+            dir_remove(stage_dir, true)
+            return BinaryObjectCasHitV1(
+                hit: false, digest: "", blob_path: "", byte_len: 0,
+                payload_writes: 0, reason: "cas-stage-verify-failed")
+        case Ok(staged_bytes):
+            if (not binary_object_is_llvm_bitcode_v1(staged_bytes) or
+                    sha256_u8_hex(staged_bytes) != digest):
+                dir_remove(stage_dir, true)
+                return BinaryObjectCasHitV1(
+                    hit: false, digest: "", blob_path: "", byte_len: 0,
+                    payload_writes: 0, reason: "cas-stage-verify-failed")
+    val pub_status = file_publish_noreplace_raw(staged, path)
+    dir_remove(stage_dir, true)
+    if (pub_status == 1 or pub_status == 0) and binary_object_cas_verify_bitcode_v1(root, digest):
+        return BinaryObjectCasHitV1(
+            hit: false, digest: digest, blob_path: path, byte_len: bytes.len(),
+            payload_writes: 1, reason: "cas-bitcode-stored")
+    BinaryObjectCasHitV1(
+        hit: false, digest: "", blob_path: "", byte_len: 0,
+        payload_writes: 0, reason: "cas-publish-failed")
+
 export BINARY_OBJECT_CAS_MAX_BYTES
-export binary_object_magic_kind, binary_object_magic_valid
+export BinaryObjectCasHitV1
+export binary_object_magic_kind, binary_object_magic_valid, binary_object_is_llvm_bitcode_v1
 export binary_object_cas_blob_path, binary_object_cas_read
 export binary_object_cas_verify, binary_object_cas_put
+export binary_object_cas_lookup_verified_v1, binary_object_cas_put_zero_copy_v1
+export binary_object_cas_verify_bitcode_v1, binary_object_cas_put_bitcode_v1

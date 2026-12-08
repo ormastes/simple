@@ -1,0 +1,303 @@
+# Unit tests for CAS -> ObjectHandoffQueueV1 -> LTO Bitcode Handoff ->
+# LinkerTransportPlanV1 -> link_engine_external / link_recipe_cache parity (CO-W4).
+
+use std.spec.{describe, it, expect, step}
+use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
+use std.common.kernel_plugin.ids.{KpfId128, KpfDigest256}
+use std.common.kernel_plugin.schema_header.{KpfSchemaHeaderV1, KPF_ABI_VERSION_V1, KPF_SCHEMA_HEADER_V1_SIZE}
+use std.common.linker.link_request_v1.{LinkTargetV1, LinkRequestV1}
+use std.common.linker.link_policy_v1.{LinkExecutionModeV1, LinkExecutionPolicyV1}
+use std.common.linker.link_receipt_v1.{LinkOutcomeV1}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove}
+use std.nogc_sync_mut.io.file_ops.{file_write_bytes}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use app.io.file_ops.{secure_temp_dir}
+use compiler.driver.cache.binary_object_cas.{
+    binary_object_cas_lookup_verified_v1, binary_object_cas_put_zero_copy_v1,
+    binary_object_is_llvm_bitcode_v1, binary_object_cas_put_bitcode_v1,
+    binary_object_cas_verify_bitcode_v1}
+use compiler.driver.cache.cas_store.{
+    ResultManifest, cas_open, result_manifest_put_object_v1, result_manifest_lookup_verified_v1}
+use compiler.driver.driver_build.batch_memory_reclaim_v1.{
+    batch_memory_counters_empty_v1, batch_memory_record_module_live_v1,
+    batch_memory_record_module_retired_v1}
+use compiler.driver.driver_build.object_handoff_descriptor_v1.{
+    OBJ_INPUT_NATIVE, OBJ_INPUT_BITCODE, OBJ_INPUT_ARCHIVE,
+    OBJ_BACKING_PINNED_FILE_RANGE,
+    object_handoff_policy_default_v1, object_handoff_queue_new_v1,
+    object_handoff_admit_cas_digest_v1, object_handoff_publish_file_v1,
+    object_handoff_publish_or_reuse_cas_v1}
+use compiler.driver.driver_build.lto_bitcode_handoff_v1.{
+    LTO_MODE_THIN, LtoBitcodeUnitV1, lto_budget_policy_default_v1,
+    lto_handoff_session_new_v1, lto_handoff_admit_unit_v1,
+    lto_handoff_enqueue_into_queue_v1}
+use compiler.backend.linker.linker_wrapper.{NativeLinkConfig}
+use compiler.backend.linker.link_recipe_cache.{
+    LinkRecipeCacheStoreV1, link_recipe_input_graph_digest_v1}
+use compiler.backend.linker.link_engine_external.{
+    LINK_ARCH_X86_64, LINK_OS_LINUX, LINK_ABI_GNU, LINK_OBJECT_FORMAT_ELF, LINK_ENDIAN_LITTLE,
+    SharedPackLinkInputV1, SharedPackLinkKindV1,
+    shared_pack_link_kind_for_triple_v1, link_request_to_native_config,
+    link_engine_plan_recipe_preview_v1, link_request_to_native_with_transport_v1}
+use compiler.backend.linker.object_handoff_link_bridge_v1.{
+    LINKER_TRANSPORT_PLAN_SCHEMA_V1,
+    linker_transport_config_external_v1, linker_transport_plan_from_queue_v1,
+    linker_transport_attach_shared_packs_v1, linker_transport_preview_recipe_v1,
+    linker_transport_execute_external_v1,
+    linker_transport_plan_to_sdn_v1, linker_transport_plan_parse_sdn_v1}
+
+val LTC_TMP_ROOT: text = get_temp_dir().replace("\\", "/")
+
+fn _fake_elf(tag: i64, size: i64) -> [u8]:
+    var out: [u8] = [0x7Fu8, 0x45u8, 0x4Cu8, 0x46u8]
+    var i: i64 = 4
+    while i < size:
+        out.push(((tag + i) % 251).to_u8())
+        i = i + 1
+    out
+
+fn _fake_bc(tag: i64, size: i64) -> [u8]:
+    var out: [u8] = [0x42u8, 0x43u8, 0xC0u8, 0xDEu8]
+    var i: i64 = 4
+    while i < size:
+        out.push(((tag + i) % 251).to_u8())
+        i = i + 1
+    out
+
+fn _fake_darwin_bc(tag: i64, size: i64) -> [u8]:
+    var out: [u8] = [0xDEu8, 0xC0u8, 0x17u8, 0x0Bu8]
+    var i: i64 = 4
+    while i < size:
+        out.push(((tag + i) % 251).to_u8())
+        i = i + 1
+    out
+
+fn _hdr(lo: u64) -> KpfSchemaHeaderV1:
+    KpfSchemaHeaderV1(
+        abi_version: KPF_ABI_VERSION_V1,
+        struct_size: KPF_SCHEMA_HEADER_V1_SIZE,
+        schema_id: KpfId128(hi: 1, lo: lo),
+        schema_major: 1,
+        schema_minor: 0,
+        schema_digest: KpfDigest256(w0: 1, w1: 0, w2: 0, w3: 0),
+        reserved0: 0)
+
+fn _linux_req() -> LinkRequestV1:
+    LinkRequestV1(
+        header: _hdr(1),
+        target: LinkTargetV1(
+            arch: LINK_ARCH_X86_64, os: LINK_OS_LINUX, abi: LINK_ABI_GNU,
+            object_format: LINK_OBJECT_FORMAT_ELF, endian: LINK_ENDIAN_LITTLE,
+            address_width: 64),
+        inputs_manifest_digest: KpfDigest256(w0: 2, w1: 0, w2: 0, w3: 0),
+        output_contract: 1,
+        semantic_profile_digest: KpfDigest256(w0: 3, w1: 0, w2: 0, w3: 0),
+        runtime_sysroot_digest: KpfDigest256(w0: 4, w1: 0, w2: 0, w3: 0),
+        required_features: 0, layout_handle: 0, debug_handle: 0, reproducibility: 0)
+
+fn _fast_policy() -> LinkExecutionPolicyV1:
+    LinkExecutionPolicyV1(
+        header: _hdr(2),
+        mode: LinkExecutionModeV1.Fast,
+        job_memory_limit_bytes: 0, scratch_limit_bytes: 0,
+        max_workers: 1, allowed_placements: 0, enforcement_requirement: 0)
+
+describe "CAS -> ObjectHandoffQueueV1 -> LinkerTransportPlanV1 zero-copy wiring":
+    it "reuses CAS objects with payload_writes_on_hit == 0 and round-trips linker_transport_plan.sdn":
+        val root = secure_temp_dir(LTC_TMP_ROOT, "ltc-cas-bridge").unwrap()
+        val cas_root = "{root}/cas"
+        val spool_root = "{root}/spool"
+        expect(cas_open(cas_root)).to_be(true)
+
+        val obj_a = _fake_elf(1, 96)
+        val obj_b = _fake_elf(2, 96)
+        val put_a = binary_object_cas_put_zero_copy_v1(cas_root, obj_a)
+        expect(put_a.hit).to_be(false)
+        expect(put_a.payload_writes).to_equal(1)
+
+        val dedup_a = binary_object_cas_put_zero_copy_v1(cas_root, obj_a)
+        expect(dedup_a.hit).to_be(true)
+        expect(dedup_a.payload_writes).to_equal(0)
+
+        val act_a = sha256_text("act-a")
+        expect(result_manifest_put_object_v1(cas_root, act_a, ResultManifest(
+            action_digest: act_a,
+            result_kind: "unit-object-v1",
+            artifact_digests: [put_a.digest],
+            output_fingerprint: "fp-a",
+            dependency_manifest: "dm-a",
+            producer_schema: 1))).to_be(true)
+        val rm_hit = result_manifest_lookup_verified_v1(cas_root, act_a)
+        expect(rm_hit.hit).to_be(true)
+
+        var q = object_handoff_queue_new_v1(
+            object_handoff_policy_default_v1(false), spool_root, cas_root)
+        # Enqueue out of logical order: obj_b at pos 1, obj_a CAS hit at pos 0
+        val r_b = object_handoff_publish_or_reuse_cas_v1(
+            q, OBJ_INPUT_NATIVE, "x86_64-unknown-linux-gnu", "unit_b.o", 1, 0, obj_b, -1, false)
+        expect(r_b.ok).to_be(true)
+        q = r_b.queue
+
+        val r_a = object_handoff_admit_cas_digest_v1(
+            q, OBJ_INPUT_NATIVE, "x86_64-unknown-linux-gnu", "unit_a.o", 0, 0, put_a.digest)
+        expect(r_a.ok).to_be(true)
+        q = r_a.queue
+        expect(q.payload_writes_on_hit).to_equal(0)
+
+        step("build linker transport plan")
+        val lcfg = linker_transport_config_external_v1(
+            "x86_64-unknown-linux-gnu", "{root}/app.out", 64)
+        var plan = linker_transport_plan_from_queue_v1(q, lcfg)
+        expect(plan.ok).to_be(true)
+        expect(plan.inputs_ordered).to_be(true)
+        expect(plan.payload_writes_on_hit).to_equal(0)
+        expect(plan.zero_copy_hit_count).to_equal(1)
+        expect(plan.inputs.len()).to_equal(2)
+        expect(plan.inputs[0].logical_name).to_equal("unit_a.o")
+        expect(plan.inputs[1].logical_name).to_equal("unit_b.o")
+
+        step("attach shared packs and preview recipe")
+        val sp = SharedPackLinkInputV1(
+            pack_name: "simple_rt_core",
+            soname: "libsimple_rt_core.so.1",
+            dso_path: "/tmp/lib/libsimple_rt_core.so.1",
+            import_lib_path: "",
+            rpath_entry: "$ORIGIN/../lib",
+            kind: shared_pack_link_kind_for_triple_v1("x86_64-unknown-linux-gnu"))
+        plan = linker_transport_attach_shared_packs_v1(plan, [sp]).unwrap()
+
+        val req = _linux_req()
+        val ncfg = link_request_to_native_config(req, _fast_policy())
+        var rcache = LinkRecipeCacheStoreV1.new()
+        val (plan1, prev1) = linker_transport_preview_recipe_v1(plan, req, ncfg, true, rcache)
+        expect(prev1.ok).to_be(true)
+        expect(prev1.cache_hit).to_be(false)
+        expect(plan1.recipe_key).to_equal(prev1.recipe_key)
+
+        step("second recipe preview")
+        val (_plan2, prev2) = linker_transport_preview_recipe_v1(plan1, req, ncfg, true, rcache)
+        expect(prev2.ok).to_be(true)
+        expect(prev2.cache_hit).to_be(true)
+        expect(prev2.recipe_key).to_equal(prev1.recipe_key)
+
+        step("round-trip linker_transport_plan.sdn")
+        val sdn = linker_transport_plan_to_sdn_v1(plan1)
+        expect(sdn).to_contain("schema: \"{LINKER_TRANSPORT_PLAN_SCHEMA_V1}\"")
+        expect(sdn).to_contain("inputs_ordered: true")
+        expect(sdn).to_contain("payload_writes_on_hit: 0")
+        val reparsed = linker_transport_plan_parse_sdn_v1(sdn).unwrap()
+        expect(reparsed.ok).to_be(true)
+        expect(reparsed.inputs_ordered).to_be(true)
+        expect(reparsed.recipe_key).to_equal(plan1.recipe_key)
+        expect(reparsed.external_paths).to_equal(plan1.external_paths)
+        expect(reparsed.shared_pack_paths).to_equal(["/tmp/lib/libsimple_rt_core.so.1"])
+
+        val _rm = dir_remove(root, true)
+
+    it "bridges LTO bitcode units through ObjectHandoffQueueV1 and fails closed on unretired MIR or unordered inputs":
+        val root = secure_temp_dir(LTC_TMP_ROOT, "ltc-lto-bridge").unwrap()
+        val cas_root = "{root}/cas"
+        val bc_a = _fake_bc(5, 64)
+        expect(binary_object_is_llvm_bitcode_v1(bc_a)).to_be(true)
+        val bc_put = binary_object_cas_put_bitcode_v1(cas_root, bc_a)
+        expect(bc_put.digest).to_equal(sha256_u8_hex(bc_a))
+        expect(binary_object_cas_verify_bitcode_v1(cas_root, bc_put.digest)).to_be(true)
+
+        val bc_b_path = "{root}/mod_b.bc"
+        val bc_b = _fake_bc(6, 72)
+        expect(file_write_bytes(bc_b_path, bc_b)).to_be(true)
+
+        val lto_policy = lto_budget_policy_default_v1(LTO_MODE_THIN, 4294967296)
+        val unretired_session = lto_handoff_session_new_v1(lto_policy)
+        var q = object_handoff_queue_new_v1(
+            object_handoff_policy_default_v1(false), "{root}/spool", cas_root)
+        val fail_unretired = lto_handoff_enqueue_into_queue_v1(
+            unretired_session, q, "x86_64-unknown-linux-gnu")
+        expect(fail_unretired.is_err()).to_be(true)
+        expect(fail_unretired.unwrap_err()).to_equal("producer-mir-not-retired")
+
+        var counters = batch_memory_counters_empty_v1()
+        counters = batch_memory_record_module_live_v1(counters, 1024, true)
+        counters = batch_memory_record_module_retired_v1(counters, 1024, true)
+        var session = lto_handoff_session_new_v1(lto_policy)
+        session = lto_handoff_admit_unit_v1(session, LtoBitcodeUnitV1(
+            module_name: "mod_b", logical_position: 1, bitcode_path: bc_b_path,
+            bitcode_bytes: 72, summary_bytes: 64, content_digest: sha256_u8_hex(bc_b),
+            producer_mir_retired: true, is_cache_hit: false), counters).session
+        session = lto_handoff_admit_unit_v1(session, LtoBitcodeUnitV1(
+            module_name: "mod_a", logical_position: 0, bitcode_path: bc_put.blob_path,
+            bitcode_bytes: 64, summary_bytes: 64, content_digest: bc_put.digest,
+            producer_mir_retired: true, is_cache_hit: true), counters).session
+
+        val q_lto = lto_handoff_enqueue_into_queue_v1(session, q, "x86_64-unknown-linux-gnu").unwrap()
+        val lplan = linker_transport_plan_from_queue_v1(
+            q_lto, linker_transport_config_external_v1("x86_64-unknown-linux-gnu", "{root}/lto.out", 64))
+        expect(lplan.ok).to_be(true)
+        expect(lplan.bitcode_input_count).to_equal(2)
+        expect(lplan.zero_copy_hit_count).to_equal(1)
+        expect(lplan.payload_writes_on_hit).to_equal(0)
+        expect(lplan.inputs[0].logical_name).to_equal("mod_a")
+        expect(lplan.inputs[1].logical_name).to_equal("mod_b")
+
+        step("fail-closed on unordered transport or empty paths")
+        val req = _linux_req()
+        val pol = _fast_policy()
+        val ncfg = link_request_to_native_config(req, pol)
+        var rcache = LinkRecipeCacheStoreV1.new()
+        val unordered_prev = link_engine_plan_recipe_preview_v1(
+            req, ncfg, ["a.o", "b.o"], false, [], [], true, [], "", rcache)
+        expect(unordered_prev.ok).to_be(false)
+        expect(unordered_prev.error).to_equal("transport-inputs-unordered")
+
+        val unordered_rcpt = link_request_to_native_with_transport_v1(
+            req, pol, ncfg, ["a.o"], false, [], [], true, [], "", "{root}/bad.out")
+        expect(unordered_rcpt.outcome).to_equal(LinkOutcomeV1.InputError)
+
+        var bad_plan = lplan
+        bad_plan.inputs_ordered = false
+        val bad_exec = linker_transport_execute_external_v1(bad_plan, req, pol, ncfg, true)
+        expect(bad_exec.outcome).to_equal(LinkOutcomeV1.InputError)
+
+        val g1 = link_recipe_input_graph_digest_v1(["a.o", "b.o"], ["d1", "d2"], [1, 1])
+        val g2 = link_recipe_input_graph_digest_v1(["b.o", "a.o"], ["d2", "d1"], [1, 1])
+        expect(g1 == g2).to_equal(false)
+
+        step("Darwin bitcode wrapper magic, non-bitcode rejection, and non-aliasing queue/session")
+        val darwin_bc = _fake_darwin_bc(9, 64)
+        expect(binary_object_is_llvm_bitcode_v1(darwin_bc)).to_be(true)
+        val darwin_put = binary_object_cas_put_bitcode_v1(cas_root, darwin_bc)
+        expect(darwin_put.digest).to_equal(sha256_u8_hex(darwin_bc))
+        val q_before = object_handoff_queue_new_v1(
+            object_handoff_policy_default_v1(false), "{root}/spool_bc", cas_root)
+        val admit_darwin = object_handoff_admit_cas_digest_v1(
+            q_before, OBJ_INPUT_BITCODE, "arm64-apple-darwin", "mod_darwin", 0, 0, darwin_put.digest)
+        expect(admit_darwin.ok).to_be(true)
+        expect(q_before.descriptors.len()).to_equal(0)
+        expect(admit_darwin.queue.descriptors.len()).to_equal(1)
+
+        val bad_bc_bytes = _fake_elf(7, 64)
+        val bad_bc_pub = object_handoff_publish_file_v1(
+            q_before, OBJ_INPUT_BITCODE, "x86_64-unknown-linux-gnu", "not_bc", 0, 0, bad_bc_bytes, -1, false)
+        expect(bad_bc_pub.ok).to_be(false)
+        expect(bad_bc_pub.error).to_equal("invalid-bitcode-magic")
+        val elf_put = binary_object_cas_put_zero_copy_v1(cas_root, bad_bc_bytes)
+        val bad_bc_cas = object_handoff_admit_cas_digest_v1(
+            q_before, OBJ_INPUT_BITCODE, "x86_64-unknown-linux-gnu", "elf_as_bc", 0, 0, elf_put.digest)
+        expect(bad_bc_cas.ok).to_be(false)
+        expect(bad_bc_cas.error).to_equal("cas-invalid-bitcode-magic")
+
+        step("UTF-8 & escaped linker_transport_plan SDN round-trip and fail-closed parser checks")
+        var utf8_plan = lplan
+        utf8_plan.output_path = "{root}/한글_경로\t\"quoted\"\\out"
+        val utf8_sdn = linker_transport_plan_to_sdn_v1(utf8_plan)
+        val utf8_parsed = linker_transport_plan_parse_sdn_v1(utf8_sdn).unwrap()
+        expect(utf8_parsed.output_path).to_equal(utf8_plan.output_path)
+
+        val bad_unordered_sdn = utf8_sdn.replace("inputs_ordered: true", "inputs_ordered: false")
+        expect(linker_transport_plan_parse_sdn_v1(bad_unordered_sdn).is_err()).to_be(true)
+        val bad_neg_pos = utf8_sdn.replace("logical_position: 0", "logical_position: -1")
+        expect(linker_transport_plan_parse_sdn_v1(bad_neg_pos).is_err()).to_be(true)
+        val bad_order_pos = utf8_sdn.replace("logical_position: 0", "logical_position: 5")
+        expect(linker_transport_plan_parse_sdn_v1(bad_order_pos).is_err()).to_be(true)
+
+        val _rm = dir_remove(root, true)
