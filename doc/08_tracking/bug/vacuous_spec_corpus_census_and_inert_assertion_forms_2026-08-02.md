@@ -2790,3 +2790,36 @@ files  vac_examples  family (digits collapsed to N)
 ## Triage 2026-09-13
 
 This is a 5,095-file census with an ongoing multi-session repair backlog (6 repaired so far), not a single actionable bug. No new repair attempted this pass given the remaining shard size. Leaving OPEN as previously tracked.
+
+## Update 2026-12-08 (FIX-P3-SPEC-CORPUS: vhdl_backend_spec fix + 20 passing inert-spec repairs)
+
+Verified via `SIMPLE_LIB=src SIMPLE_BIN=/home/yoon/dev/simple/bin/local/simple timeout 50 /home/yoon/dev/simple/bin/local/simple test <spec> --mode=interpreter`:
+
+- **Target cited file repaired (`test/01_unit/compiler/backend/vhdl_backend_spec.spl:1158`):**
+  Replaced void-returning `check(compiled.vhdl.contains("result_out")).to_equal(false)` with `expect(compiled.vhdl.contains("result_out")).to_equal(false)` (only inert chain in the file; full file still exceeds 50s in interpreter due to RV32 core lowering).
+- **20 specs repaired & verified 100% PASS (`<50s`, `--mode=interpreter`):**
+  1. `test/01_unit/app/interpreter/collections/persistent_dict_intensive_spec.spl` (`20/20` PASS — replaced 45 bare `assert`s with `expect(...)`)
+  2. `test/01_unit/lib/engine/command_spec.spl` (`12/12` PASS — replaced 8 `expect(1).to_equal(1)` placeholders with `match cmd:` field assertions)
+  3. `test/01_unit/compiler/interpreter/closure_nested_typed_binding_spec.spl` (`7/7` PASS — replaced 4 unreachable `expect(1/2).to_equal(1/2)` with fail-fast `expect("unreachable ... branch executed").to_equal("")`)
+  4. `test/01_unit/os/net_acceleration_spec.spl` (`1/1` PASS — added `var g_failures: i64`, `expect(ok).to_equal(true)`, `run_suite()`, wrapped in `describe`/`it`)
+  5. `test/03_system/feature/usage/syntax_spec.spl` (`15/15` PASS — replaced 15 `check(true)` stubs with computed/parsed assertions)
+  6. `test/03_system/feature/compiler/bootstrap_system_spec.spl` (`22/22` PASS — replaced 14 `check(true)` stubs with `host_os`, `host_arch`, `file_exists`/`file_write`/`file_read_text`, `parse_target_features`, and `parse_and_build_module` assertions)
+  7. `test/03_system/feature/usage/stackless_coroutines_spec.spl` (`24/24` PASS — replaced `check(true)` stubs with `Result`, `Future`/`Promise`, and interleaved sequence assertions)
+  8. `test/03_system/feature/usage/async_features_spec.spl` (`42/42` PASS — replaced 28 `check(true)` stubs with real `Future`/`Promise`/`Poll`, enum match, and tuple destructuring assertions)
+  9. `test/01_unit/app/build_coverage_spec.spl` (`3/3` PASS — replaced generic copy-paste `check(true)` coverage fixture with `app.build.feature_flags.parse_target_features`)
+  10. `test/01_unit/app/test_runner_coverage_spec.spl` (`3/3` PASS — replaced with `std.test_runner.execution_strategy.ExecutionStrategy` checks)
+  11. `test/01_unit/compiler/backend/backend_coverage_spec.spl` (`2/2` PASS — replaced with `BackendKind.to_text`, `compileoptions_default_options`, and `compileoptions_debug_options`)
+  12. `test/01_unit/compiler/codegen/codegen_coverage_spec.spl` (`2/2` PASS — replaced with `available_backends()` and `backend_for_name()`)
+  13. `test/01_unit/compiler_core/ast_coverage_spec.spl` (`3/3` PASS — replaced with `parse_and_build_module`, `core_frontend_parse_reset`, `module_get_decls`, and error detection)
+  14. `test/01_unit/compiler_core/mir_coverage_spec.spl` (`2/2` PASS — replaced with `LocalId`, `LocalKind`, `MirType.bits`/`sbits`/`i64`)
+  15. `test/01_unit/compiler_core/types_coverage_spec.spl` (`2/2` PASS — replaced with `KeyError.MissingKeys`/`ExtraKeys`)
+  16. `test/01_unit/lib/database_coverage_spec.spl` (`1/1` PASS — replaced with `StringInterner.empty()`/`intern()`)
+  17. `test/01_unit/lib/compositor/stacking_renorm_spec.spl` (`7/7` PASS — added `.to_equal(true)` to 6 matcher-less `expect(order_ok(...))` calls)
+  18. `test/01_unit/compiler/mir/provider_dict_default_relocation_spec.spl` (`3/3` PASS — replaced trailing `expect(true).to_be(true)` with `expect(reloc_errors.len()).to_equal(0)`)
+  19. `test/01_unit/compiler_core/auto_coverage_1_spec.spl` (`8/8` PASS — replaced literal tautology copy with core frontend AST checks)
+  20. `test/01_unit/compiler_core/auto_coverage_2_spec.spl` (`5/5` PASS — replaced literal tautology copy with `compileoptions_with_target`/`compileoptions_with_optimization`/`compileoptions_mode`)
+- **Additional inert-assertion repairs exposing pre-existing gaps (honest fail):**
+  - `test/01_unit/compiler/native/baremetal_syntax_spec.spl`: replaced 14 bare `assert`s with `parse_and_build_module`/`parse_named_decl` AST assertions (`23/30` PASS; 7 pre-existing missing `@volatile`, `@ 0x...`, and `static assert` parser gaps remain).
+  - `test/01_unit/lib/nogc_async_mut/concurrent_wrappers_spec.spl`: replaced 4 `check(true)` assertions (`sleep`, `yield`, `try_lock`, `try_read`) with real assertions (`40/41` PASS; 1 pre-existing missing `rt_thread_spawn_isolated2` extern at line 204).
+- All 26 touched `test/**` files checked by `scripts/check/check-spec-missing-path-vacuity.shs` (`PASS -- 26 specs checked, 0 missing-path references`).
+- **Status:** `open` (large corpus backlog remains).

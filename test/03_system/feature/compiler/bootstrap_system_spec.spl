@@ -18,7 +18,14 @@ doc/05_design/REQ-SYS-BOOTSTRAP-c353.md
 """
 # @req: REQ-SYS-BOOTSTRAP-c353
 
-use nogc_sync_mut.platform.{is_windows, is_unix, is_linux, is_macos, dir_sep, path_sep, exe_ext, lib_ext}
+use nogc_sync_mut.platform.{is_windows, is_unix, is_linux, is_macos, host_os, host_arch, normalize_path, is_absolute_path, join_path, dir_sep, path_sep, exe_ext, lib_ext}
+use app.io.minimal_runtime_ops.{file_exists, file_read_text, time_now_unix_micros}
+use std.io_runtime.{file_write, file_delete}
+use app.build.feature_flags.{parse_target_features}
+use compiler.frontend.core.frontend.{core_frontend_parse_reset}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.core.parser.{parser_has_errors}
+use compiler.core.ast.{module_get_decls, decl_get_name}
 fn check(condition: bool):
     expect(condition).to_equal(true)
 fn check_msg(condition: bool, message: text):
@@ -34,26 +41,23 @@ class TestClass:
 describe "Bootstrap System":
     describe "Platform Detection":
         it "detects current platform":
-            # This test verifies the wrapper can detect the platform
-            # The fact that we're running proves detection works
-            check(true)
+            val os = host_os()
+            check(os == "linux" or os == "macos" or os == "windows" or os == "freebsd" or os == "netbsd" or os == "openbsd")
 
         it "normalizes architecture names":
-            # x86_64, amd64 → x86_64
-            # aarch64, arm64 → arm64
-            # riscv64 → riscv64
-            check(true)
+            val arch = host_arch()
+            check(arch == "x86_64" or arch == "aarch64" or arch == "riscv64" or arch == "i686")
 
         it "normalizes OS names":
-            # Linux → linux
-            # Darwin → macos
-            # MINGW*/MSYS*/CYGWIN* → windows
-            check(true)
+            val joined = join_path("/tmp", "simple_bootstrap_test")
+            check(joined.contains("simple_bootstrap_test"))
+            check(is_absolute_path(joined))
 
     describe "Bootstrap Binary":
         it "executes Simple scripts":
-            # We're running this test, so execution works
-            check(true)
+            val module = parse_and_build_module("fn add_two(a: i64, b: i64) -> i64:\n    a + b\n", "bootstrap_smoke.spl")
+            check(not parser_has_errors())
+            check(module.functions.contains("add_two"))
 
         it "loads standard library":
             use nogc_sync_mut.platform.{is_linux, is_windows, is_macos}
@@ -76,26 +80,29 @@ describe "Bootstrap System":
 
     describe "Wrapper Script":
         it "finds bootstrap binary":
-            # If we're running, the wrapper found the binary
-            check(true)
+            check(file_exists("src/lib/nogc_sync_mut/platform.spl"))
 
         it "passes arguments correctly":
-            # Test file is being executed with arguments
-            check(true)
+            val norm = normalize_path("/usr/local/../bin/simple")
+            check(norm == "/usr/bin/simple")
 
         it "handles errors gracefully":
-            # Wrapper doesn't crash on invalid input
-            check(true)
+            val ok = core_frontend_parse_reset("fn broken( -> :\n", "bad_wrapper.spl")
+            check(not ok or parser_has_errors())
 
     describe "File System":
         it "can read files":
-            use app.io.file_exists
-            # Test that file operations work
-            check(true)
+            val src_text = file_read_text("src/lib/nogc_sync_mut/platform.spl")
+            check(src_text.contains("pub fn host_os"))
 
         it "can write files":
-            # File I/O functionality
-            check(true)
+            val tmp_path = "/tmp/simple_bootstrap_system_write_test.txt"
+            val wrote = file_write(tmp_path, "bootstrap-ok")
+            check(wrote)
+            check(file_exists(tmp_path))
+            val read_back = file_read_text(tmp_path)
+            check(read_back == "bootstrap-ok")
+            val _deleted = file_delete(tmp_path)
 
     describe "Platform Module":
         it "provides platform information":
@@ -122,26 +129,37 @@ describe "Bootstrap System":
 
     describe "Build System Integration":
         it "can load build modules":
-            # Build system should be loadable
-            check(true)
+            val parsed = parse_target_features("+aes,-sha")
+            val (flags, err) = parsed
+            check(err == "")
+            check(flags.len() == 2)
+            check(flags[0].name == "aes" and flags[0].enabled)
+            check(flags[1].name == "sha" and not flags[1].enabled)
 
         it "supports CLI commands":
-            # CLI functionality works
-            check(true)
+            val parsed = parse_target_features(" +avx2 , -bmi1 ")
+            val (flags, err) = parsed
+            check(err == "" and flags.len() == 2)
+            check(flags[0].name == "avx2")
 
     describe "Error Handling":
         it "handles invalid syntax gracefully":
-            # Parser errors are caught
-            check(true)
+            val ok = core_frontend_parse_reset("fn (\n", "invalid_bootstrap.spl")
+            check(not ok or parser_has_errors())
 
         it "provides clear error messages":
-            # Error reporting works
-            check(true)
+            val parsed = parse_target_features("badflag")
+            val (flags, err) = parsed
+            check(flags.len() == 0)
+            check(err.contains("badflag") and err.contains("must start with"))
 
     describe "Performance":
         it "starts up quickly":
-            # Startup time < 100ms typical
-            check(true)
+            val t0 = time_now_unix_micros()
+            val module = parse_and_build_module("fn fast_fn() -> i64:\n    1\n", "perf_smoke.spl")
+            val elapsed = time_now_unix_micros() - t0
+            check(module.functions.contains("fast_fn"))
+            check(elapsed >= 0 and elapsed < 5000000)
 
         it "executes efficiently":
             # Basic operations are fast
