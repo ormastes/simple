@@ -30,7 +30,11 @@
 # (compile-time evaluated) and @inline/@always_inline. Trait default bodies
 # live in HirTrait.defaults, which the projection never touches.
 
-use compiler.hir.hir_types.{HirModule, HirType, HirTypeKind, SymbolId, SymbolKind}
+use compiler.hir.hir_types.{HirModule, HirType, HirTypeKind, SymbolId, SymbolKind, HirSymbol, SymbolTable}
+use compiler.hir.hir_symbol_table_methods.*
+use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
+use compiler.hir.hir_codec_support.{HirCodecWriter}
+use compiler.hir.generated.hir_codec.{hc_enc_hir_module, hc_enc_hir_symbol}
 use compiler.hir.hir_definitions.{HirFunction, HirBlock, HirExpr, HirExprKind, HirClass, HirImpl}
 use compiler.common.diagnostics.span.{Span}
 use compiler.hir.hir_lowering.module_surface_types.{ModuleSurface}
@@ -321,6 +325,115 @@ pub fn hir_module_interface_only_v1(module: HirModule, keep_forwarders: bool) ->
     var out = module
     out.functions = functions
     (out, stripped)
+
+# ===== imported-callable replicas (replica step 2) ==========================
+#
+# Design: doc/05_design/compiler/perf/hir_import_replica_residency_v1.md §4.
+# An interface-only module keeps a symbol row for every callable it imports
+# (a glob or facade import registers all of them), and each importer holds
+# its own copy with its own type tree. MIR never resolves an imported callable
+# through an interface-only module's row: a consumer resolves it through its
+# own table and reads the declaration from the DEFINING module's `functions`
+# (`providers`). The provider-table reads that remain are by SymbolId taken
+# from the provider's own retained HIR (signatures, field types, parameter
+# defaults, constants, impls, kept bodies) or by qualified TYPE name -- the
+# inventory is in the design doc. So in the MIR shard arm a foreign callable
+# row that nothing retained in the projection references is dropped before
+# promotion. Types, constants, variables and every own row stay.
+
+pub const MIR_SHARD_SYMBOL_PRUNE_ENV_V1: text = "SIMPLE_MIR_SHARD_SYMBOL_PRUNE"
+
+# Unset means on; "0" turns the prune off (the interface projection still
+# drops bodies).
+# reason: driver-internal arm state over a raw env value
+@allow(primitive_api)
+pub fn mir_shard_symbol_prune_flag_v1(raw: text) -> text:
+    if raw == "": "1" else: raw
+
+# True for a row that replicates another module's function or method.
+# `owner` is hir_symbol_owner_module(module.name).
+# reason: driver-internal owner identity text compared with the row's defining module
+@allow(primitive_api)
+pub fn hir_symbol_is_foreign_callable_v1(symbol: HirSymbol, owner: text) -> bool:
+    match symbol.kind:
+        case SymbolKind.Function | SymbolKind.Method: ()
+        case _: return false
+    val defining = symbol.defining_module ?? ""
+    if defining == "": return false
+    val defining_owner = hir_symbol_owner_module(defining)
+    defining_owner != "" and defining_owner != owner
+
+# Every SymbolId the module holds OUTSIDE its symbol table, through the
+# generated encoder (one write site per SymbolId, so no field is missed).
+# Returns ok=false when the encoder refused the module; callers then keep
+# every row.
+pub fn hir_interface_symbol_references_v1(module: HirModule) -> (Dict<i64, bool>, bool):
+    var shell = module
+    shell.symbols = SymbolTable.new()
+    var writer = HirCodecWriter.create_symbol_id_collector()
+    hc_enc_hir_module(writer, shell)
+    (writer.symbol_ids, writer.ok)
+
+# A new table object over the same rows, so pruning never mutates the
+# caller's module (SymbolTable is a class).
+fn hir_symbol_table_shallow_copy_v1(source: SymbolTable) -> SymbolTable:
+    SymbolTable(symbols: source.symbols, scopes: source.scopes,
+        current_scope: source.current_scope, next_symbol_id: source.next_symbol_id,
+        next_scope_id: source.next_scope_id,
+        gpu_function_targets: source.gpu_function_targets,
+        gpu_function_backend_orders: source.gpu_function_backend_orders,
+        qualified_functions: source.qualified_functions,
+        qualified_types: source.qualified_types, exact_symbols: source.exact_symbols,
+        module_callables: source.module_callables,
+        root_scope_symbols: source.root_scope_symbols,
+        structural_union_symbols: source.structural_union_symbols,
+        structural_union_owners: source.structural_union_owners)
+
+# The module without the foreign callable rows that nothing retained
+# references, and the number of rows dropped. A row is kept when the module
+# references it outside the table, or when a kept row's own fields (its type,
+# declared parameter types) reference it, closed to a fixed point. Fail
+# closed: when either encoder pass refuses, the module is returned unchanged.
+pub fn hir_interface_symbol_prune_v1(module: HirModule) -> (HirModule, i64):
+    val (references, references_ok) = hir_interface_symbol_references_v1(module)
+    if not references_ok:
+        return (module, 0)
+    val owner = hir_symbol_owner_module(module.name)
+    val rows: Dict<i64, HirSymbol> = module.symbols.symbols
+    var drop: Dict<i64, bool> = {}
+    for raw in rows.keys():
+        if not references.has(raw) and hir_symbol_is_foreign_callable_v1(rows[raw], owner):
+            drop[raw] = true
+    if drop.len() == 0:
+        return (module, 0)
+    var closure = HirCodecWriter.create_symbol_id_collector()
+    var pending: [i64] = []
+    for raw in rows.keys():
+        if not drop.has(raw):
+            pending.push(raw)
+    while pending.len() > 0:
+        for raw in pending:
+            hc_enc_hir_symbol(closure, rows[raw])
+        if not closure.ok:
+            return (module, 0)
+        var revived: [i64] = []
+        for raw in drop.keys():
+            if closure.symbol_ids.has(raw):
+                revived.push(raw)
+        if revived.len() > 0:
+            var still: Dict<i64, bool> = {}
+            for raw in drop.keys():
+                if not closure.symbol_ids.has(raw):
+                    still[raw] = true
+            drop = still
+        pending = revived
+    if drop.len() == 0:
+        return (module, 0)
+    var table = hir_symbol_table_shallow_copy_v1(module.symbols)
+    val removed = table.prune_symbol_rows_v1(drop)
+    var out = module
+    out.symbols = table
+    (out, removed)
 
 # ===== residency plan (pure) ================================================
 

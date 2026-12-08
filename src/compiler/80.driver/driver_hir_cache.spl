@@ -60,7 +60,9 @@ use compiler.hir.hir_lowering.module_surface.{ModuleSurfacesByName}
 use compiler.frontend.frontend_parse_cache.{frontend_parse_cache_scope}
 use compiler.driver.driver_cache_scope_policy_v1.{hir_cache_identity_scope_v1, hir_cache_header_diff_v1}
 use compiler.driver.driver_target_hir_cache_v1.{target_hir_cache_key_suffix}
-use compiler.driver.driver_mir_shard_hir_residency_v1.{hir_module_interface_only_v1}
+use compiler.driver.driver_mir_shard_hir_residency_v1.{hir_module_interface_only_v1,
+    hir_interface_symbol_prune_v1, mir_shard_symbol_prune_flag_v1, MIR_SHARD_SYMBOL_PRUNE_ENV_V1,
+    mir_shard_hir_residency_armed_v1}
 use compiler.hir.target_hir.target_hir_flags.{target_hir_mode}
 use compiler.hir.target_hir.hir_target_constraints.{HirTargetConstraints, hir_target_constraints_digest, hir_target_constraints_capture}
 use compiler.hir.target_hir.hir_guard_read_scan.{hir_guard_reads_from_source}
@@ -655,6 +657,19 @@ fn hir_cache_note_interface_only_bodies_dropped_v1(count: i64):
     if count > 0:
         _hir_cache_interface_only_bodies_dropped = _hir_cache_interface_only_bodies_dropped + count
 
+# Imported-callable replica rows dropped from interface-only loads in the MIR
+# shard arm (hir_interface_symbol_prune_v1). Scalars only: these are written
+# inside the decode scope.
+var _hir_cache_symbol_prune_decided: bool = false
+var _hir_cache_symbol_prune_on: bool = false
+var _hir_cache_symbol_rows_pruned: i64 = 0
+fn hir_cache_symbol_rows_pruned_v1() -> i64: _hir_cache_symbol_rows_pruned
+fn _hir_cache_symbol_prune_on_v1() -> bool:
+    if not _hir_cache_symbol_prune_decided:
+        _hir_cache_symbol_prune_decided = true
+        _hir_cache_symbol_prune_on = mir_shard_symbol_prune_flag_v1(hir_cache_env_scratch_v1(MIR_SHARD_SYMBOL_PRUNE_ENV_V1)) == "1"
+    _hir_cache_symbol_prune_on
+
 # Hits stored under another SCV snapshot root and rebased onto the consuming
 # root before decode, so module.path, every Span.file and the replayed
 # warnings name the consuming snapshot instead of the storing one.
@@ -848,6 +863,12 @@ fn hir_cache_load_in_owned_scope(key: text, parser_binding: text = "", source_pa
         # the caller, every dropped body is freed at scope end.
         val (projected, stripped) = hir_module_interface_only_v1(decoded.unwrap(), keep_forwarders)
         _hir_cache_interface_only_bodies_dropped = _hir_cache_interface_only_bodies_dropped + stripped
+        # MIR shard arm only (the per-file unit arm has other readers): drop
+        # the imported-callable replica rows nothing retained references.
+        if mir_shard_hir_residency_armed_v1() and _hir_cache_symbol_prune_on_v1():
+            val (pruned, pruned_rows) = hir_interface_symbol_prune_v1(projected)
+            _hir_cache_symbol_rows_pruned = _hir_cache_symbol_rows_pruned + pruned_rows
+            return Some(pruned)
         return Some(projected)
     decoded
 
@@ -2054,6 +2075,7 @@ export hir_shard_inventory
 export hir_cache_parser_binding_v1, hir_cache_last_parser_objectless
 export hir_cache_load_parsed_v1
 export hir_cache_interface_only_bodies_dropped_v1
+export hir_cache_symbol_rows_pruned_v1
 export hir_cache_note_interface_only_bodies_dropped_v1
 export hir_cache_path
 export _hir_cache_write_failed_diagnostic_v1, HIR_CACHE_FAILED_DIAGNOSTIC_MAX_BYTES_V1
