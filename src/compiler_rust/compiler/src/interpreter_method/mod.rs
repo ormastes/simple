@@ -6,7 +6,7 @@ pub(crate) mod special;
 
 use super::{
     eval_arg, eval_arg_int, eval_arg_usize, evaluate_expr, exec_function, exec_function_with_captured_env,
-    exec_function_with_values, find_and_exec_method, instantiate_class, interpreter_call::select_named_static_overload,
+    exec_function_with_values, find_and_exec_method, instantiate_class, instantiate_class_with_def, interpreter_call::select_named_static_overload,
     try_method_missing, Enums, ImplMethods,
     BITFIELDS, BLANKET_IMPL_METHODS, BLOCK_SCOPED_ENUMS, GLOBAL_ENUMS, GLOBAL_IMPL_METHODS, TRAIT_IMPLS,
 };
@@ -997,6 +997,24 @@ pub(crate) fn evaluate_method_call(
                 );
             }
             if let Value::Constructor { class_name } = &func_val {
+                let ns_name = match receiver_base {
+                    Expr::Identifier(ns) => ns.as_str(),
+                    _ => "",
+                };
+                if let Some(ns_class_def) =
+                    crate::interpreter::resolve_namespace_class(ns_name, module_dict, method)
+                {
+                    return instantiate_class_with_def(
+                        class_name,
+                        ns_class_def,
+                        args,
+                        env,
+                        functions,
+                        classes,
+                        enums,
+                        impl_methods,
+                    );
+                }
                 return instantiate_class(class_name, args, env, functions, classes, enums, impl_methods);
             }
             // `X.Pay(3)`: a payload variant of an enum declared in `mod X:`.

@@ -24,7 +24,7 @@ pub(crate) use core::{
     exec_function,
     exec_function_with_bound_args, exec_function_with_captured_env, exec_function_with_values,
     exec_function_with_values_and_self, exec_lambda, write_back_borrow_arguments, execute_function_body,
-    instantiate_class, noinit_named_type_default, publish_and_repoint, publish_before_block_clone,
+    instantiate_class, instantiate_class_with_def, noinit_named_type_default, publish_and_repoint, publish_before_block_clone,
     publish_live_bound_globals, refresh_live_bound_globals, sync_live_bound_globals, sync_owned_captured_globals,
     ProceedContext, IN_NEW_METHOD,
 };
@@ -2441,6 +2441,20 @@ pub(crate) fn evaluate_call(
                         );
                     }
                     if let Value::Constructor { class_name } = func_val {
+                        if let Some(ns_class_def) =
+                            crate::interpreter::resolve_namespace_class(module_name, &module_dict, field)
+                        {
+                            return core::instantiate_class_with_def(
+                                &class_name,
+                                ns_class_def,
+                                args,
+                                env,
+                                functions,
+                                classes,
+                                enums,
+                                impl_methods,
+                            );
+                        }
                         return core::instantiate_class(
                             &class_name,
                             args,
@@ -3538,5 +3552,133 @@ mod local_callable_shadows_import_tests {
         let entry = "fn second(a: i64, b: i64) -> i64:\n    b\nfn probe() -> i64:\n    val pick = second\n    pick(7, 3)\nmain = probe()\n";
         items.extend(Parser::new(entry).parse().expect("parse entry").items);
         assert_eq!(evaluate_module(&items).expect("evaluate"), 3);
+    }
+}
+
+#[cfg(test)]
+mod qualified_namespace_constructor_tests {
+    //! p1_qualified_check_result_constructor_selects_lean_owner_2026_11_30:
+    //! `checker.CheckResult(file_results: ...)` through a module-namespace dict
+    //! must construct the namespace owner's `CheckResult` even when a same-named
+    //! Lean `CheckResult(errors, warnings)` occupies the flat `classes` table.
+    use super::*;
+    use crate::interpreter::module_cache::{cache_module_definitions, cache_module_export_table, clear_module_cache};
+    use simple_parser::ast::Node;
+    use simple_parser::Parser;
+    use std::path::Path;
+
+    fn parse_class(src: &str) -> Arc<ClassDef> {
+        let module = Parser::new(src).parse().expect("parse class");
+        module
+            .items
+            .into_iter()
+            .find_map(|n| match n {
+                Node::Class(c) => Some(Arc::new(c)),
+                _ => None,
+            })
+            .expect("fixture defines a class")
+    }
+
+    #[test]
+    fn namespace_dict_constructor_ignores_flat_same_name_collision() {
+        clear_module_cache();
+        let checker_owner = "/probe/ns_ctor/checker.spl";
+        let lean_owner = "/probe/ns_ctor/verification_checker.spl";
+        let compiler_cr = parse_class("class CheckResult:\n    file_results: i64\n");
+        let lean_cr = parse_class("class CheckResult:\n    errors: i64\n    warnings: i64\n");
+
+        let mut checker_classes = HashMap::new();
+        checker_classes.insert("CheckResult".to_string(), Arc::clone(&compiler_cr));
+        cache_module_definitions(
+            Path::new(checker_owner),
+            &checker_classes,
+            &HashMap::new(),
+            &HashMap::new(),
+            |name| name == "CheckResult",
+        );
+
+        let mut lean_classes = HashMap::new();
+        lean_classes.insert("CheckResult".to_string(), Arc::clone(&lean_cr));
+        cache_module_definitions(
+            Path::new(lean_owner),
+            &lean_classes,
+            &HashMap::new(),
+            &HashMap::new(),
+            |name| name == "CheckResult",
+        );
+
+        let mut raw_exports = DictMap::new();
+        raw_exports.insert(
+            "CheckResult".to_string(),
+            Value::Constructor {
+                class_name: "CheckResult".to_string(),
+            },
+        );
+        let table = Arc::new(ModuleTable::leaf(Arc::new(raw_exports)));
+        let dict = Arc::clone(table.own());
+        cache_module_export_table(Path::new(checker_owner), table);
+
+        let mut env = Env::new();
+        env.insert("checker".to_string(), Value::Dict(dict));
+        let mut functions = HashMap::new();
+        // Flat `classes` table carries Lean's CheckResult (last-write-wins).
+        let mut classes = HashMap::new();
+        classes.insert("CheckResult".to_string(), Arc::clone(&lean_cr));
+        let enums = HashMap::new();
+        let impl_methods = HashMap::new();
+
+        let parsed_expr = match &Parser::new("main = checker.CheckResult(file_results: 42)\n")
+            .parse()
+            .expect("parse call")
+            .items[0]
+        {
+            Node::Assignment(a) => a.value.clone(),
+            other => panic!("expected assignment, got {other:?}"),
+        };
+        let result = crate::interpreter::evaluate_expr(
+            &parsed_expr,
+            &mut env,
+            &mut functions,
+            &mut classes,
+            &enums,
+            &impl_methods,
+        )
+        .expect("checker.CheckResult via MethodCall should construct compiler CheckResult");
+        match result {
+            Value::Object { fields, .. } => {
+                assert_eq!(fields.get("file_results").and_then(|v| v.as_int().ok()), Some(42));
+            }
+            Value::ClassInstance(inst) => {
+                assert_eq!(inst.field("file_results").and_then(|v| v.as_int().ok()), Some(42));
+            }
+            other => panic!("expected Object/ClassInstance, got {other:?}"),
+        }
+        // Also exercise the Expr::Call { callee: FieldAccess } path directly.
+        if let Expr::MethodCall { receiver, method, args, .. } = parsed_expr {
+            let field_callee = Box::new(Expr::FieldAccess {
+                receiver,
+                field: method,
+            });
+            let call_res = evaluate_call(
+                &field_callee,
+                &args,
+                &mut env,
+                &mut functions,
+                &mut classes,
+                &enums,
+                &impl_methods,
+            )
+            .expect("checker.CheckResult via Call(FieldAccess) should construct compiler CheckResult");
+            match call_res {
+                Value::Object { fields, .. } => {
+                    assert_eq!(fields.get("file_results").and_then(|v| v.as_int().ok()), Some(42));
+                }
+                Value::ClassInstance(inst) => {
+                    assert_eq!(inst.field("file_results").and_then(|v| v.as_int().ok()), Some(42));
+                }
+                other => panic!("expected Object/ClassInstance, got {other:?}"),
+            }
+        }
+        clear_module_cache();
     }
 }

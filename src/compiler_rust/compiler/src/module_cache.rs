@@ -2387,6 +2387,26 @@ pub fn owner_qualified_namespace_class_symbol(namespace: &str, name: &str) -> Op
     owner_qualified_symbol(&def, name)
 }
 
+/// Resolve `ns.Class` for a whole-module namespace dict (`use m as ns` /
+/// `import m as ns`) to the class owned or re-exported by `m`, instead of
+/// letting the caller's bare-name scope table select another co-loaded owner.
+pub fn resolve_namespace_class(namespace: &str, module_dict: &Arc<DictMap>, member: &str) -> Option<Arc<ClassDef>> {
+    if OWNER_QUALIFIED_CLASSES.with(|flag| flag.get()) {
+        let caller = current_owner();
+        if let Some(source) =
+            FLATTEN_MODULE_NAMESPACES.with(|table| table.borrow().get(&caller)?.get(namespace).cloned())
+        {
+            if let Some(def) =
+                FLATTEN_OWNER_CLASSES.with(|t| t.borrow().get(&source).and_then(|m| m.get(member).cloned()))
+            {
+                return Some(def);
+            }
+        }
+    }
+    let owner = MODULE_EXPORT_OWNERS.with(|cache| cache.borrow().get(&(Arc::as_ptr(module_dict) as usize)).cloned())?;
+    with_exec_owner(Some(owner), || owner_module_class(member))
+}
+
 /// Resolve a bare class name the way the SOURCE module sees it:
 ///
 /// 1. the executing module's own definition, or the one its `use m.{Name}`
@@ -2931,6 +2951,30 @@ mod class_collision_tests {
             assert!(Arc::ptr_eq(&resolve_class_for_instance(&scope, "Pair", &other).unwrap(), &a));
         });
         uncache(&[geo_a, geo_b]);
+    }
+
+    #[test]
+    fn resolve_namespace_class_selects_module_dict_owner_over_later_same_name() {
+        let compiler_cr = class_def("class CheckResult:\n    file_results: [i64]\n");
+        let lean_cr = class_def("class CheckResult:\n    errors: [text]\n    warnings: [text]\n");
+        let (checker_owner, lean_owner) = ("/probe/ns/checker.spl", "/probe/ns/lean.spl");
+        cache_class(checker_owner, &compiler_cr);
+        cache_class(lean_owner, &lean_cr);
+        let mut raw_exports = DictMap::new();
+        raw_exports.insert(
+            "CheckResult".to_string(),
+            Value::Constructor {
+                class_name: "CheckResult".to_string(),
+            },
+        );
+        let table = Arc::new(ModuleTable::leaf(Arc::new(raw_exports)));
+        let dict = Arc::clone(table.own());
+        cache_module_export_table(Path::new(checker_owner), table);
+
+        let resolved = resolve_namespace_class("checker", &dict, "CheckResult");
+        assert!(resolved.is_some());
+        assert!(Arc::ptr_eq(&resolved.unwrap(), &compiler_cr));
+        uncache(&[checker_owner, lean_owner]);
     }
 }
 
