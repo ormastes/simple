@@ -1,0 +1,487 @@
+# Caret Suite live agent monitor — activity/idle, descendant subagents, and terminal state.
+#
+# Tracks per-pane screen revisions over time (never fabricating idle readings),
+# inspects the real smux/tmux PTY/ConPTY geometry and TERM environment, and snapshots
+# OS child/descendant process trees alongside structured observer subagent events.
+
+use app.llm_caret.cs_dashboard_model.{CsAgent, CsDashboard}
+use app.llm_caret.pane_backend.{pane_backend_name, pane_capture}
+use os.apps.smux.api.{smux_list_sessions, smux_list_windows, smux_list_panes,
+    smux_pane_is_pty, smux_pane_alive}
+use app.llm_caret.observer.observer_log.{observer_events}
+use app.llm_caret.observer.observation_builder.{ObserverEventKind, fold_observation}
+use app.llm_caret.observer.stall_classifier.{policy_default, classify}
+use app.llm_caret.observer.status_text.{class_label}
+use app.llm_caret.workbench.session_source.{observe_agent_generation}
+use std.nogc_sync_mut.test_runner.test_runner_files.{strip_ansi}
+use std.nogc_async_mut.sosix.host_facade.{sosix_platform, sosix_run_bounded_checked}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.io.time_ops.{time_now_monotonic_ms}
+
+struct CsAgentActivityEntry:
+    key: text
+    pid: i64
+    first_seen_ms: i64
+    last_change_ms: i64
+    changes: i64
+    last_digest: text
+    last_non_empty: text
+    last_line_count: i64
+
+struct CsProcNode:
+    pid: i64
+    ppid: i64
+    name: text
+
+struct CsTermSnapshot:
+    backend: text
+    term_kind: text
+    term_env: text
+    cols: i64
+    rows: i64
+    pty_alive: bool
+    screen_lines: i64
+    last_line: text
+
+struct CsAgentMonitorRow:
+    agent_id: text
+    spec: text
+    pane_id: text
+    pid: i64
+    status: text
+    activity: text
+    idle_ms: i64
+    rss_mb: i64
+    term: CsTermSnapshot
+    subagents: [text]
+    screen_tail: [text]
+
+var _cs_activity_entries: [CsAgentActivityEntry] = []
+
+fn _fnv_digest(raw: text) -> text:
+    var h: i64 = 2166136261
+    for b in raw.bytes():
+        h = ((h ^ (b as i64)) * 16777619) & 0x7FFFFFFF
+    h.to_text() + ":" + raw.byte_len().to_text()
+
+fn _clean_screen_lines(screen: [text]) -> [text]:
+    var out: [text] = []
+    for raw in screen:
+        val plain = strip_ansi(raw).replace("\r", "").trim()
+        if plain != "":
+            out.push(plain)
+    out
+
+fn _clip_text(s: text, max_chars: i64) -> text:
+    if max_chars <= 0:
+        return ""
+    if s.len() <= max_chars:
+        return s
+    if max_chars <= 3:
+        return s[0:max_chars]
+    s[0:max_chars - 3] + "..."
+
+fn _sdn_quote(raw: text) -> text:
+    val clean = raw.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ").replace("\r", "")
+    "\"" + clean + "\""
+
+fn _json_escape(raw: text) -> text:
+    raw.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "")
+
+fn _find_activity_idx(key: text) -> i64:
+    var i: i64 = 0
+    while i < _cs_activity_entries.len():
+        if _cs_activity_entries[i].key == key:
+            return i
+        i = i + 1
+    -1
+
+fn cs_monitor_reset():
+    _cs_activity_entries = []
+
+fn cs_monitor_observe_agent_v1(session: text, agent_id: text, pid: i64, screen: [text], now_ms: i64):
+    val key = session + "::" + agent_id
+    val cleaned = _clean_screen_lines(screen)
+    val joined = cleaned.join("\n")
+    val digest = _fnv_digest(joined)
+    val last_line = if cleaned.len() > 0: cleaned[cleaned.len() - 1] else: ""
+    val line_count = cleaned.len()
+    val idx = _find_activity_idx(key)
+    if idx < 0:
+        _cs_activity_entries.push(CsAgentActivityEntry(
+            key: key,
+            pid: pid,
+            first_seen_ms: now_ms,
+            last_change_ms: now_ms,
+            changes: if cleaned.len() > 0: 1 else: 0,
+            last_digest: digest,
+            last_non_empty: last_line,
+            last_line_count: line_count
+        ))
+        return
+    val prev = _cs_activity_entries[idx]
+    val changed = prev.pid != pid or prev.last_digest != digest
+    val next_first = if prev.pid != pid: now_ms else: prev.first_seen_ms
+    val next_change = if changed: now_ms else: prev.last_change_ms
+    val next_changes = if prev.pid != pid: (if cleaned.len() > 0: 1 else: 0) elif changed: prev.changes + 1 else: prev.changes
+    _cs_activity_entries[idx] = CsAgentActivityEntry(
+        key: key,
+        pid: pid,
+        first_seen_ms: next_first,
+        last_change_ms: next_change,
+        changes: next_changes,
+        last_digest: digest,
+        last_non_empty: if last_line != "": last_line else: prev.last_non_empty,
+        last_line_count: line_count
+    )
+
+fn cs_monitor_observe_dashboard_v1(d: CsDashboard, agent_session_fn: fn(text, text) -> text, now_ms: i64):
+    var i: i64 = 0
+    while i < d.agents.len():
+        val a = d.agents[i]
+        var lines = d.screen
+        if i != d.selected:
+            if a.pane_id != "":
+                val sess = agent_session_fn(d.session, a.agent_id)
+                lines = pane_capture(sess, a.pane_id, 60)
+            else:
+                lines = []
+        cs_monitor_observe_agent_v1(d.session, a.agent_id, a.pid, lines, now_ms)
+        i = i + 1
+
+fn _lookup_activity(session: text, agent_id: text) -> CsAgentActivityEntry:
+    val key = session + "::" + agent_id
+    val idx = _find_activity_idx(key)
+    if idx >= 0:
+        return _cs_activity_entries[idx]
+    CsAgentActivityEntry(
+        key: key,
+        pid: -1,
+        first_seen_ms: 0,
+        last_change_ms: 0,
+        changes: 0,
+        last_digest: "",
+        last_non_empty: "",
+        last_line_count: 0
+    )
+
+fn _looks_like_dialog(screen: [text]) -> bool:
+    val joined = _clean_screen_lines(screen).join("\n").lower()
+    if joined == "":
+        return false
+    if joined.contains("trust") and (joined.contains("folder") or joined.contains("directory")):
+        return true
+    if joined.contains("mcp servers found") or joined.contains("continue anyway?"):
+        return true
+    false
+
+fn cs_monitor_classify_activity_v1(status: text, entry: CsAgentActivityEntry, screen: [text],
+        agent_id: text, pid: i64, now_ms: i64) -> (text, i64):
+    if status.starts_with("gone") or status.starts_with("exited") or status.starts_with("crashed"):
+        return ("exited", -1)
+    if status.starts_with("pending"):
+        return ("pending", -1)
+    if _looks_like_dialog(screen):
+        val idle = if entry.last_change_ms > 0 and now_ms >= entry.last_change_ms: now_ms - entry.last_change_ms else: 0
+        return ("waiting_dialog", idle)
+    val gen = if pid > 0: observe_agent_generation(agent_id, pid) else: 0
+    val obs = fold_observation(observer_events(), agent_id, gen, now_ms)
+    val cls = classify(obs.facts, policy_default())
+    val lbl = class_label(cls.kind)
+    if lbl == "needs_user":
+        val idle = if entry.last_change_ms > 0 and now_ms >= entry.last_change_ms: now_ms - entry.last_change_ms else: 0
+        return ("waiting_approval", idle)
+    if entry.last_change_ms <= 0 or entry.changes == 0:
+        return ("starting", 0)
+    val idle_ms = if now_ms >= entry.last_change_ms: now_ms - entry.last_change_ms else: 0
+    if idle_ms < 2500:
+        return ("active", idle_ms)
+    ("idle", idle_ms)
+
+fn _resolve_term_env() -> text:
+    val raw = env_get("TERM") ?? ""
+    if sosix_platform() == "windows":
+        if raw == "" or raw == "dumb":
+            return "xterm-256color"
+    if raw == "":
+        return "unknown"
+    raw
+
+fn cs_monitor_term_info_v1(session: text, pane_id: text, screen: [text]) -> CsTermSnapshot:
+    val backend = pane_backend_name()
+    val term_env = _resolve_term_env()
+    val cleaned = _clean_screen_lines(screen)
+    val last_line = if cleaned.len() > 0: _clip_text(cleaned[cleaned.len() - 1], 96) else: ""
+    var cols: i64 = 0
+    var rows: i64 = 0
+    var alive = false
+    var kind = backend + ":pipe"
+    if pane_id != "" and backend == "smux":
+        for s in smux_list_sessions():
+            if s.name == session:
+                val ws = smux_list_windows(s.id)
+                if ws.len() > 0:
+                    val wid = ws[0].id
+                    for p in smux_list_panes(s.id, wid):
+                        if p.id == pane_id:
+                            cols = p.cols as i64
+                            rows = p.rows as i64
+                    val is_pty = smux_pane_is_pty(s.id, wid, pane_id)
+                    if is_pty.is_ok() and is_pty.unwrap():
+                        kind = if sosix_platform() == "windows": "smux:conpty" else: "smux:pty"
+                    val is_alive = smux_pane_alive(s.id, wid, pane_id)
+                    if is_alive.is_ok():
+                        alive = is_alive.unwrap()
+    elif pane_id != "" and backend == "tmux":
+        kind = "tmux:pty"
+        alive = true
+    CsTermSnapshot(
+        backend: backend,
+        term_kind: kind,
+        term_env: term_env,
+        cols: cols,
+        rows: rows,
+        pty_alive: alive,
+        screen_lines: cleaned.len(),
+        last_line: last_line
+    )
+
+fn cs_monitor_parse_process_table_v1(raw: text) -> [CsProcNode]:
+    var out: [CsProcNode] = []
+    for raw_line in raw.replace("\r\n", "\n").split("\n"):
+        val line = raw_line.trim()
+        if line == "":
+            continue
+        if line.contains("|"):
+            val parts = line.split("|")
+            if parts.len() >= 3:
+                val pid = parts[0].trim().to_i64() ?? -1
+                val ppid = parts[1].trim().to_i64() ?? -1
+                val name = parts[2].trim()
+                if pid > 0 and name != "":
+                    out.push(CsProcNode(pid: pid, ppid: ppid, name: name))
+        else:
+            var cols: [text] = []
+            for tok in line.split(" "):
+                if tok.trim() != "":
+                    cols.push(tok.trim())
+            if cols.len() >= 3:
+                val pid = cols[0].to_i64() ?? -1
+                val ppid = cols[1].to_i64() ?? -1
+                val name = cols[2]
+                if pid > 0 and name != "":
+                    out.push(CsProcNode(pid: pid, ppid: ppid, name: name))
+    out
+
+fn cs_monitor_process_table_v1() -> [CsProcNode]:
+    if sosix_platform() == "windows":
+        val cmd = "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId)|$($_.ParentProcessId)|$($_.Name)\" }"
+        match sosix_run_bounded_checked("powershell", ["-NoProfile", "-NonInteractive", "-Command", cmd], 5000, 524288):
+            case Ok(res):
+                if res.exit_code == 0:
+                    return cs_monitor_parse_process_table_v1(res.stdout)
+                return []
+            case Err(_):
+                return []
+    match sosix_run_bounded_checked("ps", ["-e", "-o", "pid=,ppid=,comm="], 5000, 524288):
+        case Ok(res):
+            if res.exit_code == 0:
+                return cs_monitor_parse_process_table_v1(res.stdout)
+            return []
+        case Err(_):
+            []
+
+fn cs_monitor_subagents_for_pid_v1(table: [CsProcNode], root_pid: i64, agent_id: text) -> [text]:
+    var out: [text] = []
+    if root_pid > 0 and table.len() > 0:
+        var queue: [i64] = [root_pid]
+        var seen: [i64] = [root_pid]
+        var qi: i64 = 0
+        while qi < queue.len() and seen.len() < 64:
+            val cur = queue[qi]
+            qi = qi + 1
+            for node in table:
+                if node.ppid == cur and not seen.contains(node.pid):
+                    seen.push(node.pid)
+                    queue.push(node.pid)
+                    val low = node.name.lower()
+                    val is_conhost = low == "conhost.exe"
+                    if not is_conhost:
+                        out.push(node.pid.to_text() + ":" + node.name)
+    # Append active structured observer child count if any non-zero open children recorded
+    var open_obs: i64 = 0
+    for ev in observer_events():
+        if ev.session_id == agent_id:
+            if ev.kind == ObserverEventKind.ChildStarted:
+                open_obs = open_obs + 1
+            elif ev.kind == ObserverEventKind.ChildFinished and open_obs > 0:
+                open_obs = open_obs - 1
+    if open_obs > 0:
+        out.push("observer:subagents=" + open_obs.to_text())
+    out
+
+fn _matches_target(a: CsAgent, idx: i64, query: text) -> bool:
+    if query == "":
+        return true
+    if a.agent_id == query:
+        return true
+    val n = query.to_i64() ?? -1
+    if n >= 1 and n == idx + 1:
+        return true
+    a.spec.lower().contains(query.lower())
+
+fn cs_monitor_collect_rows_v1(d: CsDashboard, target_query: text,
+        agent_session_fn: fn(text, text) -> text, table: [CsProcNode], now_ms: i64) -> [CsAgentMonitorRow]:
+    var rows: [CsAgentMonitorRow] = []
+    var i: i64 = 0
+    while i < d.agents.len():
+        val a = d.agents[i]
+        if not _matches_target(a, i, target_query):
+            i = i + 1
+            continue
+        var screen: [text] = []
+        if a.pane_id != "":
+            val sess = agent_session_fn(d.session, a.agent_id)
+            screen = pane_capture(sess, a.pane_id, 80)
+        elif i == d.selected:
+            screen = d.screen
+        cs_monitor_observe_agent_v1(d.session, a.agent_id, a.pid, screen, now_ms)
+        val entry = _lookup_activity(d.session, a.agent_id)
+        val (act, idle_ms) = cs_monitor_classify_activity_v1(a.status, entry, screen, a.agent_id, a.pid, now_ms)
+        val sess_for_term = agent_session_fn(d.session, a.agent_id)
+        val term = cs_monitor_term_info_v1(sess_for_term, a.pane_id, screen)
+        val subs = cs_monitor_subagents_for_pid_v1(table, a.pid, a.agent_id)
+        val cleaned = _clean_screen_lines(screen)
+        val tail_start = if cleaned.len() > 8: cleaned.len() - 8 else: 0
+        val tail = if cleaned.len() > 0: cleaned.slice(tail_start, cleaned.len()) else: []
+        rows.push(CsAgentMonitorRow(
+            agent_id: a.agent_id,
+            spec: a.spec,
+            pane_id: a.pane_id,
+            pid: a.pid,
+            status: a.status,
+            activity: act,
+            idle_ms: idle_ms,
+            rss_mb: a.rss_mb,
+            term: term,
+            subagents: subs,
+            screen_tail: tail
+        ))
+        i = i + 1
+    rows
+
+fn _format_human(d: CsDashboard, rows: [CsAgentMonitorRow], target_query: text) -> text:
+    if rows.len() == 0:
+        if target_query != "":
+            return "monitor: no agent matching '" + target_query + "'\n"
+        return "monitor: session '" + d.session + "' has 0 agents (" + d.manager_status + ")\n"
+    var lines: [text] = []
+    lines.push("MONITOR session=" + d.session + " selected=" + d.selected.to_text() + " agents=" + rows.len().to_text() + " (" + d.manager_status + ")")
+    for r in rows:
+        val idle_str = if r.idle_ms >= 0: (r.idle_ms / 1000).to_text() + "s" else: "-"
+        val rss_str = if r.rss_mb >= 0: r.rss_mb.to_text() + "MB" else: "-"
+        val size_str = if r.term.cols > 0 and r.term.rows > 0: r.term.cols.to_text() + "x" + r.term.rows.to_text() else: "-"
+        val subs_str = if r.subagents.len() > 0: r.subagents.join(",") else: "none"
+        lines.push("  " + r.agent_id + " [" + r.spec + "] pid=" + r.pid.to_text() + " pane=" + (if r.pane_id == "": "-" else: r.pane_id) +
+            " status=" + r.status + " state=" + r.activity + " idle=" + idle_str + " rss=" + rss_str +
+            " term=" + r.term.term_kind + "(" + r.term.term_env + "," + size_str + ",alive=" + r.term.pty_alive.to_text() + ")" +
+            " subagents=[" + subs_str + "]" +
+            " lines=" + r.term.screen_lines.to_text())
+        if r.term.last_line != "":
+            lines.push("    last: " + r.term.last_line)
+        if target_query != "" and r.screen_tail.len() > 0:
+            lines.push("    --- screen tail ---")
+            for tl in r.screen_tail:
+                lines.push("    | " + _clip_text(tl, 110))
+    lines.join("\n") + "\n"
+
+fn _format_sdn(d: CsDashboard, rows: [CsAgentMonitorRow]) -> text:
+    var lines: [text] = [
+        "schema: \"simple.caret-suite-monitor/v1\"",
+        "session: " + _sdn_quote(d.session),
+        "selected: " + d.selected.to_text(),
+        "agent_count: " + rows.len().to_text(),
+        "",
+        "agents |agent_id, spec, pid, pane_id, status, activity, idle_s, rss_mb, term_kind, term_env, term_size, pty_alive, subagent_count, subagents, screen_lines, last_line|"
+    ]
+    for r in rows:
+        val idle_s = if r.idle_ms >= 0: (r.idle_ms / 1000).to_text() else: "-1"
+        val size_str = if r.term.cols > 0 and r.term.rows > 0: r.term.cols.to_text() + "x" + r.term.rows.to_text() else: "-"
+        val subs_str = if r.subagents.len() > 0: r.subagents.join(";") else: ""
+        lines.push("    " + _sdn_quote(r.agent_id) + ", " + _sdn_quote(r.spec) + ", " +
+            r.pid.to_text() + ", " + _sdn_quote(r.pane_id) + ", " + _sdn_quote(r.status) + ", " +
+            _sdn_quote(r.activity) + ", " + idle_s + ", " + r.rss_mb.to_text() + ", " +
+            _sdn_quote(r.term.term_kind) + ", " + _sdn_quote(r.term.term_env) + ", " +
+            _sdn_quote(size_str) + ", " + r.term.pty_alive.to_text() + ", " +
+            r.subagents.len().to_text() + ", " + _sdn_quote(subs_str) + ", " +
+            r.term.screen_lines.to_text() + ", " + _sdn_quote(r.term.last_line))
+    lines.join("\n") + "\n"
+
+fn _format_json(d: CsDashboard, rows: [CsAgentMonitorRow]) -> text:
+    var items: [text] = []
+    for r in rows:
+        val idle_s = if r.idle_ms >= 0: r.idle_ms / 1000 else: -1
+        val size_str = if r.term.cols > 0 and r.term.rows > 0: r.term.cols.to_text() + "x" + r.term.rows.to_text() else: ""
+        var sub_items: [text] = []
+        for s in r.subagents:
+            sub_items.push("\"" + _json_escape(s) + "\"")
+        items.push("{" +
+            "\"agent_id\":\"" + _json_escape(r.agent_id) + "\"," +
+            "\"spec\":\"" + _json_escape(r.spec) + "\"," +
+            "\"pid\":" + r.pid.to_text() + "," +
+            "\"pane_id\":\"" + _json_escape(r.pane_id) + "\"," +
+            "\"status\":\"" + _json_escape(r.status) + "\"," +
+            "\"activity\":\"" + _json_escape(r.activity) + "\"," +
+            "\"idle_s\":" + idle_s.to_text() + "," +
+            "\"rss_mb\":" + r.rss_mb.to_text() + "," +
+            "\"term\":{" +
+                "\"kind\":\"" + _json_escape(r.term.term_kind) + "\"," +
+                "\"term_env\":\"" + _json_escape(r.term.term_env) + "\"," +
+                "\"size\":\"" + _json_escape(size_str) + "\"," +
+                "\"pty_alive\":" + r.term.pty_alive.to_text() +
+            "}," +
+            "\"subagents\":[" + sub_items.join(",") + "]," +
+            "\"screen_lines\":" + r.term.screen_lines.to_text() + "," +
+            "\"last_line\":\"" + _json_escape(r.term.last_line) + "\"" +
+            "}")
+    "{\"session\":\"" + _json_escape(d.session) + "\",\"selected\":" + d.selected.to_text() + ",\"agents\":[" + items.join(",") + "]}\n"
+
+fn cs_monitor_format_rows_v1(d: CsDashboard, rows: [CsAgentMonitorRow], target_query: text, format_mode: text) -> text:
+    if format_mode == "sdn":
+        return _format_sdn(d, rows)
+    if format_mode == "json":
+        return _format_json(d, rows)
+    _format_human(d, rows, target_query)
+
+fn cs_monitor_report_v1(d: CsDashboard, target_query: text, format_mode: text,
+        agent_session_fn: fn(text, text) -> text) -> text:
+    val now_ms = time_now_monotonic_ms()
+    val table = if d.agents.len() > 0: cs_monitor_process_table_v1() else: []
+    val rows = cs_monitor_collect_rows_v1(d, target_query, agent_session_fn, table, now_ms)
+    cs_monitor_format_rows_v1(d, rows, target_query, format_mode)
+
+fn cs_monitor_screen_text_v1(d: CsDashboard, target_query: text,
+        agent_session_fn: fn(text, text) -> text) -> text:
+    var target_idx = d.selected
+    if target_query != "":
+        target_idx = -1
+        var i: i64 = 0
+        while i < d.agents.len():
+            if _matches_target(d.agents[i], i, target_query):
+                target_idx = i
+                break
+            i = i + 1
+    if target_idx < 0 or target_idx >= d.agents.len():
+        return "(no matching agent)\n"
+    val a = d.agents[target_idx]
+    val raw = if a.pane_id != "": pane_capture(agent_session_fn(d.session, a.agent_id), a.pane_id, 120) else: d.screen
+    var clean: [text] = []
+    for ln in raw:
+        clean.push(strip_ansi(ln).replace("\r", ""))
+    clean.join("\n") + "\n"
+
+export CsAgentActivityEntry, CsProcNode, CsTermSnapshot, CsAgentMonitorRow
+export cs_monitor_reset, cs_monitor_observe_agent_v1, cs_monitor_observe_dashboard_v1
+export cs_monitor_classify_activity_v1, cs_monitor_term_info_v1
+export cs_monitor_parse_process_table_v1, cs_monitor_process_table_v1, cs_monitor_subagents_for_pid_v1
+export cs_monitor_collect_rows_v1, cs_monitor_format_rows_v1, cs_monitor_report_v1, cs_monitor_screen_text_v1

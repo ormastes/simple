@@ -1,0 +1,69 @@
+# Slim-core overlay for app.llm_caret.cs_gui_surface (`core_host_slim`).
+#
+# Renders Caret Suite GUI frames via `SoftwareBackend` (tile-based CPU/SIMD
+# ARGB rendering + pixel checksum readback) without pulling Vulkan/CUDA/WebGPU/
+# oneAPI SFFI externs that have no core-c-bootstrap native owners.
+
+use std.gc_async_mut.gpu.engine2d.backend_software.{SoftwareBackend}
+
+struct CsGuiSurfaceFinish:
+    pixels: [u32]
+    resolved_backend: text
+    readback_source: text
+    cpu_fallback_used: bool
+    cpu_fallback_reason: text
+    checksum: i64
+
+class CsGuiSurface:
+    sw: SoftwareBackend
+    fallback_used: bool
+    fallback_reason: text
+
+    static fn create(w: i32, h: i32, backend: text) -> CsGuiSurface:
+        val req = backend.trim().to_lower()
+        var sw = if req == "cpu_simd":
+            SoftwareBackend.create_cpu_simd()
+        else:
+            SoftwareBackend.create()
+        val _ = sw.init(w, h)
+        val is_fb = req != "" and req != "auto" and req != "software" and req != "cpu" and req != "cpu_simd"
+        val fb_reason = if is_fb: "core-host-slim software fallback for " + req else: ""
+        CsGuiSurface(sw: sw, fallback_used: is_fb, fallback_reason: fb_reason)
+
+    me clear(color: u32):
+        self.sw.clear(color)
+
+    me draw_rect_filled(x: i32, y: i32, w: i32, h: i32, color: u32):
+        self.sw.draw_rect_filled(x, y, w, h, color)
+
+    me draw_rounded_rect(x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32):
+        self.sw.draw_rounded_rect(x, y, w, h, radius, color)
+
+    me draw_rounded_rect_outline(x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32, thickness: i32):
+        self.sw.draw_rounded_rect_outline(x, y, w, h, radius, color, thickness)
+
+    me draw_text_label(x: i32, y: i32, txt: text, color: u32, size_px: i32):
+        if txt != "":
+            self.sw.draw_text(x, y, txt, color, size_px)
+
+    me set_clip(x: i32, y: i32, w: i32, h: i32):
+        self.sw.set_clip(x, y, w, h)
+
+    me clear_clip():
+        self.sw.clear_clip()
+
+    me finish() -> CsGuiSurfaceFinish:
+        val rb = self.sw.read_pixels_with_source()
+        val resolved = self.sw.name()
+        self.sw.present()
+        self.sw.shutdown()
+        CsGuiSurfaceFinish(
+            pixels: rb.pixels,
+            resolved_backend: resolved,
+            readback_source: rb.source,
+            cpu_fallback_used: self.fallback_used,
+            cpu_fallback_reason: self.fallback_reason,
+            checksum: rb.checksum
+        )
+
+export CsGuiSurface, CsGuiSurfaceFinish

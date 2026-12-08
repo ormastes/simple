@@ -223,3 +223,22 @@ the 2.3 MiB/module target. The new first blocker is MIR lowering of one
 claimed module (`compiler.mir._MirLoweringExpr.switch_operators_calls`,
 `lower_module_transient_scoped` over all 2,483 providers): about 8 GiB in
 40 s, owner not yet attributed.
+
+## Follow-up 2026-12-08 (2): nested scopes, binding versions, imported layouts, chunked prescan
+
+Design section 4b. Same replay, unprofiled, order fix/base/fix:
+
+| | base 24cdc0a68cd | fix |
+|---|---|---|
+| KiB per module | 3,232 | 2,038 |
+| RSS at HIR end | 6,662 MiB | 4,524 MiB |
+| `struct_prescan` | +1.6 GiB, 96 s | +0.3 GiB, 43 s |
+| first claimed module | killed at 16 GiB | lowered; 152 and 208 claimed modules lowered in 2,700 s (two runs) |
+
+Item 1 above now meets the 2.3 MiB/module target. Remaining owners in the
+profiled base window: the persistent raw registry of promoted blocks
+(`rt_persistent_raw_register`, 192 MiB per 471 modules, runtime lane), struct
+/ enum / symbol decode (205 MiB), a `gimli` raw-vec growth (65 MiB, not
+attributed), and the first claimed module's MIR lowering (peak 15.4 GiB,
+MIR lane: `provider_metadata.build_provider_layout` /
+`ensure_provider_session` registrations dominate the retained delta).

@@ -12,6 +12,24 @@ use compiler.hir.portable_object_profile_v1.{
     portable_hir_semantic_verifier_digest_v1}
 use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
 use std.common.binary_io.{bytes_to_string}
+use std.common.base_encoding.utilities.{validated_utf8_bytes_to_text_linear}
+use std.common.io.file_read_policy.{FileReadPolicyV1}
+use std.async.cancellation.{cancellation_token_new}
+use std.nogc_sync_mut.sffi.host_heap.{is_interpreter_runtime}
+use std.nogc_sync_mut.io.read_only_file_view.{
+    PersistentMappedFileViewV1, ReadOnlyFileViewV1, ReadOnlyFileViewErrorV1,
+    FILE_VIEW_DEFAULT_ADDRESS_SPACE_BUDGET_V1,
+    read_only_file_view_open_v1,
+    read_only_file_view_read_v1,
+    read_only_file_view_close_v1,
+    read_only_file_view_map_ro_open_v1,
+    read_only_file_view_map_ro_size_v1,
+    read_only_file_view_map_ro_read_slice_v1,
+    read_only_file_view_map_ro_read_u32_le_v1,
+    read_only_file_view_map_ro_read_u64_le_v1,
+    read_only_file_view_map_ro_read_utf8_v1,
+    read_only_file_view_map_ro_close_v1
+}
 use common.cache_host_authority_v1.*
 use compiler.driver.cache.cas.verified_cas_kind_registry_v1.{
     verified_cas_kind_known_v1, verified_cas_kind_available_v1,
@@ -98,6 +116,7 @@ fn _cas_expected_kind_tag(kind: text) -> i64:
     if kind == "public_summary": return canonical_cache_kind_public_summary_v1()
     if kind == "file_ast": return canonical_cache_kind_file_ast_v1()
     if kind == "semantic_read_set": return canonical_cache_kind_semantic_read_set_v1()
+    if kind == "frozen_immutable": return canonical_cache_kind_frozen_immutable_v1()
     return -1
 
 pub fn verified_cas_digest_v1(canonical_envelope: [u8]) -> text:
@@ -372,5 +391,542 @@ pub fn verified_cas_put_portable_hir_v1(root: text, reference: PortableObjectRef
     Err(_cas_error(CacheErrorCodeV1.CacheUnavailable,
         RetryClassV1.AfterStateChange, "portable-hir-publication-not-admitted"))
 
+# ============================================================================
+# Kind ID 6 MAP_SHARED Zero-Copy FrozenImmutable<T> Reader
+# ============================================================================
+
+pub enum VerifiedCasMappedTransportV1:
+    MapShared
+    BufferedFallback
+    CustomPort
+
+pub struct FrozenKind6MmapPortV1:
+    open_fn: fn(text, text) -> Result<PersistentMappedFileViewV1, ReadOnlyFileViewErrorV1>
+    size_fn: fn(PersistentMappedFileViewV1) -> i64
+    read_slice_fn: fn(PersistentMappedFileViewV1, u64, u64) -> Result<[u8], ReadOnlyFileViewErrorV1>
+    read_u32_le_fn: fn(PersistentMappedFileViewV1, u64) -> Result<i64, ReadOnlyFileViewErrorV1>
+    read_u64_le_fn: fn(PersistentMappedFileViewV1, u64) -> Result<i64, ReadOnlyFileViewErrorV1>
+    read_utf8_fn: fn(PersistentMappedFileViewV1, u64, u64) -> Result<text, ReadOnlyFileViewErrorV1>
+    close_fn: fn(PersistentMappedFileViewV1) -> bool
+
+# reason: mapped CAS frozen view tracks open state, section count, mapped size, and O(1) header bytes read
+@allow(primitive_api)
+pub struct VerifiedCasFrozenMappedViewV1:
+    open: bool
+    transport: VerifiedCasMappedTransportV1
+    header: CanonicalFrozenImmutableHeaderV1
+    spab_section_count: i64
+    mapped_size: i64
+    header_bytes_read: i64
+    mapped_view: PersistentMappedFileViewV1
+    buffered_view: ReadOnlyFileViewV1?
+
+# reason: mapped CAS frozen open outcome carries ok boolean and typed error/view
+@allow(primitive_api)
+pub struct VerifiedCasFrozenMappedOpenResultV1:
+    ok: bool
+    error: text
+    view: VerifiedCasFrozenMappedViewV1?
+
+pub fn verified_cas_frozen_mmap_port_live_v1() -> FrozenKind6MmapPortV1:
+    FrozenKind6MmapPortV1(
+        open_fn: read_only_file_view_map_ro_open_v1,
+        size_fn: read_only_file_view_map_ro_size_v1,
+        read_slice_fn: read_only_file_view_map_ro_read_slice_v1,
+        read_u32_le_fn: read_only_file_view_map_ro_read_u32_le_v1,
+        read_u64_le_fn: read_only_file_view_map_ro_read_u64_le_v1,
+        read_utf8_fn: read_only_file_view_map_ro_read_utf8_v1,
+        close_fn: read_only_file_view_map_ro_close_v1
+    )
+
+pub fn verified_cas_frozen_mmap_port_custom_v1(
+    open_fn: fn(text, text) -> Result<PersistentMappedFileViewV1, ReadOnlyFileViewErrorV1>,
+    size_fn: fn(PersistentMappedFileViewV1) -> i64,
+    read_slice_fn: fn(PersistentMappedFileViewV1, u64, u64) -> Result<[u8], ReadOnlyFileViewErrorV1>,
+    read_u32_le_fn: fn(PersistentMappedFileViewV1, u64) -> Result<i64, ReadOnlyFileViewErrorV1>,
+    read_u64_le_fn: fn(PersistentMappedFileViewV1, u64) -> Result<i64, ReadOnlyFileViewErrorV1>,
+    read_utf8_fn: fn(PersistentMappedFileViewV1, u64, u64) -> Result<text, ReadOnlyFileViewErrorV1>,
+    close_fn: fn(PersistentMappedFileViewV1) -> bool
+) -> FrozenKind6MmapPortV1:
+    FrozenKind6MmapPortV1(
+        open_fn: open_fn,
+        size_fn: size_fn,
+        read_slice_fn: read_slice_fn,
+        read_u32_le_fn: read_u32_le_fn,
+        read_u64_le_fn: read_u64_le_fn,
+        read_utf8_fn: read_utf8_fn,
+        close_fn: close_fn
+    )
+
+fn _cas_empty_mapped_view() -> PersistentMappedFileViewV1:
+    PersistentMappedFileViewV1(map_handle: -1, size: 0, open: false)
+
+fn _cas_mapped_open_err(error: text) -> VerifiedCasFrozenMappedOpenResultV1:
+    VerifiedCasFrozenMappedOpenResultV1(ok: false, error: error, view: None)
+
+fn _cas_file_view_err_text(err: ReadOnlyFileViewErrorV1) -> text:
+    match err:
+        case ReadOnlyFileViewErrorV1.cancelled: "E_FROZEN_TAMPERED: read cancelled"
+        case ReadOnlyFileViewErrorV1.invalid_range: "E_FROZEN_TAMPERED: invalid mapped range"
+        case ReadOnlyFileViewErrorV1.path_outside_snapshot: "E_FROZEN_TAMPERED: path outside snapshot root"
+        case ReadOnlyFileViewErrorV1.symlink_or_non_regular: "E_FROZEN_TAMPERED: symlink or non-regular file"
+        case ReadOnlyFileViewErrorV1.open_failed: "E_FROZEN_TAMPERED: open failed"
+        case ReadOnlyFileViewErrorV1.mapping_unsupported: "E_FROZEN_TAMPERED: mapping unsupported"
+        case ReadOnlyFileViewErrorV1.mapping_failed: "E_FROZEN_TAMPERED: mapping failed"
+        case ReadOnlyFileViewErrorV1.short_read: "E_FROZEN_TAMPERED: short read"
+        case ReadOnlyFileViewErrorV1.identity_changed: "E_FROZEN_TAMPERED: file identity changed"
+        case ReadOnlyFileViewErrorV1.closed: "E_FROZEN_TAMPERED: view closed"
+
+fn _cas_read_u32_le_bytes(bytes: [u8]) -> i64:
+    (bytes[0] as i64) | ((bytes[1] as i64) << 8) |
+        ((bytes[2] as i64) << 16) | ((bytes[3] as i64) << 24)
+
+fn _cas_read_u64_le_bytes(bytes: [u8]) -> i64:
+    var value: i64 = 0
+    var i: i64 = 7
+    while i >= 0:
+        var b = bytes[i] as i64
+        if i == 7 and b >= 128:
+            b = b - 256
+        value = value * 256 + b
+        i = i - 1
+    value
+
+fn _cas_slice_range_valid(base: i64, span: i64, offset: i64, length: i64) -> bool:
+    if base < 0 or span < 0 or offset < 0 or length < 0:
+        return false
+    if offset > span or length > span - offset:
+        return false
+    true
+
+fn _cas_buffered_read_slice_v1(
+    fview: &ReadOnlyFileViewV1,
+    offset: i64,
+    length: i64
+) -> Result<[u8], text>:
+    if offset < 0 or length < 0:
+        return Err("E_FROZEN_TAMPERED: invalid buffered read range")
+    var cancel = cancellation_token_new()
+    val read_res = read_only_file_view_read_v1(fview, offset.to_u64(), length.to_u64(), cancel)
+    _ = cancel.release()
+    match read_res:
+        case Ok(s):
+            if s.bytes.len() != length:
+                return Err("E_FROZEN_TAMPERED: short buffered read")
+            Ok(s.bytes)
+        case Err(err):
+            Err(_cas_file_view_err_text(err))
+
+fn _cas_validate_inner_header_with_readers(
+    header: CanonicalFrozenImmutableHeaderV1,
+    read_slice_at: fn(i64, i64) -> Result<[u8], text>
+) -> Result<(i64, i64), text>:
+    match header.payload_format:
+        case FrozenPayloadFormatV1.Spab:
+            if header.payload_len < CANONICAL_SPAB_HEADER_BYTES_V1:
+                return Err("E_FROZEN_TAMPERED: spab header truncated")
+            val spab_hdr = read_slice_at(header.inner_payload_offset, CANONICAL_SPAB_HEADER_BYTES_V1)?
+            if spab_hdr.len() != CANONICAL_SPAB_HEADER_BYTES_V1:
+                return Err("E_FROZEN_TAMPERED: short spab header read")
+            val sec_count = _cas_read_u32_le_bytes([spab_hdr[20], spab_hdr[21], spab_hdr[22], spab_hdr[23]])
+            val tbl_off = _cas_read_u64_le_bytes([
+                spab_hdr[24], spab_hdr[25], spab_hdr[26], spab_hdr[27],
+                spab_hdr[28], spab_hdr[29], spab_hdr[30], spab_hdr[31]])
+            if sec_count <= 0 or sec_count > CANONICAL_SPAB_MAX_SECTIONS_V1:
+                return Err("E_FROZEN_TAMPERED: spab section_count out of bounds")
+            val tbl_bytes = sec_count * CANONICAL_SPAB_SECTION_ENTRY_BYTES_V1
+            if tbl_off < CANONICAL_SPAB_HEADER_BYTES_V1 or tbl_off > header.payload_len - tbl_bytes:
+                return Err("E_FROZEN_TAMPERED: spab section table out of bounds")
+            val tbl = read_slice_at(header.inner_payload_offset + tbl_off, tbl_bytes)?
+            if tbl.len() != tbl_bytes:
+                return Err("E_FROZEN_TAMPERED: short spab section table read")
+            val count = canonical_frozen_spab_validate_header_and_sections_v1(
+                spab_hdr, tbl, header.payload_len)?
+            Ok((count, CANONICAL_SPAB_HEADER_BYTES_V1 + tbl_bytes))
+        case FrozenPayloadFormatV1.Fpt1:
+            if header.payload_len < CANONICAL_FPT1_MIN_BYTES_V1:
+                return Err("E_FROZEN_TAMPERED: fpt1 payload smaller than 116 bytes")
+            val fpt_hdr = read_slice_at(header.inner_payload_offset, 4)?
+            if fpt_hdr.len() != 4:
+                return Err("E_FROZEN_TAMPERED: short fpt1 header read")
+            _ = canonical_frozen_fpt1_validate_header_v1(fpt_hdr, header.payload_len)?
+            Ok((0, 4))
+        case _:
+            Ok((0, 0))
+
+fn _cas_open_with_port_internal(
+    port: FrozenKind6MmapPortV1,
+    transport: VerifiedCasMappedTransportV1,
+    root: text,
+    rel_path: text,
+    expected_schema_id: text,
+    expected_type_args_digest: text,
+    expected_revision_id: text
+) -> VerifiedCasFrozenMappedOpenResultV1:
+    if root == "" or rel_path == "":
+        return _cas_mapped_open_err("E_FROZEN_TAMPERED: empty snapshot root or relative path")
+    if expected_schema_id == "" or expected_type_args_digest == "" or expected_revision_id == "":
+        return _cas_mapped_open_err("E_FROZEN_TAMPERED: pin expectation fields must be non-empty")
+    val mview = match (port.open_fn)(root, rel_path):
+        case Ok(v): v
+        case Err(err): return _cas_mapped_open_err(_cas_file_view_err_text(err))
+    val total_size = (port.size_fn)(mview)
+    if total_size < CANONICAL_FROZEN_ENVELOPE_AND_HEADER_BYTES_V1:
+        _ = (port.close_fn)(mview)
+        return _cas_mapped_open_err("E_FROZEN_TAMPERED: truncated kind-6 mapped file")
+    val prefix_192 = match (port.read_slice_fn)(mview, 0u64, CANONICAL_FROZEN_ENVELOPE_AND_HEADER_BYTES_V1.to_u64()):
+        case Ok(b): b
+        case Err(err):
+            _ = (port.close_fn)(mview)
+            return _cas_mapped_open_err(_cas_file_view_err_text(err))
+    if prefix_192.len() != CANONICAL_FROZEN_ENVELOPE_AND_HEADER_BYTES_V1:
+        _ = (port.close_fn)(mview)
+        return _cas_mapped_open_err("E_FROZEN_TAMPERED: short kind-6 prefix read")
+    val fixed = canonical_frozen_parse_fixed_header_v1(
+        prefix_192, total_size, canonical_cache_max_payload_bytes_v1(), canonical_cache_max_text_bytes_v1())
+    if not fixed.ok:
+        _ = (port.close_fn)(mview)
+        return _cas_mapped_open_err(fixed.error)
+    val schema_off = CANONICAL_FROZEN_ENVELOPE_AND_HEADER_BYTES_V1
+    val rev_off = schema_off + fixed.schema_id_len
+    val schema_id = match (port.read_utf8_fn)(mview, schema_off.to_u64(), fixed.schema_id_len.to_u64()):
+        case Ok(s): s
+        case Err(err):
+            _ = (port.close_fn)(mview)
+            return _cas_mapped_open_err(_cas_file_view_err_text(err))
+    val revision_id = match (port.read_utf8_fn)(mview, rev_off.to_u64(), fixed.revision_id_len.to_u64()):
+        case Ok(s): s
+        case Err(err):
+            _ = (port.close_fn)(mview)
+            return _cas_mapped_open_err(_cas_file_view_err_text(err))
+    val header = match canonical_frozen_verify_header_fields_v1(
+            fixed, schema_id, revision_id, expected_schema_id,
+            expected_type_args_digest, expected_revision_id):
+        case Ok(h): h
+        case Err(err):
+            _ = (port.close_fn)(mview)
+            return _cas_mapped_open_err(err)
+    val inner_res = _cas_validate_inner_header_with_readers(
+        header,
+        fn(off: i64, len: i64) -> Result<[u8], text>:
+            match (port.read_slice_fn)(mview, off.to_u64(), len.to_u64()):
+                case Ok(b):
+                    if b.len() != len:
+                        return Err("E_FROZEN_TAMPERED: short mapped inner header read")
+                    Ok(b)
+                case Err(err): Err(_cas_file_view_err_text(err))
+    )
+    val (spab_sections, inner_hdr_read) = match inner_res:
+        case Ok(pair): pair
+        case Err(err):
+            _ = (port.close_fn)(mview)
+            return _cas_mapped_open_err(err)
+    val total_hdr_read = CANONICAL_FROZEN_ENVELOPE_AND_HEADER_BYTES_V1 +
+        fixed.schema_id_len + fixed.revision_id_len + inner_hdr_read
+    VerifiedCasFrozenMappedOpenResultV1(
+        ok: true,
+        error: "",
+        view: Some(VerifiedCasFrozenMappedViewV1(
+            open: true,
+            transport: transport,
+            header: header,
+            spab_section_count: spab_sections,
+            mapped_size: total_size,
+            header_bytes_read: total_hdr_read,
+            mapped_view: mview,
+            buffered_view: None
+        ))
+    )
+
+fn _cas_open_buffered_fallback(
+    root: text,
+    rel_path: text,
+    expected_schema_id: text,
+    expected_type_args_digest: text,
+    expected_revision_id: text
+) -> VerifiedCasFrozenMappedOpenResultV1:
+    if root == "" or rel_path == "":
+        return _cas_mapped_open_err("E_FROZEN_TAMPERED: empty snapshot root or relative path")
+    if expected_schema_id == "" or expected_type_args_digest == "" or expected_revision_id == "":
+        return _cas_mapped_open_err("E_FROZEN_TAMPERED: pin expectation fields must be non-empty")
+    val fview = match read_only_file_view_open_v1(
+            root, rel_path, expected_type_args_digest, FileReadPolicyV1.buffered,
+            FILE_VIEW_DEFAULT_ADDRESS_SPACE_BUDGET_V1):
+        case Ok(v): v
+        case Err(err): return _cas_mapped_open_err(_cas_file_view_err_text(err))
+    val total_size = fview.identity.size.to_i64()
+    if total_size < CANONICAL_FROZEN_ENVELOPE_AND_HEADER_BYTES_V1:
+        _ = read_only_file_view_close_v1(fview)
+        return _cas_mapped_open_err("E_FROZEN_TAMPERED: truncated kind-6 mapped file")
+    val prefix_bytes = match _cas_buffered_read_slice_v1(
+            &fview, 0, CANONICAL_FROZEN_ENVELOPE_AND_HEADER_BYTES_V1):
+        case Ok(b): b
+        case Err(err):
+            _ = read_only_file_view_close_v1(fview)
+            return _cas_mapped_open_err(err)
+    val fixed = canonical_frozen_parse_fixed_header_v1(
+        prefix_bytes, total_size, canonical_cache_max_payload_bytes_v1(), canonical_cache_max_text_bytes_v1())
+    if not fixed.ok:
+        _ = read_only_file_view_close_v1(fview)
+        return _cas_mapped_open_err(fixed.error)
+    val schema_off = CANONICAL_FROZEN_ENVELOPE_AND_HEADER_BYTES_V1
+    val meta_bytes = match _cas_buffered_read_slice_v1(
+            &fview, schema_off, fixed.schema_id_len + fixed.revision_id_len):
+        case Ok(b): b
+        case Err(err):
+            _ = read_only_file_view_close_v1(fview)
+            return _cas_mapped_open_err(err)
+    var schema_raw: [u8] = []
+    var idx: i64 = 0
+    while idx < fixed.schema_id_len:
+        schema_raw.push(meta_bytes[idx])
+        idx = idx + 1
+    var rev_raw: [u8] = []
+    while idx < meta_bytes.len():
+        rev_raw.push(meta_bytes[idx])
+        idx = idx + 1
+    val schema_id = match validated_utf8_bytes_to_text_linear(schema_raw):
+        case Ok(s): s
+        case Err(_):
+            _ = read_only_file_view_close_v1(fview)
+            return _cas_mapped_open_err("E_FROZEN_TAMPERED: invalid UTF-8 in schema_id")
+    val revision_id = match validated_utf8_bytes_to_text_linear(rev_raw):
+        case Ok(s): s
+        case Err(_):
+            _ = read_only_file_view_close_v1(fview)
+            return _cas_mapped_open_err("E_FROZEN_TAMPERED: invalid UTF-8 in revision_id")
+    val header = match canonical_frozen_verify_header_fields_v1(
+            fixed, schema_id, revision_id, expected_schema_id,
+            expected_type_args_digest, expected_revision_id):
+        case Ok(h): h
+        case Err(err):
+            _ = read_only_file_view_close_v1(fview)
+            return _cas_mapped_open_err(err)
+    val inner_res = _cas_validate_inner_header_with_readers(
+        header,
+        fn(off: i64, len: i64) -> Result<[u8], text>:
+            _cas_buffered_read_slice_v1(&fview, off, len)
+    )
+    val (spab_sections, inner_hdr_read) = match inner_res:
+        case Ok(pair): pair
+        case Err(err):
+            _ = read_only_file_view_close_v1(fview)
+            return _cas_mapped_open_err(err)
+    val total_hdr_read = CANONICAL_FROZEN_ENVELOPE_AND_HEADER_BYTES_V1 +
+        fixed.schema_id_len + fixed.revision_id_len + inner_hdr_read
+    VerifiedCasFrozenMappedOpenResultV1(
+        ok: true,
+        error: "",
+        view: Some(VerifiedCasFrozenMappedViewV1(
+            open: true,
+            transport: VerifiedCasMappedTransportV1.BufferedFallback,
+            header: header,
+            spab_section_count: spab_sections,
+            mapped_size: total_size,
+            header_bytes_read: total_hdr_read,
+            mapped_view: _cas_empty_mapped_view(),
+            buffered_view: Some(fview)
+        ))
+    )
+
+# reason: snapshot root, relative path, and pin metadata strings at kind-6 mapped open boundary
+@allow(primitive_api)
+pub fn verified_cas_open_frozen_mapped_with_port_v1(
+    port: FrozenKind6MmapPortV1,
+    root: text,
+    rel_path: text,
+    expected_schema_id: text,
+    expected_type_args_digest: text,
+    expected_revision_id: text
+) -> VerifiedCasFrozenMappedOpenResultV1:
+    _cas_open_with_port_internal(
+        port, VerifiedCasMappedTransportV1.CustomPort,
+        root, rel_path, expected_schema_id, expected_type_args_digest, expected_revision_id)
+
+# reason: snapshot root, relative path, and pin metadata strings at kind-6 mapped open boundary
+@allow(primitive_api)
+pub fn verified_cas_open_frozen_mapped_v1(
+    root: text,
+    rel_path: text,
+    expected_schema_id: text,
+    expected_type_args_digest: text,
+    expected_revision_id: text
+) -> VerifiedCasFrozenMappedOpenResultV1:
+    if is_interpreter_runtime():
+        return _cas_open_buffered_fallback(
+            root, rel_path, expected_schema_id, expected_type_args_digest, expected_revision_id)
+    _cas_open_with_port_internal(
+        verified_cas_frozen_mmap_port_live_v1(), VerifiedCasMappedTransportV1.MapShared,
+        root, rel_path, expected_schema_id, expected_type_args_digest, expected_revision_id)
+
+# reason: byte offset and length range arguments for lazy bounded read from mapped kind-6 payload
+@allow(primitive_api)
+pub fn verified_cas_frozen_mapped_read_slice_with_port_v1(
+    port: FrozenKind6MmapPortV1,
+    view: VerifiedCasFrozenMappedViewV1,
+    payload_offset: i64,
+    length: i64
+) -> Result<[u8], text>:
+    if not view.open:
+        return Err("E_FROZEN_TAMPERED: mapped view is closed")
+    if not _cas_slice_range_valid(view.header.inner_payload_offset, view.header.payload_len, payload_offset, length):
+        return Err("E_FROZEN_TAMPERED: slice offset or length out of bounds")
+    val abs_off = view.header.inner_payload_offset + payload_offset
+    match view.transport:
+        case VerifiedCasMappedTransportV1.BufferedFallback:
+            val fview = match view.buffered_view:
+                case Some(v): v
+                case None: return Err("E_FROZEN_TAMPERED: buffered view unavailable")
+            _cas_buffered_read_slice_v1(&fview, abs_off, length)
+        case _:
+            match (port.read_slice_fn)(view.mapped_view, abs_off.to_u64(), length.to_u64()):
+                case Ok(b):
+                    if b.len() != length:
+                        return Err("E_FROZEN_TAMPERED: short mapped slice read")
+                    Ok(b)
+                case Err(err): Err(_cas_file_view_err_text(err))
+
+# reason: byte offset and length range arguments for lazy bounded read from mapped kind-6 payload
+@allow(primitive_api)
+pub fn verified_cas_frozen_mapped_read_slice_v1(
+    view: VerifiedCasFrozenMappedViewV1,
+    payload_offset: i64,
+    length: i64
+) -> Result<[u8], text>:
+    verified_cas_frozen_mapped_read_slice_with_port_v1(
+        verified_cas_frozen_mmap_port_live_v1(), view, payload_offset, length)
+
+# reason: byte offset argument for lazy little-endian u32 read from mapped kind-6 payload
+@allow(primitive_api)
+pub fn verified_cas_frozen_mapped_read_u32_le_with_port_v1(
+    port: FrozenKind6MmapPortV1,
+    view: VerifiedCasFrozenMappedViewV1,
+    payload_offset: i64
+) -> Result<i64, text>:
+    if not view.open:
+        return Err("E_FROZEN_TAMPERED: mapped view is closed")
+    if not _cas_slice_range_valid(view.header.inner_payload_offset, view.header.payload_len, payload_offset, 4):
+        return Err("E_FROZEN_TAMPERED: u32 read out of bounds")
+    val abs_off = view.header.inner_payload_offset + payload_offset
+    match view.transport:
+        case VerifiedCasMappedTransportV1.BufferedFallback:
+            val bytes = verified_cas_frozen_mapped_read_slice_with_port_v1(port, view, payload_offset, 4)?
+            Ok(_cas_read_u32_le_bytes(bytes))
+        case _:
+            match (port.read_u32_le_fn)(view.mapped_view, abs_off.to_u64()):
+                case Ok(v): Ok(v)
+                case Err(err): Err(_cas_file_view_err_text(err))
+
+# reason: byte offset argument for lazy little-endian u32 read from mapped kind-6 payload
+@allow(primitive_api)
+pub fn verified_cas_frozen_mapped_read_u32_le_v1(
+    view: VerifiedCasFrozenMappedViewV1,
+    payload_offset: i64
+) -> Result<i64, text>:
+    verified_cas_frozen_mapped_read_u32_le_with_port_v1(
+        verified_cas_frozen_mmap_port_live_v1(), view, payload_offset)
+
+# reason: byte offset argument for lazy little-endian u64 read from mapped kind-6 payload
+@allow(primitive_api)
+pub fn verified_cas_frozen_mapped_read_u64_le_with_port_v1(
+    port: FrozenKind6MmapPortV1,
+    view: VerifiedCasFrozenMappedViewV1,
+    payload_offset: i64
+) -> Result<i64, text>:
+    if not view.open:
+        return Err("E_FROZEN_TAMPERED: mapped view is closed")
+    if not _cas_slice_range_valid(view.header.inner_payload_offset, view.header.payload_len, payload_offset, 8):
+        return Err("E_FROZEN_TAMPERED: u64 read out of bounds")
+    val abs_off = view.header.inner_payload_offset + payload_offset
+    match view.transport:
+        case VerifiedCasMappedTransportV1.BufferedFallback:
+            val bytes = verified_cas_frozen_mapped_read_slice_with_port_v1(port, view, payload_offset, 8)?
+            Ok(_cas_read_u64_le_bytes(bytes))
+        case _:
+            match (port.read_u64_le_fn)(view.mapped_view, abs_off.to_u64()):
+                case Ok(v): Ok(v)
+                case Err(err): Err(_cas_file_view_err_text(err))
+
+# reason: byte offset argument for lazy little-endian u64 read from mapped kind-6 payload
+@allow(primitive_api)
+pub fn verified_cas_frozen_mapped_read_u64_le_v1(
+    view: VerifiedCasFrozenMappedViewV1,
+    payload_offset: i64
+) -> Result<i64, text>:
+    verified_cas_frozen_mapped_read_u64_le_with_port_v1(
+        verified_cas_frozen_mmap_port_live_v1(), view, payload_offset)
+
+# reason: byte offset and length arguments for lazy UTF-8 read from mapped kind-6 payload
+@allow(primitive_api)
+pub fn verified_cas_frozen_mapped_read_utf8_with_port_v1(
+    port: FrozenKind6MmapPortV1,
+    view: VerifiedCasFrozenMappedViewV1,
+    payload_offset: i64,
+    byte_len: i64
+) -> Result<text, text>:
+    if not view.open:
+        return Err("E_FROZEN_TAMPERED: mapped view is closed")
+    if not _cas_slice_range_valid(view.header.inner_payload_offset, view.header.payload_len, payload_offset, byte_len):
+        return Err("E_FROZEN_TAMPERED: utf8 read out of bounds")
+    val abs_off = view.header.inner_payload_offset + payload_offset
+    match view.transport:
+        case VerifiedCasMappedTransportV1.BufferedFallback:
+            val bytes = verified_cas_frozen_mapped_read_slice_with_port_v1(port, view, payload_offset, byte_len)?
+            match validated_utf8_bytes_to_text_linear(bytes):
+                case Ok(s): Ok(s)
+                case Err(_): Err("E_FROZEN_TAMPERED: invalid UTF-8 in mapped slice")
+        case _:
+            match (port.read_utf8_fn)(view.mapped_view, abs_off.to_u64(), byte_len.to_u64()):
+                case Ok(s): Ok(s)
+                case Err(err): Err(_cas_file_view_err_text(err))
+
+# reason: byte offset and length arguments for lazy UTF-8 read from mapped kind-6 payload
+@allow(primitive_api)
+pub fn verified_cas_frozen_mapped_read_utf8_v1(
+    view: VerifiedCasFrozenMappedViewV1,
+    payload_offset: i64,
+    byte_len: i64
+) -> Result<text, text>:
+    verified_cas_frozen_mapped_read_utf8_with_port_v1(
+        verified_cas_frozen_mmap_port_live_v1(), view, payload_offset, byte_len)
+
+pub fn verified_cas_close_frozen_mapped_with_port_v1(
+    port: FrozenKind6MmapPortV1,
+    view: VerifiedCasFrozenMappedViewV1
+) -> VerifiedCasFrozenMappedViewV1:
+    if view.open:
+        match view.transport:
+            case VerifiedCasMappedTransportV1.BufferedFallback:
+                match view.buffered_view:
+                    case Some(fv): _ = read_only_file_view_close_v1(fv)
+                    case None: pass
+            case _:
+                _ = (port.close_fn)(view.mapped_view)
+    VerifiedCasFrozenMappedViewV1(
+        open: false,
+        transport: view.transport,
+        header: view.header,
+        spab_section_count: view.spab_section_count,
+        mapped_size: view.mapped_size,
+        header_bytes_read: view.header_bytes_read,
+        mapped_view: _cas_empty_mapped_view(),
+        buffered_view: None
+    )
+
+pub fn verified_cas_close_frozen_mapped_v1(
+    view: VerifiedCasFrozenMappedViewV1
+) -> VerifiedCasFrozenMappedViewV1:
+    verified_cas_close_frozen_mapped_with_port_v1(
+        verified_cas_frozen_mmap_port_live_v1(), view)
+
 export VERIFIED_CAS_MAX_ENVELOPE_BYTES_V1
 export verified_cas_get_pinned_v1
+export VerifiedCasMappedTransportV1, FrozenKind6MmapPortV1
+export VerifiedCasFrozenMappedViewV1, VerifiedCasFrozenMappedOpenResultV1
+export verified_cas_frozen_mmap_port_live_v1, verified_cas_frozen_mmap_port_custom_v1
+export verified_cas_open_frozen_mapped_v1, verified_cas_open_frozen_mapped_with_port_v1
+export verified_cas_frozen_mapped_read_slice_v1, verified_cas_frozen_mapped_read_slice_with_port_v1
+export verified_cas_frozen_mapped_read_u32_le_v1, verified_cas_frozen_mapped_read_u32_le_with_port_v1
+export verified_cas_frozen_mapped_read_u64_le_v1, verified_cas_frozen_mapped_read_u64_le_with_port_v1
+export verified_cas_frozen_mapped_read_utf8_v1, verified_cas_frozen_mapped_read_utf8_with_port_v1
+export verified_cas_close_frozen_mapped_v1, verified_cas_close_frozen_mapped_with_port_v1

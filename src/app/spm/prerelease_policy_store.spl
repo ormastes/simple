@@ -1,0 +1,385 @@
+# Hosted SDN store and `spm config prerelease` / `spm prerelease` CLI handler.
+#
+# Stores policy cleanly in canonical SDN:
+#   - User policy:    <config_dir>/spm_prerelease_policy.sdn
+#   - User defaults:  <config_dir>/config.sdn (optional `spm:`/`prerelease:` section)
+#   - Project policy: <cwd>/.simple/spm_prerelease_policy.sdn
+#
+# Config directory resolution (first non-empty):
+#   SIMPLE_SPM_CONFIG_DIR -> XDG_CONFIG_HOME/simple -> APPDATA/simple ->
+#   HOME/.config/simple -> USERPROFILE/.config/simple -> .simple
+
+use app.spm.prerelease_policy.{
+    EffectivePrereleasePolicyV1,
+    OrgPrereleasePolicyV1,
+    PackagePrereleasePolicyV1,
+    SPM_PRERELEASE_POLICY_SCHEMA,
+    SpmPrereleaseModeV1,
+    SpmPrereleasePolicyDocV1,
+    empty_spm_prerelease_policy_doc_v1,
+    encode_spm_prerelease_policy_sdn_v1,
+    normalize_prerelease_org_v1,
+    parse_prerelease_mode_v1,
+    parse_spm_prerelease_policy_sdn_v1,
+    parse_user_config_prerelease_mode_v1,
+    prerelease_mode_name_v1,
+    resolve_effective_prerelease_policy_v1,
+    validate_prerelease_ident_v1
+}
+use std.common.json.value.{JsonValue, json_value_object_from, json_value_serialize}
+use std.common.string_core.{str_index_of, str_to_lower}
+use std.log.{error}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_is_real_no_follow}
+use std.nogc_sync_mut.io.env_ops.{cwd, env_get}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_exists, file_read_regular_no_follow_bounded}
+
+pub fn spm_user_config_dir_v1() -> text:
+    val explicit = env_get("SIMPLE_SPM_CONFIG_DIR").trim()
+    if explicit != "":
+        return explicit.replace("\\", "/")
+    val xdg = env_get("XDG_CONFIG_HOME").trim()
+    if xdg != "":
+        return xdg.replace("\\", "/") + "/simple"
+    val appdata = env_get("APPDATA").trim()
+    if appdata != "":
+        return appdata.replace("\\", "/") + "/simple"
+    val home = env_get("HOME").trim()
+    if home != "":
+        return home.replace("\\", "/") + "/.config/simple"
+    val userprofile = env_get("USERPROFILE").trim()
+    if userprofile != "":
+        return userprofile.replace("\\", "/") + "/.config/simple"
+    ".simple"
+
+pub fn spm_user_prerelease_policy_path_v1() -> text:
+    spm_user_config_dir_v1() + "/spm_prerelease_policy.sdn"
+
+pub fn spm_project_prerelease_policy_path_v1(project_dir: text) -> text:
+    val base = if project_dir.trim() == "": cwd().replace("\\", "/") else: project_dir.trim().replace("\\", "/")
+    base + "/.simple/spm_prerelease_policy.sdn"
+
+fn _parent_dir(path: text) -> text:
+    val norm = path.replace("\\", "/")
+    val slash = norm.rfind("/")
+    if slash <= 0:
+        return ""
+    norm.substring(0, slash)
+
+fn _read_optional_policy_doc(path: text) -> Result<SpmPrereleasePolicyDocV1, text>:
+    if not file_exists(path):
+        return Ok(empty_spm_prerelease_policy_doc_v1())
+    val txt = file_read_regular_no_follow_bounded(path, 262144)?
+    parse_spm_prerelease_policy_sdn_v1(txt)
+
+fn _read_user_config_mode() -> Result<SpmPrereleaseModeV1, text>:
+    val cfg_path = spm_user_config_dir_v1() + "/config.sdn"
+    if not file_exists(cfg_path):
+        return Ok(SpmPrereleaseModeV1.Inherit)
+    val txt = file_read_regular_no_follow_bounded(cfg_path, 262144)?
+    parse_user_config_prerelease_mode_v1(txt)
+
+fn _read_env_prerelease_mode() -> Result<SpmPrereleaseModeV1, text>:
+    val v1 = env_get("SIMPLE_SPM_ALLOW_PRERELEASE").trim()
+    if v1 != "":
+        return parse_prerelease_mode_v1(v1)
+    val v2 = env_get("SPM_ALLOW_PRERELEASE").trim()
+    if v2 != "":
+        return parse_prerelease_mode_v1(v2)
+    Ok(SpmPrereleaseModeV1.Inherit)
+
+pub fn save_prerelease_policy_doc_v1(path: text, doc: SpmPrereleasePolicyDocV1) -> Result<(), text>:
+    val dir = _parent_dir(path)
+    if dir != "" and not dir_is_real_no_follow(dir):
+        if not dir_create_all(dir):
+            return Err("Cannot create prerelease policy directory '{dir}'")
+    val encoded = encode_spm_prerelease_policy_sdn_v1(doc)
+    if not file_atomic_write(path, encoded):
+        return Err("Failed writing prerelease policy at '{path}'")
+    Ok(())
+
+pub fn load_effective_prerelease_policy_v1(
+    org: text,
+    pkg: text,
+    cli_mode: SpmPrereleaseModeV1
+) -> Result<EffectivePrereleasePolicyV1, text>:
+    val user_cfg_mode = _read_user_config_mode()?
+    val env_mode = _read_env_prerelease_mode()?
+    val user_doc = _read_optional_policy_doc(spm_user_prerelease_policy_path_v1())?
+    val proj_doc = _read_optional_policy_doc(spm_project_prerelease_policy_path_v1(""))?
+    Ok(resolve_effective_prerelease_policy_v1(org, pkg, user_cfg_mode, user_doc, proj_doc, cli_mode, env_mode))
+
+fn _upsert_org_policy(
+    doc: SpmPrereleasePolicyDocV1,
+    org: text,
+    new_search: SpmPrereleaseModeV1,
+    new_download: SpmPrereleaseModeV1,
+    lock_op: text
+) -> SpmPrereleasePolicyDocV1:
+    var updated_orgs: [OrgPrereleasePolicyV1] = []
+    var replaced = false
+    for row in doc.org_policies:
+        if row.org == org:
+            val ls = if lock_op == "lock": "locked" elif lock_op == "unlock": "unlocked" else: row.lock_state
+            val sm = if new_search == SpmPrereleaseModeV1.Inherit and lock_op != "": row.search_mode else: new_search
+            val dm = if new_download == SpmPrereleaseModeV1.Inherit and lock_op != "": row.download_mode else: new_download
+            updated_orgs.push(OrgPrereleasePolicyV1(org: org, search_mode: sm, download_mode: dm, lock_state: ls))
+            replaced = true
+        else:
+            updated_orgs.push(row)
+    if not replaced:
+        val ls = if lock_op == "lock": "locked" else: "unlocked"
+        updated_orgs.push(OrgPrereleasePolicyV1(org: org, search_mode: new_search, download_mode: new_download, lock_state: ls))
+    SpmPrereleasePolicyDocV1(
+        schema: doc.schema,
+        default_search: doc.default_search,
+        default_download: doc.default_download,
+        org_policies: updated_orgs,
+        package_policies: doc.package_policies
+    )
+
+fn _upsert_pkg_policy(
+    doc: SpmPrereleasePolicyDocV1,
+    org: text,
+    pkg: text,
+    new_search: SpmPrereleaseModeV1,
+    new_download: SpmPrereleaseModeV1
+) -> SpmPrereleasePolicyDocV1:
+    var updated_pkgs: [PackagePrereleasePolicyV1] = []
+    var replaced = false
+    for row in doc.package_policies:
+        if row.org == org and row.pkg == pkg:
+            updated_pkgs.push(PackagePrereleasePolicyV1(org: org, pkg: pkg, search_mode: new_search, download_mode: new_download))
+            replaced = true
+        else:
+            updated_pkgs.push(row)
+    if not replaced:
+        updated_pkgs.push(PackagePrereleasePolicyV1(org: org, pkg: pkg, search_mode: new_search, download_mode: new_download))
+    SpmPrereleasePolicyDocV1(
+        schema: doc.schema,
+        default_search: doc.default_search,
+        default_download: doc.default_download,
+        org_policies: doc.org_policies,
+        package_policies: updated_pkgs
+    )
+
+fn _apply_set_action(
+    path: text,
+    mode: SpmPrereleaseModeV1,
+    org: text,
+    pkg: text,
+    scope_op: text,
+    lock_op: text
+) -> Result<(), text>:
+    var doc = _read_optional_policy_doc(path)?
+    val apply_search = scope_op != "download"
+    val apply_download = scope_op != "search"
+    if pkg != "":
+        val clean_pkg = validate_prerelease_ident_v1(pkg, "pkg")?
+        val clean_org = if org == "": "" else: validate_prerelease_ident_v1(org, "org")?
+        var prev_s = SpmPrereleaseModeV1.Inherit
+        var prev_d = SpmPrereleaseModeV1.Inherit
+        for row in doc.package_policies:
+            if row.org == clean_org and row.pkg == clean_pkg:
+                prev_s = row.search_mode
+                prev_d = row.download_mode
+        val s_m = if apply_search: mode else: prev_s
+        val d_m = if apply_download: mode else: prev_d
+        doc = _upsert_pkg_policy(doc, clean_org, clean_pkg, s_m, d_m)
+    elif org != "":
+        val clean_org = validate_prerelease_ident_v1(org, "org")?
+        var prev_s = SpmPrereleaseModeV1.Disallow
+        var prev_d = SpmPrereleaseModeV1.Disallow
+        for row in doc.org_policies:
+            if row.org == clean_org:
+                prev_s = row.search_mode
+                prev_d = row.download_mode
+        val s_m = if apply_search: mode else: prev_s
+        val d_m = if apply_download: mode else: prev_d
+        doc = _upsert_org_policy(doc, clean_org, s_m, d_m, lock_op)
+    else:
+        val eff_mode = if mode == SpmPrereleaseModeV1.Inherit: SpmPrereleaseModeV1.Disallow else: mode
+        val s_m = if apply_search: eff_mode else: doc.default_search
+        val d_m = if apply_download: eff_mode else: doc.default_download
+        doc = SpmPrereleasePolicyDocV1(
+            schema: doc.schema,
+            default_search: s_m,
+            default_download: d_m,
+            org_policies: doc.org_policies,
+            package_policies: doc.package_policies
+        )
+    save_prerelease_policy_doc_v1(path, doc)
+
+fn _apply_menu_script_action(path: text, action: text) -> Result<(), text>:
+    val clean = action.trim()
+    if clean == "":
+        return Ok(())
+    if clean == "reset":
+        return save_prerelease_policy_doc_v1(path, empty_spm_prerelease_policy_doc_v1())
+    if clean == "allow-default":
+        return _apply_set_action(path, SpmPrereleaseModeV1.Allow, "", "", "both", "")
+    if clean == "disallow-default":
+        return _apply_set_action(path, SpmPrereleaseModeV1.Disallow, "", "", "both", "")
+    val colon = str_index_of(clean, ":")
+    if colon <= 0:
+        return Err("Unsupported prerelease menu action '{clean}'")
+    val verb = clean.substring(0, colon)
+    val target = clean.substring(colon + 1).trim()
+    if verb == "allow-org":
+        return _apply_set_action(path, SpmPrereleaseModeV1.Allow, target, "", "both", "")
+    if verb == "disallow-org":
+        return _apply_set_action(path, SpmPrereleaseModeV1.Disallow, target, "", "both", "")
+    if verb == "disallow-org-locked":
+        return _apply_set_action(path, SpmPrereleaseModeV1.Disallow, target, "", "both", "lock")
+    val slash = str_index_of(target, "/")
+    val org = if slash >= 0: target.substring(0, slash) else: ""
+    val pkg = if slash >= 0: target.substring(slash + 1) else: target
+    if verb == "allow-pkg":
+        return _apply_set_action(path, SpmPrereleaseModeV1.Allow, org, pkg, "both", "")
+    if verb == "disallow-pkg":
+        return _apply_set_action(path, SpmPrereleaseModeV1.Disallow, org, pkg, "both", "")
+    Err("Unsupported prerelease menu action '{clean}'")
+
+fn _print_prerelease_help():
+    print "spm config prerelease — Manage beta/rc prerelease search and download policy"
+    print ""
+    print "Default: BOTH search and download of beta/rc/alpha prereleases are DISABLED."
+    print ""
+    print "Usage:"
+    print "  spm config prerelease status [--org=ORG] [--pkg=PKG] [--json]"
+    print "  spm config prerelease set <allow|disallow|inherit> [--org=ORG] [--pkg=PKG] [--search-only|--download-only] [--lock|--unlock] [--project]"
+    print "  spm config prerelease reset [--project]"
+    print "  spm config prerelease menu [--script=ACTION,...] [--project]"
+
+fn _print_effective_status(eff: EffectivePrereleasePolicyV1, as_json: bool):
+    val s_txt = prerelease_mode_name_v1(eff.search_mode)
+    val d_txt = prerelease_mode_name_v1(eff.download_mode)
+    if as_json:
+        print json_value_serialize(json_value_object_from([
+            ("schema", JsonValue.Str("simple.spm-prerelease-status/v1")),
+            ("org", JsonValue.Str(eff.org)),
+            ("pkg", JsonValue.Str(eff.pkg)),
+            ("search", JsonValue.Str(s_txt)),
+            ("download", JsonValue.Str(d_txt)),
+            ("source", JsonValue.Str(eff.source))
+        ]))
+        return
+    print "schema: \"simple.spm-prerelease-status/v1\""
+    print "org: \"" + eff.org + "\""
+    print "pkg: \"" + eff.pkg + "\""
+    print "search: " + s_txt
+    print "download: " + d_txt
+    print "source: \"" + eff.source + "\""
+
+@allow(primitive_api) # reason: CLI command handler returns OS exit code i64
+pub fn run_spm_prerelease_command_v1(args: [text], output_format: text = "sdn") -> i64:
+    var subcmd = ""
+    var value_arg = ""
+    var org = ""
+    var pkg = ""
+    var scope_op = "both"
+    var lock_op = ""
+    var use_project = false
+    var as_json = str_to_lower(output_format.trim()) == "json"
+    var menu_script = ""
+
+    for arg in args:
+        if arg == "-h" or arg == "--help" or arg == "help":
+            _print_prerelease_help()
+            return 0
+        elif arg == "--json":
+            as_json = true
+        elif arg == "--project":
+            use_project = true
+        elif arg == "--search-only":
+            scope_op = "search"
+        elif arg == "--download-only":
+            scope_op = "download"
+        elif arg == "--lock":
+            lock_op = "lock"
+        elif arg == "--unlock":
+            lock_op = "unlock"
+        elif arg.starts_with("--org="):
+            org = arg.substring(6)
+        elif arg.starts_with("--pkg="):
+            pkg = arg.substring(6)
+        elif arg.starts_with("--script="):
+            menu_script = arg.substring(9)
+        elif subcmd == "":
+            subcmd = str_to_lower(arg.trim())
+        elif value_arg == "":
+            value_arg = arg.trim()
+        else:
+            error("spm", "Unknown prerelease policy argument '{arg}'")
+            return 1
+
+    if subcmd == "":
+        subcmd = "status"
+
+    val target_path = if use_project: spm_project_prerelease_policy_path_v1("") else: spm_user_prerelease_policy_path_v1()
+
+    if subcmd == "status":
+        match load_effective_prerelease_policy_v1(org, pkg, SpmPrereleaseModeV1.Inherit):
+            case Err(msg):
+                error("spm", msg)
+                return 1
+            case Ok(eff):
+                _print_effective_status(eff, as_json)
+                return 0
+
+    if subcmd == "reset":
+        match save_prerelease_policy_doc_v1(target_path, empty_spm_prerelease_policy_doc_v1()):
+            case Err(msg):
+                error("spm", msg)
+                return 1
+            case Ok(_):
+                if as_json:
+                    print json_value_serialize(json_value_object_from([
+                        ("status", JsonValue.Str("ok")),
+                        ("action", JsonValue.Str("reset")),
+                        ("path", JsonValue.Str(target_path))
+                    ]))
+                else:
+                    print "schema: \"simple.spm-prerelease-status/v1\""
+                    print "status: \"reset\""
+                    print "search: disallow"
+                    print "download: disallow"
+                    print "path: \"" + target_path + "\""
+                return 0
+
+    if subcmd == "set":
+        val mode = match parse_prerelease_mode_v1(value_arg):
+            case Ok(m): m
+            case Err(msg):
+                error("spm", msg)
+                return 1
+        match _apply_set_action(target_path, mode, org, pkg, scope_op, lock_op):
+            case Err(msg):
+                error("spm", msg)
+                return 1
+            case Ok(_):
+                match load_effective_prerelease_policy_v1(org, pkg, SpmPrereleaseModeV1.Inherit):
+                    case Err(msg):
+                        error("spm", msg)
+                        return 1
+                    case Ok(eff):
+                        _print_effective_status(eff, as_json)
+                        return 0
+
+    if subcmd == "menu":
+        if menu_script != "":
+            for act in menu_script.split(","):
+                match _apply_menu_script_action(target_path, act):
+                    case Err(msg):
+                        error("spm", msg)
+                        return 1
+                    case Ok(_): ()
+        match load_effective_prerelease_policy_v1(org, pkg, SpmPrereleaseModeV1.Inherit):
+            case Err(msg):
+                error("spm", msg)
+                return 1
+            case Ok(eff):
+                _print_effective_status(eff, as_json)
+                return 0
+
+    error("spm", "Unknown prerelease subcommand '{subcmd}' (expected status|set|reset|menu)")
+    1

@@ -21,7 +21,8 @@ use std.nogc_sync_mut.tui.style.{Style, styled, make_style, COLOR_NONE,
     COLOR_BLACK, COLOR_BLUE, COLOR_CYAN, COLOR_WHITE}
 use std.nogc_async_mut.sosix.host_facade.{sosix_proc_usage, sosix_is_running, sosix_which,
     sosix_platform, sosix_host_os}
-use std.io_runtime.{env_get, file_exists, cwd}
+use std.io_runtime.{env_get, file_exists, cwd, time_now_monotonic_ms}
+use app.llm_caret.cs_monitor_v1.{cs_monitor_observe_dashboard_v1, cs_monitor_report_v1}
 use app.io.mod.{file_remove, dir_remove_all, host_arch}
 use std.nogc_sync_mut.fs.host_path.{host_path_is_absolute, host_path_native_for}
 use std.nogc_sync_mut.container_session.macos_seatbelt_session_v1.{macos_seatbelt_image_selected_v1,
@@ -69,12 +70,18 @@ fn _dash(d: CsDashboard, status: text, agents: [CsAgent], selected: i64,
         log: [text]) -> CsDashboard:
     CsDashboard(session: d.session, manager_status: status, agents: agents,
         selected: selected, input: d.input, log: log, screen: d.screen,
-        pins: d.pins, mru: d.mru)
+        pins: d.pins, mru: d.mru, pane_mode: d.pane_mode)
 
 fn _with_roster(d: CsDashboard, pins: [text], mru: [text]) -> CsDashboard:
     CsDashboard(session: d.session, manager_status: d.manager_status,
         agents: d.agents, selected: d.selected, input: d.input, log: d.log,
-        screen: d.screen, pins: pins, mru: mru)
+        screen: d.screen, pins: pins, mru: mru, pane_mode: d.pane_mode)
+
+fn _with_pane_mode(d: CsDashboard, mode: text, log_entry: text) -> CsDashboard:
+    val next_log = if log_entry != "": _logged(d, log_entry) else: d.log
+    CsDashboard(session: d.session, manager_status: d.manager_status,
+        agents: d.agents, selected: d.selected, input: d.input, log: next_log,
+        screen: d.screen, pins: d.pins, mru: d.mru, pane_mode: mode)
 
 # Indices into d.agents in display order (pinned, then MRU, then launch order).
 fn _roster_indices(d: CsDashboard) -> [i64]:
@@ -202,8 +209,14 @@ fn cs_help_text() -> text:
         "/reap            remove EVERY container on this session, any cs's (after a killed cs)",
         "/switch <n|id|query>  select an agent (fuzzy label match) and focus its pane",
         "/pin [n|id]  /unpin [n|id]   keep an agent at the top of the roster",
-        "/max             maximize the selected agent's pane",
+        "/max             maximize/restore the selected agent's pane (shortcut Ctrl+G f)",
+        "/min             minimize/collapse or restore the agent pane (shortcut Ctrl+G r)",
+        "/restore         restore the split dashboard layout (/split)",
         "/key <name>      press enter|esc|tab|space|up|down|left|right|ctrl-c in its pane",
+        "/key-to <n|id|q> <key>     press a named key in a target agent's pane without switching",
+        "/send <n|id|q> <text>      send a specific message/command to one agent without switching (alias /tell)",
+        "/all <text>                broadcast a common comment to every live agent pane (/broadcast, /common)",
+        "/monitor [--sdn|--json] [n|id|q]  inspect idle/activity, descendant subagents & term state",
         "/kill <n|id>     kill an agent's pane",
         "/agents          list agents",
         "/browser <show|use-tab|take-control|return-control|detach-view> <target>  coordinate shared browser tab/control",
@@ -520,7 +533,20 @@ fn cs_handle_command(d: CsDashboard, line: text) -> (CsDashboard, text):
         val target = d.agents[d.selected]
         if target.pane_id == "":
             return (d, "agent " + target.agent_id + " has no pane to maximize")
-        return (d, "pane:zoom " + target.pane_id)
+        val next_mode = if d.pane_mode == "maximized": "split" else: "maximized"
+        return (_with_pane_mode(d, next_mode, "pane mode " + next_mode), "pane:zoom " + target.pane_id)
+
+    if cmd == "/min" or cmd == "/minimize":
+        if d.selected < 0:
+            return (d, "no agent selected: /switch <n|id> before /min")
+        val target = d.agents[d.selected]
+        if target.pane_id == "":
+            return (d, "agent " + target.agent_id + " has no pane to minimize")
+        val next_mode = if d.pane_mode == "minimized": "split" else: "minimized"
+        return (_with_pane_mode(d, next_mode, "pane mode " + next_mode), "pane:minimize " + target.agent_id + " " + next_mode)
+
+    if cmd == "/restore" or cmd == "/split":
+        return (_with_pane_mode(d, "split", "pane mode split"), "pane:restore")
 
     if cmd == "/key":
         if d.selected < 0:
@@ -531,6 +557,72 @@ fn cs_handle_command(d: CsDashboard, line: text) -> (CsDashboard, text):
         if target.pane_id == "":
             return (d, "agent " + target.agent_id + " has no pane to press keys in")
         return (d, "key:" + target.agent_id + " " + target.pane_id + " " + arg)
+
+    if cmd == "/key-to":
+        val kto_words = cs_shell_words(trimmed)
+        if kto_words.len() < 3:
+            return (d, "usage: /key-to <n|id|query> <key>")
+        val ktarget = kto_words[1]
+        val kname = kto_words[2]
+        if pane_key_bytes(kname) == "":
+            return (d, "unknown key " + kname + ": enter|esc|tab|space|up|down|left|right|ctrl-c")
+        val found = _resolve_fuzzy(d, ktarget)
+        if found.len() == 0:
+            return (d, "no such agent: " + ktarget)
+        if found.len() > 1:
+            return (d, "ambiguous: " + ktarget + " matches" + _candidates_text(d, found))
+        val target = d.agents[found[0]]
+        if target.pane_id == "":
+            return (d, "agent " + target.agent_id + " has no pane to press keys in")
+        return (d, "key:" + target.agent_id + " " + target.pane_id + " " + kname)
+
+    if cmd == "/send" or cmd == "/tell":
+        val sp1 = trimmed.index_of(" ")
+        if sp1 < 0:
+            return (d, "usage: " + cmd + " <n|id|query> <message>")
+        val after_cmd = trimmed.substring(sp1 + 1, trimmed.byte_len()).trim()
+        val sp2 = after_cmd.index_of(" ")
+        if sp2 <= 0:
+            return (d, "usage: " + cmd + " <n|id|query> <message>")
+        val qkey = after_cmd.substring(0, sp2).trim()
+        val msg_body = after_cmd.substring(sp2 + 1, after_cmd.byte_len()).trim()
+        if msg_body == "":
+            return (d, "usage: " + cmd + " <n|id|query> <message>")
+        val found = _resolve_fuzzy(d, qkey)
+        if found.len() == 0:
+            return (d, "no such agent: " + qkey)
+        if found.len() > 1:
+            return (d, "ambiguous: " + qkey + " matches" + _candidates_text(d, found))
+        val target = d.agents[found[0]]
+        val next = _dash(d, d.manager_status, d.agents, d.selected,
+            _logged(d, "-> " + target.agent_id + ": " + msg_body))
+        return (next, "chat:" + target.agent_id + " " + msg_body)
+
+    if cmd == "/all" or cmd == "/broadcast" or cmd == "/common":
+        val sp = trimmed.index_of(" ")
+        val body = if sp > 0: trimmed.substring(sp + 1, trimmed.byte_len()).trim() else: ""
+        if body == "":
+            return (d, "usage: " + cmd + " <comment>")
+        if d.agents.len() == 0:
+            return (d, "no agents launched: /launch <spec> first")
+        val next = _dash(d, d.manager_status, d.agents, d.selected,
+            _logged(d, "-> *ALL*: " + body))
+        return (next, "broadcast:" + body)
+
+    if cmd == "/monitor" or cmd == "/inspect":
+        val mwords = _words(arg)
+        var fmt = "human"
+        var tq = ""
+        for mw in mwords:
+            if mw == "--sdn" or mw == "sdn":
+                fmt = "sdn"
+            elif mw == "--json" or mw == "json":
+                fmt = "json"
+            elif mw == "--human" or mw == "human":
+                fmt = "human"
+            elif tq == "":
+                tq = mw
+        return (d, "monitor:" + fmt + (if tq != "": " " + tq else: ""))
 
     if cmd == "/reap":
         return (d, "container:reap-session")
@@ -717,6 +809,10 @@ fn _header(d: CsDashboard, clock: text) -> text:
             running = running + 1
     var h = " cs " + d.session + " · " + d.manager_status + " · " +
         d.agents.len().to_text() + " agents · " + running.to_text() + " running"
+    if d.pane_mode == "maximized":
+        h = h + " · [MAXIMIZED]"
+    elif d.pane_mode == "minimized":
+        h = h + " · [MINIMIZED]"
     if clock != "":
         h = h + " · " + clock
     h
@@ -762,6 +858,29 @@ fn cs_frame_rows(d: CsDashboard, cols: i64, rows: i64, clock: text,
                 single = single + [_paint(line, cols, plain, false)]
             i = i + 1
         return single + [input_row]
+    if d.pane_mode == "maximized":
+        val mid_max = rows - CS_CHROME_ROWS
+        val screen_max = if remote_screen.len() > 0: _remote_screen_lines(remote_screen, mid_max) else: _screen_lines(d, mid_max)
+        var out_max: [text] = [_paint(_header(d, clock), cols, header_style, styled_out)]
+        var mi = 0
+        while mi < mid_max:
+            val right_line = if mi < screen_max.len(): screen_max[mi] else: ""
+            val cell = if styled_out and mi > 0: cs_fit_sgr(right_line, cols)
+                else: _paint(right_line, cols, title, styled_out and mi == 0)
+            out_max = out_max + [cell]
+            mi = mi + 1
+        return out_max + [_paint(CS_HELP_BAR, cols, muted, styled_out), input_row]
+    if d.pane_mode == "minimized":
+        val mid_min = rows - CS_CHROME_ROWS
+        val min_body = body + ["", "PANE  [MINIMIZED] (/restore or Ctrl+G r to restore split)"]
+        var out_min: [text] = [_paint(_header(d, clock), cols, header_style, styled_out)]
+        var ni = 0
+        while ni < mid_min:
+            val left_line = if ni + 1 < min_body.len(): min_body[ni + 1] else: ""
+            val cell_style = if _is_section(left_line) or left_line.starts_with("PANE"): title else: plain
+            out_min = out_min + [_paint(left_line, cols, cell_style, styled_out and (cell_style == title))]
+            ni = ni + 1
+        return out_min + [_paint(CS_HELP_BAR, cols, muted, styled_out), input_row]
     val left_w = _left_width(cols)
     val right_w = cols - left_w - 1
     val mid = rows - CS_CHROME_ROWS
@@ -915,7 +1034,9 @@ fn cs_refresh(d: CsDashboard) -> CsDashboard:
                 status: status, pid: rec_pid, pane_id: rec_pane_id, cpu_pct: -1.0,
                 rss_mb: -1, detail: rec.worktree_path, subscription_id: rec_sub))
     # The header derives agent and running counts from the roster itself.
-    _with_screen(_dash(d, "connected: " + backend, agents, d.selected, d.log))
+    val refreshed = _with_screen(_dash(d, "connected: " + backend, agents, d.selected, d.log))
+    cs_monitor_observe_dashboard_v1(refreshed, cs_agent_smux_session, time_now_monotonic_ms())
+    refreshed
 
 # Lines kept for the right-hand agent screen; the render shows the newest ones
 # that fit.
@@ -931,7 +1052,7 @@ fn _with_screen(d: CsDashboard) -> CsDashboard:
             screen = pane_capture_styled(sess, pane_id, CS_SCREEN_LINES)
     CsDashboard(session: d.session, manager_status: d.manager_status,
         agents: d.agents, selected: d.selected, input: d.input, log: d.log,
-        screen: screen, pins: d.pins, mru: d.mru)
+        screen: screen, pins: d.pins, mru: d.mru, pane_mode: d.pane_mode)
 
 # Cheap per-tick poll: re-captures the selected agent's screen and, on smux,
 # drains every other agent's PTY as well. A smux child's output is only read
@@ -947,7 +1068,9 @@ fn cs_poll_screens(d: CsDashboard) -> CsDashboard:
                 val sess = cs_agent_smux_session(d.session, a.agent_id)
                 val _drained = pane_capture(sess, pane_id, 1)
             i = i + 1
-    _with_screen(d)
+    val updated = _with_screen(d)
+    cs_monitor_observe_dashboard_v1(updated, cs_agent_smux_session, time_now_monotonic_ms())
+    updated
 
 # Agent pane geometry for new spawns; 0 leaves the backend default.
 var _cs_pane_cols: i64 = 0
@@ -1389,6 +1512,11 @@ fn cs_apply_action_with_subscriptions(
         if pane_zoom(target_sess, words[1]):
             return (d, "maximized pane " + words[1])
         return (d, "pane backend refused to maximize " + words[1])
+    if head == "pane:minimize":
+        val mode_label = if words.len() > 2: words[2] else: d.pane_mode
+        return (d, "pane " + words[1] + " mode=" + mode_label)
+    if head == "pane:restore":
+        return (d, "pane mode=split")
     if head.starts_with("key:"):
         # "key:<agent_id> <pane_id> <key>"
         if words.len() < 3:
@@ -1806,6 +1934,32 @@ fn cs_apply_action_with_subscriptions(
         if not pane_send(target_sess, chat_pane, body):
             return (d, "pane backend refused the message for " + chat_id)
         return (d, "sent to " + chat_id + " (pane " + chat_pane + ")")
+    if head.starts_with("broadcast:"):
+        val b_body = action.substring(10, action.byte_len()).trim()
+        if b_body == "":
+            return (d, "empty broadcast not sent")
+        var delivered: [text] = []
+        var skipped: [text] = []
+        for idx in _roster_indices(d):
+            val ag = d.agents[idx]
+            if ag.pane_id == "":
+                skipped.push(ag.agent_id + "(no-pane)")
+            else:
+                val tsess = cs_agent_smux_session(d.session, ag.agent_id)
+                if pane_send(tsess, ag.pane_id, b_body):
+                    delivered.push(ag.agent_id)
+                else:
+                    skipped.push(ag.agent_id + "(send-failed)")
+        if delivered.len() == 0:
+            return (d, "no live agent panes received broadcast: " + skipped.join(", "))
+        val tail = if skipped.len() > 0: " (skipped: " + skipped.join(", ") + ")" else: ""
+        return (d, "broadcast sent to " + delivered.len().to_text() + "/" + d.agents.len().to_text() + " agents (" + delivered.join(", ") + ")" + tail)
+    if head.starts_with("monitor:"):
+        val mrest = action.substring(8, action.byte_len()).trim()
+        val msp = mrest.index_of(" ")
+        val fmt = if msp >= 0: mrest.substring(0, msp) else: (if mrest != "": mrest else: "human")
+        val tq = if msp >= 0: mrest.substring(msp + 1, mrest.byte_len()).trim() else: ""
+        return (d, cs_monitor_report_v1(d, tq, fmt, cs_agent_smux_session))
     (d, action)
 
 export CsAgent, CsDashboard
