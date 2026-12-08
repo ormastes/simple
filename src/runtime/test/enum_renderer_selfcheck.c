@@ -7,7 +7,7 @@
  *   clang $F -D_GNU_SOURCE -c src/runtime/test/enum_renderer_selfcheck.c -o $OUT/t.o
  *   clang -Wl,--gc-sections -Wl,--allow-multiple-definition $OUT/t.o $OUT/runtime.o \
  *     $OUT/runtime_native.o $OUT/runtime_memory.o $OUT/runtime_memtrack.o -lm -lpthread -ldl -o $OUT/selfcheck
- *   $OUT/selfcheck   # PASS enum_renderer_selfcheck checks=10
+ *   $OUT/selfcheck   # PASS enum_renderer_selfcheck checks=11
  */
 #include "runtime.h"
 #include <stdio.h>
@@ -65,6 +65,8 @@ int main(void) {
     CHECK("payload variant", text_is(rt_to_string(circle), "Shape::Circle(2)"));
     CHECK("unit variant", text_is(rt_to_string(dot), "Shape::Dot"));
     CHECK("renderer called", render_calls == 2);
+    /* The `any` sink (rt_value_to_string) reaches the same table. */
+    CHECK("any sink", text_is(rt_value_to_string(circle), "Shape::Circle(2)"));
 
     /* Write-once: a second registration for the same id never replaces it. */
     rt_enum_register_renderer(shape, render_other);

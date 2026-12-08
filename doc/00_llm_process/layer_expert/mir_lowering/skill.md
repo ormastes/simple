@@ -1874,7 +1874,8 @@ iteration cannot see a wrong free at list end; hold the alias in an outer
   `enum_render_function_v1` BEFORE `var b = self.builder` -- it swaps the builder while lowering
   the body; (3) never at `rt_enum_new` (FV2 contract). An array payload slot of a user enum is now
   self-describing (the render body registers its element enums first). Still open: `.to_text()` of
-  an aggregate and `rt_value_to_string` over `any`. C selfcheck:
+  an aggregate (lowering not located) and `rt_value_to_string` over `any` (reaches the table, but
+  nothing registers at an untyped site). C selfcheck:
   `src/runtime/test/enum_renderer_selfcheck.c`.
 
 ## 2026-12-07 — large integers in promoted roots are walked as pointers
