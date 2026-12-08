@@ -115,6 +115,8 @@ fn lambda_locals_with_scalar_bodies_stay_callable() {
         ("fn main() -> i64:\n    var t = 0\n    for i in [1, 2]:\n        val f = \\: i\n        t = t + f()\n    t\n", 3),
         // immediately invoked zero-param lambda
         ("fn main() -> i64:\n    (\\: 4)()\n", 4),
+        // lambda chosen by a match expression
+        ("fn main() -> i64:\n    val x = 2\n    val f = match x:\n        case 1: \\: 1\n        case _: \\: 5\n    f()\n", 5),
     ];
     let mut failures = Vec::new();
     for (src, want) in cases {
@@ -131,4 +133,20 @@ fn lambda_locals_with_scalar_bodies_stay_callable() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A local that holds a lambda on one path and a scalar on another is not
+/// callable; HIR types it with the lambda body's type, so `f = 5` passes HIR
+/// and only MIR lowering can still refuse the call at compile time (otherwise
+/// it becomes a runtime "value is not callable").
+#[test]
+fn locals_mixing_lambda_and_scalar_writes_stay_compile_errors() {
+    // var reassigned from a lambda to an int
+    assert_not_callable("fn main() -> i64:\n    var f = \\: 1\n    f = 5\n    f()\n");
+    // if expression with a lambda arm and an int arm
+    assert_not_callable("fn main() -> i64:\n    val c = true\n    val f = if c: \\: 1 else: 5\n    f()\n");
+    // alias of such a local
+    assert_not_callable("fn main() -> i64:\n    var f = \\: 1\n    f = 5\n    val g = f\n    g()\n");
+    // an inner int shadowing an outer lambda local
+    assert_not_callable("fn main() -> i64:\n    val f = \\: 1\n    if true:\n        val f = 3\n        return f()\n    0\n");
 }

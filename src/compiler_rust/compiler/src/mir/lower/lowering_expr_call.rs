@@ -151,22 +151,7 @@ impl<'a> MirLowerer<'a> {
             HirExprKind::Local(idx) if self.closure_holding_locals.contains(idx) => return None,
             _ => {}
         }
-        let registry = self.type_registry?;
-        match registry.get(callee.ty) {
-            Some(HirType::Tuple(_) | HirType::LabeledTuple(_)) => {
-                Some("the callee is a tuple/unit value, not a function")
-            }
-            Some(HirType::String) => Some("the callee has type text, not a function"),
-            Some(HirType::Bool) => Some("the callee has type bool, not a function"),
-            Some(HirType::Char) => Some("the callee has type char, not a function"),
-            Some(HirType::Float { .. }) => Some("the callee has a float type, not a function"),
-            Some(HirType::Int { .. }) => Some("the callee has an integer type, not a function"),
-            Some(HirType::Void | HirType::Nil) => Some("the callee has type nil/void, not a function"),
-            Some(HirType::Array { .. } | HirType::Dict { .. } | HirType::Simd { .. } | HirType::UnitType { .. }) => {
-                Some("the callee is not a function")
-            }
-            _ => None,
-        }
+        non_callable_type_reason(self.type_registry?, callee.ty)
     }
 
     /// `args` supplies the FALLBACK parameter types when the callee has no
@@ -1553,5 +1538,26 @@ impl<'a> MirLowerer<'a> {
             }
             Ok(dest)
         }
+    }
+}
+
+/// Why a value of type `ty` cannot be called, or `None` when it may be.
+/// Shared with `compute_closure_holding_locals`, which must judge "provably
+/// not a closure" with exactly this list.
+pub(super) fn non_callable_type_reason(registry: &crate::hir::TypeRegistry, ty: TypeId) -> Option<&'static str> {
+    match registry.get(ty) {
+        Some(HirType::Tuple(_) | HirType::LabeledTuple(_)) => {
+            Some("the callee is a tuple/unit value, not a function")
+        }
+        Some(HirType::String) => Some("the callee has type text, not a function"),
+        Some(HirType::Bool) => Some("the callee has type bool, not a function"),
+        Some(HirType::Char) => Some("the callee has type char, not a function"),
+        Some(HirType::Float { .. }) => Some("the callee has a float type, not a function"),
+        Some(HirType::Int { .. }) => Some("the callee has an integer type, not a function"),
+        Some(HirType::Void | HirType::Nil) => Some("the callee has type nil/void, not a function"),
+        Some(HirType::Array { .. } | HirType::Dict { .. } | HirType::Simd { .. } | HirType::UnitType { .. }) => {
+            Some("the callee is not a function")
+        }
+        _ => None,
     }
 }

@@ -3762,7 +3762,7 @@ impl<'a> MirLowerer<'a> {
         // recomputed (not accumulated) or one function's locals would be read
         // as another's.
         self.erased_local_class_types = compute_single_assignment_class_types(func, self.type_registry);
-        self.closure_holding_locals = compute_closure_holding_locals(func);
+        self.closure_holding_locals = compute_closure_holding_locals(func, self.type_registry);
         self.array_param_moves = super::returned_struct_free::array_literal_param_moves(func, &|i| {
             self.site_j_keeps_entry_copy(func, i)
         });
@@ -4098,24 +4098,21 @@ impl<'a> Default for MirLowerer<'a> {
     }
 }
 
-/// Collect every write to a local in `stmts`, as `(local_index, assigned type)`.
-///
-/// `HirStmt::Let` with an initializer and `HirStmt::Assign` to a bare
-/// `HirExprKind::Local` are the two write forms. Every nested block is walked,
-/// so a write inside a loop or branch still counts — that is what makes the
-/// caller's "exactly one write" test a sound single-assignment check rather
-/// than a peephole.
-///
-/// A `For` loop's `pattern_local` is recorded as a write with the ITERABLE's
-/// type, which is deliberately not the element type: it only has to be a write
-/// so the loop variable can never look single-assigned to a class.
 /// Locals that may hold a closure: written (`Let` / `Assign`) with a lambda,
-/// an `if` with a lambda branch, or another such local. Lambda bodies and
-/// block expressions are entered: their locals keep function-wide indices.
-/// Deliberately over-inclusive -- a missed local turns a valid call into a
-/// "value is not callable" compile error.
-fn compute_closure_holding_locals(func: &HirFunction) -> HashSet<usize> {
+/// an `if` / `match` / block yielding one, or another such local. Lambda
+/// bodies and block expressions are entered: their locals keep function-wide
+/// indices. A local that ALSO receives a provably non-callable value (a
+/// scalar/text/tuple-typed write that cannot be a closure, e.g. `f = 5`) is
+/// left out, so a call through it stays a compile error instead of a runtime
+/// "value is not callable" -- HIR types `f` with the lambda body's type, so it
+/// cannot reject that write itself. Opaque writes (calls, indexing, fields)
+/// never disqualify: their HIR type may be a lambda body's type too.
+fn compute_closure_holding_locals(
+    func: &HirFunction,
+    registry: Option<&crate::hir::TypeRegistry>,
+) -> HashSet<usize> {
     use super::array_move::{child_stmt_lists, expr_children, stmt_direct_exprs};
+    use super::lowering_expr_call::non_callable_type_reason;
 
     fn walk_stmts<'a>(stmts: &'a [HirStmt], writes: &mut Vec<(usize, &'a HirExpr)>) {
         for stmt in stmts {
@@ -4154,27 +4151,59 @@ fn compute_closure_holding_locals(func: &HirFunction) -> HashSet<usize> {
             }
         }
     }
-    fn may_hold_closure(e: &HirExpr, set: &HashSet<usize>) -> bool {
+    /// The value expressions `e` may yield: `if` arms, a block's tail, a
+    /// lowered `match` (`LetIn` around an `if` chain); otherwise `e` itself.
+    fn yielded<'a>(e: &'a HirExpr, out: &mut Vec<&'a HirExpr>) {
         match &e.kind {
-            HirExprKind::Lambda { .. } => true,
-            HirExprKind::Local(idx) => set.contains(idx),
             HirExprKind::If {
                 then_branch,
                 else_branch,
                 ..
-            } => may_hold_closure(then_branch, set) || else_branch.as_ref().is_some_and(|b| may_hold_closure(b, set)),
-            HirExprKind::Block(stmts) => match stmts.last() {
-                Some(HirStmt::Expr(tail)) => may_hold_closure(tail, set),
-                _ => false,
-            },
-            _ => false,
+            } => {
+                yielded(then_branch, out);
+                if let Some(b) = else_branch {
+                    yielded(b, out);
+                }
+            }
+            HirExprKind::Block(stmts) => {
+                if let Some(HirStmt::Expr(tail)) = stmts.last() {
+                    yielded(tail, out);
+                }
+            }
+            HirExprKind::LetIn { body, .. } => yielded(body, out),
+            _ => out.push(e),
         }
     }
+    let may_hold_closure = |e: &HirExpr, set: &HashSet<usize>| {
+        let mut ys = Vec::new();
+        yielded(e, &mut ys);
+        ys.iter().any(|y| match &y.kind {
+            HirExprKind::Lambda { .. } => true,
+            HirExprKind::Local(idx) => set.contains(idx),
+            _ => false,
+        })
+    };
+    let provably_non_callable = |e: &HirExpr, set: &HashSet<usize>| {
+        let Some(registry) = registry else { return false };
+        let mut ys = Vec::new();
+        yielded(e, &mut ys);
+        ys.iter().any(|y| match &y.kind {
+            HirExprKind::Lambda { .. } => false,
+            HirExprKind::Local(idx) if set.contains(idx) => false,
+            HirExprKind::Call { .. }
+            | HirExprKind::MethodCall { .. }
+            | HirExprKind::Index { .. }
+            | HirExprKind::FieldAccess { .. } => false,
+            _ => non_callable_type_reason(registry, y.ty).is_some(),
+        })
+    };
 
     let mut writes = Vec::new();
     walk_stmts(&func.body, &mut writes);
+    // Greatest fixpoint: start from every local with a closure-shaped write,
+    // then drop any local with a provably non-callable write (which can make
+    // an alias of it provably non-callable in the next round).
     let mut set = HashSet::new();
-    // Fixpoint over aliases (`val g = f`): each round adds at least one local.
     loop {
         let before = set.len();
         for (idx, value) in &writes {
@@ -4183,11 +4212,35 @@ fn compute_closure_holding_locals(func: &HirFunction) -> HashSet<usize> {
             }
         }
         if set.len() == before {
+            break;
+        }
+    }
+    loop {
+        let poisoned: Vec<usize> = writes
+            .iter()
+            .filter(|(idx, value)| set.contains(idx) && provably_non_callable(value, &set))
+            .map(|(idx, _)| *idx)
+            .collect();
+        if poisoned.is_empty() {
             return set;
+        }
+        for idx in poisoned {
+            set.remove(&idx);
         }
     }
 }
 
+/// Collect every write to a local in `stmts`, as `(local_index, assigned type)`.
+///
+/// `HirStmt::Let` with an initializer and `HirStmt::Assign` to a bare
+/// `HirExprKind::Local` are the two write forms. Every nested block is walked,
+/// so a write inside a loop or branch still counts — that is what makes the
+/// caller's "exactly one write" test a sound single-assignment check rather
+/// than a peephole.
+///
+/// A `For` loop's `pattern_local` is recorded as a write with the ITERABLE's
+/// type, which is deliberately not the element type: it only has to be a write
+/// so the loop variable can never look single-assigned to a class.
 fn collect_local_writes(stmts: &[HirStmt], out: &mut Vec<(usize, TypeId)>) {
     for stmt in stmts {
         match stmt {
