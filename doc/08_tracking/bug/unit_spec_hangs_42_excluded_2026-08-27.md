@@ -396,3 +396,27 @@ failures with named causes.
 
 - Released stale `fixing` claim (`session=sonnet-js-slot-async`, `2026-11-03T14:10:31Z`) back to `open`.
 - Checked `completed_animation_handle_capacity_spec.spl` on ARM64 Linux (`bin/local/simple --mode=interpreter`): still exceeds 50s timeout (`rc=124`). Remaining root causes C/D/E, OS `rt_dma_alloc` externs, and browser timeouts keep this tracker `open`.
+
+## 2026-12-08 — FIX-P3-SPEC-CORPUS: full 42-entry ARM64 Linux `--mode=interpreter` (`<50s`) reconciliation + `e274cd33719` merge-clobber fixes
+
+Re-measured all 40 real specs (plus 2 transient `.spipe_*` entries) using `SIMPLE_LIB=src SIMPLE_BIN=/home/yoon/dev/simple/bin/local/simple timeout 50 /home/yoon/dev/simple/bin/local/simple test <spec> --mode=interpreter`:
+
+**Fixes applied in this lane:**
+1. `test/01_unit/os/drivers/audio/hda_controller_spec.spl` (`§2c`): **0/8 -> 8/8 PASS (0.8s)**.
+   Root cause: commit `e274cd33719` (`-X theirs` merge) overwrote `src/os/drivers/audio/hda_controller.spl` back to a 2-arg `create(bar0, irq)` stub, breaking `hda_controller_spec.spl` and `src/os/services/audio/audio_service.spl`. Restored `e274cd33719^:src/os/drivers/audio/hda_controller.spl` (4-arg `HdaController.create(bar0, irq, corb_dma, rirb_dma)`, `hda_output_stream_id_at`, MMIO bring-up, and `cpu_accel`).
+2. `test/01_unit/os/arm64_desktop_arch_facade_spec.spl` (`§2c`): **1/3 -> 2/3 PASS (7s)**.
+   Restored `PL011_FR_RXFE` and `pl011_data_ready` in `src/os/kernel/arch/arm/pl011_common.spl` (deleted by `e274cd33719`), and restored `input`/`input_backend`/`simd_receipt`/`runtime` + escaped `{{uart_char_to_action}}` in the spec (`reads PL011 input through the shared MMIO owner` now PASSES; 1 remaining failure is genuine source drift in `gui_entry_desktop.spl`/`console.spl`/`virtio_input.spl`).
+3. `src/os/apps/sshd/ssh_kex.spl` (`test/01_unit/os/apps/sshd/ssh_kex_rsa_contract_spec.spl`, `§2b`):
+   Restored `use os.apps.sshd.ssh_kex_crypto.{ssh_sign_exchange_hash}` + `export ssh_sign_exchange_hash` (deleted by `e274cd33719`), unblocking compile error into RSA-2048 signing (`>50s` in interpreter).
+
+**Exact 42-entry accounting (`<50s` ARM64 Linux `--mode=interpreter`):**
+- **2** transient `.spipe_*` artifacts (deleted/absent on disk).
+- **12** of the 40 real specs now **100% PASS `<50s`**:
+  - From `§2b` (7): `parser_comparison_chain_not_generic_args_spec` (8s, `6/6`), `pbkdf2_native_perf_spec` (19s, `9/9`), `fat32_format_spec` (47s, `5/5`), `bip39_kat_spec` (8s, `27/27`), `scram_sha256_rfc5802_spec` (33s, `17/17`), `scram_sha512_spec` (10s, `15/15`), `qemu_systest_contract_spec` (14s, `25/25`).
+  - From `§2c` (5): `hda_controller_spec` (0.8s, `8/8` — fixed), `virtio_input_mmio_contract_spec` (7s, `8/8`), `mmio_test_backend_spec` (5s, `1/1`), `timer_test` (9s, `9/9`), `with_lock_guard_spec` (10s, `19/19`).
+  - Plus the 2 Update-§9 budget specs `test/01_unit/lib/{gc,nogc}_async_mut/js/engine/object_property_write_budget_spec.spl` (18s/19s, `1/1` each).
+- **6** of the 40 real specs **fast-fail `<15s`** (not hangs):
+  - `§2b` (3): `doc_integration_spec` (`1/13`, hardcoded `bin/simple`), `text_tool_artifact_contract_spec` (`7/8`, `unknown extern function: rt_stdout_write`), `spirv_khronos_validation_spec` (`1/11`, `spirv-val`/`spirv-as` absent).
+  - `§2c` (3): `arm64_desktop_arch_facade_spec` (7s, `2/3`), `fb_driver_spec` (`33/36`, `rt_gui_fill4` + `@tag:in-development`), `virtio_snd_service_contract_spec` (9s, `0/5`, `rt_dma_alloc`).
+- **22** of the 40 real specs still **exceed `50s` timeout** (`rc=124`) in `--mode=interpreter`: all 8 `§2a` specs + 14 `§2b` specs (`access_controller_spec`, `hwir_zca_target_trap_exhaustive_oracle_spec`, `driver_provider_v1_spec`, `completed_animation_handle_capacity_spec`, `js_timer_drain_limit_spec`, `unicode_17_0_0_spec`, `font_renderer_spec`, `browser_session_security_boundary_spec`, `browser_session_storage_spec`, `ecc_p384_p521_kat_spec`, `ed448_rfc8032_kat_spec`, `rsa_pss_sha256_roundtrip_slow_spec`, `slh_dsa_192s_256s_spec`, `ssh_kex_rsa_contract_spec`).
+- **Remaining non-passing count:** `28` of `40` real specs (`6` fast-fail + `22` `>50s`). Status remains `open`.
