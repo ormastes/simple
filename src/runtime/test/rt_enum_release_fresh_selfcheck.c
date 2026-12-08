@@ -78,6 +78,56 @@ int main(void) {
     check(rt_enum_release_fresh(rt_core_nil()) == 0, "nil is refused");
     check(rt_enum_release_fresh((int64_t)0x1001) == 0, "unregistered heap-tagged word is refused");
 
+    /* 6. rt_enum_box_free: the caller-owned twin. It frees a box a session
+     *    owns (the module-surface promote carriers built while the registry
+     *    freeze scope is paused, parse_phase_rss_growth_2026-12-07.md), never
+     *    the payload, and still refuses every shared shape above. */
+    check(rt_enum_box_free(err9) == 0, "box free: interned box is refused");
+    check(rt_enum_payload(err9) == tagged_int(-9), "box free: interned box still reads back");
+    check(rt_enum_box_free(none) == 0 && rt_enum_box_free(ok_true) == 0 && rt_enum_box_free(err_zero) == 0,
+        "box free: unit singletons are refused");
+    check(rt_enum_box_free(tagged_int(42)) == 0 && rt_enum_box_free(rt_core_nil()) == 0 &&
+        rt_enum_box_free((int64_t)0x1001) == 0, "box free: non-enum values are refused");
+    uint32_t session = rt_session_heap_begin();
+    check(session != 0, "box free: session begins");
+    check(rt_transient_array_scope_begin() == 1, "box free: scope begins");
+    SplArray* first = rt_array_new(2);
+    rt_array_push(first, tagged_int(1));
+    rt_array_push(first, tagged_int(2));
+    SplArray* second = rt_array_new(1);
+    rt_array_push(second, tagged_int(3));
+    check(rt_transient_array_scope_pause() == 1, "box free: scope pauses");
+    check(rt_transient_heap_promote_share_begin() == 1, "box free: share window opens");
+    int64_t shell = rt_enum_new(0, 0, (int64_t)(uintptr_t)first);
+    check(rt_enum_new(0, 0, (int64_t)(uintptr_t)first) != shell, "box free: paused-born shell is not interned");
+    SplArray* carrier = rt_array_new(1);
+    rt_array_push(carrier, shell);
+    check(rt_transient_heap_promote((int64_t)(uintptr_t)carrier) == 1, "box free: carrier promotes");
+    check(rt_enum_box_free(shell) == 1, "box free: session-owned shell is freed after the promote");
+    check(rt_enum_box_free(shell) == 0, "box free: double free is refused");
+    check(rt_core_as_enum(shell) == NULL, "box free: freed shell is no longer a registered enum");
+    rt_array_free(carrier);
+    /* Same share window: the next shell may reuse the freed address and must
+     * be walked, not skipped as already committed. */
+    int64_t shell2 = rt_enum_new(0, 0, (int64_t)(uintptr_t)second);
+    SplArray* carrier2 = rt_array_new(1);
+    rt_array_push(carrier2, shell2);
+    check(rt_transient_heap_promote((int64_t)(uintptr_t)carrier2) == 1, "box free: second carrier promotes");
+    check(rt_enum_box_free(shell2) == 1, "box free: second shell is freed");
+    rt_array_free(carrier2);
+    /* The mechanism being fixed: a shell nobody frees is session-owned and
+     * outlives the scope, holding its page until the session ends. */
+    int64_t kept = rt_enum_new(0, 0, (int64_t)(uintptr_t)second);
+    check(rt_transient_heap_promote_share_end() == 1, "box free: share window closes");
+    check(rt_transient_array_scope_end() == 1, "box free: scope ends");
+    check(rt_core_as_registered_array((int64_t)(uintptr_t)first) != NULL && rt_array_len(first) == 2,
+        "box free: first payload survives the scope");
+    check(rt_core_as_registered_array((int64_t)(uintptr_t)second) != NULL && rt_array_len(second) == 1,
+        "box free: reused-address payload was walked and survives");
+    check(rt_core_as_enum(kept) != NULL, "box free: an unfreed paused-born shell outlives the scope");
+    check(rt_session_heap_end(session) == 1, "box free: session ends");
+    check(rt_core_as_enum(kept) == NULL, "box free: session end frees the unfreed shell");
+
     if (failures) {
         printf("rt_enum_release_fresh_selfcheck: %d failure(s)\n", failures);
         return 1;

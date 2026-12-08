@@ -488,6 +488,25 @@ pub fn rt_transient_heap_promote(args: &[Value]) -> Result<Value, CompileError> 
     Ok(Value::Bool(promoted))
 }
 
+/// `rt_enum_box_free(value) -> i64`: free a caller-owned enum box, never its
+/// payload. A raw runtime handle (integer carrier) goes to the runtime; an
+/// interpreter enum value is owned by the interpreter, so nothing is freed (0).
+pub fn rt_enum_box_free(args: &[Value]) -> Result<Value, CompileError> {
+    if args.len() != 1 {
+        return Err(CompileError::runtime("rt_enum_box_free requires 1 argument (value)"));
+    }
+    let freed = match &args[0] {
+        Value::Int(raw) => {
+            simple_runtime::value::rt_enum_box_free(simple_runtime::value::RuntimeValue::from_raw(*raw as u64))
+        }
+        Value::UInt { value, .. } => {
+            simple_runtime::value::rt_enum_box_free(simple_runtime::value::RuntimeValue::from_raw(*value))
+        }
+        _ => 0,
+    };
+    Ok(Value::Int(freed))
+}
+
 pub fn rt_transient_heap_promote_share_begin(args: &[Value]) -> Result<Value, CompileError> {
     if !args.is_empty() {
         return Err(CompileError::runtime(

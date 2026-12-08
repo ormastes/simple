@@ -17,6 +17,9 @@ use std.io_runtime.{hash_text}
 extern fn rt_hash_text(content: text) -> i64
 extern fn rt_transient_heap_promote<T>(value: T) -> bool
 extern fn rt_array_free<T>(array: [T])
+extern fn rt_enum_box_free<T>(value: T) -> i64
+extern fn rt_is_interpreter_runtime() -> bool
+extern fn rt_is_jit_runtime() -> bool
 
 @unsafe(reason: "open promotion share window over paused registry retention scope; contract: false means the operation failed or the handle is invalid", capabilities: [ffi])
 extern fn rt_transient_heap_promote_share_begin() -> bool
@@ -61,32 +64,81 @@ enum ModuleSurfaceRoot:
     ManifestReads([VisibilityManifestReadV1])
     ManifestPolicies([VisibilityManifestPolicyV1])
     ManifestPolicy(VisibilityManifestPolicyV1)
+    # A list the carrier builder itself allocated (a literal `[a, b, ...]` of
+    # retained texts). The carrier owns it; every other payload is retained.
+    FreshTexts([text])
+
+# Carrier ownership (parse_phase_rss_growth_2026-12-07.md, "Registry freeze:
+# what pins the freed memory"). Every `[ModuleSurfaceRoot]` built in this file
+# is promote-only scaffolding: its enum shells, its FreshTexts lists and the
+# outer array are allocated after the registry freeze scope is paused, so a
+# live build session adopts them and they used to live until session end,
+# one pinning each page the freeze scope had otherwise freed (about 390 K
+# objects, upper bound ~420 MiB of resident main heap on the full CLI).
+# `module_surface_root_carrier_free_boxes` releases the shells and FreshTexts
+# lists, never a retained payload, right after the single batched promote; the
+# caller then frees the outer array (`rt_array_free`, shallow).
+
+fn module_surface_root_carrier_free_supported() -> bool:
+    """Native runtimes only. The interpreter owns its own values, and a JIT
+    host's runtime may predate `rt_enum_box_free`."""
+    not rt_is_interpreter_runtime() and not rt_is_jit_runtime()
+
+fn module_surface_root_carrier_free_boxes(roots: [ModuleSurfaceRoot]) -> i64:
+    """Free what a promote carrier holds that the carrier itself allocated:
+    each FreshTexts list (shallow) and each enum shell (box only, never its
+    payload). Leaves the outer array to the caller. Returns the number of
+    shells freed, or -1 where the runtime does not free.
+
+    An index loop, not `for`: the walk must allocate nothing. A shell the
+    runtime refuses (a C-runtime interned box) is left as it was before."""
+    if not module_surface_root_carrier_free_supported():
+        return -1
+    var freed = 0
+    var index = 0
+    while index < roots.len():
+        val root = roots[index]
+        match root:
+            case ModuleSurfaceRoot.FreshTexts(values): rt_array_free(values)
+            case _: ()
+        freed = freed + rt_enum_box_free(root)
+        index = index + 1
+    freed
 
 fn module_surface_manifest_roots_v1(evidence: VisibilityManifestEvidenceV1) -> [ModuleSurfaceRoot]:
+    """Manifest roots, in carrier order. Each literal list is FreshTexts
+    (carrier-owned); the policy value lists are pushed one by one so no
+    temporary `[[text]]` is built per policy."""
     var roots = [ModuleSurfaceRoot.ManifestEvidence(evidence),
         ModuleSurfaceRoot.ManifestReads(evidence.reads),
         ModuleSurfaceRoot.ManifestPolicies(evidence.policies),
-        ModuleSurfaceRoot.Texts([evidence.root, evidence.snapshot_id, evidence.reason])]
+        ModuleSurfaceRoot.FreshTexts([evidence.root, evidence.snapshot_id, evidence.reason])]
     for read in evidence.reads:
-        roots.push(ModuleSurfaceRoot.Texts([read.source_path, read.directory_path,
+        roots.push(ModuleSurfaceRoot.FreshTexts([read.source_path, read.directory_path,
             read.manifest_path, read.content_sha256, read.snapshot_id]))
     for policy in evidence.policies:
         roots.push(ModuleSurfaceRoot.ManifestPolicy(policy))
-        roots.push(ModuleSurfaceRoot.Texts([policy.source_path, policy.directory_path,
+        roots.push(ModuleSurfaceRoot.FreshTexts([policy.source_path, policy.directory_path,
             policy.coverage_root, policy.content_sha256, policy.snapshot_id,
             policy.dimension, policy.layer, policy.frontend_identity, policy.parser_provider_id,
             policy.frontend_route, policy.advisory_policy, policy.advisory_identity,
             policy.target_triple, policy.preprocessed_source_sha256, policy.cfg_source_identity,
             policy.cfg_preprocessed_sha256, policy.cfg_decision_digest]))
-        for values in [policy.expose_paths, policy.child_names, policy.child_visibilities,
-                policy.child_modifiers, policy.friend_modules, policy.internal_exports,
-                policy.child_target_paths, policy.child_target_sha256, policy.child_target_kinds,
-                policy.child_resolution_outcomes]:
-            roots.push(ModuleSurfaceRoot.Texts(values))
+        roots.push(ModuleSurfaceRoot.Texts(policy.expose_paths))
+        roots.push(ModuleSurfaceRoot.Texts(policy.child_names))
+        roots.push(ModuleSurfaceRoot.Texts(policy.child_visibilities))
+        roots.push(ModuleSurfaceRoot.Texts(policy.child_modifiers))
+        roots.push(ModuleSurfaceRoot.Texts(policy.friend_modules))
+        roots.push(ModuleSurfaceRoot.Texts(policy.internal_exports))
+        roots.push(ModuleSurfaceRoot.Texts(policy.child_target_paths))
+        roots.push(ModuleSurfaceRoot.Texts(policy.child_target_sha256))
+        roots.push(ModuleSurfaceRoot.Texts(policy.child_target_kinds))
+        roots.push(ModuleSurfaceRoot.Texts(policy.child_resolution_outcomes))
     roots
 
 fn module_surface_promote_roots(roots: [ModuleSurfaceRoot]) -> bool:
     val promoted = rt_transient_heap_promote(roots)
+    val _freed = module_surface_root_carrier_free_boxes(roots)
     rt_array_free(roots)
     promoted
 
@@ -300,7 +352,7 @@ impl ModuleSurfaceBuilder:
             if admit_derived.starts_with("compositions."):
                 val after_comp = admit_derived.substring(13)
                 val dot_idx = after_comp.index_of(".")
-                if dot_idx > 0 and dot_idx + 1 < after_comp.len():
+                if dot_idx > 0 and dot_idx + 1 < after_comp.byte_len():
                     val overlay_rest = after_comp.substring(dot_idx + 1)
                     if overlay_rest != "__init__" and admit_folded_name == overlay_rest:
                         admit_overlay_match = true
@@ -535,7 +587,14 @@ pub fn module_surface_promote(surface: ModuleSurface) -> bool:
     roots.push(ModuleSurfaceRoot.Texts(origin_index.source_names))
     roots.push(ModuleSurfaceRoot.Texts(origin_index.resolution_kinds))
     roots.push(ModuleSurfaceRoot.Surface(surface))
-    for root in module_surface_manifest_roots_v1(surface.visibility_manifest_evidence_v1): roots.push(root)
+    # The manifest shells move into `roots` (freed with it); their own outer
+    # array is freed here.
+    val manifest = module_surface_manifest_roots_v1(surface.visibility_manifest_evidence_v1)
+    var manifest_index = 0
+    while manifest_index < manifest.len():
+        roots.push(manifest[manifest_index])
+        manifest_index = manifest_index + 1
+    rt_array_free(manifest)
     module_surface_promote_roots(roots)
 
 fn module_surface_promote_fields(surface: ModuleSurface) -> bool:
@@ -599,9 +658,17 @@ fn module_surface_promote_fields(surface: ModuleSurface) -> bool:
     from 24 to 1 (23,296 -> 832 across the real closure, once
     `module_surface_promote_freeze_names` below does the same). Pinned by
     `test/01_unit/compiler/hir/module_surface_promote_field_batching_spec.spl`.
+
+    2026-12-08 (fix A, parse_phase_rss_growth_2026-12-07.md): the carrier is
+    promote-only scaffolding built while the registry freeze scope is paused,
+    so a live build session adopted every shell, literal list and outer array
+    and kept them past the freeze, pinning the pages the scope freed. They are
+    freed right after the one batched promote
+    (`module_surface_root_carrier_free_boxes`, then the outer array); the
+    promote call and its verdict are unchanged.
     """
-    var fields: [ModuleSurfaceRoot] = []
-    for root in module_surface_manifest_roots_v1(surface.visibility_manifest_evidence_v1): fields.push(root)
+    # Manifest roots first (carrier order unchanged), then every field.
+    var fields = module_surface_manifest_roots_v1(surface.visibility_manifest_evidence_v1)
     fields.push(ModuleSurfaceRoot.Texts(surface.composite_names))
     fields.push(ModuleSurfaceRoot.Texts(surface.enum_names))
     fields.push(ModuleSurfaceRoot.Texts(surface.trait_names))
@@ -650,7 +717,10 @@ fn module_surface_promote_fields(surface: ModuleSurface) -> bool:
     fields.push(ModuleSurfaceRoot.Texts(authority.source_modifiers))
     fields.push(ModuleSurfaceRoot.Texts(authority.source_paths))
     fields.push(ModuleSurfaceRoot.Texts(authority.projection_keys))
-    rt_transient_heap_promote(fields)
+    val promoted = rt_transient_heap_promote(fields)
+    val _freed = module_surface_root_carrier_free_boxes(fields)
+    rt_array_free(fields)
+    promoted
 
 fn module_surface_promote_scope_sentinel() -> bool:
     """Promote a freshly built carrier to tell a scope/linkage fault from a field fault.
@@ -700,7 +770,7 @@ pub fn module_surfaces_promote_reason(registry: ModuleSurfacesByName) -> text:
             return "surface field root carrier failed: index={surface_index}"
         module_surface_promote_freeze_names(surface)
         surface_index = surface_index + 1
-    if registry.library_mode != "": roots.push(ModuleSurfaceRoot.Texts([registry.library_mode]))
+    if registry.library_mode != "": roots.push(ModuleSurfaceRoot.FreshTexts([registry.library_mode]))
     val selected = registry.selected_exports_v1
     roots.push(ModuleSurfaceRoot.SelectedExports(selected))
     roots.push(ModuleSurfaceRoot.Ints(selected.source_surfaces))
@@ -725,7 +795,7 @@ pub fn module_surfaces_promote_reason(registry: ModuleSurfacesByName) -> text:
     roots.push(ModuleSurfaceRoot.Texts(selected.lookup_keys))
     roots.push(ModuleSurfaceRoot.Ints(selected.lookup_rows))
     roots.push(ModuleSurfaceRoot.Texts(selected.surface_digests))
-    roots.push(ModuleSurfaceRoot.Texts([selected.route_generation, selected.snapshot_digest, registry.configured_route_generation_v1]))
+    roots.push(ModuleSurfaceRoot.FreshTexts([selected.route_generation, selected.snapshot_digest, registry.configured_route_generation_v1]))
     roots.push(ModuleSurfaceRoot.Registry(registry))
     val roots_ok = module_surface_promote_roots(roots)
     val _share_closed = module_surface_promote_share_end()

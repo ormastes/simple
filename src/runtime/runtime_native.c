@@ -14926,6 +14926,26 @@ int64_t rt_enum_release_fresh(int64_t value) {
     return 1;
 }
 
+/* Free the box of an enum value the CALLER allocated and owns exclusively,
+ * never its payload. Unlike rt_enum_release_fresh this is allowed for a box a
+ * transient scope or session owns: the caller states ownership, scope and
+ * session end skip an unregistered entry, and the unregister forgets the
+ * address in an open promote-share window. Returns 1 when freed, 0 (nothing
+ * freed) for a non-enum or unregistered value (also a double free), a unit
+ * payload (a shared per-variant singleton) or an interned box (shared by
+ * every holder of the same payload). Twin of rt_enum_box_free in
+ * src/compiler_rust/runtime/src/value/objects.rs; first user: the
+ * module-surface promote carriers (parse_phase_rss_growth_2026-12-07.md). */
+int64_t rt_enum_box_free(int64_t value) {
+    RtCoreEnum* e = rt_core_as_enum(value);
+    if (!e) return 0;
+    if (enum_payload_is_unit(e->payload)) return 0;
+    if (enum_intern_find((int32_t)e->enum_id, (int32_t)e->discriminant, e->payload) == value) return 0;
+    if (!rt_core_unregister_immortal_ptr(e)) return 0;
+    free(e);
+    return 1;
+}
+
 int64_t rt_enum_discriminant(int64_t value) {
     RtCoreEnum* e = rt_core_as_enum(value);
     return e ? (int64_t)e->discriminant : -1;
