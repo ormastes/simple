@@ -1,0 +1,73 @@
+# @tag:compiler
+# @tag:interpreter
+"""
+# The pure-Simple interpreter constructs a generic enum
+
+Given `enum Hold<T>: Full(T) / Empty`, the pure-Simple HIR interpreter
+(`InterpreterBackendImpl.interpret_hir_module`) must build, match and
+interpolate a `Hold` value exactly like a non-generic enum. Owner rule
+2026-12-07: `{c}` prints the variant, `Hold::Full(3)`.
+
+## The defect this pins (TODO 1007)
+
+HIR lowers `E.V(args)` into an `EnumLit` only for a NON-generic enum
+(`declared_enum_constructor_owner` refuses a generic owner, which must not be
+instantiated without its type arguments), so `Hold.Full(3)` stays an
+unresolved method call over the enum's name. The interpreter evaluated that
+name to a function value and failed with `unresolved method call: Full
+(receiver kind function)`, and `Hold.Empty` with `field access on
+non-struct value`.
+
+A bare `Full(3)` is NOT covered: an unqualified variant is not a constructor
+for ANY enum today (`Circle(2)` over a non-generic `Shape` fails the same way,
+HIR `unresolved name`), see `syntax_quick_reference.md` "Enum Construction &
+Inference" (bare enum literals are a pending RFC).
+"""
+use std.spec
+use compiler.common.config.Logger
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.{Value, BackendResult, BackendError}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+val HOLD = "enum Hold<T>:\n    Full(T)\n    Empty\n"
+val PAIR = "enum Pair<A, B>:\n    Both(a: A, b: B)\n    Nothing\n"
+
+fn interp_run_src(src: text) -> text:
+    """Run `fn main() -> text` on the pure-Simple HIR interpreter."""
+    val file = "testdata/generic_enum_construct_spec.spl"
+    val parsed = parse_full_frontend(src, file, "generic_enum_construct_spec", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(file)
+    val hir = hir_lowering.lower_module(parsed)
+    var backend = InterpreterBackendImpl.new()
+    val result: Result<BackendResult, BackendError> = backend.interpret_hir_module(hir)
+    match result:
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "error:" + e.message
+
+describe "interpreter generic enum construction (TODO 1007)":
+    it "constructs Hold.Full(3) and interpolates it as its variant":
+        expect(interp_run_src(HOLD + "fn main() -> text:\n    val h = Hold.Full(3)\n    \"{{h}}\"\n")).to_equal("Hold::Full(3)")
+
+    it "constructs Hold::Full with a text payload":
+        expect(interp_run_src(HOLD + "fn main() -> text:\n    val h = Hold::Full(\"ab\")\n    \"{{h}}\"\n")).to_equal("Hold::Full(ab)")
+
+    it "constructs the payloadless variant Hold.Empty":
+        expect(interp_run_src(HOLD + "fn main() -> text:\n    val e = Hold.Empty\n    \"{{e}}\"\n")).to_equal("Hold::Empty")
+
+    it "matches a generic enum value and binds its payload":
+        expect(interp_run_src(HOLD + "fn pick(h: Hold<i64>) -> i64:\n    match h:\n        case Hold.Full(v): v + 1\n        case Hold.Empty: 0\nfn main() -> text:\n    \"{{pick(Hold.Full(41))}} {{pick(Hold.Empty)}}\"\n")).to_equal("42 0")
+
+    it "constructs a two-parameter generic enum with named payload slots":
+        expect(interp_run_src(PAIR + "fn main() -> text:\n    val p = Pair.Both(a: 1, b: \"x\")\n    \"{{p}} {{p.to_text()}}\"\n")).to_equal("Pair::Both(1, x) Pair::Both(1, x)")
+
+    it "keeps a non-generic enum constructor unchanged":
+        expect(interp_run_src("enum Color:\n    Red\n    Green\nenum Shape:\n    Circle(r: i64)\nfn main() -> text:\n    \"{{Color.Red}} {{Shape.Circle(r: 2)}}\"\n")).to_equal("Color::Red Shape::Circle(2)")
+
+    it "still rejects an unknown variant of a generic enum":
+        expect(interp_run_src(HOLD + "fn main() -> text:\n    val h = Hold.Nope(1)\n    \"{{h}}\"\n")).to_start_with("error:unresolved method call: Nope")
+
+    it "still rejects a generic variant called with the wrong arity":
+        expect(interp_run_src(HOLD + "fn main() -> text:\n    val h = Hold.Full(1, 2)\n    \"{{h}}\"\n")).to_start_with("error:unresolved method call: Full")
