@@ -126,7 +126,18 @@ identity. Terminals `PASS CACHE_STORED`, `.hirkey` sidecars identical, no
 
 ### test_runner_new
 
-(pending)
+Fresh cache scope per run, fix first (`TF`, 19:12) then base (`TB`, 21:11),
+both exit 0, both `[hir-cache] stores=263` from one completed pool worker.
+
+- objects: 276 vs 276, identical as content-hash multisets;
+- SMF parts: 263 vs 263, identical;
+- HIR cache entries: 263 vs 263, same names (keys), identical after removing
+  the three producer-identity lines;
+- output directory: `app` and `lib/*` identical; `app.aspk.lib.sdn`
+  identical after replacing the run directory;
+- capsule receipts: 233 vs 233 with the same module, object size and object
+  digest; the rest of each receipt carries the run's cache scope and paths;
+- no `.hirstage` left in either ledger.
 
 ## Not done
 
