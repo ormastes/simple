@@ -76,9 +76,11 @@ use app.scv.gateway_github_publish_v2.{
     ScvGatewayGithubPublishPolicyV2,
     ScvGatewayGithubPublishRequestV2,
     scv_gateway_github_publish_prepare_v2, scv_gateway_github_publish_reconcile_v2,
-    scv_gateway_github_publish_candidate_for_outbox_v2
+    scv_gateway_github_publish_candidate_for_outbox_v2, scv_gateway_github_publish_restore_outbox_request_v2
 }
 use app.scv.gateway_publish_queue_store_v1.*
+use app.scv.gateway_publish_queue_worker_v1.*
+use app.scv.gateway_github_topic_v1.{ScvGatewayGithubTopicPortV1, ScvGithubTopicRefObservationV1}
 use app.scv.db.local_store.{db_store_read, db_store_commit_strict}
 use app.scv.gateway_config_v1.{ScvGatewayConfigV1}
 use app.scv.gateway_publish_service_v2.{
@@ -535,6 +537,64 @@ describe "SCV GitHub gateway publication preparation v2":
         val (_stdout, _stderr, ref_code) = process_run_bounded("git",
             ["-C", fixture.remote, "show-ref", "--verify", "--quiet", old_job.topic_ref], 30000, 65536)
         expect(ref_code).to_equal(1)
+        _gh_pub_cleanup_v2(fixture)
+
+    it "reconstructs an admitted request and reconciles an expired worker after local ref write":
+        step("Prepare and durably lease a request in a disposable local Git authority")
+        val fixture = _gh_pub_with_outbox_v2(_gh_pub_fixture_v2(), "queue-recovery-1")
+        val (rc, raw_res, _seen) = _gh_pub_run_worker_v2(fixture, "repo-42", "prepare", 1, "")
+        expect(rc).to_equal(0)
+        val digest = _gh_pub_parse_kv_v2(raw_res)["sha"] ?? ""
+        var policy = fixture.policy
+        policy.allow_topic_publish = true
+        val restored = scv_gateway_github_publish_restore_outbox_request_v2(policy, fixture.scope,
+            fixture.request.request_id, digest).unwrap()
+        expect(restored.candidate_commit_bytes).to_equal(fixture.request.candidate_commit_bytes)
+        expect(restored.expected_base_head).to_equal(fixture.base_head)
+        expect(restored.files[0].content).to_equal(fixture.request.files[0].content)
+        expect(scv_gateway_github_publish_restore_outbox_request_v2(policy, fixture.scope,
+            "wrong-request", digest).is_err()).to_equal(true)
+        val initial = scv_gateway_queue_store_open_v1(fixture.source).unwrap()
+        val admitted = scv_gateway_queue_store_enqueue_v1(policy, fixture.scope, fixture.request,
+            digest, initial.head, 1).unwrap()
+        val first = scv_gateway_queue_store_claim_v1(fixture.source, admitted.head, 1, 5, "worker-before", 1).unwrap()
+        val job = first.job.unwrap()
+        step("Simulate interruption after the existing guarded writer created the local ref")
+        _gh_pub_publish_topic_ref_v2(fixture, job.topic_ref)
+        # The first worker intentionally never commits its queue result.
+        val restarted = scv_gateway_queue_store_open_v1(fixture.source).unwrap()
+        val create_log = fixture.root + "/unexpected-create.log"
+        val port = ScvGatewayGithubTopicPortV1(
+            read_candidate: \read_policy, read_request: Err("reconciliation must not fetch a candidate"),
+            read_ref: \read_policy, selector, blocked:
+                if blocked(): return Err("lease not current")
+                val (out, _err, code) = process_run_bounded("git",
+                    ["--no-replace-objects", "-C", fixture.remote, "rev-parse", "--verify", selector], 30000, 65536)
+                if code != 0: return Err("local observation unavailable")
+                Ok(ScvGithubTopicRefObservationV1(repository_id: read_policy.allowlist[0].repository_id,
+                    github_repository_id: read_policy.allowlist[0].github_repository_id,
+                    selector: selector, exists: true, oid: out.trim())),
+            create_ref: \candidate, selector, blocked:
+                val _ = file_write(create_log, "unexpected mutation")
+                Err("reconciliation must not create refs"))
+        val binding = ScvGatewayQueueWorkerBindingV1(policy: policy, scope: fixture.scope)
+        step("Recover by exact readback, without invoking the create port")
+        val recovered = scv_gateway_queue_worker_tick_v1(fixture.source, restarted.head,
+            "worker-after", 5, 1, 2, \repository_id, principal_id:
+                if repository_id != fixture.scope.repository_id or principal_id != fixture.scope.principal_id:
+                    return Err("grant mismatch")
+                Ok(binding),
+            \: 6, \: false, port).unwrap()
+        expect(recovered.state).to_equal("published")
+        expect(recovered.job_key).to_equal(job.key)
+        expect(file_exists(create_log)).to_equal(false)
+        val final = scv_gateway_queue_store_open_v1(fixture.source).unwrap()
+        expect(final.queue.jobs[0].attempts).to_equal(2)
+        expect(final.queue.jobs[0].observed_oid).to_equal(fixture.request.candidate_oid)
+        val observation_digest = final.queue.jobs[0].observation_digest
+        val observation = scv_draft_blob_get_v1(fixture.store_root, fixture.scope, observation_digest).unwrap()
+        expect(sha256_u8_hex(observation)).to_equal(observation_digest)
+        expect(final.queue.jobs[0].state).to_equal("published")
         _gh_pub_cleanup_v2(fixture)
 
     it "requires authenticated write scope before candidate reads or durable lookup":

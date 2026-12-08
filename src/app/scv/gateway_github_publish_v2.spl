@@ -16,6 +16,9 @@ use app.scv.gateway_github_v1.{ScvGithubRepositoryV1, ScvGithubReadPolicyV1,
     scv_gateway_github_policy_validate_v1}
 use std.common.sdn.value.{SdnValue}
 use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
+use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
+use std.scv.scv_config_fields_v1.{scv_config_dict_v1, scv_config_text_v1}
 use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
 use std.common.crypto.sha1.{sha1_u8_hex}
 use std.common.text_bytes.{text_to_utf8_bytes}
@@ -311,6 +314,66 @@ fn _scv_gh_publish_outbox_identity_v2(policy: ScvGatewayGithubPublishPolicyV2,
         _scv_gh_publish_save_v2(policy, scope, request, envelope, digest, true)?
     Ok(_scv_gh_publish_result_v2("export_prepared", policy, scope, request, digest))
 
+# Restart reconstruction: only a current admitted gateway scope may read the
+# outbox. The canonical envelope is decoded and then verified again through
+# the strict gateway-purpose preparation owner.
+pub fn scv_gateway_github_publish_restore_outbox_request_v2(policy: ScvGatewayGithubPublishPolicyV2,
+        scope: ScvDraftBlobAdmittedScopeV1, request_id: text,
+        content_sha256: text) -> Result<ScvGatewayGithubPublishRequestV2, text>:
+    if scope.repository_id != policy.repository.repository_id or scope.principal_id != policy.principal_id:
+        return Err("SCV_GH_PUBLISH_SCOPE")
+    if not scope.can_read or not scope.can_write or not policy.allow_topic_publish:
+        return Err("SCV_GH_PUBLISH_TOPIC_PUBLISH_DENIED")
+    if not _scv_gh_publish_id_v2(request_id): return Err("SCV_GH_PUBLISH_REQUEST")
+    scv_gateway_github_publish_policy_validate_v2(policy)?
+    val bytes = scv_draft_blob_get_v1(policy.outbox_root, scope, content_sha256)?
+    if bytes.len() > 1048576: return Err("SCV_GH_PUBLISH_OUTBOX_QUOTA")
+    val limits = SdnStrictLimitsV1(max_source_bytes: 1048576, max_depth: 8, max_nodes: 8192,
+        max_rows: 0, max_cells: 0, max_columns: 32)
+    val document = match sdn_parse_strict_bytes_v1(bytes, limits):
+        case Ok(value): value
+        case Err(_): return Err("SCV_GH_PUBLISH_OUTBOX_ENCODING")
+    val fields = match document.value:
+        case Dict(parsed): parsed
+        case _: return Err("SCV_GH_PUBLISH_OUTBOX_ENCODING")
+    val required = ["version", "record_type", "repository_id", "github_host", "github_owner",
+        "github_repository", "github_repository_id", "principal_id", "request_id", "base_ref",
+        "expected_base_head", "topic_ref", "candidate_oid", "candidate_commit_bytes",
+        "snapshot_sha256", "rebuild_message_hint", "files", "state", "publication"]
+    for name in required:
+        if not fields.contains_key(name): return Err("SCV_GH_PUBLISH_OUTBOX_ENCODING")
+    for name in fields.keys():
+        if not required.contains(name) and name != "tree_mode": return Err("SCV_GH_PUBLISH_OUTBOX_ENCODING")
+    var files: [DbGitCandidateFile] = []
+    match fields["files"]:
+        case Array(items):
+            if items.len() == 0 or items.len() > 256: return Err("SCV_GH_PUBLISH_OUTBOX_ENCODING")
+            for item in items:
+                val entry = scv_config_dict_v1(item, "files[]", ["path", "content"])?
+                val content = match entry["content"]:
+                    case String(value): value
+                    case _: return Err("SCV_GH_PUBLISH_OUTBOX_ENCODING")
+                files.push(DbGitCandidateFile(path: scv_config_text_v1(entry["path"], "path")?, content: content))
+        case _: return Err("SCV_GH_PUBLISH_OUTBOX_ENCODING")
+    val tree_mode = if fields.contains_key("tree_mode"):
+        scv_config_text_v1(fields["tree_mode"], "tree_mode")?
+    else:
+        "complete"
+    val request = ScvGatewayGithubPublishRequestV2(
+        repository_id: scv_config_text_v1(fields["repository_id"], "repository_id")?,
+        request_id: scv_config_text_v1(fields["request_id"], "request_id")?,
+        base_ref: scv_config_text_v1(fields["base_ref"], "base_ref")?,
+        expected_base_head: scv_config_text_v1(fields["expected_base_head"], "expected_base_head")?,
+        candidate_oid: scv_config_text_v1(fields["candidate_oid"], "candidate_oid")?,
+        candidate_commit_bytes: scv_config_text_v1(fields["candidate_commit_bytes"], "candidate_commit_bytes")?,
+        files: files, rebuild_message_hint: scv_config_text_v1(fields["rebuild_message_hint"], "rebuild_message_hint")?,
+        tree_mode: tree_mode)
+    if request.request_id != request_id: return Err("SCV_GH_PUBLISH_OUTBOX_IDENTITY")
+    # Re-encoding verifies all metadata, snapshot digest and exact bytes,
+    # including fields not copied into the request object.
+    scv_gateway_github_publish_outbox_identity_v2(policy, scope, request, content_sha256)?
+    Ok(request)
+
 pub fn scv_gateway_github_publish_candidate_for_outbox_v2(policy: ScvGatewayGithubPublishPolicyV2,
         scope: ScvDraftBlobAdmittedScopeV1, request: ScvGatewayGithubPublishRequestV2,
         expected_content_sha256: text,
@@ -431,3 +494,5 @@ export scv_gateway_github_publish_landing_candidate_v2
 export scv_gateway_github_publish_outbox_identity_v2
 
 export scv_gateway_github_topic_ref_v2
+
+export scv_gateway_github_publish_restore_outbox_request_v2

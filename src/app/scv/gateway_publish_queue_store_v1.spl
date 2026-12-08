@@ -50,6 +50,13 @@ pub fn scv_gateway_queue_store_claim_v1(root: text, expected_head: text, now: i6
     val view = scv_gateway_queue_store_open_v1(root)?
     if view.head != expected_head: return Err("SCVDB_STORE_HEAD_ADVANCED")
     val claimed = scv_gateway_queue_claim_v1(view.queue, now, ttl, owner, repository_limit)?
+    if claimed.job.is_none():
+        val before = scv_gateway_queue_encode_v1(view.queue)?
+        val after = scv_gateway_queue_encode_v1(claimed.queue)?
+        if before == after:
+            # Idle polling grants no dispatch authority and need not fsync an
+            # unchanged generation. Expired-lease transitions still commit.
+            return Ok(ScvGatewayPublishQueueClaimViewV1(head: view.head, job: nil))
     val committed = _queue_store_commit_v1(root, expected_head, claimed.queue)?
     Ok(ScvGatewayPublishQueueClaimViewV1(head: committed.head, job: claimed.job))
 
@@ -65,3 +72,20 @@ pub fn scv_gateway_queue_store_finish_v1(root: text, expected_head: text, key: t
 export ScvGatewayPublishQueueViewV1, ScvGatewayPublishQueueClaimViewV1
 export scv_gateway_queue_store_open_v1, scv_gateway_queue_store_enqueue_v1
 export scv_gateway_queue_store_claim_v1, scv_gateway_queue_store_finish_v1
+
+
+# Network admission callbacks use the current durable job, never the caller's
+# old snapshot. A missing/corrupt store or expired clock denies dispatch.
+@allow(primitive_api)
+pub fn scv_gateway_queue_store_lease_current_v1(root: text, key: text, owner: text,
+        fence: i64, kind: text, now: i64) -> bool:
+    val view = match scv_gateway_queue_store_open_v1(root):
+        case Ok(value): value
+        case Err(_): return false
+    for job in view.queue.jobs:
+        if job.key == key:
+            return (kind == "lease_publish" or kind == "lease_reconcile") and job.state == kind and
+                job.lease_owner == owner and job.fence == fence and now >= job.lease_started and now < job.lease_until
+    false
+
+export scv_gateway_queue_store_lease_current_v1

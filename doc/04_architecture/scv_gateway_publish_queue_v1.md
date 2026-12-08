@@ -13,8 +13,10 @@ a fresh authorized base observation and candidate verification.
 `gateway_publish_queue_v1` owns bounded scheduling state and deterministic
 fenced transitions. `gateway_publish_queue_store_v1` persists canonical SDN
 through `db/local_store` on a dedicated channel; it never invokes a provider
-while holding the local SJ writer. A future worker consumes a committed lease
-and uses the existing topic owner. Its result is separate from acceptance;
+while holding the local SJ writer. The worker tick consumes a committed lease, resolves the current trusted host
+binding, reconstructs the exact canonical request from its outbox marker and
+uses the existing topic owner. The same owner exposes its actual readback
+observation to the worker, without a second provider read after a known result. Its result is separate from acceptance;
 the queue cannot publish, merge or import by itself.
 
 The queue state is parent-authoritative. A worker receives an immutable job
@@ -25,10 +27,18 @@ A worker interruption or uncertain result requires reconciliation, not
 another mutation. A definitive absence observation permits a later guarded
 attempt under the original identity, after grant/base revalidation.
 
-Local API is not exposed through HTTP in this slice. Host binding, worker
-dispatch, restart reconstruction, provider readback/retry, operator replay,
-retention, live deployment and performance qualification remain separate
-required work. Recovery after the local writer itself dies mid-commit still requires the
+The one-tick worker and exact restart reconstruction are implemented but
+unexecuted. The worker is not exposed through HTTP or a live scheduler in
+this slice. Host service integration, operator replay, retention, live
+deployment and performance qualification remain required. Recovery after the local writer itself dies mid-commit still requires the
 existing SJ owner recovery; the current restart test covers interruption after
 a committed lease. Existing local store generation history retains committed
 attempt snapshots; no new writer or independent outbox format is introduced.
+
+
+Network admission combines the existing SJ writer prohibition with the
+current durable queue lease and clock. Each authoritative readback is stored
+as an immutable attempt-specific observation before the strict queue CAS;
+base conflict is distinct from a topic-ref conflict. If completion races or
+expires, the observation may remain evidence but the queue state is not
+advanced by a stale worker. Expired work only calls the read port.

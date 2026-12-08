@@ -71,7 +71,7 @@ fn _queue_valid_job_v1(job: ScvGatewayPublishQueueJobV1) -> bool:
         return false
     if not _queue_hex_v1(job.expected_base_head, 40) or not _queue_hex_v1(job.candidate_oid, 40) or
        not _queue_hex_v1(job.content_sha256, 64): return false
-    if not ["queued", "lease_publish", "reconcile", "lease_reconcile", "published", "conflict", "denied", "paused", "paused_unknown"].contains(job.state):
+    if not ["queued", "lease_publish", "reconcile", "lease_reconcile", "published", "conflict", "base_conflict", "denied", "paused", "paused_unknown"].contains(job.state):
         return false
     if job.attempts < 0 or job.attempts > QUEUE_ATTEMPTS_V1 or job.fence != job.attempts: return false
     if job.not_before < 0 or job.not_before > QUEUE_CLOCK_LIMIT_V1: return false
@@ -103,6 +103,10 @@ fn _queue_valid_job_v1(job: ScvGatewayPublishQueueJobV1) -> bool:
     elif job.state == "conflict":
         if job.last_reason != "conflict" or job.observed_oid == job.candidate_oid or
            not _queue_hex_v1(job.observed_oid, 40) or not _queue_hex_v1(job.observation_digest, 64): return false
+    elif job.state == "base_conflict":
+        if job.last_reason != "base_conflict" or job.observed_oid == job.expected_base_head or
+           (job.observed_oid != "" and not _queue_hex_v1(job.observed_oid, 40)) or
+           not _queue_hex_v1(job.observation_digest, 64): return false
     else:
         if job.observed_oid != "": return false
         if job.last_reason == "confirmed_absent":
@@ -232,6 +236,13 @@ pub fn scv_gateway_queue_finish_v1(queue: ScvGatewayPublishQueueV1, key: text,
             if (outcome == "published" and observed_oid != job.candidate_oid) or
                (outcome == "conflict" and observed_oid == job.candidate_oid): return Err("SCV_GHQ_OBSERVATION")
             next.state = outcome
+            next.observed_oid = observed_oid
+            next.observation_digest = observation_digest
+        elif outcome == "base_conflict":
+            if job.state != "lease_publish" or observed_oid == job.expected_base_head or
+               (observed_oid != "" and not _queue_hex_v1(observed_oid, 40)) or
+               not _queue_hex_v1(observation_digest, 64): return Err("SCV_GHQ_OBSERVATION")
+            next.state = "base_conflict"
             next.observed_oid = observed_oid
             next.observation_digest = observation_digest
         elif outcome == "confirmed_absent":
