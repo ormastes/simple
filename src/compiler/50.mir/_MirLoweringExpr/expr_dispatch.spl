@@ -2325,6 +2325,7 @@ impl MirLowering:
                         is_aggregate = true
                     case _: ()
         if is_aggregate:
+            self.emit_enum_name_registrations_v1(local)
             val agg_op = MirOperand(kind: MirOperandKind.Const(
                 MirConstValue.Str("rt_to_string"),
                 MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))
@@ -4785,6 +4786,80 @@ impl MirLowering:
         thunks[slot] = function
         self.native_trait_thunks = thunks
         name
+
+    me emit_enum_name_registrations_v1(local: LocalId):
+        """Before rt_to_string renders an aggregate (`"{xs}"` / `print xs`
+        with `xs: [Color]`), register the display name `Enum::Variant` of
+        every PAYLOADLESS variant of each user enum its static element types
+        name (rt_enum_register_name, arity 0), so rt_core_format_enum prints
+        `[Color::Red, Color::Green]` instead of the opaque fallback (TODO
+        1007 c). Payload variants are never registered: the runtime would
+        render their payload with rt_to_string over a raw scalar word, and a
+        bare name would drop the payload; they keep the opaque fallback.
+        Registered here, at the cold render site, never next to rt_enum_new:
+        construction stays a single runtime call (the FV2 region contract
+        admits only rt_enum_new / _discriminant / _payload there)."""
+        match self.find_local_hir_type(local.id):
+            case Some(found):
+                if found != None and found != 0:
+                    var done: Dict<i64, bool> = {}
+                    self.emit_enum_name_registrations_of_type_v1(found, done)
+            case None: ()
+
+    me emit_enum_name_registrations_of_type_v1(ty: HirType, done: Dict<i64, bool>):
+        """emit_enum_name_registrations_v1 over one static type: array /
+        slice elements, dict keys and values, tuple members and Optional
+        payloads recurse; each user enum is registered once per site."""
+        match ty.kind:
+            case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element) | HirTypeKind.Optional(element):
+                self.emit_enum_name_registrations_of_type_v1(element, done)
+            case HirTypeKind.Dict(key, value):
+                self.emit_enum_name_registrations_of_type_v1(key, done)
+                self.emit_enum_name_registrations_of_type_v1(value, done)
+            case HirTypeKind.Tuple(members):
+                for member in members:
+                    self.emit_enum_name_registrations_of_type_v1(member, done)
+            case HirTypeKind.Named(_, _):
+                val owner = self.interp_enum_owner_id(ty)
+                if owner < 0 or done.has(owner):
+                    return
+                done[owner] = true
+                val table_key = self.enum_render_table_key_v1(owner)
+                if table_key == "":
+                    return
+                val short_label = self.interp_short_name_label(owner)
+                val short = if short_label.byte_len() > 2: short_label.substring(1, short_label.byte_len() - 1) else: ""
+                val is_q = table_key.starts_with("q|")
+                val key = table_key.substring(2, table_key.byte_len())
+                val names: [text] = if is_q: self.enum_variant_index_q[key] else: self.enum_variant_index[key]
+                val discs: [i64] = if is_q: self.enum_variant_discriminants_q[key] else: self.enum_variant_discriminants[key]
+                val enum_id = self.enum_runtime_id(key)
+                val i32_type = MirType(kind: MirTypeKind.I32)
+                val bytes_type = MirType(kind: MirTypeKind.Ptr(MirType(kind: MirTypeKind.U8), false))
+                val register_fn = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str("rt_enum_register_name"),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [i32_type, i32_type, bytes_type, MirType.i64(), MirType.i64()], return_type: MirType.unit(), is_variadic: false)))
+                ), call_origin: MirCallOrigin.Runtime)
+                var vi = 0
+                while vi < names.len():
+                    val pkey = "{key}::{names[vi]}"
+                    self.ensure_declaration_enum_payloads_v1(pkey)
+                    val has_payload = self.enum_variant_payload_types.has(pkey) and self.enum_variant_payload_types[pkey].len() > 0
+                    if not has_payload:
+                        val display = "{short}::{names[vi]}"
+                        var b = self.builder
+                        val id_local = b.new_temp(i32_type)
+                        b.emit_const(id_local, MirConstValue.Int(enum_id), i32_type)
+                        val disc_local = b.new_temp(i32_type)
+                        b.emit_const(disc_local, MirConstValue.Int(discs[vi]), i32_type)
+                        val bytes = b.new_temp(bytes_type)
+                        b.emit_const(bytes, MirConstValue.Str(display), bytes_type)
+                        val length = b.emit_const_int(display.byte_len())
+                        val arity = b.emit_const_int(0)
+                        b.emit_call(register_fn, [mir_operand_copy(id_local), mir_operand_copy(disc_local), mir_operand_copy(bytes), mir_operand_copy(length), mir_operand_copy(arity)], MirType.unit())
+                        self.builder = b
+                    vi = vi + 1
+            case _: ()
 
     me enum_render_slot_type_v1(owner_key: text, short: text, declared: HirType, instance: HirType?) -> HirType:
         """The type a render function decodes one payload slot by: the

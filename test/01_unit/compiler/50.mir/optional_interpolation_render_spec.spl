@@ -545,6 +545,46 @@ describe "native enum Optional interpolation (TODO 889)":
         expect(count_of(s.helper_strings, "<?>")).to_equal(0)
         expect(count_of(s.helper_callees, "rt_raw_i64_to_string")).to_equal(1)
 
+    it "selects the instantiation's render function from .to_text(), print and an Optional":
+        val t = shape_of(HOLD + "fn f(a: Hold<i64>) -> text:\n    a.to_text()\n")
+        val p = shape_of(HOLD + "fn f(a: Hold<i64>) -> text:\n    print(a)\n    \"\"\n")
+        val o = shape_of(HOLD + "fn f(b: Hold<i64>?) -> text:\n    \"{{b}}\"\n")
+        for s in [t, p, o]:
+            expect(s.errors).to_equal(0)
+            expect(s.helpers.len()).to_equal(1)
+            expect(helper_calls(s.callees)).to_equal(1)
+            expect(count_of(s.helper_strings, "<?>")).to_equal(0)
+            expect(count_of(s.helper_callees, "rt_raw_i64_to_string")).to_equal(1)
+
+    it "keeps the per-enum render function (T slot <?>) inside a generic body":
+        val s = shape_of(HOLD + "fn g<T>(h: Hold<T>) -> text:\n    \"{{h}}\"\n")
+        expect(s.errors).to_equal(0)
+        expect(s.helpers.len()).to_equal(1)
+        expect(count_of(s.helper_strings, "<?>")).to_equal(1)
+
+    it "registers payloadless variant names before rt_to_string renders an enum array (TODO 1007 c)":
+        val s = shape_of(EN + "fn f(xs: [Color]) -> text:\n    \"x={{xs}}\"\n")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.callees, "rt_to_string")).to_equal(1)
+        expect(count_of(s.callees, "rt_enum_register_name")).to_equal(2)
+        expect(has_all(s.strings, ["Color::Red", "Color::Green"])).to_equal(true)
+        val p = shape_of(EN + "fn f(xs: [Color]) -> text:\n    print(xs)\n    \"\"\n")
+        expect(p.errors).to_equal(0)
+        expect(count_of(p.callees, "rt_enum_register_name")).to_equal(2)
+
+    it "never registers a payload variant (its raw payload is not self-describing)":
+        val s = shape_of(EN + "fn f(xs: [Shape]) -> text:\n    \"x={{xs}}\"\n")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.callees, "rt_enum_register_name")).to_equal(1)
+        expect(count_of(s.strings, "Shape::Dot")).to_equal(1)
+        expect(count_of(s.strings, "Shape::Circle")).to_equal(0)
+
+    it "keeps enum construction free of name registration":
+        val s = shape_of(EN + "fn f() -> Color:\n    Color.Red\n")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.callees, "rt_enum_register_name")).to_equal(0)
+        expect(count_of(s.other_callees, "rt_enum_register_name")).to_equal(0)
+
     it "keeps an array-instantiated T slot on <?> (collection instantiations not decoded)":
         val s = shape_of(HOLD + "fn f(h: Hold<[i64]>) -> text:\n    \"{{h}}\"\n")
         expect(s.errors).to_equal(0)
@@ -670,6 +710,9 @@ describe "interpreter interpolation of an Optional":
 
     it "prints f64 / bool / narrow int / nested / byte array enum payloads (the native oracle)":
         expect(interp_run_src(ARRS + "fn main() -> text:\n    val f = Arrs.F([1.5, 2.0])\n    val b = Arrs.B([true, false])\n    val i = Arrs.I([3, 4])\n    val n = Arrs.N([[1], [2, 3]])\n    val u = Arrs.U([7, 8])\n    \"{{f}} {{b}} {{i}} {{n}} {{u}}\"\n")).to_equal("Arrs::F([1.5, 2.0]) Arrs::B([true, false]) Arrs::I([3, 4]) Arrs::N([[1], [2, 3]]) Arrs::U([7, 8])")
+
+    it "prints an array of payloadless enum values by variant (the native oracle, TODO 1007 c)":
+        expect(interp_run_src(EN + "fn main() -> text:\n    val xs = [Color.Red, Color.Green]\n    \"{{xs}}\"\n")).to_equal("[Color::Red, Color::Green]")
 
     it "prints an enum .to_text() as its variant":
         expect(interp_run_src(EN + "fn main() -> text:\n    val c = Shape.Circle(r: 5)\n    c.to_text()\n")).to_equal("Shape::Circle(5)")
