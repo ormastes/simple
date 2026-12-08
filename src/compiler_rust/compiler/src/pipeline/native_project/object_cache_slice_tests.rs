@@ -593,6 +593,32 @@ fn slice_digest_tracks_free_function_default_values() {
     );
 }
 
+/// A free-function default naming a literal `val`/`const` is inlined at the
+/// call site (`const_literal_census`), so editing only that literal is an
+/// interface change for callers -- whether the callee declares the global or
+/// imports it (seed_typed_val_default_not_callsite_constant_2026-12-09).
+#[test]
+fn slice_digest_tracks_literal_global_default_values() {
+    let caller = "use prov.{provide}\n\nfn use_it() -> i64:\n    return provide(1) as i64\n";
+    for decl in ["val B: u64 = 268435456\n", "const B: u64 = 268435456\n", "val B = 7\n", "const B = 7\n"] {
+        let base = format!("{decl}\nfn provide(a: i64, k: u64 = B) -> u64:\n    return k\n");
+        let changed = base.replace("268435456", "1024").replace("= 7", "= 8");
+        assert_ne!(
+            digest_of(&[("caller", caller), ("prov", &base)], caller),
+            digest_of(&[("caller", caller), ("prov", &changed)], caller),
+            "{decl}: literal-only change must enter the caller's slice"
+        );
+    }
+    let prov = "use defs.{B}\n\nfn provide(a: i64, k: u64 = B) -> u64:\n    return k\n";
+    let defs = "val B: u64 = 268435456\n";
+    assert_ne!(
+        digest_of(&[("caller", caller), ("prov", prov), ("defs", defs)], caller),
+        digest_of(&[("caller", caller), ("prov", prov), ("defs", &defs.replace("268435456", "1024"))], caller),
+        "imported literal-only change must enter the caller's slice"
+    );
+}
+
+
 /// Named arguments and pattern fields name a field without a `.`.
 #[test]
 fn label_tokens_count_as_member_tokens() {
@@ -617,6 +643,27 @@ fn default_value_change_recompiles_the_caller_and_relinks_correctly() {
     assert_eq!(recompiled_modules(&fixture, "d1", &before), set(&["cons", "prov"]));
     assert_eq!(run_consume(&fixture, "d1"), "consume=14", "caller must see the new default");
 }
+
+/// End to end: editing only the literal of a `val` that a free-function
+/// default names rebuilds the caller, and the relinked binary carries the NEW
+/// value (a warm cache used to keep the old inlined literal).
+#[cfg(target_os = "linux")]
+#[test]
+fn literal_val_default_change_recompiles_the_caller_and_relinks_correctly() {
+    let prov = PROV_BASE.replace(
+        "fn provide() -> i64:\n    return 11\n",
+        "val B = 11\n\nfn provide(k: i64 = B) -> i64:\n    return k\n",
+    );
+    let fixture = Fixture::new(&[("prov", prov.as_str()), ("cons", CONS), ("other", OTHER)]);
+    fixture.build("v1");
+    assert_eq!(run_consume(&fixture, "v1"), "consume=13");
+    fixture.write("prov", &prov.replace("val B = 11", "val B = 12"));
+    let before = fixture.object_files("v1");
+    fixture.build("v1");
+    assert_eq!(recompiled_modules(&fixture, "v1", &before), set(&["cons", "prov"]));
+    assert_eq!(run_consume(&fixture, "v1"), "consume=14", "caller must see the new literal");
+}
+
 
 /// Perf budget (seed_global_interface_cache_rebuild_latency_2026-10-05): a
 /// no-edit rebuild must reuse every module, and a leaf body edit must
