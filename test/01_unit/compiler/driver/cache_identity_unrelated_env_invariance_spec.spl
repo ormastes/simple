@@ -20,10 +20,12 @@ use std.io_runtime.{env_get, env_set, env_remove_process}
 use compiler.driver.cache.native_build_environment_identity.{
     native_build_environment_snapshot_fingerprint_v1,
     native_build_module_environment_snapshot_fingerprint_v1,
-    native_build_post_mir_environment_pair_from_snapshot_v2
+    native_build_post_mir_environment_pair_from_snapshot_v2,
+    native_build_ordinary_scv_environment_pair_from_snapshot_v1
 }
 use compiler.driver.driver_build.native_entry_closure_receipt.{NativePostMirReuseAuthorityV2}
 use compiler.driver.driver_hir_cache.{hir_cache_key, hir_cache_header}
+use compiler.driver.cache.native_module_witness.{NativeModuleConfigFactV1, native_module_cache_witness_v1}
 
 val TEST_SRC: text = "test/fixtures/compiler/hir_cache_source_identity/left.spl"
 val TEST_CLOSURE: text = "mp2-env-invariance-frozen-closure"
@@ -285,3 +287,72 @@ describe "post-MIR v2 separates only authenticated acquisition fields":
         expect(native_build_post_mir_environment_pair_from_snapshot_v2(fresh, a).is_err()).to_equal(true)
         expect(native_build_post_mir_environment_pair_from_snapshot_v2([], b).is_err()).to_equal(true)
         expect(native_build_post_mir_environment_pair_from_snapshot_v2(fresh + [("SIMPLE_SCV_REVISION_ID", b.revision)], b).is_err()).to_equal(true)
+
+
+fn ordinary_scv_env_rows_v1(authority: NativePostMirReuseAuthorityV2, cpu_features: text) -> [(text, text)]:
+    [("PATH", "/usr/bin"), ("SIMPLE_SCV_SNAPSHOT_ROOT", authority.snapshot_root),
+        ("SIMPLE_SCV_REVISION_ID", authority.revision), ("SIMPLE_SCV_TREE_ID", authority.tree),
+        ("SIMPLE_SCV_INVENTORY_DIGEST", authority.inventory_digest), ("SIMPLE_SCV_COMMIT_ID", authority.commit),
+        ("SIMPLE_SCV_SOURCE_INVENTORY_DIGEST", authority.source_inventory_digest),
+        ("SIMPLE_SCV_INVENTORY_GENERATION", authority.generation), ("SIMPLE_CPU_FEATURES", cpu_features)]
+
+fn ordinary_scv_env_witness_v1(digest: text):
+    val config = NativeModuleConfigFactV1(compiler_identity: "compiler", target_identity: "target",
+        options_identity: "environment={digest}", provider_identity: "provider", emitter_scheme: "test-v1")
+    native_module_cache_witness_v1("m", "mir", [], [], [], config)
+
+describe "ordinary SCV module environment projection":
+    it "keeps only authenticated generation rotation out of ordinary module witness identity":
+        step("construct the same immutable acquisition and route with distinct inventory envelopes")
+        val a = NativePostMirReuseAuthorityV2("/snapshot/a", "revision-a", "commit-a", "tree-a",
+            sha256_text("immutable-inventory"), sha256_text("same-rows-generation-1"), "1", sha256_text("route"))
+        val b = NativePostMirReuseAuthorityV2(..a, source_inventory_digest: sha256_text("same-rows-generation-2"), generation: "2")
+        val first = ordinary_scv_env_rows_v1(a, "baseline")
+        val second = ordinary_scv_env_rows_v1(b, "baseline")
+        val one = native_build_ordinary_scv_environment_pair_from_snapshot_v1(first, Some(a)).unwrap()
+        val two = native_build_ordinary_scv_environment_pair_from_snapshot_v1(second, Some(b)).unwrap()
+        step("full transport remains distinct but actual module witness is identical")
+        expect(one.0).to_equal(native_build_module_environment_snapshot_fingerprint_v1(first).digest)
+        expect(two.0).to_equal(native_build_module_environment_snapshot_fingerprint_v1(second).digest)
+        expect(one.0 == two.0).to_equal(false)
+        expect(one.1).to_equal(two.1)
+        val witness_a = ordinary_scv_env_witness_v1(one.1)
+        val witness_b = ordinary_scv_env_witness_v1(two.1)
+        expect(witness_a.valid).to_equal(true)
+        expect(witness_b.valid).to_equal(true)
+        expect(witness_a.digest()).to_equal(witness_b.digest())
+        step("unknown proof falls back exactly to the full ordinary identity")
+        val unproved_a = native_build_ordinary_scv_environment_pair_from_snapshot_v1(first, None).unwrap()
+        val unproved_b = native_build_ordinary_scv_environment_pair_from_snapshot_v1(second, None).unwrap()
+        expect(unproved_a.0).to_equal(unproved_a.1)
+        expect(unproved_b.0).to_equal(unproved_b.1)
+        expect(unproved_a.1 == unproved_b.1).to_equal(false)
+        expect(unproved_a.1 == one.1).to_equal(false)
+        step("changed codegen, route or immutable tree remain distinct")
+        val changed_cpu = native_build_ordinary_scv_environment_pair_from_snapshot_v1(
+            ordinary_scv_env_rows_v1(b, "+avx2"), Some(b)).unwrap()
+        val changed_route = NativePostMirReuseAuthorityV2(..b, semantic_route_digest: sha256_text("other-route"))
+        val changed_tree = NativePostMirReuseAuthorityV2(..b, tree: "tree-other")
+        val changed_commit = NativePostMirReuseAuthorityV2(..b, commit: "commit-other")
+        expect(ordinary_scv_env_witness_v1(changed_cpu.1).digest() == witness_a.digest()).to_equal(false)
+        expect(native_build_ordinary_scv_environment_pair_from_snapshot_v1(second, Some(changed_route)).unwrap().1 == two.1).to_equal(false)
+        expect(native_build_ordinary_scv_environment_pair_from_snapshot_v1(ordinary_scv_env_rows_v1(changed_tree, "baseline"), Some(changed_tree)).unwrap().1 == two.1).to_equal(false)
+        expect(native_build_ordinary_scv_environment_pair_from_snapshot_v1(ordinary_scv_env_rows_v1(changed_commit, "baseline"), Some(changed_commit)).unwrap().1 == two.1).to_equal(false)
+        step("missing or mismatched live acquisition and duplicate fields fail closed")
+        expect(native_build_ordinary_scv_environment_pair_from_snapshot_v1(second, Some(a)).is_err()).to_equal(true)
+        for name in ["SIMPLE_SCV_SNAPSHOT_ROOT", "SIMPLE_SCV_REVISION_ID", "SIMPLE_SCV_TREE_ID",
+                "SIMPLE_SCV_INVENTORY_DIGEST", "SIMPLE_SCV_COMMIT_ID", "SIMPLE_SCV_SOURCE_INVENTORY_DIGEST",
+                "SIMPLE_SCV_INVENTORY_GENERATION"]:
+            var missing: [(text, text)] = []
+            var forged: [(text, text)] = []
+            for row in second:
+                if row.0 == name:
+                    forged.push((row.0, "forged"))
+                else:
+                    missing.push(row)
+                    forged.push(row)
+            expect(native_build_ordinary_scv_environment_pair_from_snapshot_v1(missing, Some(b)).is_err()).to_equal(true)
+            expect(native_build_ordinary_scv_environment_pair_from_snapshot_v1(forged, Some(b)).is_err()).to_equal(true)
+        expect(native_build_ordinary_scv_environment_pair_from_snapshot_v1(second + [("SIMPLE_SCV_INVENTORY_GENERATION", "2")], Some(b)).is_err()).to_equal(true)
+        val malformed = NativePostMirReuseAuthorityV2(..b, generation: "02")
+        expect(native_build_ordinary_scv_environment_pair_from_snapshot_v1(ordinary_scv_env_rows_v1(malformed, "baseline"), Some(malformed)).is_err()).to_equal(true)

@@ -442,6 +442,56 @@ fn native_build_post_mir_environment_pair_v2(authority: NativePostMirReuseAuthor
         case Err(reason): Err("post-mir-v2-environment-snapshot-unavailable:" + reason)
         case Ok(snapshot): native_build_post_mir_environment_pair_from_snapshot_v2(snapshot, authority)
 
+# Ordinary per-module witness only: transport/global identities retain the
+# full snapshot. A previously authenticated source owner is required to project
+# exactly the two rotating source-inventory envelope fields; all other
+# semantic fields (including snapshot and immutable tree identity) remain.
+fn native_build_ordinary_scv_environment_pair_from_snapshot_v1(snapshot: [(text, text)],
+        authority: NativePostMirReuseAuthorityV2?) -> Result<(text, text), text>:
+    val transport = native_build_module_environment_snapshot_fingerprint_v1(snapshot)
+    if not transport.valid: return Err(transport.reason)
+    if authority.is_none(): return Ok((transport.digest, transport.digest))
+    val admitted = authority.unwrap()
+    val generation = admitted.generation.to_i64() ?? -1
+    if generation <= 0 or generation.to_text() != admitted.generation or
+            admitted.snapshot_root == "" or admitted.revision == "" or admitted.commit == "" or admitted.tree == "" or
+            not sha256_lower_hex_valid(admitted.inventory_digest) or
+            not sha256_lower_hex_valid(admitted.source_inventory_digest) or
+            not sha256_lower_hex_valid(admitted.semantic_route_digest):
+        return Err("ordinary-scv-module-acquisition-projection-invalid")
+    val exact: {text: text} = {
+        "SIMPLE_SCV_SNAPSHOT_ROOT": admitted.snapshot_root,
+        "SIMPLE_SCV_REVISION_ID": admitted.revision,
+        "SIMPLE_SCV_COMMIT_ID": admitted.commit,
+        "SIMPLE_SCV_TREE_ID": admitted.tree,
+        "SIMPLE_SCV_INVENTORY_DIGEST": admitted.inventory_digest,
+        "SIMPLE_SCV_SOURCE_INVENTORY_DIGEST": admitted.source_inventory_digest,
+        "SIMPLE_SCV_INVENTORY_GENERATION": admitted.generation,
+    }
+    var observed: {text: bool} = {}
+    var semantic_rows: [(text, text)] = []
+    for row in snapshot:
+        val name = row.0
+        if exact.contains_key(name):
+            if row.1 == "" or row.1 != exact[name]:
+                return Err("ordinary-scv-module-acquisition-environment-mismatch")
+            observed[name] = true
+        if name != "SIMPLE_SCV_SOURCE_INVENTORY_DIGEST" and name != "SIMPLE_SCV_INVENTORY_GENERATION":
+            semantic_rows.push(row)
+    for name in exact.keys():
+        if not observed.contains_key(name):
+            return Err("ordinary-scv-module-acquisition-environment-missing")
+    val projected = native_build_module_environment_snapshot_fingerprint_v1(semantic_rows)
+    if not projected.valid: return Err(projected.reason)
+    val semantic = sha256_text("simple-native-module-scv-generation-independent-v1\n" +
+        admitted.semantic_route_digest + "\n" + sha256_text(admitted.commit) + "\n" + projected.digest)
+    Ok((transport.digest, semantic))
+
+fn native_build_ordinary_scv_environment_pair_v1(authority: NativePostMirReuseAuthorityV2?) -> Result<(text, text), text>:
+    match env_list_checked():
+        case Err(reason): Err("ordinary-scv-module-environment-snapshot-unavailable:" + reason)
+        case Ok(snapshot): native_build_ordinary_scv_environment_pair_from_snapshot_v1(snapshot, authority)
+
 fn native_build_module_environment_fingerprint_v1() -> NativeBuildEnvironmentFingerprintV1:
     match env_list_checked():
         case Err(reason): NativeBuildEnvironmentFingerprintV1(
@@ -469,3 +519,6 @@ export native_build_module_environment_fingerprint_v1
 
 export native_build_post_mir_environment_pair_from_snapshot_v2
 export native_build_post_mir_environment_pair_v2
+
+export native_build_ordinary_scv_environment_pair_from_snapshot_v1
+export native_build_ordinary_scv_environment_pair_v1
