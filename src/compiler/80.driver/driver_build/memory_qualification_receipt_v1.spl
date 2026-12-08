@@ -683,3 +683,245 @@ export OFFLOAD_SCALE_QUAL_SCHEMA_V1
 export OffloadScaleThresholdsV1, OffloadScaleQualificationV1, OffloadScaleVerdictV1
 export offload_scale_thresholds_default_v1, adjudicate_offload_scale_qual_v1
 export offload_scale_qual_to_sdn_v1, offload_scale_qual_parse_sdn_v1
+
+# ---------------------------------------------------------------------------
+# IR SHM Phase 5 Live-Cache Qualification Helpers (appended below #15374 APIs)
+# ---------------------------------------------------------------------------
+
+# reason: numeric SHM physical-sharing, cgroup peak, latency, and leak thresholds
+@allow(primitive_api)
+pub struct ShmCacheMemoryThresholdsV1:
+    min_pss_reduction_pct: i64
+    max_mapped_private_dirty_kib: i64
+    max_cgroup_peak_mib: i64
+    max_warm_attach_ms: i64
+    max_decl_lookup_p95_us: i64
+    max_inline_body_loads: i64
+    max_blocked_foreign_resets: i64
+    max_leaked_fds: i64
+    max_leaked_map_handles: i64
+
+# reason: SHM cache telemetry sample carries scalar KiB/MiB/us counts and explicit availability provenance
+@allow(primitive_api)
+pub struct ShmCacheMemorySampleV1:
+    workload_id: text
+    release_sha: text
+    mapped_cache_kib: i64
+    mapped_cache_available: bool
+    mapped_cache_unavailable_reason: text
+    pss_reduction_pct: i64
+    pss_available: bool
+    pss_unavailable_reason: text
+    mapped_private_dirty_kib: i64
+    cgroup_peak_mib: i64
+    cgroup_peak_available: bool
+    cgroup_peak_unavailable_reason: text
+    warm_attach_ms: i64
+    decl_lookup_p95_us: i64
+    inline_body_loads: i64
+    blocked_foreign_resets: i64
+    leaked_fds: i64
+    leaked_map_handles: i64
+    stage3_binary_supports_ir_shm: bool
+    stage3_binary_unavailable_reason: text
+    corrupt_rejected: bool
+    bootstrap_fallback_parity: bool
+
+pub struct ShmCacheMemoryVerdictV1:
+    overall_verdict: text
+    shared_mapping_verdict: text
+    cgroup_verdict: text
+    latency_verdict: text
+    safety_verdict: text
+    stage3_live_status: text
+    stage3_unavailable_reason: text
+    failure_reasons: [text]
+
+pub fn shm_cache_memory_thresholds_default_v1() -> ShmCacheMemoryThresholdsV1:
+    ShmCacheMemoryThresholdsV1(
+        min_pss_reduction_pct: 70,
+        max_mapped_private_dirty_kib: 1024,
+        max_cgroup_peak_mib: 6144,
+        max_warm_attach_ms: 150,
+        max_decl_lookup_p95_us: 50,
+        max_inline_body_loads: 0,
+        max_blocked_foreign_resets: 0,
+        max_leaked_fds: 0,
+        max_leaked_map_handles: 0
+    )
+
+pub fn adjudicate_shm_cache_memory_v1(
+    sample: ShmCacheMemorySampleV1,
+    thresholds: ShmCacheMemoryThresholdsV1
+) -> ShmCacheMemoryVerdictV1:
+    var failures: [text] = []
+
+    var shared = "pass"
+    if not sample.mapped_cache_available:
+        shared = "unavailable"
+        val mc_rsn = if sample.mapped_cache_unavailable_reason != "": sample.mapped_cache_unavailable_reason else: "smaps-unavailable"
+        failures.push("mapped-cache-unavailable:{mc_rsn}")
+        if sample.mapped_cache_kib != 0:
+            shared = "fail"
+            failures.push("contradictory-mapped-cache-when-unavailable")
+    else if sample.mapped_cache_kib <= 0:
+        shared = "fail"
+        failures.push("mapped-cache-kib-nonpositive")
+
+    if not sample.pss_available:
+        if shared == "pass":
+            shared = "unavailable"
+        val pss_rsn = if sample.pss_unavailable_reason != "": sample.pss_unavailable_reason else: "smaps-rollup-unavailable"
+        failures.push("pss-reduction-unavailable:{pss_rsn}")
+        if sample.pss_reduction_pct != 0:
+            shared = "fail"
+            failures.push("contradictory-pss-when-unavailable")
+    else if sample.pss_reduction_pct < thresholds.min_pss_reduction_pct:
+        shared = "fail"
+        failures.push("pss-reduction-below-threshold")
+
+    if sample.mapped_private_dirty_kib < 0 or sample.mapped_private_dirty_kib > thresholds.max_mapped_private_dirty_kib:
+        shared = "fail"
+        failures.push("mapped-private-dirty-exceeds-budget")
+
+    var cgroup = "pass"
+    var stage3_status = "pass"
+    var stage3_reason = ""
+    if not sample.stage3_binary_supports_ir_shm:
+        stage3_status = "unavailable"
+        stage3_reason = if sample.stage3_binary_unavailable_reason != "": sample.stage3_binary_unavailable_reason else: "stage3-binary-predates-ir-shm"
+        cgroup = "unavailable"
+        failures.push("stage3-live-unavailable:{stage3_reason}")
+        if sample.cgroup_peak_available or sample.cgroup_peak_mib != 0:
+            stage3_status = "fail"
+            cgroup = "fail"
+            failures.push("contradictory-cgroup-when-stage3-unsupported")
+    else if not sample.cgroup_peak_available:
+        stage3_status = "unavailable"
+        stage3_reason = if sample.cgroup_peak_unavailable_reason != "": sample.cgroup_peak_unavailable_reason else: "cgroup-memory-peak-unmeasured"
+        cgroup = "unavailable"
+        failures.push("cgroup-peak-unavailable:{stage3_reason}")
+        if sample.cgroup_peak_mib != 0:
+            stage3_status = "fail"
+            cgroup = "fail"
+            failures.push("contradictory-cgroup-peak-when-unavailable")
+    else if sample.cgroup_peak_mib <= 0 or sample.cgroup_peak_mib > thresholds.max_cgroup_peak_mib:
+        stage3_status = "fail"
+        cgroup = "fail"
+        failures.push("cgroup-peak-exceeds-budget")
+
+    var lat = "pass"
+    if sample.warm_attach_ms < 0 or sample.warm_attach_ms > thresholds.max_warm_attach_ms:
+        lat = "fail"
+        failures.push("warm-attach-ms-exceeds-budget")
+    if sample.decl_lookup_p95_us < 0 or sample.decl_lookup_p95_us > thresholds.max_decl_lookup_p95_us:
+        lat = "fail"
+        failures.push("decl-lookup-p95-us-exceeds-budget")
+
+    var safety = "pass"
+    if sample.inline_body_loads < 0 or sample.inline_body_loads > thresholds.max_inline_body_loads:
+        safety = "fail"
+        failures.push("inline-body-loads-nonzero")
+    if sample.blocked_foreign_resets < 0 or sample.blocked_foreign_resets > thresholds.max_blocked_foreign_resets:
+        safety = "fail"
+        failures.push("blocked-foreign-resets-nonzero")
+    if sample.leaked_fds < 0 or sample.leaked_fds > thresholds.max_leaked_fds:
+        safety = "fail"
+        failures.push("leaked-fds-nonzero")
+    if sample.leaked_map_handles < 0 or sample.leaked_map_handles > thresholds.max_leaked_map_handles:
+        safety = "fail"
+        failures.push("leaked-map-handles-nonzero")
+    if not sample.corrupt_rejected:
+        safety = "fail"
+        failures.push("corrupt-slab-not-rejected")
+    if not sample.bootstrap_fallback_parity:
+        safety = "fail"
+        failures.push("bootstrap-fallback-parity-failed")
+
+    var overall = "pass"
+    if shared == "fail" or cgroup == "fail" or lat == "fail" or safety == "fail":
+        overall = "fail"
+    else if shared == "unavailable" or cgroup == "unavailable":
+        overall = "unavailable"
+
+    ShmCacheMemoryVerdictV1(
+        overall_verdict: overall,
+        shared_mapping_verdict: shared,
+        cgroup_verdict: cgroup,
+        latency_verdict: lat,
+        safety_verdict: safety,
+        stage3_live_status: stage3_status,
+        stage3_unavailable_reason: stage3_reason,
+        failure_reasons: failures
+    )
+
+pub fn shm_cache_memory_to_sdn_v1(
+    sample: ShmCacheMemorySampleV1,
+    verdict: ShmCacheMemoryVerdictV1
+) -> text:
+    val mc_str = if sample.mapped_cache_available: "{sample.mapped_cache_kib}" else: "null"
+    val mc_rsn = if sample.mapped_cache_available: "\"\"" else: "\"{sample.mapped_cache_unavailable_reason}\""
+    val pss_str = if sample.pss_available: "{sample.pss_reduction_pct}" else: "null"
+    val pss_rsn = if sample.pss_available: "\"\"" else: "\"{sample.pss_unavailable_reason}\""
+    val cg_str = if sample.stage3_binary_supports_ir_shm and sample.cgroup_peak_available: "{sample.cgroup_peak_mib}" else: "null"
+    val cg_rsn = if verdict.stage3_live_status == "unavailable": "\"{verdict.stage3_unavailable_reason}\"" else: "\"\""
+    var lines: [text] = [
+        "shm_cache_qualification_v1:",
+        "  schema: \"simple.shm-cache-qual/v1\"",
+        "  workload_id: \"{sample.workload_id}\"",
+        "  release_sha: \"{sample.release_sha}\"",
+        "  overall_verdict: \"{verdict.overall_verdict}\"",
+        "  shared_mapping_verdict: \"{verdict.shared_mapping_verdict}\"",
+        "  cgroup_verdict: \"{verdict.cgroup_verdict}\"",
+        "  latency_verdict: \"{verdict.latency_verdict}\"",
+        "  safety_verdict: \"{verdict.safety_verdict}\"",
+        "  mapped_cache_kib: {mc_str}",
+        "  mapped_cache_unavailable_reason: {mc_rsn}",
+        "  pss_reduction_pct: {pss_str}",
+        "  pss_unavailable_reason: {pss_rsn}",
+        "  mapped_private_dirty_kib: {sample.mapped_private_dirty_kib}",
+        "  cgroup_peak_mib: {cg_str}",
+        "  stage3_live_status: \"{verdict.stage3_live_status}\"",
+        "  stage3_unavailable_reason: {cg_rsn}",
+        "  warm_attach_ms: {sample.warm_attach_ms}",
+        "  decl_lookup_p95_us: {sample.decl_lookup_p95_us}",
+        "  inline_body_loads: {sample.inline_body_loads}",
+        "  blocked_foreign_resets: {sample.blocked_foreign_resets}",
+        "  leaked_fds: {sample.leaked_fds}",
+        "  leaked_map_handles: {sample.leaked_map_handles}",
+        "  corrupt_rejected: {sample.corrupt_rejected}",
+        "  bootstrap_fallback_parity: {sample.bootstrap_fallback_parity}"
+    ]
+    lines.join("\n")
+
+pub fn shm_cache_memory_to_peer_v2_sdn_v1(
+    base_sample: CarbonMemoryQualSampleV1,
+    base_verdict: CarbonMemoryQualVerdictV1,
+    activation: DriverMemoryActivationPolicyV1,
+    shm_sample: ShmCacheMemorySampleV1,
+    shm_verdict: ShmCacheMemoryVerdictV1
+) -> text:
+    val base_sdn = carbon_memory_qual_to_peer_v2_sdn_v1(base_sample, base_verdict, activation)
+    val mc_str = if shm_sample.mapped_cache_available: "{shm_sample.mapped_cache_kib}" else: "null"
+    val mc_rsn = if shm_sample.mapped_cache_available: "\"\"" else: "\"{shm_sample.mapped_cache_unavailable_reason}\""
+    val cg_rsn = if shm_verdict.stage3_live_status == "unavailable": "\"{shm_verdict.stage3_unavailable_reason}\"" else: "\"\""
+    var extra: [text] = [
+        base_sdn,
+        "  mapped_cache_kib: {mc_str}",
+        "  mapped_cache_unavailable_reason: {mc_rsn}",
+        "  mapped_private_dirty_kib: {shm_sample.mapped_private_dirty_kib}",
+        "  warm_attach_ms: {shm_sample.warm_attach_ms}",
+        "  decl_lookup_p95_us: {shm_sample.decl_lookup_p95_us}",
+        "  leaked_map_handles: {shm_sample.leaked_map_handles}",
+        "  inline_body_loads: {shm_sample.inline_body_loads}",
+        "  blocked_foreign_resets: {shm_sample.blocked_foreign_resets}",
+        "  leaked_fds: {shm_sample.leaked_fds}",
+        "  shm_overall_verdict: \"{shm_verdict.overall_verdict}\"",
+        "  stage3_live_status: \"{shm_verdict.stage3_live_status}\"",
+        "  stage3_unavailable_reason: {cg_rsn}"
+    ]
+    extra.join("\n")
+
+export ShmCacheMemoryThresholdsV1, ShmCacheMemorySampleV1, ShmCacheMemoryVerdictV1
+export shm_cache_memory_thresholds_default_v1, adjudicate_shm_cache_memory_v1
+export shm_cache_memory_to_sdn_v1, shm_cache_memory_to_peer_v2_sdn_v1
