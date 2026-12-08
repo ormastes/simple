@@ -214,3 +214,9 @@ Remaining:
   with and without the band restore — unaudited, possibly the same clobber class.
 
 Status: `open`.
+
+
+## 2026-12-08 — ARM64 Linux P3 audit (a3-6)
+
+- Verified on ARM64 Linux (`--mode=interpreter`): `dirty_rect_spec.spl` `34/34 PASS`, `dirty_rect_checkpoint_spec.spl` `6/6 PASS`, `host_chrome_dirty_rect_repro_spec.spl` `1/1 PASS`, `reflink_test.spl` `8/8 PASS`.
+- Remaining mixed compositor files (`simple_gui_hosted_wm.spl`, `simple_web_qemu_panel.spl`, `headless_display_adapter.spl`), `nvme-fw` `test_fw.spl`, and Lean/SimpleOS sysroot checks remain `open`.

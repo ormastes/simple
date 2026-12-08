@@ -614,7 +614,7 @@ pub fn gui_session_content_frame_on_backend(
             scene_revision, content_revision, backend, "", "empty-target")
     val cpu_lane = _gui_is_cpu_lane(backend)
     val engine = match _gui_create_content_engine(width, height, backend, cpu_lane):
-        Ok(created): created
+        Ok(created): _gui_adopt_spare_fonts(created)
         Err(reason):
             return _gui_empty_backend_frame(
                 window_id, parent_window_id, offset_x, offset_y, width, height,
@@ -624,6 +624,8 @@ pub fn gui_session_content_frame_on_backend(
         engine, session, window_id, parent_window_id, offset_x, offset_y,
         width, height, scene_revision, content_revision, images, backend, cpu_lane)
     var used = out.engine
+    if out.engine_ok:
+        used = _gui_park_spare_fonts(used)
     used.shutdown()
     out.frame
 
@@ -1351,12 +1353,34 @@ struct _GuiDamageReplayOutcome:
 # No cached pixel arrays are retained; each window owns at most one
 # persistent Engine2D surface inside the 8K total pixel budget.
 var _gui_content_targets: [GuiContentPersistentTarget] = []
+var _gui_spare_fonts: Engine2DFontOwner = Engine2DFontOwner(active: [])
 var _gui_content_target_seq: i64 = 0
 var _gui_content_render_count: i64 = 0
 var _gui_content_hit_count: i64 = 0
 var _gui_content_damage_mode: i64 = DAMAGE_PLAN_NONE
 var _gui_content_damage_rects: [i64] = []
 var _gui_content_local_replay_count: i64 = 0
+
+fn _gui_adopt_spare_fonts(engine: Engine2D) -> Engine2D:
+    """Adopt the shared one-shot/evicted font owner so repeated CPU renders
+    reuse the loaded face and glyph atlas instead of rebuilding ~16-20 MB per
+    frame under compiled lanes."""
+    var adopted = engine
+    if _gui_spare_fonts.active.len() > 0:
+        adopted.adopt_font_owner(_gui_spare_fonts)
+        _gui_spare_fonts = Engine2DFontOwner(active: [])
+    adopted
+
+fn _gui_park_spare_fonts(engine: Engine2D) -> Engine2D:
+    """Detach and keep a healthy engine's font owner before shutdown."""
+    var parked = engine
+    val owner = parked.take_font_owner()
+    if owner.active.len() > 0:
+        _gui_spare_fonts = owner
+    parked
+
+pub fn gui_content_has_spare_font_owner() -> bool:
+    _gui_spare_fonts.active.len() > 0
 
 fn _gui_content_target_live_pixels() -> i64:
     var total: i64 = 0
@@ -1381,6 +1405,7 @@ fn _gui_content_target_evict(index: i64):
         return
     var retired = _gui_content_targets[index]
     _gui_content_targets.remove(index)
+    retired.engine = _gui_park_spare_fonts(retired.engine)
     retired.engine.shutdown()
 
 fn _gui_content_target_evict_other_sizes(window_id: text, width: i32, height: i32, backend: text):
@@ -1401,6 +1426,7 @@ pub fn gui_content_frame_invalidate(window_id: text):
 pub fn gui_content_frame_cache_clear():
     while _gui_content_targets.len() > 0:
         _gui_content_target_evict(_gui_content_targets.len() - 1)
+    _gui_spare_fonts = Engine2DFontOwner(active: [])
     _gui_content_target_seq = 0
     _gui_content_render_count = 0
     _gui_content_hit_count = 0
@@ -1824,7 +1850,7 @@ fn gui_session_content_frame(
             break
         _gui_content_target_evict(oldest)
 
-    var engine = Engine2D.create_with_backend(width, height, backend)
+    var engine = _gui_adopt_spare_fonts(Engine2D.create_with_backend(width, height, backend))
     engine.clear(gui_content_frame_clear_color())
     val rendered = _gui_render_full_composition_to_target(
         engine, composition, false, images)
@@ -1859,6 +1885,7 @@ export gui_content_frame_cache_clear, gui_content_frame_invalidate, gui_content_
 export gui_content_frame_render_count, gui_content_frame_cache_pixels
 export gui_content_frame_damage_mode, gui_content_frame_damage_rects
 export gui_content_frame_local_replay_count
+export gui_content_has_spare_font_owner
 export GuiRetainedRenderSession
 export GuiContentBackendFrame
 export gui_session_content_frame, gui_session_content_frame_on_backend

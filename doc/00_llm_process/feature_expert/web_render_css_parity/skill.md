@@ -7331,7 +7331,7 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
   fractional content) still misses that fraction.
 - **Trap:** an absolutely positioned `<details>` with no width wraps
   `Disclosure widget` onto two lines in Simple (Chrome: one line). The spec
-  sets `width:380px`; TODO 546.
+  sets `width:380px`; TODO 546 (fixed 2026-12-08: `_lay_flex_item_max_content_width_inner` and `inline_line_exact_milli` now include `<summary>` disclosure marker width; pinned by `summary_disclosure_marker_chrome159_spec.spl` AC-5).
 - **Pin:** `test/01_unit/browser_engine/marker_pen_phase_chrome159_spec.spl`
   (AC-1 summaries at 16/20/24/13 px, AC-2 ol markers at 16/20 px plus li
   text guards). Base 0/2 (AC-1: 11 of 16 windows off, AC-2: 6 of 12), head 2/2.
