@@ -8,7 +8,7 @@ use app.debug_broker.ids.{QualifiedSessionId}
 use app.debug_broker.state.{SessionRecordV1, SessionStateV1, TargetStateV1, record_new, record_on_stop, record_on_resume}
 use app.debug_broker.protocol_v1.{BrokerRequestV1, BrokerStatusV1, broker_request_v1, request_encode}
 use app.debug_broker.backend.{SessionObservationV1, BrokerBackendV1, observation_v1}
-use app.debug_broker.owner.{BrokerOwnerV1, owner_start, owner_handle, owner_run, owner_handle_raw}
+use app.debug_broker.owner.{BrokerOwnerV1, owner_start, owner_handle_b, owner_run_b, owner_handle_raw_b}
 
 fn rec_at(id: QualifiedSessionId, stops: i64, cursor: i64) -> SessionRecordV1:
     var r = record_new(id, "fake", 1)
@@ -57,7 +57,7 @@ fn fresh_owner() -> BrokerOwnerV1:
 describe "debug broker owner loop":
     it "mints non-recycled sids d1 then d2 on launch":
         val b = FakeBackendV1()
-        val run = owner_run(fresh_owner(), b, [req("r1", "launch", "", 0, 0), req("r2", "launch", "", 0, 0)], 10)
+        val run = owner_run_b(fresh_owner(), b, [req("r1", "launch", "", 0, 0), req("r2", "launch", "", 0, 0)], 10)
         expect(run.replies.len()).to_equal(2)
         match run.replies[0].record:
             case Some(r): expect(r.id.sid).to_equal("d1")
@@ -69,106 +69,106 @@ describe "debug broker owner loop":
 
     it "replays the recorded reply for a repeated request id without calling the backend":
         val b = FakeBackendV1()
-        val o1 = owner_run(fresh_owner(), b, [req("r1", "launch", "", 0, 0)], 10).owner
-        val a = owner_handle(o1, b, req("m1", "resume", "d1", 1, 0), 11)
-        val again = owner_handle(a.owner, b, req("m1", "resume", "d1", 1, 0), 12)
+        val o1 = owner_run_b(fresh_owner(), b, [req("r1", "launch", "", 0, 0)], 10).owner
+        val a = owner_handle_b(o1, b, req("m1", "resume", "d1", 1, 0), 11)
+        val again = owner_handle_b(a.owner, b, req("m1", "resume", "d1", 1, 0), 12)
         expect(b.resume_calls).to_equal(1)
         expect(again.reply.request_id).to_equal("m1")
         expect(again.reply.observed_at).to_equal(a.reply.observed_at)
 
     it "reports a conflict when a request id is reused with another payload":
         val b = FakeBackendV1()
-        val o1 = owner_run(fresh_owner(), b, [req("r1", "launch", "", 0, 0)], 10).owner
-        val a = owner_handle(o1, b, req("m1", "resume", "d1", 1, 0), 11)
-        val c = owner_handle(a.owner, b, req("m1", "close", "d1", 1, 0), 12)
+        val o1 = owner_run_b(fresh_owner(), b, [req("r1", "launch", "", 0, 0)], 10).owner
+        val a = owner_handle_b(o1, b, req("m1", "resume", "d1", 1, 0), 11)
+        val c = owner_handle_b(a.owner, b, req("m1", "close", "d1", 1, 0), 12)
         expect(c.reply.status == BrokerStatusV1.Error).to_equal(true)
         expect(b.resume_calls).to_equal(1)
 
     it "answers stale_stop with the current state and does not touch the backend":
         val b = FakeBackendV1(stop_gen: 1)
-        val o1 = owner_run(fresh_owner(), b, [req("r1", "launch", "", 0, 0), req("o1", "observe", "d1", 1, 0)], 10).owner
-        val s = owner_handle(o1, b, req("m1", "resume", "d1", 1, 0), 11)
+        val o1 = owner_run_b(fresh_owner(), b, [req("r1", "launch", "", 0, 0), req("o1", "observe", "d1", 1, 0)], 10).owner
+        val s = owner_handle_b(o1, b, req("m1", "resume", "d1", 1, 0), 11)
         expect(s.reply.status == BrokerStatusV1.StaleStop).to_equal(true)
         expect(s.reply.request_id).to_equal("m1")
         match s.reply.record:
             case Some(r): expect(r.stop_generation).to_equal(1)
             case None: expect("no record").to_equal("")
         expect(b.resume_calls).to_equal(0)
-        val ok = owner_handle(s.owner, b, req("m2", "resume", "d1", 1, 1), 12)
+        val ok = owner_handle_b(s.owner, b, req("m2", "resume", "d1", 1, 1), 12)
         expect(ok.reply.status == BrokerStatusV1.Ok).to_equal(true)
         expect(b.resume_calls).to_equal(1)
 
     it "marks sessions Lost on restart, answers owner_lost to a stale incarnation, never recycles sids":
         val b = FakeBackendV1()
-        val o1 = owner_run(fresh_owner(), b, [req("r1", "launch", "", 0, 0)], 10).owner
+        val o1 = owner_run_b(fresh_owner(), b, [req("r1", "launch", "", 0, 0)], 10).owner
         val o2 = owner_start("host", o1.incarnation, o1.sid_counter, o1.records, 20, 64, 3)
         expect(o2.incarnation).to_equal(2)
-        val lost = owner_handle(o2, b, req("m1", "resume", "d1", 1, 0), 21)
+        val lost = owner_handle_b(o2, b, req("m1", "resume", "d1", 1, 0), 21)
         expect(lost.reply.status == BrokerStatusV1.OwnerLost).to_equal(true)
         expect(b.resume_calls).to_equal(0)
         match lost.reply.record:
             case Some(r): expect(r.session == SessionStateV1.Lost).to_equal(true)
             case None: expect("no record").to_equal("")
-        val next = owner_handle(lost.owner, b, req("r2", "launch", "", 0, 0), 22)
+        val next = owner_handle_b(lost.owner, b, req("r2", "launch", "", 0, 0), 22)
         match next.reply.record:
             case Some(r): expect(r.id.sid).to_equal("d2")
             case None: expect("no record").to_equal("")
 
     it "records a backend failure and never re-executes it on resubmit":
         val b = FakeBackendV1(fail_resume: true)
-        val o1 = owner_run(fresh_owner(), b, [req("r1", "launch", "", 0, 0)], 10).owner
-        val a = owner_handle(o1, b, req("m1", "resume", "d1", 1, 0), 11)
+        val o1 = owner_run_b(fresh_owner(), b, [req("r1", "launch", "", 0, 0)], 10).owner
+        val a = owner_handle_b(o1, b, req("m1", "resume", "d1", 1, 0), 11)
         expect(a.reply.status == BrokerStatusV1.Error).to_equal(true)
         expect(a.reply.reason).to_equal("hardware busy")
-        val again = owner_handle(a.owner, b, req("m1", "resume", "d1", 1, 0), 12)
+        val again = owner_handle_b(a.owner, b, req("m1", "resume", "d1", 1, 0), 12)
         expect(again.reply.reason).to_equal("hardware busy")
         expect(b.resume_calls).to_equal(1)
 
     it "rejects an unknown session":
         val b = FakeBackendV1()
-        val s = owner_handle(fresh_owner(), b, req("m1", "observe", "d9", 1, 0), 11)
+        val s = owner_handle_b(fresh_owner(), b, req("m1", "observe", "d9", 1, 0), 11)
         expect(s.reply.status == BrokerStatusV1.Error).to_equal(true)
 
     it "wait polls observe until the cursor advances":
         val b = FakeBackendV1(advance_on_observe: 3)
-        val o1 = owner_run(fresh_owner(), b, [req("r1", "launch", "", 0, 0)], 10).owner
-        val w = owner_handle(o1, b, req("w1", "wait", "d1", 1, 0), 11)
+        val o1 = owner_run_b(fresh_owner(), b, [req("r1", "launch", "", 0, 0)], 10).owner
+        val w = owner_handle_b(o1, b, req("w1", "wait", "d1", 1, 0), 11)
         expect(w.reply.status == BrokerStatusV1.Ok).to_equal(true)
         expect(w.reply.cursor).to_equal(7)
         expect(b.observe_calls).to_equal(3)
 
     it "wait times out with the sampled cursor and a next hint":
         val b = FakeBackendV1()
-        val o1 = owner_run(fresh_owner(), b, [req("r1", "launch", "", 0, 0)], 10).owner
-        val w = owner_handle(o1, b, req("w1", "wait", "d1", 1, 0), 11)
+        val o1 = owner_run_b(fresh_owner(), b, [req("r1", "launch", "", 0, 0)], 10).owner
+        val w = owner_handle_b(o1, b, req("w1", "wait", "d1", 1, 0), 11)
         expect(w.reply.status == BrokerStatusV1.Ok).to_equal(true)
         expect(w.reply.next_hint).to_equal("simple debug wait host/d1 --after 0 --timeout 5s")
         expect(b.observe_calls).to_equal(3)
 
     it "close marks the session closed and further mutations are rejected":
         val b = FakeBackendV1()
-        val o1 = owner_run(fresh_owner(), b, [req("r1", "launch", "", 0, 0)], 10).owner
-        val c = owner_handle(o1, b, req("c1", "close", "d1", 1, 0), 11)
+        val o1 = owner_run_b(fresh_owner(), b, [req("r1", "launch", "", 0, 0)], 10).owner
+        val c = owner_handle_b(o1, b, req("c1", "close", "d1", 1, 0), 11)
         match c.reply.record:
             case Some(r): expect(r.session == SessionStateV1.Closed).to_equal(true)
             case None: expect("no record").to_equal("")
-        val after = owner_handle(c.owner, b, req("m1", "resume", "d1", 1, 0), 12)
+        val after = owner_handle_b(c.owner, b, req("m1", "resume", "d1", 1, 0), 12)
         expect(after.reply.status == BrokerStatusV1.Error).to_equal(true)
 
     it "list reports qualified ids and ping reports the incarnation":
         val b = FakeBackendV1()
-        val run = owner_run(fresh_owner(), b, [req("r1", "launch", "", 0, 0), req("l1", "list", "", 0, 0), req("p1", "ping", "", 0, 0)], 10)
+        val run = owner_run_b(fresh_owner(), b, [req("r1", "launch", "", 0, 0), req("l1", "list", "", 0, 0), req("p1", "ping", "", 0, 0)], 10)
         expect(run.replies[1].reason).to_equal("host/d1")
         expect(run.replies[2].reason).to_equal("incarnation=1")
 
     it "answers validation failures from a raw spool request without calling the backend":
         val b = FakeBackendV1()
         val bad = request_encode(req("m1", "resume", "d1", 1, -1))
-        val s = owner_handle_raw(fresh_owner(), b, bad, 11)
+        val s = owner_handle_raw_b(fresh_owner(), b, bad, 11)
         expect(s.reply.status == BrokerStatusV1.Error).to_equal(true)
         var other = request_encode(req("m2", "ping", "", 0, 0))
         other.fields["broker_protocol"] = "debug-broker-v2"
-        val v = owner_handle_raw(fresh_owner(), b, other, 11)
+        val v = owner_handle_raw_b(fresh_owner(), b, other, 11)
         expect(v.reply.status == BrokerStatusV1.VersionUnsupported).to_equal(true)
-        val good = owner_handle_raw(fresh_owner(), b, request_encode(req("m3", "ping", "", 0, 0)), 11)
+        val good = owner_handle_raw_b(fresh_owner(), b, request_encode(req("m3", "ping", "", 0, 0)), 11)
         expect(good.reply.status == BrokerStatusV1.Ok).to_equal(true)
