@@ -117,7 +117,11 @@ from denying or changing unrelated work. The multi-binding core remains
 available for a trusted multi-repository resolver. Status exposes only that
 binding's jobs, pending count, and oldest pending age computed from the
 durable initial admission timestamp (not the latest retry timestamp).
-A backward clock sample fails the status calculation. This version of the
-draft queue encoding includes `admitted_at`; no previously deployed queue
-format is claimed migrated. Operator replay, retention and deployed
+A backward clock sample fails the status calculation. Wire v2 adds `admitted_at`. The strict decoder accepts canonical v1 bytes and
+revalidates them using the original schema; only the next mutating CAS writes
+v2. A never-claimed legacy job retains its provable initial `not_before`;
+other legacy admission ages are unknown rather than fabricated from retry time.
+Status reports unknown count and null overall oldest age when any pending age
+is unknown. A pinned v1 in-flight fixture verifies identity, fence and lease
+survive the format transition. No deployed migration receipt is claimed. Operator replay, retention and deployed
 supervision/restore qualification remain open.

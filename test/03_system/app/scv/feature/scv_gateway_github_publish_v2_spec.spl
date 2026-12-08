@@ -697,6 +697,30 @@ describe "SCV GitHub gateway publication preparation v2":
         expect(ref_code).to_equal(1)
         _gh_pub_cleanup_v2(fixture)
 
+    it "migrates a legacy durable queue only through the next fenced CAS":
+        val fixture = _gh_pub_fixture_v2()
+        val legacy = file_read("test/fixtures/scv/gateway_queue_v1_inflight.sdn")
+        val saved = db_store_commit_strict(fixture.source, "", sha256_text(legacy), legacy, "gateway-publish-work")
+        expect(saved.code).to_equal("ok")
+        val before = scv_gateway_queue_store_open_v1(fixture.source).unwrap()
+        expect(before.head).to_equal(saved.head)
+        val prior = before.queue.jobs[0]
+        expect(prior.fence).to_equal(1)
+        expect(db_store_read(fixture.source, "gateway-publish-work").state).to_equal(legacy)
+        val claimed = scv_gateway_queue_store_claim_scoped_v1(fixture.source, before.head, 15, 5, "worker-new", 1,
+            \repository, principal: repository == "repo-a" and principal == "queue-owner").unwrap()
+        val job = claimed.job.unwrap()
+        expect(job.key).to_equal(prior.key)
+        expect(job.state).to_equal("lease_reconcile")
+        expect(job.fence).to_equal(2)
+        expect(job.admitted_at).to_equal(-1)
+        expect(db_store_read(fixture.source, "gateway-publish-work").state).to_contain("version: 2")
+        val after = scv_gateway_queue_store_open_v1(fixture.source).unwrap()
+        expect(after.head).to_equal(claimed.head)
+        expect(after.queue.jobs[0].content_sha256).to_equal(prior.content_sha256)
+        expect(after.queue.jobs[1].admitted_at).to_equal(12)
+        _gh_pub_cleanup_v2(fixture)
+
     it "restores a prepared envelope above the HTTP-only file-count limit":
         val fixture = _gh_pub_fixture_v2(257)
         val bare_read = \pol, rreq: _gh_pub_bare_git_read_v2(fixture.remote, pol, rreq)

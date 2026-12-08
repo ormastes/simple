@@ -6,6 +6,7 @@ use app.scv.gateway_publish_queue_commands_v1.{scv_gateway_queue_status_fields_v
 use std.common.crypto.sha256.{sha256_text}
 use std.common.sdn.value.{SdnValue}
 use std.common.sdn.encode.{sdn_encode_canonical}
+use std.io_runtime.{file_read}
 
 fn setup_gateway_queue_prepared(repository_id: text, request_id: text) -> ScvGatewayGithubPublishResultV2:
     val hash = sha256_text("{repository_id}/{request_id}")
@@ -32,6 +33,32 @@ describe "SCV local gateway publish queue v1":
         colliding.topic_ref = prepared.topic_ref
         expect(scv_gateway_queue_enqueue_v1(queue, colliding, 10).is_err()).to_equal(true)
         expect(scv_gateway_queue_enqueue_v1(queue, prepared, -1).is_err()).to_equal(true)
+
+    it "reopens exact legacy in-flight wire without inventing a timestamp":
+        val legacy = file_read("test/fixtures/scv/gateway_queue_v1_inflight.sdn")
+        expect(sha256_text(legacy)).to_equal("769834a7a0fd5db466d0c62a67b522ed2ee95c67d40925045ea6e78c3c8dae7d")
+        val queue = scv_gateway_queue_decode_v1(legacy).unwrap()
+        expect(queue.jobs.len()).to_equal(2)
+        val inflight = queue.jobs[0]
+        expect(inflight.request_id).to_equal("request-legacy")
+        expect(inflight.state).to_equal("lease_publish")
+        expect(inflight.lease_owner).to_equal("worker-old")
+        expect(inflight.fence).to_equal(1)
+        expect(inflight.lease_until).to_equal(15)
+        expect(inflight.admitted_at).to_equal(-1)
+        expect(queue.jobs[1].admitted_at).to_equal(12)
+        val status = scv_gateway_queue_status_fields_v1(queue, "repo-a", "queue-owner", 20).unwrap()
+        expect(status["unknown_pending_age_count"]).to_equal(SdnValue.Int(1))
+        expect(status["oldest_pending_age_seconds"]).to_equal(SdnValue.Null)
+        expect(status["oldest_known_pending_age_seconds"]).to_equal(SdnValue.Int(8))
+        val migrated = scv_gateway_queue_encode_v1(queue).unwrap()
+        expect(migrated).to_contain("version: 2")
+        expect(migrated).to_contain("admitted_at: null")
+        val reopened = scv_gateway_queue_decode_v1(migrated).unwrap()
+        expect(reopened.jobs[0].key).to_equal(inflight.key)
+        expect(reopened.jobs[0].fence).to_equal(1)
+        expect(reopened.jobs[0].lease_until).to_equal(15)
+        expect(scv_gateway_queue_decode_v1(legacy.replace("version: 1", "version: 2")).is_err()).to_equal(true)
 
     it "host scope leaves other principals unchanged and reports durable admission age":
         val first = setup_gateway_queue_prepared("repo-a", "request-1")
