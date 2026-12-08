@@ -953,6 +953,58 @@ impl RenderBackend for SoftwareBackend:
     me read_pixels() -> [u32]:
         _sw_snapshot_buffer(self.buf, self.w * self.h)
 
+    me read_pixels_damaged(max_rects: i32) -> [u32]:
+        """Damage-driven readback into a frame-persistent mirror.
+
+        Unlike read_pixels(), which walks all w*h pixels every frame, this
+        refreshes only the damaged rects of a mirror retained across frames.
+        The mirror is seeded in full the first time (and on any surface resize),
+        so the very first call costs exactly what read_pixels() costs.
+
+        CALLER CONTRACT: the returned array is the backend's own mirror, not a
+        fresh copy (that is the entire point -- see read_pixels() if you need
+        an independent snapshot). Treat it as read-only and valid only until
+        the next read_pixels_damaged()/shutdown() call.
+        """
+        val pixel_count = self.w * self.h
+        if pixel_count <= 0:
+            return []
+        if not self.mirror_valid or self.mirror.len() != pixel_count:
+            var seed: [u32] = [0; pixel_count]
+            var s = 0
+            while s < pixel_count:
+                seed[s] = self.buf[s]
+                s = s + 1
+            self.mirror = seed
+            self.mirror_valid = true
+            return self.mirror
+        val rects = self.damage_rects(max_rects)
+        val rect_count = rects.len() / 4
+        var r = 0
+        while r < rect_count:  # cpu-lane-loop-ok: walks the damage-rect list (4 ints per rect), bounded by rect count, not pixels
+            val o = r * 4
+            val rx = rects[o]
+            val ry = rects[o + 1]
+            val rw = rects[o + 2]
+            val rh = rects[o + 3]
+            var row = 0
+            while row < rh:  # cpu-lane-loop-ok: one iteration per damaged-rect row; the per-row span copy is the annotated bulk body
+                val base = (ry + row) * self.w + rx
+                var c = 0
+                # cpu-lane-loop-ok: per-damaged-row span copy; this IS the bulk
+                # idiom for the boxed-pixel buffer (8 B/px, no memcpy available)
+                while c < rw:
+                    self.mirror[base + c] = self.buf[base + c]
+                    c = c + 1
+                row = row + 1
+            r = r + 1
+        self.mirror
+
+    me invalidate_damage_mirror():
+        """Drop the frame-persistent mirror; the next damaged read reseeds."""
+        self.mirror = []
+        self.mirror_valid = false
+
     me read_pixels_with_source() -> Engine2DReadback:
         engine2d_readback_rows(_sw_snapshot_buffer(self.buf, self.w * self.h), self.w.to_i64(),
                                readback_source_label(ReadbackSource.CpuMirror), 0, 0)
@@ -2293,53 +2345,6 @@ impl SoftwareBackend:
             i = i + 1
         true
 
-    me read_pixels_damaged(max_rects: i32) -> [u32]:
-        """Damage-driven readback into a frame-persistent mirror.
-
-        Unlike read_pixels(), which walks all w*h pixels every frame, this
-        refreshes only the damaged rects of a mirror retained across frames.
-        The mirror is seeded in full the first time (and on any surface resize),
-        so the very first call costs exactly what read_pixels() costs.
-
-        CALLER CONTRACT: the returned array is the backend's own mirror, not a
-        fresh copy (that is the entire point -- see read_pixels() if you need
-        an independent snapshot). Treat it as read-only and valid only until
-        the next read_pixels_damaged()/shutdown() call.
-        """
-        val pixel_count = self.w * self.h
-        if pixel_count <= 0:
-            return []
-        if not self.mirror_valid or self.mirror.len() != pixel_count:
-            var seed: [u32] = [0; pixel_count]
-            var s = 0
-            while s < pixel_count:
-                seed[s] = self.buf[s]
-                s = s + 1
-            self.mirror = seed
-            self.mirror_valid = true
-            return self.mirror
-        val rects = self.damage_rects(max_rects)
-        val rect_count = rects.len() / 4
-        var r = 0
-        while r < rect_count:  # cpu-lane-loop-ok: walks the damage-rect list (4 ints per rect), bounded by rect count, not pixels
-            val o = r * 4
-            val rx = rects[o]
-            val ry = rects[o + 1]
-            val rw = rects[o + 2]
-            val rh = rects[o + 3]
-            var row = 0
-            while row < rh:  # cpu-lane-loop-ok: one iteration per damaged-rect row; the per-row span copy is the annotated bulk body
-                val base = (ry + row) * self.w + rx
-                var c = 0
-                # cpu-lane-loop-ok: per-damaged-row span copy; this IS the bulk
-                # idiom for the boxed-pixel buffer (8 B/px, no memcpy available)
-                while c < rw:
-                    self.mirror[base + c] = self.buf[base + c]
-                    c = c + 1
-                row = row + 1
-            r = r + 1
-        self.mirror
-
     me read_damage_pixels_packed(max_rects: i32) -> SoftwareBackendPackedDamage:
         """Pack only the canonical dirty rectangle rows, in plan order.
 
@@ -2472,13 +2477,7 @@ impl SoftwareBackend:
 
     me invalidate_mirror():
         """Drop the frame-persistent mirror; the next damaged read reseeds."""
-        self.mirror = []
-        self.mirror_valid = false
-
-    me invalidate_damage_mirror():
-        """Engine2DExtended-shaped alias: some owners hold the SoftwareBackend
-        directly (not via CpuBackend) and call the trait-default name."""
-        self.invalidate_mirror()
+        self.invalidate_damage_mirror()
 
     me sw_set_pixel(x: i32, y: i32, color: u32):
         if x < 0 or y < 0 or x >= self.w or y >= self.h:

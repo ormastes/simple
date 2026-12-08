@@ -237,3 +237,12 @@ WP-B..WP-H remain open feature work. Status: still OPEN, accurately headed.
 - **Status:** `open`
 - `test/01_unit/compiler/resource/resource_decl_spec.spl` (WP-A parser): 18/18 PASS (`--mode=interpreter`).
 - `test/01_unit/compiler/resource/resource_sffi_pilot_spec.spl` (`--mode=interpreter`): parses and executes 4 examples, all 4 FAIL (`0/4` passed) because WP-H generated wrapper methods (`File.open`/`close`, etc.) and `*R` RC lowering remain unimplemented.
+
+## 2026-12-08 ARM64 verification (FIX-P2-OPEN-2)
+
+- **Status:** `open` (pure-Simple compiler WP-A..WP-E/G/H-pilot/I/K unit specs pass, but `resource_sffi_pilot_spec.spl` fails `0/4` under the Dec 5 Rust seed interpreter with `unknown static method open on class File/Image/CudaPrimaryContext/AtomicCounter` and contains `assert_true(false)` / mixed compile-time assertions requiring Stage-3 self-host and negative-compile test splitting).
+- `test/01_unit/compiler/resource/resource_decl_spec.spl` (`--mode=interpreter`): **18/18 PASS**.
+- `test/01_unit/compiler/resource/resource_wrapper_gen_spec.spl` (`--mode=interpreter`): **7/7 PASS**.
+- `test/01_unit/compiler/resource/resource_sffi_synth_spec.spl` (`--mode=interpreter`): **13/13 PASS**.
+- `test/01_unit/compiler/resource/resource_sffi_lowering_spec.spl` (`--mode=interpreter`): **9/9 PASS**.
+- `test/01_unit/compiler/resource/resource_sffi_pilot_spec.spl` (`--mode=interpreter`): **0/4 FAIL**.
