@@ -143,3 +143,16 @@ rejects the current owner's stale fence; it does not exercise durable CAS or
 remote operations. The existing queue SSpec imports the old facade and
 passes the result directly to enqueue, so native execution of that SSpec
 also gates compatibility across the new boundary.
+
+The reduced contract probe **built and executed** from source
+`407807852604dc1467b059d101c2cc38fc81d8d9` using the admitted attempt-4
+compiler SHA-256 `5113610940bf2fc94e281a7a19d63059b4997d86a552476ca5795861e82d4e20`.
+Build exit 0, probe SHA-256
+`cf6e46b31fd243f3c61534ffafc35b697dd335114054dd774a8c4355ba2ee0fe`,
+run exit 0. Actual output: `PASS gateway_queue_model_native_probe: immutable
+identity, wire recovery, fencing, exact observation, base conflict`.
+Build log SHA-256 `5911b84739199d13df5e7bd0e679f83bd3a3963833a43babddbe58d1c5df29bb`;
+run log SHA-256 `e4a2c743d4503f3bf2b107f25851f210ced9dfbf8dbfe5551921152e4edef23d`.
+The executable includes the pre-expiry and stale-fence/current-owner tests.
+This qualifies the standalone transition/codec scenario only, not the
+provider facade, store CAS persistence, worker crashes or live delivery.
