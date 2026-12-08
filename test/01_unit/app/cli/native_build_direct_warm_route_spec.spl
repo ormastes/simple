@@ -42,3 +42,29 @@ describe "ordinary direct native-build warm lifecycle":
         expect(owner).to_contain("native_build_cache_admission_restore_v1(plan)")
         expect(owner.contains("_native_build_preclosure_warm_valid_v1")).to_equal(false)
         expect(owner.contains("compiler_source_authority_acquire_v1")).to_equal(false)
+
+    it "attributes direct receipt work through the opt-in monotonic span facade":
+        step("time only performed direct-route operations, with no new timing authority")
+        val owner = file_read("src/app/cli/native_build_direct_warm_v1.spl")
+        for phase in ["producer", "authority_open", "env_bind", "policy", "cache_lease",
+                "lookup_restore", "compile", "receipt_finish", "lease_release", "env_restore",
+                "cache_admit", "cache_apply", "cache_restore"]:
+            expect(owner).to_contain("native_build_coordinator_span_end_v1(\"direct_warm_{phase}\"")
+        val trace = file_read("src/compiler/80.driver/driver_log_helpers.spl")
+        expect(trace).to_contain("if build_trace_enabled(): time_now_monotonic_ms() else: -1")
+        expect(trace).to_contain("if start_ms >= 0:")
+        step("split existing receipt authority operations in their original order")
+        val receipt = file_read("src/app/cli/native_build_warm_receipt.spl")
+        val finish = receipt.substring(receipt.index_of("pub fn native_build_warm_receipt_finish_with_counters_v1("))
+        var prior = -1
+        for phase in ["runtime_validate", "candidate_read", "source_validate", "input_validate",
+                "artifact_copy_verify", "receipt_write", "disk_bound", "cleanup"]:
+            val index = finish.index_of("native_build_coordinator_span_end_v1(\"warm_finish_{phase}\"")
+            expect(index > prior).to_equal(true)
+            prior = index
+        expect(finish).to_contain("if copy_start_ms >= 0:")
+        expect(finish).to_contain("if disk_bound_start_ms >= 0:")
+        expect(finish).to_contain("if runtime_start_ms >= 0:")
+        expect(finish).to_contain("output_bytes = file_size_signed(state.output_path)")
+        expect(finish).to_contain("removed_files={swept}")
+        expect(finish).to_contain("counters.disk_input_hashes - state.counters.disk_input_hashes")
