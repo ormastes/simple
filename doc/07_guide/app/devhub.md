@@ -29,7 +29,13 @@ also works with `itf` substituted for `devhub`.
 Launch the desktop dashboard with `bin/devhub --gui`. It binds only to
 `127.0.0.1` (port `8765` by default) and opens the repo-managed Electron shell.
 Use `--browser` to open the system browser instead, or `--port N` to choose a
-different unprivileged port. The GUI is a read-only command dashboard;
+different unprivileged port. For a foreground, supervised local process on POSIX, run
+`bin/devhub --gui --headless --port 8765`; it keeps the same loopback binding
+and does not launch a desktop/browser process. The wrapper execs the runtime
+so its PID and signal lifetime are preserved, and streams diagnostics. Readiness is reported after
+binding, and `GET /api/status` checks the read-only dashboard. This is **not**
+an authenticated team server; remote binding, TLS and project grants are
+separate release gates. The GUI is a read-only command dashboard;
 credentialed backend operations remain explicit terminal commands.
 It uses the registered Simple OS `fluid_light` default: the light, macOS-like
 liquid-glass package compiled from `config/themes/raw/fluid_os/DESIGN.md`.

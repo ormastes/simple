@@ -2,7 +2,12 @@
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/devhub-launch-modes.XXXXXX")
-trap 'rm -rf "$WORK"' EXIT HUP INT TERM
+probe_pid=""
+cleanup() {
+  if [ -n "$probe_pid" ]; then kill "$probe_pid" 2>/dev/null || :; wait "$probe_pid" 2>/dev/null || :; fi
+  rm -rf "$WORK"
+}
+trap cleanup EXIT HUP INT TERM
 mkdir -p "$WORK/repo/bin" "$WORK/repo/scripts/lib"
 cp "$ROOT/bin/devhub" "$WORK/repo/bin/devhub"
 cp "$ROOT/scripts/lib/host-executable.shs" "$ROOT/scripts/lib/simple-runtime-provenance.shs" "$WORK/repo/scripts/lib/"
@@ -17,7 +22,17 @@ printf '%s\n' "$1" >>"$DEVHUB_TEST_MARKER"
 case "$1" in
   --version) printf '%s\n' 'Simple v9.9.9-test' ;;
   --help) printf '%s\n' 'simple test' ;;
-  run) shift 2; printf '<%s>\n' "$@"; exit "${DEVHUB_TEST_EXIT:-0}" ;;
+  run)
+    shift 2
+    printf '<%s>\n' "$@"
+    if [ "${DEVHUB_TEST_HOLD:-0}" = 1 ]; then
+      trap 'exit 42' TERM
+      printf '%s\n' "$$" >"$DEVHUB_TEST_PID"
+      n=0
+      while [ "$n" -lt 10 ]; do sleep 1; n=$((n + 1)); done
+      exit 43
+    fi
+    exit "${DEVHUB_TEST_EXIT:-0}" ;;
   *) exit 2 ;;
 esac
 EOF
@@ -79,6 +94,28 @@ DEVHUB_TEST_EXIT=41 invoke --mode ordinary --help
 require_status 41
 [ "$(grep -c '^run$' "$DEVHUB_TEST_MARKER")" -eq 1 ]
 grep -q 'mode=ordinary runtime=.* receipt=.* version=Simple v9.9.9-test' "$WORK/err"
+
+# A supervised POSIX GUI must exec, preserving the wrapper PID and delivering
+# TERM to the runtime. This fixture proves wrapper behavior, not TCP readiness.
+export DEVHUB_TEST_PID="$WORK/runtime.pid"
+DEVHUB_TEST_HOLD=1 sh "$WORK/repo/bin/devhub" --gui --port 9003 --headless --quiet >"$WORK/out" 2>"$WORK/err" &
+probe_pid=$!
+n=0
+while [ ! -s "$DEVHUB_TEST_PID" ] && [ "$n" -lt 5 ]; do sleep 1; n=$((n + 1)); done
+[ -s "$DEVHUB_TEST_PID" ]
+[ "$(cat "$DEVHUB_TEST_PID")" = "$probe_pid" ]
+kill -TERM "$probe_pid"
+status=0
+wait "$probe_pid" || status=$?
+probe_pid=""
+require_status 42
+grep -q 'mode=ordinary runtime=.* receipt=.* version=Simple v9.9.9-test' "$WORK/err"
+invoke --gui --headless --browser
+require_status 0
+[ ! -s "$WORK/err" ]
+invoke --gui --port --headless
+require_status 0
+[ ! -s "$WORK/err" ]
 
 # Stale hashes fail before executing the changed artifact.
 printf '\n# changed after admission\n' >>"$SIMPLE_BINARY"
