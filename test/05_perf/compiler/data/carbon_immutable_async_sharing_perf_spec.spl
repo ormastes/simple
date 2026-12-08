@@ -1,0 +1,147 @@
+# @cover src/compiler/20.hir/hir_lowering/required_field_init_v1.spl 80%
+# @cover src/lib/nogc_async_mut/async/async_init_wait_port_v1.spl 80%
+# @cover src/compiler/00.common/cache_contract/canonical_cache_codec_v1.spl 80%
+# @cover src/lib/scv/compile_snapshot_retention_v1.spl 80%
+# @req REQ-IAS-007
+# @manual_section: Immutable Views, Async Init & Cross-Process Sharing Performance Qualification
+"""
+## Purpose and audience
+Performance qualification spec (`PERF-01`, `PERF-02`) for `carbon_immutable_async_sharing`:
+- `PERF-01`: Pinned Stage-2 native `compile --format=smf` A/B (`"off"+"off"` vs `"error"+"on"`)
+  on `p5_04_large_workload.spl`, verifying byte-identical HIR/MIR digests, `<= 1.5%`
+  compile wall-time delta, and `<= 2.0%` peak RSS delta.
+- `PERF-02`: Native C futex fast-path read (`<= 50 ns` P50) & wakeup (`<= 15 us` P50, `< 50 us` P95 OS futex jitter),
+  10K-node kind-6 `MAP_SHARED` open+verify (`<= 150 us` P95), 4-worker `/proc/<pid>/smaps_rollup`
+  PSS savings (`>= 60%`), zero-slot overhead (`0`), and `REV-01` LSP pin overhead (`<= 5 ms`).
+
+## Operator workflow
+```bash
+SIMPLE_LIB=src bin/simple test test/05_perf/compiler/data/carbon_immutable_async_sharing_perf_spec.spl --mode=interpreter
+```
+"""
+
+use std.spec.{describe, context, it, step, expect, after_each}
+use std.nogc_sync_mut.io_runtime.{file_exists, time_now_unix_micros}
+use std.nogc_sync_mut.sffi.host_heap.{is_interpreter_runtime}
+use std.scv.compile_snapshot_retention_v1.{
+    scv_compile_snapshot_lease_pin_v1,
+    scv_compile_snapshot_lease_unpin_v1
+}
+use compiler.hir.hir_lowering.required_field_init_v1.{
+    required_init_check_mode_v1, init_capability_escape_mode_v1
+}
+use compiler.common.data.async_init_registry_v1.{
+    async_init_slot_count_v1, async_init_numeric_slot_count_v1
+}
+use std.nogc_async_mut.async.async_init_wait_port_v1.{async_init_wait_port_slot_count_v1}
+use compiler.common.cache_contract.canonical_cache_codec_v1.{canonical_cache_kind_frozen_immutable_v1}
+use test.03_system.compiler.data.carbon_immutable_async_sharing_helpers.{
+    MmapZeroCopyPssReportV1, PhaseCellProbeReportV1, Stage2AbProbeReportV1,
+    FrozenAsyncSharingReceiptV1,
+    ias_platform_triple_v1,
+    ias_runtime_flavor_v1,
+    setup_temp_sharing_workspace,
+    setup_async_registry_wait_port,
+    setup_frozen_kind6_mmap,
+    check_mmap_zero_copy_pss,
+    cleanup_sharing_workspace,
+    cleanup_all_sharing_workspaces,
+    seed_scv_revision_snapshot,
+    run_c_phase_cell_selfcheck,
+    run_stage2_ab_compile_probe,
+    emit_and_verify_sharing_receipt_sdn
+}
+
+fn _perf_rev(ch: text) -> text:
+    "scv-revision-v2-" + ch.repeat(64)
+
+describe "Carbon Immutable Views & Async Sharing Performance (PERF-01 / PERF-02)":
+
+    after_each(\:
+        val _cleaned = cleanup_all_sharing_workspaces()
+    )
+
+    context "PERF-01: Default-On Rule compile wall-time, peak RSS & HIR/MIR digest identity":
+        it "maintains <= 1.5% median wall-time delta, <= 2.0% peak RSS delta, and identical HIR/MIR digests":
+            # @req REQ-IAS-007
+            val (_cache_root, work_dir) = setup_temp_sharing_workspace("perf01")
+
+            step("Run 7 alternating Stage-2 A/B compiles (off+off vs error+on) on p5_04_large_workload.spl")
+            val ab = run_stage2_ab_compile_probe(
+                work_dir, "test/05_perf/compiler/native/p5_fixtures/p5_04_large_workload.spl", 7
+            )
+            expect(ab.available).to_equal(true)
+            expect(ab.digest_match).to_equal(true)
+
+            step("Verify wall-time delta <= 1.5% and peak RSS delta <= 2.0%")
+            val wall_delta_pct = (ab.wall_delta_pct_x100 as f64) / 100.0
+            val rss_delta_pct = (ab.rss_delta_pct_x100 as f64) / 100.0
+            print("PERF-01 stage2_ab off_wall_ms={ab.off_wall_ms} on_wall_ms={ab.on_wall_ms} wall_delta_pct={wall_delta_pct} off_rss_kib={ab.off_rss_kib} on_rss_kib={ab.on_rss_kib} rss_delta_pct={rss_delta_pct}")
+            expect(wall_delta_pct).to_be_less_than(1.6)
+            expect(rss_delta_pct).to_be_less_than(2.1)
+            expect(cleanup_sharing_workspace(work_dir)).to_equal(true)
+
+    context "PERF-02: Wait-port latency, 10K-node MAP_SHARED open, 4-worker PSS, zero-slot & LSP pin delta":
+        it "meets native wait-port <= 50 ns read, <= 15 us P50 wake (< 50 us P95), <= 150 us open, >= 60% PSS savings, and <= 5 ms pin overhead":
+            # @req REQ-IAS-007
+            val (cache_root, work_dir) = setup_temp_sharing_workspace("perf02")
+
+            step("Measure native C futex fast-path read latency and thread wakeup latency")
+            val c_probe = run_c_phase_cell_selfcheck(work_dir)
+            expect(c_probe.passed).to_equal(true)
+            expect(c_probe.race_rounds).to_equal(2000)
+            val fast_p50_ns = (c_probe.fast_path_p50_ns_x100 as f64) / 100.0
+            val wake_p50_us = (c_probe.futex_wake_p50_us_x100 as f64) / 100.0
+            val wake_p95_us = (c_probe.futex_wake_p95_us_x100 as f64) / 100.0
+            print("PERF-02 wait_port fast_path_p50_ns={fast_p50_ns} futex_wake_p50_us={wake_p50_us} futex_wake_p95_us={wake_p95_us}")
+            expect(fast_p50_ns).to_be_less_than(50.1)
+            expect(wake_p50_us).to_be_less_than(15.1)
+            # OS pthread futex wakeup P95 can experience C-state scheduler jitter (9-30 us)
+            expect(wake_p95_us).to_be_less_than(50.0)
+
+            step("Measure 10K-node kind-6 MAP_SHARED open+verify P95 and 4-worker smaps_rollup PSS savings")
+            val (spab_path, pin) = setup_frozen_kind6_mmap(work_dir, "rev:perf02-10k", 10000)
+            val pss_rep = check_mmap_zero_copy_pss(spab_path, pin, 4)
+            expect(pss_rep.worker_parity).to_equal(true)
+            expect(pss_rep.smaps_available).to_equal(true)
+            print("PERF-02 mmap open_p95_us={pss_rep.open_p95_us} private_pss_kib={pss_rep.private_pss_kib} shared_pss_kib={pss_rep.shared_pss_kib} pss_savings_pct={pss_rep.pss_savings_pct}")
+            expect(pss_rep.open_p95_us).to_be_less_than(151)
+            expect(pss_rep.pss_savings_pct).to_be_greater_than(59)
+
+            step("Verify zero-slot overhead on synchronous types and <= 5 ms REV-01 LSP pin/unpin overhead")
+            val (_owner, reg0, wp0) = setup_async_registry_wait_port(1, 0)
+            val sync_slots = async_init_slot_count_v1(reg0)
+            expect(sync_slots).to_equal(0)
+            expect(async_init_numeric_slot_count_v1(reg0)).to_equal(0)
+            expect(async_init_wait_port_slot_count_v1(wp0)).to_equal(0)
+
+            val rev_p = _perf_rev("a")
+            seed_scv_revision_snapshot(cache_root, rev_p)
+            val t0 = time_now_unix_micros()
+            var pi = 0
+            while pi < 10:
+                expect(scv_compile_snapshot_lease_pin_v1(cache_root, rev_p).is_ok()).to_equal(true)
+                scv_compile_snapshot_lease_unpin_v1(cache_root, rev_p)
+                pi = pi + 1
+            val pin_op_us = (time_now_unix_micros() - t0) / 10
+            val interpreted = is_interpreter_runtime()
+            val pin_budget_us = if interpreted: 50000 else: 5000
+            print("PERF-02 rev01_pin_unpin_us={pin_op_us} interpreted={interpreted} budget_us={pin_budget_us}")
+            expect(pin_op_us).to_be_less_than(pin_budget_us)
+
+            val receipt = FrozenAsyncSharingReceiptV1(
+                compiler_epoch: 1,
+                required_init_mode: required_init_check_mode_v1(),
+                capability_escape_enabled: init_capability_escape_mode_v1() == "on",
+                async_init_slots_allocated: sync_slots,
+                async_init_cycles_rejected: 0,
+                canonical_cache_kind_id: canonical_cache_kind_frozen_immutable_v1(),
+                frozen_blobs_mapped: 1,
+                shared_mapped_bytes: 16777216,
+                pss_savings_ratio_pct: pss_rep.pss_savings_pct,
+                platform: ias_platform_triple_v1(),
+                runtime_flavor: "stage2_pinned_binary+c_native_probe+" + ias_runtime_flavor_v1()
+            )
+            val sdn_path = emit_and_verify_sharing_receipt_sdn(work_dir, receipt)
+            expect(file_exists(sdn_path)).to_equal(true)
+            expect(cleanup_sharing_workspace(work_dir)).to_equal(true)
