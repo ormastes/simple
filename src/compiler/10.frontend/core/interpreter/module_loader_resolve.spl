@@ -20,6 +20,8 @@ use std.common.path_pure.to_slash
 extern fn rt_path_join(base: text, rel: text) -> text
 @unsafe(reason: "raw platform dirname ABI", capabilities: [ffi])
 extern fn rt_path_dirname(path: text) -> text
+@unsafe(reason: "raw transient-heap graph promotion ABI", capabilities: [ffi])
+extern fn rt_transient_heap_promote<T>(value: T) -> bool
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _sffi_path_join", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 @always_inline
@@ -78,6 +80,10 @@ var _segment_dirs_cache: Dict<text, [text]> = {}
 var _lib_seg_to_families: Dict<text, [text]> = {}
 var _lib_family_index_ready: bool = false
 var _lib_family_index_nonempty: bool = false
+# Set on every memo write. A lookup inside a caller-owned transient scope grows
+# these process-lived memos with scope-born entries; that owner promotes them
+# (module_loader_resolve_promote_transient_owner_v1) before its scope ends.
+var _resolve_owner_dirty_v1: bool = false
 
 val _LIB_FAMILIES: [text] = [
     "nogc_async_mut",
@@ -97,6 +103,7 @@ val _LIB_FAMILIES: [text] = [
 # that mutates `SIMPLE_LIB` or creates new `std.*`/`lib.*` files mid-process
 # MUST call `module_resolve_cache_reset()` (or `module_loader_init()`).
 pub fn module_resolve_cache_reset():
+    _resolve_owner_dirty_v1 = true
     _interp_module_cache = {}
     _interp_module_uncached_count = 0
     _simple_lib_cached_ready = false
@@ -111,6 +118,7 @@ pub fn module_resolve_cache_reset():
 
 fn _get_simple_lib_cached() -> text:
     if not _simple_lib_cached_ready:
+        _resolve_owner_dirty_v1 = true
         _simple_lib_cached = env_get_opt("SIMPLE_LIB") ?? ""
         _simple_lib_cached_ready = true
     _simple_lib_cached
@@ -124,6 +132,7 @@ fn _dir_exists_cached(dir: text) -> bool:
     if _dir_exists_cache.has(dir):
         return _dir_exists_cache[dir]
     val ok = dir_exists(dir)
+    _resolve_owner_dirty_v1 = true
     _dir_exists_cache[dir] = ok
     ok
 
@@ -132,6 +141,7 @@ fn _dir_list_cached(dir: text) -> [text]:
         return []
     if _dir_list_cache.has(dir):
         return _dir_list_cache[dir]
+    _resolve_owner_dirty_v1 = true
     if not _dir_exists_cached(dir):
         val empty: [text] = []
         _dir_list_cache[dir] = empty
@@ -145,6 +155,7 @@ fn _ensure_lib_family_index(lib_dir: text):
         return
     _lib_family_index_ready = true
     _lib_family_index_nonempty = false
+    _resolve_owner_dirty_v1 = true
     if not _dir_exists_cached(lib_dir):
         return
     for fam in _LIB_FAMILIES:
@@ -178,6 +189,23 @@ fn _resolve_lib_families(lib_dir: text, lib_subpath: text) -> text:
 fn module_resolve_uncached_count() -> i64:
     _interp_module_uncached_count
 
+# Called only by a paused transient-scope owner, before it ends the scope.
+# Retains every memo entry born in that scope. A no-op when nothing was
+# written since the last promotion.
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in module_loader_resolve_promote_transient_owner_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+pub fn module_loader_resolve_promote_transient_owner_v1() -> bool:
+    if not _resolve_owner_dirty_v1: return true
+    val ok = unsafe(capabilities: [ffi]):
+        rt_transient_heap_promote(_interp_module_cache) and
+            rt_transient_heap_promote(_simple_lib_cached) and
+            rt_transient_heap_promote(_dir_list_cache) and
+            rt_transient_heap_promote(_dir_exists_cache) and
+            rt_transient_heap_promote(_numbered_dir_cache) and
+            rt_transient_heap_promote(_segment_dirs_cache) and
+            rt_transient_heap_promote(_lib_seg_to_families)
+    if ok: _resolve_owner_dirty_v1 = false
+    ok
+
 fn resolve_module_path(module_name: text, current_file: text) -> text:
     # Full path: composite key for relative imports.
     # NOTE: a bare `module_name + "|" + current_file` join is not injective --
@@ -190,6 +218,7 @@ fn resolve_module_path(module_name: text, current_file: text) -> text:
     if _interp_module_cache.has(cache_key):
         return _interp_module_cache[cache_key] ?? ""
     _interp_module_uncached_count = _interp_module_uncached_count + 1
+    _resolve_owner_dirty_v1 = true
     val result = _resolve_module_path_uncached(module_name, current_file)
     _interp_module_cache[cache_key] = result
     result
@@ -523,6 +552,7 @@ fn _segment_dirs_in_numbered_layers(parent: text, segment: text) -> [text]:
     val cache_key = parent.byte_len().to_text() + ":" + parent + "|" + segment
     if _segment_dirs_cache.has(cache_key):
         return _segment_dirs_cache[cache_key]
+    _resolve_owner_dirty_v1 = true
     var found: [text] = []
     if not _dir_exists_cached(parent):
         _segment_dirs_cache[cache_key] = found
@@ -581,6 +611,7 @@ fn find_numbered_dir_interp(parent: text, segment: text) -> text:
     val cache_key = parent.byte_len().to_text() + ":" + parent + "|" + segment
     if _numbered_dir_cache.has(cache_key):
         return _numbered_dir_cache[cache_key]
+    _resolve_owner_dirty_v1 = true
     if not _dir_exists_cached(parent):
         _numbered_dir_cache[cache_key] = ""
         return ""
