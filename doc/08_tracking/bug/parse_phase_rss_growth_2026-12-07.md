@@ -886,3 +886,33 @@ Fable post-merge review of #15422 / #15526.
   length <n>: <dir>]` on the PASS/FAIL line (`[... unrecorded]` and a NOTE
   without it); `--compare <base.log> <dir> <fix.log> <dir>` is an ERROR when
   the lengths differ. Budgets unchanged; selftest 43 fixtures.
+
+## Fix A: promote carriers freed after the registry freeze (2026-12-09)
+
+PR #15544 (merged at `540a580cf64`) added `rt_enum_box_free` (Rust + C) and
+frees each module-surface promote carrier (enum shells, `FreshTexts` lists,
+outer array) right after the one batched promote. As merged it saved nothing:
+the free loop's `case _: ()` arm lowered to `rt_tuple_new(0)`, a new
+session-owned object per freed shell
+(`unit_match_arm_allocates_tuple_2026-12-09.md`). Follow-up: both arms yield a
+bool; the loop's disassembly then has no allocator call.
+
+Measured on full-CLI shard 0, seed `c688899df5f4d1b1`, one rebuilt
+`libsimple_native_all.a` for both sides, stage2 from `6c1f3b09299` + #15422
+(the seed cannot build the release tip: 3 frontend failures on base), entry
+`src/app/cli/main.spl`, pin `5af46195328`; order B35 F35 F40 B40 B35 F35 F40
+B40 alternated. MiB, RSS / `[heap]` Rss at `parse:done`:
+
+| checkout | base | fix | change |
+|---|---|---|---|
+| 35 chars | 1500 / 1447, 1512 / 1446 | 1438 / 1360 | -68 / -87 |
+| 40 chars | 1650 / 1581, 1647 / 1578 | 1460 / 1383, 1453 / 1384 | -192 / -196 |
+
+At `registry:done` the 40-char drop is the same (1587 -> 1390). The fix at 40
+characters reads below base at 35. Freeze wall time unchanged (44-54 s both
+sides). Saving is about half the ~420 MiB upper bound above.
+
+Byte identity, `native-build src/app/test_runner_new/main.spl` with the base
+and fix stage2: all 534 cached artifacts (273 objects, 261 SMF parts) have
+identical content hashes. Both runs stop at the final link on the same
+pre-existing `rt_font_load_bytes` undefined symbol.
