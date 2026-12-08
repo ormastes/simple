@@ -517,3 +517,17 @@ Still OPEN: 63 verdict-format scripts and the Tier-3 items above.
 ## Update 2026-12-08 (ARM64 Linux, lane a3-2)
 
 - Re-checked on ARM64 Linux (`thor`, HEAD `4892c7549c3`): multi-gate audit census across `config/check/must_check_gates.sdn` (remaining verdict-format scripts and Tier-3 items) remains `open`. Note: `check-jit-unresolved-symbol-guard.shs` fails closed with `ERROR` (exit 2) when worktree `bin/simple` is absent.
+
+## Update 2026-12-08 (p3-gates-lint oracle & selftest hardening)
+
+- `scripts/check/check-jit-unresolved-symbol-guard.shs`: added 4-fixture `--selftest` (`good_bin` -> `PASS —` rc 0, `silent_bin` -> `FAIL —` rc 1, `crash_bin` -> `FAIL —` rc 1, `missing_bin` -> `ERROR —` rc 2). Verified `--selftest` -> `PASS — check-jit-unresolved-symbol-guard selftest verified (4 fixtures)` (rc 0) and live `JIT_GUARD_BIN=/home/yoon/dev/simple/bin/local/simple` -> `PASS — 6 lane-cases checked: unresolved symbols diagnose on both interpreter and JIT lanes` (rc 0).
+- Hardened 8 silent/clang-only C-selfcheck and runtime gates with em-dash `PASS —` / `FAIL —` / `ERROR —` verdicts, stdout PASS/count parsing rejecting silent `exit 0` no-ops, `CC` existence checks (`ERROR —`, exit 2), `clang || cc` fallback, and `--selftest` fixtures:
+  - `scripts/check/check-fd-stat-v1.shs` (`selftest: 3 fixtures`, live: `PASS — rt_fd_stat_v1_selfcheck verified`, rc 0)
+  - `scripts/check/check-file-map-c.shs` (`selftest: 3 fixtures`, live: `PASS — 2 owner(s) checked, rt_mmap actual-read + prefetch + bounds contract hold in runtime.c and runtime_native.c`, rc 0)
+  - `scripts/check/check-runtime-file-view.shs` (`selftest: 3 fixtures`, live: `PASS — rt_file_view_selfcheck verified`, rc 0)
+  - `scripts/check/check-runtime-file-copy-mode.shs` (`selftest: 3 fixtures`, unsupported OS exits 2 `ERROR —`, live: `PASS — 4 runtime copy-mode / storage-ownership check(s) verified`, rc 0)
+  - `scripts/check/check-linux-group-start-ownership.shs` (`selftest: 3 fixtures`, live: `PASS — runtime_linux_group_start_ownership selfcheck verified`, rc 0)
+  - `scripts/check/check-runtime-file-lock-owners.shs` + `src/runtime/test/runtime_file_lock_owned_v2_test.c` + `src/runtime/test/runtime_file_lock_zero_timeout_v2_test.c` (`selftest: 3 fixtures`, live: `PASS — 2 Linux file-lock owner test(s) verified`, rc 0)
+  - `scripts/check/check-allocation-registry-churn.shs` (`selftest: 3 fixtures`, live: `PASS — 2 registry-churn probe(s) checked (native + memory providers; table-byte boundedness holds)`, rc 0)
+  - `scripts/check/check-rt-pool-characterization.shs` (`selftest: 4 fixtures` incl. `0 checks` rejection, live: `PASS — 2 lane(s) checked (sanitize=none)`, rc 0)
+- Fresh `config/check/must_check_gates.sdn` `scripts/check/*` verdict census: `77` of `321` unique scripts still lack `(PASS|FAIL|ERROR) —` verdicts. Row stays `open`.

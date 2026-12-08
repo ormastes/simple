@@ -1,20 +1,74 @@
 #!/bin/sh
 # Exercise each owned file-lock ABI on its native host and keep legacy linkage separate.
 set -eu
+
+if [ "${1:-}" = "--selftest" ]; then
+    st=$(mktemp -d "${TMPDIR:-/tmp}/file-lock-selftest.XXXXXX")
+    trap 'rm -rf "$st"' EXIT HUP INT TERM
+    cat >"$st/pass_cc" <<'EOF'
+#!/bin/sh
+prev=""; out=""
+for a in "$@"; do
+    if [ "$prev" = "-o" ]; then out="$a"; fi
+    prev="$a"
+done
+case "$out" in
+    "") exit 0 ;;
+    *.o) : >"$out" ;;
+    *owned-linux|*owned-windows.exe|*owned-macos)
+        printf '#!/bin/sh\necho "PASS: runtime_file_lock_owned_v2_test"\n' >"$out"; chmod +x "$out" ;;
+    *legacy-trylock)
+        printf '#!/bin/sh\necho "PASS: runtime_file_lock_zero_timeout_v2_test"\n' >"$out"; chmod +x "$out" ;;
+    *) : >"$out" ;;
+esac
+EOF
+    cat >"$st/silent_cc" <<'EOF'
+#!/bin/sh
+prev=""; out=""
+for a in "$@"; do
+    if [ "$prev" = "-o" ]; then out="$a"; fi
+    prev="$a"
+done
+case "$out" in
+    "") exit 0 ;;
+    *.o) : >"$out" ;;
+    *) printf '#!/bin/sh\nexit 0\n' >"$out"; chmod +x "$out" ;;
+esac
+EOF
+    chmod +x "$st/pass_cc" "$st/silent_cc"
+    rc=0; out=$(CC="$st/pass_cc" sh "$0" 2>&1) || rc=$?
+    [ "$rc" -eq 0 ] && printf '%s\n' "$out" | grep -q '^PASS —' || { echo "FAIL — selftest pass_cc failed (rc=$rc): $out"; exit 1; }
+    rc=0; out=$(CC="$st/silent_cc" sh "$0" 2>&1) || rc=$?
+    [ "$rc" -eq 1 ] && printf '%s\n' "$out" | grep -q '^FAIL —' || { echo "FAIL — selftest silent_cc expected rc=1 FAIL, got rc=$rc: $out"; exit 1; }
+    rc=0; out=$(CC="$st/missing_cc" sh "$0" 2>&1) || rc=$?
+    [ "$rc" -eq 2 ] && printf '%s\n' "$out" | grep -q '^ERROR —' || { echo "FAIL — selftest missing_cc expected rc=2 ERROR, got rc=$rc: $out"; exit 1; }
+    echo "PASS — check-runtime-file-lock-owners selftest verified (3 fixtures)"
+    exit 0
+fi
+
 _hs_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 [ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_hs_root/scripts/lib/host.shs"
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 runtime="$root/src/runtime"
+if [ -z "${CC:-}" ]; then
+    CC=$(command -v clang || command -v cc || true)
+fi
+cc="$CC"
+command -v "$cc" >/dev/null 2>&1 || { echo "ERROR — nothing was checked (C compiler '$cc' not found)"; exit 2; }
 work=$(mktemp -d "${TMPDIR:-/tmp}/simple-file-lock-owners.XXXXXX")
 trap 'rm -rf "$work"' EXIT HUP INT TERM
-cc=${CC:-clang}
 
 case $(host_os) in
     linux)
         ulimit -c 0
         "$cc" -std=c11 -Wall -Wextra -Werror -pthread "$runtime/test/runtime_file_lock_owned_v2_test.c" \
             -o "$work/owned-linux"
-        TMPDIR="$work" timeout 30 "$work/owned-linux"
+        rc=0; run_out=$(TMPDIR="$work" timeout 30 "$work/owned-linux" 2>&1) || rc=$?
+        [ -n "$run_out" ] && printf '%s\n' "$run_out"
+        if [ "$rc" -ne 0 ] || ! printf '%s\n' "$run_out" | grep -q 'PASS: runtime_file_lock_owned_v2_test'; then
+            echo "FAIL — runtime_file_lock_owned_v2_test failed or exited silently (rc=$rc)"
+            exit 1
+        fi
         printf 'PASS: runtime_file_lock_owned_v2_test (native Linux owned lock)\n'
         # Both split C and Rust export this ABI too. Link only the legacy
         # provider so the contention checks actually exercise unix_common.h.
@@ -23,14 +77,21 @@ case $(host_os) in
         "$cc" -std=gnu11 -O0 -ffunction-sections -fdata-sections \
             -I"$runtime" "$runtime/test/runtime_file_lock_zero_timeout_v2_test.c" "$work/legacy.o" \
             -Wl,--gc-sections -lm -lpthread -o "$work/legacy-trylock"
-        TMPDIR="$work" timeout 30 "$work/legacy-trylock"
+        rc=0; run_out=$(TMPDIR="$work" timeout 30 "$work/legacy-trylock" 2>&1) || rc=$?
+        [ -n "$run_out" ] && printf '%s\n' "$run_out"
+        if [ "$rc" -ne 0 ] || ! printf '%s\n' "$run_out" | grep -q 'PASS: runtime_file_lock_zero_timeout_v2_test'; then
+            echo "FAIL — runtime_file_lock_zero_timeout_v2_test failed or exited silently (rc=$rc)"
+            exit 1
+        fi
         printf 'PASS: runtime_file_lock_zero_timeout_v2_test (legacy runtime.c)\n'
+        echo "PASS — 2 Linux file-lock owner test(s) verified"
         ;;
     windows)
         "$cc" -std=c11 -Wall -Wextra -Werror "$runtime/test/runtime_file_lock_owned_windows_v2_test.c" \
             -o "$work/owned-windows.exe"
         "$work/owned-windows.exe"
         printf 'PASS: runtime_file_lock_owned_windows_v2_test (native Windows owned lock)\n'
+        echo "PASS — 1 Windows file-lock owner test verified"
         ;;
     macos)
         "$cc" -std=gnu11 -Wall -Wextra -Werror -pthread \
@@ -38,9 +99,10 @@ case $(host_os) in
             -o "$work/owned-macos"
         "$work/owned-macos"
         printf 'PASS: runtime_file_lock_owned_posix_unknown_v2_test (native macOS owned lock)\n'
+        echo "PASS — 1 macOS file-lock owner test verified"
         ;;
     *)
-        printf 'File-lock owner gate requires a native Linux, Windows, or macOS host.\n' >&2
+        printf 'ERROR — File-lock owner gate requires a native Linux, Windows, or macOS host.\n' >&2
         exit 2
         ;;
 esac
