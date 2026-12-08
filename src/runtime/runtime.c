@@ -208,12 +208,12 @@ bool rt_is_debug_mode_enabled(void) {
     return spl_debug_mode_enabled;
 }
 
-bool rt_is_interpreter_runtime(void) {
+SPL_RUNTIME_NATIVE_TWIN bool rt_is_interpreter_runtime(void) {
     return false;
 }
 
 /* AOT-native binaries linked against this C runtime never run seed-JIT code. */
-bool rt_is_jit_runtime(void) {
+SPL_RUNTIME_NATIVE_TWIN bool rt_is_jit_runtime(void) {
     return false;
 }
 

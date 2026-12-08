@@ -383,7 +383,7 @@ SPL_RUNTIME_NATIVE_TWIN bool rt_msync(int64_t addr, int64_t size) {
  * Raw mmap/mprotect Syscall Wrappers (address-based, for SMF loader)
  * ---------------------------------------------------------------- */
 
-int64_t rt_mmap_raw(int64_t addr, int64_t length, int64_t prot, int64_t flags, int64_t fd, int64_t offset) {
+SPL_RUNTIME_NATIVE_TWIN int64_t rt_mmap_raw(int64_t addr, int64_t length, int64_t prot, int64_t flags, int64_t fd, int64_t offset) {
     if (length <= 0 || offset < 0) return -1;
     /* SFFI executable mappings must transition RW -> RX; never admit RWX. */
     if ((prot & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC)) return -1;
@@ -445,7 +445,7 @@ int64_t rt_munlock(int64_t addr, int64_t length) {
     return (int64_t)munlock((void*)(uintptr_t)addr, (size_t)length);
 }
 
-int64_t rt_open_fd(const char* path, int64_t flags, int64_t mode) {
+SPL_RUNTIME_NATIVE_TWIN int64_t rt_open_fd(const char* path, int64_t flags, int64_t mode) {
     /* Tagged text or char*, like the runtime_native.c twin. */
     const uint8_t* text_bytes = rt_string_data((int64_t)(uintptr_t)path);
     if (text_bytes) path = (const char*)text_bytes;
@@ -453,7 +453,7 @@ int64_t rt_open_fd(const char* path, int64_t flags, int64_t mode) {
     return (int64_t)open(path, (int)flags, (mode_t)mode);
 }
 
-int64_t rt_close_fd(int64_t fd) {
+SPL_RUNTIME_NATIVE_TWIN int64_t rt_close_fd(int64_t fd) {
     if (fd < 0) return -1;
     return (int64_t)close((int)fd);
 }
@@ -727,7 +727,7 @@ SPL_RUNTIME_OWNER_TWIN int64_t rt_process_wait(int64_t pid, int64_t timeout_ms) 
     }
 }
 
-bool rt_process_is_running(int64_t pid) {
+SPL_RUNTIME_NATIVE_TWIN bool rt_process_is_running(int64_t pid) {
     if (pid <= 0) return false;
 
     /* Try waitpid(WNOHANG) first: this correctly handles direct children.
@@ -756,7 +756,7 @@ bool rt_process_is_running(int64_t pid) {
     return (errno == EPERM);
 }
 
-int64_t rt_process_start_identity(int64_t pid) {
+SPL_RUNTIME_NATIVE_TWIN int64_t rt_process_start_identity(int64_t pid) {
     if (pid <= 0) return 0;
 #if defined(__linux__)
     char path[64], line[2048];
@@ -794,7 +794,7 @@ int64_t rt_process_start_identity(int64_t pid) {
 #endif
 }
 
-bool rt_process_kill(int64_t pid) {
+SPL_RUNTIME_NATIVE_TWIN bool rt_process_kill(int64_t pid) {
     if (pid <= 0) return false;
 
     /* Send SIGTERM first */

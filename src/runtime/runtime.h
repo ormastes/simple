@@ -1523,7 +1523,7 @@ bool     rt_process_kill(int64_t pid);
 /* C lane of the rt_pty_* family's liveness probe. POSIX takes the pty MASTER
    fd and answers from POLLHUP; Windows answers from this lane's own ConPTY
    session table. See runtime_process.c for the full contract. */
-#if defined(_WIN32) || defined(__linux__)
+#if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
 /* Hosted PTY owners use RuntimeValue strings. */
 int32_t  rt_pty_open(int32_t rows, int32_t cols);
 int64_t  rt_pty_spawn(int32_t handle, int64_t program);

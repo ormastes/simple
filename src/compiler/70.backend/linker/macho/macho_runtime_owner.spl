@@ -63,15 +63,28 @@ fn _macho_owner_u32(data: [u8], offset: i64) -> i64:
     (data[offset] as i64) | ((data[offset + 1] as i64) << 8) |
         ((data[offset + 2] as i64) << 16) | ((data[offset + 3] as i64) << 24)
 
-fn _macho_owner_decimal(data: [u8], offset: i64, width: i64) -> i64:
+fn _macho_owner_decimal_checked(data: [u8], offset: i64, width: i64, role: text) -> Result<i64, text>:
     var value: i64 = 0
+    var digits: i64 = 0
+    var saw_space = false
     var i: i64 = 0
     while i < width:
         val b = data[offset + i] as i64
         if b >= 48 and b <= 57:
+            if saw_space:
+                return Err("runtime owner: invalid {role} in ar header")
             value = value * 10 + (b - 48)
+            digits = digits + 1
+        elif b == 32:
+            if digits == 0:
+                return Err("runtime owner: empty {role} in ar header")
+            saw_space = true
+        else:
+            return Err("runtime owner: invalid character in {role} in ar header")
         i = i + 1
-    value
+    if digits == 0:
+        return Err("runtime owner: empty {role} in ar header")
+    Ok(value)
 
 fn _macho_owner_has_prefix_bytes(data: [u8], offset: i64, limit: i64, prefix: [i64]) -> bool:
     if offset < 0 or offset + prefix.len() > limit:
@@ -260,7 +273,9 @@ pub fn macho_runtime_owner_cede_archive_file_v1(archive_path: text, owned: {text
     var parsed: i64 = 0
 
     while offset + 60 <= total_len:
-        val raw_size = _macho_owner_decimal(bytes, offset + 48, 10)
+        if (bytes[offset + 58] as i64) != 96 or (bytes[offset + 59] as i64) != 10:
+            return Err("runtime owner: malformed ar member header trailer in {archive_path}")
+        val raw_size = _macho_owner_decimal_checked(bytes, offset + 48, 10, "member size")?
         val raw_base = offset + 60
         if raw_size < 0 or raw_base + raw_size > total_len:
             return Err("runtime owner: archive member overruns the archive")
@@ -270,7 +285,7 @@ pub fn macho_runtime_owner_cede_archive_file_v1(archive_path: text, owned: {text
         var is_meta = false
 
         if _macho_owner_is_bsd_ext_header(bytes, offset, total_len):
-            val ext_len = _macho_owner_decimal(bytes, offset + 3, 13)
+            val ext_len = _macho_owner_decimal_checked(bytes, offset + 3, 13, "BSD extended name length")?
             if ext_len < 0 or ext_len > raw_size:
                 return Err("runtime owner: invalid BSD extended member name length in {archive_path}")
             obj_base = raw_base + ext_len
@@ -283,53 +298,61 @@ pub fn macho_runtime_owner_cede_archive_file_v1(archive_path: text, owned: {text
         if not is_meta and obj_size > 0:
             if _macho_owner_is_raw_bitcode(bytes, obj_base, obj_size):
                 return Err("runtime owner c: Mach-O archive contains raw LLVM bitcode member in {archive_path}")
-            if obj_size >= 32 and _macho_owner_u32(bytes, obj_base) == MACHO_OWNER_MAGIC_64:
-                val layout = _macho_owner_layout(bytes, obj_base, obj_size)
-                if not layout.ok:
-                    return Err("runtime owner c: malformed Mach-O member in {archive_path}")
-                if layout.cputype != expected_cputype:
-                    return Err("runtime owner c: Mach-O member cputype {layout.cputype} differs from target {expected_cputype}")
-                if layout.llvm_section_offsets.len() > 0 and layout.non_llvm_sections == 0:
-                    return Err("runtime owner c: Mach-O member carries LLVM bitcode without machine sections in {archive_path}")
-                parsed = parsed + 1
+            if obj_size < 32 or _macho_owner_u32(bytes, obj_base) != MACHO_OWNER_MAGIC_64:
+                return Err("runtime owner c: unexpected non-Mach-O member in {archive_path}")
+            val layout = _macho_owner_layout(bytes, obj_base, obj_size)
+            if not layout.ok:
+                return Err("runtime owner c: malformed Mach-O member in {archive_path}")
+            if layout.cputype != expected_cputype:
+                return Err("runtime owner c: Mach-O member cputype {layout.cputype} differs from target {expected_cputype}")
+            if layout.llvm_section_offsets.len() > 0 and layout.non_llvm_sections == 0:
+                return Err("runtime owner c: Mach-O member carries LLVM bitcode without machine sections in {archive_path}")
+            parsed = parsed + 1
 
-                var member_weakened: i64 = 0
-                var member_bitcode: i64 = 0
+            var member_weakened: i64 = 0
+            var member_bitcode: i64 = 0
 
-                for sec_off in layout.llvm_section_offsets:
-                    # Rewrite "__LLVM" -> "__LLVN" at segment byte +5 so Apple ld
-                    # ignores coexisting bitcode without shifting any file offsets.
-                    bytes[sec_off + 21] = 78 as u8
-                    member_bitcode = member_bitcode + 1
+            for sec_off in layout.llvm_section_offsets:
+                # Overwrite "__LLVM\0" -> "__LD\0\0\0" in place: "__LD" is an
+                # Apple linker-metadata segment ignored by both Apple ld64 and
+                # Simple's internal Mach-O linker without shifting file offsets.
+                bytes[sec_off + 16] = 95 as u8
+                bytes[sec_off + 17] = 95 as u8
+                bytes[sec_off + 18] = 76 as u8
+                bytes[sec_off + 19] = 68 as u8
+                bytes[sec_off + 20] = 0 as u8
+                bytes[sec_off + 21] = 0 as u8
+                member_bitcode = member_bitcode + 1
 
-                var i: i64 = 0
-                while i < layout.nsyms:
-                    val record: i64 = obj_base + layout.symoff + i * 16
-                    val n_strx = _macho_owner_u32(bytes, record)
-                    val n_type = bytes[record + 4] as i64
-                    val n_sect = bytes[record + 5] as i64
-                    val n_desc = _macho_owner_u16(bytes, record + 6)
-                    val is_stab = (n_type & 0xe0) != 0
-                    val is_pext = (n_type & 0x10) != 0
-                    val is_ext = (n_type & 0x01) != 0
-                    val is_sect_def = (n_type & 0x0e) == 0x0e and n_sect > 0
-                    val is_weak = (n_desc & MACHO_OWNER_N_WEAK_DEF) != 0
-                    if not is_stab and not is_pext and is_ext and is_sect_def and not is_weak:
-                        val owned_hit = match _macho_owner_symbol_name(bytes, obj_base, layout, n_strx):
-                            case Ok(name): owned.has(name)
-                            case Err(_): false
-                        if owned_hit:
-                            val desc_lo = bytes[record + 6] as i64
-                            bytes[record + 6] = (desc_lo | MACHO_OWNER_N_WEAK_DEF) as u8
-                            member_weakened = member_weakened + 1
-                    i = i + 1
+            var i: i64 = 0
+            while i < layout.nsyms:
+                val record: i64 = obj_base + layout.symoff + i * 16
+                val n_strx = _macho_owner_u32(bytes, record)
+                val n_type = bytes[record + 4] as i64
+                val n_sect = bytes[record + 5] as i64
+                val n_desc = _macho_owner_u16(bytes, record + 6)
+                val is_stab = (n_type & 0xe0) != 0
+                val is_pext = (n_type & 0x10) != 0
+                val is_ext = (n_type & 0x01) != 0
+                val is_sect_def = (n_type & 0x0e) == 0x0e and n_sect > 0
+                val is_weak = (n_desc & MACHO_OWNER_N_WEAK_DEF) != 0
+                if not is_stab and not is_pext and is_ext and is_sect_def and not is_weak:
+                    val name = _macho_owner_symbol_name(bytes, obj_base, layout, n_strx)?
+                    if name != "" and owned.has(name):
+                        val desc_lo = bytes[record + 6] as i64
+                        bytes[record + 6] = (desc_lo | MACHO_OWNER_N_WEAK_DEF) as u8
+                        member_weakened = member_weakened + 1
+                i = i + 1
 
-                if member_weakened > 0 or member_bitcode > 0:
-                    members = members + 1
-                    weakened = weakened + member_weakened
-                    bitcode_neutralized = bitcode_neutralized + member_bitcode
+            if member_weakened > 0 or member_bitcode > 0:
+                members = members + 1
+                weakened = weakened + member_weakened
+                bitcode_neutralized = bitcode_neutralized + member_bitcode
 
         offset = raw_base + raw_size + (raw_size % 2)
+
+    if offset != total_len:
+        return Err("runtime owner: trailing bytes after final ar member in {archive_path}")
 
     Ok(MachoRuntimeOwnerCedeResultV1(bytes: bytes, weakened: weakened,
         bitcode_neutralized: bitcode_neutralized, members: members, parsed: parsed))
