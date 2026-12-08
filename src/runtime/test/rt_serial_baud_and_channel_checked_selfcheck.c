@@ -24,6 +24,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -315,7 +316,13 @@ static void test_channel_checked_receive(void) {
 int main(void) {
     test_channel_bounded_and_checked();
     test_channel_checked_receive();
+    /* A regressed provider may hold its channel mutex and stall even the
+     * controlling send/close. Bound the whole blocking test process, not
+     * only the condition waits. Default SIGALRM termination fails the test. */
+    signal(SIGALRM, SIG_DFL);
+    alarm(30);
     test_channel_blocking_checked_receive();
+    alarm(0);
     test_serial_open_fail_closed();
 
     if (g_failures != 0) {
