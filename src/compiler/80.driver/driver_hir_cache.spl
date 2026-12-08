@@ -50,7 +50,7 @@
 
 use std.nogc_async_mut.sosix.environment.{sosix_env_get_nullable}
 use compiler.hir.hir_types.{HirModule}
-use compiler.hir.hir_lowering.required_field_init_v1.{required_init_check_mode_v1}
+use compiler.hir.hir_lowering.required_field_init_v1.{required_init_check_mode_v1, init_capability_escape_mode_v1}
 use compiler.hir.hir_codec.{hir_module_encode, hir_module_encode_reason, hir_module_decode, hir_module_decode_reason, hir_module_decode_stable, hir_codec_header}
 use compiler.hir.hir_codec.{hir_decode_share_arm_v1, hir_decode_share_commit_v1, hir_decode_shared_hits_v1, hir_decode_shared_texts_count_v1}
 use compiler.frontend.core.flat_pool_codec.{FlatPoolReader, flat_pool_escape}
@@ -130,9 +130,9 @@ fn hir_cache_entry_read_v1(path: text) -> text:
     unsafe(capabilities: [ffi]):
         rt_file_read_regular_no_follow_bounded(path, HIR_CACHE_ENTRY_READ_MAX_BYTES_V1) ?? (rt_file_read_text(path) ?? "")
 
-# v4: keeps v3's body checksum and adds Any-warning diagnostics to cached HIR
-# semantics. A v3 entry can lack that warning, so reject it before replay.
-val HIR_CACHE_ENTRY_VERSION: text = "spl-hircache-v4"
+# v5 (IAS M4): default-on SIMPLE_REQUIRED_INIT_CHECK=error and
+# SIMPLE_INIT_CAPABILITY_ESCAPE=on invalidate pre-flip v4 artifacts.
+val HIR_CACHE_ENTRY_VERSION: text = "spl-hircache-v5"
 val HIR_CACHE_CHECKSUM_PREFIX: text = "C "
 # Rejection classes, in summary order. Every load that returns nil for an
 # EXISTING key increments exactly one of them.
@@ -481,20 +481,21 @@ fn hir_cache_closure_digest(surfaces: ModuleSurfacesByName) -> text:
     digest
 
 fn _hir_cache_env_switches() -> text:
-    # The verifier's cached reader is resolved before the scratch scope so its
-    # memo is never first written inside one.
+    # The verifier's cached readers are resolved before the scratch scope so
+    # their memos are never first written inside one.
     val required_init_mode = required_init_check_mode_v1()
+    val init_escape_mode = init_capability_escape_mode_v1()
     if transient_array_scope_state_v1() != 0 or not transient_scope_begin():
-        return _hir_cache_env_switches_text_v1(required_init_mode)
-    val switches = _hir_cache_env_switches_text_v1(required_init_mode)
+        return _hir_cache_env_switches_text_v1(required_init_mode, init_escape_mode)
+    val switches = _hir_cache_env_switches_text_v1(required_init_mode, init_escape_mode)
     val paused = transient_scope_pause()
     val owned = paused and transient_promote(switches)
     val ended = transient_scope_end()
     if not paused or not owned or not ended:
-        return _hir_cache_env_switches_text_v1(required_init_mode)
+        return _hir_cache_env_switches_text_v1(required_init_mode, init_escape_mode)
     switches
 
-fn _hir_cache_env_switches_text_v1(required_init_mode: text) -> text:
+fn _hir_cache_env_switches_text_v1(required_init_mode: text, init_escape_mode: text) -> text:
     # Every environment switch module_build.spl / the driver consult when
     # deciding WHAT to lower (bootstrap constants recovery, flat rows, stub
     # HIR). Folding them keeps one directory safe across modes.
@@ -504,11 +505,13 @@ fn _hir_cache_env_switches_text_v1(required_init_mode: text) -> text:
     val stage4_streaming = sosix_env_get_nullable("SIMPLE_STAGE4_STREAMING_SURFACES") ?? ""
     if stage4_streaming != "":
         out = out + "SIMPLE_STAGE4_STREAMING_SURFACES=" + stage4_streaming + "\n"
-    # SIMPLE_REQUIRED_INIT_CHECK decides which verifier rows lowering records.
-    # Folded through the verifier's own cached reader so key and verdict agree,
-    # and only when not off, so default keys do not move.
-    if required_init_mode != "off":
+    # SIMPLE_REQUIRED_INIT_CHECK and SIMPLE_INIT_CAPABILITY_ESCAPE decide which
+    # verifier rows lowering records. Folded through the verifier's own cached
+    # readers so key and verdict agree, and only when non-default ("error"/"on").
+    if required_init_mode != "error":
         out = out + "SIMPLE_REQUIRED_INIT_CHECK=" + required_init_mode + "\n"
+    if init_escape_mode != "on":
+        out = out + "SIMPLE_INIT_CAPABILITY_ESCAPE=" + init_escape_mode + "\n"
     out
 
 # WA(hir-target-neutral): interim until HIR keeps all cfg arms (doc/03_plan/compiler/hir_target_neutral_mir_target_plan.md).
@@ -610,12 +613,12 @@ fn hir_cache_key(source_path: text, closure_digest: text, is_entry: bool, librar
     # Logical aliases share the one physical surface lowering; their registry
     # identities already participate in the closure digest above.
     val source_path_digest = hir_cache_sha256_scratch_v1([module_source_relative_path(source_path)])
-    val legacy = hir_cache_sha256_scratch_v1(["hir-source-key-v2\n", source_path_digest, "\n", source_digest, "\n", closure_digest, "\n", entry_flag, "\n", _hir_cache_env_switches(), _hir_cache_key_target_part(source_path, source_digest, closure_digest, native_target, thir_constraints), "\n", hir_codec_header(), "\n"])
+    val legacy = hir_cache_sha256_scratch_v1(["hir-source-key-v3\n", source_path_digest, "\n", source_digest, "\n", closure_digest, "\n", entry_flag, "\n", _hir_cache_env_switches(), _hir_cache_key_target_part(source_path, source_digest, closure_digest, native_target, thir_constraints), "\n", hir_codec_header(), "\n"])
     if library_mode == "": return legacy
     hir_cache_sha256_scratch_v1(["hir-library-mode-key-v1\n", legacy, "\n", hir_cache_sha256_scratch_v1([library_mode])])
 
 fn hir_cache_path(key: text, parser_selected: bool = false) -> text:
-    hir_cache_dir() + "/" + key + (if parser_selected: ".parser-v4.hir" else: ".hir")
+    hir_cache_dir() + "/" + key + (if parser_selected: ".parser-v5.hir" else: ".hir")
 
 fn hir_cache_header(library_mode: text = "") -> text:
     val legacy = HIR_CACHE_ENTRY_VERSION + " " + hir_codec_header() + " " + _hir_cache_identity_scope()
@@ -823,7 +826,7 @@ fn hir_cache_load_in_owned_scope(key: text, parser_binding: text = "", source_pa
         _hir_cache_reject("absent")
         return None
     val raw = hir_cache_entry_read_v1(path)
-    val expected_header = if parser_binding != "": "spl-hircache-v4-parser " + hir_cache_header(library_mode) else: hir_cache_header(library_mode)
+    val expected_header = if parser_binding != "": "spl-hircache-v5-parser " + hir_cache_header(library_mode) else: hir_cache_header(library_mode)
     val entry = hir_cache_entry_parse(raw, expected_header, parser_binding)
     if entry.reason != "":
         _hir_cache_reject(entry.reason)
@@ -1008,7 +1011,7 @@ fn _hir_cache_entry_valid_without_decode(path: text, parser_binding: text = "", 
     val content = hir_cache_entry_read_v1(path)
     if content == "":
         return false
-    val expected_header = if parser_binding != "": "spl-hircache-v4-parser " + hir_cache_header(library_mode) else: hir_cache_header(library_mode)
+    val expected_header = if parser_binding != "": "spl-hircache-v5-parser " + hir_cache_header(library_mode) else: hir_cache_header(library_mode)
     val h_nl: i64 = content.index_of("\n")
     if h_nl < 0 or content.substring(0, h_nl) != expected_header:
         return false
@@ -1025,7 +1028,7 @@ fn _hir_cache_entry_valid_without_decode(path: text, parser_binding: text = "", 
     if hir_cache_body_checksum(covered) != checksum:
         return false
     var cursor: i64 = 0
-    if expected_header.starts_with("spl-hircache-v4-parser "):
+    if expected_header.starts_with("spl-hircache-v5-parser "):
         val p_nl: i64 = covered.index_of("\n", cursor)
         if p_nl < 0 or covered.substring(cursor, p_nl) != "P":
             return false
@@ -1257,7 +1260,7 @@ fn _hir_cache_store_receipt_in_owned_scope(key: text, module: HirModule, warning
     val dir = hir_cache_dir()
     val _made = rt_dir_create_all(dir)
     val final_path = hir_cache_path(key, parser_classification != "")
-    val header = if parser_classification != "": "spl-hircache-v4-parser " + hir_cache_header(library_mode) else: hir_cache_header(library_mode)
+    val header = if parser_classification != "": "spl-hircache-v5-parser " + hir_cache_header(library_mode) else: hir_cache_header(library_mode)
     val body_text: text = hir_cache_entry_encode_body(warnings, blob, parser_classification)
     val content_text: text = header + "\n" + body_text
     val hir_limits = cache_retention_limits_load_hir_v1()
