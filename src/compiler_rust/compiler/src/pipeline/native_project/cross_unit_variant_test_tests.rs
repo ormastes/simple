@@ -71,6 +71,8 @@ struct Unit {
     interp_calls: Vec<String>,
     /// Variant-test `GlobalLoad` names after mangling (see [`compile_injected`]).
     global_loads: Vec<String>,
+    /// Variant-test `global_init_functions` targets after mangling (see [`compile_injected`]).
+    init_functions: Vec<String>,
 }
 
 fn compile(files: &[(&str, String)]) -> Vec<Unit> {
@@ -122,6 +124,10 @@ fn compile_injected(files: &[(&str, String)], inject: &[&str]) -> Vec<Unit> {
                     });
                 }
             }
+            for name in inject {
+                mir.global_init_functions
+                    .insert(format!("__variant_init_{name}"), name.to_string());
+            }
             let prefix = crate::codegen::common_backend::module_prefix_from_path(path, &root);
             mangle_mir(
                 &mut mir,
@@ -145,6 +151,12 @@ fn compile_injected(files: &[(&str, String)], inject: &[&str]) -> Vec<Unit> {
                     MirInst::GlobalLoad { global_name, .. } if is_variant(global_name) => Some(global_name.clone()),
                     _ => None,
                 })
+                .collect();
+            let init_functions = mir
+                .global_init_functions
+                .values()
+                .filter(|n| is_variant(n))
+                .cloned()
                 .collect();
             let calls = |pred: &dyn Fn(&str) -> bool| -> Vec<String> {
                 mir.functions
@@ -176,6 +188,7 @@ fn compile_injected(files: &[(&str, String)], inject: &[&str]) -> Vec<Unit> {
                 releases,
                 interp_calls,
                 global_loads,
+                init_functions,
             }
         })
         .collect()
@@ -322,6 +335,13 @@ fn imported_body_does_not_capture_function_value() {
     assert_imported_body_not_captured("GlobalLoad", |u| &u.global_loads);
 }
 
+/// A module global initialised with a variant-test function value
+/// (`global_init_functions`) follows the `MirInst::Call` rule too.
+#[test]
+fn imported_body_does_not_capture_global_init_function() {
+    assert_imported_body_not_captured("global_init_functions", |u| &u.init_functions);
+}
+
 /// Todo 1111, unchanged behaviour: an `@export` body keeps the raw runtime
 /// symbol on every route.
 #[test]
@@ -332,5 +352,6 @@ fn exported_body_keeps_raw_symbol_for_interp_call_and_function_value() {
     for unit in &units {
         assert_eq!(unit.interp_calls, vec![name.to_string()]);
         assert_eq!(unit.global_loads, vec![name.to_string()]);
+        assert_eq!(unit.init_functions, vec![name.to_string()]);
     }
 }

@@ -701,9 +701,12 @@ pub(crate) fn mangle_mir(
     let old_init_functions = std::mem::take(&mut mir.global_init_functions);
     for (name, func_name) in old_init_functions {
         let global_name = local_global_mangled.get(&name).cloned().unwrap_or(name);
+        // A variant-test value binds this unit's own body or the runtime's,
+        // never another unit's body (same rule as `MirInst::Call`, todo 1111).
         let resolved_func = local_mangled
             .get(&func_name)
             .cloned()
+            .or_else(|| is_variant_test_name(&func_name).then(|| func_name.clone()))
             .or_else(|| use_map.get(&func_name).cloned())
             .or_else(|| import_map.get(&func_name).cloned())
             .or_else(|| {
