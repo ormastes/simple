@@ -1035,7 +1035,7 @@ describe "editor controller — IDE commands":
         val rects: [SplitRect] = []
 
         val suggest = ctrl.handle_key("Ctrl+Space", rects)
-        expect(suggest.status_msg).to_equal("completion requested")
+        expect(suggest.status_msg).to_equal("completion results")
 
         val hover = ctrl.handle_key("K", rects)
         expect(hover.status_msg).to_equal("hover results")
@@ -2435,6 +2435,57 @@ describe "editor controller — IDE commands":
         val multi_tui = tui_render_line_with_semantic_tokens(all_buffer, 2, all_buffer.line_at(2))
         expect(multi_tui.contains("\x1b[7m")).to_equal(true)
 
+    it "keeps every other-span multi-selection when a selection range is applied":
+        # @capture(bit_table): selection-range counts before and after Enter / expand
+        # Generalization of the e274cd33719 rewind (selection preservation dropped):
+        # Enter on a Selection Ranges row must keep ALL ranges on other line spans
+        # and replace only the same-span step.
+        step("keeps every other-span multi-selection when a selection range is applied")
+        val path = "{TMP_ROOT}/simple_editor_selection_preserve_many.spl"
+        expect(file_write(path, "fn main():\n    val answer = 1\n    answer\n    answer\n")).to_equal(true)
+        var session = EditSession.new()
+        session.open_file(path)
+        var ctrl: EditorController = EditorController.new(session)
+        var buffer = ctrl.session.active_buffer()
+        buffer.move_cursor(2, 6)
+        ctrl.session.update_active_buffer(buffer)
+
+        ctrl._execute_palette_command("selection-ranges", "")
+        val request_id = ctrl.simple_lsp_state.client.next_id - 1
+        val close = "}"
+        val inner = "{\"start\":{\"line\":2,\"character\":4" + close + ",\"end\":{\"line\":2,\"character\":10" + close + close
+        val outer = "{\"start\":{\"line\":2,\"character\":0" + close + ",\"end\":{\"line\":2,\"character\":10" + close + close
+        val result_json = "[{\"range\":" + inner + ",\"parent\":{\"range\":" + outer + close + close + "]"
+        var client = ctrl.simple_lsp_state.client
+        var transport = client.transport
+        transport.recv_buffer.push("{\"jsonrpc\": \"2.0\", \"id\": " + request_id.to_text() + ", \"result\": " + result_json + close)
+        client.transport = transport
+        var simple_state = ctrl.simple_lsp_state
+        simple_state.client = client
+        ctrl.simple_lsp_state = simple_state
+        ctrl._refresh_lsp_results()
+        expect(ctrl.lsp_result_panel.rows.len()).to_equal(2)  # oracle: inner range + its parent
+
+        ctrl._execute_palette_command("selection-expand", "")
+        var multi = ctrl.session.active_buffer()
+        multi.add_selection_range(1, 4, 1, 7)
+        multi.add_selection_range(3, 4, 3, 10)
+        ctrl.session.update_active_buffer(multi)
+
+        val applied = ctrl._dispatch_lsp_result_key("\r")
+        val after_enter = ctrl.session.active_buffer()
+        expect(applied.status_msg).to_equal("selection range: 3:5-3:11")
+        expect(after_enter.selection_range_count()).to_equal(3)  # oracle: primary on row 2 + the two other-span ranges (rows 1 and 3)
+        expect(after_enter.position_selected(1, 5)).to_equal(true)
+        expect(after_enter.position_selected(3, 5)).to_equal(true)
+
+        val expanded = ctrl.handle_key("Shift+Alt+Right", [])
+        val after_expand = ctrl.session.active_buffer()
+        expect(expanded.status_msg).to_equal("selection range: 3:1-3:11")
+        expect(after_expand.selection_range_count()).to_equal(3)  # oracle: the same-span step is replaced, not accumulated; other spans survive
+        expect(after_expand.position_selected(1, 5)).to_equal(true)
+        expect(after_expand.position_selected(3, 5)).to_equal(true)
+
     it "hydrates async LSP folding ranges into the result panel":
         # @capture(bit_table): the scenario state transitions retained as checked values
         step("hydrates async LSP folding ranges into the result panel")
@@ -2528,6 +2579,51 @@ describe "editor controller — IDE commands":
         buffer = ctrl.session.active_buffer()
         expect(buffer.folded_ranges.len()).to_equal(0)  # oracle: exactly  fold region(s) are active in the buffer — fold state is the folding contract
 
+    it "parks the cursor on the visible fold header wherever it sat inside the folded body":
+        # @capture(bit_table): cursor row before and after each fold
+        # Generalization of the e274cd33719 rewind (fold cursor ride dropped):
+        # a body line of a nested or a later section rides to that header,
+        # a cursor on the header itself keeps its column, and unfold never moves it.
+        step("parks the cursor on the visible fold header wherever it sat inside the folded body")
+        val path = "{TMP_ROOT}/simple_editor_fold_cursor_ride.md"
+        expect(file_write(path, "# One\nbody\n## Child\nchild body\n# Two\nnext\n")).to_equal(true)
+        var session = EditSession.new()
+        session.open_file(path)
+        var ctrl: EditorController = EditorController.new(session)
+        var active = ctrl.session.active_buffer()
+        active.move_cursor(3, 2)
+        ctrl.session.update_active_buffer(active)
+
+        val deep = ctrl._execute_palette_command("fold-toggle", "")
+        expect(deep.status_msg).to_equal("folded section")
+        var buffer = ctrl.session.active_buffer()
+        expect(buffer.has_fold_range(2, 3)).to_equal(true)
+        expect(buffer.cursor_row).to_equal(2)  # oracle: row 3 sits in the innermost "## Child" section (2-3), so the cursor rides to its header row 2
+
+        val reopened = ctrl._execute_palette_command("fold-toggle", "")
+        expect(reopened.status_msg).to_equal("unfolded section")
+        buffer = ctrl.session.active_buffer()
+        expect(buffer.cursor_row).to_equal(2)  # oracle: unfolding never moves the cursor
+
+        active = ctrl.session.active_buffer()
+        active.move_cursor(5, 1)
+        ctrl.session.update_active_buffer(active)
+        val second = ctrl._execute_palette_command("fold-toggle", "")
+        expect(second.status_msg).to_equal("folded section")
+        buffer = ctrl.session.active_buffer()
+        expect(buffer.cursor_row).to_equal(4)  # oracle: row 5 is hidden inside the "# Two" fold, header row 4 stays visible
+
+        val unfold_second = ctrl._execute_palette_command("fold-toggle", "")
+        expect(unfold_second.status_msg).to_equal("unfolded section")
+        active = ctrl.session.active_buffer()
+        active.move_cursor(0, 3)
+        ctrl.session.update_active_buffer(active)
+        val header = ctrl._execute_palette_command("fold-toggle", "")
+        expect(header.status_msg).to_equal("folded section")
+        buffer = ctrl.session.active_buffer()
+        expect(buffer.cursor_row).to_equal(0)  # oracle: the header row is visible, so the cursor stays put
+        expect(buffer.cursor_col).to_equal(3)  # oracle: a cursor already on the header keeps its column
+
     it "toggles active Obsidian callout fold markers from editor commands":
         # @capture(bit_table): the scenario state transitions retained as checked values
         step("toggles active Obsidian callout fold markers from editor commands")
@@ -2602,7 +2698,7 @@ describe "editor controller — IDE commands":
         expect(missing_note_opened).to_equal(true)
         expect(file_read_text(missing_path)).to_equal("# " + missing_title + "\n\n")
         expect(ctrl.session.active_document().path()).to_equal(missing_path)
-        expect(md_vault_search_index_search(ctrl.vault_search_index, missing_title).len()).to_equal(1)  # oracle: exactly  element(s) retained — the count pins the state this scenario leaves behind
+        expect(md_vault_search_index_search(ctrl.vault_search_index, missing_title).len()).to_equal(2)  # oracle: 2 hits — the home note that links [[missing_title]] plus the newly created note titled with it (ccab10fb12b)
 
     it "hands external Markdown links to a configured browser command":
         # @capture(bit_table): the scenario state transitions retained as checked values
