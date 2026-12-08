@@ -191,7 +191,12 @@ fn db_store_read_accounted(root: text, max_io_bytes: u64, channel: text = "seman
     val path = _db_store_object(root, head, channel)
     if not file_exists(path):
         return Err("SCVDB_STORE_OBJECT_MISSING")
-    val hard_limit = if channel == "checkpoint-install": 2048u64 else: 67108864u64
+    val hard_limit = if channel == "checkpoint-install":
+        2048u64
+    elif channel == "gateway-publish-work":
+        1049088u64
+    else:
+        67108864u64
     val remaining = max_io_bytes - charged
     if remaining == 0u64: return Err("SCVDB_STORE_READ_QUOTA")
     val limit = if remaining < hard_limit: remaining else: hard_limit
@@ -202,6 +207,7 @@ fn db_store_read_accounted(root: text, max_io_bytes: u64, channel: text = "seman
             return Err("SCVDB_STORE_OBJECT_CORRUPT")
     val view = _db_store_decode_read(head, encoded)
     if view.code != "ok": return Err(view.code)
+    if channel == "gateway-publish-work" and view.state.byte_len() > 1048576: return Err("SCVDB_STORE_QUOTA")
     _db_store_accounted(view, charged + encoded.len() as u64)
 
 fn db_store_read(root: text, channel: text = "semantic") -> DbStoreView:
@@ -294,6 +300,7 @@ fn _db_store_request_scope(root: text, expected_head: text, transaction_id: text
     if state.len() < 0 or state.len() > 67108608:
         return "SCVDB_STORE_QUOTA"
     if channel == "checkpoint-install" and state.len() > 1024: return "SCVDB_STORE_QUOTA"
+    if channel == "gateway-publish-work" and state.byte_len() > 1048576: return "SCVDB_STORE_QUOTA"
     if not is_dir(root):
         return "SCVDB_STORE_ROOT"
     val scope = _db_store_scope(root, channel)
@@ -316,11 +323,19 @@ fn db_store_commit(root: text, expected_head: text, transaction_id: text, state:
     db_store_commit_with_absent_channels(root, expected_head, transaction_id, state, channel, [])
 
 fn db_store_commit_with_absent_channels(root: text, expected_head: text, transaction_id: text, state: text, channel: text, absent_channels: [text]) -> DbStoreView:
+    _db_store_commit_with_policy(root, expected_head, transaction_id, state, channel, absent_channels, false)
+
+# Dispatch authority is not an idempotent transaction reply. Require the
+# current head under the actual SJ lease, even for otherwise identical bytes.
+fn db_store_commit_strict(root: text, expected_head: text, transaction_id: text, state: text, channel: text) -> DbStoreView:
+    _db_store_commit_with_policy(root, expected_head, transaction_id, state, channel, [], true)
+
+fn _db_store_commit_with_policy(root: text, expected_head: text, transaction_id: text, state: text, channel: text, absent_channels: [text], strict_current: bool) -> DbStoreView:
     val scope = _db_store_request_scope(root, expected_head, transaction_id, state, channel)
     if scope != "": return _db_store_error(scope)
     var seen: [text] = []
     for other in absent_channels:
-        if not ["semantic", "bridge", "ci", "settlement", "pages", "retention", "paged", "settlement-work", "checkpoint-install"].contains(other) or other == channel or seen.contains(other):
+        if not ["semantic", "bridge", "ci", "settlement", "pages", "retention", "paged", "settlement-work", "checkpoint-install", "gateway-publish-work"].contains(other) or other == channel or seen.contains(other):
             return _db_store_error("SCVDB_STORE_ABSENCE_SCOPE")
         seen.push(other)
     val nonce = random_hex(16) ?? ""
@@ -336,7 +351,24 @@ fn db_store_commit_with_absent_channels(root: text, expected_head: text, transac
     var absent = true
     for other in absent_channels:
         if db_store_read(root, other).code != "empty": absent = false
-    if absent: result = _db_store_commit_owned(root, expected_head, transaction_id, state, channel)
+    if absent:
+        if strict_current:
+            val current = db_store_read(root, channel)
+            if current.code != "empty" and current.code != "ok":
+                result = current
+            elif current.head != expected_head:
+                result = DbStoreView(code: "SCVDB_STORE_HEAD_ADVANCED", head: current.head, parent: current.parent,
+                    transaction_id: current.transaction_id, state: current.state, checkpoint_anchor: current.checkpoint_anchor)
+            else:
+                # A current-head no-op may reaffirm durability, but a stale
+                # producer cannot obtain another acknowledgement.
+                val parent = if current.code == "ok" and current.state == state and current.transaction_id == transaction_id:
+                    current.parent
+                else:
+                    expected_head
+                result = _db_store_commit_owned(root, parent, transaction_id, state, channel)
+        else:
+            result = _db_store_commit_owned(root, expected_head, transaction_id, state, channel)
     elif channel == "paged": result = _db_store_error("SCVDB_PAGED_MIGRATION_REQUIRED")
     val released = scv_sj_lease_release(root, holder)
     if not released.starts_with("ok:") or scv_sj_lease_is_held(root):
@@ -390,7 +422,7 @@ fn db_store_checkpoint_install_held(root: text, holder: text, expected_journal_h
     if current.head != expected_source_head and current.head != installed_head: return _db_store_error("SCVDB_STORE_HEAD_ADVANCED")
     _db_store_publish_owned(root, expected_source_head, transaction_id, state, channel, Some(checkpoint_anchor))
 
-export DbStoreView, db_store_read, db_store_commit, db_store_commit_held
+export DbStoreView, db_store_read, db_store_commit, db_store_commit_held, db_store_commit_strict
 export db_store_commit_with_absent_channels
 export db_local_path_scope, db_local_existing_canonical
 export db_store_generation_head, db_store_checkpoint_barrier, db_store_checkpoint_install_held

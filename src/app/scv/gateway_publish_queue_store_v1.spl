@@ -1,5 +1,5 @@
 # Durable local queue owner. No external provider calls under the SJ writer.
-use app.scv.db.local_store.{db_store_read, db_store_commit}
+use app.scv.db.local_store.{db_store_read, db_store_commit_strict}
 use app.scv.gateway_draft_store_v1.{ScvDraftBlobAdmittedScopeV1}
 use app.scv.gateway_github_publish_v2.{ScvGatewayGithubPublishPolicyV2,
     ScvGatewayGithubPublishRequestV2, scv_gateway_github_publish_outbox_identity_v2}
@@ -26,13 +26,10 @@ pub fn scv_gateway_queue_store_open_v1(root: text) -> Result<ScvGatewayPublishQu
 fn _queue_store_commit_v1(root: text, expected_head: text,
         queue: ScvGatewayPublishQueueV1) -> Result<ScvGatewayPublishQueueViewV1, text>:
     val encoded = scv_gateway_queue_encode_v1(queue)?
-    val stored = db_store_read(root, QUEUE_CHANNEL_V1)
-    if stored.code != "empty" and stored.code != "ok": return Err(stored.code)
-    if stored.head != expected_head: return Err("SCVDB_STORE_HEAD_ADVANCED")
-    # Even a no-op repeats the existing generation via the atomic store CAS;
-    # the earlier read is not itself a concurrency interlock.
-    val parent = if stored.code == "ok" and stored.state == encoded: stored.parent else: expected_head
-    val committed = db_store_commit(root, parent, sha256_text(encoded), encoded, QUEUE_CHANNEL_V1)
+    # The strict current-head test occurs under the SJ lease. In particular,
+    # two identical claim computations must not both receive dispatch rights
+    # through the generic store's exact-transaction replay path.
+    val committed = db_store_commit_strict(root, expected_head, sha256_text(encoded), encoded, QUEUE_CHANNEL_V1)
     if committed.code != "ok": return Err(committed.code)
     Ok(ScvGatewayPublishQueueViewV1(head: committed.head, queue: queue))
 

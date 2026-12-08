@@ -8,7 +8,7 @@ use app.scv.db.git_candidate.{DbGitCandidateFile, DbGitCandidateRequest,
 use app.scv.db.settlement_journal_codec.{db_settlement_files_bytes}
 use app.scv.gateway_draft_store_v1.{ScvDraftBlobAdmittedScopeV1,
     ScvDraftBlobRequestV1, ScvDraftBlobReceiptV1, scv_draft_blob_put_v1,
-    scv_draft_blob_get_v1}
+    scv_draft_blob_get_v1, scv_draft_blob_reaffirm_request_v1}
 use app.scv.gateway_github_v1.{ScvGithubRepositoryV1, ScvGithubReadPolicyV1,
     ScvGithubReadKindV1, ScvGithubReadRequestV1, ScvGithubReadResultV1,
     scv_gateway_github_read_live_v1, scv_gateway_github_result_validate_v1,
@@ -120,10 +120,13 @@ pub fn scv_gateway_github_publish_policy_validate_v2(policy: ScvGatewayGithubPub
     scv_gateway_github_policy_validate_v1(policy.github)?
     Ok(true)
 
+pub fn scv_gateway_github_topic_ref_v2(repository_id: text, principal_id: text, request_id: text) -> text:
+    val subject = "scv-gateway-github-topic-v2\n{repository_id.len()}:{repository_id}\n{principal_id.len()}:{principal_id}\n{request_id.len()}:{request_id}\n"
+    "refs/heads/scv/" + sha256_text(subject)[0:32]
+
 fn _scv_gh_publish_topic_ref_v2(policy: ScvGatewayGithubPublishPolicyV2,
         scope: ScvDraftBlobAdmittedScopeV1, request_id: text) -> text:
-    val subject = "scv-gateway-github-topic-v2\n{policy.repository.repository_id.len()}:{policy.repository.repository_id}\n{scope.principal_id.len()}:{scope.principal_id}\n{request_id.len()}:{request_id}\n"
-    "refs/heads/scv/" + sha256_text(subject)[0:32]
+    scv_gateway_github_topic_ref_v2(policy.repository.repository_id, scope.principal_id, request_id)
 
 fn _scv_gh_publish_scope_v2(policy: ScvGatewayGithubPublishPolicyV2,
         scope: ScvDraftBlobAdmittedScopeV1, request: ScvGatewayGithubPublishRequestV2,
@@ -235,13 +238,19 @@ fn _scv_gh_publish_result_v2(state: text, policy: ScvGatewayGithubPublishPolicyV
 
 fn _scv_gh_publish_save_v2(policy: ScvGatewayGithubPublishPolicyV2,
         scope: ScvDraftBlobAdmittedScopeV1, request: ScvGatewayGithubPublishRequestV2,
-        envelope: [u8], digest: text) -> Result<ScvDraftBlobReceiptV1, text>:
-    val receipt = match scv_draft_blob_put_v1(policy.outbox_root, scope,
-            ScvDraftBlobRequestV1(repository_id: scope.repository_id,
-                principal_id: scope.principal_id, request_id: request.request_id,
-                content_sha256: digest, bytes: envelope)):
+        envelope: [u8], digest: text, require_intent: bool) -> Result<ScvDraftBlobReceiptV1, text>:
+    val blob = ScvDraftBlobRequestV1(repository_id: scope.repository_id,
+        principal_id: scope.principal_id, request_id: request.request_id,
+        content_sha256: digest, bytes: envelope)
+    val saved = if require_intent:
+        scv_draft_blob_reaffirm_request_v1(policy.outbox_root, scope, blob)
+    else:
+        scv_draft_blob_put_v1(policy.outbox_root, scope, blob)
+    val receipt = match saved:
         case Ok(value): value
         case Err(reason):
+            if reason == "SCV_DRAFT_BLOB_INTENT_MISSING":
+                return Err("SCV_GH_PUBLISH_PREPARE_INTENT_MISSING")
             if reason == "SCV_DRAFT_BLOB_IDEMPOTENCY_CONFLICT":
                 return Err("SCV_GH_PUBLISH_IDEMPOTENCY_CONFLICT")
             return Err("SCV_GH_PUBLISH_DURABILITY")
@@ -282,7 +291,7 @@ pub fn scv_gateway_github_publish_outbox_identity_v2(policy: ScvGatewayGithubPub
     # preparation receipt. This result is local, not an upstream observation.
     val saved = scv_draft_blob_get_v1(policy.outbox_root, scope, digest)?
     if saved != envelope: return Err("SCV_GH_PUBLISH_OUTBOX_IDENTITY")
-    _scv_gh_publish_save_v2(policy, scope, request, envelope, digest)?
+    _scv_gh_publish_save_v2(policy, scope, request, envelope, digest, true)?
     Ok(_scv_gh_publish_result_v2("export_prepared", policy, scope, request, digest))
 
 pub fn scv_gateway_github_publish_candidate_for_outbox_v2(policy: ScvGatewayGithubPublishPolicyV2,
@@ -311,7 +320,7 @@ pub fn scv_gateway_github_publish_landing_candidate_v2(policy: ScvGatewayGithubP
     if saved != envelope: return Err("SCV_GH_PUBLISH_OUTBOX_IDENTITY")
     # Reissue the immutable put so a retried/lost acknowledgement observes the
     # draft owner's durability receipt and directory barriers before readback.
-    _scv_gh_publish_save_v2(policy, scope, request, envelope, digest)?
+    _scv_gh_publish_save_v2(policy, scope, request, envelope, digest, true)?
     _scv_gh_publish_candidate_v2(policy, request, lease_held)
 
 pub fn scv_gateway_github_publish_prepare_v2(policy: ScvGatewayGithubPublishPolicyV2,
@@ -328,16 +337,21 @@ pub fn scv_gateway_github_publish_prepare_v2(policy: ScvGatewayGithubPublishPoli
     match scv_draft_blob_get_v1(policy.outbox_root, scope, digest):
         case Ok(saved):
             if saved != envelope: return Err("SCV_GH_PUBLISH_OUTBOX_IDENTITY")
-            val existing = _scv_gh_publish_candidate_v2(policy, request, lease_held)?
-            val receipt = _scv_gh_publish_save_v2(policy, scope, request, envelope, digest)
-            db_git_candidate_cleanup(existing)?
-            receipt?
-            return Ok(_scv_gh_publish_result_v2("export_prepared", policy, scope, request, digest))
+            # A scoped object may be shared by unrelated draft identities.
+            # Only an existing preparation intent permits the recovery path.
+            match _scv_gh_publish_save_v2(policy, scope, request, envelope, digest, true):
+                case Ok(_):
+                    val existing = _scv_gh_publish_candidate_v2(policy, request, lease_held)?
+                    db_git_candidate_cleanup(existing)?
+                    return Ok(_scv_gh_publish_result_v2("export_prepared", policy, scope, request, digest))
+                case Err(reason):
+                    if reason != "SCV_GH_PUBLISH_PREPARE_INTENT_MISSING": return Err(reason)
+                    # No prior preparation: fall through to fresh base validation.
         case Err(reason):
             if reason != "SCV_DRAFT_BLOB_FILE": return Err("SCV_GH_PUBLISH_DURABILITY")
     val candidate = scv_gateway_github_publish_candidate_restore_v2(policy,
         scope, request, read, lease_held)?
-    val saved = _scv_gh_publish_save_v2(policy, scope, request, envelope, digest)
+    val saved = _scv_gh_publish_save_v2(policy, scope, request, envelope, digest, false)
     val cleaned = db_git_candidate_cleanup(candidate)
     match saved:
         Ok(_): ()
@@ -385,3 +399,5 @@ export scv_gateway_github_publish_candidate_for_outbox_v2
 export scv_gateway_github_publish_landing_candidate_v2
 
 export scv_gateway_github_publish_outbox_identity_v2
+
+export scv_gateway_github_topic_ref_v2

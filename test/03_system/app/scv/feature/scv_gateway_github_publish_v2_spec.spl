@@ -66,7 +66,7 @@ use app.scv.db.git_candidate.{
     db_git_candidate_commit_bytes, db_git_candidate_publish_topic_create,
     db_git_candidate_cleanup
 }
-use app.scv.gateway_draft_store_v1.{ScvDraftBlobAdmittedScopeV1, scv_draft_blob_get_v1}
+use app.scv.gateway_draft_store_v1.{ScvDraftBlobAdmittedScopeV1, ScvDraftBlobRequestV1, scv_draft_blob_get_v1, scv_draft_blob_put_v1}
 use app.scv.gateway_github_v1.{
     ScvGithubRepositoryV1, ScvGithubReadPolicyV1,
     ScvGithubReadKindV1, ScvGithubReadRequestV1, ScvGithubReadResultV1,
@@ -79,6 +79,7 @@ use app.scv.gateway_github_publish_v2.{
     scv_gateway_github_publish_candidate_for_outbox_v2
 }
 use app.scv.gateway_publish_queue_store_v1.*
+use app.scv.db.local_store.{db_store_read, db_store_commit_strict}
 use app.scv.gateway_config_v1.{ScvGatewayConfigV1}
 use app.scv.gateway_publish_service_v2.{
     scv_gateway_publish_request_encode_v2,
@@ -489,6 +490,19 @@ describe "SCV GitHub gateway publication preparation v2":
         step("Authenticate the prepared identity before acknowledging queue admission")
         val empty = scv_gateway_queue_store_open_v1(fixture.source).unwrap()
         expect(empty.queue.jobs.len()).to_equal(0)
+        step("Reject matching scoped bytes without the request-bound preparation intent")
+        val decoy_store = secure_temp_dir_raw(fixture.root, "ob-decoy-")
+        val envelope = scv_draft_blob_get_v1(fixture.store_root, fixture.scope, digest).unwrap()
+        scv_draft_blob_put_v1(decoy_store, fixture.scope,
+            ScvDraftBlobRequestV1(repository_id: fixture.scope.repository_id,
+                principal_id: fixture.scope.principal_id, request_id: "different-draft",
+                content_sha256: digest, bytes: envelope)).unwrap()
+        var decoy_policy = policy
+        decoy_policy.outbox_root = decoy_store
+        match scv_gateway_queue_store_enqueue_v1(decoy_policy, fixture.scope, fixture.request, digest, empty.head, 1):
+            case Err(reason): expect(reason).to_equal("SCV_GH_PUBLISH_PREPARE_INTENT_MISSING")
+            case Ok(_): fail("unbound object must not produce queue admission")
+        expect(scv_gateway_queue_store_open_v1(fixture.source).unwrap().head).to_equal(empty.head)
         expect(scv_gateway_queue_store_enqueue_v1(policy, fixture.scope, fixture.request,
             sha256_text("wrong envelope"), empty.head, 1).is_err()).to_equal(true)
         val admitted = scv_gateway_queue_store_enqueue_v1(policy, fixture.scope, fixture.request,
@@ -502,6 +516,12 @@ describe "SCV GitHub gateway publication preparation v2":
         val claim = scv_gateway_queue_store_claim_v1(fixture.source, reopened.head, 1, 5, "worker-a", 1).unwrap()
         val old_job = claim.job.unwrap()
         expect(old_job.state).to_equal("lease_publish")
+        # Simulate a second producer that computed the identical claim from
+        # the old head before the first producer committed. The local store
+        # must reject the stale replay under its writer lease.
+        val committed = db_store_read(fixture.source, "gateway-publish-work")
+        expect(db_store_commit_strict(fixture.source, reopened.head, committed.transaction_id,
+            committed.state, "gateway-publish-work").code).to_equal("SCVDB_STORE_HEAD_ADVANCED")
         val restart = scv_gateway_queue_store_open_v1(fixture.source).unwrap()
         val recover = scv_gateway_queue_store_claim_v1(fixture.source, restart.head, 6, 5, "worker-b", 1).unwrap()
         expect(recover.job.unwrap().state).to_equal("lease_reconcile")

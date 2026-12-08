@@ -258,10 +258,25 @@ fn _scv_draft_blob_put_scope_v1(root: text, scope: ScvDraftBlobAdmittedScopeV1,
 
 pub fn scv_draft_blob_put_v1(store_root: text, admitted_scope: ScvDraftBlobAdmittedScopeV1,
                              request: ScvDraftBlobRequestV1) -> Result<ScvDraftBlobReceiptV1, text>:
+    _scv_draft_blob_put_owned_v1(store_root, admitted_scope, request, false)
+
+# Recovery may repair a receipt only for an existing immutable request intent.
+# A content-addressed object alone does not prove a particular preparation.
+pub fn scv_draft_blob_reaffirm_request_v1(store_root: text, admitted_scope: ScvDraftBlobAdmittedScopeV1,
+        request: ScvDraftBlobRequestV1) -> Result<ScvDraftBlobReceiptV1, text>:
+    _scv_draft_blob_put_owned_v1(store_root, admitted_scope, request, true)
+
+fn _scv_draft_blob_put_owned_v1(store_root: text, admitted_scope: ScvDraftBlobAdmittedScopeV1,
+        request: ScvDraftBlobRequestV1, require_intent: bool) -> Result<ScvDraftBlobReceiptV1, text>:
     # This scope is a trusted in-process value from the host policy resolver.
     # The request identity fields bind to it; they never create authorization.
     val paths = _scv_draft_blob_put_scope_v1(store_root, admitted_scope, request)?
     if not _scv_draft_blob_paths_scope_v1(store_root, paths): return Err("SCV_DRAFT_BLOB_SCOPE")
+    if require_intent:
+        match path_entry_present(paths.intent):
+            case Ok(present):
+                if not present: return Err("SCV_DRAFT_BLOB_INTENT_MISSING")
+            case Err(_): return Err("SCV_DRAFT_BLOB_SCOPE")
     val relative = paths.scoped_root[store_root.len() + 1:]
     val objects_relative = relative + "/objects"
     val requests_relative = relative + "/requests"
@@ -283,6 +298,7 @@ pub fn scv_draft_blob_put_v1(store_root: text, admitted_scope: ScvDraftBlobAdmit
         if not file_fsync(paths.intent) or not directory_fsync(requests):
             return Err("SCV_DRAFT_BLOB_SYNC")
     else:
+        if require_intent: return Err("SCV_DRAFT_BLOB_INTENT_MISSING")
         _scv_draft_blob_publish_record_v1(requests, paths.intent, intent)?
     val receipt_present = match path_entry_present(paths.receipt):
         Ok(value): value
@@ -539,3 +555,5 @@ pub fn scv_snapshot_offline_pin_import_v1(store_root: text,
 export ScvDraftSnapshotRootReceiptV1, ScvDraftSnapshotRootReadV1, scv_draft_blob_verify_present_v1
 export scv_draft_snapshot_root_publish_v1, scv_draft_snapshot_root_read_v1
 export scv_snapshot_offline_pin_import_v1
+
+export scv_draft_blob_reaffirm_request_v1

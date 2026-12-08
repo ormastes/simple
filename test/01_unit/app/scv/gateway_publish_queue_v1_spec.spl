@@ -1,15 +1,17 @@
 # @req REQ-SCV-GHQ-001 REQ-SCV-GHQ-002 REQ-SCV-GHQ-003 REQ-SCV-GHQ-004 NFR-SCV-GHQ-001 NFR-SCV-GHQ-002
-use std.spec.{describe, it, expect, step}
-use app.scv.gateway_github_publish_v2.{ScvGatewayGithubPublishResultV2}
+use std.spec.{describe, it, expect, step, fail}
+use app.scv.gateway_github_publish_v2.{ScvGatewayGithubPublishResultV2, scv_gateway_github_topic_ref_v2}
 use app.scv.gateway_publish_queue_v1.*
 use std.common.crypto.sha256.{sha256_text}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
 
 fn setup_gateway_queue_prepared(repository_id: text, request_id: text) -> ScvGatewayGithubPublishResultV2:
     val hash = sha256_text("{repository_id}/{request_id}")
     ScvGatewayGithubPublishResultV2(state: "export_prepared", publication: "not_acceptance",
         repository_id: repository_id, principal_id: "queue-owner", request_id: request_id,
         base_ref: "refs/heads/main", expected_base_head: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-        topic_ref: "refs/heads/scv/" + hash[:32], candidate_oid: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        topic_ref: scv_gateway_github_topic_ref_v2(repository_id, "queue-owner", request_id), candidate_oid: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         content_sha256: hash)
 
 describe "SCV local gateway publish queue v1":
@@ -125,4 +127,34 @@ describe "SCV local gateway publish queue v1":
         expect(unresolved.jobs[0].attempts).to_equal(16)
         expect(unresolved.jobs[0].state).to_equal("paused_unknown")
         expect(scv_gateway_queue_claim_v1(unresolved, 30, 5, "worker", 1).unwrap().job.is_none()).to_equal(true)
-        expect(scv_gateway_queue_decode_v1("not a queue").is_err()).to_equal(true)
+        match scv_gateway_queue_decode_v1("{"):
+            case Err(reason): expect(reason).to_equal("SCV_GHQ_ENCODING")
+            case Ok(_): fail("malformed queue must reject")
+
+    it "decoder rejects canonical but impossible state reason and evidence combinations":
+        val queue = scv_gateway_queue_enqueue_v1(scv_gateway_queue_empty_v1(),
+            setup_gateway_queue_prepared("repo-a", "corrupt"), 1).unwrap()
+        val claim = scv_gateway_queue_claim_v1(queue, 1, 10, "worker", 1).unwrap()
+        val job = claim.job.unwrap()
+        val uncertain = scv_gateway_queue_finish_v1(claim.queue, job.key, "worker", job.fence, 2,
+            "uncertain", "", "", 0).unwrap()
+        val encoded = scv_gateway_queue_encode_v1(uncertain).unwrap()
+        # Changing only the state must not create a replayable publish job.
+        val altered = encoded.replace("state: reconcile", "state: queued")
+        expect(altered == encoded).to_equal(false)
+        expect(scv_gateway_queue_decode_v1(altered).is_err()).to_equal(true)
+        val wrong_ref = encoded.replace(job.topic_ref, scv_gateway_github_topic_ref_v2("repo-a", "queue-owner", "other"))
+        expect(wrong_ref == encoded).to_equal(false)
+        expect(scv_gateway_queue_decode_v1(wrong_ref).is_err()).to_equal(true)
+        val read = scv_gateway_queue_claim_v1(uncertain, 2, 10, "reader", 1).unwrap()
+        val absent = scv_gateway_queue_finish_v1(read.queue, job.key, "reader", read.job.unwrap().fence, 3,
+            "confirmed_absent", "", sha256_text("absence"), 0).unwrap()
+        val absent_wire = scv_gateway_queue_encode_v1(absent).unwrap()
+        val missing_evidence = absent_wire.replace(sdn_encode_canonical(SdnValue.String(sha256_text("absence"))),
+            sdn_encode_canonical(SdnValue.String("")))
+        expect(missing_evidence == absent_wire).to_equal(false)
+        expect(scv_gateway_queue_decode_v1(missing_evidence).is_err()).to_equal(true)
+        val leased = scv_gateway_queue_encode_v1(claim.queue).unwrap()
+        val overlong = leased.replace("lease_until: 11", "lease_until: 5000")
+        expect(overlong == leased).to_equal(false)
+        expect(scv_gateway_queue_decode_v1(overlong).is_err()).to_equal(true)

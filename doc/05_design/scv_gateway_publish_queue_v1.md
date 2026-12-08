@@ -23,5 +23,7 @@ not hidden environment reads.
 
 The codec accepts only canonical SDN and exact field sets; load rejects
 malformed, oversized, duplicate or inconsistent entries. The store uses the
-existing atomic generation compare-and-publish and readback. Local no-op
+existing atomic generation compare-and-publish and readback, with a strict
+current-head test under the SJ writer lease before any replay acknowledgement.
+An identical stale claim cannot grant a second dispatch lease. Local no-op
 enqueue returns the current identity. Only committed leases may be dispatched.
