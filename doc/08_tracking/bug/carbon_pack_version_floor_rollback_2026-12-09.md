@@ -35,3 +35,14 @@ numeric prerelease reversal and ABI-minor reversal, stable advancement,
 ABI-major reset, stable-to-prerelease reversal, invalid explicit ref, duplicate
 base row and invalid base semver. The exact previous
 protected manifest is the historical floor for checking the repair.
+
+## Rebase over subsequent protected changes
+
+Protected `c95350addbf161bc532c14c913b9391eb8877d89` added MIR, codegen and
+compiler-driver sources after the earlier floor comparison. Its manifest
+advanced codegen 1.2.0 -> 1.3.0 and driver 1.11.0 -> 1.12.0 from the already
+lowered values. Preserve those independently intended minor/ABI advances
+above the historical floors: codegen 1.5.0 / ABI 1.5 and driver 1.14.0 /
+ABI 1.14. The changed MIR implementation receives 1.4.1 / ABI 1.4; the two
+unchanged library packs retain their exact historical floors. Front/HIR
+1.7.0 and 1.4.0 remain unchanged. This PR changes no pack source bytes.
