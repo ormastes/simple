@@ -104,3 +104,8 @@ gate on a Linux lane with Xvfb + a Vulkan ICD and attach
 ## Triage 2026-11-13 (Linux aarch64, lane uia) — row stays OPEN
 
 Blocked on this host: check-gui-vulkan-window.shs needs Xvfb and a gui-feature seed; this host has xwd but no Xvfb or xvfb-run, and the gate app examples/06_io/ui/widget_showcase_gui.spl is owned by another lane today. Source note: present=false in the renderer line is static metadata (BackendProbeResult.has_present is never set for Vulkan in backend_probe.spl), not a symptom.
+
+
+## Update 2026-12-08 (ARM64 Linux, lane a3-2)
+
+- Re-checked on ARM64 Linux (`thor`, HEAD `4892c7549c3`): `Xvfb` absent on PATH; still host-blocked and WSI-display-gated. Status stays `open`.

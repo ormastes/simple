@@ -1,6 +1,6 @@
 # Iterator.collect generic restoration
 
-Status: open
+Status: fix-implemented-verification-pending
 
 ## Problem
 
@@ -82,3 +82,8 @@ signature or revert to the ceiling.
 
 **Claim:** the stale 2026-11-09 `fixing` claim (p2_29, source assessment only)
 is released.
+
+## Update 2026-12-08 (ARM64 Linux, lane a3-2)
+
+- Re-verified on ARM64 Linux (`--mode=interpreter`, seed `f900ca27a8`): `test/01_unit/std/iterator_collect_generic_spec.spl` -> `7 total, 7 passed, 0 failed`.
+- Transitioned via `bug-claim.shs` (`claim` + `wait-verify`) to `fix-implemented-verification-pending`, pending `native-build` verification of `test/01_unit/std/iterator_collect_generic_spec.spl`.

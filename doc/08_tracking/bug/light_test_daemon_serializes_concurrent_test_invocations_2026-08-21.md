@@ -195,3 +195,10 @@ Evidence note for the update above: the "cannot recur" claim comes from reading 
 The pinning spec was re-run on this lane:
 `SIMPLE_LIB=<worktree>/src C:/dev/keep/seeds/simple-local-20261127l.exe test test/01_unit/app/test_runner_new/daemon_backlog_bypass_spec.spl --mode=interpreter`
 gave `Results: 13 total, 13 passed, 0 failed`.
+
+
+## Update 2026-12-08 (ARM64 Linux, lane a3-2)
+
+- Re-verified on ARM64 Linux (`thor`, HEAD `4892c7549c3`, seed `f900ca27a8 --mode=interpreter`):
+  - `test/01_unit/app/test_runner_new/daemon_backlog_bypass_spec.spl` -> `13 total, 13 passed, 0 failed`.
+- `src/app/test_daemon/light_daemon.spl` bounded worker pool (fix 1) and high-queue-depth empty-read sub-question remain `open`.

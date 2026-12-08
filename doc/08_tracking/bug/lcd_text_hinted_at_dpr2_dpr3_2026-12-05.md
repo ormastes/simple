@@ -4,8 +4,7 @@
 - **Severity:** P3. Every text run at DPR 2 or 3 whose device size is 48 px
   or less is off Chrome by up to 239 levels on its top rows. The catalog gate
   runs 1x and 4x only, so nothing measures it.
-- **Status:** open (web text raster, `src/lib/common/encoding/sfnt_glyf.spl`
-  `_glyph_outline` and `src/lib/nogc_sync_mut/text_layout/font_renderer.spl`).
+- **Status:** FIXED (2026-12-08) — web text above DSF 1 uses unhinted LCD outlines (`sfnt_lcd_glyph_outline_unhinted` in `src/lib/common/encoding/sfnt_glyf.spl`, `text-hinting: none` in `src/lib/common/ui/draw_ir_device_scale.spl`, `FontRenderer.set_lcd_hinting` in `src/lib/nogc_sync_mut/text_layout/font_renderer.spl`).
 - **Observed:** 2026-12-05, Rust seed `4782e31b6ea` (vulkan,cuda), base
   `2a8dd4e8307` (release/1.0.0), branch `work/render-button-dpr-probe-20261205`.
 
@@ -80,3 +79,13 @@ same choice for canvas with `set_text_light_hint(k == 1)`.
 The text renderer needs the device scale for this, and it does not take one
 today. Add a DPR 2 / 3 Chrome pin for label glyphs with the fix. Add a 2x/3x
 catalog lane too if it is wanted, since nothing ratchets these scales now.
+
+## Resolution 2026-12-08 (ARM64 Linux, lane a3-2)
+
+- **Fix landed in commits:**
+  - `7afb393b882` (`fix(web-render): LCD text above device scale 1 is unhinted, as in Chrome`): added `sfnt_lcd_glyph_outline_unhinted` (unhinted outline at 26.6 size on both axes, baseline-framed, `slo_ft26`), tagged `k > 1` text commands `text-hinting: none` in `draw_ir_device_scale.spl`, wired `Engine2D.set_lcd_hinting` -> `FontRenderer.set_lcd_hinting` with mode-keyed caches (`_lcd_hint_tag`).
+  - `343b11e4571` (`fix(web-render): authored f32 font size at device scale; LCD last-advance phases`).
+- **Verified on ARM64 Linux (`thor`, HEAD `4892c7549c3`, seed `f900ca27a8`):**
+  - Reproducer: `test/01_unit/browser_engine/lcd_text_unhinted_above_dsf1_chrome159_spec.spl` -> `8 total, 8 passed, 0 failed` (default mode, 53s; timed out at 55s in `--mode=interpreter`).
+  - Prevention: `test/01_unit/lib/nogc_sync_mut/text_layout/font_renderer_lcd_hinting_mode_spec.spl --mode=interpreter` -> `1 total, 1 passed, 0 failed` (`/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf` present on host).
+- **Close evidence:** `close_evidence reproducer=test/01_unit/browser_engine/lcd_text_unhinted_above_dsf1_chrome159_spec.spl prevention=test/01_unit/lib/nogc_sync_mut/text_layout/font_renderer_lcd_hinting_mode_spec.spl`

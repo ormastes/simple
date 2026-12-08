@@ -33,3 +33,10 @@ guard spec still pinning the rejection. What is needed is unchanged: an
 a **Linux host** with the rv32 cross toolchain (`clang
 --target=riscv32-linux-gnu`, rv32 libc sysroot, compiler-rt) to build the
 hosted C runtime/entry and flip the three gates. Not a Windows-lane fix.
+
+
+## Update 2026-12-08 (ARM64 Linux, lane a3-2)
+
+- Re-verified on ARM64 Linux (`thor`, HEAD `4892c7549c3`, seed `f900ca27a8 --mode=interpreter`):
+  - `test/01_unit/compiler/backend/hosted_c_target_guard_spec.spl` -> `26 total, 26 passed, 0 failed` (fail-closed rejection pinned).
+- Remains `open` pending owner decision on hosted rv32 Linux 1.0 scope and rv32 cross C toolchain.
