@@ -16,7 +16,8 @@ use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_end
 use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
 use compiler.driver.cache.module_artifacts_v1.{module_artifacts_reemit_v1,
     module_tldr_companion_path_v1, module_artifacts_emit_scoped_count_v1,
-    module_artifacts_emit_unscoped_count_v1}
+    module_artifacts_emit_unscoped_count_v1,
+    module_artifacts_emit_driver_hold_begin_v1, module_artifacts_emit_driver_hold_end_v1}
 
 val DIR = "build/test_tmp/module_artifacts_emit_scope_v1"
 val ROOT = "build/test_tmp/module_artifacts_emit_scope_v1/tldr"
@@ -51,6 +52,25 @@ describe "module artifact emit transient scope":
         expect(b_first != "").to_equal(true)
         expect(companion_bytes("a.spl")).to_equal(a_first)
         expect(companion_bytes("b.spl")).to_equal(b_first)
+
+    # A live driver (mid-AOT, e.g. BuildCache.update_entry under a bound .tldr
+    # root) owns frontend pools the scoped branch would reset; the emit must
+    # take the unscoped path, and the hold must not be sticky.
+    it "takes the unscoped path while a live driver holds the frontend":
+        val reference = companion_bytes("a.spl")
+        val scoped_before = module_artifacts_emit_scoped_count_v1()
+        val unscoped_before = module_artifacts_emit_unscoped_count_v1()
+        module_artifacts_emit_driver_hold_begin_v1()
+        val held = module_artifacts_reemit_v1(DIR + "/a.spl", ROOT)
+        module_artifacts_emit_driver_hold_end_v1()
+        expect(held).to_equal("")
+        expect(module_artifacts_emit_scoped_count_v1()).to_equal(scoped_before)
+        expect(module_artifacts_emit_unscoped_count_v1()).to_equal(unscoped_before + 1)
+        expect(transient_array_scope_state_v1()).to_equal(0)
+        expect(companion_bytes("a.spl")).to_equal(reference)
+        expect(module_artifacts_reemit_v1(DIR + "/a.spl", ROOT)).to_equal("")
+        expect(module_artifacts_emit_scoped_count_v1()).to_equal(scoped_before + 1)
+        expect(module_artifacts_emit_unscoped_count_v1()).to_equal(unscoped_before + 1)
 
     # Last on purpose: the fallback's allocations belong to the foreign scope,
     # which this example ends.
