@@ -38,7 +38,14 @@ fn obligation(id: text, status: TraceQualificationStatus) -> TraceObligationResu
         test_kind: TraceTestKind.System, status: status, selected_observation_ids: ["observation-1"], reasons: ["fixture reason"])
 
 fn sample() -> TraceEvidenceBundleV2:
-    val sel = trace_selection_new_v1("simple", "rev:1", "g-20", "REQ-42", TraceNodeKind.Requirement, "fixture")
+    var sel = trace_selection_new_v1("simple", "rev:1", "g-20", "REQ-42", TraceNodeKind.Requirement, "fixture-agent")
+    sel.attempt_id = Some("attempt-1")
+    sel.step_index = Some(4)
+    sel.target_profile = "linux-native"
+    var filters = sel.filters
+    filters.target_profile = "filter-profile"
+    filters.feature_key = "feature"
+    sel.filters = filters
     val graph = TraceGraph(subject: SnapshotSubject(repository_id: "simple", snapshot_id: "rev:1", kind: "worktree",
         revision_id: "rev:1", tree_id: "tree", object_format: "sha256"), input_manifest_id: "manifest", nodes: [],
         test_definitions: [], claims: [], edges: [], edge_origins: [], origins: [], locators: [], diagnostics: [],
@@ -52,13 +59,16 @@ fn sample() -> TraceEvidenceBundleV2:
             obligation("s", TraceQualificationStatus.Stale), obligation("a", TraceQualificationStatus.NotApplicable)],
         structural_covered: TraceCoverageCountV1(value: 1), structural_total: TraceCoverageCountV1(value: 6),
         execution_covered: TraceCoverageCountV1(value: 1), execution_total: TraceCoverageCountV1(value: 6), complete: TraceCompletenessV1.Complete)
+    val empty_qual = TraceQualification(subject_id: "REQ-empty", run_id: "", results: [],
+        structural_covered: TraceCoverageCountV1(value: 0), structural_total: TraceCoverageCountV1(value: 2),
+        execution_covered: TraceCoverageCountV1(value: 0), execution_total: TraceCoverageCountV1(value: 2), complete: TraceCompletenessV1.Incomplete)
     val coverage = TraceCoverageRecordV1(level: TraceTestLevelV2.Acceptance, metric_name: "assertions", target_ratio_permille: 1000,
         eligible_denominator: 5, observed_numerator: 3, excluded_count: 1,
         exclusions: [TraceExclusionV2(target_id: "excluded", reason: "reviewed reason", reviewer_id: "owner", expires_snapshot_id: nil)],
         source_revision: "rev:1", completeness: TraceCaptureCompletenessV2.Partial, reduced_domain_note: "")
     val diag = TraceEnforceDiagnosticV1(code: "TRACE-PATH", severity: "error", path: "doc/O'Reilly.md", entity_id: "REQ-42",
         rule_id: "owner", message: "review <note>", repair_target: "doc/O'Reilly.md", repair_action: "open_existing")
-    TraceEvidenceBundleV2(selection: sel, graph: graph, quals: [qual], coverage: [coverage],
+    TraceEvidenceBundleV2(selection: sel, graph: graph, quals: [qual, empty_qual], coverage: [coverage],
         matrices: [matrix("attempt-1", "failed", TraceCaptureCompletenessV1.Complete, [cell]),
             matrix("attempt-2", "passed", TraceCaptureCompletenessV1.Partial, []),
             matrix("attempt-3", "skipped", TraceCaptureCompletenessV1.NotCollected, []),
@@ -77,6 +87,9 @@ fn main() -> i64:
     val projection = result.unwrap()
     if text_value(a2ui_data_get(projection.data, "/view/trace/snapshot")) != "rev:1" or text_value(a2ui_data_get(projection.data, "/view/trace/next_cursor")) != "cursor-2": return 11
     if text_value(a2ui_data_get(projection.data, "/view/trace/source_present")) != "false" or text_value(a2ui_data_get(projection.data, "/view/trace/stale_banner")) != "stale source": return 12
+    if text_value(a2ui_data_get(projection.data, "/view/trace/entity_kind")) != "requirement" or text_value(a2ui_data_get(projection.data, "/view/trace/worktree_or_agent")) != "fixture-agent": return 30
+    if text_value(a2ui_data_get(projection.data, "/view/trace/selected_step")) != "4" or text_value(a2ui_data_get(projection.data, "/view/trace/selected_attempt")) != "attempt-1": return 31
+    if text_value(a2ui_data_get(projection.data, "/view/trace/target_profile")) != "linux-native" or text_value(a2ui_data_get(projection.data, "/view/trace/filter_target_profile")) != "filter-profile": return 32
     val attempts = collection(projection, "/view/trace/attempts")
     if attempts.rows.len() != 5 or attempts.order.len() != 5: return 13
     val outcomes = ["failed", "passed", "skipped", "not_run", "linked_only"]
@@ -88,11 +101,15 @@ fn main() -> i64:
     if cells.rows.len() != 1 or modules.rows.len() != 1: return 16
     if field(cells.rows[0].fields, "attempt_key") != attempts.rows[0].key or field(cells.rows[0].fields, "feature_id") != "feature" or field(cells.rows[0].fields, "layer_id") != "layer": return 17
     if field(modules.rows[0].fields, "cell_key") != cells.rows[0].key or field(modules.rows[0].fields, "source_locator") != "src/module.spl:42" or field(modules.rows[0].fields, "failed_check") != "true": return 18
+    val summaries = collection(projection, "/view/trace/qualifications")
+    if summaries.rows.len() != 2: return 33
+    if field(summaries.rows[0].fields, "structural_total") != "6" or field(summaries.rows[0].fields, "execution_covered") != "1": return 34
+    if field(summaries.rows[1].fields, "subject_id") != "REQ-empty" or field(summaries.rows[1].fields, "completeness") != "incomplete" or field(summaries.rows[1].fields, "execution_total") != "2": return 35
     val obligations = collection(projection, "/view/trace/obligations")
     val statuses = ["verified", "failed", "incomplete", "not_run", "stale", "not_applicable"]
     if obligations.rows.len() != 6: return 19
     for i in 0..6:
-        if field(obligations.rows[i].fields, "qualification_status") != statuses[i]: return 20
+        if field(obligations.rows[i].fields, "qualification_status") != statuses[i] or field(obligations.rows[i].fields, "qualification_key") != summaries.rows[0].key: return 20
     val coverage = collection(projection, "/view/trace/coverage")
     if coverage.rows.len() != 1 or field(coverage.rows[0].fields, "eligible_denominator") != "5" or field(coverage.rows[0].fields, "observed_numerator") != "3" or field(coverage.rows[0].fields, "status") != "unknown": return 21
     val excl = collection(projection, "/view/trace/exclusions")
@@ -102,6 +119,18 @@ fn main() -> i64:
     val diagnostics = collection(projection, "/view/trace/diagnostics")
     if diagnostics.rows.len() != 1 or field(diagnostics.rows[0].fields, "message") != "review <note>": return 24
     if not render_gui_evidence_panel_v2(bundle).contains("data-target='doc/O&#39;Reilly.md'"): return 25
+    var mismatched = sample()
+    mismatched.selection.repository_id = "other"
+    val wrong_repo = trace_a2ui_evidence_projection_v1(mismatched)
+    if wrong_repo.is_ok() or wrong_repo.unwrap_err() != "trace_a2ui_selection_graph_mismatch": return 36
+    mismatched = sample()
+    mismatched.selection.snapshot_id = "rev:2"
+    val wrong_snapshot = trace_a2ui_evidence_projection_v1(mismatched)
+    if wrong_snapshot.is_ok() or wrong_snapshot.unwrap_err() != "trace_a2ui_selection_graph_mismatch": return 37
+    mismatched = sample()
+    mismatched.selection.graph_generation_id = "g-other"
+    val wrong_generation = trace_a2ui_evidence_projection_v1(mismatched)
+    if wrong_generation.is_ok() or wrong_generation.unwrap_err() != "trace_a2ui_selection_graph_mismatch": return 38
     bundle.matrices = []
     for i in 0..257:
         bundle.matrices.push(matrix("page-" + i.to_text(), "not_run", TraceCaptureCompletenessV1.NotCollected, []))
