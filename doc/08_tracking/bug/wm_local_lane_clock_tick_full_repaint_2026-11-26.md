@@ -1,7 +1,8 @@
 # Hosted local WM lane repaints the full frame on every clock tick
 
 - **Id:** wm_local_lane_clock_tick_full_repaint_2026-11-26
-- **Severity:** P2 — **Status:** verified (2026-11-26, Linux aarch64, NVIDIA GB10 + llvmpipe)
+- **Severity:** P2
+- **Status:** FIXED — verified 2026-12-08 on ARM64 Linux (`wm_retained_clock_tick_spec.spl` 8/8 PASS, `wm_retained_damage_behavior_spec.spl` 8/8 PASS, `engine2d_wm_local_lane_clock_tick_spec.spl` default-chrome Vulkan example PASS; fixed `shared_wm_scene_draw_ir_composition_with_content_font` selection in `engine2d_wm_frame_executor.spl`)
 
 ## Symptom
 `Engine2dWmFrameExecutor.retained_scene_damage_plan` returned a FULL damage
