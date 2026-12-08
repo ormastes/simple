@@ -31,7 +31,7 @@
 # shared aliases inside MIR container slots. Counters always run.
 
 use std.env.{env_get}
-use std.nogc_sync_mut.sffi.rc_graph.{rt_rc_share, rt_rc_release, rt_rc_count, rt_heap_graph_bytes}
+use std.nogc_sync_mut.sffi.rc_graph.{rt_rc_share, rt_rc_retain, rt_rc_release, rt_rc_count, rt_heap_graph_bytes}
 use compiler.mir.mir_instruction_graph.{MirModule}
 
 pub const BATCH_MIR_RECLAIM_ENV_V1: text = "SIMPLE_BATCH_MIR_RECLAIM"
@@ -71,10 +71,33 @@ pub fn batch_memory_counters_empty_v1() -> BatchMemoryCountersV1:
         cache_hit_zero_copy_count: 0
     )
 
+fn _batch_mir_reclaim_mode_v1(raw_reclaim: text) -> text:
+    val trimmed = raw_reclaim.trim()
+    if trimmed == "0":
+        return "0"
+    if trimmed == "1":
+        return "1"
+    if trimmed == "auto":
+        return "auto"
+    "off"
+
+fn _batch_mir_reclaim_enabled_for_env_v1(raw_reclaim: text, raw_stage4: text) -> bool:
+    val mode = _batch_mir_reclaim_mode_v1(raw_reclaim)
+    if mode == "0":
+        return false
+    if mode == "1":
+        return true
+    if mode == "auto":
+        return raw_stage4.trim() == "1"
+    false
+
 # reason: runtime environment toggle for opt-in batch MIR reclamation
 @allow(primitive_api)
 pub fn batch_mir_reclaim_enabled_v1() -> bool:
-    (env_get(BATCH_MIR_RECLAIM_ENV_V1) ?? "") == "1"
+    _batch_mir_reclaim_enabled_for_env_v1(
+        env_get(BATCH_MIR_RECLAIM_ENV_V1) ?? "",
+        env_get("SIMPLE_BOOTSTRAP_STAGE4") ?? ""
+    )
 
 # reason: runtime environment toggle for verbose batch memory phase logging
 @allow(primitive_api)
@@ -265,6 +288,11 @@ fn _sffi_batch_rc_share<T>(value: T) -> bool:
     unsafe(capabilities: [ffi]):
         rt_rc_share(value)
 
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _sffi_batch_rc_retain", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn _sffi_batch_rc_retain<T>(value: T) -> bool:
+    unsafe(capabilities: [ffi]):
+        rt_rc_retain(value)
+
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _sffi_batch_rc_release", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 fn _sffi_batch_rc_release<T>(value: T) -> bool:
     unsafe(capabilities: [ffi]):
@@ -350,6 +378,19 @@ pub fn batch_mir_module_heap_bytes_v1(module: MirModule) -> i64:
     if at_b > 0: total = total + at_b
     total
 
+fn _batch_mir_claim_container_v1<T>(value: T) -> bool:
+    # Retain if already an RC root so shared/empty containers are never freed
+    # prematurely when one module releases its reference.
+    if _sffi_batch_rc_count(value) > 0:
+        return _sffi_batch_rc_retain(value)
+    _sffi_batch_rc_share(value)
+
+fn _batch_mir_release_container_v1<T>(value: T) -> bool:
+    # Guard against nil, unclaimed, or already-released containers.
+    if _sffi_batch_rc_count(value) <= 0:
+        return false
+    _sffi_batch_rc_release(value)
+
 # Fail-closed per-module claim: claims all 8 owned containers on `MirModule`.
 # If any claim fails (interpreter or active scope conflict), rolls back prior
 # claims in this call and returns false so nothing is leaked or half-claimed.
@@ -359,56 +400,56 @@ pub fn batch_mir_claim_module_v1(module: MirModule, enabled: bool) -> bool:
     if not enabled:
         return false
     var mask = 0
-    if _sffi_batch_rc_share(module.functions): mask = mask + 1
+    if _batch_mir_claim_container_v1(module.functions): mask = mask + 1
     else: return false
-    if _sffi_batch_rc_share(module.statics): mask = mask + 2
+    if _batch_mir_claim_container_v1(module.statics): mask = mask + 2
     else:
-        val _r0 = _sffi_batch_rc_release(module.functions)
+        val _r0 = _batch_mir_release_container_v1(module.functions)
         return false
-    if _sffi_batch_rc_share(module.constants): mask = mask + 4
+    if _batch_mir_claim_container_v1(module.constants): mask = mask + 4
     else:
-        val _r0 = _sffi_batch_rc_release(module.functions)
-        val _r1 = _sffi_batch_rc_release(module.statics)
+        val _r0 = _batch_mir_release_container_v1(module.functions)
+        val _r1 = _batch_mir_release_container_v1(module.statics)
         return false
-    if _sffi_batch_rc_share(module.types): mask = mask + 8
+    if _batch_mir_claim_container_v1(module.types): mask = mask + 8
     else:
-        val _r0 = _sffi_batch_rc_release(module.functions)
-        val _r1 = _sffi_batch_rc_release(module.statics)
-        val _r2 = _sffi_batch_rc_release(module.constants)
+        val _r0 = _batch_mir_release_container_v1(module.functions)
+        val _r1 = _batch_mir_release_container_v1(module.statics)
+        val _r2 = _batch_mir_release_container_v1(module.constants)
         return false
-    if _sffi_batch_rc_share(module.external_layout_traces): mask = mask + 16
+    if _batch_mir_claim_container_v1(module.external_layout_traces): mask = mask + 16
     else:
-        val _r0 = _sffi_batch_rc_release(module.functions)
-        val _r1 = _sffi_batch_rc_release(module.statics)
-        val _r2 = _sffi_batch_rc_release(module.constants)
-        val _r3 = _sffi_batch_rc_release(module.types)
+        val _r0 = _batch_mir_release_container_v1(module.functions)
+        val _r1 = _batch_mir_release_container_v1(module.statics)
+        val _r2 = _batch_mir_release_container_v1(module.constants)
+        val _r3 = _batch_mir_release_container_v1(module.types)
         return false
-    if _sffi_batch_rc_share(module.collection_plan_explanations): mask = mask + 32
+    if _batch_mir_claim_container_v1(module.collection_plan_explanations): mask = mask + 32
     else:
-        val _r0 = _sffi_batch_rc_release(module.functions)
-        val _r1 = _sffi_batch_rc_release(module.statics)
-        val _r2 = _sffi_batch_rc_release(module.constants)
-        val _r3 = _sffi_batch_rc_release(module.types)
-        val _r4 = _sffi_batch_rc_release(module.external_layout_traces)
+        val _r0 = _batch_mir_release_container_v1(module.functions)
+        val _r1 = _batch_mir_release_container_v1(module.statics)
+        val _r2 = _batch_mir_release_container_v1(module.constants)
+        val _r3 = _batch_mir_release_container_v1(module.types)
+        val _r4 = _batch_mir_release_container_v1(module.external_layout_traces)
         return false
-    if _sffi_batch_rc_share(module.enum_semantic_declarations): mask = mask + 64
+    if _batch_mir_claim_container_v1(module.enum_semantic_declarations): mask = mask + 64
     else:
-        val _r0 = _sffi_batch_rc_release(module.functions)
-        val _r1 = _sffi_batch_rc_release(module.statics)
-        val _r2 = _sffi_batch_rc_release(module.constants)
-        val _r3 = _sffi_batch_rc_release(module.types)
-        val _r4 = _sffi_batch_rc_release(module.external_layout_traces)
-        val _r5 = _sffi_batch_rc_release(module.collection_plan_explanations)
+        val _r0 = _batch_mir_release_container_v1(module.functions)
+        val _r1 = _batch_mir_release_container_v1(module.statics)
+        val _r2 = _batch_mir_release_container_v1(module.constants)
+        val _r3 = _batch_mir_release_container_v1(module.types)
+        val _r4 = _batch_mir_release_container_v1(module.external_layout_traces)
+        val _r5 = _batch_mir_release_container_v1(module.collection_plan_explanations)
         return false
-    if _sffi_batch_rc_share(module.attr_sites): mask = mask + 128
+    if _batch_mir_claim_container_v1(module.attr_sites): mask = mask + 128
     else:
-        val _r0 = _sffi_batch_rc_release(module.functions)
-        val _r1 = _sffi_batch_rc_release(module.statics)
-        val _r2 = _sffi_batch_rc_release(module.constants)
-        val _r3 = _sffi_batch_rc_release(module.types)
-        val _r4 = _sffi_batch_rc_release(module.external_layout_traces)
-        val _r5 = _sffi_batch_rc_release(module.collection_plan_explanations)
-        val _r6 = _sffi_batch_rc_release(module.enum_semantic_declarations)
+        val _r0 = _batch_mir_release_container_v1(module.functions)
+        val _r1 = _batch_mir_release_container_v1(module.statics)
+        val _r2 = _batch_mir_release_container_v1(module.constants)
+        val _r3 = _batch_mir_release_container_v1(module.types)
+        val _r4 = _batch_mir_release_container_v1(module.external_layout_traces)
+        val _r5 = _batch_mir_release_container_v1(module.collection_plan_explanations)
+        val _r6 = _batch_mir_release_container_v1(module.enum_semantic_declarations)
         return false
     mask == 255
 
@@ -420,15 +461,16 @@ pub fn batch_mir_claim_module_v1(module: MirModule, enabled: bool) -> bool:
 pub fn batch_mir_reclaim_module_v1(module: MirModule, was_claimed: bool) -> bool:
     if not was_claimed:
         return false
-    val r0 = _sffi_batch_rc_release(module.functions)
-    val r1 = _sffi_batch_rc_release(module.statics)
-    val r2 = _sffi_batch_rc_release(module.constants)
-    val r3 = _sffi_batch_rc_release(module.types)
-    val r4 = _sffi_batch_rc_release(module.external_layout_traces)
-    val r5 = _sffi_batch_rc_release(module.collection_plan_explanations)
-    val r6 = _sffi_batch_rc_release(module.enum_semantic_declarations)
-    val r7 = _sffi_batch_rc_release(module.attr_sites)
-    r0 and r1 and r2 and r3 and r4 and r5 and r6 and r7
+    var released = 0
+    if _batch_mir_release_container_v1(module.functions): released = released + 1
+    if _batch_mir_release_container_v1(module.statics): released = released + 1
+    if _batch_mir_release_container_v1(module.constants): released = released + 1
+    if _batch_mir_release_container_v1(module.types): released = released + 1
+    if _batch_mir_release_container_v1(module.external_layout_traces): released = released + 1
+    if _batch_mir_release_container_v1(module.collection_plan_explanations): released = released + 1
+    if _batch_mir_release_container_v1(module.enum_semantic_declarations): released = released + 1
+    if _batch_mir_release_container_v1(module.attr_sites): released = released + 1
+    released == 8
 
 export BATCH_MIR_RECLAIM_ENV_V1, BATCH_MEM_ACCOUNTING_ENV_V1
 export BatchMemoryCountersV1, BatchReclaimPortV1
