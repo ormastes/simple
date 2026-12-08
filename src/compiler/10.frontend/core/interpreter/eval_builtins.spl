@@ -11,8 +11,8 @@
 
 # Explicit owners for names the seed resolved through its flat namespace;
 # the pure-Simple HIR resolves per module and reported them as unresolved.
-use compiler.core.ast.{decl_get, decl_get_field_types, decl_get_fields, expr_get, module_get_decls}
-use compiler.core.interpreter.eval_state.{EVAL_DECL_LAZY_VAL, eval_current_decl_id, eval_depth_overflow, eval_error_msg, eval_fuel_exhausted, eval_had_error, eval_post_call_trap_active, eval_runtime_trap}
+use compiler.core.ast.{decl_get, decl_get_field_types, decl_get_fields, expr_get, expr_get_span, module_get_decls}
+use compiler.core.interpreter.eval_state.{EVAL_DECL_LAZY_VAL, eval_current_decl_id, eval_depth_overflow, eval_entry_file, eval_error_msg, eval_fuel_exhausted, eval_had_error, eval_post_call_trap_active, eval_runtime_trap}
 use compiler.core.interpreter.eval.{eval_expr, eval_set_error}
 use compiler.core.interpreter.eval_calls.val_copy_if_value_struct
 use compiler.core.interpreter.value_places.eval_prepare_value_place
@@ -21,6 +21,8 @@ use compiler.core.interpreter.eval_tables.{decl_owner_file_set, enum_table_looku
 use compiler.core.interpreter.eval_tables.{func_table_register, must_use_is_registered, struct_table_get_module, struct_table_lookup, struct_table_register}
 use compiler.core.parser.{parse_module_file}
 use compiler.core.ast_types.{CoreExpr, CoreStmt, CoreDecl}
+use std.common.debug.assert_record_v1.{assert_record_new_v1, assert_record_render_v1}
+use compiler.core.types.{span_is_valid, span_line}
 use compiler.core.interpreter.value.*
 use compiler.core.interpreter.module_loader_core.*
 
@@ -70,6 +72,12 @@ fn eval_int_parse_lenient(s: text) -> i64:
     if not any_digit: return 0
     if negative: return 0 - result
     return result
+
+fn eval_emit_assert_record(cond_eid: i64, cond_text: text, msg_text: text):
+    val span = expr_get_span(cond_eid)
+    val line = if span_is_valid(span): span_line(span) else: 0
+    val rec = assert_record_new_v1("__assert", eval_entry_file, line, cond_text, msg_text, "main")
+    eprint(assert_record_render_v1(rec))
 
 pub fn eval_builtin_call(name: text, arg_eids: [i64]) -> i64:
     # First-character dispatch to skip irrelevant builtins early
@@ -300,11 +308,16 @@ pub fn eval_builtin_call(name: text, arg_eids: [i64]) -> i64:
             val as_cond = eval_expr(arg_eids[0])
             if eval_post_call_trap_active(): return -1
             if val_is_truthy(as_cond) == false:
+                # --on-assert=debug: operands are the already-evaluated values
+                # (never re-evaluated); the record is emitted BEFORE the unwind.
+                val as_debug = (rt_env_get("SIMPLE_ON_ASSERT") ?? "") == "debug"
                 if arg_eids.len() >= 2:
                     val as_msg_val = eval_expr(arg_eids[1])
                     if eval_post_call_trap_active(): return -1
+                    if as_debug: eval_emit_assert_record(arg_eids[0], val_to_text(as_cond), val_to_text(as_msg_val))
                     eval_set_error("assertion failed: " + val_to_text(as_msg_val))
                     return -1
+                if as_debug: eval_emit_assert_record(arg_eids[0], val_to_text(as_cond), "")
                 eval_set_error("assertion failed")
                 return -1
         return val_make_nil()

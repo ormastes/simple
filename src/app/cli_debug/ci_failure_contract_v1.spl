@@ -1,0 +1,260 @@
+#![allow(primitive_api)] # CI failure contract wire/status fields are scalar JSON/exit-code values by design
+# CI failure contract V1: exit map, set-once failure latch, status.json
+# (starting + final), error.md, console lines, and the finish sequence.
+# Design: doc/05_design/app/debug_ci_failure_contract/design.md section 2.2/3.
+use std.common.json.serializer.{json_escape_string}
+use std.nogc_sync_mut.io.file_bytes.{file_atomic_write_raw}
+use app.cli_debug.output_journal_v1.{OutputJournalV1}
+
+pub val CI_STATUS_SCHEMA_V1: text = "debug-ci-status-v1"
+
+pub struct CiRunIdentityV1:
+    run_id: text
+    attempt: i64
+    worker: text
+    session_id: text
+    artifact_dir: text
+
+pub enum CiOutcomeV1:
+    Pass
+    AssertAbort
+    Timeout
+    LaunchFailed
+
+pub struct CiRawExitV1:
+    exit_code: i64
+    signal: text
+    exception: text
+
+pub struct CiFailureRecordV1:
+    failure_id: text
+    outcome: CiOutcomeV1
+    reason: text
+    site: text
+    location: text
+    actual: text
+    expected: text
+    thread: text
+    raw: CiRawExitV1
+
+pub struct CiDumpStatusV1:
+    status: text
+    reason: text
+    bundle_root: text
+
+pub struct CiStatusV1:
+    schema: text
+    phase: text
+    identity: CiRunIdentityV1
+    failure_id: text
+    backend: text
+    incarnation: i64
+    started_at_ns: i64
+    finished_at_ns: i64
+    duration_ns: i64
+    test: text
+    build_id: text
+    target_state: text
+    session_state: text
+    outcome: text
+    reason: text
+    raw: CiRawExitV1
+    ci_exit_code: i64
+    capture: text
+    dropped_bytes: i64
+    artifacts: [text]
+    dump: CiDumpStatusV1
+    cleanup: text
+    reporter_errors: [text]
+
+pub struct CiFinishResultV1:
+    exit_code: i64
+    status_written: bool
+    error_written: bool
+    reporter_errors: [text]
+
+pub trait CiArtifactSinkV1:
+    me fn write_atomic(path: text, content: text) -> bool
+
+pub struct CiFileSinkV1:
+    unused: i64 = 0
+
+impl CiArtifactSinkV1 for CiFileSinkV1:
+    me fn write_atomic(path: text, content: text) -> bool:
+        file_atomic_write_raw(path, content)
+
+pub class CiFailureLatchV1:
+    first_record: Option<CiFailureRecordV1> = None
+
+    me fn latch(record: CiFailureRecordV1) -> bool:
+        if self.first_record.is_some():
+            return false
+        self.first_record = Some(record)
+        true
+
+    fn first() -> Option<CiFailureRecordV1>:
+        self.first_record
+
+pub fn ci_exit_code_v1(outcome: CiOutcomeV1) -> i64:
+    match outcome:
+        case CiOutcomeV1.Pass: 0
+        case CiOutcomeV1.AssertAbort: 134
+        case CiOutcomeV1.Timeout: 124
+        case CiOutcomeV1.LaunchFailed: 125
+
+fn _outcome_text_v1(outcome: CiOutcomeV1) -> text:
+    match outcome:
+        case CiOutcomeV1.Pass: "pass"
+        case CiOutcomeV1.AssertAbort: "assert_abort"
+        case CiOutcomeV1.Timeout: "timeout"
+        case CiOutcomeV1.LaunchFailed: "launch_failed"
+
+# Owner default: broker-qualified `<daemon>/<sid>#<stopgen>` when provided,
+# otherwise the local id.
+pub fn ci_failure_id_v1(broker_qualified: text, local_id: text) -> text:
+    if broker_qualified != "": broker_qualified else: local_id
+
+fn _q(s: text) -> text:
+    "\"" + json_escape_string(s) + "\""
+
+fn _qlist(items: [text], indent: text) -> text:
+    if items.len() == 0:
+        return "[]"
+    var parts: [text] = []
+    for item in items:
+        parts = parts + [indent + "  " + _q(item)]
+    "[\n" + parts.join(",\n") + "\n" + indent + "]"
+
+pub fn ci_status_json_v1(s: CiStatusV1) -> text:
+    val id = s.identity
+    var l: [text] = []
+    l = l + ["  \"schema\": " + _q(s.schema)]
+    l = l + ["  \"phase\": " + _q(s.phase)]
+    l = l + ["  \"identity\": \{\n    \"run_id\": " + _q(id.run_id) + ",\n    \"attempt\": {id.attempt},\n    \"worker\": " + _q(id.worker) + ",\n    \"session_id\": " + _q(id.session_id) + ",\n    \"artifact_dir\": " + _q(id.artifact_dir) + "\n  \}"]
+    l = l + ["  \"failure_id\": " + _q(s.failure_id)]
+    l = l + ["  \"backend\": " + _q(s.backend)]
+    l = l + ["  \"incarnation\": {s.incarnation}"]
+    l = l + ["  \"started_at_ns\": {s.started_at_ns}"]
+    l = l + ["  \"finished_at_ns\": {s.finished_at_ns}"]
+    l = l + ["  \"duration_ns\": {s.duration_ns}"]
+    l = l + ["  \"test\": " + _q(s.test)]
+    l = l + ["  \"build_id\": " + _q(s.build_id)]
+    l = l + ["  \"target_state\": " + _q(s.target_state)]
+    l = l + ["  \"session_state\": " + _q(s.session_state)]
+    l = l + ["  \"outcome\": " + _q(s.outcome)]
+    l = l + ["  \"reason\": " + _q(s.reason)]
+    l = l + ["  \"raw\": \{\n    \"exit_code\": {s.raw.exit_code},\n    \"signal\": " + _q(s.raw.signal) + ",\n    \"exception\": " + _q(s.raw.exception) + "\n  \}"]
+    l = l + ["  \"ci_exit_code\": {s.ci_exit_code}"]
+    l = l + ["  \"capture\": " + _q(s.capture)]
+    l = l + ["  \"dropped_bytes\": {s.dropped_bytes}"]
+    l = l + ["  \"artifacts\": " + _qlist(s.artifacts, "  ")]
+    l = l + ["  \"dump\": \{\n    \"status\": " + _q(s.dump.status) + ",\n    \"reason\": " + _q(s.dump.reason) + ",\n    \"bundle_root\": " + _q(s.dump.bundle_root) + "\n  \}"]
+    l = l + ["  \"cleanup\": " + _q(s.cleanup)]
+    l = l + ["  \"reporter_errors\": " + _qlist(s.reporter_errors, "  ")]
+    "\{\n" + l.join(",\n") + "\n\}\n"
+
+fn _status_v1(identity: CiRunIdentityV1, phase: text, backend: text, incarnation: i64, test: text, build_id: text, started_ns: i64) -> CiStatusV1:
+    CiStatusV1(
+        schema: CI_STATUS_SCHEMA_V1, phase: phase, identity: identity, failure_id: "",
+        backend: backend, incarnation: incarnation, started_at_ns: started_ns,
+        finished_at_ns: 0, duration_ns: 0, test: test, build_id: build_id,
+        target_state: "", session_state: "", outcome: "pending", reason: "",
+        raw: CiRawExitV1(exit_code: -1, signal: "", exception: ""), ci_exit_code: -1,
+        capture: "incomplete", dropped_bytes: 0, artifacts: [],
+        dump: CiDumpStatusV1(status: "unavailable", reason: "not finished", bundle_root: ""),
+        cleanup: "", reporter_errors: [])
+
+pub fn ci_write_starting_status_v1<S: CiArtifactSinkV1>(sink: S, identity: CiRunIdentityV1, backend: text, incarnation: i64, test: text, build_id: text, now_ns: i64) -> Result<text, text>:
+    val path = identity.artifact_dir + "/status.json"
+    val json = ci_status_json_v1(_status_v1(identity, "starting", backend, incarnation, test, build_id, now_ns))
+    var w = sink
+    if w.write_atomic(path, json):
+        Ok(path)
+    else:
+        Err("status.json: write failed")
+
+pub fn ci_error_md_v1(record: CiFailureRecordV1, trace: [text], output_tail: text, missing_evidence: [text], dump: CiDumpStatusV1) -> text:
+    var out = "# FAILED {record.location} — {record.reason} failure={record.failure_id}\n\n"
+    out = out + "Source: {record.site}\n"
+    out = out + "Actual: {record.actual}\n"
+    out = out + "Expected: {record.expected}\n"
+    out = out + "Thread: {record.thread}\n\n"
+    out = out + "## Trace\n\n"
+    var n = 0
+    for line in trace:
+        if n < 50:
+            out = out + line + "\n"
+        n = n + 1
+    out = out + "\n## Output tail\n\n```\n" + output_tail + "\n```\n\n"
+    out = out + "## Missing evidence\n\n"
+    if missing_evidence.len() == 0:
+        out = out + "none\n"
+    else:
+        for item in missing_evidence:
+            out = out + "- " + item + "\n"
+    out = out + "\n## Open offline\n\n"
+    if dump.status == "written":
+        out = out + "simple debug inspect {dump.bundle_root}\n"
+    else:
+        out = out + "Dump: {dump.status} ({dump.reason})\n"
+    out
+
+fn _signal_or_outcome_v1(record: CiFailureRecordV1) -> text:
+    if record.raw.signal != "": record.raw.signal else: _outcome_text_v1(record.outcome)
+
+pub fn ci_console_lines_v1(test: text, record: CiFailureRecordV1, status_path: text, error_path: text, dump: CiDumpStatusV1) -> [text]:
+    var lines: [text] = []
+    lines = lines + ["FAILED {test} [{_signal_or_outcome_v1(record)}] {record.location} failure={record.failure_id}"]
+    lines = lines + ["Status: {status_path}"]
+    lines = lines + ["Error: {error_path}"]
+    if dump.status == "written":
+        lines = lines + ["Dump: {dump.bundle_root}"]
+        lines = lines + ["Next: simple debug inspect {dump.bundle_root}"]
+    else:
+        lines = lines + ["Dump: {dump.status} ({dump.reason})"]
+    lines
+
+pub fn ci_finish_v1<S: CiArtifactSinkV1>(sink: S, identity: CiRunIdentityV1, latch: CiFailureLatchV1, journal: OutputJournalV1, dump: CiDumpStatusV1, drain_deadline_ns: i64, now_ns: i64) -> CiFinishResultV1:
+    var w = sink
+    val first = latch.first()
+    var outcome = CiOutcomeV1.Pass
+    if first.is_some():
+        val rec0 = first.unwrap()
+        outcome = rec0.outcome
+    val exit_code = ci_exit_code_v1(outcome)
+    var capture = "complete"
+    if journal.dropped_bytes() > 0:
+        capture = "truncated"
+    else if now_ns > drain_deadline_ns:
+        capture = "incomplete"
+    var reporter_errors: [text] = []
+    var artifacts: [text] = []
+    var error_written = false
+    if first.is_some():
+        val rec = first.unwrap()
+        val error_path = identity.artifact_dir + "/error.md"
+        val error = ci_error_md_v1(rec, [], journal.tail_text(4096), [], dump)
+        error_written = w.write_atomic(error_path, error)
+        if error_written:
+            artifacts = artifacts + [error_path]
+        else:
+            reporter_errors = reporter_errors + ["error.md: write failed"]
+    var st = _status_v1(identity, "final", "", 0, "", "", 0)
+    st.finished_at_ns = now_ns
+    st.outcome = _outcome_text_v1(outcome)
+    st.ci_exit_code = exit_code
+    st.capture = capture
+    st.dropped_bytes = journal.dropped_bytes()
+    st.dump = dump
+    if first.is_some():
+        val rec2 = first.unwrap()
+        st.failure_id = rec2.failure_id
+        st.reason = rec2.reason
+        st.raw = rec2.raw
+    st.artifacts = artifacts
+    st.reporter_errors = reporter_errors
+    val status_path = identity.artifact_dir + "/status.json"
+    val status_written = w.write_atomic(status_path, ci_status_json_v1(st))
+    if not status_written:
+        reporter_errors = reporter_errors + ["status.json: write failed"]
+    CiFinishResultV1(exit_code: exit_code, status_written: status_written, error_written: error_written, reporter_errors: reporter_errors)

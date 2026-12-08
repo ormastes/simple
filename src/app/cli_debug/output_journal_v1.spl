@@ -1,0 +1,116 @@
+#![allow(primitive_api)] # output journal seq/cursor/byte counts are scalar wire values by design
+# Output journal V1: bytes-in / bytes-out ring of process output with
+# monotonic seq, exclusive cursors, explicit eviction/truncation reporting and
+# an optional JSONL file sink. Design: doc/05_design/app/debug_ci_failure_contract/design.md §2.1
+#
+# Single writer (the broker drain loop); no locks. A printed line such as
+# "assertion failed" is just output -- the journal has no stop state.
+use std.common.text_bytes.{bytes_to_text, utf8_bytes_valid}
+use std.common.json.serializer.{json_escape_string}
+use std.nogc_sync_mut.io_runtime.{file_write, file_append_text, dir_exists}
+
+pub enum JournalStreamV1:
+    Stdout
+    Stderr
+
+pub enum JournalSinkModeV1:
+    Session
+    File
+    Both
+
+pub struct JournalEntryV1:
+    seq: i64
+    stream: JournalStreamV1
+    bytes: [u8]
+    valid_utf8: bool
+    truncated: bool
+
+pub struct JournalReadV1:
+    entries: [JournalEntryV1]
+    next_cursor: i64
+    earliest_available: i64
+    dropped_bytes: i64
+    log_path: text
+
+pub class OutputJournalV1:
+    session_cap_bytes: i64
+    entry_cap_bytes: i64
+    entries: [JournalEntryV1]
+    session_bytes: i64
+    next_seq: i64
+    dropped: i64
+    mode: JournalSinkModeV1
+    log_path: text
+
+    me fn append(stream: JournalStreamV1, bytes: [u8]) -> i64:
+        var kept = bytes
+        var cut = false
+        if bytes.len() > self.entry_cap_bytes:
+            kept = bytes[0:self.entry_cap_bytes]
+            cut = true
+            self.dropped = self.dropped + (bytes.len() - self.entry_cap_bytes)
+        val seq = self.next_seq
+        self.next_seq = seq + 1
+        val entry = JournalEntryV1(
+            seq: seq, stream: stream, bytes: kept,
+            valid_utf8: utf8_bytes_valid(kept), truncated: cut)
+        self.entries = self.entries + [entry]
+        self.session_bytes = self.session_bytes + kept.len()
+        while self.session_bytes > self.session_cap_bytes and self.entries.len() > 0:
+            val old = self.entries[0]
+            self.session_bytes = self.session_bytes - old.bytes.len()
+            self.dropped = self.dropped + old.bytes.len()
+            self.entries = self.entries[1:]
+        if self.log_path != "":
+            val sname = if stream == JournalStreamV1.Stdout: "stdout" else: "stderr"
+            val line = "{\"seq\":" + str(seq) + ",\"stream\":\"" + sname + "\",\"truncated\":" + str(cut) + ",\"valid_utf8\":" + str(entry.valid_utf8) + ",\"text\":\"" + json_escape_string(bytes_to_text(kept)) + "\"}\n"
+            file_append_text(self.log_path, line)
+        seq
+
+    fn read_after(cursor: i64, max_entries: i64) -> JournalReadV1:
+        var out: [JournalEntryV1] = []
+        var next = cursor
+        for e in self.entries:
+            if e.seq > cursor and out.len() < max_entries:
+                out = out + [e]
+                next = e.seq
+        val earliest = if self.entries.len() > 0: self.entries[0].seq else: self.next_seq
+        JournalReadV1(
+            entries: out, next_cursor: next, earliest_available: earliest,
+            dropped_bytes: self.dropped, log_path: self.log_path)
+
+    me fn configure_sink(mode: JournalSinkModeV1, file_path: text) -> Result<(), text>:
+        if mode == JournalSinkModeV1.Session:
+            self.mode = mode
+            self.log_path = ""
+            return Ok(())
+        var slash = -1
+        var i = 0
+        while i < file_path.len():
+            if file_path[i:i + 1] == "/":
+                slash = i
+            i = i + 1
+        if slash > 0 and not dir_exists(file_path[0:slash]):
+            return Err("journal sink directory missing: " + file_path)
+        if not file_write(file_path, ""):
+            return Err("cannot open journal sink: " + file_path)
+        self.mode = mode
+        self.log_path = file_path
+        Ok(())
+
+    fn tail_text(max_bytes: i64) -> text:
+        var all: [u8] = []
+        for e in self.entries:
+            all = all + e.bytes
+        if all.len() > max_bytes:
+            all = all[all.len() - max_bytes:]
+        bytes_to_text(all)
+
+    fn dropped_bytes() -> i64:
+        self.dropped
+
+pub fn output_journal_new_v1(session_cap_bytes: i64, entry_cap_bytes: i64) -> OutputJournalV1:
+    OutputJournalV1(
+        session_cap_bytes: session_cap_bytes, entry_cap_bytes: entry_cap_bytes,
+        entries: [], session_bytes: 0, next_seq: 1, dropped: 0,
+        mode: JournalSinkModeV1.Session, log_path: "")
