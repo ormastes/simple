@@ -51,7 +51,9 @@ Options:
   --no-library-units               Use flat src -> .o per-file linking (default)
   --file-worker-batch=<N>          Modules per file-worker unit when build-mode=file (default: 64)
   --linker=auto|internal|external  Native linker engine (default: auto)
-  --link-mode=one-binary           CLI link mode (fixed: one-binary)
+  --link-mode=one-binary           Phase 3/CLI compat link mode (fixed: one-binary)
+  --p4-link-mode=one-binary|dynload
+                                   Phase 4 CLI/tools link mode (default: one-binary)
   --output=<dir>                   Output / build root
   --build-root=<dir>               Explicit build root (overrides --output)
   --source-root=<dir>              Repository source root
@@ -110,6 +112,14 @@ slim_acceptance="${SIMPLE_P4_SLIM_ACCEPTANCE:-auto}"
 p4_stage5_tools="${SIMPLE_P4_STAGE5_TOOLS:-all}"
 build_linker="${SIMPLE_BUILD_LINKER:-auto}"
 link_mode=one-binary
+p4_link_mode="${SIMPLE_P4_LINK_MODE:-one-binary}"
+if [ "$from_p3" -eq 1 ]; then
+  p4_link_mode=one-binary
+fi
+case "$p4_link_mode" in
+  one-binary|dynload) ;;
+  *) arg_error "invalid SIMPLE_P4_LINK_MODE='$p4_link_mode' (expected one-binary or dynload)" ;;
+esac
 output_arg=''
 build_root_arg=''
 source_root="$repo_root"
@@ -235,11 +245,22 @@ while [ "$#" -gt 0 ]; do
         auto|internal|external) ;;
         *) arg_error "invalid --linker='$build_linker' (expected auto, internal, or external)" ;;
       esac ;;
-    --link-mode=*|--p4-link-mode=*)
+    --link-mode=*)
       _lm=${1#*=}
       case "$_lm" in
         one-binary) link_mode=one-binary ;;
         *) arg_error "phase4 CLI link mode is fixed to one-binary (got '$_lm')" ;;
+      esac ;;
+    --p4-link-mode=*)
+      _lm=${1#*=}
+      case "$_lm" in
+        one-binary) p4_link_mode=one-binary ;;
+        dynload)
+          if [ "$from_p3" -eq 1 ]; then
+            arg_error "phase3 CLI link mode is fixed to one-binary (got '$_lm')"
+          fi
+          p4_link_mode=dynload ;;
+        *) arg_error "invalid --p4-link-mode='$_lm' (expected one-binary or dynload)" ;;
       esac ;;
     --output=*) output_arg=${1#*=} ;;
     --build-root=*) build_root_arg=${1#*=} ;;
@@ -573,7 +594,7 @@ fi
 
 build_delegate_args() {
   _bda_phase=$1; shift
-  set -- "$@" "--phase=$_bda_phase" "--compile-mode=$compile_mode" "--p4-link-mode=one-binary" \
+  set -- "$@" "--phase=$_bda_phase" "--compile-mode=$compile_mode" "--p4-link-mode=$p4_link_mode" \
     "--needed-backends=$resolved_needed_backends" "--backend=$backend" "--win-config=$win_config" \
     "--composition=$composition" "--closure-budget=$closure_budget" \
     "--p4-stage5-tools=$p4_stage5_tools" "--linker=$build_linker" "--non-interactive"
@@ -637,9 +658,20 @@ if [ "$path_check" -eq 1 ]; then
       "$_pc_script" "$p4_plat" "$p4_arch" "$p4_wcfg" "$_pc_phase" "$compile_mode" "$p4_xray"
     _pc_count=$((_pc_count + 1))
   fi
+  _pc_lint_lm=one-binary
+  if [ "$p4_link_mode" = "dynload" ] && [ "$from_p3" -eq 0 ]; then
+    _pc_lint_lm=dynlib
+  fi
+  if [ "$p4_link_mode" = "dynload" ] && [ "$from_p3" -eq 0 ]; then
+    _pc_shared_rel=1
+    [ "$debug_only" -eq 1 ] && _pc_shared_rel=0
+    printf 'PATH_ACTION|script=%s|platform=%s|cpu=%s|win_config=%s|phase=%s|step=carbon-libs-shared|compile_mode=%s|link_mode=dynlib|xray=0|release=%s|status=ALIVE\n' \
+      "$_pc_script" "$p4_plat" "$p4_arch" "$p4_wcfg" "$_pc_phase" "$compile_mode" "$_pc_shared_rel"
+    _pc_count=$((_pc_count + 1))
+  fi
   if [ "$debug_only" -eq 0 ] && [ "$no_verify" -eq 0 ]; then
-    printf 'PATH_ACTION|script=%s|platform=%s|cpu=%s|win_config=%s|phase=%s|step=cli-lint-entry|compile_mode=%s|link_mode=one-binary|xray=0|release=1|status=ALIVE\n' \
-      "$_pc_script" "$p4_plat" "$p4_arch" "$p4_wcfg" "$_pc_phase" "$compile_mode"
+    printf 'PATH_ACTION|script=%s|platform=%s|cpu=%s|win_config=%s|phase=%s|step=cli-lint-entry|compile_mode=%s|link_mode=%s|xray=0|release=1|status=ALIVE\n' \
+      "$_pc_script" "$p4_plat" "$p4_arch" "$p4_wcfg" "$_pc_phase" "$compile_mode" "$_pc_lint_lm"
     _pc_count=$((_pc_count + 1))
   fi
   printf 'PATH_SUMMARY|script=%s|platform=%s|cpu=%s|target=%s|actions=%s|status=PASS\n' \
@@ -722,6 +754,7 @@ compute_debug_cache_key() {
     printf 'needed_backends=%s\n' "$resolved_needed_backends"
     printf 'composition=%s\n' "$composition"
     printf 'build_linker=%s\n' "$build_linker"
+    printf 'p4_link_mode=%s\n' "$p4_link_mode"
     printf 'xray=%s\n' "$p4_xray"
     printf 'backend_plugin=%s\n' "${backend_plugin:-none}"
     printf 'p4_build_backend_dynlibs=%s\n' "${SIMPLE_P4_BUILD_BACKEND_DYNLIBS:-1}"
@@ -799,10 +832,16 @@ if [ "$dry_run" -eq 1 ]; then
   fi
   printf 'PHASE4_PLAN|from_p3=%s|debug_only=%s|release_only=%s|build_mode=%s|compile_mode=%s|backend=%s|link_mode=%s|needed_backends=%s|debug_cache_status=%s|debug_cache_key=%s|produce_receipt=%s|bootstrap_receipt=%s|library_units=%s\n' \
     "$from_p3" "$debug_only" "$release_only" "$build_mode" "$compile_mode" "$backend" \
-    "$link_mode" "$resolved_needed_backends" "$debug_cache_status" "$debug_cache_key" \
+    "$p4_link_mode" "$resolved_needed_backends" "$debug_cache_status" "$debug_cache_key" \
     "${produce_receipt:-none}" "${bootstrap_receipt:-none}" "$library_units"
   printf '%s\n' "$_dr_out"
   print_p4_cmd() { printf 'PHASE4_CMD|%s\n' "$*"; }
+  if [ "$p4_link_mode" = "dynload" ] && [ "$from_p3" -eq 0 ]; then
+    _dr_shared_prof=release
+    [ "$debug_only" -eq 1 ] && _dr_shared_prof=debug
+    printf 'PHASE4_CMD|sh %s/scripts/build/build-carbon-libs.shs --build --shared --root %s --out-dir %s/lib/simple/%s --triple %s --profile %s --simple-bin %s\n' \
+      "$repo_root" "$source_root" "$p4_dir" "${target_arg:-$p4_target}" "${target_arg:-$p4_target}" "$_dr_shared_prof" "$producer_bin"
+  fi
   build_delegate_args "$_dr_phase" print_p4_cmd sh "$script_dir/build-phase3-phase4.shs"
   if [ "$release_only" -eq 0 ] && [ "$no_verify" -eq 0 ]; then
     printf 'PHASE4_CMD|sh %s/scripts/check/check-gpu-provider-dynload-registry.shs\n' "$repo_root"
@@ -923,6 +962,7 @@ write_debug_cache_stamp() {
     printf 'needed_backends=%s\n' "$resolved_needed_backends"
     printf 'composition=%s\n' "$composition"
     printf 'build_linker=%s\n' "$build_linker"
+    printf 'p4_link_mode=%s\n' "$p4_link_mode"
     printf 'gpu_dynload_checked=%s\n' "$_wdcs_gpu_checked"
   } > "$_wdcs_tmp" || { rm -f "$_wdcs_tmp"; return 1; }
   mv -f "$_wdcs_tmp" "$p4_debug_stamp" || { rm -f "$_wdcs_tmp"; return 1; }
@@ -957,6 +997,20 @@ if [ "$slim_first" = "1" ] && [ "$from_p3" -eq 0 ]; then
   fi
 fi
 
+# Helper: build Carbon 6 compiler DSOs + simple_rt_core when --p4-link-mode=dynload
+run_p4_carbon_libs_shared() {
+  _rpcls_prof=$1
+  [ "$p4_link_mode" = "dynload" ] && [ "$from_p3" -eq 0 ] || return 0
+  [ -f "$repo_root/scripts/build/build-carbon-libs.shs" ] || return 0
+  _p4_shared_triple=${target_arg:-$p4_target}
+  _p4_shared_out="$p4_dir/lib/simple/$_p4_shared_triple"
+  echo "=== [P4:${_rpcls_prof}:carbon-libs-shared] Building Carbon 6 compiler DSOs + simple_rt_core -> $_p4_shared_out ==="
+  sh "$repo_root/scripts/build/build-carbon-libs.shs" \
+    --build --shared --root "$source_root" \
+    --out-dir "$_p4_shared_out" --triple "$_p4_shared_triple" \
+    --profile "$_rpcls_prof" --simple-bin "$producer_bin"
+}
+
 # Execute P4a (debug compiler + debug backend dynlibs + sanity gate + GPU dynload check)
 if [ "$release_only" -eq 0 ]; then
   if [ "$debug_cache_status" = "hit" ]; then
@@ -972,6 +1026,7 @@ if [ "$release_only" -eq 0 ]; then
     # Drop the old stamp first: a failed P4a must never leave a stamp that
     # matches a different (partially rebuilt) simple-debug.
     rm -f "$p4_debug_stamp"
+    run_p4_carbon_libs_shared debug || exit $?
     build_delegate_args p4a sh "$script_dir/build-phase3-phase4.shs" || exit $?
     run_p4a_gpu_dynload_check || exit $?
     write_debug_cache_stamp || exit 1
@@ -999,6 +1054,8 @@ if [ "$release_only" -eq 1 ]; then
     export SIMPLE_P4B_REQUIRE_P4A_PASS=0
   fi
 fi
+
+run_p4_carbon_libs_shared release || exit $?
 
 build_delegate_args p4b sh "$script_dir/build-phase3-phase4.shs" || exit $?
 
@@ -1037,7 +1094,7 @@ write_release_provenance() {
     printf 'producer=%s\n' "$producer_bin"
     printf 'producer_sha256=%s\n' "$_wrp_prod"
     printf 'driver_sha256=%s\n' "$(host_sha256_file "$script_dir/build-phase3-phase4.shs" 2>/dev/null || printf missing)"
-    printf 'backend=%s\ntarget=%s\nbuild_mode=%s\nneeded_backends=%s\n' "$backend" "${target_arg:-$p4_target}" "$build_mode" "$resolved_needed_backends"
+    printf 'backend=%s\ntarget=%s\nbuild_mode=%s\np4_link_mode=%s\nneeded_backends=%s\n' "$backend" "${target_arg:-$p4_target}" "$build_mode" "$p4_link_mode" "$resolved_needed_backends"
   } > "$_wrp_tmp" && mv -f "$_wrp_tmp" "$_wrp_out" || { rm -f "$_wrp_tmp"; return 1; }
 }
 if [ -f "$p4_rel_bin" ]; then write_release_provenance || exit 1; fi

@@ -11,12 +11,12 @@
 # the seed resolver resolves function-local RELATIVE `use .tools.{...}`
 # against the ENTRY file's package, not this module's — see #8546-era
 # native_handler_owner_binding_spec E1034; absolute keeps the lazy shape)
-use .json_helpers.{Q, LB, RB, SB_L, SB_R, jp, js, jo1, jo2, jsonrpc_result, jsonrpc_error, lsp_query_path, query_visibility_path, saml_cli_path, read_stdin_message, write_stdout_message, lsp_framing_error, lsp_transport_write_failed, lsp_reset_transport_state, lsp_transport_promote}
+use .json_helpers.{Q, LB, RB, SB_L, SB_R, jp, js, jo1, jo2, extract_field, jsonrpc_result, jsonrpc_error, lsp_query_path, query_visibility_path, saml_cli_path, read_stdin_message, write_stdout_message, lsp_framing_error, lsp_transport_write_failed, lsp_reset_transport_state, lsp_transport_promote}
 use .protocol.{make_init_response, make_tools_list, lsp_protocol_promote}
 use app.protocol.mcp_request_envelope.{mcp_parse_request_envelope_v1}
 use std.common.json.tokenizer.{json_tokenizer_table}
 use std.cli.log_modes.{parse_log_options, log_options_help, render_progress}
-use app.io.minimal_runtime_ops.{env_get, get_args, report_error}
+use app.io.minimal_runtime_ops.{env_get, get_args, report_error, file_exists, file_read_text}
 use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_pause, transient_scope_end, transient_promote}
 
 val SERVER_NAME = "simple-lsp-mcp"
@@ -26,6 +26,138 @@ val SERVER_VERSION = "0.9.8"
 # vars are garbage-truthy and read+assign in one fn triggers local-shadow bug).
 var _LSP_SHUTDOWN_REQUESTED: i64 = 0
 var _LSP_EXIT_REQUESTED: i64 = 0
+var _LSP_PINNED_PACK_GENERATION: text = ""
+var _LSP_PACK_GEN_POISONED: text = ""
+const _LSP_MAX_PACK_MANIFEST_BYTES: i64 = 1048576
+
+fn _lsp_pinned_pack_gen_get() -> text:
+    _LSP_PINNED_PACK_GENERATION
+
+fn _lsp_pinned_pack_gen_set(gen_id: text):
+    _LSP_PINNED_PACK_GENERATION = gen_id
+
+fn _lsp_pack_gen_poisoned_get() -> text:
+    _LSP_PACK_GEN_POISONED
+
+fn _lsp_pack_gen_poisoned_set(reason: text):
+    _LSP_PACK_GEN_POISONED = reason
+
+pub fn lsp_pinned_pack_generation_id() -> text:
+    _lsp_pinned_pack_gen_get()
+
+pub fn lsp_pin_pack_generation_v1(generation_id: text) -> text:
+    val poisoned = _lsp_pack_gen_poisoned_get()
+    if poisoned != "":
+        return poisoned
+    val gen = generation_id.trim()
+    if gen == "":
+        return "PACK_GENERATION_MISMATCH: simple-lsp-mcp empty pack_generation_id"
+    val cur = _lsp_pinned_pack_gen_get()
+    if cur != "" and cur != gen:
+        return "PACK_GENERATION_MISMATCH: simple-lsp-mcp pinned=" + cur + " presented=" + gen
+    _lsp_pinned_pack_gen_set(gen)
+    ""
+
+pub fn lsp_check_pack_generation_v1(presented_generation_id: text) -> text:
+    val poisoned = _lsp_pack_gen_poisoned_get()
+    if poisoned != "":
+        return poisoned
+    val cur = _lsp_pinned_pack_gen_get()
+    val presented = presented_generation_id.trim()
+    if cur == "":
+        if presented == "":
+            return ""
+        return "PACK_GENERATION_MISMATCH: simple-lsp-mcp unpinned while request requires " + presented
+    if presented != "" and presented != cur:
+        return "PACK_GENERATION_MISMATCH: simple-lsp-mcp pinned=" + cur + " presented=" + presented
+    ""
+
+pub fn lsp_unpin_pack_generation_v1():
+    _lsp_pinned_pack_gen_set("")
+
+fn _lsp_strip_quotes(raw: text) -> text:
+    val s = raw.trim()
+    val blen = s.byte_len()
+    if blen >= 2 and s.starts_with("\"") and s.ends_with("\""):
+        return s.substring(1, blen - 1)
+    s
+
+fn _lsp_colon_byte_offset(line: text) -> i64:
+    val n = line.byte_len()
+    var i = 0
+    while i < n:
+        if (line.byte_at(i) as i64) == 58:
+            return i
+        i = i + 1
+    -1
+
+fn _lsp_read_manifest_generation(path: text) -> Result<text, text>:
+    if not file_exists(path):
+        return Err("pack_manifest.sdn missing at " + path)
+    val content = file_read_text(path)
+    if content.trim() == "":
+        return Err("pack_manifest.sdn unreadable or empty at " + path)
+    if content.byte_len() > _LSP_MAX_PACK_MANIFEST_BYTES:
+        return Err("pack_manifest.sdn exceeds size limit at " + path)
+    var schema = ""
+    var gen_id = ""
+    var has_rt_core = false
+    var has_packs = false
+    for raw_line in content.split("\n"):
+        val line = raw_line.trim()
+        if line == "" or line.starts_with("#"):
+            continue
+        if line.starts_with("packs ") and line.contains("|"):
+            has_packs = true
+            continue
+        val colon = _lsp_colon_byte_offset(line)
+        if colon <= 0:
+            continue
+        val k = line.substring(0, colon).trim()
+        val v = _lsp_strip_quotes(line.substring(colon + 1, line.byte_len()))
+        if k == "schema":
+            schema = v
+        elif k == "generation_id":
+            gen_id = v
+        elif k == "rt_core_pack":
+            has_rt_core = true
+    if schema != "simple.carbon-pack-manifest/v1" or gen_id == "" or not has_rt_core or not has_packs:
+        return Err("malformed pack_manifest.sdn at " + path)
+    Ok(gen_id)
+
+fn _lsp_resolve_env_pack_generation() -> Result<text, text>:
+    val env_gen = env_get("SIMPLE_PACK_GENERATION_ID").trim()
+    val man_path = env_get("SIMPLE_PACK_MANIFEST").trim()
+    var man_gen = ""
+    if man_path != "":
+        man_gen = _lsp_read_manifest_generation(man_path)?
+    if env_gen != "" and man_gen != "" and env_gen != man_gen:
+        return Err("PACK_GENERATION_MISMATCH: simple-lsp-mcp manifest=" + man_gen + " env=" + env_gen)
+    if man_gen != "":
+        return Ok(man_gen)
+    Ok(env_gen)
+
+fn _lsp_pin_pack_generation_from_env() -> text:
+    match _lsp_resolve_env_pack_generation():
+        case Err(msg): msg
+        case Ok(gen_id):
+            if gen_id == "":
+                return ""
+            lsp_pin_pack_generation_v1(gen_id)
+
+fn _lsp_verify_pack_generation_from_env() -> text:
+    val poisoned = _lsp_pack_gen_poisoned_get()
+    if poisoned != "":
+        return poisoned
+    match _lsp_resolve_env_pack_generation():
+        case Err(msg): msg
+        case Ok(gen_id): lsp_check_pack_generation_v1(gen_id)
+
+fn _lsp_fail_closed_pack_gen(id: text, err: text) -> text:
+    _lsp_pack_gen_poisoned_set(err)
+    lsp_unpin_pack_generation_v1()
+    _lsp_set_exit_flag(1)
+    jsonrpc_error(id, -32002, err)
 
 fn _lsp_shutdown_flag() -> i64:
     _LSP_SHUTDOWN_REQUESTED
@@ -42,6 +174,8 @@ fn _lsp_set_exit_flag(v: i64):
 pub fn lsp_reset_lifecycle_state():
     _lsp_set_shutdown_flag(0)
     _lsp_set_exit_flag(0)
+    _lsp_pack_gen_poisoned_set("")
+    lsp_unpin_pack_generation_v1()
     lsp_reset_transport_state()
 
 # reason: JSON-RPC shutdown lifecycle predicate exposed for stdio loop and lifecycle regression specs
@@ -202,6 +336,16 @@ pub fn lsp_handle_message(msg: text) -> text:
     if method == "tools/list":
         return lsp_tools_list_result(id)
     if method == "tools/call":
+        val gen_err = _lsp_verify_pack_generation_from_env()
+        if gen_err != "":
+            return _lsp_fail_closed_pack_gen(id, gen_err)
+        val params = if envelope.params_raw.starts_with(LB()): envelope.params_raw else: ""
+        if params != "":
+            val req_gen = extract_field(params, "pack_generation_id")
+            if req_gen != "":
+                val req_gen_err = lsp_check_pack_generation_v1(req_gen)
+                if req_gen_err != "":
+                    return _lsp_fail_closed_pack_gen(id, req_gen_err)
         return dispatch_tools_call(id, msg)
     if method == "resources/list":
         return dispatch_resources_list(id)
@@ -230,6 +374,8 @@ fn _lsp_end_request_scope(scoped: bool, promote_view: bool):
         return
     val _paused = transient_scope_pause()
     val _p_tok = transient_promote(json_tokenizer_table())
+    val _p_gen = transient_promote(_lsp_pinned_pack_gen_get())
+    val _p_poison = transient_promote(_lsp_pack_gen_poisoned_get())
     lsp_transport_promote()
     lsp_protocol_promote()
     if promote_view:
@@ -255,11 +401,16 @@ fn _lsp_serve_one_iteration(request_scope_enabled: bool) -> bool:
 
 fn lsp_serve_stdio() -> i64:
     lsp_reset_lifecycle_state()
+    val pin_err = _lsp_pin_pack_generation_from_env()
+    if pin_err != "":
+        report_error("simple-lsp-mcp", pin_err)
+        return 1
     val _tok_warm = json_tokenizer_table()
     val request_scope_enabled = (env_get("SIMPLE_LSP_REQUEST_SCOPE") ?? "") != "0"
     var running = true
     while running:
         running = _lsp_serve_one_iteration(request_scope_enabled)
+    lsp_unpin_pack_generation_v1()
     lsp_exit_code()
 
 fn main() -> i64:

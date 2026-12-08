@@ -30,6 +30,11 @@ use compiler.driver.cache.gateway.scv_build_validation_receipt_v1.{
     ScvBuildValidationReceiptV1, scv_build_validation_receipt_seal_v1}
 use compiler.driver.cache.gateway.scv_build_validation_receipt_archive_v1.{
     scv_build_validation_receipt_archive_v1}
+use app.buildrunner.pack_generation_pin_v1.{
+    PackGenerationRegistryV1, PackGenerationOutcomeV1, PackGenerationRetireV1,
+    pack_generation_registry_new_v1, pack_generation_pin_id_v1,
+    pack_generation_verify_request_v1, pack_generation_verify_env_v1,
+    pack_generation_unpin_v1, pack_generation_pin_from_env_v1}
 
 pub struct BuildRunnerScvManagedV1:
     task_identity: text
@@ -47,6 +52,7 @@ pub struct BuildRunnerScvManagedSetV1:
     record_path: text
     record_payload: text
     source_session_digest: text
+    pack_generation_id: text = ""
 
 # Absent digest (missing/unreadable file) is a mismatch, never "".
 fn _scv_managed_sha_matches_v1(path: text, expected: text) -> bool:
@@ -265,10 +271,83 @@ pub fn build_runner_scv_managed_retain_v1(source_payload: text, tasks: Dict<text
         if file_read_regular_no_follow_bounded(path, 1048576)? != payload: return Err("scv-managed-retained-subject-differs")
     elif require_existing: return Err("scv-managed-retained-binding-missing")
     elif not file_atomic_write(path, payload): return Err("scv-managed-binding-publish-failed")
+    val env_pin = pack_generation_pin_from_env_v1(
+        pack_generation_registry_new_v1("buildrunner-scv-managed", state_root),
+        "buildrunner-retain")
+    val _unp = pack_generation_unpin_v1(env_pin.registry, PackGenerationRetireV1.RetireCell)
+    if env_pin.outcome != PackGenerationOutcomeV1.Ok:
+        return Err(env_pin.diagnostic)
     Ok(BuildRunnerScvManagedSetV1(tasks: tasks, unavailable: unavailable,
-        record_path: path, record_payload: payload, source_session_digest: sha256_text(source_payload)))
+        record_path: path, record_payload: payload, source_session_digest: sha256_text(source_payload),
+        pack_generation_id: env_pin.pinned_generation_id))
+
+pub fn build_runner_scv_managed_pin_generation_v1(
+    owners: BuildRunnerScvManagedSetV1,
+    generation_id: text
+) -> Result<(BuildRunnerScvManagedSetV1, PackGenerationRegistryV1), text>:
+    val reg0 = pack_generation_registry_new_v1("buildrunner-scv-managed", owners.source_session_digest)
+    val pin_res = if generation_id.trim() != "":
+        pack_generation_pin_id_v1(reg0, generation_id, "buildrunner-session")
+    else:
+        pack_generation_pin_from_env_v1(reg0, "buildrunner-session")
+    if pin_res.outcome != PackGenerationOutcomeV1.Ok:
+        return Err(pin_res.diagnostic)
+    if owners.pack_generation_id != "" and pin_res.pinned_generation_id != "" and owners.pack_generation_id != pin_res.pinned_generation_id:
+        val _unp = pack_generation_unpin_v1(pin_res.registry, PackGenerationRetireV1.RetireCell)
+        return Err("PACK_GENERATION_MISMATCH: buildrunner pinned={owners.pack_generation_id} presented={pin_res.pinned_generation_id}")
+    val updated = BuildRunnerScvManagedSetV1(
+        tasks: owners.tasks,
+        unavailable: owners.unavailable,
+        record_path: owners.record_path,
+        record_payload: owners.record_payload,
+        source_session_digest: owners.source_session_digest,
+        pack_generation_id: pin_res.pinned_generation_id)
+    Ok((updated, pin_res.registry))
+
+pub fn build_runner_scv_managed_verify_generation_v1(
+    owners: BuildRunnerScvManagedSetV1,
+    registry: PackGenerationRegistryV1,
+    presented_generation_id: text
+) -> Result<PackGenerationRegistryV1, text>:
+    if owners.pack_generation_id != "" and presented_generation_id.trim() != "" and owners.pack_generation_id != presented_generation_id.trim():
+        return Err("PACK_GENERATION_MISMATCH: buildrunner session={owners.pack_generation_id} presented={presented_generation_id.trim()}")
+    val req_res = pack_generation_verify_request_v1(registry, presented_generation_id)
+    if req_res.outcome != PackGenerationOutcomeV1.Ok:
+        return Err(req_res.diagnostic)
+    val env_res = pack_generation_verify_env_v1(req_res.registry)
+    if env_res.outcome != PackGenerationOutcomeV1.Ok:
+        return Err(env_res.diagnostic)
+    Ok(env_res.registry)
+
+pub fn build_runner_scv_managed_unpin_generation_v1(
+    owners: BuildRunnerScvManagedSetV1,
+    registry: PackGenerationRegistryV1
+) -> (BuildRunnerScvManagedSetV1, PackGenerationRegistryV1):
+    val unpin_res = pack_generation_unpin_v1(registry, PackGenerationRetireV1.RetireCell)
+    val cleared = BuildRunnerScvManagedSetV1(
+        tasks: owners.tasks,
+        unavailable: owners.unavailable,
+        record_path: owners.record_path,
+        record_payload: owners.record_payload,
+        source_session_digest: owners.source_session_digest,
+        pack_generation_id: "")
+    (cleared, unpin_res.registry)
 
 pub fn build_runner_scv_managed_task_error_v1(owners: BuildRunnerScvManagedSetV1, task: BuildTaskV1) -> text:
+    val reg0 = pack_generation_registry_new_v1("buildrunner-scv-managed", owners.source_session_digest)
+    if owners.pack_generation_id != "":
+        val pin_res = pack_generation_pin_id_v1(reg0, owners.pack_generation_id, "buildrunner-task")
+        if pin_res.outcome != PackGenerationOutcomeV1.Ok:
+            val _unp_err = pack_generation_unpin_v1(pin_res.registry, PackGenerationRetireV1.RetireCell)
+            return pin_res.diagnostic
+        val env_res = pack_generation_verify_env_v1(pin_res.registry)
+        val _unp = pack_generation_unpin_v1(env_res.registry, PackGenerationRetireV1.RetireCell)
+        if env_res.outcome != PackGenerationOutcomeV1.Ok:
+            return env_res.diagnostic
+    else:
+        val env_res = pack_generation_verify_env_v1(reg0)
+        if env_res.outcome != PackGenerationOutcomeV1.Ok:
+            return env_res.diagnostic
     match file_read_regular_no_follow_bounded(owners.record_path, 1048576):
         case Ok(payload):
             if payload != owners.record_payload: return "scv-managed-session-binding-changed"
