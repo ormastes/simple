@@ -8,6 +8,7 @@
  * descriptors, so a forged handle cannot close an unrelated descriptor.
  */
 #include "runtime.h"
+#include "runtime_utf8_well_formed.h"
 
 #include <stdint.h>
 #include <stdlib.h>
@@ -30,6 +31,8 @@
 #define rt_file_view_map_ro_size_v1 spl_c_file_view_map_ro_size_v1
 #define rt_file_view_map_ro_read_slice_v1 spl_c_file_view_map_ro_read_slice_v1
 #define rt_file_view_map_ro_read_u32_le_v1 spl_c_file_view_map_ro_read_u32_le_v1
+#define rt_file_view_map_ro_read_u64_le_v1 spl_c_file_view_map_ro_read_u64_le_v1
+#define rt_file_view_map_ro_read_utf8_v1 spl_c_file_view_map_ro_read_utf8_v1
 #define rt_file_view_map_ro_close_v1 spl_c_file_view_map_ro_close_v1
 #define rt_pinned_archive_open_beneath_v1 spl_c_pinned_archive_open_beneath_v1
 #define rt_pinned_archive_device_v1 spl_c_pinned_archive_device_v1
@@ -69,7 +72,7 @@ static int64_t encode_file_view_handle(uint32_t slot, uint32_t generation) {
     return FILE_VIEW_HANDLE_BASE | ((int64_t)generation << 10) | (int64_t)slot;
 }
 
-#define FILE_VIEW_MAP_CAPACITY 256
+#define FILE_VIEW_MAP_CAPACITY 1024
 #define FILE_VIEW_MAP_HANDLE_BASE INT64_C(0x464D000000000000)
 #define FILE_VIEW_MAP_TAG_MASK INT64_C(0xFFFFFC0000000000)
 #define FILE_VIEW_MAP_MAX_BYTES UINT64_C(268435456)
@@ -102,9 +105,39 @@ int64_t spl_file_view_array_bytes_basis_ptr_default(SplArray *array) {
     return 0;
 }
 #pragma comment(linker, "/alternatename:rt_array_bytes_basis_ptr=spl_file_view_array_bytes_basis_ptr_default")
+#if !defined(SIMPLE_RUNTIME_FILE_VIEW_RUST_OWNER)
+int64_t spl_file_view_string_new_default(const uint8_t *bytes, uint64_t len) {
+    (void)bytes;
+    (void)len;
+    return 3;
+}
+#pragma comment(linker, "/alternatename:rt_string_new=spl_file_view_string_new_default")
+#endif
 #elif defined(__ELF__)
 extern int64_t rt_array_bytes_basis_ptr(SplArray *array) __attribute__((weak));
+#if !defined(SIMPLE_RUNTIME_FILE_VIEW_RUST_OWNER)
+extern int64_t rt_string_new(const uint8_t *bytes, uint64_t len) __attribute__((weak));
 #endif
+#elif !defined(SIMPLE_RUNTIME_FILE_VIEW_RUST_OWNER) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((weak)) int64_t rt_string_new(const uint8_t *bytes, uint64_t len) {
+    (void)bytes;
+    (void)len;
+    return 3;
+}
+#endif
+
+static int64_t utf8_string_from_map(const uint8_t *bytes, uint64_t length) {
+    if (length > (uint64_t)INT64_MAX || length > (uint64_t)SIZE_MAX) return 3;
+    if (length > 0 && !bytes) return 3;
+    static const uint8_t empty[1] = {0};
+    const uint8_t *src = length > 0 ? bytes : empty;
+    if (!spl_utf8_well_formed(src, (size_t)length)) return 3;
+#if defined(__ELF__) && !defined(SIMPLE_RUNTIME_FILE_VIEW_RUST_OWNER)
+    if (!rt_string_new) return 3;
+#endif
+    int64_t result = rt_string_new(src, length);
+    return result == 0 ? 3 : result;
+}
 
 static int64_t bytes_array(const uint8_t *bytes, uint64_t length) {
     if (length > INT64_MAX) return 3;
@@ -603,6 +636,7 @@ typedef struct {
 } FileViewMapRoSlotWin32;
 
 static FileViewMapRoSlotWin32 file_view_map_ro_slots[FILE_VIEW_MAP_CAPACITY];
+static SRWLOCK file_view_map_ro_lock = SRWLOCK_INIT;
 
 static FileViewMapRoSlotWin32 *lookup_map_ro_locked_win32(int64_t map_handle) {
     uint32_t slot = 0, generation = 0;
@@ -640,7 +674,9 @@ int64_t rt_file_view_map_ro_open_v1(int64_t handle) {
             return -1;
         }
     }
+    ReleaseSRWLockExclusive(&file_view_lock);
     int64_t map_handle = -1;
+    AcquireSRWLockExclusive(&file_view_map_ro_lock);
     for (uint32_t i = 0; i < FILE_VIEW_MAP_CAPACITY; ++i) {
         if (!file_view_map_ro_slots[i].occupied) {
             uint32_t gen = ++file_view_map_ro_slots[i].generation;
@@ -653,7 +689,7 @@ int64_t rt_file_view_map_ro_open_v1(int64_t handle) {
             break;
         }
     }
-    ReleaseSRWLockExclusive(&file_view_lock);
+    ReleaseSRWLockExclusive(&file_view_map_ro_lock);
     if (map_handle < 0) {
         if (base) UnmapViewOfFile(base);
         if (mapping) CloseHandle(mapping);
@@ -662,45 +698,74 @@ int64_t rt_file_view_map_ro_open_v1(int64_t handle) {
 }
 
 int64_t rt_file_view_map_ro_size_v1(int64_t map_handle) {
-    AcquireSRWLockExclusive(&file_view_lock);
+    AcquireSRWLockShared(&file_view_map_ro_lock);
     FileViewMapRoSlotWin32 *s = lookup_map_ro_locked_win32(map_handle);
     int64_t sz = s ? (int64_t)s->size : -1;
-    ReleaseSRWLockExclusive(&file_view_lock);
+    ReleaseSRWLockShared(&file_view_map_ro_lock);
     return sz;
 }
 
 int64_t rt_file_view_map_ro_read_slice_v1(int64_t map_handle, uint64_t offset, uint64_t length) {
     if (!valid_read_bounds(offset, length)) return 3;
-    AcquireSRWLockExclusive(&file_view_lock);
+    AcquireSRWLockShared(&file_view_map_ro_lock);
     FileViewMapRoSlotWin32 *s = lookup_map_ro_locked_win32(map_handle);
     if (!s || offset + length > s->size) {
-        ReleaseSRWLockExclusive(&file_view_lock);
+        ReleaseSRWLockShared(&file_view_map_ro_lock);
         return 3;
     }
     int64_t res = bytes_array(length ? (s->base + offset) : NULL, length);
-    ReleaseSRWLockExclusive(&file_view_lock);
+    ReleaseSRWLockShared(&file_view_map_ro_lock);
     return res;
 }
 
 int64_t rt_file_view_map_ro_read_u32_le_v1(int64_t map_handle, uint64_t offset) {
-    AcquireSRWLockExclusive(&file_view_lock);
+    AcquireSRWLockShared(&file_view_map_ro_lock);
     FileViewMapRoSlotWin32 *s = lookup_map_ro_locked_win32(map_handle);
     if (!s || offset > s->size || s->size - offset < 4) {
-        ReleaseSRWLockExclusive(&file_view_lock);
+        ReleaseSRWLockShared(&file_view_map_ro_lock);
         return -1;
     }
     const uint8_t *p = s->base + offset;
     int64_t val = (int64_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8) |
         ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24));
-    ReleaseSRWLockExclusive(&file_view_lock);
+    ReleaseSRWLockShared(&file_view_map_ro_lock);
     return val;
 }
 
+int64_t rt_file_view_map_ro_read_u64_le_v1(int64_t map_handle, uint64_t offset) {
+    AcquireSRWLockShared(&file_view_map_ro_lock);
+    FileViewMapRoSlotWin32 *s = lookup_map_ro_locked_win32(map_handle);
+    if (!s || offset > s->size || s->size - offset < 8) {
+        ReleaseSRWLockShared(&file_view_map_ro_lock);
+        return -1;
+    }
+    const uint8_t *p = s->base + offset;
+    uint64_t val = (uint64_t)p[0] | ((uint64_t)p[1] << 8) |
+        ((uint64_t)p[2] << 16) | ((uint64_t)p[3] << 24) |
+        ((uint64_t)p[4] << 32) | ((uint64_t)p[5] << 40) |
+        ((uint64_t)p[6] << 48) | ((uint64_t)p[7] << 56);
+    ReleaseSRWLockShared(&file_view_map_ro_lock);
+    return (int64_t)val;
+}
+
+int64_t rt_file_view_map_ro_read_utf8_v1(int64_t map_handle, uint64_t offset, uint64_t byte_len) {
+    if (!valid_read_bounds(offset, byte_len)) return 3;
+    AcquireSRWLockShared(&file_view_map_ro_lock);
+    FileViewMapRoSlotWin32 *s = lookup_map_ro_locked_win32(map_handle);
+    if (!s || offset + byte_len > s->size) {
+        ReleaseSRWLockShared(&file_view_map_ro_lock);
+        return 3;
+    }
+    int64_t res = utf8_string_from_map(byte_len ? (s->base + offset) : NULL, byte_len);
+    ReleaseSRWLockShared(&file_view_map_ro_lock);
+    return res;
+}
+
 int8_t rt_file_view_map_ro_close_v1(int64_t map_handle) {
-    AcquireSRWLockExclusive(&file_view_lock);
+    AcquireSRWLockExclusive(&file_view_map_ro_lock);
     FileViewMapRoSlotWin32 *s = lookup_map_ro_locked_win32(map_handle);
     if (!s) {
-        ReleaseSRWLockExclusive(&file_view_lock);
+        ReleaseSRWLockExclusive(&file_view_map_ro_lock);
         return 0;
     }
     const uint8_t *base = s->base;
@@ -709,7 +774,7 @@ int8_t rt_file_view_map_ro_close_v1(int64_t map_handle) {
     s->base = NULL;
     s->mapping = NULL;
     s->size = 0;
-    ReleaseSRWLockExclusive(&file_view_lock);
+    ReleaseSRWLockExclusive(&file_view_map_ro_lock);
     int ok = 1;
     if (base && !UnmapViewOfFile(base)) ok = 0;
     if (mapping && !CloseHandle(mapping)) ok = 0;
@@ -735,6 +800,50 @@ int8_t rt_file_view_map_ro_close_v1(int64_t map_handle) {
 static int file_view_fds[FILE_VIEW_CAPACITY];
 static uint32_t file_view_generations[FILE_VIEW_CAPACITY];
 static pthread_mutex_t file_view_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_rwlock_t file_view_map_ro_lock = PTHREAD_RWLOCK_INITIALIZER;
+static pthread_once_t file_view_atfork_once = PTHREAD_ONCE_INIT;
+
+/* Lock ordering: file_view_lock -> file_view_map_ro_lock (wrlock).
+ * Normal paths never nest these two locks; atfork prepare acquires both in
+ * this fixed order so fork() from a multi-threaded parent never leaves locked
+ * mutex/rwlock state in the child. */
+static void file_view_atfork_prepare(void) {
+    pthread_mutex_lock(&file_view_lock);
+    pthread_rwlock_wrlock(&file_view_map_ro_lock);
+}
+
+static void file_view_atfork_parent(void) {
+    pthread_rwlock_unlock(&file_view_map_ro_lock);
+    pthread_mutex_unlock(&file_view_lock);
+}
+
+static void file_view_atfork_child(void) {
+    pthread_rwlock_init(&file_view_map_ro_lock, NULL);
+    pthread_mutex_init(&file_view_lock, NULL);
+}
+
+static void file_view_register_atfork(void) {
+    pthread_atfork(file_view_atfork_prepare, file_view_atfork_parent, file_view_atfork_child);
+}
+
+static void ensure_file_view_atfork(void) {
+    pthread_once(&file_view_atfork_once, file_view_register_atfork);
+}
+
+static void file_view_lock_posix(void) {
+    ensure_file_view_atfork();
+    pthread_mutex_lock(&file_view_lock);
+}
+
+static void map_ro_rdlock_posix(void) {
+    ensure_file_view_atfork();
+    pthread_rwlock_rdlock(&file_view_map_ro_lock);
+}
+
+static void map_ro_wrlock_posix(void) {
+    ensure_file_view_atfork();
+    pthread_rwlock_wrlock(&file_view_map_ro_lock);
+}
 
 static int relative_path_valid(const char *path) {
     if (!path || !path[0] || path[0] == '/') return 0;
@@ -793,7 +902,7 @@ static int open_regular_beneath(const char *root, const char *relative) {
 
 static int64_t register_fd(int fd) {
     int64_t result = -1;
-    pthread_mutex_lock(&file_view_lock);
+    file_view_lock_posix();
     for (uint32_t i = 0; i < FILE_VIEW_CAPACITY; ++i) {
         if (file_view_fds[i] == 0) {
             file_view_fds[i] = fd + 1;
@@ -831,7 +940,7 @@ int64_t rt_file_view_open_beneath_no_follow_v1(int64_t root_value, int64_t path_
 }
 
 int8_t rt_file_view_mapping_supported_v1(int64_t handle) {
-    pthread_mutex_lock(&file_view_lock);
+    file_view_lock_posix();
     int ok = lookup_fd_locked(handle) >= 0;
     pthread_mutex_unlock(&file_view_lock);
     return (int8_t)ok;
@@ -839,7 +948,7 @@ int8_t rt_file_view_mapping_supported_v1(int64_t handle) {
 
 static int64_t read_exact_array(int64_t handle, uint64_t offset, uint64_t length, int mapped) {
     if (!valid_read_bounds(offset, length)) return 3;
-    pthread_mutex_lock(&file_view_lock);
+    file_view_lock_posix();
     int fd = lookup_fd_locked(handle);
     if (fd < 0) { pthread_mutex_unlock(&file_view_lock); return 3; }
     struct stat st;
@@ -877,7 +986,7 @@ static int64_t read_exact_array(int64_t handle, uint64_t offset, uint64_t length
 
 int8_t rt_file_view_prefetch_v1(int64_t handle, uint64_t offset, uint64_t length) {
     if (!valid_read_bounds(offset, length)) return 0;
-    pthread_mutex_lock(&file_view_lock);
+    file_view_lock_posix();
     int fd = lookup_fd_locked(handle);
     struct stat st;
     int valid = fd >= 0 && fstat(fd, &st) == 0 && st.st_size >= 0 &&
@@ -892,7 +1001,7 @@ int8_t rt_file_view_prefetch_v1(int64_t handle, uint64_t offset, uint64_t length
 }
 
 static int64_t identity_field(int64_t handle, int field) {
-    pthread_mutex_lock(&file_view_lock);
+    file_view_lock_posix();
     int fd = lookup_fd_locked(handle);
     struct stat st;
     int ok = fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode);
@@ -903,7 +1012,7 @@ static int64_t identity_field(int64_t handle, int field) {
 }
 
 int8_t rt_file_view_close_v1(int64_t handle) {
-    pthread_mutex_lock(&file_view_lock);
+    file_view_lock_posix();
     int fd = lookup_fd_locked(handle);
     if (fd < 0) { pthread_mutex_unlock(&file_view_lock); return 0; }
     uint32_t slot = (uint32_t)(handle & 1023);
@@ -930,7 +1039,7 @@ static FileViewMapRoSlotPosix *lookup_map_ro_locked_posix(int64_t map_handle) {
 }
 
 int64_t rt_file_view_map_ro_open_v1(int64_t handle) {
-    pthread_mutex_lock(&file_view_lock);
+    file_view_lock_posix();
     int fd = lookup_fd_locked(handle);
     struct stat st;
     if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
@@ -951,7 +1060,9 @@ int64_t rt_file_view_map_ro_open_v1(int64_t handle) {
         }
         base = (const uint8_t *)mapped;
     }
+    pthread_mutex_unlock(&file_view_lock);
     int64_t map_handle = -1;
+    map_ro_wrlock_posix();
     for (uint32_t i = 0; i < FILE_VIEW_MAP_CAPACITY; ++i) {
         if (!file_view_map_ro_slots[i].occupied) {
             uint32_t gen = ++file_view_map_ro_slots[i].generation;
@@ -963,7 +1074,7 @@ int64_t rt_file_view_map_ro_open_v1(int64_t handle) {
             break;
         }
     }
-    pthread_mutex_unlock(&file_view_lock);
+    pthread_rwlock_unlock(&file_view_map_ro_lock);
     if (map_handle < 0 && base) {
         munmap((void *)(uintptr_t)base, (size_t)size);
     }
@@ -971,45 +1082,74 @@ int64_t rt_file_view_map_ro_open_v1(int64_t handle) {
 }
 
 int64_t rt_file_view_map_ro_size_v1(int64_t map_handle) {
-    pthread_mutex_lock(&file_view_lock);
+    map_ro_rdlock_posix();
     FileViewMapRoSlotPosix *s = lookup_map_ro_locked_posix(map_handle);
     int64_t sz = s ? (int64_t)s->size : -1;
-    pthread_mutex_unlock(&file_view_lock);
+    pthread_rwlock_unlock(&file_view_map_ro_lock);
     return sz;
 }
 
 int64_t rt_file_view_map_ro_read_slice_v1(int64_t map_handle, uint64_t offset, uint64_t length) {
     if (!valid_read_bounds(offset, length)) return 3;
-    pthread_mutex_lock(&file_view_lock);
+    map_ro_rdlock_posix();
     FileViewMapRoSlotPosix *s = lookup_map_ro_locked_posix(map_handle);
     if (!s || offset + length > s->size) {
-        pthread_mutex_unlock(&file_view_lock);
+        pthread_rwlock_unlock(&file_view_map_ro_lock);
         return 3;
     }
     int64_t res = bytes_array(length ? (s->base + offset) : NULL, length);
-    pthread_mutex_unlock(&file_view_lock);
+    pthread_rwlock_unlock(&file_view_map_ro_lock);
     return res;
 }
 
 int64_t rt_file_view_map_ro_read_u32_le_v1(int64_t map_handle, uint64_t offset) {
-    pthread_mutex_lock(&file_view_lock);
+    map_ro_rdlock_posix();
     FileViewMapRoSlotPosix *s = lookup_map_ro_locked_posix(map_handle);
     if (!s || offset > s->size || s->size - offset < 4) {
-        pthread_mutex_unlock(&file_view_lock);
+        pthread_rwlock_unlock(&file_view_map_ro_lock);
         return -1;
     }
     const uint8_t *p = s->base + offset;
     int64_t val = (int64_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8) |
         ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24));
-    pthread_mutex_unlock(&file_view_lock);
+    pthread_rwlock_unlock(&file_view_map_ro_lock);
     return val;
 }
 
+int64_t rt_file_view_map_ro_read_u64_le_v1(int64_t map_handle, uint64_t offset) {
+    map_ro_rdlock_posix();
+    FileViewMapRoSlotPosix *s = lookup_map_ro_locked_posix(map_handle);
+    if (!s || offset > s->size || s->size - offset < 8) {
+        pthread_rwlock_unlock(&file_view_map_ro_lock);
+        return -1;
+    }
+    const uint8_t *p = s->base + offset;
+    uint64_t val = (uint64_t)p[0] | ((uint64_t)p[1] << 8) |
+        ((uint64_t)p[2] << 16) | ((uint64_t)p[3] << 24) |
+        ((uint64_t)p[4] << 32) | ((uint64_t)p[5] << 40) |
+        ((uint64_t)p[6] << 48) | ((uint64_t)p[7] << 56);
+    pthread_rwlock_unlock(&file_view_map_ro_lock);
+    return (int64_t)val;
+}
+
+int64_t rt_file_view_map_ro_read_utf8_v1(int64_t map_handle, uint64_t offset, uint64_t byte_len) {
+    if (!valid_read_bounds(offset, byte_len)) return 3;
+    map_ro_rdlock_posix();
+    FileViewMapRoSlotPosix *s = lookup_map_ro_locked_posix(map_handle);
+    if (!s || offset + byte_len > s->size) {
+        pthread_rwlock_unlock(&file_view_map_ro_lock);
+        return 3;
+    }
+    int64_t res = utf8_string_from_map(byte_len ? (s->base + offset) : NULL, byte_len);
+    pthread_rwlock_unlock(&file_view_map_ro_lock);
+    return res;
+}
+
 int8_t rt_file_view_map_ro_close_v1(int64_t map_handle) {
-    pthread_mutex_lock(&file_view_lock);
+    map_ro_wrlock_posix();
     FileViewMapRoSlotPosix *s = lookup_map_ro_locked_posix(map_handle);
     if (!s) {
-        pthread_mutex_unlock(&file_view_lock);
+        pthread_rwlock_unlock(&file_view_map_ro_lock);
         return 0;
     }
     const uint8_t *base = s->base;
@@ -1017,7 +1157,7 @@ int8_t rt_file_view_map_ro_close_v1(int64_t map_handle) {
     s->occupied = 0;
     s->base = NULL;
     s->size = 0;
-    pthread_mutex_unlock(&file_view_lock);
+    pthread_rwlock_unlock(&file_view_map_ro_lock);
     if (base && size > 0 && munmap((void *)(uintptr_t)base, (size_t)size) != 0) {
         return 0;
     }
