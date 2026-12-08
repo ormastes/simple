@@ -1530,7 +1530,7 @@ impl Lowerer {
     /// Captured here (from the AST) because the HIR function *type* carries only
     /// parameter TypeIds, not the default exprs.
     /// Declared defaults of `params` as a call site may lower them. A default
-    /// that is a bare name of a `const` bound to a scalar literal -- declared
+    /// that is a bare name of a `const` (or immutable `val`) bound to a scalar literal -- declared
     /// by the callee's module `owner`, or imported by it (re-exports and globs
     /// followed) -- is replaced by that literal, so an omitting call fills the
     /// slot with the value the CALLEE's scope gives the name; the caller's
