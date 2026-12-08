@@ -11,3 +11,20 @@ On transition the owner verifies current revision, event uniqueness, shape, cloc
 The public owner accepts an already configured private trusted root and assumes the directory and ancestors cannot be altered by untrusted users. No guarantee is made about malicious or jointly missing snapshots/markers, uncooperative writers, or filesystem power-loss semantics beyond the successful host fsync/rename contract. A complete backup must retain both records and the admission. The current bounded profile permits 256 events and 1 MiB canonical history; new Lease reserves three available slots (lease, boundary, settlement), Boundary reserves two, and definitive settlement or expiry consumes one. Replay enforces the same reserve. Capacity exhaustion refuses a new attempt rather than consuming an unresolved delivery’s last settlement slot; evidence is never evicted. This initial implementation reloads admission and replays the bounded history on each operation; higher-throughput indexes/caching, compaction, disk quotas and retention require separate evidence before production qualification.
 
 The diagnostic is intended to run distinct processes: admit and cross a durable boundary; wait for the actual wall-clock expiry and recover a submitting lease as uncertain; demonstrate two simultaneous CAS writers against one sibling revision produce one winner; refuse a missing current snapshot when its initial marker remains. No live mail or provider effect.
+
+## Actual native diagnostic — 2026-12-09
+
+Source `bf40e00bf6c2af4992a592f5a7c2fb8b5da61819`, release base `9bc0669836f779fff0b2d8f38eda7768b2e87d52`, Linux x86-64, admitted Stage2 compiler SHA-256 `11634635f66634cc8f8f56a6a5667d63ddc17f98282b99c747e570e225c53464`. Direct entry `test/fixtures/mail_server/delivery_history/main.spl` build exit 0; binary SHA-256 `30ef65b451bde18447bffa0291491f308773ad6926c16697168da42bb1346fa1`; build log `e2158ad0c3ba7564c261371472e5b2f35afdd59653c2bcc291cf773199cfcb02`.
+
+The host harness created a new private scratch spool, ran separate native processes and waited until the recorded Unix-microsecond lease expiry. Start, recover, both simultaneous race workers, final check, missing-snapshot refusal and the harness itself each exited 0.
+
+| Mode | Actual result | Log SHA-256 |
+|---|---|---|
+| Start | Capacity reservation; lease, stale revision and changed identity refusal; durable boundary and exact event replay. | `0fdc56a5ecc48a5349b5828c4cd770da8f5f7a4d8f661280e550f31ac4a903dd` |
+| Recover | Final 250, temporary 450 and loss replay; expired boundary prepublication refusal with unchanged revision; Submitting expiry → Uncertain. | `b13f85726c75aa2487fa1190aa89c1e1478b1cd266edeb9fbacdb387cf73944f` |
+| Race worker one | `CAS_CONFLICT` | `af035b1d1fd04302f330d38c57e7e6f6613bbca64fad826f5e487ae488e961b2` |
+| Race worker two | `CAS_APPLIED` | `b9eac9f2c217a8ce84e343acbfe91933b4ba3ae44d397ca9e359487acbc429df` |
+| Independent check | One durable winner, one retained lease event. | `dae90b6dc43467851d83a0f2673f2d0980c933d1aefeae303be645a6526c54f0` |
+| Missing snapshot | Retained initial marker refuses missing snapshot. | `4415efa8e658d17d9d972b421229c710b1709dd6daaa469e7e39c8ed39ffc4ee` |
+
+This qualifies the direct local history owner for these controls; it does not establish a power-loss result, SMTP/IMAP listener or remote acceptance, production throughput/retention, backup restore of a complete mailbox, or an installed SDK. The earlier sparse admission and unresolved facade failure receipts are retained in the [file-lock origin bug](../../../08_tracking/bug/native_file_lock_facade_origin_2026-12-09.md).
