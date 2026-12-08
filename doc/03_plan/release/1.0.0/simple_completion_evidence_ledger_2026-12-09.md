@@ -49,7 +49,7 @@ The [Simply draft #9](https://github.com/ormastes/simply/pull/9) at `110971ae07f
 | P1 | Draft catalog routes, child tools and aliases; installed artifact command proof absent. | Verified release/package entry point inventory, SPM links resolve exact artifacts; port release-owned generators under C2. |
 | P2 | Draft shared glass theme and actual browser comparisons. | Product theme-capable capture settings and accessibility review across actual shipped apps. |
 | P3 | Two source-only workflow captures (CMake and Neovim) in draft; no installed SDK product workflow claim. | Actual themed workflow per project/tool and full media provenance including package digest, fixture, platform and result. |
-| P4 | 386 actual visual comparisons at draft pin: 182 desktop routes across both themes and 11 mobile routes across both themes. | Complete regression coverage on changed/published templates, product capture and install evidence gates. |
+| P4 | Draft pin records 386 matched images by joining byte-identical HTML and stylesheet inputs to retained captures and independent replay: 182 desktop routes across both themes and 11 mobile routes across both themes. | Complete regression coverage on changed/published templates, product capture and install evidence gates. |
 | P5 | No publication authorization; draft intentionally unmerged. | Versioned site/media publish only after qualification and authorization, verified user path to tested workflow. |
 
 ## Milestone decision
