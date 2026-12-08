@@ -178,6 +178,7 @@ pub(super) fn eval_control_expr(
             } else {
                 Ok(Value::Nil)
             };
+            let scope_saved_names: Vec<String> = scope_saved.iter().map(|(n, _)| n.clone()).collect();
             crate::interpreter::restore_block_scope_shadows(scope_saved, env);
             let branch_result = branch_result?;
             // If branch returned a BlockClosure (from DoBlock), execute it immediately
@@ -197,6 +198,9 @@ pub(super) fn eval_control_expr(
                     ..Default::default()
                 };
                 let (flow, last_val) = exec_block_fn(&block, &mut block_env, functions, classes, enums, impl_methods)?;
+                for name in &scope_saved_names {
+                    block_env.clear_dirty_name(name);
+                }
                 // Write back mutations from block_env to the outer env.
                 // This ensures that me-method self-updates inside if-expression
                 // branches propagate correctly. Dirty-only + refresh channel:
@@ -336,6 +340,7 @@ pub(super) fn eval_control_expr(
                     // walks the overlay), so each statement after a match
                     // expression cost O(module globals). See bug
                     // seed_match_expression_return_arm_statement_cost_cliff_2026-08-22.
+                    let arm_binding_names: Vec<String> = arm_bindings.keys().cloned().collect();
                     for (name, value) in arm_bindings {
                         // Mark the arm binding block-local, exactly as the
                         // statement form (`exec_match_core`) does. Without it
@@ -352,8 +357,9 @@ pub(super) fn eval_control_expr(
                     // write-back cannot overwrite a same-named outer value.
                     arm_env.clear_dirty();
                     // The arm body is a block: its declarations (a block
-                    // `enum` included) end with the arm, as in the statement
-                    // form, instead of reaching `env` through the write-back.
+                    // `enum` included — both statics and thread-local variants)
+                    // end with the arm, even on early return or error.
+                    let _arm_enum_scope = crate::interpreter::enter_block_enum_scope();
                     let arm_shadows =
                         crate::interpreter::capture_node_scope_shadows(&arm.body.statements, &mut arm_env);
                     let mut result = Value::Nil;
@@ -452,6 +458,12 @@ pub(super) fn eval_control_expr(
                         }
                     }
                     crate::interpreter::restore_block_scope_shadows(arm_shadows, &mut arm_env);
+                    // Pattern bindings shadow any same-named outer variable for
+                    // the entire arm; redeclaring or mutating them inside the
+                    // arm must never copy back to `env`.
+                    for name in &arm_binding_names {
+                        arm_env.clear_dirty_name(name);
+                    }
                     // Write back only what the arm actually wrote.
                     crate::interpreter::block_exec::copy_back_block_writes(&arm_env, env);
                     // Carry container mutations made through this arm's

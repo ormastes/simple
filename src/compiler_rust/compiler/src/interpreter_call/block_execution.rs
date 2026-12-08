@@ -413,6 +413,7 @@ pub(super) fn exec_block_closure_into(
         diagram_sffi::trace_call("<block>");
     }
 
+    let _enum_scope = crate::interpreter::enter_block_enum_scope();
     let mut local_env = out_env;
     // A block's enums are bound before its first statement runs, as in
     // `exec_block`, so a nested `fn` declared earlier sees them.
@@ -1112,10 +1113,9 @@ pub(super) fn exec_block_closure_into(
                         enum_name: e.name.clone(),
                     },
                 );
-                // Also register in BLOCK_SCOPED_ENUMS for pattern matching support
-                BLOCK_SCOPED_ENUMS.with(|cell| cell.borrow_mut().insert(e.name.clone(), Arc::new(e.clone())));
-                // Also register in GLOBAL_ENUMS for cross-function enum visibility
-                GLOBAL_ENUMS.with(|cell| cell.borrow_mut().insert(e.name.clone(), Arc::new(e.clone())));
+                // Also register in BLOCK_SCOPED_ENUMS / GLOBAL_ENUMS (restored on block exit)
+                crate::interpreter::insert_block_scoped_enum(e.name.clone(), Arc::new(e.clone()));
+                crate::interpreter::insert_block_global_enum(e.name.clone(), Arc::new(e.clone()));
                 // Statics as lexical locals of this block (never the module-wide table).
                 crate::interpreter::bind_block_enum_statics(e, local_env);
                 last_value = Value::Nil;
@@ -1557,9 +1557,17 @@ fn exec_block_closure_mut(
     enums: &Enums,
     impl_methods: &ImplMethods,
 ) -> Result<Value, CompileError> {
+    let _enum_scope = crate::interpreter::enter_block_enum_scope();
+    let had_block_enums = local_env.is_local(crate::interpreter::BLOCK_ENUMS);
+    let saved_block_enums = if had_block_enums {
+        local_env.get(crate::interpreter::BLOCK_ENUMS).cloned()
+    } else {
+        None
+    };
     let shadows = crate::interpreter::capture_node_scope_shadows(nodes, local_env);
     let result = exec_block_closure_mut_inner(nodes, local_env, functions, classes, enums, impl_methods);
     crate::interpreter::restore_block_scope_shadows(shadows, local_env);
+    crate::interpreter::restore_block_enums_entry(had_block_enums, saved_block_enums, local_env);
     result
 }
 
@@ -2014,10 +2022,9 @@ fn exec_block_closure_mut_inner(
                         enum_name: e.name.clone(),
                     },
                 );
-                // Also register in BLOCK_SCOPED_ENUMS for pattern matching support
-                BLOCK_SCOPED_ENUMS.with(|cell| cell.borrow_mut().insert(e.name.clone(), Arc::new(e.clone())));
-                // Also register in GLOBAL_ENUMS for cross-function enum visibility
-                GLOBAL_ENUMS.with(|cell| cell.borrow_mut().insert(e.name.clone(), Arc::new(e.clone())));
+                // Also register in BLOCK_SCOPED_ENUMS / GLOBAL_ENUMS (restored on block exit)
+                crate::interpreter::insert_block_scoped_enum(e.name.clone(), Arc::new(e.clone()));
+                crate::interpreter::insert_block_global_enum(e.name.clone(), Arc::new(e.clone()));
                 // Statics as lexical locals of this block (never the module-wide table).
                 crate::interpreter::bind_block_enum_statics(e, local_env);
                 last_value = Value::Nil;

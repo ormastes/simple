@@ -838,6 +838,15 @@ impl ExecCore {
         // runs whichever variant is declared first (multivariant misdispatch).
         simple_compiler::pipeline::cfg_strip::strip_inactive_cfg_arch_fns_for_host(&mut ast);
 
+        // Auto-import `Set` for in-memory sources that use `s{...}` / `Set` without an explicit import.
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        simple_compiler::pipeline::module_loader::flatten_auto_set_import_if_needed(
+            &mut ast,
+            &cwd,
+            simple_common::target::TargetArch::host(),
+        )
+        .map_err(|e| format!("auto-import error: {}", e))?;
+
         // Lower to HIR
         let hir_module = hir::lower(&ast).map_err(|e| format!("HIR lowering error: {}", e))?;
 

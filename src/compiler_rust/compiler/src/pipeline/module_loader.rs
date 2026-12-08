@@ -4274,6 +4274,11 @@ fn load_module_with_imports_internal(
         module.items.insert(0, shell_import);
     }
 
+    // Auto-import `Set` (`std.nogc_sync_mut.src.set.{Set}`) when a module
+    // uses `s{...}` (lowered at parse time to `Set.from([...])`) or `Set`
+    // without declaring or explicitly importing `Set`.
+    maybe_inject_auto_set_import(&mut module, path.parent().unwrap_or(Path::new(".")), Some(&path));
+
     // Extract this module's capabilities for passing to child imports
     let this_caps = extract_module_capabilities(&module);
     let effective_caps = importing_capabilities.or(this_caps.as_deref()).unwrap_or(&[]);
@@ -4717,6 +4722,271 @@ fn resolve_use_to_path_and_kind_uncached(use_stmt: &UseStmt, base: &Path) -> Opt
     }
 
     None
+}
+
+fn auto_set_import_stmt() -> UseStmt {
+    UseStmt {
+        span: simple_parser::token::Span::new(0, 0, 0, 0),
+        path: simple_parser::ast::ModulePath::new(vec![
+            "std".to_string(),
+            "nogc_sync_mut".to_string(),
+            "src".to_string(),
+            "set".to_string(),
+        ]),
+        target: ImportTarget::Group(vec![ImportTarget::Single("Set".to_string())]),
+        is_type_only: false,
+        is_lazy: false,
+        attributes: vec![],
+    }
+}
+
+fn import_target_binds_set(target: &ImportTarget, path: &simple_parser::ast::ModulePath) -> bool {
+    match target {
+        ImportTarget::Single(name) => name == "Set",
+        ImportTarget::Aliased { alias, .. } => alias == "Set",
+        ImportTarget::Group(items) => items.iter().any(|item| import_target_binds_set(item, path)),
+        ImportTarget::Glob => path.segments.last().is_some_and(|s| s == "set"),
+    }
+}
+
+fn type_references_set(ty: &simple_parser::ast::Type) -> bool {
+    use simple_parser::ast::Type;
+    match ty {
+        Type::Simple(name) => name == "Set",
+        Type::Generic { name, args } => name == "Set" || args.iter().any(type_references_set),
+        Type::Array { element, .. } | Type::Optional(element) => type_references_set(element),
+        Type::Tuple(items) | Type::Union(items) => items.iter().any(type_references_set),
+        Type::Function { params, ret } => {
+            params.iter().any(type_references_set) || ret.as_deref().is_some_and(type_references_set)
+        }
+        Type::Capability { inner, .. } => type_references_set(inner),
+        Type::Pointer { inner, .. } => type_references_set(inner),
+        Type::Constructor { target, args } => {
+            type_references_set(target) || args.as_deref().is_some_and(|a| a.iter().any(type_references_set))
+        }
+        Type::Simd { element, .. } => type_references_set(element),
+        _ => false,
+    }
+}
+
+fn expr_references_set(expr: &simple_parser::ast::Expr) -> bool {
+    use simple_parser::ast::{Expr, FStringPart};
+    match expr {
+        Expr::Identifier(name) => name == "Set",
+        Expr::Path(segs) => segs.first().is_some_and(|s| s == "Set"),
+        Expr::MethodCall { receiver, args, generic_args, .. } => {
+            expr_references_set(receiver)
+                || args.iter().any(|a| expr_references_set(&a.value))
+                || generic_args.iter().any(type_references_set)
+        }
+        Expr::OptionalMethodCall { receiver, args, .. } => {
+            expr_references_set(receiver) || args.iter().any(|a| expr_references_set(&a.value))
+        }
+        Expr::Call { callee, args } => {
+            expr_references_set(callee) || args.iter().any(|a| expr_references_set(&a.value))
+        }
+        Expr::GenericInst { expr, type_args } => {
+            expr_references_set(expr) || type_args.iter().any(type_references_set)
+        }
+        Expr::FString { parts, .. } => parts.iter().any(|p| match p {
+            FStringPart::Expr(e) | FStringPart::ExprWithFormat(e, _) => expr_references_set(e),
+            FStringPart::Literal(_) => false,
+        }),
+        Expr::I18nTemplate { parts, args, .. } => {
+            parts.iter().any(|p| match p {
+                FStringPart::Expr(e) | FStringPart::ExprWithFormat(e, _) => expr_references_set(e),
+                FStringPart::Literal(_) => false,
+            }) || args.iter().any(|(_, e)| expr_references_set(e))
+        }
+        Expr::Binary { left, right, .. } => expr_references_set(left) || expr_references_set(right),
+        Expr::Unary { operand, .. } => expr_references_set(operand),
+        Expr::Index { receiver, index } => expr_references_set(receiver) || expr_references_set(index),
+        Expr::FieldAccess { receiver, .. } | Expr::TupleIndex { receiver, .. } => expr_references_set(receiver),
+        Expr::Tuple(items) | Expr::Array(items) | Expr::VecLiteral(items) => items.iter().any(expr_references_set),
+        Expr::LabeledTuple(items) => items.iter().any(|item| expr_references_set(&item.value)),
+        Expr::ArrayRepeat { value, count } => expr_references_set(value) || expr_references_set(count),
+        Expr::Dict(items) => items.iter().any(|(k, v)| expr_references_set(k) || expr_references_set(v)),
+        Expr::Lambda { body, params, .. } => {
+            expr_references_set(body)
+                || params.iter().any(|p| p.ty.as_ref().is_some_and(type_references_set))
+        }
+        Expr::DoBlock(nodes) | Expr::UnsafeBlock(nodes, _) => nodes.iter().any(node_references_set),
+        Expr::If { condition, then_branch, else_branch, .. } => {
+            expr_references_set(condition)
+                || expr_references_set(then_branch)
+                || else_branch.as_deref().is_some_and(expr_references_set)
+        }
+        Expr::Match { subject, arms } => {
+            expr_references_set(subject)
+                || arms.iter().any(|arm| {
+                    arm.guard.as_ref().is_some_and(expr_references_set)
+                        || arm.body.statements.iter().any(node_references_set)
+                })
+        }
+        Expr::StructInit { name, fields, spread } => {
+            name == "Set"
+                || fields.iter().any(|(_, v)| expr_references_set(v))
+                || spread.as_deref().is_some_and(expr_references_set)
+        }
+        Expr::Slice { receiver, start, end, step } => {
+            expr_references_set(receiver)
+                || start.as_deref().is_some_and(expr_references_set)
+                || end.as_deref().is_some_and(expr_references_set)
+                || step.as_deref().is_some_and(expr_references_set)
+        }
+        Expr::ListComprehension { expr, iterable, condition, .. } => {
+            expr_references_set(expr)
+                || expr_references_set(iterable)
+                || condition.as_deref().is_some_and(expr_references_set)
+        }
+        Expr::DictComprehension { key, value, iterable, condition, .. } => {
+            expr_references_set(key)
+                || expr_references_set(value)
+                || expr_references_set(iterable)
+                || condition.as_deref().is_some_and(expr_references_set)
+        }
+        Expr::Spread(e) | Expr::DictSpread(e) | Expr::StructSpread(e) | Expr::Try(e) => expr_references_set(e),
+        Expr::Cast { expr, target_type } => expr_references_set(expr) || type_references_set(target_type),
+        Expr::Range { start, end, .. } => {
+            start.as_deref().is_some_and(expr_references_set) || end.as_deref().is_some_and(expr_references_set)
+        }
+        Expr::KernelLaunch { kernel, grid, block, args } => {
+            expr_references_set(kernel)
+                || expr_references_set(grid)
+                || expr_references_set(block)
+                || args.iter().any(|a| expr_references_set(&a.value))
+        }
+        Expr::Spawn(e) | Expr::Await(e) | Expr::Yield(Some(e)) | Expr::ExistsCheck(e) => expr_references_set(e),
+        _ => false,
+    }
+}
+
+fn fn_references_set(f: &simple_parser::ast::FunctionDef) -> bool {
+    f.params
+        .iter()
+        .any(|p| p.ty.as_ref().is_some_and(type_references_set) || p.default.as_ref().is_some_and(expr_references_set))
+        || f.return_type.as_ref().is_some_and(type_references_set)
+        || f.body.statements.iter().any(node_references_set)
+}
+
+fn node_references_set(node: &Node) -> bool {
+    match node {
+        Node::Expression(e) => expr_references_set(e),
+        Node::Let(l) => {
+            l.ty.as_ref().is_some_and(type_references_set) || l.value.as_ref().is_some_and(expr_references_set)
+        }
+        Node::Const(c) => c.ty.as_ref().is_some_and(type_references_set) || expr_references_set(&c.value),
+        Node::Static(s) => s.ty.as_ref().is_some_and(type_references_set) || expr_references_set(&s.value),
+        Node::Assignment(a) => expr_references_set(&a.target) || expr_references_set(&a.value),
+        Node::Return(r) => r.value.as_ref().is_some_and(expr_references_set),
+        Node::Assert(a) => expr_references_set(&a.condition),
+        Node::Function(f) => fn_references_set(f),
+        Node::Class(c) => {
+            c.fields.iter().any(|f| type_references_set(&f.ty) || f.default.as_ref().is_some_and(expr_references_set))
+                || c.methods.iter().any(fn_references_set)
+        }
+        Node::Struct(s) => {
+            s.fields.iter().any(|f| type_references_set(&f.ty) || f.default.as_ref().is_some_and(expr_references_set))
+                || s.methods.iter().any(fn_references_set)
+        }
+        Node::Enum(e) => e.methods.iter().any(fn_references_set),
+        Node::Impl(i) => i.methods.iter().any(fn_references_set),
+        Node::If(s) => {
+            expr_references_set(&s.condition)
+                || s.then_block.statements.iter().any(node_references_set)
+                || s.elif_branches.iter().any(|(_, c, b)| {
+                    expr_references_set(c) || b.statements.iter().any(node_references_set)
+                })
+                || s.else_block
+                    .as_ref()
+                    .is_some_and(|b| b.statements.iter().any(node_references_set))
+        }
+        Node::While(w) => expr_references_set(&w.condition) || w.body.statements.iter().any(node_references_set),
+        Node::For(f) => expr_references_set(&f.iterable) || f.body.statements.iter().any(node_references_set),
+        Node::Loop(l) => l.body.statements.iter().any(node_references_set),
+        Node::With(w) => expr_references_set(&w.resource) || w.body.statements.iter().any(node_references_set),
+        Node::Match(m) => {
+            expr_references_set(&m.subject)
+                || m.arms.iter().any(|arm| {
+                    arm.guard.as_ref().is_some_and(expr_references_set)
+                        || arm.body.statements.iter().any(node_references_set)
+                })
+        }
+        Node::Defer(d) => match &d.body {
+            simple_parser::ast::DeferBody::Expr(e) => expr_references_set(e),
+            simple_parser::ast::DeferBody::Block(b) => b.statements.iter().any(node_references_set),
+        },
+        Node::ErrDefer(d) => match &d.body {
+            simple_parser::ast::DeferBody::Expr(e) => expr_references_set(e),
+            simple_parser::ast::DeferBody::Block(b) => b.statements.iter().any(node_references_set),
+        },
+        _ => false,
+    }
+}
+
+fn module_declares_or_imports_set(module: &Module) -> bool {
+    module.items.iter().any(|item| match item {
+        Node::Struct(s) => s.name == "Set",
+        Node::Class(c) => c.name == "Set",
+        Node::Enum(e) => e.name == "Set",
+        Node::TypeAlias(t) => t.name == "Set",
+        Node::ClassAlias(c) => c.name == "Set",
+        Node::Trait(t) => t.name == "Set",
+        Node::Mixin(m) => m.name == "Set",
+        Node::Actor(a) => a.name == "Set",
+        Node::Unit(u) => u.name == "Set",
+        Node::Newtype(n) => n.name == "Set",
+        Node::Bitfield(b) => b.name == "Set",
+        Node::Function(f) => f.name == "Set",
+        Node::UseStmt(u) => import_target_binds_set(&u.target, &u.path),
+        Node::ExportUseStmt(u) => import_target_binds_set(&u.target, &u.path),
+        _ => false,
+    })
+}
+
+fn module_needs_auto_set_import(module: &Module) -> bool {
+    !module_declares_or_imports_set(module) && module.items.iter().any(node_references_set)
+}
+
+fn maybe_inject_auto_set_import(module: &mut Module, base: &Path, current_file: Option<&Path>) -> bool {
+    if !module_needs_auto_set_import(module) {
+        return false;
+    }
+    let set_use = auto_set_import_stmt();
+    let Some(resolved) = resolve_use_to_path(&set_use, base) else {
+        return false;
+    };
+    let resolved_canon = resolved.canonicalize().unwrap_or(resolved);
+    if current_file.is_some_and(|p| p == resolved_canon) {
+        return false;
+    }
+    module.items.insert(0, Node::UseStmt(set_use));
+    true
+}
+
+/// For in-memory compilation/execution (`compile_source_to_memory_native`,
+/// `run_source_in_memory_native`), flatten `std.nogc_sync_mut.src.set.{Set}`
+/// into `module` when it uses `s{...}` / `Set` without an explicit import or
+/// local `Set` declaration.
+pub fn flatten_auto_set_import_if_needed(
+    module: &mut Module,
+    base: &Path,
+    target_arch: simple_common::target::TargetArch,
+) -> Result<(), CompileError> {
+    if !module_needs_auto_set_import(module) {
+        return Ok(());
+    }
+    let set_use = auto_set_import_stmt();
+    let Some(resolved) = resolve_use_to_path(&set_use, base) else {
+        return Ok(());
+    };
+    let mut visited = HashSet::new();
+    let imported = load_module_with_imports_internal(&resolved, &mut visited, None, true, target_arch)?;
+    let mut prepended = strip_flattened_import_nodes(imported, &resolved).items;
+    prepended.push(Node::UseStmt(set_use));
+    prepended.append(&mut module.items);
+    module.items = prepended;
+    Ok(())
 }
 
 #[cfg(test)]

@@ -620,6 +620,17 @@ impl CompilerPipeline {
         // Validate release mode configuration (#1034-1035)
         self.validate_release_config()?;
 
+        // Auto-import `Set` for in-memory sources that use `s{...}` / `Set` without an explicit import.
+        let mut ast_module = ast_module;
+        if source_file.is_none() {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            crate::pipeline::module_loader::flatten_auto_set_import_if_needed(
+                &mut ast_module,
+                &cwd,
+                simple_common::target::TargetArch::host(),
+            )?;
+        }
+
         // 2.5. Hoist nested type definitions to module scope (R1).
         let ast_module = crate::hir::module_with_hoisted_defs(&ast_module).unwrap_or(ast_module);
 

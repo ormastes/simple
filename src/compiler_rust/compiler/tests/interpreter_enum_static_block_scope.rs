@@ -5,7 +5,9 @@
 //!
 //! Bug: doc/08_tracking/bug/interpreter_generic_overload_candidate_never_scores_2026-11-30.md
 
-use simple_compiler::interpreter::{clear_interpreter_state, clear_module_cache, evaluate_module};
+use simple_compiler::interpreter::{
+    clear_bdd_state, clear_interpreter_state, clear_module_cache, evaluate_module, get_test_results,
+};
 use simple_parser::Parser;
 
 fn eval(source: &str) -> i32 {
@@ -922,4 +924,239 @@ fn main() -> i64:
     local()
 ";
     assert_eq!(eval(source), 77);
+}
+
+#[test]
+fn match_arm_enum_variants_do_not_leak_after_match_expr() {
+    let source = "fn local() -> i64:
+    val x = match 1:
+        case 1:
+            enum Arm:
+                P
+                Q
+            0
+        case _:
+            1
+    val leaked = Arm.P
+    x
+
+fn main() -> i64:
+    local()
+";
+    assert!(
+        eval_is_err(source),
+        "enum Arm declared inside match-expression arm must not resolve after the match"
+    );
+}
+
+#[test]
+fn match_arm_enum_variants_do_not_leak_after_match_stmt() {
+    let source = "fn local() -> i64:
+    match 1:
+        case 1:
+            enum Arm:
+                P
+                Q
+            val ok = Arm.P
+        case _:
+            pass_do_nothing
+    val leaked = Arm.P
+    0
+
+fn main() -> i64:
+    local()
+";
+    assert!(
+        eval_is_err(source),
+        "enum Arm declared inside match-statement arm must not resolve after the match"
+    );
+}
+
+#[test]
+fn match_arm_enum_variants_restore_outer_same_named_enum() {
+    let source = "fn local() -> i64:
+    enum Arm:
+        P
+        Q
+    val inner = match 1:
+        case 1:
+            enum Arm:
+                X
+                Y
+            match Arm.X:
+                case Arm.X: 1
+                case _: 0
+        case _:
+            0
+    val outer = match Arm.P:
+        case Arm.P: 2
+        case _: 0
+    inner * 10 + outer
+
+fn main() -> i64:
+    local()
+";
+    assert_eq!(eval(source), 12);
+
+    let leaked_inner_variant = "fn local() -> i64:
+    enum Arm:
+        P
+        Q
+    val _ = match 1:
+        case 1:
+            enum Arm:
+                X
+                Y
+            0
+        case _:
+            0
+    val bad = Arm.X
+    0
+
+fn main() -> i64:
+    local()
+";
+    assert!(
+        eval_is_err(leaked_inner_variant),
+        "inner arm variant Arm.X must not remain visible over outer Arm"
+    );
+}
+
+#[test]
+fn if_block_enum_variants_do_not_leak_after_block() {
+    let source = "fn local() -> i64:
+    if true:
+        enum Arm:
+            P
+            Q
+        val _ok = Arm.P
+    val leaked = Arm.Q
+    0
+
+fn main() -> i64:
+    local()
+";
+    assert!(
+        eval_is_err(source),
+        "enum Arm declared inside if block must not resolve after the block"
+    );
+}
+
+#[test]
+fn it_block_match_arm_enum_variants_do_not_leak() {
+    let source = "var leaked = 0
+describe \"g\":
+    it \"x\":
+        val ok = match 1:
+            case 1:
+                enum Arm:
+                    P
+                    Q
+                val inside = Arm.P
+                1
+            case _:
+                0
+        if ok != 1:
+            leaked = 2
+        val bad = Arm.P
+        leaked = 1
+main = leaked
+";
+    clear_bdd_state();
+    assert_eq!(eval(source), 0);
+    assert_eq!(
+        get_test_results(),
+        vec![("g".to_string(), "x".to_string(), false, false)],
+        "enum Arm declared inside match arm of an it block must fail at Arm.P after the match"
+    );
+    clear_bdd_state();
+}
+
+#[test]
+fn macro_emit_enum_in_function_does_not_clobber_module_statics() {
+    let source = format!(
+        "{MODULE_OPT_BIG}
+macro mk() -> (returns result: i64):
+    emit result:
+        enum Opt:
+            Yes
+            No
+            static fn make() -> i64:
+                7
+
+fn local() -> i64:
+    mk!()
+    Opt.make() * 10 + Opt__make()
+
+fn main() -> i64:
+    val before = Opt.make()
+    val r = local()
+    val after = Opt.make()
+    val after_dunder = Opt__make()
+    if before != 7000 or r != 77 or after != 7000 or after_dunder != 7000:
+        return 1
+    0
+"
+    );
+    assert_eq!(eval(&source), 0);
+}
+
+#[test]
+fn macro_emit_enum_in_nested_if_does_not_clobber_enclosing_fn_enum() {
+    let source = format!(
+        "{MODULE_OPT_BIG}
+macro mk() -> (returns result: i64):
+    emit result:
+        enum Opt:
+            Yes
+            No
+            static fn make() -> i64:
+                7
+
+fn local() -> i64:
+    enum Opt:
+        Yes
+        No
+        static fn make() -> i64:
+            1
+    var inner = 0
+    if true:
+        mk!()
+        inner = Opt.make()
+    inner * 10 + Opt.make()
+
+fn main() -> i64:
+    val r = local()
+    if r != 71 or Opt.make() != 7000 or Opt__make() != 7000:
+        return 1
+    0
+"
+    );
+    assert_eq!(eval(&source), 0);
+}
+
+#[test]
+fn macro_emit_enum_in_function_ends_with_function() {
+    let source = "macro mk() -> (returns result: i64):
+    emit result:
+        enum Opt:
+            Yes
+            No
+            static fn make() -> i64:
+                7
+
+fn local() -> i64:
+    mk!()
+    Opt.make()
+
+fn main() -> i64:
+    val r = local()
+    if r != 7:
+        return 1
+    Opt.make()
+";
+    assert!(
+        eval_is_err(source),
+        "macro-emitted enum inside a function must not stay visible after the function returns"
+    );
 }

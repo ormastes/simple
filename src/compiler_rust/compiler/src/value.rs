@@ -2364,6 +2364,11 @@ impl CowEnv {
         self.dirty_names.clear();
     }
 
+    /// Remove a single name from dirty tracking without altering its overlay entry.
+    pub fn clear_dirty_name(&mut self, name: &str) {
+        self.dirty_names.remove(name);
+    }
+
     /// Strict-mode only (plan M5 §3.2, "poison-on-free"/stale-state class):
     /// regression lock on the `copy_back_block_writes` invariant that broke
     /// once already (`block_exec.rs`, historical bug: copying every shared
