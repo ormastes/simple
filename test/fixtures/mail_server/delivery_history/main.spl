@@ -14,6 +14,81 @@ fn event(id: text, op: MailHistoryOperationV1, worker: text, gen: i64, at: i64, 
         expires: MailDeliveryClockV1(value: expires), retry_at: MailDeliveryClockV1(value: 0),
         phase: MailHistoryPhaseV1.NoPhase, code: MailSmtpCodeV1(value: 0), observation: MailDeliveryObservationV1(value: observation))
 
+fn lease_controls(root: text, delivery: text) -> Result<MailDeliveryHistoryV1, text>:
+    val opened = mail_delivery_history_open_v1(root, mid(), did(delivery))?
+    val now = time_sample_unix_micros_or_failure()
+    val lease = event("lease-" + delivery, MailHistoryOperationV1.Lease, "worker", 1, now, now + 20000000, "")
+    val committed = mail_delivery_history_commit_v1(root, mid(), did(delivery), opened.revision, lease)?
+    Ok(committed.history)
+
+fn settled_controls(root: text) -> i64:
+    val c = lease_controls(root, "c")
+    if c.is_err(): return 31
+    val boundary = event("boundary-c", MailHistoryOperationV1.Boundary, "worker", 1, time_sample_unix_micros_or_failure(), 0, "")
+    val crossed = mail_delivery_history_commit_v1(root, mid(), did("c"), c.unwrap().revision, boundary)
+    if crossed.is_err(): return 32
+    var accepted = event("accepted-c", MailHistoryOperationV1.Response, "worker", 1, time_sample_unix_micros_or_failure(), 0, "remote-250")
+    accepted.phase = MailHistoryPhaseV1.FinalData
+    accepted.code = MailSmtpCodeV1(value: 250)
+    if mail_delivery_history_commit_v1(root, mid(), did("c"), crossed.unwrap().history.revision, accepted).is_err(): return 33
+    val d = lease_controls(root, "d")
+    if d.is_err(): return 34
+    val now = time_sample_unix_micros_or_failure()
+    var temporary = event("temporary-d", MailHistoryOperationV1.Response, "worker", 1, now, 0, "remote-450")
+    temporary.phase = MailHistoryPhaseV1.Envelope
+    temporary.code = MailSmtpCodeV1(value: 450)
+    temporary.retry_at = MailDeliveryClockV1(value: now + 60000000)
+    val deferred = mail_delivery_history_commit_v1(root, mid(), did("d"), d.unwrap().revision, temporary)
+    if deferred.is_err(): return 35
+    var changed = temporary
+    changed.observation = MailDeliveryObservationV1(value: "changed-observation")
+    if mail_delivery_history_commit_v1(root, mid(), did("d"), deferred.unwrap().history.revision, changed).is_ok(): return 36
+    val e = lease_controls(root, "e")
+    if e.is_err(): return 37
+    val loss_now = time_sample_unix_micros_or_failure()
+    var lost = event("lost-e", MailHistoryOperationV1.Lost, "worker", 1, loss_now, 0, "pre-boundary-loss")
+    lost.retry_at = MailDeliveryClockV1(value: loss_now + 60000000)
+    if mail_delivery_history_commit_v1(root, mid(), did("e"), e.unwrap().revision, lost).is_err(): return 38
+    val f = lease_controls(root, "f")
+    if f.is_err(): return 39
+    0
+
+fn settled_reopen(root: text) -> i64:
+    val c = mail_delivery_history_open_v1(root, mid(), did("c"))
+    if c.is_err(): return 40
+    val accepted = c.unwrap().record
+    match accepted.state:
+        case MailDeliveryStateV1.RemoteAccepted: pass
+        case _: return 41
+    match accepted.response_phase:
+        case Some(MailSmtpResponsePhaseV1.FinalData): pass
+        case _: return 42
+    if accepted.response.value != 250 or accepted.observation.value != "remote-250": return 43
+    val d = mail_delivery_history_open_v1(root, mid(), did("d"))
+    if d.is_err(): return 44
+    val deferred = d.unwrap()
+    match deferred.record.state:
+        case MailDeliveryStateV1.Retry: pass
+        case _: return 45
+    match deferred.record.response_phase:
+        case Some(MailSmtpResponsePhaseV1.Envelope): pass
+        case _: return 46
+    if deferred.events.len() != 2 or deferred.record.response.value != 450 or deferred.record.observation.value != "remote-450" or deferred.record.next_attempt_at.value != deferred.events[1].retry_at.value: return 47
+    val e = mail_delivery_history_open_v1(root, mid(), did("e"))
+    if e.is_err(): return 48
+    val lost = e.unwrap()
+    match lost.record.state:
+        case MailDeliveryStateV1.Retry: pass
+        case _: return 49
+    if lost.events.len() != 2 or lost.record.observation.value != "pre-boundary-loss" or lost.record.next_attempt_at.value != lost.events[1].retry_at.value: return 50
+    val f = mail_delivery_history_open_v1(root, mid(), did("f"))
+    if f.is_err(): return 51
+    val overdue = f.unwrap()
+    if time_sample_unix_micros_or_failure() < overdue.record.expires_at.value: return 52
+    val stale = event("late-boundary-f", MailHistoryOperationV1.Boundary, "worker", 1, overdue.record.lease_started_at.value, 0, "")
+    if mail_delivery_history_commit_v1(root, mid(), did("f"), overdue.revision, stale).is_ok(): return 53
+    0
+
 fn start(root: text) -> i64:
     if mail_history_capacity_allows_v1(MailHistoryEventCountV1(value: 254), MailHistoryOperationV1.Lease): return 93
     if not mail_history_capacity_allows_v1(MailHistoryEventCountV1(value: 253), MailHistoryOperationV1.Lease): return 94
@@ -22,19 +97,26 @@ fn start(root: text) -> i64:
     if not mail_history_capacity_allows_v1(MailHistoryEventCountV1(value: 255), MailHistoryOperationV1.Expired): return 97
     val now = time_sample_unix_micros_or_failure()
     if now < 0: return 98
-    val expiry = now + 20000000
     val batch = MailSpoolAdmissionV1(message_id: mid(), raw_message: [65, 0, 255],
         envelope_sender: "sender@example.invalid", submission_identity: "fixture",
         recipients: [
             MailSpoolRecipientV1(delivery_id: did("a"), recipient: MailRecipientV1(value: "a@example.invalid")),
-            MailSpoolRecipientV1(delivery_id: did("b"), recipient: MailRecipientV1(value: "b@example.invalid"))],
+            MailSpoolRecipientV1(delivery_id: did("b"), recipient: MailRecipientV1(value: "b@example.invalid")),
+            MailSpoolRecipientV1(delivery_id: did("c"), recipient: MailRecipientV1(value: "c@example.invalid")),
+            MailSpoolRecipientV1(delivery_id: did("d"), recipient: MailRecipientV1(value: "d@example.invalid")),
+            MailSpoolRecipientV1(delivery_id: did("e"), recipient: MailRecipientV1(value: "e@example.invalid")),
+            MailSpoolRecipientV1(delivery_id: did("f"), recipient: MailRecipientV1(value: "f@example.invalid"))],
         admitted_at: MailDeliveryClockV1(value: now))
     if not mail_spool_admit_v1(root, batch).durable: return 1
+    val controls = settled_controls(root)
+    if controls != 0: return controls
+    val lease_now = time_sample_unix_micros_or_failure()
+    val expiry = lease_now + 20000000
     val initial = mail_delivery_history_open_v1(root, mid(), did("a"))
     if initial.is_err(): return 2
     val old = initial.unwrap()
     if old.events.len() != 0: return 3
-    val lease = event("lease-a", MailHistoryOperationV1.Lease, "worker", 1, now, expiry, "")
+    val lease = event("lease-a", MailHistoryOperationV1.Lease, "worker", 1, lease_now, expiry, "")
     val leased = mail_delivery_history_commit_v1(root, mid(), did("a"), old.revision, lease)
     if leased.is_err(): return 4
     val current = leased.unwrap().history
@@ -59,6 +141,8 @@ fn start(root: text) -> i64:
     0
 
 fn recover(root: text) -> i64:
+    val controls = settled_reopen(root)
+    if controls != 0: return controls
     val opened = mail_delivery_history_open_v1(root, mid(), did("a"))
     if opened.is_err(): return 12
     val history = opened.unwrap()
@@ -83,7 +167,7 @@ fn recover(root: text) -> i64:
     match sibling.unwrap().record.state:
         case MailDeliveryStateV1.Pending: pass
         case _: return 20
-    print "PASS restart replays submission and expired boundary becomes uncertain"
+    print "PASS restart replays final acceptance, temporary response, loss, expired boundary refusal and uncertain recovery"
     print "RACE_REVISION=" + sibling.unwrap().revision
     0
 
