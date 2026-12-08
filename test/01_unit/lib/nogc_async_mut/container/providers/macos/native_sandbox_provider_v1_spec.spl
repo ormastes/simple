@@ -1,6 +1,12 @@
 """MacOS native sandbox provider: serialization, provisioning, framing, fail-closed lifecycle."""
 
 use std.spec.{describe, it, expect}
+use std.platform.{is_macos}
+use std.nogc_sync_mut.io.env_ops.{env_get, env_set, env_unset, cwd}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io_runtime.{file_exists, file_copy, time_now_monotonic_ms}
+use std.nogc_sync_mut.io.darwin_appsandbox_owner_v1.{
+    darwin_app_sandbox_find_worker_v1, darwin_app_sandbox_find_host_v1}
 use std.common.contracts.container.runtime_v1.{
     RuntimeIdentityV1, RUNTIME_PHASE_PREPARED, RUNTIME_PHASE_CREATED,
     RUNTIME_PHASE_RUNNING, RUNTIME_PHASE_EXITED, RUNTIME_PHASE_DESTROYED,
@@ -177,3 +183,35 @@ describe "macos native sandbox provider":
         val bad2 = provider.apply_worker_receipt_v1(forged, "org.simple.appsandbox.test2", false)
         expect(bad2.status).to_equal(RUNTIME_STATUS_REJECTED)
         expect(provider.state_for().phase).to_equal(RUNTIME_PHASE_PREPARED)
+
+    it "resolves Darwin App Sandbox helper paths to absolute paths when found":
+        val prev_worker = env_get("SIMPLE_MACOS_SANDBOX_WORKER")
+        val prev_host = env_get("SIMPLE_MACOS_SANDBOX_HOST")
+        env_set("SIMPLE_MACOS_SANDBOX_WORKER", "")
+        env_set("SIMPLE_MACOS_SANDBOX_HOST", "")
+        val discovered_worker = darwin_app_sandbox_find_worker_v1()
+        val discovered_host = darwin_app_sandbox_find_host_v1()
+        expect(discovered_worker == "" or discovered_worker.starts_with("/")).to_equal(true)
+        expect(discovered_host == "" or discovered_host.starts_with("/")).to_equal(true)
+        if is_macos() and file_exists("/bin/echo"):
+            val rel_dir = "build/test_tmp/darwin_finder_probe_" + time_now_monotonic_ms().to_text()
+            expect(dir_create_all(rel_dir)).to_equal(true)
+            val rel_bin = rel_dir + "/worker_probe"
+            expect(file_copy("/bin/echo", rel_bin)).to_equal(true)
+            env_set("SIMPLE_MACOS_SANDBOX_WORKER", rel_bin)
+            env_set("SIMPLE_MACOS_SANDBOX_HOST", rel_bin)
+            val resolved_worker = darwin_app_sandbox_find_worker_v1()
+            val resolved_host = darwin_app_sandbox_find_host_v1()
+            val clean = dir_remove_all(rel_dir)
+            expect(clean).to_equal(true)
+            val expected_abs = cwd().trim() + "/" + rel_bin
+            expect(resolved_worker).to_equal(expected_abs)
+            expect(resolved_host).to_equal(expected_abs)
+        if prev_worker == "":
+            env_unset("SIMPLE_MACOS_SANDBOX_WORKER")
+        else:
+            env_set("SIMPLE_MACOS_SANDBOX_WORKER", prev_worker)
+        if prev_host == "":
+            env_unset("SIMPLE_MACOS_SANDBOX_HOST")
+        else:
+            env_set("SIMPLE_MACOS_SANDBOX_HOST", prev_host)

@@ -14,7 +14,7 @@ use std.common.crypto.sha256.{sha256_text}
 use std.common.encoding.external_text.{bytes_to_text_checked}
 use std.common.text_bytes.{text_to_utf8_bytes}
 use std.nogc_sync_mut.sosix.app_container_types_v1.{SosixAppSandboxRequestV1, SosixAppSandboxResultV1}
-use std.nogc_sync_mut.io.env_ops.{env_get, home}
+use std.nogc_sync_mut.io.env_ops.{env_get, home, cwd}
 use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
 use std.nogc_sync_mut.io_runtime.{time_now_monotonic_ms, file_exists, file_copy, file_delete}
 use std.nogc_sync_mut.io.file_ops.{file_is_regular_no_follow, file_write_bytes, secure_temp_dir}
@@ -101,39 +101,42 @@ fn _darwin_run_tool_combined(program: text, arguments: [text], timeout_ms: i64) 
         return Err("command failed: {program}, status={status}: {stderr}")
     Ok(stdout + stderr)
 
-pub fn darwin_app_sandbox_find_worker_v1() -> text:
-    val env_worker = env_get("SIMPLE_MACOS_SANDBOX_WORKER").trim()
-    val candidates = [
-        env_worker,
-        "build/bootstrap/macos-sandbox-package/macos_sandbox_worker",
-        "bin/release/aarch64-apple-darwin-macho/macos_sandbox_worker",
-        "bin/release/aarch64-apple-darwin/macos_sandbox_worker",
-        "bin/release/x86_64-apple-darwin-macho/macos_sandbox_worker",
-        "bin/release/x86_64-apple-darwin/macos_sandbox_worker",
-        "bin/macos_sandbox_worker"
+fn _darwin_resolve_candidate_path_v1(raw: text) -> text:
+    val trimmed = raw.trim()
+    if trimmed == "":
+        return ""
+    if trimmed.starts_with("/"):
+        return trimmed
+    val base = cwd().trim()
+    if base == "" or not base.starts_with("/"):
+        return trimmed
+    if base.ends_with("/"):
+        return base + trimmed
+    base + "/" + trimmed
+
+fn _darwin_find_executable_v1(env_var: text, leaf: text) -> text:
+    val env_path = env_get(env_var)
+    val raw_candidates = [
+        env_path,
+        "build/bootstrap/macos-sandbox-package/{leaf}",
+        "bin/release/aarch64-apple-darwin-macho/{leaf}",
+        "bin/release/aarch64-apple-darwin/{leaf}",
+        "bin/release/x86_64-apple-darwin-macho/{leaf}",
+        "bin/release/x86_64-apple-darwin/{leaf}",
+        "bin/{leaf}"
     ]
-    for candidate in candidates:
+    for raw_candidate in raw_candidates:
+        val candidate = _darwin_resolve_candidate_path_v1(raw_candidate)
         if candidate != "" and file_exists(candidate) and file_is_regular_no_follow(candidate):
             if darwin_appsandbox_macho_executable_v1(candidate).is_ok():
                 return candidate
     ""
 
+pub fn darwin_app_sandbox_find_worker_v1() -> text:
+    _darwin_find_executable_v1("SIMPLE_MACOS_SANDBOX_WORKER", "macos_sandbox_worker")
+
 pub fn darwin_app_sandbox_find_host_v1() -> text:
-    val env_host = env_get("SIMPLE_MACOS_SANDBOX_HOST").trim()
-    val candidates = [
-        env_host,
-        "build/bootstrap/macos-sandbox-package/macos_sandbox_host",
-        "bin/release/aarch64-apple-darwin-macho/macos_sandbox_host",
-        "bin/release/aarch64-apple-darwin/macos_sandbox_host",
-        "bin/release/x86_64-apple-darwin-macho/macos_sandbox_host",
-        "bin/release/x86_64-apple-darwin/macos_sandbox_host",
-        "bin/macos_sandbox_host"
-    ]
-    for candidate in candidates:
-        if candidate != "" and file_exists(candidate) and file_is_regular_no_follow(candidate):
-            if darwin_appsandbox_macho_executable_v1(candidate).is_ok():
-                return candidate
-    ""
+    _darwin_find_executable_v1("SIMPLE_MACOS_SANDBOX_HOST", "macos_sandbox_host")
 
 fn _darwin_dirs_reason(readonly_dirs: [text], writable_dirs: [text], directory: text) -> text:
     if readonly_dirs.len() + writable_dirs.len() == 0:
