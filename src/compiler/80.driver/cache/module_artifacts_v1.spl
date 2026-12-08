@@ -49,7 +49,19 @@ use compiler.frontend.cache_artifact.macro_source_from_parse_v1.{macro_module_so
 use compiler.frontend.cache_artifact.macro_reference_projector.{project_macro_module_guarded_v1,
     MacroModuleProjectionV1, MacroDefKeyEntryV1}
 use compiler.frontend.core.interpreter.module_loader_resolve.{resolve_module_path}
-use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.frontend.{parse_full_frontend, parse_full_frontend_in_borrowed_scope}
+use compiler.frontend.retained_parse_owners_v1.{frontend_promote_retained_parse_owners_v1}
+use compiler.frontend.flat_ast_bridge.{flat_pool_capture_registry_promote_transient_owner_v1}
+use compiler.frontend.core.interpreter.module_loader_resolve.{module_loader_resolve_promote_transient_owner_v1}
+use compiler.frontend.core.lexer.{lexer_release_parse_source_globals}
+use compiler.frontend.core.lexer_struct.{core_token_text_intern_reset}
+use compiler.frontend.desugar.placeholder_lambda.{placeholder_release_parse_scratch}
+use compiler.core.ast.{ast_reset, ast_prepare_persistent_owner_v1}
+use compiler.core.ast_coverage_inventory.{compiler_coverage_inventory_release_parse_scratch}
+use compiler.core.parser.{parser_initialization_generation_v1}
+use compiler.driver.cache.worker_surface_table_owner_v1.{worker_surface_table_promote_transient_owner_v1}
+use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_pause,
+    transient_scope_end, transient_promote}
 use compiler.driver.sif.sif.{sif_of_source, sif_validate}
 use compiler.driver.cache.module_tldr_sections_v1.{module_tldr_sections_of_source_v1,
     module_tldr_sections_render_v1, module_tldr_sections_parse_v1}
@@ -68,7 +80,7 @@ use compiler.frontend.core.flat_pool_codec.{FLAT_POOL_CODEC_VERSION}
 use compiler.frontend.cache_artifact.public_summary_projector.{FrozenPublicFactV1,
     PublicSummaryProjectionInputV1, project_public_summary_v1, render_public_summary_tldr_v1}
 use compiler.common.cache_contract.snapshot_contract_v1.{LogicalSourcePathV1, PathSemanticsV1}
-use std.nogc_sync_mut.sffi.runtime.{xxh3_128_text}
+use std.nogc_sync_mut.sffi.runtime.{xxh3_128_text, transient_array_scope_state_v1}
 
 pub val MODULE_TLDR_COMPANION_HEADER_V1: text = "simple-tldr-companion: 7"
 val MODULE_TLDR_LANG_V1: text = "1"
@@ -480,6 +492,31 @@ pub fn module_artifact_publish_atomic_async_v1(path: text, content: text) -> Fut
         return Future.from_value(false)
     Future.from_value(true)
 
+# Emits that ran inside their own transient scope / unscoped (process-wide,
+# for tests and diagnostics).
+var _EMIT_SCOPED_V1: i64 = 0
+var _EMIT_UNSCOPED_V1: i64 = 0
+
+# reason: diagnostic event counter, same shape as module_artifact_publish_async_fallbacks_v1
+@allow(primitive_api)
+pub fn module_artifacts_emit_scoped_count_v1() -> i64:
+    _EMIT_SCOPED_V1
+
+# reason: diagnostic event counter, same shape as module_artifact_publish_async_fallbacks_v1
+@allow(primitive_api)
+pub fn module_artifacts_emit_unscoped_count_v1() -> i64:
+    _EMIT_UNSCOPED_V1
+
+# The emit's parse is a throwaway: the companion bytes are the only product.
+# Unscoped, nothing reclaims it -- ~12 MB of live heap per module, which grew
+# native-build past 46 GB over ~800 BuildCache records
+# (doc/08_tracking/bug/native_build_worker_rss_growth_tip_builder_2026-12-07.md).
+# So the parse, the macro projection and the section rendering run inside a
+# transient scope this function owns, with the driver's discard protocol
+# (driver_frozen_semantic_prerequisites_v1): begin, work, pause, promote the
+# process-lived owners the parse grew plus the result text, end, then replace
+# the parser scratch owners outside the scope. A caller that already holds a
+# scope keeps today's behaviour: the work belongs to that scope.
 fn _module_artifacts_emit_impl_v1(source_path: text, tldr_root: text, force: bool) -> text:
     if not file_exists(source_path):
         return "source not found: {source_path}"
@@ -487,10 +524,51 @@ fn _module_artifacts_emit_impl_v1(source_path: text, tldr_root: text, force: boo
     val tldr_path = module_tldr_companion_path_v1(tldr_root, source_path)
     if not force and module_tldr_companion_fresh_v1(tldr_path, source):
         return ""
+    if transient_array_scope_state_v1() != 0:
+        _EMIT_UNSCOPED_V1 = _EMIT_UNSCOPED_V1 + 1
+        return _module_artifacts_emit_parse_v1(source_path, source, tldr_root, tldr_path, false)
+    ast_prepare_persistent_owner_v1()
+    val generation = parser_initialization_generation_v1()
+    if not transient_scope_begin():
+        _EMIT_UNSCOPED_V1 = _EMIT_UNSCOPED_V1 + 1
+        return _module_artifacts_emit_parse_v1(source_path, source, tldr_root, tldr_path, false)
+    _EMIT_SCOPED_V1 = _EMIT_SCOPED_V1 + 1
+    var result = _module_artifacts_emit_parse_v1(source_path, source, tldr_root, tldr_path, true)
+    val paused = transient_scope_pause()
+    var owned = false
+    var globals_owned = false
+    if paused:
+        val frontend_ok = frontend_promote_retained_parse_owners_v1(
+            parser_initialization_generation_v1() != generation)
+        val capture_ok = flat_pool_capture_registry_promote_transient_owner_v1()
+        val resolve_ok = module_loader_resolve_promote_transient_owner_v1()
+        val worker_table_ok = worker_surface_table_promote_transient_owner_v1()
+        globals_owned = frontend_ok and capture_ok and resolve_ok and worker_table_ok
+        owned = transient_promote(result)
+    # ORDER IS LOAD-BEARING (driver_end_transient_parse_scope): end the scope
+    # first, then replace the parser scratch owners so the replacements are
+    # process-lived rather than stamped with the dying scope.
+    val ended = transient_scope_end()
+    compiler_coverage_inventory_release_parse_scratch()
+    placeholder_release_parse_scratch()
+    lexer_release_parse_source_globals()
+    core_token_text_intern_reset()
+    ast_reset()
+    if not paused or not globals_owned or not owned or not ended:
+        panic("module artifact emit scratch ownership failed for {source_path} (paused={paused} globals={globals_owned} result={owned} ended={ended})")
+    result
+
+# The parse and everything read from it. `borrowed`: the caller owns a live
+# transient scope around this call and reclaims it afterwards.
+fn _module_artifacts_emit_parse_v1(source_path: text, source: text, tldr_root: text,
+        tldr_path: text, borrowed: bool) -> text:
     val module_id = module_artifact_module_id_v1(source_path)
     # The one parse: fills the full-AST caches as a side effect of the
     # ordinary frontend cache boundary.
-    val parsed = parse_full_frontend(source, source_path, module_id, Logger(level: 0))
+    val parsed = if borrowed:
+        parse_full_frontend_in_borrowed_scope(source, source_path, module_id, Logger(level: 0))
+    else:
+        parse_full_frontend(source, source_path, module_id, Logger(level: 0))
     # Macro facts are read from the parser pools of THIS parse before anything
     # else parses. Imported macros resolve against the imports' fresh TLDR
     # companions (macro-def + macro-key sections); if any import companion is
@@ -538,5 +616,6 @@ export module_tldr_companion_fresh_v1, module_artifact_publish_atomic_v1
 export module_tldr_companion_view_sections_v1
 export module_tldr_macro_sections_v1, module_tldr_companion_view_sections_with_macros_v1
 export module_artifacts_emit_v1, module_artifacts_reemit_v1
+export module_artifacts_emit_scoped_count_v1, module_artifacts_emit_unscoped_count_v1
 export module_tldr_macro_key_section_v1, module_tldr_imported_macro_projections_v1
 export macro_projection_mark_imports_incomplete_v1
