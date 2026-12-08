@@ -1,6 +1,6 @@
 # Seed native-build: `[text].get(i)` returns None for i >= 1
 
-Status: OPEN. Found 2026-12-09 while measuring the HIR stage hand-off follow-up
+Status: OPEN, P1 (db row `BUG-SEED-NATIVE-TEXT-ARRAY-GET-INDEX1-NONE-20261209`). Found 2026-12-09 while measuring the HIR stage hand-off follow-up
 (`hir_pool_worker_store_stacked_on_lowering_scope_2026-12-09.md`); worked
 around there by direct indexing.
 
@@ -43,3 +43,9 @@ Any seed-built code using `.get(i)` on a `[text]` with i >= 1 is affected.
 Not root-caused (seed native lowering of `Array.get` vs the runtime's
 tagged-Option layout is the first place to look); not checked for element
 types other than `text`.
+
+The repro links the C runtime bundle (`core-c-bootstrap`), so the fault may
+be the C `rt_get` / `rt_array_at` Option path rather than the seed's
+lowering. Compare `array_get_contract_drift_crypto_2026-10-18` (db row
+`array_get_contract_drift_crypto_2026-10-18`, same `.get` Option contract,
+fixed on ARM64). A fix lane should also test `[i64]` and struct elements.

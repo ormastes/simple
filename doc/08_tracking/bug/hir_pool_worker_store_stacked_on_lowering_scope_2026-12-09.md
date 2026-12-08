@@ -1,7 +1,8 @@
 # HIR pool worker: the cache store ran on top of the dead parse AST and lowering scratch
 
 Status: FIXED by #15590 (merged 2026-12-08, `5714e177027`); follow-up on
-`work/hir-stage-followup-20261209` (cost, cleanup, cache key). Follows
+`work/hir-stage-followup-20261209` (cost, cleanup, cache key). The hand-off's
+per-row cost stays OPEN as `BUG-HIR-STAGE-HANDOFF-ROW-COST-20261209`. Follows
 `hir_pool_coordinator_unscoped_poll_growth_2026-12-08.md` "Not done": with the
 coordinator at ~0.58 GB, each HIR pool worker peaked at 4.5-5.0 GB on the full
 CLI and owned the process tree's peak.
@@ -88,6 +89,16 @@ key sidecar is written after the store, inside the second scope.
 - If nothing can be staged (no ledger directory, a codec refusal's empty blob,
   a failed write) the store runs in the lowering scope as before; a failed
   write leaves no file.
+- I/O binding: the stage module imports `file_write` and
+  `file_read_nullable` from `std.nogc_sync_mut.io_runtime`
+  (`io_runtime.spl:274`). The `file_write` at `io/file_ops.spl:188` is a
+  private (`fn`) legacy provider and does not bind here.
+- Size headroom: both go through the text session codec, capped at
+  16 MiB (`FILE_TEXT_DEFAULT_LIMIT`, `file_text_session.spl:21`). The largest
+  full-CLI entry is 7.67 MB (`switch_operators_calls`), 2.2x under the cap.
+  An over-cap frame fails the write and silently falls back to the in-scope
+  store, which is exactly the peak-setting case, so a source that grows its
+  entry past 16 MiB loses the fix without a diagnostic.
 - The archive route keeps its in-scope store (its publisher needs the body).
 - Ledger listers read only `.claim`/`.terminal`; a `.hirstage` left by a
   killed worker is ignored and overwritten by the row's next owner.
@@ -203,7 +214,8 @@ refused 263/263; the seed's native `[text].get(i)` returns None for i >= 1,
 `seed_native_text_array_get_index1_none_2026-12-09.md`), fixed by direct
 indexing before these runs.
 
-Open (owner rule: perf regressions are filed): the HIR pool on
+Open, tracked as `BUG-HIR-STAGE-HANDOFF-ROW-COST-20261209` (owner rule:
+perf regressions are filed): the HIR pool on
 test_runner_new is ~6-17 % slower per row with the hand-off. Next steps, in
 order: time the write and read per module with phase marks on a quiet host;
 if the file I/O or the text/bytes conversion dominates, pass the blob to the
@@ -226,6 +238,24 @@ both exit 0, both `[hir-cache] stores=263` from one completed pool worker.
 - capsule receipts: 233 vs 233 with the same module, object size and object
   digest; the rest of each receipt carries the run's cache scope and paths;
 - no `.hirstage` left in either ledger.
+
+### Native receipt, follow-up (fix2)
+
+Binary `bb36880beaed6a76`, seed-built from tree `dfd59853102` plus the
+follow-up in the working tree: its `driver_hir_shard_stage_v1.spl` is blob
+`338249030ec`, the blob of that file at `5773480c23b`, and its lowering diff
+against `dfd59853102` hashes the same as `0d523a6bafc`'s lowering hunks
+(`ce8d46f2e82abc9e`). Run `TF2B` (test_runner_new, shard route, fresh cache
+scope) against `TB2` (base `2bcfff919dd0f4af`):
+
+- 263/263 terminals `PASS CACHE_STORED`; `[hir-cache] stores=263 refused=0`;
+  0 `staged store refused` lines; 0 `.hirstage` left;
+- `.hirkey` sidecars 263/263 identical to base except line 3, the parser
+  binding (a hash over the producer header); on both sides every sidecar's
+  binding equals line 4 of its own cache entry (263/263);
+- HIR cache entries 263/263, same keys, identical after removing the three
+  producer-identity lines;
+- objects 276/276 and SMF parts 263/263 identical as content multisets.
 
 ## Not done
 
