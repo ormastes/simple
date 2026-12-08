@@ -1,0 +1,115 @@
+# Seed / pure-Simple grammar divergence: `Ctor(mut x)` patterns and paren lambdas (2026-12-09)
+
+- **ID:** `pure_simple_parser_mut_pattern_paren_lambda_divergence_2026-12-09`
+- **Severity:** P1 (each occurrence stops every full-CLI / Stage 2 native build in the parse phase)
+- **Status:** open — owner decision requested (below); live sites fixed, tree ratchet added
+- **Layer:** `src/compiler/10.frontend` (pure-Simple parser) vs `src/compiler_rust/parser` (Rust seed)
+- **Found by:** release-tip triage 2026-12-09; PRs #15639 and #15640 fixed the sites that broke the tip
+
+## Symptom
+
+The Rust seed parser accepts four forms that the pure-Simple parser rejects:
+
+| form | example | seed | pure-Simple |
+|---|---|---|---|
+| `mut` binding inside a constructor pattern | `Some(mut x)`, `Ok(mut stream)` | accepted | `expected ), got Ident` |
+| paren-list backslash lambda | `\(a, b): a + b` | accepted (same AST as `\a, b:`) | `expected :, got (` |
+| empty paren backslash lambda | `\(): 7` | accepted (NOT the same AST as `\:`, see below) | `expected :, got (` |
+| paren single param | `\(frame): ...` | accepted | `expected :, got (` |
+
+`bin/simple run` / `bin/simple test` parse with the seed, so specs stay green.
+Only the self-hosted parse path (`simple check`, `simple lint`, Stage 2 /
+full-CLI native-build) rejects the file, and a single rejected file stops a
+whole native build. That is how #15480 (`if val Some(mut spare) = ...` in
+`gui_content_renderer.spl`) and the persistent-shm lambdas
+(`\(task, cache):`, `\():`, `\(frame):`) broke the release tip.
+
+None of these forms is documented. `doc/07_guide/quick_reference/syntax_quick_reference.md`
+lists only `\x:`, `\a, b:` and the block form.
+
+## Where the seed accepts them
+
+- Paren lambdas: `src/compiler_rust/parser/src/expressions/postfix.rs:1126-1150`
+  (`parse_lambda_params`): `\(` consumes `ident (, ident)*` `)` and pushes each
+  name as an ordinary `LambdaParam`, so `\(a, b):` is AST-identical to `\a, b:`.
+- `mut` in constructor patterns: `src/compiler_rust/parser/src/parser_patterns.rs:260` takes `mut ident`
+  as a binding mode; the pure-Simple pattern/if-val head parser reads the head
+  as an expression and has no binding mode.
+
+## Capture-scope difference between `\:` and `\():` (seed only)
+
+`postfix.rs:1151-1171`: an empty `\:` sets `capture_all = true`; `\():` goes
+through the paren branch and leaves `capture_all = false`.
+
+- Seed HIR lowering (`src/compiler_rust/compiler/src/hir/lower/expr/control.rs:961-1004`):
+  `capture_all` captures **every** outer local; otherwise only the identifiers
+  the body uses (`collect_used_identifiers`).
+- Seed interpreter (`src/compiler_rust/compiler/src/interpreter/expr/control.rs:27-57`):
+  same split.
+- Pure-Simple HIR (`src/compiler/20.hir/hir_lowering/_Expressions/expression_core.spl:2339`)
+  builds `HirExprKind.Lambda(params, body, [])` with no capture-all flag, so the
+  self-hosted compiler does not distinguish the two.
+
+Consequence: #15640 rewrote `\():` to `\:` in
+`src/compiler/80.driver/driver_build/win_mapped_worker_pool_v1.spl`
+(`read_line_fn` in `win_shm_worker_stdio_loop_v1`). Values observed by the
+body are unchanged, but **under the seed** (which builds Stage 2) that lambda
+now captures every outer local of the function instead of only
+`stdin_pipe`. That is a capture-width (memory/lifetime) change, not a value
+change. It is recorded here rather than silently accepted.
+
+## Live sites fixed in this change
+
+- `src/app/ssod/main.spl:76` `Ok(mut stream):` -> `Ok(accepted):` + `var stream = accepted`.
+  `TcpStream` is a **class** (`src/lib/nogc_sync_mut/io/tcp.spl:167`), so the
+  `var` aliases the accepted object (no copy); the `var` is needed because
+  `close()` is `me fn` (`tcp.spl:470`).
+- `src/app/interpreter/utils/slicing.spl:79` `\(k, v):` -> `\k, v:` (AST-identical in the seed).
+
+## Ratchet
+
+`scripts/check/check-pure-simple-parse-tree.shs` parses every `src/**/*.spl`
+(excluding `src/compiler_rust/**` and `*/vendor/*`) with the pure-Simple parser
+(`src/app/check/main.spl --syntax-only`, classified on parser diagnostic
+`E0002` only) and compares the failing set with
+`scripts/check/pure_simple_parse_tree_baseline.txt`. New failures FAIL, stale
+baseline entries FAIL. Wired as the bootstrap-tier automated row
+`pure-simple-parse-tree` in `config/check/must_check_gates.sdn` (too slow and
+binary-dependent for the push or `local` tier; see the row text).
+
+First run (2026-12-09, seed-interpreted pure-Simple parser, aarch64, 4 jobs x 400 files):
+`PASS — 20478 file(s) parsed, 76 baselined failure(s), 0 new, 0 stale`, 167 s scan /
+176 s wall, 3.5 GB peak RSS. None of the 76 baselined failures is a `Ctor(mut x)` or
+paren-lambda site; after the two fixes above, the tree carries no occurrence of either form.
+The 76 are other pre-existing grammar gaps (class-body tokens, struct-literal field names,
+generic `<` heads, `nil` initializers, ...) and are tracked only by the baseline.
+
+## Owner decision requested
+
+Pick one, so the two parsers stop disagreeing:
+
+1. **Grow the pure-Simple parser**: add `mut` binding mode to constructor
+   patterns / if-val heads, and accept `\(a, b):` / `\():` as lambda params.
+   Then decide whether `\():` keeps the seed's "capture only what is used"
+   meaning (and `\:` keeps capture-all), and document both forms in
+   `syntax_quick_reference.md`.
+2. **Make the seed reject them**: remove the paren branch of
+   `parse_lambda_params` and the `mut` pattern binding from the seed parser,
+   so a spec run fails exactly where the self-hosted build would. The
+   capture-all split then has no spelling for "no params, narrow capture";
+   decide whether `\:` should keep capture-all in the seed at all.
+
+Until decided, the ratchet keeps new occurrences out of `src/`.
+
+## Related: release tip Stage 2 after #15640 (not this bug)
+
+Stage 2 of `origin/release/1.0.0` 55833c9e520 with open PR #15584 merged
+locally (`--full-bootstrap --stop-after-stage2 --backend=llvm`, fresh seed):
+`compiled=1749 reused=0 failed=1`. The one failure is a HIR error, not a parse
+error: `src/compiler/70.backend/linker/link.spl` reads
+`site.has_context_type`, but PR #15613 (`3f9ca1544d8`, IAS M4 #DESUGARED)
+turned `UsageSite.context_type` in `obj_taker.spl` into
+`InstantiationTypeInfoV1? = None` and removed `has_context_type`
+("Cannot infer field type: struct 'UsageSite' field 'has_context_type'").
+#15613 landed before #15640, after the triage lane's green Stage 2 at
+b0807d9e1ad.
