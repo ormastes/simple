@@ -1,0 +1,217 @@
+"""
+## Purpose and audience
+
+Qualifies the shared audio DSP owner (`audio_dsp_graph` in
+`config/api/capability_owners.sdn`: `std.nogc_async_mut.engine.audio.bus`
+with `std.common.media.dsp`, plus `audio_wav_encode`) for the WP-22 "sound
+edit/export" slice. Audience: engineers working the engine audio and media
+export lanes. Every expectation is an oracle computed from a stated formula
+(dB law, int16 range, RBJ cookbook transfer function, RIFF header layout),
+never the code under test compared with itself.
+
+## Operator workflow
+
+Run this spec with the seed or the self-hosted binary and confirm the
+`SPEC FILE VERDICT` line reports 0 failed. Each scenario builds its own graph,
+filter or byte buffer; nothing is shared between scenarios.
+
+## Compatibility and limitations
+
+`BusGraph.render_period` mixes mono `[f64]` blocks and does not saturate; the
+int16 saturation point is the PCM16 export (`encode_wav_pcm16`), so the
+mix-and-clip scenario exercises graph sum followed by export. The owner's own
+docstring states `render_period` allocates one accumulator per bus per call,
+so no "zero allocation per period" claim is asserted here (none is made).
+`BiquadFilter.process_sample` is documented zero-allocation, but no allocation
+counter is exposed to specs, so that claim is not probed either.
+
+## Verification guidance and troubleshooting
+
+A gain failure while the mix scenario passes points at `_db_to_linear`. A
+biquad DC-gain failure with a passing Nyquist check points at the b-coefficient
+normalisation; a -3 dB miss alone points at `dsp_sin`/`dsp_cos` accuracy at
+w0. A WAV round-trip mismatch names the first differing byte offset.
+"""
+# Lifecycle: plan: doc/03_plan/app/universal_platform/simple_universal_software_infrastructure_plan_2026-12-08.md ; architecture: doc/04_architecture/adr/ADR-008-capability-owner-tier-duplicates.md
+# @cover src/lib/nogc_async_mut/engine/audio/bus.spl
+# @cover src/lib/common/media/dsp.spl
+# @cover src/lib/common/audio/wav_encode.spl
+# @cover src/lib/common/audio/wav_decode.spl
+# @manual_section: audio DSP qualification (gain, mix/clip, biquad, WAV PCM16)
+
+use std.spec.step
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.engine.audio.bus.{AudioSourceBlock, BusGraph}
+use std.common.media.dsp.{BiquadFilter, DSP_TWO_PI, dsp_abs, dsp_sin, dsp_sqrt}
+use std.common.audio.wav_encode.{encode_wav_pcm16}
+use std.common.audio.wav_decode.{decode_wav}
+
+fn constant_block(value: f64, n: i64) -> [f64]:
+    """A block of n identical samples."""
+    var out: [f64] = [0.0; n]
+    var i: i64 = 0
+    while i < n:
+        out[i] = value
+        i = i + 1
+    out
+
+fn le16(bytes: [u8], at: i64) -> i64:
+    """Unsigned little-endian 16-bit field at offset `at`."""
+    bytes[at].to_i64() + bytes[at + 1].to_i64() * 256
+
+fn le32(bytes: [u8], at: i64) -> i64:
+    """Unsigned little-endian 32-bit field at offset `at`."""
+    le16(bytes, at) + le16(bytes, at + 2) * 65536
+
+fn s16(bytes: [u8], at: i64) -> i64:
+    """Signed little-endian int16 at offset `at`."""
+    val u = le16(bytes, at)
+    if u >= 32768: u - 65536 else: u
+
+fn first_diff(a: [u8], b: [u8]) -> i64:
+    """Offset of the first differing byte, -1 when equal (length mismatch = min len)."""
+    var i: i64 = 0
+    while i < a.len() and i < b.len():
+        if a[i] != b[i]:
+            return i
+        i = i + 1
+    if a.len() == b.len(): -1 else: i
+
+fn settle(f: BiquadFilter, x: f64, n: i64) -> f64:
+    """Feed a constant x for n samples, returning the last output."""
+    var flt = f
+    var y = 0.0
+    var k: i64 = 0
+    while k < n:
+        y = flt.process_sample(x)
+        k = k + 1
+    y
+
+describe "WP-22 audio DSP owner qualification":
+    it "halves a 16-bit sample through a -6.0206 dB bus within one LSB":
+        # @req REQ-WP22-001
+        # @capture(statistics): int16 value of sample 20000 after a -6.0206 dB bus
+        step("Build master at 0 dB and fx at -6.0206 dB")
+        var graph = BusGraph.new()
+        graph.add_bus("master", "", 0.0)
+        graph.add_bus("fx", "master", -6.0206)
+        step("Render one sample of 20000/32768 through fx")
+        val r = graph.render_period([AudioSourceBlock(bus: "fx", samples: constant_block(20000.0 / 32768.0, 1))], 1)
+        expect(r.is_ok()).to_equal(true)
+        val y16 = r.unwrap()[0] * 32768.0
+        step("Read the int16-scaled output as 10000 +-1 LSB")
+        # oracle: 10^(-6.0206/20) = 0.500000 (to 6 places); 20000 * 0.5 = 10000, +-1 LSB
+        expect(y16).to_be_greater_than(9999.0)
+        expect(y16).to_be_less_than(10001.0)
+
+    it "saturates a two-bus mix at the int16 limits on PCM16 export without wraparound":
+        # @req REQ-WP22-002
+        # @capture(statistics): int16 samples of +-0.75 + +-0.75 mixed then exported
+        step("Build master with two unity child buses")
+        var graph = BusGraph.new()
+        graph.add_bus("master", "", 0.0)
+        graph.add_bus("a", "master", 0.0)
+        graph.add_bus("b", "master", 0.0)
+        step("Mix +0.75 and -0.75 blocks on each bus")
+        val r = graph.render_period([
+            AudioSourceBlock(bus: "a", samples: [0.75, -0.75, 0.25]),
+            AudioSourceBlock(bus: "b", samples: [0.75, -0.75, 0.25])
+        ], 3)
+        expect(r.is_ok()).to_equal(true)
+        val mix = r.unwrap()
+        # oracle: plain sum 0.75 + 0.75 = 1.5, -1.5, 0.5 (graph does not clip)
+        expect(dsp_abs(mix[0] - 1.5) < 1e-12).to_equal(true)
+        expect(dsp_abs(mix[1] + 1.5) < 1e-12).to_equal(true)
+        step("Export the mix as PCM16 and read the int16 samples")
+        val wav = encode_wav_pcm16([mix[0] as f32, mix[1] as f32, mix[2] as f32], 1, 48000)
+        # oracle: int16 range is [-32768, 32767]; overflow saturates, never wraps sign
+        expect(s16(wav, 44)).to_equal(32767)
+        expect(s16(wav, 46)).to_equal(-32768)
+        # oracle: in-range sample trunc(0.5 * 32768) = 16384
+        expect(s16(wav, 48)).to_equal(16384)
+
+    it "gives an RBJ low-pass unity DC gain and a Nyquist null":
+        # @req REQ-WP22-003
+        # @capture(statistics): biquad DC gain and Nyquist gain at fs=48000 f0=1000 Q=0.7071
+        step("Build the RBJ low-pass at fs=48000, f0=1000, Q=0.7071")
+        val lpf = BiquadFilter.lowpass(48000.0, 1000.0, 0.7071)
+        step("Check analytic H(z=1) and H(z=-1) from the coefficients")
+        # oracle: RBJ cookbook H(1) = (b0+b1+b2)/(1+a1+a2) = 1 exactly; H(-1) = (b0-b1+b2)/(1-a1+a2) = 0
+        val h_dc = (lpf.b0 + lpf.b1 + lpf.b2) / (1.0 + lpf.a1 + lpf.a2)
+        val h_ny = (lpf.b0 - lpf.b1 + lpf.b2) / (1.0 - lpf.a1 + lpf.a2)
+        expect(dsp_abs(h_dc - 1.0) < 1e-6).to_equal(true)
+        expect(dsp_abs(h_ny) < 1e-3).to_equal(true)
+        step("Measure steady-state DC response after 4800 samples")
+        # oracle: steady-state of a unit step equals H(1) = 1.0, tolerance 1e-6
+        val y_dc = settle(lpf, 1.0, 4800)
+        expect(dsp_abs(y_dc - 1.0) < 1e-6).to_equal(true)
+        step("Measure steady-state response to the Nyquist tone (+1,-1,...)")
+        var ny = BiquadFilter.lowpass(48000.0, 1000.0, 0.7071)
+        var peak = 0.0
+        var k: i64 = 0
+        while k < 4896:
+            val x = if k % 2 == 0: 1.0 else: -1.0
+            val y = ny.process_sample(x)
+            if k >= 4800 and dsp_abs(y) > peak:
+                peak = dsp_abs(y)
+            k = k + 1
+        # oracle: |H(e^{j*pi})| = 0, measured amplitude < 1e-3
+        expect(peak < 1e-3).to_equal(true)
+
+    it "attenuates a steady-state 1 kHz sine by 3.0103 dB +-0.1 dB at f0":
+        # @req REQ-WP22-004
+        # @capture(statistics): RMS ratio out/in of a 1 kHz sine through the RBJ low-pass
+        step("Drive the low-pass with sin(2*pi*1000*n/48000) for 4800 warm-up samples")
+        var lpf = BiquadFilter.lowpass(48000.0, 1000.0, 0.7071)
+        val w = DSP_TWO_PI * 1000.0 / 48000.0
+        var sum_in = 0.0
+        var sum_out = 0.0
+        var n: i64 = 0
+        while n < 5280:
+            val x = dsp_sin(w * n.to_f64())
+            val y = lpf.process_sample(x)
+            if n >= 4800:
+                sum_in = sum_in + x * x
+                sum_out = sum_out + y * y
+            n = n + 1
+        step("Compare the RMS ratio over 10 whole periods with the -3 dB band")
+        val ratio = dsp_sqrt(sum_out / sum_in)
+        # oracle: RBJ LPF |H(w0)| = Q = 0.7071 -> -3.0103 dB; +-0.1 dB band is
+        # 10^(-3.1103/20) = 0.699013 .. 10^(-2.9103/20) = 0.715295
+        expect(ratio).to_be_greater_than(0.699013)
+        expect(ratio).to_be_less_than(0.715295)
+
+    it "round-trips PCM16 WAV encode-decode-encode byte-exact with correct header fields":
+        # @req REQ-WP22-005
+        # @capture(statistics): header fields and first differing byte of a stereo PCM16 round-trip
+        step("Encode six exact int16 samples as stereo 44100 Hz PCM16")
+        val ints = [-32768, -1, 0, 1, 12345, 32767]
+        var src: [f32] = []
+        for v in ints:
+            src.push((v.to_f64() / 32768.0) as f32)
+        val first = encode_wav_pcm16(src, 2, 44100)
+        step("Check RIFF header fields against the canonical layout")
+        # oracle: canonical 44-byte PCM header; data_len = 6 * 2 = 12
+        expect(first.len()).to_equal(56)
+        expect(le32(first, 4)).to_equal(48)       # oracle: RIFF size = 36 + data_len
+        expect(le32(first, 16)).to_equal(16)      # oracle: PCM fmt chunk size
+        expect(le16(first, 20)).to_equal(1)       # oracle: audio_format 1 = PCM
+        expect(le16(first, 22)).to_equal(2)       # oracle: channels
+        expect(le32(first, 24)).to_equal(44100)   # oracle: sample_rate
+        expect(le32(first, 28)).to_equal(176400)  # oracle: byte_rate = 44100 * 2 * 2
+        expect(le16(first, 32)).to_equal(4)       # oracle: block_align = 2 * 2
+        expect(le16(first, 34)).to_equal(16)      # oracle: bits_per_sample
+        expect(le32(first, 40)).to_equal(12)      # oracle: data chunk size
+        expect(s16(first, 44)).to_equal(-32768)   # oracle: input int16
+        expect(s16(first, 54)).to_equal(32767)    # oracle: input int16
+        step("Decode, re-encode and compare every byte")
+        val dec = decode_wav(first)
+        expect(dec.is_ok()).to_equal(true)
+        val audio = dec.unwrap()
+        expect(audio.channels).to_equal(2)
+        expect(audio.sample_rate).to_equal(44100)
+        # oracle: PCM16 dequantisation is i16 / 32768, exact in f32 for 12345
+        expect((audio.samples[4] as f64) == 12345.0 / 32768.0).to_equal(true)
+        val second = encode_wav_pcm16(audio.samples, 2, 44100)
+        # oracle: k/32768 is exact in f32 and trunc(k) = k, so the round-trip is the identity
+        expect(first_diff(first, second)).to_equal(-1)
