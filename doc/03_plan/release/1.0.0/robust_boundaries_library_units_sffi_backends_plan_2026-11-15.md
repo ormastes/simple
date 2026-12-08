@@ -349,3 +349,24 @@ P0 baseline + inventory + manifest drift; P1 shared diagnostics (scaffold landed
 
 - [Slim frontend with extensible backends plan](slim_frontend_extensible_backends_plan_2026-11-30.md) - the next backend-hardening step.
 - 2026-12-05 rb-summaries: typed-HIR multi-hop function return summaries. `hir_origin_table_for_module` now builds `fn_ret` (function symbol -> `extern_return`) by re-filling until the foreign-returning set stops growing (monotone, cycle-safe, order-independent); a non-ffi function whose tail value or top-level `return` is an extern call, a foreign var, or a call to a `fn_ret` function is foreign, and an `@unsafe(capabilities: [ffi])` adapter breaks the chain. A `call` row keeps surface `origin: call` (text parity) but gets `root_origin: extern_return`, so `simple robust --source hir` and `origin_import_graph` see the foreign root through N wrapper hops. Specs added: 5 scenarios in `hir_origin_table_spec.spl`, `test/02_integration/compiler/robust_hir_multi_hop_spec.spl`, `test/03_system/compiler/robust_hir_multi_hop_acceptance_spec.spl` — NOT executed (Windows host binaries print nothing / reject `@representation_boundary`). Remaining (todo 902-904): cross-module fn_ret via SIF, nested-return and cast wrappers, native execution. SPL-BOUND-003 transitive multi-hop was already done in #12537.
+
+## Handoff (2026-12-08)
+
+**Goal for the next agent.** Complete Simple Robust Boundaries, Library Units, SFFI and Optional Backend Hardening on `release/1.0.0`. It is done ONLY when the 65 specs in `C:/dev/wt/nativever-ow5/specs.txt` (copy of `C:/dev/wt/build/nativever/specs.txt`) pass on a **native self-hosted** simple. `resource_sffi_pilot_spec` is `@tag:in-development` and counts as pending.
+
+**Landed (implementation done; rows stay VERIFICATION-PENDING until the native run):** #15133 (todo 925), #15136 (951), #15169 + #15210 (923 part 1), #15204 (911 part 2 + row 1090), #15218 + #15223 (1008, origin import graph per-field/owner-qualified + depth guard), #15265 (1009 regression spec), #15270 (1090 slice 1: 22 interpreter torch ops).
+
+**In flight: native run "ow5" (do not start a second heavy build while it runs).**
+- Worktree `C:/dev/wt/nativever`, pinned at `7e2dde642ecd`. The launcher is `C:/dev/wt/nativever-ow5/ow5-launch.sh` (cache scope `ow5`, 4 jobs, 40 GiB RSS cap, `SIMPLE_CACHE_FAIL_CLOSED=1`). `ow5-after.sh` is the gate: it waits for >=64 GB free RAM, >=40 GB free C:, and no other bootstrap, then launches and runs the specs into `spec-results.txt`.
+- Run 5d started 2026-12-08 07:22. It was compiling Stage 2 at 08:44. Logs: `ow5-bootstrap.log`, `ow5-gate.log`. Output: `C:/dev/wt/nativever/build/bootstrap/pinned-src/pinned-7e2dde642ecd/build/ow5/run5`. Estimated 6-16 h to the spec table.
+- History: run 5b died from a full disk ("No space left on device"; the 3 "ICE" modules were also disk). Run 5c reached `test_runner_build`, which refused to start with "21928 MiB free, below the 24576 MiB reserve". Do NOT lower `SIMPLE_BUILD_MEMORY_RESERVE_BYTES`; rerun when RAM is free.
+- Open question: the log showed `timeout=21600s` despite `BOOTSTRAP_VERIFY_CAMPAIGN_TIMEOUT_SECONDS=43200`. Check that the override is honoured if a campaign times out.
+
+**On completion:** report the per-spec table and the sha256 of the native binary. Move the fixed todo/bug rows past VERIFICATION-PENDING only with that evidence. On a failure, diagnose the failing step, fix it in a `work/*` lane PR against `release/1.0.0`, and relaunch the gate.
+
+**Still open (blocked on a native build, a libtorch host or a seed redeploy):** todo 1091; 1090 (32 interpreter gaps + 64 JIT gaps); 923 part 2; 911; 910; 895; 913; 530; 170; 945; native execution of 902/951/904.
+
+**Constraints:**
+- Never commit, checkout or stash in `C:/dev/simple`. Kill by PID only. Clang/lld only, never GCC.
+- Keep >=24 GB RAM free. If C: drops below 25 GB free, clean only merged worktrees and old run dirs.
+- Never use `--no-verify`. Open PRs ready (not draft).
