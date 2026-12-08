@@ -983,12 +983,14 @@ impl Lowerer {
                     self.bind_uninferred_local(local_index, value.as_ref(), ctx);
                 }
                 ctx.locals[local_index].trait_dispatch_owner = trait_dispatch_owner;
-                if let Some(HirExprKind::Lambda { params, body, .. }) = value.as_ref().map(|v| &v.kind) {
-                    let fn_ty = self.module.types.register(HirType::Function {
-                        params: params.iter().map(|(_, ty)| *ty).collect(),
-                        ret: body.ty,
-                    });
-                    ctx.lambda_local_fn_types.insert(local_index, fn_ty);
+                // A lambda, or a block yielding one (`val h = f >> g`).
+                if let Some(v) = value
+                    .as_ref()
+                    .filter(|v| matches!(v.kind, HirExprKind::Lambda { .. } | HirExprKind::Block(_)))
+                {
+                    if let Some(fn_ty) = self.function_value_type(v, ctx) {
+                        ctx.lambda_local_fn_types.insert(local_index, fn_ty);
+                    }
                 }
                 self.record_optional_trait_payload(let_stmt.ty.as_ref().or(pattern_type), local_index, ctx);
                 if let Some(result_payload_types) = result_projection_type {
@@ -4224,8 +4226,13 @@ impl Lowerer {
         // lambda, and a local, call or field holding one, with the lambda
         // BODY's type, so those stay allowed whatever their type says. That
         // includes the function-valued operators (`x |> mk` where `mk` returns
-        // a closure, `f >> g`, layer `~>`, parallel): HIR types their result from an
-        // operand, not as a function.
+        // a closure, layer `~>`, parallel): HIR types their result from an
+        // operand, not as a function. `f >> g` never reaches here as a Binary:
+        // the parser emits ShiftRight, and `lower_binary` desugars it to a
+        // closure-yielding block whenever an operand is a function value, so a
+        // `>>` still Binary here is an integer shift and is rejected (it used
+        // to exempt `BinOp::Compose`, which nothing produced, and so rejected
+        // `f = first >> second` with E1003 while the interpreter composed).
         if !matches!(
             value.kind,
             HirExprKind::Integer(_)
@@ -4239,7 +4246,7 @@ impl Lowerer {
         ) && !matches!(
             value.kind,
             HirExprKind::Binary { op, .. }
-                if !matches!(op, BinOp::PipeForward | BinOp::Compose | BinOp::LayerConnect | BinOp::Parallel)
+                if !matches!(op, BinOp::PipeForward | BinOp::LayerConnect | BinOp::Parallel)
         ) {
             return Ok(());
         }
