@@ -1,6 +1,6 @@
 # BUG: x86_64 freestanding native-build — text `char_at` / `starts_with` mis-decode
 
-**Status:** OPEN
+**Status:** wait-verify (2026-12-08 ARM64: `bf9_sshd_byte_pack_and_text_spec.spl` 3/3 PASS, `ssh_identification_spec.spl` 3/3 PASS, `ssh_text_utf8_reject_spec.spl` 6/6 PASS; awaiting x86_64 freestanding QEMU/baremetal `ssh_multi_cmd.shs` + `ssh_clang_hello_ring3.shs`)
 **Reconciled:** 2026-11-09
 
 ## Corrective review of PR #8095

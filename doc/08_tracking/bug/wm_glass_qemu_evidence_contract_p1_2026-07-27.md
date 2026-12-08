@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** fix-implemented-verification-pending (was: open / fail-closed)
+**Status:** wait-verify (2026-12-08 ARM64: `bf10_wm_pin_and_evidence_gates_spec.spl` 4/4 PASS; `bf10_theme_css_provenance_spec.spl` timed out at 50s under `--mode=interpreter`; live QEMU x86_64/ARM64 OVMF/QMP evidence rows pending)
 **Isolated reviewed base:** `a296e5f5a6`
 **Affected rows:** `FR-WM-GLASS-X86-QEMU-0001`,
 `FR-WM-GLASS-ARM-QEMU-0001`

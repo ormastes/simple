@@ -1,7 +1,8 @@
 # Retained damage replay rejects every backdrop-sampling (fluid_light) window
 
 - **Id:** wm_retained_damage_rejects_parent_sampling_window_material_2026-11-26
-- **Severity:** P2 — **Status:** fix-implemented-verification-pending
+- **Severity:** P2
+- **Status:** OPEN (P2) — 2026-12-08 ARM64 Vulkan regression in `engine2d_wm_local_lane_clock_tick_spec.spl` (`fluid_light`/`aetheric_dark` fall back to `software` with `backdrop-replay:fresh-device-bounded-embedding-required` after `7e1d7d0d05c` changed `_wm_replay_parent_sampling_composition` scratch to `bbox_w x bbox_h` + `_wm_translate_batch`)
 
 ## Symptom
 On the hosted local lane the composition targets the CPU. Under fluid_light,

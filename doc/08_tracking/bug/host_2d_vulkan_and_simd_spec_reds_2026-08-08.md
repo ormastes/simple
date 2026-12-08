@@ -1,6 +1,6 @@
 # Host 2D Vulkan/SIMD spec reds found during primitive-rendering verification
 
-Status: OPEN (P2)
+Status: FIXED — verified 2026-12-08 on ARM64 Linux (`backend_vulkan_processing_spec.spl` 22/22 PASS, `backend_vulkan_demotion_recovery_spec.spl` 7/7 PASS, `vulkan_engine2d_frame_batch_contract_spec.spl` 3/3 PASS, `vulkan_compute_oracle_spec.spl` 13/13 PASS, `simd_kernels_spec.spl` 51/51 PASS)
 Status re-verified 2026-08-17 by source inspection (triage shard 01).
 
 **Filed:** 2026-08-08 · **Severity:** mixed (see per-item) · **Scope:** HOST
@@ -195,3 +195,11 @@ Record stays OPEN for #1 and #3; no code or assertion was changed.
 - `test/01_unit/lib/gc_async_mut/gpu/engine2d/vulkan_compute_oracle_spec.spl`: `12/13` (`Metal-on-Vulkan` failed with `semantic: function 'sffi_env_get' not found`).
 - `test/01_unit/lib/gpu/engine2d/simd_kernels_spec.spl`: `50/51` (`uses the cross-mode return-array span bridge for backend fills` failed reading `backend_software.spl` after SFFI wrapper migration to `engine2d_simd_fill_span_u32`).
 - Disposition: `open` (matches `Status: OPEN (P2)` above; 2 specs still have 1 failing example each on ARM64).
+
+## ARM64 Verification & Fixes (2026-12-08, A2-V13)
+
+- Renamed private `env_get_nilable` -> `_host_path_env_get_nilable` in `src/lib/common/fs/host_path.spl` (eliminating collision with `std.sffi.system_env_core.env_get_nilable`).
+- Switched `src/lib/nogc_sync_mut/text_layout/font_renderer.spl` to `mutex_new_gate(0)` (eliminating `Mutex` vs `sffi/concurrent.spl` `i64` collision).
+- Updated stale `backend_software.spl` span-bridge contract checks in `test/01_unit/lib/gpu/engine2d/simd_kernels_spec.spl` to match `engine2d_simd_fill_span_u32` + `sw_buf_write_span` and `simd_native_rows.spl`.
+- Verified on ARM64 Linux (`--mode=interpreter`): `backend_vulkan_processing_spec.spl` 22/22 PASS, `backend_vulkan_demotion_recovery_spec.spl` 7/7 PASS, `vulkan_compute_oracle_spec.spl` 13/13 PASS, `simd_kernels_spec.spl` 51/51 PASS.
+- Disposition: `fixed` (`close_evidence reproducer=test/01_unit/lib/gc_async_mut/gpu/engine2d/vulkan_compute_oracle_spec.spl prevention=test/01_unit/lib/gpu/engine2d/simd_kernels_spec.spl`).

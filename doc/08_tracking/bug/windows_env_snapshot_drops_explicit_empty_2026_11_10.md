@@ -1,5 +1,7 @@
 # Windows environment snapshots omit explicitly empty values
 
+**Status:** wait-verify (2026-12-08 ARM64: Windows-only `GetEnvironmentStringsW` path; C selfchecks 20/0 + 8/0 passed on Windows MSVC/MinGW; native Simple probe awaits Windows native producer)
+
 P2. Fix implemented; full bootstrap verification pending.
 
 `rt_env_set` deliberately preserves an empty Win32 value after `_wputenv_s`
