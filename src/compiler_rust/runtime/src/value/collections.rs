@@ -492,6 +492,10 @@ fn allocation_uses_session_v1(alloc_depth: i32, module_running: bool) -> bool {
 }
 
 pub(crate) fn track_transient_heap(value: RuntimeValue) -> RuntimeValue {
+    // The unit tuple is immortal: no scope or session may own (and free) it.
+    if is_canonical_unit_tuple(value) {
+        return value;
+    }
     // Both owners below grow under a `RefCell` borrow; the sandbox heap guard
     // must not leave from inside that growth (it would stay borrowed).
     let _hold = crate::sandbox_exit::hold_raise_if_armed();
@@ -5040,9 +5044,63 @@ fn tuple_new_census_note(len: u64, allocated: bool) {
     }
 }
 
-/// Allocate a new tuple with the given length
+// The unit value `()`: ONE immortal empty tuple per process, never tracked by a
+// transient scope or session and never freed (`rt_tuple_free` ignores it).
+// It stays a registered heap Tuple, so everything that inspects a unit value
+// behaves as before: it prints `()`, `() == ()` holds, `Some(())` is present
+// (a unit is not nil), and arrays/dicts can hold it. Allocating a fresh tuple
+// per evaluated `()` pinned one object per hit for a whole build session.
+// Published once by CAS (lockless); the loser of a racing first use frees its
+// own candidate. Bug: doc/08_tracking/bug/unit_match_arm_allocates_tuple_2026-12-09.md.
+static UNIT_TUPLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn unit_tuple_layout() -> std::alloc::Layout {
+    std::alloc::Layout::from_size_align(std::mem::size_of::<RuntimeTuple>(), 8).unwrap()
+}
+
+fn canonical_unit_tuple() -> RuntimeValue {
+    use std::sync::atomic::Ordering::{AcqRel, Acquire};
+    let mut addr = UNIT_TUPLE.load(Acquire);
+    if addr == 0 {
+        unsafe {
+            let ptr = std::alloc::alloc_zeroed(unit_tuple_layout()) as *mut RuntimeTuple;
+            if ptr.is_null() {
+                return RuntimeValue::NIL;
+            }
+            (*ptr).header = HeapHeader::new(HeapObjectType::Tuple, std::mem::size_of::<RuntimeTuple>() as u32);
+            (*ptr).len = 0;
+            match UNIT_TUPLE.compare_exchange(0, ptr as usize, AcqRel, Acquire) {
+                Ok(_) => addr = ptr as usize,
+                Err(winner) => {
+                    std::alloc::dealloc(ptr as *mut u8, unit_tuple_layout());
+                    addr = winner;
+                }
+            }
+        }
+    }
+    let ptr = addr as *mut HeapHeader;
+    // A bulk registry reset (`clear_heap_allocation_registry`) forgets it;
+    // the thread-local validation cache makes the common check lock-free.
+    if !super::heap::is_registered_heap_ptr(ptr) {
+        return unsafe { RuntimeValue::from_heap_ptr(ptr) };
+    }
+    RuntimeValue(addr as u64 | super::tags::TAG_HEAP)
+}
+
+/// True for the process-wide unit tuple (never freed).
+pub(crate) fn is_canonical_unit_tuple(value: RuntimeValue) -> bool {
+    let addr = UNIT_TUPLE.load(std::sync::atomic::Ordering::Acquire);
+    addr != 0 && value.is_heap() && value.as_heap_ptr() as usize == addr
+}
+
+/// Allocate a new tuple with the given length. A zero-length tuple is the
+/// unit value: the shared immortal unit tuple, no allocation.
 #[no_mangle]
 pub extern "C" fn rt_tuple_new(len: u64) -> RuntimeValue {
+    if len == 0 {
+        tuple_new_census_note(0, false);
+        return canonical_unit_tuple();
+    }
     tuple_new_census_note(len, true);
     let size = std::mem::size_of::<RuntimeTuple>() + len as usize * std::mem::size_of::<RuntimeValue>();
     let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
@@ -5106,6 +5164,9 @@ pub extern "C" fn rt_tuple_len(tuple: RuntimeValue) -> i64 {
 #[no_mangle]
 #[allow(clippy::unused_unit)]
 pub extern "C" fn rt_tuple_free(tuple: RuntimeValue) {
+    if is_canonical_unit_tuple(tuple) {
+        return;
+    }
     let ptr = as_typed_ptr!(mut tuple, HeapObjectType::Tuple, RuntimeTuple, ());
     unsafe {
         let size = std::mem::size_of::<RuntimeTuple>() + (*ptr).len as usize * std::mem::size_of::<RuntimeValue>();
