@@ -104,13 +104,3 @@ PRs numbered from 527 independently: renumber into the range before landing.
 - Spec: `test/01_unit/lib/common/exec_contract/exec_contract_spec.spl`.
 - Not there yet (TODO 660): benefit estimate, `CodeVersion` states, failure
   suppression, the `host_abi_id` digest.
-
-## Browser Production Section 4 Perf Guardrails (2026-12-08)
-
-- Cross-reference: `doc/03_plan/ui/web_browser/simple_browser_production_and_web_compatibility_carbon_review_replan_2026-12-08.md` and `src/app/browser/qual_policy_v1.spl` (`evaluate_perf_joint_gate_v1`).
-- Any benchmark claiming JS/SimpleScript/WASM/DOM parity under Section 4 must:
-  1. Remove or bypass `_eval_browser_host_fast_path` literal shortcuts (`D14`);
-  2. Enforce `TODO 581-583` sandboxed JIT readiness before running compiled page tiers (`D10`);
-  3. Route `ObjectStore` shape-guarded constructor/getter JIR lowering through the shared IR entry (`D02`, `TODO 584`);
-  4. Run `>= 30` alternating paired blocks under `perf_joint_compare_v1` (upward-rounded fixed-point ratios; `ratio_p95 + ratio_rss < 2.0` required whenever either regresses), keeping seed timings strictly separated as `DIAGNOSTIC_SEED_ONLY`.
-

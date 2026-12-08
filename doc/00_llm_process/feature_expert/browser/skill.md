@@ -873,16 +873,3 @@ register-held receiver" (bare and `setup_globals` harnesses).
 - Running it: `simple run <spec>` with `SIMPLE_TIMEOUT_SECONDS=7200`; the 900 s
   CPU-spin guard and `simple test`'s 900 s daemon budget both kill the full file
   under load (~80 min at load 140).
-
-## Handoff Notes (2026-12-08 — Production & Web Compatibility Carbon Plan, Review & Policy Gate)
-
-- **Proposal & Carbon Review/Redesign (`BPWC-W0`):**
-  - Proposal: `doc/03_plan/ui/web_browser/simple_browser_production_and_web_compatibility_plan_2026-12-08.md` (restores all four `<=` targets in Section 4).
-  - Carbon Review & Replan: `doc/03_plan/ui/web_browser/simple_browser_production_and_web_compatibility_carbon_review_replan_2026-12-08.md` (`C1-C7` findings, `BPWC-W0..W8` waves).
-  - Carbon Architecture v1 & Detail Design: `doc/04_architecture/simple_browser_production_web_compatibility_carbon_v1.md` and `doc/05_design/ui/web/simple_browser_production_web_compatibility_carbon_design_2026-12-08.md`.
-  - Agent Tasks & Sys-Test Plan: `doc/03_plan/agent_tasks/simple_browser_production_and_web_compatibility_carbon.md`, `doc/03_plan/sys_test/simple_browser_production_web_compatibility_carbon.md`.
-- **Shipped Policy & Gate Evaluator:**
-  - `config/ui/browser_production_compat_policy_v1.sdn` (`simple.browser-prod-compat-policy/v1`) and `src/app/browser/qual_policy_v1.spl` (fail-closed parser + M0/3a/4/5 evaluators).
-  - Unit & System SSpecs: `test/01_unit/app/browser/qual_policy_v1_spec.spl`, `test/03_system/app/browser/feature/browser_production_compat_carbon_policy_spec.spl`, manual `doc/06_spec/03_system/app/browser/feature/browser_production_compat_carbon_policy_spec.md`.
-- **Guardrails for upcoming `BPWC-W1..W8`:** Keep bulk WARC/PNG artifacts in out-of-repo CAS (`check-tree-size-push.shs`); keep qualification harnesses outside `src/app/cli/main.spl` closure (`<= 1669`); reuse `src/app/browser/service/broker.spl` + `RenderSurfaceLeaseV1` for M0 killed-renderer recovery without breaking `gui_window.spl` JIT isolation; register `simple_browser` (#24) in `config/tools/compute_policy_tools.sdn` in lockstep with `spm_org_app_simd_gpu_policy_acceptance_spec.spl`.
-

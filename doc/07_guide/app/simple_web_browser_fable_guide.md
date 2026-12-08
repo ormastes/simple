@@ -211,14 +211,3 @@ Every PR / lane submission MUST pass these exact repository gates before complet
 5. **Non-Tautological SSpec Tests:**
    - Use built-in matchers only (`to_equal`, `to_be`, `to_be_nil`, `to_contain`, `to_start_with`, `to_end_with`, `to_be_greater_than`, `to_be_less_than`).
    - Zero `pass_todo`, zero `expect(true).to_equal(true)`, zero empty test bodies, zero source-grep-only tests claiming runtime behavior. Every requirement MUST execute real behavior and assert real state transitions / negative security rejections.
-
----
-
-## 6. Production Qualification, Carbon Process Isolation & Web Compatibility Contract (2026-12-08)
-
-- **Authoritative Proposal & Carbon Review:** [simple_browser_production_and_web_compatibility_plan_2026-12-08.md](../../03_plan/ui/web_browser/simple_browser_production_and_web_compatibility_plan_2026-12-08.md), [simple_browser_production_and_web_compatibility_carbon_review_replan_2026-12-08.md](../../03_plan/ui/web_browser/simple_browser_production_and_web_compatibility_carbon_review_replan_2026-12-08.md), [simple_browser_production_web_compatibility_carbon_v1.md](../../04_architecture/simple_browser_production_web_compatibility_carbon_v1.md), and [simple_browser_production_web_compatibility_carbon_design_2026-12-08.md](../../05_design/ui/web/simple_browser_production_web_compatibility_carbon_design_2026-12-08.md).
-- **Shipped Policy & Gate Evaluator (`BPWC-W0`):**
-  - Canonical SDN policy manifest: [browser_production_compat_policy_v1.sdn](../../../config/ui/browser_production_compat_policy_v1.sdn) (`8` P0/P1 owner domains, `10` launch markets, `M0..M4` milestones, `8` run verdict classes, `16.7 ms` 4K `p95` budget, `>= 30` paired blocks, `>= 3` loop periods, `primary_content_mask_allowed = false`, `98%` overall / `95%` per-market frozen-denominator floors).
-  - Pure-Simple fail-closed gate evaluator: [qual_policy_v1.spl](../../../src/app/browser/qual_policy_v1.spl) (`load_browser_prod_compat_policy_v1`, `evaluate_m0_baseline_harness_gate_v1`, `evaluate_motion_comparison_gate_v1`, `evaluate_release_cohort_gate_v1`, `evaluate_perf_joint_gate_v1`), gated by `qual_policy_v1_spec.spl` and `browser_production_compat_carbon_policy_spec.spl`.
-- **Planned Waves (`BPWC-W1..W8`, NOT YET SHIPPED):** Multi-process `browser_renderer_worker` crash recovery (`RenderSurfaceLeaseV1`), `simple_browser` (#24) registration in `config/tools/compute_policy_tools.sdn`, out-of-repo SHA-256 CAS WARC replay in `src/app/browser_qual/` (outside `src/app/cli/main.spl` closure `<= 1669`), `CompositedTrackTableV1` layer/clock graph over `TileLanePlan`, and standalone Chrome CDP motion sweeps are scheduled for waves `BPWC-W1..W8` and must NOT be advertised as already live until their wave gates pass.
-

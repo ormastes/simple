@@ -15,9 +15,16 @@ Regression coverage for:
   placeholder must skip `Unit` and fall back to `MirType.i64()` before any
   bootstrap text fallback, never producing a `MirTypeKind.Unit` index result.
 
-UNEXECUTED when written (Stage-4 P4 build owns the 24 GiB build slot on this
-host; codegen fix verified on `manual-successor-v21` passing
-`os.kernel.memory.pmm` with 0 `unsupported LLVM value conversion` errors).
+EXECUTED 2026-12-08 on seed simple-local-20261205-lazyjit-beta (Windows sweep
+lane compcore-remaining). Two corrections from the unexecuted-at-writing
+state: (1) audit_array_repeat_mir now names the module consistently with the
+fixture filename — a mismatch made the same-module global look imported and
+drew "missing provider declaration for imported global" from
+reject_missing_global_providers; (2) module-global reads lower to a real
+LoadGlobal off the global's static (load_globals=1 in the target function; at
+the 2026-12-05 sweep base the B2 no-backing-static regime made it 0), and the
+`[0; N]` initializer runs once in module init, not in the reader. The
+Unit-placeholder guards are unchanged and remain the contract under test.
 """
 
 # @tag: unit, compiler, mir
@@ -61,8 +68,15 @@ fn find_local_type(locals: [MirLocal], target_id: i64) -> MirType?:
     None
 
 fn audit_array_repeat_mir(source: text, target_fn: text) -> ArrayRepeatAudit:
+    # Filename and module name MUST agree (testdata.array_repeat_unit_elem_index
+    # here): with the previously mismatched short module name, the same-module
+    # global looked cross-module to imported_global_demands and MIR lowering
+    # rejected the module with "missing provider declaration for imported
+    # global 'testdata.array_repeat_unit_elem_index::g_...'" (provider_globals.spl
+    # reject_missing_global_providers), masking the repeat/index guards this
+    # spec actually measures.
     val filename = "testdata/array_repeat_unit_elem_index.spl"
-    val ast = parse_full_frontend(source, filename, "array_repeat_unit_elem_index", Logger(level: 0))
+    val ast = parse_full_frontend(source, filename, "testdata.array_repeat_unit_elem_index", Logger(level: 0))
     var hir_lowering = HirLowering.with_filename(filename)
     val hir = hir_lowering.lower_module(ast)
     var mir_lowering = MirLowering.new(hir.symbols)
@@ -184,6 +198,12 @@ describe "MIR array repeat Unit placeholder and index element guards":
         expect(a.unit_ret_locals).to_equal(0)
 
     it "guards global `[u16; N] = [0; N]` reads against Unit element placeholders":
+        # load_globals is 1: the global read lowers to a real LoadGlobal off
+        # the global's static (the `[0; N]` initializer itself runs once in
+        # module init, so repeat_calls in this function is 0). At the
+        # 2026-12-05 sweep base the B2 no-backing-static regime (b6234c8b6a0)
+        # made this 0 with a re-lowered read; the Unit-placeholder guards
+        # below are the actual contract under test and are unchanged.
         val src =
             "var g_bitmap: [u16; 8] = [0; 8]\n" +
             "fn read_global_slot(idx: i64) -> u16:\n" +
@@ -199,6 +219,10 @@ describe "MIR array repeat Unit placeholder and index element guards":
         expect(a.unit_ret_locals).to_equal(0)
 
     it "guards unannotated global `[0; N]` reads against Unit element placeholders":
+        # Same LoadGlobal contract as the annotated global case above (real
+        # static; initializer runs once in module init). The repeat/index
+        # guards still hold: the element stays i64 and no Unit placeholder
+        # survives to a local, array element, noted type, or return slot.
         val src =
             "var g_words = [0; 8]\n" +
             "fn read_global_word(idx: i64) -> i64:\n" +

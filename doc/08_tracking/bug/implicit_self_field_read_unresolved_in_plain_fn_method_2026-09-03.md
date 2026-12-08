@@ -110,3 +110,22 @@ GlobalLoad 'kind' unresolved, interpreter fallback "variable 'kind' not
 found"). Remaining fix is src/compiler_rust (cargo + seed rebuild — outside
 this lane). The devhub self.kind workaround stays required on the seed.
 No in-lane change.
+
+---
+
+## 2026-12-08 addendum — Windows sweep lane compcore-remaining (seed lane RE-RESOLVED)
+
+**Seed lane now FIXED on the current seed.** The doc repro (bare `kind` read in
+a plain `fn` method, JIT mode) run on
+`C:/dev/keep/seeds/simple-local-20261205-lazyjit-beta.exe` (rev 97777aa6234)
+prints `code=4` and exits 0, matching the pure-Simple HIR lane. The
+`implicit_self_field_read_plain_fn_jit_spec.spl` failures in the 2026-12-05
+Windows sweep were NOT this bug: the spec's `work_dir()` fell back to a bare
+MSYS `/tmp` when `TMPDIR` is unset, and `process_run` passes that path raw to
+the Windows child binary (`io: Cannot read "/tmp/..." os error 3`), so every
+fixture died before reaching the compiler. The spec now uses
+`std.env.platform.get_temp_dir()` (TMPDIR -> TMP -> TEMP -> LOCALAPPDATA) and
+all 4 examples pass on the seed above. This doc's core defect (seed frontend
+name resolution for receiver field reads) is resolved at least as of seed rev
+97777aa6234; the `self.kind` workaround in `src/app/devhub/errors.spl` can be
+re-evaluated on the next seed refresh.

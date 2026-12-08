@@ -572,11 +572,3 @@ feature skill: `doc/00_llm_process/feature_expert/text_i18n/skill.md`.
   depend on the per-call decode.
 - Response bodies, images and WASM modules are carried as `text` or hex text
   today. New code takes `[u8]`.
-
-## Composited Motion & Production Renderer Qualification (2026-12-08)
-
-- **Carbon Plan & Design:** `doc/03_plan/ui/web_browser/simple_browser_production_and_web_compatibility_carbon_review_replan_2026-12-08.md`, `doc/04_architecture/simple_browser_production_web_compatibility_carbon_v1.md`, and `doc/05_design/ui/web/simple_browser_production_web_compatibility_carbon_design_2026-12-08.md`.
-- **Closing `tools/composite_diff` (`BPWC-W3`):** `CompositedTrackTableV1` (SoA track/clock promotion) extends `TileLanePlan` / `TileLaneFrame` (`paint_tiles_gpu.spl`) so CSS `transform`, `position`, `opacity`, and `overflow-x/y` drive promoted layers rather than a single `html-layout-0` batch.
-- **Section 3a CDP Motion Oracle:** Standalone pinned Chrome (`159.0.8154.6+`) CDP (`Animation` + `LayerTree`) compares finite checkpoints and `>= 3`-period opaque loops (`>= 4x` Nyquist sampling); frozen Simple motion fails (`FAIL_FROZEN_MOTION`), primary-content dynamic masks disqualify (`DISQUALIFIED_PRIMARY_MASKED`), and lost frames or missing clock provenance report `INCONCLUSIVE_TIMING`.
-- **Production-Only Corpus Rule:** Fixture-oracle text fast paths (`site_corpus_compat.spl` without `--production-renderer`) are excluded from M0-M4 compatibility scores; radial-gradient, Gaussian shadow blur, SVG, and `backdrop-filter` parity are tracked in `BPWC-W3`.
-
