@@ -460,10 +460,10 @@ fn changed_import_set_recompiles_only_the_importing_module() {
 #[cfg(target_os = "linux")]
 #[test]
 fn reused_objects_are_byte_identical_to_a_cold_build_of_the_same_world() {
-    // `prov.provide2`'s PARAMETER type changes below while the caller text is
-    // unchanged: parameter types are in no cross-module table, and the native
-    // ABI is uniform i64, so the caller's object cannot depend on it. The
-    // oracle proves that rather than assuming it.
+    // World 2 changes only what cons and other cannot observe; world 2b
+    // changes `prov.provide2`'s PARAMETER type, which the caller does observe
+    // (it converts the argument at the call site). The oracle proves both
+    // rather than assuming either.
     let prov_w1 = "struct Pt:\n    x: i64\n    y: i64\n\nfn make_pt() -> Pt:\n    return Pt(1, 2)\n\nfn provide() -> i64:\n    return 11\n\nfn provide2(k: i64) -> i64:\n    return 1\n";
     let cons_w = "use prov.{make_pt, provide, provide2, Pt}\n\nfn consume() -> i64:\n    val p: Pt = make_pt()\n    return provide() + p.y + provide2(1)\n";
     let fixture = Fixture::new(&[("prov", prov_w1), ("cons", cons_w), ("other", OTHER)]);
@@ -481,10 +481,10 @@ fn reused_objects_are_byte_identical_to_a_cold_build_of_the_same_world() {
         );
     }
 
-    // World 2: prov body change + param-type-only change, plus a brand-new
-    // module with its own struct and functions. Neither cons nor other can
-    // observe any of it. (A new ENUM is observable everywhere -- world 3.)
-    let prov_w2 = "struct Pt:\n    x: i64\n    y: i64\n\nfn make_pt() -> Pt:\n    return Pt(1, 2)\n\nfn provide() -> i64:\n    return 12\n\nfn provide2(k: f64) -> i64:\n    return 1\n";
+    // World 2: prov body change plus a brand-new module with its own struct
+    // and functions. Neither cons nor other can observe any of it. (A new
+    // ENUM is observable everywhere -- world 3.)
+    let prov_w2 = "struct Pt:\n    x: i64\n    y: i64\n\nfn make_pt() -> Pt:\n    return Pt(1, 2)\n\nfn provide() -> i64:\n    return 12\n\nfn provide2(k: i64) -> i64:\n    return 1\n";
     let extra = "struct Extra:\n    p: i64\n    q: text\n\nfn extra_value(e: Extra) -> i64:\n    return e.p\n";
     fixture.write("prov", prov_w2);
     fixture.write("extra", extra);
@@ -506,6 +506,37 @@ fn reused_objects_are_byte_identical_to_a_cold_build_of_the_same_world() {
             unique_object(&reused, module),
             unique_object(&fresh, module),
             "{module}: the reused object must equal the object a cold build of this world produces"
+        );
+    }
+
+    // World 2b: only `provide2`'s PARAMETER type changes. The caller's text is
+    // unchanged, but its object is not: the call site converts the `i64`
+    // argument to the declared `f64` (Fable #15607 review: reusing the old
+    // object printed 0 where a cold build prints the right value). So cons
+    // must rebuild, and every object must equal a cold build of world 2b.
+    fixture.write("prov", &prov_w2.replace("fn provide2(k: i64)", "fn provide2(k: f64)"));
+    let before2b = fixture.object_files("w1a");
+    let warm2b = fixture.build("w1a");
+    assert_eq!(
+        recompiled_modules(&fixture, "w1a", &before2b),
+        set(&["cons", "prov"]),
+        "a parameter-type change rebuilds the callee and its caller only"
+    );
+    assert_eq!((warm2b.compiled, warm2b.cached), (2, 2));
+    let mut rebuilt2b: BTreeMap<String, Vec<Vec<u8>>> = BTreeMap::new();
+    for path in fixture.object_files("w1a").difference(&before2b) {
+        let bytes = fs::read(path).unwrap();
+        rebuilt2b.entry(module_of_object(&bytes).unwrap()).or_default().push(bytes);
+    }
+    fixture.build("w2b");
+    let fresh2b = fixture.objects_by_module("w2b");
+    assert_eq!(unique_object(&rebuilt2b, "cons"), unique_object(&fresh2b, "cons"), "cons: rebuilt object must equal a cold build of world 2b");
+    let reused2b = fixture.objects_by_module("w1a");
+    for module in ["other", "extra"] {
+        assert_eq!(
+            unique_object(&reused2b, module),
+            unique_object(&fresh2b, module),
+            "{module}: the reused object must equal the object a cold build of world 2b produces"
         );
     }
 
@@ -662,6 +693,277 @@ fn literal_val_default_change_recompiles_the_caller_and_relinks_correctly() {
     fixture.build("v1");
     assert_eq!(recompiled_modules(&fixture, "v1", &before), set(&["cons", "prov"]));
     assert_eq!(run_consume(&fixture, "v1"), "consume=14", "caller must see the new literal");
+}
+
+// ---------------------------------------------------------------------------
+// Fable #15607 review: declaration headers and aliased re-exports.
+// The HIR import loader reads every imported declaration HEADER (parameter
+// types, method signatures, field defaults, global types, enum discriminants,
+// type aliases), and the caller's codegen depends on what it reads: an
+// `i64` argument passed to an `f64` parameter is converted at the call site.
+// ---------------------------------------------------------------------------
+
+/// Every `(prov, from, to, caller)` edit below changes only a declaration
+/// HEADER the caller's object depends on, so the caller's slice must move.
+#[test]
+fn slice_digest_tracks_declaration_headers() {
+    let pt = "struct Pt:\n    x: i64\n    y: i64\n\nfn make_pt() -> Pt:\n    return Pt(1, 2)\n\n";
+    let cons_pt = |expr: &str| format!("use prov.{{make_pt, Pt}}\n\nfn consume() -> i64:\n    val p: Pt = make_pt()\n    return {expr}\n");
+    let free_param = (
+        "fn provide2(k: i64) -> i64:\n    return k * 2\n".to_string(),
+        "k: i64)",
+        "k: f64)",
+        "use prov.{provide2}\n\nfn consume() -> i64:\n    return provide2(3)\n".to_string(),
+    );
+    let cases: Vec<(&str, (String, &str, &str, String))> = vec![
+        ("free fn parameter type", free_param),
+        (
+            "type alias named in a signature",
+            (
+                "type Num = i64\n\nfn provide2(k: Num) -> i64:\n    return (k as i64) * 2\n".to_string(),
+                "type Num = i64",
+                "type Num = f64",
+                "use prov.{provide2}\n\nfn consume() -> i64:\n    return provide2(3)\n".to_string(),
+            ),
+        ),
+        (
+            "impl method parameter type",
+            (format!("{pt}impl Pt:\n    fn scale(self, k: i64) -> i64:\n        return k * 2\n"), "k: i64)", "k: f64)", cons_pt("p.scale(3)")),
+        ),
+        (
+            "static method parameter type",
+            (format!("{pt}impl Pt:\n    static fn mk(k: i64) -> i64:\n        return k * 2\n"), "k: i64)", "k: f64)", cons_pt("Pt.mk(3)")),
+        ),
+        (
+            "class method parameter type",
+            (
+                "class Box2:\n    v: i64\n    fn scale(self, k: i64) -> i64:\n        return k * 2\n".to_string(),
+                "k: i64)",
+                "k: f64)",
+                "use prov.{Box2}\n\nfn consume(b: Box2) -> i64:\n    return b.scale(3)\n".to_string(),
+            ),
+        ),
+        (
+            "enum method return type",
+            (
+                "enum Mode:\n    A\n    B\n    fn code(self) -> i64:\n        return 7\n".to_string(),
+                "-> i64",
+                "-> f64",
+                "use prov.{Mode}\n\nfn consume(m: Mode) -> i64:\n    return m.code() as i64\n".to_string(),
+            ),
+        ),
+        (
+            "struct field default",
+            (
+                "struct Pt:\n    x: i64\n    y: i64 = 5\n".to_string(),
+                "= 5",
+                "= 6",
+                "use prov.{Pt}\n\nfn consume() -> i64:\n    val p = Pt(x: 1)\n    return p.y\n".to_string(),
+            ),
+        ),
+        (
+            "static global declared type",
+            ("static B: i64 = 11\n".to_string(), "B: i64 = 11", "B: f64 = 12.0", "use prov.{B}\n\nfn consume() -> i64:\n    return B as i64\n".to_string()),
+        ),
+        (
+            "enum explicit discriminant",
+            (
+                "enum Mode:\n    A = 1\n    B = 2\n".to_string(),
+                "B = 2",
+                "B = 7",
+                "use prov.{Mode}\n\nfn consume(m: Mode) -> bool:\n    return m == Mode.B\n".to_string(),
+            ),
+        ),
+        (
+            "extern fn parameter type",
+            (
+                "extern fn rt_probe_value(k: i64) -> i64\n".to_string(),
+                "k: i64",
+                "k: f64",
+                "use prov.{rt_probe_value}\n\nfn consume() -> i64:\n    return rt_probe_value(3)\n".to_string(),
+            ),
+        ),
+    ];
+    for (what, (prov, from, to, caller)) in cases {
+        let changed = prov.replace(from, to);
+        assert_ne!(prov, changed, "{what}: fixture edit must apply");
+        assert_ne!(
+            digest_of(&[("caller", &caller), ("prov", &prov)], &caller),
+            digest_of(&[("caller", &caller), ("prov", &changed)], &caller),
+            "{what}: a header-only change must enter the caller's slice"
+        );
+    }
+}
+
+/// Negative cases: a body edit, a header edit of a declaration the caller
+/// never names, a doc-comment edit, and a span shift leave the slice alone.
+#[test]
+fn slice_digest_ignores_bodies_docs_and_unnamed_headers() {
+    let caller = "use prov.{provide2}\n\nfn consume() -> i64:\n    return provide2(3)\n";
+    let prov = "fn provide2(k: i64) -> i64:\n    return k * 2\n\nfn unrelated(k: i64) -> i64:\n    return k\n\nstruct Far:\n    a: i64 = 1\n";
+    let base = digest_of(&[("caller", caller), ("prov", prov)], caller);
+    for (what, edited) in [
+        ("callee body", prov.replace("return k * 2", "return k * 3")),
+        ("unnamed fn header", prov.replace("fn unrelated(k: i64)", "fn unrelated(k: f64)")),
+        ("unnamed struct field default", prov.replace("a: i64 = 1", "a: i64 = 2")),
+        ("doc comment", prov.replace("fn provide2(k: i64) -> i64:\n", "fn provide2(k: i64) -> i64:\n    \"\"\"Doubles k.\"\"\"\n")),
+        ("span shift", format!("fn padding_above() -> i64:\n    return 0\n\n\n{prov}")),
+    ] {
+        assert_eq!(base, digest_of(&[("caller", caller), ("prov", &edited)], caller), "{what}: must not enter the caller's slice");
+    }
+}
+
+/// `use prov.{provide as pv}` + `export pv`: a caller that spells only `pv`
+/// must reach `prov.provide`'s rows, directly and through two alias hops.
+#[test]
+fn slice_digest_follows_aliased_reexports_to_the_target() {
+    let caller = "use facade.{pv}\n\nfn consume() -> i64:\n    return pv() as i64\n";
+    let facade = "use prov.{provide as pv}\nexport pv\n\nfn fdummy() -> i64:\n    return 0\n";
+    let prov = "fn provide(k: i64 = 11) -> i64:\n    return k\n\nfn unrelated(k: i64) -> i64:\n    return k\n";
+    let d = |p: &str| digest_of(&[("caller", caller), ("facade", facade), ("prov", p)], caller);
+    assert_ne!(d(prov), d(&prov.replace("= 11", "= 12")), "aliased default edit");
+    assert_ne!(d(prov), d(&prov.replace("fn provide(k: i64", "fn provide(k: f64")), "aliased parameter type edit");
+    assert_eq!(d(prov), d(&prov.replace("fn unrelated(k: i64)", "fn unrelated(k: f64)")), "an edit to a non-re-exported fn");
+
+    let mid = "use prov.{provide as pa}\nexport pa\n\nfn mdummy() -> i64:\n    return 0\n";
+    let facade2 = "use mid.{pa as pv}\nexport pv\n\nfn fdummy() -> i64:\n    return 0\n";
+    let d2 = |p: &str| digest_of(&[("caller", caller), ("facade", facade2), ("mid", mid), ("prov", p)], caller);
+    assert_ne!(d2(prov), d2(&prov.replace("= 11", "= 12")), "two-hop aliased default edit");
+}
+
+#[cfg(target_os = "linux")]
+fn assert_warm_rebuild_matches_cold(
+    files: &[(&str, &str)],
+    edit_file: &str,
+    from: &str,
+    to: &str,
+    expect_recompiled: &[&str],
+    expect_before: &str,
+    expect_after: &str,
+) {
+    let fixture = Fixture::new(files);
+    fixture.build("h1");
+    assert_eq!(run_consume(&fixture, "h1"), expect_before, "cold build of the first world");
+    let body = files.iter().find(|(n, _)| *n == edit_file).unwrap().1;
+    assert!(body.contains(from), "fixture edit must apply");
+    fixture.write(edit_file, &body.replace(from, to));
+    let before = fixture.object_files("h1");
+    fixture.build("h1");
+    assert_eq!(recompiled_modules(&fixture, "h1", &before), set(expect_recompiled), "recompiled set after the edit");
+    fixture.build("h2");
+    assert_eq!(run_consume(&fixture, "h2"), expect_after, "cold build of the edited world");
+    assert_eq!(run_consume(&fixture, "h1"), expect_after, "warm rebuild must print the cold-build value");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn free_fn_parameter_type_change_recompiles_the_caller() {
+    let prov = "fn provide2(k: i64) -> i64:\n    return k * 2\n\nfn unrelated(k: i64) -> i64:\n    return k\n";
+    let cons = "use prov.{provide2}\n\nfn consume() -> i64:\n    return provide2(3)\n";
+    // Negative first: a header edit of a fn the caller never names.
+    assert_warm_rebuild_matches_cold(
+        &[("prov", prov), ("cons", cons), ("other", OTHER)],
+        "prov",
+        "fn unrelated(k: i64) -> i64:\n    return k",
+        "fn unrelated(k: f64) -> i64:\n    return k as i64",
+        &["prov"],
+        "consume=6",
+        "consume=6",
+    );
+    assert_warm_rebuild_matches_cold(
+        &[("prov", prov), ("cons", cons), ("other", OTHER)],
+        "prov",
+        "k: i64) -> i64:\n    return k * 2",
+        "k: f64) -> i64:\n    return (k * 2.0) as i64",
+        &["cons", "prov"],
+        "consume=6",
+        "consume=6",
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn method_parameter_type_change_recompiles_the_caller() {
+    let prov = "struct Pt:\n    x: i64\n    y: i64\n\nfn make_pt() -> Pt:\n    return Pt(1, 2)\n\nimpl Pt:\n    fn scale(self, k: i64) -> i64:\n        return k * 2\n";
+    let cons = "use prov.{make_pt, Pt}\n\nfn consume() -> i64:\n    val p: Pt = make_pt()\n    return p.scale(3)\n";
+    assert_warm_rebuild_matches_cold(
+        &[("prov", prov), ("cons", cons), ("other", OTHER)],
+        "prov",
+        "k: i64) -> i64:\n        return k * 2",
+        "k: f64) -> i64:\n        return (k * 2.0) as i64",
+        &["cons", "prov"],
+        "consume=6",
+        "consume=6",
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn enum_method_return_type_change_recompiles_the_caller() {
+    let prov = "enum Mode:\n    A\n    B\n    fn code(self) -> i64:\n        return 7\n\nfn pick() -> Mode:\n    return Mode.B\n";
+    let cons = "use prov.{Mode, pick}\n\nfn consume() -> i64:\n    val m = pick()\n    return m.code() as i64\n";
+    assert_warm_rebuild_matches_cold(
+        &[("prov", prov), ("cons", cons), ("other", OTHER)],
+        "prov",
+        "fn code(self) -> i64:\n        return 7",
+        "fn code(self) -> f64:\n        return 7.5",
+        &["cons", "prov"],
+        "consume=7",
+        "consume=7",
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn struct_field_default_change_recompiles_the_constructing_caller() {
+    let prov = "struct Pt:\n    x: i64\n    y: i64 = 5\n";
+    let cons = "use prov.{Pt}\n\nfn consume() -> i64:\n    val p = Pt(x: 1)\n    return p.y\n";
+    assert_warm_rebuild_matches_cold(&[("prov", prov), ("cons", cons), ("other", OTHER)], "prov", "= 5", "= 6", &["cons", "prov"], "consume=5", "consume=6");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn static_global_type_change_recompiles_the_reader() {
+    let prov = "static B: i64 = 11\n";
+    let cons = "use prov.{B}\n\nfn consume() -> i64:\n    return B as i64\n";
+    assert_warm_rebuild_matches_cold(
+        &[("prov", prov), ("cons", cons), ("other", OTHER)],
+        "prov",
+        "static B: i64 = 11",
+        "static B: f64 = 12.0",
+        &["cons", "prov"],
+        "consume=11",
+        "consume=12",
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn aliased_reexport_edit_recompiles_the_caller() {
+    let prov = "fn provide(k: i64 = 11) -> i64:\n    return k\n";
+    let facade = "use prov.{provide as pv}\nexport pv\n\nfn fdummy() -> i64:\n    return 0\n";
+    let cons = "use facade.{pv}\n\nfn consume() -> i64:\n    return pv() as i64\n";
+    let files = [("prov", prov), ("facade", facade), ("cons", cons), ("other", OTHER)];
+    assert_warm_rebuild_matches_cold(&files, "prov", "= 11", "= 12", &["cons", "facade", "prov"], "consume=11", "consume=12");
+
+    let prov2 = "fn provide2(k: i64) -> i64:\n    return k * 2\n";
+    let facade2 = "use prov.{provide2 as pv}\nexport pv\n\nfn fdummy() -> i64:\n    return 0\n";
+    let cons2 = "use facade.{pv}\n\nfn consume() -> i64:\n    return pv(3)\n";
+    let files2 = [("prov", prov2), ("facade", facade2), ("cons", cons2), ("other", OTHER)];
+    assert_warm_rebuild_matches_cold(
+        &files2,
+        "prov",
+        "k: i64) -> i64:\n    return k * 2",
+        "k: f64) -> i64:\n    return (k * 2.0) as i64",
+        &["cons", "facade", "prov"],
+        "consume=6",
+        "consume=6",
+    );
+
+    let mid = "use prov.{provide as pa}\nexport pa\n\nfn mdummy() -> i64:\n    return 0\n";
+    let facade3 = "use mid.{pa as pv}\nexport pv\n\nfn fdummy() -> i64:\n    return 0\n";
+    let files3 = [("prov", prov), ("mid", mid), ("facade", facade3), ("cons", cons), ("other", OTHER)];
+    assert_warm_rebuild_matches_cold(&files3, "prov", "= 11", "= 12", &["cons", "facade", "mid", "prov"], "consume=11", "consume=12");
 }
 
 
