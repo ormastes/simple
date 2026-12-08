@@ -14,8 +14,8 @@ import unittest
 REPO = Path(__file__).resolve().parents[3]
 ROOTS = [
     "src/compositions/kernel_llvm_cranelift", "src/compositions/cuda_disabled",
-    "src/compiler", "src/app", "src/lib", "src/os", "src/plugins",
-    "src/package_ownership", "src/compositions",
+    "src/compositions/core_host_slim",
+    "src/compiler", "src/app", "src/lib",
 ]
 
 
@@ -62,6 +62,8 @@ class NextPhaseSourceRoots(unittest.TestCase):
                 roots = [args[i + 1] for i, arg in enumerate(args) if arg == "--source"]
                 self.assertEqual(roots, ROOTS)
                 self.assertNotIn("src", roots)
+                self.assertNotIn("src/os", roots)
+                self.assertNotIn("src/plugins", roots)
                 self.assertNotIn("src/os/smf", roots)
                 self.assertEqual(args[0], "native-build")
                 for flag, expected in (("--entry", "src/app/cli/main.spl"),
