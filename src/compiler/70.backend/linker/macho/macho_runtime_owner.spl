@@ -1,0 +1,346 @@
+# Runtime-symbol owner for Darwin Mach-O native-all links.
+#
+# When `runtime_owner == "c"` (default) and `libsimple_native_all.a` is linked
+# alongside compiled C runtime objects on macOS (`ld64`), both archives can
+# define overlapping `rt_*` / `spl_*` symbols and Rust-compiled objects may also
+# embed `__LLVM,__bitcode` sections. Unlike GNU ld (`--allow-multiple-definition`),
+# Apple `ld64` rejects two strong Mach-O definitions. Weakening C-strongly-owned
+# `N_SECT` external symbols (`N_WEAK_DEF = 0x0080`) in the Rust archive and
+# neutralizing coexisting `__LLVM` bitcode segment headers makes every C owner
+# win deterministically in a size- and offset-preserving in-place rewrite.
+
+use compiler.backend.linker.name_text.{linker_name_text}
+use std.nogc_sync_mut.io_runtime.{file_read_bytes}
+use std.nogc_sync_mut.sffi.file_bytes.{file_write_bytes_tagged_native}
+
+val MACHO_OWNER_MAGIC_64: i64 = 4277009103     # 0xfeedfacf
+val MACHO_OWNER_CPU_ARM64: i64 = 16777228    # 0x0100000c
+val MACHO_OWNER_CPU_X86_64: i64 = 16777223   # 0x01000007
+val MACHO_OWNER_MH_OBJECT: i64 = 1
+val MACHO_OWNER_LC_SYMTAB: i64 = 2
+val MACHO_OWNER_LC_SEGMENT_64: i64 = 25      # 0x19
+val MACHO_OWNER_N_WEAK_DEF: i64 = 128        # 0x0080
+
+# reason: Cede summary struct exposes byte array and integer counters across the linker FFI/driver boundary
+@allow(primitive_api)
+pub struct MachoRuntimeOwnerCedeResultV1:
+    bytes: [u8]
+    weakened: i64
+    bitcode_neutralized: i64
+    members: i64
+    parsed: i64
+
+struct MachoOwnerLayoutV1:
+    ok: bool
+    cputype: i64
+    symoff: i64
+    nsyms: i64
+    stroff: i64
+    strsize: i64
+    non_llvm_sections: i64
+    llvm_section_offsets: [i64]
+
+# reason: Maps hosted target triple/os/arch strings to Mach-O cputype constants
+@allow(primitive_api)
+pub fn macho_runtime_owner_target_cputype_v1(hosted_os: text, target: text, hosted_arch: text) -> i64:
+    if target.contains("-apple-darwin"):
+        if target.starts_with("aarch64-") or target.starts_with("arm64-"):
+            return MACHO_OWNER_CPU_ARM64
+        if target.starts_with("x86_64-"):
+            return MACHO_OWNER_CPU_X86_64
+        return 0
+    if (target == "" or target == "host" or target == "native") and (hosted_os == "macos" or hosted_os == "darwin"):
+        if hosted_arch == "aarch64" or hosted_arch == "arm64":
+            return MACHO_OWNER_CPU_ARM64
+        if hosted_arch == "x86_64":
+            return MACHO_OWNER_CPU_X86_64
+    0
+
+fn _macho_owner_u16(data: [u8], offset: i64) -> i64:
+    (data[offset] as i64) | ((data[offset + 1] as i64) << 8)
+
+fn _macho_owner_u32(data: [u8], offset: i64) -> i64:
+    (data[offset] as i64) | ((data[offset + 1] as i64) << 8) |
+        ((data[offset + 2] as i64) << 16) | ((data[offset + 3] as i64) << 24)
+
+fn _macho_owner_decimal(data: [u8], offset: i64, width: i64) -> i64:
+    var value: i64 = 0
+    var i: i64 = 0
+    while i < width:
+        val b = data[offset + i] as i64
+        if b >= 48 and b <= 57:
+            value = value * 10 + (b - 48)
+        i = i + 1
+    value
+
+fn _macho_owner_has_prefix_bytes(data: [u8], offset: i64, limit: i64, prefix: [i64]) -> bool:
+    if offset < 0 or offset + prefix.len() > limit:
+        return false
+    var i: i64 = 0
+    while i < prefix.len():
+        if (data[offset + i] as i64) != prefix[i]:
+            return false
+        i = i + 1
+    true
+
+fn _macho_owner_is_llvm_segname(data: [u8], sec_off: i64, limit: i64) -> bool:
+    val llvm_prefix: [i64] = [95, 95, 76, 76, 86, 77, 0] # "__LLVM\0"
+    _macho_owner_has_prefix_bytes(data, sec_off + 16, limit, llvm_prefix)
+
+fn _macho_owner_is_metadata_member(data: [u8], header: i64, limit: i64) -> bool:
+    val b0 = data[header] as i64
+    val b1 = data[header + 1] as i64
+    if b0 == 47 and (b1 == 32 or b1 == 47):
+        return true
+    val symdef: [i64] = [95, 95, 46, 83, 89, 77, 68, 69, 70] # "__.SYMDEF"
+    _macho_owner_has_prefix_bytes(data, header, limit, symdef)
+
+fn _macho_owner_is_bsd_ext_header(data: [u8], header: i64, limit: i64) -> bool:
+    val ext_prefix: [i64] = [35, 49, 47] # "#1/"
+    _macho_owner_has_prefix_bytes(data, header, limit, ext_prefix)
+
+fn _macho_owner_is_raw_bitcode(data: [u8], base: i64, size: i64) -> bool:
+    if size < 4:
+        return false
+    val b0 = data[base] as i64
+    val b1 = data[base + 1] as i64
+    val b2 = data[base + 2] as i64
+    val b3 = data[base + 3] as i64
+    # LLVM bitcode wrapper (0xde 0xc0 0x17 0x0b) or raw IR bitcode ('B''C' 0xc0 0xde).
+    (b0 == 222 and b1 == 192 and b2 == 23 and b3 == 11) or
+        (b0 == 66 and b1 == 67 and b2 == 192 and b3 == 222)
+
+fn _macho_owner_layout(data: [u8], base: i64, size: i64) -> MachoOwnerLayoutV1:
+    val invalid = MachoOwnerLayoutV1(ok: false, cputype: 0, symoff: 0, nsyms: 0,
+        stroff: 0, strsize: 0, non_llvm_sections: 0, llvm_section_offsets: [])
+    if size < 32 or base < 0 or base + size > data.len():
+        return invalid
+    if _macho_owner_u32(data, base) != MACHO_OWNER_MAGIC_64:
+        return invalid
+    val cputype = _macho_owner_u32(data, base + 4)
+    if cputype != MACHO_OWNER_CPU_ARM64 and cputype != MACHO_OWNER_CPU_X86_64:
+        return invalid
+    if _macho_owner_u32(data, base + 12) != MACHO_OWNER_MH_OBJECT:
+        return invalid
+    val ncmds = _macho_owner_u32(data, base + 16)
+    val sizeofcmds = _macho_owner_u32(data, base + 20)
+    if ncmds < 0 or sizeofcmds < 0 or 32 + sizeofcmds > size:
+        return invalid
+
+    var symoff: i64 = 0
+    var nsyms: i64 = 0
+    var stroff: i64 = 0
+    var strsize: i64 = 0
+    var has_symtab = false
+    var non_llvm_sections: i64 = 0
+    var llvm_section_offsets: [i64] = []
+
+    var cmd_pos: i64 = base + 32
+    val cmds_end: i64 = cmd_pos + sizeofcmds
+    var ci: i64 = 0
+    while ci < ncmds:
+        if cmd_pos + 8 > cmds_end:
+            return invalid
+        val cmd = _macho_owner_u32(data, cmd_pos)
+        val cmdsize = _macho_owner_u32(data, cmd_pos + 4)
+        if cmdsize < 8 or cmd_pos + cmdsize > cmds_end:
+            return invalid
+        if cmd == MACHO_OWNER_LC_SYMTAB:
+            if cmdsize < 24:
+                return invalid
+            symoff = _macho_owner_u32(data, cmd_pos + 8)
+            nsyms = _macho_owner_u32(data, cmd_pos + 12)
+            stroff = _macho_owner_u32(data, cmd_pos + 16)
+            strsize = _macho_owner_u32(data, cmd_pos + 20)
+            if symoff < 0 or nsyms < 0 or symoff + nsyms * 16 > size:
+                return invalid
+            if stroff < 0 or strsize < 0 or stroff + strsize > size:
+                return invalid
+            has_symtab = true
+        elif cmd == MACHO_OWNER_LC_SEGMENT_64:
+            if cmdsize < 72:
+                return invalid
+            val nsects = _macho_owner_u32(data, cmd_pos + 64)
+            if nsects < 0 or 72 + nsects * 80 > cmdsize:
+                return invalid
+            var si: i64 = 0
+            while si < nsects:
+                val sec_off = cmd_pos + 72 + si * 80
+                if _macho_owner_is_llvm_segname(data, sec_off, cmd_pos + cmdsize):
+                    llvm_section_offsets.push(sec_off)
+                else:
+                    non_llvm_sections = non_llvm_sections + 1
+                si = si + 1
+        cmd_pos = cmd_pos + cmdsize
+        ci = ci + 1
+
+    if not has_symtab:
+        return MachoOwnerLayoutV1(ok: true, cputype: cputype, symoff: 0, nsyms: 0,
+            stroff: 0, strsize: 0, non_llvm_sections: non_llvm_sections,
+            llvm_section_offsets: llvm_section_offsets)
+    MachoOwnerLayoutV1(ok: true, cputype: cputype, symoff: symoff, nsyms: nsyms,
+        stroff: stroff, strsize: strsize, non_llvm_sections: non_llvm_sections,
+        llvm_section_offsets: llvm_section_offsets)
+
+fn _macho_owner_symbol_name(data: [u8], base: i64, layout: MachoOwnerLayoutV1, strx: i64) -> Result<text, text>:
+    if strx <= 0 or strx >= layout.strsize:
+        return Ok("")
+    val start: i64 = base + layout.stroff + strx
+    val bound: i64 = base + layout.stroff + layout.strsize
+    if start < 0 or bound > data.len() or start >= bound:
+        return Ok("")
+    var end: i64 = start
+    while end < bound and data[end] != 0:
+        end = end + 1
+    if end <= start:
+        return Ok("")
+    val slice: [u8] = data[start:end]
+    linker_name_text(slice, "runtime owner Mach-O symbol at offset {start}")
+
+# reason: Inspects Mach-O header and returns raw Mach-O cputype constant (0 on invalid input)
+@allow(primitive_api)
+pub fn macho_runtime_owner_object_cputype_v1(data: [u8]) -> i64:
+    val layout = _macho_owner_layout(data, 0, data.len())
+    if not layout.ok:
+        return 0
+    layout.cputype
+
+# reason: Returns strong symbol set from compiled C runtime Mach-O objects
+@allow(primitive_api)
+pub fn macho_runtime_owner_strong_definitions_v1(objects: [[u8]]) -> {text: bool}:
+    var defined: {text: bool} = {}
+    for obj_bytes in objects:
+        val object: [u8] = obj_bytes
+        val layout = _macho_owner_layout(object, 0, object.len())
+        if not layout.ok:
+            continue
+        var i: i64 = 0
+        while i < layout.nsyms:
+            val record: i64 = layout.symoff + i * 16
+            val n_strx = _macho_owner_u32(object, record)
+            val n_type = object[record + 4] as i64
+            val n_sect = object[record + 5] as i64
+            val n_desc = _macho_owner_u16(object, record + 6)
+            val is_stab = (n_type & 0xe0) != 0
+            val is_pext = (n_type & 0x10) != 0
+            val is_ext = (n_type & 0x01) != 0
+            val is_weak = (n_desc & MACHO_OWNER_N_WEAK_DEF) != 0
+            val kind = n_type & 0x0e
+            val is_sect_def = kind == 0x0e and n_sect > 0
+            val is_abs_def = kind == 0x02
+            val is_comm_def = kind == 0 and (_macho_owner_u32(object, record + 8) != 0 or _macho_owner_u32(object, record + 12) != 0)
+            if not is_stab and not is_pext and is_ext and not is_weak and (is_sect_def or is_abs_def or is_comm_def):
+                match _macho_owner_symbol_name(object, 0, layout, n_strx):
+                    case Ok(name):
+                        if name != "":
+                            defined[name] = true
+                    case Err(_):
+                        ()
+            i = i + 1
+    defined
+
+# reason: Cedes C-owned strong symbols and neutralizes __LLVM bitcode sections in a Darwin ar archive
+@allow(primitive_api)
+pub fn macho_runtime_owner_cede_archive_file_v1(archive_path: text, owned: {text: bool},
+        expected_cputype: i64) -> Result<MachoRuntimeOwnerCedeResultV1, text>:
+    if expected_cputype != MACHO_OWNER_CPU_ARM64 and expected_cputype != MACHO_OWNER_CPU_X86_64:
+        return Err("runtime owner: unsupported expected Mach-O cputype {expected_cputype}")
+    var bytes: [u8] = file_read_bytes(archive_path)
+    val total_len: i64 = bytes.len()
+    if total_len < 8:
+        return Err("runtime owner: cannot read Mach-O archive {archive_path}")
+    val magic: [i64] = [33, 60, 97, 114, 99, 104, 62, 10] # "!<arch>\n"
+    if not _macho_owner_has_prefix_bytes(bytes, 0, total_len, magic):
+        return Err("runtime owner: not an ar archive: {archive_path}")
+
+    var offset: i64 = 8
+    var weakened: i64 = 0
+    var bitcode_neutralized: i64 = 0
+    var members: i64 = 0
+    var parsed: i64 = 0
+
+    while offset + 60 <= total_len:
+        val raw_size = _macho_owner_decimal(bytes, offset + 48, 10)
+        val raw_base = offset + 60
+        if raw_size < 0 or raw_base + raw_size > total_len:
+            return Err("runtime owner: archive member overruns the archive")
+
+        var obj_base: i64 = raw_base
+        var obj_size: i64 = raw_size
+        var is_meta = false
+
+        if _macho_owner_is_bsd_ext_header(bytes, offset, total_len):
+            val ext_len = _macho_owner_decimal(bytes, offset + 3, 13)
+            if ext_len < 0 or ext_len > raw_size:
+                return Err("runtime owner: invalid BSD extended member name length in {archive_path}")
+            obj_base = raw_base + ext_len
+            obj_size = raw_size - ext_len
+            val symdef: [i64] = [95, 95, 46, 83, 89, 77, 68, 69, 70] # "__.SYMDEF"
+            is_meta = _macho_owner_has_prefix_bytes(bytes, raw_base, raw_base + ext_len, symdef)
+        else:
+            is_meta = _macho_owner_is_metadata_member(bytes, offset, offset + 16)
+
+        if not is_meta and obj_size > 0:
+            if _macho_owner_is_raw_bitcode(bytes, obj_base, obj_size):
+                return Err("runtime owner c: Mach-O archive contains raw LLVM bitcode member in {archive_path}")
+            if obj_size >= 32 and _macho_owner_u32(bytes, obj_base) == MACHO_OWNER_MAGIC_64:
+                val layout = _macho_owner_layout(bytes, obj_base, obj_size)
+                if not layout.ok:
+                    return Err("runtime owner c: malformed Mach-O member in {archive_path}")
+                if layout.cputype != expected_cputype:
+                    return Err("runtime owner c: Mach-O member cputype {layout.cputype} differs from target {expected_cputype}")
+                if layout.llvm_section_offsets.len() > 0 and layout.non_llvm_sections == 0:
+                    return Err("runtime owner c: Mach-O member carries LLVM bitcode without machine sections in {archive_path}")
+                parsed = parsed + 1
+
+                var member_weakened: i64 = 0
+                var member_bitcode: i64 = 0
+
+                for sec_off in layout.llvm_section_offsets:
+                    # Rewrite "__LLVM" -> "__LLVN" at segment byte +5 so Apple ld
+                    # ignores coexisting bitcode without shifting any file offsets.
+                    bytes[sec_off + 21] = 78 as u8
+                    member_bitcode = member_bitcode + 1
+
+                var i: i64 = 0
+                while i < layout.nsyms:
+                    val record: i64 = obj_base + layout.symoff + i * 16
+                    val n_strx = _macho_owner_u32(bytes, record)
+                    val n_type = bytes[record + 4] as i64
+                    val n_sect = bytes[record + 5] as i64
+                    val n_desc = _macho_owner_u16(bytes, record + 6)
+                    val is_stab = (n_type & 0xe0) != 0
+                    val is_pext = (n_type & 0x10) != 0
+                    val is_ext = (n_type & 0x01) != 0
+                    val is_sect_def = (n_type & 0x0e) == 0x0e and n_sect > 0
+                    val is_weak = (n_desc & MACHO_OWNER_N_WEAK_DEF) != 0
+                    if not is_stab and not is_pext and is_ext and is_sect_def and not is_weak:
+                        val owned_hit = match _macho_owner_symbol_name(bytes, obj_base, layout, n_strx):
+                            case Ok(name): owned.has(name)
+                            case Err(_): false
+                        if owned_hit:
+                            val desc_lo = bytes[record + 6] as i64
+                            bytes[record + 6] = (desc_lo | MACHO_OWNER_N_WEAK_DEF) as u8
+                            member_weakened = member_weakened + 1
+                    i = i + 1
+
+                if member_weakened > 0 or member_bitcode > 0:
+                    members = members + 1
+                    weakened = weakened + member_weakened
+                    bitcode_neutralized = bitcode_neutralized + member_bitcode
+
+        offset = raw_base + raw_size + (raw_size % 2)
+
+    Ok(MachoRuntimeOwnerCedeResultV1(bytes: bytes, weakened: weakened,
+        bitcode_neutralized: bitcode_neutralized, members: members, parsed: parsed))
+
+# reason: Writes ceded archive byte buffer via tagged-byte file provider and returns boolean status
+@allow(primitive_api)
+pub fn macho_runtime_owner_write_bytes_v1(path: text, bytes: [u8]) -> bool:
+    file_write_bytes_tagged_native(path, bytes)
+
+export MACHO_OWNER_MAGIC_64, MACHO_OWNER_CPU_ARM64, MACHO_OWNER_CPU_X86_64
+export MachoRuntimeOwnerCedeResultV1
+export macho_runtime_owner_target_cputype_v1, macho_runtime_owner_object_cputype_v1
+export macho_runtime_owner_strong_definitions_v1, macho_runtime_owner_cede_archive_file_v1
+export macho_runtime_owner_write_bytes_v1
