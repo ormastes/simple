@@ -1183,8 +1183,8 @@ pub(crate) fn exec_node(
             Ok(Control::Next)
         }
         Node::Enum(e) => {
-            // Register enum type in local scope via thread-local
-            BLOCK_SCOPED_ENUMS.with(|cell| cell.borrow_mut().insert(e.name.clone(), Arc::new(e.clone())));
+            // Register enum type in local scope via thread-local (restored on block/match exit)
+            crate::interpreter::insert_block_scoped_enum(e.name.clone(), Arc::new(e.clone()));
             env.insert(
                 e.name.clone(),
                 Value::EnumType {

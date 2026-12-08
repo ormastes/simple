@@ -65,6 +65,8 @@ pub use interpreter_state::{
 pub(crate) use interpreter_state::{
     ACTOR_INBOX, ACTOR_OUTBOX, ACTOR_SPAWNER, AOP_CONFIG, BASE_UNIT_DIMENSIONS, BDD_REGISTRY_CONTEXTS,
     BDD_REGISTRY_GROUPS, BDD_REGISTRY_SHARED, BITFIELDS, BLANKET_IMPL_METHODS, BLOCK_SCOPED_ENUMS,
+    BlockEnumScopeGuard, enter_block_enum_scope, in_local_block_scope, insert_block_global_enum,
+    insert_block_scoped_enum,
     COMPOUND_UNIT_DIMENSIONS, CONST_NAMES, CONTEXT_OBJECT, CONTEXT_VAR_NAME, CURRENT_FILE, DI_CONFIG, DI_SINGLETONS,
     EXECUTION_MODE, EXTERN_FUNCTIONS, GENERATOR_YIELDS, GLOBAL_ENUMS, GLOBAL_IMPL_METHODS, IMMUTABLE_VARS,
     IN_IMMUTABLE_FN_METHOD, INTERFACE_BINDINGS, INTERPRETER_ARGS, INTERRUPT_REQUESTED, MACRO_DEFINITION_ORDER,
@@ -123,7 +125,7 @@ pub(crate) use node_exec::{
 mod block_exec;
 pub(crate) use block_exec::{
     assert_dirty_names_invariant, capture_node_scope_shadows, exec_block, exec_block_fn, exec_block_fn_with_target,
-    exec_unsafe_block, bind_block_scope_shadows, restore_block_scope_shadows,
+    exec_unsafe_block, bind_block_scope_shadows, restore_block_enums_entry, restore_block_scope_shadows,
 };
 
 // Public API
