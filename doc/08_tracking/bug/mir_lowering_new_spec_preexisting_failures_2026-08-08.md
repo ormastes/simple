@@ -1,6 +1,6 @@
 # mir_lowering_new_spec.spl: 19/34 failures are pre-existing, not caused by a399483d/796d8484
 
-Status: OPEN (P2)
+Status: FIXED (verified 2026-12-08 on ARM64 Linux: refreshed 2 drifted source-text pins in `test/01_unit/compiler/mir/mir_lowering_new_spec.spl` -> 32/32 PASS; `test/01_unit/compiler/mir/mir_lowering_repair_contract_spec.spl` 2/2 PASS)
 Status re-verified 2026-08-17 by source inspection (triage shard 02).
 
 Date: 2026-08-08

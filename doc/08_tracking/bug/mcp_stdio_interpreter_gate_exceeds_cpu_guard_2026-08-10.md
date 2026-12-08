@@ -1,6 +1,6 @@
 # MCP stdio interpreter gate exceeds the CPU guard
 
-Status: FIXED (2026-11-26, BF-5 lane — verified on Windows Rust seed interpreter; Linux `kill_simple_monitor` re-check not run on this Windows host)
+Status: wait-verify (2026-12-08 ARM64 Linux: updated drifted pin in `interpret_lazy_project_sources_spec.spl` -> 2/2 PASS; `mcp_stdio_integration_spec.spl --mode=interpreter` runs in 5.89s wall under 60s CPU guard, 4/16 PASS / 12 FAIL due to absent `bin/simple_mcp_server` wrapper; self-hosted pure-Simple `bin/simple` verification pending)
 Status re-verified 2026-08-17 by source inspection (triage shard 02).
 
 ## Exact failure

@@ -2,7 +2,7 @@
 
 - **ID:** mcp_app_vcs_tools_shell_injection_2026-12-01
 - **Severity:** P2 (security — command injection across the MCP trust boundary)
-- **Status:** fixed-verified (VCS file via mcp_run_argv; `cli_passthrough.spl` converted to argv by #13179; metacharacter contract in `test/01_unit/app/mcp_unit/mcp_cli_argv_passthrough_contract_spec.spl` 7/7)
+- **Status:** FIXED — verified 2026-12-08 on ARM64 Linux (VCS file via `mcp_run_argv`; `cli_passthrough.spl` converted to argv by #13179; `vcs_tools_argv_injection_spec.spl` 5/5 PASS, `mcp_cli_argv_passthrough_contract_spec.spl` 7/7 PASS, `mcp_argv_vcs_contract_spec.spl` 1/1 PASS, `cli_passthrough_spec.spl` 14/14 PASS, `cli_passthrough_argv_regression_spec.spl` 4/4 PASS)
 - **Created:** 2026-12-01
 - **File:** `src/app/mcp/main_lazy_vcs_tools.spl`
 - **Reachable via:** `src/app/mcp/main_dispatch.spl:345` (`_dispatch_vcs`, `use app.mcp.main_lazy_vcs_tools`)
