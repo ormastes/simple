@@ -1,6 +1,8 @@
 # `os.*` module JIT unresolved-symbol gate — root cause (2026-07-30)
 ## Closed for the seed 2026-11-05 (mirp2-E3 re-scope) — re-verified 2026-11-25
 
+- **Status:** wait-verify (2026-12-08 ARM64 audit; PR #8345 verified on rebuilt seed `f900ca27a82` with `SIMPLE_JIT_STRICT=1`; pure-Simple self-hosted binary verification remains pending).
+
 Assignment: root-cause why every standalone probe against `os.crypto.*`
 triggers a module-wide "unresolved external symbol" JIT fallback,
 classify it (manifest-registration gap / weak-stub leak / structural),
@@ -185,3 +187,11 @@ crypto verification lane is the pure-Simple binary, which is outside this
 Windows host's environment (no bootstrapped binary; pinned `bin/simple.exe`
 also rejects the tree-wide `@representation_boundary` decorator at HEAD).
 Verified by inspection; limit stated.
+
+## Verification note 2026-12-08 (ARM64 Linux)
+
+- `test/01_unit/os/crypto/cipher_check_spec.spl` (`--mode=interpreter`): `1 total, 1 passed, 0 failed` (`outcome=OK`).
+- `test/01_unit/os/crypto/blake3_kat_spec.spl` (`--mode=interpreter`): `6 total, 6 passed, 0 failed` (`outcome=OK`).
+- `test/01_unit/lib/crypto/hotp_totp_kat_spec.spl` (`--mode=interpreter`): `23 total, 23 passed, 0 failed` (`outcome=OK`).
+- `SIMPLE_JIT_STRICT=1 bin/local/simple run` probing `os.crypto.blake3.{blake3}` exited `0` (`len=32`) with zero unresolved external symbol / JIT fallback (confirming PR #8345 `c8ea5ce9961` on rebuilt seed `f900ca27a82`).
+- Status `wait-verify`: pure-Simple self-hosted binary verification of `os.crypto.*` remains pending (`bin/local/simple` is the Rust bootstrap seed).

@@ -1,6 +1,6 @@
 # NVMe FW RV64 direct build terminates before ELF output
 
-Status: fix-implemented-verification-pending (2026-11-26 BF-7: fail-closed `SIMPLE_BIN` admission check + `--self-test` landed in `fw_rv64/build.shs`; full self-hosted ELF emit + RV64 QEMU boot pending deployed self-hosted `bin/simple` + RV64 QEMU target)
+Status: wait-verify (2026-12-08 ARM64 audit; prior 2026-11-26 BF-7 fail-closed `SIMPLE_BIN` admission check + `--self-test` landed in `fw_rv64/build.shs`; full self-hosted ELF emit + RV64 QEMU boot pending deployed self-hosted `bin/simple` + RV64 QEMU target)
 Date: 2026-07-07
 
 ## Repro
@@ -1950,3 +1950,11 @@ performance or compiler-throughput improvement is claimed by this change.
   NVME_RV64_SIMPLE_BIN=bin/simple sh examples/09_embedded/simpleos_nvme_fw/fw_rv64/build.shs
   sh examples/09_embedded/simpleos_nvme_fw/fw_rv64/boot.shs
   ```
+
+## ARM64 Linux Verification (2026-12-08)
+
+- `sh examples/09_embedded/simpleos_nvme_fw/fw_rv64/build.shs --self-test` -> `STATUS: PASS nvme-rv64-build self-test` (exit `0`).
+- `sh examples/09_embedded/simpleos_nvme_fw/fw_rv64/boot.shs --self-test` -> `STATUS: PASS nvme-rv64-boot self-test` (exit `0`).
+- `bin/local/simple run examples/09_embedded/simpleos_nvme_fw/fw_rv32/logic_check.spl` -> `RV32 NVME FW LOGIC OK` (exit `0`).
+- `test/01_unit/os/riscv_bf7/riscv_bf7_firmware_and_gates_spec.spl` (`--mode=interpreter`): `3 passed, 1 failed` (`fw_rv32`, `fw_rv64`, and `riscv-budget/product-level` self-tests PASS; RV64 crypto C helpers blocked `reason=clang-missing` on this host; `sh scripts/check/check-nvme-rv64-cross-assembler.shs` also `FAIL: real clang required`).
+- Status `wait-verify`: full self-hosted RV64 ELF emit + `qemu-system-riscv64` boot remain pending.
