@@ -4,8 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** OPEN — enumerated, triaged, not fixed (confirmed still accurate,
-re-verified 2026-08-10; 2026-12-08 ARM64 Linux audit: `undeclared_imported_symbol_diagnostic_spec.spl` 4/4 PASS for staged warning / strict-opt-in, default-on hard error waits on ~1,226-site census burn-down)
+**Status:** OPEN — enumerated, triaged, staged enforcement active (`[W-HIR-UNDECL-IMPORT-001/002]` default warning, `[E-HIR-UNDECL-IMPORT-001/002]` under `SIMPLE_STRICT_IMPORTS=1`; default-on hard error waits on ~1,226-site census burn-down)
 **Filed:** 2026-08-05
 **Scope:** owned `src/**` + `test/**` `.spl` (39,984 files). Vendored excluded:
 `src/compiler_rust/vendor/**`, `src/runtime/vendor/**`,
@@ -921,3 +920,13 @@ inspection. The 1,226-entry totals remain last-measured 2026-08-05 and are
 drifting as clusters get fixed; treat the appendix as a snapshot. Runtime
 re-verification of any entry via `bin/simple.exe test` is blocked repo-wide
 at this HEAD (pinned seed rejects `@representation_boundary`).
+
+## Update 2026-12-08 (HIR type-import tightening)
+
+- Added BOOT-20-safe scalar tracking arrays (`undeclared_import_owner`, `undeclared_import_locals`, `undeclared_import_origins`) and helpers (`record_undeclared_import`, `lookup_undeclared_import`, `warn_undeclared_import_fallback`) on `HirLowering` in `src/compiler/20.hir/hir_lowering/types.spl`, reset per module in `src/compiler/20.hir/hir_lowering/context_helpers.spl` (`begin_module`), and populated during `CHASEMISS` in `src/compiler/20.hir/hir_lowering/_Items/module_import_registration.spl`.
+- Updated `lower_named_kind` in `src/compiler/20.hir/hir_lowering/types.spl` so valid local/generic symbols still shadow imported names, while unresolved or fallback-spelled imported type symbols emit `[E-HIR-UNDECL-IMPORT-002]` under `SIMPLE_STRICT_IMPORTS=1`, emit `[W-HIR-UNDECL-IMPORT-002]` on fallback spellings in default mode, and enrich `unresolved type: {name}` and `unresolved name: ...` (`expression_support.spl`) with `(undeclared import from ...)`.
+- Verified:
+  - `test/01_unit/compiler/20.hir/undeclared_imported_symbol_type_enforcement_spec.spl` (`--mode=interpreter`): 5 total, 5 passed, 0 failed.
+  - `test/01_unit/compiler/20.hir/nil_unit_type_spec.spl` (`--mode=interpreter`): 6 total, 6 passed, 0 failed.
+  - `test/01_unit/compiler/hir/undeclared_imported_symbol_diagnostic_spec.spl` exceeded the 50s timeout under seed `--mode=interpreter`.
+- Kept `status=open` pending ~1,226-site repo census burn-down before flipping `[E-HIR-UNDECL-IMPORT-001/002]` to default-on hard error.

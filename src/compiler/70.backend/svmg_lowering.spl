@@ -54,9 +54,9 @@
 # Integer print and float compound-assignment completion tracked by:
 # doc/08_tracking/bug/svmg_d4_lowering_deferred_subset_2026-08-07.md.
 
-use compiler.hir.hir_types.{SymbolId, HirType, HirTypeKind}
+use compiler.hir.hir_types.{SymbolId, HirType, HirTypeKind, HirModule}
 use compiler.hir.hir_definitions.{
-    HirExpr, HirExprKind, HirStmt, HirStmtKind, HirBlock,
+    HirExpr, HirExprKind, HirStmt, HirStmtKind, HirBlock, HirFunction,
     HirBinOp, HirAssignOp, HirCallArg, HirParam, HirIfArm,
 }
 use compiler.common.diagnostics.span.{Span}
@@ -1001,3 +1001,31 @@ pub fn lower_svmg_program(main_body: HirBlock, helpers: [SvmgHelperFn], step_bud
         LoweredProgram(ok: true, code: lowerer.code, step_budget: step_budget, entry_pc: entry_pc, error: "")
     else:
         LoweredProgram(ok: false, code: [], step_budget: step_budget, entry_pc: 0, error: lowerer.error_msg)
+
+@allow(primitive_api)  # bounded SVM-G step_budget matching lower_svmg_program
+pub fn lower_svmg_hir_module(module: HirModule, entry_name: text, step_budget: i64) -> LoweredProgram:
+    """Lower a checked `HirModule` (entry function `entry_name` plus any
+    non-extern helper functions in `module.functions`) to an SVM-G code blob
+    via `lower_svmg_program`."""
+    var entry_found = false
+    var entry_body = HirBlock(stmts: [], has: false, value: HirExpr(kind: HirExprKind.IntLit(0, None), has_type_: false, type_: _dummy_type(), span: Span.empty()), span: Span.empty())
+    var helpers: [SvmgHelperFn] = []
+    for sym in module.functions.keys():
+        val fn_: HirFunction = module.functions[sym]
+        if fn_.is_extern:
+            continue
+        if fn_.name == entry_name:
+            if entry_found:
+                return LoweredProgram(ok: false, code: [], step_budget: step_budget, entry_pc: 0,
+                    error: "SVM-G module '{module.name}' has duplicate entry function '{entry_name}'")
+            if fn_.params.len() > 0:
+                return LoweredProgram(ok: false, code: [], step_budget: step_budget, entry_pc: 0,
+                    error: "SVM-G entry function '{entry_name}' must take 0 parameters")
+            entry_found = true
+            entry_body = fn_.body
+        else:
+            helpers = helpers.push(SvmgHelperFn(name: fn_.name, params: fn_.params, body: fn_.body))
+    if not entry_found:
+        return LoweredProgram(ok: false, code: [], step_budget: step_budget, entry_pc: 0,
+            error: "SVM-G module '{module.name}' has no entry function '{entry_name}'")
+    lower_svmg_program(entry_body, helpers, step_budget)

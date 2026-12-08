@@ -1,0 +1,90 @@
+# Purpose and audience: executable specification evidence for self-hosted compiler
+# engineers verifying `undeclared_imported_symbols_census` enforcement in
+# `src/compiler/20.hir/hir_lowering/types.spl` (`lower_named_kind`).
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.io_runtime.{env_set_process}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.hir.hir_types.{HirTypeKind, SymbolKind}
+use compiler.hir.hir_lowering.types.{HirLowering}
+
+describe "HIR undeclared imported symbol type enforcement":
+    it "emits W-HIR-UNDECL-IMPORT-002 on fallback type spelling in default mode":
+        step("given an undeclared import recorded for fallback spelling T in non-strict mode")
+        env_set_process("SIMPLE_STRICT_IMPORTS", "")
+        var lowering = HirLowering.with_filename("undecl_type_warn.spl")
+        lowering.begin_module("undecl_type_warn.spl")
+        lowering.record_undeclared_import("T", "fake.provider.T")
+        val kind = lowering.lower_named_kind("T", [], Span.empty())
+        match kind:
+            case HirTypeKind.Any: expect(true).to_equal(true)
+            case _: expect(false).to_equal(true)
+        expect(lowering.diagnostic_messages.len()).to_equal(1)
+        expect(lowering.diagnostic_messages[0]).to_contain("[W-HIR-UNDECL-IMPORT-002]")
+        expect(lowering.diagnostic_messages[0]).to_contain("fake.provider.T")
+        expect(lowering.diagnostic_recovered[0]).to_equal(true)
+
+    it "hard-errors with E-HIR-UNDECL-IMPORT-002 on fallback spelling under SIMPLE_STRICT_IMPORTS=1":
+        step("given an undeclared import recorded for T and Int when SIMPLE_STRICT_IMPORTS=1 then lower_named_kind returns Error")
+        env_set_process("SIMPLE_STRICT_IMPORTS", "1")
+        var lowering = HirLowering.with_filename("undecl_type_strict.spl")
+        lowering.begin_module("undecl_type_strict.spl")
+        lowering.record_undeclared_import("T", "fake.provider.T")
+        lowering.record_undeclared_import("Int", "fake.provider.Int")
+        val k_t = lowering.lower_named_kind("T", [], Span.empty())
+        val k_i = lowering.lower_named_kind("Int", [], Span.empty())
+        env_set_process("SIMPLE_STRICT_IMPORTS", "")
+        match k_t:
+            case HirTypeKind.Error: expect(true).to_equal(true)
+            case _: expect(false).to_equal(true)
+        match k_i:
+            case HirTypeKind.Error: expect(true).to_equal(true)
+            case _: expect(false).to_equal(true)
+        expect(lowering.diagnostic_messages.len()).to_equal(2)
+        expect(lowering.diagnostic_messages[0]).to_contain("[E-HIR-UNDECL-IMPORT-002]")
+        expect(lowering.diagnostic_messages[1]).to_contain("[E-HIR-UNDECL-IMPORT-002]")
+        expect(lowering.diagnostic_recovered[0]).to_equal(false)
+        expect(lowering.diagnostic_recovered[1]).to_equal(false)
+
+    it "attributes unresolved type errors to the undeclared import origin":
+        step("given an undeclared non-fallback import Ghost when lowered in default mode then unresolved type names the origin")
+        env_set_process("SIMPLE_STRICT_IMPORTS", "")
+        var lowering = HirLowering.with_filename("undecl_type_origin.spl")
+        lowering.begin_module("undecl_type_origin.spl")
+        lowering.record_undeclared_import("Ghost", "fake.provider.Ghost")
+        val kind = lowering.lower_named_kind("Ghost", [], Span.empty())
+        match kind:
+            case HirTypeKind.Error: expect(true).to_equal(true)
+            case _: expect(false).to_equal(true)
+        expect(lowering.errors.len()).to_equal(1)
+        expect(lowering.errors[0].message).to_contain("unresolved type: Ghost")
+        expect(lowering.errors[0].message).to_contain("fake.provider.Ghost")
+
+    it "lets local declarations win over recorded undeclared imports even in strict mode":
+        step("given a local struct T shadowing an undeclared import T when strict then declared symbol wins")
+        env_set_process("SIMPLE_STRICT_IMPORTS", "1")
+        var lowering = HirLowering.with_filename("undecl_type_local_wins.spl")
+        lowering.begin_module("undecl_type_local_wins.spl")
+        lowering.record_undeclared_import("T", "fake.provider.T")
+        val _sym = lowering.symbols.define("T", SymbolKind.Struct, nil, Span.empty(), Visibility.Public, false, Some("undecl_type_local_wins.spl"))
+        val kind = lowering.lower_named_kind("T", [], Span.empty())
+        env_set_process("SIMPLE_STRICT_IMPORTS", "")
+        match kind:
+            case HirTypeKind.Error: expect(false).to_equal(true)
+            case _: expect(true).to_equal(true)
+        expect(lowering.diagnostic_messages.len()).to_equal(0)
+
+    it "clears undeclared import records across begin_module":
+        step("given an undeclared import recorded in module A when begin_module starts module B then A does not leak into B")
+        env_set_process("SIMPLE_STRICT_IMPORTS", "1")
+        var lowering = HirLowering.with_filename("mod_a.spl")
+        lowering.begin_module("mod_a.spl")
+        lowering.record_undeclared_import("T", "fake.provider.T")
+        lowering.begin_module("mod_b.spl")
+        val kind = lowering.lower_named_kind("T", [], Span.empty())
+        env_set_process("SIMPLE_STRICT_IMPORTS", "")
+        match kind:
+            case HirTypeKind.Any: expect(true).to_equal(true)
+            case _: expect(false).to_equal(true)
+        expect(lowering.diagnostic_messages.len()).to_equal(0)
