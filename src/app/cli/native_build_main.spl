@@ -665,9 +665,16 @@ fn _native_build_default_inprocess_worker_v1(_args: [text]) -> i64:
 # The directory itself is owned by the local outer invocation, never by env.
 var _native_build_private_closure_unconfirmed_v1: bool = false
 
-fn native_build_private_closure_note_exit_v1(raw: i64, stderr: text):
+# Whether a worker exit leaves its private-closure join unconfirmed. Decided by
+# the exit status alone: the wrapper's `[TIMEOUT:` marker only means a timeout
+# together with code -1 (same rule as the abnormal-exit report), so worker
+# stderr that merely contains that text must not flip a normal exit.
+pub fn native_build_private_closure_exit_unconfirmed_v1(raw: i64) -> bool:
     val code = native_build_normalize_exit_code(raw)
-    if code == -1 or code == -2 or code == 124 or stderr.contains("[TIMEOUT:"):
+    code == -1 or code == -2 or code == 124
+
+fn native_build_private_closure_note_exit_v1(raw: i64):
+    if native_build_private_closure_exit_unconfirmed_v1(raw):
         _native_build_private_closure_unconfirmed_v1 = true
 
 var _native_build_inprocess_worker_registered_v1: bool = false
@@ -3061,7 +3068,7 @@ pub fn native_build_relaunch_past_ice_crashes(worker_bin: text, relaunch_args: [
     env_set("SIMPLE_ICE_SKIP_MODULES", skip_after)
     ice_boundary_begin_run()
     val (next_stdout, next_stderr, next_code) = process_run_timeout_live(worker_bin, relaunch_args, timeout_ms)
-    native_build_private_closure_note_exit_v1(next_code as i64, next_stderr)
+    native_build_private_closure_note_exit_v1(next_code as i64)
     native_build_relaunch_past_ice_crashes(worker_bin, relaunch_args, timeout_ms,
         retries_left - 1, next_stdout, next_stderr, next_code)
 
@@ -3417,7 +3424,7 @@ fn _run_native_build_worker_request_v1(
         val (group_stdout, group_stderr, group_code) =
             process_run_timeout_live(simple_bin, worker_args,
                 native_build_timeout_ms(args))
-        native_build_private_closure_note_exit_v1(group_code as i64, group_stderr)
+        native_build_private_closure_note_exit_v1(group_code as i64)
         native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_WORKER", prior_worker)
         if group_code != 0:
             eprint "error: grouped native child exited {group_code}"
@@ -3734,7 +3741,7 @@ fn _run_native_build_worker_request_v1(
             if phase_profile_sink != "":
                 val _ = file_append(phase_profile_sink, "native-build:worker-launch\n")
             val (attempt_stdout, attempt_stderr, attempt_code) = process_run_timeout_live(simple_bin, worker_args, worker_timeout_ms)
-            native_build_private_closure_note_exit_v1(attempt_code as i64, attempt_stderr)
+            native_build_private_closure_note_exit_v1(attempt_code as i64)
             val (relaunch_stdout, relaunch_stderr, relaunch_code) = native_build_relaunch_past_ice_crashes(
                 simple_bin, worker_args, worker_timeout_ms,
                 ice_crash_retry_budget(), attempt_stdout, attempt_stderr, attempt_code)
