@@ -1,0 +1,39 @@
+# Native diagnostic of the active package.lock.sdn codec used by pkg/spm install.
+# The legacy app.spm.lockfile reader is not the active install owner.
+use app.pkg.lock.{LockEntry, LockFile, generate_lock_content, parse_lock}
+
+fn main() -> i64:
+    val git_entry = LockEntry(name: "library", version: "1.0", source_type: "git",
+        git_url: "D:/publisher repos/a#b",
+        git_commit: "0123456789abcdef0123456789abcdef01234567", path: "")
+    val path_entry = LockEntry(name: "local-tool", version: "2.1", source_type: "path",
+        git_url: "", git_commit: "", path: "../local tool")
+    val input_source = "manifest:locked fixture"
+    val encoded = generate_lock_content([git_entry, path_entry], input_source)
+    val parsed: LockFile = parse_lock(encoded).unwrap()
+    if parsed.entries.len() != 2 or parsed.input_source != input_source:
+        print "FAIL: exact lock shape or input binding"
+        return 1
+    val git_restored = parsed.find_entry("library").unwrap()
+    if git_restored.source_type != "git" or git_restored.git_url != git_entry.git_url or
+            git_restored.git_commit != git_entry.git_commit or git_restored.version != git_entry.version:
+        print "FAIL: quoted Git source, commit or version drift"
+        return 2
+    val path_restored = parsed.find_entry("local-tool").unwrap()
+    if path_restored.source_type != "path" or path_restored.path != path_entry.path or path_restored.version != path_entry.version:
+        print "FAIL: local path or version drift"
+        return 3
+    if generate_lock_content(parsed.entries, parsed.input_source) != encoded:
+        print "FAIL: canonical lock round-trip"
+        return 4
+    if not parse_lock("version: 3\npackages: {{}}\n").is_err() or
+            not parse_lock("version: 2\n").is_err() or
+            not parse_lock("version: 2\npackages: false\n").is_err():
+        print "FAIL: invalid schema or packages shape"
+        return 5
+    val duplicate = "version: 1\npackages:\n    library: 1.0.0\n    library: 2.0.0\n"
+    if not parse_lock(duplicate).is_err():
+        print "FAIL: duplicate lock identity"
+        return 6
+    print "PASS active package lock codec: exact Git and path inputs, canonical roundtrip, schema and duplicate rejection"
+    0
