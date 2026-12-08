@@ -24,7 +24,8 @@ The four outline kinds are deliberately excluded from the core-wire denominator.
 
 The [SDN source inventory](completion_s1_frontend_source_routes_2026-12-09.sdn)
 also records 31 selected frontend source files (file basenames beginning
-parser, lexer or frontend), 172 distinct lexical parse/lex/tokenize declaration
+parser, lexer or frontend), including 17 files with zero selected route
+declarations; 172 distinct lexical parse/lex/tokenize declaration
 names, and 1,335 exact literal name/path reference pairs in the selected compiler
 tests and language requirements/guides. Of those pairs, 1,333 are tests and
 two are documents; 79 route names have at least one literal reference, 93
@@ -113,9 +114,31 @@ with dest.open('w') as out:
  def table(name,header,rows):
   out.write(name+' |'+', '.join(header)+'|\n')
   for row in rows:out.write('    '+', '.join(map(q,row))+'\n')
+ table('selected_sources',['path','blob','declaration_count'],[(p,blob(p),sum(r[0]==p for r in routes)) for p in files])
  table('token_sources',['path','blob'],[(token_path,blob(token_path)),(enum_path,blob(enum_path))])
  table('token_map',['code','wire_constant_names','enum_kind','forward_kind','reverse_kind','scope'],[(v,','.join(c.get(v,[])),e[v],f[v],g[v],'core-wire' if v in c else 'outline-only') for v in sorted(e)])
  table('route_declarations_by_source',['path','blob','line','name','declaration_line'],routes)
  table('literal_route_references',['name','path','first_line','occurrences','kind'],sorted(refs))
 print('source files',len(files),'routes',len(routes),'references',len(refs),'test pairs',sum(x[-1]=='test' for x in refs),'doc pairs',sum(x[-1]=='document' for x in refs),'linked routes',len({x[0] for x in refs}),'wire',len(c),'enum',len(e),'aliases',sum(map(len,c.values()))-len(c))
 ```
+
+## Executed standalone native diagnostic
+
+Source fixture and SSpec candidate pin:
+`01c7e809051b6507a10b9d3a7ca89334181aee86`. The already admitted
+attempt-4 native compiler SHA-256
+`5113610940bf2fc94e281a7a19d63059b4997d86a552476ca5795861e82d4e20`
+built the standalone probe with exit 0. Binary SHA-256:
+`b70dcecd23681f8af297d7e8041cc3caee0a544ae8018666cda1ca36e78fb23d`.
+Actual process exit 0 printed
+`PASS token_wire_map_native_probe: 145 core wire codes + 4 outline kinds, both directions`.
+It checked all 149 pairs in both directions (298 mapping comparisons),
+plus denominator and unknown-code fallback. Output SHA-256:
+`3d37b1d59d158916018b779f299d174c65b724ac21594940456415bcf1014aaa`.
+Build log SHA-256:
+`a0a6b6f94ce821bc00fb91fa34adaafb0948e8913eb31f1c15ae536ef3abd5ff`.
+
+This is actual execution of the mapping functions, not a full installed SDK
+or test-runner SSpec verdict. The SSpec and probe source are unchanged by
+the selected-files inventory correction. Lexer emission, edition semantics,
+other execution modes and generated reference coverage remain open.
