@@ -144,11 +144,8 @@ impl<'a> MirLowerer<'a> {
             | HirExprKind::Nil
             | HirExprKind::Array(_)
             | HirExprKind::Dict(_) => return Some("the callee is a literal value, not a function"),
-            // HIR types a lambda, and a local bound to one, with the lambda
-            // BODY's type (`val f = \: 7` makes `f` an i64 local), so the
-            // type checks below cannot tell them apart from scalars.
-            HirExprKind::Lambda { .. } => return None,
-            HirExprKind::Local(idx) if self.closure_holding_locals.contains(idx) => return None,
+            // A lambda, and every local, slot or arm holding one, is
+            // function-typed in HIR (todo 1110), so its type decides.
             _ => {}
         }
         non_callable_type_reason(self.type_registry?, callee.ty)
@@ -1543,9 +1540,7 @@ impl<'a> MirLowerer<'a> {
 }
 
 /// Why a value of type `ty` cannot be called, or `None` when it may be.
-/// Shared with `compute_closure_holding_locals`, which must judge "provably
-/// not a closure" with exactly this list.
-pub(super) fn non_callable_type_reason(registry: &crate::hir::TypeRegistry, ty: TypeId) -> Option<&'static str> {
+fn non_callable_type_reason(registry: &crate::hir::TypeRegistry, ty: TypeId) -> Option<&'static str> {
     match registry.get(ty) {
         Some(HirType::Tuple(_) | HirType::LabeledTuple(_)) => {
             Some("the callee is a tuple/unit value, not a function")

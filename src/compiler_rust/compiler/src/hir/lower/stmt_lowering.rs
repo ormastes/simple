@@ -4211,12 +4211,13 @@ impl Lowerer {
     /// tuple/collection value: a later `f()` would be an indirect call through
     /// a non-pointer. MIR lowering rejects such a call only when the CALLEE is
     /// typed non-callable, which a function-typed local never is.
-    /// Nil stays allowed (it is the optional-callback idiom), and `unsafe`
-    /// code and script functions keep the untyped write, as for value joins.
     ///
     /// Owner decision 2026-12-08 ("like Rust", todo 1110): the local has ONE
     /// function type. Writing a function of a different signature (arity,
     /// parameter or result types) into it is the same E1003 type mismatch.
+    /// This is the only guard left (MIR's closure-local workaround is gone),
+    /// so it holds in `unsafe` code and scripts too; only `nil` is still
+    /// accepted inside `unsafe` (nil is unsafe-only).
     fn reject_scalar_into_function_local(
         &self,
         target: &HirExpr,
@@ -4230,10 +4231,6 @@ impl Lowerer {
         let Some((target_params, target_ret)) = self.known_fn_signature(target) else {
             return Ok(());
         };
-        let script_fn = crate::hir::lower::lowerer::entry_script_mode() && self.current_function_owner.is_none();
-        if ctx.unsafe_depth > 0 || script_fn {
-            return Ok(());
-        }
         let name = ctx.locals.get(idx).map(|l| l.name.as_str()).unwrap_or("<local>");
         if let Some((params, ret)) = self.known_fn_signature(value) {
             let mut visited = std::collections::HashSet::new();
@@ -4275,6 +4272,7 @@ impl Lowerer {
             return Ok(());
         }
         let found = match self.module.types.get(value.ty) {
+            Some(HirType::Nil) if ctx.unsafe_depth == 0 => "a nil",
             Some(HirType::Int { .. }) => "an integer",
             Some(HirType::Float { .. }) => "a float",
             Some(HirType::Bool) => "a bool",

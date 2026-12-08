@@ -550,6 +550,24 @@ impl Lowerer {
         labels: (&str, &str),
         ctx: &FunctionContext,
     ) -> LowerResult<()> {
+        // A `nil` VALUE arm (not a `return`) beside a function arm would be
+        // called through nil later; nil is unsafe-only, so safe code may not
+        // put it in a function-valued slot (todo 1110).
+        // (Lambda and local arms: the shapes MIR's removed closure-local
+        // guard refused; a named function value beside nil was never judged.)
+        let fn_arm = |arm: &HirExpr| {
+            matches!(arm.kind, HirExprKind::Lambda { .. } | HirExprKind::Local(_))
+                && matches!(self.module.types.get(arm.ty), Some(HirType::Function { .. }))
+        };
+        let nil_value_arm = |arm: &HirExpr| arm.ty == TypeId::NIL && !hir_expr_definitely_returns(arm);
+        if ctx.unsafe_depth == 0
+            && ((fn_arm(then_arm) && nil_value_arm(else_arm)) || (nil_value_arm(then_arm) && fn_arm(else_arm)))
+        {
+            return Err(LowerError::Unsupported(format!(
+                "{LOWERING_TYPE_ERROR_TAG} type mismatch: value arms disagree: one arm is a function and the other \
+                 is `nil`, which is not callable (nil is allowed only inside `unsafe`)"
+            )));
+        }
         if hir_arm_yields_no_value(then_arm) || hir_arm_yields_no_value(else_arm) {
             return Ok(());
         }
@@ -583,16 +601,20 @@ impl Lowerer {
         let both_concrete = hir_value_is_concrete(then_arm) && hir_value_is_concrete(else_arm);
         let (then_hollow, else_hollow) = (hir_hollow_literal_depth(then_arm), hir_hollow_literal_depth(else_arm));
         let hollow = [then_hollow, else_hollow].into_iter().flatten().min();
-        let disagree = a != b
-            || (both_concrete && self.join_types_disagree(then_arm.ty, else_arm.ty, hollow))
-            || (a == JOIN_FN && !self.fn_types_agree(then_arm.ty, else_arm.ty));
+        // A function arm joined with a scalar or with a function of another
+        // signature is not exempt for `unsafe` code or scripts: the joined
+        // slot is called through its one declared signature (todo 1110).
+        let fn_mismatch = (a == JOIN_FN || b == JOIN_FN) && (a != b || !self.fn_types_agree(then_arm.ty, else_arm.ty));
+        let disagree = fn_mismatch
+            || a != b
+            || (both_concrete && self.join_types_disagree(then_arm.ty, else_arm.ty, hollow));
         // A nested hollow then-arm (`[[]]`) defers to its concrete sibling, as a
         // plain `[]` already does in the callers.
         if !disagree && a == b && then_hollow.is_some_and(|d| d > 1) && else_hollow.is_none() {
             *ty = else_arm.ty;
         }
         let script_fn = crate::hir::lower::lowerer::entry_script_mode() && self.current_function_owner.is_none();
-        if !disagree || ctx.unsafe_depth > 0 || script_fn {
+        if !disagree || ((ctx.unsafe_depth > 0 || script_fn) && !fn_mismatch) {
             return Ok(());
         }
         let mut site = format!("`{}`", self.current_function_name.as_deref().unwrap_or("<module>"));

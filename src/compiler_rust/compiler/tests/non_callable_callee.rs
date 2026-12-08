@@ -313,3 +313,14 @@ fn labeled_tuple_lambda_elements_are_callable() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// With MIR's closure-local workaround (todo 1107) deleted, HIR is the only
+/// guard: a nil or scalar that would end up called through a lambda local is
+/// still a compile error, in `unsafe` code too for scalars (nil alone stays
+/// allowed there).
+#[test]
+fn nil_or_unsafe_scalar_in_a_lambda_slot_is_a_type_mismatch() {
+    assert_type_mismatch("fn main() -> i64:\n    var f = \\: 1\n    f = nil\n    f()\n");
+    assert_type_mismatch("fn main() -> i64:\n    val c = true\n    val f = if c: \\: 1 else: nil\n    f()\n");
+    assert_type_mismatch("fn main() -> i64:\n    unsafe:\n        var f = \\: 1\n        f = 5\n    0\n");
+}

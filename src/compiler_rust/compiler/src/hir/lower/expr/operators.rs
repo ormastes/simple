@@ -312,6 +312,13 @@ impl Lowerer {
             // it decoded the raw 0/1 as a heap handle ("nil"/"0"). Branching
             // still worked, which is why this hid behind `if x not in y`.
             ast::BinOp::And | ast::BinOp::Or | ast::BinOp::Is | ast::BinOp::In | ast::BinOp::NotIn => TypeId::BOOL,
+            // `x |> f` is `f(x)`: its type is f's result, not the operand's
+            // (`3 |> mk` where `mk` returns a closure is function-typed, so a
+            // local bound to it stays callable -- todo 1110).
+            ast::BinOp::PipeForward => match self.module.types.get(right_hir.ty) {
+                Some(HirType::Function { ret, .. }) => *ret,
+                _ => left_hir.ty,
+            },
             // `u8 << n` / `u16 << n` promote to a 64-bit int (as the
             // interpreter does); typing it as the narrow LHS truncated `b0 << 8` to 0.
             ast::BinOp::ShiftLeft if matches!(left_hir.ty, TypeId::U8 | TypeId::U16) => TypeId::I64,
