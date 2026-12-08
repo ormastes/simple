@@ -54,4 +54,53 @@ pub fn t32_bind_op(session_id: text, core: text, owner_incarnation: i64) -> Resu
             return Err("wrong_core: {core} not in session {session_id}")
     Err("not_found: session {session_id}")
 
-export T32OpBinding, t32_bind_op, t32_area_cursor_advance, t32_area_setup_ready
+export T32OpBinding, t32_bind_op, t32_area_cursor_advance, t32_area_setup_ready, T32WorkerOp, t32_lifecycle_verb, t32_lifecycle_run
+# T32 session worker (M4): lifecycle ops (W3).
+# Design: doc/05_design/app/t32_session_worker/design.md
+# Pure module: target commands go through the injected exec seam
+# fn(text) -> (text, i64), same shape as bridge_exec.
+
+pub enum T32WorkerOp:
+    Select
+    Continue
+    Close
+    Detach
+    Reset
+    Observe
+
+pub fn t32_lifecycle_verb(op: T32WorkerOp) -> text:
+    match op:
+        T32WorkerOp.Select: "core.select"
+        T32WorkerOp.Continue: "go"
+        T32WorkerOp.Close: "session.close"
+        T32WorkerOp.Detach: "session.detach"
+        T32WorkerOp.Reset: "system.reset"
+        T32WorkerOp.Observe: "observe"
+
+# Run a lifecycle op. Close releases the lease only (no target command).
+# Reset needs yes, and in agent mode also an explicit policy allowance.
+pub fn t32_lifecycle_run(op: T32WorkerOp, yes: bool, agent_mode: bool, policy_allows_reset: bool, exec: fn(text) -> (text, i64)) -> Result<text, text>:
+    match op:
+        T32WorkerOp.Close:
+            Ok("lease released")
+        T32WorkerOp.Detach:
+            val r = exec("SYStem.Mode NoDebug")
+            if r.1 != 0:
+                return Err("detach failed: " + r.0)
+            Ok("SYStem.Mode NoDebug; lease released")
+        T32WorkerOp.Reset:
+            if not yes:
+                return Err("reset requires --yes")
+            if agent_mode and not policy_allows_reset:
+                return Err("reset refused in agent mode: no policy allows it")
+            val r = exec("SYStem.Up")
+            if r.1 != 0:
+                return Err("reset failed: " + r.0)
+            Ok("SYStem.Up")
+        T32WorkerOp.Continue:
+            val r = exec("Go")
+            if r.1 != 0:
+                return Err("continue failed: " + r.0)
+            Ok("go")
+        _:
+            Err("op has no lifecycle action: " + t32_lifecycle_verb(op))
