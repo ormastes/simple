@@ -1,0 +1,95 @@
+# Regression spec: queued SPL-UNIT-006 conflicts survive a reclaimed transient scope.
+# A parse-cache hit replays a module's conflicts with
+# unit_constraint_requeue_conflicts (frontend.spl) INSIDE the caller's transient
+# scope, so the queue arrays grow there. unit_constraint_promote_transient_owner
+# must promote them, or they dangle after transient_scope_end.
+# @cover src/compiler/10.frontend/core/unit_constraint.spl
+
+use std.spec.*
+use compiler.core.unit_constraint.{
+    UnitConstraintPoolSnapshot,
+    unit_constraint_pool_restore,
+    unit_constraint_drain_conflicts,
+    unit_constraint_requeue_conflicts,
+    unit_constraint_conflicts_for,
+    unit_constraint_promote_transient_owner,
+    unit_constraint_promote_conflict_queue_transient_owner
+}
+use std.io_runtime.{file_read}
+
+extern fn rt_transient_array_scope_begin() -> bool
+extern fn rt_transient_array_scope_pause() -> bool
+extern fn rt_transient_array_scope_end() -> bool
+
+fn conflict_message(n: i64) -> text:
+    "SPL-UNIT-006: unit `U" + n.to_text() + "` is declared again with different bounds"
+
+# Churn a second scope so freed transient blocks are reused.
+fn churn_scope() -> bool:
+    if not rt_transient_array_scope_begin(): return false
+    var junk: [text] = []
+    var i = 0
+    while i < 512:
+        junk.push("junk-" + i.to_text() + "-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+        i = i + 1
+    val _len = junk.len()
+    rt_transient_array_scope_end()
+
+fn requeue_in_scope(owner: text) -> bool:
+    if not rt_transient_array_scope_begin(): return false
+    var messages: [text] = []
+    var i = 0
+    while i < 40:
+        messages.push(conflict_message(i))
+        i = i + 1
+    unit_constraint_requeue_conflicts(owner + "", messages)
+    val paused = rt_transient_array_scope_pause()
+    val promoted = unit_constraint_promote_transient_owner()
+    val ended = rt_transient_array_scope_end()
+    paused and promoted and ended
+
+fn fn_body(source: text, start_marker: text) -> text:
+    val parts = source.split(start_marker)
+    if parts.len() < 2: return ""
+    val tail = parts[1].split("\npub fn ")[0]
+    tail.split("\nfn ")[0]
+
+val QUEUE_CALL = "unit_constraint_promote_conflict_queue_transient_owner()"
+
+describe "unit constraint conflict queue transient ownership":
+    # Structural pins: the interpreter does not reclaim scope memory, so the
+    # behavioural examples below cannot show a dangle on their own.
+    it "promotes the conflict queue before the uninitialized-pool early return":
+        val body = fn_body(file_read("src/compiler/10.frontend/core/unit_constraint.spl"),
+            "pub fn unit_constraint_promote_transient_owner() -> bool:")
+        val before_queue = body.split(QUEUE_CALL)
+        expect(before_queue.len() >= 2).to_equal(true)
+        expect(before_queue[0].contains("if not unit_constraint_initialized")).to_equal(false)
+        expect(body.contains("if not unit_constraint_initialized")).to_equal(true)
+        expect(unit_constraint_promote_conflict_queue_transient_owner()).to_equal(true)
+
+    it "promotes the conflict queue on the parse-cache-hit (not entered) path":
+        val body = fn_body(file_read("src/compiler/10.frontend/retained_parse_owners_v1.spl"),
+            "pub fn frontend_promote_retained_parse_owners_v1(parser_entered: bool) -> bool:")
+        expect(body.contains(QUEUE_CALL)).to_equal(true)
+
+    it "keeps conflicts requeued inside a scope after the scope ends (initialized pool)":
+        val _d = unit_constraint_drain_conflicts()
+        expect(requeue_in_scope("mod/a.spl")).to_equal(true)
+        expect(churn_scope()).to_equal(true)
+        val got = unit_constraint_conflicts_for("mod/a.spl")
+        expect(got.len()).to_equal(40)
+        expect(got[0]).to_equal(conflict_message(0))
+        expect(got[39]).to_equal(conflict_message(39))
+        expect(unit_constraint_drain_conflicts().len()).to_equal(40)
+
+    it "keeps conflicts requeued inside a scope when the pool was never initialized":
+        unit_constraint_pool_restore(UnitConstraintPoolSnapshot(
+            initialized: false, names: [], predicates: [], ref_tags: [], min_texts: [], max_texts: [], owners: []
+        ))
+        val _d = unit_constraint_drain_conflicts()
+        expect(requeue_in_scope("mod/b.spl")).to_equal(true)
+        expect(churn_scope()).to_equal(true)
+        val got = unit_constraint_conflicts_for("mod/b.spl")
+        expect(got.len()).to_equal(40)
+        expect(got[17]).to_equal(conflict_message(17))

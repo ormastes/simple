@@ -73,6 +73,7 @@ use compiler.core.types.{flat_type_pools_dump, flat_type_pools_restore, flat_typ
 use compiler.core.parser.{flat_parser_state_dump, flat_parser_state_restore}
 use compiler.core.parser_decls.{flat_extend_pools_dump, flat_extend_pools_restore}
 use compiler.core.parser_decls.{flat_pending_pools_dump, flat_pending_pools_restore}
+use std.nogc_sync_mut.sffi.transient.{transient_promote}
 @unsafe(reason: "raw wall-clock timestamp ABI", capabilities: [ffi])
 extern fn rt_time_now_unix_micros() -> i64
 
@@ -1724,6 +1725,9 @@ pub fn flat_pool_import_refs_v1() -> [SpabImportRefV1]:
 # See doc/08_tracking/bug/stage2_mir_shard_flat_pool_text_len_minus1_2026-10-22.md.
 var _fab_captured_paths: [text] = []
 var _fab_captured_keys: [text] = []
+# Set when a row is recorded. The registry is process-lived; a record made
+# inside a caller-owned transient scope adds scope-born rows.
+var _fab_captured_registry_dirty_v1: bool = false
 
 pub fn flat_pool_capture_already_captured(path: text, content_key: text) -> bool:
     var i = 0
@@ -1737,6 +1741,17 @@ pub fn flat_pool_capture_record(path: text, content_key: text):
     if not flat_pool_capture_already_captured(path, content_key):
         _fab_captured_paths = _fab_captured_paths.push(path)
         _fab_captured_keys = _fab_captured_keys.push(content_key)
+        _fab_captured_registry_dirty_v1 = true
+
+# A paused owner that discards its parse promotes the rows it added (see
+# _fab_captured_registry_dirty_v1). A no-op when nothing was recorded.
+# reason: runtime promotion success flag, same contract as the other *_promote_transient_owner fns
+@allow(primitive_api)
+pub fn flat_pool_capture_registry_promote_transient_owner_v1() -> bool:
+    if not _fab_captured_registry_dirty_v1: return true
+    val ok = transient_promote(_fab_captured_paths) and transient_promote(_fab_captured_keys)
+    if ok: _fab_captured_registry_dirty_v1 = false
+    ok
 
 var _fab_capture_arm_tag: text = ""
 

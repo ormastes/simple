@@ -2,7 +2,7 @@
 
 - **Date:** 2026-12-07
 - **Severity:** high. The P4a Stage-4 build OOMs at 51 GB. The owner rule is that a build over 6 GB RSS is a bug.
-- **Status:** root cause found (2026-12-08, §0). Fix PR open: native-build opens its BuildCache with an empty `.tldr` companion root. **Owner decision pending**: this turns macro RR off for native-build again. The fix is emulated on the real builder; it is not verified on a rebuilt builder (that needs a P4a rebuild).
+- **Status:** root cause found (2026-12-08, §0). Workaround landed (#15285): native-build opens its BuildCache with an empty `.tldr` companion root, so macro RR is off in native-build. Mechanism fix in review (`work/emit-parse-free-20261208`, §0 "Emit release"): the emit now runs in a transient scope it owns. The root stays unbound in native-build until an RSS run on a rebuilt builder shows the record path flat (pending the free build slot after P4b). Plain-mode growth (§5) is open.
 - **Area:** in-process MIR lowering and staged codegen in the `native-build` process (`SIMPLE_NATIVE_GO_TO_END=1` lane). Runtime raw-block registries.
 
 ## 0. Root cause (2026-12-08)
@@ -50,13 +50,34 @@ what the old builder did. REQ-MACRO-RR-001 is unchanged, because the generic
 `build_cache_open` still binds from the env. The cost is no macro RR invalidation
 in native-build; `macro ` header edits are still caught by `source_interface_parts`.
 
-**Follow-up (not in this PR):** make the emit reclaimable, then re-enable it. The
-only in-repo discard-parse protocol
-(`driver_frozen_semantic_prerequisites_v1.spl`) needs an idle driver and ends in
-`ast_reset()` plus lexer and interner resets. The emit also reads macro facts from
-the global parser pools after the parse. So a transient-scope wrap in the middle of
-a build is not safe without a rebuilt builder to verify it. That needs a
-higher-model lane.
+**Emit release (2026-12-08, `work/emit-parse-free-20261208`).**
+`_module_artifacts_emit_impl_v1` now owns a transient scope around the parse, the
+macro projection and the publish. It follows the discard protocol of
+`driver_frozen_semantic_prerequisites_v1.spl`:
+1. `ast_prepare_persistent_owner_v1()`, then begin the scope.
+2. Parse with `parse_full_frontend_in_borrowed_scope` and do all the reads of
+   the parser pools inside the scope.
+3. Pause. Promote the result text and the process-lived owners the parse grew:
+   `frontend_promote_retained_parse_owners_v1` (as the driver does), plus two
+   owners no scoped caller promoted before. These are the flat-pool capture
+   registry (`_fab_captured_paths/_keys`, which takes a scope-born key on a cache
+   miss) and the `module_loader_resolve` memos (`resolve_module_path` for the
+   imports). Both are dirty-gated, so a clean owner is not walked.
+4. End the scope, then replace the coverage, placeholder, lexer, interner and
+   AST owners outside it, in the same order as `driver_end_transient_parse_scope`.
+
+Under a caller's live scope the emit keeps the old unscoped path, and a fresh
+companion still skips the parse before any scope opens. Pinned by
+`test/01_unit/compiler/cache/module_artifacts_emit_scope_v1_spec.spl`: the scoped
+branch is taken, the bytes match the unscoped path, emits do not poison each
+other, and the fallback leaves a foreign scope intact. It was red 1/3 before the
+change and green 3/3 after. That spec ran on the seed interpreter, which does
+not prove native reclamation.
+
+Residual retention, from code reading: `parser_promote_transient_owners` keeps
+one file's parser, type, decl and pending pools alive at each scope end. The
+driver's own per-file parse does the same. Whether that is small enough to
+rebind the root is what the pending RSS run decides.
 
 **rel7c stop-gap (unmeasured, not applied):** relaunch without
 `SIMPLE_FRONTEND_CACHE_DIR`.
@@ -149,6 +170,7 @@ So the regression is **not** a new large table. It is in sub-128 MiB allocations
 - `SIMPLE_MIR_SHARD_WORKER_KB` is priced only for MIR shard workers: `src/app/cli/native_build_main.spl:2123-2134` and `src/app/cli/file_worker_pool_refusal.spl:236-238`.
 - `SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB` is read in the staged lane only at `src/compiler/80.driver/driver_aot_codegen_pool_v1.spl:207-208`, to size the llc pool (`native_codegen_pool_workers_v1`).
 - Nothing compares the process's own RSS against that budget. rel7 printed `budget_kib=25165824 resident_kib=50266756` and kept going until the cgroup OOM-killed it at 51.3 GB.
+- Re-checked 2026-12-08 at `eab83452e14`, and the four points above still hold. `budget_kib` and `resident_kib` are only inputs to `native_codegen_admission_summary_v1` and the llc pool size (`native_codegen_pool_v1.spl`). The per-file pool (`run_file_worker_pool_v1`, which `native_build_unit_pool_entered_v1` marks) prices its children with `file_worker_pool_live_unit_*_budget_kb_v1` at admission; that sets how many children to spawn, not when to stop one. The only self-probe in the tree is the MIR fork child's `native_mir_fork_budget_cap_v1` (`/proc/self/smaps_rollup`, which stops claims when over budget). Neither the in-process staged lane nor a file-worker child has one. Adding one is an owner decision: a fail-closed abort would stop every build that is over the cap today. It is not done here.
 
 ## Applying a fix to the running rel7
 
@@ -165,7 +187,41 @@ A stop-gap that does not raise caps is a smaller closure per process: `--compile
 1. Done (2026-12-08): the runtime objcache is cleared (§0, hand-linked hybrid).
 2. Done (2026-12-08): knob bisection -> `SIMPLE_FRONTEND_CACHE_DIR` -> `.tldr` emit (§0).
 3. Catch sub-128 MiB growth: `break rt_persistent_raw_register` with a hit counter per caller, sampled during `phase=native_staged`. Walk the frame-pointer chain; gdb's unwinder stops at the first Simple frame.
-4. Separately, from the 6 GB rule: both builders grow about 15–18 MB per module in plain mode, and `process_ops.spl` lowering alone takes +829 MiB on both.
+4. Separately, from the 6 GB rule: both builders grow about 15–18 MB per module in plain mode, and `process_ops.spl` lowering alone takes +829 MiB on both. See §5.
+
+## 5. Plain-mode growth (no frontend cache): code reading, 2026-12-08
+
+Not measured: a heavy bootstrap held the host. What the code says:
+
+- **Unscoped allocation is permanent.** The runtime has no collector
+  (`build_cache_persist`'s comment in `incremental.spl` says so). Every
+  `rt_alloc` made outside a transient scope lives until an explicit `rt_free`.
+  Per-module work that runs outside the MIR module scope therefore accumulates.
+  That work includes the §3 "between modules" segment (residency reload and
+  staged-codegen flush) and the capsule admission and record path in
+  `driver_aot_native_output.spl`.
+- **The 512 MiB table is a count of small leaks, not a big buffer.**
+  `persistent_raw_registry_impl.h` uses 16-byte slots and doubles at 70% load
+  (live plus tombstones). It purges tombstones in place only while live entries
+  are under 60%, and it never shrinks. A 512 MiB table is 2^25 slots, so the
+  previous 2^24 table held at least ~10M live, unscoped, unfreed `rt_alloc`
+  blocks when it doubled. The growth is millions of small blocks.
+- **Most likely source of those blocks: by-value struct copies.**
+  `native_struct_arg_per_call_leak_2026-12-01.md` lists what the pure-Simple
+  twin now frees: non-escaping parameter copies, and returns that the caller
+  drops or only reads fields of. Result/Option-wrapped struct returns (#W) are
+  still freed only by the seed. The compiler code is mostly
+  `Result<..>`/`T?`-returning, so every such call made outside a module scope
+  leaks one box. `host_input_byte_v1` (§4) is the same class, per byte.
+- **Ruled out by reading:** `FileFingerprint.from_file` hashes in the runtime
+  (`rt_file_hash_sha256`, with no text copy). `build_cache_persist` is already
+  scoped. The native `update_entry` sites pass `dependencies = []`, so
+  `dep_iface_gate_record_v2` does no per-dependency work.
+
+Next measurement, to confirm or kill the hypothesis: count
+`rt_persistent_raw_register` hits by caller between `s5_scope_end` and the next
+`p0_start` (step 3). If struct boxes dominate, the fix is the #W port to the
+pure-Simple twin (`returned_struct_free_v1.spl`) rather than more scopes.
 
 ## Repro
 

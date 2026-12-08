@@ -16,6 +16,7 @@
 
 extern fn rt_transient_heap_promote<T>(value: T) -> bool
 extern fn rt_array_free<T>(array: [T])
+use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
 
 var unit_constraint_initialized: bool = false
 var unit_constraint_names: [text] = []
@@ -83,9 +84,12 @@ fn _unit_constraint_promote_i64(root: [[i64]]) -> bool:
 
 # @allow(primitive_api) frontend unit pool API: transient owner promotion returns status bool like sibling registries
 pub fn unit_constraint_promote_transient_owner() -> bool:
+    # The conflict queue is filled without initializing the pool (a parse-cache
+    # hit replays it via unit_constraint_requeue_conflicts), so promote it first.
+    val queue_ok = unit_constraint_promote_conflict_queue_transient_owner()
     if not unit_constraint_initialized:
-        return true
-    var promoted = true
+        return queue_ok
+    var promoted = queue_ok
     promoted = _unit_constraint_promote_text([unit_constraint_names]) and promoted
     promoted = _unit_constraint_promote_text([unit_constraint_predicates]) and promoted
     promoted = _unit_constraint_promote_i64([unit_constraint_ref_tags]) and promoted
@@ -177,6 +181,17 @@ pub fn unit_constraint_conflicts_for(owner: text) -> [text]:
             out.push(unit_constraint_conflicts[i])
         i = i + 1
     out
+
+# The queue outlives the transient parse scope it may grow in (a cache hit
+# requeues inside the caller's scope); promote it with the other owners.
+# @allow(primitive_api) frontend unit pool API: transient owner promotion returns status bool like sibling registries
+pub fn unit_constraint_promote_conflict_queue_transient_owner() -> bool:
+    # No live scope: nothing is transient, nothing to promote.
+    if transient_array_scope_state_v1() == 0:
+        return true
+    var promoted = _unit_constraint_promote_text([unit_constraint_conflicts])
+    promoted = _unit_constraint_promote_text([unit_constraint_conflict_owners]) and promoted
+    promoted
 
 # Re-queue conflicts restored from a parse-cache entry under `owner`.
 pub fn unit_constraint_requeue_conflicts(owner: text, messages: [text]):
@@ -517,6 +532,7 @@ pub fn unit_constraint_eval_literal(predicate: text, literal: text) -> i64:
     unit_constraint_eval(predicate, v)
 
 export UnitConstraintPoolSnapshot, unit_constraint_pool_save, unit_constraint_pool_restore, unit_constraint_promote_transient_owner
+export unit_constraint_promote_conflict_queue_transient_owner
 export unit_constraint_pool_reset, unit_constraint_find, unit_constraint_register, unit_constraint_count
 export unit_constraint_predicate, unit_constraint_ref_tag, unit_constraint_min_text, unit_constraint_max_text
 export unit_range_predicate, unit_constraint_violation_message

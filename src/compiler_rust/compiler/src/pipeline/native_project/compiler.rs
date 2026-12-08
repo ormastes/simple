@@ -905,12 +905,11 @@ pub(crate) fn compile_file_to_object(
     drop(pipeline);
 
     // MIR
-    // Freestanding and WASM runtimes do not define the `[i64]` word lane.
-    let signed_word_lane = !target.is_baremetal() && !target.is_wasm();
+    let (signed_word_lane, array_push_returns_header) = crate::mir::target_lowering_abi(&target);
     let mut mir = crate::mir::lower_to_mir_with_global_trait_impls_and_word_lane(
         &hir,
         imports.trait_impls.as_ref(),
-        target.array_push_returns_header(),
+        array_push_returns_header,
         signed_word_lane,
     )
     .map_err(|e| format!("{}: mir: {e}", file_path.display()))?;
