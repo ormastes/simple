@@ -12907,6 +12907,8 @@ SPL_ARRAY_OWNER_WEAK int64_t rt_array_bytes_store_checked(int64_t value, const u
 
 #undef SPL_ARRAY_OWNER_WEAK
 
+#include "runtime_crypto_sffi_v2_impl.h"
+
 int64_t rt_array_get(SplArray* a, int64_t idx) {
     RtCoreArray* array = rt_core_array_ptr_hot(a);
     if (!array) return 3;
