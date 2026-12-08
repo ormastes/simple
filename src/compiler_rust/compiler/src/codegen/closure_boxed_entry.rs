@@ -503,7 +503,7 @@ fn box_result(
     }
 }
 
-fn coerce(
+pub(crate) fn coerce(
     b: &mut FunctionBuilder,
     val: cranelift_codegen::ir::Value,
     want: types::Type,

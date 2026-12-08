@@ -752,3 +752,34 @@ seed does not run this dispatch, so a seed control does not rule it out.
 To see the real owner, use gdb with a breakpoint on
 `compiler.backend.interpreter_run_abi.interpreter_run_abi` and
 `write(1, rt_string_data($x1), rt_string_len($x1))`.
+
+## Seed JIT closure calls: f64 boxing and the raw fast path (2026-12-09)
+
+Every seed-JIT indirect call enters a closure through `L$boxed`
+(`codegen/closure_boxed_entry.rs`, all-`RuntimeValue` ABI). So an f64
+argument or result costs one `rt_value_float` `HeapFloat` per crossing (measured: +2 live
+HeapFloat per call, none freed during the run). For example,
+`var f: fn(f64) -> f64` called 1e7 times took 6.1 s and 640 MB, while the
+same i64 loop took 0.15 s and 30 MB. `compile_indirect_call`
+(`codegen/instr/closures_structs.rs`) now compares `rt_closure_func_ptr`
+with the `L$boxed` address of each lambda this function creates with EXACTLY
+the call's f64/i64, f64-crossing signature (`float_closure_creates`, at
+most 4). On a match it calls the body `L` raw; otherwise it takes the boxed
+door. Measured after the fix: 0.12 s and 29.5 MB, flat in N.
+
+Traps:
+- A static `fn(f64)` slot does not prove the body was compiled with f64.
+  An open lambda can sit in a typed slot (#15600), so only a pointer match
+  may pick the raw ABI.
+- The inliner (`mir_inline.rs`) substitutes captures by `Copy` of the
+  parent's i64-typed capture load. A float read of a capture then reached
+  float math as an integer: `\x: x * k` with `k = 0.5` returned
+  0.2 * bits(0.5) = 9.2e17. Lambdas whose body reads a capture as f32/f64
+  are therefore not inlined; they stay a direct call.
+- An unannotated lambda local (`var f = \x: x - k`) is `any`. MIR itself boxes
+  three floats per call, and nothing at the ABI fixes that. See
+  `doc/08_tracking/bug/jit_open_lambda_local_f64_boxes_per_call_2026-12-09.md`.
+
+Pinned by `compiler/tests/f64_lambda_call_no_box.rs`
+(`rt_heap_live_count_by_kind(Float)` delta, plus interpreter/JIT parity over
+NaN, -0.0, inf and 0.1).
