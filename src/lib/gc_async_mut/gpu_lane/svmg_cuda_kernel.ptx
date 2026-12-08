@@ -939,3 +939,119 @@ L_DBG_SAVE_CALLS_LOOP:
 L_RETURN:
     ret;
 }
+
+// ----------------------------------------------------------------------
+// SVM-G Resident Ring-Polling Kernel (design S5.3 / Todo #908).
+//
+// Polls an 8-slot CommandRing in mapped host memory (`ring_ptr`) paired
+// with a mapped host arena (`arena_ptr`) using system-scope acquire/release
+// operations (`ld.acquire.sys` / `st.release.sys`) so host writes become
+// visible to the running GPU thread without relaunching per command.
+//
+// CommandRing slot i in 0..7 at byte offset i * 8:
+//   +0: sgp_offset (u32) -- mapped arena offset, or 0xFFFFFFFF (SGP_OFFSET_SHUTDOWN)
+//   +4: doorbell   (u32) -- 0x0000DEAD (DOORBELL_RUNG), cleared to 0 on ack
+//
+// Mapped proof / status words in `arena_ptr` (when arena_ptr != 0):
+//   +0x8000: sentinel (u32)  -- 0xCAFE0000 | (completed & 0xFFFF), or 0xDEAD0000 on timeout
+//   +0x8004: completed (u32) -- non-shutdown commands processed
+//   +0x8008: last_tag  (u32) -- 32-bit word read from [arena_ptr + sgp_offset]
+//   +0x800C: last_off  (u32) -- last non-shutdown sgp_offset processed
+// ----------------------------------------------------------------------
+.visible .entry svmg_resident_loop(
+    .param .u64 ring_ptr,
+    .param .u64 arena_ptr,
+    .param .u32 max_polls
+)
+{
+    .reg .pred %p<10>;
+    .reg .b32  %r<24>;
+    .reg .b64  %rd<12>;
+
+    mov.u32 %r1, %tid.x;
+    mov.u32 %r2, %ctaid.x;
+    or.b32  %r3, %r1, %r2;
+    setp.ne.u32 %p1, %r3, 0;
+    @%p1 bra L_RES_EXIT;
+
+    ld.param.u64 %rd1, [ring_ptr];
+    ld.param.u64 %rd2, [arena_ptr];
+    ld.param.u32 %r10, [max_polls];
+
+    cvta.to.global.u64 %rd3, %rd1;
+    mov.u64 %rd4, 0;
+    setp.ne.u64 %p2, %rd2, 0;
+    @%p2 cvta.to.global.u64 %rd4, %rd2;
+
+    mov.u32 %r11, 0;
+    mov.u32 %r12, 0;
+    mov.u32 %r13, 0;
+    mov.u32 %r14, 0x0000DEAD;
+    mov.u32 %r15, 0xFFFFFFFF;
+
+L_RES_POLL_ROUND:
+    setp.eq.u32 %p3, %r10, 0;
+    @%p3 bra L_RES_SCAN_SLOTS;
+    setp.ge.u32 %p4, %r11, %r10;
+    @%p4 bra L_RES_TIMEOUT;
+
+L_RES_SCAN_SLOTS:
+    mov.u32 %r4, 0;
+L_RES_SLOT_LOOP:
+    setp.ge.u32 %p5, %r4, 8;
+    @%p5 bra L_RES_NEXT_ROUND;
+
+    mul.wide.u32 %rd5, %r4, 8;
+    add.u64 %rd5, %rd3, %rd5;
+    ld.acquire.sys.global.u32 %r5, [%rd5+4];
+    setp.ne.u32 %p6, %r5, %r14;
+    @%p6 bra L_RES_NEXT_SLOT;
+
+    ld.global.u32 %r6, [%rd5+0];
+    setp.eq.u32 %p7, %r6, %r15;
+    @%p7 bra L_RES_SHUTDOWN;
+
+    add.u32 %r12, %r12, 1;
+    setp.eq.u64 %p8, %rd4, 0;
+    @%p8 bra L_RES_ACK_SLOT;
+
+    cvt.u64.u32 %rd6, %r6;
+    add.u64 %rd6, %rd4, %rd6;
+    ld.acquire.sys.global.u32 %r7, [%rd6];
+    st.release.sys.global.u32 [%rd4+0x8008], %r7;
+    st.release.sys.global.u32 [%rd4+0x800C], %r6;
+    st.release.sys.global.u32 [%rd4+0x8004], %r12;
+    and.b32 %r8, %r12, 0xFFFF;
+    or.b32  %r8, %r8, 0xCAFE0000;
+    st.release.sys.global.u32 [%rd4+0x8000], %r8;
+
+L_RES_ACK_SLOT:
+    st.release.sys.global.u32 [%rd5+4], %r13;
+L_RES_NEXT_SLOT:
+    add.u32 %r4, %r4, 1;
+    bra L_RES_SLOT_LOOP;
+
+L_RES_NEXT_ROUND:
+    add.u32 %r11, %r11, 1;
+    bra L_RES_POLL_ROUND;
+
+L_RES_SHUTDOWN:
+    setp.eq.u64 %p8, %rd4, 0;
+    @%p8 bra L_RES_SHUTDOWN_ACK;
+    st.release.sys.global.u32 [%rd4+0x8004], %r12;
+    and.b32 %r8, %r12, 0xFFFF;
+    or.b32  %r8, %r8, 0xCAFE0000;
+    st.release.sys.global.u32 [%rd4+0x8000], %r8;
+L_RES_SHUTDOWN_ACK:
+    st.release.sys.global.u32 [%rd5+4], %r13;
+    bra L_RES_EXIT;
+
+L_RES_TIMEOUT:
+    setp.eq.u64 %p8, %rd4, 0;
+    @%p8 bra L_RES_EXIT;
+    mov.u32 %r9, 0xDEAD0000;
+    st.release.sys.global.u32 [%rd4+0x8000], %r9;
+
+L_RES_EXIT:
+    ret;
+}

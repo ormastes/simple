@@ -45,6 +45,8 @@ Audience: compiler and tooling engineers who maintain this spec
 
 use std.spipe.*
 use std.sffi.io.{file_read_bytes}
+use std.fs.{read_file}
+use std.nogc_sync_mut.cuda.{cuda_available}
 use std.nogc_sync_mut.io.env_ops.{env_get}
 use std.nogc_sync_mut.test_runner.gpu_mailbox.{MailboxArena, ARENA_SIZE, CMD_PUTC, CMD_EXIT, CMD_RESULT}
 use std.gc_async_mut.gpu_lane.cuda_resident_session.{
@@ -52,7 +54,7 @@ use std.gc_async_mut.gpu_lane.cuda_resident_session.{
     SGP_OFFSET_SHUTDOWN,
     WATCHDOG_UNKNOWN, WATCHDOG_DISABLED, WATCHDOG_ENABLED,
     unknown_watchdog_attr, live_watchdog_attr, resident_refusal_gate,
-    InteractiveServicer, ResidentSession}
+    InteractiveServicer, ResidentSession, run_mapped_ring_probe}
 
 val _SVMG_KERNEL_PTX: text = "src/lib/gc_async_mut/gpu_lane/svmg_cuda_kernel.ptx"
 
@@ -282,3 +284,19 @@ describe "cuda resident session -- >=3 programs through ONE resident session (Ta
 
             step("Tear down the resident session cleanly (SHUTDOWN(0x7E) slot)")
             val _shutdown_result = session.shutdown()
+
+    it "exercises svmg_resident_loop over mapped host CommandRing when CUDA is available":
+        step("Verify: mapped CommandRing round-trip via svmg_resident_loop on live CUDA device (or skip without GPU)")
+        # @req: REQ-GPU_LANE-CudaResiSess-001
+        if cuda_available():
+            val ptx_text = read_file(_SVMG_KERNEL_PTX)
+            val r = run_mapped_ring_probe(ptx_text, [64u32, 128u32], [0xCAFE1234u32, 0xBEEF5678u32], 50000000)
+            assert_true(r.ok)
+            expect(r.completed_count).to_equal(2)
+            expect(r.sentinel).to_equal(0xCAFE0002)
+            assert_true(r.shutdown_ack)
+            expect(r.echoed_tags.len()).to_equal(2)
+            expect(r.echoed_tags[0]).to_equal(0xCAFE1234u32)
+            expect(r.echoed_tags[1]).to_equal(0xBEEF5678u32)
+        else:
+            expect(cuda_available()).to_equal(false)
