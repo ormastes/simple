@@ -868,7 +868,20 @@ class PureSqlMessagingStore:
         val rows = self.rows("SELECT message_id FROM messages WHERE message_id = " + q(message_id))?
         Ok(rows.len() > 0)
 
+    # The cursor and its derived read receipts are one store mutation. A
+    # failure must not make the retry return success before receipts exist.
     me advance_cursor(room_id: text, identity_id: text, seq: i64, at: i64) -> StoreWriteResult:
+        if self.exec("BEGIN").is_err(): return failed_write("cursor_transaction_begin_failed")
+        val outcome = self.advance_cursor_in_transaction(room_id, identity_id, seq, at)
+        if not outcome.ok:
+            if self.exec("ROLLBACK").is_err(): return failed_write("cursor_transaction_outcome_uncertain")
+            return outcome
+        if self.exec("COMMIT").is_err():
+            if self.exec("ROLLBACK").is_err(): return failed_write("cursor_transaction_outcome_uncertain")
+            return failed_write("cursor_transaction_commit_failed")
+        outcome
+
+    me advance_cursor_in_transaction(room_id: text, identity_id: text, seq: i64, at: i64) -> StoreWriteResult:
         val max_rows = match self.rows("SELECT MAX(room_seq) FROM messages WHERE room_id = " + q(room_id)):
             case Ok(found): found
             case Err(reason): return failed_write(reason)
@@ -884,7 +897,7 @@ class PureSqlMessagingStore:
             case Err(reason): return failed_write(reason)
         val sql = if existing.len() == 0: "INSERT INTO room_cursors (cursor_id,room_id,identity_id,room_seq,advanced_at) VALUES (" + q(id) + "," + q(room_id) + "," + q(identity_id) + "," + seq.to_string() + "," + at.to_string() + ")" else: "UPDATE room_cursors SET room_seq = " + seq.to_string() + ", advanced_at = " + at.to_string() + " WHERE cursor_id = " + q(id)
         if self.exec(sql).is_err(): return failed_write("cursor_write_failed")
-        val message_rows = match self.rows("SELECT message_id FROM messages WHERE room_id = " + q(room_id) + " AND room_seq <= " + seq.to_string()):
+        val message_rows = match self.rows("SELECT message_id FROM messages WHERE room_id = " + q(room_id) + " AND room_seq > " + prior.to_string() + " AND room_seq <= " + seq.to_string()):
             case Ok(found): found
             case Err(reason): return failed_write(reason)
         for row in message_rows:
