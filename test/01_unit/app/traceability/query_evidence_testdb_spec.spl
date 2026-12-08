@@ -17,9 +17,10 @@ use std.common.traceability.case_events.{TraceCaseEvent}
 use std.common.traceability.run_plan.{TraceRunPlan, TracePlannedCase}
 use std.common.traceability.model.*
 use std.common.traceability.sidecar_v1.{TraceSidecarReferenceV1}
-use std.common.traceability.test_query.{TestQueryErrorKind}
-use app.test_runner_new.test_query_cli.{TestDbFilePath}
-use app.traceability.query_evidence_testdb_v1.{trace_testdb_passing_evidence_v1}
+use std.common.traceability.test_query.{TestQueryErrorKind, TestLevel, TestPlannedCaseId, TestPlannedCaseIdentity,
+    TestAttemptIdentity, TestQueryStatus, TestQualification, TestEvidenceProvenance}
+use app.test_runner_new.test_query_cli.{TestDbFilePath, open_test_db_read_only}
+use app.traceability.query_evidence_testdb_v1.{trace_testdb_passing_evidence_v1, trace_testdb_observations_v1}
 use std.common.traceability.envelope_types_v1.*
 
 val SCRATCH_DIR = "target/trace-evidence-testdb-spec"
@@ -125,6 +126,32 @@ describe "trace evidence from a TestDB file":
         # @req REQ-TRC-021
         val path = _fresh("pending.sdn")
         _save(_record_run(RunnerTestDb(db: TestDatabaseExtended.create(path), current_run_id: ""), "snapshot:one", "passed", true))
+        val owner = open_test_db_read_only(TestDbFilePath(value: path)).unwrap()
+        val runs = owner.list_runs("")
+        expect(runs.len()).to_equal(1)
+        val observations = trace_testdb_observations_v1(owner).unwrap()
+        expect(observations.len()).to_equal(2)
+        var pending_count = 0
+        var passed_count = 0
+        for obs in observations:
+            expect(obs.snapshot.value).to_equal("snapshot:one")
+            expect(obs.run_order.value).to_equal(0)
+            expect(obs.row.run_id.value).to_equal(runs[0].run_id)
+            expect(obs.row.case_key.path.value).to_equal("test/a_spec.spl")
+            expect(obs.row.level).to_equal(TestLevel.Other)
+            expect(obs.row.provenance).to_equal(TestEvidenceProvenance.UnverifiedFrameworkObservation)
+            if obs.row.case_key.name.value == "pending":
+                pending_count = pending_count + 1
+                expect(obs.row.planned_case).to_equal(TestPlannedCaseIdentity.Recorded(id: TestPlannedCaseId(value: "case-pending")))
+                expect(obs.row.attempt).to_equal(TestAttemptIdentity.Missing)
+                expect(obs.row.status).to_equal(TestQueryStatus.Pending)
+                expect(obs.row.qualification).to_equal(TestQualification.NotPass)
+            elif obs.row.case_key.name.value == "adds":
+                passed_count = passed_count + 1
+                expect(obs.row.status).to_equal(TestQueryStatus.Passed)
+                expect(obs.row.qualification).to_equal(TestQualification.Pass)
+        expect(pending_count).to_equal(1)
+        expect(passed_count).to_equal(1)
         expect(_ids(path, "snapshot:one").len()).to_equal(0)
         dir_remove_all(SCRATCH_DIR)
 
