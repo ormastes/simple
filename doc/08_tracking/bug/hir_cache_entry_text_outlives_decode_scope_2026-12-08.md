@@ -131,7 +131,7 @@ RSS at `phase3:hir:file:start` (MiB):
 | 1,800 | 16,267 / 16,268 | 13,832 | 12,201 |
 | HIR end (1,896) | not reached | 14,631 | 12,395 |
 | slope, KiB/module | 8,574 / 8,575 | 7,158 | 6,320 |
-| how far | killed at 1,818 HIR modules | killed in `struct_prescan`, row 1,664 of 2,483, 16,240 MiB | killed in `struct_prescan`, row 2,432 of 2,483, 15,344 MiB |
+| how far | killed at 1,818 HIR modules | killed in `struct_prescan` at the cap; last phase line row 1,664 of 2,483 at 16,240 MiB | killed in `struct_prescan` at the cap; last phase line row 2,432 of 2,483 at 15,344 MiB, then 16,400 MiB with no `:done` |
 | peak (`time -v`) | n/a (killed by `timeout`/cgroup) | n/a | 16,398 MiB |
 
 Fix 1+2 cuts 4,066 MiB at 1,800 modules (25 %), 2.2 MiB per module.

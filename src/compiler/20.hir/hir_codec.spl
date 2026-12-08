@@ -37,7 +37,7 @@ use compiler.hir.generated.hir_codec.{hc_enc_hir_module, hc_dec_hir_module}
 use std.common.encoding.utf8.{text_byte_len}
 use std.common.crypto.sha256.{sha256_text}
 use std.env.{env_get}
-use std.nogc_sync_mut.sffi.transient.{transient_promote}
+use std.nogc_sync_mut.sffi.transient.{transient_promote, transient_session_heap_id_v1}
 use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
 
 # v8 uses typed dictionary key order and rejects v7 bucket-order records.
@@ -617,8 +617,6 @@ fn hir_decode_interned_texts() -> i64:
 # - Cost: every distinct long line the loads see stays resident once, used or
 #   not (46.8 MiB with headers over all 1,895 full-CLI entries, measured).
 # SIMPLE_HIR_DECODE_SHARE=0 turns it off (A/B switch), read once.
-@unsafe(reason: "observe the live build session id that owns the shared decode-text table", capabilities: [ffi])
-extern fn rt_session_heap_id() -> u32
 
 val HIR_DECODE_SHARE_MIN_BYTES_V1: i64 = 12
 var _hir_decode_share_ready: bool = false
@@ -629,17 +627,16 @@ var _hir_decode_shared_texts: Dict<text, text> = {}
 var _hir_decode_share_idle: [text] = []
 var _hir_decode_share_pending: [text] = []
 var _hir_decode_shared_hits: i64 = 0
-
-fn _hir_decode_share_session_id_v1() -> u32:
-    unsafe(capabilities: [ffi]):
-        rt_session_heap_id()
+# Row count kept as a scalar: the summary line may print after the session
+# that owned the table ended, so nothing outside arm and commit touches the dict.
+var _hir_decode_shared_count: i64 = 0
 
 # Process-lifetime count of decoded lines that reused a text from an earlier entry.
 fn hir_decode_shared_hits_v1() -> i64:
     _hir_decode_shared_hits
 
 fn hir_decode_shared_texts_count_v1() -> i64:
-    _hir_decode_shared_texts.len()
+    _hir_decode_shared_count
 
 # Arm sharing for the next decode. Call at scope state 0, right before opening
 # the decode scope the caller owns: a (re)created table and idle list belong to
@@ -647,13 +644,14 @@ fn hir_decode_shared_texts_count_v1() -> i64:
 fn hir_decode_share_arm_v1() -> bool:
     if transient_array_scope_state_v1() != 0:
         return false
-    val session = _hir_decode_share_session_id_v1()
+    val session = transient_session_heap_id_v1()
     if not _hir_decode_share_ready or session != _hir_decode_share_session:
         if not _hir_decode_share_ready:
             _hir_decode_share_on = (env_get("SIMPLE_HIR_DECODE_SHARE") ?? "") != "0"
         _hir_decode_share_ready = true
         _hir_decode_share_session = session
         _hir_decode_shared_texts = {}
+        _hir_decode_shared_count = 0
         _hir_decode_share_idle = []
         _hir_decode_share_pending = _hir_decode_share_idle
     _hir_decode_share_armed = _hir_decode_share_on
@@ -673,6 +671,7 @@ fn hir_decode_share_commit_v1(hit: bool) -> bool:
             if not _hir_decode_shared_texts.contains_key(line):
                 if transient_promote(line):
                     _hir_decode_shared_texts[line] = line
+                    _hir_decode_shared_count = _hir_decode_shared_count + 1
                 else:
                     ok = false
     _hir_decode_share_pending = _hir_decode_share_idle
