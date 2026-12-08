@@ -22374,6 +22374,27 @@ int64_t* rt_process_run_with_limits_tuple(const char* cmd, uint64_t cmd_len, Spl
         cmd, cmd_len, args, timeout_ms, memory_bytes, cpu_seconds, max_fds, max_procs));
 }
 
+/* Raw 3-word tuple facade for rt_process_owned_v3_poll_value: returns
+ * rt_alloc'd [stdout_bytes, stderr_bytes, field_words] so pure-Simple LLVM and
+ * Cranelift tuple destructuring (loads at offsets 0/8/16) reads the three
+ * array handles instead of the SplArray header. */
+int64_t* rt_process_owned_v3_poll_tuple(int64_t handle, int64_t wait_ms,
+                                        int64_t stdout_capacity, int64_t stderr_capacity) {
+    SplArray* arr = rt_process_owned_v3_poll_value(handle, wait_ms,
+                                                   stdout_capacity, stderr_capacity);
+    if (!arr) return NULL;
+    int64_t* block = (int64_t*)rt_alloc(3 * (int64_t)sizeof(int64_t));
+    if (!block) {
+        rt_array_free(arr);
+        return NULL;
+    }
+    block[0] = rt_array_get(arr, 0);
+    block[1] = rt_array_get(arr, 1);
+    block[2] = rt_array_get(arr, 2);
+    rt_array_free(arr);
+    return block;
+}
+
 int64_t rt_file_read_bytes(const uint8_t* path_ptr, uint64_t path_len) {
     /* Failure is nil (RuntimeValue::NIL, as the Rust definition returns), never a
      * raw 0: the declared type is `[u8]?` and a 0 word is not nil, so a missing
