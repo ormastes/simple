@@ -1,5 +1,6 @@
 # svim core: SvimSession buffer/window/tab lifecycle and command dispatch
 use app.svim.core.*
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write_status, file_atomic_write_last_error}
 # svim shared editor core
 #
 # Editor-native public vocabulary backed by a shared session model.
@@ -166,11 +167,14 @@ impl SvimSession:
         val path = self.buffers[buffer_idx].path
         if path == nil:
             return CommandResult(ok: false, message: "buffer has no path", events: [])
-        val ok = rt_file_write_text(path, self.buffers[buffer_idx].piece_table.to_text())
-        if ok:
-            CommandResult(ok: true, message: "saved {path}", events: [EditorEvent(kind: "buffer-saved", message: path)])
-        else:
-            CommandResult(ok: false, message: "failed to save {path}", events: [])
+        # Atomic save (UAK-DOC): temp beside the target, fsync, rename; "saved"
+        # only after the rename succeeded, the original untouched otherwise.
+        val status = file_atomic_write_status(path, self.buffers[buffer_idx].piece_table.to_text())
+        if status == 0:
+            return CommandResult(ok: true, message: "saved {path}", events: [EditorEvent(kind: "buffer-saved", message: path)])
+        if status == 1:
+            return CommandResult(ok: false, message: "failed to save {path}: content is not encodable as UTF-8", events: [])
+        CommandResult(ok: false, message: "failed to save {path}: {file_atomic_write_last_error()}", events: [])
 
     me save_current_buffer_as(path: text) -> CommandResult:
         val buffer_idx = self.active_buffer_index()

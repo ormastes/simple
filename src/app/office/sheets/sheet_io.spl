@@ -4,8 +4,9 @@ use app.office.sheets.spreadsheet.{Sheet}
 use app.office.file_formats.{parse_csv_sheet, sheet_to_csv}
 use app.office.odf_ooxml.{ods_bytes_to_sheet, xlsx_bytes_to_sheet, sheet_to_ods_bytes, sheet_to_xlsx_bytes}
 use app.office.odf_export.{sheet_to_fods}
-use std.io_runtime.{write_file, read_file, file_exists}
-use std.nogc_sync_mut.sffi.io.{file_read_bytes, file_write_bytes}
+use std.io_runtime.{read_file, file_exists}
+use std.nogc_sync_mut.sffi.io.{file_read_bytes}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write_status, file_atomic_write_bytes_durable}
 
 fn sheet_load(path: text) -> Sheet:
     if not file_exists(path):
@@ -22,13 +23,16 @@ fn sheet_load(path: text) -> Sheet:
         return Sheet.new(path)
     parse_csv_sheet(read_file(path), path)
 
+# Atomic save (UAK-DOC): every format is staged beside the target, fsynced and
+# renamed over it; true only after the rename succeeded, the original
+# untouched and no staging file left otherwise.
 fn sheet_save(sheet: Sheet, path: text) -> bool:
     if path.ends_with(".ods"):
-        return file_write_bytes(path, sheet_to_ods_bytes(sheet))
+        return file_atomic_write_bytes_durable(path, sheet_to_ods_bytes(sheet))
     if path.ends_with(".xlsx"):
-        return file_write_bytes(path, sheet_to_xlsx_bytes(sheet))
+        return file_atomic_write_bytes_durable(path, sheet_to_xlsx_bytes(sheet))
     if path.ends_with(".fods"):
-        return write_file(path, sheet_to_fods(sheet))
-    write_file(path, sheet_to_csv(sheet))
+        return file_atomic_write_status(path, sheet_to_fods(sheet)) == 0
+    file_atomic_write_status(path, sheet_to_csv(sheet)) == 0
 
 export sheet_load, sheet_save

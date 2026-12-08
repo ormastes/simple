@@ -1,0 +1,99 @@
+"""
+## Purpose and audience
+Atomic WAL checkpoint for the editor session store (UAK-DOC): a checkpoint
+merges the WAL into the session DB file through the shared atomic writer
+(temp beside the target, fsync, rename). It reports success only after the
+rename succeeded; on failure the DB file is byte-identical, the WAL keeps its
+entries and no staging file is left behind.
+Audience: authors of editor persistence code who need to know what a failed
+checkpoint does to the session DB.
+## Operator workflow
+bin/simple test test/01_unit/lib/editor/wal_atomic_checkpoint_spec.spl
+## Compatibility and limitations
+Scenarios run on real temp directories. The read-only-directory scenario
+relies on POSIX directory permissions and a non-root user. A crash between
+the old temp write and the in-place rewrite is not simulated in-process.
+## Verification guidance and troubleshooting
+If a failed checkpoint leaves a `.tmp` sibling or a half-written DB,
+`WalWriter.checkpoint` has regressed to temp-then-rewrite-in-place: check that
+it still routes through `file_atomic_write_status`.
+"""
+# doc-path: doc/03_plan/app/universal_platform/simple_universal_software_infrastructure_plan_2026-12-08.md
+# @manual_section: wal-atomic-checkpoint
+
+use std.spec
+use std.editor.core.wal.{WalWriter}
+use std.io_runtime.{file_read, file_write, dir_create_all, dir_list_or_empty, dir_remove_all, getpid, time_now_unix_micros, process_run, env_get_or}
+
+fn fresh_dir(tag: text) -> text:
+    val base = env_get_or("TMPDIR", "/tmp")
+    val dir = "{base}/uakdoc_wal_{tag}_{getpid()}_{time_now_unix_micros()}"
+    dir_create_all(dir)
+    dir
+
+fn set_mode(path: text, mode: text):
+    process_run("chmod", [mode, path])
+
+describe "atomic editor WAL checkpoint":
+
+    it "merges the WAL into the DB byte-exactly and leaves no staging file":
+        # @req REQ-UAKDOC-010
+        step("Create a session DB and a WAL holding one entry in a fresh directory")
+        val dir = fresh_dir("ok")
+        val db = dir + "/session.db"
+        val wal = dir + "/session.wal"
+        file_write(db, "DB|header\n")
+        var writer = WalWriter.new(wal, db)
+        assert_true(writer.append_set("buffers", "k1", "v1"))
+        step("Run a checkpoint")
+        val ok = writer.checkpoint()
+        # @capture(text): checkpoint outcome, DB bytes, WAL bytes, directory listing
+        step("Confirm success, the merged DB bytes, an empty WAL and no temp sibling")
+        assert_true(ok)
+        expect(file_read(db)).to_equal("DB|header\nWAL|1|buffers|set|k1|v1\n")
+        expect(file_read(wal)).to_equal("")
+        expect(dir_list_or_empty(dir).len()).to_equal(2)  # oracle: only session.db and session.wal
+        dir_remove_all(dir)
+
+    it "refuses to checkpoint into a read-only directory and keeps DB and WAL byte-identical":
+        # @req REQ-UAKDOC-011
+        step("Create DB and WAL, then make the directory read-only")
+        val dir = fresh_dir("ro")
+        val db = dir + "/session.db"
+        val wal = dir + "/session.wal"
+        val original = "DB|keep exactly\n"
+        file_write(db, original)
+        var writer = WalWriter.new(wal, db)
+        assert_true(writer.append_set("buffers", "k1", "v1"))
+        val wal_before = file_read(wal) ?? ""
+        set_mode(dir, "0555")
+        step("Attempt a checkpoint")
+        val ok = writer.checkpoint()
+        set_mode(dir, "0755")
+        # @capture(text): checkpoint outcome, DB and WAL bytes, directory listing
+        step("Verify failure, the untouched DB and WAL, and no staging file")
+        assert_false(ok)
+        expect(file_read(db)).to_equal(original)
+        expect(file_read(wal)).to_equal(wal_before)
+        expect(dir_list_or_empty(dir).len()).to_equal(2)  # oracle: only session.db and session.wal
+        dir_remove_all(dir)
+
+    it "reports a failed final replace and removes the staging file":
+        # @req REQ-UAKDOC-012
+        step("Make the DB path a non-empty directory so the final replace must fail")
+        val dir = fresh_dir("rename")
+        val db = dir + "/session.db"
+        val wal = dir + "/session.wal"
+        dir_create_all(db)
+        file_write(db + "/keep.txt", "inner bytes")
+        var writer = WalWriter.new(wal, db)
+        assert_true(writer.append_set("buffers", "k1", "v1"))
+        step("Attempt a checkpoint")
+        val ok = writer.checkpoint()
+        # @capture(text): checkpoint outcome, surviving entries
+        step("Verify failure, the surviving entry, the kept WAL and no temp sibling")
+        assert_false(ok)
+        expect(file_read(db + "/keep.txt")).to_equal("inner bytes")
+        expect((file_read(wal) ?? "").len() > 0).to_equal(true)
+        expect(dir_list_or_empty(dir).len()).to_equal(2)  # oracle: only the session.db directory and session.wal
+        dir_remove_all(dir)
