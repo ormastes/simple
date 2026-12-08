@@ -147,3 +147,14 @@ Both Draw IR lanes of the spec within a quarter content frame per frame, at
   - `test/01_unit/lib/gpu/engine2d/engine_retained_cpu_readback_spec.spl` (`--mode=interpreter`): **1/1 PASS** (`outcome=OK`).
   - `test/01_unit/lib/nogc_sync_mut/text_layout/managed_face_memo_spec.spl` (`--mode=interpreter`): **0/1 FAIL** (`undefined field '_handle': cannot access field on value of type 'i64'` due to `mutex_new` collision on Dec 5 seed).
   - `test/05_perf/memory/host_compositor_gui_frame_memory_spec.spl`: `0/3` FAIL under `SIMPLE_JIT_SPEC_ENTRY=1 simple run` (`undefined field '_handle': cannot access field on value of type 'i64'`); `executed=0` (`0/0`) under `--mode=interpreter` (`HIR lowering error: ambiguous call to env_get`).
+
+### Update (2026-12-08 FIX-P2-COMP-DRAWIR)
+
+- **Code changes:**
+  - `src/lib/gc_async_mut/gpu/engine2d/backend_software.spl`: preserved `self.mirror` allocation in `SoftwareBackend.invalidate_damage_mirror` (setting `self.mirror_valid = false` instead of dropping the buffer) and reseeded matching-size buffers in-place via `write_span` in `SoftwareBackend.read_pixels_damaged` using local take+put-back so host mirror capacity stays bounded across invalidate/reseed cycles.
+  - `src/lib/gc_async_mut/gpu/engine2d/draw_ir_adv.spl`: released sole-owner `knockout_pre` and `knockout_out` `[u32]` scratch buffers on host-memory backends (`cpu`, `cpu_simd`, `software`, `cuda`, `baremetal`) in the box shadow-knockout path.
+- **Verification (`SIMPLE_LIB=.../src` against Dec 5 `/home/yoon/dev/simple/bin/local/simple`, `--mode=interpreter`):**
+  - `test/01_unit/gpu/engine2d_invalidate_damage_mirror_spec.spl` (includes added prevention spec `"reuses the sized mirror across repeated invalidate_damage_mirror full reseeds"`): **3 total, 3 passed, 0 failed** (`outcome=OK`).
+  - `test/01_unit/lib/gc_async_mut/ui/gui_content_renderer_spec.spl`: **7 total, 7 passed, 0 failed** (`outcome=OK`).
+  - `test/05_perf/memory/host_compositor_gui_frame_memory_spec.spl`: `--mode=interpreter` -> `outcome=ERROR declared>=3 executed=0 passed=0 failed=0`; `SIMPLE_JIT_SPEC_ENTRY=1 simple run` -> timed out at 50s (`exit 124`).
+- **Status:** Remains `open` because Part 2 (~612 KB/frame per-draw scratch across shadow/glass/text/root/content) and live 50-frame JIT/Vulkan verification in `host_compositor_gui_frame_memory_spec.spl` cannot pass on the Dec 5 seed here.
