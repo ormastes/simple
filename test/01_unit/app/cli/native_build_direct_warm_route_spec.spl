@@ -1,0 +1,44 @@
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_read}
+use app.cli.native_build_direct_warm_v1.{native_build_direct_warm_args_allowed_v1}
+
+fn direct_warm_args() -> [text]:
+    ["--source", "src", "--entry", "src/main.spl", "--entry-closure",
+        "--mode", "dynload", "--backend", "llvm", "--runtime-bundle", "core-c-bootstrap",
+        "--low-memory", "--threads", "2", "--cache-dir", "cache", "--output", "out/hello.exe"]
+
+describe "ordinary direct native-build warm lifecycle":
+    it "admits a narrow ordinary explicit source and output request":
+        step("accept the same two-module direct executable request and inline cache options")
+        val args = direct_warm_args()
+        expect(native_build_direct_warm_args_allowed_v1(args)).to_equal(true)
+        expect(native_build_direct_warm_args_allowed_v1(["--source=src", "--entry=src/main.spl",
+            "--entry-closure", "--output=out/hello.exe", "--mode=one-binary"])).to_equal(true)
+        step("leave clean, specialized, internal and incomplete requests on their original path")
+        for special in ["--clean", "--no-incremental", "--emit-smf", "--emit-object",
+                "--group-manifest", "--refresh-source-authority", "--scv-native",
+                "--input-manifest", "--hir-shard=0/1", "--mir-shard=0/1",
+                "--file-worker=0/1", "--explain-profile", "--help"]:
+            expect(native_build_direct_warm_args_allowed_v1(args + [special])).to_equal(false)
+        expect(native_build_direct_warm_args_allowed_v1(["--source", "src",
+            "--entry", "src/main.spl", "--entry-closure"])).to_equal(false)
+        expect(native_build_direct_warm_args_allowed_v1(["--source", "src",
+            "--entry", "src/main.spl", "--entry-closure", "--output", ""])).to_equal(false)
+
+    it "routes only the direct branch through local receipt preparation and real compiler verdict":
+        step("keep parallel coordinator and direct compiler branches distinct")
+        val dispatch = file_read("src/app/cli/_CliMain/main_and_help.spl")
+        expect(dispatch).to_contain("nb_result = run_native_build_coordinator_v1(args)")
+        expect(dispatch).to_contain("nb_result = run_native_build_direct_warm_v1(args)")
+        val owner = file_read("src/app/cli/native_build_direct_warm_v1.spl")
+        val restore = owner.index_of("val early = native_build_warm_try_early_restore_v1")
+        val actual = owner.index_of("val rc = cli_native_build_with_environment_variant_policy_v1")
+        val finish = owner.index_of("val _finished = native_build_warm_receipt_finish")
+        expect(restore > 0).to_equal(true)
+        expect(actual > restore).to_equal(true)
+        expect(finish > actual).to_equal(true)
+        expect(owner).to_contain("rc == 0 and _native_build_direct_warm_authority_matches_v1(authority)")
+        expect(owner).to_contain("native_build_env_restore_v1(row.0, row.1)")
+        expect(owner).to_contain("native_build_cache_admission_restore_v1(plan)")
+        expect(owner.contains("_native_build_preclosure_warm_valid_v1")).to_equal(false)
+        expect(owner.contains("compiler_source_authority_acquire_v1")).to_equal(false)
