@@ -1,0 +1,27 @@
+# Actual process owner fixture: uses the same combined-unit admission and OS
+# cache lease as production, but does not claim compiler-output qualification.
+use app.cli.native_build_file_pool_authority_v1.{
+    NativeBuildFixedWorkerRoleV1, native_build_file_pool_role_admit_v1,
+    native_build_file_pool_role_finish_v1}
+use app.io.env_ops.{env_get}
+use app.io.time_ops.{sleep_ms}
+use app.io.file_ops.{file_read_text, file_create_exclusive}
+
+fn main() -> i64:
+    val args_file = env_get("SIMPLE_FILE_POOL_LEASE_TEST_ARGS") ?? ""
+    val ready = env_get("SIMPLE_FILE_POOL_LEASE_TEST_READY") ?? ""
+    if args_file == "" or ready == "": return 2
+    val args = file_read_text(args_file).split("\n")
+    val role = NativeBuildFixedWorkerRoleV1("hir", "0/1")
+    val admission = match native_build_file_pool_role_admit_v1(role, args):
+        case Ok(value): value
+        case Err(reason):
+            eprint reason
+            return 3
+    if admission.lease.is_none() or not file_create_exclusive(ready, admission.lease!.directory):
+        native_build_file_pool_role_finish_v1(admission)
+        return 4
+    # Real process wait/kill test holds this exact OS lock until terminal exit.
+    sleep_ms(60000)
+    native_build_file_pool_role_finish_v1(admission)
+    0
