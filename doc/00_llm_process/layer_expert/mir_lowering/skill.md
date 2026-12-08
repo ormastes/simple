@@ -1903,3 +1903,22 @@ iteration cannot see a wrong free at list end; hold the alias in an outer
   dict handle stayed the same across three modules, which suggests sharing but
   does not prove it. Do not rely on either when a table crosses a nested
   lowering.
+
+## 2026-12-08 — per-binding / per-method-call scans inside one module's transient scope
+
+- Everything allocated while one module is lowered is retained until the module's scope
+  ends, so a per-binding or per-call helper that allocates is multiplied by the size of the
+  module. The full-CLI MIR worker was killed in `switch_operators_calls`
+  (`doc/08_tracking/bug/mir_shard_first_module_lowering_growth_2026-12-08.md`).
+- Read one local in place: `MirBuilder.local_short_borrow(id)` and
+  `copy_local_short_provenance` go through `_local_position`. Never write
+  `for definition in self.builder.locals`: it binds each element to a `MirLocal` copy.
+- Read one symbol's kind with a `SymbolTable.symbol_is_*_scalar_raw(raw)` accessor
+  (`symbol_is_type_param_scalar_raw`, `symbol_is_type_declaration_scalar_raw`). On a hot
+  path, never use `get_symbol_raw(...)` just for `.kind`: it allocates an Option box.
+- Next owner, not yet fixed: the `compute_struct_return_releases_v1` walkers, about 1 GiB
+  on that module. Each walks the whole function body with `hir_children_of`, once per
+  candidate let.
+- To measure one heavy module from the same starting state, seed the MIR queue with
+  claims for every other module. A claim file is `sha256(module name).claim` holding
+  `owner\nname\nkey\n`. The worker then lowers only the unclaimed targets.
