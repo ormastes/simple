@@ -117,3 +117,16 @@ fallback run is about 100 times slower and is not this measurement.
 `JsString` (PR #13385) and any value type passed by value on a hot path.
 Step 2 of `doc/05_design/lib/text_i18n/web_utf8_text_and_js_code_unit_string.md` (open point 2)
 keeps ASCII strings off `JsString` for this reason.
+
+## 2026-12-08 ARM64 audit & partial improvement
+
+- **Measured on prebuilt `bin/local/simple` (`SIMPLE_JIT_STRICT=1`, 100k calls, 1,024 elements/chars):**
+  - `at16(b, i)` (`U16Box`): **3 ns/call** (was 295–1,385 ns on seed `f43f68c218e`).
+  - `at64(b, i)` (`I64Box`): **3 ns/call** (was 286–1,286 ns on seed `f43f68c218e`).
+  - `getn(b)`: **1 ns/call**.
+  - `js_string_length(s)`: **1 ns/call** (was 223–1,203 ns).
+  - `js_string_unit_at(s, i)` (ASCII `JsString`): **287 ns/call** vs raw `s.char_code_at(i)` **17 ns/call**.
+- **Root cause:** Leaf struct functions (`at16`, `at64`, `js_string_length`) already elide their `AggregateCopy` entry copy via `struct_param_is_read_only_leaf` (`lowering_core.rs`) / `struct_param_read_only_leaf_v1` (`function_lowering.spl`). Non-leaf functions such as `js_string_unit_at` (which calls `_unit_at_marked` on non-ASCII branches) still fail the leaf check and emit `AggregateCopy` (`rt_alloc`) + `rt_free` at function entry, even on the ASCII fast path.
+- **Partial fix landed:** Extended `struct_param_is_read_only_leaf` (`src/compiler_rust/compiler/src/mir/lower/lowering_core.rs`) and `struct_param_pure_read_method_v1` (`src/compiler/50.mir/_MirLowering/function_lowering.spl`) to admit `LetIn`, enum/option/panic `BuiltinCall`s (`rt_enum_check_variant`, `rt_enum_discriminant`, `rt_is_some`, `rt_is_none`, `rt_panic`), and `byte_at` / `char_code_at` / `char_at` while keeping the strict leaf `Call` exclusion (`calls_user_fn` / `reader`).
+- **Verification:** `struct_param_copy_exit_free` (11/11 PASS), `class_identity_kind_propagation` (32/32 PASS), `jit_dict_comprehension_and_leaf_match_elision` (4/4 PASS, confirming 0 `AggregateCopy` for `match` + `byte_at`/`char_code_at` leaf structs).
+- **Status:** Remains `open` because non-leaf struct callers (`js_string_unit_at` calling `_unit_at_marked`) still pay entry `AggregateCopy` + `rt_free` overhead (~287 ns vs 17 ns).

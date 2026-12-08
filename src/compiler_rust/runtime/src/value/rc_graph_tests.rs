@@ -64,8 +64,9 @@ fn graph_bytes_matches_hand_computed_sum() {
     rt_array_push(g_rc, s("never-counted"));
     assert!(rt_rc_share(g_rc));
     rt_array_push(g, g_rc);
-    // RuntimeArray 32 + 4 slots * 8; RuntimeString 24 + len; rc child 0.
-    assert_eq!(rt_heap_graph_bytes(g), 64 + (24 + 4) + (24 + 6));
+    // RuntimeArray 32 + 4 slots * 8; RuntimeString size + len; rc child 0.
+    let str_hdr = std::mem::size_of::<RuntimeString>() as i64;
+    assert_eq!(rt_heap_graph_bytes(g), 64 + (str_hdr + 4) + (str_hdr + 6));
     assert_eq!(rt_heap_graph_bytes(RuntimeValue::from_int(1)), -1);
 }
 
