@@ -6,9 +6,10 @@ use std.common.base_encoding.base64.{base64_encode_bytes, base64_decode_bytes}
 use std.common.crypto.sha256.{sha256_bytes, sha256_text}
 use std.common.binary_inspect.bytes_to_hex_canonical
 use std.common.sdn.value.SdnValue
-use std.common.sdn.parser.parse_with_issues
+use std.common.sdn.strict_v1.sdn_parse_strict_bytes_v1
+use std.common.sdn.strict_types_v1.SdnStrictLimitsV1
 use std.common.sdn.encode.sdn_encode_canonical
-use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_create_exclusive, file_fsync, directory_fsync, file_publish_noreplace, file_read_regular_no_follow_bounded}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_create_exclusive, file_fsync, directory_fsync, file_publish_noreplace, file_read_regular_no_follow_bounded_bytes}
 use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow, dir_remove}
 
 val MAIL_SPOOL_PAYLOAD_MAX_V1: i64 = 1048576
@@ -74,10 +75,17 @@ fn _encode(loaded: MailSpoolLoadedV1) -> text:
         "recipients": SdnValue.Array(rows)}
     sdn_encode_canonical(SdnValue.Dict(fields)) + "\n"
 
-fn _decode(wire: text) -> Result<MailSpoolLoadedV1, text>:
-    val parsed = parse_with_issues(wire)?
-    if parsed.1.len() != 0: return Err("invalid SDN")
-    val root: SdnValue = parsed.0
+fn _wire_equal(raw: [u8], wire: text) -> bool:
+    if raw.len() != wire.byte_len(): return false
+    for i in 0..raw.len():
+        if raw[i].to_i64() != wire.byte_at(i): return false
+    true
+
+fn _decode(wire: [u8]) -> Result<MailSpoolLoadedV1, text>:
+    val parsed = sdn_parse_strict_bytes_v1(wire, SdnStrictLimitsV1(max_source_bytes: MAIL_SPOOL_WIRE_MAX_V1,
+        max_depth: 4, max_nodes: 256, max_rows: 0, max_cells: 0, max_columns: 16))
+    if parsed.is_err(): return Err("invalid or excessive SDN")
+    val root: SdnValue = parsed.unwrap().value
     val id = match root.get("messageId"):
         case Some(SdnValue.String(value)): value
         case _: return Err("message identity absent")
@@ -90,6 +98,7 @@ fn _decode(wire: text) -> Result<MailSpoolLoadedV1, text>:
     val rows = match root.get("recipients"):
         case Some(SdnValue.Array(values)): values
         case _: return Err("recipients absent")
+    if rows.len() < 1 or rows.len() > MAIL_SPOOL_RECIPIENT_MAX_V1: return Err("recipient count bound")
     var recipients: [MailSpoolRecipientV1] = []
     for row in rows:
         val did = match row.get("deliveryId"):
@@ -102,7 +111,7 @@ fn _decode(wire: text) -> Result<MailSpoolLoadedV1, text>:
     val loaded = _verify(MailSpoolAdmissionV1(message_id: MailMessageIdV1(value: id), raw_message: raw, recipients: recipients, admitted_at: MailDeliveryClockV1(value: clock)))?
     # Exact canonical replay checks version, digest, strict base64, duplicate
     # keys and unknown fields together. Never reinterpret corrupt admission.
-    if _encode(loaded) != wire: return Err("noncanonical or corrupt admission")
+    if not _wire_equal(wire, _encode(loaded)): return Err("noncanonical or corrupt admission")
     Ok(loaded)
 
 fn _path(root: text, id: MailMessageIdV1) -> text:
@@ -110,15 +119,15 @@ fn _path(root: text, id: MailMessageIdV1) -> text:
 
 pub fn mail_spool_load_admission_v1(root: text, id: MailMessageIdV1) -> Result<MailSpoolLoadedV1, text>:
     if not dir_is_real_no_follow(root) or not _identity_valid(id.value, 256): return Err("invalid spool lookup")
-    val wire = file_read_regular_no_follow_bounded(_path(root, id), MAIL_SPOOL_WIRE_MAX_V1)?
+    val wire = file_read_regular_no_follow_bounded_bytes(_path(root, id), MAIL_SPOOL_WIRE_MAX_V1)?
     val loaded = _decode(wire)?
     if loaded.admission.message_id.value != id.value: return Err("message identity mismatch")
     Ok(loaded)
 
 fn _existing(root: text, destination: text, wire: text) -> MailSpoolPublishV1:
-    val retained = file_read_regular_no_follow_bounded(destination, MAIL_SPOOL_WIRE_MAX_V1)
+    val retained = file_read_regular_no_follow_bounded_bytes(destination, MAIL_SPOOL_WIRE_MAX_V1)
     if retained.is_err(): return MailSpoolPublishV1(durable: false, disposition: "existing-unreadable")
-    if retained.unwrap() != wire: return MailSpoolPublishV1(durable: false, disposition: "identity-conflict")
+    if not _wire_equal(retained.unwrap(), wire): return MailSpoolPublishV1(durable: false, disposition: "identity-conflict")
     val durable = file_fsync(destination) and directory_fsync(root)
     MailSpoolPublishV1(durable: durable, disposition: if durable: "replayed" else: "durability-uncertain")
 
