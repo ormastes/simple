@@ -1218,35 +1218,27 @@ impl MirInterpreter:
             case MirCallOrigin.Unknown:
                 return (None, Some(InterpError.UnsupportedOperation(op: "E-INTERP-CALL-Origin: unproved callable authority for '{name}'")))
             case MirCallOrigin.Runtime:
-                # A caller-bound model wins over the native bridge. The
-                # interpreter ships no runtime library for the tagged-enum
-                # operations the MIR lowering emits (rt_enum_new,
-                # rt_enum_discriminant, rt_enum_payload,
-                # rt_enum_check_variant), so specs model them in Simple
-                # source, lower them, and bind the models under their runtime
-                # names via set_function_table
-                # (optional_scalar_static_some_spec.spl documents the
-                # pattern). Runtime dispatch must honor that binding before
-                # falling back to the built-in arity bridge, else every
-                # executed Result construction, `?` propagation and Result
-                # match dies as E-INTERP-RUNTIME-Unknown
-                # (mir_result_type_erasure_blocks_execution_linked_error_contracts_2026-08-12,
-                # interpreter-execution arm).
+                val arity = mir_interp_runtime_arity_v1(name)
+                if arity >= 0:
+                    if args.len() != arity:
+                        return (None, Some(InterpError.RuntimeError(message: "E-INTERP-RUNTIME-Arity: '{name}' expects {arity}, got {args.len()}")))
+                    var values: [i64] = []
+                    for arg in args:
+                        values.push(self.get_operand(arg))
+                        if self.last_error.?:
+                            val error = self.last_error
+                            self.last_error = None
+                            return (None, error)
+                    return self._dispatch_runtime_call(name, values)
+                # Built-in interpreter runtime bridge owns the 11 array/async
+                # hooks above unconditionally so source definitions cannot
+                # intercept MirCallOrigin.Runtime calls to them. For runtime
+                # symbols with no built-in owner (e.g. rt_enum_* or rt_res_*
+                # modeled in specs via set_function_table), honor a caller-bound
+                # model before reporting E-INTERP-RUNTIME-Unknown.
                 if val modeled = self._resolve_function(name):
                     return self._call_function(modeled, args)
-                val arity = mir_interp_runtime_arity_v1(name)
-                if arity < 0:
-                    return (None, Some(InterpError.UnsupportedOperation(op: "E-INTERP-RUNTIME-Unknown: no runtime owner for '{name}'")))
-                if args.len() != arity:
-                    return (None, Some(InterpError.RuntimeError(message: "E-INTERP-RUNTIME-Arity: '{name}' expects {arity}, got {args.len()}")))
-                var values: [i64] = []
-                for arg in args:
-                    values.push(self.get_operand(arg))
-                    if self.last_error.?:
-                        val error = self.last_error
-                        self.last_error = None
-                        return (None, error)
-                return self._dispatch_runtime_call(name, values)
+                return (None, Some(InterpError.UnsupportedOperation(op: "E-INTERP-RUNTIME-Unknown: no runtime owner for '{name}'")))
 
     me _dispatch_runtime_call(name: text, args: [i64]) -> (i64?, InterpError?):
         # Virtual arrays belong to the interpreter, not a callee's pooled local

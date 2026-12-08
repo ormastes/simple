@@ -6944,8 +6944,14 @@ impl MirLowering:
                         array_iter_local = self.option_payload_or_self(collection_local)
                     case _: ()
 
+        var collection_sym_id: i64 = -1
+        if not optional_array_payload:
+            match iter.kind:
+                case HirExprKind.Var(sym): collection_sym_id = sym.id
+                case HirExprKind.NamedVar(sym, _): collection_sym_id = sym.id
+                case _: ()
         if self.local_is_runtime_array(collection_local) or ((collection_is_erased_word or array_iter_local.id != collection_local.id) and element_type_from_hir):
-            return self.lower_for_array_indexed(var_, array_iter_local, element_type, body, source_span, declared_element_type, erased_element_hir)
+            return self.lower_for_array_indexed(var_, array_iter_local, element_type, body, source_span, declared_element_type, erased_element_hir, collection_sym_id)
 
         # Erased-collection lane: `for x in v` where v's declared type is the
         # type-erasure slot (`Any` / `Optional(Any)` — the JSON facade's `any?`
@@ -7061,7 +7067,8 @@ impl MirLowering:
         body: HirBlock,
         source_span: Span,
         declared_element_type: HirType?,
-        erased_element_hir: HirType?
+        erased_element_hir: HirType?,
+        collection_sym_id: i64 = -1
     ) -> LocalId:
         """Lower `for x in arr` over a runtime array as a counted index loop.
 
@@ -7218,14 +7225,14 @@ impl MirLowering:
         var loop_var = b_bind.new_local(None, binding_element_type, LocalKind.Var)
         b_bind.emit_copy(loop_var, decoded_elem)
         self.builder = b_bind
+        val loop_var_id = mir_stmt_symbol_id_value(var_)
         # Structs are value types (Bug #177): the element is a PLACE read of
-        # the array's storage, so bind a private by-value copy. Classes and
-        # primitives are skipped inside maybe_copy_struct_value. Per-iteration
-        # cost is confined to struct elements.
-        if for_has_real_struct_name:
+        # the array's storage, so bind a private by-value copy unless the loop
+        # variable is read-only/non-escaping and the collection is unmutated
+        # in `body` (for_loop_struct_copy_per_iteration_alloc_2026-11-05).
+        if for_has_real_struct_name and not self.rsf_for_loop_struct_copy_elidable_v1(body, loop_var_id, collection_sym_id, fesn):
             if val elem_copy = self.maybe_copy_struct_value(loop_var, fesn, true):
                 loop_var = elem_copy
-        val loop_var_id = mir_stmt_symbol_id_value(var_)
         if loop_var_id < 0:
             self.error_fatal("for loop variable has no resolved symbol", Some(body.span))
         else:

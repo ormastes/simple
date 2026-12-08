@@ -1,6 +1,6 @@
 # `check-host-shs-standalone-copy.shs`: three low review notes
 
-- **Status:** OPEN
+- **Status:** CLOSED (2026-12-08 ARM64: resolved all 4 notes in `scripts/check/check-host-shs-standalone-copy.shs` — Python `shutil.copy*` list/variable loops, guarded `[ -r/-f ... host.shs ]` symmetry across copier and heredoc scans, command-position `cp`/`install` filtering + `for` variable usage check, and `.github/workflows/*.yml` `sparse-checkout` vs `host.shs` cross-check; `--selftest` 14 scans / 39 fixtures PASS and repo scan PASS with 3426 copier lines, 0 standalone copies).
 - **Date:** 2026-12-05
 - **Severity:** Low — none produces a false PASS on the current tree
 - **Found by:** Fable re-review of PR #14278 (merged `9b319b87cd8`, head `0ba7f9905b7`)

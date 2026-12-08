@@ -19,7 +19,9 @@ use compiler.hir.hir_lowering.module_surface_types.{ModuleSurface, ModuleSurface
 use compiler.hir.hir_lowering.module_surface_source_identity.{module_surface_canonical_path, module_surface_logical_name_from_path, module_surface_fold_std_alias, module_surface_package_name_from_name}
 use compiler.hir.hir_lowering.module_surface_semantic_projection.{module_surface_semantic_projection, module_surface_semantic_hex_limb}
 use compiler.common.attributes.{parse_function_attrs, parse_export_attrs}
-use compiler.hir.hir_lowering.required_field_init_v1.{hir_async_immutable_attr_v1}
+use compiler.hir.hir_lowering.required_field_init_v1.{hir_async_immutable_attr_v1, hir_requires_ready_attr_v1}
+use compiler.hir.hir_lowering.attr_access_sites.{hir_node_tree_attr_v1}
+use compiler.common.visibility.{effective_visibility}
 
 extern fn rt_hash_text(content: text) -> i64
 
@@ -290,6 +292,13 @@ fn _surface_infer_const_ref_chain(expr: Expr, span: Span, module_local: ParserMo
             _surface_infer_const_ref_chain(rep_elem, span, module_local, visiting, depth + 1)
         case _: (false, None, [], 0)
 
+fn _surface_field_is_optional(ty: Type) -> bool:
+    match ty.kind:
+        case TypeKind.Optional(_): true
+        case _:
+            val named = parser_type_kind_named_name(ty.kind)
+            named == "Option" or (named.starts_with("has_") and named.len() > 4)
+
 fn module_surface_callable_from_function(function_: ParserFunction) -> ModuleSurfaceCallable:
     var params: [ModuleSurfaceParam] = []
     for raw_param in function_.params:
@@ -323,12 +332,16 @@ fn module_surface_callable_from_function(function_: ParserFunction) -> ModuleSur
         is_kernel: function_.is_kernel,
         is_extern: function_.is_extern,
         span: function_.span,
-        has_unmangled_abi: module_surface_attributes_have_unmangled_abi(function_.attributes)
+        has_unmangled_abi: module_surface_attributes_have_unmangled_abi(function_.attributes),
+        requires_ready_fields: hir_requires_ready_attr_v1(function_.attributes),
+        schema_facts_present: true
     )
 
 fn module_surface_callable_from_header(
     header: ParserFunctionHeader,
-    has_unmangled_abi: bool = false
+    has_unmangled_abi: bool = false,
+    requires_ready_fields: [text] = [],
+    schema_facts_present: bool = false
 ) -> ModuleSurfaceCallable:
     var params: [ModuleSurfaceParam] = []
     for raw_param in header.params:
@@ -364,7 +377,9 @@ fn module_surface_callable_from_header(
         is_kernel: header.is_kernel,
         is_extern: header.is_extern,
         span: header.span,
-        has_unmangled_abi: has_unmangled_abi
+        has_unmangled_abi: has_unmangled_abi,
+        requires_ready_fields: requires_ready_fields,
+        schema_facts_present: schema_facts_present
     )
 
 fn module_surface_trait_from_trait(trait_: ParserTrait) -> ModuleSurfaceTrait:
@@ -688,8 +703,9 @@ pub fn module_surface_from_owner(
         val function_: ParserFunction = module_local.functions[name]
         var callable = if module_local.function_headers.contains_key(name):
             val fn_header: ParserFunctionHeader = module_local.function_headers[name]
-            val fn_unmangled = module_surface_attributes_have_unmangled_abi(module_local.functions[name].attributes)
-            module_surface_callable_from_header(fn_header, fn_unmangled)
+            val fn_unmangled = module_surface_attributes_have_unmangled_abi(function_.attributes)
+            val fn_requires_ready = hir_requires_ready_attr_v1(function_.attributes)
+            module_surface_callable_from_header(fn_header, fn_unmangled, fn_requires_ready, true)
         else:
             # Compatibility for parser producers without the compact header
             # index.
@@ -714,12 +730,19 @@ pub fn module_surface_from_owner(
                 array_element_name: parser_type_kind_array_element_name(field.type_.kind),
                 visibility: field.visibility,
                 declaring_module: source.module_name,
-                has_default: field.has_default))
+                has_default: field.has_default,
+                has_default_known: true,
+                is_optional: _surface_field_is_optional(field.type_),
+                required_known: true))
         val (async_immutable, async_fields) = hir_async_immutable_attr_v1(class_.attributes)
+        val tree_name = hir_node_tree_attr_v1(class_.attributes)
+        val eff_pub = effective_visibility(class_.name, source.path, class_.is_public)
         composites[name] = ModuleSurfaceComposite(name: class_.name, kind: "class",
             type_params: class_.type_params, fields: fields, visibility: class_.visibility,
             is_public: class_.is_public, span: class_.span, async_immutable: async_immutable,
-            async_immutable_fields: async_fields)
+            async_immutable_fields: async_fields, tree: tree_name,
+            effective_public: eff_pub, effective_public_known: true,
+            schema_facts_present: true)
     for name in module_local.actors.keys():
         val actor: ActorDef = module_local.actors[name]
         var fields: [ModuleSurfaceField] = []
@@ -732,8 +755,16 @@ pub fn module_surface_from_owner(
                 array_element_name: parser_type_kind_array_element_name(field.type_.kind),
                 visibility: field.visibility,
                 declaring_module: source.module_name,
-                has_default: field.has_default))
-        composites[name] = ModuleSurfaceComposite(name: actor.name, kind: "actor", type_params: actor.type_params, fields: fields, visibility: actor.visibility, is_public: actor.is_public, span: actor.span)
+                has_default: field.has_default,
+                has_default_known: true,
+                is_optional: _surface_field_is_optional(field.type_),
+                required_known: true))
+        val actor_eff_pub = effective_visibility(actor.name, source.path, actor.is_public)
+        composites[name] = ModuleSurfaceComposite(name: actor.name, kind: "actor",
+            type_params: actor.type_params, fields: fields, visibility: actor.visibility,
+            is_public: actor.is_public, span: actor.span, tree: "",
+            effective_public: actor_eff_pub, effective_public_known: true,
+            schema_facts_present: true)
     for name in module_local.structs.keys():
         val struct_: ParserStruct = module_local.structs[name]
         var fields: [ModuleSurfaceField] = []
@@ -746,8 +777,16 @@ pub fn module_surface_from_owner(
                 array_element_name: parser_type_kind_array_element_name(field.type_.kind),
                 visibility: field.visibility,
                 declaring_module: source.module_name,
-                has_default: field.has_default))
-        composites[name] = ModuleSurfaceComposite(name: struct_.name, kind: "struct", type_params: struct_.type_params, fields: fields, visibility: struct_.visibility, is_public: struct_.is_public, span: struct_.span)
+                has_default: field.has_default,
+                has_default_known: true,
+                is_optional: _surface_field_is_optional(field.type_),
+                required_known: true))
+        val struct_eff_pub = effective_visibility(struct_.name, source.path, struct_.is_public)
+        composites[name] = ModuleSurfaceComposite(name: struct_.name, kind: "struct",
+            type_params: struct_.type_params, fields: fields, visibility: struct_.visibility,
+            is_public: struct_.is_public, span: struct_.span, tree: "",
+            effective_public: struct_eff_pub, effective_public_known: true,
+            schema_facts_present: true)
 
     var enums: Dict<text, ModuleSurfaceEnum> = {}
     for name in module_local.enums.keys():

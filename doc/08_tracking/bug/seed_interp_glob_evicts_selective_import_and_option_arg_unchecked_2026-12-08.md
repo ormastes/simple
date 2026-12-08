@@ -3,7 +3,11 @@
 Date: 2026-12-08
 Status: PART 1 FIXED in the Rust seed (branch
 `work/seed-glob-import-20261208`; needs a seed redeploy to take effect on
-`bin/local/simple`). PART 2 (`T?` -> `T` call arguments) is still OPEN.
+`bin/local/simple`). PART 2 is still OPEN: the run/test half is in the Rust
+seed and nothing landed there; the self-hosted compile half has a
+**warning-level** stage 1 (E-OPTION-ARG, 2026-12-08, see "Stage 1 landed"
+below); it is not a hard error yet because the cross-module fallout could not
+be measured on this host.
 Found by: follow-up to PR #15370 (`compiler.common.config.env_get` collision).
 Same-lane code fix: branch `work/env-get-collisions-20261208` removed the three
 remaining `env_get -> text?` collisions. That PR fixes instances only, not
@@ -286,6 +290,73 @@ check narrows was not verified.
 4. **Make it fatal.** Make the arm a collected E1003 (the
    `is_collected_type_error` path in `module_pass.rs:2229`) and delete the
    knob. Red/green spec: the `p_F` probe must fail on `run` with E1003.
+
+### Stage 1 landed: pure-Simple compile path, warning-level (2026-12-08)
+
+Branch `work/option-arg-check-20261208`. No Rust seed change.
+
+- **Classifier.** `infer_function_call`
+  (`src/compiler/30.types/type_infer/inference_expr_calls.spl`) renames a
+  call-argument mismatch to `E-OPTION-ARG` when the argument's type is `T?`
+  and the parameter's top-level type is not optional. The message names the
+  callee and the enclosing function, because these diagnostics print at
+  `0:0`. The scalar arm (`T?` into `i64`/`f64`/`bool`/`char`) is reported
+  by `_subsume_fallback`, and that report on the same argument span is tagged
+  too. Only shapes whose absence is certain are classified: an immutable
+  local, or a call or method-call result. A `var` local, a field and an index
+  are never narrowed, so a guarded use would look unguarded. Those keep the
+  plain mismatch at pass severity. A nested mismatch (`[text?]` into `[text]`)
+  is not classified.
+- **Severity.** `collect_module_typecheck_receipt_v1`
+  (`src/compiler/80.driver/hir_typecheck_consumer_v1.spl`) puts E-OPTION-ARG
+  in `warnings` under Advisory and Warn, and in `errors` under Deny. Before
+  this change it was dropped under Advisory. Under Deny it was already an
+  error as a plain mismatch, so Deny behaviour is unchanged.
+- **Narrowing fixes** (`src/compiler/35.semantics/narrowing.spl`). Two bugs
+  made correct guarded code look unguarded:
+  1. `x.?` narrowed only `Var`, but HIR lowering spells a named local as
+     `NamedVar`. `is_some()`/`is_none()` already accepted both. `x == nil` /
+     `x != nil` deliberately stay `Var`-only and give a `NamedVar` local NO
+     narrowing: in compiled Simple `None == nil` is false, so a nil
+     comparison is not a presence guard (owner rule: never widen nil).
+     `if v == nil: return; f(v)` is therefore still reported (spec case).
+  2. `not <presence fact>` negated through `negate_facts`, which drops a
+     presence fact. A second negation then had nothing to restore, so
+     `if not x.?: return` never narrowed `x` afterwards. `not` now yields the
+     "x is nil" fact (`NilCheck(negated: true)`, no narrowing), and negating
+     that gives `T`. `negate_facts` itself is unchanged, so else-branches
+     still get no fact. Only `x.?` and truthiness facts take this path;
+     `not (x != nil)` gives no narrowing.
+- **Specs** (red then green, seed `bin/local/simple` running the worktree's
+  pure-Simple source):
+  - `test/01_unit/compiler/type_infer/option_arg_into_plain_param_receipt_spec.spl`:
+    20 examples; 8 red on base, 20/20 green (the `== nil` early-return
+    case is reported).
+  - `test/01_unit/compiler/semantics/narrowing_spec.spl`: 5 new examples;
+    4 red on base, 41/41 green.
+
+**Why it is not a hard error yet (fallout not measured).** A census needs
+cross-module callee signatures. `simple check` is per file: on
+`src/lib/nogc_async_mut/http_server/worker_owner.spl` it stops at 95
+`HIR lowering` errors (`unresolved type: Channel`, ...), and a two-module
+probe reports `missing module surface` for every import. It is blind to any
+file that imports. The full-closure driver needs a built self-hosted
+compiler, and none is deployed here (`typecheck_burndown.md` P0/P1, same
+wall). Single-file probes confirm the classifier: the unguarded call reports
+1 E-OPTION-ARG, and the guarded `if not v.?: return` form reports 0. The
+heuristic grep above (9 candidates, 0 real) is the only source-wide number.
+
+**Not covered:** method-call arguments. `infer_method_call` never checks
+arguments against parameter types; it returns a fresh variable. That needs
+its own stage.
+
+**Next stage (2a).** On a host with a deployed self-hosted compiler, build
+the compiler and a representative app set with the default profile. Collect
+every `E-OPTION-ARG` warning, fix the real sites (`?? default` or a `T?`
+parameter; never widen nil), then move the class to
+`OptionShapeSeverityVerdictV1.MandatoryError` (one line in
+`option_shape_severity_verdict_v1`). Spec flip: change "stage 1 is
+warning-level: Advisory adds no error" to expect 1.
 
 ## Related
 

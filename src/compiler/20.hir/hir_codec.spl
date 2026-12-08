@@ -19,11 +19,15 @@
 use compiler.hir.function_cold_attrs_v1.{cold_has_export_attr_v1}
 use compiler.hir.hir_types.{HirModule}
 use compiler.hir.hir_types.{SymbolId}  # explicit: glob is not an import-origin for surface projection
-use compiler.hir.hir_definitions.{HirFunction, HirStruct, HirClass, HirEnum,
+use compiler.hir.hir_definitions.{HirFunction, HirStruct, HirClass, HirField, HirEnum,
     HirBitfield, HirTrait, HirConst, HirParam}
 use compiler.hir.hir_types.{HirType, HirTypeKind}  # explicit: enum constructors need their declared runtime owner
 use compiler.hir.hir_types.{SymbolTable}  # explicit: class return type for the cycle-128 handle getters
-use compiler.hir.abi_interface.{HirAbiInterfaceEncoderV1, HIR_ABI_INTERFACE_DOMAIN_V1}
+use compiler.hir.abi_interface.{HirAbiInterfaceEncoderV1, HIR_ABI_INTERFACE_DOMAIN_V1,
+    HirCtorFieldSchemaV1, HirCtorSchemaV1, HirCallableReadinessSchemaV1,
+    HirInterfaceSchemaBundleV1, hir_interface_schema_from_module_v1,
+    hir_interface_schema_encode_v1, hir_interface_schema_decode_v1,
+    hir_abi_interface_has_field_schema_v1}
 use compiler.common.attributes.{FunctionAttr}
 use compiler.common.diagnostics.span.{Span}
 use compiler.hir.hir_codec_key_order.{hc_order_symbol_id_keys_v1}
@@ -894,6 +898,100 @@ fn hir_codec_roundtrip_line(rt: HirCodecRoundTrip, path: text) -> text:
         line = line + "\treason=" + rt.reason
     line
 
+fn hir_codec_interface_schema_encode_v1(
+    module: HirModule,
+    async_classes: Dict<text, (bool, [text], text)>,
+    effective_public_by_name: Dict<text, bool>,
+    callable_readiness: Dict<text, [text]>
+) -> Result<text, text>:
+    match hir_interface_schema_from_module_v1(module, async_classes, effective_public_by_name, callable_readiness):
+        case Err(reason): Err(reason)
+        case Ok(bundle): Ok(hir_interface_schema_encode_v1(bundle))
+
+fn hir_codec_interface_schema_decode_v1(raw: text) -> Result<HirInterfaceSchemaBundleV1, text>:
+    hir_interface_schema_decode_v1(raw)
+
+fn hir_codec_validate_abi_interface_has_field_schema_v1(encoded_abi: text) -> Result<bool, text>:
+    hir_abi_interface_has_field_schema_v1(encoded_abi)
+
+fn _codec_find_ctor_schema(ctors: [HirCtorSchemaV1], name: text) -> HirCtorSchemaV1?:
+    for c in ctors:
+        if c.name == name:
+            return Some(c)
+    None
+
+fn _codec_verify_record_fields_match(ctor: HirCtorSchemaV1, fields: [HirField]) -> Result<bool, text>:
+    if ctor.fields.len() != fields.len():
+        return Err("legacy_interface_missing_schema_facts: field count mismatch on " + ctor.name)
+    var i = 0
+    while i < fields.len():
+        val hf: HirField = fields[i]
+        val sf: HirCtorFieldSchemaV1 = ctor.fields[i]
+        if sf.name != hf.name or not sf.has_default_known or not sf.required_known or sf.has_default != hf.has_default:
+            return Err("legacy_interface_missing_schema_facts: field schema mismatch on " + ctor.name + "." + hf.name)
+        i = i + 1
+    Ok(true)
+
+fn hir_codec_decoded_constructors_from_module_v1(blob: text, interface_schema_raw: text) -> Result<HirInterfaceSchemaBundleV1, text>:
+    val decoded = hir_module_decode(blob)
+    if decoded.is_none():
+        return Err("legacy_interface_missing_schema_facts: corrupt or unsupported HIR module blob")
+    val module: HirModule = decoded.unwrap()
+    val bundle_res = hir_interface_schema_decode_v1(interface_schema_raw)
+    match bundle_res:
+        case Err(reason): return Err(reason)
+        case Ok(bundle):
+            if not bundle.schema_facts_present:
+                return Err("legacy_interface_missing_schema_facts: bundle missing schema facts")
+            val class_keys: [SymbolId] = module.classes.keys()
+            for dk in class_keys:
+                var class_absent = false
+                unsafe:
+                    class_absent = module.classes[dk] == nil
+                if class_absent:
+                    continue
+                val cls: HirClass = module.classes[dk]
+                match _codec_find_ctor_schema(bundle.constructors, cls.name):
+                    case None:
+                        return Err("legacy_interface_missing_schema_facts: missing class constructor schema " + cls.name)
+                    case Some(ctor):
+                        match _codec_verify_record_fields_match(ctor, cls.fields):
+                            case Err(r): return Err(r)
+                            case Ok(_): ()
+            val struct_keys: [SymbolId] = module.structs.keys()
+            for dk in struct_keys:
+                var struct_absent = false
+                unsafe:
+                    struct_absent = module.structs[dk] == nil
+                if struct_absent:
+                    continue
+                val st: HirStruct = module.structs[dk]
+                match _codec_find_ctor_schema(bundle.constructors, st.name):
+                    case None:
+                        return Err("legacy_interface_missing_schema_facts: missing struct constructor schema " + st.name)
+                    case Some(ctor):
+                        match _codec_verify_record_fields_match(ctor, st.fields):
+                            case Err(r): return Err(r)
+                            case Ok(_): ()
+            var call_by_name: Dict<text, HirCallableReadinessSchemaV1> = {}
+            for cr in bundle.callables:
+                call_by_name[cr.name] = cr
+            val fn_keys: [SymbolId] = module.functions.keys()
+            for dk in fn_keys:
+                var fn_absent = false
+                unsafe:
+                    fn_absent = module.functions[dk] == nil
+                if fn_absent:
+                    continue
+                val func: HirFunction = module.functions[dk]
+                if func.is_public:
+                    if not call_by_name.contains_key(func.name):
+                        return Err("legacy_interface_missing_schema_facts: missing callable readiness schema " + func.name)
+                    val cr = call_by_name[func.name]
+                    if not cr.schema_facts_present:
+                        return Err("legacy_interface_missing_schema_facts: callable lacks schema facts " + func.name)
+            return Ok(bundle)
+
 export HIR_CODEC_VERSION, HIR_CANONICAL_CODEC_VERSION
 export HIR_CANONICAL_CODEC_RULES_V1, hir_codec_header
 export hir_canonical_codec_header, hir_canonical_codec_rules_identity_v1
@@ -922,3 +1020,5 @@ export hir_codec_abi_interface_parts_v1, hir_codec_abi_interface_encoded_v1
 export hir_module_decode, hir_module_decode_bounded, hir_module_decode_bounded_audited
 export hir_module_decode_stable
 export HirCodecRoundTrip, hir_codec_roundtrip_selfcheck, hir_codec_roundtrip_line
+export hir_codec_interface_schema_encode_v1, hir_codec_interface_schema_decode_v1
+export hir_codec_validate_abi_interface_has_field_schema_v1, hir_codec_decoded_constructors_from_module_v1

@@ -529,21 +529,277 @@ impl HirLowering:
             case _:
                 resolved
 
+    me read_only_handle_receiver_type_name(recv: HirExpr) -> text:
+        if recv.has_type_:
+            match recv.type_.kind:
+                case HirTypeKind.Named(tsym, _):
+                    if val tpresent = self.symbols.get_symbol_raw(tsym.id):
+                        return tpresent.name
+                case _: ()
+        match recv.kind:
+            case HirExprKind.NamedVar(rsym, _) | HirExprKind.Var(rsym):
+                if self.immutable_view_inner_types.contains_key(rsym.id):
+                    return self.immutable_view_inner_types[rsym.id]
+                if self.local_struct_types.contains_key(rsym.id):
+                    return self.local_struct_types[rsym.id]
+                if val rpresent = self.symbols.get_symbol_raw(rsym.id):
+                    if val rty = rpresent.type_:
+                        match rty.kind:
+                            case HirTypeKind.Named(tsym2, _):
+                                if val tpresent2 = self.symbols.get_symbol_raw(tsym2.id):
+                                    return tpresent2.name
+                            case _: ()
+            case _: ()
+        ""
+
+    me read_only_handle_receiver_type_id(recv: HirExpr) -> i64:
+        if recv.has_type_:
+            match recv.type_.kind:
+                case HirTypeKind.Named(tsym, _):
+                    return tsym.id
+                case _: ()
+        match recv.kind:
+            case HirExprKind.NamedVar(rsym, _) | HirExprKind.Var(rsym):
+                if val rpresent = self.symbols.get_symbol_raw(rsym.id):
+                    if val rty = rpresent.type_:
+                        match rty.kind:
+                            case HirTypeKind.Named(tsym2, _):
+                                return tsym2.id
+                            case _: ()
+            case _: ()
+        -1
+
+    me lookup_field_handle_capability(fbase: HirExpr, fname: text) -> (text, text):
+        val owner_id = self.read_only_handle_receiver_type_id(fbase)
+        if owner_id >= 0:
+            val id_key = owner_id.to_text() + "." + fname
+            if self.field_handle_capabilities.contains_key(id_key):
+                return self.field_handle_capabilities[id_key]
+        val owner_name = self.read_only_handle_receiver_type_name(fbase)
+        if owner_name != "" and self.field_handle_capabilities.contains_key(owner_name + "." + fname):
+            return self.field_handle_capabilities[owner_name + "." + fname]
+        ("", "")
+
+    me record_field_handle_capability_id(owner_id: i64, owner_name: text, fname: text, spec: (text, text)):
+        if spec.0 == "":
+            return
+        if owner_id >= 0:
+            self.field_handle_capabilities[owner_id.to_text() + "." + fname] = spec
+        if owner_name != "":
+            self.field_handle_capabilities[owner_name + "." + fname] = spec
+
+    me record_field_handle_capability(fbase: HirExpr, fname: text, spec: (text, text)):
+        if spec.0 == "":
+            return
+        val owner_id = self.read_only_handle_receiver_type_id(fbase)
+        val owner_name = self.read_only_handle_receiver_type_name(fbase)
+        self.record_field_handle_capability_id(owner_id, owner_name, fname, spec)
+
+    me record_return_handle_capability(ret_expr: HirExpr):
+        val ret_spec = self.resolve_read_only_handle_of_expr(ret_expr)
+        if ret_spec.0 != "":
+            if val fn_sym = self.current_function:
+                self.callable_return_handles[fn_sym.id] = ret_spec
+                if val fn_present = self.symbols.get_symbol_raw(fn_sym.id):
+                    self.callable_return_handles_by_name[fn_present.name] = ret_spec
+
+    me resolve_read_only_handle_of_expr(e: HirExpr) -> (text, text):
+        var cursor = e
+        var steps = 0
+        while steps < 16:
+            steps = steps + 1
+            match cursor.kind:
+                case HirExprKind.NamedVar(asym, _):
+                    if self.immutable_view_symbols.contains_key(asym.id):
+                        return (self.immutable_view_symbols[asym.id], self.immutable_view_inner_types.get(asym.id) ?? "")
+                    return ("", "")
+                case HirExprKind.Var(asym2):
+                    if self.immutable_view_symbols.contains_key(asym2.id):
+                        return (self.immutable_view_symbols[asym2.id], self.immutable_view_inner_types.get(asym2.id) ?? "")
+                    return ("", "")
+                case HirExprKind.MethodCall(recv, method_name, args, resolution):
+                    if args.len() == 0 and (method_name == "immutable" or method_name == "snapshot" or method_name == "frozen_copy"):
+                        val handle = if method_name == "immutable": "Immutable" elif method_name == "snapshot": "RevisionImmutable" else: "FrozenImmutable"
+                        return (handle, self.read_only_handle_receiver_type_name(recv))
+                    var method_owner_id: i64 = -1
+                    var method_sym_id: i64 = -1
+                    match resolution:
+                        case MethodResolution.InstanceMethod(osym, msym):
+                            method_owner_id = osym.id
+                            method_sym_id = msym.id
+                        case MethodResolution.StaticMethod(osym2, msym2):
+                            method_owner_id = osym2.id
+                            method_sym_id = msym2.id
+                        case MethodResolution.TraitMethod(osym3, msym3):
+                            method_owner_id = osym3.id
+                            method_sym_id = msym3.id
+                        case _: ()
+                    if method_sym_id >= 0 and self.callable_return_handles.contains_key(method_sym_id):
+                        return self.callable_return_handles[method_sym_id]
+                    if method_owner_id >= 0:
+                        val owner_key = method_owner_id.to_text() + "::" + method_name
+                        if self.callable_return_handles_by_name.contains_key(owner_key):
+                            return self.callable_return_handles_by_name[owner_key]
+                    val recv_owner = self.read_only_handle_receiver_type_name(recv)
+                    if recv_owner != "" and self.callable_return_handles_by_name.contains_key(recv_owner + "::" + method_name):
+                        return self.callable_return_handles_by_name[recv_owner + "::" + method_name]
+                    return ("", "")
+                case HirExprKind.Call(callee, _, _):
+                    match callee.kind:
+                        case HirExprKind.Var(csym) | HirExprKind.NamedVar(csym, _):
+                            if self.callable_return_handles.contains_key(csym.id):
+                                return self.callable_return_handles[csym.id]
+                            if val cpresent = self.symbols.get_symbol_raw(csym.id):
+                                if self.callable_return_handles_by_name.contains_key(cpresent.name):
+                                    return self.callable_return_handles_by_name[cpresent.name]
+                        case _: ()
+                    return ("", "")
+                case HirExprKind.Field(fbase, fname, _):
+                    val field_spec = self.lookup_field_handle_capability(fbase, fname)
+                    if field_spec.0 != "":
+                        return field_spec
+                    cursor = fbase
+                case HirExprKind.Index(ibase, _):
+                    cursor = ibase
+                case _:
+                    return ("", "")
+        ("", "")
+
+    me record_ctor_field_handles(e: HirExpr):
+        match e.kind:
+            case HirExprKind.StructLit(stype, fields):
+                match stype.kind:
+                    case HirTypeKind.Named(owner_sym, _):
+                        var oname = ""
+                        if val osym = self.symbols.get_symbol_raw(owner_sym.id):
+                            oname = osym.name
+                        for raw_pair in fields:
+                            val fname = raw_pair.0
+                            val fval = raw_pair.1
+                            val spec = self.resolve_read_only_handle_of_expr(fval)
+                            if spec.0 != "":
+                                self.record_field_handle_capability_id(owner_sym.id, oname, fname, spec)
+                    case _: ()
+            case HirExprKind.Call(callee, args, _):
+                var owner_id = -1
+                var oname = ""
+                match callee.kind:
+                    case HirExprKind.Var(csym) | HirExprKind.NamedVar(csym, _):
+                        if val sym = self.symbols.get_symbol_raw(csym.id):
+                            match sym.kind:
+                                case SymbolKind.Class | SymbolKind.Struct:
+                                    owner_id = csym.id
+                                    oname = sym.name
+                                case _: ()
+                    case _: ()
+                if owner_id >= 0:
+                    for raw_arg in args:
+                        val harg: HirCallArg = raw_arg
+                        if harg.has_name:
+                            val spec = self.resolve_read_only_handle_of_expr(harg.value)
+                            if spec.0 != "":
+                                self.record_field_handle_capability_id(owner_id, oname, harg.name, spec)
+            case _: ()
+
+    me flag_read_only_handle_expr_calls(e: HirExpr, span: Span, depth: i64 = 0):
+        if depth > 32:
+            return
+        match e.kind:
+            case HirExprKind.MethodCall(recv, method_name, args, resolution):
+                self.flag_read_only_handle_expr_calls(recv, span, depth + 1)
+                for raw_arg in args:
+                    val harg: HirCallArg = raw_arg
+                    self.flag_read_only_handle_expr_calls(harg.value, span, depth + 1)
+                var already_checked_local = false
+                match recv.kind:
+                    case HirExprKind.NamedVar(rsym, _) | HirExprKind.Var(rsym):
+                        if self.immutable_view_symbols.contains_key(rsym.id):
+                            already_checked_local = true
+                    case _: ()
+                if already_checked_local:
+                    return
+                val spec = self.resolve_read_only_handle_of_expr(recv)
+                if spec.0 == "":
+                    return
+                var is_mutable_call = false
+                match resolution:
+                    case MethodResolution.InstanceMethod(_, m_sym):
+                        if self.mutable_method_symbols.contains_key(m_sym.id):
+                            is_mutable_call = true
+                    case MethodResolution.StaticMethod(_, m_sym2):
+                        if self.mutable_method_symbols.contains_key(m_sym2.id):
+                            is_mutable_call = true
+                    case MethodResolution.TraitMethod(_, m_sym3):
+                        if self.mutable_method_symbols.contains_key(m_sym3.id):
+                            is_mutable_call = true
+                    case _: ()
+                if not is_mutable_call and spec.1 != "":
+                    if self.mutable_method_keys.contains_key(spec.1 + "::" + method_name):
+                        is_mutable_call = true
+                if is_mutable_call:
+                    self.error("E_IMMUTABLE_WRITE: cannot call mutable `me` method `{method_name}` on a `{spec.0}<T>` handle; use a `fn` method or `->` update instead", span)
+            case HirExprKind.Call(callee, args, _):
+                self.flag_read_only_handle_expr_calls(callee, span, depth + 1)
+                for raw_arg in args:
+                    val harg: HirCallArg = raw_arg
+                    self.flag_read_only_handle_expr_calls(harg.value, span, depth + 1)
+            case HirExprKind.Field(base, _, _):
+                self.flag_read_only_handle_expr_calls(base, span, depth + 1)
+            case HirExprKind.Index(base, idx):
+                self.flag_read_only_handle_expr_calls(base, span, depth + 1)
+                self.flag_read_only_handle_expr_calls(idx, span, depth + 1)
+            case HirExprKind.Binary(_, left, right):
+                self.flag_read_only_handle_expr_calls(left, span, depth + 1)
+                self.flag_read_only_handle_expr_calls(right, span, depth + 1)
+            case HirExprKind.Unary(_, operand):
+                self.flag_read_only_handle_expr_calls(operand, span, depth + 1)
+            case HirExprKind.Await(inner):
+                self.flag_read_only_handle_expr_calls(inner, span, depth + 1)
+            case HirExprKind.ArrayLit(elements, _) | HirExprKind.TupleLit(elements) | HirExprKind.SetLit(elements, _):
+                for elem in elements:
+                    self.flag_read_only_handle_expr_calls(elem, span, depth + 1)
+            case HirExprKind.ArrayRepeat(rval, rcnt, _):
+                self.flag_read_only_handle_expr_calls(rval, span, depth + 1)
+                self.flag_read_only_handle_expr_calls(rcnt, span, depth + 1)
+            case HirExprKind.DictLit(entries, _, _):
+                for entry in entries:
+                    self.flag_read_only_handle_expr_calls(entry.0, span, depth + 1)
+                    self.flag_read_only_handle_expr_calls(entry.1, span, depth + 1)
+            case HirExprKind.StructLit(_, sfields):
+                for sfield in sfields:
+                    self.flag_read_only_handle_expr_calls(sfield.1, span, depth + 1)
+            case HirExprKind.If(cond, _, _):
+                self.flag_read_only_handle_expr_calls(cond, span, depth + 1)
+            case HirExprKind.IfChain(arms, _):
+                for raw_arm in arms:
+                    val arm: HirIfArm = raw_arm
+                    self.flag_read_only_handle_expr_calls(arm.cond, span, depth + 1)
+            case HirExprKind.MatchCase(scrutinee, arms):
+                self.flag_read_only_handle_expr_calls(scrutinee, span, depth + 1)
+                for raw_marm in arms:
+                    val marm: HirMatchArm = raw_marm
+                    if marm.has_guard:
+                        self.flag_read_only_handle_expr_calls(marm.guard, span, depth + 1)
+            case _: ()
+
     # A discard is an assignment target, never a variable read. Keep this
     # shared by structured statements and the flat parser's expression form.
     # E_IMMUTABLE_WRITE (IMM-01): a write whose place roots at a symbol declared
     # `Immutable<T>` (field / index chain, transitively). A plain rebinding of
     # the symbol itself is not a write through the view and stays a separate rule.
     me flag_immutable_view_write(lhs: HirExpr, span: Span):
-        if self.immutable_view_symbols.len() == 0:
-            return
         var cursor = lhs
         var through_member = false
         var steps = 0
         while steps < 64:
             steps = steps + 1
             match cursor.kind:
-                case HirExprKind.Field(fbase, _, _):
+                case HirExprKind.Field(fbase, fname, _):
+                    if through_member:
+                        val spec = self.lookup_field_handle_capability(fbase, fname)
+                        if spec.0 != "":
+                            self.error("E_IMMUTABLE_WRITE: cannot write through read-only field `{fname}: {spec.0}<T>`; write via a mutable alias of the object instead", span)
+                            return
                     cursor = fbase
                     through_member = true
                 case HirExprKind.Index(ibase, _):
@@ -559,6 +815,10 @@ impl HirLowering:
                         self.error("E_IMMUTABLE_WRITE: cannot write through a read-only `{self.immutable_view_symbols[rsym2.id]}<T>` handle; write via a mutable alias of the object instead", span)
                     return
                 case _:
+                    if through_member:
+                        val spec = self.resolve_read_only_handle_of_expr(cursor)
+                        if spec.0 != "":
+                            self.error("E_IMMUTABLE_WRITE: cannot write through a read-only `{spec.0}<T>` handle; write via a mutable alias of the object instead", span)
                     return
 
     # E_FROZEN_ALIAS (IMM-04): a `var` initialised directly from a pinned
@@ -566,43 +826,21 @@ impl HirLowering:
     # alias of content that must not change. A live `Immutable<T>` may be
     # aliased (other writers are allowed by contract); a `val` alias stays read-only.
     me flag_frozen_alias(init: HirExpr, span: Span):
-        if self.immutable_view_symbols.len() == 0:
+        val spec = self.resolve_read_only_handle_of_expr(init)
+        if spec.0 == "" or spec.0 == "Immutable":
             return
         match init.kind:
-            case HirExprKind.NamedVar(asym, aname):
-                if self.immutable_view_symbols.contains_key(asym.id):
-                    val handle = self.immutable_view_symbols[asym.id]
-                    if handle != "Immutable":
-                        self.error("E_FROZEN_ALIAS: cannot bind a mutable alias to `{aname}: {handle}<T>`; copy it into a fresh value instead", span)
+            case HirExprKind.NamedVar(_, aname):
+                self.error("E_FROZEN_ALIAS: cannot bind a mutable alias to `{aname}: {spec.0}<T>`; copy it into a fresh value instead", span)
             case _:
-                return
+                self.error("E_FROZEN_ALIAS: cannot bind a mutable alias to a `{spec.0}<T>` handle; copy it into a fresh value instead", span)
 
     me propagate_immutable_view_alias(sym_id: i64, init: HirExpr):
-        if self.immutable_view_symbols.len() == 0:
-            return
-        var cursor = init
-        var steps = 0
-        while steps < 16:
-            steps = steps + 1
-            match cursor.kind:
-                case HirExprKind.NamedVar(asym, _):
-                    if self.immutable_view_symbols.contains_key(asym.id):
-                        self.immutable_view_symbols[sym_id] = self.immutable_view_symbols[asym.id]
-                        if self.immutable_view_inner_types.contains_key(asym.id):
-                            self.immutable_view_inner_types[sym_id] = self.immutable_view_inner_types[asym.id]
-                    return
-                case HirExprKind.Var(asym2):
-                    if self.immutable_view_symbols.contains_key(asym2.id):
-                        self.immutable_view_symbols[sym_id] = self.immutable_view_symbols[asym2.id]
-                        if self.immutable_view_inner_types.contains_key(asym2.id):
-                            self.immutable_view_inner_types[sym_id] = self.immutable_view_inner_types[asym2.id]
-                    return
-                case HirExprKind.Field(fbase, _, _):
-                    cursor = fbase
-                case HirExprKind.Index(ibase, _):
-                    cursor = ibase
-                case _:
-                    return
+        val spec = self.resolve_read_only_handle_of_expr(init)
+        if spec.0 != "":
+            self.immutable_view_symbols[sym_id] = spec.0
+            if spec.1 != "":
+                self.immutable_view_inner_types[sym_id] = spec.1
 
     # True when `rhs` is an arrow-update call (`x->m(a)`, no `?`) whose method
     # is declared to return unit, so there is no result to store.
@@ -655,17 +893,36 @@ impl HirLowering:
                     if accessor_pure_receiver_path(acc_base_e):
                         val acc_hir_base = self.lower_hir_expr(acc_base_e)
                         val acc_rhs = self.lower_hir_expr(value)
+                        self.flag_read_only_handle_expr_calls(acc_rhs, span)
                         if self.arrow_update_returns_unit(acc_rhs):
                             return HirStmtKind.Expr(acc_rhs)
                         if val acc_call = self.lower_accessor_write(acc_hir_base, acc_name, acc_rhs, hir_op, span):
+                            val base_spec = self.resolve_read_only_handle_of_expr(acc_hir_base)
+                            if base_spec.0 != "":
+                                self.error("E_IMMUTABLE_WRITE: cannot write through read-only `{base_spec.0}<T>` handle via accessor `{acc_name}`; write via a mutable alias of the object instead", span)
                             return acc_call
                         val acc_lhs = self.lower_hir_expr(target)
                         self.flag_immutable_view_write(acc_lhs, span)
+                        match acc_lhs.kind:
+                            case HirExprKind.Field(afbase, afname, _):
+                                self.record_field_handle_capability(afbase, afname, self.resolve_read_only_handle_of_expr(acc_rhs))
+                            case _: ()
                         return HirStmtKind.Assign(acc_lhs, hir_op, acc_rhs)
                 case _: ()
         val lhs = self.lower_hir_expr(target)
         self.flag_immutable_view_write(lhs, span)
         val rhs = self.lower_hir_expr(value)
+        self.flag_read_only_handle_expr_calls(rhs, span)
+        match lhs.kind:
+            case HirExprKind.Field(fbase, fname, _):
+                self.record_field_handle_capability(fbase, fname, self.resolve_read_only_handle_of_expr(rhs))
+            case HirExprKind.NamedVar(lsym, _):
+                self.flag_frozen_alias(rhs, span)
+                self.propagate_immutable_view_alias(lsym.id, rhs)
+            case HirExprKind.Var(lsym2):
+                self.flag_frozen_alias(rhs, span)
+                self.propagate_immutable_view_alias(lsym2.id, rhs)
+            case _: ()
         # `x->m(a)` with a unit-returning (in-place) `m` keeps the already
         # mutated place: run the call once, store nothing (seed parity, #14125).
         if self.arrow_update_returns_unit(rhs):
@@ -1241,6 +1498,8 @@ impl HirLowering:
                     self.immutable_view_inner_types[v_symbol.id] = v_inner
             else:
                 self.propagate_immutable_view_alias(v_symbol.id, v_hir_init)
+            self.flag_read_only_handle_expr_calls(v_hir_init, s.span)
+            self.record_ctor_field_handles(v_hir_init)
             self.mark_optional_call_init(v_symbol.id, v_init, v_has_annotation, s.bind_optional_payload, v_sym_type)
             self.try_register_local_struct_type(v_symbol, v_init)
             self.try_register_local_tuple_type(v_symbol, v_init)
@@ -1307,6 +1566,9 @@ impl HirLowering:
                     self.immutable_view_inner_types[vr_symbol.id] = vr_inner
             if not is_read_only_handle_name(parser_type_kind_named_name(vr_ast_type.kind)):
                 self.flag_frozen_alias(vr_hir_init, s.span)
+                self.propagate_immutable_view_alias(vr_symbol.id, vr_hir_init)
+            self.flag_read_only_handle_expr_calls(vr_hir_init, s.span)
+            self.record_ctor_field_handles(vr_hir_init)
             if vr_init.?:
                 val vr_init_present = vr_init ?? sk_dummy
                 self.mark_optional_call_init(vr_symbol.id, vr_init_present, vr_has_annotation, s.bind_optional_payload, vr_sym_type)
@@ -1335,7 +1597,10 @@ impl HirLowering:
             # with `if val`, the repo idiom for nullables.
             var rt_hir: HirExpr? = None
             if val rt_val_e = rt_val:
-                rt_hir = self.lower_hir_expr(rt_val_e)
+                val lowered_ret = self.lower_hir_expr(rt_val_e)
+                self.flag_read_only_handle_expr_calls(lowered_ret, s.span)
+                self.record_return_handle_capability(lowered_ret)
+                rt_hir = lowered_ret
             if (rt_env_get("SIMPLE_MIR_RET_TRACE") ?? "") == "1":
                 print "[hir-ret-fast] ast_nil={rt_val == nil} hir_nil={rt_hir == nil}"
             return HirStmt(kind: HirStmtKind.Expr(HirExpr(kind: HirExprKind.Return(rt_hir), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: s.span), span: s.span)), span: s.span)
@@ -1404,7 +1669,42 @@ impl HirLowering:
                     return HirStmt(kind: self.lower_hir_assignment_kind(
                         assign_target, assign_op, assign_value, s.span), span: s.span)
                 case _:
-                    return HirStmt(kind: HirStmtKind.Expr(self.lower_hir_expr(expr_t)), span: s.span)
+                    match expr_t.kind:
+                        case ExprKind.Call(desugared_callee, desugared_args):
+                            val is_synthetic_block_on = match desugared_callee.kind:
+                                case ExprKind.Ident(cname): cname == "block_on"
+                                case _: false
+                            if is_synthetic_block_on and desugared_args.len() == 1:
+                                val awaited_arg = desugared_args[0]
+                                val arg_is_unlocated = unsafe:
+                                    val s: Span = awaited_arg.span
+                                    if s == nil: true else: (s.start == 0 and s.end == 0)
+                                val arg_is_unnamed = unsafe:
+                                    val hn: bool = awaited_arg.has_name
+                                    if hn == nil: true else: (not hn)
+                                val spans_match = unsafe:
+                                    val cs: Span = desugared_callee.span
+                                    val es: Span = expr_t.span
+                                    val vs: Span = awaited_arg.value.span
+                                    if cs == nil or es == nil or vs == nil:
+                                        false
+                                    else:
+                                        (cs.start == vs.start and cs.end == vs.end and
+                                         es.start == vs.start and es.end == vs.end)
+                                val is_synthetic_desugar = arg_is_unnamed and arg_is_unlocated and spans_match
+                                if is_synthetic_desugar and not self.symbols.lookup_or_invalid("block_on").is_valid():
+                                    val awaited_hir = self.lower_hir_expr(awaited_arg.value)
+                                    self.flag_read_only_handle_expr_calls(awaited_hir, s.span)
+                                    return HirStmt(kind: HirStmtKind.Expr(HirExpr(
+                                        kind: HirExprKind.Await(awaited_hir),
+                                        has_type_: awaited_hir.has_type_,
+                                        type_: awaited_hir.type_,
+                                        span: expr_t.span
+                                    )), span: s.span)
+                        case _: ()
+                    val lowered_stmt_expr = self.lower_hir_expr(expr_t)
+                    self.flag_read_only_handle_expr_calls(lowered_stmt_expr, s.span)
+                    return HirStmt(kind: HirStmtKind.Expr(lowered_stmt_expr), span: s.span)
         val dummy_tl_cfg = TargetLaterConfig(lane: TargetLane.Host, max_packet: None, call: sk_dummy, span: s.span)
         val dummy_tl_blk = Block(stmts: [], span: s.span)
         if sk_disc == hir_stmt_kind_disc(StmtKind.TargetLater(dummy_tl_cfg, dummy_tl_blk)):
@@ -1459,6 +1759,15 @@ impl HirLowering:
                         case _: sym_type = inferred
                 val symbol = self.symbols.define(name, SymbolKind.Variable, sym_type, s.span, Visibility.Private, false, nil)
                 self.local_annotation_provenance[symbol.id] = has_annotation
+                if has_annotation and is_read_only_handle_name(parser_type_kind_named_name(ast_type.kind)):
+                    self.immutable_view_symbols[symbol.id] = parser_type_kind_named_name(ast_type.kind)
+                    val fb_v_inner = read_only_handle_inner_type_name(ast_type.kind)
+                    if fb_v_inner != "":
+                        self.immutable_view_inner_types[symbol.id] = fb_v_inner
+                else:
+                    self.propagate_immutable_view_alias(symbol.id, hir_init)
+                self.flag_read_only_handle_expr_calls(hir_init, s.span)
+                self.record_ctor_field_handles(hir_init)
                 self.mark_optional_call_init(symbol.id, init, has_annotation, s.bind_optional_payload, sym_type)
                 val binding_type: HirType = if has_annotation:
                     annotated_hir_type
@@ -1507,6 +1816,16 @@ impl HirLowering:
                         case _: sym_type = inferred
                 val symbol = self.symbols.define(name, SymbolKind.Variable, sym_type, s.span, Visibility.Private, true, nil)
                 self.local_annotation_provenance[symbol.id] = has_annotation
+                if has_annotation and is_read_only_handle_name(parser_type_kind_named_name(ast_type.kind)):
+                    self.immutable_view_symbols[symbol.id] = parser_type_kind_named_name(ast_type.kind)
+                    val fb_vr_inner = read_only_handle_inner_type_name(ast_type.kind)
+                    if fb_vr_inner != "":
+                        self.immutable_view_inner_types[symbol.id] = fb_vr_inner
+                if not is_read_only_handle_name(parser_type_kind_named_name(ast_type.kind)):
+                    self.flag_frozen_alias(hir_init, s.span)
+                    self.propagate_immutable_view_alias(symbol.id, hir_init)
+                self.flag_read_only_handle_expr_calls(hir_init, s.span)
+                self.record_ctor_field_handles(hir_init)
                 if val init_present = init:
                     self.mark_optional_call_init(symbol.id, init_present, has_annotation, s.bind_optional_payload, sym_type)
                 val binding_type: HirType = if has_annotation:
@@ -1649,7 +1968,10 @@ impl HirLowering:
                 # Bare-lift: explicit Some(...) builds a heap Option box on the
                 # stage4 native lane; MIR lower_expr then sees the box header
                 # (<value:0x100000004>) instead of the expr (bug doc 2026-07-23).
-                val return_value: HirExpr? = self.lower_hir_expr(value)
+                val lowered_ret_fb = self.lower_hir_expr(value)
+                self.flag_read_only_handle_expr_calls(lowered_ret_fb, s.span)
+                self.record_return_handle_capability(lowered_ret_fb)
+                val return_value: HirExpr? = lowered_ret_fb
                 if (rt_env_get("SIMPLE_MIR_RET_TRACE") ?? "") == "1":
                     print "[hir-ret] StmtKind.Return ast_nil={value == nil} hir_nil={return_value == nil}"
                 HirStmtKind.Expr(HirExpr(

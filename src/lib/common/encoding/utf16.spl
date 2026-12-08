@@ -9,7 +9,7 @@
 #     High surrogate: 0xD800 + ((cp - 0x10000) >> 10)
 #     Low surrogate:  0xDC00 + ((cp - 0x10000) & 0x3FF)
 
-use std.common.encoding.utf8.{utf8_decode_all}
+use std.common.encoding.utf8.{utf8_decode_all, text_from_codepoints}
 
 # ============================================================================
 # UTF-16 encode codepoint
@@ -212,3 +212,59 @@ fn utf8_to_utf16(bytes: [i64]) -> [i64]:
     """Convert UTF-8 byte array to UTF-16 code units."""
     val codepoints = utf8_decode_all(bytes)
     utf16_encode_all(codepoints)
+
+pub fn utf16_decode_stream(bytes: [i64], start: i64, big_endian: bool, stream: bool) -> (text, bool, [i64]):
+    """WHATWG UTF-16LE/BE streaming decoder from `start`.
+    Returns (decoded_text, had_error, pending_bytes)."""
+    var cps: [i64] = []
+    var error = false
+    var pending: [i64] = []
+    var i = start
+    val n = bytes.len()
+    while i < n:
+        if i + 1 >= n:
+            if stream:
+                pending.push(bytes[i])
+            else:
+                cps.push(0xFFFD)
+                error = true
+            break
+        val b0 = bytes[i]
+        val b1 = bytes[i + 1]
+        val u = if big_endian: (b0 << 8) | b1 else: b0 | (b1 << 8)
+        if u >= 0xD800 and u <= 0xDBFF:
+            if i + 2 >= n:
+                if stream:
+                    pending.push(b0)
+                    pending.push(b1)
+                else:
+                    cps.push(0xFFFD)
+                    error = true
+                break
+            if i + 3 >= n:
+                if stream:
+                    pending.push(b0)
+                    pending.push(b1)
+                    pending.push(bytes[i + 2])
+                else:
+                    cps.push(0xFFFD)
+                    error = true
+                break
+            val b2 = bytes[i + 2]
+            val b3 = bytes[i + 3]
+            val u2 = if big_endian: (b2 << 8) | b3 else: b2 | (b3 << 8)
+            if u2 >= 0xDC00 and u2 <= 0xDFFF:
+                cps.push(0x10000 + ((u - 0xD800) << 10) + (u2 - 0xDC00))
+                i = i + 4
+            else:
+                cps.push(0xFFFD)
+                error = true
+                i = i + 2
+        elif u >= 0xDC00 and u <= 0xDFFF:
+            cps.push(0xFFFD)
+            error = true
+            i = i + 2
+        else:
+            cps.push(u)
+            i = i + 2
+    (text_from_codepoints(cps), error, pending)

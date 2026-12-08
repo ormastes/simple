@@ -140,7 +140,7 @@ pub fn analyze_condition(cond: HirExpr, type_lookup: fn(i64) -> HirType?) -> [Na
         case Unary(op, operand):
             match op:
                 case Not:
-                    negate_facts(analyze_condition(operand, type_lookup))
+                    _negate_condition_facts(analyze_condition(operand, type_lookup))
                 case _: []
 
         # Bare variable (truthiness check)
@@ -176,9 +176,21 @@ fn _analyze_binary_condition(op: HirBinOp, left: HirExpr, right: HirExpr, span: 
 
         case _: []
 
+fn _narrowable_symbol_id(e: HirExpr) -> i64:
+    """Symbol id of a plain local reference (`Var`, or `NamedVar`, which is how
+    HIR lowering spells a named local), else -1."""
+    match e.kind:
+        case Var(symbol): symbol.id
+        case NamedVar(symbol, _): symbol.id
+        case _: -1
+
 fn _analyze_neq(left: HirExpr, right: HirExpr, span: Span, type_lookup: fn(i64) -> HirType?) -> [NarrowingFact]:
-    """Analyze x != nil or nil != x for narrowing."""
-    # x != nil
+    """Analyze x != nil or nil != x for narrowing.
+
+    Only a `Var` operand narrows; the lowered `NamedVar` spelling is left
+    unnarrowed on purpose: in compiled Simple `None == nil` is false, so a
+    nil comparison is not a presence guard for a None-producing value. Use
+    `x.?` / `x.is_none()` / `x.is_some()` (owner rule: never widen nil)."""
     match (left.kind, right.kind):
         case (Var(symbol), NilLit):
             _make_nil_check_fact(symbol.id, span, false, type_lookup)
@@ -271,15 +283,16 @@ fn _analyze_is_not(left: HirExpr, right: HirExpr, span: Span, type_lookup: fn(i6
 
 fn _analyze_exists_check(base: HirExpr, span: Span, type_lookup: fn(i64) -> HirType?) -> [NarrowingFact]:
     """Analyze x.? for narrowing -- narrows Optional(T) to T."""
+    val exists_sym_id = _narrowable_symbol_id(base)
     match base.kind:
-        case Var(symbol):
-            val sym_type = type_lookup(symbol.id)
+        case Var(_) | NamedVar(_, _):
+            val sym_type = type_lookup(exists_sym_id)
             match sym_type:
                 case Some(ty):
                     match ty.kind:
                         case Optional(inner):
                             return [NarrowingFact(
-                                symbol_id: symbol.id,
+                                symbol_id: exists_sym_id,
                                 original_type: ty,
                                 narrowed_type: inner,
                                 condition: NarrowingCondition.ExistsCheck,
@@ -404,6 +417,42 @@ pub fn negate_facts(facts: [NarrowingFact]) -> [NarrowingFact]:
                 pass
         i = i + 1
     result
+
+fn _negate_condition_facts(facts: [NarrowingFact]) -> [NarrowingFact]:
+    """Facts for `not cond`. Like negate_facts, except a presence fact
+    (`x.?`, truthiness) becomes the "x is absent" fact
+    (NilCheck(negated: true), narrowed type = the original optional, so no
+    narrowing in the then-branch) instead of being dropped. Negating that
+    again yields `T`, so `if not x.?: return` narrows x for the rest of the
+    block, as `if x.is_none(): return` already does.
+    negate_facts itself is unchanged: else-branches still get no fact."""
+    var result: [NarrowingFact] = []
+    for fact in facts:
+        val presence = match fact.condition:
+            # NilCheck(negated: false) is deliberately NOT a presence fact here:
+            # it also comes from a nil comparison, and `not (x != nil)` is not a
+            # guard for a None-producing value (None == nil is false).
+            case ExistsCheck: true
+            case Truthiness: true
+            case _: false
+        val negated_fact = if presence: _absent_fact(fact) else: _negate_single_fact(fact)
+        match negated_fact:
+            case Some(value): result = result.push(value)
+            case None: pass
+    result
+
+fn _absent_fact(fact: NarrowingFact) -> NarrowingFact?:
+    """The x-is-absent fact (NilCheck(negated: true)) for a presence fact on an optional symbol."""
+    match fact.original_type.kind:
+        case Optional(_):
+            Some(NarrowingFact(
+                symbol_id: fact.symbol_id,
+                original_type: fact.original_type,
+                narrowed_type: fact.original_type,
+                condition: NarrowingCondition.NilCheck(negated: true),
+                span: fact.span
+            ))
+        case _: None
 
 fn _negate_single_fact(fact: NarrowingFact) -> NarrowingFact?:
     """Negate a single narrowing fact. Returns nil if no useful negation exists."""
