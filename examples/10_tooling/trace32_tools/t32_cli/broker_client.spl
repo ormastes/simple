@@ -1,0 +1,114 @@
+# reason: broker wire contract fixes i64 incarnation/stop-generation/cursor and text ids.
+#![allow(primitive_api)]
+# T32 CLI broker client: `simple t32 --session <daemon>/t<sid> ...` is forwarded to the
+# daemon's T32 worker backend (worker_backend.spl) through the file-IPC transport.
+# design: doc/05_design/app/t32_session_worker/design.md section 6.
+use std.io_runtime.{getpid, time_now_unix_micros}
+use std.common.debug.contracts_v1.{debug_wire_v1}
+use app.debug_broker.ids.{qualified_id_parse}
+use app.debug_broker.protocol_v1.{BrokerRequestV1, BrokerReplyV1, BrokerStatusV1, broker_request_v1}
+use app.debug_broker.state.{SessionRecordV1}
+use app.debug_broker.transport.{broker_config, broker_call, broker_read_incarnation}
+use app.debug_broker.registry.{registry_root}
+use app.mcp_t32.session_worker.{t32_pick_op_core}
+
+fn is_mutation_op(op: text) -> bool:
+    op == "resume" or op == "step" or op == "close" or op == "detach"
+
+# Map CLI words (selection flags already stripped) to a broker op. Ops with no broker
+# verb are refused, not emulated.
+pub fn t32_broker_op_for(args: [text]) -> Result<text, text>:
+    if args.len() == 0:
+        return Err("no command given")
+    val cmd = args[0]
+    if cmd == "status":
+        return Ok("observe")
+    if cmd == "sessions" and args.len() >= 2:
+        if args[1] == "close":
+            return Ok("close")
+        if args[1] == "detach":
+            return Ok("detach")
+    if cmd == "cmd" and args.len() >= 2:
+        val verb = args[1].lower()
+        if verb == "go":
+            return Ok("resume")
+        if verb == "step":
+            return Ok("step")
+    Err("{cmd}: not supported over a broker session (supported: status, sessions close|detach, cmd go|step)")
+
+pub fn t32_broker_request(op: text, qualified: text, incarnation: i64, core: text, stop_gen: i64, request_id: text) -> Result<BrokerRequestV1, text>:
+    val q = qualified_id_parse(qualified)?
+    val wire = debug_wire_v1(request_id, qualified, "control", "debug", op, "text", "")
+    Ok(broker_request_v1(request_id, op, q.daemon.value, q.sid, incarnation, core, stop_gen, 0, 5000, wire))
+
+fn status_name(s: BrokerStatusV1) -> text:
+    match s:
+        BrokerStatusV1.Ok: "ok"
+        BrokerStatusV1.Error: "error"
+        BrokerStatusV1.OutcomeUnknown: "outcome_unknown"
+        BrokerStatusV1.StaleStop: "stale_stop"
+        BrokerStatusV1.OwnerLost: "owner_lost"
+        BrokerStatusV1.VersionUnsupported: "version_unsupported"
+
+fn is_ok(s: BrokerStatusV1) -> bool:
+    match s:
+        BrokerStatusV1.Ok: true
+        _: false
+
+# (text, exit code). Only Ok exits 0.
+pub fn t32_broker_render(r: BrokerReplyV1) -> (text, i64):
+    var out = "status={status_name(r.status)}"
+    if r.reason != "":
+        out = out + " reason={r.reason}"
+    match r.record:
+        Some(rec):
+            out = out + " stop_generation={rec.stop_generation} cursor={rec.output_cursor}"
+        None: ()
+    if r.next_hint != "":
+        out = out + "\nhint: {r.next_hint}"
+    (out, if is_ok(r.status): 0 else: 1)
+
+fn stop_gen_of(r: BrokerReplyV1) -> i64:
+    match r.record:
+        Some(rec): rec.stop_generation
+        None: 0
+
+fn fresh_id(tag: text) -> text:
+    "t32-{tag}-{getpid()}-{time_now_unix_micros()}"
+
+# IO: forward one CLI command to the daemon owning `qualified`. Mutations first observe
+# to learn the current stop generation (the broker rejects a stale one).
+pub fn t32_broker_run(qualified: text, args: [text], core: text) -> i64:
+    val op = match t32_broker_op_for(args):
+        Err(e):
+            print "error: {e}"
+            return 1
+        Ok(o): o
+    val q = match qualified_id_parse(qualified):
+        Err(e):
+            print "error: {e}"
+            return 1
+        Ok(v): v
+    val cfg = broker_config(registry_root(), q.daemon.value)
+    val inc = broker_read_incarnation(cfg)
+    if inc == 0:
+        print "error: daemon {q.daemon.value} is not running (no incarnation published); start it or check --daemon"
+        return 1
+    var stop_gen: i64 = 0
+    if is_mutation_op(op):
+        val probe = match t32_broker_request("observe", qualified, inc, core, 0, fresh_id("o")):
+            Err(e):
+                print "error: {e}"
+                return 1
+            Ok(p): p
+        stop_gen = stop_gen_of(broker_call(cfg, probe, 5000))
+    val req = match t32_broker_request(op, qualified, inc, core, stop_gen, fresh_id(op)):
+        Err(e):
+            print "error: {e}"
+            return 1
+        Ok(rq): rq
+    val rendered = t32_broker_render(broker_call(cfg, req, 5000))
+    print rendered.0
+    rendered.1
+
+export t32_pick_op_core, t32_broker_op_for, t32_broker_request, t32_broker_render, t32_broker_run

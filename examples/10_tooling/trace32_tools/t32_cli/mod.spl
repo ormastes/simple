@@ -6,6 +6,7 @@ use app.t32_cli.bridge.{bridge_sessions_list, bridge_session_open, bridge_sessio
 use app.t32_cli.render.{render_result, render_error}
 use app.t32_cli.commands.{all_top_level_names, subcmds_for, find_shared_access_command}
 use app.t32_cli.cli_shell.{start_t32_shell}
+use app.t32_cli.broker_client.{t32_broker_run}
 use app.t32_cli.session_flags.{t32_parse_session_flags, t32_help_text}
 use app.t32_cli.error_codes.{t32_err_unknown_cmd, t32_err_unknown_subcmd, t32_err_missing_args}
 export use app.t32_cli.access_error.{t32_map_access_error}
@@ -24,6 +25,7 @@ var t32_access_request_id: text = ""
 var t32_access_timeout_ms: i64 = 5000
 var t32_access_confirmed: bool = false
 var t32_cli_agent_mode: bool = false
+var t32_cli_op_core: text = ""
 
 pub fn t32_cli_main(args: [text]) -> i64:
     t32_access_exit_code = 0
@@ -43,13 +45,13 @@ pub fn t32_cli_main(args: [text]) -> i64:
             print_access_error(e, false)
             return t32_access_exit_code
         Ok(sel): sel
+    # --core is bound per op (t32_cli_op_core is reassigned every invocation); it never
+    # touches MCP_T32_CURRENT_CORE, so a shell session cannot leak a core across commands.
+    t32_cli_op_core = selection.core
     if selection.session.contains("/"):
-        print_access_error("session {selection.session}: no daemon backend is connected; use a local t32_<inc>_<seq> id", false)
-        return t32_access_exit_code
+        return t32_broker_run(selection.session, selection.rest, selection.core)
     if selection.session != "":
         MCP_T32_CURRENT_SESSION = selection.session
-    if selection.core != "":
-        MCP_T32_CURRENT_CORE = selection.core
     t32_cli_agent_mode = selection.agent_mode
     if selection.rest.len() == 0:
         print_usage()
@@ -346,7 +348,7 @@ fn cmd_cmd(args: [text]):
                 return
             val command = args[1]
             val force = has_flag(args, "--force")
-            print_bridge(bridge_cmd_run(command, force))
+            print_bridge(bridge_cmd_run(command, force, t32_cli_op_core))
         _: print t32_err_unknown_subcmd("cmd", sub, subcmds_for("cmd"))
 
 fn cmd_cmm(args: [text]):
@@ -360,7 +362,7 @@ fn cmd_cmm(args: [text]):
     val force = has_flag(args, "--force")
     val timeout_ms = get_flag_value(args, "--timeout", "0")
     val timeout = parse_int(timeout_ms)
-    print_bridge(bridge_cmm_run(script, wait, timeout, capture_area, force))
+    print_bridge(bridge_cmm_run(script, wait, timeout, capture_area, force, t32_cli_op_core))
 
 fn cmd_eval(args: [text]):
     if args.len() == 0:
@@ -440,7 +442,7 @@ fn cmd_action(args: [text]):
 # --- Observability Commands ---
 
 fn cmd_status(args: [text]):
-    print_bridge(bridge_status_snapshot())
+    print_bridge(bridge_status_snapshot(t32_cli_op_core))
 
 fn cmd_history(args: [text]):
     val count = if args.len() > 0: parse_int(args[0]) else: 20
@@ -488,7 +490,7 @@ fn cmd_area(args: [text]):
         "read":
             val name = if args.len() > 1 and not args[1].starts_with("--"): args[1] else: "A000"
             val clear = has_flag(args, "--clear")
-            print_bridge(bridge_area_read(name, clear))
+            print_bridge(bridge_area_read(name, clear, t32_cli_op_core))
         _: print t32_err_unknown_subcmd("area", sub, subcmds_for("area"))
 
 fn cmd_cmm_commands(args: [text]):
