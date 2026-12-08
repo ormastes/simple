@@ -12,17 +12,23 @@
 #   - representation_frames_v1: promoted with the parser owners and dropped
 #     unfreed by the next parser reset. The streaming loop keeps only the
 #     module surface, so it now calls representation_parser_release_frames_v1()
-#     before the promotion. The probe runs the loop both ways.
+#     before the promotion;
+#   - the flat declaration pools: process-lived arenas whose per-declaration
+#     texts were promoted and then dropped by the next in-place clear. The
+#     streaming loop now clears them inside the scope
+#     (decl_pools_release_parse_scratch_v1).
+# The probe runs the loop both ways: scratch kept, as every retained parse
+# still does, and scratch released.
 # Bug: doc/08_tracking/bug/parse_phase_rss_growth_2026-12-07.md
 #
 # Run natively: the counters are the native runtime's. Under the seed
 # interpreter they do not move. Measured with the seed's native build
 # (2026-12-08, seed c688899df5f4d1b1), same recipe as
 # aspect_registry_path_cap_alloc_probe.spl:
-#   release tip 5af46195328 (release call removed; the function is new):
-#     @@RED@@
+#   release tip 5af46195328 (release calls removed; the functions are new):
+#     FAIL reason=aux-bytes-grew files=64 kept_aux=7627264 kept_objects=68610 released_aux=7988224 released_objects=68610
 #   with the change:
-#     @@GREEN@@
+#     PASS files=64 kept_aux=4187904 kept_objects=67330 released_aux=1188864 released_objects=13570
 use std.spec.{describe, it, expect}
 use compiler.core.parser.{parse_module_silent_checked}
 use compiler.core.ast.{ast_reset, ast_prepare_persistent_owner_v1}
@@ -30,6 +36,7 @@ use compiler.frontend.core.lexer.{lexer_release_parse_source_globals}
 use compiler.frontend.core.lexer_struct.{core_token_text_intern_reset}
 use compiler.frontend.core.representation_declarations_v1.{representation_parser_release_frames_v1}
 use compiler.frontend.retained_parse_owners_v1.{frontend_promote_retained_parse_owners_v1}
+use compiler.frontend.core._Ast.decl_nodes.{decl_pools_release_parse_scratch_v1}
 
 extern fn rt_transient_array_scope_begin() -> bool
 extern fn rt_transient_array_scope_pause() -> bool
@@ -41,11 +48,12 @@ val PROBE_FUNCTIONS: i64 = 120
 val PROBE_WARM_FILES: i64 = 16
 val PROBE_FILES: i64 = 64
 # Container bytes one file may leave behind once frames are released. The
-# interner table alone was @@TABLE@@ bytes per file.
+# release tip left 119 KiB per file (frames kept), this change 65 KiB with
+# frames kept and 19 KiB with frames released.
 val PROBE_AUX_BOUND_PER_FILE: i64 = 24576
 # Registered objects one file may leave behind once frames are released.
-# Kept frames cost at least three arrays per declaration.
-val PROBE_OBJECT_BOUND_PER_FILE: i64 = 640
+# Kept frames and declaration texts cost at least seven blocks per declaration.
+val PROBE_OBJECT_BOUND_PER_FILE: i64 = 256
 
 fn probe_fail(message: text) -> i32:
     print("parse_scope_scratch_alloc_probe=FAIL reason=" + message)
@@ -71,6 +79,7 @@ fn probe_file(source: text, path: text, release_frames: bool, expect_parse_failu
     val parse_failed = parse_module_silent_checked(source, path)
     if release_frames:
         representation_parser_release_frames_v1()
+        decl_pools_release_parse_scratch_v1()
     if not rt_transient_array_scope_pause():
         val _ended = rt_transient_array_scope_end()
         return "scope-pause"
