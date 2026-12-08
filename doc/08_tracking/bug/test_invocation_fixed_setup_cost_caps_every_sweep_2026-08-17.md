@@ -1,7 +1,7 @@
 # `bin/simple test` pays a huge fixed per-invocation cost; directory targets cannot avoid it
 
 - **Date:** 2026-08-17
-- **Status:** OPEN (root cause characterized; the fix is seed-side)
+- **Status:** wait-verify (P2; compiled `.smf` worker cache landed, pure-Simple Stage-2/3 runtime verification pending)
 - **Severity:** HIGH — this is what capped every test sweep on this machine
 - **Binary under test:** `bin/release/x86_64-unknown-linux-gnu/simple` (the **Rust seed**)
 
@@ -236,3 +236,10 @@ doc/06_spec/02_integration/app/test_runner/single_runner_directory_target_spec.m
   - `test/01_unit/app/test_daemon/light_daemon_worker_cache_spec.spl`: `outcome=OK declared>=4 executed=4 passed=4 failed=0` (`RC=0`), micro-bench `worker_cache micro-bench: cold_compile_ms=320 warm_10x_resolve_ms=817`.
   - Sibling `test_daemon` specs passed sequentially: `light_daemon_pinned_bypass_spec.spl` (`3/3`), `light_request_claim_spec.spl` (`2/2`), `test_daemon_light_protocol_spec.spl` (`6/6`), `test_daemon_verdict_line_emission_spec.spl` (`8/8`).
 - **Status:** `fix-implemented-verification-pending` (`waiting-for:` Linux host with pure-Simple binary defining `rt_text_is_ascii` to verify `light_daemon` warm `.smf` worker execution end-to-end).
+
+## 2026-12-08 ARM64 Linux Audit (`goal-a2-v11`)
+
+- **Disposition:** `wait-verify` (live `.smf` daemon worker verification requires pure-Simple Stage-2/3 binary runtime defining `rt_text_is_ascii`, rebuild-gated).
+- **Specs (`bin/local/simple --mode=interpreter`):**
+  - `test/01_unit/app/test_daemon/light_daemon_worker_cache_spec.spl`: `4 passed, 0 failed`.
+  - `test/01_unit/app/test_daemon/light_daemon_pinned_bypass_spec.spl`: `3 passed, 0 failed`.

@@ -1,6 +1,6 @@
 # Test runner reports a failed native producer as `exit=-1, limit=infrastructure` with empty output (2026-11-12)
 
-Status: fix-implemented-verification-pending (2026-11-27, W2-3 Windows fixes layered over 2026-11-16 owned-scope diagnostics). Not verified: end-to-end native runner route on a real Stage 2 compiler failure.
+Status: OPEN (P2) — Linux runtime_process_owned.c head-only capture drops tail diagnostics; Stage 2 native producer route pending
 
 ## Symptom
 Four specs of `test/01_unit/lib/common/config_core` through the Stage 2-built runner (PR #8510
@@ -36,3 +36,12 @@ the runner's `Error:` line with the producer stderr file in `TMPDIR`.
 - `src/lib/nogc_sync_mut/test_runner/test_executor_composite.spl`, `src/app/mcp/main_lazy_ctx_tools.spl`, `test/02_integration/hal_env/hal_env_process_spec.spl`, `test/03_system/app/perf/feature/simple_build_test_abnormality_detection_spec.spl`, `test/fixtures/test_runner_native_process_capture/main.spl`, `resource_scope_failed_child_diagnostics_spec.spl`, and `resource_scope_child_spawn_spec.spl`: read `.usage.exit_code.value` (`i32`) for `MetricExitCode`.
 - Verified (`--mode=interpreter`): `resource_scope_failed_child_diagnostics_spec.spl` 2/2 PASS, `resource_scope_child_spawn_spec.spl` 12/12 PASS (incl. live multi-arg `cmd.exe /c` via `run_in_owned_test_resource_scope`), `windows_command_owner_v2_spec.spl` 11/11 PASS, `portable_process_hal_spec.spl` 2/2 PASS, `ctx_capture_truncation_spec.spl` 4/4 PASS (`hal_env_process_spec.spl` skipped 4 POSIX cases on Windows; `simple_build_test_abnormality_detection_spec.spl` pre-existing `@manual_section` parse-error under seed).
 - End-to-end Stage 2 native producer failure propagation remains pending native Linux/Stage 2 verification.
+
+## 2026-12-08 ARM64 Linux Audit (`goal-a2-v11`)
+
+- **Disposition:** `open` (Linux `runtime_process_owned.c:824-836` `owned_async_capture_one` still retains head-only bytes and drops tail diagnostics).
+- **Specs on ARM64 Linux (`bin/local/simple --mode=interpreter`):**
+  - `test/01_unit/app/buildrunner/portable_process_hal_spec.spl`: `2 passed, 0 failed`.
+  - `test/01_unit/app/mcp/ctx_capture_truncation_spec.spl`: `4 passed, 0 failed`.
+  - `test/01_unit/lib/nogc_sync_mut/io/resource_scope_failed_child_diagnostics_spec.spl`: `1 passed, 1 failed` (tail dropped by `runtime_process_owned.c`).
+  - `test/01_unit/lib/nogc_sync_mut/io/resource_scope_child_spawn_spec.spl`: `10 passed, 2 failed` (`mawk` 8192-byte `sprintf` limit skips `MemoryMax` overrun).

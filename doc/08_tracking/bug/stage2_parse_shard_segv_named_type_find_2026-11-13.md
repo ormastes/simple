@@ -1,7 +1,7 @@
 # Stage 2 parse shard SIGSEGV in `named_type_find` (companion public-summary re-parse)
 
 - id: stage2_parse_shard_segv_named_type_find_2026-11-13
-- status: fixed in source (seed red->green); native confirmation pending a Stage 2 rebuild
+- Status: wait-verify (fixed in source; native confirmation pending a Stage 2 rebuild)
 - severity: P2 (parse warm-up shards die; the build continues without the
   parser cache, so every downstream phase pays a cold parse)
 - found: 2026-11-13, bootstrap-fable-17 Phase 2 matrix `test_runner_build`
@@ -250,3 +250,8 @@ warnings are on lines this change did not touch. The new spec has 0 errors.
 
 - Verified host unit spec `test/01_unit/compiler/cache/public_summary_validation_parse_isolation_spec.spl` (`2/2` passed, `0` failed in `--mode=interpreter`).
 - Aligned `.sdn` shard status from stale `open` to `fix-implemented-verification-pending` (Stage 2 native parse-shard rebuild verification remains pending).
+
+## 2026-12-08 ARM64 Linux Audit (`goal-a2-v11`)
+
+- **Disposition:** `wait-verify` (native Stage-2 parse-shard SIGSEGV check remains rebuild-gated).
+- **Spec (`bin/local/simple --mode=interpreter`):** `test/01_unit/compiler/cache/public_summary_validation_parse_isolation_spec.spl` -> `2 passed, 0 failed`.
