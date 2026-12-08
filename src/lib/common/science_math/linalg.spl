@@ -1,7 +1,9 @@
 """Linalg — linear algebra scaffold for the science math lib.
 
 Phase 3 (BLAS Layer A subset): dot product, matrix multiply, transpose,
-identity matrix, and Frobenius norm.  Mock backend: pure-Simple.
+identity matrix, Frobenius norm, pivoted-LU determinant and Gauss-Jordan
+inverse (the numeric owner behind Calc MMULT/MDETERM/MINVERSE).
+Mock backend: pure-Simple.
 
 Import path: use std.common.science_math.linalg.{mat_mul, dot, ...}
 """
@@ -126,6 +128,120 @@ pub fn frobenius_norm(a: Matrix) -> f64:
         s = s + a.data[i] * a.data[i]
         i = i + 1
     unsafe(capabilities: [ffi]): rt_math_sqrt(s)
+
+fn _abs_f64(v: f64) -> f64:
+    if v < 0.0:
+        return 0.0 - v
+    v
+
+pub fn mat_det(a: Matrix) -> f64:
+    """Determinant of a square matrix via LU decomposition with partial
+    pivoting (signed product of pivots). A zero pivot column means the matrix
+    is singular and the determinant is 0. The caller checks squareness."""
+    val n = a.rows
+    var d: [f64] = []
+    for v in a.data:
+        d.push(v)
+    var det = 1.0
+    var i = 0
+    while i < n:
+        var piv = i
+        var maxv = _abs_f64(d[i * n + i])
+        var r = i + 1
+        while r < n:
+            val v = _abs_f64(d[r * n + i])
+            if v > maxv:
+                maxv = v
+                piv = r
+            r = r + 1
+        if maxv == 0.0:
+            return 0.0
+        if piv != i:
+            var c = 0
+            while c < n:
+                val tmp = d[i * n + c]
+                d[i * n + c] = d[piv * n + c]
+                d[piv * n + c] = tmp
+                c = c + 1
+            det = 0.0 - det
+        val pivot = d[i * n + i]
+        det = det * pivot
+        var rr = i + 1
+        while rr < n:
+            val factor = d[rr * n + i] / pivot
+            var cc = i
+            while cc < n:
+                d[rr * n + cc] = d[rr * n + cc] - factor * d[i * n + cc]
+                cc = cc + 1
+            rr = rr + 1
+        i = i + 1
+    det
+
+pub fn mat_inverse(a: Matrix) -> Matrix:
+    """Inverse of a square matrix by Gauss-Jordan elimination on [A|I] with
+    partial pivoting. A singular matrix yields a 0x0 matrix (rows == 0); the
+    caller checks squareness and maps the singular case to its own error."""
+    val n = a.rows
+    val w = 2 * n
+    var m: [f64] = []
+    var rb = 0
+    while rb < n:
+        var cb = 0
+        while cb < n:
+            m.push(a.data[rb * n + cb])
+            cb = cb + 1
+        var ci = 0
+        while ci < n:
+            if ci == rb:
+                m.push(1.0)
+            else:
+                m.push(0.0)
+            ci = ci + 1
+        rb = rb + 1
+    var i = 0
+    while i < n:
+        var piv = i
+        var maxv = _abs_f64(m[i * w + i])
+        var rr = i + 1
+        while rr < n:
+            val v = _abs_f64(m[rr * w + i])
+            if v > maxv:
+                maxv = v
+                piv = rr
+            rr = rr + 1
+        if maxv == 0.0:
+            return Matrix(data: [], rows: 0, cols: 0)
+        if piv != i:
+            var c = 0
+            while c < w:
+                val tmp = m[i * w + c]
+                m[i * w + c] = m[piv * w + c]
+                m[piv * w + c] = tmp
+                c = c + 1
+        val pv = m[i * w + i]
+        var cn = 0
+        while cn < w:
+            m[i * w + cn] = m[i * w + cn] / pv
+            cn = cn + 1
+        var er = 0
+        while er < n:
+            if er != i:
+                val f = m[er * w + i]
+                var ec = 0
+                while ec < w:
+                    m[er * w + ec] = m[er * w + ec] - f * m[i * w + ec]
+                    ec = ec + 1
+            er = er + 1
+        i = i + 1
+    var out: [f64] = []
+    var ro = 0
+    while ro < n:
+        var co = n
+        while co < w:
+            out.push(m[ro * w + co])
+            co = co + 1
+        ro = ro + 1
+    Matrix(data: out, rows: n, cols: n)
 
 @unsafe(reason: "raw scalar math ABI", capabilities: [ffi])
 extern fn rt_math_sqrt(x: f64) -> f64
