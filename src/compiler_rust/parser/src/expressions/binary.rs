@@ -1,5 +1,6 @@
 use crate::ast::{BinOp, Expr, UnaryOp};
 use crate::error::ParseError;
+use crate::expressions::placeholder::transform_placeholder_lambda;
 use crate::parser_impl::core::Parser;
 use crate::token::TokenKind;
 
@@ -121,7 +122,35 @@ impl<'a> Parser<'a> {
     // Precedence (lowest to highest): pipe, compose/layer_connect, parallel, or, and, equality, comparison, bitwise_or, bitwise_xor, bitwise_and, shift, term, factor, power
 
     // Pipeline operator |> (lowest precedence - passes value to function)
-    parse_binary_single!(parse_pipe, parse_compose, PipeForward, BinOp::PipeForward);
+    // Match pure-Simple parse_pipe: transform placeholder lambdas on non-call
+    // RHS expressions (e.g. `5 |> (_1 * 3)`) before outer var_decl/call
+    // placeholder rewriting wraps the whole pipe expression in an outer lambda.
+    pub(crate) fn parse_pipe(&mut self) -> Result<Expr, ParseError> {
+        let mut left = self.parse_compose()?;
+        loop {
+            if self.check(&TokenKind::PipeForward) {
+                self.advance();
+                self.binary_indent_count += self.skip_newlines_and_indents_for_method_chain();
+            } else if self.peek_through_newlines_and_indents_is(&TokenKind::PipeForward) {
+                self.binary_indent_count += self.skip_newlines_and_indents_for_method_chain();
+                self.advance();
+                self.binary_indent_count += self.skip_newlines_and_indents_for_method_chain();
+            } else {
+                break;
+            }
+            let right = self.parse_compose()?;
+            let right = match &right {
+                Expr::Call { .. } | Expr::MethodCall { .. } => right,
+                _ => transform_placeholder_lambda(right),
+            };
+            left = Expr::Binary {
+                op: BinOp::PipeForward,
+                left: Box::new(left),
+                right: Box::new(right),
+            };
+        }
+        Ok(left)
+    }
 
     // LayerConnect ~> operator (between pipe and parallel)
     // ~> = ML layer composition (neural network layer connection)

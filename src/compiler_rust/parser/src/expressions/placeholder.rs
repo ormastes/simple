@@ -665,6 +665,30 @@ mod tests {
         assert_eq!(numbered_placeholder_index("_10"), Some(10));
     }
 
+    #[test]
+    fn pipe_to_paren_placeholder_lambda_binds_rhs_not_outer_pipe() {
+        let mut parser = crate::Parser::new("val result = 5 |> (_1 * 3)");
+        let module = parser.parse().expect("parse should succeed");
+        assert_eq!(module.items.len(), 1);
+        match &module.items[0] {
+            crate::ast::Node::Let(stmt) => {
+                let value = stmt.value.as_ref().expect("let value");
+                match value {
+                    Expr::Binary {
+                        op: crate::BinOp::PipeForward,
+                        left,
+                        right,
+                    } => {
+                        assert!(matches!(**left, Expr::Integer(5)));
+                        assert!(matches!(**right, Expr::Lambda { .. }), "expected RHS lambda, got {right:?}");
+                    }
+                    other => panic!("expected PipeForward binary expr, got {other:?}"),
+                }
+            }
+            other => panic!("expected Let node, got {other:?}"),
+        }
+    }
+
     fn fstring_with_expr(expr: Expr) -> Expr {
         let parts = vec![FStringPart::Literal("item:".to_string()), FStringPart::Expr(expr)];
         Expr::FString {
