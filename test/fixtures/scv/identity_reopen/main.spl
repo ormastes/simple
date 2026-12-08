@@ -1,0 +1,76 @@
+# Native two-process projection diagnostic; not an authority or a durable writer.
+use std.io_runtime.{get_args, file_read}
+use std.nogc_sync_mut.sffi.io.{file_create_exclusive}
+use std.scv.db_patch.*
+use std.scv.db_reducer.*
+use std.scv.db_snapshot.*
+use std.scv.db_identity_snapshot.*
+use std.scv.distributed_identity.*
+use std.scv.distributed_identity_map.*
+
+fn uid(counter: u64) -> EntityUid:
+    EntityUid(database_namespace: "00112233445566778899aabbccddeeff", entity_kind: "bug", actor: ActorIncarnation(hex: "ffeeddccbbaa99887766554433221100"), counter: counter)
+
+fn patch(operations: [DbOperation], counter: u64) -> DbPatch:
+    val raw = DbPatch(batch_id: "", repository: "repo", namespace: uid(1).database_namespace, epoch: 1, actor: "ffeeddccbbaa99887766554433221100", actor_counter: counter, base_revision: "", causal_dependencies: [], schema_revision: "s1", reducer_revision: "r1", operations: operations, payload_digest: "", digest_algorithm: "sha256", digest_version: 1, signer: "fixture", signature_algorithm: "ed25519", signature_version: 1, signature: [], provenance: "fixture")
+    db_patch_seal(raw).unwrap()
+
+fn policy() -> MergePolicy:
+    MergePolicy(repository: "repo", namespace: uid(1).database_namespace, epoch: 1, schema_revision: "s1", reducer_revision: "r1", fields: [DbFieldSchema(kind: "bug", field: "target", rule: FieldMergeRule.ScalarConflict)], constraints: [])
+
+fn start(root: text) -> i64:
+    val first = uid(1)
+    val allocation = identity_map_allocate(identity_map_empty(first.database_namespace, 1), first)
+    if allocation.code != "allocated" or allocation.sequence != 1: return 11
+    val creation = db_plan_patch(db_empty_state(), patch([DbOperation.Create(entity_ref_provisional(first), "bug", [])], 1), policy())
+    if creation.is_err(): return 12
+    val state = creation.unwrap()
+    if state.conflicts.len() != 0 or state.proposed.rows.len() != 1: return 13
+    val rows = db_snapshot_encode(state.proposed)
+    val identities = db_identity_snapshot_encode(allocation.state)
+    if rows.is_err() or identities.is_err(): return 14
+    if not file_create_exclusive(root + "/rows", rows.unwrap().to_bytes()): return 15
+    if not file_create_exclusive(root + "/identities", identities.unwrap().to_bytes()): return 16
+    print "PASS provisional creation and exact identity projection"
+    0
+
+fn reopen(root: text) -> i64:
+    val rows = file_read(root + "/rows")
+    val identities = file_read(root + "/identities")
+    val state = db_snapshot_decode(rows)
+    val identity = db_identity_snapshot_decode(identities)
+    if state.is_err() or identity.is_err(): return 21
+    val first = uid(1)
+    val ref = entity_ref_provisional(first)
+    val aliases = identity.unwrap()
+    if identity_map_reverse(aliases, "bug", 1) != entity_ref_canonical(ref): return 22
+    val same = identity_map_allocate(aliases, first)
+    if same.code != "existing" or same.sequence != 1: return 23
+    val next = identity_map_allocate(aliases, uid(2))
+    if next.code != "allocated" or next.sequence != 2: return 24
+    val alias = entity_ref_settled(SettledAlias(database_namespace: first.database_namespace, authority_epoch: 1, entity_kind: "bug", sequence: 1))
+    val condition = RowPrecondition(base_row: "", expected_revision: "", expected_fields: [])
+    val edit = DbOperation.UpdateFields(alias, [FieldEdit(field: "target", before: DbValue.Absent, after: DbValue.List([DbValue.Reference(alias)]))], condition)
+    val raw = patch([edit], 2)
+    val planned = db_plan_patch_with_identity(state.unwrap(), raw, policy(), aliases)
+    if planned.is_err(): return 25
+    val result = planned.unwrap()
+    if result.conflicts.len() != 0 or result.proposed.rows.len() != 1: return 26
+    if result.proposed.rows[0].entity != entity_ref_canonical(ref): return 27
+    val matches = db_values_equal(result.proposed.rows[0].fields[0].value, DbValue.List([DbValue.Reference(ref)]))
+    if matches.is_err() or not matches.unwrap(): return 28
+    if db_identity_snapshot_decode(identities + "00\n").is_ok(): return 29
+    val wrong_epoch = entity_ref_settled(SettledAlias(database_namespace: first.database_namespace, authority_epoch: 2, entity_kind: "bug", sequence: 1))
+    val wrong = patch([DbOperation.UpdateFields(wrong_epoch, [FieldEdit(field: "target", before: DbValue.Absent, after: DbValue.Reference(wrong_epoch))], condition)], 3)
+    if db_plan_patch_with_identity(state.unwrap(), wrong, policy(), aliases).is_ok(): return 30
+    print "PASS reopen, idempotent alias, next sequence, nested reference resolution and wrong epoch refusal"
+    0
+
+fn main() -> i64:
+    val args = get_args()
+    if args.len() < 3: return 90
+    val root = args[args.len() - 2]
+    val mode = args[args.len() - 1]
+    val result = if mode == "start": start(root) else: if mode == "reopen": reopen(root) else: 91
+    if result != 0: print "FAIL identity reopen {result}"
+    result
