@@ -118,7 +118,8 @@ available for a trusted multi-repository resolver. Status exposes only that
 binding's jobs, pending count, and oldest pending age computed from the
 durable initial admission timestamp (not the latest retry timestamp).
 A backward clock sample fails the status calculation. Wire v2 adds `admitted_at`. The strict decoder accepts canonical v1 bytes and
-revalidates them using the original schema; only the next mutating CAS writes
+revalidates them using the exact original schema (including the briefly used
+uniform integer-timestamp v1 layout); only the next mutating CAS writes
 v2. A never-claimed legacy job retains its provable initial `not_before`;
 other legacy admission ages are unknown rather than fabricated from retry time.
 Status reports unknown count and null overall oldest age when any pending age

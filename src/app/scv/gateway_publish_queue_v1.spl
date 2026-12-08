@@ -281,7 +281,7 @@ pub fn scv_gateway_queue_finish_v1(queue: ScvGatewayPublishQueueV1, key: text,
     _queue_validate_v1(result)?
     Ok(result)
 
-fn _queue_job_wire_v1(job: ScvGatewayPublishQueueJobV1, version: i64) -> SdnValue:
+fn _queue_job_wire_v1(job: ScvGatewayPublishQueueJobV1, with_age: bool) -> SdnValue:
     var fields: Dict<text, SdnValue> = {"key": SdnValue.String(job.key), "repository_id": SdnValue.String(job.repository_id),
         "principal_id": SdnValue.String(job.principal_id), "request_id": SdnValue.String(job.request_id),
         "topic_ref": SdnValue.String(job.topic_ref), "expected_base_head": SdnValue.String(job.expected_base_head),
@@ -291,19 +291,19 @@ fn _queue_job_wire_v1(job: ScvGatewayPublishQueueJobV1, version: i64) -> SdnValu
         "lease_started": SdnValue.Int(job.lease_started),
         "not_before": SdnValue.Int(job.not_before), "last_reason": SdnValue.String(job.last_reason),
         "observed_oid": SdnValue.String(job.observed_oid), "observation_digest": SdnValue.String(job.observation_digest)}
-    if version == 2:
+    if with_age:
         fields["admitted_at"] = if job.admitted_at < 0: SdnValue.Null else: SdnValue.Int(job.admitted_at)
     SdnValue.Dict(fields)
 
 # Existing API name identifies the queue domain; new writes use wire v2.
 pub fn scv_gateway_queue_encode_v1(queue: ScvGatewayPublishQueueV1) -> Result<text, text>:
-    _queue_encode_version_v1(queue, 2)
+    _queue_encode_version_v1(queue, 2, true)
 
-fn _queue_encode_version_v1(queue: ScvGatewayPublishQueueV1, version: i64) -> Result<text, text>:
+fn _queue_encode_version_v1(queue: ScvGatewayPublishQueueV1, version: i64, with_age: bool) -> Result<text, text>:
     _queue_validate_v1(queue)?
     var rows: [SdnValue] = []
     for job in queue.jobs:
-        rows.push(_queue_job_wire_v1(job, version))
+        rows.push(_queue_job_wire_v1(job, with_age))
     val encoded = sdn_encode_canonical(SdnValue.Dict({"version": SdnValue.Int(version),
         "last_repository": SdnValue.String(queue.last_repository), "jobs": SdnValue.Array(rows)}))
     if encoded.byte_len() > 1048576: return Err("SCV_GHQ_BACKPRESSURE")
@@ -314,21 +314,23 @@ fn _queue_text_v1(value: SdnValue) -> Result<text, text>:
         case String(item): Ok(item)
         case _: Err("SCV_GHQ_ENCODING")
 
-fn _queue_job_decode_v1(value: SdnValue, version: i64) -> Result<ScvGatewayPublishQueueJobV1, text>:
+fn _queue_job_decode_v1(value: SdnValue, version: i64, with_age: bool) -> Result<ScvGatewayPublishQueueJobV1, text>:
     var required = ["key", "repository_id", "principal_id",
         "request_id", "topic_ref", "expected_base_head", "candidate_oid", "content_sha256",
         "state", "attempts", "fence", "lease_owner", "lease_until", "lease_started", "not_before",
         "last_reason", "observed_oid", "observation_digest"]
-    if version == 2: required.push("admitted_at")
+    if with_age: required.push("admitted_at")
     val fields = scv_config_dict_v1(value, "jobs[]", required)?
     val attempts = scv_config_int_v1(fields["attempts"], "attempts", 0, QUEUE_ATTEMPTS_V1)?
     val not_before = scv_config_int_v1(fields["not_before"], "not_before", 0, QUEUE_CLOCK_LIMIT_V1)?
     # A never-claimed v1 job still has its original admission timestamp.
     # For later legacy state, don't substitute retry time for an unknown age.
     var admitted_at: i64 = if attempts == 0: not_before else: -1
-    if version == 2:
+    if with_age:
         match fields["admitted_at"]:
-            case Null: admitted_at = -1
+            case Null:
+                if version != 2: return Err("SCV_GHQ_ENCODING")
+                admitted_at = -1
             case _: admitted_at = scv_config_int_v1(fields["admitted_at"], "admitted_at", 0, QUEUE_CLOCK_LIMIT_V1)?
     Ok(ScvGatewayPublishQueueJobV1(key: _queue_text_v1(fields["key"])?,
         repository_id: _queue_text_v1(fields["repository_id"])?, principal_id: _queue_text_v1(fields["principal_id"])?,
@@ -354,14 +356,21 @@ pub fn scv_gateway_queue_decode_v1(encoded: text) -> Result<ScvGatewayPublishQue
     val fields = scv_config_dict_v1(document.value, "queue", ["version", "last_repository", "jobs"])?
     val version = scv_config_int_v1(fields["version"], "version", 1, 2)?
     var jobs: [ScvGatewayPublishQueueJobV1] = []
+    var with_age = version == 2
     match fields["jobs"]:
         case Array(items):
             if items.len() > QUEUE_CAPACITY_V1: return Err("SCV_GHQ_BACKPRESSURE")
+            # A short-lived pre-v2 writer emitted integer admission age
+            # while still reporting v1. Accept that exact uniform layout.
+            if version == 1 and items.len() > 0:
+                match items[0]:
+                    case Dict(first): with_age = first.contains_key("admitted_at")
+                    case _: return Err("SCV_GHQ_ENCODING")
             for item in items:
-                jobs.push(_queue_job_decode_v1(item, version)?)
+                jobs.push(_queue_job_decode_v1(item, version, with_age)?)
         case _: return Err("SCV_GHQ_ENCODING")
     val queue = ScvGatewayPublishQueueV1(last_repository: _queue_text_v1(fields["last_repository"])?, jobs: jobs)
-    if _queue_encode_version_v1(queue, version)? != encoded: return Err("SCV_GHQ_NONCANONICAL")
+    if _queue_encode_version_v1(queue, version, with_age)? != encoded: return Err("SCV_GHQ_NONCANONICAL")
     Ok(queue)
 
 export ScvGatewayPublishQueueJobV1, ScvGatewayPublishQueueV1, ScvGatewayPublishQueueClaimV1
