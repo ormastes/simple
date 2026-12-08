@@ -1646,7 +1646,7 @@ impl Lowerer {
                         ctx,
                         &mut destructure_stmts,
                         &mut destructured_shadowed,
-                    );
+                    )?;
 
                     // Lower the body with destructured variables in scope
                     let mut body = self.lower_block(&for_stmt.body, ctx)?;
@@ -4365,7 +4365,7 @@ impl Lowerer {
         }];
 
         let mut bound = Vec::new();
-        self.bind_sequence_destructure(temp_idx, tuple_ty, patterns, let_stmt.mutability, ctx, &mut stmts, &mut bound);
+        self.bind_sequence_destructure(temp_idx, tuple_ty, patterns, let_stmt.mutability, ctx, &mut stmts, &mut bound)?;
 
         Ok(stmts)
     }
@@ -4387,7 +4387,37 @@ impl Lowerer {
         ctx: &mut FunctionContext,
         stmts: &mut Vec<HirStmt>,
         bound: &mut Vec<(String, Option<usize>)>,
-    ) {
+    ) -> LowerResult<()> {
+        // A sequence of statically known arity (a tuple type) must have
+        // exactly as many elements as the pattern, or at least as many when it
+        // carries a rest. Otherwise the element read past the end used to bind
+        // garbage on the JIT (`val (a, b, c) = (1, 2); c` answered 3) and an
+        // extra element was dropped silently. Arrays and untyped values have
+        // no static arity: their element reads are bounds-checked at run time.
+        // A suffix-guessed return type is not evidence of the arity, and
+        // neither is the bare `tuple` type name (`fn g(x) -> tuple`), which
+        // lowers to a tuple type with no elements: its arity is unknown.
+        let declared_arity = match self.module.types.get(seq_ty) {
+            Some(HirType::Tuple(types)) if !types.is_empty() => Some(types.len()),
+            Some(HirType::LabeledTuple(fields)) if !fields.is_empty() => Some(fields.len()),
+            _ => None,
+        };
+        if let Some(arity) = declared_arity {
+            let has_rest = patterns.iter().any(|p| matches!(p, Pattern::Rest));
+            let fixed = patterns.len() - usize::from(has_rest);
+            let mismatch = if has_rest { arity < fixed } else { arity != fixed };
+            if mismatch && !self.suffix_guessed_return_types.contains(&seq_ty) {
+                let expected = if has_rest {
+                    format!("at least {fixed}")
+                } else {
+                    fixed.to_string()
+                };
+                return Err(LowerError::Unsupported(format!(
+                    "{} type mismatch: destructuring pattern expects {expected} element(s) but the value is a tuple of {arity} element(s)",
+                    super::error::LOWERING_TYPE_ERROR_TAG
+                )));
+            }
+        }
         for (i, pattern) in patterns.iter().enumerate() {
             // Get the element type (Tuple, LabeledTuple, Array) or fall back to ANY
             let elem_ty = self.sequence_destructure_element_ty(seq_ty, i);
@@ -4420,7 +4450,7 @@ impl Lowerer {
                     ty: elem_ty,
                     value: Some(index_expr),
                 });
-                self.bind_sequence_destructure(sub_idx, elem_ty, sub, mutability, ctx, stmts, bound);
+                self.bind_sequence_destructure(sub_idx, elem_ty, sub, mutability, ctx, stmts, bound)?;
             } else if let Some(name) = Self::extract_pattern_name(pattern) {
                 bound.push((name.clone(), ctx.lookup(&name)));
                 let local_idx = ctx.add_local(name, elem_ty, mutability);
@@ -4432,6 +4462,7 @@ impl Lowerer {
             }
             // Wildcards are ignored
         }
+        Ok(())
     }
 
     /// Try to lower a statement-position host/GPU lane marker.
