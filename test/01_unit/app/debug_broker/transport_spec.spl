@@ -6,7 +6,7 @@ use std.common.debug.contracts_v1.{debug_wire_v1}
 use std.daemon_sdk.types.{DaemonConfig}
 use std.daemon_sdk.protocol.{write_daemon_response}
 use std.io_runtime.{file_write, mkdir_p, dir_remove_all, getpid, file_exists, dir_list_or_empty}
-use app.debug_broker.protocol_v1.{BrokerStatusV1, broker_request_v1, broker_reply_v1, reply_encode}
+use app.debug_broker.protocol_v1.{BrokerStatusV1, broker_request_v1, broker_reply_v1, reply_encode, op_changes_state}
 use app.debug_broker.transport.{OwnerHealthV1, broker_config, broker_call, broker_prepare_dirs, broker_owner_claim, broker_owner_release, broker_owner_health_with, broker_may_replace_owner, broker_read_incarnation}
 
 val ROOT: text = "build/tmp/broker_transport_spec"
@@ -120,3 +120,21 @@ describe "debug broker owner creation and health":
     it "allows replacement only for a proven-absent owner":
         expect(broker_may_replace_owner(OwnerHealthV1.Absent)).to_equal(true)
         expect(broker_may_replace_owner(OwnerHealthV1.Live(1))).to_equal(false)
+
+describe "debug broker state-changing op set":
+    it "treats every state-changing op as a mutation and reads as non-mutations":
+        for op in ["launch", "resume", "step", "close", "detach"]:
+            expect(op_changes_state(op)).to_equal(true)
+        for op in ["observe", "wait", "ping", "list"]:
+            expect(op_changes_state(op)).to_equal(false)
+
+    it "reports OutcomeUnknown for a launch that gets no reply":
+        val cfg = fresh("lostlaunch")
+        fake_live_owner(cfg)
+        val req = broker_request_v1("l-1", "launch", "lab", "", 0, "", 0, 0, 5000, debug_wire_v1("l-1", "", "control", "debug", "launch", "text", ""))
+        val reply = broker_call(cfg, req, 200)
+        var unknown = false
+        match reply.status:
+            case BrokerStatusV1.OutcomeUnknown: unknown = true
+            case _: unknown = false
+        expect(unknown).to_equal(true)

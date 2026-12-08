@@ -1,0 +1,48 @@
+# reason: pids are i64 across the process API.
+#![allow(primitive_api)]
+# Detached broker-owner spawn (impl_brief open question 1, todo 1120).
+# The owner must outlive its launcher's process tree / Windows Job Object teardown.
+# Windows: Win32_Process.Create via CIM. The new process is parented to the WMI
+# provider host, not to the launcher, and is outside the launcher's Job Object, so
+# neither `taskkill /T` nor kill-on-close reaches it. GAP: std has no CreateProcess
+# breakaway/DETACHED flag primitive; this goes through powershell (~1 s extra).
+# POSIX: setsid session leader (process_spawn_session), outside the launcher's group.
+use std.io_runtime.{host_os, process_run, cwd}
+use std.nogc_sync_mut.io.process_ops.{process_spawn_session}
+
+fn ps_quote(s: text) -> text:
+    "'" + s.replace("'", "''") + "'"
+
+# Windows command line: every argument double-quoted.
+fn win_command_line(argv: [text]) -> text:
+    var parts: [text] = []
+    for a in argv:
+        parts.push("\"" + a.replace("\"", "\\\"") + "\"")
+    parts.join(" ")
+
+pub fn broker_win_spawn_script(argv: [text], dir: text) -> text:
+    "$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{{CommandLine={ps_quote(win_command_line(argv))}; CurrentDirectory={ps_quote(dir)}}}; if ($r.ReturnValue -ne 0) {{ exit 1 }}; Write-Output $r.ProcessId"
+
+# Launch `argv` fully detached from the caller. Ok(pid) of the detached process.
+pub fn broker_spawn_detached(argv: [text]) -> Result<i64, text>:
+    if argv.len() == 0:
+        return Err("broker_spawn_detached: empty argv")
+    if host_os() == "windows":
+        val script = broker_win_spawn_script(argv, cwd())
+        val (out, err, code) = process_run("powershell", ["-NoProfile", "-NonInteractive", "-Command", script])
+        if code != 0:
+            return Err("detached spawn failed (exit {code}): {err.trim()}")
+        val pid = out.trim().to_int() ?? -1
+        if pid > 0:
+            return Ok(pid)
+        return Err("detached spawn returned no pid: {out.trim()}")
+    var rest: [text] = []
+    var i = 1
+    while i < argv.len():
+        rest.push(argv[i])
+        i = i + 1
+    process_spawn_session(argv[0], rest)
+
+# Owner = `<simple> run <owner_script> <root> <daemon>`.
+pub fn broker_spawn_owner(simple_bin: text, owner_script: text, root: text, daemon: text) -> Result<i64, text>:
+    broker_spawn_detached([simple_bin, "run", owner_script, root, daemon])
