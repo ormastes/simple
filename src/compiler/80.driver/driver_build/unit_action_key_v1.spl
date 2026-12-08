@@ -1,0 +1,1468 @@
+# Canonical per-unit action key, unified unit inventory manifest, and external
+# BuildRunner SDN handoff contracts (CO-W3).
+#
+# Design: doc/05_design/compiler/perf/carbon_large_app_offload_codegen_design_v1.md §1.2, §2.3, §4
+#
+# Forward-key invariant:
+#   - Uses `canon_str` / `canon_nat` / `canon_field` / `canon_seq` from
+#     `compiler.common.cache.canonical_identity`.
+#   - Normalizes `\` -> `/` before hashing so POSIX and Windows produce
+#     identical action digests for target-neutral inputs.
+#   - Never consumes `.rr` reverse-reference projections.
+#   - Private body changes in imported modules leave `iface_digest` and
+#     `spec_facts_digest` unchanged, preserving `UnitActionKeyV1` stability.
+
+use std.common.crypto.sha256.{sha256_text}
+use compiler.common.cache.canonical_identity.{
+    canon_str, canon_nat, canon_field, canon_seq,
+    canonical_identity_sort_texts, canonical_identity_text_lt,
+    canonical_identity_text_le}
+
+pub val UNIT_ACTION_KEY_SCHEMA_V1: text = "simple.unit-action-key/v1"
+pub val UNIT_ACTION_KEY_DOMAIN_V1: text = "simple/unit-action-key/v1"
+pub val UNIT_INVENTORY_MANIFEST_SCHEMA_V1: text = "simple.unit-inventory-manifest/v1"
+pub val UNIT_OFFLOAD_DISPATCH_SCHEMA_V1: text = "simple.unit-offload-dispatch/v1"
+pub val UNIT_OFFLOAD_RECEIPT_SCHEMA_V1: text = "simple.unit-offload-receipt/v1"
+
+pub struct UnitActionDepV1:
+    module_id: text
+    iface_digest: text
+    spec_facts_digest: text
+
+pub struct UnitActionKeyV1:
+    domain: text
+    unit_id: text
+    source_path: text
+    source_digest: text
+    compiler_identity: text
+    target_triple: text
+    cpu_tier: text
+    build_profile: text
+    semantic_mode: text
+    canonical_flags_digest: text
+    forward_facts_digest: text
+    import_deps: [UnitActionDepV1]
+
+pub fn unit_action_normalize_path_v1(path: text) -> text:
+    path.replace("\\", "/")
+
+pub fn unit_action_key_new_v1(
+        unit_id: text,
+        source_path: text,
+        source_digest: text,
+        compiler_identity: text,
+        target_triple: text,
+        cpu_tier: text,
+        build_profile: text,
+        semantic_mode: text,
+        canonical_flags_digest: text,
+        forward_facts_digest: text,
+        import_deps: [UnitActionDepV1]) -> UnitActionKeyV1:
+    var deps_copy: [UnitActionDepV1] = []
+    for d in import_deps:
+        deps_copy.push(UnitActionDepV1(
+            module_id: d.module_id,
+            iface_digest: d.iface_digest,
+            spec_facts_digest: d.spec_facts_digest))
+    UnitActionKeyV1(
+        domain: UNIT_ACTION_KEY_DOMAIN_V1,
+        unit_id: unit_id,
+        source_path: unit_action_normalize_path_v1(source_path),
+        source_digest: source_digest,
+        compiler_identity: compiler_identity,
+        target_triple: target_triple,
+        cpu_tier: cpu_tier,
+        build_profile: build_profile,
+        semantic_mode: semantic_mode,
+        canonical_flags_digest: canonical_flags_digest,
+        forward_facts_digest: forward_facts_digest,
+        import_deps: deps_copy)
+
+fn _unit_dep_lt_v1(a: UnitActionDepV1, b: UnitActionDepV1) -> bool:
+    if canonical_identity_text_lt(a.module_id, b.module_id):
+        return true
+    if a.module_id != b.module_id:
+        return false
+    if canonical_identity_text_lt(a.iface_digest, b.iface_digest):
+        return true
+    if a.iface_digest != b.iface_digest:
+        return false
+    canonical_identity_text_lt(a.spec_facts_digest, b.spec_facts_digest)
+
+fn _unit_dep_sift_down_v1(mut items: [UnitActionDepV1], root_index: i64, heap_len: i64):
+    var root = root_index
+    while true:
+        val left = root * 2 + 1
+        if left >= heap_len:
+            return
+        var largest = root
+        if _unit_dep_lt_v1(items[largest], items[left]):
+            largest = left
+        val right = left + 1
+        if right < heap_len and _unit_dep_lt_v1(items[largest], items[right]):
+            largest = right
+        if largest == root:
+            return
+        val tmp = items[root]
+        items[root] = items[largest]
+        items[largest] = tmp
+        root = largest
+
+pub fn unit_action_sort_deps_v1(deps: [UnitActionDepV1]) -> [UnitActionDepV1]:
+    var out: [UnitActionDepV1] = []
+    for d in deps:
+        out.push(UnitActionDepV1(
+            module_id: d.module_id,
+            iface_digest: d.iface_digest,
+            spec_facts_digest: d.spec_facts_digest))
+    if out.len() < 2:
+        return out
+    var start = out.len() / 2
+    while start > 0:
+        start = start - 1
+        _unit_dep_sift_down_v1(out, start, out.len())
+    var end = out.len()
+    while end > 1:
+        end = end - 1
+        val tmp = out[0]
+        out[0] = out[end]
+        out[end] = tmp
+        _unit_dep_sift_down_v1(out, 0, end)
+    out
+
+fn _canon_unit_dep_v1(d: UnitActionDepV1) -> text:
+    canon_seq([
+        canon_field("moduleId", canon_str(d.module_id)),
+        canon_field("ifaceDigest", canon_str(d.iface_digest)),
+        canon_field("specFactsDigest", canon_str(d.spec_facts_digest))
+    ])
+
+pub fn unit_canonical_flags_digest_v1(args: [text]) -> text:
+    var filtered: [text] = []
+    var i = 0
+    while i < args.len():
+        val a = args[i]
+        if (a == "-o" or a == "--output" or a == "--entry" or a == "--source" or
+                a == "--cache-dir" or a == "--threads" or a == "--jobs" or
+                a == "-j" or a == "--timeout"):
+            if i + 1 < args.len():
+                i = i + 2
+            else:
+                i = i + 1
+            continue
+        if (a.starts_with("--output=") or a.starts_with("--entry=") or
+                a.starts_with("--source=") or a.starts_with("--cache-dir=") or
+                a.starts_with("--file-worker=") or a.starts_with("--hir-shard=") or
+                a.starts_with("--mir-shard=") or a.starts_with("--parse-shard=") or
+                a.starts_with("--offload-dispatch=") or a.starts_with("--offload-receipt=") or
+                a.starts_with("--threads=") or a.starts_with("--jobs=") or
+                a.starts_with("--timeout=") or (a != "-o" and a.starts_with("-o")) or
+                (a != "-j" and a.starts_with("-j"))):
+            i = i + 1
+            continue
+        if a == "--entry-closure" or a == "--offload-remote":
+            i = i + 1
+            continue
+        if not a.starts_with("-") and a.ends_with(".spl"):
+            i = i + 1
+            continue
+        filtered.push(a)
+        i = i + 1
+    val sorted = canonical_identity_sort_texts(filtered)
+    var items: [text] = []
+    for f in sorted:
+        items.push(canon_str(f))
+    sha256_text(canon_field("simple/unit-canonical-flags/v1", canon_seq(items)))
+
+pub fn unit_action_key_encode_v1(key: UnitActionKeyV1) -> text:
+    val deps_sorted = unit_action_sort_deps_v1(key.import_deps)
+    var dep_items: [text] = []
+    for d in deps_sorted:
+        dep_items.push(_canon_unit_dep_v1(d))
+    val domain = if key.domain != "": key.domain else: UNIT_ACTION_KEY_DOMAIN_V1
+    val norm_path = unit_action_normalize_path_v1(key.source_path)
+    var inner: [text] = []
+    inner.push(canon_field("unitId", canon_str(key.unit_id)))
+    inner.push(canon_field("sourcePath", canon_str(norm_path)))
+    inner.push(canon_field("sourceDigest", canon_str(key.source_digest)))
+    inner.push(canon_field("compilerIdentity", canon_str(key.compiler_identity)))
+    inner.push(canon_field("targetTriple", canon_str(key.target_triple)))
+    inner.push(canon_field("cpuTier", canon_str(key.cpu_tier)))
+    inner.push(canon_field("buildProfile", canon_str(key.build_profile)))
+    inner.push(canon_field("semanticMode", canon_str(key.semantic_mode)))
+    inner.push(canon_field("canonicalFlagsDigest", canon_str(key.canonical_flags_digest)))
+    inner.push(canon_field("forwardFactsDigest", canon_str(key.forward_facts_digest)))
+    inner.push(canon_field("importDeps", canon_seq(dep_items)))
+    canon_field(domain, canon_seq(inner))
+
+pub fn unit_action_key_digest_v1(key: UnitActionKeyV1) -> text:
+    sha256_text(unit_action_key_encode_v1(key))
+
+fn _sdn_quote_v1(v: text) -> text:
+    val escaped = v.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+    "\"{escaped}\""
+
+fn _sdn_unquote_strict_v1(raw: text) -> Result<text, text>:
+    val s = raw.trim()
+    val s_bytes = s.byte_len()
+    if s.starts_with("\"") or s.ends_with("\""):
+        if s_bytes < 2 or not s.starts_with("\"") or not s.ends_with("\""):
+            return Err("unclosed quoted string in SDN")
+        val inner = s.substring(1, s_bytes - 1)
+        val inner_bytes = inner.byte_len()
+        var out: [text] = []
+        var i = 0
+        while i < inner_bytes:
+            val ch = inner.substring(i, i + 1)
+            if ch == "\\":
+                if i + 1 >= inner_bytes:
+                    return Err("dangling escape in SDN string")
+                val nxt = inner.substring(i + 1, i + 2)
+                if nxt == "\\":
+                    out.push("\\")
+                elif nxt == "\"":
+                    out.push("\"")
+                elif nxt == "n":
+                    out.push("\n")
+                elif nxt == "r":
+                    out.push("\r")
+                elif nxt == "t":
+                    out.push("\t")
+                else:
+                    return Err("unknown escape sequence in SDN string: \\" + nxt)
+                i = i + 2
+            else:
+                out.push(ch)
+                i = i + 1
+        return Ok(out.join(""))
+    Ok(s)
+
+fn _sdn_unquote_v1(raw: text) -> text:
+    match _sdn_unquote_strict_v1(raw):
+        case Ok(v): v
+        case Err(_): raw.trim()
+
+fn _sdn_split_csv_row_strict_v1(line: text) -> Result<[text], text>:
+    var cols: [text] = []
+    var cur: [text] = []
+    var in_q = false
+    var i = 0
+    val line_bytes = line.byte_len()
+    while i < line_bytes:
+        val ch = line.substring(i, i + 1)
+        if in_q:
+            cur.push(ch)
+            if ch == "\\":
+                if i + 1 >= line_bytes:
+                    return Err("dangling escape in quoted CSV cell")
+                cur.push(line.substring(i + 1, i + 2))
+                i = i + 2
+                continue
+            if ch == "\"":
+                in_q = false
+        else:
+            if ch == "\"":
+                in_q = true
+                cur.push(ch)
+            elif ch == ",":
+                cols.push(cur.join("").trim())
+                cur = []
+            else:
+                cur.push(ch)
+        i = i + 1
+    if in_q:
+        return Err("unclosed quote in CSV row")
+    cols.push(cur.join("").trim())
+    Ok(cols)
+
+fn _sdn_parse_nonneg_i64_v1(raw: text) -> Result<i64, text>:
+    val s = raw.trim()
+    if s == "":
+        return Err("empty integer field")
+    for ch in s.chars():
+        if ch < "0" or ch > "9":
+            return Err("invalid non-negative integer: " + s)
+    match s.to_i64():
+        case Some(v):
+            if v < 0: Err("negative integer: " + s) else: Ok(v)
+        case None: Err("integer overflow/invalid: " + s)
+
+fn _sdn_parse_bool_v1(raw: text) -> Result<bool, text>:
+    val s = match _sdn_unquote_strict_v1(raw):
+        case Ok(v): v.trim()
+        case Err(e): return Err(e)
+    if s == "true":
+        return Ok(true)
+    if s == "false":
+        return Ok(false)
+    Err("invalid boolean token: " + s)
+
+fn _sdn_kv_strict_v1(line: text) -> Result<(text, text), text>:
+    val idx = line.index_of(":")
+    if idx <= 0:
+        return Err("malformed SDN key-value line: " + line)
+    val k = line.substring(0, idx).trim()
+    val raw_v = line.substring(idx + 1).trim()
+    Ok((k, raw_v))
+
+pub fn unit_action_key_to_sdn_v1(key: UnitActionKeyV1) -> text:
+    val digest = unit_action_key_digest_v1(key)
+    val deps_sorted = unit_action_sort_deps_v1(key.import_deps)
+    val domain = if key.domain != "": key.domain else: UNIT_ACTION_KEY_DOMAIN_V1
+    var lines: [text] = []
+    lines.push("schema: " + _sdn_quote_v1(UNIT_ACTION_KEY_SCHEMA_V1))
+    lines.push("domain: " + _sdn_quote_v1(domain))
+    lines.push("unit_id: " + _sdn_quote_v1(key.unit_id))
+    lines.push("source_path: " + _sdn_quote_v1(unit_action_normalize_path_v1(key.source_path)))
+    lines.push("action_digest: " + _sdn_quote_v1(digest))
+    lines.push("source_digest: " + _sdn_quote_v1(key.source_digest))
+    lines.push("compiler_identity: " + _sdn_quote_v1(key.compiler_identity))
+    lines.push("target_triple: " + _sdn_quote_v1(key.target_triple))
+    lines.push("cpu_tier: " + _sdn_quote_v1(key.cpu_tier))
+    lines.push("build_profile: " + _sdn_quote_v1(key.build_profile))
+    lines.push("semantic_mode: " + _sdn_quote_v1(key.semantic_mode))
+    lines.push("canonical_flags_digest: " + _sdn_quote_v1(key.canonical_flags_digest))
+    lines.push("forward_facts_digest: " + _sdn_quote_v1(key.forward_facts_digest))
+    lines.push("")
+    lines.push("import_deps |module_id, iface_digest, spec_facts_digest|")
+    for d in deps_sorted:
+        lines.push("    " + _sdn_quote_v1(d.module_id) + ", " +
+            _sdn_quote_v1(d.iface_digest) + ", " +
+            _sdn_quote_v1(d.spec_facts_digest))
+    lines.join("\n")
+
+# reason: prebuilt pack inventory row carries numeric ABI major/minor descriptors
+@allow(primitive_api)
+pub struct UnitInventoryPrebuiltPackV1:
+    pack: text
+    archive_path: text
+    archive_sha256: text
+    iface_digest: text
+    spec_facts_digest: text
+    abi_major: i64
+    abi_minor: i64
+
+# reason: unit inventory entry carries logical position, barrier flags, scc id, and size estimate
+@allow(primitive_api)
+pub struct UnitInventoryEntryV1:
+    logical_position: i64
+    unit_id: text
+    source_path: text
+    source_digest: text
+    offload_class: text
+    offloadable: bool
+    has_macro_barrier: bool
+    has_aop_barrier: bool
+    has_tldr_fallback: bool
+    scc_id: i64
+    est_bytes: i64
+    worker_est_mib: i64
+    tldr_digest: text
+    hirkey_digest: text
+    macro_digest: text
+    aop_witness_digest: text
+    action_digest: text
+    primary_reason: text
+
+pub struct UnitInventoryManifestV1:
+    schema: text
+    route_mode: text
+    entry_path: text
+    closure_mode: text
+    scv_generation_digest: text
+    compiler_identity: text
+    target_triple: text
+    build_profile: text
+    prebuilt_packs: [UnitInventoryPrebuiltPackV1]
+    units: [UnitInventoryEntryV1]
+
+pub fn unit_inventory_manifest_new_v1(
+        entry_path: text,
+        closure_mode: text,
+        scv_generation_digest: text,
+        compiler_identity: text,
+        target_triple: text,
+        build_profile: text,
+        prebuilt_packs: [UnitInventoryPrebuiltPackV1],
+        units: [UnitInventoryEntryV1]) -> UnitInventoryManifestV1:
+    var packs_copy: [UnitInventoryPrebuiltPackV1] = []
+    for p in prebuilt_packs:
+        packs_copy.push(UnitInventoryPrebuiltPackV1(
+            pack: p.pack,
+            archive_path: unit_action_normalize_path_v1(p.archive_path),
+            archive_sha256: p.archive_sha256,
+            iface_digest: p.iface_digest,
+            spec_facts_digest: p.spec_facts_digest,
+            abi_major: p.abi_major,
+            abi_minor: p.abi_minor))
+    var units_copy: [UnitInventoryEntryV1] = []
+    for u in units:
+        units_copy.push(UnitInventoryEntryV1(
+            logical_position: u.logical_position,
+            unit_id: u.unit_id,
+            source_path: unit_action_normalize_path_v1(u.source_path),
+            source_digest: u.source_digest,
+            offload_class: u.offload_class,
+            offloadable: u.offloadable,
+            has_macro_barrier: u.has_macro_barrier,
+            has_aop_barrier: u.has_aop_barrier,
+            has_tldr_fallback: u.has_tldr_fallback,
+            scc_id: u.scc_id,
+            est_bytes: u.est_bytes,
+            worker_est_mib: u.worker_est_mib,
+            tldr_digest: u.tldr_digest,
+            hirkey_digest: u.hirkey_digest,
+            macro_digest: u.macro_digest,
+            aop_witness_digest: u.aop_witness_digest,
+            action_digest: u.action_digest,
+            primary_reason: u.primary_reason))
+    UnitInventoryManifestV1(
+        schema: UNIT_INVENTORY_MANIFEST_SCHEMA_V1,
+        route_mode: "entry-unified",
+        entry_path: unit_action_normalize_path_v1(entry_path),
+        closure_mode: closure_mode,
+        scv_generation_digest: scv_generation_digest,
+        compiler_identity: compiler_identity,
+        target_triple: target_triple,
+        build_profile: build_profile,
+        prebuilt_packs: packs_copy,
+        units: units_copy)
+
+pub fn unit_inventory_manifest_digest_v1(m: UnitInventoryManifestV1) -> text:
+    var pack_items: [text] = []
+    for p in m.prebuilt_packs:
+        pack_items.push(canon_seq([
+            canon_str(p.pack), canon_str(p.archive_sha256),
+            canon_str(p.iface_digest), canon_str(p.spec_facts_digest),
+            canon_nat(p.abi_major), canon_nat(p.abi_minor)]))
+    var unit_items: [text] = []
+    for u in m.units:
+        unit_items.push(canon_seq([
+            canon_nat(u.logical_position),
+            canon_str(u.unit_id),
+            canon_str(unit_action_normalize_path_v1(u.source_path)),
+            canon_str(u.source_digest),
+            canon_str(u.offload_class),
+            canon_str(u.action_digest)]))
+    val encoded = canon_field(UNIT_INVENTORY_MANIFEST_SCHEMA_V1, canon_seq([
+        canon_field("routeMode", canon_str(m.route_mode)),
+        canon_field("entryPath", canon_str(unit_action_normalize_path_v1(m.entry_path))),
+        canon_field("closureMode", canon_str(m.closure_mode)),
+        canon_field("scvGen", canon_str(m.scv_generation_digest)),
+        canon_field("compilerId", canon_str(m.compiler_identity)),
+        canon_field("targetTriple", canon_str(m.target_triple)),
+        canon_field("buildProfile", canon_str(m.build_profile)),
+        canon_field("prebuiltPacks", canon_seq(pack_items)),
+        canon_field("units", canon_seq(unit_items))]))
+    sha256_text(encoded)
+
+pub fn unit_inventory_manifest_to_sdn_v1(m: UnitInventoryManifestV1) -> text:
+    var lines: [text] = []
+    lines.push("schema: " + _sdn_quote_v1(UNIT_INVENTORY_MANIFEST_SCHEMA_V1))
+    lines.push("route_mode: " + _sdn_quote_v1(m.route_mode))
+    lines.push("entry_path: " + _sdn_quote_v1(unit_action_normalize_path_v1(m.entry_path)))
+    lines.push("closure_mode: " + _sdn_quote_v1(m.closure_mode))
+    lines.push("scv_generation_digest: " + _sdn_quote_v1(m.scv_generation_digest))
+    lines.push("compiler_identity: " + _sdn_quote_v1(m.compiler_identity))
+    lines.push("target_triple: " + _sdn_quote_v1(m.target_triple))
+    lines.push("build_profile: " + _sdn_quote_v1(m.build_profile))
+    lines.push("manifest_digest: " + _sdn_quote_v1(unit_inventory_manifest_digest_v1(m)))
+    lines.push("")
+    lines.push("prebuilt_packs |pack, archive_path, archive_sha256, iface_digest, spec_facts_digest, abi_major, abi_minor|")
+    for p in m.prebuilt_packs:
+        lines.push("    " + _sdn_quote_v1(p.pack) + ", " +
+            _sdn_quote_v1(unit_action_normalize_path_v1(p.archive_path)) + ", " +
+            _sdn_quote_v1(p.archive_sha256) + ", " +
+            _sdn_quote_v1(p.iface_digest) + ", " +
+            _sdn_quote_v1(p.spec_facts_digest) + ", " +
+            "{p.abi_major}, {p.abi_minor}")
+    lines.push("")
+    lines.push("units |logical_position, unit_id, source_path, source_digest, offload_class, offloadable, has_macro_barrier, has_aop_barrier, has_tldr_fallback, scc_id, est_bytes, worker_est_mib, tldr_digest, hirkey_digest, macro_digest, aop_witness_digest, action_digest, primary_reason|")
+    for u in m.units:
+        val off_s = if u.offloadable: "true" else: "false"
+        val mac_s = if u.has_macro_barrier: "true" else: "false"
+        val aop_s = if u.has_aop_barrier: "true" else: "false"
+        val tldr_s = if u.has_tldr_fallback: "true" else: "false"
+        lines.push("    {u.logical_position}, " +
+            _sdn_quote_v1(u.unit_id) + ", " +
+            _sdn_quote_v1(unit_action_normalize_path_v1(u.source_path)) + ", " +
+            _sdn_quote_v1(u.source_digest) + ", " +
+            _sdn_quote_v1(u.offload_class) + ", " +
+            "{off_s}, {mac_s}, {aop_s}, {tldr_s}, " +
+            "{u.scc_id}, {u.est_bytes}, {u.worker_est_mib}, " +
+            _sdn_quote_v1(u.tldr_digest) + ", " +
+            _sdn_quote_v1(u.hirkey_digest) + ", " +
+            _sdn_quote_v1(u.macro_digest) + ", " +
+            _sdn_quote_v1(u.aop_witness_digest) + ", " +
+            _sdn_quote_v1(u.action_digest) + ", " +
+            _sdn_quote_v1(u.primary_reason))
+    lines.join("\n")
+
+pub fn unit_inventory_manifest_parse_sdn_v1(sdn_text: text) -> Result<UnitInventoryManifestV1, text>:
+    var schema = ""
+    var route_mode = ""
+    var entry_path = ""
+    var closure_mode = ""
+    var scv_gen = ""
+    var compiler_id = ""
+    var target_triple = ""
+    var build_profile = ""
+    var manifest_digest = ""
+    var packs: [UnitInventoryPrebuiltPackV1] = []
+    var units: [UnitInventoryEntryV1] = []
+    var section = ""
+    for raw_line in sdn_text.split("\n"):
+        val trimmed = raw_line.trim()
+        if trimmed == "" or trimmed.starts_with("#"):
+            continue
+        if trimmed.starts_with("prebuilt_packs") and trimmed.contains("|"):
+            section = "packs"
+            continue
+        if trimmed.starts_with("units") and trimmed.contains("|"):
+            section = "units"
+            continue
+        val indented = raw_line.starts_with(" ") or raw_line.starts_with("\t")
+        if section != "" and indented:
+            val cols = match _sdn_split_csv_row_strict_v1(trimmed):
+                case Ok(c): c
+                case Err(e): return Err(e)
+            if section == "packs":
+                if cols.len() != 7:
+                    return Err("malformed prebuilt_packs row")
+                val maj = match _sdn_parse_nonneg_i64_v1(cols[5]):
+                    case Ok(v): v
+                    case Err(e): return Err("invalid prebuilt pack abi_major: " + e)
+                val min = match _sdn_parse_nonneg_i64_v1(cols[6]):
+                    case Ok(v): v
+                    case Err(e): return Err("invalid prebuilt pack abi_minor: " + e)
+                val pk_name = match _sdn_unquote_strict_v1(cols[0]):
+                    case Ok(v): v
+                    case Err(e): return Err(e)
+                val arc_path = match _sdn_unquote_strict_v1(cols[1]):
+                    case Ok(v): v
+                    case Err(e): return Err(e)
+                val arc_sha = match _sdn_unquote_strict_v1(cols[2]):
+                    case Ok(v): v
+                    case Err(e): return Err(e)
+                val if_d = match _sdn_unquote_strict_v1(cols[3]):
+                    case Ok(v): v
+                    case Err(e): return Err(e)
+                val sp_d = match _sdn_unquote_strict_v1(cols[4]):
+                    case Ok(v): v
+                    case Err(e): return Err(e)
+                packs.push(UnitInventoryPrebuiltPackV1(
+                    pack: pk_name,
+                    archive_path: arc_path,
+                    archive_sha256: arc_sha,
+                    iface_digest: if_d,
+                    spec_facts_digest: sp_d,
+                    abi_major: maj,
+                    abi_minor: min))
+            elif section == "units":
+                if cols.len() != 18:
+                    return Err("malformed units row")
+                val pos = match _sdn_parse_nonneg_i64_v1(cols[0]):
+                    case Ok(v): v
+                    case Err(e): return Err("invalid unit logical_position: " + e)
+                val scc = match _sdn_parse_nonneg_i64_v1(cols[9]):
+                    case Ok(v): v
+                    case Err(e): return Err("invalid unit scc_id: " + e)
+                val est_b = match _sdn_parse_nonneg_i64_v1(cols[10]):
+                    case Ok(v): v
+                    case Err(e): return Err("invalid unit est_bytes: " + e)
+                val est_mib = match _sdn_parse_nonneg_i64_v1(cols[11]):
+                    case Ok(v): v
+                    case Err(e): return Err("invalid unit worker_est_mib: " + e)
+                val b_off = match _sdn_parse_bool_v1(cols[5]):
+                    case Ok(v): v
+                    case Err(e): return Err("invalid unit offloadable: " + e)
+                val b_mac = match _sdn_parse_bool_v1(cols[6]):
+                    case Ok(v): v
+                    case Err(e): return Err("invalid unit has_macro_barrier: " + e)
+                val b_aop = match _sdn_parse_bool_v1(cols[7]):
+                    case Ok(v): v
+                    case Err(e): return Err("invalid unit has_aop_barrier: " + e)
+                val b_tldr = match _sdn_parse_bool_v1(cols[8]):
+                    case Ok(v): v
+                    case Err(e): return Err("invalid unit has_tldr_fallback: " + e)
+                val u_id = match _sdn_unquote_strict_v1(cols[1]):
+                    case Ok(v): v
+                    case Err(e): return Err(e)
+                val u_sp = match _sdn_unquote_strict_v1(cols[2]):
+                    case Ok(v): v
+                    case Err(e): return Err(e)
+                val u_sd = match _sdn_unquote_strict_v1(cols[3]):
+                    case Ok(v): v
+                    case Err(e): return Err(e)
+                val u_cls = match _sdn_unquote_strict_v1(cols[4]):
+                    case Ok(v): v
+                    case Err(e): return Err(e)
+                val u_td = match _sdn_unquote_strict_v1(cols[12]):
+                    case Ok(v): v
+                    case Err(e): return Err(e)
+                val u_hd = match _sdn_unquote_strict_v1(cols[13]):
+                    case Ok(v): v
+                    case Err(e): return Err(e)
+                val u_md = match _sdn_unquote_strict_v1(cols[14]):
+                    case Ok(v): v
+                    case Err(e): return Err(e)
+                val u_ad = match _sdn_unquote_strict_v1(cols[15]):
+                    case Ok(v): v
+                    case Err(e): return Err(e)
+                val u_act = match _sdn_unquote_strict_v1(cols[16]):
+                    case Ok(v): v
+                    case Err(e): return Err(e)
+                val u_rsn = match _sdn_unquote_strict_v1(cols[17]):
+                    case Ok(v): v
+                    case Err(e): return Err(e)
+                units.push(UnitInventoryEntryV1(
+                    logical_position: pos,
+                    unit_id: u_id,
+                    source_path: u_sp,
+                    source_digest: u_sd,
+                    offload_class: u_cls,
+                    offloadable: b_off,
+                    has_macro_barrier: b_mac,
+                    has_aop_barrier: b_aop,
+                    has_tldr_fallback: b_tldr,
+                    scc_id: scc,
+                    est_bytes: est_b,
+                    worker_est_mib: est_mib,
+                    tldr_digest: u_td,
+                    hirkey_digest: u_hd,
+                    macro_digest: u_md,
+                    aop_witness_digest: u_ad,
+                    action_digest: u_act,
+                    primary_reason: u_rsn))
+            continue
+        section = ""
+        val (k, raw_v) = match _sdn_kv_strict_v1(trimmed):
+            case Ok(kv): kv
+            case Err(e): return Err(e)
+        if k == "":
+            continue
+        val v = match _sdn_unquote_strict_v1(raw_v):
+            case Ok(uv): uv
+            case Err(e): return Err(e)
+        if k == "schema": schema = v
+        elif k == "route_mode": route_mode = v
+        elif k == "entry_path": entry_path = v
+        elif k == "closure_mode": closure_mode = v
+        elif k == "scv_generation_digest": scv_gen = v
+        elif k == "compiler_identity": compiler_id = v
+        elif k == "target_triple": target_triple = v
+        elif k == "build_profile": build_profile = v
+        elif k == "manifest_digest": manifest_digest = v
+    if schema != UNIT_INVENTORY_MANIFEST_SCHEMA_V1:
+        return Err("invalid unit-inventory-manifest schema: " + schema)
+    val parsed = UnitInventoryManifestV1(
+        schema: schema,
+        route_mode: route_mode,
+        entry_path: entry_path,
+        closure_mode: closure_mode,
+        scv_generation_digest: scv_gen,
+        compiler_identity: compiler_id,
+        target_triple: target_triple,
+        build_profile: build_profile,
+        prebuilt_packs: packs,
+        units: units)
+    val computed = unit_inventory_manifest_digest_v1(parsed)
+    if manifest_digest == "" or manifest_digest != computed:
+        return Err("unit-inventory-manifest digest mismatch")
+    Ok(parsed)
+
+# reason: dispatch unit row carries logical position, est_bytes, and remote eligibility boolean
+@allow(primitive_api)
+pub struct UnitOffloadDispatchUnitV1:
+    logical_position: i64
+    unit_id: text
+    source_path: text
+    source_digest: text
+    action_digest: text
+    offload_class: text
+    remote_eligible: bool
+    est_bytes: i64
+    worker_est_mib: i64
+    primary_reason: text
+
+# reason: dispatch plan carries integer counts and byte cutoff alongside SDN path metadata
+@allow(primitive_api)
+pub struct UnitOffloadDispatchPlanV1:
+    schema: text
+    request_digest: text
+    manifest_path: text
+    manifest_digest: text
+    compiler_identity: text
+    target_triple: text
+    cpu_tier: text
+    build_profile: text
+    semantic_mode: text
+    canonical_flags_digest: text
+    remote_enabled: bool
+    remote_min_unit_bytes: i64
+    total_dirty_units: i64
+    remote_offload_count: i64
+    local_pool_count: i64
+    pure_ordinary_count: i64
+    macro_barrier_count: i64
+    aop_weave_count: i64
+    tldr_fallback_count: i64
+    units: [UnitOffloadDispatchUnitV1]
+
+# reason: dispatch plan constructor mirrors UnitOffloadDispatchPlanV1 scalar bounds
+@allow(primitive_api)
+pub fn unit_offload_dispatch_plan_new_v1(
+        manifest: UnitInventoryManifestV1,
+        manifest_path: text,
+        cpu_tier: text,
+        semantic_mode: text,
+        canonical_flags_digest: text,
+        remote_enabled: bool,
+        remote_min_unit_bytes: i64,
+        dirty_paths: [text]) -> UnitOffloadDispatchPlanV1:
+    var dirty_set: Dict<text, bool> = {}
+    for dp in dirty_paths:
+        dirty_set[unit_action_normalize_path_v1(dp)] = true
+    val filter_dirty = dirty_paths.len() > 0
+    var dispatch_units: [UnitOffloadDispatchUnitV1] = []
+    var remote_cnt: i64 = 0
+    var local_cnt: i64 = 0
+    var pure_cnt: i64 = 0
+    var macro_cnt: i64 = 0
+    var aop_cnt: i64 = 0
+    var tldr_cnt: i64 = 0
+    for u in manifest.units:
+        val norm = unit_action_normalize_path_v1(u.source_path)
+        if filter_dirty and not dirty_set.contains_key(norm):
+            continue
+        if u.offload_class == "PURE_ORDINARY_OFFLOAD":
+            pure_cnt = pure_cnt + 1
+        elif u.offload_class == "MACRO_BARRIER_LOCAL":
+            macro_cnt = macro_cnt + 1
+        elif u.offload_class == "AOP_WEAVE_LOCAL":
+            aop_cnt = aop_cnt + 1
+        else:
+            tldr_cnt = tldr_cnt + 1
+        val is_remote = remote_enabled and u.offloadable and u.offload_class == "PURE_ORDINARY_OFFLOAD" and u.est_bytes >= remote_min_unit_bytes
+        if is_remote:
+            remote_cnt = remote_cnt + 1
+        else:
+            local_cnt = local_cnt + 1
+        dispatch_units.push(UnitOffloadDispatchUnitV1(
+            logical_position: u.logical_position,
+            unit_id: u.unit_id,
+            source_path: norm,
+            source_digest: u.source_digest,
+            action_digest: u.action_digest,
+            offload_class: u.offload_class,
+            remote_eligible: is_remote,
+            est_bytes: u.est_bytes,
+            worker_est_mib: u.worker_est_mib,
+            primary_reason: u.primary_reason))
+    val m_digest = unit_inventory_manifest_digest_v1(manifest)
+    val req_digest = sha256_text(canon_field(UNIT_OFFLOAD_DISPATCH_SCHEMA_V1, canon_seq([
+        canon_str(m_digest), canon_str(canonical_flags_digest),
+        canon_str(manifest.target_triple), canon_str(cpu_tier),
+        canon_str(manifest.build_profile), canon_str(semantic_mode),
+        canon_nat(dispatch_units.len())])))
+    UnitOffloadDispatchPlanV1(
+        schema: UNIT_OFFLOAD_DISPATCH_SCHEMA_V1,
+        request_digest: req_digest,
+        manifest_path: unit_action_normalize_path_v1(manifest_path),
+        manifest_digest: m_digest,
+        compiler_identity: manifest.compiler_identity,
+        target_triple: manifest.target_triple,
+        cpu_tier: cpu_tier,
+        build_profile: manifest.build_profile,
+        semantic_mode: semantic_mode,
+        canonical_flags_digest: canonical_flags_digest,
+        remote_enabled: remote_enabled,
+        remote_min_unit_bytes: remote_min_unit_bytes,
+        total_dirty_units: dispatch_units.len(),
+        remote_offload_count: remote_cnt,
+        local_pool_count: local_cnt,
+        pure_ordinary_count: pure_cnt,
+        macro_barrier_count: macro_cnt,
+        aop_weave_count: aop_cnt,
+        tldr_fallback_count: tldr_cnt,
+        units: dispatch_units)
+
+pub fn unit_offload_dispatch_to_sdn_v1(plan: UnitOffloadDispatchPlanV1) -> text:
+    var lines: [text] = []
+    lines.push("schema: " + _sdn_quote_v1(UNIT_OFFLOAD_DISPATCH_SCHEMA_V1))
+    lines.push("request_digest: " + _sdn_quote_v1(plan.request_digest))
+    lines.push("manifest_path: " + _sdn_quote_v1(unit_action_normalize_path_v1(plan.manifest_path)))
+    lines.push("manifest_digest: " + _sdn_quote_v1(plan.manifest_digest))
+    lines.push("compiler_identity: " + _sdn_quote_v1(plan.compiler_identity))
+    lines.push("target_triple: " + _sdn_quote_v1(plan.target_triple))
+    lines.push("cpu_tier: " + _sdn_quote_v1(plan.cpu_tier))
+    lines.push("build_profile: " + _sdn_quote_v1(plan.build_profile))
+    lines.push("semantic_mode: " + _sdn_quote_v1(plan.semantic_mode))
+    lines.push("canonical_flags_digest: " + _sdn_quote_v1(plan.canonical_flags_digest))
+    lines.push("remote_enabled: " + if plan.remote_enabled: "true" else: "false")
+    lines.push("remote_min_unit_bytes: {plan.remote_min_unit_bytes}")
+    lines.push("total_dirty_units: {plan.total_dirty_units}")
+    lines.push("remote_offload_count: {plan.remote_offload_count}")
+    lines.push("local_pool_count: {plan.local_pool_count}")
+    lines.push("pure_ordinary_count: {plan.pure_ordinary_count}")
+    lines.push("macro_barrier_count: {plan.macro_barrier_count}")
+    lines.push("aop_weave_count: {plan.aop_weave_count}")
+    lines.push("tldr_fallback_count: {plan.tldr_fallback_count}")
+    lines.push("")
+    lines.push("dispatch_units |logical_position, unit_id, source_path, source_digest, action_digest, offload_class, remote_eligible, est_bytes, worker_est_mib, primary_reason|")
+    for u in plan.units:
+        val rem_s = if u.remote_eligible: "true" else: "false"
+        lines.push("    {u.logical_position}, " +
+            _sdn_quote_v1(u.unit_id) + ", " +
+            _sdn_quote_v1(unit_action_normalize_path_v1(u.source_path)) + ", " +
+            _sdn_quote_v1(u.source_digest) + ", " +
+            _sdn_quote_v1(u.action_digest) + ", " +
+            _sdn_quote_v1(u.offload_class) + ", " +
+            "{rem_s}, {u.est_bytes}, {u.worker_est_mib}, " +
+            _sdn_quote_v1(u.primary_reason))
+    lines.join("\n")
+
+pub fn unit_offload_dispatch_parse_sdn_v1(sdn_text: text) -> Result<UnitOffloadDispatchPlanV1, text>:
+    var schema = ""
+    var request_digest = ""
+    var manifest_path = ""
+    var manifest_digest = ""
+    var compiler_id = ""
+    var target_triple = ""
+    var cpu_tier = ""
+    var build_profile = ""
+    var semantic_mode = ""
+    var flags_digest = ""
+    var remote_enabled = false
+    var has_remote_enabled = false
+    var remote_min_unit_bytes: i64 = 0
+    var has_remote_min = false
+    var units: [UnitOffloadDispatchUnitV1] = []
+    var in_units = false
+    for raw_line in sdn_text.split("\n"):
+        val trimmed = raw_line.trim()
+        if trimmed == "" or trimmed.starts_with("#"):
+            continue
+        if trimmed.starts_with("dispatch_units") and trimmed.contains("|"):
+            in_units = true
+            continue
+        val indented = raw_line.starts_with(" ") or raw_line.starts_with("\t")
+        if in_units and indented:
+            val cols = match _sdn_split_csv_row_strict_v1(trimmed):
+                case Ok(c): c
+                case Err(e): return Err(e)
+            if cols.len() != 10:
+                return Err("malformed dispatch_units row")
+            val pos = match _sdn_parse_nonneg_i64_v1(cols[0]):
+                case Ok(v): v
+                case Err(e): return Err("invalid dispatch logical_position: " + e)
+            val est_b = match _sdn_parse_nonneg_i64_v1(cols[7]):
+                case Ok(v): v
+                case Err(e): return Err("invalid dispatch est_bytes: " + e)
+            val est_mib = match _sdn_parse_nonneg_i64_v1(cols[8]):
+                case Ok(v): v
+                case Err(e): return Err("invalid dispatch worker_est_mib: " + e)
+            val rem_el = match _sdn_parse_bool_v1(cols[6]):
+                case Ok(v): v
+                case Err(e): return Err("invalid dispatch remote_eligible: " + e)
+            val d_uid = match _sdn_unquote_strict_v1(cols[1]):
+                case Ok(v): v
+                case Err(e): return Err(e)
+            val d_sp = match _sdn_unquote_strict_v1(cols[2]):
+                case Ok(v): v
+                case Err(e): return Err(e)
+            val d_sd = match _sdn_unquote_strict_v1(cols[3]):
+                case Ok(v): v
+                case Err(e): return Err(e)
+            val d_act = match _sdn_unquote_strict_v1(cols[4]):
+                case Ok(v): v
+                case Err(e): return Err(e)
+            val d_cls = match _sdn_unquote_strict_v1(cols[5]):
+                case Ok(v): v
+                case Err(e): return Err(e)
+            val d_rsn = match _sdn_unquote_strict_v1(cols[9]):
+                case Ok(v): v
+                case Err(e): return Err(e)
+            units.push(UnitOffloadDispatchUnitV1(
+                logical_position: pos,
+                unit_id: d_uid,
+                source_path: d_sp,
+                source_digest: d_sd,
+                action_digest: d_act,
+                offload_class: d_cls,
+                remote_eligible: rem_el,
+                est_bytes: est_b,
+                worker_est_mib: est_mib,
+                primary_reason: d_rsn))
+            continue
+        in_units = false
+        val (k, raw_v) = match _sdn_kv_strict_v1(trimmed):
+            case Ok(kv): kv
+            case Err(e): return Err(e)
+        if k == "":
+            continue
+        if k == "remote_enabled":
+            remote_enabled = match _sdn_parse_bool_v1(raw_v):
+                case Ok(b): b
+                case Err(e): return Err("invalid remote_enabled: " + e)
+            has_remote_enabled = true
+        elif k == "remote_min_unit_bytes":
+            remote_min_unit_bytes = match _sdn_parse_nonneg_i64_v1(raw_v):
+                case Ok(n): n
+                case Err(e): return Err("invalid remote_min_unit_bytes: " + e)
+            has_remote_min = true
+        else:
+            val v = match _sdn_unquote_strict_v1(raw_v):
+                case Ok(uv): uv
+                case Err(e): return Err(e)
+            if k == "schema": schema = v
+            elif k == "request_digest": request_digest = v
+            elif k == "manifest_path": manifest_path = v
+            elif k == "manifest_digest": manifest_digest = v
+            elif k == "compiler_identity": compiler_id = v
+            elif k == "target_triple": target_triple = v
+            elif k == "cpu_tier": cpu_tier = v
+            elif k == "build_profile": build_profile = v
+            elif k == "semantic_mode": semantic_mode = v
+            elif k == "canonical_flags_digest": flags_digest = v
+    if schema != UNIT_OFFLOAD_DISPATCH_SCHEMA_V1:
+        return Err("invalid unit-offload-dispatch schema: " + schema)
+    if not has_remote_enabled or not has_remote_min:
+        return Err("missing dispatch policy fields")
+    val expected_req = sha256_text(canon_field(UNIT_OFFLOAD_DISPATCH_SCHEMA_V1, canon_seq([
+        canon_str(manifest_digest), canon_str(flags_digest),
+        canon_str(target_triple), canon_str(cpu_tier),
+        canon_str(build_profile), canon_str(semantic_mode),
+        canon_nat(units.len())])))
+    if request_digest == "" or manifest_digest == "" or request_digest != expected_req:
+        return Err("unit-offload-dispatch request_digest mismatch")
+    var remote_cnt: i64 = 0
+    var local_cnt: i64 = 0
+    var pure_cnt: i64 = 0
+    var macro_cnt: i64 = 0
+    var aop_cnt: i64 = 0
+    var tldr_cnt: i64 = 0
+    for u in units:
+        if u.offload_class == "PURE_ORDINARY_OFFLOAD": pure_cnt = pure_cnt + 1
+        elif u.offload_class == "MACRO_BARRIER_LOCAL": macro_cnt = macro_cnt + 1
+        elif u.offload_class == "AOP_WEAVE_LOCAL": aop_cnt = aop_cnt + 1
+        else: tldr_cnt = tldr_cnt + 1
+        if u.remote_eligible: remote_cnt = remote_cnt + 1
+        else: local_cnt = local_cnt + 1
+    Ok(UnitOffloadDispatchPlanV1(
+        schema: schema,
+        request_digest: request_digest,
+        manifest_path: manifest_path,
+        manifest_digest: manifest_digest,
+        compiler_identity: compiler_id,
+        target_triple: target_triple,
+        cpu_tier: cpu_tier,
+        build_profile: build_profile,
+        semantic_mode: semantic_mode,
+        canonical_flags_digest: flags_digest,
+        remote_enabled: remote_enabled,
+        remote_min_unit_bytes: remote_min_unit_bytes,
+        total_dirty_units: units.len(),
+        remote_offload_count: remote_cnt,
+        local_pool_count: local_cnt,
+        pure_ordinary_count: pure_cnt,
+        macro_barrier_count: macro_cnt,
+        aop_weave_count: aop_cnt,
+        tldr_fallback_count: tldr_cnt,
+        units: units))
+
+# reason: telemetry receipt aggregates numeric unit, latency, CAS, and RSS counters
+@allow(primitive_api)
+pub struct UnitOffloadReceiptV1:
+    schema: text
+    request_digest: text
+    total_units: i64
+    import_hir_lowered: i64
+    warm_startup_ms: i64
+    one_dirty_inline_ms: i64
+    prebuilt_packs_admitted: i64
+    prebuilt_parsed: i64
+    prebuilt_typed: i64
+    prebuilt_lowered: i64
+    prebuilt_emitted: i64
+    pure_ordinary_offload_count: i64
+    macro_barrier_local_count: i64
+    aop_weave_local_count: i64
+    tldr_fallback_local_count: i64
+    remote_offload_attempted: i64
+    remote_offload_verified: i64
+    remote_local_fallback_count: i64
+    cas_hits_zero_copy: i64
+    payload_writes_on_hit: i64
+    coord_peak_rss_kib: i64
+    worker_max_rss_kib: i64
+    unattributed_phase_bps: i64
+    verified_unit_ids: [text]
+    fallback_unit_ids: [text]
+
+pub fn unit_offload_receipt_empty_v1(request_digest: text) -> UnitOffloadReceiptV1:
+    UnitOffloadReceiptV1(
+        schema: UNIT_OFFLOAD_RECEIPT_SCHEMA_V1,
+        request_digest: request_digest,
+        total_units: 0,
+        import_hir_lowered: 0,
+        warm_startup_ms: 0,
+        one_dirty_inline_ms: 0,
+        prebuilt_packs_admitted: 0,
+        prebuilt_parsed: 0,
+        prebuilt_typed: 0,
+        prebuilt_lowered: 0,
+        prebuilt_emitted: 0,
+        pure_ordinary_offload_count: 0,
+        macro_barrier_local_count: 0,
+        aop_weave_local_count: 0,
+        tldr_fallback_local_count: 0,
+        remote_offload_attempted: 0,
+        remote_offload_verified: 0,
+        remote_local_fallback_count: 0,
+        cas_hits_zero_copy: 0,
+        payload_writes_on_hit: 0,
+        coord_peak_rss_kib: 0,
+        worker_max_rss_kib: 0,
+        unattributed_phase_bps: 0,
+        verified_unit_ids: [],
+        fallback_unit_ids: [])
+
+fn _sdn_encode_text_list_v1(items: [text]) -> text:
+    var quoted: [text] = []
+    for item in items:
+        quoted.push(_sdn_quote_v1(item))
+    "[" + quoted.join(", ") + "]"
+
+fn _sdn_parse_text_list_v1(raw: text) -> Result<[text], text>:
+    val s = raw.trim()
+    if s == "" or s == "[]" or s == "\"\"":
+        return Ok([])
+    if s.starts_with("[") and s.ends_with("]"):
+        val inner = s.substring(1, s.byte_len() - 1).trim()
+        if inner == "":
+            return Ok([])
+        val cols = match _sdn_split_csv_row_strict_v1(inner):
+            case Ok(c): c
+            case Err(e): return Err(e)
+        var out: [text] = []
+        for c in cols:
+            val item = match _sdn_unquote_strict_v1(c):
+                case Ok(v): v
+                case Err(e): return Err(e)
+            if item != "":
+                out.push(item)
+        return Ok(out)
+    val unq = match _sdn_unquote_strict_v1(s):
+        case Ok(v): v
+        case Err(e): return Err(e)
+    if unq == "":
+        return Ok([])
+    var out: [text] = []
+    for part in unq.split(","):
+        val t = part.trim()
+        if t != "":
+            out.push(t)
+    Ok(out)
+
+pub fn unit_offload_receipt_to_sdn_v1(r: UnitOffloadReceiptV1) -> text:
+    var lines: [text] = []
+    lines.push("schema: " + _sdn_quote_v1(UNIT_OFFLOAD_RECEIPT_SCHEMA_V1))
+    lines.push("request_digest: " + _sdn_quote_v1(r.request_digest))
+    lines.push("total_units: {r.total_units}")
+    lines.push("import_hir_lowered: {r.import_hir_lowered}")
+    lines.push("warm_startup_ms: {r.warm_startup_ms}")
+    lines.push("one_dirty_inline_ms: {r.one_dirty_inline_ms}")
+    lines.push("prebuilt_packs_admitted: {r.prebuilt_packs_admitted}")
+    lines.push("prebuilt_parsed: {r.prebuilt_parsed}")
+    lines.push("prebuilt_typed: {r.prebuilt_typed}")
+    lines.push("prebuilt_lowered: {r.prebuilt_lowered}")
+    lines.push("prebuilt_emitted: {r.prebuilt_emitted}")
+    lines.push("pure_ordinary_offload_count: {r.pure_ordinary_offload_count}")
+    lines.push("macro_barrier_local_count: {r.macro_barrier_local_count}")
+    lines.push("aop_weave_local_count: {r.aop_weave_local_count}")
+    lines.push("tldr_fallback_local_count: {r.tldr_fallback_local_count}")
+    lines.push("remote_offload_attempted: {r.remote_offload_attempted}")
+    lines.push("remote_offload_verified: {r.remote_offload_verified}")
+    lines.push("remote_local_fallback_count: {r.remote_local_fallback_count}")
+    lines.push("cas_hits_zero_copy: {r.cas_hits_zero_copy}")
+    lines.push("payload_writes_on_hit: {r.payload_writes_on_hit}")
+    lines.push("coord_peak_rss_kib: {r.coord_peak_rss_kib}")
+    lines.push("worker_max_rss_kib: {r.worker_max_rss_kib}")
+    lines.push("unattributed_phase_bps: {r.unattributed_phase_bps}")
+    lines.push("verified_unit_ids: " + _sdn_encode_text_list_v1(r.verified_unit_ids))
+    lines.push("fallback_unit_ids: " + _sdn_encode_text_list_v1(r.fallback_unit_ids))
+    lines.join("\n")
+
+pub fn unit_offload_receipt_parse_sdn_v1(sdn_text: text) -> Result<UnitOffloadReceiptV1, text>:
+    var out = unit_offload_receipt_empty_v1("")
+    var schema = ""
+    for raw_line in sdn_text.split("\n"):
+        val trimmed = raw_line.trim()
+        if trimmed == "" or trimmed.starts_with("#"):
+            continue
+        val (k, raw_v) = match _sdn_kv_strict_v1(trimmed):
+            case Ok(kv): kv
+            case Err(e): return Err(e)
+        if k == "":
+            continue
+        if k == "schema":
+            schema = match _sdn_unquote_strict_v1(raw_v):
+                case Ok(v): v
+                case Err(e): return Err(e)
+        elif k == "request_digest":
+            out.request_digest = match _sdn_unquote_strict_v1(raw_v):
+                case Ok(v): v
+                case Err(e): return Err(e)
+        elif k == "verified_unit_ids":
+            out.verified_unit_ids = match _sdn_parse_text_list_v1(raw_v):
+                case Ok(xs): xs
+                case Err(e): return Err("invalid verified_unit_ids: " + e)
+        elif k == "fallback_unit_ids":
+            out.fallback_unit_ids = match _sdn_parse_text_list_v1(raw_v):
+                case Ok(xs): xs
+                case Err(e): return Err("invalid fallback_unit_ids: " + e)
+        elif (k == "total_units" or k == "import_hir_lowered" or k == "warm_startup_ms" or
+                k == "one_dirty_inline_ms" or k == "prebuilt_packs_admitted" or
+                k == "prebuilt_parsed" or k == "prebuilt_typed" or
+                k == "prebuilt_lowered" or k == "prebuilt_emitted" or
+                k == "pure_ordinary_offload_count" or k == "macro_barrier_local_count" or
+                k == "aop_weave_local_count" or k == "tldr_fallback_local_count" or
+                k == "remote_offload_attempted" or k == "remote_offload_verified" or
+                k == "remote_local_fallback_count" or k == "cas_hits_zero_copy" or
+                k == "payload_writes_on_hit" or k == "coord_peak_rss_kib" or
+                k == "worker_max_rss_kib" or k == "unattributed_phase_bps"):
+            val iv = match _sdn_parse_nonneg_i64_v1(raw_v):
+                case Ok(n): n
+                case Err(e): return Err("invalid receipt field {k}: " + e)
+            if k == "total_units": out.total_units = iv
+            elif k == "import_hir_lowered": out.import_hir_lowered = iv
+            elif k == "warm_startup_ms": out.warm_startup_ms = iv
+            elif k == "one_dirty_inline_ms": out.one_dirty_inline_ms = iv
+            elif k == "prebuilt_packs_admitted": out.prebuilt_packs_admitted = iv
+            elif k == "prebuilt_parsed": out.prebuilt_parsed = iv
+            elif k == "prebuilt_typed": out.prebuilt_typed = iv
+            elif k == "prebuilt_lowered": out.prebuilt_lowered = iv
+            elif k == "prebuilt_emitted": out.prebuilt_emitted = iv
+            elif k == "pure_ordinary_offload_count": out.pure_ordinary_offload_count = iv
+            elif k == "macro_barrier_local_count": out.macro_barrier_local_count = iv
+            elif k == "aop_weave_local_count": out.aop_weave_local_count = iv
+            elif k == "tldr_fallback_local_count": out.tldr_fallback_local_count = iv
+            elif k == "remote_offload_attempted": out.remote_offload_attempted = iv
+            elif k == "remote_offload_verified": out.remote_offload_verified = iv
+            elif k == "remote_local_fallback_count": out.remote_local_fallback_count = iv
+            elif k == "cas_hits_zero_copy": out.cas_hits_zero_copy = iv
+            elif k == "payload_writes_on_hit": out.payload_writes_on_hit = iv
+            elif k == "coord_peak_rss_kib": out.coord_peak_rss_kib = iv
+            elif k == "worker_max_rss_kib": out.worker_max_rss_kib = iv
+            elif k == "unattributed_phase_bps": out.unattributed_phase_bps = iv
+    if schema != UNIT_OFFLOAD_RECEIPT_SCHEMA_V1:
+        return Err("invalid unit-offload-receipt schema: " + schema)
+    out.schema = schema
+    Ok(out)
+
+# --- Lightweight Slim-Core Prebuilt Pack & Pre-Dispatch Helpers (CO-W3) ---
+# Kept strictly free of extra driver imports so `native_build_main.spl`
+# satisfies `CLI_MAIN_CLOSURE_CEILING = 1669` while validating `.lib.sdn`
+# sidecars and classifying units fail-closed.
+
+# reason: Carbon pack descriptor row carries ABI major/minor integers
+@allow(primitive_api)
+pub struct UnitCarbonPackDefV1:
+    name: text
+    domain: text
+    kind: text
+    semver: text
+    abi_major: i64
+    abi_minor: i64
+    source_roots: [text]
+    deps: [text]
+
+# reason: Prebuilt .lib.sdn sidecar metadata carries ABI major/minor integers
+@allow(primitive_api)
+pub struct UnitPrebuiltSidecarV1:
+    name: text
+    semver: text
+    abi_major: i64
+    abi_minor: i64
+    iface_digest: text
+    spec_facts_digest: text
+    triple: text
+    cpu_tier: text
+    sha256: text
+    cache_layer: text
+    semantic_mode: text
+    build_profile: text
+
+# reason: Pre-dispatch classification carries barrier flags and worker MiB estimate
+@allow(primitive_api)
+pub struct UnitPreDispatchClassV1:
+    class_name: text
+    offloadable: bool
+    has_macro_barrier: bool
+    has_aop_barrier: bool
+    has_tldr_fallback: bool
+    worker_est_mib: i64
+    forward_facts_digest: text
+    primary_reason: text
+
+pub fn unit_prebuilt_archive_name_v1(pack_name: text, semver: text, triple: text, cpu_tier: text) -> text:
+    val clean = if pack_name.starts_with("simple_"): pack_name.substring(7) else: pack_name
+    "libsimple_{clean}-{semver}-{triple}-{cpu_tier}.a"
+
+fn _split_plus_list_v1(raw: text) -> [text]:
+    val t = raw.trim()
+    if t == "" or t == "none":
+        return []
+    var out: [text] = []
+    for p in t.split("+"):
+        val item = p.trim()
+        if item != "":
+            out.push(item)
+    out
+
+pub fn unit_parse_carbon_packs_sdn_v1(sdn_text: text) -> Result<[UnitCarbonPackDefV1], text>:
+    var packs: [UnitCarbonPackDefV1] = []
+    var in_packs = false
+    for raw_line in sdn_text.split("\n"):
+        val trimmed = raw_line.trim()
+        if trimmed == "" or trimmed.starts_with("#"):
+            continue
+        if trimmed.starts_with("lib_packs") and trimmed.contains("|"):
+            in_packs = true
+            continue
+        val indented = raw_line.starts_with(" ") or raw_line.starts_with("\t")
+        if in_packs and indented:
+            val cols = match _sdn_split_csv_row_strict_v1(trimmed):
+                case Ok(c): c
+                case Err(e): return Err(e)
+            if cols.len() != 8:
+                return Err("malformed lib_packs row")
+            val name = match _sdn_unquote_strict_v1(cols[0]):
+                case Ok(v): v
+                case Err(e): return Err(e)
+            val domain = match _sdn_unquote_strict_v1(cols[1]):
+                case Ok(v): v
+                case Err(e): return Err(e)
+            val kind = match _sdn_unquote_strict_v1(cols[2]):
+                case Ok(v): v
+                case Err(e): return Err(e)
+            val semver = match _sdn_unquote_strict_v1(cols[3]):
+                case Ok(v): v
+                case Err(e): return Err(e)
+            val maj = match _sdn_parse_nonneg_i64_v1(cols[4]):
+                case Ok(n): n
+                case Err(e): return Err("invalid pack abi_major: " + e)
+            val min = match _sdn_parse_nonneg_i64_v1(cols[5]):
+                case Ok(n): n
+                case Err(e): return Err("invalid pack abi_minor: " + e)
+            val roots_raw = match _sdn_unquote_strict_v1(cols[6]):
+                case Ok(v): v
+                case Err(e): return Err(e)
+            val deps_raw = match _sdn_unquote_strict_v1(cols[7]):
+                case Ok(v): v
+                case Err(e): return Err(e)
+            var roots_norm: [text] = []
+            for r in _split_plus_list_v1(roots_raw):
+                roots_norm.push(unit_action_normalize_path_v1(r))
+            packs.push(UnitCarbonPackDefV1(
+                name: name,
+                domain: domain,
+                kind: kind,
+                semver: semver,
+                abi_major: maj,
+                abi_minor: min,
+                source_roots: roots_norm,
+                deps: _split_plus_list_v1(deps_raw)))
+            continue
+        in_packs = false
+    Ok(packs)
+
+pub fn unit_find_pack_for_path_v1(packs: [UnitCarbonPackDefV1], rel_path: text) -> UnitCarbonPackDefV1?:
+    val norm = unit_action_normalize_path_v1(rel_path)
+    for pk in packs:
+        for root in pk.source_roots:
+            if norm == root or norm.starts_with(root + "/"):
+                return Some(pk)
+    None
+
+pub fn unit_parse_prebuilt_sidecar_v1(sdn_text: text) -> Result<UnitPrebuiltSidecarV1, text>:
+    var name = ""
+    var semver = ""
+    var abi_major: i64 = -1
+    var abi_minor: i64 = -1
+    var iface_digest = ""
+    var spec_facts_digest = ""
+    var triple = ""
+    var cpu_tier = ""
+    var sha = ""
+    var cache_layer = "archive"
+    var semantic_mode = ""
+    var build_profile = ""
+    for raw_line in sdn_text.split("\n"):
+        val trimmed = raw_line.trim()
+        if trimmed == "" or trimmed.starts_with("#"):
+            continue
+        val (k, raw_v) = match _sdn_kv_strict_v1(trimmed):
+            case Ok(kv): kv
+            case Err(e): return Err(e)
+        if k == "":
+            continue
+        if k == "abi_major":
+            abi_major = match _sdn_parse_nonneg_i64_v1(raw_v):
+                case Ok(n): n
+                case Err(e): return Err("invalid sidecar abi_major: " + e)
+        elif k == "abi_minor":
+            abi_minor = match _sdn_parse_nonneg_i64_v1(raw_v):
+                case Ok(n): n
+                case Err(e): return Err("invalid sidecar abi_minor: " + e)
+        elif k == "iface_parts" or k == "exports_index" or k == "deps":
+            continue
+        else:
+            val v = match _sdn_unquote_strict_v1(raw_v):
+                case Ok(uv): uv
+                case Err(e): return Err(e)
+            if k == "name": name = v
+            elif k == "semver": semver = v
+            elif k == "iface_digest": iface_digest = v
+            elif k == "spec_facts_digest": spec_facts_digest = v
+            elif k == "triple": triple = v
+            elif k == "cpu_tier": cpu_tier = v
+            elif k == "sha256": sha = v
+            elif k == "cache_layer": cache_layer = v
+            elif k == "semantic_mode": semantic_mode = v
+            elif k == "build_profile": build_profile = v
+    if name == "" or semver == "" or abi_major < 0 or abi_minor < 0 or iface_digest == "" or sha == "":
+        return Err("incomplete prebuilt sidecar")
+    Ok(UnitPrebuiltSidecarV1(
+        name: name,
+        semver: semver,
+        abi_major: abi_major,
+        abi_minor: abi_minor,
+        iface_digest: iface_digest,
+        spec_facts_digest: spec_facts_digest,
+        triple: triple,
+        cpu_tier: cpu_tier,
+        sha256: sha,
+        cache_layer: cache_layer,
+        semantic_mode: semantic_mode,
+        build_profile: build_profile))
+
+# reason: Pre-dispatch classifier accepts boolean barrier witnesses and returns fail-closed unit route class
+@allow(primitive_api)
+pub fn unit_pre_dispatch_classify_v1(
+        unit_id: text,
+        rel_path: text,
+        source_text: text,
+        has_tldr_file: bool,
+        has_hirkey_file: bool,
+        has_macro_candidate_barrier: bool,
+        has_aop_dir_barrier: bool) -> UnitPreDispatchClassV1:
+    val norm = unit_action_normalize_path_v1(rel_path)
+    val src_digest = sha256_text(source_text)
+    val fwd_base = sha256_text(canon_field("simple/unit-forward-facts/v1", canon_seq([
+        canon_str(unit_id), canon_str(norm), canon_str(src_digest)])))
+    if source_text == "":
+        return UnitPreDispatchClassV1(
+            class_name: "TLDR_FALLBACK_LOCAL",
+            offloadable: false,
+            has_macro_barrier: false,
+            has_aop_barrier: false,
+            has_tldr_fallback: true,
+            worker_est_mib: 3300,
+            forward_facts_digest: fwd_base,
+            primary_reason: "classifier-unreadable-source")
+    if norm.ends_with("/__init__.spl") or norm == "__init__.spl":
+        return UnitPreDispatchClassV1(
+            class_name: "TLDR_FALLBACK_LOCAL",
+            offloadable: false,
+            has_macro_barrier: false,
+            has_aop_barrier: false,
+            has_tldr_fallback: true,
+            worker_est_mib: 3300,
+            forward_facts_digest: fwd_base,
+            primary_reason: "tldr-init-module")
+    var has_aop_decl = has_aop_dir_barrier
+    var has_macro = has_macro_candidate_barrier
+    var has_legacy_import = false
+    for raw_line in source_text.split("\n"):
+        val t = raw_line.trim()
+        if t == "" or t.starts_with("#"):
+            continue
+        if (t.starts_with("advice ") or t.starts_with("on pc{") or
+                t.starts_with("before ") or t.starts_with("after ") or
+                t.starts_with("around ") or t.starts_with("@aspect") or
+                t.starts_with("@pointcut") or t.starts_with("@advice") or
+                t.contains("pc{")):
+            has_aop_decl = true
+        if (t.starts_with("macro ") or t.starts_with("pub macro ") or
+                t.starts_with("@macro") or t.starts_with("quote ") or
+                t.starts_with("quote{")):
+            has_macro = true
+        if t.starts_with("import "):
+            has_legacy_import = true
+    if has_aop_decl:
+        return UnitPreDispatchClassV1(
+            class_name: "AOP_WEAVE_LOCAL",
+            offloadable: false,
+            has_macro_barrier: false,
+            has_aop_barrier: true,
+            has_tldr_fallback: false,
+            worker_est_mib: 3300,
+            forward_facts_digest: fwd_base,
+            primary_reason: if has_aop_dir_barrier: "aop-match-active" else: "aop-advice-decl")
+    if has_macro:
+        return UnitPreDispatchClassV1(
+            class_name: "MACRO_BARRIER_LOCAL",
+            offloadable: false,
+            has_macro_barrier: true,
+            has_aop_barrier: false,
+            has_tldr_fallback: false,
+            worker_est_mib: 3300,
+            forward_facts_digest: fwd_base,
+            primary_reason: if has_macro_candidate_barrier: "macro-candidate-barrier" else: "macro-decl-present")
+    if has_legacy_import:
+        return UnitPreDispatchClassV1(
+            class_name: "TLDR_FALLBACK_LOCAL",
+            offloadable: false,
+            has_macro_barrier: false,
+            has_aop_barrier: false,
+            has_tldr_fallback: true,
+            worker_est_mib: 3300,
+            forward_facts_digest: fwd_base,
+            primary_reason: "tldr-legacy-import")
+    if not has_tldr_file or not has_hirkey_file:
+        return UnitPreDispatchClassV1(
+            class_name: "TLDR_FALLBACK_LOCAL",
+            offloadable: false,
+            has_macro_barrier: false,
+            has_aop_barrier: false,
+            has_tldr_fallback: true,
+            worker_est_mib: 3300,
+            forward_facts_digest: fwd_base,
+            primary_reason: if not has_tldr_file: "tldr-missing" else: "tldr-missing-hirkey")
+    UnitPreDispatchClassV1(
+        class_name: "PURE_ORDINARY_OFFLOAD",
+        offloadable: true,
+        has_macro_barrier: false,
+        has_aop_barrier: false,
+        has_tldr_fallback: false,
+        worker_est_mib: 1200,
+        forward_facts_digest: fwd_base,
+        primary_reason: "pure-ordinary-ok")
+
+export UNIT_ACTION_KEY_SCHEMA_V1, UNIT_ACTION_KEY_DOMAIN_V1
+export UNIT_INVENTORY_MANIFEST_SCHEMA_V1, UNIT_OFFLOAD_DISPATCH_SCHEMA_V1, UNIT_OFFLOAD_RECEIPT_SCHEMA_V1
+export UnitActionDepV1, UnitActionKeyV1
+export unit_action_normalize_path_v1, unit_action_key_new_v1, unit_action_sort_deps_v1
+export unit_canonical_flags_digest_v1, unit_action_key_encode_v1, unit_action_key_digest_v1, unit_action_key_to_sdn_v1
+export UnitInventoryPrebuiltPackV1, UnitInventoryEntryV1, UnitInventoryManifestV1
+export unit_inventory_manifest_new_v1, unit_inventory_manifest_digest_v1
+export unit_inventory_manifest_to_sdn_v1, unit_inventory_manifest_parse_sdn_v1
+export UnitOffloadDispatchUnitV1, UnitOffloadDispatchPlanV1
+export unit_offload_dispatch_plan_new_v1, unit_offload_dispatch_to_sdn_v1, unit_offload_dispatch_parse_sdn_v1
+export UnitOffloadReceiptV1, unit_offload_receipt_empty_v1
+export unit_offload_receipt_to_sdn_v1, unit_offload_receipt_parse_sdn_v1
+export UnitCarbonPackDefV1, UnitPrebuiltSidecarV1, UnitPreDispatchClassV1
+export unit_prebuilt_archive_name_v1, unit_parse_carbon_packs_sdn_v1, unit_find_pack_for_path_v1
+export unit_parse_prebuilt_sidecar_v1, unit_pre_dispatch_classify_v1
