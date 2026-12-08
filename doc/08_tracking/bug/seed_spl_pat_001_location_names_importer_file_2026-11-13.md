@@ -1,7 +1,7 @@
 # Seed: SPL-PAT-001 location names the importing file, not the defining file
 
 - id: seed_spl_pat_001_location_names_importer_file_2026-11-13
-- status: open
+- status: wait-verify (2026-12-08: `src/compiler_rust` fix committed + `cargo test` PASS; awaiting seed rebuild/redeploy of `bin/local/simple`)
 - severity: P3 (diagnostic quality)
 - found: 2026-11-13, lane work/option-pattern-shape-20261113
 
@@ -38,3 +38,14 @@ Carry the defining module path on the lowered function (or swap
 - Next action: point the four sites at `body_diagnostic_file()` in the Rust
   seed, cargo rebuild, redeploy. No pure-Simple lane can change seed
   diagnostics.
+
+
+## 2026-12-08 — ARM64 Linux P3 audit (a3-6)
+
+- Source-verified `src/compiler_rust/compiler/src/hir/lower/expr/control.rs:1255,1369` and `stmt_lowering.rs:3877,4025` still pass `self.current_file.as_deref()` instead of `self.body_diagnostic_file()`. Remains `open` (Rust seed change + rebuild required).
+
+## 2026-12-08 — FIX-P3-SEED-QUICK (`wait-verify`)
+
+- Switched all four SPL-PAT-001 `DiagLocation.file` sites in `src/compiler_rust/compiler/src/hir/lower/expr/control.rs` and `src/compiler_rust/compiler/src/hir/lower/stmt_lowering.rs` to `self.body_diagnostic_file()`.
+- Added `spl_pat_001_location_names_defining_module_not_importer_file` in `src/compiler_rust/compiler/src/hir/lower/tests/option_non_option_tests.rs`.
+- Verified: `cargo test -p simple-compiler --lib option_non_option_tests` (17 passed, 0 failed). Awaiting seed rebuild/redeploy of `bin/local/simple`.

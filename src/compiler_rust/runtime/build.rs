@@ -216,6 +216,7 @@ fn runtime_symbol_declaration(
 ) -> String {
     let signature = match symbol {
         "rt_alloc" | "rt_struct_alloc" => "(size: i64) -> *mut u8",
+        "rt_struct_alloc_typed" => "(size: i64, type_id: i64) -> *mut u8",
         "rt_free" => "(ptr: *mut u8)",
         // The SFFI machine lane is I64, but the C owner returns a borrowed
         // pointer. Keep this linker declaration identical to linked_registry.

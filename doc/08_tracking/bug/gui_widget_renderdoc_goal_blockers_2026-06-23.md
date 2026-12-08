@@ -138,3 +138,8 @@ Blocked on this host: needs a live Electron-on-Vulkan RenderDoc capture; neither
 ## 2026-11-13 triage — lane live-p3-l2 (work/live-p3-l2-20261113, worktree lp2-wt, base origin/release/1.0.0 tip)
 
 **Verdict: LIVE (host-blocked).** This host is Windows with no Simple Vulkan Engine2D + Electron Chromium/Vulkan .rdc lane; all referenced product paths still exist in the tree, so there is no stale-reference basis for closure. Grant: run `check-gui-widget-renderdoc-goal-status.shs --strict` on the Linux evidence lane.
+
+
+## Update 2026-12-08 (ARM64 Linux, lane a3-2)
+
+- Re-checked on ARM64 Linux (`thor`, HEAD `4892c7549c3`): `renderdoccmd` and `electron` absent on PATH; still host-blocked and RenderDoc-gated. Status stays `open`.

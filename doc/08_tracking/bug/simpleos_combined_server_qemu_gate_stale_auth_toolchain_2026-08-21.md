@@ -1,6 +1,6 @@
 # Combined SimpleOS server QEMU gate uses stale authority
 
-Status: fix-implemented-verification-pending
+Status: wait-verify
 
 `scripts/check/check-simpleos-servers-qemu.shs:25` selects the Rust seed and
 its SSH probe later uses the hardcoded password `simpleos`. Both contradict the
@@ -23,10 +23,16 @@ SimpleOS release/admission/artifact-blocked item per in-file status; requires th
 
 ## Fix & Host Verification Status (2026-11-29)
 
-Status: fix-implemented-verification-pending
+Status: wait-verify
 
 - **Code fixes:**
   - `examples/09_embedded/simple_os/arch/x86_64/servers_entry.spl`: replaced unconfigured `SshDaemon.new(22)` with `SshdCredentialProvider.new(...)` and `SshDaemon.new_with_provider(22, ssh_provider)` reading ephemeral credentials from `build.os.generated.servers_ssh_credentials`.
   - `scripts/check/check-simpleos-servers-qemu.shs`: removed Rust seed fallback and `sshpass`/password auth; added `simple_compiler_select` (`x86_64-unknown-none`), ephemeral `ssh-keygen -t ed25519` credential generation, negative non-pubkey auth rejection, authorized Ed25519 + SFTP channel checks, HTTP H1 missing-`Host`/bad-version rejection checks, and `--self-test`.
 - **Host verification:** `sh scripts/check/check-simpleos-servers-qemu.shs --self-test` PASS.
 - **Pending:** live QEMU boot against `qemu-system-x86_64` (not installed on host).
+
+## 2026-12-08 ARM64 Linux verification (A3-V3)
+
+- **Status:** `wait-verify`
+- `sh scripts/check/check-simpleos-servers-qemu.shs --self-test`: PASS.
+- Pending: live `qemu-system-x86_64` guest boot and HTTP/SSH/SFTP probes (`qemu-system-x86_64` not installed on `thor`).

@@ -1,6 +1,6 @@
 # Tracker index — `cuda_interpreter_f64_compute_ops_sentinel_2026_11_26`
 
-- Status: fix-implemented-verification-pending
+- Status: wait-verify (2026-12-08: `interpreter_extern::gpu` 14/14 PASS on ARM64 Linux; rebuilt seed & live CUDA f64 execution pending)
 - Priority: P3
 - Canonical record: [doc/08_tracking/bug/db/cuda_interpreter_f64_compute_ops_sentinel_2026_11_26.sdn](db/cuda_interpreter_f64_compute_ops_sentinel_2026_11_26.sdn) (row `7` at release `19ec48dba9b802e8ced802065f6e28b292b7cc94`, exact ID `cuda_interpreter_f64_compute_ops_sentinel_2026_11_26`).
 - Source: [src/compiler_rust/compiler/src/interpreter_extern/gpu.rs](../../../src/compiler_rust/compiler/src/interpreter_extern/gpu.rs); historical source line `2171`.

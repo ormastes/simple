@@ -813,6 +813,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_enum_new", &[I32, I32, I64], &[I64]),
     RuntimeFuncSpec::new("rt_enum_new_none", &[I32, I32, I64], &[I64]),
     RuntimeFuncSpec::new("rt_enum_register_name", &[I32, I32, I64, I64, I64], &[]),
+    RuntimeFuncSpec::new("rt_enum_register_renderer", &[I32, I64], &[]),
     RuntimeFuncSpec::new("rt_enum_check_discriminant", &[I64, I64], &[I8]),
     RuntimeFuncSpec::new("rt_enum_check_variant", &[I64, I64, I64], &[I8]),
     RuntimeFuncSpec::new("rt_try_is_absent", &[I64, I64, I64], &[I8]),
@@ -872,6 +873,8 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     // =========================================================================
     RuntimeFuncSpec::new("rt_alloc", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_struct_alloc", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_struct_alloc_typed", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_struct_check_type", &[I64, I64], &[I8]),
     RuntimeFuncSpec::new("rt_struct_receiver_valid", &[I64, I64, I64], &[I8]),
     RuntimeFuncSpec::new("rt_free", &[I64], &[]),
     RuntimeFuncSpec::new("rt_ptr_to_value", &[I64], &[I64]),

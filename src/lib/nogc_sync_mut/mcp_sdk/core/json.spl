@@ -63,7 +63,7 @@ fn extract_json_string(json: String, key: String) -> String:
     if idx < 0:
         return ""
 
-    val slen = search.len()
+    val slen = search.byte_len()
     val start = idx + slen
     val after = json.substring(start)
     val trimmed = after.trim()
@@ -81,13 +81,15 @@ fn extract_json_value(json: String, key: String) -> String:
     val idx = find_sub(json, search)
     if idx < 0:
         return "null"
-    val slen = search.len()
+    val slen = search.byte_len()
     val start = idx + slen
     val after = json.substring(start)
     val trimmed = after.trim()
+    val tlen = trimmed.byte_len()
     var end = 0
-    for ch in trimmed:
-        if ch == "," or ch == RB() or ch == "]":
+    while end < tlen:
+        val b = trimmed.byte_at(end)
+        if b == 44 or b == 125 or b == 93:
             break
         end = end + 1
     trimmed.substring(0, end).trim()
@@ -98,7 +100,7 @@ fn extract_nested_string(json: String, outer_key: String, inner_key: String) -> 
     val idx = find_sub(json, search)
     if idx < 0:
         return ""
-    val slen = search.len()
+    val slen = search.byte_len()
     val start = idx + slen
     val after = json.substring(start)
     extract_json_string(json=after, key=inner_key)
@@ -110,7 +112,7 @@ fn extract_arguments_dict(body: String) -> String:
     if params_idx < 0:
         return ""
 
-    val params_start = params_idx + params_search.len()
+    val params_start = params_idx + params_search.byte_len()
     val params_section = body.substring(params_start)
 
     val args_search = Q() + "arguments" + Q() + ":"
@@ -118,29 +120,41 @@ fn extract_arguments_dict(body: String) -> String:
     if args_idx < 0:
         return ""
 
-    val args_start = args_idx + args_search.len()
+    val args_start = args_idx + args_search.byte_len()
     val after_args = params_section.substring(args_start)
     val trimmed = after_args.trim()
 
     if not trimmed.starts_with(LB()):
         return ""
 
-    # Find matching closing brace
+    # Find matching closing brace (byte offsets, string/escape-aware)
+    val tlen = trimmed.byte_len()
     var brace_count = 0
     var idx2 = 0
-    var args_content = ""
+    var in_str = false
+    var escaped = false
 
-    for ch in trimmed:
-        if ch == LB():
-            brace_count = brace_count + 1
-        elif ch == RB():
-            brace_count = brace_count - 1
-            if brace_count == 0:
-                args_content = trimmed.substring(0, idx2 + 1)
-                break
+    while idx2 < tlen:
+        val b = trimmed.byte_at(idx2)
+        if in_str:
+            if escaped:
+                escaped = false
+            elif b == 92:
+                escaped = true
+            elif b == 34:
+                in_str = false
+        else:
+            if b == 34:
+                in_str = true
+            elif b == 123:
+                brace_count = brace_count + 1
+            elif b == 125:
+                brace_count = brace_count - 1
+                if brace_count == 0:
+                    return trimmed.substring(0, idx2 + 1)
         idx2 = idx2 + 1
 
-    args_content
+    ""
 
 # Extract a boolean value for a given key
 fn extract_json_bool(json: String, key: String) -> bool:
@@ -172,11 +186,8 @@ fn SB_R() -> text:
 fn find_sub(haystack: text, needle: text) -> i64:
     if not haystack.contains(needle):
         return -1
-    # O(n) byte scan: the literal slice compare `haystack[i:i+nlen]` was O(i)
-    # per position (UTF-8 slice), i.e. O(n^2) — slow for keys late in a large
-    # body. Byte access is O(1). Returns a CHAR index (callers substring by
-    # char): ci counts char-start bytes; ASCII keys' first byte never collides
-    # with UTF-8 multibyte bytes (all >= 0x80).
+    # O(n) byte scan returning a byte offset so callers can slice with
+    # substring() without mid-codepoint truncation on non-ASCII inputs.
     val hb = string_bytes(haystack)
     val nb = string_bytes(needle)
     val nlen = nb.len()
@@ -185,12 +196,8 @@ fn find_sub(haystack: text, needle: text) -> i64:
         return 0
     val first = nb[0].to_i64()
     var i = 0
-    var ci = -1
     while i <= hlen - nlen:
-        val v = hb[i].to_i64()
-        if v < 128 or v >= 192:
-            ci = ci + 1
-        if v == first:
+        if hb[i].to_i64() == first:
             var j = 1
             var matched = true
             while j < nlen:
@@ -199,7 +206,7 @@ fn find_sub(haystack: text, needle: text) -> i64:
                     break
                 j = j + 1
             if matched:
-                return ci
+                return i
         i = i + 1
     -1
 
@@ -207,76 +214,56 @@ fn char_at(s: text, index: i64) -> text:
     s.substring(index, index + 1)
 
 fn skip_ws(s: text, start: i64) -> i64:
+    val n = s.byte_len()
     var i = start
-    while i < s.len():
-        val ch = char_at(s, i)
-        if ch != " " and ch != "\t" and ch != "\r" and ch != "\n":
+    while i < n:
+        val b = s.byte_at(i)
+        if b != 32 and b != 9 and b != 13 and b != 10:
             return i
         i = i + 1
     return i
 
 fn read_string_end(s: text, start_quote: i64) -> i64:
-    # O(n) byte scan. Indexed char_at()/text-array cs[i]/`for ch in s` are all
-    # O(n) per step in the interpreter, making this O(n^2) and dominating MCP
-    # handshake/tools-list latency. Byte indexing is O(1). Returns a CHAR index
-    # (callers substring by char): UTF-8 multibyte bytes are all >= 0x80 and
-    # never collide with the ASCII structural bytes, so `ci` counts char-start
-    # bytes to recover the char index. See test/05_perf/mcp_json_perf_spec.spl.
+    # O(n) byte scan returning the byte offset of the closing quote.
     val b = string_bytes(s)
-    var i = 0
-    var ci = -1
+    var i = start_quote + 1
     var escaped = false
     while i < b.len():
         val v = b[i].to_i64()
-        if v < 128 or v >= 192:
-            ci = ci + 1
-        if ci > start_quote:
-            if escaped:
-                escaped = false
-            elif v == 92:
-                escaped = true
-            elif v == 34:
-                return ci
+        if escaped:
+            escaped = false
+        elif v == 92:
+            escaped = true
+        elif v == 34:
+            return i
         i = i + 1
     return -1
 
 fn read_nested_end(s: text, start_index: i64) -> i64:
-    # O(n) byte scan. Indexed char_at()/text-array cs[i]/`for ch in s` are all
-    # O(n) per step in the interpreter, so this was O(n^2):
-    # extract_field_raw('result') over a ~2KB tools/list response took ~6.9ms/
-    # call and grew quadratically with the 151-tool response size, dominating
-    # handshake latency (codex timeout). Byte indexing is O(1). Returns a CHAR
-    # index (callers substring by char): UTF-8 multibyte bytes are all >= 0x80
-    # and never collide with the ASCII structural bytes ({ } [ ] " \), so `ci`
-    # counts char-start bytes to recover the char index.
-    # See test/05_perf/mcp_json_perf_spec.spl.
+    # O(n) byte scan returning the byte offset of the matching closing brace/bracket.
     val b = string_bytes(s)
-    var i = 0
-    var ci = -1
+    var i = start_index
     var depth = 0
     var in_string = false
     var escaped = false
     while i < b.len():
         val v = b[i].to_i64()
-        if v < 128 or v >= 192:
-            ci = ci + 1
-        if ci >= start_index:
-            if in_string:
-                if escaped:
-                    escaped = false
-                elif v == 92:
-                    escaped = true
-                elif v == 34:
-                    in_string = false
-            else:
-                if v == 34:
-                    in_string = true
-                elif v == 123 or v == 91:
-                    depth = depth + 1
-                elif v == 125 or v == 93:
-                    depth = depth - 1
-                    if depth == 0:
-                        return ci
+        if in_string:
+            if escaped:
+                escaped = false
+            elif v == 92:
+                escaped = true
+            elif v == 34:
+                in_string = false
+        else:
+            if v == 34:
+                in_string = true
+            elif v == 123 or v == 91:
+                depth = depth + 1
+            elif v == 125 or v == 93:
+                depth = depth - 1
+                if depth == 0:
+                    return i
         i = i + 1
     return -1
 
@@ -301,14 +288,13 @@ fn extract_field_raw(json: text, key: text) -> text:
     val idx = find_sub(json, search)
     if idx < 0:
         return "null"
-    if idx < 0:
-        return "null"
-    var start = idx + search.len()
+    val jlen = json.byte_len()
+    var start = idx + search.byte_len()
     start = skip_ws(json, start)
-    if start >= json.len() or char_at(json, start) != ":":
+    if start >= jlen or json.byte_at(start) != 58:
         return "null"
     start = skip_ws(json, start + 1)
-    if start >= json.len():
+    if start >= jlen:
         return "null"
     var rest = json.substring(start)
     rest = rest.trim()
@@ -318,18 +304,20 @@ fn extract_field_raw(json: text, key: text) -> text:
         val end_idx = read_string_end(rest, 0)
         if end_idx < 0:
             return "null"
-        return rest[0:end_idx + 1]
+        return rest.substring(0, end_idx + 1)
     if rest.starts_with(LB()) or rest.starts_with(SB_L()):
         val end_idx = read_nested_end(rest, 0)
         if end_idx < 0:
             return "null"
-        return rest[0:end_idx + 1]
-    var parts: [text] = []
-    for ch in rest:
-        if ch == "," or ch == RB() or ch == SB_R() or ch == " " or ch == "\n" or ch == "\r" or ch == "\t":
+        return rest.substring(0, end_idx + 1)
+    val rlen = rest.byte_len()
+    var end_pos = 0
+    while end_pos < rlen:
+        val b = rest.byte_at(end_pos)
+        if b == 44 or b == 125 or b == 93 or b == 32 or b == 10 or b == 13 or b == 9:
             break
-        parts.push(ch)
-    val raw = parts.join("")
+        end_pos = end_pos + 1
+    val raw = rest.substring(0, end_pos)
     if raw == "":
         return "null"
     raw
@@ -339,8 +327,8 @@ fn extract_field(json: text, key: text) -> text:
     val raw = extract_field_raw(json=json, key=key)
     if raw == "null":
         return ""
-    if raw.len() >= 2 and raw.starts_with(Q()) and raw.ends_with(Q()):
-        return unescape_json_string(raw[1:raw.len() - 1])
+    if raw.byte_len() >= 2 and raw.starts_with(Q()) and raw.ends_with(Q()):
+        return unescape_json_string(raw.substring(1, raw.byte_len() - 1))
     return raw
 
 # Extract JSON-RPC id (string or number, returned raw)

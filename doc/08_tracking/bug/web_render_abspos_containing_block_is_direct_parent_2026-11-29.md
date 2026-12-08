@@ -1,7 +1,7 @@
 # web_render_abspos_containing_block_is_direct_parent_2026-11-29
 
 - Bug ID: `web_render_abspos_containing_block_is_direct_parent_2026-11-29`
-- Status: fix-implemented-verification-pending
+- Status: wait-verify (2026-12-08 ARM64 Linux audit: `abspos_overflow_clip_containing_block_chrome159_spec.spl` 6/6 PASS; `abspos_containing_block_ancestor_chrome159_spec.spl` timed out >54s under `--mode=interpreter`)
 - Priority: P2
 - Canonical record: [doc/08_tracking/bug/db/web_render_abspos_containing_block_is_direct_parent_2026-11-29.sdn](db/web_render_abspos_containing_block_is_direct_parent_2026-11-29.sdn) (exact ID `web_render_abspos_containing_block_is_direct_parent_2026-11-29`).
 - Source: [src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_layout_foundation.spl](../../../src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_layout_foundation.spl); historical source line `3743`.

@@ -1,7 +1,7 @@
 # Vacuous spec corpus census, proved inert assertion forms, and remainder backlog
 
 - **Date:** 2026-08-02
-- **Status:** OPEN — 6 of 5,095 vacuity-bearing files repaired; remainder listed below
+- **Status:** OPEN — 6 of 5,095 vacuity-bearing files repaired; remainder listed below (2026-12-08 ARM64 Linux audit: `opt_remarks_spec.spl` 8/8 PASS, `lexer_slash_comment_spec.spl` 3/3 PASS, `mem_extern_parity_spec.spl` still `@tag:in-development`; 5,095-file corpus backlog remains open)
 - **Scope:** `test/**/*_spec.spl` (tracked). Vendored source excluded per CLAUDE.md
   owned-code scope.
 - **First repair landed:** `c38e72fcb5e275b9e51a765f6d9d4ed726514bcd`

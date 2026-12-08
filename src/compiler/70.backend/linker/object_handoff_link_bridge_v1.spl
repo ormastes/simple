@@ -11,6 +11,10 @@
 # file headers through `ObjectWindowSessionV1` with `window_live_bytes_after_index == 0`.
 
 use compiler.driver.driver_build.object_handoff_descriptor_v1.*
+use compiler.backend.linker.link_engine_external.{
+    SharedPackLinkKindV1, SharedPackLinkInputV1,
+    shared_pack_link_kind_for_triple_v1, shared_pack_validate_inputs_v1, shared_pack_link_args_v1
+}
 
 pub val LINK_TRANSPORT_EMBEDDED_BUFFER: i64 = 1
 pub val LINK_TRANSPORT_EXTERNAL_PATHS: i64 = 2
@@ -55,6 +59,10 @@ pub struct LinkerTransportPlanV1:
     payload_writes_on_hit: i64
     window_peak_bytes: i64
     window_live_bytes_after_index: i64
+    shared_pack_inputs: [SharedPackLinkInputV1] = []
+    shared_pack_paths: [text] = []
+    import_lib_paths: [text] = []
+    rpath_entries: [text] = []
 
 # reason: constructs embedded-buffer transport config with explicit byte budget and window cap
 @allow(primitive_api)
@@ -327,9 +335,73 @@ pub fn linker_transport_plan_to_sdn_v1(plan: LinkerTransportPlanV1) -> text:
         lines.push("      is_cache_hit: {inp.is_cache_hit}")
         lines.push("      in_memory_bytes: {inp.in_memory_bytes}")
         lines.push("      uses_buffer_route: {inp.uses_buffer_route}")
+    if plan.shared_pack_inputs.len() > 0:
+        lines.push("  shared_pack_count: {plan.shared_pack_inputs.len()}")
+        lines.push("  shared_pack_paths:")
+        for sp in plan.shared_pack_paths:
+            lines.push("    - {_sdn_quote(sp)}")
+        lines.push("  import_lib_paths:")
+        for il in plan.import_lib_paths:
+            lines.push("    - {_sdn_quote(il)}")
+        lines.push("  rpath_entries:")
+        for rp in plan.rpath_entries:
+            lines.push("    - {_sdn_quote(rp)}")
     lines.join("\n")
 
+pub fn linker_transport_attach_shared_packs_v1(
+    plan: LinkerTransportPlanV1,
+    packs: [SharedPackLinkInputV1]
+) -> Result<LinkerTransportPlanV1, text>:
+    var combined: [SharedPackLinkInputV1] = []
+    for existing in plan.shared_pack_inputs:
+        combined.push(existing)
+    for p in packs:
+        combined.push(p)
+    val validated = shared_pack_validate_inputs_v1(combined)?
+    var out_plan_inputs: [LinkerResolvedInputV1] = []
+    for inp in plan.inputs:
+        out_plan_inputs.push(inp)
+    var out_external_paths: [text] = []
+    for ep in plan.external_paths:
+        out_external_paths.push(ep)
+    var out_inputs: [SharedPackLinkInputV1] = []
+    var out_paths: [text] = []
+    var out_implibs: [text] = []
+    var out_rpaths: [text] = []
+    for p in validated:
+        out_inputs.push(p)
+        if p.dso_path != "" and not out_paths.contains(p.dso_path):
+            out_paths.push(p.dso_path)
+        if p.import_lib_path != "" and not out_implibs.contains(p.import_lib_path):
+            out_implibs.push(p.import_lib_path)
+        if p.rpath_entry != "" and not out_rpaths.contains(p.rpath_entry):
+            out_rpaths.push(p.rpath_entry)
+    Ok(LinkerTransportPlanV1(
+        ok: plan.ok,
+        error: plan.error,
+        mode: plan.mode,
+        inputs: out_plan_inputs,
+        external_paths: out_external_paths,
+        buffer_input_count: plan.buffer_input_count,
+        pinned_file_input_count: plan.pinned_file_input_count,
+        spooled_from_buffer_count: plan.spooled_from_buffer_count,
+        zero_copy_hit_count: plan.zero_copy_hit_count,
+        payload_writes_on_hit: plan.payload_writes_on_hit,
+        window_peak_bytes: plan.window_peak_bytes,
+        window_live_bytes_after_index: plan.window_live_bytes_after_index,
+        shared_pack_inputs: out_inputs,
+        shared_pack_paths: out_paths,
+        import_lib_paths: out_implibs,
+        rpath_entries: out_rpaths
+    ))
+
+pub fn linker_transport_shared_pack_link_args_v1(plan: LinkerTransportPlanV1, triple: text) -> [text]:
+    shared_pack_link_args_v1(plan.shared_pack_inputs, plan.rpath_entries, triple)
+
 export LINK_TRANSPORT_EMBEDDED_BUFFER, LINK_TRANSPORT_EXTERNAL_PATHS
+export SharedPackLinkKindV1, SharedPackLinkInputV1
 export LinkerTransportConfigV1, LinkerResolvedInputV1, LinkerTransportPlanV1
 export linker_transport_config_embedded_v1, linker_transport_config_external_v1
 export linker_transport_plan_from_queue_v1, linker_transport_plan_to_sdn_v1
+export shared_pack_link_kind_for_triple_v1
+export linker_transport_attach_shared_packs_v1, linker_transport_shared_pack_link_args_v1

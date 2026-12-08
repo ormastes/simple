@@ -1,0 +1,227 @@
+# @tag: unit, compiler, driver, aspect_pack
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_exists, file_write, process_run, getpid}
+use std.nogc_sync_mut.io.file_ops.{file_read_bytes, file_write_bytes, file_atomic_write}
+use std.common.aspect_pack.{apk_open_pack_v1, apk_validate_pack_directory_v1, APK_FLAG_ASPECT_PACK}
+use std.common.crypto.sha256.{sha256_u8_hex}
+use compiler.backend.linker.smf_writer.{SmfWriter, SectionType}
+use compiler.backend.linker.smf_reader_memory.{SmfReaderMemory}
+use compiler.driver.driver_build.aspect_pack_emitter_v1.{
+    ASPECT_PACK_RECEIPT_SCHEMA_V1,
+    AspectPackDeclInputV1,
+    aspect_pack_object_format_for_target_v1,
+    aspect_pack_build_container_v1,
+    aspect_pack_embed_smf_writer_v1,
+    aspect_pack_emit_smf_section_image_v1,
+    aspect_pack_emit_elf_section_object_v1,
+    aspect_pack_emit_macho_section_object_v1,
+    aspect_pack_emit_coff_section_object_v1,
+    aspect_pack_emit_object_section_v1,
+    aspect_pack_emit_for_output_v1,
+    aspect_pack_publish_staged_v1,
+    aspect_pack_read_and_verify_receipt_v1,
+    aspect_pack_path_for_output_v1,
+    aspect_pack_receipt_path_v1
+}
+use compiler.loader.aspect_pack_section.{
+    smf_validate_optional_aspect_pack_with_digest,
+    smf_verify_aspect_pack_sha256
+}
+use compiler.loader.loader.compiler_sffi.{
+    compiler_sffi_instantiation_port_v1,
+    compiler_sffi_instantiation_context_handle_v1,
+    CompilerContext
+}
+use compiler.common.compiler_instantiation_port_v1.{
+    COMPILER_INSTANTIATION_PORT_SCHEMA_V1,
+    compiler_instantiation_create_context_v1,
+    compiler_instantiation_destroy_context_v1,
+    compiler_instantiation_instantiate_typed_v1,
+    compiler_instantiation_check_types_v1,
+    instantiation_default_type_info_v1
+}
+use compiler.backend.linker.obj_taker.{
+    ObjTakerConfig, objtakerconfig_default, objtaker_with_port_and_context
+}
+use app.io._CliCompile.compile_targets.{cli_native_build_dynload_pack_notice}
+use app.cli.startup_aspect_packs.{startup_load_aspect_packs}
+
+fn _tmp_dir(tag: text) -> text:
+    val dir = "/tmp/cbs_w3_ap_{tag}_{getpid()}"
+    val (_, _, rc) = process_run("mkdir", ["-p", dir])
+    expect(rc).to_equal(0)
+    dir
+
+fn _cleanup_dir(dir: text):
+    val _ = process_run("rm", ["-rf", dir])
+
+fn _sample_decls() -> [AspectPackDeclInputV1]:
+    [
+        AspectPackDeclInputV1(
+            module_id: "app/service.spl:audit_log",
+            aspect_id: "after",
+            kind: "after",
+            selector: "exec(* app.service.*(..))",
+            mode: "dynload",
+            readonly: true,
+            noalloc: false,
+            bounded_time: false,
+            payload: "aspect-decl/v1\nmodule=app/service.spl:audit_log\n".bytes()
+        ),
+        AspectPackDeclInputV1(
+            module_id: "app/metrics.spl:count_calls",
+            aspect_id: "before",
+            kind: "before",
+            selector: "exec(* app.api.*(..))",
+            mode: "dynload",
+            readonly: false,
+            noalloc: true,
+            bounded_time: true,
+            payload: "aspect-decl/v1\nmodule=app/metrics.spl:count_calls\n".bytes()
+        )
+    ]
+
+describe "L4-ASPECT-PACK emitter, sections, startup verification, and ObjTaker port":
+    it "emits canonical SMFAPK1 .aspk, .aspect_pack.smf, and receipt when aspects exist":
+        val dir = _tmp_dir("emit")
+        val out_bin = "{dir}/my_app"
+        val receipt = aspect_pack_emit_for_output_v1(
+            out_bin, "dynload", "x86_64-unknown-linux-gnu", _sample_decls()).unwrap()
+        expect(receipt.schema).to_equal(ASPECT_PACK_RECEIPT_SCHEMA_V1)
+        expect(receipt.automatic_pack_count).to_equal(1)
+        expect(receipt.aspects_declared).to_equal(2)
+        expect(receipt.status).to_equal("emitted")
+        expect(receipt.smf_section_embedded).to_equal(true)
+        expect(receipt.pack_sha256.len()).to_equal(64)
+        expect(receipt.iface_digest.len()).to_equal(64)
+        expect(file_exists(receipt.pack_path)).to_equal(true)
+        expect(file_exists(receipt.smf_section_path)).to_equal(true)
+        expect(file_exists(aspect_pack_receipt_path_v1(out_bin))).to_equal(true)
+
+        # Verify startup_load_aspect_packs admits the emitted .aspk + .lib.sdn receipt
+        val loaded = startup_load_aspect_packs(receipt.pack_path)
+        expect(loaded.exit_code).to_equal(0)
+        expect(loaded.packs_loaded).to_equal(1)
+
+        # Verify standalone .aspect_pack.smf image passes section + SHA-256 validation
+        val smf_bytes = file_read_bytes(receipt.smf_section_path)
+        val reader = SmfReaderMemory.from_data(smf_bytes).unwrap()
+        val cand = smf_validate_optional_aspect_pack_with_digest(reader, receipt.pack_sha256).unwrap()
+        expect(cand.present).to_equal(true)
+        expect(cand.module_count).to_equal(2)
+
+        # Verify tampered digest fails closed
+        val bad_sha = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        expect(smf_validate_optional_aspect_pack_with_digest(reader, bad_sha).is_err()).to_equal(true)
+
+        # Notice is eliminated when automatic_pack_count == 1
+        expect(cli_native_build_dynload_pack_notice("dynload", false, receipt.automatic_pack_count, false)).to_equal("")
+        _cleanup_dir(dir)
+
+    it "emits zero-aspect receipt and eliminates W-NATIVE-BUILD-DYNLOAD-ASPECT-PACK-NOT-PRODUCED":
+        val dir = _tmp_dir("empty")
+        val out_bin = "{dir}/plain_app"
+        val receipt = aspect_pack_emit_for_output_v1(
+            out_bin, "dynload", "x86_64-unknown-linux-gnu", []).unwrap()
+        expect(receipt.automatic_pack_count).to_equal(0)
+        expect(receipt.aspects_declared).to_equal(0)
+        expect(receipt.status).to_equal("no-aspects-declared")
+        expect(receipt.smf_section_embedded).to_equal(false)
+        expect(file_exists(aspect_pack_receipt_path_v1(out_bin))).to_equal(true)
+        expect(file_exists(aspect_pack_path_for_output_v1(out_bin))).to_equal(false)
+
+        val verified = aspect_pack_read_and_verify_receipt_v1(out_bin).unwrap()
+        val verified_no_aspects = verified.status == "no-aspects-declared" and verified.aspects_declared == 0
+        expect(verified_no_aspects).to_equal(true)
+        expect(cli_native_build_dynload_pack_notice("dynload", false, verified.automatic_pack_count, verified_no_aspects)).to_equal("")
+
+        # Unverified 3-arg call with 0 still warns fail-visibly
+        expect(cli_native_build_dynload_pack_notice("dynload", false, 0)).to_contain("W-NATIVE-BUILD-DYNLOAD-ASPECT-PACK-NOT-PRODUCED")
+        _cleanup_dir(dir)
+
+    it "publishes staged dynload aspect-pack artifacts atomically and fails closed on tampered .aspk":
+        val dir = _tmp_dir("publish")
+        val staged = "{dir}/app.staged"
+        val final_bin = "{dir}/app"
+        val _ = aspect_pack_emit_for_output_v1(staged, "dynload", "x86_64-unknown-linux-gnu", _sample_decls()).unwrap()
+        val pub_rcpt = aspect_pack_publish_staged_v1(staged, final_bin, "dynload").unwrap()
+        expect(pub_rcpt.output).to_equal(final_bin)
+        expect(pub_rcpt.pack_path).to_equal(aspect_pack_path_for_output_v1(final_bin))
+        expect(file_exists(pub_rcpt.pack_path)).to_equal(true)
+
+        # Tamper with the .aspk bytes -> BOTH receipt verifier and startup_load_aspect_packs MUST fail closed against .lib.sdn SHA-256
+        expect(file_write_bytes(pub_rcpt.pack_path, [0u8, 1u8, 2u8, 3u8])).to_equal(true)
+        expect(aspect_pack_read_and_verify_receipt_v1(final_bin).is_err()).to_equal(true)
+        val fail_load = startup_load_aspect_packs(pub_rcpt.pack_path)
+        expect(fail_load.exit_code).to_equal(1)
+        expect(fail_load.packs_loaded).to_equal(0)
+        expect(fail_load.error).to_contain("SHA-256 mismatch")
+
+        # Symlink pack rejected fail-closed
+        val sym_pack = "{dir}/sym.aspk"
+        val (_, _, ln_rc) = process_run("ln", ["-s", pub_rcpt.pack_path, sym_pack])
+        expect(ln_rc).to_equal(0)
+        val sym_load = startup_load_aspect_packs(sym_pack)
+        expect(sym_load.exit_code).to_equal(1)
+        expect(sym_load.error).to_contain("symlink")
+        _cleanup_dir(dir)
+
+    it "emits valid ELF, Mach-O, COFF, and SMF .aspect_pack section objects":
+        val (pack_bytes, _) = aspect_pack_build_container_v1(_sample_decls()).unwrap()
+
+        val elf_obj = aspect_pack_emit_elf_section_object_v1("x86_64-unknown-linux-gnu", pack_bytes).unwrap()
+        expect(elf_obj[0]).to_equal(0x7Fu8)
+        expect(elf_obj[1]).to_equal(69u8)
+        expect(elf_obj[2]).to_equal(76u8)
+        expect(elf_obj[3]).to_equal(70u8)
+        expect(elf_obj.len() > pack_bytes.len()).to_equal(true)
+
+        val elf32_obj = aspect_pack_emit_elf_section_object_v1("i686-unknown-linux-gnu", pack_bytes).unwrap()
+        expect(elf32_obj[4]).to_equal(1u8) # ELFCLASS32
+        expect(elf32_obj[56]).to_equal(83u8) # 'S' of SMFAPK1 at 8-byte-aligned offset 56
+
+        val macho_obj = aspect_pack_emit_macho_section_object_v1("aarch64-apple-darwin", pack_bytes).unwrap()
+        expect(macho_obj[0]).to_equal(0xCFu8)
+        expect(macho_obj[1]).to_equal(0xFAu8)
+        expect(macho_obj[2]).to_equal(0xEDu8)
+        expect(macho_obj[3]).to_equal(0xFEu8)
+        expect(macho_obj.len() > pack_bytes.len()).to_equal(true)
+
+        val coff_obj = aspect_pack_emit_coff_section_object_v1("x86_64-pc-windows-gnu", pack_bytes).unwrap()
+        expect(coff_obj[0]).to_equal(0x64u8)
+        expect(coff_obj[1]).to_equal(0x86u8)
+        expect(coff_obj[64]).to_equal(83u8) # 'S' of SMFAPK1 at 8-byte-aligned offset 64
+        expect(coff_obj.len() > pack_bytes.len()).to_equal(true)
+
+        val coff32_obj = aspect_pack_emit_coff_section_object_v1("i686-pc-windows-gnu", pack_bytes).unwrap()
+        expect(coff32_obj[0]).to_equal(0x4Cu8)
+        expect(coff32_obj[1]).to_equal(0x01u8) # IMAGE_FILE_MACHINE_I386
+
+        expect(aspect_pack_object_format_for_target_v1("x86_64-unknown-freebsd")).to_equal("elf")
+        expect(aspect_pack_object_format_for_target_v1("aarch64-apple-darwin")).to_equal("mach-o")
+        expect(aspect_pack_object_format_for_target_v1("x86_64-pc-windows-msvc")).to_equal("coff")
+
+        var writer = SmfWriter.create()
+        val sec_idx = aspect_pack_embed_smf_writer_v1(writer, pack_bytes).unwrap()
+        expect(sec_idx).to_equal(0)
+
+    it "binds CompilerInstantiationPortV1 from 99.loader/compiler_sffi into ObjTaker":
+        val port = compiler_sffi_instantiation_port_v1()
+        expect(port.name).to_equal(COMPILER_INSTANTIATION_PORT_SCHEMA_V1)
+        val ctx_handle = compiler_instantiation_create_context_v1(port)
+        expect(ctx_handle.alive).to_equal(true)
+        expect(ctx_handle.handle > 0).to_equal(true)
+
+        val taker = objtaker_with_port_and_context(port, ctx_handle, objtakerconfig_default())
+        expect(taker.compiler_ctx.handle).to_equal(ctx_handle.handle)
+
+        val res = compiler_instantiation_instantiate_typed_v1(
+            port, ctx_handle.handle, "identity", ["T"], [instantiation_default_type_info_v1()])
+        expect(res.success).to_equal(true)
+        expect(compiler_instantiation_check_types_v1(port, ctx_handle.handle, res.code)).to_equal(true)
+        compiler_instantiation_destroy_context_v1(port, ctx_handle.handle)
+
+        val wrapped = compiler_sffi_instantiation_context_handle_v1(CompilerContext.create())
+        expect(wrapped.alive).to_equal(true)
+        compiler_instantiation_destroy_context_v1(port, wrapped.handle)

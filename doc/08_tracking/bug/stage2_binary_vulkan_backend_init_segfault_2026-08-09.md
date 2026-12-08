@@ -162,3 +162,14 @@ verified on this artifact; name that gap rather than closing.
 - Rust seed `SIMPLE_EXECUTION_MODE=interpret`: `VK_PROBE PASS` (exit 0). `SIMPLE_JIT_STRICT=1`: `INIT_FAIL` (`[engine-demotion] reason=hybrid-interp-splice detail=rt_bytes_alloc,rt_vulkan_selected_device_index`, exit 1).
 - `test/01_unit/lib/gc_async_mut/gpu/engine2d/backend_vulkan_drawing_spec.spl` (seed interpreter): `44 passed, 0 failed`.
 - Prebuilt Stage-3 CLI (`/home/yoon/dev/simple/bin/simple`) exposes only `compile` and `native-build` (no `run`); `timeout 300s` `native-build` of `vk_probe2.spl` exited `124` after 1 of ~215 modules. Status remains **OPEN**.
+
+## 2026-12-08: `VulkanBackend.init` pre-session guards & prevention spec (`work/goal-fix-p2-opt-struct-20261208`)
+
+- Inspected `src/lib/gc_async_mut/gpu/engine2d/backend_vulkan.spl` post-PR #15466 (`bacbb1d886b`) and `src/lib/gc_async_mut/gpu/engine2d/vulkan_session.spl`:
+  - `init` and `_init_shared` previously constructed and initialized a native `VulkanSession` before `_init_with_session_impl` checked `self.initialized`, `self.owns_session`, and `width <= 0 or height <= 0`; `_init_with_session_impl` also lacked the `total_i64 > 2147483647` i32 overflow guard before calling `vulkan_sffi_create_buffer`; and `read_pixels_with_source` did not fail-closed when `not self.initialized` (outside active `completion_unknown` quarantine).
+- Added `_validate_init_preconditions(width, height)` and wired it into `_init_shared`, `init`, and `_init_with_session_impl`, plus fail-closed `not self.initialized or self.w <= 0 or self.h <= 0` handling (after `completion_unknown` quarantine check) in `read_pixels_with_source`.
+- Added prevention spec `test/01_unit/lib/gc_async_mut/gpu/engine2d/vulkan_init_guard_prevention_spec.spl`.
+- Verified (`--mode=interpreter`):
+  - `test/01_unit/lib/gc_async_mut/gpu/engine2d/vulkan_init_guard_prevention_spec.spl`: 5/5 PASS
+  - `test/01_unit/lib/gc_async_mut/gpu/engine2d/backend_vulkan_drawing_spec.spl`: 44/44 PASS
+- Stage2 status: prebuilt `/home/yoon/dev/simple/bin/simple --help` continues to expose only `compile` and `native-build` (no `run`), so Stage2-built `VK_PROBE PASS` verification remains pending. Status stays **OPEN**.

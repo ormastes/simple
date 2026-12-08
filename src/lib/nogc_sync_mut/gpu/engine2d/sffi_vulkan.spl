@@ -38,7 +38,7 @@ extern fn spl_wffi_call_i64(fptr: i64, args: [i64], nargs: i64) -> i64
 @unsafe(reason: "bytes-in foreign call ABI", capabilities: [ffi, raw_ptr])
 extern fn spl_wffi_call_i64_with_bytes(fptr: i64, prefix_args: [i64], bytes: [u8], offset: i64, length: i64, suffix_args: [i64]) -> i64
 extern fn rt_text_to_bytes(s: text) -> [u8]
-extern fn rt_bytes_to_text(bytes: [u8]) -> text
+extern fn rt_bytes_to_text(bytes: [u8]) -> text?
 @unsafe(reason: "constructs runtime-owned packed byte array from host slice", capabilities: [ffi, raw_ptr])
 extern fn rt_bytes_from_raw(ptr: i64, len: i64) -> [u8]
 
@@ -332,7 +332,7 @@ fn _vk_read_cstr(ptr: i64, max_len: i64) -> text:
     if n <= 0:
         return ""
     val bytes = rt_bytes_from_raw(ptr, n)
-    rt_bytes_to_text(bytes)
+    rt_bytes_to_text(bytes) ?? ""
 
 @unsafe(reason: "allocates temporary NUL-terminated C string for foreign provider call", capabilities: [ffi, raw_ptr])
 fn _vk_alloc_cstr(s: text) -> (i64, i64):
@@ -1083,6 +1083,11 @@ fn vulkan_sffi_init() -> bool:
 
 @unsafe(reason: "raw Vulkan shutdown facade", capabilities: [ffi])
 fn vulkan_sffi_shutdown() -> bool:
+    _vulkan_invalidate_alloc_readback_cache()
+    if _vulkan_readback_scratch_ptr > 0:
+        raw_free(_vulkan_readback_scratch_ptr, _vulkan_readback_scratch_cap)
+        _vulkan_readback_scratch_ptr = 0
+        _vulkan_readback_scratch_cap = 0
     if _vk_provider_ensure():
         return _vk_call0(_fp_vk_shutdown) != 0
     rt_vulkan_shutdown()
@@ -1115,6 +1120,7 @@ fn vulkan_sffi_alloc_buffer(size: i64, usage: i64) -> i64:
 @unsafe(reason: "raw Vulkan buffer release facade", capabilities: [ffi])
 # @allow(primitive_api): raw Vulkan/CUDA SFFI handle facade (opaque i64 handles / ABI status), consumed by engine2d cuda_vulkan backend
 pub fn vulkan_sffi_free_buffer(handle: i64) -> bool:
+    _vulkan_invalidate_alloc_readback_cache()
     if _vk_provider_ensure():
         return _vk_call1(_fp_vk_free_buffer, handle) != 0
     rt_vulkan_free_buffer(handle)
@@ -1224,6 +1230,7 @@ fn vulkan_sffi_discard_command(cmd: i64) -> bool:
 
 @unsafe(reason: "raw blocking Vulkan submission facade", capabilities: [ffi])
 fn vulkan_sffi_submit_and_wait(cmd: i64) -> bool:
+    _vulkan_invalidate_alloc_readback_cache()
     if _vk_provider_ensure():
         return _vk_call1(_fp_vk_submit_and_wait, cmd) != 0
     rt_vulkan_submit_and_wait(cmd)
@@ -1242,6 +1249,7 @@ fn vulkan_sffi_accepted_compute_submit_count() -> i64:
 
 @unsafe(reason: "raw Vulkan fenced submission facade", capabilities: [ffi])
 fn vulkan_sffi_submit_and_wait_fence(cmd: i64) -> i64:
+    _vulkan_invalidate_alloc_readback_cache()
     if _vk_provider_ensure():
         return _vk_call1(_fp_vk_submit_and_wait_fence, cmd)
     rt_vulkan_submit_and_wait_fence(cmd)
@@ -1254,6 +1262,7 @@ fn vulkan_sffi_submit_and_wait_fence(cmd: i64) -> i64:
 # genuine timeout. Returns 0 on submit failure, -1 when completion is unknown.
 @unsafe(reason: "raw nonblocking Vulkan submission facade", capabilities: [ffi])
 fn vulkan_sffi_submit_no_wait(cmd: i64) -> i64:
+    _vulkan_invalidate_alloc_readback_cache()
     if _vk_provider_ensure():
         return _vk_call1(_fp_vk_submit_no_wait, cmd)
     rt_vulkan_submit_no_wait(cmd)
@@ -1910,6 +1919,34 @@ fn vulkan_sffi_read_buffer_bytes(handle: i64, byte_count: i64, offset: i64) -> [
 
 var _vulkan_readback_calls: i64 = 0
 var _vulkan_readback_unpack_iterations: i64 = 0
+var _vulkan_last_alloc_readback_checksum: i64 = -1
+var _vulkan_last_alloc_readback_handle: i64 = -1
+var _vulkan_last_alloc_readback_count: i64 = -1
+var _vulkan_last_alloc_readback_offset: i64 = -1
+var _vulkan_readback_scratch_ptr: i64 = 0
+var _vulkan_readback_scratch_cap: i64 = 0
+
+fn _vulkan_ensure_readback_scratch(byte_count: i64) -> i64:
+    if byte_count <= 0:
+        return 0
+    if _vulkan_readback_scratch_ptr > 0 and _vulkan_readback_scratch_cap >= byte_count:
+        return _vulkan_readback_scratch_ptr
+    if _vulkan_readback_scratch_ptr > 0:
+        raw_free(_vulkan_readback_scratch_ptr, _vulkan_readback_scratch_cap)
+        _vulkan_readback_scratch_ptr = 0
+        _vulkan_readback_scratch_cap = 0
+    val addr = raw_alloc(byte_count)
+    if addr <= 0:
+        return 0
+    _vulkan_readback_scratch_ptr = addr
+    _vulkan_readback_scratch_cap = byte_count
+    addr
+
+fn _vulkan_invalidate_alloc_readback_cache():
+    _vulkan_last_alloc_readback_checksum = -1
+    _vulkan_last_alloc_readback_handle = -1
+    _vulkan_last_alloc_readback_count = -1
+    _vulkan_last_alloc_readback_offset = -1
 
 fn vulkan_sffi_readback_calls() -> i64:
     """Device readbacks performed since the last counter reset."""
@@ -1949,6 +1986,7 @@ fn vulkan_sffi_readback_u32_alloc(handle: i64, pixel_count: i32, offset: i64) ->
     reference (~22 us), so the destination buys nothing — while filling one
     from a returned array would cost exactly the 684k interpreted iterations
     this facade exists to remove."""
+    _vulkan_invalidate_alloc_readback_cache()
     if pixel_count <= 0:
         return []
     if _vk_provider_ensure():
@@ -1958,18 +1996,20 @@ fn vulkan_sffi_readback_u32_alloc(handle: i64, pixel_count: i32, offset: i64) ->
         if count > 67108864:
             return []
         val byte_count = count * 4
-        val addr = raw_alloc(byte_count)
+        val addr = _vulkan_ensure_readback_scratch(byte_count)
         if addr <= 0:
             return []
         _vulkan_readback_calls = _vulkan_readback_calls + 1
         val chk = _vk_call4(_fp_vk_readback_u32_raw_checksum, addr, count, handle, offset)
         if chk < 0:
-            raw_free(addr, byte_count)
             return []
         val words = raw_read_u32s(addr, count)
-        raw_free(addr, byte_count)
         if words.len().to_i64() != count:
             return []
+        _vulkan_last_alloc_readback_checksum = chk
+        _vulkan_last_alloc_readback_handle = handle
+        _vulkan_last_alloc_readback_count = count
+        _vulkan_last_alloc_readback_offset = offset
         return words
     if not gpu_sffi_uses_interpreter_array_abi():
         return []
@@ -1992,6 +2032,22 @@ fn vulkan_sffi_readback_u32_alloc_checksum(handle: i64, pixel_count: i32, offset
     if _vk_provider_ensure():
         return _vk_call3(_fp_vk_readback_u32_checksum_only, handle, pixel_count.to_i64(), offset)
     rt_vulkan_readback_u32_array_checksum(handle, pixel_count.to_i64(), offset)
+
+@unsafe(reason: "raw Vulkan single-pass readback checksum consumer", capabilities: [ffi])
+pub fn vulkan_sffi_readback_u32_alloc_take_checksum(handle: i64, pixel_count: i32, offset: i64) -> i64:
+    """Consume the checksum already computed by the immediately preceding
+    `vulkan_sffi_readback_u32_alloc` call for the same `(handle, pixel_count,
+    offset)` without a second readback pass, falling back to
+    `vulkan_sffi_readback_u32_alloc_checksum` when absent."""
+    if (_vulkan_last_alloc_readback_checksum >= 0 and
+        _vulkan_last_alloc_readback_handle == handle and
+        _vulkan_last_alloc_readback_count == pixel_count.to_i64() and
+        _vulkan_last_alloc_readback_offset == offset):
+        val chk = _vulkan_last_alloc_readback_checksum
+        _vulkan_invalidate_alloc_readback_cache()
+        return chk
+    _vulkan_invalidate_alloc_readback_cache()
+    vulkan_sffi_readback_u32_alloc_checksum(handle, pixel_count, offset)
 
 @unsafe(reason: "raw Vulkan one-call pixel readback facade", capabilities: [ffi, raw_ptr])
 fn vulkan_sffi_readback_u32_into(dest: [u32], handle: i64, pixel_count: i32, offset: i64) -> i64:
@@ -2016,15 +2072,13 @@ fn vulkan_sffi_readback_u32_into(dest: [u32], handle: i64, pixel_count: i32, off
         if count > 67108864:
             return -1
         val byte_count = count * 4
-        val addr = raw_alloc(byte_count)
+        val addr = _vulkan_ensure_readback_scratch(byte_count)
         if addr <= 0:
             return -1
         val chk = _vk_call4(_fp_vk_readback_u32_raw_checksum, addr, count, handle, offset)
         if chk < 0:
-            raw_free(addr, byte_count)
             return -1
         val words = raw_read_u32s(addr, count)
-        raw_free(addr, byte_count)
         if words.len().to_i64() != count:
             return -1
         dest.write_span(words, 0, 0, count)
@@ -2107,6 +2161,7 @@ fn vulkan_sffi_read_buffer_regions_bytes(handle: i64, regions: [i64]) -> [u8]:
 
 @unsafe(reason: "raw Vulkan buffer-upload facade", capabilities: [ffi])
 fn vulkan_sffi_copy_to_buffer(handle: i64, data: [u8], offset: i64) -> bool:
+    _vulkan_invalidate_alloc_readback_cache()
     _vulkan_copy_to_buffer_abi(handle, data, offset)
 
 @unsafe(reason: "raw Vulkan typed word-upload facade", capabilities: [ffi])
@@ -2120,6 +2175,7 @@ fn vulkan_sffi_copy_to_buffer_u32(handle: i64, words: [u32], offset: i64) -> boo
     belongs. Returns false (never a partial upload) when the typed lane is
     unavailable, so every caller keeps a byte-payload fallback.
     """
+    _vulkan_invalidate_alloc_readback_cache()
     _vulkan_copy_to_buffer_u32_abi(handle, words, offset)
 
 # @allow(primitive_api): boolean runtime array ABI capability predicate
@@ -2138,6 +2194,7 @@ fn vulkan_sffi_copy_to_buffer_prefix(handle: i64, data: [u8], byte_count: i64, o
     admitted when the requested prefix is the complete array and otherwise
     fails closed; callers can then use their existing exact-size path.
     """
+    _vulkan_invalidate_alloc_readback_cache()
     if (handle <= 0 or byte_count <= 0 or offset < 0 or
         byte_count > data.len().to_i64() or
         offset > 9223372036854775807 - byte_count):
@@ -2322,6 +2379,7 @@ fn vulkan_sffi_api_version(id: i64) -> (i64, i64, i64):
 
 @unsafe(reason: "raw Vulkan buffer-to-buffer copy facade", capabilities: [ffi])
 fn vulkan_sffi_copy_buffer(dst: i64, src: i64, size: i64) -> bool:
+    _vulkan_invalidate_alloc_readback_cache()
     if _vk_provider_ensure():
         return _vk_call3(_fp_vk_copy_buffer, dst, src, size) != 0
     false
@@ -2334,6 +2392,7 @@ fn vulkan_sffi_compile_spirv_raw(pointer: i64, byte_count: i64) -> i64:
 
 @unsafe(reason: "raw pointer buffer upload facade", capabilities: [ffi, raw_ptr])
 fn vulkan_sffi_copy_to_buffer_raw(buffer: i64, pointer: i64, byte_count: i64, offset: i64) -> i64:
+    _vulkan_invalidate_alloc_readback_cache()
     if _vk_provider_ensure():
         return _vk_call4(_fp_vk_copy_to_buffer_raw, buffer, pointer, byte_count, offset)
     rt_vulkan_copy_to_buffer_raw(buffer, pointer, byte_count, offset)
@@ -2367,16 +2426,21 @@ pub fn vulkan_sffi_export_buffer_fd(handle: i64) -> i64:
 @unsafe(reason: "raw Vulkan non-barrier compute dispatch facade", capabilities: [ffi])
 # @allow(primitive_api): raw Vulkan SFFI handle facade (opaque i64 command buffer + dispatch counts), consumed by engine2d backend_vulkan_font
 pub fn vulkan_sffi_dispatch_nobarrier(cmd: i64, x: i64, y: i64, z: i64) -> bool:
+    if _vk_provider_ensure():
+        return _vk_call4(_fp_vk_dispatch_nobarrier, cmd, x, y, z) != 0
     rt_vulkan_dispatch_nobarrier(cmd, x, y, z)
 
 @unsafe(reason: "raw Vulkan compute barrier facade", capabilities: [ffi])
 # @allow(primitive_api): raw Vulkan/CUDA SFFI handle facade (opaque i64 handles / ABI status), consumed by engine2d cuda_vulkan backend
 pub fn vulkan_sffi_cmd_compute_barrier(cmd: i64) -> bool:
+    if _vk_provider_ensure():
+        return _vk_call1(_fp_vk_cmd_compute_barrier, cmd) != 0
     rt_vulkan_cmd_compute_barrier(cmd)
 
 @unsafe(reason: "raw Vulkan semaphore-synchronized submission facade", capabilities: [ffi])
 # @allow(primitive_api): raw Vulkan/CUDA SFFI handle facade (opaque i64 handles / ABI status), consumed by engine2d cuda_vulkan backend
 pub fn vulkan_sffi_submit_with_semaphores(cmd: i64, wait_sem: i64, signal_sem: i64) -> i64:
+    _vulkan_invalidate_alloc_readback_cache()
     rt_vulkan_submit_with_semaphores(cmd, wait_sem, signal_sem)
 
 @unsafe(reason: "raw Vulkan device UUID identity facade", capabilities: [ffi])
@@ -2439,4 +2503,5 @@ export VulkanFfi, vulkan_sffi_init, vulkan_sffi_shutdown, vulkan_sffi_is_availab
     vulkan_sffi_selected_device_index_raw, vulkan_sffi_selected_device_name_raw,
     vulkan_sffi_device_memory, vulkan_sffi_api_version, vulkan_sffi_copy_buffer,
     vulkan_sffi_compile_spirv_raw, vulkan_sffi_copy_to_buffer_raw,
-    vulkan_sffi_copy_from_buffer_raw, vulkan_sffi_push_constants_raw
+    vulkan_sffi_copy_from_buffer_raw, vulkan_sffi_push_constants_raw,
+    vulkan_sffi_readback_u32_alloc_take_checksum

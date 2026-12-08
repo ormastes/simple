@@ -320,3 +320,7 @@ Not run: this host's memory-reserve guard refuses native builds (and this
 lane is forbidden to run them), so `parse` cannot be reached. Exact
 attribution command is unchanged from the 2026-11-10 addendum (Linux,
 >= 8 GB free, `break abort`, `bt 60`, or `SIMPLE_INTERP_SAMPLE=1`).
+
+## Update 2026-12-08 (ARM64 Linux audit)
+
+- Source-verified `src/app/cli/native_build_main.spl` (`:1480`, `:2295`, `:3313`) and `src/app/cli/worker_hir_owner_v1.spl` (`:333`) still spawn child `run src/app/cli/native_build_worker.spl` invocations; `native-build` is out-of-lane here. Status remains `open`.

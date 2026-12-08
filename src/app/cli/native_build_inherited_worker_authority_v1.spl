@@ -1,0 +1,74 @@
+# Coordinator child admission is a read-only continuation, not a new request.
+use app.io.env_ops.{env_get}
+use app.compiler_entrypoint.admission.{compiler_entrypoint_admit_v1,
+    compiler_entrypoint_inherited_admit_v1, CompilerEntrypointAdmissionV1}
+use app.cli.environment_variant_policy_handoff_owner_v1.{
+    environment_variant_policy_handoff_extract_v1}
+use app.io._CliCompile.native_build_snapshot_roots.{native_build_entry_and_sources_v1,
+    native_build_is_value_consuming_flag}
+use app.io._CliCompile.native_build_closure_request_admit.{native_build_closure_request_admit_v1}
+use compiler.driver.driver_build.native_entry_closure_owner.{native_entry_closure_request_open_v1}
+use compiler.driver.driver_tldr_import_flag_v1.{tldr_imports_enabled_v1}
+
+# reason: classify actual user argv, not best-effort process role markers
+@allow(primitive_api)
+pub fn native_build_inherited_worker_payload_requires_v1(args: [text], explicit_tldr: bool) -> bool:
+    var index = 0
+    while index < args.len():
+        val arg = args[index]
+        if native_build_is_value_consuming_flag(arg):
+            index = index + 2
+            continue
+        # HIR profile always requires selected-record authority. Bulk parse
+        # and MIR are independently supported; a closure role is not bulk.
+        if arg.starts_with("--hir-shard="):
+            return true
+        if not explicit_tldr and (arg == "--entry-closure" or
+                arg == "--emit-object" or arg == "--emit-entry-object" or
+                arg == "--emit-archive" or arg == "--emit-shared"):
+            return true
+        index = index + 1
+    false
+
+# reason: classify the fixed child protocol's textual transport before any I/O
+@allow(primitive_api)
+pub fn native_build_inherited_worker_protocol_v1(
+    marker: text, path: text, digest: text, required: bool
+) -> text:
+    if marker != "1": return "inherited-worker-marker-missing"
+    if path == "" and digest == "" and not required: return "legacy"
+    if path == "" or digest == "": return "inherited-closure-request-incomplete"
+    "inherited"
+
+# reason: worker authority is a bounded child protocol, returning diagnostic text
+@allow(primitive_api)
+pub fn native_build_inherited_worker_admit_v1(args: [text]) -> Result<CompilerEntrypointAdmissionV1, text>:
+    val path = env_get("SIMPLE_PARSE_CLOSURE_REQUEST") ?? ""
+    val digest = env_get("SIMPLE_PARSE_CLOSURE_REQUEST_DIGEST") ?? ""
+    if (env_get("SIMPLE_NATIVE_BUILD_WORKER") ?? "") != "1":
+        return Err("inherited-worker-marker-missing")
+    # Decode the actual typed handoff before any admission can clear or
+    # publish process authority. Optional markers cannot downgrade a
+    # closure payload; an independently enabled TLDR route is explicit.
+    val opened = match environment_variant_policy_handoff_extract_v1(args):
+        case Ok(value): value
+        case Err(_): return Err("inherited-worker-policy-invalid")
+    val required = native_build_inherited_worker_payload_requires_v1(
+        opened.user_args, tldr_imports_enabled_v1()) or
+        (env_get("SIMPLE_HIR_WORKER_PROFILE_V1") ?? "") == "1" or
+        (env_get("SIMPLE_PARSE_CLOSURE_CONSUMER") ?? "") == "1"
+    val protocol = native_build_inherited_worker_protocol_v1("1", path, digest, required)
+    if protocol == "legacy":
+        # Only independent bulk or explicit TLDR routes keep fresh admission.
+        val legacy = compiler_entrypoint_admit_v1(["src"])
+        if not legacy.valid: return Err(legacy.reason)
+        return Ok(legacy)
+    if protocol != "inherited": return Err(protocol)
+    val admission = compiler_entrypoint_inherited_admit_v1()
+    if not admission.valid: return Err(admission.reason)
+    val selection = native_build_entry_and_sources_v1(opened.user_args)
+    if selection.is_empty(): return Err("inherited-worker-entry-missing")
+    val request = native_build_closure_request_admit_v1(selection[0], selection[1:])?
+    val selected = native_entry_closure_request_open_v1(request, opened.handoff.policy_digest)?
+    if selected.identities.is_empty(): return Err("inherited-worker-empty-selection")
+    Ok(admission)

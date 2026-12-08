@@ -1,6 +1,6 @@
 # Multi-arch AC-4/AC-6 specs assert on QEMU boot evidence that no lane ever produces
 
-Status: fix-implemented-verification-pending
+Status: wait-verify
 Status re-verified 2026-08-17 by source inspection (triage shard 02).
 **Found:** 2026-08-04
 
@@ -193,3 +193,7 @@ Status: fix-implemented-verification-pending
   - `src/os/port/_BootstrapCross/cross_compile_stages.spl` & `cross_bootstrap_pipeline.spl`: expanded target normalization to all 6 SimpleOS triples and emitted `build/multiarch/<slug>/bootstrap_result.json`.
 - **Host verification:** `sh scripts/check/check-multiarch-bootstrap-arch-dispatch.shs` PASS; `sh scripts/check/fast-verify-bootstrap-scripts.shs --hashes-only` PASS; `test/01_unit/os/multiarch/multiarch_arch_dispatch_spec.spl` added.
 - **Pending:** live cross-bootstrap + QEMU `smoke_result.json` run (no `qemu-system-*` on host).
+
+## 2026-12-08 ARM64 Linux verification (A3-V2)
+
+- **Status:** `wait-verify` — `check-multiarch-bootstrap-arch-dispatch.shs` PASS; `six_arch_boot_spec.spl` (0/26) and `bootstrap_pipeline_spec.spl` (6/30) fail on missing `build/multiarch/*` artifacts; awaits live 6-arch QEMU boot and board-runnable evidence.

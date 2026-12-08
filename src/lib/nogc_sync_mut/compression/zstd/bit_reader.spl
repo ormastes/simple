@@ -138,6 +138,11 @@ struct ZstdRevBitsResult:
     value: i64
     reader: ZstdRevBitReader
 
+struct ZstdRevPaddedBitsResult:
+    value: i64
+    reader: ZstdRevBitReader
+    padded: bool
+
 # Initialise a reverse reader from a byte slice.
 # Finds the sentinel "1" bit in the last byte.
 fn zstd_rbr_init(data: [u8]) -> Result<ZstdRevBitReader, CompressionError>:
@@ -199,3 +204,20 @@ fn zstd_rbr_read(r: ZstdRevBitReader, n: i64) -> Result<ZstdRevBitsResult, Compr
             bits_left: new_bits_left
         )
     ))
+
+# Read up to n bits MSB-first from the reverse reader, zero-padding missing low bits
+# if fewer than n bits remain (used for Huffman peek and FSE weight table end).
+fn zstd_rbr_read_padded(r: ZstdRevBitReader, n: i64) -> Result<ZstdRevPaddedBitsResult, CompressionError>:
+    if n < 0:
+        return Err(CompressionError.CorruptData("zstd negative bit count"))
+    if n == 0:
+        return Ok(ZstdRevPaddedBitsResult(value: 0, reader: r, padded: false))
+    if r.bits_left >= n:
+        val res = zstd_rbr_read(r, n)?
+        return Ok(ZstdRevPaddedBitsResult(value: res.value, reader: res.reader, padded: false))
+    val rem = r.bits_left
+    if rem <= 0:
+        return Ok(ZstdRevPaddedBitsResult(value: 0, reader: r, padded: true))
+    val res = zstd_rbr_read(r, rem)?
+    val shifted = res.value << (n - rem)
+    Ok(ZstdRevPaddedBitsResult(value: shifted, reader: res.reader, padded: true))

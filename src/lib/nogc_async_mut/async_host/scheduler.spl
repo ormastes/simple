@@ -3,7 +3,7 @@
 # Work-stealing scheduler with optional multi-threading support.
 
 use std.async_core.{Priority, TaskState, CancellationToken}
-use std.async_host.waker.{Waker}
+use std.async_host.waker.{Waker, waker_notify_task, waker_register_hook, waker_clear_hooks}
 use std.async_host.future.{HostFuture}
 use std.async_host.thread_safe_queue.{ThreadSafeQueue}
 use std.async_host.task_identity.{enter_scheduler_task_id, exit_scheduler_task_id, current_unified_task_key}
@@ -44,6 +44,10 @@ class HostTaskContext:
 
     fn is_current() -> bool:
         self.is_live() and current_scheduler_task_lifetime() == self.lifetime.token_id
+
+    fn make_waker(scheduler_ref: usize) -> Waker:
+        """Create a Waker targeting this task context."""
+        Waker.new(self.task_id, scheduler_ref)
 
     me wake() -> bool:
         """Publish one generation-bound readiness signal without polling/spinning."""
@@ -635,5 +639,21 @@ impl HostScheduler:
             var t = self.tasks[task_id]
             t.task_error = error_text
             self.tasks[task_id] = t
+
+# reason: registers a scalar (scheduler_ref, task_id) host-scheduler wake hook
+@allow(primitive_api)
+pub fn host_scheduler_register_wait_hook(hook: fn(usize, usize) -> i64) -> i64:
+    """Register a host-scheduler waiter wakeup hook for external wait ports."""
+    waker_register_hook(hook)
+
+pub fn host_scheduler_clear_wait_hooks():
+    """Clear registered host-scheduler wait-port hooks (for tests)."""
+    waker_clear_hooks()
+
+# reason: wakes a parked host task via Waker SFFI and registered host-scheduler hooks
+@allow(primitive_api)
+pub fn host_scheduler_notify_waiter(scheduler_ref: usize, task_id: usize) -> i64:
+    """Notify a parked host task via waker_notify_task and registered host hooks."""
+    waker_notify_task(scheduler_ref, task_id)
 
 # Note: HostScheduler implements SchedulerCore via duck typing

@@ -9,7 +9,7 @@ evidence found in the body. This is bookkeeping, not verification.
 - area: examples/09_embedded/simpleos_nvme_fw/fw (NVMe firmware reliability layer)
 - severity: medium — observability defect; the FCR (age/error) refresh trigger
   sourced from `corrected_events` can never fire from a Vref recovery.
-- status: open
+- status: wait-verify
 
 ## Summary
 
@@ -126,3 +126,7 @@ Re-verified on Linux (seed `f43f68c218e`):
 - `SIMPLE_LIB=src bin/simple run examples/09_embedded/simpleos_nvme_fw/fw/rel_health_check.spl`: prints `REL HEALTH OK` (exit 0).
 - `SIMPLE_LIB=src bin/simple run examples/09_embedded/simpleos_nvme_fw/fw/nvme_emu_recovery_check.spl`: hits `error: example timed out after 10s` under `bin/simple run`, and section A still lacks a `corrected_events` delta >= 1 assertion on a recovered read.
 - Kept `fix-implemented-verification-pending`.
+
+## 2026-12-08 ARM64 Linux verification (A3-V2)
+
+- **Status:** `wait-verify` — `rel_health_check.spl` prints `REL HEALTH OK` (`rc=0`); awaits `corrected_events` delta >= 1 assertion and non-timeout run of `nvme_emu_recovery_check.spl` under compiled binary.

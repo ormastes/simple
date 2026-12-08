@@ -1,0 +1,99 @@
+# BuildRunner & Test-Runner File Loader Adapter over Read-Through Snapshot (RTS-V1).
+#
+# Loads input files lazily on demand without upfront repo scans or Git calls,
+# projecting pinned entries directly into BuildInputV1 records and O(K) warm
+# reuse checks.
+
+use std.common.build_manager.contracts.{BuildInputV1}
+use std.scv.compile_source_inventory_core.{compile_source_inventory_identity_cmp_v1}
+use std.scv.read_through_snapshot_v1.{
+    READ_THROUGH_DEFAULT_MAX_FILE_BYTES_V1,
+    READ_THROUGH_NAMESPACE_V1,
+    ReadThroughFileEntryV1,
+    ReadThroughSnapshotSessionV1,
+    ReadThroughReadSetManifestV1,
+    read_through_snapshot_open_v1,
+    read_through_snapshot_load_bytes_v1,
+    read_through_snapshot_entry_v1,
+    read_through_snapshot_revalidate_v1
+}
+
+@allow(primitive_api) # reason: runner file payload paired with BuildInputV1
+pub struct RunnerReadThroughFileV1:
+    path: text
+    bytes: [u8]
+    input: BuildInputV1
+
+fn _runner_hex_from_content_id_v1(content_id: text) -> Result<text, text>:
+    if not content_id.starts_with("sha256_") or content_id.byte_len() != 71:
+        return Err("runner-content-id-invalid:" + content_id)
+    Ok(content_id.substring(7, content_id.byte_len()))
+
+fn _runner_sort_inputs_v1(inputs: [BuildInputV1], start: i64, stop: i64) -> [BuildInputV1]:
+    val count = stop - start
+    if count <= 0:
+        return []
+    if count == 1:
+        return [inputs[start]]
+    val mid = start + count / 2
+    val left = _runner_sort_inputs_v1(inputs, start, mid)
+    val right = _runner_sort_inputs_v1(inputs, mid, stop)
+    var out: [BuildInputV1] = []
+    var i = 0
+    var j = 0
+    while i < left.len() and j < right.len():
+        if compile_source_inventory_identity_cmp_v1(left[i].path, right[j].path) <= 0:
+            out.push(left[i])
+            i = i + 1
+        else:
+            out.push(right[j])
+            j = j + 1
+    while i < left.len():
+        out.push(left[i])
+        i = i + 1
+    while j < right.len():
+        out.push(right[j])
+        j = j + 1
+    out
+
+@allow(primitive_api) # reason: explicit byte limit bound for runner read-through session
+pub fn runner_read_through_session_open_v1(
+    root: text,
+    max_file_bytes: i64 = READ_THROUGH_DEFAULT_MAX_FILE_BYTES_V1
+) -> Result<ReadThroughSnapshotSessionV1, text>:
+    read_through_snapshot_open_v1(root, max_file_bytes, READ_THROUGH_NAMESPACE_V1)
+
+pub fn runner_read_through_load_file_v1(
+    session: ReadThroughSnapshotSessionV1,
+    rel_path: text
+) -> Result<RunnerReadThroughFileV1, text>:
+    val bytes = read_through_snapshot_load_bytes_v1(session, rel_path)?
+    val entry = read_through_snapshot_entry_v1(session, rel_path)?
+    val hex = _runner_hex_from_content_id_v1(entry.content_id)?
+    Ok(RunnerReadThroughFileV1(
+        path: rel_path,
+        bytes: bytes,
+        input: BuildInputV1(path: rel_path, digest: hex)))
+
+pub fn runner_read_through_build_inputs_v1(
+    session: ReadThroughSnapshotSessionV1
+) -> Result<[BuildInputV1], text>:
+    var raw_inputs: [BuildInputV1] = []
+    for entry in session.entries:
+        if entry.present:
+            val hex = _runner_hex_from_content_id_v1(entry.content_id)?
+            raw_inputs.push(BuildInputV1(path: entry.path, digest: hex))
+    Ok(_runner_sort_inputs_v1(raw_inputs, 0, raw_inputs.len()))
+
+@allow(primitive_api) # reason: boolean cache reuse verdict from O(K) read-set revalidation
+pub fn runner_read_through_can_reuse_v1(
+    manifest: ReadThroughReadSetManifestV1
+) -> Result<bool, text>:
+    val reval = read_through_snapshot_revalidate_v1(manifest)?
+    Ok(reval.valid)
+
+export RunnerReadThroughFileV1
+export runner_read_through_session_open_v1
+export runner_read_through_load_file_v1
+export runner_read_through_build_inputs_v1
+export runner_read_through_can_reuse_v1

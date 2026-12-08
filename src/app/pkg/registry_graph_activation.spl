@@ -1,7 +1,7 @@
 # One atomic graph pointer; preparation never writes individual active pointers.
 # Caller supplies a complete solver graph, authenticated plans and durable owned
 # generation roots. No GC may reclaim these roots: this owner creates no leases.
-use app.pkg.archive_active_state.{decode_installed_generation_receipt, read_active_package_generation, require_unchanged_package_pointer}
+use app.pkg.archive_active_state.{PackageGenerationGcReportV1, decode_installed_generation_receipt, gc_generations_with_retained_locked_v1, read_active_package_generation, require_unchanged_package_pointer}
 use app.pkg.archive_files.{publish_package_bytes_noreplace}
 use app.pkg.archive_generation.{PreparedPackageGeneration, _package_stage_generation, require_registry_generation_slot}
 use app.pkg.archive_generation_verify.{PackageGenerationByteProof, verify_bound_generation_member_bytes}
@@ -492,3 +492,37 @@ fn _verify_graph_rollback_roots(parent: text, registry: text, root_package: text
         return Err("Rollback generation receipt identity mismatch")
     verify_bound_generation_member_bytes(payload, receipt)?
     Ok([payload])
+
+# Crash-consistent GC for a registry graph store root under .activation.lock.
+# Verifies active and rollback graph retention first, preserves every retained
+# local generation and active/corrupt lease, and rechecks the exact pointer.
+@allow(primitive_api) # reason: explicit UTC Unix clock for lease expiry comparison
+pub fn gc_unreferenced_registry_graph_generations_v1(parent: text, registry: text,
+        root_package: text, now_unix_seconds: i64) -> Result<PackageGenerationGcReportV1, text>:
+    if now_unix_seconds <= 0:
+        return Err("Graph store GC requires a positive UTC clock")
+    if not dir_is_real_no_follow(parent):
+        return Err("Graph store GC requires an owned real parent directory")
+    val lock = file_lock(parent + "/.activation.lock", 0)
+    if lock < 0:
+        return Err("Cannot acquire graph store writer lock for GC")
+    val outcome = _gc_graph_store_locked(parent, registry, root_package, now_unix_seconds)
+    file_unlock(lock)
+    outcome
+
+fn _gc_graph_store_locked(parent: text, registry: text, root_package: text,
+        now_unix_seconds: i64) -> Result<PackageGenerationGcReportV1, text>:
+    val retention = verify_registry_graph_retention(parent, registry, root_package)?
+    val canonical_parent = host_path_canonical(parent)
+    var retained: [text] = []
+    for root in retention.active_payload_roots:
+        if path_dirname(root) == canonical_parent:
+            val gen = path_basename(root)
+            if gen != "" and not retained.contains(gen):
+                retained.push(gen)
+    for root in retention.rollback_payload_roots:
+        if path_dirname(root) == canonical_parent:
+            val gen = path_basename(root)
+            if gen != "" and not retained.contains(gen):
+                retained.push(gen)
+    gc_generations_with_retained_locked_v1(parent, retention.pointer_sha256, retained, now_unix_seconds)

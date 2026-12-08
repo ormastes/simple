@@ -79,3 +79,12 @@ child and would need to change with it. Not attempted in this lane.
 ## VERIFICATION-PENDING (2026-12-05, rb-lintlat)
 
 Found cross-file state recomputed per file: `check_semantic_api_decls_for_package` re-parsed the directory's `__init__.spl` manifest for every linted file (text was memoized, the parse was not). Now `semantic_api_manifest_parse_cached` parses once per distinct manifest text (bounded 256). Specs: unit `semantic_api_manifest_parse_cache_spec`, integration `lint_dir_scan_manifest_reuse_spec`, acceptance `robust_lint_scan_latency_spec`. Not executed: no native binary on this host (deployed bin/simple.exe stale), so before/after time and RSS are NOT measured; dominance of this cost is unproven. Other candidate: fan-out spawns one child process per file (cli_lint_commands.spl ~636), paying startup each time. Remaining work tracked in todo 912.
+
+## Update 2026-12-08 — goal-a3-4 (ARM64 Linux)
+
+- Verified all three manifest-parse-cache specs pass in `--mode=interpreter`:
+  - `test/01_unit/compiler/lint/semantic_api_manifest_parse_cache_spec.spl`: `2/2` passed
+  - `test/02_integration/compiler/lint/lint_dir_scan_manifest_reuse_spec.spl`: `1/1` passed
+  - `test/03_system/compiler/lint/robust_lint_scan_latency_spec.spl`: `1/1` passed
+- Directory-scale robust lint scan latency (2,030 files, child fan-out chunking,
+  compiled Stage 3/4 lint, and native time/RSS measurements) remains `open`.

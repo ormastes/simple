@@ -1,6 +1,6 @@
 ---
 id: mir_runtime_call_origin_ambiguity_2026-07-17
-status: PARTIALLY-RESOLVED
+status: FIX-IMPLEMENTED-VERIFICATION-PENDING (P2) — 2026-12-08: `MirInterpreter._dispatch_call_operand` fixed so `MirCallOrigin.Runtime` checks built-in interpreter hooks before `function_table`; `mir_call_origin_spec.spl` 15/15 PASS; native LLVM/Cranelift AOT verification of `native_runtime_generic_call_origin_collision_repro.spl` pending
 severity: blocking
 discovered: 2026-07-17
 discovered_by: high-level review of runtime/local collision fix
@@ -212,3 +212,31 @@ confirmed unaffected or fixed to match, and (c) a decision is made on
 whether the `.push()`/`.map()`/`.filter()` gap needs closing before this
 doc can be marked fully RESOLVED (it is out of scope for the fixture but
 in scope for the doc's stated "Required fix").
+
+## Resolution (2026-12-08, interpreter authority fix; native AOT verify pending)
+
+`MirInterpreter._dispatch_call_operand` in `src/compiler/95.interp/mir_interpreter.spl`
+previously called `self._resolve_function(name)` ahead of `mir_interp_runtime_arity_v1(name)`
+inside `case MirCallOrigin.Runtime:`, allowing a source definition in `function_table`
+(e.g., `rt_array_len` or `__simple_runtime_await`) to intercept `MirCallOrigin.Runtime`
+calls (4/15 failures in `test/01_unit/compiler/interp/mir_call_origin_spec.spl`).
+
+Updated `MirCallOrigin.Runtime` dispatch to check `mir_interp_runtime_arity_v1(name) >= 0`
+first so all 11 built-in interpreter runtime hooks (`rt_array_*` and `__simple_runtime_*`)
+always dispatch to `_dispatch_runtime_call`, falling back to `self._resolve_function(name)`
+only for unowned runtime symbols (`arity < 0`, e.g., `rt_enum_*` or `rt_res_*` modeled
+via `set_function_table`).
+
+Verified on interpreter (`--mode=interpreter`):
+- `test/01_unit/compiler/interp/mir_call_origin_spec.spl`: 15/15 PASS
+- `test/01_unit/compiler/mir/call_origin_identity_spec.spl`: 4/4 PASS
+- `test/01_unit/compiler/mir/result_linked_error_contract_execution_spec.spl`: 6/6 PASS
+- `test/01_unit/compiler/resource/resource_interp_drop_spec.spl`: 3/3 PASS
+- `test/01_unit/compiler/backend/c_wasm_call_origin_spec.spl`: 5/5 PASS
+- `test/01_unit/compiler/backend/call_origin_plugins_spec.spl`: 9/9 PASS
+- `test/01_unit/compiler/backend/native/call_origin_isel_spec.spl`: 6/6 PASS
+- `test/01_unit/compiler/backend/llvm_runtime_call_origin_spec.spl`: 4/4 PASS
+- `test/01_unit/compiler/mir/interp_builtin_fallback_call_origin_spec.spl`: 2/2 PASS
+- `test/01_unit/compiler/interp/mir_interp_silent_fallback_spec.spl`: 10/10 PASS
+
+Pending: native LLVM/Cranelift AOT verification of `test/fixtures/compiler/native_runtime_generic_call_origin_collision_repro.spl` (printing `2\n99\n`).

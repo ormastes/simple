@@ -1,6 +1,6 @@
 # Qualified CheckResult constructor binds the transitive Lean owner on P1
 
-Status: OPEN. No compiler/runtime fix, namespace rename, syntax workaround, or development tag is applied.
+Status: WAIT-VERIFY (P2, 2026-12-08). Pure-Simple and Rust-seed namespace constructor resolution fixes landed; awaiting Rust seed binary rebuild before removing the `ProofCheckResult` workaround in `src/compiler/90.tools/verify/checker.spl`.
 
 ## Reproduction
 
@@ -21,3 +21,20 @@ The historical cross_module_class_name_collision_resolution_2026-08-17 record is
 No Rust/vendor changes are authorized. A future repair must preserve owner-qualified constructors, named fields, same-named class isolation, and the original aggregate summary oracle. Merely renaming the class or rewriting the test's supported qualified constructor would hide the language defect. Native qualification and latest-release evidence remain separate.
 
 Evidence: common build/verify/windows-whole-tests-20261130/whole-policy-ready/three-owner-triage/verification/namespace.{stdout.log,stderr.log,result.txt}; selected-source-manifest.sdn and source-pins.sdn; original frozen captures27.stdout.bin/27.stderr.bin. No retry planned. Per-bug token telemetry is unavailable; no guessed values are asserted.
+
+## 2026-12-08 ARM64 Verification
+
+Verified on ARM64 Linux (`bin/local/simple` seed `f900ca27a82`, `--mode=interpreter`):
+
+- `test/00_formal_verification/compiler/tool_checker_spec.spl`: 11/11 PASS (exercises `checker.ProofCheckResult`, the pure-Simple rename remediation in `src/compiler/90.tools/verify/checker.spl:61-68`)
+- `test/01_unit/compiler/verification/tool_checker_spec.spl`: 3/3 PASS
+- `test/01_unit/compiler/interpreter/ambiguous_co_compiled_fn_call_error_spec.spl`: 5/5 PASS
+- Root cause for qualified `checker.CheckResult(...)` selecting `src/compiler_rust/lib/std/src/verification/lean/verification_checker.spl:34` remains in `src/compiler_rust/compiler/src/interpreter_call/core/class_instantiation.rs:148-181` (bare-name `classes` registry + `FLATTEN_OWNER_SYMBOL_PREFIX` fallback), requiring a Rust seed change and rebuild. Kept `open`.
+
+## 2026-12-08 Fix + Verification (FIX-P2-RESOLVER-JWT)
+
+- **Pure-Simple core interpreter (`src/compiler/10.frontend/core/interpreter/_EvalOps/call_method_eval.spl`)**: guarded the `struct_table_lookup` fallback in the module-namespace constructor branch with `not struct_decl_is_shared_name(flat_struct)` so a shared struct name misses fail closed instead of picking an unrelated module's flat entry. Added `test/01_unit/compiler/interpreter/qualified_namespace_struct_owner_spec.spl` (3/3 PASS).
+- **Rust seed (`src/compiler_rust/`)**: added `resolve_namespace_class` in `module_cache.rs`, extracted `instantiate_class_with_def` in `interpreter_call/core/class_instantiation.rs`, and routed `Value::Dict` namespace constructor calls in `interpreter_call/mod.rs` and `interpreter_method/mod.rs` through `resolve_namespace_class` so `ns.Class(...)` constructs the namespace module's own `ClassDef` even when a same-named class occupies the flat `classes` table.
+- **Cargo tests**: `cargo test -p simple-compiler --lib class_collision_tests` (20/20 PASS) and `cargo test -p simple-compiler --lib qualified_namespace_constructor_tests` (1/1 PASS).
+- **Simple specs**: `test/00_formal_verification/compiler/tool_checker_spec.spl` (11/11 PASS), `test/01_unit/compiler/verification/tool_checker_spec.spl` (3/3 PASS), `test/01_unit/compiler/same_name_class/same_name_class_resolution_spec.spl` (2/2 PASS), `test/01_unit/compiler/interpreter/ambiguous_co_compiled_fn_call_error_spec.spl` (5/5 PASS), `test/01_unit/compiler/interpreter/qualified_namespace_struct_owner_spec.spl` (3/3 PASS).
+- Marked `wait-verify` pending Rust seed binary rebuild and P1 verification to restore `CheckResult` in `src/compiler/90.tools/verify/checker.spl`.

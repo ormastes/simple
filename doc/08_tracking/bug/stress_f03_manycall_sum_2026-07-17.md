@@ -2,8 +2,7 @@
 
 - **Date documented:** 2026-07-17 (cert stress-suite salvage)
 - **Date re-verified:** 2026-07-17 (STRESS lane)
-- **Status:** RESOLVED (2026-11-25 — residual interpreter finding fixed and
-  verified on the pinned seed; see final section). Previously:
+- **Status:** FIXED (P2) — verified on ARM64 Linux (`bin/local/simple`, `f900ca27a82`). Previously:
   - Default execution path (`simple run`, resolves to Cranelift JIT) — the
     path the stress-suite's own `_run` helper actually exercises — NO LONGER
     REPRODUCES. Fixed by some earlier, unrelated commit already on `main`
@@ -167,3 +166,14 @@ Direct live regression test `cargo test -j 2 -p simple-compiler --test bf4_inter
 - Full 300-call sum `f0() + f1() + ... + f299()` evaluates to `Ok(44850)`.
 - Isolated collision case `fn f64() -> i64: return 64` evaluates `f64()` to `Ok(64)`.
 Also `--lib interpreter_call::` passes 50/50.
+
+## 2026-12-08 ARM64 Linux Verification & Closure (`goal-a2-v11`)
+
+- **Disposition:** `fixed`
+- **ARM64 Linux checks (`/home/yoon/dev/simple/bin/local/simple`, build commit `f900ca27a82`):**
+  - `builtin_wins_over_user_fn` commit `2860788aabdf0253eb65ad5e09c8d850f2a50961` is an ancestor of `f900ca27a82`.
+  - `SIMPLE_EXECUTION_MODE=interpret` isolated `fn f64() -> i64: return 64; print(f64())` -> `64`.
+  - 300-call chain `f0()+...+f299()` -> `44850` in both `SIMPLE_EXECUTION_MODE=interpret` and default JIT.
+  - `test/01_unit/compiler/frontend/name_resolution/module_fn_shadowed_by_builtin_name_spec.spl`: `4 passed, 0 failed` (reproducer).
+  - `test/01_unit/compiler/interpreter_generator_builtin_shadowing_spec.spl`: `3 passed, 0 failed` (prevention).
+  - `test/01_unit/interpreter/call_ladder_miss_path_prevention_spec.spl`: `5 passed, 0 failed`.

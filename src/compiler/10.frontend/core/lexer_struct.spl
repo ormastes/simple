@@ -21,11 +21,31 @@ var core_token_text_intern: {i64: text} = {}
 
 # The interner stores strings allocated while one source file's transient
 # parser scope is active.  That scope reclaims those strings at file teardown,
-# so the next lexer must replace the whole dictionary before any lookup.  A
-# whole-owner replacement is intentional: mutating a dictionary whose backing
-# belonged to the prior scope would itself dereference released storage.
+# so the owner of that scope must call core_token_text_intern_reset() after
+# ending it and before any further lookup.  A whole-owner replacement is
+# intentional: mutating a dictionary whose backing belonged to the prior scope
+# would itself dereference released storage.
+#
+# The reset runs after the scope has ended, so its dictionary is process-lived.
+# Filling that one inside the next file's scope grew its table outside the
+# scope's accounting, and the next reset dropped it unfreed: one table per
+# parsed file, 32 MiB over a 4,292-file build
+# (doc/08_tracking/bug/parse_phase_rss_growth_2026-12-07.md).  A lexer that
+# starts inside a running scope therefore takes a dictionary born in that
+# scope, which dies with it.
+var core_token_text_intern_scope_born: bool = false
+
 fn core_token_text_intern_reset():
     core_token_text_intern = {}
+    core_token_text_intern_scope_born = false
+
+# Called once per source by lex_init_with_path.  `scope_running` is the
+# caller's reading of the transient scope state (1 = running).
+fn core_token_text_intern_begin_source(scope_running: bool):
+    if scope_running == core_token_text_intern_scope_born:
+        return
+    core_token_text_intern = {}
+    core_token_text_intern_scope_born = scope_running
 
 # NOTE: intentionally NOT a free function taking `chars: [text]`. Under the seed
 # interpreter every array argument is scanned element-by-element at bind time
@@ -60,6 +80,25 @@ var core_last_token_line_slot: [i64] = [0]
 var core_last_token_col_slot: [i64] = [0]
 var core_last_token_suffix_slot: [text] = [""]
 var core_token_env_save_slot: [bool] = [false]
+var core_lexer_brace_warnings: [text] = []
+
+fn core_lexer_note_brace_warning(reason: text, line: i64, col: i64):
+    # Spelled via char codes: inside a double-quoted string literal `{{` / `}}`
+    # are themselves escapes. Matches Rust seed BRACE_WARNING_CODE.
+    val ob = char_from_code(123)
+    val cb = char_from_code(125)
+    core_lexer_brace_warnings.push(
+        "W-STR-BRACE-001: `" + ob + "` " + reason + " in string literal at line " + str(line) + " column " + str(col) +
+        " is kept as literal text; use " + ob + ob + " for a literal " + ob + " and " + cb + cb + " for a literal " + cb
+    )
+
+pub fn core_lexer_brace_warnings_reset():
+    core_lexer_brace_warnings = []
+
+pub fn core_lexer_brace_warnings_drain() -> [text]:
+    val out = core_lexer_brace_warnings
+    core_lexer_brace_warnings = []
+    out
 
 fn core_token_env_save_set(enabled: bool):
     if core_token_env_save_slot.len() == 0:
@@ -1172,9 +1211,15 @@ impl CoreLexer:
                 val la_literal_brace: bool = (la_next == "{{" or la_next == "\\" or la_is_quote) and not self.cur_no_interp
                 var la_found: i64 = -1
                 if la_literal_brace:
+                    val brace_line: i64 = self.line
+                    val brace_col: i64 = self.col
                     self.advance()
                     if la_next == "{{":
                         self.advance()
+                    elif la_next == "\\":
+                        core_lexer_note_brace_warning("followed by an escape", brace_line, brace_col)
+                    elif la_is_quote:
+                        core_lexer_note_brace_warning("followed by a quote", brace_line, brace_col)
                     parts.push("{{")
                     parts.push("{{")
                 elif not la_is_quote:
@@ -2143,7 +2188,7 @@ fn core_lexer_token_end(lexer: CoreLexer) -> i64:
 
 export core_lexer_last_text_get, core_lexer_last_line_get, core_lexer_last_col_get, core_lexer_last_suffix_get, core_token_env_save_set
 export core_lexer_token_start, core_lexer_token_end
-export core_token_text_intern_reset
+export core_token_text_intern_reset, core_token_text_intern_begin_source
 
 # Request-owned primitive token receipt. Keep the mutable CoreLexer method
 # call inside its declaration module: imported instance-method transport is
@@ -2206,18 +2251,21 @@ pub struct CoreTokenSlotState:
     core_last_token_line_slot: [i64]
     core_last_token_col_slot: [i64]
     core_last_token_suffix_slot: [text]
+    core_lexer_brace_warnings: [text]
 
 pub fn core_token_slot_state_take() -> CoreTokenSlotState:
     val s = CoreTokenSlotState(
         core_last_token_text_slot: core_last_token_text_slot,
         core_last_token_line_slot: core_last_token_line_slot,
         core_last_token_col_slot: core_last_token_col_slot,
-        core_last_token_suffix_slot: core_last_token_suffix_slot
+        core_last_token_suffix_slot: core_last_token_suffix_slot,
+        core_lexer_brace_warnings: core_lexer_brace_warnings
     )
     core_last_token_text_slot = [""]
     core_last_token_line_slot = [0]
     core_last_token_col_slot = [0]
     core_last_token_suffix_slot = [""]
+    core_lexer_brace_warnings = []
     s
 
 pub fn core_token_slot_state_install(s: CoreTokenSlotState):
@@ -2225,5 +2273,6 @@ pub fn core_token_slot_state_install(s: CoreTokenSlotState):
     core_last_token_line_slot = s.core_last_token_line_slot
     core_last_token_col_slot = s.core_last_token_col_slot
     core_last_token_suffix_slot = s.core_last_token_suffix_slot
+    core_lexer_brace_warnings = s.core_lexer_brace_warnings
 
-export CoreTokenSlotState, core_token_slot_state_take, core_token_slot_state_install
+export CoreTokenSlotState, core_token_slot_state_take, core_token_slot_state_install, core_lexer_brace_warnings_reset, core_lexer_brace_warnings_drain

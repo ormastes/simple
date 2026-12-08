@@ -23,6 +23,7 @@ use std.common.ui.draw_ir.{
 }
 use std.gc_async_mut.io.time_ops.{time_now_nanos}
 use std.gc_async_mut.io.mod_stub.{env_get}
+use std.nogc_sync_mut.sffi.host_heap.{heap_array_capacity_bytes, heap_arrays_owned_by_value}
 use os.compositor.compositor_engine2d.{Engine2dCompositorBackend}
 
 fn mirror_spec_composition():
@@ -51,3 +52,42 @@ describe "Engine2D damage-mirror invalidation":
         raster.engine.invalidate_damage_mirror()
         # reseeding after invalidation still yields the full surface
         expect(raster.engine.read_pixels_damaged(64).len()).to_equal(1024)
+
+    it "dispatches Engine2D software read_pixels_damaged and invalidate_damage_mirror through RenderBackend":
+        var raster = Engine2dCompositorBackend.create_named(4, 2, "software")
+        raster.engine.clear(0xFF000000u32)
+        val seeded = raster.engine.read_pixels_damaged(16)
+        expect(seeded[0]).to_equal(0xFF000000u32)
+        raster.engine.present()
+        # Draw and present before damaged readback: dirty tiles are cleared, so
+        # only a real SoftwareBackend mirror hit (not RenderBackend's default
+        # read_pixels() fallback) preserves the seeded mirror until invalidation.
+        raster.engine.draw_rect_filled(0, 0, 1, 1, 0xFFEF4444u32)
+        raster.engine.present()
+        val cached = raster.engine.read_pixels_damaged(16)
+        expect(cached[0]).to_equal(0xFF000000u32)
+        raster.engine.invalidate_damage_mirror()
+        val reseeded = raster.engine.read_pixels_damaged(16)
+        expect(reseeded[0]).to_equal(0xFFEF4444u32)
+
+    it "reuses the sized mirror across repeated invalidate_damage_mirror full reseeds":
+        var raster = Engine2dCompositorBackend.create_named(64, 64, "software")
+        raster.engine.clear(0xFF102030u32)
+        val first = raster.engine.read_pixels_damaged(16)
+        expect(first.len()).to_equal(4096)
+        expect(first[0]).to_equal(0xFF102030u32)
+        val cap_after_seed = heap_array_capacity_bytes()
+        var step_i = 0
+        while step_i < 10:
+            val color = if (step_i % 2) == 0: 0xFF112233u32 else: 0xFF445566u32
+            raster.engine.clear(color)
+            raster.engine.invalidate_damage_mirror()
+            val reseeded = raster.engine.read_pixels_damaged(16)
+            expect(reseeded.len()).to_equal(4096)
+            expect(reseeded[0]).to_equal(color)
+            expect(reseeded[4095]).to_equal(color)
+            step_i = step_i + 1
+        val cap_after_loop = heap_array_capacity_bytes()
+        if not heap_arrays_owned_by_value():
+            expect(cap_after_loop - cap_after_seed).to_equal(0)
+        raster.shutdown()

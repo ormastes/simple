@@ -43,3 +43,11 @@ fully-qualified `Set.from` reference that both lanes resolve identically.
 Rust seed lane: align JIT GlobalLoad resolution for prelude names with the
 interpreter (or qualify the lowering). Needs cargo seed rebuild — out of
 scope for pure-Simple lanes.
+
+
+## Update 2026-12-08 (ARM64 Linux, lane a3-2)
+
+- Re-verified on ARM64 Linux (`thor`, HEAD `4892c7549c3`, seed `f900ca27a8`):
+  - `test/03_system/feature/usage/set_literal_spec.spl --mode=interpreter` (with explicit `Set` import) -> `13 total, 13 passed, 0 failed`.
+  - Minimal `s{1, 2, 3}` without explicit `Set` import fails Cranelift JIT `GlobalLoad: unresolved identifier 'Set'`, demotes to interpreter, and errors `variable 'Set' not found` (`rc=1`).
+- Blocked on Rust seed rebuild; status stays `open`.

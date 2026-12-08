@@ -24,6 +24,11 @@ enum BuildModeFieldSourceV1:
     Env
     Cli
 
+struct AppLibraryOverrideV1:
+    """Per-extension linkage override under `app_libraries.overrides`."""
+    name: text
+    linkage: text
+
 struct BuildModeCapabilityV1:
     """Backend and linker capabilities available on the active host/target."""
     target_triple: text = ""
@@ -38,6 +43,8 @@ struct BuildModeCapabilityV1:
     lld_available: text = "false"
     ld_available: text = "false"
     ld_lto_plugin: text = "false"
+    dt_relr_supported: text = "false"
+    shared_host_components_supported: text = "true"
 
 impl BuildModeCapabilityV1:
     static fn from_probes(target_triple: text, host_os_name: text, mold_found: text, lld_found: text, ld_found: text) -> BuildModeCapabilityV1:
@@ -49,8 +56,11 @@ impl BuildModeCapabilityV1:
 
     static fn for_target(target_triple: text, host_os_name: text) -> BuildModeCapabilityV1:
         val eff = if target_triple != "": target_triple else: host_os_name
-        val is_win = eff.contains("windows") or eff.contains("mingw") or host_os_name == "windows"
-        val is_darwin = eff.contains("darwin") or eff.contains("macos")
+        val eff_l = eff.to_lower()
+        val is_win = eff_l.contains("windows") or eff_l.contains("mingw") or host_os_name == "windows"
+        val is_darwin = eff_l.contains("darwin") or eff_l.contains("macos")
+        val is_simpleos = eff_l.contains("simpleos")
+        val is_bare = eff_l.contains("none") or eff_l.contains("baremetal")
         BuildModeCapabilityV1(
             target_triple: target_triple,
             host_os_name: host_os_name,
@@ -63,7 +73,9 @@ impl BuildModeCapabilityV1:
             mold_lto_plugin: "false",
             lld_available: "true",
             ld_available: "true",
-            ld_lto_plugin: if is_darwin: "true" else: "false"
+            ld_lto_plugin: if is_darwin: "true" else: "false",
+            dt_relr_supported: if is_win or is_darwin or is_simpleos or is_bare: "false" else: "true",
+            shared_host_components_supported: if is_bare: "false" else: "true"
         )
 
 struct ProjectProfileOverrideV1:
@@ -77,12 +89,22 @@ struct ProjectProfileOverrideV1:
     debug_storage: text = ""
     symbol_retention: text = ""
     recorder: text = ""
+    host_scv: text = ""
+    host_frontend: text = ""
+    host_backend: text = ""
+    host_linker: text = ""
+    host_runtime: text = ""
+    app_lib_core: text = ""
+    app_lib_extensions: text = ""
+    app_lib_overrides: [AppLibraryOverrideV1] = []
 
 impl ProjectProfileOverrideV1:
     static fn empty() -> ProjectProfileOverrideV1:
         ProjectProfileOverrideV1(
             backend: "", opt_level: "", linker: "", lto: "", spy: "",
-            debug_info: "", debug_storage: "", symbol_retention: "", recorder: ""
+            debug_info: "", debug_storage: "", symbol_retention: "", recorder: "",
+            host_scv: "", host_frontend: "", host_backend: "", host_linker: "", host_runtime: "",
+            app_lib_core: "", app_lib_extensions: "", app_lib_overrides: []
         )
 
 struct ResolvedFieldV1:
@@ -112,6 +134,9 @@ struct BuildModeCliRequestV1:
     symbol_retention_cli: text = ""
     recorder_cli: text = ""
     defer_xray_release_error: text = "false"
+    host_components_env: text = ""
+    host_components_cli: text = ""
+    p4_link_mode_cli: text = ""
 
 impl BuildModeCliRequestV1:
     static fn empty() -> BuildModeCliRequestV1:
@@ -120,7 +145,8 @@ impl BuildModeCliRequestV1:
             managed_build_phase: "", default_profile: "dev", target_triple: "",
             backend_cli: "", opt_level_cli: "", linker_cli: "", linker_env: "",
             lto_cli: "", spy_cli: "", debug_info_cli: "", debug_storage_cli: "",
-            symbol_retention_cli: "", recorder_cli: "", defer_xray_release_error: "false"
+            symbol_retention_cli: "", recorder_cli: "", defer_xray_release_error: "false",
+            host_components_env: "", host_components_cli: "", p4_link_mode_cli: ""
         )
 
 struct ResolvedNativeBuildModeV1:
@@ -142,6 +168,20 @@ struct ResolvedNativeBuildModeV1:
     recorder: text
     fallback_reason: text
     fields: [ResolvedFieldV1]
+    host_scv_requested: text = "static"
+    host_scv: text = "static"
+    host_frontend_requested: text = "static"
+    host_frontend: text = "static"
+    host_backend_requested: text = "static"
+    host_backend: text = "static"
+    host_linker_requested: text = "static"
+    host_linker: text = "static"
+    host_runtime_requested: text = "static"
+    host_runtime: text = "static"
+    app_lib_core: text = "static"
+    app_lib_extensions: text = "static"
+    app_lib_overrides: [AppLibraryOverrideV1] = []
+    p4_link_mode: text = "one-binary"
 
 pub fn build_mode_source_name_v1(src: BuildModeFieldSourceV1) -> text:
     match src:
@@ -156,6 +196,27 @@ pub fn build_mode_preset_name_v1(preset: BuildProfilePresetV1) -> text:
         case BuildProfilePresetV1.Dev: "dev"
         case BuildProfilePresetV1.Debug: "debug"
         case BuildProfilePresetV1.Release: "release"
+
+fn _bm_sort_texts(items: [text]) -> [text]:
+    var out: [text] = []
+    var i = 0
+    while i < items.len():
+        val item = items[i]
+        var pos = 0
+        while pos < out.len() and out[pos] < item:
+            pos = pos + 1
+        var next: [text] = []
+        var j = 0
+        while j < out.len():
+            if j == pos:
+                next.push(item)
+            next.push(out[j])
+            j = j + 1
+        if pos == out.len():
+            next.push(item)
+        out = next
+        i = i + 1
+    out
 
 fn _bm_sdn_scalar(node: SdnValue) -> text:
     match node.as_str():
@@ -235,6 +296,57 @@ pub fn build_mode_valid_linker_v1(raw: text) -> Result<text, text>:
         return Ok(v)
     Err("BUILD-MODE-E-LINKER: invalid --linker '{raw}' (expected auto, internal, lld, lld-link, mold, ld, or native_prefer_mold)")
 
+pub fn build_mode_valid_linkage_v1(raw: text) -> Result<text, text>:
+    val v = raw.trim().to_lower()
+    if v == "static" or v == "shared" or v == "auto":
+        return Ok(v)
+    Err("BUILD-MODE-E-HOST-COMPONENTS: invalid linkage '{raw}' (expected static, shared, or auto)")
+
+pub fn build_mode_valid_p4_link_mode_v1(raw: text) -> Result<text, text>:
+    val v = raw.trim().to_lower()
+    if v == "one-binary" or v == "one_binary":
+        return Ok("one-binary")
+    if v == "dynload" or v == "shared":
+        return Ok("dynload")
+    Err("BUILD-MODE-E-P4-LINK-MODE: invalid --p4-link-mode '{raw}' (expected one-binary or dynload)")
+
+pub fn build_mode_parse_host_components_spec_v1(raw: text) -> Result<ProjectProfileOverrideV1, text>:
+    """Parse scalar (`static|shared|auto`) or CSV (`frontend=shared,backend=shared,runtime=shared`)."""
+    var out = ProjectProfileOverrideV1.empty()
+    val trimmed = raw.trim()
+    if trimmed == "":
+        return Ok(out)
+    if not trimmed.contains("=") and not trimmed.contains(","):
+        val v = build_mode_valid_linkage_v1(trimmed)?
+        out.host_scv = v
+        out.host_frontend = v
+        out.host_backend = v
+        out.host_linker = v
+        out.host_runtime = v
+        return Ok(out)
+    for part in trimmed.split(","):
+        val kv = part.trim()
+        if kv == "":
+            continue
+        val eq = kv.index_of("=")
+        if eq <= 0:
+            return Err("BUILD-MODE-E-HOST-COMPONENTS: invalid entry '{kv}' (expected component=static|shared|auto)")
+        val k = kv[0:eq].trim().to_lower()
+        val v = build_mode_valid_linkage_v1(kv[eq + 1:])?
+        if k == "scv":
+            out.host_scv = v
+        elif k == "frontend":
+            out.host_frontend = v
+        elif k == "backend":
+            out.host_backend = v
+        elif k == "linker":
+            out.host_linker = v
+        elif k == "runtime":
+            out.host_runtime = v
+        else:
+            return Err("BUILD-MODE-E-HOST-COMPONENTS: unknown component '{k}' (expected scv, frontend, backend, linker, or runtime)")
+    Ok(out)
+
 fn _bm_preset_defaults(preset: BuildProfilePresetV1) -> ProjectProfileOverrideV1:
     match preset:
         case BuildProfilePresetV1.Dev:
@@ -247,7 +359,15 @@ fn _bm_preset_defaults(preset: BuildProfilePresetV1) -> ProjectProfileOverrideV1
                 debug_info: "line-tables",
                 debug_storage: "external",
                 symbol_retention: "direct",
-                recorder: "on_demand"
+                recorder: "on_demand",
+                host_scv: "static",
+                host_frontend: "shared",
+                host_backend: "shared",
+                host_linker: "shared",
+                host_runtime: "shared",
+                app_lib_core: "static",
+                app_lib_extensions: "static",
+                app_lib_overrides: []
             )
         case BuildProfilePresetV1.Debug:
             ProjectProfileOverrideV1(
@@ -259,7 +379,15 @@ fn _bm_preset_defaults(preset: BuildProfilePresetV1) -> ProjectProfileOverrideV1
                 debug_info: "full",
                 debug_storage: "external",
                 symbol_retention: "direct",
-                recorder: "on_demand"
+                recorder: "on_demand",
+                host_scv: "static",
+                host_frontend: "static",
+                host_backend: "static",
+                host_linker: "static",
+                host_runtime: "static",
+                app_lib_core: "static",
+                app_lib_extensions: "static",
+                app_lib_overrides: []
             )
         case BuildProfilePresetV1.Release:
             ProjectProfileOverrideV1(
@@ -271,7 +399,15 @@ fn _bm_preset_defaults(preset: BuildProfilePresetV1) -> ProjectProfileOverrideV1
                 debug_info: "none",
                 debug_storage: "external",
                 symbol_retention: "policy",
-                recorder: "none"
+                recorder: "none",
+                host_scv: "static",
+                host_frontend: "static",
+                host_backend: "static",
+                host_linker: "static",
+                host_runtime: "static",
+                app_lib_core: "static",
+                app_lib_extensions: "static",
+                app_lib_overrides: []
             )
 
 pub fn build_mode_parse_sdn_profile_v1(sdn_text: text, profile_key: text) -> ProjectProfileOverrideV1:
@@ -297,6 +433,31 @@ pub fn build_mode_parse_sdn_profile_v1(sdn_text: text, profile_key: text) -> Pro
                         if d.has("debug_storage"): out.debug_storage = _bm_sdn_scalar(d["debug_storage"])
                         if d.has("symbol_retention"): out.symbol_retention = _bm_sdn_scalar(d["symbol_retention"])
                         if d.has("recorder"): out.recorder = _bm_sdn_scalar(d["recorder"])
+                        if d.has("host_components"):
+                            match d["host_components"].as_dict():
+                                case Some(hc):
+                                    if hc.has("scv"): out.host_scv = _bm_sdn_scalar(hc["scv"])
+                                    if hc.has("frontend"): out.host_frontend = _bm_sdn_scalar(hc["frontend"])
+                                    if hc.has("backend"): out.host_backend = _bm_sdn_scalar(hc["backend"])
+                                    if hc.has("linker"): out.host_linker = _bm_sdn_scalar(hc["linker"])
+                                    if hc.has("runtime"): out.host_runtime = _bm_sdn_scalar(hc["runtime"])
+                                case None: ()
+                        if d.has("app_libraries"):
+                            match d["app_libraries"].as_dict():
+                                case Some(al):
+                                    if al.has("core"): out.app_lib_core = _bm_sdn_scalar(al["core"])
+                                    if al.has("extensions"): out.app_lib_extensions = _bm_sdn_scalar(al["extensions"])
+                                    if al.has("overrides"):
+                                        match al["overrides"].as_dict():
+                                            case Some(ov):
+                                                var overrides: [AppLibraryOverrideV1] = []
+                                                for k in _bm_sort_texts(ov.keys()):
+                                                    val lv = _bm_sdn_scalar(ov[k])
+                                                    if lv != "":
+                                                        overrides.push(AppLibraryOverrideV1(name: k, linkage: lv))
+                                                out.app_lib_overrides = overrides
+                                            case None: ()
+                                case None: ()
                     case None: ()
             out
         case Err(_): out
@@ -359,6 +520,31 @@ fn _bm_pick_external_linker_v1(cap: BuildModeCapabilityV1, prefer_mold: bool, ne
     if needs_lto:
         return Err("BUILD-MODE-E-LTO: no LTO-capable external linker (lld or mold+LLVMgold) was found; pass --lto=off")
     Err("BUILD-MODE-E-LINKER: no native external linker (mold, lld, or ld) was found on PATH")
+
+fn _bm_resolve_host_component(
+    comp_name: text,
+    requested: text,
+    source: BuildModeFieldSourceV1,
+    preset: BuildProfilePresetV1,
+    p4_link_mode: text,
+    cap: BuildModeCapabilityV1
+) -> Result<(text, text), text>:
+    if requested == "static":
+        return Ok(("static", ""))
+    if requested == "shared":
+        if cap.shared_host_components_supported != "true":
+            if source != BuildModeFieldSourceV1.Preset:
+                return Err("BUILD-MODE-E-CAPABILITY: host_components." + comp_name + "=shared is unsupported on target '" + cap.target_triple + "'")
+            return Ok(("static", "host_components." + comp_name + "=shared->static (shared-host-components-unsupported)"))
+        return Ok(("shared", ""))
+    # requested == "auto"
+    if cap.shared_host_components_supported != "true":
+        return Ok(("static", "host_components." + comp_name + "=auto->static (shared-host-components-unsupported)"))
+    if comp_name == "scv":
+        return Ok(("static", ""))
+    if preset == BuildProfilePresetV1.Dev or p4_link_mode == "dynload":
+        return Ok(("shared", ""))
+    Ok(("static", ""))
 
 pub fn build_mode_resolve_v1(
     req: BuildModeCliRequestV1,
@@ -541,8 +727,98 @@ pub fn build_mode_resolve_v1(
         if needs_lto_linker and cap.ld_lto_plugin != "true":
             return Err("BUILD-MODE-E-LTO: explicit --linker=ld with --lto={norm_lto} is not supported without LTO plugin support (use --linker=lld or --lto=off)")
 
+    val norm_p4_link_mode = if req.p4_link_mode_cli != "":
+        build_mode_valid_p4_link_mode_v1(req.p4_link_mode_cli)?
+    else:
+        "one-binary"
+    val f_p4_link_mode = ResolvedFieldV1(
+        name: "p4_link_mode",
+        value: norm_p4_link_mode,
+        source: if req.p4_link_mode_cli != "": BuildModeFieldSourceV1.Cli else: BuildModeFieldSourceV1.Preset,
+        note: ""
+    )
+
+    val env_hc = build_mode_parse_host_components_spec_v1(req.host_components_env)?
+    val cli_hc = build_mode_parse_host_components_spec_v1(req.host_components_cli)?
+    var f_hc_scv = _bm_pick("host_components.scv", defs.host_scv, project_override.host_scv, target_override.host_scv, env_hc.host_scv, cli_hc.host_scv)
+    var f_hc_front = _bm_pick("host_components.frontend", defs.host_frontend, project_override.host_frontend, target_override.host_frontend, env_hc.host_frontend, cli_hc.host_frontend)
+    var f_hc_back = _bm_pick("host_components.backend", defs.host_backend, project_override.host_backend, target_override.host_backend, env_hc.host_backend, cli_hc.host_backend)
+    var f_hc_link = _bm_pick("host_components.linker", defs.host_linker, project_override.host_linker, target_override.host_linker, env_hc.host_linker, cli_hc.host_linker)
+    var f_hc_rt = _bm_pick("host_components.runtime", defs.host_runtime, project_override.host_runtime, target_override.host_runtime, env_hc.host_runtime, cli_hc.host_runtime)
+
+    val req_hc_scv = build_mode_valid_linkage_v1(f_hc_scv.value)?
+    val req_hc_front = build_mode_valid_linkage_v1(f_hc_front.value)?
+    val req_hc_back = build_mode_valid_linkage_v1(f_hc_back.value)?
+    val req_hc_link = build_mode_valid_linkage_v1(f_hc_link.value)?
+    val req_hc_rt = build_mode_valid_linkage_v1(f_hc_rt.value)?
+
+    val f_app_core = _bm_pick("app_libraries.core", defs.app_lib_core, project_override.app_lib_core, target_override.app_lib_core, "", "")
+    val f_app_ext = _bm_pick("app_libraries.extensions", defs.app_lib_extensions, project_override.app_lib_extensions, target_override.app_lib_extensions, "", "")
+    val norm_app_core = build_mode_valid_linkage_v1(f_app_core.value)?
+    val norm_app_ext = build_mode_valid_linkage_v1(f_app_ext.value)?
+    var merged_overrides: [AppLibraryOverrideV1] = []
+    for ov in project_override.app_lib_overrides:
+        val lv = build_mode_valid_linkage_v1(ov.linkage)?
+        merged_overrides.push(AppLibraryOverrideV1(name: ov.name, linkage: lv))
+    for ov in target_override.app_lib_overrides:
+        val lv = build_mode_valid_linkage_v1(ov.linkage)?
+        var replaced = false
+        var idx = 0
+        while idx < merged_overrides.len():
+            if merged_overrides[idx].name == ov.name:
+                merged_overrides[idx] = AppLibraryOverrideV1(name: ov.name, linkage: lv)
+                replaced = true
+                break
+            idx = idx + 1
+        if not replaced:
+            merged_overrides.push(AppLibraryOverrideV1(name: ov.name, linkage: lv))
+
+    val (eff_hc_scv, fb_hc_scv) = _bm_resolve_host_component("scv", req_hc_scv, f_hc_scv.source, preset, norm_p4_link_mode, cap)?
+    if fb_hc_scv != "":
+        fallbacks.push(fb_hc_scv)
+    if eff_hc_scv != req_hc_scv:
+        f_hc_scv = ResolvedFieldV1(name: "host_components.scv", value: eff_hc_scv, source: f_hc_scv.source, note: "resolved from " + req_hc_scv)
+    else:
+        f_hc_scv = ResolvedFieldV1(name: "host_components.scv", value: eff_hc_scv, source: f_hc_scv.source, note: f_hc_scv.note)
+
+    val (eff_hc_front, fb_hc_front) = _bm_resolve_host_component("frontend", req_hc_front, f_hc_front.source, preset, norm_p4_link_mode, cap)?
+    if fb_hc_front != "":
+        fallbacks.push(fb_hc_front)
+    if eff_hc_front != req_hc_front:
+        f_hc_front = ResolvedFieldV1(name: "host_components.frontend", value: eff_hc_front, source: f_hc_front.source, note: "resolved from " + req_hc_front)
+    else:
+        f_hc_front = ResolvedFieldV1(name: "host_components.frontend", value: eff_hc_front, source: f_hc_front.source, note: f_hc_front.note)
+
+    val (eff_hc_back, fb_hc_back) = _bm_resolve_host_component("backend", req_hc_back, f_hc_back.source, preset, norm_p4_link_mode, cap)?
+    if fb_hc_back != "":
+        fallbacks.push(fb_hc_back)
+    if eff_hc_back != req_hc_back:
+        f_hc_back = ResolvedFieldV1(name: "host_components.backend", value: eff_hc_back, source: f_hc_back.source, note: "resolved from " + req_hc_back)
+    else:
+        f_hc_back = ResolvedFieldV1(name: "host_components.backend", value: eff_hc_back, source: f_hc_back.source, note: f_hc_back.note)
+
+    val (eff_hc_link, fb_hc_link) = _bm_resolve_host_component("linker", req_hc_link, f_hc_link.source, preset, norm_p4_link_mode, cap)?
+    if fb_hc_link != "":
+        fallbacks.push(fb_hc_link)
+    if eff_hc_link != req_hc_link:
+        f_hc_link = ResolvedFieldV1(name: "host_components.linker", value: eff_hc_link, source: f_hc_link.source, note: "resolved from " + req_hc_link)
+    else:
+        f_hc_link = ResolvedFieldV1(name: "host_components.linker", value: eff_hc_link, source: f_hc_link.source, note: f_hc_link.note)
+
+    val (eff_hc_rt, fb_hc_rt) = _bm_resolve_host_component("runtime", req_hc_rt, f_hc_rt.source, preset, norm_p4_link_mode, cap)?
+    if fb_hc_rt != "":
+        fallbacks.push(fb_hc_rt)
+    if eff_hc_rt != req_hc_rt:
+        f_hc_rt = ResolvedFieldV1(name: "host_components.runtime", value: eff_hc_rt, source: f_hc_rt.source, note: "resolved from " + req_hc_rt)
+    else:
+        f_hc_rt = ResolvedFieldV1(name: "host_components.runtime", value: eff_hc_rt, source: f_hc_rt.source, note: f_hc_rt.note)
+
     val all_fields: [ResolvedFieldV1] = [
-        f_backend, f_opt, f_linker, f_lto, f_spy, f_dbg_info, f_dbg_store, f_sym_ret, f_recorder
+        f_backend, f_opt, f_linker, f_lto, f_spy, f_dbg_info, f_dbg_store, f_sym_ret, f_recorder,
+        f_hc_scv, f_hc_front, f_hc_back, f_hc_link, f_hc_rt,
+        ResolvedFieldV1(name: "app_libraries.core", value: norm_app_core, source: f_app_core.source, note: ""),
+        ResolvedFieldV1(name: "app_libraries.extensions", value: norm_app_ext, source: f_app_ext.source, note: ""),
+        f_p4_link_mode
     ]
     Ok(ResolvedNativeBuildModeV1(
         preset: preset,
@@ -561,7 +837,21 @@ pub fn build_mode_resolve_v1(
         symbol_retention: f_sym_ret.value,
         recorder: f_recorder.value,
         fallback_reason: fallbacks.join("; "),
-        fields: all_fields
+        fields: all_fields,
+        host_scv_requested: req_hc_scv,
+        host_scv: eff_hc_scv,
+        host_frontend_requested: req_hc_front,
+        host_frontend: eff_hc_front,
+        host_backend_requested: req_hc_back,
+        host_backend: eff_hc_back,
+        host_linker_requested: req_hc_link,
+        host_linker: eff_hc_link,
+        host_runtime_requested: req_hc_rt,
+        host_runtime: eff_hc_rt,
+        app_lib_core: norm_app_core,
+        app_lib_extensions: norm_app_ext,
+        app_lib_overrides: merged_overrides,
+        p4_link_mode: norm_p4_link_mode
     ))
 
 pub fn build_mode_explain_sdn_v1(resolved: ResolvedNativeBuildModeV1) -> text:
@@ -580,9 +870,28 @@ pub fn build_mode_explain_sdn_v1(resolved: ResolvedNativeBuildModeV1) -> text:
         "  debug_storage: " + resolved.debug_storage,
         "  symbol_retention: " + resolved.symbol_retention,
         "  recorder: " + resolved.recorder,
+        "  p4_link_mode: " + resolved.p4_link_mode,
         "  fallback_reason: \"" + resolved.fallback_reason + "\"",
-        "  provenance:"
+        "  host_components:",
+        "    scv_requested: " + resolved.host_scv_requested,
+        "    scv: " + resolved.host_scv,
+        "    frontend_requested: " + resolved.host_frontend_requested,
+        "    frontend: " + resolved.host_frontend,
+        "    backend_requested: " + resolved.host_backend_requested,
+        "    backend: " + resolved.host_backend,
+        "    linker_requested: " + resolved.host_linker_requested,
+        "    linker: " + resolved.host_linker,
+        "    runtime_requested: " + resolved.host_runtime_requested,
+        "    runtime: " + resolved.host_runtime,
+        "  app_libraries:",
+        "    core: " + resolved.app_lib_core,
+        "    extensions: " + resolved.app_lib_extensions
     ]
+    if resolved.app_lib_overrides.len() > 0:
+        lines.push("    overrides:")
+        for ov in resolved.app_lib_overrides:
+            lines.push("      " + ov.name + ": " + ov.linkage)
+    lines.push("  provenance:")
     for f in resolved.fields:
         val note_suffix = if f.note != "": " # " + f.note else: ""
         lines.push("    " + f.name + ": " + f.value + " (" + build_mode_source_name_v1(f.source) + ")" + note_suffix)
@@ -594,12 +903,13 @@ pub fn build_mode_resolve_from_args_v1(
     linker_env: text,
     host_os_name: text,
     default_profile: text = "dev",
-    defer_xray_release_error: text = "false"
+    defer_xray_release_error: text = "false",
+    host_components_env: text = ""
 ) -> Result<ResolvedNativeBuildModeV1, text>:
     build_mode_resolve_with_cap_from_args_v1(
         args, sdn_text, linker_env, host_os_name,
         BuildModeCapabilityV1.for_target("", host_os_name), "false",
-        default_profile, defer_xray_release_error)
+        default_profile, defer_xray_release_error, host_components_env)
 
 fn _bm_is_hosted_cross_target_v1(target_triple: text, host_os_name: text, host_arch_name: text) -> bool:
     val t = target_triple.trim().to_lower()
@@ -713,13 +1023,15 @@ pub fn build_mode_resolve_with_cap_from_args_v1(
     base_cap: BuildModeCapabilityV1,
     probe_mode: text = "true",
     default_profile: text = "dev",
-    defer_xray_release_error: text = "false"
+    defer_xray_release_error: text = "false",
+    host_components_env: text = ""
 ) -> Result<ResolvedNativeBuildModeV1, text>:
     """Parse build-mode options from argv and resolve against simple.sdn and target."""
     var req = BuildModeCliRequestV1.empty()
     req.default_profile = default_profile
     req.linker_env = linker_env
     req.defer_xray_release_error = defer_xray_release_error
+    req.host_components_env = host_components_env
     var i = 0
     while i < args.len():
         val a = args[i]
@@ -779,6 +1091,16 @@ pub fn build_mode_resolve_with_cap_from_args_v1(
             req.debug_storage_cli = args[i]
         elif a.starts_with("--debug-storage="):
             req.debug_storage_cli = a.substring(16)
+        elif a == "--host-components" and i + 1 < args.len():
+            i = i + 1
+            req.host_components_cli = args[i]
+        elif a.starts_with("--host-components="):
+            req.host_components_cli = a.substring(18)
+        elif a == "--p4-link-mode" and i + 1 < args.len():
+            i = i + 1
+            req.p4_link_mode_cli = args[i]
+        elif a.starts_with("--p4-link-mode="):
+            req.p4_link_mode_cli = a.substring(15)
         i = i + 1
     val prelim_preset = if req.profile_arg != "":
         req.profile_arg.trim().to_lower()
@@ -800,6 +1122,9 @@ pub fn build_mode_resolve_with_cap_from_args_v1(
         c.mold_available = base_cap.mold_available
         c.lld_available = base_cap.lld_available
         c.ld_available = base_cap.ld_available
+        if req.target_triple == "" or base_cap.target_triple == req.target_triple:
+            c.dt_relr_supported = base_cap.dt_relr_supported
+            c.shared_host_components_supported = base_cap.shared_host_components_supported
         c
     else:
         build_mode_capability_with_bootstrap_args_v1(

@@ -3,9 +3,13 @@
 # Plain data only: also used by the GPU runtime provider slot, so nothing
 # here may depend on a compiler session.
 
-use compiler.driver.libver.identity.{LibIdentity}
+use compiler.driver.libver.identity.{
+    LibIdentity, LibAbiFlavor, LibStatWitness,
+    PackManifestRtCoreV1, PackManifestEntryV1, PackManifestV1
+}
 use compiler.driver.libver.sidecar.{libver_parse_sidecar}
 use compiler.driver.libver.naming.{parse_stdlib_name, parse_lib_pack_name}
+use compiler.driver.libver.cache.{libver_parse_pack_manifest_opt_v1}
 
 struct LibHostReq:
     """What the consumer accepts. Plain data; no session state."""
@@ -35,6 +39,11 @@ enum LibRefusal:
     DigestMismatch
     HashMismatch
     ProducerMismatch
+    PackManifestMissing
+    PackManifestMalformed
+    AbiFlavorMismatch
+    StatWitnessMismatch
+    PackGenerationMismatch
 
     fn name() -> text:
         match self:
@@ -50,6 +59,11 @@ enum LibRefusal:
             case DigestMismatch: "DigestMismatch"
             case HashMismatch: "HashMismatch"
             case ProducerMismatch: "ProducerMismatch"
+            case PackManifestMissing: "PackManifestMissing"
+            case PackManifestMalformed: "PackManifestMalformed"
+            case AbiFlavorMismatch: "AbiFlavorMismatch"
+            case StatWitnessMismatch: "StatWitnessMismatch"
+            case PackGenerationMismatch: "PackGenerationMismatch"
 
 struct LibAdmit:
     ok: bool
@@ -178,11 +192,146 @@ fn libver_link_check(archive_file_name: text, sidecar_text: text, host: LibHostR
         case Some(id):
             val parts = parsed.unwrap()
             val name_ok = parts.name == id.name or (not id.name.starts_with("simple_") and parts.name == "simple_" + id.name)
-            if not name_ok or parts.semver != id.semver or parts.triple != id.triple or parts.tier != id.cpu_tier:
+            val semver_ok = parts.semver == "" or parts.semver == id.semver
+            val triple_ok = parts.triple == "" or parts.triple == id.triple
+            val tier_ok = parts.tier == "" or parts.tier == id.cpu_tier
+            val abi_ok = parts.abi <= 0 or parts.abi == id.abi_major
+            if not name_ok or not semver_ok or not triple_ok or not tier_ok or not abi_ok:
                 return libver_refused(LibRefusal.NameMismatch)
         case None: ()
     libver_admit(sidecar_text, host)
 
+struct PackManifestHostReqV1:
+    """Host admission requirements for `pack_manifest.sdn` (`simple.carbon-pack-manifest/v1`)."""
+    host_triple: text
+    expected_abi_flavor: LibAbiFlavor
+    host_tier_base: text
+    host_tier_features: [text]
+    abi_major_supported: i64
+    abi_minor_supported: i64
+    abi_window: i64
+    deprecated_abi: [i64]
+    strict_mode: bool
+    expected_generation_id: Option<text>
+    required_packs: [text]
+
+struct PackWitnessObservationV1:
+    """Observed filesystem stat + optional SHA-256 digest for one pack binary."""
+    name: text
+    observed: LibStatWitness
+
+fn libver_parse_pack_manifest_v1(manifest_text: text) -> Result<PackManifestV1, LibRefusal>:
+    if manifest_text.trim() == "":
+        return Err(LibRefusal.PackManifestMissing)
+    match libver_parse_pack_manifest_opt_v1(manifest_text):
+        case Some(m): Ok(m)
+        case None: Err(LibRefusal.PackManifestMalformed)
+
+fn libver_admit_stat_witness(expected: LibStatWitness, observed: LibStatWitness, strict_mode: bool) -> LibAdmit:
+    if strict_mode:
+        if observed.sha256 == "" or observed.sha256 != expected.sha256:
+            return libver_refused(LibRefusal.HashMismatch)
+    if observed.dev != expected.dev or observed.ino != expected.ino or observed.byte_len != expected.byte_len or observed.mtime_ns != expected.mtime_ns:
+        return libver_refused(LibRefusal.StatWitnessMismatch)
+    if observed.sha256 != "" and observed.sha256 != expected.sha256:
+        return libver_refused(LibRefusal.HashMismatch)
+    libver_admitted()
+
+fn _libver_check_abi_window(abi_major: i64, abi_minor: i64, supported_major: i64, supported_minor: i64, abi_window: i64, deprecated_abi: [i64]) -> Option<LibRefusal>:
+    if abi_major != supported_major:
+        val older = supported_major - abi_major
+        if older < 1:
+            return Some(LibRefusal.AbiMajorMismatch)
+        if older > abi_window or not abi_list_has(deprecated_abi, abi_major):
+            return Some(LibRefusal.AbiOutOfWindow)
+    elif abi_minor > supported_minor:
+        return Some(LibRefusal.AbiMinorTooNew)
+    None
+
+fn _libver_find_pack_entry(packs: [PackManifestEntryV1], name: text) -> Option<PackManifestEntryV1>:
+    for p in packs:
+        if p.id.name == name:
+            return Some(p)
+    None
+
+fn _libver_find_observation(obs: [PackWitnessObservationV1], name: text) -> Option<PackWitnessObservationV1>:
+    for o in obs:
+        if o.name == name:
+            return Some(o)
+    None
+
+fn libver_admit_pack_manifest_v1(
+    manifest_text: text,
+    host: PackManifestHostReqV1,
+    observations: [PackWitnessObservationV1]
+) -> LibAdmit:
+    val manifest = match libver_parse_pack_manifest_v1(manifest_text):
+        case Ok(m): m
+        case Err(r): return libver_refused(r)
+
+    if manifest.triple != host.host_triple:
+        return libver_refused(LibRefusal.TripleMismatch)
+    if manifest.abi_flavor.name() != host.expected_abi_flavor.name():
+        return libver_refused(LibRefusal.AbiFlavorMismatch)
+    match host.expected_generation_id:
+        case Some(expected_gen):
+            if expected_gen != manifest.generation_id:
+                return libver_refused(LibRefusal.PackGenerationMismatch)
+        case None: ()
+
+    val eff_window = if manifest.abi_window < host.abi_window: manifest.abi_window else: host.abi_window
+    val tier = libver_tier_verdict(manifest.tier, host.host_tier_base, host.host_tier_features)
+    if tier == 1:
+        return libver_refused(LibRefusal.TierUnknown)
+    if tier == 2:
+        return libver_refused(LibRefusal.TierTooHigh)
+
+    val rt = manifest.rt_core_pack
+    match _libver_check_abi_window(rt.abi_major, rt.abi_minor, host.abi_major_supported, host.abi_minor_supported, eff_window, host.deprecated_abi):
+        case Some(r): return libver_refused(r)
+        case None: ()
+    match _libver_find_observation(observations, rt.name):
+        case Some(rt_obs):
+            val rt_verdict = libver_admit_stat_witness(rt.witness, rt_obs.observed, host.strict_mode)
+            if not rt_verdict.ok:
+                return rt_verdict
+        case None:
+            if host.strict_mode:
+                return libver_refused(LibRefusal.HashMismatch)
+            return libver_refused(LibRefusal.StatWitnessMismatch)
+
+    var targets: [text] = []
+    if host.required_packs.len() == 0:
+        for p in manifest.packs:
+            targets.push(p.id.name)
+    else:
+        for req_name in host.required_packs:
+            targets.push(req_name)
+
+    for tname in targets:
+        if tname == rt.name:
+            continue
+        val entry_opt = _libver_find_pack_entry(manifest.packs, tname)
+        if entry_opt.is_none():
+            return libver_refused(LibRefusal.NameMismatch)
+        val entry = entry_opt.unwrap()
+        match _libver_check_abi_window(entry.id.abi_major, entry.id.abi_minor, host.abi_major_supported, host.abi_minor_supported, eff_window, host.deprecated_abi):
+            case Some(r): return libver_refused(r)
+            case None: ()
+        match _libver_find_observation(observations, entry.id.name):
+            case Some(p_obs):
+                val p_verdict = libver_admit_stat_witness(entry.witness, p_obs.observed, host.strict_mode)
+                if not p_verdict.ok:
+                    return p_verdict
+            case None:
+                if host.strict_mode:
+                    return libver_refused(LibRefusal.HashMismatch)
+                return libver_refused(LibRefusal.StatWitnessMismatch)
+
+    libver_admitted()
+
 export LibHostReq, LibRefusal, LibAdmit
 export libver_admitted, libver_refused, libver_admit, libver_admit_identity
 export libver_tier_verdict, libver_link_check
+export PackManifestHostReqV1, PackWitnessObservationV1
+export libver_parse_pack_manifest_v1, libver_admit_stat_witness, libver_admit_pack_manifest_v1

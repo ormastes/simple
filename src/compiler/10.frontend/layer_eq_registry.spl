@@ -38,7 +38,13 @@ fn _layer_eq_registry_promote_raw<T>(value: T) -> bool:
     unsafe(capabilities: [ffi]):
         rt_transient_heap_promote(value)
 
+# True while an owner snapshot may still hold the live containers. A module
+# reset then replaces every owner before any mutation, as the snapshot
+# contract requires; without a borrower it keeps them when nothing is dropped.
+var layer_eq_registry_owners_borrowed_v1: bool = false
+
 fn layer_eq_registry_reset():
+    layer_eq_registry_owners_borrowed_v1 = false
     layer_eq_registry_views = []
     layer_eq_registry_targets = {}
     layer_eq_registry_renames = {}
@@ -55,6 +61,16 @@ fn layer_eq_registry_reset():
 # of one path idempotent without discarding siblings.
 fn layer_eq_registry_reset_module(path: text):
     val prefix = path + "|"
+    # Three fresh containers per parse are promoted and never freed. With
+    # nothing to drop the rebuild would produce equal containers.
+    if not layer_eq_registry_owners_borrowed_v1:
+        var claimed = false
+        for key in layer_eq_registry_views:
+            if key.starts_with(prefix):
+                claimed = true
+                break
+        if not claimed:
+            return
     var kept: [text] = []
     var kept_targets: Dict<text, text> = {}
     var kept_renames: Dict<text, text> = {}
@@ -69,6 +85,7 @@ fn layer_eq_registry_reset_module(path: text):
     layer_eq_registry_views = kept
     layer_eq_registry_targets = kept_targets
     layer_eq_registry_renames = kept_renames
+    layer_eq_registry_owners_borrowed_v1 = false
 
 fn layer_eq_registry_promote_transient_owner() -> bool:
     val views_ok = _layer_eq_registry_promote_raw(layer_eq_registry_views)
@@ -205,9 +222,11 @@ struct LayerEqRegistryOwnerSnapshotV1:
     renames: Dict<text, text>
 
 fn layer_eq_registry_owner_snapshot_v1() -> LayerEqRegistryOwnerSnapshotV1:
+    layer_eq_registry_owners_borrowed_v1 = true
     LayerEqRegistryOwnerSnapshotV1(layer_eq_registry_views, layer_eq_registry_targets, layer_eq_registry_renames)
 
 fn layer_eq_registry_owner_restore_v1(snapshot: LayerEqRegistryOwnerSnapshotV1):
+    layer_eq_registry_owners_borrowed_v1 = true
     layer_eq_registry_views = snapshot.views
     layer_eq_registry_targets = snapshot.targets
     layer_eq_registry_renames = snapshot.renames

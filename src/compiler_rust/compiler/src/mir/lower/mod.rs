@@ -29,6 +29,7 @@ mod generic_instantiate;
 mod generic_type_subst;
 mod receiver_field_rewrite;
 mod returned_struct_free;
+pub(crate) use returned_struct_free::VARIANT_TESTS;
 
 #[cfg(test)]
 mod tests;
@@ -163,14 +164,39 @@ pub fn lower_to_mir_with_global_trait_impls_and_word_lane(
     array_push_returns_header: bool,
     signed_word_lane: bool,
 ) -> MirLowerResult<MirModule> {
-    MirLowerer::new()
+    lower_to_mir_with_global_trait_impls_and_coverage(
+        hir,
+        trait_impls,
+        array_push_returns_header,
+        signed_word_lane,
+        false,
+        None,
+    )
+}
+
+/// [`lower_to_mir_with_global_trait_impls_and_word_lane`] with coverage
+/// instrumentation and originating source file attached to emitted coverage
+/// probes (`#674`).
+pub fn lower_to_mir_with_global_trait_impls_and_coverage(
+    hir: &HirModule,
+    trait_impls: &std::collections::HashMap<String, Vec<String>>,
+    array_push_returns_header: bool,
+    signed_word_lane: bool,
+    coverage_enabled: bool,
+    file: Option<String>,
+) -> MirLowerResult<MirModule> {
+    let mut lowerer = MirLowerer::new()
+        .with_coverage(coverage_enabled)
         .with_refined_types(&hir.refined_types)
         .with_type_registry(&hir.types)
         .with_trait_infos(&hir.trait_infos)
         .with_global_trait_impls(trait_impls)
         .with_array_push_returns_header(array_push_returns_header)
-        .with_signed_word_lane(signed_word_lane)
-        .lower_module(hir)
+        .with_signed_word_lane(signed_word_lane);
+    if let Some(file) = file {
+        lowerer = lowerer.with_file(file);
+    }
+    lowerer.lower_module(hir)
 }
 
 /// Lower HIR to MIR with contract mode, DI configuration, and active DI profile.

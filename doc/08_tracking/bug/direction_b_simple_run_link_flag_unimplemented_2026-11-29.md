@@ -27,3 +27,19 @@ The single failing scenario invokes `simple run <src> --link <shared-lib>`, expe
 ## Resolution (2026-12-08, PR #15352)
 
 Implemented repeatable `--link <path>` and `--link=<path>` across `src/compiler_rust/driver/src/cli/commands/misc_commands.rs`, `src/compiler_rust/driver/src/main.rs`, `src/app/run/main.spl`, `src/compiler_rust/compiler/src/interpreter_extern/dynamic_sffi.rs` (`LINKED_LIBRARIES`, `register_linked_library`, `try_call_linked_library`), and `src/compiler_rust/compiler/src/interpreter_sffi.rs` (`has_linked_library_symbol`), with `SIMPLE_BINARY` support in `direction_b_import_roundtrip_spec.spl` and `rsa_sha512_reference_import_spec.spl`. Verified `direction_b_import_roundtrip_spec.spl` `8/8 PASS` and `cargo test -p simple-compiler dynamic_sffi` `23 passed; 0 failed` on `SEED_BIN`; deployed native CLI verification awaits Stage-4 self-hosted deployment (`todo 1106`).
+
+## Pure-Simple CLI + Interpreter Completion (2026-12-08, `goal-fix-p2-open-4`)
+
+Implemented pure-Simple `--link <path>` and `--link=<path>` handling end-to-end across:
+- `src/app/io/_CliCommands/run_link_options.spl` (`CliRunParsedArgs`, `parse_cli_run_args`, `cli_run_help_text`, `cli_register_linked_libraries`)
+- `src/app/io/_CliCommands/handler_commands.spl` (`cli_handle_run`) and `src/app/io/_CliCommands/run_commands.spl` (`cli_run_file_with_links`)
+- `src/app/io/cli_commands.spl`, `src/app/io/__init__.spl`, and `src/app/run/main.spl` (`--link` help + missing/empty value validation)
+- `src/compiler/70.backend/backend/interpreter_linked_sffi.spl` (`interpreter_register_linked_library`, `interpreter_try_call_linked_library`, `spl_dlopen`/`spl_dlsym`/`spl_wffi_call_i64` dispatch for `i64`/`bool`/`text`), `interpreter_run_abi.spl`, and `src/compiler/80.driver/driver_api_interpret.spl`
+
+Verified under `bin/local/simple --mode=interpreter`:
+- `test/01_unit/app/io/cli_run_link_flag_spec.spl`: `5 total, 5 passed, 0 failed`
+- `test/01_unit/compiler/backend/interpreter_linked_sffi_spec.spl`: `2 total, 2 passed, 0 failed` (with `gcc`-compiled shared library)
+- `test/01_unit/app/run_cli_argument_boundary_contract_check.spl`: `PASS`
+- `test/01_unit/compiler/backend/interpreter_core_host_abi_spec.spl`: `9 total, 9 passed, 0 failed`
+
+Status remains `wait-verify` / `verification-pending` because the prebuilt `bin/local/simple` seed binary predates PR `#15352`, `clang` is absent on this ARM64 host (`direction_b_import_roundtrip_spec.spl` reports `8/8` with 4 early skips), and full subprocess verification awaits a rebuilt seed / Stage-4 CLI binary.

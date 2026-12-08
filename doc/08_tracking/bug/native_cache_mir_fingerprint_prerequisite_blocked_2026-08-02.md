@@ -1,7 +1,7 @@
 # Native-cache MIR fingerprint prerequisite is not yet representable
 
 - **ID:** `native_cache_mir_fingerprint_prerequisite_blocked_2026-08-02`
-- **Status:** BLOCKED — claimed and audited by `pure_parser_close` on 2026-08-02
+- **Status:** fix-implemented-verification-pending (canonical MIR fingerprint implemented 2026-11-11; native-build prelower store verification pending)
 - **Severity:** High (cache correctness prerequisite)
 
 ## Finding
@@ -45,3 +45,9 @@ attempted.
 Still BLOCKED, explicitly claimed/audited by another lane (`pure_parser_close`);
 needs a full canonical MIR serializer, out of scope for a shard fix. No
 change made. Leaving OPEN/BLOCKED.
+
+## Addendum 2026-12-08 (lane goal-a2-v6)
+
+- Synced doc status with 2026-11-11 implementation: `src/compiler/50.mir/mir_canonical_fingerprint.spl` (`mir_module_canonical_fingerprint_v1`) and the 3 `driver_native_prelower_record_v1` callers in `src/compiler/80.driver/driver_aot_native_output.spl` (`driver_native_prelower_mir_fingerprint_v1(ctx, name)`) are landed in source.
+- Re-verified `test/01_unit/compiler/50.mir/mir_canonical_fingerprint_spec.spl` (`6/6` PASS in `--mode=interpreter` on ARM64 Linux).
+- Status remains `fix-implemented-verification-pending` (`wait-verify`): native-build run showing `mir_fingerprint=` in the prelower store (and `dependency_interfaces` wiring) remains pending.

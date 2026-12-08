@@ -41,7 +41,10 @@ use app.cli.native_build_shard_admission.{native_build_hir_shard_policy_v1,
 use app.cli.native_build_output_plan.{native_build_mir_output_requires_full_set_v1}
 use app.cli.native_build_parse_closure_owner.{native_build_publish_parse_closure_v1,
     native_build_parse_closure_reuse_decision_v1, native_build_parse_closure_retire_request_v1,
+    native_build_private_closure_parent_v1, native_build_private_closure_finish_v1,
+    native_build_closure_transport_save_v1, native_build_closure_transport_restore_v1,
     NATIVE_BUILD_PARSE_CLOSURE_CONSUMER_ENV_V1, NATIVE_BUILD_PARSE_CLOSURE_SELECTED_ENV_V1}
+use app.cli.native_build_inherited_worker_authority_v1.{native_build_inherited_worker_payload_requires_v1}
 use app.io._CliCompile.native_build_closure_request_admit.{native_build_closure_request_admit_v1}
 use compiler.common.library_mode_policy_v1.{library_mode_parse_args_v1, library_mode_closure_digest_v1}
 use compiler.driver.driver_build.native_entry_closure_owner.{native_entry_closure_request_open_v1,
@@ -76,7 +79,7 @@ use std.io_runtime.{file_write}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
 use std.io_runtime.{getpid}
 use std.io_runtime.{time_now_monotonic_ms}
-use std.io_runtime.{dir_create_all, dir_remove_all, dir_exists}
+use std.io_runtime.{dir_create_all, dir_remove_all, dir_exists, dir_walk}
 use app.cli.parse_shard_queue.{parse_shard_release_claims}
 use app.cli.shard_ledger_queue_v1.{shard_ledger_queue_dir_with_fallback_v1}
 use app.cli.shard_worker_reap_v1.{shard_worker_confirm_kill_v1, shard_worker_reaped_stopped_v1, parse_shard_reap_v1, PARSE_SHARD_DEATH_GRACE_MS_V1,
@@ -139,7 +142,7 @@ use compiler.driver.driver_build.native_mir_shard.{native_mir_shard_outcome_v1,
 use std.nogc_sync_mut.io.disk_bound.{disk_bound_cap_bytes, disk_bound_keep_newest_prefix_dirs, disk_bound_build_epoch_latch}
 use compiler.driver.driver_build.incremental.{native_build_compiler_identity, native_build_cache_lane}
 use compiler.driver.cache.native_build_environment_identity.{native_build_module_environment_fingerprint_v1}
-use compiler.core.cfg_platform.{cfg_guard_context_identity_v1}
+use compiler.core.cfg_platform.{cfg_guard_context_identity_v1, cfg_detect_os, cfg_detect_arch}
 use compiler.driver.driver_build.native_file_worker_v1.{NATIVE_FILE_WORKERS_ENV_V1, NATIVE_PER_FILE_PIPELINE_DEFAULT_V1, native_file_worker_pool_request_v1,
     NATIVE_FILE_WORKER_QUEUE_ENV_V1, NATIVE_FILE_WORKER_HIR_QUEUE_ENV_V1, NATIVE_FILE_WORKER_OWNER_ENV_V1,
     NativeFileWorkerReceiptV1, native_bootstrap_stage3_per_file_selected_v1, native_unit_pool_pricing_selected_v1,
@@ -157,10 +160,14 @@ use compiler.driver.driver_build.native_file_worker_v1.{NATIVE_FILE_WORKERS_ENV_
     native_file_worker_clamp_parallel_v1,
     CompileInvoker, CompileUnitTaskV1, CompileUnitExitV1, CompileUnitStateV1, CompileUnitHandleV1,
     NATIVE_FILE_WORKER_UNIT_ENV_V1,
-    NATIVE_FILE_UNIT_TLDR_ROOT_ENV_V1, native_file_unit_spawn_tldr_root_v1}
+    NATIVE_FILE_UNIT_TLDR_ROOT_ENV_V1, native_file_unit_spawn_tldr_root_v1,
+    NATIVE_OFFLOAD_REMOTE_ENV_V1, NATIVE_OFFLOAD_MIN_UNIT_BYTES_ENV_V1, NATIVE_OFFLOAD_DEFAULT_MIN_UNIT_BYTES_V1,
+    native_file_worker_unified_route_admitted_v1, native_file_worker_memory_estimate_mib_v1,
+    native_file_worker_effective_parallel_v1}
 use compiler.driver.driver_hir_recovery.{hir_shard_recovery_complete, HIR_SHARD_FORK_OWNER_MARK_V1,
     hir_shard_recovery_crashed_rows_v1}
-use compiler.driver.driver_build.native_file_unit_loop_v1.{native_file_unit_worker_loop_v1}
+use compiler.driver.driver_build.native_file_unit_loop_v1.{native_file_unit_worker_loop_v1,
+    UnitPoolOrderItemV1, native_file_unit_order_by_class_and_bytes_v1}
 use std.nogc_sync_mut.io_runtime.{thread_sleep, env_get_nullable, file_hash_sha256_or_empty}
 use compiler.driver.cache.postbuild_coordinator_v1.{postbuild_record_v1}
 use compiler.driver.driver_build.native_file_worker_v1.{native_file_worker_error_reason_publish_v1, native_file_worker_error_reason_read_v1, native_file_worker_first_error_line_v1, native_file_worker_exit_receipt_publish_v1, native_file_worker_env_failure_receipt_publish_v1}
@@ -170,7 +177,10 @@ use compiler.driver.driver_build.native_file_worker_incremental_v1.{
     FILE_WORKER_INC_DIR_ENV_V1, FILE_WORKER_LINK_PLACED_ENV_V1, FILE_WORKER_INC_PRODUCER_ENV_V1,
     file_worker_inc_receipt_line_v1}
 use compiler.driver.driver_build.native_file_worker_incremental_io_v1.{file_worker_inc_dir_v1, file_worker_inc_producer_v1,
-    file_worker_inc_prepare_v1, file_worker_inc_finish_v1, file_worker_inc_commit_v1}
+    file_worker_inc_prepare_v1, file_worker_inc_finish_v1, file_worker_inc_commit_v1,
+    FileWorkerIncSnapshotV1, FileWorkerIncUnifiedPrepareV1,
+    file_worker_inc_prepare_unified_v1, file_worker_inc_fast_restore_output_v1,
+    file_worker_inc_fast_restore_with_digest_v1, file_worker_inc_source_digest_v1}
 use compiler.driver.driver_ice_boundary.{
     ice_boundary_begin_run, ice_boundary_claim_run, ice_boundary_release_run,
     ice_boundary_dead_worker_modules, ice_boundary_attribute_dead_worker_with_stderr,
@@ -191,7 +201,20 @@ use compiler.driver.driver_build.direct_fast_path_v1.{
     DIRECT_FAST_PATH_ENV_V1, DIRECT_FAST_PATH_ROUTE_IN_PROCESS_V1,
     DIRECT_FAST_PATH_ROUTE_CACHE_HIT_V1,
     direct_fast_path_decide_v1, direct_fast_path_policy_from_env_v1,
+    direct_fast_path_policy_for_unified_pool_v1, direct_fast_path_unified_decide_v1,
     direct_fast_path_requested_threads_from_args_v1
+}
+use compiler.driver.driver_build.unit_action_key_v1.{
+    UnitActionDepV1, UnitActionKeyV1,
+    UnitInventoryPrebuiltPackV1, UnitInventoryEntryV1, UnitInventoryManifestV1,
+    UnitOffloadDispatchUnitV1, UnitOffloadDispatchPlanV1, UnitOffloadReceiptV1,
+    UnitCarbonPackDefV1, UnitPrebuiltSidecarV1, UnitPreDispatchClassV1,
+    unit_action_normalize_path_v1, unit_action_key_new_v1, unit_action_key_digest_v1,
+    unit_canonical_flags_digest_v1, unit_inventory_manifest_new_v1, unit_inventory_manifest_to_sdn_v1,
+    unit_offload_dispatch_plan_new_v1, unit_offload_dispatch_to_sdn_v1,
+    unit_offload_receipt_empty_v1, unit_offload_receipt_to_sdn_v1, unit_offload_receipt_parse_sdn_v1,
+    unit_prebuilt_archive_name_v1, unit_parse_carbon_packs_sdn_v1, unit_find_pack_for_path_v1,
+    unit_parse_prebuilt_sidecar_v1, unit_pre_dispatch_classify_v1
 }
 # PhaseSpanTrackerV1.finish() is called with its defaults spelled out: a Rust seed built
 # before doc/08_tracking/bug/seed_imported_method_const_default_rejected_2026-12-07.md
@@ -621,6 +644,8 @@ pub fn native_build_frontend_cache_dir_for_v1(args: [text], lane: text) -> text:
             return "{args[i + 1]}/{lane_name}/frontend"
         elif a.starts_with("--cache-dir=") and a.len() > 12:
             return "{a.substring(12)}/{lane_name}/frontend"
+        elif native_build_is_value_consuming_flag(a) and i + 1 < args.len():
+            i = i + 1
         i = i + 1
     ""
 
@@ -655,6 +680,22 @@ pub fn native_build_cache_dir_base_for_v1(args: [text], env_cache_dir: text) -> 
 
 fn _native_build_default_inprocess_worker_v1(_args: [text]) -> i64:
     -1
+
+# Only records an unconfirmed join within the single coordinator's scope.
+# The directory itself is owned by the local outer invocation, never by env.
+var _native_build_private_closure_unconfirmed_v1: bool = false
+
+# Whether a worker exit leaves its private-closure join unconfirmed. Decided by
+# the exit status alone: the wrapper's `[TIMEOUT:` marker only means a timeout
+# together with code -1 (same rule as the abnormal-exit report), so worker
+# stderr that merely contains that text must not flip a normal exit.
+pub fn native_build_private_closure_exit_unconfirmed_v1(raw: i64) -> bool:
+    val code = native_build_normalize_exit_code(raw)
+    code == -1 or code == -2 or code == 124
+
+fn native_build_private_closure_note_exit_v1(raw: i64):
+    if native_build_private_closure_exit_unconfirmed_v1(raw):
+        _native_build_private_closure_unconfirmed_v1 = true
 
 var _native_build_inprocess_worker_registered_v1: bool = false
 var _native_build_inprocess_worker_v1: fn([text]) -> i64 = _native_build_default_inprocess_worker_v1
@@ -1236,6 +1277,8 @@ fn run_parse_shards_with_base(base: [text], count: i64, simple_bin: text, timeou
             val (failed_again, unconfirmed_again) = spawn_parse_shards(base, failed, count, simple_bin, timeout_ms, split_flag)
             done = count - failed_again.len()
             live = unconfirmed_again
+    if live.len() > 0:
+        _native_build_private_closure_unconfirmed_v1 = true
     if queue_dir != "":
         native_build_env_restore_v1("SIMPLE_PARSE_SHARD_QUEUE", old_queue)
         if live.len() > 0:
@@ -2144,6 +2187,7 @@ fn native_build_mir_worker_budget_kb_v1() -> i64:
 # one call site). Outside it the coordinator runs the two-pass shard pools even
 # when SIMPLE_FILE_WORKERS=1, and must price and label workers as such.
 var native_build_unit_pool_entered_v1: bool = false
+var _native_build_unified_scope_count_v1: i64 = -1
 
 fn native_build_unit_pool_selected_v1() -> bool:
     native_unit_pool_pricing_selected_v1(native_build_unit_pool_entered_v1,
@@ -2152,14 +2196,17 @@ fn native_build_unit_pool_selected_v1() -> bool:
         env_get("SIMPLE_MIR_SHARDING") ?? "")
 
 fn native_build_pool_mir_worker_budget_kb_v1() -> i64:
-    val modules = native_build_closure_selected_count_v1()
+    val published = native_build_closure_selected_count_v1()
+    val modules = if published > 0: published else: _native_build_unified_scope_count_v1
     if native_build_unit_pool_selected_v1():
         return file_worker_pool_live_unit_mir_budget_kb_v1(modules)
     file_worker_pool_mir_budget_kb_v1(modules, true)
 
 fn native_build_hir_worker_budget_kb_v1() -> i64:
     if native_build_unit_pool_selected_v1():
-        return file_worker_pool_live_unit_hir_budget_kb_v1(native_build_closure_selected_count_v1())
+        val published = native_build_closure_selected_count_v1()
+        val modules = if published > 0: published else: _native_build_unified_scope_count_v1
+        return file_worker_pool_live_unit_hir_budget_kb_v1(modules)
     file_worker_pool_hir_budget_kb_v1()
 
 fn native_build_mir_admission_budget_kb_v1(args: [text]) -> i64:
@@ -2340,6 +2387,8 @@ fn run_mir_shards(args: [text], parallel: i64, simple_bin: text, timeout_ms: i64
     native_build_env_restore_v1("SIMPLE_MIR_SHARD_EXPORT_DIR", old_export_dir)
     if export_dir != "" and run.all_stopped and (env_get("SIMPLE_KEEP_SHARD_LEDGERS") ?? "") != "1":
         val _rm_export = dir_remove_all(export_dir)
+    if not run.all_stopped:
+        _native_build_private_closure_unconfirmed_v1 = true
     val hir_compile_errors = native_mir_shard_hir_compile_errors_recorded_v1(queue_dir)
     val outcome = native_mir_shard_outcome_after_hir_errors_v1(
         native_mir_shard_outcome_v1(run.code, run.failed_modules, run.total_claims, run.all_stopped),
@@ -2457,7 +2506,7 @@ pub fn native_build_focused_capsule_shards_v1(base: [text], args: [text], allow_
         native_build_shard_count_for_closure_v1(
             native_build_focused_capsule_parse_shard_count(args),
             capsule_closure_files, capsule_small_closure_max)
-    if parse_count > 1:
+    if parse_count > 1 and (not allow_mir or not native_bootstrap_stage3_per_file_selected_v1(env_get_nullable(NATIVE_FILE_WORKERS_ENV_V1) ?? NATIVE_PER_FILE_PIPELINE_DEFAULT_V1, env_get(NATIVE_BOOTSTRAP_WHOLE_PROGRAM_ENV_V1) ?? "") or (env_get("SIMPLE_MIR_SHARDING") ?? "") == "0" or (env_get("SIMPLE_PARSE_SHARDING") ?? "") == "1"):
         print "[capsule-shard] parse shards={parse_count}"
         run_parse_shards_with_base(base, parse_count, simple_bin, timeout_ms)
     # The DEFAULT per-file worker pool (explicit SIMPLE_FILE_WORKERS=0 opts out)
@@ -2610,10 +2659,336 @@ pub fn native_build_pool_refusal_message_v1(refusal: text, hir_disabled_by: text
     val route_label = if args.contains("--entry-closure"): "per-file route" else: "positional/per-file route"
     "{refusal} (the {route_label} requires the HIR cache to share lowered HIR across workers; unset SIMPLE_HIR_CACHE=0 to keep the parallel per-file pool, or pass SIMPLE_FILE_WORKERS=0 with --entry-closure or SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 for cache-off compilation)"
 
+pub fn native_build_canonical_rel_path_v1(source_root: text, snapshot_root: text, path: text) -> text:
+    var rel = unit_action_normalize_path_v1(path)
+    val norm_snap = unit_action_normalize_path_v1(snapshot_root)
+    if norm_snap != "" and rel.starts_with(norm_snap + "/"):
+        return rel.substring(norm_snap.byte_len() + 1)
+    val norm_root = unit_action_normalize_path_v1(source_root)
+    if norm_root != "" and rel.starts_with(norm_root + "/"):
+        return rel.substring(norm_root.byte_len() + 1)
+    rel
+
+pub fn native_build_unit_id_from_path_v1(source_root: text, snapshot_root: text, path: text) -> text:
+    var rel = native_build_canonical_rel_path_v1(source_root, snapshot_root, path)
+    if rel.starts_with("src/lib/"):
+        rel = "std." + rel.substring(8)
+    elif rel.starts_with("src/app/"):
+        rel = "app." + rel.substring(8)
+    elif rel.starts_with("src/compiler/"):
+        rel = "compiler." + rel.substring(13)
+    elif rel.starts_with("src/"):
+        rel = rel.substring(4)
+    val rel_bytes = rel.byte_len()
+    if rel.ends_with("/__init__.spl") and rel_bytes >= 12:
+        rel = rel.substring(0, rel_bytes - 12)
+    elif rel.ends_with(".spl") and rel_bytes >= 4:
+        rel = rel.substring(0, rel_bytes - 4)
+    rel.replace("/", ".")
+
+pub fn native_build_resolve_buildrunner_bin_v1(simple_bin: text) -> text:
+    val env_bin = (env_get("SIMPLE_BUILDRUNNER_BIN") ?? "").trim()
+    if env_bin != "" and file_exists(env_bin):
+        return env_bin
+    val is_win = host_is_windows_host()
+    val ext = if is_win: ".exe" else: ""
+    val candidates = ["simple_buildrunner" + ext, "simple-buildrunner" + ext]
+    val norm_self = unit_action_normalize_path_v1(simple_bin)
+    val slash = norm_self.rfind("/")
+    if slash > 0:
+        val bin_dir = norm_self.substring(0, slash)
+        for name in candidates:
+            val p = bin_dir + "/" + name
+            if file_exists(p):
+                return p
+    val path_env = env_get("PATH") ?? ""
+    if path_env != "":
+        val sep = if is_win: ";" else: ":"
+        for dir in path_env.split(sep):
+            val d = dir.trim()
+            if d == "":
+                continue
+            for name in candidates:
+                val p = unit_action_normalize_path_v1(d) + "/" + name
+                if file_exists(p):
+                    return p
+    ""
+
+# reason: offload receipt verification accepts expected unit count bound
+@allow(primitive_api)
+pub fn native_build_verify_offload_receipt_v1(
+        expected_request_digest: text,
+        max_remote_units: i64,
+        receipt: UnitOffloadReceiptV1) -> bool:
+    if expected_request_digest == "" or receipt.request_digest != expected_request_digest:
+        return false
+    if receipt.remote_offload_verified < 0 or receipt.remote_local_fallback_count < 0:
+        return false
+    receipt.remote_offload_verified + receipt.remote_local_fallback_count <= max_remote_units
+
+# reason: external buildrunner subprocess seam accepts millisecond timeout matching native_build_timeout_ms
+@allow(primitive_api)
+pub fn native_build_dispatch_buildrunner_offload_v1(
+        simple_bin: text,
+        dispatch_path: text,
+        receipt_path: text,
+        timeout_ms: i64) -> UnitOffloadReceiptV1?:
+    val br_bin = native_build_resolve_buildrunner_bin_v1(simple_bin)
+    var cmd = ""
+    var cmd_args: [text] = []
+    if br_bin != "":
+        cmd = br_bin
+        cmd_args = ["--offload-dispatch", dispatch_path, "--offload-receipt", receipt_path]
+    elif (env_get("SIMPLE_BUILDRUNNER_SOURCE_FALLBACK") ?? "") == "1" and
+            simple_bin != "" and file_exists("src/app/buildrunner/main.spl"):
+        cmd = simple_bin
+        cmd_args = ["run", "src/app/buildrunner/main.spl", "--",
+            "--offload-dispatch", dispatch_path, "--offload-receipt", receipt_path]
+    else:
+        return None
+    if receipt_path != "" and file_exists(receipt_path):
+        if not file_delete(receipt_path):
+            return None
+    val (_out, _err, rc) = process_run_timeout(cmd, cmd_args, timeout_ms)
+    if rc != 0 or not file_exists(receipt_path):
+        return None
+    match unit_offload_receipt_parse_sdn_v1(file_read(receipt_path)):
+        case Ok(r): Some(r)
+        case Err(_): None
+
+fn native_build_effective_target_triple_v1(args: [text]) -> text:
+    val explicit = focused_native_build_target(args).trim()
+    if explicit != "":
+        return explicit
+    val os = cfg_detect_os()
+    val arch = cfg_detect_arch()
+    val arch_norm = if arch == "amd64": "x86_64" elif arch == "arm64": "aarch64" else: arch
+    if os == "windows":
+        return "{arch_norm}-pc-windows-msvc"
+    if os == "macos" or os == "darwin":
+        return "{arch_norm}-apple-darwin"
+    if os == "freebsd":
+        return "{arch_norm}-unknown-freebsd"
+    if os == "simpleos":
+        return "{arch_norm}-unknown-simpleos"
+    "{arch_norm}-unknown-linux-gnu"
+
+fn _native_build_resolve_prebuilt_packs_v1(
+        target_triple: text,
+        cpu_tier: text,
+        build_profile: text) -> ([UnitCarbonPackDefV1], [text], [UnitInventoryPrebuiltPackV1]):
+    var defs: [UnitCarbonPackDefV1] = []
+    var names: [text] = []
+    var inv_packs: [UnitInventoryPrebuiltPackV1] = []
+    val packs_cfg = "config/build/carbon_lib_packs.sdn"
+    if not file_exists(packs_cfg):
+        return (defs, names, inv_packs)
+    val raw_libs_dir = (env_get_nullable("SIMPLE_CARBON_LIBS_DIR") ?? "").trim()
+    val libs_dir = unit_action_normalize_path_v1(if raw_libs_dir != "": raw_libs_dir else: "build/carbon_libs")
+    val prebuilt_enabled = (env_get("SIMPLE_CARBON_PREBUILT_PACKS") ?? "") == "1" or dir_exists(libs_dir)
+    if not prebuilt_enabled:
+        return (defs, names, inv_packs)
+    match unit_parse_carbon_packs_sdn_v1(file_read(packs_cfg)):
+        case Ok(parsed):
+            for pk in parsed:
+                val arc_name = unit_prebuilt_archive_name_v1(pk.name, pk.semver, target_triple, cpu_tier)
+                val arc_path = "{libs_dir}/{arc_name}"
+                val sidecar_path = "{arc_path}.lib.sdn"
+                if not file_exists(arc_path) or not file_exists(sidecar_path):
+                    continue
+                match unit_parse_prebuilt_sidecar_v1(file_read(sidecar_path)):
+                    case Ok(sc):
+                        if sc.cache_layer != "archive" and sc.cache_layer != "shared":
+                            continue
+                        if sc.name != pk.name or sc.semver != pk.semver:
+                            continue
+                        if sc.abi_major != pk.abi_major or sc.abi_minor != pk.abi_minor:
+                            continue
+                        if sc.triple != "" and target_triple != "" and sc.triple != target_triple:
+                            continue
+                        if sc.cpu_tier != "" and cpu_tier != "" and sc.cpu_tier != cpu_tier:
+                            continue
+                        if sc.build_profile != "" and build_profile != "" and sc.build_profile != build_profile:
+                            continue
+                        if sc.iface_digest == "" or sc.iface_digest == "unknown" or sc.sha256 == "":
+                            continue
+                        val actual_sha = file_hash_sha256_or_empty(arc_path)
+                        if actual_sha == "" or actual_sha != sc.sha256:
+                            continue
+                        defs.push(pk)
+                        names.push(pk.name)
+                        inv_packs.push(UnitInventoryPrebuiltPackV1(
+                            pack: pk.name,
+                            archive_path: arc_path,
+                            archive_sha256: actual_sha,
+                            iface_digest: sc.iface_digest,
+                            spec_facts_digest: sc.spec_facts_digest,
+                            abi_major: pk.abi_major,
+                            abi_minor: pk.abi_minor))
+                    case Err(_):
+                        continue
+        case Err(_):
+            pass
+    (defs, names, inv_packs)
+
+fn native_build_resolve_scope_paths_v1(
+        args: [text],
+        source_root: text,
+        authority: CompilerSourceAuthorityV1) -> ([text], Dict<text, text>, text, text):
+    val (scv_paths, scv_digests, scv_scope_d, scv_inv_d) =
+        match compiler_source_authority_selected_scope_v1(source_root, authority):
+            case Ok((paths, digests, selected_digest, inventory_digest)):
+                (paths, digests, selected_digest, inventory_digest)
+            case Err(_): ([], {}, "", "")
+    if scv_paths.len() > 0:
+        return (scv_paths, scv_digests, scv_scope_d, scv_inv_d)
+    val selection = native_build_entry_and_sources_v1(args)
+    var paths: [text] = []
+    var digests: Dict<text, text> = {}
+    var digest_parts: [text] = []
+    for item in selection:
+        val abs_p = unit_action_normalize_path_v1(path_absolute(item))
+        if abs_p == "":
+            continue
+        if dir_exists(abs_p):
+            for walked in dir_walk(abs_p):
+                val norm_w = unit_action_normalize_path_v1(walked)
+                if norm_w.ends_with(".spl") and not dir_exists(norm_w) and file_exists(norm_w) and not digests.contains_key(norm_w):
+                    val d = file_worker_inc_source_digest_v1(norm_w)
+                    paths.push(norm_w)
+                    digests[norm_w] = d
+                    digest_parts.push(norm_w + "=" + d)
+        elif abs_p.ends_with(".spl") and file_exists(abs_p) and not digests.contains_key(abs_p):
+            val d = file_worker_inc_source_digest_v1(abs_p)
+            paths.push(abs_p)
+            digests[abs_p] = d
+            digest_parts.push(abs_p + "=" + d)
+    if paths.len() == 0:
+        return ([], {}, "", "")
+    val combined = sha256_text(digest_parts.join("\n"))
+    (paths, digests, combined, combined)
+
+fn native_build_build_unit_inventory_and_dispatch_v1(
+        args: [text],
+        source_root: text,
+        snapshot_root: text,
+        selected_scope_paths: [text],
+        selected_source_digests: Dict<text, text>,
+        selected_inventory_digest: text,
+        frontend_tldr_root: text,
+        hir_queue: text,
+        dirty_paths: [text],
+        manifest_path: text,
+        dispatch_path: text) -> (UnitInventoryManifestV1, UnitOffloadDispatchPlanV1):
+    val target_triple = native_build_effective_target_triple_v1(args)
+    val build_profile = build_mode_default_profile_from_args_v1(args, env_get("SIMPLE_BOOTSTRAP_STAGE4") ?? "")
+    val compiler_id = native_build_frontend_identity()
+    val cpu_tier = "generic"
+    val semantic_mode = "checked"
+    val flags_digest = unit_canonical_flags_digest_v1(args)
+    val (pack_defs, _admitted_pack_names, inv_packs) = _native_build_resolve_prebuilt_packs_v1(
+        target_triple, cpu_tier, build_profile)
+    val selection = native_build_entry_and_sources_v1(args)
+    val entry_path = if selection.len() > 0: native_build_canonical_rel_path_v1(source_root, snapshot_root, selection[0]) else: ""
+    val closure_mode = if args.contains("--entry-closure"): "entry-closure" else: "entry-positional"
+    var unit_ids: [text] = []
+    var phys_paths: [text] = []
+    var rel_paths: [text] = []
+    for sp in selected_scope_paths:
+        val norm_sp = unit_action_normalize_path_v1(sp)
+        val rel_sp = native_build_canonical_rel_path_v1(source_root, snapshot_root, norm_sp)
+        if pack_defs.len() > 0 and unit_find_pack_for_path_v1(pack_defs, rel_sp).is_some():
+            continue
+        val uid = native_build_unit_id_from_path_v1(source_root, snapshot_root, norm_sp)
+        unit_ids.push(uid)
+        phys_paths.push(norm_sp)
+        rel_paths.push(rel_sp)
+    var entries: [UnitInventoryEntryV1] = []
+    var idx: i64 = 0
+    while idx < phys_paths.len():
+        val phys_sp = phys_paths[idx]
+        val rel_sp = rel_paths[idx]
+        val uid = unit_ids[idx]
+        val s_digest = if selected_source_digests.contains_key(phys_sp): selected_source_digests[phys_sp] else: file_worker_inc_source_digest_v1(phys_sp)
+        val est_b = if file_exists(phys_sp): file_size_raw(phys_sp) else: 0
+        val src_txt = file_read_nullable(phys_sp) ?? ""
+        val uid_path = uid.replace(".", "/")
+        val has_tldr = frontend_tldr_root != "" and file_exists("{frontend_tldr_root}/{uid_path}.tldrs")
+        val has_hirkey = hir_queue != "" and file_exists("{hir_queue}/{sha256_text(phys_sp)}.hirkey")
+        val cls = unit_pre_dispatch_classify_v1(uid, rel_sp, src_txt, has_tldr, has_hirkey, false, false)
+        val ak = unit_action_key_new_v1(
+            uid, rel_sp, s_digest, compiler_id, target_triple, cpu_tier,
+            build_profile, semantic_mode, flags_digest, cls.forward_facts_digest, [])
+        val action_d = unit_action_key_digest_v1(ak)
+        entries.push(UnitInventoryEntryV1(
+            logical_position: idx,
+            unit_id: uid,
+            source_path: rel_sp,
+            source_digest: s_digest,
+            offload_class: cls.class_name,
+            offloadable: cls.offloadable,
+            has_macro_barrier: cls.has_macro_barrier,
+            has_aop_barrier: cls.has_aop_barrier,
+            has_tldr_fallback: cls.has_tldr_fallback,
+            scc_id: idx,
+            est_bytes: est_b,
+            worker_est_mib: cls.worker_est_mib,
+            tldr_digest: cls.forward_facts_digest,
+            hirkey_digest: if has_hirkey: cls.forward_facts_digest else: "",
+            macro_digest: if cls.has_macro_barrier: cls.forward_facts_digest else: "none",
+            aop_witness_digest: if cls.has_aop_barrier: cls.forward_facts_digest else: "clean",
+            action_digest: action_d,
+            primary_reason: cls.primary_reason))
+        idx = idx + 1
+    var canonical_dirty: [text] = []
+    for dp in dirty_paths:
+        canonical_dirty.push(native_build_canonical_rel_path_v1(source_root, snapshot_root, dp))
+    val manifest = unit_inventory_manifest_new_v1(
+        entry_path, closure_mode, selected_inventory_digest,
+        compiler_id, target_triple, build_profile, inv_packs, entries)
+    val remote_enabled = (env_get(NATIVE_OFFLOAD_REMOTE_ENV_V1) ?? "") == "1" or args.contains("--offload-remote")
+    val min_remote_bytes = (env_get(NATIVE_OFFLOAD_MIN_UNIT_BYTES_ENV_V1) ?? "").to_i64() ?? NATIVE_OFFLOAD_DEFAULT_MIN_UNIT_BYTES_V1
+    val effective_min_bytes = if min_remote_bytes > 0: min_remote_bytes else: NATIVE_OFFLOAD_DEFAULT_MIN_UNIT_BYTES_V1
+    val dispatch_plan = unit_offload_dispatch_plan_new_v1(
+        manifest, manifest_path, cpu_tier, semantic_mode, flags_digest,
+        remote_enabled, effective_min_bytes, canonical_dirty)
+    if manifest_path != "":
+        val _wm = file_atomic_write(manifest_path, unit_inventory_manifest_to_sdn_v1(manifest))
+    if dispatch_path != "":
+        val _wd = file_atomic_write(dispatch_path, unit_offload_dispatch_to_sdn_v1(dispatch_plan))
+    (manifest, dispatch_plan)
+
+# reason: integer module count bound controls in-process inline cutoff eligibility
+@allow(primitive_api)
+fn native_build_inproc_inline_admitted_v1(total_modules: i64) -> bool:
+    val compiled_bootstrap_route =
+        (env_get("SIMPLE_BOOTSTRAP_INTERNAL_NATIVE_BUILD_ROUTING") ?? "") == "1"
+    if not compiled_bootstrap_route or not _native_build_inprocess_worker_registered_v1:
+        return false
+    val small_max = native_build_small_closure_max_v1(env_get("SIMPLE_SHARD_SMALL_CLOSURE_MAX") ?? "")
+    if total_modules < 1 or total_modules > small_max:
+        return false
+    val ice_mode = env_get("SIMPLE_ICE_BOUNDARY") ?? ""
+    val ice_retries = env_get("SIMPLE_ICE_CRASH_RETRIES") ?? ""
+    (ice_mode == "" or ice_mode == "off" or ice_mode == "0") and
+        (env_get("SIMPLE_ICE_DIR") ?? "") == "" and
+        (env_get("SIMPLE_COMPILE_FAIL_FAST") ?? "") != "1" and
+        (env_get("SIMPLE_ICE_INJECT_MODULE") ?? "") == "" and
+        (ice_retries == "" or ice_retries == "0") and
+        (env_get("SIMPLE_NO_STUB_FALLBACK") ?? "") != "1" and
+        (env_get("SIMPLE_NATIVE_FORCE_SUBPROCESS") ?? "") != "1"
+
 fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout_ms: i64) -> text:
     # Admission-only argv: an unrequested thread count defaults to live host
     # effective CPUs (bounded by cgroup quota and host config). Children keep
     # the original argv.
+    val source_root = compile_source_inventory_plain_checkout_v1(path_absolute("."))
+    val authority = compiler_source_authority_open_published_v1(source_root)
+    val (selected_scope_paths, selected_source_digests,
+            selected_scope_digest, selected_inventory_digest) =
+        native_build_resolve_scope_paths_v1(args, source_root, authority)
+    val snapshot_root = if authority.valid: authority.snapshot.snapshot_root else: ""
+    _native_build_unified_scope_count_v1 = selected_scope_paths.len()
     var admit_args = args
     val pool_hir_kb = native_build_hir_worker_budget_kb_v1()
     val pool_mir_kb = native_build_pool_mir_worker_budget_kb_v1()
@@ -2652,11 +3027,13 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
         val full_refusal = native_build_pool_refusal_message_v1(refusal, hir_disabled_by, args)
         eprint full_refusal
         _shard_aggregate_fail_reason_v1 = full_refusal
+        _native_build_unified_scope_count_v1 = -1
         return "fail"
     val hir_queue = shard_ledger_queue_dir(args, "queue", "hir-shard")
     val mir_queue = shard_ledger_queue_dir(args, "mir-queue", "mir-shard")
     if hir_queue == "" or mir_queue == "":
         eprint "error: per-file worker pool ledger directory unavailable; no fallback"
+        _native_build_unified_scope_count_v1 = -1
         return "fail"
     val old_hir_queue = native_build_env_saved_v1(NATIVE_FILE_WORKER_HIR_QUEUE_ENV_V1)
     if not env_set(NATIVE_FILE_WORKER_HIR_QUEUE_ENV_V1, hir_queue):
@@ -2664,6 +3041,7 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
             val _rm_hir = dir_remove_all(hir_queue)
             val _rm_mir = dir_remove_all(mir_queue)
         eprint "error: per-file worker pool could not publish the HIR queue; no fallback"
+        _native_build_unified_scope_count_v1 = -1
         return "fail"
     print "[file-worker] workers={parallel} hir_ledger={hir_queue} mir_ledger={mir_queue}"
     # P-E incremental: reuse cached objects for modules the planner keeps.
@@ -2673,31 +3051,26 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
     val inc_producer = file_worker_inc_producer_v1(
         native_build_cache_scope_key(nil, nil, [], 0, native_build_frontend_identity()), args)
     val inc_dir = if inc_output == "": "" else: file_worker_inc_dir_v1(machine_cache_root(), inc_producer, path_absolute(inc_output))
-    val source_root = compile_source_inventory_plain_checkout_v1(path_absolute("."))
-    val authority = compiler_source_authority_open_published_v1(source_root)
-    val (selected_scope_paths, selected_source_digests,
-            selected_scope_digest, selected_inventory_digest) =
-        match compiler_source_authority_selected_scope_v1(source_root, authority):
-            case Ok((paths, digests, selected_digest, inventory_digest)):
-                (paths, digests, selected_digest, inventory_digest)
-            case Err(_): ([], {}, "", "")
     parallel = native_file_worker_clamp_parallel_v1(parallel, selected_scope_paths.len())
     val frontend_env = env_get("SIMPLE_FRONTEND_CACHE_DIR") ?? ""
     val frontend = if frontend_env != "": frontend_env else: native_build_frontend_cache_dir_arg(args)
     val frontend_tldr_root = if frontend != "": frontend + "/tldr" else: ""
-    val (reuse_path, reused) = file_worker_inc_prepare_v1(inc_dir, inc_producer,
+    val unified_prep = file_worker_inc_prepare_unified_v1(inc_dir, inc_producer,
         selected_scope_paths, selected_source_digests,
-        selected_scope_digest, selected_inventory_digest, frontend_tldr_root)
+        selected_scope_digest, selected_inventory_digest, frontend_tldr_root,
+        inc_output, FileWorkerIncSnapshotV1())
+    val reuse_path = unified_prep.prepare.reuse_path
+    val reused = unified_prep.reused_paths.len()
     val total_scope_modules = selected_scope_paths.len()
-    val dirty_scope_modules = if total_scope_modules > reused: total_scope_modules - reused else: 0
-    if total_scope_modules > 0 and dirty_scope_modules <= 1 and
-            (env_get(NATIVE_FILE_WORKERS_ENV_V1) ?? "").trim() != "1" and requested <= 1:
+    val dirty_scope_modules = unified_prep.dirty_paths.len()
+    val remote_requested = (env_get(NATIVE_OFFLOAD_REMOTE_ENV_V1) ?? "") == "1" or args.contains("--offload-remote")
+    if total_scope_modules > 0 and dirty_scope_modules <= 1 and not remote_requested:
         val fp_req = DirectFastPathRequestV1(
             total_modules: total_scope_modules,
             reused_modules: reused,
             dirty_modules: dirty_scope_modules,
-            dirty_bytes: 0,
-            cached_output_present: inc_output != "" and file_exists(inc_output),
+            dirty_bytes: unified_prep.dirty_bytes,
+            cached_output_present: unified_prep.cached_output_valid,
             explicit_file_workers_env: env_get(NATIVE_FILE_WORKERS_ENV_V1) ?? "",
             whole_program_env: env_get(NATIVE_BOOTSTRAP_WHOLE_PROGRAM_ENV_V1) ?? "",
             requested_threads: direct_fast_path_requested_threads_from_args_v1(args),
@@ -2708,13 +3081,25 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
             profile: build_mode_default_profile_from_args_v1(args, env_get("SIMPLE_BOOTSTRAP_STAGE4") ?? ""),
             was_direct_active: true
         )
-        var fp_policy = direct_fast_path_policy_from_env_v1()
-        if (env_get("SIMPLE_DIRECT_FAST_PATH_MAX_MODULES") ?? "").trim() == "":
-            fp_policy.small_closure_max_modules = 1
-        val fp_decision = direct_fast_path_decide_v1(fp_req, fp_policy)
-        if not fp_decision.use_worker_pool and
-                (fp_decision.route == DIRECT_FAST_PATH_ROUTE_IN_PROCESS_V1 or
-                 fp_decision.route == DIRECT_FAST_PATH_ROUTE_CACHE_HIT_V1):
+        val fp_policy = direct_fast_path_policy_for_unified_pool_v1()
+        val can_inline_inproc = native_build_inproc_inline_admitted_v1(total_scope_modules)
+        val explicit_pool_force = ((env_get(NATIVE_FILE_WORKERS_ENV_V1) ?? "").trim() == "1" and dirty_scope_modules > 0) or
+            (dirty_scope_modules > 0 and not can_inline_inproc)
+        val fp_decision = direct_fast_path_unified_decide_v1(fp_req, fp_policy, explicit_pool_force)
+        if not fp_decision.use_worker_pool and fp_decision.route == DIRECT_FAST_PATH_ROUTE_CACHE_HIT_V1:
+            if file_worker_inc_fast_restore_with_digest_v1(inc_dir, inc_output, unified_prep.cached_output_digest):
+                print "[file-worker] direct-fast-path route={fp_decision.route} dirty=0/{total_scope_modules}; output restored"
+                env_set(FILE_WORKER_INC_DIR_ENV_V1, inc_dir)
+                env_set(FILE_WORKER_INC_PRODUCER_ENV_V1, inc_producer)
+                env_set(FILE_WORKER_LINK_PLACED_ENV_V1, "1")
+                native_build_env_restore_v1(NATIVE_FILE_WORKER_HIR_QUEUE_ENV_V1, old_hir_queue)
+                if reuse_path != "":
+                    val _drop_fp = file_delete(reuse_path)
+                if (env_get("SIMPLE_KEEP_SHARD_LEDGERS") ?? "") != "1":
+                    val _rm_hir_fp = dir_remove_all(hir_queue)
+                    val _rm_mir_fp = dir_remove_all(mir_queue)
+                return ""
+        if not fp_decision.use_worker_pool and fp_decision.route == DIRECT_FAST_PATH_ROUTE_IN_PROCESS_V1:
             print "[file-worker] direct-fast-path route={fp_decision.route} dirty={dirty_scope_modules}/{total_scope_modules}; inline cutoff active"
             native_build_env_restore_v1(NATIVE_FILE_WORKER_HIR_QUEUE_ENV_V1, old_hir_queue)
             if reuse_path != "":
@@ -2723,6 +3108,53 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
                 val _rm_hir_fp = dir_remove_all(hir_queue)
                 val _rm_mir_fp = dir_remove_all(mir_queue)
             return ""
+    val manifest_sdn_path = "{mir_queue}/unit_inventory_manifest.sdn"
+    val dispatch_sdn_path = "{mir_queue}/unit_offload_dispatch.sdn"
+    val receipt_sdn_path = "{mir_queue}/unit_offload_receipt.sdn"
+    val (_unit_manifest, dispatch_plan) = native_build_build_unit_inventory_and_dispatch_v1(
+        args, source_root, snapshot_root, selected_scope_paths, selected_source_digests,
+        selected_inventory_digest, frontend_tldr_root, hir_queue,
+        unified_prep.dirty_paths, manifest_sdn_path, dispatch_sdn_path)
+    val dominant_class = if dispatch_plan.pure_ordinary_count > 0 and
+            dispatch_plan.macro_barrier_count == 0 and
+            dispatch_plan.aop_weave_count == 0 and
+            dispatch_plan.tldr_fallback_count == 0:
+        "PURE_ORDINARY_OFFLOAD"
+    else:
+        "TLDR_FALLBACK_LOCAL"
+    val class_parallel = native_file_worker_effective_parallel_v1(
+        bounded_cpus, requested, admit_avail_kb, host_capacity_reserve_kib_v1(cap_probe),
+        -1, dominant_class, dispatch_plan.total_dirty_units)
+    if class_parallel > parallel and dominant_class == "PURE_ORDINARY_OFFLOAD" and requested <= 0:
+        parallel = native_file_worker_clamp_parallel_v1(class_parallel, selected_scope_paths.len())
+    var offload_receipt = unit_offload_receipt_empty_v1(dispatch_plan.request_digest)
+    offload_receipt.total_units = _unit_manifest.units.len()
+    offload_receipt.prebuilt_packs_admitted = _unit_manifest.prebuilt_packs.len()
+    offload_receipt.pure_ordinary_offload_count = dispatch_plan.pure_ordinary_count
+    offload_receipt.macro_barrier_local_count = dispatch_plan.macro_barrier_count
+    offload_receipt.aop_weave_local_count = dispatch_plan.aop_weave_count
+    offload_receipt.tldr_fallback_local_count = dispatch_plan.tldr_fallback_count
+    if remote_requested and dispatch_plan.remote_offload_count > 0:
+        offload_receipt.remote_offload_attempted = dispatch_plan.remote_offload_count
+        match native_build_dispatch_buildrunner_offload_v1(simple_bin, dispatch_sdn_path, receipt_sdn_path, timeout_ms):
+            case Some(remote_r):
+                if native_build_verify_offload_receipt_v1(
+                        dispatch_plan.request_digest, dispatch_plan.remote_offload_count, remote_r):
+                    offload_receipt.remote_offload_verified = remote_r.remote_offload_verified
+                    offload_receipt.remote_local_fallback_count = remote_r.remote_local_fallback_count
+                    offload_receipt.cas_hits_zero_copy = remote_r.cas_hits_zero_copy
+                    offload_receipt.payload_writes_on_hit = remote_r.payload_writes_on_hit
+                    offload_receipt.verified_unit_ids = remote_r.verified_unit_ids
+                    offload_receipt.fallback_unit_ids = remote_r.fallback_unit_ids
+                else:
+                    # Fail closed on request_digest or unit count mismatch.
+                    offload_receipt.remote_local_fallback_count = dispatch_plan.remote_offload_count
+            case None:
+                offload_receipt.remote_local_fallback_count = dispatch_plan.remote_offload_count
+    val _wr_rcp = file_atomic_write(receipt_sdn_path, unit_offload_receipt_to_sdn_v1(offload_receipt))
+    # Note (CO-W4 seam): run_ledger_shards schedules dirty local units; CO-W4 will consume
+    # offload_receipt.verified_unit_ids + ObjectHandoffDescriptorV1 so verified remote units skip local emit.
+    print "[file-worker] unit-dispatch total={dispatch_plan.total_dirty_units} pure={dispatch_plan.pure_ordinary_count} macro={dispatch_plan.macro_barrier_count} aop={dispatch_plan.aop_weave_count} tldr={dispatch_plan.tldr_fallback_count} remote={dispatch_plan.remote_offload_count}"
     val old_reuse = native_build_env_saved_v1(FILE_WORKER_REUSE_ENV_V1)
     env_set(FILE_WORKER_REUSE_ENV_V1, reuse_path)
     val run = run_ledger_shards("file-worker", "--file-worker", NATIVE_FILE_WORKER_QUEUE_ENV_V1,
@@ -2958,6 +3390,8 @@ fn run_mir_shard_export_summaries(base: [text], queue_dir: text, simple_bin: tex
     var stopped = shard_worker_reaped_stopped_v1(pid, code)
     if pid > 0 and code == -2:
         stopped = shard_worker_confirm_kill_v1(pid, process_kill(pid))
+    if pid > 0 and not stopped:
+        _native_build_private_closure_unconfirmed_v1 = true
     val manifest = "{export_dir}/manifest"
     if code != 0 or not stopped or not file_exists(manifest):
         if stopped:
@@ -3041,6 +3475,7 @@ pub fn native_build_relaunch_past_ice_crashes(worker_bin: text, relaunch_args: [
     env_set("SIMPLE_ICE_SKIP_MODULES", skip_after)
     ice_boundary_begin_run()
     val (next_stdout, next_stderr, next_code) = process_run_timeout_live(worker_bin, relaunch_args, timeout_ms)
+    native_build_private_closure_note_exit_v1(next_code as i64)
     native_build_relaunch_past_ice_crashes(worker_bin, relaunch_args, timeout_ms,
         retries_left - 1, next_stdout, next_stderr, next_code)
 
@@ -3186,18 +3621,56 @@ fn run_native_build_worker_inner(raw_args: [text], lease: NativeCacheLease) -> i
         case Err(reason):
             eprint "SCV-E-ADMISSION: " + reason
             return 1
+    val no_cache_request = not tldr_imports_enabled_v1() and
+        native_build_inherited_worker_payload_requires_v1(request.args, false) and
+        ((native_build_frontend_cache_dir_arg(request.args) == "" and
+          (env_get("SIMPLE_FRONTEND_CACHE_DIR") ?? "") == "") or
+         (env_get("SIMPLE_FRONTEND_CACHE") ?? "") == "0") and
+        (env_get("SIMPLE_NATIVE_BUILD_WORKER") ?? "") != "1"
+    val private_parent = if no_cache_request:
+        match native_build_private_closure_parent_v1():
+            case Ok(path): path
+            case Err(reason):
+                eprint "error: private closure transport unavailable: {reason}"
+                return 1
+    else:
+        ""
+    if private_parent != "":
+        print "[parse-closure] private transport={private_parent}"
+    val grouped_scope = (env_get("SIMPLE_NATIVE_GROUP_RESULT") ?? "") != ""
+    val borrowed_transport = native_build_closure_transport_save_v1()
+    val prior_unconfirmed = _native_build_private_closure_unconfirmed_v1
+    _native_build_private_closure_unconfirmed_v1 = false
     val old_inner_scv_mode = native_build_env_saved_v1("SIMPLE_SCV_MODE")
     if request.native_scv:
         env_set("SIMPLE_SCV_MODE", "native")
-    val inner_exit = _run_native_build_worker_request_v1(raw_args, lease, request, route_config_start_ms)
+    val inner_exit = _run_native_build_worker_request_v1(raw_args, lease, request, route_config_start_ms, private_parent)
     native_build_env_restore_v1("SIMPLE_SCV_MODE", old_inner_scv_mode)
+    val all_stopped = not _native_build_private_closure_unconfirmed_v1
+    _native_build_private_closure_unconfirmed_v1 = prior_unconfirmed
+    if private_parent != "" or grouped_scope:
+        val owned_request = env_get("SIMPLE_PARSE_CLOSURE_REQUEST") ?? ""
+        # The grouped branch bypasses normal final-worker teardown. Retire only
+        # a request it published itself, never an inherited parent request.
+        if grouped_scope and private_parent == "" and owned_request != "" and
+                owned_request != (borrowed_transport.request ?? ""):
+            if all_stopped:
+                val _retired = native_build_parse_closure_retire_request_v1(owned_request)
+            else:
+                eprint "[parse-closure] retained grouped request={owned_request} all_stopped=false"
+        native_build_closure_transport_restore_v1(borrowed_transport)
+        if private_parent != "" and not native_build_private_closure_finish_v1(private_parent, all_stopped):
+            eprint "error: private closure transport cleanup failed: {private_parent}"
+            return 1
+        if not all_stopped: return 1
     inner_exit
 
 fn _run_native_build_worker_request_v1(
     raw_args: [text],
     lease: NativeCacheLease,
     request: NativeBuildAuthorityRequestV1,
-    route_config_start_ms: i64
+    route_config_start_ms: i64,
+    private_closure_parent: text
 ) -> i64:
     val phase_spans_enabled = (env_get("SIMPLE_PHASE_PROFILE") ?? "") == "1"
     var phase_tracker = if phase_spans_enabled: Some(PhaseSpanTrackerV1.start("native-build")) else: None
@@ -3330,11 +3803,25 @@ fn _run_native_build_worker_request_v1(
     # A grouped request has one private result file owned by the compiler
     # child. It must never enter the ordinary warm-artifact or parse/HIR shard
     # paths: those paths assume one linked binary and can restore a stale one.
+    val frontend_cache_dir = native_build_frontend_cache_dir_arg(args)
     val grouped_result = env_get("SIMPLE_NATIVE_GROUP_RESULT") ?? ""
     if grouped_result != "":
         if file_exists(grouped_result) and not file_delete(grouped_result):
             eprint "error: grouped native result path is not fresh"
             return 1
+        # Grouped compilation deliberately skips the warm/shard pipeline, but
+        # the fixed child still consumes the parent's exact closure authority.
+        if native_build_closure_drop_prepublished_v1(request.refresh, false):
+            eprint "error: stale grouped parse closure request could not be cleared"
+            return 1
+        if not tldr_imports_enabled_v1():
+            match native_build_closure_publish_once_v1(args, frontend_cache_dir,
+                    policy.handoff.policy_digest, simple_bin, library_policy.mode,
+                    selected_compiler, private_closure_parent):
+                case Ok(_): pass
+                case Err(reason):
+                    eprint "error: " + reason
+                    return 1
         val prior_worker = native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_WORKER")
         env_set("SIMPLE_BINARY", simple_bin)
         env_set("SIMPLE_NATIVE_BUILD_WORKER", "1")
@@ -3344,6 +3831,7 @@ fn _run_native_build_worker_request_v1(
         val (group_stdout, group_stderr, group_code) =
             process_run_timeout_live(simple_bin, worker_args,
                 native_build_timeout_ms(args))
+        native_build_private_closure_note_exit_v1(group_code as i64)
         native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_WORKER", prior_worker)
         if group_code != 0:
             eprint "error: grouped native child exited {group_code}"
@@ -3359,7 +3847,6 @@ fn _run_native_build_worker_request_v1(
     # child it spawns) inherit a runnable SIMPLE_BINARY instead of re-deriving
     # an empty one.
     env_set("SIMPLE_BINARY", simple_bin)
-    val frontend_cache_dir = native_build_frontend_cache_dir_arg(args)
     if frontend_cache_dir != "":
         env_set("SIMPLE_FRONTEND_CACHE_DIR", frontend_cache_dir)
     val old_worker_marker = native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_WORKER")
@@ -3415,14 +3902,15 @@ fn _run_native_build_worker_request_v1(
     # --refresh-source-authority replaced the authority above, so a request
     # prepublished (bootstrap_main) under the pre-refresh authority can no
     # longer admit. Drop it; this coordinator republishes after the refresh.
-    if native_build_closure_drop_prepublished_v1(request.refresh):
+    if native_build_closure_drop_prepublished_v1(request.refresh, private_closure_parent == ""):
         eprint "error: stale parse closure request could not be cleared"
         native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_WORKER", old_worker_marker)
         native_build_env_restore_v1(NATIVE_BUILD_WARM_CANDIDATE_ENV, old_warm_candidate)
         return 1
     if not tldr_imports_enabled_v1():
         val _closure_reused = match native_build_closure_publish_once_v1(args, frontend_cache_dir,
-                policy.handoff.policy_digest, simple_bin, library_policy.mode, selected_compiler):
+                policy.handoff.policy_digest, simple_bin, library_policy.mode, selected_compiler,
+                private_closure_parent):
             case Ok(value): value
             case Err(reason):
                 eprint "error: " + reason
@@ -3439,13 +3927,50 @@ fn _run_native_build_worker_request_v1(
     # each shard process reuses the preloaded closure without re-walking
     # load_sources before claiming a unit; a tiny closure still runs faster
     # in process.
+    val old_mir_link = native_build_env_saved_v1("SIMPLE_MIR_SHARD_LINK")
+    val old_mir_export_dir = native_build_env_saved_v1("SIMPLE_MIR_SHARD_EXPORT_DIR")
+    var unified_inline_skip_shards = false
+    if (not shard_child and not native_build_manifest_requested(args) and
+            (env_get("SIMPLE_MIR_SHARD_LINK") ?? "") == "" and
+            native_file_worker_unified_route_admitted_v1(
+                native_build_has_entry(args),
+                env_get(NATIVE_BOOTSTRAP_WHOLE_PROGRAM_ENV_V1) ?? "",
+                env_get_nullable(NATIVE_FILE_WORKERS_ENV_V1) ?? NATIVE_PER_FILE_PIPELINE_DEFAULT_V1,
+                env_get("SIMPLE_MIR_SHARDING") ?? "")):
+        val unified_result = native_build_focused_capsule_shards_v1(forwarded_args, args, true)
+        if unified_result == "fail":
+            native_build_env_restore_v1("SIMPLE_MIR_SHARD_LINK", old_mir_link)
+            native_build_env_restore_v1("SIMPLE_MIR_SHARD_EXPORT_DIR", old_mir_export_dir)
+            native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_WORKER", old_worker_marker)
+            native_build_env_restore_v1(NATIVE_BUILD_WARM_CANDIDATE_ENV, old_warm_candidate)
+            val fail_why = native_build_shard_aggregate_fail_reason_v1()
+            if fail_why != "":
+                eprint "error: " + fail_why
+            return 1
+        if unified_result != "":
+            if not env_set("SIMPLE_MIR_SHARD_LINK", unified_result):
+                native_build_env_restore_v1("SIMPLE_MIR_SHARD_LINK", old_mir_link)
+                native_build_env_restore_v1("SIMPLE_MIR_SHARD_EXPORT_DIR", old_mir_export_dir)
+                native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_WORKER", old_worker_marker)
+                native_build_env_restore_v1(NATIVE_BUILD_WARM_CANDIDATE_ENV, old_warm_candidate)
+                eprint "error: unified unit pool link ledger environment could not be installed"
+                return 1
+        else:
+            unified_inline_skip_shards = true
     val presealed_mir_link = (env_get("SIMPLE_MIR_SHARD_LINK") ?? "") != ""
-    val closure_files = native_build_closure_selected_count_v1()
+    val published_closure_files = native_build_closure_selected_count_v1()
+    val closure_files = if published_closure_files > 0:
+        published_closure_files
+    elif unified_inline_skip_shards and _native_build_unified_scope_count_v1 > 0:
+        _native_build_unified_scope_count_v1
+    else:
+        published_closure_files
+    _native_build_unified_scope_count_v1 = -1
     val small_closure_max = native_build_small_closure_max_v1(
         env_get("SIMPLE_SHARD_SMALL_CLOSURE_MAX") ?? "")
-    val small_closure_skip_shards = not presealed_mir_link and
+    val small_closure_skip_shards = unified_inline_skip_shards or (not presealed_mir_link and
         closure_files >= 1 and closure_files <= small_closure_max and
-        (env_get("SIMPLE_MIR_SELECTIVE") ?? "") != "1"
+        (env_get("SIMPLE_MIR_SELECTIVE") ?? "") != "1")
     val requested_parse_shards = if small_closure_skip_shards: 0 else: native_build_parse_shard_count(args)
     val shard_count = if presealed_mir_link or small_closure_skip_shards: 0 else: native_build_shard_count_for_closure_v1(
         requested_parse_shards, closure_files, small_closure_max)
@@ -3499,6 +4024,8 @@ fn _run_native_build_worker_request_v1(
             return 1
         val hir_run = native_build_hir_ledger_run_v1(forwarded_args, hir_shard_count, simple_bin, native_build_timeout_ms(args))
         val hir_result = hir_run.code
+        if not hir_run.all_stopped:
+            _native_build_private_closure_unconfirmed_v1 = true
         var hir_fail_msg = ""
         if native_build_hir_refusal_runs_serial_v1(hir_result, hir_run.refused_before_spawn, hir_sharding):
             # The pool only warms the HIR cache and never started: no claim,
@@ -3525,8 +4052,6 @@ fn _run_native_build_worker_request_v1(
     # MIR + codegen in bounded worker processes (opt-in SIMPLE_MIR_SHARDING=1).
     # On aggregate PASS the final worker links from the ledger and lowers
     # nothing; any failed module blocks the final worker entirely.
-    val old_mir_link = native_build_env_saved_v1("SIMPLE_MIR_SHARD_LINK")
-    val old_mir_export_dir = native_build_env_saved_v1("SIMPLE_MIR_SHARD_EXPORT_DIR")
     val requested_mir_parallel = if presealed_mir_link or small_closure_skip_shards: 0 else: native_build_mir_shard_parallel(args, closure_files)
     # A refusal (< 0) stays a refusal; only an admitted fan-out is clamped.
     val mir_shard_parallel = if presealed_mir_link or small_closure_skip_shards: 0 elif requested_mir_parallel < 0: requested_mir_parallel else: native_build_shard_count_for_closure_v1(requested_mir_parallel, closure_files, small_closure_max)
@@ -3658,6 +4183,7 @@ fn _run_native_build_worker_request_v1(
             if phase_profile_sink != "":
                 val _ = file_append(phase_profile_sink, "native-build:worker-launch\n")
             val (attempt_stdout, attempt_stderr, attempt_code) = process_run_timeout_live(simple_bin, worker_args, worker_timeout_ms)
+            native_build_private_closure_note_exit_v1(attempt_code as i64)
             val (relaunch_stdout, relaunch_stderr, relaunch_code) = native_build_relaunch_past_ice_crashes(
                 simple_bin, worker_args, worker_timeout_ms,
                 ice_crash_retry_budget(), attempt_stdout, attempt_stderr, attempt_code)
@@ -3711,7 +4237,7 @@ fn _run_native_build_worker_request_v1(
     # (every reader uses `?? ""`, so unset is the same "no request").
     # Retire the coordinator's completed closure-request-* directory right before
     # unsetting SIMPLE_PARSE_CLOSURE_REQUEST (unless SIMPLE_KEEP_CLOSURE_REQUEST == "1").
-    if not shard_child_run:
+    if not shard_child_run and private_closure_parent == "":
         val _retired = native_build_parse_closure_retire_request_v1("")
     env_unset("SIMPLE_PARSE_CLOSURE_REQUEST")
     env_unset("SIMPLE_PARSE_CLOSURE_REQUEST_DIGEST")
@@ -3966,7 +4492,8 @@ fn native_build_has_entry(args: [text]) -> bool:
 # silent re-walk. Must run after the source-authority step.
 pub fn native_build_closure_publish_once_v1(args: [text], frontend_cache_dir: text,
         policy_digest: text, simple_bin: text, library_mode: text,
-        selected_compiler: NativeBuildSelectedCompilerV1? = None) -> Result<bool, text>:
+        selected_compiler: NativeBuildSelectedCompilerV1? = None,
+        private_closure_parent: text = "") -> Result<bool, text>:
     # Publisher marks itself and descendants consumers; SIMPLE_*_SHARD is set
     # inside the child (compile_targets), too late to be the only signal.
     val closure_child = (env_get(NATIVE_BUILD_PARSE_CLOSURE_CONSUMER_ENV_V1) ?? "") == "1" or
@@ -3974,10 +4501,14 @@ pub fn native_build_closure_publish_once_v1(args: [text], frontend_cache_dir: te
         env_get("SIMPLE_HIR_SHARD") ?? "", env_get("SIMPLE_MIR_SHARD") ?? "")
     # The bootstrap capsule's stage3 process route passes its cache via
     # SIMPLE_FRONTEND_CACHE_DIR rather than --cache-dir.
-    var closure_request_dir = frontend_cache_dir
+    var closure_request_dir = private_closure_parent
+    if closure_request_dir == "":
+        closure_request_dir = frontend_cache_dir
     if closure_request_dir == "":
         closure_request_dir = env_get("SIMPLE_FRONTEND_CACHE_DIR") ?? ""
-    val closure_publication_expected = args.contains("--entry-closure") and closure_request_dir != ""
+    val closure_publication_expected = native_build_inherited_worker_payload_requires_v1(args, false)
+    if closure_publication_expected and not closure_child and closure_request_dir == "":
+        return Err("private closure transport was not allocated by the coordinator")
     val inherited_request = env_get("SIMPLE_PARSE_CLOSURE_REQUEST") ?? ""
     val inherited_digest = env_get("SIMPLE_PARSE_CLOSURE_REQUEST_DIGEST") ?? ""
     val selection = native_build_entry_and_sources_v1(args)
@@ -4047,9 +4578,14 @@ pub fn native_build_closure_selected_count_v1() -> i64:
             -1
 
 # True only when clearing was needed (refresh) and failed.
-pub fn native_build_closure_drop_prepublished_v1(refresh: bool) -> bool:
+# reason: transport refresh and ownership flags describe the existing coordinator protocol
+@allow(primitive_api)
+pub fn native_build_closure_drop_prepublished_v1(refresh: bool, retire_installed: bool = true) -> bool:
     if not refresh: return false
-    val _retired = native_build_parse_closure_retire_request_v1("")
+    # A scoped borrower must detach before refreshing, not recursively delete
+    # the authority that its outer invocation will restore.
+    if retire_installed:
+        val _retired = native_build_parse_closure_retire_request_v1("")
     val a = env_set("SIMPLE_PARSE_CLOSURE_REQUEST", "")
     val b = env_set("SIMPLE_PARSE_CLOSURE_REQUEST_DIGEST", "")
     val c = env_set(NATIVE_BUILD_PARSE_CLOSURE_CONSUMER_ENV_V1, "")

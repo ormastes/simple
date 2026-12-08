@@ -5,7 +5,7 @@
 - **inferred**: reproduction needs a Linux host with a GPU, RenderDoc, and/or Electron/Chrome Vulkan backing. This triage host is Windows with no such lane, and `bin/simple` here is the Rust seed (v1.0.0-rc.1), not the self-hosted binary these evidence gates are written against.
 - **inferred**: "does not run on Windows" is not evidence of a fix, so no closure is claimed. The gate remains blocked until re-run on the Linux evidence lane.
 
-Status: fix-implemented-verification-pending
+Status: wait-verify
 waiting-for: live GPU host + self-hosted runtime verification of check-production-gui-font-offload-evidence.shs
 Date: 2026-06-23
 Area: GUI/web renderer parity, Engine2D font offload
@@ -88,3 +88,7 @@ Re-verified on Linux aarch64 (`NVIDIA GB10`, driver `580.173.02`):
 - `sh scripts/check/check-cuda-generated-2d-readback.shs` (live): exit 1 (`cuda_generated_2d_readback_status=unavailable`, `reason=cuda-driver-compile-failed`; PTX artifact compiled & verified via `nvcc`).
 - `sh scripts/check/check-production-gui-font-offload-evidence.shs`: exit 1 (`production_gui_font_offload_status=unavailable`, `reason=simple-bin-forbidden`, `simple_bin_source=repo-self-hosted-fallback-rust-seed-forbidden`).
 - Status remains `fix-implemented-verification-pending` (requires deployed pure-Simple self-hosted binary + live GPU CUDA driver compile/readback).
+
+## 2026-12-08 ARM64 Linux verification (A3-V2)
+
+- **Status:** `wait-verify` — provenance contract PASS, `check-cuda-generated-2d-readback.shs --self-test` PASS, all 4 engine2d specs PASS (4/4, 8/8, 7/7, 2/2); live `check-production-gui-font-offload-evidence.shs` exits 1 (`simple-bin-missing`); awaits self-hosted binary + live GPU CUDA readback.

@@ -445,3 +445,49 @@ describe "Condition analysis - Option probe calls":
         step("Verify: prevention cases produce no facts")
         expect(analyze_condition(probe_call(10, "len"), env_lookup).len()).to_equal(0)
         expect(analyze_condition(probe_call(13, "is_none"), env_lookup).len()).to_equal(0)
+
+# ============================================================================
+# Negated presence guards: `if not x.?: return` / `if not (x != nil): return`
+# Bug: doc/08_tracking/bug/seed_interp_glob_evicts_selective_import_and_option_arg_unchecked_2026-12-08.md
+# ============================================================================
+
+fn named_var_expr(sym_id: i64, name: text) -> HirExpr:
+    expr_of(HirExprKind.NamedVar(symbol: SymbolId.new(sym_id), name: name))
+
+describe "Condition analysis - negated presence guards":
+    it "not x.? yields the x-is-nil fact without narrowing the then-branch":
+        step("Verify: not x.? keeps the optional type in the then-branch")
+        val facts = analyze_condition(not_expr(exists_expr(var_expr(30))), env_lookup)
+        expect(facts.len()).to_equal(1)
+        expect(cond_tag(facts[0].condition)).to_equal("NilCheckNeg")
+        expect(type_tag(facts[0].narrowed_type)).to_equal("text?")
+
+    it "early return on not x.? promotes x to the payload type afterwards":
+        step("Verify: negate_facts of not x.? narrows to the payload")
+        val promoted = negate_facts(analyze_condition(not_expr(exists_expr(var_expr(30))), env_lookup))
+        expect(promoted.len()).to_equal(1)
+        expect(type_tag(promoted[0].narrowed_type)).to_equal("text")
+
+    it "early return on not (x != nil) does not promote x (nil compare is not a presence guard)":
+        step("Verify: None == nil is false, so not (x != nil) never narrows")
+        val guard = not_expr(binary_expr(HirBinOp.NotEq, var_expr(50), nil_expr()))
+        val promoted = negate_facts(analyze_condition(guard, env_lookup))
+        expect(promoted.len()).to_equal(0)
+
+    it "NamedVar locals narrow through x.?":
+        step("Verify: lowered NamedVar identifiers are narrowable by x.?")
+        val exists_facts = analyze_condition(exists_expr(named_var_expr(30, "x")), env_lookup)
+        expect(exists_facts.len()).to_equal(1)
+        expect(type_tag(exists_facts[0].narrowed_type)).to_equal("text")
+        val promoted = negate_facts(analyze_condition(not_expr(exists_expr(named_var_expr(60, "z"))), env_lookup))
+        expect(promoted.len()).to_equal(1)
+        expect(type_tag(promoted[0].narrowed_type)).to_equal("text")
+
+    it "not x.? on a non-optional local yields no facts":
+        step("Verify: prevention -- non-optional receiver")
+        expect(analyze_condition(not_expr(exists_expr(var_expr(13))), env_lookup).len()).to_equal(0)
+
+    it "NamedVar x != nil and x == nil yield no facts (None == nil is false)":
+        step("Verify: a nil comparison on a lowered local is not a presence guard")
+        expect(analyze_condition(binary_expr(HirBinOp.NotEq, named_var_expr(50, "y"), nil_expr()), env_lookup).len()).to_equal(0)
+        expect(analyze_condition(binary_expr(HirBinOp.Eq, named_var_expr(60, "z"), nil_expr()), env_lookup).len()).to_equal(0)

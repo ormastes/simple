@@ -123,3 +123,9 @@ move behind a non-generic bridge), not in the gate.
    (run with `SIMPLE_STAGE_FUTURES_NATIVE_VERIFY=1`).
 
 Then make `Awaited` the native default and delete `StageAwaitLaneV1`.
+
+## Addendum 2026-12-08 (lane goal-a2-v6)
+
+- Re-verified `test/01_unit/compiler/driver/native_generic_future_await_prevention_spec.spl` (`3/3` PASS in `--mode=interpreter` on ARM64 Linux).
+- Fixed visibility of `atomic_int_*` wrappers (`pub fn`) in `src/lib/nogc_sync_mut/sffi/concurrent.spl` so `process_runtime_is_aot_native_v1()` in `process_ops.spl` resolves cleanly, unblocking `test/01_unit/compiler/driver/stage_async_v1_spec.spl` (`14/14` PASS, up from `10/14`).
+- Deployed Rust seed `/home/yoon/dev/simple/bin/local/simple` (built `2026-12-05`, commit `f900ca27a82`) predates the `2026-12-07` `compilability.rs` / `execution.rs` fix, so seed rebuild + native `Future<T>` / `await_now` execution verification remains pending (`wait-verify`).

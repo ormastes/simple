@@ -1,6 +1,6 @@
 # Test runner reports a failed native producer as `exit=-1, limit=infrastructure` with empty output (2026-11-12)
 
-Status: fix-implemented-verification-pending (2026-11-27, W2-3 Windows fixes layered over 2026-11-16 owned-scope diagnostics). Not verified: end-to-end native runner route on a real Stage 2 compiler failure.
+Status: OPEN (P2) — Linux runtime_process_owned.c head-only capture drops tail diagnostics; Stage 2 native producer route pending
 
 ## Symptom
 Four specs of `test/01_unit/lib/common/config_core` through the Stage 2-built runner (PR #8510
@@ -36,3 +36,40 @@ the runner's `Error:` line with the producer stderr file in `TMPDIR`.
 - `src/lib/nogc_sync_mut/test_runner/test_executor_composite.spl`, `src/app/mcp/main_lazy_ctx_tools.spl`, `test/02_integration/hal_env/hal_env_process_spec.spl`, `test/03_system/app/perf/feature/simple_build_test_abnormality_detection_spec.spl`, `test/fixtures/test_runner_native_process_capture/main.spl`, `resource_scope_failed_child_diagnostics_spec.spl`, and `resource_scope_child_spawn_spec.spl`: read `.usage.exit_code.value` (`i32`) for `MetricExitCode`.
 - Verified (`--mode=interpreter`): `resource_scope_failed_child_diagnostics_spec.spl` 2/2 PASS, `resource_scope_child_spawn_spec.spl` 12/12 PASS (incl. live multi-arg `cmd.exe /c` via `run_in_owned_test_resource_scope`), `windows_command_owner_v2_spec.spl` 11/11 PASS, `portable_process_hal_spec.spl` 2/2 PASS, `ctx_capture_truncation_spec.spl` 4/4 PASS (`hal_env_process_spec.spl` skipped 4 POSIX cases on Windows; `simple_build_test_abnormality_detection_spec.spl` pre-existing `@manual_section` parse-error under seed).
 - End-to-end Stage 2 native producer failure propagation remains pending native Linux/Stage 2 verification.
+
+## 2026-12-08 ARM64 Linux Audit (`goal-a2-v11`)
+
+- **Disposition:** `open` (Linux `runtime_process_owned.c:824-836` `owned_async_capture_one` still retains head-only bytes and drops tail diagnostics).
+- **Specs on ARM64 Linux (`bin/local/simple --mode=interpreter`):**
+  - `test/01_unit/app/buildrunner/portable_process_hal_spec.spl`: `2 passed, 0 failed`.
+  - `test/01_unit/app/mcp/ctx_capture_truncation_spec.spl`: `4 passed, 0 failed`.
+  - `test/01_unit/lib/nogc_sync_mut/io/resource_scope_failed_child_diagnostics_spec.spl`: `1 passed, 1 failed` (tail dropped by `runtime_process_owned.c`).
+  - `test/01_unit/lib/nogc_sync_mut/io/resource_scope_child_spawn_spec.spl`: `10 passed, 2 failed` (`mawk` 8192-byte `sprintf` limit skips `MemoryMax` overrun).
+
+## 2026-12-08 Pure-Simple Fix & ARM64 Audit (`A1-V7`)
+
+- **Disposition:** `open` (pure-Simple truncation and spec issues fixed below; Linux C `src/runtime/runtime_process_owned.c:824-836` `owned_async_capture_one` head-only capture still requires a C runtime fix and binary rebuild).
+- **Pure-Simple fixes landed:**
+  - `src/lib/nogc_sync_mut/test_runner/test_runner_execute.spl:906-912` (exported in `nogc_sync_mut` and `nogc_async_mut`): `bounded_native_compile_output` changed from head-only `output[0:4096]` to head+tail (`2048` head + truncation marker + `2048` tail) so MIR/linker errors at the end of >4096-char producer logs are not dropped.
+  - `test/01_unit/app/test/coverage_wrapper_fail_closed_spec.spl`: added unit test asserting `bounded_native_compile_output` preserves tail linker error past 4096 chars.
+  - `test/01_unit/lib/nogc_sync_mut/io/resource_scope_child_spawn_spec.spl`: replaced `mawk`-capped `sprintf("%200000000s","")` with portable `awk` string doubling and checked `result.process.usage.signal.value`.
+- **Specs on ARM64 Linux (`bin/local/simple --mode=interpreter`):**
+  - `test/01_unit/lib/nogc_sync_mut/io/resource_scope_child_spawn_spec.spl`: `12 total, 12 passed, 0 failed` (`EXIT=0`).
+  - `test/01_unit/app/test/coverage_wrapper_fail_closed_spec.spl`: `19 total, 19 passed, 0 failed` (`EXIT=0`).
+  - `test/01_unit/app/buildrunner/portable_process_hal_spec.spl`: `2 total, 2 passed, 0 failed` (`EXIT=0`).
+  - `test/01_unit/app/mcp/ctx_capture_truncation_spec.spl`: `4 total, 4 passed, 0 failed` (`EXIT=0`).
+  - `test/01_unit/lib/nogc_sync_mut/io/resource_scope_failed_child_diagnostics_spec.spl`: `2 total, 1 passed, 1 failed` (`EXIT=1`, tail still dropped by prebuilt seed's C `runtime_process_owned.c`).
+
+### Update (2026-12-08 FIX-P2-COMP-DRAWIR)
+
+- **Code changes:**
+  - `src/runtime/runtime_process_owned.c`: included `runtime_capture_splice_private.h` and replaced head-only `owned_capture` in `owned_run_bounded_impl` with `RtOwnedStreamCapture` (`owned_capture_init`, `owned_capture`, `owned_capture_finish`) using `rt_capture_splice_tail` so bounded captures (`usable >= 128`) retain head + `\n[output truncated: N bytes omitted]\n` + tail while preserving head-only for tiny limits (`< 128`, e.g., `limit == 4`).
+  - `src/runtime/test/runtime_process_owned_adapter_selfcheck.c`: added `flood_script` coverage asserting `rt_process_run_owned_observed_bounded_value` preserves real exit code `9`, sets `stderr_truncated == 1`, keeps `runtime_error == 0`, and retains `[output truncated:` and `producer-final-error-unresolved-method`.
+  - `src/lib/nogc_sync_mut/test_runner/native_owned_process.spl`: updated `run_scoped_child` `limit_type` so non-zero `runtime_error` with a non-negative `exit_code` does not misclassify a real child failure as `limit="infrastructure"`.
+  - `test/01_unit/lib/nogc_sync_mut/test_runner/native_owned_process_classification_spec.spl`: added unit spec covering exit classification vs `InfrastructureFailure`.
+- **Verification:**
+  - C selfchecks (`cc -O2 -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -Wno-misleading-indentation -Wno-unused-function -Werror`): `runtime_process_owned_adapter_selfcheck: PASS`, `runtime_process_owned_nonunix_selfcheck: PASS`.
+  - `test/01_unit/lib/nogc_sync_mut/test_runner/native_owned_process_classification_spec.spl` (`--mode=interpreter`): **3 total, 3 passed, 0 failed** (`outcome=OK`).
+  - `test/01_unit/lib/nogc_sync_mut/io/resource_scope_child_spawn_spec.spl` (`--mode=interpreter`): **12 total, 12 passed, 0 failed** (`outcome=OK`).
+  - `test/01_unit/lib/nogc_sync_mut/io/resource_scope_failed_child_diagnostics_spec.spl` (`--mode=interpreter` against un-rebuilt Dec 5 `/home/yoon/dev/simple/bin/local/simple`): **2 total, 1 passed, 1 failed** (`outcome=ERROR`) because the prebuilt seed binary still embeds the old C `runtime_process_owned.c`.
+- **Status:** Remains `open` pending rebuild of the toolchain binary with the updated C runtime (`runtime_process_owned.c`) and re-verification of `resource_scope_failed_child_diagnostics_spec.spl` + Stage 2 native producer failure route.

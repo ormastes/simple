@@ -1,0 +1,32 @@
+# @tag:in-development
+# @req REQ-SSPEC-APP
+# design: doc/05_design/app/debug_session_broker/design.md ; brief: impl_brief.md (item C)
+# Written FIRST (TDD). Expected RED until src/app/debug_broker/cursor.spl lands.
+use std.spec.{describe, it, expect}
+use app.debug_broker.cursor.{wait_after_check, wait_timeout_reply, observation_is_stop}
+use app.debug_broker.protocol_v1.{BrokerStatusV1}
+
+describe "debug broker wait cursors":
+    it "treats --after as exclusive and rejects a cursor beyond the current one":
+        # wait_after_check(after, current, earliest_retained) -> Result<first_seq_to_deliver, text>
+        expect(wait_after_check(0, 3, 0).unwrap()).to_equal(1)
+        expect(wait_after_check(3, 3, 0).unwrap()).to_equal(4)
+        expect(wait_after_check(9, 3, 0).is_err()).to_equal(true)
+
+    it "reports the earliest retained cursor when older data is gone":
+        match wait_after_check(1, 10, 5):
+            case Ok(_): expect("missing data accepted").to_equal("")
+            case Err(reason): expect(reason.contains("earliest=5")).to_equal(true)
+
+    it "returns sampled state, timestamp, cursor and a qualified Next hint on timeout":
+        val reply = wait_timeout_reply("host/d17", 3, 1700000000)
+        expect(reply.status == BrokerStatusV1.Ok).to_equal(true)
+        expect(reply.cursor).to_equal(3)
+        expect(reply.observed_at).to_equal(1700000000)
+        expect(reply.next_hint).to_equal("simple debug wait host/d17 --after 3 --timeout 5s")
+
+    it "does not count printed assertion text or a T32 AREA line as a stop":
+        # observation_is_stop(previous_gen, observed_gen, output_line)
+        expect(observation_is_stop(1, 1, "assert failed queue.count <= queue.capacity")).to_equal(false)
+        expect(observation_is_stop(1, 1, "AREA: B::  stopped at 0x1000")).to_equal(false)
+        expect(observation_is_stop(1, 2, "")).to_equal(true)

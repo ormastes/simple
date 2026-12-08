@@ -213,3 +213,8 @@ facade-only files is an owner policy decision, and a P3 lane should not impose
 a 28-entry ratchet. Defect 1 itself (merging the two `platform` modules) stays
 blocked on stage-2 native verification of the `exe_ext`/`lib_ext` owner
 (`target_ext` seam vs hardcoded), as recorded 2026-11-13 and 2026-11-29.
+
+## Update 2026-12-08 (ARM64 Linux verification)
+
+- Re-verified `test/01_unit/lib/common/path_pure_basename_crosslang_spec.spl` (`5 total, 5 passed, 0 failed`) and `test/01_unit/lib/common/path_pure_dirname_crosslang_spec.spl` (`5 total, 5 passed, 0 failed`) via `bin/local/simple --mode=interpreter`.
+- Confirmed `src/lib/nogc_sync_mut/platform.spl` and `src/lib/nogc_sync_mut/platform/__init__.spl` still coexist; Defect 1 stays `open`.

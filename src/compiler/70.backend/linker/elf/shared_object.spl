@@ -19,6 +19,12 @@ val SHT_STRTAB_SO: i64 = 3
 val SHT_GNU_VERSYM: i64 = 0x6fffffff
 val SHT_GNU_VERDEF: i64 = 0x6ffffffd
 val DT_SONAME_SO: i64 = 14
+val DT_BIND_NOW_SO: i64 = 24
+val DT_FLAGS_SO: i64 = 30
+val DT_RELR_SO: i64 = 36
+val DT_FLAGS_1_SO: i64 = 0x6ffffffb
+val DF_BIND_NOW_SO: i64 = 0x8
+val DF_1_NOW_SO: i64 = 0x1
 val DT_HASH_SO: i64 = 4
 val DT_STRTAB_SO: i64 = 5
 val DT_SYMTAB_SO: i64 = 6
@@ -31,6 +37,7 @@ val DT_VERDEFNUM_SO: i64 = 0x6ffffffd
 val VERSYM_HIDDEN: i64 = 0x8000
 val PT_LOAD_SO: i64 = 1
 val PT_DYNAMIC_SO: i64 = 2
+val PT_GNU_RELRO_SO: i64 = 0x6474e552
 val ELF64_PHDR_SIZE_SO: i64 = 56
 
 struct ElfSharedLib:
@@ -41,6 +48,57 @@ struct ElfSharedLib:
     export_values: {text: i64}
     export_versions: {text: text} # reference spelling -> required version name
     needs: [text] = []   # undefined GLOBAL/WEAK dynamic symbols this object references
+    has_relro: bool = false
+    relro_page_aligned: bool = false
+    relro_end_vaddr: i64 = 0
+    bind_now: bool = false
+    has_dt_relr: bool = false
+
+struct ElfRelroInspectSo:
+    has_relro: bool
+    page_aligned: bool
+    end_vaddr: i64
+
+fn elf_so_is_power_of_two(n: i64) -> bool:
+    n > 0 and (n & (n - 1)) == 0
+
+fn elf_so_effective_relro_page(bytes: [u8], phoff: i64, phnum: i64, phentsize: i64, class64: bool) -> i64:
+    val min_ent = if class64: 56 else: 32
+    if phoff <= 0 or phnum <= 0 or phentsize < min_ent or phoff > bytes.len() or phnum > (bytes.len() - phoff) / phentsize:
+        return 4096
+    var page: i64 = 4096
+    var i: i64 = 0
+    while i < phnum:
+        val p = phoff + i * phentsize
+        if elf_read_u32_le(bytes, p) == PT_LOAD_SO:
+            val p_align = if class64: elf_read_u64_le(bytes, p + 48) else: elf_read_u32_le(bytes, p + 28)
+            if p_align >= 4096 and p_align <= 65536 and elf_so_is_power_of_two(p_align) and p_align > page:
+                page = p_align
+        i = i + 1
+    page
+
+fn elf_so_inspect_relro_with_page(bytes: [u8], phoff: i64, phnum: i64, phentsize: i64, class64: bool, page_size: i64) -> ElfRelroInspectSo:
+    val min_ent = if class64: 56 else: 32
+    if phoff <= 0 or phnum <= 0 or phentsize < min_ent or phoff > bytes.len() or phnum > (bytes.len() - phoff) / phentsize:
+        return ElfRelroInspectSo(has_relro: false, page_aligned: false, end_vaddr: 0)
+    val eff_page = if page_size >= 4096 and elf_so_is_power_of_two(page_size): page_size else: 4096
+    var i: i64 = 0
+    while i < phnum:
+        val p = phoff + i * phentsize
+        if elf_read_u32_le(bytes, p) == PT_GNU_RELRO_SO:
+            val vaddr = if class64: elf_read_u64_le(bytes, p + 16) else: elf_read_u32_le(bytes, p + 8)
+            val memsz = if class64: elf_read_u64_le(bytes, p + 40) else: elf_read_u32_le(bytes, p + 20)
+            if vaddr < 0 or memsz <= 0 or vaddr > 0x7fffffffffffffff - memsz:
+                return ElfRelroInspectSo(has_relro: true, page_aligned: false, end_vaddr: 0)
+            val end_v = vaddr + memsz
+            val aligned = (end_v % eff_page) == 0
+            return ElfRelroInspectSo(has_relro: true, page_aligned: aligned, end_vaddr: end_v)
+        i = i + 1
+    ElfRelroInspectSo(has_relro: false, page_aligned: false, end_vaddr: 0)
+
+fn elf_so_inspect_relro(bytes: [u8], phoff: i64, phnum: i64, phentsize: i64, class64: bool) -> ElfRelroInspectSo:
+    val page = elf_so_effective_relro_page(bytes, phoff, phnum, phentsize, class64)
+    elf_so_inspect_relro_with_page(bytes, phoff, phnum, phentsize, class64, page)
 
 fn elf_shared_effective_soname(embedded: text, fallback_name: text) -> Result<text, text>:
     if embedded != "": return Ok(embedded)
@@ -208,9 +266,12 @@ fn elf_parse_shared_dynamic(bytes: [u8], header: ElfHeader,
     var hash_address: i64 = -1
     var gnu_hash_address: i64 = -1
     var soname_index: i64 = -1
+    var has_soname = false
     var versym_address: i64 = -1
     var verdef_address: i64 = -1
     var verdef_count: i64 = 0
+    var bind_now = false
+    var has_dt_relr = false
     var found_null = false
     var d: i64 = 0
     while d + 16 <= dynamic_size:
@@ -226,7 +287,17 @@ fn elf_parse_shared_dynamic(bytes: [u8], header: ElfHeader,
             else if tag == DT_SYMENT_SO: syment = value
             else if tag == DT_HASH_SO: hash_address = value
             else if tag == DT_GNU_HASH_SO: gnu_hash_address = value
-            else if tag == DT_SONAME_SO: soname_index = value
+            else if tag == DT_SONAME_SO:
+                soname_index = value
+                has_soname = true
+            else if tag == DT_BIND_NOW_SO: bind_now = true
+            else if tag == DT_FLAGS_SO:
+                if (value & DF_BIND_NOW_SO) != 0:
+                    bind_now = true
+            else if tag == DT_FLAGS_1_SO:
+                if (value & DF_1_NOW_SO) != 0:
+                    bind_now = true
+            else if tag == DT_RELR_SO: has_dt_relr = true
             else if tag == DT_VERSYM_SO: versym_address = value
             else if tag == DT_VERDEF_SO: verdef_address = value
             else if tag == DT_VERDEFNUM_SO: verdef_count = value
@@ -334,12 +405,15 @@ fn elf_parse_shared_dynamic(bytes: [u8], header: ElfHeader,
                 if not hidden: export_versions[name] = version_names[version]
         k = k + 1
     var soname = ""
-    if soname_index >= 0:
+    if has_soname:
         soname = elf_so_strtab_get(strtab, soname_index, "DT_SONAME")?
     soname = elf_shared_effective_soname(soname, fallback_name)?
+    val relro = elf_so_inspect_relro(bytes, phoff, phnum, phentsize, true)
     Ok(ElfSharedLib(soname: soname, machine: header.e_machine, exports: exports,
         export_sizes: export_sizes, export_values: export_values,
-        export_versions: export_versions, needs: needs))
+        export_versions: export_versions, needs: needs,
+        has_relro: relro.has_relro, relro_page_aligned: relro.page_aligned,
+        relro_end_vaddr: relro.end_vaddr, bind_now: bind_now, has_dt_relr: has_dt_relr))
 
 fn elf_parse_shared_named(bytes: [u8], fallback_name: text) -> Result<ElfSharedLib, text>:
     """Parse an ET_DYN shared object's SONAME and dynamic exports."""
@@ -469,6 +543,8 @@ fn elf_parse_shared_named(bytes: [u8], fallback_name: text) -> Result<ElfSharedL
         k = k + 1
 
     var soname = ""
+    var bind_now = false
+    var has_dt_relr = false
     if dynamic_i >= 0:
         val dsec = elf_so_checked_section(bytes, shoff, shnum, dynamic_i, ".dynamic")?
         val dent = elf_so_dyn_size(bytes)
@@ -485,21 +561,44 @@ fn elf_parse_shared_named(bytes: [u8], fallback_name: text) -> Result<ElfSharedL
                 found_null = true
                 d = dsec.sh_size
             else:
+                val dval = elf_so_word(bytes, dsec.sh_addr + d + dent / 2)
                 if tag == DT_SONAME_SO:
-                    soname = elf_so_strtab_get(dstr,
-                        elf_so_word(bytes, dsec.sh_addr + d + dent / 2), "DT_SONAME")?
+                    soname = elf_so_strtab_get(dstr, dval, "DT_SONAME")?
+                else if tag == DT_BIND_NOW_SO:
+                    bind_now = true
+                else if tag == DT_FLAGS_SO:
+                    if (dval & DF_BIND_NOW_SO) != 0:
+                        bind_now = true
+                else if tag == DT_FLAGS_1_SO:
+                    if (dval & DF_1_NOW_SO) != 0:
+                        bind_now = true
+                else if tag == DT_RELR_SO:
+                    has_dt_relr = true
                 d = d + dent
         if not found_null:
             return Err("shared object .dynamic lacks DT_NULL")
     soname = elf_shared_effective_soname(soname, fallback_name)?
+    val class64 = bytes.len() > 4 and bytes[4] as i64 == 2
+    val ph_ent = if class64:
+        if bytes.len() >= 56: elf_read_u16_le(bytes, 54) else: 0
+    else:
+        if bytes.len() >= 44: elf_read_u16_le(bytes, 42) else: 0
+    val ph_num = if class64:
+        if bytes.len() >= 58: elf_read_u16_le(bytes, 56) else: 0
+    else:
+        if bytes.len() >= 46: elf_read_u16_le(bytes, 44) else: 0
+    val relro = elf_so_inspect_relro(bytes, header.e_phoff, ph_num, ph_ent, class64)
     Ok(ElfSharedLib(soname: soname, machine: header.e_machine, exports: exports,
         export_sizes: export_sizes, export_values: export_values,
-        export_versions: export_versions, needs: needs))
+        export_versions: export_versions, needs: needs,
+        has_relro: relro.has_relro, relro_page_aligned: relro.page_aligned,
+        relro_end_vaddr: relro.end_vaddr, bind_now: bind_now, has_dt_relr: has_dt_relr))
 
 fn elf_parse_shared(bytes: [u8]) -> Result<ElfSharedLib, text>:
     """Strict byte-only parser; callers with an input filename use the named form."""
     elf_parse_shared_named(bytes, "")
 
 export ElfSharedLib, elf_parse_shared, elf_parse_shared_named
+export elf_so_inspect_relro, elf_so_inspect_relro_with_page
 export elf_shared_effective_soname, elf_shared_symbol_visible
 export elf_shared_symbol_binding_linkable

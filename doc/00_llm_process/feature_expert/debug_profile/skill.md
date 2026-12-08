@@ -352,3 +352,4 @@ ref `a8244005f9b` — RED, recorded in `debug_specs_import_removed_modules_2026-
 
 ## Lane docs (2026-09-05)
 - design: `doc/05_design/app/debug/debug_capability_truth_wave0_design.md` · plan: `doc/03_plan/app/debug/dump_replay_wave_plan.md` · state: `.spipe/debug_capability_truth_wave0/state.md` · receipt contract: `doc/07_guide/app/debug/state_capability_receipt_contract.md`
+- CI failure contract + output journal (2026-12-08): design `doc/05_design/app/debug_ci_failure_contract/design.md` · brief `doc/05_design/app/debug_ci_failure_contract/impl_brief.md` · red specs `test/02_integration/app/cli_debug_ci_failure_contract_spec.spl`, `test/01_unit/app/cli_debug/output_journal_v1_spec.spl` (`@tag:in-development` until `ci_failure_contract_v1.spl` / `output_journal_v1.spl` land)

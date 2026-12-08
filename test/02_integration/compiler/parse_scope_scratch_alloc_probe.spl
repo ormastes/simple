@@ -1,0 +1,152 @@
+# Native probe: per-file parse scratch must die with the file's transient
+# scope instead of becoming permanent.
+#
+# Each iteration follows the streaming surface loop for one file: open a
+# transient scope, parse, pause, promote the retained frontend owners, end the
+# scope, then replace the process-lived owners (source globals, token
+# interner, AST pools). Two owners used to leave one file's worth of memory
+# behind per iteration:
+#   - the token interner: the dictionary installed by the previous reset was
+#     process-lived, so the table it grew while lexing inside the scope was
+#     never freed (one table per file);
+#   - representation_frames_v1: promoted with the parser owners and dropped
+#     unfreed by the next parser reset. The streaming loop keeps only the
+#     module surface, so it now calls representation_parser_release_frames_v1()
+#     before the promotion;
+#   - the flat declaration pools: process-lived arenas whose per-declaration
+#     texts were promoted and then dropped by the next in-place clear. The
+#     streaming loop now clears them inside the scope
+#     (decl_pools_release_parse_scratch_v1).
+# The probe runs the loop both ways: scratch kept, as every retained parse
+# still does, and scratch released.
+# Bug: doc/08_tracking/bug/parse_phase_rss_growth_2026-12-07.md
+#
+# Run natively: the counters are the native runtime's. Under the seed
+# interpreter they do not move. Measured with the seed's native build
+# (2026-12-08, seed c688899df5f4d1b1), same recipe as
+# aspect_registry_path_cap_alloc_probe.spl:
+#   release tip 5af46195328 (release calls removed; the functions are new):
+#     FAIL reason=aux-bytes-grew files=64 kept_aux=7627264 kept_objects=68610 released_aux=7988224 released_objects=68610
+#   with the change:
+#     PASS files=64 kept_aux=4187904 kept_objects=67330 released_aux=1188864 released_objects=13570
+use std.spec.{describe, it, expect}
+use compiler.core.parser.{parse_module_silent_checked}
+use compiler.core.ast.{ast_reset, ast_prepare_persistent_owner_v1}
+use compiler.frontend.core.lexer.{lexer_release_parse_source_globals}
+use compiler.frontend.core.lexer_struct.{core_token_text_intern_reset}
+use compiler.frontend.core.representation_declarations_v1.{representation_parser_release_frames_v1}
+use compiler.frontend.retained_parse_owners_v1.{frontend_promote_retained_parse_owners_v1}
+use compiler.frontend.core._Ast.decl_nodes.{decl_pools_release_parse_scratch_v1}
+
+extern fn rt_transient_array_scope_begin() -> bool
+extern fn rt_transient_array_scope_pause() -> bool
+extern fn rt_transient_array_scope_end() -> bool
+extern fn rt_heap_aux_live_bytes() -> i64
+extern fn rt_heap_registry_count() -> i64
+
+val PROBE_FUNCTIONS: i64 = 120
+val PROBE_WARM_FILES: i64 = 16
+val PROBE_FILES: i64 = 64
+# Container bytes one file may leave behind once frames are released. The
+# release tip left 119 KiB per file (frames kept), this change 65 KiB with
+# frames kept and 19 KiB with frames released.
+val PROBE_AUX_BOUND_PER_FILE: i64 = 24576
+# Registered objects one file may leave behind once frames are released.
+# Kept frames and declaration texts cost at least seven blocks per declaration.
+val PROBE_OBJECT_BOUND_PER_FILE: i64 = 256
+
+fn probe_fail(message: text) -> i32:
+    print("parse_scope_scratch_alloc_probe=FAIL reason=" + message)
+    1
+
+# Distinct identifiers on every line, so the interner table has to grow.
+fn probe_source() -> text:
+    var lines: [text] = []
+    var index = 0
+    while index < PROBE_FUNCTIONS:
+        lines.push("fn probe_fn_{index}(probe_value_{index}: i64) -> i64:")
+        lines.push("    val probe_local_{index} = probe_value_{index} + {index}")
+        lines.push("    probe_local_{index}")
+        lines.push("")
+        index = index + 1
+    lines.join("\n")
+
+# One file's parse life. Returns "" or the failed step.
+fn probe_file(source: text, path: text, release_frames: bool, expect_parse_failure: bool) -> text:
+    ast_prepare_persistent_owner_v1()
+    if not rt_transient_array_scope_begin():
+        return "scope-begin"
+    val parse_failed = parse_module_silent_checked(source, path)
+    if release_frames:
+        representation_parser_release_frames_v1()
+        decl_pools_release_parse_scratch_v1()
+    if not rt_transient_array_scope_pause():
+        val _ended = rt_transient_array_scope_end()
+        return "scope-pause"
+    val promoted = frontend_promote_retained_parse_owners_v1(true)
+    if not rt_transient_array_scope_end():
+        return "scope-end"
+    lexer_release_parse_source_globals()
+    core_token_text_intern_reset()
+    ast_reset()
+    if not promoted:
+        return "promote"
+    if parse_failed != expect_parse_failure:
+        return "parse-verdict"
+    ""
+
+fn run_parse_scope_scratch_alloc_probe() -> i32:
+    val source = probe_source()
+    val broken = "fn probe_broken(:\n    1\n"
+    var warm = 0
+    while warm < PROBE_WARM_FILES:
+        val step = probe_file(source, "probe/warm{warm}.spl", warm % 2 == 0, false)
+        if step != "":
+            return probe_fail("warm-{step}-{warm}")
+        warm = warm + 1
+    # Frames kept, as every retained parse still does.
+    val kept_aux_before = rt_heap_aux_live_bytes()
+    val kept_objects_before = rt_heap_registry_count()
+    var kept = 0
+    while kept < PROBE_FILES:
+        val step = probe_file(source, "probe/kept{kept}.spl", false, false)
+        if step != "":
+            return probe_fail("kept-{step}-{kept}")
+        kept = kept + 1
+    val kept_aux = rt_heap_aux_live_bytes() - kept_aux_before
+    val kept_objects = rt_heap_registry_count() - kept_objects_before
+    # Frames released, as the streaming surface loop does.
+    val released_aux_before = rt_heap_aux_live_bytes()
+    val released_objects_before = rt_heap_registry_count()
+    var released = 0
+    while released < PROBE_FILES:
+        val step = probe_file(source, "probe/released{released}.spl", true, false)
+        if step != "":
+            return probe_fail("released-{step}-{released}")
+        released = released + 1
+    val released_aux = rt_heap_aux_live_bytes() - released_aux_before
+    val released_objects = rt_heap_registry_count() - released_objects_before
+    # A parse error is still reported after all those scopes, and a good file
+    # still parses after it: the interner hands out no text of a dead scope.
+    val bad = probe_file(broken, "probe/broken.spl", true, true)
+    if bad != "":
+        return probe_fail("broken-{bad}")
+    val good = probe_file(source, "probe/after-broken.spl", true, false)
+    if good != "":
+        return probe_fail("after-broken-{good}")
+    val detail = "files={PROBE_FILES} kept_aux={kept_aux} kept_objects={kept_objects} released_aux={released_aux} released_objects={released_objects}"
+    if released_aux > PROBE_AUX_BOUND_PER_FILE * PROBE_FILES:
+        return probe_fail("aux-bytes-grew {detail}")
+    if released_objects > PROBE_OBJECT_BOUND_PER_FILE * PROBE_FILES:
+        return probe_fail("objects-grew {detail}")
+    if kept_objects - released_objects < 3 * PROBE_FUNCTIONS * PROBE_FILES:
+        return probe_fail("frames-release-freed-too-little {detail}")
+    print("parse_scope_scratch_alloc_probe=PASS {detail}")
+    0
+
+fn main() -> i32:
+    run_parse_scope_scratch_alloc_probe()
+
+describe "parse scope scratch allocation probe":
+    it "leaves no interner table and no declaration frames behind per file":
+        expect(run_parse_scope_scratch_alloc_probe()).to_equal(0)

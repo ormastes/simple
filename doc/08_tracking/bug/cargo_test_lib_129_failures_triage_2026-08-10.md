@@ -434,3 +434,13 @@ the "overwhelmingly green in a full checkout" measurement from 2026-11-05 /
 failures named in the addendum (`cache_host` Windows runtime-extern behavior,
 `mir::...::primitive_field_method_call_is_builtin_qualified`) remain with
 their owners. No assertion was touched.
+
+## Re-measure 2026-12-08 (FIX-P2-CUDA-SEED, aarch64 Linux @ 3983519b622)
+
+- **Fixed (stale test allowlist):** `interpreter::interpreter_extern::extern_drift_tests::extern_dispatch_covers_declared_runtime_symbols_with_live_callers` failed because 5 `rt_file_view_map_ro_*_v1` symbols (`close`, `open`, `read_slice`, `read_u32_le`, `size`) were removed from `RUNTIME_SYMBOL_NAMES` while still listed in `ALLOWED_KNOWN_GAPS` (`src/compiler_rust/compiler/src/interpreter_extern/extern_drift_tests.rs`). Removed those 5 stale entries -> `extern_drift_tests` **3 passed / 0 failed**.
+- **Full `cargo test -p simple-compiler --lib` count (5,874 tests, `RUST_TEST_THREADS=1` across 3 disjoint slices):**
+  - `-- --skip pipeline::native_project`: **5,322 passed / 44 failed / 8 ignored** (5,374 tests)
+  - `pipeline::native_project -- --skip test_runtime_bundle_`: **460 passed / 17 failed / 2 ignored** (479 tests)
+  - `test_runtime_bundle_`: **20 passed / 1 failed / 0 ignored** (21 tests: 19/20 + `test_runtime_bundle_auto_prefers_core_c_for_compiler_entry` 1/1)
+  - **Grand total: 5,802 passed / 62 failed / 10 ignored** (5,874 tests).
+- **Isolated re-check of non-codegen/non-MIR failures:** 7 of the 44 non-`native_project` failures pass in isolation (state/order/timing flakes: `builder_push_reclaims_its_temporary_runtime_string`, `seed_builtin_discriminants_are_the_declared_ordinal`, `signal_wakes_a_waiter_and_timeout_reports_false`, `scalar_tls_is_raw_zero_while_generic_tls_is_nil`, `scope_read_dispatch_rich_dicts_refuse_without_heap_materialization_and_arity_errors`, `test_future_value_is_ready`, `repeated_import_of_the_same_module_parses_it_exactly_once`), leaving 37 persistent non-`native_project` failures (30 `mir::lower::tests::{array,heap_field,object}_release_tests`, 4 `codegen::{cranelift_sffi,fam_abi_tests}`, 2 `interpreter::interpreter_call::core::fast_fn`, 1 `value::tests::shared_text_unicode_index_and_slice`) and 18 `pipeline::native_project` failures (e.g. missing `<sqlite3.h>` on host, `core_c` ABI probe exit 44, Stage-4 archive/capsule expectations). Status kept `open`.

@@ -26,6 +26,8 @@ mod cocoa_dynload_owner;
 #[cfg(feature = "runtime-symbol-table")]
 unsafe extern "C" {
     fn rt_struct_alloc(size: i64) -> *mut u8;
+    fn rt_struct_alloc_typed(size: i64, type_id: i64) -> *mut u8;
+    fn rt_struct_check_type(value: i64, expected_type_id: i64) -> i8;
 }
 
 #[cfg(feature = "runtime-symbol-table")]
@@ -37,11 +39,14 @@ fn static_runtime_symbol_entries() -> &'static [simple_runtime_abi::RuntimeSymbo
     REGISTERED_RUNTIME_SYMBOL_ENTRIES
         .get_or_init(|| {
             let mut entries = RUNTIME_SYMBOL_ENTRIES.to_vec();
-            if !entries.iter().any(|entry| entry.name == "rt_struct_alloc") {
-                entries.push(simple_runtime_abi::RuntimeSymbolEntry::new(
-                    "rt_struct_alloc",
-                    rt_struct_alloc as *const u8,
-                ));
+            for (name, ptr) in [
+                ("rt_struct_alloc", rt_struct_alloc as *const u8),
+                ("rt_struct_alloc_typed", rt_struct_alloc_typed as *const u8),
+                ("rt_struct_check_type", rt_struct_check_type as *const u8),
+            ] {
+                if !entries.iter().any(|entry| entry.name == name) {
+                    entries.push(simple_runtime_abi::RuntimeSymbolEntry::new(name, ptr));
+                }
             }
             entries.into_boxed_slice()
         })
@@ -148,6 +153,7 @@ fn register_static_runtime_symbols_with_abi() {
     register_static_runtime_symbols();
 }
 pub mod parallel;
+pub mod phase_cell_wait;
 pub mod packed_byte_adapters;
 pub mod sdl_native_bridge;
 pub mod sandbox;
@@ -1061,6 +1067,7 @@ pub use value::{
     rt_enum_new_none,
     rt_is_none_variant,
     rt_enum_register_name,
+    rt_enum_register_renderer,
     rt_enum_payload,
     rt_enum_release_fresh,
     rt_float_release_fresh,
@@ -1396,6 +1403,9 @@ pub use parallel::{
     KernelContext,
     KernelFn,
 };
+
+// Re-export 32-bit phase-cell futex/parking primitives
+pub use phase_cell_wait::{rt_phase_cell_wait_u32_v1, rt_phase_cell_wake_v1};
 
 // Re-export coverage instrumentation types and SFFI functions
 pub use coverage::{

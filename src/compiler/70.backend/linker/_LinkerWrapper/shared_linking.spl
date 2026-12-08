@@ -21,7 +21,8 @@ use compiler.backend.linker.linker_wrapper.*
 # Split into modules:
 #   linker_wrapper_helpers.spl — SMF linking, self-contained linking, binary helpers
 
-use std.io_runtime.{ShellResult, shell, shell_output, file_exists, file_copy, file_delete, file_size_raw, file_read_bytes, file_write, env_get, host_os, host_arch, process_run, process_run_bounded, cwd, time_now_unix_micros}
+use std.io_runtime.{ShellResult, shell, shell_output, file_exists, file_copy, file_delete, file_rename, file_size_raw, file_read_bytes, file_write, env_get, host_os, host_arch, getpid, dir_create_all, dir_remove_all, process_run, process_run_bounded, cwd, time_now_unix_micros}
+use compiler.common.build_mode_resolver.{BuildModeCapabilityV1}
 use std.log.{debug, info}
 use compiler.backend.linker._LinkerWrapper.link_command_record.{record_link_command}
 use compiler.backend.linker.link_recipe_cache.{
@@ -668,6 +669,369 @@ fn _link_shared_mingw(object_files: [text], output: text, config: NativeLinkConf
         if err_msg.trim() == "":
             err_msg = "(no linker output; exit code {link_code})"
         Err("Windows GNU Clang shared linking failed: {err_msg}\ncommand: {cmd_text}")
+
+# ============================================================================
+# Hardened Carbon Pack DSO Linking (CBS-W2)
+# ============================================================================
+
+# reason: hardened DSO config carries ABI version integers and RELR/rt_core policy flags
+@allow(primitive_api)
+pub struct SharedDsoHardenedConfigV1:
+    """Platform-hardened Carbon pack DSO link settings."""
+    pack_name: text
+    triple: text = ""
+    semver: text = "1.0.0"
+    abi_major: i64 = 1
+    abi_minor: i64 = 0
+    export_file_path: text = ""
+    import_lib_path: text = ""
+    rt_core_import_lib: text = ""
+    dt_relr_supported: bool = true
+    is_rt_core: bool = false
+
+fn _shared_hardened_patch_version(semver: text) -> text:
+    val parts = semver.trim().split(".")
+    if parts.len() >= 3:
+        val p = parts[2].split("-")[0]
+        if p != "":
+            return p
+    "0"
+
+fn _shared_hardened_default_triple(os: text) -> text:
+    val arch_raw = host_arch().trim().lower()
+    val arch = if arch_raw == "arm64":
+        "aarch64"
+    elif arch_raw == "amd64" or arch_raw == "x64":
+        "x86_64"
+    else:
+        arch_raw
+    val low_os = os.trim().lower()
+    if low_os == "macos" or low_os == "darwin":
+        return arch + "-apple-darwin"
+    if low_os == "freebsd":
+        return arch + "-unknown-freebsd"
+    arch + "-unknown-linux-gnu"
+
+pub fn shared_unix_hardened_dso_args_v1(
+    object_files: [text],
+    output: text,
+    config: NativeLinkConfig,
+    dso_cfg: SharedDsoHardenedConfigV1,
+    os: text
+) -> [text]:
+    """Assemble hardened ELF/Mach-O shared-library arguments (visibility=hidden, RELRO+BIND_NOW, RELR, fixup_chains)."""
+    val eff_triple = if dso_cfg.triple != "":
+        dso_cfg.triple
+    elif config.target_triple != "":
+        config.target_triple
+    else:
+        _shared_hardened_default_triple(os)
+    val cap = BuildModeCapabilityV1.for_target(eff_triple, host_os())
+    val use_relr = dso_cfg.dt_relr_supported and cap.dt_relr_supported == "true"
+    val is_darwin = os == "macos" or os == "darwin"
+    var args: [text] = []
+    if is_darwin:
+        val soname = "lib{dso_cfg.pack_name}.{dso_cfg.abi_major}.dylib"
+        val exp_path = if dso_cfg.export_file_path != "": dso_cfg.export_file_path else: "{dso_cfg.pack_name}.exp"
+        val patch = _shared_hardened_patch_version(dso_cfg.semver)
+        args = [
+            "-dynamiclib",
+            "-fPIC",
+            "-fvisibility=hidden",
+            "-DSPL_SHARED_LIBRARY",
+            "-Wl,-exported_symbols_list," + exp_path,
+            "-Wl,-install_name,@rpath/" + soname,
+            "-Wl,-compatibility_version,{dso_cfg.abi_major}.{dso_cfg.abi_minor}.0",
+            "-Wl,-current_version,{dso_cfg.abi_major}.{dso_cfg.abi_minor}.{patch}",
+            "-Wl,-fixup_chains",
+            "-Wl,-rpath,@loader_path",
+            "-Wl,-rpath,@executable_path/../lib/simple/" + eff_triple
+        ]
+    else:
+        val soname = "lib{dso_cfg.pack_name}.so.{dso_cfg.abi_major}"
+        val ver_path = if dso_cfg.export_file_path != "": dso_cfg.export_file_path else: "{dso_cfg.pack_name}.ver"
+        args = [
+            "-shared",
+            "-fPIC",
+            "-fvisibility=hidden",
+            "-DSPL_SHARED_LIBRARY",
+            "-Wl,--version-script," + ver_path,
+            "-Wl,-Bsymbolic-functions",
+            "-Wl,-z,relro",
+            "-Wl,-z,now"
+        ]
+        if os == "freebsd":
+            args.push("-Wl,-z,origin")
+        if use_relr:
+            if os == "freebsd":
+                args.push("-Wl,--pack-dyn-relocs=relr")
+            else:
+                args.push("-Wl,-z,pack-relative-relocs")
+        args.push("-Wl,-soname," + soname)
+        args.push("-Wl,-rpath,$ORIGIN:$ORIGIN/../lib/simple/" + eff_triple)
+        args.push("-Wl,--enable-new-dtags")
+
+    for obj in object_files:
+        args.push(obj)
+    for lp in config.library_paths:
+        args.push("-L" + lp)
+    for lib in native_link_shared_std_libs(os):
+        args.push(lib)
+    for lib in config.libraries:
+        if lib.ends_with(".so") or lib.ends_with(".dylib") or lib.contains(".so.") or lib.contains("/"):
+            args.push(lib)
+        else:
+            args.push("-l" + lib)
+    if config.strip_output:
+        if is_darwin:
+            args.push("-Wl,-S,-x")
+        else:
+            args.push("-Wl,-s")
+    for flag in config.extra_flags:
+        args.push(flag)
+    args.push("-o")
+    args.push(output)
+    args
+
+pub fn shared_mingw_hardened_dso_args_v1(
+    object_files: [text],
+    output: text,
+    config: NativeLinkConfig,
+    dso_cfg: SharedDsoHardenedConfigV1
+) -> [text]:
+    """Assemble hardened Windows MinGW DLL arguments with explicit `.def` + `.dll.a` import lib."""
+    val def_path = if dso_cfg.export_file_path != "": dso_cfg.export_file_path else: "{dso_cfg.pack_name}.def"
+    val implib = if dso_cfg.import_lib_path != "": dso_cfg.import_lib_path else: "lib{dso_cfg.pack_name}.dll.a"
+    val eff_triple = if dso_cfg.triple != "": dso_cfg.triple else: config.target_triple
+    var args: [text] = [
+        "--target=" + hosted_mingw_clang_target(eff_triple),
+        "-fuse-ld=lld",
+        "-shared",
+        "-fvisibility=hidden",
+        "-Wl,--no-insert-timestamp",
+        "-Wl,--out-implib," + mingw_driver_path(implib),
+        "-Wl,--exclude-all-symbols",
+        mingw_driver_path(def_path),
+        "-Wl,--nxcompat",
+        "-Wl,--dynamicbase"
+    ]
+    for obj in object_files:
+        args.push(mingw_driver_path(obj))
+    if dso_cfg.rt_core_import_lib != "":
+        args.push(mingw_driver_path(dso_cfg.rt_core_import_lib))
+    for lp in config.library_paths:
+        args.push("-L" + mingw_driver_path(lp))
+    for lib in mingw_default_windows_libs_v1():
+        args.push("-l" + lib)
+    for lib in config.libraries:
+        if lib.contains("/") or lib.contains("\\") or lib.lower().ends_with(".a") or lib.lower().ends_with(".lib"):
+            args.push(mingw_driver_path(lib))
+        else:
+            args.push("-l" + lib)
+    if config.strip_output:
+        args.push("-Wl,-s")
+    for flag in mingw_strip_unix_rpath_args(config.extra_flags):
+        args.push(flag)
+    args.push("-o")
+    args.push(mingw_driver_path(output))
+    args
+
+pub fn shared_msvc_hardened_dso_config_v1(
+    object_files: [text],
+    config: NativeLinkConfig,
+    dso_cfg: SharedDsoHardenedConfigV1
+) -> MsvcConfig:
+    """Assemble hardened Windows MSVC `/DLL` configuration with `/IMPLIB:` and `/DEF:`."""
+    val eff_runtime_path = if dso_cfg.is_rt_core or dso_cfg.rt_core_import_lib != "":
+        "none"
+    else:
+        config.runtime_path
+    var cfg_libs: [text] = []
+    for lib in config.libraries:
+        cfg_libs.push(lib)
+    var cfg_lib_paths: [text] = []
+    for lp in config.library_paths:
+        cfg_lib_paths.push(lp)
+    var cfg_retained: [text] = []
+    for rs in config.retained_symbols:
+        cfg_retained.push(rs)
+    var cfg_extra: [text] = []
+    for ef in config.extra_flags:
+        cfg_extra.push(ef)
+    val effective_cfg = NativeLinkConfig(
+        libraries: cfg_libs,
+        library_paths: cfg_lib_paths,
+        runtime_path: eff_runtime_path,
+        target_triple: if dso_cfg.triple != "": dso_cfg.triple else: config.target_triple,
+        linker_abi: config.linker_abi,
+        pie: config.pie,
+        debug: config.debug,
+        strip_output: config.strip_output,
+        verbose: config.verbose,
+        allow_duplicate_definitions: config.allow_duplicate_definitions,
+        allow_cc_fallback: config.allow_cc_fallback,
+        retained_symbols: cfg_retained,
+        extra_flags: cfg_extra,
+        runtime_bundle: config.runtime_bundle
+    )
+    var msvc_cfg = shared_msvc_link_config(object_files, effective_cfg)
+    val def_path = if dso_cfg.export_file_path != "": dso_cfg.export_file_path else: "{dso_cfg.pack_name}.def"
+    val implib = if dso_cfg.import_lib_path != "": dso_cfg.import_lib_path else: "{dso_cfg.pack_name}.lib"
+    msvc_cfg.extra_args.push("/IMPLIB:" + implib)
+    msvc_cfg.extra_args.push("/DEF:" + def_path)
+    msvc_cfg.extra_args.push("/NXCOMPAT")
+    msvc_cfg.extra_args.push("/DYNAMICBASE")
+    val has_opt_pair = msvc_cfg.extra_args.contains("/OPT:REF,ICF")
+    if not has_opt_pair and not msvc_cfg.extra_args.contains("/OPT:REF"):
+        msvc_cfg.extra_args.push("/OPT:REF")
+    if not has_opt_pair and not msvc_cfg.extra_args.contains("/OPT:ICF"):
+        msvc_cfg.extra_args.push("/OPT:ICF")
+    if dso_cfg.rt_core_import_lib != "" and not msvc_cfg.libs.contains(dso_cfg.rt_core_import_lib):
+        msvc_cfg.libs.push(dso_cfg.rt_core_import_lib)
+    msvc_cfg
+
+pub fn link_to_shared_hardened_v1(
+    object_files: [text],
+    output: text,
+    config: NativeLinkConfig,
+    dso_cfg: SharedDsoHardenedConfigV1
+) -> Result<text, text>:
+    """Link a hardened Carbon DSO atomically (with Darwin ad-hoc codesign + rename, single rt_core heap on Windows)."""
+    if object_files.len() == 0:
+        return Err("No object files to link into hardened DSO")
+    val env_target = env_get("SIMPLE_NATIVE_BUILD_TARGET") ?? ""
+    val target = if dso_cfg.triple != "": dso_cfg.triple elif config.target_triple != "": config.target_triple else: env_target
+    val effective_os = native_effective_link_os(host_os(), target, config.linker_abi)
+    val is_win = effective_os == "windows-mingw" or effective_os == "windows-msvc" or effective_os == "windows"
+    if is_win and dso_cfg.is_rt_core and dso_cfg.rt_core_import_lib != "":
+        return Err("Windows pack '{dso_cfg.pack_name}' enforces single simple_rt_core heap and cannot link another rt_core import library")
+    if is_win and not dso_cfg.is_rt_core and dso_cfg.rt_core_import_lib == "":
+        return Err("Windows pack '{dso_cfg.pack_name}' must link against simple_rt_core import library to enforce single heap")
+    if is_win and dso_cfg.rt_core_import_lib != "":
+        if dso_cfg.rt_core_import_lib.lower().ends_with(".dll"):
+            return Err("Windows rt_core_import_lib '{dso_cfg.rt_core_import_lib}' must be a .lib or .dll.a import library, not a raw .dll")
+        if not file_exists(dso_cfg.rt_core_import_lib):
+            return Err("Windows rt_core import library '{dso_cfg.rt_core_import_lib}' does not exist")
+
+    val slash = output.rfind("/")
+    val out_dir = if slash > 0: output.substring(0, slash) else: "."
+    val base_name = if slash >= 0: output.substring(slash + 1) else: output
+    val tmp_dir = "{out_dir}/.dso-tmp-{getpid()}"
+    if not dir_create_all(tmp_dir):
+        return Err("cannot create temp directory {tmp_dir}")
+    val tmp_output = "{tmp_dir}/{base_name}"
+    var tmp_dso_cfg = dso_cfg
+    var tmp_implib = ""
+    if dso_cfg.import_lib_path != "":
+        val islash = dso_cfg.import_lib_path.rfind("/")
+        val ibase = if islash >= 0: dso_cfg.import_lib_path.substring(islash + 1) else: dso_cfg.import_lib_path
+        tmp_implib = "{tmp_dir}/{ibase}"
+        tmp_dso_cfg.import_lib_path = tmp_implib
+
+    if effective_os == "windows-mingw" or (effective_os == "windows" and windows_link_flavor_for_config(config) == "gnu"):
+        var link_cc = ""
+        if native_tool_strict_requested_v1():
+            link_cc = match native_tool_strict_resolve_v1("cc"):
+                case Ok(v): v
+                case Err(e):
+                    val _rm = dir_remove_all(tmp_dir)
+                    return Err(e)
+            if not _mingw_driver_is_clang(link_cc):
+                val _rm = dir_remove_all(tmp_dir)
+                return Err("Windows GNU linking requires bootstrap-owned clang through CC")
+            val strict_extra_err = managed_native_extra_args_error_v1(config.extra_flags)
+            if strict_extra_err != "":
+                val _rm = dir_remove_all(tmp_dir)
+                return Err(strict_extra_err)
+        else:
+            val env_cc = env_get("CC") ?? ""
+            val simple_cc = env_get("SIMPLE_CC") ?? ""
+            val discovered_cc = if env_cc == "": (if simple_cc != "": simple_cc else: find_c_compiler_for_target(target)) else: ""
+            link_cc = mingw_link_driver_select(env_cc, discovered_cc)
+            if link_cc == "":
+                val _rm = dir_remove_all(tmp_dir)
+                return Err(mingw_link_driver_error(env_cc, discovered_cc))
+        var args = shared_mingw_hardened_dso_args_v1(object_files, tmp_output, config, tmp_dso_cfg)
+        if native_tool_strict_requested_v1():
+            val strict_linker = match native_tool_strict_resolve_v1("linker"):
+                case Ok(v): v
+                case Err(e):
+                    val _rm = dir_remove_all(tmp_dir)
+                    return Err(e)
+            args.push("-fuse-ld=" + strict_linker)
+        val (lo, le, rc) = _mingw_run_response_v1(link_cc, args, tmp_output)
+        if rc != 0:
+            val _rm = dir_remove_all(tmp_dir)
+            return Err("MinGW hardened DSO link failed (exit {rc}): {le}{lo}")
+    elif effective_os == "windows-msvc" or effective_os == "windows":
+        var msvc_cfg = shared_msvc_hardened_dso_config_v1(object_files, config, tmp_dso_cfg)
+        if native_tool_strict_requested_v1():
+            msvc_cfg.link_exe = match native_tool_strict_resolve_v1("linker"):
+                case Ok(v): v
+                case Err(e):
+                    val _rm = dir_remove_all(tmp_dir)
+                    return Err(e)
+        val linker = MsvcLinker.new(msvc_cfg)
+        match linker.link(tmp_output, object_files):
+            case Ok(_): pass
+            case Err(e):
+                val _rm = dir_remove_all(tmp_dir)
+                return Err("MSVC hardened DSO link failed: {e.message}")
+    else:
+        var cc = ""
+        if native_tool_strict_requested_v1():
+            cc = match native_tool_strict_resolve_v1("cc"):
+                case Ok(v): v
+                case Err(e):
+                    val _rm = dir_remove_all(tmp_dir)
+                    return Err(e)
+            val strict_extra_err = managed_native_extra_args_error_v1(config.extra_flags)
+            if strict_extra_err != "":
+                val _rm = dir_remove_all(tmp_dir)
+                return Err(strict_extra_err)
+        else:
+            val env_cc = env_get("SIMPLE_CC") ?? ""
+            cc = if env_cc != "": env_cc else: find_c_compiler_for_target(target)
+        if cc == "":
+            val _rm = dir_remove_all(tmp_dir)
+            return Err("Hardened Unix DSO linking requires clang")
+        val args = shared_unix_hardened_dso_args_v1(object_files, tmp_output, config, tmp_dso_cfg, effective_os)
+        val (lo, le, rc) = process_run_bounded(cc, args, 0, 67108864)
+        if rc != 0:
+            val _rm = dir_remove_all(tmp_dir)
+            return Err("Unix hardened DSO link failed (exit {rc}): {le}{lo}")
+        if effective_os == "macos" or effective_os == "darwin":
+            val cs_tool = if file_exists("/usr/bin/codesign"): "/usr/bin/codesign" else: "codesign"
+            val (cso, cse, cs_rc) = process_run(cs_tool, ["-s", "-", "--force", tmp_output])
+            if cs_rc != 0:
+                val _rm = dir_remove_all(tmp_dir)
+                return Err("Hardened Mach-O codesign failed (exit {cs_rc}): {cse}{cso}")
+
+    if tmp_implib != "":
+        if not file_exists(tmp_implib):
+            val _rm = dir_remove_all(tmp_dir)
+            return Err("hardened DSO linker did not produce import library {tmp_implib}")
+        if not file_rename(tmp_implib, dso_cfg.import_lib_path):
+            val _rm = dir_remove_all(tmp_dir)
+            return Err("cannot publish import library {dso_cfg.import_lib_path}")
+    if not file_rename(tmp_output, output):
+        val _rm = dir_remove_all(tmp_dir)
+        return Err("cannot publish hardened DSO {output}")
+    if not is_win:
+        val is_darwin = effective_os == "macos" or effective_os == "darwin"
+        val soname = if is_darwin:
+            "lib{dso_cfg.pack_name}.{dso_cfg.abi_major}.dylib"
+        else:
+            "lib{dso_cfg.pack_name}.so.{dso_cfg.abi_major}"
+        if soname != base_name:
+            val soname_path = "{out_dir}/{soname}"
+            val (_lo, _le, ln_rc) = process_run("ln", ["-sf", base_name, soname_path])
+            if ln_rc != 0:
+                if not file_copy(output, soname_path):
+                    val _rm = dir_remove_all(tmp_dir)
+                    return Err("cannot publish DT_SONAME symlink/copy {soname_path}")
+    val _rm = dir_remove_all(tmp_dir)
+    Ok(output)
 
 # ============================================================================
 # Exports

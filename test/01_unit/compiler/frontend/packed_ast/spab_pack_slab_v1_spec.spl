@@ -1,0 +1,331 @@
+use std.spec
+use std.common.crypto.sha256.{sha256_text, sha256_text_native_or_empty}
+use std.common.hash.xxh3.{xxh3_128_hex_text}
+use std.common.text_bytes.{bytes_to_text, utf8_bytes_valid}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove}
+use std.nogc_sync_mut.io.read_only_file_view.{
+    PersistentMappedFileViewV1, ReadOnlyFileViewErrorV1}
+use std.io_runtime.{getpid}
+use compiler.common.cache_contract.canonical_cache_codec_v1.{
+    canonical_cache_kind_file_ast_v1, canonical_file_ast_encode_v1,
+    canonical_file_ast_decode_v1}
+use compiler.common.cache_contract.file_ast_v1.{FileAstNodeV1, FileAstV1}
+use compiler.frontend.flat_ast_bridge.{
+    flat_pool_capture_arm, flat_pool_capture_take,
+    flat_pool_capture_take_trace, parse_and_build_module_scoped}
+use compiler.frontend.frontend_parse_cache.{frontend_parse_cache_scope}
+use compiler.frontend.frontend_spab_cache_v1.{
+    frontend_spab_pack_open_v1, frontend_spab_pack_close_v1,
+    frontend_spab_load_from_pack_v1}
+use compiler.frontend.core.flat_pool_codec.{
+    FLAT_POOL_CODEC_VERSION, flat_pool_type_trace_arm_v1, flat_pool_type_trace_take_v1,
+    flat_pool_type_trace_family_v1, flat_pool_enc_i64, flat_pool_enc_text,
+    flat_pool_enc_scalar_text}
+use compiler.frontend.core.flat_pool_packed_v1.{
+    SPAB_PACK_HEADER_BYTES_V1,
+    SpabDigestV1, SpabSourceV1, SpabPackEntryInputV1, SpabPackPortV1,
+    spab_pack_port_custom_v1,
+    flat_packed_encode_v1, flat_packed_decode_lines_v1, flat_packed_tokens_v1,
+    flat_packed_view_src_v1, flat_packed_close_v1,
+    flat_packed_pack_encode_v1, flat_packed_pack_store_v1,
+    flat_packed_pack_open_bytes_v1, flat_packed_pack_open_mmap_v1,
+    flat_packed_pack_open_v1, flat_packed_pack_close_v1, flat_packed_pack_lookup_v1}
+use compiler.frontend.frontend_shared_parse_cas_v1.{
+    frontend_shared_parse_pack_lookup_v1, frontend_shared_parse_bind_file_ast_v1}
+
+var _spabp_mem: [u8] = []
+var _spabp_closed: i64 = 0
+
+fn _spabp_open(root: text, rel: text) -> Result<PersistentMappedFileViewV1, ReadOnlyFileViewErrorV1>:
+    if rel == "missing.spabpack":
+        return Err(ReadOnlyFileViewErrorV1.open_failed)
+    Ok(PersistentMappedFileViewV1(map_handle: 99, size: _spabp_mem.len(), open: true))
+
+fn _spabp_size(view: PersistentMappedFileViewV1) -> i64:
+    _spabp_mem.len()
+
+fn _spabp_slice(view: PersistentMappedFileViewV1, off: u64, length: u64) -> Result<[u8], ReadOnlyFileViewErrorV1>:
+    val o = off.to_i64()
+    val l = length.to_i64()
+    if o < 0 or l < 0 or o + l > _spabp_mem.len():
+        return Err(ReadOnlyFileViewErrorV1.invalid_range)
+    var out: [u8] = []
+    var i = 0
+    while i < l:
+        out.push(_spabp_mem[o + i])
+        i = i + 1
+    Ok(out)
+
+fn _spabp_utf8(view: PersistentMappedFileViewV1, off: u64, length: u64) -> Result<text, ReadOnlyFileViewErrorV1>:
+    val o = off.to_i64()
+    val l = length.to_i64()
+    if o < 0 or l < 0 or o + l > _spabp_mem.len():
+        return Err(ReadOnlyFileViewErrorV1.invalid_range)
+    var out: [u8] = []
+    var i = 0
+    while i < l:
+        out.push(_spabp_mem[o + i])
+        i = i + 1
+    if not utf8_bytes_valid(out):
+        return Err(ReadOnlyFileViewErrorV1.invalid_range)
+    Ok(bytes_to_text(out))
+
+fn _spabp_close(view: PersistentMappedFileViewV1) -> bool:
+    _spabp_closed = _spabp_closed + 1
+    true
+
+fn _spabp_port() -> SpabPackPortV1:
+    spab_pack_port_custom_v1(_spabp_open, _spabp_size, _spabp_slice, _spabp_utf8, _spabp_close)
+
+fn _copy_bytes(src: [u8]) -> [u8]:
+    var out: [u8] = []
+    for b in src:
+        out.push(b)
+    out
+
+fn _sample_pool_lines(tag: text) -> (text, [i64]):
+    flat_pool_type_trace_arm_v1()
+    var parts: [text] = [FLAT_POOL_CODEC_VERSION + "\n"]
+    flat_pool_type_trace_family_v1(1)
+    parts.push(flat_pool_enc_i64([10, 20, 30]))
+    parts.push(flat_pool_enc_text([tag, "shared_sym"]))
+    flat_pool_type_trace_family_v1(5)
+    parts.push(flat_pool_enc_scalar_text(tag))
+    (parts.join(""), flat_pool_type_trace_take_v1())
+
+describe "Consolidated SPAB_PACK_V1 zero-copy reader and REV-02 coordination":
+    it "bundles multiple .spab blobs and performs O(log M) zero-copy lookup and token decode":
+        val (lines_a, trace_a) = _sample_pool_lines("mod_a")
+        val (lines_b, trace_b) = _sample_pool_lines("mod_b")
+        val sha_a = sha256_text(lines_a)
+        val sha_b = sha256_text(lines_b)
+        val cmp_sha = sha256_text("carbon-compiler-id")
+        val key_a = xxh3_128_hex_text("src/compiler/10.frontend/a.spl")
+        val key_b = xxh3_128_hex_text("src/compiler/10.frontend/b.spl")
+
+        val dig_a = [
+            SpabDigestV1(subject: 1, algo: 16, hex: key_a),
+            SpabDigestV1(subject: 1, algo: 1, hex: sha_a),
+            SpabDigestV1(subject: 2, algo: 1, hex: cmp_sha)
+        ]
+        val dig_b = [
+            SpabDigestV1(subject: 1, algo: 16, hex: key_b),
+            SpabDigestV1(subject: 1, algo: 1, hex: sha_b),
+            SpabDigestV1(subject: 2, algo: 1, hex: cmp_sha)
+        ]
+        val blob_a = flat_packed_encode_v1(lines_a, trace_a, dig_a, key_a)
+        val blob_b = flat_packed_encode_v1(lines_b, trace_b, dig_b, key_b)
+        expect(blob_a.len() > 64).to_equal(true)
+        expect(blob_b.len() > 64).to_equal(true)
+
+        val entries = [
+            SpabPackEntryInputV1(
+                logical_path: "src/compiler/10.frontend/a.spl",
+                module_key_hex: key_a, source_sha256: sha_a,
+                blob_bytes: blob_a, flags: 1
+            ),
+            SpabPackEntryInputV1(
+                logical_path: "src/compiler/10.frontend/b.spl",
+                module_key_hex: key_b, source_sha256: sha_b,
+                blob_bytes: blob_b, flags: 1
+            )
+        ]
+        val pack_res = flat_packed_pack_encode_v1(entries, 3)
+        expect(pack_res.is_ok()).to_equal(true)
+        val pack_bytes = pack_res.unwrap()
+        expect(pack_bytes.len() >= SPAB_PACK_HEADER_BYTES_V1 + 64).to_equal(true)
+
+        val pack_open = flat_packed_pack_open_bytes_v1(pack_bytes)
+        expect(pack_open.is_ok()).to_equal(true)
+        val pack = pack_open.unwrap()
+        expect(pack.entry_count).to_equal(2)
+
+        val view_a = frontend_shared_parse_pack_lookup_v1(
+            pack, "src/compiler/10.frontend/a.spl", key_a, sha_a, dig_a)
+        expect(view_a.is_ok()).to_equal(true)
+        val va = view_a.unwrap()
+        expect(va.valid).to_equal(true)
+        expect(va.src.base_offset >= pack.blobs_off).to_equal(true)
+        expect(va.src.base_offset % 64).to_equal(0)
+        expect(va.src.owns_view).to_equal(false)
+
+        val toks = flat_packed_tokens_v1(va, [])
+        expect(toks.ok).to_equal(true)
+        expect(toks.texts.contains("mod_a")).to_equal(true)
+
+        val view_b = flat_packed_pack_lookup_v1(pack, "src/compiler/10.frontend/b.spl", key_b, sha_b)
+        expect(view_b.is_ok()).to_equal(true)
+        expect(view_b.unwrap().string_at(0)).to_equal("mod_b")
+
+        val root = "/tmp/spab_pack_spec_{getpid()}"
+        dir_create_all(root)
+        val disk_path = "{root}/pack.spabpack"
+        expect(flat_packed_pack_store_v1(disk_path, pack_bytes)).to_equal(true)
+        expect(flat_packed_pack_store_v1(disk_path, pack_bytes)).to_equal(true)
+        var alt_pack = _copy_bytes(pack_bytes)
+        alt_pack[alt_pack.len() - 1] = if alt_pack[alt_pack.len() - 1] == 0x61u8: 0x62u8 else: 0x61u8
+        expect(flat_packed_pack_store_v1(disk_path, alt_pack)).to_equal(false)
+
+        val disk_open = flat_packed_pack_open_v1(disk_path)
+        expect(disk_open.is_ok()).to_equal(true)
+        val disk_view = flat_packed_pack_lookup_v1(
+            disk_open.unwrap(), "src/compiler/10.frontend/a.spl", key_a, sha_a)
+        expect(disk_view.is_ok()).to_equal(true)
+        expect(flat_packed_pack_close_v1(disk_open.unwrap())).to_equal(true)
+        dir_remove(root, true)
+
+    it "loads ParserModule end-to-end via frontend_spab_pack_open_v1 and frontend_spab_load_from_pack_v1":
+        val sample_src = "fn spab_pack_sum(a: i64, b: i64) -> i64:\n    a + b\n"
+        val logical_path = "src/compiler/10.frontend/sample_pack_mod.spl"
+        val key = xxh3_128_hex_text(sample_src)
+        val sd_raw = sha256_text_native_or_empty(frontend_parse_cache_scope())
+        val sd = if sd_raw != "": sd_raw else: sha256_text(frontend_parse_cache_scope())
+        val src_sha_raw = sha256_text_native_or_empty(sample_src)
+        val src_sha = if src_sha_raw != "": src_sha_raw else: sha256_text(sample_src)
+        val mod_key = xxh3_128_hex_text(logical_path)
+
+        flat_pool_capture_arm()
+        val fresh = parse_and_build_module_scoped(sample_src, logical_path, false)
+        val blob = flat_pool_capture_take()
+        val trace = flat_pool_capture_take_trace()
+        val digests = [
+            SpabDigestV1(subject: 1, algo: 16, hex: key),
+            SpabDigestV1(subject: 1, algo: 1, hex: src_sha),
+            SpabDigestV1(subject: 2, algo: 1, hex: sd)
+        ]
+        val member_blob = flat_packed_encode_v1(blob, trace, digests, mod_key)
+        expect(member_blob.len() > 64).to_equal(true)
+        val pack_bytes = flat_packed_pack_encode_v1([
+            SpabPackEntryInputV1(
+                logical_path: logical_path,
+                module_key_hex: "",
+                source_sha256: src_sha,
+                blob_bytes: member_blob,
+                flags: 0
+            )
+        ], 1).unwrap()
+
+        val root = "/tmp/spab_frontend_pack_{getpid()}"
+        dir_create_all(root)
+        val disk_path = "{root}/fe.spabpack"
+        expect(flat_packed_pack_store_v1(disk_path, pack_bytes)).to_equal(true)
+        val opened = frontend_spab_pack_open_v1(disk_path)
+        expect(opened.is_ok()).to_equal(true)
+        val pack = opened.unwrap()
+        val loaded = frontend_spab_load_from_pack_v1(
+            pack, key, sample_src, src_sha, logical_path, logical_path)
+        if sd_raw != "" and src_sha_raw != "":
+            expect(loaded.is_some()).to_equal(true)
+            expect(loaded.unwrap().functions.keys().len()).to_equal(fresh.functions.keys().len())
+        else:
+            expect(loaded.is_none()).to_equal(true)
+        val direct_lookup = flat_packed_pack_lookup_v1(pack, logical_path, "", src_sha)
+        expect(direct_lookup.is_ok()).to_equal(true)
+        expect(frontend_spab_pack_close_v1(pack)).to_equal(true)
+        dir_remove(root, true)
+
+    it "coordinates REV-02 FileAstV1 metadata with canonical_cache_codec_v1 binary encoding":
+        val src_sha = sha256_text("fn hello(): 1")
+        val owner_sha = sha256_text("carbon-owner-v1")
+        val grammar_sha = sha256_text("simple-grammar-v1")
+        val ast = FileAstV1(
+            source_blob_digest: src_sha,
+            grammar_digest: grammar_sha,
+            compiler_owner_digest: owner_sha,
+            string_table: ["hello"],
+            nodes: [FileAstNodeV1(kind: 1, flags: 0, source_start: 0, source_end: 13,
+                first_child: 0, child_count: 0, payload_index: -1)],
+            payload_tables: [],
+            root_node: 0,
+            public_summary_digest: sha256_text("sum"),
+            semantic_read_set_digest: sha256_text("reads")
+        )
+        val env_res = frontend_shared_parse_bind_file_ast_v1(
+            ast, "src/compiler/10.frontend/a.spl", src_sha, owner_sha)
+        expect(env_res.is_ok()).to_equal(true)
+        val env = env_res.unwrap()
+        expect(env.kind).to_equal(canonical_cache_kind_file_ast_v1())
+        expect(env.schema).to_equal(1)
+
+        val canonical_bytes = canonical_file_ast_encode_v1(ast)
+        val decoded_ast = canonical_file_ast_decode_v1(canonical_bytes)
+        expect(decoded_ast.ok).to_equal(true)
+        expect(decoded_ast.value.unwrap().nodes.len()).to_equal(1)
+
+        val empty_ast = FileAstV1(
+            source_blob_digest: src_sha, grammar_digest: grammar_sha, compiler_owner_digest: owner_sha,
+            string_table: [], nodes: [], payload_tables: [], root_node: 0,
+            public_summary_digest: sha256_text("sum"), semantic_read_set_digest: sha256_text("reads")
+        )
+        expect(frontend_shared_parse_bind_file_ast_v1(
+            empty_ast, "src/compiler/10.frontend/a.spl", src_sha, owner_sha).unwrap_err()).to_equal("file-ast-empty-nodes")
+
+        val bad_owner = frontend_shared_parse_bind_file_ast_v1(
+            ast, "src/compiler/10.frontend/a.spl", src_sha, sha256_text("wrong"))
+        expect(bad_owner.is_err()).to_equal(true)
+        expect(bad_owner.unwrap_err()).to_equal("file-ast-digest-mismatch")
+
+    it "fails closed on truncated, bad-magic, tampered, mmap errors, and out-of-range SpabSourceV1":
+        val (lines_a, trace_a) = _sample_pool_lines("mod_a")
+        val sha_a = sha256_text(lines_a)
+        val cmp_sha = sha256_text("carbon-compiler-id")
+        val key_a = xxh3_128_hex_text("src/compiler/10.frontend/a.spl")
+        val dig_a = [
+            SpabDigestV1(subject: 1, algo: 16, hex: key_a),
+            SpabDigestV1(subject: 1, algo: 1, hex: sha_a),
+            SpabDigestV1(subject: 2, algo: 1, hex: cmp_sha)
+        ]
+        val blob_a = flat_packed_encode_v1(lines_a, trace_a, dig_a, key_a)
+        val pack_bytes = flat_packed_pack_encode_v1([
+            SpabPackEntryInputV1(
+                logical_path: "src/compiler/10.frontend/a.spl",
+                module_key_hex: key_a, source_sha256: sha_a,
+                blob_bytes: blob_a, flags: 0
+            )
+        ], 1).unwrap()
+
+        var trunc: [u8] = []
+        var i = 0
+        while i < 80:
+            trunc.push(pack_bytes[i])
+            i = i + 1
+        expect(flat_packed_pack_open_bytes_v1(trunc).unwrap_err()).to_equal("truncated-or-out-of-bounds")
+
+        var bad_magic = _copy_bytes(pack_bytes)
+        bad_magic[0] = 0x58u8
+        expect(flat_packed_pack_open_bytes_v1(bad_magic).unwrap_err()).to_equal("spab-pack-bad-magic")
+
+        var tampered = _copy_bytes(pack_bytes)
+        tampered[tampered.len() - 1] = if tampered[tampered.len() - 1] == 0x61u8: 0x62u8 else: 0x61u8
+        expect(flat_packed_pack_open_bytes_v1(tampered).unwrap_err()).to_equal("checksum-mismatch")
+
+        val valid_pack = flat_packed_pack_open_bytes_v1(pack_bytes).unwrap()
+        val bad_sha = flat_packed_pack_lookup_v1(
+            valid_pack, "src/compiler/10.frontend/a.spl", key_a, sha256_text("different"))
+        expect(bad_sha.unwrap_err()).to_equal("source-digest-mismatch")
+
+        _spabp_mem = _copy_bytes(tampered)
+        _spabp_closed = 0
+        val mmap_bad = flat_packed_pack_open_mmap_v1(_spabp_port(), "cas", "bad.spabpack", "", true)
+        expect(mmap_bad.unwrap_err()).to_equal("checksum-mismatch")
+        expect(_spabp_closed).to_equal(1)
+
+        _spabp_mem = _copy_bytes(pack_bytes)
+        _spabp_closed = 0
+        val mmap_ok = flat_packed_pack_open_mmap_v1(_spabp_port(), "cas", "ok.spabpack", valid_pack.content_digest, true).unwrap()
+        val m_view = flat_packed_pack_lookup_v1(mmap_ok, "src/compiler/10.frontend/a.spl", "", sha_a).unwrap()
+        expect(m_view.src.owns_view).to_equal(false)
+        expect(flat_packed_close_v1(m_view)).to_equal(true)
+        expect(_spabp_closed).to_equal(0)
+        expect(flat_packed_pack_close_v1(mmap_ok)).to_equal(true)
+        expect(_spabp_closed).to_equal(1)
+
+        val bad_src = SpabSourceV1(
+            mapped: false,
+            view: PersistentMappedFileViewV1(map_handle: -1, size: 0, open: false),
+            bytes: blob_a,
+            size: blob_a.len(),
+            base_offset: 64,
+            owns_view: true
+        )
+        expect(flat_packed_view_src_v1(bad_src).reason).to_equal("source bounds out of range")

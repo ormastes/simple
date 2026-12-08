@@ -889,3 +889,57 @@ fn absence_guard_narrowing_keeps_option_view_for_aliases_statements_and_non_dive
     assert_eq!(run("n11"), 3, "`break` guard narrows the loop binding");
     assert_eq!(run("n12"), 42, "reassignment after the guard keeps the Option type");
 }
+
+#[test]
+fn f64_mod_is_truncated_in_jit() {
+    let source = "
+fn rem_of(a: f64, b: f64) -> f64:
+    a % b
+
+fn probe() -> i64:
+    if rem_of(-17.0, 5.0) == -2.0 and rem_of(7.0, -3.0) == 1.0:
+        return 1
+    0
+";
+    let jit = jit_compile(source).expect("compile f64 % in JIT");
+    let rem_bits = |a: f64, b: f64| -> f64 {
+        let raw = unsafe { jit.call_i64_i64_i64("rem_of", a.to_bits() as i64, b.to_bits() as i64) }
+            .expect("call rem_of");
+        f64::from_bits(raw as u64)
+    };
+    assert_eq!(rem_bits(-17.0, 5.0), -2.0);
+    assert_eq!(rem_bits(7.0, -3.0), 1.0);
+    assert_eq!(rem_bits(-7.5, 2.0), -1.5);
+    assert_eq!(rem_bits(7.5, -2.0), 1.5);
+    assert_eq!(rem_bits(-7.5, -2.0), -1.5);
+    assert_eq!(rem_bits(17.0, 5.0), 2.0);
+    assert_eq!(unsafe { jit.call_i64_void("probe").expect("call probe") }, 1);
+}
+
+#[test]
+fn test_jit_some_empty_text_and_ok_empty_text_presence() {
+    let source = r#"
+fn f_some() -> text?:
+    Some("")
+
+fn f_ok_empty() -> Result<text, text>:
+    Ok("")
+
+fn f_ok_nonempty() -> Result<text, text>:
+    Ok("x")
+
+fn probe() -> i64:
+    val a = f_some()
+    val b: text? = ""
+    val c = f_ok_empty()
+    val d = f_ok_nonempty()
+    val ra = if a.?: 1 else: 0
+    val rb = if b.?: 1 else: 0
+    val rc = if c.?: 1 else: 0
+    val rd = if d.?: 1 else: 0
+    ra * 1000 + rb * 100 + rc * 10 + rd
+"#;
+    let jit = jit_compile(source).expect("compile empty text presence fixture");
+    let v = unsafe { jit.call_i64_void("probe").expect("run empty text presence fixture") };
+    assert_eq!(v, 1001, "expected Some(\"\")=1, bare \"\"=0, Ok(\"\")=0, Ok(\"x\")=1");
+}

@@ -1,0 +1,240 @@
+# @tag:in-development
+"""
+## Purpose and audience
+Purpose: This spec pins the CI failure contract: status.json at start and finish,
+error.md on failure sharing one failure ID, exit mapping 134/124/125/0 with the
+reason recorded separately, dump capture status, and that a reporter failure
+never turns a failure green.
+Audience: Maintainers of the Simple debug CLI and the CI supervisor lane.
+Design: doc/05_design/app/debug_ci_failure_contract/design.md
+"""
+# @req REQ-008 REQ-009 REQ-014 NFR-001 NFR-007
+use std.spec.{describe, it, expect, step}
+use std.common.base_encoding.{text_to_bytes}
+use std.nogc_sync_mut.io_runtime.{dir_create_all, file_exists, file_read}
+use app.cli_debug.output_journal_v1.{
+    JournalStreamV1, output_journal_new_v1,
+}
+use app.cli_debug.ci_failure_contract_v1.{
+    CI_STATUS_SCHEMA_V1,
+    CiRunIdentityV1, CiOutcomeV1, CiRawExitV1, CiFailureRecordV1, CiFailureLatchV1,
+    CiDumpStatusV1, CiArtifactSinkV1, CiFileSinkV1,
+    ci_exit_code_v1, ci_write_starting_status_v1, ci_finish_v1, ci_console_lines_v1,
+}
+
+val BUILD_ID = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+fn identity(dir: text) -> CiRunIdentityV1:
+    expect(dir_create_all(dir)).to_equal(true)
+    CiRunIdentityV1(run_id: "run-1", attempt: 1, worker: "w0", session_id: "host/d17", artifact_dir: dir)
+
+fn assert_record(failure_id: text) -> CiFailureRecordV1:
+    CiFailureRecordV1(
+        failure_id: failure_id, outcome: CiOutcomeV1.AssertAbort,
+        reason: "assertion failed", site: "queue.count <= queue.capacity",
+        location: "queue.spl:142", actual: "5", expected: "<= 4", thread: "main",
+        raw: CiRawExitV1(exit_code: 134, signal: "SIGABRT", exception: ""))
+
+fn fresh_latch(record: CiFailureRecordV1) -> CiFailureLatchV1:
+    val latch = CiFailureLatchV1()
+    expect(latch.latch(record)).to_equal(true)
+    latch
+
+# A sink that refuses every write: models a full disk / unwritable reporter.
+# class + `me fn`: handles are value copies, mutating methods must be `me`
+# (debug_profile skill.md "The one hazard").
+class RefusingSinkV1:
+    attempts: i64
+
+impl CiArtifactSinkV1 for RefusingSinkV1:
+    me fn write_atomic(path: text, content: text) -> bool:
+        self.attempts = self.attempts + 1
+        false
+
+describe "CI exit mapping (host independent)":
+    it "maps pass/abort/timeout/launch-failure to 0/134/124/125":
+        # @req: REQ-014
+        step("maps pass/abort/timeout/launch-failure to 0/134/124/125")
+        expect(ci_exit_code_v1(CiOutcomeV1.Pass)).to_equal(0)
+        expect(ci_exit_code_v1(CiOutcomeV1.AssertAbort)).to_equal(134)
+        expect(ci_exit_code_v1(CiOutcomeV1.Timeout)).to_equal(124)
+        expect(ci_exit_code_v1(CiOutcomeV1.LaunchFailed)).to_equal(125)
+
+describe "status.json is written at start and at finish":
+    it "writes a starting status immediately, before any launch":
+        # @req: REQ-008
+        step("writes a starting status immediately, before any launch")
+        val dir = "build/test-ci-contract-starting"
+        val id = identity(dir)
+        val sink = CiFileSinkV1()
+        val written = ci_write_starting_status_v1(sink, id, "interp", 1, "queue_spec", BUILD_ID, 1000)
+        expect(written.is_ok()).to_equal(true)
+        expect(file_exists(dir + "/status.json")).to_equal(true)
+        val body = file_read(dir + "/status.json")
+        expect(body.contains("\"schema\": \"" + CI_STATUS_SCHEMA_V1 + "\"")).to_equal(true)
+        expect(body.contains("\"phase\": \"starting\"")).to_equal(true)
+        expect(file_exists(dir + "/error.md")).to_equal(false)
+
+    it "pass: final status, exit 0, no error.md":
+        # @req: REQ-008
+        step("pass: final status, exit 0, no error.md")
+        val dir = "build/test-ci-contract-pass"
+        val id = identity(dir)
+        val sink = CiFileSinkV1()
+        expect(ci_write_starting_status_v1(sink, id, "interp", 1, "queue_spec", BUILD_ID, 1000).is_ok()).to_equal(true)
+        val latch = CiFailureLatchV1()
+        val journal = output_journal_new_v1(4096, 1024)
+        val dump = CiDumpStatusV1(status: "disabled", reason: "pass", bundle_root: "")
+        val result = ci_finish_v1(sink, id, latch, journal, dump, 5000, 2000)
+        expect(result.exit_code).to_equal(0)
+        expect(result.status_written).to_equal(true)
+        expect(result.error_written).to_equal(false)
+        val body = file_read(dir + "/status.json")
+        expect(body.contains("\"phase\": \"final\"")).to_equal(true)
+        expect(body.contains("\"outcome\": \"pass\"")).to_equal(true)
+        expect(body.contains("\"ci_exit_code\": 0")).to_equal(true)
+        expect(file_exists(dir + "/error.md")).to_equal(false)
+
+describe "CI assert with dump disabled":
+    it "status.json and error.md share the failure ID and the exit is 134":
+        # @req: REQ-009
+        # @req: REQ-014
+        step("status.json and error.md share the failure ID and the exit is 134")
+        val dir = "build/test-ci-contract-assert-nodump"
+        val id = identity(dir)
+        val sink = CiFileSinkV1()
+        expect(ci_write_starting_status_v1(sink, id, "interp", 1, "queue_spec", BUILD_ID, 1000).is_ok()).to_equal(true)
+        val latch = fresh_latch(assert_record("F-77"))
+        val journal = output_journal_new_v1(4096, 1024)
+        journal.append(JournalStreamV1.Stdout, text_to_bytes("queue started\n"))
+        val dump = CiDumpStatusV1(status: "disabled", reason: "--dump=off", bundle_root: "")
+        val result = ci_finish_v1(sink, id, latch, journal, dump, 5000, 2000)
+        expect(result.exit_code).to_equal(134)
+        expect(result.status_written).to_equal(true)
+        expect(result.error_written).to_equal(true)
+        val status = file_read(dir + "/status.json")
+        val error = file_read(dir + "/error.md")
+        expect(status.contains("\"failure_id\": \"F-77\"")).to_equal(true)
+        expect(error.contains("F-77")).to_equal(true)
+        expect(status.contains("\"ci_exit_code\": 134")).to_equal(true)
+        # reason is recorded separately from the code
+        expect(status.contains("\"reason\": \"assertion failed\"")).to_equal(true)
+        expect(status.contains("\"signal\": \"SIGABRT\"")).to_equal(true)
+        expect(status.contains("\"dump\"")).to_equal(true)
+        expect(status.contains("\"status\": \"disabled\"")).to_equal(true)
+        expect(error.contains("queue.spl:142")).to_equal(true)
+        expect(error.contains("queue started")).to_equal(true)
+
+    it "console lines carry the failure ID and omit Next: when no bundle was written":
+        # @req: REQ-009
+        step("console lines carry the failure ID and omit Next: when no bundle was written")
+        val dump = CiDumpStatusV1(status: "unavailable", reason: "no build id", bundle_root: "")
+        val lines = ci_console_lines_v1("queue_spec", assert_record("F-77"), "s/status.json", "s/error.md", dump)
+        expect(lines[0]).to_equal("FAILED queue_spec [SIGABRT] queue.spl:142 failure=F-77")
+        var has_next = false
+        for line in lines:
+            if line.starts_with("Next:"): has_next = true
+        expect(has_next).to_equal(false)
+        expect(lines.contains("Dump: unavailable (no build id)")).to_equal(true)
+
+    it "console emits exactly one Next: inspect hint when a bundle exists":
+        # @req: REQ-009
+        step("console emits exactly one Next: inspect hint when a bundle exists")
+        val dump = CiDumpStatusV1(status: "written", reason: "", bundle_root: "a/bundle")
+        val lines = ci_console_lines_v1("queue_spec", assert_record("F-77"), "s/status.json", "s/error.md", dump)
+        var next_count = 0
+        for line in lines:
+            if line == "Next: simple debug inspect a/bundle": next_count = next_count + 1
+        expect(next_count).to_equal(1)
+
+describe "first failure is latched":
+    it "a second failure never replaces the first":
+        # @req: REQ-014
+        step("a second failure never replaces the first")
+        val latch = fresh_latch(assert_record("F-1"))
+        val second = CiFailureRecordV1(
+            failure_id: "F-2", outcome: CiOutcomeV1.Timeout, reason: "deadline",
+            site: "", location: "", actual: "", expected: "", thread: "",
+            raw: CiRawExitV1(exit_code: 124, signal: "", exception: ""))
+        expect(latch.latch(second)).to_equal(false)
+        val first = latch.first()
+        expect(first.is_some()).to_equal(true)
+        expect(first.unwrap().failure_id).to_equal("F-1")
+
+describe "timeout and launch failure":
+    it "timeout finishes with 124 and reason recorded":
+        # @req: REQ-014
+        step("timeout finishes with 124 and reason recorded")
+        val dir = "build/test-ci-contract-timeout"
+        val id = identity(dir)
+        val record = CiFailureRecordV1(
+            failure_id: "F-T", outcome: CiOutcomeV1.Timeout, reason: "wall clock 30s exceeded",
+            site: "", location: "", actual: "", expected: "", thread: "",
+            raw: CiRawExitV1(exit_code: -1, signal: "SIGKILL", exception: ""))
+        val latch = fresh_latch(record)
+        val sink = CiFileSinkV1()
+        val journal = output_journal_new_v1(4096, 1024)
+        val dump = CiDumpStatusV1(status: "unavailable", reason: "target killed", bundle_root: "")
+        val result = ci_finish_v1(sink, id, latch, journal, dump, 5000, 2000)
+        expect(result.exit_code).to_equal(124)
+        val status = file_read(dir + "/status.json")
+        expect(status.contains("\"outcome\": \"timeout\"")).to_equal(true)
+        expect(status.contains("\"reason\": \"wall clock 30s exceeded\"")).to_equal(true)
+
+    it "launch failure finishes with 125":
+        # @req: REQ-014
+        step("launch failure finishes with 125")
+        val dir = "build/test-ci-contract-launch"
+        val id = identity(dir)
+        val record = CiFailureRecordV1(
+            failure_id: "F-L", outcome: CiOutcomeV1.LaunchFailed, reason: "exec: no such file",
+            site: "", location: "", actual: "", expected: "", thread: "",
+            raw: CiRawExitV1(exit_code: 127, signal: "", exception: ""))
+        val latch = fresh_latch(record)
+        val journal = output_journal_new_v1(4096, 1024)
+        val dump = CiDumpStatusV1(status: "unavailable", reason: "never launched", bundle_root: "")
+        val result = ci_finish_v1(CiFileSinkV1(), id, latch, journal, dump, 5000, 2000)
+        expect(result.exit_code).to_equal(125)
+
+describe "reporter failure never turns failure green":
+    it "an unwritable sink keeps exit 134 and reports the reporter errors":
+        # @req: REQ-009
+        # @req: NFR-007
+        step("an unwritable sink keeps exit 134 and reports the reporter errors")
+        val dir = "build/test-ci-contract-reporter-fail"
+        val id = identity(dir)
+        val sink = RefusingSinkV1(attempts: 0)
+        val latch = fresh_latch(assert_record("F-R"))
+        val journal = output_journal_new_v1(4096, 1024)
+        val dump = CiDumpStatusV1(status: "disabled", reason: "--dump=off", bundle_root: "")
+        val result = ci_finish_v1(sink, id, latch, journal, dump, 5000, 2000)
+        expect(result.exit_code).to_equal(134)
+        expect(result.status_written).to_equal(false)
+        expect(result.error_written).to_equal(false)
+        expect(result.reporter_errors.len() > 0).to_equal(true)
+        expect(file_exists(dir + "/status.json")).to_equal(false)
+
+    it "an unwritable sink on a pass still returns 0 but reports the reporter error":
+        # @req: NFR-007
+        step("an unwritable sink on a pass still returns 0 but reports the reporter error")
+        val dir = "build/test-ci-contract-reporter-fail-pass"
+        val id = identity(dir)
+        val sink = RefusingSinkV1(attempts: 0)
+        val journal = output_journal_new_v1(4096, 1024)
+        val dump = CiDumpStatusV1(status: "disabled", reason: "pass", bundle_root: "")
+        val result = ci_finish_v1(sink, id, CiFailureLatchV1(), journal, dump, 5000, 2000)
+        expect(result.exit_code).to_equal(0)
+        expect(result.status_written).to_equal(false)
+        expect(result.reporter_errors.len() > 0).to_equal(true)
+
+describe "parallel workers":
+    it "two workers of the same run never share an artifact dir":
+        # @req: REQ-008
+        step("two workers of the same run never share an artifact dir")
+        val a = identity("build/test-ci-contract-par/run-1/1/w0/host-d1")
+        val b = identity("build/test-ci-contract-par/run-1/1/w1/host-d2")
+        val sink = CiFileSinkV1()
+        expect(ci_write_starting_status_v1(sink, a, "interp", 1, "spec_a", BUILD_ID, 1000).is_ok()).to_equal(true)
+        expect(ci_write_starting_status_v1(sink, b, "interp", 1, "spec_b", BUILD_ID, 1000).is_ok()).to_equal(true)
+        expect(file_read(a.artifact_dir + "/status.json").contains("\"worker\": \"w0\"")).to_equal(true)
+        expect(file_read(b.artifact_dir + "/status.json").contains("\"worker\": \"w1\"")).to_equal(true)

@@ -1,0 +1,609 @@
+# @cover src/compiler/70.backend/backend/runtime_compiler.spl
+# @cover src/compiler/70.backend/linker/obj_taker.spl
+# @cover src/compiler/70.backend/linker/elf/elf_exec_writer.spl
+# @cover src/compiler/70.backend/linker/elf/shared_object.spl
+# @cover src/compiler/70.backend/linker/object_handoff_link_bridge_v1.spl
+# @cover src/compiler/70.backend/linker/link_engine_external.spl
+# @cover src/compiler/70.backend/linker/_LinkerWrapper/shared_linking.spl
+# @cover src/compiler/80.driver/driver_build/library_unit_dynlib_v1.spl
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{
+    file_read, file_read_bytes, file_exists, file_write,
+    dir_create_all, dir_remove_all, process_run, time_now_unix_micros
+}
+use std.common.kernel_plugin.ids.{KpfId128, KpfDigest256}
+use std.common.kernel_plugin.schema_header.{KpfSchemaHeaderV1, KPF_ABI_VERSION_V1, KPF_SCHEMA_HEADER_V1_SIZE}
+use std.common.linker.link_request_v1.{LinkTargetV1, LinkRequestV1}
+
+use compiler.common.compiler_instantiation_port_v1.{
+    CompilerInstantiationPortV1,
+    InstantiationTypeInfoV1,
+    InstantiationTypeHintV1,
+    InstantiationResultV1,
+    InstantiationContextHandleV1,
+    instantiation_default_type_info_v1,
+    compiler_instantiation_port_noop_v1,
+    compiler_instantiation_create_context_v1,
+    compiler_instantiation_infer_types_v1,
+    compiler_instantiation_instantiate_template_v1,
+    compiler_instantiation_check_types_v1
+}
+use compiler.backend.linker.obj_taker.{
+    ObjTaker, ObjTakerConfig, Template, TemplateKind,
+    objtakerconfig_default, objtaker_with_port, objtaker_with_port_and_context,
+    objtaker_infer_type_args, objtaker_instantiate
+}
+use compiler.backend.backend.runtime_compiler.{
+    RuntimeRtCoreSharedRequestV1,
+    runtime_rt_core_nogc_pack_names_v1,
+    runtime_rt_core_excluded_pack_names_v1,
+    runtime_rt_core_required_export_symbols_v1,
+    runtime_rt_core_c_sources_for_target_v1,
+    runtime_rt_core_version_script_v1,
+    runtime_rt_core_macho_exported_symbols_v1,
+    runtime_rt_core_windows_def_v1,
+    runtime_rt_core_windows_dllmain_c_v1,
+    runtime_plan_rt_core_shared_v1,
+    runtime_build_rt_core_shared_v1
+}
+use compiler.backend.linker.native_config.{NativeLinkConfig}
+use compiler.backend.linker._LinkerWrapper.shared_linking.{
+    SharedDsoHardenedConfigV1,
+    shared_unix_hardened_dso_args_v1,
+    shared_mingw_hardened_dso_args_v1,
+    shared_msvc_hardened_dso_config_v1,
+    link_to_shared_hardened_v1
+}
+use compiler.backend.linker.elf.elf_exec_writer.{
+    ElfOutSec, elf_out_sec, elf_exec_plan, elf_exec_plan_class,
+    ELF_SEG_R, ELF_SEG_RX, ELF_SEG_RW,
+    PT_GNU_RELRO, PT_LOAD, SHF_ALLOC, SHF_EXECINSTR, SHF_WRITE,
+    SHT_PROGBITS_E, SHT_NOBITS_E
+}
+use compiler.backend.linker.elf.shared_object.{elf_parse_shared_named, elf_so_inspect_relro, elf_so_inspect_relro_with_page}
+use compiler.backend.linker.link_engine_external.{
+    LINK_ARCH_X86_64, LINK_OS_LINUX, LINK_OS_WINDOWS,
+    LINK_ABI_GNU, LINK_ABI_MSVC,
+    LINK_OBJECT_FORMAT_ELF, LINK_OBJECT_FORMAT_PE, LINK_ENDIAN_LITTLE,
+    SharedPackLinkKindV1,
+    SharedPackLinkInputV1,
+    shared_pack_link_kind_for_triple_v1,
+    shared_pack_validate_inputs_v1,
+    shared_pack_link_args_v1,
+    link_request_config_with_shared_packs_v1
+}
+use compiler.driver.driver_build.library_unit_dynlib_v1.{
+    LibraryUnitDynlibNamingRequestV1,
+    LibraryUnitExecRpathRequestV1,
+    LibraryUnitDynlibWriteRequestV1,
+    library_unit_dynlib_naming_v1,
+    library_unit_hardened_dso_link_flags_v1,
+    library_unit_exec_rpath_flags_v1,
+    library_unit_dynlib_write_v1
+}
+
+fn _has_flag(args: [text], flag: text) -> bool:
+    for a in args:
+        if a == flag:
+            return true
+    false
+
+fn _has_flag_prefix(args: [text], prefix: text) -> bool:
+    for a in args:
+        if a.starts_with(prefix):
+            return true
+    false
+
+fn _joined(args: [text]) -> text:
+    args.join(" ")
+
+fn _spec_create_ctx() -> i64:
+    42
+
+fn _spec_destroy_ctx(h: i64):
+    ()
+
+fn _spec_infer_types(h: i64, tmpl_json: text, hints_json: text) -> text:
+    if hints_json.contains("\"{h." + "source}\"") or not hints_json.contains("\"source\":"):
+        return "[]"
+    if not hints_json.contains("call_site_a") or not tmpl_json.contains("Box\\\"T"):
+        return "[]"
+    "[{\"kind\":\"int\",\"name\":\"i64\",\"bits\":64,\"signed\":true}]"
+
+fn _spec_instantiate_tmpl(h: i64, tmpl_json: text, types_json: text) -> text:
+    if not tmpl_json.contains("Box\\\"T") or not types_json.contains("\"i64\""):
+        return "{\"success\":false,\"error\":\"bad json\"}"
+    "{\"success\":true,\"code\":[144,195]}"
+
+fn _spec_instantiate_typed(h: i64, name: text, params: [text], types: [InstantiationTypeInfoV1]) -> InstantiationResultV1:
+    InstantiationResultV1(success: true, code: [1u8], has_error: false, error: "")
+
+fn _spec_check_types(h: i64, code: [u8]) -> bool:
+    code.len() > 0
+
+fn _make_link_req(os: i64, abi: i64, fmt: i64) -> LinkRequestV1:
+    val hdr = KpfSchemaHeaderV1(
+        abi_version: KPF_ABI_VERSION_V1,
+        struct_size: KPF_SCHEMA_HEADER_V1_SIZE,
+        schema_id: KpfId128(hi: 1, lo: 1),
+        schema_major: 1,
+        schema_minor: 0,
+        schema_digest: KpfDigest256(w0: 1, w1: 0, w2: 0, w3: 0),
+        reserved0: 0
+    )
+    LinkRequestV1(
+        header: hdr,
+        target: LinkTargetV1(
+            arch: LINK_ARCH_X86_64,
+            os: os,
+            abi: abi,
+            object_format: fmt,
+            endian: LINK_ENDIAN_LITTLE,
+            address_width: 64
+        ),
+        inputs_manifest_digest: KpfDigest256(w0: 2, w1: 0, w2: 0, w3: 0),
+        output_contract: 1,
+        semantic_profile_digest: KpfDigest256(w0: 3, w1: 0, w2: 0, w3: 0),
+        runtime_sysroot_digest: KpfDigest256(w0: 4, w1: 0, w2: 0, w3: 0),
+        required_features: 0,
+        layout_handle: 0,
+        debug_handle: 0,
+        reproducibility: 0
+    )
+
+describe "CBS-W2 ObjTaker instantiation port decoupling":
+    it "has zero upward compiler.loader dependencies in obj_taker.spl":
+        val src = file_read("src/compiler/70.backend/linker/obj_taker.spl")
+        expect(src.contains("compiler.loader.loader.compiler_sffi")).to_be(false)
+        expect(src.contains("use compiler.loader")).to_be(false)
+        expect(src.contains("CompilerInstantiationPortV1")).to_be(true)
+
+    it "fails closed with noop port and routes bound callbacks via objtaker_with_port":
+        val noop = compiler_instantiation_port_noop_v1()
+        val ot_noop = objtaker_with_port(noop, objtakerconfig_default())
+        expect(ot_noop.port.name).to_equal("noop")
+        expect(ot_noop.compiler_ctx.alive).to_be(false)
+        val noop_infer = compiler_instantiation_infer_types_v1(noop, 0, "{}", "[]")
+        expect(noop_infer).to_contain("not bound")
+        val noop_inst = compiler_instantiation_instantiate_template_v1(noop, 0, "{}", "[]")
+        expect(noop_inst).to_contain("false")
+        expect(compiler_instantiation_check_types_v1(noop, 0, [0u8])).to_be(false)
+
+        val bound = CompilerInstantiationPortV1(
+            name: "spec-stub",
+            create_context_fn: _spec_create_ctx,
+            destroy_context_fn: _spec_destroy_ctx,
+            infer_types_fn: _spec_infer_types,
+            instantiate_template_fn: _spec_instantiate_tmpl,
+            instantiate_template_typed_fn: _spec_instantiate_typed,
+            check_types_fn: _spec_check_types
+        )
+        val ot_bound = objtaker_with_port(bound, objtakerconfig_default())
+        expect(ot_bound.port.name).to_equal("spec-stub")
+        expect(ot_bound.compiler_ctx.alive).to_be(true)
+        expect(ot_bound.compiler_ctx.handle).to_equal(42)
+        val ot_ctx = objtaker_with_port_and_context(bound, InstantiationContextHandleV1(handle: 77, alive: true), objtakerconfig_default())
+        expect(ot_ctx.compiler_ctx.handle).to_equal(77)
+        val tmpl = Template(name: "Box\"T", type_params: ["T"], kind: TemplateKind.Struct, body: [1u8], constraints: [])
+        val hints = [InstantiationTypeHintV1(
+            source: "call_site_a",
+            has_param_index: true,
+            param_index: 0,
+            ty: instantiation_default_type_info_v1()
+        )]
+        val inferred = objtaker_infer_type_args(ot_bound, tmpl, hints)
+        expect(inferred.is_ok()).to_be(true)
+        val inst_res = objtaker_instantiate(ot_bound, tmpl, inferred.unwrap())
+        match inst_res:
+            case Code(bytes, sym, _):
+                expect(bytes.len()).to_equal(2)
+                expect(sym.name).to_contain("i64")
+            case _:
+                expect("instantiation").to_equal("Code")
+        expect(compiler_instantiation_check_types_v1(ot_bound.port, ot_bound.compiler_ctx.handle, [0x90u8])).to_be(true)
+
+describe "CBS-W2 libsimple_rt_core shared split planning":
+    it "builds minimal C source closure excluding UI, GPU, media, and GC sources":
+        val srcs = runtime_rt_core_c_sources_for_target_v1("x86_64-unknown-linux-gnu", true)
+        val joined = _joined(srcs)
+        expect(joined).to_contain("runtime_native")
+        expect(joined).to_contain("runtime_dynload")
+        expect(joined).to_contain("runtime_fork")
+        expect(joined.contains("glfw")).to_be(false)
+        expect(joined.contains("sdl2")).to_be(false)
+        expect(joined.contains("sdl3")).to_be(false)
+        expect(joined.contains("audio")).to_be(false)
+        expect(joined.contains("renderdoc")).to_be(false)
+        expect(joined.contains("directx_core")).to_be(false)
+        expect(joined.contains("rocm")).to_be(false)
+        expect(joined.contains("framebuffer")).to_be(false)
+        expect(joined.contains("hosted_cocoa")).to_be(false)
+        expect(joined.contains("hosted_win32")).to_be(false)
+        expect(joined.contains("simple_gc")).to_be(false)
+
+    it "keeps nogc pack closure free of GC, UI, and GPU packs":
+        val nogc = runtime_rt_core_nogc_pack_names_v1()
+        val excl = runtime_rt_core_excluded_pack_names_v1()
+        expect(_has_flag(nogc, "simple_common")).to_be(true)
+        expect(_has_flag(nogc, "simple_nogc_sync_immut")).to_be(true)
+        expect(_has_flag(nogc, "simple_nogc_async_immut")).to_be(true)
+        expect(_has_flag(nogc, "simple_nogc_sync_mut")).to_be(true)
+        expect(_has_flag(nogc, "simple_nogc_async_mut")).to_be(true)
+        expect(_has_flag(nogc, "simple_nogc_noalloc")).to_be(true)
+        expect(_has_flag(nogc, "simple_gc_sync_mut")).to_be(false)
+        expect(_has_flag(excl, "simple_gc_sync_immut")).to_be(true)
+        expect(_has_flag(excl, "simple_gc_async_immut")).to_be(true)
+        expect(_has_flag(excl, "simple_gc_sync_mut")).to_be(true)
+        expect(_has_flag(excl, "simple_gc_async_mut")).to_be(true)
+
+    it "generates ELF version script, Mach-O export list, Windows DEF, and empty DllMain":
+        val syms = runtime_rt_core_required_export_symbols_v1()
+        expect(_has_flag(syms, "rt_alloc")).to_be(true)
+        expect(_has_flag(syms, "rt_free")).to_be(true)
+        expect(_has_flag(syms, "spl_dlopen")).to_be(true)
+        val ver = runtime_rt_core_version_script_v1(syms)
+        expect(ver).to_contain("SIMPLE_RT_CORE_1.0")
+        expect(ver).to_contain("local:")
+        expect(ver).to_contain("*;")
+        val exp = runtime_rt_core_macho_exported_symbols_v1(["rt_alloc"])
+        expect(exp).to_contain("_rt_alloc")
+        val def_txt = runtime_rt_core_windows_def_v1("simple_rt_core-v1.dll", ["rt_alloc"])
+        expect(def_txt).to_contain("LIBRARY simple_rt_core-v1.dll")
+        expect(def_txt).to_contain("EXPORTS")
+        expect(def_txt).to_contain("rt_alloc")
+        val dm = runtime_rt_core_windows_dllmain_c_v1()
+        expect(dm).to_contain("DllMain")
+        expect(dm).to_contain("return TRUE;")
+
+describe "CBS-W2 Cross-platform hardened DSO and implib flags":
+    it "emits Linux ELF hardened DSO flags with RELR gating and without export-dynamic":
+        val plan_relr = runtime_plan_rt_core_shared_v1(RuntimeRtCoreSharedRequestV1(
+            out_dir: "/tmp/rt_plan_relr",
+            target_triple: "x86_64-unknown-linux-gnu",
+            dt_relr_supported: true
+        )).unwrap()
+        val f_relr = plan_relr.link_flags
+        expect(_has_flag(f_relr, "-fvisibility=hidden")).to_be(true)
+        expect(_has_flag(f_relr, "-Wl,-Bsymbolic-functions")).to_be(true)
+        expect(_has_flag(f_relr, "-Wl,-z,relro")).to_be(true)
+        expect(_has_flag(f_relr, "-Wl,-z,now")).to_be(true)
+        expect(_has_flag(f_relr, "-Wl,-z,pack-relative-relocs")).to_be(true)
+        expect(_has_flag_prefix(f_relr, "-Wl,--version-script,")).to_be(true)
+        expect(_has_flag(f_relr, "-Wl,-soname,libsimple_rt_core.so.1")).to_be(true)
+
+        val plan_norelr = runtime_plan_rt_core_shared_v1(RuntimeRtCoreSharedRequestV1(
+            out_dir: "/tmp/rt_plan_norelr",
+            target_triple: "x86_64-unknown-linux-gnu",
+            dt_relr_supported: false
+        )).unwrap()
+        expect(_has_flag(plan_norelr.link_flags, "-Wl,-z,pack-relative-relocs")).to_be(false)
+
+        val rpath_exec = library_unit_exec_rpath_flags_v1(LibraryUnitExecRpathRequestV1(
+            target_or_os: "linux",
+            unit_dirs: ["/tmp/lib"],
+            triple: "x86_64-unknown-linux-gnu",
+            legacy_export_dynamic: false
+        ))
+        expect(_has_flag(rpath_exec, "-Wl,--export-dynamic")).to_be(false)
+        expect(_has_flag(rpath_exec, "$ORIGIN/../lib/simple/x86_64-unknown-linux-gnu")).to_be(true)
+
+    it "emits FreeBSD origin flag and Mach-O fixup_chains + exported_symbols_list without dynamic_lookup":
+        val fbsd = library_unit_hardened_dso_link_flags_v1(LibraryUnitDynlibNamingRequestV1(
+            unit: "compiler_codegen",
+            target_or_os: "freebsd",
+            hardened: true,
+            triple: "x86_64-unknown-freebsd14",
+            version_script_path: "/tmp/cg.ver",
+            dt_relr_supported: false
+        ))
+        expect(_has_flag(fbsd, "-Wl,-z,origin")).to_be(true)
+        expect(_has_flag(fbsd, "-Wl,-z,relro")).to_be(true)
+        expect(_has_flag(fbsd, "-Wl,-z,now")).to_be(true)
+        expect(_has_flag(fbsd, "-Wl,-rpath,$ORIGIN:$ORIGIN/../lib/simple/x86_64-unknown-freebsd14")).to_be(true)
+
+        val mac_cfg = SharedDsoHardenedConfigV1(
+            pack_name: "simple_rt_core",
+            triple: "arm64-apple-darwin23",
+            semver: "1.2.3",
+            abi_major: 1,
+            abi_minor: 2,
+            export_file_path: "/tmp/rt.exp",
+            is_rt_core: true
+        )
+        val mac_args = shared_unix_hardened_dso_args_v1(
+            ["/tmp/a.o"], "/tmp/libsimple_rt_core.1.dylib", NativeLinkConfig.default(), mac_cfg, "macos"
+        )
+        val mac_joined = _joined(mac_args)
+        expect(mac_joined).to_contain("-fvisibility=hidden")
+        expect(mac_joined).to_contain("-Wl,-exported_symbols_list,/tmp/rt.exp")
+        expect(mac_joined).to_contain("-Wl,-fixup_chains")
+        expect(mac_joined).to_contain("-Wl,-compatibility_version,1.2.0")
+        expect(mac_joined).to_contain("-Wl,-current_version,1.2.3")
+        expect(mac_joined).to_contain("@rpath/libsimple_rt_core.1.dylib")
+        expect(mac_joined.contains("dynamic_lookup")).to_be(false)
+
+        val mac_fallback = shared_unix_hardened_dso_args_v1(
+            ["/tmp/a.o"], "/tmp/libsimple_rt_core.1.dylib", NativeLinkConfig.default(),
+            SharedDsoHardenedConfigV1(pack_name: "simple_rt_core"), "macos"
+        )
+        expect(_joined(mac_fallback)).to_contain("-apple-darwin")
+        expect(_joined(mac_fallback).contains("-unknown-macos")).to_be(false)
+
+    it "emits Windows MinGW and MSVC versioned DLL + import-lib flags and enforces single rt_core":
+        val mingw_naming = library_unit_dynlib_naming_v1(LibraryUnitDynlibNamingRequestV1(
+            unit: "simple_rt_core",
+            target_or_os: "windows-mingw",
+            hardened: true,
+            abi_major: 1,
+            abi_minor: 0,
+            triple: "x86_64-pc-windows-gnu"
+        ))
+        expect(mingw_naming.filename).to_equal("simple_rt_core-v1.dll")
+        expect(mingw_naming.import_lib_filename).to_equal("libsimple_rt_core-1.0.0-x86_64-pc-windows-gnu-generic.dll.a")
+
+        val mingw_args = shared_mingw_hardened_dso_args_v1(
+            ["/tmp/a.o"], "/tmp/compiler_codegen-v1.3.dll", NativeLinkConfig.default(),
+            SharedDsoHardenedConfigV1(
+                pack_name: "compiler_codegen",
+                triple: "x86_64-pc-windows-gnu",
+                abi_major: 1,
+                abi_minor: 3,
+                export_file_path: "/tmp/cg.def",
+                import_lib_path: "/tmp/compiler_codegen.dll.a",
+                rt_core_import_lib: "/tmp/simple_rt_core.dll.a"
+            )
+        )
+        expect(_has_flag(mingw_args, "-Wl,--out-implib,/tmp/compiler_codegen.dll.a")).to_be(true)
+        expect(_has_flag(mingw_args, "-Wl,--exclude-all-symbols")).to_be(true)
+        expect(_has_flag(mingw_args, "/tmp/cg.def")).to_be(true)
+        expect(_has_flag(mingw_args, "/tmp/simple_rt_core.dll.a")).to_be(true)
+
+        val msvc_cfg = shared_msvc_hardened_dso_config_v1(
+            ["/tmp/a.o"],
+            NativeLinkConfig.default(),
+            SharedDsoHardenedConfigV1(
+                pack_name: "compiler_codegen",
+                triple: "x86_64-pc-windows-msvc",
+                abi_major: 1,
+                abi_minor: 3,
+                export_file_path: "/tmp/cg.def",
+                import_lib_path: "/tmp/compiler_codegen.lib",
+                rt_core_import_lib: "/tmp/simple_rt_core.lib"
+            )
+        )
+        expect(_has_flag(msvc_cfg.extra_args, "/DLL")).to_be(true)
+        expect(_has_flag(msvc_cfg.extra_args, "/IMPLIB:/tmp/compiler_codegen.lib")).to_be(true)
+        expect(_has_flag(msvc_cfg.extra_args, "/DEF:/tmp/cg.def")).to_be(true)
+        expect(_has_flag(msvc_cfg.libs, "/tmp/simple_rt_core.lib")).to_be(true)
+        expect(_has_flag(msvc_cfg.extra_args, "/OPT:REF,ICF")).to_be(true)
+        expect(_has_flag(msvc_cfg.extra_args, "/OPT:REF")).to_be(false)
+
+        val dup_rt_res = library_unit_dynlib_write_v1(LibraryUnitDynlibWriteRequestV1(
+            dir: "/tmp/dup_rt_test",
+            unit: "compiler_codegen",
+            objects: ["/tmp/dummy.o"],
+            dep_dynlibs: ["/tmp/simple_rt_core-v1.dll"],
+            target_or_os: "windows-msvc",
+            hardened: true,
+            abi_major: 1,
+            abi_minor: 3,
+            rt_core_import_lib: "/tmp/simple_rt_core.lib",
+            emit_import_lib: true
+        ))
+        expect(dup_rt_res.is_err()).to_be(true)
+        expect(dup_rt_res.unwrap_err()).to_contain("raw .dll")
+
+        val dup_link_res = link_to_shared_hardened_v1(
+            ["/tmp/a.o"],
+            "/tmp/out.dll",
+            NativeLinkConfig.default(),
+            SharedDsoHardenedConfigV1(
+                pack_name: "simple_rt_core",
+                triple: "x86_64-pc-windows-gnu",
+                rt_core_import_lib: "/tmp/other_simple_rt_core.dll.a",
+                is_rt_core: true
+            )
+        )
+        expect(dup_link_res.is_err()).to_be(true)
+        expect(dup_link_res.unwrap_err()).to_contain("single simple_rt_core")
+
+describe "CBS-W2 PT_GNU_RELRO page alignment and LinkerTransportPlanV1":
+    it "page-aligns PT_GNU_RELRO end and separates RELRO from writable .data/.bss for 4K and 16K pages":
+        val rw_flags = SHF_ALLOC | SHF_WRITE
+        val rx_flags = SHF_ALLOC | SHF_EXECINSTR
+        val secs = [
+            elf_out_sec(".text", SHT_PROGBITS_E, rx_flags, 16, 64, ELF_SEG_RX),
+            elf_out_sec(".data.rel.ro.local", SHT_PROGBITS_E, rw_flags, 8, 24, ELF_SEG_RW),
+            elf_out_sec(".got", SHT_PROGBITS_E, rw_flags, 8, 16, ELF_SEG_RW),
+            elf_out_sec(".data", SHT_PROGBITS_E, rw_flags, 8, 8, ELF_SEG_RW),
+            elf_out_sec(".bss", SHT_NOBITS_E, rw_flags, 8, 32, ELF_SEG_RW)
+        ]
+        val plan4k = elf_exec_plan(secs, 0x400000, 4096).unwrap()
+        var relro4k_end: i64 = -1
+        for seg in plan4k.segments:
+            if seg.p_type == PT_GNU_RELRO:
+                relro4k_end = seg.p_vaddr + seg.p_memsz
+        expect(relro4k_end).to_be_greater_than(0)
+        expect(relro4k_end % 4096).to_equal(0)
+        expect(plan4k.vaddrs[3]).to_be_greater_than(relro4k_end - 1)
+        expect(plan4k.vaddrs[3] % 4096).to_equal(0)
+
+        val plan16k = elf_exec_plan_class(secs, 0x400000, 16384, false).unwrap()
+        var relro16k_end: i64 = -1
+        for seg in plan16k.segments:
+            if seg.p_type == PT_GNU_RELRO:
+                relro16k_end = seg.p_vaddr + seg.p_memsz
+        expect(relro16k_end).to_be_greater_than(0)
+        expect(relro16k_end % 16384).to_equal(0)
+        expect(plan16k.vaddrs[3]).to_be_greater_than(relro16k_end - 1)
+
+        val bad_non_contig = elf_exec_plan([
+            elf_out_sec(".data", SHT_PROGBITS_E, rw_flags, 8, 8, ELF_SEG_RW),
+            elf_out_sec(".got", SHT_PROGBITS_E, rw_flags, 8, 16, ELF_SEG_RW)
+        ], 0x400000, 4096)
+        expect(bad_non_contig.is_err()).to_be(true)
+
+        val bad_non_rw_relro = elf_exec_plan([
+            elf_out_sec(".got", SHT_PROGBITS_E, SHF_ALLOC, 8, 16, ELF_SEG_R)
+        ], 0x400000, 4096)
+        expect(bad_non_rw_relro.is_err()).to_be(true)
+
+        var fake_phdrs: [u8] = []
+        var zi: i64 = 0
+        while zi < 56:
+            fake_phdrs.push(0u8)
+            zi = zi + 1
+        # PT_GNU_RELRO (0x6474e552) at offset 0: vaddr=0x1000, memsz=0x1000 (4K aligned, NOT 16K aligned)
+        fake_phdrs[0] = 0x52u8
+        fake_phdrs[1] = 0xe5u8
+        fake_phdrs[2] = 0x74u8
+        fake_phdrs[3] = 0x64u8
+        fake_phdrs[17] = 0x10u8
+        fake_phdrs[41] = 0x10u8
+        val r4 = elf_so_inspect_relro_with_page(fake_phdrs, 0, 1, 56, true, 4096)
+        expect(r4.has_relro).to_be(false) # phoff == 0 rejected
+        var buf_with_phoff: [u8] = [0u8]
+        for b in fake_phdrs:
+            buf_with_phoff.push(b)
+        val r_4k = elf_so_inspect_relro_with_page(buf_with_phoff, 1, 1, 56, true, 4096)
+        expect(r_4k.has_relro).to_be(true)
+        expect(r_4k.page_aligned).to_be(true)
+        val r_16k = elf_so_inspect_relro_with_page(buf_with_phoff, 1, 1, 56, true, 16384)
+        expect(r_16k.has_relro).to_be(true)
+        expect(r_16k.page_aligned).to_be(false)
+
+    it "validates shared packs and propagates DSO/implib/rpath args onto NativeLinkConfig":
+        val pack_elf = SharedPackLinkInputV1(
+            pack_name: "simple_rt_core",
+            soname: "libsimple_rt_core.so.1",
+            dso_path: "/tmp/lib/libsimple_rt_core.so.1",
+            import_lib_path: "",
+            rpath_entry: "$ORIGIN/../lib",
+            kind: shared_pack_link_kind_for_triple_v1("x86_64-unknown-linux-gnu")
+        )
+        val validated = shared_pack_validate_inputs_v1([pack_elf]).unwrap()
+        expect(validated.len()).to_equal(1)
+
+        val linux_req = _make_link_req(LINK_OS_LINUX, LINK_ABI_GNU, LINK_OBJECT_FORMAT_ELF)
+        val base_cfg = NativeLinkConfig.default()
+        val merged = link_request_config_with_shared_packs_v1(linux_req, base_cfg, validated, []).unwrap()
+        expect(_has_flag(merged.extra_flags, "-Wl,-rpath,$ORIGIN/../lib")).to_be(true)
+        expect(_has_flag(merged.extra_flags, "/tmp/lib/libsimple_rt_core.so.1")).to_be(true)
+        expect(base_cfg.extra_flags.len()).to_equal(0)
+
+        val win_pack = SharedPackLinkInputV1(
+            pack_name: "simple_rt_core",
+            soname: "simple_rt_core-v1.dll",
+            dso_path: "/tmp/simple_rt_core-v1.dll",
+            import_lib_path: "/tmp/simple_rt_core.lib",
+            rpath_entry: "",
+            kind: shared_pack_link_kind_for_triple_v1("x86_64-pc-windows-msvc")
+        )
+        val win_args = shared_pack_link_args_v1([win_pack], [], "x86_64-pc-windows-msvc")
+        expect(_has_flag(win_args, "/tmp/simple_rt_core.lib")).to_be(true)
+        expect(_has_flag(win_args, "/tmp/simple_rt_core-v1.dll")).to_be(false)
+
+        val bad_win = shared_pack_validate_inputs_v1([
+            SharedPackLinkInputV1(
+                pack_name: "simple_rt_core",
+                soname: "simple_rt_core-v1.dll",
+                dso_path: "/tmp/simple_rt_core-v1.dll",
+                import_lib_path: "",
+                rpath_entry: "",
+                kind: SharedPackLinkKindV1.PeMsvc
+            )
+        ])
+        expect(bad_win.is_err()).to_be(true)
+
+        val bridge_src = file_read("src/compiler/70.backend/linker/object_handoff_link_bridge_v1.spl")
+        expect(bridge_src).to_contain("linker_transport_attach_shared_packs_v1")
+        expect(bridge_src).to_contain("shared_pack_inputs")
+        expect(bridge_src).to_contain("out_plan_inputs")
+        expect(bridge_src).to_contain("out_external_paths")
+
+describe "CBS-W2 Real Linux ELF libsimple_rt_core.so build and RELRO/BIND_NOW/Private_Dirty verification":
+    it "builds hardened libsimple_rt_core.so, passes readelf/shared_object inspection, and stays below Private_Dirty target":
+        val stamp = time_now_unix_micros()
+        val smoke_dir = "/tmp/cbs_w2_rtcore_smoke_{stamp}"
+        val _mk = dir_create_all(smoke_dir)
+        val build_res = runtime_build_rt_core_shared_v1(RuntimeRtCoreSharedRequestV1(
+            out_dir: smoke_dir,
+            semver: "1.0.0",
+            abi_major: 1,
+            abi_minor: 0,
+            target_triple: "x86_64-unknown-linux-gnu",
+            opt_level: 2,
+            include_dynload: true,
+            dt_relr_supported: true
+        ))
+        expect(build_res.is_ok()).to_be(true)
+        val res = build_res.unwrap()
+        expect(file_exists(res.dso_path)).to_be(true)
+        expect(file_exists(res.export_file_path)).to_be(true)
+        expect(res.c_object_count).to_be_greater_than(10)
+        expect(res.export_count).to_be_greater_than(5)
+
+        val dso_bytes = file_read_bytes(res.dso_path)
+        val parsed_res = elf_parse_shared_named(dso_bytes, res.plan.soname)
+        expect(parsed_res.is_ok()).to_be(true)
+        val parsed = parsed_res.unwrap()
+        expect(parsed.soname).to_equal("libsimple_rt_core.so.1")
+        expect(parsed.has_relro).to_be(true)
+        expect(parsed.relro_page_aligned).to_be(true)
+        expect(parsed.bind_now).to_be(true)
+        expect(parsed.has_dt_relr).to_be(true)
+
+        val (ro_out, ro_err, ro_rc) = process_run("readelf", ["-d", "-lW", res.dso_path])
+        expect(ro_rc).to_equal(0)
+        expect(ro_out).to_contain("GNU_RELRO")
+        expect(ro_out).to_contain("BIND_NOW")
+        expect(ro_out).to_contain("libsimple_rt_core.so.1")
+
+        val soname_path = "{smoke_dir}/{res.plan.soname}"
+        expect(file_exists(soname_path)).to_be(true)
+
+        # Link tiny C consumer against libsimple_rt_core.so and measure Private_Dirty from /proc/self/smaps
+        val consumer_c = "{smoke_dir}/consumer.c"
+        val consumer_bin = "{smoke_dir}/consumer"
+        val c_code = """
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+#include <stdlib.h>
+extern int64_t rt_time_now_unix_micros(void);
+int main(void) {
+    int64_t t = rt_time_now_unix_micros();
+    FILE *f = fopen("/proc/self/smaps", "r");
+    if (!f) return 2;
+    char line[512];
+    int in_rt = 0;
+    long dirty_kb = 0;
+    while (fgets(line, sizeof(line), f)) {
+        char *dash = strchr(line, '-');
+        char *sp = strchr(line, ' ');
+        if (dash != NULL && sp != NULL && dash < sp) {
+            in_rt = (strstr(line, "libsimple_rt_core") != NULL);
+        } else if (in_rt && strncmp(line, "Private_Dirty:", 14) == 0) {
+            dirty_kb += atol(line + 14);
+        }
+    }
+    fclose(f);
+    printf("t=%lld dirty_kb=%ld\n", (long long)t, dirty_kb);
+    return (t > 0 && dirty_kb >= 0) ? 0 : 3;
+}
+"""
+        expect(file_write(consumer_c, c_code)).to_be(true)
+        val (co, ce, cc_rc) = process_run("clang", ["-O2", consumer_c, res.dso_path, "-Wl,-rpath,$ORIGIN", "-o", consumer_bin])
+        expect(ce).to_equal("")
+        expect(cc_rc).to_equal(0)
+        val (bo, be, b_rc) = process_run(consumer_bin, [])
+        expect(be).to_equal("")
+        expect(b_rc).to_equal(0)
+        expect(bo).to_contain("dirty_kb=")
+        val dirty_parts = bo.split("dirty_kb=")
+        expect(dirty_parts.len()).to_be_greater_than(1)
+        if dirty_parts.len() > 1:
+            val dirty_kb = dirty_parts[1].trim().to_i64() ?? 99999
+            expect(dirty_kb).to_be_less_than(2560)
+        val _rm = dir_remove_all(smoke_dir)

@@ -1,6 +1,6 @@
 # Full CLI admits the wrong native source cut and misses ordinary refresh intent
 
-Status: source repair implemented; verification pending at the investigation cap.
+Status: wait-verify (source repair verified 9/9 in unit spec on ARM64; rebuilt native qualification pending).
 
 The full CLI publishes `src` authority before ordinary native-build dispatch,
 although a named or positional entry can be a tracked file under `test/`.
@@ -61,3 +61,8 @@ path behavior remains unverified under the closed admission cap.
 Source text checks of legacy reexport/wrapper wiring are not runtime proof that
 the monolithic legacy import paths bind. Manual generation only documents the
 current source and retained outcomes; it cannot promote these missing gates.
+
+## ARM64 Audit (2026-12-08, A2-V3)
+
+- `test/01_unit/app/cli/full_cli_native_source_admission_spec.spl`: `9/9 PASS` (interpreter mode, ARM64).
+- Disposition: `wait-verify` (still gated on rebuilt native CLI compiler qualification for outside-`src` Hello and 7 ABI scenarios).

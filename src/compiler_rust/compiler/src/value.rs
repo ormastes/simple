@@ -767,15 +767,21 @@ type BindingMemo = NameMemo<Option<Box<(Arc<str>, String)>>>;
 /// plus the reverse index (owner -> name -> aliases) so every alias of a
 /// written global is found in O(1) instead of scanning the whole table.
 ///
-/// `forward`/`reverse` hold the module's explicit bindings (aliases,
-/// selective re-exports). Whole-surface imports are `layers`, resolved
-/// lazily: a lookup is `forward`, then the layers latest-first, exactly the
-/// last-insert-wins result the per-name copy produced, because pushing a
-/// layer evicts the `forward` entries it rebinds.
+/// `forward`/`reverse` hold the module's per-name bindings: explicit ones
+/// (selective imports, aliases, selective re-exports) and the few a glob
+/// marker expands name by name (`from_glob`). Whole-surface imports are
+/// `layers`, resolved lazily: a lookup is `forward`, then the layers
+/// latest-first. An EXPLICIT binding always beats a glob, in either `use`
+/// order, as on the HIR lane (`flatten_owned_callable` rule 2 before rule
+/// 3): pushing a layer evicts only the `from_glob` entries it rebinds, and a
+/// glob-expanded insert never replaces an explicit entry. Bug:
+/// seed_interp_glob_evicts_selective_import_and_option_arg_unchecked_2026-12-08.
 #[derive(Debug, Default)]
 pub struct ModuleBindings {
     forward: HashMap<String, (Arc<str>, String)>,
     reverse: HashMap<Arc<str>, HashMap<String, Vec<String>>>,
+    /// `forward` names recorded by a glob expansion, not an explicit import.
+    from_glob: HashSet<String>,
     layers: Vec<BindingLayer>,
     /// Lookups already answered once the table has layers (`None` = unbound).
     /// Each answer is boxed, so its address survives map growth. INSERT-ONLY
@@ -790,6 +796,7 @@ impl Clone for ModuleBindings {
         ModuleBindings {
             forward: self.forward.clone(),
             reverse: self.reverse.clone(),
+            from_glob: self.from_glob.clone(),
             layers: self.layers.clone(),
             memo: NameMemo::default(),
         }
@@ -798,6 +805,7 @@ impl Clone for ModuleBindings {
 
 impl ModuleBindings {
     fn remove_forward(&mut self, local_name: &str) {
+        self.from_glob.remove(local_name);
         if let Some(old) = self.forward.remove(local_name) {
             if let Some(aliases) = self.reverse.get_mut(&old.0).and_then(|by_name| by_name.get_mut(&old.1)) {
                 aliases.retain(|alias| alias != local_name);
@@ -805,12 +813,35 @@ impl ModuleBindings {
         }
     }
 
+    /// Record an EXPLICIT binding (selective import, alias, re-export).
     pub fn insert(&mut self, local_name: String, binding: (Arc<str>, String)) {
         if let Some(old) = self.forward.get(&local_name) {
             if *old == binding {
+                if !self.from_glob.is_empty() {
+                    self.from_glob.remove(&local_name);
+                }
                 return;
             }
         }
+        if !self.from_glob.is_empty() {
+            self.from_glob.remove(&local_name);
+        }
+        self.insert_entry(local_name, binding);
+    }
+
+    /// Record one name of a glob import expanded name by name (a flattened
+    /// `use m.*` marker). It never replaces an explicit binding.
+    pub fn insert_from_glob(&mut self, local_name: String, binding: (Arc<str>, String)) {
+        if let Some(old) = self.forward.get(&local_name) {
+            if *old == binding || !self.from_glob.contains(&local_name) {
+                return;
+            }
+        }
+        self.from_glob.insert(local_name.clone());
+        self.insert_entry(local_name, binding);
+    }
+
+    fn insert_entry(&mut self, local_name: String, binding: (Arc<str>, String)) {
         if !self.layers.is_empty() {
             self.memo.get_mut().clear();
         }
@@ -829,15 +860,17 @@ impl ModuleBindings {
     }
 
     /// Bind every visible name of `names` the way `source` binds it (see
-    /// [`BindingLayer`]). Equivalent to `insert`ing each name in turn: the
-    /// explicit entries a name rebinds are evicted so the layer answers them,
-    /// and re-pushing an identical layer moves it to the front of the
-    /// precedence order instead of stacking a duplicate.
+    /// [`BindingLayer`]). Equivalent to `insert_from_glob` of each name in
+    /// turn: the glob-expanded entries a name rebinds are evicted so the
+    /// layer answers them, EXPLICIT entries are kept (they outrank any glob,
+    /// whichever `use` comes first), and re-pushing an identical layer moves
+    /// it to the front of the precedence order instead of stacking a
+    /// duplicate.
     pub fn push_layer(&mut self, owner: Arc<str>, names: Arc<ModuleTable>, source: Option<Arc<ModuleBindings>>) {
         let layer = BindingLayer { owner, names, source };
         let evicted: Vec<String> = self
-            .forward
-            .keys()
+            .from_glob
+            .iter()
             .filter(|name| layer.names.contains_key(name.as_str()))
             .cloned()
             .collect();
@@ -892,6 +925,26 @@ impl ModuleBindings {
         // are never replaced or removed while `&self` is borrowed (see the
         // field's invariant), so it outlives the returned borrow.
         ptr.map(|ptr| Cow::Borrowed(unsafe { &*ptr }))
+    }
+
+    /// Every DISTINCT binding the glob layers offer for `local_name`,
+    /// latest layer first; empty when an explicit or glob-expanded `forward`
+    /// entry answers the name. More than one answer means two glob imports
+    /// both provide the name: the caller decides whether they reach
+    /// different declarations (an ambiguity, as on the HIR lane).
+    pub fn layer_bindings(&self, local_name: &str) -> Vec<(Arc<str>, String)> {
+        let mut out: Vec<(Arc<str>, String)> = Vec::new();
+        if self.layers.len() < 2 || self.forward.contains_key(local_name) {
+            return out;
+        }
+        for layer in self.layers.iter().rev() {
+            if let Some(binding) = layer.resolve(local_name) {
+                if !out.contains(&binding) {
+                    out.push(binding);
+                }
+            }
+        }
+        out
     }
 
     /// Local aliases bound to (`owner`, `name`), appended to `out`.
@@ -1389,9 +1442,10 @@ const SMALL_MARKS_MAX: usize = 16;
 /// A frame's marks. Keys are owned by the frame (no process- or thread-wide
 /// interning, so nothing outlives the frame). An entry is never removed, only
 /// set [`UNMARKED`], so the next binding of the same name refreshes it in
-/// place without allocating. A full small form gives a NEW name an
-/// [`UNMARKED`] slot before switching to the map, so the scan never exceeds
-/// [`SMALL_MARKS_MAX`] entries.
+/// place without allocating. A NEW name past [`SMALL_MARKS_MAX`] entries
+/// switches the frame to the map (never evicting a dead slot's key), so the
+/// scan never exceeds [`SMALL_MARKS_MAX`] entries and every distinct name
+/// costs one key per frame.
 #[derive(Clone, Debug)]
 enum DeclaredMarks {
     Small(smallvec::SmallVec<[(Box<str>, u8); 4]>),
@@ -1429,13 +1483,13 @@ impl DeclaredWidths {
         crate::perf_counters::bump(&crate::perf_counters::DECLARED_WIDTH_KEY_INSERTS, 1);
         match &mut self.marks {
             DeclaredMarks::Small(entries) => {
-                // Grow first (so up to SMALL_MARKS_MAX names alternating
-                // in one loop body each keep their own slot), then reuse a
-                // dead slot, and only then move to the hash form.
+                // Grow, then move to the hash form. A dead slot is NOT
+                // handed to the new name: its key would be evicted, and a
+                // loop whose sibling blocks bind more than SMALL_MARKS_MAX
+                // distinct names would re-allocate the evicted keys every
+                // iteration (todo 926).
                 if entries.len() < SMALL_MARKS_MAX {
                     entries.push((name.into(), w));
-                } else if let Some(free) = entries.iter_mut().find(|(_, mark)| *mark == UNMARKED) {
-                    *free = (name.into(), w);
                 } else {
                     let mut map: FrameMap<Box<str>, u8> = entries.drain(..).collect();
                     map.insert(name.into(), w);

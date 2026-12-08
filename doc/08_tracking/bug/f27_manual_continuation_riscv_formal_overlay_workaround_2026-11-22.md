@@ -1,8 +1,8 @@
 # Workaround: f27 manual continuation of 10 modules via riscv_formal overlay
 
 - **Date:** 2026-11-22
-- **Updated:** 2026-11-27
-- **Status:** fix-implemented-verification-pending
+- **Updated:** 2026-12-08
+- **Status:** wait-verify
 - **Severity:** P2
 
 ## Symptom
@@ -40,3 +40,10 @@ Remove the overlay when the Phase 3 to Phase 3 self-build runs from a base conta
 ## Related
 
 f28's failure (`runtime_c_compile_pool_v1.spl` importing `cpu_count_checked` from `std.io_runtime`, introduced by e0aea49c8e9) is already fixed by #10777 (5d5c17bf4e0); no new row.
+
+## ARM64 Audit (2026-12-08, A2-V3)
+
+- Fixed unescaped string interpolation `{verify_rv64_qemu_user_proof_contract}` -> `{{verify_rv64_qemu_user_proof_contract}}` in `test/01_unit/hardware/riscv_common/riscv_formal_lib_overlay_spec.spl:63` (introduced in `c55dc6ca6e9`).
+- `test/01_unit/hardware/riscv_common/riscv_formal_lib_overlay_spec.spl`: `5/5 PASS` (interpreter mode, ARM64).
+- `test/01_unit/os/riscv_formal_overlay_regression_spec.spl`: `3/3 PASS` (interpreter mode, ARM64).
+- Disposition: `wait-verify` (still gated on Phase 3-to-Phase-3 self-hosted bootstrap and RV64 QEMU verification).

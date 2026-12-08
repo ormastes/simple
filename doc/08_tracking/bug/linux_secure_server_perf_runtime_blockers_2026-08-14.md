@@ -1,6 +1,6 @@
 # Linux secure-server performance runtime blockers
 
-Status: fix-implemented-verification-pending (2026-11-27, W2-3 PureDatabase & driver fixes verified on Windows seed; live Stage 2 Linux HTTP/DB comparison pending)
+Status: wait-verify (2026-12-08 ARM64 audit; PureDatabase/webserver unit specs & driver pass in interpreter; live Stage 2 Linux HTTP/DB comparison pending)
 Status re-verified 2026-08-17 by source inspection (triage shard 02).
 
 ## Source repair 2026-09-22 — verification pending
@@ -84,3 +84,14 @@ Tip `79445b063c4`, Rust seed sha256 prefix `fb80903917d6d5f5`.
   - `pure_sql_select_cache_spec.spl`: 10/10 PASS; `pure_sql_reopen_checkpointed_spec.spl`: 1/1 PASS; `pure_database_transaction_identity_spec.spl`: 4/4 PASS; `pure_sql_autoincrement_spec.spl`: 2/2 PASS.
   - `test/05_perf/bench/db_crud_compare_driver.spl --mode=pure-db`: exit 0 (all 5 stages pass: `insert`, `where`, `update`, `delete`, `transaction`).
   - Live Linux Stage 2 native server / benchmark comparison (`nginx`/`wrk`/`sqlite3`/`psql`) remains pending Linux target verification.
+
+## Verification 2026-12-08 (ARM64 Linux, goal-a2-v4)
+
+- `test/01_unit/lib/database/pure_database_delete_visibility_spec.spl`: `5/5` PASS (`RC=0`)
+- `test/01_unit/lib/database/pure_sql_select_cache_spec.spl`: `10/10` PASS (`RC=0`)
+- `test/01_unit/lib/database/pure_sql_reopen_checkpointed_spec.spl`: `1/1` PASS (`RC=0`)
+- `test/01_unit/lib/database/pure_database_transaction_identity_spec.spl`: `4/4` PASS (`RC=0`)
+- `test/01_unit/lib/database/pure_sql_autoincrement_spec.spl`: `2/2` PASS (`RC=0`)
+- `test/01_unit/perf/webserver/static_listener_publication_contract_spec.spl`: `2/2` PASS (`RC=0`)
+- `test/05_perf/bench/db_crud_compare_driver.spl --mode=pure-db`: `RC=0` (5 stages: `insert` 155us, `where` 104us, `update` 161us, `delete` 135us, `transaction` 141us)
+- Remains `wait-verify` pending Stage 2 native server build & live HTTP/DB benchmark comparison.

@@ -1,7 +1,9 @@
+use std.spec.*
 use std.spec.step
-use compiler.backend.{MirToLlvm}
+use compiler.backend.mir_to_llvm.{MirToLlvm}
 use compiler.backend.backend.backend_types.{CodegenTarget}
 use compiler.backend.llvm_target.{llvm_explicit_target_config}
+use compiler.common.diagnostics.span.{Span}
 use compiler.mir.mir_data.*
 use compiler.mir.mir_instructions.*
 use compiler.hir.hir_types.{SymbolId}
@@ -10,27 +12,17 @@ fn ssp_probe_module(naked: bool) -> MirModule:
     val buffer_type = MirType(kind: MirTypeKind.Array(MirType(kind: MirTypeKind.U8), 64))
     val buffer_pointer = MirType.ptr(buffer_type, true)
     val escape_signature = MirSignature(params: [buffer_pointer], return_type: MirType.unit(), is_variadic: false)
-    val buffer_local = LocalId(id: 1)
     val escape_ref = MirOperand(kind: MirOperandKind.Const(
         MirConstValue.Str("ssp_escape"), MirType(kind: MirTypeKind.FuncPtr(escape_signature))))
-    val function = MirFunction(
-        symbol: SymbolId.new(1),
-        name: "main",
-        signature: MirSignature(params: [], return_type: MirType.unit(), is_variadic: false),
-        locals: [MirLocal(id: buffer_local, name: Some("buffer"), type_: buffer_pointer, kind: LocalKind.Temp, is_ghost: false)],
-        blocks: [MirBlock(id: BlockId.entry(), label: Some("entry"),
-            instructions: [
-                MirInst(kind: MirInstKind.Alloc(buffer_local, buffer_type), span: nil),
-                MirInst(kind: MirInstKind.Call(nil, escape_ref, [mir_operand_copy(buffer_local)]), span: nil)
-            ], terminator: MirTerminator.Ret(nil))],
-        entry_block: BlockId.entry(),
-        span: nil,
-        generic_params: [],
-        is_generic_template: false,
-        specialization_of: nil,
-        type_bindings: {},
-        is_naked: naked
-    )
+    var builder = MirBuilder.new()
+    builder.begin_function(
+        SymbolId.new(1), "main",
+        MirSignature(params: [], return_type: MirType.unit(), is_variadic: false), Span.empty())
+    val buffer_local = builder.emit_alloc(buffer_type)
+    builder.emit_call(escape_ref, [mir_operand_copy(buffer_local)], MirType.unit())
+    builder.terminate_return(nil)
+    var function = builder.end_function()
+    function.is_naked = naked
     var functions: Dict<SymbolId, MirFunction> = {}
     functions[function.symbol] = function
     MirModule(name: "ssp.probe", functions: functions, statics: {}, constants: {}, types: {})

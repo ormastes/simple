@@ -39,7 +39,7 @@ pub(crate) use arg_binding::{
     reject_bool_literal_args_for_slice, reject_bool_literal_args_with_self,
 };
 pub(crate) use arg_eval::{eval_arg, eval_arg_int};
-pub(crate) use class_instantiation::{instantiate_class, noinit_named_type_default};
+pub(crate) use class_instantiation::{instantiate_class, instantiate_class_with_def, noinit_named_type_default};
 pub(crate) use function_exec::{
     captured_env_with_live_globals, exec_function, exec_function_with_bound_args, exec_function_with_captured_env,
     exec_function_with_values, exec_function_with_values_and_captured_env, exec_function_with_values_and_self,

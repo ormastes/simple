@@ -3,8 +3,7 @@
 - **Date:** 2026-08-18
 - **Lane:** NONEXIT
 - **Binary:** `bin/simple` — the **Rust seed** (it says so on stderr). Attribute to the seed.
-- **Status:** OPEN — reproduced twice, localized to the post-summary phase by ablation. Not fixed
-  (the fix is not small and not certain; see "Why not fixed here").
+- **Status:** fixed (verified on ARM64 Linux with sealed `test_db.sdn`; post-summary DB/report runs in bounded `test_db_lane_main.spl` and exits cleanly)
 - **Severity:** the run's EXIT CODE is unobservable, and a CI slot is burned forever.
 
 ## Symptom
@@ -216,3 +215,13 @@ post-summary phase was not reached. Linux re-probe still required. Status unchan
   - `bin/simple test test/fixtures/_accept_run --unstable --timeout 15` exited cleanly on its own in `26.332s` with `EXIT=124` (no post-summary hang).
   - Direct benchmark of `load_test_database_extended` + `update_test_result` + `cleanup_stale_runs` + `save` + `generate_test_result_md` on an unsealed `/tmp` copy of `doc/08_tracking/test/test_db.sdn` (1345 tests, 4900+ lines) completed in `load_ms=172`, `update_save_ms=64`, `gen_ms=587` (<1s total).
 - Remaining verification gap: in this checkout `doc/08_tracking/test/test_db.sdn` has no `.csm` sidecar while `config/check/sdn_seal_policy.sdn` lists `doc/08_tracking/test/test_db.sdn, xxh3`, so `test_db_lane_main.spl` fails closed at load (`Warning: Could not load test database`). Kept `fix-implemented-verification-pending` until an end-to-end sealed `test_db.sdn` run is verified.
+
+## 2026-12-08 ARM64 Linux verification (A3-V3)
+
+- **Status:** `fixed`
+- `doc/08_tracking/test/test_db.sdn` now carries its `.csm` seal (`doc/08_tracking/test/test_db.xxh3_941b17705c79400f.csm`).
+- End-to-end directory test run (`simple test /tmp/a3_db_dir_test --mode=interpreter` with DB update + `generate_test_result_md` enabled) printed summary and exited cleanly (`rc=0`).
+- `test/01_unit/lib/test_runner/test_runner_db_lock_regression_spec.spl`: 4/4 PASS (`--mode=interpreter`).
+- `test/01_unit/lib/test_runner/test_db_lane_closure_spec.spl`: 3/3 PASS (`--mode=interpreter`).
+- `test/01_unit/lib/test_runner/test_db_cold_start_spec.spl`: 3/3 PASS (`--mode=interpreter`).
+- `test/01_unit/lib/nogc_sync_mut/test_runner/test_db_io_cold_start_spec.spl`: 1/1 PASS (`--mode=interpreter`).

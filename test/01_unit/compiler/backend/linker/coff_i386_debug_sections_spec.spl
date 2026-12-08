@@ -1,0 +1,177 @@
+# Unit tests for i686 (PE32) debug-section keep/strip option (TODO #974)
+
+use std.spec.*
+use compiler.backend.linker.coff.coff_link.{
+    CoffLinkRequest, coff_link_i386, coff_link_i386_debug, coff_link_i386_retained_policy}
+use compiler.backend.linker.coff.coff_object.{
+    COFF_MACHINE_I386, COFF_REL_I386_DIR32, COFF_REL_I386_SECTION, COFF_REL_I386_SECREL,
+    COFF_STORAGE_CLASS_EXTERNAL}
+use compiler.backend.linker.coff.pe_image_writer.{
+    PeImagePolicy, PE_I386_IMAGE_BASE}
+use compiler.backend.linker.pe_inspect.{
+    IMAGE_FILE_MACHINE_I386, IMAGE_OPTIONAL_MAGIC_PE32, pe_inspect}
+
+struct DbgSection:
+    name: text
+    data: [u8]
+    characteristics: i64
+    relocations: [[i64]]
+
+struct DbgSymbol:
+    name: text
+    value: i64
+    section_number: i64
+    storage_class: i64
+
+fn _u16(bytes: [u8], value: i64) -> [u8]:
+    var result = bytes.push((value & 0xff) as u8)
+    result.push(((value >> 8) & 0xff) as u8)
+
+fn _u32(bytes: [u8], value: i64) -> [u8]:
+    var result = _u16(bytes, value & 0xffff)
+    _u16(result, (value >> 16) & 0xffff)
+
+fn _text_fixed(bytes: [u8], value: text, width: i64) -> [u8]:
+    var result = bytes
+    var i: i64 = 0
+    while i < width:
+        result = result.push((if i < value.len(): value.byte_at(i) else: 0) as u8)
+        i = i + 1
+    result
+
+fn _read_u32(bytes: [u8], offset: i64) -> i64:
+    ((bytes[offset] as i64) | ((bytes[offset + 1] as i64) << 8) |
+        ((bytes[offset + 2] as i64) << 16) | ((bytes[offset + 3] as i64) << 24))
+
+fn _read_u16(bytes: [u8], offset: i64) -> i64:
+    (bytes[offset] as i64) | ((bytes[offset + 1] as i64) << 8)
+
+fn _i386_object(sections: [DbgSection], symbols: [DbgSymbol]) -> [u8]:
+    var strings: [u8] = []
+    var section_names: [text] = []
+    for section in sections:
+        if section.name.len() > 8:
+            section_names = section_names.push("/{strings.len() + 4}")
+            strings = _text_fixed(strings, section.name, section.name.len()).push(0)
+        else:
+            section_names = section_names.push(section.name)
+    var symbol_offsets: [i64] = []
+    for symbol in symbols:
+        if symbol.name.len() > 8:
+            symbol_offsets = symbol_offsets.push(strings.len() + 4)
+            strings = _text_fixed(strings, symbol.name, symbol.name.len()).push(0)
+        else:
+            symbol_offsets = symbol_offsets.push(0)
+    var cursor = 20 + 40 * sections.len()
+    var data_offsets: [i64] = []
+    var reloc_offsets: [i64] = []
+    for section in sections:
+        data_offsets = data_offsets.push(cursor)
+        cursor = cursor + section.data.len()
+        reloc_offsets = reloc_offsets.push(cursor)
+        cursor = cursor + 10 * section.relocations.len()
+    var bytes: [u8] = []
+    bytes = _u16(bytes, COFF_MACHINE_I386)
+    bytes = _u16(bytes, sections.len())
+    bytes = _u32(bytes, 0)
+    bytes = _u32(bytes, cursor)
+    bytes = _u32(bytes, symbols.len())
+    bytes = _u16(bytes, 0)
+    bytes = _u16(bytes, 0)
+    var index: i64 = 0
+    for section in sections:
+        bytes = _text_fixed(bytes, section_names[index], 8)
+        bytes = _u32(bytes, 0)
+        bytes = _u32(bytes, 0)
+        bytes = _u32(bytes, section.data.len())
+        bytes = _u32(bytes, if section.data.len() > 0: data_offsets[index] else: 0)
+        bytes = _u32(bytes, if section.relocations.len() > 0: reloc_offsets[index] else: 0)
+        bytes = _u32(bytes, 0)
+        bytes = _u16(bytes, section.relocations.len())
+        bytes = _u16(bytes, 0)
+        bytes = _u32(bytes, section.characteristics)
+        index = index + 1
+    for section in sections:
+        for b in section.data: bytes = bytes.push(b)
+        for reloc in section.relocations:
+            bytes = _u32(bytes, reloc[0])
+            bytes = _u32(bytes, reloc[1])
+            bytes = _u16(bytes, reloc[2])
+    index = 0
+    for symbol in symbols:
+        if symbol_offsets[index] > 0:
+            bytes = _u32(bytes, 0)
+            bytes = _u32(bytes, symbol_offsets[index])
+        else:
+            bytes = _text_fixed(bytes, symbol.name, 8)
+        bytes = _u32(bytes, symbol.value)
+        bytes = _u16(bytes, symbol.section_number)
+        bytes = _u16(bytes, 0)
+        bytes = bytes.push(symbol.storage_class as u8)
+        bytes = bytes.push(0)
+        index = index + 1
+    bytes = _u32(bytes, strings.len() + 4)
+    for b in strings: bytes = bytes.push(b)
+    bytes
+
+fn _section_names(image: [u8]) -> [text]:
+    val inspected = pe_inspect(image).unwrap()
+    var names: [text] = []
+    for sec in inspected.sections:
+        names.push(sec.name)
+    names
+
+describe "COFF i686 PE debug-section keep/strip option (#974)":
+    it "strips .debug_*, .buildid, and .debug$* by default while keeping them when strip_debug is false":
+        val debug_info_payload: [u8] = [
+            0, 0, 0, 0,   # DIR32 -> _start
+            0, 0, 0, 0,   # SECREL -> _start
+            0, 0          # SECTION -> _start
+        ]
+        val obj = _i386_object(
+            [
+                DbgSection(name: ".text", data: [0x90, 0xc3], characteristics: 0x60300020, relocations: []),
+                DbgSection(name: ".buildid", data: [0x12, 0x34, 0x56, 0x78], characteristics: 0x40300040, relocations: []),
+                DbgSection(name: ".debug$S", data: [1, 2, 3, 4], characteristics: 0x42100040, relocations: []),
+                DbgSection(name: ".debug_info", data: debug_info_payload, characteristics: 0x42100040,
+                    relocations: [
+                        [0, 0, COFF_REL_I386_DIR32],
+                        [4, 0, COFF_REL_I386_SECREL],
+                        [8, 0, COFF_REL_I386_SECTION]
+                    ]),
+                DbgSection(name: ".debug_abbrev", data: [0x01, 0x11, 0x00, 0x00], characteristics: 0x42100040, relocations: [])
+            ],
+            [DbgSymbol(name: "_start", value: 1, section_number: 1, storage_class: COFF_STORAGE_CLASS_EXTERNAL)]
+        )
+        val req = CoffLinkRequest(objects: [obj], archives: [], entry: "_start")
+
+        val stripped = coff_link_i386(req).unwrap()
+        val stripped_names = _section_names(stripped)
+        expect(stripped_names).to_equal([".text"])
+        expect(pe_inspect(stripped).unwrap().header.symbol_table_offset).to_equal(0)
+
+        val kept = coff_link_i386_debug(req, false).unwrap()
+        val inspected = pe_inspect(kept).unwrap()
+        expect(inspected.header.machine).to_equal(IMAGE_FILE_MACHINE_I386)
+        expect(inspected.header.optional_magic).to_equal(IMAGE_OPTIONAL_MAGIC_PE32)
+        expect(inspected.header.image_base).to_equal(PE_I386_IMAGE_BASE)
+        expect(inspected.header.symbol_table_offset > 0).to_equal(true)
+        expect(inspected.header.symbol_count).to_equal(0)
+
+        val kept_names = _section_names(kept)
+        expect(kept_names).to_equal([".text", ".buildid", ".debug_info", ".debug_abbrev"])
+        expect(kept_names.contains(".debug$S")).to_equal(false)
+
+        # Verify relocations inside .debug_info were resolved and no .reloc was emitted for discardable debug sections
+        val info_sec = inspected.sections[2]
+        expect(_read_u32(kept, info_sec.raw_pointer + 0)).to_equal(PE_I386_IMAGE_BASE + 0x1001)
+        expect(_read_u32(kept, info_sec.raw_pointer + 4)).to_equal(1)
+        expect(_read_u16(kept, info_sec.raw_pointer + 8)).to_equal(1)
+
+        # Also verify explicit PeImagePolicy(strip_debug: false) matches coff_link_i386_debug
+        var policy = PeImagePolicy.default()
+        policy.high_entropy_va = false
+        policy.large_address_aware = false
+        policy.strip_debug = false
+        val via_policy = coff_link_i386_retained_policy(req, [], policy).unwrap()
+        expect(via_policy).to_equal(kept)

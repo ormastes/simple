@@ -14,6 +14,7 @@ use compiler.driver.cache.tldr_summary_v1.{tldr_summary_ensure_v1, read_tldr}
 use compiler.driver.cache.tldr_summary_v1.{tldr_summary_entries_v1}
 use compiler.hir.hir_lowering.module_surface_from_tldr_v1.{module_surface_tldr_stub_source_v1}
 use compiler.driver.cache.tldr_frozen_projection_v1.{tldr_frozen_span_projection_v1}
+use compiler.driver.driver_advice_scan_v1.{advice_scan_barriers_v1}
 
 # Compile-owned projection of an already admitted inventory. No path is opened
 # here. The parser receives parse_texts, while SourceFile and surface identity
@@ -23,6 +24,102 @@ struct TldrFrozenRoutePlanV1:
     source_parses: i64
     interface_parses: i64
     fallbacks: i64
+
+fn _tr_body_contract_v1(content: text, rows: [text]) -> bool:
+    for line in content.split("\n"):
+        # Module markers can precede imports, where the summary's
+        # declaration-attribute accumulator deliberately clears them.
+        # Retain raw frozen source until the summary owns those facts.
+        if line.trim().starts_with("@"):
+            return true
+        if (line.starts_with(" ") or line.starts_with("\t")) and (
+                line.trim().starts_with("fn ") or line.trim().starts_with("extern ") or
+                line.trim().starts_with("class ") or line.trim().starts_with("struct ")):
+            return true
+    for row in rows:
+        if (row.starts_with("trait|") or row.starts_with("impl|") or row.starts_with("generic|") or
+                row.starts_with("type|") or row.starts_with("const|")):
+            return true
+    false
+
+# reason: frozen route per-module fact summary exposes boolean barrier and contract flags
+@allow(primitive_api)
+struct TldrFrozenRouteFactsV1:
+    module_id: text
+    path: text
+    route_ok: bool
+    refusal_code: text
+    has_advice_marker: bool
+    has_macro_marker: bool
+    has_legacy_import: bool
+    has_body_contract: bool
+    has_fallback_rows: bool
+    fallback_reasons: [text]
+    interface_projectable: bool
+    import_edges: [text]
+
+pub fn tldr_route_module_facts_v1(path: text, module_id: text, content: text) -> TldrFrozenRouteFactsV1:
+    val scan = advice_scan_barriers_v1(content)
+    val has_advice_marker = scan.may_declare_advice
+    val has_legacy_import = scan.has_legacy_import
+    val has_macro_marker = scan.has_macro_def or scan.has_macro_use
+    var import_edges: [text] = []
+    for spec in tldr_route_import_specs_v1(content, true):
+        val (owner, _names) = spec
+        if owner != "" and not import_edges.contains(owner):
+            import_edges.push(owner)
+    val rows = tldr_summary_entries_v1(module_id, content)
+    var fallback_reasons: [text] = []
+    for row in rows:
+        if row.starts_with("fallback|"):
+            fallback_reasons.push(row.substring(9))
+    val has_fallback_rows = fallback_reasons.len() > 0
+    val has_body_contract = _tr_body_contract_v1(content, rows)
+    val supported = if has_body_contract: None else: module_surface_tldr_stub_source_v1(rows)
+    val interface_text = if supported.is_none(): None else: tldr_frozen_span_projection_v1(content)
+    val interface_projectable = interface_text.is_some()
+    var refusal_code = ""
+    if has_advice_marker:
+        refusal_code = "TLDR-IMPORTS-E-GLOBAL-FACET"
+    elif has_legacy_import:
+        refusal_code = "TLDR-IMPORTS-E-UNSUPPORTED-IMPORT"
+    elif has_macro_marker:
+        refusal_code = "TLDR-IMPORTS-E-GLOBAL-FACET"
+    TldrFrozenRouteFactsV1(
+        module_id: module_id,
+        path: path,
+        route_ok: refusal_code == "",
+        refusal_code: refusal_code,
+        has_advice_marker: has_advice_marker,
+        has_macro_marker: has_macro_marker,
+        has_legacy_import: has_legacy_import,
+        has_body_contract: has_body_contract,
+        has_fallback_rows: has_fallback_rows,
+        fallback_reasons: fallback_reasons,
+        interface_projectable: interface_projectable,
+        import_edges: import_edges)
+
+pub fn tldr_route_frozen_plan_facts_v1(paths: [text], modules: [text],
+        contents: [text], claimed: [bool]) -> [TldrFrozenRouteFactsV1]:
+    var out: [TldrFrozenRouteFactsV1] = []
+    if paths.len() != modules.len() or paths.len() != contents.len() or paths.len() != claimed.len():
+        return out
+    var universe: Dict<text, bool> = {}
+    for m in modules:
+        if m != "":
+            universe[m] = true
+    var i = 0
+    while i < paths.len():
+        var f = tldr_route_module_facts_v1(paths[i], modules[i], contents[i])
+        if f.refusal_code == "":
+            for spec in tldr_route_import_specs_v1(contents[i]):
+                if not universe.contains_key(spec.0):
+                    f.refusal_code = "TLDR-IMPORTS-E-DECLARED-UNIVERSE"
+                    f.route_ok = false
+                    break
+        out.push(f)
+        i = i + 1
+    out
 
 pub fn tldr_route_frozen_inputs_v1(paths: [text], modules: [text],
         contents: [text], claimed: [bool]) -> Result<TldrFrozenRoutePlanV1, text>:
@@ -43,13 +140,13 @@ pub fn tldr_route_frozen_inputs_v1(paths: [text], modules: [text],
     # through the worktree resolver. Relative/legacy imports need a witnessed
     # resolver adapter and are deliberately refused by this first caller.
     for content in contents:
-        if content.contains("pc{"):
+        val scan = advice_scan_barriers_v1(content)
+        if scan.may_declare_advice:
             return Err("TLDR-IMPORTS-E-GLOBAL-FACET: advice requires admitted candidate scope")
-        for line in content.split("\n"):
-            if line.trim().starts_with("import "):
-                return Err("TLDR-IMPORTS-E-UNSUPPORTED-IMPORT: legacy import syntax")
-            if line.starts_with("macro ") or line.starts_with("pub macro "):
-                return Err("TLDR-IMPORTS-E-GLOBAL-FACET: macro scope is not admitted")
+        if scan.has_legacy_import:
+            return Err("TLDR-IMPORTS-E-UNSUPPORTED-IMPORT: legacy import syntax")
+        if scan.has_macro_def or scan.has_macro_use:
+            return Err("TLDR-IMPORTS-E-GLOBAL-FACET: macro scope is not admitted")
         for spec in tldr_route_import_specs_v1(content):
             val (owner, names) = spec
             if not universe.contains_key(owner):
@@ -65,24 +162,7 @@ pub fn tldr_route_frozen_inputs_v1(paths: [text], modules: [text],
             source_parses = source_parses + 1
         else:
             val rows = tldr_summary_entries_v1(modules[index], contents[index])
-            # Trait defaults/impl/generic bodies carry semantic payload beyond
-            # an ordinary interface header. Parse their frozen source rather
-            # than allowing the interface converter to erase that payload.
-            var body_contract = false
-            for line in contents[index].split("\n"):
-                # Module markers can precede imports, where the summary's
-                # declaration-attribute accumulator deliberately clears them.
-                # Retain raw frozen source until the summary owns those facts.
-                if line.trim().starts_with("@"):
-                    body_contract = true
-                if (line.starts_with(" ") or line.starts_with("\t")) and (
-                        line.trim().starts_with("fn ") or line.trim().starts_with("extern ") or
-                        line.trim().starts_with("class ") or line.trim().starts_with("struct ")):
-                    body_contract = true
-            for row in rows:
-                if (row.starts_with("trait|") or row.starts_with("impl|") or row.starts_with("generic|") or
-                        row.starts_with("type|") or row.starts_with("const|")):
-                    body_contract = true
+            val body_contract = _tr_body_contract_v1(contents[index], rows)
             val supported = if body_contract: None else: module_surface_tldr_stub_source_v1(rows)
             # Summary convertibility admits the interface, but its sorted
             # source stub is not a coordinate map. Parse an exact-width frozen
@@ -456,7 +536,8 @@ pub fn tldr_import_generic_body_v1(handle: TldrImportHandleV1, source_path: text
     None
 
 export TldrImportHandleV1, TldrRouteResultV1
-export TldrFrozenRoutePlanV1, tldr_route_frozen_inputs_v1
+export TldrFrozenRoutePlanV1, TldrFrozenRouteFactsV1
+export tldr_route_frozen_inputs_v1, tldr_route_module_facts_v1, tldr_route_frozen_plan_facts_v1
 export tldr_imports_flag_on_v1, tldr_imports_enabled_v1, tldr_closure_walk_check_v1
 export NATIVE_UNIT_TLDR_IMPORTS_ENV_V1, unit_tldr_imports_flag_v1, unit_tldr_imports_memo_reset_v1
 export unit_tldr_imports_enabled_v1, tldr_guards_active_v1

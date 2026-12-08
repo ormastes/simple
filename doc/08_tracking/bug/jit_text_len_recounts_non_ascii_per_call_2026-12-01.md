@@ -3,7 +3,7 @@
 - **Filed-on:** 2026-12-01
 - **Area:** runtime / seed JIT (`simple run`), seed `f43f68c218e`
 - **Priority:** P2 (performance)
-- **Status:** open
+- **Status:** wait-verify (fix implemented in `src/compiler_rust/runtime`, pending seed rebuild)
 
 ## Symptom
 
@@ -74,3 +74,20 @@ fn main():
         bench("bmp", rep("é", n))
         bench("astral", rep("😀", n))
 ```
+
+## 2026-12-08 ARM64 Fix & Verification
+
+- **Baseline measurement (prebuilt `bin/local/simple` under `SIMPLE_JIT_STRICT=1`):**
+  - 1,024 chars: `ascii=20ns`, `bmp=2,609ns`, `astral=2,446ns`
+  - 16,384 chars: `ascii=18ns`, `bmp=26,465ns`, `astral=62,954ns`
+- **Root cause:** `src/runtime/runtime_native.c` (`spl_core_string_cp_len`) already cached code-point length in `RtCoreString->reserved`, whereas `src/compiler_rust/runtime/src/value/collections.rs` (`RuntimeString` / `text_cp_len_memo`) only memoized `RT_STRING_FLAG_ASCII` and rescanned non-ASCII UTF-8 bytes on every `rt_string_char_count` / `rt_len` / `rt_slice` call.
+- **Fix:** Added `cp_len: AtomicI64` (`STRING_CP_LEN_UNCOMPUTED = -1`) to `RuntimeString`, initialized in `alloc_runtime_string` and cached lazily in `rt_string_char_count`, `text_cp_len_memo`, and `rt_slice` (`src/compiler_rust/runtime/src/value/collections.rs`). Updated hardcoded 24-byte `RuntimeString` test reads in `src/compiler_rust/runtime/src/value/sffi/io_print.rs` and `src/compiler_rust/runtime/src/value/rc_graph_tests.rs`.
+- **Verification:**
+  - `cargo test -p simple-runtime --lib text_len_slice_codepoint_tests`: 6/6 PASS (includes `non_ascii_len_caches_cp_count_after_first_call` covering 1,024-char BMP and 70,000-char astral strings).
+  - `cargo test -p simple-runtime --lib rc_graph_tests`: 6/6 PASS.
+  - `cargo test -p simple-runtime --lib value::sffi::io_print::tests`: 37/37 PASS.
+  - `cargo test -p simple-runtime --lib string_free_contract_tests -- --test-threads=1`: 29/29 PASS (2 ignored).
+  - `cargo test -p simple-compiler --test jit_dict_comprehension_and_leaf_match_elision`: 4/4 PASS (includes `non_ascii_text_len_in_jit_returns_exact_cached_codepoint_count`).
+  - `test/01_unit/runtime/non_ascii_text_len_cache_repro_spec.spl`: 1/1 PASS (`--mode=interpreter`).
+  - `test/01_unit/runtime/non_ascii_text_len_cache_prevention_spec.spl`: 2/2 PASS (`--mode=interpreter`).
+- **Pending:** Rebuild `bin/local/simple` from `src/compiler_rust` and re-benchmark non-ASCII `.len()` under strict JIT.

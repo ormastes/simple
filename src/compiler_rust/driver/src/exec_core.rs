@@ -1420,6 +1420,18 @@ impl ExecCore {
                 }
             }
         }
+        // Block-local enums (with or without static methods) are lexical to
+        // their block in the interpreter (`BLOCK_ENUMS`), while HIR hoists at
+        // most one flat enum to module scope and drops shadowing ones. Demote
+        // to the interpreter so block-local enum statics never hit the module
+        // enum silently (`jit_lane_ignores_block_local_enum_statics_2026-12-04`).
+        if let Some(fn_name) = simple_compiler::compilability::first_block_local_enum_fn(&ast.items) {
+            return Err(jit_strict_fallback_error_for(
+                "block-local enum has no JIT block-scoping",
+                &format!("function `{fn_name}`"),
+                Some(path),
+            ));
+        }
         phase.mark("ast_prune");
 
         // Lower to HIR with context so imported types (enums, classes) are resolved.
@@ -3314,6 +3326,144 @@ mod jit_top_level_statement_tests {
         let module = core.load_module(&plain_out).expect("load");
         assert!(module.interp_snapshot.is_none(), "natively compiled SMF must not carry a snapshot");
         assert_eq!(core.run_smf_with_args(&plain_out, vec![]), Ok(5));
+    }
+
+    #[test]
+    fn block_local_enum_statics_demote_jit_to_interpreter() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let entry = dir.path().join("main.spl");
+        std::fs::write(
+            &entry,
+            "\
+enum Opt:
+    Yes
+    No
+    static fn make() -> i64:
+        7000
+
+fn local() -> i64:
+    enum Opt:
+        Yes
+        No
+        static fn c() -> i64:
+            1
+        static fn make() -> i64:
+            Opt.c() + 10
+    var r = Opt.make()
+    if true:
+        enum Opt:
+            A
+            B
+            static fn c() -> i64:
+                2
+            static fn make() -> i64:
+                Opt.c() + 20
+        r = r * 100 + Opt.make()
+    r * 100 + Opt.make()
+
+fn main() -> i64:
+    local()
+",
+        )
+        .unwrap();
+        let rc = {
+            let _env = super::execution_mode_validation_tests::jit_env_lock();
+            let mut core = ExecCore::new();
+            core.set_execution_mode(super::ExecutionMode::Jit);
+            core.run_file_with_args(&entry, vec![])
+        };
+        assert_eq!(rc, Ok(112211), "block-local enum statics must return 112211 instead of 70707000");
+    }
+
+    #[test]
+    fn jit_struct_patterns_enforce_same_name_class_owner_identity() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("qa.spl"),
+            "\
+pub class P:
+    x: i64
+
+pub fn qa_make() -> P:
+    P(x: 3)
+
+pub fn qa_any(p: any) -> i64:
+    match p:
+        case P { x }:
+            x
+        case _:
+            9
+",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("qb.spl"),
+            "\
+pub class P:
+    x: i64
+
+pub fn qb_make() -> P:
+    P(x: 5)
+",
+        )
+        .unwrap();
+        let alias_entry = dir.path().join("alias_main.spl");
+        std::fs::write(
+            &alias_entry,
+            "\
+use qa.{P, qa_make, qa_any}
+use qb.{P as Q, qb_make}
+
+fn mp(p: any) -> i64:
+    match p:
+        case P { x }:
+            x
+        case _:
+            7
+
+fn mq(p: any) -> i64:
+    match p:
+        case Q { x }:
+            x
+        case _:
+            8
+
+fn main() -> i64:
+    mp(qa_make()) * 10000 + mp(qb_make()) * 1000 + mq(qa_make()) * 100 + mq(qb_make()) * 10 + qa_any(qb_make())
+",
+        )
+        .unwrap();
+
+        let noimport_entry = dir.path().join("noimport_main.spl");
+        std::fs::write(
+            &noimport_entry,
+            "\
+use qa.{qa_make}
+use qb.{qb_make}
+
+fn m_noi(p: any) -> i64:
+    match p:
+        case P { x }:
+            x
+        case _:
+            4
+
+fn main() -> i64:
+    m_noi(qa_make()) * 10 + m_noi(qb_make())
+",
+        )
+        .unwrap();
+
+        let (rc_alias, rc_noimport) = {
+            let _env = super::execution_mode_validation_tests::jit_env_lock();
+            std::env::set_var("SIMPLE_JIT_STRICT", "1");
+            let r1 = ExecCore::new().run_file_jit(&alias_entry);
+            let r2 = ExecCore::new().run_file_jit(&noimport_entry);
+            std::env::remove_var("SIMPLE_JIT_STRICT");
+            (r1, r2)
+        };
+        assert_eq!(rc_alias, Ok(37859), "alias/owner match must accept own owner and reject foreign owner");
+        assert_eq!(rc_noimport, Ok(44), "unimported colliding struct pattern must fail closed");
     }
 }
 

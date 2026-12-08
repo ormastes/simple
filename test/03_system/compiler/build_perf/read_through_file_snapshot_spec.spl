@@ -1,0 +1,203 @@
+# @req REQ-RTS-001 REQ-RTS-002 REQ-RTS-003 REQ-RTS-004 REQ-RTS-005 REQ-RTS-006
+# @cover src/lib/scv/read_through_snapshot_v1.spl 80%
+# @cover src/app/compiler_entrypoint/read_through_source_loader_v1.spl 80%
+# @cover src/app/buildrunner/read_through_runner_snapshot_v1.spl 80%
+# @manual_section Zero-Overhead Read-Through On-Demand File Snapshot
+
+"""
+# Zero-Overhead Read-Through On-Demand File Snapshot Specification
+
+**Design:** doc/05_design/read_through_file_snapshot.md
+
+## Overview
+
+Validates on-demand, zero-upfront-scan read-through file snapshots (`RTS-V1`)
+across `std.scv.read_through_snapshot_v1`,
+`app.compiler_entrypoint.read_through_source_loader_v1`, and
+`app.buildrunner.read_through_runner_snapshot_v1`:
+
+- Opens with `0` upfront file reads, `0` directory walks, and `0` Git subprocesses.
+- Loads each accessed path once through component-wise `NOFOLLOW` confinement,
+  validates UTF-8 fail-closed for `.spl`/`.shs`/`.sdn`, hashes bytes once, and
+  pins exact bytes in memory to isolate mid-run disk mutations.
+- Pins negative lookups (`file-absent`) and rejects path traversal.
+- Projects opened files directly into `ScvSourceWitnessV1` and `BuildInputV1`
+  records, serializes sealed read-sets in SDN, and revalidates in `O(K)`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use app.io.file_ops.{file_atomic_write, file_write_bytes, file_remove, secure_temp_dir_raw}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.scv.read_through_snapshot_v1.{
+    read_through_snapshot_load_text_v1,
+    read_through_snapshot_load_bytes_v1,
+    read_through_snapshot_telemetry_v1,
+    read_through_snapshot_seal_manifest_v1,
+    read_through_manifest_to_sdn_v1,
+    read_through_manifest_from_sdn_v1,
+    read_through_snapshot_revalidate_v1
+}
+use app.compiler_entrypoint.read_through_source_loader_v1.{
+    compiler_read_through_session_open_v1,
+    compiler_read_through_load_source_v1,
+    compiler_read_through_witnesses_v1,
+    compiler_read_through_revalidate_v1
+}
+use app.buildrunner.read_through_runner_snapshot_v1.{
+    runner_read_through_session_open_v1,
+    runner_read_through_load_file_v1,
+    runner_read_through_build_inputs_v1,
+    runner_read_through_can_reuse_v1
+}
+
+fn _rts_sys_temp_root(prefix: text) -> text:
+    val base = get_temp_dir()
+    dir_create_all(base)
+    secure_temp_dir_raw(base, prefix)
+
+describe "Zero-Overhead Read-Through On-Demand File Snapshot":
+    it "REQ-RTS-001 opens with zero upfront reads and zero git execs":
+        step("Create temp workspace with multiple files")
+        val root = _rts_sys_temp_root("rts-sys-001-")
+        dir_create_all(root + "/src")
+        expect(file_atomic_write(root + "/src/a.spl", "val a = 1\n")).to_equal(true)
+        expect(file_atomic_write(root + "/src/b.spl", "val b = 2\n")).to_equal(true)
+        expect(file_atomic_write(root + "/src/c.spl", "val c = 3\n")).to_equal(true)
+
+        step("Open compiler and runner read-through sessions")
+        val comp_sess = compiler_read_through_session_open_v1(root).unwrap()
+        val run_sess = runner_read_through_session_open_v1(root).unwrap()
+        val ct = read_through_snapshot_telemetry_v1(comp_sess)
+        val rt = read_through_snapshot_telemetry_v1(run_sess)
+
+        expect(ct.upfront_reads).to_equal(0)
+        expect(ct.git_execs).to_equal(0)
+        expect(ct.disk_reads).to_equal(0)
+        expect(rt.upfront_reads).to_equal(0)
+        expect(rt.git_execs).to_equal(0)
+        expect(rt.disk_reads).to_equal(0)
+        dir_remove_all(root)
+
+    it "REQ-RTS-002 loads K files with exactly K disk reads and isolates mid-run edits":
+        step("Create workspace and open compiler session")
+        val root = _rts_sys_temp_root("rts-sys-002-")
+        dir_create_all(root + "/src")
+        expect(file_atomic_write(root + "/src/entry.spl", "fn entry() -> i64: 42\n")).to_equal(true)
+        expect(file_atomic_write(root + "/src/helper.spl", "fn helper() -> i64: 7\n")).to_equal(true)
+        expect(file_atomic_write(root + "/src/unused.spl", "fn unused() -> i64: 0\n")).to_equal(true)
+
+        val session = compiler_read_through_session_open_v1(root).unwrap()
+        val src1 = compiler_read_through_load_source_v1(session, "src/entry.spl").unwrap()
+        val src2 = compiler_read_through_load_source_v1(session, "src/helper.spl").unwrap()
+        expect(src1.text_content).to_equal("fn entry() -> i64: 42\n")
+        expect(src2.text_content).to_equal("fn helper() -> i64: 7\n")
+
+        step("Overwrite src/entry.spl mid-run and re-read from pinned session")
+        expect(file_atomic_write(root + "/src/entry.spl", "fn entry() -> i64: 999\n")).to_equal(true)
+        val src1_again = compiler_read_through_load_source_v1(session, "src/entry.spl").unwrap()
+        expect(src1_again.text_content).to_equal("fn entry() -> i64: 42\n")
+
+        val telem = read_through_snapshot_telemetry_v1(session)
+        expect(telem.disk_reads).to_equal(2)
+        expect(telem.pin_hits).to_be_greater_than(0)
+        expect(telem.git_execs).to_equal(0)
+        dir_remove_all(root)
+
+    it "REQ-RTS-003 pins negative lookups and projects ScvSourceWitnessV1 records":
+        step("Observe present and absent files via compiler witnesses")
+        val root = _rts_sys_temp_root("rts-sys-003-")
+        dir_create_all(root + "/src")
+        expect(file_atomic_write(root + "/src/mod.spl", "val ok = true\n")).to_equal(true)
+
+        val session = compiler_read_through_session_open_v1(root).unwrap()
+        val witnesses = compiler_read_through_witnesses_v1(session, ["src/mod.spl", "src/absent.spl"]).unwrap()
+        expect(witnesses.len()).to_equal(2)
+        expect(witnesses[0].present).to_equal(true)
+        expect(witnesses[0].coverage).to_equal("observed")
+        expect(witnesses[1].present).to_equal(false)
+        expect(witnesses[1].coverage).to_equal("complete")
+
+        step("Confirm repeated lookup hits pinned negative entry")
+        val witnesses_again = compiler_read_through_witnesses_v1(session, ["src/absent.spl"]).unwrap()
+        expect(witnesses_again[0].observation_digest).to_equal(witnesses[1].observation_digest)
+        expect(read_through_snapshot_telemetry_v1(session).negative_pins).to_equal(1)
+        dir_remove_all(root)
+
+    it "REQ-RTS-004 enforces traversal rejection and fail-closed UTF-8 on .spl":
+        step("Reject path traversal and invalid UTF-8 bytes")
+        val root = _rts_sys_temp_root("rts-sys-004-")
+        dir_create_all(root + "/src")
+        val bad_utf8: [u8] = [118u8, 97u8, 108u8, 32u8, 255u8, 10u8]
+        expect(file_write_bytes(root + "/src/corrupt.spl", bad_utf8)).to_equal(true)
+
+        val session = compiler_read_through_session_open_v1(root).unwrap()
+        val trav = read_through_snapshot_load_bytes_v1(session, "../outside.spl")
+        expect(trav.is_err()).to_equal(true)
+        expect(trav.unwrap_err()).to_contain("path-invalid:")
+
+        val corrupt = compiler_read_through_load_source_v1(session, "src/corrupt.spl")
+        expect(corrupt.is_err()).to_equal(true)
+        expect(corrupt.unwrap_err()).to_contain("invalid-utf8:")
+        dir_remove_all(root)
+
+    it "REQ-RTS-005 emits BuildInputV1 records and roundtrips SDN read-set manifest":
+        step("Load files through BuildRunner adapter and emit BuildInputV1 list")
+        val root = _rts_sys_temp_root("rts-sys-005-")
+        dir_create_all(root + "/src")
+        expect(file_atomic_write(root + "/src/z.spl", "val z = 1\n")).to_equal(true)
+        expect(file_atomic_write(root + "/src/a.spl", "val a = 2\n")).to_equal(true)
+
+        val session = runner_read_through_session_open_v1(root).unwrap()
+        val loaded_z = runner_read_through_load_file_v1(session, "src/z.spl").unwrap()
+        val loaded_a = runner_read_through_load_file_v1(session, "src/a.spl").unwrap()
+        expect(loaded_z.input.digest.len()).to_equal(64)
+        expect(loaded_a.input.digest.len()).to_equal(64)
+
+        val inputs = runner_read_through_build_inputs_v1(session).unwrap()
+        expect(inputs.len()).to_equal(2)
+        expect(inputs[0].path).to_equal("src/a.spl")
+        expect(inputs[1].path).to_equal("src/z.spl")
+
+        step("Seal manifest and verify SDN canonical roundtrip")
+        val manifest = read_through_snapshot_seal_manifest_v1(session).unwrap()
+        val sdn = read_through_manifest_to_sdn_v1(manifest).unwrap()
+        expect(sdn).to_contain("simple.read-through-manifest/v1")
+        val restored = read_through_manifest_from_sdn_v1(sdn).unwrap()
+        expect(restored.manifest_digest).to_equal(manifest.manifest_digest)
+        expect(restored.entry_count).to_equal(2)
+        dir_remove_all(root)
+
+    it "REQ-RTS-006 revalidates O(K) read-sets across clean hit, 1-file edit, and deletion":
+        step("Seal read-set manifest of K=2 files in workspace with unrelated files")
+        val root = _rts_sys_temp_root("rts-sys-006-")
+        dir_create_all(root + "/src")
+        expect(file_atomic_write(root + "/src/one.spl", "val one = 1\n")).to_equal(true)
+        expect(file_atomic_write(root + "/src/two.spl", "val two = 2\n")).to_equal(true)
+        expect(file_atomic_write(root + "/src/other.spl", "val other = 3\n")).to_equal(true)
+
+        val session = runner_read_through_session_open_v1(root).unwrap()
+        val _f1 = runner_read_through_load_file_v1(session, "src/one.spl").unwrap()
+        val _f2 = runner_read_through_load_file_v1(session, "src/two.spl").unwrap()
+        val manifest = read_through_snapshot_seal_manifest_v1(session).unwrap()
+
+        step("Verify clean hit despite edit to unrelated src/other.spl")
+        expect(file_atomic_write(root + "/src/other.spl", "val other = 333\n")).to_equal(true)
+        expect(runner_read_through_can_reuse_v1(manifest).unwrap()).to_equal(true)
+        val clean = compiler_read_through_revalidate_v1(manifest).unwrap()
+        expect(clean.valid).to_equal(true)
+        expect(clean.checked_count).to_equal(2)
+        expect(clean.disk_reads).to_equal(2)
+        expect(clean.git_execs).to_equal(0)
+
+        step("Verify 1-file edit and file deletion invalidate reuse")
+        expect(file_atomic_write(root + "/src/one.spl", "val one = 9\n")).to_equal(true)
+        expect(runner_read_through_can_reuse_v1(manifest).unwrap()).to_equal(false)
+        val edited = read_through_snapshot_revalidate_v1(manifest).unwrap()
+        expect(edited.reason).to_contain("file-changed:src/one.spl")
+
+        expect(file_remove(root + "/src/two.spl")).to_equal(true)
+        val deleted = read_through_snapshot_revalidate_v1(manifest).unwrap()
+        expect(deleted.valid).to_equal(false)
+        expect(deleted.changed_paths.len()).to_equal(2)
+        dir_remove_all(root)

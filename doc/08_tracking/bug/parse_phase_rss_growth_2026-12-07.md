@@ -1,6 +1,6 @@
 # Parse phase adds 2.7 GB to a frontend child on the full CLI (2026-12-07)
 
-Status: OPEN, partly fixed. The input fact snapshots no longer keep their
+Status: OPEN, partly fixed (per-file parse scratch, 2026-12-08: see the last section; parse end growth 1956 -> 1759-1783 MiB at release `6c1f3b09299`). The input fact snapshots no longer keep their
 scratch (669 -> 37 MiB on the full CLI) and the aspect registry no longer
 rebuilds its path table for every file past its 1,024-path cap (parse end
 growth 2133 -> 1704 MiB, see "Loop growth is allocation" below). The per-file
@@ -311,3 +311,372 @@ largest single scope; the freeze leaves about 500 MiB of freed memory resident.
 Not looked at: with more than 1,024 parsed files the aspect declaration
 inventory is in sticky overflow and no path is certified complete. That is
 the registry's existing behaviour and is unchanged here.
+
+## Runtime owners (a) and (b), measured (2026-12-08)
+
+Route as above (full CLI, MIR shard 0, `swap_kib=0` on every line), tree
+release/1.0.0 `5af46195328`. Stage2 binaries differ only in the runtime
+archive they link (`libsimple_native_all.a`, built from this tree's
+`src/compiler_rust` with the bootstrap cargo profile): base
+`ee114c5285dbb958` (archive `2daa8ffab91ee9a1`), fix `d1bee03891aff803`
+(archive `807ea4bee698780a`). The frozen seed archive (`e652ad86afc9eebd`,
+stage2 `4200066ee8634923`) measures the same as base: parse end 3275 MiB,
+growth 1933 MiB. **The gate is red at this tip before this change**:
+1938 / 1976 MiB against a budget of 1803 MiB.
+
+Probe counters (an uncommitted probe build: heap registry, session tables,
+C raw-block tables and glibc `mallinfo2`, printed at scope ends) at
+`loop:done` / `parse:returned`:
+
+| table | entries | capacity | note |
+|---|---|---|---|
+| heap registry, 64 hashbrown shards | 10.2 M / 11.8 M | 28.5 M / 23.5 M | about 300 MiB |
+| session `owned` set | 8.6 M / 10.1 M | 14.7 M | live session objects |
+| session ordered list (Rust `SessionHeap.objects`) | 11.0 M at end | 16.8 M | 10.2 M live (duplicates of `owned`), about 0.8 M stale |
+| C persistent raw-block table (16 B/entry) | 3.7 M / 5.3 M | 8.4 M | 128 MiB, 60 % growth load |
+
+(a) What over-retains is one table. The session kept an ordered `Vec` of every
+object it adopted beside the `owned` set. A free removed only the set
+entry, and the Vec was not needed: session end can rebuild the values
+from the set. It held 128 MiB mapped, 84 MiB resident, at parse end. Of
+its 11.0 M entries about 10.2 M were live objects the set already
+recorded and about 0.8 M were stale entries for freed objects, so most of
+the saving is the removed duplicate record, not the stale entries. The
+C twin (`rt_core_session_heap_objects`, `runtime_native.c`) appended one
+entry per owned object and never dropped freed ones either.
+- Fix, Rust: the set is the only record (`take_owned_objects` at session end).
+- Fix, C: the list drops entries whose object is no longer registered before
+  it grows, and grows anyway unless half the list was stale. For a malloc'd
+  object it reads the registry only; for a slab float `core_float_slab_live`
+  reads the slot's `kind` word (slab chunks are never unmapped). The C list
+  still holds every live session object (`rt_session_heap_end` frees by one pass over it), so
+  the compaction removes only stale entries. **The C side is unmeasured
+  beyond the selfcheck**: no Stage 3 RSS run was made for it.
+- Red first, Rust (follow-up, 2026-12-08): the first test,
+  `session_keeps_no_entry_for_a_freed_object`, counted `owned.len()`, which
+  is already 1 on the base, so it could not go red; it was replaced.
+  `tests/session_heap_freed_object_bytes.rs` counts this thread's net heap
+  bytes (counting `#[global_allocator]`) over 65,536 alloc/free cycles under
+  one session after a warm-up, whatever structure holds the bookkeeping. On
+  the base `88a442a1d74` (= `4c18dc23bdb^1`, detached throwaway worktree, test
+  file copied in): `grew this thread's net heap by 524288 bytes (8.00
+  bytes/cycle)`, FAIL. On the fix: PASS. C `rt_session_heap_selfcheck` (f)
+  FAILs on the tip and passes 60/60 with the fix.
+- Free order (follow-up): with the set as the only record, session-end frees
+  ran in hash-set order, and ahash keys are random per process.
+  `take_owned_objects` now sorts the addresses, so frees run in ascending
+  address order within each registry shard (shard = fixed function of the
+  address). Unit test `session_end_frees_in_address_order` FAILs with the sort
+  removed and passes with it. Session end over 1 M live arrays
+  (`session_end_sweep_timing` in `tests/session_heap_end_sweep_timing.rs`, release, 5 reps per run; base and sorted runs
+  alternated, the hash-order figure is one run):
+  base (insertion-ordered Vec) 137-157 ms, hash order (#15377) 373-383 ms,
+  sorted 135-176 ms (median ~138 ms), of which the sort is ~10 ms. Hash order
+  was a 2.7x slowdown of the sweep; sorting removes it. In this bench
+  insertion order is close to address order, so base is a best case for it.
+
+The other tables hold live entries. The registry's capacity comes from
+churn, not from a peak. hashbrown leaves tombstones; when it runs out of
+room with more than half its capacity in items, it doubles instead of
+rehashing in place, so about 160 K items per shard end up in 512 K buckets.
+Shrinking it at a scope end would be undone by the next file's churn, so
+that is not done here.
+
+(b) Freed memory is fragmented and the trim is already in place. The
+freeze scope end frees 833 MiB (runtime counters) and calls
+`malloc_trim(0)` (RSS 4041 -> 3219 MiB in the probe run). `malloc_info`
+just after that trim (probe stage2 `e0353bc45c7acc3f`): 1085 MiB free
+in the unsorted bin, in 640,319 chunks of 33 B to 23.9 MB (mean 1.7 KB);
+arena 3483 MiB, mmap 213 MiB, so about 619 MiB of free memory stays
+resident. `malloc_trim` already releases every whole free page, so what
+stays is sub-page holes between surviving objects, which are promoted in
+place. Returning it would need scope allocations in their own region with
+survivors copied out. That is not cheap, and it is not done here.
+
+Before/after, full CLI shard 0, alternated base1, fix1, fix2, base2, RSS MiB:
+
+| mark | base1 | fix1 | fix2 | base2 |
+|---|---|---|---|---|
+| `parse:start` | 1328 | 1302 | 1302 | 1341 |
+| `loop:done` | 2421 | 2223 | 2352 | 2429 |
+| `registry:freeze:done` | 4082 | 3987 | 4022 | 4100 |
+| `registry:done` | 3269 | 3173 | 3201 | 3289 |
+| `fact_snapshots:done` | 3267 | 3168 | 3196 | 3318 |
+| `parse:returned` | 3267 | 3168 | 3196 | 3318 |
+| growth (gate) | 1938 | 1866 | 1894 | 1976 |
+
+Means: parse end 3293 -> 3182 MiB (-110), highest mark 4091 -> 4005 MiB
+(-87), gate growth 1957 -> 1880 MiB (-77). Still above the 1803 MiB
+budget. The loop's wall time was 1088/1125 s base and 868/1137 s fix (a
+shared host), so no slowdown is visible.
+
+The Rust change reaches Stage 2 only through the runtime archive a stage2
+links, i.e. a seed redeploy or bootstrap; the numbers above are measured
+that way (a stage2 relinked against the rebuilt archive). The C change
+reaches the core-C runtime (Stage 3+) and is not part of that archive.
+
+Output identity, `src/app/test_runner_new/main.spl`, same route, base vs
+fix stage2: all 230 objects, the 4 unit libraries and all 261 SMF parts
+are byte-identical as content (object file names carry the producer
+identity, which differs). This doc records no HIR-header comparison. The header
+(`hir_cache_header` in `src/compiler/80.driver/driver_hir_cache.spl`) folds
+`_hir_cache_identity_scope()`. When `frontend_parse_cache_scope()`
+(`src/compiler/10.frontend/frontend_parse_cache.spl`) is non-empty, that is
+the scope: the published `SIMPLE_FRONTEND_CACHE_SCOPE` plus the
+`SIMPLE_HIR_CFG_SELECT` flag. When it is empty (`SIMPLE_FRONTEND_CACHE=0`, or
+no published scope), the scope falls back to `hir_cache_identity_scope_v1`
+(`driver_cache_scope_policy_v1.spl`): the raw published scope when
+`SIMPLE_FRONTEND_CACHE=0`, else empty. The published scope
+(`native_build_cache_scope_key`, `driver_build/incremental.spl`) folds the
+`SIMPLE_CACHE_SCOPE` lane, backend, cpu, target features, opt level, compiler
+identity, provider and optimizer identities and the cfg guard context. The
+publishers (`native_build_main.spl`, `driver_source_parse_support.spl`) pass
+`native_build_frontend_identity()` as the compiler identity:
+`frontend-exe=<executable + dynlib-closure hash>;sources=<frontend source
+fingerprint>`, or an `uncacheable-<pid>-<time>` token when
+the executable cannot be hashed or its dynamic-library closure is unavailable. Between these two stage2s the executable hash differs, which
+alone changes every header; that it is the *only* differing term is not
+established: this doc does not record the `SIMPLE_CACHE_SCOPE` lane or the environment of the two runs
+(follow-up review, 2026-12-08). Both runs then fail the final link identically
+(`undefined symbol: rt_font_load_bytes`), which does not depend on this change.
+Parse growth on that closure: 683 -> 676 MiB at `parse:returned`.
+
+## Per-file parse scratch (2026-12-08)
+
+Items 1-4 of "What remains" (frontend side):
+
+- Registry module resets (`aspect_registry`, `effect_registry`,
+  `layer_eq_registry`, `rt_criticality_registry`) no longer rebuild their
+  claim containers when the path has no claim, and the aspect declaration
+  begin updates the path table in place when the path has no rows. That
+  includes a known path at the 1,024 cap: the old rebuild dropped it and
+  re-admitted it at 1,023 others, so it stays admitted with a pending state and
+  `aspect_declaration_bytes_v2` is recomputed the same way. While an owner
+  snapshot may hold the live containers (`*_owner_snapshot_v1` /
+  `*_owner_restore_v1` set an `*_owners_borrowed_v1` flag) every reset still
+  replaces the containers before any write.
+- The token interner takes a dictionary born in the running scope
+  (`core_token_text_intern_begin_source`, from `lex_init_with_path`).
+- The streaming surface loop releases the representation frames
+  (`representation_parser_release_frames_v1`) and the flat declaration pools'
+  contents (`decl_pools_release_parse_scratch_v1`) inside the scope, before
+  the owner promotion.
+
+`rt_transient_heap_promote` walks persistent arrays and dicts, so a
+scope-born value written into a process-lived container is kept by the next
+promotion.
+
+Probes (seed `c688899df5f4d1b1` native build):
+- `test/02_integration/compiler/parse_scope_scratch_alloc_probe.spl`: release
+  `5af46195328` `FAIL reason=aux-bytes-grew files=64 kept_aux=7627264 ...
+  released_aux=7988224 released_objects=68610`; fix `PASS files=64
+  kept_aux=4187904 kept_objects=67330 released_aux=1188864 released_objects=13570`.
+- `test/02_integration/compiler/aspect_registry_path_cap_alloc_probe.spl`:
+  release `5af46195328` `FAIL reason=aux-bytes-grew-1015808-over-256-begins`;
+  fix `PASS ... known_aux_grown=0 known_objects_grown=258`. It now also checks
+  that claims declared inside a scope into the process-lived containers survive
+  64 churn scopes (aspect and effect registries), that a re-parse drops only
+  its own claim, and that a reset under a borrowed snapshot leaves the snapshot
+  unchanged. With the borrowed flag ignored it fails
+  `reason=borrow-snapshot-claims-mutated`.
+- Value specs: `test/01_unit/compiler/frontend/aspect_declaration_inventory_v2_spec.spl`
+  (19 of 19), `test/01_unit/compiler/frontend/parse_scratch_scope_owner_spec.spl` (2 of 2).
+
+Equivalence on the full CLI (probe stage2 `93fff7121366d9d8`, not committed):
+every aspect begin replays the old rebuild into locals and compares rows kept,
+path count, byte sum, flags and every other path's state:
+`[tmp-aspect-check] checked=4352 bad=0 known=28 borrowed=0 had_rows=0
+paths=1024 bytes=189239 overflow=true`, no line with `bad` above 0. 28 begins
+were for a known path (the in-place cap path runs); no begin was borrowed and
+no path had rows, so those branches are covered by the probe only.
+
+Full CLI, MIR shard 0, seed `c688899df5f4d1b1`, pin tree `5af46195328`, run in
+the order base, fix, fix, base, one at a time, `swap_kib=0` on every line.
+Base stage2 `4623a1b3cae562d3` (release `6c1f3b09299`), fix stage2
+`a2d586db160e1ffb` (same tree plus the change). RSS growth over
+`phase2:parse:start`, MiB:
+
+| mark | base B3 | fix F3 | fix F4 | base B4 |
+|---|---|---|---|---|
+| `surface:loop:done` | 1097 | 842 | 828 | 1097 |
+| `registry:freeze:done` (highest) | 2775 | 2515 | 2502 | 2775 |
+| `registry:done` | 1960 | 1763 | 1754 | 1960 |
+| `parse:returned` (end) | 1956 | 1759 | 1783 | 1956 |
+
+The base fails the 240 KiB/row end budget on its own (1956 > 1803 MiB): at
+`6c1f3b09299` the step from `loop:done` to `registry:done` is 864 MiB, against
+601 in the path-cap fix run on `099747a0c47`; the loop itself matches (1097
+against 1098). What owns that step's growth is not attributed. The fix takes
+the end to 1759-1783 MiB (PASS, 20 MiB under the budget) and the highest mark
+to 2502-2515. The high budget goes down from 390 to 360 KiB/row (2657 MiB);
+the end budget stays at 240. Target 220 (1660 MiB) is not reached.
+
+## Registry freeze: what pins the freed memory (2026-12-08)
+
+Runtime owner (b) above said the ~619 MiB of freed memory left resident after the
+freeze scope is sub-page holes between promoted survivors, so returning it
+needs a scope region with survivors copied out. Measured, most of it is
+pinned by something else: small objects born while the scope is **paused**.
+No fix lands with this section; it records the mechanism and the designs.
+
+Route as in "Runtime owners (a) and (b)": full CLI, MIR shard 0, tree
+release/1.0.0 `5af46195328`, stage2 `d1bee03891aff803`. Its runtime archive
+carries #15377. Later runtime changes (#15379 and the other session-heap edits to
+`value/collections.rs` up to `24cdc0a68cd`) are not in it.
+`module_surface_registry.spl` and `driver_source_parse_streaming.spl` are
+unchanged from `5af46195328` to `24cdc0a68cd`.
+
+Probe: an `LD_PRELOAD` shim, not committed.
+- It tags every allocation made after `phase2:surface:loop:done`.
+- It records whether the calling thread's transient scope was running. It
+  reads the C raw-scope flags `rt_transient_raw_active` and `_paused`. These
+  are static thread-locals in the non-PIE stage2's `.tbss` (symtab offsets
+  0x11320/0x11330), read at `tpidr_el0` + the TCB (16 B, aligned to the
+  `PT_TLS` alignment) + the offset. The read was checked against a synthetic
+  binary with known `__thread` flags. There is no resume, so a scope runs,
+  then pauses, then ends.
+- At the phase marks it walks the glibc main heap chunk by chunk, uses
+  `mincore` to find resident pages, and charges each resident page's free bytes
+  to the live chunks on that page.
+
+One run per row; page size 4 KiB. Values are truncated to whole MiB, so the
+three parts below (274 + 375 + 37 = 686) differ from the 687 total by rounding.
+
+| `registry:done` (after the scope-end trim) | MiB |
+|---|---|
+| main heap resident | 3005 |
+| resident free, pages pinned only by freeze-born chunks | 687 |
+| of which pinned only by chunks born while the scope **ran** (promoted survivors) | 274 |
+| of which pinned only by chunks born while it was **paused** or outside it | 375 |
+| of which pinned by both | 37 |
+| resident free pinned by pre-freeze chunks | 2 |
+| freeze-born live bytes: running-born / other | 180 / 24 |
+
+At `loop:done` only 84 MiB of free memory is resident: the per-file loop
+leaves free memory in 15 K large chunks that are trimmed, not in holes. At
+`registry:freeze:done` (scope paused, nothing freed yet) 7 MiB is free in
+253,669 chunks, about 28 B each, spread across the scope's pages.
+
+**Mechanism.** Mid-scope frees leave about 253 K small holes, one in nearly every page
+the scope touched. After the pause, `module_surfaces_promote_reason` builds
+promote-root carriers. While the scope is paused and a build session heap is
+live (`build-session: id=1` in this run's log), `track_transient_heap` hands
+new objects to the session (`allocation_uses_session_v1`). The carriers
+therefore live until session end. Without a live session they would be
+untracked, which means permanent. glibc serves these small requests from
+the holes. At scope end everything else on those pages is freed, and one carrier
+per page keeps the page resident.
+
+**What-if, measured.** The same shim served every allocation of 512 B or less
+made while the scope was paused from its own mmap pool instead of glibc
+(free is a no-op there, realloc copies out):
+
+| mark | glibc | paused-born pool | delta |
+|---|---|---|---|
+| `registry:done` heap resident | 3005 | 2582 | -423 |
+| `registry:done` resident free, paused-pinned + both | 412 | 0 | |
+| `parse:returned` heap resident | 3033 | 2617 | -416 |
+| `parse:returned` resident free, run-only | 229 | 251 | |
+
+The table counts **main-heap resident memory only. -423 MiB is not a net RSS
+saving.** The pool sits outside the heap and is not in these rows. Its free is
+a no-op and every block carries a 96 B probe header, so by `registry:done` it
+had bumped through 247 MiB (340 MiB by `parse:returned`). Neither its resident
+size nor process RSS was recorded. A real allocator would reuse freed blocks;
+the live payload was 12 MiB.
+
+The pool ended with 392,294 live blocks, 12 MiB in total (354,787 of them 32 B
+or less), out of 2.54 M paused-born allocations.
+
+**Attribution: 45 % measured, the rest inferred.** Only the top 15 stacks were
+printed. Every one starts in `module_surface_manifest_roots_v1` (8 stacks) or
+`module_surface_promote_fields` (7 stacks), in
+`20.hir/hir_lowering/module_surface_registry.spl`, called from
+`module_surfaces_promote_reason`. Those 15 stacks hold 176 K of the 392 K
+blocks (45 %). The remaining 55 % is **inferred** from the code to come from
+the same carriers, not measured.
+
+The carriers, per surface (x 4,292 surfaces):
+- `promote_fields`: 44 direct `fields.push(ModuleSurfaceRoot.X(...))`
+  shells.
+- `manifest_roots_v1`: 4 base roots, plus one `Texts([...])` per read, plus
+  `ManifestPolicy` + `Texts([...])` + 10 `Texts(values)` per policy. Every
+  literal `Texts([a, ...])` also allocates a fresh list.
+- **The outer arrays.** `module_surface_promote_fields` ends with
+  `rt_transient_heap_promote(fields)` (line 653) and never frees `fields`. Its
+  copy of `manifest_roots_v1`'s array is not freed either. Only
+  `module_surface_promote_roots`, the registry-level path, calls
+  `rt_array_free`, and only on the outer array. So each surface also leaves its
+  outer `[ModuleSurfaceRoot]` arrays and their data buffers behind as
+  paused-born survivors, beside the enum shells and fresh lists inside them.
+
+One surviving carrier pins its page, so a fix has to cover every carrier site,
+not just the largest.
+
+**Fix A (owning lane: HIR lowering / parse registry, not the runtime).** Stop
+the carriers outliving the promote. Two options:
+1. Promote each root value directly inside the existing promote-share window,
+   instead of wrapping it in a `ModuleSurfaceRoot` shell. Nothing is then
+   allocated while the scope is paused. Costs:
+   - **The promote call count rises.** `module_surface_promote_fields`
+     deliberately makes one batched promote per surface. Linux S3-1, recorded in
+     its docstring, was a 45-minute stall at ~46 GB RSS that the batching fixed.
+     Option 1 goes back to 48 or more calls per surface, plus one per text for
+     every `Texts([...])` list.
+   - **The pinning spec must change.**
+     `test/01_unit/compiler/hir/module_surface_promote_field_batching_spec.spl`
+     pins the batching.
+   - **The failure signal is lost.** The carrier's promote verdict is the only
+     one this path gives: promoting a field that is already retained yields no
+     verdict (see that function's docstring).
+
+   Possibly, the per-call O(N) cost behind S3-1 is now deferred to one compaction at
+   scope end (`rt_transient_array_scope_end`, `value/collections.rs` ~4330,
+   BSM P0). That is not verified, and it does not restore the lost verdict.
+2. Keep the carriers, and after the promote succeeds free everything the
+   function allocated itself, never the payloads:
+   - the enum shells;
+   - the fresh `Texts([...])` lists;
+   - the outer `[ModuleSurfaceRoot]` arrays and their data buffers. This
+     includes `fields` in `module_surface_promote_fields`, which is never freed
+     today.
+
+   No enum-shell free extern exists today (only `rt_array_free` /
+   `rt_object_free`), so this needs a new runtime entry. It also frees objects
+   the session owns, and the session must drop them, as it does for
+   `rt_array_free` since #15377. Option 2 keeps the batching and the verdict.
+
+The file's own docstrings record promote changes there going red on other
+lanes and at Stage 3 (C runtime), so either option needs that lane's
+verification. **Expected gain: at most the measured ~416-423 MiB of main-heap
+resident at `registry:done`/`parse:returned`. That is an upper bound:** the
+what-if pooled every paused-born allocation of 512 B or less, not only these
+carriers. It is also main-heap only, not net RSS (see above), and it needs
+every carrier site covered.
+
+**Fix B (runtime, not built).** The runtime could serve allocations of 512 B or
+less, made while this thread's scope is paused, from a separate size-class pool. That
+is the what-if above made real. It was not built because it is much larger than fix A:
+- `track_transient_heap` runs after allocation, so the pool would need a
+  `#[global_allocator]` that reads a const thread-local flag.
+- Every free path (`free_transient_heap` / `dealloc_erased_transient` call
+  `std::alloc::dealloc` directly, the foreign-untrack inbox frees from other
+  threads, session end) would need address-range routing.
+- The pool needs reuse and page release, and lockless cross-thread frees.
+- It needs a C-runtime twin for Stage 3+.
+- It works around ~390 K objects that should not outlive the promote.
+
+**Residual: ~229-274 MiB pinned by promoted survivors.** These are
+running-born objects reachable from the retained registry, promoted in place.
+Returning their pages needs a moving promote. The current contract rules that
+out: `rt_transient_heap_promote` returns `bool`, callers keep the original
+pointer, and persistent containers may hold scope-born children with no write
+barrier. A region per scope without moving does not help, because survivors
+and garbage are interleaved inside the same scope allocations.
+
+Not measured:
+- What frees the 253 K small holes in the middle of the freeze (the holes the
+  carriers fill).
+- Fix A itself: no stage2 with it was built.
+- Its time cost.
+- This tip's numbers: the run is on `5af46195328`.

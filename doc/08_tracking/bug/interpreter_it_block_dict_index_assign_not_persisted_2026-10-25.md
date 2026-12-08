@@ -90,3 +90,11 @@ from code, not instrumented.)
 
 Blocker: the fix is in the Rust seed interpreter, outside a pure-Simple lane.
 Workaround (`_set_rc` helper) remains in `global_dataset_spec.spl`.
+
+
+## Update 2026-12-08 (ARM64 Linux, lane a3-2)
+
+- Re-verified on ARM64 Linux (`thor`, HEAD `4892c7549c3`, seed `f900ca27a8 --mode=interpreter`):
+  - `test/01_unit/lib/mem/global_dataset_spec.spl` (`_set_rc` helper workaround) -> `10 total, 10 passed, 0 failed`.
+  - Inline 5-line reproducer (`_it_dict["k"] = 2` and `_it_arr[1] = 7` directly in `it` block) -> `2 total, 0 passed, 2 failed`.
+- Root cause remains in `src/compiler_rust/compiler/src/interpreter/node_exec.rs` (`!env.is_local(container_name)` at line 2232); blocked on Rust seed rebuild. Status stays `open`.

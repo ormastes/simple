@@ -208,3 +208,12 @@ Concurs with lane ne13: still LIVE. The 2026-11-05 wakeup protocol is in-tree un
   - `test/01_unit/app/test_daemon/light_daemon_worker_cache_spec.spl --mode=interpreter`: `4 total, 4 passed, 0 failed` (`3915ms` inner).
   - `test/05_perf/test_runner/light_daemon_wakeup_no_idle_shell_spec.spl --mode=interpreter`: `2 total, 0 passed, 2 failed` (`1542ms` inner; light daemon bypassed on non-Linux).
 - **Blocker:** Light daemon lane is explicitly gated off on Windows (`test-daemon: light daemon requires Linux /proc; running directly on windows`), and the Linux residual (worker_cache `.smf` relocation failure on interim seed / in-process stdout-capture or structured verdict transport) cannot be measured or validated on Windows. Kept `open`.
+
+
+## Update 2026-12-08 (ARM64 Linux, lane a3-2)
+
+- Re-verified on ARM64 Linux (`thor`, HEAD `4892c7549c3`, seed `f900ca27a8 --mode=interpreter`):
+  - `test/01_unit/app/test_daemon/light_daemon_worker_cache_spec.spl` -> `4 total, 4 passed, 0 failed`.
+  - `test/05_perf/test_runner/daemon_lock_alive_shell_spawn_spec.spl` -> `3 total, 0 passed, 3 failed` (`strace` absent on host and worktree `bin/simple` absent).
+  - `test/05_perf/test_runner/light_daemon_wakeup_no_idle_shell_spec.spl` -> `2 total, 0 passed, 2 failed` (`strace` absent on host and worktree `bin/simple` absent).
+- Per-request worker re-compile residual remains `open`.

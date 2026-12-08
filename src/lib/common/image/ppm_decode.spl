@@ -92,6 +92,12 @@ pub fn decode_ppm_to_argb(data: [u8]) -> Result<PpmImage, text>:
     if pos + byte_count > n:
         return Err("PPM: pixel data truncated (need {byte_count} bytes, have {n - pos})")
     var pixels: [u32] = [0u32; pixel_count]
+    if maxval == 255 and width_i64 >= 16 and pixel_count >= 1024:
+        return Ok(PpmImage(
+            width: width,
+            height: height,
+            pixels: _decode_ppm_p6_255_rows(data, pos, width_i64, height_i64, pixels)
+        ))
     var i: i64 = 0
     while i < pixel_count:
         val base = pos + i * 3
@@ -107,6 +113,85 @@ pub fn decode_ppm_to_argb(data: [u8]) -> Result<PpmImage, text>:
         pixels[i] = argb as u32
         i = i + 1
     Ok(PpmImage(width: width, height: height, pixels: pixels))
+
+fn _ppm_u32_flat_pattern(argb: u32, npix: i64) -> [u32]:
+    """`npix` copies of one ARGB word, built by doubling with write_span."""
+    var pat: [u32] = [0u32; npix]
+    pat[0] = argb
+    var filled: i64 = 1
+    while filled < npix:  # cpu-lane-loop-ok: log2(npix) doublings
+        var step = filled
+        if filled + step > npix:
+            step = npix - filled
+        pat.write_span(pat, filled, 0, step)
+        filled = filled + step
+    pat
+
+fn _decode_ppm_p6_255_rows(data: [u8], pos: i64, w: i64, h: i64, mut pixels: [u32]) -> [u32]:
+    """Row/block-accelerated P6 maxval=255 decoder using write_span and row/flat skips."""
+    val rlen = w * 3
+    val blk: i64 = 64
+    var rowb: [u8] = [0u8; rlen]
+    var prev_rowb: [u8] = [0u8; rlen]
+    var row_px: [u32] = [0u32; w]
+    var row_pat_val: u32 = 0
+    var row_pat_ready = false
+    var row_pat: [u32] = []
+    var blk_pat_val: u32 = 0
+    var blk_pat_ready = false
+    var blk_pat: [u32] = []
+    var y: i64 = 0
+    while y < h:  # cpu-lane-loop-ok: one iteration per PPM row; flat/repeated blocks use bulk spans
+        val row_off = pos + y * rlen
+        rowb.write_span(data, 0, row_off, rlen)
+        if y > 0 and rowb == prev_rowb:
+            pixels.write_span(row_px, y * w, 0, w)
+        else:
+            val rlo = rowb.min()
+            if rlo == rowb.max():
+                val ch = rlo as i64
+                val argb = ((0xFF000000 as i64) | (ch << 16) | (ch << 8) | ch) as u32
+                if not row_pat_ready or row_pat_val != argb:
+                    row_pat = _ppm_u32_flat_pattern(argb, w)
+                    row_pat_val = argb
+                    row_pat_ready = true
+                row_px.write_span(row_pat, 0, 0, w)
+                pixels.write_span(row_px, y * w, 0, w)
+            else:
+                var x: i64 = 0
+                while x < w:  # cpu-lane-loop-ok: one iteration per 64-pixel block
+                    var n = blk
+                    if x + n > w:
+                        n = w - x
+                    val bstart = x * 3
+                    val bend = (x + n) * 3
+                    val seg = rowb.slice(bstart, bend)
+                    if y > 0 and seg == prev_rowb.slice(bstart, bend):
+                        x = x + n
+                        continue
+                    val slo = seg.min()
+                    if slo == seg.max():
+                        val ch = slo as i64
+                        val argb = ((0xFF000000 as i64) | (ch << 16) | (ch << 8) | ch) as u32
+                        if not blk_pat_ready or blk_pat_val != argb:
+                            blk_pat = _ppm_u32_flat_pattern(argb, blk)
+                            blk_pat_val = argb
+                            blk_pat_ready = true
+                        row_px.write_span(blk_pat, x, 0, n)
+                    else:
+                        var k: i64 = 0
+                        while k < n:  # cpu-lane-loop-ok: changed non-flat block pixels
+                            val p3 = k * 3
+                            val r = seg[p3] as i64
+                            val g = seg[p3 + 1] as i64
+                            val b = seg[p3 + 2] as i64
+                            row_px[x + k] = ((0xFF000000 as i64) | (r << 16) | (g << 8) | b) as u32
+                            k = k + 1
+                    x = x + n
+                pixels.write_span(row_px, y * w, 0, w)
+            prev_rowb.write_span(rowb, 0, 0, rlen)
+        y = y + 1
+    pixels
 
 fn _ppm_flat_pattern(rgb: i64, npix: i32) -> [u8]:
     """`npix` copies of one RGB triple, built by doubling with write_span."""

@@ -5,6 +5,7 @@
 # Functions here reference helpers in cli_ops.spl (same directory, no imports needed)
 
 use compiler.driver.driver_api_interpret.{interpret_file, interpret_file_as_command}
+use app.io._CliCommands.run_link_options.{cli_register_linked_libraries}
 use compiler.common.driver_core_types.{CompileResult}
 use compiler.loader.runtime.{moduleloader_execute_smf}
 use compiler.core.lexer_struct.{CoreLexer, make_core_lexer, core_lexer_next_token, core_lexer_token_text, core_lexer_token_line, core_lexer_token_col}
@@ -106,9 +107,32 @@ pub fn cli_run_code(code: text, gc_log: bool, gc_off: bool) -> i64:
 
 # @allow(primitive_api) reason: CLI command switches and process exit status retain the command dispatcher contract.
 pub fn cli_run_file(path: text, args: [text], gc_log: bool, gc_off: bool, forward_program_args: bool = false) -> i64:
+    cli_run_file_with_links(path, args, gc_log, gc_off, [], forward_program_args)
+
+# @allow(primitive_api) reason: CLI command switches, linked library paths, and process exit status retain the command dispatcher contract.
+pub fn cli_run_file_with_links(path: text, args: [text], gc_log: bool, gc_off: bool, link_libs: [text], forward_program_args: bool = false) -> i64:
     # An SMF main invocation or a delegated process does not attest to the
     # execution of every demanded user function in the requested scope.
     if cli_execution_intent_rejected_v1(): return 1
+
+    val driver = _cli_driver_binary()
+    if driver.len() > 0 and not path.ends_with(".smf"):
+        # CLI callers pass program arguments without argv[0]. Build an owned
+        # vector here instead of forwarding a sliced vector across modules.
+        var driver_args: [text] = [path]
+        for lib in link_libs:
+            driver_args.push("--link")
+            driver_args.push(lib)
+        for arg in args:
+            driver_args.push(arg)
+        return process_run_inherit(driver, driver_args)
+
+    match cli_register_linked_libraries(link_libs):
+        case Ok(_): ()
+        case Err(msg):
+            _cli_eprint("error: {msg}")
+            return 1
+
     if path.ends_with(".smf"):
         return match moduleloader_execute_smf(path, args):
             case Ok(exit_code):
@@ -120,16 +144,6 @@ pub fn cli_run_file(path: text, args: [text], gc_log: bool, gc_off: bool, forwar
             case Err(message):
                 _cli_eprint("error: {message}")
                 1
-
-    val driver = _cli_driver_binary()
-    if driver.len() > 0:
-        # CLI callers pass program arguments without argv[0]. Build an owned
-        # vector here instead of forwarding a sliced vector across modules.
-        var driver_args: [text] = [path]
-        for arg in args:
-            driver_args.push(arg)
-        return process_run_inherit(driver, driver_args)
-
 
     if forward_program_args:
         match interpret_file_as_command(path, args, gc_off):

@@ -1,7 +1,7 @@
 # text.len() returns bytes, violating ADR-005 (row text_len_codepoint_switch_2026-11-03)
 
+- **Status:** OPEN (P2) — residual rule-2 `len()` migration, `char_code_at`, and Stage-2/3 self-hosted parity still open
 - **ID:** text_len_codepoint_switch_2026-11-03 (existing staging row; audit added 2026-11-06)
-- **Severity:** P2 — **Status:** open (switch held until phase 3 passes)
 - **Decision:** ADR-005 (`doc/04_architecture/adr/ADR-005-text-index-yields-char.md`, owner 2026-11-06):
   `s.len()` = code points, `s.byte_len()` = bytes. No new methods, no `count()` alias.
 - **Related:** JIT `byte_len` boxing fix (separate PR, other worker).
@@ -230,3 +230,22 @@ Still open:
   `len()` is still used as a byte width. These are wrong for a non-ASCII
   needle or prefix, under either unit.
 - `char_code_at` is unchanged, as in the previous note.
+
+## 2026-12-08 ARM64 Linux Audit (`goal-a2-v11`)
+
+- **Disposition:** `open` (23 rule-2 `len()` callers, `char_code_at`, and Stage-2/3 self-hosted parity remain open).
+- **Specs (`bin/local/simple --mode=interpreter`):**
+  - `test/01_unit/lib/text/text_len_codepoint_spec.spl`: `6 passed, 0 failed`.
+  - `test/01_unit/lib/text/text_len_units_spec.spl`: `4 passed, 0 failed`.
+  - `test/01_unit/compiler/mir/text_len_units_lowering_spec.spl`: `4 passed, 0 failed`.
+  - `test/01_unit/language/text_index_branches/text_len_slice_native_adr005_spec.spl`: `11 passed, 0 failed`.
+  - `test/01_unit/lib/text/text_byte_len_jit_boxing_spec.spl`: `3 passed, 0 failed`.
+  - `test/01_unit/compiler/mir/text_byte_len_compiler_sources_lowering_spec.spl`: timed out (`>50s`).
+
+## Update 2026-12-08 (ARM64 Linux, `work/goal-fix-p2-coverage-seed-20261208`)
+
+- **Seed chained-call parity gap fixed:** `src/compiler_rust/compiler/src/interpreter_helpers/method_dispatch.rs` now routes chained `Value::Str` `"len" | "length" | "char_count"` via `crate::interpreter::text_cp_len(s)` and adds `"char_code_at"` matching direct dispatch in `interpreter_method/string.rs`.
+- **Tests added & verified:**
+  - Rust unit test `nested_text_codepoint_len_char_count_and_char_code_at_parity` (`1 passed`), plus `text_cp_len` (`1 passed`), `interpreter_text_len_is_code_points` (`1 passed`), `nested_byte_at_dispatches` (`1 passed`).
+  - Added chained temporary-text assertions to `test/01_unit/lib/text/text_len_codepoint_spec.spl`: `7 total, 7 passed, 0 failed` on rebuilt worktree `src/compiler_rust/target/debug/simple` (`6 passed, 1 failed` on pre-rebuild `/home/yoon/dev/simple/bin/local/simple`, confirming chained `.char_count()` gap before seed rebuild).
+- **Disposition:** stays `open` (residual 23 rule-2 `len()` callers, Stage-2/3 self-hosted parity, and seed rebuild remain).

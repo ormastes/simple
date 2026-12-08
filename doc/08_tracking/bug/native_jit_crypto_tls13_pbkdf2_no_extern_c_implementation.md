@@ -206,3 +206,23 @@ The repo already tracks them as `unbacked` in `config/api/api_registry.sdn`,
 Also `RUNTIME_SYMBOL_NAMES` lists `rt_ed25519_sign_seed` and
 `rt_tls13_ed25519_sign` twice (`runtime_symbols.rs:1532-1533` and `:2281-2282`).
 That is harmless and was left for a seed pass. Status stays `open`.
+
+## Update 2026-12-08 (ARM64 Linux verification)
+
+- Re-verified `sh scripts/check/check-runtime-symbol-lane-divergence.shs`: exit `0` (`runtime_symbols_scanned=2003`, `runtime_symbol_lane_divergence_new=0`, `runtime_symbol_lane_divergence_ok=true`).
+- Re-verified `test/01_unit/lib/database/codec/sqlcipher4_keys_native_link_spec.spl` (`bin/local/simple --mode=interpreter`): `3 total, 3 passed, 0 failed`.
+- Hosted C twins for TLS1.3/Ed25519 and PBKDF2/SIMD rows remain open. Status stays `open`.
+
+## Fix verification — 2026-12-08 (PBKDF2 SHA-1/256/384 hosted C + Rust ABI)
+
+- Implemented `#[no_mangle] pub extern "C"` symbols `rt_pbkdf2_hmac_sha1`, `rt_pbkdf2_hmac_sha256`, and `rt_pbkdf2_hmac_sha384`:
+  - `src/compiler_rust/runtime/src/value/sffi/hash/sha256.rs`: extracted shared `pbkdf2_hmac_abi` helper using `checked_byte_array_bytes`, refactored `rt_pbkdf2_hmac_sha512`, added `rt_pbkdf2_hmac_sha1`/`rt_pbkdf2_hmac_sha256`/`rt_pbkdf2_hmac_sha384`, and added `test_pbkdf2_sha1_sha256_sha384_runtime_abi_vectors`.
+  - `src/runtime/runtime.h` and `src/runtime/runtime_native.c`: declared and implemented `rt_pbkdf2_hmac_sha1`, `rt_pbkdf2_hmac_sha256`, `rt_pbkdf2_hmac_sha384` (parameterized `spl_pbkdf2_hmac_sha2_512_family` shared by SHA-384/512; fixed `spl_pbkdf512_hmac` to pass `h_len` instead of `sizeof(digest)`; added `spl_sha1_compress` and `spl_pbkdf2_hmac_32bit_family` shared by SHA-1/SHA-256).
+  - `src/runtime/test/rt_tls13_sha256_sleep_selfcheck.c`: added `check_pbkdf2_vectors()` exercising `rt_pbkdf2_hmac_sha1`, `rt_pbkdf2_hmac_sha256`, `rt_pbkdf2_hmac_sha384`, and `rt_pbkdf2_hmac_sha512`.
+- Verification results:
+  - `cargo test -p simple-runtime --lib value::sffi::hash::sha256::tests`: `12 passed; 0 failed`.
+  - Standalone 24-file Linux core-C runtime compile (`cc -DSIMPLE_CORE_C_STANDALONE=1 -DSIMPLE_RUNTIME_MEMORY_OWNER=1 -mno-outline-atomics`) + `rt_tls13_sha256_sleep_selfcheck.c`: `SELFCHECK PASSED (0 failures)`; `nm -g --defined-only runtime_native.o` confirmed `rt_pbkdf2_hmac_sha1`, `rt_pbkdf2_hmac_sha256`, `rt_pbkdf2_hmac_sha384`, `rt_pbkdf2_hmac_sha512`.
+  - `test/01_unit/lib/database/codec/sqlcipher4_keys_native_link_spec.spl`: `3 total, 3 passed, 0 failed`.
+  - `test/01_unit/lib/common/crypto/pbkdf2_native_perf_spec.spl`: `9 total, 9 passed, 0 failed`.
+  - `sh scripts/check/check-runtime-symbol-lane-divergence.shs`: exit `1` due solely to pre-existing `origin/release/1.0.0` divergence `rt_font_load_bytes\truntime_core_host_services.c,runtime_font.c` (`runtime_symbols_scanned=2009`, `runtime_symbol_lane_divergence_new=1`), zero divergence from PBKDF2 additions.
+- Status remains `open` for the hosted `src/runtime` twins of baremetal TLS1.3/Ed25519 symbols and unused `rt_simd_*_row_u32` rows.

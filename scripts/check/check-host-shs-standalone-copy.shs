@@ -31,36 +31,53 @@ scan() {
     # on host.shs first degrades gracefully when copied alone.
     ( cd "$_r" && for f in $(grep -rlE --include='*.shs' '^[^#]*[.] .*scripts/lib/host[.]shs' scripts test 2>/dev/null || :); do
         grep -qE '\[ -[rf] [^]]*host[.]shs' "$f" || echo "$f"
-      done | grep -v '^scripts/lib/' | sed 's|.*/||' | sort -u ) > "$_t/migrated" || :
+      done | grep -v '^scripts/lib/' | sort -u ) > "$_t/migrated_paths" || :
+    sed 's|.*/||' "$_t/migrated_paths" | sort -u > "$_t/migrated" || :
     ( cd "$_r" && grep -rlF 'host.shs' scripts test 2>/dev/null | sort -u ) > "$_t/aware" || :
-    # copier lines: every `cp`/`install` line, plus — in a file that stages
-    # from a list (a `required_files` manifest or a generic copy loop
-    # `cp [--|-opts] "$src/$rel" "$stage/$rel"`, sparse selftest trees) — the
-    # LIST lines only: `for VAR in` / `set --` lines and their `\`
-    # continuations, a `while read ... done <<WORD` heredoc body, and the
-    # assignment block of `required_files` or of any variable the file
-    # iterates (`for x in $VAR`, `set -- $VAR`). Invocations/comments never
-    # stage a file. One tree walk; the list files derive from its output.
-    # (.py tests copy with shutil.copy/copyfile/copy2 — same shape.)
-    ( cd "$_r" && grep -rnE '(^|[^a-z_])(cp|install)[[:space:]]|shutil[.]copy|required_files' scripts test || : ) > "$_t/raw"
-    grep -E '^[^:]*:[0-9]+:((.*[^a-z_])?(cp|install)[[:space:]]|.*shutil[.]copy)' "$_t/raw" > "$_t/lines" || :
-    grep -E 'required_files|(^|[^a-z_])(cp|install)[[:space:]]+((-[A-Za-z-]*|[0-7]{3,4})[[:space:]]+)*"\$[^"]*"[[:space:]]+"\$' "$_t/raw" |
+    # copier lines: every command-position `cp`/`install` line and `shutil.copy*`
+    # call, plus — in a file that stages from a list (a `required_files`
+    # manifest or a generic copy loop `cp [--|-opts] "$src/$rel" "$stage/$rel"`,
+    # or a .py file with `shutil.copy*`) — the LIST lines only: shell `for VAR
+    # in` (where VAR is used by `cp`/`install`) / `set --` lines and their `\`
+    # continuations, a `while read ... done <<WORD` heredoc body, the assignment
+    # block of `required_files` or of any variable the file iterates (`for x in
+    # $VAR`, `set -- $VAR`), and Python `for ... in ...:` / variable list blocks
+    # referenced by a `for` loop or `shutil.copy*`. Invocations/comments/prose
+    # never stage a file.
+    ( cd "$_r" && grep -rnE '^[[:space:]]*(cp|install)[[:space:]]|^[^#]*([;&|({]|then|do|else)[[:space:]]+(cp|install)[[:space:]]|^[^#]*[;&|({](cp|install)[[:space:]]|shutil[.]copy|required_files' scripts test || : ) > "$_t/raw"
+    grep -E -v '^[^:]*:[0-9]+:[[:space:]]*#' "$_t/raw" |
+        grep -E '^[^:]*:[0-9]+:([[:space:]]*(cp|install)[[:space:]]|.*([;&|({]|then|do|else)[[:space:]]+(cp|install)[[:space:]]|.*[;&|({](cp|install)[[:space:]]|.*shutil[.]copy)' > "$_t/lines" || :
+    grep -E 'required_files|^[^:]*:[0-9]+:([[:space:]]*|.*([;&|({]|then|do|else)[[:space:]]+|.*[;&|({])(cp|install)[[:space:]]+((-[A-Za-z-]*|[0-7]{3,4})[[:space:]]+)*"\$[^"]*"[[:space:]]+"\$' "$_t/raw" |
         cut -d: -f1 | sort -u > "$_t/lf" || :
+    grep -E '^[^:]*[.]py:[0-9]+:.*shutil[.]copy' "$_t/raw" | cut -d: -f1 | sort -u > "$_t/py_lf" || :
     if [ -s "$_t/lf" ]; then
         ( cd "$_r" && xargs awk '
-            FNR == 1 { cont = 0; inl = 0; hd = ""; split("", lv)
-                while ((getline l < FILENAME) > 0)
+            FNR == 1 { cont = 0; inl = 0; hd = ""; has_cp_at = 0; split("", lv); split("", cpv)
+                while ((getline l < FILENAME) > 0) {
+                    if (l ~ /^[ \t]*#/) continue
                     if (match(l, /(for[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]+in|set[ \t]+--)[ \t].*/)) {
                         s = substr(l, RSTART)
                         while (match(s, /[$][{]?[A-Za-z_][A-Za-z0-9_]*/)) {
                             v = substr(s, RSTART, RLENGTH); sub(/^[$][{]?/, "", v); lv[v] = 1
                             s = substr(s, RSTART + RLENGTH) } }
+                    if (l ~ /(^[ \t]*|([;&|({]|then|do|else)[ \t]+|[;&|({])(cp|install)[ \t]/) {
+                        s = l
+                        if (index(s, "$@") > 0 || index(s, "${@}") > 0) has_cp_at = 1
+                        while (match(s, /[$][{]?[A-Za-z_][A-Za-z0-9_]*/)) {
+                            v = substr(s, RSTART, RLENGTH); sub(/^[$][{]?/, "", v); cpv[v] = 1
+                            s = substr(s, RSTART + RLENGTH) } }
+                }
                 close(FILENAME) }
             hd != "" { t = $0; sub(/^[ \t]+/, "", t); if (t == hd) { hd = ""; next }
                        print FILENAME ":" FNR ":" $0; next }
             /^[ \t]*#/ { next }
             inl { print FILENAME ":" FNR ":" $0; if ($0 ~ /["\047]/) inl = 0; next }
-            cont || /^[ \t]*(for[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]+in|set[ \t]+--)[ \t]/ {
+            cont { print FILENAME ":" FNR ":" $0; cont = ($0 ~ /\\$/); next }
+            /^[ \t]*for[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]+in[ \t]/ {
+                s = $0; sub(/^[ \t]*for[ \t]+/, "", s); sub(/[ \t]+in[ \t].*/, "", s)
+                if (s in cpv) { print FILENAME ":" FNR ":" $0; cont = ($0 ~ /\\$/) }
+                next }
+            /^[ \t]*set[ \t]+--[ \t]/ {
                 print FILENAME ":" FNR ":" $0; cont = ($0 ~ /\\$/); next }
             /done[ \t]*<<-?[ \t]*["\047]?[A-Za-z_]/ { h = $0; sub(/.*done[ \t]*<<-?[ \t]*["\047]?/, "", h)
                 sub(/[^A-Za-z0-9_].*/, "", h); hd = h; next }
@@ -69,6 +86,49 @@ scan() {
                 if (v != "required_files" && !(v in lv)) next
                 print FILENAME ":" FNR ":" $0
                 t = $0; sub(/^[^=]*=["\047]/, "", t); inl = (t !~ /["\047]/) }' < "$_t/lf" ) >> "$_t/lines"
+    fi
+    if [ -s "$_t/py_lf" ]; then
+        ( cd "$_r" && xargs awk '
+            function bracket_delta(s,    k, c, d) {
+                d = 0
+                for (k = 1; k <= length(s); k++) {
+                    c = substr(s, k, 1)
+                    if (c == "[" || c == "(" || c == "{") d++
+                    else if (c == "]" || c == ")" || c == "}") d--
+                }
+                return d
+            }
+            FNR == 1 { bd = 0; in_py = 0; split("", pv)
+                while ((getline l < FILENAME) > 0) {
+                    if (l ~ /^[ \t]*#/) continue
+                    if (l ~ /^[ \t]*for[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]+in[ \t]/ || l ~ /shutil[.]copy/) {
+                        s = l
+                        sub(/^[ \t]*for[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]+in[ \t]+/, "", s)
+                        while (match(s, /[A-Za-z_][A-Za-z0-9_]*/)) {
+                            v = substr(s, RSTART, RLENGTH); pv[v] = 1
+                            s = substr(s, RSTART + RLENGTH)
+                        }
+                    }
+                }
+                close(FILENAME) }
+            /^[ \t]*#/ { next }
+            in_py {
+                print FILENAME ":" FNR ":" $0
+                bd = bd + bracket_delta($0)
+                if (bd <= 0) { in_py = 0; bd = 0 }
+                next }
+            /^[ \t]*for[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]+in[ \t]/ {
+                print FILENAME ":" FNR ":" $0
+                bd = bracket_delta($0)
+                if (bd > 0) in_py = 1
+                next }
+            /^[ \t]*[A-Za-z_][A-Za-z0-9_]*[ \t]*=/ {
+                v = $0; sub(/^[ \t]*/, "", v); sub(/[ \t]*=.*/, "", v)
+                if (!(v in pv)) next
+                print FILENAME ":" FNR ":" $0
+                bd = bracket_delta($0)
+                if (bd > 0) in_py = 1
+                next }' < "$_t/py_lf" ) >> "$_t/lines"
     fi
     sort -u "$_t/lines" -o "$_t/lines"
     # helper roster, read from host.shs (not hardcoded)
@@ -86,7 +146,7 @@ scan() {
             FNR == 1 { d = "" }
             d != "" { t = $0; sub(/^\t+/, "", t)
                       if (t == d) { d = ""; next }
-                      if ($0 ~ /^[ \t]*(\.|source)[ \t]+[^#]*scripts\/lib\/host[.]shs/) src = 1
+                      if ($0 !~ /^[ \t]*#/ && ($0 ~ /^[ \t]*(\.|source)[ \t]+[^#]*scripts\/lib\/host[.]shs/ || $0 ~ /\[ -[rf] [^]]*host[.]shs/)) src = 1
                       if (match($0, /host_[a-z0-9_]+[ \t]*\(\)/)) { h = substr($0, RSTART, RLENGTH); sub(/[ \t]*\(\)$/, "", h); safe[h] = 1 }
                       if (match($0, /command -v host_[a-z0-9_]+/)) { h = substr($0, RSTART + 11, RLENGTH - 11); safe[h] = 1 }
                       if (src || $0 ~ /^[ \t]*#/) next
@@ -100,6 +160,67 @@ scan() {
                       next }
             match($0, /<<-?[ \t]*[\047"\\][A-Za-z_][A-Za-z0-9_]*/) {
                 d = substr($0, RSTART, RLENGTH); sub(/^<<-?[ \t]*[\047"\\]/, "", d); src = 0; split("", safe) }' < "$_t/hd" ) >> "$_out"
+    fi
+    if [ -d "$_r/.github/workflows" ] && [ -s "$_t/migrated_paths" ]; then
+        ( cd "$_r" && awk -v MP="$_t/migrated_paths" '
+            BEGIN { while ((getline l < MP) > 0) mig[l] = 1 }
+            FNR == 1 { in_jobs = 0; has_sparse = 0; covers_lib = 0; in_sc = 0; in_co = 0; co_ext = 0; co_sub = 0; in_run = 0; run_ind = 0 }
+            /^[A-Za-z0-9_-]+:/ {
+                in_jobs = ($0 ~ /^jobs:/)
+                has_sparse = 0; covers_lib = 0; in_sc = 0; in_co = 0; in_run = 0
+                next
+            }
+            in_jobs && /^  [A-Za-z0-9_-]+:[ \t]*$/ {
+                has_sparse = 0; covers_lib = 0; in_sc = 0; in_co = 0; in_run = 0
+                next
+            }
+            in_sc {
+                match($0, /^[ ]*/); ind = RLENGTH
+                if ($0 ~ /^[ \t]*$/ || $0 ~ /^[ \t]*#/) next
+                if (ind <= sc_ind) { in_sc = 0 } else {
+                    p = $0; sub(/^[ \t]+/, "", p); sub(/[ \t]+$/, "", p)
+                    sub(/^\//, "", p); sub(/\/+$/, "", p)
+                    if (p == "scripts" || p == "scripts/*" || p == "scripts/**" ||
+                        p == "scripts/lib" || p == "scripts/lib/*" || p == "scripts/lib/**" ||
+                        p == "scripts/lib/host.shs") covers_lib = 1
+                    next
+                }
+            }
+            in_jobs && /uses:[ \t]*actions\/checkout/ {
+                in_co = 1; co_ext = 0; co_sub = 0; in_run = 0
+                match($0, /^[ ]*/); co_ind = RLENGTH
+                next
+            }
+            in_co {
+                match($0, /^[ ]*/); ind = RLENGTH
+                if ($0 !~ /^[ \t]*$/ && $0 !~ /^[ \t]*#/ && ind <= co_ind && $0 !~ /^[ \t]*with:/) { in_co = 0 }
+                else {
+                    if ($0 ~ /^[ \t]*repository:/) co_ext = 1
+                    if ($0 ~ /^[ \t]*path:/) co_sub = 1
+                    if ($0 ~ /^[ \t]*sparse-checkout:[ \t]*\|/ && !co_ext && !co_sub) {
+                        has_sparse = 1; covers_lib = 0; in_sc = 1; sc_ind = ind
+                    }
+                    next
+                }
+            }
+            in_jobs && has_sparse && !covers_lib {
+                if ($0 ~ /^[ \t]*(-[ \t]+)?run:/) {
+                    match($0, /^[ ]*/); run_ind = RLENGTH
+                    if ($0 ~ /run:[ \t]*\|/) { in_run = 1; next }
+                    in_run = 0
+                } else if (in_run) {
+                    match($0, /^[ ]*/); ind = RLENGTH
+                    if ($0 !~ /^[ \t]*$/ && ind <= run_ind) { in_run = 0 }
+                } else { next }
+                if ($0 ~ /^[ \t]*#/) next
+                for (p in mig) {
+                    i = index($0, p)
+                    if (!i) continue
+                    pre = substr($0, i - 1, 1); post = substr($0, i + length(p), 1)
+                    if (pre ~ /[A-Za-z0-9_.\/-]/ || post ~ /[A-Za-z0-9_.-]/) continue
+                    print FILENAME ":" FNR ": sparse-checkout omits scripts/lib while running host.shs-sourcing " p
+                }
+            }' .github/workflows/*.yml 2>/dev/null || : ) >> "$_out"
     fi
     awk -v M="$_t/migrated" -v A="$_t/aware" -v O="$_out" '
         BEGIN { while ((getline l < M) > 0) mig[l] = 1; while ((getline l < A) > 0) aware[l] = 1 }
@@ -190,19 +311,42 @@ selftest() {
     done
     rm "$_s/test/hd9_test.shs"
     # 10: negative pins — an invocation loop with no copy; a heredoc that
-    #     sources host.shs itself -> clean
+    #     sources host.shs itself (or uses a guarded [ -r/-f ... host.shs ]
+    #     loader, matching the copier rule); an unused `for` loop in a file
+    #     with a generic cp -> clean
     printf 'for s in scripts/check/mig.shs; do\n  sh "$R/$s"\ndone\n' > "$_s/scripts/check/inv10.shs"
-    printf "cat > \"\$w\" <<'EOF'\n. \"\$R/scripts/lib/host.shs\"\nhost_os\nEOF\n" > "$_s/test/hd10_test.shs"
+    printf 'for s in scripts/check/mig.shs; do\n  grep -q x "$R/$s"\ndone\ncp "$a/$f" "$b/$f"\n' > "$_s/scripts/check/inv10b.shs"
+    printf "cat > \"\$w\" <<'EOF'\n. \"\$R/scripts/lib/host.shs\"\nhost_os\nEOF\ncat > \"\$g\" <<'EOF'\n[ -r \"\$R/scripts/lib/host.shs\" ] && . \"\$R/scripts/lib/host.shs\"\nhost_os\nEOF\n" > "$_s/test/hd10_test.shs"
     scan "$_s" "$_s/o10" >/dev/null
     [ ! -s "$_s/o10" ] || { echo "selftest: negative pin false positive: $(cat "$_s/o10")" >&2; exit 2; }
-    # 11: fail-closed — a root without test/ (or scripts/) is ERROR, not PASS
+    rm "$_s/scripts/check/inv10.shs" "$_s/scripts/check/inv10b.shs" "$_s/test/hd10_test.shs"
+    # 11: Python list-held paths copied via shutil.copy* -> FAIL
+    printf 'FILES = [\n  "scripts/check/mig.shs",\n]\nfor p in FILES:\n    shutil.copyfile(REPO / p, dst / p)\n' > "$_s/test/py11_test.py"
+    scan "$_s" "$_s/o11" >/dev/null
+    grep -q 'py11_test.py:2:' "$_s/o11" || { echo "selftest: python list-held offender not flagged" >&2; exit 2; }
+    rm "$_s/test/py11_test.py"
+    # 12: `install` prose / npm install does not inflate checked count
+    printf 'echo "npm install scripts/check/plain.shs"\n# install scripts/check/plain.shs\n' > "$_s/scripts/check/prose12.shs"
+    c12=$(scan "$_s" "$_s/o12")
+    [ "$c12" -eq 0 ] || { echo "selftest: prose install inflated checked count ($c12)" >&2; exit 2; }
+    rm "$_s/scripts/check/prose12.shs"
+    # 13: workflow sparse-checkout omitting scripts/lib while running host.shs-sourcing script -> FAIL; including scripts/lib -> clean
+    mkdir -p "$_s/.github/workflows"
+    printf 'jobs:\n  t:\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          sparse-checkout: |\n            scripts/check\n      - run: sh scripts/check/mig.shs\n' > "$_s/.github/workflows/wf13.yml"
+    scan "$_s" "$_s/o13" >/dev/null
+    grep -q 'wf13.yml:8: sparse-checkout omits scripts/lib' "$_s/o13" || { echo "selftest: workflow sparse-checkout offender not flagged" >&2; exit 2; }
+    printf 'jobs:\n  t:\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          sparse-checkout: |\n            scripts/check\n            scripts/lib\n      - run: sh scripts/check/mig.shs\n' > "$_s/.github/workflows/wf13.yml"
+    scan "$_s" "$_s/o13b" >/dev/null
+    [ ! -s "$_s/o13b" ] || { echo "selftest: workflow sparse-checkout false positive: $(cat "$_s/o13b")" >&2; exit 2; }
+    rm -rf "$_s/.github"
+    # 14: fail-closed — a root without test/ (or scripts/) is ERROR, not PASS
     rm -rf "$_s/test"
     if tree_ok "$_s"; then echo "selftest: missing test/ not rejected" >&2; exit 2; fi
     rm -rf "$_s"
 }
 
 selftest
-[ "$selftest_only" = 0 ] || { echo "PASS — selftest (11 scans, 33 fixtures)"; exit 0; }
+[ "$selftest_only" = 0 ] || { echo "PASS — selftest (14 scans, 39 fixtures)"; exit 0; }
 
 tree_ok "$root" || { echo "ERROR — nothing was checked ($root lacks scripts/, test/ or scripts/lib/host.shs)"; exit 2; }
 grep -qE '^host_[a-z0-9_]+\(\)' "$root/scripts/lib/host.shs" || { echo "ERROR — nothing was checked (no host_* helpers in $root/scripts/lib/host.shs)"; exit 2; }

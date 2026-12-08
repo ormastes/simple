@@ -1,0 +1,76 @@
+# Regression tests for JS engine TODOs #629, #630, #711:
+# - #629: new Object() / Object() semantics
+# - #630: TextDecoder.decode(..., {stream: true}) UTF-8 buffering and flush
+# - #711: catchable ReferenceError as a proper Error object (.name, .message, instanceof)
+
+use std.spec.*
+use std.js.engine.js_error.{JsLogger, LogLevel}
+use std.js.engine.parser.{JsParser}
+use std.js.engine.interpreter_types.{js_to_string}
+use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter_exec.*
+use std.nogc_sync_mut.js.engine.runtime.{JsRuntime}
+
+fn eval_rt(source: text) -> text:
+    var rt = JsRuntime.new(JsLogger.new("js-629-630-711-spec", LogLevel.Error))
+    match rt.eval(source):
+        Ok(v): js_to_string(v)
+        Err(e): "ERR: {e.message}"
+
+fn eval_browser_rt(source: text) -> text:
+    var rt = JsRuntime.new_browser(JsLogger.new("js-629-630-711-browser-spec", LogLevel.Error))
+    match rt.eval(source):
+        Ok(v): js_to_string(v)
+        Err(e): "ERR: {e.message}"
+
+fn eval_interp(source: text) -> text:
+    val logger = JsLogger.new("js-629-630-711-interp-spec", LogLevel.Error)
+    match JsParser.new(source, logger).parse_program():
+        Ok(stmts):
+            val interp = JsInterpreter.new(logger)
+            match interp.execute(stmts):
+                Ok(_):
+                    match interp.lookup_global_value("r"):
+                        Some(v): js_to_string(v)
+                        None: "<no r>"
+                Err(e): "ERR: {e.message}"
+        Err(e): "PARSE-ERR: {e.message}"
+
+describe "JS engine Object constructor (#629)":
+    it "constructs empty objects for new Object() and Object() with null/undefined":
+        expect(eval_rt(r"var o = new Object(); o.x = 7; [typeof o, o.x, Object.keys(new Object()).length, o instanceof Object, o.constructor === Object, Object.getPrototypeOf(o) === Object.prototype, o.toString()].join('|')")).to_equal("object|7|0|true|true|true|[object Object]")
+        expect(eval_rt(r"[typeof Object(), typeof new Object(null), typeof new Object(undefined), typeof Object(null), typeof Object(undefined), Object.keys(Object()).length].join('|')")).to_equal("object|object|object|object|object|0")
+
+    it "returns the same object identity when given an object, array, or function":
+        expect(eval_rt(r"var obj = {a: 1}; var arr = [1, 2]; function f() { return 3; } [new Object(obj) === obj, Object(obj) === obj, new Object(arr) === arr, Object(arr) === arr, new Object(f) === f, Object(f) === f].join('|')")).to_equal("true|true|true|true|true|true")
+
+    it "works via constructor alias, Function.prototype.call, and inside bytecode functions":
+        expect(eval_rt(r"var O = Object; var x = {k: 2}; function mk() { var a = new Object(); a.v = 9; return a; } var b = mk(); [typeof new O(), typeof O(), Object.call(null) !== undefined, Object.call(null, x) === x, typeof b, b.v].join('|')")).to_equal("object|object|true|true|object|9")
+
+describe "JS engine TextDecoder streaming decode (#630)":
+    it "buffers split 3-byte and 4-byte UTF-8 sequences when stream is true":
+        expect(eval_rt(r"var d = new TextDecoder(); var a = d.decode(new Uint8Array([226, 130]), {stream: true}); var b = d.decode(new Uint8Array([172])); [a.length, b.length, b.charCodeAt(0)].join(':')")).to_equal("0:1:8364")
+        expect(eval_rt(r"var d = new TextDecoder(); var p1 = d.decode(new Uint8Array([240]), {stream: true}); var p2 = d.decode(new Uint8Array([159]), {stream: true}); var p3 = d.decode(new Uint8Array([152]), {stream: true}); var p4 = d.decode(new Uint8Array([128])); [p1.length, p2.length, p3.length, p4.length, p4.codePointAt(0)].join(':')")).to_equal("0:0:0:2:128512")
+
+    it "flushes incomplete trailing bytes as U+FFFD on final decode() without stream":
+        expect(eval_rt(r"var d = new TextDecoder(); var a = d.decode(new Uint8Array([226, 130]), {stream: true}); var b = d.decode(); [a.length, b.length, b.charCodeAt(0)].join(':')")).to_equal("0:1:65533")
+        expect(eval_rt(r"var d = new TextDecoder(); var a = d.decode(new Uint8Array([226, 130]), {stream: true}); var b = d.decode(new Uint8Array([65])); [a.length, b.length, b.charCodeAt(0), b.charAt(1)].join(':')")).to_equal("0:2:65533:A")
+
+    it "handles fatal mode, independent instances, BOM across chunks, and post-flush reuse":
+        expect(eval_rt(r"var d = new TextDecoder('utf-8', {fatal: true}); var ok = 'none'; var a = d.decode(new Uint8Array([226, 130]), {stream: true}); try { d.decode(); } catch (e) { ok = e.name; } [a.length, ok].join(':')")).to_equal("0:TypeError")
+        expect(eval_rt(r"var d1 = new TextDecoder(); var d2 = new TextDecoder(); var s1a = d1.decode(new Uint8Array([226]), {stream: true}); var s2a = d2.decode(new Uint8Array([240, 159]), {stream: true}); var s1b = d1.decode(new Uint8Array([130, 172])); var s2b = d2.decode(new Uint8Array([152, 128])); [s1a.length, s1b.charCodeAt(0), s2a.length, s2b.codePointAt(0)].join(':')")).to_equal("0:8364:0:128512")
+        expect(eval_rt(r"var d = new TextDecoder(); var b1 = d.decode(new Uint8Array([239, 187]), {stream: true}); var b2 = d.decode(new Uint8Array([191, 104, 105]), {stream: true}); var b3 = d.decode(new Uint8Array([239, 187, 191, 120])); [b1.length, b2, b3.length, b3.charCodeAt(0), b3.charAt(1)].join(':')")).to_equal("0:hi:2:65279:x")
+        expect(eval_rt(r"var d = new TextDecoder(); d.decode(new Uint8Array([226]), {stream: true}); d.decode(); var next = d.decode(new Uint8Array([239, 187, 191, 111, 107])); next")).to_equal("ok")
+
+describe "JS engine catchable ReferenceError object (#711)":
+    it "throws a ReferenceError Error object in JsRuntime (AST and bytecode)":
+        expect(eval_rt(r"var out = 'no'; try { notDeclaredAnywhere; } catch (e) { out = [typeof e, e instanceof Error, e instanceof ReferenceError, e.name, typeof e.message, e.message, String(e)].join('|'); } out")).to_equal("object|true|true|ReferenceError|string|notDeclaredAnywhere is not defined|ReferenceError: notDeclaredAnywhere is not defined")
+        expect(eval_rt(r"function probe() { try { missingLocalOrGlobal; return 'no'; } catch (e) { return [e instanceof Error, e instanceof ReferenceError, e.name, e.message].join('|'); } } probe()")).to_equal("true|true|ReferenceError|missingLocalOrGlobal is not defined")
+
+    it "throws a ReferenceError object with .name and .message even on bare JsInterpreter":
+        expect(eval_interp(r"var r = 'no'; try { notDeclaredAnywhere; } catch (e) { r = [typeof e, e.name, typeof e.message, e.message].join('|'); }")).to_equal("object|ReferenceError|string|notDeclaredAnywhere is not defined")
+
+    it "throws a ReferenceError object inside async functions and preserves typeof/known-global behavior":
+        expect(eval_rt(r"var res = 'init'; async function f() { try { undeclaredAsyncName; } catch (e) { res = e.name + ':' + e.message + ':' + (e instanceof ReferenceError); } } f(); res")).to_equal("ReferenceError:undeclaredAsyncName is not defined:true")
+        expect(eval_rt(r"[typeof notDeclaredAnywhere, typeof Intl].join('|')")).to_equal("undefined|undefined")
+        expect(eval_browser_rt(r"var r = 'none'; try { notDeclaredAnywhere; } catch (e) { r = e.name + ':' + (e instanceof Error) + ':' + (e instanceof ReferenceError); } r")).to_equal("ReferenceError:true:true")

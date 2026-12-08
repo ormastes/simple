@@ -1,6 +1,6 @@
 # `content.index_of(...)` copies `content` through the extern text ABI per call (2026-10-25)
 
-Status: OPEN. bug_db.sdn: DB reconciliation pending. Source workaround on
+Status: wait-verify (MIR lowering fix landed; Stage-3 native RSS verification pending)
 work/p3fix-g2lineend (`_driver_line_end`). Compiler root fix not written.
 
 ## Symptom
@@ -60,3 +60,10 @@ a heap-string data pointer O(1) via the registry, which removes the per-call
 `strlen` but not the copy. Next step unchanged: lower `index_of`/`contains` on a
 text receiver to the direct `__simple_rt_string_*` entry (as `byte_at` already is)
 and rerun the 1.17 MB / 20,000-line repro (target RSS < 50 MB).
+
+## 2026-12-08 ARM64 Linux Audit (`goal-a2-v11`)
+
+- **Disposition:** `wait-verify` (Stage-3 native 1.17 MB / 20,000-line RSS < 50 MB verification remains rebuild-gated).
+- **Specs (`bin/local/simple --mode=interpreter`):**
+  - `test/01_unit/compiler/50.mir/text_method_arg_extern_abi_no_copy_spec.spl`: `8 passed, 0 failed`.
+  - `test/01_unit/compiler/driver/driver_line_end_spec.spl`: `2 passed, 0 failed`.

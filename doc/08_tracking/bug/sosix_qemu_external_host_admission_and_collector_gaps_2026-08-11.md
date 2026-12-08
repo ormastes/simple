@@ -6,7 +6,7 @@ bookkeeping from in-file evidence, not a re-run of the repro. Re-open with a
 fresh dated repro if the symptom returns.
 
 **Date:** 2026-08-11  
-**Status:** fix-implemented-verification-pending
+**Status:** wait-verify
 **Acceptance criteria:** AC-3, AC-7, AC-8, AC-14
 
 ## Observed gaps
@@ -52,3 +52,11 @@ Status: fix-implemented-verification-pending
   - `scripts/qemu/simple-qemu-host-admission.shs` & `scripts/check/check-simple-qemu-host-admission.shs`: added `</dev/null` to `--version` and `-accel help` probes and `--version` handler in `fake-qemu` to prevent stdin hang.
 - **Host verification:** `sh scripts/check/check-collect-sosix-qemu-evidence.shs` PASS and `sh scripts/check/check-simple-qemu-host-admission.shs` PASS.
 - **Pending:** live matrix runs on Windows/macOS/FreeBSD external hosts.
+
+## 2026-12-08 ARM64 Linux verification (A3-V3)
+
+- **Status:** `wait-verify`
+- `sh scripts/check/check-collect-sosix-qemu-evidence.shs`: PASS.
+- `sh scripts/check/check-simple-qemu-host-admission.shs`: PASS.
+- `test/01_unit/qemu/qemu_settings_and_admission_spec.spl`: 4/4 PASS (`--mode=interpreter`).
+- Pending: live Windows WHPX and macOS/FreeBSD external-host QEMU matrix runs.

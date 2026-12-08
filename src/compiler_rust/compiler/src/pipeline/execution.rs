@@ -533,8 +533,16 @@ impl CompilerPipeline {
             // Lower to MIR if requested
             if self.emit_mir.is_some() {
                 let di_config = self.project.as_ref().and_then(|p| p.di_config.clone());
-                let mir_module = crate::mir::lower_to_mir_with_mode_and_di(&hir_module, self.contract_mode, di_config)
-                    .map_err(|e| crate::error::factory::mir_lowering_failed(&e))?;
+                let coverage_enabled = self.coverage_enabled || crate::coverage::is_coverage_enabled();
+                let file_for_coverage = source_file.map(|p| p.display().to_string());
+                let mir_module = crate::mir::lower_to_mir_full_with_file(
+                    &hir_module,
+                    self.contract_mode,
+                    di_config,
+                    coverage_enabled,
+                    file_for_coverage,
+                )
+                .map_err(|e| crate::error::factory::mir_lowering_failed(&e))?;
 
                 // Emit MIR if requested
                 if let Some(path) = &self.emit_mir {

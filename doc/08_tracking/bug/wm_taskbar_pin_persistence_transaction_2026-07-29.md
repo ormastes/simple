@@ -1,6 +1,6 @@
 # Taskbar pin persistence was not transactional
 
-- **Status:** fix-implemented-verification-pending (was: fixed; live native persistence evidence blocked by VFS global lowering)
+- **Status:** wait-verify (was: fixed; live native persistence evidence blocked by VFS global lowering)
 - **Affected owner:** `DesktopShell.pin_app` / `DesktopShell.unpin_app`
 
 ## Root cause
@@ -55,3 +55,10 @@ persistence evidence remains blocked as the status line records.
   - `test/01_unit/os/desktop/shell_taskbar_pin_spec.spl`: `3 passed, 0 failed` (`outcome=OK`)
   - `test/01_unit/os/wm_bf10/bf10_wm_pin_and_evidence_gates_spec.spl`: `4 passed, 0 failed` (`outcome=OK`)
 - **Pending verification:** Native SimpleOS boot test verifying persisted `/sys/config/taskbar_pins.sdn` survives guest reboot over VFS/FAT32 without stubbed `g_vfs_write_file_text` globals.
+
+## 2026-12-08 ARM64 Linux verification (A3-V4)
+
+- **Status:** `wait-verify`
+- `test/01_unit/os/desktop/shell_taskbar_pin_spec.spl`: 3/3 PASS (11s, `--mode=interpreter`)
+- `test/01_unit/os/wm_bf10/bf10_wm_pin_and_evidence_gates_spec.spl`: 4/4 PASS (12s, `--mode=interpreter`)
+- Pending: live native SimpleOS VFS/FAT32 reboot persistence verification.

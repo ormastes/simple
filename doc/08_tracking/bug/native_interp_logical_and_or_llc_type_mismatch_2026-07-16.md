@@ -1,10 +1,9 @@
 # Native: `"{a() and b()}"` interpolation fails llc (ptr vs i64 type mismatch)
-## Resolved 2026-11-25 — source fix verified present; native execution environment-blocked
+## Fix landed 2026-11-25 — source fix verified; native execution pending
 
 (Supersedes the 2026-09-16 normalization-pass "needs owner triage" note.)
 
-**Status:** RESOLVED 2026-11-25 (fix verified in source; native-build execution
-not runnable on the verifying host — see note below)  **Found:** 2026-07-16 (p_shortcircuit lane)  **Path:** native-build --entry (strict-llvm)
+**Status:** fix-implemented-verification-pending (source fix verified; native-build + llc-18 executable linking/execution pending)  **Found:** 2026-07-16 (p_shortcircuit lane)  **Path:** native-build --entry (strict-llvm)
 ```simple
 fn t() -> bool:
     return true
@@ -75,3 +74,11 @@ Closure rests on source inspection only, as stated.
   both exited 0 with no `ptr` vs `i64` or invalid `inttoptr` errors.
 - Full native-build executable linking/execution remains pending a Linux/llc-18
   lane (disallowed in this BF-2 interpreter lane).
+
+## Addendum 2026-12-08 (lane goal-a2-v6)
+
+- Confirmed `translate_const` `local_types.has(dest_id)` fix in `src/compiler/70.backend/backend/_MirToLlvm/core_codegen.spl:2761-2771`.
+- Re-verified on ARM64 Linux (`--mode=interpreter`):
+  - `test/01_unit/compiler/backend/llvm_interp_logical_and_or_spec.spl`: `4/4` PASS
+  - `test/01_unit/compiler/backend/llvm_copy_move_alloc_spec.spl`: `7/7` PASS
+- Synced doc status to `fix-implemented-verification-pending` (`wait-verify`): Linux `native-build` + `llc-18` executable linking/execution remains pending.

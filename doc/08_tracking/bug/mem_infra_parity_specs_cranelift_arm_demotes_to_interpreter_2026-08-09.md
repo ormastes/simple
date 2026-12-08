@@ -2,7 +2,7 @@
 # mem_infra parity specs: the "cranelift" arm never measured cranelift
 
 - **Filed:** 2026-08-09
-- Status: OPEN (reopened 2026-11-10 in `.sdn` shard after 2026-11-05 `mirp2-E3` seed closure; Windows UAF trap failures in `guard_backend_parity_spec.spl` via out-of-scope `src/compiler_rust/compiler/src/interpreter_extern/mem_guard.rs` `#[cfg(not(unix))]` stub and natively-linked `cranelift` verification remain outstanding — see Triage 2026-11-27 below). Header corrected 2026-11-25 (`p2w3-al` lane) and aligned with `.sdn` 2026-11-27 (`W2-3`).
+- Status: wait-verify (2026-12-08 ARM64 Linux: `guard_backend_parity_spec.spl` 5/5 PASS including Unix guard-page UAF trap; `harden_backend_parity_spec.spl` 5/6 PASS [interpreter sabotage-off `harden_poison_workload.spl` exits 139 SIGSEGV after `tampered_check=0`]; native-build cranelift parity verification pending). Header corrected 2026-11-25 (`p2w3-al` lane) and aligned with `.sdn` 2026-11-27 (`W2-3`).
 - Status re-verified 2026-08-17 by source inspection (triage shard 02).
   are GREEN for real reasons; the natively-linked-backend coverage gap is
   SCOPED OUT and recorded below. The interpreter-mode `_native` residual

@@ -12,6 +12,7 @@ use std.nogc_async_mut.sosix.host_facade.{sosix_host_os}
 use std.nogc_sync_mut.sosix.entropy.sosix_random_hex
 use std.nogc_sync_mut.fs.host_path.host_path_is_absolute
 use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+use std.nogc_sync_mut.io.signal_stubs.{signal_handler_install, signal_dispatch_pending}
 use std.common.build_manager.contracts.builder_identifier_valid_v1
 use std.common.crypto.sha256.sha256_text
 use std.common.sdn.value.SdnValue
@@ -37,6 +38,17 @@ use app.llm_caret.pane_backend.{pane_list, pane_cleanup_session}
 const ORCH_CARET_CRASHED_MAX_ITEMS_V1: i64 = 64
 const ORCH_CARET_CLEANUP_MAX_ITEMS_V1: i64 = 128
 const ORCH_CARET_REPLY_BYTE_BUDGET_V1: i64 = 48000
+
+var _caret_serve_signal_stop_v1: bool = false
+
+fn _caret_serve_on_stop_signal_v1():
+    _caret_serve_signal_stop_v1 = true
+
+fn _caret_serve_cleanup_state_root_v1(runtime_dir: text, state_root: text):
+    if state_root != "" and dir_exists(state_root):
+        val _rm_state = dir_remove_all(state_root)
+    if dir_exists(runtime_dir) and dir_list(runtime_dir).len() == 0:
+        val _rm_rt = dir_remove(runtime_dir, false)
 
 fn _orch_caret_provider_v1(spec_arg: text) -> text:
     val head = spec_arg.split(":")[0].split("/")[0].trim().lower()
@@ -266,7 +278,7 @@ fn _orch_caret_handle_request_v1(info: OrchestratorCaretServerInfoV1, dash: CsDa
         val (d2, outcome) = cs_apply_action(d1, cs_action)
         d = cs_refresh(d2)
         val ok = outcome.starts_with("launched ")
-        val agent_id = if d.agents.len() > 0: d.agents[d.agents.len() - 1].agent_id else: ""
+        val agent_id = if ok and d.agents.len() > 0: d.agents[d.agents.len() - 1].agent_id else: ""
         var container_name = ""
         var worktree_path = ""
         var attempt_dir = ""
@@ -332,16 +344,30 @@ fn _orch_caret_handle_request_v1(info: OrchestratorCaretServerInfoV1, dash: CsDa
         }))
 
     if action == "send":
-        val (ds, _sw) = cs_handle_command(d, "/switch " + target)
+        if target.trim() == "":
+            return (d, uid_seq, false, _orch_caret_encode_reply_v1({
+                "ok": SdnValue.Bool(false),
+                "status": SdnValue.String("send-failed"),
+                "agentId": SdnValue.String(""),
+                "outcome": SdnValue.String("no such agent: ")
+            }))
+        val (ds, sw_out) = cs_handle_command(d, "/switch " + target)
+        if sw_out.starts_with("no such agent:") or sw_out.starts_with("ambiguous:"):
+            return (ds, uid_seq, false, _orch_caret_encode_reply_v1({
+                "ok": SdnValue.Bool(false),
+                "status": SdnValue.String("send-failed"),
+                "agentId": SdnValue.String(target),
+                "outcome": SdnValue.String(sw_out)
+            }))
+        val resolved_id = if ds.selected >= 0 and ds.selected < ds.agents.len(): ds.agents[ds.selected].agent_id else: target
         val msg = args.join(" ")
-        val (dm, chat_act) = cs_handle_command(ds, msg)
-        val (da, outcome) = cs_apply_action(dm, chat_act)
+        val (da, outcome) = cs_apply_action(ds, "chat:" + resolved_id + " " + msg)
         d = cs_refresh(da)
         val ok = outcome.starts_with("sent to ")
         return (d, uid_seq, false, _orch_caret_encode_reply_v1({
             "ok": SdnValue.Bool(ok),
             "status": SdnValue.String(if ok: "sent" else: "send-failed"),
-            "agentId": SdnValue.String(target),
+            "agentId": SdnValue.String(resolved_id),
             "outcome": SdnValue.String(outcome)
         }))
 
@@ -500,14 +526,18 @@ pub fn orchestrator_caret_serve_command_v1(args: [text]) -> OrchestratorValidati
     val state_root = orchestrator_caret_str_v1(init_dict, "stateRoot")
     val token_opt = sosix_random_hex(32)
     if not token_opt.?:
+        _caret_serve_cleanup_state_root_v1(runtime_dir, state_root)
         return orchestrator_caret_error_reply_v1("caret-serve-entropy-unavailable", 1)
     val listener = match TcpListener.bind("127.0.0.1:0"):
         case Ok(l): l
-        case Err(_): return orchestrator_caret_error_reply_v1("caret-serve-bind-failed", 1)
+        case Err(_):
+            _caret_serve_cleanup_state_root_v1(runtime_dir, state_root)
+            return orchestrator_caret_error_reply_v1("caret-serve-bind-failed", 1)
     val addr = match listener.local_addr():
         case Ok(a): a
         case Err(_):
             val _c = listener.close()
+            _caret_serve_cleanup_state_root_v1(runtime_dir, state_root)
             return orchestrator_caret_error_reply_v1("caret-serve-local-addr-failed", 1)
     val info = OrchestratorCaretServerInfoV1(
         controller_id: controller_id, state_root: state_root, listen_addr: addr,
@@ -515,25 +545,47 @@ pub fn orchestrator_caret_serve_command_v1(args: [text]) -> OrchestratorValidati
         server_name: selected.record.name, context_name: selected.context)
     if not orchestrator_caret_server_info_save_v1(runtime_dir, info):
         val _c = listener.close()
+        _caret_serve_cleanup_state_root_v1(runtime_dir, state_root)
         return orchestrator_caret_error_reply_v1("caret-serve-info-write-failed", 1)
 
     var dash = cs_refresh(cs_dashboard_new(session_name))
     var uid_seq = 0
+    _caret_serve_signal_stop_v1 = false
+    val _sigint_ok = signal_handler_install(2, _caret_serve_on_stop_signal_v1)
+    val _sigterm_ok = signal_handler_install(15, _caret_serve_on_stop_signal_v1)
     var stopping = false
     while not stopping:
+        signal_dispatch_pending()
+        if _caret_serve_signal_stop_v1:
+            val _reaped = cs_reap_containers(dash)
+            val _pane_clean = pane_cleanup_session(dash.session)
+            stopping = true
+            break
         match listener.accept_timeout(500):
-            case Err(_): continue
+            case Err(_):
+                signal_dispatch_pending()
+                if _caret_serve_signal_stop_v1:
+                    val _reaped = cs_reap_containers(dash)
+                    val _pane_clean = pane_cleanup_session(dash.session)
+                    stopping = true
+                    break
+                continue
             case Ok(stream):
+                val _rt = stream.set_read_timeout(Some(10000))
+                val _wt = stream.set_write_timeout(Some(10000))
                 match orchestrator_caret_read_frame_v1(stream):
                     case Ok(req_source):
                         val (next_d, next_seq, stop_now, reply_text) = _orch_caret_handle_request_v1(info, dash, req_source, uid_seq)
                         dash = next_d
                         uid_seq = next_seq
                         stopping = stop_now
-                        if orchestrator_caret_write_frame_v1(stream, reply_text).is_err():
-                            val _fallback = orchestrator_caret_write_frame_v1(stream, _orch_caret_encode_reply_v1({
-                                "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
-                                "code": SdnValue.String("orchestrator-caret-reply-too-large")}))
+                        match orchestrator_caret_write_frame_v1(stream, reply_text):
+                            case Ok(_): pass_do_nothing
+                            case Err(write_err):
+                                if write_err.starts_with("orchestrator-caret-frame-"):
+                                    val _fallback = orchestrator_caret_write_frame_v1(stream, _orch_caret_encode_reply_v1({
+                                        "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                                        "code": SdnValue.String("orchestrator-caret-reply-too-large")}))
                     case Err(reason):
                         val _w = orchestrator_caret_write_frame_v1(stream, _orch_caret_encode_reply_v1({
                             "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
@@ -541,10 +593,7 @@ pub fn orchestrator_caret_serve_command_v1(args: [text]) -> OrchestratorValidati
                 val _cs = stream.close()
     val _cl = listener.close()
     val _rm_srv = file_remove(orchestrator_caret_join_path_v1(runtime_dir, "server.sdn"))
-    if state_root != "" and dir_exists(state_root):
-        val _rm_state = dir_remove_all(state_root)
-    if dir_exists(runtime_dir) and dir_list(runtime_dir).len() == 0:
-        val _rm_rt = dir_remove(runtime_dir, false)
+    _caret_serve_cleanup_state_root_v1(runtime_dir, state_root)
     OrchestratorValidationReplyV1(exit_code: 0, output: _orch_caret_encode_reply_v1({
         "ok": SdnValue.Bool(true), "status": SdnValue.String("stopped"),
         "controllerId": SdnValue.String(controller_id)}))

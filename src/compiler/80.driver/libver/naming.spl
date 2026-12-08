@@ -9,6 +9,8 @@ struct LibPlatformNames:
     soname: text
     install_name: text
     compat_version: text
+    import_lib_ext: text = ""
+    abi_flavor: text = ""
 
 fn libver_os_of(triple: text) -> text:
     if triple.contains("windows"):
@@ -38,14 +40,25 @@ fn libver_platform_names(triple: text, name: text, abi_major: i64, abi_minor: i6
     var soname = ""
     var install_name = ""
     var compat = ""
+    var import_lib_ext = ""
+    var abi_flavor = ""
     if os == "macos":
         install_name = "@rpath/lib{name}.{abi_major}.dylib"
         compat = "{abi_major}.{abi_minor}.0"
+        abi_flavor = "macho-darwin"
     elif os == "windows":
+        val is_msvc = triple.contains("msvc") or (triple.contains("windows") and not triple.contains("gnu") and not triple.contains("mingw"))
         soname = "{name}-v{abi_major}.dll"
+        import_lib_ext = if is_msvc: "lib" else: "dll.a"
+        abi_flavor = if is_msvc: "pe-msvc" else: "pe-mingw"
     elif os != "":
         soname = "lib{name}.so.{abi_major}"
-    LibPlatformNames(os: os, ext: ext, soname: soname, install_name: install_name, compat_version: compat)
+        abi_flavor = "elf-gnu"
+    LibPlatformNames(
+        os: os, ext: ext, soname: soname,
+        install_name: install_name, compat_version: compat,
+        import_lib_ext: import_lib_ext, abi_flavor: abi_flavor
+    )
 
 fn name_stdlib(semver: text, triple: text, tier: text) -> text:
     "libsimple_std-{semver}-{triple}-{tier}.a"
@@ -60,6 +73,29 @@ fn name_lib_pack(pack: text, semver: text, triple: text, tier: text) -> text:
     val clean_pack = if pack.starts_with("simple_"): pack[7:] else: pack
     "libsimple_{clean_pack}-{semver}-{triple}-{tier}.a"
 
+fn name_lib_pack_dso(pack: text, semver: text, triple: text, tier: text, abi_major: i64 = 1) -> text:
+    val os = libver_os_of(triple)
+    if os == "windows":
+        return "{pack}-v{abi_major}.dll"
+    if os == "macos":
+        return "lib{pack}-{semver}-{triple}-{tier}.dylib"
+    "lib{pack}-{semver}-{triple}-{tier}.so"
+
+fn name_lib_pack_import_lib(pack: text, semver: text, triple: text, tier: text) -> text:
+    val os = libver_os_of(triple)
+    if os != "windows":
+        return ""
+    val is_msvc = triple.contains("msvc") or (triple.contains("windows") and not triple.contains("gnu") and not triple.contains("mingw"))
+    if is_msvc:
+        return "{pack}-{semver}-{triple}-{tier}.lib"
+    "lib{pack}-{semver}-{triple}-{tier}.dll.a"
+
+fn name_rt_core_dso(semver: text, triple: text, tier: text, abi_major: i64 = 1) -> text:
+    name_lib_pack_dso("simple_rt_core", semver, triple, tier, abi_major)
+
+fn name_rt_core_import_lib(semver: text, triple: text, tier: text) -> text:
+    name_lib_pack_import_lib("simple_rt_core", semver, triple, tier)
+
 # Parsed artifact file name. Triples contain '-', so fields are recovered
 # against a known triple list rather than by naive splitting.
 struct LibNameParts:
@@ -70,7 +106,14 @@ struct LibNameParts:
     tier: text
 
 fn libver_known_triples() -> [text]:
-    ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "riscv64-unknown-linux-gnu", "x86_64-pc-windows-gnu", "aarch64-pc-windows-gnu", "x86_64-apple-darwin", "aarch64-apple-darwin", "x86_64-unknown-freebsd", "aarch64-unknown-freebsd", "riscv64-unknown-freebsd", "x86_64-unknown-simpleos", "aarch64-unknown-simpleos", "riscv64-unknown-simpleos"]
+    [
+        "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "riscv64-unknown-linux-gnu",
+        "x86_64-pc-windows-gnu", "aarch64-pc-windows-gnu",
+        "x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc",
+        "x86_64-apple-darwin", "aarch64-apple-darwin",
+        "x86_64-unknown-freebsd", "aarch64-unknown-freebsd", "riscv64-unknown-freebsd",
+        "x86_64-unknown-simpleos", "aarch64-unknown-simpleos", "riscv64-unknown-simpleos"
+    ]
 
 fn strip_suffix(s: text, suffix: text) -> text:
     if s.ends_with(suffix):
@@ -122,7 +165,60 @@ fn parse_tier_dylib_name(filename: text) -> Option<LibNameParts>:
         return None
     Some(LibNameParts(name: head[0:dash], semver: head[dash + 1:], abi: 0, triple: triple, tier: tier))
 
+fn parse_lib_pack_dso_name(filename: text) -> Option<LibNameParts>:
+    if filename.ends_with(".dll.a") and filename.starts_with("lib"):
+        val body = strip_suffix(filename[3:], ".dll.a")
+        if body == "":
+            return None
+        val (head, triple, tier) = split_on_triple(body)
+        if triple == "":
+            return None
+        val dash = head.last_index_of("-")
+        if dash <= 0:
+            return None
+        return Some(LibNameParts(name: head[0:dash], semver: head[dash + 1:], abi: 0, triple: triple, tier: tier))
+    if filename.ends_with(".lib"):
+        val body = strip_suffix(filename, ".lib")
+        if body == "":
+            return None
+        val (head, triple, tier) = split_on_triple(body)
+        if triple == "":
+            return None
+        val dash = head.last_index_of("-")
+        if dash <= 0:
+            return None
+        return Some(LibNameParts(name: head[0:dash], semver: head[dash + 1:], abi: 0, triple: triple, tier: tier))
+    if filename.ends_with(".dll"):
+        val body = strip_suffix(filename, ".dll")
+        val v_at = body.last_index_of("-v")
+        if v_at <= 0:
+            return None
+        val abi_str = body[v_at + 2:]
+        if abi_str == "":
+            return None
+        for ch in abi_str.chars():
+            if ch < "0" or ch > "9":
+                return None
+        val abi = abi_str.to_int() ?? 0
+        if abi <= 0:
+            return None
+        return Some(LibNameParts(name: body[0:v_at], semver: "", abi: abi, triple: "", tier: ""))
+    if (filename.ends_with(".so") or filename.ends_with(".dylib")) and filename.starts_with("lib"):
+        val dot = filename.last_index_of(".")
+        if dot < 0:
+            return None
+        val (head, triple, tier) = split_on_triple(filename[3:dot])
+        if triple == "":
+            return None
+        val dash = head.last_index_of("-")
+        if dash <= 0:
+            return None
+        return Some(LibNameParts(name: head[0:dash], semver: head[dash + 1:], abi: 0, triple: triple, tier: tier))
+    None
+
 fn parse_lib_pack_name(filename: text) -> Option<LibNameParts>:
+    if filename.ends_with(".so") or filename.ends_with(".dylib") or filename.ends_with(".dll") or filename.ends_with(".dll.a") or filename.ends_with(".lib"):
+        return parse_lib_pack_dso_name(filename)
     if not filename.starts_with("libsimple_") or not filename.ends_with(".a"):
         return None
     val body = strip_suffix(filename[10:], ".a")
@@ -135,3 +231,9 @@ fn parse_lib_pack_name(filename: text) -> Option<LibNameParts>:
     if dash <= 0:
         return None
     Some(LibNameParts(name: "simple_" + head[0:dash], semver: head[dash + 1:], abi: 0, triple: triple, tier: tier))
+
+export LibPlatformNames, LibNameParts
+export libver_os_of, libver_dylib_ext, libver_known_triples, libver_platform_names
+export name_stdlib, name_backend, name_tier_dylib, name_lib_pack
+export name_lib_pack_dso, name_lib_pack_import_lib, name_rt_core_dso, name_rt_core_import_lib
+export parse_stdlib_name, parse_backend_name, parse_tier_dylib_name, parse_lib_pack_dso_name, parse_lib_pack_name

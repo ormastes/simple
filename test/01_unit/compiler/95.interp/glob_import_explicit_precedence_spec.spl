@@ -1,0 +1,74 @@
+# Purpose: on the seed tree-walk interpreter, an explicit (selective) import
+# outranks a glob import of the same name in EITHER `use` order, and two glob
+# imports that both provide a name used unqualified are a deterministic
+# "ambiguous call" error -- the HIR/JIT lane's rule (lowerer.rs
+# `flatten_owned_callable`). The interpreter used to let the LATER `use` win
+# (a glob pushed after `use m.{f}` evicted it), and with two globs it silently
+# picked the last one, so `use` order chose the definition.
+# Bug: doc/08_tracking/bug/seed_interp_glob_evicts_selective_import_and_option_arg_unchecked_2026-12-08.md
+#
+# Each case runs a fixture entry in a child process so the importing module is
+# a NON-entry module (the entry file was never affected). The binary is
+# `SIMPLE_BIN` when set (pass a freshly built seed), else bin/local/simple.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{shell, file_exists, env_get}
+
+val FIXTURES = "test/fixtures/compiler/glob_import_precedence"
+
+fn _seed_bin() -> text:
+    val pinned = env_get("SIMPLE_BIN")
+    if pinned != "" and file_exists(pinned):
+        return pinned
+    for rel in ["bin/local/simple", "/home/yoon/dev/simple/bin/local/simple"]:
+        if file_exists(rel):
+            return rel
+    ""
+
+fn _run(mode: text, case_name: text) -> (i64, text):
+    val runner = _seed_bin()
+    val mode_env = if mode == "": "" else: "SIMPLE_EXECUTION_MODE=" + mode + " "
+    val cmd = "SIMPLE_RUST_SEED_WARNING=0 " + mode_env + "timeout 300 '" + runner + "' run " + FIXTURES + "/entry_" + case_name + ".spl 2>&1"
+    val res = shell(cmd)
+    (res.exit_code, res.stdout + res.stderr)
+
+describe "glob import vs explicit import precedence (seed interpreter)":
+    it "finds a runnable seed binary":
+        expect(_seed_bin() != "").to_equal(true)
+
+    it "keeps the selective import when a glob of the same name follows it":
+        val (rc, out) = _run("interpreter", "sel_then_glob")
+        expect(rc).to_equal(0)
+        expect(out).to_contain("TEXT_FORM")
+        expect(out.contains("OTHER_FORM")).to_equal(false)
+
+    it "keeps the selective import when a glob of the same name precedes it":
+        val (rc, out) = _run("interpreter", "glob_then_sel")
+        expect(rc).to_equal(0)
+        expect(out).to_contain("TEXT_FORM")
+
+    it "rejects two globs providing one name with an ambiguity error":
+        val (rc, out) = _run("interpreter", "two_globs")
+        expect(rc != 0).to_equal(true)
+        expect(out).to_contain("ambiguous call to `gip_probe`")
+        expect(out.contains("OTHER_FORM")).to_equal(false)
+
+    it "rejects two same-signature globs too, as the JIT lane does":
+        val (rc, out) = _run("interpreter", "two_globs_same")
+        expect(rc != 0).to_equal(true)
+        expect(out).to_contain("ambiguous call to `gip_probe`")
+
+    it "rejects an overload set split across two globs, as the JIT lane does":
+        val (rc, out) = _run("interpreter", "two_globs_overloads")
+        expect(rc != 0).to_equal(true)
+        expect(out).to_contain("ambiguous call to `gip_ov`")
+
+    it "still fails after the default lane falls back to the interpreter":
+        val (rc, out) = _run("", "two_globs")
+        expect(rc != 0).to_equal(true)
+        expect(out.contains("OTHER_FORM")).to_equal(false)
+
+    it "resolves a single glob source with no error (control)":
+        val (rc, out) = _run("interpreter", "one_glob")
+        expect(rc).to_equal(0)
+        expect(out).to_contain("OTHER_FORM")

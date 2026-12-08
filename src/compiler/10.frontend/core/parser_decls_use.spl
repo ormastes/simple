@@ -5,7 +5,7 @@
 # - parse_val_decl, parse_lazy_val_decl, parse_var_decl
 # - parse_class_body_method, parse_impl_decl, parse_ce_decl
 
-use compiler.frontend.core.parser_use_path.{parse_use_decl, use_kw_segment_text, last_use_was_wildcard}
+use compiler.frontend.core.parser_use_path.{parse_use_decl, use_kw_segment_text, last_use_was_wildcard, consume_use_path_segment}
 use compiler.frontend.core.lexer.lex_mark_current_token_as_generic_close
 use compiler.core.tokens.{tok_kind_name, keyword_lookup}
 use compiler.core.tokens.{TOK_IDENT, TOK_STRING_LIT}
@@ -92,6 +92,12 @@ fn take_export_identifier() -> text:
     parser_advance()
     name
 
+fn take_export_path_segment() -> text:
+    val seg = consume_use_path_segment()
+    if seg != "":
+        return seg
+    take_export_identifier()
+
 fn parse_export_source_module() -> text:
     var module_path = ""
     if par_kind_get() == TOK_DOTDOTDOT:
@@ -104,12 +110,12 @@ fn parse_export_source_module() -> text:
         module_path = "."
         parser_advance()
 
-    val first = take_export_identifier()
+    val first = take_export_path_segment()
     module_path = module_path + first
-    var saw_dot = false
+    var saw_dot = first.contains(".")
     while par_kind_get() == TOK_DOT:
         parser_advance()
-        module_path = module_path + "." + take_export_identifier()
+        module_path = module_path + "." + take_export_path_segment()
         saw_dot = true
     if not saw_dot and not module_path.starts_with("."):
         module_path = "." + module_path
@@ -214,7 +220,7 @@ fn parse_export_decl() -> i64:
             return _export_record_reexport_surface(decl_use_import(parse_export_source_module(), brace_items, 0))
         return decl_export_names(brace_items, 0)
     var names: [text] = []
-    val first_name = take_export_identifier()
+    val first_name = take_export_path_segment()
     var export_name = first_name
     while true:
         if par_kind_get() != TOK_DOT:
@@ -264,13 +270,7 @@ fn parse_export_decl() -> i64:
             val brace_module = if export_name.contains("."): export_name
                 else: "." + export_name
             return _export_record_reexport_surface(decl_use_import(brace_module, brace_names, 0))
-        val kw_seg: text = use_kw_segment_text(par_kind_get())
-        if kw_seg != "":
-            export_name = export_name + "." + kw_seg
-            parser_advance()
-        else:
-            export_name = export_name + "." + par_text_get()
-            parser_expect(6)
+        export_name = export_name + "." + take_export_path_segment()
     # Support aliasing: name as alias
     val first_is_as: bool = par_kind_get() == TOK_KW_AS
     if first_is_as:
@@ -284,7 +284,7 @@ fn parse_export_decl() -> i64:
         if par_kind_get() != 160:
             break
         parser_advance()
-        var loop_name = take_export_identifier()
+        var loop_name = take_export_path_segment()
         while true:
             if par_kind_get() != TOK_DOT:
                 break
@@ -293,13 +293,7 @@ fn parse_export_decl() -> i64:
                 parser_advance()  # consume '*'
                 loop_name = loop_name + ".*"
                 break
-            val loop_kw_seg: text = use_kw_segment_text(par_kind_get())
-            if loop_kw_seg != "":
-                loop_name = loop_name + "." + loop_kw_seg
-                parser_advance()
-            else:
-                loop_name = loop_name + "." + par_text_get()
-                parser_expect(6)
+            loop_name = loop_name + "." + take_export_path_segment()
         # Support aliasing: name as alias
         val loop_is_as: bool = par_kind_get() == TOK_KW_AS
         if loop_is_as:

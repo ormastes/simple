@@ -1,13 +1,22 @@
+# reason: SFFI exact DSO admission owner wraps rt_host_dynlib_* and i64 handle ABI
 @allow(primitive_api)
-# Digest-bound Linux dynamic-library admission with a non-fatal symbol probe.
-# The sealed snapshot is hashed before loading, and its descriptor is reserved
-# for the process lifetime so /proc/self/fd/<number> cannot name different
-# admitted artifacts. The `rt_host_dynlib_*` family answers a symbol miss with
-# zero, allowing the caller to refuse it. This module owns the raw runtime ABI;
-# environment-variant consumers import its wrappers.
+# Digest-bound 4-OS dynamic-library admission and transitive NEEDED/import closure
+# verification with a non-fatal symbol probe.
 #
-# The top-level artifact is bound here. Dependency-closure admission and
-# backend execution evidence remain separate requirements.
+# Platform mechanisms:
+# - Linux: `spl_dynlib_snapshot_linux` (`O_NOFOLLOW`, sealed memfd, monotonic
+#   `F_DUPFD_CLOEXEC`), SHA-256 over `/proc/self/fd/<fd>`, process-lifetime pin,
+#   `dlopen(/proc/self/fd/<fd>, RTLD_NOW | RTLD_LOCAL)`.
+# - FreeBSD: `O_NOFOLLOW` descriptor held across SHA-256 + pre/post `(dev, ino)`
+#   verification (C twin uses native `fdlopen(fd, RTLD_NOW | RTLD_LOCAL)`).
+# - macOS: `O_NOFOLLOW` descriptor + `(dev, ino)` check + optional `codesign`
+#   verification + `RTLD_NOW | RTLD_LOCAL | RTLD_FIRST` + post-load inode check.
+# - Windows: reparse-point rejection + pinned read-shared handle + SHA-256 +
+#   `AddDllDirectory` + `LoadLibraryExW(LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
+#   LOAD_LIBRARY_SEARCH_USER_DIRS | LOAD_LIBRARY_SEARCH_SYSTEM32)`.
+#
+# Plus transitive `NEEDED` / Mach-O `LC_LOAD_DYLIB` / PE import closure parsing
+# and fail-closed verification against an admitted pack registry.
 
 extern fn rt_host_dynlib_open(path: text, mode: i64) -> i64
 extern fn rt_host_dynlib_symbol(handle: i64, name: text) -> i64
@@ -17,6 +26,17 @@ extern fn rt_file_close(fd: i32) -> bool
 extern fn rt_file_hash_sha256(path: text) -> text?
 
 use std.io_runtime.{file_exists, file_size, platform_name}
+use std.nogc_sync_mut.io_runtime.{env_get_nullable, process_run}
+use std.nogc_sync_mut.io.file_ops.{file_is_regular_no_follow, file_read_regular_no_follow_bounded_bytes}
+use std.nogc_sync_mut.io.read_only_file_view.{
+    ReadOnlyFileViewV1, ReadOnlyFileViewErrorV1,
+    read_only_file_view_open_v1, read_only_file_view_read_buffered_uncancellable_v1,
+    read_only_file_view_close_v1
+}
+use std.nogc_sync_mut.io.file_view_buffered.{FileViewIdentityV1, file_view_descriptor_identity_v1}
+use std.common.io.file_read_policy.{FileReadPolicyV1}
+use std.common.crypto.sha256.{sha256_u8_hex}
+use std.nogc_sync_mut.path.{dirname, basename}
 use std.nogc_sync_mut.sffi.dynlib_snapshot_registry_v1.{
     dynlib_snapshot_pin_process_v1
 }
@@ -24,6 +44,10 @@ use std.nogc_sync_mut.sffi.dynlib_snapshot_registry_v1.{
 # RTLD_NOW: resolve every relocation at load time rather than discovering a
 # missing dependency at the first call.
 pub val DYNLIB_ADMIT_RESOLVE_NOW_V1: i64 = 2
+# RTLD_FIRST on macOS (0x100): restrict dlsym searches to the opened image.
+pub val DYNLIB_ADMIT_MACOS_FIRST_V1: i64 = 256
+# Maximum DSO binary read size (256 MiB, matches FILE_VIEW_MAP_MAX_BYTES).
+pub val DYNLIB_ADMIT_MAX_BYTES_V1: i64 = 268435456
 
 pub enum DynlibAdmissionErrorV1:
     PlatformUnavailable
@@ -33,54 +57,169 @@ pub enum DynlibAdmissionErrorV1:
     LoadFailed
     SwappedDuringLoad
 
-# SHA-256 of the artifact's bytes on disk. Empty when the file cannot be read.
+pub enum DynlibClosureRefusalV1:
+    SymlinkRejected
+    StaleInode
+    UnadmittedDependency
+    CodesignInvalid
+    NeededCycle
+    MalformedBinary
+    PlatformUnavailable
+    ArtifactAbsent
+    DigestUnreadable
+    DigestMismatch
+    LoadFailed
+    SwappedDuringLoad
+
+impl DynlibClosureRefusalV1:
+    pub fn name() -> text:
+        match self:
+            case SymlinkRejected: "SymlinkRejected"
+            case StaleInode: "StaleInode"
+            case UnadmittedDependency: "UnadmittedDependency"
+            case CodesignInvalid: "CodesignInvalid"
+            case NeededCycle: "NeededCycle"
+            case MalformedBinary: "MalformedBinary"
+            case PlatformUnavailable: "PlatformUnavailable"
+            case ArtifactAbsent: "ArtifactAbsent"
+            case DigestUnreadable: "DigestUnreadable"
+            case DigestMismatch: "DigestMismatch"
+            case LoadFailed: "LoadFailed"
+            case SwappedDuringLoad: "SwappedDuringLoad"
+
+# reason: FFI exact admission descriptor carries OS dev/ino/size primitives
+@allow(primitive_api)
+pub struct DynlibAdmittedPackEntryV1:
+    logical_name: text
+    soname: text
+    path: text
+    expected_sha256: text
+    expected_size: i64
+    expected_dev: i64
+    expected_ino: i64
+    deps: [text]
+
+# reason: Closure admission result returns raw handle list and boolean ok flag
+@allow(primitive_api)
+pub struct DynlibClosureAdmitResultV1:
+    ok: bool
+    handles: [i64]
+    order: [text]
+    refusal: Option<DynlibClosureRefusalV1>
+    detail: text
+
+# reason: File identity snapshot carries OS dev/ino/size primitives
+@allow(primitive_api)
+pub struct DynlibFileIdentityV1:
+    ok: bool
+    regular_no_follow: bool
+    dev: i64
+    ino: i64
+    size: i64
+    sha256: text
+
+fn _dynlib_valid_hex64_v1(hex_text: text) -> bool:
+    if hex_text.len() != 64:
+        return false
+    var i = 0
+    while i < 64:
+        val ch = hex_text[i:i + 1]
+        val is_digit = ch >= "0" and ch <= "9"
+        val is_lower = ch >= "a" and ch <= "f"
+        val is_upper = ch >= "A" and ch <= "F"
+        if not is_digit and not is_lower and not is_upper:
+            return false
+        i = i + 1
+    true
+
+fn _dynlib_split_parent_and_leaf(path: text) -> (text, text):
+    val dir = dirname(path)
+    val leaf = basename(path)
+    val parent = if dir == "": "." else: dir
+    (parent, leaf)
+
+# SHA-256 of the artifact's bytes on disk. Empty when the file cannot be read
+# or is a symlink/non-regular file.
 pub fn dynlib_artifact_digest_hex_v1(path: text) -> text:
-    if path == "" or not file_exists(path):
+    if path == "" or not file_exists(path) or not file_is_regular_no_follow(path):
         return ""
-    # Contract: failure == empty (documented above).
     if val digest = rt_file_hash_sha256(path):
         return digest
     ""
 
-# Size in bytes, or -1 when the artifact cannot be sized. Carried alongside the
-# digest because the two are read in one pass and a size change is the cheapest
-# possible witness that the bytes behind the path are not the bytes that were
-# admitted.
+# Size in bytes, or -1 when the artifact cannot be sized or is not a regular file.
+# reason: Artifact byte-size helper returns OS file length as i64
+@allow(primitive_api)
 pub fn dynlib_artifact_size_v1(path: text) -> i64:
-    if path == "" or not file_exists(path):
+    if path == "" or not file_exists(path) or not file_is_regular_no_follow(path):
         return -1
     file_size(path)
 
 # Does the artifact behind `path` still have exactly the size and digest it had
-# when it was admitted? Public because a long-lived mapping is re-checked when
-# its provider generation is re-pinned, not only at admission.
+# when it was admitted?
+# reason: Artifact invariance probe compares expected i64 size and returns bool
+@allow(primitive_api)
 pub fn dynlib_artifact_unchanged_v1(
     path: text, expected_digest_hex: text, expected_size: i64
 ) -> bool:
     dynlib_artifact_size_v1(path) == expected_size and
-        expected_size >= 0 and expected_digest_hex.len() == 64 and
+        expected_size >= 0 and _dynlib_valid_hex64_v1(expected_digest_hex) and
         dynlib_artifact_digest_hex_v1(path) == expected_digest_hex
 
-# A sealed Linux snapshot is hashed before dlopen runs any constructor. Its
-# descriptor is then pinned for the rest of the process, so the loader name
-# /proc/self/fd/<number> cannot be reused for another artifact while an old
-# mapping may remain cached. This binds the top-level mapped bytes; admitting
-# the dependency closure is separate work and is not implied by this digest.
-@unsafe(reason: "maps an unverified foreign artifact once its digest is bound", capabilities: [ffi])
-pub fn dynlib_admit_exact_v1(
-    path: text, expected_digest_hex: text
-) -> Result<i64, DynlibAdmissionErrorV1>:
-    if platform_name() != "linux":
-        return Err(DynlibAdmissionErrorV1.PlatformUnavailable)
+# Probe `(dev, ino, size, sha256)` through a no-follow descriptor view.
+pub fn dynlib_probe_file_identity_v1(path: text, expected_digest_hint: text = "probe") -> DynlibFileIdentityV1:
     if path == "" or not file_exists(path):
-        return Err(DynlibAdmissionErrorV1.ArtifactAbsent)
+        return DynlibFileIdentityV1(ok: false, regular_no_follow: false, dev: -1, ino: -1, size: -1, sha256: "")
+    if not file_is_regular_no_follow(path):
+        return DynlibFileIdentityV1(ok: false, regular_no_follow: false, dev: -1, ino: -1, size: -1, sha256: "")
+    val (parent, leaf) = _dynlib_split_parent_and_leaf(path)
+    val hint = if expected_digest_hint == "": "probe" else: expected_digest_hint
+    match read_only_file_view_open_v1(parent, leaf, hint, FileReadPolicyV1.buffered):
+        case Err(err):
+            val reg = err != ReadOnlyFileViewErrorV1.symlink_or_non_regular
+            DynlibFileIdentityV1(ok: false, regular_no_follow: reg, dev: -1, ino: -1, size: -1, sha256: "")
+        case Ok(view):
+            val dev = view.identity.device as i64
+            val ino = view.identity.inode as i64
+            val size = view.identity.size as i64
+            var digest = ""
+            if size >= 0 and size <= DYNLIB_ADMIT_MAX_BYTES_V1:
+                match read_only_file_view_read_buffered_uncancellable_v1(&view, 0u64, view.identity.size):
+                    case Ok(slice):
+                        digest = sha256_u8_hex(slice.bytes)
+                    case Err(_):
+                        digest = ""
+            val _closed = read_only_file_view_close_v1(view)
+            DynlibFileIdentityV1(
+                ok: digest.len() == 64,
+                regular_no_follow: true,
+                dev: dev,
+                ino: ino,
+                size: size,
+                sha256: digest
+            )
+
+fn _dynlib_macos_codesign_verify_v1(path: text) -> bool:
+    val verify_mode = (env_get_nullable("SIMPLE_DARWIN_CODESIGN_VERIFY") ?? "1").trim()
+    if verify_mode == "0":
+        return true
+    if not file_exists("/usr/bin/codesign"):
+        return false
+    val (_, _, code) = process_run("/usr/bin/codesign", ["--verify", "--strict", path])
+    code == 0
+
+fn _dynlib_identity_matches_v1(a: FileViewIdentityV1, b: FileViewIdentityV1) -> bool:
+    a.device == b.device and a.inode == b.inode and a.size == b.size
+
+@unsafe(reason: "maps an unverified foreign artifact once its digest is bound", capabilities: [ffi])
+fn _dynlib_admit_exact_linux_v1(path: text, expected_digest_hex: text) -> Result<i64, DynlibAdmissionErrorV1>:
     val fd = spl_dynlib_snapshot_linux(path)
     if fd < 0:
         return Err(DynlibAdmissionErrorV1.DigestUnreadable)
     val fd_i32 = fd.to_i32()
     val descriptor_path = "/proc/self/fd/{fd}"
     val actual_opt = rt_file_hash_sha256(descriptor_path)
-    if actual_opt == nil or actual_opt.unwrap().len() != 64:
+    if actual_opt.is_none() or actual_opt.unwrap().len() != 64:
         rt_file_close(fd_i32)
         return Err(DynlibAdmissionErrorV1.DigestUnreadable)
     val actual = actual_opt.unwrap()
@@ -95,16 +234,617 @@ pub fn dynlib_admit_exact_v1(
         return Err(DynlibAdmissionErrorV1.LoadFailed)
     Ok(handle)
 
+@unsafe(reason: "maps a verified foreign artifact across FreeBSD/macOS/Windows with TOCTOU guards", capabilities: [ffi])
+fn _dynlib_admit_exact_pinned_path_v1(
+    path: text,
+    expected_digest_hex: text,
+    dlopen_mode: i64,
+    check_codesign: bool
+) -> Result<i64, DynlibAdmissionErrorV1>:
+    val (parent, leaf) = _dynlib_split_parent_and_leaf(path)
+    var view = match read_only_file_view_open_v1(parent, leaf, expected_digest_hex, FileReadPolicyV1.buffered):
+        case Ok(v): v
+        case Err(err):
+            if err == ReadOnlyFileViewErrorV1.symlink_or_non_regular:
+                return Err(DynlibAdmissionErrorV1.DigestUnreadable)
+            return Err(DynlibAdmissionErrorV1.ArtifactAbsent)
+    if (view.identity.size as i64) > DYNLIB_ADMIT_MAX_BYTES_V1:
+        val _c = read_only_file_view_close_v1(view)
+        return Err(DynlibAdmissionErrorV1.DigestUnreadable)
+    val actual_digest = match read_only_file_view_read_buffered_uncancellable_v1(&view, 0u64, view.identity.size):
+        case Ok(slice): sha256_u8_hex(slice.bytes)
+        case Err(err):
+            val _c = read_only_file_view_close_v1(view)
+            if err == ReadOnlyFileViewErrorV1.identity_changed:
+                return Err(DynlibAdmissionErrorV1.SwappedDuringLoad)
+            return Err(DynlibAdmissionErrorV1.DigestUnreadable)
+    if actual_digest != expected_digest_hex:
+        val _c = read_only_file_view_close_v1(view)
+        return Err(DynlibAdmissionErrorV1.DigestMismatch)
+    if check_codesign and not _dynlib_macos_codesign_verify_v1(path):
+        val _c = read_only_file_view_close_v1(view)
+        return Err(DynlibAdmissionErrorV1.LoadFailed)
+    val pre_id = file_view_descriptor_identity_v1(view.descriptor, expected_digest_hex)
+    if pre_id.is_none() or not _dynlib_identity_matches_v1(view.identity, pre_id.unwrap()) or not file_is_regular_no_follow(path):
+        val _c = read_only_file_view_close_v1(view)
+        return Err(DynlibAdmissionErrorV1.SwappedDuringLoad)
+    val handle = rt_host_dynlib_open(path, dlopen_mode)
+    if handle <= 0:
+        val _c = read_only_file_view_close_v1(view)
+        return Err(DynlibAdmissionErrorV1.LoadFailed)
+    if not file_is_regular_no_follow(path):
+        val _closed = rt_host_dynlib_close(handle)
+        val _c = read_only_file_view_close_v1(view)
+        return Err(DynlibAdmissionErrorV1.SwappedDuringLoad)
+    val post_view_res = read_only_file_view_open_v1(parent, leaf, expected_digest_hex, FileReadPolicyV1.buffered)
+    match post_view_res:
+        case Err(_):
+            val _closed = rt_host_dynlib_close(handle)
+            val _c = read_only_file_view_close_v1(view)
+            return Err(DynlibAdmissionErrorV1.SwappedDuringLoad)
+        case Ok(post_view):
+            val same = _dynlib_identity_matches_v1(view.identity, post_view.identity)
+            val _c2 = read_only_file_view_close_v1(post_view)
+            val _c1 = read_only_file_view_close_v1(view)
+            if not same:
+                val _closed = rt_host_dynlib_close(handle)
+                return Err(DynlibAdmissionErrorV1.SwappedDuringLoad)
+            Ok(handle)
+
+# 4-OS exact DSO admission: hashes a no-follow regular artifact before any
+# constructor runs and rejects symlinks, digest mismatches, and TOCTOU swaps.
+# reason: Returns raw foreign DSO handle i64 on exact admission
+@allow(primitive_api)
+@unsafe(reason: "maps an unverified foreign artifact once its digest is bound", capabilities: [ffi])
+pub fn dynlib_admit_exact_v1(
+    path: text, expected_digest_hex: text
+) -> Result<i64, DynlibAdmissionErrorV1>:
+    val plat = platform_name()
+    if plat != "linux" and plat != "freebsd" and plat != "macos" and plat != "darwin" and plat != "windows":
+        return Err(DynlibAdmissionErrorV1.PlatformUnavailable)
+    if path == "" or not file_exists(path):
+        return Err(DynlibAdmissionErrorV1.ArtifactAbsent)
+    if not file_is_regular_no_follow(path):
+        return Err(DynlibAdmissionErrorV1.DigestUnreadable)
+    if not _dynlib_valid_hex64_v1(expected_digest_hex):
+        return Err(DynlibAdmissionErrorV1.DigestMismatch)
+    if plat == "linux":
+        return _dynlib_admit_exact_linux_v1(path, expected_digest_hex)
+    if plat == "macos" or plat == "darwin":
+        return _dynlib_admit_exact_pinned_path_v1(
+            path, expected_digest_hex,
+            DYNLIB_ADMIT_RESOLVE_NOW_V1 | DYNLIB_ADMIT_MACOS_FIRST_V1, true)
+    _dynlib_admit_exact_pinned_path_v1(
+        path, expected_digest_hex, DYNLIB_ADMIT_RESOLVE_NOW_V1, false)
+
 # Address of `name` in the admitted artifact, or 0 when it is not exported.
 # Never raises on a miss — that is the whole reason this wrapper exists.
+# reason: Queries raw foreign symbol address i64 from i64 DSO handle
+@allow(primitive_api)
 @unsafe(reason: "returns a raw foreign address from an admitted artifact", capabilities: [ffi, raw_ptr])
 pub fn dynlib_symbol_address_v1(handle: i64, name: text) -> i64:
     if handle <= 0 or name == "":
         return 0
     rt_host_dynlib_symbol(handle, name)
 
+# reason: Closes raw i64 DSO handle and returns bool status
+@allow(primitive_api)
 @unsafe(reason: "unmaps an admitted foreign artifact", capabilities: [ffi])
 pub fn dynlib_admitted_close_v1(handle: i64) -> bool:
     if handle <= 0:
         return false
     rt_host_dynlib_close(handle) == 0
+
+# ============================================================================
+# Binary NEEDED / Import Extraction & Transitive Closure Verification
+# ============================================================================
+
+fn _bin_safe_add(a: i64, b: i64, limit: i64) -> bool:
+    a >= 0 and b >= 0 and limit >= 0 and a <= limit and b <= limit - a
+
+fn _bin_safe_mul_add(base: i64, count: i64, stride: i64, limit: i64) -> i64:
+    if base < 0 or count < 0 or stride <= 0 or limit < 0 or base > limit:
+        return -1
+    if count > (limit - base) / stride:
+        return -1
+    base + count * stride
+
+fn _bin_u16_le(bytes: [u8], off: i64) -> i64:
+    if not _bin_safe_add(off, 2, bytes.len()):
+        return -1
+    (bytes[off] as i64) | ((bytes[off + 1] as i64) << 8)
+
+fn _bin_u32_le(bytes: [u8], off: i64) -> i64:
+    if not _bin_safe_add(off, 4, bytes.len()):
+        return -1
+    (bytes[off] as i64) |
+        ((bytes[off + 1] as i64) << 8) |
+        ((bytes[off + 2] as i64) << 16) |
+        ((bytes[off + 3] as i64) << 24)
+
+fn _bin_u32_be(bytes: [u8], off: i64) -> i64:
+    if not _bin_safe_add(off, 4, bytes.len()):
+        return -1
+    ((bytes[off] as i64) << 24) |
+        ((bytes[off + 1] as i64) << 16) |
+        ((bytes[off + 2] as i64) << 8) |
+        (bytes[off + 3] as i64)
+
+fn _bin_u64_le(bytes: [u8], off: i64) -> i64:
+    val lo = _bin_u32_le(bytes, off)
+    val hi = _bin_u32_le(bytes, off + 4)
+    if lo < 0 or hi < 0:
+        return -1
+    lo | (hi << 32)
+
+fn _bin_read_cstr(bytes: [u8], off: i64, end_limit: i64) -> text:
+    if off < 0 or off >= bytes.len():
+        return ""
+    val cap = if end_limit < bytes.len(): end_limit else: bytes.len()
+    var out = ""
+    var cur = off
+    var steps = 0
+    while cur < cap and steps < 4096:
+        val b = bytes[cur] as i64
+        if b == 0:
+            return out
+        out = out + text.from_char_code(b)
+        cur = cur + 1
+        steps = steps + 1
+    out
+
+fn _elf_vaddr_to_offset_v1(
+    bytes: [u8], is64: bool, phoff: i64, phentsize: i64, phnum: i64, vaddr: i64
+) -> i64:
+    if vaddr < 0:
+        return -1
+    var pi = 0
+    while pi < phnum:
+        val ph = phoff + pi * phentsize
+        val p_type = _bin_u32_le(bytes, ph)
+        if p_type == 1:  # PT_LOAD
+            val p_offset = if is64: _bin_u64_le(bytes, ph + 8) else: _bin_u32_le(bytes, ph + 4)
+            val p_vaddr = if is64: _bin_u64_le(bytes, ph + 16) else: _bin_u32_le(bytes, ph + 8)
+            val p_filesz = if is64: _bin_u64_le(bytes, ph + 32) else: _bin_u32_le(bytes, ph + 16)
+            if p_offset >= 0 and p_vaddr >= 0 and p_filesz > 0 and vaddr >= p_vaddr:
+                val delta = vaddr - p_vaddr
+                if delta < p_filesz and _bin_safe_add(p_offset, delta, bytes.len()):
+                    return p_offset + delta
+        pi = pi + 1
+    -1
+
+fn _extract_elf_dynamic_table_v1(
+    bytes: [u8], is64: bool, dyn_off: i64, dyn_sz: i64, str_off: i64, str_sz: i64, deps: [text]
+) -> Result<[text], text>:
+    if not _bin_safe_add(dyn_off, dyn_sz, bytes.len()):
+        return Err("ELF dynamic table exceeds file bounds")
+    if not _bin_safe_add(str_off, str_sz, bytes.len()):
+        return Err("ELF dynamic string table exceeds file bounds")
+    var out = deps
+    val entry_sz = if is64: 16 else: 8
+    var di = 0
+    while _bin_safe_add(di, entry_sz, dyn_sz):
+        val tag = if is64: _bin_u64_le(bytes, dyn_off + di) else: _bin_u32_le(bytes, dyn_off + di)
+        val val_u = if is64: _bin_u64_le(bytes, dyn_off + di + 8) else: _bin_u32_le(bytes, dyn_off + di + 4)
+        if tag == 0:  # DT_NULL
+            break
+        if tag == 1:  # DT_NEEDED
+            if val_u < 0 or val_u >= str_sz:
+                return Err("ELF DT_NEEDED string offset out of bounds")
+            val name = _bin_read_cstr(bytes, str_off + val_u, str_off + str_sz)
+            if name != "" and not out.contains(name):
+                out.push(name)
+        di = di + entry_sz
+    Ok(out)
+
+fn _extract_elf_needed_v1(bytes: [u8]) -> Result<[text], text>:
+    if bytes.len() < 52 or bytes[5] != 1u8:
+        return Err("unsupported ELF endianness or truncated header")
+    val ei_class = bytes[4] as i64
+    if ei_class != 1 and ei_class != 2:
+        return Err("unsupported ELF class")
+    val is64 = ei_class == 2
+    if is64 and bytes.len() < 64:
+        return Err("truncated ELF64 header")
+    val phoff = if is64: _bin_u64_le(bytes, 32) else: _bin_u32_le(bytes, 28)
+    val shoff = if is64: _bin_u64_le(bytes, 40) else: _bin_u32_le(bytes, 32)
+    val phentsize = if is64: _bin_u16_le(bytes, 54) else: _bin_u16_le(bytes, 42)
+    val phnum = if is64: _bin_u16_le(bytes, 56) else: _bin_u16_le(bytes, 44)
+    val shentsize = if is64: _bin_u16_le(bytes, 58) else: _bin_u16_le(bytes, 46)
+    val shnum = if is64: _bin_u16_le(bytes, 60) else: _bin_u16_le(bytes, 48)
+    val min_ph = if is64: 56 else: 32
+    val min_sh = if is64: 64 else: 40
+    if phoff < 0:
+        return Err("invalid ELF program header offset")
+    if phoff > 0:
+        if phentsize < min_ph or phnum <= 0 or _bin_safe_mul_add(phoff, phnum, phentsize, bytes.len()) < 0:
+            return Err("truncated or invalid ELF program header table")
+    if shoff < 0:
+        return Err("invalid ELF section header offset")
+    if shoff > 0:
+        if shentsize < min_sh or shnum <= 0 or _bin_safe_mul_add(shoff, shnum, shentsize, bytes.len()) < 0:
+            return Err("truncated or invalid ELF section header table")
+
+    var deps: [text] = []
+    if phoff > 0:
+        var pi = 0
+        while pi < phnum:
+            val ph = phoff + pi * phentsize
+            val p_type = _bin_u32_le(bytes, ph)
+            if p_type == 2:  # PT_DYNAMIC
+                val dyn_off = if is64: _bin_u64_le(bytes, ph + 8) else: _bin_u32_le(bytes, ph + 4)
+                val dyn_sz = if is64: _bin_u64_le(bytes, ph + 32) else: _bin_u32_le(bytes, ph + 16)
+                if dyn_off < 0 or dyn_sz < 0 or not _bin_safe_add(dyn_off, dyn_sz, bytes.len()):
+                    return Err("invalid ELF PT_DYNAMIC bounds")
+                val entry_sz = if is64: 16 else: 8
+                var str_vaddr: i64 = -1
+                var str_sz: i64 = -1
+                var has_needed = false
+                var di = 0
+                while _bin_safe_add(di, entry_sz, dyn_sz):
+                    val tag = if is64: _bin_u64_le(bytes, dyn_off + di) else: _bin_u32_le(bytes, dyn_off + di)
+                    val val_u = if is64: _bin_u64_le(bytes, dyn_off + di + 8) else: _bin_u32_le(bytes, dyn_off + di + 4)
+                    if tag == 0:
+                        break
+                    if tag == 1:
+                        has_needed = true
+                    elif tag == 5:  # DT_STRTAB
+                        str_vaddr = val_u
+                    elif tag == 10:  # DT_STRSZ
+                        str_sz = val_u
+                    di = di + entry_sz
+                if has_needed:
+                    if str_vaddr < 0 or str_sz <= 0:
+                        return Err("ELF PT_DYNAMIC missing DT_STRTAB/DT_STRSZ")
+                    val mapped_str = _elf_vaddr_to_offset_v1(bytes, is64, phoff, phentsize, phnum, str_vaddr)
+                    if mapped_str < 0:
+                        return Err("ELF PT_DYNAMIC DT_STRTAB not mapped by PT_LOAD")
+                    val str_off = mapped_str
+                    if not _bin_safe_add(str_off, str_sz, bytes.len()):
+                        return Err("ELF PT_DYNAMIC string table out of bounds")
+                    deps = _extract_elf_dynamic_table_v1(bytes, is64, dyn_off, dyn_sz, str_off, str_sz, deps)?
+            pi = pi + 1
+
+    if shoff > 0:
+        var si = 0
+        while si < shnum:
+            val sh = shoff + si * shentsize
+            val sh_type = _bin_u32_le(bytes, sh + 4)
+            if sh_type == 6:  # SHT_DYNAMIC
+                val dyn_off = if is64: _bin_u64_le(bytes, sh + 24) else: _bin_u32_le(bytes, sh + 16)
+                val dyn_sz = if is64: _bin_u64_le(bytes, sh + 32) else: _bin_u32_le(bytes, sh + 20)
+                val str_idx = if is64: _bin_u32_le(bytes, sh + 40) else: _bin_u32_le(bytes, sh + 24)
+                if str_idx < 0 or str_idx >= shnum:
+                    return Err("ELF SHT_DYNAMIC invalid sh_link")
+                if dyn_off < 0 or dyn_sz < 0 or not _bin_safe_add(dyn_off, dyn_sz, bytes.len()):
+                    return Err("ELF SHT_DYNAMIC bounds out of range")
+                val str_sh = shoff + str_idx * shentsize
+                val str_off = if is64: _bin_u64_le(bytes, str_sh + 24) else: _bin_u32_le(bytes, str_sh + 16)
+                val str_sz = if is64: _bin_u64_le(bytes, str_sh + 32) else: _bin_u32_le(bytes, str_sh + 20)
+                if str_off < 0 or str_sz <= 0 or not _bin_safe_add(str_off, str_sz, bytes.len()):
+                    return Err("ELF dynamic string section bounds out of range")
+                deps = _extract_elf_dynamic_table_v1(bytes, is64, dyn_off, dyn_sz, str_off, str_sz, deps)?
+            si = si + 1
+    Ok(deps)
+
+fn _extract_macho_needed_v1(bytes: [u8]) -> Result<[text], text>:
+    val magic = _bin_u32_le(bytes, 0)
+    val is64 = magic == 0xFEEDFACF
+    val hdr_sz = if is64: 32 else: 28
+    if bytes.len() < hdr_sz:
+        return Err("truncated Mach-O header")
+    val ncmds = _bin_u32_le(bytes, 16)
+    val sizeofcmds = _bin_u32_le(bytes, 20)
+    if ncmds < 0 or sizeofcmds < 0 or not _bin_safe_add(hdr_sz, sizeofcmds, bytes.len()):
+        return Err("invalid Mach-O load commands")
+    val cmds_end = hdr_sz + sizeofcmds
+    var deps: [text] = []
+    var off = hdr_sz
+    var ci = 0
+    while ci < ncmds:
+        if not _bin_safe_add(off, 8, cmds_end):
+            return Err("truncated Mach-O load command list")
+        val cmd = _bin_u32_le(bytes, off)
+        val cmdsize = _bin_u32_le(bytes, off + 4)
+        if cmdsize < 8 or not _bin_safe_add(off, cmdsize, cmds_end):
+            return Err("invalid Mach-O load command size")
+        # LC_LOAD_DYLIB (0x0C), LC_LOAD_WEAK_DYLIB (0x18), LC_REEXPORT_DYLIB (0x1F)
+        val base_cmd = cmd & 0x7FFFFFFF
+        if base_cmd == 0x0C or base_cmd == 0x18 or base_cmd == 0x1F:
+            if cmdsize < 24:
+                return Err("truncated Mach-O dylib load command")
+            val str_off = _bin_u32_le(bytes, off + 8)
+            if str_off < 24 or str_off >= cmdsize:
+                return Err("invalid Mach-O dylib name offset")
+            val name = _bin_read_cstr(bytes, off + str_off, off + cmdsize)
+            if name != "" and not deps.contains(name):
+                deps.push(name)
+        off = off + cmdsize
+        ci = ci + 1
+    Ok(deps)
+
+fn _extract_fat_macho_needed_v1(bytes: [u8]) -> Result<[text], text>:
+    if bytes.len() < 8:
+        return Err("truncated Mach-O fat header")
+    val magic_be = _bin_u32_be(bytes, 0)
+    val is_fat64 = magic_be == 0xCAFEBABF
+    if magic_be != 0xCAFEBABE and not is_fat64:
+        return Err("invalid Mach-O fat magic")
+    val nfat = _bin_u32_be(bytes, 4)
+    if nfat <= 0 or nfat > 16:
+        return Err("invalid Mach-O fat architecture count")
+    val arch_sz = if is_fat64: 32 else: 20
+    if _bin_safe_mul_add(8, nfat, arch_sz, bytes.len()) < 0:
+        return Err("truncated Mach-O fat arch table")
+    var deps: [text] = []
+    var ai = 0
+    while ai < nfat:
+        val entry = 8 + ai * arch_sz
+        if is_fat64:
+            if _bin_u32_be(bytes, entry + 8) != 0 or _bin_u32_be(bytes, entry + 16) != 0:
+                return Err("Mach-O fat64 slice exceeds 32-bit offset/size")
+        val sl_off = if is_fat64: _bin_u32_be(bytes, entry + 12) else: _bin_u32_be(bytes, entry + 8)
+        val sl_sz = if is_fat64: _bin_u32_be(bytes, entry + 20) else: _bin_u32_be(bytes, entry + 12)
+        if sl_off < 8 or sl_sz <= 0 or not _bin_safe_add(sl_off, sl_sz, bytes.len()):
+            return Err("invalid Mach-O fat slice bounds")
+        var slice: [u8] = []
+        var k = 0
+        while k < sl_sz:
+            slice.push(bytes[sl_off + k])
+            k = k + 1
+        val sub_deps = _extract_macho_needed_v1(slice)?
+        for d in sub_deps:
+            if not deps.contains(d):
+                deps.push(d)
+        ai = ai + 1
+    Ok(deps)
+
+fn _pe_rva_to_file_offset(bytes: [u8], sec_off: i64, nsec: i64, rva: i64) -> i64:
+    if rva <= 0:
+        return -1
+    var i = 0
+    while i < nsec:
+        val sh = sec_off + i * 40
+        if not _bin_safe_add(sh, 40, bytes.len()):
+            return -1
+        val vaddr = _bin_u32_le(bytes, sh + 12)
+        val rsize = _bin_u32_le(bytes, sh + 16)
+        val rptr = _bin_u32_le(bytes, sh + 20)
+        if vaddr >= 0 and rsize > 0 and rptr >= 0 and rva >= vaddr:
+            val delta = rva - vaddr
+            if delta < rsize and _bin_safe_add(rptr, delta, bytes.len()):
+                return rptr + delta
+        i = i + 1
+    -1
+
+fn _extract_pe_needed_v1(bytes: [u8]) -> Result<[text], text>:
+    if bytes.len() < 64:
+        return Err("truncated PE header")
+    val pe_off = _bin_u32_le(bytes, 60)
+    if pe_off < 0 or not _bin_safe_add(pe_off, 24, bytes.len()):
+        return Err("invalid PE e_lfanew")
+    if bytes[pe_off] != 80u8 or bytes[pe_off + 1] != 69u8 or bytes[pe_off + 2] != 0u8 or bytes[pe_off + 3] != 0u8:
+        return Err("missing PE signature")
+    val nsec = _bin_u16_le(bytes, pe_off + 6)
+    val opt_sz = _bin_u16_le(bytes, pe_off + 20)
+    val opt_off = pe_off + 24
+    if nsec <= 0 or opt_sz < 2 or not _bin_safe_add(opt_off, opt_sz, bytes.len()):
+        return Err("invalid PE optional/section header count")
+    val sec_off = opt_off + opt_sz
+    if _bin_safe_mul_add(sec_off, nsec, 40, bytes.len()) < 0:
+        return Err("truncated PE section headers")
+    val opt_magic = _bin_u16_le(bytes, opt_off)
+    val dd_rel = if opt_magic == 0x20B: 112 elif opt_magic == 0x10B: 96 else: -1
+    if dd_rel < 0 or opt_sz < dd_rel + 16:
+        return Err("unsupported or truncated PE optional header")
+    # DataDirectory[1] = IMAGE_DIRECTORY_ENTRY_IMPORT (offset dd_rel + 8)
+    val imp_rva = _bin_u32_le(bytes, opt_off + dd_rel + 8)
+    val imp_sz = _bin_u32_le(bytes, opt_off + dd_rel + 12)
+    if imp_rva < 0 or imp_sz < 0:
+        return Err("invalid PE import directory values")
+    if imp_rva == 0 or imp_sz == 0:
+        return Ok([])
+    val imp_off = _pe_rva_to_file_offset(bytes, sec_off, nsec, imp_rva)
+    if imp_off < 0:
+        return Err("PE import directory RVA unmapped")
+    var deps: [text] = []
+    var cursor = imp_off
+    var count = 0
+    while _bin_safe_add(cursor, 20, bytes.len()) and count < 4096:
+        val ilt_rva = _bin_u32_le(bytes, cursor)
+        val name_rva = _bin_u32_le(bytes, cursor + 12)
+        val iat_rva = _bin_u32_le(bytes, cursor + 16)
+        if ilt_rva == 0 and name_rva == 0 and iat_rva == 0:
+            break
+        if name_rva <= 0:
+            return Err("PE import descriptor missing DLL name RVA")
+        val name_off = _pe_rva_to_file_offset(bytes, sec_off, nsec, name_rva)
+        if name_off < 0:
+            return Err("PE import DLL name RVA unmapped")
+        val dll = _bin_read_cstr(bytes, name_off, bytes.len())
+        if dll != "" and not deps.contains(dll):
+            deps.push(dll)
+        cursor = cursor + 20
+        count = count + 1
+    Ok(deps)
+
+# Extract DT_NEEDED (ELF), LC_LOAD_DYLIB (Mach-O), or Import DLL (PE/COFF) names.
+pub fn dynlib_extract_needed_deps_v1(bytes: [u8]) -> Result<[text], text>:
+    if bytes.len() < 4:
+        return Err("binary too short")
+    if bytes[0] == 0x7Fu8 and bytes[1] == 69u8 and bytes[2] == 76u8 and bytes[3] == 70u8:
+        return _extract_elf_needed_v1(bytes)
+    val m32 = _bin_u32_le(bytes, 0)
+    if m32 == 0xFEEDFACF or m32 == 0xFEEDFACE:
+        return _extract_macho_needed_v1(bytes)
+    val m32_be = _bin_u32_be(bytes, 0)
+    if m32_be == 0xCAFEBABE or m32_be == 0xCAFEBABF:
+        return _extract_fat_macho_needed_v1(bytes)
+    if bytes[0] == 77u8 and bytes[1] == 90u8:
+        return _extract_pe_needed_v1(bytes)
+    Err("unrecognized executable/shared-library header")
+
+pub fn dynlib_is_system_dependency_v1(dep_name: text, extra_allowlist: [text]) -> bool:
+    val trimmed = dep_name.trim()
+    if trimmed == "":
+        return false
+    if extra_allowlist.contains(trimmed):
+        return true
+    val leaf = basename(trimmed.replace("\\", "/"))
+    val low = leaf.lower()
+    if extra_allowlist.contains(leaf) or extra_allowlist.contains(low):
+        return true
+    # Linux / FreeBSD / POSIX base system DSOs
+    if low == "libc.so.6" or low == "libc.so.7" or low == "libm.so.6" or low == "libm.so.5" or
+            low == "libdl.so.2" or low == "libpthread.so.0" or low == "libthr.so.3" or
+            low == "librt.so.1" or low == "libgcc_s.so.1" or low == "libstdc++.so.6" or
+            low.starts_with("ld-linux") or low.starts_with("ld-elf"):
+        return true
+    # macOS system frameworks / libSystem
+    if trimmed.starts_with("/usr/lib/system/") or trimmed == "/usr/lib/libSystem.B.dylib" or
+            low == "libsystem.b.dylib" or trimmed.starts_with("/System/Library/Frameworks/"):
+        return true
+    # Windows system / UCRT DLLs
+    if low == "kernel32.dll" or low == "ntdll.dll" or low == "ucrtbase.dll" or
+            low == "msvcrt.dll" or low == "advapi32.dll" or low == "bcrypt.dll" or
+            low == "user32.dll" or low == "ws2_32.dll" or
+            low.starts_with("api-ms-win-") or low.starts_with("vcruntime"):
+        return true
+    false
+
+fn _dynlib_find_registry_entry_v1(
+    registry: [DynlibAdmittedPackEntryV1], key: text
+) -> Option<DynlibAdmittedPackEntryV1>:
+    val leaf = basename(key.replace("\\", "/"))
+    for entry in registry:
+        if entry.logical_name == key or entry.soname == key or entry.soname == leaf or basename(entry.path.replace("\\", "/")) == leaf:
+            return Some(entry)
+    None
+
+fn _dynlib_closure_fail(refusal: DynlibClosureRefusalV1, detail: text) -> DynlibClosureAdmitResultV1:
+    DynlibClosureAdmitResultV1(ok: false, handles: [], order: [], refusal: Some(refusal), detail: detail)
+
+fn _dynlib_visit_closure_v1(
+    name: text,
+    registry: [DynlibAdmittedPackEntryV1],
+    system_allowlist: [text],
+    visiting: [text],
+    visited: [text],
+    order: [text]
+) -> Result<([text], [text]), (DynlibClosureRefusalV1, text)>:
+    if visited.contains(name):
+        return Ok((visited, order))
+    if visiting.contains(name):
+        return Err((DynlibClosureRefusalV1.NeededCycle, "dependency cycle involving {name}"))
+    val entry_opt = _dynlib_find_registry_entry_v1(registry, name)
+    if entry_opt.is_none():
+        return Err((DynlibClosureRefusalV1.UnadmittedDependency, "unadmitted DSO dependency: {name}"))
+    val entry = entry_opt.unwrap()
+    if entry.path == "" or not file_exists(entry.path):
+        return Err((DynlibClosureRefusalV1.ArtifactAbsent, "missing DSO artifact: {entry.path}"))
+    if not file_is_regular_no_follow(entry.path):
+        return Err((DynlibClosureRefusalV1.SymlinkRejected, "symlink or non-regular DSO rejected: {entry.path}"))
+    if not _dynlib_valid_hex64_v1(entry.expected_sha256):
+        return Err((DynlibClosureRefusalV1.DigestMismatch, "invalid expected digest for {entry.logical_name}"))
+    val ident = dynlib_probe_file_identity_v1(entry.path, entry.expected_sha256)
+    if not ident.regular_no_follow:
+        return Err((DynlibClosureRefusalV1.SymlinkRejected, "symlink or non-regular DSO rejected: {entry.path}"))
+    if not ident.ok:
+        return Err((DynlibClosureRefusalV1.DigestUnreadable, "unreadable DSO artifact: {entry.path}"))
+    if entry.expected_size >= 0 and ident.size != entry.expected_size:
+        return Err((DynlibClosureRefusalV1.StaleInode, "stale size for {entry.path}: expected {entry.expected_size}, got {ident.size}"))
+    if entry.expected_dev >= 0 and ident.dev != entry.expected_dev:
+        return Err((DynlibClosureRefusalV1.StaleInode, "stale st_dev for {entry.path}: expected {entry.expected_dev}, got {ident.dev}"))
+    if entry.expected_ino >= 0 and ident.ino != entry.expected_ino:
+        return Err((DynlibClosureRefusalV1.StaleInode, "stale st_ino for {entry.path}: expected {entry.expected_ino}, got {ident.ino}"))
+    if ident.sha256 != entry.expected_sha256:
+        return Err((DynlibClosureRefusalV1.DigestMismatch, "SHA-256 mismatch for {entry.path}"))
+
+    var next_visiting: [text] = []
+    for v in visiting:
+        next_visiting.push(v)
+    next_visiting.push(entry.logical_name)
+
+    var all_deps: [text] = []
+    for d in entry.deps:
+        if d != "" and not all_deps.contains(d):
+            all_deps.push(d)
+    val bytes_res = file_read_regular_no_follow_bounded_bytes(entry.path, DYNLIB_ADMIT_MAX_BYTES_V1)
+    match bytes_res:
+        case Err(err):
+            return Err((DynlibClosureRefusalV1.DigestUnreadable, "failed to read {entry.path}: {err}"))
+        case Ok(bytes):
+            if sha256_u8_hex(bytes) != entry.expected_sha256:
+                return Err((DynlibClosureRefusalV1.SwappedDuringLoad, "SHA-256 changed before dependency parse for {entry.path}"))
+            match dynlib_extract_needed_deps_v1(bytes):
+                case Err(bin_err):
+                    return Err((DynlibClosureRefusalV1.MalformedBinary, "{entry.path}: {bin_err}"))
+                case Ok(needed):
+                    for nd in needed:
+                        if not dynlib_is_system_dependency_v1(nd, system_allowlist):
+                            if not all_deps.contains(nd):
+                                all_deps.push(nd)
+
+    var cur_visited = visited
+    var cur_order = order
+    for dep in all_deps:
+        if dynlib_is_system_dependency_v1(dep, system_allowlist):
+            continue
+        val dep_entry_opt = _dynlib_find_registry_entry_v1(registry, dep)
+        if dep_entry_opt.is_none():
+            return Err((DynlibClosureRefusalV1.UnadmittedDependency, "{entry.logical_name} depends on unadmitted library {dep}"))
+        val dep_key = dep_entry_opt.unwrap().logical_name
+        match _dynlib_visit_closure_v1(dep_key, registry, system_allowlist, next_visiting, cur_visited, cur_order):
+            case Err(pair): return Err(pair)
+            case Ok((v2, o2)):
+                cur_visited = v2
+                cur_order = o2
+
+    if not cur_visited.contains(entry.logical_name):
+        cur_visited.push(entry.logical_name)
+    if not cur_order.contains(entry.logical_name):
+        cur_order.push(entry.logical_name)
+    Ok((cur_visited, cur_order))
+
+fn _dynlib_map_admission_error(err: DynlibAdmissionErrorV1) -> DynlibClosureRefusalV1:
+    match err:
+        case PlatformUnavailable: DynlibClosureRefusalV1.PlatformUnavailable
+        case ArtifactAbsent: DynlibClosureRefusalV1.ArtifactAbsent
+        case DigestUnreadable: DynlibClosureRefusalV1.DigestUnreadable
+        case DigestMismatch: DynlibClosureRefusalV1.DigestMismatch
+        case LoadFailed: DynlibClosureRefusalV1.LoadFailed
+        case SwappedDuringLoad: DynlibClosureRefusalV1.SwappedDuringLoad
+
+# Verify and optionally load a DSO and its entire transitive NEEDED/import closure
+# in topological leaf-first order. Fails closed on symlinks, stale inodes,
+# digest mismatches, cycles, or any unadmitted non-system dependency.
+# reason: Verifies closure with load_handles boolean flag matching C/SFFI boundary
+@allow(primitive_api)
+@unsafe(reason: "verifies and loads an admitted transitive DSO closure", capabilities: [ffi])
+pub fn dynlib_verify_and_admit_closure_v1(
+    root_name: text,
+    registry: [DynlibAdmittedPackEntryV1],
+    system_allowlist: [text],
+    load_handles: bool
+) -> DynlibClosureAdmitResultV1:
+    if root_name == "":
+        return _dynlib_closure_fail(DynlibClosureRefusalV1.ArtifactAbsent, "root DSO name is empty")
+    match _dynlib_visit_closure_v1(root_name, registry, system_allowlist, [], [], []):
+        case Err((refusal, detail)):
+            return _dynlib_closure_fail(refusal, detail)
+        case Ok((_, order)):
+            if not load_handles:
+                return DynlibClosureAdmitResultV1(ok: true, handles: [], order: order, refusal: None, detail: "")
+            var handles: [i64] = []
+            for mod_name in order:
+                val entry = _dynlib_find_registry_entry_v1(registry, mod_name).unwrap()
+                match dynlib_admit_exact_v1(entry.path, entry.expected_sha256):
+                    case Ok(h):
+                        handles.push(h)
+                    case Err(err):
+                        var ri = handles.len()
+                        while ri > 0:
+                            ri = ri - 1
+                            val _c = dynlib_admitted_close_v1(handles[ri])
+                        return _dynlib_closure_fail(_dynlib_map_admission_error(err), "failed loading {entry.logical_name}: {entry.path}")
+            DynlibClosureAdmitResultV1(ok: true, handles: handles, order: order, refusal: None, detail: "")

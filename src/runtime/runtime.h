@@ -453,6 +453,8 @@ void*    rt_alloc(int64_t size);
  * declared scalar, never followed by the transient walk (rt_ptrmap.h). */
 void*    rt_alloc_ptrmap(int64_t size, int64_t ptrmap);
 void*    rt_struct_alloc(int64_t size);
+void*    rt_struct_alloc_typed(int64_t size, int64_t type_id);
+int8_t   rt_struct_check_type(int64_t value, int64_t expected_type_id);
 int8_t   rt_struct_receiver_valid(int64_t receiver, int64_t byte_offset, int64_t access_width);
 void*    rt_realloc(void* ptr, int64_t size);
 void     rt_free(void* ptr);
@@ -666,6 +668,8 @@ int64_t  rt_file_view_map_ro_open_v1(int64_t handle);
 int64_t  rt_file_view_map_ro_size_v1(int64_t map_handle);
 int64_t  rt_file_view_map_ro_read_slice_v1(int64_t map_handle, uint64_t offset, uint64_t length);
 int64_t  rt_file_view_map_ro_read_u32_le_v1(int64_t map_handle, uint64_t offset);
+int64_t  rt_file_view_map_ro_read_u64_le_v1(int64_t map_handle, uint64_t offset);
+int64_t  rt_file_view_map_ro_read_utf8_v1(int64_t map_handle, uint64_t offset, uint64_t byte_len);
 int8_t   rt_file_view_map_ro_close_v1(int64_t map_handle);
 int64_t  rt_pinned_archive_open_beneath_v1(int64_t root, int64_t path);
 int64_t  rt_pinned_archive_device_v1(int64_t handle);
@@ -771,6 +775,9 @@ double    rt_random_random(void);
 SplArray* rt_bytes_alloc(int64_t len);
 int64_t  rt_tls13_sha256(int64_t data);
 int64_t  rt_sha512_digest(int64_t data);
+int64_t  rt_pbkdf2_hmac_sha1(int64_t password, int64_t salt, int64_t iterations, int64_t dk_len);
+int64_t  rt_pbkdf2_hmac_sha256(int64_t password, int64_t salt, int64_t iterations, int64_t dk_len);
+int64_t  rt_pbkdf2_hmac_sha384(int64_t password, int64_t salt, int64_t iterations, int64_t dk_len);
 int64_t  rt_pbkdf2_hmac_sha512(int64_t password, int64_t salt, int64_t iterations, int64_t dk_len);
 int64_t  rt_sha384_digest(int64_t data);
 int64_t  rt_tls13_aes256_gcm_encrypt(int64_t key, int64_t nonce, int64_t plaintext, int64_t aad);
@@ -1016,6 +1023,9 @@ int64_t  rt_enum_new_none(int32_t enum_id, int32_t discriminant, int64_t payload
 int64_t  rt_enum_id(int64_t value);
 int64_t  rt_enum_discriminant(int64_t value);
 int64_t  rt_enum_payload(int64_t value);
+/* Register enum `enum_id`'s compiler-generated render function
+ * (`__enum_to_text_*`: enum handle -> text); first registration wins. */
+void     rt_enum_register_renderer(int32_t enum_id, int64_t (*render)(int64_t));
 /* Free a compiler-proven dropped enum box; refuses (0) shared/scoped boxes. */
 int64_t  rt_enum_release_fresh(int64_t value);
 /* Free a compiler-proven dropped HeapFloat box; refuses (0) non-float/scoped boxes. */
@@ -1523,7 +1533,7 @@ bool     rt_process_kill(int64_t pid);
 /* C lane of the rt_pty_* family's liveness probe. POSIX takes the pty MASTER
    fd and answers from POLLHUP; Windows answers from this lane's own ConPTY
    session table. See runtime_process.c for the full contract. */
-#if defined(_WIN32) || defined(__linux__)
+#if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
 /* Hosted PTY owners use RuntimeValue strings. */
 int32_t  rt_pty_open(int32_t rows, int32_t cols);
 int64_t  rt_pty_spawn(int32_t handle, int64_t program);
@@ -1610,6 +1620,9 @@ SplArray* rt_process_owned_v3_set_capture_limits_value(int64_t handle,
  * io_write_bytes, pids_peak, termination_signal, eintr_retries, errno]. */
 SplArray* rt_process_owned_v3_observation_value(int64_t handle);
 SplArray* rt_process_owned_v3_poll_value(int64_t handle, int64_t wait_ms,
+                                         int64_t stdout_capacity,
+                                         int64_t stderr_capacity);
+int64_t*  rt_process_owned_v3_poll_tuple(int64_t handle, int64_t wait_ms,
                                          int64_t stdout_capacity,
                                          int64_t stderr_capacity);
 SplArray* rt_process_owned_v3_input_value(int64_t handle);
@@ -2061,6 +2074,9 @@ int64_t     rt_file_view_map_ro_size_v1(int64_t map_handle);
 int64_t     rt_file_view_map_ro_read_slice_v1(int64_t map_handle, uint64_t offset,
                                               uint64_t length);
 int64_t     rt_file_view_map_ro_read_u32_le_v1(int64_t map_handle, uint64_t offset);
+int64_t     rt_file_view_map_ro_read_u64_le_v1(int64_t map_handle, uint64_t offset);
+int64_t     rt_file_view_map_ro_read_utf8_v1(int64_t map_handle, uint64_t offset,
+                                             uint64_t byte_len);
 int8_t      rt_file_view_map_ro_close_v1(int64_t map_handle);
 int64_t     rt_pinned_archive_open_beneath_v1(int64_t root_value,
                                                int64_t path_value);
@@ -2127,6 +2143,16 @@ int64_t spl_dlsym(int64_t handle, int64_t name_value);
 int64_t spl_dlsym_checked(int64_t handle, int64_t name_value, int64_t* out_symbol);
 int64_t spl_dlsym_process_checked(int64_t name_value, int64_t* out_symbol);
 int64_t spl_dlclose(int64_t handle);
+/* 4-OS exact DSO admission status codes:
+ * 0 = OK, 1 = PlatformUnavailable, 2 = ArtifactAbsent,
+ * 3 = DigestUnreadable, 4 = DigestMismatch, 5 = LoadFailed,
+ * 6 = SwappedDuringLoad. */
+int64_t spl_dynlib_admit_exact_v1(const char *path,
+                                  const char *expected_sha256_hex,
+                                  int64_t *out_handle);
+int64_t spl_dynlib_admit_exact_checked_v1(int64_t path_value,
+                                          int64_t expected_hex_value,
+                                          int64_t *out_handle);
 int64_t spl_wffi_try_call_i64_c(void* fptr, const int64_t* args, int64_t nargs, int64_t* out);
 int64_t spl_wffi_call_i64_c(void* fptr, int64_t* args, int64_t nargs);
 int64_t spl_wffi_call_i64(int64_t fptr, int64_t args_value, int64_t nargs);

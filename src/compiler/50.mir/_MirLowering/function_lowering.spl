@@ -241,7 +241,7 @@ fn struct_param_pure_read_method_v1(receiver: HirExpr, method: text) -> bool:
     val builtin_receiver = match receiver.type_.kind:
         case HirTypeKind.Str | HirTypeKind.Array(_, _): true
         case _: false
-    builtin_receiver and (method == "len" or method == "byte_len" or method == "is_empty" or method == "starts_with" or method == "ends_with" or method == "contains" or method == "index_of")
+    builtin_receiver and (method == "len" or method == "byte_len" or method == "is_empty" or method == "starts_with" or method == "ends_with" or method == "contains" or method == "index_of" or method == "byte_at" or method == "char_code_at" or method == "char_at")
 
 fn struct_param_mentioned_v1(root: HirNode, param_id: i64) -> bool:
     """Any Var/NamedVar of the parameter anywhere under `root`."""
@@ -602,6 +602,7 @@ impl MirLowering:
         self.returned_struct_release_frames = []
         self.literal_struct_release_syms = {}
         self.literal_struct_lend_count = {}
+        self.for_destructure_elided_syms = {}
 
     me lower_function(fn_: HirFunction) -> MirFunction:
         val attr = fn_.func_attr
@@ -1467,13 +1468,29 @@ impl MirLowering:
         var fn_tail_conditional_into_plain_tuple = false
         if fn_.body.has and fn_.body.value != None:
             fn_tail_conditional_into_plain_tuple = self.is_plain_tuple_conditional_return_v1(tail_plain_expected, fn_.body.value)
+        # ... and for a `-> [u8]` function whose tail is an array literal, so
+        # lower_block_expected emits packed byte storage (`rt_byte_array_new` +
+        # `rt_typed_bytes_u8_push`) instead of generic boxed slots.
+        var fn_tail_array_lit_into_u8 = false
+        match tail_plain_expected.kind:
+            case HirTypeKind.Array(tail_arr_elem, _):
+                val tail_arr_elem_mir = self.lower_type(tail_arr_elem)
+                match tail_arr_elem_mir.kind:
+                    case MirTypeKind.U8:
+                        if fn_.body.has and fn_.body.value != None:
+                            match fn_.body.value.kind:
+                                case HirExprKind.ArrayLit(_, _):
+                                    fn_tail_array_lit_into_u8 = true
+                                case _: ()
+                    case _: ()
+            case _: ()
         # Pick the threaded type first and keep the two-arm value `if`
         # below: this is a hot site, and an if/elif over `LocalId?` arms is
         # the construct class this bug doc is about.
         var tail_block_expected: HirType = tail_return_type
-        if fn_tail_conditional_into_plain_tuple:
+        if fn_tail_conditional_into_plain_tuple or fn_tail_array_lit_into_u8:
             tail_block_expected = tail_plain_expected
-        val result = if fn_tail_conditional_into_plain_tuple or fn_returns_bool or fn_tail_conditional_into_scalar_optional or fn_tail_int_literal_into_float or fn_tail_into_trait:
+        val result = if fn_tail_conditional_into_plain_tuple or fn_returns_bool or fn_tail_conditional_into_scalar_optional or fn_tail_int_literal_into_float or fn_tail_into_trait or fn_tail_array_lit_into_u8:
             self.lower_block_expected(fn_.body, tail_block_expected)
         else:
             self.lower_block(fn_.body)
@@ -2512,11 +2529,17 @@ impl MirLowering:
                             local = self.lower_expr(value)
                     case _:
                         var tail_float_literal: LocalId? = None
-                        if val float_expected = expected_type:
-                            tail_float_literal = self.lower_int_literal_for_float_slot(value, float_expected)
+                        var tail_packed_u8_literal: LocalId? = None
+                        if val tail_expected_hir = expected_type:
+                            tail_float_literal = self.lower_int_literal_for_float_slot(value, tail_expected_hir)
+                            if tail_float_literal == None:
+                                tail_packed_u8_literal = self.lower_packed_u8_array_lit_v1(value, tail_expected_hir)
                         if val float_local = tail_float_literal:
                             local = float_local
                             # value.type_ names the literal's i64; do not record it.
+                            tail_float_coerced = true
+                        else if val packed_u8_local = tail_packed_u8_literal:
+                            local = packed_u8_local
                             tail_float_coerced = true
                         else:
                             local = self.lower_expr(value)

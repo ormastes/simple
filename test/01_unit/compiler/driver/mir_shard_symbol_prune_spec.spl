@@ -1,0 +1,351 @@
+# Imported-callable replica prune of the MIR shard interface projection
+# (hir_interface_symbol_prune_v1, driver_mir_shard_hir_residency_v1.spl;
+# design doc/05_design/compiler/perf/hir_import_replica_residency_v1.md §4).
+#
+# An interface-only module keeps a symbol row for every callable it imports.
+# The prune drops a foreign callable row only when nothing retained in the
+# projection references it. These specs pin:
+#
+#   1. what is dropped: unreferenced imported callables, and nothing of this
+#      module's own declarations, no type rows, no locals;
+#   2. what is kept: rows a kept generic body, a parameter default, a
+#      signature or a re-export references, closed over kept rows' types;
+#   3. shadowing: a local declaration that shadows a glob import keeps its own
+#      row, and the replica of the shadowed import is dropped;
+#   4. index consistency: no name index or scope points at a dropped row;
+#   5. a missing symbol (an id the table never held) neither crashes nor
+#      invents a row;
+#   6. value semantics: a consumer lowers to byte-identical MIR text with a
+#      full, an interface-only and a pruned interface-only provider, and the
+#      cross-module prescan registers identical facts;
+#   7. the input module is not mutated, and the prune is idempotent.
+use std.spec.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir._MirLowering.function_lowering.*
+use compiler.mir._MirLoweringExpr.expr_dispatch.*
+use compiler.mir._MirLowering.asm_and_targets.*
+use compiler.mir.mir_lowering_stmts.*
+use test.helpers.lowering_harness.{mir_module_text, first_text_difference}
+use compiler.driver.driver_mir_shard_hir_residency_v1.{hir_module_interface_only_v1,
+    hir_interface_symbol_prune_v1, hir_interface_symbol_references_v1,
+    hir_symbol_is_foreign_callable_v1, mir_shard_symbol_prune_flag_v1,
+    mir_shard_symbol_prune_plan_v1, mir_shard_symbol_prune_applies_v1}
+
+val PRUNE_BASE_SOURCE = "pub struct Item:\n    v: i64\n\npub fn helper(x: i64) -> i64:\n    x + 1\n\npub fn unused_a(x: i64) -> i64:\n    x * 3\n\npub fn unused_b() -> Item:\n    Item(v: 2)\n\npub fn base_default() -> i64:\n    41\n\npub fn ident<T>(a: T) -> T:\n    a\n\npub fn reexported(x: i64) -> i64:\n    x * 5\n\npub fn shadowed(x: i64) -> i64:\n    x - 100\n"
+val PRUNE_MID_SOURCE = "use app.probe.base.*\nexport use app.probe.base.\{reexported\}\n\npub fn shadowed(x: i64) -> i64:\n    x + 100\n\npub fn mid_calls(x: i64) -> i64:\n    helper(x) + unused_a(0) * 0\n\npub fn mid_generic<T>(a: T) -> T:\n    ident(a)\n\npub fn mid_default(x: i64 = base_default()) -> i64:\n    x\n\npub fn mid_item(v: i64) -> Item:\n    Item(v: v)\n"
+val PRUNE_CONSUMER_SOURCE = "use app.probe.mid.\{shadowed, mid_calls, mid_generic, mid_default, mid_item, reexported\}\n\nfn run() -> i64:\n    shadowed(1) + mid_calls(2) + mid_generic(3) + mid_default() + mid_item(4).v + reexported(6)\n"
+
+class PruneFixture:
+    base: HirModule
+    mid: HirModule
+    consumer: HirModule
+
+fn prune_fixture() -> PruneFixture:
+    val log = Logger(level: 0)
+    val base_ast = parse_full_frontend(PRUNE_BASE_SOURCE, "app/probe/base.spl", "app.probe.base", log)
+    val mid_ast = parse_full_frontend(PRUNE_MID_SOURCE, "app/probe/mid.spl", "app.probe.mid", log)
+    val consumer_ast = parse_full_frontend(PRUNE_CONSUMER_SOURCE, "app/probe/main.spl", "app.probe.main", log)
+    var modules: Dict<text, Module> = {}
+    modules["app.probe.base"] = base_ast
+    modules["app.probe.mid"] = mid_ast
+    modules["app.probe.main"] = consumer_ast
+    val files = [SourceFile(path: "app/probe/base.spl", content: PRUNE_BASE_SOURCE, module_name: "app.probe.base"),
+        SourceFile(path: "app/probe/mid.spl", content: PRUNE_MID_SOURCE, module_name: "app.probe.mid"),
+        SourceFile(path: "app/probe/main.spl", content: PRUNE_CONSUMER_SOURCE, module_name: "app.probe.main")]
+    match module_surfaces_from_modules(modules, files):
+        case Err(reason): fail("module surface construction failed: {reason}")
+        case Ok(surfaces):
+            var base_lowering = hirlowering_for_module("app/probe/base.spl", surfaces)
+            var mid_lowering = hirlowering_for_module("app/probe/mid.spl", surfaces)
+            var consumer_lowering = hirlowering_for_module("app/probe/main.spl", surfaces)
+            val base = base_lowering.lower_module(base_ast)
+            val mid = mid_lowering.lower_module(mid_ast)
+            val consumer = consumer_lowering.lower_module(consumer_ast)
+            expect(base_lowering.errors.len()).to_equal(0)
+            expect(mid_lowering.errors.len()).to_equal(0)
+            expect(consumer_lowering.errors.len()).to_equal(0)
+            return PruneFixture(base: base, mid: mid, consumer: consumer)
+
+fn mid_interface(fixture: PruneFixture) -> HirModule:
+    val (projected, stripped) = hir_module_interface_only_v1(fixture.mid, false)
+    expect(stripped > 0).to_equal(true)
+    projected
+
+# Sorted "name@owner" of every foreign callable row the table holds.
+fn foreign_callables(module: HirModule) -> [text]:
+    val owner = hir_symbol_owner_module(module.name)
+    var out: [text] = []
+    for raw in module.symbols.symbols.keys():
+        val row: HirSymbol = module.symbols.symbols[raw]
+        if hir_symbol_is_foreign_callable_v1(row, owner):
+            out.push("{row.name}@{hir_symbol_owner_module(row.defining_module ?? "")}")
+    out.sort()
+    out
+
+fn has_foreign_callable(module: HirModule, name: text) -> bool:
+    for entry in foreign_callables(module):
+        if entry.starts_with(name + "@"): return true
+    false
+
+# Sorted "name/kind" of every row that is not a foreign callable.
+fn non_callable_rows(module: HirModule) -> [text]:
+    val owner = hir_symbol_owner_module(module.name)
+    var out: [text] = []
+    for raw in module.symbols.symbols.keys():
+        val row: HirSymbol = module.symbols.symbols[raw]
+        if not hir_symbol_is_foreign_callable_v1(row, owner):
+            out.push("{raw}:{row.name}")
+    out.sort()
+    out
+
+# Every name-index value and scope binding names a row the table holds.
+fn dangling_index_entries(table: SymbolTable) -> [text]:
+    var out: [text] = []
+    for key in table.exact_symbols.keys():
+        if not table.symbols.has(table.exact_symbols[key]): out.push("exact:{key}")
+    for key in table.qualified_functions.keys():
+        if not table.symbols.has(table.qualified_functions[key]): out.push("qfn:{key}")
+    for key in table.qualified_types.keys():
+        if not table.symbols.has(table.qualified_types[key]): out.push("qty:{key}")
+    for key in table.module_callables.keys():
+        if not table.symbols.has(table.module_callables[key]): out.push("mc:{key}")
+    for key in table.root_scope_symbols.keys():
+        if not table.symbols.has(table.root_scope_symbols[key]): out.push("root:{key}")
+    for scope_key in table.scopes.keys():
+        val scope: Scope = table.scopes[scope_key]
+        for name in scope.symbols.keys():
+            if not table.symbols.has(scope.symbols[name]): out.push("scope{scope_key}:{name}")
+    out
+
+fn lower_consumer_text(consumer: HirModule, mid: HirModule, base: HirModule) -> text:
+    var lowering = MirLowering.new(consumer.symbols)
+    var prescan_mods: Dict<text, HirModule> = {}
+    prescan_mods["consumer"] = consumer
+    prescan_mods["mid"] = mid
+    prescan_mods["base"] = base
+    lowering.prescan_module_struct_names(prescan_mods, "consumer")
+    lowering.prescan_module_struct_names(prescan_mods, "mid")
+    lowering.prescan_module_struct_names(prescan_mods, "base")
+    val mir = lowering.lower_module(consumer, [consumer, mid, base])
+    expect(lowering.errors.len()).to_equal(0)
+    mir_module_text(mir)
+
+fn struct_facts_text(lowering: MirLowering) -> text:
+    var keys: [text] = lowering.struct_field_type_name.keys()
+    keys.sort()
+    var out = ""
+    for key in keys:
+        out = out + key + " => [" + lowering.struct_field_type_name[key].join(",") + "]"
+        if lowering.struct_field_order.has(key):
+            out = out + " order=[" + lowering.struct_field_order[key].join(",") + "]"
+        out = out + "\n"
+    out
+
+fn prescan_facts(consumer: HirModule, mid: HirModule) -> text:
+    var lowering = MirLowering.new(consumer.symbols)
+    var prescan_mods: Dict<text, HirModule> = {}
+    prescan_mods["consumer"] = consumer
+    prescan_mods["mid"] = mid
+    lowering.prescan_module_struct_names(prescan_mods, "consumer")
+    lowering.prescan_module_struct_names(prescan_mods, "mid")
+    struct_facts_text(lowering)
+
+describe "imported-callable prune flag":
+    it "defaults on when unset; an explicit value wins":
+        expect(mir_shard_symbol_prune_flag_v1("")).to_equal("1")
+        expect(mir_shard_symbol_prune_flag_v1("0")).to_equal("0")
+        expect(mir_shard_symbol_prune_flag_v1("1")).to_equal("1")
+
+    it "parses on, off, a partial keep:K/N plan, and fails closed on a malformed one":
+        expect(mir_shard_symbol_prune_plan_v1("1")).to_equal([1, 0, 0])
+        expect(mir_shard_symbol_prune_plan_v1("0")).to_equal([0, 0, 0])
+        expect(mir_shard_symbol_prune_plan_v1("keep:1/4")).to_equal([2, 1, 4])
+        expect(mir_shard_symbol_prune_plan_v1("keep:4/4")).to_equal([0, 0, 0])
+        expect(mir_shard_symbol_prune_plan_v1("keep:x/4")).to_equal([0, 0, 0])
+        expect(mir_shard_symbol_prune_plan_v1("keep:1")).to_equal([0, 0, 0])
+        expect(mir_shard_symbol_prune_plan_v1("yes")).to_equal([0, 0, 0])
+
+    it "keeps exactly the K-th residue class unpruned under keep:K/N":
+        val names = ["app.probe.base", "app.probe.mid", "app.probe.main", "compiler.hir.hir_types", "std.text"]
+        expect(mir_shard_symbol_prune_applies_v1(1, 0, 0, "anything")).to_equal(true)
+        expect(mir_shard_symbol_prune_applies_v1(0, 0, 0, "anything")).to_equal(false)
+        for name in names:
+            var kept_by = 0
+            for k in 0..3:
+                if not mir_shard_symbol_prune_applies_v1(2, k, 3, name): kept_by = kept_by + 1
+            expect(kept_by).to_equal(1)
+
+describe "imported-callable prune: what is dropped":
+    it "drops the replicas of imported callables nothing retained references":
+        val fixture = prune_fixture()
+        val projected = mid_interface(fixture)
+        expect(has_foreign_callable(projected, "unused_a")).to_equal(true)
+        expect(has_foreign_callable(projected, "unused_b")).to_equal(true)
+        expect(has_foreign_callable(projected, "helper")).to_equal(true)
+        val (pruned, removed) = hir_interface_symbol_prune_v1(projected)
+        expect(removed > 0).to_equal(true)
+        expect(has_foreign_callable(pruned, "unused_a")).to_equal(false)
+        expect(has_foreign_callable(pruned, "unused_b")).to_equal(false)
+        # helper was referenced only by mid_calls' ordinary body, which the
+        # interface projection dropped.
+        expect(has_foreign_callable(pruned, "helper")).to_equal(false)
+        expect(projected.symbols.symbols.len() - pruned.symbols.symbols.len()).to_equal(removed)
+
+    it "drops nothing but foreign callables: own rows, types and locals stay":
+        val fixture = prune_fixture()
+        val projected = mid_interface(fixture)
+        val (pruned, _removed) = hir_interface_symbol_prune_v1(projected)
+        expect(non_callable_rows(pruned)).to_equal(non_callable_rows(projected))
+
+describe "imported-callable prune: what is kept":
+    it "keeps the rows a kept generic body and a parameter default reference":
+        val fixture = prune_fixture()
+        val (pruned, _removed) = hir_interface_symbol_prune_v1(mid_interface(fixture))
+        # mid_generic's body is kept (generic template) and calls ident;
+        # mid_default's default expression calls base_default.
+        expect(has_foreign_callable(pruned, "ident")).to_equal(true)
+        expect(has_foreign_callable(pruned, "base_default")).to_equal(true)
+
+    it "keeps every row the projection references outside the table":
+        val fixture = prune_fixture()
+        val projected = mid_interface(fixture)
+        val (references, ok) = hir_interface_symbol_references_v1(projected)
+        expect(ok).to_equal(true)
+        val (pruned, _removed) = hir_interface_symbol_prune_v1(projected)
+        # Whatever the projection references stays resolvable by id.
+        var lost: [i64] = []
+        for raw in references.keys():
+            if projected.symbols.symbols.has(raw) and not pruned.symbols.symbols.has(raw):
+                lost.push(raw)
+        expect(lost).to_equal([])
+
+    it "keeps every row a kept row's type references (closure)":
+        val fixture = prune_fixture()
+        val (pruned, _removed) = hir_interface_symbol_prune_v1(mid_interface(fixture))
+        # Item is named by mid_item's signature; its row is a type row and
+        # must survive with the callables that name it.
+        var item_rows = 0
+        for raw in pruned.symbols.symbols.keys():
+            if pruned.symbols.symbols[raw].name == "Item": item_rows = item_rows + 1
+        expect(item_rows > 0).to_equal(true)
+
+describe "imported-callable prune: shadowing":
+    it "keeps the module's own shadowing declaration and drops the shadowed replica":
+        val fixture = prune_fixture()
+        val (pruned, _removed) = hir_interface_symbol_prune_v1(mid_interface(fixture))
+        val owner = hir_symbol_owner_module(pruned.name)
+        var own_shadowed = 0
+        for raw in pruned.symbols.symbols.keys():
+            val row: HirSymbol = pruned.symbols.symbols[raw]
+            if row.name.ends_with("shadowed") and not hir_symbol_is_foreign_callable_v1(row, owner):
+                own_shadowed = own_shadowed + 1
+        expect(own_shadowed > 0).to_equal(true)
+        expect(has_foreign_callable(pruned, "shadowed")).to_equal(false)
+
+describe "imported-callable prune: index consistency":
+    it "leaves no name index or scope binding pointing at a dropped row":
+        val fixture = prune_fixture()
+        val (pruned, removed) = hir_interface_symbol_prune_v1(mid_interface(fixture))
+        expect(removed > 0).to_equal(true)
+        expect(dangling_index_entries(pruned.symbols)).to_equal([])
+
+    it "carries every index entry of a kept row unchanged":
+        val fixture = prune_fixture()
+        val projected = mid_interface(fixture)
+        val (pruned, _removed) = hir_interface_symbol_prune_v1(projected)
+        var changed: [text] = []
+        for key in projected.symbols.qualified_types.keys():
+            val raw = projected.symbols.qualified_types[key]
+            if pruned.symbols.symbols.has(raw):
+                if not pruned.symbols.qualified_types.has(key) or pruned.symbols.qualified_types[key] != raw:
+                    changed.push(key)
+        for key in projected.symbols.exact_symbols.keys():
+            val raw = projected.symbols.exact_symbols[key]
+            if pruned.symbols.symbols.has(raw):
+                if not pruned.symbols.exact_symbols.has(key) or pruned.symbols.exact_symbols[key] != raw:
+                    changed.push(key)
+        expect(changed).to_equal([])
+
+describe "imported-callable prune: missing symbols":
+    it "neither crashes nor invents a row for an id the table never held":
+        val fixture = prune_fixture()
+        var projected = mid_interface(fixture)
+        # A retained reference to an absent id: drop the row the kept generic
+        # body names from a copy of the table, then prune.
+        var ident_raw: i64 = -1
+        for raw in projected.symbols.symbols.keys():
+            if projected.symbols.symbols[raw].name.ends_with("ident"): ident_raw = raw
+        expect(ident_raw >= 0).to_equal(true)
+        var table = SymbolTable.new()
+        var rows: Dict<i64, HirSymbol> = {}
+        for raw in projected.symbols.symbols.keys():
+            if raw != ident_raw: rows[raw] = projected.symbols.symbols[raw]
+        table.symbols = rows
+        table.scopes = projected.symbols.scopes
+        table.next_symbol_id = projected.symbols.next_symbol_id
+        projected.symbols = table
+        val (pruned, _removed) = hir_interface_symbol_prune_v1(projected)
+        expect(pruned.symbols.symbols.has(ident_raw)).to_equal(false)
+        expect(pruned.symbols.next_symbol_id).to_equal(projected.symbols.next_symbol_id)
+
+    it "prunes only implicit imported callables of a module without `use`":
+        # A module with no `use` still holds replicas of implicitly imported
+        # callables (measured: 6 of 24 rows here). Its own rows stay.
+        val fixture = prune_fixture()
+        val (base_projected, _stripped) = hir_module_interface_only_v1(fixture.base, false)
+        val before_foreign = foreign_callables(base_projected).len()
+        val (pruned, removed) = hir_interface_symbol_prune_v1(base_projected)
+        expect(removed).to_equal(before_foreign - foreign_callables(pruned).len())
+        expect(non_callable_rows(pruned)).to_equal(non_callable_rows(base_projected))
+        expect(dangling_index_entries(pruned.symbols)).to_equal([])
+
+describe "imported-callable prune: value semantics":
+    it "lowers the consumer to byte-identical MIR with a full, interface and pruned provider":
+        val fixture = prune_fixture()
+        val full_text = lower_consumer_text(fixture.consumer, fixture.mid, fixture.base)
+        val projected = mid_interface(fixture)
+        val interface_text = lower_consumer_text(fixture.consumer, projected, fixture.base)
+        val (pruned, removed) = hir_interface_symbol_prune_v1(projected)
+        expect(removed > 0).to_equal(true)
+        val pruned_text = lower_consumer_text(fixture.consumer, pruned, fixture.base)
+        val (base_projected, _base_stripped) = hir_module_interface_only_v1(fixture.base, false)
+        val (base_pruned, _base_removed) = hir_interface_symbol_prune_v1(base_projected)
+        val both_pruned_text = lower_consumer_text(fixture.consumer, pruned, base_pruned)
+        expect(full_text.contains("run")).to_equal(true)
+        # The consumer reaches `reexported` through mid's `export use`.
+        expect(full_text.contains("reexported")).to_equal(true)
+        expect(first_text_difference("interface", full_text, interface_text)).to_equal("")
+        expect(first_text_difference("pruned", full_text, pruned_text)).to_equal("")
+        expect(first_text_difference("both-pruned", full_text, both_pruned_text)).to_equal("")
+
+    it "registers identical cross-module prescan facts with a pruned provider":
+        val fixture = prune_fixture()
+        val projected = mid_interface(fixture)
+        val (pruned, _removed) = hir_interface_symbol_prune_v1(projected)
+        expect(first_text_difference("prescan", prescan_facts(fixture.consumer, projected), prescan_facts(fixture.consumer, pruned))).to_equal("")
+
+describe "imported-callable prune: purity":
+    it "does not mutate the input module and is idempotent":
+        val fixture = prune_fixture()
+        val projected = mid_interface(fixture)
+        val before = projected.symbols.symbols.len()
+        val before_exact = projected.symbols.exact_symbols.len()
+        val (pruned, removed) = hir_interface_symbol_prune_v1(projected)
+        expect(removed > 0).to_equal(true)
+        expect(projected.symbols.symbols.len()).to_equal(before)
+        expect(projected.symbols.exact_symbols.len()).to_equal(before_exact)
+        val (again, removed_again) = hir_interface_symbol_prune_v1(pruned)
+        expect(removed_again).to_equal(0)
+        expect(again.symbols.symbols.len()).to_equal(pruned.symbols.symbols.len())

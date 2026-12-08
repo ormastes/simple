@@ -1379,6 +1379,7 @@ impl LlvmBackend {
             // Objects
             MirInst::StructInit {
                 dest,
+                struct_name,
                 struct_size,
                 vtable_symbol,
                 field_offsets,
@@ -1388,6 +1389,7 @@ impl LlvmBackend {
             } => {
                 self.compile_struct_init(
                     *dest,
+                    struct_name.as_deref(),
                     *struct_size,
                     vtable_symbol.as_deref(),
                     field_offsets,

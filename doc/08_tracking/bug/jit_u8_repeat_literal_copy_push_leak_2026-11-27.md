@@ -1,6 +1,6 @@
 # Seed JIT: [0u8; n] copy-then-push leaks more than a push-built [u8] (2026-11-27)
 
-Status: fix-implemented-verification-pending, P3. Seed: /home/yoon/.cache/cargo-target-wr-seed1126b/release/simple, SIMPLE_EXECUTION_MODE=jit.
+Status: wait-verify (2026-12-08 A3-V1: `cargo test -p simple-compiler --test jit_u8_repeat_literal_copy_push` 4/4 PASS on `thor`; seed rebuild + `pbkdf2.spl` `@workaround` retirement pending). Seed: /home/yoon/.cache/cargo-target-wr-seed1126b/release/simple, SIMPLE_EXECUTION_MODE=jit.
 
 ## Repro
 In `_pbkdf2_cat_u8(a, b)` (`var r: [u8] = a` then `r.push(b[i])`), pass `a` as a 64-byte pad built

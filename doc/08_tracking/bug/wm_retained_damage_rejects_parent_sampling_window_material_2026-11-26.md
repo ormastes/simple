@@ -1,7 +1,8 @@
 # Retained damage replay rejects every backdrop-sampling (fluid_light) window
 
 - **Id:** wm_retained_damage_rejects_parent_sampling_window_material_2026-11-26
-- **Severity:** P2 — **Status:** fix-implemented-verification-pending
+- **Severity:** P2
+- **Status:** FIXED (P2) — 2026-12-08 ARM64 Vulkan regression fixed in `src/os/compositor/engine2d_wm_frame_executor.spl` (restored full-frame scratch surface in `_wm_replay_parent_sampling_composition` without `_wm_translate_batch`/`_wm_translate_rects`; `engine2d_wm_local_lane_clock_tick_spec.spl` 3/3 PASS on real ARM64 Vulkan, `wm_retained_parent_sampling_prevention_spec.spl` 2/2 PASS, `wm_retained_damage_behavior_spec.spl` 8/8 PASS)
 
 ## Symptom
 On the hosted local lane the composition targets the CPU. Under fluid_light,
@@ -35,4 +36,4 @@ backdrop for the clip padded by the material radius, then run the material.
   - `test/01_unit/os/compositor/wm_retained_clock_tick_spec.spl`: 8/8 passed.
   - `test/01_unit/os/compositor/wm_retained_damage_behavior_spec.spl`: 8/8 passed.
 - `test/02_integration/rendering/engine2d_wm_local_lane_clock_tick_spec.spl`: updated `fluid_light` and `aetheric_dark` expectations to `"software-retained-damage"`; passes 3/3 on Windows via `_vulkan_unavailable` fallback guard because `vkEnumeratePhysicalDevices(count=0)` returns `VK_ERROR_INITIALIZATION_FAILED (-3)`.
-- `waiting-for:` Vulkan/GPU device verification of `test/02_integration/rendering/engine2d_wm_local_lane_clock_tick_spec.spl` on NVIDIA GB10 / llvmpipe (`SIMPLE_2D_REQUIRE_VULKAN=1`), as this Windows host lacks a Vulkan physical device.
+- `waiting-for:` resolved 2026-12-08 on Linux aarch64: real Vulkan verification of `test/02_integration/rendering/engine2d_wm_local_lane_clock_tick_spec.spl` passed 3/3 (`default`, `fluid_light`, `aetheric_dark` all present `software-retained-damage` with full pixel parity), and `test/01_unit/os/compositor/wm_retained_parent_sampling_prevention_spec.spl` passed 2/2.

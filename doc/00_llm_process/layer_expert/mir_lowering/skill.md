@@ -1847,11 +1847,18 @@ iteration cannot see a wrong free at list end; hold the alias in an outer
   - Trap: a self-referential slot (`Nest<T>.More(n: Nest<T>)`) makes the static walk recurse
     forever. `visiting` holds the enum keys on the walk, so that slot is not walked; the other
     slots still decode.
-  - Trap: a TOP-LEVEL `Hold<T>?` result is not rebuilt. `if val` types its binder from the
-    declared `Hold<T>` and decodes the payload as a tagged `T`, while `match` reads the
-    rebuilt instance raw, so a rebuild flips `if val` from right to wrong.
-  - Not covered: tuple results (`(Hold<T>, i64)` is a native tuple), array results, and
-    enums inside multi-slot tuple payloads.
+  - Superseded 2026-12-08 (work/generic-enum-shapes-20261208): a TOP-LEVEL `Hold<T>?` result
+    is now rebuilt and typed `Hold<f64>?`. Trap: HIR types the `if val` binder's arm pattern
+    as the declared `Hold<T>`, so `enum_arm_payload_instance_v1` picked that and decoded a
+    tagged `T`. It now prefers a concrete subject instance of the same enum over an arm type
+    that still names a type parameter; `match`, `!`, `??`, bound locals and render agree.
+  - Also rebuilt now: a native tuple result whose elements are generic-built enums or carry no
+    type parameter (new tuple aggregate), an array `[Hold<T>]` (new array, one rebuild per
+    element; the new array keeps the call result's MIR array type, else `.map` unboxes the
+    handle with `rt_value_as_int_wide`), and enum slots of a multi-slot (runtime tuple) payload
+    (new payload tuple). Still open: `(Hold<T>, T)` tuples (the `T` word is tagged),
+    `Result<Hold<T>, E>`, recursive slots. Spec:
+    `test/01_unit/compiler/50.mir/generic_enum_result_shapes_decode_spec.spl`.
   - Parameter side, open as one item: `pick<T>(h: Hold<T>, x: T)` and the mirror direction.
     - MIR shape: a free body int-boxes (`rt_value_int_wide`) a single-slot bare-`T` match binder
       when it is returned or passed to a `T` parameter. That is right only for a raw i64
@@ -1864,6 +1871,19 @@ iteration cannot see a wrong free at list end; hold the alias in an outer
       - Converting in the erased body fails because a raw record pointer and a tagged int
         share tag 000.
   - Spec: `test/01_unit/compiler/50.mir/generic_enum_nested_result_decode_spec.spl`.
+- 2026-12-08 (work/enum-runtime-render-20261208, TODO 1007 c): the runtime calls the emitted
+  render function. `emit_enum_name_registrations_of_type_v1` also emits
+  `rt_enum_register_renderer(enum_id, <addr of __enum_to_text_*>)` (address = `emit_const(Str(name),
+  FuncPtr)`, the fn-value shape the LLVM backend maps to `@name`), and `rt_core_format_enum` (C)
+  / `heap_value_to_display_string` (Rust seed) call it before the name table. Traps: (1) the table
+  is keyed by enum id, shared by every instantiation, so register ONLY the instantiation-free
+  function (`enum_render_function_v1(owner, None)`; `T` slots render `<?>`); (2) call
+  `enum_render_function_v1` BEFORE `var b = self.builder` -- it swaps the builder while lowering
+  the body; (3) never at `rt_enum_new` (FV2 contract). An array payload slot of a user enum is now
+  self-describing (the render body registers its element enums first). Still open: `.to_text()` of
+  an aggregate (lowering not located) and `rt_value_to_string` over `any` (reaches the table, but
+  nothing registers at an untyped site). C selfcheck:
+  `src/runtime/test/enum_renderer_selfcheck.c`.
 
 ## 2026-12-07 — large integers in promoted roots are walked as pointers
 

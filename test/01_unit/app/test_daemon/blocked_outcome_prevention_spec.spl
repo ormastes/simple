@@ -1,0 +1,59 @@
+# Prevention spec for:
+#   doc/08_tracking/bug/llm_caret_env_gated_specs_no_blocked_outcome_2026-11-12.md
+#
+# Ensures env-gated specs using pending("BLOCKED: ...") or Err("precondition: ...")
+# never collapse into OK or skipped, and that mixed blocked+failure runs stay ERROR.
+# @req: REQ-TEST-RUNNER-BLOCKED-001
+
+use app.test_daemon.light_protocol.{ran_verdict_line, verdict_outcome_token, aggregate_spec_file_verdict_line, blocked_reason_line}
+use std.test_runner.test_executor_parsing.{parse_blocked_examples, make_result_from_output}
+use std.test_runner.test_runner_types.{test_file_result_outcome_class}
+
+val MIXED_PRECOND_AND_FAIL = (
+    "smux suite\n" +
+    "  \u001b[31m✗ env check\u001b[0m\n" +
+    "    \u001b[31mprecondition: mandatory absolute SMUX_OWNED_TEST_CONFIG\u001b[0m\n" +
+    "  \u001b[31m✗ real bug\u001b[0m\n" +
+    "    expected 1 to equal 2\n\n" +
+    "2 examples, 2 failures\n"
+)
+
+val MULTI_PENDING_BLOCKED = (
+    "infra\n" +
+    "    it BLOCKED: no SMTP server ... pending\n" +
+    "  ○ sends mail (pending)\n" +
+    "    it BLOCKED: no S3 endpoint ... pending\n" +
+    "  ○ puts object (pending)\n" +
+    "    it BLOCKED: no Confluence ... pending\n" +
+    "  ○ edits wiki (pending)\n"
+)
+
+describe "BLOCKED outcome regression prevention":
+
+    it "never reports OK when passing examples coexist with blocked examples":
+        expect(verdict_outcome_token(2, 0, 1)).to_equal("BLOCKED")
+        val line = ran_verdict_line("test/infra_spec.spl", 1, 0, 0, "", 3)
+        expect(line).to_contain("outcome=BLOCKED")
+        expect(line).to_contain("passed=1")
+        expect(line).to_contain("blocked=3")
+
+    it "reports ERROR when a precondition block coexists with a real failure":
+        val (pend, fail, reason) = parse_blocked_examples(MIXED_PRECOND_AND_FAIL)
+        expect(pend).to_equal(0)
+        expect(fail).to_equal(1)
+        expect(reason).to_equal("precondition: mandatory absolute SMUX_OWNED_TEST_CONFIG")
+        val res = make_result_from_output("test/smux_spec.spl", MIXED_PRECOND_AND_FAIL, "", 1, 5, 60)
+        expect(res.failed).to_equal(2)
+        expect(res.blocked).to_equal(0)
+        expect(test_file_result_outcome_class(res)).to_equal("ERROR")
+
+    it "counts multiple pending BLOCKED examples and preserves first reason":
+        val (pend, fail, reason) = parse_blocked_examples(MULTI_PENDING_BLOCKED)
+        expect(pend).to_equal(3)
+        expect(fail).to_equal(0)
+        expect(reason).to_equal("no SMTP server")
+        val agg = aggregate_spec_file_verdict_line(
+            "test/infra_spec.spl", 1, 0, 0, "BLOCKED: " + reason, "", false, 10, 3)
+        expect(agg).to_contain("outcome=BLOCKED")
+        expect(agg).to_contain("blocked=3")
+        expect(blocked_reason_line("test/infra_spec.spl", 3, reason)).to_contain("reason=no SMTP server")

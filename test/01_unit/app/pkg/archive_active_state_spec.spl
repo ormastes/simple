@@ -17,9 +17,9 @@ Run `simple test test/01_unit/app/pkg/archive_active_state_spec.spl --assert-ran
 """
 use std.spec.*
 use app.pkg.archive_active_state.{read_active_package_generation, require_unchanged_package_pointer,
-    acquire_package_preparation_lease_v1, release_package_preparation_lease_v1, gc_unreferenced_package_generations_v1}
+    acquire_package_preparation_lease_v1, renew_package_preparation_lease_v1, release_package_preparation_lease_v1, gc_unreferenced_package_generations_v1}
 use app.pkg.archive_integrity.{package_bytes_sha256}
-use app.pkg.registry_graph_activation.{registry_root_has_active_graph, verify_active_registry_graph_bytes, verify_registry_graph_retention}
+use app.pkg.registry_graph_activation.{registry_root_has_active_graph, verify_active_registry_graph_bytes, verify_registry_graph_retention, gc_unreferenced_registry_graph_generations_v1}
 use std.nogc_sync_mut.fs.host_path.{host_path_canonical}
 use std.common.base_encoding.utilities.{text_to_bytes_linear}
 use std.common.sdn.encode.{sdn_encode_canonical}
@@ -244,3 +244,58 @@ describe "durable generation preparation lease and store GC":
         val after = gc_unreferenced_package_generations_v1(parent, "fixture", "example", 1050, rollback_gen).unwrap()
         expect(after.removed_generations.contains(leased_gen)).to_equal(true)
         expect(dir_is_real_no_follow(parent + "/" + leased_gen)).to_equal(false)
+
+    it "renews active leases, preserves corrupt leases fail-closed, and sweeps graph stores safely":
+        val store = host_path_canonical(activation_fixture_parent())
+        val parent = store + "/" + "a".repeat(64)
+        val dependency = store + "/" + "b".repeat(64)
+        val prior_gen = ".simple-package-stage-prior"
+        val active_gen = ".simple-package-stage-active"
+        val writer_b_gen = ".simple-package-stage-writerb"
+        val corrupt_lease_gen = ".simple-package-stage-corruptlease"
+        val partial_orphan = ".simple-package-stage-partial"
+        val dangling_expired = ".simple-package-stage-dangling"
+
+        val prior_node = activation_graph_fixture_node(parent, "example", prior_gen)
+        val prior_leaf = read_active_package_generation(parent, "fixture", "example").unwrap()
+        val root_node = activation_graph_fixture_node(parent, "example", active_gen)
+        val dep_node = activation_graph_fixture_node(dependency, "dependency", active_gen)
+        val graph = sdn_encode_canonical(SdnValue.Dict({"schema": SdnValue.String("simple-registry-graph-generation/1"),
+            "registry": SdnValue.String("fixture"), "root_package": SdnValue.String("example"),
+            "nodes": SdnValue.Array([root_node, dep_node]), "edges": SdnValue.Array([])}))
+        val graph_digest = activation_fixture_digest(graph)
+        assert(file_write(parent + "/graph-" + graph_digest + ".sdn", graph))
+        val pointer = sdn_encode_canonical(SdnValue.Dict({"schema": SdnValue.String("simple-registry-graph-active/1"),
+            "registry": SdnValue.String("fixture"), "root_package": SdnValue.String("example"),
+            "receipt_sha256": SdnValue.String(graph_digest), "previous_receipt_sha256": SdnValue.String(prior_leaf.pointer.receipt_sha256),
+            "previous_receipt_path": SdnValue.String(prior_gen + ".sdn")}))
+        assert(file_write(parent + "/active.sdn", pointer))
+
+        assert(dir_create_all(parent + "/" + writer_b_gen + "/metadata"))
+        assert(file_write(parent + "/" + writer_b_gen + "/metadata/package.sdn", "writer b"))
+        assert(dir_create_all(parent + "/" + corrupt_lease_gen + "/metadata"))
+        assert(file_write(parent + "/" + corrupt_lease_gen + ".lease.sdn", "malformed-sdn"))
+        assert(dir_create_all(parent + "/" + partial_orphan + "/metadata"))
+        assert(acquire_package_preparation_lease_v1(parent, "fixture", "example", dangling_expired, 100, 200).is_ok())
+
+        val initial_lease = acquire_package_preparation_lease_v1(parent, "fixture", "example", writer_b_gen, 1000, 1100).unwrap()
+        expect(initial_lease.expires_unix_seconds).to_equal(1100)
+        val renewed = renew_package_preparation_lease_v1(parent, "fixture", "example", writer_b_gen, 1050, 1500).unwrap()
+        expect(renewed.expires_unix_seconds).to_equal(1500)
+        expect(renew_package_preparation_lease_v1(parent, "fixture", "other", writer_b_gen, 1050, 1600).is_err()).to_equal(true)
+        expect(renew_package_preparation_lease_v1(parent, "fixture", "example", writer_b_gen, 1600, 1700).is_err()).to_equal(true)
+
+        val gc = gc_unreferenced_registry_graph_generations_v1(parent, "fixture", "example", 1200).unwrap()
+        expect(gc.preserved_generations.contains(active_gen)).to_equal(true)
+        expect(gc.preserved_generations.contains(prior_gen)).to_equal(true)
+        expect(gc.preserved_generations.contains(writer_b_gen)).to_equal(true)
+        expect(gc.preserved_generations.contains(corrupt_lease_gen)).to_equal(true)
+        expect(gc.removed_generations.contains(partial_orphan)).to_equal(true)
+        expect(gc.removed_generations.contains(dangling_expired)).to_equal(true)
+        expect(dir_is_real_no_follow(parent + "/" + active_gen)).to_equal(true)
+        expect(dir_is_real_no_follow(parent + "/" + prior_gen)).to_equal(true)
+        expect(dir_is_real_no_follow(parent + "/" + writer_b_gen)).to_equal(true)
+        expect(dir_is_real_no_follow(parent + "/" + corrupt_lease_gen)).to_equal(true)
+        expect(dir_is_real_no_follow(parent + "/" + partial_orphan)).to_equal(false)
+        expect(file_exists(parent + "/" + dangling_expired + ".lease.sdn")).to_equal(false)
+        expect(file_exists(parent + "/graph-" + graph_digest + ".sdn")).to_equal(true)

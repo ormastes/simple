@@ -20,7 +20,7 @@ use std.common.compress.types.{CompressionError}
 use std.nogc_sync_mut.compression.zstd.bit_reader.{
     ZstdBitReader, ZstdBitsResult,
     ZstdRevBitReader, ZstdRevBitsResult,
-    zstd_br_read,
+    zstd_br_read, zstd_br_align,
     zstd_rbr_read
 }
 
@@ -90,7 +90,7 @@ fn fse_read_ncount(
     # nbits = number of bits to read = ceil(log2(remaining + 1))
     var nbits = accuracy_log + 1
     # threshold = 1 << (nbits - 1)
-    var threshold = 1 << (nbits - 1)
+    var threshold = table_size
     var cur = alr.reader
 
     var norm: [i64] = []
@@ -98,60 +98,52 @@ fn fse_read_ncount(
 
     while remaining > 1:
         # RFC 8878 NCount variable-length encoding (from zstd FSE_readNCount):
-        # Read nbits-1 bits first ("low"). Compute max = 2*threshold - 1 - remaining.
-        # If low < max: consumed nbits-1 bits total, raw = low.
-        # Else: read one more bit, raw = low | (extra << (nbits-1)); if raw >= threshold, raw -= max.
+        # Read nbits-1 bits first ("low"). Compute vl_max = 2*threshold - 1 - remaining.
+        # If low < vl_max: consumed nbits-1 bits total, raw = low.
+        # Else: read one more bit, raw = low | (extra << (nbits-1)); if raw >= threshold, raw -= vl_max.
+        val vl_max = (threshold << 1) - 1 - remaining
         val low_r = zstd_br_read(cur, nbits - 1)?
         val low = low_r.value
         cur = low_r.reader
-        val vl_max = (threshold << 1) - 1 - remaining
-        var raw = 0
-        if low < vl_max:
-            # Short code: nbits-1 bits consumed; do NOT read the extra bit.
-            raw = low
-            nbits = nbits - 1
-            threshold = threshold >> 1
-        else:
-            # Full code: read one more bit.
+        var raw = low
+        if low >= vl_max:
             val extra_r = zstd_br_read(cur, 1)?
             cur = extra_r.reader
-            val full = low | (extra_r.value << (nbits - 1))
-            if full >= threshold:
-                raw = full - vl_max
-            else:
-                raw = full
-            # Reset for next symbol.
-            nbits = accuracy_log + 1
-            threshold = 1 << (nbits - 1)
+            raw = low | (extra_r.value << (nbits - 1))
+            if raw >= threshold:
+                raw = raw - vl_max
 
         # Decode probability from raw value per RFC 8878 §3.1.1.3.2.2:
-        #   raw == 0  → prob = 0 for this symbol, run-of-zeros follows (2 bits)
+        #   raw == 0  → prob = 0 for this symbol, run-of-zeros follows (2-bit chunks)
         #   raw == 1  → prob = -1 (less-than-1)
         #   raw >= 2  → prob = raw - 1
-        if raw == 0:
-            # prob = 0; next 2 bits = count of additional zero-prob symbols
-            norm.push(0)
-            symbol = symbol + 1
-            val ror = zstd_br_read(cur, 2)?
-            cur = ror.reader
-            var zero_run = ror.value
-            while zero_run > 0:
-                norm.push(0)
-                symbol = symbol + 1
-                zero_run = zero_run - 1
-        else:
-            if raw == 1:
-                # prob = -1 (less-than-1)
-                norm.push(-1)
-                remaining = remaining - 1
-                symbol = symbol + 1
-            else:
-                # prob = raw - 1
-                val prob = raw - 1
-                norm.push(prob)
-                remaining = remaining - prob
-                symbol = symbol + 1
+        val prob = raw - 1
+        norm.push(prob)
+        symbol = symbol + 1
+        val abs_prob = if prob < 0: -prob else: prob
+        remaining = remaining - abs_prob
+        if remaining < 1:
+            return Err(CompressionError.CorruptData("zstd FSE normalized counts oversubscribed"))
 
+        if prob == 0:
+            while true:
+                val ror = zstd_br_read(cur, 2)?
+                cur = ror.reader
+                val zero_run = ror.value
+                var zi = 0
+                while zi < zero_run:
+                    norm.push(0)
+                    symbol = symbol + 1
+                    zi = zi + 1
+                if zero_run != 3:
+                    break
+
+        while remaining < threshold:
+            nbits = nbits - 1
+            threshold = threshold >> 1
+
+    # RFC 8878 §3.1.1.3.2.1.1: each FSE table description is padded to a byte boundary.
+    cur = zstd_br_align(cur)
     val max_symbol = symbol - 1
     Ok(FseNCountResult(
         norm: norm,

@@ -43,30 +43,30 @@
 #include <sys/stdio.h>
 #endif
 
-int64_t rt_simple_abi_version(void) {
-    return (int64_t)SIMPLE_ABI_VERSION;
-}
-
-int64_t rt_simple_abi_version_deferred(void) {
-    return SIMPLE_ABI_VERSION_DEFERRED ? 1 : 0;
-}
-#include "runtime_startup_args.h"
-/* SPL_RUNTIME_NATIVE_TWIN marks the 40 hosted definitions in this file and in
- * platform/unix_common.h (included only from here) that runtime_native.c -- or
- * runtime_process.c, for rt_process_wait -- also defines strongly. The ordinary
- * hosted composition compiles both, and the ELF lanes accept that through
- * --allow-multiple-definition. Apple ld has no such option, so a Darwin link
- * that takes both objects (the host-gpu native-all tools: mcp, lsp_mcp,
- * test_runner) failed with "ld: 2088 duplicate symbols" (2026-10-20). On Mach-O
- * these copies are weak and the runtime_native.c/runtime_process.c owner wins,
- * which is the composition the seed's core-C runtime and Stage 4 already use
- * (neither compiles runtime.c). Off Apple the macro is empty, so Linux, FreeBSD
- * and Windows objects are byte-identical to before. */
+/* SPL_RUNTIME_NATIVE_TWIN marks the hosted definitions in this file and in
+ * platform/unix_common.h (included only from here) that runtime_native.c,
+ * runtime_memory.c (spl_f64_to_bits, spl_bits_to_f64), or runtime_process.c
+ * also defines strongly. The ordinary hosted composition compiles both, and the
+ * ELF lanes accept that through --allow-multiple-definition. Apple ld has no
+ * such option, so a Darwin link that takes both objects (the host-gpu native-all
+ * tools: mcp, lsp_mcp, test_runner, caret) fails with duplicate symbols unless
+ * these Mach-O copies are weak and the owner object wins, matching the core-C
+ * runtime and Stage 4 composition (neither compiles runtime.c). Off Apple the
+ * macro is empty, so Linux, FreeBSD and Windows objects are byte-identical. */
 #if defined(__APPLE__)
 #  define SPL_RUNTIME_NATIVE_TWIN __attribute__((weak))
 #else
 #  define SPL_RUNTIME_NATIVE_TWIN
 #endif
+
+SPL_RUNTIME_NATIVE_TWIN int64_t rt_simple_abi_version(void) {
+    return (int64_t)SIMPLE_ABI_VERSION;
+}
+
+SPL_RUNTIME_NATIVE_TWIN int64_t rt_simple_abi_version_deferred(void) {
+    return SIMPLE_ABI_VERSION_DEFERRED ? 1 : 0;
+}
+#include "runtime_startup_args.h"
 /* SPL_RUNTIME_OWNER_TWIN marks a twin whose owner body carries state this
  * file cannot reach, so the owner must win on ELF too, where first-definition-
  * wins would otherwise pick this copy (runtime.o is first on the link line).
@@ -208,12 +208,12 @@ bool rt_is_debug_mode_enabled(void) {
     return spl_debug_mode_enabled;
 }
 
-bool rt_is_interpreter_runtime(void) {
+SPL_RUNTIME_NATIVE_TWIN bool rt_is_interpreter_runtime(void) {
     return false;
 }
 
 /* AOT-native binaries linked against this C runtime never run seed-JIT code. */
-bool rt_is_jit_runtime(void) {
+SPL_RUNTIME_NATIVE_TWIN bool rt_is_jit_runtime(void) {
     return false;
 }
 
@@ -1178,13 +1178,13 @@ char* spl_f64_to_str(double f) {
 
 /* ===== Bit-cast Helpers (f64 <-> i64 for DynLoader) ===== */
 
-int64_t spl_f64_to_bits(double f) {
+SPL_RUNTIME_NATIVE_TWIN int64_t spl_f64_to_bits(double f) {
     int64_t bits;
     memcpy(&bits, &f, sizeof(double));
     return bits;
 }
 
-double spl_bits_to_f64(int64_t bits) {
+SPL_RUNTIME_NATIVE_TWIN double spl_bits_to_f64(int64_t bits) {
     double f;
     memcpy(&f, &bits, sizeof(int64_t));
     return f;

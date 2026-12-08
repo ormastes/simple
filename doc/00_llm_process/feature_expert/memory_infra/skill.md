@@ -294,3 +294,27 @@ whose only bare mention is that binding is a lendable entry-copy parameter, so
 the caller's literal is freed too: `l_copy` 8.0M live blocks -> 10 (577 -> 1
 MB). Trap: a lambda in the frame keeps everything (0 frees). Twin not ported.
 Record: "Bound local freed, literal lent to a bound-then-dead parameter".
+
+## Full-CLI MIR worker HIR load (2026-12-08)
+
+A full-CLI MIR shard worker loads all 1,896 closure modules from the HIR
+cache, interface-only. Before these fixes it grew 8.4 MiB per module and died
+at 16 GiB before MIR. Two owners are fixed, and the run gets 25 % lower at
+1,800 modules (16,267 -> 12,201 MiB):
+
+- `hir_cache_entry_read_v1` reads scope-owned text. `rt_file_read_text`
+  results are never freed.
+- `hir_cache_load` shares decoded texts across entries through a table tied
+  to the build session id.
+
+Traps:
+
+- The build session heap is ON by default. Code that refuses while a session
+  is live silently never runs in a real compile.
+- `rt_transient_heap_promote` adopts heap objects in place, so heap-profile
+  stacks under `hc_dec_*` are the promoted projection, not leaked scratch.
+- The phase sampler prints KiB, not MiB.
+
+Still open: symbol-table replicas (about 6 MiB per module) and
+`struct_prescan` (+2.8 GiB). Record:
+`doc/08_tracking/bug/hir_cache_entry_text_outlives_decode_scope_2026-12-08.md`.

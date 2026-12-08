@@ -1,7 +1,7 @@
 # Triage: the 9 `test/01_unit/std` failures are unimplemented features, plus one real concurrency defect
 
 - **id:** std_suite_failures_are_unbuilt_features_2026-09-20
-- **status:** OPEN — triaged, not fixed; one item is a genuine defect worth owning
+- **status:** OPEN (P3) — triaged, not fixed; one item is a genuine defect worth owning
 - **severity:** P3 for the suite as a whole (it reads as 9 regressions and is mostly not), P2 for the threading item
 - **found:** 2026-09-20, running `test/01_unit/std` — a surface that had never been run in this session's sweep
 
@@ -96,3 +96,10 @@ Re-verified on Linux (`SIMPLE_LIB=src bin/simple test ... --mode=interpreter --n
 - Passing: `mock_framework_spec.spl` (8/8), `mock_phase5_spec.spl` (28/28), `mock_phase6_spec.spl` (59/59), `mock_simple_spec.spl` (1/1), `spipe_before_all_after_all_spec.spl` (3/3), `spipe_alias_before_after_all_export_spec.spl` (3/3), `feature_validation/codegen_spec.spl` (33/33), `parser/treesitter_facade_compat_spec.spl` (8/8), `no_paren_test.spl` (3/3).
 - Remaining failure: `test/01_unit/std/perf_optimization_spec.spl` 51/54 PASS, 3 FAIL (`reports done immediately for PureStd`, `spawn_isolated2 works in native mode`, `spawns 50 two-arg threads`).
 - Kept `fix-implemented-verification-pending`; repaired malformed CSV quoting and restored `created_at = 2026-09-20` in the shard.
+
+## 2026-12-08 ARM64 Linux verification (A3-V3)
+
+- **Status:** `OPEN (P3)`
+- Passing (`--mode=interpreter`): `mock_framework_spec.spl` (8/8), `mock_phase5_spec.spl` (28/28), `mock_phase6_spec.spl` (59/59), `mock_simple_spec.spl` (1/1), `spipe_before_all_after_all_spec.spl` (3/3), `spipe_alias_before_after_all_export_spec.spl` (3/3), `feature_validation/codegen_spec.spl` (33/33), `parser/treesitter_facade_compat_spec.spl` (8/8), `no_paren_test.spl` (3/3).
+- Still failing: `test/01_unit/std/perf_optimization_spec.spl` 51/54 PASS, 3 FAIL (`reports done immediately for PureStd` race + 2 `rt_thread_spawn_isolated2` not found in interpreter).
+- Reopened `open` (no threading fix in source; stale `p3sweep-20261127` claim released).

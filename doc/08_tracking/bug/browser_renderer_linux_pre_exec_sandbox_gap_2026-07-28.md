@@ -1,7 +1,6 @@
 # Browser renderer Linux pre-exec sandbox gap
 
-Status: implemented and admission-guarded; installed production evidence
-pending, release-blocking
+Status: wait-verify (2026-12-08: C gates PASS on ARM64 Linux after `runtime_process.c` warning fixes; installed pure-Simple renderer READY/frame proof pending)
 
 `rt_browser_renderer_spawn_sandboxed` scrubs descriptors/environment and then
 executes the full hosted renderer. The worker installs rlimits, `no_new_privs`,

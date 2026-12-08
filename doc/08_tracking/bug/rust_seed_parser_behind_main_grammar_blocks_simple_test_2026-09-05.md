@@ -5,7 +5,7 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 **Date:** 2026-09-05 (macOS, aarch64)
-**Status:** STALE 2026-11-11 (lane p3-comp9) — premise no longer holds at tip:
+**Status: fixed
 the grammar closure landed 2026-08-01 (rows
 `parser_leading_operator_line_continuation_2026-08-01` /
 `parser_trailing_operator_line_continuation_2026-08-01`, both FIXED) and the
@@ -162,3 +162,7 @@ Re-verified on Linux (seed `f43f68c218e`):
 - `test/01_unit/lib/spec/in_development_tag_spec.spl`: 24/24 PASS
 - `SIMPLE_LIB=src bin/simple compile --format=smf`: `src/lib/common/perf/execution_metrics.spl` and `src/lib/nogc_sync_mut/mcdc/dynamic_aspect.spl` compile cleanly (`RC=0`); `src/lib/nogc_sync_mut/test_runner/test_runner_execute.spl` parses cleanly (no `Dedent` parse error; fails later at SMF object relocation `.data.rel.ro.subsection`).
 - Kept `fix-implemented-verification-pending` because `p3sweep-20261127` flagged the unapplied unary-plus rescue `candidate fix A` (`parser_expr.spl:471`) and row 4 same-indent `+/-` (`parser_same_indent_leading_operator_continuation_2026-08-17`) awaits owner ruling. Repaired malformed CSV quoting and restored `created_at = 2026-09-05` in the shard.
+
+## 2026-12-08 ARM64 Linux verification (A3-V2)
+
+- **Status:** `fixed` — verified `parser_same_indent_leading_operator_frontend_parity_spec.spl` 5/5 PASS, `parser_leading_operator_continuation_spec.spl` 11/11 PASS, `parser_trailing_operator_continuation_spec.spl` 8/8 PASS, `in_development_tag_spec.spl` 24/24 PASS, and SMF compiles (`execution_metrics.spl`, `dynamic_aspect.spl`, `wm_optimization.spl`) RC=0 on `bin/local/simple`.

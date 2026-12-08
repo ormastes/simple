@@ -12,6 +12,13 @@
 
 use common.string_builder.{StringBuilder}
 use common.text_advanced.{escape_json}
+use compiler.common.compiler_instantiation_port_v1.{
+    COMPILER_INSTANTIATION_PORT_SCHEMA_V1,
+    CompilerInstantiationPortV1,
+    InstantiationContextHandleV1,
+    InstantiationResultV1,
+    InstantiationTypeInfoV1
+}
 
 # ============================================================================
 # Compiler Context Handle (Public API)
@@ -1336,5 +1343,68 @@ fn _type_size_bytes(ty: TypeInfo) -> u8:
         case _: 8  # default to 64-bit
 
 # ============================================================================
+# CompilerInstantiationPortV1 Binding (CBS-W3 L4-ASPECT-PACK)
+# ============================================================================
+
+fn _compiler_sffi_type_from_port_v1(ty: InstantiationTypeInfoV1) -> TypeInfo:
+    var args: [TypeInfo] = []
+    for a in ty.args:
+        args.push(_compiler_sffi_type_from_port_v1(a))
+    var elem: [TypeInfo] = []
+    if ty.has_elem and ty.elem.len() > 0:
+        elem.push(_compiler_sffi_type_from_port_v1(ty.elem[0]))
+    TypeInfo(
+        kind: ty.kind,
+        name: ty.name,
+        has_bits: ty.has_bits,
+        bits: ty.bits,
+        has_signed: ty.has_signed,
+        signed: ty.signed,
+        has_lanes: ty.has_lanes,
+        lanes: ty.lanes,
+        args: args,
+        has_elem: ty.has_elem and elem.len() > 0,
+        elem: elem
+    )
+
+# reason: implements CompilerInstantiationPortV1 typed callback contract over i64 context handle
+@allow(primitive_api)
+fn _compiler_sffi_instantiate_typed_port_v1(
+    handle: i64,
+    template_name: text,
+    type_params: [text],
+    types: [InstantiationTypeInfoV1]
+) -> InstantiationResultV1:
+    var converted: [TypeInfo] = []
+    for t in types:
+        converted.push(_compiler_sffi_type_from_port_v1(t))
+    val res = compiler_instantiate_template_typed(handle, template_name, type_params, converted)
+    InstantiationResultV1(
+        success: res.success,
+        code: res.code,
+        has_error: res.has_error,
+        error: res.error
+    )
+
+# reason: exposes CompilerInstantiationPortV1 context handle matching objtaker_with_port_and_context
+@allow(primitive_api)
+pub fn compiler_sffi_instantiation_context_handle_v1(ctx: CompilerContext) -> InstantiationContextHandleV1:
+    InstantiationContextHandleV1(handle: ctx.handle, alive: ctx.alive and ctx.handle > 0)
+
+pub fn compiler_sffi_instantiation_port_v1() -> CompilerInstantiationPortV1:
+    """Return the live 99.loader CompilerInstantiationPortV1 provider for ObjTaker."""
+    CompilerInstantiationPortV1(
+        name: COMPILER_INSTANTIATION_PORT_SCHEMA_V1,
+        create_context_fn: compiler_create_context,
+        destroy_context_fn: compiler_destroy_context,
+        infer_types_fn: compiler_infer_types,
+        instantiate_template_fn: compiler_instantiate_template,
+        instantiate_template_typed_fn: _compiler_sffi_instantiate_typed_port_v1,
+        check_types_fn: compiler_check_types
+    )
+
+# ============================================================================
 # Exports
 # ============================================================================
+export compiler_result_json_code, compiler_result_json_error
+export compiler_sffi_instantiation_context_handle_v1, compiler_sffi_instantiation_port_v1

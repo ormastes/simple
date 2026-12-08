@@ -1833,10 +1833,39 @@ static uint32_t rt_core_transient_scope_for_new_object(void) {
 #endif
 static _Thread_local uint32_t rt_core_transient_scope_warned_id = 0;
 
+/* Drop list entries whose object is no longer registered (freed since it was
+ * listed). For a malloc'd object it reads the immortal registry only, never
+ * the object. A slab float has no registry entry: core_float_slab_live()
+ * checks the chunk directory and then reads the slot's `kind` word, which is
+ * safe on a stale address because slab chunks are never unmapped (a dead or
+ * reused-as-another-float slot answers by its current kind). Dropping is safe:
+ * session end skips an unregistered entry, and an address that is registered
+ * again under this session is listed again by that registration or adopt.
+ * Without this the list kept one entry per object the session ever owned
+ * (Rust twin: SessionHeap.owned, a set a free leaves at once). */
+static void core_session_compact(void) {
+    size_t kept = 0;
+    for (size_t i = 0; i < rt_core_session_heap_object_len; i++) {
+        void* ptr = rt_core_session_heap_objects[i];
+        if (rt_core_is_registered_immortal_ptr(ptr)) {
+            rt_core_session_heap_objects[kept++] = ptr;
+        }
+    }
+    rt_core_session_heap_object_len = kept;
+}
+
 /* Make room for `extra` more session-list entries; 0 on failure. */
 static int core_session_reserve(size_t extra) {
     size_t need = rt_core_session_heap_object_len + extra;
     if (need <= rt_core_session_heap_object_cap) return 1;
+    /* Compact before growing; grow anyway unless half the list was stale,
+     * so the scan stays amortized O(1) per entry. */
+    core_session_compact();
+    need = rt_core_session_heap_object_len + extra;
+    if (need <= rt_core_session_heap_object_cap / 2) return 1;
+    if (need <= rt_core_session_heap_object_cap) {
+        need = rt_core_session_heap_object_cap + 1;
+    }
     size_t next_cap = rt_core_session_heap_object_cap ? rt_core_session_heap_object_cap : 64;
     while (next_cap < need) {
         if (next_cap > SIZE_MAX / 2 / sizeof(void*)) return 0;
@@ -4594,6 +4623,11 @@ uint64_t spl_session_adopt_visits_debug(void) {
     return rt_core_session_adopt_visits;
 }
 
+/* Debug evidence: entries on this thread's session object list. */
+uint64_t spl_session_tracked_entries_debug(void) {
+    return (uint64_t)rt_core_session_heap_object_len;
+}
+
 /* I2: is `node` owned by the active module scope `module_id`? Anything else
  * (session, permanent, other scope) is a prune point. */
 static int core_adopt_module_owned(const RtCoreTransientNode* node, uint32_t module_id) {
@@ -6242,7 +6276,7 @@ int64_t rt_raw_f64_to_string(double v);
  * them. */
 static int64_t rt_core_format_array_like(RtCoreArray* array, int is_tuple);
 static int64_t rt_core_format_dict(RtCoreDict* dict);
-static int64_t rt_core_format_enum(RtCoreEnum* e);
+static int64_t rt_core_format_enum(RtCoreEnum* e, int64_t value);
 
 int64_t rt_to_string(int64_t value) {
     RtCoreString* s = rt_core_as_string(value);
@@ -6269,7 +6303,7 @@ int64_t rt_to_string(int64_t value) {
          * (no name metadata reaches the runtime -- see its comment); fall
          * through to the opaque <value:0x..> marker below rather than
          * return nil as if that were the formatted text. */
-        int64_t enum_str = rt_core_format_enum(agg_enum);
+        int64_t enum_str = rt_core_format_enum(agg_enum, value);
         if (enum_str != rt_core_nil()) return enum_str;
     }
 
@@ -6471,7 +6505,62 @@ void rt_enum_register_name(int32_t enum_id, int32_t discriminant, const uint8_t*
         memory_order_release, memory_order_relaxed);
 }
 
-static int64_t rt_core_format_enum(RtCoreEnum* e) {
+/* User-enum render functions, registered by codegen at the cold render
+ * sites (rt_enum_register_renderer; never next to rt_enum_new -- the FV2
+ * construction contract admits only rt_enum_new/_discriminant/_payload).
+ * Each is the compiler-generated `__enum_to_text_*` function of one enum:
+ * `fn(enum handle) -> text`, rendering every variant with its payload
+ * (`Shape::Circle(2.0)`). Keyed by enum id alone, which every instantiation
+ * of a generic enum shares, so codegen registers only the
+ * instantiation-free function. Lockless write-once table: a slot's key is
+ * claimed by CAS, its function published by a release CAS; first
+ * registration wins (every function registered for one id renders it the
+ * same way). Function addresses live in module text and are never freed. */
+#define RT_ENUM_RENDER_SLOTS 1024
+typedef int64_t (*RtEnumRenderFn)(int64_t);
+typedef struct RtEnumRenderSlot {
+    _Atomic uint64_t key;          /* enum_id + 1; 0 = empty */
+    _Atomic(RtEnumRenderFn) render;
+} RtEnumRenderSlot;
+SPL_BSS_SECTION("spl_enum_renderers") static RtEnumRenderSlot rt_enum_render_slots[RT_ENUM_RENDER_SLOTS];
+
+static RtEnumRenderSlot* rt_enum_render_find(uint64_t key, int claim) {
+    uint64_t h = key * 0x9E3779B97F4A7C15ull;
+    for (uint32_t i = 0; i < RT_ENUM_RENDER_SLOTS; i++) {
+        RtEnumRenderSlot* slot = &rt_enum_render_slots[(h + i) & (RT_ENUM_RENDER_SLOTS - 1)];
+        uint64_t cur = atomic_load_explicit(&slot->key, memory_order_acquire);
+        if (cur == key) return slot;
+        if (cur == 0) {
+            if (!claim) return NULL;
+            uint64_t expected = 0;
+            if (atomic_compare_exchange_strong_explicit(&slot->key, &expected, key,
+                    memory_order_acq_rel, memory_order_acquire)) {
+                return slot;
+            }
+            if (expected == key) return slot;
+        }
+    }
+    return NULL;
+}
+
+void rt_enum_register_renderer(int32_t enum_id, RtEnumRenderFn render) {
+    if (!render) return;
+    uint64_t key = (uint64_t)(uint32_t)enum_id + 1;
+    RtEnumRenderSlot* slot = rt_enum_render_find(key, 0);
+    if (slot && atomic_load_explicit(&slot->render, memory_order_acquire)) return;
+    slot = rt_enum_render_find(key, 1);
+    if (!slot) return;
+    RtEnumRenderFn expected = NULL;
+    atomic_compare_exchange_strong_explicit(&slot->render, &expected, render,
+        memory_order_release, memory_order_relaxed);
+}
+
+static RtEnumRenderFn rt_enum_renderer_of(int64_t enum_id) {
+    RtEnumRenderSlot* slot = rt_enum_render_find((uint64_t)(uint32_t)enum_id + 1, 0);
+    return slot ? atomic_load_explicit(&slot->render, memory_order_acquire) : NULL;
+}
+
+static int64_t rt_core_format_enum(RtCoreEnum* e, int64_t value) {
     int64_t id = (int64_t)e->enum_id;
     int64_t disc = (int64_t)e->discriminant;
     if (id == 1) {
@@ -6497,8 +6586,15 @@ static int64_t rt_core_format_enum(RtCoreEnum* e) {
         rt_string_builder_push(sb, rt_string_new((const uint8_t*)")", 1));
         return rt_string_builder_finish(sb);
     }
-    /* Custom user enum: use the codegen-registered name when present,
-     * otherwise fall through (caller treats rt_core_nil() as "not handled"). */
+    /* Custom user enum: the codegen-registered render function renders the
+     * variant with its payload; a result that is not text falls back. */
+    RtEnumRenderFn render = rt_enum_renderer_of(id);
+    if (render) {
+        int64_t rendered = render(value);
+        if (rt_core_as_string(rendered)) return rendered;
+    }
+    /* Else the codegen-registered name when present, otherwise fall through
+     * (caller treats rt_core_nil() as "not handled"). */
     uint64_t key = (((uint64_t)(uint32_t)id << 32) | (uint32_t)disc) + 1;
     RtEnumNameSlot* slot = rt_enum_name_find(key, 0);
     const uint8_t* name = slot ? atomic_load_explicit(&slot->name, memory_order_acquire) : NULL;
@@ -8412,13 +8508,29 @@ int8_t rt_is_some(int64_t value) {
  * doc/08_tracking/bug/native_codegen_dotq_true_on_empty_array_2026-09-13.md */
 int8_t rt_is_present(int64_t value) {
     if (rt_is_none(value)) return 0;
-    /* `Err(e).?` is absent, as in the Rust twin and the interpreter. */
+    /* `Err(e).?` is absent, `Ok(v).?` checks `v` (`Ok("")` absent), and an
+     * explicit `Option::Some("")` stays present, matching the interpreter. */
+    int is_explicit_some = 0;
+    int has_payload = 0;
+    int64_t payload = 0;
     RtCoreEnum* result = rt_core_as_enum(value);
-    if (result && rt_is_result_enum_id(result->enum_id) && rt_result_disc_is_err(result->discriminant)) return 0;
-    int64_t payload = rt_unwrap_or_self(value);
+    if (result) {
+        if (result->enum_id == RT_OPTION_ENUM_ID) {
+            is_explicit_some = 1;
+            payload = result->payload;
+            has_payload = 1;
+        } else if (rt_is_result_enum_id(result->enum_id)) {
+            if (rt_result_disc_is_err(result->discriminant)) return 0;
+            if (rt_result_disc_is_ok(result->discriminant)) {
+                payload = result->payload;
+                has_payload = 1;
+            }
+        }
+    }
+    if (!has_payload) payload = rt_unwrap_or_self(value);
     if (payload == rt_core_nil()) return 0;
     RtCoreString* s = rt_core_as_string(payload);
-    if (s) return s->len > 0;
+    if (s) return is_explicit_some || s->len > 0;
     RtCoreArray* a = rt_core_as_registered_array(payload);
     if (a) return a->len > 0;
     RtCoreDict* d = rt_core_as_dict(payload);
@@ -10382,6 +10494,9 @@ int64_t rt_net_http_plain_local_probe(void) {
 #endif
 #include "struct_alloc_registry_impl.h"
 
+#define STRUCT_TYPE_REGISTRY_HASH(ptr) rt_core_immortal_hash_ptr(ptr)
+#include "struct_type_registry_impl.h"
+
 static void rt_core_transient_raw_reclaim_batch(void** raws, size_t count) {
 #if defined(SIMPLE_RUNTIME_MEMORY_OWNER)
     /* The composed allocator may add hardening headers, quarantine, or
@@ -10392,6 +10507,7 @@ static void rt_core_transient_raw_reclaim_batch(void** raws, size_t count) {
     rt_struct_alloc_lock_acquire();
     for (size_t i = 0; i < count; i++) rt_struct_alloc_unregister_locked(raws[i]);
     rt_struct_alloc_lock_release();
+    rt_struct_type_unregister_batch((uint8_t**)raws, count);
     rt_persistent_raw_lock_acquire();
     if (rt_persistent_raw_cap != 0 && rt_persistent_raw_len != 0) {
         for (size_t i = 0; i < count; i++) rt_persistent_raw_unregister_locked(raws[i]);
@@ -10488,6 +10604,28 @@ void* rt_struct_alloc(int64_t size) {
         return NULL;
     }
     return ptr;
+}
+
+void* rt_struct_alloc_typed(int64_t size, int64_t type_id) {
+    if (size <= 0) return NULL;
+    void* ptr = rt_alloc(size);
+    if (ptr && type_id != 0) {
+        if (!rt_struct_type_register_ptr(ptr, (uint64_t)type_id)) {
+            rt_free(ptr);
+            return NULL;
+        }
+    }
+    return ptr;
+}
+
+int8_t rt_struct_check_type(int64_t value, int64_t expected_type_id) {
+    if (expected_type_id == 0) return 0;
+    if ((((uintptr_t)value) & (uintptr_t)7) != 1) return 0;
+    uintptr_t ptr = ((uintptr_t)value) & ~(uintptr_t)7;
+    if (ptr < 4096) return 0;
+    uint64_t actual_type_id = 0;
+    if (!rt_struct_type_lookup_ptr((void*)ptr, &actual_type_id)) return 0;
+    return actual_type_id == (uint64_t)expected_type_id ? 1 : 0;
 }
 
 int8_t rt_struct_receiver_valid(int64_t receiver, int64_t byte_offset, int64_t access_width) {
@@ -10640,6 +10778,7 @@ void* rt_realloc(void* ptr, int64_t size) {
 void rt_free(void* ptr) {
     if (!ptr) return;
     rt_struct_alloc_unregister(ptr);
+    rt_struct_type_unregister_ptr(ptr);
     rt_persistent_raw_unregister(ptr);
     if (rt_mem_guard_is_slot(ptr)) {
         rt_core_transient_raw_erase(ptr);
@@ -12662,26 +12801,29 @@ static void spl_pbkdf512_finish(uint64_t state[8], const uint8_t* data,
 }
 
 static void spl_pbkdf512_hmac(const uint64_t inner[8], const uint64_t outer[8],
-                             const uint8_t* data, size_t length, uint8_t out[64]) {
+                             const uint8_t* data, size_t length,
+                             size_t h_len, uint8_t out[64]) {
     uint64_t state[8];
     uint8_t digest[64];
     memcpy(state, inner, sizeof(state));
     spl_pbkdf512_finish(state, data, length, 128u, digest);
     memcpy(state, outer, sizeof(state));
-    spl_pbkdf512_finish(state, digest, sizeof(digest), 128u, out);
+    spl_pbkdf512_finish(state, digest, h_len, 128u, out);
     spl_pbkdf512_clear(state, sizeof(state));
     spl_pbkdf512_clear(digest, sizeof(digest));
 }
 
-int64_t rt_pbkdf2_hmac_sha512(int64_t password_value, int64_t salt_value,
-                             int64_t iterations, int64_t dk_len) {
+static int64_t spl_pbkdf2_hmac_sha2_512_family(
+        int64_t password_value, int64_t salt_value,
+        int64_t iterations, int64_t dk_len,
+        const uint64_t iv[8], size_t h_len) {
     int64_t password_len = rt_array_bytes_validate(password_value);
     int64_t salt_len = rt_array_bytes_validate(salt_value);
     if (password_len < 0 || salt_len < 0) return rt_core_nil();
     /* Preserve the Rust twin's nonpositive length/round semantics. Enforce
      * PBKDF2's four-byte block-index limit before allocating. */
     if (dk_len <= 0) return (int64_t)(uintptr_t)rt_byte_array_new_len(0);
-    if ((uint64_t)dk_len > (uint64_t)UINT32_MAX * 64u ||
+    if ((uint64_t)dk_len > (uint64_t)UINT32_MAX * (uint64_t)h_len ||
         (uint64_t)dk_len > SIZE_MAX || (uint64_t)password_len > SIZE_MAX ||
         (uint64_t)salt_len > SIZE_MAX - 4u) return rt_core_nil();
     uint32_t rounds = iterations <= 0 ? 1u :
@@ -12695,32 +12837,39 @@ int64_t rt_pbkdf2_hmac_sha512(int64_t password_value, int64_t salt_value,
     if (rt_array_bytes_copy_checked(password_value, password, password_len) != password_len ||
         rt_array_bytes_copy_checked(salt_value, salt, salt_len) != salt_len) goto cleanup;
     if (password_len > 128) {
-        memcpy(state, spl_pbkdf512_iv, sizeof(state));
-        spl_pbkdf512_finish(state, password, (size_t)password_len, 0, key_block);
+        uint8_t digest_buf[64];
+        memcpy(state, iv, sizeof(state));
+        spl_pbkdf512_finish(state, password, (size_t)password_len, 0, digest_buf);
+        memcpy(key_block, digest_buf, h_len);
+        spl_pbkdf512_clear(digest_buf, sizeof(digest_buf));
     } else if (password_len) {
         memcpy(key_block, password, (size_t)password_len);
     }
     for (unsigned i = 0; i < 128; ++i) key_block[i] ^= 0x36u;
-    memcpy(inner, spl_pbkdf512_iv, sizeof(inner));
+    memcpy(inner, iv, sizeof(inner));
     spl_sha512_compress(inner, key_block);
     for (unsigned i = 0; i < 128; ++i) key_block[i] ^= 0x36u ^ 0x5cu;
-    memcpy(outer, spl_pbkdf512_iv, sizeof(outer));
+    memcpy(outer, iv, sizeof(outer));
     spl_sha512_compress(outer, key_block);
     SplArray* array = rt_byte_array_new_len((uint64_t)dk_len);
     RtCoreArray* output = rt_core_array_ptr(array);
     if (!output || !output->data) goto cleanup;
     for (uint64_t offset = 0, block_index = 1; offset < (uint64_t)dk_len;
-         offset += 64u, ++block_index) {
+         offset += (uint64_t)h_len, ++block_index) {
         for (unsigned i = 0; i < 4; ++i)
             salt[(size_t)salt_len + i] = (uint8_t)(block_index >> (24u - 8u * i));
-        spl_pbkdf512_hmac(inner, outer, salt, (size_t)salt_len + 4u, u);
-        memcpy(accumulated, u, sizeof(u));
+        uint8_t u_full[64];
+        spl_pbkdf512_hmac(inner, outer, salt, (size_t)salt_len + 4u, h_len, u_full);
+        memcpy(u, u_full, h_len);
+        memcpy(accumulated, u_full, h_len);
         for (uint32_t round = 1; round < rounds; ++round) {
-            spl_pbkdf512_hmac(inner, outer, u, sizeof(u), u);
-            for (unsigned i = 0; i < 64; ++i) accumulated[i] ^= u[i];
+            spl_pbkdf512_hmac(inner, outer, u, h_len, h_len, u_full);
+            memcpy(u, u_full, h_len);
+            for (size_t i = 0; i < h_len; ++i) accumulated[i] ^= u[i];
         }
-        size_t count = (uint64_t)dk_len - offset < 64u ?
-            (size_t)((uint64_t)dk_len - offset) : 64u;
+        spl_pbkdf512_clear(u_full, sizeof(u_full));
+        size_t count = (uint64_t)dk_len - offset < (uint64_t)h_len ?
+            (size_t)((uint64_t)dk_len - offset) : h_len;
         memcpy((uint8_t*)output->data + (size_t)offset, accumulated, count);
     }
     result = (int64_t)(uintptr_t)array;
@@ -12734,6 +12883,191 @@ cleanup:
     spl_pbkdf512_clear(outer, sizeof(outer));
     spl_pbkdf512_clear(state, sizeof(state));
     return result;
+}
+
+int64_t rt_pbkdf2_hmac_sha512(int64_t password_value, int64_t salt_value,
+                             int64_t iterations, int64_t dk_len) {
+    return spl_pbkdf2_hmac_sha2_512_family(
+        password_value, salt_value, iterations, dk_len, spl_pbkdf512_iv, 64u);
+}
+
+int64_t rt_pbkdf2_hmac_sha384(int64_t password_value, int64_t salt_value,
+                             int64_t iterations, int64_t dk_len) {
+    SPL_RODATA_SECTION("spl_crypto_pbkdf384") static const uint64_t iv[8] = {
+        0xcbbb9d5dc1059ed8ull, 0x629a292a367cd507ull,
+        0x9159015a3070dd17ull, 0x152fecd8f70e5939ull,
+        0x67332667ffc00b31ull, 0x8eb44a8768581511ull,
+        0xdb0c2e0d64f98fa7ull, 0x47b5481dbefa4fa4ull
+    };
+    return spl_pbkdf2_hmac_sha2_512_family(
+        password_value, salt_value, iterations, dk_len, iv, 48u);
+}
+
+/* Native C twins for PBKDF2-HMAC-SHA-1 and PBKDF2-HMAC-SHA-256 (64-byte block
+ * hashes sharing a single parameterized HMAC/PBKDF2 driver). */
+static uint32_t spl_sha1_rotl(uint32_t value, unsigned shift) {
+    return (value << shift) | (value >> (32u - shift));
+}
+
+static void spl_sha1_compress(uint32_t state[8], const uint8_t block[64]) {
+    uint32_t w[80];
+    for (int i = 0; i < 16; i++) {
+        size_t off = (size_t)i * 4u;
+        w[i] = ((uint32_t)block[off] << 24) |
+               ((uint32_t)block[off + 1] << 16) |
+               ((uint32_t)block[off + 2] << 8) |
+               (uint32_t)block[off + 3];
+    }
+    for (int i = 16; i < 80; i++) {
+        w[i] = spl_sha1_rotl(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1u);
+    }
+    uint32_t a = state[0], b = state[1], c = state[2], d = state[3], e = state[4];
+    for (int i = 0; i < 80; i++) {
+        uint32_t f, k;
+        if (i < 20) {
+            f = (b & c) | ((~b) & d);
+            k = 0x5a827999u;
+        } else if (i < 40) {
+            f = b ^ c ^ d;
+            k = 0x6ed9eba1u;
+        } else if (i < 60) {
+            f = (b & c) | (b & d) | (c & d);
+            k = 0x8f1bbcdcu;
+        } else {
+            f = b ^ c ^ d;
+            k = 0xca62c1d6u;
+        }
+        uint32_t temp = spl_sha1_rotl(a, 5u) + f + e + k + w[i];
+        e = d; d = c; c = spl_sha1_rotl(b, 30u); b = a; a = temp;
+    }
+    state[0] += a; state[1] += b; state[2] += c; state[3] += d; state[4] += e;
+    spl_pbkdf512_clear(w, sizeof(w));
+}
+
+typedef void (*spl_hash64_compress_fn)(uint32_t state[8], const uint8_t block[64]);
+
+static void spl_pbkdf32_finish(
+        spl_hash64_compress_fn compress, uint32_t state[8],
+        const uint8_t* data, size_t length, uint64_t prefix,
+        size_t h_len, uint8_t out[32]) {
+    uint8_t block[128];
+    size_t offset = 0;
+    while (length - offset >= 64u) {
+        compress(state, data + offset);
+        offset += 64u;
+    }
+    size_t remaining = length - offset;
+    memset(block, 0, sizeof(block));
+    if (remaining) memcpy(block, data + offset, remaining);
+    block[remaining] = 0x80u;
+    size_t final_bytes = remaining < 56u ? 64u : 128u;
+    uint64_t bits = (prefix + (uint64_t)length) << 3;
+    for (unsigned i = 0; i < 8; ++i) {
+        block[final_bytes - 1u - i] = (uint8_t)(bits >> (8u * i));
+    }
+    compress(state, block);
+    if (final_bytes == 128u) compress(state, block + 64u);
+    for (size_t i = 0; i < h_len; ++i) {
+        out[i] = (uint8_t)(state[i / 4u] >> (24u - 8u * (unsigned)(i % 4u)));
+    }
+    spl_pbkdf512_clear(block, sizeof(block));
+}
+
+static void spl_pbkdf32_hmac(
+        spl_hash64_compress_fn compress,
+        const uint32_t inner[8], const uint32_t outer[8],
+        const uint8_t* data, size_t length, size_t h_len, uint8_t out[32]) {
+    uint32_t state[8];
+    uint8_t digest[32];
+    memcpy(state, inner, sizeof(state));
+    spl_pbkdf32_finish(compress, state, data, length, 64u, h_len, digest);
+    memcpy(state, outer, sizeof(state));
+    spl_pbkdf32_finish(compress, state, digest, h_len, 64u, h_len, out);
+    spl_pbkdf512_clear(state, sizeof(state));
+    spl_pbkdf512_clear(digest, sizeof(digest));
+}
+
+static int64_t spl_pbkdf2_hmac_32bit_family(
+        int64_t password_value, int64_t salt_value,
+        int64_t iterations, int64_t dk_len,
+        spl_hash64_compress_fn compress, const uint32_t iv[8], size_t h_len) {
+    int64_t password_len = rt_array_bytes_validate(password_value);
+    int64_t salt_len = rt_array_bytes_validate(salt_value);
+    if (password_len < 0 || salt_len < 0) return rt_core_nil();
+    if (dk_len <= 0) return (int64_t)(uintptr_t)rt_byte_array_new_len(0);
+    if ((uint64_t)dk_len > (uint64_t)UINT32_MAX * (uint64_t)h_len ||
+        (uint64_t)dk_len > SIZE_MAX || (uint64_t)password_len > SIZE_MAX ||
+        (uint64_t)salt_len > SIZE_MAX - 4u) return rt_core_nil();
+    uint32_t rounds = iterations <= 0 ? 1u :
+        ((uint64_t)iterations > UINT32_MAX ? UINT32_MAX : (uint32_t)iterations);
+    uint8_t* password = (uint8_t*)malloc(password_len ? (size_t)password_len : 1u);
+    uint8_t* salt = (uint8_t*)malloc((size_t)salt_len + 4u);
+    uint8_t key_block[64] = {0}, u[32], accumulated[32];
+    uint32_t inner[8], outer[8], state[8];
+    int64_t result = rt_core_nil();
+    if (!password || !salt) goto cleanup;
+    if (rt_array_bytes_copy_checked(password_value, password, password_len) != password_len ||
+        rt_array_bytes_copy_checked(salt_value, salt, salt_len) != salt_len) goto cleanup;
+    if (password_len > 64) {
+        memcpy(state, iv, sizeof(state));
+        spl_pbkdf32_finish(compress, state, password, (size_t)password_len, 0, h_len, key_block);
+    } else if (password_len) {
+        memcpy(key_block, password, (size_t)password_len);
+    }
+    for (unsigned i = 0; i < 64; ++i) key_block[i] ^= 0x36u;
+    memcpy(inner, iv, sizeof(inner));
+    compress(inner, key_block);
+    for (unsigned i = 0; i < 64; ++i) key_block[i] ^= 0x36u ^ 0x5cu;
+    memcpy(outer, iv, sizeof(outer));
+    compress(outer, key_block);
+    SplArray* array = rt_byte_array_new_len((uint64_t)dk_len);
+    RtCoreArray* output = rt_core_array_ptr(array);
+    if (!output || !output->data) goto cleanup;
+    for (uint64_t offset = 0, block_index = 1; offset < (uint64_t)dk_len;
+         offset += (uint64_t)h_len, ++block_index) {
+        for (unsigned i = 0; i < 4; ++i)
+            salt[(size_t)salt_len + i] = (uint8_t)(block_index >> (24u - 8u * i));
+        spl_pbkdf32_hmac(compress, inner, outer, salt, (size_t)salt_len + 4u, h_len, u);
+        memcpy(accumulated, u, h_len);
+        for (uint32_t round = 1; round < rounds; ++round) {
+            spl_pbkdf32_hmac(compress, inner, outer, u, h_len, h_len, u);
+            for (size_t i = 0; i < h_len; ++i) accumulated[i] ^= u[i];
+        }
+        size_t count = (uint64_t)dk_len - offset < (uint64_t)h_len ?
+            (size_t)((uint64_t)dk_len - offset) : h_len;
+        memcpy((uint8_t*)output->data + (size_t)offset, accumulated, count);
+    }
+    result = (int64_t)(uintptr_t)array;
+cleanup:
+    if (password) { spl_pbkdf512_clear(password, (size_t)password_len); free(password); }
+    if (salt) { spl_pbkdf512_clear(salt, (size_t)salt_len + 4u); free(salt); }
+    spl_pbkdf512_clear(key_block, sizeof(key_block));
+    spl_pbkdf512_clear(u, sizeof(u));
+    spl_pbkdf512_clear(accumulated, sizeof(accumulated));
+    spl_pbkdf512_clear(inner, sizeof(inner));
+    spl_pbkdf512_clear(outer, sizeof(outer));
+    spl_pbkdf512_clear(state, sizeof(state));
+    return result;
+}
+
+int64_t rt_pbkdf2_hmac_sha256(int64_t password_value, int64_t salt_value,
+                             int64_t iterations, int64_t dk_len) {
+    SPL_RODATA_SECTION("spl_crypto_pbkdf256") static const uint32_t iv[8] = {
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
+    };
+    return spl_pbkdf2_hmac_32bit_family(
+        password_value, salt_value, iterations, dk_len, rt_sha256_compress, iv, 32u);
+}
+
+int64_t rt_pbkdf2_hmac_sha1(int64_t password_value, int64_t salt_value,
+                           int64_t iterations, int64_t dk_len) {
+    SPL_RODATA_SECTION("spl_crypto_pbkdf1") static const uint32_t iv[8] = {
+        0x67452301u, 0xefcdab89u, 0x98badcfeu, 0x10325476u,
+        0xc3d2e1f0u, 0u, 0u, 0u
+    };
+    return spl_pbkdf2_hmac_32bit_family(
+        password_value, salt_value, iterations, dk_len, spl_sha1_compress, iv, 20u);
 }
 
 /* These helpers validate this translation unit's registered arrays. Static
@@ -13951,11 +14285,15 @@ int64_t rt_typed_bytes_u64_le_at(SplArray* a, int64_t idx) {
 int64_t rt_typed_bytes_u64_le_unchecked(SplArray* a, int64_t idx) {
     RtCoreArray* array = rt_core_array_ptr(a);
     if (!array) return 0;
+    if (array->flags & RT_CORE_ARRAY_FLAG_BYTES) {
+        const uint8_t* bytes = (const uint8_t*)array->data + idx;
+        uint64_t value = (uint64_t)rt__shared_read_u32_le(bytes);
+        value |= (uint64_t)rt__shared_read_u32_le(bytes + 4) << 32;
+        return (int64_t)value;
+    }
     uint64_t v = 0;
     for (int shift = 0; shift < 8; shift++) {
-        uint64_t byte = (array->flags & RT_CORE_ARRAY_FLAG_BYTES)
-            ? ((uint8_t*)array->data)[idx + shift]
-            : (uint64_t)(rt_core_as_int(((int64_t*)array->data)[idx + shift]) & 0xff);
+        uint64_t byte = (uint64_t)(rt_core_as_int(((int64_t*)array->data)[idx + shift]) & 0xff);
         v |= byte << (shift * 8);
     }
     return (int64_t)v;
@@ -22338,6 +22676,27 @@ int64_t* rt_process_run_with_limits_tuple(const char* cmd, uint64_t cmd_len, Spl
                                           int64_t max_procs) {
     return rt_process_result_to_tuple(rt_process_run_with_limits(
         cmd, cmd_len, args, timeout_ms, memory_bytes, cpu_seconds, max_fds, max_procs));
+}
+
+/* Raw 3-word tuple facade for rt_process_owned_v3_poll_value: returns
+ * rt_alloc'd [stdout_bytes, stderr_bytes, field_words] so pure-Simple LLVM and
+ * Cranelift tuple destructuring (loads at offsets 0/8/16) reads the three
+ * array handles instead of the SplArray header. */
+int64_t* rt_process_owned_v3_poll_tuple(int64_t handle, int64_t wait_ms,
+                                        int64_t stdout_capacity, int64_t stderr_capacity) {
+    SplArray* arr = rt_process_owned_v3_poll_value(handle, wait_ms,
+                                                   stdout_capacity, stderr_capacity);
+    if (!arr) return NULL;
+    int64_t* block = (int64_t*)rt_alloc(3 * (int64_t)sizeof(int64_t));
+    if (!block) {
+        rt_array_free(arr);
+        return NULL;
+    }
+    block[0] = rt_array_get(arr, 0);
+    block[1] = rt_array_get(arr, 1);
+    block[2] = rt_array_get(arr, 2);
+    rt_array_free(arr);
+    return block;
 }
 
 int64_t rt_file_read_bytes(const uint8_t* path_ptr, uint64_t path_len) {

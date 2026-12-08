@@ -1,6 +1,6 @@
 # native-build: default per-worker budget (26 GiB) refuses the per-file pool with 49 GB free
 
-- **Status:** fix-implemented-verification-pending (P3, bootstrap)
+- **Status: wait-verify
 - **Found:** 2026-11-09, Windows, `C:/dev/p3new/stage2new/stage2_new4.exe native-build src/app/mcp/main.spl` in a clean `origin/main` worktree.
 
 ## Observed
@@ -53,3 +53,7 @@ Re-verified all unit specs on Linux (`SIMPLE_LIB=src bin/simple test ... --mode=
 - `test/01_unit/app/cli/mir_shard_budget_admission_spec.spl`: `2/2` passed
 
 Live `native-build src/app/mcp/main.spl` CLI verification still requires a compiled self-hosted binary (interpreted `src/app/cli/native_build_main.spl` timed out at 90s during inventory decode under the Rust seed). Status remains `fix-implemented-verification-pending` in `doc/08_tracking/bug/db/native_build_default_worker_budget_26gib_refuses_pool_at_49gb_free_2026-11-09.sdn`.
+
+## 2026-12-08 ARM64 Linux verification (A3-V2)
+
+- **Status:** `wait-verify` — `native_build_49gb_pool_admission_spec.spl` 4/4 PASS and `file_worker_pool_per_file_price_spec.spl` 4/4 PASS; awaits live compiled self-hosted `native-build src/app/mcp/main.spl` CLI verification.

@@ -5,6 +5,7 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 Date: 2026-08-12
+Status: wait-verify (2026-12-08 ARM64 Linux audit: SkiaVulkanBackend rename, sample_host_mirror, and JIT fixtures confirmed in tree; gated on 8K 7680x4320 + SIMPLE_JIT_STRICT=1 verification and 2 distinct passing .spl specs)
 
 ## Status
 

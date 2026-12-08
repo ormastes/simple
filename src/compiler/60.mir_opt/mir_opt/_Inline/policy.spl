@@ -36,6 +36,7 @@ use compiler.mir.mir_data.*
 use compiler.mir.mir_data.*
 use compiler.mir.mir_instructions.{MirModule, MirFunction, MirBlock}
 use compiler.mir_opt.mod.{MirPass}
+use compiler.mir.mir_instruction_support.{BlockId, MirTerminator}
 use compiler.mir.mir_types.{LocalId}  # explicit: a glob is not an import-origin for surface projection
 use compiler.mir.mir_instruction_kinds.{MirInstKind}
 
@@ -129,7 +130,13 @@ impl InlineCostAnalyzer:
             return true
         if name.ends_with("_aes_sbox") or name.ends_with("_aes_rcon"):
             return true
-        if name.ends_with("_xxh64_rotl") or name.ends_with("_xxh64_round"):
+        if name.ends_with("_xxh64_rotl") or name.ends_with("_xxh64_round") or name.ends_with("_xxh64_merge_round"):
+            return true
+        if name.ends_with("_xxh64_load_u64_le") or name.ends_with("_xxh64_load_u32_le"):
+            return true
+        if name.ends_with("_xxh3_ld64") or name.ends_with("_xxh3_ld32"):
+            return true
+        if name.ends_with("_rotl64") or name.ends_with("_fold64") or name.ends_with("_xorshift"):
             return true
         if name.ends_with("rotate_left") or name.ends_with("rotate_right"):
             return true
@@ -138,6 +145,7 @@ impl InlineCostAnalyzer:
         false
 
     fn _has_explicit_always_inline_marker(func: MirFunction) -> bool:
+        func.is_inline or
         func.name.contains("@always_inline") or
         func.name.contains("#[always_inline]") or
         func.name.contains("always_inline") or
@@ -335,7 +343,175 @@ impl FunctionInliner:
             terminator: caller_block.terminator
         )]
 
+    fn guard_chain_blocks(callee: MirFunction) -> [MirBlock]:
+        """
+        Blocks of a straight-line callee whose only branches are abort guards.
+
+        Shape (the integer div/mod zero-divisor guard, todo 1099): starting at
+        the entry, each block either returns or ends in an `If` with exactly
+        one target that is a leaf block terminated by `Abort`; the other
+        target continues the chain. Every block of the callee must be used
+        exactly once. Returns [body0, trap0, body1, trap1, ..., bodyN], or []
+        when the callee has any other control flow.
+        """
+        val total = callee.blocks.len()
+        # A guard chain has one trap per guard plus the final body: odd, >= 3.
+        if total < 3 or total % 2 == 0:
+            return []
+        var by_id: Dict<i64, MirBlock> = {}
+        for block in callee.blocks:
+            if by_id.has(block.id.id):
+                return []
+            by_id[block.id.id] = block
+        var ordered: [MirBlock] = []
+        var used: Dict<i64, bool> = {}
+        var cur_id = callee.entry_block.id
+        while ordered.len() < total:
+            if used.has(cur_id) or not by_id.has(cur_id):
+                return []
+            val cur = by_id[cur_id]
+            if not self.can_inline_instructions(cur):
+                return []
+            used[cur_id] = true
+            ordered = ordered.push(cur)
+            match cur.terminator:
+                case Ret(_):
+                    if ordered.len() == total:
+                        return ordered
+                    return []
+                case If(_, then_, else_):
+                    if then_.id == else_.id or not by_id.has(then_.id) or not by_id.has(else_.id):
+                        return []
+                    val then_traps = self.is_abort_block(by_id[then_.id])
+                    val else_traps = self.is_abort_block(by_id[else_.id])
+                    if then_traps == else_traps:
+                        return []
+                    var trap_id = else_.id
+                    cur_id = then_.id
+                    if then_traps:
+                        trap_id = then_.id
+                        cur_id = else_.id
+                    if used.has(trap_id):
+                        return []
+                    used[trap_id] = true
+                    ordered = ordered.push(by_id[trap_id])
+                case _:
+                    return []
+        []
+
+    fn is_abort_block(block: MirBlock) -> bool:
+        match block.terminator:
+            case Abort(_): self.can_inline_instructions(block)
+            case _: false
+
+    me inline_guarded_call(
+        caller_block: MirBlock,
+        call_inst_idx: i64,
+        callee: MirFunction,
+        call_dest: LocalId?,
+        args: [MirOperand],
+        next_block_id: i64
+    ) -> [MirBlock]:
+        """
+        Inline a guard-chain callee (see guard_chain_blocks) by splitting the
+        caller block at each guard.
+
+        Returns [head, trap0, cont0, trap1, ..., tail]: `head` keeps the caller
+        block id, so every predecessor edge stays valid; the other blocks take
+        the consecutive fresh ids next_block_id, next_block_id + 1, ...; `tail`
+        carries the instructions after the call and the caller's terminator.
+        The traps are copied, so a zero divisor still aborts. Returns
+        [caller_block] unchanged on refusal.
+        """
+        self.local_map = {}
+        self.generated_locals = []
+        if inline_requires_short_scope_mapping(callee):
+            return [caller_block]
+        val ordered = self.guard_chain_blocks(callee)
+        if ordered.len() < 3:
+            return [caller_block]
+
+        var open_id = caller_block.id
+        var open_label = caller_block.label
+        var open_insts: [MirInst] = []
+        var i = 0
+        while i < call_inst_idx:
+            open_insts = open_insts.push(caller_block.instructions[i])
+            i = i + 1
+
+        # Bind parameter locals to caller operands, materializing constants.
+        for local in callee.locals:
+            match local.kind:
+                case Arg(param_idx):
+                    if param_idx < args.len():
+                        val bound = self.bind_argument(local, args[param_idx])
+                        self.local_map[local.id.id] = bound.local
+                        if bound.inst.?:
+                            open_insts = open_insts.push(bound.inst.unwrap())
+                    else:
+                        self.local_map[local.id.id] = self.fresh_local_like(local)
+                case _:
+                    self.local_map[local.id.id] = self.fresh_local_like(local)
+
+        var result: [MirBlock] = []
+        var step = 0
+        while step + 2 < ordered.len():
+            val body_block = ordered[step]
+            val trap_block = ordered[step + 1]
+            for inst in body_block.instructions:
+                open_insts = open_insts.push(self.rename_instruction(inst))
+            val trap_id = BlockId(id: next_block_id + step)
+            val cont_id = BlockId(id: next_block_id + step + 1)
+            match body_block.terminator:
+                case If(cond, then_, _):
+                    val cond_op = self.rename_operand(cond)
+                    var guard = MirTerminator.If(cond_op, cont_id, trap_id)
+                    if then_.id == trap_block.id.id:
+                        guard = MirTerminator.If(cond_op, trap_id, cont_id)
+                    result = result.push(MirBlock(id: open_id, label: open_label, instructions: open_insts, terminator: guard))
+                case _:
+                    return [caller_block]
+            var trap_insts: [MirInst] = []
+            for inst in trap_block.instructions:
+                trap_insts = trap_insts.push(self.rename_instruction(inst))
+            result = result.push(MirBlock(id: trap_id, label: trap_block.label, instructions: trap_insts, terminator: trap_block.terminator))
+            open_id = cont_id
+            open_label = ordered[step + 2].label
+            open_insts = []
+            step = step + 2
+
+        val last_block = ordered[ordered.len() - 1]
+        for inst in last_block.instructions:
+            open_insts = open_insts.push(self.rename_instruction(inst))
+        match last_block.terminator:
+            case Ret(ret_op):
+                if call_dest.? and ret_op.?:
+                    val ret_operand = self.rename_operand(ret_op.unwrap())
+                    match ret_operand.kind:
+                        case Copy(src):
+                            open_insts = open_insts.push(MirInst(kind: MirInstKind.Copy(call_dest.unwrap(), src), span: None))
+                        case Move(src):
+                            open_insts = open_insts.push(MirInst(kind: MirInstKind.Move(call_dest.unwrap(), src), span: None))
+                        case Const(cv, ct):
+                            open_insts = open_insts.push(MirInst(kind: MirInstKind.Const(call_dest.unwrap(), cv, ct), span: None))
+            case _: ()
+
+        i = call_inst_idx + 1
+        while i < caller_block.instructions.len():
+            open_insts = open_insts.push(caller_block.instructions[i])
+            i = i + 1
+
+        self.inlined_count = self.inlined_count + 1
+        result.push(MirBlock(id: open_id, label: open_label, instructions: open_insts, terminator: caller_block.terminator))
+
     fn can_inline_block(block: MirBlock) -> bool:
+        if not self.can_inline_instructions(block):
+            return false
+        match block.terminator:
+            case Ret(_): true
+            case _: false
+
+    fn can_inline_instructions(block: MirBlock) -> bool:
         for inst in block.instructions:
             match inst.kind:
                 case Const(_, _, _): ()
@@ -361,9 +537,7 @@ impl FunctionInliner:
                 case DecisionProbe(_, _, _, _, _, _): return false
                 case ConditionProbe(_, _, _, _, _, _, _, _): return false
                 case _: return false
-        match block.terminator:
-            case Ret(_): true
-            case _: false
+        true
 
     me bind_argument(local: MirLocal, arg: MirOperand) -> InlineArgBinding:
         match arg.kind:

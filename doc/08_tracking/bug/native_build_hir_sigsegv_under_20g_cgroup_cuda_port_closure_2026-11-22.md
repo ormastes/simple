@@ -177,3 +177,8 @@ Verified with `cargo test -p simple-runtime --lib transient_scope -- --nocapture
 - `borrowed_session_slot_free_no_longer_owns_freed_object`
 - `object_free_unregisters_and_untracks_from_scope`
 - `closure_free_unregisters_and_untracks_from_scope`
+
+## Addendum 2026-12-08 (lane goal-a2-v6)
+
+- Confirmed `super::collections::transient_untrack_freed_addr` present in `src/compiler_rust/runtime/src/value/heap.rs:576,611,648` alongside cross-thread/borrowed-slot/raw-dealloc fixes in `collections.rs` and `objects.rs`.
+- Status remains `fix-implemented-verification-pending` (`wait-verify`): requires Stage 2 producer rebuild embedding the updated Rust runtime and running the 8G warm-cache CUDA port closure `native-build` past HIR 82/514.

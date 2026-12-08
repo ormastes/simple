@@ -2203,7 +2203,8 @@ impl MirLowering:
                         # Not only a syntactic place read: any initializer whose
                         # result IS an existing binding's local (e.g. a `do:` block
                         # whose tail is `a`) must be copied, never aliased.
-                        val alias_reads_existing_record = struct_sym != None and (mir_expr_kind_may_alias_place(let_init.kind) or self.local_is_symbol_bound(init_local))
+                        val elide_for_destr_copy = self.for_destructure_elided_syms.get(symbol_value_id) ?? false
+                        val alias_reads_existing_record = struct_sym != None and not elide_for_destr_copy and (mir_expr_kind_may_alias_place(let_init.kind) or self.local_is_symbol_bound(init_local))
                         val struct_copy = if struct_is_place_iso or initializer_is_short:
                             None
                         else:
@@ -3651,6 +3652,61 @@ impl MirLowering:
                 self.builder = b_push
         Some(arr_local)
 
+    me lower_packed_u8_array_lit_v1(value: HirExpr, declared: HirType) -> LocalId?:
+        """An array literal (or `[]`) flowing into a slot DECLARED `[u8]`
+        builds packed byte storage (`RT_CORE_ARRAY_FLAG_BYTES`): one
+        `rt_byte_array_new` allocation plus one `rt_typed_bytes_u8_push` per
+        element, avoiding 8-byte tagged slots and 8-slot gather loads."""
+        if not self.packed_f64_lane_target_v1():
+            return None
+        var element_hir = declared
+        match declared.kind:
+            case HirTypeKind.Array(element, _):
+                val elem_mir = self.lower_type(element)
+                match elem_mir.kind:
+                    case MirTypeKind.U8:
+                        element_hir = element
+                    case _:
+                        return None
+            case _:
+                return None
+        var literal_elements: [HirExpr] = []
+        match value.kind:
+            case HirExprKind.ArrayLit(elements, _):
+                literal_elements = elements
+            case _:
+                return None
+        val u8_type = MirType(kind: MirTypeKind.U8)
+        val array_type = MirType(kind: MirTypeKind.Array(u8_type, literal_elements.len()))
+        val init_cap = if literal_elements.len() > 0: literal_elements.len() else: 16
+        var b_new = self.builder
+        val capacity = b_new.emit_const_int(init_cap)
+        val new_call = b_new.emit_call(MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_byte_array_new"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: array_type, is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime), [mir_operand_copy(capacity)], array_type)
+        val arr_local = new_call ?? b_new.new_temp(array_type)
+        self.builder = b_new
+        self.runtime_array_locals[arr_local.id] = true
+        self.runtime_elem_value_type[arr_local.id] = u8_type
+        self.mark_runtime_value_local(arr_local.id)
+        self.remember_local_hir_type(arr_local.id,
+            HirType(kind: HirTypeKind.Array(element_hir, None), span: element_hir.span), 0, 0)
+        if literal_elements.len() > 0:
+            val push_op = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_typed_bytes_u8_push"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.ptr(u8_type, false), MirType.i64()], return_type: MirType(kind: MirTypeKind.I8), is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime)
+            for element_value in literal_elements:
+                var element_local = self.lower_expr(element_value)
+                if self.is_runtime_value_local(element_local.id):
+                    element_local = self.decode_runtime_value(element_local, u8_type)
+                var b_push = self.builder
+                val elem_i64 = b_push.emit_cast(mir_operand_copy(element_local), MirType.i64())
+                b_push.emit_call(push_op, [mir_operand_copy(arr_local), mir_operand_copy(elem_i64)], MirType(kind: MirTypeKind.I8))
+                self.builder = b_push
+        Some(arr_local)
+
     me lower_expr_for_slot(source_value: HirExpr, declared: HirType) -> LocalId:
         """Lower `value` for a slot of DECLARED type `declared` (annotated
         binding, parameter, return type).
@@ -3673,6 +3729,8 @@ impl MirLowering:
                 return float_literal
             if val packed_f64_literal = self.lower_packed_f64_array_lit_v1(value, declared):
                 return packed_f64_literal
+            if val packed_u8_literal = self.lower_packed_u8_array_lit_v1(value, declared):
+                return packed_u8_literal
         if value != None and declared != None:
             match declared.kind:
                 case HirTypeKind.Function(_, _, _):
@@ -6944,8 +7002,20 @@ impl MirLowering:
                         array_iter_local = self.option_payload_or_self(collection_local)
                     case _: ()
 
+        var collection_sym_id: i64 = -1
+        if not optional_array_payload:
+            match iter.kind:
+                case HirExprKind.Var(sym): collection_sym_id = sym.id
+                case HirExprKind.NamedVar(sym, _): collection_sym_id = sym.id
+                case HirExprKind.MethodCall(enum_receiver, enum_method, enum_args, _):
+                    if enum_method == "enumerate" and enum_args.len() == 0:
+                        match enum_receiver.kind:
+                            case HirExprKind.Var(sym): collection_sym_id = sym.id
+                            case HirExprKind.NamedVar(sym, _): collection_sym_id = sym.id
+                            case _: ()
+                case _: ()
         if self.local_is_runtime_array(collection_local) or ((collection_is_erased_word or array_iter_local.id != collection_local.id) and element_type_from_hir):
-            return self.lower_for_array_indexed(var_, array_iter_local, element_type, body, source_span, declared_element_type, erased_element_hir)
+            return self.lower_for_array_indexed(var_, array_iter_local, element_type, body, source_span, declared_element_type, erased_element_hir, collection_sym_id)
 
         # Erased-collection lane: `for x in v` where v's declared type is the
         # type-erasure slot (`Any` / `Optional(Any)` — the JSON facade's `any?`
@@ -6997,7 +7067,7 @@ impl MirLowering:
                 self.builtin_dict_entry_field_type(dict_value_hir, entry_value_mir)
             ]
             val native_entries = self.builtin_dict_entries_array(collection_local, entry_fields)
-            return self.lower_for_array_indexed(var_, native_entries, MirType(kind: MirTypeKind.Tuple(entry_fields)), body, source_span, None, None)
+            return self.lower_for_array_indexed(var_, native_entries, MirType(kind: MirTypeKind.Tuple(entry_fields)), body, source_span, None, None, collection_sym_id)
 
         # Non-array iterable: no supported lowering (#143). Fail loudly.
         # Diagnostics: `body.span` is frequently (0,0) on this pipeline, which
@@ -7061,7 +7131,8 @@ impl MirLowering:
         body: HirBlock,
         source_span: Span,
         declared_element_type: HirType?,
-        erased_element_hir: HirType?
+        erased_element_hir: HirType?,
+        collection_sym_id: i64 = -1
     ) -> LocalId:
         """Lower `for x in arr` over a runtime array as a counted index loop.
 
@@ -7218,14 +7289,14 @@ impl MirLowering:
         var loop_var = b_bind.new_local(None, binding_element_type, LocalKind.Var)
         b_bind.emit_copy(loop_var, decoded_elem)
         self.builder = b_bind
+        val loop_var_id = mir_stmt_symbol_id_value(var_)
         # Structs are value types (Bug #177): the element is a PLACE read of
-        # the array's storage, so bind a private by-value copy. Classes and
-        # primitives are skipped inside maybe_copy_struct_value. Per-iteration
-        # cost is confined to struct elements.
-        if for_has_real_struct_name:
+        # the array's storage, so bind a private by-value copy unless the loop
+        # variable is read-only/non-escaping and the collection is unmutated
+        # in `body` (for_loop_struct_copy_per_iteration_alloc_2026-11-05).
+        if for_has_real_struct_name and not self.rsf_for_loop_struct_copy_elidable_v1(body, loop_var_id, collection_sym_id, fesn):
             if val elem_copy = self.maybe_copy_struct_value(loop_var, fesn, true):
                 loop_var = elem_copy
-        val loop_var_id = mir_stmt_symbol_id_value(var_)
         if loop_var_id < 0:
             self.error_fatal("for loop variable has no resolved symbol", Some(body.span))
         else:
@@ -7259,11 +7330,22 @@ impl MirLowering:
             self.remember_array_index_projection_provenance(collection_local, loop_var)
 
         # Lower the loop body
+        var elided_destr_syms: [i64] = []
+        var saved_destr_elided: [bool] = []
+        if not for_has_real_struct_name and collection_sym_id >= 0 and loop_var_id >= 0:
+            elided_destr_syms = self.rsf_collect_for_destructure_elidable_syms_v1(body, loop_var_id, collection_sym_id)
+            for dsid in elided_destr_syms:
+                saved_destr_elided.push(self.for_destructure_elided_syms.get(dsid) ?? false)
+                self.for_destructure_elided_syms[dsid] = true
         val pre_loop_local_limit = self.builder.next_local_id
         val pre_loop_tagged = self.snapshot_tagged_text_locals()
         val pre_loop_rv = self.snapshot_runtime_value_local_ids()
         val pre_loop_decoded_text_opt = self.snapshot_decoded_text_option_locals()
         val for_arr_body_val = self.lower_block(body)
+        var dsi = 0
+        while dsi < elided_destr_syms.len():
+            self.for_destructure_elided_syms[elided_destr_syms[dsi]] = saved_destr_elided[dsi]
+            dsi = dsi + 1
         self.maybe_free_discarded_block_value_v1(body, for_arr_body_val)
         self.intersect_pre_branch_representation_marks(pre_loop_local_limit, pre_loop_tagged, pre_loop_rv, pre_loop_decoded_text_opt)
 

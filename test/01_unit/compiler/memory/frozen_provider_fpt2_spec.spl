@@ -1,0 +1,409 @@
+use std.spec
+use std.common.crypto.sha256.{sha256_text}
+use std.common.text_bytes.{text_to_utf8_bytes, bytes_to_text, utf8_bytes_valid}
+use std.nogc_sync_mut.io.read_only_file_view.{
+    PersistentMappedFileViewV1, ReadOnlyFileViewErrorV1}
+use compiler.hir.frozen_provider_mmap_v1.{
+    FPT1_MAGIC_U32_LE_V1, FPT2_MAGIC_U32_LE_V1, FPT2_HEADER_BYTES_V1,
+    FrozenProviderMmapPortV1,
+    frozen_provider_mmap_port_custom_v1, frozen_provider_mmap_port_custom_v2,
+    frozen_provider_mmap_attach_v1, frozen_provider_mmap_read_slice_v1,
+    frozen_provider_mmap_read_u32_le_v1, frozen_provider_mmap_read_u64_le_v1,
+    frozen_provider_mmap_read_utf8_v1, frozen_provider_mmap_verify_fpt2_trailer_v1,
+    frozen_provider_mmap_detach_v1, frozen_provider_mmap_stats_sdn_v1}
+use compiler.hir.frozen_provider_table_v1.{
+    FPT_DECL_FN, FPT_DECL_STRUCT, FPT_DECL_CLASS,
+    FPT2_TYPE_PRIM, FPT2_TYPE_FN, FPT2_TYPE_STRUCT,
+    FPT2_LAYOUT_FIELD, FPT2_LAYOUT_HEADER,
+    ProviderDeclInputV1, FrozenProviderArtifactV1,
+    Fpt2TypeNodeInputV1, Fpt2LayoutNodeInputV1, Fpt2DeclInputV1, Fpt2ModuleInputV1,
+    frozen_provider_builder_new_v1, frozen_provider_builder_add_v1,
+    frozen_provider_seal_v1, frozen_provider_decode_validated_v1,
+    frozen_provider_fpt2_encode_pack_v1, frozen_provider_fpt2_decode_validated_v1,
+    frozen_provider_fpt2_attach_artifact_v1, frozen_provider_fpt2_lookup_module_v1,
+    frozen_provider_fpt2_lookup_decl_v1, frozen_provider_fpt2_load_inline_body_mmap_v1,
+    frozen_provider_store_new_v1, frozen_provider_publish_v1,
+    frozen_provider_pin_v1, frozen_provider_retire_pin_v1,
+    frozen_provider_evict_unpinned_mmap_v1}
+
+var _mem_backing: [u8] = []
+var _mem_closed_count: i64 = 0
+
+fn _mem_open(root: text, rel: text) -> Result<PersistentMappedFileViewV1, ReadOnlyFileViewErrorV1>:
+    if rel == "missing.fpt2":
+        return Err(ReadOnlyFileViewErrorV1.open_failed)
+    Ok(PersistentMappedFileViewV1(map_handle: 77, size: _mem_backing.len(), open: true))
+
+fn _mem_size(view: PersistentMappedFileViewV1) -> i64:
+    _mem_backing.len()
+
+fn _mem_read_u32_le(view: PersistentMappedFileViewV1, off: u64) -> Result<i64, ReadOnlyFileViewErrorV1>:
+    val o = off.to_i64()
+    if o < 0 or o + 4 > _mem_backing.len():
+        return Err(ReadOnlyFileViewErrorV1.invalid_range)
+    val b0 = _mem_backing[o] as i64
+    val b1 = _mem_backing[o + 1] as i64
+    val b2 = _mem_backing[o + 2] as i64
+    val b3 = _mem_backing[o + 3] as i64
+    Ok(b0 + (b1 << 8) + (b2 << 16) + (b3 << 24))
+
+fn _mem_read_u64_le(view: PersistentMappedFileViewV1, off: u64) -> Result<i64, ReadOnlyFileViewErrorV1>:
+    val o = off.to_i64()
+    if o < 0 or o + 8 > _mem_backing.len():
+        return Err(ReadOnlyFileViewErrorV1.invalid_range)
+    var v: i64 = 0
+    var i = 7
+    while i >= 0:
+        v = (v << 8) + (_mem_backing[o + i] as i64)
+        i = i - 1
+    Ok(v)
+
+fn _mem_read_slice(view: PersistentMappedFileViewV1, off: u64, length: u64) -> Result<[u8], ReadOnlyFileViewErrorV1>:
+    val o = off.to_i64()
+    val l = length.to_i64()
+    if o < 0 or l < 0 or o + l > _mem_backing.len():
+        return Err(ReadOnlyFileViewErrorV1.invalid_range)
+    var out: [u8] = []
+    var i = 0
+    while i < l:
+        out.push(_mem_backing[o + i])
+        i = i + 1
+    Ok(out)
+
+fn _mem_read_utf8(view: PersistentMappedFileViewV1, off: u64, length: u64) -> Result<text, ReadOnlyFileViewErrorV1>:
+    val o = off.to_i64()
+    val l = length.to_i64()
+    if o < 0 or l < 0 or o + l > _mem_backing.len():
+        return Err(ReadOnlyFileViewErrorV1.invalid_range)
+    var out: [u8] = []
+    var i = 0
+    while i < l:
+        out.push(_mem_backing[o + i])
+        i = i + 1
+    if not utf8_bytes_valid(out):
+        return Err(ReadOnlyFileViewErrorV1.invalid_range)
+    Ok(bytes_to_text(out))
+
+fn _mem_close(view: PersistentMappedFileViewV1) -> bool:
+    _mem_closed_count = _mem_closed_count + 1
+    true
+
+fn _mem_port_v2() -> FrozenProviderMmapPortV1:
+    frozen_provider_mmap_port_custom_v2(
+        _mem_open, _mem_size, _mem_read_u32_le, _mem_read_slice, _mem_close,
+        _mem_read_u64_le, _mem_read_utf8
+    )
+
+fn _copy_bytes(src: [u8]) -> [u8]:
+    var out: [u8] = []
+    for b in src:
+        out.push(b)
+    out
+
+fn _make_fpt1_sample(gen_id: i64) -> FrozenProviderArtifactV1:
+    var b = frozen_provider_builder_new_v1("std.io", "x86_64-linux")
+    b = frozen_provider_builder_add_v1(b, ProviderDeclInputV1(
+        name: "read", kind: FPT_DECL_FN, is_public: true, is_inline: false,
+        signature_digest: "sig-read-v1", abi_digest: "abi-c-v1",
+        body_digest: "body-read-v1", inline_body_bytes: []
+    )).unwrap()
+    b = frozen_provider_builder_add_v1(b, ProviderDeclInputV1(
+        name: "fast_byte", kind: FPT_DECL_FN, is_public: true, is_inline: true,
+        signature_digest: "sig-fast-v1", abi_digest: "abi-c-v1",
+        body_digest: "bdig-fast", inline_body_bytes: text_to_utf8_bytes("ret 42")
+    )).unwrap()
+    frozen_provider_seal_v1(b, gen_id).unwrap()
+
+fn _make_fpt2_corpus() -> [Fpt2ModuleInputV1]:
+    val mod_io = Fpt2ModuleInputV1(
+        provider_id: "std.io",
+        variant_digest: "x86_64-linux-release",
+        decls: [
+            Fpt2DeclInputV1(
+                base: ProviderDeclInputV1(
+                    name: "write_all", kind: FPT_DECL_FN, is_public: true, is_inline: false,
+                    signature_digest: "sig-write-all", abi_digest: "abi-c-v1",
+                    body_digest: "body-write-all", inline_body_bytes: []
+                ),
+                type_nodes: [
+                    Fpt2TypeNodeInputV1(type_tag: FPT2_TYPE_FN, flags: 1, name: "fn(i64) -> bool", param_start: 1, param_count: 1),
+                    Fpt2TypeNodeInputV1(type_tag: FPT2_TYPE_PRIM, flags: 0, name: "i64", param_start: 0, param_count: 0)
+                ],
+                layout_nodes: []
+            ),
+            Fpt2DeclInputV1(
+                base: ProviderDeclInputV1(
+                    name: "Buffer", kind: FPT_DECL_STRUCT, is_public: true, is_inline: false,
+                    signature_digest: "sig-buffer", abi_digest: "abi-c-v1",
+                    body_digest: "body-buffer", inline_body_bytes: []
+                ),
+                type_nodes: [
+                    Fpt2TypeNodeInputV1(type_tag: FPT2_TYPE_STRUCT, flags: 0, name: "Buffer", param_start: 0, param_count: 2)
+                ],
+                layout_nodes: [
+                    Fpt2LayoutNodeInputV1(layout_kind: FPT2_LAYOUT_HEADER, ordinal_or_slot: 0, name: "Buffer", byte_offset_or_tag: 8, byte_size_or_type_idx: 16),
+                    Fpt2LayoutNodeInputV1(layout_kind: FPT2_LAYOUT_FIELD, ordinal_or_slot: 0, name: "ptr", byte_offset_or_tag: 0, byte_size_or_type_idx: 0),
+                    Fpt2LayoutNodeInputV1(layout_kind: FPT2_LAYOUT_FIELD, ordinal_or_slot: 1, name: "len", byte_offset_or_tag: 8, byte_size_or_type_idx: 0)
+                ]
+            ),
+            Fpt2DeclInputV1(
+                base: ProviderDeclInputV1(
+                    name: "fast_byte", kind: FPT_DECL_FN, is_public: true, is_inline: true,
+                    signature_digest: "sig-fast-byte", abi_digest: "abi-c-v1",
+                    body_digest: "body-fast-byte", inline_body_bytes: text_to_utf8_bytes("inline-hir-bytes")
+                ),
+                type_nodes: [
+                    Fpt2TypeNodeInputV1(type_tag: FPT2_TYPE_PRIM, flags: 0, name: "u8", param_start: 0, param_count: 0)
+                ],
+                layout_nodes: []
+            )
+        ]
+    )
+    val mod_math = Fpt2ModuleInputV1(
+        provider_id: "std.math",
+        variant_digest: "x86_64-linux-release",
+        decls: [
+            Fpt2DeclInputV1(
+                base: ProviderDeclInputV1(
+                    name: "Vec2", kind: FPT_DECL_CLASS, is_public: true, is_inline: false,
+                    signature_digest: "sig-vec2", abi_digest: "abi-c-v1",
+                    body_digest: "body-vec2", inline_body_bytes: []
+                ),
+                type_nodes: [
+                    Fpt2TypeNodeInputV1(type_tag: FPT2_TYPE_STRUCT, flags: 0, name: "Vec2", param_start: 0, param_count: 2)
+                ],
+                layout_nodes: [
+                    Fpt2LayoutNodeInputV1(layout_kind: FPT2_LAYOUT_FIELD, ordinal_or_slot: 0, name: "x", byte_offset_or_tag: 0, byte_size_or_type_idx: 0),
+                    Fpt2LayoutNodeInputV1(layout_kind: FPT2_LAYOUT_FIELD, ordinal_or_slot: 1, name: "y", byte_offset_or_tag: 8, byte_size_or_type_idx: 0)
+                ]
+            )
+        ]
+    )
+    [mod_io, mod_math]
+
+describe "FPT1 backwards compatibility and FPT2 interface-HIR arenas":
+    it "preserves FPT1 roundtrip, error codes, and 5-arg custom port attach":
+        val fpt1 = _make_fpt1_sample(3)
+        val dec = frozen_provider_decode_validated_v1(fpt1.encoded_bytes)
+        expect(dec.is_ok()).to_equal(true)
+        expect(dec.unwrap().rows.len()).to_equal(2)
+
+        var trunc: [u8] = []
+        var i = 0
+        while i < 20:
+            trunc.push(fpt1.encoded_bytes[i])
+            i = i + 1
+        expect(frozen_provider_decode_validated_v1(trunc).unwrap_err()).to_equal("truncated-header")
+
+        var bad_magic = _copy_bytes(fpt1.encoded_bytes)
+        bad_magic[0] = 0x58u8
+        expect(frozen_provider_decode_validated_v1(bad_magic).unwrap_err()).to_equal("invalid-magic")
+
+        _mem_backing = _copy_bytes(fpt1.encoded_bytes)
+        val port1 = frozen_provider_mmap_port_custom_v1(
+            _mem_open, _mem_size, _mem_read_u32_le, _mem_read_slice, _mem_close)
+        val att1 = frozen_provider_mmap_attach_v1(port1, "cas", "p.fpt", "std.io", 3, fpt1.content_digest)
+        expect(att1.ok).to_equal(true)
+        expect(att1.handle.format_version).to_equal(1)
+        expect(frozen_provider_mmap_read_u32_le_v1(port1, att1.handle, 0u64).unwrap()).to_equal(FPT1_MAGIC_U32_LE_V1)
+        val detached1 = frozen_provider_mmap_detach_v1(port1, att1.handle)
+        expect(detached1.open).to_equal(false)
+
+    it "encodes, validates, attaches zero-heap-copy, and binary-searches FPT2 interface-HIR arenas":
+        val enc_res = frozen_provider_fpt2_encode_pack_v1(_make_fpt2_corpus(), 7)
+        expect(enc_res.is_ok()).to_equal(true)
+        val slab = enc_res.unwrap()
+        expect(slab.len() >= FPT2_HEADER_BYTES_V1 + 64).to_equal(true)
+
+        val dec = frozen_provider_fpt2_decode_validated_v1(slab)
+        expect(dec.is_ok()).to_equal(true)
+        val decoded_art = dec.unwrap()
+        expect(decoded_art.generation).to_equal(7)
+
+        _mem_backing = _copy_bytes(slab)
+        _mem_closed_count = 0
+        val port = _mem_port_v2()
+        val art_res = frozen_provider_fpt2_attach_artifact_v1(
+            port, "cas", "pack.fpt2", "pack-0", 7, decoded_art.content_digest, true)
+        expect(art_res.is_ok()).to_equal(true)
+        val art = art_res.unwrap()
+        expect(art.encoded_bytes.len()).to_equal(0)
+        expect(art.rows.len()).to_equal(0)
+        expect(art.mapped_handle.is_some()).to_equal(true)
+
+        val h = art.mapped_handle.unwrap()
+        expect(h.format_version).to_equal(2)
+        expect(h.module_count).to_equal(2)
+        expect(h.decl_row_count).to_equal(4)
+        expect(h.mod_dir_off % 64).to_equal(0)
+        expect(h.decl_table_off % 64).to_equal(0)
+        expect(h.type_arena_off % 64).to_equal(0)
+        expect(h.layout_arena_off % 64).to_equal(0)
+        expect(h.str_pool_off % 64).to_equal(0)
+        expect(h.body_section_off % 64).to_equal(0)
+        expect(frozen_provider_mmap_read_u32_le_v1(port, h, 0u64).unwrap()).to_equal(FPT2_MAGIC_U32_LE_V1)
+        expect(frozen_provider_mmap_read_u64_le_v1(port, h, 0u64).unwrap() > 0).to_equal(true)
+        expect(frozen_provider_mmap_read_utf8_v1(port, h, 0u64, 4u64).unwrap()).to_equal("FPT2")
+        expect(frozen_provider_mmap_verify_fpt2_trailer_v1(port, h).unwrap()).to_equal(decoded_art.content_digest)
+
+        val mod_io = frozen_provider_fpt2_lookup_module_v1(port, h, "std.io")
+        expect(mod_io.is_ok()).to_equal(true)
+        expect(mod_io.unwrap().decl_count).to_equal(3)
+
+        val buf_decl = frozen_provider_fpt2_lookup_decl_v1(port, h, "std.io", "Buffer")
+        expect(buf_decl.is_ok()).to_equal(true)
+        val bd = buf_decl.unwrap()
+        expect(bd.decl.kind).to_equal(FPT_DECL_STRUCT)
+        expect(bd.type_nodes.len()).to_equal(1)
+        expect(bd.layout_nodes.len()).to_equal(3)
+        expect(bd.layout_nodes[1].name).to_equal("ptr")
+        expect(bd.layout_nodes[2].byte_offset_or_tag).to_equal(8)
+
+        val vec_decl = frozen_provider_fpt2_lookup_decl_v1(port, h, "std.math", "Vec2")
+        expect(vec_decl.is_ok()).to_equal(true)
+        expect(vec_decl.unwrap().decl.kind).to_equal(FPT_DECL_CLASS)
+
+        val inline_body = frozen_provider_fpt2_load_inline_body_mmap_v1(port, h, "std.io", "fast_byte")
+        expect(inline_body.is_ok()).to_equal(true)
+        expect(inline_body.unwrap().len()).to_equal(16)
+
+        val non_inline = frozen_provider_fpt2_load_inline_body_mmap_v1(port, h, "std.io", "write_all")
+        expect(non_inline.is_err()).to_equal(true)
+        expect(non_inline.unwrap_err()).to_equal("decl-is-not-inline")
+
+        expect(frozen_provider_fpt2_lookup_module_v1(port, h, "std.missing").unwrap_err()).to_equal("module-not-found")
+        expect(frozen_provider_fpt2_lookup_decl_v1(port, h, "std.io", "nope").unwrap_err()).to_equal("decl-not-found")
+        expect(frozen_provider_mmap_stats_sdn_v1(h).contains("format_version: 2")).to_equal(true)
+        val detached = frozen_provider_mmap_detach_v1(port, h)
+        expect(detached.open).to_equal(false)
+        expect(_mem_closed_count).to_equal(1)
+
+    it "fails closed on truncated, misaligned, bad-magic, and tampered FPT2 slabs":
+        val slab = frozen_provider_fpt2_encode_pack_v1(_make_fpt2_corpus(), 2).unwrap()
+        var trunc: [u8] = []
+        var i = 0
+        while i < 160:
+            trunc.push(slab[i])
+            i = i + 1
+        expect(frozen_provider_fpt2_decode_validated_v1(trunc).unwrap_err()).to_equal("truncated-or-out-of-bounds")
+
+        _mem_backing = _copy_bytes(trunc)
+        _mem_closed_count = 0
+        val port = _mem_port_v2()
+        val att_trunc = frozen_provider_mmap_attach_v1(port, "cas", "t.fpt2", "p", 2, "")
+        expect(att_trunc.ok).to_equal(false)
+        expect(att_trunc.error).to_equal("truncated-or-out-of-bounds")
+        expect(_mem_closed_count).to_equal(1)
+
+        var bad_magic = _copy_bytes(slab)
+        bad_magic[3] = 0x39u8
+        expect(frozen_provider_fpt2_decode_validated_v1(bad_magic).unwrap_err()).to_equal("fpt2-bad-magic")
+
+        var bad_align = _copy_bytes(slab)
+        bad_align[24] = (bad_align[24] as i64 + 1).to_u8()
+        expect(frozen_provider_fpt2_decode_validated_v1(bad_align).unwrap_err()).to_equal("fpt2-bad-alignment")
+
+        var tampered = _copy_bytes(slab)
+        tampered[tampered.len() - 1] = if tampered[tampered.len() - 1] == 0x61u8: 0x62u8 else: 0x61u8
+        expect(frozen_provider_fpt2_decode_validated_v1(tampered).unwrap_err()).to_equal("content-digest-mismatch")
+
+        _mem_backing = _copy_bytes(tampered)
+        _mem_closed_count = 0
+        val att_bad_dig = frozen_provider_fpt2_attach_artifact_v1(port, "cas", "t.fpt2", "p", 2, "", true)
+        expect(att_bad_dig.is_err()).to_equal(true)
+        expect(att_bad_dig.unwrap_err()).to_equal("content-digest-mismatch")
+        expect(_mem_closed_count).to_equal(1)
+
+        var bad_pad = _copy_bytes(slab)
+        bad_pad[96] = 1u8
+        expect(frozen_provider_fpt2_decode_validated_v1(bad_pad).unwrap_err()).to_equal("fpt2-bad-header")
+
+        _mem_backing = _copy_bytes(slab)
+        _mem_closed_count = 0
+        val att_gen = frozen_provider_mmap_attach_v1(port, "cas", "t.fpt2", "p", 99, "")
+        expect(att_gen.ok).to_equal(false)
+        expect(att_gen.error).to_equal("fpt2-generation-mismatch")
+        expect(_mem_closed_count).to_equal(1)
+
+        val bad_u32 = Fpt2ModuleInputV1(
+            provider_id: "std.bad",
+            variant_digest: "v",
+            decls: [Fpt2DeclInputV1(
+                base: ProviderDeclInputV1(
+                    name: "f", kind: FPT_DECL_FN, is_public: true, is_inline: false,
+                    signature_digest: "s", abi_digest: "a", body_digest: "b", inline_body_bytes: []
+                ),
+                type_nodes: [Fpt2TypeNodeInputV1(type_tag: -1, flags: 0, name: "x", param_start: 0, param_count: 0)],
+                layout_nodes: []
+            )]
+        )
+        expect(frozen_provider_fpt2_encode_pack_v1([bad_u32], 1).unwrap_err()).to_equal("fpt2-u32-out-of-range")
+
+    it "handles 0-item and 1-item binary search edges and detaches mapped handles on unpinned eviction":
+        val empty_slab = frozen_provider_fpt2_encode_pack_v1([], 1).unwrap()
+        _mem_backing = _copy_bytes(empty_slab)
+        _mem_closed_count = 0
+        val port = _mem_port_v2()
+        val empty_art = frozen_provider_fpt2_attach_artifact_v1(port, "cas", "empty.fpt2", "pack-empty", 1, "", true).unwrap()
+        val eh = empty_art.mapped_handle.unwrap()
+        expect(frozen_provider_fpt2_lookup_module_v1(port, eh, "std.io").unwrap_err()).to_equal("module-not-found")
+        expect(frozen_provider_fpt2_lookup_decl_v1(port, eh, "std.io", "f").unwrap_err()).to_equal("module-not-found")
+        _ = frozen_provider_mmap_detach_v1(port, eh)
+        expect(_mem_closed_count).to_equal(1)
+
+        val one_zero_decl = Fpt2ModuleInputV1(provider_id: "std.empty_mod", variant_digest: "v", decls: [])
+        val one_zero_slab = frozen_provider_fpt2_encode_pack_v1([one_zero_decl], 1).unwrap()
+        _mem_backing = _copy_bytes(one_zero_slab)
+        val oz_art = frozen_provider_fpt2_attach_artifact_v1(port, "cas", "oz.fpt2", "pack-oz", 1, "", true).unwrap()
+        val ozh = oz_art.mapped_handle.unwrap()
+        expect(frozen_provider_fpt2_lookup_module_v1(port, ozh, "std.empty_mod").unwrap().decl_count).to_equal(0)
+        expect(frozen_provider_fpt2_lookup_decl_v1(port, ozh, "std.empty_mod", "x").unwrap_err()).to_equal("decl-not-found")
+        _ = frozen_provider_mmap_detach_v1(port, ozh)
+
+        val single_slab = frozen_provider_fpt2_encode_pack_v1([
+            Fpt2ModuleInputV1(
+                provider_id: "std.single",
+                variant_digest: "v",
+                decls: [Fpt2DeclInputV1(
+                    base: ProviderDeclInputV1(
+                        name: "only_fn", kind: FPT_DECL_FN, is_public: true, is_inline: false,
+                        signature_digest: "s", abi_digest: "a", body_digest: "b", inline_body_bytes: []
+                    ),
+                    type_nodes: [], layout_nodes: []
+                )]
+            )
+        ], 1).unwrap()
+        _mem_backing = _copy_bytes(single_slab)
+        _mem_closed_count = 0
+        val s1_art = frozen_provider_fpt2_attach_artifact_v1(port, "cas", "s1.fpt2", "std.single", 1, "", true).unwrap()
+        val s1_h = s1_art.mapped_handle.unwrap()
+        expect(frozen_provider_fpt2_lookup_decl_v1(port, s1_h, "std.single", "only_fn").unwrap().decl.name).to_equal("only_fn")
+
+        val single_slab2 = frozen_provider_fpt2_encode_pack_v1([
+            Fpt2ModuleInputV1(
+                provider_id: "std.single",
+                variant_digest: "v2",
+                decls: [Fpt2DeclInputV1(
+                    base: ProviderDeclInputV1(
+                        name: "only_fn", kind: FPT_DECL_FN, is_public: true, is_inline: false,
+                        signature_digest: "s2", abi_digest: "a", body_digest: "b", inline_body_bytes: []
+                    ),
+                    type_nodes: [], layout_nodes: []
+                )]
+            )
+        ], 2).unwrap()
+        _mem_backing = _copy_bytes(single_slab2)
+        val s2_art = frozen_provider_fpt2_attach_artifact_v1(port, "cas", "s2.fpt2", "std.single", 2, "", true).unwrap()
+
+        var store = frozen_provider_store_new_v1(1048576, 8, "proc-evict")
+        store = frozen_provider_publish_v1(store, s1_art).unwrap()
+        store = frozen_provider_publish_v1(store, s2_art).unwrap()
+        val pin1 = frozen_provider_pin_v1(store, "std.single", 1)
+        expect(pin1.ok).to_equal(true)
+        store = frozen_provider_evict_unpinned_mmap_v1(pin1.store, port, true)
+        expect(_mem_closed_count).to_equal(0)
+        store = frozen_provider_retire_pin_v1(store, pin1.lease).store
+        store = frozen_provider_evict_unpinned_mmap_v1(store, port, true)
+        expect(_mem_closed_count).to_equal(1)
+        expect(store.evictions).to_equal(1)
+        _ = frozen_provider_mmap_detach_v1(port, s2_art.mapped_handle.unwrap())

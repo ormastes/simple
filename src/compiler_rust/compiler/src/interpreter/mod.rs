@@ -75,7 +75,7 @@ pub(crate) use interpreter_state::{
     CURRENT_EXEC_MODULE, FLATTEN_GLOBAL_OWNER_MARKER_PREFIX, FLATTEN_IMPORT_BINDING_MARKER_PREFIX, FLATTEN_MODULE_NAMESPACE_MARKER_PREFIX,
     FLATTEN_MODULE_OWNER_ATTR_PREFIX, tag_function_module_owner, report_globals_census, owned_globals_snapshot,
     owned_global, owned_global_present, owner_has_globals, steal_owned_global, set_owned_global, seed_owner_globals,
-    reset_owned_globals_from_initial, owner_bindings, record_owner_binding, record_owner_binding_layer,
+    reset_owned_globals_from_initial, owner_bindings, record_owner_binding, record_owner_binding_layer, record_owner_glob_binding,
     GENERIC_TYPE_BINDINGS, GenericTypeBindingsGuard, PendingCallGenerics, PendingCallGenericsGuard,
     push_method_call_generics, push_method_call_generics_with_method, take_pending_call_generics,
     resolve_generic_type_in_scope, unify_generic_type_value,
@@ -182,7 +182,7 @@ pub(crate) use interpreter_call::{
 pub use interpreter_call::{clear_bdd_state, clear_class_instantiation_state, get_blocked_test_count, get_ignored_tests, get_test_results, record_external_test_result};
 use interpreter_call::{
     bind_args, bind_args_with_injected, evaluate_call, exec_function, exec_function_with_bound_args,
-    exec_function_with_captured_env, exec_function_with_values, exec_lambda, instantiate_class, BDD_AFTER_ALL,
+    exec_function_with_captured_env, exec_function_with_values, exec_lambda, instantiate_class, instantiate_class_with_def, BDD_AFTER_ALL,
     BDD_AFTER_EACH, BDD_BEFORE_EACH, BDD_CONTEXT_DEFS, BDD_COUNTS, BDD_INDENT, BDD_LAZY_VALUES, BDD_SHARED_EXAMPLES,
 };
 
@@ -193,7 +193,7 @@ pub(crate) use module_cache::bump_registry_generation;
 pub use module_cache::{
     clear_entry_owner_classes, owner_module_class, owner_module_enum, record_entry_owner_class, record_entry_owner_enum, record_flattened_owner_class,
     record_flattened_owner_enum, refresh_cached_class, resolve_class_for_instance, resolve_class_for_receiver,
-    resolve_class_in_scope, owner_qualified_class_symbol, owner_qualified_classes_enabled, owner_qualified_namespace_class_symbol,
+    resolve_class_in_scope, resolve_namespace_class, owner_qualified_class_symbol, owner_qualified_classes_enabled, owner_qualified_namespace_class_symbol,
 };
 pub(crate) use module_cache::{class_identity_matches, note_renamed_class, renamed_classes_present, class_name_owned_elsewhere, class_name_is_shared, note_enum_owner, enum_name_owned_elsewhere, enum_name_is_shared, enum_name_declared, enum_declared_by, enum_static_key, shared_enum_statics_present, note_shared_enum_static, is_shared_enum_static, owner_module_def, class_slot_key, with_exec_owner, clear_owner_qualified_classes, enable_owner_qualified_classes};
 pub(crate) use module_cache::owned_class_candidates;

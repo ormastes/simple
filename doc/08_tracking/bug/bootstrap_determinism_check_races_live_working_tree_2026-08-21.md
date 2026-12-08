@@ -5,7 +5,7 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 - Date: 2026-08-21
-- Status: superseded (triage 2026-11-11, lane boot9) — steps 1-4 implemented in misc_commands.rs; end-to-end re-run needs a full three-stage bootstrap (BLOCKED outside lane grant)
+- Status: wait-verify (2026-12-08: `create_bootstrap_snapshot` verified in `misc_commands.rs`; full 3-stage bootstrap run pending; `clang` absent on thor for `simple-driver` cc-rs test build)
 - Area: `src/compiler_rust/driver/src/cli/commands/misc_commands.rs` (bootstrap gate)
 - Severity: high — the gate's central claim ("deterministic output") is unfalsifiable as written, and its
   fallback verdict deploys on the strength of that claim.

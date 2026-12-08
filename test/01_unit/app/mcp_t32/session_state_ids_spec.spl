@@ -1,0 +1,96 @@
+# Purpose and audience: pins the T32 session-ID owner (session_state.spl) and identity edge cases for the team maintaining the T32 worker.
+# @req REQ-T32WORKER-001
+# design: doc/05_design/app/t32_session_worker/design.md (W1 identity)
+"""
+Session ID owner and identity edge cases
+
+Complements session_identity_spec.spl: that spec drives the pure allocator; this
+one drives the process-state owner `t32_session_id_next()` and fail-closed edges
+of parse/check that the first spec does not cover.
+"""
+
+use std.spec
+use app.mcp_t32.session_state.{t32_session_id_next, t32_session_owner_incarnation}
+use app.mcp_t32.session_identity.{
+    T32SessionIdCheck, T32SessionIdSeq, t32_session_id_parse, t32_session_id_check,
+    t32_session_id_format, t32_session_id_allocator_new, t32_session_id_alloc
+}
+
+describe "T32 session ID owner":
+    it "mints distinct IDs that carry the process incarnation":
+        step("Mint three IDs from the process-state owner")
+        val a = t32_session_id_next()
+        val b = t32_session_id_next()
+        val c = t32_session_id_next()
+        val inc = t32_session_owner_incarnation()
+        expect(inc > 0).to_equal(true)
+        expect(a == b).to_equal(false)
+        expect(b == c).to_equal(false)
+        expect(a).to_start_with("t32_" + str(inc) + "_")
+        val pa = t32_session_id_parse(a).unwrap()
+        val pc = t32_session_id_parse(c).unwrap()
+        expect(pc.seq > pa.seq).to_equal(true)
+
+    it "keeps the same incarnation for every ID of one owner":
+        step("Two IDs, one incarnation")
+        val x = t32_session_id_parse(t32_session_id_next()).unwrap()
+        val y = t32_session_id_parse(t32_session_id_next()).unwrap()
+        expect(x.incarnation).to_equal(y.incarnation)
+
+describe "T32 session ID parse and check edges":
+    it "rejects extra segments, signs and whitespace":
+        step("Each malformed shape parses to nothing")
+        expect(t32_session_id_parse("t32_1_2_3").is_none()).to_equal(true)
+        expect(t32_session_id_parse("t32_+1_2").is_none()).to_equal(true)
+        expect(t32_session_id_parse("t32_1_ 2").is_none()).to_equal(true)
+        expect(t32_session_id_parse("t32__2").is_none()).to_equal(true)
+        expect(t32_session_id_parse("T32_1_2").is_none()).to_equal(true)
+
+    it "classifies a malformed ID as Malformed even when the owner has live IDs":
+        step("Malformed outranks NotFound")
+        val kind = match t32_session_id_check("t32_9", 9, ["t32_9_1"]):
+            T32SessionIdCheck.Malformed: "malformed"
+            T32SessionIdCheck.Live: "live"
+            T32SessionIdCheck.NotFound: "not_found"
+            T32SessionIdCheck.Stale(_, _): "stale"
+        expect(kind).to_equal("malformed")
+
+    it "classifies a different incarnation as Stale even if the same sequence is live":
+        step("t32_8_1 vs live t32_9_1")
+        var owner_inc = -1
+        var id_inc = -1
+        match t32_session_id_check("t32_8_1", 9, ["t32_9_1"]):
+            T32SessionIdCheck.Stale(owner_incarnation, id_incarnation):
+                owner_inc = owner_incarnation
+                id_inc = id_incarnation
+            _: pass
+        expect(owner_inc).to_equal(9)
+        expect(id_inc).to_equal(8)
+
+    it "reports NotFound for a well-formed current-incarnation ID after close":
+        step("Live list no longer holds the closed ID")
+        val kind = match t32_session_id_check("t32_9_1", 9, []):
+            T32SessionIdCheck.NotFound: "not_found"
+            T32SessionIdCheck.Live: "live"
+            T32SessionIdCheck.Malformed: "malformed"
+            T32SessionIdCheck.Stale(_, _): "stale"
+        expect(kind).to_equal("not_found")
+
+    it "round-trips large sequence numbers":
+        step("Format then parse 10^9")
+        val id = t32_session_id_format(T32SessionIdSeq(incarnation: 1000000001, seq: 1000000000))
+        val p = t32_session_id_parse(id).unwrap()
+        expect(p.seq).to_equal(1000000000)
+
+    it "allocator sequence is strictly increasing across many allocations":
+        step("Allocate 50 IDs and check order by sequence")
+        var alloc = t32_session_id_allocator_new(3)
+        var last = 0
+        var i = 0
+        while i < 50:
+            var id = ""
+            (alloc, id) = t32_session_id_alloc(alloc)
+            val seq = t32_session_id_parse(id).unwrap().seq
+            expect(seq > last).to_equal(true)
+            last = seq
+            i = i + 1

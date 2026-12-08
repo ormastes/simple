@@ -5,6 +5,7 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 **Date:** 2026-08-11
+**Status:** wait-verify (2026-12-08 ARM64 Linux audit: host fail-closed specs PASS — `venus_icd_fail_closed_spec.spl` 5/5, `vulkan_icd_virtio_bounds_spec.spl` 3/3, `vulkan_icd_virtio_spec.spl` 12/12, `bf10_virtio_capset_and_gpu_probe_spec.spl` 3/3, `gpu_vendor_probe_id_spec.spl` 4/4; `device_enumeration_boundary_spec.spl` 9/17 due to absent `vulkaninfo`/lavapipe ICD; gated on QEMU VirtIO-GPU Venus / SimpleOS PCI board verification)
 **Boundary:** `vulkan.device.enumeration@1` (lane L2 of the board Vulkan
 counterpart effort)
 **Files:**

@@ -50,7 +50,13 @@ var effect_registry_fns: [text] = []
 var effect_registry_budgets: Dict<text, i64> = {}
 var effect_registry_bounded: Dict<text, bool> = {}
 
+# True while an owner snapshot may still hold the live containers. A module
+# reset then replaces every owner before any mutation, as the snapshot
+# contract requires; without a borrower it keeps them when nothing is dropped.
+var effect_registry_owners_borrowed_v1: bool = false
+
 fn effect_registry_reset():
+    effect_registry_owners_borrowed_v1 = false
     effect_registry_fns = []
     effect_registry_budgets = {}
     effect_registry_bounded = {}
@@ -65,6 +71,16 @@ fn effect_registry_reset():
 # module's obligations would go unproven while still reporting green.
 fn effect_registry_reset_module(path: text):
     val prefix = path + "|"
+    # Three fresh containers per parse are promoted and never freed. With
+    # nothing to drop the rebuild would produce equal containers.
+    if not effect_registry_owners_borrowed_v1:
+        var claimed = false
+        for key in effect_registry_fns:
+            if key.starts_with(prefix):
+                claimed = true
+                break
+        if not claimed:
+            return
     var kept: [text] = []
     var kept_budgets: Dict<text, i64> = {}
     var kept_bounded: Dict<text, bool> = {}
@@ -79,6 +95,7 @@ fn effect_registry_reset_module(path: text):
     effect_registry_fns = kept
     effect_registry_budgets = kept_budgets
     effect_registry_bounded = kept_bounded
+    effect_registry_owners_borrowed_v1 = false
 
 fn effect_registry_promote_transient_owner() -> bool:
     val fns_ok = _effect_registry_promote_raw(effect_registry_fns)
@@ -228,9 +245,11 @@ struct EffectRegistryOwnerSnapshotV1:
     bounded: Dict<text, bool>
 
 fn effect_registry_owner_snapshot_v1() -> EffectRegistryOwnerSnapshotV1:
+    effect_registry_owners_borrowed_v1 = true
     EffectRegistryOwnerSnapshotV1(effect_registry_fns, effect_registry_budgets, effect_registry_bounded)
 
 fn effect_registry_owner_restore_v1(snapshot: EffectRegistryOwnerSnapshotV1):
+    effect_registry_owners_borrowed_v1 = true
     effect_registry_fns = snapshot.fns
     effect_registry_budgets = snapshot.budgets
     effect_registry_bounded = snapshot.bounded

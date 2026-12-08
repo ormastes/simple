@@ -183,6 +183,7 @@ impl MirToLlvm:
         self.builder.emit("declare void @rt_eprintln_str(ptr, i64)")
         self.builder.emit("declare void @rt_panic(ptr, i64) noreturn")
         self.builder.emit("declare ptr @rt_array_new(i64) nounwind willreturn")
+        self.builder.emit("declare ptr @rt_byte_array_new(i64) nounwind willreturn")
         self.builder.emit("declare void @rt_array_free(ptr) nounwind willreturn")
         self.builder.emit("declare i64 @rt_array_len(ptr) nounwind willreturn memory(read)")
         if self.bootstrap_mode_enabled():
@@ -191,6 +192,9 @@ impl MirToLlvm:
             self.builder.emit("declare i64 @rt_array_get(ptr, i64) nounwind willreturn")
         self.builder.emit("declare i64 @rt_bytes_u8_at(ptr, i64) nounwind willreturn memory(read)")
         self.builder.emit("declare i8 @rt_bytes_u8_set(ptr, i64, i64) nounwind willreturn")
+        self.builder.emit("declare i8 @rt_typed_bytes_u8_push(ptr, i64) nounwind willreturn")
+        self.builder.emit("declare i64 @rt_bytes_u64_le_at(ptr, i64) nounwind willreturn memory(read)")
+        self.builder.emit("declare i64 @rt_bytes_u32_le_at(ptr, i64) nounwind willreturn memory(read)")
         self.builder.emit("declare i64 @rt_typed_bytes_u8_unchecked(ptr, i64) nounwind willreturn memory(read)")
         self.builder.emit("declare i64 @rt_typed_words_u32_at(ptr, i64) nounwind willreturn")
         self.builder.emit("declare i64 @rt_typed_words_u64_at(ptr, i64) nounwind willreturn")
@@ -488,6 +492,87 @@ impl MirToLlvm:
                 self.defined_func_names["simple.dense.array_len"] = true
                 self.remember_function_param_types("simple.dense.array_len", ["ptr"])
                 self.remember_function_return_type("simple.dense.array_len", "i64")
+                for bw in [8, 4]:
+                    val bbits = bw * 8
+                    val fn_name = "simple.dense.bytes_u{bbits}_le_at"
+                    val pk_ty = if bw == 8: "i64" else: "i32"
+                    self.builder.emit("define private i64 @{fn_name}(ptr %arr, i64 %idx) alwaysinline nounwind willreturn {")
+                    self.builder.emit("entry:")
+                    self.builder.emit("  %raw = ptrtoint ptr %arr to i64")
+                    self.builder.emit("  %tag = and i64 %raw, 7")
+                    self.builder.emit("  %istag = icmp eq i64 %tag, 1")
+                    self.builder.emit("  %big = icmp uge i64 %raw, 4096")
+                    self.builder.emit("  %ptr_ok = and i1 %istag, %big")
+                    self.builder.emit("  br i1 %ptr_ok, label %hdr, label %fail")
+                    self.builder.emit("hdr:")
+                    self.builder.emit("  %untagged = and i64 %raw, -8")
+                    self.builder.emit("  %hp = inttoptr i64 %untagged to ptr")
+                    self.builder.emit("  %kind = load i8, ptr %hp, align 1")
+                    self.builder.emit("  %isarr = icmp eq i8 %kind, 2")
+                    self.builder.emit("  %lenp = getelementptr inbounds i8, ptr %hp, i64 8")
+                    self.builder.emit("  %len = load i64, ptr %lenp, align 8")
+                    self.builder.emit("  %neg = icmp slt i64 %idx, 0")
+                    self.builder.emit("  %nidx0 = add i64 %len, %idx")
+                    self.builder.emit("  %nidx = select i1 %neg, i64 %nidx0, i64 %idx")
+                    self.builder.emit("  %lim = sub i64 %len, {bw}")
+                    self.builder.emit("  %ge = icmp sge i64 %nidx, 0")
+                    self.builder.emit("  %le = icmp sle i64 %nidx, %lim")
+                    self.builder.emit("  %inb = and i1 %ge, %le")
+                    self.builder.emit("  %ok = and i1 %isarr, %inb")
+                    self.builder.emit("  br i1 %ok, label %data, label %fail")
+                    self.builder.emit("data:")
+                    self.builder.emit("  %dpp = getelementptr inbounds i8, ptr %hp, i64 24")
+                    self.builder.emit("  %dp = load ptr, ptr %dpp, align 8")
+                    self.builder.emit("  %dp_ok = icmp ne ptr %dp, null")
+                    self.builder.emit("  br i1 %dp_ok, label %check_packed, label %fail")
+                    self.builder.emit("check_packed:")
+                    self.builder.emit("  %flp = getelementptr inbounds i8, ptr %hp, i64 1")
+                    self.builder.emit("  %fl = load i8, ptr %flp, align 1")
+                    self.builder.emit("  %fb = and i8 %fl, 8")
+                    self.builder.emit("  %is_bytes = icmp ne i8 %fb, 0")
+                    self.builder.emit("  br i1 %is_bytes, label %packed, label %slots")
+                    self.builder.emit("packed:")
+                    self.builder.emit("  %pka = getelementptr i8, ptr %dp, i64 %nidx")
+                    self.builder.emit("  %pkv = load {pk_ty}, ptr %pka, align 1")
+                    if bw == 4:
+                        self.builder.emit("  %pkz = zext i32 %pkv to i64")
+                        self.builder.emit("  ret i64 %pkz")
+                    else:
+                        self.builder.emit("  ret i64 %pkv")
+                    self.builder.emit("slots:")
+                    self.builder.emit("  %soff = shl i64 %nidx, 3")
+                    var acc = ""
+                    var si = 0
+                    while si < bw:
+                        val sp = "s{si}"
+                        val boff = si * 8
+                        self.builder.emit("  %{sp}o = add i64 %soff, {boff}")
+                        self.builder.emit("  %{sp}a = getelementptr i8, ptr %dp, i64 %{sp}o")
+                        self.builder.emit("  %{sp}v = load i64, ptr %{sp}a, align 8")
+                        self.builder.emit("  %{sp}t = and i64 %{sp}v, 7")
+                        self.builder.emit("  %{sp}isint = icmp eq i64 %{sp}t, 0")
+                        self.builder.emit("  %{sp}sh = ashr i64 %{sp}v, 3")
+                        self.builder.emit("  %{sp}ia = and i64 %{sp}sh, 255")
+                        self.builder.emit("  %{sp}ib = and i64 %{sp}v, 255")
+                        self.builder.emit("  %{sp}byte = select i1 %{sp}isint, i64 %{sp}ia, i64 %{sp}ib")
+                        var piece = "%{sp}byte"
+                        if si > 0:
+                            self.builder.emit("  %{sp}pc = shl i64 %{sp}byte, {boff}")
+                            piece = "%{sp}pc"
+                        if si == 0:
+                            acc = piece
+                        else:
+                            self.builder.emit("  %{sp}acc = or i64 {acc}, {piece}")
+                            acc = "%{sp}acc"
+                        si = si + 1
+                    self.builder.emit("  ret i64 {acc}")
+                    self.builder.emit("fail:")
+                    self.builder.emit("  ret i64 0")
+                    self.builder.emit("}")
+                    self.defined_func_names[fn_name] = true
+                    self.remember_function_param_types(fn_name, ["ptr", "i64"])
+                    self.remember_function_return_type(fn_name, "i64")
+                    self.remember_function_return_unsigned(fn_name, true)
         self.builder.emit("declare ptr @rt_engine2d_simd_fill_row_u32(i64, i64)")
         self.builder.emit("declare ptr @rt_engine2d_simd_fill_rows_u32(i64, i64, i64, i64)")
         self.builder.emit("declare ptr @rt_engine2d_simd_copy_row_u32(ptr)")
@@ -540,8 +625,9 @@ impl MirToLlvm:
         self.builder.emit("declare ptr @rt_strcat_tagged(ptr, ptr) nounwind willreturn")
         # Bug #136: string interpolation coerces each `{expr}` result to a raw
         # C string via rt_interp_cstr before rt_strcat splices it (see MIR
-        # lower_string_interpolation).
-        self.builder.emit("declare ptr @rt_interp_cstr(i64) nounwind willreturn")
+        # lower_string_interpolation). The declaration itself is emitted on
+        # demand via unknown_func_decls/external_declare_line so modules that
+        # never reference rt_interp_cstr do not emit an unused declaration.
         self.builder.emit("declare i64 @rt_text_eq_any(i64, i64) nounwind willreturn")
         self.builder.emit("declare i64 @rt_text_cmp_any(i64, i64) nounwind willreturn")
         self.builder.emit("declare i64 @rt_raw_u64_to_string(i64)")
@@ -591,6 +677,7 @@ impl MirToLlvm:
         self.builder.emit("declare ptr @rt_process_run_timeout_tuple(i64, i64, ptr, i64)")
         self.builder.emit("declare ptr @rt_process_run_with_limits_tuple(i64, i64, ptr, i64, i64, i64, i64, i64)")
         self.builder.emit("declare ptr @rt_process_run_owned_observed_bounded_text(i64, i64, ptr, i64, i64)")
+        self.builder.emit("declare ptr @rt_process_owned_v3_poll_tuple(i64, i64, i64, i64)")
         # Builtin `text` statics (text.from_char_code / text.from_bytes) are
         # rewritten by translate_call onto these canonical runtime entries.
         self.builder.emit("declare ptr @rt_char_from_code(i64)")
@@ -607,7 +694,6 @@ impl MirToLlvm:
         self.defined_func_names["rt_eprintln_str"] = true
         self.defined_func_names["rt_panic"] = true
         self.defined_func_names["__simple_intrinsic_bounds_check"] = true
-        self.defined_func_names["rt_interp_cstr"] = true
         self.defined_func_names["rt_text_eq_any"] = true
         self.defined_func_names["rt_text_cmp_any"] = true
         self.defined_func_names["rt_raw_u64_to_string"] = true
@@ -667,10 +753,20 @@ impl MirToLlvm:
         self.remember_function_param_types("__simple_rt_string_char_code_at", ["i64", "i64"])
         self.remember_function_param_types("__simple_rt_string_byte_at", ["i64", "i64"])
         self.remember_function_param_types("rt_array_get", ["ptr", "i64"])
+        self.remember_function_param_types("rt_byte_array_new", ["i64"])
+        self.remember_function_return_type("rt_byte_array_new", "ptr")
         self.remember_function_param_types("rt_bytes_u8_at", ["ptr", "i64"])
         self.remember_function_return_type("rt_bytes_u8_at", "i64")
         self.remember_function_param_types("rt_bytes_u8_set", ["ptr", "i64", "i64"])
         self.remember_function_return_type("rt_bytes_u8_set", "i8")
+        self.remember_function_param_types("rt_typed_bytes_u8_push", ["ptr", "i64"])
+        self.remember_function_return_type("rt_typed_bytes_u8_push", "i8")
+        self.remember_function_param_types("rt_bytes_u64_le_at", ["ptr", "i64"])
+        self.remember_function_return_type("rt_bytes_u64_le_at", "i64")
+        self.remember_function_return_unsigned("rt_bytes_u64_le_at", true)
+        self.remember_function_param_types("rt_bytes_u32_le_at", ["ptr", "i64"])
+        self.remember_function_return_type("rt_bytes_u32_le_at", "i64")
+        self.remember_function_return_unsigned("rt_bytes_u32_le_at", true)
         self.remember_function_param_types("rt_typed_bytes_u8_unchecked", ["ptr", "i64"])
         self.remember_function_return_type("rt_typed_bytes_u8_unchecked", "i64")
         self.remember_function_param_types("rt_typed_words_u32_at", ["ptr", "i64"])
@@ -705,6 +801,7 @@ impl MirToLlvm:
         self.defined_func_names["rt_process_run_timeout_tuple"] = true
         self.defined_func_names["rt_process_run_with_limits_tuple"] = true
         self.defined_func_names["rt_process_run_owned_observed_bounded_text"] = true
+        self.defined_func_names["rt_process_owned_v3_poll_tuple"] = true
         self.defined_func_names["rt_char_from_code"] = true
         self.defined_func_names["rt_bytes_to_text"] = true
         self.remember_function_param_types("rt_process_run_tuple", ["i64", "i64", "ptr"])
@@ -714,6 +811,7 @@ impl MirToLlvm:
         self.remember_function_param_types("rt_process_run_timeout_tuple", ["i64", "i64", "ptr", "i64"])
         self.remember_function_param_types("rt_process_run_with_limits_tuple", ["i64", "i64", "ptr", "i64", "i64", "i64", "i64", "i64"])
         self.remember_function_param_types("rt_process_run_owned_observed_bounded_text", ["i64", "i64", "ptr", "i64", "i64"])
+        self.remember_function_param_types("rt_process_owned_v3_poll_tuple", ["i64", "i64", "i64", "i64"])
         self.remember_function_return_type("rt_env_get_value", "ptr")
         self.remember_function_return_type("rt_process_run_tuple", "ptr")
         self.remember_function_return_type("rt_process_run_bounded_tuple", "ptr")
@@ -722,16 +820,21 @@ impl MirToLlvm:
         self.remember_function_return_type("rt_process_run_timeout_tuple", "ptr")
         self.remember_function_return_type("rt_process_run_with_limits_tuple", "ptr")
         self.remember_function_return_type("rt_process_run_owned_observed_bounded_text", "ptr")
+        self.remember_function_return_type("rt_process_owned_v3_poll_tuple", "ptr")
         self.remember_function_param_types("rt_char_from_code", ["i64"])
         self.remember_function_return_type("rt_char_from_code", "ptr")
         self.remember_function_param_types("rt_bytes_to_text", ["ptr"])
         self.remember_function_return_type("rt_bytes_to_text", "ptr")
         self.defined_func_names["rt_array_new"] = true
+        self.defined_func_names["rt_byte_array_new"] = true
         self.defined_func_names["rt_array_free"] = true
         self.defined_func_names["rt_array_len"] = true
         self.defined_func_names["rt_array_get"] = true
         self.defined_func_names["rt_bytes_u8_at"] = true
         self.defined_func_names["rt_bytes_u8_set"] = true
+        self.defined_func_names["rt_typed_bytes_u8_push"] = true
+        self.defined_func_names["rt_bytes_u64_le_at"] = true
+        self.defined_func_names["rt_bytes_u32_le_at"] = true
         self.defined_func_names["rt_typed_bytes_u8_unchecked"] = true
         self.defined_func_names["rt_typed_words_u32_at"] = true
         self.defined_func_names["rt_typed_words_u64_at"] = true

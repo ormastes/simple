@@ -1,0 +1,133 @@
+# reason: design §3/§4 fixes i64 incarnation/counter/timestamp signatures; specs and downstream items B-H depend on them.
+#![allow(primitive_api)]
+# Debug broker session record (design §4). Immutable transitions; pure.
+use app.debug_broker.ids.{QualifiedSessionId, DaemonName, qualified_id_format, qualified_id_parse, qualified_id_with_incarnation}
+
+pub enum TargetStateV1:
+    Launching
+    Running
+    Stopped
+    Exited
+    Unknown
+
+pub enum SessionStateV1:
+    Attached
+    Detached
+    Lost
+    Closed
+
+pub struct SessionRecordV1:
+    id: QualifiedSessionId
+    backend: text
+    target: TargetStateV1
+    session: SessionStateV1
+    stop_generation: i64
+    output_cursor: i64
+    last_observed_at: i64
+    core: text
+
+pub fn record_new(id: QualifiedSessionId, backend: text, now: i64) -> SessionRecordV1:
+    SessionRecordV1(id: id, backend: backend, target: TargetStateV1.Launching, session: SessionStateV1.Attached, stop_generation: 0, output_cursor: 0, last_observed_at: now, core: "")
+
+fn with_target(r: SessionRecordV1, t: TargetStateV1, stop_gen: i64, now: i64) -> SessionRecordV1:
+    SessionRecordV1(id: r.id, backend: r.backend, target: t, session: r.session, stop_generation: stop_gen, output_cursor: r.output_cursor, last_observed_at: now, core: r.core)
+
+fn with_session(r: SessionRecordV1, s: SessionStateV1, now: i64) -> SessionRecordV1:
+    SessionRecordV1(id: r.id, backend: r.backend, target: r.target, session: s, stop_generation: r.stop_generation, output_cursor: r.output_cursor, last_observed_at: now, core: r.core)
+
+pub fn record_on_stop(r: SessionRecordV1, now: i64) -> SessionRecordV1:
+    with_target(r, TargetStateV1.Stopped, r.stop_generation + 1, now)
+
+pub fn record_on_resume(r: SessionRecordV1, now: i64) -> SessionRecordV1:
+    with_target(r, TargetStateV1.Running, r.stop_generation, now)
+
+pub fn record_on_exit(r: SessionRecordV1, now: i64) -> SessionRecordV1:
+    with_target(r, TargetStateV1.Exited, r.stop_generation, now)
+
+pub fn record_on_owner_restart(r: SessionRecordV1, now: i64) -> SessionRecordV1:
+    with_session(r, SessionStateV1.Lost, now)
+
+pub fn record_close(r: SessionRecordV1, now: i64) -> SessionRecordV1:
+    with_session(r, SessionStateV1.Closed, now)
+
+fn target_name(t: TargetStateV1) -> text:
+    match t:
+        case Launching: "launching"
+        case Running: "running"
+        case Stopped: "stopped"
+        case Exited: "exited"
+        case Unknown: "unknown"
+
+fn target_parse(s: text) -> Result<TargetStateV1, text>:
+    if s == "launching":
+        return Ok(TargetStateV1.Launching)
+    if s == "running":
+        return Ok(TargetStateV1.Running)
+    if s == "stopped":
+        return Ok(TargetStateV1.Stopped)
+    if s == "exited":
+        return Ok(TargetStateV1.Exited)
+    if s == "unknown":
+        return Ok(TargetStateV1.Unknown)
+    Err("bad target state '{s}'")
+
+fn session_name(s: SessionStateV1) -> text:
+    match s:
+        case Attached: "attached"
+        case Detached: "detached"
+        case Lost: "lost"
+        case Closed: "closed"
+
+fn session_parse(s: text) -> Result<SessionStateV1, text>:
+    if s == "attached":
+        return Ok(SessionStateV1.Attached)
+    if s == "detached":
+        return Ok(SessionStateV1.Detached)
+    if s == "lost":
+        return Ok(SessionStateV1.Lost)
+    if s == "closed":
+        return Ok(SessionStateV1.Closed)
+    Err("bad session state '{s}'")
+
+pub fn record_encode(r: SessionRecordV1) -> {text: text}:
+    {
+        "id": qualified_id_format(r.id),
+        "incarnation": "{r.id.incarnation}",
+        "backend": r.backend,
+        "target": target_name(r.target),
+        "session": session_name(r.session),
+        "stop_generation": "{r.stop_generation}",
+        "output_cursor": "{r.output_cursor}",
+        "last_observed_at": "{r.last_observed_at}",
+        "core": r.core,
+    }
+
+fn field(f: {text: text}, key: text) -> Result<text, text>:
+    if not f.contains_key(key):
+        return Err("missing field '{key}'")
+    Ok(f[key])
+
+fn int_text_ok(s: text) -> bool:
+    val start = if s.starts_with("-"): 1 else: 0
+    if s.byte_len() <= start:
+        return false
+    var i = start
+    while i < s.byte_len():
+        val c = s.substring(i, i + 1)
+        if c < "0" or c > "9":
+            return false
+        i = i + 1
+    true
+
+fn int_field(f: {text: text}, key: text) -> Result<i64, text>:
+    val raw = field(f, key)?
+    if not int_text_ok(raw):
+        return Err("field '{key}' is not an integer: '{raw}'")
+    Ok(raw.to_int() ?? 0)
+
+pub fn record_decode(f: {text: text}) -> Result<SessionRecordV1, text>:
+    val qid = qualified_id_parse(field(f, "id")?)?
+    val id = qualified_id_with_incarnation(qid, int_field(f, "incarnation")?)
+    val target = target_parse(field(f, "target")?)?
+    val session = session_parse(field(f, "session")?)?
+    Ok(SessionRecordV1(id: id, backend: field(f, "backend")?, target: target, session: session, stop_generation: int_field(f, "stop_generation")?, output_cursor: int_field(f, "output_cursor")?, last_observed_at: int_field(f, "last_observed_at")?, core: field(f, "core")?))

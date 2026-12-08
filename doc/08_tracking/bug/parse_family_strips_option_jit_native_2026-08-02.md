@@ -467,3 +467,13 @@ requirement the record's own next_step names):
   pattern, coalesce, and native controls) per this record's next_step.
 
 Disposition: BLOCKED. Header flipped OPEN (P2) → BLOCKED 2026-11-11 (lane p3-seedA).
+
+## 2026-12-08 ARM64 audit
+
+Re-verified on ARM64 Linux against `bin/local/simple` using `test/fixtures/jit_differential/erased_option_text_form.spl` and `test/01_unit/compiler/jit_erased_option_text_form_spec.spl`:
+
+- `bin/local/simple run test/fixtures/jit_differential/erased_option_text_form.spl` (JIT): `parsed=12`, `parsed_none=nil`, `explicit=<enum@0x27282947060>`, `explicit_none=nil`, `relay=Option::Some(12) Option::None`.
+- `SIMPLE_EXECUTION_MODE=interpret bin/local/simple run test/fixtures/jit_differential/erased_option_text_form.spl`: `parsed=Option::Some(12)`, `parsed_none=Option::None`, `explicit=Option::Some(12)`, `explicit_none=Option::None`, `relay=Option::Some(12) Option::None`.
+- `test/01_unit/compiler/jit_erased_option_text_form_spec.spl` (`--mode=interpreter` shelling out to `SIMPLE_BIN=bin/local/simple`): 1/4 PASS (`relay`), 3/4 FAIL (`parsed`, `parsed_none`, `explicit`).
+
+Status remains `open` in `bug_db` pending the seed-wide nil-boxed primitive `T?` representation migration (Stages 1–5, `bug_difficulty` 4).

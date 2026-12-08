@@ -2138,6 +2138,111 @@ impl MirLowering:
                     work = work.push(child)
         true
 
+    me rsf_for_loop_struct_copy_elidable_v1(body: HirBlock, loop_var_id: i64, collection_sym_id: i64, elem_layout: text) -> bool:
+        """True when a plain `for v in arr` loop over value structs can borrow
+        the element in place instead of copying per iteration:
+        - `arr` is a local/param symbol and not mutated or aliased in `body`
+        - `v` never escapes (`rsf_escape_scan_v1 == 0`)
+        - every field chain on `v` ends in a primitive scalar
+        - `v` (and any indexed struct field slot) is never assigned in `body`."""
+        if loop_var_id < 0 or collection_sym_id < 0 or loop_var_id == collection_sym_id:
+            return false
+        if self.find_local(collection_sym_id).id < 0:
+            return false
+        if rsf_escape_scan_v1(body, loop_var_id, -1) != 0:
+            return false
+        if not self.rsf_field_chains_all_scalar_v1(body, loop_var_id, elem_layout):
+            return false
+        var safe_coll_reads: i64 = 0
+        var work: [HirNode] = hir_children_of_block(body)
+        var index = 0
+        while index < work.len():
+            val node: HirNode = work[index]
+            index = index + 1
+            match node:
+                case HirNode.Stmt(stmt):
+                    match stmt.kind:
+                        case HirStmtKind.Assign(target, _, _):
+                            if rsf_mentioned_v1(HirNode.Expr(target), loop_var_id):
+                                return false
+                            match target.kind:
+                                case HirExprKind.Field(base, _, _):
+                                    var cur: HirExpr = base
+                                    var guard = 0
+                                    while guard < 64:
+                                        guard = guard + 1
+                                        match cur.kind:
+                                            case HirExprKind.Field(inner, _, _):
+                                                cur = inner
+                                            case HirExprKind.Index(_, _):
+                                                return false
+                                            case _:
+                                                break
+                                case _: ()
+                        case _: ()
+                case HirNode.Expr(expr):
+                    match expr.kind:
+                        case HirExprKind.MethodCall(receiver, method, args, _):
+                            if (method == "len" or method == "is_empty") and args.len() == 0 and rsf_bare_symbol_v1(receiver) == collection_sym_id:
+                                safe_coll_reads = safe_coll_reads + 1
+                        case _: ()
+                case _: ()
+            for child in hir_children_of(node):
+                work = work.push(child)
+        rsf_count_symbol_mentions_block_v1(body, collection_sym_id) == safe_coll_reads
+
+    me rsf_collect_for_destructure_elidable_syms_v1(body: HirBlock, loop_var_id: i64, collection_sym_id: i64) -> [i64]:
+        """Return destructured value-struct binding symbol IDs from leading
+        `Let(sym, ty, __elem[idx])` statements in `body` (emitted by HIR for
+        `for (i, p) in ps.enumerate()` and `for (k, v) in d`) whose per-iteration
+        struct copy can be safely elided over the tail of `body`."""
+        if loop_var_id < 0 or collection_sym_id < 0 or loop_var_id == collection_sym_id:
+            return []
+        if self.find_local(collection_sym_id).id < 0:
+            return []
+        var candidate_syms: [i64] = []
+        var candidate_layouts: [text] = []
+        var prefix_len: i64 = 0
+        for stmt in body.stmts:
+            var matched = false
+            match stmt.kind:
+                case HirStmtKind.Let(sym, let_type, init_expr):
+                    match init_expr.kind:
+                        case HirExprKind.Index(base, idx_expr):
+                            val idx_ok = match idx_expr.kind:
+                                case HirExprKind.IntLit(_, _): true
+                                case _: false
+                            if idx_ok and rsf_bare_symbol_v1(base) == loop_var_id and sym.id >= 0:
+                                matched = true
+                                var elem_layout = self.rsf_value_struct_layout_key_v1(let_type)
+                                if elem_layout == "":
+                                    if val sym_info = self.symbols.get_symbol_raw(sym.id):
+                                        if val sym_ty = sym_info.type_:
+                                            elem_layout = self.rsf_value_struct_layout_key_v1(sym_ty)
+                                if elem_layout != "":
+                                    candidate_syms.push(sym.id)
+                                    candidate_layouts.push(elem_layout)
+                        case _: ()
+                case _: ()
+            if not matched:
+                break
+            prefix_len = prefix_len + 1
+        if candidate_syms.len() == 0:
+            return []
+        val tail_stmts = if prefix_len >= body.stmts.len(): [] else: body.stmts[prefix_len:body.stmts.len()]
+        val tail_block = HirBlock(stmts: tail_stmts, has: body.has, value: body.value, span: body.span)
+        if rsf_count_symbol_mentions_block_v1(tail_block, loop_var_id) != 0:
+            return []
+        var elidable: [i64] = []
+        var i = 0
+        while i < candidate_syms.len():
+            val target_id = candidate_syms[i]
+            val layout = candidate_layouts[i]
+            if self.rsf_for_loop_struct_copy_elidable_v1(tail_block, target_id, collection_sym_id, layout):
+                elidable.push(target_id)
+            i = i + 1
+        elidable
+
     fn rsf_wrapped_parts_v1(t: HirType) -> [HirType]:
         """`[payload]` for `Option<S>` / `S?`, `[ok, err]` for `Result<S, E>`; [] for other types."""
         match t.kind:

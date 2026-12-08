@@ -29,16 +29,22 @@ extern fn rt_cuda_memcpy_h2d(dst_device: i64, src_host: [u8], size: i64) -> bool
 extern fn rt_cuda_memcpy_d2h(dst_host: [u8], src_device: i64, size: i64) -> bool
 @unsafe(reason: "raw CUDA device/runtime ABI; contract: 0 means the operation failed", capabilities: [ffi])
 extern fn rt_cuda_memset(ptr: i64, value: i64, size: i64) -> i64
+@unsafe(reason: "raw CUDA device/runtime ABI; contract: negative means the operation failed", capabilities: [ffi])
+extern fn rt_cuda_module_load_data(ptx: text) -> i64
 @unsafe(reason: "raw CUDA device/runtime ABI; contract: 0 means the operation failed", capabilities: [ffi])
-extern fn rt_cuda_compile_ptx(ptx_source: text) -> i64
-@unsafe(reason: "raw CUDA device/runtime ABI; contract: 0 means the operation failed", capabilities: [ffi])
-extern fn rt_cuda_get_function(module: i64, name: text) -> i64
-@unsafe(reason: "raw CUDA device/runtime ABI", capabilities: [ffi])
-extern fn rt_cuda_launch_kernel(func: i64, gx: i64, gy: i64, gz: i64, blk_x: i64, blk_y: i64, blk_z: i64, shared_mem: i64, args: [i64]) -> i64
-@unsafe(reason: "raw CUDA device/runtime ABI; contract: false means the operation failed or was refused", capabilities: [ffi])
-extern fn rt_cuda_unload_module(module: i64) -> bool
-@unsafe(reason: "raw CUDA device/runtime ABI; contract: false means the operation failed or was refused", capabilities: [ffi])
-extern fn rt_cuda_synchronize() -> bool
+extern fn rt_cuda_module_get_function(module: i64, func_name: text) -> i64
+@unsafe(reason: "raw CUDA device/runtime ABI; contract: 0 means success, negative means error", capabilities: [ffi])
+extern fn rt_cuda_launch_kernel(module: i64, func_name: text, grid_x: i64, grid_y: i64, grid_z: i64, block_x: i64, block_y: i64, block_z: i64, args_ptr: i64) -> i64
+@unsafe(reason: "raw CUDA device/runtime ABI; contract: negative means the operation failed", capabilities: [ffi])
+extern fn rt_cuda_module_unload(module: i64) -> i64
+@unsafe(reason: "raw CUDA device/runtime ABI; contract: negative means the operation failed", capabilities: [ffi])
+extern fn rt_cuda_sync() -> i64
+@unsafe(reason: "raw host staging allocation ABI; contract: zero means failure", capabilities: [ffi, raw_ptr])
+extern fn rt_alloc(size: i64) -> i64
+@unsafe(reason: "raw host staging release ABI; contract: ownership is caller-established", capabilities: [ffi, raw_ptr])
+extern fn rt_free(ptr: i64)
+@unsafe(reason: "raw pointer offset i64 write ABI; contract: caller establishes allocation bounds", capabilities: [ffi, raw_ptr])
+extern fn rt_ptr_write_i64(ptr: i64, offset: i64, value: i64)
 @unsafe(reason: "raw CUDA device/runtime ABI; contract: negative means creation failed, non-negative is a stream handle", capabilities: [ffi])
 extern fn rt_cuda_stream_create(flags: i64) -> i64
 @unsafe(reason: "raw CUDA device/runtime ABI; contract: 0 means the operation failed", capabilities: [ffi])
@@ -562,12 +568,46 @@ impl GpuSolver:
     # ── Kernel compilation ──────────────────────────────────────────────────
     @unsafe(reason: "raw CUDA solver ownership and dispatch boundary", capabilities: [ffi])
     me ensure_kernels_compiled():
-        if self.vel_module == 0:
-            self.vel_module = rt_cuda_compile_ptx(VELOCITY_KERNEL_PTX)
-            self.vel_kernel = rt_cuda_get_function(self.vel_module, "solve_velocity_batch")
-        if self.pos_module == 0:
-            self.pos_module = rt_cuda_compile_ptx(POSITION_KERNEL_PTX)
-            self.pos_kernel = rt_cuda_get_function(self.pos_module, "solve_position_batch")
+        if self.vel_module <= 0:
+            self.vel_module = rt_cuda_module_load_data(VELOCITY_KERNEL_PTX)
+            if self.vel_module > 0:
+                self.vel_kernel = rt_cuda_module_get_function(self.vel_module, "solve_velocity_batch")
+        if self.pos_module <= 0:
+            self.pos_module = rt_cuda_module_load_data(POSITION_KERNEL_PTX)
+            if self.pos_module > 0:
+                self.pos_kernel = rt_cuda_module_get_function(self.pos_module, "solve_position_batch")
+
+    # Stage an [i64] parameter vector into the void** args_ptr expected by
+    # rt_cuda_launch_kernel, launch on (module, func_name), and check status.
+    @unsafe(reason: "raw CUDA solver parameter staging and launch ABI", capabilities: [ffi, raw_ptr])
+    fn _launch_kernel_i64_args(module: i64, func_name: text, grid_x: i64, grid_y: i64, grid_z: i64,
+            block_x: i64, block_y: i64, block_z: i64, args: [i64]) -> i64:
+        if module <= 0:
+            return -1
+        val n = args.len()
+        var args_ptr: i64 = 0
+        var values: i64 = 0
+        var pointers: i64 = 0
+        if n > 0:
+            values = rt_alloc(n * 8)
+            pointers = rt_alloc(n * 8)
+            if values == 0 or pointers == 0:
+                if values != 0:
+                    rt_free(values)
+                if pointers != 0:
+                    rt_free(pointers)
+                return -2
+            for i in 0..n:
+                rt_ptr_write_i64(values, i * 8, args[i])
+                rt_ptr_write_i64(pointers, i * 8, values + i * 8)
+            args_ptr = pointers
+        val rc = rt_cuda_launch_kernel(
+            module, func_name, grid_x, grid_y, grid_z,
+            block_x, block_y, block_z, args_ptr)
+        if n > 0:
+            rt_free(pointers)
+            rt_free(values)
+        rc
 
     # ── Device buffer helpers ───────────────────────────────────────────────
     # Ensures device array pointer holds at least `need` f64 elements.
@@ -658,8 +698,8 @@ impl GpuSolver:
     # One kernel launch per color batch; each thread solves one constraint.
     # Graph coloring guarantees no two constraints in a batch share a body,
     # so threads write-conflict-free impulses to the body velocity arrays.
-    @unsafe(reason: "raw CUDA solver ownership and dispatch boundary", capabilities: [ffi])
-    me dispatch_velocity_solve(coloring: ColorAssignment):
+    @unsafe(reason: "raw CUDA solver ownership and dispatch boundary", capabilities: [ffi, raw_ptr])
+    me dispatch_velocity_solve(coloring: ColorAssignment) -> bool:
         val BLOCK = 128
         var iter = 0
         while iter < self.velocity_iterations:
@@ -680,15 +720,22 @@ impl GpuSolver:
                         self.d_friction, self.d_lambda_n, self.d_lambda_t,
                         batch_start, batch_count
                     ]
-                    rt_cuda_launch_kernel(self.vel_kernel, grid_x, 1, 1, BLOCK, 1, 1, 0, args)
-                    rt_cuda_synchronize()
+                    val launch_rc = self._launch_kernel_i64_args(
+                        self.vel_module, "solve_velocity_batch",
+                        grid_x, 1, 1, BLOCK, 1, 1, args)
+                    if launch_rc != 0:
+                        return false
+                    val sync_rc = rt_cuda_sync()
+                    if sync_rc != 0:
+                        return false
                 color = color + 1
             iter = iter + 1
+        true
 
     # ── Position solve dispatch ─────────────────────────────────────────────
     # Baumgarte position correction per color batch.
-    @unsafe(reason: "raw CUDA solver ownership and dispatch boundary", capabilities: [ffi])
-    me dispatch_position_solve(coloring: ColorAssignment):
+    @unsafe(reason: "raw CUDA solver ownership and dispatch boundary", capabilities: [ffi, raw_ptr])
+    me dispatch_position_solve(coloring: ColorAssignment) -> bool:
         val BLOCK = 128
         var iter = 0
         while iter < self.position_iterations:
@@ -710,10 +757,17 @@ impl GpuSolver:
                         baumgarte_bits, slop_bits,
                         batch_start, batch_count
                     ]
-                    rt_cuda_launch_kernel(self.pos_kernel, grid_x, 1, 1, BLOCK, 1, 1, 0, args)
-                    rt_cuda_synchronize()
+                    val launch_rc = self._launch_kernel_i64_args(
+                        self.pos_module, "solve_position_batch",
+                        grid_x, 1, 1, BLOCK, 1, 1, args)
+                    if launch_rc != 0:
+                        return false
+                    val sync_rc = rt_cuda_sync()
+                    if sync_rc != 0:
+                        return false
                 color = color + 1
             iter = iter + 1
+        true
 
     # ── Download results ────────────────────────────────────────────────────
     # Copy modified velocity and position arrays back to CPU SolverBodyStore2D.
@@ -730,29 +784,33 @@ impl GpuSolver:
         rt_cuda_memcpy_d2h(bodies.pos_y   as [u8], self.d_pos_y,    byte_n)
 
     # ── Top-level solve ─────────────────────────────────────────────────────
-    @unsafe(reason: "orchestrates unverified raw CUDA solver operations", capabilities: [ffi])
+    @unsafe(reason: "orchestrates unverified raw CUDA solver operations", capabilities: [ffi, raw_ptr])
     me solve(bodies: SolverBodyStore2D, constraints: ContactConstraintSoA):
         if constraints.count == 0:
             return
         val coloring = greedy_color(constraints, bodies.body_count)
         self.ensure_kernels_compiled()
+        if self.vel_module <= 0 or self.pos_module <= 0:
+            return
         self.upload_bodies(bodies)
         self.upload_constraints(constraints)
-        self.dispatch_velocity_solve(coloring)
-        self.dispatch_position_solve(coloring)
+        if not self.dispatch_velocity_solve(coloring):
+            return
+        if not self.dispatch_position_solve(coloring):
+            return
         self.download_results(bodies)
 
     # ── Cleanup ─────────────────────────────────────────────────────────────
     @unsafe(reason: "raw CUDA solver ownership and dispatch boundary", capabilities: [ffi])
     me destroy():
-        if self.vel_module != 0:
-            rt_cuda_unload_module(self.vel_module)
-            self.vel_module = 0
-            self.vel_kernel = 0
-        if self.pos_module != 0:
-            rt_cuda_unload_module(self.pos_module)
-            self.pos_module = 0
-            self.pos_kernel = 0
+        if self.vel_module > 0:
+            rt_cuda_module_unload(self.vel_module)
+        self.vel_module = 0
+        self.vel_kernel = 0
+        if self.pos_module > 0:
+            rt_cuda_module_unload(self.pos_module)
+        self.pos_module = 0
+        self.pos_kernel = 0
         # Free body device buffers
         if self.d_vel_x      != 0: rt_cuda_mem_free(self.d_vel_x)
         if self.d_vel_y      != 0: rt_cuda_mem_free(self.d_vel_y)

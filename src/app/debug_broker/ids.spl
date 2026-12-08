@@ -1,0 +1,70 @@
+# reason: design §3/§4 fixes i64 incarnation/counter/timestamp signatures; specs and downstream items B-H depend on them.
+#![allow(primitive_api)]
+# Debug broker identity: qualified session ids (design §3). Pure, no I/O.
+
+pub struct DaemonName:
+    value: text
+
+pub struct QualifiedSessionId:
+    daemon: DaemonName
+    sid: text
+    incarnation: i64
+
+pub struct SidMint:
+    sid: text
+    counter: i64
+
+fn is_lower(c: text) -> bool:
+    c >= "a" and c <= "z"
+
+fn is_digit(c: text) -> bool:
+    c >= "0" and c <= "9"
+
+# ^[a-z][a-z0-9_-]{0,31}$
+fn daemon_name_ok(s: text) -> bool:
+    val n = s.byte_len()
+    if n == 0 or n > 32:
+        return false
+    var i = 0
+    while i < n:
+        val c = s.substring(i, i + 1)
+        val ok = is_lower(c) or (i > 0 and (is_digit(c) or c == "_" or c == "-"))
+        if not ok:
+            return false
+        i = i + 1
+    true
+
+# ^[a-z][0-9]+$
+fn sid_ok(s: text) -> bool:
+    val n = s.byte_len()
+    if n < 2 or not is_lower(s.substring(0, 1)):
+        return false
+    var i = 1
+    while i < n:
+        if not is_digit(s.substring(i, i + 1)):
+            return false
+        i = i + 1
+    true
+
+pub fn qualified_id_grammar_ok(s: text) -> bool:
+    val parts = s.split("/")
+    if parts.len() != 2:
+        return false
+    daemon_name_ok(parts[0]) and sid_ok(parts[1])
+
+pub fn qualified_id_parse(s: text) -> Result<QualifiedSessionId, text>:
+    if not qualified_id_grammar_ok(s):
+        return Err("invalid session id '{s}': expected <daemon>/<sid>, e.g. host/d17")
+    val parts = s.split("/")
+    Ok(QualifiedSessionId(daemon: DaemonName(value: parts[0]), sid: parts[1], incarnation: 0))
+
+pub fn qualified_id_format(id: QualifiedSessionId) -> text:
+    "{id.daemon.value}/{id.sid}"
+
+pub fn qualified_id_with_incarnation(id: QualifiedSessionId, inc: i64) -> QualifiedSessionId:
+    QualifiedSessionId(daemon: id.daemon, sid: id.sid, incarnation: inc)
+
+# Pure: the owner persists the returned counter before publishing the session.
+pub fn next_sid(prefix: text, counter: i64) -> SidMint:
+    val next = counter + 1
+    SidMint(sid: "{prefix}{next}", counter: next)

@@ -211,3 +211,30 @@ Deferred, with reasons:
 - **Native runtime:** `io_print.rs` `rt_stdout_write` / `rt_stderr_write` still
   print the display form for `[u8]`. The interpreter is fixed; compiled
   binaries are not.
+
+## Compiler-core check & `rt_bytes_to_text` pass (2026-12-08)
+
+- **Fixed in `src/compiler/`:**
+  - `src/compiler/70.backend/backend/backend_types.spl`: removed duplicate `extern fn rt_bytes_to_text`, changed declaration to `-> text?`, and updated `compileerror_owned_text` to `rt_bytes_to_text(value.bytes()) ?? value`.
+  - `src/compiler/80.driver/driver_entry_closure_core.spl`: changed `extern fn rt_bytes_to_text` to `-> text?` and updated probe call to `rt_bytes_to_text(probe_bytes) ?? ""`.
+- **Current compiler-core state:**
+  - `src/compiler/40.mono/` has been removed from the tree; `hir_codec.spl`, `hir_codec_support.spl`, `flat_pool_codec.spl`, and `switch_operators_calls.spl` now report 0 `NIL-RET-001` findings (`nil_return_non_optional_lint_rule()`).
+  - `src/compiler/50.mir/mir_data.spl:339` (`end_function() -> MirFunction` returning `None` when sentinel credit is exhausted) is intentionally pinned by `test/01_unit/compiler/mir/loop_view_builder_capture_v1_spec.spl` (20/20 PASS).
+  - `src/compiler/00.common/value_access.spl:rt_enum_payload:TPayload` remains an intentional `@unsafe` generic raw-ABI boundary.
+- **Verified (interpreter):**
+  - `test/01_unit/compiler/lint/nil_return_non_optional_rule_spec.spl`: 16/16 PASS
+  - `test/01_unit/compiler/80.driver/entry_import_resolution_breadth_spec.spl`: 5/5 PASS
+  - `test/01_unit/compiler/backend_plugin/backend_plugin_contract_spec.spl`: 5/5 PASS
+- **Remaining open outside `src/compiler/`:** `scripts/check/check-non-optional-nil-return.shs` still reports non-compiler class (a)/(b) debt (`src/lib/**`, `src/os/**`, `src/runtime/simple_core/core_string.spl`, `rt_alias_map.sdn`, `test/**`) plus native `io_print.rs` `[u8]` output.
+
+## `src/lib/` `rt_bytes_to_text` & `bytes_to_text` Pass (2026-12-08, work/goal-fix-p2-strbrace-nonascii-20261208)
+
+- **Fixed all 10 `src/lib/**` `rt_bytes_to_text` class (a) declarations (`-> text?`) and callers, plus `bytes_to_text` class (b) wrapper:**
+  - `src/lib/common/text_bytes.spl`: `extern fn rt_bytes_to_text(bytes: [u8]) -> text?` and `bytes_to_text` falls back `?? ""` on invalid UTF-8 instead of returning `nil` through `-> text`.
+  - `src/lib/common/base_encoding/utilities.spl`, `src/lib/common/encoding/byte_char.spl`, `src/lib/common/encoding/utf8.spl`, `src/lib/common/encoding/width_index.spl`, `src/lib/common/string_core.spl`: updated `rt_bytes_to_text` to `-> text?` and checked/guarded call sites.
+  - `src/lib/nogc_sync_mut/gpu/engine2d/sffi_directx.spl`, `src/lib/nogc_sync_mut/gpu/engine2d/sffi_vulkan.spl`, `src/lib/nogc_sync_mut/io/metal_sffi.spl`, `src/lib/nogc_sync_mut/io/telnet_serial_bridge.spl`: updated `rt_bytes_to_text` to `-> text?` and guarded raw C-string/serial readers with `?? ""`.
+- **Guard counts (`scripts/check/check-non-optional-nil-return.shs`):** reduced from `93 new + 5 stale class (a), 4 new class (b)` to **`83 new + 5 stale class (a), 3 new class (b), 0 class (c)`** (remaining 3 class (b): `platform_name_raw` + 2 heuristic matches `string_from_byte_array` / `_sffi_core_string_rt_enum_new` where Rust impls never return `Value::Nil`; remaining class (a): `src/os/**`, `src/lib/nogc_sync_mut/io/process_ops.spl`, `http_client_core.spl`, `windows_https_stream_v1.spl`, `enum_wire.spl`, `display_detect.spl`, `sffi/platform.spl`, `sys/pty.spl`, `rt_alias_map.sdn`, `test/**`).
+- **Verified (`--mode=interpreter`):**
+  - `test/01_unit/lib/common/bytes_to_text_nil_return_guard_spec.spl`: **4/4 PASS**
+  - `test/01_unit/lib/common/encoding/bytes_to_text_checked_spec.spl`: **5/5 PASS**
+  - `test/01_unit/compiler/lint/nil_return_non_optional_rule_spec.spl`: **16/16 PASS**

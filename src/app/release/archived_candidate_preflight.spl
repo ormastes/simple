@@ -9,6 +9,7 @@ use std.common.crypto.sha256.{sha256_stream_v1_new}
 use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
 use std.common.json.parser.{JsonParseLimits}
 use std.common.json.value.{JsonValue, json_parse_value_strict_bounded, json_value_as_array, json_value_as_bool, json_value_as_text, json_value_field}
+use std.nogc_sync_mut.archive.zip_reader.{RetainedZipLimits, RetainedZipExtractedStage, extract_retained_flat_zip_to_private_stage, extract_retained_flat_zip_deflate_to_private_stage}
 use std.nogc_sync_mut.http_client.bounded_endpoint_v1.{BoundedHttpTargetV1, bounded_http_target_v1}
 use std.nogc_sync_mut.http_client.bounded_response_v1.{BoundedHttpReadV1}
 use std.nogc_sync_mut.http_client.github_artifact_endpoint_v1.{github_public_provider_address_v1}
@@ -438,6 +439,32 @@ pub fn spool_archived_candidate_artifact_v1(candidate: CandidateManifest, approv
         case Err(reason):
             val _cleaned = dir_remove_all(spool_root)
             Err(reason)
+
+# Bounded extraction coupling from a verified private candidate spool into a
+# private exclusive stage root. Keeps the spool handle rooted and read-only,
+# and removes any partial stage directory on failure.
+pub fn extract_spooled_archived_candidate_v1(spooled: ArchivedCandidateSpooledArtifactV1,
+        expected_names: [text], limits: RetainedZipLimits, owned_stage_parent: text,
+        allow_deflate: bool = false) -> Result<RetainedZipExtractedStage, text>:
+    if spooled.spool_root == "" or not sha256_lower_hex_valid(spooled.archive_sha256) or
+            spooled.archive_bytes < 22u64 or spooled.archive_bytes > ARCHIVE_MAX_BYTES:
+        return Err("Spooled candidate archive identity is invalid")
+    if not dir_is_real_no_follow(spooled.spool_root):
+        return Err("Spooled candidate directory is unavailable")
+    var reader = retained_file_open_under_root_v1(spooled.spool_root, "candidate.zip", spooled.archive_bytes)?
+    val outcome = if allow_deflate:
+        extract_retained_flat_zip_deflate_to_private_stage(reader, expected_names, limits,
+            spooled.archive_bytes, spooled.archive_sha256, owned_stage_parent)
+    else:
+        extract_retained_flat_zip_to_private_stage(reader, expected_names, limits,
+            spooled.archive_bytes, spooled.archive_sha256, owned_stage_parent)
+    if not reader.close():
+        match outcome:
+            case Ok(stage):
+                val _cleaned = dir_remove_all(stage.root)
+            case Err(_): ()
+        return Err("Cannot close spooled candidate archive reader")
+    outcome
 
 fn _read_archived_candidate_status(root: text, version: text, attempt: i64, state_digest: text) -> Result<CandidateStatus, text>:
     val promotion = plan_persisted_candidate_promotion(root, version, attempt, state_digest)

@@ -1,5 +1,13 @@
 # Literal `{ ... }` sharing a string with other `{placeholder}`s is silently swallowed, not interpolated
 
+## 2026-12-08 — ARM64 Linux verification & shard closure (goal-a2-v4)
+
+- **Status:** FIXED (closed in `doc/08_tracking/bug/db/interp_brace_literal_collides_with_string_interpolation_2026-07-03.sdn`).
+- Re-verified on ARM64 Linux (`bin/local/simple --mode=interpreter`):
+  - Reproducer: `test/01_unit/compiler/frontend/interp_brace_literal_collision_spec.spl`: `11/11` PASS (`RC=0`)
+  - Prevention: `test/01_unit/compiler/frontend/string_interp_brace_escape_spec.spl`: `7/7` PASS (`RC=0`)
+  - Siblings: `test/01_unit/compiler/frontend/interp_brace_literal_fragment_spec.spl`: `3/3` PASS (`RC=0`), `test/01_unit/compiler/interpreter/brace_literal_interp_enum_to_string_spec.spl`: `3/3` PASS (`RC=0`).
+
 ## 2026-11-25 — VERIFIED FIXED on release/1.0.0 (repro shapes all deterministic + diagnosed)
 
 Verified on a `release/1.0.0` worktree @ `47d6c5eddd5` (Windows 11 / Git Bash),

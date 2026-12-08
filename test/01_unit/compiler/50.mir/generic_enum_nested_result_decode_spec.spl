@@ -23,11 +23,10 @@ These keep their words and get no rebuild:
 - text and record instantiations
 - the recursive slot of a self-referential enum (`More(n: Nest<T>)`),
   where the static walk would not end; its top-level slots still decode
-- tuple and array results, recorded in todo_db row 1007
 - a callee that takes a generic enum parameter
-- a top-level `Hold<T>?` result: `if val` types its binder from the
-  declared `Hold<T>` and decodes the payload as a tagged `T`, while `match`
-  reads a rebuilt instance raw, so the two consumers need one typing first
+
+A top-level `Hold<T>?`, tuple, array and multi-slot payload results are
+covered by generic_enum_result_shapes_decode_spec.
 """
 
 # @tag: unit, compiler, mir
@@ -92,7 +91,6 @@ fn after(lst: [text], marker: text) -> [text]:
 val HOLD = "enum Hold<T>:\n    Full(v: T)\n    Empty\n"
 val WRAP = "enum Wrap<T>:\n    W(h: Hold<T>)\n    Nothing\n"
 val MKW = "fn mkw<T>(x: T) -> Wrap<T>:\n    Wrap.W(Hold.Full(x))\n"
-val MO = "fn mo<T>(x: T) -> Hold<T>?:\n    Some(Hold.Full(x))\n"
 val DECODE = "erased_enum_payload_decode"
 val OPT_DECODE = "erased_enum_option_decode"
 val WO = "enum WO<T>:\n    W(h: Hold<T>?)\n"
@@ -142,14 +140,6 @@ describe "generic enum under a Some slot of a free generic call result (TODO 100
         expect(count_of(s.labels, OPT_DECODE)).to_equal(1)
 
 describe "nested decode leaves these unchanged":
-    it "keeps a top-level Hold<T>? result for if val, which decodes the declared T":
-        val src = HOLD + MO + "fn f() -> f64:\n    if val h = mo(2.5):\n        match h:\n            case Full(v): return v\n            case Empty: return 0.0\n    0.0\n"
-        val s = shape_of(src, "f")
-        expect(s.errors).to_equal(0)
-        expect(count_of(s.labels, OPT_DECODE)).to_equal(0)
-        expect(count_of(s.labels, DECODE)).to_equal(0)
-        expect(count_of(after(s.callees, "mo"), "rt_value_as_float")).to_equal(1)
-
     it "keeps the erased bodies bare constructions":
         val w = shape_of(HOLD + WRAP + MKW, "mkw")
         expect(w.errors).to_equal(0)
@@ -171,14 +161,6 @@ describe "nested decode leaves these unchanged":
         # The PR #15368 top-level decode of Leaf; the More(n) slot is not walked.
         expect(count_of(s.labels, DECODE)).to_equal(1)
         expect(count_of(after(s.callees, "mkn"), "rt_enum_new")).to_equal(1)
-
-    it "does not rebuild a tuple or array result":
-        val t = shape_of(HOLD + "fn mt<T>(x: T) -> (Hold<T>, i64):\n    (Hold.Full(x), 1)\nfn f() -> f64:\n    val (h, n) = mt(2.5)\n    match h:\n        case Full(v): v\n        case Empty: 0.0\n", "f")
-        expect(t.errors).to_equal(0)
-        expect(count_of(t.labels, DECODE)).to_equal(0)
-        val a = shape_of(HOLD + "fn ma<T>(x: T) -> [Hold<T>]:\n    [Hold.Full(x)]\nfn f() -> i64:\n    ma(2.5).len()\n", "f")
-        expect(a.errors).to_equal(0)
-        expect(count_of(a.labels, DECODE)).to_equal(0)
 
     it "does not rebuild when the callee takes a generic enum parameter":
         val src = HOLD + WRAP + "fn wr<T>(h: Hold<T>) -> Wrap<T>:\n    Wrap.W(h)\n" + wrap_match("f64", "wr(Hold.Full(2.5))", "0.0")

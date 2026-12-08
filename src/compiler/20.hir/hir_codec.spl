@@ -19,11 +19,15 @@
 use compiler.hir.function_cold_attrs_v1.{cold_has_export_attr_v1}
 use compiler.hir.hir_types.{HirModule}
 use compiler.hir.hir_types.{SymbolId}  # explicit: glob is not an import-origin for surface projection
-use compiler.hir.hir_definitions.{HirFunction, HirStruct, HirClass, HirEnum,
+use compiler.hir.hir_definitions.{HirFunction, HirStruct, HirClass, HirField, HirEnum,
     HirBitfield, HirTrait, HirConst, HirParam}
 use compiler.hir.hir_types.{HirType, HirTypeKind}  # explicit: enum constructors need their declared runtime owner
 use compiler.hir.hir_types.{SymbolTable}  # explicit: class return type for the cycle-128 handle getters
-use compiler.hir.abi_interface.{HirAbiInterfaceEncoderV1, HIR_ABI_INTERFACE_DOMAIN_V1}
+use compiler.hir.abi_interface.{HirAbiInterfaceEncoderV1, HIR_ABI_INTERFACE_DOMAIN_V1,
+    HirCtorFieldSchemaV1, HirCtorSchemaV1, HirCallableReadinessSchemaV1,
+    HirInterfaceSchemaBundleV1, hir_interface_schema_from_module_v1,
+    hir_interface_schema_encode_v1, hir_interface_schema_decode_v1,
+    hir_abi_interface_has_field_schema_v1}
 use compiler.common.attributes.{FunctionAttr}
 use compiler.common.diagnostics.span.{Span}
 use compiler.hir.hir_codec_key_order.{hc_order_symbol_id_keys_v1}
@@ -37,6 +41,8 @@ use compiler.hir.generated.hir_codec.{hc_enc_hir_module, hc_dec_hir_module}
 use std.common.encoding.utf8.{text_byte_len}
 use std.common.crypto.sha256.{sha256_text}
 use std.env.{env_get}
+use std.nogc_sync_mut.sffi.transient.{transient_promote, transient_session_heap_id_v1}
+use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
 
 # v8 uses typed dictionary key order and rejects v7 bucket-order records.
 # v7 rejected v6 records whose integer 3 was serialized as nil (N).
@@ -590,20 +596,119 @@ fn hir_decode_intern_enabled() -> bool:
 fn hir_decode_interned_texts() -> i64:
     _hir_decode_interned_texts
 
+# Cross-entry sharing (2026-12-08). The per-module sharing above still left one
+# string per distinct text PER ENTRY, and every importer's entry repeats the
+# same module names, snapshot paths and declaration keys. On the 1,896-module
+# full-CLI closure a MIR shard worker kept ~0.55 MiB of decoded text per
+# cache-hit module, ~85 % of it equal to a text an earlier entry already held.
+# hir_cache_load (driver_hir_cache.spl), the one loader that owns its decode
+# scope, arms a process-wide table before that scope: a decoded line equal to
+# a text an earlier COMMITTED load kept points at that string; after the hit
+# is promoted, the lines first seen by this load are promoted and join the
+# table. So the table only ever holds strings that outlive the decode scope.
+# Texts are immutable values: the decoded module is value-identical and
+# re-encodes byte-for-byte.
+# - Lines shorter than HIR_DECODE_SHARE_MIN_BYTES_V1 stay per entry (scalars,
+#   sentinels and short names: little to gain, more table rows).
+# - Refused inside a scope (a HIR shard transaction or another owner's scope).
+# - Tied to the build session heap (on by default, SIMPLE_BUILD_SESSION): with
+#   a live session the table, its promoted strings and the decoded modules
+#   that point at them are all session-owned and die together at session end.
+#   The table is dropped and recreated whenever the session id differs from
+#   the one it was built under, so it never answers with a string a previous
+#   session freed, nor fills a session's table with persistent strings.
+# - A rejected decode commits nothing; its lines die with the scope.
+# - Cost: every distinct long line the loads see stays resident once, used or
+#   not (46.8 MiB with headers over all 1,895 full-CLI entries, measured).
+# SIMPLE_HIR_DECODE_SHARE=0 turns it off (A/B switch), read once.
+
+val HIR_DECODE_SHARE_MIN_BYTES_V1: i64 = 12
+var _hir_decode_share_ready: bool = false
+var _hir_decode_share_on: bool = false
+var _hir_decode_share_armed: bool = false
+var _hir_decode_share_session: u32 = 0u32
+var _hir_decode_shared_texts: Dict<text, text> = {}
+var _hir_decode_share_idle: [text] = []
+var _hir_decode_share_pending: [text] = []
+var _hir_decode_shared_hits: i64 = 0
+# Row count kept as a scalar: the summary line may print after the session
+# that owned the table ended, so nothing outside arm and commit touches the dict.
+var _hir_decode_shared_count: i64 = 0
+
+# Process-lifetime count of decoded lines that reused a text from an earlier entry.
+fn hir_decode_shared_hits_v1() -> i64:
+    _hir_decode_shared_hits
+
+fn hir_decode_shared_texts_count_v1() -> i64:
+    _hir_decode_shared_count
+
+# Arm sharing for the next decode. Call at scope state 0, right before opening
+# the decode scope the caller owns: a (re)created table and idle list belong to
+# the current session, or are persistent without one. False when refused.
+fn hir_decode_share_arm_v1() -> bool:
+    if transient_array_scope_state_v1() != 0:
+        return false
+    val session = transient_session_heap_id_v1()
+    if not _hir_decode_share_ready or session != _hir_decode_share_session:
+        if not _hir_decode_share_ready:
+            _hir_decode_share_on = (env_get("SIMPLE_HIR_DECODE_SHARE") ?? "") != "0"
+        _hir_decode_share_ready = true
+        _hir_decode_share_session = session
+        _hir_decode_shared_texts = {}
+        _hir_decode_shared_count = 0
+        _hir_decode_share_idle = []
+        _hir_decode_share_pending = _hir_decode_share_idle
+    _hir_decode_share_armed = _hir_decode_share_on
+    _hir_decode_share_armed
+
+# Close the armed decode. Call after the caller paused its decode scope (and
+# promoted a hit) and before it ends the scope, on every path. `hit` commits
+# this load's new lines; otherwise they die with the scope. Leaves the pending
+# list pointing at the idle list made at arm time, never at a scope-owned one. False
+# only when a line refused promotion (it is then left out of the table).
+fn hir_decode_share_commit_v1(hit: bool) -> bool:
+    if not _hir_decode_share_armed:
+        return true
+    var ok = true
+    if hit:
+        for line in _hir_decode_share_pending:
+            if not _hir_decode_shared_texts.contains_key(line):
+                if transient_promote(line):
+                    _hir_decode_shared_texts[line] = line
+                    _hir_decode_shared_count = _hir_decode_shared_count + 1
+                else:
+                    ok = false
+    _hir_decode_share_pending = _hir_decode_share_idle
+    _hir_decode_share_armed = false
+    ok
+
 fn hir_decode_intern_lines(lines: [text]) -> [text]:
     var canon: Dict<text, text> = {}
     var out: [text] = []
     var shared: i64 = 0
+    var cross: i64 = 0
+    var pending: [text] = []
+    val share = _hir_decode_share_armed
     for line in lines:
         if line.byte_len() < 3:
             out.push(line)
         elif canon.contains_key(line):
             out.push(canon[line])
             shared = shared + 1
+        elif share and line.byte_len() >= HIR_DECODE_SHARE_MIN_BYTES_V1 and _hir_decode_shared_texts.contains_key(line):
+            val kept: text = _hir_decode_shared_texts[line]
+            canon[line] = kept
+            out.push(kept)
+            cross = cross + 1
         else:
             canon[line] = line
             out.push(line)
+            if share and line.byte_len() >= HIR_DECODE_SHARE_MIN_BYTES_V1:
+                pending.push(line)
     _hir_decode_interned_texts = _hir_decode_interned_texts + shared
+    _hir_decode_shared_hits = _hir_decode_shared_hits + cross
+    if share:
+        _hir_decode_share_pending = pending
     out
 
 fn hir_module_decode(blob: text) -> HirModule?:
@@ -793,6 +898,100 @@ fn hir_codec_roundtrip_line(rt: HirCodecRoundTrip, path: text) -> text:
         line = line + "\treason=" + rt.reason
     line
 
+fn hir_codec_interface_schema_encode_v1(
+    module: HirModule,
+    async_classes: Dict<text, (bool, [text], text)>,
+    effective_public_by_name: Dict<text, bool>,
+    callable_readiness: Dict<text, [text]>
+) -> Result<text, text>:
+    match hir_interface_schema_from_module_v1(module, async_classes, effective_public_by_name, callable_readiness):
+        case Err(reason): Err(reason)
+        case Ok(bundle): Ok(hir_interface_schema_encode_v1(bundle))
+
+fn hir_codec_interface_schema_decode_v1(raw: text) -> Result<HirInterfaceSchemaBundleV1, text>:
+    hir_interface_schema_decode_v1(raw)
+
+fn hir_codec_validate_abi_interface_has_field_schema_v1(encoded_abi: text) -> Result<bool, text>:
+    hir_abi_interface_has_field_schema_v1(encoded_abi)
+
+fn _codec_find_ctor_schema(ctors: [HirCtorSchemaV1], name: text) -> HirCtorSchemaV1?:
+    for c in ctors:
+        if c.name == name:
+            return Some(c)
+    None
+
+fn _codec_verify_record_fields_match(ctor: HirCtorSchemaV1, fields: [HirField]) -> Result<bool, text>:
+    if ctor.fields.len() != fields.len():
+        return Err("legacy_interface_missing_schema_facts: field count mismatch on " + ctor.name)
+    var i = 0
+    while i < fields.len():
+        val hf: HirField = fields[i]
+        val sf: HirCtorFieldSchemaV1 = ctor.fields[i]
+        if sf.name != hf.name or not sf.has_default_known or not sf.required_known or sf.has_default != hf.has_default:
+            return Err("legacy_interface_missing_schema_facts: field schema mismatch on " + ctor.name + "." + hf.name)
+        i = i + 1
+    Ok(true)
+
+fn hir_codec_decoded_constructors_from_module_v1(blob: text, interface_schema_raw: text) -> Result<HirInterfaceSchemaBundleV1, text>:
+    val decoded = hir_module_decode(blob)
+    if decoded.is_none():
+        return Err("legacy_interface_missing_schema_facts: corrupt or unsupported HIR module blob")
+    val module: HirModule = decoded.unwrap()
+    val bundle_res = hir_interface_schema_decode_v1(interface_schema_raw)
+    match bundle_res:
+        case Err(reason): return Err(reason)
+        case Ok(bundle):
+            if not bundle.schema_facts_present:
+                return Err("legacy_interface_missing_schema_facts: bundle missing schema facts")
+            val class_keys: [SymbolId] = module.classes.keys()
+            for dk in class_keys:
+                var class_absent = false
+                unsafe:
+                    class_absent = module.classes[dk] == nil
+                if class_absent:
+                    continue
+                val cls: HirClass = module.classes[dk]
+                match _codec_find_ctor_schema(bundle.constructors, cls.name):
+                    case None:
+                        return Err("legacy_interface_missing_schema_facts: missing class constructor schema " + cls.name)
+                    case Some(ctor):
+                        match _codec_verify_record_fields_match(ctor, cls.fields):
+                            case Err(r): return Err(r)
+                            case Ok(_): ()
+            val struct_keys: [SymbolId] = module.structs.keys()
+            for dk in struct_keys:
+                var struct_absent = false
+                unsafe:
+                    struct_absent = module.structs[dk] == nil
+                if struct_absent:
+                    continue
+                val st: HirStruct = module.structs[dk]
+                match _codec_find_ctor_schema(bundle.constructors, st.name):
+                    case None:
+                        return Err("legacy_interface_missing_schema_facts: missing struct constructor schema " + st.name)
+                    case Some(ctor):
+                        match _codec_verify_record_fields_match(ctor, st.fields):
+                            case Err(r): return Err(r)
+                            case Ok(_): ()
+            var call_by_name: Dict<text, HirCallableReadinessSchemaV1> = {}
+            for cr in bundle.callables:
+                call_by_name[cr.name] = cr
+            val fn_keys: [SymbolId] = module.functions.keys()
+            for dk in fn_keys:
+                var fn_absent = false
+                unsafe:
+                    fn_absent = module.functions[dk] == nil
+                if fn_absent:
+                    continue
+                val func: HirFunction = module.functions[dk]
+                if func.is_public:
+                    if not call_by_name.contains_key(func.name):
+                        return Err("legacy_interface_missing_schema_facts: missing callable readiness schema " + func.name)
+                    val cr = call_by_name[func.name]
+                    if not cr.schema_facts_present:
+                        return Err("legacy_interface_missing_schema_facts: callable lacks schema facts " + func.name)
+            return Ok(bundle)
+
 export HIR_CODEC_VERSION, HIR_CANONICAL_CODEC_VERSION
 export HIR_CANONICAL_CODEC_RULES_V1, hir_codec_header
 export hir_canonical_codec_header, hir_canonical_codec_rules_identity_v1
@@ -801,6 +1000,7 @@ export hir_canonical_codec_generated_available_v1
 export HirDecodeLimits, HirDecodeAuditUsage, HirDecodeAuditObserver, HirDecodeError
 export hir_module_encode_calls
 export hir_decode_intern_lines, hir_decode_interned_texts
+export hir_decode_share_arm_v1, hir_decode_share_commit_v1, hir_decode_shared_hits_v1, hir_decode_shared_texts_count_v1
 export hir_module_encode, hir_module_encode_canonical, hir_module_encode_reason, hir_module_decode_reason
 export hir_module_has_rt_hal
 export hir_fn_scalars_at_v1
@@ -820,3 +1020,5 @@ export hir_codec_abi_interface_parts_v1, hir_codec_abi_interface_encoded_v1
 export hir_module_decode, hir_module_decode_bounded, hir_module_decode_bounded_audited
 export hir_module_decode_stable
 export HirCodecRoundTrip, hir_codec_roundtrip_selfcheck, hir_codec_roundtrip_line
+export hir_codec_interface_schema_encode_v1, hir_codec_interface_schema_decode_v1
+export hir_codec_validate_abi_interface_has_field_schema_v1, hir_codec_decoded_constructors_from_module_v1

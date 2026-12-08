@@ -24,6 +24,7 @@ use std.nogc_sync_mut.ui.compare_view_host.{compare_view_inspect}
 use std.sffi.cli.{cli_get_args}
 use std.io_runtime.{file_exists}
 use std.nogc_sync_mut.sffi.io.{file_read_bytes}
+use std.nogc_sync_mut.sffi.host_heap.{heap_arrays_owned_by_value}
 use common.image.png_decode.{decode_png_to_argb}
 use common.image.ppm_decode.{decode_ppm_to_argb}
 use common.ui.pixel_diff_core.{argb_channel_max_delta}
@@ -38,22 +39,107 @@ struct DiffResult:
     mismatch_pct_x100: i64
     max_delta: i32
 
+fn _diff_argb_rows_interp(a: [u32], b: [u32], w: i64, h: i64) -> (i64, i32):
+    """Interpreter-optimized ARGB row/block diff using bulk array ops."""
+    var mismatch: i64 = 0
+    var max_delta: i32 = 0
+    var row_a: [u32] = [0u32; w]
+    var row_b: [u32] = [0u32; w]
+    var prev_a: [u32] = [0u32; w]
+    var prev_b: [u32] = [0u32; w]
+    var prev_valid = false
+    var prev_mismatch: i64 = 0
+    var prev_max_delta: i32 = 0
+    val blk: i64 = 64
+    val sub_blk: i64 = 16
+    var y: i64 = 0
+    while y < h:  # cpu-lane-loop-ok: one iteration per image row; identical/flat blocks skip bulk
+        val off = y * w
+        row_a.write_span(a, 0, off, w)
+        row_b.write_span(b, 0, off, w)
+        if row_a != row_b:
+            if prev_valid and row_a == prev_a and row_b == prev_b:
+                mismatch = mismatch + prev_mismatch
+                if prev_max_delta > max_delta:
+                    max_delta = prev_max_delta
+            else:
+                var row_mismatch: i64 = 0
+                var row_max_delta: i32 = 0
+                var x: i64 = 0
+                while x < w:  # cpu-lane-loop-ok: one iteration per 64-pixel block
+                    var n = blk
+                    if x + n > w:
+                        n = w - x
+                    val sa = row_a.slice(x, x + n)
+                    val sb = row_b.slice(x, x + n)
+                    if sa != sb:
+                        if sa.min() == sa.max() and sb.min() == sb.max():
+                            val d = argb_channel_max_delta(sa[0], sb[0])
+                            if d > row_max_delta:
+                                row_max_delta = d
+                            if d > TOLERANCE:
+                                row_mismatch = row_mismatch + n
+                        else:
+                            val bend = x + n
+                            var mx = x
+                            while mx < bend:  # cpu-lane-loop-ok: one iteration per 16-pixel sub-block
+                                var mn = sub_blk
+                                if mx + mn > bend:
+                                    mn = bend - mx
+                                if row_a.slice(mx, mx + mn) != row_b.slice(mx, mx + mn):
+                                    var k = mx
+                                    val mend = mx + mn
+                                    while k < mend:  # cpu-lane-loop-ok: differing pixels in sub-block
+                                        val pa = row_a[k]
+                                        val pb = row_b[k]
+                                        if pa != pb:
+                                            val d = argb_channel_max_delta(pa, pb)
+                                            if d > row_max_delta:
+                                                row_max_delta = d
+                                            if d > TOLERANCE:
+                                                row_mismatch = row_mismatch + 1
+                                        k = k + 1
+                                mx = mx + mn
+                    x = x + n
+                mismatch = mismatch + row_mismatch
+                if row_max_delta > max_delta:
+                    max_delta = row_max_delta
+                prev_a.write_span(row_a, 0, 0, w)
+                prev_b.write_span(row_b, 0, 0, w)
+                prev_mismatch = row_mismatch
+                prev_max_delta = row_max_delta
+                prev_valid = true
+        y = y + 1
+    (mismatch, max_delta)
+
 pub fn diff_argb(a: [u32], aw: i32, ah: i32, b: [u32], bw: i32, bh: i32) -> DiffResult:
     if aw != bw or ah != bh:
         return DiffResult(ok: false, reason: "dimension mismatch " + aw.to_string() + "x" + ah.to_string() +
             " vs " + bw.to_string() + "x" + bh.to_string(), pixels: 0, mismatch: 0, mismatch_pct_x100: 0, max_delta: 0)
-    val n = (aw as i64) * (ah as i64)
+    val w = aw as i64
+    val h = ah as i64
+    val n = w * h
     if n <= 0:
         return DiffResult(ok: false, reason: "empty image", pixels: 0, mismatch: 0, mismatch_pct_x100: 0, max_delta: 0)
+    if a.len() < n or b.len() < n:
+        return DiffResult(ok: false, reason: "truncated pixel buffer", pixels: 0, mismatch: 0, mismatch_pct_x100: 0, max_delta: 0)
+    if heap_arrays_owned_by_value() and n >= 1024:
+        val (mismatch, max_delta) = _diff_argb_rows_interp(a, b, w, h)
+        return DiffResult(
+            ok: true, reason: "", pixels: n, mismatch: mismatch,
+            mismatch_pct_x100: (mismatch * 10000) / n, max_delta: max_delta)
     var mismatch: i64 = 0
     var max_delta = 0
     var i: i64 = 0
     while i < n:  # cpu-lane-loop-ok: one iteration per compared pixel
-        val d = argb_channel_max_delta(a[i], b[i])
-        if d > max_delta:
-            max_delta = d
-        if d > TOLERANCE:
-            mismatch = mismatch + 1
+        val pa = a[i]
+        val pb = b[i]
+        if pa != pb:
+            val d = argb_channel_max_delta(pa, pb)
+            if d > max_delta:
+                max_delta = d
+            if d > TOLERANCE:
+                mismatch = mismatch + 1
         i = i + 1
     DiffResult(
         ok: true, reason: "", pixels: n, mismatch: mismatch,
@@ -138,7 +224,7 @@ pub fn compare_pair(png_path: text, ppm_path: text, ref_viewport_rows: i32 = 0) 
     val b = loaded_b.unwrap()
     compare_view_inspect("chrome catalog " + ppm_path, "simple web", b.0, b.1, b.2, "chrome", a.0, a.1, a.2)
     if ref_viewport_rows > 0 and a.2 > ref_viewport_rows:
-        return diff_argb(a.0[0:(a.1 * ref_viewport_rows)], a.1, ref_viewport_rows, b.0, b.1, b.2)
+        return diff_argb(a.0, a.1, ref_viewport_rows, b.0, b.1, b.2)
     diff_argb(a.0, a.1, a.2, b.0, b.1, b.2)
 
 fn _emit(page: text, r: DiffResult) -> bool:

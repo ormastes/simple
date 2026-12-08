@@ -69,3 +69,30 @@ Result, excluding the decoder's own directory and the check baselines:
 
 So the decoder is dead in production. Per the lead's instruction it is **not**
 deleted: deleting it or fixing it is still the owner's decision. Status stays open.
+
+## Update 2026-12-08 (ARM64 Linux verification)
+
+- Re-verified via `bin/local/simple --mode=interpreter`:
+  - `test/01_unit/lib/common/compress/zstd_libzstd_fixture_decode_spec.spl`: `9 total, 9 passed, 0 failed`
+  - `test/01_unit/lib/nogc_sync_mut/compression/zstd/zstd_basic_spec.spl`: `16 total, 16 passed, 0 failed`
+  - `test/01_unit/lib/nogc_sync_mut/compression/zstd/zstd_spec.spl`: `30 total, 30 passed, 0 failed`
+  - `test/01_unit/lib/nogc_sync_mut/compression/zstd/fse_spec.spl`: `14 total, 14 passed, 0 failed`
+  - `test/01_unit/lib/common/crypto/xxhash_kat_spec.spl`: `17 total, 17 passed, 0 failed`
+- `src/lib/nogc_sync_mut/compression/zstd/decoder.spl` still leaves Huffman literals and FSE sequences unsupported with zero production callers. Status remains `open`.
+
+## Resolution 2026-12-08 (pure-Simple `nogc` zstd decoder fixed)
+
+- Fixed `std.nogc_sync_mut.compression.zstd` decoder implementation against RFC 8878 / real `libzstd` fixtures:
+  - `src/lib/nogc_sync_mut/compression/zstd/bit_reader.spl`: added `ZstdRevPaddedBitsResult` and `zstd_rbr_read_padded` for reverse FSE/Huffman bitstreams.
+  - `src/lib/nogc_sync_mut/compression/zstd/fse.spl`: imported `zstd_br_align`; fixed `fse_read_ncount` threshold tracking (`while remaining < threshold`), multi-word zero-run decoding (`zero_run != 3` termination), oversubscription guard, and trailing `zstd_br_align(cur)`.
+  - `src/lib/nogc_sync_mut/compression/zstd/huffman.spl`: fixed `zstd_parse_weights` (`header >= 128` direct MSB-nibble weights vs `< 128` FSE-compressed weights with 2-state interleaved `zstd_rbr_read_padded`), fixed `huff_build_table` (`next power of 2 > weight_sum` target and RFC 8878 §4.2.2 canonical codes), fixed `huff_decode_stream` padded end-of-stream check (`reader.bits_left == 0`), fixed `huff_decode_4streams` quarter clamping, and fixed `zstd_decode_huffman_literals` offset (`zstd_br_byte_pos(wr.reader)`).
+  - `src/lib/nogc_sync_mut/compression/zstd/blocks.spl`: fixed `0x7F00` raw/RLE literal size mask addition and updated header comment.
+  - `src/lib/nogc_sync_mut/compression/zstd/decoder.spl`: updated header comment.
+- Added regression spec `test/01_unit/lib/nogc_sync_mut/compression/zstd/zstd_libzstd_fixture_spec.spl`:
+  - `test/01_unit/lib/nogc_sync_mut/compression/zstd/zstd_libzstd_fixture_spec.spl`: `8 total, 8 passed, 0 failed` (covers `lit_mb_l1.zst`, `lit_mb_l19.zst`, `lit_mb_tiny_l3.zst`, `text_mb_l3.zst`, `text_mb_nosize_l5.zst`, corrupted XXH64 checksum rejection, direct Huffman weights `header=0x83 >= 128`, and `dict_msg.zst` returning `Unsupported`).
+- Re-verified existing specs after final edits (`bin/local/simple test --mode=interpreter`):
+  - `test/01_unit/lib/nogc_sync_mut/compression/zstd/zstd_basic_spec.spl`: `16 total, 16 passed, 0 failed`
+  - `test/01_unit/lib/nogc_sync_mut/compression/zstd/zstd_spec.spl`: `30 total, 30 passed, 0 failed`
+  - `test/01_unit/lib/nogc_sync_mut/compression/zstd/fse_spec.spl`: `14 total, 14 passed, 0 failed`
+  - `test/01_unit/lib/common/crypto/xxhash_kat_spec.spl`: `17 total, 17 passed, 0 failed`
+- Status: `fixed`.

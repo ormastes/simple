@@ -2,7 +2,7 @@
 
 - **Date:** 2026-07-26
 - **Lane:** `scripts/check/check-simpleos-wm-fullscreen-evidence.shs`, macOS host
-- **Status:** fix-implemented-verification-pending (harness-honesty half + scripts/qemu phase profile fixed; compiler-side flush + runtime verification pending)
+- **Status:** wait-verify (harness-honesty half + scripts/qemu phase profile fixed; compiler-side flush + runtime verification pending)
 
 ## Symptom
 During harness runs 3-8, both the harness stdout log and `$BUILD_DIR/native-build.out`
@@ -115,3 +115,11 @@ Status: fix-implemented-verification-pending
   - `scripts/qemu/check_simpleos_riscv_telnet_serial.shs`: switched default `SIMPLE` lookup from hardcoded `simple_seed` to `simple_compiler_select`.
 - **Host verification:** `sh scripts/check/check-simpleos-harness-silent-build-contract.shs` PASS (`sh -n` / `bash -n` on all `scripts/qemu/*.shs` + trace/flush contract checks).
 - **Pending:** live QEMU kernel build runtime run (no `qemu-system-*` on host).
+
+## 2026-12-08 ARM64 Linux verification (A3-V3)
+
+- **Status:** `wait-verify`
+- `sh scripts/check/check-simpleos-harness-silent-build-contract.shs`: PASS.
+- `test/01_unit/os/wm_bf10/bf10_wm_pin_and_evidence_gates_spec.spl`: 4/4 PASS (`--mode=interpreter`).
+- `test/01_unit/qemu/qemu_settings_and_admission_spec.spl`: 4/4 PASS (`--mode=interpreter`).
+- Pending: live aarch64 KVM/QEMU kernel build and compiler-side `rt_stdout_flush()` verification.

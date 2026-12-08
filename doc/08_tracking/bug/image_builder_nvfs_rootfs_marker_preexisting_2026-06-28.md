@@ -1,4 +1,5 @@
 # image_builder: nvfs rootfs backend marker assertion fails (pre-existing)
+- **Status:** wait-verify (marker spec 7/7 PASS on ARM64; FAT32/QEMU artifact verification pending)
 ## Repair candidate 2026-11-03 — behavioral verification blocked
 
 Current source already assigns the per-call backend before constructing the
@@ -161,3 +162,10 @@ contract from the 2026-11-10 update.
   ```sh
   sh scripts/os/mkfs-nvfs.shs && bin/simple test test/01_unit/os/installer/image_builder_artifact_spec.spl
   ```
+
+## ARM64 Audit (2026-12-08, A2-V3)
+
+- `test/01_unit/os/installer/image_rootfs_markers_spec.spl`: `7/7 PASS` (interpreter mode, ARM64).
+- `test/01_unit/os/kernel_bf9/bf9_nvfs_rootfs_contract_spec.spl`: `ERROR` (`0/2` executed) — pre-existing `semantic: private fn 'mutex_new' of module 'src/lib/nogc_sync_mut/sffi/concurrent.spl' is not visible to src/os/kernel/fs/block_device_identity_owner_v1.spl`.
+- `test/01_unit/os/installer/image_builder_artifact_spec.spl`: `ERROR` (`0/4` executed) — same `sffi/concurrent.spl` `mutex_new` visibility error in `src/lib/nogc_sync_mut/fs_driver/nvfs_device_identity_owner_v1.spl`.
+- Disposition: `wait-verify` (gated on Linux FAT32/QEMU tooling + `sffi/concurrent.spl` `mutex_new` unblocking for artifact spec).

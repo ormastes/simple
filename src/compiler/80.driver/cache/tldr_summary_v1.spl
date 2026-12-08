@@ -21,6 +21,20 @@
 # and readers check the source digest, so racing writers are harmless: the
 # rename is atomic and a stale winner reads as not fresh (closure route).
 use std.io_runtime.{file_exists, file_read}
+use std.common.binary_io.{bytes_read_le_at}
+use std.common.binary_inspect.{hex_to_bytes}
+use std.common.crypto.sha256.{sha256_u8_hex, Sha256StreamV1, sha256_stream_v1_new}
+use std.common.hash.xxh3.{xxh3_128_hex_text}
+use std.common.text_bytes.{text_to_utf8_bytes, bytes_to_text, utf8_bytes_valid}
+use std.nogc_sync_mut.io.file_ops.{file_write_bytes,
+    file_read_regular_no_follow_bounded_bytes, file_publish_noreplace_raw,
+    secure_temp_dir_raw}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove}
+use std.nogc_sync_mut.io.read_only_file_view.{
+    PersistentMappedFileViewV1, ReadOnlyFileViewErrorV1,
+    read_only_file_view_map_ro_open_v1, read_only_file_view_map_ro_size_v1,
+    read_only_file_view_map_ro_read_slice_v1, read_only_file_view_map_ro_read_utf8_v1,
+    read_only_file_view_map_ro_close_v1}
 use compiler.common.cache_contract.hash_algorithm_registry_v1.{HASH_ALGO_SHA256_V1,
     digest_v1_text, digest_v1_parse, digest_admits_identity_v1}
 use compiler.driver.cache.hash_digest_v1.{digest_v1_of_text}
@@ -408,6 +422,767 @@ pub fn tldr_summary_ensure_v1(root: text, module_id: text, source: text) -> [tex
         return None
     _tldr_read_fresh_v1(root, module_id, source_digest)
 
+# ============================================================================
+# TLDRP1 Consolidated Packed TLDR Summary Index Codec & Zero-Copy Reader
+# ============================================================================
+
+pub val TLDRP1_MAGIC_V1: text = "TLDRP1"
+pub val TLDRP1_VERSION_V1: i64 = 1
+pub val TLDRP1_LAYOUT_TAG_V1: i64 = 17039874       # 0x01040202
+pub val TLDRP1_HEADER_BYTES_V1: i64 = 64
+pub val TLDRP1_DIR_ENTRY_BYTES_V1: i64 = 48
+pub val TLDRP1_SECTION_RECORD_BYTES_V1: i64 = 16
+pub val TLDRP1_TRAILER_DIGEST_BYTES_V1: i64 = 64
+pub val TLDRP1_MAX_BYTES_V1: i64 = 268435456       # 256 MiB
+pub val TLDRP1_MIN_BYTES_V1: i64 = 128             # 64B header + 64B trailer
+
+pub val TLDRP1_FLAG_HAS_FALLBACK: i64 = 1
+pub val TLDRP1_FLAG_NEEDS_CLASS_HIR: i64 = 2
+pub val TLDRP1_FLAG_NEEDS_DECL_HIR: i64 = 4
+
+pub struct TldrPackModuleInputV1:
+    module_id: text
+    source: text
+
+pub struct TldrPackPortV1:
+    open_fn: fn(text, text) -> Result<PersistentMappedFileViewV1, ReadOnlyFileViewErrorV1>
+    size_fn: fn(PersistentMappedFileViewV1) -> i64
+    read_slice_fn: fn(PersistentMappedFileViewV1, u64, u64) -> Result<[u8], ReadOnlyFileViewErrorV1>
+    read_utf8_fn: fn(PersistentMappedFileViewV1, u64, u64) -> Result<text, ReadOnlyFileViewErrorV1>
+    close_fn: fn(PersistentMappedFileViewV1) -> bool
+
+# reason: TLDRP1 mapped/buffered index view carries header section offsets and boolean residency flags
+@allow(primitive_api)
+pub struct TldrPackViewV1:
+    valid: bool
+    mapped: bool
+    generation: i64
+    module_count: i64
+    section_count: i64
+    dir_off: i64
+    dir_len: i64
+    sections_off: i64
+    sections_len: i64
+    str_pool_off: i64
+    str_pool_len: i64
+    payload_end: i64
+    content_digest: text
+    bytes: [u8]
+    mapped_view: PersistentMappedFileViewV1
+    port: TldrPackPortV1?
+
+# reason: TLDRP1 module lookup outcome carries hit/fallback booleans and flag bitmask
+@allow(primitive_api)
+pub struct TldrPackLookupResultV1:
+    found: bool
+    hit: bool
+    has_fallback: bool
+    flags: i64
+    error: text
+    module_id: text
+    source_sha256: text
+    summary_digest: text
+    entries: [text]
+
+fn _tldrp_empty_view() -> PersistentMappedFileViewV1:
+    PersistentMappedFileViewV1(map_handle: -1, size: 0, open: false)
+
+pub fn tldr_pack_port_custom_v1(
+    open_fn: fn(text, text) -> Result<PersistentMappedFileViewV1, ReadOnlyFileViewErrorV1>,
+    size_fn: fn(PersistentMappedFileViewV1) -> i64,
+    read_slice_fn: fn(PersistentMappedFileViewV1, u64, u64) -> Result<[u8], ReadOnlyFileViewErrorV1>,
+    read_utf8_fn: fn(PersistentMappedFileViewV1, u64, u64) -> Result<text, ReadOnlyFileViewErrorV1>,
+    close_fn: fn(PersistentMappedFileViewV1) -> bool
+) -> TldrPackPortV1:
+    TldrPackPortV1(
+        open_fn: open_fn,
+        size_fn: size_fn,
+        read_slice_fn: read_slice_fn,
+        read_utf8_fn: read_utf8_fn,
+        close_fn: close_fn
+    )
+
+pub fn tldr_pack_port_live_v1() -> TldrPackPortV1:
+    tldr_pack_port_custom_v1(
+        read_only_file_view_map_ro_open_v1,
+        read_only_file_view_map_ro_size_v1,
+        read_only_file_view_map_ro_read_slice_v1,
+        read_only_file_view_map_ro_read_utf8_v1,
+        read_only_file_view_map_ro_close_v1
+    )
+
+class _TldrPackBuf:
+    var bytes: [u8]
+
+    static fn empty() -> _TldrPackBuf:
+        _TldrPackBuf(bytes: [])
+
+    me push_u16(v: i64):
+        self.bytes.push((v & 255).to_u8())
+        self.bytes.push(((v >> 8) & 255).to_u8())
+
+    me push_u32(v: i64):
+        self.bytes.push((v & 255).to_u8())
+        self.bytes.push(((v >> 8) & 255).to_u8())
+        self.bytes.push(((v >> 16) & 255).to_u8())
+        self.bytes.push(((v >> 24) & 255).to_u8())
+
+    me append(src: [u8]):
+        var i = 0
+        while i < src.len():
+            self.bytes.push(src[i])
+            i = i + 1
+
+    me pad64():
+        while self.bytes.len() % 64 != 0:
+            self.bytes.push(0u8)
+
+fn _tldrp_slice_bytes(bytes: [u8], off: i64, length: i64) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < length:
+        out.push(bytes[off + i])
+        i = i + 1
+    out
+
+fn _tldrp_range_valid(total_len: i64, off: i64, length: i64) -> bool:
+    if off < 0 or length < 0 or total_len < 0:
+        return false
+    if off > total_len or length > total_len:
+        return false
+    off + length <= total_len
+
+fn _tldrp_hex64_valid(hex: text) -> bool:
+    if hex.byte_len() != 64:
+        return false
+    var i = 0
+    while i < 64:
+        val c = hex.byte_at(i) as i64
+        if not ((c >= 48 and c <= 57) or (c >= 97 and c <= 102)):
+            return false
+        i = i + 1
+    true
+
+fn _tldrp_strip_sha_prefix(s: text) -> text:
+    if s.starts_with("sha256:"):
+        return s.substring(7)
+    s
+
+fn _tldrp_hex16_bytes(hex: text) -> [u8]:
+    if hex.byte_len() != 32:
+        return []
+    val raw = hex_to_bytes(hex)
+    if raw.len() != 16:
+        return []
+    var out: [u8] = []
+    for b in raw:
+        out.push(b.to_u8())
+    out
+
+fn _tldrp_module_key16(module_id: text) -> [u8]:
+    _tldrp_hex16_bytes(xxh3_128_hex_text(module_id))
+
+fn _tldrp_compare_bytes(a: [u8], b: [u8]) -> i64:
+    val n = if a.len() < b.len(): a.len() else: b.len()
+    var i = 0
+    while i < n:
+        val av = a[i] as i64
+        val bv = b[i] as i64
+        if av < bv: return -1
+        if av > bv: return 1
+        i = i + 1
+    if a.len() < b.len(): return -1
+    if a.len() > b.len(): return 1
+    0
+
+fn _tldrp_kind_tag(entry: text) -> i64:
+    if entry.starts_with("layout|"): return 1
+    if entry.starts_with("trait|"): return 2
+    if entry.starts_with("type|"): return 3
+    if entry.starts_with("const|"): return 4
+    if entry.starts_with("impl|"): return 5
+    if entry.starts_with("generic|"): return 6
+    if entry.starts_with("decl|"): return 7
+    if entry.starts_with("export|"): return 8
+    if entry.starts_with("use|"): return 9
+    if entry.starts_with("impls|"): return 10
+    if entry.starts_with("fallback|"): return 11
+    0
+
+class _TldrPackIntern:
+    var pool: _TldrPackBuf
+    var offsets: Dict<text, (i64, i64)>
+
+    static fn empty() -> _TldrPackIntern:
+        _TldrPackIntern(pool: _TldrPackBuf.empty(), offsets: {})
+
+    me intern(value: text) -> Result<(i64, i64), text>:
+        if self.offsets.contains_key(value):
+            return Ok(self.offsets[value])
+        val raw = text_to_utf8_bytes(value)
+        if not utf8_bytes_valid(raw):
+            return Err("invalid-utf8")
+        val off = self.pool.bytes.len()
+        val slen = raw.len()
+        self.pool.append(raw)
+        self.offsets[value] = (off, slen)
+        Ok((off, slen))
+
+struct _TldrPackPreparedMod:
+    key16: [u8]
+    module_id: text
+    source_sha256: text
+    summary_digest: text
+    entries: [text]
+    flags: i64
+
+# Encode a batch of module summaries into a sorted, 64-byte-aligned TLDRP1 pack slab.
+# reason: generation is an explicit positive revision integer on the boundary
+@allow(primitive_api)
+pub fn tldr_pack_encode_v1(
+    modules: [TldrPackModuleInputV1],
+    generation: i64
+) -> Result<[u8], text>:
+    if generation <= 0:
+        return Err("generation-must-be-positive")
+    var prepared: [_TldrPackPreparedMod] = []
+    var seen: Dict<text, bool> = {}
+    for m in modules:
+        if m.module_id == "":
+            return Err("module-id-empty")
+        if seen.contains_key(m.module_id):
+            return Err("duplicate-module-id")
+        seen[m.module_id] = true
+        val key16 = _tldrp_module_key16(m.module_id)
+        if key16.len() != 16:
+            return Err("invalid-module-key")
+        val entries = tldr_summary_entries_v1(m.module_id, m.source)
+        val body = module_tldr_sections_render_v1(entries)
+        val src_hex = _tldrp_strip_sha_prefix(_tldr_sha256_v1(m.source))
+        val sum_hex = _tldrp_strip_sha_prefix(_tldr_sha256_v1(body))
+        if not _tldrp_hex64_valid(src_hex) or not _tldrp_hex64_valid(sum_hex):
+            return Err("sha256-unavailable")
+        var flags = 0
+        var has_fb = false
+        var needs_cls = false
+        var needs_decl = false
+        for e in entries:
+            if e.starts_with("fallback|"):
+                has_fb = true
+            elif e.starts_with("layout|") or e.starts_with("trait|") or e.starts_with("impl|"):
+                needs_cls = true
+            elif e.starts_with("decl|") or e.starts_with("type|") or e.starts_with("const|"):
+                needs_decl = true
+        if has_fb: flags = flags + TLDRP1_FLAG_HAS_FALLBACK
+        if needs_cls: flags = flags + TLDRP1_FLAG_NEEDS_CLASS_HIR
+        if needs_decl: flags = flags + TLDRP1_FLAG_NEEDS_DECL_HIR
+        prepared.push(_TldrPackPreparedMod(
+            key16: key16,
+            module_id: m.module_id,
+            source_sha256: src_hex,
+            summary_digest: sum_hex,
+            entries: entries,
+            flags: flags
+        ))
+
+    var mi = 1
+    while mi < prepared.len():
+        val cur = prepared[mi]
+        var mj = mi
+        while mj > 0 and _tldrp_compare_bytes(cur.key16, prepared[mj - 1].key16) < 0:
+            prepared[mj] = prepared[mj - 1]
+            mj = mj - 1
+        prepared[mj] = cur
+        mi = mi + 1
+
+    var intern = _TldrPackIntern.empty()
+    var dir_buf = _TldrPackBuf.empty()
+    var sections_buf = _TldrPackBuf.empty()
+    var section_count = 0
+
+    for pm in prepared:
+        val r_name = intern.intern(pm.module_id)?
+        val r_src = intern.intern(pm.source_sha256)?
+        val r_sum = intern.intern(pm.summary_digest)?
+
+        val sec_start = section_count
+        val sec_cnt = pm.entries.len()
+        for entry in pm.entries:
+            val r_ent = intern.intern(entry)?
+            sections_buf.push_u32(_tldrp_kind_tag(entry))
+            sections_buf.push_u32(0)
+            sections_buf.push_u32(r_ent.0)
+            sections_buf.push_u32(r_ent.1)
+            section_count = section_count + 1
+
+        dir_buf.append(pm.key16)
+        dir_buf.push_u32(r_name.0)
+        dir_buf.push_u32(r_name.1)
+        dir_buf.push_u32(r_src.0)
+        dir_buf.push_u32(r_sum.0)
+        dir_buf.push_u32(sec_start)
+        dir_buf.push_u32(sec_cnt)
+        dir_buf.push_u32(pm.flags)
+        dir_buf.push_u32(0)
+
+    val dir_off = TLDRP1_HEADER_BYTES_V1
+    val dir_len = dir_buf.bytes.len()
+    val sections_off = ((dir_off + dir_len + 63) / 64) * 64
+    val sections_len = sections_buf.bytes.len()
+    val str_pool_off = ((sections_off + sections_len + 63) / 64) * 64
+    val str_pool = intern.pool.bytes
+    val str_pool_len = str_pool.len()
+    val payload_end = str_pool_off + str_pool_len
+    if payload_end + TLDRP1_TRAILER_DIGEST_BYTES_V1 > TLDRP1_MAX_BYTES_V1:
+        return Err("tldrp1-exceeds-max-bytes")
+
+    var enc_buf = _TldrPackBuf(bytes: [0x54u8, 0x4Cu8, 0x44u8, 0x52u8, 0x50u8, 0x31u8])  # "TLDRP1"
+    enc_buf.push_u16(TLDRP1_VERSION_V1)
+    enc_buf.push_u32(TLDRP1_LAYOUT_TAG_V1)
+    enc_buf.push_u32(generation)
+    enc_buf.push_u32(prepared.len())
+    enc_buf.push_u32(section_count)
+    enc_buf.push_u32(dir_off)
+    enc_buf.push_u32(dir_len)
+    enc_buf.push_u32(sections_off)
+    enc_buf.push_u32(sections_len)
+    enc_buf.push_u32(str_pool_off)
+    enc_buf.push_u32(str_pool_len)
+    enc_buf.push_u32(payload_end)
+    var zi = 0
+    while zi < 12:
+        enc_buf.bytes.push(0u8)
+        zi = zi + 1
+
+    enc_buf.append(dir_buf.bytes)
+    enc_buf.pad64()
+    enc_buf.append(sections_buf.bytes)
+    enc_buf.pad64()
+    enc_buf.append(str_pool)
+
+    val digest = sha256_u8_hex(enc_buf.bytes)
+    val trailer = text_to_utf8_bytes(digest)
+    if trailer.len() != TLDRP1_TRAILER_DIGEST_BYTES_V1:
+        return Err("digest-trailer-length-mismatch")
+    enc_buf.append(trailer)
+    Ok(enc_buf.bytes)
+
+fn _tldrp_parse_header_buf(hdr: [u8], total_size: i64) -> Result<TldrPackViewV1, text>:
+    if total_size < TLDRP1_MIN_BYTES_V1 or total_size > TLDRP1_MAX_BYTES_V1 or hdr.len() < TLDRP1_HEADER_BYTES_V1:
+        return Err("truncated-or-out-of-bounds")
+    if not (hdr[0] == 0x54u8 and hdr[1] == 0x4Cu8 and hdr[2] == 0x44u8 and
+            hdr[3] == 0x52u8 and hdr[4] == 0x50u8 and hdr[5] == 0x31u8):
+        return Err("tldrp1-bad-magic")
+    val version = bytes_read_le_at(hdr, 6, 2) as i64
+    val layout_tag = bytes_read_le_at(hdr, 8, 4) as i64
+    val generation = bytes_read_le_at(hdr, 12, 4) as i64
+    val module_count = bytes_read_le_at(hdr, 16, 4) as i64
+    val section_count = bytes_read_le_at(hdr, 20, 4) as i64
+    val dir_off = bytes_read_le_at(hdr, 24, 4) as i64
+    val dir_len = bytes_read_le_at(hdr, 28, 4) as i64
+    val sections_off = bytes_read_le_at(hdr, 32, 4) as i64
+    val sections_len = bytes_read_le_at(hdr, 36, 4) as i64
+    val str_pool_off = bytes_read_le_at(hdr, 40, 4) as i64
+    val str_pool_len = bytes_read_le_at(hdr, 44, 4) as i64
+    val payload_end = bytes_read_le_at(hdr, 48, 4) as i64
+    if version != TLDRP1_VERSION_V1 or layout_tag != TLDRP1_LAYOUT_TAG_V1:
+        return Err("tldrp1-bad-header")
+    var zi = 52
+    while zi < 64:
+        if hdr[zi] != 0u8:
+            return Err("tldrp1-bad-header")
+        zi = zi + 1
+    if generation <= 0 or module_count < 0 or section_count < 0:
+        return Err("tldrp1-bad-header")
+    if dir_off != TLDRP1_HEADER_BYTES_V1 or sections_off % 64 != 0 or str_pool_off % 64 != 0:
+        return Err("tldrp1-bad-alignment")
+    if (dir_len != module_count * TLDRP1_DIR_ENTRY_BYTES_V1 or
+            sections_len != section_count * TLDRP1_SECTION_RECORD_BYTES_V1):
+        return Err("truncated-or-out-of-bounds")
+    if (dir_off + dir_len > sections_off or
+            sections_off + sections_len > str_pool_off or
+            str_pool_off + str_pool_len != payload_end or
+            payload_end + TLDRP1_TRAILER_DIGEST_BYTES_V1 != total_size):
+        return Err("truncated-or-out-of-bounds")
+    Ok(TldrPackViewV1(
+        valid: true,
+        mapped: false,
+        generation: generation,
+        module_count: module_count,
+        section_count: section_count,
+        dir_off: dir_off,
+        dir_len: dir_len,
+        sections_off: sections_off,
+        sections_len: sections_len,
+        str_pool_off: str_pool_off,
+        str_pool_len: str_pool_len,
+        payload_end: payload_end,
+        content_digest: "",
+        bytes: [],
+        mapped_view: _tldrp_empty_view(),
+        port: None
+    ))
+
+# Open and validate a TLDRP1 pack from in-memory bytes (header, alignment, bounds, UTF-8, SHA-256).
+pub fn tldr_pack_open_bytes_v1(bytes: [u8]) -> Result<TldrPackViewV1, text>:
+    var parsed = _tldrp_parse_header_buf(bytes, bytes.len())?
+    val payload_bytes = _tldrp_slice_bytes(bytes, 0, parsed.payload_end)
+    val trailer_bytes = _tldrp_slice_bytes(bytes, parsed.payload_end, TLDRP1_TRAILER_DIGEST_BYTES_V1)
+    if not utf8_bytes_valid(trailer_bytes):
+        return Err("tldrp1-invalid-trailer")
+    val claimed = bytes_to_text(trailer_bytes)
+    if not _tldrp_hex64_valid(claimed):
+        return Err("tldrp1-invalid-trailer")
+    if sha256_u8_hex(payload_bytes) != claimed:
+        return Err("checksum-mismatch")
+    var prev_key: [u8] = []
+    var expected_sec = 0
+    var mi = 0
+    while mi < parsed.module_count:
+        val off = parsed.dir_off + mi * TLDRP1_DIR_ENTRY_BYTES_V1
+        val k = _tldrp_slice_bytes(bytes, off, 16)
+        if mi > 0 and _tldrp_compare_bytes(prev_key, k) >= 0:
+            return Err("tldrp1-unsorted-dir")
+        prev_key = k
+        val name_off = bytes_read_le_at(bytes, off + 16, 4) as i64
+        val name_len = bytes_read_le_at(bytes, off + 20, 4) as i64
+        val src_off = bytes_read_le_at(bytes, off + 24, 4) as i64
+        val sum_off = bytes_read_le_at(bytes, off + 28, 4) as i64
+        val sec_start = bytes_read_le_at(bytes, off + 32, 4) as i64
+        val sec_cnt = bytes_read_le_at(bytes, off + 36, 4) as i64
+        val reserved = bytes_read_le_at(bytes, off + 44, 4) as i64
+        if reserved != 0:
+            return Err("tldrp1-bad-header")
+        if (name_len <= 0 or
+                not _tldrp_range_valid(parsed.str_pool_len, name_off, name_len) or
+                not _tldrp_range_valid(parsed.str_pool_len, src_off, 64) or
+                not _tldrp_range_valid(parsed.str_pool_len, sum_off, 64) or
+                sec_start != expected_sec or
+                not _tldrp_range_valid(parsed.section_count, sec_start, sec_cnt)):
+            return Err("truncated-or-out-of-bounds")
+        expected_sec = expected_sec + sec_cnt
+        val name_bytes = _tldrp_slice_bytes(bytes, parsed.str_pool_off + name_off, name_len)
+        val src_bytes = _tldrp_slice_bytes(bytes, parsed.str_pool_off + src_off, 64)
+        val sum_bytes = _tldrp_slice_bytes(bytes, parsed.str_pool_off + sum_off, 64)
+        if not (utf8_bytes_valid(name_bytes) and utf8_bytes_valid(src_bytes) and utf8_bytes_valid(sum_bytes)):
+            return Err("invalid-utf8")
+        if bytes_to_text(name_bytes) == "":
+            return Err("module-id-empty")
+        if not (_tldrp_hex64_valid(bytes_to_text(src_bytes)) and _tldrp_hex64_valid(bytes_to_text(sum_bytes))):
+            return Err("tldrp1-bad-header")
+        mi = mi + 1
+    if expected_sec != parsed.section_count:
+        return Err("truncated-or-out-of-bounds")
+    var si = 0
+    while si < parsed.section_count:
+        val soff = parsed.sections_off + si * TLDRP1_SECTION_RECORD_BYTES_V1
+        val sec_reserved = bytes_read_le_at(bytes, soff + 4, 4) as i64
+        if sec_reserved != 0:
+            return Err("tldrp1-bad-header")
+        val body_off = bytes_read_le_at(bytes, soff + 8, 4) as i64
+        val body_len = bytes_read_le_at(bytes, soff + 12, 4) as i64
+        if not _tldrp_range_valid(parsed.str_pool_len, body_off, body_len):
+            return Err("truncated-or-out-of-bounds")
+        val bslice = _tldrp_slice_bytes(bytes, parsed.str_pool_off + body_off, body_len)
+        if not utf8_bytes_valid(bslice):
+            return Err("invalid-utf8")
+        si = si + 1
+    parsed.content_digest = claimed
+    parsed.bytes = bytes
+    Ok(parsed)
+
+# Open and validate a TLDRP1 pack over a persistent MAP_SHARED view via TldrPackPortV1.
+# reason: verify_trailer boolean controls whether full streaming SHA-256 runs at attach time
+@allow(primitive_api)
+pub fn tldr_pack_open_mmap_v1(
+    port: TldrPackPortV1,
+    root_dir: text,
+    rel_path: text,
+    expected_digest: text = "",
+    verify_trailer: bool = true
+) -> Result<TldrPackViewV1, text>:
+    if root_dir == "" or rel_path == "":
+        return Err("invalid-attach-args")
+    val open_res = (port.open_fn)(root_dir, rel_path)
+    match open_res:
+        case Err(_): return Err("mmap-open-failed")
+        case Ok(view):
+            val sz = (port.size_fn)(view)
+            if sz < TLDRP1_MIN_BYTES_V1 or sz > TLDRP1_MAX_BYTES_V1:
+                _ = (port.close_fn)(view)
+                return Err("truncated-or-out-of-bounds")
+            val hdr_res = (port.read_slice_fn)(view, 0u64, TLDRP1_HEADER_BYTES_V1.to_u64())
+            match hdr_res:
+                case Err(_):
+                    _ = (port.close_fn)(view)
+                    return Err("truncated-or-out-of-bounds")
+                case Ok(hdr):
+                    val parse_res = _tldrp_parse_header_buf(hdr, sz)
+                    if parse_res.is_err():
+                        _ = (port.close_fn)(view)
+                        return Err(parse_res.unwrap_err())
+                    var parsed = parse_res.unwrap()
+                    val tr_res = (port.read_utf8_fn)(view, parsed.payload_end.to_u64(), TLDRP1_TRAILER_DIGEST_BYTES_V1.to_u64())
+                    match tr_res:
+                        case Err(_):
+                            _ = (port.close_fn)(view)
+                            return Err("tldrp1-invalid-trailer")
+                        case Ok(claimed):
+                            if not _tldrp_hex64_valid(claimed):
+                                _ = (port.close_fn)(view)
+                                return Err("tldrp1-invalid-trailer")
+                            if expected_digest != "" and claimed != _tldrp_strip_sha_prefix(expected_digest):
+                                _ = (port.close_fn)(view)
+                                return Err("checksum-mismatch")
+                            if verify_trailer:
+                                var stream: Sha256StreamV1 = sha256_stream_v1_new()
+                                var pos = 0
+                                while pos < parsed.payload_end:
+                                    val rem = parsed.payload_end - pos
+                                    val take = if rem < 65536: rem else: 65536
+                                    match (port.read_slice_fn)(view, pos.to_u64(), take.to_u64()):
+                                        case Err(_):
+                                            _ = (port.close_fn)(view)
+                                            return Err("truncated-or-out-of-bounds")
+                                        case Ok(chunk):
+                                            if chunk.len() != take or not stream.update(chunk):
+                                                _ = (port.close_fn)(view)
+                                                return Err("checksum-mismatch")
+                                    pos = pos + take
+                                match stream.finish_hex():
+                                    case None:
+                                        _ = (port.close_fn)(view)
+                                        return Err("checksum-mismatch")
+                                    case Some(actual):
+                                        if actual != claimed:
+                                            _ = (port.close_fn)(view)
+                                            return Err("checksum-mismatch")
+                            parsed.mapped = true
+                            parsed.content_digest = claimed
+                            parsed.mapped_view = view
+                            parsed.port = Some(port)
+                            return Ok(parsed)
+
+# reason: explicit boolean close result matching persistent mapped view close semantics
+@allow(primitive_api)
+pub fn tldr_pack_close_v1(pack: TldrPackViewV1) -> bool:
+    if pack.mapped:
+        match pack.port:
+            case Some(p): return (p.close_fn)(pack.mapped_view)
+            case None: return false
+    true
+
+# Atomically publish a TLDRP1 pack slab under root_dir/rel_path with readback verification.
+# reason: generation is an explicit positive revision integer on the boundary
+@allow(primitive_api)
+pub fn tldr_pack_seal_v1(
+    root_dir: text,
+    rel_path: text,
+    modules: [TldrPackModuleInputV1],
+    generation: i64
+) -> Result<text, text>:
+    if root_dir == "" or rel_path == "":
+        return Err("invalid-seal-path")
+    val encoded = tldr_pack_encode_v1(modules, generation)?
+    val verified = tldr_pack_open_bytes_v1(encoded)?
+    val dest = "{root_dir}/{rel_path}"
+    val slash = dest.rfind("/")
+    val parent = if slash > 0: dest.substring(0, slash) else: root_dir
+    if not dir_create_all(parent):
+        return Err("tldrp1-dir-create-failed")
+    match file_read_regular_no_follow_bounded_bytes(dest, TLDRP1_MAX_BYTES_V1):
+        case Ok(existing):
+            val parsed_existing = tldr_pack_open_bytes_v1(existing)
+            if parsed_existing.is_ok() and parsed_existing.unwrap().content_digest == verified.content_digest:
+                return Ok(verified.content_digest)
+            return Err("tldrp1-backing-collision")
+        case Err(_):
+            val stage_dir = secure_temp_dir_raw(parent, "tldrp1-stage")
+            if stage_dir == "":
+                return Err("tldrp1-stage-dir-failed")
+            val staged = "{stage_dir}/pack.tldrp1"
+            if not file_write_bytes(staged, encoded):
+                dir_remove(stage_dir, true)
+                return Err("tldrp1-stage-write-failed")
+            match file_read_regular_no_follow_bounded_bytes(staged, TLDRP1_MAX_BYTES_V1):
+                case Err(_):
+                    dir_remove(stage_dir, true)
+                    return Err("tldrp1-stage-readback-failed")
+                case Ok(rb):
+                    val rb_parsed = tldr_pack_open_bytes_v1(rb)
+                    if rb_parsed.is_err() or rb_parsed.unwrap().content_digest != verified.content_digest:
+                        dir_remove(stage_dir, true)
+                        return Err("tldrp1-stage-verify-failed")
+            val pub_status = file_publish_noreplace_raw(staged, dest)
+            dir_remove(stage_dir, true)
+            if pub_status == 1:
+                return Ok(verified.content_digest)
+            if pub_status == 0:
+                match file_read_regular_no_follow_bounded_bytes(dest, TLDRP1_MAX_BYTES_V1):
+                    case Ok(existing2):
+                        val p2 = tldr_pack_open_bytes_v1(existing2)
+                        if p2.is_ok() and p2.unwrap().content_digest == verified.content_digest:
+                            return Ok(verified.content_digest)
+                        return Err("tldrp1-concurrent-mismatch")
+                    case Err(_):
+                        return Err("tldrp1-concurrent-read-failed")
+            Err("tldrp1-publish-failed")
+
+fn _tldrp_read_slice(pack: TldrPackViewV1, off: i64, length: i64) -> Result<[u8], text>:
+    if not pack.valid or off < 0 or length < 0 or off + length > pack.payload_end:
+        return Err("truncated-or-out-of-bounds")
+    if pack.mapped:
+        match pack.port:
+            case None: return Err("handle-closed")
+            case Some(p):
+                match (p.read_slice_fn)(pack.mapped_view, off.to_u64(), length.to_u64()):
+                    case Err(_): return Err("mmap-slice-read-failed")
+                    case Ok(b):
+                        if b.len() != length:
+                            return Err("truncated-or-out-of-bounds")
+                        return Ok(b)
+    Ok(_tldrp_slice_bytes(pack.bytes, off, length))
+
+fn _tldrp_read_str(pack: TldrPackViewV1, rel_off: i64, length: i64) -> Result<text, text>:
+    if not _tldrp_range_valid(pack.str_pool_len, rel_off, length):
+        return Err("truncated-or-out-of-bounds")
+    val abs_off = pack.str_pool_off + rel_off
+    if pack.mapped:
+        match pack.port:
+            case None: return Err("handle-closed")
+            case Some(p):
+                match (p.read_utf8_fn)(pack.mapped_view, abs_off.to_u64(), length.to_u64()):
+                    case Err(_): return Err("invalid-utf8")
+                    case Ok(s): return Ok(s)
+    val b = _tldrp_slice_bytes(pack.bytes, abs_off, length)
+    if not utf8_bytes_valid(b):
+        return Err("invalid-utf8")
+    Ok(bytes_to_text(b))
+
+fn _tldrp_lookup_miss(err: text, module_id: text) -> TldrPackLookupResultV1:
+    TldrPackLookupResultV1(
+        found: false,
+        hit: false,
+        has_fallback: false,
+        flags: 0,
+        error: err,
+        module_id: module_id,
+        source_sha256: "",
+        summary_digest: "",
+        entries: []
+    )
+
+# O(log M) binary-search module summary lookup in a TLDRP1 pack slab.
+pub fn tldr_pack_lookup_v1(
+    pack: TldrPackViewV1,
+    module_id: text,
+    source_sha256: text
+) -> TldrPackLookupResultV1:
+    if not pack.valid:
+        return _tldrp_lookup_miss("invalid-pack", module_id)
+    if module_id == "" or pack.module_count == 0:
+        return _tldrp_lookup_miss("module-not-found", module_id)
+    val target_key = _tldrp_module_key16(module_id)
+    if target_key.len() != 16:
+        return _tldrp_lookup_miss("invalid-module-key", module_id)
+    val want_sha = _tldrp_strip_sha_prefix(source_sha256)
+
+    var lo = 0
+    var hi = pack.module_count - 1
+    while lo <= hi:
+        val mid = lo + (hi - lo) / 2
+        val entry_off = pack.dir_off + mid * TLDRP1_DIR_ENTRY_BYTES_V1
+        val rd = _tldrp_read_slice(pack, entry_off, TLDRP1_DIR_ENTRY_BYTES_V1)
+        if rd.is_err():
+            return _tldrp_lookup_miss(rd.unwrap_err(), module_id)
+        val eb = rd.unwrap()
+        val key = _tldrp_slice_bytes(eb, 0, 16)
+        val cmp = _tldrp_compare_bytes(target_key, key)
+        if cmp < 0:
+            hi = mid - 1
+        elif cmp > 0:
+            lo = mid + 1
+        else:
+            val name_off = bytes_read_le_at(eb, 16, 4) as i64
+            val name_len = bytes_read_le_at(eb, 20, 4) as i64
+            val src_off = bytes_read_le_at(eb, 24, 4) as i64
+            val sum_off = bytes_read_le_at(eb, 28, 4) as i64
+            val sec_start = bytes_read_le_at(eb, 32, 4) as i64
+            val sec_cnt = bytes_read_le_at(eb, 36, 4) as i64
+            val flags = bytes_read_le_at(eb, 40, 4) as i64
+            val reserved = bytes_read_le_at(eb, 44, 4) as i64
+            if reserved != 0:
+                return _tldrp_lookup_miss("tldrp1-bad-header", module_id)
+            if name_len <= 0 or not _tldrp_range_valid(pack.section_count, sec_start, sec_cnt):
+                return _tldrp_lookup_miss("truncated-or-out-of-bounds", module_id)
+            val name_r = _tldrp_read_str(pack, name_off, name_len)
+            if name_r.is_err():
+                return _tldrp_lookup_miss(name_r.unwrap_err(), module_id)
+            val found_name = name_r.unwrap()
+            if found_name == "" or found_name != module_id:
+                return _tldrp_lookup_miss("module-key-collision-mismatch", module_id)
+            val src_r = _tldrp_read_str(pack, src_off, 64)
+            val sum_r = _tldrp_read_str(pack, sum_off, 64)
+            if src_r.is_err() or sum_r.is_err():
+                return _tldrp_lookup_miss("truncated-or-out-of-bounds", module_id)
+            val stored_src = src_r.unwrap()
+            val stored_sum = sum_r.unwrap()
+            if not (_tldrp_hex64_valid(stored_src) and _tldrp_hex64_valid(stored_sum)):
+                return _tldrp_lookup_miss("tldrp1-bad-header", module_id)
+            if want_sha != "" and stored_src != want_sha:
+                return TldrPackLookupResultV1(
+                    found: true, hit: false,
+                    has_fallback: (flags & TLDRP1_FLAG_HAS_FALLBACK) != 0,
+                    flags: flags, error: "source-digest-mismatch",
+                    module_id: module_id, source_sha256: stored_src,
+                    summary_digest: stored_sum, entries: []
+                )
+            var entries: [text] = []
+            if sec_cnt > 0:
+                val secs_r = _tldrp_read_slice(
+                    pack,
+                    pack.sections_off + sec_start * TLDRP1_SECTION_RECORD_BYTES_V1,
+                    sec_cnt * TLDRP1_SECTION_RECORD_BYTES_V1)
+                if secs_r.is_err():
+                    return _tldrp_lookup_miss(secs_r.unwrap_err(), module_id)
+                val sb = secs_r.unwrap()
+                var si = 0
+                while si < sec_cnt:
+                    val so = si * TLDRP1_SECTION_RECORD_BYTES_V1
+                    val boff = bytes_read_le_at(sb, so + 8, 4) as i64
+                    val blen = bytes_read_le_at(sb, so + 12, 4) as i64
+                    val er = _tldrp_read_str(pack, boff, blen)
+                    if er.is_err():
+                        return _tldrp_lookup_miss(er.unwrap_err(), module_id)
+                    entries.push(er.unwrap())
+                    si = si + 1
+            val has_fb = (flags & TLDRP1_FLAG_HAS_FALLBACK) != 0
+            return TldrPackLookupResultV1(
+                found: true, hit: true, has_fallback: has_fb,
+                flags: flags, error: "",
+                module_id: module_id, source_sha256: stored_src,
+                summary_digest: stored_sum, entries: entries
+            )
+    _tldrp_lookup_miss("module-not-found", module_id)
+
+# Render a TLDRP1 lookup into canonical tldr-summary-v1.4 wire text for TldrTableV1 slots.
+pub fn tldr_pack_render_module_v1(lookup: TldrPackLookupResultV1) -> text:
+    if not lookup.hit:
+        return ""
+    val body = module_tldr_sections_render_v1(lookup.entries)
+    TLDR_SUMMARY_MAGIC_V1 + "\nmodule: " + lookup.module_id +
+        "\nsource: sha256:" + lookup.source_sha256 +
+        "\ndigest: sha256:" + lookup.summary_digest + "\n" + body
+
+export TLDRP1_MAGIC_V1, TLDRP1_VERSION_V1, TLDRP1_LAYOUT_TAG_V1
+export TLDRP1_HEADER_BYTES_V1, TLDRP1_DIR_ENTRY_BYTES_V1, TLDRP1_SECTION_RECORD_BYTES_V1
+export TLDRP1_TRAILER_DIGEST_BYTES_V1, TLDRP1_MAX_BYTES_V1, TLDRP1_MIN_BYTES_V1
+export TLDRP1_FLAG_HAS_FALLBACK, TLDRP1_FLAG_NEEDS_CLASS_HIR, TLDRP1_FLAG_NEEDS_DECL_HIR
+export TldrPackModuleInputV1, TldrPackPortV1, TldrPackViewV1, TldrPackLookupResultV1
+export tldr_pack_port_custom_v1, tldr_pack_port_live_v1
+export tldr_pack_encode_v1, tldr_pack_seal_v1
+export tldr_pack_open_bytes_v1, tldr_pack_open_mmap_v1, tldr_pack_close_v1
+export tldr_pack_lookup_v1, tldr_pack_render_module_v1
 export tldr_summary_fallback_count_v1, tldr_summary_path_v1, tldr_summary_entries_v1
 export tldr_summary_produce_v1, tldr_summary_digest_v1, tldr_summary_parse_v1, read_tldr
 export tldr_summary_publish_v1, tldr_summary_ensure_v1

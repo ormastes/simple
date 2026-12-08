@@ -807,9 +807,23 @@ pub(crate) fn compile_struct_init<M: Module>(
     field_types: &[TypeId],
     field_values: &[VReg],
     vtable_data_id: Option<cranelift_module::DataId>,
+    struct_name: Option<&str>,
 ) {
-    let size_val = builder.ins().iconst(types::I64, struct_size as i64);
-    let ptr = call_runtime_1(ctx, builder, "rt_alloc", size_val);
+    let ptr = if let (false, Some(name), true) = (
+        ctx.baremetal,
+        struct_name,
+        ctx.runtime_funcs.contains_key("rt_struct_alloc_typed"),
+    ) {
+        let alloc_size = struct_size.max(8) as i64;
+        let size_val = builder.ins().iconst(types::I64, alloc_size);
+        let type_id_val = builder
+            .ins()
+            .iconst(types::I64, crate::codegen::shared::struct_runtime_type_id(name));
+        call_runtime_2(ctx, builder, "rt_struct_alloc_typed", size_val, type_id_val)
+    } else {
+        let size_val = builder.ins().iconst(types::I64, struct_size as i64);
+        call_runtime_1(ctx, builder, "rt_alloc", size_val)
+    };
 
     // Write vtable pointer at offset 0 if this struct implements a trait
     if let Some(data_id) = vtable_data_id {
@@ -922,7 +936,18 @@ fn emit_aggregate_block_copy<M: Module>(
     let alloc_bytes = i64::from(words) * 8;
 
     let size_val = builder.ins().iconst(types::I64, alloc_bytes);
-    let new_ptr = call_runtime_1(ctx, builder, "rt_alloc", size_val);
+    let new_ptr = if let (false, Some(name), true) = (
+        ctx.baremetal,
+        type_name,
+        ctx.runtime_funcs.contains_key("rt_struct_alloc_typed"),
+    ) {
+        let type_id_val = builder
+            .ins()
+            .iconst(types::I64, crate::codegen::shared::struct_runtime_type_id(name));
+        call_runtime_2(ctx, builder, "rt_struct_alloc_typed", size_val, type_id_val)
+    } else {
+        call_runtime_1(ctx, builder, "rt_alloc", size_val)
+    };
 
     let tag_mask = builder.ins().iconst(types::I64, 7);
     let untag_mask = builder.ins().iconst(types::I64, !7i64);

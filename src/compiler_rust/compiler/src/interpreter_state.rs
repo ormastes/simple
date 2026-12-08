@@ -121,6 +121,21 @@ pub(crate) fn record_owner_binding(importer: Arc<str>, local_name: String, bindi
     });
 }
 
+/// Glob counterpart of [`record_owner_binding`]: one name of a `use m.*`
+/// expanded name by name. It never replaces an explicit binding
+/// (`ModuleBindings::insert_from_glob`).
+pub(crate) fn record_owner_glob_binding(importer: Arc<str>, local_name: String, binding: (Arc<str>, String)) {
+    crate::interpreter::bump_registry_generation();
+    if bind_trace_enabled() {
+        eprintln!("[bind-glob] importer={importer} local={local_name} -> ({}, {})", binding.0, binding.1);
+    }
+    MODULE_GLOBAL_BINDINGS_BY_OWNER.with(|cell| {
+        let mut by_owner = cell.borrow_mut();
+        let bindings = by_owner.entry(importer).or_default();
+        Arc::make_mut(bindings).insert_from_glob(local_name, binding);
+    });
+}
+
 /// Bind every key of `names` in `importer` the way `source_owner` binds it,
 /// by reference (`ModuleBindings::push_layer`) -- the whole-surface import
 /// that used to be one `record_owner_binding` per exported name. The source's

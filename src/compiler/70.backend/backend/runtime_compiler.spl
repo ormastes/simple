@@ -12,6 +12,7 @@
 
 use compiler.backend.io_compat.{backend_shell_tuple, backend_tool_on_path}
 use compiler.common.mir_target_context.{mir_target_context_normalize_arch}
+use compiler.common.build_mode_resolver.{BuildModeCapabilityV1}
 use compiler.backend.runtime_mingw_archive.{runtime_mingw_archive_inputs_v1}
 use compiler.backend.runtime_object_cache_windows.{runtime_windows_cache_toolchain_v1,
     runtime_windows_cached_compile_v1, runtime_windows_cached_compile_batch_v1,
@@ -26,7 +27,7 @@ use compiler.backend.runtime_c_compile_pool_v1.{runtime_c_compile_workers_v1, ru
 use compiler.backend.runtime_object_cache_posix.{runtime_posix_cache_fingerprint_command_v1}
 use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
 use std.common.crypto.sha256.{sha256_text}
-use std.io_runtime.{host_arch, host_os, env_get_nullable, file_copy, file_exists, file_delete, file_read, file_read_bytes, file_write, file_hash_sha256_or_empty, process_run, file_size_raw, time_now_unix_micros, dir_create_all}
+use std.io_runtime.{host_arch, host_os, env_get_nullable, file_copy, file_exists, file_delete, file_read, file_read_bytes, file_write, file_hash_sha256_or_empty, process_run, file_size_raw, time_now_unix_micros, dir_create_all, dir_remove_all}
 use std.nogc_sync_mut.io_runtime.{rename_path}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_modified_time, file_is_regular_no_follow, file_read_regular_no_follow_bounded}
 use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
@@ -2288,6 +2289,639 @@ pub fn runtime_c_windows_parallel_uncached_v1(rt_parallel_workers: i64, strict: 
     if rt_parallel_workers < 2 or strict:
         return false
     windows_toolchain == "" or cl_env != "" or cl_under_env != "" or ccc_override_env != ""
+
+# ============================================================================
+# libsimple_rt_core Shared Split (CBS-W2)
+# ============================================================================
+
+# reason: shared rt_core build request carries ABI integers and dynload/verbose flags across backend boundary
+@allow(primitive_api)
+pub struct RuntimeRtCoreSharedRequestV1:
+    """Request to plan or build `libsimple_rt_core.{so,dylib,dll}` + Windows import lib."""
+    out_dir: text
+    semver: text = "1.0.0"
+    abi_major: i64 = 1
+    abi_minor: i64 = 0
+    tier: text = "generic"
+    target_triple: text = ""
+    opt_level: i64 = 2
+    include_dynload: bool = true
+    dt_relr_supported: bool = true
+    extra_objects: [text] = []
+    extra_exports: [text] = []
+    extra_packs: [text] = []
+    compiler: text = ""
+    verbose: bool = false
+
+pub struct RuntimeRtCoreSharedPlanV1:
+    """Resolved link plan for `libsimple_rt_core` shared split."""
+    os_kind: text
+    triple: text
+    dso_filename: text
+    soname: text
+    install_name: text
+    import_lib_filename: text
+    export_file_filename: text
+    c_sources: [text]
+    nogc_packs: [text]
+    excluded_packs: [text]
+    exports: [text]
+    link_flags: [text]
+
+# reason: shared rt_core build result reports built DSO/implib paths and export count
+@allow(primitive_api)
+pub struct RuntimeRtCoreSharedResultV1:
+    """Built `libsimple_rt_core` DSO, import library, and export script paths."""
+    plan: RuntimeRtCoreSharedPlanV1
+    dso_path: text
+    import_lib_path: text
+    export_file_path: text
+    c_object_count: i64
+    export_count: i64
+
+pub fn runtime_rt_core_nogc_pack_names_v1() -> [text]:
+    """Core runtime packs bundled with `libsimple_rt_core` so process-global registries have one owner."""
+    [
+        "simple_common",
+        "simple_nogc_sync_immut",
+        "simple_nogc_async_immut",
+        "simple_nogc_sync_mut",
+        "simple_nogc_async_mut",
+        "simple_nogc_noalloc"
+    ]
+
+pub fn runtime_rt_core_excluded_pack_names_v1() -> [text]:
+    """GC packs excluded from `libsimple_rt_core`."""
+    [
+        "simple_gc_sync_immut",
+        "simple_gc_async_immut",
+        "simple_gc_sync_mut",
+        "simple_gc_async_mut"
+    ]
+
+pub fn runtime_rt_core_required_export_symbols_v1() -> [text]:
+    """Canonical allocator, runtime, dynload, and backend-plugin ABI roots exported by `libsimple_rt_core`."""
+    [
+        "rt_malloc",
+        "rt_realloc",
+        "rt_free",
+        "rt_alloc",
+        "rt_core_register_immortal_ptr",
+        "rt_bytes_from_raw",
+        "rt_string_data",
+        "rt_cstring_to_text",
+        "spl_dlopen",
+        "spl_dlsym",
+        "spl_dlclose",
+        "spl_backend_plugin_run_v1",
+        "spl_backend_plugin_describe_v1",
+        "spl_backend_plugin_batch_open_v1",
+        "spl_backend_plugin_batch_compile_v1",
+        "spl_backend_plugin_batch_finalize_v1",
+        "spl_backend_plugin_batch_close_v1"
+    ]
+
+# reason: target triple and dynload toggle select the minimal console C closure for rt_core
+@allow(primitive_api)
+pub fn runtime_rt_core_c_sources_for_target_v1(target_triple: text, include_dynload: bool = true) -> [text]:
+    """Minimal console C sources for `libsimple_rt_core` (zero UI/GPU/media C owners)."""
+    val excluded = runtime_ui_gpu_media_c_sources_v1()
+    var out: [text] = []
+    for src in runtime_minimal_console_c_sources_v1():
+        if not excluded.contains(src) and not out.contains(src):
+            out.push(src)
+    val effective_target = if target_triple != "": target_triple else: "host"
+    val target_os = runtime_core_c_target_os_v1(effective_target, _is_windows(), host_os())
+    for plat_src in runtime_core_c_platform_sources_v1(target_os):
+        if not excluded.contains(plat_src) and not out.contains(plat_src):
+            out.push(plat_src)
+    if include_dynload and not out.contains("runtime_dynload"):
+        out.push("runtime_dynload")
+    out
+
+fn _rt_core_sort_unique_texts(items: [text]) -> [text]:
+    var uniq: [text] = []
+    for item in items:
+        val t = item.trim()
+        if t != "" and not uniq.contains(t):
+            uniq.push(t)
+    var i = 0
+    while i < uniq.len():
+        var j = i + 1
+        while j < uniq.len():
+            if uniq[j] < uniq[i]:
+                val tmp = uniq[i]
+                uniq[i] = uniq[j]
+                uniq[j] = tmp
+            j = j + 1
+        i = i + 1
+    uniq
+
+pub fn runtime_rt_core_version_script_v1(exports: [text]) -> text:
+    """Generate ELF GNU linker version script hiding all non-exported symbols."""
+    val sorted = _rt_core_sort_unique_texts(exports)
+    var lines: [text] = ["SIMPLE_RT_CORE_1.0 {", "  global:"]
+    for sym in sorted:
+        lines.push("    {sym};")
+    lines.push("  local:")
+    lines.push("    *;")
+    lines.push("};")
+    lines.join("\n") + "\n"
+
+pub fn runtime_rt_core_macho_exported_symbols_v1(exports: [text]) -> text:
+    """Generate Mach-O `-exported_symbols_list` (with leading `_` ABI prefix)."""
+    val sorted = _rt_core_sort_unique_texts(exports)
+    var lines: [text] = []
+    for sym in sorted:
+        lines.push("_" + sym)
+    lines.join("\n") + "\n"
+
+pub fn runtime_rt_core_windows_def_v1(dll_name: text, exports: [text]) -> text:
+    """Generate PE/COFF `.def` export definition for MinGW/MSVC `simple_rt_core`."""
+    val sorted = _rt_core_sort_unique_texts(exports)
+    var lines: [text] = ["LIBRARY {dll_name}", "EXPORTS"]
+    for sym in sorted:
+        lines.push("  {sym}")
+    lines.join("\n") + "\n"
+
+pub fn runtime_rt_core_windows_dllmain_c_v1() -> text:
+    """Minimal empty Windows `DllMain` (`return TRUE;`) with zero allocations or locks."""
+    "#ifdef _WIN32\n#define WIN32_LEAN_AND_MEAN\n#include <windows.h>\nBOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {\n    (void)hinstDLL;\n    (void)fdwReason;\n    (void)lpvReserved;\n    return TRUE;\n}\n#endif\n"
+
+fn _rt_core_resolve_triple(target_triple: text) -> text:
+    if target_triple != "" and target_triple != "host" and target_triple != "native":
+        return target_triple
+    val arch = mir_target_context_normalize_arch(host_arch())
+    val os = host_os().trim().lower()
+    if os == "macos" or os == "darwin":
+        return "{arch}-apple-darwin"
+    if os == "freebsd":
+        return "{arch}-unknown-freebsd"
+    if os == "windows":
+        val flavor = windows_link_flavor_for_target("", "")
+        return if flavor == "msvc": "{arch}-pc-windows-msvc" else: "{arch}-pc-windows-gnu"
+    "{arch}-unknown-linux-gnu"
+
+fn _rt_core_os_kind(triple: text) -> text:
+    val low = triple.trim().lower()
+    if low.contains("windows") or low.contains("mingw"):
+        if low.contains("msvc"):
+            return "windows-msvc"
+        if low.contains("gnu") or low.contains("mingw"):
+            return "windows-mingw"
+        val flavor = windows_link_flavor_for_target(triple, "")
+        return if flavor == "msvc": "windows-msvc" else: "windows-mingw"
+    if low.contains("apple") or low.contains("darwin") or low.contains("macos"):
+        return "macos"
+    if low.contains("freebsd"):
+        return "freebsd"
+    "linux"
+
+fn _rt_core_patch_from_semver(semver: text) -> text:
+    val parts = semver.trim().split(".")
+    if parts.len() >= 3:
+        val p = parts[2].split("-")[0]
+        if p != "":
+            return p
+    "0"
+
+pub fn runtime_plan_rt_core_shared_v1(req: RuntimeRtCoreSharedRequestV1) -> Result<RuntimeRtCoreSharedPlanV1, text>:
+    """Plan `libsimple_rt_core` DSO filenames, closures, export lists, and hardened linker flags."""
+    val excluded_packs = runtime_rt_core_excluded_pack_names_v1()
+    for pack in req.extra_packs:
+        if excluded_packs.contains(pack) or pack.starts_with("simple_gc_"):
+            return Err("libsimple_rt_core excludes GC pack '{pack}'")
+    val ui_excluded = runtime_ui_gpu_media_c_sources_v1()
+    for obj in req.extra_objects:
+        val norm = obj.replace("\\", "/")
+        for bad in ui_excluded:
+            if norm.contains(bad):
+                return Err("libsimple_rt_core excludes UI/GPU/media owner '{bad}' ({obj})")
+        if norm.contains("simple_gc_"):
+            return Err("libsimple_rt_core excludes GC object '{obj}'")
+
+    val triple = _rt_core_resolve_triple(req.target_triple)
+    val os_kind = _rt_core_os_kind(triple)
+    val cap = BuildModeCapabilityV1.for_target(triple, host_os())
+    val use_relr = req.dt_relr_supported and cap.dt_relr_supported == "true"
+    val semver = if req.semver != "": req.semver else: "1.0.0"
+    val tier = if req.tier != "": req.tier else: "generic"
+    val out_dir = if req.out_dir != "": req.out_dir else: "."
+
+    var dso_filename = "libsimple_rt_core-{semver}-{triple}-{tier}.so"
+    var soname = "libsimple_rt_core.so.{req.abi_major}"
+    var install_name = ""
+    var import_lib_filename = ""
+    var export_file_filename = "libsimple_rt_core.ver"
+    if os_kind == "macos":
+        dso_filename = "libsimple_rt_core-{semver}-{triple}-{tier}.dylib"
+        soname = "libsimple_rt_core.{req.abi_major}.dylib"
+        install_name = "@rpath/" + soname
+        export_file_filename = "libsimple_rt_core.exp"
+    elif os_kind == "windows-mingw":
+        dso_filename = "simple_rt_core-v{req.abi_major}.dll"
+        soname = dso_filename
+        import_lib_filename = "libsimple_rt_core-{semver}-{triple}-{tier}.dll.a"
+        export_file_filename = "simple_rt_core.def"
+    elif os_kind == "windows-msvc":
+        dso_filename = "simple_rt_core-v{req.abi_major}.dll"
+        soname = dso_filename
+        import_lib_filename = "simple_rt_core-{semver}-{triple}-{tier}.lib"
+        export_file_filename = "simple_rt_core.def"
+
+    val export_path = "{out_dir}/{export_file_filename}"
+    val import_lib_path = if import_lib_filename != "": "{out_dir}/{import_lib_filename}" else: ""
+    var raw_exports = runtime_rt_core_required_export_symbols_v1()
+    for sym in req.extra_exports:
+        raw_exports.push(sym)
+    val exports = _rt_core_sort_unique_texts(raw_exports)
+
+    var link_flags: [text] = []
+    if os_kind == "macos":
+        val patch = _rt_core_patch_from_semver(semver)
+        link_flags = [
+            "-dynamiclib",
+            "-fPIC",
+            "-fvisibility=hidden",
+            "-Wl,-exported_symbols_list," + export_path,
+            "-Wl,-install_name," + install_name,
+            "-Wl,-compatibility_version,{req.abi_major}.{req.abi_minor}.0",
+            "-Wl,-current_version,{req.abi_major}.{req.abi_minor}.{patch}",
+            "-Wl,-fixup_chains",
+            "-Wl,-rpath,@loader_path",
+            "-Wl,-rpath,@executable_path/../lib/simple/{triple}"
+        ]
+    elif os_kind == "windows-mingw":
+        link_flags = [
+            "-shared",
+            "-fvisibility=hidden",
+            "-Wl,--out-implib," + import_lib_path,
+            "-Wl,--exclude-all-symbols",
+            export_path,
+            "-Wl,--nxcompat",
+            "-Wl,--dynamicbase"
+        ]
+    elif os_kind == "windows-msvc":
+        link_flags = [
+            "/DLL",
+            "/IMPLIB:" + import_lib_path,
+            "/DEF:" + export_path,
+            "/NXCOMPAT",
+            "/DYNAMICBASE",
+            "/OPT:REF",
+            "/OPT:ICF"
+        ]
+    else:
+        link_flags = [
+            "-shared",
+            "-fPIC",
+            "-fvisibility=hidden",
+            "-Wl,--version-script," + export_path,
+            "-Wl,-Bsymbolic-functions",
+            "-Wl,-z,relro",
+            "-Wl,-z,now"
+        ]
+        if os_kind == "freebsd":
+            link_flags.push("-Wl,-z,origin")
+        if use_relr:
+            if os_kind == "linux":
+                link_flags.push("-Wl,-z,pack-relative-relocs")
+            else:
+                link_flags.push("-Wl,--pack-dyn-relocs=relr")
+        link_flags.push("-Wl,-soname," + soname)
+        link_flags.push("-Wl,-rpath,$ORIGIN:$ORIGIN/../lib/simple/{triple}")
+        link_flags.push("-Wl,--enable-new-dtags")
+
+    Ok(RuntimeRtCoreSharedPlanV1(
+        os_kind: os_kind,
+        triple: triple,
+        dso_filename: dso_filename,
+        soname: soname,
+        install_name: install_name,
+        import_lib_filename: import_lib_filename,
+        export_file_filename: export_file_filename,
+        c_sources: runtime_rt_core_c_sources_for_target_v1(triple, req.include_dynload),
+        nogc_packs: runtime_rt_core_nogc_pack_names_v1(),
+        excluded_packs: excluded_packs,
+        exports: exports,
+        link_flags: link_flags
+    ))
+
+fn _rt_core_discover_defined_exports(objects: [text], os_kind: text) -> [text]:
+    val nm = backend_tool_on_path(["llvm-nm", "nm"])
+    if nm == "":
+        return []
+    var args: [text] = ["-g", "--defined-only"]
+    for obj in objects:
+        args.push(obj)
+    val (stdout, _stderr, code) = process_run(nm, args)
+    if code != 0:
+        return []
+    val is_darwin = os_kind == "macos"
+    var syms: [text] = []
+    for raw in stdout.split("\n"):
+        val line = raw.trim()
+        if line == "" or line.ends_with(":"):
+            continue
+        var parts: [text] = []
+        for tok in line.split(" "):
+            if tok != "":
+                parts.push(tok)
+        if parts.len() < 2:
+            continue
+        val kind = parts[parts.len() - 2]
+        if kind == "U" or kind == "u" or kind == "w" or kind == "W":
+            continue
+        var sym = parts[parts.len() - 1]
+        if is_darwin and sym.starts_with("_"):
+            sym = sym.substring(1)
+        if (sym.starts_with("rt_") or sym.starts_with("spl_") or
+                sym.starts_with("__simple_") or sym.starts_with("simple_")):
+            if not syms.contains(sym):
+                syms.push(sym)
+    syms
+
+pub fn runtime_build_rt_core_shared_v1(req: RuntimeRtCoreSharedRequestV1) -> Result<RuntimeRtCoreSharedResultV1, text>:
+    """Compile minimal console C sources and link `libsimple_rt_core` DSO (+ Windows import lib)."""
+    val plan = runtime_plan_rt_core_shared_v1(req)?
+    val out_dir = if req.out_dir != "": req.out_dir else: "."
+    if not dir_create_all(out_dir):
+        return Err("libsimple_rt_core: cannot create output directory '{out_dir}'")
+
+    val cc = if req.compiler != "": req.compiler else: find_c_compiler_for_target(plan.triple)
+    if cc == "":
+        return Err("libsimple_rt_core: no clang C compiler found")
+    val use_msvc = _is_msvc_cc(cc)
+
+    val rt_dir = _msys_drive_path(find_runtime_source_dir())
+    if rt_dir == "":
+        return Err(_runtime_dir_not_found_message())
+
+    val abi_policy = runtime_abi_policy_v1()?
+    val abi_defines = runtime_abi_define_args_v1(abi_policy, use_msvc)
+    val pid = getpid()
+    val tmp_dir = "{out_dir}/.rt-core-tmp-{pid}"
+    if not dir_create_all(tmp_dir):
+        return Err("libsimple_rt_core: cannot create temp directory '{tmp_dir}'")
+
+    val ext = if use_msvc: ".obj" else: ".o"
+    var c_objects: [text] = []
+    for name in plan.c_sources:
+        val src_path = "{rt_dir}/{name}.c"
+        if not file_exists(src_path):
+            val _rm = dir_remove_all(tmp_dir)
+            return Err("libsimple_rt_core: missing C source {src_path}")
+        val obj_path = "{tmp_dir}/{runtime_object_basename_v1(name)}{ext}"
+        var c_args: [text] = []
+        if use_msvc:
+            val opt_flag = if req.opt_level <= 0: "/Od" elif req.opt_level == 1: "/O1" elif req.opt_level == 2: "/O2" else: "/Ox"
+            c_args = ["/c", opt_flag, "/Gy", "/Gw", "/MD", "/std:c11", "/I", rt_dir, "/I", "{rt_dir}/platform"]
+            for d in abi_defines:
+                c_args.push(d)
+            c_args.push("/DSIMPLE_RUNTIME_MEMORY_OWNER=1")
+            c_args.push("/DSIMPLE_RUNTIME_TIMESTAMP_OWNER=1")
+            c_args.push("/DSIMPLE_RUNTIME_NO_RUST_ARRAY_PACKING=1")
+            c_args.push("/DSIMPLE_CORE_C_STANDALONE=1")
+            if not plan.c_sources.contains("runtime_legacy_core"):
+                c_args.push("/DSIMPLE_RUNTIME_THREAD_CPU_COUNT_OWNER=1")
+            if req.include_dynload:
+                c_args.push("/DSIMPLE_RUNTIME_DYNLOAD_OWNER=1")
+            c_args.push("/Fo{obj_path}")
+            c_args.push(src_path)
+        else:
+            val opt_flag = if req.opt_level <= 0: "-O0" elif req.opt_level == 1: "-Oz" elif req.opt_level == 2: "-O2" else: "-O3"
+            c_args = ["-c", opt_flag, "-std=gnu11", "-ffunction-sections", "-fdata-sections"]
+            if plan.os_kind == "windows-mingw":
+                c_args.push("--target=" + hosted_mingw_clang_target(plan.triple))
+            else:
+                for ta in hosted_cross_c_target_args(plan.triple, host_os(), host_arch()):
+                    c_args.push(ta)
+                c_args.push("-fPIC")
+            for d in abi_defines:
+                c_args.push(d)
+            c_args.push("-DSIMPLE_RUNTIME_MEMORY_OWNER=1")
+            c_args.push("-DSIMPLE_RUNTIME_TIMESTAMP_OWNER=1")
+            c_args.push("-DSIMPLE_RUNTIME_NO_RUST_ARRAY_PACKING=1")
+            c_args.push("-DSIMPLE_CORE_C_STANDALONE=1")
+            if not plan.c_sources.contains("runtime_legacy_core"):
+                c_args.push("-DSIMPLE_RUNTIME_THREAD_CPU_COUNT_OWNER=1")
+            if req.include_dynload:
+                c_args.push("-DSIMPLE_RUNTIME_DYNLOAD_OWNER=1")
+            c_args.push("-I")
+            c_args.push(rt_dir)
+            c_args.push("-I")
+            c_args.push("{rt_dir}/platform")
+            c_args.push("-o")
+            c_args.push(obj_path)
+            c_args.push(src_path)
+        val (co, ce, cc_rc) = process_run(cc, c_args)
+        if cc_rc != 0:
+            val _rm = dir_remove_all(tmp_dir)
+            return Err("libsimple_rt_core: compile failed for {name}.c (exit {cc_rc}): {ce}{co}")
+        c_objects.push(obj_path)
+
+    var all_objects: [text] = []
+    for co_path in c_objects:
+        all_objects.push(co_path)
+    for eo_path in req.extra_objects:
+        all_objects.push(eo_path)
+
+    # Console-only closure omits runtime_font; provide a fallback stub so -Wl,-z,now
+    # resolves cleanly. On ELF/Mach-O it is __attribute__((weak)) and not exported
+    # via the version script; on MSVC/COFF (no weak definitions) omit it if an
+    # extra object already supplies runtime_font.
+    var has_extra_font = false
+    for eo_path in req.extra_objects:
+        if eo_path.replace("\\", "/").contains("runtime_font"):
+            has_extra_font = true
+    if not plan.c_sources.contains("runtime_font") and not (use_msvc and has_extra_font):
+        val font_stub_c = "{tmp_dir}/rt_core_font_stub.c"
+        val font_stub_obj = "{tmp_dir}/rt_core_font_stub{ext}"
+        val font_sym = "rt_font_load_" + "bytes"
+        val stub_lines: [text] = [
+            "#include <stdint.h>",
+            "#if defined(__GNUC__) || defined(__clang__)",
+            "__attribute__((weak))",
+            "#endif",
+            "int64_t " + font_sym + "(int64_t data_ptr, int64_t size) {",
+            "    (void)data_ptr;",
+            "    (void)size;",
+            "    return 0;",
+            "}"
+        ]
+        if not file_write(font_stub_c, stub_lines.join("\n") + "\n"):
+            val _rm = dir_remove_all(tmp_dir)
+            return Err("libsimple_rt_core: cannot write {font_stub_c}")
+        var fs_args: [text] = []
+        if use_msvc:
+            fs_args = ["/c", "/O2", "/MD", "/Fo{font_stub_obj}", font_stub_c]
+        elif plan.os_kind == "windows-mingw":
+            fs_args = ["-c", "-O2", "--target=" + hosted_mingw_clang_target(plan.triple), "-o", font_stub_obj, font_stub_c]
+        else:
+            fs_args = ["-c", "-O2", "-fPIC"]
+            for ta in hosted_cross_c_target_args(plan.triple, host_os(), host_arch()):
+                fs_args.push(ta)
+            fs_args.push("-o")
+            fs_args.push(font_stub_obj)
+            fs_args.push(font_stub_c)
+        val (fso, fse, fs_rc) = process_run(cc, fs_args)
+        if fs_rc != 0:
+            val _rm = dir_remove_all(tmp_dir)
+            return Err("libsimple_rt_core: font stub compile failed (exit {fs_rc}): {fse}{fso}")
+        all_objects.push(font_stub_obj)
+
+    if plan.os_kind == "windows-mingw" or plan.os_kind == "windows-msvc":
+        val dllmain_c = "{tmp_dir}/dllmain.c"
+        val dllmain_obj = "{tmp_dir}/dllmain{ext}"
+        if not file_write(dllmain_c, runtime_rt_core_windows_dllmain_c_v1()):
+            val _rm = dir_remove_all(tmp_dir)
+            return Err("libsimple_rt_core: cannot write {dllmain_c}")
+        val dm_args = if use_msvc:
+            ["/c", "/O2", "/MD", "/Fo{dllmain_obj}", dllmain_c]
+        else:
+            ["-c", "-O2", "--target=" + hosted_mingw_clang_target(plan.triple), "-o", dllmain_obj, dllmain_c]
+        val (dmo, dme, dm_rc) = process_run(cc, dm_args)
+        if dm_rc != 0:
+            val _rm = dir_remove_all(tmp_dir)
+            return Err("libsimple_rt_core: DllMain compile failed (exit {dm_rc}): {dme}{dmo}")
+        all_objects.push(dllmain_obj)
+
+    val discovered = _rt_core_discover_defined_exports(all_objects, plan.os_kind)
+    var effective_exports: [text] = []
+    if discovered.len() > 0:
+        for d in discovered:
+            effective_exports.push(d)
+        for ex in req.extra_exports:
+            if not effective_exports.contains(ex):
+                effective_exports.push(ex)
+    else:
+        effective_exports = plan.exports
+    effective_exports = _rt_core_sort_unique_texts(effective_exports)
+
+    val tmp_export_path = "{tmp_dir}/{plan.export_file_filename}"
+    val export_path = "{out_dir}/{plan.export_file_filename}"
+    val export_body = if plan.os_kind == "macos":
+        runtime_rt_core_macho_exported_symbols_v1(effective_exports)
+    elif plan.os_kind == "windows-mingw" or plan.os_kind == "windows-msvc":
+        runtime_rt_core_windows_def_v1(plan.dso_filename, effective_exports)
+    else:
+        runtime_rt_core_version_script_v1(effective_exports)
+    if not file_atomic_write(tmp_export_path, export_body):
+        val _rm = dir_remove_all(tmp_dir)
+        return Err("libsimple_rt_core: cannot write export file {tmp_export_path}")
+
+    val tmp_dso = "{tmp_dir}/{plan.dso_filename}"
+    val final_dso = "{out_dir}/{plan.dso_filename}"
+    val final_implib = if plan.import_lib_filename != "": "{out_dir}/{plan.import_lib_filename}" else: ""
+    val tmp_implib = if plan.import_lib_filename != "": "{tmp_dir}/{plan.import_lib_filename}" else: ""
+
+    if plan.os_kind == "windows-msvc":
+        val link_tool = backend_tool_on_path(["lld-link", "link"])
+        if link_tool == "":
+            val _rm = dir_remove_all(tmp_dir)
+            return Err("libsimple_rt_core: MSVC link.exe / lld-link not found")
+        var msvc_args: [text] = [
+            "/DLL",
+            "/IMPLIB:" + tmp_implib,
+            "/DEF:" + tmp_export_path,
+            "/NXCOMPAT",
+            "/DYNAMICBASE",
+            "/OPT:REF",
+            "/OPT:ICF",
+            "/OUT:" + tmp_dso
+        ]
+        for o in all_objects:
+            msvc_args.push(o)
+        for syslib in ["kernel32.lib", "ws2_32.lib", "advapi32.lib", "bcrypt.lib", "userenv.lib", "ntdll.lib", "winhttp.lib", "mswsock.lib", "psapi.lib", "ole32.lib", "synchronization.lib"]:
+            msvc_args.push(syslib)
+        val (lo, le, l_rc) = process_run(link_tool, msvc_args)
+        if l_rc != 0:
+            val _rm = dir_remove_all(tmp_dir)
+            return Err("libsimple_rt_core: MSVC DLL link failed (exit {l_rc}): {le}{lo}")
+    else:
+        var link_args: [text] = []
+        if plan.os_kind == "windows-mingw":
+            link_args.push("--target=" + hosted_mingw_clang_target(plan.triple))
+            link_args.push("-fuse-ld=lld")
+            link_args.push("-shared")
+            link_args.push("-fvisibility=hidden")
+            link_args.push("-Wl,--no-insert-timestamp")
+            link_args.push("-Wl,--out-implib," + tmp_implib)
+            link_args.push("-Wl,--exclude-all-symbols")
+            link_args.push(tmp_export_path)
+            link_args.push("-Wl,--nxcompat")
+            link_args.push("-Wl,--dynamicbase")
+        else:
+            for ta in hosted_cross_c_target_args(plan.triple, host_os(), host_arch()):
+                link_args.push(ta)
+            if plan.os_kind != "macos" and cc.lower().contains("clang"):
+                val lld = backend_tool_on_path(["ld.lld", "lld"])
+                if lld != "":
+                    link_args.push("-fuse-ld=lld")
+            for lf in plan.link_flags:
+                if lf.starts_with("-Wl,--version-script,"):
+                    link_args.push("-Wl,--version-script," + tmp_export_path)
+                elif lf.starts_with("-Wl,-exported_symbols_list,"):
+                    link_args.push("-Wl,-exported_symbols_list," + tmp_export_path)
+                else:
+                    link_args.push(lf)
+        for o in all_objects:
+            link_args.push(o)
+        if plan.os_kind == "windows-mingw":
+            for syslib in ["kernel32", "ws2_32", "advapi32", "bcrypt", "userenv", "ntdll", "winhttp", "mswsock", "psapi", "ole32", "synchronization"]:
+                link_args.push("-l" + syslib)
+        elif plan.os_kind == "macos":
+            link_args.push("-lSystem")
+        else:
+            link_args.push("-lc")
+            link_args.push("-lpthread")
+            link_args.push("-lm")
+            if plan.os_kind == "linux":
+                link_args.push("-ldl")
+        link_args.push("-o")
+        link_args.push(tmp_dso)
+        val (lo, le, l_rc) = process_run(cc, link_args)
+        if l_rc != 0:
+            val _rm = dir_remove_all(tmp_dir)
+            return Err("libsimple_rt_core: DSO link failed (exit {l_rc}): {le}{lo}")
+        if plan.os_kind == "macos":
+            val cs_tool = if file_exists("/usr/bin/codesign"): "/usr/bin/codesign" else: "codesign"
+            val (cso, cse, cs_rc) = process_run(cs_tool, ["-s", "-", "--force", tmp_dso])
+            if cs_rc != 0:
+                val _rm = dir_remove_all(tmp_dir)
+                return Err("libsimple_rt_core: codesign failed (exit {cs_rc}): {cse}{cso}")
+
+    if not file_atomic_write(export_path, export_body):
+        val _rm = dir_remove_all(tmp_dir)
+        return Err("libsimple_rt_core: cannot publish export file {export_path}")
+    if final_implib != "":
+        if not file_exists(tmp_implib):
+            val _rm = dir_remove_all(tmp_dir)
+            return Err("libsimple_rt_core: linker did not produce import library {tmp_implib}")
+        if not rename_path(tmp_implib, final_implib):
+            val _rm = dir_remove_all(tmp_dir)
+            return Err("libsimple_rt_core: cannot publish {final_implib}")
+    if not rename_path(tmp_dso, final_dso):
+        val _rm = dir_remove_all(tmp_dir)
+        return Err("libsimple_rt_core: cannot publish {final_dso}")
+    if plan.os_kind != "windows-mingw" and plan.os_kind != "windows-msvc":
+        if plan.soname != "" and plan.soname != plan.dso_filename:
+            val soname_path = "{out_dir}/{plan.soname}"
+            val (_lo, _le, ln_rc) = process_run("ln", ["-sf", plan.dso_filename, soname_path])
+            if ln_rc != 0:
+                if not file_copy(final_dso, soname_path):
+                    val _rm = dir_remove_all(tmp_dir)
+                    return Err("libsimple_rt_core: cannot publish DT_SONAME symlink/copy {soname_path}")
+
+    val _rm = dir_remove_all(tmp_dir)
+    Ok(RuntimeRtCoreSharedResultV1(
+        plan: plan,
+        dso_path: final_dso,
+        import_lib_path: final_implib,
+        export_file_path: export_path,
+        c_object_count: c_objects.len(),
+        export_count: effective_exports.len()
+    ))
 
 # ============================================================================
 # Exports

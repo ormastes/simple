@@ -1,6 +1,6 @@
 # ROOT CAUSE FOUND: `u8.to_i64()` mis-dispatches to `VfsFileSize.to_i64()` (method-name collision)
 
-**Status:** OPEN
+**Status:** wait-verify (2026-12-08 ARM64: `bf9_sshd_byte_pack_and_text_spec.spl` 3/3 PASS; awaiting x86_64 freestanding QEMU/baremetal `ssh_multi_cmd.shs` + `scp_retrieve_over_ssh_uefi.shs` and Stage3 HIR/disassembly verification)
 **Reconciled:** 2026-11-09
 
 ## Corrective review of PR #8095

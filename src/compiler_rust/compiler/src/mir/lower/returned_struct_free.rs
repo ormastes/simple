@@ -1848,7 +1848,7 @@ pub(crate) fn compute_leaf_borrow_params(
 
 /// Builtins that only test which variant `args[0]` holds
 /// (`is_ok`/`is_err`/`is_some`/`is_none`).
-const VARIANT_TESTS: &[&str] = &["rt_enum_check_variant", "rt_is_some", "rt_is_none"];
+pub(crate) const VARIANT_TESTS: &[&str] = &["rt_enum_check_variant", "rt_is_some", "rt_is_none"];
 
 /// True when the module defines a BODY for one of [`VARIANT_TESTS`].
 ///

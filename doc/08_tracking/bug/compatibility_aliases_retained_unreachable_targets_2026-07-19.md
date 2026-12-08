@@ -1,6 +1,6 @@
 # Compatibility aliases retained unreachable targets
 
-- **Status:** ELF fixed and regression passed; Mach-O Stage 4 projection and COFF/native Windows remain pending
+- **Status:** wait-verify (2026-12-08: ELF + pure-Simple COFF/Mach-O GC specs pass 3/3 and 2/2 on ARM64 Linux; Mach-O Stage 4 projection and COFF/native Windows remain pending)
 - **Observed:** referencing one generated compatibility alias retained the whole `_stubs.o` text section, pulling unrelated aliases and their optional unresolved targets into strict links.
 - **Cause:** generated assembly placed every trampoline in the same executable section, defeating linker section garbage collection.
 - **Fix:** emit one executable section per generated symbol on ELF/COFF targets and enable Mach-O symbol subsections; native Windows keeps its existing C `-ffunction-sections` path. Only the ELF path is currently qualified: Mach-O request projection does not yet dead-strip these atoms, and COFF has directive-only evidence.

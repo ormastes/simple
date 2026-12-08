@@ -217,3 +217,34 @@ Spec: test/01_unit/lib/text/text_unit_parity_scanner_spec.spl
 - Not a defect (verified): sdn/value.spl _sdn_index (any non-ASCII byte is
   reached before the len() bound and rejected), structural_inline_lexer_v2
   (caller rejects non-ASCII before lexing).
+
+## 2026-12-08 ARM64 verification
+
+- **Status:** `open` (caller migration ongoing; Rule 4 ratchet active).
+- `scripts/check/text_len_bounded_byte_scan_baseline.txt`: **779** baselined rows remaining (down from 952).
+- `test/01_unit/lib/text/text_unit_parity_scanner_spec.spl` (`--mode=interpreter`): **3/3 PASS** (`outcome=OK`).
+- `test/01_unit/compiler/lint/text_len_byte_offset_nonascii_spec.spl` (`--mode=interpreter`): **4/4 PASS** (`outcome=OK`).
+- `scripts/check/check-text-len-unit-mix.shs --selftest`: selftest fixtures OK (20 unsafe typed-binding, 17 struct-field receiver, 4 named-field pattern fixtures).
+
+## 2026-12-08 High-Risk JSON/MCP/Text Caller Migration (work/goal-fix-p2-strbrace-nonascii-20261208)
+
+- **Migrated 13 high-risk JSON/MCP/LLM/text scanners to byte-consistent (`byte_len()`, `byte_at()`, `substring()`) scanning:**
+  - `src/lib/common/text.spl` (`trim`, `is_empty`, `not_empty`, `contains`)
+  - `src/lib/nogc_sync_mut/mcp_sdk/core/json.spl` (`find_sub`, `skip_ws`, `read_string_end`, `read_nested_end`, `extract_field_raw`, `extract_field`, `extract_json_string`, `extract_json_value`, `extract_nested_string`, `extract_arguments_dict`)
+  - `src/lib/nogc_sync_mut/mcp_sdk/server/app.spl` (`app_find`, `app_extract_after`, `app_extract_str`, `app_extract_id`, `app_extract_obj`)
+  - `src/lib/nogc_async_mut/mcp/main_lazy_json.spl` (`extract_field`, `extract_field_raw`, `extract_nested_raw`, `summarize_json_shape`)
+  - `src/lib/nogc_async_mut/mcp/helpers.spl` (`extract_json_string_v2`, `extract_json_value`, `extract_nested_string`, `extract_arguments_dict`, `extract_arg`)
+  - `src/lib/nogc_async_mut/mcp/resource_utils.spl` (`extract_json_string`, `extract_json_int`, `extract_json_float`, `extract_json_array`)
+  - `src/lib/nogc_async_mut/llm/json_helpers.spl` (`extract_json_string`, `extract_json_value`, `extract_nested_string`)
+  - `src/app/llm_caret/claude_api.spl`, `src/app/llm_caret/openai_api.spl`, `src/app/llm_caret/server.spl`, `src/app/llm_caret/session.spl`
+  - `src/app/jupyter_kernel/protocol.spl`, `src/app/mcpgdb/json_helpers.spl`
+- **Baselines updated:** removed 29 cleared rows from `scripts/check/text_len_bounded_byte_scan_baseline.txt` (**779 -> 750**) and 14 cleared rows from `scripts/check/text_len_unit_mix_baseline.txt` (**723 -> 709**); `check-text-len-unit-mix.shs` reports 0 new and 0 stale hits across all 13 modified files (289 functions checked).
+- **Verified (`--mode=interpreter`):**
+  - `test/01_unit/lib/text/non_ascii_mcp_sdk_scanners_spec.spl`: **3/3 PASS**
+  - `test/01_unit/lib/text/non_ascii_mcp_lazy_session_scanners_spec.spl`: **3/3 PASS**
+  - `test/01_unit/lib/text/text_unit_parity_scanner_spec.spl`: **3/3 PASS**
+  - `test/01_unit/compiler/lint/text_len_byte_offset_nonascii_spec.spl`: **4/4 PASS**
+  - `test/01_unit/app/mcp_unit/mcp_jsonrpc_spec.spl`: **23/23 PASS**
+  - `test/01_unit/app/llm_caret/session_spec.spl`: **10/10 PASS**
+  - `test/01_unit/app/llm_caret/claude_api_spec.spl`: **23/23 PASS**
+  - `test/01_unit/app/llm_caret/openai_api_spec.spl`: **21/21 PASS**

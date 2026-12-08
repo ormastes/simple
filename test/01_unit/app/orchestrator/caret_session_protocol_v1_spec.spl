@@ -1,11 +1,12 @@
 use std.spec
 use std.nogc_sync_mut.io.file_ops.secure_temp_dir
-use std.nogc_sync_mut.io.tcp.{TcpListener}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
 use std.nogc_sync_mut.io_runtime.{dir_remove, remove_file_if_exists}
 use app.io.mod.cwd
 use app.orchestrator.caret_session_protocol_v1.{OrchestratorCaretServerInfoV1,
     orchestrator_caret_client_call_v1, orchestrator_caret_server_info_load_v1,
-    orchestrator_caret_server_info_save_v1}
+    orchestrator_caret_server_info_save_v1,
+    orchestrator_caret_write_frame_v1, orchestrator_caret_read_frame_v1}
 use app.orchestrator.caret_session_protocol_v1.{orchestrator_caret_parse_dict_v1, orchestrator_caret_str_v1,
     orchestrator_caret_int_v1, orchestrator_caret_bool_v1, orchestrator_caret_arr_v1}
 use app.orchestrator.caret_session_codec_v1.{orchestrator_caret_parse_dict_v1 as leaf_parse_dict_v1,
@@ -78,3 +79,36 @@ describe "Caret session runtime class resolution":
         expect(orchestrator_caret_runtime_class_v1("macos", ["agy"])).to_equal("macos-seatbelt")
         expect(orchestrator_caret_runtime_class_v1("windows", ["agy"])).to_equal("windows-docker-process")
         expect(orchestrator_caret_runtime_class_v1("freebsd", ["agy", "--container=host-process"])).to_equal("native-process")
+
+describe "Caret session bounded frame validation":
+    it "rejects non-canonical headers and oversized multi-line frames while preserving valid roundtrips":
+        val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+        val addr = listener.local_addr().unwrap()
+
+        val client1 = TcpStream.connect_timeout(addr, 5000).unwrap()
+        val server1 = listener.accept_timeout(5000).unwrap()
+        val _w1 = client1.write_text("1abc\nhello\n")
+        val r1 = orchestrator_caret_read_frame_v1(server1)
+        expect(r1.is_err()).to_equal(true)
+        expect(r1.unwrap_err()).to_equal("orchestrator-caret-frame-count-invalid")
+        val _c1a = client1.close()
+        val _c1b = server1.close()
+
+        val client2 = TcpStream.connect_timeout(addr, 5000).unwrap()
+        val server2 = listener.accept_timeout(5000).unwrap()
+        val chunk = "x".repeat(60000) + "\n"
+        val big_payload = chunk + chunk + chunk + chunk + chunk
+        val _w2 = client2.write_text("5\n" + big_payload)
+        val r2 = orchestrator_caret_read_frame_v1(server2)
+        expect(r2.is_err()).to_equal(true)
+        expect(r2.unwrap_err()).to_equal("orchestrator-caret-frame-too-large")
+        val _c2a = client2.close()
+        val _c2b = server2.close()
+
+        val client3 = TcpStream.connect_timeout(addr, 5000).unwrap()
+        val server3 = listener.accept_timeout(5000).unwrap()
+        expect(orchestrator_caret_write_frame_v1(client3, "alpha\nbeta").unwrap()).to_equal(true)
+        expect(orchestrator_caret_read_frame_v1(server3).unwrap()).to_equal("alpha\nbeta\n")
+        val _c3a = client3.close()
+        val _c3b = server3.close()
+        val _cl = listener.close()

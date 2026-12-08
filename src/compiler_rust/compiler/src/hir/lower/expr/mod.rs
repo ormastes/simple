@@ -593,6 +593,14 @@ impl Lowerer {
                 iterable,
                 condition,
             } => self.lower_list_comprehension(expr, pattern, iterable, condition.as_deref(), ctx),
+            // Dict comprehension: desugared to dict-building loop
+            Expr::DictComprehension {
+                key,
+                value,
+                pattern,
+                iterable,
+                condition,
+            } => self.lower_dict_comprehension(key, value, pattern, iterable, condition.as_deref(), ctx),
             Expr::UnsafeBlock(statements, capabilities) => self.lower_unsafe_block(statements, capabilities, ctx),
             // Null coalescing: expr ?? default
             Expr::Coalesce { expr, default } => self.lower_coalesce(expr, default, ctx),

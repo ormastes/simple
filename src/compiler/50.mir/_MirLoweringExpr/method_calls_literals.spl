@@ -2105,9 +2105,7 @@ impl MirLowering:
 
         None
 
-    me array_push_receiver_is_u64_v1(receiver_local: LocalId) -> bool:
-        # Receiver authority must precede inference from the appended value.
-        # An Any/generic array or a user owner must keep its existing route.
+    me array_receiver_elem_matches_v1(receiver_local: LocalId, want_kind: text) -> bool:
         if not self.local_is_runtime_array(receiver_local):
             return false
         if val declared = self.find_local_hir_type(receiver_local.id):
@@ -2115,7 +2113,9 @@ impl MirLowering:
                 case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
                     val declared_element = self.lower_type(element)
                     match declared_element.kind:
-                        case MirTypeKind.U64: return true
+                        case MirTypeKind.U64: return want_kind == "u64"
+                        case MirTypeKind.U8: return want_kind == "u8"
+                        case MirTypeKind.F64: return want_kind == "f64"
                         case _: return false
                 case HirTypeKind.Infer(_, _): ()
                 case _: return false
@@ -2123,10 +2123,22 @@ impl MirLowering:
             match receiver_type.kind:
                 case MirTypeKind.Array(element, _) | MirTypeKind.Slice(element):
                     match element.kind:
-                        case MirTypeKind.U64: return true
+                        case MirTypeKind.U64: return want_kind == "u64"
+                        case MirTypeKind.U8: return want_kind == "u8"
+                        case MirTypeKind.F64: return want_kind == "f64"
                         case _: return false
                 case _: ()
         false
+
+    me array_push_receiver_is_u64_v1(receiver_local: LocalId) -> bool:
+        # Receiver authority must precede inference from the appended value.
+        # An Any/generic array or a user owner must keep its existing route.
+        self.array_receiver_elem_matches_v1(receiver_local, "u64")
+
+    me array_push_receiver_is_u8_v1(receiver_local: LocalId) -> bool:
+        if not self.packed_f64_lane_target_v1():
+            return false
+        self.array_receiver_elem_matches_v1(receiver_local, "u8")
 
     me packed_f64_lane_target_v1() -> bool:
         # Freestanding C runtimes and wasm do not define the rt_typed_f64_* /
@@ -2143,25 +2155,7 @@ impl MirLowering:
         # behind a `[f64]` type is still correct.
         if not self.packed_f64_lane_target_v1():
             return false
-        if not self.local_is_runtime_array(receiver_local):
-            return false
-        if val declared = self.find_local_hir_type(receiver_local.id):
-            match declared.kind:
-                case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
-                    val declared_element = self.lower_type(element)
-                    match declared_element.kind:
-                        case MirTypeKind.F64: return true
-                        case _: return false
-                case HirTypeKind.Infer(_, _): ()
-                case _: return false
-        if val receiver_type = self.local_mir_type_of(receiver_local):
-            match receiver_type.kind:
-                case MirTypeKind.Array(element, _) | MirTypeKind.Slice(element):
-                    match element.kind:
-                        case MirTypeKind.F64: return true
-                        case _: return false
-                case _: ()
-        false
+        self.array_receiver_elem_matches_v1(receiver_local, "f64")
 
     me local_is_raw_f64_v1(local: LocalId) -> bool:
         # A raw double vreg: MIR type exactly F64 and not a tagged RuntimeValue.
@@ -2179,10 +2173,30 @@ impl MirLowering:
                 if self.borrowed_runtime_array_inner_mir_type(push_recv_ty).?:
                     self.runtime_array_locals[push_recv.id] = true
         val push_u64_receiver = self.array_push_receiver_is_u64_v1(push_recv)
+        val push_u8_receiver = self.array_push_receiver_is_u8_v1(push_recv)
         var push_val_raw = self.option_record_element_payload_v1(push_recv, push_value, self.lower_expr(push_value))
         if val push_float_literal = self.packed_f64_int_literal_v1(push_recv, push_value.kind):
             push_val_raw = push_float_literal
         self.note_container_elem_type(push_recv, push_val_raw)
+        if push_u8_receiver:
+            val u8_type = MirType(kind: MirTypeKind.U8)
+            var u8_val_local = push_val_raw
+            if self.is_runtime_value_local(u8_val_local.id):
+                u8_val_local = self.decode_runtime_value(u8_val_local, u8_type)
+            val u8_push_op = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_typed_bytes_u8_push"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+                    params: [MirType.ptr(u8_type, false), MirType.i64()],
+                    return_type: MirType(kind: MirTypeKind.I8),
+                    is_variadic: false
+                )))
+            ), call_origin: MirCallOrigin.Runtime)
+            var b_u8_push = self.builder
+            val u8_bits = b_u8_push.emit_cast(mir_operand_copy(u8_val_local), MirType.i64())
+            b_u8_push.emit_call(u8_push_op, [mir_operand_copy(push_recv), mir_operand_copy(u8_bits)], MirType(kind: MirTypeKind.I8))
+            self.builder = b_u8_push
+            self.emit_method_writeback(wb_kind, wb_base, wb_index, wb_field_idx, push_recv)
+            return push_recv
         if push_u64_receiver:
             # The canonical typed helper owns the storage layout: raw U64
             # lanes in packed arrays, boxed RuntimeValues in ordinary arrays.
@@ -7843,6 +7857,15 @@ impl MirLowering:
 
     me lower_array_lit(elements: [HirExpr], element_context: HirType? = None) -> LocalId:
         """Lower array literal."""
+        if val expected_ctx = element_context:
+            val ctx_mir = self.lower_type(expected_ctx)
+            match ctx_mir.kind:
+                case MirTypeKind.U8:
+                    val arr_hir = HirType(kind: HirTypeKind.Array(expected_ctx, None), span: expected_ctx.span)
+                    val lit_hir = HirExpr(kind: HirExprKind.ArrayLit(elements, Some(expected_ctx)), has_type_: false, type_: arr_hir, span: expected_ctx.span)
+                    if val packed_u8 = self.lower_packed_u8_array_lit_v1(lit_hir, arr_hir):
+                        return packed_u8
+                case _: ()
         var operands: [MirOperand] = []
         var lowered_elem_type = MirType.i64()
         var inferred_element_hir = HirType(kind: HirTypeKind.Error, span: Span.empty())

@@ -5,7 +5,7 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 **Date:** 2026-08-11  
-**Status:** fix-implemented-verification-pending
+**Status: wait-verify
 **Acceptance criteria:** AC-7, AC-14
 
 ## Proven diagnostic behavior
@@ -99,3 +99,7 @@ Status: fix-implemented-verification-pending
   - (Companion matrix reader parity in `riscv32/smoke_entry.spl` and `riscv32/boot/baremetal_stubs.c` and `arm64/boot/baremetal_stubs.c`.)
 - **Host verification:** `check-sosix-collector-nonce-readers.shs --self-test` and `check-multiarch-qemu-nonce-lineage-contract.shs` PASS.
 - **Pending:** live QEMU execution on host with `qemu-system-riscv64`.
+
+## 2026-12-08 ARM64 Linux verification (A3-V2)
+
+- **Status:** `wait-verify` — `check-sosix-collector-nonce-readers.shs --self-test` PASS, `check-multiarch-qemu-nonce-lineage-contract.shs` PASS, `test/01_unit/qemu/qemu_lineage_and_nonce_spec.spl` 5/5 PASS; awaits live `qemu-system-riscv64` boot.

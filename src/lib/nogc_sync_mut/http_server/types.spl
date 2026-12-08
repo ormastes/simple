@@ -5,6 +5,8 @@
 # Design: doc/05_design/simple_web_server_lib_api.md
 
 # =============================================================================
+use std.nogc_sync_mut.io.external_text_io.{io_legacy_utf8}
+
 # HTTP Method
 # =============================================================================
 
@@ -211,6 +213,8 @@ fn mime_type_for_extension(path: text) -> text:
         return "application/zip"
     if path.ends_with(".wasm"):
         return "application/wasm"
+    if path.ends_with(".webmanifest"):
+        return "application/manifest+json; charset=utf-8"
     return "application/octet-stream"
 
 # =============================================================================
@@ -286,13 +290,48 @@ class HttpRequest:
         return v.to_i32()
 
     fn query_param(name: text) -> text:
-        if self.query == "":
+        if self.query == "" or name == "":
             return ""
         for part in self.query.split("&"):
-            val kv = part.split("=")
-            if kv.len() >= 2 and kv[0] == name:
-                return kv[1]
+            if part == "":
+                continue
+            val eq_pos = part.index_of("=")
+            if eq_pos >= 0:
+                val key = _decode_form_component(part.slice(0, eq_pos))
+                if key == name:
+                    return _decode_form_component(part.slice(eq_pos + 1, part.byte_len()))
         return ""
+
+    fn query_params() -> Dict<text, text>:
+        var result: Dict<text, text> = {}
+        if self.query == "":
+            return result
+        for part in self.query.split("&"):
+            if part == "":
+                continue
+            val eq_pos = part.index_of("=")
+            if eq_pos >= 0:
+                val key = _decode_form_component(part.slice(0, eq_pos))
+                val value = _decode_form_component(part.slice(eq_pos + 1, part.byte_len()))
+                if key != "":
+                    result[key] = value
+            else:
+                val key = _decode_form_component(part)
+                if key != "":
+                    result[key] = ""
+        result
+
+    fn cookie(name: text) -> text:
+        if name == "":
+            return ""
+        val prefix = "{name}="
+        for pair in self.headers:
+            if pair.0.to_lower() == "cookie":
+                for item in pair.1.split(";"):
+                    val trimmed = item.trim()
+                    if trimmed.starts_with(prefix):
+                        return trimmed.slice(prefix.byte_len(), trimmed.byte_len()).trim()
+        ""
 
 # =============================================================================
 # HTTP Response
@@ -342,6 +381,13 @@ class HttpResponse:
             body: ""
         )
 
+    static fn see_other(url: text) -> HttpResponse:
+        HttpResponse(
+            status: HttpStatus.SeeOther,
+            headers: [("Location", url)],
+            body: ""
+        )
+
     static fn not_found() -> HttpResponse:
         HttpResponse(
             status: HttpStatus.NotFound,
@@ -369,8 +415,89 @@ class HttpResponse:
         self.headers = new_headers
         return self
 
+    fn header(name: text) -> text:
+        val lower_name = name.to_lower()
+        for pair in self.headers:
+            if pair.0.to_lower() == lower_name:
+                return pair.1
+        ""
+
+    me with_cookie(
+        name: text, value: text, max_age: i64, http_only: bool, same_site: text, secure: bool
+    ) -> HttpResponse:
+        if not _is_safe_cookie_name(name) or not _is_safe_cookie_value(value):
+            return self
+        val ss_valid = same_site == "" or same_site == "Strict" or same_site == "Lax" or same_site == "None"
+        if not ss_valid:
+            return self
+        var cookie_val = "{name}={value}; Path=/"
+        if max_age >= 0:
+            cookie_val = "{cookie_val}; Max-Age={max_age}"
+        if http_only:
+            cookie_val = "{cookie_val}; HttpOnly"
+        if same_site != "":
+            cookie_val = "{cookie_val}; SameSite={same_site}"
+        if secure:
+            cookie_val = "{cookie_val}; Secure"
+        self.with_header("Set-Cookie", cookie_val)
+
     fn status_code() -> i32:
         http_status_code(self.status)
+
+fn _is_safe_cookie_name(name: text) -> bool:
+    val bs = name.bytes()
+    if bs.len() == 0:
+        return false
+    for raw_b in bs:
+        val b = raw_b as i64
+        # Reject controls, whitespace, '=', ';', ',', quotes, DEL
+        if b <= 32 or b >= 127 or b == 61 or b == 59 or b == 44 or b == 34:
+            return false
+    true
+
+fn _is_safe_cookie_value(value: text) -> bool:
+    for raw_b in value.bytes():
+        val b = raw_b as i64
+        # Reject controls, whitespace, ';', ',', '"', '\', DEL
+        if b <= 32 or b >= 127 or b == 59 or b == 44 or b == 34 or b == 92:
+            return false
+    true
+
+fn _http_types_hex_nibble(b: i64) -> i64:
+    if b >= 48 and b <= 57: return b - 48
+    if b >= 65 and b <= 70: return b - 55
+    if b >= 97 and b <= 102: return b - 87
+    -1
+
+fn _decode_form_component(s: text) -> text:
+    if s == "":
+        return ""
+    val bs = s.bytes()
+    var out: [u8] = []
+    var i: i64 = 0
+    val n = bs.len()
+    while i < n:
+        val b = bs[i] as i64
+        if b == 43:
+            out.push(32u8)
+            i = i + 1
+        elif b == 37 and i + 2 < n:
+            val h1 = _http_types_hex_nibble(bs[i + 1] as i64)
+            val h2 = _http_types_hex_nibble(bs[i + 2] as i64)
+            if h1 >= 0 and h2 >= 0:
+                out.push(((h1 << 4) | h2).to_u8())
+                i = i + 3
+            else:
+                out.push(bs[i])
+                i = i + 1
+        else:
+            out.push(bs[i])
+            i = i + 1
+    if out.len() == 0:
+        return ""
+    match io_legacy_utf8(out):
+        Ok(decoded): decoded
+        Err(_): ""
 
 export HttpMethod, HttpStatus, HttpRequest, HttpResponse
 export http_method_from_text, http_method_to_text, is_method_safe, is_method_idempotent

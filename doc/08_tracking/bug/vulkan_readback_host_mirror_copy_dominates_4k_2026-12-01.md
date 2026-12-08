@@ -1,6 +1,6 @@
 # Vulkan full-frame readback spends its time copying into the host mirror (2026-12-01)
 
-**Status:** OPEN (P2) — perf. Backend part fixed 2026-12-01 (`work/vulkan-readback-inplace-20261201`).
+**Status:** FIXED (P2) — perf. Backend part fixed 2026-12-01 (`work/vulkan-readback-inplace-20261201`), R5 callers fixed 2026-12-03, and single-pass JIT readback / C-provider fixes verified 2026-12-08 on ARM64 NVIDIA Thor Vulkan. (Separate DrawIR residue is tracked in `host_compositor_draw_ir_frame_residue_2026-12-03.md` / `.sdn`.)
 The backend no longer copies or retains a frame, and a kept frame can no
 longer change. The acceptance below (4K <= software, flat RSS) is met ONLY
 when the caller releases each frame; no product caller does today, and for
@@ -178,3 +178,19 @@ the red runs: `doc/10_metrics/ui/gpu_offload/r5_kept_frame_callers_2026-12-03.md
   browser shell, host-GPU daemon) are listed there with the reason for each.
 - Repeated on a seed that contains #13847 (sha256 `35d215c0376238f3…`): same
   numbers, hardened and quarantine runs clean.
+
+
+## 2026-12-08 Resolution (thor ARM64 NVIDIA Thor Vulkan)
+
+- **Fixes**:
+  1. `scripts/bootstrap/build-vulkan-runtime-provider.shs`: added `-Wl,-Bsymbolic` on Linux so host binary stub `rt_vulkan_*` exports do not preempt intra-DSO provider calls.
+  2. `src/lib/nogc_async_mut/gpu/engine2d/sffi_vulkan.spl`: routed `vulkan_sffi_selected_device_index()` and `vulkan_sffi_selected_device_name()` through `vulkan_sffi_provider_loaded()` / `*_raw()` before touching `rt_vulkan_selected_device_*`, unblocking Cranelift JIT on `thor`.
+  3. `src/lib/nogc_sync_mut/gpu/engine2d/sffi_vulkan.spl` & `src/lib/gc_async_mut/gpu/engine2d/backend_vulkan.spl`: eliminated the duplicate full-buffer GPU checksum readback (`vulkan_sffi_readback_u32_alloc` followed by `vulkan_sffi_readback_u32_alloc_checksum` in `_refresh_host_full` and `read_pixels_with_source`) via single-consume `vulkan_sffi_readback_u32_alloc_take_checksum` with mutation invalidation; reused native scratch allocation `_vulkan_readback_scratch_ptr` across frames (freed on `vulkan_sffi_shutdown`) to eliminate per-frame 33 MB `mmap`/`munmap` page-fault churn.
+  4. `src/runtime/providers/vulkan/vulkan_runtime_provider_v1.c`: `rt_vulkan_readback_u32_raw_checksum` now computes the checksum from the cached `data_ptr` copy when non-null instead of re-reading `b->mapped` a second time. (Note: verified on Thor that `0x0007` `DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT` outperforms `0x000f` `+HOST_CACHED` at 1080p/4K, so memory type priority was kept at `0x0007`.)
+- **Live Verification on `thor` (after final edits)**:
+  - `test/05_perf/graphics_2d/vulkan_readback_large_frame_perf_spec.spl` (`SIMPLE_JIT_SPEC_ENTRY=1`, `released` frames):
+    - `1920x1080`: `median=8907us`, `second_slowest=8933us`, `software_median=13569us`, `software_min=13312us`, `permille=656`, `mismatches=0`, `not_device=0`, `retained_kb_per_frame=7` (vs `frame_kb=16200`)
+    - `3840x2160`: `median=35151us`, `second_slowest=35209us`, `software_median=50109us`, `software_min=48794us`, `permille=701`, `mismatches=0`, `not_device=0`, `retained_kb_per_frame=2` (vs `frame_kb=64800`)
+    - Verdict: `4/4 PASS` (and `4/4 PASS` under `--mode=interpreter`).
+  - `test/01_unit/lib/gc_async_mut/gpu/engine2d/vulkan_single_pass_readback_checksum_spec.spl`: `2/2 PASS` in both `--mode=interpreter` and `SIMPLE_JIT_SPEC_ENTRY=1`.
+  - Note: compiler JIT auto-reclamation design (`doc/05_design/compiler/jit_memory/seed_jit_array_reclamation.md` S2) remains an orthogonal compiler/seed enhancement; DrawIR host-compositor residue is tracked in `host_compositor_draw_ir_frame_residue_2026-12-03.sdn`.

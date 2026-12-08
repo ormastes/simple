@@ -1665,6 +1665,29 @@ int64_t rt_cpu_arch_name(void) {
     return rt_string_new((const uint8_t*)arch, (uint64_t)strlen(arch));
 }
 
+/* Weak/alternatename fail-closed fallback so minimal `rt_core` console links
+ * (which omit runtime_font.c) resolve `rt_font_load_array` cleanly while
+ * `rt_full` links override with runtime_font.c's strong `rt_font_load_bytes`. */
+#if defined(_MSC_VER) && !defined(__clang__)
+static int64_t spl_font_load_bytes_default(int64_t data_ptr, int64_t size) {
+    (void)data_ptr;
+    (void)size;
+    return 0;
+}
+#if defined(_M_IX86)
+#pragma comment(linker, "/alternatename:_rt_font_load_bytes=_spl_font_load_bytes_default")
+#else
+#pragma comment(linker, "/alternatename:rt_font_load_bytes=spl_font_load_bytes_default")
+#endif
+#elif defined(__GNUC__) || defined(__clang__)
+__attribute__((weak))
+int64_t rt_font_load_bytes(int64_t data_ptr, int64_t size) {
+    (void)data_ptr;
+    (void)size;
+    return 0;
+}
+#endif
+
 int64_t rt_font_load_array(int64_t bytes) {
     if (bytes == 0) return 0;
     SplArray* arr = (SplArray*)(uintptr_t)bytes;

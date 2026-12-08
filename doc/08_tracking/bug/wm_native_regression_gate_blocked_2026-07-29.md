@@ -1,6 +1,8 @@
 # WM Native Regression Gate Blockers — 2026-07-29
 ## OPEN — triaged 2026-11-25: blocked on a source-current pure-Simple compiler artifact + Linux/X11 native lanes
 
+- **Status:** blocked (P3) — source-current pure-Simple compiler artifact, runtime-provider link contract, and cross-block scalar spill (2026-12-08 ARM64 audit)
+
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
@@ -449,3 +451,15 @@ boundaries. The stack and diagnostic hooks were reverted. The retained oracle
 does keep one independent correction: a bordered 480-wide Panel has a
 478-wide client row, so `demo-button.w` must be `478`, not `480`.
 
+---
+
+## 2026-12-08 — ARM64 Linux P3 audit (a3-5)
+
+- Released stale `fixing` claim (`session=NONE`, `2026-11-09T23:46:56Z`) back to `open`. Remains blocked on source-current pure-Simple compiler native-build / runtime-provider link contract and cross-block scalar spill.
+
+
+
+## 2026-12-08 — ARM64 Linux P3 audit (a3-6)
+
+- Verified on ARM64 Linux (`--mode=interpreter`): `wm_full_stack_demo_spec.spl` `2/2 PASS`, `ot_layout_pinned_inventory_spec.spl` `1/1 PASS`.
+- Native WM regression gate remains blocked on source-current pure-Simple compiler native-build / runtime-provider link contract and cross-block scalar spill; status set to `blocked`.

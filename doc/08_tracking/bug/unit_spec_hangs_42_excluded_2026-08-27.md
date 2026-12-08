@@ -389,3 +389,10 @@ Binary: `SIMPLE_LIB=<worktree>/src C:/dev/keep/seeds/simple-local-20261127l.exe 
 
 So none of the five §2c rows re-run here is a hang. One is fixed, one is stale-green, and three are ordinary
 failures with named causes.
+
+---
+
+## 2026-12-08 — ARM64 Linux P3 audit (a3-5)
+
+- Released stale `fixing` claim (`session=sonnet-js-slot-async`, `2026-11-03T14:10:31Z`) back to `open`.
+- Checked `completed_animation_handle_capacity_spec.spl` on ARM64 Linux (`bin/local/simple --mode=interpreter`): still exceeds 50s timeout (`rc=124`). Remaining root causes C/D/E, OS `rt_dma_alloc` externs, and browser timeouts keep this tracker `open`.

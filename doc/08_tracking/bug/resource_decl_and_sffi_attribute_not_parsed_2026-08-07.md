@@ -1,7 +1,7 @@
 # Bug: `resource` declaration + `@sffi(...)` attribute are not parsed by the real frontend at all
 
 - **Date:** 2026-08-07
-- **Status:** open
+- **Status:** OPEN (P2) — WP-A parser landed; WP-B..WP-H and pilot spec remain open
 - **Severity:** medium (blocks any real-source verification of the SFFI
   ownership-migration feature; expected — this is WP-A of a tracked
   parallel-agent plan, not yet landed)
@@ -231,3 +231,33 @@ seed parser reads spec-file module-level syntax), which is unchanged:
 re-running it at this HEAD is additionally blocked repo-wide because the
 pinned seed rejects `@representation_boundary` (cfd89933699). No code change;
 WP-B..WP-H remain open feature work. Status: still OPEN, accurately headed.
+
+## 2026-12-08 ARM64 Linux verification (A2-V8)
+
+- **Status:** `open`
+- `test/01_unit/compiler/resource/resource_decl_spec.spl` (WP-A parser): 18/18 PASS (`--mode=interpreter`).
+- `test/01_unit/compiler/resource/resource_sffi_pilot_spec.spl` (`--mode=interpreter`): parses and executes 4 examples, all 4 FAIL (`0/4` passed) because WP-H generated wrapper methods (`File.open`/`close`, etc.) and `*R` RC lowering remain unimplemented.
+
+## 2026-12-08 ARM64 verification (FIX-P2-OPEN-2)
+
+- **Status:** `open` (pure-Simple compiler WP-A..WP-E/G/H-pilot/I/K unit specs pass, but `resource_sffi_pilot_spec.spl` fails `0/4` under the Dec 5 Rust seed interpreter with `unknown static method open on class File/Image/CudaPrimaryContext/AtomicCounter` and contains `assert_true(false)` / mixed compile-time assertions requiring Stage-3 self-host and negative-compile test splitting).
+- `test/01_unit/compiler/resource/resource_decl_spec.spl` (`--mode=interpreter`): **18/18 PASS**.
+- `test/01_unit/compiler/resource/resource_wrapper_gen_spec.spl` (`--mode=interpreter`): **7/7 PASS**.
+- `test/01_unit/compiler/resource/resource_sffi_synth_spec.spl` (`--mode=interpreter`): **13/13 PASS**.
+- `test/01_unit/compiler/resource/resource_sffi_lowering_spec.spl` (`--mode=interpreter`): **9/9 PASS**.
+- `test/01_unit/compiler/resource/resource_sffi_pilot_spec.spl` (`--mode=interpreter`): **0/4 FAIL**.
+
+## 2026-12-08 Advance & Verification (`FIX-P2-FRONTEND-VIS`)
+
+- **Changes:**
+  - `src/compiler/10.frontend/_FlatAstBridge/module_assembly.spl`: in the `__resource_decl` branch, emit an empty `ParserStruct` into `structs[resource_name]` (preserving `visibility`, `is_public`, and `declaration_target_ids`) alongside `resource_registry_declare`, matching `src/compiler_rust/parser` `Node::Struct` lowering so HIR/MIR/surface resolution see the declared resource type.
+  - `src/compiler/10.frontend/core/_ParserDecls/enum_module_body.spl`: `parse_sffi_arg_value()` accepts keyword bool tokens (`58`/`59`) in addition to `TOK_BOOL_LIT` (`4`), and `parse_module_body()` resets pending decorators even when `visible_decl < 0`.
+  - Added `pub resource` + `ParserStruct` assertions to `test/01_unit/compiler/resource/resource_decl_spec.spl` and `test/01_unit/compiler/resource/resource_hir_metadata_spec.spl`.
+- **Verification (`--mode=interpreter`, Dec 5 Rust seed binary):**
+  - `resource_decl_spec.spl`: **19/19 PASS**
+  - `resource_hir_metadata_spec.spl`: **10/10 PASS**
+  - `resource_ownership_sigil_spec.spl`: **6/6 PASS**
+  - `resource_wrapper_gen_spec.spl`: **7/7 PASS**
+  - `resource_sffi_synth_spec.spl`: **13/13 PASS**
+  - `resource_sffi_lowering_spec.spl`: **9/9 PASS**
+  - `resource_sffi_pilot_spec.spl`: **0/4 FAIL** (`unknown static method open on class File/Image/CudaPrimaryContext/AtomicCounter`; requires Stage-3 self-host and negative-compile spec split). Status remains `open`.

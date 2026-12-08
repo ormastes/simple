@@ -4,7 +4,7 @@
 LIVE (triaged 2026-11-11, lanes interp12/int11) — 408fb57b109 landed the initial mitigation (misses down 6.5x, wall still far above target); superseded by e73a0bec647 (scope-chain CowEnv replaces per-call env clone; ancestry re-verified by int11). Wall-clock on the original repro CONFIRMED FAILING 2026-11-11 (lane interp12): `check-lint-cost-budget.shs` on `driver_types.spl` exceeded even a 240 s probe budget (gate budget is 60 s) under fresh seed 46fe8f6b6def. Fix is structural `src/compiler_rust` work that requires a seed rebuild — BLOCKED on interpreter lanes (no cargo/rustc); owner seed-fix lane. See "Addendum 2026-11-11" for the grant command.
 
 
-Status: LIVE (triaged 2026-11-11, lanes interp12/int11) — partial mitigation only (2026-08-21: misses down 6.5x); wall still far above target, confirmed failing 2026-11-11.
+Status: wait-verify
 Area: Rust seed interpreter (`src/compiler_rust/compiler/src/interpreter_call/**`, `interpreter_state.rs`)
 Blocks: stage1 `native-build` of `src/app/cli/bootstrap_main.spl` (phase2 parse 20-50 s/file, 7200 s worker timeout expires)
 
@@ -287,3 +287,7 @@ recorded verbatim; gate expected RED until then).
 ## Lane disposition 2026-11-13 (p3-misc-b)
 
 Not pursued in this lane: structural src/compiler_rust CowEnv follow-up; confirmed still wall-failing 2026-11-11. Requires cargo/rustc + seed rebuild - not available on this Windows lane (seed-only binary). Owner: seed-fix lane.
+
+## 2026-12-08 ARM64 Linux verification (A3-V2)
+
+- **Status:** `wait-verify` — `publish_candidate_entries` verified in `value.rs`, `env_scope_bucket_hoist_contract_spec.spl` 2/2 PASS, scaling probe flat (`n=0` 0.130s, `n=4096` 0.175s); `check-lint-cost-budget.shs --budget 60` on `driver_types.spl` still >60s and reproducer `probe_1024.spl` is not an existing `_spec.spl`.

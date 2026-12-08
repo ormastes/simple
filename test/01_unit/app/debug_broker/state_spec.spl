@@ -1,0 +1,40 @@
+# @req REQ-SSPEC-APP
+# design: doc/05_design/app/debug_session_broker/design.md ; brief: impl_brief.md (item A)
+# Written FIRST (TDD). Expected RED until src/app/debug_broker/state.spl lands.
+use std.spec.{describe, it, expect}
+use app.debug_broker.ids.{QualifiedSessionId, DaemonName}
+use app.debug_broker.state.{
+    TargetStateV1, SessionStateV1, record_new, record_on_stop, record_on_resume,
+    record_on_owner_restart, record_close, record_encode, record_decode,
+}
+
+fn sample_id() -> QualifiedSessionId:
+    QualifiedSessionId(daemon: DaemonName(value: "host"), sid: "d17", incarnation: 2)
+
+describe "debug broker session record transitions":
+    it "advances the stop generation only on a confirmed stop":
+        val r0 = record_new(sample_id(), "simple", 1000)
+        expect(r0.stop_generation).to_equal(0)
+        val r1 = record_on_stop(r0, 1001)
+        expect(r1.stop_generation).to_equal(1)
+        expect(r1.target == TargetStateV1.Stopped).to_equal(true)
+        val r2 = record_on_resume(r1, 1002)
+        expect(r2.stop_generation).to_equal(1)
+        expect(r2.target == TargetStateV1.Running).to_equal(true)
+        # immutable: the original record is untouched
+        expect(r0.stop_generation).to_equal(0)
+
+    it "marks sessions lost on owner restart and closed on close":
+        val r = record_new(sample_id(), "t32", 1000)
+        expect(record_on_owner_restart(r, 1003).session == SessionStateV1.Lost).to_equal(true)
+        expect(record_close(r, 1004).session == SessionStateV1.Closed).to_equal(true)
+
+    it "encodes and decodes a record losslessly including incarnation":
+        val r = record_on_stop(record_new(sample_id(), "simple", 1000), 1001)
+        match record_decode(record_encode(r)):
+            case Err(reason): expect(reason).to_equal("")
+            case Ok(back):
+                expect(back.id.incarnation).to_equal(2)
+                expect(back.id.sid).to_equal("d17")
+                expect(back.stop_generation).to_equal(1)
+                expect(back.last_observed_at).to_equal(1001)

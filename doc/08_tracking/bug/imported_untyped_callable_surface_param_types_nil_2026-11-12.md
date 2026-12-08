@@ -1,6 +1,6 @@
 # Imported callables without `->` carry no param types on their surface symbol
 
-- Status: open (follow-up; the Stage 3 blocker is mitigated by the MIR receiver-tail registry)
+- Status: wait-verify (2026-12-08 ARM64 audit; Stage 2/3 native rebuild verification pending)
 - Severity: P2
 - Found: 2026-11-12, early Phase 3 census on run 15's Stage 2
 - Component: HIR import surface (`src/compiler/20.hir/hir_lowering/_Items/module_callable_types.spl`
@@ -121,3 +121,11 @@ or MIR implementation. Bug remains fixing; no runtime qualification is claimed.
   - `test/01_unit/compiler/hir/imported_declared_param_metadata_spec.spl`: `8/8` passed (`0` failed).
   - `test/01_unit/compiler/mir/imported_untyped_callable_abi_params_spec.spl`: `8/8` passed (`0` failed).
 - Updated bug shard status from `fixing` to `fix-implemented-verification-pending` (`stage 2/3` native rebuild and runtime verification remain pending on a full bootstrap target).
+
+## Addendum 2026-12-08 (ARM64 Linux, goal-a2-v4)
+
+- Status synced to `wait-verify`:
+  - `test/01_unit/compiler/mir/imported_untyped_callable_abi_params_spec.spl`: `8/8` PASS (`RC=0`) via `bin/local/simple --mode=interpreter`.
+  - `test/01_unit/compiler/backend/cranelift_aot_call_abi_refusal_spec.spl`: `6/6` PASS (`RC=0`) via `bin/local/simple --mode=interpreter`.
+  - `test/01_unit/compiler/hir/imported_declared_param_metadata_spec.spl`: timed out (`>55s`, `RC=124`) under seed interpreter.
+  - Still gated on Stage 2/3 native rebuild & runtime verification (`test/fixtures/native_method_named_f64_call_abi/`).

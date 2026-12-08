@@ -1,0 +1,345 @@
+# @cover src/compiler/20.hir/hir_lowering/required_field_init_v1.spl 80%
+# @cover src/compiler/20.hir/hir_codec.spl 50%
+# @cover src/compiler/20.hir/abi_interface.spl 50%
+# @cover src/compiler/20.hir/hir_lowering/statements.spl 40%
+"""
+## Purpose and audience
+IAS M3 completeness specification covering:
+1. Imported non-async constructor default/requiredness checks (`sites_unjudged -> 0`).
+2. Cached HIR/ABI interface constructor/callable schema round-trip & fail-closed
+   rejection of legacy interfaces lacking schema facts.
+3. Exported callable readiness (§24.1 / ASY-02) across imported, generic, and method boundaries.
+4. Bare statement-position & tail-position `await x.f` lowering to `HirExprKind.Await`.
+5. `Immutable<T>` / `RevisionImmutable<T>` / `FrozenImmutable<T>` `.immutable()`,
+   `.snapshot()`, `.frozen_copy()` constructors, `me` method rejection, and alias propagation.
+6. Cached `init_capability_escape_mode_reload_v1()`.
+"""
+use std.spec.*
+use std.env.variables.{env_set, env_get}
+use compiler.common.config.{Logger}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.*
+use compiler.frontend.parser_types_expr.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_codec.*
+use compiler.hir.abi_interface.*
+use compiler.hir.hir_lowering.types.{HirLowering, LoweringError}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.*
+use compiler.hir.hir_lowering.required_field_init_v1.*
+
+fn with_requires_ready_attr(pfn: ParserFunction, reqs: [text]) -> ParserFunction:
+    var args: [Expr] = []
+    for r in reqs:
+        args.push(Expr(kind: ExprKind.StringLit(r, None), span: pfn.span))
+    var attrs = pfn.attributes
+    attrs.push(Attribute(name: "requires_ready", args: args, span: pfn.span))
+    var out = pfn
+    out.attributes = attrs
+    out
+
+fn check_with_import_fn_attrs(owner_source: text, owner_path: text, owner_mod: text,
+                              user_source: text, user_path: text, user_mod: text,
+                              mode: text,
+                              fn_reqs: Dict<text, [text]>,
+                              method_reqs: Dict<text, [text]>) -> (RequiredInitReportV1, text):
+    val saved_bootstrap = env_get("SIMPLE_BOOTSTRAP")
+    val saved_mode = env_get(REQUIRED_INIT_CHECK_ENV)
+    env_set("SIMPLE_BOOTSTRAP", "0")
+    env_set(REQUIRED_INIT_CHECK_ENV, mode)
+    required_init_check_mode_reload_v1()
+    var owner_ast = parse_full_frontend(owner_source, owner_path, owner_mod, Logger(level: 0))
+    for fn_name in fn_reqs.keys():
+        if owner_ast.functions.contains_key(fn_name):
+            owner_ast.functions[fn_name] = with_requires_ready_attr(owner_ast.functions[fn_name], fn_reqs[fn_name])
+    var imp_idx = 0
+    while imp_idx < owner_ast.impls.len():
+        var imp = owner_ast.impls[imp_idx]
+        for m_name in method_reqs.keys():
+            if imp.methods.contains_key(m_name):
+                imp.methods[m_name] = with_requires_ready_attr(imp.methods[m_name], method_reqs[m_name])
+        owner_ast.impls[imp_idx] = imp
+        imp_idx = imp_idx + 1
+    var modules: Dict<text, ParserModule> = {}
+    modules[owner_mod] = owner_ast
+    val sources = [SourceFile(path: owner_path, module_name: owner_mod, content: owner_source)]
+    val surfaces = module_surfaces_from_modules(modules, sources)
+    val user_ast = parse_full_frontend(user_source, user_path, user_mod, Logger(level: 0))
+    var hir_lowering = hirlowering_for_module(user_path, surfaces.unwrap())
+    val hir = hir_lowering.lower_module(user_ast)
+    var err_text = ""
+    for e in hir_lowering.errors:
+        err_text = err_text + e.message + ";"
+    val report = hir_required_field_init_check_with_imports_v1(
+        hir.name, hir.path, hir.symbols, user_ast.classes,
+        hir.classes, hir.structs, hir.functions,
+        hir_lowering.imported_required_init, user_ast.functions, user_ast.impls)
+    env_set(REQUIRED_INIT_CHECK_ENV, saved_mode)
+    required_init_check_mode_reload_v1()
+    env_set("SIMPLE_BOOTSTRAP", saved_bootstrap)
+    (report, err_text)
+
+fn check_with_import(owner_source: text, owner_path: text, owner_mod: text,
+                     user_source: text, user_path: text, user_mod: text,
+                     mode: text) -> (RequiredInitReportV1, text):
+    check_with_import_fn_attrs(owner_source, owner_path, owner_mod, user_source, user_path, user_mod, mode, {}, {})
+
+fn lower_only(source: text, filename: text) -> (HirModule, [LoweringError]):
+    val saved_bootstrap = env_get("SIMPLE_BOOTSTRAP")
+    env_set("SIMPLE_BOOTSTRAP", "0")
+    val mod = parse_full_frontend(source, filename, filename, Logger(level: 0))
+    var hl = HirLowering.with_filename(filename)
+    val hir = hl.lower_module(mod)
+    env_set("SIMPLE_BOOTSTRAP", saved_bootstrap)
+    (hir, hl.errors)
+
+fn check_single(source: text, name: text) -> (HirModule, RequiredInitReportV1):
+    val filename = "ias_m3_" + name + ".spl"
+    val saved_bootstrap = env_get("SIMPLE_BOOTSTRAP")
+    env_set("SIMPLE_BOOTSTRAP", "0")
+    val mod = parse_full_frontend(source, filename, filename, Logger(level: 0))
+    var hl = HirLowering.with_filename(filename)
+    val hir = hl.lower_module(mod)
+    env_set("SIMPLE_BOOTSTRAP", saved_bootstrap)
+    val rep = hir_required_field_init_check_with_imports_v1(
+        hir.name, hir.path, hir.symbols, mod.classes,
+        hir.classes, hir.structs, hir.functions,
+        hl.imported_required_init, mod.functions, mod.impls)
+    (hir, rep)
+
+fn report_codes(report: RequiredInitReportV1) -> text:
+    var out = ""
+    for r in report.rows:
+        out = out + r.code + ":" + r.class_name + "." + r.field + ";"
+    out
+
+fn count_lowering_code(errors: [LoweringError], code: text) -> i64:
+    var n = 0
+    for e in errors:
+        if e.message.starts_with(code):
+            n = n + 1
+    n
+
+describe "IAS M3 imported constructor & callable metadata":
+    it "judges non-async imported constructors with zero sites_unjudged and preserves defaults":
+        val owner_src = "class PlainRecord:\n    id: i64\n    label: text\n    note: text = \"ok\"\n"
+        val user_bad = "use test.ias.plain.{{PlainRecord}}\nfn build() -> PlainRecord:\n    PlainRecord(id: 1)\n"
+        val res_bad = check_with_import(owner_src, "test/ias/plain.spl", "test.ias.plain",
+            user_bad, "test/ias/user_bad.spl", "test.ias.user_bad", "error")
+        expect(res_bad.0.sites_unjudged).to_equal(0)
+        expect(res_bad.0.sites_judged).to_equal(1)
+        expect(report_codes(res_bad.0)).to_equal("E_ATTR_REQUIRED_UNINIT:test.ias.plain.PlainRecord.label;")
+
+        expect(res_bad.1).to_contain("E_ATTR_REQUIRED_UNINIT")
+
+        val user_ok = "use test.ias.plain.{{PlainRecord}}\nfn build() -> PlainRecord:\n    PlainRecord(id: 1, label: \"hi\")\n"
+        val res_ok = check_with_import(owner_src, "test/ias/plain.spl", "test.ias.plain",
+            user_ok, "test/ias/user_ok.spl", "test.ias.user_ok", "error")
+        expect(res_ok.0.sites_unjudged).to_equal(0)
+        expect(res_ok.0.sites_judged).to_equal(1)
+        expect(report_codes(res_ok.0)).to_equal("")
+        expect(res_ok.1).to_equal("")
+
+    it "rejects async producers on non-async imported constructors":
+        val owner_src = "class PlainBox:\n    id: i64\n    inferred: i64\n"
+        val user_src = "use test.ias.pbox.{{PlainBox}}\nfn async_init(x: i64) -> i64:\n    x\nfn build() -> PlainBox:\n    PlainBox(id: 1, inferred: async_init(5))\n"
+        val res = check_with_import(owner_src, "test/ias/pbox.spl", "test.ias.pbox",
+            user_src, "test/ias/u_pbox.spl", "test.ias.u_pbox", "off")
+        expect(res.0.sites_unjudged).to_equal(0)
+        expect(report_codes(res.0)).to_equal("E_ASYNC_INIT_UNSUPPORTED:test.ias.pbox.PlainBox.inferred;")
+        expect(res.1).to_contain("E_ASYNC_INIT_UNSUPPORTED")
+
+    it "round-trips cached HIR/ABI constructor & callable schemas and fails closed on legacy schemas":
+        val owner_src = "@support_async_immutable(\"inferred\")\npub class Node:\n    id: i64\n    tag: text = \"d\"\n    inferred: i64\n\n@requires_ready(\"inferred\")\npub fn read_inferred(n: Node) -> i64:\n    n.inferred\n"
+        val owner_ast = parse_full_frontend(owner_src, "test/ias/cached_owner.spl", "test.ias.cached_owner", Logger(level: 0))
+        var owner_hl = HirLowering.with_filename("test/ias/cached_owner.spl")
+        val owner_hir = owner_hl.lower_module(owner_ast)
+        var async_map: Dict<text, (bool, [text], text)> = {}
+        async_map["Node"] = (true, ["inferred"], "")
+        var eff_pub: Dict<text, bool> = {}
+        eff_pub["Node"] = true
+        var call_req: Dict<text, [text]> = {}
+        call_req["read_inferred"] = ["inferred"]
+        val abi_encoded = hir_abi_interface_encoded_v1(owner_hir).unwrap()
+        expect(abi_encoded).to_contain("has-default")
+        expect(hir_codec_validate_abi_interface_has_field_schema_v1(abi_encoded).is_ok()).to_equal(true)
+        val blob = hir_module_encode(owner_hir)
+        val schema_text = hir_codec_interface_schema_encode_v1(owner_hir, async_map, eff_pub, call_req).unwrap()
+        val decoded_bundle = hir_codec_decoded_constructors_from_module_v1(blob, schema_text).unwrap()
+        expect(decoded_bundle.constructors.len() > 0).to_equal(true)
+        val imported_map = hir_required_init_classes_from_schema_v1(owner_hir.symbols, owner_hir, decoded_bundle, owner_hir.path)
+        expect(imported_map.len() > 0).to_equal(true)
+        # End-to-end cached-interface consumer check (valid defaulted field vs missing required field)
+        var owner_mods: Dict<text, ParserModule> = {}
+        owner_mods["test.ias.cached_owner"] = owner_ast
+        val owner_srcs = [SourceFile(path: "test/ias/cached_owner.spl", module_name: "test.ias.cached_owner", content: owner_src)]
+        val owner_surfs = module_surfaces_from_modules(owner_mods, owner_srcs).unwrap()
+        val cached_user_src = "use test.ias.cached_owner.{{Node}}\nfn async_init(x: i64) -> i64:\n    x\nfn make_ok() -> Node:\n    Node(id: 1, inferred: async_init(5))\nfn make_bad() -> Node:\n    Node(inferred: async_init(5))\n"
+        val cached_user_ast = parse_full_frontend(cached_user_src, "test/ias/cached_user.spl", "test.ias.cached_user", Logger(level: 0))
+        var cached_user_hl = hirlowering_for_module("test/ias/cached_user.spl", owner_surfs)
+        val cached_user_hir = cached_user_hl.lower_module(cached_user_ast)
+        val cached_node_sym = cached_user_hir.symbols.lookup_or_invalid("Node")
+        expect(cached_node_sym.is_valid()).to_equal(true)
+        var remapped_from_cache: Dict<i64, RequiredInitClassV1> = {}
+        for e_id in imported_map.keys():
+            val e_meta = imported_map[e_id]
+            if e_meta.name == "Node":
+                remapped_from_cache[cached_node_sym.id] = e_meta
+        expect(remapped_from_cache.len()).to_equal(1)
+        val cached_report = hir_required_field_init_check_with_imports_v1(
+            cached_user_hir.name, cached_user_hir.path, cached_user_hir.symbols,
+            {}, {}, {}, cached_user_hir.functions, remapped_from_cache, cached_user_ast.functions)
+        expect(cached_report.sites_unjudged).to_equal(0)
+        expect(cached_report.sites_judged).to_equal(2)
+        expect(report_codes(cached_report)).to_equal("E_ATTR_REQUIRED_UNINIT:Node.id;")
+        # Fail-closed checks for legacy interfaces lacking field default / constructor schema facts
+        val canon_legacy_abi = abi_encoded.replace("F11:has-defaultN0;", "").replace("F11:has-defaultN1;", "")
+        expect(canon_legacy_abi).to_contain("F7:ordinal")
+        expect(hir_codec_validate_abi_interface_has_field_schema_v1(canon_legacy_abi).is_err()).to_equal(true)
+        val legacy_abi = "simple/abi-interface/v1:[\"field(ordinal(0),name(\\\"x\\\"))\"]"
+        expect(hir_codec_validate_abi_interface_has_field_schema_v1(legacy_abi).is_err()).to_equal(true)
+        val mixed_legacy_abi = "simple/abi-interface/v1:[\"field(ordinal(0),name(\\\"a\\\"),has-default(1),required(0))\",\"field(ordinal(1),name(\\\"b\\\"))\"]"
+        expect(hir_codec_validate_abi_interface_has_field_schema_v1(mixed_legacy_abi).is_err()).to_equal(true)
+        val legacy_schema = "schema: \"simple.hir-iface-schema/v1\"\nschema_version: 1\nmodule: \"m\"\nctor name=\"Node\" kind=\"class\" eff_pub=1 async=0 tree=\"\" async_fields=\"\" field_count=1\n  field name=\"id\" type=\"i64\"\n"
+        expect(hir_codec_interface_schema_decode_v1(legacy_schema).is_err()).to_equal(true)
+        expect(hir_codec_decoded_constructors_from_module_v1(blob, "").is_err()).to_equal(true)
+        # Fail-closed check when schema_facts_present is false in bundle
+        val false_bundle = HirInterfaceSchemaBundleV1(
+            schema_version: 1, module_name: owner_hir.name,
+            constructors: [], callables: [], schema_facts_present: false)
+        val legacy_map = hir_required_init_classes_from_schema_v1(owner_hir.symbols, owner_hir, false_bundle, owner_hir.path)
+        expect(legacy_map.len() > 0).to_equal(true)
+        var saw_legacy_refusal = false
+        for lk in legacy_map.keys():
+            if not legacy_map[lk].schema_known:
+                saw_legacy_refusal = true
+        expect(saw_legacy_refusal).to_equal(true)
+
+    it "enforces exported callable @requires_ready across imported, generic, and method boundaries":
+        val owner_src = "@support_async_immutable\nclass AttrNode:\n    id: i64\n    inferred: i64\n    @requires_ready(\"inferred\")\n    fn read_self_ready() -> i64:\n        self.inferred\n\nfn plain_fn(n: AttrNode) -> i64:\n    n.id\n\n@requires_ready(\"id\")\nfn read_id_only(n: AttrNode) -> i64:\n    n.id\n\n@requires_ready(\"inferred\")\nfn read_node(n: AttrNode) -> i64:\n    n.inferred\n\n@requires_ready(\"item.inferred\")\nfn read_generic<T>(item: T) -> i64:\n    0\n"
+        val user_bad = "use test.ias.attr_owner.{{AttrNode, plain_fn, read_id_only, read_node, read_generic}}\nfn async_init(x: i64) -> i64:\n    x\nfn bad() -> i64:\n    val n = AttrNode(id: 1, inferred: async_init(9))\n    plain_fn(n) + read_id_only(n) + read_node(n) + read_generic(n) + n.read_self_ready()\n"
+        val res_bad = check_with_import_fn_attrs(owner_src, "test/ias/attr_owner.spl", "test.ias.attr_owner",
+            user_bad, "test/ias/attr_user_bad.spl", "test.ias.attr_user_bad", "error",
+            {"read_id_only": ["id"], "read_node": ["inferred"], "read_generic": ["item.inferred"]},
+            {"read_self_ready": ["inferred"]})
+        expect(report_codes(res_bad.0)).to_equal("E_ATTR_NOT_READY:test.ias.attr_owner.AttrNode.inferred;E_ATTR_NOT_READY:test.ias.attr_owner.AttrNode.inferred;E_ATTR_NOT_READY:test.ias.attr_owner.AttrNode.inferred;")
+        expect(res_bad.1).to_contain("E_ATTR_NOT_READY")
+
+        val local_method_src = "@support_async_immutable\nclass LocalAttr:\n    id: i64\n    inferred: i64\n    fn read_local_ready() -> i64:\n        self.inferred\nfn async_init(x: i64) -> i64:\n    x\nfn bad_local() -> i64:\n    val n = LocalAttr(id: 1, inferred: async_init(3))\n    n.read_local_ready()\n"
+        val saved_b = env_get("SIMPLE_BOOTSTRAP")
+        env_set("SIMPLE_BOOTSTRAP", "0")
+        var local_mod = parse_full_frontend(local_method_src, "ias_m3_local_method.spl", "ias_m3_local_method.spl", Logger(level: 0))
+        if local_mod.impls.len() > 0:
+            var limp = local_mod.impls[0]
+            if limp.methods.contains_key("read_local_ready"):
+                limp.methods["read_local_ready"] = with_requires_ready_attr(limp.methods["read_local_ready"], ["inferred"])
+            local_mod.impls[0] = limp
+        var local_hl = HirLowering.with_filename("ias_m3_local_method.spl")
+        val local_hir = local_hl.lower_module(local_mod)
+        env_set("SIMPLE_BOOTSTRAP", saved_b)
+        val local_rep = hir_required_field_init_check_with_imports_v1(
+            local_hir.name, local_hir.path, local_hir.symbols, local_mod.classes,
+            local_hir.classes, local_hir.structs, local_hir.functions,
+            local_hl.imported_required_init, local_mod.functions, local_mod.impls)
+        expect(report_codes(local_rep)).to_equal("E_ATTR_NOT_READY:LocalAttr.inferred;")
+
+        val user_ok = "use test.ias.attr_owner.{{AttrNode, plain_fn, read_id_only, read_node, read_generic}}\nfn async_init(x: i64) -> i64:\n    x\nfn ok() -> i64:\n    val n = AttrNode(id: 1, inferred: async_init(9))\n    val pre = plain_fn(n) + read_id_only(n)\n    await n.inferred\n    pre + read_node(n) + read_generic(n) + n.read_self_ready()\n"
+        val res_ok = check_with_import_fn_attrs(owner_src, "test/ias/attr_owner.spl", "test.ias.attr_owner",
+            user_ok, "test/ias/attr_user_ok.spl", "test.ias.attr_user_ok", "error",
+            {"read_id_only": ["id"], "read_node": ["inferred"], "read_generic": ["item.inferred"]},
+            {"read_self_ready": ["inferred"]})
+        expect(report_codes(res_ok.0)).to_equal("")
+        expect(res_ok.1).to_equal("")
+
+describe "IAS M3 statement-start await x.f & Immutable/Snapshot/Frozen":
+    it "lowers bare statement-start and tail await x.f to HirExprKind.Await and dominates reads":
+        val src_stmt = "@support_async_immutable\nclass HirNode:\n    id: i64\n    inferred: i64\nfn async_init(x: i64) -> i64:\n    x\nfn use_it() -> i64:\n    val n = HirNode(id: 1, inferred: async_init(7))\n    await n.inferred\n    n.inferred\n"
+        val res_stmt = check_single(src_stmt, "stmt_await")
+        expect(report_codes(res_stmt.1)).to_equal("")
+        var saw_await = false
+        for f in res_stmt.0.functions.values():
+            if f.name == "use_it":
+                for st in f.body.stmts:
+                    match st.kind:
+                        case HirStmtKind.Expr(e):
+                            match e.kind:
+                                case HirExprKind.Await(_): saw_await = true
+                                case _: ()
+                        case _: ()
+        expect(saw_await).to_equal(true)
+
+        val src_tail = "@support_async_immutable\nclass HirNode:\n    id: i64\n    inferred: i64\nfn async_init(x: i64) -> i64:\n    x\nfn use_it() -> i64:\n    val n = HirNode(id: 1, inferred: async_init(7))\n    await n.inferred\n"
+        val res_tail = check_single(src_tail, "tail_await")
+        expect(report_codes(res_tail.1)).to_equal("")
+
+        # Real user-declared or undeclared block_on(...) calls must NOT be hijacked into HirExprKind.Await
+        val src_user_block_on = "fn block_on(x: i64) -> i64:\n    x\nfn call_user() -> i64:\n    block_on(5)\n    0\n"
+        val res_user_bo = lower_only(src_user_block_on, "user_block_on.spl")
+        expect(res_user_bo.1.len()).to_equal(0)
+        var saw_bo_await = false
+        for f in res_user_bo.0.functions.values():
+            if f.name == "call_user":
+                for st in f.body.stmts:
+                    match st.kind:
+                        case HirStmtKind.Expr(e):
+                            match e.kind:
+                                case HirExprKind.Await(_): saw_bo_await = true
+                                case _: ()
+                        case _: ()
+        expect(saw_bo_await).to_equal(false)
+
+        val src_undef_block_on = "fn call_undef() -> i64:\n    block_on(5)\n    0\n"
+        val res_undef_bo = lower_only(src_undef_block_on, "undef_block_on.spl")
+        var saw_undef_await = false
+        for f in res_undef_bo.0.functions.values():
+            if f.name == "call_undef":
+                for st in f.body.stmts:
+                    match st.kind:
+                        case HirStmtKind.Expr(e):
+                            match e.kind:
+                                case HirExprKind.Await(_): saw_undef_await = true
+                                case _: ()
+                        case _: ()
+        expect(saw_undef_await).to_equal(false)
+
+    it "propagates E_ATTR_NOT_READY through .immutable() views and guards .snapshot()/.frozen_copy()":
+        val base = "@support_async_immutable\nclass HirNode:\n    id: i64\n    inferred: i64\n    fn immutable() -> Immutable<HirNode>:\n        self\n    fn snapshot() -> RevisionImmutable<HirNode>:\n        self\n    fn frozen_copy() -> FrozenImmutable<HirNode>:\n        self\nfn async_init(x: i64) -> i64:\n    x\n"
+        val src_view_bad = base + "fn use_it() -> i64:\n    val n = HirNode(id: 1, inferred: async_init(7))\n    val view = n.immutable()\n    view.inferred\n"
+        expect(report_codes(check_single(src_view_bad, "view_bad").1)).to_equal("E_ATTR_NOT_READY:HirNode.inferred;")
+
+        val src_view_ok = base + "fn use_it() -> i64:\n    val n = HirNode(id: 1, inferred: async_init(7))\n    val view = n.immutable()\n    await view.inferred\n    n.inferred\n"
+        expect(report_codes(check_single(src_view_ok, "view_ok").1)).to_equal("")
+
+        val src_snap_bad = base + "fn use_it() -> RevisionImmutable<HirNode>:\n    val n = HirNode(id: 1, inferred: async_init(7))\n    n.snapshot()\n"
+        expect(report_codes(check_single(src_snap_bad, "snap_bad").1)).to_equal("E_ATTR_NOT_READY:HirNode.inferred;")
+
+        val src_frozen_ok = base + "fn use_it() -> FrozenImmutable<HirNode>:\n    val n = HirNode(id: 1, inferred: async_init(7))\n    await n.inferred\n    n.frozen_copy()\n"
+        expect(report_codes(check_single(src_frozen_ok, "frozen_ok").1)).to_equal("")
+
+    it "enforces E_IMMUTABLE_WRITE, me method rejection, and E_FROZEN_ALIAS on .immutable()/.snapshot()/.frozen_copy()":
+        val box_cls = "class Box:\n    value: i64\n    me bump():\n        self.value = self.value + 1\n    fn immutable() -> Immutable<Box>:\n        self\n    fn snapshot() -> RevisionImmutable<Box>:\n        self\n    fn frozen_copy() -> FrozenImmutable<Box>:\n        self\n"
+        val write_src = box_cls + "fn test_write(b: Box):\n    val v = b.immutable()\n    v.value = 30\n    val s = b.snapshot()\n    s.value = 40\n    val f = b.frozen_copy()\n    f.value = 50\n"
+        expect(count_lowering_code(lower_only(write_src, "imm_write.spl").1, "E_IMMUTABLE_WRITE")).to_equal(3)
+
+        val me_src = box_cls + "fn test_me(b: Box):\n    val v = b.immutable()\n    v.bump()\n    b.snapshot().bump()\n    b.frozen_copy().bump()\n    val xs = [b.snapshot().bump()]\n    if true:\n        b.snapshot().bump()\nfn test_me_ret(b: Box):\n    return b.snapshot().bump()\n"
+        expect(count_lowering_code(lower_only(me_src, "imm_me.spl").1, "E_IMMUTABLE_WRITE")).to_equal(6)
+
+        val alias_src = box_cls + "fn test_alias(b: Box):\n    var m1 = b.snapshot()\n    val f = b.frozen_copy()\n    var m2 = f\n    var m3 = b\n    m3 = f\n"
+        expect(count_lowering_code(lower_only(alias_src, "imm_alias.spl").1, "E_FROZEN_ALIAS")).to_equal(3)
+
+        val field_src = box_cls + "class Holder:\n    view: Immutable<Box>\nfn test_field_handle(b: Box, h: Holder):\n    h.view = b.immutable()\n    h.view.value = 99\n    h.view.bump()\nfn test_ctor_field_handle(b: Box):\n    val h2 = Holder(view: b.immutable())\n    h2.view.value = 88\n    h2.view.bump()\n"
+        expect(count_lowering_code(lower_only(field_src, "imm_field.spl").1, "E_IMMUTABLE_WRITE")).to_equal(4)
+
+    it "caches SIMPLE_INIT_CAPABILITY_ESCAPE once per process and reloads via init_capability_escape_mode_reload_v1()":
+        val saved = env_get(INIT_CAPABILITY_ESCAPE_ENV)
+        env_set(INIT_CAPABILITY_ESCAPE_ENV, "off")
+        init_capability_escape_mode_reload_v1()
+        expect(init_capability_escape_mode_v1()).to_equal("off")
+        env_set(INIT_CAPABILITY_ESCAPE_ENV, "on")
+        expect(init_capability_escape_mode_v1()).to_equal("off")
+        init_capability_escape_mode_reload_v1()
+        expect(init_capability_escape_mode_v1()).to_equal("on")
+        env_set(INIT_CAPABILITY_ESCAPE_ENV, saved)
+        init_capability_escape_mode_reload_v1()

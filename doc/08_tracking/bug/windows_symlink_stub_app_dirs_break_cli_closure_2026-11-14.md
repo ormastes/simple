@@ -2,7 +2,7 @@
 
 - **ID:** windows_symlink_stub_app_dirs_break_cli_closure_2026-11-14
 - **Severity:** P1 (blocks the Phase 3 full-CLI native build on Windows)
-- **Status:** fixed (entry-closure symlink rewrite; secondary seed-leniency finding below stays open)
+- **Status:** wait-verify (entry-closure symlink rewrite verified 6/6 on ARM64 Linux; secondary seed-leniency finding open; Windows Phase 2 full-CLI native build with `core.symlinks=false` pending)
 - **Found:** 2026-11-14, Phase 3 LLVM build (`p2.exe native-build --entry src/app/cli/_CliMain/main_and_help.spl`), Windows host, Git Bash, `core.symlinks=false`
 
 ## Symptom
@@ -100,3 +100,9 @@ leniency, which stays open here.
 A single-file seed `check` of `layout_foundation.spl` also reports `unresolved type: HNode` and
 `HtmlChildIndex`. The Phase 2 build did not report these as fatal; it showed them only as
 `hir-reexport-chase-unresolved` warnings. Watch for them if import resolution gets stricter.
+
+## 2026-12-08 ARM64 Audit (`A1-V7`)
+
+- **Disposition:** `wait-verify` (only 1 dedicated `_spec.spl`, secondary Rust-seed transitive import leniency finding stays open, and Windows Phase 2 full-CLI native build with `core.symlinks=false` is pending).
+- Confirmed `driver_detect_git_symlink_stub_text_v1` and `driver_rewrite_windows_app_symlink_import_v1` in `src/compiler/80.driver/driver_entry_closure_core.spl:1765-1850`.
+- `test/01_unit/compiler/80.driver/windows_app_symlink_rewrite_spec.spl`: `6 total, 6 passed, 0 failed` (`EXIT=0`).
