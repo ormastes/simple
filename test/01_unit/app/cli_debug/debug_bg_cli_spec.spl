@@ -9,9 +9,13 @@ use app.debug_broker.backend.{BrokerBackendV1}
 use app.cli_debug.debug_bg_cli_v1.{
     DebugBgArgsV1, parse_debug_bg_args, debug_mode_input_v1, debug_duration_ms_v1,
     render_running_v1, render_wait_v1, render_json_v1, wait_next_v1, debug_launch_request_v1,
+    debug_mutation_request_v1, debug_session_out_v1,
 }
 use app.cli_debug.debug_broker_adapter_v1.{DebugServiceBackendV1, debug_service_backend_v1}
 use app.debug_broker.launch_payload.{launch_payload_encode, launch_payload_decode}
+use app.debug_broker.protocol_v1.{BrokerStatusV1, BrokerReplyV1, broker_reply_v1}
+use app.debug_broker.state.{SessionRecordV1, SessionStateV1, TargetStateV1}
+use app.debug_broker.help.{help_topic}
 
 fn parsed(args: [text]) -> DebugBgArgsV1:
     parse_debug_bg_args(args).unwrap()
@@ -168,3 +172,74 @@ describe "launch carries run_args (P2)":
         spec["payload"] = launch_payload_encode(["./queue", "--n", "a b"])
         val l = b.launch(spec, QualifiedSessionId(daemon: DaemonName(value: "host"), sid: "d1", incarnation: 1))
         expect(l.unwrap().detail).to_equal("launched ./queue --n a b")
+
+describe "resume / step / close verbs (P1-2)":
+    it "parses each verb with a qualified id and an optional --stop":
+        for v in ["resume", "step", "close"]:
+            val a = parsed([v, "host/d3", "--stop", "4"])
+            expect(a.sub).to_equal(v)
+            expect(a.target).to_equal("host/d3")
+            expect(a.stop_gen).to_equal(4)
+        expect(parsed(["close", "host/d3"]).stop_gen).to_equal(-1)
+
+    it "rejects a verb without a qualified id":
+        expect(parse_debug_bg_args(["close"]).is_err()).to_equal(true)
+        expect(parse_debug_bg_args(["resume", "d3"]).is_err()).to_equal(true)
+
+    it "a mutation request carries request id, incarnation and expected stop generation":
+        val r = debug_mutation_request_v1("step", "host", "d3", 7, 4, "cli-1-2-step")
+        expect(r.op).to_equal("step")
+        expect(r.sid).to_equal("d3")
+        expect(r.incarnation).to_equal(7)
+        expect(r.expected_stop_gen).to_equal(4)
+        expect(r.request_id).to_equal("cli-1-2-step")
+
+    it "help bg documents the verbs":
+        val bg = help_topic("debug", "bg").unwrap()
+        expect(bg.contains("simple debug resume <daemon>/<sid>")).to_equal(true)
+        expect(bg.contains("simple debug step <daemon>/<sid>")).to_equal(true)
+        expect(bg.contains("simple debug close <daemon>/<sid>")).to_equal(true)
+        expect(bg.split("Next:").len()).to_equal(2)
+
+describe "distinct broker statuses (P1-3)":
+    fn rec(target: TargetStateV1, sess: SessionStateV1, stop: i64, cursor: i64) -> SessionRecordV1:
+        SessionRecordV1(id: QualifiedSessionId(daemon: DaemonName(value: "host"), sid: "d3", incarnation: 7),
+            backend: "interp", target: target, session: sess, stop_generation: stop, output_cursor: cursor, last_observed_at: 0, core: "")
+
+    fn reply(st: BrokerStatusV1, reason: text, r: Option<SessionRecordV1>) -> BrokerReplyV1:
+        broker_reply_v1("rid", st, reason, r, 5, 0, "")
+
+    it "OwnerLost is its own status with an inspect hint":
+        val o = debug_session_out_v1(reply(BrokerStatusV1.OwnerLost, "session lost across owner restart", Some(rec(TargetStateV1.Unknown, SessionStateV1.Lost, 1, 5))), false)
+        expect(o.code).to_equal(4)
+        expect(o.lines[0].starts_with("OWNER_LOST host/d3")).to_equal(true)
+        expect(o.lines[0].contains("Error:")).to_equal(false)
+        expect(o.lines[1].starts_with("Next: simple debug inspect host/d3")).to_equal(true)
+        val j = debug_session_out_v1(reply(BrokerStatusV1.OwnerLost, "x", None), true)
+        expect(j.lines[0].contains("\"status\":\"owner_lost\"")).to_equal(true)
+
+    it "StaleStop shows the current state and stop generation":
+        val rr = Some(rec(TargetStateV1.Stopped, SessionStateV1.Attached, 6, 9))
+        val o = debug_session_out_v1(reply(BrokerStatusV1.StaleStop, "stop generation is 6, request expected 4", rr), false)
+        expect(o.code).to_equal(3)
+        expect(o.lines[0].starts_with("STALE_STOP host/d3")).to_equal(true)
+        expect(o.lines[0].contains("state=STOPPED")).to_equal(true)
+        expect(o.lines[0].contains("stop=6")).to_equal(true)
+        expect(o.lines[1].starts_with("Next: simple debug inspect host/d3")).to_equal(true)
+        val j = debug_session_out_v1(reply(BrokerStatusV1.StaleStop, "r", rr), true)
+        expect(j.lines[0].contains("\"status\":\"stale_stop\"")).to_equal(true)
+        expect(j.lines[0].contains("\"stop\":6")).to_equal(true)
+        expect(j.lines[0].contains("\"state\":\"stopped\"")).to_equal(true)
+
+    it "OutcomeUnknown says the request may have been applied and never suggests a resubmit":
+        val o = debug_session_out_v1(reply(BrokerStatusV1.OutcomeUnknown, "no reply within deadline; request may have been applied", None), false)
+        expect(o.code).to_equal(5)
+        expect(o.lines[0].starts_with("OUTCOME_UNKNOWN")).to_equal(true)
+        expect(o.lines[1].starts_with("Next: simple debug inspect")).to_equal(true)
+        val j = debug_session_out_v1(reply(BrokerStatusV1.OutcomeUnknown, "r", None), true)
+        expect(j.lines[0].contains("\"status\":\"outcome_unknown\"")).to_equal(true)
+
+    it "a plain Error still renders as Error":
+        val o = debug_session_out_v1(reply(BrokerStatusV1.Error, "unknown session host/d9", None), false)
+        expect(o.lines[0]).to_equal("Error: unknown session host/d9")
+        expect(o.code).to_equal(1)
