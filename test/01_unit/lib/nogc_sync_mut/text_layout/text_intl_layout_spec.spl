@@ -1,0 +1,139 @@
+# WP-06 international text layout probe — text_layout owner (ADR-008).
+#
+# Pins three UAK-UI / §7.1 behaviours of the text_layout owner:
+#   1. CJK text without spaces breaks between ideographs (UAX #14 class ID)
+#      and never inside a grapheme cluster (UAX #29),
+#   2. East Asian Wide / Fullwidth characters take two terminal columns
+#      (UAX #11),
+#   3. a Hebrew run inside an English (LTR) paragraph is displayed in
+#      right-to-left visual order (UAX #9). This one is RED by design: no
+#      LTR-paragraph bidi resolver exists — see
+#      doc/08_tracking/bug/text_layout_no_ltr_paragraph_bidi_reorder_2026-12-08.md
+"""
+## Purpose and audience
+Shows how the text_layout owner wraps Chinese/Japanese text, keeps emoji and
+accented letters whole across a line break, counts terminal columns for wide
+characters, and how a right-to-left word inside English text is ordered on
+screen. Written for TUI/GUI layout owners and anyone wiring IME or
+international text into the universal platform (plan WP-06).
+## Operator workflow
+Run from the repo root with the seed runner:
+`./src/compiler_rust/target/bootstrap/simple run test/01_unit/lib/nogc_sync_mut/text_layout/text_intl_layout_spec.spl`
+and read the SPEC FILE VERDICT line.
+## Compatibility and limitations
+Pure in-memory scenarios. Line breaking is a reduced UAX #14 and grapheme
+clustering a reduced UAX #29 (limits listed in
+`src/lib/nogc_sync_mut/text_layout/text_line_break.spl`). The bidi scenario
+fails until an LTR-paragraph UAX #9 resolver lands in the owner.
+## Verification guidance and troubleshooting
+Every expected value is an exact break index, line list, column count or
+visual codepoint order derived by hand from the cited UAX rule in the
+`# oracle:` comment next to it — not from the implementation's output.
+"""
+# @manual_section: text-layout-international
+
+use std.spec.{step}
+use std.common.encoding.utf8.{char_from_codepoint, text_codepoints}
+use std.nogc_sync_mut.text_layout.text_line_break.{text_layout_wrap_cells, text_layout_break_opportunities}
+use std.nogc_sync_mut.text_layout.text_line_break.{text_layout_grapheme_starts, text_layout_cell_width}
+use std.gc_async_mut.gpu.browser_engine.simple_web_bidi_text.{bidi_visual_text_for_style}
+
+fn cps_text(cps: [i64]) -> text:
+    var out = ""
+    for cp in cps:
+        out = out + char_from_codepoint(cp)
+    out
+
+describe "International text layout in the text_layout owner":
+
+    describe "CJK line breaking":
+        it "breaks unspaced Japanese between ideographs at the column budget":
+            # @req REQ-WP06-001
+            # @capture(statistics): wrapped lines of 日本語テキスト at 4 columns
+            step("wrap seven wide characters into a 4-column box")
+            val lines = text_layout_wrap_cells("日本語テキスト", 4)
+            # oracle: UAX #14 LB31 allows ID ÷ ID; each char is 2 columns (UAX #11 W),
+            # so a 4-column line holds exactly two characters.
+            expect(lines).to_equal(["日本", "語テ", "キス", "ト"])
+
+        it "offers a break before every ideograph and none inside a Latin word":
+            # @req REQ-WP06-001
+            # @capture(statistics): break opportunity indices for ab漢字cd
+            step("list where a new line may start in ab漢字cd")
+            # oracle: AL × AL (LB28) keeps ab and cd whole; AL ÷ ID and ID ÷ ID / ID ÷ AL
+            # (LB31) give breaks before index 2 (漢), 3 (字) and 4 (c).
+            expect(text_layout_break_opportunities("ab漢字cd")).to_equal([2, 3, 4])
+
+        it "never starts a line with the ideographic full stop":
+            # @req REQ-WP06-001
+            # @capture(statistics): wrapped lines of 日本語。 at 6 columns
+            step("wrap 日本語。 into a 6-column box")
+            val lines = text_layout_wrap_cells("日本語。", 6)
+            # oracle: U+3002 is class CL; LB13 forbids a break before CL, so the last
+            # ideograph travels with it: 日本 / 語。
+            expect(lines).to_equal(["日本", "語。"])
+
+        it "keeps a ZWJ family emoji whole across the line break":
+            # @req REQ-WP06-002
+            # @capture(statistics): wrapped lines of ab + 👨‍👩‍👧 at 4 columns
+            step("wrap ab followed by a man-ZWJ-woman-ZWJ-girl sequence")
+            val family = cps_text([0x1F468, 0x200D, 0x1F469, 0x200D, 0x1F467])
+            val lines = text_layout_wrap_cells("ab" + family, 4)
+            # oracle: UAX #29 GB9 (× ZWJ) and GB11 (ZWJ × ExtPict) make the five code
+            # points one cluster; the only legal break is before it (index 2).
+            expect(lines).to_equal(["ab", family])
+            expect(text_layout_break_opportunities("ab" + family)).to_equal([2])
+
+        it "keeps a decomposed e-acute with its base letter":
+            # @req REQ-WP06-002
+            # @capture(statistics): grapheme starts and wrap of 日e + U+0301
+            step("segment and wrap 日 followed by e and a combining acute accent")
+            val s = cps_text([0x65E5, 0x65, 0x0301, 0x65E5])
+            # oracle: GB9 — U+0301 (Extend) never starts a cluster: starts are 0, 1, 3.
+            expect(text_layout_grapheme_starts(text_codepoints(s))).to_equal([0, 1, 3])
+            # oracle: 日 (2) + é (1) = 3 columns; the next 日 breaks before index 3,
+            # never between e and U+0301.
+            expect(text_layout_wrap_cells(s, 3)).to_equal([cps_text([0x65E5, 0x65, 0x0301]), "日"])
+
+    describe "East Asian width":
+        it "counts wide and fullwidth characters as two columns":
+            # @req REQ-WP06-003
+            # @capture(statistics): column widths per East Asian Width class
+            step("measure wide, fullwidth, halfwidth and narrow characters")
+            # oracle: UAX #11 — 漢 (W) 2, 한 (W) 2, Ａ U+FF21 (F) 2, ｱ U+FF71 (H) 1, a (Na) 1.
+            expect(text_layout_cell_width("漢")).to_equal(2)
+            expect(text_layout_cell_width("한")).to_equal(2)
+            expect(text_layout_cell_width(char_from_codepoint(0xFF21))).to_equal(2)
+            expect(text_layout_cell_width(char_from_codepoint(0xFF71))).to_equal(1)
+            expect(text_layout_cell_width("a漢")).to_equal(3)
+
+        it "counts CJK Extension B and fullwidth signs as two columns":
+            # @req REQ-WP06-003
+            # @capture(statistics): column widths of U+20000, U+2A6D6, U+FFE0, U+FFE6
+            step("measure supplementary-plane ideographs and fullwidth currency signs")
+            # oracle: EastAsianWidth.txt — 20000..2FFFD and 30000..3FFFD are W,
+            # FFE0..FFE6 are F: two columns each.
+            expect(text_layout_cell_width(char_from_codepoint(0x20000))).to_equal(2)
+            expect(text_layout_cell_width(char_from_codepoint(0x2A6D6))).to_equal(2)
+            expect(text_layout_cell_width(char_from_codepoint(0xFFE0))).to_equal(2)
+            expect(text_layout_cell_width(char_from_codepoint(0xFFE6))).to_equal(2)
+
+        it "gives a combining accent zero columns":
+            # @req REQ-WP06-003
+            # @capture(statistics): column width of e + U+0301
+            step("measure a decomposed e-acute")
+            # oracle: UAX #11 — U+0301 is a nonspacing mark (Mn): 0 columns; e is 1.
+            expect(text_layout_cell_width(cps_text([0x65, 0x0301]))).to_equal(1)
+
+    describe "Mixed-direction visual order":
+        it "shows a Hebrew word inside English in right-to-left order":
+            # @req REQ-WP06-004
+            # @capture(statistics): visual codepoint order of abc אבג def in an LTR paragraph
+            step("reorder an LTR paragraph containing the Hebrew word alef-bet-gimel")
+            val logical = "abc " + cps_text([0x05D0, 0x05D1, 0x05D2]) + " def"
+            # oracle: UAX #9 — P2/P3: first strong is L, paragraph level 0. I1: the
+            # R letters get level 1. N1 does not apply to the spaces (L on one side,
+            # R on the other); N2 gives them the embedding direction, level 0.
+            # L2 reverses the level-1 run: visual = abc + gimel bet alef + def.
+            val visual = bidi_visual_text_for_style(logical, false, "normal")
+            expect(visual).to_equal("abc " + cps_text([0x05D2, 0x05D1, 0x05D0]) + " def")
