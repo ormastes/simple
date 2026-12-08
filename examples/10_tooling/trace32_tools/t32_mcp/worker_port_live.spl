@@ -1,0 +1,47 @@
+# Live T32WorkerPort for the broker owner process (kind t32): open/exec/release over the
+# configured TRACE32 remote backend (t32rem / python-rcl / ctypes). The owner holds the
+# session table; CLI processes reach it through the broker transport.
+# design: doc/05_design/app/t32_session_worker/design.md sections 3-6.
+use app.mcp_t32.session_state.{McpT32Session, MCP_T32_SESSIONS, t32_session_id_next, t32_session_owner_incarnation}
+use app.mcp_t32.session_tools.{t32_run_remote, t32_find_backend}
+use app.mcp_t32.worker_backend.{T32WorkerPort, T32WorkerBackend, t32_worker_backend_new}
+
+fn live_open(host: text, port: i64, name: text, arch: text) -> Result<text, text>:
+    if t32_find_backend() == "":
+        return Err("No TRACE32 backend found (t32rem / python-rcl / ctypes). Install TRACE32 or set T32REM env var.")
+    val h = if host == "": "localhost" else: host
+    val p = if port == 0: 20000 else: port
+    val id = t32_session_id_next()
+    val s = McpT32Session(id: id, host: h, port: p, intercom_name: if name == "": id else: name,
+        architecture: if arch == "": "unknown" else: arch, connected: true, cores: [])
+    val ping = t32_run_remote(s, "PING")
+    if ping.1 != 0:
+        return Err("Connection failed to {h}:{p} — {ping.0.trim()}")
+    MCP_T32_SESSIONS = MCP_T32_SESSIONS + [s]
+    Ok(id)
+
+fn live_exec(local: text, cmd: text) -> (text, i64):
+    for s in MCP_T32_SESSIONS:
+        if s.id == local:
+            return t32_run_remote(s, cmd)
+    ("not_found: session {local}", 1)
+
+fn live_release(local: text) -> bool:
+    var kept: [McpT32Session] = []
+    var found = false
+    for s in MCP_T32_SESSIONS:
+        if s.id == local:
+            found = true
+        else:
+            kept.push(s)
+    MCP_T32_SESSIONS = kept
+    found
+
+pub fn t32_worker_port_live() -> T32WorkerPort:
+    T32WorkerPort(exec: live_exec, release: live_release, open: live_open)
+
+# Backend bound to this process's session-id incarnation, so ids minted by open bind.
+pub fn t32_worker_backend_live() -> T32WorkerBackend:
+    t32_worker_backend_new(t32_worker_port_live(), t32_session_owner_incarnation())
+
+export t32_worker_port_live, t32_worker_backend_live

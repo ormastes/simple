@@ -11,7 +11,7 @@ use std.io_runtime.{file_exists, file_delete, read_file_text, dir_list_or_empty,
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
 use app.debug_broker.state.{SessionRecordV1, record_encode, record_decode}
 use app.debug_broker.protocol_v1.{reply_encode}
-use app.debug_broker.owner.{BrokerOwnerV1, OwnerStepBV1, owner_start, owner_handle_raw_b}
+use app.debug_broker.owner.{BrokerOwnerV1, OwnerStepBV1, owner_start, owner_handle_raw_b, owner_with_sid_prefix}
 use app.debug_broker.backend.{BrokerBackendV1}
 use app.debug_broker.transport.{OwnerHealthV1, broker_config, broker_prepare_dirs, broker_owner_claim, broker_owner_release, broker_read_incarnation, broker_dir}
 use app.debug_broker.registry.{DaemonRecordV1, registry_publish}
@@ -23,6 +23,29 @@ pub fn owner_plan_v1(h: OwnerHealthV1) -> text:
         case OwnerHealthV1.Live(_): "use"
         case OwnerHealthV1.Absent: "spawn"
         case OwnerHealthV1.Unresponsive(_, _, _): "refuse"
+
+pub struct OwnerMainArgsV1:
+    root: text
+    daemon: text
+    kind: text
+
+# Owner argv: `... <root> <daemon> [--kind=debug|t32]`. Kind travels in argv, never env:
+# a detached owner (Win32_Process.Create) does not inherit the launcher's environment.
+pub fn owner_main_args_v1(args: [text]) -> Result<OwnerMainArgsV1, text>:
+    val n = args.len()
+    var kind = "debug"
+    var end = n
+    if n > 0 and args[n - 1].starts_with("--kind="):
+        kind = args[n - 1].substring(7, args[n - 1].len())
+        end = n - 1
+    if kind != "debug" and kind != "t32":
+        return Err("unknown owner kind '{kind}' (expected debug or t32)")
+    if end < 2:
+        return Err("usage: <owner script> <root> <daemon> [--kind=debug|t32]")
+    Ok(OwnerMainArgsV1(root: args[end - 2], daemon: args[end - 1], kind: kind))
+
+pub fn owner_sid_prefix_for(kind: text) -> text:
+    if kind == "t32": "t" else: "d"
 
 fn state_dir(cfg: DaemonConfig) -> text:
     val i = cfg.lock_path.last_index_of("/")
@@ -106,6 +129,11 @@ pub fn owner_serve_cycle<B: BrokerBackendV1>(cfg: DaemonConfig, owner: BrokerOwn
 
 # Process entry body: claim, publish, serve until `<root>/<daemon>/stop` appears.
 pub fn broker_owner_serve<B: BrokerBackendV1>(root: text, daemon: text, backend: B) -> bool:
+    broker_owner_serve_kind(root, daemon, "debug", backend)
+
+# The kind file is published right after the claim, before the first ping is answered, so
+# a client that sees the owner Live also sees its kind.
+pub fn broker_owner_serve_kind<B: BrokerBackendV1>(root: text, daemon: text, kind: text, backend: B) -> bool:
     val base = broker_config(root, daemon)
     val cfg = DaemonConfig(lock_path: base.lock_path, request_dir: base.request_dir, response_dir: base.response_dir,
         poll_interval_ms: 100, request_timeout_ms: base.request_timeout_ms, max_concurrent: base.max_concurrent)
@@ -116,7 +144,10 @@ pub fn broker_owner_serve<B: BrokerBackendV1>(root: text, daemon: text, backend:
     val stop = "{broker_dir(root, daemon)}/stop"
     if file_exists(stop):
         file_delete(stop)
-    var owner = owner_load_state(cfg, daemon, time_now_monotonic_ms())
+    if not file_atomic_write("{broker_dir(root, daemon)}/kind", kind):
+        broker_owner_release(receipt)
+        return false
+    var owner = owner_with_sid_prefix(owner_load_state(cfg, daemon, time_now_monotonic_ms()), owner_sid_prefix_for(kind))
     if not owner_publish_state(cfg, owner):
         broker_owner_release(receipt)
         return false
