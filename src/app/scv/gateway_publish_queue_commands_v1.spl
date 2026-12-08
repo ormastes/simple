@@ -1,0 +1,131 @@
+# Host-only queue role. The HTTP gateway can admit work but cannot invoke this
+# command. An enrolled host runs bounded ticks using its trusted config and
+# the existing topic publisher; no client-supplied repository or credentials.
+use app.scv.gateway_publish_config_v2.{scv_gateway_publish_config_load_v2}
+use app.scv.gateway_publish_queue_v1.{ScvGatewayPublishQueueV1}
+use app.scv.gateway_publish_queue_store_v1.{scv_gateway_queue_store_open_v1}
+use app.scv.gateway_publish_queue_worker_v1.{ScvGatewayQueueWorkerBindingV1, scv_gateway_queue_worker_tick_scoped_v1}
+use app.scv.gateway_draft_store_v1.{ScvDraftBlobAdmittedScopeV1}
+use app.scv.gateway_github_v1.{scv_gateway_github_read_live_v1}
+use app.scv.gateway_github_topic_v1.{ScvGatewayGithubTopicPortV1, scv_gateway_github_topic_read_ref_live_v1,
+    scv_gateway_github_topic_git_create_v1}
+use std.scv.sj_capsule.{scv_sj_lease_is_held}
+use std.nogc_sync_mut.io.time_ops.{time_sample_unix_micros_or_failure}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+
+@allow(primitive_api)  # host command process exit status
+pub struct ScvGatewayQueueHostCommandResultV1:
+    exit_code: i64
+    output: text
+
+fn _queue_host_result_v1(code: i64, fields: Dict<text, SdnValue>) -> ScvGatewayQueueHostCommandResultV1:
+    var result = fields
+    result["version"] = SdnValue.Int(1)
+    result["command"] = SdnValue.String("scv.gateway.publish.queue")
+    result["publication"] = SdnValue.String("not_acceptance")
+    ScvGatewayQueueHostCommandResultV1(exit_code: code, output: sdn_encode_canonical(SdnValue.Dict(result)))
+
+fn _queue_host_error_v1(reason: text) -> ScvGatewayQueueHostCommandResultV1:
+    _queue_host_result_v1(1, {"status": SdnValue.String("error"), "error": SdnValue.String(reason)})
+
+fn _queue_host_clock_v1() -> i64:
+    val micros = time_sample_unix_micros_or_failure()
+    if micros < 0: return -1
+    micros / 1000000
+
+# Pure authorized projection. Never expose other principals even when the
+# source root happens to contain several repositories or principals.
+@allow(primitive_api)  # explicit epoch seconds and durable queue counters
+pub fn scv_gateway_queue_status_fields_v1(queue: ScvGatewayPublishQueueV1,
+        repository: text, principal: text, now: i64) -> Result<Dict<text, SdnValue>, text>:
+    if now < 0: return Err("SCV_GHQ_CLOCK")
+    var jobs: [SdnValue] = []
+    var pending: i64 = 0
+    var oldest_age: i64 = 0
+    for job in queue.jobs:
+        if job.repository_id != repository or job.principal_id != principal: continue
+        if job.admitted_at > now: return Err("SCV_GHQ_CLOCK")
+        if ["queued", "lease_publish", "reconcile", "lease_reconcile", "paused", "paused_unknown"].contains(job.state):
+            pending = pending + 1
+            val age = now - job.admitted_at
+            if age > oldest_age: oldest_age = age
+        jobs.push(SdnValue.Dict({"job_key": SdnValue.String(job.key), "request_id": SdnValue.String(job.request_id),
+            "topic_ref": SdnValue.String(job.topic_ref), "content_sha256": SdnValue.String(job.content_sha256),
+            "state": SdnValue.String(job.state), "attempts": SdnValue.Int(job.attempts),
+            "admitted_at": SdnValue.Int(job.admitted_at), "not_before": SdnValue.Int(job.not_before),
+            "lease_until": SdnValue.Int(job.lease_until), "last_reason": SdnValue.String(job.last_reason)}))
+    Ok({"status": SdnValue.String("ok"), "repository_id": SdnValue.String(repository),
+        "principal_id": SdnValue.String(principal), "total": SdnValue.Int(jobs.len()),
+        "pending": SdnValue.Int(pending), "oldest_pending_age_seconds": SdnValue.Int(oldest_age),
+        "jobs": SdnValue.Array(jobs)})
+
+pub fn scv_gateway_queue_host_help_v1() -> text:
+    "scv gateway publish queue-status --config <native.sdn>; scv gateway publish queue-tick --config <native.sdn> --worker-id <id> [--lease-seconds <1..3600>] [--repository-limit <1..16>] [--retry-seconds <0..86400>]"
+
+pub fn scv_gateway_queue_host_command_v1(args: [text]) -> ScvGatewayQueueHostCommandResultV1:
+    if args.len() == 0 or not ["queue-tick", "queue-status"].contains(args[0]):
+        return _queue_host_error_v1("gateway_queue_invalid_command")
+    var config_path = ""
+    var worker = ""
+    var lease: i64 = 300
+    var repository_limit: i64 = 1
+    var retry: i64 = 30
+    var seen: [text] = []
+    var index = 1
+    while index < args.len():
+        val flag = args[index]
+        if index + 1 >= args.len() or seen.contains(flag):
+            return _queue_host_error_v1("gateway_queue_invalid_options")
+        val value = args[index + 1]
+        seen.push(flag)
+        if flag == "--config": config_path = value
+        elif args[0] == "queue-tick" and flag == "--worker-id": worker = value
+        elif args[0] == "queue-tick" and ["--lease-seconds", "--repository-limit", "--retry-seconds"].contains(flag):
+            val number = value.to_int() ?? -1
+            if number < 0 or number.to_text() != value:
+                return _queue_host_error_v1("gateway_queue_invalid_options")
+            if flag == "--lease-seconds": lease = number
+            elif flag == "--repository-limit": repository_limit = number
+            else: retry = number
+        else: return _queue_host_error_v1("gateway_queue_invalid_options")
+        index = index + 2
+    if config_path == "" or (args[0] == "queue-tick" and worker == "") or
+       lease < 1 or lease > 3600 or repository_limit < 1 or repository_limit > 16 or retry < 0 or retry > 86400:
+        return _queue_host_error_v1("gateway_queue_invalid_options")
+    val config = match scv_gateway_publish_config_load_v2(config_path):
+        case Ok(value): value
+        case Err(_): return _queue_host_error_v1("gateway_queue_config_rejected")
+    val policy = config.policy
+    if not policy.allow_topic_publish and not policy.allow_reconcile:
+        return _queue_host_error_v1("gateway_queue_grant_denied")
+    val view = match scv_gateway_queue_store_open_v1(policy.source_root):
+        case Ok(value): value
+        case Err(_): return _queue_host_error_v1("gateway_queue_unavailable")
+    if args[0] == "queue-status":
+        match scv_gateway_queue_status_fields_v1(view.queue, policy.repository.repository_id,
+                policy.principal_id, _queue_host_clock_v1()):
+            case Ok(fields): return _queue_host_result_v1(0, fields)
+            case Err(reason): return _queue_host_error_v1(reason)
+    if not policy.allow_topic_publish:
+        return _queue_host_error_v1("gateway_queue_grant_denied")
+    val scope = ScvDraftBlobAdmittedScopeV1(repository_id: policy.repository.repository_id,
+        principal_id: policy.principal_id, can_read: true, can_write: true)
+    val port = ScvGatewayGithubTopicPortV1(read_candidate: scv_gateway_github_read_live_v1,
+        read_ref: scv_gateway_github_topic_read_ref_live_v1,
+        create_ref: scv_gateway_github_topic_git_create_v1)
+    val result = match scv_gateway_queue_worker_tick_scoped_v1(policy.source_root, view.head, worker,
+            lease, repository_limit, retry,
+            \repository, principal: repository == scope.repository_id and principal == scope.principal_id,
+            \repository, principal:
+                if repository != scope.repository_id or principal != scope.principal_id:
+                    return Err("gateway_queue_grant_denied")
+                Ok(ScvGatewayQueueWorkerBindingV1(policy: policy, scope: scope)),
+            _queue_host_clock_v1, \: scv_sj_lease_is_held(policy.source_root), port):
+        case Ok(value): value
+        case Err(reason): return _queue_host_error_v1(reason)
+    _queue_host_result_v1(0, {"status": SdnValue.String("ok"), "state": SdnValue.String(result.state),
+        "job_key": SdnValue.String(result.job_key), "head": SdnValue.String(result.head)})
+
+export ScvGatewayQueueHostCommandResultV1, scv_gateway_queue_host_help_v1, scv_gateway_queue_host_command_v1
+export scv_gateway_queue_status_fields_v1

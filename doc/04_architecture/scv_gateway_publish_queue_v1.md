@@ -27,10 +27,10 @@ A worker interruption or uncertain result requires reconciliation, not
 another mutation. A definitive absence observation permits a later guarded
 attempt under the original identity, after grant/base revalidation.
 
-The one-tick worker and exact restart reconstruction are implemented but
-unexecuted. The worker is not exposed through HTTP or a live scheduler in
-this slice. Host service integration, operator replay, retention, live
-deployment and performance qualification remain required. Recovery after the local writer itself dies mid-commit still requires the
+The one-tick worker, exact restart reconstruction, authenticated HTTP
+enqueue and host-only tick/status commands are implemented but unexecuted.
+No HTTP handler invokes the worker. Separately supervised live deployment,
+operator replay, retention and performance qualification remain required. Recovery after the local writer itself dies mid-commit still requires the
 existing SJ owner recovery; the current restart test covers interruption after
 a committed lease. Existing local store generation history retains committed
 attempt snapshots; no new writer or independent outbox format is introduced.

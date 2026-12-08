@@ -2,6 +2,7 @@
 use std.spec.{describe, it, expect, step, fail}
 use app.scv.gateway_github_publish_v2.{ScvGatewayGithubPublishResultV2, scv_gateway_github_topic_ref_v2}
 use app.scv.gateway_publish_queue_v1.*
+use app.scv.gateway_publish_queue_commands_v1.{scv_gateway_queue_status_fields_v1}
 use std.common.crypto.sha256.{sha256_text}
 use std.common.sdn.value.{SdnValue}
 use std.common.sdn.encode.{sdn_encode_canonical}
@@ -21,6 +22,7 @@ describe "SCV local gateway publish queue v1":
         val queue = scv_gateway_queue_enqueue_v1(scv_gateway_queue_empty_v1(), prepared, 10).unwrap()
         val repeated = scv_gateway_queue_enqueue_v1(queue, prepared, 20).unwrap()
         expect(repeated.jobs.len()).to_equal(1)
+        expect(repeated.jobs[0].admitted_at).to_equal(10)
         expect(scv_gateway_queue_encode_v1(repeated).unwrap()).to_equal(scv_gateway_queue_encode_v1(queue).unwrap())
         step("Reject changed bytes and colliding topic identities")
         var changed = prepared
@@ -30,6 +32,35 @@ describe "SCV local gateway publish queue v1":
         colliding.topic_ref = prepared.topic_ref
         expect(scv_gateway_queue_enqueue_v1(queue, colliding, 10).is_err()).to_equal(true)
         expect(scv_gateway_queue_enqueue_v1(queue, prepared, -1).is_err()).to_equal(true)
+
+    it "host scope leaves other principals unchanged and reports durable admission age":
+        val first = setup_gateway_queue_prepared("repo-a", "request-1")
+        var other = setup_gateway_queue_prepared("repo-a", "request-2")
+        other.principal_id = "other-owner"
+        other.topic_ref = scv_gateway_github_topic_ref_v2(other.repository_id, other.principal_id, other.request_id)
+        val queued = scv_gateway_queue_enqueue_v1(scv_gateway_queue_empty_v1(), first, 10).unwrap()
+        val both = scv_gateway_queue_enqueue_v1(queued, other, 12).unwrap()
+        val first_claim = scv_gateway_queue_claim_scoped_v1(both, 12, 5, "worker-first", 1,
+            \repo, principal: repo == "repo-a" and principal == "queue-owner").unwrap()
+        expect(first_claim.job.unwrap().principal_id).to_equal("queue-owner")
+        val busy = scv_gateway_queue_claim_scoped_v1(first_claim.queue, 13, 5, "worker-other", 1,
+            \repo, principal: repo == "repo-a" and principal == "other-owner").unwrap()
+        expect(busy.job.is_none()).to_equal(true)
+        val after_expiry = scv_gateway_queue_claim_scoped_v1(busy.queue, 17, 5, "worker-other", 1,
+            \repo, principal: repo == "repo-a" and principal == "other-owner").unwrap()
+        expect(after_expiry.job.unwrap().principal_id).to_equal("other-owner")
+        expect(after_expiry.queue.jobs[0].state).to_equal("lease_publish")
+        expect(after_expiry.queue.jobs[0].lease_until).to_equal(17)
+        val reopened = scv_gateway_queue_decode_v1(scv_gateway_queue_encode_v1(after_expiry.queue).unwrap()).unwrap()
+        expect(reopened.jobs[1].admitted_at).to_equal(12)
+        val status = scv_gateway_queue_status_fields_v1(reopened, "repo-a", "other-owner", 20).unwrap()
+        expect(status["total"]).to_equal(SdnValue.Int(1))
+        expect(status["pending"]).to_equal(SdnValue.Int(1))
+        expect(status["oldest_pending_age_seconds"]).to_equal(SdnValue.Int(8))
+        val wire = sdn_encode_canonical(SdnValue.Dict(status))
+        expect(wire).to_contain("request-2")
+        expect(wire.contains("request-1")).to_equal(false)
+        expect(scv_gateway_queue_status_fields_v1(reopened, "repo-a", "other-owner", 11).is_err()).to_equal(true)
 
     it "queued work survives codec restart and expired publish leases reconcile":
         val prepared = setup_gateway_queue_prepared("repo-a", "request-1")

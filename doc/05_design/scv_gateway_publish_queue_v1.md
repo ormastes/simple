@@ -97,3 +97,27 @@ requires retry of the same request identity and digest rather than a new job.
 Negative host clock samples reject before queue mutation. The loopback
 client-response and server clock/error classification tests are independent
 of a live GitHub deployment.
+
+### Separate host worker role and read-only inspection
+
+The existing SCV gateway CLI now routes `publish queue-status --config`
+and `publish queue-tick --config --worker-id` to the host-only queue command
+owner. The operator-selected trusted config supplies repository, principal,
+grant, exactly admitted source/outbox roots and canonical remote; no request
+may select host credentials. The tick is one bounded operation with
+validated lease/retry/concurrency limits, suitable for a separately supervised
+host process. No HTTP route invokes the worker. The current host config is
+reloaded for every tick; revocations apply to subsequent ticks and the
+existing durable lease gates every provider action.
+
+The single-binding host worker may claim or expire only jobs within its
+configured repository/principal, while all live leases in a repository
+consume its concurrency budget. This prevents a different principal's worker
+from denying or changing unrelated work. The multi-binding core remains
+available for a trusted multi-repository resolver. Status exposes only that
+binding's jobs, pending count, and oldest pending age computed from the
+durable initial admission timestamp (not the latest retry timestamp).
+A backward clock sample fails the status calculation. This version of the
+draft queue encoding includes `admitted_at`; no previously deployed queue
+format is claimed migrated. Operator replay, retention and deployed
+supervision/restore qualification remain open.

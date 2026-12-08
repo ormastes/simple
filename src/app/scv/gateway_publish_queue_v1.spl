@@ -28,6 +28,7 @@ pub struct ScvGatewayPublishQueueJobV1:
     lease_owner: text
     lease_until: i64
     lease_started: i64
+    admitted_at: i64
     not_before: i64
     last_reason: text
     observed_oid: text
@@ -76,7 +77,7 @@ fn _queue_valid_job_v1(job: ScvGatewayPublishQueueJobV1) -> bool:
     if not ["queued", "lease_publish", "reconcile", "lease_reconcile", "published", "conflict", "base_conflict", "denied", "paused", "paused_unknown"].contains(job.state):
         return false
     if job.attempts < 0 or job.attempts > QUEUE_ATTEMPTS_V1 or job.fence != job.attempts: return false
-    if job.not_before < 0 or job.not_before > QUEUE_CLOCK_LIMIT_V1: return false
+    if job.admitted_at < 0 or job.not_before < job.admitted_at or job.not_before > QUEUE_CLOCK_LIMIT_V1: return false
     if _queue_active_v1(job):
         if not _queue_id_v1(job.lease_owner) or job.lease_started < job.not_before or
            job.lease_until <= job.lease_started or job.lease_until > QUEUE_CLOCK_LIMIT_V1 or
@@ -143,7 +144,7 @@ pub fn scv_gateway_queue_enqueue_v1(queue: ScvGatewayPublishQueueV1,
         request_id: prepared.request_id, topic_ref: prepared.topic_ref, expected_base_head: prepared.expected_base_head,
         candidate_oid: prepared.candidate_oid, content_sha256: prepared.content_sha256,
         state: "queued", attempts: 0, fence: 0, lease_owner: "", lease_until: 0, lease_started: 0,
-        not_before: now, last_reason: "admitted", observed_oid: "", observation_digest: "")
+        admitted_at: now, not_before: now, last_reason: "admitted", observed_oid: "", observation_digest: "")
     if not _queue_valid_job_v1(job): return Err("SCV_GHQ_ADMISSION")
     var jobs: [ScvGatewayPublishQueueJobV1] = []
     for existing in queue.jobs:
@@ -164,6 +165,11 @@ pub fn scv_gateway_queue_enqueue_v1(queue: ScvGatewayPublishQueueV1,
 @allow(primitive_api)  # bounded lease TTL, epoch now and repository concurrency limit are scheduler policy inputs
 pub fn scv_gateway_queue_claim_v1(queue: ScvGatewayPublishQueueV1, now: i64,
         ttl: i64, owner: text, repository_limit: i64) -> Result<ScvGatewayPublishQueueClaimV1, text>:
+    scv_gateway_queue_claim_scoped_v1(queue, now, ttl, owner, repository_limit, \repository, principal: true)
+
+@allow(primitive_api)  # bounded lease policy; trusted host eligibility selector
+pub fn scv_gateway_queue_claim_scoped_v1(queue: ScvGatewayPublishQueueV1, now: i64,
+        ttl: i64, owner: text, repository_limit: i64, eligible: fn(text, text) -> bool) -> Result<ScvGatewayPublishQueueClaimV1, text>:
     _queue_validate_v1(queue)?
     if now < 0 or ttl < 1 or ttl > 3600 or now > QUEUE_CLOCK_LIMIT_V1 - ttl or
        not _queue_id_v1(owner) or repository_limit < 1 or repository_limit > 16:
@@ -172,14 +178,14 @@ pub fn scv_gateway_queue_claim_v1(queue: ScvGatewayPublishQueueV1, now: i64,
     var active: Dict<text, i64> = {}
     for job in queue.jobs:
         var next = job
-        if _queue_active_v1(job) and job.lease_until <= now:
+        if _queue_active_v1(job) and job.lease_until <= now and eligible(job.repository_id, job.principal_id):
             next.state = if job.attempts >= QUEUE_ATTEMPTS_V1: "paused_unknown" else: "reconcile"
             next.lease_owner = ""
             next.lease_until = 0
             next.lease_started = 0
             next.not_before = now
             next.last_reason = "lease_expired"
-        if _queue_active_v1(next):
+        if _queue_active_v1(next) and next.lease_until > now:
             val count = active.get(next.repository_id) ?? 0
             active[next.repository_id] = count + 1
         jobs.push(next)
@@ -187,7 +193,8 @@ pub fn scv_gateway_queue_claim_v1(queue: ScvGatewayPublishQueueV1, now: i64,
     var first = -1
     for i in 0..jobs.len():
         val job = jobs[i]
-        if (job.state != "queued" and job.state != "reconcile") or job.not_before > now or
+        if not eligible(job.repository_id, job.principal_id) or
+           (job.state != "queued" and job.state != "reconcile") or job.not_before > now or
            job.attempts >= QUEUE_ATTEMPTS_V1 or (active.get(job.repository_id) ?? 0) >= repository_limit:
             continue
         if first < 0 or job.repository_id < jobs[first].repository_id: first = i
@@ -279,7 +286,7 @@ fn _queue_job_wire_v1(job: ScvGatewayPublishQueueJobV1) -> SdnValue:
         "state": SdnValue.String(job.state), "attempts": SdnValue.Int(job.attempts), "fence": SdnValue.Int(job.fence),
         "lease_owner": SdnValue.String(job.lease_owner), "lease_until": SdnValue.Int(job.lease_until),
         "lease_started": SdnValue.Int(job.lease_started),
-        "not_before": SdnValue.Int(job.not_before), "last_reason": SdnValue.String(job.last_reason),
+        "admitted_at": SdnValue.Int(job.admitted_at), "not_before": SdnValue.Int(job.not_before), "last_reason": SdnValue.String(job.last_reason),
         "observed_oid": SdnValue.String(job.observed_oid), "observation_digest": SdnValue.String(job.observation_digest)})
 
 pub fn scv_gateway_queue_encode_v1(queue: ScvGatewayPublishQueueV1) -> Result<text, text>:
@@ -300,7 +307,7 @@ fn _queue_text_v1(value: SdnValue) -> Result<text, text>:
 fn _queue_job_decode_v1(value: SdnValue) -> Result<ScvGatewayPublishQueueJobV1, text>:
     val fields = scv_config_dict_v1(value, "jobs[]", ["key", "repository_id", "principal_id",
         "request_id", "topic_ref", "expected_base_head", "candidate_oid", "content_sha256",
-        "state", "attempts", "fence", "lease_owner", "lease_until", "lease_started", "not_before",
+        "state", "attempts", "fence", "lease_owner", "lease_until", "lease_started", "admitted_at", "not_before",
         "last_reason", "observed_oid", "observation_digest"])?
     Ok(ScvGatewayPublishQueueJobV1(key: _queue_text_v1(fields["key"])?,
         repository_id: _queue_text_v1(fields["repository_id"])?, principal_id: _queue_text_v1(fields["principal_id"])?,
@@ -312,6 +319,7 @@ fn _queue_job_decode_v1(value: SdnValue) -> Result<ScvGatewayPublishQueueJobV1, 
         lease_owner: _queue_text_v1(fields["lease_owner"])?,
         lease_until: scv_config_int_v1(fields["lease_until"], "lease_until", 0, QUEUE_CLOCK_LIMIT_V1)?,
         lease_started: scv_config_int_v1(fields["lease_started"], "lease_started", 0, QUEUE_CLOCK_LIMIT_V1)?,
+        admitted_at: scv_config_int_v1(fields["admitted_at"], "admitted_at", 0, QUEUE_CLOCK_LIMIT_V1)?,
         not_before: scv_config_int_v1(fields["not_before"], "not_before", 0, QUEUE_CLOCK_LIMIT_V1)?,
         last_reason: _queue_text_v1(fields["last_reason"])?, observed_oid: _queue_text_v1(fields["observed_oid"])?,
         observation_digest: _queue_text_v1(fields["observation_digest"])?))
@@ -341,3 +349,5 @@ export scv_gateway_queue_empty_v1, scv_gateway_queue_enqueue_v1, scv_gateway_que
 export scv_gateway_queue_finish_v1, scv_gateway_queue_encode_v1, scv_gateway_queue_decode_v1
 
 export scv_gateway_queue_job_key_v1
+
+export scv_gateway_queue_claim_scoped_v1
