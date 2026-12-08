@@ -1,9 +1,11 @@
 # Native compatibility check of the existing app.pkg.lock import path and file owner.
-# Run only in an isolated scratch working directory.
+# Always allocates an exclusive scratch directory before touching a lock file.
 use app.pkg.lock.{LockEntry, LockFile, parse_lock, parse_lock_file, write_lock_file}
 use app.pkg.lock_codec.{generate_lock_content}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_exists, file_remove}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove}
 
-fn main() -> i64:
+fn _exercise(file: text) -> i64:
     val entry = LockEntry(name: "legacy-facade", version: "1.0", source_type: "path",
         git_url: "", git_commit: "", path: "../fixture package")
     val input_source = "manifest:facade-fixture"
@@ -12,7 +14,6 @@ fn main() -> i64:
     if parsed.version != 2 or parsed.entries.len() != 1 or parsed.input_source != input_source:
         print "FAIL: facade and codec identity or schema"
         return 1
-    val file = "package.lock.sdn"
     if not write_lock_file(file, [entry], input_source):
         print "FAIL: atomic facade write"
         return 2
@@ -20,5 +21,22 @@ fn main() -> i64:
     if restored.version != 2 or restored.input_source != input_source or generate_lock_content(restored.entries, restored.input_source) != encoded:
         print "FAIL: facade file roundtrip"
         return 3
-    print "PASS package lock facade: canonical type identity and atomic file roundtrip"
     0
+
+fn main() -> i64:
+    val scratch = match secure_temp_dir(".", "simple-lock-facade-"):
+        case Ok(path): path
+        case Err(reason):
+            print "FAIL: allocate isolated scratch directory: {reason}"
+            return 4
+    val file = scratch + "/package.lock.sdn"
+    val result = _exercise(file)
+    if file_exists(file) and not file_remove(file):
+        print "FAIL: remove fixture-owned lock"
+        return 5
+    if not dir_remove(scratch, false):
+        print "FAIL: remove empty fixture-owned directory"
+        return 6
+    if result == 0:
+        print "PASS package lock facade: canonical type identity and file roundtrip through atomic writer"
+    result
