@@ -69,3 +69,13 @@ Result, excluding the decoder's own directory and the check baselines:
 
 So the decoder is dead in production. Per the lead's instruction it is **not**
 deleted: deleting it or fixing it is still the owner's decision. Status stays open.
+
+## Update 2026-12-08 (ARM64 Linux verification)
+
+- Re-verified via `bin/local/simple --mode=interpreter`:
+  - `test/01_unit/lib/common/compress/zstd_libzstd_fixture_decode_spec.spl`: `9 total, 9 passed, 0 failed`
+  - `test/01_unit/lib/nogc_sync_mut/compression/zstd/zstd_basic_spec.spl`: `16 total, 16 passed, 0 failed`
+  - `test/01_unit/lib/nogc_sync_mut/compression/zstd/zstd_spec.spl`: `30 total, 30 passed, 0 failed`
+  - `test/01_unit/lib/nogc_sync_mut/compression/zstd/fse_spec.spl`: `14 total, 14 passed, 0 failed`
+  - `test/01_unit/lib/common/crypto/xxhash_kat_spec.spl`: `17 total, 17 passed, 0 failed`
+- `src/lib/nogc_sync_mut/compression/zstd/decoder.spl` still leaves Huffman literals and FSE sequences unsupported with zero production callers. Status remains `open`.

@@ -1,5 +1,5 @@
 # CudaExec cannot back `jit(remote(cuda(...)))` cells yet — no per-cell PTX compile path
-## OPEN — triaged 2026-11-25: honest feature gap; blocked on CUDA hardware + a generalized per-cell PTX pipeline
+**Status:** OPEN (P3) — honest feature gap; blocked on CUDA hardware + a generalized per-cell PTX pipeline
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
@@ -69,4 +69,10 @@ correctness defect. Only `KERNEL_PTX_PATH` (line 60), a checked-in fixed kernel
 artifact, ever executes.
 
 Not proven: no `Results:` line — CUDA hardware lanes were not exercised.
+
+## Update 2026-12-08 (ARM64 Linux verification)
+
+- Confirmed `src/lib/nogc_sync_mut/notebook/cuda_exec.spl` (`:133-141`, `:174-175`) still returns explicit `LaneStatus.Blocked` / `cell_result_error` for `base_runtime == "jit"` (no per-cell Simple->PTX pipeline).
+- Ran `test/02_integration/app/tools/notebook/cuda_exec_spec.spl` via `bin/local/simple --mode=interpreter`: `4 total, 3 passed, 1 failed` (`resident submode` hits `unknown extern function: rt_cuda_device_get_attribute`).
+- Transitioned shard `fixing` -> `open` (stale 2026-11-09 claim released) and added parseable `Status:` line above.
 

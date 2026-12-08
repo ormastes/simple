@@ -79,3 +79,7 @@ scoped to explicitly-authored SVM-G programs and drop the `.spl`-attach
 expectation from the design. (b) is much cheaper and may be the honest scope —
 the notebook/Lab lanes already work with SVM-G sources directly.
 
+## Update 2026-12-08 (ARM64 Linux audit)
+
+- Re-verified `lower_svmg_program` still has zero callers outside `src/compiler/70.backend/svmg_lowering.spl:981` (`test/01_unit/compiler/backend/svmg_lowering_spec.spl` exceeded 50s timeout under `bin/local/simple --mode=interpreter`). Architectural decision remains `open`.
+
