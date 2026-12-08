@@ -138,3 +138,26 @@ describe "JS job ordering (microtasks vs macrotasks), checked against node 22":
                 expect(interp.unhandled_rejection_reports.join("|")).to_equal("Uncaught (in promise) lost")
             Err(e):
                 expect(e.message).to_equal("")
+
+    it "gives each microtask job its own step budget without starving later jobs":
+        # @req JSASYNC-ORDER-008
+        step("Run a runaway microtask job followed by normal promise and queueMicrotask jobs")
+        val logger = JsLogger.new("js-job-budget", LogLevel.Error)
+        val src = r"var __r = ''; function log(x) { __r = __r + ' ' + x; } Promise.resolve().then(() => { while (true) {} }).catch(e => log('caught')); Promise.resolve().then(() => log('second')); queueMicrotask(() => { while (true) {} }); queueMicrotask(() => log('third'));"
+        val parser = JsParser.new(src, logger)
+        match parser.parse_program():
+            Ok(statements):
+                var interp = JsInterpreter.new(logger)
+                interp.node_compat_enabled = false
+                interp.execution_step_budget = 200
+                interp.setup_globals()
+                val ran = interp.execute(statements)
+                expect(ran.is_ok()).to_equal(true)
+                val looped = interp.run_until_idle(100)
+                expect(looped.is_ok()).to_equal(true)
+                val out = match interp.lookup_global_value("__r"):
+                    Some(v): js_to_string(v).trim()
+                    None: "<no log>"
+                expect(out).to_equal("second third caught")
+            Err(e):
+                expect(e.message).to_equal("")

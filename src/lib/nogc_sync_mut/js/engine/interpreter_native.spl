@@ -37,7 +37,7 @@ use std.common.encoding.utf16.{utf16_decode_stream}
 use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter, PendingAsyncRequest, PendingPromiseTask, PromiseHandlerRecord, PromiseHandlerRegistration, PendingTimerTask, js_timer_deadline_ms}
 use std.nogc_sync_mut.js.engine.interpreter.{filter_response_headers_for_script, parse_non_negative_i64_text, text_equals_exact, _simple_fetch_state, _simple_fetch_value}
 use std.nogc_sync_mut.js.wasm.wasm_module.{WASM_EXT_FUNC, WASM_EXT_GLOBAL, WASM_T_I32, WASM_T_I64, WASM_T_F32, WASM_T_F64, wasm_valtype_name}
-use std.nogc_sync_mut.js.wasm.wasm_engine_store.{WasmEngineStore, WasmJsCall, wasm_engine_decode, wasm_engine_link, wasm_import_of_kind, wasm_js_number_to_slot, wasm_slot_to_js_number, wasm_trap_slug}
+use std.nogc_sync_mut.js.wasm.wasm_engine_store.{WasmEngineStore, WasmJsCall, wasm_engine_validate, wasm_engine_decode, wasm_engine_link, wasm_import_of_kind, wasm_js_number_to_slot, wasm_slot_to_js_number, wasm_trap_slug}
 use std.nogc_sync_mut.js.wasm.wasm_exec.{WasmInstance, wasm_invoke, wasm_resume, wasm_abort, WASM_STATUS_HOST_CALL, WASM_STATUS_TRAP, WASM_MAX_STEPS}
 use std.nogc_sync_mut.js.engine.interpreter_object.{JsInterpreter, JS_CLOCK_EPOCH_MS}
 use std.nogc_sync_mut.js.engine.interpreter_string_methods.{JsInterpreter}
@@ -163,15 +163,6 @@ fn js_math_ext_native(native_id: i64, args: [JsValue]) -> JsValue:
     JsValue.Number(v: js_nan())
 # Canonical order of non-custom wasm sections (tag 13 sits after memory,
 # data-count 12 before code); 0 for an unknown id.
-fn _wasm_section_rank(section_id: i64) -> i64:
-    val order = [1, 2, 3, 4, 5, 13, 6, 7, 8, 9, 12, 10, 11]
-    var i = 0
-    while i < order.len():
-        if order[i] == section_id:
-            return i + 1
-        i = i + 1
-    0
-
 fn _native_join_args(args: [JsValue]) -> text:
     var out = ""
     var i = 0
@@ -5566,40 +5557,11 @@ impl JsInterpreter:
             return JsValue.Boolean(v: false)
         JsValue.Boolean(v: self._native_webassembly_structure_valid(self._native_webassembly_payload_hex(arg_vals)))
 
-    # Known section ids in canonical order (custom sections anywhere) and
-    # function/code count agreement.
-    # ponytail: no type-index or instruction/body type validation (TODO 628).
+    # Full Wasm binary validation via wasm_decode_module: header, section ids
+    # and canonical order, LEB128/bounds, type-index bounds, func/code
+    # agreement, and instruction/body stack validation (todo 628).
     me _native_webassembly_structure_valid(hex: text) -> bool:
-        val byte_len = hex.len() / 2
-        var pos = 8
-        var last_rank = 0
-        var type_count = 0
-        var func_count = 0
-        var code_count = 0
-        while pos < byte_len:
-            val section_id = self._native_webassembly_hex_byte_at(hex, pos)
-            pos = pos + 1
-            val payload_len = self._native_webassembly_read_leb_value(hex, pos)
-            val body = self._native_webassembly_read_leb_next(hex, pos)
-            if section_id != 0:
-                val rank = _wasm_section_rank(section_id)
-                if rank <= last_rank:
-                    return false
-                last_rank = rank
-                if section_id == 1 or section_id == 3 or section_id == 10:
-                    val count = if payload_len > 0: self._native_webassembly_read_leb_value(hex, body) else: -1
-                    if count < 0:
-                        return false
-                    if section_id == 1:
-                        type_count = count
-                    elif section_id == 3:
-                        func_count = count
-                    else:
-                        code_count = count
-            pos = body + payload_len
-        if func_count > 0 and type_count == 0:
-            return false
-        func_count == code_count
+        wasm_engine_validate(hex)
 
     me _native_webassembly_module(arg_vals: [JsValue]) -> JsValue:
         val payload_hex = self._native_webassembly_payload_hex(arg_vals)
@@ -6437,7 +6399,7 @@ impl JsInterpreter:
                 self.env_stack.define_var(import_env, import_fn.params[pi], pv)
                 pi = pi + 1
             self.env_stack.define_var(import_env, "this", JsValue.Undefined)
-            val frame = CallFrame(function_name: import_fn.name, env_id: import_env, line: 0, this_value: JsValue.Undefined)
+            val frame = CallFrame(function_name: import_fn.name, env_id: import_env, line: 0, this_value: JsValue.Undefined, return_value: JsValue.Undefined, has_return: false, is_strict: false)
             self.call_stack.push(frame)
             val saved_return = self.control_return
             self.control_return = false

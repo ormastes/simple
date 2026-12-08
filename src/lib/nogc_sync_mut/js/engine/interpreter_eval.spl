@@ -117,13 +117,15 @@ impl JsInterpreter:
             JsExpression.Literal(value):
                 return self._nest_out(Ok(value), 2)
             JsExpression.Identifier(name):
-                # `this`: the receiver of the running call. The engine has no
-                # strict mode, so an undefined receiver (top level, plain call)
-                # is the global object when a host window is attached, as in
-                # sloppy-mode Chromium.
+                # `this`: the receiver of the running call. Strict functions and
+                # class methods keep an undefined/primitive receiver as-is;
+                # sloppy calls and top-level scripts default undefined to the
+                # host window when attached.
                 if name == "this":
                     if self.call_stack.len() > 0:
                         val frame = self.call_stack[self.call_stack.len() - 1]
+                        if frame.is_strict:
+                            return self._nest_out(Ok(frame.this_value), 2)
                         return self._nest_out(Ok(self._sloppy_this(frame.this_value)), 2)
                     return self._nest_out(Ok(self._sloppy_this(JsValue.Undefined)), 2)
                 # A binding the script declared shadows the host and lazily
@@ -869,7 +871,7 @@ impl JsInterpreter:
                     if self.js_nesting >= JS_MAX_CALL_NESTING:
                         self._release_call_frames(fn_env)
                         return self._js_nesting_range_error()
-                    val frame = CallFrame(function_name: js_fn.name, env_id: fn_env, line: 0, this_value: this_val)
+                    val frame = CallFrame(function_name: js_fn.name, env_id: fn_env, line: 0, this_value: this_val, return_value: JsValue.Undefined, has_return: false, is_strict: js_body_is_strict(js_fn.body))
                     self.call_stack.push(frame)
                     val saved = self.control_return
                     self.control_return = false
@@ -2275,7 +2277,7 @@ impl JsInterpreter:
                                         self.env_stack.define_var(wasm_env, wasm_fn.params[wpi], wpv)
                                         wpi = wpi + 1
                                     self.env_stack.define_var(wasm_env, "this", JsValue.Undefined)
-                                    val wasm_frame = CallFrame(function_name: wasm_fn.name, env_id: wasm_env, line: 0, this_value: JsValue.Undefined)
+                                    val wasm_frame = CallFrame(function_name: wasm_fn.name, env_id: wasm_env, line: 0, this_value: JsValue.Undefined, return_value: JsValue.Undefined, has_return: false, is_strict: false)
                                     self.call_stack.push(wasm_frame)
                                     val wasm_saved_return = self.control_return
                                     self.control_return = false
@@ -2331,7 +2333,7 @@ impl JsInterpreter:
                                         self.env_stack.define_var(compile_env, compile_fn.params[cpi], cpv)
                                         cpi = cpi + 1
                                     self.env_stack.define_var(compile_env, "this", JsValue.Undefined)
-                                    val compile_frame = CallFrame(function_name: compile_fn.name, env_id: compile_env, line: 0, this_value: JsValue.Undefined)
+                                    val compile_frame = CallFrame(function_name: compile_fn.name, env_id: compile_env, line: 0, this_value: JsValue.Undefined, return_value: JsValue.Undefined, has_return: false, is_strict: false)
                                     self.call_stack.push(compile_frame)
                                     val compile_saved_return = self.control_return
                                     self.control_return = false
@@ -2406,7 +2408,7 @@ impl JsInterpreter:
                     if self.js_nesting >= JS_MAX_CALL_NESTING:
                         self._release_call_frames(fn_env)
                         return self._js_nesting_range_error()
-                    val frame = CallFrame(function_name: js_fn.name, env_id: fn_env, line: 0, this_value: this_val)
+                    val frame = CallFrame(function_name: js_fn.name, env_id: fn_env, line: 0, this_value: this_val, return_value: JsValue.Undefined, has_return: false, is_strict: js_body_is_strict(js_fn.body) or js_fn.is_arrow)
                     self.call_stack.push(frame)
 
                     # Execute body

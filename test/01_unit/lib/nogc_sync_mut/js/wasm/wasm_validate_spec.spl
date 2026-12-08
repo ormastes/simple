@@ -1,0 +1,67 @@
+# Unit tests for WebAssembly.validate() (todo 628): header/version,
+# section ids and canonical order, LEB128/bounds, type-index bounds,
+# function/code count agreement, and body stack validation.
+
+use std.spec.*
+use std.js.engine.js_error.{JsLogger, LogLevel}
+use std.js.engine.parser.{JsParser}
+use std.js.engine.interpreter_types.{js_to_string}
+use std.js.types.js_types.{JsValue}
+use std.js.engine.runtime.{NATIVE_WEBASSEMBLY_VALIDATE}
+use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter_exec.*
+use std.nogc_sync_mut.js.engine.interpreter_object.*
+
+fn eval_wasm_validate(source: text) -> text:
+    val logger = JsLogger.new("wasm-validate-spec", LogLevel.Error)
+    val parser = JsParser.new(source, logger)
+    match parser.parse_program():
+        Ok(statements):
+            var interpreter = JsInterpreter.new(logger)
+            interpreter.node_compat_enabled = false
+            interpreter.setup_globals()
+            val wasm_id = interpreter.create_object()
+            interpreter._define_method_on(wasm_id, "validate", NATIVE_WEBASSEMBLY_VALIDATE)
+            interpreter.define_global_value("WebAssembly", JsValue.Object(id: wasm_id))
+            match interpreter.execute(statements):
+                Ok(_):
+                    match interpreter.lookup_global_value("r"):
+                        Some(v): js_to_string(v)
+                        None: "<no r>"
+                Err(error): "ERR: {error.message}"
+        Err(error): "PARSE-ERR: {error.message}"
+
+describe "WebAssembly.validate structural and body validation":
+    it "accepts valid modules including custom sections and i32 body":
+        # @req JSWASM-VALIDATE-001
+        val code = "var r = [" +
+            "WebAssembly.validate(new Uint8Array([0,97,115,109,1,0,0,0]))," +
+            "WebAssembly.validate(new Uint8Array([0,97,115,109,1,0,0,0,0,3,1,97,0,1,5,1,96,0,1,127,3,2,1,0,10,6,1,4,0,65,42,11]))" +
+            "].join(',');"
+        expect(eval_wasm_validate(code)).to_equal("true,true")
+
+    it "rejects bad magic/version, unknown section ids, out-of-order and duplicate sections":
+        # @req JSWASM-VALIDATE-002
+        val code = "var r = [" +
+            "WebAssembly.validate(new Uint8Array([0,97,115,109,2,0,0,0]))," +
+            "WebAssembly.validate(new Uint8Array([0,97,115,109,1,0,0,0,99,0]))," +
+            "WebAssembly.validate(new Uint8Array([0,97,115,109,1,0,0,0,1,4,1,96,0,0,10,4,1,2,0,11,3,2,1,0]))," +
+            "WebAssembly.validate(new Uint8Array([0,97,115,109,1,0,0,0,1,4,1,96,0,0,1,4,1,96,0,0]))" +
+            "].join(',');"
+        expect(eval_wasm_validate(code)).to_equal("false,false,false,false")
+
+    it "rejects truncated LEB128, section overrun, type-index OOB, func/code mismatch, and empty i32 body":
+        # @req JSWASM-VALIDATE-003
+        val code = "var r = [" +
+            "WebAssembly.validate(new Uint8Array([0,97,115,109,1,0,0,0,1,128]))," +
+            "WebAssembly.validate(new Uint8Array([0,97,115,109,1,0,0,0,1,9,1,96,0,0]))," +
+            "WebAssembly.validate(new Uint8Array([0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,1,10,4,1,2,0,11]))," +
+            "WebAssembly.validate(new Uint8Array([0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0]))," +
+            "WebAssembly.validate(new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,2,1,0,10,4,1,2,0,11]))" +
+            "].join(',');"
+        expect(eval_wasm_validate(code)).to_equal("false,false,false,false,false")
+
+    it "throws TypeError for non-buffer-source inputs":
+        # @req JSWASM-VALIDATE-004
+        val code = "var r = (function(){ try { WebAssembly.validate([0,97,115,109,1,0,0,0]); return 'ok'; } catch (e) { return e.name; } })();"
+        expect(eval_wasm_validate(code)).to_equal("TypeError")
