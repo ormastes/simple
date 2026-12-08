@@ -1,4 +1,5 @@
 # Executable checker failed-only retry peak RSS — 2026-08-02
+Status: wait-verify
 ## Resolved 2026-11-25 — orchestrator ceiling fix landed 2026-11-10; Linux measurement matrix remains as follow-up (see dated verification below)
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution

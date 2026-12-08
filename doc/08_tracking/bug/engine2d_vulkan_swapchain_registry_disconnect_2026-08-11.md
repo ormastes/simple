@@ -1,7 +1,7 @@
 # Engine2D Vulkan framebuffer cannot reach the real swapchain registry
 
 Date: 2026-08-11
-Status: PARTIAL — CANONICAL BUFFER-TO-SWAPCHAIN PRIMITIVE IMPLEMENTED; ENGINE2D MIGRATION AND LIVE PROOF OPEN
+Status: wait-verify (2026-12-08: contract specs 2/2 + 7/7 + 7/7 PASS on ARM64 Linux after `engine_vulkan_present_api_spec.spl` fix; live Xvfb/physical-display proof pending)
 
 ## Defect
 

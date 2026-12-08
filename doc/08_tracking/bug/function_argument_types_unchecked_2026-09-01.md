@@ -6,7 +6,7 @@ evidence found in the body. This is bookkeeping, not verification.
 
 **Date:** 2026-09-01
 **Found by:** workstream I; **independently reproduced by the parent session.**
-**Status:** OPEN — re-confirmed LIVE 2026-11-11 by lane ne10 (all three repro forms still run,
+**Status:** wait-verify (2026-12-08 A3-V1: pure-Simple HM lane `function_argument_types_checked_spec.spl` 5/5 PASS and `hm_owned_typed_module_v1_spec.spl` 7/7 PASS on `thor`; seed lane unchecked pending owner-lane admission) — previously re-confirmed LIVE 2026-11-11 by lane ne10 (all three repro forms still run,
 exit 0). Blocks goal G7 (typed addresses) in
 `doc/03_plan/hardware/nvme_complete_fw_mdsoc_offload_master_plan.md`.
 

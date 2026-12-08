@@ -1,11 +1,7 @@
 # Five real compiler/interpreter contract gaps found while modernizing the integration scaffold
 
 Date: 2026-09-06
-Status: LIVE (triaged 2026-11-11, lanes interp7/int9/int11) — gaps 1+2 FIXED on
-the fresh seed via `9e7e7a526edb` (PR #7597, re-verified in this lane's HEAD
-ancestry); gaps 3 (div-zero span diagnostics), 4 (export visibility), 5
-(circular-import detection) remain LIVE, owned by the compiler frontend lanes
-(`src/compiler/**`, `src/compiler_rust`). See the 2026-11-11 addenda below.
+Status: wait-verify (2026-12-08: gaps 1-5 fixed in `interpreter_module/module_loader.rs` 65/65 + pure-Simple `core_interp_div_zero_span_and_circular_val_spec.spl` 8/8 + `division_by_zero_span_diagnostic_spec.spl` 2/2 PASS on ARM64 Linux; deployed `bin/simple` + JIT `run` parity verification pending)
 Severity: P3 (each is a real but narrow correctness/diagnostics gap, not a crash)
 Location: found via
 `test/02_integration/compiler/compiler_interpreter_integration_spec.spl`,

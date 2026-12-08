@@ -3,7 +3,7 @@
 
 See "Re-triage 2026-11-04" at the end for evidence.
 
-**Status:** CLOSED 2026-11-11 (SUPERSEDED for bootstrap-tooling scope, lane boot10; host-limited residuals remain, see 2026-11-11 addendum)
+**Status:** wait-verify (2026-12-08: static portability contract + fd-identity + fdwalk checks PASS on ARM64 Linux after `/proc/self/stat` test sync; end-to-end Darwin bootstrap pending on macOS host)
 **Host:** aarch64-apple-darwin, macOS 25.5.0. **Base:** `1bd13da6125`.
 
 ## Symptom

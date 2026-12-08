@@ -1,6 +1,6 @@
 # interpreter_bare_module_const_assign_resolves_foreign_const_2026-11-30
 
-**Status:** Open (P3) · **Filed:** 2026-11-30 by lane p3-x5 · **Binary:**
+**Status:** wait-verify (2026-12-08 A3-V1: `bare_module_const_assign_owner_spec.spl` 3/3 PASS, `bare_module_const_assign_transitive_spec.spl` 3/3 PASS, `cargo test -p simple-compiler --lib pipeline::module_loader` 58/58 PASS + 1 ignored on `thor`; Wave 3 seed rebuild + entry-file/glob residuals pending) · **Filed:** 2026-11-30 by lane p3-x5 · **Binary:**
 `C:/dev/keep/seeds/simple-local-20261127l.exe` (Rust seed, interpreter lane)
 
 ## Symptom
