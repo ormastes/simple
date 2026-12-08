@@ -23,3 +23,12 @@ markers, an unchanged prior graph pointer, and clearing of pending authority
 when a later warm retry fails.
 
 The child-side scenario validates the exact inherited package index digest and compatibility markers without republishing CURRENT. A wrong digest or producer and missing rebuild marker fail closed. Explicit pending cold rebuild is accepted only for the validated stale-graph transition with empty active binding and compatibility markers; pending without cold authorization is refused.
+
+The inherited-binding scenarios read the parent's generation from its
+content-addressed `{digest}.index` file, never from `CURRENT`. After a
+concurrent publish re-points `CURRENT` to a different graph, a worker
+carrying the parent's digest still admits, and its compatibility markers are
+judged against the parent's generation, not CURRENT's. A malformed or empty
+digest, bytes that do not hash to the digest, and a deleted snapshot each fail
+closed with `inherited-package-index-snapshot-unavailable:<reason>`, and
+`CURRENT` is left untouched.
