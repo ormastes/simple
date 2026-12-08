@@ -129,3 +129,57 @@ they are not canonical Feature DB or BugDB identifiers. In particular,
 unmapped documents remain unresolved, and the ledger does not infer accepted
 decisions, implementation, or test results from either date. This resolves
 the date provenance subtask of A1 without closing the disposition audit.
+
+## December 9 exact tracking-reference join
+
+The companion [tracking-link ledger](completion_tracking_links_2026-12-09.sdn)
+reads the same 1,085 historical source blobs and checks their literal
+repository-relative references against release pin
+`682fbc6ef3916681b4a040f3d04e5ec896119e49`. It records each source/target pair,
+target kind, exact Git blob when present, and matching canonical tracking
+record ID/status/field. This is navigation and source evidence, not a
+delivery classification or approved requirement decision.
+
+| Evidence | Count |
+|---|---:|
+| Inventory paths with at least one literal reference | 721 |
+| Distinct source/target reference pairs | 7,252 |
+| Target exists at current pin | 6,464 |
+| Target absent at current pin | 788 |
+| Canonical tracking joins (bug / feature) | 746 / 142 |
+| Distinct linked tracking records | 258 |
+| Inventory paths with a canonical tracking join | 233 |
+| Paths linked by either November audit IDs or this join | 377 |
+| Paths still lacking either kind of tracking link | 708 |
+
+The 233 paths include 58 already mapped to November initiatives. The
+remaining 175 are new tracking-navigation leads. Only nine tracking joins
+refer directly to the inventory source path itself; the others pass through
+an exact referenced path. Do not treat the union as 377 accepted
+requirements or the 888 joins as distinct initiatives.
+
+Extraction intentionally matches full repository-relative paths in the
+historical blob to `doc/02_requirements`, `doc/04_architecture`,
+`doc/05_design`, `doc/08_tracking`, `src` or `test` with Markdown/SDN or
+Simple source suffixes. It does not resolve relative Markdown links,
+abbreviated directories, glob patterns, prose synonyms or historical
+renames. External vendored code is excluded. Presence is a Git tree lookup,
+not test execution. Absent paths include 364 source and 332 executable-spec
+references, plus 11 other test, 11 design, nine architecture and 61 tracking
+references; absent does not imply a missing feature (a move or stale wording
+may explain it).
+
+Canonical lookup reads all 129 rows of the pinned feature database and
+1,208 bug SDN shards. Feature joins use literal paths in the existing
+source/requirement/research/plan/architecture/design/spec/implementation/test/
+guide fields. Bug joins use the exact `file` field; a literal reference from
+a bug shard to an inventory path is linked only for a single-record shard.
+Record statuses are stored as observed at the current reference pin, not
+promoted to current runtime results. No fuzzy name matching was used.
+
+Reproduction: `git cat-file --batch` opens the inventory's stored
+`synchronized_blob` values. Extract and deduplicate the literal paths per
+source, compare with `git ls-tree -r -z <current-reference-revision>`, and
+join exact fields from the two canonical tracking owners. The next
+disposition pass must review path provenance, accepted decisions, canonical
+ownership and live receipts before classifying any incomplete initiative.
