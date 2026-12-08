@@ -1,6 +1,6 @@
 # Imported CoreLexer instance methods fail in the test generator
 
-Status: workaround candidate, native UNRUN; root cause not yet proven.
+Status: wait-verify (2026-12-08 ARM64 audit; interpreter lookups verified, Stage 2->3 native rebuild + `imported_lexer` native run pending).
 Producer29f26fc8b054abc170d198d6a837b9e1d348476379266546c5c89577efa0f07a,
 sourceb4a202, generator packet six-products-b4a202-29f-j40-preparation.
 Closed compile exit1 reports disable_forced_indentation, pop_indent,
@@ -79,3 +79,11 @@ semantics across value-copy wrappers) so it stays unqualified on the
 interpreter lane, consistent with this document. Cycles: 1. Grant: stage3
 actual-generator rerun with receiver-owner trace (producer SHA-256
 29f26fc8b054abc170d198d6a837b9e1d348476379266546c5c89577efa0f07a).
+
+## Verification 2026-12-08 (ARM64 Linux, goal-a2-v4)
+
+- Status synced to `wait-verify`.
+- `test/01_unit/compiler/mir/imported_instance_method_optional_lookup_spec.spl`: `4/4` PASS (`RC=0`) via `bin/local/simple --mode=interpreter`.
+- `test/01_unit/compiler/mir/declared_record_method_recovery_spec.spl`: `10/10` PASS (`RC=0`) via `bin/local/simple --mode=interpreter`.
+- `test/01_unit/compiler/50.mir/imported_struct_instance_methods_from_slot_spec.spl` and `test/01_unit/compiler/20.hir/entry_module_instance_method_hir_resolution_spec.spl` timed out (`>59s`, `RC=124`) under seed interpreter.
+- Remains `wait-verify` pending Stage 2->3 native rebuild and `test/fixtures/native_stage2_workaround_shapes/imported_lexer` native run.
