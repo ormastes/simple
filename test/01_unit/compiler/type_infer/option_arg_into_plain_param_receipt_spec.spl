@@ -1,0 +1,147 @@
+"""
+## Purpose and audience
+
+Driver-level guard for bug
+`seed_interp_glob_evicts_selective_import_and_option_arg_unchecked_2026-12-08`
+(gap 2, stage 1 on the pure-Simple compile path). The HM checker already
+reports a mismatch when a `T?` value is passed to a plain `T` parameter, but
+the typecheck pass defaults to Advisory (SIMPLE_TYPECHECK_PROFILE unset), so
+the diagnostic was dropped and the callee received a nil as `text`/`i64`.
+This spec drives `collect_module_typecheck_receipt_v1` at Advisory severity
+and requires the E-OPTION-ARG class to land in `warnings` (stage 1 is
+warning-level; `errors` under Deny), while every
+presence-guarded form (`if not x.?: return`, `if x.?:`, `if val`, `??`,
+`.unwrap()`, `is_none()` early return) and optional parameters stay clean.
+"""
+use std.spec
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.types.type_infer_types.{HmInferContext}
+use compiler.types.type_infer.context.*
+use compiler.types.type_infer.core.*
+use compiler.types.type_infer.generalization.*
+use compiler.types.type_infer.inference.*
+use compiler.types.type_infer.inference_control.*
+use compiler.types.type_infer.inference_expr.*
+use compiler.types.type_infer.inference_expr_calls.*
+use compiler.types.type_infer.inference_expr_ops.*
+use compiler.types.type_infer.inference_effects.*
+use compiler.types.type_infer.traits.*
+use compiler.driver.driver_typecheck_severity.{TypecheckPassSeverity}
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_typecheck_receipt_v1}
+
+fn oap_prelude() -> text:
+    "struct S:\n    a: i64\n\n" +
+    "fn f(s: text) -> i64:\n    0\n\n" +
+    "fn g(x: i64) -> i64:\n    x\n\n" +
+    "fn h(x: i64, s: text) -> i64:\n    x\n\n" +
+    "fn k(s: S) -> i64:\n    0\n\n" +
+    "fn fl(xs: [i64]) -> i64:\n    0\n\n" +
+    "fn ft(xs: [text]) -> i64:\n    0\n\n" +
+    "fn fo(s: text?) -> i64:\n    0\n\n" +
+    "fn og() -> text?:\n    nil\n\n" +
+    "fn oi() -> i64?:\n    nil\n\n" +
+    "fn os() -> S?:\n    nil\n\n" +
+    "fn ol() -> [i64]?:\n    nil\n\n" +
+    "fn otl() -> [text?]:\n    []\n\n"
+
+fn oap_receipt_lines(body: text, severity: TypecheckPassSeverity, want_errors: bool) -> [text]:
+    val src = oap_prelude() + "fn main():\n" + body
+    val module = parse_full_frontend(src, "oap.spl", "oap.spl", Logger(level: 0))
+    var hl = HirLowering.with_filename("oap.spl")
+    val hir = hl.lower_module(module)
+    val receipt = collect_module_typecheck_receipt_v1("oap", hir, severity)
+    if want_errors: receipt.errors else: receipt.warnings
+
+fn oap_tagged(lines: [text]) -> i64:
+    var n = 0
+    for e in lines:
+        if e.contains("E-OPTION-ARG"):
+            n = n + 1
+    n
+
+# E-OPTION-ARG warnings at Advisory (the default profile).
+fn oap_count(body: text) -> i64:
+    oap_tagged(oap_receipt_lines(body, TypecheckPassSeverity.Advisory, false))
+
+# E-OPTION-ARG errors under Deny.
+fn oap_deny_count(body: text) -> i64:
+    oap_tagged(oap_receipt_lines(body, TypecheckPassSeverity.Deny, true))
+
+fn oap_error_total(body: text) -> i64:
+    oap_receipt_lines(body, TypecheckPassSeverity.Advisory, true).len()
+
+fn oap_warning_total(body: text) -> i64:
+    oap_receipt_lines(body, TypecheckPassSeverity.Advisory, false).len()
+
+describe "E-OPTION-ARG: unguarded optional value into a plain parameter":
+    # Reproducing case (bug shape: `text?` local reaches a `text` param).
+    it "text? local passed to a text param is reported at Advisory severity":
+        expect(oap_count("    val v: text? = og()\n    f(v)\n")).to_equal(1)
+
+    it "stage 1 is warning-level: Advisory adds no error":
+        expect(oap_error_total("    val v: text? = og()\n    f(v)\n")).to_equal(0)
+
+    it "under Deny it is an error":
+        expect(oap_deny_count("    val v: text? = og()\n    f(v)\n")).to_equal(1)
+
+    it "the message names the callee and the enclosing function":
+        var hit = false
+        for w in oap_receipt_lines("    val v: text? = og()\n    f(v)\n", TypecheckPassSeverity.Advisory, false):
+            if w.contains("E-OPTION-ARG") and w.contains("`f`") and w.contains("`main`") and w.contains("'text?'"):
+                hit = true
+        expect(hit).to_equal(true)
+
+    # Similar-pattern coverage.
+    it "text? call result passed directly to a text param is reported":
+        expect(oap_count("    f(og())\n")).to_equal(1)
+
+    it "i64? local passed to an i64 param is reported":
+        expect(oap_count("    val n: i64? = oi()\n    g(n)\n")).to_equal(1)
+
+    it "text? local passed as a named text arg is reported":
+        expect(oap_count("    val v: text? = og()\n    h(1, s: v)\n")).to_equal(1)
+
+    it "S? call result passed to an S struct param is reported":
+        expect(oap_count("    k(os())\n")).to_equal(1)
+
+    it "[i64]? call result passed to an [i64] param is reported":
+        expect(oap_count("    fl(ol())\n")).to_equal(1)
+
+    # Presence-guarded forms (flow-sensitive narrowing) stay clean.
+    it "after `if not v.?: return` the local is accepted":
+        expect(oap_warning_total("    val v: text? = og()\n    if not v.?:\n        return\n    f(v)\n")).to_equal(0)
+
+    it "inside `if v.?:` the local is accepted":
+        expect(oap_warning_total("    val v: text? = og()\n    if v.?:\n        f(v)\n")).to_equal(0)
+
+    it "after `if v.is_none(): return` the local is accepted":
+        expect(oap_warning_total("    val v: text? = og()\n    if v.is_none():\n        return\n    f(v)\n")).to_equal(0)
+
+    it "after `if v == nil: return` the local is accepted":
+        expect(oap_warning_total("    val v: text? = og()\n    if v == nil:\n        return\n    f(v)\n")).to_equal(0)
+
+    it "the `if val` binding is accepted":
+        expect(oap_warning_total("    val v = og()\n    if val s = v:\n        f(s)\n")).to_equal(0)
+
+    it "a `??` default is accepted":
+        expect(oap_warning_total("    f(og() ?? \"\")\n")).to_equal(0)
+
+    it "an explicit unwrap is accepted":
+        expect(oap_warning_total("    f(og().unwrap())\n")).to_equal(0)
+
+    it "an optional value to an optional param is accepted":
+        expect(oap_warning_total("    fo(og())\n")).to_equal(0)
+
+    # Shapes that are never narrowed are not classified (no false E-OPTION-ARG).
+    it "a guarded var local is not classified":
+        expect(oap_count("    var v: text? = og()\n    if v.?:\n        f(v)\n")).to_equal(0)
+
+    it "a nested [text?] into [text] mismatch is not classified":
+        expect(oap_count("    ft(otl())\n")).to_equal(0)
+
+    # No severity change for unrelated mismatches.
+    it "ordinary int-to-text mismatch stays at pass severity (Advisory: nothing)":
+        expect(oap_warning_total("    f(1)\n") + oap_error_total("    f(1)\n")).to_equal(0)
