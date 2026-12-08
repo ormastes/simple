@@ -20,3 +20,11 @@ positive value, long leading-zero input, overflow, invalid characters,
 signs and zero. It must run with the actual installed compiler. Attempt 5
 does not qualify the pending SDN facade repair or any SDK functionality.
 Attempt 6 is the remaining bounded full bootstrap repair cycle.
+
+The focused pre-attempt-6 scan of compiler/CLI/common source found one
+additional exact match text.to_i64() pattern in
+object_handoff_link_bridge_v1.spl. Its strict signed integer reader now
+uses the checked conversion with signed i64 bounds and normalized digits.
+The existing linker transport round-trip spec asserts max, leading zeros,
+overflow on both signed boundaries, a sign without digits and nondigits.
+This is preventive source review, not an observed second compiler failure.
