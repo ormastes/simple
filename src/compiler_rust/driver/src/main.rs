@@ -1972,13 +1972,19 @@ fn handle_file_execution(
     // Assume it's a file to run
     let requested_path = PathBuf::from(first);
     if let Some(path) = resolve_existing_input_path(&requested_path) {
-        let (target, program_args) = match parse_file_execution_options(args) {
+        let (target, program_args, link_libs) = match parse_file_execution_options(args) {
             Ok(parsed) => parsed,
             Err(error) => {
                 eprintln!("error: {}", error);
                 return 1;
             }
         };
+        for lib in &link_libs {
+            if let Err(err) = simple_compiler::register_linked_library(lib) {
+                eprintln!("error: {}", err);
+                return 1;
+            }
+        }
 
         // Prepend the file path as argv[0]
         let mut full_args = vec![path.to_string_lossy().to_string()];
@@ -1999,9 +2005,10 @@ fn handle_file_execution(
     }
 }
 
-fn parse_file_execution_options(args: &[String]) -> Result<(Option<Target>, Vec<String>), String> {
+fn parse_file_execution_options(args: &[String]) -> Result<(Option<Target>, Vec<String>, Vec<String>), String> {
     let mut target = None;
     let mut program_args = Vec::new();
+    let mut link_libs = Vec::new();
     let mut pass_through = false;
     let mut i = 1;
 
@@ -2033,13 +2040,29 @@ fn parse_file_execution_options(args: &[String]) -> Result<(Option<Target>, Vec<
                 i += 1;
                 continue;
             }
+            if arg == "--link" {
+                if i + 1 >= args.len() {
+                    return Err("--link requires a shared library path".to_string());
+                }
+                link_libs.push(args[i + 1].clone());
+                i += 2;
+                continue;
+            }
+            if let Some(value) = arg.strip_prefix("--link=") {
+                if value.is_empty() {
+                    return Err("--link= requires a non-empty shared library path".to_string());
+                }
+                link_libs.push(value.to_string());
+                i += 1;
+                continue;
+            }
         }
 
         program_args.push(arg.clone());
         i += 1;
     }
 
-    Ok((target, program_args))
+    Ok((target, program_args, link_libs))
 }
 
 #[cfg(test)]

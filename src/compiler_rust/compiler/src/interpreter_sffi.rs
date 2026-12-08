@@ -742,7 +742,11 @@ unsafe extern "C" fn interp_call_handler(
                     impl_methods,
                 ),
             }
-        } else if name.starts_with("rt_") || name.starts_with("spl_") || interp_call_uses_extern_dispatch(name) {
+        } else if name.starts_with("rt_")
+            || name.starts_with("spl_")
+            || interp_call_uses_extern_dispatch(name)
+            || crate::interpreter::interpreter_extern::dynamic_sffi::has_linked_library_symbol(name)
+        {
             // Extern declarations routed through InterpCall by the hybrid
             // transform (e.g. JIT-unresolvable rt_torch_* in torch-less
             // builds) dispatch to the interpreter's extern handlers.

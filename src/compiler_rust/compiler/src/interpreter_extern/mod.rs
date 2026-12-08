@@ -1198,6 +1198,7 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_cuda_memset", gpu::rt_cuda_memset_fn);
     insert_simple!("rt_cuda_stream_create", gpu::rt_cuda_stream_create_fn);
     insert_simple!("rt_cuda_stream_destroy", gpu::rt_cuda_stream_destroy_fn);
+    insert_simple!("rt_cuda_stream_synchronize", gpu::rt_cuda_stream_synchronize_fn);
     insert_simple!("rt_cuda_memset_d32", gpu::rt_cuda_memset_d32_fn);
     insert_simple!("rt_cuda_module_get_function", gpu::rt_cuda_module_get_function_fn);
     insert_simple!("rt_cuda_module_load_data", gpu::rt_cuda_module_load_data_fn);

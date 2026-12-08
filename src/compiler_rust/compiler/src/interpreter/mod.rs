@@ -280,3 +280,4 @@ pub use interpreter_extern::env_sffi::clear_env_sffi_registry;
 pub use interpreter_extern::error_sffi::clear_error_sffi_registry;
 pub use interpreter_extern::span_sffi::clear_span_sffi_registry;
 pub use interpreter_extern::concurrency::clear_concurrency_registries;
+pub use interpreter_extern::dynamic_sffi::{clear_linked_libraries, register_linked_library};
