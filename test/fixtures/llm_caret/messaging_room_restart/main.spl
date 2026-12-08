@@ -4,9 +4,14 @@ use app.llm_caret.messaging.domain.model.*
 use app.llm_caret.messaging.domain.receipt.{ReceiptState, ReceiptEvidence}
 use app.llm_caret.messaging.application.room_service.{RoomMembership}
 use std.io_runtime.{get_args}
-use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_create_exclusive, file_fsync, directory_fsync, file_read_regular_no_follow_bounded, file_is_regular_no_follow}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_create_exclusive, file_fsync, directory_fsync, file_read_regular_no_follow_bounded, file_read_regular_no_follow_bounded_bytes, file_is_regular_no_follow}
 use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
 use std.nogc_sync_mut.io.crypto_sffi.random_hex
+use std.nogc_sync_mut.sffi.fs.{io_file_open, io_file_close}
+use std.nogc_sync_mut.sffi.descriptor_write.{io_file_write, io_file_write_all}
+use std.nogc_sync_mut.io.file_text_session.{FileTextSession, file_default_text_codec}
+use std.nogc_sync_mut.io.external_text_io.{io_text_error_message}
+use std.io.types.{FileMode}
 
 fn room() -> Room:
     Room(room_id: messaging_id("room", "restart-room"), workspace_id: messaging_id("workspace", "fixture-workspace"),
@@ -30,13 +35,47 @@ fn owned(root: text, token: text) -> bool:
     val found = file_read_regular_no_follow_bounded(root + "/fixture-owner", 4096)
     found.is_ok() and found.unwrap() == marker(root, token) and file_is_regular_no_follow(root + "/room.db")
 
+fn descriptor_controls(root: text) -> i64:
+    val path = root + "/descriptor-binary"
+    val fd = io_file_open(path, 1)
+    if fd < 0: return 44
+    if not io_file_write_all(fd, [65u8, 0u8, 255u8]):
+        io_file_close(fd)
+        return 45
+    if io_file_write(fd, [66u8, 67u8]) != 2:
+        io_file_close(fd)
+        return 46
+    if not io_file_close(fd): return 47
+    val bytes = file_read_regular_no_follow_bounded_bytes(path, 16)
+    if bytes.is_err() or bytes.unwrap() != [65u8, 0u8, 255u8, 66u8, 67u8]: return 48
+    val codec = file_default_text_codec()
+    if codec.is_err(): return 49
+    val text_path = root + "/descriptor-text"
+    val first = FileTextSession.write_file(text_path, "first\n", FileMode.Append, codec.unwrap())
+    if first.is_err():
+        print "APPEND_ERROR=" + io_text_error_message(first.unwrap_err())
+        return 50
+    val second = FileTextSession.write_file(text_path, "second\n", FileMode.Append, codec.unwrap())
+    if second.is_err():
+        print "APPEND_ERROR=" + io_text_error_message(second.unwrap_err())
+        return 51
+    val reopened = file_read_regular_no_follow_bounded(text_path, 64)
+    if reopened.is_err() or reopened.unwrap() != "first\nsecond\n": return 52
+    print "PASS generic descriptor and packed text append controls"
+    0
+
 fn start(root: text) -> i64:
+    val checked = descriptor_controls(root)
+    if checked != 0: return checked
     val opened = PureSqlMessagingStore.open(root + "/room.db")
     if opened.is_err():
         print "OPEN_ERROR=" + opened.unwrap_err()
         return 11
     var store = opened.unwrap()
-    if not store.create_room(room()).ok: return 12
+    val created = store.create_room(room())
+    if not created.ok:
+        print "CREATE_ROOM_ERROR=" + created.error
+        return 12
     if not store.put_membership(RoomMembership(room_id: "restart-room", identity_id: "alice", role: "owner", joined_at: 10)).ok: return 13
     if not store.put_membership(RoomMembership(room_id: "restart-room", identity_id: "bob", role: "member", joined_at: 10)).ok: return 14
     val appended = store.append_message(message("alice-1", "alice", "hello", ""), "request-alice")
