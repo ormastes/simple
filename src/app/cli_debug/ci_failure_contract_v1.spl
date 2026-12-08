@@ -20,6 +20,7 @@ pub enum CiOutcomeV1:
     AssertAbort
     Timeout
     LaunchFailed
+    Crash
 
 pub struct CiRawExitV1:
     exit_code: i64
@@ -101,6 +102,7 @@ pub fn ci_exit_code_v1(outcome: CiOutcomeV1) -> i64:
         case CiOutcomeV1.AssertAbort: 134
         case CiOutcomeV1.Timeout: 124
         case CiOutcomeV1.LaunchFailed: 125
+        case CiOutcomeV1.Crash: 1
 
 fn _outcome_text_v1(outcome: CiOutcomeV1) -> text:
     match outcome:
@@ -108,6 +110,7 @@ fn _outcome_text_v1(outcome: CiOutcomeV1) -> text:
         case CiOutcomeV1.AssertAbort: "assert_abort"
         case CiOutcomeV1.Timeout: "timeout"
         case CiOutcomeV1.LaunchFailed: "launch_failed"
+        case CiOutcomeV1.Crash: "crash"
 
 # Owner default: broker-qualified `<daemon>/<sid>#<stopgen>` when provided,
 # otherwise the local id.
@@ -229,6 +232,11 @@ pub fn ci_finish_v1<S: CiArtifactSinkV1>(sink: S, identity: CiRunIdentityV1, lat
     ci_finish_started_v1(sink, identity, ci_start_unknown_v1(), latch, journal, dump, drain_deadline_ns, now_ns)
 
 pub fn ci_finish_started_v1<S: CiArtifactSinkV1>(sink: S, identity: CiRunIdentityV1, start: CiStartV1, latch: CiFailureLatchV1, journal: OutputJournalV1, dump: CiDumpStatusV1, drain_deadline_ns: i64, now_ns: i64) -> CiFinishResultV1:
+    ci_finish_started_errors_v1(sink, identity, start, latch, journal, dump, drain_deadline_ns, now_ns, [])
+
+# Same as ci_finish_started_v1, but carries reporter errors recorded before the
+# finish (e.g. a failed starting status.json) into the final status and result.
+pub fn ci_finish_started_errors_v1<S: CiArtifactSinkV1>(sink: S, identity: CiRunIdentityV1, start: CiStartV1, latch: CiFailureLatchV1, journal: OutputJournalV1, dump: CiDumpStatusV1, drain_deadline_ns: i64, now_ns: i64, prior_errors: [text]) -> CiFinishResultV1:
     var w = sink
     val first = latch.first()
     var outcome = CiOutcomeV1.Pass
@@ -241,7 +249,7 @@ pub fn ci_finish_started_v1<S: CiArtifactSinkV1>(sink: S, identity: CiRunIdentit
         capture = "truncated"
     else if now_ns > drain_deadline_ns:
         capture = "incomplete"
-    var reporter_errors: [text] = []
+    var reporter_errors: [text] = prior_errors
     var artifacts: [text] = []
     var error_written = false
     if first.is_some():
