@@ -1,0 +1,270 @@
+# Shared Test Runner Inventory, Image Pinning & Private Worker Overlay (Carbon Phase 5B).
+#
+# Design: doc/05_design/compiler/memory/carbon_compiler_runner_memory_design_v1.md §4
+#
+# Parent scheduler shares immutable generation-pinned test inventory rows,
+# compiled test image artifacts, and immutable fixture templates across workers by
+# reference and ID, while keeping per-worker mutable fixture dirs, coverage
+# counters, and stdout budgets in private `TestWorkerPrivateOverlayV1` records.
+# Worker completion, cancellation, or crash retires pins unconditionally before
+# unpinned generation eviction runs.
+
+# reason: scalar generation tag for immutable test case reference row
+@allow(primitive_api)
+pub struct TestInventoryCaseRefV1:
+    case_id: text
+    suite_path: text
+    image_digest: text
+    fixture_template_id: text
+    generation: i64
+
+# reason: compiled test image size and generation metadata
+@allow(primitive_api)
+pub struct TestImageArtifactV1:
+    image_digest: text
+    binary_path: text
+    size_bytes: i64
+    generation: i64
+
+# reason: immutable fixture template byte size and generation metadata
+@allow(primitive_api)
+pub struct TestFixtureTemplateV1:
+    template_id: text
+    content_digest: text
+    backing_path: text
+    size_bytes: i64
+    generation: i64
+
+# reason: per-worker private mutable state and active generation lease metrics
+@allow(primitive_api)
+pub struct TestWorkerPrivateOverlayV1:
+    worker_id: text
+    generation: i64
+    assigned_case_ids: [text]
+    mutable_fixture_dir: text
+    coverage_counter_bytes: i64
+    stdout_bytes: i64
+    active_pins: i64
+    lease_id: i64
+
+# reason: parent-owned shared test inventory store and eviction/dedup counters
+@allow(primitive_api)
+pub struct TestRunnerSharedInventoryV1:
+    generations: Dict<text, [TestInventoryCaseRefV1]>
+    latest_generation: i64
+    images: Dict<text, TestImageArtifactV1>
+    fixtures: Dict<text, TestFixtureTemplateV1>
+    pin_counts: Dict<text, i64>
+    evictions: i64
+    active_workers: Dict<text, TestWorkerPrivateOverlayV1>
+    next_lease_id: i64
+    total_case_copies_avoided: i64
+
+# reason: worker pin outcome boolean paired with updated inventory and private overlay
+@allow(primitive_api)
+pub struct TestWorkerPinResultV1:
+    ok: bool
+    error: text
+    inventory: TestRunnerSharedInventoryV1
+    overlay: TestWorkerPrivateOverlayV1
+
+fn _tsi_gen_key(generation: i64) -> text:
+    "{generation}"
+
+fn _tsi_empty_overlay(worker_id: text) -> TestWorkerPrivateOverlayV1:
+    TestWorkerPrivateOverlayV1(
+        worker_id: worker_id,
+        generation: 0,
+        assigned_case_ids: [],
+        mutable_fixture_dir: "",
+        coverage_counter_bytes: 0,
+        stdout_bytes: 0,
+        active_pins: 0,
+        lease_id: 0
+    )
+
+pub fn test_shared_inventory_new_v1() -> TestRunnerSharedInventoryV1:
+    TestRunnerSharedInventoryV1(
+        generations: {},
+        latest_generation: 0,
+        images: {},
+        fixtures: {},
+        pin_counts: {},
+        evictions: 0,
+        active_workers: {},
+        next_lease_id: 1,
+        total_case_copies_avoided: 0
+    )
+
+# reason: integer generation identifier for publishing an immutable test generation
+@allow(primitive_api)
+pub fn test_shared_inventory_publish_gen_v1(
+    inv: TestRunnerSharedInventoryV1,
+    generation: i64,
+    cases: [TestInventoryCaseRefV1],
+    imgs: [TestImageArtifactV1],
+    fixts: [TestFixtureTemplateV1]
+) -> Result<TestRunnerSharedInventoryV1, text>:
+    if generation <= 0:
+        return Err("invalid-test-generation")
+    if cases.len() == 0:
+        return Err("empty-test-generation")
+    val gkey = _tsi_gen_key(generation)
+    if inv.generations.contains_key(gkey):
+        return Err("generation-already-exists")
+    var out = inv
+    var img_map: Dict<text, bool> = {}
+    for im in imgs:
+        if im.image_digest == "":
+            return Err("empty-image-digest")
+        out.images[im.image_digest] = im
+        img_map[im.image_digest] = true
+    var fix_map: Dict<text, bool> = {}
+    for fx in fixts:
+        if fx.template_id == "":
+            return Err("empty-fixture-template-id")
+        out.fixtures[fx.template_id] = fx
+        fix_map[fx.template_id] = true
+    for c in cases:
+        if c.case_id == "":
+            return Err("empty-case-id")
+        if c.image_digest != "" and not out.images.contains_key(c.image_digest):
+            return Err("missing-image-artifact")
+        if c.fixture_template_id != "" and not out.fixtures.contains_key(c.fixture_template_id):
+            return Err("missing-fixture-template")
+    out.generations[gkey] = cases
+    out.pin_counts[gkey] = 0
+    if generation > out.latest_generation:
+        out.latest_generation = generation
+    Ok(out)
+
+# reason: integer generation identifier for pinning test inventory onto a worker
+@allow(primitive_api)
+pub fn test_shared_inventory_pin_worker_v1(
+    inv: TestRunnerSharedInventoryV1,
+    worker_id: text,
+    generation: i64,
+    assigned_case_ids: [text],
+    mutable_fixture_dir: text
+) -> TestWorkerPinResultV1:
+    if worker_id == "" or mutable_fixture_dir == "":
+        return TestWorkerPinResultV1(
+            ok: false, error: "invalid-worker-arguments",
+            inventory: inv, overlay: _tsi_empty_overlay(worker_id))
+    if inv.active_workers.contains_key(worker_id):
+        return TestWorkerPinResultV1(
+            ok: false, error: "worker-already-pinned",
+            inventory: inv, overlay: _tsi_empty_overlay(worker_id))
+    val gkey = _tsi_gen_key(generation)
+    if not inv.generations.contains_key(gkey):
+        return TestWorkerPinResultV1(
+            ok: false, error: "generation-not-found",
+            inventory: inv, overlay: _tsi_empty_overlay(worker_id))
+    val gen_cases = inv.generations[gkey]
+    var valid_ids: Dict<text, bool> = {}
+    for c in gen_cases:
+        valid_ids[c.case_id] = true
+    for cid in assigned_case_ids:
+        if not valid_ids.contains_key(cid):
+            return TestWorkerPinResultV1(
+                ok: false, error: "unknown-case-id",
+                inventory: inv, overlay: _tsi_empty_overlay(worker_id))
+    var out = inv
+    val cur_pins = out.pin_counts.get(gkey) ?? 0
+    val lease = out.next_lease_id
+    out.next_lease_id = out.next_lease_id + 1
+    out.pin_counts[gkey] = cur_pins + 1
+    out.total_case_copies_avoided = out.total_case_copies_avoided + assigned_case_ids.len()
+    val overlay = TestWorkerPrivateOverlayV1(
+        worker_id: worker_id,
+        generation: generation,
+        assigned_case_ids: assigned_case_ids,
+        mutable_fixture_dir: mutable_fixture_dir,
+        coverage_counter_bytes: 0,
+        stdout_bytes: 0,
+        active_pins: 1,
+        lease_id: lease
+    )
+    out.active_workers[worker_id] = overlay
+    TestWorkerPinResultV1(ok: true, error: "", inventory: out, overlay: overlay)
+
+# reason: scalar coverage and stdout byte counters updated in worker private overlay
+@allow(primitive_api)
+pub fn test_shared_inventory_update_worker_outputs_v1(
+    inv: TestRunnerSharedInventoryV1,
+    worker_id: text,
+    coverage_counter_bytes: i64,
+    stdout_bytes: i64
+) -> TestRunnerSharedInventoryV1:
+    if not inv.active_workers.contains_key(worker_id):
+        return inv
+    var out = inv
+    val cur = out.active_workers[worker_id]
+    out.active_workers[worker_id] = TestWorkerPrivateOverlayV1(
+        worker_id: cur.worker_id,
+        generation: cur.generation,
+        assigned_case_ids: cur.assigned_case_ids,
+        mutable_fixture_dir: cur.mutable_fixture_dir,
+        coverage_counter_bytes: if coverage_counter_bytes >= 0: coverage_counter_bytes else: cur.coverage_counter_bytes,
+        stdout_bytes: if stdout_bytes >= 0: stdout_bytes else: cur.stdout_bytes,
+        active_pins: cur.active_pins,
+        lease_id: cur.lease_id
+    )
+    out
+
+pub fn test_shared_inventory_retire_worker_v1(
+    inv: TestRunnerSharedInventoryV1,
+    worker_id: text
+) -> Result<TestRunnerSharedInventoryV1, text>:
+    if not inv.active_workers.contains_key(worker_id):
+        return Err("unknown-worker")
+    var out = inv
+    val ov = out.active_workers[worker_id]
+    val gkey = _tsi_gen_key(ov.generation)
+    val pins = out.pin_counts.get(gkey) ?? 0
+    val next_pins = if pins > 0: pins - 1 else: 0
+    out.pin_counts[gkey] = next_pins
+    out.active_workers.remove(worker_id)
+    Ok(out)
+
+# reason: boolean retention policy controls pruning of non-latest unpinned generations
+@allow(primitive_api)
+pub fn test_shared_inventory_evict_unpinned_v1(
+    inv: TestRunnerSharedInventoryV1,
+    keep_latest_only: bool
+) -> TestRunnerSharedInventoryV1:
+    var out = inv
+    val latest_key = _tsi_gen_key(out.latest_generation)
+    var to_evict: [text] = []
+    for gkey in out.generations.keys():
+        val pins = out.pin_counts.get(gkey) ?? 0
+        val is_latest = gkey == latest_key
+        if pins == 0 and (keep_latest_only and not is_latest):
+            to_evict.push(gkey)
+    for gkey in to_evict:
+        out.generations.remove(gkey)
+        out.pin_counts.remove(gkey)
+        out.evictions = out.evictions + 1
+    out
+
+pub fn test_shared_inventory_stats_sdn_v1(inv: TestRunnerSharedInventoryV1) -> text:
+    var total_pins = 0
+    for k in inv.pin_counts.keys():
+        total_pins = total_pins + inv.pin_counts[k]
+    var lines: [text] = [
+        "test_shared_inventory:",
+        "  latest_generation: {inv.latest_generation}",
+        "  resident_generations: {inv.generations.keys().len()}",
+        "  active_workers: {inv.active_workers.keys().len()}",
+        "  active_pins: {total_pins}",
+        "  evictions: {inv.evictions}",
+        "  total_case_copies_avoided: {inv.total_case_copies_avoided}"
+    ]
+    lines.join("\n")
+
+export TestInventoryCaseRefV1, TestImageArtifactV1, TestFixtureTemplateV1
+export TestWorkerPrivateOverlayV1, TestRunnerSharedInventoryV1, TestWorkerPinResultV1
+export test_shared_inventory_new_v1, test_shared_inventory_publish_gen_v1
+export test_shared_inventory_pin_worker_v1, test_shared_inventory_update_worker_outputs_v1
+export test_shared_inventory_retire_worker_v1, test_shared_inventory_evict_unpinned_v1
+export test_shared_inventory_stats_sdn_v1

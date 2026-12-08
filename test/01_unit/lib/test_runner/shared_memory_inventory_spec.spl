@@ -1,0 +1,109 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-MEM-013
+# @cover src/lib/nogc_sync_mut/test_runner/shared_memory_inventory_v1.spl 80%
+# @cover src/compiler/20.hir/frozen_provider_mmap_v1.spl 80%
+"""
+# Shared TestRunner Inventory & FPT1 Mmap View Bridge
+
+**Category:** Lib / Compiler HIR
+**Design:** doc/05_design/compiler/memory/carbon_compiler_runner_memory_design_v1.md
+**Plan:** doc/03_plan/compiler/memory/carbon_compiler_runner_memory_plan_2026-12-07.md
+
+Verifies generation-pinned test inventory sharing without payload copies,
+pin-protected unpinned eviction, worker retirement/crash cleanup, and
+fail-closed FPT1 magic validation over PersistentMappedFileViewV1.
+"""
+use std.spec.step
+use std.spec.{describe, it, assert_equal, assert_true, assert_false}
+use std.nogc_sync_mut.test_runner.shared_memory_inventory_v1.{
+    TestInventoryCaseRefV1, TestImageArtifactV1, TestFixtureTemplateV1,
+    test_shared_inventory_new_v1, test_shared_inventory_publish_gen_v1,
+    test_shared_inventory_pin_worker_v1, test_shared_inventory_update_worker_outputs_v1,
+    test_shared_inventory_retire_worker_v1, test_shared_inventory_evict_unpinned_v1,
+    test_shared_inventory_stats_sdn_v1}
+use std.nogc_sync_mut.io.read_only_file_view.{
+    PersistentMappedFileViewV1, ReadOnlyFileViewErrorV1}
+use compiler.hir.frozen_provider_mmap_v1.{
+    FPT1_MAGIC_U32_LE_V1, FPT1_MIN_BACKING_BYTES_V1,
+    frozen_provider_mmap_port_custom_v1,
+    frozen_provider_mmap_attach_v1, frozen_provider_mmap_read_slice_v1,
+    frozen_provider_mmap_detach_v1, frozen_provider_mmap_stats_sdn_v1}
+
+var _mock_closed_count: i64 = 0
+var _mock_magic: i64 = 0
+
+fn _mock_open(root: text, rel: text) -> Result<PersistentMappedFileViewV1, ReadOnlyFileViewErrorV1>:
+    if rel == "missing.fpt":
+        return Err(ReadOnlyFileViewErrorV1.open_failed)
+    Ok(PersistentMappedFileViewV1(map_handle: 11, size: 128, open: true))
+
+fn _mock_size(view: PersistentMappedFileViewV1) -> i64:
+    view.size
+
+fn _mock_u32(view: PersistentMappedFileViewV1, off: u64) -> Result<i64, ReadOnlyFileViewErrorV1>:
+    Ok(_mock_magic)
+
+fn _mock_slice(view: PersistentMappedFileViewV1, off: u64, len: u64) -> Result<[u8], ReadOnlyFileViewErrorV1>:
+    var out: [u8] = []
+    var i: u64 = 0u64
+    while i < len:
+        out.push(65u8)
+        i = i + 1u64
+    Ok(out)
+
+fn _mock_close(view: PersistentMappedFileViewV1) -> bool:
+    _mock_closed_count = _mock_closed_count + 1
+    true
+
+describe "TestRunnerSharedInventoryV1 and FrozenProviderMmapV1":
+    it "pins generations across workers, protects pinned eviction, and checks FPT1 magic fail-closed":
+        step("Publish generation 1 & 2 test images and fixture templates"):
+            var inv = test_shared_inventory_new_v1()
+            val imgs = [TestImageArtifactV1(image_digest: "img-a", binary_path: "build/test/a.bin", size_bytes: 4096, generation: 1)]
+            val fixts = [TestFixtureTemplateV1(template_id: "fix-1", content_digest: "sha-f1", backing_path: "test/fixtures/f1", size_bytes: 1024, generation: 1)]
+            val cases1 = [TestInventoryCaseRefV1(case_id: "c1", suite_path: "a_spec.spl", image_digest: "img-a", fixture_template_id: "fix-1", generation: 1)]
+            val cases2 = [TestInventoryCaseRefV1(case_id: "c1", suite_path: "a_spec.spl", image_digest: "img-a", fixture_template_id: "fix-1", generation: 2)]
+            val pub1 = test_shared_inventory_publish_gen_v1(inv, 1, cases1, imgs, fixts)
+            assert_true(pub1.is_ok())
+            inv = pub1.unwrap()
+
+            val p1 = test_shared_inventory_pin_worker_v1(inv, "worker-1", 1, ["c1"], "tmp/w1")
+            assert_true(p1.ok)
+            inv = p1.inventory
+            inv = test_shared_inventory_update_worker_outputs_v1(inv, "worker-1", 512, 128)
+
+            val pub2 = test_shared_inventory_publish_gen_v1(inv, 2, cases2, imgs, fixts)
+            assert_true(pub2.is_ok())
+            inv = pub2.unwrap()
+
+        step("Verify pinned generation 1 survives unpinned eviction until worker retires"):
+            inv = test_shared_inventory_evict_unpinned_v1(inv, true)
+            assert_equal(inv.evictions, 0)
+            assert_true(inv.generations.contains_key("1"))
+
+            val ret = test_shared_inventory_retire_worker_v1(inv, "worker-1")
+            assert_true(ret.is_ok())
+            inv = test_shared_inventory_evict_unpinned_v1(ret.unwrap(), true)
+            assert_equal(inv.evictions, 1)
+            assert_false(inv.generations.contains_key("1"))
+            val sdn = test_shared_inventory_stats_sdn_v1(inv)
+            assert_true(sdn.contains("total_case_copies_avoided: 1"))
+
+        step("Verify fail-closed FPT1 magic rejection and valid slice read on mmap bridge"):
+            _mock_closed_count = 0
+            _mock_magic = 12345
+            val port = frozen_provider_mmap_port_custom_v1(_mock_open, _mock_size, _mock_u32, _mock_slice, _mock_close)
+            val bad = frozen_provider_mmap_attach_v1(port, "build/cas", "providers/bad.fpt", "core.io", 1, "sha-bad")
+            assert_false(bad.ok)
+            assert_equal(_mock_closed_count, 1)
+
+            _mock_magic = FPT1_MAGIC_U32_LE_V1
+            val good = frozen_provider_mmap_attach_v1(port, "build/cas", "providers/good.fpt", "core.io", 1, "sha-good")
+            assert_true(good.ok)
+            assert_true(good.handle.mapped_size >= FPT1_MIN_BACKING_BYTES_V1)
+            val rd = frozen_provider_mmap_read_slice_v1(port, good.handle, 0u64, 4u64)
+            assert_true(rd.ok)
+            assert_equal(rd.bytes.len(), 4)
+            val detached = frozen_provider_mmap_detach_v1(port, good.handle)
+            assert_false(detached.open)
+            assert_true(frozen_provider_mmap_stats_sdn_v1(detached).contains("frozen_provider_mmap:"))

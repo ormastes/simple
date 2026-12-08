@@ -1,0 +1,117 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-MEM-015
+# @cover src/compiler/80.driver/driver_build/memory_qualification_receipt_v1.spl 80%
+"""
+# Driver Activation Policy & Carbon peer-qualification-v2 Memory Receipt
+
+**Category:** Compiler / Driver
+**Design:** doc/05_design/compiler/memory/carbon_compiler_runner_memory_design_v1.md
+**Plan:** doc/03_plan/compiler/memory/carbon_compiler_runner_memory_plan_2026-12-07.md
+
+Verifies Phase 2 default-activation safety gating (`evaluate_driver_memory_activation_v1`),
+fail-closed 4-axis Carbon qualification adjudication (`adjudicate_carbon_memory_qual_v1`),
+and explicit `null` + `unavailable_reason` serialization in `peer-qualification-v2` SDN.
+"""
+use std.spec.step
+use std.spec.{describe, it, assert_equal, assert_true, assert_false}
+use compiler.driver.driver_build.memory_qualification_receipt_v1.{
+    CarbonMemoryQualSampleV1,
+    evaluate_driver_memory_activation_v1,
+    carbon_memory_qual_thresholds_default_v1,
+    adjudicate_carbon_memory_qual_v1,
+    carbon_memory_qual_to_peer_v2_sdn_v1}
+
+describe "DriverMemoryActivationPolicyV1 and peer-qualification-v2":
+    it "enforces fail-closed Phase 2 readiness and emits null for missing counters":
+        step("Block Stage-3 default readiness when any safety invariant is violated"):
+            val not_flagged = evaluate_driver_memory_activation_v1(false, true, 0, 0, 0)
+            assert_false(not_flagged.stage3_default_ready)
+            val leaked = evaluate_driver_memory_activation_v1(true, true, 1, 0, 0)
+            assert_false(leaked.stage3_default_ready)
+            val ready = evaluate_driver_memory_activation_v1(true, true, 0, 0, 0)
+            assert_true(ready.stage3_default_ready)
+            assert_equal(ready.mode_name, "default-ready")
+
+        step("Adjudicate PASS sample under Carbon control host thresholds"):
+            val th = carbon_memory_qual_thresholds_default_v1()
+            val pass_sample = CarbonMemoryQualSampleV1(
+                workload_id: "test_runner_260",
+                release_sha: "abc123",
+                diagnostics_match: true,
+                outputs_match: true,
+                corrupt_rejected: true,
+                baseline_p50_ms: 1000,
+                candidate_p50_ms: 1015,
+                baseline_p95_ms: 1400,
+                candidate_p95_ms: 1440,
+                warm_lib_build_ms: 340,
+                closure_peak_mib: 5120,
+                closure_peak_available: true,
+                closure_peak_unavailable_reason: "",
+                post_batch_live_mir: 0,
+                leaked_pins: 0,
+                payload_writes_on_hit: 0,
+                steady_state_block_growth_bytes: 0,
+                worker_pss_reduction_pct: 93,
+                worker_pss_available: true,
+                worker_pss_unavailable_reason: ""
+            )
+            val pv = adjudicate_carbon_memory_qual_v1(pass_sample, th)
+            assert_equal(pv.overall_verdict, "pass")
+            assert_true(pv.p50_delta_bps == 150)
+
+        step("Fail threshold breaches and emit null on unavailable RSS counters"):
+            val th = carbon_memory_qual_thresholds_default_v1()
+            val ready = evaluate_driver_memory_activation_v1(true, true, 0, 0, 0)
+            val fail_sample = CarbonMemoryQualSampleV1(
+                workload_id: "test_runner_260",
+                release_sha: "abc123",
+                diagnostics_match: true,
+                outputs_match: true,
+                corrupt_rejected: true,
+                baseline_p50_ms: 1000,
+                candidate_p50_ms: 1090,
+                baseline_p95_ms: 1400,
+                candidate_p95_ms: 1400,
+                warm_lib_build_ms: 400,
+                closure_peak_mib: 7200,
+                closure_peak_available: true,
+                closure_peak_unavailable_reason: "",
+                post_batch_live_mir: 0,
+                leaked_pins: 0,
+                payload_writes_on_hit: 1,
+                steady_state_block_growth_bytes: 0,
+                worker_pss_reduction_pct: 0,
+                worker_pss_available: false,
+                worker_pss_unavailable_reason: "smaps-rollup-unavailable"
+            )
+            val fv = adjudicate_carbon_memory_qual_v1(fail_sample, th)
+            assert_equal(fv.overall_verdict, "fail")
+
+            val unavail_sample = CarbonMemoryQualSampleV1(
+                workload_id: "test_runner_260",
+                release_sha: "abc123",
+                diagnostics_match: true,
+                outputs_match: true,
+                corrupt_rejected: true,
+                baseline_p50_ms: 1000,
+                candidate_p50_ms: 1000,
+                baseline_p95_ms: 1400,
+                candidate_p95_ms: 1400,
+                warm_lib_build_ms: 300,
+                closure_peak_mib: 0,
+                closure_peak_available: false,
+                closure_peak_unavailable_reason: "cgroup-memory-peak-unmeasured",
+                post_batch_live_mir: 0,
+                leaked_pins: 0,
+                payload_writes_on_hit: 0,
+                steady_state_block_growth_bytes: 0,
+                worker_pss_reduction_pct: 0,
+                worker_pss_available: false,
+                worker_pss_unavailable_reason: "smaps-rollup-unmeasured"
+            )
+            val uv = adjudicate_carbon_memory_qual_v1(unavail_sample, th)
+            assert_equal(uv.overall_verdict, "unavailable")
+            val sdn = carbon_memory_qual_to_peer_v2_sdn_v1(unavail_sample, uv, ready)
+            assert_true(sdn.contains("closure_peak_mib: null"))
+            assert_true(sdn.contains("cgroup-memory-peak-unmeasured"))

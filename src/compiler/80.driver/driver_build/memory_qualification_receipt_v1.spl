@@ -1,0 +1,245 @@
+# Phase 2 Activation Policy & Carbon peer-qualification-v2 Memory Adjudicator (Phases 2 & 6B).
+#
+# Design: doc/05_design/compiler/memory/carbon_compiler_runner_memory_design_v1.md §7
+#
+# Provides:
+#   1. Fail-closed Stage-3 default-enablement policy evaluator
+#      (`evaluate_driver_memory_activation_v1`) governing default activation of
+#      `SIMPLE_BATCH_MIR_RECLAIM=1` + `SIMPLE_BUILD_SESSION_END=1`.
+#   2. Pure `peer-qualification-v2` 4-axis adjudicator & SDN emitter
+#      (`adjudicate_carbon_memory_qual_v1`, `carbon_memory_qual_to_peer_v2_sdn_v1`)
+#      preserving explicit `null` + `unavailable_reason` whenever RSS or PSS
+#      counters are absent (never coercing missing metrics to zero).
+
+# reason: boolean activation flags and scalar leak counts for Stage-3 default gating
+@allow(primitive_api)
+pub struct DriverMemoryActivationPolicyV1:
+    batch_mir_reclaim_enabled: bool
+    build_session_end_enabled: bool
+    mode_name: text
+    stage3_default_ready: bool
+    blocking_reason: text
+
+# reason: numeric qualification limits calibrated on the Carbon control host
+@allow(primitive_api)
+pub struct CarbonMemoryQualThresholdsV1:
+    max_closure_peak_mib: i64
+    max_latency_regression_bps: i64
+    max_warm_lib_build_ms: i64
+    max_payload_writes_on_hit: i64
+    max_leaked_pins: i64
+    max_steady_state_block_growth: i64
+    max_post_batch_live_mir: i64
+
+# reason: telemetry sample carries raw timing, RSS, pin, and availability flags
+@allow(primitive_api)
+pub struct CarbonMemoryQualSampleV1:
+    workload_id: text
+    release_sha: text
+    diagnostics_match: bool
+    outputs_match: bool
+    corrupt_rejected: bool
+    baseline_p50_ms: i64
+    candidate_p50_ms: i64
+    baseline_p95_ms: i64
+    candidate_p95_ms: i64
+    warm_lib_build_ms: i64
+    closure_peak_mib: i64
+    closure_peak_available: bool
+    closure_peak_unavailable_reason: text
+    post_batch_live_mir: i64
+    leaked_pins: i64
+    payload_writes_on_hit: i64
+    steady_state_block_growth_bytes: i64
+    worker_pss_reduction_pct: i64
+    worker_pss_available: bool
+    worker_pss_unavailable_reason: text
+
+# reason: basis-point latency deltas alongside 4-axis verdict classification
+@allow(primitive_api)
+pub struct CarbonMemoryQualVerdictV1:
+    overall_verdict: text
+    correctness_verdict: text
+    latency_verdict: text
+    memory_verdict: text
+    storage_verdict: text
+    p50_delta_bps: i64
+    p95_delta_bps: i64
+    failure_reasons: [text]
+
+# reason: boolean flags and scalar residual leak counters for activation check
+@allow(primitive_api)
+pub fn evaluate_driver_memory_activation_v1(
+    reclaim_flag: bool,
+    session_end_flag: bool,
+    live_mir_after_run: i64,
+    escape_audit_failures: i64,
+    leaked_pins: i64
+) -> DriverMemoryActivationPolicyV1:
+    if not reclaim_flag or not session_end_flag:
+        return DriverMemoryActivationPolicyV1(
+            batch_mir_reclaim_enabled: reclaim_flag,
+            build_session_end_enabled: session_end_flag,
+            mode_name: "opt-in",
+            stage3_default_ready: false,
+            blocking_reason: "opt-in-flags-not-both-enabled"
+        )
+    if live_mir_after_run != 0:
+        return DriverMemoryActivationPolicyV1(
+            batch_mir_reclaim_enabled: reclaim_flag,
+            build_session_end_enabled: session_end_flag,
+            mode_name: "opt-in-blocked",
+            stage3_default_ready: false,
+            blocking_reason: "residual-live-mir-modules"
+        )
+    if escape_audit_failures != 0:
+        return DriverMemoryActivationPolicyV1(
+            batch_mir_reclaim_enabled: reclaim_flag,
+            build_session_end_enabled: session_end_flag,
+            mode_name: "opt-in-blocked",
+            stage3_default_ready: false,
+            blocking_reason: "cross-module-tag0-escape-failures"
+        )
+    if leaked_pins != 0:
+        return DriverMemoryActivationPolicyV1(
+            batch_mir_reclaim_enabled: reclaim_flag,
+            build_session_end_enabled: session_end_flag,
+            mode_name: "opt-in-blocked",
+            stage3_default_ready: false,
+            blocking_reason: "leaked-provider-or-object-pins"
+        )
+    DriverMemoryActivationPolicyV1(
+        batch_mir_reclaim_enabled: true,
+        build_session_end_enabled: true,
+        mode_name: "default-ready",
+        stage3_default_ready: true,
+        blocking_reason: ""
+    )
+
+pub fn carbon_memory_qual_thresholds_default_v1() -> CarbonMemoryQualThresholdsV1:
+    CarbonMemoryQualThresholdsV1(
+        max_closure_peak_mib: 6144,
+        max_latency_regression_bps: 500,
+        max_warm_lib_build_ms: 500,
+        max_payload_writes_on_hit: 0,
+        max_leaked_pins: 0,
+        max_steady_state_block_growth: 0,
+        max_post_batch_live_mir: 0
+    )
+
+fn _cmq_delta_bps(baseline: i64, candidate: i64) -> i64:
+    ((candidate - baseline) * 10000) / baseline
+
+pub fn adjudicate_carbon_memory_qual_v1(
+    sample: CarbonMemoryQualSampleV1,
+    thresholds: CarbonMemoryQualThresholdsV1
+) -> CarbonMemoryQualVerdictV1:
+    var failures: [text] = []
+
+    var corr = "pass"
+    if not sample.diagnostics_match or not sample.outputs_match or not sample.corrupt_rejected:
+        corr = "fail"
+        failures.push("correctness-parity-or-corruption-check-failed")
+
+    var lat = "pass"
+    var p50_bps = 0
+    var p95_bps = 0
+    if sample.baseline_p50_ms <= 0 or sample.baseline_p95_ms <= 0 or sample.candidate_p50_ms <= 0 or sample.candidate_p95_ms <= 0:
+        lat = "invalid"
+        failures.push("invalid-latency-baseline-or-candidate")
+    else:
+        p50_bps = _cmq_delta_bps(sample.baseline_p50_ms, sample.candidate_p50_ms)
+        p95_bps = _cmq_delta_bps(sample.baseline_p95_ms, sample.candidate_p95_ms)
+        if p50_bps > thresholds.max_latency_regression_bps:
+            lat = "fail"
+            failures.push("p50-regression-exceeds-budget")
+        if p95_bps > thresholds.max_latency_regression_bps:
+            lat = "fail"
+            failures.push("p95-regression-exceeds-budget")
+    if sample.warm_lib_build_ms < 0:
+        if lat == "pass":
+            lat = "unavailable"
+        failures.push("warm-lib-build-unavailable")
+    else if sample.warm_lib_build_ms > thresholds.max_warm_lib_build_ms:
+        lat = "fail"
+        failures.push("warm-lib-build-exceeds-500ms-gate")
+
+    var mem = "pass"
+    if not sample.closure_peak_available:
+        mem = "unavailable"
+        val rsn = if sample.closure_peak_unavailable_reason != "": sample.closure_peak_unavailable_reason else: "not-measured"
+        failures.push("closure-peak-unavailable:{rsn}")
+    else if sample.closure_peak_mib <= 0 or sample.closure_peak_mib > thresholds.max_closure_peak_mib:
+        mem = "fail"
+        failures.push("closure-peak-exceeds-budget")
+    if sample.post_batch_live_mir > thresholds.max_post_batch_live_mir or sample.post_batch_live_mir < 0:
+        mem = "fail"
+        failures.push("post-batch-live-mir-nonzero")
+    if sample.leaked_pins > thresholds.max_leaked_pins or sample.leaked_pins < 0:
+        mem = "fail"
+        failures.push("leaked-pins-nonzero")
+
+    var stor = "pass"
+    if sample.payload_writes_on_hit > thresholds.max_payload_writes_on_hit or sample.payload_writes_on_hit < 0:
+        stor = "fail"
+        failures.push("payload-writes-on-hit-nonzero")
+    if sample.steady_state_block_growth_bytes > thresholds.max_steady_state_block_growth or sample.steady_state_block_growth_bytes < 0:
+        stor = "fail"
+        failures.push("steady-state-block-growth-nonzero")
+
+    var overall = "pass"
+    if corr == "fail" or lat == "fail" or lat == "invalid" or mem == "fail" or stor == "fail":
+        overall = "fail"
+    else if lat == "unavailable" or mem == "unavailable":
+        overall = "unavailable"
+
+    CarbonMemoryQualVerdictV1(
+        overall_verdict: overall,
+        correctness_verdict: corr,
+        latency_verdict: lat,
+        memory_verdict: mem,
+        storage_verdict: stor,
+        p50_delta_bps: p50_bps,
+        p95_delta_bps: p95_bps,
+        failure_reasons: failures
+    )
+
+pub fn carbon_memory_qual_to_peer_v2_sdn_v1(
+    sample: CarbonMemoryQualSampleV1,
+    verdict: CarbonMemoryQualVerdictV1,
+    activation: DriverMemoryActivationPolicyV1
+) -> text:
+    val peak_str = if sample.closure_peak_available: "{sample.closure_peak_mib}" else: "null"
+    val peak_reason = if sample.closure_peak_available: "\"\"" else: "\"{sample.closure_peak_unavailable_reason}\""
+    val pss_str = if sample.worker_pss_available: "{sample.worker_pss_reduction_pct}" else: "null"
+    val pss_reason = if sample.worker_pss_available: "\"\"" else: "\"{sample.worker_pss_unavailable_reason}\""
+    var lines: [text] = [
+        "peer_qualification_v2:",
+        "  schema: \"peer-qualification-v2\"",
+        "  workload_id: \"{sample.workload_id}\"",
+        "  release_sha: \"{sample.release_sha}\"",
+        "  activation_mode: \"{activation.mode_name}\"",
+        "  stage3_default_ready: {activation.stage3_default_ready}",
+        "  overall_verdict: \"{verdict.overall_verdict}\"",
+        "  correctness_verdict: \"{verdict.correctness_verdict}\"",
+        "  latency_verdict: \"{verdict.latency_verdict}\"",
+        "  memory_verdict: \"{verdict.memory_verdict}\"",
+        "  storage_verdict: \"{verdict.storage_verdict}\"",
+        "  p50_delta_bps: {verdict.p50_delta_bps}",
+        "  p95_delta_bps: {verdict.p95_delta_bps}",
+        "  warm_lib_build_ms: {sample.warm_lib_build_ms}",
+        "  closure_peak_mib: {peak_str}",
+        "  closure_peak_unavailable_reason: {peak_reason}",
+        "  worker_pss_reduction_pct: {pss_str}",
+        "  worker_pss_unavailable_reason: {pss_reason}",
+        "  post_batch_live_mir: {sample.post_batch_live_mir}",
+        "  leaked_pins: {sample.leaked_pins}",
+        "  payload_writes_on_hit: {sample.payload_writes_on_hit}",
+        "  steady_state_block_growth_bytes: {sample.steady_state_block_growth_bytes}"
+    ]
+    lines.join("\n")
+
+export DriverMemoryActivationPolicyV1, CarbonMemoryQualThresholdsV1
+export CarbonMemoryQualSampleV1, CarbonMemoryQualVerdictV1
+export evaluate_driver_memory_activation_v1, carbon_memory_qual_thresholds_default_v1
+export adjudicate_carbon_memory_qual_v1, carbon_memory_qual_to_peer_v2_sdn_v1
