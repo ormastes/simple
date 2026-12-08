@@ -83,7 +83,9 @@ pub enum CiOutcomeV1: Pass | AssertAbort | Timeout | LaunchFailed
 
 pub fn ci_exit_code_v1(outcome: CiOutcomeV1) -> i64
     # Pass 0, AssertAbort 134 (assert record or SIGABRT exit only), Timeout 124, LaunchFailed 125,
-    # Crash 1 (any other non-zero child exit, signal or SEH exception; raw exit kept in `raw`).
+    # Crash (ci_exit_code_for_record_v1): SEH/NTSTATUS exception -> 134, code in raw.exception;
+    # POSIX signal death (raw 129..191) -> 128+N; any other non-zero exit -> unchanged, clamped 1..255.
+    # Never a blanket 1.
     # the Windows crash has no SIGABRT; the signal goes in `raw`, the code here.
 
 pub struct CiRawExitV1: exit_code: i64; signal: text; exception: text

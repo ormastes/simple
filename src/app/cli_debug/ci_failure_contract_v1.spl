@@ -102,7 +102,29 @@ pub fn ci_exit_code_v1(outcome: CiOutcomeV1) -> i64:
         case CiOutcomeV1.AssertAbort: 134
         case CiOutcomeV1.Timeout: 124
         case CiOutcomeV1.LaunchFailed: 125
-        case CiOutcomeV1.Crash: 1
+        case CiOutcomeV1.Crash: 134
+
+# Exit code for one latched failure. Crash: a Windows SEH/NTSTATUS exception
+# gives 134 (code kept in raw.exception); a POSIX signal death (raw 129..191)
+# passes through as 128+N; any other non-zero exit passes through clamped to
+# 1..255. A crash is never collapsed to a blanket 1.
+pub fn ci_exit_code_for_record_v1(rec: CiFailureRecordV1) -> i64:
+    var is_crash = false
+    match rec.outcome:
+        case CiOutcomeV1.Crash:
+            is_crash = true
+        case _:
+            is_crash = false
+    if not is_crash:
+        return ci_exit_code_v1(rec.outcome)
+    if rec.raw.exception != "":
+        return 134
+    val c = rec.raw.exit_code
+    if c < 1:
+        return 1
+    if c > 255:
+        return 255
+    c
 
 fn _outcome_text_v1(outcome: CiOutcomeV1) -> text:
     match outcome:
@@ -243,7 +265,9 @@ pub fn ci_finish_started_errors_v1<S: CiArtifactSinkV1>(sink: S, identity: CiRun
     if first.is_some():
         val rec0 = first.unwrap()
         outcome = rec0.outcome
-    val exit_code = ci_exit_code_v1(outcome)
+    var exit_code = ci_exit_code_v1(outcome)
+    if first.is_some():
+        exit_code = ci_exit_code_for_record_v1(first.unwrap())
     var capture = "complete"
     if journal.dropped_bytes() > 0:
         capture = "truncated"
