@@ -1,0 +1,57 @@
+"""
+## Purpose and audience
+Purpose: WI-G of the debug CI failure contract: `simple run --on-assert=abort|debug|continue` flag parsing and the AssertRecordV1 built once per failed assertion.
+Audience: debug/CLI engineers.
+
+## Operator workflow
+Run `bin/simple test test/01_unit/app/cli/standalone_run_on_assert_spec.spl` and require 0 failed.
+
+## Compatibility and limitations
+Interpreted lane only; native terminate_abort is tracked separately.
+"""
+
+use std.spec
+use std.common.debug.assert_record_v1.{on_assert_parse_v1, assert_record_new_v1, assert_record_render_v1}
+
+describe "run --on-assert flag":
+    it "defaults to abort and leaves args untouched":
+        val r = on_assert_parse_v1(["run", "a.spl"])
+        expect(r.is_ok()).to_equal(true)
+        val p = r.unwrap()
+        expect(p.mode).to_equal("abort")
+        expect(p.rest.len()).to_equal(2)
+
+    it "parses debug and strips the flag from program args":
+        val r = on_assert_parse_v1(["run", "a.spl", "--on-assert=debug", "--", "x"])
+        val p = r.unwrap()
+        expect(p.mode).to_equal("debug")
+        expect(p.rest.len()).to_equal(4)
+        expect(p.rest[3]).to_equal("x")
+
+    it "accepts continue":
+        expect(on_assert_parse_v1(["run", "a.spl", "--on-assert=continue"]).unwrap().mode).to_equal("continue")
+
+    it "rejects an unknown value as a usage error":
+        val r = on_assert_parse_v1(["run", "a.spl", "--on-assert=bogus"])
+        expect(r.is_err()).to_equal(true)
+
+describe "AssertRecordV1":
+    it "records site, file:line, operands and thread from already-evaluated values":
+        val rec = assert_record_new_v1("__assert", "a.spl", 7, "false", "boom", "main")
+        expect(rec.site).to_equal("__assert")
+        expect(rec.file).to_equal("a.spl")
+        expect(rec.line).to_equal(7)
+        expect(rec.operands.len()).to_equal(2)
+        expect(rec.thread).to_equal("main")
+
+    it "renders one line carrying file:line and the message":
+        val rec = assert_record_new_v1("__assert", "a.spl", 7, "false", "boom", "main")
+        val line = assert_record_render_v1(rec)
+        expect(line.contains("a.spl:7")).to_equal(true)
+        expect(line.contains("boom")).to_equal(true)
+
+describe "run --on-assert separator":
+    it "leaves a program arg after -- untouched":
+        val p = on_assert_parse_v1(["run", "a.spl", "--", "--on-assert=bogus"]).unwrap()
+        expect(p.mode).to_equal("abort")
+        expect(p.rest.len()).to_equal(4)
