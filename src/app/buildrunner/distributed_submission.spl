@@ -55,3 +55,26 @@ fn distributed_build_begin_v2(owner: DistributedOperationJournalV2,
     if disposition != "ALREADY_ADMITTED": return Err(disposition)
     val executing = distributed_operation_transition_v2(prior, "executing", "")?
     distributed_operation_journal_commit_v2(owner, executing)
+
+# Terminal WAL settlement (`"completed"` / `"failed"` / `"cancelled"`) gated by
+# reauthorization and a valid SHA-256 `outcome_digest`.
+# reason: settlement helper accepts integer epoch/time fields and boolean success flag
+@allow(primitive_api)
+pub fn distributed_build_complete_v2(owner: DistributedOperationJournalV2,
+        grant: ExecutionGrantV2, request: OperationEnvelopeV2, task: BuildTaskV1,
+        host: BuildHostV1, requested: ExecutionEnvironmentV2, observed: ExecutionEnvironmentV2,
+        now: i64, policy_revision: i64, revocation_epoch: i64,
+        session_generation: i64, outcome_digest: text, succeeded: bool) -> Result<DistributedOperationJournalV2, text>:
+    val reason = distributed_build_admission_v2(grant, request, task, host, requested,
+        observed, now, policy_revision, revocation_epoch, session_generation)
+    if reason != "": return Err(reason)
+    val envelope = distributed_encode_operation_v2(request)?
+    val prior = distributed_operation_journal_lookup_v2(owner, request.id)?
+    if prior.envelope != envelope:
+        return Err("OPERATION_PAYLOAD_MISMATCH")
+    val next_state = if succeeded: "completed" else: "failed"
+    val terminal = distributed_operation_transition_v2(prior, next_state, outcome_digest)?
+    distributed_operation_journal_commit_v2(owner, terminal)
+
+export ManagedBuildAdmissionV2
+export distributed_build_submit_v2, distributed_build_begin_v2, distributed_build_complete_v2

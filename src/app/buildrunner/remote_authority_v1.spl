@@ -13,7 +13,8 @@ use std.common.contracts.distributed_control_codec_v2.{distributed_encode_operat
 use app.llm_caret.workbench.distributed_grant_verification_v2.{DistributedAuthorityKeyV2,
     distributed_authority_key_check_v2, distributed_verify_grant_approval_v2,
     distributed_signature_bytes_v2}
-use std.common.crypto.sha256.sha256_text
+use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
 use std.common.crypto.ed25519.pure_ed25519_verify
 
 pub val REMOTE_COMPLETION_MAX_BYTES_V1: i64 = 4096
@@ -210,6 +211,52 @@ fn remote_verify_completion_v1(value: RemoteCompletionEnvelopeV1,
         return Err("COMPLETION_SIGNATURE_INVALID")
     Ok(value)
 
-export RemoteCompletionEnvelopeV1, RemoteCompletionBindingV1
+# reason: unit-offload verification context carries integer timestamps, revisions, and epoch fences
+@allow(primitive_api)
+pub struct RemoteUnitOffloadAuthV1:
+    signed: DistributedSignedGrantV2
+    approval: DistributedSignedApprovalV2
+    issuer: DistributedAuthorityKeyV2
+    approver: DistributedAuthorityKeyV2
+    host_key: DistributedAuthorityKeyV2
+    request: OperationEnvelopeV2
+    task: BuildTaskV1
+    expected: RemoteCompletionBindingV1
+    expected_unit_request_digest: text
+    expected_action_digest: text
+    expected_object_digest: text
+    now: i64
+    policy_revision: i64
+    revocation_epoch: i64
+    session_generation: i64
+
+# Fail-closed remote completion verification for BuildRunner unit offload:
+# enforces Ed25519 signature + authority roles + unit request_digest + action_digest +
+# independent SHA-256 verification of the received object bytes before CAS admission.
+pub fn remote_verify_unit_offload_completion_v1(
+    envelope: RemoteCompletionEnvelopeV1,
+    auth: RemoteUnitOffloadAuthV1,
+    observed_object_bytes: [u8]
+) -> Result<RemoteCompletionEnvelopeV1, text>:
+    if not sha256_lower_hex_valid(auth.expected_unit_request_digest) or auth.task.producer_digest != auth.expected_unit_request_digest:
+        return Err("OFFLOAD_REQUEST_DIGEST_MISMATCH")
+    if not sha256_lower_hex_valid(auth.expected_action_digest) or auth.task.cache_key != auth.expected_action_digest:
+        return Err("OFFLOAD_ACTION_DIGEST_MISMATCH")
+    if not sha256_lower_hex_valid(auth.expected_object_digest):
+        return Err("OFFLOAD_OBJECT_DIGEST_MISMATCH")
+    if auth.expected.output_inventory_digest != auth.expected_object_digest or envelope.output_inventory_digest != auth.expected_object_digest:
+        return Err("OFFLOAD_OBJECT_DIGEST_MISMATCH")
+    val verified = remote_verify_completion_v1(
+        envelope, auth.signed, auth.approval, auth.issuer, auth.approver, auth.host_key,
+        auth.request, auth.task, auth.expected, auth.now, auth.policy_revision,
+        auth.revocation_epoch, auth.session_generation)?
+    if observed_object_bytes.len() < 4:
+        return Err("OFFLOAD_EMPTY_OBJECT_BYTES")
+    val obs_digest = sha256_u8_hex(observed_object_bytes)
+    if obs_digest != auth.expected_object_digest:
+        return Err("OFFLOAD_OBJECT_DIGEST_MISMATCH")
+    Ok(verified)
+
+export RemoteCompletionEnvelopeV1, RemoteCompletionBindingV1, RemoteUnitOffloadAuthV1
 export remote_completion_signature_message_v1, remote_completion_encode_v1, remote_completion_decode_v1
-export remote_verify_completion_v1
+export remote_verify_completion_v1, remote_verify_unit_offload_completion_v1

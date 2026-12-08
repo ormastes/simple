@@ -270,22 +270,28 @@ pub class LinkRecipeCacheStoreV1:
         self.section_gc_misses = self.section_gc_misses + 1
         None
 
+fn _link_recipe_sdn_escape_v1(s: text) -> text:
+    s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+
 pub fn link_recipe_to_sdn_v1(recipe: LinkRecipeV1) -> text:
+    var escaped_gc: [text] = []
+    for gf in recipe.gc_flags:
+        escaped_gc.push("\"{_link_recipe_sdn_escape_v1(gf)}\"")
     var lines: [text] = [
         "link_recipe_v1:",
         "  schema_version: {recipe.schema_version}",
-        "  recipe_key: \"{recipe.recipe_key}\"",
-        "  linker_kind: \"{recipe.linker_kind}\"",
-        "  linker_path: \"{recipe.linker_path}\"",
-        "  linker_digest: \"{recipe.linker_digest}\"",
-        "  target_triple: \"{recipe.target_triple}\"",
-        "  linker_abi: \"{recipe.linker_abi}\"",
-        "  output_format: \"{recipe.output_format}\"",
+        "  recipe_key: \"{_link_recipe_sdn_escape_v1(recipe.recipe_key)}\"",
+        "  linker_kind: \"{_link_recipe_sdn_escape_v1(recipe.linker_kind)}\"",
+        "  linker_path: \"{_link_recipe_sdn_escape_v1(recipe.linker_path)}\"",
+        "  linker_digest: \"{_link_recipe_sdn_escape_v1(recipe.linker_digest)}\"",
+        "  target_triple: \"{_link_recipe_sdn_escape_v1(recipe.target_triple)}\"",
+        "  linker_abi: \"{_link_recipe_sdn_escape_v1(recipe.linker_abi)}\"",
+        "  output_format: \"{_link_recipe_sdn_escape_v1(recipe.output_format)}\"",
         "  pie: {recipe.pie}",
         "  gc_sections: {recipe.gc_sections}",
-        "  archive_index_digest: \"{recipe.archive_index_digest}\"",
-        "  section_gc_digest: \"{recipe.section_gc_digest}\"",
-        "  gc_flags: [" + recipe.gc_flags.join(", ") + "]",
+        "  archive_index_digest: \"{_link_recipe_sdn_escape_v1(recipe.archive_index_digest)}\"",
+        "  section_gc_digest: \"{_link_recipe_sdn_escape_v1(recipe.section_gc_digest)}\"",
+        "  gc_flags: [" + escaped_gc.join(", ") + "]",
         "  resolved_args_count: {recipe.resolved_args.len()}"
     ]
     lines.join("\n") + "\n"
@@ -301,7 +307,7 @@ pub fn link_recipe_matches_sdn_v1(path: text, expected_key: text) -> bool:
     if path == "" or expected_key == "" or not file_exists(path):
         return false
     val content = file_read(path)
-    content.contains("recipe_key: \"{expected_key}\"")
+    content.contains("recipe_key: \"{_link_recipe_sdn_escape_v1(expected_key)}\"")
 
 @allow(primitive_api) # reason: link strategy resolution maps config/env strings and object count to canonical mode
 pub fn link_resolve_strategy_v1(config_strategy: text, env_strategy: text, input_count: i64) -> text:
@@ -337,22 +343,22 @@ pub fn link_replay_manifest_sdn_v1(
 ) -> text:
     var obj_lines: [text] = []
     for o in object_files:
-        obj_lines.push("    \"{o}\"")
+        obj_lines.push("    \"{_link_recipe_sdn_escape_v1(o)}\"")
     var lib_lines: [text] = []
     for l in libraries:
-        lib_lines.push("    \"{l}\"")
+        lib_lines.push("    \"{_link_recipe_sdn_escape_v1(l)}\"")
     var flag_lines: [text] = []
     for f in extra_flags:
-        flag_lines.push("    \"{f}\"")
+        flag_lines.push("    \"{_link_recipe_sdn_escape_v1(f)}\"")
     var lines: [text] = [
         "link_replay_manifest_v1:",
         "  schema_version: 1",
-        "  linker_kind: \"{linker_kind}\"",
-        "  linker_path: \"{linker_path}\"",
-        "  target_triple: \"{target_triple}\"",
-        "  linker_abi: \"{linker_abi}\"",
-        "  link_strategy: \"{link_strategy}\"",
-        "  output_path: \"{output_path}\"",
+        "  linker_kind: \"{_link_recipe_sdn_escape_v1(linker_kind)}\"",
+        "  linker_path: \"{_link_recipe_sdn_escape_v1(linker_path)}\"",
+        "  target_triple: \"{_link_recipe_sdn_escape_v1(target_triple)}\"",
+        "  linker_abi: \"{_link_recipe_sdn_escape_v1(linker_abi)}\"",
+        "  link_strategy: \"{_link_recipe_sdn_escape_v1(link_strategy)}\"",
+        "  output_path: \"{_link_recipe_sdn_escape_v1(output_path)}\"",
         "  elapsed_us: {elapsed_us}",
         "  object_files:"
     ]
@@ -386,6 +392,42 @@ pub fn link_replay_manifest_write_if_requested_v1(
         linker_kind, linker_path, target_triple, linker_abi, link_strategy,
         output_path, elapsed_us, object_files, libraries, extra_flags))
 
+# Ordered input graph digest preserving exact logical input order, content
+# digests, and descriptor kinds (used by LinkerTransportPlanV1 + LinkRecipeV1).
+pub fn link_recipe_input_graph_digest_v1(
+    paths: [text],
+    digests: [text],
+    kinds: [i64]
+) -> text:
+    var parts: [text] = ["simple/link-input-graph/v1", "{paths.len()};"]
+    var i: i64 = 0
+    while i < paths.len():
+        val d = if i < digests.len(): digests[i] else: ""
+        val k = if i < kinds.len(): "{kinds[i]}" else: "0"
+        parts.push(_link_recipe_frame_v1(paths[i]))
+        parts.push(_link_recipe_frame_v1(d))
+        parts.push(_link_recipe_frame_v1(k))
+        i = i + 1
+    sha256_text(parts.join(""))
+
+pub fn link_recipe_resolve_or_build_v1(
+    mut cache: LinkRecipeCacheStoreV1,
+    input: LinkRecipeKeyInputV1,
+    resolved_args: [text],
+    archive_index_digest: text = "",
+    section_gc_digest: text = ""
+) -> (LinkRecipeLookupResultV1, LinkRecipeV1):
+    val lookup = cache.lookup_recipe(input)
+    if lookup.hit:
+        match lookup.recipe:
+            case Some(found):
+                return (lookup, found)
+            case None: ()
+    val built = link_recipe_build_v1(
+        input, resolved_args, archive_index_digest, section_gc_digest)
+    cache.store_recipe(input, built)
+    (lookup, built)
+
 export LINKER_KIND_SIMPLE_INTERNAL_V1, LINKER_KIND_LLD_V1
 export LINKER_KIND_MOLD_V1, LINKER_KIND_NATIVE_V1
 export LINK_STRATEGY_AUTO_V1, LINK_STRATEGY_LATENCY_V1, LINK_STRATEGY_THROUGHPUT_V1
@@ -394,6 +436,7 @@ export LinkArchiveIndexCacheEntryV1, LinkSectionGcCacheEntryV1
 export LinkRecipeLookupResultV1, LinkRecipeCacheStoreV1
 export link_recipe_gc_flags_for_linker_v1
 export link_recipe_compute_key_v1, link_recipe_slot_key_v1, link_recipe_build_v1
+export link_recipe_input_graph_digest_v1, link_recipe_resolve_or_build_v1
 export link_recipe_archive_bytes_digest_v1, link_recipe_wraps_digest_v1
 export link_recipe_to_sdn_v1, link_recipe_write_sdn_v1, link_recipe_matches_sdn_v1
 export link_resolve_strategy_v1, link_strategy_linker_flags_v1
