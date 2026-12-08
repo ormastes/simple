@@ -141,3 +141,48 @@ fn integer_shift_right_is_unchanged_on_both_engines() {
         ),
     ]);
 }
+
+/// Composition outside a plain `val`: called directly, passed as an argument,
+/// returned while capturing a local, built inside a lambda and rebuilt in a
+/// loop (each closure holds its own operands, not the loop's slot).
+#[test]
+fn composition_escapes_and_nests_on_both_engines() {
+    let direct = format!("{ADD1}fn main() -> i64:\n    (add1 >> dbl)(5)\n");
+    let as_arg = format!(
+        "{ADD1}fn app(f: fn(i64) -> i64, v: i64) -> i64:\n    f(v)\n\nfn main() -> i64:\n    app(add1 >> dbl, 5)\n"
+    );
+    let returned = format!(
+        "{ADD1}fn mk(k: i64) -> fn(i64) -> i64:\n    val a = \\x: x + k\n    a >> dbl\n\nfn main() -> i64:\n    val h = mk(3)\n    val h2 = mk(10)\n    h(1) + h2(1) * 100\n"
+    );
+    let typed_params = format!(
+        "{ADD1}fn comp(f: fn(i64) -> i64, g: fn(i64) -> i64) -> fn(i64) -> i64:\n    f >> g\n\nfn main() -> i64:\n    val h = comp(add1, dbl)\n    h(5)\n"
+    );
+    let in_lambda = format!("{ADD1}fn main() -> i64:\n    val m = \\k: (add1 >> dbl)(k)\n    m(5)\n");
+    let in_loop = format!("{ADD1}fn main() -> i64:\n    var f = add1\n    for i in 0..3:\n        f = f >> dbl\n    f(1)\n");
+    let keep = format!(
+        "{ADD1}fn main() -> i64:\n    var f = add1\n    val keep = f >> dbl\n    f = f >> add1\n    keep(1) * 100 + f(1)\n"
+    );
+    check_both(&[
+        (direct.as_str(), 12),
+        (as_arg.as_str(), 12),
+        (returned.as_str(), 2208),
+        (typed_params.as_str(), 12),
+        (in_lambda.as_str(), 12),
+        (in_loop.as_str(), 16),
+        (keep.as_str(), 403),
+        // an integer shift inside a lambda, next to a lambda local, stays a shift
+        ("fn main() -> i64:\n    val g = \\x: x + 1\n    val s = \\a: a >> 2\n    s(64) + g(0)\n", 17),
+        ("fn main() -> i64:\n    val g = \\x: x + 1\n    g(7) >> 2\n", 2),
+    ]);
+}
+
+/// A `>>` with exactly one function operand is an error on both engines,
+/// never a closure handle or a shifted pointer.
+#[test]
+fn compose_with_one_integer_operand_is_rejected_on_both_engines() {
+    for body in ["val r = 5 >> add1\n    r", "val r = add1 >> 5\n    7"] {
+        let src = format!("{ADD1}fn main() -> i64:\n    {body}\n");
+        assert!(interp_run(&src).is_err(), "interpreter accepted {src:?}");
+        assert!(jit_run(&src).is_err(), "jit accepted {src:?}");
+    }
+}

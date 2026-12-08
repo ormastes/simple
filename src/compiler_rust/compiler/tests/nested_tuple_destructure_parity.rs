@@ -70,3 +70,31 @@ fn nested_tuple_destructuring_in_for_loop_on_both_engines() {
         1006,
     )]);
 }
+
+#[test]
+fn nested_destructuring_shapes_and_loop_control_on_both_engines() {
+    check_both(&[
+        ("fn main() -> i64:\n    val ([x, y], z) = ([1, 2], 3)\n    x * 100 + y * 10 + z\n", 123),
+        ("fn main() -> i64:\n    val [(a, b), (c, d)] = [(1, 2), (3, 4)]\n    a * 1000 + b * 100 + c * 10 + d\n", 1234),
+        ("fn main() -> i64:\n    val (((a, b), c), d) = (((1, 2), 3), 4)\n    a * 1000 + b * 100 + c * 10 + d\n", 1234),
+        ("fn main() -> i64:\n    val ((a, b), (c, d), e) = ((1, 2), (3, 4), 5)\n    a * 10000 + b * 1000 + c * 100 + d * 10 + e\n", 12345),
+        ("fn main() -> i64:\n    val ((_, a), _) = ((1, 2), 3)\n    a\n", 2),
+        // element type unknown at the binding site
+        ("fn mk():\n    ((1, 2), 3)\n\nfn main() -> i64:\n    val ((x, a), b) = mk()\n    x * 100 + a * 10 + b\n", 123),
+        // continue / break with nested bindings
+        (
+            "fn main() -> i64:\n    var s = 0\n    for ((a, b), c) in [((1, 2), 3), ((4, 5), 6), ((7, 8), 9), ((1, 1), 1)]:\n        if a == 4:\n            continue\n        if a == 7:\n            break\n        s = s + a * 100 + b * 10 + c\n    s\n",
+            123,
+        ),
+        // a name bound twice by one pattern is restored to the outer binding
+        (
+            "fn main() -> i64:\n    val a = 1000\n    var s = 0\n    for ((a, b), a) in [((1, 2), 3)]:\n        s = s + a\n    s + a\n",
+            1003,
+        ),
+        // nested loops each use their own nested temps
+        (
+            "fn main() -> i64:\n    var s = 0\n    for ((a, b), c) in [((1, 2), 3)]:\n        for ((d, e), f) in [((4, 5), 6)]:\n            s = s + a + b + c + d + e + f\n        s = s + a + b + c\n    s\n",
+            27,
+        ),
+    ]);
+}
