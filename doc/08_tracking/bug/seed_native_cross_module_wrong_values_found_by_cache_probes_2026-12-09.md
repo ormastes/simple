@@ -53,20 +53,35 @@ Pinned by `src/compiler_rust/compiler/src/pipeline/native_project/cross_module_v
   `i64`, identical in both forms); the call bound no definition. The impl's
   module lowers every non-overridden default as `Type.method`, but the
   project import map (`imports.rs`) recorded only the impl's OWN methods, so
-  nothing mapped `Pt.code` to `prov__Pt.code`. `inherit_trait_defaults` now
-  adds that row for `impl Trait for Type`, a struct trait header
-  (`struct Pt(Coder):`) and `class ... with Trait`. The HIR import loader
-  registers the inherited defaults' signatures for importers in all three
-  forms (`register_inherited_trait_default_signatures` for the struct and
-  class arms): without that, a default returning `f64` was read across
-  modules as raw bits (`inherited_f64_trait_default_called_cross_module_in_all_three_forms`,
-  15; `inherited_trait_default_signature_edit_recompiles_the_caller` also
-  checks a warm rebuild after a signature edit).
-  A method the TYPE defines itself (inherent `impl T`, class/struct body,
-  another impl block) is never replaced by an inherited row: the first cut
-  took the inherited signature for it across modules (own `-> f64` 2.5 read
-  as `i64::MAX`; own `code(self, k = 5)` lost its default) -- pinned by
-  `own_method_named_like_a_trait_default_wins_across_modules`.
+  nothing mapped `Pt.code` to `prov__Pt.code`.
+  **Rule (by identity, one decision):** `inherit_trait_defaults` resolves
+  each impl's target type to its DECLARING module -- the impl's module when
+  it declares the type, else the single module its `use` rows import the
+  type from (`declaring_module_of_type`) -- and collects that type's own
+  methods from its body and from every `impl` block (inherent or trait, in
+  any module) that resolves to the same (module, type). A default becomes
+  the row `Type.method -> <impl module>__Type.method` only when that type
+  has no own method of the name; this covers `impl Trait for Type`, a struct
+  trait header (`struct Pt(Coder):`) and `class ... with Trait`. The rows'
+  symbols go to every module's lowerer (`ModuleImports.inherited_default_symbols`),
+  and the HIR import loader registers a default's signature only for a
+  `Type.method` the importing module binds to one of them -- it no longer
+  decides "own" itself. Signature rows never overwrite an own method's.
+  Without the signature a default returning `f64` was read as raw bits.
+  **Fail closed:** an impl target that does not resolve to exactly one
+  declaring module (an aliased type import, two candidate modules), a trait
+  name declared more than once, a consumer that does not import the type by
+  name, or a lane with no binder table (outside a native project) inherits
+  nothing -- the pre-fix behaviour.
+  Pinned by `inherited_f64_trait_default_called_cross_module_in_all_three_forms`
+  (15), `own_method_named_like_a_trait_default_wins_across_modules`
+  (5, 5, 14), `same_named_type_in_another_module_keeps_its_own_trait_default`
+  (7, 7, 11), `trait_impl_in_a_third_module_keeps_the_declaring_modules_own_method`
+  (50 and 5, with and without a second `Pt`) and
+  `inherited_trait_default_signature_edit_recompiles_the_caller`. Each
+  heuristic before this rule (own names of one impl block; any `Pt.code` in
+  the project; the impl's module plus a unique declaring module) failed a
+  Fable probe with a new wrong value.
   **Known limit:** a trait name declared more than once in the build's
   source set is skipped (no unique default set), so such a call still binds
   nothing across modules (34 of 307 trait names in `src/` are duplicated).
@@ -78,11 +93,11 @@ Pinned by `src/compiler_rust/compiler/src/pipeline/native_project/cross_module_v
   the transitive closure was not computed.
   **Known limit, duplicate TYPE names:** two same-named types used in one
   consumer (`q.code() * 1000 + p.code()` over an `a.Pt` and a `b.Pt`) give
-  100100 or 3 on base and here -- the bare `Pt.code` key cannot tell them
-  apart. The inherited row itself is scoped to the type's modules (the
-  impl's module, plus the single module declaring the type), so an
-  unrelated same-named `Pt` elsewhere no longer suppresses the default
-  (`same_named_type_in_another_module_keeps_its_own_trait_default`).
+  100100 or 3 on base and here -- the consumer's bare `Pt.code` key cannot
+  tell them apart.
+  Likewise an unrelated `a.Pt` with its own `code`, a `b.Pt` whose trait
+  impl lives in `c`, and a consumer that imports `b` but not `c`: 100 on
+  base and here (the bare key binds a's method).
 - **Row 1, int argument to an imported static `f64` parameter (0 -> 6).** A
   cross-module `Pt.mk(3)` lowers to `Call(Global("prov__Pt_dot_mk"))`
   (qualified-import path in `hir/lower/expr/mod.rs`), but the imported

@@ -591,6 +591,10 @@ type EnumDefs = std::sync::Arc<std::collections::HashMap<String, Vec<(String, Op
 /// parallel and sequential compilation of native projects.
 #[derive(Clone)]
 pub(crate) struct ModuleImports {
+    /// Mangled symbols of inherited trait-default rows (`inherit_trait_defaults`).
+    /// The HIR import loader registers a default's signature only for a
+    /// `Type.method` this module binds to one of them.
+    pub inherited_default_symbols: std::sync::Arc<std::collections::HashSet<String>>,
     /// Map from unmangled function name to its unique mangled name.
     pub import_map: std::sync::Arc<std::collections::HashMap<String, String>>,
     /// Set of function names that have multiple definitions (ambiguous).
@@ -1257,6 +1261,7 @@ impl NativeProjectBuilder {
                 }
             }
             ModuleImports {
+                inherited_default_symbols: std::sync::Arc::new(result.inherited_default_symbols),
                 import_map: std::sync::Arc::new(result.map),
                 ambiguous_names: std::sync::Arc::new(result.ambiguous),
                 all_mangled: std::sync::Arc::new(result.all_mangled),
@@ -1283,6 +1288,7 @@ impl NativeProjectBuilder {
             }
         } else {
             ModuleImports {
+                inherited_default_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
                 import_map: std::sync::Arc::new(std::collections::HashMap::new()),
                 ambiguous_names: std::sync::Arc::new(std::collections::HashSet::new()),
                 all_mangled: std::sync::Arc::new(std::collections::HashMap::new()),

@@ -145,6 +145,37 @@ fn same_named_type_in_another_module_keeps_its_own_trait_default() {
     );
 }
 
+/// The trait impl lives in a THIRD module (`c`: `use b.{Pt}` then
+/// `impl Coder for Pt`) and the type's declaring module `b` defines its own
+/// `code`. The own method wins whether or not another module declares a
+/// same-named `Pt`, and for an `f64` own method the caller importing `c` must
+/// not read it through the default's `i64` signature (it printed
+/// 9223372036854775807; with a second `Pt` declared, the default replaced the
+/// own method: 7 instead of 50, 14 instead of 5).
+#[cfg(target_os = "linux")]
+#[test]
+fn trait_impl_in_a_third_module_keeps_the_declaring_modules_own_method() {
+    let tr = "trait Coder:\n    fn code(self) -> i64:\n        return 7\n";
+    let a_plain = "struct Pt:\n    y: i64\n    z: i64\n\nfn make_a() -> Pt:\n    return Pt(y: 1, z: 2)\n";
+    let c_impl = "use b.{Pt}\nuse tr.{Coder}\n\nimpl Coder for Pt:\n    fn zz(self) -> i64:\n        return 1\n";
+    let b_own = "struct Pt:\n    x: i64\n\nimpl Pt:\n    fn code(self) -> i64:\n        return 50\n\nfn make_pt() -> Pt:\n    return Pt(x: 1)\n";
+    let b_ownf = "struct Pt:\n    x: i64\n\nimpl Pt:\n    fn code(self) -> f64:\n        return 2.5\n\nfn make_pt() -> Pt:\n    return Pt(x: 1)\n";
+    let cons = "use b.{make_pt, Pt}\nuse c.*\n\nfn consume() -> i64:\n    val p = make_pt()\n    return p.code() as i64\n";
+    let consf = "use b.{make_pt, Pt}\nuse c.*\n\nfn consume() -> i64:\n    val p = make_pt()\n    return (p.code() * 2.0) as i64\n";
+    for (b, call, want) in [(b_own, cons, "consume=50"), (b_ownf, consf, "consume=5")] {
+        assert_eq!(
+            cold(&[("tr", tr), ("b", b), ("c", c_impl), ("cons", call), ("other", OTHER)]),
+            want,
+            "unique Pt: {b}"
+        );
+        assert_eq!(
+            cold(&[("tr", tr), ("a", a_plain), ("b", b), ("c", c_impl), ("cons", call), ("other", OTHER)]),
+            want,
+            "Pt also declared in a: {b}"
+        );
+    }
+}
+
 /// The importer binds `Pt.code` through the trait's default, so an edit of
 /// that default's signature must rebuild the caller even though the caller
 /// never names the trait.

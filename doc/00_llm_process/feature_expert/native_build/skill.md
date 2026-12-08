@@ -170,8 +170,11 @@ exports `SIMPLE_CC=$CC` so both agree there. The Linux hosted cross lane
   `Type.method`; `imports.rs` `inherit_trait_defaults` maps it for importers
   (impl block, `struct T(Trait):`, `class T with Trait`). Before that, a
   concrete-receiver call from another module bound nothing and returned 3.
-  A method the type defines itself (inherent impl, body) always wins over an
-  inherited row; a trait name declared twice in the source set is skipped.
+  Decided by identity: the impl target resolves to its declaring module, the
+  type's own methods (any module) win, and the HIR loader registers a
+  default's signature only for a binding to an inherited symbol
+  (`ModuleImports.inherited_default_symbols`). Unresolvable target or a
+  trait name declared twice: nothing inherited (fail closed).
   Cold-build value checks across modules live in
   `pipeline/native_project/cross_module_value_tests.rs`; open rows in
   `doc/08_tracking/bug/seed_native_cross_module_wrong_values_found_by_cache_probes_2026-12-09.md`

@@ -10,6 +10,9 @@ use super::{safe_canonicalize, source_root_for_file};
 /// Import map build result.
 #[derive(Default)]
 pub(crate) struct ImportMapResult {
+    /// Mangled symbols of the inherited trait-default rows added by
+    /// `inherit_trait_defaults` (decided by declaring identity).
+    pub inherited_default_symbols: std::collections::HashSet<String>,
     /// raw name -> mangled name (unique entries get direct mapping, ambiguous pick first)
     pub map: std::collections::HashMap<String, String>,
     /// Set of raw names with multiple definitions
@@ -554,73 +557,117 @@ fn method_arity(method: &simple_parser::ast::FunctionDef) -> usize {
     method.params.len() + usize::from(implicit_self)
 }
 
+/// The module declaring the type `type_name` that module `module_prefix`
+/// names: the module itself when it declares the type, otherwise the single
+/// module its `use` rows import `type_name` from (by name or glob).
+/// `None` when that is not exactly one module: callers then inherit nothing
+/// (fail closed to the pre-inheritance behaviour).
+fn declaring_module_of_type(
+    module_prefix: &str,
+    type_name: &str,
+    module_uses: &std::collections::HashMap<String, Vec<(Vec<String>, simple_parser::ast::ImportTarget)>>,
+    all_mangled: &std::collections::HashMap<String, Vec<String>>,
+    re_exports: &std::collections::HashMap<String, std::collections::HashMap<String, String>>,
+) -> Option<String> {
+    let type_suffix = format!("__{type_name}");
+    let declarations = all_mangled.get(type_name)?;
+    let declaring_prefix = |mangled: &String| mangled.strip_suffix(type_suffix.as_str()).map(str::to_string);
+    if declarations.iter().any(|mangled| declaring_prefix(mangled).as_deref() == Some(module_prefix)) {
+        return Some(module_prefix.to_string());
+    }
+    // Whether a `use` row binds `type_name` under its own name (an alias
+    // spelling resolves nothing here: fail closed).
+    fn imports_name(target: &simple_parser::ast::ImportTarget, type_name: &str) -> bool {
+        match target {
+            simple_parser::ast::ImportTarget::Single(name) => name == type_name,
+            simple_parser::ast::ImportTarget::Group(items) => items.iter().any(|item| imports_name(item, type_name)),
+            simple_parser::ast::ImportTarget::Glob => true,
+            simple_parser::ast::ImportTarget::Aliased { .. } => false,
+        }
+    }
+    let mut found: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for (segments, target) in module_uses.get(module_prefix).into_iter().flatten() {
+        if !imports_name(target, type_name) {
+            continue;
+        }
+        let segments: Vec<&str> = segments.iter().map(|s| if s == "std" { "lib" } else { s.as_str() }).collect();
+        if let Some(prefix) = resolve_import_name_strict(type_name, &segments, all_mangled, re_exports)
+            .as_ref()
+            .and_then(|mangled| declaring_prefix(mangled))
+        {
+            found.insert(prefix);
+        }
+    }
+    if found.len() == 1 {
+        return found.into_iter().next();
+    }
+    None
+}
+
 /// Default methods a type inherits from a trait it implements (an `impl Trait
 /// for Type` block, a struct trait header `struct T(Trait):`, or a `class T
-/// with Trait`). The owner's module lowers every non-overridden default body as
+/// with Trait`). The impl's module lowers every non-overridden default body as
 /// its own `Type.method` (module_pass), so an importer must bind `Type.method`
-/// to `<owner prefix>__Type.method` like an own method. Without the row a
-/// cross-module `p.code()` bound to no definition and returned 3 (the nil
-/// tag) while the same call inside the owner's module returned the default's
-/// value. Only the qualified spelling is added: the bare method name already
-/// names the trait's own default symbol. A trait name declared more than once
-/// in the project is skipped (no unique default set to inherit) -- a known
-/// limit: such a call still binds nothing across modules.
+/// to `<impl prefix>__Type.method` like an own method. Without the row a
+/// cross-module `p.code()` bound to no definition and returned 3 (the nil tag).
+///
+/// Decided by IDENTITY: the impl's target is resolved to its declaring module
+/// D (`declaring_module_of_type`), and the type's own methods are those of
+/// every body or `impl` block (inherent or trait, in any module) that resolves
+/// to the same (D, type). A default is inherited only when that type has no
+/// own method of the name. An unresolvable target, or a trait name declared
+/// more than once, inherits nothing (fail closed). Returns the mangled symbols
+/// of the rows added; the HIR import loader registers a default's signature
+/// only for a call bound to one of them.
 fn inherit_trait_defaults(
     pending: Vec<(String, String, String, std::collections::HashSet<String>)>,
     trait_default_methods: &std::collections::HashMap<String, Vec<Vec<(String, usize, Option<Vec<Option<simple_parser::ast::Expr>>>)>>>,
+    type_method_sources: &[(String, String, std::collections::HashSet<String>)],
+    module_uses: &std::collections::HashMap<String, Vec<(Vec<String>, simple_parser::ast::ImportTarget)>>,
+    re_exports: &std::collections::HashMap<String, std::collections::HashMap<String, String>>,
     fn_arities: &mut std::collections::HashMap<String, usize>,
     mangled_method_defaults: &mut std::collections::HashMap<String, Vec<Option<simple_parser::ast::Expr>>>,
     raw_to_mangled: &mut std::collections::HashMap<String, Vec<String>>,
-) {
-    for (owner_prefix, type_name, trait_name, own_names) in pending {
+) -> std::collections::HashSet<String> {
+    let mut own_methods: std::collections::HashMap<(String, String), std::collections::HashSet<String>> =
+        std::collections::HashMap::new();
+    for (prefix, type_name, methods) in type_method_sources {
+        if let Some(declaring) = declaring_module_of_type(prefix, type_name, module_uses, raw_to_mangled, re_exports) {
+            own_methods.entry((declaring, type_name.clone())).or_default().extend(methods.iter().cloned());
+        }
+    }
+    let mut inherited_symbols = std::collections::HashSet::new();
+    let mut inherited_methods: std::collections::HashSet<(String, String, String)> = std::collections::HashSet::new();
+    for (impl_prefix, type_name, trait_name, block_methods) in pending {
         let Some([defaults]) = trait_default_methods.get(&trait_name).map(Vec::as_slice) else {
             continue;
         };
-        // Modules whose own `Type.method` belongs to THIS type: the impl's
-        // module, and the module declaring the type when the impl's module
-        // does not declare it and exactly one module does (a trait impl for an
-        // imported type). A same-named but unrelated type elsewhere, or that
-        // type's inherited row, is not this type's method: keying on the bare
-        // `Type.method` suppressed the default (an unrelated `Pt`'s
-        // `code -> f64` was then called through the default's signature).
-        let type_suffix = format!("__{type_name}");
-        let declaring: Vec<&str> = raw_to_mangled
-            .get(&type_name)
-            .into_iter()
-            .flatten()
-            .filter_map(|mangled| mangled.strip_suffix(type_suffix.as_str()))
-            .collect();
-        let mut owning_prefixes = vec![owner_prefix.clone()];
-        if let [declaring_prefix] = declaring.as_slice() {
-            if *declaring_prefix != owner_prefix.as_str() {
-                owning_prefixes.push((*declaring_prefix).to_string());
-            }
-        }
+        let Some(declaring) = declaring_module_of_type(&impl_prefix, &type_name, module_uses, raw_to_mangled, re_exports) else {
+            continue;
+        };
+        let own = own_methods.get(&(declaring.clone(), type_name.clone()));
         for (bare, arity, param_defaults) in defaults {
-            let raw = format!("{type_name}.{bare}");
-            // The type already owns `Type.method` (an inherent `impl T`, a
-            // class/struct body, another impl block): that method is what the
-            // call binds, so the default must not add a second owner or
-            // replace its arity and defaults.
-            let owned = raw_to_mangled.get(&raw).is_some_and(|owners| {
-                owning_prefixes
-                    .iter()
-                    .any(|prefix| owners.contains(&sanitize_mangled(format!("{prefix}__{raw}"))))
-            });
-            if own_names.contains(bare) || owned {
+            if block_methods.contains(bare) || own.is_some_and(|own| own.contains(bare)) {
                 continue;
             }
-            let mangled = sanitize_mangled(format!("{owner_prefix}__{raw}"));
+            // Two traits giving one type the same default name: the first wins.
+            if !inherited_methods.insert((declaring.clone(), type_name.clone(), bare.clone())) {
+                continue;
+            }
+            let raw = format!("{type_name}.{bare}");
+            let mangled = sanitize_mangled(format!("{impl_prefix}__{raw}"));
             fn_arities.insert(mangled.clone(), *arity);
             if let Some(param_defaults) = param_defaults {
                 mangled_method_defaults.entry(mangled.clone()).or_insert_with(|| param_defaults.clone());
             }
+            inherited_symbols.insert(mangled.clone());
             let owners = raw_to_mangled.entry(raw).or_default();
             if !owners.contains(&mangled) {
                 owners.push(mangled);
             }
         }
     }
+    inherited_symbols
 }
 
 /// Try alternate name forms to resolve a call target through use_map/import_map.
@@ -878,6 +925,11 @@ pub(crate) fn build_import_map(
     let mut trait_default_methods: HashMap<String, Vec<Vec<(String, usize, Option<Vec<Option<simple_parser::ast::Expr>>>)>>> = HashMap::new();
     // (owner module prefix, type name, trait name, names the owner defines itself).
     let mut pending_inherited_defaults: Vec<(String, String, String, HashSet<String>)> = Vec::new();
+    // Module prefix -> its `use` rows, and every (module prefix, type name,
+    // method names) a type body or `impl` block declares. Together they give
+    // each type's own methods by declaring identity (`inherit_trait_defaults`).
+    let mut module_uses: HashMap<String, Vec<(Vec<String>, simple_parser::ast::ImportTarget)>> = HashMap::new();
+    let mut type_method_sources: Vec<(String, String, HashSet<String>)> = Vec::new();
     let mut mixin_def_names: HashSet<String> = HashSet::new();
     let mut trait_method_names: HashSet<String> = HashSet::new();
     // Bare function name -> declared return type. This includes primitive
@@ -981,6 +1033,9 @@ pub(crate) fn build_import_map(
         items: Vec<ItemSummary>,
         decl_rows: Vec<InterfaceDeclRow>,
         export_metadata: Option<ExportMetadata>,
+        // This module's `use` rows: resolve which declaring module an
+        // `impl Trait for T` of an imported `T` targets (`inherit_trait_defaults`).
+        uses: Vec<(Vec<String>, simple_parser::ast::ImportTarget)>,
     }
 
     /// Method defaults as an omitting call site may lower them: a bare name of
@@ -1040,6 +1095,7 @@ pub(crate) fn build_import_map(
                     items: Vec::new(),
                     decl_rows: Vec::new(),
                     export_metadata: None,
+                    uses: Vec::new(),
                 };
             };
 
@@ -1365,6 +1421,7 @@ pub(crate) fn build_import_map(
 
             item_metadata.bare_exports.sort();
             item_metadata.bare_exports.dedup();
+            let uses = internal_imports.clone();
             for (segments, target) in internal_imports {
                 if item_metadata
                     .bare_exports
@@ -1382,6 +1439,7 @@ pub(crate) fn build_import_map(
                 items,
                 decl_rows,
                 export_metadata: Some(item_metadata),
+                uses,
             }
         })
         .collect();
@@ -1420,6 +1478,7 @@ pub(crate) fn build_import_map(
 
     for ((path, _, canonical_path), summary) in unique_files.iter().zip(summaries) {
         let prefix = summary.prefix;
+        module_uses.insert(prefix.clone(), summary.uses);
         // `path` is the exact declaration identity used by the resolver in
         // normal builds; retain its canonical spelling too for callers that
         // canonicalize before handing it to the HIR lowerer.
@@ -1476,6 +1535,7 @@ pub(crate) fn build_import_map(
                             }
                         }
                     }
+                    type_method_sources.push((prefix.clone(), name.clone(), own_methods.clone()));
                     for mixin_name in mixins {
                         pending_class_with.push((prefix.clone(), name.clone(), mixin_name, own_methods.clone()));
                     }
@@ -1512,6 +1572,7 @@ pub(crate) fn build_import_map(
                     field_defaults,
                     methods,
                 } => {
+                    type_method_sources.push((prefix.clone(), name.clone(), methods.iter().map(|m| m.bare.clone()).collect()));
                     if let Some(trait_name) = implements_trait {
                         let own_names = methods.iter().map(|m| m.bare.clone()).collect();
                         pending_inherited_defaults.push((prefix.clone(), name.clone(), trait_name.clone(), own_names));
@@ -1650,6 +1711,7 @@ pub(crate) fn build_import_map(
                     own_names,
                     methods,
                 } => {
+                    type_method_sources.push((prefix.clone(), type_name.clone(), own_names.clone()));
                     if let Some(trait_name) = trait_name {
                         pending_inherited_defaults.push((prefix.clone(), type_name.clone(), trait_name.clone(), own_names));
                         let implementations = trait_impls.entry(trait_name.clone()).or_default();
@@ -1927,9 +1989,12 @@ pub(crate) fn build_import_map(
         pending_vtable_impls.push((class_prefix, class_name, trait_name));
     }
 
-    inherit_trait_defaults(
+    let inherited_default_symbols = inherit_trait_defaults(
         pending_inherited_defaults,
         &trait_default_methods,
+        &type_method_sources,
+        &module_uses,
+        &re_exports,
         &mut fn_arities,
         &mut mangled_method_defaults,
         &mut raw_to_mangled,
@@ -2049,6 +2114,7 @@ pub(crate) fn build_import_map(
     interface_param_defaults.extend(mangled_method_defaults.iter().map(|(k, v)| (k.clone(), v.clone())));
     ImportMapResult {
         method_param_defaults,
+        inherited_default_symbols,
         interface_param_defaults,
         interface_decls,
         map,

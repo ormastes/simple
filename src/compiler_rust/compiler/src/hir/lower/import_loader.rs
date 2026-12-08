@@ -183,36 +183,15 @@ impl Lowerer {
         }
     }
 
-    /// An imported impl block's methods as its declaring module emits them: its
-    /// own methods plus every non-abstract method of the implemented trait it
-    /// does not override (lowered there as `Type.method`, module_pass Pass 2).
-    /// Borrowed unchanged when nothing is inherited.
-    fn impl_methods_with_inherited_defaults<'a>(
-        &self,
-        impl_block: &'a simple_parser::ast::ImplBlock,
-        items: &[Node],
-        declaration_file: &std::path::Path,
-    ) -> std::borrow::Cow<'a, [simple_parser::ast::FunctionDef]> {
-        let (Some(trait_name), Some(type_name)) =
-            (impl_block.trait_name.as_deref(), Self::impl_target_type_name(&impl_block.target_type))
-        else {
-            return std::borrow::Cow::Borrowed(&impl_block.methods);
-        };
-        let inherited = self.inherited_trait_defaults(&type_name, trait_name, &impl_block.methods, items, declaration_file);
-        if inherited.is_empty() {
-            return std::borrow::Cow::Borrowed(&impl_block.methods);
-        }
-        let mut all = impl_block.methods.clone();
-        all.extend(inherited);
-        std::borrow::Cow::Owned(all)
-    }
-
-    /// The non-abstract methods of `trait_name` that `type_name` inherits:
-    /// those it defines nowhere in its declaring file -- not in `block_methods`,
-    /// any `impl` of the type, or its struct/class body. A type's own method
-    /// named like a trait default is what a call binds, so the default must not
-    /// replace its signature or arity for importers. The trait is looked up in
-    /// the declaring file, then among the traits that file imports.
+    /// The non-abstract methods of `trait_name` that this module's calls on
+    /// `type_name` bind to an INHERITED default. The decision is the native
+    /// project binder's (`imports.rs` `inherit_trait_defaults`, by declaring
+    /// identity): a default is listed only when this module binds
+    /// `Type.method` to one of its inherited-default symbols, so a type's own
+    /// method of that name -- declared in any file -- and a same-named
+    /// unrelated type never get the default's signature. With no binder table
+    /// (outside a native project) nothing is inherited. The trait is looked up
+    /// in the declaring file, then among the traits that file imports.
     fn inherited_trait_defaults(
         &self,
         type_name: &str,
@@ -221,16 +200,15 @@ impl Lowerer {
         items: &[Node],
         declaration_file: &std::path::Path,
     ) -> Vec<simple_parser::ast::FunctionDef> {
-        let mut own: std::collections::HashSet<&str> = block_methods.iter().map(|m| m.name.as_str()).collect();
-        for item in items {
-            let methods = match item {
-                Node::Impl(other) if Self::impl_target_type_name(&other.target_type).as_deref() == Some(type_name) => &other.methods,
-                Node::Struct(s) if s.name == type_name => &s.methods,
-                Node::Class(c) if c.name == type_name => &c.methods,
-                _ => continue,
-            };
-            own.extend(methods.iter().map(|m| m.name.as_str()));
-        }
+        let (Some(symbols), Some(bindings)) = (self.inherited_default_symbols.as_ref(), self.qualified_import_functions.as_ref())
+        else {
+            return Vec::new();
+        };
+        let binds_inherited = |method: &str| {
+            bindings
+                .get(&format!("{type_name}.{method}"))
+                .is_some_and(|bound| symbols.contains(bound))
+        };
         let imported_decl;
         let trait_def = match items.iter().find_map(|item| match item {
             Node::Trait(t) if t.name == trait_name => Some(t),
@@ -248,17 +226,18 @@ impl Lowerer {
         trait_def
             .methods
             .iter()
-            .filter(|m| !m.is_abstract && !own.contains(m.name.as_str()))
+            .filter(|m| !m.is_abstract && !block_methods.iter().any(|own| own.name == m.name) && binds_inherited(&m.name))
             .cloned()
             .collect()
     }
 
-    /// Signatures of the trait defaults an imported struct (`struct T(Trait):`,
-    /// an `@implements(Trait)` attribute) or class (`class T with Trait`)
-    /// inherits, registered like the `Node::Impl` arm registers an impl's
-    /// inherited defaults. Without them a default returning `f64` was read
-    /// across modules as a raw int word. A default whose signature names a type
-    /// this importer cannot resolve stays unknown, as before.
+    /// Signatures of the trait defaults an imported type inherits through an
+    /// `impl Trait for T` block, a struct trait header (`struct T(Trait):`, an
+    /// `@implements(Trait)` attribute) or a `class T with Trait`. Without them a
+    /// default returning `f64` was read across modules as a raw int word. Rows
+    /// never replace a signature already registered (an own method always
+    /// wins); a default whose signature names a type this importer cannot
+    /// resolve stays unknown, as before.
     fn register_inherited_trait_default_signatures(
         &mut self,
         type_name: &str,
@@ -1439,33 +1418,18 @@ impl Lowerer {
                             .as_deref()
                             .is_some_and(|tn| self.should_import_symbol(tn, target));
                         if self.should_import_symbol(type_name, target) || import_for_trait {
-                            // The impl's module emits every inherited (non-overridden)
-                            // trait default body as `Type.method` (module_pass Pass 2),
-                            // so the importer must know their signatures like the
-                            // impl's own methods': without the row a default returning
-                            // `f64` was read in another module as a raw int word
-                            // (`p.code() as i64` printed the f64 bits). The symbol
-                            // binding itself is `imports.rs` `inherit_trait_defaults`.
-                            let methods = self.impl_methods_with_inherited_defaults(impl_block, items, declaration_file);
-                            self.record_imported_method_defaults(type_name, &methods, items, &own_consts);
+                            self.record_imported_method_defaults(type_name, &impl_block.methods, items, &own_consts);
                             let saved_scope = self.enter_impl_signature_scope(impl_block, type_name);
                             let loop_res: LowerResult<()> = (|| {
                                 self.register_imported_methods_param_types(
                                     type_name,
                                     None,
                                     &[],
-                                    &methods,
+                                    &impl_block.methods,
                                     &declared_aliases,
                                 );
-                                for (index, method) in methods.iter().enumerate() {
-                                    let ret_ty = match self.resolve_type_opt(&method.return_type) {
-                                        Ok(ty) => ty,
-                                        // An inherited default whose signature names a type
-                                        // only the trait's own file can see stays unknown
-                                        // here, as before; the impl's own methods still fail.
-                                        Err(_) if index >= impl_block.methods.len() => continue,
-                                        Err(err) => return Err(err),
-                                    };
+                                for method in &impl_block.methods {
+                                    let ret_ty = self.resolve_type_opt(&method.return_type)?;
                                     let method_full_name = format!("{}.{}", type_name, method.name);
                                     self.globals.insert(method_full_name.clone(), ret_ty);
                                     self.method_return_types.insert(method_full_name.clone(), ret_ty);
@@ -1480,6 +1444,17 @@ impl Lowerer {
                             })();
                             self.restore_impl_signature_scope(saved_scope);
                             loop_res?;
+                            if let Some(trait_name) = &impl_block.trait_name {
+                                self.register_inherited_trait_default_signatures(
+                                    type_name,
+                                    std::slice::from_ref(trait_name),
+                                    &impl_block.methods,
+                                    items,
+                                    declaration_file,
+                                    &own_consts,
+                                    &declared_aliases,
+                                );
+                            }
                             imported_count += 1;
                         }
                     }
