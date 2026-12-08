@@ -532,6 +532,59 @@ fn _fast_extract_str_append_chunk(rhs: HirExpr, target_var: text, ctx: EvalConte
             None
         case _: None
 
+# `E.V(args)` over a GENERIC enum `E`, built as a user `Value.Enum`. HIR
+# lowers that call into an EnumLit only for a non-generic owner
+# (`declared_enum_constructor_owner` must not instantiate a generic enum
+# without its type arguments), so a generic one reaches the interpreter as an
+# Unresolved method call over the enum's NamedVar. `values` are the already
+# evaluated arguments (never re-evaluated). Named arguments must spell the
+# declared slots in declaration order, like the non-generic route; the payload
+# is positional. Unlike the EnumLit arm there is no construct_wrapper step: a
+# user `Opt<T>.Some(3)` / `Out<T, E>.Ok(3)` stays the user's variant and prints
+# `Opt::Some(3)` (owner rule 2026-12-07). The enum is matched by NAME only:
+# SymbolIds restart per module, so an id hit can name an unrelated enum. None
+# (the caller keeps its error) for any other receiver, an unknown variant, a
+# wrong arity or a misnamed slot.
+fn interp_generic_enum_ctor_value(receiver: HirExpr, variant: text, args: [HirCallArg], values: [Value], ctx: EvalContext) -> Value?:
+    var enum_name = ""
+    match receiver.kind:
+        case HirExprKind.NamedVar(_, name):
+            enum_name = name
+        case _: return None
+    for e_ in ctx.module.enums.values():
+        val e: HirEnum = e_
+        if e.type_params.len() > 0 and e.name == enum_name:
+            for v_ in e.variants:
+                val v: HirVariant = v_
+                if v.name == variant:
+                    var slot_names: [text] = []
+                    match v.kind:
+                        case HirVariantKind.Unit:
+                            if values.len() != 0: return None
+                        case HirVariantKind.Tuple(types):
+                            val tuple_types: [HirType] = types
+                            if values.len() != tuple_types.len(): return None
+                        case HirVariantKind.Struct(fields):
+                            val struct_fields: [HirField] = fields
+                            if values.len() != struct_fields.len(): return None
+                            for f_ in struct_fields:
+                                val f: HirField = f_
+                                slot_names.push(f.name)
+                    var index = 0
+                    for a_ in args:
+                        val arg: HirCallArg = a_
+                        if arg.has_name and (index >= slot_names.len() or arg.name != slot_names[index]):
+                            return None
+                        index = index + 1
+                    if values.len() == 0:
+                        val no_payload: EnumPayloadValue? = None
+                        return Some(Value.Enum(e.name, variant, no_payload))
+                    val ep: EnumPayloadValue = EnumPayloadValue.Tuple(values)
+                    val ep_opt: EnumPayloadValue? = Some(ep)
+                    return Some(Value.Enum(e.name, variant, ep_opt))
+            return None
+    None
+
 impl InterpreterBackendImpl:
     fn try_exec_fast_while_loop(cond: HirExpr, body: HirBlock, ctx: EvalContext) -> Result<bool, BackendError>:
         """PR #14231 parity fast paths for tight integer, array-push, array-sum, and string-build while loops."""
@@ -1736,6 +1789,13 @@ impl InterpreterBackendImpl:
             match recv:
                 case Value.Enum(_, _, _): return Ok(backend_value_string_v1(self.value_to_string(recv)))
                 case _: ()
+        # `Hold.Full(3)` over a generic enum: HIR leaves it Unresolved over the
+        # enum's NamedVar, which evaluates to a function value (TODO 1007).
+        match recv:
+            case Value.Function(_):
+                if val built = interp_generic_enum_ctor_value(receiver, method_name, args, a, ctx):
+                    return Ok(built)
+            case _: ()
         var near = ""
         var near_n = 0
         if ctx.has_fn_owner:

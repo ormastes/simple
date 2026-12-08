@@ -154,3 +154,22 @@ scope" and "aliases follow SymbolId authority"). Bug:
 - Specs: `test/01_unit/compiler/50.mir/optional_interpolation_render_spec.spl`
   ("interpreter interpolation of an Optional") and
   `test/feature/usage/string_interpolation_optional_debug_spec.spl`.
+
+## 2026-12-08 — constructing a generic enum (TODO 1007)
+
+HIR builds an `EnumLit` for `E.V(args)` only when `E` is NOT generic
+(`declared_enum_constructor_owner` refuses a generic owner: it must not be
+instantiated without type arguments). So `Hold.Full(3)` / `Hold::Full(3)` over
+`enum Hold<T>` reaches the pure-Simple interpreter as an Unresolved method call
+whose receiver is the enum's `NamedVar`, which evaluates to a function value.
+`eval_builtin_method` now builds the `Value.Enum` there, after every other
+dispatch and only for a `Value.Function` receiver
+(`interp_generic_enum_ctor_value`, `interpreter_control.spl`): it reuses the
+already-evaluated args (never re-evaluates), requires exact arity, and accepts
+named args only in declared slot order; anything else keeps the
+`unresolved method call` error. `Hold.Empty` goes through
+`interp_enum_unit_value`, which no longer excludes generic enums
+(`Value.Enum` carries no type arguments). A bare `Full(3)` is not a
+constructor for ANY enum yet (pending bare-enum-literal RFC); HIR reports
+`unresolved name`. Spec:
+`test/01_unit/compiler/95.interp/generic_enum_construct_spec.spl`.
