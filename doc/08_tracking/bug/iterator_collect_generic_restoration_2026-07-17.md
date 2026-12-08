@@ -87,3 +87,12 @@ is released.
 
 - Re-verified on ARM64 Linux (`--mode=interpreter`, seed `f900ca27a8`): `test/01_unit/std/iterator_collect_generic_spec.spl` -> `7 total, 7 passed, 0 failed`.
 - Transitioned via `bug-claim.shs` (`claim` + `wait-verify`) to `fix-implemented-verification-pending`, pending `native-build` verification of `test/01_unit/std/iterator_collect_generic_spec.spl`.
+
+## Update 2026-12-08 (ARM64 Linux, `work/goal-fix-p2-coverage-seed-20261208`)
+
+- Re-verified `test/01_unit/std/iterator_collect_generic_spec.spl --mode=interpreter`: `7 total, 7 passed, 0 failed`.
+- Probed native execution on ARM64 (`thor`):
+  - `--mode=native --no-cache` degraded to interpreter (`[mcdc-unavailable] ... Ran on the interpreter`) and passed `7 total, 7 passed, 0 failed`.
+  - `native-build --backend=cranelift` failed with `BUILD-MODE-E-CAPABILITY: requested backend 'cranelift' is unqualified on this host/target; pass --backend=llvm`.
+  - `native-build --backend=llvm` timed out at `60s` before producing an output binary.
+- Cleanly transitioned shard status out of `fix-implemented-verification-pending` -> `wait-verify` (pending native-build verification on a host/timeout supporting LLVM native build).

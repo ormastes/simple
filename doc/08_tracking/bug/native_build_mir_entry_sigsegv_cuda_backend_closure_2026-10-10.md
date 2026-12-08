@@ -26,3 +26,18 @@
 Re-run the recipe on a current producer, without the 8G cap and without the
 20G HIR crash (`native_build_hir_sigsegv_under_20g_cgroup_cuda_port_closure_2026-11-22`),
 and see whether MIR entry still crashes. If it does, take a backtrace.
+
+## Update 2026-12-08 (ARM64 Linux, `work/goal-fix-p2-coverage-seed-20261208`)
+
+- **Rust seed `native-build` diagnostic:** Ran `SIMPLE_NATIVE_BUILD_RUST=1`
+  `native-build --source src/compiler --source src/app --source src/lib --source src/plugins/backend_cuda --source src/compositions/kernel_llvm_cranelift --entry-closure --entry src/plugins/backend_cuda/cuda_backend.spl --threads 4 --output /tmp/cuda_rust_v.out`:
+  - Compiled `498/498 (178 cached, 320 fresh, 0 failed)` modules including
+    `[entry] src/plugins/backend_cuda/cuda_backend.spl` in `114.1s` with **no SIGSEGV** at HIR or MIR entry.
+  - Failed at the final link step only because `clang++` is not installed on
+    this ARM64 host (`failed to spawn clang++ ... _main_stub.c: No such file or directory (os error 2)`).
+- **Pure-Simple `native-build`:** exited `0` without diagnostics after
+  `enum-bare-name-ambiguous` warnings and produced no output artifact.
+- **Interpreter check:** `test/01_unit/compiler/backend/cuda_backend_port_spec.spl --mode=interpreter`
+  passed `3 total, 3 passed, 0 failed`.
+- **Status:** stays `open` (2026-10-10 MIR-entry SIGSEGV no longer reproduces in
+  Rust seed compile; full native link on ARM64 awaits `clang++` / pure-Simple output verification).

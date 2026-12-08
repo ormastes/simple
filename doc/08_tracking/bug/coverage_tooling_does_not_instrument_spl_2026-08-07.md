@@ -656,3 +656,18 @@ already acknowledged in the 2026-08-15 note. Neither half was half-fixed here;
 no source change was made.
 
 Disposition: STALE. Header flipped Open/P2 → STALE 2026-11-11 (lane p3-seedA).
+
+## Update 2026-12-08 (ARM64 Linux, `work/goal-fix-p2-coverage-seed-20261208`)
+
+- **Root causes fixed in Rust seed:**
+  1. `src/compiler_rust/compiler/src/mir/lower/lowering_expr_ops.rs`: when `self.coverage_enabled` was true, `lower_binary_expr` lowered `BinOp::And`/`BinOp::Or` operands eagerly before probing, causing bounds-guarded expressions (e.g. `i + 1 < args.len() and args[i + 1] == ...` in `json_wrapper.spl:24`) to panic at runtime under `SIMPLE_COVERAGE=1`. Routed coverage `And`/`Or` through `lower_short_circuit_logical` while keeping 2 `ConditionProbe`s (`left` before branch, `right` inside `eval_rhs_block`) and `DecisionProbe` (in `merge_block`).
+  2. `src/compiler_rust/compiler/src/pipeline/execution.rs`: threaded `coverage_enabled` and `source_file` into `lower_to_mir_full_with_file` on `--emit-mir`.
+  3. `src/compiler_rust/compiler/src/mir/lower/mod.rs` + `src/compiler_rust/compiler/src/pipeline/native_project/compiler.rs`: added `lower_to_mir_with_global_trait_impls_and_coverage` and wired `coverage_enabled` + `file_path` into native-project MIR lowering.
+- **Verification:**
+  - `cargo test --manifest-path src/compiler_rust/Cargo.toml -p simple-compiler --lib coverage_tests`: `52 passed; 0 failed` (includes new `test_coverage_and_or_short_circuit_cfg` and `test_global_trait_impls_coverage_with_file`).
+  - `cargo test --manifest-path src/compiler_rust/Cargo.toml -p simple-compiler --lib branch_coverage`: `490 passed; 0 failed`.
+  - `test/01_unit/app/cli/dispatch/spl_coverage_row_spec.spl --mode=interpreter`: `2 total, 2 passed, 0 failed`.
+  - Rebuilt `src/compiler_rust/target/debug/simple`:
+    - `SIMPLE_COVERAGE=1 compile --emit-mir` emitted `PathProbe`, `ConditionProbe` x2, and `DecisionProbe` with real source path/line/col.
+    - `SIMPLE_COVERAGE=1 SIMPLE_COVERAGE_OUTPUT=/tmp/cov_sc2.sdn` running `i < xs.len() and xs[i] == 42` over `[42]` and `[]` exited `SC2_RC=10` (short-circuit prevented OOB trap) and wrote real `decisions` + `conditions` tables to SDN.
+- **Status:** transitioned to `wait-verify` pending Rust seed rebuild (`bin/local/simple`).

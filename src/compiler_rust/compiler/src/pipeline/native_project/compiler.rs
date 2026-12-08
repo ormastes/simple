@@ -906,11 +906,15 @@ pub(crate) fn compile_file_to_object(
 
     // MIR
     let (signed_word_lane, array_push_returns_header) = crate::mir::target_lowering_abi(&target);
-    let mut mir = crate::mir::lower_to_mir_with_global_trait_impls_and_word_lane(
+    let coverage_enabled = crate::coverage::is_coverage_enabled();
+    let file_for_coverage = Some(file_path.display().to_string());
+    let mut mir = crate::mir::lower_to_mir_with_global_trait_impls_and_coverage(
         &hir,
         imports.trait_impls.as_ref(),
         array_push_returns_header,
         signed_word_lane,
+        coverage_enabled,
+        file_for_coverage,
     )
     .map_err(|e| format!("{}: mir: {e}", file_path.display()))?;
     drop(hir);
