@@ -1833,10 +1833,35 @@ static uint32_t rt_core_transient_scope_for_new_object(void) {
 #endif
 static _Thread_local uint32_t rt_core_transient_scope_warned_id = 0;
 
+/* Drop list entries whose object is no longer registered (freed since it was
+ * listed). Reads the registry only, never the object. Dropping them is safe:
+ * session end skips an unregistered entry, and an address that is registered
+ * again under this session is listed again by that registration or adopt.
+ * Without this the list kept one entry per object the session ever owned
+ * (Rust twin: SessionHeap.owned, a set a free leaves at once). */
+static void core_session_compact(void) {
+    size_t kept = 0;
+    for (size_t i = 0; i < rt_core_session_heap_object_len; i++) {
+        void* ptr = rt_core_session_heap_objects[i];
+        if (rt_core_is_registered_immortal_ptr(ptr)) {
+            rt_core_session_heap_objects[kept++] = ptr;
+        }
+    }
+    rt_core_session_heap_object_len = kept;
+}
+
 /* Make room for `extra` more session-list entries; 0 on failure. */
 static int core_session_reserve(size_t extra) {
     size_t need = rt_core_session_heap_object_len + extra;
     if (need <= rt_core_session_heap_object_cap) return 1;
+    /* Compact before growing; grow anyway unless half the list was stale,
+     * so the scan stays amortized O(1) per entry. */
+    core_session_compact();
+    need = rt_core_session_heap_object_len + extra;
+    if (need <= rt_core_session_heap_object_cap / 2) return 1;
+    if (need <= rt_core_session_heap_object_cap) {
+        need = rt_core_session_heap_object_cap + 1;
+    }
     size_t next_cap = rt_core_session_heap_object_cap ? rt_core_session_heap_object_cap : 64;
     while (next_cap < need) {
         if (next_cap > SIZE_MAX / 2 / sizeof(void*)) return 0;
@@ -4592,6 +4617,11 @@ uint32_t rt_session_heap_id(void) {
 /* Debug evidence for I2: nodes visited by the last rt_transient_heap_adopt. */
 uint64_t spl_session_adopt_visits_debug(void) {
     return rt_core_session_adopt_visits;
+}
+
+/* Debug evidence: entries on this thread's session object list. */
+uint64_t spl_session_tracked_entries_debug(void) {
+    return (uint64_t)rt_core_session_heap_object_len;
 }
 
 /* I2: is `node` owned by the active module scope `module_id`? Anything else
