@@ -262,11 +262,15 @@ impl ModuleInliner:
         # Build both ID-based and name-based candidate tables for lookup
         var inline_candidates: Dict<i64, MirFunction> = {}
         var inline_candidates_by_name: Dict<text, MirFunction> = {}
+        val shape_probe = FunctionInliner.new(0)
         for func in module.functions.values():
             val is_recursive = cost_analyzer.is_recursive(func)
 
             val has_inline_marker = cost_analyzer._has_always_inline_marker(func)
-            if not is_recursive and (func.blocks.len() == 1 or has_inline_marker) and cost_analyzer.should_inline(func, self.policy):
+            # A helper whose only extra blocks are abort guards (the integer
+            # div/mod zero-divisor check) is still a straight-line candidate.
+            val is_guard_chain = func.blocks.len() > 1 and shape_probe.guard_chain_blocks(func).len() > 0
+            if not is_recursive and (func.blocks.len() == 1 or has_inline_marker or is_guard_chain) and cost_analyzer.should_inline(func, self.policy):
                 inline_candidates[inline_symbol_id_value(func.symbol)] = func
                 inline_candidates_by_name[func.name] = func
 
@@ -288,20 +292,32 @@ impl ModuleInliner:
             # mirrors the seed-side guard in codegen/mir_inline.rs.
             val max_inline_locals = 2048
             var next_local_id = next_inline_local_id(func, [])
+            # Blocks split off by a guard-chain inline take fresh ids past the
+            # caller's and are appended after its own blocks. A caller with
+            # block-keyed enum match records is never split (-1).
+            var next_block_id = -1
+            if func.enum_matches.len() == 0:
+                next_block_id = next_inline_block_id(func)
+            var split_blocks: [MirBlock] = []
             for block in func.blocks:
                 if generated_locals.len() > max_inline_locals:
                     # Budget exhausted: emit remaining blocks without inlining.
                     optimized_blocks = optimized_blocks.push(block)
                 else:
                     val (result, updated_next_id) = self._inline_calls_in_block_with_next_id(
-                        block, func.name, next_local_id, inline_candidates, inline_candidates_by_name, cost_analyzer
+                        block, func.name, next_local_id, next_block_id, inline_candidates, inline_candidates_by_name, cost_analyzer
                     )
                     next_local_id = updated_next_id
+                    next_block_id = result.next_block_id
                     optimized_blocks = optimized_blocks.push(result.block)
+                    for split_block in result.extra_blocks:
+                        split_blocks = split_blocks.push(split_block)
                     if result.did_inline:
                         modified = true
                         for local in result.generated_locals:
                             generated_locals = generated_locals.push(local)
+            for split_block in split_blocks:
+                optimized_blocks = optimized_blocks.push(split_block)
 
             if modified:
                 var new_locals = func.locals
@@ -344,6 +360,10 @@ struct InlineResult:
     block: MirBlock
     did_inline: bool
     generated_locals: [MirLocal]
+    # Blocks split off `block` by guard-chain inlining (fresh ids, in order),
+    # and the next unused block id (-1 when splitting is not allowed).
+    extra_blocks: [MirBlock]
+    next_block_id: i64
 
 impl ModuleInliner:
     me inline_calls_in_block_with_candidates(
@@ -362,8 +382,9 @@ impl ModuleInliner:
         the call with the inlined function body.
         """
         val start_next_id = next_inline_local_id(caller, [])
+        # One block in, one block out: guard-chain callees are not split here.
         val (result, _) = self._inline_calls_in_block_with_next_id(
-            block, caller.name, start_next_id, candidates, candidates_by_name, cost_analyzer
+            block, caller.name, start_next_id, -1, candidates, candidates_by_name, cost_analyzer
         )
         result
 
@@ -371,6 +392,7 @@ impl ModuleInliner:
         block: MirBlock,
         caller_name: text,
         next_local_id: i64,
+        next_block_id: i64,
         candidates: Dict<i64, MirFunction>,
         candidates_by_name: Dict<text, MirFunction>,
         cost_analyzer: InlineCostAnalyzer
@@ -379,6 +401,12 @@ impl ModuleInliner:
         var did_inline = false
         var generated_locals: [MirLocal] = []
         var cur_next_id = next_local_id
+        # Guard-chain splits: finished blocks, and the id/label of the block
+        # `new_instructions` is currently filling.
+        var done_blocks: [MirBlock] = []
+        var open_id = block.id
+        var open_label = block.label
+        var cur_next_block = next_block_id
 
         for inst in block.instructions:
             match inst.kind:
@@ -422,7 +450,7 @@ impl ModuleInliner:
                         # Perform inlining for single-block callees
                         var inliner = FunctionInliner.new(cur_next_id)
                         val temp_block = MirBlock(
-                            id: block.id, label: block.label,
+                            id: open_id, label: open_label,
                             instructions: new_instructions, terminator: block.terminator
                         )
                         val inlined_blocks = inliner.inline_call(
@@ -436,22 +464,64 @@ impl ModuleInliner:
                             cur_next_id = inliner.next_local_id
                             did_inline = true
                             continue
+                        if cur_next_block >= 0 and callee.blocks.len() > 1:
+                            # Guard-chain callee: the block is split at each
+                            # guard; the tail stays open for later instructions.
+                            var guard_inliner = FunctionInliner.new(cur_next_id)
+                            val split = guard_inliner.inline_guarded_call(
+                                temp_block, new_instructions.len(),
+                                callee, dest, args, cur_next_block
+                            )
+                            if split.len() >= 3:
+                                var split_idx = 0
+                                while split_idx + 1 < split.len():
+                                    done_blocks = done_blocks.push(split[split_idx])
+                                    split_idx = split_idx + 1
+                                val tail = split[split.len() - 1]
+                                open_id = tail.id
+                                open_label = tail.label
+                                new_instructions = tail.instructions
+                                cur_next_block = cur_next_block + split.len() - 1
+                                for local in guard_inliner.generated_locals:
+                                    generated_locals = generated_locals.push(local)
+                                cur_next_id = guard_inliner.next_local_id
+                                did_inline = true
+                                continue
                     # Not inlineable - keep original instruction
                     new_instructions = new_instructions.push(inst)
                 case _:
                     new_instructions = new_instructions.push(inst)
 
         if did_inline:
+            val open_block = MirBlock(
+                id: open_id, label: open_label,
+                instructions: new_instructions, terminator: block.terminator
+            )
+            if done_blocks.len() == 0:
+                return (InlineResult(
+                    block: open_block,
+                    did_inline: true,
+                    generated_locals: generated_locals,
+                    extra_blocks: [],
+                    next_block_id: cur_next_block
+                ), cur_next_id)
+            # The first finished block kept the original id; the rest, then
+            # the open tail, are the split-off blocks in id order.
+            var extra_blocks: [MirBlock] = []
+            var done_idx = 1
+            while done_idx < done_blocks.len():
+                extra_blocks = extra_blocks.push(done_blocks[done_idx])
+                done_idx = done_idx + 1
+            extra_blocks = extra_blocks.push(open_block)
             (InlineResult(
-                block: MirBlock(
-                    id: block.id, label: block.label,
-                    instructions: new_instructions, terminator: block.terminator
-                ),
+                block: done_blocks[0],
                 did_inline: true,
-                generated_locals: generated_locals
+                generated_locals: generated_locals,
+                extra_blocks: extra_blocks,
+                next_block_id: cur_next_block
             ), cur_next_id)
         else:
-            (InlineResult(block: block, did_inline: false, generated_locals: []), cur_next_id)
+            (InlineResult(block: block, did_inline: false, generated_locals: [], extra_blocks: [], next_block_id: cur_next_block), cur_next_id)
 
     fn extract_func_symbol_id(op: MirOperand) -> i64?:
         """Extract function symbol ID from a Const operand with FuncPtr type."""
@@ -501,6 +571,13 @@ pub fn next_inline_local_id(caller: MirFunction, extra_locals: [MirLocal]) -> i6
     for local in extra_locals:
         if local.id.id >= next_id:
             next_id = local.id.id + 1
+    next_id
+
+pub fn next_inline_block_id(caller: MirFunction) -> i64:
+    var next_id = 0
+    for block in caller.blocks:
+        if block.id.id >= next_id:
+            next_id = block.id.id + 1
     next_id
 
 pub fn inline_symbol_id_value(symbol: SymbolId) -> i64:

@@ -1,0 +1,203 @@
+"""
+## Purpose and audience
+Purpose: Pin that the integer div/mod zero-divisor guard of todo 1099 does not
+cost MIR inlining or constant divisors: a small helper whose only extra blocks
+are the guard is still inlined with its trap intact, and a divisor that is a
+non-zero compile-time constant (`val N = 8`) gets no guard at all.
+Audience: compiler engineers working on MIR lowering and the MIR inliner.
+"""
+# @cover src/compiler/60.mir_opt/mir_opt/_Inline/driver.spl
+# @cover src/compiler/60.mir_opt/mir_opt/_Inline/policy.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# Regression: todo_db row 1108 (perf follow-up of row 1099)
+# @manual_section: int-div-guard-inline
+
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.common.mir_target_context.{mir_target_context_from}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir_opt.inline.{create_inline_pass, create_inline_small_pass, inline_run_on_module}
+
+fn cfg_problems(function: MirFunction) -> text:
+    # Every block id is unique and every branch target names an existing block.
+    var problems = ""
+    var seen: Dict<i64, bool> = {}
+    for block in function.blocks:
+        if seen.has(block.id.id):
+            problems = problems + "duplicate block {block.id.id};"
+        seen[block.id.id] = true
+    for block in function.blocks:
+        match block.terminator:
+            case MirTerminator.If(_, then_, else_):
+                if not seen.has(then_.id):
+                    problems = problems + "missing then {then_.id};"
+                if not seen.has(else_.id):
+                    problems = problems + "missing else {else_.id};"
+            case MirTerminator.Goto(target):
+                if not seen.has(target.id):
+                    problems = problems + "missing goto {target.id};"
+            case _: ()
+    if not seen.has(function.entry_block.id):
+        problems = problems + "missing entry;"
+    var local_ids: Dict<i64, bool> = {}
+    for local in function.locals:
+        if local_ids.has(local.id.id):
+            problems = problems + "duplicate local {local.id.id};"
+        local_ids[local.id.id] = true
+    problems
+
+fn lower_fn(src: text, target_name: text, inline_mode: i64) -> text:
+    # inline_mode: 0 = lowering only, 1 = standard inline pass, 2 = small-function pass
+    val filename = "divguard.spl"
+    val module = parse_full_frontend(src, filename, filename, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(filename)
+    val hir = hir_lowering.lower_module(module)
+    var mir_lowering = MirLowering.new_for_target(hir.symbols, mir_target_context_from("x86_64-unknown-linux-gnu", "unknown", "unknown", "llvm", -1))
+    var mir = mir_lowering.lower_module(hir)
+    var result = ""
+    for error in hir_lowering.errors:
+        result = result + "HIR_ERROR:" + error.message + "\n"
+    for error in mir_lowering.errors:
+        result = result + "MIR_ERROR:" + error.message + "\n"
+    if inline_mode == 1:
+        mir = inline_run_on_module(create_inline_pass(), mir)
+    elif inline_mode == 2:
+        mir = inline_run_on_module(create_inline_small_pass(), mir)
+    for function in mir.functions.values():
+        if function.name == target_name or function.name.ends_with("." + target_name):
+            val problems = cfg_problems(function)
+            if problems != "":
+                result = result + "CFG_ERROR:" + problems + "\n"
+            result = result + serialize_mir_function(function)
+    result
+
+fn count(haystack: text, needle: text) -> i64:
+    haystack.split(needle).len() - 1
+
+fn clean(mir: text) -> bool:
+    mir != "" and not mir.contains("HIR_ERROR:") and not mir.contains("MIR_ERROR:") and not mir.contains("CFG_ERROR:")
+
+val SLOT_SRC = "fn slot(h: i64, cap: i64) -> i64:\n    h % cap\n\n"
+
+describe "integer div/mod guard keeps inlining and constant divisors cheap", tag: ["only-compiled"]:
+    it "inlines an unguarded helper (control)":
+        # @req REQ-COMPILER-MIR-INLINE-001
+        step("Verify the harness inlines a single-block helper, so a kept call below means block shape")
+        val src = "fn slot(h: i64) -> i64:\n    h % 8\n\nfn user(a: i64) -> i64:\n    val s = slot(a)\n    s + 1\n"
+        val before = lower_fn(src, "user", 0)
+        expect(clean(before)).to_equal(true)
+        expect(count(before, ".slot\"")).to_equal(1)  # oracle: non-vacuous, the call exists before the pass
+        val after = lower_fn(src, "user", 1)
+        expect(clean(after)).to_equal(true)
+        expect(count(after, ".slot\"")).to_equal(0)
+        expect(count(after, "\"Rem\"")).to_equal(1)
+
+    it "inlines a helper whose only extra blocks are the zero-divisor guard":
+        # @req REQ-COMPILER-MIR-INLINE-002
+        step("Verify slot(h, cap) = h % cap is spliced into the caller with its trap")
+        val src = SLOT_SRC + "fn user(a: i64, b: i64) -> i64:\n    val s = slot(a, b)\n    s + 1\n"
+        val callee = lower_fn(src, "slot", 0)
+        expect(clean(callee)).to_equal(true)
+        expect(count(callee, "rt_trap_div_zero")).to_equal(1)  # oracle: the helper really is guarded
+        val after = lower_fn(src, "user", 1)
+        expect(clean(after)).to_equal(true)
+        expect(count(after, ".slot\"")).to_equal(0)
+        expect(count(after, "\"Rem\"")).to_equal(1)
+        expect(count(after, "\"Add\"")).to_equal(1)  # oracle: the caller's own tail survived the split
+        expect(count(after, "rt_trap_div_zero")).to_equal(1)  # oracle: todo 1099 trap kept in the inlined copy
+        expect(count(after, "\"Abort\":\"modulo by zero\"")).to_equal(1)
+        expect(count(after, "\"terminator\":{\"Return\"")).to_equal(1)
+        expect(count(after, "\"If\"")).to_equal(1)
+
+    it "inlines the guarded helper under the small-function policy too":
+        # @req REQ-COMPILER-MIR-INLINE-003
+        step("Verify the code-size pipeline level admits the guarded helper")
+        val src = SLOT_SRC + "fn user(a: i64, b: i64) -> i64:\n    val s = slot(a, b)\n    s + 1\n"
+        val after = lower_fn(src, "user", 2)
+        expect(clean(after)).to_equal(true)
+        expect(count(after, ".slot\"")).to_equal(0)
+        expect(count(after, "rt_trap_div_zero")).to_equal(1)
+
+    it "inlines two guarded calls in one block":
+        # @req REQ-COMPILER-MIR-INLINE-004
+        step("Verify both call sites are split and each keeps its own trap")
+        val src = SLOT_SRC + "fn user(a: i64, b: i64) -> i64:\n    slot(a, b) + slot(b, a)\n"
+        val after = lower_fn(src, "user", 1)
+        expect(clean(after)).to_equal(true)
+        expect(count(after, ".slot\"")).to_equal(0)
+        expect(count(after, "\"Rem\"")).to_equal(2)
+        expect(count(after, "rt_trap_div_zero")).to_equal(2)
+        expect(count(after, "\"Abort\"")).to_equal(2)
+        expect(count(after, "\"Add\"")).to_equal(1)
+        expect(count(after, "\"terminator\":{\"Return\"")).to_equal(1)
+
+    it "inlines a guarded call inside a loop body":
+        # @req REQ-COMPILER-MIR-INLINE-005
+        step("Verify a non-entry block is split and the loop's edges still resolve")
+        val src = SLOT_SRC + "fn user(n: i64, cap: i64) -> i64:\n    var total = 0\n    var i = 0\n    while i < n:\n        total = total + slot(i, cap)\n        i = i + 1\n    total\n"
+        val before = lower_fn(src, "user", 0)
+        expect(count(before, ".slot\"")).to_equal(1)
+        val after = lower_fn(src, "user", 1)
+        expect(clean(after)).to_equal(true)
+        expect(count(after, ".slot\"")).to_equal(0)
+        expect(count(after, "\"Rem\"")).to_equal(1)
+        expect(count(after, "rt_trap_div_zero")).to_equal(1)
+        expect(count(after, "\"Goto\"")).to_equal(count(before, "\"Goto\""))  # oracle: loop edges unchanged
+
+    it "inlines a helper with two guarded divisions":
+        # @req REQ-COMPILER-MIR-INLINE-006
+        step("Verify a chain of guards is accepted and every trap is kept")
+        val src = "fn mix(a: i64, b: i64, c: i64) -> i64:\n    (a / b) % c\n\nfn user(a: i64, b: i64, c: i64) -> i64:\n    mix(a, b, c) + 1\n"
+        val after = lower_fn(src, "user", 1)
+        expect(clean(after)).to_equal(true)
+        expect(count(after, ".mix\"")).to_equal(0)
+        expect(count(after, "\"Div\"")).to_equal(1)
+        expect(count(after, "\"Rem\"")).to_equal(1)
+        expect(count(after, "rt_trap_div_zero")).to_equal(2)
+        expect(count(after, "\"Abort\":\"division by zero\"")).to_equal(1)
+        expect(count(after, "\"Abort\":\"modulo by zero\"")).to_equal(1)
+
+    it "keeps a helper with real branching as a call":
+        # @req REQ-COMPILER-MIR-INLINE-007
+        step("Verify only the abort-guard shape is admitted, not general control flow")
+        val src = "fn pick(a: i64, b: i64) -> i64:\n    if a > b:\n        return a\n    b\n\nfn user(a: i64, b: i64) -> i64:\n    pick(a, b) + 1\n"
+        val after = lower_fn(src, "user", 1)
+        expect(clean(after)).to_equal(true)
+        expect(count(after, ".pick\"")).to_equal(1)
+
+    it "emits no guard for a non-zero module constant divisor":
+        # @req REQ-COMPILER-MIR-INLINE-008
+        step("Verify a / N, a % N and x /= N with val N = 8 stay branch-free")
+        val consts = "val N = 8\n\n"
+        val div_mir = lower_fn(consts + "fn cq(a: i64) -> i64:\n    a / N\n", "cq", 0)
+        expect(clean(div_mir)).to_equal(true)
+        expect(count(div_mir, "\"Div\"")).to_equal(1)  # oracle: non-vacuous, the Div was lowered
+        expect(count(div_mir, "rt_trap_div_zero")).to_equal(0)
+        val mod_mir = lower_fn(consts + "fn cm(a: i64) -> i64:\n    a % N\n", "cm", 0)
+        expect(clean(mod_mir)).to_equal(true)
+        expect(count(mod_mir, "\"Rem\"")).to_equal(1)
+        expect(count(mod_mir, "rt_trap_div_zero")).to_equal(0)
+        val cdiv_mir = lower_fn(consts + "fn cd(a: i64) -> i64:\n    var x = a\n    x /= N\n    x\n", "cd", 0)
+        expect(clean(cdiv_mir)).to_equal(true)
+        expect(count(cdiv_mir, "\"Div\"")).to_equal(1)
+        expect(count(cdiv_mir, "rt_trap_div_zero")).to_equal(0)
+
+    it "keeps the guard for a zero or mutable module divisor":
+        # @req REQ-COMPILER-MIR-INLINE-009
+        step("Verify val Z = 0 and var M = 8 divisors are still checked")
+        val zero_mir = lower_fn("val Z = 0\n\nfn zq(a: i64) -> i64:\n    a / Z\n", "zq", 0)
+        expect(clean(zero_mir)).to_equal(true)
+        expect(count(zero_mir, "\"Div\"")).to_equal(1)
+        expect(count(zero_mir, "rt_trap_div_zero")).to_equal(1)
+        val var_mir = lower_fn("var M = 8\n\nfn mq(a: i64) -> i64:\n    a / M\n", "mq", 0)
+        expect(clean(var_mir)).to_equal(true)
+        expect(count(var_mir, "\"Div\"")).to_equal(1)
+        expect(count(var_mir, "rt_trap_div_zero")).to_equal(1)
+        val local_mir = lower_fn("fn lq(a: i64, b: i64) -> i64:\n    var d = 8\n    d = b\n    a / d\n", "lq", 0)
+        expect(clean(local_mir)).to_equal(true)
+        expect(count(local_mir, "\"Div\"")).to_equal(1)
+        expect(count(local_mir, "rt_trap_div_zero")).to_equal(1)  # oracle: a reassigned local is not a constant

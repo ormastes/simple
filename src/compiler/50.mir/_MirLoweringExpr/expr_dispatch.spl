@@ -8007,14 +8007,50 @@ impl MirLowering:
         val target_os = self.get_target_os()
         target_os == "linux" or target_os == "macos" or target_os == "windows" or target_os == "freebsd"
 
+    me divisor_is_nonzero_int_const_v1(divisor: LocalId) -> bool:
+        """The divisor's latest definition in the block being built is a
+        non-zero i64 constant (`val N = 8` folds to one), so it cannot be
+        zero when the Div/Rem runs. Only side-effect-free definitions of
+        other locals are stepped over; anything else keeps the guard."""
+        val pending = self.builder.instructions
+        var idx = pending.len() - 1
+        while idx >= 0:
+            match pending[idx].kind:
+                case MirInstKind.Const(dest, value, type_):
+                    if dest.id == divisor.id:
+                        match type_.kind:
+                            case MirTypeKind.I64:
+                                match value:
+                                    case MirConstValue.Int(known): return known != 0
+                                    case _: return false
+                            case _: return false
+                case MirInstKind.Copy(dest, _):
+                    if dest.id == divisor.id: return false
+                case MirInstKind.Move(dest, _):
+                    if dest.id == divisor.id: return false
+                case MirInstKind.BinOp(dest, _, _, _):
+                    if dest.id == divisor.id: return false
+                case MirInstKind.UnaryOp(dest, _, _):
+                    if dest.id == divisor.id: return false
+                case MirInstKind.Cast(dest, _, _):
+                    if dest.id == divisor.id: return false
+                case MirInstKind.LoadGlobal(dest, _):
+                    if dest.id == divisor.id: return false
+                case _: return false
+            idx = idx - 1
+        false
+
     me emit_int_div_zero_trap_v1(divisor: LocalId, is_modulo: bool):
         """Native twin of the interpreter's integer division-by-zero error and
         of the seed JIT guard (codegen/instr/core.rs): a zero integer divisor
         calls rt_trap_div_zero (reports, exit 1) instead of running on with the
         hardware answer (aarch64 sdiv/udiv yield 0) or a SIGFPE. The caller
         emits the Div/Rem in the ok block. Callers skip float operands and
-        non-zero literal divisors."""
+        non-zero literal divisors; a divisor lowered to a non-zero constant
+        (module `val`) is skipped here (todo 1108)."""
         if not self.int_div_zero_trap_target_v1():
+            return
+        if self.divisor_is_nonzero_int_const_v1(divisor):
             return
         var b = self.builder
         var divisor_word = divisor
