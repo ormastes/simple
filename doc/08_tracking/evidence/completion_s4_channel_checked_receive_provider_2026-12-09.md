@@ -1,0 +1,7 @@
+# S4/C3 atomic checked receive provider contract
+
+The native Channel diagnostic reproduced an open-empty receive as a non-nil language value. The existing C provider uses raw integer zero for both empty and a legitimate queued zero word. The legacy scalar C ABI must remain compatible; guessing presence from that word or checking queue length separately is insufficient.
+
+The transitional POSIX C owner now exposes `rt_channel_try_recv_checked(id, out)` and `rt_channel_recv_checked(id, out)`. A single channel-lock decision returns status 1 (Present, writes the exact raw payload word), 2 (OpenEmpty, nonblocking only), or 0 (Closed/invalid, no output change). Unsupported build provider returns 3 without writing. A null output pointer is rejected before dequeue. Closing preserves buffered FIFO receive. The legacy scalar methods delegate to the same owner and intentionally retain their zero-sentinel behavior. This consolidates the two existing C dequeue implementations; the C3 replacement work must preserve the checked status/out contract and eventual pure-Simple provider semantics.
+
+This is a C-provider interface change only. The Simple language adapter must still adopt an atomic status/out representation with correct generic payload ABI, explicitly preserve legitimate zero and nullable payloads, and qualify interpreter/native/other providers before claiming the library contract fixed. No SDK or SSpec execution is claimed. The existing native C selfcheck adds explicit status/out controls alongside the legacy checked-send and serial cases.

@@ -32,6 +32,8 @@ extern int64_t rt_channel_new_bounded(int64_t max_capacity);
 extern int64_t rt_channel_send_checked(int64_t id, int64_t value);
 extern int64_t rt_channel_send(int64_t id, int64_t value);
 extern int64_t rt_channel_try_recv(int64_t id);
+extern int64_t rt_channel_recv_checked(int64_t id, int64_t* out);
+extern int64_t rt_channel_try_recv_checked(int64_t id, int64_t* out);
 extern void rt_channel_close(int64_t id);
 extern int64_t rt_channel_is_closed(int64_t id);
 
@@ -198,8 +200,35 @@ static void test_serial_open_fail_closed(void) {
     printf("serial_fail_closed_pty=%s\n", pty_tested ? "verified" : "unavailable");
 }
 
+static void test_channel_checked_receive(void) {
+    int64_t ch = rt_channel_new_bounded(2);
+    CHECK(ch >= 0, "checked receive channel allocation");
+    if (ch < 0) return;
+    int64_t out = 12345;
+    CHECK(rt_channel_try_recv_checked(ch, &out) == 2 && out == 12345,
+          "open empty is distinct and leaves output untouched");
+    CHECK(rt_channel_send_checked(ch, 0) == 1, "queue actual zero word");
+    CHECK(rt_channel_send_checked(ch, -17) == 1, "queue second word");
+    CHECK(rt_channel_try_recv_checked(ch, NULL) == 0,
+          "missing out pointer is rejected before dequeue");
+    CHECK(rt_channel_try_recv_checked(ch, &out) == 1 && out == 0,
+          "actual zero word is present, not empty");
+    rt_channel_close(ch);
+    CHECK(rt_channel_recv_checked(ch, &out) == 1 && out == -17,
+          "closed channel drains buffered word via blocking receive");
+    out = 12345;
+    CHECK(rt_channel_recv_checked(ch, &out) == 0 && out == 12345,
+          "closed empty returns closed and leaves output untouched");
+    CHECK(rt_channel_try_recv_checked(ch, &out) == 0 && out == 12345,
+          "closed empty nonblocking status is closed");
+    CHECK(rt_channel_try_recv_checked(-1, &out) == 0 && out == 12345,
+          "invalid handle leaves output untouched");
+    printf("channel_checked_receive_status_out=verified\n");
+}
+
 int main(void) {
     test_channel_bounded_and_checked();
+    test_channel_checked_receive();
     test_serial_open_fail_closed();
 
     if (g_failures != 0) {
