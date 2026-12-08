@@ -125,3 +125,11 @@ exist but have no consumers.
 
 - 2026-11-29: producer/frontend identity binds the loaded `libsimple*.so` closure of a dynlib compiler (`<exe>+dynlibs:<digest>`; fail closed on unreadable/deleted mappings). See `../../feature_expert/cache_identity/skill.md`.
 - 2026-11-28: generic instance consumer contract (plan S3-F2) landed as data only: the `needed-instance|` companion section in `src/compiler/00.common/cache_contract/needed_instance_v1.spl` and its producer in `src/compiler/30.types/generic_subst/generic_concrete_view_v1.spl`. Nothing in `80.driver` reads or writes it yet; rows carry template module, symbol and roots so a cache hit can replay its requests (S3-F3).
+- 2026-12-08: HIR cache hits:
+  - Entries are read as scope-owned text (`rt_file_read_regular_no_follow_bounded`;
+    `rt_file_read_text` is never freed).
+  - Decoded texts are shared across entries (`hir_decode_share_arm_v1` /
+    `hir_decode_share_commit_v1`, `SIMPLE_HIR_DECODE_SHARE=0` to disable).
+  - The `[hir-cache]` summary ends with `shared_text_hits=` and
+    `shared_texts=`.
+  - See `../../feature_expert/memory_infra/skill.md`.
