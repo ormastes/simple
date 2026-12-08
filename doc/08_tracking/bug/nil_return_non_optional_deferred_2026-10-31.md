@@ -211,3 +211,18 @@ Deferred, with reasons:
 - **Native runtime:** `io_print.rs` `rt_stdout_write` / `rt_stderr_write` still
   print the display form for `[u8]`. The interpreter is fixed; compiled
   binaries are not.
+
+## Compiler-core check & `rt_bytes_to_text` pass (2026-12-08)
+
+- **Fixed in `src/compiler/`:**
+  - `src/compiler/70.backend/backend/backend_types.spl`: removed duplicate `extern fn rt_bytes_to_text`, changed declaration to `-> text?`, and updated `compileerror_owned_text` to `rt_bytes_to_text(value.bytes()) ?? value`.
+  - `src/compiler/80.driver/driver_entry_closure_core.spl`: changed `extern fn rt_bytes_to_text` to `-> text?` and updated probe call to `rt_bytes_to_text(probe_bytes) ?? ""`.
+- **Current compiler-core state:**
+  - `src/compiler/40.mono/` has been removed from the tree; `hir_codec.spl`, `hir_codec_support.spl`, `flat_pool_codec.spl`, and `switch_operators_calls.spl` now report 0 `NIL-RET-001` findings (`nil_return_non_optional_lint_rule()`).
+  - `src/compiler/50.mir/mir_data.spl:339` (`end_function() -> MirFunction` returning `None` when sentinel credit is exhausted) is intentionally pinned by `test/01_unit/compiler/mir/loop_view_builder_capture_v1_spec.spl` (20/20 PASS).
+  - `src/compiler/00.common/value_access.spl:rt_enum_payload:TPayload` remains an intentional `@unsafe` generic raw-ABI boundary.
+- **Verified (interpreter):**
+  - `test/01_unit/compiler/lint/nil_return_non_optional_rule_spec.spl`: 16/16 PASS
+  - `test/01_unit/compiler/80.driver/entry_import_resolution_breadth_spec.spl`: 5/5 PASS
+  - `test/01_unit/compiler/backend_plugin/backend_plugin_contract_spec.spl`: 5/5 PASS
+- **Remaining open outside `src/compiler/`:** `scripts/check/check-non-optional-nil-return.shs` still reports non-compiler class (a)/(b) debt (`src/lib/**`, `src/os/**`, `src/runtime/simple_core/core_string.spl`, `rt_alias_map.sdn`, `test/**`) plus native `io_print.rs` `[u8]` output.
