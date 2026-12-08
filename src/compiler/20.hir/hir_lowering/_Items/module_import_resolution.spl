@@ -562,28 +562,31 @@ impl HirLowering:
         val target: ModuleSurface = self.module_surfaces.surfaces[target_index]
         if target.physical_index != target_index or target.generation != self.module_surfaces.generation:
             return false
-        self._hir_surface_is_empty_placeholder_v1(target)
+        target.worker_placeholder_v1 and self._hir_surface_is_empty_placeholder_v1(target)
 
     fn _hir_sibling_has_direct_named_placeholder_v1(imported_mod: ModuleSurface) -> bool:
+        # A glob can provide a competing terminal type. Leave the existing
+        # exact resolver in charge whenever such a route could exist.
+        var found = false
         var import_index = 0
-        while import_index < imported_mod.import_target_indices.len():
+        while import_index < imported_mod.imports.len():
+            if import_index + 1 >= imported_mod.import_item_offsets.len():
+                return false
+            if imported_mod.import_item_offsets[import_index] == imported_mod.import_item_offsets[import_index + 1]:
+                return false
             if self._hir_sibling_direct_named_placeholder_v1(imported_mod, import_index):
-                return true
+                found = true
             import_index = import_index + 1
-        false
+        found
 
-    fn _hir_sibling_callable_dependency_placeholder_v1(imported_mod: ModuleSurface,
-            callable: ModuleSurfaceCallable, dependency: text) -> bool:
-        # Only defer a named dependency with one exact explicit import route
-        # to an unbuilt surface. A wildcard, unresolved path, ambiguity,
-        # built-but-missing declaration or local binder is not this case.
+    fn _hir_sibling_callable_dependency_state_v1(imported_mod: ModuleSurface, dependency: text) -> i64:
+        # 0: proven primitive/builtin; 1: exact named worker placeholder;
+        # 2: any other dependency (leave the existing strict path in charge).
         val name = hir_dependency_type_name(dependency)
-        if name == "" or hir_dependency_is_builtin_type(name) or hir_dependency_is_qualified_path(name):
-            return false
-        for type_param in callable.type_params:
-            if type_param.name == name: return false
-        if hir_module_declares_item(imported_mod, name):
-            return false
+        if name == "" or hir_dependency_is_builtin_type(name):
+            return 0
+        if hir_dependency_is_qualified_path(name) or hir_module_declares_item(imported_mod, name):
+            return 2
         var matched = false
         var import_index = 0
         while import_index < imported_mod.imports.len() and import_index + 1 < imported_mod.import_item_offsets.len():
@@ -596,35 +599,51 @@ impl HirLowering:
                     imported_mod.import_item_names[item_index]
                 if local == name:
                     if matched or not self._hir_sibling_direct_named_placeholder_v1(imported_mod, import_index):
-                        return false
+                        return 2
                     matched = true
                 item_index = item_index + 1
             import_index = import_index + 1
-        matched
+        if matched:
+            return 1
+        # These three container spellings have direct lower_named_kind arms.
+        # No explicit owner route or local declaration was found above.
+        if name == "Result" or name == "Option" or name == "Dict":
+            return 0
+        # In particular do not hide an independent missing/built nominal.
+        2
 
-    fn _hir_sibling_callable_type_placeholder_v1(imported_mod: ModuleSurface,
-            callable: ModuleSurfaceCallable, type_: Type, projected_name: text, projected_array_name: text) -> bool:
-        # Retained surface scalar projections carry the nominal name even
-        # when the parser's aggregate carrier loses that field. The existing
-        # parser-owned dependency walk also covers nested Result/tuple types.
-        if self._hir_sibling_callable_dependency_placeholder_v1(imported_mod, callable, projected_name) or
-                self._hir_sibling_callable_dependency_placeholder_v1(imported_mod, callable, projected_array_name):
-            return true
+    fn _hir_sibling_callable_type_state_v1(imported_mod: ModuleSurface,
+            type_: Type, projected_name: text, projected_array_name: text) -> i64:
+        # Retained scalar projections carry the nominal name even when the
+        # parser aggregate loses it; the parser-owned walk covers nested types.
+        var state = self._hir_sibling_callable_dependency_state_v1(imported_mod, projected_name)
+        val array_state = self._hir_sibling_callable_dependency_state_v1(imported_mod, projected_array_name)
+        if state == 2 or array_state == 2: return 2
+        if array_state == 1: state = 1
         for dependency in parser_type_named_dependencies(type_):
-            if self._hir_sibling_callable_dependency_placeholder_v1(imported_mod, callable, dependency):
-                return true
-        false
+            val dep_state = self._hir_sibling_callable_dependency_state_v1(imported_mod, dependency)
+            if dep_state == 2: return 2
+            if dep_state == 1: state = 1
+        state
 
     fn _hir_sibling_callable_targets_placeholder_v1(imported_mod: ModuleSurface, callable: ModuleSurfaceCallable) -> bool:
+        # Generic bounds/defaults need their own proof; this first repair
+        # covers non-generic facade callables only. Never return at the first
+        # placeholder: every other dependency must remain independently valid.
+        if callable.type_params.len() > 0: return false
+        var found = false
         for raw_param in callable.params:
             val param: ModuleSurfaceParam = raw_param
-            if self._hir_sibling_callable_type_placeholder_v1(imported_mod, callable,
-                    param.type_, param.type_name, param.array_element_name):
-                return true
+            val state = self._hir_sibling_callable_type_state_v1(imported_mod,
+                    param.type_, param.type_name, param.array_element_name)
+            if state == 2: return false
+            if state == 1: found = true
         if callable.has_return_type:
-            return self._hir_sibling_callable_type_placeholder_v1(imported_mod, callable,
-                callable.return_type, callable.return_type_name, callable.return_array_element_name)
-        false
+            val state = self._hir_sibling_callable_type_state_v1(imported_mod,
+                    callable.return_type, callable.return_type_name, callable.return_array_element_name)
+            if state == 2: return false
+            if state == 1: found = true
+        found
 
     me register_package_sibling_symbols(imported_mod: ModuleSurface, imported_mod_name: text, import_span: Span):
         # Directory siblings share declarations and explicit exports, but a
