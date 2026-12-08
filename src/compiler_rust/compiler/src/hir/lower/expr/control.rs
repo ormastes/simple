@@ -467,10 +467,103 @@ impl Lowerer {
         }
     }
 
+    /// One function type for two function values, or `None` when their
+    /// signatures conflict (todo 1110, "like Rust"). A parameter or result
+    /// that an unannotated lambda left as `any` (or that carries only a
+    /// suffix-guessed type) is an inference variable: it takes the other
+    /// side's type. Every other position must be the same type.
+    pub(crate) fn unify_fn_types(&mut self, a: TypeId, b: TypeId) -> Option<TypeId> {
+        if a == b {
+            return Some(a);
+        }
+        let (Some(HirType::Function { params: pa, ret: ra }), Some(HirType::Function { params: pb, ret: rb })) =
+            (self.module.types.get(a).cloned(), self.module.types.get(b).cloned())
+        else {
+            return None;
+        };
+        if pa.len() != pb.len() {
+            return None;
+        }
+        let mut params = Vec::with_capacity(pa.len());
+        for (&x, &y) in pa.iter().zip(pb.iter()) {
+            params.push(self.unify_fn_position(x, y)?);
+        }
+        let ret = self.unify_fn_position(ra, rb)?;
+        if params == pa && ret == ra {
+            return Some(a);
+        }
+        if params == pb && ret == rb {
+            return Some(b);
+        }
+        Some(self.module.types.register(HirType::Function { params, ret }))
+    }
+
+    fn unify_fn_position(&mut self, x: TypeId, y: TypeId) -> Option<TypeId> {
+        if self.fn_position_is_open(x) {
+            return Some(y);
+        }
+        if self.fn_position_is_open(y) {
+            return Some(x);
+        }
+        let mut visited = std::collections::HashSet::new();
+        if self.hir_types_structurally_equal(x, y, &mut visited, 0) {
+            return Some(x);
+        }
+        self.unify_fn_types(x, y)
+    }
+
+    /// A function type position an unannotated lambda left open (see
+    /// `unify_fn_types`).
+    fn fn_position_is_open(&self, t: TypeId) -> bool {
+        matches!(self.module.types.get(t), Some(HirType::Any)) || self.suffix_guessed_return_types.contains(&t)
+    }
+
+    /// Whether `value` has a concrete parameter or result type where
+    /// `declared` is still open.
+    pub(crate) fn fn_type_fills_open_position(&self, declared: TypeId, value: TypeId) -> bool {
+        let (Some(HirType::Function { params: pd, ret: rd }), Some(HirType::Function { params: pv, ret: rv })) =
+            (self.module.types.get(declared), self.module.types.get(value))
+        else {
+            return false;
+        };
+        let fills = |d: TypeId, v: TypeId| self.fn_position_is_open(d) && !self.fn_position_is_open(v);
+        pd.len() == pv.len() && (pd.iter().zip(pv.iter()).any(|(&d, &v)| fills(d, v)) || fills(*rd, *rv))
+    }
+
     /// Two function types with the same parameter and result types.
-    fn fn_types_agree(&self, a: TypeId, b: TypeId) -> bool {
+    pub(crate) fn fn_types_equal(&self, a: TypeId, b: TypeId) -> bool {
         let mut visited = std::collections::HashSet::new();
         self.hir_types_structurally_equal(a, b, &mut visited, 0)
+    }
+
+    /// The signature of `e` when it is known to be a lambda closure: a lambda
+    /// literal, a composition block, an immutable local bound to one
+    /// (`fn_local_resolved_sigs`, which also holds what it was bound to since),
+    /// or `if`/`match` arms that all are. Only such a value may have its open
+    /// positions unified with a concrete signature: a closure adapts to the
+    /// boundary it is called through, while any other value typed
+    /// `fn(_) -> _` (a parameter, an element, a call result) may be a
+    /// function compiled for one concrete signature.
+    pub(crate) fn lambda_closure_signature(&self, e: &HirExpr, ctx: &FunctionContext) -> Option<TypeId> {
+        match &e.kind {
+            HirExprKind::Lambda { .. } => Some(e.ty),
+            HirExprKind::Local(index) => ctx.fn_local_resolved_sigs.get(index).copied(),
+            HirExprKind::Block(stmts) => match stmts.last() {
+                Some(HirStmt::Expr(tail)) => self.lambda_closure_signature(tail, ctx).map(|_| e.ty),
+                _ => None,
+            },
+            HirExprKind::LetIn { body, .. } => self.lambda_closure_signature(body, ctx).map(|_| e.ty),
+            HirExprKind::If {
+                then_branch,
+                else_branch: Some(else_branch),
+                ..
+            } => {
+                self.lambda_closure_signature(then_branch, ctx)?;
+                self.lambda_closure_signature(else_branch, ctx)?;
+                Some(e.ty)
+            }
+            _ => None,
+        }
     }
 
     /// Two judged types that cannot share one slot: different classes, or
@@ -543,7 +636,7 @@ impl Lowerer {
     /// types `join_class` does not judge are left to the existing rules.
     /// `labels` name the two arms in the message.
     fn join_value_arms(
-        &self,
+        &mut self,
         then_arm: &mut HirExpr,
         else_arm: &mut HirExpr,
         ty: &mut TypeId,
@@ -604,7 +697,26 @@ impl Lowerer {
         // A function arm joined with a scalar or with a function of another
         // signature is not exempt for `unsafe` code or scripts: the joined
         // slot is called through its one declared signature (todo 1110).
-        let fn_mismatch = (a == JOIN_FN || b == JOIN_FN) && (a != b || !self.fn_types_agree(then_arm.ty, else_arm.ty));
+        // Two function arms unify (an unannotated lambda position takes the
+        // sibling's type); the join is the unified signature, so a further
+        // arm is judged against what these two settled.
+        // Only an arm known to be a lambda closure may have open positions
+        // filled by its sibling (`lambda_closure_signature`).
+        let (then_sig, else_sig) =
+            (self.lambda_closure_signature(then_arm, ctx), self.lambda_closure_signature(else_arm, ctx));
+        let (then_ty, else_ty) = (then_sig.unwrap_or(then_arm.ty), else_sig.unwrap_or(else_arm.ty));
+        let fn_join = if a == JOIN_FN && b == JOIN_FN {
+            self.unify_fn_types(then_ty, else_ty).filter(|&joined| {
+                (then_sig.is_some() || self.fn_types_equal(then_ty, joined))
+                    && (else_sig.is_some() || self.fn_types_equal(else_ty, joined))
+            })
+        } else {
+            None
+        };
+        let fn_mismatch = (a == JOIN_FN || b == JOIN_FN) && fn_join.is_none();
+        if let Some(joined) = fn_join {
+            *ty = joined;
+        }
         let disagree = fn_mismatch
             || a != b
             || (both_concrete && self.join_types_disagree(then_arm.ty, else_arm.ty, hollow));
@@ -630,10 +742,14 @@ impl Lowerer {
             HirExprKind::Dict(_) if self.join_class(arm.ty).is_none() => "Dict".to_string(),
             _ => self.join_type_name(arm.ty),
         };
+        let exemption = if fn_mismatch {
+            "a function-valued slot keeps one signature, in `unsafe` code and scripts too"
+        } else {
+            "only `unsafe` code or a script may mix arm types"
+        };
         let msg = format!(
             "{LOWERING_TYPE_ERROR_TAG} type mismatch: value arms disagree in {site}: {} is `{}` but {} is `{}`; \
-             give every arm one type (convert explicitly, or wrap the alternatives in an enum) -- \
-             only `unsafe` code or a script may mix arm types",
+             give every arm one type (convert explicitly, or wrap the alternatives in an enum) -- {exemption}",
             labels.0,
             name(then_arm),
             labels.1,

@@ -362,3 +362,104 @@ fn nil_or_unsafe_scalar_in_a_lambda_slot_is_a_type_mismatch() {
     assert_type_mismatch("fn main() -> i64:\n    val c = true\n    val f = if c: \\: 1 else: nil\n    f()\n");
     assert_type_mismatch("fn main() -> i64:\n    unsafe:\n        var f = \\: 1\n        f = 5\n    0\n");
 }
+
+const FN_VALUES: &str = "struct H:\n    cb: fn(i64) -> i64\n\nfn dbl(x: i64) -> i64:\n    x * 2\n\nfn half(x: f64) -> f64:\n    x * 0.5\n\nfn bang(s: text) -> text:\n    s + \"!\"\n\n";
+
+fn with_fn_values(main_body: &str) -> String {
+    format!("{FN_VALUES}fn main() -> i64:\n{main_body}")
+}
+
+/// "Like Rust" (todo 1110): a parameter or result an unannotated lambda left
+/// open is not a signature of its own. A value known to be a lambda closure
+/// (a lambda literal, an immutable local bound to one, or an alias of it)
+/// unifies with a concrete signature: written into a concretely typed local,
+/// and beside a concrete arm, whose type the join takes.
+#[test]
+fn an_open_lambda_unifies_with_a_concrete_signature() {
+    let cases: Vec<(String, i64)> = vec![
+        (with_fn_values("    var f = dbl\n    val t = \\x: x + 100\n    f = t\n    f(2)\n"), 102),
+        (with_fn_values("    val t = \\x: x + 100\n    val u = t\n    var f = dbl\n    f = u\n    f(2)\n"), 102),
+        (with_fn_values("    val c = false\n    val g = if c: dbl else: \\x: x + 1\n    g(5)\n"), 6),
+        (with_fn_values("    val c = true\n    val g = if c: \\x: x + 1 else: dbl\n    g(5)\n"), 6),
+        (
+            with_fn_values(
+                "    val k = 1\n    val g = match k:\n        case 0: dbl\n        case 1: \\x: x + 1\n        case _: \\x: 0\n    g(5)\n",
+            ),
+            6,
+        ),
+        (
+            with_fn_values(
+                "    var g = half\n    val u = \\x: x + 0.25\n    g = u\n    if g(2.0) == 2.25:\n        1\n    else:\n        0\n",
+            ),
+            1,
+        ),
+        (
+            with_fn_values(
+                "    val c = false\n    val g = if c: \\x: x + 1.5 else: half\n    if g(4.0) == 2.0:\n        1\n    else:\n        0\n",
+            ),
+            1,
+        ),
+        (with_fn_values("    var s = bang\n    val w = \\x: x + \"?\"\n    s = w\n    s(\"q\").len()\n"), 2),
+    ];
+    let borrowed: Vec<(&str, i64)> = cases.iter().map(|(src, want)| (src.as_str(), *want)).collect();
+    check_both(&borrowed);
+}
+
+/// The other direction is E1003: a local whose own type is still open
+/// (`var f = \x: x`) takes no concrete function. Its type would keep saying
+/// "open", and an alias or element of it carried the function into a local of
+/// another signature (JIT: a raw f64 function called with an i64). The
+/// faithful rule needs function-wide inference; until then the local wants an
+/// annotation.
+#[test]
+fn a_concrete_function_does_not_fill_an_open_lambda_local() {
+    for body in [
+        "    val h = H(cb: dbl)\n    var f = \\x: x\n    f = h.cb\n    0\n",
+        "    var f = \\x: x\n    f = dbl\n    0\n",
+        "    var f = \\x: x\n    f = half\n    val g = f\n    var h = dbl\n    h = g\n    h(3)\n",
+        "    var f = \\x: x\n    f = half\n    var h = dbl\n    h = [f][0]\n    h(3)\n",
+        "    var f = \\x: x + 1\n    f = \\x: 5\n    0\n",
+    ] {
+        assert_type_mismatch(&with_fn_values(body));
+    }
+}
+
+/// An open lambda binds to ONE concrete signature, and concrete signatures
+/// never mix: on a write, across arms, and inside `unsafe`.
+#[test]
+fn function_values_of_two_concrete_signatures_never_share_a_slot() {
+    for body in [
+        "    val t = \\x: x\n    var f = dbl\n    f = t\n    var g = bang\n    g = t\n    0\n",
+        "    val k = 1\n    val g = match k:\n        case 0: dbl\n        case 1: \\x: x\n        case _: bang\n    0\n",
+        "    val k = 1\n    val g = match k:\n        case 0: \\x: x\n        case 1: dbl\n        case _: half\n    0\n",
+        "    val c = true\n    val g = if c: dbl else: half\n    0\n",
+        "    var f = dbl\n    f = \\x: \"t\"\n    0\n",
+        "    var f = dbl\n    unsafe:\n        f = half\n    0\n",
+    ] {
+        assert_type_mismatch(&with_fn_values(body));
+    }
+}
+
+/// Only a known lambda closure adapts to the boundary it is called through.
+/// Any other value typed `fn(_) -> _` -- a parameter, an element, a mutable
+/// local -- may be a function compiled for one concrete signature (call
+/// arguments are not checked), so it keeps strict equality.
+#[test]
+fn an_open_typed_value_that_is_not_a_known_lambda_keeps_strict_equality() {
+    for src in [
+        "fn half(x: f64) -> f64:\n    x * 0.5\n\nfn usep(g: fn(any) -> any) -> f64:\n    var f = half\n    f = g\n    f(2.0)\n\nfn main() -> i64:\n    0\n",
+        "fn half(x: f64) -> f64:\n    x * 0.5\n\nfn usea(g: fn(any) -> any, c: bool) -> f64:\n    val f = if c: half else: g\n    f(2.0)\n\nfn main() -> i64:\n    0\n",
+        "fn dbl(x: i64) -> i64:\n    x * 2\n\nfn main() -> i64:\n    val fs = [\\x: x + 100]\n    var f = dbl\n    f = fs[0]\n    0\n",
+        "fn dbl(x: i64) -> i64:\n    x * 2\n\nfn main() -> i64:\n    var t = \\x: x\n    var f = dbl\n    f = t\n    0\n",
+    ] {
+        assert_type_mismatch(src);
+    }
+}
+
+/// `nil` stays writable into a function-valued local inside `unsafe` (nil is
+/// unsafe-only); calling through it is a run-time "not callable", not a jump.
+#[test]
+fn nil_written_into_a_lambda_local_inside_unsafe_still_lowers() {
+    lower("fn main() -> i64:\n    var f = \\: 1\n    val a = f()\n    unsafe:\n        f = nil\n    a\n")
+        .expect("an unsafe nil write into a lambda local lowers");
+}

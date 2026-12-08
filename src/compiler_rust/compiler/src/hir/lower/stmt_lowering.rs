@@ -983,6 +983,13 @@ impl Lowerer {
                     self.bind_uninferred_local(local_index, value.as_ref(), ctx);
                 }
                 ctx.locals[local_index].trait_dispatch_owner = trait_dispatch_owner;
+                // An immutable local bound to a lambda, or to another such
+                // local, is known to hold a lambda closure (todo 1110).
+                if matches!(let_stmt.mutability, ast::Mutability::Immutable) {
+                    if let Some(sig) = value.as_ref().and_then(|v| self.lambda_closure_signature(v, ctx)) {
+                        ctx.fn_local_resolved_sigs.insert(local_index, sig);
+                    }
+                }
                 self.record_optional_trait_payload(let_stmt.ty.as_ref().or(pattern_type), local_index, ctx);
                 if let Some(result_payload_types) = result_projection_type {
                     ctx.result_projection_types.insert(local_index, result_payload_types);
@@ -4230,43 +4237,66 @@ impl Lowerer {
     /// This is the only guard left (MIR's closure-local workaround is gone),
     /// so it holds in `unsafe` code and scripts too; only `nil` is still
     /// accepted inside `unsafe` (nil is unsafe-only).
+    ///
+    /// A parameter or result an unannotated lambda left open (`val t = \x: x`)
+    /// unifies with a concrete signature in ONE direction: the open lambda may
+    /// be written into a concretely typed local, which binds it to that
+    /// signature (`fn_local_resolved_sigs`), so writing it into a local of
+    /// another signature afterwards is the mismatch. A local whose own type
+    /// is still open takes no concrete function: that needs function-wide
+    /// inference, which this single-pass lowering does not have.
     fn reject_scalar_into_function_local(
-        &self,
+        &mut self,
         target: &HirExpr,
         value: &HirExpr,
-        ctx: &FunctionContext,
+        ctx: &mut FunctionContext,
     ) -> LowerResult<()> {
         use super::super::types::BinOp;
         let HirExprKind::Local(idx) = target.kind else {
             return Ok(());
         };
-        let Some((target_params, target_ret)) = self.known_fn_signature(target) else {
+        if self.known_fn_signature(target).is_none() {
             return Ok(());
-        };
-        let name = ctx.locals.get(idx).map(|l| l.name.as_str()).unwrap_or("<local>");
-        if let Some((params, ret)) = self.known_fn_signature(value) {
-            let mut visited = std::collections::HashSet::new();
-            let same = params.len() == target_params.len()
-                && params
-                    .iter()
-                    .zip(target_params.iter())
-                    .all(|(&a, &b)| self.hir_types_structurally_equal(a, b, &mut visited, 0))
-                && self.hir_types_structurally_equal(ret, target_ret, &mut visited, 0);
-            if same {
+        }
+        if self.known_fn_signature(value).is_some() {
+            let slot_ty = target.ty;
+            let closure_sig = self.lambda_closure_signature(value, ctx);
+            let value_ty = closure_sig.unwrap_or(value.ty);
+            if self.fn_types_equal(slot_ty, value_ty) {
                 return Ok(());
             }
-            let sig = |params: &[TypeId], ret: TypeId| {
-                let ps: Vec<String> = params.iter().map(|&p| self.join_type_name(p)).collect();
-                format!("fn({}) -> {}", ps.join(", "), self.join_type_name(ret))
+            // Nothing fills a position the local's own type leaves open: a
+            // concrete function (or a lambda with a concrete result) sitting
+            // in a slot typed `fn(_) -> _` would be carried by an alias or an
+            // element of the local into a slot of another signature, and be
+            // called through it. The other direction is fine for a value
+            // known to be a lambda closure: it may sit in a concretely typed
+            // slot, and is bound to that signature from here on.
+            let fills_open = self.fn_type_fills_open_position(slot_ty, value_ty);
+            let unifies = self.unify_fn_types(slot_ty, value_ty).is_some();
+            if unifies && !fills_open && closure_sig.is_some() {
+                if let HirExprKind::Local(source) = value.kind {
+                    ctx.fn_local_resolved_sigs.insert(source, slot_ty);
+                }
+                return Ok(());
+            }
+            let name = ctx.locals.get(idx).map(|l| l.name.as_str()).unwrap_or("<local>");
+            let advice = if unifies && fills_open {
+                format!(
+                    "the unannotated lambda `{name}` was bound to keeps its open parameter and result types; \
+                     give the local its function type (`var {name}: fn(..) -> .. = ..`)"
+                )
+            } else {
+                "a function-valued local keeps one signature".to_string()
             };
             return Err(LowerError::Unsupported(format!(
-                "{} type mismatch: `{name}` holds a function `{}` but is assigned a function `{}`; \
-                 a function-valued local keeps one signature",
+                "{} type mismatch: `{name}` holds a function `{}` but is assigned a function `{}`; {advice}",
                 super::error::LOWERING_TYPE_ERROR_TAG,
-                sig(&target_params, target_ret),
-                sig(&params, ret)
+                self.join_type_name(slot_ty),
+                self.join_type_name(value_ty)
             )));
         }
+        let name = ctx.locals.get(idx).map(|l| l.name.as_str()).unwrap_or("<local>");
         // A lambda, and a local, call, field or element holding one, is
         // function-typed (todo 1110), so a non-callable TYPE is evidence on
         // its own. Except the function-valued operators (`x |> mk` where `mk`

@@ -66,6 +66,12 @@ pub(super) struct FunctionContext {
     /// function; the value names the origin and the callee still to be judged
     /// (see `implicit_generic.rs`).
     pub uninferred_locals: HashMap<usize, (String, Option<String>)>,
+    /// Signature an open lambda local (`val t = \x: x`, typed `fn(_) -> _`)
+    /// was bound to when it was written into a concretely typed function
+    /// local, keyed by local slot (todo 1110: an unannotated position binds
+    /// ONCE). Only the write and arm checks read it; the local keeps its own
+    /// type, so call boundaries are unchanged.
+    pub fn_local_resolved_sigs: HashMap<usize, TypeId>,
 }
 
 impl FunctionContext {
@@ -86,6 +92,7 @@ impl FunctionContext {
             optional_trait_payloads: HashMap::new(),
             unsafe_depth: 0,
             uninferred_locals: HashMap::new(),
+            fn_local_resolved_sigs: HashMap::new(),
         }
     }
 
@@ -107,6 +114,7 @@ impl FunctionContext {
             optional_trait_payloads: HashMap::new(),
             unsafe_depth: 0,
             uninferred_locals: HashMap::new(),
+            fn_local_resolved_sigs: HashMap::new(),
         }
     }
 
