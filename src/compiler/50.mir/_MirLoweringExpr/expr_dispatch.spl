@@ -2325,6 +2325,7 @@ impl MirLowering:
                         is_aggregate = true
                     case _: ()
         if is_aggregate:
+            self.emit_enum_name_registrations_v1(local)
             val agg_op = MirOperand(kind: MirOperandKind.Const(
                 MirConstValue.Str("rt_to_string"),
                 MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))
@@ -4228,6 +4229,7 @@ impl MirLowering:
         var is_f32 = false
         var nominal_label = ""
         var enum_owner = -1
+        var enum_instance: HirType? = None
         var option_type = HirType(kind: HirTypeKind.Error, span: Span.empty())
         match self.find_local_hir_type(local.id):
             case Some(found):
@@ -4245,6 +4247,7 @@ impl MirLowering:
                                     is_f32 = true
                                 case HirTypeKind.Named(_, _):
                                     enum_owner = self.interp_enum_owner_id(inner)
+                                    enum_instance = Some(inner)
                                     nominal_label = self.nominal_interp_label(inner)
                                     if enum_owner >= 0 or nominal_label != "":
                                         inner_kind = 5
@@ -4271,7 +4274,7 @@ impl MirLowering:
             val nominal_present = b_nominal.emit_unary(MirUnaryOp.Not, mir_operand_copy(nominal_absent), MirType.bool())
             self.builder = b_nominal
             if enum_owner >= 0:
-                return Some(mir_operand_copy(self.render_option_by_presence(nominal_present, local, 6, bare, "", enum_owner)))
+                return Some(mir_operand_copy(self.render_option_by_presence(nominal_present, local, 6, bare, "", enum_owner, enum_instance)))
             return Some(mir_operand_copy(self.render_option_by_presence(nominal_present, local, 4, bare, nominal_label)))
         if inner_kind == 4:
             # A typed `bool?` / `f64?` Option HANDLE: the generic render read
@@ -4420,6 +4423,17 @@ impl MirLowering:
             case None: ()
         -1
 
+    me local_interp_enum_instance_v1(local: LocalId) -> HirType?:
+        """The HIR type of a local rendered as a user enum: its type
+        arguments select a generic enum's per-instantiation render function
+        (enum_render_instance_key_v1). None when the local has no type."""
+        match self.find_local_hir_type(local.id):
+            case Some(found):
+                if found != None and found != 0:
+                    return Some(found)
+            case None: ()
+        None
+
     me emit_interp_raw_render(value: LocalId, render_name: text, param_type: MirType) -> LocalId?:
         """Fresh tagged text of a decoded scalar through one rt_raw_*_to_string."""
         val render_fn = MirOperand(kind: MirOperandKind.Const(
@@ -4512,7 +4526,10 @@ impl MirLowering:
                 # argument string itself): the result is a fresh temp.
                 rendered = self.emit_interp_raw_render(value, "rt_to_string", MirType.i64())
             case HirTypeKind.Named(_, _):
-                rendered = Some(self.render_enum_interp_text(value, self.interp_enum_owner_id(slot_type)))
+                # The slot's own type arguments (`Hold<i64>`, or `Hold<T>`
+                # already instantiated by the enclosing render) select the
+                # nested enum's per-instantiation render function.
+                rendered = Some(self.render_enum_interp_text(value, self.interp_enum_owner_id(slot_type), Some(slot_type)))
             case _: ()
         rendered ?? self.emit_interpolation_segment("<?>")
 
@@ -4524,28 +4541,31 @@ impl MirLowering:
         special, text a string, a `[u8]` the byte flag, and a nested array
         recurses. A char box is a tagged int (renders its code), an f32 box
         is widened to f64 (renders the long form), a u64 above 2^63 boxes
-        as a signed wide int, records / enums have no runtime name: those
-        stay `<?>`."""
+        as a signed wide int, an int wider than 64 bits has no lossless box
+        (a tagged int or a 64-bit wide box holds at most 64 bits), records /
+        enums have no runtime name: those stay `<?>`."""
         match array_type.kind:
             case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
                 match element.kind:
-                    case HirTypeKind.Int(bits, signed): return signed or bits < 64
+                    case HirTypeKind.Int(bits, signed): return bits <= 64 and (signed or bits < 64)
                     case HirTypeKind.Float(64) | HirTypeKind.Bool | HirTypeKind.Str: return true
                     case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_): return self.enum_payload_array_self_describing_v1(element)
                     case _: ()
             case _: ()
         false
 
-    me render_enum_interp_text(word: LocalId, owner_id: i64) -> LocalId:
+    me render_enum_interp_text(word: LocalId, owner_id: i64, instance: HirType? = None) -> LocalId:
         """Fresh tagged text of a user-enum handle: its VARIANT, in every lane
         (owner decision 2026-12-07; the seed's text): `Color::Red`, payload
         slots positional in parentheses `Shape::Circle(2.0)` /
         `Fig::Box(3, 4)`. Every site (plain / Optional / `d.get(k)`
         interpolation, `.to_text()`, `print`) emits ONE call to the enum's
         shared render function (enum_render_function_v1, TODO 1007), which
-        holds the per-variant branches once per module. An enum with no
+        holds the per-variant branches once per module. `instance` is the
+        handle's static type: a concrete generic instantiation (`Hold<i64>`)
+        selects that instantiation's own render function. An enum with no
         variant table keeps the constant `<Enum>` label inline."""
-        val name = self.enum_render_function_v1(owner_id)
+        val name = self.enum_render_function_v1(owner_id, instance)
         if name == "":
             return self.emit_interpolation_segment(self.interp_short_name_label(owner_id))
         val render_fn = MirOperand(kind: MirOperandKind.Const(
@@ -4587,12 +4607,34 @@ impl MirLowering:
                     return "b|" + short
         ""
 
-    me enum_render_function_v1(owner_id: i64) -> text:
+    me enum_render_instance_key_v1(instance: HirType?) -> text:
+        """Shape key of the concrete generic instantiation (`Hold<i64>`) a
+        render function is specialized for, "" when there is none: no type
+        arguments, or an argument still naming a type parameter (a render
+        inside a generic body keeps the per-enum function, whose `T` slots
+        render `<?>`)."""
+        if val inst = instance:
+            match inst.kind:
+                case HirTypeKind.Named(_, args):
+                    if args.len() == 0:
+                        return ""
+                    for arg in args:
+                        if hir_type_has_unresolved_type_param(arg) or self.hir_type_is_bare_type_param(arg):
+                            return ""
+                    return hir_type_shape_key(inst, true)
+                case _: ()
+        ""
+
+    me enum_render_function_v1(owner_id: i64, instance: HirType? = None) -> text:
         """Name of the shared `fn(enum handle) -> text` render function of
         enum `owner_id` in this module, emitting it on first demand ("" when
         the enum has no variant table). One function per (module, variant
         table): the name hashes both, so two modules or two same-named enums
-        never collide at link. It is published through native_trait_thunks
+        never collide at link. A generic enum gets one function per concrete
+        instantiation (enum_render_instance_key_v1, TODO 1007 a): a `T` slot
+        is stored raw per instantiation, so only the instantiated slot type
+        decodes it; the instance key joins the hash only when present, so a
+        non-generic enum's name is unchanged. It is published through native_trait_thunks
         (the same list, so lambda lifts copy it in and back and both publish
         lanes emit it). A placeholder is pushed BEFORE the body is lowered,
         so a recursive enum (`Tree::Node(l: Tree, r: Tree)`) finds its own
@@ -4605,7 +4647,10 @@ impl MirLowering:
             return ""
         val short_label = self.interp_short_name_label(owner_id)
         val short = if short_label.byte_len() > 2: short_label.substring(1, short_label.byte_len() - 1) else: ""
-        val name = "__enum_to_text_" + short + "_" + sha256_text(self.current_module_id + "\n" + table_key).substring(0, 16)
+        val instance_key = self.enum_render_instance_key_v1(instance)
+        val hash_input = if instance_key == "": self.current_module_id + "\n" + table_key else: self.current_module_id + "\n" + table_key + "\n" + instance_key
+        val name = "__enum_to_text_" + short + "_" + sha256_text(hash_input).substring(0, 16)
+        val body_instance: HirType? = if instance_key == "": None else: instance
         for existing in self.native_trait_thunks:
             if existing.name == name: return name
         val signature = MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false, params_known: true)
@@ -4680,7 +4725,7 @@ impl MirLowering:
                 case LocalKind.Arg(0): argument = local.id
                 case _: ()
         self.builder = builder
-        val rendered = self.emit_enum_render_body_v1(argument, table_key, short)
+        val rendered = self.emit_enum_render_body_v1(argument, table_key, short, body_instance)
         var done = self.builder
         done.set_terminator(MirTerminator.Ret(Some(mir_operand_copy(rendered))))
         val function = done.end_function()
@@ -4742,14 +4787,109 @@ impl MirLowering:
         self.native_trait_thunks = thunks
         name
 
-    me emit_enum_render_body_v1(word: LocalId, table_key: text, short: text) -> LocalId:
+    me emit_enum_name_registrations_v1(local: LocalId):
+        """Before rt_to_string renders an aggregate (`"{xs}"` / `print xs`
+        with `xs: [Color]`), register the display name `Enum::Variant` of
+        every PAYLOADLESS variant of each user enum its static element types
+        name (rt_enum_register_name, arity 0), so rt_core_format_enum prints
+        `[Color::Red, Color::Green]` instead of the opaque fallback (TODO
+        1007 c). Payload variants are never registered: the runtime would
+        render their payload with rt_to_string over a raw scalar word, and a
+        bare name would drop the payload; they keep the opaque fallback.
+        Registered here, at the cold render site, never next to rt_enum_new:
+        construction stays a single runtime call (the FV2 region contract
+        admits only rt_enum_new / _discriminant / _payload there)."""
+        match self.find_local_hir_type(local.id):
+            case Some(found):
+                if found != None and found != 0:
+                    var done: Dict<i64, bool> = {}
+                    self.emit_enum_name_registrations_of_type_v1(found, done)
+            case None: ()
+
+    me emit_enum_name_registrations_of_type_v1(ty: HirType, done: Dict<i64, bool>):
+        """emit_enum_name_registrations_v1 over one static type: array /
+        slice elements, dict keys and values, tuple members and Optional
+        payloads recurse; each user enum is registered once per site."""
+        match ty.kind:
+            case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element) | HirTypeKind.Optional(element):
+                self.emit_enum_name_registrations_of_type_v1(element, done)
+            case HirTypeKind.Dict(key, value):
+                self.emit_enum_name_registrations_of_type_v1(key, done)
+                self.emit_enum_name_registrations_of_type_v1(value, done)
+            case HirTypeKind.Tuple(members):
+                for member in members:
+                    self.emit_enum_name_registrations_of_type_v1(member, done)
+            case HirTypeKind.Named(_, _):
+                val owner = self.interp_enum_owner_id(ty)
+                if owner < 0 or done.has(owner):
+                    return
+                done[owner] = true
+                val table_key = self.enum_render_table_key_v1(owner)
+                if table_key == "":
+                    return
+                val short_label = self.interp_short_name_label(owner)
+                val short = if short_label.byte_len() > 2: short_label.substring(1, short_label.byte_len() - 1) else: ""
+                val is_q = table_key.starts_with("q|")
+                val key = table_key.substring(2, table_key.byte_len())
+                val names: [text] = if is_q: self.enum_variant_index_q[key] else: self.enum_variant_index[key]
+                val discs: [i64] = if is_q: self.enum_variant_discriminants_q[key] else: self.enum_variant_discriminants[key]
+                val enum_id = self.enum_runtime_id(key)
+                val i32_type = MirType(kind: MirTypeKind.I32)
+                val bytes_type = MirType(kind: MirTypeKind.Ptr(MirType(kind: MirTypeKind.U8), false))
+                val register_fn = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str("rt_enum_register_name"),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [i32_type, i32_type, bytes_type, MirType.i64(), MirType.i64()], return_type: MirType.unit(), is_variadic: false)))
+                ), call_origin: MirCallOrigin.Runtime)
+                var vi = 0
+                while vi < names.len():
+                    val pkey = "{key}::{names[vi]}"
+                    self.ensure_declaration_enum_payloads_v1(pkey)
+                    val has_payload = self.enum_variant_payload_types.has(pkey) and self.enum_variant_payload_types[pkey].len() > 0
+                    if not has_payload:
+                        val display = "{short}::{names[vi]}"
+                        var b = self.builder
+                        val id_local = b.new_temp(i32_type)
+                        b.emit_const(id_local, MirConstValue.Int(enum_id), i32_type)
+                        val disc_local = b.new_temp(i32_type)
+                        b.emit_const(disc_local, MirConstValue.Int(discs[vi]), i32_type)
+                        val bytes = b.new_temp(bytes_type)
+                        b.emit_const(bytes, MirConstValue.Str(display), bytes_type)
+                        val length = b.emit_const_int(display.byte_len())
+                        val arity = b.emit_const_int(0)
+                        b.emit_call(register_fn, [mir_operand_copy(id_local), mir_operand_copy(disc_local), mir_operand_copy(bytes), mir_operand_copy(length), mir_operand_copy(arity)], MirType.unit())
+                        self.builder = b
+                    vi = vi + 1
+            case _: ()
+
+    me enum_render_slot_type_v1(owner_key: text, short: text, declared: HirType, instance: HirType?) -> HirType:
+        """The type a render function decodes one payload slot by: the
+        declared slot with the enum's type parameters replaced by
+        `instance`'s arguments (substitute_enum_payload_type_params_v1, the
+        match-binding substitution), kept only when the instantiated slot is
+        one decode_instantiated_enum_payload_slot_v1 (and its tuple twin)
+        decodes as the declared type: a record / enum, scalar or text. For
+        those kinds decode_declared_enum_payload_slot over the instantiated
+        type IS the match-binding decode. An Optional / Result / collection
+        instantiation, or no instance, keeps the declared slot (`T` renders
+        `<?>`)."""
+        if instance.is_none():
+            return declared
+        val substituted = self.substitute_enum_payload_type_params_v1(owner_key, short, declared, instance)
+        match substituted.kind:
+            case HirTypeKind.Named(_, _) | HirTypeKind.Float(_) | HirTypeKind.Int(_, _) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Str:
+                return substituted
+            case _: ()
+        declared
+
+    me emit_enum_render_body_v1(word: LocalId, table_key: text, short: text, instance: HirType? = None) -> LocalId:
         """The body of a shared enum render function (enum_render_function_v1):
         the discriminant is read at runtime (rt_enum_discriminant) and
         compared against the enum's static variant table (enum_variant_index
         / _discriminants, the same tables rt_enum_new's construction used);
         each variant arm emits its constant `Enum::Variant` text and renders
-        its payload slots by their declared types
-        (render_enum_payload_slot_text). An unknown discriminant renders the
+        its payload slots by their declared types, instantiated by `instance`
+        for a generic enum (enum_render_slot_type_v1;
+        render_enum_payload_slot_text). An unknown discriminant renders the
         constant `<Enum>` label."""
         val short_label = "<" + short + ">"
         val is_q = table_key.starts_with("q|")
@@ -4812,7 +4952,8 @@ impl MirLowering:
                         val slot_index = b_slot.emit_const_int(si)
                         slot_raw = b_slot.emit_call(tuple_get_fn, [mir_operand_copy(payload_word), mir_operand_copy(slot_index)], MirType.i64()) ?? payload_word
                         self.builder = b_slot
-                    val slot_text = self.render_enum_payload_slot_text(slot_raw, slot_types[si], slot_types.len() > 1)
+                    val slot_type = self.enum_render_slot_type_v1(key, short, slot_types[si], instance)
+                    val slot_text = self.render_enum_payload_slot_text(slot_raw, slot_type, slot_types.len() > 1)
                     val with_slot = self.emit_interpolation_concat(with_sep, mir_operand_copy(slot_text))
                     self.emit_text_temp_free(with_sep.id)
                     self.emit_text_temp_free(slot_text.id)
@@ -4857,7 +4998,7 @@ impl MirLowering:
         val payload = payload_res ?? local
         self.render_option_by_presence(present, payload, 0, bare, "")
 
-    me render_option_by_presence(present: LocalId, payload: LocalId, payload_kind: i64, bare: bool, label: text, enum_owner: i64 = -1) -> LocalId:
+    me render_option_by_presence(present: LocalId, payload: LocalId, payload_kind: i64, bare: bool, label: text, enum_owner: i64 = -1, enum_instance: HirType? = None) -> LocalId:
         """Fresh tagged `Option::Some(<payload>)` when `present`, else
         `Option::None`. payload_kind: 0 = the payload word is text, 1 = a
         signed integer, 2 = an unsigned integer, 3 = a typed bool/f64 payload
@@ -4893,7 +5034,7 @@ impl MirLowering:
             var b_enum = self.builder
             val enum_word = b_enum.emit_call(enum_unwrap_fn, [mir_operand_copy(payload)], MirType.i64()) ?? payload
             self.builder = b_enum
-            val enum_text = self.render_enum_interp_text(enum_word, enum_owner)
+            val enum_text = self.render_enum_interp_text(enum_word, enum_owner, enum_instance)
             payload_text = mir_operand_copy(enum_text)
             payload_text_id = enum_text.id
         elif payload_kind == 3:
@@ -4979,7 +5120,7 @@ impl MirLowering:
             elif plain_enum_owner >= 0:
                 # A plain user enum renders its variant (owner decision
                 # 2026-12-07), freed after the concat like a scalar render.
-                rendered = mir_operand_copy(self.render_enum_interp_text(interp_local, plain_enum_owner))
+                rendered = mir_operand_copy(self.render_enum_interp_text(interp_local, plain_enum_owner, self.local_interp_enum_instance_v1(interp_local)))
             elif plain_label != "":
                 # A plain struct / class renders the interpreter's label; the
                 # raw record pointer read as text printed nothing.
