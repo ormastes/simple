@@ -126,3 +126,12 @@ Verification:
 - Fixed `test/01_unit/lib/nogc_sync_mut/io/tls_upgrade_tcp_spec.spl` (`var addr = ""` declared before `unsafe(capabilities: [ffi])` block so `addr` stays in scope); verified `3/3 PASS` (`outcome=OK`) via `bin/local/simple test --mode=interpreter`.
 - Verified `test/01_unit/app/llm_caret/infra_mail_starttls_spec.spl`: `8/8 PASS` (`outcome=OK`), and `test/01_unit/app/llm_caret/infra_mail_timeout_spec.spl`: `3/3 PASS` (`outcome=OK`).
 - Status stays `open`: `infra_mail` 587/143 STARTTLS wiring and live trusted-certificate STARTTLS verification remain unimplemented/unrun.
+
+## Resolved 2026-12-08 (app lane)
+The runtime half landed as `rt_tls_client_upgrade_tcp` behind
+`std.nogc_sync_mut.io.tls_sffi.tls_upgrade_tcp`. `mail_send` on 587 now runs
+EHLO -> STARTTLS -> 220 -> in-place upgrade -> EHLO -> AUTH via
+`SmtpSubmitState` (src/app/llm_caret/infra_mail_starttls.spl) and never sends
+AUTH before the upgrade. Spec:
+test/01_unit/app/llm_caret/infra_mail_submission_starttls_spec.spl. IMAP
+STARTTLS on 143 is still not wired in infra_mail.
