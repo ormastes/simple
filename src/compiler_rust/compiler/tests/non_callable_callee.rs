@@ -150,3 +150,25 @@ fn locals_mixing_lambda_and_scalar_writes_stay_compile_errors() {
     // an inner int shadowing an outer lambda local
     assert_not_callable("fn main() -> i64:\n    val f = \\: 1\n    if true:\n        val f = 3\n        return f()\n    0\n");
 }
+
+/// A lambda bound by tuple destructuring is still callable.
+/// Todo 1109: `val (f, n) = (\: 1, 2); f()` failed with "value is not callable".
+#[test]
+fn tuple_destructured_lambda_local_is_callable() {
+    assert_eq!(run("fn main() -> i64:\n    val (f, n) = (\\: 1, 2)\n    f() + n\n"), 3);
+    assert_eq!(run("fn main() -> i64:\n    val (n, f) = (2, \\x: x * 3)\n    f(n)\n"), 6);
+}
+
+/// Writing a scalar into a destructured lambda local keeps the call a
+/// compile error, like the plain `var f = \: 1; f = 5; f()` shape above.
+#[test]
+fn destructured_lambda_local_overwritten_by_a_scalar_stays_a_compile_error() {
+    assert_not_callable("fn main() -> i64:\n    var (f, n) = (\\: 1, 2)\n    f = 5\n    f()\n");
+}
+
+/// A local first bound to a named function and then overwritten by a scalar
+/// is not callable either.
+#[test]
+fn function_value_local_overwritten_by_a_scalar_is_a_compile_error() {
+    assert_not_callable("fn add1(o: i64) -> i64:\n    o + 1\n\nfn main() -> i64:\n    var f = add1\n    f = 5\n    f()\n");
+}

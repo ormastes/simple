@@ -1143,6 +1143,7 @@ impl Lowerer {
                 let target = self.lower_expr(assign_target, ctx)?;
                 let value = self.lower_expr(&assign.value, ctx)?;
                 self.reject_float_join_for_int_slot(target.ty, &value, "the assignment target")?;
+                self.reject_scalar_into_function_local(&target, &value, ctx)?;
                 // An untyped `var w = []` has no declared element type yet:
                 // its default element is not a word-array declaration.
                 let untyped_empty = matches!(target.kind, HirExprKind::Local(i) if self.untyped_empty_array_locals.contains(&i));
@@ -4214,6 +4215,63 @@ impl Lowerer {
 
     /// 1. Evaluate the sequence expression and store in a temp
     /// 2. For each pattern element, create a let binding that indexes into the sequence
+    /// A local with a function type (`val f = add1`, a destructured lambda,
+    /// `var f: fn() -> i64`) cannot be overwritten by a scalar, text or
+    /// tuple/collection value: a later `f()` would be an indirect call through
+    /// a non-pointer. MIR lowering rejects such a call only when the CALLEE is
+    /// typed non-callable, which a function-typed local never is.
+    /// Nil stays allowed (it is the optional-callback idiom), and `unsafe`
+    /// code and script functions keep the untyped write, as for value joins.
+    fn reject_scalar_into_function_local(
+        &self,
+        target: &HirExpr,
+        value: &HirExpr,
+        ctx: &FunctionContext,
+    ) -> LowerResult<()> {
+        let HirExprKind::Local(idx) = target.kind else {
+            return Ok(());
+        };
+        if !matches!(self.module.types.get(target.ty), Some(HirType::Function { .. })) {
+            return Ok(());
+        }
+        let script_fn = crate::hir::lower::lowerer::entry_script_mode() && self.current_function_owner.is_none();
+        if ctx.unsafe_depth > 0 || script_fn {
+            return Ok(());
+        }
+        // Only a value whose own shape proves it is not a closure: HIR types a
+        // lambda, and a local, call or field holding one, with the lambda
+        // BODY's type, so those stay allowed whatever their type says.
+        if !matches!(
+            value.kind,
+            HirExprKind::Integer(_)
+                | HirExprKind::Float(_)
+                | HirExprKind::Bool(_)
+                | HirExprKind::String(_)
+                | HirExprKind::Tuple(_)
+                | HirExprKind::Array(_)
+                | HirExprKind::Dict(_)
+                | HirExprKind::Binary { .. }
+                | HirExprKind::Unary { .. }
+        ) {
+            return Ok(());
+        }
+        let found = match self.module.types.get(value.ty) {
+            Some(HirType::Int { .. }) => "an integer",
+            Some(HirType::Float { .. }) => "a float",
+            Some(HirType::Bool) => "a bool",
+            Some(HirType::Char) => "a char",
+            Some(HirType::String) => "a text",
+            Some(HirType::Tuple(_) | HirType::LabeledTuple(_)) => "a tuple",
+            Some(HirType::Array { .. } | HirType::Dict { .. }) => "a collection",
+            _ => return Ok(()),
+        };
+        let name = ctx.locals.get(idx).map(|l| l.name.as_str()).unwrap_or("<local>");
+        Err(LowerError::Unsupported(format!(
+            "{} type mismatch: `{name}` holds a function but is assigned {found} value, which is not callable",
+            super::error::LOWERING_TYPE_ERROR_TAG
+        )))
+    }
+
     fn lower_tuple_destructuring(
         &mut self,
         patterns: &[Pattern],

@@ -27,7 +27,18 @@ impl Lowerer {
         let mut types = Vec::new();
         for e in exprs {
             let hir = self.lower_expr(e, ctx)?;
-            types.push(hir.ty);
+            // A lambda element's slot holds a closure, so the tuple records its
+            // function type (as an array literal does), not the lambda BODY's
+            // type the expression carries. A body-typed slot made a
+            // destructured `val (f, n) = (\: 1, 2)` an i64 local (todo 1109).
+            let elem_ty = match &hir.kind {
+                HirExprKind::Lambda { params, body, .. } => self.module.types.register(HirType::Function {
+                    params: params.iter().map(|(_, ty)| *ty).collect(),
+                    ret: body.ty,
+                }),
+                _ => hir.ty,
+            };
+            types.push(elem_ty);
             hir_exprs.push(hir);
         }
 

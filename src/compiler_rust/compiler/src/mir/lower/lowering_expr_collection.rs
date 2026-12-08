@@ -16,6 +16,13 @@ impl<'a> MirLowerer<'a> {
         let mut elem_regs = Vec::new();
         for elem in elements {
             let reg = self.lower_expr(elem)?;
+            // A lambda element is a closure handle whatever its BODY type is
+            // (HIR types the lambda expression by its body): boxing it as a
+            // scalar would shift and corrupt the pointer (todo 1109).
+            if matches!(elem.kind, HirExprKind::Lambda { .. }) {
+                elem_regs.push(reg);
+                continue;
+            }
             // Box native-typed elements so they become RuntimeValues for the tuple
             let needs_int_boxing = matches!(
                 elem.ty,
