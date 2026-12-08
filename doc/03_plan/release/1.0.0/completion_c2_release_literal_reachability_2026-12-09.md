@@ -2,7 +2,7 @@
 
 Source: [release/1.0.0 at dae46671801b](https://github.com/ormastes/simple/tree/dae46671801b73aa38e8b843a88d3ed54d2461f7). This supplements the [completion plan](simple_completion_plan_2026-12-08.md) and the existing [bootstrap caller inventory](../../infra/bootstrap/bootstrap_caller_inventory_2026-12-06.sdn) and [redesign inventory](../../infra/bootstrap/bootstrap_redesign_inventory_2026-12-06.sdn). Those inventories own the detailed disposition of the bootstrap scripts; do not create replacement tickets for the same work.
 
-The [SDN companion](completion_c2_release_literal_reachability_2026-12-09.sdn) records 11 release/workflow roots, 247 inline run steps, 135 action references, 1,773 distinct literal candidate nodes and 2,758 source-step/path edges. These are **source evidence, not an executed process tree**. There are 114 distinct existing executable/script paths referenced directly from the run blocks. 205 run blocks have a job or step condition; six contain a textual generated-script/heredoc hint. No selected action row has a relative local-action reference.
+The [SDN companion](completion_c2_release_literal_reachability_2026-12-09.sdn) records 11 release/workflow roots, 247 inline run steps, 135 action references, 1,773 distinct literal candidate nodes and 2,758 source-step/path edges. These are **source evidence, not an executed process tree**. There are 114 distinct existing literal target paths referenced directly from the run blocks. 205 run blocks have a job or step condition; six contain a textual generated-script/heredoc hint. No selected action row has a relative local-action reference.
 
 | Entry workflow | Inline run blocks | Action references | Distinct literal targets in run blocks |
 |---|---:|---:|---:|
