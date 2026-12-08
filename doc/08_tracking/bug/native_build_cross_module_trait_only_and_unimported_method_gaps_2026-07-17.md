@@ -1,6 +1,6 @@
 ---
 id: native_build_cross_module_trait_only_and_unimported_method_gaps_2026-07-17
-status: PARTIAL
+status: fix-implemented-verification-pending
 severity: medium
 discovered: 2026-07-17
 discovered_by: lane S49, while building the cross-module probe matrix for #190
@@ -126,3 +126,8 @@ working around the discovered defect.
 
 ## Triage note 2026-11-04 (n88_a)
 Gap 1 (trait-only module -> "MIR module has no functions") is FIXED on release/1.0.0: `driver_native_module_is_export_facade` in `src/compiler/80.driver/driver_aot_output.spl` accepts a trait declaration as code-free evidence (see "Gap 1 source fix (2026-07-17)"). Gap 2 remains open; row stays PARTIAL.
+
+## Addendum 2026-12-08 (lane goal-a2-v6)
+- Verified `driver_native_module_is_export_facade` in `src/compiler/80.driver/driver_aot_native_output.spl:1840` and ran `test/01_unit/compiler/driver/native_type_only_module_objectless_spec.spl` (`17/17` PASS in `--mode=interpreter` on ARM64 Linux).
+- `test/01_unit/compiler/50.mir/cross_module_unimported_method_surface_spec.spl` timed out (>55s) under `--mode=interpreter`.
+- Status remains `fix-implemented-verification-pending` (`wait-verify`): full-CLI self-hosted Stage 2/3 `native-build` two-file probe remains pending.

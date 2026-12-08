@@ -1,8 +1,6 @@
 # Native primitive `to_i64` collides with imported custom methods
 
-Status: open compiler blocker; three fix/review cycles exhausted on
-2026-07-24. The rejected compiler series is `846e0912`, `d31b708e`,
-`d5d91957` and is intentionally not integrated.
+Status: fix-implemented-verification-pending (2026-11-10 `primitive_intrinsic_method_name_v1` fix landed; native-build of `primitive_to_i64_collision.spl` pending).
 
 ## Reproduction
 
@@ -123,3 +121,11 @@ Every candidate compiler change was removed. The next session must add a
 targeted trace inside the native-entry/flat-HIR pipeline and retain its
 HIR/MIR artifact; do not retry semantic-resolver or post-owner cast guards
 without proving that path executes for this entry.
+
+## Addendum 2026-11-10 & 2026-12-08 (lane goal-a2-v6)
+
+- Confirmed 2026-11-10 fix landed in `src/compiler/35.semantics/resolve_strategies.spl:46,336` (`primitive_intrinsic_method_name_v1` so `MethodResolver.try_ufcs` declines primitive-receiver intrinsic conversions).
+- Re-verified on ARM64 Linux (`--mode=interpreter`):
+  - `test/01_unit/compiler/35.semantics/primitive_receiver_intrinsic_ufcs_precedence_spec.spl`: `6/6` PASS
+  - `test/01_unit/lib/primitive_conversion_ufcs_precedence_spec.spl`: `4/4` PASS
+- Synced doc status to `fix-implemented-verification-pending` (`wait-verify`): Stage 2/3 `native-build` + execution of `test/03_system/native/primitive_to_i64_collision.spl` remains pending.
