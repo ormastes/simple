@@ -1000,20 +1000,17 @@ impl MirLowering:
         walk follows the declared result type (erased_enum_decode_plan_v1):
         a single-slot variant whose slot is itself a generic user enum
         (`Wrap<T>.W(h: Hold<T>)`) decodes and rebuilds the inner enum, then
-        the outer one; a `Hold<T>?` result rebuilds `Some` around the
-        decoded enum (rt_is_some / rt_unwrap_or_self, as M1 reads a `T?`).
-        Each rebuilt level costs one rt_enum_new. A self-referential slot
+        the outer one; a slot `Hold<T>?` rebuilds `Some` around the decoded
+        enum (rt_is_some / rt_unwrap_or_self, as M1 reads a `T?`). Each
+        rebuilt level costs one rt_enum_new. A self-referential slot
         (`Nest<T>.More(n: Nest<T>)`) is not walked; its other slots still
-        decode. Tuple and array results keep their words."""
+        decode. A top-level `Hold<T>?` result is NOT rebuilt: `if val` types
+        its binder from the declared `Hold<T>` and decodes the payload as a
+        tagged `T`, while `match` reads the rebuilt instance raw. Tuple and
+        array results keep their words."""
         val declared_return: HirType? = self.resolved_call_hir_return_type(callee)
         if declared_return == None: return result
-        var return_hir: HirType = declared_return.unwrap()
-        var optional_return = false
-        match return_hir.kind:
-            case HirTypeKind.Optional(optional_inner):
-                return_hir = optional_inner
-                optional_return = true
-            case _: ()
+        val return_hir: HirType = declared_return.unwrap()
         var enum_symbol = SymbolId(id: -1)
         var return_args: [HirType] = []
         match return_hir.kind:
@@ -1066,16 +1063,6 @@ impl MirLowering:
             bound_args.push(bound[name])
         val instance = HirType(kind: HirTypeKind.Named(enum_symbol, bound_args), span: return_hir.span)
         if not self.erased_enum_decode_plan_v1(instance, []).decodes(): return result
-        if optional_return:
-            val optional_instance = HirType(kind: HirTypeKind.Optional(instance), span: return_hir.span)
-            val merged_optional = self.emit_erased_option_rebuild_v1(result, instance, [])
-            if merged_optional.id == result.id: return result
-            self.remember_local_hir_type(merged_optional.id, optional_instance, 0, 0)
-            if self.option_value_locals.contains(result.id):
-                self.option_value_locals[merged_optional.id] = true
-            if self.is_runtime_value_local(result.id):
-                self.mark_runtime_value_local(merged_optional.id)
-            return merged_optional
         val merged = self.emit_erased_enum_rebuild_v1(result, instance, [])
         if merged.id == result.id: return result
         val tagged_merged = self.tag_enum_construct_result(merged)

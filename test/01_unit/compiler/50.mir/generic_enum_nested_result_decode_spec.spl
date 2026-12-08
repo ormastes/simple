@@ -10,7 +10,7 @@ enum of a free generic call result (`fn mk<T>(x: T) -> Hold<T>`).
 The same body-built tagged word also sits one level down:
 
 - in a nested slot, `fn mkw<T>(x: T) -> Wrap<T>: Wrap.W(Hold.Full(x))`
-- inside an Optional, `fn mo<T>(x: T) -> Hold<T>?: Some(Hold.Full(x))`
+- under a `Some` slot, `fn mw<T>(x: T) -> WO<T>: WO.W(Some(Hold.Full(x)))`
 
 The caller walks the declared result type. It decodes each bare-`T` slot
 bound to an int, float, bool or char, and rebuilds every enum on the path
@@ -25,6 +25,9 @@ These keep their words and get no rebuild:
   where the static walk would not end; its top-level slots still decode
 - tuple and array results, recorded in todo_db row 1007
 - a callee that takes a generic enum parameter
+- a top-level `Hold<T>?` result: `if val` types its binder from the
+  declared `Hold<T>` and decodes the payload as a tagged `T`, while `match`
+  reads a rebuilt instance raw, so the two consumers need one typing first
 """
 
 # @tag: unit, compiler, mir
@@ -92,12 +95,11 @@ val MKW = "fn mkw<T>(x: T) -> Wrap<T>:\n    Wrap.W(Hold.Full(x))\n"
 val MO = "fn mo<T>(x: T) -> Hold<T>?:\n    Some(Hold.Full(x))\n"
 val DECODE = "erased_enum_payload_decode"
 val OPT_DECODE = "erased_enum_option_decode"
+val WO = "enum WO<T>:\n    W(h: Hold<T>?)\n"
+val MW = "fn mw<T>(x: T) -> WO<T>:\n    WO.W(Some(Hold.Full(x)))\n"
 
 fn wrap_match(ty: text, call: text, zero: text) -> text:
     "fn f() -> {ty}:\n    match {call}:\n        case W(h):\n            match h:\n                case Full(v): v\n                case Empty: {zero}\n        case Nothing: {zero}\n"
-
-fn opt_match(ty: text, call: text, zero: text) -> text:
-    "fn f() -> {ty}:\n    match {call}:\n        case Some(h):\n            match h:\n                case Full(v): v\n                case Empty: {zero}\n        case None: {zero}\n"
 
 describe "nested generic enum slot in a free generic call result (TODO 1007 case 2)":
     it "decodes the inner f64 payload and rebuilds both enums":
@@ -121,30 +123,40 @@ describe "nested generic enum slot in a free generic call result (TODO 1007 case
         expect(count_of(s.labels, DECODE)).to_equal(0)
         expect(count_of(after(s.callees, "mkw"), "rt_enum_new")).to_equal(0)
 
-describe "generic enum inside an Optional free generic call result (TODO 1007 case 3)":
-    it "decodes the f64 payload under Some and rebuilds Hold and the Option":
-        val s = shape_of(HOLD + MO + opt_match("f64", "mo(2.5)", "0.0"), "f")
+describe "generic enum under a Some slot of a free generic call result (TODO 1007 case 3)":
+    it "decodes the f64 payload and rebuilds Hold, the Option and the outer enum":
+        val src = HOLD + WO + MW + "fn f() -> f64:\n    match mw(2.5):\n        case W(o):\n            match o:\n                case Some(h):\n                    match h:\n                        case Full(v): v\n                        case Empty: 0.0\n                case None: 0.0\n"
+        val s = shape_of(src, "f")
         expect(s.errors).to_equal(0)
-        val tail = after(s.callees, "mo")
+        val tail = after(s.callees, "mw")
         expect(count_of(tail, "rt_value_as_float")).to_equal(1)
-        expect(count_of(tail, "rt_enum_new")).to_equal(2)
+        expect(count_of(tail, "rt_enum_new")).to_equal(3)
         expect(count_of(s.labels, OPT_DECODE)).to_equal(1)
-        expect(count_of(s.labels, DECODE)).to_equal(1)
+        expect(count_of(s.labels, DECODE)).to_equal(2)
 
-    it "decodes a bool payload under Some":
-        val s = shape_of(HOLD + MO + opt_match("bool", "mo(true)", "false"), "f")
+    it "decodes the payload once for an if val over the slot":
+        val src = HOLD + WO + MW + "fn f() -> f64:\n    match mw(2.5):\n        case W(o):\n            if val h = o:\n                match h:\n                    case Full(v): return v\n                    case Empty: return 0.0\n            0.0\n"
+        val s = shape_of(src, "f")
         expect(s.errors).to_equal(0)
-        expect(count_of(after(s.callees, "mo"), "rt_enum_new")).to_equal(2)
+        expect(count_of(after(s.callees, "mw"), "rt_value_as_float")).to_equal(1)
         expect(count_of(s.labels, OPT_DECODE)).to_equal(1)
 
 describe "nested decode leaves these unchanged":
+    it "keeps a top-level Hold<T>? result for if val, which decodes the declared T":
+        val src = HOLD + MO + "fn f() -> f64:\n    if val h = mo(2.5):\n        match h:\n            case Full(v): return v\n            case Empty: return 0.0\n    0.0\n"
+        val s = shape_of(src, "f")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.labels, OPT_DECODE)).to_equal(0)
+        expect(count_of(s.labels, DECODE)).to_equal(0)
+        expect(count_of(after(s.callees, "mo"), "rt_value_as_float")).to_equal(1)
+
     it "keeps the erased bodies bare constructions":
         val w = shape_of(HOLD + WRAP + MKW, "mkw")
         expect(w.errors).to_equal(0)
         expect(w.callees).to_equal(["rt_enum_new", "rt_enum_new"])
-        val o = shape_of(HOLD + MO, "mo")
+        val o = shape_of(HOLD + WO + MW, "mw")
         expect(o.errors).to_equal(0)
-        expect(o.callees).to_equal(["rt_enum_new", "rt_enum_new"])
+        expect(o.callees).to_equal(["rt_enum_new", "rt_enum_new", "rt_enum_new"])
 
     it "keeps a concrete nested construction raw":
         val s = shape_of(HOLD + WRAP + wrap_match("f64", "Wrap.W(Hold.Full(2.5))", "0.0"), "f")
