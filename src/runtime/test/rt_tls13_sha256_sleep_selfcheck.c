@@ -104,6 +104,67 @@ static void check_sha2_512_family_vectors(void) {
         "7972cec5704c2a5b07b8b3dc38ecc4ebae97ddd87f3d8985");
 }
 
+static void check_pbkdf2_vector(
+        int64_t (*fn)(int64_t, int64_t, int64_t, int64_t),
+        const uint8_t* password, size_t password_len,
+        const uint8_t* salt, size_t salt_len,
+        int64_t iterations, const char* expected_hex) {
+    size_t dk_len = strlen(expected_hex) / 2u;
+    SplArray* pw_arr = rt_byte_array_new_len((uint64_t)password_len);
+    SplArray* salt_arr = rt_byte_array_new_len((uint64_t)salt_len);
+    for (size_t i = 0; i < password_len; i++) {
+        if (!rt_bytes_u8_set(pw_arr, (int64_t)i, (int64_t)password[i])) {
+            failures++;
+            return;
+        }
+    }
+    for (size_t i = 0; i < salt_len; i++) {
+        if (!rt_bytes_u8_set(salt_arr, (int64_t)i, (int64_t)salt[i])) {
+            failures++;
+            return;
+        }
+    }
+    SplArray* dk = (SplArray*)(uintptr_t)fn(
+        (int64_t)(uintptr_t)pw_arr, (int64_t)(uintptr_t)salt_arr,
+        iterations, (int64_t)dk_len);
+    if (rt_array_len(dk) != (int64_t)dk_len) {
+        failures++;
+        return;
+    }
+    for (size_t i = 0; i < dk_len; i++) {
+        int64_t expected = (int64_t)((hex_nibble(expected_hex[2u * i]) << 4) |
+                                     hex_nibble(expected_hex[2u * i + 1u]));
+        if (rt_bytes_u8_at(dk, (int64_t)i) != expected) {
+            failures++;
+            return;
+        }
+    }
+}
+
+static void check_pbkdf2_vectors(void) {
+    static const uint8_t pw[] = "password";
+    static const uint8_t salt[] = "salt";
+    /* RFC 6070 §2 TC3 (SHA-1, c=4096) */
+    check_pbkdf2_vector(rt_pbkdf2_hmac_sha1, pw, 8u, salt, 4u, 4096,
+        "4b007901b765489abead49d926f721d065a429c1");
+    /* draft-josefsson-pbkdf2-test-vectors-00 §2 TC1 & TC3 (SHA-256) */
+    check_pbkdf2_vector(rt_pbkdf2_hmac_sha256, pw, 8u, salt, 4u, 1,
+        "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b");
+    check_pbkdf2_vector(rt_pbkdf2_hmac_sha256, pw, 8u, salt, 4u, 4096,
+        "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a");
+    /* SHA-384 (c=1, c=4096) */
+    check_pbkdf2_vector(rt_pbkdf2_hmac_sha384, pw, 8u, salt, 4u, 1,
+        "c0e14f06e49e32d73f9f52ddf1d0c5c7191609233631dadd76a567db42b78676"
+        "b38fc800cc53ddb642f5c74442e62be4");
+    check_pbkdf2_vector(rt_pbkdf2_hmac_sha384, pw, 8u, salt, 4u, 4096,
+        "559726be38db125bc85ed7895f6e3cf574c7a01c080c3447db1e8a76764deb3c"
+        "307b94853fbe424f6488c5f4f1289626");
+    /* SHA-512 (c=1) */
+    check_pbkdf2_vector(rt_pbkdf2_hmac_sha512, pw, 8u, salt, 4u, 1,
+        "867f70cf1ade02cff3752599a3a53dc4af34c7a669815ae5d513554e1c8cf252"
+        "c02d470a285a0501bad999bfe943c08f050235d7d68b1da55e63f73b60a57fce");
+}
+
 int main(void) {
     static const uint8_t empty_digest[32] = {
         0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14,
@@ -122,6 +183,7 @@ int main(void) {
     check_digest(NULL, 0, empty_digest);
     check_digest(abc, sizeof(abc), abc_digest);
     check_sha2_512_family_vectors();
+    check_pbkdf2_vectors();
 
 #if defined(_WIN32)
     /* Windows has no clock_gettime/CLOCK_MONOTONIC; QueryPerformanceCounter is

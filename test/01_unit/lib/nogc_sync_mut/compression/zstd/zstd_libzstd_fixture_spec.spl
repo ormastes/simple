@@ -1,0 +1,102 @@
+"""
+## Purpose and audience
+Regression specification for `std.nogc_sync_mut.compression.zstd.decoder.zstd_decode`
+against real libzstd-produced frames in `test/fixtures/compress/zstd/`.
+Pins `doc/08_tracking/bug/nogc_zstd_decoder_rejects_real_libzstd_frames_2026-11-30.md`.
+"""
+# @req: REQ-LIB-ZSTD-NOGC-FIXTURES-001
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read_bytes}
+use std.nogc_sync_mut.compression.zstd.decoder.{zstd_decode}
+use std.common.compress.types.{CompressionError}
+
+val FX = "test/fixtures/compress/zstd/"
+
+fn _compare(got: [u8], want: [u8]) -> text:
+    if want.len() == 0:
+        return "oracle missing"
+    if got.len() != want.len():
+        return "length {got.len()} != {want.len()}"
+    var i = 0
+    while i < want.len():
+        if got[i] != want[i]:
+            return "first difference at byte {i}"
+        i = i + 1
+    "identical"
+
+fn _prefix(data: [u8], n: i64) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < n and i < data.len():
+        out.push(data[i])
+        i = i + 1
+    out
+
+fn _decode_vs(frame_name: text, want: [u8]) -> text:
+    match zstd_decode(file_read_bytes(FX + frame_name)):
+        case Ok(got): _compare(got, want)
+        case Err(reason): "decode error: {reason}"
+
+describe "nogc zstd_decode against libzstd-produced frames":
+    it "decodes a multi-block frame with FSE Huffman weights and treeless 4-stream literals":
+        expect(_decode_vs("lit_mb_l1.zst", file_read_bytes(FX + "lit.raw"))).to_equal("identical")
+
+    it "decodes treeless literals with Repeat_Mode match-length FSE table":
+        expect(_decode_vs("lit_mb_l19.zst", file_read_bytes(FX + "lit.raw"))).to_equal("identical")
+
+    it "decodes single-stream fresh and treeless Huffman literals":
+        expect(_decode_vs("lit_mb_tiny_l3.zst", _prefix(file_read_bytes(FX + "lit.raw"), 2400))).to_equal("identical")
+
+    it "decodes RLE literal-length FSE tables, raw literals and empty final raw block":
+        expect(_decode_vs("text_mb_l3.zst", file_read_bytes(FX + "text.raw"))).to_equal("identical")
+
+    it "decodes a frame with a window descriptor and no content size":
+        expect(_decode_vs("text_mb_nosize_l5.zst", file_read_bytes(FX + "text.raw"))).to_equal("identical")
+
+    it "rejects a libzstd frame with corrupted XXH64 checksum":
+        var frame = file_read_bytes(FX + "lit_mb_l1.zst")
+        val last = frame.len() - 1
+        frame[last] = (frame[last].to_i64() ^ 0x01).to_u8()
+        val rejected = match zstd_decode(frame):
+            case Err(CompressionError.CorruptData(_)): true
+            case _: false
+        expect(rejected).to_equal(true)
+
+    it "decodes a libzstd frame with direct Huffman weights (header >= 128)":
+        val frame: [u8] = [
+            0x28u8, 0xB5u8, 0x2Fu8, 0xFDu8, 0x04u8, 0x48u8, 0xE5u8, 0x01u8, 0x00u8, 0x42u8, 0x0Bu8, 0x0Eu8,
+            0x83u8, 0x21u8, 0x12u8, 0x27u8, 0x88u8, 0x90u8, 0xA6u8, 0xBAu8, 0x3Du8, 0xF2u8, 0x59u8, 0x94u8,
+            0x60u8, 0x03u8, 0x80u8, 0x00u8, 0x63u8, 0x16u8, 0x59u8, 0x91u8, 0x0Au8, 0x04u8, 0xD9u8, 0x88u8,
+            0xC5u8, 0x78u8, 0xCAu8, 0x94u8, 0x7Bu8, 0x92u8, 0x2Fu8, 0x45u8, 0xE0u8, 0x75u8, 0x8Cu8, 0xE7u8,
+            0x00u8, 0x24u8, 0x6Eu8, 0x5Cu8, 0xDCu8, 0x5Du8, 0xF0u8, 0xE1u8, 0xDCu8, 0x30u8, 0x38u8, 0xE4u8,
+            0x37u8, 0x3Au8, 0x0Fu8, 0x69u8, 0xE1u8, 0x4Eu8, 0x97u8, 0x48u8, 0x00u8, 0xABu8, 0xEEu8, 0x19u8,
+            0x16u8
+        ]
+        val expected: [u8] = [
+            0x02u8, 0x01u8, 0x03u8, 0x00u8, 0x00u8, 0x04u8, 0x00u8, 0x02u8, 0x04u8, 0x00u8, 0x04u8, 0x01u8,
+            0x00u8, 0x00u8, 0x03u8, 0x03u8, 0x00u8, 0x01u8, 0x00u8, 0x04u8, 0x03u8, 0x00u8, 0x04u8, 0x00u8,
+            0x01u8, 0x04u8, 0x00u8, 0x04u8, 0x04u8, 0x03u8, 0x00u8, 0x01u8, 0x00u8, 0x04u8, 0x01u8, 0x02u8,
+            0x03u8, 0x01u8, 0x04u8, 0x00u8, 0x04u8, 0x02u8, 0x04u8, 0x01u8, 0x00u8, 0x04u8, 0x04u8, 0x01u8,
+            0x02u8, 0x00u8, 0x04u8, 0x00u8, 0x04u8, 0x00u8, 0x04u8, 0x01u8, 0x03u8, 0x04u8, 0x03u8, 0x02u8,
+            0x03u8, 0x04u8, 0x03u8, 0x02u8, 0x02u8, 0x01u8, 0x01u8, 0x01u8, 0x00u8, 0x04u8, 0x02u8, 0x04u8,
+            0x03u8, 0x02u8, 0x03u8, 0x02u8, 0x04u8, 0x00u8, 0x00u8, 0x04u8, 0x03u8, 0x01u8, 0x02u8, 0x01u8,
+            0x03u8, 0x03u8, 0x00u8, 0x00u8, 0x04u8, 0x04u8, 0x02u8, 0x02u8, 0x02u8, 0x04u8, 0x03u8, 0x04u8,
+            0x03u8, 0x00u8, 0x00u8, 0x02u8, 0x03u8, 0x00u8, 0x00u8, 0x02u8, 0x04u8, 0x03u8, 0x02u8, 0x03u8,
+            0x02u8, 0x00u8, 0x03u8, 0x02u8, 0x01u8, 0x04u8, 0x00u8, 0x03u8, 0x00u8, 0x01u8, 0x02u8, 0x01u8,
+            0x01u8, 0x03u8, 0x03u8, 0x03u8, 0x00u8, 0x01u8, 0x03u8, 0x03u8, 0x04u8, 0x02u8, 0x01u8, 0x03u8,
+            0x04u8, 0x02u8, 0x03u8, 0x02u8, 0x03u8, 0x01u8, 0x01u8, 0x00u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8,
+            0x00u8, 0x03u8, 0x04u8, 0x01u8, 0x02u8, 0x02u8, 0x00u8, 0x01u8, 0x03u8, 0x04u8, 0x02u8, 0x04u8,
+            0x04u8, 0x02u8, 0x01u8, 0x04u8, 0x04u8, 0x00u8, 0x03u8, 0x04u8, 0x03u8, 0x03u8, 0x03u8, 0x03u8,
+            0x00u8, 0x03u8, 0x03u8, 0x00u8, 0x01u8, 0x00u8, 0x01u8, 0x03u8, 0x01u8, 0x00u8, 0x02u8, 0x04u8
+        ]
+        val verdict = match zstd_decode(frame):
+            case Ok(got): _compare(got, expected)
+            case Err(reason): "decode error: {reason}"
+        expect(verdict).to_equal("identical")
+
+    it "rejects dictionary-dependent frames explicitly with Unsupported":
+        val rejected = match zstd_decode(file_read_bytes(FX + "dict_msg.zst")):
+            case Err(CompressionError.Unsupported(_)): true
+            case _: false
+        expect(rejected).to_equal(true)

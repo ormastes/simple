@@ -311,3 +311,16 @@ stays `open`.
   - `test/01_unit/lib/math/bignum/bignat_spec.spl` -> `36 total, 36 passed, 0 failed`.
   - Deleted-module owner-decision specs resolved in commit `d2661bbc004`: `test/01_unit/lib/math/field/fe25519_spec.spl` (`23 total, 23 passed, 0 failed`), `test/01_unit/lib/engine/signal_spec.spl` (`6 total, 6 passed, 0 failed`), `adapter_honesty_spec.spl` deleted.
 - Remaining `@tag:in-development` specs stay `open` pending re-merge of modules set aside in `fcbec1c3b62`/`e9da588ee61`.
+
+## Exact Census Update 2026-12-08 (`fix-p3-zstd-crypto`)
+
+- Static census over all `5313` git-tracked specs in `test/01_unit/lib`, `test/00_unit`, and `test/unit/lib` against `git ls-files src/lib` (with all 11 family roots, numbered-layer stripping, and `__init__.spl` folding):
+  - **0 untagged specs** have missing `std.*` imports.
+  - **39 missing `std.*` module paths across 28 `@tag:in-development` specs** remain pending re-merge of set-aside modules or unwritten features.
+  - Note: two non-`std.` `use common.*` specs (`test/01_unit/lib/common/wine_rtl_string_spec.spl` and `test/01_unit/lib/spec/evidence/ui_step_render_spec.spl`) reference modules absent from `src/`.
+- Inspected candidate directories (`placement_backends`, `rt_hal`, `postgres_mimic`, `driver`, `fs_driver`): none match the APIs imported by the 28 `@tag:in-development` specs (not import-fixable).
+- Verified sample specs via `bin/local/simple test --mode=interpreter`:
+  - `test/01_unit/lib/math/bignum/bignat_spec.spl`: `36 total, 36 passed, 0 failed`
+  - `test/01_unit/lib/math/field/fe25519_spec.spl`: `23 total, 23 passed, 0 failed`
+  - `test/01_unit/lib/engine/signal_spec.spl`: `6 total, 6 passed, 0 failed`
+- Status remains `open`.
