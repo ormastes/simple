@@ -868,43 +868,40 @@ class PureSqlMessagingStore:
         val rows = self.rows("SELECT message_id FROM messages WHERE message_id = " + q(message_id))?
         Ok(rows.len() > 0)
 
+    me _abort_cursor_transaction(reason: text) -> StoreWriteResult:
+        if self.exec("ROLLBACK").is_err(): return failed_write("cursor_transaction_outcome_uncertain")
+        failed_write(reason)
+
     # The cursor and its derived read receipts are one store mutation. A
     # failure must not make the retry return success before receipts exist.
     me advance_cursor(room_id: text, identity_id: text, seq: i64, at: i64) -> StoreWriteResult:
         if self.exec("BEGIN").is_err(): return failed_write("cursor_transaction_begin_failed")
-        val outcome = self.advance_cursor_in_transaction(room_id, identity_id, seq, at)
-        if not outcome.ok:
-            if self.exec("ROLLBACK").is_err(): return failed_write("cursor_transaction_outcome_uncertain")
-            return outcome
-        if self.exec("COMMIT").is_err():
-            if self.exec("ROLLBACK").is_err(): return failed_write("cursor_transaction_outcome_uncertain")
-            return failed_write("cursor_transaction_commit_failed")
-        outcome
-
-    me advance_cursor_in_transaction(room_id: text, identity_id: text, seq: i64, at: i64) -> StoreWriteResult:
         val max_rows = match self.rows("SELECT MAX(room_seq) FROM messages WHERE room_id = " + q(room_id)):
             case Ok(found): found
-            case Err(reason): return failed_write(reason)
+            case Err(reason): return self._abort_cursor_transaction(reason)
         val max_seq = if max_rows.len() > 0: integer(max_rows[0], 0) else: 0
-        if seq < 0 or seq > max_seq: return failed_write("cursor_out_of_range")
+        if seq < 0 or seq > max_seq: return self._abort_cursor_transaction("cursor_out_of_range")
         val id = room_id + ":" + identity_id
         val prior = match self.cursor(room_id, identity_id):
             case Ok(found): found
-            case Err(reason): return failed_write(reason)
-        if seq <= prior: return ok_write()
+            case Err(reason): return self._abort_cursor_transaction(reason)
+        if seq <= prior:
+            if self.exec("ROLLBACK").is_err(): return failed_write("cursor_transaction_outcome_uncertain")
+            return ok_write()
         val existing = match self.rows("SELECT cursor_id FROM room_cursors WHERE cursor_id = " + q(id)):
             case Ok(found): found
-            case Err(reason): return failed_write(reason)
+            case Err(reason): return self._abort_cursor_transaction(reason)
         val sql = if existing.len() == 0: "INSERT INTO room_cursors (cursor_id,room_id,identity_id,room_seq,advanced_at) VALUES (" + q(id) + "," + q(room_id) + "," + q(identity_id) + "," + seq.to_string() + "," + at.to_string() + ")" else: "UPDATE room_cursors SET room_seq = " + seq.to_string() + ", advanced_at = " + at.to_string() + " WHERE cursor_id = " + q(id)
-        if self.exec(sql).is_err(): return failed_write("cursor_write_failed")
+        if self.exec(sql).is_err(): return self._abort_cursor_transaction("cursor_write_failed")
         val message_rows = match self.rows("SELECT message_id FROM messages WHERE room_id = " + q(room_id) + " AND room_seq > " + prior.to_string() + " AND room_seq <= " + seq.to_string()):
             case Ok(found): found
-            case Err(reason): return failed_write(reason)
+            case Err(reason): return self._abort_cursor_transaction(reason)
         for row in message_rows:
             val receipt = MessageReceipt(message_id: cell(row, 0), identity_id: identity_id,
                 state: ReceiptState.Read, evidence: ReceiptEvidence.LocalCursor,
                 occurred_at: at, detail: "canonical_cursor_advanced")
-            if not self.put_receipt(receipt).ok: return failed_write("read_receipt_write_failed")
+            if not self.put_receipt(receipt).ok: return self._abort_cursor_transaction("read_receipt_write_failed")
+        if self.exec("COMMIT").is_err(): return self._abort_cursor_transaction("cursor_transaction_commit_failed")
         ok_write()
     fn cursor(room_id: text, identity_id: text) -> Result<i64, text>:
         val rows = self.rows("SELECT room_seq FROM room_cursors WHERE cursor_id = " + q(room_id + ":" + identity_id))?
