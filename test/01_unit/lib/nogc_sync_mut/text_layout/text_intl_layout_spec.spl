@@ -6,8 +6,8 @@
 #   2. East Asian Wide / Fullwidth characters take two terminal columns
 #      (UAX #11),
 #   3. a Hebrew run inside an English (LTR) paragraph is displayed in
-#      right-to-left visual order (UAX #9). This one is RED by design: no
-#      LTR-paragraph bidi resolver exists — see
+#      right-to-left visual order (UAX #9), resolved by the owner's
+#      `text_bidi` resolver (P2/P3, W1-W7, N1-N2, I1-I2, L1-L2) — fixes
 #      doc/08_tracking/bug/text_layout_no_ltr_paragraph_bidi_reorder_2026-12-08.md
 """
 ## Purpose and audience
@@ -23,8 +23,10 @@ and read the SPEC FILE VERDICT line.
 ## Compatibility and limitations
 Pure in-memory scenarios. Line breaking is a reduced UAX #14 and grapheme
 clustering a reduced UAX #29 (limits listed in
-`src/lib/nogc_sync_mut/text_layout/text_line_break.spl`). The bidi scenario
-fails until an LTR-paragraph UAX #9 resolver lands in the owner.
+`src/lib/nogc_sync_mut/text_layout/text_line_break.spl`). Bidi is a reduced
+UAX #9 without explicit embeddings, bracket pairs or mirroring, over a
+range-based class table (limits listed in
+`src/lib/nogc_sync_mut/text_layout/text_bidi.spl`).
 ## Verification guidance and troubleshooting
 Every expected value is an exact break index, line list, column count or
 visual codepoint order derived by hand from the cited UAX rule in the
@@ -36,6 +38,8 @@ use std.spec.{step}
 use std.common.encoding.utf8.{char_from_codepoint, text_codepoints}
 use std.nogc_sync_mut.text_layout.text_line_break.{text_layout_wrap_cells, text_layout_break_opportunities}
 use std.nogc_sync_mut.text_layout.text_line_break.{text_layout_grapheme_starts, text_layout_cell_width}
+use std.nogc_sync_mut.text_layout.text_bidi.{text_bidi_visual_text, text_bidi_visual_order, text_bidi_resolve_levels}
+use std.nogc_sync_mut.text_layout.text_bidi.{text_bidi_paragraph_level, text_bidi_classes}
 use std.gc_async_mut.gpu.browser_engine.simple_web_bidi_text.{bidi_visual_text_for_style}
 
 fn cps_text(cps: [i64]) -> text:
@@ -137,3 +141,56 @@ describe "International text layout in the text_layout owner":
             # L2 reverses the level-1 run: visual = abc + gimel bet alef + def.
             val visual = bidi_visual_text_for_style(logical, false, "normal")
             expect(visual).to_equal("abc " + cps_text([0x05D2, 0x05D1, 0x05D0]) + " def")
+            expect(text_bidi_visual_text(logical, -1)).to_equal("abc " + cps_text([0x05D2, 0x05D1, 0x05D0]) + " def")
+
+        it "shows English inside a Hebrew paragraph left to right at the right end":
+            # @req REQ-WP06-005
+            # @capture(statistics): paragraph level and visual order of אבג abc
+            step("resolve and reorder a paragraph that starts with Hebrew")
+            val cps = text_codepoints(cps_text([0x05D0, 0x05D1, 0x05D2]) + " abc")
+            # oracle: P2/P3 — the first strong character is alef (R): paragraph level 1.
+            expect(text_bidi_paragraph_level(cps)).to_equal(1)
+            # oracle: I2 — L letters at level 1 rise to 2; N1 does not apply to the
+            # space (R before, L after), N2 gives it the embedding level 1.
+            expect(text_bidi_resolve_levels(cps, -1)).to_equal([1, 1, 1, 1, 2, 2, 2])
+            # oracle: L2 — reverse the level-2 run (abc -> cba), then everything at
+            # level >= 1: the line reads abc, space, gimel bet alef = indices 4 5 6 3 2 1 0.
+            expect(text_bidi_visual_order(cps, -1)).to_equal([4, 5, 6, 3, 2, 1, 0])
+
+        it "keeps the digits of a number inside Hebrew in left-to-right order":
+            # @req REQ-WP06-005
+            # @capture(statistics): visual text of אבג 123 in its own (RTL) paragraph
+            step("reorder a Hebrew word followed by the number 123")
+            val logical = cps_text([0x05D0, 0x05D1, 0x05D2]) + " 123"
+            # oracle: P2/P3 level 1; W7 does not apply (last strong is R, so the
+            # digits stay EN); I2 raises EN to level 2. N1: the space sits between R
+            # and EN (EN counts as R), so it is R, level 1. L2 reverses 123 at level 2
+            # back to 123, then the whole line: 123 + space + gimel bet alef.
+            expect(text_bidi_visual_text(logical, -1)).to_equal("123 " + cps_text([0x05D2, 0x05D1, 0x05D0]))
+
+        it "gives a neutral between opposite strong types the paragraph direction":
+            # @req REQ-WP06-006
+            # @capture(statistics): resolved levels of abc ! אבג at paragraph levels 0 and 1
+            step("resolve the space-bang-space between English and Hebrew in both paragraph directions")
+            val cps = text_codepoints("abc ! " + cps_text([0x05D0, 0x05D1, 0x05D2]))
+            # oracle: N1 needs the same strong direction on both sides (L before, R
+            # after: no); N2 resolves the three neutrals to the embedding direction —
+            # level 0 (L) in an LTR paragraph, level 1 (R) in an RTL paragraph, where
+            # I2 also raises the L letters to 2.
+            expect(text_bidi_resolve_levels(cps, 0)).to_equal([0, 0, 0, 0, 0, 0, 1, 1, 1])
+            expect(text_bidi_resolve_levels(cps, 1)).to_equal([2, 2, 2, 1, 1, 1, 1, 1, 1])
+
+        it "gives a nonspacing mark the class of the letter before it":
+            # @req REQ-WP06-006
+            # @capture(statistics): classes, levels and visual order of a + alef + qamats + bet + space + b
+            step("resolve a Hebrew pointed letter inside English")
+            val cps = [0x61, 0x05D0, 0x05B8, 0x05D1, 0x20, 0x62]
+            # oracle: class table — U+05B8 HEBREW POINT QAMATS is NSM (8), alef/bet R (1),
+            # space WS (12), a/b L (0).
+            expect(text_bidi_classes(cps)).to_equal([0, 1, 8, 1, 12, 0])
+            # oracle: W1 — the NSM takes the class of alef (R), so I1 gives it level 1
+            # with the letters; the space between R and L is N2 level 0.
+            expect(text_bidi_resolve_levels(cps, 0)).to_equal([0, 1, 1, 1, 0, 0])
+            # oracle: L2 reverses the level-1 run by grapheme cluster (the mark stays
+            # after its base, UAX #9 L3): a, bet, alef, qamats, space, b.
+            expect(text_bidi_visual_order(cps, 0)).to_equal([0, 3, 1, 2, 4, 5])
