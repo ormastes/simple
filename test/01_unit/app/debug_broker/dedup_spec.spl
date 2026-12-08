@@ -1,0 +1,53 @@
+# @tag:in-development
+# @req REQ-SSPEC-APP
+# design: doc/05_design/app/debug_session_broker/design.md ; brief: impl_brief.md (item B)
+# Written FIRST (TDD). Expected RED until src/app/debug_broker/dedup.spl lands.
+use std.spec.{describe, it, expect}
+use std.common.debug.contracts_v1.{debug_wire_v1}
+use app.debug_broker.protocol_v1.{BrokerRequestV1, BrokerStatusV1, broker_request_v1, broker_reply_v1, reply_from_spool_timeout}
+use app.debug_broker.dedup.{AdmitV1, ledger_new, ledger_admit, ledger_record, stale_stop_check}
+use app.debug_broker.ids.{QualifiedSessionId, DaemonName}
+use app.debug_broker.state.{record_new, record_on_stop}
+
+fn req(id: text, stop_gen: i64) -> BrokerRequestV1:
+    broker_request_v1(id, "resume", "host", "d17", 2, "", stop_gen, 0, 5000,
+        debug_wire_v1(id, "host/d17", "control", "debug", "resume", "text", ""))
+
+describe "debug broker request-id dedup and stale stop":
+    it "replays the recorded reply for the same request id and payload":
+        val reply = broker_reply_v1("req-1", BrokerStatusV1.Ok, "", None, 0, 1, "")
+        val ledger = ledger_record(ledger_new(64), req("req-1", 1), reply)
+        match ledger_admit(ledger, req("req-1", 1)):
+            case AdmitV1.Replay(r): expect(r.request_id).to_equal("req-1")
+            case _: expect("not replayed").to_equal("")
+
+    it "reports a conflict for the same request id with a different payload":
+        val ledger = ledger_record(ledger_new(64), req("req-1", 1),
+            broker_reply_v1("req-1", BrokerStatusV1.Ok, "", None, 0, 1, ""))
+        var saw_conflict = false
+        match ledger_admit(ledger, req("req-1", 2)):
+            case AdmitV1.Conflict(_): saw_conflict = true
+            case _: expect("not a conflict").to_equal("")
+        expect(saw_conflict).to_equal(true)
+
+    it "admits a fresh request id":
+        var saw_fresh = false
+        match ledger_admit(ledger_new(64), req("req-9", 1)):
+            case AdmitV1.Fresh: saw_fresh = true
+            case _: expect("not fresh").to_equal("")
+        expect(saw_fresh).to_equal(true)
+
+    it "rejects a stale stop generation with the current record attached":
+        val id = QualifiedSessionId(daemon: DaemonName(value: "host"), sid: "d17", incarnation: 2)
+        val record = record_on_stop(record_new(id, "simple", 1000), 1001)
+        match stale_stop_check(record, 0):
+            case None: expect("stale accepted").to_equal("")
+            case Some(reply):
+                expect(reply.status == BrokerStatusV1.StaleStop).to_equal(true)
+                expect(reply.record.is_some()).to_equal(true)
+        expect(stale_stop_check(record, 1).is_none()).to_equal(true)
+
+    it "maps a lost ack on a mutation to outcome_unknown under the same request id":
+        val reply = reply_from_spool_timeout(req("req-1", 1))
+        expect(reply.status == BrokerStatusV1.OutcomeUnknown).to_equal(true)
+        expect(reply.request_id).to_equal("req-1")
