@@ -1,0 +1,55 @@
+# MirBuilder.copy_local_short_provenance: one assignment copies the source
+# local's short-borrow provenance onto the destination local. Both resolve
+# through the dense LocalId position; no other local is read or rewritten.
+# The loops it replaced (MirLowering.copy_assignment_short_provenance) bound
+# every element of builder.locals to a MirLocal on every assignment. The
+# memory half of this contract is
+# test/05_perf/compiler/driver/mir_staged_batch_rss_budget.shs.
+use std.spec.{describe, it, assert_equal}
+use compiler.mir.mir_data.*
+use compiler.mir.mir_types.{MirLocal, MirType, LocalKind, LocalId}
+
+fn short_builder() -> MirBuilder:
+    var builder = MirBuilder.new()
+    val a = builder.new_local(Some("a"), MirType.i64(), LocalKind.Var)
+    val b = builder.new_local(Some("b"), MirType.i64(), LocalKind.Var)
+    val c = builder.new_local(Some("c"), MirType.i64(), LocalKind.Var)
+    builder.locals[0] = MirLocal(id: a, name: Some("a"), type_: MirType.i64(),
+        kind: LocalKind.Var, is_ghost: false, short_borrow: true,
+        short_mutable: true, short_boundary: 7)
+    builder
+
+describe "MirBuilder.copy_local_short_provenance":
+    it "copies the three flags onto the destination and keeps its identity":
+        var builder = short_builder()
+        builder.copy_local_short_provenance(LocalId(id: 0), LocalId(id: 2))
+        assert_equal(builder.locals.len(), 3)
+        assert_equal(builder.locals[2].short_borrow, true)
+        assert_equal(builder.locals[2].short_mutable, true)
+        assert_equal(builder.locals[2].short_boundary, 7)
+        assert_equal(builder.locals[2].id.id, 2)
+        assert_equal(builder.locals[2].name ?? "", "c")
+
+    it "leaves every other local as it was":
+        var builder = short_builder()
+        builder.copy_local_short_provenance(LocalId(id: 0), LocalId(id: 2))
+        assert_equal(builder.locals[1].short_borrow, false)
+        assert_equal(builder.locals[1].short_boundary, -1)
+        assert_equal(builder.locals[0].short_boundary, 7)
+
+    it "resets the destination when the source is plain":
+        var builder = short_builder()
+        builder.copy_local_short_provenance(LocalId(id: 1), LocalId(id: 0))
+        assert_equal(builder.locals[0].short_borrow, false)
+        assert_equal(builder.locals[0].short_mutable, false)
+        assert_equal(builder.locals[0].short_boundary, -1)
+        assert_equal(builder.locals[0].name ?? "", "a")
+
+    it "treats an unknown source as plain and ignores an unknown destination":
+        var builder = short_builder()
+        builder.copy_local_short_provenance(LocalId(id: 0), LocalId(id: 99))
+        assert_equal(builder.locals.len(), 3)
+        assert_equal(builder.locals[0].short_boundary, 7)
+        builder.copy_local_short_provenance(LocalId(id: 99), LocalId(id: 0))
+        assert_equal(builder.locals[0].short_borrow, false)
+        assert_equal(builder.locals[0].short_boundary, -1)

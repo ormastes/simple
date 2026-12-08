@@ -1,8 +1,9 @@
 # MIR shard child grows ~1 GB per staged batch: what is resident (2026-12-07)
 
-Status: FIXED for the SMF half (#15288) and the record-time `.tldr` emit
+Status: FIXED for the SMF half (#15288), the record-time `.tldr` emit
 (#15285, a different change: the native-build BuildCache binds no companion
-root). The lowering high-water mark is open. Gate hardened 2026-12-08, see
+root) and one MIR lowering allocator ("Follow-up 2"). Open: the rest of the
+lowering growth and the full-CLI worker floor. Gate hardened 2026-12-08, see
 "Follow-up".
 
 ## Symptom
@@ -237,3 +238,139 @@ changed on. A Stage 2 build through `bootstrap-from-scratch.sh
 --stop-after-stage2` cannot test it: Stage 2 is compiled by the Rust seed,
 which never runs this driver code. The lane that does is Stage 3 (the
 self-hosted compiler over the full CLI), which was not run here.
+
+## Follow-up 2 (2026-12-08): what the growth is, and the full CLI
+
+Release/1.0.0 `099747a0c47`, stage2 `45c4b5e7c0cc2de0` (base). All rows below
+run with `SIMPLE_BOOTSTRAP=1 MALLOC_ARENA_MAX=2 MALLOC_TRIM_THRESHOLD_=0`, as
+Stage 3 does, from a clean environment (`env -i`): with the caller's
+environment the HIR warm-up pool is refused (`unsupported HIR worker
+environment key`) and every MIR child lowers HIR itself, which is not the lane
+a bootstrap runs. The earlier rows of this record ran in that refused lane;
+their growth figures are the same within 1 % (915 against 919 MiB).
+
+### Review items of #15310
+
+- `codegen_smf_part_scope_enabled_v1` takes the release flag and asks
+  `backend_helper_resolves_to_llvm_v1`: `auto` and `""` outside a release build
+  take the default-on scope. No `--backend=auto` build was run through it
+  (`native-build` refuses `auto` in the pure-Simple command path); the unit spec
+  is the evidence.
+- The gate's `batch:failed` rule matched no line the driver prints. The real
+  shape is the early return of `native_staged_codegen_flush_v1` (malformed
+  typed storage registry): `batch:start`, no `batch:done`, no end mark, because
+  the caller stops the phase. The gate read that process as cut short and
+  judged the others. The early return now prints `batch:done ... ok=false`.
+- The header's "about 6 %" is 13 % (6 % under `SIMPLE_BOOTSTRAP=1`).
+
+### Where the growth is
+
+All of it is in the lowering segments; a batch flush is net zero or negative
+(test_runner_new shard 4: `module:start -> module:done` +2,040 MiB,
+`module:done -> next module:start` -1,168 MiB, the flush marks -90 MiB).
+
+It is not spread over the modules. Kept RSS per lowered module (next
+`module:start` minus this `module:start`), 151 modules of five shards: 32
+modules keep more than 20 MiB each and hold 1,982 of 2,004 MiB. The largest:
+`app.test_runner_new.test_runner_main` 232 MiB, `test_runner_async` 139,
+`lib.nogc_sync_mut.io.process_ops` 130, `lib.common.crypto.sha512` 103.
+
+A call-stack heap profile (an `LD_PRELOAD` shim; 16-byte header per block, 1
+in 4 small blocks and every block of 64 KiB or more records five frames) names
+what stays live after those modules' scopes end:
+
+| module | live after its scope | call stack |
+|---|---|---|
+| `lib.common.crypto.sha512` | 256.0 MiB | `rt_alloc` < `MirLowering.copy_assignment_short_provenance` < `lower_assign_var` |
+| `test_runner_main` | 128.0 MiB | `rt_alloc` < `text_accum_release_v1.tar_inst_shape` < `text_accum_release_v1` |
+| (whole shard 4, +800 MiB) | 192.0 MiB | `rt_transient_raw_promote` < `rt_transient_heap_promote` (promoted raw structs) |
+| | 39.8 MiB | `rt_file_read_text` < `hir_cache_load_in_owned_scope` < `hir_cache_load` (the claim-loop body reload) |
+| | 32.0 MiB | `rt_alloc` < `var_reassign_ssa._ssa_collect_raw_operand_local` |
+| | 22.6 MiB | `rt_string_bytes` < `sha256_text` < `driver_mir_inventory_digest_v1` |
+
+The round figures are raw-struct blocks in 16 MiB steps that are still
+allocated after the scope that used them has ended. Read: the peak demand for
+transient raw structs of one module stays resident for the rest of the
+process, so a module with one pathological allocator sets the level for the
+shard. That reading is an inference from the sizes; the runtime side was not
+inspected (see "Dead ends").
+
+### Fix: one assignment no longer copies every local
+
+`MirLowering.copy_assignment_short_provenance` ran on every assignment and
+bound every element of `builder.locals` to a `MirLocal` in two loops. It now
+calls `MirBuilder.copy_local_short_provenance`, which resolves both locals
+through the dense LocalId position and reads the three flags in place.
+
+test_runner_new, 260 modules, 8 shards, fresh caches, 12 GB cgroup, growth
+from `schedule` to the highest phase line per shard (MiB):
+
+| shard | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | sum |
+|---|---|---|---|---|---|---|---|---|---|
+| base `45c4b5e7c0cc2de0` | 231 | 345 | 410 | 915 | 497 | 346 | 631 | 437 | 3,812 |
+| fix `ebe8104634706e63` | 239 | 315 | 348 | 842 | 491 | 346 | 505 | 435 | 3,521 |
+
+Largest process of the run (`time -v`): 2,884 MiB base, 2,703 MiB fix. 272
+objects, 260 SMF parts and the 4 output files are byte-identical (content-hash
+multisets); no `[codegen-scope] WARNING`. Both runs fail the final link on the
+same undefined `rt_font_load_bytes`, as before.
+
+The worst shard drops 73 MiB (8 %), not 256: the next allocator in the table
+above sets the level instead. Gate budget lowered from 23,000 to 20,000 KiB
+per released module (881 MiB for 32 modules): the base log FAILs at 914 MiB,
+the fix log PASSes at 842 MiB.
+
+### Dead ends (measured, not fixed)
+
+- **Freed-but-resident memory.** A thread calling `malloc_trim(0)` every 3 s
+  changed nothing (917 against 919 MiB in the worst shard); `mallinfo2` shows
+  the growth as in-use bytes.
+- **`SIMPLE_BATCH_MIR_RECLAIM=1`.** Reclaims 14,672 bytes for 8 modules: the
+  rc graph does not traverse raw structs, and a MirModule's bodies hang off
+  them. Growth unchanged (167 against 165 MiB).
+- **`SIMPLE_MIR_RETRACT_PROVIDER_TYPES`.** Off is 71 MiB lower in the worst
+  shard (844 against 915 MiB) and equal elsewhere, with identical objects and
+  SMF parts: `retract_symbol_rows_v1` rebuilds three dictionaries of the
+  module's symbol table after the scope has ended, and the old ones are never
+  freed. Not changed here (`Dict.remove` differs between the interpreter and
+  native lanes).
+- **Runtime instrumentation.** A C change under `src/runtime` never reaches a
+  stage2 built with `--runtime-path <seed runtime>`: the runtime is the frozen
+  hosted archive of the seed. Runtime-side changes cannot be tested through
+  this vehicle.
+
+### Full CLI (`src/app/cli/main.spl`, 1,896 closure modules, 8 MIR shards)
+
+Stage 3 argv and environment, base stage2, 12 GB cgroup and tree budget:
+
+| process | peak RSS (1 s sampler) |
+|---|---|
+| coordinator | 6,586 MiB (`time -v` 6,611) |
+| HIR warm-up worker, first (CRASH after 1,080 of 2,484 claims, 58 min) | 4,013 MiB |
+| HIR warm-up worker, second | 4,762 MiB |
+
+The run ends before any MIR worker starts: `[mir-shard] memory budget cannot
+fit a MIR worker alongside the coordinator` (coordinator peak 6,770,524 kB
+plus the 9.0 GB admission floor against 12 GB). Wall 1 h 54 min. Two modules
+failed in the HIR pool on base (`60.mir_opt/mir_opt/pattern_dispatch.spl`
+CRASH, `70.backend/backend/sdn.spl` FAILED).
+
+MIR shard 0/8 replayed alone from that run's caches (same argv and
+environment as the coordinator hands a worker, 16 GB cgroup): the worker
+re-runs the frontend, loads HIR from the cache with `hir-residency armed`,
+and is at 9,676 MiB after 985 of 1,896 modules, 12,078 MiB after 1,318 and
+16,775 MiB after 1,816, where it was terminated. It never printed
+`aot:staged_codegen:schedule`. About 7.2 to 8.6 MiB stays resident per loaded
+closure module.
+
+So on the full CLI the MIR stage itself was not reached under 16 GB, and its
+growth could not be measured there. What blocks 6 GB per worker, in order:
+
+1. the frontend re-run inside every MIR worker: more than 16.8 GB before MIR
+   starts, against 1.44 GB for test_runner_new's 260 modules;
+2. the coordinator: 6.6 GB while it supervises the HIR pool;
+3. the MIR stage: on test_runner_new 239 to 842 MiB per 32 modules after this
+   fix, set by the allocators in the table above and by promoted raw structs.
+
+The 9.0 GB admission floor is unchanged: no measurement here supports a lower
+value.
