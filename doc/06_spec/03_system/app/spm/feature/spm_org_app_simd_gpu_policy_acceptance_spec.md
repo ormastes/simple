@@ -10,8 +10,8 @@ Explains how Simple and `spm` govern CPU SIMD vectorization (`simd`, default `tr
 
 ## Scenario Index
 
-1. **Declares `simd` enabled and `gpu_offload` disabled by default across all 23 shipped tools (`REQ-ACC-001`)**
-   - Audits [compute_policy_tools.sdn](../../../../config/tools/compute_policy_tools.sdn) to confirm all 23 shipped tools default to `simd_default: true` and `gpu_offload_default: false`, with 4 GPU-capable applications (`simple`, `cs`, `ide`, `editor`) eligible for explicit opt-in.
+1. **Declares `simd` enabled and `gpu_offload` disabled by default across all 24 shipped tools (`REQ-ACC-001`)**
+   - Audits [compute_policy_tools.sdn](../../../../config/tools/compute_policy_tools.sdn) to confirm all 24 shipped tools default to `simd_default: true` and `gpu_offload_default: false`, with 5 GPU-capable applications (`simple`, `caret_suite`, `cs`, `ide`, `editor`) eligible for explicit opt-in.
 2. **Resolves built-in and default `config.sdn` compute settings (`REQ-ACC-001`, `REQ-ACC-004`)**
    - Verifies absent user config resolves `simd=true`, `gpu_offload=false`, `simd_tier_policy=baseline_or_host`, and setting `simd: false` in `~/.config/simple/config.sdn` maps cleanly to `SpkSimdTier.Scalar`.
 3. **Prompts once to enable `gpu_offload` on org or app on first select (`REQ-ACC-003`)**

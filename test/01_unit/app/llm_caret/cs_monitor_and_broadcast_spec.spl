@@ -1,0 +1,127 @@
+"""
+## Purpose and audience
+Verifies Caret Suite common-comment broadcast (`/all`, `/broadcast`, `/common`),
+non-switching targeted command delivery (`/send`, `/tell`, `/key-to`), live
+monitor inspection (`idle`/`active`, descendant `subagents`, and `term` PTY state),
+and multi-provider workbench argv support (`claude`, `codex`, `kimi`, `agy`).
+Audience: Caret Suite maintainers and harness operators.
+
+## Operator workflow
+Run `bin/simple test test/01_unit/app/llm_caret/cs_monitor_and_broadcast_spec.spl`.
+
+## Compatibility and limitations
+Pure unit tests run in-process with synthetic rosters, activity ledger samples,
+and OS process-table text fixtures (no live agent CLIs spawned here).
+
+## Verification guidance and troubleshooting
+Failures indicate regressions in broadcast routing, fuzzy targeted send preservation
+of `selected`, SDN/JSON monitor formatting, or Windows/POSIX child tree filtering.
+"""
+# Lifecycle: doc/01_research/app/dashboard/dashboard_ui_research.md ; doc/03_plan/agent_tasks/llm_caret_claude_cli_harden.md ; doc/04_architecture/app/ui/kairos_like_simple_mcp_llm_dashboard.md ; doc/05_design/app/ui/kairos_like_simple_mcp_llm_dashboard.md
+# @manual_section: cs-monitor-broadcast
+
+use std.spec.*
+use app.llm_caret.cs_dashboard_model.{CsAgent, CsDashboard, cs_dashboard_new}
+use app.llm_caret.cs_dashboard.{cs_handle_command, cs_apply_action, cs_agent_smux_session}
+use app.llm_caret.cs_monitor_v1.{
+    CsAgentActivityEntry, CsProcNode, CsTermSnapshot, CsAgentMonitorRow,
+    cs_monitor_reset, cs_monitor_observe_agent_v1, cs_monitor_classify_activity_v1,
+    cs_monitor_parse_process_table_v1, cs_monitor_subagents_for_pid_v1,
+    cs_monitor_format_rows_v1, cs_monitor_report_v1
+}
+use app.llm_caret.agent_plan.{AgentLaunchRequest, build_agent_launch_plan, agent_plan_launch_error_v1}
+
+fn _four_agent_dashboard() -> CsDashboard:
+    CsDashboard(
+        session: "live-agents",
+        manager_status: "connected: smux",
+        agents: [
+            CsAgent(agent_id: "a1", spec: "claude", status: "running", pid: 1001, pane_id: "id1", cpu_pct: -1.0, rss_mb: 120, detail: "pane id1"),
+            CsAgent(agent_id: "a2", spec: "codex", status: "running", pid: 1002, pane_id: "id2", cpu_pct: -1.0, rss_mb: 95, detail: "pane id2"),
+            CsAgent(agent_id: "a3", spec: "kimi", status: "running", pid: 1003, pane_id: "id3", cpu_pct: -1.0, rss_mb: 88, detail: "pane id3"),
+            CsAgent(agent_id: "a4", spec: "agy", status: "running", pid: 1004, pane_id: "id4", cpu_pct: -1.0, rss_mb: 110, detail: "pane id4")
+        ],
+        selected: 0,
+        input: "",
+        log: [],
+        screen: ["claude> ready"],
+        pins: [],
+        mru: ["a1"]
+    )
+
+describe "cs broadcast, targeted command send, and monitor telemetry":
+
+    it "produces broadcast action for /all across multi-agent roster and rejects empty broadcasts":
+        # @req REQ-CSDASH-BCAST-001
+        val d = _four_agent_dashboard()
+        val (next_d, action) = cs_handle_command(d, "/all Reply with 1337")
+        expect(action).to_equal("broadcast:Reply with 1337")
+        expect(next_d.selected).to_equal(0) # oracle: selected agent index stays unchanged after /all
+        expect(next_d.log.len()).to_equal(1) # oracle: exactly one broadcast entry added to dashboard log
+        val (_same, err_msg) = cs_handle_command(d, "/all   ")
+        expect(err_msg).to_contain("usage: /all")
+
+    it "routes /send and /key-to to named agents by spec query without altering selected index":
+        # @req REQ-CSDASH-BCAST-002
+        val d = _four_agent_dashboard()
+        val (d_codex, act_codex) = cs_handle_command(d, "/send codex Update only task A")
+        expect(act_codex).to_equal("chat:a2 Update only task A")
+        expect(d_codex.selected).to_equal(0) # oracle: /send must preserve prior selected index 0
+        val (d_agy, act_agy) = cs_handle_command(d_codex, "/tell agy Verify diff")
+        expect(act_agy).to_equal("chat:a4 Verify diff")
+        expect(d_agy.selected).to_equal(0) # oracle: /tell alias preserves prior selected index 0
+        val (_d_key, act_key) = cs_handle_command(d_agy, "/key-to kimi enter")
+        expect(act_key).to_equal("key:a3 id3 enter")
+        val (_d_err, bad_key) = cs_handle_command(d_agy, "/key-to claude bogus")
+        expect(bad_key).to_contain("unknown key bogus")
+
+    it "classifies active vs idle duration accurately from observed screen changes":
+        # @req REQ-CSDASH-MON-001
+        cs_monitor_reset()
+        cs_monitor_observe_agent_v1("s1", "a1", 5001, ["thinking..."], 1000)
+        cs_monitor_observe_agent_v1("s1", "a1", 5001, ["done > "], 2000)
+        val fresh_entry = CsAgentActivityEntry(
+            key: "s1::a1", pid: 5001, first_seen_ms: 1000, last_change_ms: 2000,
+            changes: 2, last_digest: "d2", last_non_empty: "done >", last_line_count: 1
+        )
+        val (act_now, idle_now) = cs_monitor_classify_activity_v1("running", fresh_entry, ["done > "], "a1", 5001, 2500)
+        expect(act_now).to_equal("active")
+        expect(idle_now).to_equal(500) # oracle: 2500ms - 2000ms = 500ms idle under 2500ms threshold
+        val (act_idle, idle_later) = cs_monitor_classify_activity_v1("running", fresh_entry, ["done > "], "a1", 5001, 7200)
+        expect(act_idle).to_equal("idle")
+        expect(idle_later).to_equal(5200) # oracle: 7200ms - 2000ms = 5200ms idle
+
+    it "parses process trees, filters conhost shims, and reports descendant subagents and term in SDN/JSON":
+        # @req REQ-CSDASH-MON-002
+        val raw = "100|1|cs.exe\n200|100|claude.exe\n201|200|conhost.exe\n202|200|node.exe\n203|202|mcp-helper.exe\n"
+        val table = cs_monitor_parse_process_table_v1(raw)
+        expect(table.len()).to_equal(5) # oracle: 5 process rows parsed from pipe-delimited fixture
+        val subs = cs_monitor_subagents_for_pid_v1(table, 200, "a1")
+        expect(subs.len()).to_equal(2) # oracle: conhost.exe excluded leaving node.exe + mcp-helper.exe
+        expect(subs.join(",")).to_contain("202:node.exe")
+        expect(subs.join(",")).to_contain("203:mcp-helper.exe")
+
+        val d = _four_agent_dashboard()
+        val rows = [
+            CsAgentMonitorRow(
+                agent_id: "a1", spec: "claude", pane_id: "id1", pid: 200,
+                status: "running", activity: "idle", idle_ms: 5000, rss_mb: 120,
+                term: CsTermSnapshot(backend: "smux", term_kind: "smux:conpty", term_env: "xterm-256color", cols: 80, rows: 24, pty_alive: true, screen_lines: 3, last_line: "claude> ready"),
+                subagents: subs, screen_tail: ["claude> ready"]
+            )
+        ]
+        val sdn = cs_monitor_format_rows_v1(d, rows, "", "sdn")
+        expect(sdn).to_contain("schema: \"simple.caret-suite-monitor/v1\"")
+        expect(sdn).to_contain("smux:conpty")
+        expect(sdn).to_contain("202:node.exe;203:mcp-helper.exe")
+        val json = cs_monitor_format_rows_v1(d, rows, "", "json")
+        expect(json).to_contain("\"activity\":\"idle\"")
+        expect(json).to_contain("\"term_env\":\"xterm-256color\"")
+
+    it "builds valid checked-free agent plans for claude, codex, kimi, and agy":
+        # @req REQ-CSDASH-MON-003
+        for prov in ["claude", "codex", "kimi", "agy"]:
+            val req = AgentLaunchRequest(provider: prov, agent_md_path: "a.md", skill_path: "", task_desc: "hi", model: "", session_id: "", extra_args: [])
+            val plan = build_agent_launch_plan(req)
+            expect(agent_plan_launch_error_v1(plan)).to_equal("")
+            expect(plan.argv.len() > 0).to_equal(true)
