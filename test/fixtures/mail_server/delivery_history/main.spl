@@ -5,6 +5,9 @@ use app.mail_server.delivery_history_v1.*
 use std.io_runtime.{get_args, file_delete}
 use std.common.crypto.sha256.sha256_text
 use std.nogc_sync_mut.io.time_ops.time_sample_unix_micros_or_failure
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_create_exclusive, file_fsync, directory_fsync, file_read_regular_no_follow_bounded}
+use std.nogc_sync_mut.io.dir_ops.dir_is_real_no_follow
+use std.nogc_sync_mut.io.crypto_sffi.random_hex
 
 fn mid() -> MailMessageIdV1: MailMessageIdV1(value: "mail-history-fixture")
 fn did(value: text) -> MailDeliveryIdV1: MailDeliveryIdV1(value: value)
@@ -95,6 +98,26 @@ fn settled_reopen(root: text) -> i64:
         case MailDeliveryStateV1.Leased: pass
         case _: return 56
     0
+
+fn marker_bytes(root: text, token: text) -> text:
+    "simple-mail-history-probe/1\n" + root + "\n" + token + "\n"
+
+fn fixture_owned(root: text, token: text) -> bool:
+    if token.len() != 32 or not dir_is_real_no_follow(root): return false
+    for code in token.bytes():
+        if not ((code >= 48 and code <= 57) or (code >= 97 and code <= 102)): return false
+    val slash = root.rfind("/")
+    if slash < 0 or not root[slash + 1:].starts_with("mail-history-fixture-"): return false
+    val marker = file_read_regular_no_follow_bounded(root + "/fixture-owner", 4096)
+    if marker.is_err() or marker.unwrap() != marker_bytes(root, token): return false
+    val loaded = mail_spool_load_admission_v1(root, mid())
+    if loaded.is_err(): return false
+    val batch = loaded.unwrap().admission
+    if batch.envelope_sender != "sender@example.invalid" or batch.submission_identity != "fixture" or batch.raw_message.len() != 3 or batch.raw_message[0] != 65 or batch.raw_message[1] != 0 or batch.raw_message[2] != 255 or batch.recipients.len() != 6: return false
+    val ids = ["a", "b", "c", "d", "e", "f"]
+    for i in 0..ids.len():
+        if batch.recipients[i].delivery_id.value != ids[i] or batch.recipients[i].recipient.value != ids[i] + "@example.invalid": return false
+    true
 
 fn start(root: text) -> i64:
     if mail_history_capacity_allows_v1(MailHistoryEventCountV1(value: 254), MailHistoryOperationV1.Lease): return 93
@@ -209,7 +232,8 @@ fn missing_snapshot(root: text) -> i64:
     val d = "a"
     val path = root + "/delivery-" + sha256_text(m.byte_len().to_text() + ":" + m + d.byte_len().to_text() + ":" + d) + ".sdn"
     if not file_delete(path): return 26
-    if mail_delivery_history_open_v1(root, mid(), did("a")).is_ok(): return 27
+    val refused = mail_delivery_history_open_v1(root, mid(), did("a"))
+    if refused.is_ok() or refused.unwrap_err() != "history snapshot missing": return 27
     print "PASS retained initial marker refuses missing snapshot"
     0
 
@@ -218,9 +242,25 @@ fn main() -> i64:
     if args.len() < 3: return 90
     val root = args[args.len() - 2]
     val mode = args[args.len() - 1]
+    if mode == "start":
+        val allocated = secure_temp_dir(root, "mail-history-fixture-")
+        if allocated.is_err(): return 101
+        val owned = allocated.unwrap()
+        val token = random_hex(16) ?? ""
+        if token.len() != 32: return 102
+        if not file_create_exclusive(owned + "/fixture-owner", marker_bytes(owned, token)) or
+                not file_fsync(owned + "/fixture-owner") or not directory_fsync(owned) or not directory_fsync(root): return 103
+        val result = start(owned)
+        if result != 0:
+            print "FAIL history check {result}"
+            return result
+        print "FIXTURE_ROOT=" + owned
+        print "FIXTURE_TOKEN=" + token
+        return 0
+    if args.len() < 4 or not fixture_owned(root, args[args.len() - 3]): return 104
     if mode == "race":
-        if args.len() < 5: return 91
-        return race_worker(root, args[args.len() - 4], args[args.len() - 3])
-    val result = if mode == "start": start(root) else: if mode == "recover": recover(root) else: if mode == "check": check_race(root) else: if mode == "missing": missing_snapshot(root) else: 92
+        if args.len() < 6: return 91
+        return race_worker(root, args[args.len() - 5], args[args.len() - 4])
+    val result = if mode == "recover": recover(root) else: if mode == "check": check_race(root) else: if mode == "missing": missing_snapshot(root) else: 92
     if result != 0: print "FAIL history check {result}"
     result
