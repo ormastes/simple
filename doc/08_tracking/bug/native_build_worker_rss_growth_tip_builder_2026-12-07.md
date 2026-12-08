@@ -2,7 +2,7 @@
 
 - **Date:** 2026-12-07
 - **Severity:** high. The P4a Stage-4 build OOMs at 51 GB. The owner rule is that a build over 6 GB RSS is a bug.
-- **Status:** root cause found (2026-12-08, §0). Workaround landed (#15285): native-build opens its BuildCache with an empty `.tldr` companion root, so macro RR is off in native-build. Mechanism fix in review (`work/emit-parse-free-20261208`, §0 "Emit release"): the emit now runs in a transient scope it owns. The root stays unbound in native-build until an RSS run on a rebuilt builder shows the record path flat (pending the free build slot after P4b). Plain-mode growth (§5) is open.
+- **Status:** root cause found (2026-12-08, §0). Workaround landed (#15285): native-build opens its BuildCache with an empty `.tldr` companion root, so macro RR is off in native-build. Mechanism fix in review (`work/emit-parse-free-20261208`, §0 "Emit release"): the emit now runs in a transient scope it owns. The root stays unbound in native-build until an RSS run on a rebuilt builder shows the record path flat (pending the free build slot after P4b). Plain-mode growth (§5) is open. §6 (2026-12-08): the MIR-shard `build10` plateau is the per-worker frontend re-run on a builder older than the shard-retention fixes; every environment read leaked its UTF-8 admission (~20 KiB native), fixed in `sosix_env_get_nullable` (a side leak, not the plateau cause; release tip is still projected over 6 GB in the shard worker), whole-build check pending the next builder.
 - **Area:** in-process MIR lowering and staged codegen in the `native-build` process (`SIMPLE_NATIVE_GO_TO_END=1` lane). Runtime raw-block registries.
 
 ## 0. Root cause (2026-12-08)
@@ -222,6 +222,175 @@ Next measurement, to confirm or kill the hypothesis: count
 `rt_persistent_raw_register` hits by caller between `s5_scope_end` and the next
 `p0_start` (step 3). If struct boxes dominate, the fix is the #W port to the
 pure-Simple twin (`returned_struct_free_v1.spl`) rather than more scopes.
+
+## 6. MIR shard lane (`build10`) and the environment-read leak, 2026-12-08
+
+### 6.1 Where the 21 GB is: the frontend re-run, not MIR or codegen
+
+Log: `p4rel-lane-20261205/handlink-rel9-p4a/build10.log`, read only. Builder
+`handlink-rel6-p4a/simple-debug` (sha256 `7f567aed…`, source `35861602ee8`).
+Shard lane: `[mir-shard] shards=4 parallel=1`, 1,872 modules, 468 per shard.
+The HIR-shard admission priced a MIR worker at 33,000,000 kB.
+
+| shard | first sample (`[codegen] 32/32`) | at 468/468 | growth |
+|---|---|---|---|
+| 0 | 21,725 MiB | 21,849 MiB | +124 MiB over ~436 modules |
+| 1 | 21,093 MiB | 21,222 MiB | +129 MiB |
+
+- `rss_mib` is current `VmRSS` (`rt_process_rss_kib`), not the peak.
+- MIR and staged codegen add about 0.3 MiB per module. The growth is not a
+  per-module leak in MIR or codegen, and it has no per-module spikes.
+- The 21 GB is already there at the first sample. Before its first `[mir]`
+  line, every shard worker re-runs `load_sources`, `parse` (1,872 files),
+  `surface_build`, `surface_alias` and `hir` (1,872 modules, all cache hits).
+  That re-run takes ~1,404 s. The log has no RSS sample inside it.
+- `[transient-scope] WARNING scope … tracks more than 16777216 objects` fires
+  in every worker during the frontend and just after MIR entry.
+- The builder predates the fixes that target exactly this plateau
+  (`hir_mir_shard_retention_symbol_tables_2026-12-07.md`). None of these is in
+  `35861602ee8`:
+  - `51d4f0bf563`: interface-only HIR on by default in a MIR shard worker;
+  - `driver_scratch_sha256_text_v1`, `hir_cache_env_scratch_v1`;
+  - the shared alias index `preclosed_alias_index_queue_v1`.
+
+  So `build10`'s MIR workers hold full-body HIR of all 1,872 modules on top of
+  the unscoped pre-HIR floor. That document's full-CLI numbers project a release-tip shard worker at
+  ~3.5 GB pre-HIR plus ~2 MiB per HIR module: still over 6 GB at 1,872 modules.
+  This is an estimate, not a measurement.
+
+The per-worker budget (33 GB here) still only sets the worker count
+(§ "Why the per-worker budget does not stop it"). Enforcing it is an owner
+decision. It is not done here.
+
+### 6.2 Bounded measurement on this host (plain lane, 182 modules)
+
+Same builder, 8G scope, the §2 `many.spl` fixture, lane env without
+`SIMPLE_FRONTEND_CACHE_DIR`, `SIMPLE_PHASE_RSS=1`:
+- `load_sources:start` 826 MiB, `parse:start` 1,159, `parse:returned` 1,537;
+- HIR loop done 2,055 MiB;
+- `[mir] 50/182` 2,616, `100/182` 3,259, `150/182` 3,517, `182/182` 3,492;
+- peak `VmHWM` 3,774 MiB.
+
+The shard lane cannot be measured on 182 modules under 8G. The coordinator
+prices a MIR worker at 26.4 GB and refuses: `memory budget cannot fit a MIR
+worker alongside the coordinator`.
+
+### 6.3 A leak fixed here (not the plateau's cause): every environment read kept its UTF-8 admission
+
+`sosix_env_get_nullable` (`src/lib/nogc_async_mut/sosix/environment.spl`) admits
+the key and the value as strict UTF-8. Each admission builds the following, and
+keeps none of them:
+- a widened `[u8]`;
+- the pure-Simple scalar validation;
+- an `ExternalText`;
+- a `Result`.
+
+Outside a transient scope the runtime frees none of it. `src/compiler` and
+`src/app` call this getter at 217 places (import lines excluded).
+
+Scope of the gain, stated rather than assumed:
+- On release tip, the hottest per-module readers already read inside their
+  own scratch scope: the HIR cache key and `hir_cache_env_scratch_v1`, and
+  `_driver_physical_source_key`. Under a caller's scope this getter takes the
+  plain path, so those sites do not change.
+- The reads still unscoped are mostly one-shot driver gates, such as
+  `SIMPLE_PHASE_RSS` in `driver_pipeline_lowering.spl` and the
+  `driver_source_pipeline_loading.spl` setup reads.
+- How much of a whole build this recovers was **not measured**. It is
+  probably a small share of the shard plateau in §6.1, whose cause is the
+  stale builder plus the per-worker frontend re-run.
+- The fix applies to every process that reads the environment, including
+  every interpreted tool, because `src/lib` is read as source.
+Fix: each admission runs in its own scratch scope, and only the `bool` verdict
+leaves it.
+- The provider read (`env_get_nullable`) stays outside the scope, so the value
+  returned is ordinary heap and nothing is promoted.
+- The plain path runs in these cases:
+  - under a caller's scope;
+  - when no scope opens;
+  - when admission refuses, so the panic still carries its message;
+  - on the first call of the process, so any table the admission fills lazily
+    is persistent before a scope could free it.
+- No new allocation on the hot path. The two scope begin/end pairs replace
+  ~50 retained objects.
+
+Native A/B. Probe `envprobe.spl`: 20,000 reads of `SIMPLE_LIB` (48 bytes), then
+20,000 `sha256_text` of 4 KiB. Both probes were built by the same builder `7f567aed`, base vs fixed
+`environment.spl`:
+
+| per env read | base (`cfd975ba…`) | fix, final source (`8b8563ff…`) |
+|---|---|---|
+| heap objects retained | 54 | 2 (value text + `Some`) |
+| RSS retained | 20.3 KiB | 0.16 KiB |
+| probe max RSS (`time -v`) | 586 MB | 185 MB |
+| probe wall (2 runs) | 3.43 / 3.50 s | 3.33 / 3.39 s |
+
+Probe source (`<wt>/.scv-seed/envprobe.spl`, not committed):
+
+```simple
+use std.nogc_async_mut.sosix.environment.{sosix_env_get_nullable}
+use std.common.crypto.sha256.{sha256_text}
+
+@unsafe(reason: "probe", capabilities: [ffi])
+extern fn rt_heap_registry_count() -> i64
+@unsafe(reason: "probe", capabilities: [ffi])
+extern fn rt_process_rss_kib() -> i64
+
+fn objs() -> i64:
+    var n: i64 = 0
+    unsafe(capabilities: [ffi]):
+        n = rt_heap_registry_count()
+    n
+
+fn rss() -> i64:
+    var n: i64 = 0
+    unsafe(capabilities: [ffi]):
+        n = rt_process_rss_kib()
+    n
+
+fn main() -> i64:
+    val n: i64 = 20000
+    var hits: i64 = 0
+    val o0 = objs()
+    val r0 = rss()
+    var i: i64 = 0
+    while i < n:
+        if val v = sosix_env_get_nullable("SIMPLE_LIB"):
+            hits = hits + v.len()
+        i = i + 1
+    val o1 = objs()
+    val r1 = rss()
+    print "[probe] env n={n} objs/call={(o1 - o0) / n} rss_kib/call_x1000={(r1 - r0) * 1000 / n} hits={hits}"
+    i = 0
+    val body = "x".repeat(4096)
+    while i < n:
+        hits = hits + sha256_text(body).len()
+        i = i + 1
+    val o2 = objs()
+    val r2 = rss()
+    print "[probe] sha4k n={n} objs/call={(o2 - o1) / n} rss_kib/call_x1000={(r2 - r1) * 1000 / n} hits={hits}"
+    0
+```
+
+Built with `SIMPLE_BOOTSTRAP=1` and no Stage-4 env, so it links:
+`systemd-run --user --scope -q -p MemoryMax=8G -p MemorySwapMax=0 timeout 900 <builder> native-build --runtime-bundle core-c-bootstrap --mode one-binary --threads 4 --cache-dir <out>/cache .scv-seed/envprobe.spl -o <out>/envprobe`.
+
+Seed interpreter (`bin/simple run`, 200 reads each): present 72 → 2 objects
+per read, absent 38 → 0.
+
+Spec: `test/01_unit/lib/nogc_async_mut/sosix/environment_scratch_spec.spl`.
+- Base: red (`expected 400 to be less than 21` on the absent reads).
+- Fix: green. `environment_spec.spl` is still green.
+
+Not fixed, same probe: `sha256_text` keeps 6 objects and ~9 KiB per 4 KiB
+digest, about 2.2× the input. Only the driver's scratch wrappers contain it today.
+
+**Pending: the whole-build check.** The getter is in `src/lib`, but the builder
+is a native binary, so the fix reaches a build only through the next builder.
+That builder must come from a tree carrying this change, and the next
+P4a/builder run has to measure it. How much of the shard worker's plateau is
+environment reads was not measured: a per-caller count needs a call counter
+in a rebuilt builder.
 
 ## Repro
 
