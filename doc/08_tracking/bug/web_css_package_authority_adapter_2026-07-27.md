@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** source fixed and independently accepted / runtime unverified
+**Status:** wait-verify (source fixed and independently accepted / runtime unverified)
 **Affected lane:** canonical `generate_css("aetheric_dark")`
 
 The rejected package-authority candidate separated canonical package output
@@ -71,4 +71,12 @@ the original report.
 Status unchanged: **source fixed / runtime unverified**. The runtime leg
 needs a host whose admitted runtime can parse current source (i.e. a seed or
 self-hosted binary built after `cfd89933699`).
+
+## 2026-12-08 ARM64 Linux verification (A3-V3)
+
+- **Status:** `wait-verify`
+- `test/01_unit/app/ui_web/html_css_theme_authority_spec.spl`: 6/6 PASS (`--mode=interpreter`).
+- `test/01_unit/os/compositor/simple_web_window_renderer_spec.spl`: timed out (>50s) in Rust seed interpreter.
+- `sh scripts/check/check-aetheric-host-web-gui-evidence.shs`: `ERROR` (`missing-simple-bin`, requires admitted pure-Simple binary).
+- Pending: `simple_web_window_renderer_spec.spl` and `produce/check-aetheric-host-web-gui-evidence.shs` with an admitted pure-Simple binary.
 

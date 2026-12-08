@@ -1,6 +1,6 @@
 # `check-tree-size-push.shs` scan phase stalls for 15-20+ min — root cause: btrfs metadata-chunk exhaustion, not the script
 
-Status: fix-implemented-verification-pending
+Status: wait-verify
 waiting-for: Linux btrfs live push-host verification
 Date: 2026-08-11
 
@@ -202,3 +202,12 @@ Re-verified on Linux aarch64 (`/` and `/tmp` on `ext4`, `/dev/shm` on `tmpfs` wi
 - `sh scripts/check/watch-origin-tree-health.shs --selftest`: `selftest: 14/14 cases ok`.
 - `sh scripts/check/check-guard-selftest-repo-isolation.shs`: `PASS — 3 guard(s) checked in scratch clones with hook-style Git exports, 0 changed caller HEAD, index, config, or status`.
 - Host root filesystem is `ext4` (not `btrfs`), and `btrfs` mount requires root privileges; live btrfs volume confirmation remains pending, so status stays `fix-implemented-verification-pending`.
+
+## 2026-12-08 ARM64 Linux verification (A3-V3)
+
+- **Status:** `wait-verify`
+- `sh scripts/check/check-tree-size-push.shs --selftest`: 29/29 PASS.
+- `sh scripts/check/check-tree-size-push.shs --push-tip HEAD~1..HEAD`: PASS.
+- `sh scripts/check/watch-origin-tree-health.shs --selftest`: 14/14 PASS.
+- `sh scripts/check/check-guard-selftest-repo-isolation.shs`: PASS (3 guards, 0 repo mutations).
+- Host `/` and `/tmp` are `ext4`; live btrfs volume confirmation remains pending.
