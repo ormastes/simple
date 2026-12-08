@@ -1,0 +1,209 @@
+# reason: design sections 6/7 fix i64 incarnation/cursor/timestamp signatures; specs and transport lanes depend on them.
+#![allow(primitive_api)]
+# Debug broker owner request loop (design section 7). Transport-agnostic: callers feed
+# decoded requests and a clock value; persistence and spooling live in the shell lanes.
+# Order per request: validate -> ledger_admit -> incarnation -> session -> stale stop
+# -> backend op -> ledger_record -> reply. A backend action runs at most once per request id.
+use std.daemon_sdk.types.{DaemonRequest}
+use app.debug_broker.ids.{QualifiedSessionId, DaemonName, qualified_id_format, qualified_id_with_incarnation, next_sid}
+use app.debug_broker.state.{SessionRecordV1, SessionStateV1, record_on_owner_restart, record_close}
+use app.debug_broker.protocol_v1.{BrokerRequestV1, BrokerReplyV1, BrokerStatusV1, broker_reply_v1, validate_request}
+use app.debug_broker.dedup.{RequestLedgerV1, AdmitV1, ledger_new, ledger_admit, ledger_record, stale_stop_check}
+use app.debug_broker.cursor.{wait_timeout_reply}
+use app.debug_broker.backend.{SessionObservationV1, BrokerBackendV1}
+
+pub struct BrokerOwnerV1:
+    daemon: text
+    incarnation: i64
+    sid_counter: i64
+    ledger: RequestLedgerV1
+    records: [SessionRecordV1]
+    wait_polls: i64
+
+pub struct OwnerStepV1:
+    owner: BrokerOwnerV1
+    reply: BrokerReplyV1
+
+pub struct OwnerRunV1:
+    owner: BrokerOwnerV1
+    replies: [BrokerReplyV1]
+
+# prior_* come from the shell's persisted incarnation / next_sid / published records.
+# Every prior record is marked Lost; the incarnation is bumped; sids never recycle.
+pub fn owner_start(daemon: text, prior_incarnation: i64, prior_sid_counter: i64,
+        prior_records: [SessionRecordV1], now: i64, ledger_capacity: i64, wait_polls: i64) -> BrokerOwnerV1:
+    var lost: [SessionRecordV1] = []
+    for r in prior_records:
+        lost.push(record_on_owner_restart(r, now))
+    BrokerOwnerV1(daemon: daemon, incarnation: prior_incarnation + 1, sid_counter: prior_sid_counter,
+        ledger: ledger_new(ledger_capacity), records: lost, wait_polls: wait_polls)
+
+fn owner_with(o: BrokerOwnerV1, counter: i64, ledger: RequestLedgerV1, records: [SessionRecordV1]) -> BrokerOwnerV1:
+    BrokerOwnerV1(daemon: o.daemon, incarnation: o.incarnation, sid_counter: counter, ledger: ledger,
+        records: records, wait_polls: o.wait_polls)
+
+fn find_record(records: [SessionRecordV1], sid: text) -> Option<SessionRecordV1>:
+    for r in records:
+        if r.id.sid == sid:
+            return Some(r)
+    None
+
+fn put_record(records: [SessionRecordV1], rec: SessionRecordV1) -> [SessionRecordV1]:
+    var out: [SessionRecordV1] = []
+    var done = false
+    for r in records:
+        if r.id.sid == rec.id.sid:
+            out.push(rec)
+            done = true
+        else:
+            out.push(r)
+    if not done:
+        out.push(rec)
+    out
+
+fn qid_of(daemon: text, sid: text) -> text:
+    "{daemon}/{sid}"
+
+fn is_mutation(op: text) -> bool:
+    op == "resume" or op == "step" or op == "close"
+
+fn is_recorded_op(op: text) -> bool:
+    is_mutation(op) or op == "launch" or op == "detach"
+
+fn reject(req: BrokerRequestV1, status: BrokerStatusV1, reason: text, rec: Option<SessionRecordV1>, now: i64) -> BrokerReplyV1:
+    var cursor = 0
+    match rec:
+        case Some(r): cursor = r.output_cursor
+        case None: ()
+    broker_reply_v1(req.request_id, status, reason, rec, cursor, now, "")
+
+fn ok_reply(req: BrokerRequestV1, rec: SessionRecordV1, now: i64) -> BrokerReplyV1:
+    broker_reply_v1(req.request_id, BrokerStatusV1.Ok, "", Some(rec), rec.output_cursor, now,
+        "simple debug wait {qid_of(req.daemon, rec.id.sid)} --after {rec.output_cursor} --timeout 5s")
+
+fn stored_record(obs: SessionObservationV1, id: QualifiedSessionId) -> SessionRecordV1:
+    val r = obs.record
+    SessionRecordV1(id: id, backend: r.backend, target: r.target, session: r.session,
+        stop_generation: obs.stop_generation, output_cursor: obs.output_cursor,
+        last_observed_at: obs.observed_at, core: r.core)
+
+fn finish(o: BrokerOwnerV1, req: BrokerRequestV1, reply: BrokerReplyV1, records: [SessionRecordV1], counter: i64) -> OwnerStepV1:
+    var ledger = o.ledger
+    if is_recorded_op(req.op):
+        ledger = ledger_record(o.ledger, req, reply)
+    OwnerStepV1(owner: owner_with(o, counter, ledger, records), reply: reply)
+
+fn handle_launch<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, req: BrokerRequestV1, now: i64) -> OwnerStepV1:
+    val mint = next_sid("d", o.sid_counter)
+    val id = qualified_id_with_incarnation(QualifiedSessionId(daemon: DaemonName(value: o.daemon), sid: mint.sid, incarnation: 0), o.incarnation)
+    var spec: {text: text} = {}
+    spec["payload"] = req.wire.payload
+    spec["core"] = req.core
+    match backend.launch(spec, id):
+        case Err(e):
+            finish(o, req, reject(req, BrokerStatusV1.Error, e, None, now), o.records, mint.counter)
+        case Ok(obs):
+            val rec = stored_record(obs, id)
+            finish(o, req, ok_reply(req, rec, now), put_record(o.records, rec), mint.counter)
+
+fn handle_session_op<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, req: BrokerRequestV1, cur: SessionRecordV1, now: i64) -> OwnerStepV1:
+    var result: Result<SessionObservationV1, text> = Err("unsupported op {req.op}")
+    if req.op == "observe":
+        result = backend.observe(cur.id, req.core)
+    elif req.op == "resume":
+        result = backend.resume(cur.id, req.core, false)
+    elif req.op == "step":
+        result = backend.resume(cur.id, req.core, true)
+    elif req.op == "close":
+        result = backend.close(cur.id, req.core)
+    elif req.op == "detach":
+        result = backend.detach(cur.id, req.core)
+    match result:
+        case Err(e):
+            finish(o, req, reject(req, BrokerStatusV1.Error, e, Some(cur), now), o.records, o.sid_counter)
+        case Ok(obs):
+            var rec = stored_record(obs, cur.id)
+            if req.op == "close":
+                rec = record_close(rec, obs.observed_at)
+            if req.op == "detach":
+                rec = SessionRecordV1(id: rec.id, backend: rec.backend, target: rec.target, session: SessionStateV1.Detached,
+                    stop_generation: rec.stop_generation, output_cursor: rec.output_cursor,
+                    last_observed_at: rec.last_observed_at, core: rec.core)
+            finish(o, req, ok_reply(req, rec, now), put_record(o.records, rec), o.sid_counter)
+
+# wait = repeated observe until the stop generation or output cursor advances past the
+# request's baseline, bounded by owner.wait_polls (sleeping/deadlines belong to the transport).
+fn handle_wait<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, req: BrokerRequestV1, cur: SessionRecordV1, now: i64) -> OwnerStepV1:
+    var last = cur
+    var polls = 0
+    val limit = if o.wait_polls < 1: 1 else: o.wait_polls
+    while polls < limit:
+        polls = polls + 1
+        match backend.observe(cur.id, req.core):
+            case Err(e):
+                return finish(o, req, reject(req, BrokerStatusV1.Error, e, Some(last), now), put_record(o.records, last), o.sid_counter)
+            case Ok(obs):
+                last = stored_record(obs, cur.id)
+                if last.stop_generation > cur.stop_generation or last.output_cursor > req.after_cursor:
+                    return finish(o, req, ok_reply(req, last, now), put_record(o.records, last), o.sid_counter)
+    val t = wait_timeout_reply(qid_of(req.daemon, cur.id.sid), last.output_cursor, now)
+    val reply = broker_reply_v1(req.request_id, t.status, t.reason, Some(last), t.cursor, t.observed_at, t.next_hint)
+    finish(o, req, reply, put_record(o.records, last), o.sid_counter)
+
+fn handle_existing<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, req: BrokerRequestV1, cur: SessionRecordV1, now: i64) -> OwnerStepV1:
+    if cur.session == SessionStateV1.Lost:
+        return OwnerStepV1(owner: o, reply: reject(req, BrokerStatusV1.OwnerLost, "session lost across owner restart", Some(cur), now))
+    if cur.session == SessionStateV1.Closed and req.op != "observe" and req.op != "wait":
+        return OwnerStepV1(owner: o, reply: reject(req, BrokerStatusV1.Error, "session closed", Some(cur), now))
+    if is_mutation(req.op):
+        match stale_stop_check(cur, req.expected_stop_gen):
+            case Some(stale):
+                val reply = broker_reply_v1(req.request_id, stale.status, stale.reason, stale.record,
+                    stale.cursor, stale.observed_at, stale.next_hint)
+                return finish(o, req, reply, o.records, o.sid_counter)
+            case None: ()
+    if req.op == "wait":
+        return handle_wait(o, backend, req, cur, now)
+    handle_session_op(o, backend, req, cur, now)
+
+pub fn owner_handle<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, req: BrokerRequestV1, now: i64) -> OwnerStepV1:
+    match ledger_admit(o.ledger, req):
+        case AdmitV1.Replay(recorded):
+            return OwnerStepV1(owner: o, reply: recorded)
+        case AdmitV1.Conflict(reason):
+            return OwnerStepV1(owner: o, reply: reject(req, BrokerStatusV1.Error, reason, None, now))
+        case AdmitV1.Fresh: ()
+    if req.op == "ping":
+        return OwnerStepV1(owner: o, reply: broker_reply_v1(req.request_id, BrokerStatusV1.Ok, "incarnation={o.incarnation}", None, 0, now, ""))
+    if req.op == "list":
+        var names: [text] = []
+        for r in o.records:
+            names.push(qualified_id_format(r.id))
+        return OwnerStepV1(owner: o, reply: broker_reply_v1(req.request_id, BrokerStatusV1.Ok, names.join(","), None, 0, now, ""))
+    if req.op != "launch" and req.incarnation != 0 and req.incarnation != o.incarnation:
+        return OwnerStepV1(owner: o, reply: reject(req, BrokerStatusV1.OwnerLost,
+            "owner incarnation is {o.incarnation}, request carried {req.incarnation}", find_record(o.records, req.sid), now))
+    if req.op == "launch":
+        return handle_launch(o, backend, req, now)
+    match find_record(o.records, req.sid):
+        case None:
+            OwnerStepV1(owner: o, reply: reject(req, BrokerStatusV1.Error, "unknown session {qid_of(req.daemon, req.sid)}", None, now))
+        case Some(cur):
+            handle_existing(o, backend, req, cur, now)
+
+pub fn owner_run<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, reqs: [BrokerRequestV1], now: i64) -> OwnerRunV1:
+    var cur = o
+    var replies: [BrokerReplyV1] = []
+    for r in reqs:
+        val step = owner_handle(cur, backend, r, now)
+        cur = step.owner
+        replies.push(step.reply)
+    OwnerRunV1(owner: cur, replies: replies)
+
+# Raw spool entry: protocol/validation failures answer with their status, never reach the backend.
+pub fn owner_handle_raw<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, d: DaemonRequest, now: i64) -> OwnerStepV1:
+    match validate_request(d):
+        case Err(status):
+            OwnerStepV1(owner: o, reply: broker_reply_v1(d.id, status, "request rejected by validation", None, 0, now, ""))
+        case Ok(req):
+            owner_handle(o, backend, req, now)

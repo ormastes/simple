@@ -1162,9 +1162,12 @@ SPL_CORE_C_WEAK bool rt_atomic_bool_compare_exchange(int64_t handle, bool curren
  * 1^1=0), the same reduction Rust's `rt_atomic_bool_fetch_not` uses
  * (`fetch_xor(true, SeqCst)`, runtime/src/value/sffi/atomic.rs). */
 /* CAS-loop fetch-modify on an RtCoreAtomicBool handle; returns the previous
- * value. `expr` may use `current` and `operand`. */
+ * value. `expr` may use `current` and `operand`. SPL_RUST_PEER_WEAK: beside
+ * the Rust archive, runtime.c's strong rt_atomic_bool_new hands out C
+ * pointers, while Rust's fetch_* look a counter handle up in ATOMIC_BOOL_MAP
+ * and miss (atomic.rs), so these three must stay C there. */
 #define RT_ATOMIC_BOOL_RMW(name, params, expr) \
-    SPL_CORE_C_WEAK bool name params { \
+    SPL_RUST_PEER_WEAK bool name params { \
         RtCoreAtomicBool* value = (RtCoreAtomicBool*)(intptr_t)handle; \
         if (!value) return false; \
         bool current = atomic_load_explicit(&value->value, memory_order_seq_cst); \
@@ -10273,14 +10276,10 @@ SPL_WEAK const char* spl_get_arg(int64_t idx) {
  * owner settled for runtime.c (see rt_cli_get_args below) holds for the Rust
  * archive too. Mach-O has no --allow-multiple-definition, so it is excluded.
  * doc/08_tracking/bug/hosted_native_all_rust_argv_overrides_c_array_owner_2026-11-07.md */
-#if defined(__ELF__) && defined(SIMPLE_RUNTIME_MEMORY_OWNER) && \
-    !defined(SIMPLE_CORE_C_STANDALONE) && !defined(__simpleos__) && \
-    defined(__STDC_HOSTED__) && __STDC_HOSTED__
+#if defined(SPL_HOSTED_RUST_ARCHIVE_PEER) /* runtime.h: the same condition */
 #define SPL_ARGV_RUST_ARCHIVE_PEER 1
-#define SPL_ARGV_FAMILY_OWNER
-#else
-#define SPL_ARGV_FAMILY_OWNER SPL_WEAK
 #endif
+#define SPL_ARGV_FAMILY_OWNER SPL_RUST_PEER_WEAK
 #if defined(_WIN32)
 void rt_set_args(int argc, char** argv) {
 #else
@@ -13180,7 +13179,17 @@ int64_t rt_array_bytes_basis_ptr(SplArray* a) {
     return (int64_t)(uintptr_t)array->data;
 }
 
-#if defined(__GNUC__) || defined(__clang__)
+/* The byte-array helpers below must have the SAME owner as the allocator
+ * that built the array. Hosted, that is this file: rt_array_new above is a
+ * strong definition, so these are strong too. Weak only on SimpleOS, where
+ * the pure-Simple core archive (simple_core/core_array.spl) owns the whole
+ * array family and must override them. A weak hosted copy silently lost to
+ * the Rust seed runtime's strong rt_array_bytes_* whenever a hosted link also
+ * took libsimple_native_all.a (--runtime-path): arrays were still allocated
+ * here, the Rust validator answered -22 for every one of them, and every
+ * file_write_bytes failed (SCV-E-ADMISSION: snapshot-chunk-publish-failed,
+ * builder3 7457b4b97e1a7a6a, 2026-12-08). */
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__simpleos__)
 #define SPL_ARRAY_OWNER_WEAK __attribute__((weak))
 #else
 #define SPL_ARRAY_OWNER_WEAK
@@ -14910,6 +14919,26 @@ int64_t rt_enum_release_fresh(int64_t value) {
     if (!e) return 0;
     if (enum_payload_is_unit(e->payload)) return 0;
     if (e->transient_scope_id != 0) return 0;
+    if (enum_intern_find((int32_t)e->enum_id, (int32_t)e->discriminant, e->payload) == value) return 0;
+    if (!rt_core_unregister_immortal_ptr(e)) return 0;
+    free(e);
+    return 1;
+}
+
+/* Free the box of an enum value the CALLER allocated and owns exclusively,
+ * never its payload. Unlike rt_enum_release_fresh this is allowed for a box a
+ * transient scope or session owns: the caller states ownership, scope and
+ * session end skip an unregistered entry, and the unregister forgets the
+ * address in an open promote-share window. Returns 1 when freed, 0 (nothing
+ * freed) for a non-enum or unregistered value (also a double free), a unit
+ * payload (a shared per-variant singleton) or an interned box (shared by
+ * every holder of the same payload). Twin of rt_enum_box_free in
+ * src/compiler_rust/runtime/src/value/objects.rs; first user: the
+ * module-surface promote carriers (parse_phase_rss_growth_2026-12-07.md). */
+int64_t rt_enum_box_free(int64_t value) {
+    RtCoreEnum* e = rt_core_as_enum(value);
+    if (!e) return 0;
+    if (enum_payload_is_unit(e->payload)) return 0;
     if (enum_intern_find((int32_t)e->enum_id, (int32_t)e->discriminant, e->payload) == value) return 0;
     if (!rt_core_unregister_immortal_ptr(e)) return 0;
     free(e);
@@ -23836,7 +23865,11 @@ static SplArray* native_shell_capture(int64_t cmd_value) {
 #define rt_shell_exec_tuple core_c_shell_exec_tuple
 #define SHELL_C_WEAK
 #else
-#define SHELL_C_WEAK __attribute__((weak))
+/* Beside the Rust archive (SPL_RUST_PEER_WEAK, runtime.h) the C string and
+ * tuple owners are C, so exec, exec_tuple and exit_code (which reads the
+ * status exec records) are strong together; a Rust rt_shell_exec reads a C
+ * string as a RuntimeValue and keeps its exit code in its own thread-local. */
+#define SHELL_C_WEAK SPL_RUST_PEER_WEAK
 #endif
 
 SHELL_C_WEAK int64_t rt_shell_exit_code(void) {

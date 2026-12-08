@@ -1,0 +1,194 @@
+# UI Access Session — authoritative app session with view attachments (WP-01)
+#
+# Plan: doc/03_plan/app/universal_platform/simple_universal_software_infrastructure_plan_2026-12-08.md
+# §3.2 (session vs view attachment, canonical revision, stale node rejection)
+# and §3.3 (`execute(command, expected_revision)` with typed stale-revision error).
+#
+# Pure and transport-free: every operation takes a session value and returns a
+# new one (immutable values, no locks). A view attachment holds only per-view
+# state (focus, scroll); the canonical revision lives on the session and
+# increments only when a command commits. Views read it through
+# `ui_access_session_describe`, which projects into the existing
+# `UiAccessSnapshot` type rather than a second tree.
+
+use common.ui.access_types.{UiAccessProp, UiAccessNode, UiAccessSurface, UiAccessSnapshot, UI_ACCESS_PROTOCOL_VERSION, ui_access_canonical_id}
+
+enum UiAccessSessionErrorKind:
+    StaleRevision
+    UnknownView
+    DuplicateView
+    UnknownNode
+    StaleNodeGeneration
+    UnsupportedCommand
+
+struct UiAccessSessionError:
+    kind: UiAccessSessionErrorKind
+    expected: i64
+    actual: i64
+    detail: text
+
+struct UiAccessNodeRef:
+    """Stable node identity: id plus the generation it was observed at."""
+    node_id: text
+    generation: i64
+
+struct UiAccessSessionNode:
+    node_id: text
+    generation: i64
+    value: text
+
+struct UiAccessViewAttachment:
+    view_id: text
+    surface_kind: text
+    focus_node_id: text
+    scroll_offset: i64
+
+struct UiAccessSession:
+    session_id: text
+    product: text
+    document_id: text
+    revision: i64
+    nodes: [UiAccessSessionNode]
+    views: [UiAccessViewAttachment]
+
+struct UiAccessCommand:
+    """`kind` is `create`, `set_value` or `recycle`. `recycle` retires the
+    target's current generation so actions captured before it are refused."""
+    kind: text
+    target: UiAccessNodeRef
+    value: text
+
+fn _session_error(kind: UiAccessSessionErrorKind, expected: i64, actual: i64, detail: text) -> UiAccessSessionError:
+    UiAccessSessionError(kind: kind, expected: expected, actual: actual, detail: detail)
+
+fn _with(session: UiAccessSession, revision: i64, nodes: [UiAccessSessionNode], views: [UiAccessViewAttachment]) -> UiAccessSession:
+    UiAccessSession(session_id: session.session_id, product: session.product, document_id: session.document_id, revision: revision, nodes: nodes, views: views)
+
+fn _find_view(session: UiAccessSession, view_id: text) -> i64:
+    var i = 0
+    for v in session.views:
+        if v.view_id == view_id:
+            return i
+        i = i + 1
+    -1
+
+fn _find_node(session: UiAccessSession, node_id: text) -> i64:
+    var i = 0
+    for n in session.nodes:
+        if n.node_id == node_id:
+            return i
+        i = i + 1
+    -1
+
+pub fn ui_access_session_new(session_id: text, product: text, document_id: text) -> UiAccessSession:
+    UiAccessSession(session_id: session_id, product: product, document_id: document_id, revision: 0, nodes: [], views: [])
+
+pub fn ui_access_session_attach_view(session: UiAccessSession, view_id: text, surface_kind: text) -> Result<UiAccessSession, UiAccessSessionError>:
+    if _find_view(session, view_id) >= 0:
+        return Err(_session_error(UiAccessSessionErrorKind.DuplicateView, 0, 0, "view '" + view_id + "' is already attached"))
+    var views: [UiAccessViewAttachment] = []
+    for v in session.views:
+        views.push(v)
+    views.push(UiAccessViewAttachment(view_id: view_id, surface_kind: surface_kind, focus_node_id: "", scroll_offset: 0))
+    Ok(_with(session, session.revision, session.nodes, views))
+
+pub fn ui_access_session_detach_view(session: UiAccessSession, view_id: text) -> Result<UiAccessSession, UiAccessSessionError>:
+    if _find_view(session, view_id) < 0:
+        return Err(_session_error(UiAccessSessionErrorKind.UnknownView, 0, 0, "view '" + view_id + "' is not attached"))
+    var views: [UiAccessViewAttachment] = []
+    for v in session.views:
+        if v.view_id != view_id:
+            views.push(v)
+    Ok(_with(session, session.revision, session.nodes, views))
+
+pub fn ui_access_session_set_view_state(session: UiAccessSession, view_id: text, focus_node_id: text, scroll_offset: i64) -> Result<UiAccessSession, UiAccessSessionError>:
+    """View-local state: changes focus/scroll of one view, never the revision."""
+    if _find_view(session, view_id) < 0:
+        return Err(_session_error(UiAccessSessionErrorKind.UnknownView, 0, 0, "view '" + view_id + "' is not attached"))
+    var views: [UiAccessViewAttachment] = []
+    for v in session.views:
+        if v.view_id == view_id:
+            views.push(UiAccessViewAttachment(view_id: v.view_id, surface_kind: v.surface_kind, focus_node_id: focus_node_id, scroll_offset: scroll_offset))
+        else:
+            views.push(v)
+    Ok(_with(session, session.revision, session.nodes, views))
+
+pub fn ui_access_session_node_ref(session: UiAccessSession, node_id: text) -> UiAccessNodeRef?:
+    val idx = _find_node(session, node_id)
+    if idx < 0:
+        return None
+    val n = session.nodes[idx]
+    Some(UiAccessNodeRef(node_id: n.node_id, generation: n.generation))
+
+pub fn ui_access_session_execute(session: UiAccessSession, command: UiAccessCommand, expected_revision: i64) -> Result<UiAccessSession, UiAccessSessionError>:
+    """Commit `command` iff `expected_revision` is the session's canonical
+    revision. On commit the revision increments by one; on any error the
+    session is not changed (callers keep the value they passed in)."""
+    if expected_revision != session.revision:
+        return Err(_session_error(UiAccessSessionErrorKind.StaleRevision, expected_revision, session.revision, "expected revision is stale"))
+    val target_id = command.target.node_id
+    val idx = _find_node(session, target_id)
+    var nodes: [UiAccessSessionNode] = []
+    if command.kind == "create":
+        var generation: i64 = 1
+        if idx >= 0:
+            generation = session.nodes[idx].generation
+        for n in session.nodes:
+            if n.node_id != target_id:
+                nodes.push(n)
+        nodes.push(UiAccessSessionNode(node_id: target_id, generation: generation, value: command.value))
+        return Ok(_with(session, session.revision + 1, nodes, session.views))
+    if command.kind != "set_value" and command.kind != "recycle":
+        return Err(_session_error(UiAccessSessionErrorKind.UnsupportedCommand, 0, 0, "unsupported command '" + command.kind + "'"))
+    if idx < 0:
+        return Err(_session_error(UiAccessSessionErrorKind.UnknownNode, 0, 0, "node '" + target_id + "' does not exist"))
+    val current = session.nodes[idx]
+    if command.target.generation != current.generation:
+        return Err(_session_error(UiAccessSessionErrorKind.StaleNodeGeneration, command.target.generation, current.generation, "node '" + target_id + "' was recycled"))
+    for n in session.nodes:
+        if n.node_id == target_id:
+            if command.kind == "set_value":
+                nodes.push(UiAccessSessionNode(node_id: n.node_id, generation: n.generation, value: command.value))
+            else:
+                nodes.push(UiAccessSessionNode(node_id: n.node_id, generation: n.generation + 1, value: command.value))
+        else:
+            nodes.push(n)
+    Ok(_with(session, session.revision + 1, nodes, session.views))
+
+pub fn ui_access_session_describe(session: UiAccessSession, view_id: text) -> Result<UiAccessSnapshot, UiAccessSessionError>:
+    """Project the session as seen by one attached view: the canonical
+    revision is shared, `focused` reflects that view's own focus."""
+    val vidx = _find_view(session, view_id)
+    if vidx < 0:
+        return Err(_session_error(UiAccessSessionErrorKind.UnknownView, 0, 0, "view '" + view_id + "' is not attached"))
+    val view = session.views[vidx]
+    val surface_id = session.session_id
+    var nodes: [UiAccessNode] = []
+    for n in session.nodes:
+        nodes.push(UiAccessNode(
+            canonical_id: ui_access_canonical_id(surface_id, n.node_id),
+            surface_id: surface_id,
+            widget_id: n.node_id,
+            kind: "node",
+            visible: true,
+            focused: n.node_id == view.focus_node_id,
+            enabled: true,
+            selected: false,
+            text_value: n.value,
+            props: [
+                UiAccessProp(key: "generation", value: "{n.generation}"),
+                UiAccessProp(key: "scroll_offset", value: "{view.scroll_offset}")
+            ],
+            child_ids: [],
+            action_names: ["set_value"]
+        ))
+    val surface = UiAccessSurface(surface_id: surface_id, title: session.document_id, active: true, window_id: view.view_id, app_id: session.product, root_canonical_id: "")
+    Ok(UiAccessSnapshot(
+        protocol_version: UI_ACCESS_PROTOCOL_VERSION,
+        snapshot_revision: session.revision,
+        mode: view.surface_kind,
+        active_surface: surface_id,
+        surfaces: [surface],
+        nodes: nodes,
+        recent_events: []
+    ))

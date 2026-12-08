@@ -42,6 +42,7 @@ use app.llm_caret.workbench.session_source.{publish_manager_sessions,
     live_selected, select_live_session, live_sessions, declare_agent_provider,
     clear_pane_output, publish_fleet_sessions, export_fleet_snapshot}
 use app.io.mod.{env_get}
+use std.nogc_async_mut.sosix.host_facade.{sosix_platform, sosix_which}
 use app.llm_caret.workbench.fleet_transport.{fleet_is_remote, fleet_send}
 use app.llm_caret.workbench.session_contract.{new_session_id}
 use app.llm_caret.workbench.pane_source.{refresh_bound_pane}
@@ -159,11 +160,24 @@ pub fn launch_pane_team(manager_id: text, requests: [AgentLaunchRequest],
                     else:
                         pane_id = split.unwrap().id
                 if failure == "":
-                    val cmd = agent_command_for_provider_with_all(plan.provider,
+                    val raw_cmd = agent_command_for_provider_with_all(plan.provider,
                         claude_path, codex_path, gemini_path, kimi_path,
                         opencode_path)
-                    val spawned = smux_pane_spawn(session.id, wid, pane_id, cmd,
-                        plan.argv)
+                    var resolved_cmd = raw_cmd
+                    var resolved_argv = plan.argv
+                    if sosix_platform() == "windows":
+                        if not raw_cmd.contains("/") and not raw_cmd.contains("\\") and not raw_cmd.contains(":"):
+                            for ext in [".exe", ".cmd", ".bat"]:
+                                val hit = sosix_which(raw_cmd + ext)
+                                if hit != "":
+                                    resolved_cmd = hit
+                                    break
+                        val low = resolved_cmd.lower()
+                        if low.ends_with(".cmd") or low.ends_with(".bat"):
+                            resolved_argv = ["/d", "/c", "call", resolved_cmd] + plan.argv
+                            resolved_cmd = "cmd.exe"
+                    val spawned = smux_pane_spawn(session.id, wid, pane_id, resolved_cmd,
+                        resolved_argv)
                     if spawned.is_err():
                         failure = "spawn_failed:" + spawned.unwrap_err()
                         agents.push(PaneAgent(agent_id: aid, pane_id: pane_id,

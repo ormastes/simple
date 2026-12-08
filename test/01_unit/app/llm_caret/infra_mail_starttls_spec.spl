@@ -15,18 +15,18 @@ server transcripts (no TLS server, no network).
 Who: an operator pointing `[mail]` at SMTP submission (587) or IMAP with
 STARTTLS (143). Why: the client must send the right command sequence, must
 parse the capability advertisement before asking to upgrade, and must refuse
-to continue in cleartext when the server never offered STARTTLS. The socket
-upgrade itself is not possible on this runtime (no `rt_tls_client_from_fd`),
-so `mail_send` refuses 587 before connecting and names the missing symbol.
+to continue in cleartext when the server never offered STARTTLS. The full
+587 submission order (upgrade, re-EHLO, AUTH) is specified in
+infra_mail_submission_starttls_spec.spl.
 """
 
 use std.spec.step
 
 use std.spec.*
 use app.llm_caret.infra_mail_starttls.{
-    STARTTLS_SMTP, STARTTLS_IMAP, STARTTLS_MISSING_RUNTIME_SYMBOL,
+    STARTTLS_SMTP, STARTTLS_IMAP,
     starttls_begin, starttls_feed, starttls_run_script,
-    smtp_ehlo_advertises_starttls, imap_capability_advertises_starttls, starttls_runtime_gap_error
+    smtp_ehlo_advertises_starttls, imap_capability_advertises_starttls
 }
 use app.llm_caret.infra_mail.{mail_send}
 use app.llm_caret.config.{parse_config_text, reset_config}
@@ -127,16 +127,13 @@ describe "IMAP STARTTLS negotiation (RFC 3501 §6.2.1)":
         expect(short.error).to_contain("transcript ended before the server answered 'A1 CAPABILITY'")
 
 describe "mail_send on the STARTTLS port":
-    it "refuses 587 before any connect, naming the missing runtime symbol":
+    it "no longer refuses 587 up front; it still checks the secret before any connect":
         # @req REQ-SSPEC-APP
-        step("refuses 587 before any connect, naming the missing runtime symbol")
+        step("no longer refuses 587 up front; it still checks the secret before any connect")
         reset_config()
-        parse_config_text("mail:\n    smtp_host: smtp.invalid\n    smtp_port: 587\n    user: u\n    secret_env: X\n")
+        parse_config_text("mail:\n    smtp_host: smtp.invalid\n    smtp_port: 587\n    user: u\n    secret_env: LLM_CARET_SPEC_STARTTLS_UNSET_SECRET\n")
         val (ok, err) = mail_send("a@b.test", "s", "b")
         expect(ok).to_equal(false)
-        expect(err).to_contain("587")
-        expect(err).to_contain("STARTTLS")
-        expect(err).to_contain(STARTTLS_MISSING_RUNTIME_SYMBOL)
-        expect(err).to_contain("tls_no_fd_upgrade_blocks_starttls_2026-08-25.md")
-        expect(starttls_runtime_gap_error(587)).to_contain("rt_tls_client_from_fd")
+        expect(err).to_contain("mail secret not set")
+        expect(err).to_contain("LLM_CARET_SPEC_STARTTLS_UNSET_SECRET")
         reset_config()

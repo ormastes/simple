@@ -1,0 +1,119 @@
+"""
+## Purpose and audience
+Executable contract for the WP-01 authoritative app session: one canonical
+revision shared by every attached view (GUI, TUI, CLI, LLM), commands that
+commit only against the current revision, view detach that leaves the
+session intact, and node identities that refuse actions aimed at a recycled
+node. Written for owners of `common.ui.access` and for adapter authors
+(T32, Caret, browser) who attach views to a session.
+## Operator workflow
+bin/simple run test/01_unit/lib/common/ui/access_session_spec.spl
+## Compatibility and limitations
+Pure and transport-free: no authentication, durable checkpoint, job
+cancellation or crash restart yet — those are later WP-01 slices.
+"""
+# Lifecycle: doc/03_plan/app/universal_platform/simple_universal_software_infrastructure_plan_2026-12-08.md
+# Lifecycle: doc/04_architecture/adr/ADR-008-capability-owner-tier-duplicates.md
+use std.spec.step
+use std.spec.{describe, it, expect}
+use common.ui.access.{
+    UiAccessSession,
+    UiAccessSessionErrorKind,
+    UiAccessNodeRef,
+    UiAccessCommand,
+    ui_access_session_new,
+    ui_access_session_attach_view,
+    ui_access_session_detach_view,
+    ui_access_session_set_view_state,
+    ui_access_session_node_ref,
+    ui_access_session_execute,
+    ui_access_session_describe
+}
+
+fn _cmd(kind: text, node_id: text, generation: i64, value: text) -> UiAccessCommand:
+    UiAccessCommand(kind: kind, target: UiAccessNodeRef(node_id: node_id, generation: generation), value: value)
+
+fn setup_two_view_session() -> UiAccessSession:
+    var s = ui_access_session_new("sheet:s1", "office_sheets", "budget.ssheet")
+    s = ui_access_session_attach_view(s, "gui-1", "gui").unwrap()
+    s = ui_access_session_attach_view(s, "llm-1", "llm").unwrap()
+    ui_access_session_execute(s, _cmd("create", "A1", 0, "10"), 0).unwrap()
+
+# @manual_section: Session revisions and view attachments
+describe "authoritative app session":
+    it "shows the committed revision and value to every attached view":
+        # @req REQ-WP01-001
+        # @capture(statistics): per-view snapshot revision, value and focus after one commit
+        step("Attach a GUI view and an LLM view and give each its own focus")
+        var s = setup_two_view_session()
+        s = ui_access_session_set_view_state(s, "gui-1", "A1", 40).unwrap()
+        step("Commit a set_value command from the LLM view at the current revision")
+        val a1 = ui_access_session_node_ref(s, "A1").unwrap()
+        s = ui_access_session_execute(s, _cmd("set_value", "A1", a1.generation, "42"), s.revision).unwrap()
+        step("Describe the session from both views")
+        val gui = ui_access_session_describe(s, "gui-1").unwrap()
+        val llm = ui_access_session_describe(s, "llm-1").unwrap()
+        expect(gui.snapshot_revision).to_equal(2)  # oracle: create (rev 1) + set_value (rev 2)
+        expect(llm.snapshot_revision).to_equal(gui.snapshot_revision)
+        expect(gui.nodes[0].text_value).to_equal("42")
+        expect(llm.nodes[0].text_value).to_equal("42")
+        expect(gui.nodes[0].focused).to_equal(true)
+        expect(llm.nodes[0].focused).to_equal(false)
+        expect(gui.mode).to_equal("gui")
+        expect(llm.mode).to_equal("llm")
+
+    it "rejects a stale expected revision with a typed error and keeps the revision":
+        # @req REQ-WP01-002
+        # @capture(statistics): typed error kind, expected/actual revisions, unchanged session revision
+        step("Advance the session to revision 2 with a commit from the GUI view")
+        var s = setup_two_view_session()
+        val a1 = ui_access_session_node_ref(s, "A1").unwrap()
+        s = ui_access_session_execute(s, _cmd("set_value", "A1", a1.generation, "11"), 1).unwrap()
+        step("Submit a command from the LLM view that still believes revision 1 is current")
+        val result = ui_access_session_execute(s, _cmd("set_value", "A1", a1.generation, "99"), 1)
+        expect(result.is_err()).to_equal(true)
+        val err = result.unwrap_err()
+        expect(err.kind == UiAccessSessionErrorKind.StaleRevision).to_equal(true)
+        expect(err.expected).to_equal(1)  # oracle: the stale revision the caller sent
+        expect(err.actual).to_equal(s.revision)
+        step("Confirm the session revision and value did not move")
+        val view = ui_access_session_describe(s, "llm-1").unwrap()
+        expect(view.snapshot_revision).to_equal(2)  # oracle: still the revision of the last commit
+        expect(view.nodes[0].text_value).to_equal("11")
+
+    it "keeps the session and other views alive after one view detaches":
+        # @req REQ-WP01-003
+        # @capture(statistics): attached view count and surviving view snapshot after detach
+        step("Detach the GUI view")
+        var s = setup_two_view_session()
+        s = ui_access_session_detach_view(s, "gui-1").unwrap()
+        expect(s.views.len()).to_equal(1)  # oracle: two attached, one detached
+        step("Commit through the remaining LLM view and describe it")
+        val a1 = ui_access_session_node_ref(s, "A1").unwrap()
+        s = ui_access_session_execute(s, _cmd("set_value", "A1", a1.generation, "7"), s.revision).unwrap()
+        val llm = ui_access_session_describe(s, "llm-1").unwrap()
+        expect(llm.snapshot_revision).to_equal(2)  # oracle: create + set_value after detach
+        expect(llm.nodes[0].text_value).to_equal("7")
+        step("Describing or re-detaching the detached view is an unknown-view error")
+        expect(ui_access_session_describe(s, "gui-1").unwrap_err().kind == UiAccessSessionErrorKind.UnknownView).to_equal(true)
+        expect(ui_access_session_detach_view(s, "gui-1").unwrap_err().kind == UiAccessSessionErrorKind.UnknownView).to_equal(true)
+
+    it "rejects an action aimed at a recycled node id with an old generation":
+        # @req REQ-WP01-004
+        # @capture(statistics): node generation before/after recycle and the typed rejection
+        step("Capture a reference to A1 at its first generation")
+        var s = setup_two_view_session()
+        val old_ref = ui_access_session_node_ref(s, "A1").unwrap()
+        step("Recycle A1 so the same id now names a new generation")
+        s = ui_access_session_execute(s, _cmd("recycle", "A1", old_ref.generation, "fresh"), s.revision).unwrap()
+        val new_ref = ui_access_session_node_ref(s, "A1").unwrap()
+        expect(new_ref.generation).to_equal(old_ref.generation + 1)
+        step("Send a set_value aimed at the old generation at the current revision")
+        val result = ui_access_session_execute(s, _cmd("set_value", "A1", old_ref.generation, "stale"), s.revision)
+        val err = result.unwrap_err()
+        expect(err.kind == UiAccessSessionErrorKind.StaleNodeGeneration).to_equal(true)
+        expect(err.expected).to_equal(old_ref.generation)
+        expect(err.actual).to_equal(new_ref.generation)
+        step("The same id at its new generation is accepted")
+        s = ui_access_session_execute(s, _cmd("set_value", "A1", new_ref.generation, "ok"), s.revision).unwrap()
+        expect(ui_access_session_describe(s, "gui-1").unwrap().nodes[0].text_value).to_equal("ok")

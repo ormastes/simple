@@ -24,5 +24,5 @@ Explains how Simple CLI tools, `@simple-lang/*` npm packages, and `spm`-built bi
    - `simple error-report menu` edits org defaults and per-tool overrides and persists canonically locked SDN.
 7. **Rejects invalid reporting policies, plain `http://` URLs, and `DO_NOT_TRACK` overrides (`REQ-RER-001`, `REQ-RER-002`)**
    - Fail-closed rejection of unknown `way`/`method`/`level`, non-HTTPS remote URLs, and forced `way=not` whenever `DO_NOT_TRACK=1`.
-8. **Enables `gh` error-report support across all 23 shipped tools while keeping every default set to `not` (`REQ-RER-007`)**
-   - Validates [error_report_tools.sdn](../../../../config/tools/error_report_tools.sdn) lists all 23 shipped binaries (`simple`, `pkg`, `spm`, `caret`, `smux`, `devhub`, MCP/LSP servers, T32 suite, sandbox binaries) with `support: true`, `method: gh`, `gh_repo: ormastes/simple`, and `default_way: not`.
+8. **Enables `gh` error-report support across all 24 shipped tools while keeping every default set to `not` (`REQ-RER-007`)**
+   - Validates [error_report_tools.sdn](../../../../config/tools/error_report_tools.sdn) lists all 24 shipped binaries (`simple`, `pkg`, `spm`, `caret`, `caret_suite`, `cs`, `smux`, `devhub`, MCP/LSP servers, T32 suite, sandbox binaries) with `support: true`, `method: gh`, `gh_repo: ormastes/simple`, and `default_way: not`.

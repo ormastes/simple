@@ -20,9 +20,21 @@ use std.nogc_async_mut.sosix.host_facade.{sosix_platform, sosix_print_raw as pri
 use app.llm_caret.cs_dashboard.{CsAgent, CsDashboard, cs_dashboard_new, cs_refresh,
     cs_render, cs_handle_command, cs_help_text, cs_sub_help_text, cs_shell_words, cs_resolve_exe,
     cs_apply_action, cs_apply_action_with_subscriptions, cs_subscription_env_pairs_v1,
-    cs_set_agent_smux_session, cs_frame_rows,
+    cs_set_agent_smux_session, cs_agent_smux_session, cs_frame_rows,
     cs_poll_screens, cs_resize_agents, cs_agent_area, cs_reap_containers,
     cs_roster_indices, cs_selected_position}
+use app.llm_caret.cs_monitor_v1.{cs_monitor_report_v1, cs_monitor_screen_text_v1}
+use std.nogc_sync_mut.io.tcp.{
+    TcpStream,
+    tcp_listener_bind_fd,
+    tcp_listener_accept_fd_timeout,
+    tcp_fd_set_read_timeout,
+    tcp_fd_read_line_bounded_or_empty,
+    tcp_fd_read_text_or_empty,
+    tcp_fd_write_text,
+    tcp_fd_close
+}
+use app.ui.native_gui_control.{native_http_read_request, http_path_matches}
 use app.llm_caret.cs_gui_native_host.{run_cs_native_gui}
 use app.ui.native_gui_control.{parse_valid_tcp_port}
 use app.llm_caret.pane_backend.{pane_send_raw, pane_cleanup_session, pane_spawn_at_env}
@@ -122,6 +134,10 @@ fn cs_cli_help_text() -> text:
     "  --gui-native        open native Engine2D OS window\n" +
     "  --demo-roster       populate demo agent roster\n" +
     "  --ui-access-port N  enable HTTP/JSON control server on 127.0.0.1:N\n" +
+    "  --control-port N    run headless live control & monitor server on 127.0.0.1:N\n" +
+    "  --ctl N <cmd>       send one dashboard command (/launch, /all, /send, /quit) to port N\n" +
+    "  --monitor N [tgt]   query live monitor telemetry (--human|--sdn|--json) from port N\n" +
+    "  --screen N [tgt]    read captured live terminal buffer for target agent from port N\n" +
     "  --capture-png PATH  save initial rendered frame as PNG\n" +
     "  --backend <name>    software | gpu (for GUI frame)\n" +
     "  --a2ui              render A2UI summary\n" +
@@ -138,7 +154,7 @@ fn cs_session_from_args(args: [text]) -> text:
         if skip_next:
             skip_next = false
             continue
-        if arg == "--backend" or arg == "--ui-access-port" or arg == "--capture-png":
+        if arg == "--backend" or arg == "--ui-access-port" or arg == "--control-port" or arg == "--ctl" or arg == "--monitor" or arg == "--screen" or arg == "--capture-png":
             skip_next = true
             continue
         if not arg.starts_with("-") and arg != "":
@@ -175,7 +191,8 @@ fn cs_a2ui_status_dashboard(d: CsDashboard) -> CsDashboard:
         log: d.log,
         screen: d.screen,
         pins: d.pins,
-        mru: d.mru
+        mru: d.mru,
+        pane_mode: d.pane_mode
     )
 
 fn cs_a2ui_tick(d: CsDashboard, now_ms: i64) -> (CsDashboard, bool):
@@ -1102,7 +1119,7 @@ const _CS_MAX_INSTANT_EMPTY_READS: i64 = 200
 fn _with_input(d: CsDashboard, input: text, log: [text]) -> CsDashboard:
     CsDashboard(session: d.session, manager_status: d.manager_status,
         agents: d.agents, selected: d.selected, input: input, log: log,
-        screen: d.screen, pins: d.pins, mru: d.mru)
+        screen: d.screen, pins: d.pins, mru: d.mru, pane_mode: d.pane_mode)
 
 fn _logged_outcome(d: CsDashboard, outcome: text) -> CsDashboard:
     var log = d.log
@@ -1188,6 +1205,18 @@ fn _cs_leader_apply_via(d: CsDashboard, route: KeyRoute,
         exec_line: fn(CsDashboard, text) -> (CsDashboard, text, bool)) -> CsDashboard:
     if route.kind != KeyRouteKind.Action:
         return d
+    if route.action == LeaderAction.FocusMode:
+        val (next, outcome, _q) = exec_line(d, "/max")
+        return _logged_outcome(next, outcome)
+    if route.action == LeaderAction.ReviewView:
+        val (next, outcome, _q) = exec_line(d, "/min")
+        return _logged_outcome(next, outcome)
+    if route.action == LeaderAction.StatusInspector:
+        val (next, outcome, _q) = exec_line(d, "/monitor")
+        return _logged_outcome(next, outcome)
+    if route.action == LeaderAction.Help:
+        val (next, outcome, _q) = exec_line(d, "/help")
+        return _logged_outcome(next, outcome)
     val roster = cs_roster_indices(d)
     val sel_pos = cs_selected_position(d)
     val n = leader_switch_target(route.action, route.slot, sel_pos, roster.len())
@@ -1216,7 +1245,7 @@ fn _cs_focus_text(d: CsDashboard, focus: KeyFocus) -> text:
 pub fn cs_show_focus(d: CsDashboard, focus: KeyFocus) -> CsDashboard:
     CsDashboard(session: d.session, manager_status: d.manager_status + " · " + _cs_focus_text(d, focus),
         agents: d.agents, selected: d.selected, input: d.input, log: d.log,
-        screen: d.screen, pins: d.pins, mru: d.mru)
+        screen: d.screen, pins: d.pins, mru: d.mru, pane_mode: d.pane_mode)
 
 fn _cs_show_focus(d: CsDashboard, focus: KeyFocus) -> CsDashboard:
     cs_show_focus(d, focus)
@@ -1650,6 +1679,165 @@ fn _cs_has_flag(args: [text], flag: text) -> bool:
             return true
     false
 
+fn _cs_named_port_from_args(args: [text], flag: text) -> i32:
+    var i: i64 = 0
+    val prefix = flag + "="
+    while i < args.len():
+        val a = args[i]
+        if a == flag:
+            if i + 1 >= args.len():
+                return -1
+            return parse_valid_tcp_port(args[i + 1])
+        if a.starts_with(prefix):
+            return parse_valid_tcp_port(a[prefix.len():a.len()])
+        i = i + 1
+    0
+
+fn _cs_after_port_args(args: [text], flag: text) -> [text]:
+    var out: [text] = []
+    var i: i64 = 0
+    val prefix = flag + "="
+    var collecting = false
+    while i < args.len():
+        val a = args[i]
+        if collecting:
+            out.push(a)
+        elif a == flag:
+            collecting = true
+            i = i + 1
+        elif a.starts_with(prefix):
+            collecting = true
+        i = i + 1
+    out
+
+fn _cs_write_http_text(fd: i64, status: i32, content_type: text, body: text):
+    val status_text = if status == 200: "OK" elif status == 400: "Bad Request" else: "Not Found"
+    var resp = "HTTP/1.1 " + status.to_text() + " " + status_text + "\r\n"
+    resp = resp + "Content-Type: " + content_type + "\r\n"
+    resp = resp + "Content-Length: " + body.byte_len().to_text() + "\r\n"
+    resp = resp + "Connection: close\r\n\r\n"
+    resp = resp + body
+    _ = tcp_fd_write_text(fd, resp)
+
+fn _cs_http_query_param(path: text, key: text) -> text:
+    val qpos = path.index_of("?")
+    if qpos < 0:
+        return ""
+    val query = path.substring(qpos + 1, path.byte_len())
+    for pair in query.split("&"):
+        val eq = pair.index_of("=")
+        if eq > 0 and pair.substring(0, eq) == key:
+            return pair.substring(eq + 1, pair.byte_len())
+    ""
+
+fn _cs_http_client_request(port: i32, method: text, path: text, body: text) -> Result<text, text>:
+    val addr = "127.0.0.1:" + port.to_text()
+    val fd = TcpStream.connect_fd_timeout(addr, 5000)
+    if fd < 0:
+        return Err("cs: failed to connect to control server at {addr}")
+    tcp_fd_set_read_timeout(fd, 15000)
+    var req = method + " " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+    req = req + "Content-Type: text/plain; charset=utf-8\r\n"
+    req = req + "Content-Length: " + body.byte_len().to_text() + "\r\n"
+    req = req + "Connection: close\r\n\r\n" + body
+    if not tcp_fd_write_text(fd, req):
+        _ = tcp_fd_close(fd)
+        return Err("cs: failed to write HTTP request to {addr}")
+    val status_line = tcp_fd_read_line_bounded_or_empty(fd, 8192)
+    if status_line == "":
+        _ = tcp_fd_close(fd)
+        return Err("cs: empty HTTP response from {addr}")
+    var content_len: i64 = -1
+    var hcount: i64 = 0
+    while hcount < 64:
+        val hdr = tcp_fd_read_line_bounded_or_empty(fd, 8192)
+        if hdr == "" or hdr.trim() == "":
+            break
+        val low = hdr.to_lower()
+        if low.starts_with("content-length:"):
+            content_len = hdr.substring(15, hdr.byte_len()).trim().to_i64() ?? -1
+        hcount = hcount + 1
+    var resp_body = ""
+    if content_len > 0 and content_len <= 16777216:
+        resp_body = tcp_fd_read_text_or_empty(fd, content_len.to_i32())
+    elif content_len < 0:
+        var chunks: [text] = []
+        var line_i: i64 = 0
+        while line_i < 2048:
+            val chunk = tcp_fd_read_line_bounded_or_empty(fd, 65536)
+            if chunk == "":
+                break
+            chunks.push(chunk)
+            line_i = line_i + 1
+        resp_body = chunks.join("")
+    _ = tcp_fd_close(fd)
+    Ok(resp_body)
+
+fn cs_run_control_server(session: text, port: i32) -> i64:
+    val addr = "127.0.0.1:" + port.to_text()
+    val listener_fd = tcp_listener_bind_fd(addr)
+    if listener_fd < 0:
+        print "Error: cs control bind failed on {addr}"
+        return 1
+    print "[cs] control server ready on http://{addr}/api/ready session={session}"
+    var d = cs_refresh(cs_dashboard_new(session))
+    var last_poll = time_now_monotonic_ms()
+    var last_refresh = last_poll
+    var running = true
+    while running:
+        val now = time_now_monotonic_ms()
+        if now - last_refresh >= _CS_REFRESH_MS:
+            d = cs_refresh(d)
+            last_refresh = now
+            last_poll = now
+        elif now - last_poll >= _CS_POLL_MS:
+            if d.agents.len() > 0:
+                d = cs_poll_screens(d)
+            last_poll = now
+        val client_fd = tcp_listener_accept_fd_timeout(listener_fd, 50)
+        if client_fd >= 0:
+            tcp_fd_set_read_timeout(client_fd, 2000)
+            val req = native_http_read_request(client_fd)
+            if req.method == "GET" and http_path_matches(req.path, "/api/ready"):
+                _cs_write_http_text(client_fd, 200, "application/json; charset=utf-8",
+                    "{\"ready\":true,\"app\":\"cs\",\"session\":\"" + d.session + "\",\"agents\":" + d.agents.len().to_text() + "}")
+            elif req.method == "GET" and http_path_matches(req.path, "/api/monitor"):
+                val fmt_raw = _cs_http_query_param(req.path, "format")
+                val fmt = if fmt_raw != "": fmt_raw else: "sdn"
+                val tgt = _cs_http_query_param(req.path, "target")
+                d = cs_refresh(d)
+                val report = cs_monitor_report_v1(d, tgt, fmt, cs_agent_smux_session)
+                val ctype = if fmt == "json": "application/json; charset=utf-8" else: "text/plain; charset=utf-8"
+                _cs_write_http_text(client_fd, 200, ctype, report)
+            elif req.method == "GET" and http_path_matches(req.path, "/api/screen"):
+                val tgt = _cs_http_query_param(req.path, "target")
+                d = cs_poll_screens(d)
+                val scr = cs_monitor_screen_text_v1(d, tgt, cs_agent_smux_session)
+                _cs_write_http_text(client_fd, 200, "text/plain; charset=utf-8", scr)
+            elif req.method == "POST" and http_path_matches(req.path, "/api/command"):
+                val cmd_line = req.body.trim()
+                if cmd_line == "":
+                    _cs_write_http_text(client_fd, 400, "text/plain; charset=utf-8", "empty command\n")
+                else:
+                    val (next_d, outcome, quit) = _cs_step(d, cmd_line)
+                    d = next_d
+                    if quit:
+                        running = false
+                        _cs_write_http_text(client_fd, 200, "text/plain; charset=utf-8", "quit\n")
+                    else:
+                        _cs_write_http_text(client_fd, 200, "text/plain; charset=utf-8",
+                            (if outcome != "": outcome else: "ok") + "\n")
+            else:
+                _cs_write_http_text(client_fd, 404, "text/plain; charset=utf-8", "not_found\n")
+            _ = tcp_fd_close(client_fd)
+    _ = tcp_fd_close(listener_fd)
+    val remote_cleanup = cs_orchestrator_remote_close_v1(session)
+    if remote_cleanup != "":
+        print remote_cleanup
+    val _reap_note = cs_reap_containers(d)
+    pane_cleanup_session(session)
+    0
+
 # A real terminal gets the live dashboard; a pipe, or a terminal that refuses
 # raw mode, gets the line loop, unless GUI mode is explicitly requested.
 fn main() -> i64:
@@ -1657,7 +1845,68 @@ fn main() -> i64:
     if cs_wants_help(args):
         print cs_cli_help_text()
         return 0
+    val ctl_port = _cs_named_port_from_args(args, "--ctl")
+    if ctl_port < 0:
+        print "Error: --ctl requires a valid TCP port (1..65535)"
+        return 1
+    if ctl_port > 0:
+        val cmd_line = _cs_after_port_args(args, "--ctl").join(" ").trim()
+        if cmd_line == "":
+            print "Error: --ctl <port> requires a dashboard command"
+            return 1
+        match _cs_http_client_request(ctl_port, "POST", "/api/command", cmd_line):
+            case Ok(body):
+                print body.trim()
+                return 0
+            case Err(msg):
+                print msg
+                return 1
+    val mon_port = _cs_named_port_from_args(args, "--monitor")
+    if mon_port < 0:
+        print "Error: --monitor requires a valid TCP port (1..65535)"
+        return 1
+    if mon_port > 0:
+        var fmt = "human"
+        var tgt = ""
+        for ma in _cs_after_port_args(args, "--monitor"):
+            if ma == "--sdn":
+                fmt = "sdn"
+            elif ma == "--json":
+                fmt = "json"
+            elif ma == "--human":
+                fmt = "human"
+            elif tgt == "":
+                tgt = ma
+        val q = "/api/monitor?format=" + fmt + (if tgt != "": "&target=" + tgt else: "")
+        match _cs_http_client_request(mon_port, "GET", q, ""):
+            case Ok(body):
+                print body
+                return 0
+            case Err(msg):
+                print msg
+                return 1
+    val scr_port = _cs_named_port_from_args(args, "--screen")
+    if scr_port < 0:
+        print "Error: --screen requires a valid TCP port (1..65535)"
+        return 1
+    if scr_port > 0:
+        val tail = _cs_after_port_args(args, "--screen")
+        val tgt = if tail.len() > 0: tail[0] else: ""
+        val q = "/api/screen" + (if tgt != "": "?target=" + tgt else: "")
+        match _cs_http_client_request(scr_port, "GET", q, ""):
+            case Ok(body):
+                print body
+                return 0
+            case Err(msg):
+                print msg
+                return 1
     val session = cs_session_from_args(args)
+    val control_port = _cs_named_port_from_args(args, "--control-port")
+    if control_port < 0:
+        print "Error: --control-port requires a valid TCP port (1..65535)"
+        return 1
+    if control_port > 0:
+        return cs_run_control_server(session, control_port)
     val ui_mode = cs_resolve_ui_mode(args)
     val access_port = _cs_port_from_args(args)
     if access_port < 0:
@@ -1719,4 +1968,4 @@ fn main() -> i64:
         return 0
     1
 
-export cs_terminal_keys_via, cs_native_keys_via, CsNativeStep, cs_wants_help, cs_cli_help_text, cs_live_input_supported, cs_run, cs_run_live, cs_live_paint, cs_show_focus, cs_session_from_args, cs_effective_size, cs_plain_io, CS_DEFAULT_SESSION, CsGuiFrame, cs_render_gui_html, cs_render_gui_frame, cs_resolve_ui_mode, cs_render_gui_a2ui_html, cs_handle_gui_a2ui_event, cs_a2ui_step, cs_a2ui_tick, cs_a2ui_status_dashboard, cs_a2ui_live_badge, cs_a2ui_reset_store, cs_sub_reset_store, cs_sub_store_snapshot, cs_login_agent_snapshot, cs_auth_a2ui_host_snapshot, cs_sub_step
+export cs_terminal_keys_via, cs_native_keys_via, CsNativeStep, cs_wants_help, cs_cli_help_text, cs_live_input_supported, cs_run, cs_run_live, cs_run_control_server, cs_live_paint, cs_show_focus, cs_session_from_args, cs_effective_size, cs_plain_io, CS_DEFAULT_SESSION, CsGuiFrame, cs_render_gui_html, cs_render_gui_frame, cs_resolve_ui_mode, cs_render_gui_a2ui_html, cs_handle_gui_a2ui_event, cs_a2ui_step, cs_a2ui_tick, cs_a2ui_status_dashboard, cs_a2ui_live_badge, cs_a2ui_reset_store, cs_sub_reset_store, cs_sub_store_snapshot, cs_login_agent_snapshot, cs_auth_a2ui_host_snapshot, cs_sub_step

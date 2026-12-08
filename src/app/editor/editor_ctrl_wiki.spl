@@ -2,7 +2,8 @@
 #
 # Wiki panel, markdown editing, note embedding, task, backlinks, and vault helpers.
 
-use std.io_runtime.{read_file_text, file_write_exact, dir_walk}
+use std.io_runtime.{read_file_text, dir_walk}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write_existing_parent}
 use app.editor.editor_controller_types.*
 use app.editor.editor_controller.*
 use std.editor.core.session.*
@@ -32,7 +33,7 @@ fn ctrl_wiki_daily_note_create(ctrl: mut EditorController, payload: text) -> Edi
     val config = md_wiki_daily_note_config_with_title(folder, title_format, _editor_payload_part(payload, 4), template_body)
     val path = md_wiki_daily_note_path(config, date)
     val content = md_wiki_daily_note_content(config, date)
-    val ok = file_write_exact(path, content)
+    val ok = file_atomic_write_existing_parent(path, content)
     if not ok:
         ctrl.status_msg = "failed to create daily note"
         return EditorAction(redraw: true, quit: false, status_msg: ctrl.status_msg)
@@ -69,7 +70,7 @@ fn ctrl_wiki_template_insert(ctrl: mut EditorController, payload: text) -> Edito
     val rendered = _editor_apply_template_text(read_file_text(template_path), title, date)
     val existing = read_file_text(target_path)
     val sep = if existing == "" or existing.ends_with("\n") then "" else: "\n"
-    val ok = file_write_exact(target_path, existing + sep + rendered)
+    val ok = file_atomic_write_existing_parent(target_path, existing + sep + rendered)
     if not ok:
         ctrl.status_msg = "failed to insert template"
         return EditorAction(redraw: true, quit: false, status_msg: ctrl.status_msg)
@@ -111,7 +112,7 @@ fn ctrl_wiki_embed_insert(ctrl: mut EditorController, payload: text) -> EditorAc
         return EditorAction(redraw: true, quit: false, status_msg: ctrl.status_msg)
     val existing = read_file_text(target_path)
     val sep = if existing == "" or existing.ends_with("\n") then "" else: "\n"
-    val ok = file_write_exact(target_path, existing + sep + embed + "\n")
+    val ok = file_atomic_write_existing_parent(target_path, existing + sep + embed + "\n")
     if not ok:
         ctrl.status_msg = "failed to insert embed"
         return EditorAction(redraw: true, quit: false, status_msg: ctrl.status_msg)
@@ -136,7 +137,7 @@ fn ctrl_wiki_attachment_insert(ctrl: mut EditorController, payload: text) -> Edi
     val existing = read_file_text(target_path)
     val embed = _editor_attachment_embed(embed_path, label)
     val sep = if existing == "" or existing.ends_with("\n") then "" else: "\n"
-    val ok = file_write_exact(target_path, existing + sep + embed + "\n")
+    val ok = file_atomic_write_existing_parent(target_path, existing + sep + embed + "\n")
     if not ok:
         ctrl.status_msg = "failed to insert attachment"
         return EditorAction(redraw: true, quit: false, status_msg: ctrl.status_msg)
@@ -284,8 +285,8 @@ fn ctrl_wiki_show_backlinks(ctrl: mut EditorController) -> EditorAction:
         ctrl.status_msg = "no markdown note open"
         return EditorAction(redraw: true, quit: false, status_msg: ctrl.status_msg)
     ctrl.wiki_property_vault_root = _editor_dirname(doc.path())
-    val index = ctrl_wiki_index_open_documents(ctrl)
-    ctrl.wiki_panel = wiki_panel_from_backlinks(md_wiki_backlinks(index, doc.path()))
+    val graph = ctrl_wiki_link_graph_sync(ctrl)
+    ctrl.wiki_panel = wiki_panel_from_backlinks(graph.backlinks(doc.path()))
     ctrl_show_wiki_panel(ctrl, "wiki backlinks panel")
     EditorAction(redraw: true, quit: false, status_msg: ctrl.status_msg)
 
@@ -338,7 +339,7 @@ fn ctrl_wiki_vault_task_batch(ctrl: mut EditorController, payload: text) -> Edit
         val existing = read_file_text(file)
         val next = md_tasks_set_checked(existing, checked)
         if next != existing:
-            if file_write_exact(file, next):
+            if file_atomic_write_existing_parent(file, next):
                 changed_count = changed_count + 1
                 ctrl_refresh_open_document_from_disk_batch(ctrl, file, next)
     val index = md_wiki_index_documents(_editor_markdown_vault_documents(root))
@@ -395,7 +396,7 @@ fn ctrl_wiki_vault_set_property(ctrl: mut EditorController, payload: text) -> Ed
         val existing = read_file_text(file)
         val next = _editor_markdown_property_content(existing, parsed.key, parsed.value)
         if next != existing:
-            if file_write_exact(file, next):
+            if file_atomic_write_existing_parent(file, next):
                 changed_count = changed_count + 1
                 ctrl_refresh_open_document_from_disk_batch(ctrl, file, next)
     val index = md_wiki_index_documents(_editor_markdown_vault_documents(parsed.root))
@@ -468,7 +469,34 @@ fn ctrl_wiki_quick_switch(ctrl: mut EditorController, query: text) -> EditorActi
     ctrl_show_wiki_panel(ctrl, "wiki quick switch panel")
     EditorAction(redraw: true, quit: false, status_msg: ctrl.status_msg)
 
+# One link graph per controller: built from the full document set the first
+# time it is needed (workspace open), then kept current per action by
+# re-parsing only notes whose text changed (save/edit), removing notes that
+# left the set (delete) and adding new paths (rename = remove + add).
+fn ctrl_wiki_link_graph_sync(ctrl: mut EditorController) -> MdWikiLinkGraph:
+    val docs = ctrl_wiki_open_documents(ctrl)
+    if not ctrl.wiki_link_graph_ready:
+        ctrl.wiki_link_graph = MdWikiLinkGraph.build(docs)
+        ctrl.wiki_link_graph_ready = true
+        return ctrl.wiki_link_graph
+    var graph = ctrl.wiki_link_graph
+    var gone: [text] = []
+    for known in graph.documents:
+        if not _editor_wiki_docs_has_path(docs, known.path):
+            gone.push(known.path)
+    for path in gone:
+        graph.remove_note(path)
+    for doc in docs:
+        val pos = graph.doc_position(doc.path)
+        if pos < 0 or graph.documents[pos].content != doc.content:
+            graph.update_note(doc.path, doc.content)
+    ctrl.wiki_link_graph = graph
+    graph
+
 fn ctrl_wiki_index_open_documents(ctrl: mut EditorController) -> MdWikiIndex:
+    md_wiki_index_documents(ctrl_wiki_open_documents(ctrl))
+
+fn ctrl_wiki_open_documents(ctrl: mut EditorController) -> [MdWikiDocument]:
     var docs: [MdWikiDocument] = []
     for doc in ctrl.session.documents:
         if doc.language_id == "markdown":
@@ -478,7 +506,7 @@ fn ctrl_wiki_index_open_documents(ctrl: mut EditorController) -> MdWikiIndex:
         for vault_doc in ctrl.vault_search_index.documents:
             if not _editor_wiki_docs_has_path(docs, vault_doc.path):
                 docs.push(vault_doc)
-    md_wiki_index_documents(docs)
+    docs
 
 fn ctrl_wiki_vault_search(ctrl: mut EditorController, payload: text) -> EditorAction:
     val root = _editor_payload_part(payload, 0)
@@ -544,7 +572,7 @@ fn ctrl_open_markdown_link_target(ctrl: mut EditorController, raw_target: text) 
     if should_create:
         val heading = if title == "" then md_wiki_title_from_path(path) else: title
         val note_content = "# " + heading + "\n\n"
-        val written = file_write_exact(path, note_content)
+        val written = file_atomic_write_existing_parent(path, note_content)
         if not written:
             ctrl.status_msg = "failed to create note: " + path
             return EditorAction(redraw: true, quit: false, status_msg: ctrl.status_msg)

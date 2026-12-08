@@ -26,6 +26,9 @@ use app.mcp_t32.session_tools.{
 }
 
 # MCP imports — action/field layer
+use app.mcp_t32.session_worker.{t32_bind_op}
+use app.mcp_t32.session_state.{t32_session_owner_incarnation}
+
 use app.mcp_t32.action_tools.{
     t32_field_to_eval, t32_field_to_set_cmd, t32_field_state_set,
     t32_key_before_pipe, t32_mcp_session_ids
@@ -247,6 +250,15 @@ fn bridge_core_select(core_id: text) -> Result<T32BridgeResult, text>:
 # Execution functions (3)
 # ============================================================================
 
+# Snapshot the current core once at op entry (W2); an op never re-reads
+# MCP_T32_CURRENT_CORE afterwards. An unset core is passed through as "".
+fn bridge_op_core(session_id: text) -> Result<text, text>:
+    val core = MCP_T32_CURRENT_CORE
+    if core == "":
+        return Ok("")
+    val binding = t32_bind_op(session_id, core, t32_session_owner_incarnation())?
+    Ok(binding.core)
+
 fn bridge_cmd_run(command: text, force: bool) -> Result<T32BridgeResult, text>:
     if command == "":
         return Err("command is required.")
@@ -260,10 +272,11 @@ fn bridge_cmd_run(command: text, force: bool) -> Result<T32BridgeResult, text>:
             items.push("Use --force to execute anyway.")
             return Ok(T32BridgeResult.list("Blocked: {command}", items))
     val session = bridge_require_session()?
+    val op_core = bridge_op_core(session.id)?
     var stdout = ""
     var rc: i64 = 0
     (stdout, rc) = bridge_exec(session, command)
-    t32_add_history(command, stdout.trim(), session.id, MCP_T32_CURRENT_CORE)
+    t32_add_history(command, stdout.trim(), session.id, op_core)
     if rc != 0 and rc != -1:
         return Err("Command failed (exit {rc}): {stdout.trim()}")
     if rc == -1:
@@ -300,6 +313,7 @@ fn bridge_cmm_run(script: text, wait: bool, timeout_ms: i64, capture_area: bool,
             items.push("Use --force to execute anyway.")
             return Ok(T32BridgeResult.list("Blocked: DO {script}", items))
     val session = bridge_require_session()?
+    val op_core = bridge_op_core(session.id)?
     var actual_timeout = timeout_ms
     if actual_timeout < 1000:
         actual_timeout = 30000
@@ -322,7 +336,7 @@ fn bridge_cmm_run(script: text, wait: bool, timeout_ms: i64, capture_area: bool,
     var stdout = ""
     var rc: i64 = 0
     (stdout, rc) = bridge_exec(session, do_cmd)
-    t32_add_history(do_cmd, stdout.trim(), session.id, MCP_T32_CURRENT_CORE)
+    t32_add_history(do_cmd, stdout.trim(), session.id, op_core)
     if rc != 0 and rc != -1:
         return Err("CMM script failed (exit {rc}): {stdout.trim()}")
     if rc == -1:
@@ -392,6 +406,7 @@ fn bridge_setup_headless(area_name: text, semihost: bool, error_handler: bool) -
 
 fn bridge_area_read(area_name: text, clear: bool) -> Result<T32BridgeResult, text>:
     val session = bridge_require_session()?
+    val op_core = bridge_op_core(session.id)?
     var actual_area = area_name
     if actual_area == "":
         actual_area = MCP_T32_AREA_NAME
@@ -403,7 +418,7 @@ fn bridge_area_read(area_name: text, clear: bool) -> Result<T32BridgeResult, tex
     MCP_T32_AREA_CURSOR = t32_area_cursor_advance(MCP_T32_AREA_CURSOR, stdout, rc)
     if clear:
         bridge_exec(session, "AREA.CLEAR {actual_area}")
-    t32_add_history("area_read {actual_area}", stdout.trim(), session.id, MCP_T32_CURRENT_CORE)
+    t32_add_history("area_read {actual_area}", stdout.trim(), session.id, op_core)
     var result = T32BridgeResult.kv("AREA Read", [["cursor", str(MCP_T32_AREA_CURSOR)], ["output", stdout.trim()]])
     Ok(result)
 

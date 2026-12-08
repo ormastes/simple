@@ -1,0 +1,403 @@
+"""
+## Purpose and audience
+Purpose: prove the general ledger (`enterprise_gl.gl`) is the ONE owner of the
+business journal — a manual GL entry and an operational posting (the seam
+goods_sale, restaurant, procurement and finance settlement use) land in the
+same journal and are seen once by both the GL folds and the finance trial
+balance. Audience: maintainers of the enterprise suite's finance lane and
+anyone closing WP-16 of the universal software infrastructure plan.
+
+# Business journal single owner (WP-16)
+
+## Invariants pinned here
+
+| Invariant | Oracle |
+|-----------|--------|
+| one journal | a GL entry of 1000 and a sale pair of 250 give 1250/1250 in BOTH the GL trial balance and the finance trial balance |
+| balanced or nothing | an entry off by one minor unit is `unbalanced`, denied `invalid-record`, journal row count unchanged |
+| append-only | a reversal nets the accounts to 0 while the original's 2 lines stay; a re-post of the same entry id is denied |
+| exact money | 0.1 + 0.2 posted as 10 + 20 minor units balances a 30 credit exactly; no float is formed |
+| one reversal | a second reversal of the same original is denied |
+| upgrade | a store whose entry lives only in legacy `gl_lines` reads 1000/1000 after `gl_setup` (run twice), keeps `posted_by`, and refuses re-posting that id |
+| resumable fold | a fold interrupted after line 1 copies only the missing line, then marks; an unbalanced legacy entry fails verification, no marker, gl_lines kept |
+| fold collision | a legacy entry whose id already carries different journal rows (an operational order, or a mismatched prefix) is refused: setup false, no marker, gl_lines kept, nothing appended |
+| zero pair | an all-voided restaurant bill closes at 0 and a zero-price sale is accepted, both writing no journal row |
+
+## Operator workflow
+`SIMPLE_TIMEOUT_SECONDS=900 src/compiler_rust/target/bootstrap/simple run test/01_unit/lib/nogc_sync_mut/enterprise_gl_journal_owner_spec.spl`
+and read the `SPEC FILE VERDICT` line.
+
+## Compatibility and limitations
+Money is integer minor units; parsing decimal text is out of scope (no
+production caller hands the journal decimal text).
+"""
+# Lifecycle: doc/01_research/local/simple_enterprise_suite_assessment_2026-08-14.md ;
+# doc/03_plan/app/universal_platform/simple_universal_software_infrastructure_plan_2026-12-08.md ;
+# doc/04_architecture/adr/ADR-008-capability-owner-tier-duplicates.md
+
+use std.spec.*
+use std.io_runtime.{file_exists, file_delete, dir_create_all}
+use std.nogc_sync_mut.enterprise_store.store.{
+    EnterpriseStore, store_open, store_close, store_rows, store_migrate, store_insert_row,
+    store_migration_applied,
+    uow_begin, uow_commit
+}
+use std.nogc_sync_mut.io.sqlite_sffi.{sqlite_row_get}
+use std.nogc_sync_mut.enterprise_sale.foundation.{
+    TenantContext, ActorContext, SessionContext, CommandEnvelope
+}
+use std.nogc_sync_mut.enterprise_sale.goods_sale.{
+    sale_setup, sale_receive_stock, sale_place_order, sale_order_status
+}
+use std.nogc_sync_mut.enterprise_restaurant.restaurant.{
+    restaurant_setup, table_open_session, order_add_line, order_void_line, bill_close_session
+}
+use std.nogc_sync_mut.enterprise_finance.finance.{fin_trial_balance}
+use std.nogc_sync_mut.enterprise_gl.gl.{
+    gl_setup, gl_post, gl_post_pair, gl_reverse, GlLine,
+    gl_entry_check, gl_entry_check_name, gl_entry_lines_of,
+    gl_account_balance_of, gl_trial_balance_of
+}
+
+fn db_path(name: text) -> text:
+    "build/test-artifacts/gl_owner_" + name + ".db"
+
+fn tenant_a() -> TenantContext:
+    TenantContext(tenant_id: "tenant-a", name: "Alpha Trading")
+
+fn cfo_a() -> ActorContext:
+    ActorContext(actor_id: "cfo-1", role: "finance")
+
+fn session_for(who: ActorContext, tenant: TenantContext) -> SessionContext:
+    SessionContext(token: "tok-" + who.actor_id, actor_id: who.actor_id, tenant_id: tenant.tenant_id, active: true)
+
+fn envelope(key: text) -> CommandEnvelope:
+    CommandEnvelope(request_id: "req-" + key, idempotency_key: key, action: "gl.journal.post", payload: "")
+
+fn fresh_store(name: text):
+    dir_create_all("build/test-artifacts")
+    if file_exists(db_path(name)):
+        file_delete(db_path(name))
+    val store = store_open(db_path(name))
+    sale_setup(store)
+    gl_setup(store)
+    store
+
+fn journal_row_count(store: EnterpriseStore) -> i64:
+    store_rows(store, "journal", "id, tenant_id, order_id, account, side, amount_cents").len()
+
+fn legacy_store(name: text) -> EnterpriseStore:
+    dir_create_all("build/test-artifacts")
+    if file_exists(db_path(name)):
+        file_delete(db_path(name))
+    val store = store_open(db_path(name))
+    store_migrate(store, "gl_001_lines",
+        "CREATE TABLE IF NOT EXISTS gl_lines (id INTEGER PRIMARY KEY, tenant_id TEXT, entry_id TEXT, account TEXT, debit_cents TEXT, credit_cents TEXT, posted_by TEXT)")
+    store
+
+fn legacy_line(store: EnterpriseStore, entry_id: text, account: text, debit: text, credit: text) -> bool:
+    store_insert_row(store, "INSERT INTO gl_lines (tenant_id, entry_id, account, debit_cents, credit_cents, posted_by) VALUES (?, ?, ?, ?, ?, ?)",
+        ["tenant-a", entry_id, account, debit, credit, "cfo-1"])
+
+# @manual_section: business journal single owner
+describe "business journal — the GL owner is the single source of truth":
+    it "a balanced GL entry and a sale pair are each seen once by GL and finance":
+        # @req REQ-WP16-001
+        val store = fresh_store("once")
+        val t = tenant_a()
+        val cfo = cfo_a()
+        val s = session_for(cfo, t)
+
+        step("Post a manual GL entry: cash debit 1000, revenue credit 1000")
+        val r = gl_post(store, s, t, cfo, envelope("k-1"), "je-1", [
+            GlLine(account: "cash", debit_cents: 1000, credit_cents: 0),
+            GlLine(account: "sales_revenue", debit_cents: 0, credit_cents: 1000)])
+        expect(r.reason).to_equal("accepted")
+
+        step("Post an operational pair through the shared seam used by goods_sale")
+        uow_begin(store)
+        val paired = gl_post_pair(store, "tenant-a", "order-1", "cash", "sales_revenue", 250, 100)
+        uow_commit(store)
+        assert_true(paired)
+
+        # @capture(statistics): journal row count and both trial-balance totals
+        step("Both read paths fold the same single journal")
+        expect(journal_row_count(store)).to_equal(4)  # oracle: 2 lines for je-1 + 2 for the pair, one table
+        val gl_tb = gl_trial_balance_of(store, "tenant-a")
+        val fin_tb = fin_trial_balance(store, "tenant-a")
+        expect(gl_tb.debit_total).to_equal(1250)  # oracle: 1000 + 250 minor units
+        expect(fin_tb.debit_total).to_equal(gl_tb.debit_total)
+        expect(fin_tb.credit_total).to_equal(gl_tb.credit_total)
+        expect(gl_account_balance_of(store, "tenant-a", "cash")).to_equal(1250)  # oracle: cash debited once per posting
+        expect(gl_entry_lines_of(store, "tenant-a", "je-1").len()).to_equal(2)  # oracle: the entry's two lines, not duplicated
+        store_close(store)
+
+    it "rejects an entry unbalanced by one minor unit with a typed error and writes nothing":
+        # @req REQ-WP16-002
+        val store = fresh_store("unbalanced")
+        val t = tenant_a()
+        val cfo = cfo_a()
+        val s = session_for(cfo, t)
+        val lines = [
+            GlLine(account: "cash", debit_cents: 1001, credit_cents: 0),
+            GlLine(account: "sales_revenue", debit_cents: 0, credit_cents: 1000)]
+
+        step("Classify the entry before posting")
+        expect(gl_entry_check_name(gl_entry_check(lines))).to_equal("unbalanced")
+
+        # @capture(statistics): denial reason and unchanged journal row count
+        step("Post it and observe the denial with the journal unchanged")
+        val before = journal_row_count(store)
+        val r = gl_post(store, s, t, cfo, envelope("k-bad"), "je-bad", lines)
+        expect(r.ok).to_be(false)
+        expect(r.reason).to_equal("invalid-record")
+        expect(journal_row_count(store)).to_equal(before)
+        expect(gl_account_balance_of(store, "tenant-a", "cash")).to_equal(0)  # oracle: nothing was posted
+
+        step("A negative operational pair is refused; a zero pair succeeds writing nothing")
+        assert_false(gl_post_pair(store, "tenant-a", "order-neg", "cash", "sales_revenue", -5, 100))
+        assert_true(gl_post_pair(store, "tenant-a", "order-0", "cash", "sales_revenue", 0, 100))
+        expect(journal_row_count(store)).to_equal(before)
+        store_close(store)
+
+    it "corrects by a reversing entry that nets to zero while the original stays":
+        # @req REQ-WP16-003
+        val store = fresh_store("reverse")
+        val t = tenant_a()
+        val cfo = cfo_a()
+        val s = session_for(cfo, t)
+
+        step("Post the original entry")
+        val r = gl_post(store, s, t, cfo, envelope("k-orig"), "je-7", [
+            GlLine(account: "expense", debit_cents: 4200, credit_cents: 0),
+            GlLine(account: "cash", debit_cents: 0, credit_cents: 4200)])
+        expect(r.reason).to_equal("accepted")
+
+        step("Re-posting the same entry id under a new key is refused (append-only)")
+        val again = gl_post(store, s, t, cfo, envelope("k-again"), "je-7", [
+            GlLine(account: "expense", debit_cents: 1, credit_cents: 0),
+            GlLine(account: "cash", debit_cents: 0, credit_cents: 1)])
+        expect(again.reason).to_equal("invalid-record")
+
+        # @capture(statistics): account balances and line counts after reversal
+        step("Reverse it and observe both accounts net to zero")
+        val rev = gl_reverse(store, s, t, cfo, envelope("k-rev"), "je-7-rev", "je-7")
+        expect(rev.reason).to_equal("accepted")
+        expect(gl_account_balance_of(store, "tenant-a", "expense")).to_equal(0)  # oracle: 4200 debit - 4200 credit
+        expect(gl_account_balance_of(store, "tenant-a", "cash")).to_equal(0)  # oracle: 4200 credit - 4200 debit
+        expect(gl_entry_lines_of(store, "tenant-a", "je-7").len()).to_equal(2)  # oracle: original kept intact
+        expect(gl_trial_balance_of(store, "tenant-a").debit_total).to_equal(8400)  # oracle: original + reversal, both retained
+
+        step("Reversing an entry that was never posted is refused")
+        val ghost = gl_reverse(store, s, t, cfo, envelope("k-ghost"), "je-x-rev", "je-x")
+        expect(ghost.reason).to_equal("invalid-record")
+        store_close(store)
+
+    it "keeps decimal amounts exact so 0.1 plus 0.2 posts as 30 minor units":
+        # @req REQ-WP16-004
+        val store = fresh_store("exact")
+        val t = tenant_a()
+        val cfo = cfo_a()
+        val s = session_for(cfo, t)
+
+        step("Classify 0.1 + 0.2 debits against a 0.3 credit, all in minor units")
+        val lines = [
+            GlLine(account: "cash", debit_cents: 10, credit_cents: 0),
+            GlLine(account: "cash", debit_cents: 20, credit_cents: 0),
+            GlLine(account: "sales_revenue", debit_cents: 0, credit_cents: 30)]
+        expect(gl_entry_check_name(gl_entry_check(lines))).to_equal("balanced")
+
+        # @capture(statistics): posted cash balance and trial totals in minor units
+        step("Post the entry and read the exact balance back from the journal")
+        val r = gl_post(store, s, t, cfo, envelope("k-dec"), "je-dec", lines)
+        expect(r.reason).to_equal("accepted")
+        expect(gl_account_balance_of(store, "tenant-a", "cash")).to_equal(30)  # oracle: 10 + 20 minor units, exact
+        val tb = gl_trial_balance_of(store, "tenant-a")
+        expect(tb.debit_total).to_equal(tb.credit_total)
+        assert_true(tb.balanced)
+        store_close(store)
+
+    it "refuses reversing an entry that was already reversed":
+        # @req REQ-WP16-005
+        val store = fresh_store("double_reverse")
+        val t = tenant_a()
+        val cfo = cfo_a()
+        val s = session_for(cfo, t)
+
+        step("Post an entry and reverse it once")
+        gl_post(store, s, t, cfo, envelope("k-o"), "je-9", [
+            GlLine(account: "expense", debit_cents: 500, credit_cents: 0),
+            GlLine(account: "cash", debit_cents: 0, credit_cents: 500)])
+        expect(gl_reverse(store, s, t, cfo, envelope("k-r1"), "je-9-rev", "je-9").reason).to_equal("accepted")
+
+        # @capture(statistics): second-reversal reason and unchanged expense balance
+        step("A second reversal of the same original is refused and writes nothing")
+        val second = gl_reverse(store, s, t, cfo, envelope("k-r2"), "je-9-rev2", "je-9")
+        expect(second.reason).to_equal("invalid-record")
+        expect(gl_account_balance_of(store, "tenant-a", "expense")).to_equal(0)  # oracle: 500 - 500, no third posting
+        store_close(store)
+
+describe "business journal — upgrade and zero-amount compatibility":
+    it "upgrades a store whose manual entries live only in the legacy gl_lines table":
+        # @req REQ-WP16-006
+        dir_create_all("build/test-artifacts")
+        if file_exists(db_path("legacy")):
+            file_delete(db_path("legacy"))
+        val store = store_open(db_path("legacy"))
+        val t = tenant_a()
+        val cfo = cfo_a()
+        val s = session_for(cfo, t)
+
+        step("Seed a pre-WP-16 store: entry je-1 exists only in gl_lines")
+        store_migrate(store, "gl_001_lines",
+            "CREATE TABLE IF NOT EXISTS gl_lines (id INTEGER PRIMARY KEY, tenant_id TEXT, entry_id TEXT, account TEXT, debit_cents TEXT, credit_cents TEXT, posted_by TEXT)")
+        store_insert_row(store, "INSERT INTO gl_lines (tenant_id, entry_id, account, debit_cents, credit_cents, posted_by) VALUES (?, ?, ?, ?, ?, ?)",
+            ["tenant-a", "je-1", "cash", "1000", "0", "cfo-1"])
+        store_insert_row(store, "INSERT INTO gl_lines (tenant_id, entry_id, account, debit_cents, credit_cents, posted_by) VALUES (?, ?, ?, ?, ?, ?)",
+            ["tenant-a", "je-1", "sales_revenue", "0", "1000", "cfo-1"])
+
+        # @capture(statistics): balances, trial totals and preserved author after upgrade
+        step("Run the GL setup twice and read the folded journal")
+        gl_setup(store)
+        gl_setup(store)
+        expect(gl_account_balance_of(store, "tenant-a", "cash")).to_equal(1000)  # oracle: the seeded 1000 debit, copied once
+        expect(gl_trial_balance_of(store, "tenant-a").credit_total).to_equal(1000)  # oracle: the seeded 1000 credit, copied once
+        expect(gl_entry_lines_of(store, "tenant-a", "je-1").len()).to_equal(2)  # oracle: two seeded lines, not duplicated by the second setup
+        var author = ""
+        for row in store_rows(store, "gl_entry_meta", "id, tenant_id, entry_id, posted_by, reverses"):
+            if sqlite_row_get(row, "entry_id") == "je-1":
+                author = sqlite_row_get(row, "posted_by")
+        expect(author).to_equal(cfo.actor_id)
+
+        step("Re-posting the migrated entry id is refused (append-only sees legacy ids)")
+        val again = gl_post(store, s, t, cfo, envelope("k-legacy"), "je-1", [
+            GlLine(account: "cash", debit_cents: 1, credit_cents: 0),
+            GlLine(account: "sales_revenue", debit_cents: 0, credit_cents: 1)])
+        expect(again.reason).to_equal("invalid-record")
+        store_close(store)
+
+    it "closes a restaurant bill whose every line was voided at a zero total":
+        # @req REQ-WP16-007
+        val store = fresh_store("rest_zero")
+        restaurant_setup(store)
+        val t = tenant_a()
+        val host = ActorContext(actor_id: "host-1", role: "admin")
+        val hs = session_for(host, t)
+        store_insert_row(store, "INSERT INTO products (tenant_id, sku, name, price_cents, currency) VALUES (?, ?, ?, ?, ?)",
+            ["tenant-a", "MENU-SOUP", "Onion Soup", "900", "USD"])
+
+        step("Seat a table, order one soup, then void it")
+        table_open_session(store, hs, t, host, envelope("rz-open"), "sess-z", "venue-1", "T1", 2)
+        order_add_line(store, hs, t, host, envelope("rz-l1"), "sess-z", "line-1", "MENU-SOUP", 1, "")
+        expect(order_void_line(store, hs, t, host, envelope("rz-v1"), "sess-z", "line-1").reason).to_equal("accepted")
+
+        # @capture(statistics): close reason and journal row count at zero total
+        step("Close the bill: accepted at total 0 with no journal rows")
+        val closed = bill_close_session(store, hs, t, host, envelope("rz-close"), "sess-z")
+        expect(closed.reason).to_equal("accepted")
+        expect(closed.detail).to_equal("0")
+        expect(journal_row_count(store)).to_equal(0)  # oracle: a zero amount posts nothing
+        store_close(store)
+
+    it "sells a zero-price catalog item without the journal refusing it":
+        # @req REQ-WP16-008
+        val store = fresh_store("sale_zero")
+        val t = tenant_a()
+        val admin = ActorContext(actor_id: "adm-1", role: "admin")
+        val s = session_for(admin, t)
+
+        step("Seed an imported zero-price catalog row and receive stock")
+        store_insert_row(store, "INSERT INTO products (tenant_id, sku, name, price_cents, currency) VALUES (?, ?, ?, ?, ?)",
+            ["tenant-a", "FREE-1", "Free sample", "0", "USD"])
+        expect(sale_receive_stock(store, s, t, admin, "FREE-1", 5).reason).to_equal("accepted")
+
+        # @capture(statistics): order reason, status and journal row count
+        step("Place the order: accepted and created, journal untouched")
+        val r = sale_place_order(store, s, t, admin, envelope("k-free"), "ord-free", "FREE-1", 1)
+        expect(r.reason).to_equal("accepted")
+        expect(sale_order_status(store, "tenant-a", "ord-free")).to_equal("created")
+        expect(journal_row_count(store)).to_equal(0)  # oracle: 0 * 1 minor units posts nothing
+        store_close(store)
+
+    it "completes a legacy fold that was interrupted after the first copied line":
+        # @req REQ-WP16-009
+        val store = legacy_store("partial")
+
+        step("Seed gl_lines with je-1 and a journal holding only its first line plus the author row")
+        legacy_line(store, "je-1", "cash", "1000", "0")
+        legacy_line(store, "je-1", "sales_revenue", "0", "1000")
+        store_migrate(store, "gl_002_journal",
+            "CREATE TABLE IF NOT EXISTS journal (id INTEGER PRIMARY KEY, tenant_id TEXT, order_id TEXT, account TEXT, side TEXT, amount_cents TEXT)")
+        store_migrate(store, "gl_003_entry_meta",
+            "CREATE TABLE IF NOT EXISTS gl_entry_meta (id INTEGER PRIMARY KEY, tenant_id TEXT, entry_id TEXT, posted_by TEXT, reverses TEXT)")
+        store_insert_row(store, "INSERT INTO journal (tenant_id, order_id, account, side, amount_cents) VALUES (?, ?, ?, ?, ?)",
+            ["tenant-a", "je-1", "cash", "debit", "1000"])
+        store_insert_row(store, "INSERT INTO gl_entry_meta (tenant_id, entry_id, posted_by, reverses) VALUES (?, ?, ?, ?)",
+            ["tenant-a", "je-1", "cfo-1", ""])
+
+        # @capture(statistics): line count, trial totals and fold marker after resume
+        step("Run the GL setup: the missing tail is copied, then the fold is marked")
+        assert_true(gl_setup(store))
+        expect(gl_entry_lines_of(store, "tenant-a", "je-1").len()).to_equal(2)  # oracle: both legacy lines, line 1 not duplicated
+        val tb = gl_trial_balance_of(store, "tenant-a")
+        expect(tb.debit_total).to_equal(1000)  # oracle: the single 1000 debit
+        expect(tb.credit_total).to_equal(1000)  # oracle: the copied 1000 credit
+        assert_true(store_migration_applied(store, "gl_004_fold_gl_lines"))
+        store_close(store)
+
+    it "rejects a legacy fold whose entry does not verify and keeps gl_lines":
+        # @req REQ-WP16-010
+        val store = legacy_store("verify_fail")
+
+        step("Seed a legacy entry whose debits (1000) and credits (900) differ")
+        legacy_line(store, "je-2", "cash", "1000", "0")
+        legacy_line(store, "je-2", "sales_revenue", "0", "900")
+
+        # @capture(statistics): setup result, fold marker and surviving legacy rows
+        step("Run the GL setup: verification fails, no marker, legacy table kept")
+        assert_false(gl_setup(store))
+        assert_false(store_migration_applied(store, "gl_004_fold_gl_lines"))
+        expect(store_rows(store, "gl_lines", "id, tenant_id, entry_id, account, debit_cents, credit_cents, posted_by").len()).to_equal(2)  # oracle: both seeded legacy rows survive
+        store_close(store)
+
+    it "refuses a legacy fold whose entry id collides with an operational order and keeps gl_lines":
+        # @req REQ-WP16-011
+        val store = legacy_store("collision")
+
+        step("Seed a legacy manual entry order-1 and an operational sale pair under the same id")
+        legacy_line(store, "order-1", "office_expense", "1000", "0")
+        legacy_line(store, "order-1", "cash", "0", "1000")
+        store_migrate(store, "gl_002_journal",
+            "CREATE TABLE IF NOT EXISTS journal (id INTEGER PRIMARY KEY, tenant_id TEXT, order_id TEXT, account TEXT, side TEXT, amount_cents TEXT)")
+        store_insert_row(store, "INSERT INTO journal (tenant_id, order_id, account, side, amount_cents) VALUES (?, ?, ?, ?, ?)",
+            ["tenant-a", "order-1", "cash", "debit", "250"])
+        store_insert_row(store, "INSERT INTO journal (tenant_id, order_id, account, side, amount_cents) VALUES (?, ?, ?, ?, ?)",
+            ["tenant-a", "order-1", "sales_revenue", "credit", "250"])
+
+        # @capture(statistics): setup result, fold marker, surviving legacy rows and journal rows
+        step("Run the GL setup: the journal rows are not the legacy lines, so nothing is skipped, marked or dropped")
+        assert_false(gl_setup(store))
+        assert_false(store_migration_applied(store, "gl_004_fold_gl_lines"))
+        expect(store_rows(store, "gl_lines", "id, tenant_id, entry_id, account, debit_cents, credit_cents, posted_by").len()).to_equal(2)  # oracle: both seeded legacy lines survive
+        expect(journal_row_count(store)).to_equal(2)  # oracle: only the 2 operational rows; no legacy line appended
+        store_close(store)
+
+    it "refuses a resumed legacy fold whose journal prefix differs from the legacy lines":
+        # @req REQ-WP16-011
+        val store = legacy_store("prefix_mismatch")
+
+        step("Seed legacy je-3 (expense debit, cash credit) and a journal whose only je-3 row is a cash debit")
+        legacy_line(store, "je-3", "office_expense", "1000", "0")
+        legacy_line(store, "je-3", "cash", "0", "1000")
+        store_migrate(store, "gl_002_journal",
+            "CREATE TABLE IF NOT EXISTS journal (id INTEGER PRIMARY KEY, tenant_id TEXT, order_id TEXT, account TEXT, side TEXT, amount_cents TEXT)")
+        store_insert_row(store, "INSERT INTO journal (tenant_id, order_id, account, side, amount_cents) VALUES (?, ?, ?, ?, ?)",
+            ["tenant-a", "je-3", "cash", "debit", "1000"])
+
+        # @capture(statistics): setup result, fold marker, surviving legacy rows and journal rows
+        step("Run the GL setup: the prefix does not match line 1, so the tail is not appended and nothing is marked")
+        assert_false(gl_setup(store))
+        assert_false(store_migration_applied(store, "gl_004_fold_gl_lines"))
+        expect(store_rows(store, "gl_lines", "id, tenant_id, entry_id, account, debit_cents, credit_cents, posted_by").len()).to_equal(2)  # oracle: both seeded legacy lines survive
+        expect(journal_row_count(store)).to_equal(1)  # oracle: the single pre-existing row; no tail appended
+        store_close(store)

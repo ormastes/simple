@@ -2980,6 +2980,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_channel_send_checked",
     "rt_close_fd",
     "rt_entropy_fill",
+    "rt_enum_box_free",
     "rt_enum_release_fresh",
     "rt_float_release_fresh",
     "rt_file_apply_under_root_mode_tagged_v1",

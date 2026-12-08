@@ -125,10 +125,9 @@ fn audit_verify_chain(store: EnterpriseStore, tenant_id: text) -> bool:
 #
 # THE shared seam every journal writer must post through. A period close
 # (enterprise_finance.fin_period_close) records an insert-only lock row in
-# `period_locks`; `journal_post_pair` refuses any posting dated at or before
-# the tenant's latest closed period end. Modules that insert into `journal`
-# directly bypass this check — goods_sale and restaurant are wired through it;
-# any NEW journal writer must call journal_post_pair, never raw inserts.
+# `period_locks`; `enterprise_gl.gl.gl_post_pair` refuses any posting dated at
+# or before the tenant's latest closed period end. Any journal writer must go
+# through the GL owner (gl_post_pair / gl_post), never raw inserts.
 # The lock table is finance-owned and optional: when the finance migration has
 # not been applied on a store, postings are always allowed (probe, not crash).
 
@@ -158,21 +157,11 @@ fn period_latest_close(store: EnterpriseStore, tenant_id: text) -> i64:
 fn journal_post_allowed(store: EnterpriseStore, tenant_id: text, posted_at_epoch: i64) -> bool:
     posted_at_epoch > period_latest_close(store, tenant_id)
 
-# journal_post_pair writes one balanced debit/credit pair, DENYING (false,
-# no rows) any posting dated inside a closed period. Call inside the caller's
-# unit of work; on false the caller must roll back and deny invalid-transition.
-fn journal_post_pair(store: EnterpriseStore, tenant_id: text, ref_id: text, debit_account: text, credit_account: text, amount_cents: i64, posted_at_epoch: i64) -> bool:
-    if posted_at_epoch <= period_latest_close(store, tenant_id):
-        return false
-    store_insert_row(store,
-        "INSERT INTO journal (tenant_id, order_id, account, side, amount_cents) VALUES (?, ?, ?, ?, ?)",
-        [tenant_id, ref_id, debit_account, "debit", "{amount_cents}"])
-    store_insert_row(store,
-        "INSERT INTO journal (tenant_id, order_id, account, side, amount_cents) VALUES (?, ?, ?, ?, ?)",
-        [tenant_id, ref_id, credit_account, "credit", "{amount_cents}"])
-    true
+# The WRITE half of the seam (formerly `journal_post_pair` here) moved to the
+# journal's single owner, `enterprise_gl.gl.gl_post_pair` (WP-16 / ADR-008
+# business_journal): this module no longer writes `journal` rows.
 
-export period_locks_present, period_latest_close, journal_post_allowed, journal_post_pair
+export period_locks_present, period_latest_close, journal_post_allowed
 export idempotency_seen, idempotency_result, idempotency_record
 export outbox_append, outbox_pending
 export audit_hash, audit_last_hash, audit_append, audit_verify_chain

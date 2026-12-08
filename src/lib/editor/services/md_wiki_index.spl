@@ -144,6 +144,202 @@ pub fn md_wiki_backlinks(index: MdWikiIndex, target_path: text) -> [MdWikiLink]:
             result.push(link)
     result
 
+# Incremental link graph (plan 2026-12-08 §4.2 / WP-10).
+#
+# Forward map: outgoing[i] holds the links parsed out of documents[i].
+# Reverse map: rev_sources[k] lists the source paths with at least one link
+# whose target slug is rev_keys[k]. An edit re-parses ONE note with the same
+# md_wiki_extract_links parser the full rebuild uses; adding, removing or
+# renaming a note re-resolves only the sources the reverse map names.
+# matches_full_rebuild() checks the result against md_wiki_index_documents.
+class MdWikiLinkGraph:
+    documents: [MdWikiDocument]
+    outgoing: [[MdWikiLink]]
+    rev_keys: [text]
+    rev_sources: [[text]]
+
+impl MdWikiLinkGraph:
+
+    static fn build(documents: [MdWikiDocument]) -> MdWikiLinkGraph:
+        var graph = MdWikiLinkGraph(documents: documents, outgoing: [], rev_keys: [], rev_sources: [])
+        for doc in documents:
+            val links = md_wiki_extract_links(doc, documents)
+            graph.outgoing.push(links)
+            graph._reverse_add(doc.path, links)
+        graph
+
+    fn doc_position(path: text) -> i64:
+        var i = 0
+        while i < me.documents.len():
+            if me.documents[i].path == path:
+                return i
+            i = i + 1
+        -1
+
+    fn _rev_position(slug: text) -> i64:
+        var i = 0
+        while i < me.rev_keys.len():
+            if me.rev_keys[i] == slug:
+                return i
+            i = i + 1
+        -1
+
+    me _reverse_add(source: text, links: [MdWikiLink]):
+        for link in links:
+            val slug = md_wiki_slug(link.target)
+            val pos = me._rev_position(slug)
+            if pos < 0:
+                me.rev_keys.push(slug)
+                me.rev_sources.push([source])
+            else:
+                val sources = me.rev_sources[pos]
+                if not sources.contains(source):
+                    var grown = sources
+                    grown.push(source)
+                    me.rev_sources[pos] = grown
+
+    me _reverse_remove(source: text):
+        var keys: [text] = []
+        var sources_out: [[text]] = []
+        var k = 0
+        while k < me.rev_keys.len():
+            var kept: [text] = []
+            for s in me.rev_sources[k]:
+                if s != source:
+                    kept.push(s)
+            if kept.len() > 0:
+                keys.push(me.rev_keys[k])
+                sources_out.push(kept)
+            k = k + 1
+        me.rev_keys = keys
+        me.rev_sources = sources_out
+
+    # Re-resolve every link whose target slug is `slug`; the reverse map
+    # names the only notes that can hold one. Returns links that were
+    # resolved before and are dangling now.
+    me _reresolve(slug: text) -> [MdWikiLink]:
+        var newly_dangling: [MdWikiLink] = []
+        val pos = me._rev_position(slug)
+        if pos < 0:
+            return newly_dangling
+        val exists = md_wiki_target_exists(me.documents, slug)
+        for source in me.rev_sources[pos]:
+            val di = me.doc_position(source)
+            if di >= 0:
+                var updated: [MdWikiLink] = []
+                for link in me.outgoing[di]:
+                    if md_wiki_slug(link.target) == slug:
+                        val now_resolved = md_wiki_target_exists(me.documents, link.target)
+                        if link.resolved and not now_resolved:
+                            newly_dangling.push(MdWikiLink(source_path: link.source_path, target: link.target, display: link.display, line: link.line, col: link.col, resolved: false))
+                        updated.push(MdWikiLink(source_path: link.source_path, target: link.target, display: link.display, line: link.line, col: link.col, resolved: now_resolved))
+                    else:
+                        updated.push(link)
+                me.outgoing[di] = updated
+        newly_dangling
+
+    # Replace (or add) one note: drop its old outgoing links from both maps,
+    # parse the new text, insert the new links. A new note also re-resolves
+    # links elsewhere that already pointed at its title.
+    me update_note(path: text, content: text):
+        val doc = md_wiki_document(path, content)
+        var pos = me.doc_position(path)
+        val is_new = pos < 0
+        if is_new:
+            me.documents.push(doc)
+            me.outgoing.push([])
+            pos = me.documents.len() - 1
+        else:
+            me.documents[pos] = doc
+            me._reverse_remove(path)
+        val links = md_wiki_extract_links(doc, me.documents)
+        me.outgoing[pos] = links
+        me._reverse_add(path, links)
+        if is_new:
+            me._reresolve(md_wiki_slug(doc.title))
+
+    # Delete one note. Its outgoing links leave both maps; links in other
+    # notes that pointed at it and no longer resolve are returned as dangling.
+    me remove_note(path: text) -> [MdWikiLink]:
+        val pos = me.doc_position(path)
+        if pos < 0:
+            return []
+        val title = me.documents[pos].title
+        var docs: [MdWikiDocument] = []
+        var outs: [[MdWikiLink]] = []
+        var i = 0
+        while i < me.documents.len():
+            if i != pos:
+                docs.push(me.documents[i])
+                outs.push(me.outgoing[i])
+            i = i + 1
+        me.documents = docs
+        me.outgoing = outs
+        me._reverse_remove(path)
+        me._reresolve(md_wiki_slug(title))
+
+    # Rename = remove the old path + add the new one with the same content.
+    # Links that pointed at the old title are NOT rewritten: they become
+    # dangling and are returned, never silently dropped.
+    me rename_note(old_path: text, new_path: text) -> [MdWikiLink]:
+        val pos = me.doc_position(old_path)
+        if pos < 0:
+            return []
+        val content = me.documents[pos].content
+        val dangling = me.remove_note(old_path)
+        me.update_note(new_path, content)
+        var still: [MdWikiLink] = []
+        for link in dangling:
+            if not md_wiki_target_exists(me.documents, link.target):
+                still.push(link)
+        still
+
+    fn links() -> [MdWikiLink]:
+        var result: [MdWikiLink] = []
+        for group in me.outgoing:
+            for link in group:
+                result.push(link)
+        result
+
+    fn backlinks(target_path: text) -> [MdWikiLink]:
+        var result: [MdWikiLink] = []
+        val target_slug = md_wiki_slug(md_wiki_title_from_path(target_path))
+        val pos = me._rev_position(target_slug)
+        if pos < 0:
+            return result
+        for i in 0..me.documents.len():
+            if me.rev_sources[pos].contains(me.documents[i].path):
+                for link in me.outgoing[i]:
+                    if link.resolved and md_wiki_slug(link.target) == target_slug:
+                        result.push(link)
+        result
+
+    fn dangling_links() -> [MdWikiLink]:
+        var result: [MdWikiLink] = []
+        for link in me.links():
+            if not link.resolved:
+                result.push(link)
+        result
+
+    # Equivalence oracle: the incrementally maintained links (forward map)
+    # and every per-note backlink set (reverse map) equal a full rebuild of
+    # the same documents.
+    fn matches_full_rebuild() -> bool:
+        val full = md_wiki_index_documents(me.documents)
+        if md_wiki_link_signatures(me.links()) != md_wiki_link_signatures(full.links):
+            return false
+        for doc in me.documents:
+            if md_wiki_link_signatures(me.backlinks(doc.path)) != md_wiki_link_signatures(md_wiki_backlinks(full, doc.path)):
+                return false
+        true
+
+pub fn md_wiki_link_signatures(links: [MdWikiLink]) -> [text]:
+    var result: [text] = []
+    for link in links:
+        val state = if link.resolved then "resolved" else: "dangling"
+        result.push(link.source_path + "|" + link.target + "|" + link.display + "|" + link.line.to_string() + ":" + link.col.to_string() + "|" + state)
+    result
+
 fn md_wiki_unresolved_links(index: MdWikiIndex) -> [MdWikiLink]:
     var result: [MdWikiLink] = []
     for link in index.links:
@@ -347,7 +543,20 @@ fn md_wiki_fuzzy_score(query: text, candidate: text) -> i64:
         return 9999
     score
 
+# Notes parsed for links since process start (or the last reset). Lets a
+# caller prove an edit re-parsed one note, not the whole vault: counts work,
+# not time.
+var _md_wiki_link_parse_count: i64 = 0
+
+@allow(primitive_api)  # monotonic parse counter for incremental-work spec oracle
+pub fn md_wiki_link_parse_count() -> i64:
+    _md_wiki_link_parse_count
+
+pub fn md_wiki_link_parse_count_reset():
+    _md_wiki_link_parse_count = 0
+
 fn md_wiki_extract_links(doc: MdWikiDocument, documents: [MdWikiDocument]) -> [MdWikiLink]:
+    _md_wiki_link_parse_count = _md_wiki_link_parse_count + 1
     var result: [MdWikiLink] = []
     val lines = doc.content.split("\n")
     var line_idx = 0

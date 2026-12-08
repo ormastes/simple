@@ -16,9 +16,16 @@
 #
 # Transport selection is by port: 993 (imaps_default_port) and 465
 # (smtps_default_port) use implicit TLS; any other port is plaintext. SMTP
-# submission on 587 needs a STARTTLS upgrade of the live socket, which the
-# runtime cannot do (no rt_tls_client_from_fd), so it is refused before any
-# connect with an error naming the missing runtime symbol.
+# submission on 587 is STARTTLS-mandatory: EHLO must advertise STARTTLS, the
+# server must answer 220, the live socket is upgraded in place
+# (tls_upgrade_tcp), EHLO is re-sent over TLS and only then AUTH. Any failure
+# is an error; 587 never falls back to cleartext (infra_mail_starttls
+# SmtpSubmitState). IMAP on 143 is the same: CAPABILITY must list STARTTLS,
+# then STARTTLS -> OK -> upgrade -> CAPABILITY -> LOGIN (ImapLoginState).
+#
+# Any other port is plaintext and credentials (IMAP LOGIN, SMTP AUTH when a
+# user is set) are refused with MAIL_PLAINTEXT_AUTH_REFUSED before connecting,
+# unless `[mail] allow_plaintext_auth: true` opts in (loopback fixtures).
 #
 # Every server read is bounded: a reply that does not complete within
 # mail_read_timeout_ms() fails the tool call with
@@ -30,16 +37,19 @@
 use app.llm_caret.config.{
     config_mail_imap_host, config_mail_imap_port,
     config_mail_smtp_host, config_mail_smtp_port,
-    config_mail_user, config_mail_secret_env, config_mail_secret
+    config_mail_user, config_mail_secret_env, config_mail_secret, config_mail_allow_plaintext_auth
 }
-use app.llm_caret.infra_mail_starttls.{starttls_runtime_gap_error}
+use app.llm_caret.infra_mail_starttls.{
+    smtp_submit_begin, smtp_submit_feed, smtp_submit_upgraded,
+    IMAP_LOGIN_NEXT_SEQ, imap_login_begin, imap_login_feed, imap_login_upgraded
+}
 use std.nogc_sync_mut.imap.{
     ImapTag, imap_tag_to_text,
     imap_build_login, imap_build_select, imap_build_fetch, imap_build_uid_fetch, imap_build_logout,
     imap_response_complete, imap_parse_fetch_response, imap_status_is_ok,
     imap_fetch_uid, imap_fetch_item_prefixed, imap_parse_header_fields, imap_header_value
 }
-use std.nogc_sync_mut.imap.secure.{imaps_default_port}
+use std.nogc_sync_mut.imap.secure.{imaps_default_port, imap_starttls_port}
 use std.nogc_sync_mut.smtp.secure.{smtps_default_port, smtp_starttls_port}
 use std.nogc_sync_mut.smtp.connect.{
     smtp_command_ehlo, smtp_command_mail_from, smtp_command_rcpt_to,
@@ -51,7 +61,7 @@ use std.nogc_sync_mut.io.tcp.{
     TcpStream, tcp_fd_write_text, tcp_fd_read_line_or_empty, tcp_fd_close,
     tcp_fd_set_read_timeout
 }
-use std.nogc_sync_mut.io.tls_sffi.{TlsClientConnection, tls_connect, tls_write, tls_read_timeout, tls_close}
+use std.nogc_sync_mut.io.tls_sffi.{TlsClientConnection, tls_connect, tls_upgrade_tcp, tls_write, tls_read_timeout, tls_close}
 use std.io_runtime.{time_now_monotonic_ms}
 
 val MAIL_NOT_CONFIGURED = "mail not configured: set [mail] in llm_caret.sdn"
@@ -128,6 +138,22 @@ fn mail_secret_error() -> text:
 
 fn _uses_implicit_tls(port: i64) -> bool:
     port == imaps_default_port() or port == smtps_default_port()
+
+val MAIL_PLAINTEXT_AUTH_REFUSED = "mail_plaintext_auth_refused"
+
+# Returns "" when credentials may be sent for `proto` ("imap" | "smtp") on
+# `port`, else the MAIL_PLAINTEXT_AUTH_REFUSED error. Protected: implicit TLS,
+# or the protocol's own STARTTLS port (which is STARTTLS-mandatory).
+pub fn mail_plaintext_auth_error(proto: text, port: i64, allow_plaintext: bool) -> text:
+    if _uses_implicit_tls(port) or allow_plaintext:
+        return ""
+    if proto == "smtp" and port == smtp_starttls_port():
+        return ""
+    if proto == "imap" and port == imap_starttls_port():
+        return ""
+    MAIL_PLAINTEXT_AUTH_REFUSED + ": " + proto + " port " + port.to_text() +
+        " is neither implicit TLS nor STARTTLS; refusing to send credentials in cleartext" +
+        " (set [mail] allow_plaintext_auth: true to opt in)"
 
 # ============================================================================
 # Transport (plaintext fd or implicit TLS) with bounded reads
@@ -345,15 +371,57 @@ fn _format_message(raw: text, tag: text, uid: text) -> (bool, text):
         body = body.substring(0, MAIL_MAX_BODY) + "\n... [truncated at " + MAIL_MAX_BODY.to_text() + " bytes]"
     (true, body)
 
+# 143: drives ImapLoginState over the live link (greeting already read).
+# Returns the link to keep using (TLS after the upgrade) and "" or the error.
+# LOGIN is only ever produced by the state machine after a successful upgrade.
+fn _imap_starttls_login(link_in: MailLink, host: text) -> (MailLink, text):
+    var link = link_in
+    var st = imap_login_begin(config_mail_user(), config_mail_secret())
+    var guard = 0
+    while not st.done and guard < 16:
+        guard = guard + 1
+        if st.need_upgrade:
+            match tls_upgrade_tcp(link.fd, host):
+                Err(e):
+                    st = imap_login_upgraded(st, false, e)
+                Ok(conn):
+                    link = MailLink(secure: true, fd: -1, tls: conn, ok: true, error: "")
+                    st = imap_login_upgraded(st, true, "")
+        else:
+            val (reply, _t) = _imap_command(link, st.next_command)
+            if reply.error != "":
+                return (link, reply.error)
+            st = imap_login_feed(st, reply.lines)
+    if st.error != "":
+        return (link, st.error)
+    if not st.done:
+        return (link, "imap starttls login did not complete")
+    (link, "")
+
 fn _imap_session_run(mailbox: text, on_selected_uid: text, limit: i64) -> (bool, text):
-    val link = _connect(config_mail_imap_host(), config_mail_imap_port())
+    val port = config_mail_imap_port()
+    val perr = mail_plaintext_auth_error("imap", port, config_mail_allow_plaintext_auth())
+    if perr != "":
+        return (false, perr)
+    var link = _connect(config_mail_imap_host(), port)
     if not link.ok:
         return (false, link.error)
-    val login_err = _imap_login(link, _imap_tag(1))
+    var seq = 2
+    var login_err = ""
+    if port == imap_starttls_port():
+        seq = IMAP_LOGIN_NEXT_SEQ
+        val greeting = _read_reply(link, "*", false)
+        login_err = greeting.error
+        if login_err == "":
+            val (upgraded, lerr) = _imap_starttls_login(link, config_mail_imap_host())
+            link = upgraded
+            login_err = lerr
+    else:
+        login_err = _imap_login(link, _imap_tag(1))
     if login_err != "":
         _close(link)
         return (false, login_err)
-    val (sel_err, exists) = _imap_select(link, _imap_tag(2), mailbox)
+    val (sel_err, exists) = _imap_select(link, _imap_tag(seq), mailbox)
     if sel_err != "":
         _close(link)
         return (false, sel_err)
@@ -366,7 +434,7 @@ fn _imap_session_run(mailbox: text, on_selected_uid: text, limit: i64) -> (bool,
             var lo = exists - limit + 1
             if lo < 1:
                 lo = 1
-            val wire = imap_build_fetch(_imap_tag(3), lo.to_text() + ":" + exists.to_text(), "(UID BODY.PEEK[HEADER.FIELDS (SUBJECT FROM DATE)])")
+            val wire = imap_build_fetch(_imap_tag(seq + 1), lo.to_text() + ":" + exists.to_text(), "(UID BODY.PEEK[HEADER.FIELDS (SUBJECT FROM DATE)])")
             val (reply, t) = _imap_command(link, wire)
             if reply.error != "":
                 ok = false
@@ -376,7 +444,7 @@ fn _imap_session_run(mailbox: text, on_selected_uid: text, limit: i64) -> (bool,
                 ok = fok
                 result = formatted
     else:
-        val wire = imap_build_uid_fetch(_imap_tag(3), on_selected_uid, "(BODY.PEEK[])")
+        val wire = imap_build_uid_fetch(_imap_tag(seq + 1), on_selected_uid, "(BODY.PEEK[])")
         val (reply, t) = _imap_command(link, wire)
         if reply.error != "":
             ok = false
@@ -385,7 +453,7 @@ fn _imap_session_run(mailbox: text, on_selected_uid: text, limit: i64) -> (bool,
             val (fok, formatted) = _format_message(reply.raw, t, on_selected_uid)
             ok = fok
             result = formatted
-    _imap_command(link, imap_build_logout(_imap_tag(4)))
+    _imap_command(link, imap_build_logout(_imap_tag(seq + 2)))
     _close(link)
     (ok, result)
 
@@ -441,6 +509,40 @@ fn _smtp_step(link: MailLink, wire: text, want: i64) -> text:
         return "smtp expected " + want.to_text() + " after '" + wire.trim().split(" ")[0] + "', got: " + _last(reply.lines)
     ""
 
+fn _auth_wire(user: text) -> text:
+    if user == "":
+        return ""
+    smtp_command_auth_plain().trim() + " " + auth_plain_encode(user, config_mail_secret()) + "\r\n"
+
+# 587 submission: drives SmtpSubmitState over the live link. Returns the link
+# to keep using (TLS after a successful upgrade) and "" or the error. AUTH is
+# only ever produced by the state machine after the upgrade succeeded.
+fn _smtp_starttls_submit(link_in: MailLink, host: text, user: text) -> (MailLink, text):
+    var link = link_in
+    var st = smtp_submit_begin("localhost", _auth_wire(user))
+    var guard = 0
+    while not st.done and guard < 16:
+        guard = guard + 1
+        if st.need_upgrade:
+            match tls_upgrade_tcp(link.fd, host):
+                Err(e):
+                    st = smtp_submit_upgraded(st, false, e)
+                Ok(conn):
+                    link = MailLink(secure: true, fd: -1, tls: conn, ok: true, error: "")
+                    st = smtp_submit_upgraded(st, true, "")
+        else:
+            if not _send(link, st.next_command):
+                return (link, "smtp send failed while writing '" + st.next_command.trim().split(" ")[0] + "'")
+            val reply = _read_reply(link, "", true)
+            if reply.error != "":
+                return (link, reply.error)
+            st = smtp_submit_feed(st, reply.lines)
+    if st.error != "":
+        return (link, "mail_send: " + st.error)
+    if not st.done:
+        return (link, "mail_send: smtp submission did not complete")
+    (link, "")
+
 fn mail_send(to: text, subject: text, body: text) -> (bool, text):
     if to == "":
         return (false, "mail_send: missing required 'to'")
@@ -451,14 +553,15 @@ fn mail_send(to: text, subject: text, body: text) -> (bool, text):
     if config_mail_smtp_host() == "":
         return (false, MAIL_NOT_CONFIGURED)
     val port = config_mail_smtp_port()
-    if port == smtp_starttls_port():
-        return (false, "mail_send: smtp_port 587 needs STARTTLS: " + starttls_runtime_gap_error(port))
     val user = config_mail_user()
     if user != "":
         val serr = mail_secret_error()
         if serr != "":
             return (false, serr)
-    val link = _connect(config_mail_smtp_host(), port)
+        val perr = mail_plaintext_auth_error("smtp", port, config_mail_allow_plaintext_auth())
+        if perr != "":
+            return (false, perr)
+    var link = _connect(config_mail_smtp_host(), port)
     if not link.ok:
         return (false, link.error)
     val greet = _read_reply(link, "", true)
@@ -468,9 +571,15 @@ fn mail_send(to: text, subject: text, body: text) -> (bool, text):
     if _smtp_code(greet.lines) != 220:
         _close(link)
         return (false, "smtp greeting was not 220: " + _last(greet.lines))
-    var err = _smtp_step(link, smtp_command_ehlo("localhost"), 250)
-    if err == "" and user != "":
-        err = _smtp_step(link, smtp_command_auth_plain().trim() + " " + auth_plain_encode(user, config_mail_secret()) + "\r\n", 235)
+    var err = ""
+    if port == smtp_starttls_port():
+        val (submitted, serr) = _smtp_starttls_submit(link, config_mail_smtp_host(), user)
+        link = submitted
+        err = serr
+    else:
+        err = _smtp_step(link, smtp_command_ehlo("localhost"), 250)
+        if err == "" and user != "":
+            err = _smtp_step(link, _auth_wire(user), 235)
     var sender = user
     if sender == "":
         sender = "llm-caret@localhost"

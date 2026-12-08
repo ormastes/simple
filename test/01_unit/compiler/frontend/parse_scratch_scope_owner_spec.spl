@@ -5,7 +5,8 @@
 # (native only).
 use std.spec.*
 use compiler.frontend.core.lexer_struct.{core_reference_tokens_v1, core_token_text_intern_reset,
-    core_token_text_intern_begin_source}
+    core_token_text_intern_begin_source, core_token_text_intern_owner_scope_v1,
+    core_token_text_intern_size_v1}
 use compiler.frontend.core.representation_declarations_v1.{parse_representation_source_v1,
     representation_parser_has_metadata_v1, representation_parser_metadata_v1,
     representation_parser_release_frames_v1, representation_checked_parse_receipt_v1}
@@ -28,15 +29,15 @@ describe "token interner owner":
         expect(plain.contains(":alpha|")).to_equal(true)
         expect(plain.contains(":gamma|")).to_equal(true)
         # A lexer that starts inside a running scope takes a fresh dictionary.
-        core_token_text_intern_begin_source(true)
+        core_token_text_intern_begin_source(7)
         expect(spellings(TOKEN_SOURCE)).to_equal(plain)
         # A second source in the same scope keeps that dictionary.
-        core_token_text_intern_begin_source(true)
+        core_token_text_intern_begin_source(7)
         val other = spellings(OTHER_SOURCE)
         expect(other.contains(":delta|")).to_equal(true)
         expect(spellings(TOKEN_SOURCE)).to_equal(plain)
         # Back outside a scope without a reset: the scope's dictionary is not reused.
-        core_token_text_intern_begin_source(false)
+        core_token_text_intern_begin_source(0)
         expect(spellings(TOKEN_SOURCE)).to_equal(plain)
         expect(spellings(OTHER_SOURCE)).to_equal(other)
         core_token_text_intern_reset()
@@ -45,11 +46,33 @@ describe "token interner owner":
     it "does not confuse equal-length identifiers after an owner change":
         core_token_text_intern_reset()
         val first = spellings("val abcd = 1\n")
-        core_token_text_intern_begin_source(true)
+        core_token_text_intern_begin_source(7)
         val second = spellings("val abce = 1\n")
         expect(first.contains(":abcd|")).to_equal(true)
         expect(second.contains(":abce|")).to_equal(true)
         expect(second.contains(":abcd|")).to_equal(false)
+        core_token_text_intern_reset()
+
+    it "never hands a later scope the dictionary of an earlier scope":
+        core_token_text_intern_reset()
+        core_token_text_intern_begin_source(11)
+        val first = spellings(TOKEN_SOURCE)
+        expect(core_token_text_intern_owner_scope_v1()).to_equal(11)
+        expect(core_token_text_intern_size_v1() > 0).to_equal(true)
+        # Scope 11 ended (its dictionary is freed); a lexer in scope 12 starts
+        # without a reset in between. It must not reuse scope 11's dictionary.
+        core_token_text_intern_begin_source(12)
+        expect(core_token_text_intern_owner_scope_v1()).to_equal(12)
+        expect(core_token_text_intern_size_v1()).to_equal(0)
+        expect(spellings(TOKEN_SOURCE)).to_equal(first)
+        # The same scope again keeps its own dictionary.
+        val size = core_token_text_intern_size_v1()
+        core_token_text_intern_begin_source(12)
+        expect(core_token_text_intern_size_v1()).to_equal(size)
+        # Outside any scope: a process-lived dictionary, owner 0.
+        core_token_text_intern_begin_source(0)
+        expect(core_token_text_intern_owner_scope_v1()).to_equal(0)
+        expect(core_token_text_intern_size_v1()).to_equal(0)
         core_token_text_intern_reset()
 
 describe "representation frames release":

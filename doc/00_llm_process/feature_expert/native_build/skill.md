@@ -382,7 +382,13 @@ references (`hir_interface_symbol_prune_v1`, 2026-12-08; references come from
 the generated encoder through a `HirCodecWriter.create_symbol_id_collector`;
 `SIMPLE_MIR_SHARD_SYMBOL_PRUNE=0` off, `keep:K/N` partial). Full CLI shard 0:
 6.3 -> 3.3 MiB per module; the worker now passes prescan and dies in the first
-module lowering.
+module lowering. Step 2b (design 4b): interface loads also drop nested scopes
+off the `current_scope` chain, every kept scope's `binding_versions_v1`, and
+`imported_layouts` (no MIR reader); `struct_prescan` cuts its transient scope
+every 256 modules. 3.2 -> 2.0 MiB per module, prescan +1.6 -> +0.3 GiB, and
+the first claimed module now lowers. Trap: the `[hir-cache]` counters
+`scopes_pruned=` / `imported_layouts_dropped=` must be > 0 on a shard run,
+else the projection did not apply.
 
 ## MIR shard interface-only HIR is default on (2026-12-07)
 
@@ -537,3 +543,13 @@ one root worker on the Stage 4 capsule route too
 (`native_build_mir_fork_root_plan_v1`); if the root declines to fork, the
 capsule route falls back to in-process MIR, as the classic route does. Bug:
 `doc/08_tracking/bug/mir_shard_worker_death_seals_finished_claims_crash_2026-11-30.md`.
+
+## Coordinator polling must run scoped, HIR pool included (2026-12-08)
+
+The coordinator is single-threaded and no-GC: per-poll garbage outside a transient scope grows it linearly with wall time, not with work. On the full CLI it grew 0.88-0.91 MiB/s for the whole HIR warm-up pool (0.6 GB at pool start, 6.6 GB at its end), which alone kept every MIR worker out under a 12 GB tree budget (coordinator peak + 9.0 GB floor).
+
+- `run_ledger_shards` scopes the once-per-second live host probe and the peak-record write for every label, `hir-shard` included. HIR owners are child processes observed synchronously; nothing runs between begin and end.
+- Per round, a running HIR owner is checked with `WorkerHirOwnerV1.tick_is_steady_v1` inside a scope (only the bool crosses); `tick()` runs only when something changed. Never wrap `tick()` itself: it reassigns `reservations` and reason strings.
+- Profile a coordinator with an `LD_PRELOAD` heap shim that `unsetenv`s `LD_PRELOAD` (and its own knobs) in its constructor; otherwise the HIR pool refuses the environment and the coordinator under test never runs the pool.
+- `/usr/bin/time -v` max RSS on a native-build is the largest reaped descendant (a HIR worker), not the coordinator; read the coordinator from a per-pid sampler or its own `coordinator peak ... kB` line.
+- Record: `doc/08_tracking/bug/hir_pool_coordinator_unscoped_poll_growth_2026-12-08.md`.

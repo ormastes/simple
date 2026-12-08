@@ -1,0 +1,95 @@
+"""
+## Purpose and audience
+Atomic sheet save for Calc (UAK-DOC): `sheet_save` writes CSV/FODS through the
+shared atomic text writer and ODS/XLSX through the durable atomic byte writer
+(temp beside the target, fsync, rename). It returns true only after the rename
+succeeded; a failed save leaves the original byte-identical and no staging
+file behind.
+Audience: office maintainers who need to know what a failed spreadsheet save
+does to the user's file.
+## Operator workflow
+bin/simple test test/01_unit/app/office/sheets/sheet_save_atomic_spec.spl
+## Compatibility and limitations
+Scenarios run on real temp directories. The read-only-directory scenarios
+rely on POSIX directory permissions and a non-root user.
+## Verification guidance and troubleshooting
+If a failed save returns true or truncates the original, `sheet_save` has
+regressed to an in-place write: check it still routes through
+`file_atomic_write_status` / `file_atomic_write_bytes_durable`.
+"""
+# doc-path: doc/03_plan/app/universal_platform/simple_universal_software_infrastructure_plan_2026-12-08.md
+# @manual_section: sheet-atomic-save
+
+use std.spec
+use app.office.sheets.spreadsheet.{Sheet}
+use app.office.sheets.sheet_io.{sheet_save, sheet_load}
+use std.io_runtime.{file_read, file_write, dir_create_all, dir_list_or_empty, dir_remove_all, getpid, time_now_unix_micros, process_run, env_get_or}
+
+fn fresh_dir(tag: text) -> text:
+    val base = env_get_or("TMPDIR", "/tmp")
+    val dir = "{base}/uakdoc_sheet_{tag}_{getpid()}_{time_now_unix_micros()}"
+    dir_create_all(dir)
+    dir
+
+fn set_mode(path: text, mode: text):
+    process_run("chmod", [mode, path])
+
+describe "atomic sheet save":
+
+    it "replaces a CSV file byte-exactly and leaves no staging file":
+        # @req REQ-UAKDOC-015
+        step("Load a CSV sheet from a fresh directory")
+        val dir = fresh_dir("ok")
+        val path = dir + "/book.csv"
+        file_write(path, "a,b\n1,2\n")
+        val sheet = sheet_load(path)
+        val probe = dir + "/probe.csv"
+        step("Save the sheet to a probe file and back over the original")
+        assert_true(sheet_save(sheet, probe))
+        val expected = file_read(probe) ?? ""
+        val ok = sheet_save(sheet, path)
+        # @capture(text): save outcome, bytes on disk and directory listing
+        step("Confirm success, identical serialized bytes and only the two targets in the directory")
+        assert_true(ok)
+        expect(expected.len() > 0).to_equal(true)
+        expect(file_read(path)).to_equal(expected)
+        expect(dir_list_or_empty(dir).len()).to_equal(2)  # oracle: only book.csv and probe.csv
+        dir_remove_all(dir)
+
+    it "refuses a CSV save into a read-only directory and keeps the original byte-identical":
+        # @req REQ-UAKDOC-016
+        step("Create the original CSV, then make its directory read-only")
+        val dir = fresh_dir("ro")
+        val path = dir + "/book.csv"
+        val original = "keep,me\n1,2\n"
+        file_write(path, original)
+        val sheet = Sheet.new(path)
+        set_mode(dir, "0555")
+        step("Attempt to save an empty sheet over the original")
+        val ok = sheet_save(sheet, path)
+        set_mode(dir, "0755")
+        # @capture(text): save outcome, original bytes and directory listing
+        step("Verify failure, the untouched original and no staging file")
+        assert_false(ok)
+        expect(file_read(path)).to_equal(original)
+        expect(dir_list_or_empty(dir).len()).to_equal(1)  # oracle: only book.csv
+        dir_remove_all(dir)
+
+    it "refuses an ODS save into a read-only directory and keeps the original byte-identical":
+        # @req REQ-UAKDOC-017
+        step("Create a placeholder .ods original, then make its directory read-only")
+        val dir = fresh_dir("ods")
+        val path = dir + "/book.ods"
+        val original = "not really ods but original bytes"
+        file_write(path, original)
+        val sheet = Sheet.new(path)
+        set_mode(dir, "0555")
+        step("Attempt to save the sheet as ODS over the original")
+        val ok = sheet_save(sheet, path)
+        set_mode(dir, "0755")
+        # @capture(text): save outcome, original bytes and directory listing
+        step("Verify failure, the untouched original and no staging file")
+        assert_false(ok)
+        expect(file_read(path)).to_equal(original)
+        expect(dir_list_or_empty(dir).len()).to_equal(1)  # oracle: only book.ods
+        dir_remove_all(dir)

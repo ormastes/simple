@@ -64,9 +64,14 @@ Status: Planning & Acceptance Contract Authoring Complete (Pending User Selectio
 - **F6.3 First-Select GPU Prompt & Skip-If-Configured:** On interactive TTY install/setup (`spm install`, `npm install`, `spm create`, `spm config compute`) for unconfigured orgs/apps (`gpu_configured == false`), prompts once to keep `false` [default], enable GPU for app, enable GPU for org, or disallow for org, then skips re-asking afterward. Non-TTY/CI/`spk_stub` stays `0 ms` non-blocking.
 - **F6.4 `spm` CLI Enables & Interactive Compute Menu:** `spm` accepts `--simd`/`--no-simd` and `--gpu`/`--no-gpu` (`--gpu-offload=...`), persists `compute:` settings in `package.sdn`, maps `simd == false` to `SpkSimdTier.Scalar`, and provides `spm config compute` (`simple compute menu`).
 
+### F7. SPM Beta / RC Prerelease Search & Download Policy (Default Not Search or Download)
+- **F7.1 Default Off (`Disallow`):** Absent config or explicit CLI flag, both **search** (`spm search`, `pkg search`, `pkg tools list`) and **download/install** (`spm install`, `pkg tools install`, `pkg install @org/pkg@ver`, `resolver`) exclude and refuse beta/rc/alpha prereleases (`1.0.0-rc.1`, `1.0.0-beta.2`, `tools-*-rc.*`, GitHub `prerelease: true`).
+- **F7.2 SemVer Channel Classification:** Prefixed `rc-*` tags and SemVer identifiers containing `-<prerelease>` before `+` classify as `BetaRc`; pure SemVer and `+build` metadata alone (`1.2.3+20261208`) remain `Stable`.
+- **F7.3 Org, Package, Project & CLI/Env Precedence:** Managed via canonical `spm_prerelease_policy.sdn` (`org_policies`, `package_policies`, `lock_state: locked|unlocked`) + `spm config prerelease <status|set|reset|menu>`, overridable per invocation with `--beta` / `--rc` / `--prerelease` or `--no-prerelease`. Untrusted `package.sdn` cannot escalate to `Allow`.
+
 ---
 
-## 2. Implementation Waves (W1–W6)
+## 2. Implementation Waves (W1–W8)
 
 | Wave | Scope | Primary Modules | Prerequisites | Verification Gate |
 |---|---|---|---|---|
@@ -77,3 +82,4 @@ Status: Planning & Acceptance Contract Authoring Complete (Pending User Selectio
 | **W5** | App Workspace Specifier (`spm init` / `spm create`) | `src/app/spm/manifest.spl`, `src/app/spm/cmd_init.spl` | W1 (optional integration) | Workspace creation matrix across `no-arg`, `args`, `tui-core`, `error_report=false|true` |
 | **W6** | Interactive `spm deploy` Repository Menu + Acceptance GREEN | `src/app/spm/cmd_deploy.spl`, `src/app/spm/main.spl`, `src/app/pkg/publish_cli.spl` | W1–W5 | Error-report & workspace acceptance specs turn GREEN (remove `# @tag:in-development`) + docgen mirrors regenerated |
 | **W7** | Default/Org/App & `spm` SIMD + GPU Offload Policy, First-Select Prompt & Menu | `src/lib/common/compute/compute_policy_v1.spl`, `src/lib/nogc_sync_mut/compute/compute_policy_store_v1.spl`, `src/app/spm/{config,manifest,cmd_init,cmd_install,cmd_config}.spl`, `config/tools/compute_policy_tools.sdn` | W1 | Compute policy SSpec turns GREEN (23-tool catalog, `simd=true`/`gpu_offload=false` defaults, first-select org/app GPU prompt, `SpkSimdTier.Scalar` fallback) |
+| **W8** | **SPM Beta / RC Prerelease Search & Download Gating (Default Disabled)** | `src/app/spm/{prerelease_policy,prerelease_policy_store,config,manifest,cmd_search,cmd_install,registry_client,resolver,main}.spl`, `src/app/pkg/{tools_gh,tools_gh_cli,registry_search,registry_search_cli,registry_install_cli,main}.spl` | Implemented | Unit specs (`tools_gh_spec.spl`) + GREEN SSpec (`spm_prerelease_beta_rc_policy_acceptance_spec.spl`) + live `spm.exe` verification |

@@ -2,7 +2,14 @@
 
 use std.js.types.pair.{Pair}
 use app.spm.config.{SpmConfig}
-
+use app.spm.prerelease_policy.{
+    SpmPrereleaseModeV1,
+    SpmPrereleaseOpV1,
+    SpmPrereleaseVerdictV1,
+    SpmReleaseChannelKindV1,
+    check_version_permitted_v1
+}
+use app.spm.prerelease_policy_store.{load_effective_prerelease_policy_v1}
 use std.io_runtime.{file_exists}
 
 class ResolvedPackage:
@@ -30,15 +37,28 @@ fn resolve_dependencies(deps: [Pair<text, text>], config: SpmConfig) -> [Resolve
         # Check if already installed
         val pkg_dir = "{config.modules_dir}/{name}"
         if file_exists(pkg_dir + "/package.sdn"):
-            # Already installed — check version compatibility
             i = i + 1
             continue
 
-        # Resolve from cache or registry
         val pkg = _resolve_single(name: name, constraint: constraint, config: config)
         resolved.push(pkg)
         i = i + 1
     resolved
+
+fn resolve_dependencies_checked(
+    deps: [Pair<text, text>],
+    config: SpmConfig,
+    cli_mode: SpmPrereleaseModeV1 = SpmPrereleaseModeV1.Inherit
+) -> Result<[ResolvedPackage], text>:
+    """Resolve dependencies and block beta/rc versions unless permitted by prerelease policy."""
+    val candidates = resolve_dependencies(deps, config)
+    for pkg in candidates:
+        val pol = load_effective_prerelease_policy_v1("", pkg.name, cli_mode)?
+        match check_version_permitted_v1(SpmPrereleaseOpV1.Download, pol, pkg.version, SpmReleaseChannelKindV1.Stable):
+            case SpmPrereleaseVerdictV1.Blocked(reason):
+                return Err(reason)
+            case SpmPrereleaseVerdictV1.Permitted: ()
+    Ok(candidates)
 
 fn _resolve_single(name: text, constraint: text, config: SpmConfig) -> ResolvedPackage:
     """Resolve a single package to an exact version."""

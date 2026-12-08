@@ -179,6 +179,93 @@ impl BusGraph:
         """Return the number of buses in the graph."""
         self.buses.keys().len()
 
+    fn render_period(sources: [AudioSourceBlock], block_len: i64) -> Result<[f64], text>:
+        """Mix one period of mono f64 sample blocks through the graph to master.
+
+        Each source block is summed into its bus. Buses are then processed
+        deepest-first (hops from their root), so every child bus has been
+        summed into its parent before the parent is processed and the root
+        (master, send_target "") is processed last. Per bus: multiply by
+        `_db_to_linear(volume_db)`, or zero the block when muted, then add it
+        into the parent bus (or into the returned master block for a root).
+
+        Errors: block_len <= 0, a source block whose length != block_len, a
+        source naming an unknown bus, a graph with no root bus, or a bus with
+        non-empty effect_ids. Effects are NOT rendered: effect ids are opaque
+        and nothing maps them to a `std.common.media.dsp` kernel, so a bus
+        that names effects is rejected instead of being passed through as if
+        it had been processed. Allocates one accumulator block per bus per
+        call (not yet a preallocated, allocation-free RT callback).
+        """
+        if block_len <= 0:
+            return Err("render_period: block_len must be > 0, got {block_len}")
+
+        val names = self.buses.keys()
+        var acc: Dict<text, [f64]> = {}
+        var depths: Dict<text, i64> = {}
+        var max_depth: i64 = 0
+        var has_root = false
+        for name in names:
+            val bus = self.buses[name]
+            if bus.effect_ids.len() > 0:
+                return Err("render_period: bus '{name}' has effect_ids; effect rendering is not implemented")
+            if bus.send_target == "":
+                has_root = true
+            val d = self._depth(name)
+            depths[name] = d
+            if d > max_depth:
+                max_depth = d
+            acc[name] = [0.0; block_len]
+        if not has_root:
+            return Err("render_period: graph has no root (master) bus")
+
+        for src in sources:
+            if not self.buses.contains_key(src.bus):
+                return Err("render_period: source routed to unknown bus '{src.bus}'")
+            if src.samples.len() != block_len:
+                return Err("render_period: source block for '{src.bus}' has {src.samples.len()} samples, expected {block_len}")
+            acc[src.bus] = _mix_into(acc[src.bus], src.samples, 1.0)
+
+        var master: [f64] = [0.0; block_len]
+        var depth = max_depth
+        while depth >= 0:
+            for name in names:
+                if depths[name] == depth:
+                    val bus = self.buses[name]
+                    val gain = if bus.muted: 0.0 else: _db_to_linear(bus.volume_db)
+                    if bus.send_target == "":
+                        master = _mix_into(master, acc[name], gain)
+                    else:
+                        acc[bus.send_target] = _mix_into(acc[bus.send_target], acc[name], gain)
+            depth = depth - 1
+        Ok(master)
+
+    fn _depth(name: text) -> i64:
+        """Number of send_target hops from `name` to its root bus."""
+        var d: i64 = 0
+        var cursor = self.buses[name].send_target
+        while cursor != "" and d < 128:
+            d = d + 1
+            if self.buses.contains_key(cursor):
+                cursor = self.buses[cursor].send_target
+            else:
+                cursor = ""
+        d
+
+struct AudioSourceBlock:
+    """One period of mono f64 samples fed into the named bus by `render_period`."""
+    bus: text
+    samples: [f64]
+
+fn _mix_into(dst: [f64], src: [f64], gain: f64) -> [f64]:
+    """Return dst[i] + gain * src[i] for every sample (equal lengths)."""
+    var out = dst
+    var i: i64 = 0
+    while i < src.len():
+        out[i] = out[i] + gain * src[i]
+        i = i + 1
+    out
+
 fn _db_to_linear(db: f64) -> f64:
     """Convert decibels to linear amplitude: 10^(db/20).
 
@@ -211,5 +298,6 @@ fn _exp_approx(x: f64) -> f64:
     q2 * q2
 
 export AudioBusNode
+export AudioSourceBlock
 export BusGraph
 export _db_to_linear

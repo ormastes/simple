@@ -48,3 +48,124 @@ fn document_transaction_apply(tx: DocumentTransaction, model: TextDocumentModel)
     for edit in tx.edits:
         current = text_document_model_apply_replace(current, edit.start, edit.end_ex, edit.new_text)
     current
+
+# --- Revisioned document transactions (WP-04 shared contract) ---------------
+#
+# Pure, I/O-free contract for every mutating document command (plan
+# doc/03_plan/app/universal_platform/simple_universal_software_infrastructure_plan_2026-12-08.md
+# §3.3 and §4.1 step 4):
+#   preview(command, expected_revision) -> ChangeSet | typed error, no mutation
+#   commit(changeset, expected_revision) is compare-and-commit: a stale
+#     revision is a typed conflict and the document is returned unchanged
+#   undo/redo are inverse/forward changesets that also advance the revision
+#   a multi-edit transaction is all-or-nothing: every edit is validated
+#     against the content it would apply to before anything is kept.
+# RevisionedDocument is an immutable value; every operation returns a new one.
+
+enum DocumentTxErrorKind:
+    StaleRevision
+    InvalidEdit
+    NothingToUndo
+    NothingToRedo
+
+struct DocumentTxError:
+    kind: DocumentTxErrorKind
+    message: text
+    expected_revision: i64
+    actual_revision: i64
+
+struct DocumentChangeSet:
+    base_revision: i64
+    forward: DocumentTransaction
+    inverse: DocumentTransaction
+    preview_content: text
+
+struct RevisionedDocument:
+    model: TextDocumentModel
+    revision: i64
+    undo_stack: [DocumentChangeSet]
+    redo_stack: [DocumentChangeSet]
+
+fn document_tx_error_kind_name(kind: DocumentTxErrorKind) -> text:
+    match kind:
+        case StaleRevision: "stale_revision"
+        case InvalidEdit: "invalid_edit"
+        case NothingToUndo: "nothing_to_undo"
+        case NothingToRedo: "nothing_to_redo"
+
+fn revisioned_document_new(content: text) -> RevisionedDocument:
+    RevisionedDocument(model: text_document_model_new(content), revision: 0, undo_stack: [], redo_stack: [])
+
+fn revisioned_document_content(doc: RevisionedDocument) -> text:
+    doc.model.content
+
+fn _document_tx_error(kind: DocumentTxErrorKind, message: text, expected: i64, actual: i64) -> DocumentTxError:
+    DocumentTxError(kind: kind, message: message, expected_revision: expected, actual_revision: actual)
+
+fn _document_check_revision(doc: RevisionedDocument, expected_revision: i64) -> Result<i64, DocumentTxError>:
+    if doc.revision != expected_revision:
+        return Err(_document_tx_error(DocumentTxErrorKind.StaleRevision, "document is at revision {doc.revision}, caller expected {expected_revision}", expected_revision, doc.revision))
+    Ok(doc.revision)
+
+fn _document_validated_apply(tx: DocumentTransaction, model: TextDocumentModel, revision: i64) -> Result<TextDocumentModel, DocumentTxError>:
+    """Apply every edit to a scratch model, refusing the whole transaction at
+    the first edit whose range is out of bounds or whose old_text does not
+    match the content it would replace. The input model is never altered."""
+    var current = model
+    var index = 0
+    for edit in tx.edits:
+        val len = current.content.len()
+        if edit.start < 0 or edit.end_ex < edit.start or edit.end_ex > len:
+            return Err(_document_tx_error(DocumentTxErrorKind.InvalidEdit, "edit {index} range [{edit.start}, {edit.end_ex}) is outside 0..{len}", revision, revision))
+        if current.content.slice(edit.start, edit.end_ex) != edit.old_text:
+            return Err(_document_tx_error(DocumentTxErrorKind.InvalidEdit, "edit {index} old_text does not match the document", revision, revision))
+        current = text_document_model_apply_replace(current, edit.start, edit.end_ex, edit.new_text)
+        index = index + 1
+    Ok(current)
+
+fn _document_stack_push(stack: [DocumentChangeSet], item: DocumentChangeSet) -> [DocumentChangeSet]:
+    var out: [DocumentChangeSet] = []
+    for existing in stack:
+        out.push(existing)
+    out.push(item)
+    out
+
+fn document_preview(doc: RevisionedDocument, command: DocumentTransaction, expected_revision: i64) -> Result<DocumentChangeSet, DocumentTxError>:
+    """Validate `command` against `doc` at `expected_revision` and describe
+    its effect as a ChangeSet. Never mutates `doc`."""
+    _document_check_revision(doc, expected_revision)?
+    val after = _document_validated_apply(command, doc.model, doc.revision)?
+    Ok(DocumentChangeSet(base_revision: doc.revision, forward: command, inverse: document_transaction_inverse(command), preview_content: after.content))
+
+fn document_commit(doc: RevisionedDocument, changeset: DocumentChangeSet, expected_revision: i64) -> Result<RevisionedDocument, DocumentTxError>:
+    """Compare-and-commit: applies only when the document is still at
+    `expected_revision` and the changeset was previewed against it."""
+    _document_check_revision(doc, expected_revision)?
+    _document_check_revision(doc, changeset.base_revision)?
+    val after = _document_validated_apply(changeset.forward, doc.model, doc.revision)?
+    Ok(RevisionedDocument(model: after, revision: doc.revision + 1, undo_stack: _document_stack_push(doc.undo_stack, changeset), redo_stack: []))
+
+fn document_transact(doc: RevisionedDocument, command: DocumentTransaction, expected_revision: i64) -> Result<RevisionedDocument, DocumentTxError>:
+    """preview + commit as one all-or-nothing step."""
+    val changeset = document_preview(doc, command, expected_revision)?
+    document_commit(doc, changeset, expected_revision)
+
+fn document_undo(doc: RevisionedDocument, expected_revision: i64) -> Result<RevisionedDocument, DocumentTxError>:
+    """Apply the newest changeset's inverse as a new revision."""
+    _document_check_revision(doc, expected_revision)?
+    if doc.undo_stack.len() == 0:
+        return Err(_document_tx_error(DocumentTxErrorKind.NothingToUndo, "undo stack is empty", expected_revision, doc.revision))
+    val last = doc.undo_stack.len() - 1
+    val changeset = doc.undo_stack[last]
+    val after = _document_validated_apply(changeset.inverse, doc.model, doc.revision)?
+    Ok(RevisionedDocument(model: after, revision: doc.revision + 1, undo_stack: doc.undo_stack.slice(0, last), redo_stack: _document_stack_push(doc.redo_stack, changeset)))
+
+fn document_redo(doc: RevisionedDocument, expected_revision: i64) -> Result<RevisionedDocument, DocumentTxError>:
+    """Re-apply the newest undone changeset's forward edits as a new revision."""
+    _document_check_revision(doc, expected_revision)?
+    if doc.redo_stack.len() == 0:
+        return Err(_document_tx_error(DocumentTxErrorKind.NothingToRedo, "redo stack is empty", expected_revision, doc.revision))
+    val last = doc.redo_stack.len() - 1
+    val changeset = doc.redo_stack[last]
+    val after = _document_validated_apply(changeset.forward, doc.model, doc.revision)?
+    Ok(RevisionedDocument(model: after, revision: doc.revision + 1, undo_stack: _document_stack_push(doc.undo_stack, changeset), redo_stack: doc.redo_stack.slice(0, last)))
