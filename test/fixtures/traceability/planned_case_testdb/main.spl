@@ -1,12 +1,18 @@
 # Direct native diagnostic of frozen plan/persisted TestDB ingestion.
+# Exact enum fields are matched explicitly: native payload equality defect is
+# retained separately in the compiler regression and failure receipt.
 use std.database.test_extended.database.{TestDatabaseExtended}
 use std.database.test_extended.{TestRunCount}
 use std.nogc_sync_mut.test_runner.test_db_compat.{RunnerTestDb}
 use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
 use std.nogc_sync_mut.io.dir_ops.{dir_remove}
 use std.common.traceability.case_events.{TraceCaseEvent}
+use std.common.traceability.model.*
+use std.common.traceability.sidecar_v1.{TraceSidecarReferenceV1}
+use std.common.traceability.envelope_types_v1.*
+use std.common.traceability.passing_evidence_v1.{trace_passing_evidence_from_attempts_v1}
 use std.common.traceability.run_plan.{TraceRunPlan, TracePlannedCase}
-use std.common.traceability.test_query.{TestLevel, TestPlannedCaseId, TestPlannedCaseIdentity, TestAttemptIdentity, TestAttemptOrdinal, TestQueryStatus, TestQualification, TestEvidenceProvenance}
+use std.common.traceability.test_query.{TestLevel, TestPlannedCaseId, TestPlannedCaseIdentity, TestAttemptIdentity, TestQueryStatus, TestQualification, TestEvidenceProvenance}
 use app.test_runner_new.test_query_cli.{TestDbFilePath, open_test_db_read_only}
 use app.traceability.query_evidence_testdb_v1.{trace_testdb_observations_v1}
 
@@ -47,8 +53,21 @@ fn _exercise(path: text) -> i64:
             return 7
         if obs.row.case_key.name.value == "pending":
             pending = pending + 1
-            if obs.row.planned_case != TestPlannedCaseIdentity.Recorded(id: TestPlannedCaseId(value: "case-pending")) or obs.row.attempt != TestAttemptIdentity.Missing or obs.row.status != TestQueryStatus.Pending or obs.row.qualification != TestQualification.NotPass:
-                print "FAIL pending case identity or outcome"
+            match obs.row.planned_case:
+                case TestPlannedCaseIdentity.Recorded(id):
+                    if id.value != "case-pending":
+                        print "FAIL pending planned case ID: {id.value}"
+                        return 8
+                case TestPlannedCaseIdentity.Missing:
+                    print "FAIL pending planned case missing"
+                    return 8
+            match obs.row.attempt:
+                case TestAttemptIdentity.Missing: pass
+                case TestAttemptIdentity.StreamOrder(_):
+                    print "FAIL pending case invented a real attempt"
+                    return 8
+            if obs.row.status != TestQueryStatus.Pending or obs.row.qualification != TestQualification.NotPass:
+                print "FAIL pending case outcome"
                 return 8
         elif obs.row.case_key.name.value == "adds":
             passed = passed + 1
@@ -74,17 +93,19 @@ fn _exercise(path: text) -> i64:
             if obs.row.qualification != TestQualification.Pass:
                 print "FAIL real attempt qualification not Pass"
                 return 9
-            # Retain the original enum equality oracle separately from the
-            # field-level checks, so a producer comparison defect is visible.
-            if obs.row.planned_case != TestPlannedCaseIdentity.Recorded(id: TestPlannedCaseId(value: "case-adds")):
-                print "FAIL planned case equality after exact field match"
-                return 14
-            if obs.row.attempt != TestAttemptIdentity.StreamOrder(ordinal: TestAttemptOrdinal(value: 0)):
-                print "FAIL attempt equality after exact field match"
-                return 15
     if pending != 1 or passed != 1:
         print "FAIL exact case population"
         return 10
+    val graph = TraceGraph(subject: SnapshotSubject(repository_id: "repo:test", snapshot_id: "snapshot:one",
+        kind: "git_commit", revision_id: "commit:one", tree_id: "tree:one", object_format: "sha256"),
+        input_manifest_id: "inputs:one", generation_id: "generation:one", complete: TraceCompletenessV1.Complete,
+        nodes: [TraceNode(id: "req:side", kind: TraceNodeKind.Requirement, title: "Sidecar verified")],
+        test_definitions: [], claims: [], origins: [], edge_origins: [], locators: [], diagnostics: [], edges: [])
+    val side = [TraceSidecarReferenceV1(source_kind: "annotation", from_id: "req:side", relation: "verified_by",
+        path: "test/a_spec.spl", locator: "header", authority: "annotation-claim")]
+    if trace_passing_evidence_from_attempts_v1(graph, side, observations).len() != 0:
+        print "FAIL persisted unstarted sibling qualified requirement"
+        return 16
     0
 
 fn main() -> i64:

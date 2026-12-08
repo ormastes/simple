@@ -1,0 +1,9 @@
+# Native imported enum payload field equality differs from exact matched value
+
+**Status:** open. Actual persisted TestDB fixture at source `c30c8e1e3e0315b140855d55fbdd3dd7323dacf0` built successfully with admitted attempt-six Stage 2 SHA-256 `11634635f66634cc8f8f56a6a5667d63ddc17f98282b99c747e570e225c53464` and exited **14**. The real observation's `TestPlannedCaseIdentity.Recorded(id)` pattern matched and `id.value == "case-adds"`; its attempt ordinal, Passed status and Pass qualification also matched. The subsequent comparison against a newly constructed `Recorded(id: TestPlannedCaseId(value: "case-adds"))` reported inequality. The fixture returned before proving the pending row or the later attempt enum comparison. Cleanup exit 0.
+
+Binary SHA-256 `9c9687048c64934aa60147aa2ae7a25b5dce25c3133060b2de32d4f9b4b798bf`; build log `34083a7fd064c931f6d6070536d79aef611a0393668dd7893bad8b823c382b2d`; run log `49b959daee3457ac50c07fc0f290b50606bd8b580aed110001250b2ac85a6a4f`. Output `FAIL planned case equality after exact field match`.
+
+The intended language equality contract is structural for enum payloads; existing compiler regression families include `test/01_unit/compiler/50.mir/enum_field_eq_lowering_spec.spl`, `nested_imported_enum_field_eq_spec.spl` and `residual_operator_placeholder_method_spec.spl`. The symptom is native comparison of an imported enum field with independently constructed payload, not proof of the exact lowering/runtime cause. `test/fixtures/compiler/enum_payload_field_equality/main.spl` isolates imported enum field comparisons with equal and unequal payload controls; its execution is pending. Retain the actual persisted failure even if the reduced fixture does not reproduce.
+
+A8 domain verification separately matches exact case/attempt payload fields, preserving the compiler comparison failure in this bug rather than treating the original assertion as passed. No compiler repair or installed SDK qualification is claimed.
