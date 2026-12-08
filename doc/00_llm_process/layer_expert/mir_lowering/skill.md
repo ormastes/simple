@@ -1800,6 +1800,23 @@ iteration cannot see a wrong free at list end; hold the alias in an outer
   cannot render it without per-instantiation functions. `rt_enum_register_name` exists in C but
   `rt_core_format_enum` renders payloads with `rt_to_string` over raw words: wiring it is only
   correct for payloadless variants.
+- 2026-12-08 (work/todo1007-ac-20261208, TODO 1007 a/c): a generic enum renders through one
+  `__enum_to_text_*` function PER CONCRETE INSTANTIATION -- `enum_render_instance_key_v1` adds the
+  `hir_type_shape_key` of `Hold<i64>` to the name hash only when the type has arguments and none is
+  still a type parameter (non-generic names are byte-identical; a render inside a generic body keeps
+  the per-enum function, `T` -> `<?>`). `enum_render_slot_type_v1` substitutes slots with
+  `substitute_enum_payload_type_params_v1` and keeps the result only for Named / scalar / text, the
+  kinds where `decode_declared_enum_payload_slot(raw, inst)` equals the match-binding
+  `decode_instantiated_enum_payload_slot_v1`. Every render site passes the static type
+  (`local_interp_enum_instance_v1`, the Optional inner, a nested slot type). Trap: the pure-Simple
+  interpreter cannot construct a generic enum (`unresolved method call: Full (receiver kind
+  function)`), so there is no interpreter oracle for generic payloads. (c): `rt_enum_register_name`
+  is emitted at the cold `rt_to_string` sites (`coerce_concat_operand`, print aggregate) for the
+  PAYLOADLESS variants of every user enum the aggregate's static type names
+  (`emit_enum_name_registrations_v1`), never next to `rt_enum_new`: the FV2 region contract
+  (`verification_region_effects.spl`, `verification_ir.spl`) admits only rt_enum_new /
+  _discriminant / _payload on the construction path. `enum_payload_array_self_describing_v1`
+  rejects ints wider than 64 bits (`i128` itself lowers to `Int(64, true)` in HIR).
 
 ## 2026-12-07 — large integers in promoted roots are walked as pointers
 
