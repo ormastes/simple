@@ -1,0 +1,148 @@
+@no_gc
+
+# KernelSelect — cost-aware provider choice for one kernel operation or batch.
+#
+# Extends the capability-only `resolve_exec_target` (exec_target.spl) with the
+# plan §4.3 rule (doc/03_plan/app/universal_platform/
+# simple_universal_software_infrastructure_plan_2026-12-08.md): select ONCE per
+# operation/batch by capability + calibrated cost; a device provider wins only
+# when T_submit+T_transfer_in+T_kernel+T_sync+T_transfer_out < T_CPU and the
+# deadline and device memory hold; a precision the provider lacks is a
+# rejection, never a silent reduction (decimal never runs on a device); the CPU
+# scalar path is always a candidate when the caller allows CPU.
+#
+# Pure: no device calls, no env reads. Probing fills ProviderProfile elsewhere
+# (exec_target BackendCaps, linalg_core probes); calibration fills the costs.
+
+use std.nogc_async_mut.compute.exec_target.{ComputeBackend, compute_backend_name}
+
+enum KernelDtype:
+    I64
+    F16
+    F32
+    F64
+    Decimal
+
+fn kernel_dtype_name(d: KernelDtype) -> text:
+    if d == KernelDtype.I64:
+        return "i64"
+    if d == KernelDtype.F16:
+        return "f16"
+    if d == KernelDtype.F32:
+        return "f32"
+    if d == KernelDtype.F64:
+        return "f64"
+    return "decimal"
+
+# Calibrated cost profile of one provider. Costs are integers: fixed_ns covers
+# submit + sync (or call overhead on CPU); per-element and per-byte transfer
+# costs are picoseconds so small rates need no floats.
+class ProviderProfile:
+    backend: ComputeBackend
+    is_device: bool
+    dtypes: [KernelDtype]
+    free_memory_bytes: i64
+    fixed_ns: i64
+    kernel_ps_per_element: i64
+    transfer_in_ps_per_byte: i64
+    transfer_out_ps_per_byte: i64
+
+# What the operation needs. `providers` lists device/SIMD backends that
+# implement this kernel; CPU scalar is implicit and always implements it.
+class KernelDescriptor:
+    name: text
+    dtype: KernelDtype
+    element_count: i64
+    element_bytes: i64
+    providers: [ComputeBackend]
+    input_resident: bool
+
+class KernelSelectRequest:
+    kernel: KernelDescriptor
+    cpu_scalar: ProviderProfile
+    accelerators: [ProviderProfile]
+    deadline_ns: i64        # 0 = no deadline
+    allow_cpu: bool
+
+class KernelChoice:
+    backend: ComputeBackend
+    predicted_ns: i64
+    reason: text
+
+enum KernelSelectError:
+    UnsupportedPrecision(text)
+    DeadlineUnmet(text)
+
+fn _dtype_supported(p: ProviderProfile, d: KernelDtype) -> bool:
+    for x in p.dtypes:
+        if x == d:
+            return true
+    false
+
+fn _kernel_implements(k: KernelDescriptor, b: ComputeBackend) -> bool:
+    for x in k.providers:
+        if x == b:
+            return true
+    false
+
+# T_submit + T_transfer_in + T_kernel + T_sync + T_transfer_out (device), or
+# call overhead + T_kernel (CPU). A resident input skips T_transfer_in.
+fn kernel_predicted_ns(p: ProviderProfile, k: KernelDescriptor) -> i64:
+    val n = k.element_count
+    val bytes = n * k.element_bytes
+    var total = p.fixed_ns + (n * p.kernel_ps_per_element) / 1000
+    if p.is_device:
+        if not k.input_resident:
+            total = total + (bytes * p.transfer_in_ps_per_byte) / 1000
+        total = total + (bytes * p.transfer_out_ps_per_byte) / 1000
+    total
+
+# Empty text = eligible; otherwise the rejection reason.
+fn _ineligible_reason(p: ProviderProfile, k: KernelDescriptor) -> text:
+    val name = compute_backend_name(p.backend)
+    if not _kernel_implements(k, p.backend):
+        return "{name}: kernel not implemented"
+    if p.is_device and k.dtype == KernelDtype.Decimal:
+        return "{name}: decimal never runs on a device"
+    if not _dtype_supported(p, k.dtype):
+        return "{name}: lacks {kernel_dtype_name(k.dtype)} (no silent precision reduction)"
+    if p.is_device and p.free_memory_bytes < k.element_count * k.element_bytes:
+        return "{name}: insufficient device memory"
+    ""
+
+fn select_kernel_provider(req: KernelSelectRequest) -> Result<KernelChoice, KernelSelectError>:
+    val k = req.kernel
+    var have_best = false
+    var best_backend = ComputeBackend.NoneBackend
+    var best_ns = 0
+    var best_device = false
+    var rejected = ""
+    if req.allow_cpu:
+        have_best = true
+        best_backend = req.cpu_scalar.backend
+        best_ns = kernel_predicted_ns(req.cpu_scalar, k)
+    else:
+        rejected = "cpu: disallowed by caller"
+    for p in req.accelerators:
+        val why = _ineligible_reason(p, k)
+        if why != "":
+            rejected = if rejected == "": why else: "{rejected}; {why}"
+            continue
+        if not req.allow_cpu and not p.is_device:
+            continue
+        val ns = kernel_predicted_ns(p, k)
+        # Strictly cheaper wins; ties keep the earlier (CPU-first) candidate.
+        if not have_best or ns < best_ns:
+            have_best = true
+            best_backend = p.backend
+            best_ns = ns
+            best_device = p.is_device
+    if not have_best:
+        return Err(KernelSelectError.UnsupportedPrecision("{k.name} {kernel_dtype_name(k.dtype)}: no eligible provider ({rejected})"))
+    if req.deadline_ns > 0 and best_ns > req.deadline_ns:
+        return Err(KernelSelectError.DeadlineUnmet("{k.name}: best {compute_backend_name(best_backend)} predicts {best_ns}ns > deadline {req.deadline_ns}ns"))
+    val kind = if best_device: "device" else: "cpu"
+    Ok(KernelChoice(backend: best_backend, predicted_ns: best_ns, reason: "{kind} {compute_backend_name(best_backend)} lowest predicted {best_ns}ns"))
+
+export KernelDtype, ProviderProfile, KernelDescriptor, KernelSelectRequest, KernelChoice, KernelSelectError
+export kernel_dtype_name, kernel_predicted_ns, select_kernel_provider
