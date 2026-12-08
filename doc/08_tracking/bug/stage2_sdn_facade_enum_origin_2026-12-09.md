@@ -29,3 +29,37 @@ and reached native link, which failed because the deliberately small fixture
 had no runtime source directory. This does not reproduce the full frozen
 closure's failure or establish that the candidate fixes it. The full CLI row
 remains the differential qualification gate.
+
+## Terminal bounded attempt 6
+
+Frozen source `d6e1edd777d2`; actual Stage 2 binary SHA-256
+`11634635f66634cc8f8f56a6a5667d63ddc17f98282b99c747e570e225c53464`.
+Native bootstrap compiled 1,748 modules with zero failures and passed
+its compiler/runtime sanity. The subsequent verification matrix exited 1
+and rejected Stage 2 for progression to Stage 3. The actual full CLI
+reported the same unresolved `SdnValue` in `src/lib/io_runtime.spl`
+despite the explicit enum-origin change (64 HIR claims, zero MIR
+verdicts). The standalone test-runner build returned 0, but its native
+sanity contract was recorded as UNQUALIFIED and the full CLI needed by
+the repository test suites was not built; no suite execution is claimed.
+
+Matrix summary SHA-256
+`2dfb8181047459d2076de02ca2b580e6fa1cb01176dceb27144917625f05db1f`;
+rejection SHA-256
+`6f57ff722a76d7beb0d3513318f3a8b011115142c4f5b3f641752b69afd4e04c`;
+outer log SHA-256
+`53ef83e382374f9830726041c7fc8c543c043d806d4a85b33534d7b5be0f35cf`.
+CLI build status 1 (963 s); runner build status 0 (1414 s), runner artifact
+SHA-256 `185e9f2e2760d5f087a5ccc849fb31adfa9eab0f81bd7186115aba6e5ac15718`.
+The module campaign was explicitly INCOMPLETE (17,509 inventory, seven
+sealed compile results); its unexecuted-count field is not a qualification
+denominator. The compiler bootstrap, interpreter and loader suites report
+UNSUPPORTED/full-cli-artifact-not-built. Overall FAIL.
+
+This ends the sixth and final bounded full bootstrap repair cycle.
+Preserve the admitted Phase 2 diagnostic artifact and runtime capsule; do
+not resume Stage 3 or report an installed SDK. The separate targeted
+worker-sibling signature investigation is a source repair/diagnostic,
+not a new full bootstrap. The prior decimal/parser source repair allowed
+the seed-built Stage 2 compile to proceed but its own executable
+conformance cases still need their dedicated verification.
