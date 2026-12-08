@@ -1834,13 +1834,36 @@ iteration cannot see a wrong free at list end; hold the alias in an outer
     - Tuple payloads are excluded. They are tagged on both sides
       (`encode_enum_tuple_payload_slot_v1`).
     - Methods are excluded. Generic-class methods keep `T` plain and never reach this path.
-  - Open:
-    - a generic-enum parameter (`pick<T>(h: Hold<T>, x: T)`)
-    - a nested slot (`Wrap<T>` keeps a tagged inner `Hold`)
-    - containers of generic-built values
-    - the mirror direction: a concrete `Hold<f64>` matched inside a free body reads as a raw
-      i64 and is int-boxed on return.
   - Spec: `test/01_unit/compiler/50.mir/generic_enum_result_decode_spec.spl`.
+- 2026-12-08 (work/generic-enum-decode2-20261208, TODO 1007): the same decode walks the declared
+  result type. `erased_enum_decode_plan_v1` builds a per-variant table for one concrete instance:
+  a bare-`T` scalar slot, or a nested generic user enum slot (`Wrap<T>.W(h: Hold<T>)`) whose own
+  plan decodes. `emit_erased_enum_rebuild_v1` decodes the inner enum, then rebuilds the outer one.
+  A slot `Hold<T>?` (`WO<T>.W(h: Hold<T>?)`) goes through `emit_erased_option_rebuild_v1`
+  (`rt_is_some` / `rt_unwrap_or_self`, then `Some` is rebuilt). Each rebuilt level costs one
+  `rt_enum_new`.
+  - The admission is unchanged: no parameter carries a generic nominal, so every enum in the
+    result was built by the erased body.
+  - Trap: a self-referential slot (`Nest<T>.More(n: Nest<T>)`) makes the static walk recurse
+    forever. `visiting` holds the enum keys on the walk, so that slot is not walked; the other
+    slots still decode.
+  - Trap: a TOP-LEVEL `Hold<T>?` result is not rebuilt. `if val` types its binder from the
+    declared `Hold<T>` and decodes the payload as a tagged `T`, while `match` reads the
+    rebuilt instance raw, so a rebuild flips `if val` from right to wrong.
+  - Not covered: tuple results (`(Hold<T>, i64)` is a native tuple), array results, and
+    enums inside multi-slot tuple payloads.
+  - Parameter side, open as one item: `pick<T>(h: Hold<T>, x: T)` and the mirror direction.
+    - MIR shape: a free body int-boxes (`rt_value_int_wide`) a single-slot bare-`T` match binder
+      when it is returned or passed to a `T` parameter. That is right only for a raw i64
+      payload.
+    - Tagging the enum argument needs every caller to comply. Callers in a generic context
+      where `T` is unbound, unbound concrete instances and indirect calls cannot, and their
+      raw i64 payloads would flip from right to wrong.
+    - Neither single storage convention closes it:
+      - Always-tagged slots break generic-class methods, which build and match raw.
+      - Converting in the erased body fails because a raw record pointer and a tagged int
+        share tag 000.
+  - Spec: `test/01_unit/compiler/50.mir/generic_enum_nested_result_decode_spec.spl`.
 
 ## 2026-12-07 — large integers in promoted roots are walked as pointers
 
