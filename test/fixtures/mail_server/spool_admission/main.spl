@@ -12,6 +12,15 @@ fn sample() -> MailSpoolAdmissionV1:
             MailSpoolRecipientV1(delivery_id: MailDeliveryIdV1(value: "delivery-b"), recipient: MailRecipientV1(value: "b@example.invalid"))],
         admitted_at: MailDeliveryClockV1(value: 23))
 
+fn maximum() -> MailSpoolAdmissionV1:
+    var record = sample()
+    record.message_id = MailMessageIdV1(value: "maximum")
+    var recipients: [MailSpoolRecipientV1] = []
+    for i in 0..64:
+        recipients.push(MailSpoolRecipientV1(delivery_id: MailDeliveryIdV1(value: "max-" + i.to_text()), recipient: MailRecipientV1(value: "a@example.invalid")))
+    record.recipients = recipients
+    record
+
 fn admit(root: text) -> i64:
     val record = sample()
     val result = mail_spool_admit_v1(root, record)
@@ -27,7 +36,14 @@ fn admit(root: text) -> i64:
     duplicate.recipients = [record.recipients[0], record.recipients[0]]
     if mail_spool_admit_v1(root, duplicate).durable: return 4
     if mail_spool_load_admission_v1(root, duplicate.message_id).is_ok(): return 5
-    print "PASS admitted two recipients atomically, exact replay, conflict and invalid batch refusal"
+    val max_batch = maximum()
+    if not mail_spool_admit_v1(root, max_batch).durable: return 23
+    var excessive = max_batch
+    excessive.message_id = MailMessageIdV1(value: "excessive")
+    excessive.recipients.push(MailSpoolRecipientV1(delivery_id: MailDeliveryIdV1(value: "max-64"), recipient: MailRecipientV1(value: "a@example.invalid")))
+    if mail_spool_admit_v1(root, excessive).durable: return 24
+    if mail_spool_load_admission_v1(root, excessive.message_id).is_ok(): return 25
+    print "PASS admitted 2 and 64 recipients, exact replay, conflict and invalid batch refusal"
     0
 
 fn reopen(root: text) -> i64:
@@ -46,7 +62,11 @@ fn reopen(root: text) -> i64:
         match delivery.state:
             case MailDeliveryStateV1.Pending: pass
             case _: return 15
-    print "PASS reopened raw binary message, exact digest and two initial delivery identities"
+    val max_loaded = mail_spool_load_admission_v1(root, maximum().message_id)
+    if max_loaded.is_err(): return 26
+    val max_records = max_loaded.unwrap().deliveries
+    if max_records.len() != 64 or max_records[63].delivery_id.value != "max-63": return 27
+    print "PASS reopened raw binary message, exact digest and 2/64 initial delivery identities"
     0
 
 fn corrupt(root: text) -> i64:
