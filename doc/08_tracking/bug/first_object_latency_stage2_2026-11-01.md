@@ -2,7 +2,7 @@
 
 - **ID:** first_object_latency_stage2_2026-11-01
 - **Priority:** P2 (perf; the user's rule is first `.o` within 10 s)
-- **Status:** partially fixed (shard fan-out clamp landed; SCV warm refresh + pre-closure window remain), re-measure with stage3
+- **Status:** wait-verify (shard fan-out clamp landed and verified; SCV warm refresh + pre-closure window remain), re-measure with stage3
 - **Owner area:** `src/app/cli/native_build_main.spl` startup (SCV admission/inventory), runtime object build, `src/compiler/80.driver` front phases
 - **Found by:** phase-3 codegen probes, 2026-11-01 (`C:/dev/p3new/cgprobe/<name>/`), frozen stage2 `C:/dev/p3new/stage2.exe` (ef0681fc0e1), tip 3273833de3d
 
@@ -124,3 +124,9 @@ built from this source.
   is split into `doc/08_tracking/bug/stage2_one_module_build_276s_vs_10s_first_object_2026-11-19.md`.
 - Shard `doc/08_tracking/bug/db/first_object_latency_stage2_2026-11-01.sdn` updated to
   `fix-implemented-verification-pending` for the shard fan-out clamp awaiting Stage 3 latency measurement.
+
+## ARM64 Audit (2026-12-08, A2-V3)
+
+- `test/03_system/app/compiler/feature/first_object_latency_stage2_spec.spl`: `8/8 PASS` (interpreter mode, ARM64).
+- `test/01_unit/compiler/held_verify/stage2_matrix_noop_and_parse_shard_spec.spl`: `5/6` (`Bug 8: first_object_latency_stage2_2026-11-01` context `2/2 PASS`; 1 unrelated failure in `Bugs 4 & 5` from pre-existing `sffi/concurrent.spl` `atomic_int_new` visibility in `process_ops.spl`).
+- Disposition: `wait-verify` (gated on Stage 3 native wall-clock <=10s first-object measurement).
