@@ -87,15 +87,16 @@ fn an_unannotated_lambda_accepts_any_caller_argument_type() {
     );
 }
 
-/// A local reassigned to a second lambda with a DIFFERENT signature is
-/// poisoned: propagating either branch's types would be a miscompile, so the
-/// RESULT type stays ANY and the backend falls back. (The parameter slot keeps
-/// the caller's own argument type, which is what the call site really passes.)
+/// A local reassigned to a second lambda with a DIFFERENT signature no longer
+/// reaches MIR: owner decision 2026-12-08 (todo 1110) makes it an E1003 type
+/// mismatch in HIR, so no call site can be given one branch's signature.
 #[test]
-fn conflicting_closures_in_one_local_propagate_nothing() {
-    let types =
-        indirect_call_types("fn test() -> i64:\n    var f = \\x: x * 10\n    f = \\x: x > 1\n    return f(32)\n");
-    assert_eq!(types, vec![(vec![TypeId::I64], TypeId::ANY)]);
+fn conflicting_closures_in_one_local_are_a_type_mismatch() {
+    let source = "fn test() -> i64:\n    var f = \\x: x * 10\n    f = \\x: x > 1\n    return f(32)\n";
+    let ast = simple_parser::Parser::new(source).parse().expect("parse failed");
+    let err = crate::hir::lower(&ast).expect_err("a different-signature lambda must not be written into the local");
+    let err = format!("{err:?}");
+    assert!(err.contains("E1003") && err.contains("type mismatch"), "unexpected error: {err}");
 }
 
 /// The outlined lambda function must DECLARE the type it returns. It used to

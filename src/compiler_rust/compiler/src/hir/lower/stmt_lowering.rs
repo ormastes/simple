@@ -1143,7 +1143,25 @@ impl Lowerer {
                 }
 
                 let target = self.lower_expr(assign_target, ctx)?;
-                let value = self.lower_expr(&assign.value, ctx)?;
+                // A lambda written into a function-typed local takes its
+                // parameter and result types from the local, as a `let` with
+                // an annotation does (todo 1110).
+                let lambda_expected = match (&target.kind, &assign.value) {
+                    (HirExprKind::Local(idx), ast::ast::Expr::Lambda { .. }) => {
+                        let fn_ty = ctx.lambda_local_fn_types.get(idx).copied().unwrap_or(target.ty);
+                        matches!(self.module.types.get(fn_ty), Some(HirType::Function { .. })).then_some(fn_ty)
+                    }
+                    _ => None,
+                };
+                let value = match lambda_expected {
+                    Some(fn_ty) => {
+                        let prev_expected = std::mem::replace(&mut self.expected_target_type, Some(fn_ty));
+                        let lowered = self.lower_expr(&assign.value, ctx);
+                        self.expected_target_type = prev_expected;
+                        lowered?
+                    }
+                    None => self.lower_expr(&assign.value, ctx)?,
+                };
                 self.reject_float_join_for_int_slot(target.ty, &value, "the assignment target")?;
                 self.reject_scalar_into_function_local(&target, &value, ctx)?;
                 // An untyped `var w = []` has no declared element type yet:
@@ -4205,6 +4223,10 @@ impl Lowerer {
     /// typed non-callable, which a function-typed local never is.
     /// Nil stays allowed (it is the optional-callback idiom), and `unsafe`
     /// code and script functions keep the untyped write, as for value joins.
+    ///
+    /// Owner decision 2026-12-08 ("like Rust", todo 1110): the local has ONE
+    /// function type. Writing a function of a different signature (arity,
+    /// parameter or result types) into it is the same E1003 type mismatch.
     fn reject_scalar_into_function_local(
         &self,
         target: &HirExpr,
@@ -4215,12 +4237,36 @@ impl Lowerer {
         let HirExprKind::Local(idx) = target.kind else {
             return Ok(());
         };
-        if !matches!(self.module.types.get(target.ty), Some(HirType::Function { .. })) {
+        let Some((target_params, target_ret)) = self.known_fn_signature(target, ctx) else {
             return Ok(());
-        }
+        };
         let script_fn = crate::hir::lower::lowerer::entry_script_mode() && self.current_function_owner.is_none();
         if ctx.unsafe_depth > 0 || script_fn {
             return Ok(());
+        }
+        let name = ctx.locals.get(idx).map(|l| l.name.as_str()).unwrap_or("<local>");
+        if let Some((params, ret)) = self.known_fn_signature(value, ctx) {
+            let mut visited = std::collections::HashSet::new();
+            let same = params.len() == target_params.len()
+                && params
+                    .iter()
+                    .zip(target_params.iter())
+                    .all(|(&a, &b)| self.hir_types_structurally_equal(a, b, &mut visited, 0))
+                && self.hir_types_structurally_equal(ret, target_ret, &mut visited, 0);
+            if same {
+                return Ok(());
+            }
+            let sig = |params: &[TypeId], ret: TypeId| {
+                let ps: Vec<String> = params.iter().map(|&p| self.join_type_name(p)).collect();
+                format!("fn({}) -> {}", ps.join(", "), self.join_type_name(ret))
+            };
+            return Err(LowerError::Unsupported(format!(
+                "{} type mismatch: `{name}` holds a function `{}` but is assigned a function `{}`; \
+                 a function-valued local keeps one signature",
+                super::error::LOWERING_TYPE_ERROR_TAG,
+                sig(&target_params, target_ret),
+                sig(&params, ret)
+            )));
         }
         // Only a value whose own shape proves it is not a closure: HIR types a
         // lambda, and a local, call or field holding one, with the lambda
@@ -4260,11 +4306,27 @@ impl Lowerer {
             Some(HirType::Array { .. } | HirType::Dict { .. }) => "a collection",
             _ => return Ok(()),
         };
-        let name = ctx.locals.get(idx).map(|l| l.name.as_str()).unwrap_or("<local>");
         Err(LowerError::Unsupported(format!(
             "{} type mismatch: `{name}` holds a function but is assigned {found} value, which is not callable",
             super::error::LOWERING_TYPE_ERROR_TAG
         )))
+    }
+
+    /// The function signature `e` is known to have: its own `Function` type,
+    /// a lambda's parameters and body type, or the recorded function type of
+    /// a lambda-bound local.
+    fn known_fn_signature(&self, e: &HirExpr, ctx: &FunctionContext) -> Option<(Vec<TypeId>, TypeId)> {
+        let ty = match &e.kind {
+            HirExprKind::Lambda { params, body, .. } => {
+                return Some((params.iter().map(|(_, ty)| *ty).collect(), body.ty));
+            }
+            HirExprKind::Local(idx) => ctx.lambda_local_fn_types.get(idx).copied().unwrap_or(e.ty),
+            _ => e.ty,
+        };
+        match self.module.types.get(ty) {
+            Some(HirType::Function { params, ret }) => Some((params.clone(), *ret)),
+            _ => None,
+        }
     }
 
     /// 1. Evaluate the sequence expression and store in a temp

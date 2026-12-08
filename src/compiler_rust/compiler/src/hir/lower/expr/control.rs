@@ -482,7 +482,7 @@ impl Lowerer {
         }
     }
 
-    fn join_type_name(&self, ty: TypeId) -> String {
+    pub(crate) fn join_type_name(&self, ty: TypeId) -> String {
         match self.module.types.get(ty) {
             Some(HirType::Bool) => "bool".to_string(),
             Some(HirType::String) => "text".to_string(),
