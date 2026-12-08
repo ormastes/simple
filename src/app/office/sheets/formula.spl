@@ -20,6 +20,8 @@ use std.math.distributions.{norm_cdf, norm_inv, t_cdf_2t, t_inv, f_cdf, f_inv, b
 use std.math.statistics.{mean, covar_pop, linfit, median, mode_single, large, small, percentile_inc, quartile_inc, steyx, rsq, devsq}
 use std.math.financial.{daycount_frac, coup_prev, coup_next, xnpv_at, depreciation_coeff, amorlinc_period, amordegrc_period}
 use std.common.math.math.{MATH_PI}
+use std.linalg.{gemm, det, inv}
+use std.ndarray.{NDArray, Shape, Index, Float64, make_f64_array}
 use app.office.sheets.math_bridge.{
     excel_sin, excel_cos, excel_tan, excel_atan, excel_asin, excel_acos,
     excel_sinh, excel_cosh, excel_tanh, excel_log, excel_log10, excel_exp,
@@ -8168,17 +8170,12 @@ fn _array_torow(tokens: [text], pos: i32, sheet: Sheet) -> [[text]]:
 # Matrix functions (MMULT / MINVERSE / MUNIT / MDETERM)
 # =========================================================================
 
-# The matrix operations keep every numeric array as a LOCAL flat [f64] indexed
-# as row*cols+col. This avoids two interpreter limitations proven during
-# development: (1) indexing/iterating a `[[text]]` PARAMETER misparses, and
-# (2) variable-indexing an array passed as a parameter reads 0. So each function
-# reads its range into a local grid, flattens into local arrays, and does all
-# math inline on locals — no struct or array parameters cross a call boundary.
-
-fn _mat_abs(v: f64) -> f64:
-    if v < 0.0:
-        return 0.0 - v
-    v
+# Calc owns formula compatibility here — range reading, shape checks, Excel
+# error codes (#VALUE! for a shape mismatch, #NUM! for a singular MINVERSE) and
+# display rounding; the numeric work is delegated to the canonical linalg owner
+# `std.linalg` (nogc_async_mut/linalg, ADR-008): gemm / det / inv over a
+# row-major F64 NDArray. Spill placement and #SPILL! obstruction live in
+# file_formats.recalculate_formula_cells.
 
 fn _mat_snap(v: f64) -> f64:
     """Round to 1e-9 so LU/Gauss-Jordan round-off (e.g. 0.6000000001) prints as
@@ -8191,193 +8188,114 @@ fn _mat_snap(v: f64) -> f64:
         scaled = scaled + 0.5
     scaled.to_i64().to_f64() / 1000000000.0
 
+fn _mat_grid_to_matrix(cells: [[text]]) -> NDArray:
+    """Flatten a rectangular text grid into a row-major F64 NDArray (the linalg
+    owner's matrix type). A ragged grid (rows of different widths) yields an
+    empty array whose rows()/cols() are 0."""
+    val nrows = cells.len()
+    var ncols = 0
+    var first = true
+    var ragged = false
+    var data: [Float64] = []
+    for grow in cells:
+        if first:
+            ncols = grow.len()
+            first = false
+        elif grow.len() != ncols:
+            ragged = true
+        for gcell in grow:
+            data.push(Float64.new(gcell.to_f64()))
+    if ragged:
+        return make_f64_array([], Shape.new([Index.new(0)]))
+    make_f64_array(data, Shape.new([Index.new(nrows.to_i64()), Index.new(ncols.to_i64())]))
+
+fn _mat_matrix_to_grid(m: NDArray) -> [[text]]:
+    """Render a linalg NDArray matrix back into a spill grid of display strings."""
+    var out: [[text]] = []
+    val nr = m.rows().value
+    val nc = m.cols().value
+    var r = 0
+    while r < nr:
+        var row: [text] = []
+        var c = 0
+        while c < nc:
+            row.push(_fmt_num_trim(_mat_snap(m.get_f64_at([Index.new(r), Index.new(c)]).value)))
+            c = c + 1
+        out.push(row)
+        r = r + 1
+    out
+
 fn _eval_mdeterm(tokens: [text], pos: i32, sheet: Sheet) -> EvalResult:
-    """MDETERM(range) -> determinant of a square range via LU decomposition with
-    partial pivoting (det = signed product of pivots; a zero pivot column means
-    the matrix is singular, det = 0). Scalar result routed through the raw-range
-    path so the 2D shape survives the flattened scalar-arg path."""
+    """MDETERM(range) -> determinant of a square range (linalg det, pivoted
+    LU). A non-square range is #VALUE!. Scalar result routed through the
+    raw-range path so the 2D shape survives the flattened scalar-arg path."""
     val cells = _array_read_grid(tokens, pos, sheet)
     var np = pos
     while np < tokens.len() and (tokens.get(np) ?? "") != ")":
         np = np + 1
     if np < tokens.len():
         np = np + 1
-    val nrows = cells.len()
-    if nrows == 0:
-        return EvalResult(value: CellValue.ErrorVal(message: "MDETERM requires a range"), next_pos: np)
-    var ncols = 0
-    for grow in cells:
-        ncols = grow.len()
-    if ncols != nrows:
-        return EvalResult(value: CellValue.ErrorVal(message: "MDETERM requires a square matrix"), next_pos: np)
-    val n = nrows
-    var d: [f64] = []
-    for grow2 in cells:
-        for gcell in grow2:
-            d.push(gcell.to_f64())
-    var det = 1.0
-    var i = 0
-    while i < n:
-        var piv = i
-        var maxv = _mat_abs(d[i * n + i])
-        var r = i + 1
-        while r < n:
-            val v = _mat_abs(d[r * n + i])
-            if v > maxv:
-                maxv = v
-                piv = r
-            r = r + 1
-        if maxv == 0.0:
-            return EvalResult(value: CellValue.NumberVal(value: 0.0), next_pos: np)
-        if piv != i:
-            var c = 0
-            while c < n:
-                val tmp = d[i * n + c]
-                d[i * n + c] = d[piv * n + c]
-                d[piv * n + c] = tmp
-                c = c + 1
-            det = 0.0 - det
-        val pivot = d[i * n + i]
-        det = det * pivot
-        var rr = i + 1
-        while rr < n:
-            val factor = d[rr * n + i] / pivot
-            var cc = i
-            while cc < n:
-                d[rr * n + cc] = d[rr * n + cc] - factor * d[i * n + cc]
-                cc = cc + 1
-            rr = rr + 1
-        i = i + 1
-    EvalResult(value: CellValue.NumberVal(value: _mat_snap(det)), next_pos: np)
+    if cells.len() == 0:
+        return EvalResult(value: CellValue.ErrorVal(message: "#VALUE!: MDETERM requires a range"), next_pos: np)
+    val m = _mat_grid_to_matrix(cells)
+    val n = m.rows().value
+    if n == 0 or n != m.cols().value:
+        return EvalResult(value: CellValue.ErrorVal(message: "#VALUE!: MDETERM requires a square matrix"), next_pos: np)
+    match det(m):
+        case Ok(d):
+            EvalResult(value: CellValue.NumberVal(value: _mat_snap(d.value)), next_pos: np)
+        case Err(_):
+            EvalResult(value: CellValue.ErrorVal(message: "#VALUE!: MDETERM requires a square matrix"), next_pos: np)
 
 fn _array_mmult(tokens: [text], pos: i32, sheet: Sheet) -> [[text]]:
-    """MMULT(range1, range2) -> matrix product. cols(A) must equal rows(B),
-    else a 1x1 #ERR grid."""
+    """MMULT(range1, range2) -> matrix product (linalg gemm, alpha=1 beta=0).
+    cols(A) must equal rows(B), else a 1x1 #VALUE! grid (Excel semantics)."""
     val g1 = _array_read_grid(tokens, pos, sheet)
     if g1.len() == 0:
         return []
     val g2 = _array_read_grid(tokens, pos + 4, sheet)
     if g2.len() == 0:
-        return [["#ERR"]]
-    val arows = g1.len()
-    var acols = 0
-    for r1 in g1:
-        acols = r1.len()
-    var af: [f64] = []
-    for r1b in g1:
-        for c1 in r1b:
-            af.push(c1.to_f64())
-    val brows = g2.len()
-    var bcols = 0
-    for r2 in g2:
-        bcols = r2.len()
-    var bf: [f64] = []
-    for r2b in g2:
-        for c2 in r2b:
-            bf.push(c2.to_f64())
-    if acols != brows or acols == 0:
-        return [["#ERR"]]
-    var out: [[text]] = []
-    var i = 0
-    while i < arows:
-        var row: [text] = []
-        var j = 0
-        while j < bcols:
-            var s = 0.0
-            var k = 0
-            while k < acols:
-                s = s + af[i * acols + k] * bf[k * bcols + j]
-                k = k + 1
-            row.push(_fmt_num_trim(_mat_snap(s)))
-            j = j + 1
-        out.push(row)
-        i = i + 1
-    out
+        return [["#VALUE!"]]
+    val a = _mat_grid_to_matrix(g1)
+    val b = _mat_grid_to_matrix(g2)
+    if a.cols().value == 0 or b.cols().value == 0 or a.cols().value != b.rows().value:
+        return [["#VALUE!"]]
+    # beta = 0, so c0 only fixes the output shape. Built with make_f64_array
+    # because ndarray_generators.zeros is module-private today.
+    val out_rows = a.rows().value
+    val out_cols = b.cols().value
+    var zero_cells: [Float64] = []
+    var zi = 0
+    while zi < out_rows * out_cols:
+        zero_cells.push(Float64.new(0.0))
+        zi = zi + 1
+    val c0 = make_f64_array(zero_cells, Shape.new([Index.new(out_rows), Index.new(out_cols)]))
+    _mat_matrix_to_grid(gemm(Float64.new(1.0), a, b, Float64.new(0.0), c0))
 
 fn _array_minverse(tokens: [text], pos: i32, sheet: Sheet) -> [[text]]:
-    """MINVERSE(range) -> inverse via Gauss-Jordan elimination on [A|I] with
-    partial pivoting; a singular matrix yields a 1x1 #ERR grid."""
+    """MINVERSE(range) -> inverse (linalg inv). A non-square range is
+    #VALUE!; a singular matrix is #NUM! (Excel semantics)."""
     val g = _array_read_grid(tokens, pos, sheet)
     if g.len() == 0:
         return []
-    val n = g.len()
-    var ncols = 0
-    for grow in g:
-        ncols = grow.len()
-    if ncols != n:
-        return [["#ERR"]]
-    val w = 2 * n
-    # Build the augmented [A|I] as a local flat n x 2n array.
-    var a: [f64] = []
-    var rb = 0
-    for grow2 in g:
-        var cb = 0
-        for gcell in grow2:
-            a.push(gcell.to_f64())
-            cb = cb + 1
-        var ci = 0
-        while ci < n:
-            if ci == rb:
-                a.push(1.0)
-            else:
-                a.push(0.0)
-            ci = ci + 1
-        rb = rb + 1
-    var i = 0
-    while i < n:
-        var piv = i
-        var maxv = _mat_abs(a[i * w + i])
-        var rr = i + 1
-        while rr < n:
-            val v = _mat_abs(a[rr * w + i])
-            if v > maxv:
-                maxv = v
-                piv = rr
-            rr = rr + 1
-        if maxv == 0.0:
-            return [["#ERR"]]
-        if piv != i:
-            var c = 0
-            while c < w:
-                val tmp = a[i * w + c]
-                a[i * w + c] = a[piv * w + c]
-                a[piv * w + c] = tmp
-                c = c + 1
-        val pv = a[i * w + i]
-        var cn = 0
-        while cn < w:
-            a[i * w + cn] = a[i * w + cn] / pv
-            cn = cn + 1
-        var er = 0
-        while er < n:
-            if er != i:
-                val f = a[er * w + i]
-                var ec = 0
-                while ec < w:
-                    a[er * w + ec] = a[er * w + ec] - f * a[i * w + ec]
-                    ec = ec + 1
-            er = er + 1
-        i = i + 1
-    var out: [[text]] = []
-    var ro = 0
-    while ro < n:
-        var row: [text] = []
-        var co = n
-        while co < w:
-            row.push(_fmt_num_trim(_mat_snap(a[ro * w + co])))
-            co = co + 1
-        out.push(row)
-        ro = ro + 1
-    out
+    val a = _mat_grid_to_matrix(g)
+    val n = a.rows().value
+    if n == 0 or n != a.cols().value:
+        return [["#VALUE!"]]
+    match inv(a):
+        case Ok(m):
+            _mat_matrix_to_grid(m)
+        case Err(_):
+            [["#NUM!"]]
 
 fn _array_munit(tokens: [text], pos: i32, sheet: Sheet) -> [[text]]:
-    """MUNIT(n) -> the n x n identity matrix."""
+    """MUNIT(n) -> the n x n identity matrix; n < 1 is #VALUE! (Excel)."""
     val a0 = _read_array_num_arg(tokens, pos, sheet)
     if not a0.present:
         return []
     val n = a0.value.to_i64().to_i32()
     if n < 1:
-        return [["#ERR"]]
+        return [["#VALUE!"]]
     var out: [[text]] = []
     var r = 0
     while r < n:

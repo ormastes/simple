@@ -32,6 +32,10 @@
 #
 # Producing a log: the route in prehir_floor_rss_budget.shs; the run may be
 # stopped once the first child prints phase3:hir_typecheck:start.
+# The checkout path moves the result: the same stage2 on the same tree grew
+# 1714 MiB from a 35-character pin path and 1950 MiB from a 40-character one
+# (full CLI; bug record, "the checkout path, not a commit"). Compare a
+# before/after pair only from one path, and state it.
 #
 # Defaults 240 (end) and 360 (high) KiB per source row. The high budget came
 # down from 390 on 2026-12-08 (per-file scratch kept out of the permanent heap,
@@ -285,18 +289,23 @@ selftest() {
   fixture 10000 7271 1 20000 | sed "s/ retained_objs=0\$/ retained_objs=0 swap_kib=0/; /registry:freeze:done/s/swap_kib=0\$/swap_kib=unknown/" > "$d/swapunk"
   fixture 10000 7271 1 20000 | sed "s/ retained_objs=0\$/ retained_objs=0 swap_kib=0/; /registry:freeze:done/s/ swap_kib=0\$//" > "$d/swappart"
   fixture 1377000 7271 1 0 true 347000 > "$d/swapped"
-  # Per-file parse scratch (2026-12-08), first pair of the record:
-  # release 6c1f3b09299 (end +1,956 MiB, freeze peak +2,775 MiB) FAILs,
-  # the same tree with the fix (+1,759 and +2,515 MiB) PASSes. The earlier
-  # path-cap fix run (+1,704, peak +2,759) is over the 360 KiB/row high budget.
-  fixture 2003228 7286 1 2841804 > "$d/aspbase"; fixture 1802056 7286 1 2575484 > "$d/aspfix"
+  # Per-file parse scratch (2026-12-08), from the record:
+  # release 6c1f3b09299 (B3: end +1,956 MiB, freeze peak +2,775 MiB) FAILs;
+  # the same tree with the fix PASSes, judged on its tighter run (F4: end
+  # +1,783 MiB, 20 MiB under the 1,803 MiB end budget, peak +2,502 MiB).
+  fixture 2003228 7286 1 2841804 > "$d/aspbase"; fixture 1825812 7286 1 2562168 > "$d/aspfix"
+  # Pins the 360 KiB/row high budget (2,657 MiB at 7,286 rows): the path-cap
+  # fix run on 099747a0c47 (end +1,704 MiB, peak +2,759 MiB) PASSes the end
+  # budget and FAILs only the high one. Restoring 390 (2,870 MiB) makes it PASS
+  # and this selftest FAIL.
+  fixture 1745516 7286 1 2825296 > "$d/aspcap"
   # Child B starts while child A is in phase 2: A's parse:returned lands in
   # B's process before B's parse:start, then B is cut at 12 GB -> ERROR.
   fixture 10000 7271 2 12000000 | awk 'NR % 2 == 1' | awk '{ a[NR] = $0 } END { print a[1]; print a[2]; print a[3]; print a[6]; print a[5]; print a[7]; print a[8]; print a[9] }' > "$d/overlap"
   v() { verdict "$d/$1" "$per" "$hper" >/dev/null; echo $?; }
   got="fail=$(v fail) pass=$(v pass) small=$(v small) cli=$(v cli) mixed=$(v mixed) nul=$(v nul) cut=$(v cut) tail=$(v tail)"
   got="$got dead=$(v dead) deadn=$(v deadn) deadonly=$(v deadonly) lag=$(v lag) inter=$(v inter) peak=$(v peak) peakok=$(v peakok)"
-  got="$got notok=$(v notok) zero=$(v zero) norss=$(v norss) neg=$(v neg) swapped=$(v swapped) swap=$(v swap) swap0=$(v swap0) swapcut=$(v swapcut) swapunk=$(v swapunk) swappart=$(v swappart) overlap=$(v overlap) missing=$(v missing) aspbase=$(v aspbase) aspfix=$(v aspfix)"
+  got="$got notok=$(v notok) zero=$(v zero) norss=$(v norss) neg=$(v neg) swapped=$(v swapped) swap=$(v swap) swap0=$(v swap0) swapcut=$(v swapcut) swapunk=$(v swapunk) swappart=$(v swappart) overlap=$(v overlap) missing=$(v missing) aspbase=$(v aspbase) aspfix=$(v aspfix) aspcap=$(v aspcap)"
   lagn=$(verdict "$d/lag" "$per" "$hper" | grep -c '^FAIL — [12] process(es) checked, parse-phase RSS growth 2718 MiB (7271 rows) > budget ')
   deadm=$(verdict "$d/deadn" "$per" "$hper" | grep -c '^FAIL — a process that never reached parse:returned .* (unknown rows) > budget ')
   swapm=$(verdict "$d/swap" "$per" "$hper" | grep -c "^ERROR — nothing was checked (.*swap_kib")
@@ -310,10 +319,10 @@ selftest() {
   verdict "$d/pass" 0 "$hper" >/dev/null; zb=$?
   verdict "$d/pass" "$per" x >/dev/null; hb=$?
   rm -rf "$d"
-  want="fail=1 pass=0 small=2 cli=1 mixed=1 nul=1 cut=2 tail=0 dead=1 deadn=1 deadonly=1 lag=1 inter=2 peak=1 peakok=0 notok=2 zero=2 norss=2 neg=2 swapped=2 swap=2 swap0=0 swapcut=2 swapunk=2 swappart=2 overlap=2 missing=2 aspbase=1 aspfix=0"
+  want="fail=1 pass=0 small=2 cli=1 mixed=1 nul=1 cut=2 tail=0 dead=1 deadn=1 deadonly=1 lag=1 inter=2 peak=1 peakok=0 notok=2 zero=2 norss=2 neg=2 swapped=2 swap=2 swap0=0 swapcut=2 swapunk=2 swappart=2 overlap=2 missing=2 aspbase=1 aspfix=0 aspcap=1"
   if [ "$got" = "$want" ] && [ "$lagn" -eq 1 ] && [ "$deadm" -eq 1 ] && [ "$interm" -eq 1 ] && [ "$unkm" -eq 1 ] && [ "$partm" -eq 1 ] && [ "$swapm" -eq 1 ] && [ "$oldn" -eq 1 ] && [ "$newn" -eq 0 ] && [ "$peakm" -eq 1 ] &&
       [ $b -eq 2 ] && [ $zb -eq 2 ] && [ $hb -eq 2 ]; then
-    echo "selftest PASS — 32 fixture(s)"; return 0
+    echo "selftest PASS — 33 fixture(s)"; return 0
   fi
   echo "selftest FAIL — $got (want $want) lag=$lagn deadn=$deadm inter=$interm peak=$peakm badbudget=$b zerobudget=$zb badhigh=$hb"; return 2
 }

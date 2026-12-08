@@ -1,8 +1,12 @@
 # FTS Tokenizer — converts text to lowercase tokens, filters stop words.
+# Non-ASCII input is NFC-normalized and case-folded with the shared UCD-17
+# tables (std.common.search.generated); CJK runs become overlapping bigrams.
 #
 # Exports: FtsToken, fts_tokenize, fts_tokenize_raw
 
 use std.io_runtime
+use std.common.encoding.utf8.{text_codepoints, char_from_codepoint}
+use std.common.search.generated.unicode_17_0_0.{unicode_is_token_code_point, unicode_normalize_nfc, unicode_default_lowercase}
 
 # ── Stop words ─────────────────────────────────────────────────────────────────
 
@@ -58,7 +62,58 @@ struct FtsToken:
 
 # ── Tokenize (raw — no stop-word filtering) ────────────────────────────────────
 
+fn _is_cjk(cp: i64) -> bool:
+    # Hiragana/Katakana, CJK Ext A, CJK Unified, Hangul syllables,
+    # CJK compatibility ideographs, supplementary ideograph planes.
+    (cp >= 0x3040 and cp <= 0x30FF) or (cp >= 0x3400 and cp <= 0x4DBF) or
+        (cp >= 0x4E00 and cp <= 0x9FFF) or (cp >= 0xAC00 and cp <= 0xD7AF) or
+        (cp >= 0xF900 and cp <= 0xFAFF) or (cp >= 0x20000 and cp <= 0x3FFFF)
+
+fn _push_cjk_run(tokens: [text], run: [text]) -> [text]:
+    var out = tokens
+    if run.len() == 1:
+        out.push(run[0])
+    var j = 0
+    while j + 1 < run.len():
+        out.push(run[j] + run[j + 1])
+        j = j + 1
+    out
+
+fn _tokenize_unicode(input: text) -> [text]:
+    val norm = unicode_normalize_nfc(unicode_default_lowercase(unicode_normalize_nfc(input)))
+    val cps = text_codepoints(norm)
+    var tokens: [text] = []
+    var word: [text] = []
+    var run: [text] = []
+    var i = 0
+    while i <= cps.len():
+        var cp: i64 = -1
+        if i < cps.len():
+            cp = cps[i]
+        if cp >= 0 and _is_cjk(cp):
+            if word.len() > 0:
+                tokens.push(word.join(""))
+                word = []
+            run.push(char_from_codepoint(cp))
+        elif cp >= 0 and unicode_is_token_code_point(cp):
+            if run.len() > 0:
+                tokens = _push_cjk_run(tokens, run)
+                run = []
+            word.push(char_from_codepoint(cp))
+        else:
+            if word.len() > 0:
+                tokens.push(word.join(""))
+                word = []
+            if run.len() > 0:
+                tokens = _push_cjk_run(tokens, run)
+                run = []
+        i = i + 1
+    tokens
+
 fn fts_tokenize_raw(input: text) -> [text]:
+    for cp in text_codepoints(input):
+        if cp >= 128:
+            return _tokenize_unicode(input)
     val lowered = input.to_lower()
     var tokens: [text] = []
     var current: text = ""

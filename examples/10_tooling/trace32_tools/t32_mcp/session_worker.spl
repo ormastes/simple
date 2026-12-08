@@ -1,5 +1,7 @@
 # T32 session worker (M4). W5: AREA read cursor.
 # design: doc/05_design/app/t32_session_worker/design.md
+use .session_state.{MCP_T32_SESSIONS, t32_session_owner_incarnation}
+use .session_identity.{T32SessionIdCheck, t32_session_id_check}
 
 # Advance the AREA read cursor by the captured line count, only on status OK.
 fn t32_area_cursor_advance(cursor: i64, stdout: text, rc: i64) -> i64:
@@ -14,4 +16,139 @@ fn t32_area_cursor_advance(cursor: i64, stdout: text, rc: i64) -> i64:
 fn t32_area_setup_ready(create_rc: i64, select_rc: i64) -> bool:
     create_rc == 0 and select_rc == 0
 
-export t32_area_cursor_advance, t32_area_setup_ready
+# TRACE32 session worker: op binding (W2).
+# Design: doc/05_design/app/t32_session_worker/design.md. An op takes session
+# and core ONCE at entry; later core switches by other clients are not seen.
+
+
+pub struct T32OpBinding:
+    session_id: text
+    core: text
+    incarnation: i64
+
+# Snapshot of (session, core) for one op. `owner_incarnation` is the
+# incarnation the caller believes owns the session.
+pub fn t32_bind_op(session_id: text, core: text, owner_incarnation: i64) -> Result<T32OpBinding, text>:
+    var live_ids: [text] = []
+    for s in MCP_T32_SESSIONS:
+        live_ids.push(s.id)
+    val check = t32_session_id_check(session_id, owner_incarnation, live_ids)
+    match check:
+        T32SessionIdCheck.Live:
+            pass
+        T32SessionIdCheck.Stale(_, _):
+            return Err("owner_lost: session {session_id} belongs to another owner incarnation")
+        T32SessionIdCheck.NotFound:
+            return Err("not_found: session {session_id}")
+        T32SessionIdCheck.Malformed:
+            return Err("not_found: malformed session id {session_id}")
+    for s in MCP_T32_SESSIONS:
+        if s.id == session_id:
+            if s.cores.len() == 0:
+                if core == "":
+                    return Ok(T32OpBinding(session_id: session_id, core: core, incarnation: owner_incarnation))
+                return Err("wrong_core: session {session_id} has no core list, got {core}")
+            for c in s.cores:
+                if c.core_id == core:
+                    return Ok(T32OpBinding(session_id: session_id, core: core, incarnation: owner_incarnation))
+            return Err("wrong_core: {core} not in session {session_id}")
+    Err("not_found: session {session_id}")
+
+# T32 session worker (M4): lifecycle ops (W3).
+# Design: doc/05_design/app/t32_session_worker/design.md
+# Pure module: target commands go through the injected exec seam
+# fn(text) -> (text, i64), same shape as bridge_exec.
+
+pub enum T32WorkerOp:
+    Select
+    Continue
+    Close
+    Detach
+    Reset
+    Observe
+
+pub fn t32_lifecycle_verb(op: T32WorkerOp) -> text:
+    match op:
+        T32WorkerOp.Select: "core.select"
+        T32WorkerOp.Continue: "go"
+        T32WorkerOp.Close: "session.close"
+        T32WorkerOp.Detach: "session.detach"
+        T32WorkerOp.Reset: "system.reset"
+        T32WorkerOp.Observe: "observe"
+
+# Run a lifecycle op. Close releases the lease only (no target command).
+# Reset needs yes, and in agent mode also an explicit policy allowance.
+pub fn t32_lifecycle_run(op: T32WorkerOp, yes: bool, agent_mode: bool, policy_allows_reset: bool, exec: fn(text) -> (text, i64)) -> Result<text, text>:
+    match op:
+        T32WorkerOp.Close:
+            Ok("lease released")
+        T32WorkerOp.Detach:
+            val r = exec("SYStem.Mode NoDebug")
+            if r.1 != 0:
+                return Err("detach failed: " + r.0)
+            Ok("SYStem.Mode NoDebug; lease released")
+        T32WorkerOp.Reset:
+            if not yes:
+                return Err("reset requires --yes")
+            if agent_mode and not policy_allows_reset:
+                return Err("reset refused in agent mode: no policy allows it")
+            val r = exec("SYStem.Up")
+            if r.1 != 0:
+                return Err("reset failed: " + r.0)
+            Ok("SYStem.Up")
+        T32WorkerOp.Continue:
+            val r = exec("Go")
+            if r.1 != 0:
+                return Err("continue failed: " + r.0)
+            Ok("go")
+        _:
+            Err("op has no lifecycle action: " + t32_lifecycle_verb(op))
+pub enum T32ObservationState:
+    JobRunning
+    JobFinished
+    TargetHalted
+    ProbeDisconnected
+
+pub struct T32Observation:
+    state: T32ObservationState
+    detail: text
+    stop_generation_delta: i64
+
+pub fn t32_observation_state_name(state: T32ObservationState) -> text:
+    match state:
+        T32ObservationState.JobRunning: "job_running"
+        T32ObservationState.JobFinished: "job_finished"
+        T32ObservationState.TargetHalted: "target_halted"
+        T32ObservationState.ProbeDisconnected: "probe_disconnected"
+
+fn t32_eval_flag(exec: fn(text) -> (text, i64), expr: text) -> Result<bool, text>:
+    val r = exec("EVAL " + expr)
+    if r.1 != 0:
+        return Err(expr + " failed rc=" + str(r.1) + ": " + r.0.trim())
+    val v = r.0.trim()
+    if v == "1":
+        return Ok(true)
+    if v == "0":
+        return Ok(false)
+    Err(expr + " unparseable: " + v)
+
+# Order: PING, PRACTICE.STATE(), STATE.RUN(). A failed PING is an Ok
+# ProbeDisconnected observation (never "running"); a failed state query is Err.
+pub fn t32_observe_with_exec(op: T32WorkerOp, core: text, exec: fn(text) -> (text, i64)) -> Result<T32Observation, text>:
+    var is_close = false
+    match op:
+        T32WorkerOp.Close: is_close = true
+        _: is_close = false
+    if is_close:
+        return Ok(T32Observation(state: T32ObservationState.JobFinished, detail: "lease released core=" + core, stop_generation_delta: 0))
+    val ping = exec("PING")
+    if ping.1 != 0:
+        return Ok(T32Observation(state: T32ObservationState.ProbeDisconnected, detail: "probe disconnected: " + ping.0.trim(), stop_generation_delta: 0))
+    val job_running = t32_eval_flag(exec, "PRACTICE.STATE()")?
+    val target_running = t32_eval_flag(exec, "STATE.RUN()")?
+    if not target_running:
+        return Ok(T32Observation(state: T32ObservationState.TargetHalted, detail: "halted core=" + core, stop_generation_delta: 1))
+    if job_running:
+        return Ok(T32Observation(state: T32ObservationState.JobRunning, detail: "practice running", stop_generation_delta: 0))
+    Ok(T32Observation(state: T32ObservationState.JobFinished, detail: "practice finished", stop_generation_delta: 0))
+export T32OpBinding, t32_bind_op, t32_area_cursor_advance, t32_area_setup_ready, T32WorkerOp, t32_lifecycle_verb, t32_lifecycle_run, T32ObservationState, T32Observation, t32_observation_state_name, t32_observe_with_exec

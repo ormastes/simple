@@ -1,0 +1,75 @@
+"""
+## Purpose and audience
+Acceptance oracles for capability `text_rope` of the universal software plan
+(§2.3 document and text engine): the existing svim piece table
+`src/app/svim/_SvimCore/model.spl` (`PieceTable`) plus its line index
+`_svim_compute_line_starts` in `src/app/svim/_SvimCore/text_ops.spl`.
+Audience: an engineer looking for the canonical editable-text buffer, who must
+trust that insert, delete and line indexing are correct on UTF-8 text before
+reusing it instead of writing a second rope.
+## Operator workflow
+bin/simple test test/01_unit/app/svim/text_rope_piece_table_spec.spl
+## Compatibility and limitations
+Offsets are character offsets (`text.len()` / `text.slice` units), so a
+multibyte code point counts as one position. Out-of-range edits are clamped,
+never rejected with an error. No performance claim: piece lookup is linear.
+## Verification guidance and troubleshooting
+A failure names the operation and the expected text. A move of the piece table
+means updating the `text_rope` row in `config/api/capability_owners.sdn`.
+"""
+# doc-path: doc/03_plan/app/universal_platform/simple_universal_software_infrastructure_plan_2026-12-08.md
+# Lifecycle: doc/03_plan/app/universal_platform/simple_universal_software_infrastructure_plan_2026-12-08.md
+# @manual_section: text-rope
+
+use std.spec.*
+use app.svim.core.{PieceTable}
+use app.svim._SvimCore.text_ops.{_svim_compute_line_starts}
+
+describe "text_rope piece table (svim PieceTable)":
+
+    it "inserts into the middle of UTF-8 text at a character offset":
+        # @req REQ-UAK-DOC-001
+        step("Load a buffer holding multibyte text")
+        var table = PieceTable.from_text("héllo wörld")
+        step("Insert a multibyte word after the first word")
+        table.insert(5, " ✓")
+        # @capture(statistics): resulting text and character length
+        step("Verify the text and the character length")
+        expect(table.to_text()).to_equal("héllo ✓ wörld")
+        expect(table.len()).to_equal(13)  # oracle: 11 chars + 2 inserted ("héllo wörld" is 11 code points)
+
+    it "deletes a character range spanning original and added pieces":
+        # @req REQ-UAK-DOC-002
+        step("Load text and insert a multibyte run")
+        var table = PieceTable.from_text("añb")
+        table.insert(2, "日本")
+        step("Delete across the piece boundary")
+        table.delete(1, 3)
+        # @capture(statistics): text after a cross-piece delete
+        step("Verify only the selected characters were removed")
+        expect(table.to_text()).to_equal("a本b")
+        expect(table.len()).to_equal(3)  # oracle: "añ日本b" is 5 chars, minus the 2 deleted
+
+    it "indexes line starts of edited multiline UTF-8 text":
+        # @req REQ-UAK-DOC-003
+        step("Build multiline text through edits")
+        var table = PieceTable.from_text("ä\nß")
+        table.insert(3, "\nü")
+        step("Compute the line index of the result")
+        val starts = _svim_compute_line_starts(table.to_text())
+        # @capture(statistics): line count and line start offsets
+        step("Verify line count and each line start")
+        expect(starts.len()).to_equal(3)  # oracle: "ä\nß\nü" has two newlines, so three lines
+        expect(starts[1]).to_equal(2)  # oracle: line 2 starts after "ä" and "\n" (2 chars)
+        expect(starts[2]).to_equal(4)  # oracle: line 3 starts after "ä\nß\n" (4 chars)
+
+    it "leaves text unchanged when a delete lies entirely out of range":
+        # @req REQ-UAK-DOC-004
+        step("Load a short multibyte buffer")
+        var table = PieceTable.from_text("añb")
+        step("Delete a range starting past the end")
+        table.delete(10, 50)
+        # @capture(statistics): text and length after the out-of-range delete
+        step("Verify the delete was a no-op")
+        expect(table.to_text()).to_equal("añb")
+        expect(table.len()).to_equal(3)  # oracle: "añb" is 3 code points, untouched

@@ -68,6 +68,11 @@ fn registry_problems(src: text) -> [text]:
         if r.status == "owned":
             if r.owner == "-" or not file_exists(r.owner):
                 problems = problems + [r.id + ": owner missing " + r.owner]
+            for c in r.candidates:
+                if c == r.owner:
+                    problems = problems + [r.id + ": owner listed as non-owner candidate"]
+                elif not file_exists(c):
+                    problems = problems + [r.id + ": candidate missing " + c]
         elif r.status == "duplicate_candidates":
             if r.owner != "-":
                 problems = problems + [r.id + ": undecided row names an owner"]
@@ -95,30 +100,43 @@ describe "Capability-owner registry (WP-00)":
         step("Check every row against the ownership rules and the filesystem")
         expect(registry_problems(src)).to_equal([])
 
-    it "lists the duplicate owners and gaps WP-00 must resolve":
+    it "records the ADR-008 owner for each former tier duplicate and former gap":
         # @req REQ-UAK-WP00-002
         step("Read the registry rows")
         val rows = registry_rows(file_read(registry_path))
-        var dup_ids: [text] = []
+        var decided: [text] = []
+        var owned_ids: [text] = []
         var gap_ids: [text] = []
         for r in rows:
-            if r.status == "duplicate_candidates":
-                dup_ids = dup_ids + [r.id]
+            if r.status == "owned" and file_exists(r.owner) and r.candidates.len() > 0:
+                decided = decided + [r.id + " -> " + r.owner]
+            if r.status == "owned":
+                owned_ids = owned_ids + [r.id]
             if r.status == "gap":
                 gap_ids = gap_ids + [r.id]
-        # @capture(statistics): ids of undecided and missing capabilities
-        step("Verify the known tier duplicates and missing engines are tracked")
-        expect(dup_ids).to_contain("linalg")
-        expect(dup_ids).to_contain("text_layout")
-        expect(gap_ids).to_contain("text_rope")
-        expect(gap_ids).to_contain("collaboration_sync")
+        # @capture(statistics): decided owners with recorded non-owners, and missing capabilities
+        step("Verify each former tier duplicate is owned by the ADR-008 owner")
+        expect(decided).to_contain("linalg -> src/lib/nogc_async_mut/linalg")
+        expect(decided).to_contain("text_layout -> src/lib/nogc_sync_mut/text_layout")
+        expect(decided).to_contain("render_2d -> src/lib/gc_async_mut/gpu/engine2d")
+        expect(decided).to_contain("animation_timeline -> src/lib/nogc_async_mut/engine/animation/timeline.spl")
+        step("Verify text_rope resolved to the existing svim piece table, not a gap")
+        expect(owned_ids).to_contain("text_rope")
+        expect(gap_ids.contains("text_rope")).to_equal(false)
+        step("Verify the three former gaps resolved to the existing engines ADR-008 records")
+        expect(decided).to_contain("collaboration_sync -> src/lib/scv/db_reducer.spl")
+        expect(decided).to_contain("audio_dsp_graph -> src/lib/nogc_async_mut/engine/audio/bus.spl")
+        expect(decided).to_contain("business_journal -> src/lib/nogc_sync_mut/enterprise_gl/gl.spl")
+        expect(gap_ids).to_equal([])
 
-    it "rejects a registry with a repeated id and a nonexistent owner path":
+    it "rejects a registry with a repeated id, a nonexistent path, or an owner listed as its own non-owner":
         # @req REQ-UAK-WP00-003
         step("Build a registry that repeats an id and points at a missing path")
-        val bad = "capabilities |id, status, owner, candidates, evidence|\n    a, owned, \"src/lib/common/sdn\", \"-\", D1\n    a, owned, \"src/no/such/owner.spl\", \"-\", D1\n"
+        val bad = "capabilities |id, status, owner, candidates, evidence|\n    a, owned, \"src/lib/common/sdn\", \"-\", D1\n    a, owned, \"src/no/such/owner.spl\", \"-\", D1\n    b, owned, \"src/lib/common/sdn\", \"src/lib/common/sdn;src/no/such/variant\", D1\n"
         val problems = registry_problems(bad)
         # @capture(statistics): rule violations reported for the broken registry
-        step("Verify both violations are reported by name")
+        step("Verify every violation is reported by name")
         expect(problems).to_contain("duplicate id a")
         expect(problems).to_contain("a: owner missing src/no/such/owner.spl")
+        expect(problems).to_contain("b: owner listed as non-owner candidate")
+        expect(problems).to_contain("b: candidate missing src/no/such/variant")

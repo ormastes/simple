@@ -284,8 +284,8 @@ fn ctrl_wiki_show_backlinks(ctrl: mut EditorController) -> EditorAction:
         ctrl.status_msg = "no markdown note open"
         return EditorAction(redraw: true, quit: false, status_msg: ctrl.status_msg)
     ctrl.wiki_property_vault_root = _editor_dirname(doc.path())
-    val index = ctrl_wiki_index_open_documents(ctrl)
-    ctrl.wiki_panel = wiki_panel_from_backlinks(md_wiki_backlinks(index, doc.path()))
+    val graph = ctrl_wiki_link_graph_sync(ctrl)
+    ctrl.wiki_panel = wiki_panel_from_backlinks(graph.backlinks(doc.path()))
     ctrl_show_wiki_panel(ctrl, "wiki backlinks panel")
     EditorAction(redraw: true, quit: false, status_msg: ctrl.status_msg)
 
@@ -468,7 +468,34 @@ fn ctrl_wiki_quick_switch(ctrl: mut EditorController, query: text) -> EditorActi
     ctrl_show_wiki_panel(ctrl, "wiki quick switch panel")
     EditorAction(redraw: true, quit: false, status_msg: ctrl.status_msg)
 
+# One link graph per controller: built from the full document set the first
+# time it is needed (workspace open), then kept current per action by
+# re-parsing only notes whose text changed (save/edit), removing notes that
+# left the set (delete) and adding new paths (rename = remove + add).
+fn ctrl_wiki_link_graph_sync(ctrl: mut EditorController) -> MdWikiLinkGraph:
+    val docs = ctrl_wiki_open_documents(ctrl)
+    if not ctrl.wiki_link_graph_ready:
+        ctrl.wiki_link_graph = MdWikiLinkGraph.build(docs)
+        ctrl.wiki_link_graph_ready = true
+        return ctrl.wiki_link_graph
+    var graph = ctrl.wiki_link_graph
+    var gone: [text] = []
+    for known in graph.documents:
+        if not _editor_wiki_docs_has_path(docs, known.path):
+            gone.push(known.path)
+    for path in gone:
+        graph.remove_note(path)
+    for doc in docs:
+        val pos = graph.doc_position(doc.path)
+        if pos < 0 or graph.documents[pos].content != doc.content:
+            graph.update_note(doc.path, doc.content)
+    ctrl.wiki_link_graph = graph
+    graph
+
 fn ctrl_wiki_index_open_documents(ctrl: mut EditorController) -> MdWikiIndex:
+    md_wiki_index_documents(ctrl_wiki_open_documents(ctrl))
+
+fn ctrl_wiki_open_documents(ctrl: mut EditorController) -> [MdWikiDocument]:
     var docs: [MdWikiDocument] = []
     for doc in ctrl.session.documents:
         if doc.language_id == "markdown":
@@ -478,7 +505,7 @@ fn ctrl_wiki_index_open_documents(ctrl: mut EditorController) -> MdWikiIndex:
         for vault_doc in ctrl.vault_search_index.documents:
             if not _editor_wiki_docs_has_path(docs, vault_doc.path):
                 docs.push(vault_doc)
-    md_wiki_index_documents(docs)
+    docs
 
 fn ctrl_wiki_vault_search(ctrl: mut EditorController, payload: text) -> EditorAction:
     val root = _editor_payload_part(payload, 0)
