@@ -129,9 +129,19 @@ Verification:
 
 ## Resolved 2026-12-08 (app lane)
 The runtime half landed as `rt_tls_client_upgrade_tcp` behind
-`std.nogc_sync_mut.io.tls_sffi.tls_upgrade_tcp`. `mail_send` on 587 now runs
+`std.nogc_sync_mut.io.tls_sffi.tls_upgrade_tcp` (and re-exported on `app.io.tls_sffi` / `app.io.tls_ffi`). `mail_send` on 587 now runs
 EHLO -> STARTTLS -> 220 -> in-place upgrade -> EHLO -> AUTH via
-`SmtpSubmitState` (src/app/llm_caret/infra_mail_starttls.spl) and never sends
-AUTH before the upgrade. Spec:
-test/01_unit/app/llm_caret/infra_mail_submission_starttls_spec.spl. IMAP
-STARTTLS on 143 is still not wired in infra_mail.
+`SmtpSubmitState` (`src/app/llm_caret/infra_mail_starttls.spl` + `infra_mail.spl`) and never sends
+AUTH before the upgrade. `mail_list` / `mail_read` on IMAP 143 now also run
+CAPABILITY -> STARTTLS -> OK -> in-place upgrade -> CAPABILITY -> LOGIN via
+`ImapLoginState` (`_imap_starttls_login` in `src/app/llm_caret/infra_mail.spl`)
+and never send LOGIN before the upgrade.
+
+Verification (2026-12-08, ARM64 Linux):
+- `cc -fsyntax-only -Isrc/runtime src/runtime/runtime_https_openssl_core.c`: 0 errors.
+- `test/01_unit/lib/nogc_sync_mut/io/tls_upgrade_tcp_spec.spl` (`--mode=interpreter`): `3 total, 3 passed, 0 failed`.
+- `test/01_unit/app/llm_caret/infra_mail_submission_starttls_spec.spl` (`--mode=interpreter`): `4 total, 4 passed, 0 failed`.
+- `test/01_unit/app/llm_caret/infra_mail_imap_starttls_spec.spl` (`--mode=interpreter`): `8 total, 8 passed, 0 failed`.
+- `test/01_unit/app/llm_caret/infra_mail_starttls_spec.spl` (`--mode=interpreter`): `8 total, 8 passed, 0 failed`.
+- `test/01_unit/app/llm_caret/infra_mail_timeout_spec.spl` (`--mode=interpreter`): `3 total, 3 passed, 0 failed`.
+- Status: `fixed`.

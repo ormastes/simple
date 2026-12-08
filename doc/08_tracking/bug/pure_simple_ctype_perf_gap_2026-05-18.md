@@ -593,3 +593,16 @@ backend static-data and branch codegen, as recorded above.
 
 - Re-verified `test/01_unit/lib/common/ctype_spec.spl` via `bin/local/simple --mode=interpreter`: `9 total, 9 passed, 0 failed`.
 - `src/lib/common/ctype.spl` still uses direct range checks; remaining Cranelift AOT inlining and static-LUT checksum work stays `open`.
+
+## Update 2026-12-08 (pure-Simple fast-path optimization & exhaustive parity)
+
+- Optimized `src/lib/common/ctype.spl` (`alpha`/`is_alpha` via `(ch | 32) >= 97 and (ch | 32) <= 122`, `alnum`/`is_alnum` via `((ch | 32) >= 97 and (ch | 32) <= 122) or (ch >= 48 and ch <= 57)`, `xdigit`/`is_xdigit` via `(ch >= 48 and ch <= 57) or ((ch | 32) >= 97 and (ch | 32) <= 102)`, and `space`/`is_space` via `ch == 32 or (ch >= 9 and ch <= 13)`). Kept leaf range checks (`digit`, `upper`, `lower`, `to_lower`, `to_upper`) without module-level array LUTs due to the interpreter nil-array and native static-data checksum bugs.
+- Measured JIT (`bin/local/simple run test/05_perf/ctype/bench_ctype.spl`, 1000x128) on ARM64 Linux:
+  - `is_alpha`: `442,906 -> 766,467 ops/ms` (checksum `52000`)
+  - `is_alnum`: `369,942 -> 462,093 ops/ms` (checksum `62000`)
+  - `is_xdigit`: `357,541 -> 467,153 ops/ms` (checksum `22000`)
+  - `is_space`: `314,496 -> 500,000 ops/ms` (checksum `6000`)
+- Verified specs (`--mode=interpreter`):
+  - `test/01_unit/lib/common/ctype_spec.spl`: `10 total, 10 passed, 0 failed` (expanded with exhaustive `0..255` and out-of-range boundary parity across all 16 functions).
+  - `test/05_perf/ctype/ctype_fast_path_spec.spl`: `2 total, 2 passed, 0 failed`.
+- Status stays `open`: native Cranelift AOT vs C `-O2` `0.50x` floor and cross-module static-data LUT native checksum defect remain Rust backend work in `src/compiler_rust/`.

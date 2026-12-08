@@ -2,14 +2,16 @@
 
 use std.sffi.cli_args.{cli_get_args}
 use app.io.cli_ops.{cli_current_exe_path}
-use app.io.process_ops.{process_run_bounded}
+use app.io.process_ops.{process_run_bounded, process_spawn_async, process_wait}
+use std.nogc_sync_mut.io.process_ops.{process_spawn_session, process_kill_tree, process_kill_tree_support}
 use std.test_runner.test_runner_types.{TEST_OUTPUT_CAPTURE_BYTES}
-use app.test_daemon.light_protocol.{light_lock_claim, light_lock_release, light_atomic_publish, LIGHT_REQUEST_ENVIRONMENT_REROUTE_CODE, LIGHT_REQUEST_ENVIRONMENT_REROUTE_MARKER, light_request_deadline, light_request_parse_v2, light_request_matches_daemon_v2, timeout_verdict_line, has_verdict_line, exit_code_reason, light_request_inflight_path, light_request_is_pollable}
+use app.test_daemon.light_protocol.{light_lock_claim, light_lock_release, light_atomic_publish, LIGHT_REQUEST_ENVIRONMENT_REROUTE_CODE, LIGHT_REQUEST_ENVIRONMENT_REROUTE_MARKER, light_request_deadline, light_request_parse_v2, light_request_matches_daemon_v2, timeout_verdict_line, has_verdict_line, exit_code_reason, light_request_inflight_path, light_request_is_pollable, light_daemon_resolve_worker_limit, light_daemon_collect_claimable}
 use app.test_daemon.environment_identity.{test_daemon_environment_identity_v1}
 use app.test_daemon.worker_cache.{
-    WORKER_CACHE_DIR, WORKER_SOURCE_PATH, WorkerExitClass, WorkerLaunchKind,
-    WorkerSmfProbeStatus, worker_cache_build_args, worker_cache_classify_failure,
-    worker_cache_default_deps, worker_cache_poison, worker_cache_resolve_or_compile
+    WORKER_CACHE_DIR, WORKER_SOURCE_PATH, WorkerCacheTarget, WorkerExitClass,
+    WorkerLaunchKind, WorkerSmfProbeStatus, worker_cache_build_args,
+    worker_cache_classify_failure, worker_cache_default_deps, worker_cache_poison,
+    worker_cache_resolve_or_compile
 }
 
 use std.io_runtime.{dir_create_all}
@@ -39,6 +41,7 @@ fn atomic_write_text(path: text, content: text) -> bool:
 val LIGHT_DAEMON_DIR: text = ".build/test_daemon_light"
 val LIGHT_REQ_DIR: text = ".build/test_daemon_light/requests"
 val LIGHT_RESP_DIR: text = ".build/test_daemon_light/responses"
+val LIGHT_WORK_DIR: text = ".build/test_daemon_light/work"
 val LIGHT_LOCK: text = ".build/test_daemon_light/daemon.lock"
 val LIGHT_STOP: text = ".build/test_daemon_light/stop"
 # Wakeup sequence for the idle poll loop. A client bumps this file (atomic
@@ -153,73 +156,113 @@ fn ensure_dirs():
     dir_create_all(LIGHT_DAEMON_DIR)
     dir_create_all(LIGHT_REQ_DIR)
     dir_create_all(LIGHT_RESP_DIR)
+    dir_create_all(LIGHT_WORK_DIR)
 
-fn response_path(name: text) -> text:
-    "{LIGHT_RESP_DIR}/{basename(name)}.resp"
+struct LightWorker:
+    name: text
+    req_path: text
+    inflight_path: text
+    test_path: text
+    pid: i64
+    stdout_path: text
+    stderr_path: text
+    started_micros: i64
+    timeout_ms: i64
+    timeout_secs: i64
+    worker_target: WorkerCacheTarget
+    retried_source: bool
 
-fn basename(path: text) -> text:
-    val parts = path.split("/")
-    if parts.len() == 0:
-        return path
-    parts[parts.len() - 1]
+var _worker_seq: i64 = 0
 
-fn handle_request(binary: text, name: text, environment_digest: text,
-        daemon_generation: text):
+fn _worker_capture_paths() -> (text, text):
+    _worker_seq = _worker_seq + 1
+    val stem = "{LIGHT_WORK_DIR}/w_{getpid()}_{_worker_seq}"
+    ("{stem}.out", "{stem}.err")
+
+fn _cleanup_capture_files(stdout_path: text, stderr_path: text):
+    file_delete(stdout_path)
+    file_delete(stderr_path)
+
+fn _spawn_worker_process(binary: text, launch_args: [text], stdout_path: text,
+        stderr_path: text) -> i64:
+    val script = "out=$1; err=$2; shift 2; exec \"$@\" >\"$out\" 2>\"$err\""
+    var shell_args = ["-c", script, "light-worker", stdout_path, stderr_path, binary]
+    for arg in launch_args:
+        shell_args.push(arg)
+    val previous_child_marker = enter_daemon_child_env()
+    val under_bootstrap_guard = (env_get("SIMPLE_BOOTSTRAP_SESSION_ID") ?? "") != "" or (env_get("SIMPLE_BOOTSTRAP_SESSION_EXEC") ?? "") != ""
+    val support: Result<(), text> = if under_bootstrap_guard: Err("bootstrap guard") else: process_kill_tree_support()
+    var pid: i64 = -1
+    match support:
+        case Ok(_):
+            match process_spawn_session("/bin/sh", shell_args):
+                case Ok(spawned_pid):
+                    pid = spawned_pid
+                case Err(_):
+                    pid = -1
+        case Err(_):
+            pid = process_spawn_async("/bin/sh", shell_args)
+    restore_daemon_child_env(previous_child_marker)
+    pid
+
+fn _source_fallback_args(test_path: text, timeout_secs: i64) -> [text]:
+    [
+        "run",
+        WORKER_SOURCE_PATH,
+        test_path,
+        "--no-session-daemon",
+        "--sequential",
+        "--timeout",
+        timeout_secs.to_string()
+    ]
+
+fn _publish_worker_outcome(name: text, req_path: text, inflight_path: text,
+        test_path: text, timeout_ms: i64, timeout_secs: i64,
+        stdout: text, stderr: text, code: i64, timed_out: bool):
+    var body = stdout
+    if stderr != "":
+        body = body + stderr
+    var out_code = code
+    val killed = timed_out or code == -1 or code == 124 or code == 143 or code == 255
+    if killed and not has_verdict_line(body):
+        body = body + "\nerror: test-daemon: worker killed at {timeout_secs}s budget: {exit_code_reason(code)}\n" + timeout_verdict_line(test_path, "daemon-worker-timeout", timeout_ms) + "\n"
+        if out_code == 0:
+            out_code = 1
+    atomic_write_text(response_path(name), "{out_code}\n{body}")
+    file_delete(inflight_path)
+    file_delete(req_path)
+
+fn _launch_request(binary: text, name: text, environment_digest: text,
+        daemon_generation: text) -> LightWorker?:
     if not light_request_is_pollable(name):
-        return
+        return nil
     val req_path = if name.contains("/"): name else: "{LIGHT_REQ_DIR}/{name}"
-    # Another poller already consumed this request. Returning WITHOUT writing a
-    # response is load-bearing: the old code fell through to the "missing test
-    # path" branch below and CLOBBERED the winner's real response with a stub,
-    # so the client that owned the request read a body carrying no verdict line
-    # at all. See doc/08_tracking/bug/
-    # test_runner_concurrent_runs_lose_output_2026-08-21.md.
     if not file_exists(req_path):
-        return
+        return nil
     val request = light_request_parse_v2(read_file_text(req_path))
     val test_path = request.0
     if test_path == "":
-        # The owning client may have WITHDRAWN the request (renamed it away)
-        # between the existence check above and the read; it is no longer
-        # waiting, so answering would only leave an orphan response.
         if not file_exists(req_path):
-            return
+            return nil
         atomic_write_text(response_path(name), "1\nmissing test path")
         file_delete(req_path)
-        return
+        return nil
     val deadline = light_request_deadline(request.1, time_now_unix_micros())
     if deadline.0:
         atomic_write_text(response_path(name), "1\nERROR: test daemon request expired before execution")
         file_delete(req_path)
-        return
+        return nil
     val timeout_ms = deadline.1
     val timeout_secs = (timeout_ms + 999) / 1000
-    # CLAIM the request before executing it: rename `<id>.req` to
-    # `<id>.req.inflight`, which the poll loop does not list. Until 2026-09-13
-    # the `.req` file stayed in place for the whole run and was deleted only
-    # after the response was written, so a worker (or this daemon) killed at
-    # the budget left the request re-servable — and the next poll, or a
-    # successor daemon spawned by another client, started the SAME spec again,
-    # forever. An over-budget spec then looked "still running" instead of
-    # failing once, which is how two investigations mistook the loop for
-    # slowness. The claim bounds it: a killed run is never retried, and the
-    # owning client reports exactly one `daemon-no-response` TIMEOUT verdict
-    # when its own deadline expires.
-    # Bug: doc/08_tracking/bug/web_showcase_slow_specs_relaunch_loop_at_900s_cap_2026-09-13.md
     val inflight_path = light_request_inflight_path(req_path)
     if not file_rename(req_path, inflight_path):
-        # Could not claim it (another poller won the race, or the rename
-        # failed). Do not execute: an unclaimed run is exactly the retry loop
-        # this guard exists to prevent.
-        return
-    # Bind execution to the exact generation and environment approved by the
-    # client. A replacement daemon rejects queued work from its predecessor.
+        return nil
     if lock_owner_pid() != daemon_generation or not light_request_matches_daemon_v2(
             request.2, request.3, environment_digest, daemon_generation):
         atomic_write_text(response_path(name),
             "{LIGHT_REQUEST_ENVIRONMENT_REROUTE_CODE}\n{LIGHT_REQUEST_ENVIRONMENT_REROUTE_MARKER}")
         file_delete(inflight_path)
-        return
+        return nil
     val simple_lib = env_get("SIMPLE_LIB") ?? ""
     val worker_target = worker_cache_resolve_or_compile(
         binary,
@@ -230,60 +273,58 @@ fn handle_request(binary: text, name: text, environment_digest: text,
         worker_cache_default_deps()
     )
     val launch_args = worker_cache_build_args(worker_target, test_path, timeout_secs.to_string())
+    val (stdout_path, stderr_path) = _worker_capture_paths()
+    val pid = _spawn_worker_process(binary, launch_args, stdout_path, stderr_path)
+    if pid > 0:
+        return Some(LightWorker(
+            name: name,
+            req_path: req_path,
+            inflight_path: inflight_path,
+            test_path: test_path,
+            pid: pid,
+            stdout_path: stdout_path,
+            stderr_path: stderr_path,
+            started_micros: time_now_unix_micros(),
+            timeout_ms: timeout_ms,
+            timeout_secs: timeout_secs,
+            worker_target: worker_target,
+            retried_source: false
+        ))
+    _cleanup_capture_files(stdout_path, stderr_path)
+    # Synchronous fallback when async spawn fails so requests are never dropped.
     val previous_child_marker = enter_daemon_child_env()
-    var run_res = process_run_bounded(
-        binary,
-        launch_args,
-        timeout_ms,
-        TEST_OUTPUT_CAPTURE_BYTES
-    )
+    var run_res = process_run_bounded(binary, launch_args, timeout_ms, TEST_OUTPUT_CAPTURE_BYTES)
     val exit_class = if run_res.2 == 0: WorkerExitClass.ZeroExit else: WorkerExitClass.NonZeroExit
     match worker_target.kind:
         case WorkerLaunchKind.CachedSmf:
             match worker_cache_classify_failure(run_res.0, run_res.1, exit_class):
                 case WorkerSmfProbeStatus.LoadOrRelocationFailed:
                     worker_cache_poison(worker_target, "smf-load-or-relocation-failed:{run_res.2}")
-                    val fallback_args = [
-                        "run",
-                        WORKER_SOURCE_PATH,
-                        test_path,
-                        "--no-session-daemon",
-                        "--sequential",
-                        "--timeout",
-                        timeout_secs.to_string()
-                    ]
-                    run_res = process_run_bounded(
-                        binary,
-                        fallback_args,
-                        timeout_ms,
-                        TEST_OUTPUT_CAPTURE_BYTES
-                    )
+                    run_res = process_run_bounded(binary, _source_fallback_args(test_path, timeout_secs), timeout_ms, TEST_OUTPUT_CAPTURE_BYTES)
                 case WorkerSmfProbeStatus.Usable:
                     pass
         case WorkerLaunchKind.SourceFallback:
             pass
     restore_daemon_child_env(previous_child_marker)
-    val stdout = run_res.0
-    val stderr = run_res.1
-    val code = run_res.2
-    var body = stdout
-    if stderr != "":
-        body = body + stderr
-    # The worker was KILLED at the budget: process_run_bounded returns -1 (or
-    # the shell's 124/143/255) and the child never reached its own epilogue, so
-    # nothing in `body` carries a verdict. Synthesise one here rather than
-    # handing the client a bare "Process timed out", which reads as
-    # "never run" in any sweep that counts verdict lines.
-    # Bug: killed_spec_emits_no_verdict_line_2026-08-09.
-    var out_code = code
-    val killed = code == -1 or code == 124 or code == 143 or code == 255
-    if killed and not has_verdict_line(body):
-        body = body + "\nerror: test-daemon: worker killed at {timeout_secs}s budget: {exit_code_reason(code)}\n" + timeout_verdict_line(test_path, "daemon-worker-timeout", timeout_ms) + "\n"
-        if out_code == 0:
-            out_code = 1
-    atomic_write_text(response_path(name), "{out_code}\n{body}")
-    file_delete(inflight_path)
-    file_delete(req_path)
+    _publish_worker_outcome(name, req_path, inflight_path, test_path, timeout_ms, timeout_secs,
+        run_res.0, run_res.1, run_res.2, false)
+    nil
+
+fn _abort_active_workers(workers: [LightWorker]):
+    for w in workers:
+        val _k = process_kill_tree(w.pid)
+        val _r = process_wait(w.pid, 200)
+        _cleanup_capture_files(w.stdout_path, w.stderr_path)
+        file_delete(w.inflight_path)
+
+fn response_path(name: text) -> text:
+    "{LIGHT_RESP_DIR}/{basename(name)}.resp"
+
+fn basename(path: text) -> text:
+    val parts = path.split("/")
+    if parts.len() == 0:
+        return path
+    parts[parts.len() - 1]
 
 fn lock_owner_pid() -> text:
     """Pid recorded in the lane lock ("" when there is no lock)."""
@@ -318,6 +359,9 @@ fn main() -> i64:
     if not atomic_write_text(LIGHT_BINARY, binary):
         light_lock_release(LIGHT_LOCK, LIGHT_BINARY, "{getpid()}")
         return 1
+    val max_workers = light_daemon_resolve_worker_limit(env_get("SIMPLE_TEST_DAEMON_WORKERS") ?? "")
+    var active_workers: [LightWorker] = []
+    var active_poll_tick = 0
     var idle = 0
     var last_wake = ""
     # True once any wakeup-protocol client has been seen. Pre-contact the
@@ -331,15 +375,76 @@ fn main() -> i64:
     # poll interval is 25x finer because the hot-path wakeup check is an
     # in-process file stat, not the dir_list_or_empty() shell-out the old loop paid
     # on every iteration (~2 execves per 250 ms of idle lifetime).
-    while idle < 6000:
+    while idle < 6000 or active_workers.len() > 0:
         if file_exists(LIGHT_STOP):
+            _abort_active_workers(active_workers)
             file_delete(LIGHT_STOP)
             light_lock_release(LIGHT_LOCK, LIGHT_BINARY, "{getpid()}")
             return 0
         # Stand down the moment another daemon owns the lane, so a duplicate
         # spawned by a racing client cannot double-serve requests.
         if lock_owner_pid() != "{getpid()}":
+            _abort_active_workers(active_workers)
             return 0
+
+        # Non-blocking poll of active concurrent workers.
+        var next_workers: [LightWorker] = []
+        var completed_any = false
+        val now_micros = time_now_unix_micros()
+        for w in active_workers:
+            val elapsed_ms = (now_micros - w.started_micros) / 1000
+            var done_code = process_wait(w.pid, 1)
+            var timed_out = false
+            if done_code == -2 and elapsed_ms >= w.timeout_ms:
+                val _killed = process_kill_tree(w.pid)
+                val _reaped = process_wait(w.pid, 500)
+                done_code = 124
+                timed_out = true
+            if done_code == -2:
+                next_workers.push(w)
+            else:
+                val stdout = if file_exists(w.stdout_path): read_file_text(w.stdout_path) else: ""
+                val stderr = if file_exists(w.stderr_path): read_file_text(w.stderr_path) else: ""
+                _cleanup_capture_files(w.stdout_path, w.stderr_path)
+                var retry_launched = false
+                if not w.retried_source and not timed_out:
+                    match w.worker_target.kind:
+                        case WorkerLaunchKind.CachedSmf:
+                            val exit_class = if done_code == 0: WorkerExitClass.ZeroExit else: WorkerExitClass.NonZeroExit
+                            match worker_cache_classify_failure(stdout, stderr, exit_class):
+                                case WorkerSmfProbeStatus.LoadOrRelocationFailed:
+                                    worker_cache_poison(w.worker_target, "smf-load-or-relocation-failed:{done_code}")
+                                    val (fb_out, fb_err) = _worker_capture_paths()
+                                    val fb_args = _source_fallback_args(w.test_path, w.timeout_secs)
+                                    val fb_pid = _spawn_worker_process(binary, fb_args, fb_out, fb_err)
+                                    if fb_pid > 0:
+                                        next_workers.push(LightWorker(
+                                            name: w.name,
+                                            req_path: w.req_path,
+                                            inflight_path: w.inflight_path,
+                                            test_path: w.test_path,
+                                            pid: fb_pid,
+                                            stdout_path: fb_out,
+                                            stderr_path: fb_err,
+                                            started_micros: time_now_unix_micros(),
+                                            timeout_ms: w.timeout_ms,
+                                            timeout_secs: w.timeout_secs,
+                                            worker_target: w.worker_target,
+                                            retried_source: true
+                                        ))
+                                        retry_launched = true
+                                    else:
+                                        _cleanup_capture_files(fb_out, fb_err)
+                                case WorkerSmfProbeStatus.Usable:
+                                    pass
+                        case WorkerLaunchKind.SourceFallback:
+                            pass
+                if not retry_launched:
+                    completed_any = true
+                    _publish_worker_outcome(w.name, w.req_path, w.inflight_path, w.test_path,
+                        w.timeout_ms, w.timeout_secs, stdout, stderr, done_code, timed_out)
+        active_workers = next_workers
+
         # Fast path: a client bumped the wakeup sequence after publishing its
         # request. The request rename lands BEFORE the wakeup write, so a
         # visible sequence value implies the request is already listable.
@@ -356,37 +461,31 @@ fn main() -> i64:
         # for the whole idle lifetime. Between sweeps the loop is pure
         # in-process file stats.
         val sweep_mod = if wake_seen: 500 else: 50
-        if not woke and idle % sweep_mod != 0:
-            idle = idle + 1
+        val active_sweep = active_workers.len() > 0 and (active_poll_tick % 5 == 0)
+        val should_scan = active_workers.len() < max_workers and (woke or completed_any or active_sweep or (active_workers.len() == 0 and idle % sweep_mod == 0))
+        if not should_scan:
+            if active_workers.len() > 0:
+                idle = 0
+                active_poll_tick = active_poll_tick + 1
+            else:
+                idle = idle + 1
+                active_poll_tick = 0
             thread_sleep(10)
             continue
         val entries = dir_list_or_empty(LIGHT_REQ_DIR)
-        if entries.len() == 0:
+        val free_slots = max_workers - active_workers.len()
+        val claimable = light_daemon_collect_claimable(entries, free_slots)
+        var launched = 0
+        for entry in claimable:
+            if val launched_worker = _launch_request(binary, entry, environment.digest, "{getpid()}"):
+                active_workers.push(launched_worker)
+                launched = launched + 1
+        if active_workers.len() > 0 or launched > 0 or completed_any:
+            idle = 0
+            active_poll_tick = active_poll_tick + 1
+        else:
             idle = idle + 1
-            thread_sleep(10)
-            continue
-        idle = 0
-        # Serve ONE request per poll iteration, then re-list.
-        #
-        # This loop used to drain the whole `entries` snapshot, with every
-        # handle_request blocking inside process_run_bounded for up to the
-        # 600s protocol cap. Draining a stale snapshot means the stop file and
-        # every request that expired WHILE QUEUED go unnoticed for as long as
-        # the drain takes — the shape recorded in
-        # doc/08_tracking/bug/light_test_daemon_serializes_concurrent_test_invocations_2026-08-21.md,
-        # where 4 concurrent clients all returned at ~596s.
-        # Re-listing after each served request bounds the staleness to one
-        # spec runtime: expired requests are then answered immediately by
-        # handle_request's own deadline check instead of being executed long
-        # after their client gave up. It does NOT make the daemon parallel —
-        # clients avoid the queue entirely via daemon_backlog_bypass, which is
-        # wired in test_runner_client.spl.
-        var i = 0
-        while i < entries.len():
-            if light_request_is_pollable(entries[i]):
-                handle_request(binary, entries[i], environment.digest, "{getpid()}")
-                i = entries.len()
-            else:
-                i = i + 1
+            active_poll_tick = 0
+        thread_sleep(10)
     light_lock_release(LIGHT_LOCK, LIGHT_BINARY, "{getpid()}")
     0

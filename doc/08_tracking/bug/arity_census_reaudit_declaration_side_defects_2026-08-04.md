@@ -309,3 +309,14 @@ module-private `_names`:
 
 Still OPEN: the remainder of the 533-symbol / 95-file sweep needs the
 per-symbol lineage decisions recorded above.
+
+## Update 2026-12-08 — `wine_vm_adapter.spl` caller/declaration audit & spec expansion
+
+- Audited every `pub fn` declaration in `src/lib/common/wine_vm_adapter.spl` against all callers in `src/` and `test/`: zero declaration-side arity mismatches (`wine_vm_commit`, `wine_vm_reserve_fixed`, `wine_vm_protect`, `wine_vm_process_space_new`, `wine_vm_map_executable_image`, `wine_vm_allocate_thread_stack`, `wine_vm_no_host_code_jump_gate`, `wine_vm_production_gate` all match callers).
+- Confirmed `src/lib/common/torch/dyn_sffi_ops.spl` is already retired; `be_dom_find_path_to_id` (`dom_accessors.spl:990`) and `browser_render_vector_font_probe_pixels` (`text_painter.spl:47`) are present; `src/app/compile/test_dc_leak.spl:72-73` remains an owner-call stale dev harness.
+- Cleaned duplicate header comment in `test/01_unit/lib/common/wine_vm_adapter_spec.spl` and added unit coverage for the remaining 5 public APIs (`wine_vm_process_space_new`, `wine_vm_map_executable_image`, `wine_vm_allocate_thread_stack`, `wine_vm_no_host_code_jump_gate`, `wine_vm_production_gate`).
+- Verified (`--mode=interpreter`):
+  - `test/01_unit/lib/common/wine_vm_adapter_spec.spl`: `12 total, 12 passed, 0 failed`.
+  - `test/01_unit/lib/common/wine_vm_gate_spec.spl`: `6 total, 6 passed, 0 failed`.
+  - `test/01_unit/lib/common/tree_wipe/tree_wipe_restored_symbols_spec.spl`: `4 total, 4 passed, 0 failed`.
+- Status stays `open` for the remaining per-symbol wipe-casualty lineage sweep.
