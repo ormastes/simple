@@ -177,10 +177,17 @@ pub(crate) fn call_method_on_value_with_args(
     match &recv_val {
         // String methods
         Value::Str(s) => match method {
-            "len" | "length" => return Ok(Value::Int(s.chars().count() as i64)),
+            "len" | "length" | "char_count" => return Ok(Value::Int(crate::interpreter::text_cp_len(s) as i64)),
             // Mirrors interpreter_method/string.rs: UTF-8 byte count. Missing here,
             // `x.f().byte_len()` hit METHOD_NOT_FOUND "in nested call context".
             "byte_len" => return Ok(Value::Int(s.len() as i64)),
+            "char_code_at" => {
+                let idx = _args.first().and_then(|v| v.as_int().ok()).unwrap_or(-1);
+                if idx < 0 {
+                    return Ok(Value::Int(0));
+                }
+                return Ok(Value::Int(s.chars().nth(idx as usize).map_or(0, |c| c as i64)));
+            }
             // Mirrors interpreter_method/string.rs: raw BYTE at a BYTE index,
             // 0 for a negative or out-of-range index. Missing here,
             // `value.slice(1, 4).byte_at(2)` hit METHOD_NOT_FOUND "in nested
@@ -1670,6 +1677,29 @@ mod tests {
             .expect("nested text byte view should dispatch");
             assert_eq!(got, expected, "nested `{method}` must return one int per UTF-8 byte");
         }
+    }
+
+    #[test]
+    fn nested_text_codepoint_len_char_count_and_char_code_at_parity() {
+        let mut env = Env::new();
+        let mut functions = HashMap::new();
+        let mut classes = HashMap::new();
+        let enums = HashMap::new();
+        let impl_methods = HashMap::new();
+        let mut call = |recv: Value, method: &str, args: &[Value]| {
+            call_method_on_value(recv, method, args, &mut env, &mut functions, &mut classes, &enums, &impl_methods)
+                .expect("nested text codepoint method should dispatch")
+        };
+
+        let sample = Value::text("héllo€😀");
+        assert_eq!(call(sample.clone(), "len", &[]), Value::Int(7));
+        assert_eq!(call(sample.clone(), "length", &[]), Value::Int(7));
+        assert_eq!(call(sample.clone(), "char_count", &[]), Value::Int(7));
+        assert_eq!(call(sample.clone(), "byte_len", &[]), Value::Int(13));
+        assert_eq!(call(sample.clone(), "char_code_at", &[Value::Int(1)]), Value::Int(0xE9));
+        assert_eq!(call(sample.clone(), "char_code_at", &[Value::Int(6)]), Value::Int(0x1F600));
+        assert_eq!(call(sample.clone(), "char_code_at", &[Value::Int(-1)]), Value::Int(0));
+        assert_eq!(call(sample, "char_code_at", &[Value::Int(99)]), Value::Int(0));
     }
 
     #[test]

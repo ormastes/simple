@@ -9,53 +9,17 @@ use crate::mir::instructions::{MirInst, VReg};
 
 impl<'a> MirLowerer<'a> {
     pub(super) fn lower_binary_expr(&mut self, op: BinOp, left: &HirExpr, right: &HirExpr) -> MirLowerResult<VReg> {
-        // For compound boolean expressions (And, Or), emit condition probes
-        // to track each sub-condition for condition/MC-DC coverage (#674)
-        if self.coverage_enabled && matches!(op, BinOp::And | BinOp::Or) {
-            // Create a decision ID for this compound expression
-            let decision_id = self.next_decision_id();
-            // `current_decision_span` is set by the enclosing if/while/assert/assume
-            // arm in lowering_stmt.rs around its `lower_expr(condition)` call — this
-            // function has no direct access to that HirStmt, only its condition
-            // subexpression, so the span is threaded ambiently rather than through
-            // HirExpr (which has no span field; see HirStmt::If::span doc comment).
-            let (line, column) = self.current_decision_span.unwrap_or((0, 0));
-
-            // Lower left operand and emit condition probe
-            let left_reg = self.lower_condition_expr(left)?;
-            self.emit_condition_probe(decision_id, left_reg, line, column)?;
-
-            // Lower right operand and emit condition probe
-            let right_reg = self.lower_condition_expr(right)?;
-            self.emit_condition_probe(decision_id, right_reg, line, column)?;
-
-            // Compute the final result
-            let dest = self.with_func(|func, current_block| {
-                let dest = func.new_vreg();
-                let block = func.block_mut(current_block).unwrap();
-                block.instructions.push(MirInst::BinOp {
-                    dest,
-                    op,
-                    left: left_reg,
-                    right: right_reg,
-                });
-                dest
-            })?;
-
-            // Emit decision probe for the overall result
-            self.emit_decision_probe(dest, line, column)?;
-
-            Ok(dest)
-        } else if matches!(op, BinOp::And | BinOp::Or) {
+        // For compound boolean expressions (And, Or), lower via short-circuit CFG
+        // and emit condition/decision probes when coverage is enabled (#674).
+        if matches!(op, BinOp::And | BinOp::Or) {
             // Short-circuit evaluation. `AndSuspend`/`OrSuspend` (the `and~`/`or~`
             // await-forms) intentionally fall through to the eager path below —
             // only the plain short-circuit operators are handled here.
             //
-            // Previously this fell into the generic eager path (both operands
-            // lowered unconditionally, then bitwise-ANDed/ORed in codegen), so
-            // `x and call()` ran `call()` even when `x` was false — a silent
-            // logic-corruption bug when the RHS has side effects (native-build
-            // entry-closure defect C3).
+            // Previously non-coverage fell into the generic eager path and coverage
+            // bypassed short-circuiting completely (both operands evaluated
+            // unconditionally), breaking bounds-guarded checks such as
+            // `i < args.len() and args[i] == ...` under `SIMPLE_COVERAGE=1`.
             self.lower_short_circuit_logical(op, left, right)
         } else if matches!(op, BinOp::Eq | BinOp::NotEq)
             && ((matches!(right.kind, HirExprKind::Nil) && self.is_tagged_optional_slot(left.ty))
@@ -596,7 +560,18 @@ impl<'a> MirLowerer<'a> {
     /// (interpreter/expr/ops.rs) and the block/temp-local merge pattern used
     /// for `HirStmt::If` (lowering_stmt.rs).
     fn lower_short_circuit_logical(&mut self, op: BinOp, left: &HirExpr, right: &HirExpr) -> MirLowerResult<VReg> {
+        let coverage_info = if self.coverage_enabled {
+            let decision_id = self.next_decision_id();
+            let (line, column) = self.current_decision_span.unwrap_or((0, 0));
+            Some((decision_id, line, column))
+        } else {
+            None
+        };
+
         let left_reg = self.lower_condition_expr(left)?;
+        if let Some((decision_id, line, column)) = coverage_info {
+            self.emit_condition_probe(decision_id, left_reg, line, column)?;
+        }
 
         // Temp local to carry the boolean result across the two branches into
         // the merge block (VRegs don't survive block boundaries without a
@@ -670,6 +645,9 @@ impl<'a> MirLowerer<'a> {
         // lowered here, never on the short-circuit path).
         self.set_current_block(eval_rhs_block)?;
         let right_reg = self.lower_condition_expr(right)?;
+        if let Some((decision_id, line, column)) = coverage_info {
+            self.emit_condition_probe(decision_id, right_reg, line, column)?;
+        }
         self.with_func(|func, current_block| {
             let addr = func.new_vreg();
             let block = func.block_mut(current_block).unwrap();
@@ -687,7 +665,7 @@ impl<'a> MirLowerer<'a> {
 
         // merge_block: load the merged result.
         self.set_current_block(merge_block)?;
-        self.with_func(|func, current_block| {
+        let result = self.with_func(|func, current_block| {
             let addr = func.new_vreg();
             let value = func.new_vreg();
             let block = func.block_mut(current_block).unwrap();
@@ -701,7 +679,11 @@ impl<'a> MirLowerer<'a> {
                 ty: TypeId::I64,
             });
             value
-        })
+        })?;
+        if let Some((_, line, column)) = coverage_info {
+            self.emit_decision_probe(result, line, column)?;
+        }
+        Ok(result)
     }
 
     pub(super) fn lower_unary_expr(&mut self, op: UnaryOp, operand: &HirExpr) -> MirLowerResult<VReg> {

@@ -62,3 +62,10 @@ The spec writes `#m` and `#q` as `{{ ... }}` pieces joined with `+`.
     `8 total, 8 passed, 0 failed` (includes new `CoreLexer` regression case).
   - Status set to `fix-implemented-verification-pending` (`wait-verify`) pending
     Rust seed rebuild and end-to-end seed binary verification.
+
+## Update 2026-12-08 (ARM64 Linux, `work/goal-fix-p2-coverage-seed-20261208`)
+
+- Re-verified `cargo test --manifest-path src/compiler_rust/Cargo.toml -p simple-parser --lib`: `496 passed; 0 failed; 1 ignored`.
+- Re-verified `test/01_unit/compiler/lexer/lexer_interp_literal_brace_spec.spl --mode=interpreter`: `8 total, 8 passed, 0 failed`.
+- Verified the minimal `#m`/`#q` reproducer on rebuilt worktree `src/compiler_rust/target/debug/simple`: prints `72` (escapes decoded cleanly).
+- Cleanly transitioned shard status out of `fix-implemented-verification-pending` -> `wait-verify` (pending `bin/local/simple` seed rebuild).

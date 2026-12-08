@@ -314,3 +314,80 @@ impl Receipt:
         );
     }
 }
+
+#[test]
+fn test_coverage_and_or_short_circuit_cfg() {
+    let source = r#"
+fn test(a: bool, b: bool) -> bool:
+    return a and b
+"#;
+    let mir = compile_with_coverage(source).unwrap();
+    let func = &mir.functions[0];
+
+    // Entry block must branch conditionally instead of evaluating RHS eagerly:
+    // the false branch skips the RHS probe block directly to short_block.
+    let (then_block, else_block) = match &func.blocks[0].terminator {
+        Terminator::Branch {
+            then_block, else_block, ..
+        } => (*then_block, *else_block),
+        other => panic!("expected Branch terminator for short-circuit `and`, got {other:?}"),
+    };
+    let then_has_cond_probe = func
+        .block(then_block)
+        .unwrap()
+        .instructions
+        .iter()
+        .any(|inst| matches!(inst, MirInst::ConditionProbe { .. }));
+    let else_has_cond_probe = func
+        .block(else_block)
+        .unwrap()
+        .instructions
+        .iter()
+        .any(|inst| matches!(inst, MirInst::ConditionProbe { .. }));
+    assert!(then_has_cond_probe, "then_block (eval RHS) must hold RHS ConditionProbe");
+    assert!(
+        !else_has_cond_probe,
+        "else_block (short-circuit) must not evaluate or probe RHS"
+    );
+}
+
+#[test]
+fn test_global_trait_impls_coverage_with_file() {
+    use crate::mir::lower::lower_to_mir_with_global_trait_impls_and_coverage;
+    use std::collections::HashMap;
+
+    let source = r#"
+fn classify(x: i64) -> i64:
+    if x > 0 and x < 10:
+        return 1
+    return 0
+"#;
+    let mut parser = Parser::new(source);
+    let ast = parser.parse().unwrap();
+    let hir_module = hir::lower(&ast).unwrap();
+    let trait_impls = HashMap::new();
+    let mir = lower_to_mir_with_global_trait_impls_and_coverage(
+        &hir_module,
+        &trait_impls,
+        false,
+        true,
+        true,
+        Some("native_cov.spl".to_string()),
+    )
+    .unwrap();
+    let func = &mir.functions[0];
+    let probe_files: Vec<&str> = func
+        .blocks
+        .iter()
+        .flat_map(|b| b.instructions.iter())
+        .filter_map(|inst| match inst {
+            MirInst::DecisionProbe { file, .. } | MirInst::ConditionProbe { file, .. } => Some(file.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(!probe_files.is_empty(), "coverage probes should be emitted");
+    assert!(
+        probe_files.iter().all(|f| *f == "native_cov.spl"),
+        "expected native_cov.spl on all probes, got {probe_files:?}"
+    );
+}
