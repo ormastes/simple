@@ -123,15 +123,16 @@ fn _hex_u(value: i64) -> text:
     "0x" + out
 
 # Classify a non-zero exit that carried no ASSERT-RECORD by its real exit
-# value. 134 (SIGABRT) is an abort and is the only code mapped to AssertAbort;
-# 129..191 are signal deaths, NTSTATUS-range values are SEH exceptions, and any
-# other value is a plain failed exit. The raw value is always kept.
-fn _exit_failure(failure_id: text, code: i64) -> CiFailureRecordV1:
+# value. Without a record the outcome is always Crash, never AssertAbort:
+# 129..191 are POSIX signal deaths (134 = SIGABRT), negative or unsigned
+# values >= 0x80000000 are Windows NTSTATUS/SEH codes (recorded in
+# raw.exception), and any other value is a plain failed exit.
+pub fn ci_exit_failure_v1(failure_id: text, code: i64) -> CiFailureRecordV1:
     if code == 134:
-        return _plain_failure(failure_id, CiOutcomeV1.AssertAbort, "child aborted (SIGABRT)", code, "SIGABRT")
+        return _plain_failure(failure_id, CiOutcomeV1.Crash, "child aborted (SIGABRT, exit 134)", code, "SIGABRT")
     if code > 128 and code < 192:
         return _plain_failure(failure_id, CiOutcomeV1.Crash, "child terminated by signal {code - 128} (exit {code})", code, "signal {code - 128}")
-    if code < 0 or code >= 3221225472:
+    if code < 0 or (code >= 2147483648 and code <= 4294967295):
         var rec = _plain_failure(failure_id, CiOutcomeV1.Crash, "child crashed with exception " + _hex_u(code) + " (exit {code})", code, "")
         rec.raw = CiRawExitV1(exit_code: code, signal: "", exception: _hex_u(code))
         return rec
@@ -156,10 +157,10 @@ pub fn ci_supervise_v1<S: CiArtifactSinkV1>(sink: S, spec: CiRunSpecV1) -> CiSup
     # here must not stop the run; the final status is still attempted.
     var prior_errors: [text] = []
     match ci_write_starting_status_v1(sink, identity, spec.backend, spec.incarnation, spec.test, spec.build_id, started_ns):
-        case Ok(_path):
-            prior_errors = prior_errors
         case Err(why):
             prior_errors = prior_errors + ["starting " + why]
+        case _:
+            pass
     var journal = output_journal_new_v1(_SUP_SESSION_CAP_BYTES, _SUP_ENTRY_CAP_BYTES)
     val journal_path = dir + "/output.jsonl"
     val _sink_cfg = journal.configure_sink(JournalSinkModeV1.Both, journal_path)
@@ -187,7 +188,7 @@ pub fn ci_supervise_v1<S: CiArtifactSinkV1>(sink: S, spec: CiRunSpecV1) -> CiSup
     else if assert_line != "":
         val _a = latch.latch(_assert_failure(failure_id, assert_line))
     else if code != 0:
-        val _n = latch.latch(_exit_failure(failure_id, code))
+        val _n = latch.latch(ci_exit_failure_v1(failure_id, code))
     # Step 5: evidence bundle only for a failure with an exact sha256 build id.
     var dump = CiDumpStatusV1(status: "disabled", reason: "pass", bundle_root: "")
     val first = latch.first()
