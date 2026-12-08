@@ -1,5 +1,7 @@
 # triple_slash_doc_comment_rejected_2026-11-09 (P2, bootstrap)
 
+- **Status:** FIXED — verified 2026-12-08 on ARM64 Linux (`lexer_slash_comment_spec.spl` 3/3 PASS, `sdoctest_discovery_spec.spl` 27/27 PASS, `lexer_triple_quote_docstring_spec.spl` 7/7 PASS; 0 non-string `///` comments remain in `src/lib/` or `src/compiler/`)
+
 Self-hosted stage2 (`stage2_new4.exe`) rejects
 `src/lib/nogc_sync_mut/test_runner/sdoctest/discovery.spl:51` with
 `unexpected token in expression: use # for comments`.

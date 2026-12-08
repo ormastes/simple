@@ -5,7 +5,7 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 **Date:** 2026-08-01
-**Status:** Class A **closed except the cross-module struct fallback**.
+**Status:** wait-verify — Class A **closed except the cross-module struct fallback** (2026-12-08 ARM64 Linux audit: `seed_parity_cross_module_struct_fallback_spec.spl` 3/3 PASS, `hir_unresolved_type_import_provider_spec.spl` 6/6 PASS via `--mode=interpreter`; native/bootstrap rebuild verification including Class C core parser fix pending).
 Scalars (`usize`/`isize`/`u128`/`i128`/`unit`) landed in `085dfec41`;
 `Self`, `tuple`, `Map`/`HashMap`/`dict`/`set`, the single-uppercase-letter rule
 and `has_X` landed in the follow-up commit that added this paragraph.
