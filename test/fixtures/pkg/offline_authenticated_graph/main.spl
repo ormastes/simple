@@ -1,7 +1,7 @@
 # Private offline graph fixture. Fixed RFC 8032 test vectors; no live keys,
 # registry publication, network transport or installed toolchain claim.
 use app.pkg.archive.*
-use app.pkg.archive_descriptor.{PackageDescriptorIdentity}
+use app.pkg.archive_descriptor.{PackageDescriptorIdentity, validate_package_archive_descriptor}
 use app.pkg.archive_host.{PackageArchiveHost}
 use app.pkg.archive_selection.{PackageArchiveRequest, select_package_archive}
 use app.pkg.archive_integrity.{package_bytes_sha256}
@@ -109,16 +109,21 @@ fn qualify(root: text) -> Result<(), text>:
     checked(file_write_bytes(root + "/objects/sha256/" + lib.digest + ".spk", lib.archive), "library archive write")?
     val validated_root = require_registry_snapshot_directory(root)?
     val trust = PackageSnapshotTrust(registry: REGISTRY, snapshot_key: snapshot_key, release_shard_key: shard_key,
-        now_unix_seconds: 110, minimum_generation: 1, previous_sha256: None, minimum_policy_revision: 1)
+        now_unix_seconds: 110, minimum_generation: 0, previous_sha256: None, minimum_policy_revision: 1)
     val snap_bytes = read_offline_registry_snapshot(validated_root, false)?
     val sig_bytes = read_offline_registry_snapshot(validated_root, true)?
     val snapshot = verify_package_snapshot(snap_bytes, sig_bytes, trust)?
     checked(snapshot.sha256 == unsigned.snapshot.sha256 and snapshot.generation == 1, "snapshot identity mismatch")?
+    var accepted_floor = trust
+    accepted_floor.minimum_generation = snapshot.generation
+    accepted_floor.previous_sha256 = Some(snapshot.sha256)
+    val same = verify_package_snapshot(snap_bytes, sig_bytes, accepted_floor)?
+    checked(same.sha256 == snapshot.sha256, "same-generation exact replay mismatch")?
     val policy_bytes = read_offline_registry_bound_document(validated_root, snapshot.policy_sha256, snapshot.policy_length)?
     val policy = decode_package_registry_policy(policy_bytes, snapshot)?
     val source = PackageRegistryMetadataSource.Offline(validated_root)
     val shard = registry_release_shard_key(ROOT_PACKAGE)?
-    val catalog = read_registry_install_catalog(source, snapshot, PackageShardRequest(shard: shard, minimum_generation: 1, previous_sha256: None))?
+    val catalog = read_registry_install_catalog(source, snapshot, PackageShardRequest(shard: shard, minimum_generation: 0, previous_sha256: None))?
     val root_identity = app.reviewed.sidecar.identity
     val reference = lookup_package_release_shard(catalog, root_identity)?
     val sidecar = read_registry_install_sidecar(source, reference)?
@@ -143,6 +148,7 @@ fn qualify(root: text) -> Result<(), text>:
         val sel = node.selection
         val archive = read_offline_registry_archive(validated_root, sel, 1048576)?
         val files = decode_verified_package_archive(archive, sel.artifact.sha256, package_buffered_archive_limits())?
+        validate_package_archive_descriptor(files, sel.identity, sel.artifact.variant)?
         var payload_seen = false
         for file in files:
             if file.path == "share/fixture/data.txt":
