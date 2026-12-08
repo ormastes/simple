@@ -1,0 +1,250 @@
+#!/bin/sh
+# check-hosted-rust-peer-weak-owner.shs
+#
+# A hosted Linux/FreeBSD (ELF) native link that takes libsimple_native_all.a
+# beside the fresh C runtime runs with --allow-multiple-definition and puts the
+# C objects first, so a STRONG C definition wins. A WEAK C definition does not:
+# as soon as the Rust archive member that also defines the name is pulled in
+# (for any other symbol), the Rust strong copy replaces it. The C allocator and
+# value owners stay C, so a C handle/string/array then reaches Rust code that
+# cannot read it. Incident 2026-12-08 (builder3, PR #15521): 26 weak C rt_*
+# names lost to Rust, among them rt_array_bytes_validate (-22 for every C
+# array), rt_atomic_bool_fetch_* (Rust looks the C pointer up in its handle
+# map), rt_shell_exec* (Rust extract_string on a C string) and
+# rt_process_run_bounded_bytes (a C SplArray read as a RuntimeValue).
+#
+# Mechanism: compile every C source of that composition (the `var sources`
+# list of compile_runtime_objects in runtime_compiler.spl, read from the tree,
+# never hardcoded) with that lane's flags (-DSIMPLE_RUNTIME_MEMORY_OWNER=1,
+# no SIMPLE_CORE_C_STANDALONE), read the bindings with nm, and take every rt_*
+# name the C side defines ONLY weakly. Any such name that the Rust peer also
+# defines (`fn rt_*` under the Rust roots that make up simple_native_all, plus
+# --rust-archive nm when given) must be listed, with a reason, in
+# hosted_rust_peer_weak_allowlist.txt — a deliberate "a real provider may
+# replace this" fallback. Everything else is an offender: make it strong under
+# SPL_RUST_PEER_WEAK (runtime.h). An allowlist entry that is no longer a
+# weak-only C name defined by Rust is STALE and also fails.
+#
+# Usage:
+#   sh check-hosted-rust-peer-weak-owner.shs [--root DIR] [--allowlist FILE] [--rust-archive A]
+#   sh check-hosted-rust-peer-weak-owner.shs --selftest
+#
+# Verdict (last line of stdout):
+#   PASS — <n> C object(s) compiled, <w> weak-only rt_* name(s), <h> shared with Rust, <a> allowlisted, 0 new, 0 stale   exit 0
+#   FAIL — ...; new: <names>; stale: <names>                                                                           exit 1
+#   ERROR — nothing was checked (<reason>)                                                                             exit 2
+# The selftest runs before every scan and is fatal. No compiler, a compile
+# failure, 0 objects or 0 Rust names is ERROR, never a pass.
+set -u
+
+SELF_DIR=$(cd "$(dirname "$0")" && pwd)
+ROOT=$(cd "$SELF_DIR/../.." && pwd)
+ALLOWLIST=""
+RUST_ARCHIVE=""
+SELFTEST_ONLY=0
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --root) ROOT=$2; shift 2 ;;
+        --allowlist) ALLOWLIST=$2; shift 2 ;;
+        --rust-archive) RUST_ARCHIVE=$2; shift 2 ;;
+        --selftest) SELFTEST_ONLY=1; shift ;;
+        *) echo "ERROR — nothing was checked (unknown argument: $1)"; exit 2 ;;
+    esac
+done
+
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/hosted-rust-peer-weak.XXXXXX") || {
+    echo "ERROR — nothing was checked (cannot create a temporary directory)"; exit 2; }
+cleanup() { rm -rf "$WORK"; }
+trap cleanup EXIT INT TERM
+
+CC_BIN=""
+for candidate in "${CC:-}" clang cc; do
+    [ -n "$candidate" ] || continue
+    if command -v "$candidate" >/dev/null 2>&1; then CC_BIN=$candidate; break; fi
+done
+NM_BIN=""
+for candidate in "${NM:-}" llvm-nm nm; do
+    [ -n "$candidate" ] || continue
+    if command -v "$candidate" >/dev/null 2>&1; then NM_BIN=$candidate; break; fi
+done
+
+# scan <runtime_dir> <sources_file> <rust_roots_file> <allowlist> <rust_archive> <out_dir>
+# Writes <out_dir>/verdict (one line) and returns 0 PASS / 1 FAIL / 2 ERROR.
+scan() {
+    s_rt=$1; s_sources=$2; s_roots=$3; s_allow=$4; s_archive=$5; s_out=$6
+    mkdir -p "$s_out/obj" || { echo "ERROR — nothing was checked (cannot create $s_out/obj)" > "$s_out/verdict"; return 2; }
+    if [ -z "$CC_BIN" ] || [ -z "$NM_BIN" ]; then
+        echo "ERROR — nothing was checked (no C compiler or nm on PATH)" > "$s_out/verdict"; return 2
+    fi
+    n_obj=0
+    : > "$s_out/defs"
+    while IFS= read -r name; do
+        [ -n "$name" ] || continue
+        src="$s_rt/$name.c"
+        if [ ! -f "$src" ]; then
+            echo "ERROR — nothing was checked (composition source missing: $src)" > "$s_out/verdict"; return 2
+        fi
+        obj="$s_out/obj/$name.o"
+        "$CC_BIN" -c -O0 -fPIC -std=gnu11 -DSIMPLE_RUNTIME_MEMORY_OWNER=1 -I "$s_rt" "$src" -o "$obj" 2> "$s_out/cc.err"
+        cc_rc=$?
+        if [ "$cc_rc" -ne 0 ]; then
+            first=$(grep -m1 'error' "$s_out/cc.err" | cut -c1-200)
+            echo "ERROR — nothing was checked (compile failed: $name.c: $first)" > "$s_out/verdict"; return 2
+        fi
+        "$NM_BIN" "$obj" > "$s_out/nm.txt" 2>/dev/null
+        nm_rc=$?
+        if [ "$nm_rc" -ne 0 ]; then
+            echo "ERROR — nothing was checked (nm failed on $name.o)" > "$s_out/verdict"; return 2
+        fi
+        awk 'NF>=3 && $NF ~ /^rt_/ {print $(NF-1), $NF}' "$s_out/nm.txt" >> "$s_out/defs"
+        n_obj=$((n_obj + 1))
+    done < "$s_sources"
+    if [ "$n_obj" -eq 0 ]; then
+        echo "ERROR — nothing was checked (0 C objects compiled)" > "$s_out/verdict"; return 2
+    fi
+    awk '$1 ~ /^[TDBRS]$/ {print $2}' "$s_out/defs" | sort -u > "$s_out/c_strong"
+    awk '$1 ~ /^[WV]$/ {print $2}' "$s_out/defs" | sort -u > "$s_out/c_weak"
+    comm -23 "$s_out/c_weak" "$s_out/c_strong" > "$s_out/c_weak_only"
+
+    : > "$s_out/rust_raw"
+    while IFS= read -r rroot; do
+        [ -n "$rroot" ] || continue
+        if [ ! -d "$rroot" ]; then
+            echo "ERROR — nothing was checked (Rust root missing: $rroot)" > "$s_out/verdict"; return 2
+        fi
+        grep -rhoE --include='*.rs' '(^|[^A-Za-z0-9_])fn rt_[A-Za-z0-9_]+' "$rroot" \
+            | sed -E 's/.*fn (rt_[A-Za-z0-9_]+)$/\1/' >> "$s_out/rust_raw"
+    done < "$s_roots"
+    if [ -n "$s_archive" ]; then
+        if [ ! -f "$s_archive" ]; then
+            echo "ERROR — nothing was checked (Rust archive missing: $s_archive)" > "$s_out/verdict"; return 2
+        fi
+        "$NM_BIN" --defined-only "$s_archive" 2>/dev/null \
+            | awk 'NF>=3 && $NF ~ /^rt_/ && $(NF-1) ~ /^[TDBRS]$/ {print $NF}' >> "$s_out/rust_raw"
+    fi
+    sort -u "$s_out/rust_raw" > "$s_out/rust"
+    n_rust=$(wc -l < "$s_out/rust" | tr -d ' ')
+    if [ "$n_rust" -eq 0 ]; then
+        echo "ERROR — nothing was checked (0 Rust rt_* definitions found)" > "$s_out/verdict"; return 2
+    fi
+    comm -12 "$s_out/c_weak_only" "$s_out/rust" > "$s_out/shared"
+    if [ -f "$s_allow" ]; then
+        sed -e 's/#.*//' -e 's/[[:space:]]//g' "$s_allow" | grep -v '^$' | sort -u > "$s_out/allow"
+    else
+        echo "ERROR — nothing was checked (allowlist missing: $s_allow)" > "$s_out/verdict"; return 2
+    fi
+    comm -23 "$s_out/shared" "$s_out/allow" > "$s_out/new"
+    comm -13 "$s_out/shared" "$s_out/allow" > "$s_out/stale"
+    n_weak=$(wc -l < "$s_out/c_weak_only" | tr -d ' ')
+    n_shared=$(wc -l < "$s_out/shared" | tr -d ' ')
+    n_allow=$(comm -12 "$s_out/shared" "$s_out/allow" | wc -l | tr -d ' ')
+    n_new=$(wc -l < "$s_out/new" | tr -d ' ')
+    n_stale=$(wc -l < "$s_out/stale" | tr -d ' ')
+    summary="$n_obj C object(s) compiled, $n_weak weak-only rt_* name(s), $n_shared shared with Rust, $n_allow allowlisted, $n_new new, $n_stale stale"
+    if [ "$n_new" -eq 0 ] && [ "$n_stale" -eq 0 ]; then
+        echo "PASS — $summary" > "$s_out/verdict"; return 0
+    fi
+    echo "FAIL — $summary; new: $(tr '\n' ' ' < "$s_out/new"); stale: $(tr '\n' ' ' < "$s_out/stale")" > "$s_out/verdict"
+    return 1
+}
+
+# --- selftest -----------------------------------------------------------------
+st_fail=0
+st_case() {
+    # st_case <label> <expected rc> <expected verdict substring> <dir>
+    c_label=$1; c_want=$2; c_sub=$3; c_dir=$4
+    scan "$c_dir/rt" "$c_dir/sources" "$c_dir/roots" "$c_dir/allow" "" "$c_dir/out"
+    c_rc=$?
+    c_verdict=$(cat "$c_dir/out/verdict" 2>/dev/null)
+    if [ "$c_rc" -ne "$c_want" ] || ! printf '%s' "$c_verdict" | grep -qF -- "$c_sub"; then
+        echo "selftest FAIL [$c_label]: rc=$c_rc want=$c_want verdict='$c_verdict' want-substring='$c_sub'" >&2
+        st_fail=1
+    fi
+}
+st_fixture() {
+    # st_fixture <dir> <c body> <rust body> <allowlist body> [second rust root body]
+    f_dir=$1
+    mkdir -p "$f_dir/rt" "$f_dir/rust_a/src" "$f_dir/rust_b"
+    printf '%s\n' "$2" > "$f_dir/rt/runtime_x.c"
+    printf 'runtime_x\n' > "$f_dir/sources"
+    printf '%s\n' "$3" > "$f_dir/rust_a/src/lib.rs"
+    printf '%s\n' "${5:-}" > "$f_dir/rust_b/select.rs"
+    printf '%s\n%s\n' "$f_dir/rust_a" "$f_dir/rust_b" > "$f_dir/roots"
+    printf '%s\n' "$4" > "$f_dir/allow"
+}
+selftest() {
+    if [ -z "$CC_BIN" ] || [ -z "$NM_BIN" ]; then
+        echo "selftest FAIL: no C compiler or nm on PATH" >&2; return 1
+    fi
+    st="$WORK/selftest"
+    RUSTDEF='#[no_mangle] pub extern "C" fn rt_shared(x: i64) -> i64 { x }'
+    # 1. strong C + Rust copy: C wins under C-first muldefs -> PASS.
+    st_fixture "$st/1" 'long rt_shared(long x) { return x; }' "$RUSTDEF" ''
+    st_case "strong C owner" 0 "0 new, 0 stale" "$st/1"
+    # 2. the incident shape: weak C + Rust strong copy -> FAIL naming it.
+    st_fixture "$st/2" '__attribute__((weak)) long rt_shared(long x) { return x; }' "$RUSTDEF" ''
+    st_case "weak C loses to Rust" 1 "new: rt_shared" "$st/2"
+    # 3. the Rust copy lives in a second crate root (src/runtime/hosted shape).
+    st_fixture "$st/3" '__attribute__((weak)) long rt_hosted_x(void) { return 0; }' "$RUSTDEF" '' \
+        '#[no_mangle] pub extern "C" fn rt_hosted_x() -> i64 { 1 }'
+    st_case "Rust copy in second root" 1 "new: rt_hosted_x" "$st/3"
+    # 4. an allowlisted deliberate fallback -> PASS.
+    st_fixture "$st/4" '__attribute__((weak)) long rt_shared(long x) { return x; }' "$RUSTDEF" 'rt_shared # fixture fallback'
+    st_case "allowlisted fallback" 0 "1 allowlisted, 0 new, 0 stale" "$st/4"
+    # 5. allowlist entry no longer weak-only (made strong) -> stale FAIL.
+    st_fixture "$st/5" 'long rt_shared(long x) { return x; }' "$RUSTDEF" 'rt_shared # fixture fallback'
+    st_case "stale allowlist" 1 "stale: rt_shared" "$st/5"
+    # 6. weak in one TU, strong in another C TU of the composition -> PASS.
+    st_fixture "$st/6" '__attribute__((weak)) long rt_shared(long x) { return x; }' "$RUSTDEF" ''
+    printf 'long rt_shared(long x) { return x + 1; }\n' > "$st/6/rt/runtime_y.c"
+    printf 'runtime_y\n' >> "$st/6/sources"
+    st_case "strong in another C TU" 0 "0 new, 0 stale" "$st/6"
+    # 7. a composition source that does not compile -> ERROR, never a pass.
+    st_fixture "$st/7" 'this is not C' "$RUSTDEF" ''
+    st_case "compile failure" 2 "ERROR — nothing was checked" "$st/7"
+    # 8. an empty composition -> ERROR.
+    st_fixture "$st/8" 'long rt_shared(long x) { return x; }' "$RUSTDEF" ''
+    : > "$st/8/sources"
+    st_case "empty composition" 2 "0 C objects compiled" "$st/8"
+    # 9. no Rust definitions -> ERROR.
+    st_fixture "$st/9" '__attribute__((weak)) long rt_shared(long x) { return x; }' '// none' ''
+    st_case "no Rust names" 2 "0 Rust rt_* definitions" "$st/9"
+    # 10. a Rust extern-call mention without `fn` is not a definition -> PASS.
+    st_fixture "$st/10" '__attribute__((weak)) long rt_shared(long x) { return x; }' 'fn rt_other() {} // calls rt_shared(1)' ''
+    st_case "mention is not a definition" 0 "0 new, 0 stale" "$st/10"
+    return $st_fail
+}
+
+if ! selftest; then
+    echo "ERROR — nothing was checked (selftest failed)"
+    exit 2
+fi
+if [ "$SELFTEST_ONLY" -eq 1 ]; then
+    echo "PASS — selftest: 10 fixture(s) passed"
+    exit 0
+fi
+
+# --- real scan ----------------------------------------------------------------
+[ -n "$ALLOWLIST" ] || ALLOWLIST="$ROOT/scripts/check/hosted_rust_peer_weak_allowlist.txt"
+RC_SPL="$ROOT/src/compiler/70.backend/backend/runtime_compiler.spl"
+if [ ! -f "$RC_SPL" ]; then
+    echo "ERROR — nothing was checked (missing $RC_SPL)"; exit 2
+fi
+# The ordinary hosted composition (runtime.c + runtime_native.c + providers) is
+# the one native_all links beside; read it from compile_runtime_objects.
+grep -m1 -E '^[[:space:]]*var sources: \[text\] = \["runtime", "runtime_native",' "$RC_SPL" \
+    | sed -e 's/^.*= \[//' -e 's/\].*$//' | tr ',' '\n' | sed -e 's/[[:space:]"]//g' | grep -v '^$' > "$WORK/sources"
+if [ ! -s "$WORK/sources" ]; then
+    echo "ERROR — nothing was checked (cannot read the hosted composition from compile_runtime_objects)"; exit 2
+fi
+# The Rust crates simple_native_all bundles (src/compiler_rust/native_all/Cargo.toml).
+: > "$WORK/roots"
+for r in src/compiler_rust/runtime src/compiler_rust/compiler src/compiler_rust/native_all \
+         src/compiler_rust/common src/runtime/hosted; do
+    printf '%s\n' "$ROOT/$r" >> "$WORK/roots"
+done
+scan "$ROOT/src/runtime" "$WORK/sources" "$WORK/roots" "$ALLOWLIST" "$RUST_ARCHIVE" "$WORK/real"
+rc=$?
+cat "$WORK/real/verdict"
+exit $rc
