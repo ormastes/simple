@@ -1,0 +1,422 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+"""
+# Per-let release verdicts of compute_struct_return_releases_v1
+
+Characterization of which `Let` bindings the per-function release scan admits, and with which
+plan: a fresh struct call (`ret`, with `inner` blocks), a struct literal (`lit`, its `lend`
+count), a bound by-value parameter copy (`bind`), an array (`arr` mode, `aow` overwrites, `ain`
+inner blocks), a wrapped result (`wrap`, `warr`) and an object literal or factory (`obj`, `fac`,
+`olend`). Each function below pins one shape: field reads only, returned, moved into a call or a
+field, shadowed in a nested block, nested blocks, loops, early returns, closures capturing the
+local, returning through `if` / `match` arms, reassignment, and arrays that escape or are
+iterated.
+
+The verdicts must not change when the scan's whole-body questions are answered from a
+per-function body index instead of a walk per candidate `Let`
+(doc/08_tracking/bug/mir_shard_first_module_lowering_growth_2026-12-08.md).
+Every verdict is read with the same opt-in the AOT lane uses (`free_returned_structs`,
+`free_literal_object_locals`).
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir._MirLowering.returned_struct_free_v1.*
+
+val VERDICT_SOURCE = [
+    "struct Inner:",
+    "    v: i64",
+    "",
+    "struct Memo:",
+    "    length: i64",
+    "    inner: Inner",
+    "",
+    "class Cell:",
+    "    n: i64",
+    "",
+    "var STASH: [Memo] = []",
+    "var STASH_INNER: [Inner] = []",
+    "var STASH_INTS: [[i64]] = []",
+    "",
+    "fn make(n: i64) -> Memo:",
+    "    Memo(length: n, inner: Inner(v: n))",
+    "",
+    "fn make_cell(n: i64) -> Cell:",
+    "    Cell(n: n)",
+    "",
+    "fn maybe(n: i64) -> Option<Memo>:",
+    "    if n < 0:",
+    "        return None",
+    "    Some(Memo(length: n, inner: Inner(v: n)))",
+    "",
+    "fn ints(n: i64) -> [i64]:",
+    "    [n, n + 1]",
+    "",
+    "fn peek(m: Memo) -> i64:",
+    "    m.length",
+    "",
+    "fn peek_cell(c: Cell) -> i64:",
+    "    c.n",
+    "",
+    "fn f_plain() -> i64:",
+    "    val r = make(1)",
+    "    r.length + r.inner.v",
+    "",
+    "fn f_returned() -> Memo:",
+    "    val r = make(1)",
+    "    r",
+    "",
+    "fn f_moved_call() -> i64:",
+    "    val r = make(1)",
+    "    STASH.push(r)",
+    "    0",
+    "",
+    "fn f_moved_field() -> i64:",
+    "    val r = make(1)",
+    "    val w = Memo(length: 0, inner: r.inner)",
+    "    w.length",
+    "",
+    "fn f_inner_stored() -> i64:",
+    "    val r = make(1)",
+    "    STASH_INNER.push(r.inner)",
+    "    r.length",
+    "",
+    "fn f_shadow(c: bool) -> i64:",
+    "    val r = make(1)",
+    "    if c:",
+    "        val r = make(2)",
+    "        return r.length",
+    "    r.length",
+    "",
+    "fn f_nested(c: bool) -> i64:",
+    "    var acc = 0",
+    "    if c:",
+    "        val a = make(1)",
+    "        if a.length > 0:",
+    "            val b = make(2)",
+    "            acc = acc + b.inner.v",
+    "        acc = acc + a.length",
+    "    acc",
+    "",
+    "fn f_loops() -> i64:",
+    "    var acc = 0",
+    "    var i = 0",
+    "    while i < 3:",
+    "        val r = make(i)",
+    "        acc = acc + r.length",
+    "        i = i + 1",
+    "    for k in [1, 2]:",
+    "        val q = make(k)",
+    "        acc = acc + q.inner.v",
+    "    acc",
+    "",
+    "fn f_early(c: bool) -> i64:",
+    "    val r = make(1)",
+    "    if c:",
+    "        return 0",
+    "    r.length",
+    "",
+    "fn f_use_in_branch(c: bool) -> i64:",
+    "    val r = make(1)",
+    "    if c:",
+    "        return r.inner.v",
+    "    0",
+    "",
+    "fn f_capture() -> i64:",
+    "    val r = make(1)",
+    "    val g = \\x: x + r.length",
+    "    g(1)",
+    "",
+    "fn f_if_arm(c: bool) -> Memo:",
+    "    val r = make(1)",
+    "    if c: r else: make(2)",
+    "",
+    "fn f_match_arm(n: i64) -> Memo:",
+    "    val r = make(n)",
+    "    match n:",
+    "        case 0: r",
+    "        case _: make(3)",
+    "",
+    "fn f_match_read(n: i64) -> i64:",
+    "    match n:",
+    "        case 0:",
+    "            val r = make(n)",
+    "            r.length",
+    "        case _: 0",
+    "",
+    "fn f_reassigned() -> i64:",
+    "    var r = make(1)",
+    "    r = make(2)",
+    "    r.length",
+    "",
+    "fn f_literal() -> i64:",
+    "    val p = Memo(length: 1, inner: Inner(v: 2))",
+    "    p.length + p.inner.v",
+    "",
+    "fn f_literal_lend() -> i64:",
+    "    val p = Memo(length: 1, inner: Inner(v: 2))",
+    "    peek(p)",
+    "",
+    "fn f_literal_returned() -> Memo:",
+    "    val p = Memo(length: 1, inner: Inner(v: 2))",
+    "    p",
+    "",
+    "fn f_bind(m: Memo) -> i64:",
+    "    val x = m",
+    "    x.length",
+    "",
+    "fn f_object() -> i64:",
+    "    val c = Cell(n: 4)",
+    "    c.n",
+    "",
+    "fn f_object_lend() -> i64:",
+    "    val c = Cell(n: 4)",
+    "    peek_cell(c)",
+    "",
+    "fn f_object_returned() -> Cell:",
+    "    val c = Cell(n: 4)",
+    "    c",
+    "",
+    "fn f_factory() -> i64:",
+    "    val c = make_cell(2)",
+    "    c.n",
+    "",
+    "fn f_wrapped() -> i64:",
+    "    val o = maybe(1)",
+    "    if o.is_some():",
+    "        return o.unwrap().length",
+    "    0",
+    "",
+    "fn f_wrapped_escape() -> Memo:",
+    "    val o = maybe(1)",
+    "    o.unwrap()",
+    "",
+    "fn f_array_lit() -> i64:",
+    "    val a = [1, 2, 3]",
+    "    a.len()",
+    "",
+    "fn f_array_push() -> i64:",
+    "    var a: [i64] = []",
+    "    a.push(1)",
+    "    a.push(2)",
+    "    a.len()",
+    "",
+    "fn f_array_returned() -> [i64]:",
+    "    var a: [i64] = []",
+    "    a.push(1)",
+    "    a",
+    "",
+    "fn f_array_iter() -> i64:",
+    "    val a = [1, 2]",
+    "    var s = 0",
+    "    for e in a:",
+    "        s = s + e",
+    "    s",
+    "",
+    "fn f_array_stored() -> i64:",
+    "    val a = [1, 2]",
+    "    STASH_INTS.push(a)",
+    "    0",
+    "",
+    "fn f_array_overwrite() -> i64:",
+    "    var a: [i64] = [1]",
+    "    a = [2, 3]",
+    "    a.len()",
+    "",
+    "fn f_array_call() -> i64:",
+    "    val a = ints(2)",
+    "    a.len()",
+    "",
+    "fn f_structs_array() -> i64:",
+    "    val a = [make(1), make(2)]",
+    "    a[0].length",
+    ""
+].join("\n")
+
+fn lower_fixture(objects: bool) -> (MirLowering, HirModule):
+    """Lower the fixture. `objects` = the JIT object-release lane (`free_literal_object_locals`); off is the AOT
+    lane, where struct literals and arrays are scanned (`literal_struct_releases`)."""
+    val src = VERDICT_SOURCE
+    val ast = parse_full_frontend(src, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, Module> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: src, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("app.main", surfaces)
+    val hir = lowering.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.free_returned_structs = true
+    mir_lowering.free_literal_object_locals = objects
+    mir_lowering.prescan_module_struct_names(providers, "app.main")
+    mir_lowering.lower_module(hir)
+    (mir_lowering, hir)
+
+var _AOT_ML: MirLowering? = None
+var _AOT_HIR: HirModule? = None
+var _OBJ_ML: MirLowering? = None
+var _OBJ_HIR: HirModule? = None
+
+fn fixture(objects: bool) -> (MirLowering, HirModule):
+    if objects:
+        if not _OBJ_ML.?:
+            val (ml, hir) = lower_fixture(true)
+            _OBJ_ML = Some(ml)
+            _OBJ_HIR = Some(hir)
+        return (_OBJ_ML.unwrap(), _OBJ_HIR.unwrap())
+    if not _AOT_ML.?:
+        val (ml, hir) = lower_fixture(false)
+        _AOT_ML = Some(ml)
+        _AOT_HIR = Some(hir)
+    (_AOT_ML.unwrap(), _AOT_HIR.unwrap())
+
+fn module_function(hir: HirModule, name: text) -> HirFunction?:
+    for f in hir.functions.values():
+        if f.name == name:
+            return Some(f)
+    None
+
+fn sym_name(ml: MirLowering, sid: i64) -> text:
+    val sym_opt: HirSymbol? = ml.symbols.get_symbol_raw(sid)
+    if val s = sym_opt:
+        return s.name
+    "#{sid}"
+
+fn sorted_texts(items: [text]) -> [text]:
+    var out: [text] = []
+    for it in items:
+        var placed = false
+        var next: [text] = []
+        for o in out:
+            if not placed and it < o:
+                next = next.push(it)
+                placed = true
+            next = next.push(o)
+        if not placed:
+            next = next.push(it)
+        out = next
+    out
+
+fn let_verdicts(name: text) -> text:
+    """AOT lane verdicts of `name`."""
+    lane_verdicts(name, false)
+
+fn object_verdicts(name: text) -> text:
+    """Object-release lane verdicts of `name`."""
+    lane_verdicts(name, true)
+
+fn lane_verdicts(name: text, objects: bool) -> text:
+    """Sorted `tag:local[=value]` entries the release scan admits for `name`."""
+    val (ml, hir) = fixture(objects)
+    val fn_opt = module_function(hir, name)
+    if not fn_opt.?:
+        return "missing function {name}"
+    val fn_: HirFunction = fn_opt.unwrap()
+    ml.compute_struct_return_releases_v1(fn_)
+    var out: [text] = []
+    for sid in ml.returned_struct_release_syms.keys():
+        out = out.push("ret:{sym_name(ml, sid)}")
+    for sid in ml.returned_struct_inner_syms.keys():
+        out = out.push("inner:{sym_name(ml, sid)}={ml.returned_struct_inner_syms[sid].len()}")
+    for sid in ml.returned_struct_wrapped_syms.keys():
+        out = out.push("wrap:{sym_name(ml, sid)}={ml.returned_struct_wrapped_syms[sid]}")
+    for sid in ml.returned_struct_wrapped_array_syms.keys():
+        out = out.push("warr:{sym_name(ml, sid)}={ml.returned_struct_wrapped_array_syms[sid]}")
+    for sid in ml.literal_struct_release_syms.keys():
+        out = out.push("lit:{sym_name(ml, sid)}")
+    for sid in ml.literal_struct_lend_count.keys():
+        out = out.push("lend:{sym_name(ml, sid)}={ml.literal_struct_lend_count[sid]}")
+    for sid in ml.literal_bind_params.keys():
+        out = out.push("bind:{sym_name(ml, sid)}")
+    for sid in ml.array_release_syms.keys():
+        out = out.push("arr:{sym_name(ml, sid)}={ml.array_release_syms[sid]}")
+    for sid in ml.array_overwrite_syms.keys():
+        out = out.push("aow:{sym_name(ml, sid)}")
+    for sid in ml.array_release_inner_syms.keys():
+        out = out.push("ain:{sym_name(ml, sid)}={ml.array_release_inner_syms[sid].len()}")
+    for sid in ml.literal_object_release_syms.keys():
+        out = out.push("obj:{sym_name(ml, sid)}")
+    for sid in ml.factory_object_release_syms.keys():
+        out = out.push("fac:{sym_name(ml, sid)}")
+    for sid in ml.object_lend_expected.keys():
+        out = out.push("olend:{sym_name(ml, sid)}={ml.object_lend_expected[sid]}")
+    sorted_texts(out).join(" ")
+
+describe "per-let release verdicts, AOT lane (characterization)":
+    it "frees a fresh struct read only through field chains, with its inner block":
+        expect(let_verdicts("f_plain")).to_equal("inner:r=2 ret:r")
+
+    it "keeps a fresh struct that is returned, moved into a call or into a field":
+        expect(let_verdicts("f_returned")).to_equal("")
+        expect(let_verdicts("f_moved_call")).to_equal("")
+        expect(let_verdicts("f_moved_field")).to_equal("lit:w ret:r")
+        expect(let_verdicts("f_inner_stored")).to_equal("ret:r")
+
+    it "judges a shadowing local in a nested block on its own mentions":
+        expect(let_verdicts("f_shadow")).to_equal("inner:r=2 inner:r=2 ret:r ret:r")
+
+    it "admits lets in nested blocks, loop bodies and match arms":
+        expect(let_verdicts("f_nested")).to_equal("inner:a=2 inner:b=2 ret:a ret:b")
+        expect(let_verdicts("f_loops")).to_equal("inner:q=2 inner:r=2 ret:q ret:r")
+        expect(let_verdicts("f_match_read")).to_equal("inner:r=2 ret:r")
+
+    it "frees across an early return and a use inside a later branch":
+        expect(let_verdicts("f_early")).to_equal("inner:r=2 ret:r")
+        expect(let_verdicts("f_use_in_branch")).to_equal("inner:r=2 ret:r")
+
+    it "keeps a local a closure captures":
+        expect(let_verdicts("f_capture")).to_equal("")
+
+    it "keeps a local returned through an if or match arm":
+        expect(let_verdicts("f_if_arm")).to_equal("")
+        expect(let_verdicts("f_match_arm")).to_equal("")
+
+    it "keeps a reassigned local":
+        expect(let_verdicts("f_reassigned")).to_equal("")
+
+    it "frees struct literals and bound parameter copies, counting lends":
+        expect(let_verdicts("f_literal")).to_equal("inner:p=2 lit:p")
+        expect(let_verdicts("f_literal_lend")).to_equal("")
+        expect(let_verdicts("f_literal_returned")).to_equal("")
+        expect(let_verdicts("f_bind")).to_equal("bind:x inner:x=2 lit:x")
+
+    it "frees a wrapped result read through a variant test and unwrap field chain":
+        expect(let_verdicts("f_wrapped")).to_equal("inner:o=2 ret:o wrap:o=Option")
+        expect(let_verdicts("f_wrapped_escape")).to_equal("")
+
+    it "frees arrays that die in place and keeps escaping ones":
+        expect(let_verdicts("f_array_lit")).to_equal("arr:a=3")
+        expect(let_verdicts("f_array_push")).to_equal("arr:a=4")
+        expect(let_verdicts("f_array_returned")).to_equal("")
+        expect(let_verdicts("f_array_iter")).to_equal("arr:a=3")
+        expect(let_verdicts("f_array_stored")).to_equal("")
+        expect(let_verdicts("f_array_overwrite")).to_equal("aow:a arr:a=3")
+        expect(let_verdicts("f_array_call")).to_equal("arr:a=2")
+        expect(let_verdicts("f_structs_array")).to_equal("ain:a=2 arr:a=1")
+
+describe "per-let release verdicts, object lane (characterization)":
+    it "frees object and struct literals and factory objects, counting lends":
+        expect(object_verdicts("f_object")).to_equal("obj:c")
+        expect(object_verdicts("f_object_lend")).to_equal("obj:c olend:c=1")
+        expect(object_verdicts("f_object_returned")).to_equal("")
+        expect(object_verdicts("f_factory")).to_equal("fac:c")
+        expect(object_verdicts("f_literal")).to_equal("obj:p")
+        expect(object_verdicts("f_literal_lend")).to_equal("obj:p olend:p=1")
+        expect(object_verdicts("f_moved_field")).to_equal("obj:w ret:r")
+
+    it "keeps an object a closure captures or a field chain hands out":
+        expect(object_verdicts("f_capture")).to_equal("")
+        expect(object_verdicts("f_inner_stored")).to_equal("ret:r")
