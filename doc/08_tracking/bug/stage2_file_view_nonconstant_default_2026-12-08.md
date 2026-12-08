@@ -1,6 +1,6 @@
 # Stage 2: native cross-module file-view default argument unavailable
 
-**Status:** investigating; failed-before real native build.
+**Status:** fix implemented; installed verification pending. Real failed-before native build and admitted repaired Stage 2.
 **Source:** afd525fe00bb032eb64c21502f132f4d093a9cdf.
 **Producer SHA-256:** 5379acc4493e8b64b93637bc7152f898703442502b1508602a0c1e53f114b3b9.
 **Target/backend:** x86_64-unknown-linux-gnu LLVM, core-c-bootstrap.
@@ -21,3 +21,14 @@ callers. Run the existing dynlib_exact_admission_4os and file-view bounded
 specifications with an installed runner; retain a native before/after failure
 receipt. No provider qualification or closure is inferred from a successful
 native compile alone.
+
+
+## Repaired native build evidence
+
+Source: 97e764b629a3b59617d3a1b5e04b061592c0a733.
+LLVM native build: 1,743 compiled, 0 cached, 0 failed; compile 535.3 s,
+link 32.8 s. Stage 2 sanity returned pass; receiver and positional
+Stage 3 route checks returned PASS. Admitted compiler SHA-256:
+bccfa45a5d8914cb2d7213ac44c2316c340f5411b0fbfd78dbb989fa3791e9d8.
+The phase verification matrix is running. No installed regression PASS
+or Phase 3/4 qualification is claimed.
