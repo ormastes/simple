@@ -1,7 +1,7 @@
 # str.rfind / last_index_of not found in nested call context (seed interpreter)
 
 - id: seed_nested_call_rfind_missing_2026-11-15
-- status: open (seed side); Simple call site worked around
+- status: wait-verify (2026-12-08 ARM64: star_import_fix_edit_spec.spl 8/8 PASS, direct chained rfind probe rc=0 in interp+JIT, wa_src_lane3_workarounds_spec.spl timed out at 50s; lint_star_import.spl:481-483 @workaround stays gated until pre-fix frozen Stage-1 seeds are superseded)
 - component: seed interpreter (`src/compiler_rust/compiler/src/interpreter_helpers/method_dispatch.rs`, `call_method_on_value`, `Value::Str` arm)
 - found by: `simple lint` on any `src/compiler/**` file dying with
   `error: semantic: src/app/cli/lint_entry.spl:481:9: method 'rfind' not found on value of type str in nested call context`
