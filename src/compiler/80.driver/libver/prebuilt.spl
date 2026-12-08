@@ -96,25 +96,44 @@ fn _len_frame(value: text) -> text:
     "{value.len()}:" + value
 
 fn _sort_texts_ascii(items: [text]) -> [text]:
-    var out: [text] = []
-    var i = 0
-    while i < items.len():
-        val item = items[i]
-        var pos = 0
-        while pos < out.len() and out[pos] < item:
-            pos = pos + 1
+    val n = items.len()
+    if n <= 1:
+        return items
+    var cur: [text] = []
+    var idx = 0
+    while idx < n:
+        cur.push(items[idx])
+        idx = idx + 1
+    var width = 1
+    while width < n:
         var next: [text] = []
-        var j = 0
-        while j < out.len():
-            if j == pos:
-                next.push(item)
-            next.push(out[j])
-            j = j + 1
-        if pos == out.len():
-            next.push(item)
-        out = next
-        i = i + 1
-    out
+        var left = 0
+        while left < n:
+            var mid = left + width
+            if mid > n:
+                mid = n
+            var right = left + width + width
+            if right > n:
+                right = n
+            var i = left
+            var j = mid
+            while i < mid and j < right:
+                if cur[i] <= cur[j]:
+                    next.push(cur[i])
+                    i = i + 1
+                else:
+                    next.push(cur[j])
+                    j = j + 1
+            while i < mid:
+                next.push(cur[i])
+                i = i + 1
+            while j < right:
+                next.push(cur[j])
+                j = j + 1
+            left = right
+        cur = next
+        width = width + width
+    cur
 
 fn _digest_valid_hex(value: text) -> bool:
     if value.len() != 64:
@@ -354,12 +373,14 @@ fn prebuilt_extract_source_layers_v1(source: text) -> PrebuiltSourceLayersV1:
         pending_effect_attr = false
 
     val sorted_exports = _sort_texts_ascii(exports_index)
-    var iface_serial = "simple/prebuilt-iface/v1"
+    var iface_buf: [text] = ["simple/prebuilt-iface/v1"]
     for p in iface_parts:
-        iface_serial = iface_serial + "|" + _len_frame(p)
-    var spec_serial = "simple/prebuilt-spec-facts/v1"
+        iface_buf.push(_len_frame(p))
+    val iface_serial = iface_buf.join("|")
+    var spec_buf: [text] = ["simple/prebuilt-spec-facts/v1"]
     for s in spec_parts:
-        spec_serial = spec_serial + "|" + _len_frame(s)
+        spec_buf.push(_len_frame(s))
+    val spec_serial = spec_buf.join("|")
 
     PrebuiltSourceLayersV1(
         source_digest: src_digest,
@@ -372,30 +393,31 @@ fn prebuilt_extract_source_layers_v1(source: text) -> PrebuiltSourceLayersV1:
 
 fn prebuilt_combine_source_layers_v1(named_sources: [(text, text)]) -> PrebuiltSourceLayersV1:
     """Deterministically combine `(rel_path, source_text)` pairs into pack-level digests."""
+    var path_index: Dict<text, i64> = {}
     var paths: [text] = []
     var i = 0
     while i < named_sources.len():
-        paths.push(named_sources[i].0)
+        val p = named_sources[i].0.replace("\\", "/")
+        paths.push(p)
+        if not path_index.contains_key(p):
+            path_index[p] = i
         i = i + 1
     val sorted_paths = _sort_texts_ascii(paths)
-    var raw_serial = "simple/prebuilt-pack-src/v1"
-    var iface_serial = "simple/prebuilt-pack-iface/v1"
-    var spec_serial = "simple/prebuilt-pack-spec/v1"
+    var raw_buf: [text] = ["simple/prebuilt-pack-src/v1"]
+    var iface_buf: [text] = ["simple/prebuilt-pack-iface/v1"]
+    var spec_buf: [text] = ["simple/prebuilt-pack-spec/v1"]
     var all_iface_parts: [text] = []
     var all_exports: [text] = []
     var all_spec_parts: [text] = []
     for p in sorted_paths:
-        var src = ""
-        var j = 0
-        while j < named_sources.len():
-            if named_sources[j].0 == p:
-                src = named_sources[j].1
-                break
-            j = j + 1
+        val src = named_sources[path_index[p]].1
         val one = prebuilt_extract_source_layers_v1(src)
-        raw_serial = raw_serial + "|" + _len_frame(p) + "|" + _len_frame(one.source_digest)
-        iface_serial = iface_serial + "|" + _len_frame(p) + "|" + _len_frame(one.iface_digest)
-        spec_serial = spec_serial + "|" + _len_frame(p) + "|" + _len_frame(one.spec_facts_digest)
+        raw_buf.push(_len_frame(p))
+        raw_buf.push(_len_frame(one.source_digest))
+        iface_buf.push(_len_frame(p))
+        iface_buf.push(_len_frame(one.iface_digest))
+        spec_buf.push(_len_frame(p))
+        spec_buf.push(_len_frame(one.spec_facts_digest))
         for part in one.iface_parts:
             all_iface_parts.push(p + ":" + part)
         for exp in one.exports_index:
@@ -403,9 +425,9 @@ fn prebuilt_combine_source_layers_v1(named_sources: [(text, text)]) -> PrebuiltS
         for sp in one.spec_parts:
             all_spec_parts.push(p + ":" + sp)
     PrebuiltSourceLayersV1(
-        source_digest: sha256_text(raw_serial),
-        iface_digest: sha256_text(iface_serial),
-        spec_facts_digest: sha256_text(spec_serial),
+        source_digest: sha256_text(raw_buf.join("|")),
+        iface_digest: sha256_text(iface_buf.join("|")),
+        spec_facts_digest: sha256_text(spec_buf.join("|")),
         iface_parts: all_iface_parts,
         exports_index: _sort_texts_ascii(all_exports),
         spec_parts: all_spec_parts

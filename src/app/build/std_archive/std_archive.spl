@@ -16,8 +16,13 @@
 #     std-archive-refused: sha256-mismatch: <path>
 
 use std.nogc_sync_mut.io_runtime.{file_exists, file_read, file_hash_sha256_or_empty}
-use std.nogc_sync_mut.io.dir_ops.{dir_walk}
+use std.nogc_sync_mut.io.dir_ops.{dir_walk, is_dir}
 use app.io.env_ops.{env_get}
+use compiler.driver.libver.sidecar.{sdn_unquote}
+use compiler.driver.libver.prebuilt.{
+    CarbonLibPackDefV1, PrebuiltHostCompatV1, PrebuiltPackAdmitV1,
+    libver_parse_prebuilt_sidecar_v1, prebuilt_admit_archive_v1
+}
 
 val STD_ARCHIVE_NAME = "libsimple_std"
 
@@ -69,9 +74,37 @@ fn _field(src: text, key: text) -> text:
     while i < lines.len():
         val l = lines[i].trim()
         if l.starts_with(key + ":"):
-            return l[key.len() + 1:].trim()
+            val raw = l[key.len() + 1:].trim()
+            match sdn_unquote(raw):
+                case Some(unquoted): return unquoted
+                case None:
+                    if raw.starts_with("\"") or raw.ends_with("\""):
+                        return ""
+                    return raw
         i = i + 1
     ""
+
+fn _sidecar_looks_prebuilt_v1(src: text) -> bool:
+    for raw_line in src.replace("\r", "").split("\n"):
+        val t = raw_line.trim()
+        if t.starts_with("source_sha256:") or t.starts_with("spec_facts_digest:") or
+                t.starts_with("cache_layer:") or t.starts_with("semantic_mode:") or
+                t.starts_with("build_profile:") or t.starts_with("compiler_identity:") or
+                t.starts_with("runtime_identity:") or t.starts_with("exports_index:") or
+                t.starts_with("deps:"):
+            return true
+    false
+
+fn _map_prebuilt_refusal(code: text, archive_path: text, triple: text, cpu_tier: text, got_triple: text, got_tier: text) -> StdArchiveAdmit:
+    if code == "HashMismatch":
+        return _refuse("sha256-mismatch: " + archive_path)
+    if code == "TripleMismatch":
+        return _refuse("triple-mismatch: " + got_triple + " != " + triple)
+    if code == "TierTooHigh" or code == "TierUnknown":
+        return _refuse("tier-mismatch: " + got_tier + " != " + cpu_tier)
+    if code == "NameMismatch":
+        return _refuse("name-mismatch: " + _base_name(archive_path))
+    _refuse(code + ": " + archive_path)
 
 fn std_archive_parse_sidecar(src: text) -> StdArchiveSidecar:
     """Parse `key: value` lines; every absent required field is listed in `missing`."""
@@ -94,27 +127,71 @@ fn _refuse(code: text) -> StdArchiveAdmit:
     StdArchiveAdmit(false, "std-archive-refused: " + code)
 
 fn std_archive_admit(archive_path: text, triple: text, cpu_tier: text) -> StdArchiveAdmit:
-    """Link-time admission of a prebuilt std archive for (triple, cpu_tier).
+    """Link-time admission of a prebuilt archive for (triple, cpu_tier).
 
-    TODO(libver): once compiler.driver.libver lands, also call
-    `libver_link_check(archive_file_name, sidecar_text, host)` here and refuse
-    with `v.refusal.unwrap().name()` when `not v.ok` (ABI/producer checks)."""
+    Delegates full PrebuiltSidecarV1 sidecars to `libver_parse_prebuilt_sidecar_v1` +
+    `prebuilt_admit_archive_v1` while preserving backward compatibility for legacy
+    9-field `StdArchiveSidecar` fixtures."""
     if not file_exists(archive_path):
         return _refuse("missing-archive: " + archive_path)
     val sidecar_path = std_archive_sidecar_path(archive_path)
     if not file_exists(sidecar_path):
         return _refuse("missing-sidecar: " + sidecar_path)
-    val s = std_archive_parse_sidecar(file_read(sidecar_path))
+    val sidecar_text = file_read(sidecar_path)
+    val archive_sha = file_hash_sha256_or_empty(archive_path)
+    val archive_name = _base_name(archive_path)
+
+    val pre_opt = libver_parse_prebuilt_sidecar_v1(sidecar_text)
+    if pre_opt.is_some():
+        val pre = pre_opt.unwrap()
+        val pack = CarbonLibPackDefV1(
+            name: pre.id.name,
+            domain: "prebuilt",
+            kind: "library",
+            semver: pre.id.semver,
+            abi_major: pre.id.abi_major,
+            abi_minor: pre.id.abi_minor,
+            roots: [],
+            deps: pre.deps
+        )
+        val host = PrebuiltHostCompatV1(
+            triple: triple,
+            tier_base: cpu_tier,
+            tier_features: [],
+            abi_major_supported: pre.id.abi_major,
+            abi_minor_supported: pre.id.abi_minor,
+            abi_window: 0,
+            deprecated_abi: [],
+            semantic_mode: pre.semantic_mode,
+            build_profile: pre.build_profile,
+            compiler_identity: "",
+            runtime_identity: "",
+            producer_required: None
+        )
+        val verdict = prebuilt_admit_archive_v1(
+            archive_name, archive_sha, sidecar_text, pack, host, "", ""
+        )
+        if not verdict.ok:
+            return _map_prebuilt_refusal(
+                verdict.refusal_code, archive_path, triple, cpu_tier,
+                pre.id.triple, pre.id.cpu_tier
+            )
+        return StdArchiveAdmit(true, "")
+
+    if _sidecar_looks_prebuilt_v1(sidecar_text):
+        return _refuse("malformed-prebuilt-sidecar: " + sidecar_path)
+
+    val s = std_archive_parse_sidecar(sidecar_text)
     if s.missing.len() > 0:
         return _refuse("missing-field: " + s.missing[0])
     val expected = std_archive_file_name(s.semver, s.triple, s.cpu_tier)
-    if s.name != STD_ARCHIVE_NAME or _base_name(archive_path) != expected:
-        return _refuse("name-mismatch: " + _base_name(archive_path) + " != " + expected)
+    if s.name != STD_ARCHIVE_NAME or archive_name != expected:
+        return _refuse("name-mismatch: " + archive_name + " != " + expected)
     if s.triple != triple:
         return _refuse("triple-mismatch: " + s.triple + " != " + triple)
     if s.cpu_tier != cpu_tier:
         return _refuse("tier-mismatch: " + s.cpu_tier + " != " + cpu_tier)
-    if file_hash_sha256_or_empty(archive_path) != s.sha256:
+    if archive_sha != s.sha256:
         return _refuse("sha256-mismatch: " + archive_path)
     StdArchiveAdmit(true, "")
 
@@ -124,16 +201,61 @@ pub fn std_archive_admit_strict_v1(archive_path: text, triple: text, cpu_tier: t
     if not base.ok:
         return base
     val s = std_archive_parse_sidecar(file_read(std_archive_sidecar_path(archive_path)))
-    if s.iface_digest == "unknown":
+    if s.iface_digest == "unknown" or s.iface_digest == "":
         return _refuse("placeholder-iface-digest: " + archive_path)
     base
+
+pub fn std_archive_admit_prebuilt_v1(
+    archive_path: text,
+    pack: CarbonLibPackDefV1,
+    host: PrebuiltHostCompatV1,
+    expected_iface_digest: text = "",
+    expected_spec_facts_digest: text = ""
+) -> PrebuiltPackAdmitV1:
+    """Full fail-closed PrebuiltPackAdmitV1 admission via `prebuilt_admit_archive_v1`."""
+    val archive_name = _base_name(archive_path)
+    if not file_exists(archive_path):
+        return PrebuiltPackAdmitV1(
+            ok: false, pack_name: pack.name, refusal_code: "ArchiveMissing",
+            archive_name: archive_name, archive_sha256: "",
+            iface_digest: "", spec_facts_digest: "", abi_digest: "",
+            link_export_digest: "", exports_index: [], deps: [],
+            parsed: 0, typed: 0, lowered: 0, emitted: 0
+        )
+    val sidecar_path = std_archive_sidecar_path(archive_path)
+    if not file_exists(sidecar_path):
+        return PrebuiltPackAdmitV1(
+            ok: false, pack_name: pack.name, refusal_code: "SidecarMissing",
+            archive_name: archive_name, archive_sha256: "",
+            iface_digest: "", spec_facts_digest: "", abi_digest: "",
+            link_export_digest: "", exports_index: [], deps: [],
+            parsed: 0, typed: 0, lowered: 0, emitted: 0
+        )
+    val archive_sha = file_hash_sha256_or_empty(archive_path)
+    val sidecar_text = file_read(sidecar_path)
+    val s = std_archive_parse_sidecar(sidecar_text)
+    if s.iface_digest == "unknown" or s.iface_digest == "":
+        return PrebuiltPackAdmitV1(
+            ok: false, pack_name: pack.name, refusal_code: "PlaceholderIfaceDigest",
+            archive_name: archive_name, archive_sha256: archive_sha,
+            iface_digest: s.iface_digest, spec_facts_digest: "", abi_digest: "",
+            link_export_digest: "", exports_index: [], deps: [],
+            parsed: 0, typed: 0, lowered: 0, emitted: 0
+        )
+    prebuilt_admit_archive_v1(
+        archive_name, archive_sha, sidecar_text, pack, host,
+        expected_iface_digest, expected_spec_facts_digest
+    )
 
 pub fn std_archive_collect_unit_paths_v1(root: text) -> [text]:
     """Collect sorted `.spl` unit paths under `root` for canonical interface digesting."""
     if root == "":
         return []
-    if file_exists(root) and root.ends_with(".spl"):
-        return [root]
+    val norm_root = root.replace("\\", "/")
+    if file_exists(root) and norm_root.ends_with(".spl"):
+        return [norm_root]
+    if not is_dir(root):
+        return []
     var out: [text] = []
     for p in dir_walk(root):
         val norm = p.replace("\\", "/")
