@@ -1,9 +1,12 @@
 # Caret Linux Podman launches write no session record; shared-API Podman gate refuses root, but the guest runs it as root
 
-- Status: open. Two defects, both found while preparing the P4 orchestrator runbook, and neither
-  has a fix yet: (1) a Caret Linux Podman launch writes no session record; (2) the
-  `podman_shared_api_live_spec` machine-policy gate refuses uid 0, but the QEMU guest wrapper runs
-  it as root (via `sudo`), so in the guest it can only report BLOCKED.
+- Status: wait-verify. Both defects found while preparing the P4 orchestrator runbook
+  are fixed in tree: (1) `_cs_launch_in_container` now saves a `CsContainerSessionRecordV1`
+  (`4ce5e0e95ef`); (2) `podman_shared_api_live_spec.spl` and
+  `scripts/check/check-linux-orchestrator-host-qemu.shs` run gate 1 as the non-root
+  `simple-host` principal (`b72ad02ccaa`). Live QEMU guest / rootless Podman verification
+  remains pending (`podman` and `/etc/simple/container` + `/var/lib/simple/container`
+  absent on host).
 - Severity: P2. A crashed Linux container session can never be listed, cleaned up or relaunched
   through the orchestrator, and a `--worktree` worktree is leaked after shutdown.
 - Found: 2026-11-30 on `release/1.0.0` at `71eff78f46d`, aarch64 Linux, rootless Podman
@@ -71,3 +74,11 @@ in step c passes, including `caret_native_loopback_spec`.
 So in the guest the row can only report BLOCKED (`installed machine policy unavailable`). The paths are
 fixed literals with no override. This is by design, so a host run needs a one-time root install that
 uses a non-root principal. Not verified live: no guest run was made for this record.
+
+## 2026-12-08 ARM64 verification
+
+- **Status:** `wait-verify` (both code defects fixed in tree; live Podman/QEMU guest verification blocked on host without `podman` or installed machine policy).
+- `test/01_unit/app/llm_caret/cs_container_podman_record_spec.spl` (`--mode=interpreter`): **5/5 PASS** (`outcome=OK`).
+- `test/01_unit/app/llm_caret/cs_container_lifecycle_v1_spec.spl` (`--mode=interpreter`): **8/8 PASS** (`outcome=OK`).
+- `test/03_system/app/container/feature/podman_shared_api_live_spec.spl` (`--mode=interpreter`): **`outcome=BLOCKED`** (0 passed, 0 failed, 6 blocked, exit 6) because `podman`, `/etc/simple/container`, and `/var/lib/simple/container` are absent on this host.
+- Verified `scripts/check/check-linux-orchestrator-host-qemu.shs:244-246,611-612,683-691` provisions `/var/lib/simple/container` as `simple-host:simple-host 0700` and invokes `podman_shared_api_live_spec.spl` via `sudo -u simple-host -g simple-host`.
