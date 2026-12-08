@@ -1,6 +1,6 @@
 # Caret closure: enum payload, local binding, collection method HIR/MIR failures
 
-Status: OPEN (P2) — 2026-12-08 ARM64: `caret_closure_enum_payload_binding_collection_spec.spl` failed 17/22 (5 failed) and `caret_closure_enum_payload_prevention_spec.spl` failed 1/2 (1 failed) due to `E-MIR-TYPE-Any` emitted into `ml.errors`. Previously: fixed 2026-11-11 (lane p3-caret1).
+Status: FIXED (P2) — 2026-12-08: Fixed in `src/compiler/10.frontend/core/parser_stmts.spl` (`infer_expr_type_from_parse` no longer returns `TYPE_ARRAY_ANY` for `EXPR_ARRAY_LIT`); `caret_closure_enum_payload_binding_collection_spec.spl` 22/22 PASS and `caret_closure_enum_payload_prevention_spec.spl` 2/2 PASS under `--mode=interpreter`. Previously: reopened 2026-12-08 ARM64 after earlier 2026-11-11 fix (lane p3-caret1).
 
 The parent bug covered missing leaf providers (file_read, print_raw, pane-manager
 adapters) and leaf type gaps (ModelProfileV1 import, SMTP `List` return types).
@@ -73,3 +73,36 @@ Traversed on work/p3-caret1-20261111 (origin/release/1.0.0 tip 79d5af6723f6).
   separate native-closure admission row (llm_caret_native_closure_admission),
   which this lane traversed BLOCKED; the HIR->MIR diagnostic classes this bug
   tracks are all green.
+
+## Addendum 2026-12-08 — unannotated `val` array literal `TYPE_ARRAY_ANY` fix
+
+Reopened on 2026-12-08 because MIR lowering began recording `E-MIR-TYPE-Any` into
+`ml.errors` whenever an unannotated `val` binding was initialized from an array
+literal (`val ks = [Kind.V(r), Kind.V(size)]`, `val xs = [1, 2, size]`,
+`val names = [" a ", "b "]`), failing 5/22 cases in
+`test/01_unit/compiler/50.mir/caret_closure_enum_payload_binding_collection_spec.spl`
+and 1/2 cases in
+`test/01_unit/compiler/50.mir/caret_closure_enum_payload_prevention_spec.spl`.
+
+- Root cause: `infer_expr_type_from_parse` in
+  `src/compiler/10.frontend/core/parser_stmts.spl` returned `TYPE_ARRAY_ANY`
+  for `EXPR_ARRAY_LIT` when called by `parse_val_decl_stmt` (whereas
+  `parse_var_decl_stmt` left `type_tag = 0`). `_FlatAstBridge/convert_nodes.spl`
+  converted `TYPE_ARRAY_ANY` into `TypeKind.Array(Named("__any", []))`, causing
+  HIR lowering to treat the unannotated `val` as explicitly typed `[__any]` and
+  emit `HirTypeKind.Array(HirTypeKind.Any, None)` even when the initializer
+  inferred `[text]`, `[i64]`, etc.
+- Fix: `infer_expr_type_from_parse` returns `0` (`TYPE_VOID` ->
+  `TypeKind.Infer`) for `EXPR_ARRAY_LIT`, letting HIR/MIR infer the concrete
+  element type identically to `var` bindings while leaving explicit `[any]`
+  annotations and `E-MIR-TYPE-Any` enforcement untouched.
+- Verification (`bin/local/simple test ... --mode=interpreter` with
+  `SIMPLE_LIB=src`):
+  - `test/01_unit/compiler/50.mir/caret_closure_enum_payload_binding_collection_spec.spl`:
+    22/22 PASS
+  - `test/01_unit/compiler/50.mir/caret_closure_enum_payload_prevention_spec.spl`:
+    2/2 PASS
+  - `test/01_unit/compiler/50.mir/packed_f64_array_lane_spec.spl`: 18/18 PASS
+  - `test/01_unit/compiler/50.mir/mir_lowering_types_regression_spec.spl`:
+    5/5 PASS
+  - `test/01_unit/compiler/50.mir/array_move_lowering_spec.spl`: 60/60 PASS
