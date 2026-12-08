@@ -880,6 +880,7 @@ typedef struct CommandEntry {
     VkCommandBuffer cmd;
     int64_t bound_pipeline;
     int ended;
+    int needs_compute_barrier;
     uint64_t retained_bytes;
 } CommandEntry;
 
@@ -2446,13 +2447,15 @@ SPL_VK_EXPORT int64_t rt_vulkan_readback_u32_raw_checksum(
         return -1;
     }
     const uint8_t *src = (const uint8_t *)b->mapped + (size_t)offset;
+    const uint8_t *sum_src = src;
     if (data_ptr != 0) {
         memcpy((void *)(uintptr_t)data_ptr, src, (size_t)byte_count);
+        sum_src = (const uint8_t *)(uintptr_t)data_ptr;
     }
     uint64_t sum = 0;
     for (int64_t i = 0; i < pixel_count; i++) {
         uint32_t px = 0;
-        memcpy(&px, src + (size_t)(i * 4), 4);
+        memcpy(&px, sum_src + (size_t)(i * 4), 4);
         sum += (uint64_t)px;
     }
     unlock_state();
@@ -2903,6 +2906,7 @@ static int64_t begin_compute_internal_locked(int allow_under_async_session) {
     g_vk.commands[slot].cmd = cmd;
     g_vk.commands[slot].bound_pipeline = 0;
     g_vk.commands[slot].ended = 0;
+    g_vk.commands[slot].needs_compute_barrier = 0;
     g_vk.commands[slot].retained_bytes = 0;
     return h;
 }
@@ -3003,6 +3007,7 @@ SPL_VK_EXPORT int64_t rt_vulkan_dispatch(int64_t cmd, int64_t x, int64_t y, int6
     }
     g_vk.dev_api.cmd_dispatch(c->cmd, (uint32_t)x, (uint32_t)y, (uint32_t)z);
     emit_compute_barrier_locked(c->cmd);
+    c->needs_compute_barrier = 0;
     unlock_state();
     return 1;
 }
@@ -3016,6 +3021,7 @@ SPL_VK_EXPORT int64_t rt_vulkan_dispatch_nobarrier(int64_t cmd, int64_t x, int64
         return 0;
     }
     g_vk.dev_api.cmd_dispatch(c->cmd, (uint32_t)x, (uint32_t)y, (uint32_t)z);
+    c->needs_compute_barrier = 1;
     unlock_state();
     return 1;
 }
@@ -3028,6 +3034,7 @@ SPL_VK_EXPORT int64_t rt_vulkan_cmd_compute_barrier(int64_t cmd) {
         return 0;
     }
     emit_compute_barrier_locked(c->cmd);
+    c->needs_compute_barrier = 0;
     unlock_state();
     return 1;
 }
@@ -3039,6 +3046,10 @@ SPL_VK_EXPORT int64_t rt_vulkan_end_compute(int64_t cmd) {
         set_last_error_locked("end_compute: unknown command handle");
         unlock_state();
         return 0;
+    }
+    if (c->needs_compute_barrier) {
+        emit_compute_barrier_locked(c->cmd);
+        c->needs_compute_barrier = 0;
     }
     VkResult res = g_vk.dev_api.end_command_buffer(c->cmd);
     if (res == VK_SUCCESS) c->ended = 1;

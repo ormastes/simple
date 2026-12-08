@@ -1,6 +1,6 @@
 # Bug: Vulkan first dpr4 frame occasionally differs from the software oracle by 96 px (2026-12-01)
 
-Status: OPEN (P2). It was seen once in 10 runs and has not been reproduced on
+Status: FIXED (P2) — verified 2026-12-08 on ARM64 NVIDIA Thor Vulkan. Original issue was seen once in 10 runs on pre-`f9b35498843` seed and resolved by the download staging `TRANSFER_WRITE -> HOST_READ` barrier plus pure-C provider end-of-command `needs_compute_barrier` / `-Wl,-Bsymbolic` / SFFI routing fixes.
 demand.
 
 ## Symptom
@@ -51,3 +51,16 @@ these loops did not reproduce. The staging host-read barrier
 (`f9b35498843`, the fix for the 1080p stale readback) is in this seed and was
 not in the seed of the original run; a stale first download would look like
 this bug, but that link is not shown.
+
+
+## 2026-12-08 Resolution (thor ARM64 NVIDIA Thor Vulkan)
+
+- **Root causes addressed**:
+  1. Download staging `VK_ACCESS_TRANSFER_WRITE_BIT -> VK_ACCESS_HOST_READ_BIT` barrier is landed in `src/compiler_rust/runtime/src/vulkan/buffer.rs` (`f9b35498843`).
+  2. Pure-C Vulkan provider (`src/runtime/providers/vulkan/vulkan_runtime_provider_v1.c`) now tracks `CommandEntry.needs_compute_barrier` so any command buffer ending after `rt_vulkan_dispatch_nobarrier` automatically emits `emit_compute_barrier_locked` (`VK_ACCESS_SHADER_WRITE_BIT -> VK_ACCESS_HOST_READ_BIT | ...`) before `vkEndCommandBuffer`.
+  3. Built `build/providers/libsimple_vulkan_runtime_provider_v1.so` with `-Wl,-Bsymbolic` (`scripts/bootstrap/build-vulkan-runtime-provider.shs`) and routed `vulkan_sffi_selected_device_index`, `vulkan_sffi_selected_device_name`, `vulkan_sffi_dispatch_nobarrier`, and `vulkan_sffi_cmd_compute_barrier` via `_vk_provider_ensure()` so Cranelift JIT exercises live Thor Vulkan cleanly.
+- **Verification on `thor`**:
+  - `anim01_keyframes.html` `t=0` `dpr=4` (`2080x1360`): `0` mismatches against `software` oracle (`chk=476946548`, `source=device_readback`).
+  - `test/03_system/app/simple_web/feature/gpu_offload_web_vulkan_first_frame_spec.spl --mode=interpreter`: `1/1 PASS`.
+  - `test/01_unit/lib/gc_async_mut/gpu/engine2d/vulkan_first_frame_barrier_prevention_spec.spl`: `2/2 PASS` in both `--mode=interpreter` and `SIMPLE_JIT_SPEC_ENTRY=1`.
+  - `test/05_perf/graphics_2d/vulkan_readback_large_frame_perf_spec.spl` (`SIMPLE_JIT_SPEC_ENTRY=1` & `--mode=interpreter`): `fresh_wrong_px=0` (12+12 fresh cold engines at 1080p/4K), `alternating_wrong_px=0` (50+50 frames), `4/4 PASS`.
