@@ -1389,9 +1389,10 @@ const SMALL_MARKS_MAX: usize = 16;
 /// A frame's marks. Keys are owned by the frame (no process- or thread-wide
 /// interning, so nothing outlives the frame). An entry is never removed, only
 /// set [`UNMARKED`], so the next binding of the same name refreshes it in
-/// place without allocating. A full small form gives a NEW name an
-/// [`UNMARKED`] slot before switching to the map, so the scan never exceeds
-/// [`SMALL_MARKS_MAX`] entries.
+/// place without allocating. A NEW name past [`SMALL_MARKS_MAX`] entries
+/// switches the frame to the map (never evicting a dead slot's key), so the
+/// scan never exceeds [`SMALL_MARKS_MAX`] entries and every distinct name
+/// costs one key per frame.
 #[derive(Clone, Debug)]
 enum DeclaredMarks {
     Small(smallvec::SmallVec<[(Box<str>, u8); 4]>),
@@ -1429,13 +1430,13 @@ impl DeclaredWidths {
         crate::perf_counters::bump(&crate::perf_counters::DECLARED_WIDTH_KEY_INSERTS, 1);
         match &mut self.marks {
             DeclaredMarks::Small(entries) => {
-                // Grow first (so up to SMALL_MARKS_MAX names alternating
-                // in one loop body each keep their own slot), then reuse a
-                // dead slot, and only then move to the hash form.
+                // Grow, then move to the hash form. A dead slot is NOT
+                // handed to the new name: its key would be evicted, and a
+                // loop whose sibling blocks bind more than SMALL_MARKS_MAX
+                // distinct names would re-allocate the evicted keys every
+                // iteration (todo 926).
                 if entries.len() < SMALL_MARKS_MAX {
                     entries.push((name.into(), w));
-                } else if let Some(free) = entries.iter_mut().find(|(_, mark)| *mark == UNMARKED) {
-                    *free = (name.into(), w);
                 } else {
                     let mut map: FrameMap<Box<str>, u8> = entries.drain(..).collect();
                     map.insert(name.into(), w);
