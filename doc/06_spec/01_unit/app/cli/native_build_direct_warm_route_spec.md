@@ -28,3 +28,26 @@ The executable unit verifies ordinary positive argument shape, special
 negative requests and the distinct coordinator/direct lifecycle routing.
 The separate Windows integration fixture must establish actual native
 behavior. No runtime test-pass claim is made here.
+
+## Opt-in performance attribution
+
+With the existing `SIMPLE_BUILD_TRACE=1` trace facade enabled, the direct
+owner emits monotonic `coordinator:span` records (PID, start_ms, end_ms) for
+cache admission/apply/restore, producer binding, source-authority opening,
+environment bind/restore, policy, cache lease acquire/release, lookup/restore,
+actual in-process compilation, and receipt finish. A hit has no compile or
+receipt-finish span. A refused or failed operation still closes its attempted
+span where that operation returned normally.
+
+The shared receipt finish owner emits nested `warm_finish_*` intervals for
+runtime/profile validation, candidate read, source validation, object/runtime
+input hashing and output digest, artifact admission/copy/verification,
+receipt write, disk-bound enforcement, and cleanup. Only attempted nested
+phases appear. Bounded scalar records report existing source/object/input
+counts, output bytes (-1 if size was not read), copy verdict, removed-file
+count, receipt promotion verdict and deltas of existing read/hash counters.
+No additional scan, hash, stat or default-path trace interpolation is added.
+
+Compare absolute intervals by PID; do not add nested intervals to their
+enclosing direct receipt-finish duration. This source contract and actual
+five-edit native timing attribution are **NOT_RUN** for this candidate.
