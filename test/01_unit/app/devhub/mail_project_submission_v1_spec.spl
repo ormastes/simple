@@ -1,0 +1,41 @@
+use std.spec.{describe, it, expect, step}
+use app.devhub.project_authority_v1.*
+use app.devhub.mail_project_submission_v1.*
+use app.mail_server.spool_admission_v1.*
+use app.mail_server.delivery_state_v1.*
+use std.common.contracts.security.authority_v1.{ExecutionPermitV1, AuditDurabilityObligation, RealmId}
+use std.nogc_sync_mut.security.ssod.authority_store_v1.{AuthorityStoreV1}
+
+describe "Project-origin local mail submission":
+    it "requires current exact mail authority and rejects an entire mixed envelope before the spool":
+        step("Create a synthetic current authority, account and local mailbox binding")
+        var store = AuthorityStoreV1.new("team")
+        store.register_principal("alice")
+        val caller = store.create_session("alice", "device", "fixture", 100, 1000).unwrap()
+        val scope = DevHubProjectScopeV1(realm: RealmId(value: "team"), project_id: "project", policy_revision: store.policy_revision)
+        val permit = ExecutionPermitV1(permit_id: "fixture", operation: devhub_project_operation_v1(DevHubProjectOperationV1.MailSend),
+            resource: devhub_project_resource_v1(scope), principal: caller.principal, session_id: caller.session_id,
+            session_generation: caller.session_generation, policy_revision: scope.policy_revision, expires_at_ms: 500,
+            durability: AuditDurabilityObligation.DurableIntentBeforeEffect)
+        val binding = MailProjectAccountBindingV1(realm: scope.realm, project_id: scope.project_id, principal: caller.principal,
+            account_id: "mail-a", policy_revision: scope.policy_revision, sender: "alice@local.invalid",
+            local_destinations: ["bob@local.invalid"])
+        val local_recipient = MailSpoolRecipientV1(delivery_id: MailDeliveryIdV1(value: "d1"), recipient: MailRecipientV1(value: "bob@local.invalid"))
+        val third_party = MailSpoolRecipientV1(delivery_id: MailDeliveryIdV1(value: "d2"), recipient: MailRecipientV1(value: "third-party@example.invalid"))
+        var envelope = MailProjectSubmissionEnvelopeV1(message_id: MailMessageIdV1(value: "m1"), sender: binding.sender,
+            recipients: [local_recipient, third_party], raw_message: [65, 0, 255])
+        val clock = MailDeliveryClockV1(value: 200)
+        step("No valid spool root is needed to reject a mixed local/external envelope")
+        val mixed = devhub_mail_project_submit_local_v1("", store, caller, scope, permit, binding, envelope, 200, clock)
+        expect(mixed.is_err()).to_equal(true)
+        expect(mixed.unwrap_err()).to_equal(MailProjectSubmissionDenialV1.EnvelopeDenied)
+        envelope.recipients = [local_recipient]
+        val valid = devhub_mail_project_submit_local_v1("", store, caller, scope, permit, binding, envelope, 200, clock)
+        expect(valid.is_ok()).to_equal(true)
+        expect(valid.unwrap().durable).to_equal(false)
+        expect(valid.unwrap().disposition).to_equal("invalid-spool-root")
+        step("Revoking the authority refuses the same local request before it reaches the spool")
+        expect(store.revoke_session(caller.session_id.value)).to_equal(true)
+        val revoked = devhub_mail_project_submit_local_v1("", store, caller, scope, permit, binding, envelope, 200, clock)
+        expect(revoked.is_err()).to_equal(true)
+        expect(revoked.unwrap_err()).to_equal(MailProjectSubmissionDenialV1.AuthorityDenied)
