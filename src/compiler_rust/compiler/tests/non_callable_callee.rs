@@ -172,3 +172,18 @@ fn destructured_lambda_local_overwritten_by_a_scalar_stays_a_compile_error() {
 fn function_value_local_overwritten_by_a_scalar_is_a_compile_error() {
     assert_not_callable("fn add1(o: i64) -> i64:\n    o + 1\n\nfn main() -> i64:\n    var f = add1\n    f = 5\n    f()\n");
 }
+
+#[test]
+fn closure_from_a_pipe_written_into_a_fn_local_is_not_rejected() {
+    // `3 |> mk` yields mk's closure, but HIR types the pipe from its operand
+    // (an integer), so the todo 1109 scalar-write check must not treat it as
+    // a scalar. (Lowering only: the Cranelift JIT does not dispatch `|>`.)
+    lower("fn add1(o: i64) -> i64:\n    o + 1\n\nfn mk(k: i64) -> fn(i64) -> i64:\n    \\x: x + k\n\nfn main() -> i64:\n    var f = add1\n    f = 3 |> mk\n    f(1)\n")
+        .expect("a pipe that yields a closure lowers into a fn local");
+}
+
+#[test]
+fn arithmetic_or_negated_scalar_written_into_a_fn_local_stays_a_compile_error() {
+    assert_not_callable("fn main() -> i64:\n    var (f, n) = (\\: 1, 2)\n    f = 1 + 2\n    f()\n");
+    assert_not_callable("fn add1(o: i64) -> i64:\n    o + 1\n\nfn main() -> i64:\n    var f = add1\n    f = -5\n    f(1)\n");
+}

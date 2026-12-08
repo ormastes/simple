@@ -4228,6 +4228,7 @@ impl Lowerer {
         value: &HirExpr,
         ctx: &FunctionContext,
     ) -> LowerResult<()> {
+        use super::super::types::BinOp;
         let HirExprKind::Local(idx) = target.kind else {
             return Ok(());
         };
@@ -4240,7 +4241,10 @@ impl Lowerer {
         }
         // Only a value whose own shape proves it is not a closure: HIR types a
         // lambda, and a local, call or field holding one, with the lambda
-        // BODY's type, so those stay allowed whatever their type says.
+        // BODY's type, so those stay allowed whatever their type says. That
+        // includes the function-valued operators (`x |> mk` where `mk` returns
+        // a closure, `f >> g`, layer `~>`, parallel): HIR types their result from an
+        // operand, not as a function.
         if !matches!(
             value.kind,
             HirExprKind::Integer(_)
@@ -4250,8 +4254,11 @@ impl Lowerer {
                 | HirExprKind::Tuple(_)
                 | HirExprKind::Array(_)
                 | HirExprKind::Dict(_)
-                | HirExprKind::Binary { .. }
                 | HirExprKind::Unary { .. }
+        ) && !matches!(
+            value.kind,
+            HirExprKind::Binary { op, .. }
+                if !matches!(op, BinOp::PipeForward | BinOp::Compose | BinOp::LayerConnect | BinOp::Parallel)
         ) {
             return Ok(());
         }
