@@ -1,0 +1,112 @@
+# @req REQ-SSPEC-APP
+# `simple debug --bg` really runs the program: output streams into the journal while the child
+# runs, the exit code is the child's real one, and wait honours its timeout.
+use std.spec.{describe, it, expect}
+use std.common.debug.contracts_v1.{debug_wire_v1}
+use std.daemon_sdk.protocol.{write_daemon_request, read_daemon_response}
+use std.io_runtime.{dir_remove_all, file_exists, file_read, host_os, time_now_monotonic_ms}
+use app.debug_broker.protocol_v1.{BrokerStatusV1, broker_request_v1, request_encode, reply_decode}
+use app.debug_broker.state.{TargetStateV1}
+use app.debug_broker.transport.{broker_config, broker_prepare_dirs}
+use app.debug_broker.owner.{owner_start}
+use app.debug_broker.owner_loop.{owner_publish_state, owner_serve_cycle}
+use app.debug_broker.launch_payload.{launch_payload_with_sink, launch_payload_decode, launch_payload_sink}
+use app.cli_debug.debug_broker_adapter_v1.{debug_service_backend_at_v1}
+
+val ROOT: text = "build/tmp/debug_live_launch_spec"
+
+fn prog(win: text, posix: text) -> [text]:
+    if host_os() == "windows":
+        return ["C:/Windows/System32/cmd.exe", "/c", win]
+    ["/bin/sh", "-c", posix]
+
+fn launch_req(id: text, daemon: text, argv: [text], mode: text, file: text):
+    val p = launch_payload_with_sink(argv, mode, file)
+    broker_request_v1(id, "launch", daemon, "", 0, "", 0, 0, 5000, debug_wire_v1(id, daemon, "control", "debug", "launch", "text", p))
+
+fn wait_req(id: text, daemon: text, sid: text, after: i64, timeout_ms: i64):
+    broker_request_v1(id, "wait", daemon, sid, 1, "", 0, after, timeout_ms, debug_wire_v1(id, "{daemon}/{sid}", "control", "debug", "wait", "text", ""))
+
+describe "launch payload sink directives":
+    it "round-trips the sink and leaves argv untouched":
+        val p = launch_payload_with_sink(["./p", "a b"], "file", "out dir/x.jsonl")
+        expect(launch_payload_decode(p).len()).to_equal(2)
+        expect(launch_payload_decode(p)[1]).to_equal("a b")
+        val s = launch_payload_sink(p)
+        expect(s.0).to_equal("file")
+        expect(s.1).to_equal("out dir/x.jsonl")
+        expect(launch_payload_sink("./p").0).to_equal("both")
+
+describe "owner launches the program":
+    it "drains output, records the real exit code, and writes the journal file":
+        dir_remove_all("{ROOT}/a")
+        val cfg = broker_config("{ROOT}/a", "a")
+        broker_prepare_dirs(cfg)
+        val o0 = owner_start("a", 0, 0, [], 1, 64, 1)
+        val _p = owner_publish_state(cfg, o0)
+        write_daemon_request(request_encode(launch_req("r-1", "a", prog("echo hello-out& exit 3", "echo hello-out; exit 3"), "both", "")), cfg.request_dir)
+        var cyc = owner_serve_cycle(cfg, o0, debug_service_backend_at_v1("{ROOT}/a"), 5)
+        val l = reply_decode(read_daemon_response("r-1", cfg.response_dir)).unwrap()
+        expect(l.status == BrokerStatusV1.Ok).to_equal(true)
+        var exited = false
+        var rc = -9
+        var cursor = 0
+        var i = 0
+        while i < 100 and not exited:
+            val rid = "w-{i}"
+            write_daemon_request(request_encode(wait_req(rid, "a", "d1", cursor, 1000)), cfg.request_dir)
+            cyc = owner_serve_cycle(cfg, cyc.owner, cyc.backend, 6 + i)
+            val r = reply_decode(read_daemon_response(rid, cfg.response_dir)).unwrap()
+            val rec = r.record.unwrap()
+            cursor = rec.output_cursor
+            if rec.target == TargetStateV1.Exited:
+                exited = true
+                rc = rec.exit_code
+            i = i + 1
+        expect(exited).to_equal(true)
+        expect(rc).to_equal(3)
+        expect(cursor > 0).to_equal(true)
+        expect(file_read("{ROOT}/a/a/d1/output.jsonl").contains("hello-out")).to_equal(true)
+
+    it "honours --output session (no journal file) and an explicit --output-file":
+        dir_remove_all("{ROOT}/b")
+        val cfg = broker_config("{ROOT}/b", "b")
+        broker_prepare_dirs(cfg)
+        val o0 = owner_start("b", 0, 0, [], 1, 64, 1)
+        val _p = owner_publish_state(cfg, o0)
+        val custom = "{ROOT}/b/custom.jsonl"
+        write_daemon_request(request_encode(launch_req("r-1", "b", prog("echo x& exit 0", "echo x"), "session", "")), cfg.request_dir)
+        val c1 = owner_serve_cycle(cfg, o0, debug_service_backend_at_v1("{ROOT}/b"), 5)
+        expect(file_exists("{ROOT}/b/b/d1/output.jsonl")).to_equal(false)
+        write_daemon_request(request_encode(launch_req("r-2", "b", prog("echo y& exit 0", "echo y"), "file", custom)), cfg.request_dir)
+        val c2 = owner_serve_cycle(cfg, c1.owner, c1.backend, 6)
+        expect(file_exists(custom)).to_equal(true)
+
+    it "refuses to launch a program that cannot start":
+        dir_remove_all("{ROOT}/c")
+        val cfg = broker_config("{ROOT}/c", "c")
+        broker_prepare_dirs(cfg)
+        val o0 = owner_start("c", 0, 0, [], 1, 64, 1)
+        val _p = owner_publish_state(cfg, o0)
+        write_daemon_request(request_encode(launch_req("r-1", "c", ["C:/definitely/not/here.exe"], "both", "")), cfg.request_dir)
+        val c1 = owner_serve_cycle(cfg, o0, debug_service_backend_at_v1("{ROOT}/c"), 5)
+        val l = reply_decode(read_daemon_response("r-1", cfg.response_dir)).unwrap()
+        expect(l.status == BrokerStatusV1.Error).to_equal(true)
+        expect(c1.owner.records.len()).to_equal(0)
+
+describe "wait timeout":
+    it "blocks for about its timeout when nothing new arrives":
+        dir_remove_all("{ROOT}/d")
+        val cfg = broker_config("{ROOT}/d", "d")
+        broker_prepare_dirs(cfg)
+        val o0 = owner_start("d", 0, 0, [], 1, 64, 1)
+        val _p = owner_publish_state(cfg, o0)
+        write_daemon_request(request_encode(launch_req("r-1", "d", prog("ping -n 8 127.0.0.1 >nul", "sleep 8"), "both", "")), cfg.request_dir)
+        val c1 = owner_serve_cycle(cfg, o0, debug_service_backend_at_v1("{ROOT}/d"), 5)
+        write_daemon_request(request_encode(wait_req("w-1", "d", "d1", 0, 200)), cfg.request_dir)
+        val t0 = time_now_monotonic_ms()
+        val c2 = owner_serve_cycle(cfg, c1.owner, c1.backend, 6)
+        val elapsed = time_now_monotonic_ms() - t0
+        expect(elapsed >= 180).to_equal(true)
+        val r = reply_decode(read_daemon_response("w-1", cfg.response_dir)).unwrap()
+        expect(r.record.unwrap().target == TargetStateV1.Running).to_equal(true)

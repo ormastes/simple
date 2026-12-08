@@ -1,0 +1,56 @@
+# reason: process tokens, byte offsets and exit codes are raw OS scalars.
+#![allow(primitive_api)]
+# Live child of a `simple debug --bg` session: spawned with stdout/stderr redirected to
+# capture files that the owner tails while the child runs, and polled for its real exit.
+# Windows: the owned Job-object redirected spawn (exact argv, absolute image). POSIX: a
+# /bin/sh wrapper that only redirects and then exec's the program, so the pid IS the
+# program and process_wait yields its real exit status (128+N for a signal death).
+use std.io_runtime.{host_os, file_exists, file_size, file_read_bytes_at}
+use std.nogc_sync_mut.io.process_ops.{process_spawn_redirected, process_spawn_async, process_wait, process_kill}
+
+pub struct DebugChildV1:
+    token: i64
+    out_path: text
+    err_path: text
+    out_off: i64
+    err_off: i64
+    exited: bool
+    exit_code: i64
+
+val CAPTURE_LIMIT_BYTES: i64 = 67108864
+
+pub fn debug_child_spawn_v1(argv: [text], out_path: text, err_path: text) -> Result<DebugChildV1, text>:
+    if argv.len() == 0 or argv[0] == "":
+        return Err("launch has no program")
+    # The capture files are created by the spawn itself (the Windows owner requires fresh paths).
+    var token = -1
+    if host_os() == "windows":
+        token = process_spawn_redirected(argv[0], argv[1:], out_path.replace("\\", "/"), err_path.replace("\\", "/"), 86400000, CAPTURE_LIMIT_BYTES)
+    else:
+        var sh: [text] = ["-c", "o=$1; e=$2; shift 2; exec \"$@\" >\"$o\" 2>\"$e\"", "_", out_path, err_path] + argv
+        token = process_spawn_async("/bin/sh", sh)
+    if token <= 0:
+        return Err("cannot start program '{argv[0]}'")
+    Ok(DebugChildV1(token: token, out_path: out_path, err_path: err_path, out_off: 0, err_off: 0, exited: false, exit_code: -1))
+
+# New bytes of `path` past `off`, and the advanced offset.
+pub fn debug_tail_v1(path: text, off: i64) -> ([u8], i64):
+    if not file_exists(path):
+        return ([], off)
+    val size = file_size(path)
+    if size <= off:
+        return ([], off)
+    val chunk = file_read_bytes_at(path, off, size - off) ?? []
+    (chunk, off + chunk.len())
+
+# Real exit state: Some(code) once the child is gone, None while it runs.
+pub fn debug_child_exit_v1(c: DebugChildV1) -> Option<i64>:
+    val w = process_wait(c.token, 1)
+    if w == -2:
+        return None
+    if w < 0:
+        return Some(-1)
+    Some(w)
+
+pub fn debug_child_kill_v1(c: DebugChildV1) -> bool:
+    process_kill(c.token)
