@@ -199,3 +199,34 @@ fn bare_tuple_type_name_has_no_static_arity() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// The private type ids a guessed tuple shape gets must stay ordinary tuple
+/// and array types for codegen. With a single owner of the method the JIT
+/// compiles the call, so every use of the guessed value runs on both engines:
+/// exact-arity destructure, return through a declared tuple type, a typed
+/// tuple parameter, an annotated local, a loop over a guessed array of tuples
+/// (with `.len()` and an index), and the payload of a guessed optional tuple.
+#[test]
+fn guessed_single_owner_tuple_returns_run_on_both_engines() {
+    const CLASS: &str = "class A:\n    x: i64\n    fn pair() -> (i64, i64):\n        (1, 2)\n    fn pairs() -> [(i64, i64)]:\n        [(1, 2), (3, 4)]\n    fn maybe() -> (i64, i64)?:\n        Some((1, 2))\n\nfn mk():\n    A(x: 1)\n\nfn sum(p: (i64, i64)) -> i64:\n    p.0 + p.1\n\nfn fwd() -> (i64, i64):\n    val o = mk()\n    o.pair()\n\n";
+    let bodies: [(&str, i64); 6] = [
+        ("fn main() -> i64:\n    val o = mk()\n    val (a, b) = o.pair()\n    a * 10 + b\n", 12),
+        ("fn main() -> i64:\n    val (a, b) = fwd()\n    a * 10 + b\n", 12),
+        ("fn main() -> i64:\n    val o = mk()\n    sum(o.pair())\n", 3),
+        ("fn main() -> i64:\n    val o = mk()\n    val t: (i64, i64) = o.pair()\n    t.0 * 10 + t.1\n", 12),
+        ("fn main() -> i64:\n    val o = mk()\n    val ps = o.pairs()\n    var s = ps.len()\n    for (a, b) in ps:\n        s = s + a * 10 + b\n    s + ps[0].1\n", 50),
+        ("fn main() -> i64:\n    val o = mk()\n    val (a, b) = o.maybe().unwrap()\n    a * 10 + b\n", 12),
+    ];
+    let mut failures = Vec::new();
+    for (body, want) in bodies {
+        let src = format!("{CLASS}{body}");
+        for (engine, got) in [("interpreter", interp_run(&src)), ("jit", jit_run(&src))] {
+            match got {
+                Ok(v) if v == want => {}
+                Ok(v) => failures.push(format!("[{engine}] {body:?}: got {v}, want {want}")),
+                Err(e) => failures.push(format!("[{engine}] {body:?}: error: {e}")),
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
