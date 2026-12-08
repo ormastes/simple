@@ -209,19 +209,21 @@ uses `gl_post`; unifying the two journal tables is follow-up, not done here.
 
 **Outcome (WP-16, 2026-12-08): unified — one journal, one owner.** The
 `gl_lines` table is gone; `gl.spl` now owns the single `journal` table
-(`gl_setup` applies the same DDL as goods_sale's `sale_004_journal`). The pair
+(`gl_setup` applies the same DDL as goods_sale's `sale_004_journal`, and folds
+an existing `gl_lines` table into it once, keeping `posted_by` in
+`gl_entry_meta`, before dropping it). The pair
 writer moved from `records.journal_post_pair` to `gl.gl_post_pair` (period
 seam kept: it consumes the read-only `records.period_latest_close`), and
 goods_sale, restaurant, procurement and finance settlement call it; `records`
 no longer writes journal rows. The owner enforces: `gl_entry_check` returns a
 typed `GlEntryCheck` (`Balanced`/`Empty`/`MalformedLine`/`Unbalanced`) and
 anything unbalanced is denied `invalid-record` before the unit of work opens
-(nothing written, also for a zero-amount pair); posting is append-only (an
-entry id posts once; `gl_reverse` is the only correction and leaves the
-original); amounts are `i64` minor units and `gl_minor_units` parses decimal
-text without floats (`0.1` + `0.2` = 30 = `0.3`). Spec
+(nothing written; a negative pair is refused, a zero pair is a no-op
+success); posting is append-only (an entry id posts once; `gl_reverse` is the
+only correction, at most once per original, and leaves the original); amounts
+are `i64` minor units, never floats (0.1 + 0.2 posts as exactly 30). Spec
 `test/01_unit/lib/nogc_sync_mut/enterprise_gl_journal_owner_spec.spl`
-(4/4; balance-check sabotage turns 2 red). Still open: the readers in
+(8/8; balance-check sabotage turns 2 red). Still open: the readers in
 finance/payment/procurement/goods_sale fold the owner's table directly
 rather than through a GL read API, and `gl_post` itself is not period-checked.
 

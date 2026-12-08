@@ -38,9 +38,12 @@ consumes it.
   delete; an entry id is posted once (a re-post under a new idempotency key is
   `invalid-record`), and a correction is a reversing entry via `gl_reverse`
   that leaves the original in place.
-- **Exact money**: amounts are integer minor units (`i64`) end to end;
-  `gl_minor_units` parses decimal text ("0.10") into minor units without any
-  float, so `0.10 + 0.20` is exactly 30.
+- **Exact money**: amounts are integer minor units (`i64`) end to end — no
+  float is ever formed, so 0.10 + 0.20 is exactly 10 + 20 = 30 minor units.
+- **Zero pairs**: `gl_post_pair` with amount 0 writes nothing and succeeds
+  (an all-voided bill, a zero-price item); a negative amount is refused.
+- **Upgrade**: `gl_setup` folds a pre-WP-16 `gl_lines` table into the
+  journal once, keeping `posted_by` in `gl_entry_meta`.
 
 ## RBAC (reuse, not a new grant)
 
@@ -54,7 +57,7 @@ Lane: .spipe/simple_enterprise_suite (W22-A), WP-16.
 """
 
 use std.nogc_sync_mut.enterprise_store.store.{
-    EnterpriseStore, store_migrate, store_rows, store_insert_row,
+    EnterpriseStore, store_migrate, store_migration_applied, store_rows, store_insert_row,
     uow_begin, uow_commit, uow_rollback
 }
 use std.nogc_sync_mut.enterprise_store.records.{
@@ -74,12 +77,78 @@ val GL_JOURNAL_COLUMNS = "id, tenant_id, order_id, account, side, amount_cents"
 # Schema — the one insert-only journal
 # =============================================================================
 
-# gl_setup creates the single journal table. The DDL is byte-identical to the
-# one goods_sale's `sale_004_journal` migration applies, so either setup order
-# yields the same table.
+val GL_META_COLUMNS = "id, tenant_id, entry_id, posted_by, reverses"
+val GL_LEGACY_COLUMNS = "id, tenant_id, entry_id, account, debit_cents, credit_cents, posted_by"
+
+# gl_setup creates the single journal table (DDL byte-identical to goods_sale's
+# `sale_004_journal`, so either setup order yields the same table) and the
+# insert-only `gl_entry_meta` (who posted a manual entry, which entry it
+# reverses). A store created before WP-16 has its `gl_lines` rows folded into
+# the journal once (see gl_fold_legacy_lines). Idempotent.
 fn gl_setup(store: EnterpriseStore) -> bool:
-    store_migrate(store, "gl_002_journal",
+    var ok = store_migrate(store, "gl_002_journal",
         "CREATE TABLE IF NOT EXISTS journal (id INTEGER PRIMARY KEY, tenant_id TEXT, order_id TEXT, account TEXT, side TEXT, amount_cents TEXT)")
+    ok = ok and store_migrate(store, "gl_003_entry_meta",
+        "CREATE TABLE IF NOT EXISTS gl_entry_meta (id INTEGER PRIMARY KEY, tenant_id TEXT, entry_id TEXT, posted_by TEXT, reverses TEXT)")
+    ok and gl_fold_legacy_lines(store)
+
+# gl_record_meta appends the author (and reversal link) of a manual entry.
+fn gl_record_meta(store: EnterpriseStore, tenant_id: text, entry_id: text, posted_by: text, reverses: text) -> bool:
+    store_insert_row(store,
+        "INSERT INTO gl_entry_meta (tenant_id, entry_id, posted_by, reverses) VALUES (?, ?, ?, ?)",
+        [tenant_id, entry_id, posted_by, reverses])
+
+# gl_fold_legacy_lines upgrades a pre-WP-16 store: every `gl_lines` row is
+# copied into the journal (entry id, side, amount kept) with one
+# `gl_entry_meta` row per entry preserving `posted_by`; then `gl_lines` is
+# dropped under migration `gl_004_fold_gl_lines`. Copy, author rows, drop and
+# the migration marker share ONE unit of work (the legacy table is dropped only
+# after every copy succeeded), and a re-run after success is a no-op.
+fn gl_entry_has_meta(store: EnterpriseStore, tenant_id: text, entry_id: text) -> bool:
+    for row in store_rows(store, "gl_entry_meta", GL_META_COLUMNS):
+        if sqlite_row_get(row, "tenant_id") == tenant_id and sqlite_row_get(row, "entry_id") == entry_id:
+            return true
+    false
+
+fn gl_fold_legacy_lines(store: EnterpriseStore) -> bool:
+    if not store_migration_applied(store, "gl_001_lines"):
+        return true
+    if store_migration_applied(store, "gl_004_fold_gl_lines"):
+        return true
+    val legacy = store_rows(store, "gl_lines", GL_LEGACY_COLUMNS)
+    # Entries already carrying a gl_entry_meta row (a previous run that copied but
+    # did not record its marker — the store backend's rollback does not undo
+    # issued inserts, see doc/07_guide/app/enterprise/finance.md) are skipped
+    # so a retry never double-counts them.
+    var skip: [text] = []
+    for row in legacy:
+        val k = sqlite_row_get(row, "tenant_id") + "|" + sqlite_row_get(row, "entry_id")
+        if not skip.contains(k) and gl_entry_has_meta(store, sqlite_row_get(row, "tenant_id"), sqlite_row_get(row, "entry_id")):
+            skip.push(k)
+    uow_begin(store)
+    var authored: [text] = []
+    for row in legacy:
+        val tenant_id = sqlite_row_get(row, "tenant_id")
+        val entry_id = sqlite_row_get(row, "entry_id")
+        if skip.contains(tenant_id + "|" + entry_id):
+            continue
+        val line = GlLine(account: sqlite_row_get(row, "account"),
+            debit_cents: int(sqlite_row_get(row, "debit_cents")),
+            credit_cents: int(sqlite_row_get(row, "credit_cents")))
+        if not gl_append_lines(store, tenant_id, entry_id, [line]):
+            uow_rollback(store)
+            return false
+        val key = tenant_id + "|" + entry_id
+        if not authored.contains(key):
+            authored.push(key)
+            if not gl_record_meta(store, tenant_id, entry_id, sqlite_row_get(row, "posted_by"), ""):
+                uow_rollback(store)
+                return false
+    if not store_migrate(store, "gl_004_fold_gl_lines", "DROP TABLE IF EXISTS gl_lines"):
+        uow_rollback(store)
+        return false
+    uow_commit(store)
+    true
 
 # =============================================================================
 # RBAC — reuse the finance role (see module docstring)
@@ -91,39 +160,6 @@ fn gl_role_allows(role: text, action: text) -> bool:
     if role == "finance":
         return action == "gl.journal.post"
     false
-
-# =============================================================================
-# Exact decimal -> minor units
-# =============================================================================
-
-fn gl_all_digits(s: text) -> bool:
-    if s.len() == 0:
-        return false
-    var i = 0
-    while i < s.len():
-        if not "0123456789".contains(s.substring(i, i + 1)):
-            return false
-        i = i + 1
-    true
-
-# gl_minor_units parses a non-negative decimal amount with at most two
-# fraction digits ("12", "0.1", "0.10", "12.34") into integer minor units.
-# Pure text -> integer arithmetic: no float is ever formed. Malformed input
-# (sign, letters, three fraction digits, empty part) yields None.
-fn gl_minor_units(amount: text) -> i64?:
-    val parts = amount.split(".")
-    if parts.len() == 1:
-        if not gl_all_digits(parts[0]):
-            return None
-        return Some(int(parts[0]) * 100)
-    if parts.len() != 2:
-        return None
-    val whole = parts[0]
-    val frac = parts[1]
-    if not gl_all_digits(whole) or not gl_all_digits(frac) or frac.len() > 2:
-        return None
-    val frac_minor = if frac.len() == 1: int(frac) * 10 else: int(frac)
-    Some(int(whole) * 100 + frac_minor)
 
 # =============================================================================
 # Journal line + entry validation
@@ -251,14 +287,27 @@ fn gl_append_lines(store: EnterpriseStore, tenant_id: text, entry_id: text, line
             return false
     true
 
+# gl_entry_reversed reports whether some posted entry already reverses
+# `original_id` for the tenant.
+fn gl_entry_reversed(store: EnterpriseStore, tenant_id: text, original_id: text) -> bool:
+    for row in store_rows(store, "gl_entry_meta", GL_META_COLUMNS):
+        if sqlite_row_get(row, "tenant_id") == tenant_id and sqlite_row_get(row, "reverses") == original_id:
+            return true
+    false
+
 # gl_post_pair writes one balanced debit/credit pair (the shared posting seam
 # formerly `records.journal_post_pair`). DENIES (false, no rows) a posting
 # dated at or before the tenant's latest closed period, and a pair that is not
-# a valid balanced entry (empty account, amount <= 0). Call inside the
-# caller's unit of work; on false the caller rolls back and denies.
+# a valid entry (empty account, negative amount). A ZERO amount is a no-op
+# success: nothing is written and true is returned, exactly as the former
+# seam's callers rely on (an all-voided restaurant bill, a zero-price or
+# zero-cost line). Call inside the caller's unit of work; on false the caller
+# rolls back and denies.
 fn gl_post_pair(store: EnterpriseStore, tenant_id: text, ref_id: text, debit_account: text, credit_account: text, amount_cents: i64, posted_at_epoch: i64) -> bool:
     if posted_at_epoch <= period_latest_close(store, tenant_id):
         return false
+    if amount_cents == 0:
+        return true
     val lines = [
         GlLine(account: debit_account, debit_cents: amount_cents, credit_cents: 0),
         GlLine(account: credit_account, debit_cents: 0, credit_cents: amount_cents)]
@@ -266,13 +315,13 @@ fn gl_post_pair(store: EnterpriseStore, tenant_id: text, ref_id: text, debit_acc
         return false
     gl_append_lines(store, tenant_id, ref_id, lines)
 
-# gl_post records a balanced journal entry under the session's tenant. Frozen
-# sequence session -> rbac -> validation -> idempotency -> effects. An
-# entry that is not `Balanced` is denied `invalid-record` before the UoW opens,
-# so nothing is written. An entry id already present is denied too
-# (append-only: correct with gl_reverse). A replayed idempotency key returns
-# the recorded result with no second effect.
-fn gl_post(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, entry_id: text, lines: [GlLine]) -> CommandResult:
+# gl_post_entry is the shared body of gl_post and gl_reverse. Frozen sequence
+# session -> rbac -> validation -> idempotency -> effects. An entry that is
+# not `Balanced` is denied `invalid-record` before the UoW opens, so nothing
+# is written. Inside the UoW (so the read and the write are one unit): an entry
+# id already present is denied (append-only), and so is a second reversal of
+# the same original. A replayed idempotency key returns the recorded result.
+fn gl_post_entry(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, entry_id: text, lines: [GlLine], reverses: text) -> CommandResult:
     if not session_valid(session, tenant, who):
         return denied("invalid-session", entry_id)
     if not gl_role_allows(who.role, "gl.journal.post"):
@@ -283,11 +332,16 @@ fn gl_post(store: EnterpriseStore, session: SessionContext, tenant: TenantContex
         return denied("invalid-record", entry_id)
     if idempotency_seen(store, tenant.tenant_id, envelope.idempotency_key):
         return CommandResult(ok: true, reason: "duplicate-key", detail: idempotency_result(store, tenant.tenant_id, envelope.idempotency_key))
-    if gl_entry_lines_of(store, tenant.tenant_id, entry_id).len() > 0:
-        return denied("invalid-record", entry_id)
     val detail = entry_id + ":{lines.len()}"
     uow_begin(store)
-    if not gl_append_lines(store, tenant.tenant_id, entry_id, lines):
+    if gl_entry_lines_of(store, tenant.tenant_id, entry_id).len() > 0:
+        uow_rollback(store)
+        return denied("invalid-record", entry_id)
+    if reverses != "" and gl_entry_reversed(store, tenant.tenant_id, reverses):
+        uow_rollback(store)
+        return denied("invalid-record", entry_id)
+    if not gl_append_lines(store, tenant.tenant_id, entry_id, lines) or
+            not gl_record_meta(store, tenant.tenant_id, entry_id, who.actor_id, reverses):
         uow_rollback(store)
         return denied("store-error", detail)
     outbox_append(store, tenant.tenant_id, "gl.journal.post", detail)
@@ -296,23 +350,25 @@ fn gl_post(store: EnterpriseStore, session: SessionContext, tenant: TenantContex
     uow_commit(store)
     accepted(detail)
 
+# gl_post records a balanced manual journal entry under the session's tenant.
+fn gl_post(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, entry_id: text, lines: [GlLine]) -> CommandResult:
+    gl_post_entry(store, session, tenant, who, envelope, entry_id, lines, "")
+
 # gl_reverse posts `reversal_id` as the mirror of `original_id` (every debit
 # becomes a credit of the same amount and vice versa). The original stays in
 # the journal; together they net to zero. Denied `invalid-record` when the
-# original has no lines (nothing to reverse) — same guarded sequence as
-# gl_post, which it reuses.
+# original has no lines (nothing to reverse) or was already reversed.
 fn gl_reverse(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, reversal_id: text, original_id: text) -> CommandResult:
     var mirrored: [GlLine] = []
     if session_valid(session, tenant, who):
         for line in gl_entry_lines_of(store, session.tenant_id, original_id):
             mirrored.push(GlLine(account: line.account, debit_cents: line.credit_cents, credit_cents: line.debit_cents))
-    gl_post(store, session, tenant, who, envelope, reversal_id, mirrored)
+    gl_post_entry(store, session, tenant, who, envelope, reversal_id, mirrored, original_id)
 
 export gl_setup
 export gl_role_allows
-export gl_minor_units
 export GlLine, GlEntryCheck, gl_entry_check, gl_entry_check_name
 export gl_line_well_formed, gl_entry_balanced
-export gl_entry_lines_of, gl_account_balance_of, gl_account_balance
+export gl_entry_lines_of, gl_entry_reversed, gl_account_balance_of, gl_account_balance
 export GlTrialBalance, gl_trial_balance_of, gl_trial_balance
 export gl_post, gl_post_pair, gl_reverse
