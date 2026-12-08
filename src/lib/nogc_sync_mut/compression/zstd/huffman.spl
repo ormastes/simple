@@ -1,24 +1,20 @@
 # zstd/huffman.spl — Huffman decoder for zstd (RFC 8878 §3.1.1.3)
 #
 # Zstd Huffman decoding overview:
-#   1. Parse weight table (direct or FSE-compressed)
-#   2. Infer last symbol weight; build canonical table (max 11 bits)
+#   1. Parse weight table (direct when header >= 128, FSE-compressed when header < 128)
+#   2. Infer last symbol weight; build canonical table (max 11 bits, RFC 8878 §4.2.2)
 #   3. Decode literals via 1-stream or 4-stream reverse-bit readers
-#
-# Known issue addressed here:
-#   - Issue 3: compressed-literal size_fmt 0..3 uses (10,10)/(10,10)/(14,14)/(18,18)
-#              bit pairs; distinct from Raw/RLE helper.
-#   - Issue 6: peek(max_bits) → consume(actual_bits) pattern.
-#
-# FSE weight path (header_byte >= 128) is stubbed — returns Err(Unsupported)
-# until Team 4a lands zstd/fse.spl.
 
 use std.common.compress.types.{CompressionError}
 use std.nogc_sync_mut.compression.zstd.bit_reader.{
     ZstdBitReader, ZstdBitsResult, ZstdBytesResult,
-    ZstdRevBitReader, ZstdRevBitsResult,
-    zstd_br_init, zstd_br_read, zstd_br_read_bytes, zstd_br_align,
-    zstd_rbr_init, zstd_rbr_read
+    ZstdRevBitReader, ZstdRevBitsResult, ZstdRevPaddedBitsResult,
+    zstd_br_init, zstd_br_read, zstd_br_read_bytes, zstd_br_align, zstd_br_byte_pos,
+    zstd_rbr_init, zstd_rbr_read, zstd_rbr_read_padded
+}
+use std.nogc_sync_mut.compression.zstd.fse.{
+    FseTable, FseTableEntry,
+    fse_read_ncount, fse_build_table, fse_init_state
 }
 
 # ---------------------------------------------------------------------------
@@ -64,18 +60,21 @@ fn huff_build_table(weights: [i64]) -> Result<HuffTable, CompressionError>:
     var j = 0
     while j < num_syms:
         val w = weights[j]
+        if w < 0 or w > 11:
+            return Err(CompressionError.CorruptData("zstd huffman: weight out of range"))
         if w > 0:
             weight_sum = weight_sum + (1 << (w - 1))
         j = j + 1
 
-    # Next power of 2 >= weight_sum (must be exactly a power of two)
-    val target = 1 << max_w
+    # Next power of 2 strictly greater than weight_sum (RFC 8878 §4.2.1.1)
+    var target = 1
+    while target <= weight_sum:
+        target = target << 1
     val remainder = target - weight_sum
     if remainder <= 0:
         return Err(CompressionError.CorruptData("zstd huffman: weight_sum exceeds target"))
 
-    # Infer last symbol weight from remainder
-    # remainder must be a power of 2; log2(remainder) + 1 = last weight
+    # Infer last symbol weight and max_bits from target/remainder
     var r = remainder
     var last_w = 0
     while r > 1:
@@ -87,6 +86,14 @@ fn huff_build_table(weights: [i64]) -> Result<HuffTable, CompressionError>:
     if (1 << (last_w - 1)) != remainder:
         return Err(CompressionError.CorruptData("zstd huffman: remainder not power of 2"))
 
+    var max_bits = 0
+    var t_probe = target
+    while t_probe > 1:
+        t_probe = t_probe >> 1
+        max_bits = max_bits + 1
+    if max_bits < 1 or max_bits > 11:
+        return Err(CompressionError.CorruptData("zstd huffman: max_bits out of range"))
+
     # Build combined weight array (given weights + inferred last symbol)
     var all_weights: [i64] = []
     var k = 0
@@ -96,37 +103,6 @@ fn huff_build_table(weights: [i64]) -> Result<HuffTable, CompressionError>:
     all_weights.push(last_w)
 
     val total_syms = all_weights.len()
-    val max_bits = max_w   # max_bits = max_w (weight == max_w+1-num_bits, so min num_bits=1)
-
-    # Count how many symbols have each code length
-    var count: [i64] = []
-    var ci = 0
-    while ci <= max_bits:
-        count.push(0)
-        ci = ci + 1
-
-    var si = 0
-    while si < total_syms:
-        val w = all_weights[si]
-        if w > 0:
-            val nb = max_bits + 1 - w
-            if nb >= 1:
-                count[nb] = count[nb] + 1
-        si = si + 1
-
-    # Assign canonical starting codes per code length
-    var next_code: [i64] = []
-    var nc = 0
-    while nc <= max_bits:
-        next_code.push(0)
-        nc = nc + 1
-
-    var code = 0
-    var len = 1
-    while len <= max_bits:
-        code = (code + count[len - 1]) << 1
-        next_code[len] = code
-        len = len + 1
 
     # Build lookup table: 2^max_bits entries
     val table_size = 1 << max_bits
@@ -136,26 +112,38 @@ fn huff_build_table(weights: [i64]) -> Result<HuffTable, CompressionError>:
         entries.push(HuffEntry(symbol: 0, num_bits: 0))
         ti = ti + 1
 
-    var sym = 0
-    while sym < total_syms:
-        val w = all_weights[sym]
-        if w > 0:
-            val nb = max_bits + 1 - w
-            if nb >= 1:
-                val base_code = next_code[nb]
-                next_code[nb] = next_code[nb] + 1
-                # Fan-out: each nb-bit canonical code covers 2^(max_bits-nb) table slots.
-                # The table is indexed by the max_bits bits read MSB-first from the stream.
-                # A shorter code occupies all indices where the upper nb bits = base_code.
-                # Those indices are: base_code << (max_bits - nb) ... through fan-1 more.
+    # RFC 8878 §4.2.2 canonical code assignment:
+    # Order present symbols by ascending weight (descending nb), then ascending symbol.
+    # Start code = 0 at longest code length; increment by 1 per symbol and shift right
+    # whenever bit length decreases.
+    var code = 0
+    var prev_bits = 0
+    var first_present = true
+    var w_rank = 1
+    while w_rank <= max_bits:
+        val nb = max_bits + 1 - w_rank
+        var sym = 0
+        while sym < total_syms:
+            if all_weights[sym] == w_rank:
+                if first_present:
+                    code = 0
+                    prev_bits = nb
+                    first_present = false
+                else:
+                    code = code + 1
+                    if nb < prev_bits:
+                        code = code >> (prev_bits - nb)
+                    prev_bits = nb
                 val fan = 1 << (max_bits - nb)
+                val base = code << (max_bits - nb)
                 var fi = 0
                 while fi < fan:
-                    val idx = (base_code << (max_bits - nb)) | fi
+                    val idx = base + fi
                     if idx < table_size:
                         entries[idx] = HuffEntry(symbol: sym, num_bits: nb)
                     fi = fi + 1
-        sym = sym + 1
+            sym = sym + 1
+        w_rank = w_rank + 1
 
     Ok(HuffTable(entries: entries, max_bits: max_bits))
 
@@ -266,11 +254,11 @@ fn zstd_lit_compressed_size(
     ))
 
 # ---------------------------------------------------------------------------
-# Weight table parsing (RFC 8878 §3.1.1.3.1)
+# Weight table parsing (RFC 8878 §3.1.1.3.1 / §4.2.1)
 #
 # First byte of the Huffman description:
-#   header[7:0] = Number_of_Symbols if < 128 (direct weight encoding)
-#   header[7:0] >= 128 → FSE-compressed weights (size = header - 127 bytes)
+#   header[7:0] >= 128 → direct weight encoding (Number_of_Symbols = header - 127)
+#   header[7:0] < 128  → FSE-compressed weights (compressed_size = header bytes)
 # ---------------------------------------------------------------------------
 
 struct ZstdWeightsResult:
@@ -283,31 +271,80 @@ fn zstd_parse_weights(r: ZstdBitReader) -> Result<ZstdWeightsResult, Compression
     var cur = h.reader
 
     if header >= 128:
-        # FSE-compressed weights — stub until Team 4a lands fse.spl
-        return Err(CompressionError.Unsupported("zstd huffman FSE weights (team4a pending)"))
+        # Direct weight encoding: num_syms = header - 127
+        # Weights are 4-bit nibbles packed 2-per-byte, MSB nibble first (RFC 8878 §4.2.1.2)
+        val num_syms = header - 127
+        val num_nibble_bytes = (num_syms + 1) / 2
+        val raw = zstd_br_read_bytes(cur, num_nibble_bytes)?
+        cur = raw.reader
 
-    # Direct weight encoding: header = number_of_symbols (1..255)
-    # Weights are 4-bit nibbles packed 2-per-byte, LSB first
-    val num_syms = header
-    if num_syms == 0:
-        return Err(CompressionError.CorruptData("zstd huffman: 0 symbols"))
+        var weights: [i64] = []
+        var sym = 0
+        while sym < num_syms:
+            val byte_idx = sym / 2
+            val nibble_byte = raw.bytes[byte_idx].to_i64()
+            val w = if (sym & 1) == 0: (nibble_byte >> 4) & 0xF else: nibble_byte & 0xF
+            weights.push(w)
+            sym = sym + 1
+        return Ok(ZstdWeightsResult(weights: weights, reader: cur))
 
-    val num_nibble_bytes = (num_syms + 1) / 2
-    val raw = zstd_br_read_bytes(cur, num_nibble_bytes)?
-    cur = raw.reader
+    # FSE-compressed weights: header = compressed_size (1..127)
+    if header == 0:
+        return Err(CompressionError.CorruptData("zstd huffman: empty FSE weights"))
+
+    val fse_raw = zstd_br_read_bytes(cur, header)?
+    cur = fse_raw.reader
+    val fse_data = fse_raw.bytes
+
+    val nc = fse_read_ncount(zstd_br_init(fse_data), 6)?
+    val fse_table = fse_build_table(nc.norm, nc.max_symbol, nc.accuracy_log)?
+    val bs_start = zstd_br_byte_pos(nc.reader)
+    if bs_start >= fse_data.len():
+        return Err(CompressionError.TruncatedInput("zstd huffman FSE weights bitstream"))
+
+    var bs: [u8] = []
+    var bi = bs_start
+    while bi < fse_data.len():
+        bs.push(fse_data[bi])
+        bi = bi + 1
+
+    var rev = zstd_rbr_init(bs)?
+    val s1_init = fse_init_state(fse_table, rev)?
+    var state1 = s1_init.state
+    rev = s1_init.reader
+    val s2_init = fse_init_state(fse_table, rev)?
+    var state2 = s2_init.state
+    rev = s2_init.reader
 
     var weights: [i64] = []
-    var sym = 0
-    while sym < num_syms:
-        val byte_idx = sym / 2
-        val nibble_byte = raw.bytes[byte_idx].to_i64()
-        var w = 0
-        if (sym & 1) == 0:
-            w = nibble_byte & 0xF
-        else:
-            w = (nibble_byte >> 4) & 0xF
-        weights.push(w)
-        sym = sym + 1
+    while true:
+        val e1 = fse_table.entries[state1]
+        weights.push(e1.symbol)
+        if weights.len() > 255:
+            return Err(CompressionError.CorruptData("zstd huffman weights exceed 255"))
+        val r1 = zstd_rbr_read_padded(rev, e1.num_bits)?
+        state1 = e1.base_state + r1.value
+        rev = r1.reader
+        if r1.padded:
+            val e2_final = fse_table.entries[state2]
+            weights.push(e2_final.symbol)
+            if weights.len() > 255:
+                return Err(CompressionError.CorruptData("zstd huffman weights exceed 255"))
+            break
+
+        val e2 = fse_table.entries[state2]
+        weights.push(e2.symbol)
+        if weights.len() > 255:
+            return Err(CompressionError.CorruptData("zstd huffman weights exceed 255"))
+        val r2 = zstd_rbr_read_padded(rev, e2.num_bits)?
+        state2 = e2.base_state + r2.value
+        rev = r2.reader
+        if r2.padded:
+            val e1_final = fse_table.entries[state1]
+            weights.push(e1_final.symbol)
+            if weights.len() > 255:
+                return Err(CompressionError.CorruptData("zstd huffman weights exceed 255"))
+            break
 
     Ok(ZstdWeightsResult(weights: weights, reader: cur))
 
@@ -324,6 +361,9 @@ fn huff_decode_stream(
     expected_out: i64,
     table: HuffTable
 ) -> Result<ZstdHuffStreamResult, CompressionError>:
+    if expected_out == 0:
+        return Ok(ZstdHuffStreamResult(symbols: []))
+
     val rbr = zstd_rbr_init(stream_data)?
     var reader = rbr
     var symbols: [i64] = []
@@ -332,15 +372,8 @@ fn huff_decode_stream(
         if reader.bits_left < 1:
             return Err(CompressionError.TruncatedInput("zstd huffman stream exhausted"))
 
-        # Issue 6 fix: peek max_bits, look up entry, then consume only entry.num_bits.
-        # We must peek exactly max_bits to get a valid table index.
-        # If fewer bits remain than max_bits, that is an error (well-formed streams
-        # always have enough bits for all expected symbols).
-        if reader.bits_left < table.max_bits:
-            return Err(CompressionError.TruncatedInput("zstd huffman: stream too short for symbol"))
-
-        # Step 1: peek max_bits from the original reader position
-        val pr = zstd_rbr_read(reader, table.max_bits)?
+        # Peek up to max_bits (zero-padding low bits near end of stream per RFC 8878)
+        val pr = zstd_rbr_read_padded(reader, table.max_bits)?
         val idx = pr.value
 
         if idx >= table.entries.len():
@@ -349,11 +382,16 @@ fn huff_decode_stream(
         val entry = table.entries[idx]
         if entry.num_bits == 0:
             return Err(CompressionError.CorruptData("zstd huffman: invalid code (absent symbol)"))
+        if entry.num_bits > reader.bits_left:
+            return Err(CompressionError.TruncatedInput("zstd huffman: stream too short for symbol"))
 
-        # Step 2: consume only entry.num_bits from the original reader (not pr.reader)
+        # Consume only entry.num_bits from the original reader
         val cr = zstd_rbr_read(reader, entry.num_bits)?
         reader = cr.reader
         symbols.push(entry.symbol)
+
+    if reader.bits_left != 0:
+        return Err(CompressionError.CorruptData("zstd huffman: trailing bits in stream"))
 
     Ok(ZstdHuffStreamResult(symbols: symbols))
 
@@ -383,8 +421,13 @@ fn huff_decode_4streams(
         return Err(CompressionError.CorruptData("zstd huffman 4-stream: invalid jump table"))
 
     # Compute per-stream output sizes
-    val out_each = (regen_size + 3) / 4
-    val out4 = regen_size - (3 * out_each)
+    val quarter = (regen_size + 3) / 4
+    val out1 = if regen_size < quarter: regen_size else: quarter
+    val rem1 = regen_size - out1
+    val out2 = if rem1 < quarter: rem1 else: quarter
+    val rem2 = rem1 - out2
+    val out3 = if rem2 < quarter: rem2 else: quarter
+    val out4 = rem2 - out3
 
     # Extract sub-slices for each stream
     val off1 = 6
@@ -417,9 +460,9 @@ fn huff_decode_4streams(
         s4.push(compressed_data[ci])
         ci = ci + 1
 
-    val r1 = huff_decode_stream(s1, out_each, table)?
-    val r2 = huff_decode_stream(s2, out_each, table)?
-    val r3 = huff_decode_stream(s3, out_each, table)?
+    val r1 = huff_decode_stream(s1, out1, table)?
+    val r2 = huff_decode_stream(s2, out2, table)?
+    val r3 = huff_decode_stream(s3, out3, table)?
     val r4 = huff_decode_stream(s4, out4, table)?
 
     var out: [i64] = []
@@ -490,7 +533,7 @@ fn zstd_decode_huffman_literals(
         # Then literal streams start after that offset within cdata.
         # Since zstd_parse_weights consumed from a sub-reader of cdata,
         # we need to know how many bytes it consumed. Use wr.reader.byte_pos.
-        val weight_bytes_used = wr.reader.byte_pos
+        val weight_bytes_used = zstd_br_byte_pos(wr.reader)
         var lit_cdata: [u8] = []
         var lci = weight_bytes_used
         while lci < cdata.len():

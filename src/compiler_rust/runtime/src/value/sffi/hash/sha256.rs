@@ -169,13 +169,13 @@ pub extern "C" fn rt_sha512_digest(data: RuntimeValue) -> RuntimeValue {
     vec_to_runtime_byte_array(Sha512::digest(&bytes).as_slice())
 }
 
-/// Compiled-runtime ABI twin of the native C PBKDF2-SHA512 provider.
-#[no_mangle]
-pub extern "C" fn rt_pbkdf2_hmac_sha512(
+fn pbkdf2_hmac_abi(
     password: RuntimeValue,
     salt: RuntimeValue,
     iterations: i64,
     dk_len: i64,
+    h_len: u64,
+    derive: fn(&[u8], &[u8], i64, i64) -> Vec<u8>,
 ) -> RuntimeValue {
     let Some(password) = crate::value::collections::checked_byte_array_bytes(password).flatten() else {
         return RuntimeValue::NIL;
@@ -184,12 +184,84 @@ pub extern "C" fn rt_pbkdf2_hmac_sha512(
         return RuntimeValue::NIL;
     };
     if dk_len > 0
-        && (dk_len as u64 > u64::from(u32::MAX) * 64 || usize::try_from(dk_len).is_err())
+        && (dk_len as u64 > u64::from(u32::MAX) * h_len || usize::try_from(dk_len).is_err())
     {
         return RuntimeValue::NIL;
     }
-    let derived = crate::value::pbkdf2_native::pbkdf2_hmac_sha512(&password, &salt, iterations, dk_len);
+    let derived = derive(&password, &salt, iterations, dk_len);
     vec_to_runtime_byte_array(&derived)
+}
+
+/// Compiled-runtime ABI twin of the native C PBKDF2-SHA1 provider.
+#[no_mangle]
+pub extern "C" fn rt_pbkdf2_hmac_sha1(
+    password: RuntimeValue,
+    salt: RuntimeValue,
+    iterations: i64,
+    dk_len: i64,
+) -> RuntimeValue {
+    pbkdf2_hmac_abi(
+        password,
+        salt,
+        iterations,
+        dk_len,
+        20,
+        crate::value::pbkdf2_native::pbkdf2_hmac_sha1,
+    )
+}
+
+/// Compiled-runtime ABI twin of the native C PBKDF2-SHA256 provider.
+#[no_mangle]
+pub extern "C" fn rt_pbkdf2_hmac_sha256(
+    password: RuntimeValue,
+    salt: RuntimeValue,
+    iterations: i64,
+    dk_len: i64,
+) -> RuntimeValue {
+    pbkdf2_hmac_abi(
+        password,
+        salt,
+        iterations,
+        dk_len,
+        32,
+        crate::value::pbkdf2_native::pbkdf2_hmac_sha256,
+    )
+}
+
+/// Compiled-runtime ABI twin of the native C PBKDF2-SHA384 provider.
+#[no_mangle]
+pub extern "C" fn rt_pbkdf2_hmac_sha384(
+    password: RuntimeValue,
+    salt: RuntimeValue,
+    iterations: i64,
+    dk_len: i64,
+) -> RuntimeValue {
+    pbkdf2_hmac_abi(
+        password,
+        salt,
+        iterations,
+        dk_len,
+        48,
+        crate::value::pbkdf2_native::pbkdf2_hmac_sha384,
+    )
+}
+
+/// Compiled-runtime ABI twin of the native C PBKDF2-SHA512 provider.
+#[no_mangle]
+pub extern "C" fn rt_pbkdf2_hmac_sha512(
+    password: RuntimeValue,
+    salt: RuntimeValue,
+    iterations: i64,
+    dk_len: i64,
+) -> RuntimeValue {
+    pbkdf2_hmac_abi(
+        password,
+        salt,
+        iterations,
+        dk_len,
+        64,
+        crate::value::pbkdf2_native::pbkdf2_hmac_sha512,
+    )
 }
 
 /// One-shot SHA-384 (FIPS 180-4), `extern fn rt_sha384_digest(data: [u8]) -> [u8]`.
@@ -284,6 +356,40 @@ mod tests {
         assert!(rt_pbkdf2_hmac_sha512(RuntimeValue::NIL, empty, 1, 32).is_nil());
         assert!(rt_pbkdf2_hmac_sha512(empty, RuntimeValue::NIL, 1, 32).is_nil());
         assert!(rt_pbkdf2_hmac_sha512(empty, empty, 1, i64::MAX).is_nil());
+    }
+
+    #[test]
+    fn test_pbkdf2_sha1_sha256_sha384_runtime_abi_vectors() {
+        let pw = vec_to_runtime_byte_array(b"password");
+        let salt = vec_to_runtime_byte_array(b"salt");
+        let hex_of = |rv: RuntimeValue| -> String {
+            assert!(!rv.is_nil());
+            let bytes = crate::value::collections::checked_byte_array_bytes(rv).flatten().unwrap();
+            bytes.iter().map(|b| format!("{b:02x}")).collect()
+        };
+        assert_eq!(
+            hex_of(rt_pbkdf2_hmac_sha1(pw, salt, 4096, 20)),
+            "4b007901b765489abead49d926f721d065a429c1"
+        );
+        assert_eq!(
+            hex_of(rt_pbkdf2_hmac_sha256(pw, salt, 1, 32)),
+            "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
+        );
+        assert_eq!(
+            hex_of(rt_pbkdf2_hmac_sha256(pw, salt, 4096, 32)),
+            "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a"
+        );
+        assert_eq!(
+            hex_of(rt_pbkdf2_hmac_sha384(pw, salt, 1, 48)),
+            "c0e14f06e49e32d73f9f52ddf1d0c5c7191609233631dadd76a567db42b78676b38fc800cc53ddb642f5c74442e62be4"
+        );
+        assert_eq!(
+            hex_of(rt_pbkdf2_hmac_sha384(pw, salt, 4096, 48)),
+            "559726be38db125bc85ed7895f6e3cf574c7a01c080c3447db1e8a76764deb3c307b94853fbe424f6488c5f4f1289626"
+        );
+        assert!(rt_pbkdf2_hmac_sha1(RuntimeValue::NIL, salt, 1, 20).is_nil());
+        assert!(rt_pbkdf2_hmac_sha256(pw, RuntimeValue::NIL, 1, 32).is_nil());
+        assert!(rt_pbkdf2_hmac_sha384(pw, salt, 1, i64::MAX).is_nil());
     }
 
 

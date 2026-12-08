@@ -12801,26 +12801,29 @@ static void spl_pbkdf512_finish(uint64_t state[8], const uint8_t* data,
 }
 
 static void spl_pbkdf512_hmac(const uint64_t inner[8], const uint64_t outer[8],
-                             const uint8_t* data, size_t length, uint8_t out[64]) {
+                             const uint8_t* data, size_t length,
+                             size_t h_len, uint8_t out[64]) {
     uint64_t state[8];
     uint8_t digest[64];
     memcpy(state, inner, sizeof(state));
     spl_pbkdf512_finish(state, data, length, 128u, digest);
     memcpy(state, outer, sizeof(state));
-    spl_pbkdf512_finish(state, digest, sizeof(digest), 128u, out);
+    spl_pbkdf512_finish(state, digest, h_len, 128u, out);
     spl_pbkdf512_clear(state, sizeof(state));
     spl_pbkdf512_clear(digest, sizeof(digest));
 }
 
-int64_t rt_pbkdf2_hmac_sha512(int64_t password_value, int64_t salt_value,
-                             int64_t iterations, int64_t dk_len) {
+static int64_t spl_pbkdf2_hmac_sha2_512_family(
+        int64_t password_value, int64_t salt_value,
+        int64_t iterations, int64_t dk_len,
+        const uint64_t iv[8], size_t h_len) {
     int64_t password_len = rt_array_bytes_validate(password_value);
     int64_t salt_len = rt_array_bytes_validate(salt_value);
     if (password_len < 0 || salt_len < 0) return rt_core_nil();
     /* Preserve the Rust twin's nonpositive length/round semantics. Enforce
      * PBKDF2's four-byte block-index limit before allocating. */
     if (dk_len <= 0) return (int64_t)(uintptr_t)rt_byte_array_new_len(0);
-    if ((uint64_t)dk_len > (uint64_t)UINT32_MAX * 64u ||
+    if ((uint64_t)dk_len > (uint64_t)UINT32_MAX * (uint64_t)h_len ||
         (uint64_t)dk_len > SIZE_MAX || (uint64_t)password_len > SIZE_MAX ||
         (uint64_t)salt_len > SIZE_MAX - 4u) return rt_core_nil();
     uint32_t rounds = iterations <= 0 ? 1u :
@@ -12834,32 +12837,39 @@ int64_t rt_pbkdf2_hmac_sha512(int64_t password_value, int64_t salt_value,
     if (rt_array_bytes_copy_checked(password_value, password, password_len) != password_len ||
         rt_array_bytes_copy_checked(salt_value, salt, salt_len) != salt_len) goto cleanup;
     if (password_len > 128) {
-        memcpy(state, spl_pbkdf512_iv, sizeof(state));
-        spl_pbkdf512_finish(state, password, (size_t)password_len, 0, key_block);
+        uint8_t digest_buf[64];
+        memcpy(state, iv, sizeof(state));
+        spl_pbkdf512_finish(state, password, (size_t)password_len, 0, digest_buf);
+        memcpy(key_block, digest_buf, h_len);
+        spl_pbkdf512_clear(digest_buf, sizeof(digest_buf));
     } else if (password_len) {
         memcpy(key_block, password, (size_t)password_len);
     }
     for (unsigned i = 0; i < 128; ++i) key_block[i] ^= 0x36u;
-    memcpy(inner, spl_pbkdf512_iv, sizeof(inner));
+    memcpy(inner, iv, sizeof(inner));
     spl_sha512_compress(inner, key_block);
     for (unsigned i = 0; i < 128; ++i) key_block[i] ^= 0x36u ^ 0x5cu;
-    memcpy(outer, spl_pbkdf512_iv, sizeof(outer));
+    memcpy(outer, iv, sizeof(outer));
     spl_sha512_compress(outer, key_block);
     SplArray* array = rt_byte_array_new_len((uint64_t)dk_len);
     RtCoreArray* output = rt_core_array_ptr(array);
     if (!output || !output->data) goto cleanup;
     for (uint64_t offset = 0, block_index = 1; offset < (uint64_t)dk_len;
-         offset += 64u, ++block_index) {
+         offset += (uint64_t)h_len, ++block_index) {
         for (unsigned i = 0; i < 4; ++i)
             salt[(size_t)salt_len + i] = (uint8_t)(block_index >> (24u - 8u * i));
-        spl_pbkdf512_hmac(inner, outer, salt, (size_t)salt_len + 4u, u);
-        memcpy(accumulated, u, sizeof(u));
+        uint8_t u_full[64];
+        spl_pbkdf512_hmac(inner, outer, salt, (size_t)salt_len + 4u, h_len, u_full);
+        memcpy(u, u_full, h_len);
+        memcpy(accumulated, u_full, h_len);
         for (uint32_t round = 1; round < rounds; ++round) {
-            spl_pbkdf512_hmac(inner, outer, u, sizeof(u), u);
-            for (unsigned i = 0; i < 64; ++i) accumulated[i] ^= u[i];
+            spl_pbkdf512_hmac(inner, outer, u, h_len, h_len, u_full);
+            memcpy(u, u_full, h_len);
+            for (size_t i = 0; i < h_len; ++i) accumulated[i] ^= u[i];
         }
-        size_t count = (uint64_t)dk_len - offset < 64u ?
-            (size_t)((uint64_t)dk_len - offset) : 64u;
+        spl_pbkdf512_clear(u_full, sizeof(u_full));
+        size_t count = (uint64_t)dk_len - offset < (uint64_t)h_len ?
+            (size_t)((uint64_t)dk_len - offset) : h_len;
         memcpy((uint8_t*)output->data + (size_t)offset, accumulated, count);
     }
     result = (int64_t)(uintptr_t)array;
@@ -12873,6 +12883,191 @@ cleanup:
     spl_pbkdf512_clear(outer, sizeof(outer));
     spl_pbkdf512_clear(state, sizeof(state));
     return result;
+}
+
+int64_t rt_pbkdf2_hmac_sha512(int64_t password_value, int64_t salt_value,
+                             int64_t iterations, int64_t dk_len) {
+    return spl_pbkdf2_hmac_sha2_512_family(
+        password_value, salt_value, iterations, dk_len, spl_pbkdf512_iv, 64u);
+}
+
+int64_t rt_pbkdf2_hmac_sha384(int64_t password_value, int64_t salt_value,
+                             int64_t iterations, int64_t dk_len) {
+    SPL_RODATA_SECTION("spl_crypto_pbkdf384") static const uint64_t iv[8] = {
+        0xcbbb9d5dc1059ed8ull, 0x629a292a367cd507ull,
+        0x9159015a3070dd17ull, 0x152fecd8f70e5939ull,
+        0x67332667ffc00b31ull, 0x8eb44a8768581511ull,
+        0xdb0c2e0d64f98fa7ull, 0x47b5481dbefa4fa4ull
+    };
+    return spl_pbkdf2_hmac_sha2_512_family(
+        password_value, salt_value, iterations, dk_len, iv, 48u);
+}
+
+/* Native C twins for PBKDF2-HMAC-SHA-1 and PBKDF2-HMAC-SHA-256 (64-byte block
+ * hashes sharing a single parameterized HMAC/PBKDF2 driver). */
+static uint32_t spl_sha1_rotl(uint32_t value, unsigned shift) {
+    return (value << shift) | (value >> (32u - shift));
+}
+
+static void spl_sha1_compress(uint32_t state[8], const uint8_t block[64]) {
+    uint32_t w[80];
+    for (int i = 0; i < 16; i++) {
+        size_t off = (size_t)i * 4u;
+        w[i] = ((uint32_t)block[off] << 24) |
+               ((uint32_t)block[off + 1] << 16) |
+               ((uint32_t)block[off + 2] << 8) |
+               (uint32_t)block[off + 3];
+    }
+    for (int i = 16; i < 80; i++) {
+        w[i] = spl_sha1_rotl(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1u);
+    }
+    uint32_t a = state[0], b = state[1], c = state[2], d = state[3], e = state[4];
+    for (int i = 0; i < 80; i++) {
+        uint32_t f, k;
+        if (i < 20) {
+            f = (b & c) | ((~b) & d);
+            k = 0x5a827999u;
+        } else if (i < 40) {
+            f = b ^ c ^ d;
+            k = 0x6ed9eba1u;
+        } else if (i < 60) {
+            f = (b & c) | (b & d) | (c & d);
+            k = 0x8f1bbcdcu;
+        } else {
+            f = b ^ c ^ d;
+            k = 0xca62c1d6u;
+        }
+        uint32_t temp = spl_sha1_rotl(a, 5u) + f + e + k + w[i];
+        e = d; d = c; c = spl_sha1_rotl(b, 30u); b = a; a = temp;
+    }
+    state[0] += a; state[1] += b; state[2] += c; state[3] += d; state[4] += e;
+    spl_pbkdf512_clear(w, sizeof(w));
+}
+
+typedef void (*spl_hash64_compress_fn)(uint32_t state[8], const uint8_t block[64]);
+
+static void spl_pbkdf32_finish(
+        spl_hash64_compress_fn compress, uint32_t state[8],
+        const uint8_t* data, size_t length, uint64_t prefix,
+        size_t h_len, uint8_t out[32]) {
+    uint8_t block[128];
+    size_t offset = 0;
+    while (length - offset >= 64u) {
+        compress(state, data + offset);
+        offset += 64u;
+    }
+    size_t remaining = length - offset;
+    memset(block, 0, sizeof(block));
+    if (remaining) memcpy(block, data + offset, remaining);
+    block[remaining] = 0x80u;
+    size_t final_bytes = remaining < 56u ? 64u : 128u;
+    uint64_t bits = (prefix + (uint64_t)length) << 3;
+    for (unsigned i = 0; i < 8; ++i) {
+        block[final_bytes - 1u - i] = (uint8_t)(bits >> (8u * i));
+    }
+    compress(state, block);
+    if (final_bytes == 128u) compress(state, block + 64u);
+    for (size_t i = 0; i < h_len; ++i) {
+        out[i] = (uint8_t)(state[i / 4u] >> (24u - 8u * (unsigned)(i % 4u)));
+    }
+    spl_pbkdf512_clear(block, sizeof(block));
+}
+
+static void spl_pbkdf32_hmac(
+        spl_hash64_compress_fn compress,
+        const uint32_t inner[8], const uint32_t outer[8],
+        const uint8_t* data, size_t length, size_t h_len, uint8_t out[32]) {
+    uint32_t state[8];
+    uint8_t digest[32];
+    memcpy(state, inner, sizeof(state));
+    spl_pbkdf32_finish(compress, state, data, length, 64u, h_len, digest);
+    memcpy(state, outer, sizeof(state));
+    spl_pbkdf32_finish(compress, state, digest, h_len, 64u, h_len, out);
+    spl_pbkdf512_clear(state, sizeof(state));
+    spl_pbkdf512_clear(digest, sizeof(digest));
+}
+
+static int64_t spl_pbkdf2_hmac_32bit_family(
+        int64_t password_value, int64_t salt_value,
+        int64_t iterations, int64_t dk_len,
+        spl_hash64_compress_fn compress, const uint32_t iv[8], size_t h_len) {
+    int64_t password_len = rt_array_bytes_validate(password_value);
+    int64_t salt_len = rt_array_bytes_validate(salt_value);
+    if (password_len < 0 || salt_len < 0) return rt_core_nil();
+    if (dk_len <= 0) return (int64_t)(uintptr_t)rt_byte_array_new_len(0);
+    if ((uint64_t)dk_len > (uint64_t)UINT32_MAX * (uint64_t)h_len ||
+        (uint64_t)dk_len > SIZE_MAX || (uint64_t)password_len > SIZE_MAX ||
+        (uint64_t)salt_len > SIZE_MAX - 4u) return rt_core_nil();
+    uint32_t rounds = iterations <= 0 ? 1u :
+        ((uint64_t)iterations > UINT32_MAX ? UINT32_MAX : (uint32_t)iterations);
+    uint8_t* password = (uint8_t*)malloc(password_len ? (size_t)password_len : 1u);
+    uint8_t* salt = (uint8_t*)malloc((size_t)salt_len + 4u);
+    uint8_t key_block[64] = {0}, u[32], accumulated[32];
+    uint32_t inner[8], outer[8], state[8];
+    int64_t result = rt_core_nil();
+    if (!password || !salt) goto cleanup;
+    if (rt_array_bytes_copy_checked(password_value, password, password_len) != password_len ||
+        rt_array_bytes_copy_checked(salt_value, salt, salt_len) != salt_len) goto cleanup;
+    if (password_len > 64) {
+        memcpy(state, iv, sizeof(state));
+        spl_pbkdf32_finish(compress, state, password, (size_t)password_len, 0, h_len, key_block);
+    } else if (password_len) {
+        memcpy(key_block, password, (size_t)password_len);
+    }
+    for (unsigned i = 0; i < 64; ++i) key_block[i] ^= 0x36u;
+    memcpy(inner, iv, sizeof(inner));
+    compress(inner, key_block);
+    for (unsigned i = 0; i < 64; ++i) key_block[i] ^= 0x36u ^ 0x5cu;
+    memcpy(outer, iv, sizeof(outer));
+    compress(outer, key_block);
+    SplArray* array = rt_byte_array_new_len((uint64_t)dk_len);
+    RtCoreArray* output = rt_core_array_ptr(array);
+    if (!output || !output->data) goto cleanup;
+    for (uint64_t offset = 0, block_index = 1; offset < (uint64_t)dk_len;
+         offset += (uint64_t)h_len, ++block_index) {
+        for (unsigned i = 0; i < 4; ++i)
+            salt[(size_t)salt_len + i] = (uint8_t)(block_index >> (24u - 8u * i));
+        spl_pbkdf32_hmac(compress, inner, outer, salt, (size_t)salt_len + 4u, h_len, u);
+        memcpy(accumulated, u, h_len);
+        for (uint32_t round = 1; round < rounds; ++round) {
+            spl_pbkdf32_hmac(compress, inner, outer, u, h_len, h_len, u);
+            for (size_t i = 0; i < h_len; ++i) accumulated[i] ^= u[i];
+        }
+        size_t count = (uint64_t)dk_len - offset < (uint64_t)h_len ?
+            (size_t)((uint64_t)dk_len - offset) : h_len;
+        memcpy((uint8_t*)output->data + (size_t)offset, accumulated, count);
+    }
+    result = (int64_t)(uintptr_t)array;
+cleanup:
+    if (password) { spl_pbkdf512_clear(password, (size_t)password_len); free(password); }
+    if (salt) { spl_pbkdf512_clear(salt, (size_t)salt_len + 4u); free(salt); }
+    spl_pbkdf512_clear(key_block, sizeof(key_block));
+    spl_pbkdf512_clear(u, sizeof(u));
+    spl_pbkdf512_clear(accumulated, sizeof(accumulated));
+    spl_pbkdf512_clear(inner, sizeof(inner));
+    spl_pbkdf512_clear(outer, sizeof(outer));
+    spl_pbkdf512_clear(state, sizeof(state));
+    return result;
+}
+
+int64_t rt_pbkdf2_hmac_sha256(int64_t password_value, int64_t salt_value,
+                             int64_t iterations, int64_t dk_len) {
+    SPL_RODATA_SECTION("spl_crypto_pbkdf256") static const uint32_t iv[8] = {
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
+    };
+    return spl_pbkdf2_hmac_32bit_family(
+        password_value, salt_value, iterations, dk_len, rt_sha256_compress, iv, 32u);
+}
+
+int64_t rt_pbkdf2_hmac_sha1(int64_t password_value, int64_t salt_value,
+                           int64_t iterations, int64_t dk_len) {
+    SPL_RODATA_SECTION("spl_crypto_pbkdf1") static const uint32_t iv[8] = {
+        0x67452301u, 0xefcdab89u, 0x98badcfeu, 0x10325476u,
+        0xc3d2e1f0u, 0u, 0u, 0u
+    };
+    return spl_pbkdf2_hmac_32bit_family(
+        password_value, salt_value, iterations, dk_len, spl_sha1_compress, iv, 20u);
 }
 
 /* These helpers validate this translation unit's registered arrays. Static
