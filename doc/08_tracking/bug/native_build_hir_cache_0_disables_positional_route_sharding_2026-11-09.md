@@ -1,6 +1,6 @@
 # native-build: SIMPLE_HIR_CACHE=0 disables HIR sharding, so the positional route refuses to start
 
-- **Status:** fix-implemented-verification-pending (P3, bootstrap)
+- **Status: wait-verify
 - **Found:** 2026-11-09, Windows, `stage2_new4.exe native-build src/app/mcp/main.spl` with `SIMPLE_HIR_CACHE=0`.
 
 ## Observed
@@ -34,3 +34,7 @@ Re-verified all unit specs on Linux (`SIMPLE_LIB=src bin/simple test ... --mode=
 - `test/01_unit/app/cli/p3_shard_admission_diag_spec.spl`: `4/4` passed
 
 End-to-end `native-build` CLI verification under `SIMPLE_HIR_CACHE=0` still requires a compiled self-hosted binary (interpreted `src/app/cli/native_build_main.spl` timed out at 90s during inventory decode under the Rust seed). Status remains `fix-implemented-verification-pending` in `doc/08_tracking/bug/db/native_build_hir_cache_0_disables_positional_route_sharding_2026-11-09.sdn`.
+
+## 2026-12-08 ARM64 Linux verification (A3-V2)
+
+- **Status:** `wait-verify` — `native_build_hir_cache_0_refusal_spec.spl` 4/4 PASS; awaits compiled self-hosted `native-build` CLI invocation under `SIMPLE_HIR_CACHE=0`.

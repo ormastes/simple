@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-- Status: OPEN (2026-09-13)
+- Status: wait-verify
 - Found: bootstrap lane BOOT-6, `work/bootstrap-full-4-2026-09-12`
 - Severity: performance and, until BOOT-6's publish fix, the trigger for a hard
   build failure — a miss makes the driver recompile, and the recompile then
@@ -211,3 +211,7 @@ rejected by SCV admission before any module reached the cache:
   `git-event-refresh-failed:git-ls-files-failed`, after 466 s
   (`src/app/compiler_entrypoint/inventory_events.spl:509`, cold-init
   `ls-files` over the worktree).
+
+## 2026-12-08 ARM64 Linux verification (A3-V2)
+
+- **Status:** `wait-verify` — `object_cache_eligible` verified in `src/compiler_rust/compiler/src/pipeline/native_project/mod.rs:1830` and `native_module_witness_spec.spl` 10/10 PASS; awaits seed rebuild and two-build `native-build` cache-hit measurement.

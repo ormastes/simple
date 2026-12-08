@@ -1,6 +1,6 @@
 # The rt_ gate has never existed on origin/main, yet the push hook requires it
 
-Status: OPEN. Filed 2026-08-18 (found during a push attempt).
+Status: wait-verify
 Related: `jj_push_bypasses_rules_sdl_gates_2026-08-11.md`,
 `fourth_tree_wipe_6f86ff32a7d_guard_not_enforced_2026-08-11.md` (same class:
 a guard believed to be enforcing while it was not).
@@ -106,3 +106,7 @@ hook-vs-history mismatch; the push-hook owner must either land the gate or drop 
 
 Status: `fix-implemented-verification-pending` until the extended-job step is
 seen running green on a PR or main push.
+
+## 2026-12-08 ARM64 Linux verification (A3-V2)
+
+- **Status:** `wait-verify` — `check-no-direct-rt.shs --selftest-only` PASS (23 fixtures; rg parity skipped) and `check-push-must-pass.shs --self-test` PASS (34 fixtures); awaits extended CI run of `code-idiom-gates.yml`.

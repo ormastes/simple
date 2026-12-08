@@ -1,6 +1,6 @@
 # Phase 3 cold HIR public interfaces remain unresolved
 
-Status: fix-implemented-verification-pending (waiting-for: Stage 3 native rebuild verification). Pure-backend workaround STAGE3-GATED.
+Status: wait-verify
 
 The frozen 916be Phase 3 streaming packet completed all 1142 HIR shards and
 validation with zero errors, then exited 1 during cold receipt creation. It did
@@ -95,3 +95,7 @@ runtime performance and memory measurements are still pending.
   - `test/01_unit/compiler/hir/module_surface_selected_exports_v1_spec.spl`: 11 passed, 0 failed
   - `test/01_unit/compiler/type_infer/api_signature_projection_v1_spec.spl`: 7 passed, 0 failed
 - **Pending gate:** Full Stage 3 native compiler rebuild + Phase 3 cold HIR receipt verification (`waiting-for: Stage 3 native rebuild verification`).
+
+## 2026-12-08 ARM64 Linux verification (A3-V2)
+
+- **Status:** `wait-verify` — `pure_backend_v1_spec.spl` 21/21 PASS (`cold_hir_const_interface_infer_spec.spl` timed out at 50s under seed interpreter); awaits Stage-3 native rebuild verification.

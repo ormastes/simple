@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** OPEN — static evidence now points to LATENT (self-consistent, not
+**Status: wait-verify
 currently live), but not empirically proven by a real native build/run (see
 "Static evidence" and "Why not fixed here" below)
 **Severity:** low-medium as currently evidenced (downgraded from an initial
@@ -285,3 +285,7 @@ Re-verified on Linux aarch64 (`work/p3-app-remainder-20261129`):
 - `sh scripts/check/check-runtime-symbol-lane-divergence.shs` PASS (`runtime_symbols_scanned=1872`, `runtime_symbol_lane_divergence_baselined=146`, `runtime_symbol_lane_divergence_current=43`, `runtime_symbol_lane_divergence_new=0`, `runtime_symbol_lane_divergence_ok=true`).
 - `bin/simple run test/03_system/native/runtime_lane_value_representation.spl` -> `rc=42`; `bin/simple run test/03_system/native/native_lane_modern_runtime_representation.spl` -> `rc=42`.
 - `SIMPLE_LIB=src bin/simple compile --native -o /tmp/native_lane_test test/03_system/native/runtime_lane_value_representation.spl` fails in the Rust seed (`area: [PatternMatch]` requires interpreter) before Lane C runtime linking; Stage3 native behavioral re-run remains pending a Stage3-capable binary. Status stays `fix-implemented-verification-pending`.
+
+## 2026-12-08 ARM64 Linux verification (A3-V2)
+
+- **Status:** `wait-verify` — `check-runtime-symbol-lane-divergence.shs` ok (`new=0`, `scanned=2004`); both `runtime_lane_value_representation.spl` and `native_lane_modern_runtime_representation.spl` return `rc=42` under `run`; awaits Stage-3 native compile & execution.

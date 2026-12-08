@@ -1,7 +1,7 @@
 # `RuntimeValue::from_int` still truncates to 61 bits at HEAD — the fix landed, was reverted, and only its readers and specs came back
 
 - **Filed:** 2026-08-17
-- **Status:** LIVE (triaged 2026-11-11, lanes p3-interp11/int10/int11) — PARTIALLY
+- **Status: wait-verify
   FIXED. Runtime choke point + JIT still green on the fresh seed 46fe8f6b6def;
   the LLVM backend (`codegen/llvm/emitter.rs` `build_left_shift(int_v, three,
   "box_shl")`, ~line 2030) and MIR interpreter (`mir_interpreter.rs:774`
@@ -336,3 +336,7 @@ for 64-bit runtime ints, so it range-checks and heap-boxes. The open-coded
 LLVM AOT run (this host has no llvm-feature seed build). Status:
 fix-implemented-verification-pending; remaining hygiene (delegate the emitter.rs and
 interpreter sites) is not user-reachable.
+
+## 2026-12-08 ARM64 Linux verification (A3-V2)
+
+- **Status:** `wait-verify` — `from_int_scoped` verified in `core.rs:238-259`, `wide_int_box_roundtrip_class_spec.spl` 3/3 PASS, `wide_int_boundary_class_spec.spl` 3/3 PASS; awaits LLVM AOT run and `cargo test boxed_int_wide_roundtrip`.
