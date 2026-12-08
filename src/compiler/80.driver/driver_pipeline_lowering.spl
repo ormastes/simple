@@ -155,6 +155,23 @@ pub fn driver_mir_inventory_scope_end_v1(lowering: MirLowering) -> bool:
     val ended = transient_array_scope_end_v1()
     promoted and ended
 
+pub const MIR_PRESCAN_SCOPE_CHUNK_V1: i64 = 256
+
+# reason: driver-internal module counters of one setup phase
+@allow(primitive_api)
+pub fn mir_prescan_scope_cut_v1(visited: i64, total: i64) -> bool:
+    """True when the struct prescan should end its scope after `visited` of
+    `total` modules and open a fresh one: every MIR_PRESCAN_SCOPE_CHUNK_V1
+    modules, never after the last one (the phase end closes that scope).
+
+    The prescan's scratch (per-module name keys, value arrays, lookups) is
+    held until its scope ends. One scope for the whole phase held all of it:
+    on the full-CLI MIR shard 0 replay RSS rose 2.4 GiB over 2,483 modules and
+    fell 1.2 GiB at the phase end. Each cut pays one promotion walk of the
+    accumulated registries (driver_mir_inventory_scope_end_v1), so a cut
+    every 256 modules is ~10 walks, not the per-module quadratic case."""
+    visited > 0 and visited < total and visited % MIR_PRESCAN_SCOPE_CHUNK_V1 == 0
+
 pub fn driver_mir_inventory_digest_v1(lowering: MirLowering) -> text:
     """Deterministic digest of SIX of the NAME-keyed registries the three MIR
     setup phases write (struct prescan, enum inventory, composite inventory).
@@ -1466,13 +1483,24 @@ impl CompilerDriver:
                 # One transient scope per setup PHASE, not per module: the
                 # scope end promotes the whole accumulated registry graph, so
                 # a per-module end was quadratic (see driver_mir_inventory_scope_end_v1).
-                val prescan_scope_active = transient_array_scope_begin_v1()
+                # The scratch of one phase scope is held until its end, so the
+                # scope is cut every MIR_PRESCAN_SCOPE_CHUNK_V1 modules
+                # (mir_prescan_scope_cut_v1): a cut costs one promotion walk of
+                # the accumulated registries, so a few cuts stay linear.
+                val prescan_chunked = transient_array_scope_state_v1() == 0
+                var prescan_scope_active = transient_array_scope_begin_v1()
                 while prescan_owner_i < prescan_owner_keys.len():
                     direct_lowering.prescan_module_struct_names(
                         self.ctx.hir_modules, prescan_owner_keys[prescan_owner_i])
                     prescan_owner_i = prescan_owner_i + 1
                     if prescan_owner_i % 64 == 0:
                         log_phase("aot:mir_setup:struct_prescan visited={prescan_owner_i} total={prescan_owner_keys.len()}")
+                    if prescan_scope_active and prescan_chunked and
+                            mir_prescan_scope_cut_v1(prescan_owner_i, prescan_owner_keys.len()):
+                        if not driver_mir_inventory_scope_end_v1(direct_lowering):
+                            self.ctx.add_error("MIR struct prescan transient scope failed (chunk at {prescan_owner_i} of {prescan_owner_keys.len()} modules)")
+                            return false
+                        prescan_scope_active = transient_array_scope_begin_v1()
                 if prescan_scope_active and not driver_mir_inventory_scope_end_v1(direct_lowering):
                     self.ctx.add_error("MIR struct prescan transient scope failed (phase scope, {prescan_owner_keys.len()} modules)")
                     return false
@@ -1482,7 +1510,8 @@ impl CompilerDriver:
                 # Scalar key bind only; the module value is never bound:
                 # expression reads with .unwrap() feed the handle/scalar args.
                 var direct_prescan_idx = 0
-                val direct_prescan_scope_active = transient_array_scope_begin_v1()
+                val direct_prescan_chunked = transient_array_scope_state_v1() == 0
+                var direct_prescan_scope_active = transient_array_scope_begin_v1()
                 while direct_prescan_idx < self.ctx.sources.len():
                     val prescan_key: text = self.ctx.sources[direct_prescan_idx].module_name
                     if self.ctx.hir_modules.has(prescan_key):
@@ -1491,6 +1520,12 @@ impl CompilerDriver:
                     direct_prescan_idx = direct_prescan_idx + 1
                     if direct_prescan_idx % 64 == 0:
                         log_phase("aot:mir_setup:struct_prescan visited={direct_prescan_idx} total={self.ctx.sources.len()}")
+                    if direct_prescan_scope_active and direct_prescan_chunked and
+                            mir_prescan_scope_cut_v1(direct_prescan_idx, self.ctx.sources.len()):
+                        if not driver_mir_inventory_scope_end_v1(direct_lowering):
+                            self.ctx.add_error("MIR struct prescan transient scope failed (chunk at {direct_prescan_idx} of {self.ctx.sources.len()} modules)")
+                            return false
+                        direct_prescan_scope_active = transient_array_scope_begin_v1()
                 if direct_prescan_scope_active and not driver_mir_inventory_scope_end_v1(direct_lowering):
                     self.ctx.add_error("MIR struct prescan transient scope failed (phase scope, {self.ctx.sources.len()} modules)")
                     return false

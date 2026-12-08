@@ -33,7 +33,7 @@ use compiler.mir.mir.*
 use compiler.mir._MirLowering.transient_owner_sffi.{transient_array_scope_begin_v1}
 use compiler.common.driver_core_types.{driver_core_compile_options_default}
 use compiler.driver.driver_mir_target.{driver_mir_target_context}
-use compiler.driver.driver_pipeline_lowering.{driver_mir_inventory_scope_end_v1, driver_mir_inventory_digest_v1}
+use compiler.driver.driver_pipeline_lowering.{driver_mir_inventory_scope_end_v1, driver_mir_inventory_digest_v1, mir_prescan_scope_cut_v1, MIR_PRESCAN_SCOPE_CHUNK_V1}
 
 fn phase_scope_hir(src: text, file: text) -> HirModule:
     val parsed = parse_full_frontend(src, file, "fixture_inventory_phase_scope", Logger(level: 0))
@@ -165,3 +165,74 @@ describe "MIR setup inventory phase scope":
         # Same-named `Knob` in two modules keeps the FIRST registration
         # (keep-first prescan semantics), under either cadence.
         expect(lowering.struct_field_order["Knob"]).to_equal(["level", "label"])
+
+# The chunked prescan cadence: the prescan scope is ended and reopened every
+# `cut_every` modules inside the phase (mir_prescan_scope_cut_v1 in the driver).
+fn phase_scope_register_chunked_prescan(modules: [HirModule], cut_every: i64) -> (MirLowering, bool, i64):
+    var lowering = phase_scope_lowering()
+    val by_name = phase_scope_module_dict(modules)
+    var scopes_ok = true
+    var scopes_seen = 0
+    var prescan_active = transient_array_scope_begin_v1()
+    var i = 0
+    while i < modules.len():
+        lowering.prescan_module_struct_names(by_name, modules[i].name)
+        i = i + 1
+        if prescan_active and i < modules.len() and i % cut_every == 0:
+            scopes_seen = scopes_seen + 1
+            scopes_ok = driver_mir_inventory_scope_end_v1(lowering) and scopes_ok
+            prescan_active = transient_array_scope_begin_v1()
+    if prescan_active:
+        scopes_seen = scopes_seen + 1
+        scopes_ok = driver_mir_inventory_scope_end_v1(lowering) and scopes_ok
+    val enum_active = transient_array_scope_begin_v1()
+    i = 0
+    while i < modules.len():
+        lowering.register_module_enum_inventory_v1([modules[i]])
+        i = i + 1
+    if enum_active:
+        scopes_seen = scopes_seen + 1
+        scopes_ok = driver_mir_inventory_scope_end_v1(lowering) and scopes_ok
+    val composite_active = transient_array_scope_begin_v1()
+    i = 0
+    while i < modules.len():
+        lowering.register_module_composite_inventory_v1([modules[i]])
+        i = i + 1
+    if composite_active:
+        scopes_seen = scopes_seen + 1
+        scopes_ok = driver_mir_inventory_scope_end_v1(lowering) and scopes_ok
+    (lowering, scopes_ok, scopes_seen)
+
+describe "MIR struct prescan scope cuts":
+    it "cuts every MIR_PRESCAN_SCOPE_CHUNK_V1 modules":
+        expect(MIR_PRESCAN_SCOPE_CHUNK_V1).to_equal(256)
+        expect(mir_prescan_scope_cut_v1(256, 2483)).to_equal(true)
+        expect(mir_prescan_scope_cut_v1(512, 2483)).to_equal(true)
+        expect(mir_prescan_scope_cut_v1(2304, 2483)).to_equal(true)
+
+    it "does not cut between chunk boundaries":
+        expect(mir_prescan_scope_cut_v1(1, 2483)).to_equal(false)
+        expect(mir_prescan_scope_cut_v1(255, 2483)).to_equal(false)
+        expect(mir_prescan_scope_cut_v1(257, 2483)).to_equal(false)
+        expect(mir_prescan_scope_cut_v1(2482, 2483)).to_equal(false)
+
+    it "never cuts before the first module or after the last one":
+        expect(mir_prescan_scope_cut_v1(0, 2483)).to_equal(false)
+        expect(mir_prescan_scope_cut_v1(256, 256)).to_equal(false)
+        expect(mir_prescan_scope_cut_v1(512, 512)).to_equal(false)
+        expect(mir_prescan_scope_cut_v1(256, 100)).to_equal(false)
+        expect(mir_prescan_scope_cut_v1(0, 0)).to_equal(false)
+
+    it "a prescan cut inside the phase keeps the same registries as one phase scope":
+        val modules = phase_scope_fixture()
+        val (per_phase, per_phase_ok, _per_phase_scopes) = phase_scope_register_per_phase(modules)
+        val (chunked, chunked_ok, chunked_scopes) = phase_scope_register_chunked_prescan(modules, 1)
+        # 3 prescan scopes (two cuts) + enum + composite: the cuts really ran.
+        expect(chunked_scopes).to_equal(5)
+        expect(per_phase_ok).to_equal(true)
+        expect(chunked_ok).to_equal(true)
+        expect(driver_mir_inventory_digest_v1(chunked)).to_equal(driver_mir_inventory_digest_v1(per_phase))
+        expect(chunked.struct_field_order["Span2"]).to_equal(["start", "end"])
+        expect(chunked.struct_field_order.has("Knob")).to_equal(per_phase.struct_field_order.has("Knob"))
+        expect(chunked.class_type_names.has("Dial")).to_equal(true)
+        expect(chunked.struct_field_order.has("Missing")).to_equal(false)

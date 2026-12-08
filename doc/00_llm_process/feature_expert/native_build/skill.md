@@ -382,7 +382,13 @@ references (`hir_interface_symbol_prune_v1`, 2026-12-08; references come from
 the generated encoder through a `HirCodecWriter.create_symbol_id_collector`;
 `SIMPLE_MIR_SHARD_SYMBOL_PRUNE=0` off, `keep:K/N` partial). Full CLI shard 0:
 6.3 -> 3.3 MiB per module; the worker now passes prescan and dies in the first
-module lowering.
+module lowering. Step 2b (design 4b): interface loads also drop nested scopes
+off the `current_scope` chain, every kept scope's `binding_versions_v1`, and
+`imported_layouts` (no MIR reader); `struct_prescan` cuts its transient scope
+every 256 modules. 3.2 -> 2.0 MiB per module, prescan +1.6 -> +0.3 GiB, and
+the first claimed module now lowers. Trap: the `[hir-cache]` counters
+`scopes_pruned=` / `imported_layouts_dropped=` must be > 0 on a shard run,
+else the projection did not apply.
 
 ## MIR shard interface-only HIR is default on (2026-12-07)
 
