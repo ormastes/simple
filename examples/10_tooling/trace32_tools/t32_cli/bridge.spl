@@ -6,6 +6,8 @@
 use std.io_runtime.{read_file, file_exists, process_run}
 use .types.{T32BridgeResult}
 use app.mcp_t32.session_state.{McpT32Session, t32_session_core_count, t32_session_id_next}
+use app.mcp_t32.session_worker.{t32_area_cursor_advance, t32_area_setup_ready}
+use app.mcp_t32.session_state.{MCP_T32_AREA_CURSOR}
 use .session.{
     CLI_SESSIONS, CLI_CURRENT_SESSION, CLI_CURRENT_CORE, CliSessionInfo,
     cli_current_session_info, cli_sessions_list, cli_session_open,
@@ -307,8 +309,13 @@ fn bridge_cmm_run(script: text, wait: bool, timeout_ms: i64, capture_area: bool,
         if area_name == "":
             area_name = "MCP_OUT"
         bridge_exec(session, "SCREEN.OFF")
-        bridge_exec(session, "AREA.Create {area_name}")
-        bridge_exec(session, "AREA.Select {area_name}")
+        var c_rc: i64 = 0
+        var s_rc: i64 = 0
+        var c_out = ""
+        (c_out, c_rc) = bridge_exec(session, "AREA.Create {area_name}")
+        (c_out, s_rc) = bridge_exec(session, "AREA.Select {area_name}")
+        if not t32_area_setup_ready(c_rc, s_rc):
+            return Err("AREA setup failed (create rc={c_rc}, select rc={s_rc})")
         MCP_T32_AREA_READY = true
         MCP_T32_AREA_NAME = area_name
     val do_cmd = "DO {script}"
@@ -359,8 +366,13 @@ fn bridge_setup_headless(area_name: text, semihost: bool, error_handler: bool) -
     # SCREEN.OFF
     bridge_exec(session, "SCREEN.OFF")
     # Create and select AREA
-    bridge_exec(session, "AREA.Create {actual_area}")
-    bridge_exec(session, "AREA.Select {actual_area}")
+    var c_rc: i64 = 0
+    var s_rc: i64 = 0
+    var c_out = ""
+    (c_out, c_rc) = bridge_exec(session, "AREA.Create {actual_area}")
+    (c_out, s_rc) = bridge_exec(session, "AREA.Select {actual_area}")
+    if not t32_area_setup_ready(c_rc, s_rc):
+        return Err("AREA setup failed (create rc={c_rc}, select rc={s_rc})")
     # Semihosting
     if semihost:
         bridge_exec(session, "SYStem.Option SemiHost ON")
@@ -388,10 +400,11 @@ fn bridge_area_read(area_name: text, clear: bool) -> Result<T32BridgeResult, tex
     var stdout = ""
     var rc: i64 = 0
     (stdout, rc) = bridge_exec(session, "WinPrint.AREA {actual_area}")
+    MCP_T32_AREA_CURSOR = t32_area_cursor_advance(MCP_T32_AREA_CURSOR, stdout, rc)
     if clear:
         bridge_exec(session, "AREA.CLEAR {actual_area}")
     t32_add_history("area_read {actual_area}", stdout.trim(), session.id, MCP_T32_CURRENT_CORE)
-    var result = T32BridgeResult.raw(stdout.trim())
+    var result = T32BridgeResult.kv("AREA Read", [["cursor", str(MCP_T32_AREA_CURSOR)], ["output", stdout.trim()]])
     Ok(result)
 
 fn bridge_cmm_commands(group: text, search: text) -> Result<T32BridgeResult, text>:
