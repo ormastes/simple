@@ -41,7 +41,10 @@ use app.cli.native_build_shard_admission.{native_build_hir_shard_policy_v1,
 use app.cli.native_build_output_plan.{native_build_mir_output_requires_full_set_v1}
 use app.cli.native_build_parse_closure_owner.{native_build_publish_parse_closure_v1,
     native_build_parse_closure_reuse_decision_v1, native_build_parse_closure_retire_request_v1,
+    native_build_private_closure_parent_v1, native_build_private_closure_finish_v1,
+    native_build_closure_transport_save_v1, native_build_closure_transport_restore_v1,
     NATIVE_BUILD_PARSE_CLOSURE_CONSUMER_ENV_V1, NATIVE_BUILD_PARSE_CLOSURE_SELECTED_ENV_V1}
+use app.cli.native_build_inherited_worker_authority_v1.{native_build_inherited_worker_payload_requires_v1}
 use app.io._CliCompile.native_build_closure_request_admit.{native_build_closure_request_admit_v1}
 use compiler.common.library_mode_policy_v1.{library_mode_parse_args_v1, library_mode_closure_digest_v1}
 use compiler.driver.driver_build.native_entry_closure_owner.{native_entry_closure_request_open_v1,
@@ -621,6 +624,8 @@ pub fn native_build_frontend_cache_dir_for_v1(args: [text], lane: text) -> text:
             return "{args[i + 1]}/{lane_name}/frontend"
         elif a.starts_with("--cache-dir=") and a.len() > 12:
             return "{a.substring(12)}/{lane_name}/frontend"
+        elif native_build_is_value_consuming_flag(a) and i + 1 < args.len():
+            i = i + 1
         i = i + 1
     ""
 
@@ -655,6 +660,15 @@ pub fn native_build_cache_dir_base_for_v1(args: [text], env_cache_dir: text) -> 
 
 fn _native_build_default_inprocess_worker_v1(_args: [text]) -> i64:
     -1
+
+# Only records an unconfirmed join within the single coordinator's scope.
+# The directory itself is owned by the local outer invocation, never by env.
+var _native_build_private_closure_unconfirmed_v1: bool = false
+
+fn native_build_private_closure_note_exit_v1(raw: i64, stderr: text):
+    val code = native_build_normalize_exit_code(raw)
+    if code == -1 or code == -2 or code == 124 or stderr.contains("[TIMEOUT:"):
+        _native_build_private_closure_unconfirmed_v1 = true
 
 var _native_build_inprocess_worker_registered_v1: bool = false
 var _native_build_inprocess_worker_v1: fn([text]) -> i64 = _native_build_default_inprocess_worker_v1
@@ -1236,6 +1250,8 @@ fn run_parse_shards_with_base(base: [text], count: i64, simple_bin: text, timeou
             val (failed_again, unconfirmed_again) = spawn_parse_shards(base, failed, count, simple_bin, timeout_ms, split_flag)
             done = count - failed_again.len()
             live = unconfirmed_again
+    if live.len() > 0:
+        _native_build_private_closure_unconfirmed_v1 = true
     if queue_dir != "":
         native_build_env_restore_v1("SIMPLE_PARSE_SHARD_QUEUE", old_queue)
         if live.len() > 0:
@@ -2340,6 +2356,8 @@ fn run_mir_shards(args: [text], parallel: i64, simple_bin: text, timeout_ms: i64
     native_build_env_restore_v1("SIMPLE_MIR_SHARD_EXPORT_DIR", old_export_dir)
     if export_dir != "" and run.all_stopped and (env_get("SIMPLE_KEEP_SHARD_LEDGERS") ?? "") != "1":
         val _rm_export = dir_remove_all(export_dir)
+    if not run.all_stopped:
+        _native_build_private_closure_unconfirmed_v1 = true
     val hir_compile_errors = native_mir_shard_hir_compile_errors_recorded_v1(queue_dir)
     val outcome = native_mir_shard_outcome_after_hir_errors_v1(
         native_mir_shard_outcome_v1(run.code, run.failed_modules, run.total_claims, run.all_stopped),
@@ -2958,6 +2976,8 @@ fn run_mir_shard_export_summaries(base: [text], queue_dir: text, simple_bin: tex
     var stopped = shard_worker_reaped_stopped_v1(pid, code)
     if pid > 0 and code == -2:
         stopped = shard_worker_confirm_kill_v1(pid, process_kill(pid))
+    if pid > 0 and not stopped:
+        _native_build_private_closure_unconfirmed_v1 = true
     val manifest = "{export_dir}/manifest"
     if code != 0 or not stopped or not file_exists(manifest):
         if stopped:
@@ -3041,6 +3061,7 @@ pub fn native_build_relaunch_past_ice_crashes(worker_bin: text, relaunch_args: [
     env_set("SIMPLE_ICE_SKIP_MODULES", skip_after)
     ice_boundary_begin_run()
     val (next_stdout, next_stderr, next_code) = process_run_timeout_live(worker_bin, relaunch_args, timeout_ms)
+    native_build_private_closure_note_exit_v1(next_code as i64, next_stderr)
     native_build_relaunch_past_ice_crashes(worker_bin, relaunch_args, timeout_ms,
         retries_left - 1, next_stdout, next_stderr, next_code)
 
@@ -3186,18 +3207,56 @@ fn run_native_build_worker_inner(raw_args: [text], lease: NativeCacheLease) -> i
         case Err(reason):
             eprint "SCV-E-ADMISSION: " + reason
             return 1
+    val no_cache_request = not tldr_imports_enabled_v1() and
+        native_build_inherited_worker_payload_requires_v1(request.args, false) and
+        ((native_build_frontend_cache_dir_arg(request.args) == "" and
+          (env_get("SIMPLE_FRONTEND_CACHE_DIR") ?? "") == "") or
+         (env_get("SIMPLE_FRONTEND_CACHE") ?? "") == "0") and
+        (env_get("SIMPLE_NATIVE_BUILD_WORKER") ?? "") != "1"
+    val private_parent = if no_cache_request:
+        match native_build_private_closure_parent_v1():
+            case Ok(path): path
+            case Err(reason):
+                eprint "error: private closure transport unavailable: {reason}"
+                return 1
+    else:
+        ""
+    if private_parent != "":
+        print "[parse-closure] private transport={private_parent}"
+    val grouped_scope = (env_get("SIMPLE_NATIVE_GROUP_RESULT") ?? "") != ""
+    val borrowed_transport = native_build_closure_transport_save_v1()
+    val prior_unconfirmed = _native_build_private_closure_unconfirmed_v1
+    _native_build_private_closure_unconfirmed_v1 = false
     val old_inner_scv_mode = native_build_env_saved_v1("SIMPLE_SCV_MODE")
     if request.native_scv:
         env_set("SIMPLE_SCV_MODE", "native")
-    val inner_exit = _run_native_build_worker_request_v1(raw_args, lease, request, route_config_start_ms)
+    val inner_exit = _run_native_build_worker_request_v1(raw_args, lease, request, route_config_start_ms, private_parent)
     native_build_env_restore_v1("SIMPLE_SCV_MODE", old_inner_scv_mode)
+    val all_stopped = not _native_build_private_closure_unconfirmed_v1
+    _native_build_private_closure_unconfirmed_v1 = prior_unconfirmed
+    if private_parent != "" or grouped_scope:
+        val owned_request = env_get("SIMPLE_PARSE_CLOSURE_REQUEST") ?? ""
+        # The grouped branch bypasses normal final-worker teardown. Retire only
+        # a request it published itself, never an inherited parent request.
+        if grouped_scope and private_parent == "" and owned_request != "" and
+                owned_request != (borrowed_transport.request ?? ""):
+            if all_stopped:
+                val _retired = native_build_parse_closure_retire_request_v1(owned_request)
+            else:
+                eprint "[parse-closure] retained grouped request={owned_request} all_stopped=false"
+        native_build_closure_transport_restore_v1(borrowed_transport)
+        if private_parent != "" and not native_build_private_closure_finish_v1(private_parent, all_stopped):
+            eprint "error: private closure transport cleanup failed: {private_parent}"
+            return 1
+        if not all_stopped: return 1
     inner_exit
 
 fn _run_native_build_worker_request_v1(
     raw_args: [text],
     lease: NativeCacheLease,
     request: NativeBuildAuthorityRequestV1,
-    route_config_start_ms: i64
+    route_config_start_ms: i64,
+    private_closure_parent: text
 ) -> i64:
     val phase_spans_enabled = (env_get("SIMPLE_PHASE_PROFILE") ?? "") == "1"
     var phase_tracker = if phase_spans_enabled: Some(PhaseSpanTrackerV1.start("native-build")) else: None
@@ -3330,11 +3389,25 @@ fn _run_native_build_worker_request_v1(
     # A grouped request has one private result file owned by the compiler
     # child. It must never enter the ordinary warm-artifact or parse/HIR shard
     # paths: those paths assume one linked binary and can restore a stale one.
+    val frontend_cache_dir = native_build_frontend_cache_dir_arg(args)
     val grouped_result = env_get("SIMPLE_NATIVE_GROUP_RESULT") ?? ""
     if grouped_result != "":
         if file_exists(grouped_result) and not file_delete(grouped_result):
             eprint "error: grouped native result path is not fresh"
             return 1
+        # Grouped compilation deliberately skips the warm/shard pipeline, but
+        # the fixed child still consumes the parent's exact closure authority.
+        if native_build_closure_drop_prepublished_v1(request.refresh, false):
+            eprint "error: stale grouped parse closure request could not be cleared"
+            return 1
+        if not tldr_imports_enabled_v1():
+            match native_build_closure_publish_once_v1(args, frontend_cache_dir,
+                    policy.handoff.policy_digest, simple_bin, library_policy.mode,
+                    selected_compiler, private_closure_parent):
+                case Ok(_): pass
+                case Err(reason):
+                    eprint "error: " + reason
+                    return 1
         val prior_worker = native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_WORKER")
         env_set("SIMPLE_BINARY", simple_bin)
         env_set("SIMPLE_NATIVE_BUILD_WORKER", "1")
@@ -3344,6 +3417,7 @@ fn _run_native_build_worker_request_v1(
         val (group_stdout, group_stderr, group_code) =
             process_run_timeout_live(simple_bin, worker_args,
                 native_build_timeout_ms(args))
+        native_build_private_closure_note_exit_v1(group_code as i64, group_stderr)
         native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_WORKER", prior_worker)
         if group_code != 0:
             eprint "error: grouped native child exited {group_code}"
@@ -3359,7 +3433,6 @@ fn _run_native_build_worker_request_v1(
     # child it spawns) inherit a runnable SIMPLE_BINARY instead of re-deriving
     # an empty one.
     env_set("SIMPLE_BINARY", simple_bin)
-    val frontend_cache_dir = native_build_frontend_cache_dir_arg(args)
     if frontend_cache_dir != "":
         env_set("SIMPLE_FRONTEND_CACHE_DIR", frontend_cache_dir)
     val old_worker_marker = native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_WORKER")
@@ -3415,14 +3488,15 @@ fn _run_native_build_worker_request_v1(
     # --refresh-source-authority replaced the authority above, so a request
     # prepublished (bootstrap_main) under the pre-refresh authority can no
     # longer admit. Drop it; this coordinator republishes after the refresh.
-    if native_build_closure_drop_prepublished_v1(request.refresh):
+    if native_build_closure_drop_prepublished_v1(request.refresh, private_closure_parent == ""):
         eprint "error: stale parse closure request could not be cleared"
         native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_WORKER", old_worker_marker)
         native_build_env_restore_v1(NATIVE_BUILD_WARM_CANDIDATE_ENV, old_warm_candidate)
         return 1
     if not tldr_imports_enabled_v1():
         val _closure_reused = match native_build_closure_publish_once_v1(args, frontend_cache_dir,
-                policy.handoff.policy_digest, simple_bin, library_policy.mode, selected_compiler):
+                policy.handoff.policy_digest, simple_bin, library_policy.mode, selected_compiler,
+                private_closure_parent):
             case Ok(value): value
             case Err(reason):
                 eprint "error: " + reason
@@ -3499,6 +3573,8 @@ fn _run_native_build_worker_request_v1(
             return 1
         val hir_run = native_build_hir_ledger_run_v1(forwarded_args, hir_shard_count, simple_bin, native_build_timeout_ms(args))
         val hir_result = hir_run.code
+        if not hir_run.all_stopped:
+            _native_build_private_closure_unconfirmed_v1 = true
         var hir_fail_msg = ""
         if native_build_hir_refusal_runs_serial_v1(hir_result, hir_run.refused_before_spawn, hir_sharding):
             # The pool only warms the HIR cache and never started: no claim,
@@ -3658,6 +3734,7 @@ fn _run_native_build_worker_request_v1(
             if phase_profile_sink != "":
                 val _ = file_append(phase_profile_sink, "native-build:worker-launch\n")
             val (attempt_stdout, attempt_stderr, attempt_code) = process_run_timeout_live(simple_bin, worker_args, worker_timeout_ms)
+            native_build_private_closure_note_exit_v1(attempt_code as i64, attempt_stderr)
             val (relaunch_stdout, relaunch_stderr, relaunch_code) = native_build_relaunch_past_ice_crashes(
                 simple_bin, worker_args, worker_timeout_ms,
                 ice_crash_retry_budget(), attempt_stdout, attempt_stderr, attempt_code)
@@ -3711,7 +3788,7 @@ fn _run_native_build_worker_request_v1(
     # (every reader uses `?? ""`, so unset is the same "no request").
     # Retire the coordinator's completed closure-request-* directory right before
     # unsetting SIMPLE_PARSE_CLOSURE_REQUEST (unless SIMPLE_KEEP_CLOSURE_REQUEST == "1").
-    if not shard_child_run:
+    if not shard_child_run and private_closure_parent == "":
         val _retired = native_build_parse_closure_retire_request_v1("")
     env_unset("SIMPLE_PARSE_CLOSURE_REQUEST")
     env_unset("SIMPLE_PARSE_CLOSURE_REQUEST_DIGEST")
@@ -3966,7 +4043,8 @@ fn native_build_has_entry(args: [text]) -> bool:
 # silent re-walk. Must run after the source-authority step.
 pub fn native_build_closure_publish_once_v1(args: [text], frontend_cache_dir: text,
         policy_digest: text, simple_bin: text, library_mode: text,
-        selected_compiler: NativeBuildSelectedCompilerV1? = None) -> Result<bool, text>:
+        selected_compiler: NativeBuildSelectedCompilerV1? = None,
+        private_closure_parent: text = "") -> Result<bool, text>:
     # Publisher marks itself and descendants consumers; SIMPLE_*_SHARD is set
     # inside the child (compile_targets), too late to be the only signal.
     val closure_child = (env_get(NATIVE_BUILD_PARSE_CLOSURE_CONSUMER_ENV_V1) ?? "") == "1" or
@@ -3974,10 +4052,14 @@ pub fn native_build_closure_publish_once_v1(args: [text], frontend_cache_dir: te
         env_get("SIMPLE_HIR_SHARD") ?? "", env_get("SIMPLE_MIR_SHARD") ?? "")
     # The bootstrap capsule's stage3 process route passes its cache via
     # SIMPLE_FRONTEND_CACHE_DIR rather than --cache-dir.
-    var closure_request_dir = frontend_cache_dir
+    var closure_request_dir = private_closure_parent
+    if closure_request_dir == "":
+        closure_request_dir = frontend_cache_dir
     if closure_request_dir == "":
         closure_request_dir = env_get("SIMPLE_FRONTEND_CACHE_DIR") ?? ""
-    val closure_publication_expected = args.contains("--entry-closure") and closure_request_dir != ""
+    val closure_publication_expected = native_build_inherited_worker_payload_requires_v1(args, false)
+    if closure_publication_expected and not closure_child and closure_request_dir == "":
+        return Err("private closure transport was not allocated by the coordinator")
     val inherited_request = env_get("SIMPLE_PARSE_CLOSURE_REQUEST") ?? ""
     val inherited_digest = env_get("SIMPLE_PARSE_CLOSURE_REQUEST_DIGEST") ?? ""
     val selection = native_build_entry_and_sources_v1(args)
@@ -4047,9 +4129,14 @@ pub fn native_build_closure_selected_count_v1() -> i64:
             -1
 
 # True only when clearing was needed (refresh) and failed.
-pub fn native_build_closure_drop_prepublished_v1(refresh: bool) -> bool:
+# reason: transport refresh and ownership flags describe the existing coordinator protocol
+@allow(primitive_api)
+pub fn native_build_closure_drop_prepublished_v1(refresh: bool, retire_installed: bool = true) -> bool:
     if not refresh: return false
-    val _retired = native_build_parse_closure_retire_request_v1("")
+    # A scoped borrower must detach before refreshing, not recursively delete
+    # the authority that its outer invocation will restore.
+    if retire_installed:
+        val _retired = native_build_parse_closure_retire_request_v1("")
     val a = env_set("SIMPLE_PARSE_CLOSURE_REQUEST", "")
     val b = env_set("SIMPLE_PARSE_CLOSURE_REQUEST_DIGEST", "")
     val c = env_set(NATIVE_BUILD_PARSE_CLOSURE_CONSUMER_ENV_V1, "")

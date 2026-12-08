@@ -7,11 +7,27 @@ use app.compiler_entrypoint.source_authority.{
     compiler_source_authority_preseed_published_inventory_v1,
     compiler_source_authority_invalid_v1, compiler_source_authority_inventory_roots_v1,
     compiler_source_authority_selected_scope_v1}
-use app.io.env_ops.{env_get, env_set}
+use app.io.env_ops.{env_get, env_set, env_unset}
+use app.cli.native_build_inherited_worker_authority_v1.{native_build_inherited_worker_admit_v1}
+use app.cli.native_build_main.{native_build_closure_drop_prepublished_v1}
+use app.cli.native_build_parse_closure_owner.{native_build_closure_transport_save_v1,
+    native_build_closure_transport_restore_v1, native_build_parse_closure_retire_request_v1}
+use app.cli.native_build_env_restore_v1.{native_build_env_saved_v1, native_build_env_restore_v1}
+use app.cli.native_build_closure_roots.{native_build_closure_roots_v1}
+use app.compiler_entrypoint.entry_closure_selection.{compiler_entry_closure_publish_v1}
+use compiler.driver.driver_build.native_entry_closure_receipt.{NativeEntryClosureBindingV1}
+use compiler.driver.driver_build.native_entry_closure_owner.{NativeEntryClosureRequestV1,
+    native_entry_closure_request_publish_v1, native_entry_closure_request_read_v1,
+    native_entry_closure_request_open_v1}
+use app.cli.environment_variant_policy_handoff_owner_v1.{
+    environment_variant_policy_handoff_prepare_from_snapshot_v1,
+    environment_variant_policy_handoff_attach_v1}
+use app.cli.environment_variant_policy_sources_v1.{EnvironmentVariantConfigSourceV1}
+use compiler.driver.driver_tldr_import_flag_v1.{tldr_imports_memo_reset_v1}
 use app.cli.native_build_warm_receipt.{_warm_scv_prepare}
 use app.io.file_ops.{path_absolute}
 use app.io.time_ops.{time_now_unix_micros}
-use std.io_runtime.{dir_create_all, file_write, file_read, file_rename}
+use std.io_runtime.{dir_create_all, file_write, file_read, file_rename, file_exists}
 use std.nogc_async_mut.sosix.host_facade.{sosix_run}
 use std.common.crypto.sha256.{sha256_text}
 use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
@@ -84,6 +100,122 @@ fn authority_fixture_preseed_lifetime(root: text, cache: text, pinned_digest: te
             compile_source_inventory_full_read_count_v1() != seeded_reads:
         return "preseed-persistent-cache-miss"
     ""
+
+# Call the real composed child admission with a typed handoff and no optional
+# worker/request markers. Its rejection must precede any source acquisition.
+fn authority_fixture_missing_worker_request() -> text:
+    val keys = ["SIMPLE_NATIVE_BUILD_WORKER", "SIMPLE_PARSE_CLOSURE_REQUEST",
+        "SIMPLE_PARSE_CLOSURE_REQUEST_DIGEST", "SIMPLE_PARSE_CLOSURE_CONSUMER",
+        "SIMPLE_HIR_WORKER_PROFILE_V1", "SIMPLE_TLDR_IMPORTS"]
+    var saved: [text?] = []
+    for key in keys: saved.push(env_get(key))
+    var installed = true
+    for key in keys:
+        val value = if key == "SIMPLE_NATIVE_BUILD_WORKER": "1" else: ""
+        if not env_set(key, value): installed = false
+    tldr_imports_memo_reset_v1()
+    var reason = "worker-fixture-environment"
+    if installed:
+        val args = ["--entry-closure", "--entry", "src/app/cli/main.spl",
+            "--source", "src/app", "--parse-shard=0/2"]
+        val absent = EnvironmentVariantConfigSourceV1(
+            present: false, source_identity: "", content: "")
+        val prepared = environment_variant_policy_handoff_prepare_from_snapshot_v1(
+            args, [], absent, absent)
+        if prepared.is_ok():
+            val handed = environment_variant_policy_handoff_attach_v1(
+                args, prepared.unwrap().encoded_payload)
+            if handed.is_ok():
+                match native_build_inherited_worker_admit_v1(handed.unwrap()):
+                    case Ok(_): reason = "missing-request-admitted"
+                    case Err(error): reason = if error == "inherited-closure-request-incomplete": "" else: error
+    for i in 0..keys.len():
+        match saved[i]:
+            case Some(value):
+                if not env_set(keys[i], value): reason = "worker-fixture-restore"
+            case None:
+                if not env_unset(keys[i]): reason = "worker-fixture-restore"
+    tldr_imports_memo_reset_v1()
+    reason
+
+# Publish actual production-format request and selection files against the
+# fixture's real Git/SCV snapshot and immutable source inventory.
+fn authority_fixture_transport_issue(root: text, authority: CompilerSourceAuthorityV1,
+        dir: text) -> Result<(NativeEntryClosureRequestV1, text), text>:
+    if not dir_create_all(dir): return Err("transport-dir")
+    val source = "src/app/cli/main.spl"
+    val roots = native_build_closure_roots_v1(root, authority.snapshot.snapshot_root,
+        [root + "/src/app"])?
+    val binding = NativeEntryClosureBindingV1(authority.snapshot.revision_id,
+        authority.snapshot.commit_id, authority.snapshot.tree_id, authority.snapshot.inventory_digest,
+        source, roots, sha256_text("fixture-policy"), sha256_text("fixture-producer"))
+    val selection_path = dir + "/selection.v1"
+    val selection = compiler_entry_closure_publish_v1(root, authority, binding,
+        [authority.snapshot.snapshot_root + "/" + source], selection_path)?
+    val request = NativeEntryClosureRequestV1(root, authority.snapshot,
+        authority.source_inventory_digest, authority.inventory_generation, binding,
+        selection_path, selection)
+    val digest = native_entry_closure_request_publish_v1(dir + "/request.v1", request)?
+    Ok((request, digest))
+
+fn authority_fixture_transport_install(path: text, digest: text) -> bool:
+    env_set("SIMPLE_PARSE_CLOSURE_REQUEST", path) and
+        env_set("SIMPLE_PARSE_CLOSURE_REQUEST_DIGEST", digest) and
+        env_set("SIMPLE_PARSE_CLOSURE_CONSUMER", "1") and
+        env_set("SIMPLE_PARSE_CLOSURE_SELECTED_COUNT", "1")
+
+fn authority_fixture_borrowed_transport_body(root: text, old: CompilerSourceAuthorityV1,
+        fresh: CompilerSourceAuthorityV1) -> text:
+    val a_dir = root + "/build/closure-request-A"
+    val b_dir = root + "/build/closure-request-B"
+    val a = authority_fixture_transport_issue(root, old, a_dir)
+    if a.is_err(): return "issue-a:" + a.unwrap_err()
+    val (a_request, a_digest) = a.unwrap()
+    val a_path = a_dir + "/request.v1"
+    if not authority_fixture_transport_install(a_path, a_digest): return "install-a"
+    val borrowed = native_build_closure_transport_save_v1()
+    if native_build_closure_drop_prepublished_v1(true, false): return "detach-a"
+    if (env_get("SIMPLE_PARSE_CLOSURE_REQUEST") ?? "") != "" or
+            (env_get("SIMPLE_PARSE_CLOSURE_REQUEST_DIGEST") ?? "") != "" or
+            (env_get("SIMPLE_PARSE_CLOSURE_CONSUMER") ?? "") != "" or
+            (env_get("SIMPLE_PARSE_CLOSURE_SELECTED_COUNT") ?? "") != "":
+        return "detach-fields"
+    val b = authority_fixture_transport_issue(root, fresh, b_dir)
+    if b.is_err(): return "issue-b:" + b.unwrap_err()
+    val (b_request, b_digest) = b.unwrap()
+    val b_path = b_dir + "/request.v1"
+    if b_digest == a_digest or not authority_fixture_transport_install(b_path, b_digest):
+        return "install-b"
+    val b_open = native_entry_closure_request_open_v1(b_request, b_request.binding.policy_digest)
+    if b_open.is_err(): return "open-b:" + b_open.unwrap_err()
+    if not native_build_parse_closure_retire_request_v1(b_path): return "retire-b"
+    native_build_closure_transport_restore_v1(borrowed)
+    if (env_get("SIMPLE_PARSE_CLOSURE_REQUEST") ?? "") != a_path or
+            (env_get("SIMPLE_PARSE_CLOSURE_REQUEST_DIGEST") ?? "") != a_digest or
+            (env_get("SIMPLE_PARSE_CLOSURE_CONSUMER") ?? "") != "1" or
+            (env_get("SIMPLE_PARSE_CLOSURE_SELECTED_COUNT") ?? "") != "1":
+        return "restore-a"
+    val restored = native_entry_closure_request_read_v1(a_path, a_digest, root,
+        a_request.binding.entry, a_request.binding.source_roots, a_request.binding.producer_digest)
+    if restored.is_err(): return "reopen-a:" + restored.unwrap_err()
+    val selection = native_entry_closure_request_open_v1(restored.unwrap(),
+        a_request.binding.policy_digest)
+    if selection.is_err(): return "reopen-a-selection:" + selection.unwrap_err()
+    if selection.unwrap().identities != ["src/app/cli/main.spl"]: return "a-selection-drift"
+    if file_exists(b_path) or file_exists(b_request.receipt_path):
+        return "b-not-retired"
+    ""
+
+fn authority_fixture_borrowed_transport(root: text, old: CompilerSourceAuthorityV1,
+        fresh: CompilerSourceAuthorityV1) -> text:
+    val saved = native_build_closure_transport_save_v1()
+    val keep = native_build_env_saved_v1("SIMPLE_KEEP_CLOSURE_REQUEST")
+    var result = "keep-fixture"
+    if env_set("SIMPLE_KEEP_CLOSURE_REQUEST", "0"):
+        result = authority_fixture_borrowed_transport_body(root, old, fresh)
+    native_build_closure_transport_restore_v1(saved)
+    native_build_env_restore_v1("SIMPLE_KEEP_CLOSURE_REQUEST", keep)
+    result
 
 fn authority_fixture_body(root_path: text, roots: [text]) -> text:
     val root = compile_source_inventory_plain_checkout_v1(path_absolute(root_path))
@@ -183,7 +315,24 @@ fn authority_fixture_body(root_path: text, roots: [text]) -> text:
     val advanced = compile_source_inventory_apply_and_publish_v1(cache,
         [compile_source_inventory_git_event_v1("create", "src/app/next.spl", "fn next() -> i64: 1\n")])
     if not advanced.valid: return "advance"
+    if advanced.inventory!.generation != current.inventory!.generation + 1:
+        return "advance-not-next-generation"
+    val old_rows = current.inventory!.entries
+    val advanced_rows = advanced.inventory!.entries
+    if old_rows.len() != advanced_rows.len(): return "advance-row-count-changed"
+    for i in 0..old_rows.len():
+        if old_rows[i].source_identity != advanced_rows[i].source_identity or
+                old_rows[i].content_digest != advanced_rows[i].content_digest or
+                old_rows[i].byte_count != advanced_rows[i].byte_count:
+            return "advance-source-rows-changed"
     if compile_source_inventory_read_current_v1(cache).digest == current.digest: return "current-did-not-advance"
+    val fresh_transport_authority = compiler_source_authority_validate_v1(root, cache,
+        admitted.snapshot, advanced.digest, advanced.inventory!.generation, false)
+    if not fresh_transport_authority.valid: return "fresh-transport-authority:" + fresh_transport_authority.reason
+    val borrowed_transport = authority_fixture_borrowed_transport(root, admitted, fresh_transport_authority)
+    if borrowed_transport != "": return "borrowed-transport:" + borrowed_transport
+    if compile_source_inventory_read_current_v1(cache).digest != advanced.digest:
+        return "borrowed-transport-moved-current"
     val preseed_reason = authority_fixture_preseed_lifetime(root, cache, current.digest,
         advanced.digest, admitted.inventory_generation)
     if preseed_reason != "": return preseed_reason
@@ -212,6 +361,26 @@ fn authority_fixture_body(root_path: text, roots: [text]) -> text:
     if reopened.source_inventory_digest != current.digest: return "warm-rebound-current"
     if reopened.inventory_generation != admitted.inventory_generation: return "warm-rebound-generation"
     if reopened.snapshot.revision_id != admitted.snapshot.revision_id: return "warm-rebound-snapshot"
+    # A mixed old digest/new generation must not admit even when the source
+    # rows have identical bytes. CURRENT itself stays on the later generation.
+    if not env_set("SIMPLE_SCV_INVENTORY_GENERATION", "{advanced.inventory!.generation}"):
+        return "mixed-generation-fixture"
+    val mixed = compiler_source_authority_open_published_v1(root)
+    if mixed.valid: return "mixed-parent-generation-admitted"
+    if not compiler_source_authority_publish_v1(admitted): return "restore-parent-generation"
+    if not compiler_source_authority_open_published_v1(root).valid:
+        return "restored-parent-generation-refused"
+    if compile_source_inventory_read_current_v1(cache).digest != advanced.digest:
+        return "worker-moved-current"
+    val pointer_before_missing = file_read(pointer)
+    val missing_worker = authority_fixture_missing_worker_request()
+    if missing_worker != "": return "missing-worker-request:" + missing_worker
+    if file_read(pointer) != pointer_before_missing: return "missing-worker-moved-current"
+    val after_missing_worker = compiler_source_authority_open_published_v1(root)
+    if not after_missing_worker.valid or
+            after_missing_worker.inventory_generation != admitted.inventory_generation or
+            after_missing_worker.source_inventory_digest != admitted.source_inventory_digest:
+        return "missing-worker-cleared-authority"
     if not env_set("SIMPLE_SCV_SOURCE_INVENTORY_DIGEST", ""): return "partial-fixture"
     val invalid_preseed_reads = compile_source_inventory_full_read_count_v1()
     if compiler_source_authority_preseed_published_inventory_v1(root):

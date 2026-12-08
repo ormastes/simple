@@ -1,0 +1,157 @@
+# NOT_RUN: requires a source-matched full self-hosted SIMPLE_BINARY in an
+# isolated checkout. This is a real CLI / native output test, not a seed test.
+use std.spec.{describe, it, expect, step}
+use app.io.env_ops.{env_get, env_set, env_unset, host_os}
+use app.io.file_ops.{path_absolute, file_exists, file_read_text, file_create_exclusive}
+use app.io.process_ops.{process_run_timeout}
+use app.io.sysinfo_ops.{getpid}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_list}
+use std.nogc_sync_mut.env.variables.{env_snapshot, env_restore}
+use std.scv.compile_source_inventory.{compile_source_inventory_plain_checkout_v1,
+    compile_source_inventory_checkout_cache_root_v1, compile_source_inventory_read_current_v1}
+use std.common.crypto.sha256.{sha256_text}
+use app.cli.native_build_parse_closure_owner.{native_build_private_closure_finish_v1}
+
+val FIXTURE_ROOT = "test/02_integration/compiler/driver/fixtures/native_build_cache"
+
+fn private_transport_from_log(log: text) -> text:
+    val marker = "[parse-closure] private transport="
+    for line in log.split("\n"):
+        val pos = line.index_of(marker)
+        if pos >= 0:
+            return line.substring(pos + marker.len()).trim()
+    ""
+
+describe "No-cache coordinator closure transport":
+    it "publishes one real closure for the final native worker without persistent frontend cache":
+        val binary = env_get("SIMPLE_BINARY") ?? ""
+        expect(binary == "").to_equal(false)
+        expect(file_exists(binary)).to_equal(true)
+        val root = "build/test-artifacts/no-cache-closure-{getpid()}"
+        expect(dir_create_all(root)).to_equal(true)
+        val output = path_absolute(root + "/hello" + (if host_os() == "windows": ".exe" else: ""))
+        val saved = env_snapshot()
+        env_unset("SIMPLE_FRONTEND_CACHE_DIR")
+        env_unset("SIMPLE_NATIVE_BUILD_CACHE_DIR")
+        env_unset("SIMPLE_HIR_CACHE_DIR")
+        env_unset("SIMPLE_PARSE_CLOSURE_REQUEST")
+        env_unset("SIMPLE_PARSE_CLOSURE_REQUEST_DIGEST")
+        env_unset("SIMPLE_PARSE_CLOSURE_CONSUMER")
+        env_unset("SIMPLE_NATIVE_BUILD_WORKER")
+        env_set("SIMPLE_HIR_CACHE", "0")
+        env_set("SIMPLE_FRONTEND_CACHE", "0")
+        env_set("SIMPLE_PARSE_SHARDING", "0")
+        env_set("SIMPLE_HIR_SHARDING", "0")
+        env_set("SIMPLE_MIR_SHARDING", "0")
+        env_set("SIMPLE_TLDR_IMPORTS", "0")
+        env_set("SIMPLE_KEEP_CLOSURE_REQUEST", "1")
+        env_set("SIMPLE_NATIVE_FORCE_SUBPROCESS", "1")
+        env_set("SIMPLE_NO_STUB_FALLBACK", "1")
+        env_set("SIMPLE_BUILD_TRACE", "1")
+        step("Force the real coordinator and final subprocess even for a small closure")
+        val (stdout, stderr, code) = process_run_timeout(binary, ["native-build",
+            "--backend=llvm", "--runtime-bundle", "core-c-bootstrap",
+            "--refresh-source-authority", "--threads", "1",
+            "--source", FIXTURE_ROOT, "--entry-closure",
+            "--entry", FIXTURE_ROOT + "/main.spl", "--output", output], 600000)
+        env_restore(saved)
+        val log = stdout + "\n" + stderr
+        expect(code).to_equal(0)
+        expect(log.split("[parse-closure] parent_walks=1").len()).to_equal(2)
+        expect(log).to_contain("worker:closure:reused")
+        expect(file_exists(output)).to_equal(true)
+        val (hello, hello_err, hello_code) = process_run_timeout(output, [], 30000)
+        expect(hello_code).to_equal(0)
+        expect(hello.trim()).to_equal("hello cache 42")
+        step("Read the actual retained parent request and compare the installed CURRENT generation")
+        val parent = private_transport_from_log(log)
+        expect(parent == "").to_equal(false)
+        var request_path = ""
+        for leaf in dir_list(parent):
+            val candidate_dir = if leaf.replace("\\", "/").contains("/"): leaf else: parent + "/" + leaf
+            val candidate = candidate_dir + "/request.v1"
+            if file_exists(candidate): request_path = candidate
+        expect(request_path == "").to_equal(false)
+        val bytes = file_read_text(request_path)
+        expect(bytes == "").to_equal(false)
+        val rows = bytes.split("\n")
+        expect(rows[0]).to_equal("native-entry-closure-request-v1")
+        expect(log).to_contain("request=" + sha256_text(bytes))
+        expect(file_exists(rows[12])).to_equal(true)
+        val checkout = compile_source_inventory_plain_checkout_v1(path_absolute("."))
+        val current = compile_source_inventory_read_current_v1(
+            compile_source_inventory_checkout_cache_root_v1(checkout))
+        expect(current.valid).to_equal(true)
+        expect(current.digest).to_equal(rows[7])
+        expect(current.inventory!.generation.to_text()).to_equal(rows[8])
+        val cleanup_saved = env_get("SIMPLE_KEEP_CLOSURE_REQUEST")
+        env_set("SIMPLE_KEEP_CLOSURE_REQUEST", "0")
+        expect(native_build_private_closure_finish_v1(parent, true)).to_equal(true)
+        match cleanup_saved:
+            case Some(value): env_set("SIMPLE_KEEP_CLOSURE_REQUEST", value)
+            case None: env_unset("SIMPLE_KEEP_CLOSURE_REQUEST")
+
+
+    it "publishes a clean grouped parent request before the real group worker validates its manifest":
+        val binary = env_get("SIMPLE_BINARY") ?? ""
+        expect(binary == "").to_equal(false)
+        expect(file_exists(binary)).to_equal(true)
+        val checkout = compile_source_inventory_plain_checkout_v1(path_absolute("."))
+        val root = path_absolute("build/test-artifacts/grouped-closure-{getpid()}")
+        val cache = root + "/cache"
+        val group_manifest = root + "/group.sdn"
+        val group_result = root + "/result.sdn"
+        expect(dir_create_all(root)).to_equal(true)
+        # Deliberately invalid group manifest: the oracle is real closure
+        # admission and the subsequent independent group-manifest rejection,
+        # not a fabricated successful grouped result.
+        expect(file_create_exclusive(group_manifest, "invalid group manifest")).to_equal(true)
+        expect(file_create_exclusive(group_result, "stale result")).to_equal(true)
+        val saved = env_snapshot()
+        for key in ["SIMPLE_PARSE_CLOSURE_REQUEST", "SIMPLE_PARSE_CLOSURE_REQUEST_DIGEST",
+                "SIMPLE_PARSE_CLOSURE_CONSUMER", "SIMPLE_PARSE_CLOSURE_SELECTED_COUNT",
+                "SIMPLE_NATIVE_BUILD_WORKER", "SIMPLE_NATIVE_GROUP_RESULT",
+                "SIMPLE_NATIVE_GROUP_MANIFEST", "SIMPLE_NATIVE_GROUP_SOURCE_ROOT",
+                "SIMPLE_FRONTEND_CACHE_DIR", "SIMPLE_NATIVE_BUILD_CACHE_DIR"]:
+            env_unset(key)
+        env_set("SIMPLE_CACHE_SCOPE", "default")
+        env_set("SIMPLE_FRONTEND_CACHE", "1")
+        env_set("SIMPLE_HIR_SHARDING", "1")
+        env_set("SIMPLE_TLDR_IMPORTS", "0")
+        env_set("SIMPLE_KEEP_CLOSURE_REQUEST", "1")
+        env_set("SIMPLE_BUILD_TRACE", "1")
+        env_set("SIMPLE_NO_STUB_FALLBACK", "1")
+        step("Invoke the real grouped coordinator with no inherited closure request")
+        val (stdout, stderr, code) = process_run_timeout(binary, ["native-build",
+            "--group-manifest", group_manifest, "--group-result", group_result,
+            "--source-root", checkout, "--backend=llvm", "--runtime-bundle", "core-c-bootstrap",
+            "--threads", "2", "--mode", "dynload", "--cache-dir", cache,
+            "--source", FIXTURE_ROOT, "--entry-closure",
+            "--entry", FIXTURE_ROOT + "/main.spl", "--output", group_result], 600000)
+        env_restore(saved)
+        val log = stdout + "\n" + stderr
+        expect(code != 0).to_equal(true)
+        expect(log.split("[parse-closure] parent_walks=1").len()).to_equal(2)
+        expect(log).to_contain("worker:closure:reused")
+        expect(log).to_contain("native group request rejected")
+        expect(log).to_contain("grouped native child exited")
+        expect(log.contains("inherited-closure-request-incomplete")).to_equal(false)
+        expect(log.contains("[parse-shard] child alive")).to_equal(false)
+        expect(file_exists(group_result)).to_equal(false)
+        val parent = cache + "/default/frontend"
+        var request_path = ""
+        for leaf in dir_list(parent):
+            val candidate_dir = if leaf.replace("\\", "/").contains("/"): leaf else: parent + "/" + leaf
+            val candidate = candidate_dir + "/request.v1"
+            if file_exists(candidate): request_path = candidate
+        expect(request_path == "").to_equal(false)
+        val bytes = file_read_text(request_path)
+        val rows = bytes.split("\n")
+        expect(rows[0]).to_equal("native-entry-closure-request-v1")
+        expect(log).to_contain("request=" + sha256_text(bytes))
+        expect(file_exists(rows[12])).to_equal(true)
+        val current = compile_source_inventory_read_current_v1(
+            compile_source_inventory_checkout_cache_root_v1(checkout))
+        expect(current.valid).to_equal(true)
+        expect(current.digest).to_equal(rows[7])
+        expect(current.inventory!.generation.to_text()).to_equal(rows[8])
