@@ -4,6 +4,8 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
+- **Status:** OPEN (P3) — gate red on merits (new=4, baselined=141, stale=0 on 2026-12-08 ARM64); renderer/compositor loop paydown pending.
+
 - **Date:** 2026-08-01
 - **Guard:** `scripts/check/check-cpu-hotloop-idiom.shs`
 - **Baseline:** `scripts/check/cpu_lane_hotloop_baseline.txt`
@@ -444,3 +446,9 @@ no refactor was attempted. Paydown of the residue remains owner-reserved
   -> `while i0 < iters and clock0 - t0 < KERNEL_PROBE_WINDOW_US:` in `backend_software.spl`),
   but absorbing them would bless real loops too; not done. REQ-CPU-HOTLOOP-018 stays red
   by design. Status stays `open` for renderer/compositor paydown.
+
+## Update 2026-12-08 (ARM64)
+
+- Re-ran `sh scripts/check/check-cpu-hotloop-idiom.shs`: `baselined=141 current=145 new=4 stale=0 ok=false` (`rc=1`; 4 new LOOP hits: `helpers_text.spl` x2, `compositor.spl` x2).
+- Re-ran `test/03_system/app/ui/feature/cpu_hotloop_gate_spec.spl` (`bin/local/simple --mode=interpreter`): `19 total, 18 passed, 1 failed` (REQ-CPU-HOTLOOP-018 intentionally red).
+- Status remains `OPEN (P3)` for renderer/compositor loop paydown.

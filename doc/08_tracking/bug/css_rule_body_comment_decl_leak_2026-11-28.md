@@ -1,7 +1,7 @@
 # CSS declarations inside `/* */` rule-body comments leak into the cascade
 ## Registered 2026-11-28 by p3sweep5 lane (found while closing html_css_rendering_inventory_lexical_false_pass_2026-09-05)
 
-**Status:** open (reopened 2026-12-03 — renderer-core path fixed by `_css_strip_comments` and pinned by `css_rule_body_comment_chrome159_spec` 9/9; `style_block_parse.parse_css_rules` still leaks, see the 2026-12-03 section)
+**Status:** FIXED (2026-12-08 ARM64 — shared `css_strip_comments` extracted to `simple_web_html_layout_renderer_foundation_values.spl` and wired into `style_block_parse.spl` and `dom_bridge.spl`; pinned by `css_style_block_cascade_spec.spl` 34/34 and `style_block_parse_malformed_spec.spl` 42/42)
 **Severity:** P3
 **Lane observed:** Windows x86_64, tree-built seed
 
@@ -64,3 +64,13 @@ On seed `simple-local-20261203-lazyjit.exe`, sha256 `cf0d2f04421ae6088d54378551e
   `src/app/ui.browser/dom_bridge.spl` has its own `parse_declarations`.
 - The acceptance criterion is not met on this path, so the status is back to `open`.
   There is still no distinct prevention spec for `check-bug-close-evidence.shs`.
+
+## Fix and Verification 2026-12-08 (ARM64)
+
+- Extracted `css_strip_comments` into `src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_foundation_values.spl` (re-exported via `simple_web_html_layout_renderer_foundation.spl`, reused by `simple_web_html_layout_renderer_core_css_rules.spl` without duplication).
+- Wired `css_strip_comments` into `src/lib/gc_async_mut/gpu/browser_engine/style_block_parse.spl` (`extract_keyframes`, `parse_css_rules`, `parse_declarations`) and `src/app/ui.browser/dom_bridge.spl` (`DomBridge.parse_css_rules`, `parse_declarations`).
+- Verified post-edit on ARM64 (`bin/local/simple --mode=interpreter`):
+  - `test/01_unit/browser_engine/css_style_block_cascade_spec.spl`: `34 total, 34 passed, 0 failed` (`AC-33` covers `.box{/* background-color:#d04060;width:40px;height:20px */}`, mid-body comments, and inline `style` comments).
+  - `test/01_unit/lib/gc_async_mut/gpu/browser_engine/style_block_parse_malformed_spec.spl`: `42 total, 42 passed, 0 failed` (covers `parse_css_rules` / `parse_declarations` comment stripping, braces inside comments, strings, escaped quotes, `url(...)`).
+  - `test/01_unit/browser_engine/css_rule_body_comment_chrome159_spec.spl`: `9 total, 9 passed, 0 failed`.
+- `close_evidence reproducer=test/01_unit/browser_engine/css_style_block_cascade_spec.spl prevention=test/01_unit/lib/gc_async_mut/gpu/browser_engine/style_block_parse_malformed_spec.spl`
