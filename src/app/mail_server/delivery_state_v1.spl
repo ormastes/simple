@@ -1,0 +1,152 @@
+# A7 pure per-recipient SMTP delivery state. The spool writer must serialize/CAS
+# each transition and durably record intent before crossing the wire boundary.
+
+pub struct MailDeliveryIdV1:
+    value: text
+
+pub struct MailMessageIdV1:
+    value: text
+
+pub struct MailRecipientV1:
+    value: text
+
+pub struct MailPayloadDigestV1:
+    value: text
+
+pub struct MailDeliveryWorkerV1:
+    value: text
+
+pub struct MailDeliveryGenerationV1:
+    value: i64
+
+pub struct MailDeliveryClockV1:
+    value: i64
+
+pub struct MailSmtpCodeV1:
+    value: i64
+
+pub struct MailDeliveryObservationV1:
+    value: text
+
+pub enum MailDeliveryStateV1:
+    Pending
+    Leased
+    Submitting
+    Retry
+    RemoteAccepted
+    PermanentFailure
+    Uncertain
+
+pub struct MailDeliveryRecordV1:
+    delivery_id: MailDeliveryIdV1
+    message_id: MailMessageIdV1
+    recipient: MailRecipientV1
+    payload_digest: MailPayloadDigestV1
+    state: MailDeliveryStateV1
+    generation: MailDeliveryGenerationV1
+    worker: MailDeliveryWorkerV1
+    lease_started_at: MailDeliveryClockV1
+    expires_at: MailDeliveryClockV1
+    next_attempt_at: MailDeliveryClockV1
+    response: MailSmtpCodeV1
+    observation: MailDeliveryObservationV1
+
+pub struct MailDeliveryLeaseV1:
+    delivery_id: MailDeliveryIdV1
+    worker: MailDeliveryWorkerV1
+    generation: MailDeliveryGenerationV1
+
+fn _digest_valid(digest: MailPayloadDigestV1) -> bool:
+    val value = digest.value
+    if value.byte_len() != 71 or not value.starts_with("sha256:"):
+        return false
+    for ch in value.substring(7).chars():
+        if not "0123456789abcdef".contains(ch):
+            return false
+    true
+
+pub fn mail_delivery_admit_v1(delivery_id: MailDeliveryIdV1, message_id: MailMessageIdV1,
+        recipient: MailRecipientV1, payload_digest: MailPayloadDigestV1,
+        now: MailDeliveryClockV1) -> Result<MailDeliveryRecordV1, text>:
+    if delivery_id.value.trim() == "" or message_id.value.trim() == "" or recipient.value.trim() == "" or not _digest_valid(payload_digest) or now.value < 0:
+        return Err("invalid delivery identity")
+    Ok(MailDeliveryRecordV1(delivery_id: delivery_id, message_id: message_id, recipient: recipient,
+        payload_digest: payload_digest, state: MailDeliveryStateV1.Pending,
+        generation: MailDeliveryGenerationV1(value: 0), worker: MailDeliveryWorkerV1(value: ""),
+        lease_started_at: MailDeliveryClockV1(value: 0), expires_at: MailDeliveryClockV1(value: 0), next_attempt_at: now,
+        response: MailSmtpCodeV1(value: 0), observation: MailDeliveryObservationV1(value: "")))
+
+pub fn mail_delivery_lease_v1(record: MailDeliveryRecordV1, worker: MailDeliveryWorkerV1,
+        now: MailDeliveryClockV1, expires: MailDeliveryClockV1) -> Result<MailDeliveryRecordV1, text>:
+    if record.state != MailDeliveryStateV1.Pending and record.state != MailDeliveryStateV1.Retry:
+        return Err("delivery not schedulable")
+    if worker.value.trim() == "" or now.value < record.next_attempt_at.value or expires.value <= now.value or record.generation.value < 0 or record.generation.value == 9223372036854775807:
+        return Err("invalid lease or retry not due")
+    var next = record
+    next.state = MailDeliveryStateV1.Leased
+    next.worker = worker
+    next.generation = MailDeliveryGenerationV1(value: record.generation.value + 1)
+    next.lease_started_at = now
+    next.expires_at = expires
+    Ok(next)
+
+fn _lease_live(record: MailDeliveryRecordV1, lease: MailDeliveryLeaseV1, now: MailDeliveryClockV1) -> bool:
+    (record.state == MailDeliveryStateV1.Leased or record.state == MailDeliveryStateV1.Submitting) and
+        record.delivery_id == lease.delivery_id and record.worker.value != "" and record.worker.value == lease.worker.value and
+        record.generation.value == lease.generation.value and now.value >= record.lease_started_at.value and now.value < record.expires_at.value
+
+pub fn mail_delivery_begin_submission_v1(record: MailDeliveryRecordV1, lease: MailDeliveryLeaseV1,
+        now: MailDeliveryClockV1) -> Result<MailDeliveryRecordV1, text>:
+    if record.state != MailDeliveryStateV1.Leased or not _lease_live(record, lease, now):
+        return Err("submission requires current pre-boundary lease")
+    var next = record
+    next.state = MailDeliveryStateV1.Submitting
+    Ok(next)
+
+fn _settle(record: MailDeliveryRecordV1, state: MailDeliveryStateV1, code: MailSmtpCodeV1,
+        observation: MailDeliveryObservationV1, next_attempt: MailDeliveryClockV1) -> MailDeliveryRecordV1:
+    var next = record
+    next.state = state
+    next.response = code
+    next.observation = observation
+    next.next_attempt_at = next_attempt
+    next.worker = MailDeliveryWorkerV1(value: "")
+    next.lease_started_at = MailDeliveryClockV1(value: 0)
+    next.expires_at = MailDeliveryClockV1(value: 0)
+    next
+
+pub fn mail_delivery_response_v1(record: MailDeliveryRecordV1, lease: MailDeliveryLeaseV1,
+        now: MailDeliveryClockV1, code: MailSmtpCodeV1, observation: MailDeliveryObservationV1,
+        retry_at: MailDeliveryClockV1) -> Result<MailDeliveryRecordV1, text>:
+    if not _lease_live(record, lease, now) or observation.value.trim() == "":
+        return Err("response requires current lease and observation")
+    if code.value == 250 and record.state == MailDeliveryStateV1.Submitting:
+        return Ok(_settle(record, MailDeliveryStateV1.RemoteAccepted, code, observation, now))
+    if code.value >= 400 and code.value < 500:
+        if retry_at.value <= now.value:
+            return Err("temporary failure requires future retry")
+        return Ok(_settle(record, MailDeliveryStateV1.Retry, code, observation, retry_at))
+    if code.value >= 500 and code.value < 600:
+        return Ok(_settle(record, MailDeliveryStateV1.PermanentFailure, code, observation, now))
+    Err("response is not a definitive delivery outcome")
+
+pub fn mail_delivery_lost_v1(record: MailDeliveryRecordV1, lease: MailDeliveryLeaseV1,
+        now: MailDeliveryClockV1, observation: MailDeliveryObservationV1,
+        retry_at: MailDeliveryClockV1) -> Result<MailDeliveryRecordV1, text>:
+    if not _lease_live(record, lease, now) or observation.value.trim() == "":
+        return Err("loss requires current lease and observation")
+    if record.state == MailDeliveryStateV1.Submitting:
+        return Ok(_settle(record, MailDeliveryStateV1.Uncertain, MailSmtpCodeV1(value: 0), observation, now))
+    if retry_at.value <= now.value:
+        return Err("pre-boundary loss requires future retry")
+    Ok(_settle(record, MailDeliveryStateV1.Retry, MailSmtpCodeV1(value: 0), observation, retry_at))
+
+pub fn mail_delivery_recover_expired_v1(record: MailDeliveryRecordV1, now: MailDeliveryClockV1,
+        observation: MailDeliveryObservationV1, retry_at: MailDeliveryClockV1) -> Result<MailDeliveryRecordV1, text>:
+    if (record.state != MailDeliveryStateV1.Leased and record.state != MailDeliveryStateV1.Submitting) or now.value < record.expires_at.value or observation.value.trim() == "":
+        return Err("delivery lease is not expired")
+    if record.state == MailDeliveryStateV1.Submitting:
+        return Ok(_settle(record, MailDeliveryStateV1.Uncertain, MailSmtpCodeV1(value: 0), observation, now))
+    if retry_at.value <= now.value:
+        return Err("pre-boundary expiry requires future retry")
+    Ok(_settle(record, MailDeliveryStateV1.Retry, MailSmtpCodeV1(value: 0), observation, retry_at))

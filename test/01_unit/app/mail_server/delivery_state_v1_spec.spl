@@ -1,0 +1,78 @@
+use std.spec.{describe, it, expect}
+use app.mail_server.delivery_state_v1.*
+
+fn _clock(value: i64) -> MailDeliveryClockV1:
+    MailDeliveryClockV1(value: value)
+
+fn _code(value: i64) -> MailSmtpCodeV1:
+    MailSmtpCodeV1(value: value)
+
+fn _obs(value: text) -> MailDeliveryObservationV1:
+    MailDeliveryObservationV1(value: value)
+
+fn _pending(id: text, recipient: text) -> MailDeliveryRecordV1:
+    mail_delivery_admit_v1(MailDeliveryIdV1(value: id), MailMessageIdV1(value: "message"),
+        MailRecipientV1(value: recipient), MailPayloadDigestV1(value: "sha256:b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"), _clock(1)).unwrap()
+
+fn _lease(record: MailDeliveryRecordV1) -> MailDeliveryRecordV1:
+    mail_delivery_lease_v1(record, MailDeliveryWorkerV1(value: "worker"), _clock(2), _clock(10)).unwrap()
+
+fn _token(record: MailDeliveryRecordV1) -> MailDeliveryLeaseV1:
+    MailDeliveryLeaseV1(delivery_id: record.delivery_id, worker: record.worker, generation: record.generation)
+
+describe "mail delivery transition A7":
+    it "keeps intermediate acceptance distinct from final SMTP acceptance":
+        val leased = _lease(_pending("a", "a@example.invalid"))
+        val lease = _token(leased)
+        expect(mail_delivery_response_v1(leased, lease, _clock(3), _code(250), _obs("rcpt"), _clock(5)).is_err()).to_equal(true)
+        val submitting = mail_delivery_begin_submission_v1(leased, lease, _clock(3)).unwrap()
+        expect(mail_delivery_response_v1(submitting, lease, _clock(4), _code(354), _obs("intermediate"), _clock(5)).is_err()).to_equal(true)
+        val accepted = mail_delivery_response_v1(submitting, lease, _clock(4), _code(250), _obs("remote"), _clock(5)).unwrap()
+        expect(accepted.state).to_equal(MailDeliveryStateV1.RemoteAccepted)
+        expect(accepted.observation.value).to_equal("remote")
+        expect(accepted.response.value).to_equal(250)
+        expect(accepted.worker.value).to_equal("")
+
+    it "records independent recipient outcomes and fences the delivery identity":
+        val a = _lease(_pending("a", "a@example.invalid"))
+        val b = _lease(_pending("b", "b@example.invalid"))
+        expect(mail_delivery_response_v1(b, _token(a), _clock(3), _code(550), _obs("wrong"), _clock(5)).is_err()).to_equal(true)
+        val failure = mail_delivery_response_v1(b, _token(b), _clock(3), _code(550), _obs("permanent"), _clock(5)).unwrap()
+        expect(failure.state).to_equal(MailDeliveryStateV1.PermanentFailure)
+        expect(failure.recipient.value).to_equal("b@example.invalid")
+        expect(a.state).to_equal(MailDeliveryStateV1.Leased)
+
+    it "schedules temporary failure and rejects a stale lease generation":
+        val leased = _lease(_pending("a", "a@example.invalid"))
+        val lease = _token(leased)
+        expect(mail_delivery_response_v1(leased, lease, _clock(3), _code(450), _obs("bad-retry"), _clock(3)).is_err()).to_equal(true)
+        val retry = mail_delivery_response_v1(leased, lease, _clock(3), _code(450), _obs("temporary"), _clock(5)).unwrap()
+        expect(retry.state).to_equal(MailDeliveryStateV1.Retry)
+        expect(mail_delivery_lease_v1(retry, leased.worker, _clock(4), _clock(10)).is_err()).to_equal(true)
+        val current = mail_delivery_lease_v1(retry, leased.worker, _clock(5), _clock(10)).unwrap()
+        expect(current.generation.value).to_equal(2)
+        expect(mail_delivery_begin_submission_v1(current, lease, _clock(6)).is_err()).to_equal(true)
+        expect(mail_delivery_begin_submission_v1(current, _token(current), _clock(4)).is_err()).to_equal(true)
+
+    it "recovers pre-boundary expiry but never automatically retries ambiguous submission":
+        val leased = _lease(_pending("a", "a@example.invalid"))
+        val lease = _token(leased)
+        expect(mail_delivery_recover_expired_v1(leased, _clock(9), _obs("early"), _clock(11)).is_err()).to_equal(true)
+        val retry = mail_delivery_recover_expired_v1(leased, _clock(10), _obs("pre"), _clock(11)).unwrap()
+        expect(retry.state).to_equal(MailDeliveryStateV1.Retry)
+        val submitting = mail_delivery_begin_submission_v1(leased, lease, _clock(3)).unwrap()
+        val uncertain = mail_delivery_recover_expired_v1(submitting, _clock(10), _obs("post"), _clock(11)).unwrap()
+        expect(uncertain.state).to_equal(MailDeliveryStateV1.Uncertain)
+        expect(uncertain.response.value).to_equal(0)
+        expect(mail_delivery_lease_v1(uncertain, leased.worker, _clock(11), _clock(12)).is_err()).to_equal(true)
+        expect(mail_delivery_response_v1(submitting, lease, _clock(10), _code(250), _obs("late"), _clock(11)).is_err()).to_equal(true)
+
+    it "distinguishes pre-boundary loss from lost final response":
+        val leased = _lease(_pending("a", "a@example.invalid"))
+        val lease = _token(leased)
+        val retry = mail_delivery_lost_v1(leased, lease, _clock(3), _obs("before"), _clock(5)).unwrap()
+        expect(retry.state).to_equal(MailDeliveryStateV1.Retry)
+        val submitting = mail_delivery_begin_submission_v1(leased, lease, _clock(3)).unwrap()
+        val uncertain = mail_delivery_lost_v1(submitting, lease, _clock(4), _obs("after"), _clock(5)).unwrap()
+        expect(uncertain.state).to_equal(MailDeliveryStateV1.Uncertain)
+        expect(uncertain.observation.value).to_equal("after")
