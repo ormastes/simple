@@ -1,0 +1,975 @@
+# Shared Multi-Fiber-Per-Process Pool Infrastructure (Carbon v1)
+#
+# Layer: simple_common (deps = none, zero direct rt_* calls, zero lazy module globals).
+# Shared identically by BOTH `src/app/buildrunner` and `src/app/test_runner_new`.
+# Composes `CarbonProcessPoolV1` (`fiber_scheduler.spl`) and `task_memory_*`
+# (`memory_admission.spl`) instead of duplicating process-slot or admission logic.
+
+use std.common.task_runner.fiber_scheduler.{
+    CARBON_PROC_IDLE, CARBON_PROC_RUNNING, CARBON_PROC_CRASHED, CARBON_PROC_DEAD,
+    CARBON_ITEM_PENDING, CARBON_ITEM_IN_POOL, CARBON_ITEM_IN_DEDICATED,
+    CARBON_ITEM_DONE, CARBON_ITEM_FAILED, CARBON_ITEM_EXHAUSTED,
+    CARBON_DISPATCH_NONE, CARBON_DISPATCH_POOL_BATCH,
+    CARBON_DISPATCH_DEDICATED, CARBON_DISPATCH_RESTART_POOL,
+    CarbonProcessPoolConfigV1, CarbonProcessPoolV1, CarbonPoolDispatchV1,
+    carbon_pool_new, carbon_pool_poll_dispatch, carbon_pool_item_done,
+    carbon_pool_process_crashed, carbon_pool_dedicated_crashed, carbon_pool_all_done
+}
+use std.common.task_runner.memory_admission.{
+    task_memory_charge_v1, task_memory_add_v1, task_memory_fits_v1
+}
+
+pub val FIBER_SIZING_DEFAULT: text = "default"
+pub val FIBER_SIZING_EXPLICIT: text = "explicit"
+pub val FIBER_SIZING_AUTO: text = "auto"
+
+pub val POOL_ROLE_COMPILER: text = "compiler"
+pub val POOL_ROLE_TEST: text = "test"
+
+pub val FIBER_TIER_UNIT_PURE: text = "unit_pure"
+pub val FIBER_TIER_INTEGRATION: text = "integration"
+pub val FIBER_TIER_ISOLATED_PROCESS: text = "isolated_process"
+pub val FIBER_TIER_COMPILER_DEFAULT: text = "compiler_default"
+
+pub val DEFAULT_TEST_FIBER_PEAK_BYTES: i64 = 134217728
+pub val DEFAULT_INTEGRATION_FIBER_PEAK_BYTES: i64 = 268435456
+pub val DEFAULT_COMPILER_FIBER_PEAK_BYTES: i64 = 536870912
+pub val DEFAULT_PROC_RESERVE_BYTES: i64 = 268435456
+
+pub val FIBER_COMMIT_MODE_POOLED: text = "pooled"
+pub val FIBER_COMMIT_MODE_DEDICATED_QUARANTINE: text = "dedicated_quarantine"
+pub val FIBER_COMMIT_MODE_ISOLATED_DIRECT: text = "isolated_direct"
+
+@allow(primitive_api) # reason: cross-runner fiber sizing parameters carrying scalar core, IO-ratio, and byte bounds
+pub struct ProcessFiberSizingInputV1:
+    role: text
+    tier: text
+    mode: text
+    explicit_fibers: i64
+    cores_per_process: i64
+    io_wait_ratio_pct: i64
+    ram_per_process_bytes: i64
+    reserve_bytes: i64
+    per_fiber_peak_bytes: i64
+
+@allow(primitive_api) # reason: deterministic fiber-count sizing output and clamp diagnostics
+pub struct ProcessFiberSizingResultV1:
+    fibers_per_process: i64
+    mode_used: text
+    tier: text
+    cpu_bound: i64
+    io_scaled: i64
+    mem_bound: i64
+    clamped_reason: text
+
+@allow(primitive_api) # reason: shared work item descriptor carrying byte estimate, LPT weight, and isolation flag
+pub struct ProcessFiberWorkItemV1:
+    item_id: text
+    tier: text
+    est_bytes: i64
+    weight: i64
+    requires_isolation: bool
+
+@allow(primitive_api) # reason: shared multi-fiber process pool configuration for buildrunner and test_runner_new
+pub struct ProcessFiberPoolConfigV1:
+    role: text
+    pool_size: i64
+    fibers_per_process: i64
+    sizing: ProcessFiberSizingResultV1
+    memory_budget_bytes: i64
+    max_byte_tokens: i64
+    max_dedicated_procs: i64
+    max_pool_restarts: i64
+    max_item_retries: i64
+    heavy_threshold_bytes: i64
+
+@allow(primitive_api) # reason: process slot and per-process fiber-index dispatch assignment
+pub struct ProcessFiberSlotAssignmentV1:
+    dispatch_kind: i64
+    slot_index: i64
+    process_generation: i64
+    item_indices: [i64]
+    fiber_indices: [i64]
+    reserved_bytes: i64
+    byte_tokens: i64
+
+@allow(primitive_api) # reason: parent-authoritative commit record preserving deterministic attempt and digest provenance
+pub struct ProcessFiberCommitRecordV1:
+    item_index: i64
+    item_id: text
+    commit_seq: i64
+    slot_index: i64
+    fiber_index: i64
+    attempt: i64
+    ok: bool
+    mode: text
+    payload_digest: text
+    error_msg: text
+
+@allow(primitive_api) # reason: immutable-step shared multi-fiber process pool state
+pub struct ProcessFiberPoolV1:
+    cfg: ProcessFiberPoolConfigV1
+    carbon_pool: CarbonProcessPoolV1
+    items: [ProcessFiberWorkItemV1]
+    pooled_to_item: [i64]
+    item_to_pooled: [i64]
+    isolated_queue: [i64]
+    isolated_active: [i64]
+    slot_generations: [i64]
+    memory_reserved_bytes: i64
+    memory_peak_bytes: i64
+    byte_tokens_inflight: i64
+    byte_tokens_peak: i64
+    backpressure_pauses: i64
+    item_reserved_bytes: [i64]
+    item_attempts: [i64]
+    item_quarantined: [bool]
+    item_committed: [bool]
+    commit_log: [ProcessFiberCommitRecordV1]
+    next_commit_seq: i64
+    isolated_completed: i64
+    quarantined_items: i64
+    sequential_retries_total: i64
+    error: text
+
+pub struct ProcessFiberDispatchResultV1:
+    pool: ProcessFiberPoolV1
+    assignment: ProcessFiberSlotAssignmentV1
+
+fn _pfp_min_i64(a: i64, b: i64) -> i64:
+    if a < b: a else: b
+
+fn _pfp_max_i64(a: i64, b: i64) -> i64:
+    if a > b: a else: b
+
+@allow(primitive_api) # reason: returns tier-default peak fiber byte estimate
+pub fn process_fiber_default_peak_bytes_v1(role: text, tier: text) -> i64:
+    if tier == FIBER_TIER_UNIT_PURE:
+        return DEFAULT_TEST_FIBER_PEAK_BYTES
+    if tier == FIBER_TIER_INTEGRATION:
+        return DEFAULT_INTEGRATION_FIBER_PEAK_BYTES
+    if tier == FIBER_TIER_ISOLATED_PROCESS:
+        return DEFAULT_COMPILER_FIBER_PEAK_BYTES
+    if role == POOL_ROLE_COMPILER or tier == FIBER_TIER_COMPILER_DEFAULT:
+        return DEFAULT_COMPILER_FIBER_PEAK_BYTES
+    DEFAULT_INTEGRATION_FIBER_PEAK_BYTES
+
+@allow(primitive_api) # reason: returns tier-default fiber count per worker process
+pub fn process_fiber_tier_default_count_v1(role: text, tier: text) -> i64:
+    if tier == FIBER_TIER_ISOLATED_PROCESS:
+        return 1
+    if tier == FIBER_TIER_UNIT_PURE:
+        return 4
+    if tier == FIBER_TIER_INTEGRATION:
+        return 2
+    if tier == FIBER_TIER_COMPILER_DEFAULT or role == POOL_ROLE_COMPILER:
+        return 2
+    2
+
+@allow(primitive_api) # reason: builds default sizing input vector for shared buildrunner and test_runner_new callers
+pub fn process_fiber_sizing_input_default_v1(role: text, tier: text) -> ProcessFiberSizingInputV1:
+    val eff_tier = if tier != "": tier elif role == POOL_ROLE_COMPILER: FIBER_TIER_COMPILER_DEFAULT else: FIBER_TIER_UNIT_PURE
+    ProcessFiberSizingInputV1(
+        role: if role != "": role else: POOL_ROLE_TEST,
+        tier: eff_tier,
+        mode: FIBER_SIZING_DEFAULT,
+        explicit_fibers: 0,
+        cores_per_process: 2,
+        io_wait_ratio_pct: 50,
+        ram_per_process_bytes: 2147483648,
+        reserve_bytes: DEFAULT_PROC_RESERVE_BYTES,
+        per_fiber_peak_bytes: process_fiber_default_peak_bytes_v1(role, eff_tier))
+
+pub fn process_fiber_resolve_count_v1(input: ProcessFiberSizingInputV1) -> ProcessFiberSizingResultV1:
+    """Resolve fibers-per-process for `default`, `explicit`, or `auto` sizing.
+    `isolated_process` always clamps to 1 fiber per process."""
+    val eff_tier = if input.tier != "":
+        input.tier
+    elif input.role == POOL_ROLE_COMPILER:
+        FIBER_TIER_COMPILER_DEFAULT
+    else:
+        FIBER_TIER_UNIT_PURE
+    val eff_mode = if input.mode != "": input.mode else: FIBER_SIZING_DEFAULT
+
+    if eff_tier == FIBER_TIER_ISOLATED_PROCESS:
+        return ProcessFiberSizingResultV1(
+            fibers_per_process: 1,
+            mode_used: eff_mode,
+            tier: eff_tier,
+            cpu_bound: 1,
+            io_scaled: 1,
+            mem_bound: 1,
+            clamped_reason: "isolated_process_tier")
+
+    val c_proc = _pfp_max_i64(1, input.cores_per_process)
+    val r_pct = _pfp_max_i64(0, input.io_wait_ratio_pct)
+    val io_scaled = (c_proc * (100 + r_pct) + 99) / 100
+    val cpu_bound = 2 * c_proc
+    val reserve = _pfp_max_i64(0, input.reserve_bytes)
+    val peak = if input.per_fiber_peak_bytes > 0:
+        input.per_fiber_peak_bytes
+    else:
+        process_fiber_default_peak_bytes_v1(input.role, eff_tier)
+    val avail = if input.ram_per_process_bytes > reserve:
+        input.ram_per_process_bytes - reserve
+    else:
+        0
+    val mem_bound = if input.ram_per_process_bytes > 0 and peak > 0:
+        avail / peak
+    else:
+        cpu_bound
+
+    if eff_mode == FIBER_SIZING_EXPLICIT:
+        if input.explicit_fibers < 1:
+            return ProcessFiberSizingResultV1(
+                fibers_per_process: 1,
+                mode_used: FIBER_SIZING_EXPLICIT,
+                tier: eff_tier,
+                cpu_bound: cpu_bound,
+                io_scaled: io_scaled,
+                mem_bound: mem_bound,
+                clamped_reason: "explicit_min_1")
+        return ProcessFiberSizingResultV1(
+            fibers_per_process: input.explicit_fibers,
+            mode_used: FIBER_SIZING_EXPLICIT,
+            tier: eff_tier,
+            cpu_bound: cpu_bound,
+            io_scaled: io_scaled,
+            mem_bound: mem_bound,
+            clamped_reason: "none")
+
+    if eff_mode == FIBER_SIZING_AUTO:
+        val raw = _pfp_min_i64(io_scaled, _pfp_min_i64(cpu_bound, mem_bound))
+        val fibers = _pfp_max_i64(1, raw)
+        val reason = if raw < 1:
+            "floor_1"
+        elif mem_bound <= io_scaled and mem_bound <= cpu_bound:
+            "mem_bound"
+        elif cpu_bound <= io_scaled:
+            "cpu_2x_cap"
+        else:
+            "io_scaled"
+        return ProcessFiberSizingResultV1(
+            fibers_per_process: fibers,
+            mode_used: FIBER_SIZING_AUTO,
+            tier: eff_tier,
+            cpu_bound: cpu_bound,
+            io_scaled: io_scaled,
+            mem_bound: mem_bound,
+            clamped_reason: reason)
+
+    val def_fibers = process_fiber_tier_default_count_v1(input.role, eff_tier)
+    ProcessFiberSizingResultV1(
+        fibers_per_process: def_fibers,
+        mode_used: FIBER_SIZING_DEFAULT,
+        tier: eff_tier,
+        cpu_bound: cpu_bound,
+        io_scaled: io_scaled,
+        mem_bound: mem_bound,
+        clamped_reason: "none")
+
+@allow(primitive_api) # reason: builds shared process-fiber pool config from sizing policy and pool count
+pub fn process_fiber_pool_config_default_v1(
+    role: text,
+    tier: text,
+    pool_size: i64,
+    sizing_input: ProcessFiberSizingInputV1
+) -> ProcessFiberPoolConfigV1:
+    val sizing = process_fiber_resolve_count_v1(sizing_input)
+    val p = _pfp_max_i64(1, pool_size)
+    val ded = if p > 1: p else: 2
+    val eff_role = if role != "": role else: sizing_input.role
+    val total_mem = if sizing_input.ram_per_process_bytes > 0:
+        sizing_input.ram_per_process_bytes * p
+    else:
+        2147483648 * p
+    ProcessFiberPoolConfigV1(
+        role: if eff_role != "": eff_role else: POOL_ROLE_TEST,
+        pool_size: p,
+        fibers_per_process: sizing.fibers_per_process,
+        sizing: sizing,
+        memory_budget_bytes: total_mem,
+        max_byte_tokens: total_mem,
+        max_dedicated_procs: ded,
+        max_pool_restarts: 4,
+        max_item_retries: 1,
+        heavy_threshold_bytes: 65536 * 64)
+
+fn _pfp_item_bytes(item: ProcessFiberWorkItemV1) -> i64:
+    if item.est_bytes > 0: item.est_bytes else: 1024
+
+fn _pfp_item_isolated(item: ProcessFiberWorkItemV1) -> bool:
+    item.requires_isolation or item.tier == FIBER_TIER_ISOLATED_PROCESS
+
+pub fn process_fiber_pool_new_v1(
+    cfg: ProcessFiberPoolConfigV1,
+    items: [ProcessFiberWorkItemV1]
+) -> ProcessFiberPoolV1:
+    """Initialize a shared multi-fiber process pool with isolated-tier partitioning."""
+    var err = ""
+    if cfg.pool_size <= 0:
+        err = "pool_size must be positive"
+    if cfg.fibers_per_process <= 0:
+        err = "fibers_per_process must be positive"
+    if cfg.max_dedicated_procs <= 0:
+        err = "max_dedicated_procs must be positive"
+
+    var pooled_to_item: [i64] = []
+    var item_to_pooled: [i64] = []
+    var isolated_queue: [i64] = []
+    var pooled_weights: [i64] = []
+    var item_reserved: [i64] = []
+    var item_attempts: [i64] = []
+    var item_quarantined: [bool] = []
+    var item_committed: [bool] = []
+
+    var idx: i64 = 0
+    while idx < items.len():
+        val item = items[idx]
+        item_reserved = item_reserved.push(0)
+        item_attempts = item_attempts.push(0)
+        item_quarantined = item_quarantined.push(false)
+        item_committed = item_committed.push(false)
+        if _pfp_item_isolated(item):
+            item_to_pooled = item_to_pooled.push(-1)
+            isolated_queue = isolated_queue.push(idx)
+        else:
+            val p_idx = pooled_to_item.len()
+            pooled_to_item = pooled_to_item.push(idx)
+            item_to_pooled = item_to_pooled.push(p_idx)
+            val w = if item.weight > 0: item.weight else: _pfp_item_bytes(item)
+            pooled_weights = pooled_weights.push(w)
+        idx = idx + 1
+
+    var slot_gens: [i64] = []
+    var s: i64 = 0
+    while s < _pfp_max_i64(1, cfg.pool_size):
+        slot_gens = slot_gens.push(0)
+        s = s + 1
+
+    val cp_cfg = CarbonProcessPoolConfigV1(
+        pool_size: _pfp_max_i64(1, cfg.pool_size),
+        fibers_per_process: _pfp_max_i64(1, cfg.fibers_per_process),
+        max_dedicated_procs: _pfp_max_i64(1, cfg.max_dedicated_procs),
+        max_pool_restarts: cfg.max_pool_restarts,
+        max_item_retries: cfg.max_item_retries,
+        heavy_threshold_bytes: cfg.heavy_threshold_bytes)
+    val cp = carbon_pool_new(cp_cfg, pooled_weights)
+    if err == "" and cp.error != "":
+        err = cp.error
+
+    ProcessFiberPoolV1(
+        cfg: cfg,
+        carbon_pool: cp,
+        items: items,
+        pooled_to_item: pooled_to_item,
+        item_to_pooled: item_to_pooled,
+        isolated_queue: isolated_queue,
+        isolated_active: [],
+        slot_generations: slot_gens,
+        memory_reserved_bytes: 0,
+        memory_peak_bytes: 0,
+        byte_tokens_inflight: 0,
+        byte_tokens_peak: 0,
+        backpressure_pauses: 0,
+        item_reserved_bytes: item_reserved,
+        item_attempts: item_attempts,
+        item_quarantined: item_quarantined,
+        item_committed: item_committed,
+        commit_log: [],
+        next_commit_seq: 0,
+        isolated_completed: 0,
+        quarantined_items: 0,
+        sequential_retries_total: 0,
+        error: err)
+
+fn _pfp_empty_assignment() -> ProcessFiberSlotAssignmentV1:
+    ProcessFiberSlotAssignmentV1(
+        dispatch_kind: CARBON_DISPATCH_NONE,
+        slot_index: -1,
+        process_generation: 0,
+        item_indices: [],
+        fiber_indices: [],
+        reserved_bytes: 0,
+        byte_tokens: 0)
+
+fn _pfp_can_admit(pool: ProcessFiberPoolV1, need_bytes: i64, need_tokens: i64) -> bool:
+    # Deadlock-free progress rule: when nothing is currently reserved/inflight,
+    # always admit the next unit/batch even if it exceeds static ceilings.
+    if pool.memory_reserved_bytes == 0 and pool.byte_tokens_inflight == 0:
+        return true
+    if pool.cfg.memory_budget_bytes > 0:
+        val charge = task_memory_charge_v1(need_bytes, need_bytes)
+        if charge < 0:
+            return false
+        if not task_memory_fits_v1(pool.cfg.memory_budget_bytes, pool.memory_reserved_bytes, charge):
+            return false
+    if pool.cfg.max_byte_tokens > 0:
+        if need_tokens > pool.cfg.max_byte_tokens - pool.byte_tokens_inflight:
+            return false
+    true
+
+fn _pfp_with_backpressure(pool: ProcessFiberPoolV1) -> ProcessFiberPoolV1:
+    ProcessFiberPoolV1(
+        cfg: pool.cfg,
+        carbon_pool: pool.carbon_pool,
+        items: pool.items,
+        pooled_to_item: pool.pooled_to_item,
+        item_to_pooled: pool.item_to_pooled,
+        isolated_queue: pool.isolated_queue,
+        isolated_active: pool.isolated_active,
+        slot_generations: pool.slot_generations,
+        memory_reserved_bytes: pool.memory_reserved_bytes,
+        memory_peak_bytes: pool.memory_peak_bytes,
+        byte_tokens_inflight: pool.byte_tokens_inflight,
+        byte_tokens_peak: pool.byte_tokens_peak,
+        backpressure_pauses: pool.backpressure_pauses + 1,
+        item_reserved_bytes: pool.item_reserved_bytes,
+        item_attempts: pool.item_attempts,
+        item_quarantined: pool.item_quarantined,
+        item_committed: pool.item_committed,
+        commit_log: pool.commit_log,
+        next_commit_seq: pool.next_commit_seq,
+        isolated_completed: pool.isolated_completed,
+        quarantined_items: pool.quarantined_items,
+        sequential_retries_total: pool.sequential_retries_total,
+        error: pool.error)
+
+pub fn process_fiber_pool_poll_dispatch_v1(pool: ProcessFiberPoolV1) -> ProcessFiberDispatchResultV1:
+    """Poll the shared pool for the next process/fiber assignment under bounded
+    memory and byte-token admission."""
+    if pool.error != "":
+        return ProcessFiberDispatchResultV1(pool: pool, assignment: _pfp_empty_assignment())
+
+    # 1. Heal any crashed pooled slot first (zero new resource cost).
+    if pool.carbon_pool.pending_queue.len() > 0:
+        var s: i64 = 0
+        while s < pool.carbon_pool.slot_state.len():
+            if pool.carbon_pool.slot_state[s] == CARBON_PROC_CRASHED:
+                val d_heal = carbon_pool_poll_dispatch(pool.carbon_pool)
+                if d_heal.kind == CARBON_DISPATCH_RESTART_POOL:
+                    var next_gens = pool.slot_generations
+                    if d_heal.slot >= 0 and d_heal.slot < next_gens.len():
+                        next_gens[d_heal.slot] = next_gens[d_heal.slot] + 1
+                    val gen = if d_heal.slot >= 0 and d_heal.slot < next_gens.len(): next_gens[d_heal.slot] else: 0
+                    val updated = ProcessFiberPoolV1(
+                        cfg: pool.cfg,
+                        carbon_pool: d_heal.pool,
+                        items: pool.items,
+                        pooled_to_item: pool.pooled_to_item,
+                        item_to_pooled: pool.item_to_pooled,
+                        isolated_queue: pool.isolated_queue,
+                        isolated_active: pool.isolated_active,
+                        slot_generations: next_gens,
+                        memory_reserved_bytes: pool.memory_reserved_bytes,
+                        memory_peak_bytes: pool.memory_peak_bytes,
+                        byte_tokens_inflight: pool.byte_tokens_inflight,
+                        byte_tokens_peak: pool.byte_tokens_peak,
+                        backpressure_pauses: pool.backpressure_pauses,
+                        item_reserved_bytes: pool.item_reserved_bytes,
+                        item_attempts: pool.item_attempts,
+                        item_quarantined: pool.item_quarantined,
+                        item_committed: pool.item_committed,
+                        commit_log: pool.commit_log,
+                        next_commit_seq: pool.next_commit_seq,
+                        isolated_completed: pool.isolated_completed,
+                        quarantined_items: pool.quarantined_items,
+                        sequential_retries_total: pool.sequential_retries_total,
+                        error: pool.error)
+                    return ProcessFiberDispatchResultV1(
+                        pool: updated,
+                        assignment: ProcessFiberSlotAssignmentV1(
+                            dispatch_kind: CARBON_DISPATCH_RESTART_POOL,
+                            slot_index: d_heal.slot,
+                            process_generation: gen,
+                            item_indices: [],
+                            fiber_indices: [],
+                            reserved_bytes: 0,
+                            byte_tokens: 0))
+            s = s + 1
+
+    # 2. Dispatch isolated_process work (strict 1 process = 1 fiber = 1 item).
+    if pool.isolated_queue.len() > 0 and pool.isolated_active.len() < pool.cfg.max_dedicated_procs:
+        val item_idx = pool.isolated_queue[0]
+        val need_bytes = _pfp_item_bytes(pool.items[item_idx])
+        if not _pfp_can_admit(pool, need_bytes, need_bytes):
+            return ProcessFiberDispatchResultV1(
+                pool: _pfp_with_backpressure(pool),
+                assignment: _pfp_empty_assignment())
+        var rest_iso: [i64] = []
+        var i: i64 = 1
+        while i < pool.isolated_queue.len():
+            rest_iso = rest_iso.push(pool.isolated_queue[i])
+            i = i + 1
+        var next_iso_active = pool.isolated_active
+        next_iso_active = next_iso_active.push(item_idx)
+        var next_reserved_arr = pool.item_reserved_bytes
+        var next_attempts = pool.item_attempts
+        next_reserved_arr[item_idx] = need_bytes
+        next_attempts[item_idx] = next_attempts[item_idx] + 1
+        val next_mem = task_memory_add_v1(pool.memory_reserved_bytes, need_bytes)
+        val eff_mem = if next_mem >= 0: next_mem else: pool.memory_reserved_bytes + need_bytes
+        val next_mem_peak = _pfp_max_i64(pool.memory_peak_bytes, eff_mem)
+        val next_tok = pool.byte_tokens_inflight + need_bytes
+        val next_tok_peak = _pfp_max_i64(pool.byte_tokens_peak, next_tok)
+        val updated = ProcessFiberPoolV1(
+            cfg: pool.cfg,
+            carbon_pool: pool.carbon_pool,
+            items: pool.items,
+            pooled_to_item: pool.pooled_to_item,
+            item_to_pooled: pool.item_to_pooled,
+            isolated_queue: rest_iso,
+            isolated_active: next_iso_active,
+            slot_generations: pool.slot_generations,
+            memory_reserved_bytes: eff_mem,
+            memory_peak_bytes: next_mem_peak,
+            byte_tokens_inflight: next_tok,
+            byte_tokens_peak: next_tok_peak,
+            backpressure_pauses: pool.backpressure_pauses,
+            item_reserved_bytes: next_reserved_arr,
+            item_attempts: next_attempts,
+            item_quarantined: pool.item_quarantined,
+            item_committed: pool.item_committed,
+            commit_log: pool.commit_log,
+            next_commit_seq: pool.next_commit_seq,
+            isolated_completed: pool.isolated_completed,
+            quarantined_items: pool.quarantined_items,
+            sequential_retries_total: pool.sequential_retries_total,
+            error: pool.error)
+        return ProcessFiberDispatchResultV1(
+            pool: updated,
+            assignment: ProcessFiberSlotAssignmentV1(
+                dispatch_kind: CARBON_DISPATCH_DEDICATED,
+                slot_index: -1,
+                process_generation: 0,
+                item_indices: [item_idx],
+                fiber_indices: [0],
+                reserved_bytes: need_bytes,
+                byte_tokens: need_bytes))
+
+    # 3. Poll CarbonProcessPoolV1 for multi-fiber batch or dedicated failover dispatch.
+    val d = carbon_pool_poll_dispatch(pool.carbon_pool)
+    if d.kind == CARBON_DISPATCH_NONE:
+        return ProcessFiberDispatchResultV1(pool: pool, assignment: _pfp_empty_assignment())
+    if d.kind == CARBON_DISPATCH_RESTART_POOL:
+        var next_gens = pool.slot_generations
+        if d.slot >= 0 and d.slot < next_gens.len():
+            next_gens[d.slot] = next_gens[d.slot] + 1
+        val gen = if d.slot >= 0 and d.slot < next_gens.len(): next_gens[d.slot] else: 0
+        val updated = ProcessFiberPoolV1(
+            cfg: pool.cfg,
+            carbon_pool: d.pool,
+            items: pool.items,
+            pooled_to_item: pool.pooled_to_item,
+            item_to_pooled: pool.item_to_pooled,
+            isolated_queue: pool.isolated_queue,
+            isolated_active: pool.isolated_active,
+            slot_generations: next_gens,
+            memory_reserved_bytes: pool.memory_reserved_bytes,
+            memory_peak_bytes: pool.memory_peak_bytes,
+            byte_tokens_inflight: pool.byte_tokens_inflight,
+            byte_tokens_peak: pool.byte_tokens_peak,
+            backpressure_pauses: pool.backpressure_pauses,
+            item_reserved_bytes: pool.item_reserved_bytes,
+            item_attempts: pool.item_attempts,
+            item_quarantined: pool.item_quarantined,
+            item_committed: pool.item_committed,
+            commit_log: pool.commit_log,
+            next_commit_seq: pool.next_commit_seq,
+            isolated_completed: pool.isolated_completed,
+            quarantined_items: pool.quarantined_items,
+            sequential_retries_total: pool.sequential_retries_total,
+            error: pool.error)
+        return ProcessFiberDispatchResultV1(
+            pool: updated,
+            assignment: ProcessFiberSlotAssignmentV1(
+                dispatch_kind: CARBON_DISPATCH_RESTART_POOL,
+                slot_index: d.slot,
+                process_generation: gen,
+                item_indices: [],
+                fiber_indices: [],
+                reserved_bytes: 0,
+                byte_tokens: 0))
+
+    var orig_indices: [i64] = []
+    var fiber_indices: [i64] = []
+    var batch_bytes: i64 = 0
+    var f_idx: i64 = 0
+    while f_idx < d.item_ids.len():
+        val p_id = d.item_ids[f_idx]
+        val orig_idx = pool.pooled_to_item[p_id]
+        orig_indices = orig_indices.push(orig_idx)
+        fiber_indices = fiber_indices.push(f_idx)
+        val b = _pfp_item_bytes(pool.items[orig_idx])
+        val sum_b = task_memory_add_v1(batch_bytes, b)
+        batch_bytes = if sum_b >= 0: sum_b else: batch_bytes + b
+        f_idx = f_idx + 1
+
+    if not _pfp_can_admit(pool, batch_bytes, batch_bytes):
+        return ProcessFiberDispatchResultV1(
+            pool: _pfp_with_backpressure(pool),
+            assignment: _pfp_empty_assignment())
+
+    var next_reserved_arr = pool.item_reserved_bytes
+    var next_attempts = pool.item_attempts
+    for orig_idx in orig_indices:
+        next_reserved_arr[orig_idx] = _pfp_item_bytes(pool.items[orig_idx])
+        next_attempts[orig_idx] = next_attempts[orig_idx] + 1
+
+    val next_mem = task_memory_add_v1(pool.memory_reserved_bytes, batch_bytes)
+    val eff_mem = if next_mem >= 0: next_mem else: pool.memory_reserved_bytes + batch_bytes
+    val next_mem_peak = _pfp_max_i64(pool.memory_peak_bytes, eff_mem)
+    val next_tok = pool.byte_tokens_inflight + batch_bytes
+    val next_tok_peak = _pfp_max_i64(pool.byte_tokens_peak, next_tok)
+    val gen = if d.slot >= 0 and d.slot < pool.slot_generations.len():
+        pool.slot_generations[d.slot]
+    else:
+        0
+
+    val updated = ProcessFiberPoolV1(
+        cfg: pool.cfg,
+        carbon_pool: d.pool,
+        items: pool.items,
+        pooled_to_item: pool.pooled_to_item,
+        item_to_pooled: pool.item_to_pooled,
+        isolated_queue: pool.isolated_queue,
+        isolated_active: pool.isolated_active,
+        slot_generations: pool.slot_generations,
+        memory_reserved_bytes: eff_mem,
+        memory_peak_bytes: next_mem_peak,
+        byte_tokens_inflight: next_tok,
+        byte_tokens_peak: next_tok_peak,
+        backpressure_pauses: pool.backpressure_pauses,
+        item_reserved_bytes: next_reserved_arr,
+        item_attempts: next_attempts,
+        item_quarantined: pool.item_quarantined,
+        item_committed: pool.item_committed,
+        commit_log: pool.commit_log,
+        next_commit_seq: pool.next_commit_seq,
+        isolated_completed: pool.isolated_completed,
+        quarantined_items: pool.quarantined_items,
+        sequential_retries_total: pool.sequential_retries_total,
+        error: pool.error)
+
+    ProcessFiberDispatchResultV1(
+        pool: updated,
+        assignment: ProcessFiberSlotAssignmentV1(
+            dispatch_kind: d.kind,
+            slot_index: d.slot,
+            process_generation: gen,
+            item_indices: orig_indices,
+            fiber_indices: fiber_indices,
+            reserved_bytes: batch_bytes,
+            byte_tokens: batch_bytes))
+
+@allow(too_many_arguments) # reason: explicit parent-authoritative commit provenance tuple (slot, fiber, ok, digest, error)
+@allow(primitive_api) # reason: explicit dense item/slot/fiber indices and boolean outcome flag
+pub fn process_fiber_pool_commit_item_v1(
+    pool: ProcessFiberPoolV1,
+    item_index: i64,
+    slot_index: i64,
+    fiber_index: i64,
+    ok: bool,
+    payload_digest: text,
+    error_msg: text
+) -> ProcessFiberPoolV1:
+    """Idempotent parent-authoritative commit for one completed fiber item."""
+    if item_index < 0 or item_index >= pool.items.len():
+        return pool
+    if pool.item_committed[item_index]:
+        return pool
+
+    val rel_bytes = pool.item_reserved_bytes[item_index]
+    var next_reserved_arr = pool.item_reserved_bytes
+    next_reserved_arr[item_index] = 0
+    val next_mem = if pool.memory_reserved_bytes > rel_bytes:
+        pool.memory_reserved_bytes - rel_bytes
+    else:
+        0
+    val next_tok = if pool.byte_tokens_inflight > rel_bytes:
+        pool.byte_tokens_inflight - rel_bytes
+    else:
+        0
+
+    var next_cp = pool.carbon_pool
+    var next_iso_active = pool.isolated_active
+    var next_iso_done = pool.isolated_completed
+    var commit_mode = FIBER_COMMIT_MODE_POOLED
+
+    val p_idx = pool.item_to_pooled[item_index]
+    if p_idx >= 0:
+        if pool.item_quarantined[item_index] or next_cp.item_state[p_idx] == CARBON_ITEM_IN_DEDICATED:
+            commit_mode = FIBER_COMMIT_MODE_DEDICATED_QUARANTINE
+        next_cp = carbon_pool_item_done(next_cp, p_idx, ok, error_msg)
+    else:
+        commit_mode = FIBER_COMMIT_MODE_ISOLATED_DIRECT
+        var filtered: [i64] = []
+        for aid in next_iso_active:
+            if aid != item_index:
+                filtered = filtered.push(aid)
+        next_iso_active = filtered
+        next_iso_done = next_iso_done + 1
+
+    var next_committed = pool.item_committed
+    next_committed[item_index] = true
+    var next_log = pool.commit_log
+    next_log = next_log.push(ProcessFiberCommitRecordV1(
+        item_index: item_index,
+        item_id: pool.items[item_index].item_id,
+        commit_seq: pool.next_commit_seq,
+        slot_index: slot_index,
+        fiber_index: fiber_index,
+        attempt: pool.item_attempts[item_index],
+        ok: ok,
+        mode: commit_mode,
+        payload_digest: payload_digest,
+        error_msg: if ok: "" else: error_msg))
+
+    ProcessFiberPoolV1(
+        cfg: pool.cfg,
+        carbon_pool: next_cp,
+        items: pool.items,
+        pooled_to_item: pool.pooled_to_item,
+        item_to_pooled: pool.item_to_pooled,
+        isolated_queue: pool.isolated_queue,
+        isolated_active: next_iso_active,
+        slot_generations: pool.slot_generations,
+        memory_reserved_bytes: next_mem,
+        memory_peak_bytes: pool.memory_peak_bytes,
+        byte_tokens_inflight: next_tok,
+        byte_tokens_peak: pool.byte_tokens_peak,
+        backpressure_pauses: pool.backpressure_pauses,
+        item_reserved_bytes: next_reserved_arr,
+        item_attempts: pool.item_attempts,
+        item_quarantined: pool.item_quarantined,
+        item_committed: next_committed,
+        commit_log: next_log,
+        next_commit_seq: pool.next_commit_seq + 1,
+        isolated_completed: next_iso_done,
+        quarantined_items: pool.quarantined_items,
+        sequential_retries_total: pool.sequential_retries_total,
+        error: pool.error)
+
+@allow(primitive_api) # reason: accepts dense pooled process slot index for crash quarantine
+pub fn process_fiber_pool_process_crashed_v1(
+    pool: ProcessFiberPoolV1,
+    slot_index: i64,
+    reason: text
+) -> ProcessFiberPoolV1:
+    """Quarantine un-committed fibers on a crashed pooled process slot into
+    dedicated 1-fiber-per-process sequential retries while preserving prior commits."""
+    if slot_index < 0 or slot_index >= pool.carbon_pool.slot_batches.len():
+        return pool
+    var next_reserved_arr = pool.item_reserved_bytes
+    var next_quarantined = pool.item_quarantined
+    var next_mem = pool.memory_reserved_bytes
+    var next_tok = pool.byte_tokens_inflight
+    var q_added: i64 = 0
+    var retries_added: i64 = 0
+
+    val batch = pool.carbon_pool.slot_batches[slot_index]
+    for p_id in batch:
+        if pool.carbon_pool.item_state[p_id] == CARBON_ITEM_IN_POOL:
+            val orig_idx = pool.pooled_to_item[p_id]
+            val rel = next_reserved_arr[orig_idx]
+            next_reserved_arr[orig_idx] = 0
+            next_mem = if next_mem > rel: next_mem - rel else: 0
+            next_tok = if next_tok > rel: next_tok - rel else: 0
+            if not next_quarantined[orig_idx]:
+                next_quarantined[orig_idx] = true
+                q_added = q_added + 1
+            retries_added = retries_added + 1
+
+    val next_cp = carbon_pool_process_crashed(pool.carbon_pool, slot_index, reason)
+    ProcessFiberPoolV1(
+        cfg: pool.cfg,
+        carbon_pool: next_cp,
+        items: pool.items,
+        pooled_to_item: pool.pooled_to_item,
+        item_to_pooled: pool.item_to_pooled,
+        isolated_queue: pool.isolated_queue,
+        isolated_active: pool.isolated_active,
+        slot_generations: pool.slot_generations,
+        memory_reserved_bytes: next_mem,
+        memory_peak_bytes: pool.memory_peak_bytes,
+        byte_tokens_inflight: next_tok,
+        byte_tokens_peak: pool.byte_tokens_peak,
+        backpressure_pauses: pool.backpressure_pauses,
+        item_reserved_bytes: next_reserved_arr,
+        item_attempts: pool.item_attempts,
+        item_quarantined: next_quarantined,
+        item_committed: pool.item_committed,
+        commit_log: pool.commit_log,
+        next_commit_seq: pool.next_commit_seq,
+        isolated_completed: pool.isolated_completed,
+        quarantined_items: pool.quarantined_items + q_added,
+        sequential_retries_total: pool.sequential_retries_total + retries_added,
+        error: pool.error)
+
+@allow(primitive_api) # reason: accepts dense item index for dedicated/isolated crash failover
+pub fn process_fiber_pool_dedicated_crashed_v1(
+    pool: ProcessFiberPoolV1,
+    item_index: i64,
+    reason: text
+) -> ProcessFiberPoolV1:
+    """Handle a crash on a dedicated or isolated single-fiber process."""
+    if item_index < 0 or item_index >= pool.items.len():
+        return pool
+    val rel = pool.item_reserved_bytes[item_index]
+    var next_reserved_arr = pool.item_reserved_bytes
+    next_reserved_arr[item_index] = 0
+    val next_mem = if pool.memory_reserved_bytes > rel: pool.memory_reserved_bytes - rel else: 0
+    val next_tok = if pool.byte_tokens_inflight > rel: pool.byte_tokens_inflight - rel else: 0
+
+    val p_idx = pool.item_to_pooled[item_index]
+    if p_idx >= 0:
+        val next_cp = carbon_pool_dedicated_crashed(pool.carbon_pool, p_idx, reason)
+        return ProcessFiberPoolV1(
+            cfg: pool.cfg,
+            carbon_pool: next_cp,
+            items: pool.items,
+            pooled_to_item: pool.pooled_to_item,
+            item_to_pooled: pool.item_to_pooled,
+            isolated_queue: pool.isolated_queue,
+            isolated_active: pool.isolated_active,
+            slot_generations: pool.slot_generations,
+            memory_reserved_bytes: next_mem,
+            memory_peak_bytes: pool.memory_peak_bytes,
+            byte_tokens_inflight: next_tok,
+            byte_tokens_peak: pool.byte_tokens_peak,
+            backpressure_pauses: pool.backpressure_pauses,
+            item_reserved_bytes: next_reserved_arr,
+            item_attempts: pool.item_attempts,
+            item_quarantined: pool.item_quarantined,
+            item_committed: pool.item_committed,
+            commit_log: pool.commit_log,
+            next_commit_seq: pool.next_commit_seq,
+            isolated_completed: pool.isolated_completed,
+            quarantined_items: pool.quarantined_items,
+            sequential_retries_total: pool.sequential_retries_total,
+            error: pool.error)
+
+    var next_iso_active: [i64] = []
+    for aid in pool.isolated_active:
+        if aid != item_index:
+            next_iso_active = next_iso_active.push(aid)
+    val max_attempts = pool.cfg.max_item_retries + 1
+    var next_iso_q = pool.isolated_queue
+    var next_committed = pool.item_committed
+    var next_log = pool.commit_log
+    var next_seq = pool.next_commit_seq
+    var next_iso_done = pool.isolated_completed
+    var retries_added: i64 = 0
+    if pool.item_attempts[item_index] < max_attempts:
+        next_iso_q = next_iso_q.push(item_index)
+        retries_added = 1
+    else:
+        next_committed[item_index] = true
+        next_iso_done = next_iso_done + 1
+        next_log = next_log.push(ProcessFiberCommitRecordV1(
+            item_index: item_index,
+            item_id: pool.items[item_index].item_id,
+            commit_seq: next_seq,
+            slot_index: -1,
+            fiber_index: 0,
+            attempt: pool.item_attempts[item_index],
+            ok: false,
+            mode: FIBER_COMMIT_MODE_ISOLATED_DIRECT,
+            payload_digest: "",
+            error_msg: if reason != "": reason else: "isolated process exhausted retries"))
+        next_seq = next_seq + 1
+
+    ProcessFiberPoolV1(
+        cfg: pool.cfg,
+        carbon_pool: pool.carbon_pool,
+        items: pool.items,
+        pooled_to_item: pool.pooled_to_item,
+        item_to_pooled: pool.item_to_pooled,
+        isolated_queue: next_iso_q,
+        isolated_active: next_iso_active,
+        slot_generations: pool.slot_generations,
+        memory_reserved_bytes: next_mem,
+        memory_peak_bytes: pool.memory_peak_bytes,
+        byte_tokens_inflight: next_tok,
+        byte_tokens_peak: pool.byte_tokens_peak,
+        backpressure_pauses: pool.backpressure_pauses,
+        item_reserved_bytes: next_reserved_arr,
+        item_attempts: pool.item_attempts,
+        item_quarantined: pool.item_quarantined,
+        item_committed: next_committed,
+        commit_log: next_log,
+        next_commit_seq: next_seq,
+        isolated_completed: next_iso_done,
+        quarantined_items: pool.quarantined_items,
+        sequential_retries_total: pool.sequential_retries_total + retries_added,
+        error: pool.error)
+
+@allow(primitive_api) # reason: completion predicate over pooled, dedicated, and isolated queues
+pub fn process_fiber_pool_all_done_v1(pool: ProcessFiberPoolV1) -> bool:
+    if pool.isolated_queue.len() > 0 or pool.isolated_active.len() > 0:
+        return false
+    carbon_pool_all_done(pool.carbon_pool)
+
+pub fn process_fiber_pool_ordered_commits_v1(pool: ProcessFiberPoolV1) -> [ProcessFiberCommitRecordV1]:
+    """Return parent-committed records deterministically ordered by manifest `item_index`."""
+    var arr: [ProcessFiberCommitRecordV1] = []
+    for rec in pool.commit_log:
+        arr = arr.push(rec)
+    var i: i64 = 1
+    while i < arr.len():
+        val key = arr[i]
+        var j = i - 1
+        while j >= 0:
+            val cur = arr[j]
+            if cur.item_index > key.item_index:
+                arr[j + 1] = cur
+                j = j - 1
+            else:
+                break
+        arr[j + 1] = key
+        i = i + 1
+    arr
+
+pub fn process_fiber_pool_receipt_sdn_v1(pool: ProcessFiberPoolV1) -> text:
+    """Deterministic SDN receipt for shared BuildRunner/TestRunner process-fiber runs."""
+    val ordered = process_fiber_pool_ordered_commits_v1(pool)
+    var lines: [text] = [
+        "schema: simple-process-fiber-pool-v1",
+        "role: {pool.cfg.role}",
+        "sizing_mode: {pool.cfg.sizing.mode_used}",
+        "tier: {pool.cfg.sizing.tier}",
+        "pool_size: {pool.cfg.pool_size}",
+        "fibers_per_process: {pool.cfg.fibers_per_process}",
+        "items_total: {pool.items.len()}",
+        "pooled_completed: {pool.carbon_pool.completed_in_pool}",
+        "dedicated_completed: {pool.carbon_pool.completed_in_dedicated}",
+        "isolated_completed: {pool.isolated_completed}",
+        "quarantined_items: {pool.quarantined_items}",
+        "sequential_retries_total: {pool.sequential_retries_total}",
+        "pool_restarts_total: {pool.carbon_pool.pool_restarts_total}",
+        "crashed_exhausted: {pool.carbon_pool.crashed_exhausted}",
+        "memory_peak_bytes: {pool.memory_peak_bytes}",
+        "byte_tokens_peak: {pool.byte_tokens_peak}",
+        "backpressure_pauses: {pool.backpressure_pauses}",
+        "commits |item_index, item_id, commit_seq, mode, ok, attempt, payload_digest|"
+    ]
+    for rec in ordered:
+        val ok_txt = if rec.ok: "true" else: "false"
+        lines = lines.push("    {rec.item_index}, {rec.item_id}, {rec.commit_seq}, {rec.mode}, {ok_txt}, {rec.attempt}, {rec.payload_digest}")
+    lines.join("\n") + "\n"
+
+export FIBER_SIZING_DEFAULT, FIBER_SIZING_EXPLICIT, FIBER_SIZING_AUTO
+export POOL_ROLE_COMPILER, POOL_ROLE_TEST
+export FIBER_TIER_UNIT_PURE, FIBER_TIER_INTEGRATION, FIBER_TIER_ISOLATED_PROCESS, FIBER_TIER_COMPILER_DEFAULT
+export DEFAULT_TEST_FIBER_PEAK_BYTES, DEFAULT_INTEGRATION_FIBER_PEAK_BYTES, DEFAULT_COMPILER_FIBER_PEAK_BYTES, DEFAULT_PROC_RESERVE_BYTES
+export FIBER_COMMIT_MODE_POOLED, FIBER_COMMIT_MODE_DEDICATED_QUARANTINE, FIBER_COMMIT_MODE_ISOLATED_DIRECT
+export ProcessFiberSizingInputV1, ProcessFiberSizingResultV1, ProcessFiberWorkItemV1
+export ProcessFiberPoolConfigV1, ProcessFiberSlotAssignmentV1, ProcessFiberCommitRecordV1
+export ProcessFiberPoolV1, ProcessFiberDispatchResultV1
+export process_fiber_default_peak_bytes_v1, process_fiber_tier_default_count_v1
+export process_fiber_sizing_input_default_v1, process_fiber_resolve_count_v1
+export process_fiber_pool_config_default_v1, process_fiber_pool_new_v1
+export process_fiber_pool_poll_dispatch_v1, process_fiber_pool_commit_item_v1
+export process_fiber_pool_process_crashed_v1, process_fiber_pool_dedicated_crashed_v1
+export process_fiber_pool_all_done_v1, process_fiber_pool_ordered_commits_v1
+export process_fiber_pool_receipt_sdn_v1

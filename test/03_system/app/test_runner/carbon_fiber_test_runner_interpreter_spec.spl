@@ -1,0 +1,187 @@
+"""REQ-FTR-001..007: Shared multi-fiber process pool and fiber-launchable interpreter test runner.
+
+Verifies shared sizing (`default`, `explicit`, `auto`), multi-fiber process slot packing
+for both compiler and test roles, bounded memory/byte-token admission, per-fiber interpreter
+spec/IO isolation, crash quarantine with sequential 1x1 retry, deterministic parent-authoritative
+manifest-order commit, and canonical SDN receipts.
+"""
+use std.spec.*
+use std.spec.step
+use std.common.task_runner.fiber_scheduler.{
+    CARBON_DISPATCH_NONE, CARBON_DISPATCH_POOL_BATCH, CARBON_DISPATCH_DEDICATED
+}
+use std.common.task_runner.process_fiber_pool_v1.{
+    FIBER_SIZING_DEFAULT, FIBER_SIZING_EXPLICIT, FIBER_SIZING_AUTO,
+    POOL_ROLE_COMPILER, POOL_ROLE_TEST,
+    FIBER_TIER_UNIT_PURE, FIBER_TIER_INTEGRATION, FIBER_TIER_ISOLATED_PROCESS,
+    FIBER_TIER_COMPILER_DEFAULT,
+    ProcessFiberSizingInputV1, ProcessFiberWorkItemV1,
+    process_fiber_sizing_input_default_v1, process_fiber_resolve_count_v1,
+    process_fiber_pool_config_default_v1, process_fiber_pool_new_v1,
+    process_fiber_pool_poll_dispatch_v1, process_fiber_pool_commit_item_v1,
+    process_fiber_pool_process_crashed_v1, process_fiber_pool_all_done_v1,
+    process_fiber_pool_ordered_commits_v1, process_fiber_pool_receipt_sdn_v1
+}
+use app.test_runner_new.interp_fiber_runner_v1.{
+    InterpTestSpecInputV1, InterpFiberContextV1, InterpFiberExecResultV1,
+    interp_fiber_runner_config_default_v1, interp_test_classify_tier_v1,
+    interp_fiber_emit_stdout_v1, interp_fiber_emit_stderr_v1,
+    interp_fiber_record_case_v1, interp_fiber_runner_execute_v1,
+    interp_fiber_runner_receipt_sdn_v1
+}
+
+fn _ftr_spec_exec(ctx: InterpFiberContextV1) -> InterpFiberExecResultV1:
+    if ctx.spec_path == "test/01_unit/crash_once_spec.spl" and ctx.slot_index >= 0:
+        val crashed_ctx = interp_fiber_emit_stderr_v1(ctx, "fatal pooled crash on slot {ctx.slot_index}")
+        return InterpFiberExecResultV1(ctx: crashed_ctx, crashed: true, crash_reason: "simulated SIGSEGV")
+    var cur = interp_fiber_emit_stdout_v1(ctx, "fiber={ctx.fiber_id} slot={ctx.slot_index} spec={ctx.spec_path}")
+    cur = interp_fiber_record_case_v1(cur, "tier_suite", "verifies behavior", "pass", 2, "")
+    InterpFiberExecResultV1(ctx: cur, crashed: false, crash_reason: "")
+
+describe "Carbon shared process-fiber pool and interpreter fiber test runner":
+    it "REQ-FTR-001 resolves default and explicit fiber counts per tier with isolated clamp":
+        step("Verify default fiber counts across unit_pure, integration, isolated_process, and compiler")
+        val u = process_fiber_resolve_count_v1(process_fiber_sizing_input_default_v1(POOL_ROLE_TEST, FIBER_TIER_UNIT_PURE))
+        val i = process_fiber_resolve_count_v1(process_fiber_sizing_input_default_v1(POOL_ROLE_TEST, FIBER_TIER_INTEGRATION))
+        val iso = process_fiber_resolve_count_v1(process_fiber_sizing_input_default_v1(POOL_ROLE_TEST, FIBER_TIER_ISOLATED_PROCESS))
+        val comp = process_fiber_resolve_count_v1(process_fiber_sizing_input_default_v1(POOL_ROLE_COMPILER, FIBER_TIER_COMPILER_DEFAULT))
+        expect(u.fibers_per_process).to_equal(4)
+        expect(i.fibers_per_process).to_equal(2)
+        expect(iso.fibers_per_process).to_equal(1)
+        expect(comp.fibers_per_process).to_equal(2)
+
+        step("Verify explicit N >= 1 is honored on pooled tiers and clamped to 1 on isolated_process")
+        var exp_u = process_fiber_sizing_input_default_v1(POOL_ROLE_TEST, FIBER_TIER_UNIT_PURE)
+        exp_u.mode = FIBER_SIZING_EXPLICIT
+        exp_u.explicit_fibers = 6
+        expect(process_fiber_resolve_count_v1(exp_u).fibers_per_process).to_equal(6)
+        var exp_iso = process_fiber_sizing_input_default_v1(POOL_ROLE_TEST, FIBER_TIER_ISOLATED_PROCESS)
+        exp_iso.mode = FIBER_SIZING_EXPLICIT
+        exp_iso.explicit_fibers = 8
+        val res_iso = process_fiber_resolve_count_v1(exp_iso)
+        expect(res_iso.fibers_per_process).to_equal(1)
+        expect(res_iso.clamped_reason).to_equal("isolated_process_tier")
+
+    it "REQ-FTR-002 computes auto fiber counts from CPU, IO ratio, and RAM ceiling":
+        step("Check IO-scaled regime below 2x CPU and RAM ceilings")
+        val io_res = process_fiber_resolve_count_v1(ProcessFiberSizingInputV1(
+            role: POOL_ROLE_TEST, tier: FIBER_TIER_UNIT_PURE, mode: FIBER_SIZING_AUTO,
+            explicit_fibers: 0, cores_per_process: 4, io_wait_ratio_pct: 50,
+            ram_per_process_bytes: 2147483648, reserve_bytes: 268435456,
+            per_fiber_peak_bytes: 268435456))
+        expect(io_res.fibers_per_process).to_equal(6)
+        expect(io_res.clamped_reason).to_equal("io_scaled")
+
+        step("Check CPU 2x cap when IO ratio exceeds 100%")
+        val cpu_res = process_fiber_resolve_count_v1(ProcessFiberSizingInputV1(
+            role: POOL_ROLE_TEST, tier: FIBER_TIER_UNIT_PURE, mode: FIBER_SIZING_AUTO,
+            explicit_fibers: 0, cores_per_process: 2, io_wait_ratio_pct: 200,
+            ram_per_process_bytes: 4294967296, reserve_bytes: 268435456,
+            per_fiber_peak_bytes: 134217728))
+        expect(cpu_res.fibers_per_process).to_equal(4)
+        expect(cpu_res.clamped_reason).to_equal("cpu_2x_cap")
+
+        step("Check RAM ceiling clamp")
+        val mem_res = process_fiber_resolve_count_v1(ProcessFiberSizingInputV1(
+            role: POOL_ROLE_TEST, tier: FIBER_TIER_INTEGRATION, mode: FIBER_SIZING_AUTO,
+            explicit_fibers: 0, cores_per_process: 4, io_wait_ratio_pct: 100,
+            ram_per_process_bytes: 1073741824, reserve_bytes: 268435456,
+            per_fiber_peak_bytes: 268435456))
+        expect(mem_res.fibers_per_process).to_equal(3)
+        expect(mem_res.clamped_reason).to_equal("mem_bound")
+
+    it "REQ-FTR-003 and REQ-FTR-007 pack multi-fiber batches and commit in manifest order":
+        step("Create shared compiler-role pool with 2 fibers/process and 1 isolated item")
+        val cfg = process_fiber_pool_config_default_v1(
+            POOL_ROLE_COMPILER, FIBER_TIER_COMPILER_DEFAULT, 2,
+            process_fiber_sizing_input_default_v1(POOL_ROLE_COMPILER, FIBER_TIER_COMPILER_DEFAULT))
+        val items = [
+            ProcessFiberWorkItemV1(item_id: "unit_0", tier: FIBER_TIER_COMPILER_DEFAULT, est_bytes: 65536, weight: 100, requires_isolation: false),
+            ProcessFiberWorkItemV1(item_id: "unit_1", tier: FIBER_TIER_COMPILER_DEFAULT, est_bytes: 65536, weight: 200, requires_isolation: false),
+            ProcessFiberWorkItemV1(item_id: "unit_2", tier: FIBER_TIER_ISOLATED_PROCESS, est_bytes: 65536, weight: 50, requires_isolation: true)
+        ]
+        var pool = process_fiber_pool_new_v1(cfg, items)
+        val d_iso = process_fiber_pool_poll_dispatch_v1(pool)
+        pool = d_iso.pool
+        expect(d_iso.assignment.dispatch_kind).to_equal(CARBON_DISPATCH_DEDICATED)
+        expect(d_iso.assignment.item_indices[0]).to_equal(2)
+
+        val d_pool = process_fiber_pool_poll_dispatch_v1(pool)
+        pool = d_pool.pool
+        expect(d_pool.assignment.dispatch_kind).to_equal(CARBON_DISPATCH_POOL_BATCH)
+        expect(d_pool.assignment.item_indices.len()).to_equal(2)
+        expect(d_pool.assignment.fiber_indices[0]).to_equal(0)
+        expect(d_pool.assignment.fiber_indices[1]).to_equal(1)
+
+        step("Commit in reverse completion order and verify manifest-ordered commits + SDN receipt")
+        pool = process_fiber_pool_commit_item_v1(pool, d_pool.assignment.item_indices[1], d_pool.assignment.slot_index, 1, true, "d1", "")
+        pool = process_fiber_pool_commit_item_v1(pool, d_pool.assignment.item_indices[0], d_pool.assignment.slot_index, 0, true, "d0", "")
+        pool = process_fiber_pool_commit_item_v1(pool, 2, -1, 0, true, "d2", "")
+        expect(process_fiber_pool_all_done_v1(pool)).to_equal(true)
+        val ordered = process_fiber_pool_ordered_commits_v1(pool)
+        expect(ordered.len()).to_equal(3)
+        expect(ordered[0].item_index).to_equal(0)
+        expect(ordered[1].item_index).to_equal(1)
+        expect(ordered[2].item_index).to_equal(2)
+        val sdn = process_fiber_pool_receipt_sdn_v1(pool)
+        expect(sdn).to_contain("schema: simple-process-fiber-pool-v1")
+        expect(sdn).to_contain("pooled_completed: 2")
+        expect(sdn).to_contain("isolated_completed: 1")
+
+    it "REQ-FTR-004 enforces bounded memory/byte-token backpressure without deadlock":
+        step("Configure tight 2048-byte ceiling with three 2048-byte items")
+        var cfg = process_fiber_pool_config_default_v1(
+            POOL_ROLE_TEST, FIBER_TIER_INTEGRATION, 2,
+            process_fiber_sizing_input_default_v1(POOL_ROLE_TEST, FIBER_TIER_INTEGRATION))
+        cfg.fibers_per_process = 1
+        cfg.memory_budget_bytes = 2048
+        cfg.max_byte_tokens = 2048
+        val items = [
+            ProcessFiberWorkItemV1(item_id: "a", tier: FIBER_TIER_INTEGRATION, est_bytes: 2048, weight: 2048, requires_isolation: false),
+            ProcessFiberWorkItemV1(item_id: "b", tier: FIBER_TIER_INTEGRATION, est_bytes: 2048, weight: 1024, requires_isolation: false)
+        ]
+        var pool = process_fiber_pool_new_v1(cfg, items)
+        val d1 = process_fiber_pool_poll_dispatch_v1(pool)
+        pool = d1.pool
+        expect(d1.assignment.dispatch_kind).to_equal(CARBON_DISPATCH_POOL_BATCH)
+        val d_paused = process_fiber_pool_poll_dispatch_v1(pool)
+        pool = d_paused.pool
+        expect(d_paused.assignment.dispatch_kind).to_equal(CARBON_DISPATCH_NONE)
+        expect(pool.backpressure_pauses).to_be_greater_than(0)
+
+        step("Release first item and admit second item")
+        pool = process_fiber_pool_commit_item_v1(pool, d1.assignment.item_indices[0], d1.assignment.slot_index, 0, true, "da", "")
+        val d2 = process_fiber_pool_poll_dispatch_v1(pool)
+        pool = d2.pool
+        expect(d2.assignment.dispatch_kind).to_equal(CARBON_DISPATCH_POOL_BATCH)
+        pool = process_fiber_pool_commit_item_v1(pool, d2.assignment.item_indices[0], d2.assignment.slot_index, 0, true, "db", "")
+        expect(process_fiber_pool_all_done_v1(pool)).to_equal(true)
+
+    it "REQ-FTR-005 and REQ-FTR-006 classify tiers, isolate fiber state, and recover crashed slots sequentially":
+        step("Verify tier classification across unit_pure, integration, and isolated_process")
+        expect(interp_test_classify_tier_v1("test/01_unit/pure_spec.spl", "expect(1).to_equal(1)")).to_equal(FIBER_TIER_UNIT_PURE)
+        expect(interp_test_classify_tier_v1("test/02_integration/db_pipe_spec.spl", "expect(1).to_equal(1)")).to_equal(FIBER_TIER_INTEGRATION)
+        expect(interp_test_classify_tier_v1("test/01_unit/mut_spec.spl", "env_set(\"K\", \"V\")")).to_equal(FIBER_TIER_ISOLATED_PROCESS)
+        expect(interp_test_classify_tier_v1("test/03_system/app/foo_spec.spl", "expect(1).to_equal(1)")).to_equal(FIBER_TIER_ISOLATED_PROCESS)
+
+        step("Execute mixed specs with a simulated pooled crash and verify sequential 1x1 quarantine recovery")
+        val specs = [
+            InterpTestSpecInputV1(spec_path: "test/01_unit/green_1_spec.spl", source_text: "expect(1).to_equal(1)", est_bytes: 32768),
+            InterpTestSpecInputV1(spec_path: "test/01_unit/crash_once_spec.spl", source_text: "expect(2).to_equal(2)", est_bytes: 16384),
+            InterpTestSpecInputV1(spec_path: "test/01_unit/green_2_spec.spl", source_text: "expect(3).to_equal(3)", est_bytes: 8192),
+            InterpTestSpecInputV1(spec_path: "test/02_integration/int_spec.spl", source_text: "expect(4).to_equal(4)", est_bytes: 16384),
+            InterpTestSpecInputV1(spec_path: "test/01_unit/env_spec.spl", source_text: "env_set(\"A\", \"B\")", est_bytes: 8192)
+        ]
+        val cfg = interp_fiber_runner_config_default_v1(1)
+        val report = interp_fiber_runner_execute_v1(specs, cfg, _ftr_spec_exec)
+        expect(report.all_ok).to_equal(true)
+        expect(report.total_specs).to_equal(5)
+        expect(report.total_passed).to_equal(5)
+        expect(report.total_quarantined).to_be_greater_than(0)
+        expect(report.total_sequential_retries).to_be_greater_than(0)
+        expect(report.outcomes[1].commit_mode).to_equal("dedicated_quarantine")
+        expect(report.outcomes[1].attempt).to_equal(2)
+        expect(report.outcomes[4].tier).to_equal(FIBER_TIER_ISOLATED_PROCESS)
+        val r_sdn = interp_fiber_runner_receipt_sdn_v1(report)
+        expect(r_sdn).to_contain("schema: simple-interp-fiber-runner-v1")
+        expect(r_sdn).to_contain("all_ok: true")
