@@ -1,0 +1,254 @@
+# Bounded semantic API over the existing UI access tree (WP-02).
+#
+# Plan: doc/03_plan/app/universal_platform/simple_universal_software_infrastructure_plan_2026-12-08.md
+# §3.3 (describe/query/actions with stable IDs, pagination, hard caps, typed
+# errors) and §3.4 (actions come from the typed manifest).
+#
+# This module adds NO second tree. `query` pages over `UiAccessSnapshot.nodes`
+# (the canonical access tree built by access_snapshot.spl) and `actions`
+# derives descriptors from the typed `UiManifest` (common.spec.ui_target_resolver,
+# the same manifest model the UIE resolver uses). Pure: no I/O, no CLI.
+#
+# Caps are hard: a requested limit/depth above the cap is CLAMPED and the page
+# says so (`limit_clamped` / `depth_clamped` + the requested value); a limit
+# <= 0 or a negative depth is a typed error. Cursors are stable: a cursor names
+# the canonical id of the last row returned ("after:<canonical_id>"), so a page
+# boundary never duplicates or skips a row of an unchanged tree. A cursor whose
+# anchor is not in the current match set is a typed BadCursor error, never a
+# silent restart from the first row.
+
+use common.ui.access_types.{UiAccessNode, UiAccessSnapshot}
+use common.spec.ui_target_resolver.{UiManifest, UiManifestNode}
+
+pub val UI_ACCESS_SEMANTIC_MAX_ROWS: i32 = 100
+pub val UI_ACCESS_SEMANTIC_MAX_DEPTH: i32 = 32
+pub val UI_ACCESS_SEMANTIC_CURSOR_PREFIX: text = "after:"
+
+enum UiSemanticError:
+    NoError
+    UnknownNode
+    InvalidLimit
+    InvalidDepth
+    BadCursor
+    NotInManifest
+
+impl UiSemanticError:
+    fn code(self) -> text:
+        """Stable machine-readable error code."""
+        match self:
+            UiSemanticError.NoError => ""
+            UiSemanticError.UnknownNode => "unknown_node"
+            UiSemanticError.InvalidLimit => "invalid_limit"
+            UiSemanticError.InvalidDepth => "invalid_depth"
+            UiSemanticError.BadCursor => "bad_cursor"
+            UiSemanticError.NotInManifest => "not_in_manifest"
+
+struct UiSemanticPage:
+    """One bounded page of a semantic query.
+
+    `next_cursor` is "" on the last page. `limit` / `max_depth` are the
+    effective (post-clamp) values; `requested_limit` / `requested_depth` echo
+    the caller's request so a clamp is visible, never silent."""
+    ok: bool
+    error: UiSemanticError
+    message: text
+    rows: [UiAccessNode]
+    next_cursor: text
+    total_matches: i32
+    limit: i32
+    requested_limit: i32
+    limit_clamped: bool
+    max_depth: i32
+    requested_depth: i32
+    depth_clamped: bool
+    depth_pruned: i32
+
+struct UiActionDescriptor:
+    """A typed action a node accepts, derived from the manifest entry."""
+    node_id: text
+    manifest_id: text
+    action: text
+    node_kind: text
+    enabled: bool
+    source_file: text
+    source_line: i64
+
+struct UiSemanticActions:
+    ok: bool
+    error: UiSemanticError
+    message: text
+    node_id: text
+    actions: [UiActionDescriptor]
+
+fn _semantic_page_failed(error: UiSemanticError, message: text, limit: i32, depth: i32) -> UiSemanticPage:
+    UiSemanticPage(
+        ok: false,
+        error: error,
+        message: message,
+        rows: [],
+        next_cursor: "",
+        total_matches: 0,
+        limit: 0,
+        requested_limit: limit,
+        limit_clamped: false,
+        max_depth: 0,
+        requested_depth: depth,
+        depth_clamped: false,
+        depth_pruned: 0
+    )
+
+fn _semantic_parent_map(snapshot: UiAccessSnapshot) -> Dict<text, text>:
+    var parents: Dict<text, text> = {}
+    for node in snapshot.nodes:
+        for child in node.child_ids:
+            parents[child] = node.canonical_id
+    parents
+
+fn _semantic_depth(parents: Dict<text, text>, canonical_id: text, cap: i32) -> i32:
+    """Ancestor count of a node; stops at cap + 1 so a cycle cannot spin."""
+    var depth = 0
+    var cur = canonical_id
+    while depth <= cap:
+        if not parents.contains_key(cur):
+            return depth
+        cur = parents[cur]
+        depth = depth + 1
+    depth
+
+fn _semantic_id_matches(node: UiAccessNode, id: text) -> bool:
+    if id == "":
+        return true
+    node.canonical_id == id or node.widget_id == id
+
+fn _semantic_has_node(snapshot: UiAccessSnapshot, id: text) -> bool:
+    for node in snapshot.nodes:
+        if _semantic_id_matches(node, id):
+            return true
+    false
+
+@allow(primitive_api)  # pagination limit and max_depth bounds matching WP-02 query contract
+pub fn ui_access_semantic_query(snapshot: UiAccessSnapshot, role: text, id: text, cursor: text, limit: i32, max_depth: i32) -> UiSemanticPage:
+    """Page through access-tree nodes selected by role (kind) and/or id.
+
+    Rows are returned in snapshot (tree) order. `id` matches a canonical id or
+    a widget id; an `id` naming no node is UnknownNode."""
+    if limit <= 0:
+        return _semantic_page_failed(UiSemanticError.InvalidLimit, "limit must be positive, got {limit}", limit, max_depth)
+    if max_depth < 0:
+        return _semantic_page_failed(UiSemanticError.InvalidDepth, "max_depth must be >= 0, got {max_depth}", limit, max_depth)
+    if id != "" and not _semantic_has_node(snapshot, id):
+        return _semantic_page_failed(UiSemanticError.UnknownNode, "node {id} not found", limit, max_depth)
+    var anchor = ""
+    if cursor != "":
+        if not cursor.starts_with(UI_ACCESS_SEMANTIC_CURSOR_PREFIX):
+            return _semantic_page_failed(UiSemanticError.BadCursor, "malformed cursor {cursor}", limit, max_depth)
+        anchor = cursor.substring(UI_ACCESS_SEMANTIC_CURSOR_PREFIX.byte_len())
+        if anchor == "":
+            return _semantic_page_failed(UiSemanticError.BadCursor, "empty cursor anchor", limit, max_depth)
+
+    var eff_limit = limit
+    if eff_limit > UI_ACCESS_SEMANTIC_MAX_ROWS:
+        eff_limit = UI_ACCESS_SEMANTIC_MAX_ROWS
+    var eff_depth = max_depth
+    if eff_depth > UI_ACCESS_SEMANTIC_MAX_DEPTH:
+        eff_depth = UI_ACCESS_SEMANTIC_MAX_DEPTH
+    val parents = _semantic_parent_map(snapshot)
+
+    var total = 0
+    var pruned = 0
+    var seen_anchor = anchor == ""
+    var rows: [UiAccessNode] = []
+    var has_more = false
+    for node in snapshot.nodes:
+        if role != "" and node.kind != role:
+            continue
+        if not _semantic_id_matches(node, id):
+            continue
+        if _semantic_depth(parents, node.canonical_id, eff_depth) > eff_depth:
+            pruned = pruned + 1
+            continue
+        total = total + 1
+        if not seen_anchor:
+            if node.canonical_id == anchor:
+                seen_anchor = true
+            continue
+        if rows.len() < eff_limit:
+            rows.push(node)
+        else:
+            has_more = true
+    if not seen_anchor:
+        return _semantic_page_failed(UiSemanticError.BadCursor, "cursor anchor {anchor} is not in the match set", limit, max_depth)
+
+    var next_cursor = ""
+    if has_more and rows.len() > 0:
+        next_cursor = UI_ACCESS_SEMANTIC_CURSOR_PREFIX + rows[rows.len() - 1].canonical_id
+    UiSemanticPage(
+        ok: true,
+        error: UiSemanticError.NoError,
+        message: "",
+        rows: rows,
+        next_cursor: next_cursor,
+        total_matches: total,
+        limit: eff_limit,
+        requested_limit: limit,
+        limit_clamped: limit > eff_limit,
+        max_depth: eff_depth,
+        requested_depth: max_depth,
+        depth_clamped: max_depth > eff_depth,
+        depth_pruned: pruned
+    )
+
+fn _semantic_local_id(qualified: text) -> text:
+    val parts = qualified.split(".")
+    if parts.len() == 0:
+        return qualified
+    parts[parts.len() - 1]
+
+fn _semantic_actions_failed(error: UiSemanticError, message: text, node_id: text) -> UiSemanticActions:
+    UiSemanticActions(ok: false, error: error, message: message, node_id: node_id, actions: [])
+
+pub fn ui_access_semantic_actions(snapshot: UiAccessSnapshot, manifest: UiManifest, node_id: text) -> UiSemanticActions:
+    """List the typed action descriptors of one access-tree node.
+
+    The descriptors come only from the node's manifest entry (exact id, else a
+    unique local-id match of a qualified manifest id). The live node supplies
+    its canonical id and enabled state; it never contributes action names."""
+    var found = false
+    var node = UiAccessNode(canonical_id: "", surface_id: "", widget_id: "", kind: "", visible: false, focused: false, enabled: false, selected: false, text_value: "", props: [], child_ids: [], action_names: [])
+    for candidate in snapshot.nodes:
+        if not found and _semantic_id_matches(candidate, node_id):
+            node = candidate
+            found = true
+    if not found:
+        return _semantic_actions_failed(UiSemanticError.UnknownNode, "node {node_id} not found", node_id)
+
+    var entry_idx = -1
+    var local_hits: [i32] = []
+    var i = 0
+    while i < manifest.nodes.len():
+        val m = manifest.nodes[i]
+        if entry_idx < 0 and (m.id == node.widget_id or m.id == node.canonical_id):
+            entry_idx = i
+        elif _semantic_local_id(m.id) == node.widget_id:
+            local_hits.push(i)
+        i = i + 1
+    if entry_idx < 0 and local_hits.len() == 1:
+        entry_idx = local_hits[0]
+    if entry_idx < 0:
+        return _semantic_actions_failed(UiSemanticError.NotInManifest, "node {node.canonical_id} has no unique manifest entry", node.canonical_id)
+
+    val entry = manifest.nodes[entry_idx]
+    var out: [UiActionDescriptor] = []
+    for action in entry.actions:
+        out.push(UiActionDescriptor(
+            node_id: node.canonical_id,
+            manifest_id: entry.id,
+            action: action,
+            node_kind: entry.kind,
+            enabled: node.enabled,
+            source_file: entry.source_file,
+            source_line: entry.source_line
+        ))
+    UiSemanticActions(ok: true, error: UiSemanticError.NoError, message: "", node_id: node.canonical_id, actions: out)
+
+export UI_ACCESS_SEMANTIC_MAX_ROWS, UI_ACCESS_SEMANTIC_MAX_DEPTH, UI_ACCESS_SEMANTIC_CURSOR_PREFIX
