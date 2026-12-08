@@ -9,7 +9,8 @@
  *       allocator (I3): adopting the session-owned OUTER array visits O(1)
  *       nodes however many rows it holds (N=2000);
  *   (d) promote with no session keeps the legacy permanent retag;
- *   (e) refusals return 0 (incl. a foreign thread ending the session).
+ *   (e) refusals return 0 (incl. a foreign thread ending the session);
+ *   (f) a freed session object leaves no entry on the session list.
  */
 #if defined(_WIN32)
 #include <windows.h>
@@ -25,6 +26,7 @@
 #include "../runtime.h"
 
 extern uint64_t spl_session_adopt_visits_debug(void);
+extern uint64_t spl_session_tracked_entries_debug(void);
 
 static int failures = 0;
 
@@ -214,12 +216,34 @@ static void check_refusals(void) {
     check(rt_transient_array_scope_end() == 1, "(e) module scope ends");
 }
 
+/* (f) A freed session object leaves no list entry behind: the list stays
+ * bounded by the live objects, not by every allocation the session saw.
+ * Before compaction 4,096 freed arrays left 4,096 stale entries (with the
+ * full-CLI parse: 11 M entries, 84 MiB, until the session ended). */
+static void check_freed_objects_leave_no_entry(void) {
+    int64_t base = rt_heap_registry_count();
+    uint32_t s = rt_session_heap_begin();
+    check(s != 0, "(f) session begins");
+    SplArray* kept = rt_array_new(4);
+    for (int i = 0; i < 4096; i++) {
+        SplArray* scratch = rt_array_new(4);
+        rt_array_free(scratch);
+    }
+    check(rt_heap_registry_count() == base + 1, "(f) only the kept array is registered");
+    check(spl_session_tracked_entries_debug() <= 128,
+          "(f) 4,096 freed arrays leave at most 128 list entries");
+    check(array_tag(kept) == s, "(f) the kept array is still session-tagged");
+    check(rt_session_heap_end(s) == 1, "(f) session ends");
+    check(rt_heap_registry_count() == base, "(f) session end freed the kept array");
+}
+
 int main(void) {
     check_session_outside_module();
     check_module_inside_session();
     check_adopt_prunes();
     check_promote_without_session();
     check_refusals();
+    check_freed_objects_leave_no_entry();
     printf("%s (%d failure%s)\n", failures ? "SELFCHECK FAILED" : "SELFCHECK PASSED",
            failures, failures == 1 ? "" : "s");
     return failures ? 1 : 0;

@@ -141,10 +141,13 @@ static TRANSIENT_HEAP_NEXT_ID: std::sync::atomic::AtomicU32 = std::sync::atomic:
 /// Objects owned by a build session (doc/05_design/compiler/memory/
 /// build_session_memory_model_v1.md §2-§4). Rust objects carry no scope tag,
 /// so ownership is membership: `owned` holds header addresses for O(1) checks.
+/// It is the only record, and a freed object leaves it at once. A second
+/// ordered list of the same objects used to sit beside it, with one 8-byte
+/// entry per adoption that a free never removed: 11 M entries, 84 MiB
+/// resident, at the end of parse on a full-CLI frontend worker.
 struct SessionHeap {
     id: u32,
     alloc_depth: i32,
-    objects: Vec<RuntimeValue>,
     owned: super::heap::HeapPtrSet<usize>,
     inbox: Arc<ForeignUntrackInbox>,
     inbox_reg: Option<InboxRegistration>,
@@ -167,33 +170,38 @@ impl SessionHeap {
         }
     }
 
+    #[cfg(test)]
+    fn tracked_entries(&self) -> usize {
+        self.owned.len()
+    }
+
     fn adopt(&mut self, value: RuntimeValue) {
         self.drain_pending();
-        if value.is_heap() && self.owned.insert(value.as_heap_ptr() as usize) {
-            self.objects.push(value);
+        if value.is_heap() {
+            self.owned.insert(value.as_heap_ptr() as usize);
         }
     }
 
     /// Drop every session-owned object whose exact value bits are in
-    /// `reachable` (it became an rc root's graph). Entries are tombstoned to
-    /// NIL, as the module scope does, so `free_transient_objects` skips them.
-    /// O(objects) per call; shares are rare (dataset puts), adopts are not.
+    /// `reachable` (it became an rc root's graph).
     fn release_reachable(&mut self, reachable: &super::heap::HeapPtrSet<u64>) {
-        let mut removed = false;
         for bits in reachable.iter() {
             let value = RuntimeValue(*bits);
-            if value.is_heap() && self.owned.remove(&(value.as_heap_ptr() as usize)) {
-                removed = true;
+            if value.is_heap() {
+                self.owned.remove(&(value.as_heap_ptr() as usize));
             }
         }
-        if !removed {
-            return;
-        }
-        for object in self.objects.iter_mut() {
-            if object.is_heap() && reachable.contains(&object.0) {
-                *object = RuntimeValue::NIL;
-            }
-        }
+    }
+
+    /// Ends the session's ownership record and returns what it still owned.
+    /// A heap address has one RuntimeValue representation, so the values
+    /// are rebuilt from the addresses. The order is the set's: scope end
+    /// erases every object from the registry before it frees the first.
+    fn take_owned_objects(&mut self) -> Vec<RuntimeValue> {
+        std::mem::take(&mut self.owned)
+            .into_iter()
+            .map(|addr| RuntimeValue(addr as u64 | super::tags::TAG_HEAP))
+            .collect()
     }
 }
 
@@ -4408,7 +4416,6 @@ pub extern "C" fn rt_session_heap_begin() -> u32 {
         *slot = Some(SessionHeap {
             id,
             alloc_depth: 0,
-            objects: Vec::new(),
             owned: Default::default(),
             inbox,
             inbox_reg: Some(inbox_reg),
@@ -4441,12 +4448,10 @@ pub extern "C" fn rt_session_heap_end(session: u32) -> bool {
     let mut heap = heap;
     heap.inbox_reg.take();
     heap.drain_pending();
-    let owned = std::mem::take(&mut heap.owned);
-    heap.objects
-        .retain(|object| object.is_heap() && owned.contains(&(object.as_heap_ptr() as usize)));
-    drop(owned);
-    free_transient_objects(&heap.objects);
-    // Release the session's own Vec/HashSet allocations before asking libc to
+    let objects = heap.take_owned_objects();
+    free_transient_objects(&objects);
+    drop(objects);
+    // Release the session's own allocations before asking libc to
     // return unused arena pages. The TLS borrow and object registry locks are
     // already released; no live object ownership changes at this boundary.
     drop(heap);
@@ -4517,7 +4522,6 @@ pub fn sandbox_heap_new() -> Option<SandboxHeap> {
     Some(SandboxHeap(SessionHeap {
         id,
         alloc_depth: 1,
-        objects: Vec::new(),
         owned: Default::default(),
         inbox,
         inbox_reg: Some(inbox_reg),
@@ -4541,11 +4545,8 @@ pub fn sandbox_heap_free(heap: SandboxHeap) {
     let mut heap = heap.0;
     heap.inbox_reg.take();
     heap.drain_pending();
-    let owned = std::mem::take(&mut heap.owned);
-    heap.objects
-        .retain(|object| object.is_heap() && owned.contains(&(object.as_heap_ptr() as usize)));
-    drop(owned);
-    free_transient_objects(&heap.objects);
+    let objects = heap.take_owned_objects();
+    free_transient_objects(&objects);
     drop(heap);
 }
 
@@ -11780,6 +11781,33 @@ mod transient_scope_stale_entry_tests {
             assert!(!scope.objects.iter().any(|o| o.is_heap() && o.as_heap_ptr() as usize == addr));
         });
         assert!(rt_transient_array_scope_end());
+    }
+
+    /// Entries the session keeps for bookkeeping, whatever structure holds them.
+    fn session_tracked_entries() -> usize {
+        SESSION_HEAP.with(|slot| slot.borrow().as_ref().map_or(0, SessionHeap::tracked_entries))
+    }
+
+    #[test]
+    fn session_keeps_no_entry_for_a_freed_object() {
+        let session = rt_session_heap_begin();
+        assert_ne!(session, 0);
+        let before = session_tracked_entries();
+        let kept = rt_array_new(4);
+        for _ in 0..4096 {
+            let scratch = rt_array_new(4);
+            assert!(session_heap_owns(scratch));
+            rt_array_free(scratch);
+            assert!(!session_heap_owns(scratch));
+        }
+        assert!(session_heap_owns(kept));
+        assert_eq!(
+            session_tracked_entries() - before,
+            1,
+            "4,096 freed arrays must leave no bookkeeping entry; only the live one is tracked"
+        );
+        assert!(rt_session_heap_end(session));
+        assert!(!super::super::heap::is_registered_heap_ptr(kept.as_heap_ptr()));
     }
 }
 
