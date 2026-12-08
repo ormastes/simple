@@ -2,6 +2,7 @@
 # and direct slot construction (TODO 693).
 
 use std.spec.*
+use std.js.types.js_types.{JsValue}
 use std.js.engine.js_error.{JsLogger, LogLevel}
 use std.js.engine.parser.{JsParser}
 use std.js.engine.interpreter_types.{js_to_string}
@@ -52,3 +53,19 @@ describe "JS TextEncoder and typed array prototype sharing":
         expect(run_js("var u = new Uint8Array([1, 2, 3, 4]); var s = u.set; s.call(u, [9, 8], 1); Uint8Array.prototype.set.call(u, [7], 3); var r = u[0] + ':' + u[1] + ':' + u[2] + ':' + u[3];")).to_equal("1:9:8:7")
         expect(run_js("var empty = new TextEncoder().encode(''); var u0 = new Uint8Array(0); var r = '' + (empty[0] === undefined) + ':' + (u0[0] === undefined);")).to_equal("true:true")
         expect(run_js("var enc = new TextEncoder(); var u = new Uint8Array(2); var ab = new ArrayBuffer(2); var r = '' + (enc instanceof TextEncoder) + ':' + (enc instanceof Uint8Array) + ':' + (u instanceof Uint8Array) + ':' + (u instanceof ArrayBuffer) + ':' + (ab instanceof ArrayBuffer) + ':' + (enc instanceof Object) + ':' + (TextEncoder.prototype.constructor === TextEncoder);")).to_equal("true:false:true:false:true:true:true")
+
+    it "keeps TextEncoder Uint8Array wrappers within short-slot budget and zero scan_ops":
+        val logger = JsLogger.new("js-text-encoder-perf-spec", LogLevel.Error)
+        var interpreter = JsInterpreter.new(logger)
+        expect(exec_js(interpreter, logger, "var te = new TextEncoder(); var td = new TextDecoder(); var warm = te.encode('ok'); td.decode(warm);")).to_equal("ok")
+        interpreter.object_store.scan_ops = 0
+        expect(exec_js(interpreter, logger, "var u = te.encode('short'); var dec = td.decode(u); var r = u[0] + ':' + u[4] + ':' + (u[5] === undefined) + ':' + (u[-1] === undefined) + ':' + dec + ':' + u.length + ':' + u.byteLength + ':' + u.BYTES_PER_ELEMENT;")).to_equal("ok")
+        expect(interpreter.object_store.scan_ops).to_equal(0)
+        match interpreter.lookup_global_value("u"):
+            Some(JsValue.Object(id)):
+                expect(interpreter.object_store.obj_slot_counts[id]).to_be_less_than(9)
+            _:
+                expect("missing Uint8Array object").to_equal("JsValue.Object")
+        match interpreter.lookup_global_value("r"):
+            Some(v): expect(js_to_string(v)).to_equal("115:116:true:true:short:5:5:1")
+            None: expect("missing r").to_equal("present")

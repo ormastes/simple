@@ -209,6 +209,25 @@ The tier is **off by default** (`js_bytecode_cache_new` sets `enabled: false`; a
 Spec: `test/01_unit/lib/nogc_sync_mut/js/engine/js_bytecode_tier_spec.spl`, 16 cases. Each script runs on both tiers; the case fails if the results differ, and it also checks how many functions were compiled, so a silently rejected function is caught.
 Still missing from the safety net: running every conformance script on both tiers (todo 597).
 
+## Update 2026-12-08: Bytecode control flow (#597), TextEncoder (#693), Promise chains (#612)
+
+Note on historical section above: `bytecode_tier.spl` now defaults `enabled: true` in `js_bytecode_cache_new()` and supports `for`, `do-while`, `break`/`continue`, labeled loops, `switch`, `try`/`catch`/`finally`, `this`, `arguments`, closures, `let`/`const`, and `??`.
+
+- **#597 (JS bytecode tier control flow & parity):**
+  - Coerced sloppy-mode host `window` `this` in `JS_BC_CALL` / `_invoke_function_with_this` (`interpreter_string_methods.spl`) and `_eval_call_resolved` (`interpreter_eval.spl`) via `self._sloppy_this(...)`.
+  - Fixed captured `catch(e)` parameters in `bytecode_tier.spl` (emitting `JS_BC_NEW_CELL` at `catch_pc` without clobbering `creg`) and matching `JS_BC_THROW` unboxing in `interpreter_string_methods.spl`.
+  - Replaced single `pending_loop_label` with `pending_loop_labels: [text]` (`push_loop_labels`, `pop_loop_count`) in `bytecode_tier.spl` so stacked loop labels (`a: b: for (...)`) resolve outer `continue`/`break`.
+  - Verified (`SIMPLE_BIN=.../bin/local/simple ... --mode=interpreter`): `js_bytecode_tier_spec.spl` 27/27 passed (69064ms inside spec under `timeout 90`; exceeded `timeout 50`), `js_bytecode_control_flow_spec.spl` 4/4 passed (`timeout 50`), `js_strict_this_spec.spl` 4/4 passed (`timeout 50`).
+- **#693 (`TextEncoder().encode(short)` / `Uint8Array` wrapper overhead):**
+  - Updated `_native_uint8_array_from_bytes` (`interpreter_native.spl`) to drop duplicate `"0".."{n-1}"` byte slots and `BYTES_PER_ELEMENT` from `obj_id` (keeping `obj_id` at 8 slots `<= OBJ_SHORT_SLOT_LIMIT`), mark internal `__simple_*` fields hidden, reuse `_JS_SMALL_IDX_KEYS` via `_js_u8_index_key`, call `sync_prop_slots()` once per wrapper/`TextEncoder`, fast-path `JsValue.String` in `_native_text_encoder_encode`, and hoist buffer lookup out of `_native_indexed_bytes`.
+  - Measured under `SIMPLE_EXECUTION_MODE=interpret` (50 iterations of `te.encode('short')` + `b[0]` + `td.decode`): `919 ms`, `scan_ops=0`.
+  - Verified (`timeout 50 --mode=interpreter`): `js_text_encoder_perf_spec.spl` 5/5 passed, `js_object_textdecoder_referror_spec.spl` 9/9 passed.
+- **#612 (`Promise` reaction chain super-linear overhead):**
+  - Preserved `promise_reg_heads` / `promise_reg_tails` in `_remove_promise_handler` (`interpreter_async.spl`) when `promise_handler_live_count <= 0` so sequential chains do not rebuild `0..promise_id` in `O(N^2)`, while still resetting `promise_handlers`, `promise_handler_registrations`, `promise_handler_free_slots`, `promise_reg_prev`, and `promise_reg_next`.
+  - Replaced pass-by-value `_simple_fetch_state`/`_simple_fetch_value` calls with mutable-receiver `self._promise_state` / `self._promise_value` backed by `ObjectStore.read_property` / `ObjectStore.slot_value` (`vm_object_store.spl`, `interpreter_object.spl`, `interpreter_async.spl`, `jobs/promise_jobs.spl`, `jobs/coroutine.spl`, `interpreter_native.spl`), direct slot update in `_settle_promise`, and primitive fast path in `_promise_from_value`.
+  - Measured Promise chain scaling under `SIMPLE_EXECUTION_MODE=interpret`: `steps=100 -> 5457 ms`, `steps=200 -> 10354 ms` (1.89x), `steps=400 -> 20407 ms` (1.97x). (`js_promise_chain_perf_spec.spl` runs 2500 + 5000 steps and exceeds `timeout 50` in the seed interpreter at ~51 ms/step.)
+  - Verified (`timeout 50 --mode=interpreter`): `async/js_promise_chain_o1_spec.spl` 2/2 passed, `async/js_promise_job_ordering_spec.spl` 8/8 passed, `promise_chaining_spec.spl` 13/13 passed, `promise_all_race_spec.spl` 10/10 passed, `promise_constructor_spec.spl` 6/6 passed.
+
 ## Steps 6 and 7: design
 
 The AST enums are shared and carry no slot for annotations, so "resolved slots" cannot be written back into `JsExpression`. Steps 6 and 7 are therefore one piece of work: compile a function body once into a resolved register bytecode, and run that.
