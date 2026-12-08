@@ -1,6 +1,6 @@
 ---
 id: wm_scene_css_render_perf
-status: OPEN
+status: wait-verify
 severity: medium
 discovered: 2026-07-02
 discovered_by: WM chrome theming work — render_scene_to_backend perf probe (1024x768)
@@ -12,7 +12,7 @@ related: src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer
 
 # WM scene CSS pixel render is too slow for desktop resolutions
 
-**Status:** OPEN. Worked around by capping the CSS path at
+**Status:** wait-verify. Worked around by capping the CSS path at
 `WM_SCENE_CSS_RENDER_PIXEL_CAP = 10000` px in `render_scene_to_backend`; larger
 scenes use a direct-rect rasterizer fallback (which now paints the real scene
 elements instead of a near-blank fill). Re-verified 2026-08-10: the cap
@@ -79,3 +79,10 @@ minutes long — unusable for a live compositor present loop.
 - The `render_scene_to_backend` fallback now rasterizes the actual
   `SceneElement` rects (painter's order, theme desktop background base) so
   themed chrome still appears above the cap.
+
+## 2026-12-08 ARM64 Linux verification (A3-V4)
+
+- **Status:** `wait-verify`
+- `test/01_unit/os/compositor/wm_unified_renderer_spec.spl`: 9/9 PASS (19s, `--mode=interpreter`)
+- `test/01_unit/os/compositor/wm_scene_css_render_perf_spec.spl`: 3/5 (`80x60` and `100x100` CSS FNV-1a hashes mismatch current renderer output).
+- Pending: refresh CSS FNV-1a baselines, Metal path verification, and agreed 1024x768 perf budget / `WM_SCENE_CSS_RENDER_PIXEL_CAP` decision.
