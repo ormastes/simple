@@ -6,6 +6,14 @@
 //! grow with N. Before PR #15377 the session kept an ordered `Vec` beside its
 //! `owned` set and a free never removed the Vec entry: 8 bytes per cycle.
 //! See doc/08_tracking/bug/parse_phase_rss_growth_2026-12-07.md.
+//!
+//! This test must be ALONE on the runtime heap while it measures. The count is
+//! per thread, but the registry shards are shared by every thread: another
+//! test in this binary that fills them (the session-end sweep bench did, from
+//! its own thread under `--include-ignored`) grows this thread's count by
+//! 1.3-1.6 MB of spurious bytes, or hides a real leak. Add no other test that
+//! touches the runtime heap to this file; give it its own test binary, as
+//! `session_heap_end_sweep_timing.rs` has.
 use simple_runtime::value::{rt_array_free, rt_array_new, rt_session_heap_begin, rt_session_heap_end};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -74,37 +82,4 @@ fn freed_objects_leave_no_session_bytes_behind() {
          ({:.2} bytes/cycle); a freed object must leave no session bookkeeping",
         grown as f64 / CYCLES as f64
     );
-}
-
-/// Bench-style, run explicitly: `cargo test --release --test
-/// session_heap_freed_object_bytes -- --ignored --nocapture`. Times the
-/// session-end sweep over `SIMPLE_SWEEP_OBJECTS` (default 1,000,000) live
-/// arrays, and a standalone sort of the same addresses for scale.
-#[test]
-#[ignore]
-fn session_end_sweep_timing() {
-    let objects: usize = std::env::var("SIMPLE_SWEEP_OBJECTS")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(1_000_000);
-    let reps: usize = std::env::var("SIMPLE_SWEEP_REPS")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(5);
-    for rep in 0..reps {
-        let session = rt_session_heap_begin();
-        assert_ne!(session, 0);
-        let mut bits: Vec<u64> = (0..objects).map(|_| rt_array_new(4).to_raw()).collect();
-        let started = std::time::Instant::now();
-        assert!(rt_session_heap_end(session));
-        let sweep = started.elapsed();
-        let started = std::time::Instant::now();
-        bits.sort_unstable();
-        let sort = started.elapsed();
-        println!(
-            "sweep rep={rep} objects={objects} session_end_ms={:.1} standalone_sort_ms={:.1}",
-            sweep.as_secs_f64() * 1e3,
-            sort.as_secs_f64() * 1e3
-        );
-    }
 }
