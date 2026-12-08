@@ -1,0 +1,74 @@
+# @req REQ-SSPEC-APP
+# design: doc/05_design/app/debug_session_broker/design.md ; brief: impl_brief.md (item D)
+# Written FIRST (TDD). Expected RED until src/app/debug_broker/registry.spl lands.
+use std.spec.{describe, it, expect}
+use std.io_runtime.{cwd, dir_remove_all, mkdir_p, file_exists, env_set_process}
+use app.debug_broker.registry.{
+    DaemonRecordV1, registry_list, registry_use, registry_current, registry_publish,
+    registry_root,
+}
+
+fn scratch(name: text) -> text:
+    val root = "{cwd()}/build/test_scratch/debug_broker_registry_{name}"
+    dir_remove_all(root)
+    mkdir_p(root)
+    root
+
+fn rec(name: text, pid: i64) -> DaemonRecordV1:
+    DaemonRecordV1(name: name, endpoint_dir: "ep/{name}", pid: pid, incarnation: 3, started_at: 1700)
+
+describe "debug broker daemon registry":
+    it "lists nothing and has no current daemon on an empty root":
+        val root = scratch("empty")
+        expect(registry_list(root).len()).to_equal(0)
+        expect(registry_current(root)).to_equal("")
+
+    it "publishes records and lists them sorted by name":
+        val root = scratch("publish")
+        expect(registry_publish(root, rec("lab", 22)).is_ok()).to_equal(true)
+        expect(registry_publish(root, rec("host", 11)).is_ok()).to_equal(true)
+        val all = registry_list(root)
+        expect(all.len()).to_equal(2)
+        expect(all[0].name).to_equal("host")
+        expect(all[0].pid).to_equal(11)
+        expect(all[0].endpoint_dir).to_equal("ep/host")
+        expect(all[0].incarnation).to_equal(3)
+        expect(all[0].started_at).to_equal(1700)
+        expect(all[1].name).to_equal("lab")
+
+    it "republishing a name replaces its record":
+        val root = scratch("replace")
+        registry_publish(root, rec("host", 11))
+        registry_publish(root, rec("host", 99))
+        val all = registry_list(root)
+        expect(all.len()).to_equal(1)
+        expect(all[0].pid).to_equal(99)
+
+    it "rejects an invalid daemon name on publish":
+        val root = scratch("badname")
+        expect(registry_publish(root, rec("Bad/Name", 1)).is_err()).to_equal(true)
+        expect(registry_list(root).len()).to_equal(0)
+
+    it "refuses to use an unknown daemon":
+        val root = scratch("unknown")
+        registry_publish(root, rec("host", 11))
+        match registry_use(root, "nope"):
+            case Ok(_): expect("ok").to_equal("err")
+            case Err(reason): expect(reason.contains("nope")).to_equal(true)
+        expect(registry_current(root)).to_equal("")
+
+    it "selects a known daemon and can switch atomically":
+        val root = scratch("use")
+        registry_publish(root, rec("host", 11))
+        registry_publish(root, rec("lab", 22))
+        expect(registry_use(root, "host").is_ok()).to_equal(true)
+        expect(registry_current(root)).to_equal("host")
+        expect(registry_use(root, "lab").is_ok()).to_equal(true)
+        expect(registry_current(root)).to_equal("lab")
+        expect(file_exists("{root}/daemons/current.tmp")).to_equal(false)
+
+    it "resolves the root from SIMPLE_DEBUG_ROOT":
+        env_set_process("SIMPLE_DEBUG_ROOT", "/some/where")
+        expect(registry_root()).to_equal("/some/where")
+        env_set_process("SIMPLE_DEBUG_ROOT", "")
+        expect(registry_root().ends_with(".simple/debug")).to_equal(true)
