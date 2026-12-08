@@ -1,7 +1,7 @@
 # RC graph extern calls unbox tagged text before the runtime owner
 
 Canonical ID: `rc_graph_tagged_text_extern_abi_2026_11_15`.
-Status: OPEN (P1) — 2026-12-08 ARM64: `rc_graph_tagged_text_extern_abi_spec.spl` failed 2/4 (`4 total, 2 passed, 2 failed`); `MirToLlvm` still emits `rt_interp_cstr`/`rt_strlen`/`rt_string_new` in `box_runtime_generic_argument_v1` for `extern fn rt_rc_count<T>(value: T)` and module-level `declare ptr @rt_interp_cstr(i64)`. No changed producer or runtime pass is claimed.
+Status: wait-verify (P1) — 2026-12-08 ARM64: MIR lowering (`src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl`) now preserves `text` operands unchanged on `Any`/`TypeParam` slots for identity-tagged-text `Foreign` externs (`rt_rc_*`, `rt_string_free`, `rt_heap_ref_wellformed`) instead of boxing through `box_runtime_generic_argument_v1`, and `MirToLlvm` (`asm_constraints_helpers.spl` / `core_codegen.spl`) emits `declare ptr @rt_interp_cstr(i64) nounwind willreturn` on demand via `unknown_func_decls`. `rc_graph_tagged_text_extern_abi_spec.spl` (4/4), `tagged_text_extern_raw_operand_spec.spl` (4/4), `generic_text_arg_identity_spec.spl` (3/3), `process_text_extern_abi_spec.spl` (6/6), `write_text_at_boxed_extern_abi_spec.spl` (4/4), and `numeric_interpolation_abi_contract.shs` all PASS on the seed interpreter. Changed-producer Stage-2/3/4 native rebuild, object inspection, and focused RC probe remain pending.
 
 ## Source and object evidence
 
