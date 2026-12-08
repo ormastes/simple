@@ -315,6 +315,11 @@ from `schedule` to the highest phase line per shard (MiB):
 | base `45c4b5e7c0cc2de0` | 231 | 345 | 410 | 915 | 497 | 346 | 631 | 437 | 3,812 |
 | fix `ebe8104634706e63` | 239 | 315 | 348 | 842 | 491 | 346 | 505 | 435 | 3,521 |
 
+The branch head builds stage2 `d47226d866578400` (the same change; comment
+lines moved): growth 240 314 352 844 491 347 503 438, sum 3,529 MiB, largest
+process 2,708 MiB, user time 1,182 s against 1,237 s for base on a quieter
+host, and the same byte-identical outputs.
+
 Largest process of the run (`time -v`): 2,884 MiB base, 2,703 MiB fix. 272
 objects, 260 SMF parts and the 4 output files are byte-identical (content-hash
 multisets); no `[codegen-scope] WARNING`. Both runs fail the final link on the

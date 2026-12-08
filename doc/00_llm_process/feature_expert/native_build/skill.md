@@ -462,7 +462,7 @@ A MIR shard child grows with every staged batch it flushes; `evict_mir_modules` 
 - Measuring it (2026-12-08): run the row from `env -i`. With the caller's environment, `LD_PRELOAD`, or a knob the HIR pool does not list (`SIMPLE_CODEGEN_MODULE_SCOPE` is one), the HIR warm-up pool is refused (`unsupported HIR worker environment key`) and every MIR child lowers HIR itself: a different lane.
 - A stage2 built with `--runtime-path <seed runtime>` links the frozen hosted runtime archive of the seed. An edit under `src/runtime` does not reach it, so runtime-side changes cannot be tested through that vehicle.
 - Compare outputs of two runs as content-hash multisets: object and capsule-receipt file names carry the per-run cache scope.
-- What grows is not spread over the modules: a fifth of them keep 99 % of it, each through one transient allocator of MIR lowering. `MirBuilder.copy_local_short_provenance` replaced the first; `text_accum_release_v1.tar_inst_shape` is the next. A call-stack heap profile through `LD_PRELOAD` names them.
+- What grows is not spread over the modules: a fifth of them keep 99 % of it. In the two that were profiled the live blocks come from one MIR lowering allocator each: `copy_assignment_short_provenance` (replaced by `MirBuilder.copy_local_short_provenance`) and `text_accum_release_v1.tar_inst_shape` (open). A call-stack heap profile through `LD_PRELOAD` names them.
 - Full CLI: the coordinator peaks at 6.6 GB and a MIR worker passes 16 GB in its frontend re-run before `aot:staged_codegen:schedule`. The MIR stage is not the first blocker there.
 
 ## Per-file unit order index (2026-11-15, default OFF)
