@@ -23,6 +23,7 @@ in `src/compiler_rust/compiler/src/pipeline/native_project/object_cache_slice_te
 | 3 | `struct Pt: x: i64, y: i64 = 5`, facade `use prov.{Pt as P}; export P` | `P(x: 1).y` | 5 | 3 (the nil tag) |
 | 4 | `trait Coder: fn code(self) -> i64: return 7` (default method), `impl Coder for Pt` | `p.code() as i64` | 7 | 3 |
 | 5 | `enum Mode: A = 1, B = 2` | `Mode.B as i64` | 2 | a pointer-sized value that differs per build |
+| 6 | `fn compute() -> i64: return 11`, `val B = compute()`, `struct Pt: x: i64, y: i64 = B` | `Pt(x: 1).y` | 11 | 0 (same with 16) |
 
 Case 3 is the open half of
 `native_struct_field_default_dropped_on_reexport_2026-10-25.md`: a type reached
@@ -40,7 +41,7 @@ value. The import loader now resolves a bare literal `val`/`const` field
 default of the declaring file to its literal
 (`resolve_imported_field_defaults`, the rule imported free-function defaults
 already follow). A default naming a NON-literal global still lowers in the
-constructing scope; whether that path decodes wrongly too is not yet probed.
+constructing scope and is wrong: row 6.
 
 ## Next step
 

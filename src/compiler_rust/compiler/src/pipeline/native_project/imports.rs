@@ -309,6 +309,36 @@ fn item_header_rows(prefix: &str, item: &simple_parser::ast::Node, rows: &mut Ve
             }
         }
         Node::Extend(ext) => method_header_rows(prefix, &ext.target_type, &ext.methods, rows),
+        Node::Unit(u) => {
+            // The import loader registers every unit's scalar base
+            // (`register_record_unit_scalar`), so `unit Id: i64` -> `f64`
+            // changes how an importer lowers an `Id`-typed value.
+            let simple_parser::ast::UnitDef {
+                span: _,
+                name,
+                base_types,
+                suffix,
+                visibility,
+            } = u;
+            rows.push(decl_row(format!("{prefix}__{name}"), &(name, base_types, suffix, visibility), base_types));
+        }
+        Node::Mixin(m) => {
+            let simple_parser::ast::MixinDef {
+                span: _,
+                name,
+                generic_params,
+                required_traits,
+                required_mixins,
+                fields,
+                methods,
+                required_methods,
+                visibility,
+                doc_comment: _,
+            } = m;
+            let header = (name, generic_params, required_traits, required_mixins, fields, required_methods, visibility);
+            rows.push(decl_row(format!("{prefix}__{name}"), &header, &field_defaults_of(fields)));
+            method_header_rows(prefix, name, methods, rows);
+        }
         Node::TypeAlias(ta) => {
             let simple_parser::ast::TypeAliasDef {
                 span: _,

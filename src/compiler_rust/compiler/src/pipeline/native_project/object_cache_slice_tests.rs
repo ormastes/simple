@@ -795,6 +795,15 @@ fn slice_digest_tracks_declaration_headers() {
                 "use prov.{rt_probe_value}\n\nfn consume() -> i64:\n    return rt_probe_value(3)\n".to_string(),
             ),
         ),
+        (
+            "unit scalar base type",
+            (
+                "unit Id: i64\n\nfn provide2(k: Id) -> i64:\n    return 1\n".to_string(),
+                "unit Id: i64",
+                "unit Id: f64",
+                "use prov.{provide2}\n\nfn consume() -> i64:\n    return provide2(3)\n".to_string(),
+            ),
+        ),
     ];
     for (what, (prov, from, to, caller)) in cases {
         let changed = prov.replace(from, to);
@@ -841,6 +850,18 @@ fn slice_digest_follows_aliased_reexports_to_the_target() {
     let facade2 = "use mid.{pa as pv}\nexport pv\n\nfn fdummy() -> i64:\n    return 0\n";
     let d2 = |p: &str| digest_of(&[("caller", caller), ("facade", facade2), ("mid", mid), ("prov", p)], caller);
     assert_ne!(d2(prov), d2(&prov.replace("= 11", "= 12")), "two-hop aliased default edit");
+}
+
+/// A TYPE re-exported under an alias (`use prov.{Pt as P}` + `export P`): a
+/// field-default edit on `Pt` must reach a caller that spells only `P`.
+#[test]
+fn slice_digest_follows_aliased_type_reexports_to_the_target() {
+    let caller = "use facade.{P}\n\nfn consume() -> i64:\n    val p = P(x: 1)\n    return p.y\n";
+    let facade = "use prov.{Pt as P}\nexport P\n\nfn fdummy() -> i64:\n    return 0\n";
+    let prov = "struct Pt:\n    x: i64\n    y: i64 = 5\n";
+    let d = |p: &str| digest_of(&[("caller", caller), ("facade", facade), ("prov", p)], caller);
+    assert_ne!(d(prov), d(&prov.replace("= 5", "= 6")), "aliased type field-default edit");
+    assert_ne!(d(prov), d(&prov.replace("    y: i64 = 5\n", "    y: i64 = 5\n    z: i64\n")), "aliased type layout edit");
 }
 
 #[cfg(target_os = "linux")]
