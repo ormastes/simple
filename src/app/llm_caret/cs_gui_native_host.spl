@@ -5,7 +5,8 @@
 # handles local mouse/key input, and exposes an optional --ui-access-port HTTP API.
 
 use app.llm_caret.cs_dashboard_model.{CsAgent, CsDashboard, cs_dashboard_new}
-use app.llm_caret.cs_dashboard.{cs_handle_command, cs_apply_action, cs_refresh}
+use app.llm_caret.cs_dashboard.{cs_handle_command, cs_apply_action, cs_refresh, cs_agent_smux_session}
+use app.llm_caret.pane_backend.{pane_list, pane_capture}
 use app.llm_caret.cs_gui.{CsGuiFrame, cs_render_gui_frame}
 use app.llm_caret.a2ui.cs_live_host.{cs_gui_roster_indices}
 use app.llm_caret.workbench.capability_checklist.{capability_probes_live, capability_rows, capability_lines}
@@ -20,7 +21,15 @@ use nogc_sync_mut.ui.gui_renderer.{
 use common.ui.key_code.{
     winit_keycode_to_canon,
     CANON_BACKSPACE,
-    CANON_ENTER
+    CANON_TAB,
+    CANON_ENTER,
+    CANON_ESCAPE,
+    CANON_F1,
+    CANON_F2,
+    CANON_F3,
+    CANON_F4,
+    CANON_F9,
+    CANON_F11
 }
 use app.ui.native_gui_control.{
     argb_u32_to_xrgb_i64,
@@ -126,6 +135,63 @@ fn _cs_rerender(state: CsNativeState) -> CsNativeState:
     s.render_count = s.render_count + 1
     s
 
+fn _cs_live_screen_for_agent(d: CsDashboard, a: CsAgent) -> [text]:
+    var scr: [text] = []
+    if a.pane_id != "":
+        scr = pane_capture(cs_agent_smux_session(d.session, a.agent_id), a.pane_id, 80)
+    if scr.len() > 0:
+        return scr
+    [
+        "Active agent: " + a.agent_id + " [" + a.spec + "] (" + a.status + ")",
+        a.detail,
+        "Type /capabilities or a prompt and click Send."
+    ]
+
+# @allow(primitive_api)
+pub fn cs_native_state_from_dashboard(dash: CsDashboard, backend: text, demo_roster: bool) -> CsNativeState:
+    val bkd = if backend != "": backend else: "software"
+    val frame = cs_render_gui_frame(dash, CS_WIN_W, CS_WIN_H, bkd)
+    CsNativeState(
+        dash: dash,
+        backend: bkd,
+        demo_roster: demo_roster,
+        last_frame: frame,
+        running: true,
+        last_hit: "",
+        render_count: 1
+    )
+
+fn _cs_exec_gui_command(state: CsNativeState, cmd_line: text) -> CsNativeState:
+    var s = state
+    val trimmed = cmd_line.trim()
+    if trimmed == "":
+        return s
+    val (cmd_dash, action) = cs_handle_command(s.dash, trimmed)
+    if action == "quit":
+        s.running = false
+        return s
+    val (applied_dash, outcome) = cs_apply_action(cmd_dash, action)
+    val has_live_panes = pane_list(applied_dash.session).len() > 0
+    val base_dash = if has_live_panes: cs_refresh(applied_dash) else: applied_dash
+    val live_scr = if base_dash.selected >= 0 and base_dash.selected < base_dash.agents.len():
+        _cs_live_screen_for_agent(base_dash, base_dash.agents[base_dash.selected])
+    else:
+        base_dash.screen
+    val next_scr = if has_live_panes: live_scr elif action.starts_with("pane:"): base_dash.screen else: ["Sent to " + s.last_frame.selected_agent + ": " + trimmed] + base_dash.screen
+    s.dash = CsDashboard(
+        session: base_dash.session,
+        manager_status: base_dash.manager_status,
+        agents: base_dash.agents,
+        selected: base_dash.selected,
+        input: "",
+        log: base_dash.log + [outcome],
+        screen: next_scr,
+        pins: base_dash.pins,
+        mru: base_dash.mru,
+        pane_mode: base_dash.pane_mode
+    )
+    _cs_rerender(s)
+
 fn _cs_submit_input(state: CsNativeState) -> CsNativeState:
     var s = state
     val trimmed = s.dash.input.trim()
@@ -134,10 +200,9 @@ fn _cs_submit_input(state: CsNativeState) -> CsNativeState:
     if trimmed == "/quit" or trimmed == "/exit":
         s.running = false
         return s
-    var next_dash = s.dash
     if trimmed == "/capabilities":
         val lines = capability_lines(capability_rows(capability_probes_live()))
-        next_dash = CsDashboard(
+        s.dash = CsDashboard(
             session: s.dash.session,
             manager_status: s.dash.manager_status,
             agents: s.dash.agents,
@@ -146,28 +211,11 @@ fn _cs_submit_input(state: CsNativeState) -> CsNativeState:
             log: s.dash.log + ["cmd: /capabilities (" + lines.len().to_text() + " rows)"],
             screen: lines,
             pins: s.dash.pins,
-            mru: s.dash.mru
+            mru: s.dash.mru,
+            pane_mode: s.dash.pane_mode
         )
-    else:
-        val (cmd_dash, action) = cs_handle_command(s.dash, trimmed)
-        if action == "quit":
-            s.running = false
-            return s
-        val (applied_dash, outcome) = cs_apply_action(cmd_dash, action)
-        val refreshed_dash = cs_refresh(applied_dash)
-        next_dash = CsDashboard(
-            session: refreshed_dash.session,
-            manager_status: refreshed_dash.manager_status,
-            agents: refreshed_dash.agents,
-            selected: refreshed_dash.selected,
-            input: "",
-            log: refreshed_dash.log + [outcome],
-            screen: refreshed_dash.screen,
-            pins: refreshed_dash.pins,
-            mru: refreshed_dash.mru
-        )
-    s.dash = next_dash
-    _cs_rerender(s)
+        return _cs_rerender(s)
+    _cs_exec_gui_command(s, trimmed)
 
 # reason: coordinate hit-test entrypoint used by host loop and system spec
 @allow(primitive_api)
@@ -175,35 +223,49 @@ pub fn cs_native_click(state: CsNativeState, x: i64, y: i64) -> (CsNativeState, 
     var s = state
     var hit = ""
 
-    # Roster cards (sidebar_w=276 for 960x600: x=12, y=82 + i*66, w=252, h=58)
-    val ordered = cs_gui_roster_indices(s.dash)
-    var i: i64 = 0
-    while i < ordered.len() and i < 6:
-        val card_y = 82 + i * 66
-        if _cs_rect_hit(x, y, 12, card_y, 252, 58):
-            val idx = ordered[i]
-            val sel_a = s.dash.agents[idx]
-            s.dash = CsDashboard(
-                session: s.dash.session,
-                manager_status: s.dash.manager_status,
-                agents: s.dash.agents,
-                selected: idx,
-                input: s.dash.input,
-                log: s.dash.log + ["selected: " + sel_a.agent_id],
-                screen: [
-                    "Active agent: " + sel_a.agent_id + " [" + sel_a.spec + "] (" + sel_a.status + ")",
-                    sel_a.detail,
-                    "Type /capabilities or a prompt and click Send."
-                ],
-                pins: s.dash.pins,
-                mru: s.dash.mru
-            )
-            hit = "roster_card_" + i.to_text()
-            break
-        i = i + 1
+    # Top-bar Minimize button (w - 384 = 576, y = 10, w = 54, h = 28 at 960x600)
+    val min_x: i64 = (CS_WIN_W - 384) as i64
+    val max_x: i64 = (CS_WIN_W - 324) as i64
+    if _cs_rect_hit(x, y, min_x, 10, 54, 28):
+        s = _cs_exec_gui_command(s, "/min")
+        s.last_hit = "minimize_button"
+        return (s, s.last_hit)
 
-    # Composer input (290, 528, 564, 34)
-    if hit == "" and _cs_rect_hit(x, y, 290, 528, 564, 34):
+    # Top-bar Maximize button (w - 324 = 636, y = 10, w = 54, h = 28 at 960x600)
+    if _cs_rect_hit(x, y, max_x, 10, 54, 28):
+        s = _cs_exec_gui_command(s, "/max")
+        s.last_hit = "maximize_button"
+        return (s, s.last_hit)
+
+    # Roster cards (sidebar_w=276 for 960x600: x=12, y=82 + i*66, w=252, h=58)
+    if s.dash.pane_mode != "maximized":
+        val ordered = cs_gui_roster_indices(s.dash)
+        var i: i64 = 0
+        while i < ordered.len() and i < 6:
+            val card_y = 82 + i * 66
+            if _cs_rect_hit(x, y, 12, card_y, 252, 58):
+                val idx = ordered[i]
+                val sel_a = s.dash.agents[idx]
+                s.dash = CsDashboard(
+                    session: s.dash.session,
+                    manager_status: s.dash.manager_status,
+                    agents: s.dash.agents,
+                    selected: idx,
+                    input: s.dash.input,
+                    log: s.dash.log + ["selected: " + sel_a.agent_id],
+                    screen: _cs_live_screen_for_agent(s.dash, sel_a),
+                    pins: s.dash.pins,
+                    mru: s.dash.mru,
+                    pane_mode: s.dash.pane_mode
+                )
+                hit = "roster_card_" + i.to_text()
+                break
+            i = i + 1
+
+    # Composer input (14..782 when maximized, 290..854 otherwise)
+    val inp_x: i64 = if s.dash.pane_mode == "maximized": 14 else: 290
+    val inp_w: i64 = if s.dash.pane_mode == "maximized": 840 else: 564
+    if hit == "" and _cs_rect_hit(x, y, inp_x, 528, inp_w, 34):
         hit = "composer_input"
 
     # Send button (864, 528, 82, 34)
@@ -238,7 +300,8 @@ pub fn cs_native_type(state: CsNativeState, input_text: text) -> CsNativeState:
             log: s.dash.log,
             screen: s.dash.screen,
             pins: s.dash.pins,
-            mru: s.dash.mru
+            mru: s.dash.mru,
+            pane_mode: s.dash.pane_mode
         )
         return _cs_rerender(s)
     if input_text.ends_with("\n"):
@@ -252,7 +315,8 @@ pub fn cs_native_type(state: CsNativeState, input_text: text) -> CsNativeState:
             log: s.dash.log,
             screen: s.dash.screen,
             pins: s.dash.pins,
-            mru: s.dash.mru
+            mru: s.dash.mru,
+            pane_mode: s.dash.pane_mode
         )
         return _cs_submit_input(s)
     if input_text != "":
@@ -265,7 +329,8 @@ pub fn cs_native_type(state: CsNativeState, input_text: text) -> CsNativeState:
             log: s.dash.log,
             screen: s.dash.screen,
             pins: s.dash.pins,
-            mru: s.dash.mru
+            mru: s.dash.mru,
+            pane_mode: s.dash.pane_mode
         )
         return _cs_rerender(s)
     s
@@ -277,6 +342,7 @@ pub fn cs_native_snapshot_json(state: CsNativeState) -> text:
         json_kv_bool("ok", true),
         json_kv_str("app", "caret"),
         json_kv_str("session", state.dash.session),
+        json_kv_str("pane_mode", state.dash.pane_mode),
         json_kv_int("selected_index", state.dash.selected),
         json_kv_str("selected_agent", state.last_frame.selected_agent),
         json_kv_int("agent_count", state.dash.agents.len()),
@@ -355,10 +421,46 @@ fn _cs_handle_http(fd: i64, state: CsNativeState, renderer: GuiRenderer) -> CsNa
 @allow(primitive_api)
 pub fn cs_native_handle_key(state: CsNativeState, keycode: i64) -> (CsNativeState, bool):
     val canon = winit_keycode_to_canon(keycode)
-    if canon == CANON_ENTER or keycode == 13:
+    val effective = if canon != 0: canon else: keycode
+    if effective == CANON_ENTER or keycode == 13:
         return (cs_native_type(state, "enter"), true)
-    if canon == CANON_BACKSPACE or keycode == 8:
+    if effective == CANON_BACKSPACE or keycode == 8:
         return (cs_native_type(state, "backspace"), true)
+    if effective == CANON_F9:
+        return (_cs_exec_gui_command(state, "/min"), true)
+    if effective == CANON_F11:
+        return (_cs_exec_gui_command(state, "/max"), true)
+    if effective == CANON_ESCAPE:
+        if state.dash.pane_mode != "split":
+            return (_cs_exec_gui_command(state, "/restore"), true)
+        if state.dash.input != "":
+            var s = state
+            s.dash = CsDashboard(
+                session: s.dash.session,
+                manager_status: s.dash.manager_status,
+                agents: s.dash.agents,
+                selected: s.dash.selected,
+                input: "",
+                log: s.dash.log,
+                screen: s.dash.screen,
+                pins: s.dash.pins,
+                mru: s.dash.mru,
+                pane_mode: s.dash.pane_mode
+            )
+            return (_cs_rerender(s), true)
+    if effective >= CANON_F1 and effective <= CANON_F4:
+        val slot = (effective - CANON_F1 + 1).to_text()
+        return (_cs_exec_gui_command(state, "/switch " + slot), true)
+    if effective == CANON_TAB and state.dash.input == "" and state.dash.agents.len() > 0:
+        val ordered = cs_gui_roster_indices(state.dash)
+        var pos: i64 = 0
+        while pos < ordered.len():
+            if ordered[pos] == state.dash.selected:
+                break
+            pos = pos + 1
+        val next_slot = ((pos + 1) % ordered.len()) + 1
+        val target_id = state.dash.agents[ordered[next_slot - 1]].agent_id
+        return (_cs_exec_gui_command(state, "/switch " + target_id), true)
     (state, false)
 
 # reason: CLI/GUI entrypoint returns POSIX i64 exit code with port/demo flags

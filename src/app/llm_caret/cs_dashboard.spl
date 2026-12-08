@@ -70,12 +70,18 @@ fn _dash(d: CsDashboard, status: text, agents: [CsAgent], selected: i64,
         log: [text]) -> CsDashboard:
     CsDashboard(session: d.session, manager_status: status, agents: agents,
         selected: selected, input: d.input, log: log, screen: d.screen,
-        pins: d.pins, mru: d.mru)
+        pins: d.pins, mru: d.mru, pane_mode: d.pane_mode)
 
 fn _with_roster(d: CsDashboard, pins: [text], mru: [text]) -> CsDashboard:
     CsDashboard(session: d.session, manager_status: d.manager_status,
         agents: d.agents, selected: d.selected, input: d.input, log: d.log,
-        screen: d.screen, pins: pins, mru: mru)
+        screen: d.screen, pins: pins, mru: mru, pane_mode: d.pane_mode)
+
+fn _with_pane_mode(d: CsDashboard, mode: text, log_entry: text) -> CsDashboard:
+    val next_log = if log_entry != "": _logged(d, log_entry) else: d.log
+    CsDashboard(session: d.session, manager_status: d.manager_status,
+        agents: d.agents, selected: d.selected, input: d.input, log: next_log,
+        screen: d.screen, pins: d.pins, mru: d.mru, pane_mode: mode)
 
 # Indices into d.agents in display order (pinned, then MRU, then launch order).
 fn _roster_indices(d: CsDashboard) -> [i64]:
@@ -203,7 +209,9 @@ fn cs_help_text() -> text:
         "/reap            remove EVERY container on this session, any cs's (after a killed cs)",
         "/switch <n|id|query>  select an agent (fuzzy label match) and focus its pane",
         "/pin [n|id]  /unpin [n|id]   keep an agent at the top of the roster",
-        "/max             maximize the selected agent's pane",
+        "/max             maximize/restore the selected agent's pane (shortcut Ctrl+G f)",
+        "/min             minimize/collapse or restore the agent pane (shortcut Ctrl+G r)",
+        "/restore         restore the split dashboard layout (/split)",
         "/key <name>      press enter|esc|tab|space|up|down|left|right|ctrl-c in its pane",
         "/key-to <n|id|q> <key>     press a named key in a target agent's pane without switching",
         "/send <n|id|q> <text>      send a specific message/command to one agent without switching (alias /tell)",
@@ -525,7 +533,20 @@ fn cs_handle_command(d: CsDashboard, line: text) -> (CsDashboard, text):
         val target = d.agents[d.selected]
         if target.pane_id == "":
             return (d, "agent " + target.agent_id + " has no pane to maximize")
-        return (d, "pane:zoom " + target.pane_id)
+        val next_mode = if d.pane_mode == "maximized": "split" else: "maximized"
+        return (_with_pane_mode(d, next_mode, "pane mode " + next_mode), "pane:zoom " + target.pane_id)
+
+    if cmd == "/min" or cmd == "/minimize":
+        if d.selected < 0:
+            return (d, "no agent selected: /switch <n|id> before /min")
+        val target = d.agents[d.selected]
+        if target.pane_id == "":
+            return (d, "agent " + target.agent_id + " has no pane to minimize")
+        val next_mode = if d.pane_mode == "minimized": "split" else: "minimized"
+        return (_with_pane_mode(d, next_mode, "pane mode " + next_mode), "pane:minimize " + target.agent_id + " " + next_mode)
+
+    if cmd == "/restore" or cmd == "/split":
+        return (_with_pane_mode(d, "split", "pane mode split"), "pane:restore")
 
     if cmd == "/key":
         if d.selected < 0:
@@ -788,6 +809,10 @@ fn _header(d: CsDashboard, clock: text) -> text:
             running = running + 1
     var h = " cs " + d.session + " · " + d.manager_status + " · " +
         d.agents.len().to_text() + " agents · " + running.to_text() + " running"
+    if d.pane_mode == "maximized":
+        h = h + " · [MAXIMIZED]"
+    elif d.pane_mode == "minimized":
+        h = h + " · [MINIMIZED]"
     if clock != "":
         h = h + " · " + clock
     h
@@ -833,6 +858,29 @@ fn cs_frame_rows(d: CsDashboard, cols: i64, rows: i64, clock: text,
                 single = single + [_paint(line, cols, plain, false)]
             i = i + 1
         return single + [input_row]
+    if d.pane_mode == "maximized":
+        val mid_max = rows - CS_CHROME_ROWS
+        val screen_max = if remote_screen.len() > 0: _remote_screen_lines(remote_screen, mid_max) else: _screen_lines(d, mid_max)
+        var out_max: [text] = [_paint(_header(d, clock), cols, header_style, styled_out)]
+        var mi = 0
+        while mi < mid_max:
+            val right_line = if mi < screen_max.len(): screen_max[mi] else: ""
+            val cell = if styled_out and mi > 0: cs_fit_sgr(right_line, cols)
+                else: _paint(right_line, cols, title, styled_out and mi == 0)
+            out_max = out_max + [cell]
+            mi = mi + 1
+        return out_max + [_paint(CS_HELP_BAR, cols, muted, styled_out), input_row]
+    if d.pane_mode == "minimized":
+        val mid_min = rows - CS_CHROME_ROWS
+        val min_body = body + ["", "PANE  [MINIMIZED] (/restore or Ctrl+G r to restore split)"]
+        var out_min: [text] = [_paint(_header(d, clock), cols, header_style, styled_out)]
+        var ni = 0
+        while ni < mid_min:
+            val left_line = if ni + 1 < min_body.len(): min_body[ni + 1] else: ""
+            val cell_style = if _is_section(left_line) or left_line.starts_with("PANE"): title else: plain
+            out_min = out_min + [_paint(left_line, cols, cell_style, styled_out and (cell_style == title))]
+            ni = ni + 1
+        return out_min + [_paint(CS_HELP_BAR, cols, muted, styled_out), input_row]
     val left_w = _left_width(cols)
     val right_w = cols - left_w - 1
     val mid = rows - CS_CHROME_ROWS
@@ -1004,7 +1052,7 @@ fn _with_screen(d: CsDashboard) -> CsDashboard:
             screen = pane_capture_styled(sess, pane_id, CS_SCREEN_LINES)
     CsDashboard(session: d.session, manager_status: d.manager_status,
         agents: d.agents, selected: d.selected, input: d.input, log: d.log,
-        screen: screen, pins: d.pins, mru: d.mru)
+        screen: screen, pins: d.pins, mru: d.mru, pane_mode: d.pane_mode)
 
 # Cheap per-tick poll: re-captures the selected agent's screen and, on smux,
 # drains every other agent's PTY as well. A smux child's output is only read
@@ -1464,6 +1512,11 @@ fn cs_apply_action_with_subscriptions(
         if pane_zoom(target_sess, words[1]):
             return (d, "maximized pane " + words[1])
         return (d, "pane backend refused to maximize " + words[1])
+    if head == "pane:minimize":
+        val mode_label = if words.len() > 2: words[2] else: d.pane_mode
+        return (d, "pane " + words[1] + " mode=" + mode_label)
+    if head == "pane:restore":
+        return (d, "pane mode=split")
     if head.starts_with("key:"):
         # "key:<agent_id> <pane_id> <key>"
         if words.len() < 3:
