@@ -20,7 +20,7 @@ simple t32 <command> [args...]
 
 ```bash
 simple t32 sessions                          # List all sessions
-simple t32 sessions open <host> <port> <name> <arch>  # Open new session
+simple t32 sessions open <host> <port> <intercom> <arch>  # Open new session
 simple t32 sessions close <id>               # Close session
 simple t32 sessions use <id>                 # Switch active session
 simple t32 sessions detach <id>              # SYStem.Mode NoDebug, then close
@@ -29,6 +29,12 @@ simple t32 [--daemon <d>] [--session <d>/<sid>] [--core N] <cmd>   # selection f
 simple t32 help bg|daemon                    # background/daemon help topics
 simple t32 sessions info <id>                # Show session details
 ```
+
+The third `sessions open` argument is the TRACE32 **intercom** name (the RCL
+`NODE=` / InterCom peer name). It is stored as `intercom_name` on the session
+record.
+`SIMPLE_DEBUG_DAEMON` / `SIMPLE_DEBUG_SESSION` (runner task context) put the CLI
+in agent mode, where `sessions reset --yes` is refused unless a policy allows it.
 
 **Session IDs are never recycled.** An open returns `t32_<incarnation>_<seq>`
 (e.g. `t32_4242001000_3`): `seq` only advances within one `simple t32` owner
