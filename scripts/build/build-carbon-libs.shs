@@ -804,11 +804,20 @@ compute_plan_table() {
     # wave<TAB>pack<TAB>domain<TAB>kind<TAB>semver<TAB>amaj<TAB>amin<TAB>fcnt<TAB>src_sha<TAB>iface_sha<TAB>action<TAB>reason<TAB>roots<TAB>deps<TAB>spec_sha<TAB>exports_sdn
     _base_cfg_ok=0
     if [ -n "$BASE_REF" ]; then
-        if git -C "$ROOT" show "$BASE_REF:$CONFIG_REL" > "$_w/base_cfg.sdn" 2>/dev/null; then
-            parse_packs_sdn "$_w/base_cfg.sdn" > "$_w/base_raw.tsv"
-            if [ ! -s "$_w/base_raw.tsv" ] || grep -q '^BADROW' "$_w/base_raw.tsv"; then
-                fail_verdict "invalid base pack manifest at $BASE_REF"
-            fi
+        _base_commit=$(git -C "$ROOT" rev-parse --verify --end-of-options "$BASE_REF^{commit}" 2>/dev/null) ||
+            fail_verdict "invalid explicit base ref: $BASE_REF"
+        _base_paths=$(git -C "$ROOT" ls-tree -r --name-only "$_base_commit" -- "$CONFIG_REL") ||
+            fail_verdict "cannot inspect base manifest path at $BASE_REF"
+        # Initial history may legitimately predate the manifest, but a present
+        # manifest must pass the same validation as the current one.
+        if [ -n "$_base_paths" ]; then
+            [ "$_base_paths" = "$CONFIG_REL" ] ||
+                fail_verdict "invalid base manifest path at $BASE_REF"
+            git -C "$ROOT" show "$_base_commit:$CONFIG_REL" > "$_w/base_cfg.sdn" 2>/dev/null ||
+                fail_verdict "cannot read base manifest at $BASE_REF"
+            mkdir "$_w/base-validated"
+            parse_and_order_or_fail "$_w/base_cfg.sdn" "$_w/base-validated"
+            cp "$_w/base-validated/raw.tsv" "$_w/base_raw.tsv"
             if ! _rollback=$(check_pack_version_floors "$_w/base_raw.tsv" "$_w/raw.tsv"); then
                 fail_verdict "VERSION_ROLLBACK against $BASE_REF: $_rollback"
             fi
@@ -867,7 +876,7 @@ compute_plan_table() {
                 _prev_sv=$(printf '%s\n' "$_brow" | awk -F'\t' '{print $4}')
                 _prev_amaj=$(printf '%s\n' "$_brow" | awk -F'\t' '{print $5}')
                 _broots=$(printf '%s\n' "$_brow" | awk -F'\t' '{print $7}')
-                _bdig=$(compute_pack_digests_git "$ROOT" "$BASE_REF" "$_broots" "$_w")
+                _bdig=$(compute_pack_digests_git "$ROOT" "$_base_commit" "$_broots" "$_w")
                 _prev_src=$(printf '%s\n' "$_bdig" | awk -F'\t' '{print $2}')
                 _prev_iface=$(printf '%s\n' "$_bdig" | awk -F'\t' '{print $3}')
                 _prev_spec=$(printf '%s\n' "$_bdig" | awk -F'\t' '{print $4}')
@@ -1558,6 +1567,31 @@ EOF
     fi
     printf '%s\n' "$_vf" | grep -q 'VERSION_ROLLBACK.*simple_common: semver 1.0.0 -> 0.9.9' || fail_verdict "selftest wrong rollback verdict: $_vf"
     cp "$_t/initial-packs.sdn" "$_r/config/build/carbon_lib_packs.sdn"
+    if _vf=$(sh "$0" --check-versions --root "$_r" --base missing-floor-ref 2>&1); then
+        fail_verdict "selftest invalid explicit base passed: $_vf"
+    fi
+    printf '%s\n' "$_vf" | grep -q 'invalid explicit base ref' || fail_verdict "selftest invalid base verdict: $_vf"
+
+    _floor_repo="$_t/floor-repo"
+    cp -R "$_r" "$_floor_repo"
+    grep '^    simple_common,' "$_t/initial-packs.sdn" >> "$_floor_repo/config/build/carbon_lib_packs.sdn"
+    git -C "$_floor_repo" add -f config/build/carbon_lib_packs.sdn
+    git -C "$_floor_repo" commit -q -m 'duplicate base row fixture'
+    _dup_base=$(git -C "$_floor_repo" rev-parse HEAD)
+    cp "$_t/initial-packs.sdn" "$_floor_repo/config/build/carbon_lib_packs.sdn"
+    sed -i 's/simple_common, common, library, 1.0.0/simple_common, common, library, invalid/' "$_floor_repo/config/build/carbon_lib_packs.sdn"
+    git -C "$_floor_repo" add -f config/build/carbon_lib_packs.sdn
+    git -C "$_floor_repo" commit -q -m 'invalid base version fixture'
+    _invalid_base=$(git -C "$_floor_repo" rev-parse HEAD)
+    cp "$_t/initial-packs.sdn" "$_floor_repo/config/build/carbon_lib_packs.sdn"
+    if _vf=$(sh "$0" --check-versions --root "$_floor_repo" --base "$_dup_base" 2>&1); then
+        fail_verdict "selftest duplicate base passed: $_vf"
+    fi
+    printf '%s\n' "$_vf" | grep -q 'duplicate pack name' || fail_verdict "selftest duplicate base verdict: $_vf"
+    if _vf=$(sh "$0" --check-versions --root "$_floor_repo" --base "$_invalid_base" 2>&1); then
+        fail_verdict "selftest invalid base version passed: $_vf"
+    fi
+    printf '%s\n' "$_vf" | grep -q 'invalid semver' || fail_verdict "selftest invalid version verdict: $_vf"
 
     # Numeric/prerelease and ABI ordering independent of unchanged sources.
     printf 'p\tcommon\tlibrary\t1.2.0-beta.10\t1\t2\troot\tnone\n' > "$_t/floor.tsv"

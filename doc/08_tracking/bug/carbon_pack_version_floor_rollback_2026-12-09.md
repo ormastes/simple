@@ -26,10 +26,12 @@ could pass. Validate the requested explicit Git base manifest before any
 plan/build work: semver precedence (numeric core and prerelease) and ABI
 major/minor must not decrease for retained pack IDs. ABI major advancement
 may reset minor. Keep the existing interface-change checks in addition.
-New pack IDs have no previous floor. An absent base manifest retains the
-existing initial-history behavior; a present invalid/empty base fails.
+New pack IDs have no previous floor. A valid explicit base commit predating the manifest retains the existing
+initial-history behavior; an invalid/missing ref or invalid present manifest
+fails. The base commit is resolved once for both floors and source digests.
 
 The executable selftest adds an unchanged-source Git rollback negative case,
 numeric prerelease reversal and ABI-minor reversal, stable advancement,
-ABI-major reset, and stable-to-prerelease reversal. The exact previous
+ABI-major reset, stable-to-prerelease reversal, invalid explicit ref, duplicate
+base row and invalid base semver. The exact previous
 protected manifest is the historical floor for checking the repair.
