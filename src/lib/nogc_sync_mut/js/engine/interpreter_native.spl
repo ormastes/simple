@@ -32,6 +32,8 @@ use std.js.node.buffer_module.{buffer_byteLength, NodeBuffer}
 use std.js.node.process_module.{process_cwd, process_exit}
 use std.js.node.os_module.{os_platform, os_arch, os_type, os_release, os_homedir, os_tmpdir, os_endianness, os_eol}
 use std.js.node.crypto_module.{crypto_normalize_algorithm, crypto_hash_digest_text}
+use std.common.encoding.codec.{whatwg_encoding_from_label, decode_windows1252}
+use std.common.encoding.utf16.{utf16_decode_stream}
 use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter, PendingAsyncRequest, PendingPromiseTask, PromiseHandlerRecord, PromiseHandlerRegistration, PendingTimerTask, js_timer_deadline_ms}
 use std.nogc_sync_mut.js.engine.interpreter.{filter_response_headers_for_script, parse_non_negative_i64_text, text_equals_exact, _simple_fetch_state, _simple_fetch_value}
 use std.nogc_sync_mut.js.wasm.wasm_module.{WASM_EXT_FUNC, WASM_EXT_GLOBAL, WASM_T_I32, WASM_T_I64, WASM_T_F32, WASM_T_F64, wasm_valtype_name}
@@ -5258,7 +5260,7 @@ impl JsInterpreter:
         JsValue.Object(id: obj_id)
 
     me _native_text_decoder(arg_vals: [JsValue]) -> JsValue:
-        val encoding = "utf-8"
+        var encoding = "utf-8"
         var fatal = false
         var ignore_bom = false
         if arg_vals.len() > 0:
@@ -5266,11 +5268,13 @@ impl JsInterpreter:
                 JsValue.Undefined:
                     pass_dn
                 _:
-                    # ponytail: only the WHATWG UTF-8 labels are decodable here;
-                    # other valid labels (latin1, utf-16le, ...) throw too (TODO 627).
-                    val clean = js_to_string(arg_vals[0]).trim().lower()
-                    if not (clean == "utf-8" or clean == "utf8" or clean == "unicode-1-1-utf-8" or clean == "unicode11utf8" or clean == "unicode20utf8" or clean == "x-unicode20utf8"):
-                        return self._native_throw_error("RangeError", "The \"{clean}\" encoding is not supported")
+                    val label = js_to_string(arg_vals[0])
+                    match whatwg_encoding_from_label(label):
+                        Some(canon):
+                            encoding = canon
+                        nil:
+                            val clean = label.trim().lower()
+                            return self._native_throw_error("RangeError", "The \"{clean}\" encoding is not supported")
         if arg_vals.len() > 1:
             val options_id = _get_obj_id(arg_vals[1])
             if options_id >= 0:
@@ -5283,6 +5287,7 @@ impl JsInterpreter:
         self.object_store.append_slot(obj_id, "fatal", JsValue.Boolean(v: fatal))
         self.object_store.append_slot(obj_id, "ignoreBOM", JsValue.Boolean(v: ignore_bom))
         self.object_store.append_hidden_slot(obj_id, "__simple_text_decoder", JsValue.Boolean(v: true))
+        self.object_store.append_hidden_slot(obj_id, "__simple_td_encoding", JsValue.String(v: encoding))
         self.object_store.append_hidden_slot(obj_id, "__simple_td_pending", JsValue.String(v: ""))
         self.object_store.append_hidden_slot(obj_id, "__simple_td_bom_seen", JsValue.Boolean(v: false))
         if proto_id >= 0:
@@ -5303,6 +5308,7 @@ impl JsInterpreter:
             _: JsValue.Object(id: self.create_object())
 
     me _native_text_decoder_decode(this_val: JsValue, arg_vals: [JsValue]) -> JsValue:
+        var encoding = "utf-8"
         var fatal = false
         var ignore_bom = false
         var stream = false
@@ -5310,6 +5316,15 @@ impl JsInterpreter:
         var pending_bytes: [i64] = []
         val self_id = _get_obj_id(this_val)
         if self_id >= 0:
+            match self.get_object_property(self_id, "__simple_td_encoding"):
+                JsValue.String(enc):
+                    encoding = enc
+                _:
+                    match self.get_object_property(self_id, "encoding"):
+                        JsValue.String(enc):
+                            encoding = enc
+                        _:
+                            pass_dn
             fatal = to_boolean(self.get_object_property(self_id, "fatal"))
             ignore_bom = to_boolean(self.get_object_property(self_id, "ignoreBOM"))
             bom_seen = to_boolean(self.get_object_property(self_id, "__simple_td_bom_seen"))
@@ -5337,15 +5352,29 @@ impl JsInterpreter:
             for b in input_bytes:
                 bytes.push(b)
         var start = 0
-        if not ignore_bom and not bom_seen and bytes.len() >= 3 and bytes[0] == 239 and bytes[1] == 187 and bytes[2] == 191:
-            start = 3
-            bom_seen = true
-        val decoded = self._native_utf8_decode_stream(bytes, start, stream)
+        if not ignore_bom and not bom_seen:
+            if encoding == "utf-8" and bytes.len() >= 3 and bytes[0] == 239 and bytes[1] == 187 and bytes[2] == 191:
+                start = 3
+                bom_seen = true
+            elif encoding == "utf-16le" and bytes.len() >= 2 and bytes[0] == 255 and bytes[1] == 254:
+                start = 2
+                bom_seen = true
+            elif encoding == "utf-16be" and bytes.len() >= 2 and bytes[0] == 254 and bytes[1] == 255:
+                start = 2
+                bom_seen = true
+        val decoded = if encoding == "windows-1252":
+            (decode_windows1252(bytes), false, [])
+        elif encoding == "utf-16le":
+            utf16_decode_stream(bytes, start, false, stream)
+        elif encoding == "utf-16be":
+            utf16_decode_stream(bytes, start, true, stream)
+        else:
+            self._native_utf8_decode_stream(bytes, start, stream)
         if fatal and decoded.1:
             if self_id >= 0:
                 self._set_hidden_property(self_id, "__simple_td_pending", JsValue.String(v: ""))
                 self._set_hidden_property(self_id, "__simple_td_bom_seen", JsValue.Boolean(v: false))
-            return self._native_throw_error("TypeError", "The encoded data was not valid for encoding utf-8")
+            return self._native_throw_error("TypeError", "The encoded data was not valid for encoding {encoding}")
         if self_id >= 0:
             if stream:
                 var pending_text = ""

@@ -174,13 +174,17 @@ fn _coff_output_section_name(name: text) -> Result<text, text>:
     val base = groups[0]
     if base == ".rdata" or base == ".00cfg" or base == ".CRT" or base == ".gfids":
         return Ok(".rdata")
+    if name.starts_with(".debug_"):
+        if name.contains("$") and base.byte_len() > 0:
+            return Ok(base)
+        return Ok(name)
     if name.contains("$") and base.byte_len() > 0 and base.byte_len() <= 8:
         return Ok(base)
     if name.byte_len() > 0 and name.byte_len() <= 8: return Ok(name)
     Err("COFF section name '{name}' cannot be represented in a PE section header")
 
 fn _coff_output_section_rank(name: text) -> i64:
-    """Canonical lld PE section order: `.text`, `.rdata`, `.data`, metadata, `.bss`."""
+    """Canonical lld PE section order: `.text`, `.rdata`, `.data`, metadata, `.bss`, debug."""
     if name == ".text": return 0
     if name == ".rdata": return 1
     if name == ".data": return 2
@@ -189,6 +193,7 @@ fn _coff_output_section_rank(name: text) -> i64:
     if name == ".eh_fram": return 5
     if name == ".tls": return 6
     if name == ".bss": return 8
+    if name.starts_with(".debug_"): return 9
     7
 
 fn _coff_table_subsection_key(tag: text, table: text, name: text) -> text:
@@ -234,16 +239,19 @@ fn _coff_section_alignment(section: CoffSection) -> Result<i64, text>:
     if encoded <= 1: return Ok(1)
     Ok(1 << (encoded - 1))
 
-fn _coff_section_is_image_input(section: CoffSection) -> bool:
+fn _coff_section_is_image_input(section: CoffSection, strip_debug: bool) -> bool:
     if (section.characteristics &
             (COFF_SECTION_LNK_REMOVE | COFF_SECTION_LNK_INFO)) != 0:
         return false
     # CodeView type/symbol streams are linker inputs used to construct a PDB;
-    # they are not PE image sections. `debug=true` remains rejected until the
-    # internal linker owns PDB/debug-directory production.
-    # DWARF `.debug_*` sections (mingw/clang objects) are likewise not loaded;
-    # they are dropped as with `-s` until the linker emits long-name debug sections.
-    not section.name.starts_with(".debug$") and not section.name.starts_with(".debug_")
+    # they are never PE image sections.
+    if section.name.starts_with(".debug$"):
+        return false
+    # DWARF `.debug_*` sections and `.buildid` are stripped when `strip_debug`
+    # is true (default) and emitted into the PE image when `strip_debug` is false.
+    if strip_debug and (section.name.starts_with(".debug_") or section.name == ".buildid"):
+        return false
+    true
 
 fn _coff_gc_target_indexed(objects: [CoffObject], accepted: [[bool]],
         source_object: i64, symbol: CoffSymbol,
@@ -521,7 +529,8 @@ fn _coff_layout_sections(objects: [CoffObject],
         section_alignment: i64, gc_sections: bool,
         icf_sections: bool, roots: [text],
         aliases: {text: text}, machine: i64,
-        selected_imports: [CoffImportObject]) -> Result<_CoffImageLayout, text>:
+        selected_imports: [CoffImportObject],
+        strip_debug: bool) -> Result<_CoffImageLayout, text>:
     var result: [[i64]] = []
     var accepted: [[bool]] = []
     for object in objects:
@@ -530,7 +539,7 @@ fn _coff_layout_sections(objects: [CoffObject],
         for section in object.sections:
             object_rvas = object_rvas.push(0)
             object_accepted = object_accepted.push(
-                _coff_section_is_image_input(section))
+                _coff_section_is_image_input(section, strip_debug))
         result = result.push(object_rvas)
         accepted = accepted.push(object_accepted)
 
@@ -1702,7 +1711,7 @@ fn _coff_root_defines(roots: [CoffObject], name: text) -> bool:
 fn _coff_objects_have_tls_section(objects: [CoffObject]) -> bool:
     for object in objects:
         for section in object.sections:
-            if _coff_section_is_image_input(section) and
+            if _coff_section_is_image_input(section, true) and
                     (section.name == ".tls" or section.name.starts_with(".tls$")):
                 return true
     false
@@ -2014,6 +2023,12 @@ fn coff_link_i386(request: CoffLinkRequest) -> Result<[u8], text>:
     """Link i386 COFF objects and libraries into a PE32 console executable."""
     coff_link_i386_retained(request, [])
 
+fn coff_link_i386_debug(request: CoffLinkRequest, strip_debug: bool) -> Result<[u8], text>:
+    """Link i386 COFF objects with explicit keep/strip policy for DWARF `.debug_*` and `.buildid`."""
+    var policy = _coff_i386_default_policy()
+    policy.strip_debug = strip_debug
+    coff_link_i386_retained_policy(request, [], policy)
+
 fn coff_link_i386_retained(request: CoffLinkRequest,
         retained_symbols: [text]) -> Result<[u8], text>:
     """Link i386 with `/INCLUDE`-style archive roots."""
@@ -2256,7 +2271,7 @@ fn _coff_link_retained(request: CoffLinkRequest,
             gc_roots.push(special_name)
     val layout_result = _coff_layout_sections(
         objects, policy.section_alignment, gc_sections, icf_sections,
-        gc_roots, aliases, machine, selected.imports)
+        gc_roots, aliases, machine, selected.imports, policy.strip_debug)
     if layout_result.is_err(): return Err(layout_result.unwrap_err())
     val layout = layout_result.unwrap()
     val rvas = layout.rvas
@@ -2437,17 +2452,18 @@ fn _coff_link_retained(request: CoffLinkRequest,
                 val patched_result = _coff_patch(patched, relocation.virtual_address, value.width, value.value)
                 if patched_result.is_err(): return Err(patched_result.unwrap_err())
                 patched = patched_result.unwrap()
-                if machine == COFF_MACHINE_AMD64 and
+                val is_discardable_debug = (section.characteristics & 0x02000000) != 0 and section.name.starts_with(".debug_")
+                if not is_discardable_debug and machine == COFF_MACHINE_AMD64 and
                         relocation.relocation_type == COFF_REL_AMD64_ADDR64 and
                         not resolved_address.absolute:
                     section_base_relocations = section_base_relocations.push(
                         rvas[oi][si] + relocation.virtual_address)
-                if machine == COFF_MACHINE_ARM64 and
+                if not is_discardable_debug and machine == COFF_MACHINE_ARM64 and
                         relocation.relocation_type == COFF_REL_ARM64_ADDR64 and
                         not resolved_address.absolute:
                     section_base_relocations = section_base_relocations.push(
                         rvas[oi][si] + relocation.virtual_address)
-                if machine == COFF_MACHINE_I386 and
+                if not is_discardable_debug and machine == COFF_MACHINE_I386 and
                         relocation.relocation_type == COFF_REL_I386_DIR32 and
                         not resolved_address.absolute:
                     section_base_relocations = section_base_relocations.push(
@@ -2571,7 +2587,7 @@ export coff_link_amd64_retained_image_policy_options
 export coff_link_arm64_retained_image_policy_options
 export coff_link_amd64_retained_image_policy_full
 export coff_link_arm64_retained_image_policy_full
-export coff_link_i386, coff_link_i386_retained, coff_link_i386_retained_policy
+export coff_link_i386, coff_link_i386_debug, coff_link_i386_retained, coff_link_i386_retained_policy
 export coff_link_i386_retained_image_policy, coff_link_i386_retained_image_policy_gc
 export coff_link_i386_retained_image_policy_opt, coff_link_i386_retained_image_policy_options
 export coff_link_i386_retained_image_policy_full, coff_link_i386_default_libraries
