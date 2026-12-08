@@ -11,6 +11,6 @@ the explicit worker prefix reaches the inherited policy gate instead.
 
 Repair: preserve the canonical worker prefix and typed handoff for nested
 children, select the distinct parse target, and dispatch a single final file
-worker role only after inherited authority validation. Malformed or duplicate
+worker role only after inherited authority validation. Malformed, duplicate and mixed child/file
 roles fail closed. Acceptance requires a real installed compiler CLI and
 test runner build with module verdicts, not merely a routing diagnostic.
