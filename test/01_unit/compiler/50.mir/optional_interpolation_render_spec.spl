@@ -52,6 +52,8 @@ use compiler.common.driver_core_types.{driver_core_compile_options_default}
 use compiler.driver.driver_mir_target.{driver_mir_target_context}
 use compiler.backend.backend_types.{Value, BackendResult, BackendError}
 use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.hir.hir_types.{HirType, HirTypeKind}
+use compiler.common.diagnostics.span.{Span}
 
 struct InterpShape:
     callees: [text]
@@ -406,6 +408,21 @@ val PAY = "enum Pay:\n    Ch(c: char)\n    Opt(o: i64?)\n    Arr(xs: [i64])\n   
 # boxed narrow ints, a packed or boxed f64, a tagged bool, a byte array, and
 # nested arrays of those.
 val ARRS = "enum Arrs:\n    F(xs: [f64])\n    B(bs: [bool])\n    I(ns: [i32])\n    N(ns: [[i64]])\n    U(bs: [u8])\n"
+# Generic payload slots (TODO 1007 a): a `T` slot is stored raw per
+# instantiation, so each instantiation gets its own render function.
+val HOLD = "enum Hold<T>:\n    Full(v: T)\n    Empty\n"
+val PAIR = "enum Pair<A, B>:\n    P(a: A, b: B)\n"
+val WRAP = "enum Wrap<T>:\n    W(h: Hold<T>)\n"
+
+fn array_slot_self_describing(element: HirTypeKind) -> bool:
+    """enum_payload_array_self_describing_v1 of `[element]`, asked directly
+    (a 128-bit int has no source spelling: `i128` resolves to i64)."""
+    val parsed = parse_full_frontend("fn f() -> i64:\n    0\n", "testdata/arr_slot.spl", "arr_slot", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("testdata/arr_slot.spl")
+    val hir = hir_lowering.lower_module(parsed)
+    var lowering = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val elem = HirType(kind: element, span: Span.empty())
+    lowering.enum_payload_array_self_describing_v1(HirType(kind: HirTypeKind.Array(elem, None), span: Span.empty()))
 
 describe "native enum Optional interpolation (TODO 889)":
     it "renders a Color? parameter bare as its variant":
@@ -497,6 +514,42 @@ describe "native enum Optional interpolation (TODO 889)":
         expect(s.errors).to_equal(0)
         expect(count_of(s.helper_strings, "<?>")).to_equal(2)
         expect(count_of(s.helper_callees, "rt_to_string")).to_equal(0)
+
+    it "keeps a wider-than-64-bit int array slot on <?> (no lossless box)":
+        expect(array_slot_self_describing(HirTypeKind.Int(64, true))).to_equal(true)
+        expect(array_slot_self_describing(HirTypeKind.Int(32, false))).to_equal(true)
+        expect(array_slot_self_describing(HirTypeKind.Int(64, false))).to_equal(false)
+        expect(array_slot_self_describing(HirTypeKind.Int(128, true))).to_equal(false)
+        expect(array_slot_self_describing(HirTypeKind.Int(128, false))).to_equal(false)
+
+    it "renders a generic T payload slot through one render function per instantiation (TODO 1007 a)":
+        val s = shape_of(HOLD + "fn f(a: Hold<i64>, b: Hold<text>) -> text:\n    \"{{a}} {{b}}\"\n")
+        expect(s.errors).to_equal(0)
+        expect(s.helpers.len()).to_equal(2)
+        expect(helper_calls(s.callees)).to_equal(2)
+        expect(count_of(s.helper_strings, "<?>")).to_equal(0)
+        expect(count_of(s.helper_strings, "Hold::Full(")).to_equal(2)
+        expect(count_of(s.helper_callees, "rt_raw_i64_to_string")).to_equal(1)
+
+    it "renders a two-slot generic payload by its instantiated slot types":
+        val s = shape_of(PAIR + "fn f(p: Pair<f64, bool>) -> text:\n    \"{{p}}\"\n")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.helper_strings, "<?>")).to_equal(0)
+        expect(count_of(s.helper_callees, "rt_raw_f64_to_string")).to_equal(1)
+        expect(count_of(s.helper_callees, "rt_raw_bool_to_string")).to_equal(1)
+
+    it "carries the instantiation into a nested generic enum slot":
+        val s = shape_of(HOLD + WRAP + "fn f(w: Wrap<i64>) -> text:\n    \"{{w}}\"\n")
+        expect(s.errors).to_equal(0)
+        expect(s.helpers.len()).to_equal(2)
+        expect(count_of(s.helper_strings, "<?>")).to_equal(0)
+        expect(count_of(s.helper_callees, "rt_raw_i64_to_string")).to_equal(1)
+
+    it "keeps an array-instantiated T slot on <?> (collection instantiations not decoded)":
+        val s = shape_of(HOLD + "fn f(h: Hold<[i64]>) -> text:\n    \"{{h}}\"\n")
+        expect(s.errors).to_equal(0)
+        expect(s.helpers.len()).to_equal(1)
+        expect(count_of(s.helper_strings, "<?>")).to_equal(1)
 
     it "leaves a spelled-out Option<i64> on the integer Option render":
         val s = shape_of("fn f(x: Option<i64>) -> text:\n    \"x={{x}}\"\n")
