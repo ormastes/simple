@@ -1,5 +1,15 @@
 #include <stdint.h>
 
+/* Emit weak twins when inlined into runtime.c via SIMPLE_RETAINED_PRIVATE_CREDENTIAL_IMPLEMENTATION
+ * so standalone runtime.c links still resolve all six symbols while multi-TU hosted bundles
+ * (which also compile this file as its own TU) bind the standalone TU's strong owner without
+ * Mach-O duplicate-symbol errors. */
+#if defined(SIMPLE_RETAINED_PRIVATE_CREDENTIAL_IMPLEMENTATION) && (defined(__APPLE__) || defined(__ELF__))
+#define SPL_RETAINED_PRIVATE_CREDENTIAL_TWIN __attribute__((weak))
+#else
+#define SPL_RETAINED_PRIVATE_CREDENTIAL_TWIN
+#endif
+
 #if defined(__linux__)
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -195,6 +205,7 @@ static int rpc_random_v1(uint8_t *bytes,size_t n) {
     (void)bytes; (void)n; return 0;
 #endif
 }
+SPL_RETAINED_PRIVATE_CREDENTIAL_TWIN
 int64_t rt_retained_private_credential_open_v1(int64_t address,int64_t length) {
     if (!address || length<2 || length>4095) return RPC_ARGUMENT;
     char path[4096]; memcpy(path,(const void *)(intptr_t)address,(size_t)length); path[length]=0;
@@ -238,16 +249,19 @@ int64_t rt_retained_private_credential_open_v1(int64_t address,int64_t length) {
 done:;
     int64_t token=o->token; pthread_mutex_unlock(&simple_private_credentials_lock_v1); return token;
 }
+SPL_RETAINED_PRIVATE_CREDENTIAL_TWIN
 int64_t rt_retained_private_credential_state_v1(int64_t token) {
     int locked=rpc_lock_v1(); if (locked) return locked;
     SimplePrivateCredentialV1 *o=rpc_find_v1(token); int64_t result=o?o->phase:RPC_STALE;
     pthread_mutex_unlock(&simple_private_credentials_lock_v1); return result;
 }
+SPL_RETAINED_PRIVATE_CREDENTIAL_TWIN
 int64_t rt_retained_private_credential_error_v1(int64_t token) {
     int locked=rpc_lock_v1(); if (locked) return locked;
     SimplePrivateCredentialV1 *o=rpc_find_v1(token); int64_t result=o?o->error:RPC_STALE;
     pthread_mutex_unlock(&simple_private_credentials_lock_v1); return result;
 }
+SPL_RETAINED_PRIVATE_CREDENTIAL_TWIN
 int64_t rt_retained_private_credential_read_v1(int64_t token,int64_t address,int64_t capacity) {
     if (!address || capacity<512) return RPC_ARGUMENT;
     int locked=rpc_lock_v1(); if (locked) return locked;
@@ -259,6 +273,7 @@ int64_t rt_retained_private_credential_read_v1(int64_t token,int64_t address,int
     }
     pthread_mutex_unlock(&simple_private_credentials_lock_v1); return result;
 }
+SPL_RETAINED_PRIVATE_CREDENTIAL_TWIN
 int64_t rt_retained_private_credential_publish_v1(int64_t token,int64_t initial,int64_t initial_length,int64_t ready,int64_t ready_length) {
     int locked=rpc_lock_v1(); if (locked) return locked;
     SimplePrivateCredentialV1 *o=rpc_find_v1(token); int64_t result=RPC_STALE;
@@ -310,6 +325,7 @@ int64_t rt_retained_private_credential_publish_v1(int64_t token,int64_t initial,
 failed: o->error=result;
 end: pthread_mutex_unlock(&simple_private_credentials_lock_v1); return result;
 }
+SPL_RETAINED_PRIVATE_CREDENTIAL_TWIN
 int64_t rt_retained_private_credential_close_v1(int64_t token) {
     int locked=rpc_lock_v1(); if (locked) return locked;
     SimplePrivateCredentialV1 *o=rpc_find_v1(token); int64_t result=RPC_STALE;
@@ -329,10 +345,16 @@ int64_t rt_retained_private_credential_close_v1(int64_t token) {
 end: pthread_mutex_unlock(&simple_private_credentials_lock_v1); return result;
 }
 #else
+SPL_RETAINED_PRIVATE_CREDENTIAL_TWIN
 int64_t rt_retained_private_credential_open_v1(int64_t a,int64_t b) { (void)a;(void)b;return -1; }
+SPL_RETAINED_PRIVATE_CREDENTIAL_TWIN
 int64_t rt_retained_private_credential_state_v1(int64_t a) { (void)a;return -1; }
+SPL_RETAINED_PRIVATE_CREDENTIAL_TWIN
 int64_t rt_retained_private_credential_error_v1(int64_t a) { (void)a;return -1; }
+SPL_RETAINED_PRIVATE_CREDENTIAL_TWIN
 int64_t rt_retained_private_credential_read_v1(int64_t a,int64_t b,int64_t c) { (void)a;(void)b;(void)c;return -1; }
+SPL_RETAINED_PRIVATE_CREDENTIAL_TWIN
 int64_t rt_retained_private_credential_publish_v1(int64_t a,int64_t b,int64_t c,int64_t d,int64_t e) { (void)a;(void)b;(void)c;(void)d;(void)e;return -1; }
+SPL_RETAINED_PRIVATE_CREDENTIAL_TWIN
 int64_t rt_retained_private_credential_close_v1(int64_t a) { (void)a;return -1; }
 #endif
