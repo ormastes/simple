@@ -28,5 +28,11 @@ LLVM native build: 1,743 compiled, 0 cached, 0 failed; compile 535.3 s,
 link 32.8 s. Stage 2 sanity returned pass; receiver and positional
 Stage 3 route checks returned PASS. Admitted compiler SHA-256:
 bccfa45a5d8914cb2d7213ac44c2316c340f5411b0fbfd78dbb989fa3791e9d8.
-The phase verification matrix is running. No installed regression PASS
-or Phase 3/4 qualification is claimed.
+The subsequent compiler CLI / runner matrix stopped at a distinct worker
+argv-routing failure (bare --entry dispatch, no MIR verdict). No installed
+regression PASS or Phase 3/4 qualification is claimed.
+
+Astra reviewed the exact two repair files against the admitted historical
+source and found no P0/P1. A second native build from the subsequent
+worker-route repair pin 5662ddc79fe also compiled 1,743 modules with zero
+failures (549.9 s compile, 37.5 s link); its separate admission is pending.
