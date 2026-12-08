@@ -1,6 +1,6 @@
 # Seed interpreter skips `defer` when an Err propagates by `?` (2026-11-30)
 
-Status: FIX_IMPLEMENTED_VERIFICATION_PENDING. Seed interpreter `block_exec.rs` unwind/defer fix verified in cargo tests (22/22); awaiting deployed Rust seed rebuild. (Found while adding a nesting counter to the web JS engine.)
+Status: wait-verify — Seed interpreter `block_exec.rs` unwind/defer fix verified in cargo tests (22/22); awaiting deployed Rust seed rebuild. (Found while adding a nesting counter to the web JS engine.)
 
 ## Symptom
 
@@ -48,3 +48,11 @@ aborted anyway, so the next script starts clean.
 
 A `?` early return runs the frame's `defer` blocks, the same as an explicit
 `return`.
+
+## 2026-12-08 ARM64 Linux verification (A2-V8)
+
+- **Status:** `wait-verify`
+- Executed against deployed Rust seed `bin/local/simple` (`f900ca27a82`, built 2026-12-05 prior to 2026-12-07 `block_exec.rs` fix):
+  - `test/01_unit/compiler/interpreter/defer_question_mark_repro_spec.spl` (`--mode=interpreter`): 0/1 FAIL (`expected 3 to equal 0`)
+  - `test/01_unit/compiler/interpreter/defer_question_mark_prevention_spec.spl` (`--mode=interpreter`): 0/1 FAIL
+- Still awaiting deployed Rust seed rebuild and spec re-verification.

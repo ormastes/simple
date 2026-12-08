@@ -1,7 +1,7 @@
 # SCI launcher policy projection lacks authoritative owner APIs
 
 Date: 2026-08-14
-Status: Open; launcher adapter fails closed
+Status: wait-verify (2026-12-08 ARM64 host specs pass; QEMU/baremetal verification pending)
 
 ## Impact
 
@@ -106,3 +106,16 @@ wired because it retires built-in apps, which the sequential adapter does not.
   ```sh
   sh scripts/check/check-simpleos-wm-fullscreen-evidence.shs
   ```
+
+## 2026-12-08 ARM64 Linux fix & verification (A2-V8)
+
+- **Status:** `wait-verify`
+- Fixed duplicate struct declarations (`ManifestTarget`, `ManifestResourceLimits`, `ManifestArgument`, `ManifestPreload`, `ManifestCheck`, `SimpleArtifactManifest`) in `src/os/kernel/loader/artifact_manifest.spl` that collided with `export use std.common.contracts.execution.simpleos_executable_v1.{...}` and caused `ambiguous call to manifest_project_scoped_capabilities_v1`.
+- Host specs PASS (`--mode=interpreter`):
+  - `test/01_unit/os/kernel_bf9/bf9_sci_launcher_policy_projection_spec.spl`: 3/3 PASS
+  - `test/01_unit/os/services/launcher/launcher_scoped_cap_atomic_catalog_spec.spl`: 3/3 PASS
+  - `test/01_unit/os/services/launcher/launcher_scoped_cap_atomic_prevention_spec.spl`: 3/3 PASS
+  - `test/01_unit/os/services/launcher/launcher_composition_spec.spl`: 8/8 PASS
+  - `test/01_unit/os/kernel/loader/artifact_manifest_spec.spl`: 31/31 PASS
+  - `test/01_unit/os/kernel/loader/artifact_manifest_trust_anchor_spec.spl`: 3/3 PASS
+- Still gated on SimpleOS QEMU/baremetal `sh scripts/check/check-simpleos-wm-fullscreen-evidence.shs`.

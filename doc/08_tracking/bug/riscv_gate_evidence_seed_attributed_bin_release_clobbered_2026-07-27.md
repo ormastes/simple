@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** fix-implemented-verification-pending — 2026-11-26 BF-7 wired fail-closed
+**Status:** wait-verify — 2026-11-26 BF-7 wired fail-closed
   `require_self_hosted` guards + `--self-test` into RISC-V evidence gates so Rust-seed
   `bin/simple` can no longer produce attributed PASS verdicts; Linux whole-compiler
   bootstrap + live self-hosted gate re-run still pending. (Header was BLOCKED 2026-11-11
@@ -175,3 +175,13 @@ Disposition: BLOCKED. Header flipped open → BLOCKED 2026-11-11 (lane p3-seedA)
   sh scripts/check/check-riscv-budget-evidence.shs
   sh scripts/check/check-riscv-product-level-evidence.shs
   ```
+
+## 2026-12-08 ARM64 Linux verification (A2-V8)
+
+- **Status:** `wait-verify`
+- `sh scripts/check/check-riscv-budget-evidence.shs --self-test`: PASS (`STATUS: PASS riscv-budget-evidence self-test`).
+- `sh scripts/check/check-riscv-product-level-evidence.shs --self-test`: PASS (`STATUS: PASS riscv-product-level-evidence self-test`).
+- `sh scripts/check/check-riscv-hardware-gates.shs --selftest`: PASS (`6 selftest fixture(s) checked`).
+- `test/01_unit/hardware/riscv_bf7_rtl_and_kv260_contract_spec.spl`: 4/4 PASS (`--mode=interpreter`).
+- `test/01_unit/os/riscv_bf7/riscv_bf7_firmware_and_gates_spec.spl`: 3/4 passed (crypto helper step requires `clang` or `CLANG_BIN=gcc`).
+- Still gated on Linux whole-compiler bootstrap and live self-hosted RISC-V gate execution.

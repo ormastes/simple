@@ -1,7 +1,7 @@
 # Positional `{K: V}` enum payload is read as a named field
 
 - id: positional_brace_dict_payload_parsed_as_struct_field_2026_10_20
-- status: open (workaround active)
+- status: wait-verify (ARM64 HIR/MIR specs pass; Stage 3 native rebuild+run pending)
 - found: 2026-10-20, phase-3 MIR residue (enum_payload cluster), producer6 1622d7c0c7a
 
 ## Failure
@@ -115,3 +115,11 @@ source change was needed.
 
 Status stays with the claim lifecycle (`bug-claim.shs done` after the PR
 merges).
+
+## 2026-12-08 ARM64 Linux verification (A2-V8)
+
+- **Status:** `wait-verify`
+- `test/01_unit/compiler/20.hir/bootstrap_regressions/positional_payload_brace_dict_spec.spl`: 9/9 PASS (`--mode=interpreter`)
+- `test/01_unit/compiler/20.hir/bootstrap_regressions/positional_payload_spelling_spec.spl`: 5/5 PASS (`--mode=interpreter`)
+- `test/01_unit/compiler/50.mir/positional_brace_dict_payload_match_spec.spl`: 5/5 PASS (`--mode=interpreter`)
+- Pending: fresh Stage 3 native rebuild + run of `test/fixtures/repro/verify_sweep2/b05_a2.spl`.
