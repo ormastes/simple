@@ -65,9 +65,19 @@ on:
 permissions:
   contents: read
 
+# Every pushed sha on main / release/** gets its own verdict. A per-ref group
+# with cancel-in-progress cancelled 53 of 59 push runs (2026-12-07..08),
+# including the merge run of #15558. Turning cancel-in-progress off alone is
+# not enough: a group keeps one running and ONE pending run and cancels an
+# older pending run when a newer one queues, so a burst of pushes would still
+# leave shas with no verdict. Push runs are therefore grouped by sha. PRs keep
+# their per-PR group and still cancel; a dispatch is isolated by run id.
+# Cost (measured 2026-12-08): about 40 path-matching pushes a day, each one
+# 3 jobs of about 3 min (Linux about 3.5 min with the session-heap step),
+# so about 6 hosted runner-hours a day instead of cancelling most of them.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.run_id) || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   gate:
@@ -168,18 +178,30 @@ jobs:
             src/runtime/test/rt_windows_pty_owner_thread_selfcheck.c -o "$out"
           "$out"
 
-      # The runtime crate sets `autotests = false`, so its `[[test]]` binaries
-      # run only when named: `cargo test --workspace --lib` (the multiplatform
-      # lane) skips them, and rust-tests.yml does not run on release lines.
-      # This is the cheapest lane that executes on release runtime pushes
-      # (path-filtered, so it is superseded less often than the unfiltered
-      # lanes). `!cancelled()`: a red step above must not hide this verdict.
+      # `cargo test --workspace --lib` (the multiplatform lane) selects only
+      # lib unittests, so it never builds the runtime's `[[test]]` binaries,
+      # and rust-tests.yml does not run on release lines. This is the cheapest
+      # lane that executes on release runtime pushes. `!cancelled()`: a red
+      # step above must not hide this verdict.
+      # - session_heap_freed_object_bytes: net bytes per freed object;
+      # - session_heap_end_sweep_timing: its only test is #[ignore]d (a bench),
+      #   so this executes 0 tests there; it is a compile check only;
+      # - lib test array_free_inside_session_drops_ownership: a freed address
+      #   leaves `owned` (the byte test cannot see a stale reused-address key).
       - name: Session heap keeps no bookkeeping for freed objects
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         shell: bash
         env:
           CARGO_PROFILE_TEST_DEBUG: '0'
-        run: cargo test --manifest-path src/compiler_rust/Cargo.toml -p simple-runtime --test session_heap_freed_object_bytes
+        run: |
+          set -eu
+          m=src/compiler_rust/Cargo.toml
+          cargo test --manifest-path "$m" -p simple-runtime --test session_heap_freed_object_bytes --test session_heap_end_sweep_timing
+          # --exact on the full path; a rename must fail here, not run 0 tests.
+          out=$(cargo test --manifest-path "$m" -p simple-runtime --lib -- --exact \
+            value::collections::transient_scope_state_tests::array_free_inside_session_drops_ownership)
+          printf '%s\n' "$out"
+          printf '%s\n' "$out" | grep -q '^test result: ok\. 1 passed'
 
       - name: Resolve llvm-nm
         shell: bash

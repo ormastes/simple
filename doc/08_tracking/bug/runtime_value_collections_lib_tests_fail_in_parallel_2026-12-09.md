@@ -1,26 +1,24 @@
-# simple-runtime `value::collections` lib tests reported to fail in parallel
+# Closed, not reproduced: reported parallel-only `value::collections` lib test failures
 
 - **Date:** 2026-12-09
-- **Status:** open, NOT reproduced locally (see below)
+- **Status:** closed, not reproducible locally. Reopen with the exact command,
+  commit and host if it is seen again.
 - **Crate:** `simple-runtime` (`src/compiler_rust/runtime`), lib tests
 - **Source:** Fable post-merge review of PRs #15379 and #15387. The review
   said the failures predate both PRs.
 
 ## Reported
 
-`value::collections` lib tests fail when run in parallel (38 failures) and
-pass with `--test-threads=1`. That points at shared global runtime state, such
-as the heap registry shards or a thread-crossing session or scope, that tests
-running on other threads can see.
-
-Reported reproduction (from `src/compiler_rust`):
+`value::collections` lib tests fail in parallel (38 failures) and pass with
+`--test-threads=1`. That would point at shared global runtime state, such as
+the heap registry shards or a thread-crossing session or scope, that tests
+running on other threads can see. The review did not record the exact
+command, commit or host.
 
 ```bash
 cargo test -p simple-runtime --lib value::collections                      # reported: 38 failed
 cargo test -p simple-runtime --lib value::collections -- --test-threads=1  # reported: pass
 ```
-
-The review did not record the exact command, commit or host.
 
 ## Local attempt (2026-12-09, x86_64 Linux, 20 cores, load ~50)
 
@@ -28,29 +26,17 @@ Each run was capped with `systemd-run --user --scope -p MemoryMax=12G`.
 
 | commit | command | result |
 |---|---|---|
-| `06387d1a344` (release/1.0.0) + PR #15379/#15387 follow-up edits | `--lib value::collections` (parallel), 4 runs | 329 passed, 0 failed, 11 ignored |
+| `06387d1a344` (release/1.0.0) + #15558 edits | `--lib value::collections` (parallel), 4 runs | 329 passed, 0 failed, 11 ignored |
 | same | `--lib value::collections -- --test-threads=1` | 329 passed, 0 failed |
 | `9553b26450e` (#15379 merge) | `--lib value::collections` (parallel) | 328 passed, 0 failed, 11 ignored |
 | same | `... -- --test-threads=1` | 328 passed, 0 failed |
 
-So the parallel class did **not** reproduce here at either commit. Next steps:
-- get the exact command, commit and host from the reviewer;
-- try a host with fewer cores;
-- try the `simple-compiler` crate's own `value::collections`.
+The parallel-only class did not reproduce at either commit.
 
-## Related failures seen on the way (deterministic, not parallel-only)
-
-These are not the reported class. They are recorded here so they are not
-lost.
-
-1. `--lib value::collections -- --include-ignored` fails 6 ignored tests, with
-   the same result in parallel and with `--test-threads=1`:
-   `tests::test_string_{join,replace,split,to_lower,to_upper,trim}_invalid`.
-   For example, `runtime/src/value/collection_tests.rs:2051`:
-   `assertion failed: rt_string_trim(not_a_string).is_nil()`.
-   These tests are `#[ignore]`d. They assert that a non-string argument gives
-   nil, and the runtime no longer returns that.
-2. The whole `--lib` run (parallel) gave 1681 passed and 1 failed:
-   `async_driver_sffi::tests::io_uring_provider_completes_positioned_io_and_cancellation_once`
-   at `runtime/src/async_driver_sffi.rs:1030` (`left: 0, right: 1`). It was
-   not checked serially, and it may depend on the host's io_uring.
+Two deterministic failures were seen during this attempt. They are not
+parallel-only and have their own records:
+- `runtime_string_invalid_input_ignored_tests_fail_2026-12-09.md`: six
+  ignored `test_string_*_invalid` tests, which fail only under
+  `--include-ignored`;
+- `runtime_io_uring_cancel_test_poll_returns_zero_2026-12-09.md`: the
+  io_uring cancel/timeout test.

@@ -370,13 +370,16 @@ entry per owned object and never dropped freed ones either.
   file copied in): `grew this thread's net heap by 524288 bytes (8.00
   bytes/cycle)`, FAIL. On the fix: PASS. C `rt_session_heap_selfcheck` (f)
   FAILs on the tip and passes 60/60 with the fix.
-- CI (follow-up, 2026-12-09): the runtime crate sets `autotests = false`, and
-  `cargo test --workspace --lib` skips `[[test]]` binaries, so until then no
-  lane ran this test. The Linux leg of
+- CI (follow-up, 2026-12-09): `cargo test --workspace --lib` selects only lib
+  unittests, so it never builds the runtime's `[[test]]` binaries, and until
+  then no lane ran this test. The Linux leg of
   `.github/workflows/runtime-link-completeness-platforms.yml` now runs it on
   release/main pushes touching its paths (`src/compiler_rust/runtime/**`
-  among them), on `ci:full` PRs and on `workflow_dispatch`. It is not a
-  required check, and a newer push to the same ref cancels a running push run.
+  among them), on `ci:full` PRs and on `workflow_dispatch`, together with the
+  lib test `array_free_inside_session_drops_ownership` and a compile of the
+  sweep bench. It is not a required check. Push runs are grouped per sha and
+  are not cancelled (a per-ref group had cancelled 53 of 59 push runs), so
+  every runtime-touching pushed sha gets a verdict.
 - Free order (follow-up): with the set as the only record, session-end frees
   ran in hash-set order, and ahash keys are random per process.
   `take_owned_objects` now sorts the addresses, so frees run in ascending
