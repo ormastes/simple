@@ -67,6 +67,23 @@ Migration notes (no code moved by this ADR):
   `mat_det`/`mat_inverse` for Calc CALC-MAT). It is a non-owner: migrate its
   callers to the `nogc_async_mut/linalg` owner (or make it a thin `[[f64]]`
   adapter over the owner) rather than growing it further.
+  **Outcome (2026-12-08, caller-migration route):** the adapter route is not
+  available — `common/` is tier-neutral (`runtime_family_tier_defaults.md`)
+  and no `common/` module imports `nogc_async_mut`; the owner also pulls in
+  dynamic-loader/torch backends. So the only caller, Calc
+  (`src/app/office/sheets/formula.spl` MMULT/MDETERM/MINVERSE), now imports
+  `std.linalg.{gemm, det, inv}` over a row-major F64 `NDArray` directly; the
+  owner already had pivoted-LU `det` and solve-based `inv`, so nothing moved
+  into it. `gemm`/`try_gemm`/`det`/`inv`/`solve` in
+  `nogc_async_mut/linalg/mod.spl` were marked `pub` (they were in the
+  package's export list but the module-privacy check rejected them from app
+  code). `mat_det`/`mat_inverse` were deleted from `science_math/linalg.spl`
+  (zero callers left); its `mat_mul` is marked deprecated for new code and
+  stays only for `typed_alloc_linalg_spec`. Sabotaging the owner's gemm
+  accumulation turns `calc_matrix_ops_spec` MMULT red (proves delegation).
+  Remaining gap: `ndarray_generators` (`zeros`/`full`/`eye`) is module-private,
+  so the owner's own `blas_gemm`/`lapack_*` feature specs fail on their
+  fixture builders — not fixed here.
 
 ### text_layout — owner `src/lib/nogc_sync_mut/text_layout`
 
