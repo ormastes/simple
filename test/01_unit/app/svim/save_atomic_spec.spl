@@ -1,0 +1,78 @@
+"""
+## Purpose and audience
+Atomic `:w` for svim (UAK-DOC): saving a buffer stages the bytes in a temp
+file beside the target, fsyncs and renames it. `saved <path>` is reported only
+after the rename succeeded; a failed save leaves the original byte-identical
+and no staging file behind.
+Audience: svim and editor maintainers who need to know what a failed `:w`
+does to the user's file.
+## Operator workflow
+bin/simple test test/01_unit/app/svim/save_atomic_spec.spl
+## Compatibility and limitations
+Scenarios run on real temp directories. The read-only-directory scenario
+relies on POSIX directory permissions and a non-root user.
+## Verification guidance and troubleshooting
+If a failed save reports `saved` or truncates the original,
+`save_current_buffer` has regressed to an in-place write: check that it still
+routes through `file_atomic_write_status`.
+"""
+# doc-path: doc/03_plan/app/universal_platform/simple_universal_software_infrastructure_plan_2026-12-08.md
+# @manual_section: svim-atomic-save
+
+use std.spec
+use app.svim.core.*
+use std.io_runtime.{file_read, file_write, dir_create_all, dir_list_or_empty, dir_remove_all, getpid, time_now_unix_micros, process_run, env_get_or}
+
+fn fresh_dir(tag: text) -> text:
+    val base = env_get_or("TMPDIR", "/tmp")
+    val dir = "{base}/uakdoc_svim_{tag}_{getpid()}_{time_now_unix_micros()}"
+    dir_create_all(dir)
+    dir
+
+fn set_mode(path: text, mode: text):
+    process_run("chmod", [mode, path])
+
+describe "atomic svim buffer save":
+
+    it "replaces the file content byte-exactly and leaves no staging file":
+        # @req REQ-UAKDOC-013
+        step("Write buffer text into an existing file in a fresh directory with save-as")
+        val dir = fresh_dir("ok")
+        val path = dir + "/note.txt"
+        file_write(path, "original line\n")
+        var session = SvimSession.new()
+        session.execute_named("set-mode", "insert", 1, "")
+        session.execute_named("insert-text", "new body é", 1, "")
+        session.execute_named("set-mode", "normal", 1, "")
+        step("Save the buffer over the existing file")
+        val saved = session.execute_named("save-as", path, 1, "")
+        # @capture(text): save message, bytes on disk and directory listing
+        step("Confirm the save succeeded, the disk holds exactly the buffer and only the target remains")
+        assert_true(saved.ok)
+        expect(saved.message).to_equal("saved {path}")
+        expect(file_read(path)).to_equal("new body é")
+        expect(dir_list_or_empty(dir).len()).to_equal(1)  # oracle: only note.txt
+        dir_remove_all(dir)
+
+    it "refuses to save into a read-only directory and keeps the original byte-identical":
+        # @req REQ-UAKDOC-014
+        step("Create the original file, then make its directory read-only")
+        val dir = fresh_dir("ro")
+        val path = dir + "/note.txt"
+        val original = "keep me exactly\nline two\n"
+        file_write(path, original)
+        var session = SvimSession.new()
+        session.execute_named("set-mode", "insert", 1, "")
+        session.execute_named("insert-text", "REPLACED", 1, "")
+        session.execute_named("set-mode", "normal", 1, "")
+        set_mode(dir, "0555")
+        step("Attempt to save the buffer over the original")
+        val saved = session.execute_named("save-as", path, 1, "")
+        set_mode(dir, "0755")
+        # @capture(text): save outcome, original bytes and directory listing
+        step("Verify the failure message, the untouched original and no staging file")
+        assert_false(saved.ok)
+        expect(saved.message).to_start_with("failed to save {path}")
+        expect(file_read(path)).to_equal(original)
+        expect(dir_list_or_empty(dir).len()).to_equal(1)  # oracle: only note.txt
+        dir_remove_all(dir)

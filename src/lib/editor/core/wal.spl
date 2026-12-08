@@ -1,6 +1,7 @@
 # Editor WAL — append-only recovery log for session persistence.
 
-use std.io_runtime.{file_read, file_write, file_delete}
+use std.io_runtime.{file_read, file_write}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write_status}
 
 struct WalEntry:
     sequence: i64
@@ -40,12 +41,11 @@ class WalWriter:
         val db_content = file_read(me.db_path) ?? ""
         val wal_content = file_read(me.wal_path) ?? ""
         val merged = _wal_apply_entries(db_content, wal_parse_entries(wal_content))
-        val tmp_path = me.db_path + ".tmp"
-        if not file_write(tmp_path, merged):
+        # Atomic replace (UAK-DOC): temp beside the DB, fsync, rename. On any
+        # failure the DB is untouched, no staging file remains and the WAL
+        # keeps its entries for the next checkpoint.
+        if file_atomic_write_status(me.db_path, merged) != 0:
             return false
-        if not file_write(me.db_path, file_read(tmp_path) ?? merged):
-            return false
-        file_delete(tmp_path)
         file_write(me.wal_path, "")
         me.entry_count = 0
         true
