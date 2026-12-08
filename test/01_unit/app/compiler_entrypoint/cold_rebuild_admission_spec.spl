@@ -16,6 +16,9 @@ fn graph_for_cold_rebuild() -> PackageModuleIndexGenerationV1:
     graph_for_root("root-a")
 
 fn graph_for_root(root: text) -> PackageModuleIndexGenerationV1:
+    graph_for_revision(root, "revision-a")
+
+fn graph_for_revision(root: text, revision: text) -> PackageModuleIndexGenerationV1:
     val digest = sha256_text("one-typed-module")
     var entry = PackageModuleIndexEntryV1(
         package_identity: "package-a", module_identity: "a",
@@ -27,7 +30,7 @@ fn graph_for_root(root: text) -> PackageModuleIndexGenerationV1:
         direct_imports: [], reverse_dependents: [])
     var graph = PackageModuleIndexGenerationV1(
         schema_version: 2, producer_digest: digest,
-        root_generation: root, scv_revision_id: "revision-a",
+        root_generation: root, scv_revision_id: revision,
         scv_commit_id: "commit-a", scv_tree_id: "tree-a",
         inventory_digest: digest, entries: [entry],
         variant_digest: digest)
@@ -109,11 +112,11 @@ describe "Inherited worker package-index binding":
         expect(moved.digest == parent.digest).to_equal(false)
         step("The in-flight worker still admits against the parent's exact generation")
         expect(compiler_entrypoint_inherited_index_reason_at_v1(cache_root, unchanged,
-            graph.inventory_digest, "0", parent.digest, graph.producer_digest,
+            graph.inventory_digest, "0", parent.digest, "", graph.producer_digest,
             graph.root_generation, graph.variant_digest, false)).to_equal("")
         step("Its compatibility markers are judged against that generation, not CURRENT's")
         expect(compiler_entrypoint_inherited_index_reason_at_v1(cache_root, unchanged,
-            graph.inventory_digest, "0", parent.digest, other.producer_digest,
+            graph.inventory_digest, "0", parent.digest, "", other.producer_digest,
             other.root_generation, other.variant_digest, false)).to_equal(
                 "inherited-package-index-compatibility-mismatch")
         expect(package_module_index_read_current_v1(cache_root).digest).to_equal(moved.digest)
@@ -132,24 +135,105 @@ describe "Inherited worker package-index binding":
         val snapshot_path = cache_root + "/package-module-index-v1/" + parent.digest + ".index"
         step("Malformed or empty parent digests never name a file")
         expect(compiler_entrypoint_inherited_index_reason_at_v1(cache_root, unchanged,
-            graph.inventory_digest, "0", "", graph.producer_digest,
+            graph.inventory_digest, "0", "", "", graph.producer_digest,
             graph.root_generation, graph.variant_digest, false)).to_equal(
                 "inherited-package-index-snapshot-unavailable:snapshot-invalid-digest")
         expect(compiler_entrypoint_inherited_index_reason_at_v1(cache_root, unchanged,
-            graph.inventory_digest, "0", "../CURRENT", graph.producer_digest,
+            graph.inventory_digest, "0", "../CURRENT", "", graph.producer_digest,
             graph.root_generation, graph.variant_digest, false)).to_equal(
                 "inherited-package-index-snapshot-unavailable:snapshot-invalid-digest")
         step("Bytes that do not hash to the parent's digest are rejected")
         expect(file_write(snapshot_path, package_module_index_encode_v1(other))).to_equal(true)
         expect(compiler_entrypoint_inherited_index_reason_at_v1(cache_root, unchanged,
-            graph.inventory_digest, "0", parent.digest, graph.producer_digest,
+            graph.inventory_digest, "0", parent.digest, "", graph.producer_digest,
             graph.root_generation, graph.variant_digest, false)).to_equal(
                 "inherited-package-index-snapshot-unavailable:snapshot-digest-mismatch")
         step("A deleted snapshot is not replaced by CURRENT or fresh admission")
         expect(file_delete(snapshot_path)).to_equal(true)
         expect(compiler_entrypoint_inherited_index_reason_at_v1(cache_root, unchanged,
-            graph.inventory_digest, "0", parent.digest, graph.producer_digest,
+            graph.inventory_digest, "0", parent.digest, "", graph.producer_digest,
             graph.root_generation, graph.variant_digest, false)).to_equal(
                 "inherited-package-index-snapshot-unavailable:snapshot-unavailable")
         expect(package_module_index_read_current_v1(cache_root).digest).to_equal(moved.digest)
+        dir_remove(cache_root, true)
+
+describe "Inherited worker pending cold-rebuild binding":
+    it "judges the parent's observed stale graph after CURRENT is re-pointed":
+        val cache_root = "build/test-artifacts/inherited-pending-repoint-{rt_getpid()}"
+        dir_remove(cache_root, true)
+        val stale = graph_for_root("root-a")
+        val changed = snapshot_for_cold_rebuild(stale, "revision-b")
+        expect(package_module_index_publish_v1(cache_root, stale)).to_equal(true)
+        val parent = package_module_index_read_current_v1(cache_root)
+        expect(compiler_entrypoint_index_transition_v1(
+            parent, changed, stale.inventory_digest, true)).to_equal("cold-rebuild-pending")
+        step("A concurrent invocation publishes the complete graph for the new revision")
+        val rebuilt = graph_for_revision("root-b", "revision-b")
+        expect(package_module_index_publish_v1(cache_root, rebuilt)).to_equal(true)
+        val moved = package_module_index_read_current_v1(cache_root)
+        expect(moved.digest == parent.digest).to_equal(false)
+        expect(compiler_entrypoint_index_transition_v1(
+            moved, changed, stale.inventory_digest, true)).to_equal("bound")
+        step("The in-flight pending worker still admits against the graph its parent observed")
+        expect(compiler_entrypoint_inherited_index_reason_at_v1(cache_root, changed,
+            stale.inventory_digest, "1", "", parent.digest, "", "", "", true)).to_equal("")
+        step("A pin naming a generation that already binds the new revision is not pending")
+        expect(compiler_entrypoint_inherited_index_reason_at_v1(cache_root, changed,
+            stale.inventory_digest, "1", "", moved.digest, "", "", "", true)).to_equal(
+                "inherited-package-index-rebuild-binding-mismatch")
+        step("The pending worker still requires the explicit cold rebuild and no bound markers")
+        expect(compiler_entrypoint_inherited_index_reason_at_v1(cache_root, changed,
+            stale.inventory_digest, "1", "", parent.digest, "", "", "", false)).to_equal(
+                "inherited-package-index-rebuild-binding-mismatch")
+        expect(compiler_entrypoint_inherited_index_reason_at_v1(cache_root, changed,
+            stale.inventory_digest, "1", parent.digest, parent.digest, "", "", "", true)).to_equal(
+                "inherited-package-index-rebuild-binding-mismatch")
+        expect(package_module_index_read_current_v1(cache_root).digest).to_equal(moved.digest)
+        dir_remove(cache_root, true)
+
+    it "fails closed when the pending pin is missing, malformed, deleted or misplaced":
+        val cache_root = "build/test-artifacts/inherited-pending-pin-{rt_getpid()}"
+        dir_remove(cache_root, true)
+        val stale = graph_for_root("root-a")
+        val changed = snapshot_for_cold_rebuild(stale, "revision-b")
+        val unchanged = snapshot_for_cold_rebuild(stale, "revision-a")
+        expect(package_module_index_publish_v1(cache_root, stale)).to_equal(true)
+        val parent = package_module_index_read_current_v1(cache_root)
+        step("A pending worker without the parent's pin never falls back to CURRENT")
+        expect(compiler_entrypoint_inherited_index_reason_at_v1(cache_root, changed,
+            stale.inventory_digest, "1", "", "", "", "", "", true)).to_equal(
+                "inherited-package-index-snapshot-unavailable:snapshot-invalid-digest")
+        expect(compiler_entrypoint_inherited_index_reason_at_v1(cache_root, changed,
+            stale.inventory_digest, "1", "", "../CURRENT", "", "", "", true)).to_equal(
+                "inherited-package-index-snapshot-unavailable:snapshot-invalid-digest")
+        step("An entry-less binding generation is not a stale graph to rebuild")
+        val binding = PackageModuleIndexGenerationV1(
+            schema_version: 1, producer_digest: stale.producer_digest,
+            root_generation: "binding", scv_revision_id: "revision-b",
+            scv_commit_id: stale.scv_commit_id, scv_tree_id: stale.scv_tree_id,
+            inventory_digest: sha256_text("other-binding-rows"), entries: [])
+        expect(package_module_index_publish_v1(cache_root, binding)).to_equal(true)
+        val binding_read = package_module_index_read_current_v1(cache_root)
+        expect(binding_read.generation!.entries.len()).to_equal(0)
+        expect(compiler_entrypoint_inherited_index_reason_at_v1(cache_root, changed,
+            stale.inventory_digest, "1", "", binding_read.digest, "", "", "", true)).to_equal(
+                "inherited-package-index-rebuild-binding-mismatch")
+        step("A pending pin leaked into a bound worker is refused")
+        expect(compiler_entrypoint_inherited_index_reason_at_v1(cache_root, unchanged,
+            stale.inventory_digest, "0", parent.digest, parent.digest, stale.producer_digest,
+            stale.root_generation, stale.variant_digest, false)).to_equal(
+                "inherited-package-index-binding-mismatch")
+        expect(compiler_entrypoint_inherited_index_reason_at_v1(cache_root, unchanged,
+            stale.inventory_digest, "0", parent.digest, "", stale.producer_digest,
+            stale.root_generation, stale.variant_digest, false)).to_equal("")
+        step("A missing rebuild marker is still refused")
+        expect(compiler_entrypoint_inherited_index_reason_at_v1(cache_root, changed,
+            stale.inventory_digest, "", "", parent.digest, "", "", "", true)).to_equal(
+                "inherited-package-index-rebuild-marker-missing")
+        step("A deleted pinned snapshot is not replaced by CURRENT")
+        val pinned_path = cache_root + "/package-module-index-v1/" + parent.digest + ".index"
+        expect(file_delete(pinned_path)).to_equal(true)
+        expect(compiler_entrypoint_inherited_index_reason_at_v1(cache_root, changed,
+            stale.inventory_digest, "1", "", parent.digest, "", "", "", true)).to_equal(
+                "inherited-package-index-snapshot-unavailable:snapshot-unavailable")
         dir_remove(cache_root, true)

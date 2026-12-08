@@ -1,6 +1,7 @@
 # Native no-op receipt misses the `.exe` the Windows GNU linker wrote
 
-Date: 2026-11-14 · Severity: P1 · Status: fix implemented, verification pending
+Date: 2026-11-14 · Severity: P1
+Status: wait-verify (2026-12-08 ARM64 audit: unit specs 2/2 and 6/6 PASS; rebuilt Windows Stage 2 matrix verification pending)
 Row: Stage 2 compiler-test matrix `test_runner_build` (slim profile),
 bootstrap lane on pin `18a1f28937c2`, `x86_64-pc-windows-gnu`.
 
@@ -63,3 +64,10 @@ nothing else in the row rejects the `.exe` spelling.
   mutation, `"output-missing"` on missing path, and `driver_orchestration.spl` wiring).
 - Shard `doc/08_tracking/bug/db/native_noop_receipt_misses_windows_exe_suffix_2026-11-14.sdn` set to
   `fix-implemented-verification-pending` pending Stage 2 bootstrap verification.
+
+## 2026-12-08 ARM64 Audit (`A1-V7`)
+
+- **Disposition:** `wait-verify` (Windows GNU `-o <path>` -> `<path>.exe` Stage 2 matrix `test_runner_build` row cannot be verified on ARM64 Linux).
+- Confirmed `native_noop_built_output_v1` in `src/compiler/80.driver/cache/native_noop_admission.spl:121-125,263,348` and `src/compiler/80.driver/driver_orchestration.spl:655-658`.
+- `test/01_unit/compiler/driver/native_noop_windows_exe_output_spec.spl`: `2 total, 2 passed, 0 failed` (`EXIT=0`).
+- `test/01_unit/compiler/held_verify/stage2_matrix_noop_and_parse_shard_spec.spl`: `6 total, 6 passed, 0 failed` (`EXIT=0`).

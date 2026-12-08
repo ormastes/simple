@@ -162,3 +162,9 @@ to dodge a compiler bug is prohibited by CLAUDE.md and would hide the defect.
 ## Disposition 2026-11-29 (p3-wd) — STAYS OPEN, blocked
 
 Tip state: `run_resolve_methods_quiet_gated` (driver_hir_pipeline_passes.spl:71) runs the quiet pass only under SIMPLE_RESOLVE_METHODS=1 (default off); `resolve_methods_impl` still has no callers; Gap B (receiver type_ nil) unfixed.
+
+
+## 2026-12-08 — ARM64 Linux P3 audit (a3-6)
+
+- Verified `test/01_unit/compiler/semantics/resolve_methods_quiet_typed_spec.spl`: `4/4 PASS` (`--mode=interpreter`).
+- Confirmed `run_resolve_methods_quiet_gated` (`src/compiler/80.driver/driver_hir_pipeline_passes.spl:71`) remains gated behind `SIMPLE_RESOLVE_METHODS=1`, `resolve_methods_impl` (`:43`) still has zero callers, and Gap B (`HirExpr.type_` nil on ordinary locals) remains unfixed. Stays `open`.

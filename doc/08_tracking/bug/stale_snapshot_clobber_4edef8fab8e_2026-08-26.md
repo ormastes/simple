@@ -301,3 +301,9 @@ Status: `open`.
 compat re-export shim restored above, has since been **deliberately deleted** as a forward
 change: nothing in `src/`, `examples/`, `test/` or `scripts/` imports it, and the owner is
 `os.kernel.scheduler.process_stdout_capture`. Its absence is not a rewind; do not restore it.
+
+
+## 2026-12-08 — ARM64 Linux P3 audit (a3-6)
+
+- Verified `test/01_unit/os/kernel/scheduler/process_stdout_capture_spec.spl`: `5/5 PASS` (`--mode=interpreter`).
+- Remaining 289 absent paths, non-src rewound paths, held Rust seed `parallel.rs`/`interpreter_async_tests.rs`, and 61 partial-shrink `src/` files remain `open`.
