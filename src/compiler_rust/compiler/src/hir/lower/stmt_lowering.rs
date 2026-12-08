@@ -4394,10 +4394,12 @@ impl Lowerer {
         // garbage on the JIT (`val (a, b, c) = (1, 2); c` answered 3) and an
         // extra element was dropped silently. Arrays and untyped values have
         // no static arity: their element reads are bounds-checked at run time.
-        // A suffix-guessed return type is not evidence of the arity.
+        // A suffix-guessed return type is not evidence of the arity, and
+        // neither is the bare `tuple` type name (`fn g(x) -> tuple`), which
+        // lowers to a tuple type with no elements: its arity is unknown.
         let declared_arity = match self.module.types.get(seq_ty) {
-            Some(HirType::Tuple(types)) => Some(types.len()),
-            Some(HirType::LabeledTuple(fields)) => Some(fields.len()),
+            Some(HirType::Tuple(types)) if !types.is_empty() => Some(types.len()),
+            Some(HirType::LabeledTuple(fields)) if !fields.is_empty() => Some(fields.len()),
             _ => None,
         };
         if let Some(arity) = declared_arity {

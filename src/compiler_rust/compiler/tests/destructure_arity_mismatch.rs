@@ -133,3 +133,69 @@ fn matching_arity_destructuring_is_unchanged_on_both_engines() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// A method return type the untyped-receiver suffix search BORROWED from a
+/// same-named method of another type is not evidence of the arity: `o` is a
+/// `Bb` at run time, the guess types `o.pair()` by `A.pair()`. The static
+/// check must leave these programs alone, directly, through a local, nested,
+/// and through the element of a guessed array.
+#[test]
+fn guessed_method_return_arity_is_not_a_type_error() {
+    const CLASSES: &str = "class A:\n    x: i64\n    fn pair() -> (i64, i64):\n        (1, 2)\n    fn both() -> ((i64, i64), i64):\n        ((1, 2), 3)\n    fn pairs() -> [(i64, i64)]:\n        [(1, 2)]\n\nclass Bb:\n    x: i64\n    fn pair() -> (i64, i64, i64):\n        (4, 5, 6)\n    fn both() -> ((i64, i64, i64), i64):\n        ((4, 5, 6), 7)\n    fn pairs() -> [(i64, i64, i64)]:\n        [(4, 5, 6)]\n\nfn mk():\n    Bb(x: 1)\n\n";
+    let bodies: [(&str, i64); 4] = [
+        ("fn main() -> i64:\n    val o = mk()\n    val (a, b, c) = o.pair()\n    a * 100 + b * 10 + c\n", 456),
+        ("fn main() -> i64:\n    val o = mk()\n    val t = o.pair()\n    val (a, b, c) = t\n    a * 100 + b * 10 + c\n", 456),
+        ("fn main() -> i64:\n    val o = mk()\n    val ((a, b, c), d) = o.both()\n    a * 1000 + b * 100 + c * 10 + d\n", 4567),
+        ("fn main() -> i64:\n    val o = mk()\n    var s = 0\n    for (a, b, c) in o.pairs():\n        s = s + a * 100 + b * 10 + c\n    s\n", 456),
+    ];
+    let mut failures = Vec::new();
+    for (body, want) in bodies {
+        let src = format!("{CLASSES}{body}");
+        if let Err(e) = hir_lower(&src) {
+            failures.push(format!("[hir] {body:?}: {e}"));
+        }
+        match interp_run(&src) {
+            Ok(v) if v == want => {}
+            other => failures.push(format!("[interpreter] {body:?}: {other:?}, want {want}")),
+        }
+        // Codegen may still refuse the ambiguous bare method: that is a JIT
+        // capability gap the driver demotes to the interpreter. An E1003 is
+        // a verdict the driver propagates, so it must not appear.
+        match jit_run(&src) {
+            Ok(v) if v == want => {}
+            Ok(v) => failures.push(format!("[jit] {body:?}: got {v}, want {want}")),
+            Err(e) if e.contains("error[E1003]") => failures.push(format!("[jit] {body:?}: {e}")),
+            Err(_) => {}
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The bare `tuple` type name declares no arity (it lowers to a tuple type
+/// with no elements), so destructuring a `-> tuple` result is not a static
+/// mismatch. `src/os/crypto/ml_kem_kpke.spl` (`ml_kem_g`, `_sample_cbd_vec`)
+/// relies on it.
+#[test]
+fn bare_tuple_type_name_has_no_static_arity() {
+    let cases = [
+        "fn mk(x: i64) -> tuple:\n    (x, x + 1, x + 2)\n\nfn main() -> i64:\n    val (a, b, c) = mk(1)\n    a * 100 + b * 10 + c\n",
+        "fn mk(x: i64) -> tuple:\n    (x, x + 1, x + 2)\n\nfn main() -> i64:\n    val t: tuple = mk(1)\n    val (a, b, c) = t\n    a * 100 + b * 10 + c\n",
+    ];
+    let mut failures = Vec::new();
+    for src in cases {
+        if let Err(e) = hir_lower(src) {
+            failures.push(format!("[hir] {src:?}: {e}"));
+        }
+        match interp_run(src) {
+            Ok(123) => {}
+            other => failures.push(format!("[interpreter] {src:?}: {other:?}")),
+        }
+        match jit_run(src) {
+            Ok(123) => {}
+            Ok(v) => failures.push(format!("[jit] {src:?}: got {v}, want 123")),
+            Err(e) if e.contains("error[E1003]") => failures.push(format!("[jit] {src:?}: {e}")),
+            Err(_) => {}
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
