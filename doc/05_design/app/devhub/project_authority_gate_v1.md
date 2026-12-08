@@ -71,3 +71,8 @@ and independent seven-operation-name oracle. No assertion performed a
 domain effect or authenticated a real transport. Astra's exact source
 review of this revised adapter closed the original P1 and P2; no
 remaining source findings.
+
+The public numeric fields deliberately preserve the existing SSOD
+`policy_revision` / `session_generation` and millisecond clock scalar
+contracts. The source carries narrow primitive-API allowances with these
+reasons; it does not introduce alternate units or a new authority encoding.
