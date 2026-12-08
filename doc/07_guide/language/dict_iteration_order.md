@@ -25,6 +25,23 @@ Code that needs a canonical order (deterministic output, byte-identical
 artifacts) must sort explicitly, e.g. `for name in d.keys().sort():` — see
 `src/compiler/80.driver/driver_build/smf_staged_parts_v1.spl`.
 
+## Combined conformance requirement
+
+Start with keys `b`, `a`; replace `b`'s value without moving it; insert 100
+distinct filler keys in a known order; remove and reinsert `b`. The exact
+expected order is `a`, every filler in its original insertion order, then
+`b`. Keys, values, entries/items and ordinary iteration must preserve that
+same pairing and order. Sorted serialization requires explicit sorting.
+
+The owning evidence input is
+[`dict_insertion_order_spec.spl`](../../../test/01_unit/lib/collections/dict_insertion_order_spec.spl).
+The combined expanded assertions and compiler correction remain in
+[the S4 implementation draft](https://github.com/ormastes/simple/pull/15551).
+The contract is normative, not an assertion that every current producer has
+passed: execute the case on the exact installed interpreter, JIT, AOT and
+each advertised runtime implementation, retaining any unsupported or fallback
+producer separately.
+
 ## Implementations
 
 | Engine | Storage | How order is kept |
