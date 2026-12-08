@@ -1,0 +1,162 @@
+# Actual Windows file-worker alias generation regression, not an object/receipt mock. Run using
+# an admitted source-matched native test runtime; never use the Rust seed.
+use std.spec.*
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded_environment_v1}
+use std.nogc_sync_mut.io_runtime.{file_hash_sha256_or_empty, dir_list_optional}
+use std.io_runtime.{dir_create_all, file_exists, file_write, file_delete, getpid}
+use std.env.variables.{env_list_checked}
+use app.io.env_ops.{env_get}
+use app.io.file_ops.{path_absolute}
+
+fn alias_generation_fixture_run(root: text, executable: text, args: [text],
+        env: [(text, text)]) -> (text, i64):
+    # Use argv, not interpolated shell strings. The wrapper's only operation
+    # is changing cwd to the private checkout before executing the actual CLI.
+    val result = process_run_bounded_environment_v1("sh",
+        ["-c", "cd \"$1\" && shift && exec \"$@\"", "sh", root, executable] + args,
+        env, 180000, 262144).unwrap()
+    (result.stdout + result.stderr, result.exit_code)
+
+fn alias_generation_fixture_env(root: text, repo: text, compiler: text) -> [(text, text)]:
+    var env: [(text, text)] = []
+    val mingw = env_get("SIMPLE_MINGW_ROOT") ?? ""
+    expect(mingw != "").to_equal(true)
+    for row in env_list_checked().unwrap():
+        if not row.0.starts_with("SIMPLE_"):
+            env.push(row)
+    env.push(("SIMPLE_BINARY", compiler))
+    env.push(("SIMPLE_BIN", compiler))
+    env.push(("SIMPLE_WINDOWS_ABI", "gnu"))
+    env.push(("SIMPLE_MINGW_ROOT", mingw))
+    env.push(("SIMPLE_PROJECT_ROOT", repo))
+    env.push(("SIMPLE_LIB", repo + "/src"))
+    env.push(("SIMPLE_HOST_MAX_THREADS", "2"))
+    env.push(("SIMPLE_HOST_MAX_BUILD_JOBS", "2"))
+    env.push(("SIMPLE_BOOTSTRAP", "1"))
+    env.push(("SIMPLE_FILE_WORKERS", "1"))
+    env.push(("SIMPLE_FILE_WORKER_BATCH", "2"))
+    env.push(("SIMPLE_HIR_CACHE", "1"))
+    env.push(("SIMPLE_COMPILER_TRACE", "1"))
+    env.push(("SIMPLE_SCV_INVENTORY_COLD_INIT", "1"))
+    env.push(("SIMPLE_RT_OBJ_CACHE_DIR", root + "/runtime"))
+    env.push(("SIMPLE_CACHE", root + "/storage"))
+    env.push(("SIMPLE_USER_STORAGE_ROOT", root + "/storage/user"))
+    env.push(("SIMPLE_WORKTREE_STORAGE_ROOT", root + "/storage/worktree"))
+    env
+
+fn alias_generation_artifacts(root: text) -> [text]:
+    var found: [text] = []
+    for entry in dir_list_optional(root + "/cache/warm-artifact-v2") ?? []:
+        if entry.ends_with(".artifact"): found.push(entry)
+    found
+
+fn alias_generation_run_hello(root: text, expected: text, env: [(text, text)]):
+    val (stdout, rc) = alias_generation_fixture_run(root, root + "/out/hello.exe", [], env)
+    expect(rc).to_equal(0)
+    expect(stdout.trim()).to_equal(expected)
+
+
+fn alias_generation_transport(log: text) -> text:
+    for line in log.split("\n"):
+        if line.contains("native-ordinary-scv-module-env-v1 role=file-worker-object"):
+            return line.split("transport=")[1].split(" ")[0]
+    ""
+
+fn alias_generation_projected(log: text) -> text:
+    for line in log.split("\n"):
+        if line.contains("native-ordinary-scv-module-env-v1 role=file-worker-object"):
+            return line.split("projected=")[1].trim()
+    ""
+
+# Exact selected module name (possibly rooted by the compiler), not a
+# substring match against generic runtime or unrelated object cache logs.
+fn alias_generation_named(log: text, prefix: text, module_name: text) -> bool:
+    for line in log.split("\n"):
+        val marker = line.index_of(prefix)
+        if marker < 0: continue
+        val name = line.substring(marker + prefix.len()).trim().split(" ")[0]
+        if name == module_name or name.ends_with("." + module_name): return true
+    false
+
+# Delete only the final executable/artifacts, leaving the actual module cache
+# intact. Otherwise a whole-executable shortcut could falsely pass this spec.
+fn alias_generation_remove_final(root: text):
+    expect(file_delete(root + "/out/hello.exe")).to_equal(true)
+    for artifact in alias_generation_artifacts(root):
+        expect(file_delete(root + "/cache/warm-artifact-v2/" + artifact)).to_equal(true)
+
+@when(os="windows")
+describe "Parent authenticated aliases in ordinary file-worker cache":
+    slow_it "shares object authority across refreshed source generations and invalidates changed code":
+        step("construct a private seven-module checkout with actual qualified import spellings")
+        val repo = path_absolute(".")
+        val compiler = env_get("SIMPLE_BINARY") ?? ""
+        expect(compiler != "" and file_exists(compiler)).to_equal(true)
+        val root = path_absolute("build/tmp/alias-generation-" + getpid().to_text())
+        expect(dir_create_all(root + "/src")).to_equal(true)
+        expect(dir_create_all(root + "/out")).to_equal(true)
+        var imports: [text] = []
+        var calls: [text] = []
+        for i in 1..7:
+            var body = "pub fn value_{i}() -> i64:\n    {i}\n"
+            expect(file_write(root + "/src/part_{i}.spl", body)).to_equal(true)
+            imports.push("use part_{i}.value_{i}\n")
+            calls.push("value_{i}()")
+        expect(file_write(root + "/src/main.spl", imports.join("") +
+            "fn main():\n    print " + calls.join(" + ") + "\n")).to_equal(true)
+        val env = alias_generation_fixture_env(root, repo, compiler)
+        expect(alias_generation_fixture_run(root, "git", ["init", "-q"], env).1).to_equal(0)
+        expect(alias_generation_fixture_run(root, "git", ["add", "src"], env).1).to_equal(0)
+        expect(alias_generation_fixture_run(root, "git", ["-c", "user.name=fixture", "-c",
+            "user.email=fixture@localhost", "commit", "-qm", "fixture"], env).1).to_equal(0)
+        val args = ["native-build", "--source", "src", "--entry", "src/main.spl",
+            "--entry-closure", "--mode", "dynload", "--backend", "llvm",
+            "--runtime-bundle", "core-c-bootstrap", "--low-memory", "--threads", "2",
+            "--refresh-source-authority", "--cache-dir", "cache", "--output", "out/hello.exe"]
+        val (first, first_rc) = alias_generation_fixture_run(root, compiler, args, env)
+        expect(first_rc).to_equal(0)
+        val projected = alias_generation_projected(first)
+        expect(projected.len()).to_equal(64)
+        alias_generation_run_hello(root, "21", env)
+        alias_generation_remove_final(root)
+        step("rebuild through the real worker after authority refresh, not an executable restore")
+        val (second, second_rc) = alias_generation_fixture_run(root, compiler, args, env)
+        expect(second_rc).to_equal(0)
+        expect(second.contains("exact final artifact restored")).to_equal(false)
+        expect(alias_generation_projected(second)).to_equal(projected)
+        expect(alias_generation_transport(first).len()).to_equal(64)
+        expect(alias_generation_transport(second).len()).to_equal(64)
+        expect(alias_generation_transport(first) == alias_generation_transport(second)).to_equal(false)
+        expect(alias_generation_named(second, "[NATIVE] cache hit: ", "part_1")).to_equal(true)
+        expect(alias_generation_named(second, "[NATIVE] cache hit: ", "main")).to_equal(true)
+        expect(alias_generation_named(second, "[NATIVE] cache hit: ", "part_2")).to_equal(true)
+        alias_generation_run_hello(root, "21", env)
+        alias_generation_remove_final(root)
+        step("edit the provider while preserving its alias mapping; output and dependency evidence must change")
+        expect(file_write(root + "/src/part_1.spl", "pub fn value_1() -> i64:\n    11\n")).to_equal(true)
+        expect(alias_generation_fixture_run(root, "git", ["add", "src/part_1.spl"], env).1).to_equal(0)
+        expect(alias_generation_fixture_run(root, "git", ["-c", "user.name=fixture", "-c",
+            "user.email=fixture@localhost", "commit", "-qm", "edited"], env).1).to_equal(0)
+        val (edited, edited_rc) = alias_generation_fixture_run(root, compiler, args, env)
+        expect(edited_rc).to_equal(0)
+        expect(edited.contains("exact final artifact restored")).to_equal(false)
+        expect(alias_generation_named(edited, "[NATIVE] cache hit: ", "part_1")).to_equal(false)
+        expect(alias_generation_named(edited, "[NATIVE] compiling module: ", "part_1")).to_equal(true)
+        expect(alias_generation_named(edited, "[NATIVE] cache hit: ", "main") or
+            alias_generation_named(edited, "[NATIVE] compiling module: ", "main")).to_equal(true)
+        expect(alias_generation_named(edited, "[NATIVE] cache hit: ", "part_2")).to_equal(true)
+        alias_generation_run_hello(root, "31", env)
+        val edited_hash = file_hash_sha256_or_empty(root + "/out/hello.exe")
+        expect(edited_hash.len()).to_equal(64)
+        alias_generation_remove_final(root)
+        step("rebuild the same edited source independently under a fresh module cache")
+        var clean_args: [text] = []
+        for arg in args:
+            clean_args.push(if arg == "cache": "independent-clean-cache" else: arg)
+        val (clean, clean_rc) = alias_generation_fixture_run(root, compiler, clean_args, env)
+        expect(clean_rc).to_equal(0)
+        expect(clean.contains("exact final artifact restored")).to_equal(false)
+        expect(alias_generation_named(clean, "[NATIVE] compiling module: ", "part_1")).to_equal(true)
+        expect(alias_generation_named(clean, "[NATIVE] compiling module: ", "main")).to_equal(true)
+        alias_generation_run_hello(root, "31", env)
+        expect(file_hash_sha256_or_empty(root + "/out/hello.exe")).to_equal(edited_hash)
