@@ -480,7 +480,7 @@ Probes (seed `c688899df5f4d1b1` native build):
   unchanged. With the borrowed flag ignored it fails
   `reason=borrow-snapshot-claims-mutated`.
 - Value specs: `test/01_unit/compiler/frontend/aspect_declaration_inventory_v2_spec.spl`
-  (19 of 19), `test/01_unit/compiler/frontend/parse_scratch_scope_owner_spec.spl` (2 of 2).
+  (19 of 19), `test/01_unit/compiler/frontend/parse_scratch_scope_owner_spec.spl` (4 of 4 at #15422, 5 of 5 with the scope-identity example below).
 
 Equivalence on the full CLI (probe stage2 `93fff7121366d9d8`, not committed):
 every aspect begin replays the old rebuild into locals and compares rows kept,
@@ -680,3 +680,23 @@ Not measured:
 - Fix A itself: no stage2 with it was built.
 - Its time cost.
 - This tip's numbers: the run is on `5af46195328`.
+
+### Review follow-ups to #15422 (2026-12-08)
+
+- The token interner records its dictionary's owner as the running scope's
+  identity (`rt_transient_array_scope_identity_v1`, never reissued; 0 for a
+  process-lived dictionary), not as a bool. With the bool, a lexer in a later
+  scope kept the dictionary of an earlier scope that had already ended and
+  freed it. A paused scope counts as 0: its allocations are process-lived.
+  New example in `parse_scratch_scope_owner_spec.spl`, "never hands a later
+  scope the dictionary of an earlier scope": with the bool comparison it FAILs
+  (`expected 11 to equal 12`), with the identity it PASSes (5 of 5, seed
+  `c51f041049ac5486`).
+- `decl_pools_release_parse_scratch_v1`'s comment no longer claims more than it
+  does: a nil pool gets a fresh `[]`, a native out-of-range read may return 0
+  instead of failing, and `module_decl_slots` and the declaration environment
+  mirror are not cleared.
+- The gate selftest pins the 360 KiB/row high budget with the path-cap fix
+  run (end +1,704 MiB, peak +2,759 MiB at 7,286 rows): FAIL at 360 (2,657
+  MiB), PASS at 390 (2,870 MiB), so restoring 390 fails the selftest
+  (checked). The fix fixture is the tighter run F4 (end +1,783 MiB).
