@@ -805,8 +805,8 @@ Fable post-merge review of #15422 / #15526.
 - **Scope ends.** `module_assembly.spl`'s own streaming scope end now calls
   `core_token_text_intern_reset()`. The other scope ends that do not reset
   (driver resolver scratch, alias ownership scratch, worker admitted-graph
-  scope, cache-blob serialization) run no lexer; the per-lookup check covers
-  them regardless.
+  scope, cache-blob serialization) were not shown to run no lexer (only read,
+  not traced by caller); the per-lookup check covers them regardless.
 - Red/green: `test/01_unit/compiler/frontend/token_intern_owner_lifetime_spec.spl`
   (scope end, session end, reset under a session, same owner keeps its table,
   paused scope, session allocation window inside a scope) fails 6 of 6 on
