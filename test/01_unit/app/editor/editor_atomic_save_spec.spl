@@ -42,7 +42,7 @@ use std.editor.common.types.{EditorBufferId}
 use std.editor.common.config.{editor_config_default, editor_config_save}
 use app.editor.editor_controller.{EditorController}
 use app.editor.editor_ctrl_wiki.{ctrl_wiki_template_insert}
-use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_atomic_write_status, file_atomic_write_existing_parent, file_atomic_write_last_non_atomic}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_atomic_write_status, file_atomic_write_existing_parent, file_atomic_write_last_non_atomic, file_atomic_write_last_error}
 use std.nogc_sync_mut.fs.host_path.{host_is_windows_host}
 use std.io_runtime.{file_read, file_write, file_exists, dir_create_all, dir_list_or_empty, dir_remove_all, getpid, time_now_unix_micros, process_run, env_get_or}
 
@@ -352,18 +352,42 @@ describe "per-path target probe (post-merge review of #15557)":
         expect(dir_list_or_empty(dir).len()).to_equal(1)  # oracle: only the dangling link
         dir_remove_all(dir)
 
-    it "creating new files does not slow down as the directory fills":
+    # Slow-tagged (SIMPLE_TEST_FILTER=slow selects it; a plain run still runs it).
+    slow_it "creating new files does not slow down as the directory fills":
         # @req REQ-UAKDOC-031
-        step("Fill a fresh directory with 5200 new files through the atomic writer")
+        step("Fill a fresh directory with 8200 new files through the atomic writer")
         val dir = fresh_dir("fill")
         val first = fill_micros(dir, 0, 200)
-        fill_micros(dir, 200, 4800)
-        val last = fill_micros(dir, 5000, 200)
+        fill_micros(dir, 200, 7800)
+        val last = fill_micros(dir, 8000, 200)
         # @capture(text): microseconds for the first and the last 200 creations
         step("Confirm the last 200 creations cost about what the first 200 did")
-        expect(dir_list_or_empty(dir).len()).to_equal(5200)  # oracle: every file created, no staging left
-        # Per-path probe: constant cost per write (measured seed 2026-12-09:
-        # first 531 ms, last 519 ms). A parent listing per write made the last
-        # batch list ~5000 entries each: first 587 ms, last 2124 ms (3.6x).
-        expect(last).to_be_less_than(first * 2 + 100000)
+        expect(dir_list_or_empty(dir).len()).to_equal(8200)  # oracle: every file created, no staging left
+        # Per-path probe: constant cost per write (measured seed 2026-12-09 at
+        # 5200 files: first 531 ms, last 519 ms). A parent listing per write
+        # grows with the directory: at 5200 files first 587 ms, last 2124 ms
+        # (3.6x), more at 8200. The bound leaves 3x plus 250 ms for host noise.
+        expect(last).to_be_less_than(first * 3 + 250000)
+        dir_remove_all(dir)
+
+    it "a temp file refused for a non-permission reason never falls back in place":
+        # @req REQ-UAKDOC-032
+        step("Create a file whose name is so long that the temp sibling name exceeds NAME_MAX")
+        val dir = fresh_dir("longname")
+        var name = ""
+        while name.len() < 248:
+            name = name + "n"
+        val path = dir + "/" + name + ".md"
+        file_write(path, "original\n")
+        step("Save new content: temp-open fails with ENAMETOOLONG, not a permission error")
+        val ok = file_atomic_write(path, "new bytes\n")
+        val non_atomic = file_atomic_write_last_non_atomic()
+        val detail = file_atomic_write_last_error()
+        # @capture(text): write status, non-atomic flag, failure detail, file bytes, listing
+        step("Confirm the refusal, no in-place write and the byte-identical original")
+        assert_false(ok)
+        assert_false(non_atomic)
+        expect(detail).to_start_with("step=temp-open errno=36")
+        expect(file_read(path)).to_equal("original\n")
+        expect(dir_list_or_empty(dir).len()).to_equal(1)  # oracle: only the original, no staging file
         dir_remove_all(dir)

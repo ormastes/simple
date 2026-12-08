@@ -252,15 +252,16 @@ fn _atomic_write_target(path: text) -> text?:
     Some(path)
 
 # Non-atomic in-place fallback (owner decision 2026-12-09). When the staged
-# temp file cannot be created beside the target (read-only directory) or the
-# final rename is refused the way a single-file bind mount refuses it (EXDEV,
-# EBUSY), every atomic entry below rewrites an EXISTING, owner-writable,
+# temp file cannot be created beside the target for lack of permission
+# (EPERM/EACCES/EROFS) or the final rename is refused the way a single-file
+# bind mount refuses it (EXDEV, EBUSY), the text and byte atomic entries below
+# (not the durable one) rewrite an EXISTING, owner-writable,
 # regular target in place -- the old pre-atomic behaviour, NOT crash-safe --
 # and reports it through file_atomic_write_last_non_atomic(). A missing
 # target is never created this way and a read-only target still fails. The
 # native writer removes its own temp file before returning a refusal.
 # 0 = the last atomic write did not fall back; otherwise the native failure
-# word that triggered the fallback (-1 when the refusing step is unknown).
+# word that triggered the fallback.
 var _atomic_fallback_word: i64 = 0
 
 # True when the most recent atomic write on this path family succeeded by the
@@ -284,7 +285,10 @@ fn _atomic_in_place_allowed(target: text) -> bool:
     val step = (word >> 32) & 255
     val domain = (word >> 40) & 255
     val code = word & 4294967295
-    val staging_refused = step == 8
+    # temp-open only for a permission refusal (EPERM 1, EACCES 13, EROFS 30):
+    # ENOSPC/EDQUOT/EEXIST/ENAMETOOLONG would let an in-place write truncate
+    # the original and then fail, destroying it.
+    val staging_refused = step == 8 and domain == 4 and (code == 1 or code == 13 or code == 30)
     val rename_refused = step == 16 and domain == 4 and (code == 16 or code == 18)
     if not staging_refused and not rename_refused:
         return false
@@ -317,20 +321,21 @@ fn _atomic_write_text_target(target: text, content: text) -> Result<(), TextIoEr
 # the staging file, leaving the target directory as it was found. A symlinked
 # path is resolved first (see _atomic_write_target).
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in file_atomic_write_bytes_durable", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+# NEVER falls back in place: its staging write and file_rename report no
+# errno, so the permission / bind-mount cases cannot be told apart from
+# ENOSPC or a torn rename, and its callers (SCV journal restore, registry
+# admission, test-runner checkpoints) rely on crash safety.
 pub fn file_atomic_write_bytes_durable(link_path: text, data: [u8]) -> bool:
+    _atomic_fallback_word = 0
     val resolved = _atomic_write_target(link_path)
     if resolved.is_none():
         return false
-    _atomic_fallback_word = 0
     val path = resolved.unwrap()
     val staging = path + ".durable-staging-" + "{_time_now_unix_micros()}" + "-" + "{_getpid()}"
     if not file_write_bytes(staging, data):
-        # Staging could not be created beside the target (read-only
-        # directory): the in-place fallback above, then fsync the target.
         if file_exists(staging):
             file_delete(staging)
-            return false
-        return _durable_in_place(path, data)
+        return false
     val durable = unsafe(capabilities: [ffi]):
         rt_file_fsync(host_path_native(staging))
     if not durable:
@@ -339,22 +344,8 @@ pub fn file_atomic_write_bytes_durable(link_path: text, data: [u8]) -> bool:
     if file_rename(staging, path):
         true
     else:
-        # file_rename reports no errno; a rename refused over an existing
-        # regular file whose staging sibling was created is the bind-mount
-        # case (EBUSY/EXDEV), answered by the same in-place fallback.
         file_delete(staging)
-        _durable_in_place(path, data)
-
-@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _durable_in_place", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
-fn _durable_in_place(path: text, data: [u8]) -> bool:
-    if not _atomic_target_owner_writable(path) or not file_write_bytes(path, data):
-        return false
-    val synced = unsafe(capabilities: [ffi]):
-        rt_file_fsync(host_path_native(path))
-    if not synced:
-        return false
-    _atomic_fallback_word = -1
-    true
+        false
 
 # Open-time confinement (todo 479): the runtime walks `rel` below the trusted
 # `root`, refusing a reparse point/symlink at EVERY component at open time and
@@ -477,10 +468,8 @@ pub fn file_atomic_write_status(path: text, content: text) -> i64:
 # After a save that succeeded by the non-atomic in-place fallback this reads
 # "non-atomic in-place save (<refusal that forced it>)" instead of "".
 pub fn file_atomic_write_last_error() -> text:
-    if _atomic_fallback_word > 0:
-        return "non-atomic in-place save ({file_atomic_write_error_text(_atomic_fallback_word)})"
     if _atomic_fallback_word != 0:
-        return "non-atomic in-place save"
+        return "non-atomic in-place save ({file_atomic_write_error_text(_atomic_fallback_word)})"
     file_atomic_write_error_text(file_atomic_write_last_error_code())
 
 # The raw packed word behind file_atomic_write_last_error (0 = no failure).
