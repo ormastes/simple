@@ -3,6 +3,7 @@ use std.io_runtime.{get_args}
 use std.nogc_sync_mut.io.file_ops.{file_create_exclusive, file_read_regular_no_follow_bounded, secure_temp_dir}
 use std.scv.db_patch.*
 use std.scv.db_reducer.*
+use std.scv.db_identity_resolve.{db_resolve_operations}
 use std.scv.db_snapshot.*
 use std.scv.db_identity_snapshot.*
 use std.scv.distributed_identity.*
@@ -11,9 +12,9 @@ use std.scv.distributed_identity_map.*
 fn uid(counter: u64) -> EntityUid:
     EntityUid(database_namespace: "00112233445566778899aabbccddeeff", entity_kind: "bug", actor: ActorIncarnation(hex: "ffeeddccbbaa99887766554433221100"), counter: counter)
 
-fn patch(operations: [DbOperation], counter: u64) -> DbPatch:
+fn patch(operations: [DbOperation], counter: u64) -> Result<DbPatch, text>:
     val raw = DbPatch(batch_id: "", repository: "repo", namespace: uid(1).database_namespace, epoch: 1, actor: "ffeeddccbbaa99887766554433221100", actor_counter: counter, base_revision: "", causal_dependencies: [], schema_revision: "s1", reducer_revision: "r1", operations: operations, payload_digest: "", digest_algorithm: "sha256", digest_version: 1, signer: "fixture", signature_algorithm: "ed25519", signature_version: 1, signature: [], provenance: "fixture")
-    db_patch_seal(raw).unwrap()
+    db_patch_seal(raw)
 
 fn policy() -> MergePolicy:
     MergePolicy(repository: "repo", namespace: uid(1).database_namespace, epoch: 1, schema_revision: "s1", reducer_revision: "r1", fields: [DbFieldSchema(kind: "bug", field: "target", rule: FieldMergeRule.ScalarConflict)], constraints: [])
@@ -22,8 +23,14 @@ fn start(root: text) -> i64:
     val first = uid(1)
     val allocation = identity_map_allocate(identity_map_empty(first.database_namespace, 1), first)
     if allocation.code != "allocated" or allocation.sequence != 1: return 11
-    val creation = db_plan_patch(db_empty_state(), patch([DbOperation.Create(entity_ref_provisional(first), "bug", [])], 1), policy())
-    if creation.is_err(): return 12
+    val sealed = patch([DbOperation.Create(entity_ref_provisional(first), "bug", [])], 1)
+    if sealed.is_err():
+        print "CREATE_SEAL_ERROR=" + sealed.unwrap_err()
+        return 34
+    val creation = db_plan_patch(db_empty_state(), sealed.unwrap(), policy())
+    if creation.is_err():
+        print "CREATE_PLAN_ERROR=" + creation.unwrap_err()
+        return 12
     val state = creation.unwrap()
     if state.conflicts.len() != 0 or state.proposed.rows.len() != 1: return 13
     val rows = db_snapshot_encode(state.proposed)
@@ -54,7 +61,11 @@ fn reopen(root: text) -> i64:
     val alias = entity_ref_settled(SettledAlias(database_namespace: first.database_namespace, authority_epoch: 1, entity_kind: "bug", sequence: 1))
     val condition = RowPrecondition(base_row: "", expected_revision: "", expected_fields: [])
     val edit = DbOperation.UpdateFields(alias, [FieldEdit(field: "target", before: DbValue.Absent, after: DbValue.List([DbValue.Reference(alias)]))], condition)
-    val raw = patch([edit], 2)
+    val sealed = patch([edit], 2)
+    if sealed.is_err():
+        print "EDIT_SEAL_ERROR=" + sealed.unwrap_err()
+        return 35
+    val raw = sealed.unwrap()
     val planned = db_plan_patch_with_identity(state.unwrap(), raw, policy(), aliases)
     if planned.is_err(): return 25
     val result = planned.unwrap()
@@ -67,9 +78,11 @@ fn reopen(root: text) -> i64:
     if result.proposed.accepted[1].batch_id != raw.batch_id or result.proposed.accepted[1].canonical_digest != raw.payload_digest: return 32
     if db_identity_snapshot_decode(identities + "00\n").is_ok(): return 29
     val wrong_epoch = entity_ref_settled(SettledAlias(database_namespace: first.database_namespace, authority_epoch: 2, entity_kind: "bug", sequence: 1))
-    val wrong = patch([DbOperation.UpdateFields(wrong_epoch, [FieldEdit(field: "target", before: DbValue.Absent, after: DbValue.Reference(wrong_epoch))], condition)], 3)
-    val refused = db_plan_patch_with_identity(state.unwrap(), wrong, policy(), aliases)
-    if refused.is_ok() or refused.unwrap_err() != "SCVDB_ALIAS_CONTEXT": return 30
+    val wrong_ops = [DbOperation.UpdateFields(wrong_epoch, [FieldEdit(field: "target", before: DbValue.Absent, after: DbValue.Reference(wrong_epoch))], condition)]
+    val wrong = patch(wrong_ops, 3)
+    if wrong.is_ok() or wrong.unwrap_err() != "SCVDB_ENTITY_CONTEXT": return 30
+    val refused = db_resolve_operations(wrong_ops, aliases)
+    if refused.is_ok() or refused.unwrap_err() != "SCVDB_ALIAS_CONTEXT": return 36
     print "PASS reopen, idempotent alias, next sequence, nested reference resolution and wrong epoch refusal"
     0
 
