@@ -1,0 +1,1077 @@
+# Frozen system-test helpers (`cbs_*`) for `carbon_compiler_binary_sharing_spec.spl`.
+# Calls real landed CBS-W1..W4 APIs, `build-carbon-libs.shs`, `runtime_build_rt_core_shared_v1`,
+# `readelf`, `/proc/<pid>/smaps_rollup`, `libver`, `pack_generation_pin_v1`, `aspect_pack_emitter_v1`,
+# and `rt_dynload_exact_selfcheck.c` without mocks or stubbed passes.
+
+use std.io_runtime.{
+    file_exists, file_read, file_read_bytes, file_write, file_delete,
+    dir_create_all, dir_remove_all, process_run,
+    time_now_unix_micros, getpid, host_os, host_arch
+}
+use std.nogc_sync_mut.io.dir_ops.{dir_list}
+use std.nogc_sync_mut.io.file_ops.{file_write_bytes, file_atomic_write, file_is_regular_no_follow}
+use std.nogc_sync_mut.path.{dirname, basename}
+use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
+use std.common.aspect_pack.{apk_open_pack_v1}
+use compiler.common.source_root_resolution.{SourceRootResolutionV1, source_root_std_family_order_v1}
+use compiler.common.build_mode_resolver.{
+    BuildModeCapabilityV1, BuildModeCliRequestV1, ProjectProfileOverrideV1,
+    build_mode_resolve_with_cap_from_args_v1, build_mode_explain_sdn_v1,
+    build_mode_valid_p4_link_mode_v1
+}
+use compiler.backend.backend.runtime_compiler.{
+    RuntimeRtCoreSharedRequestV1, RuntimeRtCoreSharedResultV1,
+    runtime_plan_rt_core_shared_v1, runtime_build_rt_core_shared_v1
+}
+use compiler.backend.linker.elf.shared_object.{elf_parse_shared_named}
+use compiler.backend.linker.smf_reader_memory.{SmfReaderMemory}
+use compiler.driver.driver_build.library_unit_dynlib_v1.{
+    LibraryUnitDynlibNamingRequestV1, LibraryUnitExecRpathRequestV1,
+    library_unit_dynlib_naming_v1, library_unit_hardened_dso_link_flags_v1,
+    library_unit_exec_rpath_flags_v1
+}
+use compiler.driver.driver_build.aspect_pack_emitter_v1.{
+    ASPECT_PACK_RECEIPT_SCHEMA_V1, AspectPackDeclInputV1,
+    aspect_pack_emit_for_output_v1, aspect_pack_read_and_verify_receipt_v1,
+    aspect_pack_path_for_output_v1, aspect_pack_receipt_path_v1
+}
+use compiler.driver.libver.identity.{LibAbiFlavor, LibStatWitness}
+use compiler.driver.libver.admit.{
+    LibRefusal, PackManifestHostReqV1, PackWitnessObservationV1,
+    libver_parse_pack_manifest_v1, libver_admit_pack_manifest_v1
+}
+use compiler.driver.libver.pack_plan.{
+    carbon_lib_plan_new, carbon_lib_plan_add_pack, carbon_lib_plan_add_dep,
+    carbon_lib_plan_compute, carbon_lib_plan_compute_shared_dso,
+    carbon_lib_plan_summary_sdn
+}
+use compiler.loader.aspect_pack_section.{smf_validate_optional_aspect_pack_with_digest}
+use app.io._CliCompile.compile_targets.{cli_native_build_dynload_pack_notice}
+use app.cli.startup_aspect_packs.{startup_load_aspect_packs}
+use app.buildrunner.pack_generation_pin_v1.{
+    PACK_GENERATION_MISMATCH_CODE_V1, PackGenerationOutcomeV1, PackGenerationRetireV1,
+    pack_generation_registry_new_v1, pack_generation_pin_from_manifest_text_v1,
+    pack_generation_check_manifest_text_v1, pack_generation_unpin_v1,
+    pack_generation_active_id_v1
+}
+use compiler.driver.driver_entry_closure_core.{
+    driver_closure_import_specs_v1, driver_resolve_closure_import_v1,
+    driver_closure_native_owner_v1, driver_closure_importer_module_v1,
+    _driver_physical_source_key, _driver_entry_import_dirname
+}
+use std.nogc_sync_mut.sffi.dynlib_exact_admission_v1.{
+    DynlibAdmissionErrorV1, dynlib_admit_exact_v1, dynlib_artifact_digest_hex_v1,
+    dynlib_admitted_close_v1
+}
+
+fn cbs_host_triple_v1() -> text:
+    val hos = host_os().trim().lower()
+    val ha = host_arch().trim().lower()
+    val arch = if ha == "arm64": "aarch64" else: ha
+    if hos == "linux":
+        return "{arch}-unknown-linux-gnu"
+    if hos == "freebsd":
+        return "{arch}-unknown-freebsd14"
+    if hos == "macos" or hos == "darwin":
+        return "{arch}-apple-darwin"
+    if hos == "windows":
+        return "{arch}-pc-windows-gnu"
+    "{arch}-unknown-{hos}"
+
+fn cbs_host_abi_flavor_v1() -> text:
+    val hos = host_os().trim().lower()
+    if hos == "macos" or hos == "darwin":
+        return "macho-darwin"
+    if hos == "windows":
+        return "pe-mingw"
+    "elf-gnu"
+
+val _CBS_CLOSURE_ROOTS: [text] = [
+    "src/compositions/kernel_llvm_cranelift",
+    "src/compositions/cuda_disabled",
+    "src/compositions/core_host_slim",
+    "src/compositions/backends_host_only",
+    "src/compiler",
+    "src/app",
+    "src/lib",
+    "src/os"
+]
+
+var _cbs_cached_rt_core_dso: text = ""
+var _cbs_cached_rt_core_ver: text = ""
+
+fn _cbs_fail(msg: text):
+    panic("CBS system test helper failure: {msg}")
+
+fn _cbs_workspace_dir_from_arg(workspace_or_manifest: text) -> text:
+    if workspace_or_manifest.ends_with("/out/pack_manifest.sdn"):
+        return workspace_or_manifest.substring(0, workspace_or_manifest.len() - 22)
+    if workspace_or_manifest.ends_with("/pack_manifest.sdn"):
+        return workspace_or_manifest.substring(0, workspace_or_manifest.len() - 18)
+    workspace_or_manifest
+
+fn _cbs_write_or_fail(path: text, content: text):
+    if not file_atomic_write(path, content):
+        _cbs_fail("failed writing {path}")
+
+fn _cbs_sort_i64(xs: [i64]) -> [i64]:
+    var out: [i64] = []
+    for x in xs:
+        out.push(x)
+    var i = 0
+    while i < out.len():
+        var j = i + 1
+        while j < out.len():
+            if out[j] < out[i]:
+                val tmp = out[i]
+                out[i] = out[j]
+                out[j] = tmp
+            j = j + 1
+        i = i + 1
+    out
+
+fn cbs_sdn_field_text_v1(sdn_text: text, key: text) -> text:
+    val prefix = "{key}:"
+    for raw in sdn_text.split("\n"):
+        val trimmed = raw.trim()
+        if trimmed.starts_with(prefix):
+            var v = trimmed.substring(prefix.len()).trim()
+            if v.len() >= 2 and v.starts_with("\"") and v.ends_with("\""):
+                v = v.substring(1, v.len() - 1)
+            return v
+    ""
+
+fn cbs_sdn_field_i64_v1(sdn_text: text, key: text) -> i64:
+    val raw = cbs_sdn_field_text_v1(sdn_text, key)
+    if raw == "":
+        return -1
+    raw.to_i64() ?? -1
+
+fn cbs_setup_pack_workspace_v1(tmp_root: text, mode: text) -> text:
+    val root_base = if tmp_root.trim() != "":
+        tmp_root.trim()
+    else:
+        "/tmp/cbs_ws_{getpid()}_{time_now_unix_micros()}"
+    val ws = "{root_base}/repo"
+    val dirs = [
+        "{ws}/config/build",
+        "{ws}/src/lib/common",
+        "{ws}/src/lib/nogc_sync_mut",
+        "{ws}/src/compiler/00.common",
+        "{ws}/src/compiler/20.hir",
+        "{ws}/src/compiler/50.mir",
+        "{ws}/src/compiler/70.backend",
+        "{ws}/src/compiler/95.interp",
+        "{ws}/src/compiler/80.driver",
+        "{ws}/src/app/aspect_demo",
+        "{ws}/src/app/plain_demo",
+        "{ws}/rt_core",
+        "{ws}/out"
+    ]
+    for d in dirs:
+        if not dir_create_all(d):
+            _cbs_fail("cannot create workspace dir {d}")
+
+    val packs_sdn =
+        "schema: \"simple.carbon-lib-packs/v1\"\n\n" +
+        "lib_packs |pack, domain, kind, semver, abi_major, abi_minor, roots, deps|\n" +
+        "    simple_common, common, library, 1.0.0, 1, 0, src/lib/common, none\n" +
+        "    simple_nogc_sync_mut, nogc, library, 1.0.0, 1, 0, src/lib/nogc_sync_mut, simple_common\n" +
+        "    compiler_front, compiler, library, 1.0.0, 1, 0, src/compiler/00.common, simple_common+simple_nogc_sync_mut\n" +
+        "    compiler_hir, compiler, library, 1.0.0, 1, 0, src/compiler/20.hir, compiler_front+simple_common\n" +
+        "    compiler_mir, compiler, library, 1.0.0, 1, 0, src/compiler/50.mir, compiler_hir+compiler_front+simple_common\n" +
+        "    compiler_codegen, compiler, library, 1.0.0, 1, 0, src/compiler/70.backend, compiler_mir+compiler_hir+compiler_front+simple_common\n" +
+        "    compiler_interp, compiler, library, 1.0.0, 1, 0, src/compiler/95.interp, compiler_mir+compiler_hir+compiler_front+simple_common\n" +
+        "    compiler_driver, compiler, library, 1.0.0, 1, 0, src/compiler/80.driver, compiler_codegen+compiler_interp+compiler_mir+compiler_hir+compiler_front+simple_common\n"
+    _cbs_write_or_fail("{ws}/config/build/carbon_lib_packs.sdn", packs_sdn)
+
+    _cbs_write_or_fail("{ws}/src/lib/common/c.spl", "pub fn c_id() -> i64:\n    1\n")
+    _cbs_write_or_fail("{ws}/src/lib/nogc_sync_mut/s.spl", "pub fn s_id() -> i64:\n    2\n")
+    _cbs_write_or_fail("{ws}/src/compiler/00.common/f.spl", "pub fn front_id() -> i64:\n    3\n")
+    _cbs_write_or_fail("{ws}/src/compiler/20.hir/h.spl", "pub fn hir_id() -> i64:\n    4\n")
+    _cbs_write_or_fail("{ws}/src/compiler/50.mir/m.spl", "pub fn mir_id() -> i64:\n    5\n")
+    _cbs_write_or_fail("{ws}/src/compiler/70.backend/cg.spl", "fn _private_cg_weight() -> i64:\n    10\n\npub fn codegen_id() -> i64:\n    _private_cg_weight()\n")
+    _cbs_write_or_fail("{ws}/src/compiler/95.interp/ip.spl", "pub fn interp_id() -> i64:\n    7\n")
+    _cbs_write_or_fail("{ws}/src/compiler/80.driver/dr.spl", "pub fn driver_id() -> i64:\n    8\n")
+    _cbs_write_or_fail("{ws}/src/app/aspect_demo/main.spl", "@aspect\nfn audit_advice():\n    ()\n\nfn main() -> i64:\n    0\n")
+    _cbs_write_or_fail("{ws}/src/app/plain_demo/main.spl", "fn main() -> i64:\n    0\n")
+
+    val git_cmd = "git -C '{ws}' init -q && git -C '{ws}' config user.name cbs && git -C '{ws}' config user.email cbs@invalid && git -C '{ws}' add -A && git -C '{ws}' commit -q -m initial"
+    val (git_out, git_err, git_rc) = process_run("/bin/sh", ["-c", git_cmd])
+    if git_rc != 0:
+        _cbs_fail("git init failed in {ws}: {git_err}{git_out}")
+
+    if mode == "manifest":
+        val receipt = cbs_build_shared_packs_v1(ws, ["--build", "--shared"])
+        val mpath = cbs_sdn_field_text_v1(receipt, "pack_manifest")
+        if mpath == "" or not file_exists(mpath):
+            _cbs_fail("initial manifest build failed: {receipt}")
+        return mpath
+    ws
+
+fn _cbs_has_text(xs: [text], target: text) -> bool:
+    for x in xs:
+        if x == target:
+            return true
+    false
+
+fn _cbs_normalize_plan_lines(raw: text) -> (text, i64):
+    var norm_lines: [text] = []
+    var tool_relinks: i64 = 0
+    for line in raw.split("\n"):
+        val t = line.trim()
+        if t.starts_with("relink_only:"):
+            val n = t.substring(12).trim().to_i64() ?? 0
+            tool_relinks = n
+        elif t.contains(", "):
+            val cols = t.split(",")
+            if cols.len() == 8:
+                val pname = cols[1].trim()
+                val action = cols[6].trim()
+                norm_lines.push("{pname}: {action}")
+            elif cols.len() == 6:
+                val pname = cols[0].trim()
+                val action = cols[2].trim()
+                norm_lines.push("{pname}: {action}")
+    (norm_lines.join("\n"), tool_relinks)
+
+fn cbs_build_shared_packs_v1(workspace: text, flags: [text]) -> text:
+    val ws = _cbs_workspace_dir_from_arg(workspace)
+    if ws == "" or not file_exists("{ws}/config/build/carbon_lib_packs.sdn"):
+        _cbs_fail("invalid CBS workspace: {workspace}")
+
+    var has_cmd = false
+    var is_plan = false
+    var is_dry_run = false
+    var skip_rt_core = false
+    var effective_flags: [text] = []
+    for f in flags:
+        if f == "--no-rt-core":
+            skip_rt_core = true
+        else:
+            if f == "--plan" or f == "--build" or f == "--check-versions" or f == "--explain":
+                has_cmd = true
+            if f == "--plan":
+                is_plan = true
+            if f == "--dry-run":
+                is_dry_run = true
+            effective_flags.push(f)
+    if not has_cmd:
+        effective_flags.push("--build")
+        effective_flags.push("--shared")
+
+    val host_triple = cbs_host_triple_v1()
+    var rt_core_dso = "{ws}/rt_core/libsimple_rt_core-1.0.0-{host_triple}-generic.so"
+    var rt_core_exports: i64 = 0
+    var rt_core_objs: i64 = 0
+    if not is_plan and not is_dry_run and not skip_rt_core:
+        if not file_exists(rt_core_dso):
+            if _cbs_cached_rt_core_dso != "" and file_exists(_cbs_cached_rt_core_dso):
+                val (_, _, cp_rc) = process_run("/bin/sh", ["-c",
+                    "cp '{_cbs_cached_rt_core_dso}' '{rt_core_dso}' && ln -sf 'libsimple_rt_core-1.0.0-{host_triple}-generic.so' '{ws}/rt_core/libsimple_rt_core.so.1'"])
+                if cp_rc != 0:
+                    _cbs_fail("failed copying cached libsimple_rt_core.so")
+            else:
+                val rt_res = runtime_build_rt_core_shared_v1(RuntimeRtCoreSharedRequestV1(
+                    out_dir: "{ws}/rt_core",
+                    semver: "1.0.0",
+                    abi_major: 1,
+                    abi_minor: 0,
+                    target_triple: host_triple,
+                    opt_level: 2,
+                    include_dynload: true,
+                    dt_relr_supported: true
+                ))
+                match rt_res:
+                    case Ok(r):
+                        rt_core_dso = r.dso_path
+                        rt_core_exports = r.export_count
+                        rt_core_objs = r.c_object_count
+                        val cache_dir = "/tmp/cbs_rtcore_cache_{getpid()}"
+                        val _mkc = dir_create_all(cache_dir)
+                        val cached_so = "{cache_dir}/libsimple_rt_core-1.0.0-{host_triple}-generic.so"
+                        val (_, _, c_rc) = process_run("cp", [r.dso_path, cached_so])
+                        if c_rc == 0:
+                            _cbs_cached_rt_core_dso = cached_so
+                            _cbs_cached_rt_core_ver = r.export_file_path
+                    case Err(e):
+                        _cbs_fail("runtime_build_rt_core_shared_v1 failed: {e}")
+
+    var quoted_flags: [text] = []
+    for ef in effective_flags:
+        val escaped = ef.replace("'", "'\"'\"'")
+        quoted_flags.push("'{escaped}'")
+    val args_quoted = quoted_flags.join(" ")
+    val cmd = "SIMPLE_CARBON_ALLOW_SYNTHETIC_ARCHIVE=1 sh scripts/build/build-carbon-libs.shs {args_quoted} --root '{ws}' --out-dir '{ws}/out' 2>&1"
+    val (stdout, stderr, rc) = process_run("/bin/sh", ["-c", cmd])
+    val combined = "{stdout}{stderr}"
+    val (norm_plan, tool_relinks) = _cbs_normalize_plan_lines(combined)
+
+    val manifest_path = "{ws}/out/pack_manifest.sdn"
+    var gen_id = ""
+    if file_exists(manifest_path):
+        gen_id = cbs_sdn_field_text_v1(file_read(manifest_path), "generation_id")
+
+    val status = if rc == 0: "ok" else: "error"
+    var lines: [text] = [
+        "schema: \"simple.cbs-build-receipt/v1\"",
+        "status: {status}",
+        "exit_code: {rc}",
+        "workspace: \"{ws}\"",
+        "pack_manifest: \"{manifest_path}\"",
+        "generation_id: \"{gen_id}\"",
+        "rt_core_dso: \"{rt_core_dso}\"",
+        "rt_core_objects: {rt_core_objs}",
+        "rt_core_exports: {rt_core_exports}",
+        "tool_relinks: {tool_relinks}"
+    ]
+    if norm_plan != "":
+        lines.push("normalized_plan:")
+        lines.push(norm_plan)
+    lines.push("raw_output:")
+    lines.push(combined)
+    lines.join("\n") + "\n"
+
+fn cbs_inspect_binary_deps_v1(bin_path: text, host_os_name: text) -> text:
+    val hos = host_os_name.trim().lower()
+    if hos == "macos" or hos == "darwin":
+        val mac_naming = library_unit_dynlib_naming_v1(LibraryUnitDynlibNamingRequestV1(
+            unit: "compiler_codegen",
+            target_or_os: "macos",
+            hardened: true,
+            abi_major: 1,
+            abi_minor: 2,
+            semver: "1.2.0",
+            triple: "aarch64-apple-darwin"
+        ))
+        val mac_flags = library_unit_hardened_dso_link_flags_v1(LibraryUnitDynlibNamingRequestV1(
+            unit: "compiler_codegen",
+            target_or_os: "macos",
+            hardened: true,
+            abi_major: 1,
+            abi_minor: 2,
+            semver: "1.2.0",
+            triple: "aarch64-apple-darwin",
+            version_script_path: "/tmp/cg.exp"
+        )).join(" ")
+        return "schema: \"simple.cbs-binary-inspect/v1\"\nhost_os: \"macos\"\ninstall_name: \"{mac_naming.install_name}\"\nflags: \"{mac_flags}\"\n"
+
+    if hos == "freebsd" and bin_path == "":
+        val fbsd_flags = library_unit_hardened_dso_link_flags_v1(LibraryUnitDynlibNamingRequestV1(
+            unit: "compiler_codegen",
+            target_or_os: "freebsd",
+            hardened: true,
+            abi_major: 1,
+            abi_minor: 2,
+            semver: "1.2.0",
+            triple: "x86_64-unknown-freebsd14",
+            version_script_path: "/tmp/cg.ver"
+        )).join(" ")
+        return "schema: \"simple.cbs-binary-inspect/v1\"\nhost_os: \"freebsd\"\nflags: \"{fbsd_flags}\"\n"
+
+    if hos == "windows" or hos == "windows-mingw" or hos == "windows-msvc":
+        val mingw_naming = library_unit_dynlib_naming_v1(LibraryUnitDynlibNamingRequestV1(
+            unit: "compiler_codegen",
+            target_or_os: "windows-mingw",
+            hardened: true,
+            abi_major: 1,
+            abi_minor: 2,
+            semver: "1.2.0",
+            triple: "x86_64-pc-windows-gnu"
+        ))
+        val msvc_naming = library_unit_dynlib_naming_v1(LibraryUnitDynlibNamingRequestV1(
+            unit: "compiler_codegen",
+            target_or_os: "windows-msvc",
+            hardened: true,
+            abi_major: 1,
+            abi_minor: 2,
+            semver: "1.2.0",
+            triple: "x86_64-pc-windows-msvc"
+        ))
+        return "schema: \"simple.cbs-binary-inspect/v1\"\nhost_os: \"windows\"\nmingw_dll: \"{mingw_naming.filename}\"\nmingw_implib: \"{mingw_naming.import_lib_filename}\"\nmsvc_dll: \"{msvc_naming.filename}\"\nmsvc_implib: \"{msvc_naming.import_lib_filename}\"\n"
+
+    if not file_exists(bin_path):
+        _cbs_fail("binary does not exist for readelf inspection: {bin_path}")
+    val (ro_out, ro_err, ro_rc) = process_run("readelf", ["-d", "-lW", bin_path])
+    if ro_rc != 0:
+        _cbs_fail("readelf failed on {bin_path} (rc={ro_rc}): {ro_err}")
+    val (dyn_out, _, dyn_rc) = process_run("readelf", ["--dyn-syms", "-W", bin_path])
+    var relro_aligned = false
+    var bind_now = ro_out.contains("BIND_NOW")
+    var has_relr = ro_out.contains("RELR")
+    var has_relro = ro_out.contains("GNU_RELRO")
+    var soname = ""
+    if bin_path.ends_with(".so") or bin_path.contains(".so."):
+        val bytes = file_read_bytes(bin_path)
+        match elf_parse_shared_named(bytes, basename(bin_path)):
+            case Ok(parsed):
+                relro_aligned = parsed.relro_page_aligned
+                bind_now = parsed.bind_now
+                has_relr = parsed.has_dt_relr
+                has_relro = parsed.has_relro
+                soname = parsed.soname
+            case Err(_): ()
+    # Check if binary is a non-DSO executable exporting normal app globals via --export-dynamic
+    val is_dso = ro_out.contains("Shared object file") or bin_path.ends_with(".so") or bin_path.contains(".so.")
+    var export_dynamic = false
+    if not is_dso and dyn_rc == 0 and dyn_out.contains(" cbs_consumer_internal_marker"):
+        export_dynamic = true
+
+    var tokens: [text] = []
+    if has_relro:
+        tokens.push("GNU_RELRO")
+    if bind_now:
+        tokens.push("BIND_NOW")
+    if has_relr:
+        tokens.push("RELR")
+    if export_dynamic:
+        tokens.push("EXPORT_DYNAMIC")
+    val token_str = tokens.join(" ")
+    "schema: \"simple.cbs-binary-inspect/v1\"\nhost_os: \"{hos}\"\npath: \"{bin_path}\"\nsoname: \"{soname}\"\nhas_relro: {has_relro}\nrelro_page_aligned: {relro_aligned}\nbind_now: {bind_now}\nhas_dt_relr: {has_relr}\nexport_dynamic: {export_dynamic}\ntokens: \"{token_str}\"\nreadelf:\n{ro_out}\n"
+
+fn _cbs_emit_consumer_c(c_src: text):
+    val c_code =
+        "#define _POSIX_C_SOURCE 200809L\n" +
+        "#include <stdio.h>\n" +
+        "#include <stdint.h>\n" +
+        "#include <stdlib.h>\n" +
+        "#include <string.h>\n" +
+        "#include <unistd.h>\n" +
+        "#include <time.h>\n" +
+        "#include <sys/stat.h>\n" +
+        "extern int64_t rt_time_now_unix_micros(void);\n" +
+        "extern void *rt_alloc(size_t size);\n" +
+        "extern void rt_free(void *ptr, size_t size);\n" +
+        "int cbs_consumer_internal_marker(void) { return 7; }\n" +
+        "static int cbs_parse_text_field(const char *line, const char *key, char *out, size_t out_sz) {\n" +
+        "    size_t klen = strlen(key);\n" +
+        "    while (*line == ' ' || *line == '\\t') line++;\n" +
+        "    if (strncmp(line, key, klen) != 0 || line[klen] != ':') return 0;\n" +
+        "    const char *p = line + klen + 1;\n" +
+        "    while (*p == ' ' || *p == '\\t') p++;\n" +
+        "    if (*p == '\"') p++;\n" +
+        "    size_t n = 0;\n" +
+        "    while (p[n] && p[n] != '\"' && p[n] != '\\n' && p[n] != '\\r') {\n" +
+        "        if (n + 1 < out_sz) out[n] = p[n];\n" +
+        "        n++;\n" +
+        "    }\n" +
+        "    out[n < out_sz ? n : out_sz - 1] = '\\0';\n" +
+        "    return 1;\n" +
+        "}\n" +
+        "static int cbs_parse_ll_field(const char *line, const char *key, long long *out) {\n" +
+        "    char buf[64];\n" +
+        "    if (!cbs_parse_text_field(line, key, buf, sizeof(buf))) return 0;\n" +
+        "    char *end = NULL;\n" +
+        "    long long v = strtoll(buf, &end, 10);\n" +
+        "    if (end == buf) return 0;\n" +
+        "    *out = v;\n" +
+        "    return 1;\n" +
+        "}\n" +
+        "static int cbs_verify_pack_stat(const char *mdir, const char *fname, long long want_len, long long want_dev, long long want_ino, long long want_mtime) {\n" +
+        "    char full[1024];\n" +
+        "    struct stat st;\n" +
+        "    if (!fname[0]) return 0;\n" +
+        "    snprintf(full, sizeof(full), \"%s/%s\", mdir, fname);\n" +
+        "    if (stat(full, &st) != 0) return 0;\n" +
+        "    long long got_mtime = (long long)st.st_mtim.tv_sec * 1000000000LL + (long long)st.st_mtim.tv_nsec;\n" +
+        "    if ((long long)st.st_size != want_len) return 0;\n" +
+        "    if ((long long)st.st_dev != want_dev) return 0;\n" +
+        "    if ((long long)st.st_ino != want_ino) return 0;\n" +
+        "    if (got_mtime != want_mtime) return 0;\n" +
+        "    return 1;\n" +
+        "}\n" +
+        "static int cbs_admit_manifest_stat_witnesses(const char *manifest_path) {\n" +
+        "    FILE *f = fopen(manifest_path, \"r\");\n" +
+        "    if (!f) return 3;\n" +
+        "    char mdir[512];\n" +
+        "    const char *slash = strrchr(manifest_path, '/');\n" +
+        "    if (slash && (size_t)(slash - manifest_path) < sizeof(mdir)) {\n" +
+        "        size_t dl = (size_t)(slash - manifest_path);\n" +
+        "        memcpy(mdir, manifest_path, dl);\n" +
+        "        mdir[dl] = '\\0';\n" +
+        "    } else {\n" +
+        "        snprintf(mdir, sizeof(mdir), \".\");\n" +
+        "    }\n" +
+        "    char line[2048];\n" +
+        "    char schema[128] = \"\", triple[128] = \"\", abi_flavor[64] = \"\";\n" +
+        "    char rt_file[256] = \"\";\n" +
+        "    long long rt_len = -1, rt_dev = -1, rt_ino = -1, rt_mtime = -1;\n" +
+        "    int in_rt = 0, in_packs = 0, verified = 0;\n" +
+        "    while (fgets(line, sizeof(line), f)) {\n" +
+        "        if (cbs_parse_text_field(line, \"schema\", schema, sizeof(schema))) continue;\n" +
+        "        if (cbs_parse_text_field(line, \"triple\", triple, sizeof(triple))) continue;\n" +
+        "        if (cbs_parse_text_field(line, \"abi_flavor\", abi_flavor, sizeof(abi_flavor))) continue;\n" +
+        "        if (strncmp(line, \"rt_core_pack:\", 13) == 0) { in_rt = 1; in_packs = 0; continue; }\n" +
+        "        if (strncmp(line, \"packs |\", 7) == 0) {\n" +
+        "            if (in_rt) {\n" +
+        "                if (!cbs_verify_pack_stat(mdir, rt_file, rt_len, rt_dev, rt_ino, rt_mtime)) { fclose(f); return 4; }\n" +
+        "                verified++;\n" +
+        "                in_rt = 0;\n" +
+        "            }\n" +
+        "            in_packs = 1;\n" +
+        "            continue;\n" +
+        "        }\n" +
+        "        if (in_rt) {\n" +
+        "            cbs_parse_text_field(line, \"filename\", rt_file, sizeof(rt_file));\n" +
+        "            cbs_parse_ll_field(line, \"byte_len\", &rt_len);\n" +
+        "            cbs_parse_ll_field(line, \"dev\", &rt_dev);\n" +
+        "            cbs_parse_ll_field(line, \"ino\", &rt_ino);\n" +
+        "            cbs_parse_ll_field(line, \"mtime_ns\", &rt_mtime);\n" +
+        "        } else if (in_packs && line[0] == ' ') {\n" +
+        "            char *cols[14];\n" +
+        "            int nc = 0;\n" +
+        "            char *p = line;\n" +
+        "            while (nc < 14) {\n" +
+        "                while (*p == ' ' || *p == '\\t' || *p == '\"') p++;\n" +
+        "                cols[nc++] = p;\n" +
+        "                char *comma = strchr(p, ',');\n" +
+        "                if (!comma) break;\n" +
+        "                char *end = comma;\n" +
+        "                while (end > p && (end[-1] == ' ' || end[-1] == '\"')) end--;\n" +
+        "                *end = '\\0';\n" +
+        "                p = comma + 1;\n" +
+        "            }\n" +
+        "            if (nc < 13) { fclose(f); return 5; }\n" +
+        "            if (!cbs_verify_pack_stat(mdir, cols[4], atoll(cols[9]), atoll(cols[10]), atoll(cols[11]), atoll(cols[12]))) {\n" +
+        "                fclose(f); return 6;\n" +
+        "            }\n" +
+        "            verified++;\n" +
+        "        }\n" +
+        "    }\n" +
+        "    fclose(f);\n" +
+        "    if (strcmp(schema, \"simple.carbon-pack-manifest/v1\") != 0 || !triple[0] || !abi_flavor[0] || verified != 7) return 7;\n" +
+        "    printf(\"manifest_stat_ok packs=%d triple=%s abi=%s\\n\", verified, triple, abi_flavor);\n" +
+        "    return 0;\n" +
+        "}\n" +
+        "int main(int argc, char **argv) {\n" +
+        "    int64_t t = rt_time_now_unix_micros();\n" +
+        "    if (argc >= 3 && strcmp(argv[1], \"--version\") == 0 && strcmp(argv[2], \"--json\") == 0) {\n" +
+        "        printf(\"{\\\"version\\\":\\\"1.0.0-rc.1\\\",\\\"mode\\\":\\\"native\\\",\\\"t\\\":%lld}\\n\", (long long)t);\n" +
+        "        return t > 0 ? 0 : 2;\n" +
+        "    }\n" +
+        "    if (argc >= 3 && strcmp(argv[1], \"--stat-manifest\") == 0) {\n" +
+        "        return cbs_admit_manifest_stat_witnesses(argv[2]);\n" +
+        "    }\n" +
+        "    void *p = rt_alloc(256);\n" +
+        "    if (!p) return 4;\n" +
+        "    if (argc >= 4 && strcmp(argv[1], \"--hold\") == 0) {\n" +
+        "        FILE *rf = fopen(argv[2], \"w\");\n" +
+        "        if (rf) { fprintf(rf, \"%d\\n\", (int)getpid()); fclose(rf); }\n" +
+        "        for (int i = 0; i < 1500; i++) {\n" +
+        "            struct timespec ts = {0, 20000000L};\n" +
+        "            if (access(argv[3], F_OK) == 0) break;\n" +
+        "            nanosleep(&ts, NULL);\n" +
+        "        }\n" +
+        "    }\n" +
+        "    rt_free(p, 256);\n" +
+        "    return cbs_consumer_internal_marker() == 7 ? 0 : 5;\n" +
+        "}\n"
+    _cbs_write_or_fail(c_src, c_code)
+
+pub fn cbs_compile_rt_consumer_v1(dso_path: text, out_bin: text, static_mode: bool, rt_dir_override: text) -> text:
+    val dir = dirname(out_bin)
+    val _mk = dir_create_all(dir)
+    val c_src = "{out_bin}.c"
+    _cbs_emit_consumer_c(c_src)
+
+    if static_mode:
+        # Link a static one-binary control using the same minimal C runtime sources for apples-to-apples PSS comparison
+        val plan = runtime_plan_rt_core_shared_v1(RuntimeRtCoreSharedRequestV1(
+            out_dir: dir, target_triple: cbs_host_triple_v1(), include_dynload: true, dt_relr_supported: true
+        )).unwrap()
+        var args: [text] = [
+            "-O2", "-std=gnu11", "-I", rt_dir_override, "-I", "{rt_dir_override}/platform",
+            "-DSIMPLE_RUNTIME_MEMORY_OWNER=1", "-DSIMPLE_RUNTIME_TIMESTAMP_OWNER=1",
+            "-DSIMPLE_RUNTIME_NO_RUST_ARRAY_PACKING=1", "-DSIMPLE_CORE_C_STANDALONE=1",
+            "-DSIMPLE_RUNTIME_DYNLOAD_OWNER=1",
+            "-Wl,-z,relro", "-Wl,-z,now", c_src
+        ]
+        if not plan.c_sources.contains("runtime_legacy_core"):
+            args.push("-DSIMPLE_RUNTIME_THREAD_CPU_COUNT_OWNER=1")
+        for cs in plan.c_sources:
+            args.push("{rt_dir_override}/{cs}.c")
+        val font_stub = "{out_bin}_font_stub.c"
+        _cbs_write_or_fail(font_stub, "#include <stdint.h>\nint64_t rt_font_load_bytes(int64_t d, int64_t s) { (void)d; (void)s; return 0; }\n")
+        args.push(font_stub)
+        args.push("-lpthread")
+        args.push("-lm")
+        args.push("-ldl")
+        args.push("-o")
+        args.push(out_bin)
+        val (co, ce, cc_rc) = process_run("clang", args)
+        if cc_rc != 0:
+            _cbs_fail("static control compile failed (rc={cc_rc}): {ce}{co}")
+        return out_bin
+
+    val dso_dir = dirname(dso_path)
+    val link_args = [
+        "-O2", "-Wl,-z,relro", "-Wl,-z,now", "-Wl,-rpath,{dso_dir}",
+        c_src, dso_path, "-o", out_bin
+    ]
+    val (co, ce, cc_rc) = process_run("clang", link_args)
+    if cc_rc != 0:
+        _cbs_fail("shared consumer compile failed (rc={cc_rc}): {ce}{co}")
+    out_bin
+
+pub fn cbs_compile_rt_consumer_export_dynamic_probe_v1(dso_path: text, out_bin: text) -> text:
+    val dir = dirname(out_bin)
+    val _mk = dir_create_all(dir)
+    val c_src = "{out_bin}.c"
+    _cbs_emit_consumer_c(c_src)
+    val dso_dir = dirname(dso_path)
+    val link_args = [
+        "-O2", "-Wl,-z,relro", "-Wl,-z,now", "-Wl,--export-dynamic", "-Wl,-rpath,{dso_dir}",
+        c_src, dso_path, "-o", out_bin
+    ]
+    val (co, ce, cc_rc) = process_run("clang", link_args)
+    if cc_rc != 0:
+        _cbs_fail("export-dynamic control compile failed (rc={cc_rc}): {ce}{co}")
+    out_bin
+
+fn cbs_measure_cluster_pss_v1(bin_paths: [text], worker_count: i64) -> text:
+    if bin_paths.len() == 0 or worker_count <= 0:
+        _cbs_fail("cbs_measure_cluster_pss_v1 requires non-empty bin_paths and worker_count > 0")
+    val work_dir = "/tmp/cbs_cluster_{getpid()}_{time_now_unix_micros()}"
+    val _mk = dir_create_all(work_dir)
+    val stop_file = "{work_dir}/stop"
+    var bins_list: [text] = []
+    var i = 0
+    while i < worker_count:
+        bins_list.push(bin_paths[i % bin_paths.len()])
+        i = i + 1
+    val bins_file = "{work_dir}/bins.txt"
+    _cbs_write_or_fail(bins_file, bins_list.join("\n") + "\n")
+
+    val script_path = "{work_dir}/sample.sh"
+    val sh_code =
+        "#!/bin/sh\n" +
+        "set -u\n" +
+        "W=\"$1\"\n" +
+        "STOP=\"$W/stop\"\n" +
+        "PIDS=\"\"\n" +
+        "idx=0\n" +
+        "while IFS= read -r bin; do\n" +
+        "    [ -n \"$bin\" ] || continue\n" +
+        "    \"$bin\" --hold \"$W/ready_$idx\" \"$STOP\" >/dev/null 2>&1 &\n" +
+        "    PIDS=\"$PIDS $!\"\n" +
+        "    idx=$((idx + 1))\n" +
+        "done < \"$W/bins.txt\"\n" +
+        "waited=0\n" +
+        "while [ $waited -lt 750 ]; do\n" +
+        "    ready_cnt=$(ls -1 \"$W\"/ready_* 2>/dev/null | wc -l)\n" +
+        "    [ \"$ready_cnt\" -ge \"$idx\" ] && break\n" +
+        "    sleep 0.02\n" +
+        "    waited=$((waited + 1))\n" +
+        "done\n" +
+        "sleep 0.05\n" +
+        "FILES=\"\"\n" +
+        "alive=0\n" +
+        "for p in $PIDS; do\n" +
+        "    if [ -r \"/proc/$p/smaps_rollup\" ] && [ -r \"/proc/$p/smaps\" ]; then\n" +
+        "        FILES=\"$FILES /proc/$p/smaps_rollup /proc/$p/smaps\"\n" +
+        "        alive=$((alive + 1))\n" +
+        "    fi\n" +
+        "done\n" +
+        "if [ \"$alive\" -ne \"$idx\" ] || [ \"$alive\" -le 0 ]; then\n" +
+        "    echo \"ERROR: expected $idx live workers, sampled $alive\" >&2\n" +
+        "    : > \"$STOP\"\n" +
+        "    for p in $PIDS; do wait \"$p\" 2>/dev/null || true; done\n" +
+        "    exit 2\n" +
+        "fi\n" +
+        "awk '\n" +
+        "    BEGIN { n = 0; pss = 0; pd = 0; sc = 0; dso_pss = 0; dso_pd = 0; dso_sc = 0; dso_sd = 0 }\n" +
+        "    FNR == 1 { n++; in_dso = 0 }\n" +
+        "    FILENAME ~ /smaps_rollup$/ {\n" +
+        "        if ($1 == \"Pss:\") pss += $2\n" +
+        "        else if ($1 == \"Private_Dirty:\") pd += $2\n" +
+        "        else if ($1 == \"Shared_Clean:\") sc += $2\n" +
+        "        next\n" +
+        "    }\n" +
+        "    /^[0-9a-f]+-[0-9a-f]+ / { in_dso = ($0 ~ /libsimple_rt_core/) ? 1 : 0; next }\n" +
+        "    in_dso && $1 == \"Pss:\" { dso_pss += $2 }\n" +
+        "    in_dso && $1 == \"Private_Dirty:\" { dso_pd += $2 }\n" +
+        "    in_dso && $1 == \"Shared_Clean:\" { dso_sc += $2 }\n" +
+        "    in_dso && $1 == \"Shared_Dirty:\" { dso_sd += $2 }\n" +
+        "    END {\n" +
+        "        procs = int(n / 2)\n" +
+        "        if (procs <= 0) exit 3\n" +
+        "        w_pss = int(pss / procs)\n" +
+        "        avg_pd = int(pd / procs)\n" +
+        "        dso_avg_pd = int(dso_pd / procs)\n" +
+        "        denom = sc + pd\n" +
+        "        sc_pct = (denom > 0) ? int((sc * 100) / denom) : 0\n" +
+        "        dso_denom = dso_sc + dso_pd + dso_sd\n" +
+        "        dso_sc_pct = (dso_denom > 0) ? int((dso_sc * 100) / dso_denom) : 0\n" +
+        "        printf \"live_workers: %d\\n\", procs\n" +
+        "        printf \"total_pss_kib: %d\\n\", pss\n" +
+        "        printf \"worker_pss_kib: %d\\n\", w_pss\n" +
+        "        printf \"private_dirty_kib: %d\\n\", avg_pd\n" +
+        "        printf \"shared_clean_kib: %d\\n\", sc\n" +
+        "        printf \"shared_clean_pct: %d\\n\", sc_pct\n" +
+        "        printf \"dso_total_pss_kib: %d\\n\", dso_pss\n" +
+        "        printf \"dso_private_dirty_kib: %d\\n\", dso_avg_pd\n" +
+        "        printf \"dso_shared_clean_kib: %d\\n\", dso_sc\n" +
+        "        printf \"dso_shared_clean_pct: %d\\n\", dso_sc_pct\n" +
+        "    }\n" +
+        "' $FILES\n" +
+        ": > \"$STOP\"\n" +
+        "for p in $PIDS; do wait \"$p\" 2>/dev/null || true; done\n"
+    _cbs_write_or_fail(script_path, sh_code)
+    val (out, err, rc) = process_run("/bin/sh", [script_path, work_dir])
+    val _rm = dir_remove_all(work_dir)
+    if rc != 0:
+        _cbs_fail("cluster PSS sampler failed (rc={rc}): {err}{out}")
+    "schema: \"simple.cbs-cluster-pss/v1\"\nrequested_workers: {worker_count}\n{out}"
+
+fn cbs_tamper_pack_artifact_v1(pack_path: text, tamper_kind: text) -> text:
+    if not file_exists(pack_path):
+        _cbs_fail("cannot tamper missing artifact: {pack_path}")
+    if tamper_kind == "byte" or tamper_kind == "sha256":
+        val orig = file_read_bytes(pack_path)
+        if orig.len() == 0:
+            _cbs_fail("cannot byte-tamper empty artifact: {pack_path}")
+        var mutated: [u8] = []
+        var i = 0
+        while i < orig.len():
+            if i == orig.len() - 1:
+                mutated.push(((orig[i] as i64) ^ 1) as u8)
+            else:
+                mutated.push(orig[i])
+            i = i + 1
+        if not file_write_bytes(pack_path, mutated):
+            _cbs_fail("failed writing tampered bytes to {pack_path}")
+        return pack_path
+    if tamper_kind == "abi_major":
+        val content = file_read(pack_path)
+        var out_lines: [text] = []
+        var changed = false
+        for line in content.split("\n"):
+            if not changed and line.contains("compiler_codegen,"):
+                val mutated = line.replace(", 1, ", ", 99, ")
+                out_lines.push(mutated)
+                changed = true
+            elif not changed and line.trim().starts_with("abi_major:"):
+                out_lines.push("    abi_major: 99")
+                changed = true
+            else:
+                out_lines.push(line)
+        if not changed:
+            _cbs_fail("could not find abi_major entry in {pack_path}")
+        _cbs_write_or_fail(pack_path, out_lines.join("\n"))
+        return pack_path
+    if tamper_kind == "aspk_header":
+        val orig = file_read_bytes(pack_path)
+        if orig.len() < 8:
+            _cbs_fail("aspk too short to tamper magic: {pack_path}")
+        var mutated: [u8] = [66u8, 65u8, 68u8, 65u8, 80u8, 75u8, 48u8, 0u8]
+        var i = 8
+        while i < orig.len():
+            mutated.push(orig[i])
+            i = i + 1
+        if not file_write_bytes(pack_path, mutated):
+            _cbs_fail("failed writing corrupt aspk header to {pack_path}")
+        return pack_path
+    if tamper_kind == "generation":
+        val content = file_read(pack_path)
+        var out_lines: [text] = []
+        for line in content.split("\n"):
+            if line.trim().starts_with("generation_id:"):
+                out_lines.push("generation_id: \"gen-tampered-00000000\"")
+            else:
+                out_lines.push(line)
+        _cbs_write_or_fail(pack_path, out_lines.join("\n"))
+        return pack_path
+    _cbs_fail("unknown tamper_kind: {tamper_kind}")
+    pack_path
+
+fn cbs_verify_startup_latency_v1(bin_path: text, args: [text], runs: i64) -> i64:
+    val (p50, _p95, _out) = cbs_verify_startup_latency_p95_v1(bin_path, args, runs)
+    p50
+
+fn cbs_verify_startup_latency_p95_v1(bin_path: text, args: [text], runs: i64) -> (i64, i64, text):
+    if not file_exists(bin_path) or runs <= 0:
+        _cbs_fail("invalid binary or runs for cbs_verify_startup_latency_p95_v1: {bin_path}")
+    val (last_out, _le, lrc) = process_run(bin_path, args)
+    if lrc != 0:
+        _cbs_fail("probe invocation failed for {bin_path} (rc={lrc})")
+
+    val bench_dir = "/tmp/cbs_lat_{getpid()}_{time_now_unix_micros()}"
+    val _mk = dir_create_all(bench_dir)
+    val bench_c = "{bench_dir}/bench.c"
+    val bench_bin = "{bench_dir}/bench"
+    val c_code =
+        "#define _POSIX_C_SOURCE 200809L\n" +
+        "#include <stdio.h>\n" +
+        "#include <stdlib.h>\n" +
+        "#include <time.h>\n" +
+        "#include <unistd.h>\n" +
+        "#include <fcntl.h>\n" +
+        "#include <sys/wait.h>\n" +
+        "static int cmp_ll(const void *a, const void *b) {\n" +
+        "    long long x = *(const long long *)a;\n" +
+        "    long long y = *(const long long *)b;\n" +
+        "    return (x > y) - (x < y);\n" +
+        "}\n" +
+        "int main(int argc, char **argv) {\n" +
+        "    if (argc < 3) return 2;\n" +
+        "    int runs = atoi(argv[1]);\n" +
+        "    if (runs <= 0 || runs > 512) return 3;\n" +
+        "    long long *arr = (long long *)calloc((size_t)runs, sizeof(long long));\n" +
+        "    if (!arr) return 4;\n" +
+        "    int devnull = open(\"/dev/null\", O_WRONLY);\n" +
+        "    for (int i = -2; i < runs; i++) {\n" +
+        "        struct timespec t0, t1;\n" +
+        "        clock_gettime(CLOCK_MONOTONIC, &t0);\n" +
+        "        pid_t p = fork();\n" +
+        "        if (p < 0) return 5;\n" +
+        "        if (p == 0) {\n" +
+        "            if (devnull >= 0) { dup2(devnull, 1); dup2(devnull, 2); close(devnull); }\n" +
+        "            execvp(argv[2], &argv[2]);\n" +
+        "            _exit(127);\n" +
+        "        }\n" +
+        "        int st = 0;\n" +
+        "        if (waitpid(p, &st, 0) < 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0) return 6;\n" +
+        "        clock_gettime(CLOCK_MONOTONIC, &t1);\n" +
+        "        long long us = (t1.tv_sec - t0.tv_sec) * 1000000LL + (t1.tv_nsec - t0.tv_nsec) / 1000LL;\n" +
+        "        if (i >= 0) arr[i] = us;\n" +
+        "    }\n" +
+        "    if (devnull >= 0) close(devnull);\n" +
+        "    qsort(arr, (size_t)runs, sizeof(long long), cmp_ll);\n" +
+        "    int p50_idx = runs / 2;\n" +
+        "    int p95_idx = ((runs - 1) * 95) / 100;\n" +
+        "    printf(\"p50: %lld\\np95: %lld\\n\", arr[p50_idx], arr[p95_idx]);\n" +
+        "    free(arr);\n" +
+        "    return 0;\n" +
+        "}\n"
+    _cbs_write_or_fail(bench_c, c_code)
+    val (_, ce, cc_rc) = process_run("clang", ["-O2", bench_c, "-o", bench_bin])
+    if cc_rc != 0:
+        val _rm = dir_remove_all(bench_dir)
+        _cbs_fail("latency bench compile failed: {ce}")
+
+    var run_args: [text] = [runs.to_text(), bin_path]
+    for a in args:
+        run_args.push(a)
+    val (bo, be, brc) = process_run(bench_bin, run_args)
+    val _rm = dir_remove_all(bench_dir)
+    if brc != 0:
+        _cbs_fail("latency bench run failed (rc={brc}): {be}{bo}")
+    val p50 = cbs_sdn_field_i64_v1(bo, "p50")
+    val p95 = cbs_sdn_field_i64_v1(bo, "p95")
+    if p50 < 0 or p95 < 0:
+        _cbs_fail("unexpected latency bench output: {bo}")
+    (p50, p95, last_out)
+
+# Exact slim-core BFS walk matching `test/01_unit/compiler/driver/slim_core_closure_ratchet_spec.spl`
+fn _cbs_slim_closure_walk(entry: text, roots: [text]) -> ([text], [text]):
+    if not file_exists(entry):
+        _cbs_fail("closure entry missing: {entry}")
+    var queue: [text] = [entry]
+    var queued: Dict<text, bool> = {}
+    queued[_driver_physical_source_key(entry)] = true
+    var seen: Dict<text, bool> = {}
+    var unresolved: [text] = []
+    var head: i64 = 0
+    while head < queue.len():
+        val current = queue[head]
+        head = head + 1
+        val dir = _driver_entry_import_dirname(current)
+        val module = driver_closure_importer_module_v1(current)
+        for spec in driver_closure_import_specs_v1(current):
+            val spelling = if spec.starts_with(".") and not spec.starts_with(".."): module + spec else: spec
+            if seen.contains_key(dir + "|" + spelling): continue
+            seen[dir + "|" + spelling] = true
+            match driver_resolve_closure_import_v1(spec, roots, dir):
+                case SourceRootResolutionV1.Found(path):
+                    val owner = driver_closure_native_owner_v1(path, spelling, dir)
+                    val key = _driver_physical_source_key(owner)
+                    if not queued.contains_key(key):
+                        queued[key] = true
+                        queue = queue.push(owner)
+                case _: unresolved = unresolved.push(spelling)
+    (queue, unresolved)
+
+fn cbs_ratchet_closure_walk_v1(entry: text) -> (i64, [text]):
+    val (files, unresolved) = _cbs_slim_closure_walk(entry, _CBS_CLOSURE_ROOTS)
+    (files.len(), unresolved)
+
+fn _cbs_probe_mod_file(base: text) -> text:
+    if file_exists("{base}.spl"): return "{base}.spl"
+    if file_exists("{base}/__init__.spl"): return "{base}/__init__.spl"
+    if file_exists("{base}/mod.spl"): return "{base}/mod.spl"
+    ""
+
+fn _cbs_strip_layer_prefix(name: text) -> text:
+    val dot = name.index_of(".") ?? -1
+    if dot >= 1 and dot <= 3:
+        return name.substring(dot + 1)
+    name
+
+fn _cbs_build_layer_map(root: text) -> Dict<text, [text]>:
+    var m: Dict<text, [text]> = {}
+    val entries = dir_list(root) ?? []
+    for e in entries:
+        val seg = _cbs_strip_layer_prefix(e)
+        var xs = m[seg] ?? []
+        xs.push("{root}/{e}")
+        m[seg] = xs
+    m
+
+fn _cbs_extract_use_specs(content: text) -> [text]:
+    var specs: [text] = []
+    for raw_line in content.split("\n"):
+        val line = raw_line.trim()
+        if line == "" or line.starts_with("#"):
+            continue
+        var rest = ""
+        if line.starts_with("use "):
+            rest = line.substring(4).trim()
+        elif line.starts_with("export use "):
+            rest = line.substring(11).trim()
+        else:
+            continue
+        val brace = rest.index_of(".{") ?? -1
+        var mod_spec = rest
+        if brace > 0:
+            mod_spec = rest.substring(0, brace).trim()
+        elif rest.ends_with(".*"):
+            mod_spec = rest.substring(0, rest.len() - 2).trim()
+        else:
+            val sp = rest.index_of(" ") ?? -1
+            if sp > 0:
+                mod_spec = rest.substring(0, sp).trim()
+        if mod_spec != "" and not specs.contains(mod_spec):
+            specs.push(mod_spec)
+    specs
+
+fn _cbs_resolve_spec_layered(spec: text, importer_dir: text, comp_layers: Dict<text, [text]>, lib_layers: Dict<text, [text]>) -> text:
+    val fams = source_root_std_family_order_v1()
+    if spec.starts_with(".") and not spec.starts_with(".."):
+        val rel = spec.substring(1).replace(".", "/")
+        return _cbs_probe_mod_file("{importer_dir}/{rel}")
+    val rel_full = spec.replace(".", "/")
+    if spec.starts_with("std."):
+        val rel = spec.substring(4).replace(".", "/")
+        for r in ["src/compositions/core_host_slim", "src/compositions/backends_host_only"]:
+            val h = _cbs_probe_mod_file("{r}/lib/{rel}")
+            if h != "": return h
+            for fam in fams:
+                val h2 = _cbs_probe_mod_file("{r}/lib/{fam}/{rel}")
+                if h2 != "": return h2
+        val h0 = _cbs_probe_mod_file("src/lib/{rel}")
+        if h0 != "": return h0
+        for fam in fams:
+            val h2 = _cbs_probe_mod_file("src/lib/{fam}/{rel}")
+            if h2 != "": return h2
+        val parts = rel.split("/")
+        if parts.len() >= 2:
+            val seg = parts[0]
+            val tail = parts.slice(1, parts.len()).join("/")
+            for ld in (lib_layers[seg] ?? []):
+                val h3 = _cbs_probe_mod_file("{ld}/{tail}")
+                if h3 != "": return h3
+        return ""
+    if spec.starts_with("compiler."):
+        val rel = spec.substring(9).replace(".", "/")
+        for r in ["src/compositions/core_host_slim/compiler", "src/compositions/backends_host_only/compiler", "src/compiler"]:
+            val h = _cbs_probe_mod_file("{r}/{rel}")
+            if h != "": return h
+        val parts = rel.split("/")
+        if parts.len() >= 1:
+            val seg = parts[0]
+            val tail = parts.slice(1, parts.len()).join("/")
+            for cd in (comp_layers[seg] ?? []):
+                val sub = if tail == "": cd else: "{cd}/{tail}"
+                val h2 = _cbs_probe_mod_file(sub)
+                if h2 != "": return h2
+        return ""
+    if spec.starts_with("app."):
+        val rel = spec.substring(4).replace(".", "/")
+        for r in ["src/compositions/core_host_slim/app", "src/app"]:
+            val h = _cbs_probe_mod_file("{r}/{rel}")
+            if h != "": return h
+        return ""
+    for r in _CBS_CLOSURE_ROOTS:
+        val h = _cbs_probe_mod_file("{r}/{rel_full}")
+        if h != "": return h
+    ""
+
+fn cbs_ratchet_default_count_v1() -> i64:
+    val (files, unresolved) = _cbs_slim_closure_walk("src/compiler/15.blocks/blocks/default_composition.spl", _CBS_CLOSURE_ROOTS)
+    if unresolved.len() != 0:
+        _cbs_fail("default_composition closure had unresolved imports: {unresolved.join(\", \")}")
+    files.len()
+
+fn cbs_ratchet_cli_main_count_v1() -> i64:
+    val entry = "src/app/cli/main.spl"
+    if not file_exists(entry):
+        _cbs_fail("closure entry missing: {entry}")
+    val comp_layers = _cbs_build_layer_map("src/compiler")
+    val lib_layers = _cbs_build_layer_map("src/lib")
+    var queue: [text] = [entry]
+    var queued: Dict<text, bool> = {}
+    queued[entry] = true
+    var abs_cache: Dict<text, text> = {}
+    var head: i64 = 0
+    while head < queue.len() and queue.len() <= 2000:
+        val current = queue[head]
+        head = head + 1
+        val dir = dirname(current)
+        val content = file_read(current)
+        for spec in _cbs_extract_use_specs(content):
+            var resolved = ""
+            if not spec.starts_with(".") and abs_cache.contains_key(spec):
+                resolved = abs_cache[spec]
+            else:
+                resolved = _cbs_resolve_spec_layered(spec, dir, comp_layers, lib_layers)
+                if not spec.starts_with("."):
+                    abs_cache[spec] = resolved
+            if resolved != "" and not queued.contains_key(resolved):
+                queued[resolved] = true
+                queue.push(resolved)
+    queue.len()
+
+fn cbs_has_diagnostic_token_v1(log_text: text, token: text) -> bool:
+    log_text.contains(token)
+
+fn cbs_run_dynload_c_selfcheck_v1() -> (i64, text):
+    val out_dir = "/tmp/cbs_c_selfcheck_{getpid()}_{time_now_unix_micros()}"
+    val _mk = dir_create_all(out_dir)
+    val bin = "{out_dir}/rt_dynload_exact_selfcheck"
+    val cmd = "cc -std=c11 -Wall -Wextra -Werror -D_GNU_SOURCE -I src/runtime src/runtime/runtime_dynload.c src/runtime/test/rt_dynload_exact_selfcheck.c -ldl -o '{bin}' && '{bin}'"
+    val (stdout, stderr, rc) = process_run("/bin/sh", ["-c", cmd])
+    val _rm = dir_remove_all(out_dir)
+    (rc, "{stdout}{stderr}")
+
+fn cbs_probe_freebsd_qemu_status_v1() -> (text, text):
+    val has_qemu = file_exists("/usr/bin/qemu-system-x86_64") or file_exists("/usr/local/bin/qemu-system-x86_64")
+    val has_img = file_exists("build/freebsd/vm/FreeBSD-14.4-RELEASE-amd64-BASIC-CLOUDINIT-ufs.qcow2")
+    if has_qemu and has_img:
+        return ("READY", "qemu-system-x86_64 and FreeBSD image present")
+    ("BLOCKED", "qemu-system-x86_64={has_qemu} freebsd_image={has_img}; resume: sh scripts/check/check-freebsd-bootstrap-qemu.shs --smoke")
+
+fn cbs_cleanup_cache_v1():
+    val cache_dir = "/tmp/cbs_rtcore_cache_{getpid()}"
+    if file_exists(cache_dir):
+        val _rm = dir_remove_all(cache_dir)
+
+export cbs_setup_pack_workspace_v1
+export cbs_build_shared_packs_v1
+export cbs_inspect_binary_deps_v1
+export cbs_measure_cluster_pss_v1
+export cbs_tamper_pack_artifact_v1
+export cbs_verify_startup_latency_v1
+export cbs_verify_startup_latency_p95_v1
+export cbs_ratchet_default_count_v1
+export cbs_ratchet_cli_main_count_v1
+export cbs_has_diagnostic_token_v1
+export cbs_sdn_field_text_v1
+export cbs_sdn_field_i64_v1
+export cbs_compile_rt_consumer_v1
+export cbs_compile_rt_consumer_export_dynamic_probe_v1
+export cbs_host_triple_v1
+export cbs_host_abi_flavor_v1
+export cbs_ratchet_closure_walk_v1
+export cbs_run_dynload_c_selfcheck_v1
+export cbs_probe_freebsd_qemu_status_v1
+export cbs_cleanup_cache_v1
