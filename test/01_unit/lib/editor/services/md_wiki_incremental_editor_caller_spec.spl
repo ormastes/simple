@@ -1,0 +1,136 @@
+"""
+## Purpose and audience
+Editor-side wiring of incremental backlinks (WP-10). Audience: the Notes/editor
+maintainer who owns the `wiki-backlinks` panel and needs proof that a save,
+delete or rename of one note in a 200-note vault updates the panel exactly as
+a full rebuild would while re-parsing only the changed note.
+## Operator workflow
+Open a note, seed the controller's vault index, run `wiki-backlinks` once
+(this builds the controller's `MdWikiLinkGraph` from the whole vault, the
+workspace-open cost), then save/delete/rename one note through the watched
+file-change path and run `wiki-backlinks` again.
+## Compatibility and limitations
+Only the backlinks panel is incremental. Tasks, tags, properties, graph and
+quick-switch panels still build a full `MdWikiIndex`, because the link graph
+does not carry those facts. Detecting which note changed is a text compare of
+every note (no parsing); the parse counter measures parsing work only.
+## Verification guidance and troubleshooting
+`md_wiki_link_parse_count()` counts `md_wiki_extract_links` calls. A count of
+200 after a one-note edit means a caller fell back to a full rebuild. Panel
+equality is checked against `md_wiki_backlinks` over a full rebuild of the
+same document set.
+"""
+# Lifecycle: doc/03_plan/app/universal_platform/simple_universal_software_infrastructure_plan_2026-12-08.md
+# @manual_section: notes-vault-incremental-backlinks-editor
+
+use std.spec
+use std.editor.core.session.{EditSession}
+use std.editor.services.md_wiki_index.*
+use std.editor.services.md_search.*
+use std.editor.view.wiki_panel.*
+use app.editor.editor_controller.*
+use app.editor.editor_ctrl_wiki.*
+use app.io.mod.{dir_create_all, file_write}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+
+val TMP_ROOT: text = get_temp_dir().replace("\\", "/")
+
+fn note_name(i: i64) -> text:
+    if i < 10:
+        return "N00" + i.to_text()
+    if i < 100:
+        return "N0" + i.to_text()
+    "N" + i.to_text()
+
+# Fixed 200-note vault: note i links note i+1 (mod 200); every tenth note
+# also links Hub, so Hub starts with 20 backlinks.
+fn fixture_vault(root: text) -> [MdWikiDocument]:
+    var docs: [MdWikiDocument] = []
+    var i = 0
+    while i < 200:
+        var body = "Note " + i.to_text() + " links [[" + note_name((i + 1) % 200) + "]]"
+        if i % 10 == 0:
+            body = body + " and [[Hub]]"
+        docs.push(md_wiki_document(root + "/" + note_name(i) + ".md", body + ".\n"))
+        i = i + 1
+    docs
+
+fn open_fixture(root: text) -> EditorController:
+    expect(dir_create_all(root)).to_equal(true)
+    val hub_path = root + "/Hub.md"
+    expect(file_write(hub_path, "# Hub\n")).to_equal(true)
+    var session = EditSession.new()
+    session.open_file(hub_path)
+    var ctrl: EditorController = EditorController.new(session)
+    ctrl.vault_search_index = md_vault_search_index_new(root, fixture_vault(root))
+    ctrl
+
+fn panel_keys(panel: WikiPanel) -> [text]:
+    var keys: [text] = []
+    for row in panel.rows:
+        keys.push(row.path + ":" + row.line.to_text() + ":" + row.label)
+    keys
+
+fn full_rebuild_keys(ctrl: EditorController, path: text) -> [text]:
+    var keys: [text] = []
+    for link in md_wiki_backlinks(ctrl_wiki_index_open_documents(ctrl), path):
+        keys.push(link.source_path + ":" + link.line.to_text() + ":" + link.display)
+    keys
+
+describe "Editor wiki backlinks panel keeps one incremental link graph":
+
+    it "re-parses only the saved note and matches a full rebuild":
+        # @req REQ-WP10-008
+        step("Open Hub in a 200-note vault and build the graph once via wiki-backlinks")
+        val root = TMP_ROOT + "/wp10_incremental_editor_save"
+        var ctrl = open_fixture(root)
+        val hub_path = root + "/Hub.md"
+        md_wiki_link_parse_count_reset()
+        val first = ctrl._execute_palette_command("wiki-backlinks", "")
+        expect(first.status_msg).to_equal("wiki backlinks panel")
+        val open_parses = md_wiki_link_parse_count()
+        expect(open_parses).to_equal(201)
+        expect(ctrl.wiki_panel.rows.len()).to_equal(20)
+        step("Save N007 with a new [[Hub]] link through the watched file-change path")
+        val n7 = root + "/N007.md"
+        expect(file_write(n7, "Note 7 links [[N008]] and [[Hub]].\n")).to_equal(true)
+        ctrl._notify_lsp_file_changed(n7, 2)
+        md_wiki_link_parse_count_reset()
+        val second = ctrl._execute_palette_command("wiki-backlinks", "")
+        expect(second.status_msg).to_equal("wiki backlinks panel")
+        val edit_parses = md_wiki_link_parse_count()
+        # @capture(statistics): notes parsed at workspace open vs after one save
+        expect(edit_parses).to_equal(1)
+        step("Compare the panel with a full rebuild of the same documents")
+        expect(ctrl.wiki_panel.rows.len()).to_equal(21)
+        expect(panel_keys(ctrl.wiki_panel)).to_equal(full_rebuild_keys(ctrl, hub_path))
+        expect(ctrl.wiki_link_graph.matches_full_rebuild()).to_equal(true)
+
+    it "handles delete and rename without re-parsing the vault":
+        # @req REQ-WP10-009
+        step("Build the graph once for the 200-note vault")
+        val root = TMP_ROOT + "/wp10_incremental_editor_delete_rename"
+        var ctrl = open_fixture(root)
+        val hub_path = root + "/Hub.md"
+        ctrl._execute_palette_command("wiki-backlinks", "")
+        expect(ctrl.wiki_panel.rows.len()).to_equal(20)
+        step("Delete N010, which links Hub")
+        ctrl._notify_lsp_file_changed(root + "/N010.md", 3)
+        md_wiki_link_parse_count_reset()
+        ctrl._execute_palette_command("wiki-backlinks", "")
+        val delete_parses = md_wiki_link_parse_count()
+        expect(delete_parses).to_equal(0)
+        expect(ctrl.wiki_panel.rows.len()).to_equal(19)
+        expect(panel_keys(ctrl.wiki_panel)).to_equal(full_rebuild_keys(ctrl, hub_path))
+        step("Rename N020 to Renamed: delete the old path, create the new one")
+        val renamed = root + "/Renamed.md"
+        expect(file_write(renamed, "Note 20 links [[N021]] and [[Hub]].\n")).to_equal(true)
+        ctrl._notify_lsp_file_changed(root + "/N020.md", 3)
+        ctrl._notify_lsp_file_changed(renamed, 1)
+        md_wiki_link_parse_count_reset()
+        ctrl._execute_palette_command("wiki-backlinks", "")
+        val rename_parses = md_wiki_link_parse_count()
+        # @capture(statistics): notes parsed after a delete and after a rename
+        expect(rename_parses).to_equal(1)
+        expect(ctrl.wiki_panel.rows.len()).to_equal(19)
+        expect(ctrl.wiki_link_graph.matches_full_rebuild()).to_equal(true)
