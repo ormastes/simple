@@ -1,0 +1,695 @@
+# Fiber-Launchable Interpreter Test Runner Adapter (v1)
+#
+# Built directly on the shared `std.common.task_runner.process_fiber_pool_v1`
+# infrastructure (zero duplicated sizing, slot dispatch, admission, or
+# crash-quarantine logic; zero direct rt_* calls).
+#
+# Provides:
+# - Spec tier classification (`unit_pure` / `integration` / `isolated_process`)
+# - Per-fiber interpreter & spec isolation (`InterpFiberContextV1`,
+#   `SpecCollectorV1`, `VirtualIoCaptureV1`)
+# - Multi-fiber-per-process packing + crash-quarantine sequential retry
+# - Deterministic parent-authoritative manifest-order commit & SDN receipt
+
+use std.common.crypto.sha256.{sha256_text}
+use std.common.task_runner.fiber_scheduler.{
+    CARBON_DISPATCH_NONE, CARBON_DISPATCH_POOL_BATCH,
+    CARBON_DISPATCH_DEDICATED, CARBON_DISPATCH_RESTART_POOL
+}
+use std.common.task_runner.process_fiber_pool_v1.{
+    FIBER_SIZING_DEFAULT, FIBER_SIZING_EXPLICIT, FIBER_SIZING_AUTO,
+    POOL_ROLE_TEST,
+    FIBER_TIER_UNIT_PURE, FIBER_TIER_INTEGRATION, FIBER_TIER_ISOLATED_PROCESS,
+    DEFAULT_TEST_FIBER_PEAK_BYTES, DEFAULT_INTEGRATION_FIBER_PEAK_BYTES,
+    DEFAULT_COMPILER_FIBER_PEAK_BYTES, DEFAULT_PROC_RESERVE_BYTES,
+    ProcessFiberSizingInputV1, ProcessFiberSizingResultV1, ProcessFiberWorkItemV1,
+    ProcessFiberPoolConfigV1, ProcessFiberCommitRecordV1, ProcessFiberPoolV1,
+    process_fiber_default_peak_bytes_v1, process_fiber_resolve_count_v1,
+    process_fiber_pool_config_default_v1, process_fiber_pool_new_v1,
+    process_fiber_pool_poll_dispatch_v1, process_fiber_pool_commit_item_v1,
+    process_fiber_pool_process_crashed_v1, process_fiber_pool_dedicated_crashed_v1,
+    process_fiber_pool_all_done_v1, process_fiber_pool_ordered_commits_v1
+}
+
+@allow(primitive_api) # reason: test spec descriptor carrying file size estimate and source snapshot
+pub struct InterpTestSpecInputV1:
+    spec_path: text
+    source_text: text
+    est_bytes: i64
+
+@allow(primitive_api) # reason: isolated per-fiber replacement for std.spec module globals
+pub struct SpecCollectorV1:
+    suite_stack: [text]
+    current_suite: text
+    current_context: text
+    passed: i64
+    failed: i64
+    skipped: i64
+    pending: i64
+    expectations_evaluated: i64
+    errors: [text]
+    case_names: [text]
+    case_outcomes: [text]
+
+@allow(primitive_api) # reason: isolated per-fiber virtual stdout/stderr capture avoiding cross-fiber interleaving
+pub struct VirtualIoCaptureV1:
+    stdout_lines: [text]
+    stderr_lines: [text]
+    bytes_captured: i64
+    max_bytes: i64
+    truncated: bool
+
+@allow(primitive_api) # reason: per-fiber interpreter execution sandbox avoiding process-global 95.interp and std.spec state
+pub struct InterpFiberContextV1:
+    fiber_id: i64
+    item_index: i64
+    slot_index: i64
+    process_generation: i64
+    spec_path: text
+    tier: text
+    strict_mode: bool
+    execir_enabled: bool
+    fuel_budget: i64
+    max_call_depth: i64
+    timeout_ms: i64
+    collector: SpecCollectorV1
+    io_capture: VirtualIoCaptureV1
+
+@allow(primitive_api) # reason: immutable child-produced fiber outcome sealed for parent-authoritative commit
+pub struct InterpFiberOutcomeV1:
+    item_index: i64
+    spec_path: text
+    tier: text
+    passed: i64
+    failed: i64
+    skipped: i64
+    pending: i64
+    expectations_evaluated: i64
+    stdout: text
+    stderr: text
+    error: text
+    crashed: bool
+    attempt: i64
+    commit_mode: text
+    payload_digest: text
+
+@allow(primitive_api) # reason: callback execution verdict returned by an interpreter fiber runner hook
+pub struct InterpFiberExecResultV1:
+    ctx: InterpFiberContextV1
+    crashed: bool
+    crash_reason: text
+
+@allow(primitive_api) # reason: configuration for interpreter fiber test runner pools and sizing modes
+pub struct InterpFiberRunnerConfigV1:
+    pool_size: i64
+    sizing_mode: text
+    explicit_fibers: i64
+    cores_per_process: i64
+    io_wait_ratio_pct: i64
+    ram_per_process_bytes: i64
+    reserve_bytes: i64
+    per_fiber_peak_bytes: i64
+    memory_budget_bytes: i64
+    max_byte_tokens: i64
+    max_dedicated_procs: i64
+    max_pool_restarts: i64
+    max_item_retries: i64
+
+@allow(primitive_api) # reason: per-tier execution telemetry summary carrying integer counts and peak bytes
+pub struct InterpFiberTierSummaryV1:
+    tier: text
+    spec_count: i64
+    fibers_per_process: i64
+    sizing_mode: text
+    clamped_reason: text
+    pool_restarts: i64
+    quarantined_items: i64
+    sequential_retries: i64
+    memory_peak_bytes: i64
+    backpressure_pauses: i64
+
+@allow(primitive_api) # reason: complete deterministic run report across all spec tiers
+pub struct InterpFiberRunReportV1:
+    outcomes: [InterpFiberOutcomeV1]
+    tier_summaries: [InterpFiberTierSummaryV1]
+    total_specs: i64
+    total_passed: i64
+    total_failed: i64
+    total_skipped: i64
+    total_pending: i64
+    total_quarantined: i64
+    total_sequential_retries: i64
+    all_ok: bool
+
+@allow(primitive_api) # reason: returns default runner config honoring 4/2/1 tier defaults and 2 GiB/proc ceiling
+pub fn interp_fiber_runner_config_default_v1(pool_size: i64) -> InterpFiberRunnerConfigV1:
+    val p = if pool_size > 0: pool_size else: 2
+    InterpFiberRunnerConfigV1(
+        pool_size: p,
+        sizing_mode: FIBER_SIZING_DEFAULT,
+        explicit_fibers: 0,
+        cores_per_process: 2,
+        io_wait_ratio_pct: 50,
+        ram_per_process_bytes: 2147483648,
+        reserve_bytes: DEFAULT_PROC_RESERVE_BYTES,
+        per_fiber_peak_bytes: 0,
+        memory_budget_bytes: 2147483648 * p,
+        max_byte_tokens: 2147483648 * p,
+        max_dedicated_procs: if p > 1: p else: 2,
+        max_pool_restarts: 4,
+        max_item_retries: 1)
+
+fn _ifr_norm_path(path: text) -> text:
+    path.replace("\\", "/")
+
+pub fn interp_test_classify_tier_v1(file_path: text, content: text) -> text:
+    """Classify a spec into `unit_pure` (4/proc), `integration` (2/proc), or
+    `isolated_process` (1/proc) using path and process-global mutation markers."""
+    val p = _ifr_norm_path(file_path)
+    if (p.contains("/qemu/") or p.contains("/emulator/") or
+            p.contains("/baremetal/") or p.contains("/kernel/") or
+            p.contains("/database/") or p.contains("/lib/database/") or
+            p.contains("/system/") or p.contains("/03_system/")):
+        return FIBER_TIER_ISOLATED_PROCESS
+    if (content.contains("# @serial") or content.contains("# @isolated_process") or
+            content.contains("tag: \"serial\"") or content.contains("tag: 'serial'") or
+            content.contains("tag: \"isolated\"") or content.contains("tag: 'isolated'") or
+            content.contains("env_set(") or content.contains("env_remove") or
+            content.contains("rt_env_set") or content.contains("dir_set_cwd") or
+            content.contains("install_signal_handlers") or
+            content.contains("aggregate_registry_begin")):
+        return FIBER_TIER_ISOLATED_PROCESS
+    if (p.contains("/integration/") or p.contains("/02_integration/") or
+            p.contains("/shared/") or content.contains("# @integration") or
+            content.contains("tag: \"integration\"") or content.contains("tag: 'integration'")):
+        return FIBER_TIER_INTEGRATION
+    FIBER_TIER_UNIT_PURE
+
+pub fn interp_test_resolve_tier_sizing_v1(
+    tier: text,
+    cfg: InterpFiberRunnerConfigV1
+) -> ProcessFiberSizingResultV1:
+    val peak = if cfg.per_fiber_peak_bytes > 0:
+        cfg.per_fiber_peak_bytes
+    else:
+        process_fiber_default_peak_bytes_v1(POOL_ROLE_TEST, tier)
+    val inp = ProcessFiberSizingInputV1(
+        role: POOL_ROLE_TEST,
+        tier: tier,
+        mode: cfg.sizing_mode,
+        explicit_fibers: cfg.explicit_fibers,
+        cores_per_process: cfg.cores_per_process,
+        io_wait_ratio_pct: cfg.io_wait_ratio_pct,
+        ram_per_process_bytes: cfg.ram_per_process_bytes,
+        reserve_bytes: cfg.reserve_bytes,
+        per_fiber_peak_bytes: peak)
+    process_fiber_resolve_count_v1(inp)
+
+pub fn spec_collector_new_v1() -> SpecCollectorV1:
+    SpecCollectorV1(
+        suite_stack: [],
+        current_suite: "",
+        current_context: "",
+        passed: 0,
+        failed: 0,
+        skipped: 0,
+        pending: 0,
+        expectations_evaluated: 0,
+        errors: [],
+        case_names: [],
+        case_outcomes: [])
+
+@allow(primitive_api) # reason: initializes per-fiber virtual IO buffer with byte cap
+pub fn virtual_io_capture_new_v1(max_bytes: i64 = 65536) -> VirtualIoCaptureV1:
+    VirtualIoCaptureV1(
+        stdout_lines: [],
+        stderr_lines: [],
+        bytes_captured: 0,
+        max_bytes: if max_bytes > 0: max_bytes else: 65536,
+        truncated: false)
+
+fn _vio_append(vio: VirtualIoCaptureV1, is_err: bool, line: text) -> VirtualIoCaptureV1:
+    val blen = line.byte_len()
+    if vio.bytes_captured + blen > vio.max_bytes:
+        return VirtualIoCaptureV1(
+            stdout_lines: vio.stdout_lines,
+            stderr_lines: vio.stderr_lines,
+            bytes_captured: vio.bytes_captured,
+            max_bytes: vio.max_bytes,
+            truncated: true)
+    var next_out = vio.stdout_lines
+    var next_err = vio.stderr_lines
+    if is_err:
+        next_err = next_err.push(line)
+    else:
+        next_out = next_out.push(line)
+    VirtualIoCaptureV1(
+        stdout_lines: next_out,
+        stderr_lines: next_err,
+        bytes_captured: vio.bytes_captured + blen,
+        max_bytes: vio.max_bytes,
+        truncated: vio.truncated)
+
+pub fn interp_fiber_emit_stdout_v1(ctx: InterpFiberContextV1, line: text) -> InterpFiberContextV1:
+    InterpFiberContextV1(
+        fiber_id: ctx.fiber_id,
+        item_index: ctx.item_index,
+        slot_index: ctx.slot_index,
+        process_generation: ctx.process_generation,
+        spec_path: ctx.spec_path,
+        tier: ctx.tier,
+        strict_mode: ctx.strict_mode,
+        execir_enabled: ctx.execir_enabled,
+        fuel_budget: ctx.fuel_budget,
+        max_call_depth: ctx.max_call_depth,
+        timeout_ms: ctx.timeout_ms,
+        collector: ctx.collector,
+        io_capture: _vio_append(ctx.io_capture, false, line))
+
+pub fn interp_fiber_emit_stderr_v1(ctx: InterpFiberContextV1, line: text) -> InterpFiberContextV1:
+    InterpFiberContextV1(
+        fiber_id: ctx.fiber_id,
+        item_index: ctx.item_index,
+        slot_index: ctx.slot_index,
+        process_generation: ctx.process_generation,
+        spec_path: ctx.spec_path,
+        tier: ctx.tier,
+        strict_mode: ctx.strict_mode,
+        execir_enabled: ctx.execir_enabled,
+        fuel_budget: ctx.fuel_budget,
+        max_call_depth: ctx.max_call_depth,
+        timeout_ms: ctx.timeout_ms,
+        collector: ctx.collector,
+        io_capture: _vio_append(ctx.io_capture, true, line))
+
+@allow(too_many_arguments) # reason: explicit per-fiber isolated case outcome recording replacing std.spec globals
+@allow(primitive_api) # reason: records integer expectation tally inside isolated fiber collector
+pub fn interp_fiber_record_case_v1(
+    ctx: InterpFiberContextV1,
+    suite_name: text,
+    case_name: text,
+    outcome: text,
+    expectations: i64,
+    error_msg: text
+) -> InterpFiberContextV1:
+    """Record one BDD example result strictly inside this fiber's SpecCollectorV1."""
+    val c = ctx.collector
+    var next_passed = c.passed
+    var next_failed = c.failed
+    var next_skipped = c.skipped
+    var next_pending = c.pending
+    var next_errors = c.errors
+    if outcome == "pass":
+        next_passed = next_passed + 1
+    elif outcome == "fail":
+        next_failed = next_failed + 1
+        if error_msg != "":
+            next_errors = next_errors.push(error_msg)
+    elif outcome == "skip":
+        next_skipped = next_skipped + 1
+    elif outcome == "pending":
+        next_pending = next_pending + 1
+
+    val full_name = if suite_name != "": "{suite_name} > {case_name}" else: case_name
+    var next_names = c.case_names
+    var next_outcomes = c.case_outcomes
+    next_names = next_names.push(full_name)
+    next_outcomes = next_outcomes.push(outcome)
+    val next_exp = c.expectations_evaluated + (if expectations > 0: expectations else: 0)
+
+    val next_col = SpecCollectorV1(
+        suite_stack: c.suite_stack,
+        current_suite: suite_name,
+        current_context: c.current_context,
+        passed: next_passed,
+        failed: next_failed,
+        skipped: next_skipped,
+        pending: next_pending,
+        expectations_evaluated: next_exp,
+        errors: next_errors,
+        case_names: next_names,
+        case_outcomes: next_outcomes)
+
+    val tag = if outcome == "pass": "ok" elif outcome == "fail": "FAILED" else: outcome
+    val next_io = _vio_append(ctx.io_capture, false, "  it {case_name} ... {tag}")
+    InterpFiberContextV1(
+        fiber_id: ctx.fiber_id,
+        item_index: ctx.item_index,
+        slot_index: ctx.slot_index,
+        process_generation: ctx.process_generation,
+        spec_path: ctx.spec_path,
+        tier: ctx.tier,
+        strict_mode: ctx.strict_mode,
+        execir_enabled: ctx.execir_enabled,
+        fuel_budget: ctx.fuel_budget,
+        max_call_depth: ctx.max_call_depth,
+        timeout_ms: ctx.timeout_ms,
+        collector: next_col,
+        io_capture: next_io)
+
+@allow(too_many_arguments) # reason: builds isolated per-fiber interpreter context with explicit sandbox limits
+@allow(primitive_api) # reason: passes dense fiber/item/slot/generation indices and timeout bounds
+pub fn interp_fiber_context_begin_v1(
+    fiber_id: i64,
+    item_index: i64,
+    slot_index: i64,
+    process_generation: i64,
+    spec_path: text,
+    tier: text,
+    timeout_ms: i64 = 60000
+) -> InterpFiberContextV1:
+    InterpFiberContextV1(
+        fiber_id: fiber_id,
+        item_index: item_index,
+        slot_index: slot_index,
+        process_generation: process_generation,
+        spec_path: spec_path,
+        tier: tier,
+        strict_mode: false,
+        execir_enabled: true,
+        fuel_budget: 1000000,
+        max_call_depth: 512,
+        timeout_ms: timeout_ms,
+        collector: spec_collector_new_v1(),
+        io_capture: virtual_io_capture_new_v1(65536))
+
+@allow(primitive_api) # reason: seals immutable fiber outcome carrying crash status and attempt count
+pub fn interp_fiber_context_seal_v1(
+    ctx: InterpFiberContextV1,
+    crashed: bool,
+    crash_reason: text,
+    attempt: i64,
+    commit_mode: text
+) -> InterpFiberOutcomeV1:
+    val c = ctx.collector
+    val out_text = c.stdout_lines_text()
+    val err_text = if crash_reason != "":
+        crash_reason
+    elif c.errors.len() > 0:
+        c.errors.join("; ")
+    else:
+        ""
+    val stdout_joined = ctx.io_capture.stdout_lines.join("\n")
+    val stderr_joined = ctx.io_capture.stderr_lines.join("\n")
+    val digest_src = "{ctx.item_index}|{ctx.spec_path}|{ctx.tier}|{c.passed}|{c.failed}|{c.skipped}|{c.pending}|{c.expectations_evaluated}|{err_text}|{stdout_joined}"
+    val digest = sha256_text(digest_src)
+    InterpFiberOutcomeV1(
+        item_index: ctx.item_index,
+        spec_path: ctx.spec_path,
+        tier: ctx.tier,
+        passed: c.passed,
+        failed: if crashed and c.failed == 0: 1 else: c.failed,
+        skipped: c.skipped,
+        pending: c.pending,
+        expectations_evaluated: c.expectations_evaluated,
+        stdout: stdout_joined,
+        stderr: stderr_joined,
+        error: err_text,
+        crashed: crashed,
+        attempt: attempt,
+        commit_mode: commit_mode,
+        payload_digest: digest)
+
+impl SpecCollectorV1:
+    fn stdout_lines_text() -> text:
+        "{self.passed}/{self.failed}"
+
+fn _ifr_build_tier_pool_cfg(tier: text, cfg: InterpFiberRunnerConfigV1) -> ProcessFiberPoolConfigV1:
+    val peak = if cfg.per_fiber_peak_bytes > 0:
+        cfg.per_fiber_peak_bytes
+    else:
+        process_fiber_default_peak_bytes_v1(POOL_ROLE_TEST, tier)
+    val sizing_inp = ProcessFiberSizingInputV1(
+        role: POOL_ROLE_TEST,
+        tier: tier,
+        mode: cfg.sizing_mode,
+        explicit_fibers: cfg.explicit_fibers,
+        cores_per_process: cfg.cores_per_process,
+        io_wait_ratio_pct: cfg.io_wait_ratio_pct,
+        ram_per_process_bytes: cfg.ram_per_process_bytes,
+        reserve_bytes: cfg.reserve_bytes,
+        per_fiber_peak_bytes: peak)
+    var pool_cfg = process_fiber_pool_config_default_v1(POOL_ROLE_TEST, tier, cfg.pool_size, sizing_inp)
+    if cfg.memory_budget_bytes > 0:
+        pool_cfg.memory_budget_bytes = cfg.memory_budget_bytes
+    if cfg.max_byte_tokens > 0:
+        pool_cfg.max_byte_tokens = cfg.max_byte_tokens
+    if cfg.max_dedicated_procs > 0:
+        pool_cfg.max_dedicated_procs = cfg.max_dedicated_procs
+    pool_cfg.max_pool_restarts = cfg.max_pool_restarts
+    pool_cfg.max_item_retries = cfg.max_item_retries
+    pool_cfg
+
+fn _ifr_run_single_tier(
+    tier: text,
+    specs: [InterpTestSpecInputV1],
+    orig_indices: [i64],
+    cfg: InterpFiberRunnerConfigV1,
+    exec_fn: fn(InterpFiberContextV1) -> InterpFiberExecResultV1
+) -> (ProcessFiberPoolV1, [InterpFiberOutcomeV1]):
+    val pool_cfg = _ifr_build_tier_pool_cfg(tier, cfg)
+    var work_items: [ProcessFiberWorkItemV1] = []
+    var i: i64 = 0
+    while i < specs.len():
+        val sp = specs[i]
+        val est = if sp.est_bytes > 0: sp.est_bytes else: process_fiber_default_peak_bytes_v1(POOL_ROLE_TEST, tier)
+        work_items = work_items.push(ProcessFiberWorkItemV1(
+            item_id: sp.spec_path,
+            tier: tier,
+            est_bytes: est,
+            weight: est,
+            requires_isolation: tier == FIBER_TIER_ISOLATED_PROCESS))
+        i = i + 1
+
+    var pool = process_fiber_pool_new_v1(pool_cfg, work_items)
+    var sealed_by_local: [InterpFiberOutcomeV1?] = []
+    for _sp in specs:
+        sealed_by_local = sealed_by_local.push(None)
+
+    while not process_fiber_pool_all_done_v1(pool):
+        val step = process_fiber_pool_poll_dispatch_v1(pool)
+        pool = step.pool
+        val asgn = step.assignment
+        if asgn.dispatch_kind == CARBON_DISPATCH_NONE:
+            break
+        if asgn.dispatch_kind == CARBON_DISPATCH_RESTART_POOL:
+            continue
+
+        var batch_crashed = false
+        var k: i64 = 0
+        while k < asgn.item_indices.len():
+            val local_idx = asgn.item_indices[k]
+            val fiber_id = asgn.fiber_indices[k]
+            val sp = specs[local_idx]
+            val orig_idx = orig_indices[local_idx]
+            val ctx = interp_fiber_context_begin_v1(
+                fiber_id, orig_idx, asgn.slot_index, asgn.process_generation, sp.spec_path, tier)
+            val res = exec_fn(ctx)
+            if res.crashed:
+                if asgn.dispatch_kind == CARBON_DISPATCH_POOL_BATCH:
+                    # Preserve already-committed fibers [0..k-1] in this process slot;
+                    # quarantine [k..len-1] into dedicated 1x1 sequential retries!
+                    pool = process_fiber_pool_process_crashed_v1(pool, asgn.slot_index, res.crash_reason)
+                else:
+                    pool = process_fiber_pool_dedicated_crashed_v1(pool, local_idx, res.crash_reason)
+                val attempt = pool.item_attempts[local_idx]
+                val exhausted_mode = if asgn.dispatch_kind == CARBON_DISPATCH_POOL_BATCH: "dedicated_quarantine" else: "isolated_direct"
+                sealed_by_local[local_idx] = Some(interp_fiber_context_seal_v1(
+                    res.ctx, true, res.crash_reason, attempt, exhausted_mode))
+                batch_crashed = true
+                break
+            else:
+                val ok = res.ctx.collector.failed == 0 and res.ctx.collector.errors.len() == 0
+                val err_str = res.ctx.collector.errors.join("; ")
+                val attempt = pool.item_attempts[local_idx]
+                val temp_outcome = interp_fiber_context_seal_v1(
+                    res.ctx, false, "", attempt, "pending")
+                pool = process_fiber_pool_commit_item_v1(
+                    pool, local_idx, asgn.slot_index, fiber_id, ok,
+                    temp_outcome.payload_digest, err_str)
+                val commits = pool.commit_log
+                val commit_mode = if commits.len() > 0: commits[commits.len() - 1].mode else: "pooled"
+                sealed_by_local[local_idx] = Some(interp_fiber_context_seal_v1(
+                    res.ctx, false, "", attempt, commit_mode))
+            k = k + 1
+        if batch_crashed:
+            continue
+
+    var out_list: [InterpFiberOutcomeV1] = []
+    var j: i64 = 0
+    while j < specs.len():
+        match sealed_by_local[j]:
+            case Some(o):
+                out_list = out_list.push(o)
+            case None:
+                val orig_idx = orig_indices[j]
+                val sp = specs[j]
+                out_list = out_list.push(InterpFiberOutcomeV1(
+                    item_index: orig_idx,
+                    spec_path: sp.spec_path,
+                    tier: tier,
+                    passed: 0,
+                    failed: 1,
+                    skipped: 0,
+                    pending: 0,
+                    expectations_evaluated: 0,
+                    stdout: "",
+                    stderr: "",
+                    error: "uncommitted fiber outcome",
+                    crashed: true,
+                    attempt: 0,
+                    commit_mode: "none",
+                    payload_digest: ""))
+        j = j + 1
+    (pool, out_list)
+
+pub fn interp_fiber_runner_execute_v1(
+    specs: [InterpTestSpecInputV1],
+    cfg: InterpFiberRunnerConfigV1,
+    exec_fn: fn(InterpFiberContextV1) -> InterpFiberExecResultV1
+) -> InterpFiberRunReportV1:
+    """Partition specs by tier (`unit_pure`=4, `integration`=2, `isolated_process`=1),
+    dispatch through shared `ProcessFiberPoolV1`, quarantine crashes to 1x1 retries,
+    and publish outcomes deterministically in input manifest order."""
+    var unit_specs: [InterpTestSpecInputV1] = []
+    var unit_idx: [i64] = []
+    var int_specs: [InterpTestSpecInputV1] = []
+    var int_idx: [i64] = []
+    var iso_specs: [InterpTestSpecInputV1] = []
+    var iso_idx: [i64] = []
+
+    var i: i64 = 0
+    while i < specs.len():
+        val sp = specs[i]
+        val tier = interp_test_classify_tier_v1(sp.spec_path, sp.source_text)
+        if tier == FIBER_TIER_ISOLATED_PROCESS:
+            iso_specs = iso_specs.push(sp)
+            iso_idx = iso_idx.push(i)
+        elif tier == FIBER_TIER_INTEGRATION:
+            int_specs = int_specs.push(sp)
+            int_idx = int_idx.push(i)
+        else:
+            unit_specs = unit_specs.push(sp)
+            unit_idx = unit_idx.push(i)
+        i = i + 1
+
+    var all_by_manifest: [InterpFiberOutcomeV1?] = []
+    for _sp in specs:
+        all_by_manifest = all_by_manifest.push(None)
+
+    var summaries: [InterpFiberTierSummaryV1] = []
+    var total_quarantined: i64 = 0
+    var total_retries: i64 = 0
+
+    if unit_specs.len() > 0:
+        val (upool, uouts) = _ifr_run_single_tier(FIBER_TIER_UNIT_PURE, unit_specs, unit_idx, cfg, exec_fn)
+        for o in uouts:
+            all_by_manifest[o.item_index] = Some(o)
+        total_quarantined = total_quarantined + upool.quarantined_items
+        total_retries = total_retries + upool.sequential_retries_total
+        summaries = summaries.push(InterpFiberTierSummaryV1(
+            tier: FIBER_TIER_UNIT_PURE,
+            spec_count: unit_specs.len(),
+            fibers_per_process: upool.cfg.fibers_per_process,
+            sizing_mode: upool.cfg.sizing.mode_used,
+            clamped_reason: upool.cfg.sizing.clamped_reason,
+            pool_restarts: upool.carbon_pool.pool_restarts_total,
+            quarantined_items: upool.quarantined_items,
+            sequential_retries: upool.sequential_retries_total,
+            memory_peak_bytes: upool.memory_peak_bytes,
+            backpressure_pauses: upool.backpressure_pauses))
+
+    if int_specs.len() > 0:
+        val (ipool, iouts) = _ifr_run_single_tier(FIBER_TIER_INTEGRATION, int_specs, int_idx, cfg, exec_fn)
+        for o in iouts:
+            all_by_manifest[o.item_index] = Some(o)
+        total_quarantined = total_quarantined + ipool.quarantined_items
+        total_retries = total_retries + ipool.sequential_retries_total
+        summaries = summaries.push(InterpFiberTierSummaryV1(
+            tier: FIBER_TIER_INTEGRATION,
+            spec_count: int_specs.len(),
+            fibers_per_process: ipool.cfg.fibers_per_process,
+            sizing_mode: ipool.cfg.sizing.mode_used,
+            clamped_reason: ipool.cfg.sizing.clamped_reason,
+            pool_restarts: ipool.carbon_pool.pool_restarts_total,
+            quarantined_items: ipool.quarantined_items,
+            sequential_retries: ipool.sequential_retries_total,
+            memory_peak_bytes: ipool.memory_peak_bytes,
+            backpressure_pauses: ipool.backpressure_pauses))
+
+    if iso_specs.len() > 0:
+        val (spool, souts) = _ifr_run_single_tier(FIBER_TIER_ISOLATED_PROCESS, iso_specs, iso_idx, cfg, exec_fn)
+        for o in souts:
+            all_by_manifest[o.item_index] = Some(o)
+        total_quarantined = total_quarantined + spool.quarantined_items
+        total_retries = total_retries + spool.sequential_retries_total
+        summaries = summaries.push(InterpFiberTierSummaryV1(
+            tier: FIBER_TIER_ISOLATED_PROCESS,
+            spec_count: iso_specs.len(),
+            fibers_per_process: spool.cfg.fibers_per_process,
+            sizing_mode: spool.cfg.sizing.mode_used,
+            clamped_reason: spool.cfg.sizing.clamped_reason,
+            pool_restarts: spool.carbon_pool.pool_restarts_total,
+            quarantined_items: spool.quarantined_items,
+            sequential_retries: spool.sequential_retries_total,
+            memory_peak_bytes: spool.memory_peak_bytes,
+            backpressure_pauses: spool.backpressure_pauses))
+
+    var ordered_outcomes: [InterpFiberOutcomeV1] = []
+    var total_passed: i64 = 0
+    var total_failed: i64 = 0
+    var total_skipped: i64 = 0
+    var total_pending: i64 = 0
+    for maybe_o in all_by_manifest:
+        match maybe_o:
+            case Some(o):
+                ordered_outcomes = ordered_outcomes.push(o)
+                total_passed = total_passed + o.passed
+                total_failed = total_failed + o.failed
+                total_skipped = total_skipped + o.skipped
+                total_pending = total_pending + o.pending
+            case None:
+                total_failed = total_failed + 1
+
+    InterpFiberRunReportV1(
+        outcomes: ordered_outcomes,
+        tier_summaries: summaries,
+        total_specs: specs.len(),
+        total_passed: total_passed,
+        total_failed: total_failed,
+        total_skipped: total_skipped,
+        total_pending: total_pending,
+        total_quarantined: total_quarantined,
+        total_sequential_retries: total_retries,
+        all_ok: total_failed == 0)
+
+pub fn interp_fiber_runner_receipt_sdn_v1(report: InterpFiberRunReportV1) -> text:
+    val ok_txt = if report.all_ok: "true" else: "false"
+    var lines: [text] = [
+        "schema: simple-interp-fiber-runner-v1",
+        "total_specs: {report.total_specs}",
+        "total_passed: {report.total_passed}",
+        "total_failed: {report.total_failed}",
+        "total_skipped: {report.total_skipped}",
+        "total_pending: {report.total_pending}",
+        "total_quarantined: {report.total_quarantined}",
+        "total_sequential_retries: {report.total_sequential_retries}",
+        "all_ok: {ok_txt}",
+        "tiers |tier, specs, fibers_per_process, sizing_mode, clamped_reason, quarantined, retries, memory_peak_bytes|"
+    ]
+    for ts in report.tier_summaries:
+        lines = lines.push("    {ts.tier}, {ts.spec_count}, {ts.fibers_per_process}, {ts.sizing_mode}, {ts.clamped_reason}, {ts.quarantined_items}, {ts.sequential_retries}, {ts.memory_peak_bytes}")
+    lines = lines.push("outcomes |item_index, spec_path, tier, passed, failed, attempt, commit_mode, payload_digest|")
+    for o in report.outcomes:
+        lines = lines.push("    {o.item_index}, {o.spec_path}, {o.tier}, {o.passed}, {o.failed}, {o.attempt}, {o.commit_mode}, {o.payload_digest}")
+    lines.join("\n") + "\n"
+
+export InterpTestSpecInputV1, SpecCollectorV1, VirtualIoCaptureV1
+export InterpFiberContextV1, InterpFiberOutcomeV1, InterpFiberExecResultV1
+export InterpFiberRunnerConfigV1, InterpFiberTierSummaryV1, InterpFiberRunReportV1
+export interp_fiber_runner_config_default_v1
+export interp_test_classify_tier_v1, interp_test_resolve_tier_sizing_v1
+export spec_collector_new_v1, virtual_io_capture_new_v1
+export interp_fiber_emit_stdout_v1, interp_fiber_emit_stderr_v1, interp_fiber_record_case_v1
+export interp_fiber_context_begin_v1, interp_fiber_context_seal_v1
+export interp_fiber_runner_execute_v1, interp_fiber_runner_receipt_sdn_v1
