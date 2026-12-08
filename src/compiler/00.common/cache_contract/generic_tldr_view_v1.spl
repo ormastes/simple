@@ -18,10 +18,18 @@
 use std.common.crypto.sha256.{sha256_text}
 use std.common.string_core.{text_to_bytes}
 use std.common.base_encoding.utilities.{validated_utf8_bytes_to_text_linear}
-use compiler.common.cache_contract.generic_open_need_v1.{GenericOpenNeedsSlotV1}
+use compiler.common.cache_contract.generic_open_need_v1.{
+    GenericOpenNeedV1, GenericOpenNeedsSlotV1,
+    generic_open_needs_canonical_v1, generic_open_needs_identity_digest_v1
+}
 use compiler.common.cache_contract.physical_tld_v1.{three_payload_contract_digest_valid_v1}
 use compiler.common.cache_contract.hash_algorithm_registry_v1.{digest_v1_new, digest_v1_text,
     HASH_ALGO_SHA256_V1, digest_v1_parse}
+use compiler.common.cache_contract.canonical_cache_codec_v1.{
+    FrozenPayloadFormatV1,
+    canonical_frozen_immutable_encode_parts_v1,
+    canonical_frozen_immutable_decode_v1
+}
 
 pub val GENERIC_TLDR_VIEW_SCHEMA_V2 = "generic-tldr-view/v2"
 pub val GENERIC_TEMPLATE_SECTION_MAGIC_V2 = "generic-template-section/v2"
@@ -860,3 +868,301 @@ pub fn generic_template_section_decode_v2(data: text) -> GenericTemplateSectionD
     if body == "" or sha256_text(body) != toks[0] or _frame_v2(toks[0]) + body != data:
         return _decode_fail_v1("invalid v2 section seal or canonical form")
     GenericTemplateSectionDecodeV1(ok: true, section: GenericTemplateSectionV1(entries: entries, digest: toks[0]), error: "")
+
+# ----------------------------------------------------------------------------
+# IAS M5: @support_async_immutable("open_needs") + Kind-6 / FPT1 TLDR exposure
+# ----------------------------------------------------------------------------
+
+pub val GENERIC_TLDR_OPEN_NEEDS_ATTR_V1: text = "open_needs"
+pub val GENERIC_TLDR_FROZEN_SCHEMA_ID_V1: text = "simple.frozen-generic-tldr/v1"
+pub val GENERIC_TLDR_FPT1_SCHEMA_ID_V1: text = "simple.frozen-generic-tldr-fpt1/v1"
+
+pub enum GenericTldrAsyncAwaitStatusV1:
+    Waiting
+    Ready(text)
+    ProducerFailed(text)
+
+# reason: port decouples 00.common/cache_contract from compiler.common.data.async_init_registry_v1 and nogc_async_mut
+@allow(primitive_api)
+pub struct GenericTldrAsyncInitPortV1:
+    new_fn: fn(i64) -> i64
+    claim_fn: fn(i64, text, text, i64) -> Result<i64, text>
+    publish_fn: fn(i64, text, text, i64, text) -> Result<bool, text>
+    fail_fn: fn(i64, text, text, i64, text) -> Result<bool, text>
+    await_fn: fn(i64, text, text, text) -> Result<GenericTldrAsyncAwaitStatusV1, text>
+    slot_id_fn: fn(i64, text, text) -> i64
+    slot_count_fn: fn(i64) -> i64
+
+# reason: permit binds symbol_id, epoch, attempt, and numeric wait-port slot ordinal
+@allow(primitive_api)
+pub struct GenericTldrOpenNeedsPermitV1:
+    symbol_id: text
+    attr: text
+    slot_id: i64
+    epoch: i64
+    attempt: i64
+
+@support_async_immutable("open_needs")
+pub class GenericTldrOpenNeedsEntryV1:
+    symbol_id: text
+    template_id: text
+    open_needs: GenericOpenNeedsSlotV1 = GenericOpenNeedsSlotV1.Absent
+
+# reason: store tracks opaque port registry handle and integer epoch without upward deps
+@allow(primitive_api)
+pub struct GenericTldrOpenNeedsStoreV1:
+    port: GenericTldrAsyncInitPortV1?
+    registry_handle: i64
+    epoch: i64
+    async_entries: Dict<text, GenericTldrOpenNeedsEntryV1>
+    entries: Dict<text, GenericTemplateEntryV1>
+
+fn _tldr_clone_async_entries_v1(
+    src: Dict<text, GenericTldrOpenNeedsEntryV1>
+) -> Dict<text, GenericTldrOpenNeedsEntryV1>:
+    var out: Dict<text, GenericTldrOpenNeedsEntryV1> = {}
+    for k in src.keys():
+        out[k] = src[k]
+    out
+
+fn _tldr_clone_entries_v1(
+    src: Dict<text, GenericTemplateEntryV1>
+) -> Dict<text, GenericTemplateEntryV1>:
+    var out: Dict<text, GenericTemplateEntryV1> = {}
+    for k in src.keys():
+        out[k] = src[k]
+    out
+
+# reason: build epoch integer forwarded to injected AsyncInitRegistryV1 port
+@allow(primitive_api)
+pub fn generic_tldr_open_needs_store_new_v1(
+    epoch: i64 = 1,
+    port: GenericTldrAsyncInitPortV1? = None
+) -> GenericTldrOpenNeedsStoreV1:
+    val reg_handle = match port:
+        case Some(p): (p.new_fn)(epoch)
+        case None: -1
+    val async_entries: Dict<text, GenericTldrOpenNeedsEntryV1> = {}
+    val entries: Dict<text, GenericTemplateEntryV1> = {}
+    GenericTldrOpenNeedsStoreV1(
+        port: port,
+        registry_handle: reg_handle,
+        epoch: epoch,
+        async_entries: async_entries,
+        entries: entries
+    )
+
+# reason: producer attempt counter forwarded to injected AsyncInitRegistryV1 port
+@allow(primitive_api)
+pub fn generic_tldr_open_needs_claim_v1(
+    store: GenericTldrOpenNeedsStoreV1,
+    entry: GenericTemplateEntryV1,
+    attempt: i64 = 1
+) -> Result<(GenericTldrOpenNeedsStoreV1, GenericTldrOpenNeedsPermitV1), text>:
+    if entry.symbol_id == "":
+        return Err("tldr open_needs: symbol_id must not be empty")
+    if store.async_entries.contains_key(entry.symbol_id):
+        return Err("E_ASYNC_INIT_DUPLICATE: open_needs for '{entry.symbol_id}' already claimed")
+    val p = match store.port:
+        case Some(port): port
+        case None: return Err("E_ASYNC_INIT_MISSING: GenericTldrAsyncInitPortV1 is not configured")
+    val slot_id = (p.claim_fn)(store.registry_handle, entry.symbol_id, GENERIC_TLDR_OPEN_NEEDS_ATTR_V1, attempt)?
+    var next_async = _tldr_clone_async_entries_v1(store.async_entries)
+    next_async[entry.symbol_id] = GenericTldrOpenNeedsEntryV1(
+        symbol_id: entry.symbol_id,
+        template_id: entry.symbol_id,
+        open_needs: GenericOpenNeedsSlotV1.Absent
+    )
+    var next_entries = _tldr_clone_entries_v1(store.entries)
+    var clean_entry = entry
+    clean_entry.open_needs = GenericOpenNeedsSlotV1.Absent
+    next_entries[entry.symbol_id] = clean_entry
+    val next_store = GenericTldrOpenNeedsStoreV1(
+        port: store.port,
+        registry_handle: store.registry_handle,
+        epoch: store.epoch,
+        async_entries: next_async,
+        entries: next_entries
+    )
+    val permit = GenericTldrOpenNeedsPermitV1(
+        symbol_id: entry.symbol_id,
+        attr: GENERIC_TLDR_OPEN_NEEDS_ATTR_V1,
+        slot_id: slot_id,
+        epoch: store.epoch,
+        attempt: attempt
+    )
+    Ok((next_store, permit))
+
+pub fn generic_tldr_open_needs_publish_v1(
+    store: GenericTldrOpenNeedsStoreV1,
+    permit: GenericTldrOpenNeedsPermitV1,
+    symbol_id: text,
+    rows: [GenericOpenNeedV1]
+) -> Result<GenericTldrOpenNeedsStoreV1, text>:
+    if not store.entries.contains_key(symbol_id) or not store.async_entries.contains_key(symbol_id):
+        return Err("E_ASYNC_INIT_MISSING: tldr entry '{symbol_id}' is not registered")
+    if permit.symbol_id != symbol_id or permit.attr != GENERIC_TLDR_OPEN_NEEDS_ATTR_V1:
+        return Err("E_ASYNC_INIT_STALE: permit mismatch for '{symbol_id}'")
+    val p = match store.port:
+        case Some(port): port
+        case None: return Err("E_ASYNC_INIT_MISSING: GenericTldrAsyncInitPortV1 is not configured")
+    val existing = store.entries[symbol_id]
+    match existing.open_needs:
+        case GenericOpenNeedsSlotV1.Filled(_):
+            return Err("E_ASYNC_INIT_DUPLICATE: open_needs for '{symbol_id}' is already filled")
+        case GenericOpenNeedsSlotV1.Absent:
+            pass
+    val canonical = generic_open_needs_canonical_v1(rows)?
+    val digest = generic_open_needs_identity_digest_v1(canonical)
+    val _ok = (p.publish_fn)(store.registry_handle, symbol_id, permit.attr, permit.attempt, digest)?
+    var next_async = _tldr_clone_async_entries_v1(store.async_entries)
+    next_async[symbol_id] = GenericTldrOpenNeedsEntryV1(
+        symbol_id: symbol_id,
+        template_id: symbol_id,
+        open_needs: GenericOpenNeedsSlotV1.Filled(canonical)
+    )
+    var updated = existing
+    updated.open_needs = GenericOpenNeedsSlotV1.Filled(canonical)
+    var next_entries = _tldr_clone_entries_v1(store.entries)
+    next_entries[symbol_id] = updated
+    Ok(GenericTldrOpenNeedsStoreV1(
+        port: store.port,
+        registry_handle: store.registry_handle,
+        epoch: store.epoch,
+        async_entries: next_async,
+        entries: next_entries
+    ))
+
+pub fn generic_tldr_open_needs_fail_v1(
+    store: GenericTldrOpenNeedsStoreV1,
+    permit: GenericTldrOpenNeedsPermitV1,
+    symbol_id: text,
+    reason: text
+) -> Result<GenericTldrOpenNeedsStoreV1, text>:
+    if not store.async_entries.contains_key(symbol_id):
+        return Err("E_ASYNC_INIT_MISSING: tldr entry '{symbol_id}' is not registered")
+    if permit.symbol_id != symbol_id or permit.attr != GENERIC_TLDR_OPEN_NEEDS_ATTR_V1:
+        return Err("E_ASYNC_INIT_STALE: permit mismatch for '{symbol_id}'")
+    val p = match store.port:
+        case Some(port): port
+        case None: return Err("E_ASYNC_INIT_MISSING: GenericTldrAsyncInitPortV1 is not configured")
+    val _ok = (p.fail_fn)(store.registry_handle, symbol_id, permit.attr, permit.attempt, reason)?
+    Ok(store)
+
+pub fn generic_tldr_open_needs_await_v1(
+    store: GenericTldrOpenNeedsStoreV1,
+    consumer: text,
+    symbol_id: text
+) -> Result<(GenericTldrOpenNeedsStoreV1, GenericTldrAsyncAwaitStatusV1), text>:
+    if not store.async_entries.contains_key(symbol_id):
+        return Err("E_ASYNC_INIT_MISSING: tldr entry '{symbol_id}' has no claimed open_needs producer")
+    val p = match store.port:
+        case Some(port): port
+        case None: return Err("E_ASYNC_INIT_MISSING: GenericTldrAsyncInitPortV1 is not configured")
+    val outcome = (p.await_fn)(store.registry_handle, consumer, symbol_id, GENERIC_TLDR_OPEN_NEEDS_ATTR_V1)?
+    Ok((store, outcome))
+
+pub fn generic_tldr_open_needs_get_v1(
+    store: GenericTldrOpenNeedsStoreV1, symbol_id: text
+) -> Result<GenericOpenNeedsSlotV1, text>:
+    if not store.async_entries.contains_key(symbol_id):
+        return Err("E_ASYNC_INIT_MISSING: tldr entry '{symbol_id}' is not registered")
+    val entry = store.async_entries[symbol_id]
+    match entry.open_needs:
+        case GenericOpenNeedsSlotV1.Filled(_): Ok(entry.open_needs)
+        case GenericOpenNeedsSlotV1.Absent:
+            Err("E_ATTR_NOT_READY: '{symbol_id}.open_needs' is not published")
+
+# reason: returns numeric wait-port slot ordinal for a template open_needs cell, or -1 if unregistered
+@allow(primitive_api)
+pub fn generic_tldr_open_needs_slot_id_v1(
+    store: GenericTldrOpenNeedsStoreV1, symbol_id: text
+) -> i64:
+    if not store.async_entries.contains_key(symbol_id):
+        return -1
+    match store.port:
+        case Some(p): (p.slot_id_fn)(store.registry_handle, symbol_id, GENERIC_TLDR_OPEN_NEEDS_ATTR_V1)
+        case None: -1
+
+# reason: returns allocated async slot count for TLDR open_needs (0 when unused)
+@allow(primitive_api)
+pub fn generic_tldr_open_needs_slot_count_v1(store: GenericTldrOpenNeedsStoreV1) -> i64:
+    match store.port:
+        case Some(p): (p.slot_count_fn)(store.registry_handle)
+        case None: 0
+
+fn _tldr_default_type_args_digest_v1(section_digest: text, type_args_digest: text) -> text:
+    if type_args_digest != "":
+        return type_args_digest
+    sha256_text("generic-tldr-section/v2:" + section_digest)
+
+pub fn generic_tldr_section_encode_frozen_kind6_v1(
+    section: GenericTemplateSectionV1,
+    revision_id: text,
+    type_args_digest: text = ""
+) -> Result<[u8], text>:
+    val encoded_text = generic_template_section_encode_v2(section)?
+    val payload_bytes = text_to_bytes(encoded_text)
+    val resolved_args = _tldr_default_type_args_digest_v1(section.digest, type_args_digest)
+    canonical_frozen_immutable_encode_parts_v1(
+        GENERIC_TLDR_FROZEN_SCHEMA_ID_V1, resolved_args, revision_id,
+        FrozenPayloadFormatV1.Raw, payload_bytes)
+
+pub fn generic_tldr_section_decode_frozen_kind6_v1(
+    encoded: [u8],
+    expected_section_digest: text,
+    revision_id: text,
+    type_args_digest: text = ""
+) -> Result<GenericTemplateSectionV1, text>:
+    if expected_section_digest == "":
+        return Err("E_FROZEN_TAMPERED: expected_section_digest must not be empty")
+    val resolved_args = _tldr_default_type_args_digest_v1(expected_section_digest, type_args_digest)
+    val dec = canonical_frozen_immutable_decode_v1(
+        encoded, GENERIC_TLDR_FROZEN_SCHEMA_ID_V1, resolved_args, revision_id)
+    if not dec.ok:
+        return Err(dec.error)
+    val obj = match dec.value:
+        case Some(v): v
+        case None: return Err("E_FROZEN_TAMPERED: missing decoded kind-6 tldr payload")
+    val fmt_ok = match obj.payload_format:
+        case FrozenPayloadFormatV1.Raw: true
+        case _: false
+    if not fmt_ok:
+        return Err("E_FROZEN_TAMPERED: unexpected kind-6 tldr payload format")
+    val wire_text = match validated_utf8_bytes_to_text_linear(obj.payload_bytes):
+        case Ok(t): t
+        case Err(_): return Err("E_FROZEN_TAMPERED: invalid UTF-8 in kind-6 tldr section")
+    val decoded = generic_template_section_decode_v2(wire_text)
+    if not decoded.ok:
+        return Err("E_FROZEN_TAMPERED: " + decoded.error)
+    if decoded.section.digest != expected_section_digest:
+        return Err("E_FROZEN_TAMPERED: tldr section digest mismatch")
+    Ok(decoded.section)
+
+pub fn generic_tldr_fpt1_wrap_frozen_kind6_v1(
+    fpt1_bytes: [u8],
+    revision_id: text,
+    type_args_digest: text
+) -> Result<[u8], text>:
+    canonical_frozen_immutable_encode_parts_v1(
+        GENERIC_TLDR_FPT1_SCHEMA_ID_V1, type_args_digest, revision_id,
+        FrozenPayloadFormatV1.Fpt1, fpt1_bytes)
+
+pub fn generic_tldr_fpt1_unwrap_frozen_kind6_v1(
+    encoded: [u8],
+    revision_id: text,
+    type_args_digest: text
+) -> Result<[u8], text>:
+    val dec = canonical_frozen_immutable_decode_v1(
+        encoded, GENERIC_TLDR_FPT1_SCHEMA_ID_V1, type_args_digest, revision_id)
+    if not dec.ok:
+        return Err(dec.error)
+    match dec.value:
+        case Some(v):
+            val fmt_ok = match v.payload_format:
+                case FrozenPayloadFormatV1.Fpt1: true
+                case _: false
+            if not fmt_ok:
+                return Err("E_FROZEN_TAMPERED: unexpected kind-6 fpt1 payload format")
+            Ok(v.payload_bytes)
+        case None: Err("E_FROZEN_TAMPERED: missing decoded kind-6 fpt1 tldr payload")
