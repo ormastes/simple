@@ -1,0 +1,109 @@
+# reason: broker backend contract fixes i64 timestamps/cursors and text ids (design section 8).
+#![allow(primitive_api)]
+# BrokerBackendV1 adapter over DebugServiceV1 (design section 8, item G).
+# DebugServiceV1 stays authoritative for session identity, policy and receipts; the broker
+# maps its external <daemon>/<sid> handle onto a DebugServiceV1 session. Launching a real
+# inferior and draining its output into the journal is M3 (Simple execution), not this adapter.
+# State lives in this value: callers must thread the updated backend (owner_*_b entry points).
+use std.common.debug.service_v1.{DebugServiceV1}
+use std.common.debug.contracts_v1.{DebugSessionId, DebugRootOperationV1, DebugPerturbationV1, debug_policy_development_v1}
+use std.nogc_sync_mut.io_runtime.{time_now_monotonic_ms}
+use app.debug_broker.ids.{QualifiedSessionId, qualified_id_format}
+use app.debug_broker.state.{SessionRecordV1, record_new, record_on_resume, record_close}
+use app.debug_broker.backend.{SessionObservationV1, BrokerBackendV1, observation_v1}
+
+pub struct DebugServiceBackendV1:
+    service: DebugServiceV1
+    handles: {text: text}
+    records: [SessionRecordV1]
+
+pub fn debug_service_backend_v1() -> DebugServiceBackendV1:
+    DebugServiceBackendV1(service: DebugServiceV1.create(), handles: {}, records: [])
+
+fn replace_record(records: [SessionRecordV1], rec: SessionRecordV1) -> [SessionRecordV1]:
+    var out: [SessionRecordV1] = []
+    for r in records:
+        if qualified_id_format(r.id) == qualified_id_format(rec.id):
+            out.push(rec)
+        else:
+            out.push(r)
+    out
+
+fn find_record(records: [SessionRecordV1], qid: text) -> Option<SessionRecordV1>:
+    for r in records:
+        if qualified_id_format(r.id) == qid:
+            return Some(r)
+    None
+
+impl DebugServiceBackendV1:
+    fn service_session_count() -> i64:
+        self.service.session_count()
+
+    fn handle_of(id: QualifiedSessionId) -> Option<DebugSessionId>:
+        val qid = qualified_id_format(id)
+        if self.handles.contains_key(qid):
+            return Some(DebugSessionId(value: self.handles[qid]))
+        None
+
+impl BrokerBackendV1 for DebugServiceBackendV1:
+    me fn launch(spec: {text: text}, id: QualifiedSessionId) -> Result<SessionObservationV1, text>:
+        val payload = spec["payload"] ?? ""
+        match self.service.open_session("unbound-launch:{payload}", debug_policy_development_v1()):
+            case Err(e):
+                Err(e)
+            case Ok(sid):
+                val now = time_now_monotonic_ms()
+                val rec = record_on_resume(record_new(id, "service-v1", now), now)
+                self.handles[qualified_id_format(id)] = sid.value
+                self.records.push(rec)
+                Ok(observation_v1(rec, now, "launched {payload}"))
+
+    me fn observe(id: QualifiedSessionId, core: text) -> Result<SessionObservationV1, text>:
+        match find_record(self.records, qualified_id_format(id)):
+            case None:
+                Err("backend has no session {qualified_id_format(id)}")
+            case Some(rec):
+                Ok(observation_v1(rec, time_now_monotonic_ms(), "observed"))
+
+    me fn resume(id: QualifiedSessionId, core: text, step: bool) -> Result<SessionObservationV1, text>:
+        match find_record(self.records, qualified_id_format(id)):
+            case None:
+                Err("backend has no session {qualified_id_format(id)}")
+            case Some(rec):
+                match self.handle_of(id):
+                    case None:
+                        Err("backend has no service handle for {qualified_id_format(id)}")
+                    case Some(sid):
+                        val action = if step: "step" else: "resume"
+                        val receipt = self.service.authorize(sid, DebugRootOperationV1.Control, DebugPerturbationV1.Stopping, action)
+                        if not receipt.allowed:
+                            return Err("DebugServiceV1 denied {action}: {receipt.reason}")
+                        val now = time_now_monotonic_ms()
+                        val next = record_on_resume(rec, now)
+                        self.records = replace_record(self.records, next)
+                        Ok(observation_v1(next, now, action))
+
+    me fn close(id: QualifiedSessionId, core: text) -> Result<SessionObservationV1, text>:
+        match find_record(self.records, qualified_id_format(id)):
+            case None:
+                Err("backend has no session {qualified_id_format(id)}")
+            case Some(rec):
+                match self.handle_of(id):
+                    case None:
+                        Err("backend has no service handle for {qualified_id_format(id)}")
+                    case Some(sid):
+                        match self.service.close_session(sid):
+                            case Err(e):
+                                Err(e)
+                            case Ok(_):
+                                val now = time_now_monotonic_ms()
+                                val next = record_close(rec, now)
+                                self.records = replace_record(self.records, next)
+                                Ok(observation_v1(next, now, "closed"))
+
+    me fn detach(id: QualifiedSessionId, core: text) -> Result<SessionObservationV1, text>:
+        match find_record(self.records, qualified_id_format(id)):
+            case None:
+                Err("backend has no session {qualified_id_format(id)}")
+            case Some(rec):
+                Ok(observation_v1(rec, time_now_monotonic_ms(), "detached"))
