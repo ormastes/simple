@@ -140,6 +140,7 @@ fn qualified_runtime_arity(method: &str, rt_name: &str) -> Option<usize> {
         | "rt_array_reserve"
         | "rt_index_get"
         | "rt_get"
+        | "rt_at"
         | "rt_index_set"
         | "rt_enum_check_discriminant"
         | "rt_struct_check_type"
@@ -2281,10 +2282,10 @@ impl LlvmBackend {
             let mut arg_vals: Vec<inkwell::values::BasicMetadataValueEnum> = Vec::new();
             for (arg_idx, arg) in args.iter().enumerate() {
                 let mut val = self.get_vreg(arg, vreg_map)?;
-                // args[0] is the receiver; the membership needle (args[1])
+                // args[0] is the receiver; the membership needle / `rt_get` index (args[1])
                 // must be boxed to match the tagged store — see
-                // build_wrap_membership_needle (functions.rs).
-                if rt_fn_name == "rt_contains" && arg_idx == 1 {
+                // llvm_rt_arg_is_tagged_value (functions.rs).
+                if super::llvm_rt_arg_is_tagged_value(rt_fn_name, arg_idx) {
                     val = self.build_wrap_membership_needle(*arg, val, vreg_types, builder, module)?;
                 }
                 let casted = self.coerce_value_to_type(val, Some(i64_type.into()), builder)?;
@@ -2474,6 +2475,7 @@ impl LlvmBackend {
                 "reserve" => Some("rt_array_reserve"),
                 "slice" => Some("rt_slice_text_bytes"),
                 "len" => Some("rt_len"),
+                "get" if super::llvm_get_owner_is_array(&qualified_name) => Some("rt_at"),
                 "get" => Some("rt_get"),
                 "set" => Some("rt_index_set"),
                 "keys" => Some("rt_dict_keys"),
@@ -2549,10 +2551,10 @@ impl LlvmBackend {
                         let mut arg_vals: Vec<inkwell::values::BasicMetadataValueEnum> = Vec::new();
                         for (arg_idx, arg) in args.iter().enumerate() {
                             let mut val = self.get_vreg(arg, vreg_map)?;
-                            // args[0] is the receiver; the membership needle
+                            // args[0] is the receiver; the membership needle / `rt_get` index
                             // (args[1]) must be boxed to match the tagged store —
-                            // see build_wrap_membership_needle (functions.rs).
-                            if rt_fn_name == "rt_contains" && arg_idx == 1 {
+                            // see llvm_rt_arg_is_tagged_value (functions.rs).
+                            if super::llvm_rt_arg_is_tagged_value(rt_fn_name, arg_idx) {
                                 val = self.build_wrap_membership_needle(*arg, val, vreg_types, builder, module)?;
                             }
                             let casted = self.coerce_value_to_type(val, Some(i64_type.into()), builder)?;
@@ -3957,6 +3959,159 @@ mod tests {
                 if calls(&format!("@{own}(")) != 1 && !main_ir.contains(inlined_ret) {
                     failures.push(format!("{rt} bool={ret_bool}: own body must be called: {main_ir}"));
                 }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
+    }
+
+    /// Build `main` with v0 = receiver text, v1 = an index, then `inst` -> v2,
+    /// and return the emitted IR. `len_index` makes v1 `rt_array_len(v0) - 1`
+    /// (an untyped runtime-call result in the LLVM vreg map) instead of `1`.
+    fn array_get_ir(label: &str, inst: MirInst, len_index: bool) -> String {
+        use crate::mir::CallTarget;
+        let backend = LlvmBackend::new(Target::host()).unwrap();
+        backend.create_module(&format!("array_get_{label}")).unwrap();
+        let mut func = MirFunction::new("main".to_string(), T::I64, Visibility::Public);
+        let body = &mut func.blocks[0].instructions;
+        body.push(MirInst::ConstString {
+            dest: VReg(0),
+            value: "recv".to_string(),
+        });
+        if len_index {
+            body.push(MirInst::Call {
+                dest: Some(VReg(3)),
+                target: CallTarget::from_name("rt_array_len"),
+                args: vec![VReg(0)],
+            });
+            body.push(MirInst::ConstInt { dest: VReg(4), value: 1 });
+            body.push(MirInst::BinOp {
+                dest: VReg(1),
+                op: crate::hir::BinOp::Sub,
+                left: VReg(3),
+                right: VReg(4),
+            });
+        } else {
+            body.push(MirInst::ConstInt { dest: VReg(1), value: 1 });
+        }
+        body.push(inst);
+        func.blocks[0].terminator = Terminator::Return(Some(VReg(2)));
+        backend.compile_function(&func).unwrap();
+        backend.get_ir().unwrap()
+    }
+
+    /// `[T].get(i)` is the same operation as `[T].at(i)` (owner decision
+    /// 2026-11-09). Both runtimes' `rt_get` read a TAGGED index
+    /// (`(idx & 7) == INT`, then `idx >> 3`), while `rt_at` reads a RAW one.
+    /// The LLVM backend sent `Array.get` to `rt_get` with the raw i64: index 0
+    /// worked, 1..7 answered None, and 8 read element 1
+    /// (doc/08_tracking/bug/seed_native_text_array_get_index1_none_2026-12-09.md).
+    /// Every statically-Array `get` path must call `rt_at` with the raw
+    /// index, including an index that the LLVM vreg map leaves untyped.
+    #[test]
+    fn array_get_routes_to_raw_index_rt_at_on_every_llvm_dispatch_path() {
+        use crate::mir::CallTarget;
+        let mut failures = Vec::new();
+        for len_index in [false, true] {
+            let shapes: Vec<(&str, MirInst)> = vec![
+                (
+                    "method_call_static",
+                    MirInst::MethodCallStatic {
+                        dest: Some(VReg(2)),
+                        receiver: VReg(0),
+                        func_name: "Array.get".to_string(),
+                        args: vec![VReg(1)],
+                    },
+                ),
+                (
+                    "method_call_static_dot_",
+                    MirInst::MethodCallStatic {
+                        dest: Some(VReg(2)),
+                        receiver: VReg(0),
+                        func_name: "Array_dot_get".to_string(),
+                        args: vec![VReg(1)],
+                    },
+                ),
+                (
+                    "builtin_method",
+                    MirInst::BuiltinMethod {
+                        dest: Some(VReg(2)),
+                        receiver: VReg(0),
+                        receiver_type: "Array".to_string(),
+                        method: "get".to_string(),
+                        args: vec![VReg(1)],
+                    },
+                ),
+                (
+                    "qualified_call",
+                    MirInst::Call {
+                        dest: Some(VReg(2)),
+                        target: CallTarget::from_name("Array.get"),
+                        args: vec![VReg(0), VReg(1)],
+                    },
+                ),
+            ];
+            for (label, inst) in shapes {
+                let label = format!("{label}_len{len_index}");
+                let ir = array_get_ir(&label, inst, len_index);
+                if ir.lines().any(|l| l.contains("call") && l.contains("@rt_get(")) {
+                    failures.push(format!("{label}: Array.get still calls tagged-index rt_get\n{ir}"));
+                    continue;
+                }
+                let Some(call) = ir.lines().find(|l| l.contains("call") && l.contains("@rt_at(")) else {
+                    failures.push(format!("{label}: no rt_at call\n{ir}"));
+                    continue;
+                };
+                if ir.contains("@rt_value_int(") {
+                    failures.push(format!("{label}: rt_at index must stay raw: {call}\n{ir}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
+    }
+
+    /// A name-only `get` (receiver type erased) still reaches the
+    /// receiver-dispatched `rt_get`, which needs a tagged index: a statically
+    /// int index is boxed through `rt_value_int`, as Cranelift's
+    /// `box_dict_key` does. See `llvm_rt_arg_is_tagged_value`.
+    #[test]
+    fn erased_get_boxes_static_int_index_for_rt_get() {
+        use crate::mir::CallTarget;
+        let shapes: Vec<(&str, MirInst)> = vec![
+            (
+                "method_call_static",
+                MirInst::MethodCallStatic {
+                    dest: Some(VReg(2)),
+                    receiver: VReg(0),
+                    func_name: "get".to_string(),
+                    args: vec![VReg(1)],
+                },
+            ),
+            (
+                "bare_call",
+                MirInst::Call {
+                    dest: Some(VReg(2)),
+                    target: CallTarget::from_name("get"),
+                    args: vec![VReg(0), VReg(1)],
+                },
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, inst) in shapes {
+            let ir = array_get_ir(label, inst, false);
+            let Some(call) = ir.lines().find(|l| l.contains("call") && l.contains("@rt_get(")) else {
+                failures.push(format!("{label}: no rt_get call\n{ir}"));
+                continue;
+            };
+            let Some(boxed) = ir
+                .lines()
+                .find(|l| l.contains("call") && l.contains("@rt_value_int(i64 "))
+            else {
+                failures.push(format!("{label}: index not boxed via rt_value_int: {call}\n{ir}"));
+                continue;
+            };
+            let boxed_name = boxed.trim().split(' ').next().unwrap_or("");
+            if !call.contains(&format!("i64 {boxed_name})")) {
+                failures.push(format!("{label}: rt_get index is not {boxed_name}: {call}\n{ir}"));
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n---\n"));

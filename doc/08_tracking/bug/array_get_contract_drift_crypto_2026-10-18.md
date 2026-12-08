@@ -2,6 +2,21 @@
 
 Status: FIXED (2026-12-08) — ARM64 Linux verified (`curve25519_bigint_nested_return_spec.spl` 6/6 PASS, `array_get_option_spec.spl` 6/6 PASS, `array_get_optional_spec.spl` 6/6 PASS, `module_var_array_get_method_spec.spl` 5/5 PASS). Previously: fix-implemented-verification-pending (2026-11-09).
 
+## Addendum (2026-12-09): the LLVM boxing claim below was not true
+
+The Resolution says `rt_get` was added to "their tagged-key boxing lists" in
+both codegens. That held for Cranelift (`box_dict_key`) but not for the seed's
+LLVM backend. LLVM boxed only `rt_contains`, so a seed `native-build --backend
+llvm` passed a raw index to `rt_get`: index 0 worked, 1..7 answered None, and 8
+read element 1. The C `rt_get` / `rt_array_at` Option path this record
+introduced is correct and unchanged. Fixed in the LLVM codegen on
+`work/text-array-get-index-20261209`: statically-Array `get` now routes to
+`rt_at` (raw index, the same operation as `.at`), and an erased-receiver `get`
+boxes a statically-int index for `rt_get`; evidence and the lane-by-element truth
+table are in `seed_native_text_array_get_index1_none_2026-12-09.md`. The
+ARM64 verification recorded above ran on the interpreter and JIT lanes, which
+were correct. It never exercised LLVM native-build.
+
 ## Resolution (2026-11-09)
 
 Owner decision (settled): `a.get(i)` returns `T?` on EVERY lane -- Rust seed
