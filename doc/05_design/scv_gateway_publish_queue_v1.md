@@ -67,3 +67,22 @@ Regression inputs exercise an expired clock during local HEAD publication,
 257 admitted files, revoked reconciliation grant with zero provider calls, and
 matching-ref reply decoding. Installed execution and live qualification remain
 pending.
+
+### Authenticated admission surface
+
+The existing V2 publish route additionally accepts method `topic-enqueue`,
+selected by `scv gateway publish enqueue`. It requires the same authenticated
+topic-publish grant and exact repository/principal/candidate binding. The
+request is not a new mutable job payload: it must match the already durable
+gateway preparation envelope and its digest. The server opens the queue,
+commits under strict CAS, and reopens/returns the job identity. The bounded
+V2 HTTP transport accepts status 200; the SDN body states the durable queue
+state, job key, topic ref, content digest and `publication: not_acceptance`.
+It never performs a provider request or Git mutation. A queue-full response
+is 429; a CAS/conflicting identity is 409. Retrying the same admitted operation
+returns the same logical job.
+
+The existing synchronous publish command remains unchanged until its callers
+explicitly migrate; queue acceptance is intentionally not reported as a
+published branch. The host worker scheduler, operator replay and remote
+qualification still remain open.

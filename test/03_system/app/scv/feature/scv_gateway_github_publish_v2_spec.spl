@@ -567,6 +567,52 @@ describe "SCV GitHub gateway publication preparation v2":
         expect(ref_code).to_equal(1)
         _gh_pub_cleanup_v2(fixture)
 
+    it "acknowledges only durable authorized enqueue and preserves one request identity":
+        val fixture = _gh_pub_fixture_v2()
+        val bare_read = \pol, rreq: _gh_pub_bare_git_read_v2(fixture.remote, pol, rreq)
+        val prepared = scv_gateway_github_publish_prepare_v2(fixture.policy, fixture.scope,
+            fixture.request, bare_read, \: false).unwrap()
+        var policy = fixture.policy
+        policy.allow_topic_publish = true
+        val gateway = ScvGatewayConfigV1(repository: policy.repository.repository_id,
+            listen_host: "127.0.0.1", listen_port: 0, bearer_token_env: "SCV_TEST_TOKEN", github: policy.github)
+        val token = "abcdefghijklmnopqrstuvwxyz012345"
+        val body = scv_gateway_publish_request_encode_v2("topic-enqueue", fixture.request,
+            prepared.content_sha256).unwrap()
+        val seen = fixture.root + "/enqueue-provider-called"
+        val forbidden_read = \p, r:
+            val _ = file_write(seen, "provider read")
+            Err("admission must not perform provider calls")
+        val wrong_auth = HttpRequest(method: HttpMethod.Post, path: "/scv/v2/publish", query: "",
+            headers: [("Authorization", "Bearer wrong"), ("Content-Type", "application/sdn")], body: body)
+        expect(scv_gateway_publish_handle_v2(gateway, policy, token, wrong_auth,
+            forbidden_read, \: false).status).to_equal(HttpStatus.Unauthorized)
+        val http = HttpRequest(method: HttpMethod.Post, path: "/scv/v2/publish", query: "",
+            headers: [("Authorization", "Bearer " + token), ("Content-Type", "application/sdn")], body: body)
+        expect(scv_gateway_publish_handle_v2(gateway, fixture.policy, token, http,
+            forbidden_read, \: false).status).to_equal(HttpStatus.Forbidden)
+        expect(scv_gateway_queue_store_open_v1(fixture.source).unwrap().queue.jobs.len()).to_equal(0)
+
+        val ack = scv_gateway_publish_handle_v2(gateway, policy, token, http, forbidden_read, \: false)
+        expect(ack.status).to_equal(HttpStatus.Ok)
+        val reopened = scv_gateway_queue_store_open_v1(fixture.source).unwrap()
+        expect(reopened.queue.jobs.len()).to_equal(1)
+        val job = reopened.queue.jobs[0]
+        expect(job.state).to_equal("queued")
+        expect(ack.body).to_contain(job.key)
+        expect(ack.body).to_contain("not_acceptance")
+        val retry = scv_gateway_publish_handle_v2(gateway, policy, token, http, forbidden_read, \: false)
+        expect(retry.status).to_equal(HttpStatus.Ok)
+        expect(retry.body).to_equal(ack.body)
+        val again = scv_gateway_queue_store_open_v1(fixture.source).unwrap()
+        expect(again.head).to_equal(reopened.head)
+        expect(again.queue.jobs.len()).to_equal(1)
+        expect(file_exists(seen)).to_equal(false)
+        val (_out, _err, ref_code) = process_run_bounded("git",
+            ["-C", fixture.remote, "show-ref", "--verify", "--quiet", job.topic_ref], 30000, 65536)
+        expect(ref_code).to_equal(1)
+        _gh_pub_cleanup_v2(fixture)
+
     it "restores a prepared envelope above the HTTP-only file-count limit":
         val fixture = _gh_pub_fixture_v2(257)
         val bare_read = \pol, rreq: _gh_pub_bare_git_read_v2(fixture.remote, pol, rreq)
