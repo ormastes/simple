@@ -1,0 +1,180 @@
+"""
+## Purpose and audience
+Purpose: Pin that integer `/`, `%`, `/=` and `%=` lower to a zero-divisor check
+that calls `rt_trap_div_zero` in pure-Simple MIR, and that float division and
+non-zero literal divisors stay unchecked.
+Audience: compiler engineers keeping native, seed JIT and interpreter error
+paths in parity.
+"""
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# Regression: todo_db row 1099 (native integer division by zero printed 0, exit 0)
+# Seed twin: src/compiler_rust/compiler/src/codegen/instr/core.rs (rt_trap_div_zero guard)
+# @manual_section: int-div-zero-trap-lowering
+
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.common.mir_target_context.{mir_target_context_from}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+
+fn lower_function_for_triple(src: text, target_name: text, target_triple: text) -> text:
+    val filename = "int_div_zero_" + target_name + ".spl"
+    val module = parse_full_frontend(src, filename, filename, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(filename)
+    val hir = hir_lowering.lower_module(module)
+    var mir_lowering = MirLowering.new_for_target(hir.symbols, mir_target_context_from(target_triple, "unknown", "unknown", "llvm", -1))
+    val mir = mir_lowering.lower_module(hir)
+    var result = ""
+    for error in hir_lowering.errors:
+        result = result + "HIR_ERROR:" + error.message + "\n"
+    for error in mir_lowering.errors:
+        result = result + "MIR_ERROR:" + error.message + "\n"
+    for function in mir.functions.values():
+        if function.name == target_name or function.name.ends_with("." + target_name):
+            result = result + serialize_mir_function(function)
+    result
+
+fn lower_function(src: text, target_name: text) -> text:
+    # A named hosted triple: the trap call is emitted only for an OS that is
+    # positively known to link a hosted runtime.
+    lower_function_for_triple(src, target_name, "x86_64-unknown-linux-gnu")
+
+fn count(haystack: text, needle: text) -> i64:
+    haystack.split(needle).len() - 1
+
+fn lowered_cleanly(mir: text) -> bool:
+    mir != "" and not mir.contains("HIR_ERROR:") and not mir.contains("MIR_ERROR:")
+
+describe "integer division by zero trap lowering", tag: ["only-compiled"]:
+    it "guards integer division with one rt_trap_div_zero call":
+        # @req REQ-COMPILER-MIR-001
+        step("Verify a / b on i64 branches to a div_zero block before the Div")
+        val mir = lower_function("fn quot(a: i64, b: i64) -> i64:\n    a / b\n", "quot")
+        expect(lowered_cleanly(mir)).to_equal(true)
+        expect(count(mir, "\"Div\"")).to_equal(1)  # oracle: the division itself is still emitted once
+        expect(count(mir, "rt_trap_div_zero")).to_equal(1)  # oracle: one trap call per division
+        expect(mir).to_contain("\"label\":\"int_div_zero\"")
+
+    it "guards integer modulo with one rt_trap_div_zero call":
+        # @req REQ-COMPILER-MIR-002
+        step("Verify a % b on i64 branches to a mod_zero block before the Rem")
+        val mir = lower_function("fn rem(a: i64, b: i64) -> i64:\n    a % b\n", "rem")
+        expect(lowered_cleanly(mir)).to_equal(true)
+        expect(count(mir, "\"Rem\"")).to_equal(1)
+        expect(count(mir, "rt_trap_div_zero")).to_equal(1)
+        expect(mir).to_contain("\"label\":\"int_mod_zero\"")  # oracle: modulo is told apart from division
+
+    it "guards compound integer /= and %=":
+        # @req REQ-COMPILER-MIR-003
+        step("Verify the read-modify-write forms carry the same check")
+        val div_mir = lower_function("fn cdiv(a: i64, b: i64) -> i64:\n    var x = a\n    x /= b\n    x\n", "cdiv")
+        expect(lowered_cleanly(div_mir)).to_equal(true)
+        expect(count(div_mir, "\"Div\"")).to_equal(1)
+        expect(count(div_mir, "rt_trap_div_zero")).to_equal(1)
+        expect(div_mir).to_contain("\"label\":\"int_div_zero\"")
+        val mod_mir = lower_function("fn cmod(a: i64, b: i64) -> i64:\n    var x = a\n    x %= b\n    x\n", "cmod")
+        expect(lowered_cleanly(mod_mir)).to_equal(true)
+        expect(count(mod_mir, "\"Rem\"")).to_equal(1)
+        expect(count(mod_mir, "rt_trap_div_zero")).to_equal(1)
+        expect(mod_mir).to_contain("\"label\":\"int_mod_zero\"")
+
+    it "keeps the guard for a literal zero divisor":
+        # @req REQ-COMPILER-MIR-004
+        step("Verify a / 0 is not treated as a safe constant divisor")
+        val mir = lower_function("fn by_zero(a: i64) -> i64:\n    a / 0\n", "by_zero")
+        expect(lowered_cleanly(mir)).to_equal(true)
+        expect(count(mir, "rt_trap_div_zero")).to_equal(1)
+
+    it "emits no guard for a non-zero literal divisor":
+        # @req REQ-COMPILER-MIR-005
+        step("Verify hot-loop shapes a / 8, a % 8, x /= 4 and x %= 4 stay branch-free")
+        val div_mir = lower_function("fn by_eight(a: i64) -> i64:\n    a / 8\n", "by_eight")
+        expect(lowered_cleanly(div_mir)).to_equal(true)
+        expect(count(div_mir, "\"Div\"")).to_equal(1)  # oracle: non-vacuous, the Div was lowered
+        expect(count(div_mir, "rt_trap_div_zero")).to_equal(0)
+        val mod_mir = lower_function("fn mod_eight(a: i64) -> i64:\n    a % 8\n", "mod_eight")
+        expect(lowered_cleanly(mod_mir)).to_equal(true)
+        expect(count(mod_mir, "\"Rem\"")).to_equal(1)
+        expect(count(mod_mir, "rt_trap_div_zero")).to_equal(0)
+        val cdiv_mir = lower_function("fn cdiv_four(a: i64) -> i64:\n    var x = a\n    x /= 4\n    x\n", "cdiv_four")
+        expect(lowered_cleanly(cdiv_mir)).to_equal(true)
+        expect(count(cdiv_mir, "\"Div\"")).to_equal(1)
+        expect(count(cdiv_mir, "rt_trap_div_zero")).to_equal(0)
+        val cmod_mir = lower_function("fn cmod_four(a: i64) -> i64:\n    var x = a\n    x %= 4\n    x\n", "cmod_four")
+        expect(lowered_cleanly(cmod_mir)).to_equal(true)
+        expect(count(cmod_mir, "\"Rem\"")).to_equal(1)
+        expect(count(cmod_mir, "rt_trap_div_zero")).to_equal(0)
+
+    it "emits no guard for float division and modulo":
+        # @req REQ-COMPILER-MIR-006
+        step("Verify f64 operands keep IEEE semantics with no trap call")
+        val div_mir = lower_function("fn fquot(a: f64, b: f64) -> f64:\n    a / b\n", "fquot")
+        expect(lowered_cleanly(div_mir)).to_equal(true)
+        expect(count(div_mir, "\"Div\"")).to_equal(1)
+        expect(count(div_mir, "rt_trap_div_zero")).to_equal(0)
+        val mod_mir = lower_function("fn frem(a: f64, b: f64) -> f64:\n    a % b\n", "frem")
+        expect(lowered_cleanly(mod_mir)).to_equal(true)
+        expect(count(mod_mir, "\"Rem\"")).to_equal(1)
+        expect(count(mod_mir, "rt_trap_div_zero")).to_equal(0)
+        val cdiv_mir = lower_function("fn fcdiv(a: f64, b: f64) -> f64:\n    var x = a\n    x /= b\n    x\n", "fcdiv")
+        expect(lowered_cleanly(cdiv_mir)).to_equal(true)
+        expect(count(cdiv_mir, "\"Div\"")).to_equal(1)
+        expect(count(cdiv_mir, "rt_trap_div_zero")).to_equal(0)
+
+    it "emits no runtime trap call on freestanding targets":
+        # @req REQ-COMPILER-MIR-007
+        step("Verify baremetal lowering does not reference the hosted-only trap symbol")
+        val mir = lower_function_for_triple("fn quot(a: i64, b: i64) -> i64:\n    a / b\n", "quot", "x86_64-unknown-none")
+        expect(lowered_cleanly(mir)).to_equal(true)
+        expect(count(mir, "\"Div\"")).to_equal(1)
+        expect(count(mir, "rt_trap_div_zero")).to_equal(0)  # oracle: freestanding runtimes do not define it
+
+    it "guards the todo 1099 probe shape, narrow ints and field compound forms":
+        # @req REQ-COMPILER-MIR-008
+        step("Verify untyped call-result operands inside print, i32 operands and obj.f /= b are checked")
+        val probe_mir = lower_function(
+            "fn marker() -> i64:\n    10\n\nfn main():\n    val a = marker()\n    val z = a - 10\n    print \"start\"\n    print a / z\n    print \"after\"\n",
+            "main"
+        )
+        expect(lowered_cleanly(probe_mir)).to_equal(true)
+        expect(count(probe_mir, "\"Div\"")).to_equal(1)
+        expect(count(probe_mir, "rt_trap_div_zero")).to_equal(1)
+        val narrow_mir = lower_function("fn nquot(a: i32, b: i32) -> i32:\n    a / b\n", "nquot")
+        expect(lowered_cleanly(narrow_mir)).to_equal(true)
+        expect(count(narrow_mir, "\"Div\"")).to_equal(1)
+        expect(count(narrow_mir, "rt_trap_div_zero")).to_equal(1)
+        val field_mir = lower_function(
+            "struct Acc:\n    total: i64\n\nfn fdiv(start: i64, b: i64) -> i64:\n    var acc = Acc(total: start)\n    acc.total /= b\n    acc.total\n",
+            "fdiv"
+        )
+        expect(lowered_cleanly(field_mir)).to_equal(true)
+        expect(count(field_mir, "\"Div\"")).to_equal(1)
+        expect(count(field_mir, "rt_trap_div_zero")).to_equal(1)
+
+    it "emits no guard for a negated non-zero literal divisor":
+        # @req REQ-COMPILER-MIR-009
+        step("Verify a / -8 is recognised as a non-zero constant divisor")
+        val mir = lower_function("fn by_neg_eight(a: i64) -> i64:\n    a / -8\n", "by_neg_eight")
+        expect(lowered_cleanly(mir)).to_equal(true)
+        expect(count(mir, "\"Div\"")).to_equal(1)
+        expect(count(mir, "rt_trap_div_zero")).to_equal(0)
+
+    it "emits the trap call only for a positively known hosted OS":
+        # @req REQ-COMPILER-MIR-010
+        step("Verify hosted triples get the guard and unknown, SimpleOS, freestanding and wasm contexts do not")
+        val src = "fn quot(a: i64, b: i64) -> i64:\n    a / b\n"
+        for hosted in ["aarch64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-pc-windows-msvc", "x86_64-unknown-freebsd"]:
+            val hosted_mir = lower_function_for_triple(src, "quot", hosted)
+            expect(lowered_cleanly(hosted_mir)).to_equal(true)
+            expect(count(hosted_mir, "rt_trap_div_zero")).to_equal(1)
+        # "" is the MirLowering.new context (host OS "unknown"), the shape the
+        # SimpleOS in-guest compiler lowers with; its runtimes lack the symbol.
+        for unhosted in ["", "x86_64-unknown-simpleos", "riscv64-unknown-none-elf", "armv7-none-eabi", "wasm32-wasi"]:
+            val unhosted_mir = lower_function_for_triple(src, "quot", unhosted)
+            expect(lowered_cleanly(unhosted_mir)).to_equal(true)
+            expect(count(unhosted_mir, "\"Div\"")).to_equal(1)  # oracle: non-vacuous, the Div was lowered
+            expect(count(unhosted_mir, "rt_trap_div_zero")).to_equal(0)

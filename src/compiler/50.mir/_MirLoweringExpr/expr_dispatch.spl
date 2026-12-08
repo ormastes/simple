@@ -7977,6 +7977,67 @@ impl MirLowering:
         b2.switch_to_block(ok_block)
         self.builder = b2
 
+    me hir_kind_is_nonzero_int_literal_v1(kind: HirExprKind) -> bool:
+        """A divisor spelled as a non-zero integer literal (`8`, `-8`) can
+        never be zero, so its division needs no zero check."""
+        match kind:
+            case HirExprKind.IntLit(value, _): value != 0
+            case HirExprKind.Unary(op, operand):
+                match op:
+                    case HirUnaryOp.Neg:
+                        match operand.kind:
+                            case HirExprKind.IntLit(inner, _): inner != 0
+                            case _: false
+                    case _: false
+            case _: false
+
+    me int_div_zero_trap_target_v1() -> bool:
+        # rt_trap_div_zero is defined by the hosted runtimes only; freestanding
+        # C runtimes and wasm have no provider, and GPU kernels / hardware
+        # lowering cannot call the runtime at all. Those keep the bare Div/Rem.
+        # Fail closed: only an OS positively known to link a hosted runtime
+        # gets the call. An unknown OS is not hosted -- the SimpleOS in-guest
+        # compiler (app/simpleos_tool/focused_pipeline.spl) lowers through
+        # MirLowering.new, whose context says "unknown", and links runtimes
+        # that do not define the symbol.
+        if self.current_gpu_lowering_caps.is_gpu_kernel or self.current_has_vhdl_metadata:
+            return false
+        if self.get_target_arch().starts_with("wasm"):
+            return false
+        val target_os = self.get_target_os()
+        target_os == "linux" or target_os == "macos" or target_os == "windows" or target_os == "freebsd"
+
+    me emit_int_div_zero_trap_v1(divisor: LocalId, is_modulo: bool):
+        """Native twin of the interpreter's integer division-by-zero error and
+        of the seed JIT guard (codegen/instr/core.rs): a zero integer divisor
+        calls rt_trap_div_zero (reports, exit 1) instead of running on with the
+        hardware answer (aarch64 sdiv/udiv yield 0) or a SIGFPE. The caller
+        emits the Div/Rem in the ok block. Callers skip float operands and
+        non-zero literal divisors."""
+        if not self.int_div_zero_trap_target_v1():
+            return
+        var b = self.builder
+        var divisor_word = divisor
+        if val divisor_type = self.local_mir_type_of(divisor):
+            match divisor_type.kind:
+                case MirTypeKind.I8 | MirTypeKind.U8 | MirTypeKind.I16 | MirTypeKind.U16 | MirTypeKind.I32 | MirTypeKind.U32:
+                    divisor_word = b.emit_cast(mir_operand_copy(divisor), MirType.i64())
+                case _: ()
+        val divisor_is_zero = b.emit_binop(MirBinOp.Eq, mir_operand_copy(divisor_word), mir_operand_const_int(0), MirType.bool())
+        val block_label = if is_modulo: "int_mod_zero" else: "int_div_zero"
+        val fail_block = b.new_block(Some(block_label))
+        val ok_block = b.new_block(Some("{block_label}_ok"))
+        b.terminate_if(mir_operand_copy(divisor_is_zero), fail_block, ok_block)
+        b.switch_to_block(fail_block)
+        val trap_op = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_trap_div_zero"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.unit(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        b.emit_call(trap_op, [mir_operand_const_int(if is_modulo: 1 else: 0)], MirType.unit())
+        b.terminate_abort(if is_modulo: "modulo by zero" else: "division by zero")
+        b.switch_to_block(ok_block)
+        self.builder = b
+
     me emit_unit_div_remainder_check(left_local: LocalId, right_local: LocalId) -> (LocalId, LocalId):
         """Native twin of the interpreter's `unit_value_binop` refusal: integer
         unit division by zero, or one that leaves a remainder, aborts with
@@ -9351,6 +9412,21 @@ impl MirLowering:
                 elif comparison and self.nil_locals.contains(left_binop.id) and self.is_runtime_value_local(right_binop.id):
                     self.builder = b
                     left_binop = self.box_runtime_value(left_binop)
+                    b = self.builder
+                # Integer `/` and `%` check the divisor first: a zero divisor
+                # is a runtime error as on the interpreter, never the hardware
+                # answer. Float division keeps IEEE semantics and a non-zero
+                # literal divisor needs no check (todo 1099).
+                var int_div_or_mod = false
+                match op:
+                    case Div | Mod:
+                        match result_type.kind:
+                            case MirTypeKind.F32 | MirTypeKind.F64: ()
+                            case _: int_div_or_mod = not left_float and not right_float
+                    case _: ()
+                if int_div_or_mod and not self.hir_kind_is_nonzero_int_literal_v1(right.kind):
+                    self.builder = b
+                    self.emit_int_div_zero_trap_v1(right_binop, op == HirBinOp.Mod)
                     b = self.builder
                 val binop_result = b.emit_binop(mir_op, mir_operand_copy(left_binop), mir_operand_copy(right_binop), result_type)
                 self.builder = b
