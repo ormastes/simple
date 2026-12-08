@@ -1,6 +1,6 @@
 # Nested if-expression text result erased to i64 (runtime_compiler rt_dir) (2026-10-25)
 
-**Status:** open
+**Status:** wait-verify
 
 ## Symptom
 Phase 3 Stage 3 hello world (bypass route) after codegen: `Hosted native linking
@@ -45,3 +45,10 @@ once, then `find_runtime_source_dir()`), exactly the review-fixed port this
 record describes. The compiler fix (nested if-expression with `?` keeping its
 declared text type) remains OPEN; reproducing it needs a Stage-2-compiled
 producer, which this lane cannot build. No in-lane change.
+
+## ARM64 Audit (2026-12-08, A2-V3)
+
+- `test/01_unit/compiler/50.mir/if_merge_arm_types_spec.spl`: `8/8 PASS` (interpreter mode, ARM64).
+- `test/01_unit/language/if_expr_text_result_spec.spl`: `5/5 PASS` (interpreter mode, ARM64).
+- `test/01_unit/compiler/50.mir/if_expr_text_merge_slot_type_spec.spl`: timed out at 60s (`exit 124`) in seed interpreter.
+- Disposition: `wait-verify` (gated on Stage-2/3 native verification).

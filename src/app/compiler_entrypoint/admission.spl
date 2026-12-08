@@ -8,11 +8,13 @@ use compiler.driver.cache.package_module_index.{
     PACKAGE_MODULE_INDEX_SCHEMA_V3, PACKAGE_MODULE_INDEX_SCHEMA_V4,
     PackageModuleIndexGenerationV1, PackageModuleIndexReadV1,
     package_module_index_publish_if_current_v1,
-    package_module_index_read_current_lockless_v1}
+    package_module_index_read_current_lockless_v1,
+    package_module_index_read_snapshot_v1}
 use std.common.crypto.sha256.{sha256_text}
 use std.scv.compile_snapshot_values_v1.{ScvCompileSnapshotV1}
 use app.compiler_entrypoint.source_authority.{compiler_source_authority_acquire_v1,
-    compiler_source_authority_publish_v1, compiler_source_authority_clear_v1}
+    compiler_source_authority_publish_v1, compiler_source_authority_clear_v1,
+    compiler_source_authority_open_published_v1}
 use std.scv.compile_source_inventory_core.{compile_source_inventory_checkout_cache_root_v1,
     compile_source_inventory_plain_checkout_v1}
 use app.compiler_entrypoint.index_compatibility.{
@@ -157,6 +159,83 @@ fn compiler_entrypoint_admit_v1(source_roots: [text]) -> CompilerEntrypointAdmis
         root, snapshot.snapshot_root, snapshot.revision_id,
         active_index_digest, authority.inventory_generation)
 
+# The same binding rules as fresh admission, but no publication.
+fn compiler_entrypoint_inherited_index_reason_v1(
+    index: PackageModuleIndexReadV1, snapshot: ScvCompileSnapshotV1,
+    source_inventory_digest: text, pending: text, digest: text,
+    producer: text, generation: text, variant: text, explicit_cold_rebuild: bool
+) -> text:
+    if pending == "1":
+        if digest != "" or producer != "" or generation != "" or variant != "" or
+                not explicit_cold_rebuild or
+                compiler_entrypoint_index_transition_v1(index, snapshot,
+                    source_inventory_digest, true) != "cold-rebuild-pending":
+            return "inherited-package-index-rebuild-binding-mismatch"
+    elif pending == "0":
+        if digest == "" or digest != index.digest or
+                not compiler_entrypoint_index_binds_snapshot_v1(
+                    index, snapshot, source_inventory_digest):
+            return "inherited-package-index-binding-mismatch"
+        val graph = index.generation!
+        if graph.entries.len() == 0:
+            if producer != "" or generation != "" or variant != "":
+                return "inherited-package-index-compatibility-mismatch"
+        elif graph.schema_version == PACKAGE_MODULE_INDEX_SCHEMA_V1 or
+                graph.variant_digest == "" or producer != graph.producer_digest or
+                generation != graph.root_generation or variant != graph.variant_digest:
+            return "inherited-package-index-compatibility-mismatch"
+    else:
+        return "inherited-package-index-rebuild-marker-missing"
+    ""
+
+# The package index an inherited worker judges. A bound parent (pending "0")
+# names its generation by digest; read that content-addressed file, never the
+# machine-shared CURRENT, which any concurrent invocation's fresh admission may
+# re-point (mirrors source_authority's published-snapshot rule). A pending cold
+# rebuild carries no digest and still judges CURRENT's transition.
+fn compiler_entrypoint_inherited_index_read_v1(
+    cache_root: text, pending: text, digest: text
+) -> PackageModuleIndexReadV1:
+    if pending == "0":
+        return package_module_index_read_snapshot_v1(cache_root, digest)
+    package_module_index_read_current_lockless_v1(cache_root)
+
+fn compiler_entrypoint_inherited_index_reason_at_v1(
+    cache_root: text, snapshot: ScvCompileSnapshotV1,
+    source_inventory_digest: text, pending: text, digest: text,
+    producer: text, generation: text, variant: text, explicit_cold_rebuild: bool
+) -> text:
+    val index = compiler_entrypoint_inherited_index_read_v1(cache_root, pending, digest)
+    if pending == "0" and not index.valid:
+        return "inherited-package-index-snapshot-unavailable:" + index.reason
+    compiler_entrypoint_inherited_index_reason_v1(index, snapshot,
+        source_inventory_digest, pending, digest, producer, generation,
+        variant, explicit_cold_rebuild)
+
+# Read the parent's exact immutable snapshot and package binding. A worker
+# never advances either CURRENT pointer or clears the inherited transport.
+fn compiler_entrypoint_inherited_admit_v1() -> CompilerEntrypointAdmissionV1:
+    val root = compile_source_inventory_plain_checkout_v1(path_absolute("."))
+    if root == "":
+        return compiler_entrypoint_invalid_v1("repository-root-unavailable")
+    val authority = compiler_source_authority_open_published_v1(root)
+    if not authority.valid:
+        return compiler_entrypoint_invalid_v1(authority.reason)
+    val snapshot = authority.snapshot
+    val pending = env_get("SIMPLE_PACKAGE_INDEX_REBUILD_PENDING") ?? ""
+    val digest = env_get("SIMPLE_PACKAGE_INDEX_DIGEST") ?? ""
+    val producer = env_get("SIMPLE_PACKAGE_INDEX_PRODUCER_DIGEST") ?? ""
+    val generation = env_get("SIMPLE_PACKAGE_INDEX_ROOT_GENERATION") ?? ""
+    val variant = env_get("SIMPLE_PACKAGE_INDEX_VARIANT_DIGEST") ?? ""
+    val reason = compiler_entrypoint_inherited_index_reason_at_v1(
+        machine_cache_root(), snapshot,
+        authority.source_inventory_digest, pending, digest, producer, generation,
+        variant, (env_get("SIMPLE_PACKAGE_INDEX_COLD_INIT") ?? "") == "1")
+    if reason != "":
+        return compiler_entrypoint_invalid_v1(reason)
+    CompilerEntrypointAdmissionV1(true, "ok", root, snapshot.snapshot_root,
+        snapshot.revision_id, digest, authority.inventory_generation)
+
 fn compiler_entrypoint_frozen_path_v1(
     admission: CompilerEntrypointAdmissionV1, path: text
 ) -> text:
@@ -190,3 +269,7 @@ export compiler_entrypoint_admit_v1, compiler_entrypoint_frozen_path_v1
 export compiler_entrypoint_frozen_env_path_v1
 export compiler_entrypoint_index_transition_v1
 export compiler_entrypoint_binding_generation_v1
+
+export compiler_entrypoint_inherited_admit_v1
+export compiler_entrypoint_inherited_index_reason_v1
+export compiler_entrypoint_inherited_index_reason_at_v1

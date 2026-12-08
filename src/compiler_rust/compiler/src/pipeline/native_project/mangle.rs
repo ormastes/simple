@@ -874,6 +874,12 @@ pub(crate) fn mangle_mir(
                             *func_name = mangled.clone();
                             continue;
                         }
+                        // Same rule as `MirInst::Call`: a variant test binds
+                        // this unit's own body (above) or the runtime's, never
+                        // another unit's body via `use_map` (todo 927/1111).
+                        if is_variant_test_name(func_name) {
+                            continue;
+                        }
                         if extern_fns.contains(func_name.as_str()) || known_mangled.contains(func_name.as_str()) {
                             continue;
                         }
@@ -907,6 +913,11 @@ pub(crate) fn mangle_mir(
                             }
                         }) {
                             *global_name = mangled.clone();
+                            continue;
+                        }
+                        // A variant-test function value follows the
+                        // `MirInst::Call` rule too (todo 1111).
+                        if is_variant_test_name(global_name) {
                             continue;
                         }
                         if extern_fns.contains(global_name.as_str()) {

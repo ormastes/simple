@@ -3,7 +3,7 @@
 - **Date:** 2026-07-25
 - **Severity:** medium (blocks on-silicon observation of the rv32 soak; risks
   false-green if a sim value is reported as board-captured evidence)
-- **Status:** fix-implemented-verification-pending — 2026-11-26 BF-7 stopped
+- **Status:** wait-verify — 2026-11-26 BF-7 stopped
   `soak_rv32_board.shs` from probing unrouted FT4232H `ttyUSB1`/`ttyUSB2`, fails
   closed unless an external PMOD/extra UART is present, and labels sim vs board
   golden provenance in `soak_rv32_board.shs` / `soak_rv32_board_jtag.shs`. Physical
@@ -86,7 +86,7 @@ de-framer) are unchanged. Remains blocked on physical hardware.
 
 ## Fix Implemented 2026-11-26 (BF-7 lane, work/bf-7-riscv32-fpga-20261126)
 
-- **Status:** `fix-implemented-verification-pending`
+- **Status:** `wait-verify`
 - **Script fixes landed:**
   - Fixed `scripts/fpga/soak_rv32_board.shs`: stopped defaulting `UART_PORTS` to unrouted onboard FT4232H `/dev/ttyUSB1`/`/dev/ttyUSB2`; auto-discovers only non-Xilinx PL USB-UART adapters (via configurable `SERIAL_BY_ID_DIR`) or explicit `UART_EXTRA_PORTS` and fails closed with `SOAK_RV32_BOARD: BLOCKED reason=pl_uart_not_routed_to_ft4232h` (exit `3`), allows `WORK` override and defers `mkdir -p "$WORK" "$EVID" "$EVID/payload_snapshot"` until `payload`/`synth`, records `golden_provenance=host_sim_reference` vs `board_uart_captured`, and makes `--self-test` deterministic without scanning host `/dev/serial/by-id/*`.
   - Updated `scripts/fpga/soak_rv32_board_jtag.shs` to emit `core_golden_provenance=board_jtag_captured` and `host_golden_provenance=host_sim_reference`.
@@ -99,3 +99,8 @@ de-framer) are unchanged. Remains blocked on physical hardware.
   UART_EXTRA_PORTS=/dev/ttyUSB_pmod sh scripts/fpga/soak_rv32_board.shs
   sh scripts/fpga/soak_rv32_board_jtag.shs
   ```
+
+## Verification 2026-12-08 (ARM64 Linux, goal-a2-v4)
+
+- `test/01_unit/hardware/riscv_bf7_rtl_and_kv260_contract_spec.spl`: `4/4` PASS (`RC=0`, runs `sh scripts/fpga/soak_rv32_board.shs --self-test`, `sh -n`, and provenance contracts) via `bin/local/simple --mode=interpreter`.
+- Remains `wait-verify` pending physical KV260 with wired PMOD J2 UART capture.

@@ -1,6 +1,8 @@
 # native-build --backend llvm: "llc not found" x1427 although llc.exe is on PATH
 
-Registered 2026-11-16. Status: fix-implemented-verification-pending. Severity P2.
+- **Registered:** 2026-11-16
+- **Status:** fix-implemented-verification-pending
+- **Severity:** P2
 
 ## Symptom
 
@@ -94,3 +96,13 @@ occurrences through HIR+MIR; codegen confirmation is pending.
 - **Eliminated per-unit double-probing & strict fallback bug:** Updated `_llvm_resolve_object_tools_v1()` in `src/compiler/70.backend/backend/llvm_backend_tools.spl` so non-strict mode probes `find_clang()` once (instead of twice via `llvm_object_llc_v1()` + `find_clang()`, which halved clang's miss budget on transient failures), and strict mode skips `find_clang()` (avoiding strict `cc` / `clang-cl` fallback).
 - **Per-tool cached diagnostics:** Added `llc_probe_candidates()`, `clang_probe_candidates()`, and read-only `tool_probe_diagnostic_for_candidates()` in `src/compiler/95.interp/interpreter/llvm/tools.spl`, plus `llvm_combine_tool_probe_diagnostics_v1()` in `llvm_backend_tools.spl`, preventing cross-tool diagnostic clobbering across cached failures.
 - **Tests:** `llvm_llc_probe_diagnostic_spec.spl` (3/3 PASS), `llvm_llc_tool_resolution_cache_spec.spl` (4/4 PASS), `llvm_tool_probe_transient_cache_spec.spl` (13/13 PASS). Full Phase 2 native-build load verification remains pending.
+
+## Addendum 2026-12-08 (lane goal-a2-v6)
+
+- Re-verified all 4 specs in `--mode=interpreter` on ARM64 Linux:
+  - `test/01_unit/compiler/interp/llvm_tool_probe_transient_cache_spec.spl`: `13/13` PASS
+  - `test/01_unit/compiler/backend/llvm_llc_probe_diagnostic_spec.spl`: `3/3` PASS
+  - `test/01_unit/compiler/backend/llvm_llc_tool_resolution_cache_spec.spl`: `5/5` PASS
+  - `test/01_unit/compiler/95.interp/llvm_find_tool_cache_spec.spl`: `1/1` PASS
+- Fixed top-level `Status:` markdown formatting so `check-bug-status-consistency.shs` parses it cleanly.
+- Status remains `fix-implemented-verification-pending` (`wait-verify`): full Phase 2 `native-build --backend llvm` load verification remains pending.

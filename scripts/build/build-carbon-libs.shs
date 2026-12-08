@@ -31,6 +31,10 @@ SEMANTIC_MODE="${SIMPLE_SEMANTIC_MODE:-checked}"
 COMPILER_ID="${SIMPLE_COMPILER_IDENTITY:-carbon-compiler/v1}"
 RUNTIME_ID="${SIMPLE_RUNTIME_IDENTITY:-carbon-runtime/v1}"
 SIMPLE_BIN="${SIMPLE_BIN:-}"
+SIMPLE_SIDECAR_BIN="${SIMPLE_SIDECAR_BIN:-}"
+_SIDECAR_MODE=""
+_EMPTY_IFACE_SHA=""
+_EMPTY_SPEC_SHA=""
 
 pass_verdict() {
     printf 'PASS — %s\n' "$1"
@@ -158,155 +162,353 @@ topo_order_packs() {
     ' "$1"
 }
 
-_extract_iface_and_spec_awk='
-    BEGIN {
-        in_ord_fn = 0; ord_indent = -1;
-        in_spec_blk = 0; spec_indent = -1;
-        in_layout_blk = 0; layout_indent = -1;
-        pending_spec = 0;
-    }
-    function lindent(s,    i, c) {
-        i = 0
-        while (i < length(s)) {
-            c = substr(s, i + 1, 1)
-            if (c != " " && c != "\t") break
-            i++
-        }
-        return i
-    }
-    function strip_mod(s,    changed) {
-        changed = 1
-        while (changed) {
-            changed = 0
-            if (s ~ /^pub\([^)]*\)/) { sub(/^pub\([^)]*\)[ \t]*/, "", s); changed = 1; continue }
-            if (s ~ /^(pub|export|async|static|unsafe|extern|inline|const)[ \t]+/) {
-                sub(/^(pub|export|async|static|unsafe|extern|inline|const)[ \t]+/, "", s)
-                changed = 1
-            }
-        }
-        return s
-    }
-    function is_generic_hdr(s,    b, head) {
-        b = strip_mod(s)
-        if (b ~ /^(impl|extend)</) return 1
-        if (b ~ /^(fn|me|struct|class|enum|trait|type|impl|extend|mixin|union|bitfield)[ \t]+/) {
-            head = b
-            sub(/[:(].*$/, "", head)
-            if (index(head, "<") > 0 && index(head, ">") > 0) return 1
-        }
-        if (b ~ /^(impl|extend)[ \t]+.*<.*>/) return 1
+probe_sidecar_runner() {
+    if [ -n "$_SIDECAR_MODE" ]; then
         return 0
-    }
-    FNR == 1 {
-        in_ord_fn = 0; ord_indent = -1;
-        in_spec_blk = 0; spec_indent = -1;
-        in_layout_blk = 0; layout_indent = -1;
-        pending_spec = 0;
-        printf("IFACE\t=== %s ===\n", FILENAME)
-        printf("SPEC\t=== %s ===\n", FILENAME)
-    }
-    {
-        raw = $0
-        sub(/[ \t]*#.*$/, "", raw)
-        t = raw
-        gsub(/^[ \t]+|[ \t]+$/, "", t)
-        if (t == "") next
-        ind = lindent(raw)
+    fi
+    if [ -n "$SIMPLE_SIDECAR_BIN" ] && [ -x "$SIMPLE_SIDECAR_BIN" ]; then
+        _SIDECAR_MODE="bin"
+        return 0
+    fi
+    if [ -n "$SIMPLE_BIN" ] && [ -x "$SIMPLE_BIN" ] && [ -f "$ROOT/src/app/build/std_archive/sidecar_main.spl" ]; then
+        _probe_out=$("$SIMPLE_BIN" run "$ROOT/src/app/build/std_archive/sidecar_main.spl" -- --help 2>&1 || true)
+        case "$_probe_out" in
+            *"usage: sidecar_main"*)
+                _SIDECAR_MODE="run"
+                return 0
+                ;;
+        esac
+    fi
+    _SIDECAR_MODE="none"
+}
 
-        if (in_spec_blk) {
-            if (ind > spec_indent) {
-                printf("SPEC\tspec-body:%s\n", t)
-                next
+run_sidecar_main() {
+    if [ "$_SIDECAR_MODE" = "bin" ]; then
+        "$SIMPLE_SIDECAR_BIN" "$@"
+    elif [ "$_SIDECAR_MODE" = "run" ]; then
+        "$SIMPLE_BIN" run "$ROOT/src/app/build/std_archive/sidecar_main.spl" -- "$@"
+    else
+        return 127
+    fi
+}
+
+batch_sha256_rel() {
+    # Args: base_dir list_file -> prints "<sha256>\t<rel_path>"
+    _b_dir="$1"
+    _b_list="$2"
+    [ -s "$_b_list" ] || return 0
+    if command -v sha256sum >/dev/null 2>&1; then
+        (cd "$_b_dir" && xargs sha256sum < "$_b_list") | awk '{h=$1; sub(/^[^ \t]+[ \t]+(\*)?/, ""); printf "%s\t%s\n", h, $0}'
+    elif command -v shasum >/dev/null 2>&1; then
+        (cd "$_b_dir" && xargs shasum -a 256 < "$_b_list") | awk '{h=$1; sub(/^[^ \t]+[ \t]+(\*)?/, ""); printf "%s\t%s\n", h, $0}'
+    else
+        while IFS= read -r _b_f; do
+            [ -n "$_b_f" ] || continue
+            _b_h=$(host_sha256_file "$_b_dir/$_b_f") || return 1
+            printf '%s\t%s\n' "$_b_h" "$_b_f"
+        done < "$_b_list"
+    fi
+}
+
+_hash_file_list_layers() {
+    # Args: base_dir sorted_list_file work_tmp -> prints "<file_count>\t<src_sha>\t<iface_sha>\t<spec_sha>"
+    # Mirrors compiler.driver.libver.prebuilt.prebuilt_combine_source_layers_v1 byte-for-byte.
+    _h_base="$1"
+    _h_list="$2"
+    _h_tmp="$3"
+    _fcnt=$(awk 'END {print NR+0}' "$_h_list")
+    : > "$_h_tmp/exports.raw"
+    if [ "$_fcnt" -eq 0 ]; then
+        _ssha=$(printf 'simple/prebuilt-pack-src/v1' | sha256_of_stdin)
+        _isha=$(printf 'simple/prebuilt-pack-iface/v1' | sha256_of_stdin)
+        _spsha=$(printf 'simple/prebuilt-pack-spec/v1' | sha256_of_stdin)
+        printf '0\t%s\t%s\t%s\n' "$_ssha" "$_isha" "$_spsha"
+        return 0
+    fi
+
+    [ -n "$_EMPTY_IFACE_SHA" ] || _EMPTY_IFACE_SHA=$(printf 'simple/prebuilt-iface/v1' | sha256_of_stdin)
+    [ -n "$_EMPTY_SPEC_SHA" ] || _EMPTY_SPEC_SHA=$(printf 'simple/prebuilt-spec-facts/v1' | sha256_of_stdin)
+
+    rm -rf "$_h_tmp/lfiles"
+    mkdir -p "$_h_tmp/lfiles"
+    : > "$_h_tmp/src_shas.tsv"
+    : > "$_h_tmp/layer_meta.tsv"
+    : > "$_h_tmp/layer_list.txt"
+    : > "$_h_tmp/layer_shas.tsv"
+
+    batch_sha256_rel "$_h_base" "$_h_list" > "$_h_tmp/src_shas.tsv" || return 1
+
+    (cd "$_h_base" && awk -v LIST_FILE="$_h_list" -v OUT_DIR="$_h_tmp/lfiles" \
+        -v EXP_FILE="$_h_tmp/exports.raw" -v META_FILE="$_h_tmp/layer_meta.tsv" \
+        -v LLIST_FILE="$_h_tmp/layer_list.txt" '
+        function lindent(s,    i, c) {
+            i = 0
+            while (i < length(s)) {
+                c = substr(s, i + 1, 1)
+                if (c != " " && c != "\t") break
+                i++
             }
-            in_spec_blk = 0
+            return i
         }
-        if (in_ord_fn) {
-            if (ind > ord_indent) next
-            in_ord_fn = 0
-        }
-        if (in_layout_blk) {
-            if (ind > layout_indent) {
-                b = strip_mod(t)
-                if (b ~ /^(fn|me)[ \t]+/) {
-                    printf("IFACE\tmember-fn:%s\n", t)
-                    if (t ~ /^(pub|export)[ \t]+/) printf("EXP\t%s\n", t)
-                    if (pending_spec || is_generic_hdr(t)) {
-                        printf("SPEC\tspec-member-fn:%s\n", t)
-                        if (t ~ /:$/) { in_spec_blk = 1; spec_indent = ind }
-                    } else if (t ~ /:$/) {
-                        in_ord_fn = 1; ord_indent = ind
-                    }
-                    pending_spec = 0
-                } else {
-                    printf("IFACE\tlayout:%s\n", t)
-                    printf("SPEC\tlayout:%s\n", t)
+        function strip_comment(line,    i, n, ch, prev, in_q) {
+            n = length(line)
+            in_q = 0
+            prev = ""
+            for (i = 1; i <= n; i++) {
+                ch = substr(line, i, 1)
+                if (ch == "\"" && prev != "\\") {
+                    in_q = !in_q
+                } else if (ch == "#" && !in_q) {
+                    return substr(line, 1, i - 1)
                 }
-                next
+                prev = ch
             }
-            in_layout_blk = 0
+            return line
         }
+        function strip_mod(s,    changed) {
+            changed = 1
+            while (changed) {
+                changed = 0
+                if (s ~ /^pub\([^)]*\)/) { sub(/^pub\([^)]*\)[ \t]*/, "", s); changed = 1; continue }
+                if (s ~ /^(pub|export|async|static|unsafe|extern|inline|const)[ \t]+/) {
+                    sub(/^(pub|export|async|static|unsafe|extern|inline|const)[ \t]+/, "", s)
+                    changed = 1
+                }
+            }
+            return s
+        }
+        function is_generic_hdr(s,    b, head) {
+            b = strip_mod(s)
+            if (b ~ /^(impl|extend)</) return 1
+            if (b ~ /^(fn|me|struct|class|enum|trait|type|impl|extend|mixin|union|bitfield)[ \t]+/) {
+                head = b
+                sub(/[:(].*$/, "", head)
+                if (index(head, "<") > 0 && index(head, ">") > 0) return 1
+            }
+            if (b ~ /^(impl|extend)[ \t]+.*<.*>/) return 1
+            return 0
+        }
+        function is_macro_or_aop(t, b) {
+            return (b ~ /^(macro|aspect|advice|pointcut)[ \t]+/) || (b ~ /^comptime/) || (t ~ /^(pub[ \t]+)?inline[ \t]+/)
+        }
+        function is_iface_top(t, b) {
+            return (t ~ /^(pub|export)[ \t]+/) || (t ~ /^use[ \t]+/) || (t ~ /^(impl|extend)([ \t]+|<)/) ||
+                (b ~ /^(struct|class|enum|trait|type|union|bitfield|macro)[ \t]+/)
+        }
+        function char_len(s,    t, n) {
+            t = s
+            n = gsub(/[\200-\277]/, "", t)
+            return length(s) - n
+        }
+        function add_iface(part) {
+            iface_cnt++
+            iface_buf = iface_buf "|" char_len(part) ":" part
+        }
+        function add_spec(part) {
+            spec_cnt++
+            spec_buf = spec_buf "|" char_len(part) ":" part
+        }
+        BEGIN {
+            fidx = 0
+            while ((getline f < LIST_FILE) > 0) {
+                if (f == "") continue
+                fidx++
+                in_ord_fn = 0; ord_indent = -1
+                in_spec_blk = 0; spec_indent = -1
+                in_layout_blk = 0; layout_indent = -1
+                pending_spec = 0; pending_effect = 0
+                iface_cnt = 0; spec_cnt = 0
+                iface_buf = "simple/prebuilt-iface/v1"
+                spec_buf = "simple/prebuilt-spec-facts/v1"
 
-        if (t ~ /^@(inline|always_inline|aspect|before|after|around|pointcut|effect)/) {
-            printf("IFACE\tattr:%s\n", t)
-            printf("SPEC\tattr:%s\n", t)
-            if (t !~ /^@effect/) pending_spec = 1
-            next
-        }
+                while ((getline raw < f) > 0) {
+                    clean = strip_comment(raw)
+                    t = clean
+                    gsub(/^[ \t\r]+|[ \t\r]+$/, "", t)
+                    if (t == "") continue
+                    ind = lindent(clean)
 
-        b = strip_mod(t)
-        is_spec = pending_spec || is_generic_hdr(t) || (b ~ /^(macro|aspect|advice|pointcut|comptime)[ \t]/) || (t ~ /^(pub[ \t]+)?inline[ \t]+/)
-        if (b ~ /^(struct|class|enum|union|bitfield|trait|mixin)[ \t]+/) {
-            printf("IFACE\tiface:%s\n", t)
-            printf("SPEC\tlayout-hdr:%s\n", t)
-            if (t ~ /^(pub|export)[ \t]+/) printf("EXP\t%s\n", t)
-            if (t ~ /:$/) {
-                in_layout_blk = 1; layout_indent = ind
-                if (is_spec) { in_spec_blk = 1; spec_indent = ind }
+                    if (in_spec_blk) {
+                        if (ind > spec_indent) {
+                            add_spec("spec-body:" t)
+                            continue
+                        }
+                        in_spec_blk = 0
+                    }
+                    if (in_ord_fn) {
+                        if (ind > ord_indent) continue
+                        in_ord_fn = 0
+                    }
+                    if (in_layout_blk) {
+                        if (ind > layout_indent) {
+                            b = strip_mod(t)
+                            if (b ~ /^(fn|me)[ \t]+/) {
+                                is_gi = pending_spec || is_generic_hdr(t) || is_macro_or_aop(t, b)
+                                pending_spec = 0
+                                add_iface("member-fn:" t)
+                                if (t ~ /^(pub|export)[ \t]+/) print t > EXP_FILE
+                                if (is_gi) {
+                                    add_spec("spec-member-fn:" t)
+                                    if (t ~ /:$/) { in_spec_blk = 1; spec_indent = ind }
+                                } else if (t ~ /:$/) {
+                                    in_ord_fn = 1; ord_indent = ind
+                                }
+                            } else {
+                                add_iface("layout:" t)
+                                add_spec("layout:" t)
+                            }
+                            continue
+                        }
+                        in_layout_blk = 0
+                    }
+
+                    if (t ~ /^@(inline|always_inline|aspect|before|after|around|pointcut|effect)/) {
+                        add_spec("attr:" t)
+                        add_iface("attr:" t)
+                        if (t ~ /^@effect/) pending_effect = 1
+                        else pending_spec = 1
+                        continue
+                    }
+
+                    b = strip_mod(t)
+                    is_spec = pending_spec || is_generic_hdr(t) || is_macro_or_aop(t, b)
+                    if (b ~ /^(struct|class|enum|union|bitfield|trait|mixin)[ \t]+/) {
+                        add_iface("iface:" t)
+                        add_spec("layout-hdr:" t)
+                        if (t ~ /^(pub|export)[ \t]+/) print t > EXP_FILE
+                        if (t ~ /:$/) {
+                            in_layout_blk = 1; layout_indent = ind
+                            if (is_spec) { in_spec_blk = 1; spec_indent = ind }
+                        }
+                        pending_spec = 0; pending_effect = 0
+                        continue
+                    }
+                    if (b ~ /^(fn|me)[ \t]+/) {
+                        keep_iface = (t ~ /^(pub|export)[ \t]+/) || is_spec || pending_effect
+                        if (keep_iface) add_iface("iface:" t)
+                        if (t ~ /^(pub|export)[ \t]+/) print t > EXP_FILE
+                        if (is_spec || pending_effect) add_spec("spec-fn:" t)
+                        if (t ~ /:$/) {
+                            if (is_spec) { in_spec_blk = 1; spec_indent = ind }
+                            else { in_ord_fn = 1; ord_indent = ind }
+                        }
+                        pending_spec = 0; pending_effect = 0
+                        continue
+                    }
+                    if (t ~ /^(pub[ \t]+)?(const|val)[ \t]+/) {
+                        add_spec("const:" t)
+                        if (t ~ /^(pub|export|const)[ \t]+/) {
+                            add_iface("iface:" t)
+                            if (t ~ /^(pub|export)[ \t]+/) print t > EXP_FILE
+                        }
+                        if (t ~ /:$/) { in_spec_blk = 1; spec_indent = ind }
+                        pending_spec = 0; pending_effect = 0
+                        continue
+                    }
+                    if (is_spec) {
+                        add_spec("spec:" t)
+                        if (is_iface_top(t, b)) add_iface("iface:" t)
+                        if (t ~ /^(pub|export)[ \t]+/) print t > EXP_FILE
+                        if (t ~ /:$/) { in_spec_blk = 1; spec_indent = ind }
+                        pending_spec = 0; pending_effect = 0
+                        continue
+                    }
+                    if (is_iface_top(t, b)) {
+                        add_iface("iface:" t)
+                        if (t ~ /^(pub|export)[ \t]+/) print t > EXP_FILE
+                        if (t ~ /:$/) { in_layout_blk = 1; layout_indent = ind }
+                    }
+                    pending_spec = 0; pending_effect = 0
+                }
+                close(f)
+
+                if (iface_cnt > 0) {
+                    if_rel = "if_" fidx
+                    if_path = OUT_DIR "/" if_rel
+                    printf "%s", iface_buf > if_path
+                    close(if_path)
+                    print if_rel > LLIST_FILE
+                } else {
+                    if_rel = "-"
+                }
+                if (spec_cnt > 0) {
+                    sp_rel = "sp_" fidx
+                    sp_path = OUT_DIR "/" sp_rel
+                    printf "%s", spec_buf > sp_path
+                    close(sp_path)
+                    print sp_rel > LLIST_FILE
+                } else {
+                    sp_rel = "-"
+                }
+                printf "%s\t%s\t%s\n", f, if_rel, sp_rel > META_FILE
             }
-            pending_spec = 0
-            next
+            close(LIST_FILE)
         }
-        if (b ~ /^(fn|me)[ \t]+/) {
-            if (t ~ /^(pub|export)[ \t]+/ || is_spec) printf("IFACE\tiface:%s\n", t)
-            if (t ~ /^(pub|export)[ \t]+/) printf("EXP\t%s\n", t)
-            if (is_spec) printf("SPEC\tspec-fn:%s\n", t)
-            if (t ~ /:$/) {
-                if (is_spec) { in_spec_blk = 1; spec_indent = ind }
-                else { in_ord_fn = 1; ord_indent = ind }
+    ') || return 1
+
+    if [ -s "$_h_tmp/layer_list.txt" ]; then
+        batch_sha256_rel "$_h_tmp/lfiles" "$_h_tmp/layer_list.txt" > "$_h_tmp/layer_shas.tsv" || return 1
+    fi
+
+    awk -v SRC_FILE="$_h_tmp/src_shas.tsv" -v LSHA_FILE="$_h_tmp/layer_shas.tsv" \
+        -v META_FILE="$_h_tmp/layer_meta.tsv" -v EMPTY_IF="$_EMPTY_IFACE_SHA" \
+        -v EMPTY_SP="$_EMPTY_SPEC_SHA" -v RAW_OUT="$_h_tmp/pack_raw_serial" \
+        -v IF_OUT="$_h_tmp/pack_iface_serial" -v SP_OUT="$_h_tmp/pack_spec_serial" '
+        BEGIN {
+            FS = "\t"
+            while ((getline < SRC_FILE) > 0) {
+                src_sha[$2] = $1
             }
-            pending_spec = 0
-            next
+            close(SRC_FILE)
+            while ((getline < LSHA_FILE) > 0) {
+                l_sha[$2] = $1
+            }
+            close(LSHA_FILE)
+            printf "simple/prebuilt-pack-src/v1" > RAW_OUT
+            printf "simple/prebuilt-pack-iface/v1" > IF_OUT
+            printf "simple/prebuilt-pack-spec/v1" > SP_OUT
+            while ((getline < META_FILE) > 0) {
+                p = $1
+                norm_p = p
+                gsub(/\\/, "/", norm_p)
+                if_rel = $2
+                sp_rel = $3
+                rs = (p in src_sha) ? src_sha[p] : ""
+                ifs = (if_rel == "-") ? EMPTY_IF : l_sha[if_rel]
+                sps = (sp_rel == "-") ? EMPTY_SP : l_sha[sp_rel]
+                printf "|%d:%s|%d:%s", length(norm_p), norm_p, length(rs), rs > RAW_OUT
+                printf "|%d:%s|%d:%s", length(norm_p), norm_p, length(ifs), ifs > IF_OUT
+                printf "|%d:%s|%d:%s", length(norm_p), norm_p, length(sps), sps > SP_OUT
+            }
+            close(META_FILE)
+            close(RAW_OUT)
+            close(IF_OUT)
+            close(SP_OUT)
         }
-        if (t ~ /^(pub[ \t]+)?(const|val)[ \t]+/) {
-            printf("SPEC\tconst:%s\n", t)
-            if (t ~ /^(pub|export|const)[ \t]+/) printf("IFACE\tiface:%s\n", t)
-            if (t ~ /^(pub|export)[ \t]+/) printf("EXP\t%s\n", t)
-            if (t ~ /:$/) { in_spec_blk = 1; spec_indent = ind }
-            pending_spec = 0
-            next
-        }
-        if (is_spec) {
-            printf("SPEC\tspec:%s\n", t)
-            if (t ~ /^(pub|export|use|impl|extend)[ \t]+/) printf("IFACE\tiface:%s\n", t)
-            if (t ~ /^(pub|export)[ \t]+/) printf("EXP\t%s\n", t)
-            if (t ~ /:$/) { in_spec_blk = 1; spec_indent = ind }
-            pending_spec = 0
-            next
-        }
-        if (t ~ /^(pub|export|use|impl|extend)[ \t]+/ || b ~ /^type[ \t]+/) {
-            printf("IFACE\tiface:%s\n", t)
-            if (t ~ /^(pub|export)[ \t]+/) printf("EXP\t%s\n", t)
-            if (t ~ /:$/) { in_layout_blk = 1; layout_indent = ind }
-        }
-        pending_spec = 0
-    }
-'
+    ' || return 1
+
+    _ssha=$(sha256_of_file "$_h_tmp/pack_raw_serial") || _ssha=""
+    _isha=$(sha256_of_file "$_h_tmp/pack_iface_serial") || _isha=""
+    _spsha=$(sha256_of_file "$_h_tmp/pack_spec_serial") || _spsha=""
+    printf '%s\t%s\t%s\t%s\n' "$_fcnt" "$_ssha" "$_isha" "$_spsha"
+}
 
 compute_pack_digests_fs() {
-    # Args: roots_plus sep_dir work_tmp -> prints "<file_count>\t<src_sha>\t<iface_sha>\t<spec_sha>"
+    # Args: roots_plus sep_dir work_tmp [pack_name] -> prints "<file_count>\t<src_sha>\t<iface_sha>\t<spec_sha>"
     _roots="$1"
     _base_dir="$2"
     _tmp="$3"
+    _pack_opt="${4:-}"
+    if [ -n "$_pack_opt" ] && [ -f "$_base_dir/$CONFIG_REL" ]; then
+        probe_sidecar_runner
+        if [ "$_SIDECAR_MODE" != "none" ]; then
+            _sc_out=$(run_sidecar_main --pack "$_pack_opt" --packs-config "$_base_dir/$CONFIG_REL" --root "$_base_dir" --digests-only --exports-out "$_tmp/exports.raw" 2>/dev/null)
+            if [ $? -eq 0 ] && [ -n "$_sc_out" ]; then
+                printf '%s\n' "$_sc_out"
+                return 0
+            fi
+        fi
+    fi
     : > "$_tmp/files"
     _saved_ifs=$IFS
     IFS='+'
@@ -320,25 +522,7 @@ compute_pack_digests_fs() {
     done
     IFS=$_saved_ifs
     sort -u "$_tmp/files" > "$_tmp/files.sorted"
-    _fcnt=$(awk 'END {print NR+0}' "$_tmp/files.sorted")
-    : > "$_tmp/exports.raw"
-    if [ "$_fcnt" -eq 0 ]; then
-        _empty_sha=$(printf '' | sha256_of_stdin)
-        printf '0\t%s\t%s\t%s\n' "$_empty_sha" "$_empty_sha" "$_empty_sha"
-        return 0
-    fi
-    (cd "$_base_dir" && xargs awk '
-        FNR == 1 { printf("=== %s ===\n", FILENAME) }
-        { print }
-    ' < "$_tmp/files.sorted") > "$_tmp/src_stream"
-    (cd "$_base_dir" && xargs awk "$_extract_iface_and_spec_awk" < "$_tmp/files.sorted") > "$_tmp/combined_stream"
-    sed -n 's/^IFACE\t//p' "$_tmp/combined_stream" > "$_tmp/iface_stream"
-    sed -n 's/^SPEC\t//p' "$_tmp/combined_stream" > "$_tmp/spec_stream"
-    sed -n 's/^EXP\t//p' "$_tmp/combined_stream" > "$_tmp/exports.raw"
-    _ssha=$(sha256_of_file "$_tmp/src_stream") || _ssha=""
-    _isha=$(sha256_of_file "$_tmp/iface_stream") || _isha=""
-    _spsha=$(sha256_of_file "$_tmp/spec_stream") || _spsha=""
-    printf '%s\t%s\t%s\t%s\n' "$_fcnt" "$_ssha" "$_isha" "$_spsha"
+    _hash_file_list_layers "$_base_dir" "$_tmp/files.sorted" "$_tmp"
 }
 
 compute_pack_digests_git() {
@@ -356,30 +540,20 @@ compute_pack_digests_git() {
     done
     IFS=$_saved_ifs
     sort -u "$_tmp/gfiles" > "$_tmp/gfiles.sorted"
-    _fcnt=$(awk 'END {print NR+0}' "$_tmp/gfiles.sorted")
-    if [ "$_fcnt" -eq 0 ]; then
-        _empty_sha=$(printf '' | sha256_of_stdin)
-        printf '0\t%s\t%s\t%s\n' "$_empty_sha" "$_empty_sha" "$_empty_sha"
-        return 0
-    fi
-    : > "$_tmp/gsrc_stream"
-    : > "$_tmp/giface_stream"
-    : > "$_tmp/gspec_stream"
+    rm -rf "$_tmp/gtree"
+    mkdir -p "$_tmp/gtree"
+    : > "$_tmp/gfiles.present"
     while IFS= read -r _rel; do
         [ -n "$_rel" ] || continue
-        git -C "$_repo" show "$_ref:$_rel" > "$_tmp/gblob" 2>/dev/null || continue
-        if [ -s "$_tmp/gblob" ]; then
-            printf '=== %s ===\n' "$_rel" >> "$_tmp/gsrc_stream"
-            awk '{ print }' "$_tmp/gblob" >> "$_tmp/gsrc_stream"
+        _gdir=$(dirname "$_tmp/gtree/$_rel")
+        mkdir -p "$_gdir"
+        if git -C "$_repo" show "$_ref:$_rel" > "$_tmp/gtree/$_rel" 2>/dev/null; then
+            printf '%s\n' "$_rel" >> "$_tmp/gfiles.present"
+        else
+            rm -f "$_tmp/gtree/$_rel"
         fi
-        awk "$_extract_iface_and_spec_awk" "$_tmp/gblob" > "$_tmp/g1_combined"
-        sed -n 's/^IFACE\t//p' "$_tmp/g1_combined" | sed "s|=== .* ===|=== $_rel ===|" >> "$_tmp/giface_stream"
-        sed -n 's/^SPEC\t//p' "$_tmp/g1_combined" | sed "s|=== .* ===|=== $_rel ===|" >> "$_tmp/gspec_stream"
     done < "$_tmp/gfiles.sorted"
-    _ssha=$(sha256_of_file "$_tmp/gsrc_stream") || _ssha=""
-    _isha=$(sha256_of_file "$_tmp/giface_stream") || _isha=""
-    _spsha=$(sha256_of_file "$_tmp/gspec_stream") || _spsha=""
-    printf '%s\t%s\t%s\t%s\n' "$_fcnt" "$_ssha" "$_isha" "$_spsha"
+    _hash_file_list_layers "$_tmp/gtree" "$_tmp/gfiles.present" "$_tmp"
 }
 
 sidecar_field() {
@@ -449,7 +623,7 @@ run_explain() {
     printf 'packs_count: %s\n' "$(awk 'END {print NR+0}' "$_w/ordered.tsv")"
     printf 'waves |wave, pack, domain, kind, semver, abi, files, deps|\n'
     while IFS="$(printf '\t')" read -r _wave _p _d _k _sv _amaj _amin _roots _deps; do
-        _dig=$(compute_pack_digests_fs "$_roots" "$ROOT" "$_w")
+        _dig=$(compute_pack_digests_fs "$_roots" "$ROOT" "$_w" "$_p")
         _fc=$(printf '%s\n' "$_dig" | awk -F'\t' '{print $1}')
         printf '    %s, %s, %s, %s, %s, %s.%s, %s, %s\n' \
             "$_wave" "$_p" "$_d" "$_k" "$_sv" "$_amaj" "$_amin" "$_fc" "$_deps"
@@ -471,21 +645,21 @@ compute_plan_table() {
     : > "$_w/state_flags"
     _cur_compat="${TRIPLE}|${TIER}|${SEMANTIC_MODE}|${BUILD_PROFILE}|${COMPILER_ID}|${RUNTIME_ID}"
     while IFS="$(printf '\t')" read -r _wave _p _d _k _sv _amaj _amin _roots _deps; do
-        _dig=$(compute_pack_digests_fs "$_roots" "$ROOT" "$_w")
+        _dig=$(compute_pack_digests_fs "$_roots" "$ROOT" "$_w" "$_p")
         _fc=$(printf '%s\n' "$_dig" | awk -F'\t' '{print $1}')
         _ssha=$(printf '%s\n' "$_dig" | awk -F'\t' '{print $2}')
         _isha=$(printf '%s\n' "$_dig" | awk -F'\t' '{print $3}')
         _spsha=$(printf '%s\n' "$_dig" | awk -F'\t' '{print $4}')
         _exp_sdn=$(LC_ALL=C sort -u "$_w/exports.raw" | awk '
-            BEGIN { out = "[" }
+            BEGIN { printf "[" }
             {
                 s = $0
                 gsub(/\\/, "\\\\", s)
                 gsub(/"/, "\\\"", s)
-                if (NR > 1) out = out ", "
-                out = out "\"" s "\""
+                if (NR > 1) printf ", "
+                printf "\"%s\"", s
             }
-            END { printf "%s]", out }
+            END { printf "]" }
         ')
 
         _prev_src=""
@@ -801,7 +975,19 @@ run_build() {
                     print out
                 }
             ')
-            write_pack_sidecar "$_sc" "$_p" "$_sv" "$_amaj" "$_amin" "$TRIPLE" "$TIER" "$_asha" "$_ssha" "$_isha" "$_spsha" "$_exp_sdn" "$_deps_sdn"
+            probe_sidecar_runner
+            _sc_emitted=0
+            if [ "$_SIDECAR_MODE" != "none" ]; then
+                if run_sidecar_main --emit-pack "$_p" --packs-config "$ROOT/$CONFIG_REL" --root "$ROOT" \
+                        --semantic-mode "$SEMANTIC_MODE" --build-profile "$BUILD_PROFILE" \
+                        --compiler-id "$COMPILER_ID" --runtime-id "$RUNTIME_ID" \
+                        "$_art" "$_sv" "$TRIPLE" "$TIER" "carbon-lib-builder/v1" >/dev/null 2>&1; then
+                    _sc_emitted=1
+                fi
+            fi
+            if [ "$_sc_emitted" -eq 0 ]; then
+                write_pack_sidecar "$_sc" "$_p" "$_sv" "$_amaj" "$_amin" "$TRIPLE" "$TIER" "$_asha" "$_ssha" "$_isha" "$_spsha" "$_exp_sdn" "$_deps_sdn"
+            fi
             _built=$((_built + 1))
             printf '    %s, %s, %s, REBUILT, parsed=%s, typed=%s, lowered=%s, emitted=%s, %s\n' "$_p" "$_sv" "$_act" "$_fc" "$_fc" "$_fc" "$_fc" "$_art" >> "$_w/result_rows"
         fi
@@ -936,6 +1122,9 @@ while [ $# -gt 0 ]; do
         --simple-bin)
             [ $# -ge 2 ] || error_verdict "--simple-bin requires a value"
             SIMPLE_BIN="$2"; shift 2 ;;
+        --sidecar-bin)
+            [ $# -ge 2 ] || error_verdict "--sidecar-bin requires a value"
+            SIMPLE_SIDECAR_BIN="$2"; shift 2 ;;
         *)
             error_verdict "unknown option: $1" ;;
     esac

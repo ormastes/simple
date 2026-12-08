@@ -1,7 +1,7 @@
 # No-initializer module var of class/enum/imported/later-declared type still defaults to nil
 
 - **Date:** 2026-11-09
-- **Status:** open
+- **Status:** wait-verify (2026-12-08 ARM64 audit; parser/interp specs verified, kernel/noalloc native static-zero proof deferred).
 - **Parent:** p4p2_flat_parser_noinit_module_var_struct_and_fn_types_2026-10-20 (PR #7871)
 
 The flat parser zero-initializes `var g: S` and `[S; N]` only when `S` is a
@@ -103,3 +103,10 @@ safe code, with a stale comment still citing the retired item-8 nil contract.
   unchanged before/after (line 40/60 `[u8; STACK_SIZE * 4]`, non-literal size; pre-existing).
 - Still deferred, unchanged: native static-zero proof for kernel BSS globals (item 14 keeps
   the explicit-initializer rule there instead).
+
+## ARM64 Linux Verification (2026-12-08)
+
+- `test/01_unit/compiler/parser/module_noinit_enum_class_zero_spec.spl` (`--mode=interpreter`): `8 total, 8 passed, 0 failed` (`outcome=OK`).
+- `test/01_unit/compiler/parser/module_noinit_zero_default_spec.spl` (`--mode=interpreter`): `15 total, 15 passed, 0 failed` (`outcome=OK`).
+- `test/01_unit/compiler/interp/module_noinit_class_enum_default_spec.spl` (`--mode=interpreter`): `5 total, 5 passed, 0 failed` (`outcome=OK`).
+- Status `wait-verify`: native static-zero proof for kernel/noalloc BSS globals and self-hosted native verification remain pending.

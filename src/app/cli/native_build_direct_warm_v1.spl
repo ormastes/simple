@@ -1,0 +1,205 @@
+# In-process small native-build warm artifact lifecycle. The full CLI has
+# already admitted source authority. Never acquire a second source generation
+# or publish a competing coordinator/worker receipt from this route.
+use app.io.cli_compile.{cli_native_build, cli_native_build_option_error,
+    cli_native_build_with_environment_variant_policy_v1}
+use app.io.cli_ops.{cli_kernel_executable_path}
+use app.io.env_ops.{env_get, env_set}
+use app.io.file_ops.{path_absolute}
+use app.io.native_build_cache_admission.{native_build_cache_invocation_cwd_v1,
+    native_build_cache_admit_at_v1, native_build_cache_admission_apply_v1,
+    native_build_cache_admission_restore_v1}
+use app.cli.native_build_main.{native_build_authority_request_v1,
+    native_build_cache_flag_positions_v1, native_build_frontend_cache_dir_for_v1,
+    native_build_coordinator_cache_lease, native_build_artifact_valid}
+use app.cli.native_build_producer_binding.{bootstrap_native_build_producer_binding}
+use app.cli.native_build_env_restore_v1.{native_build_env_saved_v1,
+    native_build_env_restore_v1}
+use app.cli.environment_variant_policy_handoff_owner_v1.{environment_variant_policy_handoff_prepare_v1}
+use app.cli.native_build_warm_receipt.{NATIVE_BUILD_WARM_CANDIDATE_ENV,
+    native_build_warm_try_early_restore_v1, native_build_warm_receipt_finish}
+use app.compiler_entrypoint.source_authority.{CompilerSourceAuthorityV1, compiler_source_authority_open_published_v1}
+use compiler.driver.driver_build.native_cache_lease.{native_cache_lease_end}
+use compiler.driver.driver_build.native_group_request.{native_group_request_path_v1}
+use std.scv.compile_source_inventory_core.{compile_source_inventory_plain_checkout_v1}
+use std.nogc_sync_mut.io.file_ops.{file_is_regular_no_follow}
+use std.nogc_sync_mut.io_runtime.{file_size_signed}
+
+# Permit only the ordinary explicit small-entry executable request. Other
+# direct CLI routes remain unchanged. The existing compiler option validator
+# still owns actual syntax, and the warm receipt applies its own stricter gate.
+@allow(primitive_api)  # reason: raw CLI option predicate and scalar role verdict
+pub fn native_build_direct_warm_args_allowed_v1(args: [text]) -> bool:
+    var entry = false
+    var source = false
+    var closure = false
+    var output = false
+    var i = 0
+    while i < args.len():
+        val arg = args[i]
+        if arg == "--entry-closure":
+            closure = true
+        elif arg == "--low-memory" or arg == "--release" or arg == "--strip":
+            ()
+        else:
+            var name = arg
+            var value = ""
+            val eq = arg.index_of("=")
+            if eq > 0:
+                name = arg.substring(0, eq)
+                value = arg.substring(eq + 1)
+            else:
+                if i + 1 >= args.len(): return false
+                i = i + 1
+                value = args[i]
+            if value == "" or value.starts_with("--"): return false
+            if name == "--entry":
+                entry = true
+            elif name == "--source":
+                source = true
+            elif name == "--output" or name == "-o":
+                output = true
+            elif name == "--mode":
+                if value != "dynload" and value != "one-binary": return false
+            elif name in ["--backend", "--runtime-bundle", "--threads", "--jobs", "--cache-dir"]:
+                ()
+            else:
+                return false
+        i = i + 1
+    entry and source and closure and output
+
+fn native_build_direct_warm_role_allowed_v1() -> bool:
+    for key in ["SIMPLE_NATIVE_BUILD_WORKER", "SIMPLE_PARSE_SHARD", "SIMPLE_HIR_SHARD",
+            "SIMPLE_MIR_SHARD", "SIMPLE_FILE_WORKER_UNIT", "SIMPLE_MIR_SHARD_LINK",
+            "SIMPLE_HIR_SHARD_QUEUE", "SIMPLE_MIR_SHARD_QUEUE", "SIMPLE_NATIVE_GROUP_RESULT",
+            "SIMPLE_BOOTSTRAP_INTERNAL_NATIVE_BUILD_ROUTING", "SIMPLE_MIR_SELECTIVE",
+            "SIMPLE_HIR_WORKER_PROFILE_V1",
+            "SIMPLE_NATIVE_BUILD_EMIT_OBJECT", "SIMPLE_PHASE2_COMPATIBILITY_MANIFEST_READ",
+            "SIMPLE_PHASE2_COMPATIBILITY_MANIFEST_WRITE", "SIMPLE_NATIVE_POST_MIR_SOURCE_PROOF",
+            "SIMPLE_NATIVE_POST_MIR_REUSE_V2", NATIVE_BUILD_WARM_CANDIDATE_ENV]:
+        if (env_get(key) ?? "") != "": return false
+    # Strict child-log rejection belongs to the existing coordinator. Until
+    # the direct compiler has an equivalent structured verdict, do not cache
+    # strict builds from this independent route.
+    (env_get("SIMPLE_NATIVE_BUILD_CLEAN") ?? "") != "1" and
+        (env_get("SIMPLE_NO_STUB_FALLBACK") ?? "") != "1" and
+        native_group_request_path_v1() == ""
+
+fn _native_build_direct_warm_admitted_v1(args: [text]) -> i64?:
+    val producer = match bootstrap_native_build_producer_binding(
+        cli_kernel_executable_path(), env_get("SIMPLE_BINARY") ?? "", env_get("SIMPLE_BIN") ?? ""):
+        case Ok(value): value
+        case Err(_): return None
+    # This is the authority the CLI entrypoint already acquired. Reopen it;
+    # neither the early probe nor the miss path may acquire another generation.
+    val root = compile_source_inventory_plain_checkout_v1(path_absolute("."))
+    val authority = compiler_source_authority_open_published_v1(root)
+    if not authority.valid or not authority.snapshot.valid or authority.snapshot.source_drifted:
+        return None
+    val owned_keys = ["SIMPLE_BINARY", "SIMPLE_BIN", "SIMPLE_FRONTEND_CACHE_DIR",
+        NATIVE_BUILD_WARM_CANDIDATE_ENV, "SIMPLE_SCV_MODE",
+        "SIMPLE_SCV_REVISION_ID", "SIMPLE_SCV_COMMIT_ID", "SIMPLE_SCV_TREE_ID",
+        "SIMPLE_SCV_INVENTORY_DIGEST", "SIMPLE_SCV_SOURCE_INVENTORY_DIGEST",
+        "SIMPLE_SCV_INVENTORY_GENERATION", "SIMPLE_SCV_SOURCE_DRIFTED",
+        "SIMPLE_SCV_SNAPSHOT_ROOT"]
+    var saved: [(text, text?)] = []
+    for key in owned_keys:
+        saved.push((key, native_build_env_saved_v1(key)))
+    val frontend = native_build_frontend_cache_dir_for_v1(args, env_get("SIMPLE_CACHE_SCOPE") ?? "")
+    val bound = env_set("SIMPLE_BINARY", producer) and env_set("SIMPLE_BIN", producer) and
+        (frontend == "" or env_set("SIMPLE_FRONTEND_CACHE_DIR", frontend))
+    val code: i64? = if bound:
+        _native_build_direct_warm_bound_v1(args, producer, authority)
+    else:
+        None
+    # The snapshot root is the authority permission marker: restore it last
+    # if the compiler changed the binding. Never retain a mixed generation.
+    if not _native_build_direct_warm_authority_matches_v1(authority):
+        native_build_env_restore_v1("SIMPLE_SCV_SNAPSHOT_ROOT", None)
+    var restored = true
+    for row in saved:
+        if not _native_build_direct_warm_saved_key_matches_v1(row.0, row.1):
+            native_build_env_restore_v1(row.0, row.1)
+        if not _native_build_direct_warm_saved_key_matches_v1(row.0, row.1):
+            restored = false
+    if not restored:
+        eprint("native-build direct warm could not restore parent environment")
+        return Some(1)
+    code
+
+fn _native_build_direct_warm_saved_key_matches_v1(key: text, saved: text?) -> bool:
+    val observed = native_build_env_saved_v1(key)
+    if saved.is_none(): return observed.is_none()
+    observed.is_some() and observed.unwrap() == saved.unwrap()
+
+fn _native_build_direct_warm_authority_matches_v1(authority: CompilerSourceAuthorityV1) -> bool:
+    val snap = authority.snapshot
+    (env_get("SIMPLE_SCV_SNAPSHOT_ROOT") ?? "") == snap.snapshot_root and
+        (env_get("SIMPLE_SCV_REVISION_ID") ?? "") == snap.revision_id and
+        (env_get("SIMPLE_SCV_COMMIT_ID") ?? "") == snap.commit_id and
+        (env_get("SIMPLE_SCV_TREE_ID") ?? "") == snap.tree_id and
+        (env_get("SIMPLE_SCV_INVENTORY_DIGEST") ?? "") == snap.inventory_digest and
+        (env_get("SIMPLE_SCV_SOURCE_INVENTORY_DIGEST") ?? "") == authority.source_inventory_digest and
+        (env_get("SIMPLE_SCV_INVENTORY_GENERATION") ?? "") == authority.inventory_generation.to_text() and
+        (env_get("SIMPLE_SCV_SOURCE_DRIFTED") ?? "") != "1"
+
+fn _native_build_direct_warm_bound_v1(args: [text], producer: text,
+        authority: CompilerSourceAuthorityV1) -> i64?:
+    val policy = match environment_variant_policy_handoff_prepare_v1(args):
+        case Ok(value): value
+        case Err(_): return None
+    val lease = match native_build_coordinator_cache_lease(args):
+        case Ok(value): value
+        case Err(_): return None
+    val early = native_build_warm_try_early_restore_v1(
+        args, producer, policy.handoff.cache_identity, Some(authority), None, true)
+    val code: i64? = if early.restored:
+        print "[native-build-warm] exact final artifact restored; direct compile skipped"
+        Some(0)
+    elif early.state.eligible and env_set(NATIVE_BUILD_WARM_CANDIDATE_ENV, early.state.candidate_path):
+        # Same authenticated variant collection used to form the receipt key.
+        # This calls the actual in-process compiler, not a worker or shard.
+        val rc = cli_native_build_with_environment_variant_policy_v1(args, policy.handoff.collection)
+        val output_ok = native_build_artifact_valid(
+            file_is_regular_no_follow(early.state.output_path),
+            file_size_signed(early.state.output_path), rc == 0)
+        val _finished = native_build_warm_receipt_finish(early.state, "",
+            rc == 0 and _native_build_direct_warm_authority_matches_v1(authority), output_ok)
+        Some(rc)
+    else:
+        None
+    native_cache_lease_end(lease)
+    code
+
+# reason: full CLI command handler returns the actual direct compiler exit code
+@allow(primitive_api)
+pub fn run_native_build_direct_warm_v1(full_args: [text]) -> i64:
+    if full_args.len() < 2 or full_args[0] != "native-build":
+        return cli_native_build(full_args)
+    val raw_args = full_args.slice(1)
+    if not native_build_direct_warm_args_allowed_v1(raw_args) or
+            not native_build_direct_warm_role_allowed_v1() or
+            cli_native_build_option_error(full_args) != "":
+        return cli_native_build(full_args)
+    val request = match native_build_authority_request_v1(raw_args, false):
+        case Ok(value): value
+        case Err(_): return cli_native_build(full_args)
+    if request.refresh or request.native_scv:
+        return cli_native_build(full_args)
+    val invocation_cwd = match native_build_cache_invocation_cwd_v1():
+        case Ok(value): value
+        case Err(_): return cli_native_build(full_args)
+    val plan = match native_build_cache_admit_at_v1(request.args,
+            native_build_cache_flag_positions_v1(request.args), invocation_cwd):
+        case Ok(value): value
+        case Err(_): return cli_native_build(full_args)
+    if not native_build_cache_admission_apply_v1(plan):
+        eprint("native-build direct warm cache admission could not bind admitted paths")
+        return 1
+    val code = _native_build_direct_warm_admitted_v1(plan.args)
+    if not native_build_cache_admission_restore_v1(plan):
+        eprint("native-build direct warm cache admission could not restore parent environment")
+        return 1
+    if code.is_some(): return code.unwrap()
+    cli_native_build(full_args)
+

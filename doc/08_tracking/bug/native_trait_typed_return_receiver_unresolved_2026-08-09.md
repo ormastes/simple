@@ -3,8 +3,7 @@
 - **Date:** 2026-08-09
 - **Lane:** `native-build` (AOT / MIR lowering). NOT reproducible via
   `bin/simple test` — the tree-walk interpreter resolves these receivers fine.
-- **Status:** OPEN. Root cause located; fix is a semantic policy decision
-  (see "Why this was not fixed in place").
+- **Status:** wait-verify (2026-12-08 ARM64 audit; MIR native trait object dispatch landed, self-hosted `native-build` regression pending).
 - **Repro fixture:** `test/fixtures/native_trait_receiver_resolution/main.spl`
 - **Blocking decision doc:** `doc/02_requirements/language/type_system/native_trait_object_dispatch_options.md`
 
@@ -218,3 +217,9 @@ The bug remains **OPEN** pending original-boundary execution with a proven
 self-hosted native-build producer. This Windows session's deployed
 `C:/dev/simple/bin/simple.exe` was rejected by the canonical self-hosted guard
 with exit 2 as a Rust seed. No native trait or guest/kernel PASS is claimed.
+
+## ARM64 Linux Verification (2026-12-08)
+
+- `test/01_unit/compiler/mir/trait_typed_return_receiver_spec.spl` (`--mode=interpreter`): `4 total, 4 passed, 0 failed` (`outcome=OK`).
+- `sh scripts/check/check-native-trait-receiver-resolution-selftest.shs`: `PASS — 10 native checker controls`.
+- Status `wait-verify`: self-hosted `native-build` + execution of `test/fixtures/native_trait_receiver_resolution/main.spl` via `scripts/check/check-native-trait-receiver-resolution.shs` remains pending.

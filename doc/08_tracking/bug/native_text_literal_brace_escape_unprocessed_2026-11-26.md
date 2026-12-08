@@ -1,6 +1,6 @@
 # Native codegen leaves escapes unprocessed after a `{` in a text literal
 
-**Status:** fix-implemented-verification-pending (CoreLexer source fixes landed, including W4-1 `la_is_quote` parity fix; waiting-for: Stage-2 native binary rebuild + `src/app/test/brace_escape_probe.spl` native run printing `LEN=15`). **Found:** 2026-11-26 (work/bug-cuda-module-get-function-abi-20261126). **Severity:** P2.
+**Status:** wait-verify (CoreLexer source fixes landed, including W4-1 `la_is_quote` parity fix; waiting-for: Stage-2 native binary rebuild + `src/app/test/brace_escape_probe.spl` native run printing `LEN=15`). **Found:** 2026-11-26 (work/bug-cuda-module-get-function-abi-20261126). **Severity:** P2.
 **Component:** self-hosted CoreLexer (`src/compiler/10.frontend/core/lexer_struct.spl`); first seen as native output. Observed on the integ25 Stage 2 compiler
 (`pinned-c1a10190b978`, stage2-admitted sha256 `ef46f0d2ab4274c4`); not re-checked on current source.
 
@@ -110,3 +110,9 @@ the follow-up commit:
   - `test/01_unit/compiler/lexer/fstring_brace_concat_spec.spl`: `2 total, 2 passed, 0 failed` (`outcome=OK`).
   - `test/01_unit/compiler/lexer/string_escaped_backslash_spec.spl`: `5 total, 5 passed, 0 failed` (`outcome=OK`).
 - **Remaining verification (`waiting-for:`):** Native Stage-2 compiler rebuild from current source + native execution of `src/app/test/brace_escape_probe.spl` confirming `LEN=15` (and PTX native load where applicable).
+
+## ARM64 Linux Verification (2026-12-08)
+
+- `test/01_unit/compiler/lexer/lexer_brace_escape_literal_value_spec.spl` (`--mode=interpreter`): `12 total, 12 passed, 0 failed` (`outcome=OK`).
+- `test/01_unit/compiler/frontend/string_interp_brace_escape_spec.spl` (`--mode=interpreter`): `7 total, 7 passed, 0 failed` (`outcome=OK`).
+- Status remains `wait-verify` pending Stage-2 native binary rebuild + native `src/app/test/brace_escape_probe.spl` confirming `LEN=15`.

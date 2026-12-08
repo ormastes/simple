@@ -3,7 +3,7 @@
 - **Date:** 2026-07-24
 - **Severity:** high (blocks all PS-clocked fabric designs on KV260 for
   JTAG-only bring-up; rv64 bring-up was built on this assumption)
-- **Status:** fix-implemented-verification-pending — 2026-11-26 BF-7 hardened
+- **Status:** wait-verify — 2026-11-26 BF-7 hardened
   `bringup_kv260_rv32_ddr.shs` / `bringup_kv260_rv64_ddr.shs` (`psu_init.tcl`
   fail-closed gate) and aligned `soc_top_rv64_sim.vhd` CFGMCLK documentation;
   physical KV260 JTAG bring-up verification pending hardware access.
@@ -118,7 +118,7 @@ bring-up) stand as recorded. Remains blocked on physical board work.
 
 ## Fix Implemented 2026-11-26 (BF-7 lane, work/bf-7-riscv32-fpga-20261126)
 
-- **Status:** `fix-implemented-verification-pending`
+- **Status:** `wait-verify`
 - **Code/script fixes landed:**
   - Updated `scripts/fpga/bringup_kv260_rv32_ddr.shs` and `scripts/fpga/bringup_kv260_rv64_ddr.shs` to fail closed if `psu_init.tcl` is missing inside `$XSA` unless `ALLOW_NO_PSU_INIT=1` is explicitly set (preventing silent DDR/PS initialization skips during JTAG bring-up).
   - Updated stale PS-clock comment in `examples/09_embedded/fpga_riscv/rtl/soc_top_rv64_sim.vhd` to accurately match `soc_top_rv64.vhd` (`STARTUPE3 CFGMCLK/2` + `BSCANE2 USER4 uart_bscan_log`).
@@ -131,3 +131,8 @@ bring-up) stand as recorded. Remains blocked on physical board work.
   sh scripts/fpga/bringup_kv260_rv64_ddr.shs
   sh scripts/fpga/check_kv260_jtag_debug.shs
   ```
+
+## Verification 2026-12-08 (ARM64 Linux, goal-a2-v4)
+
+- `test/01_unit/hardware/riscv_bf7_rtl_and_kv260_contract_spec.spl`: `4/4` PASS (`RC=0`, covers `sh -n` on `bringup_kv260_rv32_ddr.shs` and `bringup_kv260_rv64_ddr.shs` plus CFGMCLK RTL/script contracts) via `bin/local/simple --mode=interpreter`.
+- Remains `wait-verify` pending physical KV260 JTAG hardware bring-up.

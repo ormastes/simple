@@ -108,3 +108,11 @@ are a different class — the HIR codec cannot decode a nil-encoded non-optional
 scalar (an unlabeled `break` is `HirExprKind.Break(label: text, value: HirExpr?)`
 with `label` on the wire as `\N`); tracked in
 `stage2_native_hir_cache_selfcheck_enum_wire_decode_2026-11-12.md`.
+
+## ARM64 Audit (2026-12-08, A2-V3)
+
+- `test/01_unit/compiler/driver/hir_cache_hit_across_processes_spec.spl`: `3/3 PASS` (interpreter mode, ARM64).
+- `test/01_unit/compiler/driver/hir_cache_key_target_spec.spl`: `4/4 PASS` (interpreter mode, ARM64).
+- `test/01_unit/compiler/80.driver/compiler_exe_hash_candidates_spec.spl`: `3/3 PASS` (interpreter mode, ARM64).
+- `test/01_unit/compiler/driver/hir_cache_header_determinism_spec.spl`: `3/4` (1 unrelated failure from pre-existing `sffi/concurrent.spl` `atomic_int_new` visibility in `process_ops.spl`).
+- Disposition: `fixed` (matches 2026-11-12 aarch64 Stage-2 verification; shard synced to `fixed` with `close_evidence`).

@@ -1,6 +1,8 @@
 # Phase 2 LLVM backend: `if val ... else: match ...` used as a value lowers to void
 
-Registered 2026-11-16. Status: fix-implemented-verification-pending (updated 2026-11-27). Severity P2.
+Registered 2026-11-16. Severity P2.
+
+- **Status:** wait-verify (2026-12-08 ARM64 audit; MIR lowering fix and unit specs verified in interpreter mode; native Phase 2 LLVM rebuild verification pending).
 
 ## Symptom
 
@@ -65,3 +67,9 @@ It has not yet been confirmed through a codegen run.
 ## Status
 
 `fix-implemented-verification-pending` (MIR lowering fix + unit spec verified on interpreter; native Phase 2 LLVM backend rebuild verification pending).
+
+## ARM64 Linux Verification (2026-12-08)
+
+- `test/01_unit/compiler/50.mir/if_val_match_diverging_value_type_spec.spl` (`--mode=interpreter`): `9 total, 9 passed, 0 failed` (`outcome=OK`).
+- `test/01_unit/compiler/50.mir/if_val_match_llvm_value_type_spec.spl` (`--mode=interpreter`): `5 total, 5 passed, 0 failed` (`outcome=OK`).
+- Status `wait-verify`: native Phase 2 LLVM rebuild verification and retirement of the `file_fiber_tldr_bridge_v1.spl:293` workaround remain pending.

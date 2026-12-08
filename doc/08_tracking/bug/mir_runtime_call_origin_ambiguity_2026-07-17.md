@@ -1,6 +1,6 @@
 ---
 id: mir_runtime_call_origin_ambiguity_2026-07-17
-status: PARTIALLY-RESOLVED
+status: OPEN (P2) — 2026-12-08 ARM64 Linux verify: `call_origin_identity_spec.spl` 4/4 PASS, but `test/01_unit/compiler/interp/mir_call_origin_spec.spl` 11/15 PASS (4 failures on Source vs Runtime authority); native LLVM/Cranelift AOT verification also pending
 severity: blocking
 discovered: 2026-07-17
 discovered_by: high-level review of runtime/local collision fix

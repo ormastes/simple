@@ -1,6 +1,6 @@
 # Native Optional array pattern binder loses array type
 
-Status: open; source compatibility workaround authored, runtime UNRUN.
+Status: fix-implemented-verification-pending; Optional(Array|Slice) peel landed in `mir_lowering_stmts.spl`, Stage 3 native verification pending.
 
 Actual native_noop_admission failure canonical-batch81/unit2 reports native issue143: for-in source MIR type I64 at compiler/80.driver/driver_build/incremental.spl1035. SdnValue.as_array is declared [SdnValue]? (common/sdn/value.spl135). Its result is bound by `if val entries_array=arr`; iterating that bound value is rejected as scalar.
 
@@ -41,3 +41,9 @@ at incremental.spl:1412 intentionally retained until a stage3 rebuilt producer
 reruns BuildCache.load/native_noop with the original unannotated caller
 (command shared with native_method_result_overwrites_receiver_slot row in
 build/review/p2fix-compiler-20261110.sdn). Cycles: 1.
+
+## Addendum 2026-12-08 (lane goal-a2-v6)
+
+- Confirmed `optional_array_payload` peel in `src/compiler/50.mir/mir_lowering_stmts.spl:6938-6948`.
+- Re-verified `test/01_unit/compiler/50.mir/for_in_optional_array_payload_binder_spec.spl` (`1/1` PASS in `--mode=interpreter` on ARM64 Linux).
+- Status synced to `fix-implemented-verification-pending` (`wait-verify`): Stage 3 `native-build` of `test/fixtures/compiler/n88b_native_producer_idioms_native.spl` and `BuildCache.load` verification remain pending.

@@ -149,3 +149,11 @@ flake. This record's other named specs were already migrated per the
   - `test/05_perf/interp/interpreter_component_scaling_spec.spl`: all 9 `best_of_3` linear pins passed cleanly (`ratio=3.9`–`4.1`; `19/23` overall with the 4 documented non-ratio failures).
   - `test/05_perf/interp/while_loop_shape_parity_spec.spl` (uses `best_of_two`): `6/7` passed, `1/7` flaked (`shape_slow_right` `fast=5775us`, `slow=20516us` -> 3.55x > 3x).
 - `process_last_child_cpu_ms` exists for child processes, but no in-process self CPU-time extern exists; host contention remains environmental.
+
+## Update 2026-12-08 (ARM64 Linux verification)
+
+- Re-verified on ARM64 Linux (`bin/local/simple --mode=interpreter` with `SIMPLE_PERF_SELF_BIN=/home/yoon/dev/simple/bin/local/simple`):
+  - `test/05_perf/interp/while_loop_shape_parity_spec.spl`: `7 total, 7 passed, 0 failed` (`912ms`)
+  - `test/05_perf/interp/interpreter_component_scaling_spec.spl`: `23 total, 19 passed, 4 failed` (all 9 `best_of_3` linear pins passed, ratios `3.8`–`4.0`; 4 documented non-ratio failures)
+  - `test/05_perf/interp/block_scope_shadow_parity_spec.spl`: `7 total, 6 passed, 1 failed` (`block-scope path is entered exactly once...`)
+- Status remains `open`.

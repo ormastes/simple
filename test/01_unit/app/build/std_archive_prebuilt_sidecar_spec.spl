@@ -1,0 +1,350 @@
+"""
+## Purpose and audience
+Unit tests for Wave CO-W1-PREBUILT-IFACE: canonical `iface_digest` and
+`PrebuiltSidecarV1` emission in `sidecar_main.spl`, `sdn_unquote` +
+`prebuilt_admit_archive_v1` admission in `std_archive.spl`, fail-closed refusal
+on missing sources / tampering, and zero-codegen two-app reuse across
+Carbon 16-packs.
+"""
+# @req REQ-OFFLOAD-006
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io_runtime.{
+    file_exists, file_read, file_write, file_hash_sha256_or_empty,
+    dir_create_all, dir_remove_all, getpid
+}
+use compiler.driver.libver.identity.{LibIdentity}
+use compiler.driver.libver.prebuilt.{
+    CACHE_LAYER_ARCHIVE, CACHE_LAYER_PARSE_CAS,
+    CarbonLibPackDefV1, PrebuiltHostCompatV1, PrebuiltSidecarV1,
+    prebuilt_parse_carbon_packs_sdn_v1, prebuilt_transitive_pack_closure_v1,
+    prebuilt_combine_source_layers_v1, prebuilt_expected_archive_name_v1,
+    libver_emit_prebuilt_sidecar_v1, libver_parse_prebuilt_sidecar_v1
+}
+use app.build.std_archive.std_archive.{
+    StdArchiveSidecar, std_archive_file_name, std_archive_sidecar_path,
+    std_archive_render_sidecar, std_archive_parse_sidecar,
+    std_archive_admit, std_archive_admit_strict_v1,
+    std_archive_admit_prebuilt_v1, std_archive_collect_unit_paths_v1
+}
+use app.build.std_archive.sidecar_main.{
+    sidecar_compute_pack_layers_v1, sidecar_build_prebuilt_v1, sidecar_emit_pack_v1
+}
+use app.io._CliCompile.native_dependency_inputs.{
+    native_dependency_inputs_resolve_prebuilt_v1, native_dependency_inputs_cleanup_v1
+}
+
+val TRIPLE = "x86_64-unknown-linux-gnu"
+val TIER = "generic"
+
+fn _tmp_root(tag: text) -> text:
+    get_temp_dir().replace("\\", "/") + "/co_w1_std_archive_" + tag + "_" + getpid().to_text()
+
+fn _default_host() -> PrebuiltHostCompatV1:
+    PrebuiltHostCompatV1(
+        triple: TRIPLE,
+        tier_base: TIER,
+        tier_features: [],
+        abi_major_supported: 1,
+        abi_minor_supported: 9,
+        abi_window: 1,
+        deprecated_abi: [],
+        semantic_mode: "checked",
+        build_profile: "release",
+        compiler_identity: "carbon-compiler/v1",
+        runtime_identity: "carbon-runtime/v1",
+        producer_required: Some("carbon-lib-builder/v1")
+    )
+
+describe "CO-W1-PREBUILT-IFACE: Carbon 16-pack prebuilt sidecars and admission":
+    it "resolves all 16 Carbon packs from config/build/carbon_lib_packs.sdn with non-empty unit sources":
+        step("Parse config/build/carbon_lib_packs.sdn and verify 16 packs")
+        val cfg_res = prebuilt_parse_carbon_packs_sdn_v1(file_read("config/build/carbon_lib_packs.sdn"))
+        expect(cfg_res.is_ok()).to_equal(true)
+        val packs = cfg_res.unwrap()
+        expect(packs.len()).to_equal(16)
+
+        step("Verify every pack resolves at least one .spl source unit and driver closure orders all 16")
+        val closure_res = prebuilt_transitive_pack_closure_v1(packs, ["compiler_driver"])
+        expect(closure_res.is_ok()).to_equal(true)
+        var non_empty_packs: i64 = 0
+        for p in packs:
+            var unit_count: i64 = 0
+            for root in p.roots:
+                unit_count = unit_count + std_archive_collect_unit_paths_v1(root).len()
+            expect(unit_count).to_be_greater_than(0)
+            non_empty_packs = non_empty_packs + 1
+        expect(non_empty_packs).to_equal(16)
+
+        step("Emit and strictly admit a real repo pack (compiler_interp)")
+        val tmp = _tmp_root("real16")
+        dir_create_all(tmp)
+        var interp_pack_opt: Option<CarbonLibPackDefV1> = None
+        for p in packs:
+            if p.name == "compiler_interp":
+                interp_pack_opt = Some(p)
+        expect(interp_pack_opt.is_some()).to_equal(true)
+        val interp_pack = interp_pack_opt.unwrap()
+        val host = _default_host()
+        val archive_path = tmp + "/" + prebuilt_expected_archive_name_v1(interp_pack, host)
+        val _wa = file_write(archive_path, "!<arch>\ncompiler_interp\n")
+        val emit_res = sidecar_emit_pack_v1(
+            archive_path, "compiler_interp", "config/build/carbon_lib_packs.sdn", "",
+            TRIPLE, TIER, "carbon-lib-builder/v1"
+        )
+        expect(emit_res.is_ok()).to_equal(true)
+        val strict_res = std_archive_admit_strict_v1(archive_path, TRIPLE, TIER)
+        expect(strict_res.ok).to_equal(true)
+        val pre_admit = std_archive_admit_prebuilt_v1(archive_path, interp_pack, host)
+        expect(pre_admit.ok).to_equal(true)
+        expect(pre_admit.parsed).to_equal(0)
+        expect(pre_admit.typed).to_equal(0)
+        expect(pre_admit.lowered).to_equal(0)
+        expect(pre_admit.emitted).to_equal(0)
+        val _rm = dir_remove_all(tmp)
+
+    it "unquotes PrebuiltSidecarV1 fields in std_archive_parse_sidecar and preserves legacy 9-field compat":
+        step("Emit a quoted PrebuiltSidecarV1 via libver_emit_prebuilt_sidecar_v1")
+        val layers = prebuilt_combine_source_layers_v1([
+            ("src/lib/common/sample.spl", "pub fn greet(name: text) -> text:\n    \"hi \" + name\n")
+        ])
+        val sc = sidecar_build_prebuilt_v1(
+            "simple_common", "1.9.0", "1", "9", TRIPLE, TIER,
+            "carbon-lib-builder/v1", "0123456789abcdef", layers, []
+        )
+        val rendered = libver_emit_prebuilt_sidecar_v1(sc)
+        expect(rendered).to_contain("name: \"simple_common\"")
+        expect(rendered).to_contain("cache_layer: \"archive\"")
+
+        step("Parse via std_archive_parse_sidecar and verify quotes are stripped")
+        val parsed = std_archive_parse_sidecar(rendered)
+        expect(parsed.missing.len()).to_equal(0)
+        expect(parsed.name).to_equal("simple_common")
+        expect(parsed.semver).to_equal("1.9.0")
+        expect(parsed.abi_major).to_equal("1")
+        expect(parsed.abi_minor).to_equal("9")
+        expect(parsed.iface_digest).to_equal(layers.iface_digest)
+        expect(parsed.producer).to_equal("carbon-lib-builder/v1")
+        expect(parsed.triple).to_equal(TRIPLE)
+        expect(parsed.cpu_tier).to_equal(TIER)
+        expect(parsed.sha256).to_equal("0123456789abcdef")
+
+        step("Verify legacy 9-field unquoted StdArchiveSidecar still round-trips and admits")
+        val tmp = _tmp_root("legacy9")
+        dir_create_all(tmp)
+        val legacy_archive = tmp + "/" + std_archive_file_name("1.0.0", TRIPLE, TIER)
+        val _wa = file_write(legacy_archive, "!<arch>\nlegacy-std\n")
+        val legacy_sha = file_hash_sha256_or_empty(legacy_archive)
+        val empty_missing: [text] = []
+        val legacy_sc = StdArchiveSidecar(
+            "libsimple_std", "1.0.0", "1", "0", layers.iface_digest,
+            "legacy-producer", TRIPLE, TIER, legacy_sha, empty_missing
+        )
+        val legacy_rendered = std_archive_render_sidecar(legacy_sc)
+        val legacy_parsed = std_archive_parse_sidecar(legacy_rendered)
+        expect(legacy_parsed.missing.len()).to_equal(0)
+        expect(legacy_parsed.name).to_equal("libsimple_std")
+        val _ws = file_write(std_archive_sidecar_path(legacy_archive), legacy_rendered)
+        expect(std_archive_admit(legacy_archive, TRIPLE, TIER).ok).to_equal(true)
+        expect(std_archive_admit_strict_v1(legacy_archive, TRIPLE, TIER).ok).to_equal(true)
+        val _rm = dir_remove_all(tmp)
+
+    it "fails closed on missing unit sources, unknown packs, placeholder digests, layer violations, and tampering":
+        val tmp = _tmp_root("refusals")
+        dir_create_all(tmp + "/config/build")
+        dir_create_all(tmp + "/src/empty_pack")
+        dir_create_all(tmp + "/src/valid_pack")
+        val cfg = "schema: \"simple.carbon-lib-packs/v1\"\n\nlib_packs |pack, domain, kind, semver, abi_major, abi_minor, roots, deps|\n    simple_empty, common, library, 1.0.0, 1, 0, src/empty_pack, none\n    simple_valid, common, library, 1.0.0, 1, 0, src/valid_pack, none\n"
+        val _wc = file_write(tmp + "/config/build/carbon_lib_packs.sdn", cfg)
+        val _wv = file_write(tmp + "/src/valid_pack/mod.spl", "pub fn val_ok() -> i64:\n    7\n")
+
+        step("Refuse missing unit sources instead of emitting std-archive-iface-fallback")
+        val empty_layers_res = sidecar_compute_pack_layers_v1(
+            "simple_empty", tmp + "/config/build/carbon_lib_packs.sdn", tmp
+        )
+        expect(empty_layers_res.is_err()).to_equal(true)
+        expect(empty_layers_res.unwrap_err()).to_start_with("std-archive-refused: missing-unit-sources:")
+
+        step("Refuse unknown pack name")
+        val unknown_pack_res = sidecar_compute_pack_layers_v1(
+            "nonexistent_pack", tmp + "/config/build/carbon_lib_packs.sdn", tmp
+        )
+        expect(unknown_pack_res.is_err()).to_equal(true)
+        expect(unknown_pack_res.unwrap_err()).to_start_with("std-archive-refused: unknown-pack:")
+
+        step("Refuse placeholder 'unknown' iface_digest in strict and prebuilt admission")
+        val host = _default_host()
+        val pack_def = CarbonLibPackDefV1(
+            name: "simple_valid", domain: "common", kind: "library",
+            semver: "1.0.0", abi_major: 1, abi_minor: 0,
+            roots: ["src/valid_pack"], deps: []
+        )
+        val archive_path = tmp + "/" + prebuilt_expected_archive_name_v1(pack_def, host)
+        val _wa = file_write(archive_path, "!<arch>\nvalid-pack\n")
+        val archive_sha = file_hash_sha256_or_empty(archive_path)
+        val placeholder_sc = PrebuiltSidecarV1(
+            id: LibIdentity(
+                name: "simple_valid", semver: "1.0.0", abi_major: 1, abi_minor: 0,
+                iface_digest: "unknown", iface_parts: [], producer: "carbon-lib-builder/v1",
+                triple: TRIPLE, cpu_tier: TIER, sha256: archive_sha
+            ),
+            source_sha256: archive_sha,
+            spec_facts_digest: archive_sha,
+            semantic_mode: "checked",
+            build_profile: "release",
+            compiler_identity: "carbon-compiler/v1",
+            runtime_identity: "carbon-runtime/v1",
+            cache_layer: CACHE_LAYER_ARCHIVE,
+            exports_index: [],
+            deps: []
+        )
+        val _wp = file_write(std_archive_sidecar_path(archive_path), libver_emit_prebuilt_sidecar_v1(placeholder_sc))
+        val strict_ph = std_archive_admit_strict_v1(archive_path, TRIPLE, TIER)
+        expect(strict_ph.ok).to_equal(false)
+        expect(strict_ph.refusal).to_start_with("std-archive-refused: placeholder-iface-digest:")
+        val pre_ph = std_archive_admit_prebuilt_v1(archive_path, pack_def, host)
+        expect(pre_ph.ok).to_equal(false)
+        expect(pre_ph.refusal_code).to_equal("PlaceholderIfaceDigest")
+
+        step("Refuse parse-cas cache_layer substitution")
+        val parse_cas_sc = PrebuiltSidecarV1(
+            id: LibIdentity(
+                name: "simple_valid", semver: "1.0.0", abi_major: 1, abi_minor: 0,
+                iface_digest: archive_sha, iface_parts: [], producer: "carbon-lib-builder/v1",
+                triple: TRIPLE, cpu_tier: TIER, sha256: archive_sha
+            ),
+            source_sha256: archive_sha,
+            spec_facts_digest: archive_sha,
+            semantic_mode: "checked",
+            build_profile: "release",
+            compiler_identity: "carbon-compiler/v1",
+            runtime_identity: "carbon-runtime/v1",
+            cache_layer: CACHE_LAYER_PARSE_CAS,
+            exports_index: [],
+            deps: []
+        )
+        val _wpc = file_write(std_archive_sidecar_path(archive_path), libver_emit_prebuilt_sidecar_v1(parse_cas_sc))
+        val pre_pc = std_archive_admit_prebuilt_v1(archive_path, pack_def, host)
+        expect(pre_pc.ok).to_equal(false)
+        expect(pre_pc.refusal_code).to_equal("LayerViolation:ParseCasCannotSubstituteArchive")
+
+        step("Refuse malformed prebuilt sidecar without falling back to legacy 9-field")
+        val _wmal = file_write(
+            std_archive_sidecar_path(archive_path),
+            "name: \"simple_valid\"\nsemver: \"1.0.0\"\nabi_major: 1\nabi_minor: 0\niface_digest: \"abc\"\nproducer: \"p\"\ntriple: \"{TRIPLE}\"\ncpu_tier: \"{TIER}\"\nsha256: \"{archive_sha}\"\ncache_layer: \"archive\"\n"
+        )
+        val mal_res = std_archive_admit_strict_v1(archive_path, TRIPLE, TIER)
+        expect(mal_res.ok).to_equal(false)
+        expect(mal_res.refusal).to_start_with("std-archive-refused: malformed-prebuilt-sidecar:")
+
+        step("Emit valid PrebuiltSidecarV1 then tamper archive bytes -> sha256-mismatch refusal")
+        val emit_ok = sidecar_emit_pack_v1(
+            archive_path, "simple_valid", tmp + "/config/build/carbon_lib_packs.sdn", tmp,
+            TRIPLE, TIER, "carbon-lib-builder/v1"
+        )
+        expect(emit_ok.is_ok()).to_equal(true)
+        expect(std_archive_admit_strict_v1(archive_path, TRIPLE, TIER).ok).to_equal(true)
+        val _wt = file_write(archive_path, "!<arch>\ntampered-bytes\n")
+        val tamper_res = std_archive_admit_strict_v1(archive_path, TRIPLE, TIER)
+        expect(tamper_res.ok).to_equal(false)
+        expect(tamper_res.refusal).to_start_with("std-archive-refused: sha256-mismatch:")
+        val tamper_pre = std_archive_admit_prebuilt_v1(archive_path, pack_def, host)
+        expect(tamper_pre.ok).to_equal(false)
+        expect(tamper_pre.refusal_code).to_equal("HashMismatch")
+        val _rm = dir_remove_all(tmp)
+
+    it "reuses sidecar_main-emitted prebuilt packs across two apps with parsed=0 typed=0 lowered=0 emitted=0":
+        val tmp = _tmp_root("twoapp")
+        val prebuilt_dir = tmp + "/build/carbon_libs/" + TRIPLE + "/" + TIER
+        val cache_a = tmp + "/build/target_cache/app_alpha"
+        val cache_b = tmp + "/build/target_cache/app_beta"
+        dir_create_all(tmp + "/config/build")
+        dir_create_all(tmp + "/src/lib/common")
+        dir_create_all(tmp + "/src/lib/nogc_sync_mut")
+        dir_create_all(tmp + "/src/app_alpha")
+        dir_create_all(tmp + "/src/app_beta")
+        dir_create_all(prebuilt_dir)
+        dir_create_all(cache_a)
+        dir_create_all(cache_b)
+        dir_create_all(tmp + "/build/target_cas/v1/sha256")
+
+        val cfg = "schema: \"simple.carbon-lib-packs/v1\"\n\nlib_packs |pack, domain, kind, semver, abi_major, abi_minor, roots, deps|\n    simple_common, common, library, 1.9.0, 1, 9, src/lib/common, none\n    simple_nogc_sync_mut, nogc, library, 1.7.0, 1, 7, src/lib/nogc_sync_mut, simple_common\n"
+        val _wc = file_write(tmp + "/config/build/carbon_lib_packs.sdn", cfg)
+        val _w1 = file_write(tmp + "/src/lib/common/core.spl", "pub fn common_id() -> i64:\n    1\n")
+        val _w2 = file_write(tmp + "/src/lib/nogc_sync_mut/sync.spl", "pub fn sync_step(x: i64) -> i64:\n    x + 1\n")
+        val _wa1 = file_write(tmp + "/src/app_alpha/main.spl", "fn main() -> i64: 1\n")
+        val _wa2 = file_write(tmp + "/src/app_beta/main.spl", "fn main() -> i64: 2\n")
+
+        val host = _default_host()
+        val c_pack = CarbonLibPackDefV1(
+            name: "simple_common", domain: "common", kind: "library",
+            semver: "1.9.0", abi_major: 1, abi_minor: 9,
+            roots: ["src/lib/common"], deps: []
+        )
+        val n_pack = CarbonLibPackDefV1(
+            name: "simple_nogc_sync_mut", domain: "nogc", kind: "library",
+            semver: "1.7.0", abi_major: 1, abi_minor: 7,
+            roots: ["src/lib/nogc_sync_mut"], deps: ["simple_common"]
+        )
+        val c_arch = prebuilt_dir + "/" + prebuilt_expected_archive_name_v1(c_pack, host)
+        val n_arch = prebuilt_dir + "/" + prebuilt_expected_archive_name_v1(n_pack, host)
+        val _wac = file_write(c_arch, "!<arch>\ncommon-1.9.0\n")
+        val _wan = file_write(n_arch, "!<arch>\nnogc-1.7.0\n")
+        val c_sha = file_hash_sha256_or_empty(c_arch)
+        val n_sha = file_hash_sha256_or_empty(n_arch)
+
+        step("Emit full PrebuiltSidecarV1 for both packs via sidecar_emit_pack_v1")
+        val e1 = sidecar_emit_pack_v1(
+            c_arch, "simple_common", tmp + "/config/build/carbon_lib_packs.sdn", tmp,
+            TRIPLE, TIER, "carbon-lib-builder/v1"
+        )
+        val e2 = sidecar_emit_pack_v1(
+            n_arch, "simple_nogc_sync_mut", tmp + "/config/build/carbon_lib_packs.sdn", tmp,
+            TRIPLE, TIER, "carbon-lib-builder/v1"
+        )
+        expect(e1.is_ok()).to_equal(true)
+        expect(e2.is_ok()).to_equal(true)
+
+        step("Resolve and admit prebuilt packs for app_alpha and app_beta with zero codegen")
+        val admit_n = std_archive_admit_prebuilt_v1(n_arch, n_pack, host)
+        val admit_c = std_archive_admit_prebuilt_v1(c_arch, c_pack, host)
+        expect(admit_n.ok).to_equal(true)
+        expect(admit_c.ok).to_equal(true)
+        expect(admit_n.parsed).to_equal(0)
+        expect(admit_n.typed).to_equal(0)
+        expect(admit_n.lowered).to_equal(0)
+        expect(admit_n.emitted).to_equal(0)
+        expect(admit_c.parsed).to_equal(0)
+        expect(admit_c.typed).to_equal(0)
+        expect(admit_c.lowered).to_equal(0)
+        expect(admit_c.emitted).to_equal(0)
+
+        val dep_a = native_dependency_inputs_resolve_prebuilt_v1(
+            tmp, prebuilt_dir, cache_a, tmp + "/build/app_alpha", ["simple_nogc_sync_mut"], host
+        )
+        val dep_b = native_dependency_inputs_resolve_prebuilt_v1(
+            tmp, prebuilt_dir, cache_b, tmp + "/build/app_beta", ["simple_nogc_sync_mut"], host
+        )
+        expect(dep_a.ok).to_equal(true)
+        expect(dep_b.ok).to_equal(true)
+        expect(dep_a.admitted_packs.len()).to_equal(2)
+        expect(dep_b.admitted_packs.len()).to_equal(2)
+        expect(dep_a.admitted_packs[0]).to_equal("simple_nogc_sync_mut")
+        expect(dep_a.admitted_packs[1]).to_equal("simple_common")
+        expect(dep_b.admitted_packs[0]).to_equal("simple_nogc_sync_mut")
+        expect(dep_b.admitted_packs[1]).to_equal("simple_common")
+        expect(dep_a.provider_paths[0] != dep_b.provider_paths[0]).to_equal(true)
+        expect(dep_a.parsed_count).to_equal(0)
+        expect(dep_a.typed_count).to_equal(0)
+        expect(dep_a.lowered_count).to_equal(0)
+        expect(dep_a.emitted_count).to_equal(0)
+        expect(dep_b.parsed_count).to_equal(0)
+        expect(dep_b.typed_count).to_equal(0)
+        expect(dep_b.lowered_count).to_equal(0)
+        expect(dep_b.emitted_count).to_equal(0)
+        expect(file_hash_sha256_or_empty(c_arch)).to_equal(c_sha)
+        expect(file_hash_sha256_or_empty(n_arch)).to_equal(n_sha)
+        native_dependency_inputs_cleanup_v1(dep_a.provider_paths)
+        native_dependency_inputs_cleanup_v1(dep_b.provider_paths)
+        val _rm = dir_remove_all(tmp)

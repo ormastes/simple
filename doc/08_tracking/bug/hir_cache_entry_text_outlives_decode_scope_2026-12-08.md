@@ -203,3 +203,23 @@ not reach MIR lowering in 16 GiB. In order:
 
 The 9.0 GB MIR admission floor (`src/app/cli/shard_mem_clamp.spl`) is
 unchanged. No cap, budget or admission price was raised.
+
+## Follow-up 2026-12-08: imported-callable replica rows pruned
+
+`hir_interface_symbol_prune_v1` (replica step 2, design
+`doc/05_design/compiler/perf/hir_import_replica_residency_v1.md` section 4a)
+drops foreign Function/Method rows that nothing retained in an
+interface-only module references. Same replay, same caches:
+
+| | base e0e482f3e37 | fix |
+|---|---|---|
+| KiB per module | 6,315 | 3,261 |
+| RSS at HIR end | 12,309 MiB | 7,086 MiB |
+| `struct_prescan` | +2.8 GiB, dies at row 2,432 | +1.4 GiB, done |
+| dies in | `struct_prescan` | first claimed module's MIR lowering (8.2 -> 16.0 GiB) |
+
+Item 2 above shrank by half without a prescan change. Item 1 is still over
+the 2.3 MiB/module target. The new first blocker is MIR lowering of one
+claimed module (`compiler.mir._MirLoweringExpr.switch_operators_calls`,
+`lower_module_transient_scoped` over all 2,483 providers): about 8 GiB in
+40 s, owner not yet attributed.

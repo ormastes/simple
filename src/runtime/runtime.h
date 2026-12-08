@@ -1612,6 +1612,9 @@ SplArray* rt_process_owned_v3_observation_value(int64_t handle);
 SplArray* rt_process_owned_v3_poll_value(int64_t handle, int64_t wait_ms,
                                          int64_t stdout_capacity,
                                          int64_t stderr_capacity);
+int64_t*  rt_process_owned_v3_poll_tuple(int64_t handle, int64_t wait_ms,
+                                         int64_t stdout_capacity,
+                                         int64_t stderr_capacity);
 SplArray* rt_process_owned_v3_input_value(int64_t handle);
 SplArray* rt_process_owned_v3_cancel_value(int64_t handle);
 SplArray* rt_process_owned_v3_result_value(int64_t handle);

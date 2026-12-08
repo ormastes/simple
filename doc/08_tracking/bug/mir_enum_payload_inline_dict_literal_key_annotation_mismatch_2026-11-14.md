@@ -1,7 +1,8 @@
 # MIR rejects inline `SdnValue.Dict({...})` literal: "enum payload dictionary key annotation mismatch"
 
 Bug ID: `mir_enum_payload_inline_dict_literal_key_annotation_mismatch_2026-11-14`
-Severity: P2. Status: RESOLVED (MIR fix verified in tree; `src/lib` workarounds retired in `1ce67b65c87`; native Phase 2 build verification remains pending). Layer: `50.mir` (pure-Simple MIR lowering).
+Severity: P2
+Status: wait-verify (2026-12-08 ARM64 Linux: `contextual_enum_payload_spec.spl` 25/25 PASS; `llvm_interp_logical_and_or_spec.spl` and `enum_payload_local_evidence_spec.spl` timed out at 55s bound; MIR fix in tree, `src/lib` workarounds retired in `1ce67b65c87`, native Phase 2/3 compiler build verification pending). Layer: `50.mir` (pure-Simple MIR lowering).
 
 ## Symptom
 

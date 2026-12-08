@@ -67,9 +67,21 @@ struct Unit {
     variant_calls: Vec<String>,
     /// `rt_array_free` calls in the caller's `probe_*` functions.
     releases: usize,
+    /// Variant-test `InterpCall` targets after mangling (see [`compile_injected`]).
+    interp_calls: Vec<String>,
+    /// Variant-test `GlobalLoad` names after mangling (see [`compile_injected`]).
+    global_loads: Vec<String>,
 }
 
 fn compile(files: &[(&str, String)]) -> Vec<Unit> {
+    compile_injected(files, &[])
+}
+
+/// [`compile`], but first appends an interpreter-fallback call and a
+/// function-value load of each of `inject` to every unit's first function
+/// (todo 1111): those are the `InterpCall` / `GlobalLoad` routes of
+/// `mangle_mir`, which source alone does not reliably produce.
+fn compile_injected(files: &[(&str, String)], inject: &[&str]) -> Vec<Unit> {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_path_buf();
     let sources: Vec<(std::path::PathBuf, String)> = files
@@ -95,6 +107,21 @@ fn compile(files: &[(&str, String)]) -> Vec<Unit> {
             let mut mir =
                 crate::mir::lower_to_mir_with_global_trait_impls_and_word_lane(&hir, &imports.trait_impls, false, false)
                     .unwrap();
+            if let Some(block) = mir.functions.iter_mut().find(|f| !f.blocks.is_empty()).map(|f| &mut f.blocks[0]) {
+                for name in inject {
+                    block.instructions.push(MirInst::InterpCall {
+                        dest: None,
+                        func_name: name.to_string(),
+                        args: vec![],
+                        boxed_result: false,
+                    });
+                    block.instructions.push(MirInst::GlobalLoad {
+                        dest: crate::mir::VReg(9999),
+                        global_name: name.to_string(),
+                        ty: crate::hir::TypeId::I64,
+                    });
+                }
+            }
             let prefix = crate::codegen::common_backend::module_prefix_from_path(path, &root);
             mangle_mir(
                 &mut mir,
@@ -105,6 +132,20 @@ fn compile(files: &[(&str, String)]) -> Vec<Unit> {
                 &use_map,
                 &suffix_index,
             );
+            let is_variant = |n: &str| VARIANT_TESTS.iter().any(|t| n == *t || n.ends_with(&format!("__{t}")));
+            let insts = || mir.functions.iter().flat_map(|f| f.blocks.iter()).flat_map(|b| b.instructions.iter());
+            let interp_calls = insts()
+                .filter_map(|i| match i {
+                    MirInst::InterpCall { func_name, .. } if is_variant(func_name) => Some(func_name.clone()),
+                    _ => None,
+                })
+                .collect();
+            let global_loads = insts()
+                .filter_map(|i| match i {
+                    MirInst::GlobalLoad { global_name, .. } if is_variant(global_name) => Some(global_name.clone()),
+                    _ => None,
+                })
+                .collect();
             let calls = |pred: &dyn Fn(&str) -> bool| -> Vec<String> {
                 mir.functions
                     .iter()
@@ -133,6 +174,8 @@ fn compile(files: &[(&str, String)]) -> Vec<Unit> {
                     .collect(),
                 variant_calls: calls(&|n| VARIANT_TESTS.iter().any(|t| n == *t || n.ends_with(&format!("__{t}")))),
                 releases,
+                interp_calls,
+                global_loads,
             }
         })
         .collect()
@@ -249,4 +292,45 @@ fn exported_body_keeps_the_raw_runtime_symbol() {
     let units = compile(&[("a.spl", a), ("b.spl", CALLER.to_string())]);
     assert!(units[0].defines.contains(name), "{:?}", units[0].defines);
     assert!(units[1].variant_calls.iter().any(|c| c == name));
+}
+
+/// Todo 1111: the interpreter-fallback (`InterpCall`) and function-value
+/// (`GlobalLoad`) routes follow the direct-call rule. A `use a.{rt_is_some}`
+/// import must not rebind the importer's references to the definer's body:
+/// they stay on the runtime symbol, while the definer's own references still
+/// bind its own body. `route` picks the [`Unit`] field under test.
+fn assert_imported_body_not_captured(route: &str, field: fn(&Unit) -> &Vec<String>) {
+    for (name, body) in KEEPING_BODIES {
+        let a = definer(&format!("pub {body}"));
+        let b = format!("use a.{{{name}}}\n{CALLER}");
+        let units = compile_injected(&[("a.spl", a), ("b.spl", b)], &[name]);
+        let case = format!("{route} after use import of {name}");
+        let own = format!("a__{name}");
+        assert!(units[0].defines.contains(&own), "{case}: {:?}", units[0].defines);
+        assert_eq!(field(&units[1]), &vec![name.to_string()], "{case}: importer");
+        assert_eq!(field(&units[0]), &vec![own], "{case}: definer");
+    }
+}
+
+#[test]
+fn imported_body_does_not_capture_interp_call() {
+    assert_imported_body_not_captured("InterpCall", |u| &u.interp_calls);
+}
+
+#[test]
+fn imported_body_does_not_capture_function_value() {
+    assert_imported_body_not_captured("GlobalLoad", |u| &u.global_loads);
+}
+
+/// Todo 1111, unchanged behaviour: an `@export` body keeps the raw runtime
+/// symbol on every route.
+#[test]
+fn exported_body_keeps_raw_symbol_for_interp_call_and_function_value() {
+    let (name, body) = KEEPING_BODIES[0];
+    let a = definer(&format!("@export(\"C\")\n{body}"));
+    let units = compile_injected(&[("a.spl", a), ("b.spl", CALLER.to_string())], &[name]);
+    for unit in &units {
+        assert_eq!(unit.interp_calls, vec![name.to_string()]);
+        assert_eq!(unit.global_loads, vec![name.to_string()]);
+    }
 }

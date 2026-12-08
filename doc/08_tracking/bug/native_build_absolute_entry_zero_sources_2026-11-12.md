@@ -68,3 +68,9 @@ Spec: `test/01_unit/compiler/driver/requested_entry_test_tree_spec.spl` (1/1).
 
 - Verified host unit spec `test/01_unit/compiler/driver/requested_entry_test_tree_spec.spl` (`1/1` passed, `0` failed in `--mode=interpreter`).
 - Aligned `.sdn` shard status from stale `open` to `fix-implemented-verification-pending` (Stage 2 native rebuild verification remains pending).
+
+## Addendum 2026-12-08 (lane goal-a2-v6)
+
+- Updated stale missing-file expectation in `test/01_unit/compiler/driver/requested_entry_test_tree_spec.spl` to match fail-closed `driver_entry_source_read_v1` (commit `6c66b29c293`) using `test/fixtures/compiler/entry_closure_empty_source.spl` and `driver_entry_source_read_v1("./test/does_not_exist.spl").is_err()`.
+- Re-verified `test/01_unit/compiler/driver/requested_entry_test_tree_spec.spl` (`1/1` PASS in `--mode=interpreter` on ARM64 Linux).
+- Status remains `fix-implemented-verification-pending` (`wait-verify`): Stage 2/3 pure-Simple binary `native-build <abs>/test/.../x.spl` verification remains pending.

@@ -47,3 +47,10 @@ no code change made.
 Enhancement-shaped (bounded device slices) and needs GPU hardware to validate. Not reproduced and not closed: this lane could neither exercise the path nor
 find content-level evidence of a fix. Recording UNVERIFIED explicitly so it is
 not mistaken for either a live confirmation or a close.
+
+
+## Update 2026-12-08 (ARM64 Linux, lane a3-2)
+
+- Released stale 2026-11-09 `NONE` `fixing` claim back to `open` via `bug-claim.shs release`.
+- Verified `test/01_unit/lib/gc_async_mut/gpu/browser_engine/layout_spec.spl --mode=interpreter` -> `1 total, 1 passed, 0 failed`.
+- Remaining architectural work (Stage4 self-hosted WPT parity corpus, bounded slice expansion, complex-script shaping contract) stays `open`.
