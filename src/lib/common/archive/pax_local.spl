@@ -8,6 +8,16 @@ pub struct PaxLocalMetadataV1:
     path: text?
     size: i64?
 
+@allow(primitive_api) # reason: bounded POSIX PAX integer and byte metadata fields
+pub struct PaxExtendedMetadataV1:
+    path: text?
+    size: i64?
+    mtime: text?
+    uid: i64?
+    gid: i64?
+    uname: text?
+    gname: text?
+
 fn _pax_decimal(data: [u8], start: i64, end: i64, ceiling: i64) -> Result<i64, text>:
     if start >= end or ceiling < 0:
         return Err("Empty or invalid PAX decimal")
@@ -49,25 +59,81 @@ fn _pax_path(data: [u8], start: i64, end: i64, allow_utf8: bool = false) -> Resu
             return Err("Invalid PAX path component")
     Ok(path)
 
+fn _pax_text_token(data: [u8], start: i64, end: i64, max_bytes: i64, allow_utf8: bool) -> Result<text, text>:
+    if start >= end or end - start > max_bytes:
+        return Err("Invalid PAX text field length")
+    var slice: [u8] = []
+    var index = start
+    while index < end:
+        val byte = data[index] as i64
+        if byte < 32 or byte == 127 or byte == 47 or byte == 92 or byte == 58:
+            return Err("Unsupported PAX text field byte")
+        if not allow_utf8 and byte >= 127:
+            return Err("Unsupported PAX text field byte")
+        slice.push(data[index])
+        index = index + 1
+    if allow_utf8:
+        return validated_utf8_bytes_to_text_linear(slice)
+    var chars: [text] = []
+    for b in slice: chars.push(char_from_code(b as i64))
+    Ok(chars.join(""))
+
+fn _pax_mtime(data: [u8], start: i64, end: i64) -> Result<text, text>:
+    if start >= end or end - start > 32:
+        return Err("Invalid PAX mtime length")
+    var dot_at = -1
+    var index = start
+    while index < end:
+        val byte = data[index] as i64
+        if byte == 46:
+            if dot_at >= 0 or index == start or index == end - 1:
+                return Err("Invalid PAX mtime format")
+            dot_at = index
+        elif byte < 48 or byte > 57:
+            return Err("Invalid PAX mtime byte")
+        index = index + 1
+    val sec_end = if dot_at >= 0: dot_at else: end
+    val _seconds = _pax_decimal(data, start, sec_end, 253402300799)?
+    var chars: [text] = []
+    index = start
+    while index < end:
+        chars.push(char_from_code(data[index] as i64))
+        index = index + 1
+    Ok(chars.join(""))
+
 # Inspect exactly one local PAX payload: only unique path and size records.
 # Unknown keys, global headers, links and filesystem effects are not admitted.
 @allow(primitive_api) # reason: explicit byte budgets for metadata and eventual payload
 pub fn pax_local_metadata_v1(data: [u8], max_metadata_bytes: i64, max_member_bytes: i64) -> Result<PaxLocalMetadataV1, text>:
-    _pax_local_metadata(data, max_metadata_bytes, max_member_bytes, false)
+    val parsed = _pax_parse_records(data, max_metadata_bytes, max_member_bytes, false, false)?
+    Ok(PaxLocalMetadataV1(path: parsed.path, size: parsed.size))
 
 # Opt-in UTF-8 local PAX inspection: accepts validated UTF-8 path bytes while
 # retaining the exact ASCII control, separator, component and size bounds.
 @allow(primitive_api) # reason: explicit byte budgets for metadata and eventual payload
 pub fn pax_local_metadata_utf8_v1(data: [u8], max_metadata_bytes: i64, max_member_bytes: i64) -> Result<PaxLocalMetadataV1, text>:
-    _pax_local_metadata(data, max_metadata_bytes, max_member_bytes, true)
+    val parsed = _pax_parse_records(data, max_metadata_bytes, max_member_bytes, true, false)?
+    Ok(PaxLocalMetadataV1(path: parsed.path, size: parsed.size))
 
-fn _pax_local_metadata(data: [u8], max_metadata_bytes: i64, max_member_bytes: i64,
-        allow_utf8: bool) -> Result<PaxLocalMetadataV1, text>:
+# Opt-in extended POSIX.1-2001 local PAX inspection: adds bounded mtime, uid,
+# gid, uname, and gname keys on top of path and size.
+@allow(primitive_api) # reason: explicit byte budgets for metadata and eventual payload
+pub fn pax_local_metadata_extended_v1(data: [u8], max_metadata_bytes: i64, max_member_bytes: i64,
+        allow_utf8: bool = false) -> Result<PaxExtendedMetadataV1, text>:
+    _pax_parse_records(data, max_metadata_bytes, max_member_bytes, allow_utf8, true)
+
+fn _pax_parse_records(data: [u8], max_metadata_bytes: i64, max_member_bytes: i64,
+        allow_utf8: bool, allow_extended: bool) -> Result<PaxExtendedMetadataV1, text>:
     val length = data.len() as i64
     if max_metadata_bytes <= 0 or max_metadata_bytes > 4096 or max_member_bytes < 0 or max_member_bytes > 1099511627776 or length == 0 or length > max_metadata_bytes:
         return Err("Invalid PAX metadata bounds")
     var path: text? = None
     var size: i64? = None
+    var mtime: text? = None
+    var uid: i64? = None
+    var gid: i64? = None
+    var uname: text? = None
+    var gname: text? = None
     var offset = 0
     while offset < length:
         var delimiter = offset
@@ -85,7 +151,7 @@ fn _pax_local_metadata(data: [u8], max_metadata_bytes: i64, max_member_bytes: i6
         var key_chars: [text] = []
         while equal < end - 1 and data[equal] != 61u8:
             val byte = data[equal] as i64
-            if byte < 97 or byte > 122 or equal - delimiter > 4:
+            if byte < 97 or byte > 122 or equal - delimiter > 8:
                 return Err("Unsupported PAX key")
             key_chars.push(char_from_code(byte))
             equal = equal + 1
@@ -100,7 +166,27 @@ fn _pax_local_metadata(data: [u8], max_metadata_bytes: i64, max_member_bytes: i6
             if val previous = size:
                 return Err("Duplicate PAX size")
             size = Some(_pax_decimal(data, equal + 1, end - 1, max_member_bytes)?)
+        elif allow_extended and key == "mtime":
+            if val previous = mtime:
+                return Err("Duplicate PAX mtime")
+            mtime = Some(_pax_mtime(data, equal + 1, end - 1)?)
+        elif allow_extended and key == "uid":
+            if val previous = uid:
+                return Err("Duplicate PAX uid")
+            uid = Some(_pax_decimal(data, equal + 1, end - 1, 4294967295)?)
+        elif allow_extended and key == "gid":
+            if val previous = gid:
+                return Err("Duplicate PAX gid")
+            gid = Some(_pax_decimal(data, equal + 1, end - 1, 4294967295)?)
+        elif allow_extended and key == "uname":
+            if val previous = uname:
+                return Err("Duplicate PAX uname")
+            uname = Some(_pax_text_token(data, equal + 1, end - 1, 64, allow_utf8)?)
+        elif allow_extended and key == "gname":
+            if val previous = gname:
+                return Err("Duplicate PAX gname")
+            gname = Some(_pax_text_token(data, equal + 1, end - 1, 64, allow_utf8)?)
         else:
             return Err("Unsupported PAX key")
         offset = end
-    Ok(PaxLocalMetadataV1(path: path, size: size))
+    Ok(PaxExtendedMetadataV1(path: path, size: size, mtime: mtime, uid: uid, gid: gid, uname: uname, gname: gname))

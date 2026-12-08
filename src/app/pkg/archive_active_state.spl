@@ -158,11 +158,11 @@ fn _lease_path_valid(parent: text, generation: text) -> Result<text, text>:
     _package_stage_generation(parent, _active_payload_root(parent, generation))?
     Ok(_active_payload_root(parent, generation) + ".lease.sdn")
 
-fn _read_lease_active(parent: text, generation: text, now_unix_seconds: i64) -> Result<bool, text>:
+fn _read_lease_record(parent: text, generation: text) -> Result<SdnValue?, text>:
     val lease_name = generation + ".lease.sdn"
     val lease_path = _active_payload_root(parent, generation) + ".lease.sdn"
     if not path_entry_present(lease_path)?:
-        return Ok(false)
+        return Ok(None)
     val bytes = file_read_under_root_bytes(parent, lease_name, 8192)?
     val limits = SdnStrictLimitsV1(max_source_bytes: 8192, max_depth: 4, max_nodes: 64,
         max_rows: 0, max_cells: 0, max_columns: 0)
@@ -172,8 +172,14 @@ fn _read_lease_active(parent: text, generation: text, now_unix_seconds: i64) -> 
     if _release_text(doc.value, "schema")? != "simple-package-lease/1" or
             _release_text(doc.value, "generation")? != generation:
         return Err("Invalid package preparation lease identity")
-    val expires = _release_integer(doc.value, "expires_unix_seconds")?
-    Ok(expires > now_unix_seconds)
+    Ok(Some(doc.value))
+
+fn _read_lease_active(parent: text, generation: text, now_unix_seconds: i64) -> Result<bool, text>:
+    match _read_lease_record(parent, generation)?:
+        case None: Ok(false)
+        case Some(record):
+            val expires = _release_integer(record, "expires_unix_seconds")?
+            Ok(expires > now_unix_seconds)
 
 @allow(primitive_api) # reason: explicit UTC Unix clock and lease expiry bound
 pub fn acquire_package_preparation_lease_v1(parent: text, registry: text, package_name: text,
@@ -190,10 +196,8 @@ pub fn acquire_package_preparation_lease_v1(parent: text, registry: text, packag
     file_unlock(lock)
     outcome
 
-fn _acquire_lease_locked(parent: text, lease_path: text, registry: text, package_name: text,
-        generation: text, now_unix_seconds: i64, expires_unix_seconds: i64) -> Result<PackagePreparationLeaseV1, text>:
-    if _read_lease_active(parent, generation, now_unix_seconds)?:
-        return Err("Package generation already holds an active preparation lease")
+fn _write_lease_file(lease_path: text, registry: text, package_name: text,
+        generation: text, expires_unix_seconds: i64) -> Result<PackagePreparationLeaseV1, text>:
     val content = sdn_encode_canonical(SdnValue.Dict({
         "schema": SdnValue.String("simple-package-lease/1"),
         "registry": SdnValue.String(registry),
@@ -205,6 +209,38 @@ fn _acquire_lease_locked(parent: text, lease_path: text, registry: text, package
         return Err("Cannot publish package preparation lease")
     Ok(PackagePreparationLeaseV1(generation: generation, registry: registry,
         package_name: package_name, expires_unix_seconds: expires_unix_seconds))
+
+fn _acquire_lease_locked(parent: text, lease_path: text, registry: text, package_name: text,
+        generation: text, now_unix_seconds: i64, expires_unix_seconds: i64) -> Result<PackagePreparationLeaseV1, text>:
+    if _read_lease_active(parent, generation, now_unix_seconds)?:
+        return Err("Package generation already holds an active preparation lease")
+    _write_lease_file(lease_path, registry, package_name, generation, expires_unix_seconds)
+
+@allow(primitive_api) # reason: explicit UTC Unix clock and lease expiry bound
+pub fn renew_package_preparation_lease_v1(parent: text, registry: text, package_name: text,
+        generation: text, now_unix_seconds: i64, expires_unix_seconds: i64) -> Result<PackagePreparationLeaseV1, text>:
+    if now_unix_seconds <= 0 or expires_unix_seconds <= now_unix_seconds:
+        return Err("Package preparation lease renewal requires an unexpired positive expiry")
+    if registry == "" or package_name == "":
+        return Err("Package preparation lease renewal requires registry and package identity")
+    val lease_path = _lease_path_valid(parent, generation)?
+    val lock = file_lock(parent + "/.activation.lock", 0)
+    if lock < 0:
+        return Err("Cannot acquire package store writer lock to renew preparation lease")
+    val outcome = _renew_lease_locked(parent, lease_path, registry, package_name, generation, now_unix_seconds, expires_unix_seconds)
+    file_unlock(lock)
+    outcome
+
+fn _renew_lease_locked(parent: text, lease_path: text, registry: text, package_name: text,
+        generation: text, now_unix_seconds: i64, expires_unix_seconds: i64) -> Result<PackagePreparationLeaseV1, text>:
+    val record = match _read_lease_record(parent, generation)?:
+        case Some(value): value
+        case None: return Err("Package preparation lease is absent")
+    if _release_text(record, "registry")? != registry or _release_text(record, "package")? != package_name:
+        return Err("Package preparation lease belongs to a different package")
+    if _release_integer(record, "expires_unix_seconds")? <= now_unix_seconds:
+        return Err("Cannot renew an already expired package preparation lease")
+    _write_lease_file(lease_path, registry, package_name, generation, expires_unix_seconds)
 
 pub fn release_package_preparation_lease_v1(parent: text, generation: text) -> Result<(), text>:
     val lease_path = _lease_path_valid(parent, generation)?
@@ -254,6 +290,19 @@ pub fn gc_unreferenced_package_generations_v1(parent: text, registry: text, pack
 fn _gc_generations_locked(parent: text, registry: text, package_name: text,
         now_unix_seconds: i64, rollback_generation: text) -> Result<PackageGenerationGcReportV1, text>:
     val active = read_active_package_generation(parent, registry, package_name)?
+    var retained = [active.pointer.generation]
+    if rollback_generation != "" and not retained.contains(rollback_generation):
+        retained.push(rollback_generation)
+    gc_generations_with_retained_locked_v1(parent, active.pointer_sha256, retained, now_unix_seconds)
+
+# Shared locked GC sweep: preserves every named retained generation plus any
+# generation with an active (or unreadable, fail-closed) preparation lease,
+# then rechecks the exact active pointer witness before reporting completion.
+@allow(primitive_api) # reason: explicit UTC Unix clock for lease expiry comparison
+pub fn gc_generations_with_retained_locked_v1(parent: text, pointer_sha256: text,
+        retained_generations: [text], now_unix_seconds: i64) -> Result<PackageGenerationGcReportV1, text>:
+    if now_unix_seconds <= 0:
+        return Err("Package GC requires a positive UTC clock")
     var candidates: [text] = []
     for entry in dir_list(parent):
         val gen = _generation_from_store_entry(entry)
@@ -263,7 +312,7 @@ fn _gc_generations_locked(parent: text, registry: text, package_name: text,
     var preserved: [text] = []
     var removed: [text] = []
     for gen in candidates:
-        if gen == active.pointer.generation or (rollback_generation != "" and gen == rollback_generation):
+        if retained_generations.contains(gen):
             preserved.push(gen)
             continue
         val leased = match _read_lease_active(parent, gen, now_unix_seconds):
@@ -283,6 +332,6 @@ fn _gc_generations_locked(parent: text, registry: text, package_name: text,
             if not file_delete(gen_root + ".lease.sdn"):
                 return Err("Package GC failed removing expired generation lease: " + gen)
         removed.push(gen)
-    require_unchanged_package_pointer(parent, active.pointer_sha256)?
-    Ok(PackageGenerationGcReportV1(pointer_sha256: active.pointer_sha256,
+    require_unchanged_package_pointer(parent, pointer_sha256)?
+    Ok(PackageGenerationGcReportV1(pointer_sha256: pointer_sha256,
         preserved_generations: preserved, removed_generations: removed))

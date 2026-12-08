@@ -33,8 +33,7 @@ use app.pkg.archive_selection.{PackageArchiveCandidate, PackageReleaseArtifacts,
 use app.pkg.registry_dependency.{PackageRegistryDependency, decode_registry_dependency, decode_registry_dependencies,
     encode_registry_dependencies}
 use app.pkg.registry_graph_lock.{encode_registry_graph_lock, decode_registry_graph_lock}
-use app.pkg.registry_graph_resolver.{PackageRegistryGraph, PackageRegistryGraphEdge, solve_registry_package_graph,
-    _graph_distinct_edges}
+use app.pkg.registry_graph_resolver.{PackageRegistryGraph, PackageRegistryGraphEdge, RegistryUpdatePreferenceScope, solve_registry_package_graph, solve_registry_package_graph_with_scope, filter_registry_preferences_for_update, _graph_distinct_edges}
 use app.pkg.release_sidecar.{PackageReleaseSidecar}
 use std.common.sdn.value.{SdnValue}
 
@@ -526,3 +525,90 @@ describe "explicit registry preference lock input":
         assert(file_write_bytes(output, bytes))
         expect(read_registry_install_preferences(options, GRAPH_DIGEST).is_err()).to_equal(true)
         expect(file_read_regular_no_follow_bounded_bytes(output, 1048576).unwrap()).to_equal(bytes)
+
+describe "SemVer update preference scopes and selective update flags":
+    it "respects Exact, Patch, Minor, and Latest update scopes and backtracks on transitive conflict":
+        step("Build a prior 1.2.0 selection alongside 1.2.5, 1.4.0, and 2.0.0 candidates")
+        val root = graph_root([graph_dependency("@test/a", "*"), graph_dependency("@test/b", "*")])
+        val a_120 = graph_release("@test/a", "1.2.0")
+        val a_125 = graph_release("@test/a", "1.2.5")
+        val a_140 = graph_release("@test/a", "1.4.0")
+        val a_200 = graph_release("@test/a", "2.0.0")
+        val b_100 = graph_release("@test/b", "1.0.0")
+        val catalog = [a_200, a_140, a_120, a_125, b_100]
+        val prior = [graph_root_selection(a_120), graph_root_selection(b_100)]
+
+        val exact_graph = graph_or_fail(solve_registry_package_graph_with_scope(graph_root_selection(root), root,
+            catalog, graph_host(), prior, RegistryUpdatePreferenceScope.Exact))
+        expect(graph_version(exact_graph, "@test/a")).to_equal("1.2.0")
+
+        val patch_graph = graph_or_fail(solve_registry_package_graph_with_scope(graph_root_selection(root), root,
+            catalog, graph_host(), prior, RegistryUpdatePreferenceScope.Patch))
+        expect(graph_version(patch_graph, "@test/a")).to_equal("1.2.5")
+
+        val minor_graph = graph_or_fail(solve_registry_package_graph_with_scope(graph_root_selection(root), root,
+            catalog, graph_host(), prior, RegistryUpdatePreferenceScope.Minor))
+        expect(graph_version(minor_graph, "@test/a")).to_equal("1.4.0")
+
+        val latest_graph = graph_or_fail(solve_registry_package_graph_with_scope(graph_root_selection(root), root,
+            catalog, graph_host(), prior, RegistryUpdatePreferenceScope.Latest))
+        expect(graph_version(latest_graph, "@test/a")).to_equal("2.0.0")
+
+        step("Backtrack from a same-minor patch when a transitive diamond constraint excludes 1.2.x")
+        val c_root = graph_root([graph_dependency("@test/a", "*"), graph_dependency("@test/z", "*")])
+        val a_120_c = graph_release("@test/a", "1.2.0", [graph_dependency("@test/core", "^1.0.0")])
+        val a_125_c = graph_release("@test/a", "1.2.5", [graph_dependency("@test/core", "^1.0.0")])
+        val a_140_c = graph_release("@test/a", "1.4.0", [graph_dependency("@test/core", "^2.0.0")])
+        val z = graph_release("@test/z", "1.0.0", [graph_dependency("@test/core", "^2.0.0")])
+        val backtracked = graph_or_fail(solve_registry_package_graph_with_scope(graph_root_selection(c_root), c_root,
+            [a_120_c, a_125_c, a_140_c, z, graph_release("@test/core", "1.0.0"), graph_release("@test/core", "2.0.0")],
+            graph_host(), [graph_root_selection(a_120_c)], RegistryUpdatePreferenceScope.Patch))
+        expect(graph_version(backtracked, "@test/a")).to_equal("1.4.0")
+        expect(graph_version(backtracked, "@test/core")).to_equal("2.0.0")
+
+    it "filters selective --update-package targets while keeping sibling prior preferences intact":
+        val parent = cwd() + "/build/test-artifacts/pkg-update-select"
+        assert(dir_create_all(parent))
+        val directory = secure_temp_dir(parent, "case-").unwrap()
+        val previous = directory + "/previous.sdn"
+        val root = graph_root([graph_dependency("@test/a", "*"), graph_dependency("@test/b", "*")])
+        val a1 = graph_release("@test/a", "1.0.0")
+        val a2 = graph_release("@test/a", "2.0.0")
+        val b1 = graph_release("@test/b", "1.0.0")
+        val b2 = graph_release("@test/b", "2.0.0")
+        val prior = graph_or_fail(solve_graph_fixture(root, [a1, b1]))
+        assert(file_write_bytes(previous, encode_registry_graph_lock(prior, GRAPH_DIGEST).unwrap()))
+
+        val base_args = ["@test/root@1.0.0", "--registry=simple.official", "--kind=app",
+            "--registry-binding=" + directory + "/binding.sdn", "--toolchain-version=" + directory + "/version.sdn",
+            "--registry-preference-lock=" + previous, "--registry-lock=" + directory + "/next.sdn"]
+        val opts = parse_registry_install_arguments(base_args + ["--update-package=@test/a", "--update-scope=patch"]).unwrap()
+        val filtered = read_registry_install_preferences(opts, GRAPH_DIGEST).unwrap()
+        expect(filtered.len()).to_equal(2)
+        val updated = graph_or_fail(solve_registry_package_graph_with_scope(graph_root_selection(root), root,
+            [a1, a2, b1, b2], graph_host(), filtered, opts.update_scope))
+        expect(graph_version(updated, "@test/a")).to_equal("2.0.0")
+        expect(graph_version(updated, "@test/b")).to_equal("1.0.0")
+
+        step("Reject invalid update flags and --frozen combinations")
+        expect(parse_registry_install_arguments(base_args + ["--update-package=@test/a", "--update-package=@test/a"]).is_err()).to_equal(true)
+        expect(parse_registry_install_arguments(base_args + ["--update-scope=unknown"]).is_err()).to_equal(true)
+        expect(parse_registry_install_arguments(base_args + ["--update-package=@test/a", "--frozen"]).is_err()).to_equal(true)
+        val no_pref = ["@test/root@1.0.0", "--registry=simple.official", "--registry-binding=" + directory + "/binding.sdn",
+            "--toolchain-version=" + directory + "/version.sdn", "--registry-lock=" + directory + "/next.sdn",
+            "--update-package=@test/a"]
+        expect(parse_registry_install_arguments(no_pref).is_err()).to_equal(true)
+        expect(filter_registry_preferences_for_update(prior.nodes, [""]).is_err()).to_equal(true)
+
+    it "resolves disjunctive transitive constraints and encodes an immutable lock":
+        val root = graph_root([graph_dependency("@test/a", "^1.0.0"), graph_dependency("@test/b", "^1.0.0")])
+        val a = graph_release("@test/a", "1.0.0", [graph_dependency("@test/core", "^1.0.0 || ^2.0.0")])
+        val b = graph_release("@test/b", "1.0.0", [graph_dependency("@test/core", ">=2.1.0 <3.0.0")])
+        val c1 = graph_release("@test/core", "1.9.0")
+        val c2 = graph_release("@test/core", "2.3.0")
+        val c3 = graph_release("@test/core", "3.0.0")
+        val graph = graph_or_fail(solve_graph_fixture(root, [a, b, c1, c2, c3]))
+        expect(graph_version(graph, "@test/core")).to_equal("2.3.0")
+        val lock_bytes = encode_registry_graph_lock(graph, GRAPH_DIGEST).unwrap()
+        val decoded = decode_registry_graph_lock(lock_bytes, GRAPH_DIGEST).unwrap()
+        expect(decoded.graph.nodes.len()).to_equal(4)

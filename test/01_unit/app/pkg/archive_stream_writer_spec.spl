@@ -1,16 +1,21 @@
 use std.spec.*
 use app.pkg.archive.{PackageArchiveLimits, decode_verified_package_archive}
 use app.pkg.archive_integrity.{package_bytes_sha256, package_members_with_integrity, validate_package_archive_integrity}
+use app.pkg.archive_stream.{PackageArchiveStream, PackageArchiveStreamStep}
 use app.pkg.archive_stream_writer.{PackageStoredArchiveWriterV1, PackageStoredArchiveReceiptV1}
 use std.common.archive.ustar.{UstarFile, UstarEntryHeader}
+use std.common.archive.ustar_stream.{UstarStreamEvent}
 use std.common.base_encoding.utilities.{text_to_bytes_linear}
 use std.common.simd_scan.{scalar_bytes_equal}
 
 fn stored_archive_fixture_limits() -> PackageArchiveLimits:
     PackageArchiveLimits(compressed_bytes: 16384, expanded_bytes: 16384, files: 4)
 
-fn encode_stored_archive_fixture(files: [UstarFile], fragmented: bool) -> Result<([u8], PackageStoredArchiveReceiptV1), text>:
-    var writer: PackageStoredArchiveWriterV1 = PackageStoredArchiveWriterV1.create(stored_archive_fixture_limits())?
+fn encode_stored_archive_fixture(files: [UstarFile], fragmented: bool, fixed_huffman: bool = false) -> Result<([u8], PackageStoredArchiveReceiptV1), text>:
+    var writer: PackageStoredArchiveWriterV1 = if fixed_huffman:
+        PackageStoredArchiveWriterV1.create_fixed(stored_archive_fixture_limits())?
+    else:
+        PackageStoredArchiveWriterV1.create(stored_archive_fixture_limits())?
     var output = writer.start()?
     for file in files:
         output = output + writer.begin_entry(UstarEntryHeader(path: file.path, mode: file.mode, size: file.data.len()))?
@@ -45,3 +50,39 @@ describe "stored-gzip package archive producer":
         expect(writer.start().unwrap().len()).to_equal(10)
         expect(writer.begin_entry(UstarEntryHeader(path: "lib/payload.bin", mode: 420, size: 1)).is_err()).to_equal(true)
         expect(writer.finish().is_err()).to_equal(true)
+
+    it "emits deterministic fixed-Huffman gzip archives compatible with buffered and streaming decoders":
+        val files = package_members_with_integrity([
+            UstarFile(path: "metadata/package.sdn", mode: 420, data: text_to_bytes_linear("schema: package-fixture\n")),
+            UstarFile(path: "lib/payload.bin", mode: 493, data: [0u8, 128u8, 255u8, 0u8, 128u8, 255u8])]).unwrap()
+        val whole = encode_stored_archive_fixture(files, false, true).unwrap()
+        val split = encode_stored_archive_fixture(files, true, true).unwrap()
+        expect(scalar_bytes_equal(whole.0, 0, split.0, 0, whole.0.len())).to_equal(true)
+        expect(whole.1).to_equal(split.1)
+        expect(whole.1.sha256).to_equal(package_bytes_sha256(whole.0).unwrap())
+
+        val decoded = decode_verified_package_archive(whole.0, whole.1.sha256, stored_archive_fixture_limits()).unwrap()
+        expect(validate_package_archive_integrity(decoded).is_ok()).to_equal(true)
+        expect(decoded[2].data).to_equal([0u8, 128u8, 255u8, 0u8, 128u8, 255u8])
+
+        var stream = PackageArchiveStream.create(stored_archive_fixture_limits(), 8192).unwrap()
+        expect(stream.feed(whole.0).is_ok()).to_be(true)
+        expect(stream.finish_input().is_ok()).to_be(true)
+        var paths: [text] = []
+        var finished = false
+        for index in 0..16:
+            match stream.pull().unwrap():
+                case PackageArchiveStreamStep.Events(events):
+                    for event in events:
+                        match event:
+                            case UstarStreamEvent.Start(h): paths.push(h.path)
+                            case UstarStreamEvent.Data(_): ()
+                            case UstarStreamEvent.End: ()
+                case PackageArchiveStreamStep.Finished(receipt):
+                    expect(receipt.files).to_equal(3)
+                    expect(receipt.compressed_bytes).to_equal(whole.0.len())
+                    finished = true
+                    break
+                case PackageArchiveStreamStep.NeedInput: break
+        expect(finished).to_be(true)
+        expect(paths).to_equal(["metadata/package.sdn", "metadata/integrity.sdn", "lib/payload.bin"])

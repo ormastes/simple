@@ -35,9 +35,35 @@ struct RegistryGraphChoice:
 struct RegistryGraphSearchState:
     choices: [RegistryGraphChoice]
 
+pub enum RegistryUpdatePreferenceScope:
+    Exact
+    Patch
+    Minor
+    Latest
+
+pub fn filter_registry_preferences_for_update(preferred: [PackageArchiveSelection],
+        update_packages: [text]) -> Result<[PackageArchiveSelection], text>:
+    if update_packages.len() > REGISTRY_GRAPH_NODE_LIMIT:
+        return Err("Registry update package list exceeds the 128-node limit")
+    for name in update_packages:
+        if name == "":
+            return Err("Registry update package name cannot be empty")
+    var retained: [PackageArchiveSelection] = []
+    for selection in preferred:
+        if not update_packages.contains(selection.identity.name):
+            retained.push(selection)
+    Ok(retained)
+
 pub fn solve_registry_package_graph(root: PackageArchiveSelection, root_release: PackageReleaseSidecar,
         candidates: [PackageReleaseSidecar], host: PackageArchiveHost,
         preferred: [PackageArchiveSelection] = []) -> Result<PackageRegistryGraph, text>:
+    solve_registry_package_graph_with_scope(root, root_release, candidates, host, preferred,
+        RegistryUpdatePreferenceScope.Exact)
+
+pub fn solve_registry_package_graph_with_scope(root: PackageArchiveSelection, root_release: PackageReleaseSidecar,
+        candidates: [PackageReleaseSidecar], host: PackageArchiveHost,
+        preferred: [PackageArchiveSelection] = [],
+        update_scope: RegistryUpdatePreferenceScope = RegistryUpdatePreferenceScope.Exact) -> Result<PackageRegistryGraph, text>:
     val available = _graph_catalog(root, root_release, candidates, host)?
     # Preferences are hints only: every selected version and artifact must
     # still occur in the current validated catalog and satisfy current constraints.
@@ -92,7 +118,8 @@ pub fn solve_registry_package_graph(root: PackageArchiveSelection, root_release:
                 work = work + _graph_candidate_work(name, available, edges.len(), state.choices.len())
                 if work > REGISTRY_GRAPH_WORK_LIMIT:
                     return Err("Registry graph metadata-work budget exceeded; last conflict: " + last_conflict)
-                val options = _graph_options(name, edges, available, root.artifact.variant.profile, host, preferences.get(name))
+                val options = _graph_options(name, edges, available, root.artifact.variant.profile, host,
+                    preferences.get(name), update_scope)
                 match options:
                     case Err(reason):
                         last_conflict = reason
@@ -233,7 +260,8 @@ fn _graph_candidate_work(name: text, available: [RegistryGraphAvailable], edge_c
         releases * (edge_count + selected_count + releases + 1)
 
 fn _graph_options(name: text, edges: [PackageRegistryGraphEdge], available: [RegistryGraphAvailable],
-        profile: text, host: PackageArchiveHost, preferred: PackageArchiveSelection?) -> Result<[RegistryGraphChoice], text>:
+        profile: text, host: PackageArchiveHost, preferred: PackageArchiveSelection?,
+        update_scope: RegistryUpdatePreferenceScope) -> Result<[RegistryGraphChoice], text>:
     var required: PackageRegistryDependency? = None
     for edge in edges:
         if edge.dependency.name == name:
@@ -268,29 +296,67 @@ fn _graph_options(name: text, edges: [PackageRegistryGraphEdge], available: [Reg
             if edge.dependency.name == name and explanation.byte_len() < 4096:
                 explanation = explanation + "; " + edge.source.name + "@" + edge.source.version + " requires " + edge.dependency.constraint
         return Err(explanation)
+    val preferred_version: RegistryVersion? = match preferred:
+        case Some(sel):
+            match parse_registry_version(sel.identity.version):
+                case Ok(ver): Some(ver)
+                case Err(_): None
+        case None: None
     var ordered: [RegistryGraphChoice] = []
-    var preferred_choice: RegistryGraphChoice? = None
     for option in options:
-        if val selection = preferred:
-            if _graph_exact_preference(option.selection, selection):
-                preferred_choice = Some(option)
-                continue
         var rebuilt: [RegistryGraphChoice] = []
         var inserted = false
         for previous in ordered:
-            if not inserted and _graph_preferred(option, previous, available):
+            if not inserted and _graph_option_better(option, previous, available, preferred, preferred_version, update_scope):
                 rebuilt.push(option)
                 inserted = true
             rebuilt.push(previous)
         if not inserted:
             rebuilt.push(option)
         ordered = rebuilt
-    if val choice = preferred_choice:
-        var result = [choice]
-        for option in ordered:
-            result.push(option)
-        return Ok(result)
     Ok(ordered)
+
+fn _graph_option_tier(choice: RegistryGraphChoice, available: [RegistryGraphAvailable],
+        preferred: PackageArchiveSelection?, preferred_version: RegistryVersion?,
+        update_scope: RegistryUpdatePreferenceScope) -> i64:
+    if update_scope == RegistryUpdatePreferenceScope.Latest:
+        return 0
+    val pref = match preferred:
+        case Some(value): value
+        case None: return 0
+    if update_scope == RegistryUpdatePreferenceScope.Exact:
+        return if _graph_exact_preference(choice.selection, pref): 3 else: 0
+    val pref_ver = match preferred_version:
+        case Some(value): value
+        case None: return 0
+    if choice.selection.identity.registry != pref.identity.registry or
+            choice.selection.identity.kind != pref.identity.kind:
+        return 0
+    val ver = available[choice.index].version
+    if update_scope == RegistryUpdatePreferenceScope.Patch:
+        if ver.major == pref_ver.major and ver.minor == pref_ver.minor:
+            if compare_registry_versions(ver, pref_ver) >= 0:
+                return 3
+            return 2
+        if ver.major == pref_ver.major and compare_registry_versions(ver, pref_ver) >= 0:
+            return 1
+        return 0
+    if update_scope == RegistryUpdatePreferenceScope.Minor:
+        if ver.major == pref_ver.major and compare_registry_versions(ver, pref_ver) >= 0:
+            return 2
+        if ver.major == pref_ver.major:
+            return 1
+        return 0
+    0
+
+fn _graph_option_better(left: RegistryGraphChoice, right: RegistryGraphChoice,
+        available: [RegistryGraphAvailable], preferred: PackageArchiveSelection?,
+        preferred_version: RegistryVersion?, update_scope: RegistryUpdatePreferenceScope) -> bool:
+    val left_tier = _graph_option_tier(left, available, preferred, preferred_version, update_scope)
+    val right_tier = _graph_option_tier(right, available, preferred, preferred_version, update_scope)
+    if left_tier != right_tier:
+        return left_tier > right_tier
+    _graph_preferred(left, right, available)
 
 fn _graph_preferred(left: RegistryGraphChoice, right: RegistryGraphChoice, available: [RegistryGraphAvailable]) -> bool:
     val precedence = compare_registry_versions(available[left.index].version, available[right.index].version)
