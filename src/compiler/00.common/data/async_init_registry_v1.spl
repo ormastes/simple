@@ -11,12 +11,44 @@
 # Values are state-machine transitions returning a new registry (lockless); the
 # runtime binding must agree with these outcomes.
 use compiler.common.data.node_lifecycle_contracts.*
+use std.nogc_async_mut.async.async_init_wait_port_v1.*
+use std.nogc_sync_mut.atomic.{
+    PhaseCellWaitStatusV1, phase_cell_wait_status_code_v1,
+    phase_cell_wait_u32_v1, phase_cell_wake_v1
+}
 
+# reason: bridges atomic.phase_cell_wait_u32_v1 into async_init_wait_port_v1 without cross-pack deps
+@allow(primitive_api)
+fn _air_thread_wait_cb(word_ptr: i64, expected_u32: i64, timeout_ns: i64) -> i64:
+    phase_cell_wait_status_code_v1(phase_cell_wait_u32_v1(word_ptr, expected_u32, timeout_ns))
+
+# reason: bridges atomic.phase_cell_wake_v1 into async_init_wait_port_v1 without cross-pack deps
+@allow(primitive_api)
+fn _air_thread_wake_cb(word_ptr: i64, count: i64) -> i64:
+    phase_cell_wake_v1(word_ptr, count)
+
+fn _air_ensure_thread_ops():
+    async_init_wait_port_register_thread_ops_v1(_air_thread_wait_cb, _air_thread_wake_cb)
+
+fn _air_wait_status_from_code(code: i64) -> PhaseCellWaitStatusV1:
+    if code == 0:
+        return PhaseCellWaitStatusV1.Woken
+    if code == 1:
+        return PhaseCellWaitStatusV1.ValueMismatch
+    if code == 2:
+        return PhaseCellWaitStatusV1.TimedOut
+    PhaseCellWaitStatusV1.InvalidAddress
+
+# @allow(primitive_api) extends AsyncInitRegistryV1 additively with numeric slot indices and optional wait-port backing.
 pub struct AsyncInitRegistryV1:
     cells: PhaseCellTableV1
     epoch: i64
     producer_attempts: Dict<text, i64>
     node_claims: Dict<text, [text]>
+    slot_ids: Dict<text, i64> = {}
+    slot_keys: [text] = []
+    slot_wait_states: [i64] = []
+    wait_port: AsyncInitWaitPortV1? = None
 
 # @allow(primitive_api) keeps the attribute identity and owner-issued counters used for completion fencing.
 pub struct AsyncInitProducerPermitV1:
@@ -32,11 +64,65 @@ pub struct AsyncInitRetirementV1:
     released_waiters: [text]
 
 pub fn async_init_registry_new_v1(epoch: i64) -> AsyncInitRegistryV1:
-    AsyncInitRegistryV1(cells: phase_cell_table_new_v1(), epoch: epoch, producer_attempts: {}, node_claims: {})
+    AsyncInitRegistryV1(
+        cells: phase_cell_table_new_v1(),
+        epoch: epoch,
+        producer_attempts: {},
+        node_claims: {},
+        slot_ids: {},
+        slot_keys: [],
+        slot_wait_states: [],
+        wait_port: None
+    )
+
+fn _air_clone_texts(src: [text]) -> [text]:
+    var out: [text] = []
+    for item in src:
+        out = out.push(item)
+    out
+
+fn _air_clone_i64s(src: [i64]) -> [i64]:
+    var out: [i64] = []
+    for item in src:
+        out = out.push(item)
+    out
 
 fn async_init_with_cells_v1(reg: AsyncInitRegistryV1, cells: PhaseCellTableV1) -> AsyncInitRegistryV1:
-    AsyncInitRegistryV1(cells: cells, epoch: reg.epoch, producer_attempts: reg.producer_attempts,
-                        node_claims: reg.node_claims)
+    AsyncInitRegistryV1(
+        cells: cells,
+        epoch: reg.epoch,
+        producer_attempts: reg.producer_attempts,
+        node_claims: reg.node_claims,
+        slot_ids: reg.slot_ids,
+        slot_keys: reg.slot_keys,
+        slot_wait_states: reg.slot_wait_states,
+        wait_port: reg.wait_port
+    )
+
+fn _air_with_port(reg: AsyncInitRegistryV1, wp: AsyncInitWaitPortV1?) -> AsyncInitRegistryV1:
+    AsyncInitRegistryV1(
+        cells: reg.cells,
+        epoch: reg.epoch,
+        producer_attempts: reg.producer_attempts,
+        node_claims: reg.node_claims,
+        slot_ids: reg.slot_ids,
+        slot_keys: reg.slot_keys,
+        slot_wait_states: reg.slot_wait_states,
+        wait_port: wp
+    )
+
+fn _air_with_slot_states(reg: AsyncInitRegistryV1, cells: PhaseCellTableV1,
+                         slot_wait_states: [i64], wp: AsyncInitWaitPortV1?) -> AsyncInitRegistryV1:
+    AsyncInitRegistryV1(
+        cells: cells,
+        epoch: reg.epoch,
+        producer_attempts: reg.producer_attempts,
+        node_claims: reg.node_claims,
+        slot_ids: reg.slot_ids,
+        slot_keys: reg.slot_keys,
+        slot_wait_states: slot_wait_states,
+        wait_port: wp
+    )
 
 pub fn async_init_key_v1(arena: i64, generation: i64, node: i64, attr: text) -> text:
     phase_cell_key_v1("{arena}:{generation}", "{node}:{attr}")
@@ -49,13 +135,73 @@ fn async_init_node_key_v1(node: NodeRegionHandleV1) -> text:
 pub fn async_init_slot_count_v1(reg: AsyncInitRegistryV1) -> i64:
     reg.cells.cells.len()
 
+# reason: returns numeric slot_id for (arena, generation, node, attr), or -1 if unregistered
+@allow(primitive_api)
+pub fn async_init_slot_id_v1(reg: AsyncInitRegistryV1, arena: i64, generation: i64, node: i64, attr: text) -> i64:
+    val key = async_init_key_v1(arena, generation, node, attr)
+    if reg.slot_ids.contains_key(key):
+        return reg.slot_ids[key]
+    -1
+
+# reason: returns numeric slot_id for an owned NodeRegionHandleV1 attribute, or -1 if unregistered
+@allow(primitive_api)
+pub fn async_init_owned_slot_id_v1(reg: AsyncInitRegistryV1, node: NodeRegionHandleV1, attr: text) -> i64:
+    async_init_slot_id_v1(reg, node.table_id, node.node_generation, node.node_id, attr)
+
+# reason: returns packed wait_state_u32 for numeric slot_id, or -1 if out of bounds
+@allow(primitive_api)
+pub fn async_init_slot_wait_state_v1(reg: AsyncInitRegistryV1, slot_id: i64) -> i64:
+    if slot_id < 0 or slot_id >= reg.slot_wait_states.len():
+        return -1
+    reg.slot_wait_states[slot_id]
+
+# reason: returns count of numeric slot entries allocated in this registry (0 when none registered)
+@allow(primitive_api)
+pub fn async_init_numeric_slot_count_v1(reg: AsyncInitRegistryV1) -> i64:
+    reg.slot_keys.len()
+
+pub fn async_init_wait_port_v1(reg: AsyncInitRegistryV1) -> AsyncInitWaitPortV1?:
+    reg.wait_port
+
+pub fn async_init_attach_wait_port_v1(reg: AsyncInitRegistryV1) -> AsyncInitRegistryV1:
+    _air_ensure_thread_ops()
+    match reg.wait_port:
+        case Some(_): reg
+        case None:
+            _air_with_port(reg, Some(async_init_wait_port_new_v1(reg.epoch)))
+
 pub fn async_init_declare_v1(reg: AsyncInitRegistryV1, arena: i64, generation: i64, node: i64, attr: text,
                              declared_type: text, producer_type: text) -> Result<AsyncInitRegistryV1, text>:
     if declared_type != producer_type:
         return Err("E_ASYNC_INIT_TYPE: producer yields `{producer_type}` but attribute `{attr}` is `{declared_type}`")
     val declared = phase_cell_declare_v1(reg.cells, "{arena}:{generation}", "{node}:{attr}")
     match declared:
-        case Ok(table): Ok(async_init_with_cells_v1(reg, table))
+        case Ok(table):
+            val key = async_init_key_v1(arena, generation, node, attr)
+            val slot_id = reg.slot_keys.len()
+            var next_slot_ids = reg.slot_ids
+            next_slot_ids[key] = slot_id
+            var next_slot_keys = _air_clone_texts(reg.slot_keys)
+            next_slot_keys = next_slot_keys.push(key)
+            var next_wait_states = _air_clone_i64s(reg.slot_wait_states)
+            val init_word = wait_port_pack_u32_v1(WAIT_PORT_STATE_PENDING_V1, false, 0)
+            next_wait_states = next_wait_states.push(init_word)
+            var next_wp = reg.wait_port
+            match reg.wait_port:
+                case Some(wp):
+                    val wp_decl = async_init_wait_port_declare_v1(wp, arena, generation, node, attr)?
+                    next_wp = Some(wp_decl.0)
+                case None: pass
+            Ok(AsyncInitRegistryV1(
+                cells: table,
+                epoch: reg.epoch,
+                producer_attempts: reg.producer_attempts,
+                node_claims: reg.node_claims,
+                slot_ids: next_slot_ids,
+                slot_keys: next_slot_keys,
+                slot_wait_states: next_wait_states,
+                wait_port: next_wp
+            ))
         case Err(why): Err("E_ASYNC_INIT_DUPLICATE: " + why)
 
 # @allow(primitive_api) takes the attribute and type identities from the phase-cell sidecar and the attempt from its owner.
@@ -66,17 +212,38 @@ pub fn async_init_claim_v1(reg: AsyncInitRegistryV1, owner: NodeRegionTableV1, n
         return Err("E_ASYNC_INIT_STALE: invalid producer attempt {attempt}")
     val declared = async_init_declare_v1(reg, node.table_id, node.node_generation, node.node_id, attr, declared_type, producer_type)?
     val key = async_init_key_v1(node.table_id, node.node_generation, node.node_id, attr)
-    var attempts = reg.producer_attempts
+    var attempts = declared.producer_attempts
     attempts[key] = attempt
     val node_key = async_init_node_key_v1(node)
-    var claims = reg.node_claims
+    var claims = declared.node_claims
     var fields: [text] = []
     if claims.contains_key(node_key):
-        fields = claims[node_key]
-    fields.push(key)
+        fields = _air_clone_texts(claims[node_key])
+    fields = fields.push(key)
     claims[node_key] = fields
-    val claimed = AsyncInitRegistryV1(cells: declared.cells, epoch: reg.epoch, producer_attempts: attempts,
-                                      node_claims: claims)
+    var next_wait_states = _air_clone_i64s(declared.slot_wait_states)
+    if declared.slot_ids.contains_key(key):
+        val sid = declared.slot_ids[key]
+        if sid >= 0 and sid < next_wait_states.len():
+            val hw = wait_port_unpack_has_waiters_v1(next_wait_states[sid])
+            next_wait_states[sid] = wait_port_pack_u32_v1(WAIT_PORT_STATE_CLAIMED_V1, hw, attempt)
+    var next_wp = declared.wait_port
+    match declared.wait_port:
+        case Some(wp):
+            val claimed_wp = async_init_wait_port_claim_v1(
+                wp, node.table_id, node.node_generation, node.node_id, attr, attempt)?
+            next_wp = Some(claimed_wp.0)
+        case None: pass
+    val claimed = AsyncInitRegistryV1(
+        cells: declared.cells,
+        epoch: declared.epoch,
+        producer_attempts: attempts,
+        node_claims: claims,
+        slot_ids: declared.slot_ids,
+        slot_keys: declared.slot_keys,
+        slot_wait_states: next_wait_states,
+        wait_port: next_wp
+    )
     Ok((claimed, AsyncInitProducerPermitV1(node: node, attr: attr, epoch: reg.epoch, attempt: attempt)))
 
 fn async_init_validate_node_v1(owner: NodeRegionTableV1, node: NodeRegionHandleV1) -> Result<bool, text>:
@@ -89,19 +256,44 @@ fn async_init_fence_v1(reg: AsyncInitRegistryV1, key: text, epoch: i64) -> Resul
         return Err("E_ASYNC_INIT_STALE: '{key}' was completed by build epoch {epoch}, current epoch is {reg.epoch}")
     Ok(true)
 
+fn _air_settle_slot_state(reg: AsyncInitRegistryV1, cells: PhaseCellTableV1, key: text, epoch: i64,
+                          target_state: i64, value: text, reason: text) -> Result<AsyncInitRegistryV1, text>:
+    var next_wait_states = _air_clone_i64s(reg.slot_wait_states)
+    if reg.slot_ids.contains_key(key):
+        val sid = reg.slot_ids[key]
+        if sid >= 0 and sid < next_wait_states.len():
+            val att = wait_port_unpack_attempt_v1(next_wait_states[sid])
+            next_wait_states[sid] = wait_port_pack_u32_v1(target_state, false, att)
+    var next_wp = reg.wait_port
+    match reg.wait_port:
+        case Some(wp):
+            val port_key = key
+            val wp_sid = async_init_wait_port_find_slot_v1(wp, port_key)
+            if wp_sid >= 0:
+                if target_state == WAIT_PORT_STATE_PUBLISHED_V1:
+                    val res = async_init_wait_port_publish_v1(wp, wp_sid, epoch, value)?
+                    next_wp = Some(res.0)
+                else:
+                    val res = async_init_wait_port_fail_v1(wp, wp_sid, epoch, reason)?
+                    next_wp = Some(res.0)
+        case None: pass
+    Ok(_air_with_slot_states(reg, cells, next_wait_states, next_wp))
+
 pub fn async_init_publish_v1(reg: AsyncInitRegistryV1, key: text, epoch: i64, value: text) -> Result<(AsyncInitRegistryV1, [text]), text>:
     async_init_fence_v1(reg, key, epoch)?
     if reg.producer_attempts.contains_key(key):
         return Err("E_ASYNC_INIT_STALE: '{key}' requires its claimed producer permit")
     val settled = phase_cell_publish_v1(reg.cells, key, value)?
-    Ok((async_init_with_cells_v1(reg, settled.0), settled.1))
+    val next_reg = _air_settle_slot_state(reg, settled.0, key, epoch, WAIT_PORT_STATE_PUBLISHED_V1, value, "")?
+    Ok((next_reg, settled.1))
 
 pub fn async_init_fail_v1(reg: AsyncInitRegistryV1, key: text, epoch: i64, reason: text) -> Result<(AsyncInitRegistryV1, [text]), text>:
     async_init_fence_v1(reg, key, epoch)?
     if reg.producer_attempts.contains_key(key):
         return Err("E_ASYNC_INIT_STALE: '{key}' requires its claimed producer permit")
     val settled = phase_cell_fail_v1(reg.cells, key, reason)?
-    Ok((async_init_with_cells_v1(reg, settled.0), settled.1))
+    val next_reg = _air_settle_slot_state(reg, settled.0, key, epoch, WAIT_PORT_STATE_FAILED_V1, "", reason)?
+    Ok((next_reg, settled.1))
 
 fn async_init_check_permit_v1(reg: AsyncInitRegistryV1, owner: NodeRegionTableV1, permit: AsyncInitProducerPermitV1) -> Result<text, text>:
     val node = permit.node
@@ -116,13 +308,15 @@ fn async_init_check_permit_v1(reg: AsyncInitRegistryV1, owner: NodeRegionTableV1
 pub fn async_init_publish_claimed_v1(reg: AsyncInitRegistryV1, owner: NodeRegionTableV1, permit: AsyncInitProducerPermitV1, value: text) -> Result<(AsyncInitRegistryV1, [text]), text>:
     val key = async_init_check_permit_v1(reg, owner, permit)?
     val settled = phase_cell_publish_v1(reg.cells, key, value)?
-    Ok((async_init_with_cells_v1(reg, settled.0), settled.1))
+    val next_reg = _air_settle_slot_state(reg, settled.0, key, permit.epoch, WAIT_PORT_STATE_PUBLISHED_V1, value, "")?
+    Ok((next_reg, settled.1))
 
 # @allow(primitive_api) the shared phase cell records a diagnostic reason and returns waiter identities.
 pub fn async_init_fail_claimed_v1(reg: AsyncInitRegistryV1, owner: NodeRegionTableV1, permit: AsyncInitProducerPermitV1, reason: text) -> Result<(AsyncInitRegistryV1, [text]), text>:
     val key = async_init_check_permit_v1(reg, owner, permit)?
     val settled = phase_cell_fail_v1(reg.cells, key, reason)?
-    Ok((async_init_with_cells_v1(reg, settled.0), settled.1))
+    val next_reg = _air_settle_slot_state(reg, settled.0, key, permit.epoch, WAIT_PORT_STATE_FAILED_V1, "", reason)?
+    Ok((next_reg, settled.1))
 
 # @allow(primitive_api) returns the shared phase cell's waiter identities and error diagnostic.
 pub fn async_init_cancel_claimed_v1(reg: AsyncInitRegistryV1, owner: NodeRegionTableV1, permit: AsyncInitProducerPermitV1) -> Result<(AsyncInitRegistryV1, [text]), text>:
@@ -146,20 +340,60 @@ pub fn async_init_retire_node_v1(reg: AsyncInitRegistryV1, owner: NodeRegionTabl
     var cells = reg.cells
     var claims = reg.node_claims
     var attempts = reg.producer_attempts
+    var next_slot_ids = reg.slot_ids
+    var next_wait_states = _air_clone_i64s(reg.slot_wait_states)
+    var next_wp = reg.wait_port
     var released: [text] = []
     if claims.contains_key(node_key):
         for key in claims[node_key]:
+            val dep_key = phase_cell_awaiting_v1(cells, key)
             val retired = phase_cell_retire_v1(cells, key)?
             cells = retired.0
             attempts.remove(key)
+            if next_slot_ids.contains_key(key):
+                val sid = next_slot_ids[key]
+                if sid >= 0 and sid < next_wait_states.len():
+                    val att = wait_port_unpack_attempt_v1(next_wait_states[sid])
+                    next_wait_states[sid] = wait_port_pack_u32_v1(WAIT_PORT_STATE_FAILED_V1, false, att)
+                next_slot_ids.remove(key)
+            if dep_key.len() > 0 and next_slot_ids.contains_key(dep_key):
+                val dep_sid = next_slot_ids[dep_key]
+                if dep_sid >= 0 and dep_sid < next_wait_states.len() and cells.cells.contains_key(dep_key):
+                    val dep_has = cells.cells[dep_key].waiters.len() > 0
+                    val dep_cur = next_wait_states[dep_sid]
+                    next_wait_states[dep_sid] = wait_port_pack_u32_v1(
+                        wait_port_unpack_state_v1(dep_cur), dep_has, wait_port_unpack_attempt_v1(dep_cur))
+            match next_wp:
+                case Some(wp):
+                    if async_init_wait_port_find_slot_v1(wp, key) >= 0:
+                        val wp_ret = async_init_wait_port_retire_v1(wp, key)?
+                        val wp_after = wp_ret.0
+                        next_wp = Some(wp_after)
+                        var idx: i64 = 0
+                        while idx < reg.slot_keys.len() and idx < next_wait_states.len():
+                            val sk = reg.slot_keys[idx]
+                            if next_slot_ids.contains_key(sk):
+                                val wsid = async_init_wait_port_find_slot_v1(wp_after, sk)
+                                if wsid >= 0:
+                                    next_wait_states[idx] = async_init_wait_port_slot_state_u32_v1(wp_after, wsid)
+                            idx = idx + 1
+                case None: pass
             for waiter in retired.1:
                 if not (reg.producer_attempts.contains_key(waiter) and waiter.starts_with(node_key + ":")):
                     released.push(waiter)
         claims.remove(node_key)
     var next_owner = owner
     next_owner.retire_node(node)?
-    val next_registry = AsyncInitRegistryV1(cells: cells, epoch: reg.epoch,
-                                           producer_attempts: attempts, node_claims: claims)
+    val next_registry = AsyncInitRegistryV1(
+        cells: cells,
+        epoch: reg.epoch,
+        producer_attempts: attempts,
+        node_claims: claims,
+        slot_ids: next_slot_ids,
+        slot_keys: reg.slot_keys,
+        slot_wait_states: next_wait_states,
+        wait_port: next_wp
+    )
     Ok(AsyncInitRetirementV1(owner: next_owner, registry: next_registry, released_waiters: released))
 
 # Cancellation is a terminal failure with the reason "cancelled"; waiters are
@@ -168,5 +402,61 @@ pub fn async_init_cancel_v1(reg: AsyncInitRegistryV1, key: text, epoch: i64) -> 
     async_init_fail_v1(reg, key, epoch, "cancelled")
 
 pub fn async_init_await_v1(reg: AsyncInitRegistryV1, consumer: text, producer: text) -> Result<(AsyncInitRegistryV1, PhaseAwaitOutcomeV1), text>:
+    async_init_await_with_waker_v1(reg, consumer, producer, WaiterKindV1.FiberWaker, 0, 0, 0)
+
+# reason: awaits a phase cell with explicit FiberWaker/HostWaker/ThreadFutex parking metadata
+@allow(primitive_api)
+pub fn async_init_await_with_waker_v1(reg: AsyncInitRegistryV1, consumer: text, producer: text,
+                                      kind: WaiterKindV1, token: i64 = 0, sched_ref: i64 = 0,
+                                      task_id: i64 = 0) -> Result<(AsyncInitRegistryV1, PhaseAwaitOutcomeV1), text>:
     val waited = phase_cell_await_v1(reg.cells, consumer, producer)?
-    Ok((async_init_with_cells_v1(reg, waited.0), waited.1))
+    var next_wait_states = _air_clone_i64s(reg.slot_wait_states)
+    if phase_await_outcome_code_v1(waited.1) == 1 and reg.slot_ids.contains_key(producer):
+        val sid = reg.slot_ids[producer]
+        if sid >= 0 and sid < next_wait_states.len():
+            val cur = next_wait_states[sid]
+            next_wait_states[sid] = wait_port_pack_u32_v1(
+                wait_port_unpack_state_v1(cur), true, wait_port_unpack_attempt_v1(cur))
+    var next_wp = reg.wait_port
+    match reg.wait_port:
+        case Some(wp):
+            if async_init_wait_port_find_slot_v1(wp, producer) >= 0:
+                val wp_wait = async_init_wait_port_await_v1(wp, consumer, producer, kind, token, sched_ref, task_id)?
+                next_wp = Some(wp_wait.0)
+        case None: pass
+    Ok((_air_with_slot_states(reg, waited.0, next_wait_states, next_wp), waited.1))
+
+# reason: awaits an owned node field with explicit FiberWaker/HostWaker/ThreadFutex metadata
+@allow(primitive_api)
+pub fn async_init_await_owned_with_waker_v1(reg: AsyncInitRegistryV1, owner: NodeRegionTableV1,
+                                            node: NodeRegionHandleV1, attr: text, consumer: text,
+                                            kind: WaiterKindV1, token: i64 = 0, sched_ref: i64 = 0,
+                                            task_id: i64 = 0) -> Result<(AsyncInitRegistryV1, PhaseAwaitOutcomeV1), text>:
+    async_init_validate_node_v1(owner, node)?
+    val key = async_init_key_v1(node.table_id, node.node_generation, node.node_id, attr)
+    if not reg.producer_attempts.contains_key(key):
+        return Err("E_ASYNC_INIT_MISSING: '{key}' has no claimed producer")
+    async_init_await_with_waker_v1(reg, consumer, key, kind, token, sched_ref, task_id)
+
+# reason: binds a native 32-bit futex word address to an attached wait-port slot
+@allow(primitive_api)
+pub fn async_init_bind_slot_word_ptr_v1(reg: AsyncInitRegistryV1, slot_id: i64,
+                                        native_word_ptr: i64) -> Result<AsyncInitRegistryV1, text>:
+    _air_ensure_thread_ops()
+    match reg.wait_port:
+        case Some(wp):
+            val bound = async_init_wait_port_bind_word_ptr_v1(wp, slot_id, native_word_ptr)?
+            Ok(_air_with_port(reg, Some(bound)))
+        case None:
+            Err("E_ASYNC_INIT_MISSING: wait port is not attached")
+
+# reason: parks an OS thread on an attached wait-port slot's 32-bit atomic word
+@allow(primitive_api)
+pub fn async_init_park_slot_thread_v1(reg: AsyncInitRegistryV1, slot_id: i64,
+                                      expected_u32: i64, timeout_ns: i64) -> PhaseCellWaitStatusV1:
+    _air_ensure_thread_ops()
+    match reg.wait_port:
+        case Some(wp):
+            _air_wait_status_from_code(async_init_wait_port_park_thread_v1(wp, slot_id, expected_u32, timeout_ns))
+        case None:
+            PhaseCellWaitStatusV1.InvalidAddress
