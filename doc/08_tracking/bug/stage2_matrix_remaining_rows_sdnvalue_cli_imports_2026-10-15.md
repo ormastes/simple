@@ -567,3 +567,49 @@ workaround index ONCE (simple check-dbs --fullscan bugs equivalent under the
 seed) and ship it as .simple/workarounds.sdn in wt -- the refresh then takes
 the identical-payload early-Ok path and NO candidate-side parse of the bug DB
 is needed at all.
+
+## 2026-12-09 — release/1.0.0 bounded attempt 6
+
+Source `d6e1edd777d2dba6f9c88d1170b7b8fcaa72ab3e`: Stage 2 native build
+compiled 1,748 modules, zero failed, and passed its bootstrap/runtime sanity.
+Admitted compiler SHA-256
+`11634635f66634cc8f8f56a6a5667d63ddc17f98282b99c747e570e225c53464`.
+The full CLI tool-build row still failed before MIR with
+`src/lib/io_runtime.spl: unresolved type: SdnValue`, after 64 HIR claims
+and zero MIR verdicts. Build log SHA-256
+`24d09d31c08722e06e6fb7fb46f6b1fe0da5995a1eb807fca0423dcd642f1547`.
+The test-runner row was still running when this CLI failure was observed.
+This is the same symptom after the explicit (std.sdn) enum-origin change;
+the previous reduced facade fixture did not reproduce it.
+
+Astra's read-only route review found the exact frozen facade contains both
+its named import and explicit re-export. The failing unit parsed 76 closure
+rows, including the full facade, while the canonical provider logged only
+a released row (the trace alone cannot distinguish placeholder from a partial
+TLDR summary). The selected driver path materializes manifest init files
+while it may omit regular provider rows from the current unit. HIR package
+siblings are eagerly registered in `module_import_resolution.spl`, and
+their callable signatures invoke `materialize_imported_callable_type_dependencies`
+before the explicit re-export placeholder check. This explains attributing
+a facade signature's nominal dependency to the unrelated io_runtime unit.
+The route is a source-supported diagnosis, not yet a measured targeted
+regression result.
+
+The new targeted SSpec
+`test/01_unit/compiler/driver/sibling_callable_placeholder_spec.spl`
+constructs actual frozen worker placeholder rows from the provider source,
+fully parsed sibling/consumer rows, and explicit resolved import indices.
+It distinguishes unused implicit siblings, actual demands, explicit use,
+built-but-missing and parsed-empty providers, mixed missing nominal types,
+competing real glob providers, and exact canonical enum signatures with a
+same-leaf decoy. The source repair is deliberately bounded: explicit import
+registration is unchanged; only non-generic implicit sibling signatures
+whose every named dependency is a primitive/container or an exact direct
+worker-placeholder import may defer. A new ephemeral worker construction
+fact distinguishes parsed-empty from omitted; source-only closure identity
+must remain unchanged. Unknown, competing glob and other nominal dependency
+cases stay on the strict existing path.
+
+Native targeted SSpec execution and the full CLI are unqualified. No
+seventh full bootstrap repair cycle is authorized by the bounded session
+guard; retain the admitted Stage 2 artifact for independent scoped tests.
