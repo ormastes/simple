@@ -122,6 +122,18 @@ pub fn lower_to_mir_with_mode_and_di(
         .lower_module(hir)
 }
 
+/// `target`'s MIR lowering runtime ABI as `(signed_word_lane,
+/// array_push_returns_header)`. Freestanding and WASM runtimes do not define
+/// the `[i64]` word lane, and a FAM target's push returns the possibly
+/// realloc-moved header that codegen already declares
+/// (`runtime_sffi::runtime_funcs_for_target`), so MIR must capture it (todo 901).
+pub fn target_lowering_abi(target: &simple_common::target::Target) -> (bool, bool) {
+    (
+        !target.is_baremetal() && !target.is_wasm(),
+        target.array_push_returns_header(),
+    )
+}
+
 /// Lower HIR to MIR with project-wide trait implementation metadata.
 ///
 /// `array_push_returns_header` selects the target push-return ABI: pass
