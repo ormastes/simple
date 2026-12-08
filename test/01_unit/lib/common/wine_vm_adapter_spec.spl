@@ -2,21 +2,21 @@
 # @req REQ-SSPEC-LIB
 # research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
 
-# Purpose and audience: executable specification evidence for the owning engineering team.
-# @req REQ-SSPEC-LIB
-# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
-
 use std.spec.step
 
 use common.wine_vm_adapter.{
-
     WineVmFault,
     wine_vm_access_gate,
     wine_vm_adapter_feature_string,
     wine_vm_adapter_gate,
+    wine_vm_allocate_thread_stack,
     wine_vm_commit,
     wine_vm_fault_evidence,
+    wine_vm_map_executable_image,
     wine_vm_mark_guard,
+    wine_vm_no_host_code_jump_gate,
+    wine_vm_process_space_new,
+    wine_vm_production_gate,
     wine_vm_protect,
     wine_vm_region_contains,
     wine_vm_regions_overlap,
@@ -152,3 +152,28 @@ describe "Wine VM adapter model":
         expect(features.contains("net-namespace")).to_equal(false)
         expect(features.contains("cap-namespace")).to_equal(false)
         expect(wine_vm_adapter_gate(guarded.space, container, _fault())).to_equal("missing-pid-namespace")
+
+    it "maps executable images, allocates guarded thread stacks, and passes production gates":
+        # @req REQ-SSPEC-LIB
+        step("maps executable image and guarded thread stack in process space")
+        val space = wine_vm_process_space_new(10, 30, "pid fs ipc net capability")
+        val image = wine_vm_map_executable_image(space, 0x10000000, 0x4000)
+        expect(image.ok).to_equal(true)
+        expect(image.state).to_equal("image-mapped")
+        expect(image.region.backing).to_equal("os-vma")
+        expect(image.region.perms).to_equal("rx")
+
+        val bad_stack = wine_vm_allocate_thread_stack(image.space, 0x20000000, 0x8000, 0)
+        expect(bad_stack.ok).to_equal(false)
+        expect(bad_stack.state).to_equal("invalid-guard-size")
+
+        val stack = wine_vm_allocate_thread_stack(image.space, 0x20000000, 0x8000, 0x1000)
+        expect(stack.ok).to_equal(true)
+        expect(stack.state).to_equal("stack-allocated")
+        expect(wine_vm_access_gate(stack.space, 0x20000000, "read")).to_equal("page-fault-guard")
+        expect(wine_vm_access_gate(stack.space, 0x20001000, "write")).to_equal("ready")
+
+        step("enforces no-host-code-jump and production readiness gates")
+        expect(wine_vm_no_host_code_jump_gate(stack.space, 0x10001000)).to_equal("ready")
+        expect(wine_vm_no_host_code_jump_gate(stack.space, 0x20001000)).to_equal("host-code-jump-blocked")
+        expect(wine_vm_production_gate(stack.space, _fault())).to_equal("ready")
