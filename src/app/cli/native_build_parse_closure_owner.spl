@@ -1,6 +1,8 @@
 # Parent-only parse-selection transaction. The worker consumes durable files;
 # no inventory, source text, or source-scan container crosses this boundary.
 use app.io.env_ops.{env_set, env_get, env_unset}
+use app.io.file_ops.{secure_temp_dir, path_absolute}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
 use app.cli.native_build_env_restore_v1.{native_build_env_saved_v1, native_build_env_restore_v1}
 use compiler.common.library_mode_policy_v1.{library_mode_closure_digest_v1}
 use std.io_runtime.{dir_create_all, dir_exists, dir_remove_all, file_exists, getpid, time_now_monotonic_ms}
@@ -29,6 +31,29 @@ use compiler.driver.driver_build.native_entry_closure_receipt.{NativeEntryClosur
 use compiler.driver.driver_build.native_entry_closure_owner.{NativeEntryClosureRequestV1,
     native_entry_closure_request_publish_v1, native_entry_closure_admit_v1}
 
+# The no-cache request is transport, not a frontend cache. The caller owns
+# this securely-created parent for the complete coordinator invocation.
+# reason: secure private directory creation returns its owned path or an error
+@allow(primitive_api)
+pub fn native_build_private_closure_parent_v1() -> Result<text, text>:
+    secure_temp_dir(get_temp_dir(), "simple-closure-transport-")
+
+# reason: cleanup status is a process-owned filesystem operation
+@allow(primitive_api)
+pub fn native_build_private_closure_finish_v1(parent: text, all_stopped: bool) -> bool:
+    if parent == "": return true
+    val temp_root = path_absolute(get_temp_dir()).replace("\\", "/")
+    val canonical = path_absolute(parent).replace("\\", "/")
+    val root = if temp_root.ends_with("/"): temp_root else: temp_root + "/"
+    if not canonical.starts_with(root): return false
+    val leaf = canonical.substring(root.byte_len())
+    if not leaf.starts_with("simple-closure-transport-") or leaf.contains("/"):
+        return false
+    if not all_stopped or (env_get("SIMPLE_KEEP_CLOSURE_REQUEST") ?? "") == "1":
+        eprint "[parse-closure] retained private transport={parent} all_stopped={all_stopped}"
+        return true
+    dir_remove_all(parent)
+
 # Set by the publishing coordinator; every descendant (parse/HIR/MIR shard,
 # --file-worker and their children) inherits it and is a consumer only. The
 # SIMPLE_*_SHARD vars are set inside the child (compile_targets), too late.
@@ -39,6 +64,27 @@ pub val NATIVE_BUILD_PARSE_CLOSURE_SELECTED_ENV_V1 = "SIMPLE_PARSE_CLOSURE_SELEC
 # Opt-in diagnostic retention: when "1", keep request_root on disk after
 # selection.v1 has been read instead of deleting it on retirement.
 pub val NATIVE_BUILD_KEEP_CLOSURE_REQUEST_ENV_V1 = "SIMPLE_KEEP_CLOSURE_REQUEST"
+
+# Scoped coordinator borrowers restore absence as well as value for all four
+# transport fields. Saving these fields never takes ownership of their files.
+pub struct NativeBuildClosureTransportV1:
+    request: text?
+    digest: text?
+    consumer: text?
+    selected: text?
+
+pub fn native_build_closure_transport_save_v1() -> NativeBuildClosureTransportV1:
+    NativeBuildClosureTransportV1(
+        native_build_env_saved_v1("SIMPLE_PARSE_CLOSURE_REQUEST"),
+        native_build_env_saved_v1("SIMPLE_PARSE_CLOSURE_REQUEST_DIGEST"),
+        native_build_env_saved_v1(NATIVE_BUILD_PARSE_CLOSURE_CONSUMER_ENV_V1),
+        native_build_env_saved_v1(NATIVE_BUILD_PARSE_CLOSURE_SELECTED_ENV_V1))
+
+pub fn native_build_closure_transport_restore_v1(saved: NativeBuildClosureTransportV1):
+    native_build_env_restore_v1("SIMPLE_PARSE_CLOSURE_REQUEST", saved.request)
+    native_build_env_restore_v1("SIMPLE_PARSE_CLOSURE_REQUEST_DIGEST", saved.digest)
+    native_build_env_restore_v1(NATIVE_BUILD_PARSE_CLOSURE_CONSUMER_ENV_V1, saved.consumer)
+    native_build_env_restore_v1(NATIVE_BUILD_PARSE_CLOSURE_SELECTED_ENV_V1, saved.selected)
 
 struct NativeBuildParseClosurePublicationV1:
     path: text
