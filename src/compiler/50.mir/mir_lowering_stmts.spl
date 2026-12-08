@@ -2851,7 +2851,7 @@ impl MirLowering:
                 val cur_local = b_cur.new_temp(g_type)
                 b_cur.emit(MirInst(kind: MirInstKind.LoadGlobal(cur_local, global_symbol), span: Some(span)))
                 self.builder = b_cur
-                val result = self.lower_compound_combine(cur_local, assign_op, value_local, g_type)
+                val result = self.lower_compound_combine(cur_local, assign_op, value_local, g_type, self.hir_kind_is_nonzero_int_literal_v1(value_kind))
                 var b_op = self.builder
                 b_op.emit(MirInst(kind: MirInstKind.StoreGlobal(global_symbol, mir_operand_copy(result)), span: Some(span)))
                 self.builder = b_op
@@ -2880,7 +2880,7 @@ impl MirLowering:
                 # `+=` on an array extends the local in place and on text
                 # concatenates (lower_compound_combine); either way the local
                 # keeps its kind, so its markers must survive the write.
-                val result = self.lower_compound_combine(local, assign_op, value_local, MirType.i64())
+                val result = self.lower_compound_combine(local, assign_op, value_local, MirType.i64(), self.hir_kind_is_nonzero_int_literal_v1(value_kind))
                 if result.id == local.id:
                     return
                 var b = self.builder
@@ -3271,7 +3271,7 @@ impl MirLowering:
                     val bf_current = self.try_lower_bitfield_get(base, receiver, field)
                     if val bf_current_local = bf_current:
                         val bf_type = self.local_mir_type_of(bf_current_local) ?? MirType.i64()
-                        rhs_value = self.lower_compound_combine(bf_current_local, op.unwrap(), value_local, bf_type)
+                        rhs_value = self.lower_compound_combine(bf_current_local, op.unwrap(), value_local, bf_type, self.hir_kind_is_nonzero_int_literal_v1(value_kind))
                 val bitfield_value = self.try_lower_bitfield_set(base, receiver, field, rhs_value)
                 if val bitfield_local = bitfield_value:
                     var bitfield_b = self.builder
@@ -3286,7 +3286,7 @@ impl MirLowering:
                     var b_load = self.builder
                     val current_local = b_load.emit_get_field(mir_operand_copy(receiver), field_index, current_type)
                     self.builder = b_load
-                    rhs_value = self.lower_compound_combine(current_local, op.unwrap(), value_local, current_type)
+                    rhs_value = self.lower_compound_combine(current_local, op.unwrap(), value_local, current_type, self.hir_kind_is_nonzero_int_literal_v1(value_kind))
                 var assigned_field_value = rhs_value
                 val field_owner = self.resolve_base_struct_name(base, receiver)
                 if val owner_name = field_owner:
@@ -3359,7 +3359,7 @@ impl MirLowering:
                         self.builder = b_dget
                         if val dict_raw = dict_get_res:
                             val dict_current = self.decode_runtime_value(dict_raw, dict_elem_type)
-                            dict_value = self.lower_compound_combine(dict_current, op.unwrap(), value_local, dict_elem_type)
+                            dict_value = self.lower_compound_combine(dict_current, op.unwrap(), value_local, dict_elem_type, self.hir_kind_is_nonzero_int_literal_v1(value_kind))
                     # Bug iso_transfer_sites_missing_move_return_assign_field
                     # (2026-08-06 follow-up), CONFLICT-FLAG (mir_lowering_stmts.spl
                     # is fenced, touched per the fence rule's "CONFLICT-FLAG if
@@ -3415,7 +3415,7 @@ impl MirLowering:
                                 if op.?:
                                     val current = b_raw.emit_load(mir_operand_copy(raw_ptr), element_type)
                                     self.builder = b_raw
-                                    raw_value = self.lower_compound_combine(current, op.unwrap(), raw_value, element_type)
+                                    raw_value = self.lower_compound_combine(current, op.unwrap(), raw_value, element_type, self.hir_kind_is_nonzero_int_literal_v1(value_kind))
                                     b_raw = self.builder
                                 b_raw.emit_store(mir_operand_copy(raw_ptr), mir_operand_copy(raw_value))
                                 self.builder = b_raw
@@ -3455,7 +3455,7 @@ impl MirLowering:
                             self.builder = cur_builder
                         else:
                             elem_current = self.decode_runtime_value(array_raw, elem_type)
-                        elem_value = self.lower_compound_combine(elem_current, op.unwrap(), value_local, elem_type)
+                        elem_value = self.lower_compound_combine(elem_current, op.unwrap(), value_local, elem_type, self.hir_kind_is_nonzero_int_literal_v1(value_kind))
                 # Bug iso_transfer_sites_missing_move_return_assign_field
                 # (2026-08-06 follow-up), CONFLICT-FLAG (mir_lowering_stmts.spl
                 # is fenced): `arr[i] = a` is the array-store twin of the
@@ -4415,7 +4415,7 @@ impl MirLowering:
         val call_pack = self.lower_receiver_and_args_with_writebacks_v1(receiver, args, param_types, SymbolId(id: -1))
         call_pack.operands
 
-    me lower_compound_combine(current: LocalId, op: HirAssignOp, rhs: LocalId, type_: MirType) -> LocalId:
+    me lower_compound_combine(current: LocalId, op: HirAssignOp, rhs: LocalId, type_: MirType, rhs_nonzero_const: bool) -> LocalId:
         """Read-modify-write core of `place <op>= rhs`.
 
         `current` MUST already be a load from the very same place the caller is
@@ -4494,6 +4494,20 @@ impl MirLowering:
             if not rhs_float:
                 right_op = mir_operand_copy(b_widen.emit_cast(right_op, MirType.f64()))
             self.builder = b_widen
+        # Integer `/=` and `%=` check the divisor like binary `/` and `%`.
+        var int_div_or_mod = false
+        var is_modulo = false
+        match op:
+            case HirAssignOp.Div: int_div_or_mod = true
+            case HirAssignOp.Mod:
+                int_div_or_mod = true
+                is_modulo = true
+            case _: ()
+        match op_type.kind:
+            case MirTypeKind.F32 | MirTypeKind.F64: int_div_or_mod = false
+            case _: ()
+        if int_div_or_mod and not current_float and not rhs_float and not rhs_nonzero_const:
+            self.emit_int_div_zero_trap_v1(rhs, is_modulo)
         val mir_op = self.lower_assign_op(op)
         var b = self.builder
         val result = b.emit_binop(mir_op, left_op, right_op, op_type)
