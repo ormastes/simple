@@ -278,40 +278,78 @@ fn local_bound_to_a_pipe_result_stays_callable() {
         .expect("a pipe that yields a closure is callable");
 }
 
+fn interp_run(src: &str) -> Result<i64, String> {
+    simple_compiler::interpreter::clear_module_cache();
+    simple_compiler::interpreter::clear_interpreter_state();
+    let source = format!("{src}\nmain = main()\n");
+    let module = simple_parser::Parser::new(&source).parse().map_err(|e| e.to_string())?;
+    simple_compiler::interpreter::evaluate_module(&module.items)
+        .map(i64::from)
+        .map_err(|e| e.to_string())
+}
+
+fn jit_run(src: &str) -> Result<i64, String> {
+    let m = lower(src)?;
+    let mut jit = JitCompiler::new_static().map_err(|e| e.to_string())?;
+    jit.compile_module(&m).map_err(|e| format!("{e:?}"))?;
+    unsafe { jit.call_i64_void("main").map_err(|e| e.to_string()) }
+}
+
+/// Every case on the interpreter AND the Cranelift JIT.
+fn check_both(cases: &[(&str, i64)]) {
+    let mut failures = Vec::new();
+    for (src, want) in cases {
+        for (engine, got) in [("interpreter", interp_run(src)), ("jit", jit_run(src))] {
+            match got {
+                Ok(v) if v == *want => {}
+                Ok(v) => failures.push(format!("[{engine}] {src:?}: got {v}, want {want}")),
+                Err(e) => failures.push(format!("[{engine}] {src:?}: error: {e}")),
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// A lambda element of a LABELED tuple: the tuple slot must record the
 /// lambda's function type, not its body type, or the field read is typed as a
 /// scalar (int- or float-bodied) and the call through it is refused or the
 /// handle is unboxed as a number. Base: "value is not callable: the callee
-/// has an integer type" / "... a float type".
+/// has an integer type" / "... a float type". (`t.f()` itself is a method
+/// call on a tuple, unsupported by BOTH engines on base and here alike.)
 #[test]
 fn labeled_tuple_lambda_elements_are_callable() {
-    let cases: &[(&str, i64)] = &[
+    check_both(&[
         ("fn main() -> i64:\n    val t = (f: \\: 1, n: 2)\n    val g = t.f\n    g() + t.n\n", 3),
         ("fn main() -> i64:\n    val t = (f: \\: 1, n: 2)\n    t.n\n", 2),
         (
             "fn main() -> i64:\n    val t = (f: \\: 1.5, n: 2)\n    val g = t.f\n    val x = g() + 0.25\n    if x == 1.75:\n        t.n\n    else:\n        0\n",
             2,
         ),
-    ];
-    let mut failures = Vec::new();
-    for (src, want) in cases {
-        match lower(src) {
-            Err(e) => failures.push(format!("{src:?}: lowering failed: {e}")),
-            Ok(m) => {
-                let mut jit = JitCompiler::new_static().expect("JIT");
-                match jit.compile_module(&m) {
-                    Err(e) => failures.push(format!("{src:?}: JIT compile failed: {e:?}")),
-                    Ok(_) => {
-                        let got = unsafe { jit.call_i64_void("main").expect("run") };
-                        if got != *want {
-                            failures.push(format!("{src:?}: got {got}, want {want}"));
-                        }
-                    }
-                }
-            }
-        }
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    ]);
+}
+
+/// Stage 4 moved a lambda-local call onto its declared `fn(any) -> ..`
+/// signature (arguments boxed into the `ANY` slot by MIR): f64, text, bool
+/// and struct arguments keep their values on both engines.
+#[test]
+fn lambda_local_calls_keep_argument_values_of_every_kind() {
+    check_both(&[
+        ("fn main() -> i64:\n    val f = \\x: x * 1.5\n    val r = f(2.0) + f(4.0)\n    if r == 9.0:\n        1\n    else:\n        0\n", 1),
+        ("fn main() -> i64:\n    val f = \\x: \"v\" + x\n    (f(\"a\") + f(\"bc\")).len()\n", 5),
+        ("fn main() -> i64:\n    val f = \\b: if b: 1 else: 2\n    f(true) * 10 + f(false)\n", 12),
+        ("struct P:\n    a: i64\n    b: i64\n\nfn main() -> i64:\n    val f = \\p: p.a + p.b\n    f(P(a: 3, b: 4))\n", 7),
+    ]);
+}
+
+/// The one-signature rule also judges NAMED function values (if-arm joins,
+/// reassignment); identical signatures over struct, array and optional types
+/// still join and run.
+#[test]
+fn named_function_values_of_one_signature_still_join() {
+    check_both(&[(
+        "struct P:\n    a: i64\n\nfn g1(p: P) -> P:\n    P(a: p.a + 1)\n\nfn g2(p: P) -> P:\n    P(a: p.a * 2)\n\nfn h1(xs: [i64]) -> i64?:\n    xs.first()\n\nfn h2(xs: [i64]) -> i64?:\n    xs.last()\n\nfn main() -> i64:\n    val c = false\n    val g = if c: g1 else: g2\n    var h = h1\n    h = h2\n    val r = g(P(a: 5))\n    r.a + (h([1, 2, 3]) ?? 0)\n",
+        13,
+    )]);
 }
 
 /// With MIR's closure-local workaround (todo 1107) deleted, HIR is the only
