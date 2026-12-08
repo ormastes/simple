@@ -39,6 +39,8 @@ pub fn resource_registry_selective_mir_safe_v1() -> bool:
         resource_registry_meta.keys().len() == 0
 
 export resource_registry_selective_mir_safe_v1, resource_registry_reset, resource_release_symbol
+export resource_open_symbol, resource_method_symbol, resource_synth_methods
+export resource_sharing_mode, resource_retain_symbol, resource_wrapper_release_symbol, resource_is_thread_safe, resource_ownership_kind
 
 extern fn rt_transient_heap_promote<T>(value: T) -> bool
 
@@ -210,3 +212,43 @@ fn resource_synth_methods(name: text) -> [text]:
     if resource_release_symbol(name) != "":
         out.push("close")
     out
+
+# Effective sharing mode for `*R` / `@R` on declared resource `name`:
+#   "none"    -- undeclared or `sharing: none` (reject `*R`/`@R`)
+#   "foreign" -- `sharing: foreign`, or `sharing: auto`/"" with explicit `retain:`
+#   "wrapper" -- `sharing: wrapper`, or `sharing: auto` without `retain:`
+fn resource_sharing_mode(name: text) -> text:
+    if not resource_is_declared(name):
+        return "none"
+    val explicit_sharing = resource_meta_sharing(name)
+    if explicit_sharing == "none":
+        return "none"
+    if explicit_sharing == "foreign":
+        return "foreign"
+    if explicit_sharing == "wrapper":
+        return "wrapper"
+    if resource_meta_retain(name) != "":
+        return "foreign"
+    if explicit_sharing == "auto":
+        return "wrapper"
+    "none"
+
+fn resource_is_thread_safe(name: text) -> bool:
+    resource_meta_thread_safe(name) == "true"
+
+# Extern symbol called when copying/sharing a resource as `*R` (`is_atomic == false`)
+# or `@R` (`is_atomic == true`).
+fn resource_retain_symbol(name: text, is_atomic: bool) -> text:
+    val mode = resource_sharing_mode(name)
+    if mode == "none":
+        return ""
+    if mode == "foreign":
+        return resource_meta_retain(name)
+    if is_atomic:
+        return "rt_resource_arc_retain"
+    "rt_resource_rc_retain"
+
+fn resource_wrapper_release_symbol(is_atomic: bool) -> text:
+    if is_atomic:
+        return "rt_resource_arc_release"
+    "rt_resource_rc_release"
