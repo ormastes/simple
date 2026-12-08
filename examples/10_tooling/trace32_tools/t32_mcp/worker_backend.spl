@@ -1,0 +1,143 @@
+# reason: BrokerBackendV1 fixes i64 stop generations/cursors/timestamps and text ids in the frozen broker contract.
+#![allow(primitive_api)]
+# T32 worker backend (M4): impl BrokerBackendV1 over the T32 bridge seam.
+# design: doc/05_design/app/t32_session_worker/design.md sections 3-5.
+# Distinctions kept: a finished job is not a halted target (no stop), a probe
+# disconnect is not running (target Unknown, session Lost), Close releases the
+# lease only (no target command). Core is bound per op via t32_bind_op.
+use std.io_runtime.{time_now_unix_micros}
+use app.debug_broker.ids.{QualifiedSessionId, qualified_id_format}
+use app.debug_broker.state.{SessionRecordV1, TargetStateV1, SessionStateV1}
+use app.debug_broker.backend.{SessionObservationV1, BrokerBackendV1, observation_v1}
+use app.mcp_t32.session_state.{MCP_T32_AREA_CURSOR}
+use app.mcp_t32.session_worker.{T32OpBinding, t32_bind_op, T32WorkerOp, t32_lifecycle_run, T32ObservationState, T32Observation, t32_observe_with_exec}
+
+# Bridge seam. exec(local_session_id, command) -> (stdout, rc); release drops the
+# local registry entry (lease only); open creates a local session from
+# (host, port, name, arch) and returns its local id.
+pub struct T32WorkerPort:
+    exec: fn(text, text) -> (text, i64)
+    release: fn(text) -> bool
+    open: fn(text, i64, text, text) -> Result<text, text>
+
+# ids: qualified "<daemon>/<sid>" -> local "t32_<inc>_<seq>".
+# stops: current stop generation; halted: last observation was TargetHalted.
+pub struct T32WorkerBackend:
+    port: T32WorkerPort
+    local_incarnation: i64
+    ids: {text: text}
+    stops: {text: i64}
+    halted: {text: bool}
+
+pub fn t32_worker_backend_new(port: T32WorkerPort, local_incarnation: i64) -> T32WorkerBackend:
+    T32WorkerBackend(port: port, local_incarnation: local_incarnation, ids: {}, stops: {}, halted: {})
+
+pub fn t32_worker_backend_attach(b: T32WorkerBackend, qualified: text, local_id: text) -> T32WorkerBackend:
+    var ids = b.ids
+    ids[qualified] = local_id
+    T32WorkerBackend(port: b.port, local_incarnation: b.local_incarnation, ids: ids, stops: b.stops, halted: b.halted)
+
+fn now_ms() -> i64:
+    time_now_unix_micros() / 1000
+
+fn bind_for(ids: {text: text}, local_incarnation: i64, id: QualifiedSessionId, core: text) -> Result<T32OpBinding, text>:
+    val key = qualified_id_format(id)
+    if not ids.contains_key(key):
+        return Err("not_found: no T32 session mapped for {key}")
+    t32_bind_op(ids[key] ?? "", core, local_incarnation)
+
+fn record_for(id: QualifiedSessionId, target: TargetStateV1, session: SessionStateV1, stop_gen: i64, core: text) -> SessionRecordV1:
+    SessionRecordV1(id: id, backend: "t32", target: target, session: session, stop_generation: stop_gen,
+        output_cursor: MCP_T32_AREA_CURSOR, last_observed_at: now_ms(), core: core)
+
+fn target_of(state: T32ObservationState) -> TargetStateV1:
+    match state:
+        T32ObservationState.JobRunning: TargetStateV1.Running
+        T32ObservationState.JobFinished: TargetStateV1.Running
+        T32ObservationState.TargetHalted: TargetStateV1.Stopped
+        T32ObservationState.ProbeDisconnected: TargetStateV1.Unknown
+
+fn is_halted(state: T32ObservationState) -> bool:
+    match state:
+        T32ObservationState.TargetHalted: true
+        _: false
+
+fn is_disconnected(state: T32ObservationState) -> bool:
+    match state:
+        T32ObservationState.ProbeDisconnected: true
+        _: false
+
+impl BrokerBackendV1 for T32WorkerBackend:
+    me fn launch(spec: {text: text}, id: QualifiedSessionId) -> Result<SessionObservationV1, text>:
+        val parts = (spec["payload"] ?? "").split(" ")
+        if parts.len() < 1 or parts[0] == "":
+            return Err("launch: payload must be '<host> [port] [name] [arch]'")
+        val port_n = if parts.len() > 1: (parts[1].to_int() ?? 0) else: 0
+        val name = if parts.len() > 2: parts[2] else: ""
+        val arch = if parts.len() > 3: parts[3] else: ""
+        val open = self.port.open
+        val local = open(parts[0], port_n, name, arch)?
+        val key = qualified_id_format(id)
+        self.ids[key] = local
+        self.stops[key] = 0
+        self.halted[key] = false
+        self.observe(id, spec["core"] ?? "")
+
+    me fn observe(id: QualifiedSessionId, core: text) -> Result<SessionObservationV1, text>:
+        val bind = bind_for(self.ids, self.local_incarnation, id, core)?
+        val key = qualified_id_format(id)
+        val ex = self.port.exec
+        val local = bind.session_id
+        val obs = t32_observe_with_exec(T32WorkerOp.Observe, bind.core, \c: ex(local, c))?
+        val was_halted = self.halted[key] ?? false
+        var gen = self.stops[key] ?? 0
+        if is_halted(obs.state) and not was_halted:
+            gen = gen + 1
+        self.stops[key] = gen
+        if not is_disconnected(obs.state):
+            self.halted[key] = is_halted(obs.state)
+        val session = if is_disconnected(obs.state): SessionStateV1.Lost else: SessionStateV1.Attached
+        Ok(observation_v1(record_for(id, target_of(obs.state), session, gen, bind.core), now_ms(), obs.detail))
+
+    me fn resume(id: QualifiedSessionId, core: text, step: bool) -> Result<SessionObservationV1, text>:
+        val bind = bind_for(self.ids, self.local_incarnation, id, core)?
+        val key = qualified_id_format(id)
+        val ex = self.port.exec
+        val local = bind.session_id
+        if step:
+            val r = ex(local, "Step")
+            if r.1 != 0:
+                return Err("step failed: " + r.0.trim())
+            # A step ends in a new stop even if the target was already halted.
+            self.halted[key] = false
+            return self.observe(id, core)
+        val detail = t32_lifecycle_run(T32WorkerOp.Continue, false, false, false, \c: ex(local, c))?
+        self.halted[key] = false
+        Ok(observation_v1(record_for(id, TargetStateV1.Running, SessionStateV1.Attached, self.stops[key] ?? 0, bind.core), now_ms(), detail))
+
+    me fn close(id: QualifiedSessionId, core: text) -> Result<SessionObservationV1, text>:
+        val bind = bind_for(self.ids, self.local_incarnation, id, core)?
+        val key = qualified_id_format(id)
+        val ex = self.port.exec
+        val local = bind.session_id
+        val detail = t32_lifecycle_run(T32WorkerOp.Close, false, false, false, \c: ex(local, c))?
+        val rel = self.port.release
+        rel(local)
+        val target = if self.halted[key] ?? false: TargetStateV1.Stopped else: TargetStateV1.Unknown
+        val rec = record_for(id, target, SessionStateV1.Attached, self.stops[key] ?? 0, bind.core)
+        self.ids.remove(key)
+        Ok(observation_v1(rec, now_ms(), detail))
+
+    me fn detach(id: QualifiedSessionId, core: text) -> Result<SessionObservationV1, text>:
+        val bind = bind_for(self.ids, self.local_incarnation, id, core)?
+        val key = qualified_id_format(id)
+        val ex = self.port.exec
+        val local = bind.session_id
+        val detail = t32_lifecycle_run(T32WorkerOp.Detach, false, false, false, \c: ex(local, c))?
+        val rel = self.port.release
+        rel(local)
+        val rec = record_for(id, TargetStateV1.Unknown, SessionStateV1.Detached, self.stops[key] ?? 0, bind.core)
+        self.ids.remove(key)
+        Ok(observation_v1(rec, now_ms(), detail))
+
+export T32WorkerPort, T32WorkerBackend, t32_worker_backend_new, t32_worker_backend_attach

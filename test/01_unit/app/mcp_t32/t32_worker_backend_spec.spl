@@ -1,0 +1,140 @@
+# @req REQ-SSPEC-UNIT
+# T32 worker backend: impl BrokerBackendV1 over the bridge seam.
+# design: doc/05_design/app/t32_session_worker/design.md sections 3-5 (fake bridge, no hardware)
+use std.spec
+use app.debug_broker.ids.{QualifiedSessionId, DaemonName}
+use app.debug_broker.state.{TargetStateV1, SessionStateV1}
+use app.debug_broker.backend.{BrokerBackendV1}
+use app.mcp_t32.session_state.{McpT32Core, McpT32Session, MCP_T32_SESSIONS, MCP_T32_AREA_CURSOR}
+use app.mcp_t32.worker_backend.{T32WorkerPort, T32WorkerBackend, t32_worker_backend_new, t32_worker_backend_attach}
+
+# Scripted fake peer state (module vars: closures are plain fns here).
+var fake_ping_rc: i64 = 0
+var fake_practice_running: bool = false
+var fake_target_running: bool = true
+var fake_log: [text] = []
+var fake_released: [text] = []
+
+fn fake_exec(local: text, cmd: text) -> (text, i64):
+    fake_log.push(local + "|" + cmd)
+    if cmd == "PING":
+        return ("", fake_ping_rc)
+    if cmd == "EVAL PRACTICE.STATE()":
+        return (if fake_practice_running: "1" else: "0", 0)
+    if cmd == "EVAL STATE.RUN()":
+        return (if fake_target_running: "1" else: "0", 0)
+    if cmd == "Step":
+        fake_target_running = false
+        return ("", 0)
+    if cmd == "Go":
+        fake_target_running = true
+        return ("", 0)
+    ("", 0)
+
+fn fake_release(local: text) -> bool:
+    fake_released.push(local)
+    true
+
+fn fake_open(host: text, port: i64, name: text, arch: text) -> Result<text, text>:
+    if host == "":
+        return Err("no host")
+    Ok("t32_9_2")
+
+fn qid(sid: text) -> QualifiedSessionId:
+    QualifiedSessionId(daemon: DaemonName(value: "lab"), sid: sid, incarnation: 1)
+
+fn set_cursor(n: i64):
+    MCP_T32_AREA_CURSOR = n
+
+fn fresh() -> T32WorkerBackend:
+    fake_ping_rc = 0
+    fake_practice_running = false
+    fake_target_running = true
+    fake_log = []
+    fake_released = []
+    MCP_T32_AREA_CURSOR = 0
+    MCP_T32_SESSIONS = [McpT32Session(id: "t32_9_1", host: "h", port: 20000, intercom_name: "n", architecture: "arm64", connected: true, cores: [McpT32Core(core_id: "0", label: "c0", instance_binding: ""), McpT32Core(core_id: "1", label: "c1", instance_binding: "")]), McpT32Session(id: "t32_9_2", host: "h", port: 20000, intercom_name: "n2", architecture: "arm64", connected: true, cores: [])]
+    val port = T32WorkerPort(exec: fake_exec, release: fake_release, open: fake_open)
+    t32_worker_backend_attach(t32_worker_backend_new(port, 9), "lab/t1", "t32_9_1")
+
+describe "T32 worker backend (BrokerBackendV1)":
+    it "reports a finished job as a running target, not a stop":
+        var b = fresh()
+        val obs = b.observe(qid("t1"), "0").unwrap()
+        expect(obs.record.target == TargetStateV1.Running).to_equal(true)
+        expect(obs.stop_generation).to_equal(0)
+        expect(obs.detail.contains("practice finished")).to_equal(true)
+
+    it "bumps stop generation once per halt edge":
+        var b = fresh()
+        fake_target_running = false
+        val o1 = b.observe(qid("t1"), "0").unwrap()
+        val o2 = b.observe(qid("t1"), "0").unwrap()
+        expect(o1.record.target == TargetStateV1.Stopped).to_equal(true)
+        expect(o1.stop_generation).to_equal(1)
+        expect(o2.stop_generation).to_equal(1)
+
+    it "treats a probe disconnect as unknown and lost, never running":
+        var b = fresh()
+        fake_ping_rc = 1
+        val obs = b.observe(qid("t1"), "0").unwrap()
+        expect(obs.record.target == TargetStateV1.Unknown).to_equal(true)
+        expect(obs.record.session == SessionStateV1.Lost).to_equal(true)
+        expect(obs.stop_generation).to_equal(0)
+        expect(obs.detail.contains("probe disconnected")).to_equal(true)
+
+    it "exposes the AREA cursor as output_cursor":
+        var b = fresh()
+        set_cursor(7)
+        val obs = b.observe(qid("t1"), "0").unwrap()
+        expect(obs.output_cursor).to_equal(7)
+
+    it "rejects a core outside the session as wrong_core":
+        var b = fresh()
+        val r = b.observe(qid("t1"), "5")
+        expect(r.is_err()).to_equal(true)
+        expect(r.unwrap_err().contains("wrong_core")).to_equal(true)
+
+    it "rejects an unmapped qualified id as not_found":
+        var b = fresh()
+        val r = b.observe(qid("t99"), "0")
+        expect(r.unwrap_err().contains("not_found")).to_equal(true)
+
+    it "resume sends Go and leaves the stop generation alone":
+        var b = fresh()
+        fake_target_running = false
+        b.observe(qid("t1"), "0")
+        val obs = b.resume(qid("t1"), "0", false).unwrap()
+        expect(obs.record.target == TargetStateV1.Running).to_equal(true)
+        expect(obs.stop_generation).to_equal(1)
+
+    it "step runs Step and counts a new stop":
+        var b = fresh()
+        fake_target_running = false
+        b.observe(qid("t1"), "0")
+        val obs = b.resume(qid("t1"), "0", true).unwrap()
+        expect(obs.record.target == TargetStateV1.Stopped).to_equal(true)
+        expect(obs.stop_generation).to_equal(2)
+
+    it "close releases the lease only and sends no target command":
+        var b = fresh()
+        val before = fake_log.len()
+        val obs = b.close(qid("t1"), "0").unwrap()
+        expect(fake_released.len()).to_equal(1)
+        expect(fake_released[0]).to_equal("t32_9_1")
+        expect(fake_log.len()).to_equal(before)
+        expect(obs.detail.contains("lease released")).to_equal(true)
+
+    it "detach sends SYStem.Mode NoDebug then releases":
+        var b = fresh()
+        b.detach(qid("t1"), "0")
+        expect(fake_log.contains("t32_9_1|SYStem.Mode NoDebug")).to_equal(true)
+        expect(fake_released.len()).to_equal(1)
+
+    it "launch opens a local session and maps the qualified id":
+        var b = fresh()
+        val spec = {"payload": "h 20000 n arm64", "core": ""}
+        val obs = b.launch(spec, qid("t2")).unwrap()
+        expect(obs.record.backend).to_equal("t32")
+        val again = b.observe(qid("t2"), "").unwrap()
+        expect(again.record.id.sid).to_equal("t2")
