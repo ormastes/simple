@@ -24,10 +24,11 @@ against `writer_format_features` in src/app/office/office_api.spl.
 # @manual_section: writer-lossy-save
 
 use std.spec
-use std.io_runtime.{env_get, mkdir_p, file_exists, file_delete, read_file}
+use std.io_runtime.{env_get, mkdir_p, file_exists, file_delete, read_file, write_file}
 use std.nogc_sync_mut.io_runtime.{file_read_bytes}
+use std.nogc_sync_mut.file_system.permissions.{file_set_mode}
 use common.rich_text.attributed_text.{RichDocument, DocBlock, BlockKind, TextSpan, InlineStyle, CommentDef, RevisionDef}
-use app.office.odf_ooxml.{docx_bytes_to_document}
+use app.office.odf_ooxml.{docx_bytes_to_document, docx_document_xml_to_document}
 use app.office.office_api.{WriterSaveError, writer_save_as, writer_document_features, writer_all_features, writer_native_format}
 
 fn _scratch(name: text) -> text:
@@ -86,6 +87,62 @@ fn _outcome(r: Result<[text], WriterSaveError>) -> text:
                 WriterSaveError.UnsupportedFormat(format): return "unsupported:{format}"
                 WriterSaveError.WriteFailed(path): return "write_failed"
 
+fn _style_name(style: InlineStyle) -> text:
+    match style:
+        case Bold: return "b"
+        case Italic: return "i"
+        case Underline: return "u"
+        case Strike: return "s"
+        case Code: return "c"
+        case Normal: return "n"
+
+fn _kind_name(kind: BlockKind) -> text:
+    match kind:
+        case Heading1: return "h1"
+        case Heading2: return "h2"
+        case Heading3: return "h3"
+        case BulletItem: return "ul"
+        case OrderedItem: return "ol"
+        case Quote: return "quote"
+        case CodeBlock: return "code"
+        case FootnoteDef: return "fndef"
+        case Paragraph: return "p"
+
+fn _comment_payload(doc: RichDocument, id: text) -> text:
+    if id == "":
+        return ""
+    for c in doc.comments:
+        if c.id == id:
+            return "{c.author}:{c.text}"
+    "?{id}"
+
+fn _revision_payload(doc: RichDocument, id: text) -> text:
+    """Author and kind of the revision; ids renumber and DOCX writes a fixed
+    w:date, so neither the id nor the timestamp is part of the payload."""
+    if id == "":
+        return ""
+    for r in doc.revisions:
+        if r.id == id:
+            return "{r.author}:{r.kind}"
+    "?{id}"
+
+fn _doc_payload(doc: RichDocument) -> text:
+    """Every block's kind and every span's text, style, link, footnote id,
+    comment payload and revision payload — what a lossless save must keep."""
+    var out = ""
+    for block in doc.blocks:
+        var line = _kind_name(block.kind)
+        for s in block.spans:
+            line = "{line}|{s.text}/{_style_name(s.style)}/{s.link_url}/{s.footnote_id}/{_comment_payload(doc, s.comment_id)}/{_revision_payload(doc, s.revision_id)}"
+        out = "{out}{line}\n"
+    out
+
+fn _docx_run_style(rpr: text) -> text:
+    """Style of the single run in a one-paragraph document.xml carrying `rpr`."""
+    val xml = "<w:body><w:p><w:r><w:rPr>{rpr}</w:rPr><w:t>x</w:t></w:r></w:p></w:body>"
+    val doc = docx_document_xml_to_document(xml, "t")
+    _style_name(doc.blocks[0].spans[0].style)
+
 describe "Writer save-as: lossy exports are refused or reported, never silent":
 
     it "refuses a lossy TXT export with the exact dropped feature list and writes no file":
@@ -141,6 +198,9 @@ describe "Writer save-as: lossy exports are refused or reported, never silent":
         # @capture(text): feature list of the reloaded native document
         step("Verify the reloaded document uses every model feature")
         expect(_joined(writer_document_features(back))).to_equal(_joined(writer_all_features()))
+        # @capture(text): block/span payload of the reloaded native document
+        step("Verify every block kind, span text, style, link, footnote, comment and revision payload survived")
+        expect(_doc_payload(back)).to_equal(_doc_payload(_full_doc()))
 
     it "rejects RTF as an unsupported format instead of writing a partial file":
         # @req REQ-WP12-006
@@ -151,3 +211,98 @@ describe "Writer save-as: lossy exports are refused or reported, never silent":
         step("Verify the save was rejected as UnsupportedFormat and nothing was written")
         expect(outcome).to_equal("unsupported:rtf")
         expect(file_exists(path)).to_equal(false)
+
+    it "refuses a Markdown export of a bold hyperlink because Markdown links carry no style":
+        # @req REQ-WP12-007
+        step("Export a paragraph whose only span is a bold hyperlink to Markdown")
+        val link = TextSpan(text: "docs", style: InlineStyle.Bold, link_url: "https://example.org", footnote_id: "", comment_id: "", revision_id: "")
+        val doc = RichDocument(title: "boldlink", blocks: [DocBlock(kind: BlockKind.Paragraph, spans: [link])], comments: [], revisions: [])
+        val path = _scratch("boldlink.md")
+        val outcome = _outcome(writer_save_as(doc, path, "md", false))
+        # @capture(text): outcome string for the bold-link Markdown export
+        step("Verify the save was refused naming the styled link and nothing was written")
+        expect(outcome).to_equal("lossy:styled_link")
+        expect(file_exists(path)).to_equal(false)
+
+    it "reports span combinations Markdown and HTML flatten even when each feature alone is supported":
+        # @req REQ-WP12-008
+        step("Export a bold hyperlink to HTML")
+        val link = TextSpan(text: "docs", style: InlineStyle.Bold, link_url: "https://example.org", footnote_id: "", comment_id: "", revision_id: "")
+        val link_doc = RichDocument(title: "boldlink", blocks: [DocBlock(kind: BlockKind.Paragraph, spans: [link])], comments: [], revisions: [])
+        val html_outcome = _outcome(writer_save_as(link_doc, _scratch("boldlink.html"), "html", false))
+        # @capture(text): outcome strings for the combination exports
+        expect(html_outcome).to_equal("lossy:styled_link")
+        step("Export a document with an italic footnote definition and a bold span inside a code block to Markdown")
+        val note_ref = TextSpan(text: "", style: InlineStyle.Normal, link_url: "", footnote_id: "1", comment_id: "", revision_id: "")
+        val note_def = TextSpan(text: "Emphasised note.", style: InlineStyle.Italic, link_url: "", footnote_id: "1", comment_id: "", revision_id: "")
+        var blocks: [DocBlock] = []
+        blocks.push(DocBlock(kind: BlockKind.Paragraph, spans: [_span("See", InlineStyle.Normal), note_ref]))
+        blocks.push(DocBlock(kind: BlockKind.CodeBlock, spans: [_span("x = ", InlineStyle.Normal), _span("1", InlineStyle.Bold)]))
+        blocks.push(DocBlock(kind: BlockKind.FootnoteDef, spans: [note_def]))
+        val doc = RichDocument(title: "flat", blocks: blocks, comments: [], revisions: [])
+        val md_outcome = _outcome(writer_save_as(doc, _scratch("flat.md"), "md", false))
+        step("Verify Markdown names the styled footnote and the styled code block")
+        expect(md_outcome).to_equal("lossy:styled_footnote,styled_code_block")
+
+    it "keeps every span of a multi-span footnote definition in an HTML export":
+        # @req REQ-WP12-009
+        step("Export a footnote whose definition is split across two spans to HTML")
+        val note_ref = TextSpan(text: "", style: InlineStyle.Normal, link_url: "", footnote_id: "1", comment_id: "", revision_id: "")
+        val part1 = TextSpan(text: "First part", style: InlineStyle.Normal, link_url: "", footnote_id: "1", comment_id: "", revision_id: "")
+        val part2 = TextSpan(text: " second part.", style: InlineStyle.Normal, link_url: "", footnote_id: "1", comment_id: "", revision_id: "")
+        val doc = RichDocument(title: "note", blocks: [DocBlock(kind: BlockKind.Paragraph, spans: [_span("See", InlineStyle.Normal), note_ref]), DocBlock(kind: BlockKind.FootnoteDef, spans: [part1, part2])], comments: [], revisions: [])
+        val path = _scratch("note.html")
+        val outcome = _outcome(writer_save_as(doc, path, "html", false))
+        # @capture(text): outcome and footnote text of the HTML export
+        step("Verify the save is lossless and the footnote holds both parts")
+        expect(outcome).to_equal("ok:")
+        expect(read_file(path)).to_contain("First part second part.")
+
+    it "leaves the original file intact when the save cannot be written":
+        # @req REQ-WP12-010
+        step("Place an original file in a directory, then make the directory read-only")
+        val t = env_get("TEMP")
+        val base = if t != "": t else: "/tmp"
+        val dir = "{base}/simple_wp12_lossy_save_ro"
+        mkdir_p(dir)
+        file_set_mode(dir, 0o755)
+        val path = "{dir}/report.txt"
+        write_file(path, "ORIGINAL")
+        file_set_mode(dir, 0o555)
+        val outcome = _outcome(writer_save_as(_plain_doc(), path, "txt", false))
+        val kept = read_file(path)
+        file_set_mode(dir, 0o755)
+        # @capture(text): outcome and file content after the refused write
+        step("Verify the save reported WriteFailed and the original content is unchanged")
+        expect(outcome).to_equal("write_failed")
+        expect(kept).to_equal("ORIGINAL")
+
+    it "reads DOCX on/off toggles by their w:val, not by the element's presence":
+        # @req REQ-WP12-011
+        step("Parse single runs whose run properties switch a style on or off through w:val")
+        var styles: [text] = []
+        styles.push(_docx_run_style("<w:u w:val=\"none\"/>"))
+        styles.push(_docx_run_style("<w:u w:val=\"single\"/>"))
+        styles.push(_docx_run_style("<w:strike w:val=\"true\"/>"))
+        styles.push(_docx_run_style("<w:strike w:val=\"1\"/>"))
+        styles.push(_docx_run_style("<w:strike w:val=\"false\"/>"))
+        styles.push(_docx_run_style("<w:b w:val=\"0\"/>"))
+        styles.push(_docx_run_style("<w:i w:val=\"false\"/>"))
+        # @capture(text): style letter per parsed run
+        step("Verify none/false/0 read as normal and true/1/single as the style")
+        expect(_joined(styles)).to_equal("n,u,s,s,n,n,n")
+
+    it "keeps comments and tracked changes on footnote references and links through native DOCX":
+        # @req REQ-WP12-012
+        step("Save a document whose footnote reference is commented and inserted, and whose bold link is commented")
+        val note_ref = TextSpan(text: "", style: InlineStyle.Normal, link_url: "", footnote_id: "1", comment_id: "c1", revision_id: "r1")
+        val link = TextSpan(text: "site", style: InlineStyle.Bold, link_url: "https://example.org", footnote_id: "", comment_id: "c2", revision_id: "")
+        val note_def = TextSpan(text: "A note.", style: InlineStyle.Normal, link_url: "", footnote_id: "1", comment_id: "", revision_id: "")
+        val doc = RichDocument(title: "refs", blocks: [DocBlock(kind: BlockKind.Paragraph, spans: [_span("See", InlineStyle.Normal), note_ref, _span(" and ", InlineStyle.Normal), link]), DocBlock(kind: BlockKind.FootnoteDef, spans: [note_def])], comments: [CommentDef(id: "c1", author: "ann", text: "cite"), CommentDef(id: "c2", author: "bob", text: "url")], revisions: [RevisionDef(id: "r1", author: "cy", kind: "insert", timestamp_text: "2026-12-08")])
+        val path = _scratch("refs.docx")
+        val outcome = _outcome(writer_save_as(doc, path, "docx", false))
+        expect(outcome).to_equal("ok:")
+        val back = docx_bytes_to_document(file_read_bytes(path), "refs")
+        # @capture(text): block/span payload of the reloaded document
+        step("Verify the reloaded payload matches the saved document span for span")
+        expect(_doc_payload(back)).to_equal(_doc_payload(doc))

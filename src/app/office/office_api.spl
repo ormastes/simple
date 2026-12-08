@@ -45,6 +45,7 @@ use app.office.odf_ooxml.{sheet_to_xlsx_bytes_formatted, document_to_docx_bytes,
 use app.office.odf_export.{sheet_to_fods_formatted, document_to_fodt}
 use app.office.word.html_render.{render_document_html}
 use std.nogc_sync_mut.sffi.io.{file_write_bytes}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write_status, file_atomic_write_bytes_durable}
 use app.office.erp_bridge.{erp_records_to_sheet, erp_invoice_from_sheet, default_invoice_template}
 use app.office.sheets.merge.{MergeResult, sheet_merge3, conflict_report}
 use app.office.sheets.sync.{sheet_diff, sheet_apply, ops_to_lines, lines_to_ops}
@@ -175,27 +176,82 @@ fn writer_document_features(doc: RichDocument) -> [text]:
             out.push(f)
     out
 
+fn writer_lost_combinations(format: text) -> [text]:
+    """Span combinations `format` flattens although it carries each part
+    alone. Only formats that support the parts list them — elsewhere the
+    part itself is already reported dropped. md/html write a link or a
+    footnote reference without its style, and the definition / code-block
+    body as plain text (md) or one plain run (html/docx footnotes)."""
+    if format == "md":
+        return ["styled_link", "styled_footnote", "styled_code_block"]
+    if format == "html":
+        return ["styled_link", "styled_footnote"]
+    if format == "docx":
+        return ["styled_footnote"]
+    []
+
+fn _span_decorated(span: TextSpan) -> bool:
+    span.style != InlineStyle.Normal or span.link_url != "" or span.comment_id != "" or span.revision_id != ""
+
+fn writer_document_combinations(doc: RichDocument) -> [text]:
+    """Span combinations `doc` uses, in fixed order: `styled_link` (a styled
+    hyperlink), `styled_footnote` (a footnote reference with a style or
+    link, or a definition span with a style, link, comment or revision),
+    `styled_code_block` (a code-block span with any of those)."""
+    var styled_link = false
+    var styled_footnote = false
+    var styled_code = false
+    for block in doc.blocks:
+        for span in block.spans:
+            if span.link_url != "" and span.style != InlineStyle.Normal and span.footnote_id == "":
+                styled_link = true
+            if block.kind == BlockKind.FootnoteDef:
+                if _span_decorated(span):
+                    styled_footnote = true
+            elif span.footnote_id != "" and (span.style != InlineStyle.Normal or span.link_url != ""):
+                styled_footnote = true
+            if block.kind == BlockKind.CodeBlock and _span_decorated(span):
+                styled_code = true
+    var out: [text] = []
+    if styled_link:
+        out.push("styled_link")
+    if styled_footnote:
+        out.push("styled_footnote")
+    if styled_code:
+        out.push("styled_code_block")
+    out
+
 fn writer_dropped_features(doc: RichDocument, format: text) -> [text]:
-    """Features `doc` uses that `format` cannot represent."""
+    """Features `doc` uses that `format` cannot represent, then the span
+    combinations it flattens (see `writer_lost_combinations`)."""
     val supported = writer_format_features(format)
     var dropped: [text] = []
     for f in writer_document_features(doc):
         if not supported.contains(f):
             dropped.push(f)
+    val lost = writer_lost_combinations(format)
+    for c in writer_document_combinations(doc):
+        if lost.contains(c):
+            dropped.push(c)
     dropped
 
 fn _writer_write(doc: RichDocument, path: text, format: text) -> bool:
+    """Stage beside `path` and rename over it, so a failed save leaves any
+    existing file exactly as it was."""
     if format == "docx":
-        return file_write_bytes(path, document_to_docx_bytes(doc))
+        return file_atomic_write_bytes_durable(path, document_to_docx_bytes(doc))
     if format == "odt":
-        return file_write_bytes(path, document_to_odt_bytes(doc))
+        return file_atomic_write_bytes_durable(path, document_to_odt_bytes(doc))
+    var content = ""
     if format == "fodt":
-        return write_file(path, document_to_fodt(doc))
-    if format == "md":
-        return write_file(path, document_to_markdown(doc))
-    if format == "html":
-        return write_file(path, render_document_html(doc))
-    write_file(path, document_to_txt(doc))
+        content = document_to_fodt(doc)
+    elif format == "md":
+        content = document_to_markdown(doc)
+    elif format == "html":
+        content = render_document_html(doc)
+    else:
+        content = document_to_txt(doc)
+    file_atomic_write_status(path, content) == 0
 
 fn writer_save_as(doc: RichDocument, path: text, format: text, allow_lossy: bool) -> Result<[text], WriterSaveError>:
     """Export `doc` to `path` as `format`. Returns Ok(dropped) — the features
