@@ -6,7 +6,7 @@
 - **Area:** `src/lib/common/js/engine/runtime.spl` (`JsRuntime` + `NATIVE_*` id constants +
   `dispatch_native`), the `interpreter*` clusters across tiers, the module-system's cross-module
   `val` resolution.
-- **Status:** RESOLVED 2026-11-10 (Step 4 completed; header corrected 2026-11-25) — found 2026-07-08 attempting #35 Step 4 (move `JsRuntime` out of the pure CORE
+- **Status:** wait-verify (2026-12-08 ARM64: `js_runtime_host_property_spec.spl` 1/1 PASS, `js_runtime_native_const_cross_module_spec.spl` 1/1 PASS, `imported_module_val_const_spec.spl` 7/7 PASS via `bin/local/simple --mode=interpreter`; `common/js/engine/runtime.spl` pure; waiting-for native self-hosted binary run of the JS suite; previously RESOLVED 2026-11-10) (Step 4 completed; header corrected 2026-11-25) — found 2026-07-08 attempting #35 Step 4 (move `JsRuntime` out of the pure CORE
   tier). Steps 1-3 (lzma2 + js/mod + js/module_loader) landed cleanly (`952208f1`, gate
   `core_purity_new` 4→1). Step 4 reverted after the regression below, then
   completed 2026-11-10 — see the final two sections.

@@ -1,6 +1,6 @@
 # cranelift `__simple_ssa_phi` N-ary-join guard now fires in a real spec
 
-**Status:** CLOSED 2026-11-25 — fixed 2026-11-10 via PR #8143; see "Status 2026-11-10 — FIXED" below
+**Status:** wait-verify (2026-12-08 ARM64: `cranelift_ssa_phi_nary_join_spec.spl` 4/4 PASS, `sugar_plugin_spec.spl` 13/13 PASS, `cranelift_aot_object_emission_spec.spl` 5/5 PASS via `bin/local/simple --mode=interpreter`; waiting-for native `compile_function` AOT N-ary phi lane verification; previously CLOSED 2026-11-25 — fixed 2026-11-10 via PR #8143; see "Status 2026-11-10 — FIXED" below)
 **Reconciled:** 2026-11-09
 
 ## Corrective review of PR #8095

@@ -14,7 +14,7 @@ in this lane. Status stays OPEN (P2), accurately.
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-- Status: OPEN (P2)
+- Status: wait-verify (2026-12-08 ARM64: `type_infer_generalize_and_symbol_id_dict_spec.spl` 7/7 PASS; `simple run src/app/check/main.spl --phase-profile` 1-fn 26.070s vs 40-fn 29.801s wall, ~93 ms/decl marginal vs ~2s/decl original, ~26s fixed startup; awaiting native self-hosted worker measurement and remaining superlinear semantic term triage; previously OPEN (P2))
 - Status re-verified 2026-08-17 by source inspection (triage shard 00).
 - **Found:** 2026-08-10, stream K3, following stream G3 (`a39229b1eb0`)
 - **Severity:** blocks directory-wide parse gating; `simple check src/app` is tens of hours

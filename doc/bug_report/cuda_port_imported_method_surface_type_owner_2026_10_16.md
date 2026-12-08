@@ -1,6 +1,6 @@
 # CUDA port imported method surface loses MIR type owners
 
-Status: FIX-IMPLEMENTED-VERIFICATION-PENDING (2026-11-22). Workaround import removed; HIR passes without it. Remaining verification: the next Phase 3 full-CLI build whose source contains this removal, or a native link and run of test/native/cuda_compiler_bugs/port_owner.
+Status: wait-verify (2026-12-08 ARM64: `cuda_backend_port_spec.spl` 3/3 PASS via `bin/local/simple --mode=interpreter`; `MirType`/`MirSignature` import and `@workaround` remain removed from `cuda_backend_port.spl`; previously FIX-IMPLEMENTED-VERIFICATION-PENDING 2026-11-22). Workaround import removed; HIR passes without it. Remaining verification: the next Phase 3 full-CLI build whose source contains this removal, or a native link and run of test/native/cuda_compiler_bugs/port_owner.
 Canonical bug DB reconciliation is pending: the qualified database CLI is not
 available in this diagnostic lane. Bug identifier:
 `cuda_port_imported_method_surface_type_owner_2026_10_16`.
