@@ -1,0 +1,135 @@
+#!/bin/sh
+# 1,024-Module Carbon Large-App Offload Codegen Benchmark & Qualification Harness (CO-W5).
+#
+# Usage:
+#   sh test/05_perf/build_go_bun/bench_carbon_offload_1024.shs [--help] [--modules N] [--out PATH] [--selftest]
+#
+# Runs the 1,024-module offload qualification suite in an isolated /tmp workspace
+# using SIMPLE_LIB=<worktree>/src and emits SDN qualification evidence.
+set -u
+export LC_ALL=C
+
+MODULES=1024
+OUT_PATH=""
+SELFTEST=0
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --help|-h)
+            printf 'Usage: %s [--help] [--modules N] [--out PATH] [--selftest]\n' "$0"
+            printf '  --modules N   Number of generated workspace modules (default: 1024)\n'
+            printf '  --out PATH    Output SDN qualification receipt path\n'
+            printf '  --selftest    Verify harness contract and fail-closed option parsing\n'
+            exit 0
+            ;;
+        --modules)
+            [ $# -ge 2 ] || { printf 'error=missing_modules_value\n' >&2; exit 2; }
+            MODULES="$2"
+            shift 2
+            ;;
+        --out)
+            [ $# -ge 2 ] || { printf 'error=missing_out_value\n' >&2; exit 2; }
+            OUT_PATH="$2"
+            shift 2
+            ;;
+        --selftest)
+            SELFTEST=1
+            shift
+            ;;
+        *)
+            printf 'error=unknown_option:%s\n' "$1" >&2
+            exit 2
+            ;;
+    esac
+done
+
+case "$MODULES" in
+    ''|*[!0-9]*)
+        printf 'error=invalid_modules:%s\n' "$MODULES" >&2
+        exit 2
+        ;;
+esac
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../../.." && pwd)
+PARENT_ROOT=$(CDPATH= cd -- "$REPO_ROOT/.." && pwd)
+
+_resolve_bin() {
+    if [ -n "${SIMPLE_PHASE1_BIN:-}" ] && [ -x "$SIMPLE_PHASE1_BIN" ]; then
+        printf '%s' "$SIMPLE_PHASE1_BIN"
+        return 0
+    fi
+    if [ -n "${SIMPLE_BINARY:-}" ] && [ -x "$SIMPLE_BINARY" ]; then
+        printf '%s' "$SIMPLE_BINARY"
+        return 0
+    fi
+    if [ -x "$REPO_ROOT/bin/simple" ]; then
+        printf '%s' "$REPO_ROOT/bin/simple"
+        return 0
+    fi
+    for _cand in \
+        "$REPO_ROOT/build/bootstrap/pinned-src/pinned-350aabeee470/build/phase_snapshots/phase1_1796553977/simple" \
+        "$PARENT_ROOT/simple/build/bootstrap/pinned-src/pinned-350aabeee470/build/phase_snapshots/phase1_1796553977/simple"
+    do
+        if [ -x "$_cand" ]; then
+            printf '%s' "$_cand"
+            return 0
+        fi
+    done
+    command -v simple 2>/dev/null || true
+}
+
+PHASE1_BIN=$(_resolve_bin)
+STAGE2_CAND="${SIMPLE_STAGE2_BIN:-}"
+if [ -z "$STAGE2_CAND" ]; then
+    for _s2 in \
+        "$REPO_ROOT/build/bootstrap/pinned-src/pinned-350aabeee470/build/phase_snapshots/phase1_1796553977_phase2_1796555346/simple" \
+        "$PARENT_ROOT/simple/build/bootstrap/pinned-src/pinned-350aabeee470/build/phase_snapshots/phase1_1796553977_phase2_1796555346/simple"
+    do
+        if [ -x "$_s2" ]; then
+            STAGE2_CAND="$_s2"
+            break
+        fi
+    done
+fi
+
+if [ "$SELFTEST" -eq 1 ]; then
+    [ -f "$REPO_ROOT/test/05_perf/build_go_bun/carbon_offload_1024_perf_spec.spl" ] || {
+        printf 'error=missing_perf_spec\n' >&2
+        exit 1
+    }
+    [ -f "$REPO_ROOT/src/compiler/80.driver/driver_build/memory_qualification_receipt_v1.spl" ] || {
+        printf 'error=missing_qual_module\n' >&2
+        exit 1
+    }
+    printf 'bench_carbon_offload_1024_selftest=PASS modules=%s\n' "$MODULES"
+    exit 0
+fi
+
+[ -n "$PHASE1_BIN" ] && [ -x "$PHASE1_BIN" ] || {
+    printf 'error=phase1_binary_unavailable:%s\n' "${PHASE1_BIN:-unset}" >&2
+    exit 1
+}
+
+if [ -z "$OUT_PATH" ]; then
+    OUT_PATH="$REPO_ROOT/build/test-artifacts/05_perf/build_go_bun/offload_1024_qual_receipt.sdn"
+fi
+mkdir -p "$(dirname "$OUT_PATH")"
+
+TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/carbon-offload-bench-XXXXXX") || exit 1
+trap 'rm -rf "$TMP_DIR"' EXIT INT TERM
+
+(
+    cd "$TMP_DIR" && \
+    SIMPLE_REPO_ROOT="$REPO_ROOT" \
+    SIMPLE_LIB="$REPO_ROOT/src" \
+    SIMPLE_BINARY="${SIMPLE_BINARY:-$PHASE1_BIN}" \
+    SIMPLE_STAGE2_BIN="$STAGE2_CAND" \
+    SIMPLE_CACHE="$TMP_DIR/cache" \
+    XDG_CACHE_HOME="$TMP_DIR/xdg" \
+    SIMPLE_OFFLOAD_BENCH_MODULES="$MODULES" \
+    SIMPLE_OFFLOAD_QUAL_OUT="$OUT_PATH" \
+    "$PHASE1_BIN" test "$REPO_ROOT/test/05_perf/build_go_bun/carbon_offload_1024_perf_spec.spl" --no-session-daemon
+)
+RC=$?
+exit "$RC"
