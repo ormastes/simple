@@ -208,7 +208,10 @@ fn imported_container_and_typed_defaults_fill_and_non_constant_default_errors() 
         "class Lowering:\n    base: i64\n",
         "    me lower(x: i64, providers: [i64] = [], is_entry: bool = true, syms: [i64]? = nil, thunks: [i64] = [], k: i64 = 7) -> i64:\n        x\n",
         "fn fold(x: i64, items: [i64] = [], k: i64 = 7, flag: bool = true, limit: u64 = 16u64, seen: {text: bool} = {}, pair: (i64, i64) = (1, 2)) -> i64:\n    x\n",
-        "val LIMIT = 3\n",
+        // A literal `val` is a call-site constant (const_default_callsite_tests);
+        // one bound to a call is not.
+        "fn base_limit() -> i64:\n    3\n",
+        "val LIMIT = base_limit()\n",
         "fn needs_global(x: i64, limit: i64 = LIMIT) -> i64:\n    x\n",
     )).unwrap();
     let source = "use owner.{Lowering, fold}\nfn free_call() -> i64:\n    fold(1)\nfn method_call(low: Lowering) -> i64:\n    low.lower(2, [], false)\n";

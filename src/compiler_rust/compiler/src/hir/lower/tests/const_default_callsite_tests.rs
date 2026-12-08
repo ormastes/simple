@@ -277,34 +277,37 @@ fn unknown_or_payload_enum_variant_default_stays_rejected() {
     }
 }
 
-/// Caller HIR for `call`, with `head` declaring `mk` and its default.
-fn caller_hir(head: &str, ret: &str, call: &str) -> String {
-    lower_text(&format!("{head}fn caller() -> {ret}:\n    {call}\n")).unwrap_or_else(|e| panic!("{call}: {e}"))
+/// Caller body HIR for `call` (spans excluded), with `head` declaring `mk`.
+fn caller_body(head: &str, ret: &str, call: &str) -> String {
+    let text = lower_text(&format!("{head}fn caller() -> {ret}:\n    {call}\n")).unwrap_or_else(|e| panic!("{call}: {e}"));
+    let start = text.find("body:").expect("body field");
+    let end = text[start..].find(", visibility:").expect("visibility field") + start;
+    text[start..end].to_string()
 }
 
 /// A module-level `val` bound to a scalar literal is as constant as a
 /// `const`: an omitting call is filled exactly as if the literal had been
-/// passed explicitly. An integer annotation other than `i64` keeps its type
+/// passed explicitly. An integer annotation other than `i64` keeps its type:
+/// the slot is filled like the typed literal `268435456u64`
 /// (`read_only_file_view_open_v1`'s `address_space_budget: u64 =
 /// FILE_VIEW_DEFAULT_ADDRESS_SPACE_BUDGET_V1`, with
 /// `val FILE_VIEW_DEFAULT_ADDRESS_SPACE_BUDGET_V1: u64 = 268435456`).
-/// (seed_typed_val_default_not_callsite_constant_2026-12-09)
 #[test]
 fn typed_and_untyped_val_literal_defaults_fill_like_explicit_argument() {
     let cases = [
-        ("val B: u64 = 268435456\n", "u64", "268435456"),
+        ("val B: u64 = 268435456\n", "u64", "268435456u64"),
         ("val B = 7\n", "i64", "7"),
         ("val B: i64 = 7\n", "i64", "7"),
-        ("val B: i32 = 7\n", "i32", "7"),
-        ("val B: u8 = 255\n", "u8", "255"),
+        ("val B: i32 = 7\n", "i32", "7i32"),
+        ("val B: u8 = 255\n", "u8", "255u8"),
         ("val B: text = \"blocked\"\n", "text", "\"blocked\""),
-        ("const B: u64 = 5\n", "u64", "5"),
+        ("const B: u64 = 5\n", "u64", "5u64"),
     ];
     for (decl, ty, literal) in cases {
         let head = format!("{decl}\nfn mk(a: i64, b: {ty} = B) -> {ty}:\n    b\n");
-        let explicit = caller_hir(&head, ty, &format!("mk(1, {literal})"));
+        let explicit = caller_body(&head, ty, &format!("mk(1, {literal})"));
         for call in ["mk(1)", "mk(a: 1)"] {
-            let filled = caller_hir(&head, ty, call);
+            let filled = caller_body(&head, ty, call);
             assert_eq!(filled, explicit, "{decl} {call}: filled default must lower like the explicit argument");
         }
     }

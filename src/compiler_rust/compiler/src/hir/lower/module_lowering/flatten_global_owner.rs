@@ -24,7 +24,8 @@
 
 use std::collections::HashMap;
 
-use simple_parser::ast::{Expr, FStringPart, Node, Pattern, Type};
+use simple_parser::ast::{Expr, FStringPart, LetStmt, Mutability, Node, Pattern, StorageClass, Type};
+use simple_parser::NumericSuffix;
 use simple_parser::Module;
 
 use crate::interpreter::{flatten_owner_mangled_name, FLATTEN_GLOBAL_OWNER_MARKER_PREFIX};
@@ -106,8 +107,9 @@ fn declaration_owners(items: &[Node]) -> Vec<(usize, &str, Option<String>)> {
 }
 
 /// `(owner, name)` of every module-global declaration -> its initializer when
-/// the declaration is a `const` bound to a scalar literal, else `None`.
-/// A name one owner declares twice is `None` too (no single value to pick).
+/// the declaration is a `const`, or an immutable `val`, bound to a scalar
+/// literal, else `None`. A name one owner declares twice is `None` too (no
+/// single value to pick).
 pub(crate) type ConstLiteralCensus = HashMap<(Option<String>, String), Option<Expr>>;
 
 /// True when `value` is a scalar literal whose natural type agrees with the
@@ -135,13 +137,60 @@ fn scalar_literal_matches(value: &Expr, ty: Option<&Type>) -> bool {
     }
 }
 
+/// The literal a call site may inline for a global declared `: ty = value`:
+/// `value` itself when its natural type is the annotation, or, for a plain
+/// integer under a narrower or unsigned integer annotation (`: u64 = 268435456`),
+/// the same value as a typed literal (`268435456u64`) when it is in range, so
+/// the inlined literal keeps the declared type. Anything else is `None`.
+fn inlinable_literal(value: &Expr, ty: Option<&Type>) -> Option<Expr> {
+    if scalar_literal_matches(value, ty) {
+        return Some(value.clone());
+    }
+    let (Expr::Integer(v), Some(Type::Simple(name))) = (value, ty) else {
+        return None;
+    };
+    let (suffix, min, max) = match name.as_str() {
+        "i8" => (NumericSuffix::I8, i8::MIN as i64, i8::MAX as i64),
+        "i16" => (NumericSuffix::I16, i16::MIN as i64, i16::MAX as i64),
+        "i32" => (NumericSuffix::I32, i32::MIN as i64, i32::MAX as i64),
+        "u8" => (NumericSuffix::U8, 0, u8::MAX as i64),
+        "u16" => (NumericSuffix::U16, 0, u16::MAX as i64),
+        "u32" => (NumericSuffix::U32, 0, u32::MAX as i64),
+        "u64" => (NumericSuffix::U64, 0, i64::MAX),
+        _ => return None,
+    };
+    (min..=max).contains(v).then(|| Expr::TypedInteger(*v, suffix))
+}
+
+/// Literal of an immutable module `val NAME[: T] = <literal>`: a plain
+/// identifier binding (not `var`, ghost, suspend `~=`, or GPU-shared), whose
+/// annotation is on the statement or on a typed pattern.
+fn val_literal(l: &LetStmt) -> Option<Expr> {
+    if !matches!(l.mutability, Mutability::Immutable)
+        || l.is_ghost
+        || l.is_suspend
+        || !matches!(l.storage_class, StorageClass::Auto)
+    {
+        return None;
+    }
+    let ty = match &l.pattern {
+        Pattern::Identifier(_) => l.ty.as_ref(),
+        Pattern::Typed { pattern, ty } if matches!(pattern.as_ref(), Pattern::Identifier(_)) && l.ty.is_none() => {
+            Some(ty)
+        }
+        _ => return None,
+    };
+    inlinable_literal(l.value.as_ref()?, ty)
+}
+
 /// Census of literal consts per owner. Must run on the module BEFORE
 /// `module_with_owner_qualified_globals` renames colliding declarations.
 pub(crate) fn const_literal_census(items: &[Node]) -> ConstLiteralCensus {
     let mut census = ConstLiteralCensus::new();
     for (index, name, owner) in declaration_owners(items) {
         let literal = match &items[index] {
-            Node::Const(c) if scalar_literal_matches(&c.value, c.ty.as_ref()) => Some(c.value.clone()),
+            Node::Const(c) => inlinable_literal(&c.value, c.ty.as_ref()),
+            Node::Let(l) => val_literal(l),
             _ => None,
         };
         census
@@ -154,7 +203,7 @@ pub(crate) fn const_literal_census(items: &[Node]) -> ConstLiteralCensus {
 
 /// Defaults of an IMPORTED callable's `params` (free function, or a method's
 /// user parameters) as an omitting call site may lower them. A default that is
-/// a bare name of a scalar-literal `const` declared by the callable's own file
+/// a bare name of a scalar-literal `const` (or immutable `val`) declared by the callable's own file
 /// (`own_consts`, the census of `items`) is replaced by that literal, so the
 /// slot takes the value the CALLEE's scope gives the name. A sibling parameter
 /// or a function of that name shadows the const; a non-literal or duplicated
