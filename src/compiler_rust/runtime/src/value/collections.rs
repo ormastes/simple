@@ -198,7 +198,8 @@ impl SessionHeap {
     /// groups them by registry shard, a fixed function of the address, so the
     /// whole free order is a function of the set of addresses alone. It is
     /// also faster than hash order: ending a session of 1 M live arrays took
-    /// ~375 ms in hash order and ~138 ms sorted, the sort itself ~10 ms
+    /// ~375 ms in hash order and ~138 ms sorted. Sorting 1 M shuffled
+    /// addresses alone takes 11-17 ms (median ~14 ms, 9 reps, 2026-12-09)
     /// (tests/session_heap_end_sweep_timing.rs, `session_end_sweep_timing`).
     fn take_owned_objects(&mut self) -> Vec<RuntimeValue> {
         let mut addrs: Vec<usize> = std::mem::take(&mut self.owned).into_iter().collect();
@@ -11850,11 +11851,12 @@ mod transient_scope_stale_entry_tests {
         assert!(rt_transient_array_scope_end());
     }
 
-    /// Session end must free in a reproducible order: ascending address,
-    /// not the per-process-seeded hash-set order. Freed-object bookkeeping
-    /// is pinned by tests/session_heap_freed_object_bytes.rs (net bytes).
+    /// `take_owned_objects` returns exactly the live session objects in
+    /// ascending address order, not the per-process-seeded hash-set order;
+    /// session end frees them in that order. Freed-object bookkeeping is
+    /// pinned by tests/session_heap_freed_object_bytes.rs (net bytes).
     #[test]
-    fn session_end_frees_in_address_order() {
+    fn take_owned_objects_returns_ascending_addresses() {
         let session = rt_session_heap_begin();
         assert_ne!(session, 0);
         let live: Vec<RuntimeValue> = (0..512).map(|_| rt_array_new(4)).collect();
