@@ -1,0 +1,129 @@
+# reason: design sections 6/7 fix i64 incarnation/cursor/timestamp signatures.
+#![allow(primitive_api)]
+# Debug broker owner PROCESS loop (cross-process broker, design sections 6-7).
+# The pure request core is owner.spl; this file is the shell around it: claim the
+# daemon lock, publish state (incarnation, sid counter, session records, registry entry),
+# then serve the file-IPC spool. Lockless: the only exclusion is the SDK's exclusive-create
+# PID lock; every publish is temp+rename (file_atomic_write).
+use std.daemon_sdk.types.{DaemonConfig}
+use std.daemon_sdk.protocol.{read_daemon_requests, write_daemon_response, acknowledge_processed_requests}
+use std.io_runtime.{file_exists, file_delete, read_file_text, dir_list_or_empty, mkdir_p, getpid, thread_sleep, time_now_unix_micros, time_now_monotonic_ms}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
+use app.debug_broker.state.{SessionRecordV1, record_encode, record_decode}
+use app.debug_broker.protocol_v1.{reply_encode}
+use app.debug_broker.owner.{BrokerOwnerV1, OwnerStepBV1, owner_start, owner_handle_raw_b}
+use app.debug_broker.backend.{BrokerBackendV1}
+use app.debug_broker.transport.{OwnerHealthV1, broker_config, broker_prepare_dirs, broker_owner_claim, broker_owner_release, broker_read_incarnation, broker_dir}
+use app.debug_broker.registry.{DaemonRecordV1, registry_publish}
+
+# What a client does with the owner health it observed. Only a proven-Absent owner is
+# replaced; a failed ping with a live lock holder is never authority to replace it.
+pub fn owner_plan_v1(h: OwnerHealthV1) -> text:
+    match h:
+        case OwnerHealthV1.Live(_): "use"
+        case OwnerHealthV1.Absent: "spawn"
+        case OwnerHealthV1.Unresponsive(_, _, _): "refuse"
+
+fn state_dir(cfg: DaemonConfig) -> text:
+    val i = cfg.lock_path.last_index_of("/")
+    if i < 0:
+        return "."
+    cfg.lock_path.substring(0, i)
+
+fn record_file_text(r: SessionRecordV1) -> text:
+    val f = record_encode(r)
+    var lines: [text] = []
+    for k in f.keys():
+        lines.push("{k}={f[k] ?? ""}")
+    lines.join("\n") + "\n"
+
+fn record_from_file(raw: text) -> Option<SessionRecordV1>:
+    var f: {text: text} = {}
+    for line in raw.split("\n"):
+        if not line.contains("="):
+            continue
+        val parts = line.split("=")
+        var value = parts[1]
+        var i = 2
+        while i < parts.len():
+            value = "{value}={parts[i]}"
+            i = i + 1
+        f[parts[0]] = value
+    match record_decode(f):
+        case Ok(r): Some(r)
+        case Err(_): None
+
+# Persist incarnation, the next sid counter and every session record. Counter and
+# records are published BEFORE any reply that names them is written.
+pub fn owner_publish_state(cfg: DaemonConfig, o: BrokerOwnerV1) -> bool:
+    val d = state_dir(cfg)
+    mkdir_p("{d}/sessions")
+    var ok = file_atomic_write("{d}/incarnation", "{o.incarnation}")
+    ok = ok and file_atomic_write("{d}/sid_counter", "{o.sid_counter}")
+    for r in o.records:
+        ok = ok and file_atomic_write("{d}/sessions/{r.id.sid}.sdn", record_file_text(r))
+    ok
+
+# Start-of-process state: bump the persisted incarnation, mark every prior record Lost.
+pub fn owner_load_state(cfg: DaemonConfig, daemon: text, now: i64) -> BrokerOwnerV1:
+    val d = state_dir(cfg)
+    var counter = 0
+    if file_exists("{d}/sid_counter"):
+        counter = read_file_text("{d}/sid_counter").trim().to_i64() ?? 0
+    var prior: [SessionRecordV1] = []
+    for name in dir_list_or_empty("{d}/sessions"):
+        if name.ends_with(".sdn"):
+            match record_from_file(read_file_text("{d}/sessions/{name}")):
+                case Some(r): prior.push(r)
+                case None: pass
+    owner_start(daemon, broker_read_incarnation(cfg), counter, prior, now, 256, 1)
+
+pub struct OwnerServeV1<B>:
+    owner: BrokerOwnerV1
+    backend: B
+    handled: i64
+
+# One poll: read the spool, answer each request through the pure core, publish state, write
+# the response, then acknowledge. A request is acknowledged only after its reply is
+# published; a failed publish stops the cycle and leaves the request for the next owner
+# (the ledger replays the recorded reply for a repeated id).
+pub fn owner_serve_cycle<B: BrokerBackendV1>(cfg: DaemonConfig, owner: BrokerOwnerV1, backend: B, now: i64) -> OwnerServeV1<B>:
+    var cur = owner
+    var be = backend
+    var done: [text] = []
+    for d in read_daemon_requests(cfg.request_dir):
+        val step = owner_handle_raw_b(cur, be, d, now)
+        cur = step.owner
+        be = step.backend
+        owner_publish_state(cfg, cur)
+        if not write_daemon_response(reply_encode(step.reply), cfg.response_dir):
+            break
+        done.push(d.id)
+    acknowledge_processed_requests(cfg.request_dir, done)
+    OwnerServeV1(owner: cur, backend: be, handled: done.len())
+
+# Process entry body: claim, publish, serve until `<root>/<daemon>/stop` appears.
+pub fn broker_owner_serve<B: BrokerBackendV1>(root: text, daemon: text, backend: B) -> bool:
+    val base = broker_config(root, daemon)
+    val cfg = DaemonConfig(lock_path: base.lock_path, request_dir: base.request_dir, response_dir: base.response_dir,
+        poll_interval_ms: 100, request_timeout_ms: base.request_timeout_ms, max_concurrent: base.max_concurrent)
+    broker_prepare_dirs(cfg)
+    val receipt = broker_owner_claim(cfg)
+    if not receipt.acquired:
+        return false
+    val stop = "{broker_dir(root, daemon)}/stop"
+    if file_exists(stop):
+        file_delete(stop)
+    var owner = owner_load_state(cfg, daemon, time_now_monotonic_ms())
+    owner_publish_state(cfg, owner)
+    registry_publish(root, DaemonRecordV1(name: daemon, endpoint_dir: broker_dir(root, daemon), pid: getpid(),
+        incarnation: owner.incarnation, started_at: time_now_unix_micros()))
+    var be = backend
+    while not file_exists(stop):
+        val c = owner_serve_cycle(cfg, owner, be, time_now_monotonic_ms())
+        owner = c.owner
+        be = c.backend
+        if c.handled == 0:
+            thread_sleep(cfg.poll_interval_ms)
+    broker_owner_release(receipt)
+    true
