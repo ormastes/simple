@@ -41,6 +41,7 @@ pub fn driver_preclosed_source_aliases_v1(sources: [SourceFile],
     driver_entry_sync_resolver_cwd_v1()
     val snapshot = _driver_physical_source_key_strict_v1(snapshot_root)
     if snapshot == "": return Err("PRECLOSED_ALIAS_SNAPSHOT_INVALID")
+    val snapshot_prefix = snapshot + "/"
     var physical_rows: Dict<text, i64> = {}
     var physical_order: [i64] = []
     var name_owners: Dict<text, text> = {}
@@ -48,7 +49,7 @@ pub fn driver_preclosed_source_aliases_v1(sources: [SourceFile],
     while index < sources.len():
         val source = sources[index]
         val physical = _driver_physical_source_key_strict_v1(source.path)
-        if physical == "" or not physical.starts_with(snapshot + "/"):
+        if physical == "" or not physical.starts_with(snapshot_prefix):
             return Err("PRECLOSED_ALIAS_SOURCE_OUTSIDE_SNAPSHOT: " + source.path)
         if physical_rows.contains_key(physical):
             val prior = sources[physical_rows[physical]]
@@ -66,7 +67,10 @@ pub fn driver_preclosed_source_aliases_v1(sources: [SourceFile],
     var result: [SourceFile] = []
     for original in sources:
         result = result.push(original)
-    var seen_imports: Dict<text, text> = {}
+    # Hoist the env + ledger check out of the per-file / per-miss loops so
+    # sosix_env_get_nullable does not widen and retain ~31 KiB per lookup.
+    val allow_scope = (sosix_env_get_nullable("SIMPLE_HIR_CFG_SELECT") ?? "") != "1" and
+        not driver_closure_attribution_ledger_active_v1()
     var resolved_physical_by_key: Dict<text, text> = {}
     for source_index in physical_order:
         val source = sources[source_index]
@@ -75,7 +79,7 @@ pub fn driver_preclosed_source_aliases_v1(sources: [SourceFile],
             source.module_name[0:source.module_name.len() - 9]
         else: source.module_name
         val effective_family = if library_mode != "": library_mode_effective_family_v1(library_mode, source.module_name) else: ""
-        for spec in driver_closure_import_specs_from_source_v1(source.path, source.content):
+        for spec in _driver_preclosed_import_specs_scoped_v1(source.path, source.content, allow_scope):
             val authored_alias = if spec.starts_with(".") and not spec.starts_with(".."):
                 importer_module + spec
             else: spec
@@ -91,11 +95,10 @@ pub fn driver_preclosed_source_aliases_v1(sources: [SourceFile],
                         return Err("PRECLOSED_ALIAS_IMPORT_MISSING: " + source.path + "|" + spec)
                     continue
                 physical = cached
-                owner = cached
             else:
                 _g_preclosed_alias_resolutions = _g_preclosed_alias_resolutions + 1
-                val answer = driver_preclosed_alias_resolve_miss_v1(spec, source_roots, importer_dir,
-                    library_mode, source.module_name, source.path, sources, physical_rows)
+                val answer = _driver_preclosed_alias_resolve_miss_scoped_v1(spec, source_roots, importer_dir,
+                    library_mode, source.module_name, source.path, sources, physical_rows, allow_scope)
                 val kind = answer[0]
                 if kind == PRECLOSED_ALIAS_MISS_ERROR_V1:
                     return Err(answer[1])
@@ -107,15 +110,11 @@ pub fn driver_preclosed_source_aliases_v1(sources: [SourceFile],
                     continue
                 physical = answer[1]
                 owner = answer[2]
-                if physical != "" and physical.starts_with(snapshot + "/") and physical_rows.contains_key(physical):
+                if physical != "" and physical.starts_with(snapshot_prefix) and physical_rows.contains_key(physical):
                     resolved_physical_by_key[memo_key] = physical
-            if physical == "" or not physical.starts_with(snapshot + "/") or
-                    not physical_rows.contains_key(physical):
-                return Err("PRECLOSED_ALIAS_PROVIDER_NOT_ADMITTED: " + source.path + "|" + spec + "|" + owner)
-            val binding = importer_dir + "|" + alias
-            if seen_imports.contains_key(binding) and seen_imports[binding] != physical:
-                return Err("PRECLOSED_ALIAS_IMPORTER_CONFLICT: " + source.path + "|" + spec + "|" + seen_imports[binding] + "|" + physical)
-            seen_imports[binding] = physical
+                elif physical == "" or not physical.starts_with(snapshot_prefix) or
+                        not physical_rows.contains_key(physical):
+                    return Err("PRECLOSED_ALIAS_PROVIDER_NOT_ADMITTED: " + source.path + "|" + spec + "|" + owner)
             if name_owners.contains_key(alias):
                 if name_owners[alias] != physical:
                     return Err("PRECLOSED_ALIAS_OWNER_CONFLICT: " + source.path + "|" + spec + "|" + name_owners[alias] + "|" + physical)
@@ -125,6 +124,11 @@ pub fn driver_preclosed_source_aliases_v1(sources: [SourceFile],
                 authored_path: admitted.authored_path, content: admitted.content,
                 module_name: alias))
             name_owners[alias] = physical
+    physical_rows = {}
+    physical_order = []
+    name_owners = {}
+    resolved_physical_by_key = {}
+    driver_entry_resolver_cache_release_v1()
     Ok(result)
 
 pub const PRECLOSED_ALIAS_MISS_FOUND_V1: text = "found"
@@ -143,10 +147,32 @@ pub const PRECLOSED_ALIAS_MISS_ERROR_V1: text = "error"
 # Runs unscoped when a scope is already open, when SIMPLE_HIR_CFG_SELECT=1
 # (the preprocessor memo then stores scope-owned text in a process dict),
 # or while the closure attribution ledger records resolutions.
+fn _driver_preclosed_import_specs_scoped_v1(path: text, content: text, allow_scope: bool) -> [text]:
+    val scoped = allow_scope and transient_array_scope_state_v1() == 0 and transient_scope_begin()
+    val specs = driver_closure_import_specs_from_source_v1(path, content)
+    if not scoped:
+        return specs
+    if not transient_scope_pause(): panic("preclosed import specs scratch pause failed")
+    var owned = false
+    unsafe(capabilities: [ffi]):
+        owned = rt_transient_heap_promote(specs)
+    if not transient_scope_end(): panic("preclosed import specs scratch end failed")
+    if owned:
+        return specs
+    driver_closure_import_specs_from_source_v1(path, content)
+
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in driver_preclosed_alias_resolve_miss_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 pub fn driver_preclosed_alias_resolve_miss_v1(spec: text, source_roots: [text],
         importer_dir: text, library_mode: text, module_name: text, source_path: text,
         sources: [SourceFile], physical_rows: Dict<text, i64>) -> [text]:
+    val allow_scope = (sosix_env_get_nullable("SIMPLE_HIR_CFG_SELECT") ?? "") != "1" and
+        not driver_closure_attribution_ledger_active_v1()
+    _driver_preclosed_alias_resolve_miss_scoped_v1(spec, source_roots,
+        importer_dir, library_mode, module_name, source_path, sources, physical_rows, allow_scope)
+
+fn _driver_preclosed_alias_resolve_miss_scoped_v1(spec: text, source_roots: [text],
+        importer_dir: text, library_mode: text, module_name: text, source_path: text,
+        sources: [SourceFile], physical_rows: Dict<text, i64>, allow_scope: bool) -> [text]:
     # These process caches survive the scope; fill them before scratch so a
     # first use inside it cannot leave them holding released text.
     # Only outside a scope: a fill inside a caller's scope would be released.
@@ -155,8 +181,7 @@ pub fn driver_preclosed_alias_resolve_miss_v1(spec: text, source_roots: [text],
         val _arch = cfg_eval_key_value("arch", "x86_64")
         _g_preclosed_alias_caches_warm = true
     val scoped = transient_array_scope_state_v1() == 0 and
-        (sosix_env_get_nullable("SIMPLE_HIR_CFG_SELECT") ?? "") != "1" and
-        not driver_closure_attribution_ledger_active_v1() and
+        allow_scope and
         transient_scope_begin()
     val answer = _driver_preclosed_alias_resolve_miss_body_v1(spec, source_roots,
         importer_dir, library_mode, module_name, source_path, sources, physical_rows)
@@ -196,8 +221,9 @@ fn _driver_preclosed_alias_resolve_miss_body_v1(spec: text, source_roots: [text]
             selected_path.ends_with("/" + spelled + "/__init__.spl") or
             selected_path.ends_with("/" + spelled + "/mod.spl")
         if selected_phys != "" and physical_rows.contains_key(selected_phys):
-            val sel_src = sources[physical_rows[selected_phys]]
-            if at_own_path or driver_file_natively_owns_in_memory_v1(selected_path, sel_src.content, spec):
+            if at_own_path:
+                physical = selected_phys
+            elif driver_file_natively_owns_in_memory_v1(selected_path, sources[physical_rows[selected_phys]].content, spec):
                 physical = selected_phys
             else:
                 val native_cand = _driver_resolve_entry_import(spec, importer_dir)

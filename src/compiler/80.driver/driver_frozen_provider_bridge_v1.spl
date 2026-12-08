@@ -9,12 +9,16 @@
 # `(artifact_id, provider_id, generation, table_kind, ordinal)` reference into the
 # single shared provider generation instead of replicating provider symbol tables.
 
-use std.common.crypto.sha256.{sha256_text}
+use std.common.crypto.sha256.{sha256_text, sha256_stream_v1_new}
 use std.common.text_bytes.{text_to_utf8_bytes, bytes_to_text, utf8_bytes_valid}
-use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded_bytes}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded_bytes, file_is_regular_no_follow}
 use std.nogc_sync_mut.io.process_ops.{eprint}
 use std.nogc_sync_mut.io.read_only_file_view.{
-    PersistentMappedFileViewV1, ReadOnlyFileViewErrorV1}
+    PersistentMappedFileViewV1, ReadOnlyFileViewErrorV1,
+    read_only_file_view_map_ro_open_v1, read_only_file_view_map_ro_size_v1,
+    read_only_file_view_map_ro_read_slice_v1, read_only_file_view_map_ro_read_u32_le_v1,
+    read_only_file_view_map_ro_close_v1
+}
 use compiler.hir.hir_types.{HirModule, HirImport, HirImportItem}
 use compiler.hir.hir_definitions.{HirFunction, HirStruct, HirClass, HirEnum, HirTrait, HirConst}
 use compiler.hir.frozen_provider_mmap_v1.{
@@ -24,12 +28,13 @@ use compiler.hir.frozen_provider_mmap_v1.{
     frozen_provider_mmap_detach_v1}
 use compiler.hir.frozen_provider_mmap_live_port_v1.{frozen_provider_mmap_port_live_v1}
 use compiler.hir.frozen_provider_table_v1.{
+    FPT_HEADER_BYTES_V1, FPT_ROW_BYTES_V1, FPT_TRAILER_DIGEST_BYTES_V1, FPT_VERSION_V1,
     FPT_DECL_FN, FPT_DECL_STRUCT, FPT_DECL_CLASS, FPT_DECL_ENUM,
     FPT_DECL_TRAIT, FPT_DECL_CONST, FPT_DECL_EXTERN_FN,
     FPT_TABLE_DECL, FPT_MAX_ARTIFACT_BYTES_V1,
     FPT2_TYPE_PRIM, FPT2_TYPE_FN, FPT2_TYPE_STRUCT, FPT2_TYPE_ENUM,
     FPT2_LAYOUT_FIELD, FPT2_LAYOUT_VARIANT, FPT2_LAYOUT_VTABLE_SLOT, FPT2_LAYOUT_HEADER,
-    ProviderDeclInputV1, ProviderDeclRefV1,
+    ProviderDeclInputV1, ProviderDeclRefV1, FrozenProviderDeclRowV1,
     Fpt2TypeNodeInputV1, Fpt2LayoutNodeInputV1, Fpt2DeclInputV1, Fpt2ModuleInputV1,
     Fpt2ResolvedDeclV1,
     FrozenProviderBuilderV1, FrozenProviderArtifactV1,
@@ -37,6 +42,7 @@ use compiler.hir.frozen_provider_table_v1.{
     frozen_provider_builder_new_v1, frozen_provider_builder_add_v1,
     frozen_provider_seal_v1, frozen_provider_publish_v1,
     frozen_provider_evict_unpinned_mmap_v1,
+    frozen_provider_decode_validated_v1,
     frozen_provider_overlay_new_v1, frozen_provider_overlay_bind_v1,
     frozen_provider_decl_ref_v1,
     frozen_provider_fpt2_encode_pack_v1, frozen_provider_fpt2_decode_validated_v1,
@@ -1081,3 +1087,544 @@ pub fn driver_frozen_provider_evict_mmap_v1(
     keep_latest_only: bool
 ) -> FrozenProviderStoreV1:
     frozen_provider_evict_unpinned_mmap_v1(store, frozen_provider_mmap_port_live_v1(), keep_latest_only)
+
+val DFP_FPT_MAGIC_LE_V1: i64 = 827609158          # 0x31545046 ("FPT1" LE)
+val DFP_FPT_LAYOUT_TAG_V1: i64 = 17039873        # 0x01040201
+val DFP_FPT_MAX_ARTIFACT_BYTES_V1: i64 = 268435456
+val DFP_FPT_STREAM_CHUNK_BYTES_V1: i64 = 65536
+val DFP_FPT_FLAG_INLINE: i64 = 2
+
+# reason: FPT1 binary header integer offset/length layout fields
+@allow(primitive_api)
+pub struct DriverMappedFptHeaderV1:
+    row_count: i64
+    provider_id_off: i64
+    provider_id_len: i64
+    variant_off: i64
+    variant_len: i64
+    string_pool_offset: i64
+    string_pool_len: i64
+    body_section_offset: i64
+    body_section_len: i64
+    generation: i64
+    total_bytes: i64
+
+# reason: mapped FPT1 load status flags and decoded artifact
+@allow(primitive_api)
+pub struct DriverMappedProviderResultV1:
+    ok: bool
+    error: text
+    used_mapped_view: bool
+    used_fallback: bool
+    artifact: FrozenProviderArtifactV1
+
+fn _dfp_empty_mapped_header() -> DriverMappedFptHeaderV1:
+    DriverMappedFptHeaderV1(
+        row_count: 0,
+        provider_id_off: 0,
+        provider_id_len: 0,
+        variant_off: 0,
+        variant_len: 0,
+        string_pool_offset: 0,
+        string_pool_len: 0,
+        body_section_offset: 0,
+        body_section_len: 0,
+        generation: 0,
+        total_bytes: 0
+    )
+
+fn _dfp_lower_win_drive(s: text) -> text:
+    if s.byte_len() >= 2 and (s.byte_at(1) as i64) == 58:
+        val c0 = s.byte_at(0) as i64
+        if c0 >= 65 and c0 <= 90:
+            return s.substring(0, 1).lower() + s.substring(1)
+    s
+
+fn _dfp_normalize_path(p: text) -> text:
+    var norm = _dfp_lower_win_drive(p.replace("\\", "/"))
+    while norm.byte_len() > 1 and norm.ends_with("/"):
+        if norm.byte_len() == 3 and norm.substring(1, 3) == ":/":
+            break
+        norm = norm.substring(0, norm.byte_len() - 1)
+    norm
+
+fn _dfp_path_within_root(snapshot_root: text, file_path: text) -> bool:
+    if file_path == "":
+        return false
+    val norm_path = _dfp_normalize_path(file_path)
+    for seg in norm_path.split("/"):
+        if seg == "." or seg == "..":
+            return false
+    if snapshot_root == "":
+        return true
+    val norm_root = _dfp_normalize_path(snapshot_root)
+    val is_rel = (not norm_path.starts_with("/")) and (not norm_path.contains(":"))
+    if is_rel:
+        return true
+    if norm_root == "/":
+        return norm_path.starts_with("/") and norm_path.byte_len() > 1
+    if norm_root.ends_with(":/"):
+        return norm_path.starts_with(norm_root) and norm_path.byte_len() > norm_root.byte_len()
+    norm_path.starts_with(norm_root + "/")
+
+fn _dfp_split_root_and_rel(snapshot_root: text, file_path: text) -> (text, text):
+    val norm_path = _dfp_normalize_path(file_path)
+    if snapshot_root != "":
+        val norm_root = _dfp_normalize_path(snapshot_root)
+        if norm_root == "/" and norm_path.starts_with("/"):
+            return ("/", norm_path.substring(1))
+        if norm_root.ends_with(":/") and norm_path.starts_with(norm_root):
+            return (norm_root, norm_path.substring(norm_root.byte_len()))
+        if norm_path.starts_with(norm_root + "/"):
+            return (norm_root, norm_path.substring(norm_root.byte_len() + 1))
+        return (norm_root, norm_path)
+    val last_slash = norm_path.last_index_of("/")
+    if last_slash < 0:
+        return (".", norm_path)
+    if last_slash == 0:
+        return ("/", norm_path.substring(1))
+    if last_slash == 2 and norm_path.byte_len() > 3 and norm_path.substring(1, 3) == ":/":
+        return (norm_path.substring(0, 3), norm_path.substring(3))
+    (norm_path.substring(0, last_slash), norm_path.substring(last_slash + 1))
+
+fn _dfp_range_valid(total_len: i64, offset: i64, length: i64) -> bool:
+    if offset < 0 or length < 0 or total_len < 0:
+        return false
+    if offset > total_len or length > total_len:
+        return false
+    offset + length <= total_len
+
+fn _dfp_kind_valid(kind: i64) -> bool:
+    kind >= FPT_DECL_FN and kind <= FPT_DECL_EXTERN_FN
+
+fn _dfp_digest_valid(hex: text) -> bool:
+    if hex.byte_len() != 64:
+        return false
+    var i = 0
+    while i < 64:
+        val c = hex.byte_at(i) as i64
+        if not ((c >= 48 and c <= 57) or (c >= 97 and c <= 102)):
+            return false
+        i = i + 1
+    true
+
+fn _dfp_map_error_label(err: ReadOnlyFileViewErrorV1) -> text:
+    match err:
+        case ReadOnlyFileViewErrorV1.cancelled: "file-view-cancelled"
+        case ReadOnlyFileViewErrorV1.invalid_range: "file-view-invalid-range"
+        case ReadOnlyFileViewErrorV1.path_outside_snapshot: "path-outside-snapshot"
+        case ReadOnlyFileViewErrorV1.symlink_or_non_regular: "symlink-or-non-regular"
+        case ReadOnlyFileViewErrorV1.open_failed: "file-view-open-failed"
+        case ReadOnlyFileViewErrorV1.mapping_unsupported: "file-view-mapping-unsupported"
+        case ReadOnlyFileViewErrorV1.mapping_failed: "file-view-mapping-failed"
+        case ReadOnlyFileViewErrorV1.short_read: "file-view-short-read"
+        case ReadOnlyFileViewErrorV1.identity_changed: "file-view-identity-changed"
+        case ReadOnlyFileViewErrorV1.closed: "file-view-closed"
+
+fn _dfp_map_error_allows_fallback(err: ReadOnlyFileViewErrorV1) -> bool:
+    match err:
+        case ReadOnlyFileViewErrorV1.mapping_unsupported: true
+        case ReadOnlyFileViewErrorV1.mapping_failed: true
+        case ReadOnlyFileViewErrorV1.open_failed: true
+        case ReadOnlyFileViewErrorV1.short_read: true
+        case ReadOnlyFileViewErrorV1.closed: true
+        case _: false
+
+fn _dfp_map_read_u32(view: PersistentMappedFileViewV1, offset: i64) -> Result<i64, text>:
+    if offset < 0:
+        return Err("mapped-negative-offset")
+    match read_only_file_view_map_ro_read_u32_le_v1(view, offset as u64):
+        case Ok(v): Ok(v)
+        case Err(e): Err(_dfp_map_error_label(e))
+
+fn _dfp_map_read_slice(view: PersistentMappedFileViewV1, offset: i64, length: i64) -> Result<[u8], text>:
+    if offset < 0 or length < 0:
+        return Err("mapped-negative-slice")
+    if length == 0:
+        return Ok([])
+    match read_only_file_view_map_ro_read_slice_v1(view, offset as u64, length as u64):
+        case Ok(bytes): Ok(bytes)
+        case Err(e): Err(_dfp_map_error_label(e))
+
+fn _dfp_map_decode_utf8_range(
+    view: PersistentMappedFileViewV1,
+    section_off: i64,
+    section_len: i64,
+    rel_off: i64,
+    length: i64
+) -> Result<text, text>:
+    if not _dfp_range_valid(section_len, rel_off, length):
+        return Err("string-range-out-of-bounds")
+    val slice_r = _dfp_map_read_slice(view, section_off + rel_off, length)
+    if slice_r.is_err():
+        return Err(slice_r.unwrap_err())
+    val slice = slice_r.unwrap()
+    if not utf8_bytes_valid(slice):
+        return Err("invalid-utf8-span")
+    Ok(bytes_to_text(slice))
+
+fn _dfp_map_validate_header(view: PersistentMappedFileViewV1) -> Result<DriverMappedFptHeaderV1, text>:
+    val total_size = read_only_file_view_map_ro_size_v1(view)
+    if total_size < FPT_HEADER_BYTES_V1 + FPT_TRAILER_DIGEST_BYTES_V1:
+        return Err("truncated-header")
+    if total_size > DFP_FPT_MAX_ARTIFACT_BYTES_V1:
+        return Err("oversized-artifact")
+    val magic_r = _dfp_map_read_u32(view, 0)
+    if magic_r.is_err(): return Err(magic_r.unwrap_err())
+    if magic_r.unwrap() != DFP_FPT_MAGIC_LE_V1:
+        return Err("invalid-magic")
+    val version_r = _dfp_map_read_u32(view, 4)
+    if version_r.is_err(): return Err(version_r.unwrap_err())
+    if version_r.unwrap() != FPT_VERSION_V1:
+        return Err("unsupported-version")
+    val layout_r = _dfp_map_read_u32(view, 8)
+    if layout_r.is_err(): return Err(layout_r.unwrap_err())
+    if layout_r.unwrap() != DFP_FPT_LAYOUT_TAG_V1:
+        return Err("unsupported-layout-tag")
+    val row_count_r = _dfp_map_read_u32(view, 12)
+    val prov_off_r = _dfp_map_read_u32(view, 16)
+    val prov_len_r = _dfp_map_read_u32(view, 20)
+    val var_off_r = _dfp_map_read_u32(view, 24)
+    val var_len_r = _dfp_map_read_u32(view, 28)
+    val str_off_r = _dfp_map_read_u32(view, 32)
+    val str_len_r = _dfp_map_read_u32(view, 36)
+    val body_off_r = _dfp_map_read_u32(view, 40)
+    val body_len_r = _dfp_map_read_u32(view, 44)
+    val gen_r = _dfp_map_read_u32(view, 48)
+    if (row_count_r.is_err() or prov_off_r.is_err() or prov_len_r.is_err() or
+            var_off_r.is_err() or var_len_r.is_err() or str_off_r.is_err() or
+            str_len_r.is_err() or body_off_r.is_err() or body_len_r.is_err() or gen_r.is_err()):
+        return Err("header-read-failed")
+    val row_count = row_count_r.unwrap()
+    val prov_off = prov_off_r.unwrap()
+    val prov_len = prov_len_r.unwrap()
+    val var_off = var_off_r.unwrap()
+    val var_len = var_len_r.unwrap()
+    val string_pool_offset = str_off_r.unwrap()
+    val string_pool_len = str_len_r.unwrap()
+    val body_section_offset = body_off_r.unwrap()
+    val body_section_len = body_len_r.unwrap()
+    val generation = gen_r.unwrap()
+    if generation <= 0 or row_count < 0:
+        return Err("invalid-header-counts")
+    val expected_str_off = FPT_HEADER_BYTES_V1 + row_count * FPT_ROW_BYTES_V1
+    if string_pool_offset != expected_str_off:
+        return Err("string-pool-offset-mismatch")
+    val expected_body_off = string_pool_offset + string_pool_len
+    if body_section_offset != expected_body_off:
+        return Err("body-section-offset-mismatch")
+    val expected_total = body_section_offset + body_section_len + FPT_TRAILER_DIGEST_BYTES_V1
+    if total_size != expected_total:
+        return Err("total-length-mismatch")
+    if not _dfp_range_valid(string_pool_len, prov_off, prov_len):
+        return Err("provider-id-range-out-of-bounds")
+    if not _dfp_range_valid(string_pool_len, var_off, var_len):
+        return Err("variant-range-out-of-bounds")
+    Ok(DriverMappedFptHeaderV1(
+        row_count: row_count,
+        provider_id_off: prov_off,
+        provider_id_len: prov_len,
+        variant_off: var_off,
+        variant_len: var_len,
+        string_pool_offset: string_pool_offset,
+        string_pool_len: string_pool_len,
+        body_section_offset: body_section_offset,
+        body_section_len: body_section_len,
+        generation: generation,
+        total_bytes: total_size
+    ))
+
+fn _dfp_map_verify_trailer_streaming(view: PersistentMappedFileViewV1, payload_end: i64) -> Result<text, text>:
+    val trailer_r = _dfp_map_read_slice(view, payload_end, FPT_TRAILER_DIGEST_BYTES_V1)
+    if trailer_r.is_err():
+        return Err(trailer_r.unwrap_err())
+    val trailer_bytes = trailer_r.unwrap()
+    if not utf8_bytes_valid(trailer_bytes):
+        return Err("invalid-digest-trailer")
+    val claimed_digest = bytes_to_text(trailer_bytes)
+    if not _dfp_digest_valid(claimed_digest):
+        return Err("malformed-digest-trailer")
+    var hasher = sha256_stream_v1_new()
+    var offset: i64 = 0
+    while offset < payload_end:
+        val rem = payload_end - offset
+        val chunk_len = if rem > DFP_FPT_STREAM_CHUNK_BYTES_V1: DFP_FPT_STREAM_CHUNK_BYTES_V1 else: rem
+        val chunk_r = _dfp_map_read_slice(view, offset, chunk_len)
+        if chunk_r.is_err():
+            return Err(chunk_r.unwrap_err())
+        if not hasher.update(chunk_r.unwrap()):
+            return Err("stream-digest-update-failed")
+        offset = offset + chunk_len
+    val actual_opt = hasher.finish_hex()
+    if actual_opt.is_none():
+        return Err("stream-digest-finish-failed")
+    if actual_opt.unwrap() != claimed_digest:
+        return Err("content-digest-mismatch")
+    Ok(claimed_digest)
+
+fn _dfp_map_decode_artifact_from_view(
+    view: PersistentMappedFileViewV1,
+    backing_path: text
+) -> Result<FrozenProviderArtifactV1, text>:
+    val hdr_r = _dfp_map_validate_header(view)
+    if hdr_r.is_err():
+        return Err(hdr_r.unwrap_err())
+    val hdr = hdr_r.unwrap()
+    val payload_end = hdr.body_section_offset + hdr.body_section_len
+    val dig_r = _dfp_map_verify_trailer_streaming(view, payload_end)
+    if dig_r.is_err():
+        return Err(dig_r.unwrap_err())
+    val claimed_digest = dig_r.unwrap()
+
+    val prov_r = _dfp_map_decode_utf8_range(
+        view, hdr.string_pool_offset, hdr.string_pool_len, hdr.provider_id_off, hdr.provider_id_len)
+    if prov_r.is_err():
+        return Err(prov_r.unwrap_err())
+    val provider_id = prov_r.unwrap()
+    if provider_id == "":
+        return Err("provider-id-empty")
+
+    val var_r = _dfp_map_decode_utf8_range(
+        view, hdr.string_pool_offset, hdr.string_pool_len, hdr.variant_off, hdr.variant_len)
+    if var_r.is_err():
+        return Err(var_r.unwrap_err())
+    val variant_digest = var_r.unwrap()
+
+    var rows: [FrozenProviderDeclRowV1] = []
+    var name_to_ordinal: Dict<text, i64> = {}
+    var ord = 0
+    while ord < hdr.row_count:
+        val base = FPT_HEADER_BYTES_V1 + ord * FPT_ROW_BYTES_V1
+        val name_off_r = _dfp_map_read_u32(view, base)
+        val name_len_r = _dfp_map_read_u32(view, base + 4)
+        val kind_r = _dfp_map_read_u32(view, base + 8)
+        val flags_r = _dfp_map_read_u32(view, base + 12)
+        val sig_off_r = _dfp_map_read_u32(view, base + 16)
+        val sig_len_r = _dfp_map_read_u32(view, base + 20)
+        val abi_off_r = _dfp_map_read_u32(view, base + 24)
+        val abi_len_r = _dfp_map_read_u32(view, base + 28)
+        val bdig_off_r = _dfp_map_read_u32(view, base + 32)
+        val bdig_len_r = _dfp_map_read_u32(view, base + 36)
+        val body_off_r = _dfp_map_read_u32(view, base + 40)
+        val body_len_r = _dfp_map_read_u32(view, base + 44)
+        if (name_off_r.is_err() or name_len_r.is_err() or kind_r.is_err() or
+                flags_r.is_err() or sig_off_r.is_err() or sig_len_r.is_err() or
+                abi_off_r.is_err() or abi_len_r.is_err() or bdig_off_r.is_err() or
+                bdig_len_r.is_err() or body_off_r.is_err() or body_len_r.is_err()):
+            return Err("row-read-failed")
+        val name_off = name_off_r.unwrap()
+        val name_len = name_len_r.unwrap()
+        val kind = kind_r.unwrap()
+        val flags = flags_r.unwrap()
+        val sig_off = sig_off_r.unwrap()
+        val sig_len = sig_len_r.unwrap()
+        val abi_off = abi_off_r.unwrap()
+        val abi_len = abi_len_r.unwrap()
+        val bdig_off = bdig_off_r.unwrap()
+        val bdig_len = bdig_len_r.unwrap()
+        val body_off = body_off_r.unwrap()
+        val body_len = body_len_r.unwrap()
+        if not _dfp_kind_valid(kind):
+            return Err("row-kind-invalid")
+        if not _dfp_range_valid(hdr.body_section_len, body_off, body_len):
+            return Err("row-body-offset-out-of-bounds")
+        val name_r = _dfp_map_decode_utf8_range(view, hdr.string_pool_offset, hdr.string_pool_len, name_off, name_len)
+        if name_r.is_err():
+            return Err("row-name-" + name_r.unwrap_err())
+        val sig_r = _dfp_map_decode_utf8_range(view, hdr.string_pool_offset, hdr.string_pool_len, sig_off, sig_len)
+        if sig_r.is_err():
+            return Err("row-sig-" + sig_r.unwrap_err())
+        val abi_r = _dfp_map_decode_utf8_range(view, hdr.string_pool_offset, hdr.string_pool_len, abi_off, abi_len)
+        if abi_r.is_err():
+            return Err("row-abi-" + abi_r.unwrap_err())
+        val bdig_r = _dfp_map_decode_utf8_range(view, hdr.string_pool_offset, hdr.string_pool_len, bdig_off, bdig_len)
+        if bdig_r.is_err():
+            return Err("row-body-digest-" + bdig_r.unwrap_err())
+        val dname = name_r.unwrap()
+        if dname == "" or name_to_ordinal.contains_key(dname):
+            return Err("row-duplicate-or-empty-name")
+        rows.push(FrozenProviderDeclRowV1(
+            name_off: name_off, name_len: name_len,
+            kind: kind, flags: flags,
+            sig_digest_off: sig_off, sig_digest_len: sig_len,
+            abi_digest_off: abi_off, abi_digest_len: abi_len,
+            body_digest_off: bdig_off, body_digest_len: bdig_len,
+            body_off: body_off, body_len: body_len
+        ))
+        name_to_ordinal[dname] = ord
+        ord = ord + 1
+
+    val artifact_id = sha256_text("{provider_id}@{hdr.generation}:{claimed_digest}")
+    Ok(FrozenProviderArtifactV1(
+        artifact_id: artifact_id,
+        provider_id: provider_id,
+        generation: hdr.generation,
+        variant_digest: variant_digest,
+        content_digest: claimed_digest,
+        encoded_bytes: [],
+        string_pool_offset: hdr.string_pool_offset,
+        string_pool_len: hdr.string_pool_len,
+        body_section_offset: hdr.body_section_offset,
+        body_section_len: hdr.body_section_len,
+        rows: rows,
+        name_to_ordinal: name_to_ordinal,
+        backing_path: backing_path
+    ))
+
+fn _dfp_load_fallback_file(snapshot_root: text, file_path: text) -> Result<FrozenProviderArtifactV1, text>:
+    if not _dfp_path_within_root(snapshot_root, file_path):
+        return Err("path-outside-snapshot")
+    if not file_is_regular_no_follow(file_path):
+        return Err("provider-file-missing-or-symlink")
+    match file_read_regular_no_follow_bounded_bytes(file_path, DFP_FPT_MAX_ARTIFACT_BYTES_V1):
+        case Err(_):
+            Err("provider-file-read-failed")
+        case Ok(raw):
+            match frozen_provider_decode_validated_v1(raw):
+                case Err(e): Err(e)
+                case Ok(art):
+                    var out = art
+                    out.backing_path = file_path
+                    Ok(out)
+
+# Map, validate, and decode a sealed `FPT1` provider artifact from disk using
+# `PersistentMappedFileViewV1` (Win32 CreateFileMappingW/MapViewOfFile or POSIX
+# MAP_SHARED read-only view) with zero full-file heap buffer copy, falling back
+# safely to bounded no-follow reads if RO mapping is unavailable on interpreter/seed.
+# reason: snapshot root and file path strings for mapped FPT1 reader
+@allow(primitive_api)
+pub fn driver_frozen_provider_load_mapped_v1(
+    snapshot_root: text,
+    file_path: text
+) -> DriverMappedProviderResultV1:
+    if not _dfp_path_within_root(snapshot_root, file_path):
+        return DriverMappedProviderResultV1(
+            ok: false, error: "path-outside-snapshot",
+            used_mapped_view: false, used_fallback: false,
+            artifact: _dfp_empty_artifact()
+        )
+    val (root, rel) = _dfp_split_root_and_rel(snapshot_root, file_path)
+    match read_only_file_view_map_ro_open_v1(root, rel):
+        case Ok(view):
+            val decoded_r = _dfp_map_decode_artifact_from_view(view, file_path)
+            val _closed = read_only_file_view_map_ro_close_v1(view)
+            match decoded_r:
+                case Ok(art):
+                    DriverMappedProviderResultV1(
+                        ok: true, error: "",
+                        used_mapped_view: true, used_fallback: false,
+                        artifact: art
+                    )
+                case Err(reason):
+                    DriverMappedProviderResultV1(
+                        ok: false, error: reason,
+                        used_mapped_view: true, used_fallback: false,
+                        artifact: _dfp_empty_artifact()
+                    )
+        case Err(open_err):
+            if not _dfp_map_error_allows_fallback(open_err):
+                return DriverMappedProviderResultV1(
+                    ok: false, error: _dfp_map_error_label(open_err),
+                    used_mapped_view: false, used_fallback: false,
+                    artifact: _dfp_empty_artifact()
+                )
+            match _dfp_load_fallback_file(snapshot_root, file_path):
+                case Ok(art):
+                    DriverMappedProviderResultV1(
+                        ok: true, error: "",
+                        used_mapped_view: false, used_fallback: true,
+                        artifact: art
+                    )
+                case Err(reason):
+                    DriverMappedProviderResultV1(
+                        ok: false, error: reason,
+                        used_mapped_view: false, used_fallback: true,
+                        artifact: _dfp_empty_artifact()
+                    )
+
+# Read and validate only the 52-byte `FPT1` header via `PersistentMappedFileViewV1`
+# (zero full-file heap buffer copy), with safe bounded fallback on interpreter/seed.
+# reason: snapshot root and file path strings for mapped FPT1 reader
+@allow(primitive_api)
+pub fn driver_frozen_provider_read_mapped_header_v1(
+    snapshot_root: text,
+    file_path: text
+) -> Result<DriverMappedFptHeaderV1, text>:
+    if not _dfp_path_within_root(snapshot_root, file_path):
+        return Err("path-outside-snapshot")
+    val (root, rel) = _dfp_split_root_and_rel(snapshot_root, file_path)
+    match read_only_file_view_map_ro_open_v1(root, rel):
+        case Ok(view):
+            val hdr_r = _dfp_map_validate_header(view)
+            val _closed = read_only_file_view_map_ro_close_v1(view)
+            hdr_r
+        case Err(open_err):
+            if not _dfp_map_error_allows_fallback(open_err):
+                return Err(_dfp_map_error_label(open_err))
+            match _dfp_load_fallback_file(snapshot_root, file_path):
+                case Err(reason): Err(reason)
+                case Ok(art):
+                    val total_bytes = art.body_section_offset + art.body_section_len + FPT_TRAILER_DIGEST_BYTES_V1
+                    Ok(DriverMappedFptHeaderV1(
+                        row_count: art.rows.len(),
+                        provider_id_off: 0,
+                        provider_id_len: 0,
+                        variant_off: 0,
+                        variant_len: 0,
+                        string_pool_offset: art.string_pool_offset,
+                        string_pool_len: art.string_pool_len,
+                        body_section_offset: art.body_section_offset,
+                        body_section_len: art.body_section_len,
+                        generation: art.generation,
+                        total_bytes: total_bytes
+                    ))
+
+# Read one inline declaration body slice from a disk-backed `FPT1` artifact via
+# `PersistentMappedFileViewV1` without copying the full file into RAM.
+# reason: snapshot root and file path strings for mapped FPT1 reader
+@allow(primitive_api)
+pub fn driver_frozen_provider_read_mapped_inline_slice_v1(
+    snapshot_root: text,
+    art: FrozenProviderArtifactV1,
+    decl_name: text
+) -> Result<[u8], text>:
+    if not art.name_to_ordinal.contains_key(decl_name):
+        return Err("decl-not-found")
+    val ord = art.name_to_ordinal[decl_name]
+    if ord < 0 or ord >= art.rows.len():
+        return Err("ordinal-out-of-bounds")
+    val row = art.rows[ord]
+    if (row.flags & DFP_FPT_FLAG_INLINE) == 0:
+        return Err("decl-is-not-inline")
+    if not _dfp_range_valid(art.body_section_len, row.body_off, row.body_len):
+        return Err("body-range-out-of-bounds")
+    val abs_off = art.body_section_offset + row.body_off
+    if art.encoded_bytes.len() > 0:
+        var out: [u8] = []
+        var i = 0
+        while i < row.body_len:
+            out.push(art.encoded_bytes[abs_off + i])
+            i = i + 1
+        return Ok(out)
+    if art.backing_path == "":
+        return Err("backing-path-empty")
+    if not _dfp_path_within_root(snapshot_root, art.backing_path):
+        return Err("path-outside-snapshot")
+    val (root, rel) = _dfp_split_root_and_rel(snapshot_root, art.backing_path)
+    match read_only_file_view_map_ro_open_v1(root, rel):
+        case Ok(view):
+            val slice_r = _dfp_map_read_slice(view, abs_off, row.body_len)
+            val _closed = read_only_file_view_map_ro_close_v1(view)
+            slice_r
+        case Err(open_err):
+            if not _dfp_map_error_allows_fallback(open_err):
+                return Err(_dfp_map_error_label(open_err))
+            match _dfp_load_fallback_file(snapshot_root, art.backing_path):
+                case Err(reason): Err(reason)
+                case Ok(fb_art):
+                    var out: [u8] = []
+                    var i = 0
+                    while i < row.body_len:
+                        out.push(fb_art.encoded_bytes[abs_off + i])
+                        i = i + 1
+                    Ok(out)

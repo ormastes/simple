@@ -17,6 +17,7 @@ use compiler.hir.hir_types.{SymbolTable}
 use compiler.hir.hir_codec.{hir_module_functions_at_v1, hir_fn_scalars_at_v1}
 use compiler.driver.driver_types.{CompileContext}
 use compiler.driver.driver_compiler_type.{CompilerDriver}
+use compiler.driver.driver_surface_call_origin_rows_v1.{surface_call_origin_rows_empty_v1, surface_param_rows_empty_v1}
 use compiler.driver.driver_aot_pipeline.*  # CompilerDriver.native_staged_codegen_flush_v1 lives in this impl block
 use compiler.driver.driver_build.native_staged_codegen.{native_staged_codegen_flush_due_v1, native_staged_codegen_recovery_flush_due_v1}
 use compiler.driver.driver_build.batch_memory_reclaim_v1.{batch_mir_reclaim_enabled_v1,
@@ -100,6 +101,15 @@ use compiler.frontend.frontend_target_cfg_receipt_v1.{frontend_cfg_receipt_valid
 use compiler.driver.smf.runtime_std_mir_emission_v1.{
     runtime_std_mir_emit_module_v1}
 
+
+fn _driver_release_mir_surface_rows_v1(driver: CompilerDriver):
+    """Release flat surface call-origin and param rows once MIR setup consumes them."""
+    driver.surface_call_origin_rows_v1 = surface_call_origin_rows_empty_v1()
+    driver.surface_param_rows_v1 = surface_param_rows_empty_v1()
+
+fn _driver_release_mir_feed_v1(ctx: CompileContext):
+    """Release the MIR provider feed array once lowering no longer reads it."""
+    ctx.mir_feed_modules = []
 
 fn _driver_mcdc_mir_mode(ctx: CompileContext) -> i64:
     # EXPLICIT COMPARISONS, not `match`. The default is "off" -> 0, yet the
@@ -1037,6 +1047,7 @@ impl CompilerDriver:
                     val unit_provider_hir: HirModule = self.ctx.hir_modules[unit_provider_key]
                     mir_unit_providers = mir_unit_providers.push(unit_provider_hir)
             log_phase("aot:mir_unit_providers feed={unit_feed_owners.len()} providers={mir_unit_providers.len()}")
+        mir_unit_target_set = {}
         val mir_scheduled_count = if mir_checked_entry_alias_inventory and mir_physical_ownership_active:
             mir_source_indices.len()
         elif mir_physical_ownership_active:
@@ -1138,6 +1149,10 @@ impl CompilerDriver:
                 if name_skip == "app.cli.bootstrap_main":
                     self.ctx.set_bootstrap_entry_mir(name_skip, mir_skip)
                 skip_idx = skip_idx + 1
+            _driver_release_mir_feed_v1(self.ctx)
+            _driver_release_mir_surface_rows_v1(self)
+            mir_unit_providers = []
+            mir_source_indices = []
             return self.ctx.error_count_value == 0
 
         # The fixed-entry bootstrap path below lowers app.cli.bootstrap_main and
@@ -1201,6 +1216,7 @@ impl CompilerDriver:
                 raw_bootstrap_names = raw_bootstrap_names.push(self.ctx.sources[raw_bootstrap_idx].module_name)
                 raw_bootstrap_idx = raw_bootstrap_idx + 1
             val bootstrap_unique_names = driver_bootstrap_unique_module_names_v1(raw_bootstrap_names)
+            raw_bootstrap_names = []
             val bootstrap_total_modules = bootstrap_unique_names.len()
             log_build_progress("mir", "modules", 0, bootstrap_total_modules,
                 "mir:bootstrap_fixed:struct_prescan", 4, 6, 0, 0, "running")
@@ -1278,6 +1294,7 @@ impl CompilerDriver:
                 self.ctx.add_error("MIR bootstrap composite inventory transient scope failed (phase scope, {bootstrap_inventory_total} modules)")
                 return false
             log_phase("aot:bootstrap_fixed:composite_inventory:done")
+            bootstrap_enum_modules = []
             if driver_phase_trace_enabled() or phase_rss_enabled_v1(sosix_env_get_nullable("SIMPLE_PHASE_RSS") ?? ""):
                 log_phase("aot:bootstrap_fixed:inventory_digest {driver_mir_inventory_digest_v1(bootstrap_lowering)}")
             # Emission coverage (site-19, emission divergence 2026-10-17): this
@@ -1366,6 +1383,11 @@ impl CompilerDriver:
             _driver_collect_mir_errors(self.ctx, bootstrap_lowering.errors)
             driver_collect_mir_advisories(self.ctx, bootstrap_lowering.mir_advisories)
             log_phase("aot:bootstrap_fixed:done module=app.cli.bootstrap_main functions={bootstrap_mir.functions.len()} closure_modules={self.ctx.mir_modules.keys().len()}")
+            bootstrap_lowering.trait_impl_provider_modules = []
+            _driver_release_mir_feed_v1(self.ctx)
+            _driver_release_mir_surface_rows_v1(self)
+            mir_unit_providers = []
+            mir_source_indices = []
             return self.ctx.error_count_value == 0
 
         if self.ctx.sources.len() > 0:
@@ -1405,6 +1427,7 @@ impl CompilerDriver:
             if mir_unit_scoped:
                 mir_session_providers = mir_unit_providers
             direct_lowering.provider_session_requested_key = mir_provider_session_content_key_v1(mir_session_providers)
+            mir_session_providers = []
             # Ambient bootstrap MIR semantics (MirLowering.ambient_bootstrap_enabled
             # = allow_ambient_bootstrap_policy and SIMPLE_BOOTSTRAP == "1") send
             # every module through lower_module's bootstrap-FLAT function loop.
@@ -1466,6 +1489,8 @@ impl CompilerDriver:
                 # corruption is inside the prescan forwarding; garbage/nil
                 # here means the functions dict was poisoned before MIR.
                 eprint("[race-trace] mir-feed-pre len={self.ctx.mir_feed_modules.len()} first_fn={self.ctx.mir_feed_modules[0].name} first_scalars_fn={hir_fn_scalars_at_v1(hir_module_functions_at_v1(self.ctx.mir_feed_modules, 0).values(), 0)[1]}")
+            if mir_unit_scoped:
+                _driver_release_mir_feed_v1(self.ctx)
             if mir_physical_ownership_active:
                 # Cycle-117: NO for-in element rebind -- the rebind copy of
                 # the HirModule element corrupted the .functions handle
@@ -1551,6 +1576,7 @@ impl CompilerDriver:
                     param_rows.owners, param_rows.names, param_rows.param_counts,
                     param_rows.param_names_flat, param_rows.param_defaults_flat)
                 print "[mir-setup] surface-param-rows rows={surface_param_rows} candidates={param_rows.names.len()}"
+            _driver_release_mir_surface_rows_v1(self)
             log_phase("aot:mir_setup:struct_prescan:done")
             log_phase("aot:mir_setup:enum_inventory:start")
             log_build_progress("mir", "modules", 0, mir_source_indices.len(),
@@ -1606,6 +1632,7 @@ impl CompilerDriver:
                 self.ctx.add_error("MIR composite inventory transient scope failed (phase scope, {enum_inventory_modules.len()} modules)")
                 return false
             log_phase("aot:mir_setup:composite_inventory:done")
+            enum_inventory_modules = []
             if driver_phase_trace_enabled() or phase_rss_enabled_v1(sosix_env_get_nullable("SIMPLE_PHASE_RSS") ?? ""):
                 log_phase("aot:mir_setup:inventory_digest {driver_mir_inventory_digest_v1(direct_lowering)}")
             # Staged native codegen (driver_build/native_staged_codegen.spl):
@@ -1719,6 +1746,9 @@ impl CompilerDriver:
                     val prelower_keys = driver_native_prelower_module_keys_v1(
                         self.ctx, prelower_names, prelower_texts, prelower_paths,
                         prelower_hirs)
+                    prelower_texts = []
+                    prelower_paths = []
+                    prelower_hirs = []
                     self.ctx.native_prelower_pending_keys = prelower_keys
                     var prelower_hits: {text: text} = {}
                     var prelower_all_hit = prelower_keys.keys().len() == prelower_names.len()
@@ -1744,6 +1774,13 @@ impl CompilerDriver:
                             if prelower_skip_name == "app.cli.bootstrap_main":
                                 self.ctx.set_bootstrap_entry_mir(prelower_skip_name, prelower_skip_mir)
                         if not self.publish_runtime_std_mir_emissions_v1(): return false
+                        _driver_release_mir_feed_v1(self.ctx)
+                        mir_unit_providers = []
+                        mir_source_indices = []
+                        mir_walk_order = []
+                        staged_source_names = []
+                        mir_shard_only_set = {}
+                        prelower_names = []
                         return self.ctx.error_count_value == 0
             # EXPERIMENTAL SIMPLE_MIR_FORK_WORKERS fork point (armed only by
             # aot_compile_mir_shard_v1; driver_build/native_mir_fork_v1.spl).
@@ -1788,6 +1825,7 @@ impl CompilerDriver:
                             else:
                                 solo_names = solo_names.push(so_module)
                         mir_walk_order = native_mir_fork_front_load_v1(solo_order, solo_names, solo_rows)
+            staged_source_names = []
             if direct_lowering.errors.len() > 0:
                 _driver_collect_mir_errors(self.ctx, direct_lowering.errors)
                 direct_lowering.errors = []
@@ -1914,9 +1952,10 @@ impl CompilerDriver:
                         # Bind concrete for the concrete HirModule param; the ICE
                         # gate guarantees presence (dead Err arm mirrors it).
                         val module_lower_started_ms = time_now_monotonic_ms()
-                        var scoped_providers: [HirModule] = self.ctx.mir_feed_modules
-                        if mir_unit_scoped:
-                            scoped_providers = mir_unit_providers
+                        var scoped_providers: [HirModule] = if mir_unit_scoped:
+                            mir_unit_providers
+                        else:
+                            self.ctx.mir_feed_modules
                         val matches_entry = driver_source_matches_entry(self.ctx, src_direct.path, name_direct)
                         if not matches_entry and fallback_entry_index < 0:
                             fallback_entry_index = bootstrap_entry_source_index(self.ctx)
@@ -2034,6 +2073,11 @@ impl CompilerDriver:
                         return false
                     staged_pending = 0
                     staged_batch_mir_failed = false
+            _driver_release_mir_feed_v1(self.ctx)
+            mir_unit_providers = []
+            mir_walk_order = []
+            mir_source_indices = []
+            mir_shard_only_set = {}
             if native_staged_codegen_recovery_flush_due_v1(
                     self.native_staged_codegen.active, go_to_end_active,
                     staged_pending, mir_failed_modules):
@@ -2051,6 +2095,7 @@ impl CompilerDriver:
                 collected_mir_advisories = _append_mir_advisories(collected_mir_advisories, direct_lowering.mir_advisories)
                 direct_lowering.mir_advisories = []
             driver_collect_mir_advisories(self.ctx, collected_mir_advisories)
+            collected_mir_advisories = []
             log_phase("aot:mir_diagnostics:advisories:done")
             if self.native_staged_codegen.failed_batches.len() > 0:
                 val staged_failed = self.native_staged_codegen.failed_batches
@@ -2147,6 +2192,10 @@ impl CompilerDriver:
                         self.ctx.mir_feed_modules.len(), name, 4, 6, fallback_failed, 0, "running")
             _driver_collect_mir_errors(self.ctx, lowering.errors)
             driver_collect_mir_advisories(self.ctx, lowering.mir_advisories)
+            _driver_release_mir_feed_v1(self.ctx)
+            _driver_release_mir_surface_rows_v1(self)
+            mir_unit_providers = []
+            mir_source_indices = []
             log_debug("[lower_to_mir] MIR done")
         return self.ctx.error_count_value == 0
         for src3 in self.ctx.sources:
