@@ -1,0 +1,85 @@
+# Project-origin submission port for an internal mail domain. The existing
+# authority and mailbox registry owners supply trusted current inputs; raw
+# network requests cannot supply any of those values or a spool root.
+use app.devhub.project_authority_v1.{DevHubProjectScopeV1, DevHubProjectOperationV1, devhub_project_authorize_v1}
+use app.mail_server.spool_admission_v1.{MailSpoolAdmissionV1, MailSpoolRecipientV1, MailSpoolPublishV1, mail_spool_admit_v1}
+use app.mail_server.delivery_state_v1.{MailMessageIdV1, MailDeliveryClockV1}
+use std.common.contracts.security.authority_v1.{AuthenticatedSessionV1, ExecutionPermitV1, RealmId, PrincipalId}
+use std.nogc_sync_mut.security.ssod.authority_store_v1.{AuthorityStoreV1}
+
+# Registry resolution belongs to the mailbox/account owner. One canonical
+# sender and an explicit bounded local-destination policy per binding.
+@allow(primitive_api)  # Authority owner's policy revision scalar is exact.
+pub struct MailProjectAccountBindingV1:
+    realm: RealmId
+    project_id: text
+    principal: PrincipalId
+    account_id: text
+    policy_revision: i64
+    sender: text
+    local_destinations: [text]
+
+pub struct MailProjectSubmissionEnvelopeV1:
+    message_id: MailMessageIdV1
+    sender: text
+    recipients: [MailSpoolRecipientV1]
+    raw_message: [u8]
+
+pub enum MailProjectSubmissionDenialV1:
+    AuthorityDenied
+    AccountBindingInvalid
+    EnvelopeDenied
+
+fn _mail_binding_id_valid(value: text) -> bool:
+    if value.byte_len() < 1 or value.byte_len() > 256 or value.trim() != value: return false
+    for byte in value.bytes():
+        if byte < 32 or byte == 127: return false
+    true
+
+# Structural sanity only for the already-canonical ASCII address values
+# provided by the transport/registry owner. This is not an addr-spec parser;
+# normalization, grammar and account registration are that owner’s contract.
+# No routing or alias inference is done here.
+fn _mail_address_shape_valid(value: text) -> bool:
+    if value.byte_len() < 3 or value.byte_len() > 254: return false
+    var at = 0
+    for byte in value.bytes():
+        if byte == 64: at = at + 1
+        if byte <= 32 or byte >= 127 or byte == 60 or byte == 62: return false
+    at == 1 and not value.starts_with("@") and not value.ends_with("@")
+
+fn _mail_submission_identity(binding: MailProjectAccountBindingV1) -> text:
+    "mail-account-v1:{binding.realm.value.byte_len()}:{binding.realm.value}:{binding.project_id.byte_len()}:{binding.project_id}:{binding.principal.value.byte_len()}:{binding.principal.value}:{binding.account_id.byte_len()}:{binding.account_id}"
+
+# Caller executes inside the trusted policy owner's immediate effect admission
+# boundary and retains the durable intent required by the project mail grant.
+# A success Result is only an attempted spool operation. The caller may
+# acknowledge queue acceptance ONLY when the returned spool result is durable.
+@allow(primitive_api)  # Same clock scalar as the existing project gate.
+pub fn devhub_mail_project_submit_local_v1(root: text, store: AuthorityStoreV1, caller: AuthenticatedSessionV1,
+        scope: DevHubProjectScopeV1, permit: ExecutionPermitV1, binding: MailProjectAccountBindingV1,
+        envelope: MailProjectSubmissionEnvelopeV1, now_ms: i64, admitted_at: MailDeliveryClockV1) -> Result<MailSpoolPublishV1, MailProjectSubmissionDenialV1>:
+    val admitted = devhub_project_authorize_v1(store, caller, scope, DevHubProjectOperationV1.MailSend, permit, now_ms)
+    if admitted.is_err(): return Err(MailProjectSubmissionDenialV1.AuthorityDenied)
+    val attribution = admitted.unwrap()
+    if binding.realm.value != scope.realm.value or binding.project_id != attribution.project_id or
+            binding.principal.value != attribution.principal.value or binding.policy_revision != attribution.policy_revision or
+            not _mail_binding_id_valid(binding.account_id) or not _mail_address_shape_valid(binding.sender) or
+            binding.local_destinations.len() < 1 or binding.local_destinations.len() > 4096:
+        return Err(MailProjectSubmissionDenialV1.AccountBindingInvalid)
+    val identity = _mail_submission_identity(binding)
+    if not _mail_binding_id_valid(identity): return Err(MailProjectSubmissionDenialV1.AccountBindingInvalid)
+    for destination in binding.local_destinations:
+        if not _mail_address_shape_valid(destination): return Err(MailProjectSubmissionDenialV1.AccountBindingInvalid)
+    if envelope.sender != binding.sender or envelope.recipients.len() < 1 or envelope.recipients.len() > 64:
+        return Err(MailProjectSubmissionDenialV1.EnvelopeDenied)
+    var seen: [text] = []
+    for recipient in envelope.recipients:
+        val address = recipient.recipient.value
+        if not _mail_address_shape_valid(address) or not binding.local_destinations.contains(address) or seen.contains(address):
+            return Err(MailProjectSubmissionDenialV1.EnvelopeDenied)
+        seen.push(address)
+    # All recipients are admitted together or none reach the spool writer.
+    Ok(mail_spool_admit_v1(root, MailSpoolAdmissionV1(message_id: envelope.message_id,
+        raw_message: envelope.raw_message, envelope_sender: envelope.sender, submission_identity: identity,
+        recipients: envelope.recipients, admitted_at: admitted_at)))
