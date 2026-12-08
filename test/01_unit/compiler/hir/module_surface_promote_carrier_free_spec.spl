@@ -1,0 +1,202 @@
+# Fix A of doc/08_tracking/bug/parse_phase_rss_growth_2026-12-07.md
+# ("Registry freeze: what pins the freed memory"). After the registry freeze
+# scope is paused, `module_surfaces_promote_reason` builds one promote carrier
+# per surface (`module_surface_promote_fields`) plus one for the registry: an
+# outer `[ModuleSurfaceRoot]`, one enum shell per root and fresh literal
+# `[text]` lists. A live build session adopts all of it (the scope is paused),
+# so it outlived the promote, its only use, and one survivor pinned each page
+# the freeze scope otherwise freed (375 MiB of resident free memory at
+# `registry:done` was pinned by paused-born chunks, every attributed stack in
+# these carriers).
+#
+# The runtime half (`rt_enum_box_free`, box only, allowed for a session-owned
+# box) is pinned natively by the Rust test
+# `enum_box_free_releases_paused_born_carrier_shells_after_promote`
+# (value/collection_tests.rs) and the C selfcheck section 6 of
+# src/runtime/test/rt_enum_release_fresh_selfcheck.c. The seed interpreter
+# runs here, where the carrier free is a no-op by design (it owns its own
+# values), so this spec pins (a) that every carrier construction site routes
+# its carrier to the free after the one batched promote, and (b) that the
+# carriers hold the same retained payloads, in the same order, as before:
+# the promote walks exactly what it walked before.
+use std.spec
+use std.io.{file_read}
+# Seed-only: registers the transitive `unit Capacity` ctor that std.io file_read needs
+# (doc/08_tracking/bug/seed_dotted_use_transitive_unit_ctor_capacity_not_found_2026-11-28.md).
+use std.common.types.{Capacity}
+use compiler.common.cache.visibility_manifest_read_v1.{VisibilityManifestEvidenceV1, VisibilityManifestReadV1}
+use compiler.common.cache.visibility_manifest_policy_v1.{VisibilityManifestPolicyV1}
+use compiler.hir.hir_lowering.module_surface_registry.{
+    ModuleSurfaceRoot,
+    module_surface_manifest_roots_v1,
+    module_surface_root_carrier_free_boxes
+}
+
+val REGISTRY = "src/compiler/20.hir/hir_lowering/module_surface_registry.spl"
+
+fn fn_body(source: text, signature_prefix: text) -> text:
+    """Text from `signature_prefix` to the next top-level fn; "" if absent
+    (every caller rejects "" rather than passing vacuously)."""
+    val start = source.find(signature_prefix)
+    if start < 0:
+        return ""
+    val rest = source.substring(start + signature_prefix.len(), source.len())
+    val next_pub = rest.find("\npub fn ")
+    val next_priv = rest.find("\nfn ")
+    var end = rest.len()
+    if next_pub >= 0 and next_pub < end:
+        end = next_pub
+    if next_priv >= 0 and next_priv < end:
+        end = next_priv
+    rest.substring(0, end)
+
+fn top_level_fn_names(source: text) -> [text]:
+    var names: [text] = []
+    for line in source.split("\n"):
+        var head = ""
+        if line.starts_with("fn "):
+            head = line.substring(3, line.len())
+        elif line.starts_with("pub fn "):
+            head = line.substring(7, line.len())
+        if head != "":
+            val paren = head.find("(")
+            if paren > 0:
+                names.push(head.substring(0, paren))
+    names
+
+fn root_summary(root: ModuleSurfaceRoot) -> text:
+    match root:
+        case ModuleSurfaceRoot.FreshTexts(values): "fresh:" + values.join("|")
+        case ModuleSurfaceRoot.Texts(values): "texts:" + values.join("|")
+        case ModuleSurfaceRoot.ManifestEvidence(evidence): "evidence:" + evidence.root
+        case ModuleSurfaceRoot.ManifestReads(reads): "reads:{reads.len()}"
+        case ModuleSurfaceRoot.ManifestPolicies(policies): "policies:{policies.len()}"
+        case ModuleSurfaceRoot.ManifestPolicy(policy): "policy:" + policy.source_path
+        case ModuleSurfaceRoot.Ints(values): "ints:{values.len()}"
+        case ModuleSurfaceRoot.Bools(values): "bools:{values.len()}"
+        case _: "other"
+
+fn sample_policy(tag: text) -> VisibilityManifestPolicyV1:
+    VisibilityManifestPolicyV1(source_path: tag + "/__init__.spl", directory_path: tag,
+        coverage_root: "/r", content_sha256: "sha-" + tag, snapshot_id: "snap",
+        dimension: "dim", layer: "layer", expose_paths: ["e1", "e2"], child_names: ["c1"],
+        child_visibilities: ["pub"], child_modifiers: ["m"], friend_modules: ["f"],
+        internal_exports: ["ie"], frontend_identity: "fi", parser_provider_id: "pp",
+        frontend_route: "fr", advisory_policy: "ap", advisory_identity: "ai",
+        target_triple: "tt", preprocessed_source_sha256: "ps", cfg_source_identity: "cs",
+        cfg_preprocessed_sha256: "cp", cfg_decision_digest: "cd",
+        child_target_paths: ["tp"], child_target_sha256: ["ts"], child_target_kinds: ["tk"],
+        child_resolution_outcomes: ["ro"])
+
+fn sample_evidence(read_count: i64, policy_count: i64) -> VisibilityManifestEvidenceV1:
+    var reads: [VisibilityManifestReadV1] = []
+    var i = 0
+    while i < read_count:
+        reads.push(VisibilityManifestReadV1(source_path: "s{i}", directory_path: "d{i}",
+            manifest_path: "m{i}", exists: true, content_sha256: "h{i}", snapshot_id: "snap"))
+        i = i + 1
+    var policies: [VisibilityManifestPolicyV1] = []
+    var p = 0
+    while p < policy_count:
+        policies.push(sample_policy("pkg{p}"))
+        p = p + 1
+    VisibilityManifestEvidenceV1(root: "/r", snapshot_id: "snap", complete: true,
+        reason: "ok", reads: reads, policies: policies)
+
+describe "module-surface promote carriers are freed after the batched promote (fix A)":
+    it "fails closed if the registry source cannot be read":
+        val registry = file_read(REGISTRY)
+        expect(registry.len() > 4000).to_be_true()
+
+    it "routes every carrier construction site to the carrier free":
+        val registry = file_read(REGISTRY)
+        expect(registry.len() > 4000).to_be_true()
+        # Builders return their carrier; every other function that builds
+        # one must hand it to the free (directly or via promote_roots).
+        val builders = ["module_surface_manifest_roots_v1"]
+        var builder_sites = 0
+        var routed_sites = 0
+        for name in top_level_fn_names(registry):
+            val body = fn_body(registry, "fn " + name + "(")
+            if body.contains("ModuleSurfaceRoot.") and not body.contains("case ModuleSurfaceRoot."):
+                if builders.contains(name):
+                    builder_sites = builder_sites + 1
+                else:
+                    val routed = body.contains("module_surface_root_carrier_free_boxes(") or body.contains("module_surface_promote_roots(")
+                    if not routed:
+                        print "carrier site not freed: {name}"
+                    expect(routed).to_be_true()
+                    routed_sites = routed_sites + 1
+        expect(builder_sites).to_equal(1)
+        # module_surface_promote, module_surface_promote_fields, module_surfaces_promote_reason
+        expect(routed_sites).to_equal(3)
+
+    it "frees the field carrier right after its one batched promote":
+        val registry = file_read(REGISTRY)
+        val body = fn_body(registry, "fn module_surface_promote_fields(")
+        expect(body.len() > 0).to_be_true()
+        val promote_at = body.find("rt_transient_heap_promote(fields)")
+        val free_at = body.find("module_surface_root_carrier_free_boxes(fields)")
+        expect(promote_at > 0).to_be_true()
+        expect(free_at > promote_at).to_be_true()
+        val roots_body = fn_body(registry, "fn module_surface_promote_roots(")
+        expect(roots_body.find("module_surface_root_carrier_free_boxes(roots)") > roots_body.find("rt_transient_heap_promote(roots)")).to_be_true()
+
+    it "frees shells and fresh lists, then the outer array, never retained payloads":
+        val registry = file_read(REGISTRY)
+        val body = fn_body(registry, "fn module_surface_root_carrier_free_boxes(")
+        expect(body.len() > 0).to_be_true()
+        expect(body).to_contain("case ModuleSurfaceRoot.FreshTexts(values): rt_array_free(values)")
+        expect(body).to_contain("rt_enum_box_free(root)")
+        # The outer array is the caller's, freed (shallow) after the boxes.
+        expect(body.contains("rt_array_free(roots)")).to_equal(false)
+        expect(fn_body(registry, "fn module_surface_promote_roots(")).to_contain("rt_array_free(roots)")
+        expect(fn_body(registry, "fn module_surface_promote_fields(")).to_contain("rt_array_free(fields)")
+        # Shallow frees only: a deep free would release the retained strings.
+        expect(body.contains("rt_array_free_deep")).to_equal(false)
+        # Every literal list is carrier-owned and tagged as such.
+        expect(registry.contains("ModuleSurfaceRoot.Texts([")).to_equal(false)
+        # No temporary `[[text]]` per policy, and the manifest array that
+        # module_surface_promote copies from is freed.
+        expect(fn_body(registry, "fn module_surface_manifest_roots_v1(").contains("for values in [")).to_equal(false)
+        expect(fn_body(registry, "pub fn module_surface_promote(")).to_contain("rt_array_free(manifest)")
+
+    it "keeps the manifest carrier's payloads and order":
+        val evidence = sample_evidence(2, 1)
+        val roots = module_surface_manifest_roots_v1(evidence)
+        var summary: [text] = []
+        for root in roots:
+            summary.push(root_summary(root))
+        expect(roots.len()).to_equal(4 + 2 + 12)
+        expect(summary[0]).to_equal("evidence:/r")
+        expect(summary[1]).to_equal("reads:2")
+        expect(summary[2]).to_equal("policies:1")
+        expect(summary[3]).to_equal("fresh:/r|snap|ok")
+        expect(summary[4]).to_equal("fresh:s0|d0|m0|h0|snap")
+        expect(summary[5]).to_equal("fresh:s1|d1|m1|h1|snap")
+        expect(summary[6]).to_equal("policy:pkg0/__init__.spl")
+        expect(summary[7]).to_equal("fresh:pkg0/__init__.spl|pkg0|/r|sha-pkg0|snap|dim|layer|fi|pp|fr|ap|ai|tt|ps|cs|cp|cd")
+        expect(summary[8]).to_equal("texts:e1|e2")
+        expect(summary[9]).to_equal("texts:c1")
+        expect(summary[10]).to_equal("texts:pub")
+        expect(summary[11]).to_equal("texts:m")
+        expect(summary[12]).to_equal("texts:f")
+        expect(summary[13]).to_equal("texts:ie")
+        expect(summary[14]).to_equal("texts:tp")
+        expect(summary[15]).to_equal("texts:ts")
+        expect(summary[16]).to_equal("texts:tk")
+        expect(summary[17]).to_equal("texts:ro")
+
+    it "builds an empty-evidence manifest carrier with only its four base roots":
+        val roots = module_surface_manifest_roots_v1(VisibilityManifestEvidenceV1())
+        expect(roots.len()).to_equal(4)
+        expect(root_summary(roots[3])).to_equal("fresh:||authority-unavailable")
+
+    it "leaves payloads intact where the runtime does not free (interpreter)":
+        val evidence = sample_evidence(1, 1)
+        val roots = module_surface_manifest_roots_v1(evidence)
+        val freed = module_surface_root_carrier_free_boxes(roots)
+        expect(freed).to_equal(-1)
+        expect(evidence.reads.len()).to_equal(1)
+        expect(evidence.policies[0].expose_paths.join("|")).to_equal("e1|e2")
+        expect(evidence.reads[0].source_path).to_equal("s0")

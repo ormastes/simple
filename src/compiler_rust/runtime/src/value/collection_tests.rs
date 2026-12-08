@@ -3077,6 +3077,73 @@ fn bsm_p1_promote_with_session_moves_to_session() {
     assert!(!bsm_p1_live(child));
 }
 
+/// Module-surface promote carriers (parse_phase_rss_growth_2026-12-07.md,
+/// "Registry freeze"): enum shells built while the scope is PAUSED and a
+/// session is live are adopted by the session and outlived the promote that
+/// was their only use, pinning a page each. `rt_enum_box_free` frees them
+/// right after the promote. The payload stays promoted; a freed shell
+/// address reused inside the same share window is walked, not skipped as
+/// committed; session end frees each payload once.
+#[test]
+fn enum_box_free_releases_paused_born_carrier_shells_after_promote() {
+    use crate::value::objects::{rt_enum_box_free, rt_enum_new};
+    let s = super::rt_session_heap_begin();
+    assert!(s != 0);
+    assert!(super::rt_transient_array_scope_begin());
+    let first = bsm_p1_row(2);
+    let second = bsm_p1_row(3);
+    assert!(super::rt_transient_array_scope_pause());
+    assert!(super::rt_transient_heap_promote_share_begin());
+
+    let shell = rt_enum_new(1, 0, first);
+    let carrier = super::rt_array_new(1);
+    assert!(super::rt_array_push(carrier, shell));
+    assert!(super::session_heap_owns(shell), "paused-born shell is session-owned");
+    assert!(super::rt_transient_heap_promote(carrier));
+    assert_eq!(rt_enum_box_free(shell), 1);
+    super::rt_array_free(carrier);
+    assert!(!bsm_p1_live(shell) && !super::session_heap_owns(shell), "shell no longer outlives the promote");
+    assert!(!bsm_p1_live(carrier) && !super::session_heap_owns(carrier));
+    assert_eq!(rt_enum_box_free(shell), 0, "double free is refused");
+
+    // Same share window: the next carrier may reuse the freed addresses.
+    let shell2 = rt_enum_new(1, 0, second);
+    let carrier2 = super::rt_array_new(1);
+    assert!(super::rt_array_push(carrier2, shell2));
+    assert!(super::rt_transient_heap_promote(carrier2));
+    assert_eq!(rt_enum_box_free(shell2), 1);
+    super::rt_array_free(carrier2);
+
+    assert!(super::rt_transient_heap_promote_share_end());
+    assert!(super::rt_transient_array_scope_end());
+    assert!(bsm_p1_live(first) && super::rt_array_len(first) == 2, "payload survives the scope");
+    assert!(bsm_p1_live(second) && super::rt_array_len(second) == 3, "reused-address carrier payload was walked");
+    assert!(super::session_heap_owns(first) && super::session_heap_owns(second));
+    assert!(super::rt_session_heap_end(s));
+    assert!(!bsm_p1_live(first) && !bsm_p1_live(second));
+}
+
+#[test]
+fn enum_box_free_refuses_shared_shapes() {
+    use crate::value::objects::{rt_enum_box_free, rt_enum_new, rt_enum_payload};
+    let fresh = rt_enum_new(0, 0, RuntimeValue::from_int(77));
+    assert_eq!(rt_enum_box_free(fresh), 1);
+    assert_eq!(rt_enum_box_free(fresh), 0, "double free is refused");
+    assert_eq!(rt_enum_box_free(rt_enum_new(1, 1, RuntimeValue::NIL)), 0, "nil payload is refused");
+    assert_eq!(rt_enum_box_free(rt_enum_new(0, 0, RuntimeValue::from_bool(true))), 0, "bool payload is refused");
+    assert_eq!(rt_enum_box_free(RuntimeValue::from_int(42)), 0, "non-enum is refused");
+    assert_eq!(rt_enum_box_free(RuntimeValue::NIL), 0);
+    let array = super::rt_array_new(1);
+    assert_eq!(rt_enum_box_free(array), 0, "a heap array is not an enum box");
+    assert!(bsm_p1_live(array));
+    // The box only: the payload stays registered and usable.
+    let payload = bsm_p1_row(1);
+    let boxed = rt_enum_new(2, 0, payload);
+    assert_eq!(rt_enum_payload(boxed).0, payload.0);
+    assert_eq!(rt_enum_box_free(boxed), 1);
+    assert!(bsm_p1_live(payload) && super::rt_array_len(payload) == 1);
+}
+
 #[test]
 fn bsm_p1_refusals() {
     assert!(!super::rt_session_heap_end(0));

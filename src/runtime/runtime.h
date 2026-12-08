@@ -1028,6 +1028,9 @@ int64_t  rt_enum_payload(int64_t value);
 void     rt_enum_register_renderer(int32_t enum_id, int64_t (*render)(int64_t));
 /* Free a compiler-proven dropped enum box; refuses (0) shared/scoped boxes. */
 int64_t  rt_enum_release_fresh(int64_t value);
+/* Free a caller-owned enum box (never its payload), session/scope-owned too;
+ * refuses (0) unit singletons, interned boxes and non-enums. */
+int64_t  rt_enum_box_free(int64_t value);
 /* Free a compiler-proven dropped HeapFloat box; refuses (0) non-float/scoped boxes. */
 int64_t  rt_float_release_fresh(int64_t value);
 /* Formation probe for heap-typed enum/Option payloads at fail-closed
