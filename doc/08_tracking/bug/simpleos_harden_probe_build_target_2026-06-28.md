@@ -11,7 +11,7 @@ evidence found in the body. This is bookkeeping, not verification.
 
 **Date:** 2026-06-28
 **Category:** build / OS hardening
-**Status:** OPEN
+**Status:** fix-implemented-verification-pending (2026-12-08 audit: harden-probe build target & contract helpers implemented, host checks pass; awaiting QEMU OVMF boot markers)
 
 ## Summary
 

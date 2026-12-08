@@ -17,9 +17,7 @@ builder entrypoint only; the ordinary filesystem-launch goal and this bug stay
 open.
 
 Date: 2026-05-05
-Status: Open — kernel task preparation evidence improved 2026-05-30 and
-status gate added 2026-05-30; real compiler payloads and live
-compiler-operation proof remain open.
+Status: OPEN (P2) — 2026-12-08 audit: build-to-guest receipt gate verified (15/15, 2/2 PASS on ARM64), but standalone guest compiler payloads & live kernel exec control transfer remain unimplemented.
 
 ## Problem
 
@@ -225,4 +223,4 @@ audit requirement that the scenario pass.
 - **Host unit verification (no QEMU launched):**
   - Fixed `test/01_unit/os/port/deploy_toolchains_status_spec.spl` (removed contradictory `"READY"` expectation so it enforces fail-closed blocking on host staging booleans): `2 total, 2 passed, 0 failed`.
   - Extended `test/01_unit/os/toolchain/guest_toolchain_execution_gate_spec.spl` with build-to-guest real-payload wiring positive & negative tests: `15 total, 15 passed, 0 failed`.
-- **Status:** `fix-implemented-verification-pending` — `waiting-for:` QEMU guest boot producing real compiler payloads, authoritative target-native execution receipt, and loader-owned consume-once token.
+- **Status:** OPEN (P2) — reverted from `fix-implemented-verification-pending` on 2026-12-08: only the receipt-binding gate is implemented (`guest_toolchain_execution_gate_spec.spl` 15/15, `deploy_toolchains_status_spec.spl` 2/2 PASS); standalone guest compiler payloads and live kernel exec control transfer remain unimplemented.

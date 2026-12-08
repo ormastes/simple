@@ -1,5 +1,7 @@
 # SimpleOS baremetal backend-resolve empty-override trap — partial fix, deeper trap remains
 
+Status: fix-implemented-verification-pending (2026-12-08 audit: fixed host_path.spl env_get_nilable collision; ARM64 specs 4/4, 5/5, 20/20 pass; awaiting QEMU SimpleOS serial verification)
+
 ## Triage 2026-11-25 — deferred to the SimpleOS QEMU/bootstrap lane (status unchanged: OPEN)
 
 Triaged in the P2 ledger pass on worktree `wt-p2w5-al` (release/1.0.0 HEAD

@@ -65,7 +65,7 @@ has not been run in this session.
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** decode-string fault fixed live; canonical renderer now stalls before first frame
+**Status:** fix-implemented-verification-pending (2026-12-08 audit: baremetal rt_string_split raw RuntimeArray* + byte-index scanners implemented, baremetal_string_split_abi_spec 10/10 & bf9_web_utf8_and_vfs_bounds_spec 2/2 pass; awaiting QEMU browser board gate)
 **Component:** stage3 freestanding Simple Web HTML/CSS rendering
 **Evidence:** `build/simpleos_wm_simple2d_goal/serial.log`
 

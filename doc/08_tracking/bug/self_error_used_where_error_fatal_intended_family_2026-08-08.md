@@ -1,5 +1,7 @@
 # `self.error(...)` used where `self.error_fatal(...)` was intended — family sweep
 
+Status: fix-implemented-verification-pending (2026-12-08 audit: MIR parity specs 2/2, 1/1, 3/3 pass on ARM64; awaiting native Stage 2/AOT verification)
+
 ## Triage 2026-11-25 (P2 sweep lane) — still OPEN; not a bounded single-bug fix
 
 Reviewed for the release/1.0.0 P2 sweep. This is a multi-site diagnostic-severity
