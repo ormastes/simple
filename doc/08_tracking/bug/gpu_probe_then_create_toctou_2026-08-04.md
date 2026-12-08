@@ -1,7 +1,7 @@
 # GPU backend probe-then-create TOCTOU makes offload gates flaky and vacuous
 
 - **Date:** 2026-08-04
-- **Status:** parity spec FIXED. **All 7 originally-listed siblings are now FIXED**
+- **Status:** wait-verify (parity + Vulkan strict + engine_strict_create_toctou pass on ARM64; macOS Metal / CUDA cross-platform validation remains). **All 7 originally-listed siblings are now FIXED**
   and landed, together with both legacy mirrors (see Campaign below). The family is
   **larger than the seven** — a second sweep found 5 more instances, still OPEN, the
   biggest of which (`cuda_strict_spec.spl`) has ~19 prediction-gated examples.
@@ -673,3 +673,12 @@ Proof on the GB10 host, `vulkan_strict_spec`:
 | `SIMPLE_2D_CREATE_FAULT=vulkan SIMPLE_2D_REQUIRE_VULKAN=1` | **16/19, rc=1**: -009, -010 and -011 fail |
 | `SIMPLE_2D_REQUIRE_VULKAN=1` | 19/19 (the real device creates) |
 | `SIMPLE_2D_PROBE_FAULT=vulkan SIMPLE_2D_REQUIRE_VULKAN=1` | 19/19 (the create is asserted, not the probe) |
+
+## ARM64 Audit (2026-12-08, A2-V3)
+
+- `test/01_unit/lib/gpu/engine2d/engine_strict_create_toctou_spec.spl`: `4/4 PASS` (interpreter mode, ARM64).
+- `test/02_integration/rendering/web_engine2d_gpu_offload_parity_spec.spl`: `17/17 PASS` with Vulkan `GPU-PROVEN` (interpreter mode, ARM64).
+- `test/02_integration/rendering/vulkan_strict_spec.spl`: `19/19 PASS` with Vulkan `GPU-PROVEN` (interpreter mode, ARM64).
+- `test/02_integration/rendering/cuda_strict_spec.spl`: `25/26` (1 failure `draw_rounded_rect`; `cuda-set-mask` cleanly skipped as `cpu_fallback`).
+- `test/05_perf/graphics_2d/backend_probe_spec.spl`: `4/6` (2 macOS Metal examples fail on Linux).
+- Disposition: `wait-verify` (gated on macOS Metal and CUDA cross-platform verification).
