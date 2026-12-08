@@ -244,7 +244,7 @@ static void check_strict_index_panic(SplArray* array, int64_t idx, int64_t len, 
     int status = 0;
     pid_t waited;
     do { waited = waitpid(pid, &status, 0); } while (waited < 0 && errno == EINTR);
-    int n = snprintf(expected, sizeof(expected), "PANIC: bounds_check intrinsic index=%lld len=%lld\n",
+    int n = snprintf(expected, sizeof(expected), "error: semantic: array index out of bounds: index is %lld but length is %lld\n",
                      (long long)idx, (long long)len);
     CHECK(waited == pid && WIFEXITED(status) && WEXITSTATUS(status) == 1,
           "strict u%d failure must exit 1, status=%d", bits, status);

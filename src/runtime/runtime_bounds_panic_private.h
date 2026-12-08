@@ -7,7 +7,7 @@
 #include <stdlib.h>
 
 static inline void rt_bounds_panic_private(int64_t index, int64_t len) {
-    fprintf(stderr, "PANIC: bounds_check intrinsic index=%lld len=%lld\n",
+    fprintf(stderr, "error: semantic: array index out of bounds: index is %lld but length is %lld\n",
             (long long)index, (long long)len);
     exit(1);
 }

@@ -9902,7 +9902,7 @@ pub extern "C" fn rt_contains(collection: RuntimeValue, value: RuntimeValue) -> 
 #[no_mangle]
 pub extern "C" fn __simple_intrinsic_bounds_check(index: i64, len: i64) -> i64 {
     if index < 0 || index >= len {
-        eprintln!("PANIC: bounds_check intrinsic index={index} len={len}");
+        eprintln!("error: semantic: array index out of bounds: index is {index} but length is {len}");
         crate::sandbox_exit::before_fatal();
         std::process::exit(1);
     }
