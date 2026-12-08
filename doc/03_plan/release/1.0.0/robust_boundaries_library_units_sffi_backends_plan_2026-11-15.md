@@ -370,3 +370,44 @@ P0 baseline + inventory + manifest drift; P1 shared diagnostics (scaffold landed
 - Never commit, checkout or stash in `C:/dev/simple`. Kill by PID only. Clang/lld only, never GCC.
 - Keep >=24 GB RAM free. If C: drops below 25 GB free, clean only merged worktrees and old run dirs.
 - Never use `--no-verify`. Open PRs ready (not draft).
+
+## Wave 5 Closeout (2026-12-08, Linux aarch64 + ARM SVE2 + NVIDIA Thor)
+
+All remaining achievable workstreams on the Linux aarch64 + ARM SVE2 + NVIDIA Thor host landed against `release/1.0.0`:
+
+### Landed PRs
+- **PR #15345 — SFFI Crypto v2 C runtime externs (todo 905):** implemented `src/runtime/runtime_crypto_sffi_v2_impl.h` (included in `src/runtime/runtime_native.c`, prototypes in `src/runtime/runtime.h`, capsule build updated), fixed `spl_crypto_make_bytes` to build tagged `[u8]` `RuntimeValue` arrays, fixed `ssh_cipher_live.spl:59` annotation, filed compiler MIR bug `doc/08_tracking/bug/native_result_ok_u64_unannotated_local_unboxed_2026-12-08.md`, and updated `todo_db.sdn` row 905.
+- **PR #15348 — NVIDIA Thor CUDA mapped host memory & resident ring polling (todo 908):** added `svmg_resident_loop` (`ld.acquire.sys.global.u32` / `st.release.sys.global.u32`) to `src/lib/gc_async_mut/gpu_lane/svmg_cuda_kernel.ptx` (updated `.sha256`), wired `run_mapped_ring_probe` in `cuda_resident_session.spl`, added live Thor assertions, and closed bug doc + `todo_db.sdn` row 908.
+- **PR #15350 — P4b internal ELF linker Linux ARM64 receipt (todo 930):** ran pure-Simple `internal_link_native("linux", "aarch64", ...)` on compiled `hello_native.spl` AOT object (`[linker] engine=internal:elf`), verified ELF execution prints `Hello World`, committed `doc/10_metrics/bootstrap/p4b_internal_linker_linux_receipt.txt`, and closed `todo_db.sdn` row 930.
+- **PR #15352 — Direction B `simple run --link <shared-lib>`:** wired repeatable `--link <path>` / `--link=<path>` in `misc_commands.rs`, `main.rs`, `src/app/run/main.spl`, `dynamic_sffi.rs` (`LINKED_LIBRARIES`, `register_linked_library`, `try_call_linked_library`), and `interpreter_sffi.rs` (`has_linked_library_symbol`), plus `rt_cuda_stream_synchronize` interpreter registration and `SIMPLE_BINARY` honor in SFFI roundtrip specs.
+- **PR #15354 — `@sffi` resource call-site & `*R`/`@R` RC lowering (todo 923):** added `resource_sharing_mode`/`resource_retain_symbol`/`resource_wrapper_release_symbol`/`resource_is_thread_safe` in `resource_registry.spl`; wired `Name.open(...)` (`MethodCall` + `StaticCall`), non-close wrapper method lowering with `MirCallOrigin.Foreign`, shared `*R` / atomic `@R` retain & release (`sharing: none` and non-`thread_safe` `@R` rejected), and BorrowChecker double-close/use-after-close enforcement in `MirLowering`; added `test/01_unit/compiler/resource/resource_sffi_lowering_spec.spl` and updated `todo_db.sdn` row 923.
+- **PR #15355 — Inferred method-receiver owner resolution (todo 1091):** updated `src/compiler/90.tools/lint/rules/origin_import_graph.spl` to emit `.#field.*` and `.#ret` SIF metadata (appended after function records to preserve positional indices) and infer method-receiver owners across call results, aggregate fields, and generic containers/functions across transitive SIF hops; added `test/01_unit/compiler/lint/origin_inferred_receiver_spec.spl` + fixtures and closed `todo_db.sdn` row 1091.
+
+### Observed Verification Matrix (on `SEED_BIN` + native probes)
+- **C / native / hardware probes:**
+  - `sffi_crypto_v2_c_runtime_test.c`: `SFFI_CRYPTO_V2_C_RUNTIME_TEST PASSED (0 failures)`
+  - `/tmp/sffi_crypto_native_probe` (`native-build --runtime-bundle core-c-bootstrap`): `SFFI_CRYPTO_NATIVE_PROBE: failures=0`
+  - `/tmp/rb_hello_seed_il` (`internal_link_native` ELF): `Hello World` (`exit 0`)
+  - `sve_rdvl_vector_length.c` (ARM SVE2): `PASS: sve vl bytes=16`
+  - `gpu_provider_receipt_identity_v1.c`: `PASS: receipt identity shared with the dynamic loader` (`11/11`)
+  - Rust unit tests: `cargo test --target-dir build/seed-cuda-target -p simple-compiler dynamic_sffi`: `23 passed; 0 failed`
+- **Shell gates:**
+  - `check-build-no-gpu-sdk.shs --selftest`: `PASS — selftest: 11 fixture(s) checked` (live run compiled 85/85 modules cleanly; link in clean worktree stopped on missing host `-ltinfo`)
+  - `check-gpu-provider-identity-optional-v1.shs`: `PASS`
+  - `check-torch-dyn-facade-lexical-owner.shs`: `PASS - 9 file(s) checked, 0 baselined raw call site group(s), 0 new, 0 stale`
+  - `check-torch-dyn-facade-registration-parity.shs`: `PASS - 68 facade symbol(s) x 3 lanes checked, 96 baselined gap(s), 0 new, 0 stale`
+  - Note: `check-library-unit-drift.shs --selftest` and `check-source-ownership.shs --selftest` returned `ERROR (interpreter rc=134)` under `SEED_BIN` in this worktree without a deployed pure-Simple `bin/simple`; their underlying Pure-Simple specs (`library_unit_drift_v1_spec`, `build_doctor_source_ownership_spec`) passed directly below.
+- **Simple specs (`SEED_BIN`):**
+  - SFFI integration (8/8 files): `direction_b_import_roundtrip_spec` 8/8, `rsa_sha512_reference_import_spec` 3/3, `direction_a_c_roundtrip_spec` 7/7, `direction_a_cpp_roundtrip_spec` 13/13, `callback_roundtrip_spec` 18/18, `layout_verification_roundtrip_spec` 18/18, `sffi_randutf8_runtime_spec` 4/4, `sffi_remaining_runtime_parity_spec` 5/5.
+  - SSH Crypto v2: `ssh_aes256_gcm_v2_typed_failure_spec` PASS, `ssh_aes256_gcm_v2_bench_spec` PASS.
+  - CUDA Thor live (unset + `CUDA_RESIDENT_FORCE=1`): `cuda_host_mapped_externs_spec` 7/7, `cuda_resident_watchdog_provider_spec` 5/5, `cuda_resident_live_watchdog_gate_spec` 3/3, `cuda_resident_mapped_memory_acceptance_spec` 2/2, `cuda_resident_session_spec` 19/19 unset & 19/19 `CUDA_RESIDENT_FORCE=1`, `cuda_vm_executor_conformance_spec` 2/2, `cuda_driver_loader_spec` PASS.
+  - Compiler resources (`test/01_unit/compiler/resource/`): `resource_sffi_lowering_spec` 9/9, `resource_sffi_synth_spec` 13/13, `resource_interp_drop_spec` 3/3, plus 14 existing resource specs PASS (2 unrelated untouched specs failed pre-existing 5-arg `HirExprKind.MethodCall` arity mismatch; `resource_sffi_pilot_spec` kept `@tag:in-development` RED for stage-3 seed parser parity).
+  - Origin inference (`test/**/origin*_spec.spl`, 10/10 files): `origin_inferred_receiver_spec` 4/4, `origin_owner_field_spec` 11/11, `origin_field_method_spec` 8/8, `origin_sif_summary_spec` 7/7, `hir_origin_table_spec` 22/22, `bound_origin_facts_spec` 12/12, `origin_owner_field_sif_spec` 3/3, `origin_field_method_sif_spec` 2/2, `robust_origin_owner_field_acceptance_spec` 3/3, `robust_origin_field_method_acceptance_spec` 3/3.
+  - Library unit / SVE / No-GPU-SDK / Backend contracts: `library_unit_drift_v1_spec` 6/6, `build_doctor_source_ownership_spec` 7/7, `bootstrap_no_gpu_sdk_spec` 5/5, `vector_length_spec` 6/6, `backend_contracts_spec` 12/12, `cuda_driver_loader_spec` 4/4 all PASS.
+  - Bootstrap evidence: `windows_bootstrap_evidence_spec` 3/5 PASS (928x2 + 930 PASS; Windows-only 929 & 931 fail as expected on Linux ARM64).
+
+### Remaining Blocked Items (outside Linux aarch64 / seed scope)
+1. **Windows host bootstrap & native self-hosted campaign:** todos 919, 928, 929, 931 (and `C:/dev/wt/nativever-ow5` native `specs.txt` 65-spec qualification).
+2. **macOS / Darwin & GB10 Vulkan / libtorch hosts:** todos 920 (GB10 Vulkan), 1095/1097/1103 (macOS), 1090 (remaining Torch dynamic facade JIT/interp/libtorch gaps).
+3. **Stage-3/4 self-host seed parser parity:** `resource_sffi_pilot_spec` (`todo 923` final seed-parser item) and deployed pure-Simple `bin/simple` self-host qualification (`windows_bootstrap_evidence` / Stage-4).
+4. **Open compiler MIR bug filed during Phase 1:** `doc/08_tracking/bug/native_result_ok_u64_unannotated_local_unboxed_2026-12-08.md`.
