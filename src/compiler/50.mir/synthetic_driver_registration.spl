@@ -7,7 +7,7 @@
 # attribute grows an ops binding or impl-to-ops derivation rule.
 
 use compiler.hir.hir_definitions.{HirFunction, HirBlock, HirStmt, HirStmtKind, HirExpr, HirExprKind, HirCallArg}
-use compiler.hir.hir_types.{HirType, SymbolId, SymbolTable}
+use compiler.hir.hir_types.{HirType, ScopeId, SymbolId, SymbolTable}
 use compiler.common.attributes.{DriverManifestAttrKind}
 use compiler.hir.function_cold_attrs_v1.{cold_driver_manifest_attr_v1, cold_has_driver_manifest_attr_v1}
 
@@ -225,7 +225,16 @@ fn classify_register_static_driver_args(args: [HirCallArg], symbols: SymbolTable
             false
     RegisterStaticDriverCall(found: true, has_ops_value: false, ops_value_name: "")
 
+# Range then membership, as `SymbolTable.lookup_binding_scope_raw_v1` checks:
+# an interface-pruned table (`hir_interface_scope_prune_v1`) keeps only the
+# current-scope chain and the root, so an in-range id can still be absent, and
+# a missing-key `symbols.scopes[id]` reads 0 natively instead of failing.
+fn driver_scope_present(symbols: SymbolTable, scope_id: ScopeId) -> bool:
+    scope_id.id >= 0 and scope_id.id < symbols.next_scope_id and symbols.scopes.has(scope_id.id)
+
 fn find_driver_ops_value(symbols: SymbolTable) -> text?:
+    if not driver_scope_present(symbols, symbols.current_scope):
+        return None
     val scope = symbols.scopes[symbols.current_scope.id]
     for name in scope.symbols.keys():
         val id = SymbolId(id: scope.symbols[name])
@@ -236,6 +245,8 @@ fn find_driver_ops_value(symbols: SymbolTable) -> text?:
 fn symbol_name_in_current_scope(symbol_id: SymbolId, symbols: SymbolTable) -> text:
     var scope_id = symbols.current_scope
     loop:
+        if not driver_scope_present(symbols, scope_id):
+            break
         val scope = symbols.scopes[scope_id.id]
         for name in scope.symbols.keys():
             if scope.symbols[name] == symbol_id.id:
