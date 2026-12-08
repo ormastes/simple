@@ -176,11 +176,12 @@ No. A full-CLI MIR worker does not fit in 6 GB, and the replay still does
 not reach MIR lowering in 16 GiB. In order:
 
 1. **Interface HIR of 1,896 modules: 10.7 GB at HIR end with both fixes.**
-   The remaining 6.3 MiB per module is the interface projection itself,
-   mostly symbol tables of imported declarations (the census above), plus
-   the runtime's heap-registry table, which grows with the live object count
-   (0.9 MiB per module, runtime-owned). For 6 GB at a 1.7 GB pre-HIR floor,
-   the slope would have to be under 2.3 MiB per module. The next owner is
+   The remaining slope, 6.2 MiB per module (6,320 KiB) in total, is the
+   interface projection plus runtime overhead. By the base profile: decoded
+   symbol tables 2.7, heap-registry table 0.9 (runtime-owned), raw-struct
+   promotion copies 0.8, other decoded HIR 0.8, decoded lines under 0.55;
+   the rest is unattributed (the profile samples small blocks). For 6 GB at
+   a 1.7 GB pre-HIR floor, the slope would have to be under 2.3 MiB per module. The next owner is
    step 2 of `doc/05_design/compiler/perf/hir_import_replica_residency_v1.md`:
    do not hold per-importer replicas of imported symbol rows in
    interface-only modules. It needs the inventory of what MIR reads through
