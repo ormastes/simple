@@ -14090,11 +14090,15 @@ int64_t rt_typed_bytes_u64_le_at(SplArray* a, int64_t idx) {
 int64_t rt_typed_bytes_u64_le_unchecked(SplArray* a, int64_t idx) {
     RtCoreArray* array = rt_core_array_ptr(a);
     if (!array) return 0;
+    if (array->flags & RT_CORE_ARRAY_FLAG_BYTES) {
+        const uint8_t* bytes = (const uint8_t*)array->data + idx;
+        uint64_t value = (uint64_t)rt__shared_read_u32_le(bytes);
+        value |= (uint64_t)rt__shared_read_u32_le(bytes + 4) << 32;
+        return (int64_t)value;
+    }
     uint64_t v = 0;
     for (int shift = 0; shift < 8; shift++) {
-        uint64_t byte = (array->flags & RT_CORE_ARRAY_FLAG_BYTES)
-            ? ((uint8_t*)array->data)[idx + shift]
-            : (uint64_t)(rt_core_as_int(((int64_t*)array->data)[idx + shift]) & 0xff);
+        uint64_t byte = (uint64_t)(rt_core_as_int(((int64_t*)array->data)[idx + shift]) & 0xff);
         v |= byte << (shift * 8);
     }
     return (int64_t)v;

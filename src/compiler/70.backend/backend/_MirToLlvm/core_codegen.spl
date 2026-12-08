@@ -3333,17 +3333,21 @@ impl MirTextCodegen for MirToLlvm:
                 call_func_name = "@simple.dense.u32_at"
             elif call_func_name == "@rt_array_len" and args.len() == 1:
                 call_func_name = "@simple.dense.array_len"
-        # Inline typed-bytes LE loads (no per-call registry lock). Only when
-        # the destination is a plain i64; anything else keeps the runtime call.
+        # Inline typed-bytes LE loads (no per-call registry lock, and packed
+        # FLAG_BYTES arrays branch around the 8-slot gather when dense fast
+        # paths are active).
         val inline_tb_width = self.inline_typed_bytes_le_supported(call_func_name, args.len())
         if inline_tb_width > 0 and has_dest and self.valid_llvm_type(self.get_local_type(dest_id)) == "i64":
-            val tb_arr = self.value_as_type(self.translate_operand_at(args, 0), self.get_operand_type_at(args, 0), "i64")
-            val tb_idx = self.value_as_type_signed(self.translate_operand_at(args, 1), self.get_operand_type_at(args, 1), "i64", self.get_operand_unsigned_at(args, 1))
-            self.emit_inline_typed_bytes_le(dest_name, tb_arr, tb_idx, inline_tb_width)
-            self.value_types[dest_name] = "i64"
-            self.unsigned_locals[dest_id] = self.lookup_function_return_unsigned(call_func_name)
-            self.defined_locals[dest_id] = true
-            return
+            if not self.debug_info and not self.xray_module_on and dense_os_ok and dense_arch_ok:
+                call_func_name = if inline_tb_width == 8: "@simple.dense.bytes_u64_le_at" else: "@simple.dense.bytes_u32_le_at"
+            else:
+                val tb_arr = self.value_as_type(self.translate_operand_at(args, 0), self.get_operand_type_at(args, 0), "i64")
+                val tb_idx = self.value_as_type_signed(self.translate_operand_at(args, 1), self.get_operand_type_at(args, 1), "i64", self.get_operand_unsigned_at(args, 1))
+                self.emit_inline_typed_bytes_le(dest_name, tb_arr, tb_idx, inline_tb_width)
+                self.value_types[dest_name] = "i64"
+                self.unsigned_locals[dest_id] = self.lookup_function_return_unsigned(call_func_name)
+                self.defined_locals[dest_id] = true
+                return
         var arg_parts: [text] = []
         var arg_tys: [text] = []
         var arg_i = 0

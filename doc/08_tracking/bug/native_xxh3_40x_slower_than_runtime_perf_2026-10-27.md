@@ -141,3 +141,17 @@ No candidate with a facade is unbacked in this stage2 native build: every sha256
 - `src/compiler/60.mir_opt/mir_opt/_Inline/policy.spl`: updated `_has_explicit_always_inline_marker` to honor `MirFunction.is_inline` (`@inline` / `@always_inline`) and added `_xxh3_ld64`, `_xxh3_ld32`, `_xxh64_load_u64_le`, `_xxh64_load_u32_le`, `_xxh64_merge_round`, `_rotl64`, `_fold64`, and `_xorshift` to `_is_crypto_primitive`.
 - Verified (`--mode=interpreter`): `xxh3_kat_spec.spl` 15/15 PASS, `xxhash_kat_spec.spl` 17/17 PASS, `inline_typed_bytes_load_spec.spl` 7/7 PASS, `inline_crypto_policy_spec.spl` 3/3 PASS, `short_inline_provenance_spec.spl` 4/4 PASS.
 - Status remains `OPEN`: native throughput still awaits stage2/stage3 compiler rebuild and `[u8]` `FLAG_BYTES` packed allocation / loop-invariant validation hoisting.
+
+## 2026-12-08: packed `[u8]` `FLAG_BYTES` lowering and branched lock-free `@simple.dense.bytes_u{64,32}_le_at` (`work/goal-fix-p2-opt-struct-20261208`)
+
+- `src/compiler/50.mir/mir_lowering_stmts.spl`, `src/compiler/50.mir/_MirLowering/function_lowering.spl`, and `src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl`: added `lower_packed_u8_array_lit_v1` + `array_push_receiver_is_u8_v1` and threaded `-> [u8]` tail/slot array literals (`_ksecret()`, `var out: [u8] = []`, `out.push(...)`) to emit `rt_byte_array_new` + `rt_typed_bytes_u8_push` (`RT_CORE_ARRAY_FLAG_BYTES`) instead of boxed 8-byte slots.
+- `src/compiler/70.backend/backend/_MirToLlvm/asm_constraints_helpers.spl` and `src/compiler/70.backend/backend/_MirToLlvm/core_codegen.spl`: emitted lock-free `alwaysinline` LLVM helpers `@simple.dense.bytes_u64_le_at` and `@simple.dense.bytes_u32_le_at` with an explicit `br i1 %is_bytes, label %packed, label %slots` fast path (single unaligned `load i64`/`i32, align 1` on `FLAG_BYTES`, no 8-slot gather execution when packed, and direct `rt_core_array_ptr` lookup without the locked immortal-registry call).
+- `src/runtime/runtime_native.c`: updated `rt_typed_bytes_u64_le_unchecked` to take the `RT_CORE_ARRAY_FLAG_BYTES` `rt__shared_read_u32_le` fast path.
+- Verified:
+  - `test/01_unit/compiler/50.mir/packed_u8_array_lowering_spec.spl`: 2/2 PASS (`--mode=interpreter`)
+  - `test/01_unit/compiler/50.mir/inline_typed_bytes_load_spec.spl`: 8/8 PASS (`--mode=interpreter`)
+  - `test/01_unit/lib/common/crypto/xxh3_kat_spec.spl`: 15/15 PASS (`--mode=interpreter`)
+  - `test/01_unit/lib/common/crypto/xxhash_kat_spec.spl`: 17/17 PASS (`--mode=interpreter`)
+  - `test/01_unit/compiler/60.mir_opt/inline_crypto_policy_spec.spl`: 3/3 PASS (`--mode=interpreter`)
+  - Scratch C selfcheck (`cc -std=gnu11 -O2` against `src/runtime/runtime_native.c`): `typed_bytes_u64_check: PASS`
+- Status set to `WAIT-VERIFY`: implementation complete in MIR, LLVM backend, and C runtime; awaits Stage2/Stage3 native rebuild and native XXH3 throughput measurement.

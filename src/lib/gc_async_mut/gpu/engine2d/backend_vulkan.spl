@@ -991,8 +991,23 @@ impl RenderBackend for VulkanBackend:
         shared budget and the per-call cap (VulkanSession.init_with_retry)."""
         self._init_shared(width, height, true)
 
+    me _validate_init_preconditions(width: i32, height: i32) -> bool:
+        if self.initialized or self.owns_session:
+            self.last_error = "Vulkan backend already owns an active session"
+            return false
+        if width <= 0 or height <= 0:
+            self.last_error = "Vulkan framebuffer dimensions are invalid"
+            return false
+        val total_i64 = _i64(width) * _i64(height)
+        if total_i64 <= 0 or total_i64 > 2147483647:
+            self.last_error = "Vulkan framebuffer dimensions exceed 32-bit pixel limit"
+            return false
+        true
+
     me _init_shared(width: i32, height: i32, retry: bool) -> bool:
         self.last_error = ""
+        if not self._validate_init_preconditions(width, height):
+            return false
         var session = if retry: vulkan_shared_session_with_retry() else: vulkan_shared_session()
         if not session.is_valid():
             val reason = if session.init_error == "": "shared-session-invalid" else: session.init_error
@@ -1002,6 +1017,8 @@ impl RenderBackend for VulkanBackend:
 
     me init(width: i32, height: i32) -> bool:
         self.last_error = ""
+        if not self._validate_init_preconditions(width, height):
+            return false
         var session = VulkanSession.create()
         val session_status = session.init()
         # Native status-code comparison has historically been vulnerable to
@@ -1095,11 +1112,7 @@ impl RenderBackend for VulkanBackend:
         self._init_with_session_impl(width, height, session, existing_fb)
 
     me _init_with_session_impl(width: i32, height: i32, session: VulkanSession, existing_fb: i64) -> bool:
-        if self.initialized or self.owns_session:
-            self.last_error = "Vulkan backend already owns an active session"
-            return false
-        if width <= 0 or height <= 0:
-            self.last_error = "Vulkan framebuffer dimensions are invalid"
+        if not self._validate_init_preconditions(width, height):
             return false
         if not session.is_valid():
             self.last_error = "Vulkan session is invalid"
@@ -3236,13 +3249,15 @@ impl RenderBackend for VulkanBackend:
         samples
 
     me read_pixels_with_source() -> Engine2DReadback:
-        vulkan_stat_note_readback(_i64(self.w) * _i64(self.h))
-        if vulkan_order_trace_enabled():
-            vulkan_order_trace("readback-entry dirty={self.dirty} pending_cmd={self.pending_compute_command} pending_n={self.pending_compute_count} cpu_fallback={self.cpu_fallback_used} completion_unknown={self.completion_unknown} fb={self.d_framebuffer}")
         if self.completion_unknown:
             if self._can_delegate_cpu_fallback_readback():
                 return self._readback_cpu_fallback_host()
             return engine2d_readback([], "completion_unknown")
+        if not self.initialized or self.w <= 0 or self.h <= 0:
+            return engine2d_readback([], "readback_failed")
+        vulkan_stat_note_readback(_i64(self.w) * _i64(self.h))
+        if vulkan_order_trace_enabled():
+            vulkan_order_trace("readback-entry dirty={self.dirty} pending_cmd={self.pending_compute_command} pending_n={self.pending_compute_count} cpu_fallback={self.cpu_fallback_used} completion_unknown={self.completion_unknown} fb={self.d_framebuffer}")
         # With frame batching enabled (enable_frame_batching(), used by the
         # "vulkan"/"metal-on-vulkan"/"directx-on-vulkan" Engine2D lanes),
         # draw calls only enqueue compute dispatches into a not-yet-submitted
