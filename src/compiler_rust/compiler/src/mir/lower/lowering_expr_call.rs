@@ -1458,8 +1458,9 @@ impl<'a> MirLowerer<'a> {
             let callee_reg = self.lower_expr(callee)?;
 
             let (param_types, mut return_type, signature_declared) = self.function_signature_for_callee(callee, args);
-            // An undeclared callee (a lambda local) answers a tagged word, but
-            // the call expression is typed with the lambda's body type. When
+            // An undeclared callee (an `any` value holding a closure) answers a
+            // tagged word, but the call expression may be typed with a raw
+            // scalar (before todo 1110 a lambda local had the body's type). When
             // that is a raw scalar, a consumer (a `-> i64` return, an `i64`
             // slot) takes the vreg as raw, and the closure boundary's result
             // was never decoded: the lambda's own boxed entry then boxed the

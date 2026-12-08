@@ -37,29 +37,10 @@ impl Lowerer {
     }
 
     /// The `Function` type of a function value, if `e` is statically one: a
-    /// lambda, a local bound to a lambda (HIR types both with the lambda
-    /// BODY's type), a composition (`Block` ending in a lambda), or anything
-    /// typed `fn(..)` (a named function, a fn-typed param or local).
-    pub(crate) fn function_value_type(&mut self, e: &HirExpr, ctx: &FunctionContext) -> Option<TypeId> {
-        match &e.kind {
-            HirExprKind::Lambda { params, body, .. } => {
-                return Some(self.module.types.register(HirType::Function {
-                    params: params.iter().map(|(_, ty)| *ty).collect(),
-                    ret: body.ty,
-                }))
-            }
-            HirExprKind::Local(idx) => {
-                if let Some(fn_ty) = ctx.lambda_local_fn_types.get(idx) {
-                    return Some(*fn_ty);
-                }
-            }
-            HirExprKind::Block(stmts) => {
-                if let Some(HirStmt::Expr(tail)) = stmts.last() {
-                    return self.function_value_type(tail, ctx);
-                }
-            }
-            _ => {}
-        }
+    /// lambda (typed `fn(params) -> body` since todo 1110), a local, slot or
+    /// arm holding one, a composition block, a named function, a fn-typed
+    /// param or local.
+    pub(crate) fn function_value_type(&mut self, e: &HirExpr, _ctx: &FunctionContext) -> Option<TypeId> {
         matches!(self.module.types.get(e.ty), Some(HirType::Function { .. })).then_some(e.ty)
     }
 
@@ -82,9 +63,6 @@ impl Lowerer {
         let mut bind = |name: String, value: HirExpr, fn_ty: Option<TypeId>, ctx: &mut FunctionContext| {
             let ty = fn_ty.unwrap_or(value.ty);
             let idx = ctx.add_local(name, ty, ast::Mutability::Immutable);
-            if let Some(fn_ty) = fn_ty {
-                ctx.lambda_local_fn_types.insert(idx, fn_ty);
-            }
             stmts.push(HirStmt::Let {
                 local_index: idx,
                 ty,
@@ -115,13 +93,7 @@ impl Lowerer {
         };
         // The composition is typed `fn(..)` for the same reason: a call
         // through the composed value is a declared boundary.
-        let ty = match &lambda.kind {
-            HirExprKind::Lambda { params, body, .. } => self.module.types.register(HirType::Function {
-                params: params.iter().map(|(_, ty)| *ty).collect(),
-                ret: body.ty,
-            }),
-            _ => lambda.ty,
-        };
+        let ty = lambda.ty;
         stmts.push(HirStmt::Expr(lambda));
         Ok(HirExpr {
             kind: HirExprKind::Block(stmts),

@@ -983,15 +983,6 @@ impl Lowerer {
                     self.bind_uninferred_local(local_index, value.as_ref(), ctx);
                 }
                 ctx.locals[local_index].trait_dispatch_owner = trait_dispatch_owner;
-                // A lambda, or a block yielding one (`val h = f >> g`).
-                if let Some(v) = value
-                    .as_ref()
-                    .filter(|v| matches!(v.kind, HirExprKind::Lambda { .. } | HirExprKind::Block(_)))
-                {
-                    if let Some(fn_ty) = self.function_value_type(v, ctx) {
-                        ctx.lambda_local_fn_types.insert(local_index, fn_ty);
-                    }
-                }
                 self.record_optional_trait_payload(let_stmt.ty.as_ref().or(pattern_type), local_index, ctx);
                 if let Some(result_payload_types) = result_projection_type {
                     ctx.result_projection_types.insert(local_index, result_payload_types);
@@ -1147,9 +1138,8 @@ impl Lowerer {
                 // parameter and result types from the local, as a `let` with
                 // an annotation does (todo 1110).
                 let lambda_expected = match (&target.kind, &assign.value) {
-                    (HirExprKind::Local(idx), ast::ast::Expr::Lambda { .. }) => {
-                        let fn_ty = ctx.lambda_local_fn_types.get(idx).copied().unwrap_or(target.ty);
-                        matches!(self.module.types.get(fn_ty), Some(HirType::Function { .. })).then_some(fn_ty)
+                    (HirExprKind::Local(_), ast::ast::Expr::Lambda { .. }) => {
+                        matches!(self.module.types.get(target.ty), Some(HirType::Function { .. })).then_some(target.ty)
                     }
                     _ => None,
                 };
@@ -1922,12 +1912,12 @@ impl Lowerer {
                     capture_all: false,
                 };
                 // Bind the closure at its DECLARED signature when the fn is
-                // fully annotated. HIR types a lambda as its BODY type, so an
-                // unannotated binding is not a function type, and a call to it
-                // from INSIDE another nested fn (where it is a capture, out of
-                // reach of the intraprocedural `propagate_closure_call_types`)
-                // got an `ANY` call boundary that the JIT closure ABI refuses --
-                // dropping the whole module to the interpreter. Partially
+                // fully annotated, so the closure's parameter types are the
+                // declared ones rather than the erased `ANY` of an unannotated
+                // lambda. (Before todo 1110 a lambda was typed as its BODY type
+                // and a call to an unannotated binding from INSIDE another
+                // nested fn got an `ANY` call boundary that the JIT closure ABI
+                // refused -- dropping the whole module to the interpreter.) Partially
                 // annotated, generic or variadic fns keep the untyped binding.
                 // Bug: doc/08_tracking/bug/jit_lowering_clamp_f_engine_color_2026-07-02.md
                 let declared_fn_ty = match &f.return_type {
@@ -4237,7 +4227,7 @@ impl Lowerer {
         let HirExprKind::Local(idx) = target.kind else {
             return Ok(());
         };
-        let Some((target_params, target_ret)) = self.known_fn_signature(target, ctx) else {
+        let Some((target_params, target_ret)) = self.known_fn_signature(target) else {
             return Ok(());
         };
         let script_fn = crate::hir::lower::lowerer::entry_script_mode() && self.current_function_owner.is_none();
@@ -4245,7 +4235,7 @@ impl Lowerer {
             return Ok(());
         }
         let name = ctx.locals.get(idx).map(|l| l.name.as_str()).unwrap_or("<local>");
-        if let Some((params, ret)) = self.known_fn_signature(value, ctx) {
+        if let Some((params, ret)) = self.known_fn_signature(value) {
             let mut visited = std::collections::HashSet::new();
             let same = params.len() == target_params.len()
                 && params
@@ -4268,32 +4258,20 @@ impl Lowerer {
                 sig(&params, ret)
             )));
         }
-        // Only a value whose own shape proves it is not a closure: HIR types a
-        // lambda, and a local, call or field holding one, with the lambda
-        // BODY's type, so those stay allowed whatever their type says. That
-        // includes the function-valued operators (`x |> mk` where `mk` returns
-        // a closure, layer `~>`, parallel): HIR types their result from an
-        // operand, not as a function. `f >> g` never reaches here as a Binary:
-        // the parser emits ShiftRight, and `lower_binary` desugars it to a
-        // closure-yielding block whenever an operand is a function value, so a
-        // `>>` still Binary here is an integer shift and is rejected (it used
-        // to exempt `BinOp::Compose`, which nothing produced, and so rejected
-        // `f = first >> second` with E1003 while the interpreter composed).
-        if !matches!(
-            value.kind,
-            HirExprKind::Integer(_)
-                | HirExprKind::Float(_)
-                | HirExprKind::Bool(_)
-                | HirExprKind::String(_)
-                | HirExprKind::Tuple(_)
-                | HirExprKind::Array(_)
-                | HirExprKind::Dict(_)
-                | HirExprKind::Unary { .. }
-        ) && !matches!(
+        // A lambda, and a local, call, field or element holding one, is
+        // function-typed (todo 1110), so a non-callable TYPE is evidence on
+        // its own. Except the function-valued operators (`x |> mk` where `mk`
+        // returns a closure, layer `~>`, parallel): HIR types their result
+        // from an operand, not as a function. `f >> g` of function values is
+        // desugared by `lower_binary` into a function-typed closure block, so
+        // a `>>` still Binary here is an integer shift. A suffix-guessed
+        // return type is not evidence either.
+        if matches!(
             value.kind,
             HirExprKind::Binary { op, .. }
-                if !matches!(op, BinOp::PipeForward | BinOp::LayerConnect | BinOp::Parallel)
-        ) {
+                if matches!(op, BinOp::PipeForward | BinOp::LayerConnect | BinOp::Parallel)
+        ) || self.suffix_guessed_return_types.contains(&value.ty)
+        {
             return Ok(());
         }
         let found = match self.module.types.get(value.ty) {
@@ -4312,18 +4290,9 @@ impl Lowerer {
         )))
     }
 
-    /// The function signature `e` is known to have: its own `Function` type,
-    /// a lambda's parameters and body type, or the recorded function type of
-    /// a lambda-bound local.
-    fn known_fn_signature(&self, e: &HirExpr, ctx: &FunctionContext) -> Option<(Vec<TypeId>, TypeId)> {
-        let ty = match &e.kind {
-            HirExprKind::Lambda { params, body, .. } => {
-                return Some((params.iter().map(|(_, ty)| *ty).collect(), body.ty));
-            }
-            HirExprKind::Local(idx) => ctx.lambda_local_fn_types.get(idx).copied().unwrap_or(e.ty),
-            _ => e.ty,
-        };
-        match self.module.types.get(ty) {
+    /// The function signature `e` has, when its type is a function type.
+    fn known_fn_signature(&self, e: &HirExpr) -> Option<(Vec<TypeId>, TypeId)> {
+        match self.module.types.get(e.ty) {
             Some(HirType::Function { params, ret }) => Some((params.clone(), *ret)),
             _ => None,
         }

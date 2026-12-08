@@ -14,6 +14,9 @@ use crate::hir::types::*;
 // `Lowerer::join_class` codes of the two classes numeric promotion joins.
 const JOIN_INT: u8 = 1;
 const JOIN_FLOAT: u8 = 2;
+/// A function value (a lambda, a named function value, a call returning one):
+/// it shares a slot only with a function of the same signature (todo 1110).
+const JOIN_FN: u8 = 6;
 
 fn hir_expr_definitely_returns(expr: &HirExpr) -> bool {
     match &expr.kind {
@@ -459,8 +462,15 @@ impl Lowerer {
             HirType::String => Some(3),
             HirType::Array { .. } => Some(4),
             HirType::Dict { .. } => Some(5),
+            HirType::Function { .. } => Some(JOIN_FN),
             _ => None,
         }
+    }
+
+    /// Two function types with the same parameter and result types.
+    fn fn_types_agree(&self, a: TypeId, b: TypeId) -> bool {
+        let mut visited = std::collections::HashSet::new();
+        self.hir_types_structurally_equal(a, b, &mut visited, 0)
     }
 
     /// Two judged types that cannot share one slot: different classes, or
@@ -493,6 +503,10 @@ impl Lowerer {
             Some(HirType::Array { element, .. }) => format!("[{}]", self.join_type_name(*element)),
             Some(HirType::Dict { key, value }) => {
                 format!("Dict<{}, {}>", self.join_type_name(*key), self.join_type_name(*value))
+            }
+            Some(HirType::Function { params, ret }) => {
+                let ps: Vec<String> = params.iter().map(|&p| self.join_type_name(p)).collect();
+                format!("fn({}) -> {}", ps.join(", "), self.join_type_name(*ret))
             }
             _ => "_".to_string(),
         }
@@ -569,7 +583,9 @@ impl Lowerer {
         let both_concrete = hir_value_is_concrete(then_arm) && hir_value_is_concrete(else_arm);
         let (then_hollow, else_hollow) = (hir_hollow_literal_depth(then_arm), hir_hollow_literal_depth(else_arm));
         let hollow = [then_hollow, else_hollow].into_iter().flatten().min();
-        let disagree = a != b || (both_concrete && self.join_types_disagree(then_arm.ty, else_arm.ty, hollow));
+        let disagree = a != b
+            || (both_concrete && self.join_types_disagree(then_arm.ty, else_arm.ty, hollow))
+            || (a == JOIN_FN && !self.fn_types_agree(then_arm.ty, else_arm.ty));
         // A nested hollow then-arm (`[[]]`) defers to its concrete sibling, as a
         // plain `[]` already does in the callers.
         if !disagree && a == b && then_hollow.is_some_and(|d| d > 1) && else_hollow.is_none() {
@@ -927,6 +943,13 @@ impl Lowerer {
         ctx.uninferred_locals.retain(|index, _| *index < saved_locals_len);
         ctx.local_map = saved_local_map;
 
+        // A lambda IS a function value: its type is `fn(params) -> body`, so a
+        // local, tuple/array slot, `Some(..)` payload or if/match arm holding
+        // it is function-typed like any other function value (todo 1110).
+        let ty = self.module.types.register(HirType::Function {
+            params: param_info.iter().map(|(_, ty)| *ty).collect(),
+            ret: body_ty,
+        });
         Ok(HirExpr {
             kind: HirExprKind::Lambda {
                 params: param_info,
@@ -934,7 +957,7 @@ impl Lowerer {
                 body: body_hir,
                 captures,
             },
-            ty: body_ty,
+            ty,
         })
     }
 

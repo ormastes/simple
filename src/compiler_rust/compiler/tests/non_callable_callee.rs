@@ -136,15 +136,15 @@ fn lambda_locals_with_scalar_bodies_stay_callable() {
 }
 
 /// A local that holds a lambda on one path and a scalar on another is not
-/// callable; HIR types it with the lambda body's type, so `f = 5` passes HIR
-/// and only MIR lowering can still refuse the call at compile time (otherwise
-/// it becomes a runtime "value is not callable").
+/// callable. Since todo 1110 the lambda is function-typed in HIR, so the
+/// write or the arm join is itself an E1003 type mismatch; a call through an
+/// int-typed local stays a MIR "is not callable" error.
 #[test]
 fn locals_mixing_lambda_and_scalar_writes_stay_compile_errors() {
     // var reassigned from a lambda to an int
     assert_not_callable("fn main() -> i64:\n    var f = \\: 1\n    f = 5\n    f()\n");
     // if expression with a lambda arm and an int arm
-    assert_not_callable("fn main() -> i64:\n    val c = true\n    val f = if c: \\: 1 else: 5\n    f()\n");
+    assert_type_mismatch("fn main() -> i64:\n    val c = true\n    val f = if c: \\: 1 else: 5\n    f()\n");
     // alias of such a local
     assert_not_callable("fn main() -> i64:\n    var f = \\: 1\n    f = 5\n    val g = f\n    g()\n");
     // an inner int shadowing an outer lambda local

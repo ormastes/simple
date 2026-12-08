@@ -3015,13 +3015,9 @@ impl Lowerer {
 
         if method == "map" && hir_args.len() == 1 {
             let mapped_payload_ty = hir_args.first().map_or(TypeId::ANY, |callback| {
-                if matches!(callback.kind, HirExprKind::Lambda { .. }) {
-                    callback.ty
-                } else {
-                    match self.module.types.get(callback.ty) {
-                        Some(HirType::Function { ret, .. }) => *ret,
-                        _ => TypeId::ANY,
-                    }
+                match self.module.types.get(callback.ty) {
+                    Some(HirType::Function { ret, .. }) => *ret,
+                    _ => TypeId::ANY,
                 }
             });
             let mapped_result_ty = match self.module.types.get(receiver.ty) {
@@ -3425,13 +3421,9 @@ impl Lowerer {
                 "join" => Some(TypeId::STRING),
                 "slice" | "filter" => Some(receiver.ty),
                 "map" => hir_args.first().map(|callback| {
-                    let element = if matches!(callback.kind, HirExprKind::Lambda { .. }) {
-                        callback.ty
-                    } else {
-                        match self.module.types.get(callback.ty) {
-                            Some(HirType::Function { ret, .. }) => *ret,
-                            _ => TypeId::ANY,
-                        }
+                    let element = match self.module.types.get(callback.ty) {
+                        Some(HirType::Function { ret, .. }) => *ret,
+                        _ => TypeId::ANY,
                     };
                     self.module.types.register(HirType::Array { element, size: None })
                 }),
