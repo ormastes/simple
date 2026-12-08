@@ -1,0 +1,153 @@
+"""
+## Purpose and audience
+Writer save-as must never lose document content silently. Each export format
+declares the Writer model features it can represent; `writer_save_as` computes
+the features the document uses that the target cannot carry and refuses the
+save with a typed `LossySave(dropped)` error unless the caller passes
+`allow_lossy: true`, in which case it writes the file and returns the same
+dropped list as a warning. Audience: office app and macro authors who export
+Writer documents, and reviewers of the universal-platform plan §7.1 Writer row.
+## Operator workflow
+bin/simple test test/01_unit/app/office/word_lossy_save_spec.spl
+## Compatibility and limitations
+Formats with exporters: docx (native, every feature), md, html, odt, fodt, txt.
+RTF has no exporter and is reported as UnsupportedFormat, never written.
+## Verification guidance and troubleshooting
+A refused save writes no file; check the dropped list in the failure message
+against `writer_format_features` in src/app/office/office_api.spl.
+"""
+# doc-path: doc/03_plan/app/universal_platform/simple_universal_software_infrastructure_plan_2026-12-08.md
+# Lifecycle: doc/01_research/local/office_standalone_binary.md ;
+# doc/03_plan/app/universal_platform/simple_universal_software_infrastructure_plan_2026-12-08.md ;
+# doc/04_architecture/adr/ADR-008-capability-owner-tier-duplicates.md ;
+# doc/05_design/office_cli_tui_ui_access.md
+# @manual_section: writer-lossy-save
+
+use std.spec
+use std.io_runtime.{env_get, mkdir_p, file_exists, file_delete, read_file}
+use std.nogc_sync_mut.io_runtime.{file_read_bytes}
+use common.rich_text.attributed_text.{RichDocument, DocBlock, BlockKind, TextSpan, InlineStyle, CommentDef, RevisionDef}
+use app.office.odf_ooxml.{docx_bytes_to_document}
+use app.office.office_api.{WriterSaveError, writer_save_as, writer_document_features, writer_all_features, writer_native_format}
+
+fn _scratch(name: text) -> text:
+    val t = env_get("TEMP")
+    val base = if t != "": t else: "/tmp"
+    val dir = "{base}/simple_wp12_lossy_save"
+    mkdir_p(dir)
+    val path = "{dir}/{name}"
+    if file_exists(path):
+        file_delete(path)
+    path
+
+fn _span(t: text, style: InlineStyle) -> TextSpan:
+    TextSpan(text: t, style: style, link_url: "", footnote_id: "", comment_id: "", revision_id: "")
+
+fn _plain_doc() -> RichDocument:
+    RichDocument(title: "plain", blocks: [DocBlock(kind: BlockKind.Paragraph, spans: [_span("First paragraph.", InlineStyle.Normal)]), DocBlock(kind: BlockKind.Paragraph, spans: [_span("Second paragraph.", InlineStyle.Normal)])], comments: [], revisions: [])
+
+fn _reviewed_doc() -> RichDocument:
+    """A paragraph with a commented span and a tracked insertion."""
+    val commented = TextSpan(text: "Draft", style: InlineStyle.Normal, link_url: "", footnote_id: "", comment_id: "c1", revision_id: "")
+    val inserted = TextSpan(text: " text", style: InlineStyle.Normal, link_url: "", footnote_id: "", comment_id: "", revision_id: "r1")
+    RichDocument(title: "reviewed", blocks: [DocBlock(kind: BlockKind.Paragraph, spans: [commented, inserted])], comments: [CommentDef(id: "c1", author: "ann", text: "check")], revisions: [RevisionDef(id: "r1", author: "bob", kind: "insert", timestamp_text: "2026-12-08")])
+
+fn _full_doc() -> RichDocument:
+    """One instance of every Writer model feature."""
+    val link = TextSpan(text: "site", style: InlineStyle.Normal, link_url: "https://example.org", footnote_id: "", comment_id: "", revision_id: "")
+    val note_ref = TextSpan(text: "", style: InlineStyle.Normal, link_url: "", footnote_id: "1", comment_id: "", revision_id: "")
+    val note_def = TextSpan(text: "A note.", style: InlineStyle.Normal, link_url: "", footnote_id: "1", comment_id: "", revision_id: "")
+    val commented = TextSpan(text: "seen", style: InlineStyle.Normal, link_url: "", footnote_id: "", comment_id: "c1", revision_id: "")
+    val inserted = TextSpan(text: "added", style: InlineStyle.Normal, link_url: "", footnote_id: "", comment_id: "", revision_id: "r1")
+    var blocks: [DocBlock] = []
+    blocks.push(DocBlock(kind: BlockKind.Heading1, spans: [_span("Title", InlineStyle.Normal)]))
+    blocks.push(DocBlock(kind: BlockKind.Paragraph, spans: [_span("b", InlineStyle.Bold), _span(" i", InlineStyle.Italic), _span(" u", InlineStyle.Underline), _span(" s", InlineStyle.Strike), _span(" c", InlineStyle.Code)]))
+    blocks.push(DocBlock(kind: BlockKind.Paragraph, spans: [link, _span(" ", InlineStyle.Normal), note_ref, _span(" ", InlineStyle.Normal), commented, _span(" ", InlineStyle.Normal), inserted]))
+    blocks.push(DocBlock(kind: BlockKind.BulletItem, spans: [_span("bullet", InlineStyle.Normal)]))
+    blocks.push(DocBlock(kind: BlockKind.OrderedItem, spans: [_span("first", InlineStyle.Normal)]))
+    blocks.push(DocBlock(kind: BlockKind.Quote, spans: [_span("quoted", InlineStyle.Normal)]))
+    blocks.push(DocBlock(kind: BlockKind.CodeBlock, spans: [_span("x = 1", InlineStyle.Normal)]))
+    blocks.push(DocBlock(kind: BlockKind.FootnoteDef, spans: [note_def]))
+    RichDocument(title: "full", blocks: blocks, comments: [CommentDef(id: "c1", author: "ann", text: "ok")], revisions: [RevisionDef(id: "r1", author: "bob", kind: "insert", timestamp_text: "2026-12-08")])
+
+fn _joined(items: [text]) -> text:
+    var out = ""
+    for s in items:
+        out = if out == "": s else: "{out},{s}"
+    out
+
+fn _outcome(r: Result<[text], WriterSaveError>) -> text:
+    """`ok:<dropped>` or `lossy:<dropped>` / `unsupported:<fmt>` / `write_failed`."""
+    match r:
+        Ok(dropped): return "ok:{_joined(dropped)}"
+        Err(e):
+            match e:
+                WriterSaveError.LossySave(dropped): return "lossy:{_joined(dropped)}"
+                WriterSaveError.UnsupportedFormat(format): return "unsupported:{format}"
+                WriterSaveError.WriteFailed(path): return "write_failed"
+
+describe "Writer save-as: lossy exports are refused or reported, never silent":
+
+    it "refuses a lossy TXT export with the exact dropped feature list and writes no file":
+        # @req REQ-WP12-001
+        step("Export a document with a comment and a tracked change to plain text")
+        val path = _scratch("reviewed.txt")
+        val outcome = _outcome(writer_save_as(_reviewed_doc(), path, "txt", false))
+        # @capture(text): outcome string naming every dropped feature
+        step("Verify the save was refused as LossySave naming comment and revision")
+        expect(outcome).to_equal("lossy:comment,revision")
+        step("Verify no file was written")
+        expect(file_exists(path)).to_equal(false)
+
+    it "refuses a lossy Markdown export of tracked changes and underline":
+        # @req REQ-WP12-002
+        step("Export the all-features document to Markdown without opting in")
+        val path = _scratch("full.md")
+        val outcome = _outcome(writer_save_as(_full_doc(), path, "md", false))
+        # @capture(text): outcome string for the Markdown export
+        step("Verify exactly underline, strike and revision are reported dropped")
+        expect(outcome).to_equal("lossy:underline,strike,revision")
+        expect(file_exists(path)).to_equal(false)
+
+    it "writes the lossy export when allow_lossy is set and reports the same dropped list":
+        # @req REQ-WP12-003
+        step("Export the reviewed document to plain text with allow_lossy")
+        val path = _scratch("reviewed_allowed.txt")
+        val outcome = _outcome(writer_save_as(_reviewed_doc(), path, "txt", true))
+        # @capture(text): warning list returned with the written file
+        step("Verify the save succeeded and returned comment and revision as the warning")
+        expect(outcome).to_equal("ok:comment,revision")
+        step("Verify the file holds the visible text")
+        expect(read_file(path)).to_equal("Draft text")
+
+    it "saves a plain-paragraph document to TXT without any warning":
+        # @req REQ-WP12-004
+        step("Export a document of plain paragraphs to plain text")
+        val path = _scratch("plain.txt")
+        val outcome = _outcome(writer_save_as(_plain_doc(), path, "txt", false))
+        # @capture(text): outcome string for the lossless export
+        step("Verify the save succeeded with an empty dropped list")
+        expect(outcome).to_equal("ok:")
+        expect(read_file(path)).to_equal("First paragraph.\n\nSecond paragraph.")
+
+    it "keeps every Writer feature through a native DOCX round trip":
+        # @req REQ-WP12-005
+        step("Save the all-features document in the native format")
+        val path = _scratch("full.docx")
+        val outcome = _outcome(writer_save_as(_full_doc(), path, writer_native_format(), false))
+        expect(outcome).to_equal("ok:")
+        step("Read the file back and list the features it still carries")
+        val back = docx_bytes_to_document(file_read_bytes(path), "full")
+        # @capture(text): feature list of the reloaded native document
+        step("Verify the reloaded document uses every model feature")
+        expect(_joined(writer_document_features(back))).to_equal(_joined(writer_all_features()))
+
+    it "rejects RTF as an unsupported format instead of writing a partial file":
+        # @req REQ-WP12-006
+        step("Ask for an RTF export, which has no exporter")
+        val path = _scratch("plain.rtf")
+        val outcome = _outcome(writer_save_as(_plain_doc(), path, "rtf", true))
+        # @capture(text): outcome string for the unsupported format
+        step("Verify the save was rejected as UnsupportedFormat and nothing was written")
+        expect(outcome).to_equal("unsupported:rtf")
+        expect(file_exists(path)).to_equal(false)

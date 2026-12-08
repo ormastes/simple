@@ -21,8 +21,8 @@
 # interpreter can pass aggregates by copy).
 
 use std.io_runtime.{read_file, write_file, file_exists}
-use common.rich_text.attributed_text.{RichDocument, DocBlock, BlockKind}
-use app.office.file_formats.{parse_markdown_document, document_to_markdown, parse_csv_sheet, sheet_to_csv, recalculate_formula_cells, parse_inline_spans}
+use common.rich_text.attributed_text.{RichDocument, DocBlock, BlockKind, TextSpan, InlineStyle}
+use app.office.file_formats.{parse_markdown_document, document_to_markdown, document_to_txt, parse_csv_sheet, sheet_to_csv, recalculate_formula_cells, parse_inline_spans}
 use app.office.sheets.spreadsheet.{Sheet}
 use app.office.sheets.cell.{cell_display_text}
 use app.office.slides.slide.{Slide, blank_slide, add_text_box}
@@ -41,8 +41,9 @@ use app.office.sheets.cond_format.{CondRule, cond_css_for_cell}
 use app.office.sheets.cell_format.{FormatSpec, SheetFormats, empty_sheet_formats, formats_set, sheet_set_number_format}
 use app.office.sheets.number_format.{cell_display_formatted}
 use app.office.sheets.validation.{ValidationRules, ValidationViolation, empty_validation_rules, validation_add, validation_check, validate_sheet}
-use app.office.odf_ooxml.{sheet_to_xlsx_bytes_formatted}
-use app.office.odf_export.{sheet_to_fods_formatted}
+use app.office.odf_ooxml.{sheet_to_xlsx_bytes_formatted, document_to_docx_bytes, document_to_odt_bytes}
+use app.office.odf_export.{sheet_to_fods_formatted, document_to_fodt}
+use app.office.word.html_render.{render_document_html}
 use std.nogc_sync_mut.sffi.io.{file_write_bytes}
 use app.office.erp_bridge.{erp_records_to_sheet, erp_invoice_from_sheet, default_invoice_template}
 use app.office.sheets.merge.{MergeResult, sheet_merge3, conflict_report}
@@ -88,6 +89,128 @@ fn macro_add_bullet(doc: RichDocument, content: text) -> RichDocument:
 fn macro_save_document(doc: RichDocument, path: text) -> bool:
     """Serialize the document to markdown and write it to disk."""
     write_file(path, document_to_markdown(doc))
+
+# -------------------------------------------------------------------------
+# Writer save-as with a lossy-save contract (plan 2026-12-08 §7.1 Writer:
+# "retain unsupported elements or explicitly warn/deny lossy saves").
+# Each export format declares the document features it can represent;
+# `writer_save_as` computes the features the document uses that the format
+# cannot carry and refuses the save unless the caller opts in.
+# -------------------------------------------------------------------------
+
+enum WriterSaveError:
+    LossySave(dropped: [text])
+    UnsupportedFormat(format: text)
+    WriteFailed(path: text)
+
+fn writer_all_features() -> [text]:
+    """Every Writer model feature, in the fixed order dropped lists use."""
+    ["bold", "italic", "underline", "strike", "inline_code", "link", "footnote", "comment", "revision", "heading", "bullet_list", "ordered_list", "quote", "code_block"]
+
+fn writer_native_format() -> text:
+    """DOCX is the Writer format that carries every model feature."""
+    "docx"
+
+fn writer_export_formats() -> [text]:
+    ["docx", "md", "html", "odt", "fodt", "txt"]
+
+fn writer_format_features(format: text) -> [text]:
+    """Features the format's exporter represents; [] for txt and unknown."""
+    if format == "docx":
+        return writer_all_features()
+    if format == "md":
+        return ["bold", "italic", "inline_code", "link", "footnote", "comment", "heading", "bullet_list", "ordered_list", "quote", "code_block"]
+    if format == "html":
+        return ["bold", "italic", "underline", "strike", "inline_code", "link", "footnote", "comment", "heading", "bullet_list", "ordered_list", "quote", "code_block"]
+    if format == "odt" or format == "fodt":
+        return ["heading", "bullet_list"]
+    []
+
+fn _writer_span_features(span: TextSpan) -> [text]:
+    var out: [text] = []
+    match span.style:
+        case Bold: out.push("bold")
+        case Italic: out.push("italic")
+        case Underline: out.push("underline")
+        case Strike: out.push("strike")
+        case Code: out.push("inline_code")
+        case Normal: out.push("")
+    if span.link_url != "":
+        out.push("link")
+    if span.footnote_id != "":
+        out.push("footnote")
+    if span.comment_id != "":
+        out.push("comment")
+    if span.revision_id != "":
+        out.push("revision")
+    out
+
+fn _writer_block_feature(kind: BlockKind) -> text:
+    match kind:
+        case Heading1: return "heading"
+        case Heading2: return "heading"
+        case Heading3: return "heading"
+        case BulletItem: return "bullet_list"
+        case OrderedItem: return "ordered_list"
+        case Quote: return "quote"
+        case CodeBlock: return "code_block"
+        case FootnoteDef: return "footnote"
+        case Paragraph: return ""
+
+fn writer_document_features(doc: RichDocument) -> [text]:
+    """Features the document actually uses, in `writer_all_features` order."""
+    var used: [text] = []
+    for block in doc.blocks:
+        used.push(_writer_block_feature(block.kind))
+        for span in block.spans:
+            for f in _writer_span_features(span):
+                used.push(f)
+    if doc.comments.len() > 0:
+        used.push("comment")
+    if doc.revisions.len() > 0:
+        used.push("revision")
+    var out: [text] = []
+    for f in writer_all_features():
+        if used.contains(f):
+            out.push(f)
+    out
+
+fn writer_dropped_features(doc: RichDocument, format: text) -> [text]:
+    """Features `doc` uses that `format` cannot represent."""
+    val supported = writer_format_features(format)
+    var dropped: [text] = []
+    for f in writer_document_features(doc):
+        if not supported.contains(f):
+            dropped.push(f)
+    dropped
+
+fn _writer_write(doc: RichDocument, path: text, format: text) -> bool:
+    if format == "docx":
+        return file_write_bytes(path, document_to_docx_bytes(doc))
+    if format == "odt":
+        return file_write_bytes(path, document_to_odt_bytes(doc))
+    if format == "fodt":
+        return write_file(path, document_to_fodt(doc))
+    if format == "md":
+        return write_file(path, document_to_markdown(doc))
+    if format == "html":
+        return write_file(path, render_document_html(doc))
+    write_file(path, document_to_txt(doc))
+
+fn writer_save_as(doc: RichDocument, path: text, format: text, allow_lossy: bool) -> Result<[text], WriterSaveError>:
+    """Export `doc` to `path` as `format`. Returns Ok(dropped) — the features
+    lost in the export, [] for a lossless save. A lossy export is refused with
+    Err(LossySave(dropped)) and NOTHING is written unless `allow_lossy` is
+    true, in which case the file is written and the same list is returned as
+    the warning. Formats with no exporter (e.g. rtf) are UnsupportedFormat."""
+    if not writer_export_formats().contains(format):
+        return Err(WriterSaveError.UnsupportedFormat(format: format))
+    val dropped = writer_dropped_features(doc, format)
+    if dropped.len() > 0 and not allow_lossy:
+        return Err(WriterSaveError.LossySave(dropped: dropped))
+    if not _writer_write(doc, path, format):
+        return Err(WriterSaveError.WriteFailed(path: path))
+    Ok(dropped)
 
 # =========================================================================
 # Calc sheets (CSV-backed)
