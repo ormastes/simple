@@ -61,6 +61,12 @@ int64_t rt_thread_id(int64_t handle);
 void    rt_thread_free(int64_t handle);
 void    rt_thread_sleep(int64_t millis);
 void    rt_thread_yield(void);
+
+/* ===== 32-bit Phase-Cell Futex / Parking Wait & Wake (v1) ===== */
+/* Wait codes: 0 = woken/spurious, 1 = value mismatch, 2 = timed out, -1 = invalid ptr/error. */
+int64_t rt_phase_cell_wait_u32_v1(int64_t word_ptr, int64_t expected_u32, int64_t timeout_ns);
+/* Wake up to `count` waiters (`count < 0` wakes all). Returns woken count (>= 0) or -1. */
+int64_t rt_phase_cell_wake_v1(int64_t word_ptr, int64_t count);
 /* Thread-local slots. Tagged value reads return RT_NIL (0x3) and raw i64 reads
  * return 0 when unset or invalid; handles are never reused. */
 int64_t rt_thread_local_new(void);
