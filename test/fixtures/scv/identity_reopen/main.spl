@@ -1,6 +1,6 @@
 # Native two-process projection diagnostic; not an authority or a durable writer.
-use std.io_runtime.{get_args, file_read}
-use std.nogc_sync_mut.sffi.io.{file_create_exclusive}
+use std.io_runtime.{get_args}
+use std.nogc_sync_mut.io.file_ops.{file_create_exclusive, file_read_regular_no_follow_bounded, secure_temp_dir}
 use std.scv.db_patch.*
 use std.scv.db_reducer.*
 use std.scv.db_snapshot.*
@@ -29,14 +29,17 @@ fn start(root: text) -> i64:
     val rows = db_snapshot_encode(state.proposed)
     val identities = db_identity_snapshot_encode(allocation.state)
     if rows.is_err() or identities.is_err(): return 14
-    if not file_create_exclusive(root + "/rows", rows.unwrap().to_bytes()): return 15
-    if not file_create_exclusive(root + "/identities", identities.unwrap().to_bytes()): return 16
+    if not file_create_exclusive(root + "/rows", rows.unwrap()): return 15
+    if not file_create_exclusive(root + "/identities", identities.unwrap()): return 16
     print "PASS provisional creation and exact identity projection"
     0
 
 fn reopen(root: text) -> i64:
-    val rows = file_read(root + "/rows")
-    val identities = file_read(root + "/identities")
+    val row_read = file_read_regular_no_follow_bounded(root + "/rows", 1048576)
+    val identity_read = file_read_regular_no_follow_bounded(root + "/identities", 1048576)
+    if row_read.is_err() or identity_read.is_err(): return 20
+    val rows = row_read.unwrap()
+    val identities = identity_read.unwrap()
     val state = db_snapshot_decode(rows)
     val identity = db_identity_snapshot_decode(identities)
     if state.is_err() or identity.is_err(): return 21
@@ -57,12 +60,16 @@ fn reopen(root: text) -> i64:
     val result = planned.unwrap()
     if result.conflicts.len() != 0 or result.proposed.rows.len() != 1: return 26
     if result.proposed.rows[0].entity != entity_ref_canonical(ref): return 27
+    if result.proposed.rows[0].fields.len() != 1 or result.proposed.rows[0].fields[0].name != "target": return 33
     val matches = db_values_equal(result.proposed.rows[0].fields[0].value, DbValue.List([DbValue.Reference(ref)]))
     if matches.is_err() or not matches.unwrap(): return 28
+    if result.proposed.accepted.len() != 2: return 31
+    if result.proposed.accepted[1].batch_id != raw.batch_id or result.proposed.accepted[1].canonical_digest != raw.payload_digest: return 32
     if db_identity_snapshot_decode(identities + "00\n").is_ok(): return 29
     val wrong_epoch = entity_ref_settled(SettledAlias(database_namespace: first.database_namespace, authority_epoch: 2, entity_kind: "bug", sequence: 1))
     val wrong = patch([DbOperation.UpdateFields(wrong_epoch, [FieldEdit(field: "target", before: DbValue.Absent, after: DbValue.Reference(wrong_epoch))], condition)], 3)
-    if db_plan_patch_with_identity(state.unwrap(), wrong, policy(), aliases).is_ok(): return 30
+    val refused = db_plan_patch_with_identity(state.unwrap(), wrong, policy(), aliases)
+    if refused.is_ok() or refused.unwrap_err() != "SCVDB_ALIAS_CONTEXT": return 30
     print "PASS reopen, idempotent alias, next sequence, nested reference resolution and wrong epoch refusal"
     0
 
@@ -71,6 +78,14 @@ fn main() -> i64:
     if args.len() < 3: return 90
     val root = args[args.len() - 2]
     val mode = args[args.len() - 1]
-    val result = if mode == "start": start(root) else: if mode == "reopen": reopen(root) else: 91
+    if mode == "start":
+        val allocated = secure_temp_dir(root, "identity-reopen-")
+        if allocated.is_err(): return 92
+        val fixture = allocated.unwrap()
+        val started = start(fixture)
+        if started != 0: print "FAIL identity start {started}"
+        if started == 0: print "FIXTURE_ROOT=" + fixture
+        return started
+    val result = if mode == "reopen": reopen(root) else: 91
     if result != 0: print "FAIL identity reopen {result}"
     result
