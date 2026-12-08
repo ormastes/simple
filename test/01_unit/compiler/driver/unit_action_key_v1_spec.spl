@@ -1,0 +1,263 @@
+# Unit tests for UnitActionKeyV1, UnitInventoryManifestV1, UnitOffloadDispatchPlanV1,
+# and UnitOffloadReceiptV1 (CO-W3).
+
+use std.spec
+use std.common.crypto.sha256.{sha256_text}
+use compiler.driver.driver_build.unit_action_key_v1.{
+    UNIT_ACTION_KEY_SCHEMA_V1, UNIT_ACTION_KEY_DOMAIN_V1,
+    UNIT_INVENTORY_MANIFEST_SCHEMA_V1, UNIT_OFFLOAD_DISPATCH_SCHEMA_V1, UNIT_OFFLOAD_RECEIPT_SCHEMA_V1,
+    UnitActionDepV1, UnitActionKeyV1,
+    unit_action_normalize_path_v1, unit_action_key_new_v1, unit_action_sort_deps_v1,
+    unit_canonical_flags_digest_v1, unit_action_key_encode_v1, unit_action_key_digest_v1,
+    unit_action_key_to_sdn_v1,
+    UnitInventoryPrebuiltPackV1, UnitInventoryEntryV1, UnitInventoryManifestV1,
+    unit_inventory_manifest_new_v1, unit_inventory_manifest_digest_v1,
+    unit_inventory_manifest_to_sdn_v1, unit_inventory_manifest_parse_sdn_v1,
+    UnitOffloadDispatchUnitV1, UnitOffloadDispatchPlanV1,
+    unit_offload_dispatch_plan_new_v1, unit_offload_dispatch_to_sdn_v1,
+    unit_offload_dispatch_parse_sdn_v1,
+    UnitOffloadReceiptV1, unit_offload_receipt_empty_v1,
+    unit_offload_receipt_to_sdn_v1, unit_offload_receipt_parse_sdn_v1,
+    unit_prebuilt_archive_name_v1, unit_parse_carbon_packs_sdn_v1, unit_find_pack_for_path_v1,
+    unit_parse_prebuilt_sidecar_v1, unit_pre_dispatch_classify_v1}
+
+describe "UnitActionKeyV1 canonical identity":
+    it "normalizes path separators and sorts dependencies deterministically":
+        val dep_a = UnitActionDepV1(
+            module_id: "std.common.string_core",
+            iface_digest: sha256_text("iface-a"),
+            spec_facts_digest: sha256_text("spec-a"))
+        val dep_b = UnitActionDepV1(
+            module_id: "pkg.util",
+            iface_digest: sha256_text("iface-b"),
+            spec_facts_digest: sha256_text("spec-b"))
+        val flags = unit_canonical_flags_digest_v1([
+            "--backend", "llvm", "--opt-level=standard", "--entry", "src/app/main.spl", "-o", "build/app"])
+        val k1 = unit_action_key_new_v1(
+            "app.main", "src/app/main.spl", sha256_text("src"),
+            "comp-v1", "x86_64-unknown-linux-gnu", "generic", "release", "checked",
+            flags, sha256_text("fwd"), [dep_a, dep_b])
+        val k2 = unit_action_key_new_v1(
+            "app.main", "src\\app\\main.spl", sha256_text("src"),
+            "comp-v1", "x86_64-unknown-linux-gnu", "generic", "release", "checked",
+            flags, sha256_text("fwd"), [dep_b, dep_a])
+        expect(unit_action_normalize_path_v1("src\\app\\main.spl")).to_equal("src/app/main.spl")
+        expect(unit_action_key_encode_v1(k1)).to_equal(unit_action_key_encode_v1(k2))
+        expect(unit_action_key_digest_v1(k1)).to_equal(unit_action_key_digest_v1(k2))
+
+    it "stays invariant to imported private body edits and sensitive to iface/spec_facts changes":
+        val flags = unit_canonical_flags_digest_v1(["--backend", "llvm", "--release"])
+        val dep_v1 = UnitActionDepV1(
+            module_id: "pkg.helper",
+            iface_digest: sha256_text("helper-iface"),
+            spec_facts_digest: sha256_text("helper-spec"))
+        val k_base = unit_action_key_new_v1(
+            "pkg.consumer", "src/pkg/consumer.spl", sha256_text("consumer-src"),
+            "comp-v1", "x86_64-unknown-linux-gnu", "generic", "release", "checked",
+            flags, sha256_text("fwd"), [dep_v1])
+        # Private body change in pkg.helper keeps iface_digest & spec_facts_digest identical
+        val dep_private_edit = UnitActionDepV1(
+            module_id: "pkg.helper",
+            iface_digest: sha256_text("helper-iface"),
+            spec_facts_digest: sha256_text("helper-spec"))
+        val k_same = unit_action_key_new_v1(
+            "pkg.consumer", "src/pkg/consumer.spl", sha256_text("consumer-src"),
+            "comp-v1", "x86_64-unknown-linux-gnu", "generic", "release", "checked",
+            flags, sha256_text("fwd"), [dep_private_edit])
+        expect(unit_action_key_digest_v1(k_base)).to_equal(unit_action_key_digest_v1(k_same))
+
+        # Changing spec_facts_digest (inline/generic/const) invalidates consumer key
+        val dep_spec_edit = UnitActionDepV1(
+            module_id: "pkg.helper",
+            iface_digest: sha256_text("helper-iface"),
+            spec_facts_digest: sha256_text("helper-spec-v2"))
+        val k_spec_changed = unit_action_key_new_v1(
+            "pkg.consumer", "src/pkg/consumer.spl", sha256_text("consumer-src"),
+            "comp-v1", "x86_64-unknown-linux-gnu", "generic", "release", "checked",
+            flags, sha256_text("fwd"), [dep_spec_edit])
+        expect(unit_action_key_digest_v1(k_spec_changed) == unit_action_key_digest_v1(k_base)).to_equal(false)
+
+        val sdn = unit_action_key_to_sdn_v1(k_base)
+        expect(sdn).to_contain("schema: \"simple.unit-action-key/v1\"")
+        expect(sdn).to_contain("import_deps |module_id, iface_digest, spec_facts_digest|")
+        expect(sdn).to_contain("\"pkg.helper\"")
+
+    it "canonicalizes flags by ignoring output/entry/worker-role flags while keeping semantic flags":
+        val f_entry = unit_canonical_flags_digest_v1([
+            "--entry", "src/a.spl", "--backend=llvm", "--opt-level", "standard", "-o", "out/a"])
+        val f_closure = unit_canonical_flags_digest_v1([
+            "--entry", "src/a.spl", "--entry-closure", "--file-worker=0/4",
+            "--opt-level", "standard", "--backend=llvm", "--output=out/b"])
+        val f_diff_opt = unit_canonical_flags_digest_v1([
+            "--entry", "src/a.spl", "--backend=llvm", "--opt-level", "aggressive", "-o", "out/a"])
+        val f_threads = unit_canonical_flags_digest_v1([
+            "--entry", "src/a.spl", "--threads=8", "-j", "4", "--timeout", "10000",
+            "--offload-remote", "--opt-level", "standard", "--backend=llvm", "-oout/c"])
+        val f_trailing = unit_canonical_flags_digest_v1([
+            "--backend=llvm", "--opt-level", "standard", "--threads"])
+        expect(f_entry).to_equal(f_closure)
+        expect(f_entry).to_equal(f_threads)
+        expect(f_entry).to_equal(f_trailing)
+        expect(f_entry == f_diff_opt).to_equal(false)
+
+describe "UnitInventoryManifestV1 and UnitOffloadDispatchPlanV1 SDN round-trip":
+    it "round-trips manifest, dispatch plan, and offload receipt with escaped SDN strings":
+        val pack = UnitInventoryPrebuiltPackV1(
+            pack: "simple_common",
+            archive_path: "build/carbon_libs/libsimple_common-1.11.0.a",
+            archive_sha256: sha256_text("arc"),
+            iface_digest: sha256_text("iface"),
+            spec_facts_digest: sha256_text("spec"),
+            abi_major: 1,
+            abi_minor: 11)
+        val u_pure = UnitInventoryEntryV1(
+            logical_position: 0,
+            unit_id: "app.pure",
+            source_path: "src/app/pure.spl",
+            source_digest: sha256_text("pure"),
+            offload_class: "PURE_ORDINARY_OFFLOAD",
+            offloadable: true,
+            has_macro_barrier: false,
+            has_aop_barrier: false,
+            has_tldr_fallback: false,
+            scc_id: 0,
+            est_bytes: 8192,
+            worker_est_mib: 1200,
+            tldr_digest: sha256_text("tldr"),
+            hirkey_digest: sha256_text("hk"),
+            macro_digest: "none",
+            aop_witness_digest: "clean",
+            action_digest: sha256_text("act-pure"),
+            primary_reason: "pure-ordinary-ok")
+        val u_macro = UnitInventoryEntryV1(
+            logical_position: 1,
+            unit_id: "app.mac",
+            source_path: "src\\app\\mac.spl",
+            source_digest: sha256_text("mac"),
+            offload_class: "MACRO_BARRIER_LOCAL",
+            offloadable: false,
+            has_macro_barrier: true,
+            has_aop_barrier: false,
+            has_tldr_fallback: false,
+            scc_id: 1,
+            est_bytes: 2048,
+            worker_est_mib: 3300,
+            tldr_digest: sha256_text("tldr2"),
+            hirkey_digest: "",
+            macro_digest: sha256_text("mdef"),
+            aop_witness_digest: "clean",
+            action_digest: sha256_text("act-mac"),
+            primary_reason: "macro \"quoted\" barrier")
+        val manifest = unit_inventory_manifest_new_v1(
+            "src/app/main.spl", "entry-positional", sha256_text("scv"),
+            "comp-v1", "x86_64-unknown-linux-gnu", "release", [pack], [u_pure, u_macro])
+        val m_sdn = unit_inventory_manifest_to_sdn_v1(manifest)
+        expect(m_sdn).to_contain("schema: \"simple.unit-inventory-manifest/v1\"")
+        expect(m_sdn).to_contain("route_mode: \"entry-unified\"")
+        val parsed_m = unit_inventory_manifest_parse_sdn_v1(m_sdn)
+        expect(parsed_m.is_ok()).to_equal(true)
+        val m2 = parsed_m.unwrap()
+        expect(m2.closure_mode).to_equal("entry-positional")
+        expect(m2.prebuilt_packs.len()).to_equal(1)
+        expect(m2.units.len()).to_equal(2)
+        expect(m2.units[1].source_path).to_equal("src/app/mac.spl")
+        expect(m2.units[1].primary_reason).to_equal("macro \"quoted\" barrier")
+
+        val plan = unit_offload_dispatch_plan_new_v1(
+            manifest, "build/unit_inventory_manifest.sdn", "generic", "checked",
+            sha256_text("flags"), true, 4096, [])
+        expect(plan.total_dirty_units).to_equal(2)
+        expect(plan.remote_offload_count).to_equal(1)
+        expect(plan.local_pool_count).to_equal(1)
+        expect(plan.pure_ordinary_count).to_equal(1)
+        expect(plan.macro_barrier_count).to_equal(1)
+        val p_sdn = unit_offload_dispatch_to_sdn_v1(plan)
+        val parsed_p = unit_offload_dispatch_parse_sdn_v1(p_sdn)
+        expect(parsed_p.is_ok()).to_equal(true)
+        val p2 = parsed_p.unwrap()
+        expect(p2.remote_offload_count).to_equal(1)
+        expect(p2.units[0].remote_eligible).to_equal(true)
+        expect(p2.units[1].remote_eligible).to_equal(false)
+
+        var rcp = unit_offload_receipt_empty_v1(plan.request_digest)
+        rcp.total_units = 2
+        rcp.pure_ordinary_offload_count = 1
+        rcp.macro_barrier_local_count = 1
+        rcp.remote_offload_attempted = 1
+        rcp.remote_offload_verified = 1
+        rcp.cas_hits_zero_copy = 1
+        rcp.verified_unit_ids = ["app.pure"]
+        val r_sdn = unit_offload_receipt_to_sdn_v1(rcp)
+        val parsed_r = unit_offload_receipt_parse_sdn_v1(r_sdn)
+        expect(parsed_r.is_ok()).to_equal(true)
+        expect(parsed_r.unwrap().verified_unit_ids).to_equal(["app.pure"])
+        expect(parsed_r.unwrap().payload_writes_on_hit).to_equal(0)
+
+    it "round-trips escaped newlines, tabs, backslashes, and non-ASCII UTF-8 paths and rejects corrupt SDN":
+        val u_utf8 = UnitInventoryEntryV1(
+            logical_position: 0,
+            unit_id: "app.utf8",
+            source_path: "src\\app\\naïve_α.spl",
+            source_digest: sha256_text("utf8"),
+            offload_class: "PURE_ORDINARY_OFFLOAD",
+            offloadable: true,
+            has_macro_barrier: false,
+            has_aop_barrier: false,
+            has_tldr_fallback: false,
+            scc_id: 0,
+            est_bytes: 128,
+            worker_est_mib: 1200,
+            tldr_digest: sha256_text("t"),
+            hirkey_digest: sha256_text("h"),
+            macro_digest: "none",
+            aop_witness_digest: "clean",
+            action_digest: sha256_text("a"),
+            primary_reason: "line1\nline2\t\"quoted\"\\end")
+        val manifest = unit_inventory_manifest_new_v1(
+            "src/app/naïve_α.spl", "entry-positional", sha256_text("scv"),
+            "comp-v1", "x86_64-unknown-linux-gnu", "release", [], [u_utf8])
+        val m_sdn = unit_inventory_manifest_to_sdn_v1(manifest)
+        val parsed = unit_inventory_manifest_parse_sdn_v1(m_sdn)
+        expect(parsed.is_ok()).to_equal(true)
+        expect(parsed.unwrap().units[0].source_path).to_equal("src/app/naïve_α.spl")
+        expect(parsed.unwrap().units[0].primary_reason).to_equal("line1\nline2\t\"quoted\"\\end")
+
+        # Tampered manifest_digest must fail closed
+        val tampered = m_sdn.replace("entry-positional", "entry-closure")
+        expect(unit_inventory_manifest_parse_sdn_v1(tampered).is_err()).to_equal(true)
+
+        # Corrupt receipt integer field must fail closed (never coerce to 0)
+        var rcp = unit_offload_receipt_empty_v1(sha256_text("req"))
+        rcp.verified_unit_ids = ["app.a", "app.b"]
+        val r_sdn = unit_offload_receipt_to_sdn_v1(rcp)
+        expect(unit_offload_receipt_parse_sdn_v1(r_sdn).unwrap().verified_unit_ids).to_equal(["app.a", "app.b"])
+        val bad_rcp = r_sdn.replace("total_units: 0", "total_units: notanumber")
+        expect(unit_offload_receipt_parse_sdn_v1(bad_rcp).is_err()).to_equal(true)
+        expect(unit_offload_receipt_parse_sdn_v1(r_sdn + "\ngarbage_without_colon").is_err()).to_equal(true)
+
+    it "parses carbon_lib_packs, canonical archive names, prebuilt sidecars, and classifies units fail-closed":
+        expect(unit_prebuilt_archive_name_v1("simple_common", "1.11.0", "x86_64-unknown-linux-gnu", "generic"))
+            .to_equal("libsimple_common-1.11.0-x86_64-unknown-linux-gnu-generic.a")
+        expect(unit_prebuilt_archive_name_v1("compiler_driver", "1.9.0", "x86_64-unknown-linux-gnu", "generic"))
+            .to_equal("libsimple_compiler_driver-1.9.0-x86_64-unknown-linux-gnu-generic.a")
+        val packs_sdn = "schema: \"simple.carbon-lib-packs/v1\"\nlib_packs |pack, domain, kind, semver, abi_major, abi_minor, roots, deps|\n    simple_common, common, library, 1.11.0, 1, 11, src/lib/common, none\n"
+        val p_res = unit_parse_carbon_packs_sdn_v1(packs_sdn)
+        expect(p_res.is_ok()).to_equal(true)
+        expect(unit_find_pack_for_path_v1(p_res.unwrap(), "src/lib/common/text.spl").is_some()).to_equal(true)
+        expect(unit_find_pack_for_path_v1(p_res.unwrap(), "src/app/main.spl").is_none()).to_equal(true)
+
+        val sc_sdn = "name: \"simple_common\"\nsemver: \"1.11.0\"\nabi_major: 1\nabi_minor: 11\niface_digest: \"abc\"\nspec_facts_digest: \"def\"\ntriple: \"x86_64-unknown-linux-gnu\"\ncpu_tier: \"generic\"\nsha256: \"deadbeef\"\ncache_layer: \"archive\"\n"
+        val sc_res = unit_parse_prebuilt_sidecar_v1(sc_sdn)
+        expect(sc_res.is_ok()).to_equal(true)
+        expect(sc_res.unwrap().iface_digest).to_equal("abc")
+
+        expect(unit_pre_dispatch_classify_v1("app.pure", "src/app/pure.spl", "pub fn f() -> i64:\n    1\n", true, true, false, false).class_name)
+            .to_equal("PURE_ORDINARY_OFFLOAD")
+        expect(unit_pre_dispatch_classify_v1("app.mac", "src/app/mac.spl", "macro m():\n    pass\n", true, true, false, false).class_name)
+            .to_equal("MACRO_BARRIER_LOCAL")
+        expect(unit_pre_dispatch_classify_v1("app.aop", "src/app/aop.spl", "advice log():\n    pass\n", true, true, false, false).class_name)
+            .to_equal("AOP_WEAVE_LOCAL")
+        expect(unit_pre_dispatch_classify_v1("app.init", "src/app/__init__.spl", "export all\n", true, true, false, false).class_name)
+            .to_equal("TLDR_FALLBACK_LOCAL")
+        expect(unit_pre_dispatch_classify_v1("app.notldr", "src/app/a.spl", "pub fn f() -> i64: 1\n", false, false, false, false).class_name)
+            .to_equal("TLDR_FALLBACK_LOCAL")

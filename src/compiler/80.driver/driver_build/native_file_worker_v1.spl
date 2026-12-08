@@ -1005,3 +1005,58 @@ pub fn native_build_carbon_pool_config_v1(pool_size: i64,
 pub fn native_build_carbon_pool_begin_v1(item_weights: [i64], pool_size: i64,
         requested_fibers: i64) -> CarbonProcessPoolV1:
     carbon_pool_new(native_build_carbon_pool_config_v1(pool_size, requested_fibers), item_weights)
+
+pub const NATIVE_UNIT_INVENTORY_MANIFEST_ENV_V1: text = "SIMPLE_UNIT_INVENTORY_MANIFEST"
+pub const NATIVE_UNIT_OFFLOAD_DISPATCH_ENV_V1: text = "SIMPLE_UNIT_OFFLOAD_DISPATCH"
+pub const NATIVE_UNIT_OFFLOAD_RECEIPT_ENV_V1: text = "SIMPLE_UNIT_OFFLOAD_RECEIPT"
+pub const NATIVE_OFFLOAD_REMOTE_ENV_V1: text = "SIMPLE_OFFLOAD_REMOTE"
+pub const NATIVE_OFFLOAD_MIN_UNIT_BYTES_ENV_V1: text = "SIMPLE_OFFLOAD_MIN_UNIT_BYTES"
+pub const NATIVE_OFFLOAD_DEFAULT_MIN_UNIT_BYTES_V1: i64 = 4096
+
+# reason: pure route admission predicate unifies --entry and --entry --entry-closure onto single-pass unit pool
+@allow(primitive_api)
+pub fn native_file_worker_unified_route_admitted_v1(
+        has_entry: bool,
+        whole_program_env: text,
+        file_workers_flag: text,
+        mir_sharding: text) -> bool:
+    has_entry and
+        native_bootstrap_stage3_per_file_selected_v1(file_workers_flag, whole_program_env) and
+        mir_sharding != "0"
+
+# reason: per-worker MiB footprint estimate distinguishes PURE_ORDINARY_OFFLOAD (1200 MiB) from local barriers (3300 MiB)
+@allow(primitive_api)
+pub fn native_file_worker_memory_estimate_mib_v1(offload_class: text) -> i64:
+    if offload_class == "PURE_ORDINARY_OFFLOAD":
+        return 1200
+    3300
+
+# reason: bounded concurrency arithmetic over host CPUs, KiB headroom, cgroup spare, and unit count
+@allow(primitive_api)
+pub fn native_file_worker_effective_parallel_v1(
+        host_cpus: i64,
+        requested: i64,
+        avail_kib: i64,
+        reserve_kib: i64,
+        cgroup_spare_kib: i64,
+        offload_class: text,
+        unit_count: i64) -> i64:
+    if unit_count <= 0:
+        return 0
+    var target = if requested > 0: requested else: (if host_cpus > 0: host_cpus else: 1)
+    if target < 1:
+        target = 1
+    val est_kib = native_file_worker_memory_estimate_mib_v1(offload_class) * 1024
+    if est_kib > 0:
+        if avail_kib > 0:
+            val spare = if avail_kib > reserve_kib: avail_kib - reserve_kib else: 0
+            val by_mem = spare / est_kib
+            val mem_slots = if by_mem > 0: by_mem else: 1
+            if mem_slots < target:
+                target = mem_slots
+        if cgroup_spare_kib >= 0:
+            val by_cg = cgroup_spare_kib / est_kib
+            val cg_slots = if by_cg > 0: by_cg else: 1
+            if cg_slots < target:
+                target = cg_slots
+    native_file_worker_clamp_parallel_v1(target, unit_count)

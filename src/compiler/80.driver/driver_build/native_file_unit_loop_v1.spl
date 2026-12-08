@@ -7,12 +7,57 @@ use compiler.driver.driver_hir_recovery.{hir_shard_recovery_seal, hir_shard_reco
     HIR_SHARD_FORK_OWNER_MARK_V1}
 use compiler.driver.driver_worker_surface_closure_v1.{worker_unit_drained_path_v1, worker_unit_pick_seal_v1}
 use compiler.driver.driver_build.native_file_worker_v1.{CompileInvoker, NativeFileWorkerReceiptV1,
-    native_file_worker_seal_state_v1,
+    native_file_worker_seal_state_v1, native_build_exit_is_crash_v1,
     native_file_worker_hir_done_read_v1, native_file_worker_mir_done_read_v1,
     native_file_worker_owner_claims_v1, native_file_worker_terminal_state_v1,
     native_file_worker_closure_incomplete_path_v1, native_file_worker_receipt_publish_v1, native_file_worker_object_path_v1,
     native_file_worker_error_reason_publish_v1, native_file_worker_rank_source_v1,
     native_file_worker_source_path_record_v1}
+
+# reason: unit scheduling order item carries logical position, priority band, and byte weight
+@allow(primitive_api)
+pub struct UnitPoolOrderItemV1:
+    logical_position: i64
+    unit_id: text
+    offload_class: text
+    est_bytes: i64
+
+fn _unit_class_priority_v1(offload_class: text) -> i64:
+    if offload_class == "MACRO_BARRIER_LOCAL":
+        return 0
+    if offload_class == "AOP_WEAVE_LOCAL":
+        return 1
+    if offload_class == "TLDR_FALLBACK_LOCAL":
+        return 2
+    3
+
+fn _unit_order_comes_before_v1(a: UnitPoolOrderItemV1, b: UnitPoolOrderItemV1) -> bool:
+    val pa = _unit_class_priority_v1(a.offload_class)
+    val pb = _unit_class_priority_v1(b.offload_class)
+    if pa != pb:
+        return pa < pb
+    if a.est_bytes != b.est_bytes:
+        return a.est_bytes > b.est_bytes
+    a.logical_position < b.logical_position
+
+pub fn native_file_unit_order_by_class_and_bytes_v1(items: [UnitPoolOrderItemV1]) -> [UnitPoolOrderItemV1]:
+    var out: [UnitPoolOrderItemV1] = []
+    for it in items:
+        out.push(UnitPoolOrderItemV1(
+            logical_position: it.logical_position,
+            unit_id: it.unit_id,
+            offload_class: it.offload_class,
+            est_bytes: it.est_bytes))
+    var i = 1
+    while i < out.len():
+        val key = out[i]
+        var j = i - 1
+        while j >= 0 and _unit_order_comes_before_v1(key, out[j]):
+            out[j + 1] = out[j]
+            j = j - 1
+        out[j + 1] = key
+        i = i + 1
+    out
 
 # P4/P-G3 worker loop (default in the per-file lane): one compile unit per
 # round (parse -> HIR -> MIR -> object for <= batch modules, one process), no
@@ -25,6 +70,15 @@ use compiler.driver.driver_build.native_file_worker_v1.{CompileInvoker, NativeFi
 #     otherwise it compiled nothing without saying why -> return 1.
 pub fn native_file_unit_worker_loop_v1(invoker: CompileInvoker, owner: text, mir_queue: text,
         hir_queue: text) -> i64:
+    native_file_unit_worker_loop_bounded_v1(invoker, owner, mir_queue, hir_queue, 0)
+
+# Bounded single-pass unit worker loop: `max_rounds <= 0` drains until the
+# ledger publishes its drained proof; `max_rounds > 0` stops after at most
+# `max_rounds` completed rounds.
+# reason: max_rounds scalar bounds per-worker round count identically to batch caps
+@allow(primitive_api)
+pub fn native_file_unit_worker_loop_bounded_v1(invoker: CompileInvoker, owner: text, mir_queue: text,
+        hir_queue: text, max_rounds: i64) -> i64:
     # Experimental MIR forks may own descendant claims outside this unit receipt.
     var rank_requested = (env_get_nullable("SIMPLE_COMPILER_PHASE_PROFILE") ?? "") == "1"
     if rank_requested:
@@ -34,6 +88,8 @@ pub fn native_file_unit_worker_loop_v1(invoker: CompileInvoker, owner: text, mir
     var units: i64 = 0
     val pid = getpid()
     while true:
+        if max_rounds > 0 and round >= max_rounds:
+            break
         val hir_owner = "{owner}~h{round}"
         val mir_owner = "{owner}{HIR_SHARD_FORK_OWNER_MARK_V1}-m{round}"
         round = round + 1
@@ -80,7 +136,8 @@ pub fn native_file_unit_worker_loop_v1(invoker: CompileInvoker, owner: text, mir
                 status: if passed: "PASS" else: "FAILED", object: if passed: object_path else: "",
                 source_path: source_path, worker_pid: pid))
         if code != 0 or closure_incomplete or hir_sealed < 0 or mir_sealed < 0 or orphan_picks != 0:
-            val reason = "unit exit={code} hir_claimed={hir_claimed.len()} mir_claimed={mir_claimed.len()} closure_incomplete={closure_incomplete} orphan_picks={orphan_picks}"
+            val crash_tag = if native_build_exit_is_crash_v1(code): " crash=true" else: ""
+            val reason = "unit exit={code}{crash_tag} hir_claimed={hir_claimed.len()} mir_claimed={mir_claimed.len()} closure_incomplete={closure_incomplete} orphan_picks={orphan_picks}"
             eprint "[file-worker] owner={owner} {reason}"
             val _recorded = native_file_worker_error_reason_publish_v1(mir_queue, owner, reason)
             return 1
