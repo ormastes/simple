@@ -18,7 +18,7 @@ Original supplied Git-blob comparison of Markdown paths under doc/01_research an
 | December 8 original pin | 34 / 2 / 5 | 159 / 27 / 52 | 5942f0b5de97 |
 | Opening to closing | 289 / 9 / 0 | 702 / 73 / 0 | 1,073 surviving added/changed Markdown paths |
 
-The separate [November initiative audit][nov] records 259 documents, 111 initiatives: 12 implemented, 82 partial, 2 missing, 13 active in December, 2 research-only at its own baseline. Neither inventory is a release qualification. Clause-level disposition of all 1,073 paths remains open.
+The separate [November initiative audit][nov] records 259 documents, 111 initiatives: 12 implemented, 82 partial, 2 missing, 13 active in December, 2 research-only at its own baseline. Neither inventory is a release qualification. Clause-level disposition of all 1,073 paths remains open. See [M0 inventory evidence](completion_m0_inventory_evidence_2026-12-08.md) and its SDN ledger for the reproduced counts, synchronized path identities and partial initiative join.
 
 | Input | Backlog implication |
 |---|---|
