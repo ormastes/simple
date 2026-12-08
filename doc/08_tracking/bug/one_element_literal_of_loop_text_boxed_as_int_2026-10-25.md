@@ -1,7 +1,6 @@
 # One-element literal `[attr]` of a loop text var boxed as int (2026-10-25)
 
-Status: OPEN. bug_db.sdn: DB reconciliation pending. Source workaround on
-work/p3fix-g2slice (native_interface_slice.spl). Compiler root fix not written.
+Status: wait-verify (2026-12-08 ARM64 audit; current 50.mir lowers the shape cleanly, `native_interface_slice.spl` workaround still active pending rebuilt Stage-2 native verification).
 
 ## Symptom
 Phase 3 gen-2 self-build (run-28g2 attempt d, compiler gen-1b `S/r27/g2/simple.g1b`,
@@ -41,3 +40,9 @@ spec `test/01_unit/compiler/driver/native_interface_slice_trailing_attr_spec.spl
 runs 1/1 on the seed. The compiler root fix (one-element `[attr]` literal
 int-boxing a loop text var under the Stage-2 producer) remains OPEN; verifying
 it needs the rebuilt producer. No in-lane change.
+
+## ARM64 Linux Verification (2026-12-08)
+
+- `test/01_unit/compiler/driver/native_interface_slice_trailing_attr_spec.spl` (`--mode=interpreter`): `1 total, 1 passed, 0 failed` (`outcome=OK`).
+- `test/01_unit/compiler/50.mir/stage2_workaround_shapes_current_source_spec.spl` (`--mode=interpreter`): fixed `"testdata.s2shape"` module name mismatch (resolving `E-BACKEND-LLVM-CALL-ORIGIN`), yielding `5 total, 4 passed, 1 failed` (both `one_element_literal_of_loop_text_boxed_as_int` examples PASS; the 1 remaining failure is the separate `mir_aggregate_trace_array_receiver` example checking `rt_array_len`).
+- Status `wait-verify`: rebuilt Stage-2 native verification without the `native_interface_slice.spl` alias workaround remains pending.

@@ -1,7 +1,7 @@
 # Native codegen: investigate target-only zero-arg method receiver corruption
 
 - **ID:** native_zero_arg_method_receiver_not_marshalled_2026-07-19
-- **Status:** OPEN (the current source-level receiver-omission diagnosis is refuted; reproduce below the MIR boundary)
+- **Status:** wait-verify (2026-12-08 ARM64 audit; MIR and MirToLlvm receiver marshalling verified in interpreter specs; native build of `Engine2D._draw_font_b` without workaround pending).
 - **Severity:** high on the affected kernel path; no evidence of a universal method-call defect
 - **Lane:** native-build (cranelift, x86_64-unknown-none, --entry-closure --mode dynload)
 
@@ -62,3 +62,9 @@ For the kernel-only symptom, record that this exact call has one MIR argument,
 then capture Cranelift IR and disassembly. Fix the first layer where the
 receiver disappears; do not add another receiver in MIR while it is already
 present.
+
+## ARM64 Linux Verification (2026-12-08)
+
+- `test/01_unit/compiler/50.mir/zero_arg_method_receiver_operand_spec.spl` (`--mode=interpreter`): `5 total, 5 passed, 0 failed` (`outcome=OK`).
+- `test/01_unit/compiler/70.backend/zero_arg_receiver_backend_spec.spl` (`--mode=interpreter`): fixed stale `MODULE = "zarb_probe"` to `"testdata.zarb_probe"` (matching `"testdata/zarb_probe.spl"` so `provider_callable_call_origin_v1` resolves `MirCallOrigin.Source` instead of `E-BACKEND-LLVM-CALL-ORIGIN`), yielding `4 total, 4 passed, 0 failed` (`outcome=OK`).
+- Status `wait-verify`: native build of `Engine2D._draw_font_b` (`src/lib/gc_async_mut/gpu/engine2d/engine.spl`) with the workaround removed on a deployed self-hosted compiler remains pending.

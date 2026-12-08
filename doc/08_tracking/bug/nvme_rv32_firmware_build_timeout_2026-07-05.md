@@ -2,7 +2,7 @@
 
 **Date:** 2026-07-05
 **Area:** compiler/native-build, SimpleOS rv32, NVMe firmware evidence
-**Status:** fix-implemented-verification-pending — 2026-11-26 BF-7 repaired modular `fw_rv32` duplication/script/BRAM `.nandram` defects; full self-hosted ELF build + QEMU RV32 boot pending target Linux environment (out-of-ownership `src/os/kernel/arch/riscv32/linker.ld` QEMU `.nandram` still separate).
+**Status:** wait-verify — 2026-12-08 ARM64 audit (2026-11-26 BF-7 repaired modular `fw_rv32` duplication/script/BRAM `.nandram` defects; full self-hosted ELF build + QEMU RV32 boot pending target Linux environment; `src/os/kernel/arch/riscv32/linker.ld` `.nandram` still separate).
 
 ## Symptom
 
@@ -1670,3 +1670,12 @@ in this pass.
   sh examples/09_embedded/simpleos_nvme_fw/fw_rv32/boot.shs
   sh scripts/check/check-nvme-rv32-minimal-live.shs
   ```
+
+## ARM64 Linux Verification (2026-12-08)
+
+- `sh examples/09_embedded/simpleos_nvme_fw/fw_rv32/build.shs --self-test` -> `STATUS: PASS nvme-rv32-build self-test` (exit `0`).
+- `sh examples/09_embedded/simpleos_nvme_fw/fw_rv32/boot.shs --self-test` -> `STATUS: PASS nvme-rv32-boot self-test` (exit `0`).
+- `bin/local/simple run examples/09_embedded/simpleos_nvme_fw/fw_rv32/logic_check.spl` -> `RV32 NVME FW LOGIC OK` (exit `0`).
+- `test/01_unit/os/riscv_bf7/riscv_bf7_firmware_and_gates_spec.spl` (`--mode=interpreter`): `fw_rv32` and `riscv-budget/product-level` examples PASS (`3 passed, 1 failed` overall; failure is RV64 crypto C helpers `clang-missing` on this host).
+- Confirmed `src/os/kernel/arch/riscv32/linker.ld` still lacks `.nandram`.
+- Status `wait-verify`: full self-hosted RV32 ELF build + `qemu-system-riscv32` boot remain pending.
