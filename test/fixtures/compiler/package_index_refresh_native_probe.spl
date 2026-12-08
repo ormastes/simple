@@ -1,0 +1,39 @@
+# Executable regression. Run from a committed Git fixture with src/app and
+# src/other source files and a fresh, private SIMPLE_CACHE.
+use app.compiler_entrypoint.admission.{compiler_entrypoint_admit_v1,
+    compiler_entrypoint_admit_source_authority_v1, compiler_entrypoint_inherited_admit_v1}
+use app.io.env_ops.{env_get}
+
+fn main() -> i64:
+    if (env_get("SIMPLE_CACHE") ?? "") == "":
+        print "FAIL: private SIMPLE_CACHE required"
+        return 1
+    val broad = compiler_entrypoint_admit_v1(["src"])
+    if not broad.valid or broad.index_digest == "":
+        print "FAIL: broad source/package admission {broad.reason}"
+        return 2
+    val original = compiler_entrypoint_inherited_admit_v1()
+    if not original.valid or original.index_digest != broad.index_digest:
+        print "FAIL: initial worker binding {original.reason}"
+        return 3
+
+    val refreshed = compiler_entrypoint_admit_source_authority_v1(["src/app"])
+    if refreshed.is_err():
+        print "FAIL: paired refresh {refreshed.unwrap_err()}"
+        return 4
+    val authority = refreshed.unwrap()
+    if authority.snapshot.revision_id == broad.revision_id:
+        print "FAIL: fixture did not change source scope"
+        return 5
+    val worker = compiler_entrypoint_inherited_admit_v1()
+    if not worker.valid:
+        print "FAIL: refreshed worker binding {worker.reason}"
+        return 6
+    if worker.index_digest == "" or worker.index_digest == broad.index_digest or
+            worker.revision_id != authority.snapshot.revision_id or
+            worker.snapshot_root != authority.snapshot.snapshot_root or
+            worker.inventory_generation != authority.inventory_generation:
+        print "FAIL: source and package index did not advance together"
+        return 7
+    print "PASS package_index_refresh_native_probe: two source scopes, two bound index digests"
+    0
