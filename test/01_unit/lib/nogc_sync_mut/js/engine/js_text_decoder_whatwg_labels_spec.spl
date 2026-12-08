@@ -1,0 +1,37 @@
+# Unit tests for JS TextDecoder non-UTF-8 WHATWG labels (TODO #627)
+
+use std.spec.*
+use std.js.engine.js_error.{JsLogger, LogLevel}
+use std.js.engine.interpreter_types.{js_to_string}
+use std.nogc_sync_mut.js.engine.runtime.{JsRuntime}
+
+fn eval_rt(source: text) -> text:
+    var rt = JsRuntime.new(JsLogger.new("js-textdecoder-whatwg-spec", LogLevel.Error))
+    match rt.eval(source):
+        Ok(v): js_to_string(v)
+        Err(e): "ERR: {e.message}"
+
+describe "JS TextDecoder WHATWG non-UTF-8 labels (#627)":
+    it "maps WHATWG labels to canonical .encoding values and trims whitespace":
+        expect(eval_rt(r"[new TextDecoder('latin1').encoding, new TextDecoder('iso-8859-1').encoding, new TextDecoder('iso8859-1').encoding, new TextDecoder('windows-1252').encoding, new TextDecoder('cp1252').encoding, new TextDecoder('ascii').encoding, new TextDecoder('us-ascii').encoding, new TextDecoder('l1').encoding].join('|')")).to_equal("windows-1252|windows-1252|windows-1252|windows-1252|windows-1252|windows-1252|windows-1252|windows-1252")
+        expect(eval_rt(r"[new TextDecoder('utf-16le').encoding, new TextDecoder('utf-16').encoding, new TextDecoder('ucs-2').encoding, new TextDecoder('unicode').encoding, new TextDecoder('utf-16be').encoding, new TextDecoder('unicodefffe').encoding].join('|')")).to_equal("utf-16le|utf-16le|utf-16le|utf-16le|utf-16be|utf-16be")
+        expect(eval_rt(r"[new TextDecoder('  Windows-1252 ').encoding, new TextDecoder(' UTF-16LE ').encoding, new TextDecoder(' UTF-16BE ').encoding].join('|')")).to_equal("windows-1252|utf-16le|utf-16be")
+
+    it "throws RangeError for unsupported labels including utf-32, latin-1, empty, and null":
+        expect(eval_rt(r"function checkErr(arg) { try { new TextDecoder(arg); return 'no-throw'; } catch (e) { return e.name; } } [checkErr('bogus'), checkErr('utf-32'), checkErr('latin-1'), checkErr(''), checkErr(null)].join('|')")).to_equal("RangeError|RangeError|RangeError|RangeError|RangeError")
+
+    it "decodes windows-1252 / latin1 / ascii C1 and Latin-1 bytes without stripping UTF-8 BOM":
+        expect(eval_rt(r"var d = new TextDecoder('latin1'); var s = d.decode(new Uint8Array([0x80, 0x82, 0x93, 0x94, 0x96, 0x97, 0x99, 0xE9])); [s.charCodeAt(0), s.charCodeAt(1), s.charCodeAt(2), s.charCodeAt(3), s.charCodeAt(4), s.charCodeAt(5), s.charCodeAt(6), s.charCodeAt(7)].join(':')")).to_equal("8364:8218:8220:8221:8211:8212:8482:233")
+        expect(eval_rt(r"var d = new TextDecoder('ascii', {fatal: true}); var s = d.decode(new Uint8Array([0x81, 0x8D, 0x8F, 0x90, 0x9D])); [s.charCodeAt(0), s.charCodeAt(1), s.charCodeAt(2), s.charCodeAt(3), s.charCodeAt(4)].join(':')")).to_equal("129:141:143:144:157")
+        expect(eval_rt(r"var d = new TextDecoder('iso-8859-1'); var s = d.decode(new Uint8Array([0xEF, 0xBB, 0xBF, 0x41])); [s.length, s.charCodeAt(0), s.charCodeAt(3)].join(':')")).to_equal("4:239:65")
+
+    it "decodes utf-16le and utf-16be including surrogate pairs and BOM handling":
+        expect(eval_rt(r"var s = new TextDecoder('utf-16le').decode(new Uint8Array([0x68, 0x00, 0x69, 0x00, 0xAC, 0x20])); [s.length, s.charAt(0), s.charAt(1), s.charCodeAt(2)].join(':')")).to_equal("3:h:i:8364")
+        expect(eval_rt(r"var s = new TextDecoder('utf-16be').decode(new Uint8Array([0x00, 0x68, 0x00, 0x69, 0x20, 0xAC])); [s.length, s.charAt(0), s.charAt(1), s.charCodeAt(2)].join(':')")).to_equal("3:h:i:8364")
+        expect(eval_rt(r"var le = new TextDecoder('utf-16').decode(new Uint8Array([0xFF, 0xFE, 0x3D, 0xD8, 0x00, 0xDE])); var be = new TextDecoder('utf-16be').decode(new Uint8Array([0xFE, 0xFF, 0xD8, 0x3D, 0xDE, 0x00])); [le.length, le.codePointAt(0), be.length, be.codePointAt(0)].join(':')")).to_equal("2:128512:2:128512")
+        expect(eval_rt(r"var s = new TextDecoder('utf-16le', {ignoreBOM: true}).decode(new Uint8Array([0xFF, 0xFE, 0x41, 0x00])); [s.length, s.charCodeAt(0), s.charAt(1)].join(':')")).to_equal("2:65279:A")
+
+    it "handles utf-16 replacement, fatal TypeError, and streaming chunks":
+        expect(eval_rt(r"var a = new TextDecoder('utf-16le').decode(new Uint8Array([0x41, 0x00, 0x42])); var b = new TextDecoder('utf-16le').decode(new Uint8Array([0x00, 0xD8, 0x41, 0x00])); var c = new TextDecoder('utf-16be').decode(new Uint8Array([0xDC, 0x00])); [a.length, a.charAt(0), a.charCodeAt(1), b.length, b.charCodeAt(0), b.charAt(1), c.length, c.charCodeAt(0)].join(':')")).to_equal("2:A:65533:2:65533:A:1:65533")
+        expect(eval_rt(r"function fatalCase(bytes, enc) { try { new TextDecoder(enc, {fatal: true}).decode(new Uint8Array(bytes)); return 'no-throw'; } catch (e) { return e.name; } } [fatalCase([0x41], 'utf-16le'), fatalCase([0x00, 0xD8], 'utf-16le'), fatalCase([0xDC, 0x00], 'utf-16be')].join('|')")).to_equal("TypeError|TypeError|TypeError")
+        expect(eval_rt(r"var d = new TextDecoder('utf-16le'); var c1 = d.decode(new Uint8Array([0xFF]), {stream: true}); var c2 = d.decode(new Uint8Array([0xFE, 0x3D]), {stream: true}); var c3 = d.decode(new Uint8Array([0xD8, 0x00]), {stream: true}); var c4 = d.decode(new Uint8Array([0xDE])); [c1.length, c2.length, c3.length, c4.length, c4.codePointAt(0)].join(':')")).to_equal("0:0:0:2:128512")

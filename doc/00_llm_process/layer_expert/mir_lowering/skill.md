@@ -1847,11 +1847,18 @@ iteration cannot see a wrong free at list end; hold the alias in an outer
   - Trap: a self-referential slot (`Nest<T>.More(n: Nest<T>)`) makes the static walk recurse
     forever. `visiting` holds the enum keys on the walk, so that slot is not walked; the other
     slots still decode.
-  - Trap: a TOP-LEVEL `Hold<T>?` result is not rebuilt. `if val` types its binder from the
-    declared `Hold<T>` and decodes the payload as a tagged `T`, while `match` reads the
-    rebuilt instance raw, so a rebuild flips `if val` from right to wrong.
-  - Not covered: tuple results (`(Hold<T>, i64)` is a native tuple), array results, and
-    enums inside multi-slot tuple payloads.
+  - Superseded 2026-12-08 (work/generic-enum-shapes-20261208): a TOP-LEVEL `Hold<T>?` result
+    is now rebuilt and typed `Hold<f64>?`. Trap: HIR types the `if val` binder's arm pattern
+    as the declared `Hold<T>`, so `enum_arm_payload_instance_v1` picked that and decoded a
+    tagged `T`. It now prefers a concrete subject instance of the same enum over an arm type
+    that still names a type parameter; `match`, `!`, `??`, bound locals and render agree.
+  - Also rebuilt now: a native tuple result whose elements are generic-built enums or carry no
+    type parameter (new tuple aggregate), an array `[Hold<T>]` (new array, one rebuild per
+    element; the new array keeps the call result's MIR array type, else `.map` unboxes the
+    handle with `rt_value_as_int_wide`), and enum slots of a multi-slot (runtime tuple) payload
+    (new payload tuple). Still open: `(Hold<T>, T)` tuples (the `T` word is tagged),
+    `Result<Hold<T>, E>`, recursive slots. Spec:
+    `test/01_unit/compiler/50.mir/generic_enum_result_shapes_decode_spec.spl`.
   - Parameter side, open as one item: `pick<T>(h: Hold<T>, x: T)` and the mirror direction.
     - MIR shape: a free body int-boxes (`rt_value_int_wide`) a single-slot bare-`T` match binder
       when it is returned or passed to a `T` parameter. That is right only for a raw i64

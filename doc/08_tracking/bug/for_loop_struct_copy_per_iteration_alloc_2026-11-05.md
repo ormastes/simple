@@ -28,3 +28,20 @@ escape (stored, returned, captured), and the collection is not mutated in the
 body (`arr[0].x = 5; use(v.x)` differs under aliasing). Reuse existing hooks:
 `_alias_mutated`, `escapes`, `borrow_reference_escapes` (35.semantics, 55.borrow).
 Measure before/after (time + RSS) on a struct-array loop benchmark.
+
+## Progress (2026-12-08)
+
+Implemented sound pure-Simple per-iteration copy elision for `lower_for_array_indexed`
+(`rsf_for_loop_struct_copy_elidable_v1` in `src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl`
+and wired in `src/compiler/50.mir/mir_lowering_stmts.spl`):
+- Elides `maybe_copy_struct_value` when `loop_var` is a plain `for v in arr` binding over a
+  local/param `arr`, `rsf_escape_scan_v1(body, loop_var_id, -1) == 0`,
+  `rsf_field_chains_all_scalar_v1` holds, neither `loop_var` nor any indexed struct slot is
+  assigned in `body`, and `arr` only appears in safe `.len()`/`.is_empty()` reads in `body`.
+- Verified (interpreter):
+  - `test/01_unit/compiler/50.mir/for_loop_struct_copy_elision_spec.spl`: 5/5 PASS
+  - `test/01_unit/compiler/50.mir/for_in_runtime_tuple_decode_spec.spl`: 16/16 PASS
+  - `test/01_unit/language/for_loop_struct_element_by_value_spec.spl`: 3/3 PASS
+- Remaining open: `enumerate()` destructuring (`for (i, p) in ps.enumerate()`, lowered via
+  `Let` in `mir_lowering_stmts.spl`) still copies per iteration, and native before/after
+  time+RSS benchmark measurement is pending.
