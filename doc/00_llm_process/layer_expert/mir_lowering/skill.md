@@ -1790,6 +1790,16 @@ iteration cannot see a wrong free at list end; hold the alias in an outer
   follow the interpreter's `value_to_string` (never bare): char `rt_char_from_code`, Optional
   `Option::Some(v)`, `[i64]`/`[text]` `rt_to_string`, tuple/dict constant `<tuple>`/`<dict>`. Open:
   generic `T` slots and other array element types render `<?>`.
+- 2026-12-08 (work/todo1007-enum-text-20261208, TODO 1007 b): an array slot goes through
+  `rt_to_string` when `enum_payload_array_self_describing_v1` admits it -- signed or <= 32-bit ints,
+  f64, bool, text, `[u8]`, nested arrays of those. Rule: admit only element types whose BOXED form
+  (`box_runtime_value`, used by every array literal) the C formatter decodes as the interpreter
+  prints: char boxes as a tagged int (prints its code), f32 widens to f64 (long form), u64 >= 2^63
+  boxes signed, records/enums carry no runtime name -- those stay `<?>`. A generic `T` slot is
+  stored RAW per instantiation (`decode_instantiated_enum_payload_slot_v1`), so the per-enum function
+  cannot render it without per-instantiation functions. `rt_enum_register_name` exists in C but
+  `rt_core_format_enum` renders payloads with `rt_to_string` over raw words: wiring it is only
+  correct for payloadless variants.
 
 ## 2026-12-07 — large integers in promoted roots are walked as pointers
 

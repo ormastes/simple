@@ -4442,20 +4442,19 @@ impl MirLowering:
         value_to_string text (the oracle; payloads never render bare):
         integers / floats / bool through their rt_raw_*_to_string renderer,
         text copied, char through rt_char_from_code, an Optional in its
-        `Option::Some(v)` / `Option::None` form, an `[i64]` / `[text]` array
+        `Option::Some(v)` / `Option::None` form, an array
         through rt_to_string (`[1, 2]`, elements unquoted), a nested user
         enum through ITS shared render function, a struct / class as its
         `<Name>` / `<object>` label, a tuple / dict as the interpreter's
-        constant `<tuple>` / `<dict>`. Arrays of any other element type and
-        generic type parameters render `<?>` (TODO 1007)."""
+        constant `<tuple>` / `<dict>`. An array renders through rt_to_string when
+        its elements are self-describing (enum_payload_array_self_describing_v1);
+        other arrays and generic type parameters render `<?>` (TODO 1007)."""
         var supported = false
         match slot_type.kind:
             case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Str | HirTypeKind.Char | HirTypeKind.Optional(_):
                 supported = true
-            case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
-                match element.kind:
-                    case HirTypeKind.Int(64, true) | HirTypeKind.Str: supported = true
-                    case _: ()
+            case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_):
+                supported = self.enum_payload_array_self_describing_v1(slot_type)
             case HirTypeKind.Tuple(_):
                 return self.emit_interpolation_segment("<tuple>")
             case HirTypeKind.Dict(_, _):
@@ -4515,6 +4514,26 @@ impl MirLowering:
                 rendered = Some(self.render_enum_interp_text(value, self.interp_enum_owner_id(slot_type)))
             case _: ()
         rendered ?? self.emit_interpolation_segment("<?>")
+
+    me enum_payload_array_self_describing_v1(array_type: HirType) -> bool:
+        """An array payload slot whose stored elements rt_to_string renders
+        as the interpreter does (TODO 1007 b): array literals box every
+        element (box_runtime_value), so a <= 32-bit / signed int is a tagged
+        int, an f64 a heap float (or the packed f64 flag), a bool a tagged
+        special, text a string, a `[u8]` the byte flag, and a nested array
+        recurses. A char box is a tagged int (renders its code), an f32 box
+        is widened to f64 (renders the long form), a u64 above 2^63 boxes
+        as a signed wide int, records / enums have no runtime name: those
+        stay `<?>`."""
+        match array_type.kind:
+            case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
+                match element.kind:
+                    case HirTypeKind.Int(bits, signed): return signed or bits < 64
+                    case HirTypeKind.Float(64) | HirTypeKind.Bool | HirTypeKind.Str: return true
+                    case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_): return self.enum_payload_array_self_describing_v1(element)
+                    case _: ()
+            case _: ()
+        false
 
     me render_enum_interp_text(word: LocalId, owner_id: i64) -> LocalId:
         """Fresh tagged text of a user-enum handle: its VARIANT, in every lane
