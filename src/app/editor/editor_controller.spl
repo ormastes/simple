@@ -145,7 +145,9 @@ class EditorController:
 impl EditorController:
 
     static fn new(session: EditSession) -> EditorController:
-        val host = extension_host_with_builtins()
+        # Markdown providers route through the kernel's typed CommandRegistry;
+        # call sites resolve them via host.dispatch_command, not direct imports.
+        val host = extension_host_with_builtin_handlers()
         host.discover_extensions(editor_extension_roots())
         EditorController(
             session: session,
@@ -383,6 +385,8 @@ impl EditorController:
         ctrl_open_palette(me)
 
     me _execute_palette_command(command_name: text, command_payload: text) -> EditorAction:
+        if command_name == "markdown.toggle_bold":
+            return me._markdown_toggle_bold()
         if command_name == "problems":
             return me._show_diagnostics_panel()
         if command_name == "diagnostics-filter":
@@ -748,6 +752,39 @@ impl EditorController:
             return EditorAction(redraw: true, quit: false, status_msg: me.status_msg)
         me.code_actions = []
         me.status_msg = "no quick fixes"
+        EditorAction(redraw: true, quit: false, status_msg: me.status_msg)
+
+    # Toggle bold on the active markdown document. Routed through the extension
+    # kernel: host.dispatch_command("markdown.toggle_bold", payload) runs the
+    # typed handler registered by the markdown-language builtin.
+    me _markdown_toggle_bold() -> EditorAction:
+        if me.session.active_index < 0 or me.session.active_index >= me.session.buffers.len():
+            me.status_msg = "no file open"
+            return EditorAction(redraw: true, quit: false, status_msg: me.status_msg)
+        val doc = me.session.documents[me.session.active_index]
+        if doc.language_id != "markdown":
+            me.status_msg = "markdown.toggle_bold: not a markdown document"
+            return EditorAction(redraw: false, quit: false, status_msg: me.status_msg)
+        val buffer = me.session.buffers[me.session.active_index]
+        val row = buffer.cursor_row
+        val line = buffer.line_at(row)
+        var sel_start = -1
+        var sel_end = -1
+        if buffer.selection_range.active:
+            if buffer.selection_range.start_row == row and buffer.selection_range.end_row == row:
+                sel_start = buffer.selection_range.start_col
+                sel_end = buffer.selection_range.end_col
+        val payload = buffer.cursor_col.to_text() + "|" + sel_start.to_text() + "|" +
+            sel_end.to_text() + "|" + line
+        val dispatch = me.extension_host.dispatch_command("markdown.toggle_bold", payload)
+        if val Ok(new_line) = dispatch:
+            if new_line != line:
+                _editor_markdown_replace_line(buffer, row, new_line)
+                me.session.update_active_buffer(buffer)
+            me.status_msg = "markdown: toggle bold"
+            return EditorAction(redraw: true, quit: false, status_msg: me.status_msg)
+        if val Err(reason) = dispatch:
+            me.status_msg = "markdown.toggle_bold failed: " + reason
         EditorAction(redraw: true, quit: false, status_msg: me.status_msg)
 
     me _show_diagnostics_panel() -> EditorAction:
