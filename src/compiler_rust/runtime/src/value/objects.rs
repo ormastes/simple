@@ -520,6 +520,84 @@ pub extern "C" fn rt_enum_register_name(enum_id: u32, discriminant: u32, name_pt
     }
 }
 
+/// Compiler-generated user-enum render function (`__enum_to_text_*`): enum
+/// handle in, text out (`Shape::Circle(2.0)`).
+pub type EnumRenderFn = extern "C" fn(i64) -> i64;
+
+const ENUM_RENDER_SLOTS: usize = 1024;
+
+/// Lockless write-once table of enum render functions, keyed by enum id
+/// (twin of `rt_enum_render_slots` in src/runtime/runtime_native.c): a slot's
+/// key (`enum_id + 1`, 0 = empty) is claimed by CAS, its function published by
+/// a release CAS; first registration wins.
+struct EnumRenderSlot {
+    key: std::sync::atomic::AtomicU64,
+    render: std::sync::atomic::AtomicUsize,
+}
+
+static ENUM_RENDER_TABLE: [EnumRenderSlot; ENUM_RENDER_SLOTS] = {
+    #[allow(clippy::declare_interior_mutable_const)]
+    const EMPTY: EnumRenderSlot =
+        EnumRenderSlot { key: std::sync::atomic::AtomicU64::new(0), render: std::sync::atomic::AtomicUsize::new(0) };
+    [EMPTY; ENUM_RENDER_SLOTS]
+};
+
+fn enum_render_slot(enum_id: u32, claim: bool) -> Option<&'static EnumRenderSlot> {
+    use std::sync::atomic::Ordering;
+    let key = enum_id as u64 + 1;
+    let h = key.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    for i in 0..ENUM_RENDER_SLOTS as u64 {
+        let slot = &ENUM_RENDER_TABLE[(h.wrapping_add(i) as usize) & (ENUM_RENDER_SLOTS - 1)];
+        let cur = slot.key.load(Ordering::Acquire);
+        if cur == key {
+            return Some(slot);
+        }
+        if cur == 0 {
+            if !claim {
+                return None;
+            }
+            match slot.key.compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(slot),
+                Err(found) if found == key => return Some(slot),
+                Err(_) => {}
+            }
+        }
+    }
+    None
+}
+
+/// Register enum `enum_id`'s render function. Codegen emits this at the cold
+/// render sites (an aggregate about to be rendered by `rt_to_string`), never
+/// next to `rt_enum_new`. The id is shared by every instantiation of a
+/// generic enum, so codegen registers only the instantiation-free function.
+/// Same signature as the C runtime's `rt_enum_register_renderer`.
+#[no_mangle]
+pub extern "C" fn rt_enum_register_renderer(enum_id: u32, render: i64) {
+    use std::sync::atomic::Ordering;
+    if render == 0 {
+        return;
+    }
+    if let Some(slot) = enum_render_slot(enum_id, false) {
+        if slot.render.load(Ordering::Acquire) != 0 {
+            return;
+        }
+    }
+    if let Some(slot) = enum_render_slot(enum_id, true) {
+        let _ = slot.render.compare_exchange(0, render as usize, Ordering::Release, Ordering::Relaxed);
+    }
+}
+
+/// The registered render function of `enum_id`, if any.
+pub fn enum_renderer(enum_id: u32) -> Option<EnumRenderFn> {
+    let raw = enum_render_slot(enum_id, false)?.render.load(std::sync::atomic::Ordering::Acquire);
+    if raw == 0 {
+        return None;
+    }
+    // SAFETY: only `rt_enum_register_renderer` stores non-zero values, each the
+    // address of a compiler-generated `extern "C" fn(i64) -> i64`.
+    Some(unsafe { std::mem::transmute::<usize, EnumRenderFn>(raw) })
+}
+
 /// Allocate a new enum value
 #[no_mangle]
 pub extern "C" fn rt_enum_new(enum_id: u32, discriminant: u32, payload: RuntimeValue) -> RuntimeValue {

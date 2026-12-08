@@ -1864,6 +1864,18 @@ iteration cannot see a wrong free at list end; hold the alias in an outer
       - Converting in the erased body fails because a raw record pointer and a tagged int
         share tag 000.
   - Spec: `test/01_unit/compiler/50.mir/generic_enum_nested_result_decode_spec.spl`.
+- 2026-12-08 (work/enum-runtime-render-20261208, TODO 1007 c): the runtime calls the emitted
+  render function. `emit_enum_name_registrations_of_type_v1` also emits
+  `rt_enum_register_renderer(enum_id, <addr of __enum_to_text_*>)` (address = `emit_const(Str(name),
+  FuncPtr)`, the fn-value shape the LLVM backend maps to `@name`), and `rt_core_format_enum` (C)
+  / `heap_value_to_display_string` (Rust seed) call it before the name table. Traps: (1) the table
+  is keyed by enum id, shared by every instantiation, so register ONLY the instantiation-free
+  function (`enum_render_function_v1(owner, None)`; `T` slots render `<?>`); (2) call
+  `enum_render_function_v1` BEFORE `var b = self.builder` -- it swaps the builder while lowering
+  the body; (3) never at `rt_enum_new` (FV2 contract). An array payload slot of a user enum is now
+  self-describing (the render body registers its element enums first). Still open: `.to_text()` of
+  an aggregate and `rt_value_to_string` over `any`. C selfcheck:
+  `src/runtime/test/enum_renderer_selfcheck.c`.
 
 ## 2026-12-07 — large integers in promoted roots are walked as pointers
 

@@ -774,6 +774,12 @@ void rt_enum_register_name(uint32_t enum_id, uint32_t discriminant, const uint8_
     (void)arity;
 }
 
+void rt_enum_register_renderer(uint32_t enum_id, int64_t (*render)(int64_t))
+{
+    (void)enum_id;
+    (void)render;
+}
+
 RuntimeValue rt_value_not_callable(RuntimeValue callee)
 {
     (void)callee;

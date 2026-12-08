@@ -6276,7 +6276,7 @@ int64_t rt_raw_f64_to_string(double v);
  * them. */
 static int64_t rt_core_format_array_like(RtCoreArray* array, int is_tuple);
 static int64_t rt_core_format_dict(RtCoreDict* dict);
-static int64_t rt_core_format_enum(RtCoreEnum* e);
+static int64_t rt_core_format_enum(RtCoreEnum* e, int64_t value);
 
 int64_t rt_to_string(int64_t value) {
     RtCoreString* s = rt_core_as_string(value);
@@ -6303,7 +6303,7 @@ int64_t rt_to_string(int64_t value) {
          * (no name metadata reaches the runtime -- see its comment); fall
          * through to the opaque <value:0x..> marker below rather than
          * return nil as if that were the formatted text. */
-        int64_t enum_str = rt_core_format_enum(agg_enum);
+        int64_t enum_str = rt_core_format_enum(agg_enum, value);
         if (enum_str != rt_core_nil()) return enum_str;
     }
 
@@ -6505,7 +6505,62 @@ void rt_enum_register_name(int32_t enum_id, int32_t discriminant, const uint8_t*
         memory_order_release, memory_order_relaxed);
 }
 
-static int64_t rt_core_format_enum(RtCoreEnum* e) {
+/* User-enum render functions, registered by codegen at the cold render
+ * sites (rt_enum_register_renderer; never next to rt_enum_new -- the FV2
+ * construction contract admits only rt_enum_new/_discriminant/_payload).
+ * Each is the compiler-generated `__enum_to_text_*` function of one enum:
+ * `fn(enum handle) -> text`, rendering every variant with its payload
+ * (`Shape::Circle(2.0)`). Keyed by enum id alone, which every instantiation
+ * of a generic enum shares, so codegen registers only the
+ * instantiation-free function. Lockless write-once table: a slot's key is
+ * claimed by CAS, its function published by a release CAS; first
+ * registration wins (every function registered for one id renders it the
+ * same way). Function addresses live in module text and are never freed. */
+#define RT_ENUM_RENDER_SLOTS 1024
+typedef int64_t (*RtEnumRenderFn)(int64_t);
+typedef struct RtEnumRenderSlot {
+    _Atomic uint64_t key;          /* enum_id + 1; 0 = empty */
+    _Atomic(RtEnumRenderFn) render;
+} RtEnumRenderSlot;
+SPL_BSS_SECTION("spl_enum_renderers") static RtEnumRenderSlot rt_enum_render_slots[RT_ENUM_RENDER_SLOTS];
+
+static RtEnumRenderSlot* rt_enum_render_find(uint64_t key, int claim) {
+    uint64_t h = key * 0x9E3779B97F4A7C15ull;
+    for (uint32_t i = 0; i < RT_ENUM_RENDER_SLOTS; i++) {
+        RtEnumRenderSlot* slot = &rt_enum_render_slots[(h + i) & (RT_ENUM_RENDER_SLOTS - 1)];
+        uint64_t cur = atomic_load_explicit(&slot->key, memory_order_acquire);
+        if (cur == key) return slot;
+        if (cur == 0) {
+            if (!claim) return NULL;
+            uint64_t expected = 0;
+            if (atomic_compare_exchange_strong_explicit(&slot->key, &expected, key,
+                    memory_order_acq_rel, memory_order_acquire)) {
+                return slot;
+            }
+            if (expected == key) return slot;
+        }
+    }
+    return NULL;
+}
+
+void rt_enum_register_renderer(int32_t enum_id, RtEnumRenderFn render) {
+    if (!render) return;
+    uint64_t key = (uint64_t)(uint32_t)enum_id + 1;
+    RtEnumRenderSlot* slot = rt_enum_render_find(key, 0);
+    if (slot && atomic_load_explicit(&slot->render, memory_order_acquire)) return;
+    slot = rt_enum_render_find(key, 1);
+    if (!slot) return;
+    RtEnumRenderFn expected = NULL;
+    atomic_compare_exchange_strong_explicit(&slot->render, &expected, render,
+        memory_order_release, memory_order_relaxed);
+}
+
+static RtEnumRenderFn rt_enum_renderer_of(int64_t enum_id) {
+    RtEnumRenderSlot* slot = rt_enum_render_find((uint64_t)(uint32_t)enum_id + 1, 0);
+    return slot ? atomic_load_explicit(&slot->render, memory_order_acquire) : NULL;
+}
+
+static int64_t rt_core_format_enum(RtCoreEnum* e, int64_t value) {
     int64_t id = (int64_t)e->enum_id;
     int64_t disc = (int64_t)e->discriminant;
     if (id == 1) {
@@ -6531,8 +6586,15 @@ static int64_t rt_core_format_enum(RtCoreEnum* e) {
         rt_string_builder_push(sb, rt_string_new((const uint8_t*)")", 1));
         return rt_string_builder_finish(sb);
     }
-    /* Custom user enum: use the codegen-registered name when present,
-     * otherwise fall through (caller treats rt_core_nil() as "not handled"). */
+    /* Custom user enum: the codegen-registered render function renders the
+     * variant with its payload; a result that is not text falls back. */
+    RtEnumRenderFn render = rt_enum_renderer_of(id);
+    if (render) {
+        int64_t rendered = render(value);
+        if (rt_core_as_string(rendered)) return rendered;
+    }
+    /* Else the codegen-registered name when present, otherwise fall through
+     * (caller treats rt_core_nil() as "not handled"). */
     uint64_t key = (((uint64_t)(uint32_t)id << 32) | (uint32_t)disc) + 1;
     RtEnumNameSlot* slot = rt_enum_name_find(key, 0);
     const uint8_t* name = slot ? atomic_load_explicit(&slot->name, memory_order_acquire) : NULL;

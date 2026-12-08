@@ -904,6 +904,14 @@ fn heap_value_to_display_string(v: RuntimeValue) -> String {
             else {
                 return fallback();
             };
+            // The compiler-generated render function, when registered, renders
+            // the variant with its payload; a non-text result falls back.
+            if let Some(render) = crate::value::objects::enum_renderer(enum_id) {
+                let rendered = RuntimeValue::from_raw(render(v.to_raw() as i64) as u64);
+                if let Some(s) = get_typed_ptr::<RuntimeString>(rendered, HeapObjectType::String) {
+                    return unsafe { String::from_utf8_lossy((*s).as_bytes()).into_owned() };
+                }
+            }
             let Some((name, arity)) = crate::value::objects::enum_display_name(enum_id, discriminant) else {
                 return fallback();
             };
