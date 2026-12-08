@@ -200,3 +200,11 @@ reach to the self-hosted compiler's. Fixing them is ordinary `pub` promotion wor
 (3) The 21 other specs that use `module_surfaces_from_test_modules` were run with the seed on this branch and on
 the base commit `a36cf62afc8`: 12 pass on both; 9 fail with identical `Results:` lines on both (none mentions
 `PRIVATE-IMPORT`), so the flip changes no sibling spec outcome.
+
+
+## 2026-12-08 ARM64 Census & Status Confirmation (`goal-fix-p2-open-4`)
+
+Confirmed `interp_private_names_selfhost_check_2026-11-09` stays `open`:
+- `src/compiler/20.hir/hir_lowering/_Items/module_import_resolution.spl:1277-1281` still defaults to `[W-HIR-PRIVATE-IMPORT-001]` and only emits `[E-HIR-PRIVATE-IMPORT-001]` when `SIMPLE_STRICT_PRIVATE_IMPORTS=1` (re-staged by `a7b4d6b70ad` after `469b8fa6eb2` broke Stage 2 HIR lowering).
+- Textual census across `src/` finds **416** non-baselined cross-dir / `_`-private braced import sites across **298** unique `(target, fn)` pairs outside `scripts/check/private_import_baseline.txt` (`check-private-import-baseline.shs` prohibits growing the baseline). Flipping the default requires promoting those callers/targets and verifying a Stage 2/3 full-CLI native build.
+- Under `timeout 50 bin/local/simple test ... --mode=interpreter`, `private_fn_import_cross_module_visibility_spec.spl` and `private_fn_import_visibility_enforcement_spec.spl` both time out (`RC=124`) because `parse_full_frontend` + `hir_lowering` loads the compiler frontend in the seed interpreter; direct `timeout 120 bin/local/simple` execution passes `private_fn_import_visibility_enforcement_spec.spl` (`5 examples, 0 failures` in `1m55s`) and passes the first 6 examples of `private_fn_import_cross_module_visibility_spec.spl` before hitting the `120s` limit.
