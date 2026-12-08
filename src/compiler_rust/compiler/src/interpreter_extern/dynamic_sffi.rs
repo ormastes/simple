@@ -100,6 +100,65 @@ struct SatelliteLibrary {
 static SATELLITE_LIBRARIES: std::sync::LazyLock<Mutex<HashMap<String, SatelliteLibrary>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// State for an explicitly linked shared library (`simple run --link <path>`).
+struct LinkedLibrary {
+    path: String,
+    handle: usize,
+    symbols: HashMap<String, usize>,
+}
+
+static LINKED_LIBRARIES: std::sync::LazyLock<Mutex<Vec<LinkedLibrary>>> =
+    std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// Load and register a shared library explicitly passed via `--link`.
+pub fn register_linked_library(path: &str) -> Result<(), String> {
+    if path.trim().is_empty() {
+        return Err("--link requires a shared library path".to_string());
+    }
+    let handle = try_dlopen(path).ok_or_else(|| {
+        format!("failed to load linked shared library '{path}'")
+    })?;
+    let mut libs = LINKED_LIBRARIES
+        .lock()
+        .map_err(|_| "linked library registry poisoned".to_string())?;
+    if !libs.iter().any(|existing| existing.path == path) {
+        libs.push(LinkedLibrary {
+            path: path.to_string(),
+            handle,
+            symbols: HashMap::new(),
+        });
+    }
+    Ok(())
+}
+
+/// Clear all explicitly linked libraries (test helper).
+pub fn clear_linked_libraries() {
+    if let Ok(mut libs) = LINKED_LIBRARIES.lock() {
+        libs.clear();
+    }
+}
+
+/// Returns true if any `--link` library exports `name`.
+pub fn has_linked_library_symbol(name: &str) -> bool {
+    let Ok(mut libs) = LINKED_LIBRARIES.lock() else {
+        return false;
+    };
+    for lib in libs.iter_mut() {
+        if let Some(&addr) = lib.symbols.get(name) {
+            if addr != 0 {
+                return true;
+            }
+            continue;
+        }
+        if let Some(addr) = dlsym_lookup(lib.handle, name) {
+            lib.symbols.insert(name.to_string(), addr);
+            return true;
+        }
+        lib.symbols.insert(name.to_string(), 0);
+    }
+    false
+}
+
 /// Global map of manifest library path -> library state.
 static MANIFEST_LIBRARIES: std::sync::LazyLock<Mutex<HashMap<String, SatelliteLibrary>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -1042,93 +1101,7 @@ fn call_fptr(fptr: usize, name: &str, evaluated_args: &[Value]) -> Result<Value,
         *slot = value_to_i64(value, name, index)?;
     }
 
-    // Call the function pointer with the appropriate number of arguments.
-    // Safety: We trust that the function exists in the runtime and that the
-    // caller has provided the correct number and types of arguments.
-    // All runtime functions use extern "C" ABI with i64-sized args/returns.
-    let result: i64 = unsafe {
-        match nargs {
-            0 => {
-                let f: extern "C" fn() -> i64 = std::mem::transmute(fptr);
-                f()
-            }
-            1 => {
-                let f: extern "C" fn(i64) -> i64 = std::mem::transmute(fptr);
-                f(args[0])
-            }
-            2 => {
-                let f: extern "C" fn(i64, i64) -> i64 = std::mem::transmute(fptr);
-                f(args[0], args[1])
-            }
-            3 => {
-                let f: extern "C" fn(i64, i64, i64) -> i64 = std::mem::transmute(fptr);
-                f(args[0], args[1], args[2])
-            }
-            4 => {
-                let f: extern "C" fn(i64, i64, i64, i64) -> i64 = std::mem::transmute(fptr);
-                f(args[0], args[1], args[2], args[3])
-            }
-            5 => {
-                let f: extern "C" fn(i64, i64, i64, i64, i64) -> i64 = std::mem::transmute(fptr);
-                f(args[0], args[1], args[2], args[3], args[4])
-            }
-            6 => {
-                let f: extern "C" fn(i64, i64, i64, i64, i64, i64) -> i64 = std::mem::transmute(fptr);
-                f(args[0], args[1], args[2], args[3], args[4], args[5])
-            }
-            7 => {
-                let f: extern "C" fn(i64, i64, i64, i64, i64, i64, i64) -> i64 = std::mem::transmute(fptr);
-                f(args[0], args[1], args[2], args[3], args[4], args[5], args[6])
-            }
-            8 => {
-                let f: extern "C" fn(i64, i64, i64, i64, i64, i64, i64, i64) -> i64 = std::mem::transmute(fptr);
-                f(args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7])
-            }
-            9 => {
-                let f: extern "C" fn(i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 = std::mem::transmute(fptr);
-                f(
-                    args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8],
-                )
-            }
-            10 => {
-                let f: extern "C" fn(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 =
-                    std::mem::transmute(fptr);
-                f(
-                    args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8], args[9],
-                )
-            }
-            11 => {
-                let f: extern "C" fn(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 =
-                    std::mem::transmute(fptr);
-                f(
-                    args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8], args[9], args[10],
-                )
-            }
-            12 => {
-                let f: extern "C" fn(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 =
-                    std::mem::transmute(fptr);
-                f(
-                    args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8], args[9], args[10],
-                    args[11],
-                )
-            }
-            13 => {
-                let f: extern "C" fn(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 =
-                    std::mem::transmute(fptr);
-                f(
-                    args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8], args[9], args[10],
-                    args[11], args[12],
-                )
-            }
-            // Unreachable: arity was bounds-checked above, before marshalling.
-            _ => {
-                return Err(CompileError::runtime(format!(
-                    "dynamic SFFI dispatch: function '{}' has {} arguments (max {} supported)",
-                    name, nargs, MAX_DYNAMIC_SFFI_ARGS
-                )));
-            }
-        }
-    };
+    let result = unsafe { invoke_c_i64(fptr, &args, nargs) };
     // Dynamically dispatched libc calls (link, unlink, fopen, ...) set the
     // real errno; publish it to the interpreter's errno cell before any Rust
     // work can clobber it, so `__error`/`__errno_location` readers see it.
@@ -1136,6 +1109,154 @@ fn call_fptr(fptr: usize, name: &str, evaluated_args: &[Value]) -> Result<Value,
     super::posix_abi::capture_errno();
 
     Ok(i64_to_value(result))
+}
+
+unsafe fn invoke_c_i64(fptr: usize, args: &[i64; MAX_DYNAMIC_SFFI_ARGS], nargs: usize) -> i64 {
+    match nargs {
+        0 => {
+            let f: extern "C" fn() -> i64 = std::mem::transmute(fptr);
+            f()
+        }
+        1 => {
+            let f: extern "C" fn(i64) -> i64 = std::mem::transmute(fptr);
+            f(args[0])
+        }
+        2 => {
+            let f: extern "C" fn(i64, i64) -> i64 = std::mem::transmute(fptr);
+            f(args[0], args[1])
+        }
+        3 => {
+            let f: extern "C" fn(i64, i64, i64) -> i64 = std::mem::transmute(fptr);
+            f(args[0], args[1], args[2])
+        }
+        4 => {
+            let f: extern "C" fn(i64, i64, i64, i64) -> i64 = std::mem::transmute(fptr);
+            f(args[0], args[1], args[2], args[3])
+        }
+        5 => {
+            let f: extern "C" fn(i64, i64, i64, i64, i64) -> i64 = std::mem::transmute(fptr);
+            f(args[0], args[1], args[2], args[3], args[4])
+        }
+        6 => {
+            let f: extern "C" fn(i64, i64, i64, i64, i64, i64) -> i64 = std::mem::transmute(fptr);
+            f(args[0], args[1], args[2], args[3], args[4], args[5])
+        }
+        7 => {
+            let f: extern "C" fn(i64, i64, i64, i64, i64, i64, i64) -> i64 = std::mem::transmute(fptr);
+            f(args[0], args[1], args[2], args[3], args[4], args[5], args[6])
+        }
+        8 => {
+            let f: extern "C" fn(i64, i64, i64, i64, i64, i64, i64, i64) -> i64 = std::mem::transmute(fptr);
+            f(args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7])
+        }
+        9 => {
+            let f: extern "C" fn(i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 = std::mem::transmute(fptr);
+            f(
+                args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8],
+            )
+        }
+        10 => {
+            let f: extern "C" fn(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 =
+                std::mem::transmute(fptr);
+            f(
+                args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8], args[9],
+            )
+        }
+        11 => {
+            let f: extern "C" fn(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 =
+                std::mem::transmute(fptr);
+            f(
+                args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8], args[9], args[10],
+            )
+        }
+        12 => {
+            let f: extern "C" fn(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 =
+                std::mem::transmute(fptr);
+            f(
+                args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8], args[9], args[10],
+                args[11],
+            )
+        }
+        13 => {
+            let f: extern "C" fn(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 =
+                std::mem::transmute(fptr);
+            f(
+                args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8], args[9], args[10],
+                args[11], args[12],
+            )
+        }
+        _ => unreachable!("invoke_c_i64 arity guarded by MAX_DYNAMIC_SFFI_ARGS"),
+    }
+}
+
+fn call_linked_fptr(fptr: usize, name: &str, evaluated_args: &[Value]) -> Result<Value, CompileError> {
+    if fptr == 0 {
+        return Err(null_function_pointer(name));
+    }
+    let nargs = evaluated_args.len();
+    if nargs > MAX_DYNAMIC_SFFI_ARGS {
+        return Err(CompileError::runtime(format!(
+            "linked SFFI dispatch: function '{}' has {} arguments (max {} supported)",
+            name, nargs, MAX_DYNAMIC_SFFI_ARGS
+        )));
+    }
+    let mut c_strings: Vec<CString> = Vec::new();
+    let mut args = [0i64; MAX_DYNAMIC_SFFI_ARGS];
+    for (index, (slot, value)) in args.iter_mut().zip(evaluated_args.iter()).enumerate() {
+        *slot = match value {
+            Value::Int(n) => *n,
+            Value::Bool(b) => *b as i64,
+            Value::Str(s) => {
+                let c_str = CString::new(s.as_str()).map_err(|_| {
+                    unsupported_conversion(format!(
+                        "linked SFFI function '{name}' argument {index} string contains interior NUL byte"
+                    ))
+                })?;
+                let ptr = c_str.as_ptr() as i64;
+                c_strings.push(c_str);
+                ptr
+            }
+            other => {
+                return Err(unsupported_conversion(format!(
+                    "linked SFFI function '{name}' argument {index} has unsupported type '{}'",
+                    other.type_name()
+                )));
+            }
+        };
+    }
+    let result = unsafe { invoke_c_i64(fptr, &args, nargs) };
+    drop(c_strings);
+    #[cfg(unix)]
+    super::posix_abi::capture_errno();
+    Ok(i64_to_value(result))
+}
+
+fn try_call_linked_library(name: &str, evaluated_args: &[Value]) -> Option<Result<Value, CompileError>> {
+    let fptr = {
+        let mut libs = LINKED_LIBRARIES.lock().ok()?;
+        let mut found = None;
+        for lib in libs.iter_mut() {
+            if let Some(&addr) = lib.symbols.get(name) {
+                if addr != 0 {
+                    found = Some(addr);
+                    break;
+                }
+                continue;
+            }
+            match dlsym_lookup(lib.handle, name) {
+                Some(addr) => {
+                    lib.symbols.insert(name.to_string(), addr);
+                    found = Some(addr);
+                    break;
+                }
+                None => {
+                    lib.symbols.insert(name.to_string(), 0);
+                }
+            }
+        }
+        found
+    };
+    fptr.map(|addr| call_linked_fptr(addr, name, evaluated_args))
 }
 
 /// Try to call a function dynamically via the runtime shared library.
@@ -1149,6 +1270,10 @@ fn call_fptr(fptr: usize, name: &str, evaluated_args: &[Value]) -> Result<Value,
 /// `Some(Err(...))` if found but the call failed, or `None` if the function
 /// was not found in any library.
 pub fn try_call_dynamic(name: &str, evaluated_args: &[Value]) -> Option<Result<Value, CompileError>> {
+    if let Some(result) = try_call_linked_library(name, evaluated_args) {
+        return Some(result);
+    }
+
     // `manifest_ok()` reads the cached flag through a guard; `manifest_error()`
     // clones the message and is only reached on the (cold) failure branch.
     if !plugin_manifest::manifest_ok() {
@@ -1635,5 +1760,11 @@ mod tests {
                 runtime_variant_library_name(SimdTier::X86_64Sse2)
             ))
         );
+    }
+
+    #[test]
+    fn register_linked_library_rejects_missing_path() {
+        let err = register_linked_library("/nonexistent/libdoes_not_exist_rb_sffi.so").unwrap_err();
+        assert!(err.contains("failed to load linked shared library"), "got: {err}");
     }
 }

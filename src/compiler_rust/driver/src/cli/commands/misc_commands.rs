@@ -97,10 +97,11 @@ pub fn handle_lock(args: &[String]) -> i32 {
     }
 }
 
-fn parse_run_args(args: &[String]) -> Result<(Option<String>, String, Vec<String>), i32> {
+fn parse_run_args(args: &[String]) -> Result<(Option<String>, String, Vec<String>, Vec<String>), i32> {
     let mut explicit_mode: Option<String> = None;
     let mut requested_file: Option<String> = None;
     let mut pass_args: Vec<String> = Vec::new();
+    let mut link_libs: Vec<String> = Vec::new();
     let mut after_double_dash = false;
     let mut i = 1;
     while i < args.len() {
@@ -121,6 +122,19 @@ fn parse_run_args(args: &[String]) -> Result<(Option<String>, String, Vec<String
             i += 1;
         } else if let Some(mode) = arg.strip_prefix("--mode=") {
             explicit_mode = Some(mode.to_string());
+        } else if arg == "--link" {
+            if i + 1 >= args.len() {
+                eprintln!("error: --link requires a shared library path");
+                return Err(2);
+            }
+            link_libs.push(args[i + 1].clone());
+            i += 1;
+        } else if let Some(lib) = arg.strip_prefix("--link=") {
+            if lib.is_empty() {
+                eprintln!("error: --link= requires a non-empty shared library path");
+                return Err(2);
+            }
+            link_libs.push(lib.to_string());
         } else if requested_file.is_none() && !arg.starts_with('-') {
             requested_file = Some(arg.clone());
         } else {
@@ -141,15 +155,21 @@ fn parse_run_args(args: &[String]) -> Result<(Option<String>, String, Vec<String
     }
     let mut file_args = vec![file_arg.clone()];
     file_args.extend(pass_args);
-    Ok((explicit_mode, file_arg, file_args))
+    Ok((explicit_mode, file_arg, file_args, link_libs))
 }
 
 /// Handle 'run' command - explicit run command for compatibility
 pub fn handle_run(args: &[String], gc_log: bool, gc_off: bool) -> i32 {
-    let (explicit_mode, file_arg, file_args) = match parse_run_args(args) {
+    let (explicit_mode, file_arg, file_args, link_libs) = match parse_run_args(args) {
         Ok(parsed) => parsed,
         Err(code) => return code,
     };
+    for lib in &link_libs {
+        if let Err(err) = simple_compiler::register_linked_library(lib) {
+            eprintln!("error: {err}");
+            return 1;
+        }
+    }
     let requested_path = PathBuf::from(&file_arg);
     let path = match crate::cli::basic::resolve_existing_input_path(&requested_path) {
         Some(path) => path,

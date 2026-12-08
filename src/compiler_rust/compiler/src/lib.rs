@@ -10,6 +10,8 @@ pub fn native_jit_cleanup_handle(handle: i64) -> i64 {
     interpreter::interpreter_extern::jit_native::cleanup_handle(handle)
 }
 
+pub use interpreter::{clear_linked_libraries, register_linked_library};
+
 pub(crate) mod fs_probe;
 pub mod repl_runner;
 pub mod impl_duplicate_check;
