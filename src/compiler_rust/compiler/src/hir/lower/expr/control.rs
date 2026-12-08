@@ -2448,9 +2448,14 @@ impl Lowerer {
                     });
                 }
                 if !self.is_enum_variant_for_pattern(name, variant, slot_ty) {
+                    let owner_check = self.struct_pattern_owner_check(slot, slot_ty, variant);
+                    if matches!(owner_check.as_ref().map(|e| &e.kind), Some(HirExprKind::Bool(false))) {
+                        return owner_check;
+                    }
                     let fields = payload.as_ref()?;
                     let positional: Vec<(usize, &Pattern)> = fields.iter().enumerate().collect();
-                    return self.struct_fields_condition(slot, variant, &positional, ctx);
+                    let fields_check = self.struct_fields_condition(slot, variant, &positional, ctx);
+                    return Self::combine_bool_and(owner_check, fields_check);
                 }
                 let expected_disc: i64 =
                     self.owner_variant_discriminant(slot_ty, Some(name.as_str()), variant, "hir nested variant");
@@ -2489,13 +2494,20 @@ impl Lowerer {
             Pattern::Struct { name, fields } => {
                 // Named-field spelling `Point { x: 0, y: b }`. Resolve each
                 // named field to its declaration index, then test positionally.
-                let struct_fields = self.struct_field_list(name)?;
-                let mut positional: Vec<(usize, &Pattern)> = Vec::new();
-                for (field_name, field_pattern) in fields {
-                    let idx = struct_fields.iter().position(|(n, _)| n == field_name)?;
-                    positional.push((idx, field_pattern));
+                let owner_check = self.struct_pattern_owner_check(slot, slot_ty, name);
+                if matches!(owner_check.as_ref().map(|e| &e.kind), Some(HirExprKind::Bool(false))) {
+                    return owner_check;
                 }
-                self.struct_fields_condition(slot, name, &positional, ctx)
+                let fields_check = (|| {
+                    let struct_fields = self.struct_field_list(name)?;
+                    let mut positional: Vec<(usize, &Pattern)> = Vec::new();
+                    for (field_name, field_pattern) in fields {
+                        let idx = struct_fields.iter().position(|(n, _)| n == field_name)?;
+                        positional.push((idx, field_pattern));
+                    }
+                    self.struct_fields_condition(slot, name, &positional, ctx)
+                })();
+                Self::combine_bool_and(owner_check, fields_check)
             }
             Pattern::Tuple(elements) => self.sequence_condition_typed(slot, slot_ty, elements, false, ctx),
             Pattern::Array(elements) => self.sequence_condition_typed(slot, slot_ty, elements, true, ctx),
@@ -2934,6 +2946,72 @@ impl Lowerer {
         combined
     }
 
+    fn combine_bool_and(lhs: Option<HirExpr>, rhs: Option<HirExpr>) -> Option<HirExpr> {
+        match (lhs, rhs) {
+            (None, other) | (other, None) => other,
+            (Some(left), Some(right)) => {
+                if matches!(left.kind, HirExprKind::Bool(false)) || matches!(right.kind, HirExprKind::Bool(false)) {
+                    return Some(HirExpr {
+                        kind: HirExprKind::Bool(false),
+                        ty: TypeId::BOOL,
+                    });
+                }
+                Some(HirExpr {
+                    kind: HirExprKind::Binary {
+                        op: BinOp::And,
+                        left: Box::new(left),
+                        right: Box::new(right),
+                    },
+                    ty: TypeId::BOOL,
+                })
+            }
+        }
+    }
+
+    /// Owner-identity condition for a struct/class match pattern when the
+    /// subject's static type does not already guarantee that exact struct.
+    fn struct_pattern_owner_check(&self, slot: &HirExpr, slot_ty: TypeId, struct_name: &str) -> Option<HirExpr> {
+        // Fail closed on a colliding bare class/struct name when the current
+        // module neither declared nor imported it (`main_noimport_neg`).
+        if self.flatten_struct_owners.contains_key(struct_name)
+            && super::super::module_lowering::resolve_owned_struct(
+                &self.flatten_struct_owners,
+                &self.flatten_owner_import_bindings,
+                &self.flatten_owner_glob_sources,
+                self.current_function_owner.as_deref(),
+                struct_name,
+            )
+            .is_none()
+        {
+            return Some(HirExpr {
+                kind: HirExprKind::Bool(false),
+                ty: TypeId::BOOL,
+            });
+        }
+        let struct_ty = self.module.types.lookup(struct_name)?;
+        let canonical_name = match self.module.types.get(struct_ty) {
+            Some(HirType::Struct { name, .. }) => name.as_str(),
+            _ => return None,
+        };
+        if !self.slot_type_is_optional(slot_ty) && self.unwrap_slot_type_id(slot_ty) == struct_ty {
+            return None;
+        }
+        let expected_id = crate::codegen::shared::struct_runtime_type_id(canonical_name);
+        Some(HirExpr {
+            kind: HirExprKind::BuiltinCall {
+                name: "rt_struct_check_type".to_string(),
+                args: vec![
+                    slot.clone(),
+                    HirExpr {
+                        kind: HirExprKind::Integer(expected_id),
+                        ty: TypeId::I64,
+                    },
+                ],
+            },
+            ty: TypeId::BOOL,
+        })
+    }
+
     /// Top-level refutability test for the positional class spelling
     /// `case Point(0, y):`.
     ///
@@ -2942,25 +3020,11 @@ impl Lowerer {
     /// hir/lower/stmt_lowering.rs — the one match ARMS take) so the two cannot
     /// drift.
     ///
-    /// A struct pattern is irrefutable *on the class*: the type system already
-    /// fixed which class the subject is, and a discriminant check would read an
-    /// object pointer's enum header and never match. Its FIELD sub-patterns are
-    /// a different question, and both twins used to answer it by returning a
-    /// bare `Bool(true)` while discarding `payload` entirely. That is the same
-    /// shape as the enum-payload defect fixed in
-    /// [`Self::nested_payload_condition`] — the tag half handled, the payload
-    /// half dropped — so `case Point(0, y):` matched EVERY `Point` and made
-    /// every later arm unreachable, silently and with exit 0.
-    ///
-    /// Only the TOP-LEVEL position was wrong. A struct pattern nested in an enum
-    /// payload, an array element or a tuple element routes through
-    /// [`Self::subpattern_condition_typed`], which has tested struct fields since
-    /// `5ce2f653a49`. Recursion (depth 3+, literal fields, array/tuple field
-    /// sub-patterns) is likewise [`Self::struct_fields_condition`]'s; this is
-    /// only the entry point.
-    ///
-    /// `None` from the walk means every field is irrefutable — the one case
-    /// where `Bool(true)` is the correct answer, not a dropped test.
+    /// When the subject's static type already guarantees this exact struct, the
+    /// class half stays `Bool(true)`; when the subject is `any`, optional, or a
+    /// different struct, [`Self::struct_pattern_owner_check`] emits a runtime
+    /// `rt_struct_check_type` check (or `Bool(false)` on an unimported colliding
+    /// name). Field sub-patterns are always checked too.
     pub(crate) fn class_pattern_condition(
         &mut self,
         subject_ref: &HirExpr,
@@ -2968,11 +3032,15 @@ impl Lowerer {
         payload: Option<&Vec<Pattern>>,
         ctx: &mut FunctionContext,
     ) -> HirExpr {
+        let owner_check = self.struct_pattern_owner_check(subject_ref, subject_ref.ty, struct_name);
+        if matches!(owner_check.as_ref().map(|e| &e.kind), Some(HirExprKind::Bool(false))) {
+            return owner_check.unwrap();
+        }
         let tested = payload.and_then(|fields| {
             let positional: Vec<(usize, &Pattern)> = fields.iter().enumerate().collect();
             self.struct_fields_condition(subject_ref, struct_name, &positional, ctx)
         });
-        tested.unwrap_or(HirExpr {
+        Self::combine_bool_and(owner_check, tested).unwrap_or(HirExpr {
             kind: HirExprKind::Bool(true),
             ty: TypeId::BOOL,
         })
@@ -2982,9 +3050,9 @@ impl Lowerer {
     /// `case Point { x: 0, y: b }:` (`Pattern::Struct`), the twin of
     /// [`Self::class_pattern_condition`].
     ///
-    /// A field name that does not resolve leaves the pattern irrefutable rather
-    /// than inventing an index — the same under-report rule
-    /// [`Self::subpattern_condition_typed`] already applies to this spelling.
+    /// A field name that does not resolve leaves the field half irrefutable
+    /// while preserving any owner-identity check from
+    /// [`Self::struct_pattern_owner_check`].
     pub(crate) fn named_struct_pattern_condition(
         &mut self,
         subject_ref: &HirExpr,
@@ -2996,18 +3064,22 @@ impl Lowerer {
             kind: HirExprKind::Bool(true),
             ty: TypeId::BOOL,
         };
+        let owner_check = self.struct_pattern_owner_check(subject_ref, subject_ref.ty, struct_name);
+        if matches!(owner_check.as_ref().map(|e| &e.kind), Some(HirExprKind::Bool(false))) {
+            return owner_check.unwrap();
+        }
         let Some(struct_fields) = self.struct_field_list(struct_name) else {
-            return irrefutable;
+            return owner_check.unwrap_or(irrefutable);
         };
         let mut positional: Vec<(usize, &Pattern)> = Vec::new();
         for (field_name, field_pattern) in fields {
             let Some(idx) = struct_fields.iter().position(|(n, _)| n == field_name) else {
-                return irrefutable;
+                return owner_check.unwrap_or(irrefutable);
             };
             positional.push((idx, field_pattern));
         }
-        self.struct_fields_condition(subject_ref, struct_name, &positional, ctx)
-            .unwrap_or(irrefutable)
+        let fields_check = self.struct_fields_condition(subject_ref, struct_name, &positional, ctx);
+        Self::combine_bool_and(owner_check, fields_check).unwrap_or(irrefutable)
     }
 
     /// Look up the field types for an enum variant.

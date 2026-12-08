@@ -808,10 +808,11 @@ pattern binding with `if val`:
 
 ```text
 # Returns T? (value if present, None if absent)
-opt.?                         # T?:    pass-through (already optional)
+opt.?                         # T?:    pass-through (already optional); Some("") stays present
 list.?                        # [T]?:  Some(list) if non-empty, None if []
 dict.?                        # {K:V}?: Some(dict) if non-empty, None if {}
-str.?                         # text?: Some(str) if non-empty, None if ""
+str.?                         # text?: Some(str) if non-empty, None if "" (bare `""` is absent)
+res.?                         # Result: Err(_) is absent; Ok(v) checks presence of v (Ok("") absent)
 num.?                         # i64?:  Some(num) — primitives always present
 flag.?                        # bool?: Some(flag) — primitives always present
 

@@ -3497,33 +3497,16 @@ fn warn_duplicate_private_signatures(module: &Module) {
     use std::sync::{Mutex, OnceLock};
 
     let mut by_name: HashMap<&str, Vec<(String, &str)>> = HashMap::new();
-    // Same-named classes: both lanes give them owner-exact identities since
-    // 2026-11-27 (`hir::lower::module_lowering::flatten_struct_owner`), but the
-    // JIT does not check class identity in match patterns, so the collision is
-    // still reported (bug jit_pattern_same_name_class_identity_unchecked_2026_11_27).
-    let mut classes_by_name: HashMap<&str, Vec<&str>> = HashMap::new();
     for item in &module.items {
-        match item {
-            Node::Function(f) => {
-                // Every top-level function participates in the flat registry: private
-                // helpers, public free functions, and qualified `Type.method` entries
-                // alike. Do NOT reintroduce a `starts_with('_')` / `contains('.')` skip
-                // here — that is precisely the blind spot documented above.
-                by_name
-                    .entry(f.name.as_str())
-                    .or_default()
-                    .push((render_signature(f), function_owner_module(f)));
-            }
-            Node::Class(c) => {
-                let owner = c
-                    .attributes
-                    .iter()
-                    .find_map(|a| a.name.strip_prefix(crate::interpreter::FLATTEN_MODULE_OWNER_ATTR_PREFIX))
-                    .or_else(|| c.methods.first().map(function_owner_module))
-                    .unwrap_or("<entry file>");
-                classes_by_name.entry(c.name.as_str()).or_default().push(owner);
-            }
-            _ => {}
+        if let Node::Function(f) = item {
+            // Every top-level function participates in the flat registry: private
+            // helpers, public free functions, and qualified `Type.method` entries
+            // alike. Do NOT reintroduce a `starts_with('_')` / `contains('.')` skip
+            // here — that is precisely the blind spot documented above.
+            by_name
+                .entry(f.name.as_str())
+                .or_default()
+                .push((render_signature(f), function_owner_module(f)));
         }
     }
 
@@ -3640,39 +3623,6 @@ fn warn_duplicate_private_signatures(module: &Module) {
 
     if let Some(summary) = render_same_signature_summary(&samesig_compact) {
         eprintln!("{summary}");
-    }
-
-    // Class-name collisions co-loaded into ONE flattened module. Warn once per
-    // (name, owner-set) per process; same-file redefinition is left to local
-    // redefinition checks.
-    let mut class_names: Vec<&str> = classes_by_name.keys().copied().collect();
-    class_names.sort();
-    for name in class_names {
-        let entries = &classes_by_name[name];
-        let mut owners: Vec<&str> = entries.clone();
-        owners.sort();
-        owners.dedup();
-        if owners.len() < 2 {
-            continue;
-        }
-        let key = format!("class|{name}|{}", owners.join("|"));
-        if let Ok(mut set) = warned.lock() {
-            if !set.insert(key) {
-                continue;
-            }
-        }
-        eprintln!(
-            "warning: class `{}` has {} co-compiled definitions across {} modules; each is \
-             identified by its owner module, but a JIT `match` pattern naming `{}` does not \
-             check the owner and can match the other module's instance. Defined in: {}. \
-             Rename one of the classes to a unique name. \
-             [compiler_cross_module_private_symbol_collision]",
-            name,
-            entries.len(),
-            owners.len(),
-            name,
-            owners.join(", "),
-        );
     }
 }
 

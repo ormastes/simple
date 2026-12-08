@@ -1,7 +1,7 @@
 # `.?` on `Some("")`: interpreter says present, JIT says absent
 
 - **Date:** 2026-11-06
-- **Status:** open
+- **Status:** wait-verify
 - **Severity:** P2 (engine divergence)
 
 ## Defect
@@ -19,3 +19,14 @@ So presence currently depends on how the value is stored, not just on its type.
 
 Decide and document the rule for `text?` and `Result` presence, then make the JIT `.?`
 lowering match the interpreter.
+
+## 2026-12-08 Fix (`wait-verify`, awaiting seed rebuild)
+
+- Updated `rt_is_present` across Rust (`src/compiler_rust/runtime/src/value/objects.rs`), C (`src/runtime/runtime_native.c`), and pure-Simple (`src/runtime/simple_core/core_string.spl`) so `Option::Some("")` remains present (`is_explicit_some`), `Result::Err(_)` is absent, and `Result::Ok(v)` delegates to `v` (making `Ok("")` / `Ok([])` absent, matching interpreter `Expr::ExistsCheck`).
+- Documented the rule in `doc/07_guide/quick_reference/syntax_quick_reference.md`.
+- Verified:
+  - `cargo test -p simple-runtime --lib dotq_presence_matches_interpreter_exists_check_rule`: 1/1 PASS
+  - `cargo test -p simple-compiler --lib test_jit_some_empty_text_and_ok_empty_text_presence`: 1/1 PASS
+  - `cargo test -p simple-driver --test jit_bug_regression_tests`: `jit_some_empty_text_and_result_presence_match_interpreter` PASS
+  - `test/01_unit/language/exists_check_some_empty_text_spec.spl` (`--mode=interpreter`): 3/3 PASS
+  - `test/01_unit/compiler/jit_some_empty_text_presence_prevention_spec.spl` (`--mode=interpreter`): 2/2 PASS

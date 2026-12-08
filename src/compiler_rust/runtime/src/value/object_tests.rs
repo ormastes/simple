@@ -637,9 +637,22 @@ fn dotq_presence_matches_interpreter_exists_check_rule() {
     assert!(super::rt_is_present(RuntimeValue::from_bool(false)));
     assert!(super::rt_is_present(super::rt_option_some(RuntimeValue::from_int(0))));
 
-    // The Option layer is unwrapped first: Some(<empty array>) is absent.
+    // The Option layer is unwrapped first: Some(<empty array>) is absent,
+    // while an explicit Some("") stays present per the `.?` rule.
     assert!(!super::rt_is_present(super::rt_option_some(rt_array_new(4))));
     assert!(super::rt_is_present(super::rt_option_some(arr_with_one())));
+    assert!(
+        super::rt_is_present(super::rt_option_some(empty_str)),
+        "Some(\"\") must be present for `.?`"
+    );
+
+    // Result unwraps Ok(v) to check v; Err(_) and Ok("") / Ok([]) are absent.
+    let ok_empty_str = rt_enum_new(super::RESULT_ENUM_ID, 0, empty_str);
+    let ok_nonempty_str = rt_enum_new(super::RESULT_ENUM_ID, 0, text);
+    let ok_empty_arr = rt_enum_new(super::RESULT_ENUM_ID, 0, empty_array);
+    assert!(!super::rt_is_present(ok_empty_str), "Ok(\"\") must be absent for `.?`");
+    assert!(super::rt_is_present(ok_nonempty_str), "Ok(\"x\") must be present for `.?`");
+    assert!(!super::rt_is_present(ok_empty_arr), "Ok([]) must be absent for `.?`");
 }
 
 fn arr_with_one() -> RuntimeValue {
