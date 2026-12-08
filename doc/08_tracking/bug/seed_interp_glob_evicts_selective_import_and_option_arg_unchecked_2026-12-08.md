@@ -136,9 +136,9 @@ Evidence (old seed `c51f041049ac5486`, new seed built from the branch
 
 - `test/01_unit/compiler/95.interp/glob_import_explicit_precedence_spec.spl`
   (fixtures `test/fixtures/compiler/glob_import_precedence/`, binary from
-  `SIMPLE_BIN`): old seed 3/7 pass (selective-then-glob printed
+  `SIMPLE_BIN`): old seed 3/8 pass (selective-then-glob printed
   `OTHER_FORM`; two globs printed `OTHER_FORM` rc=0 on interpreter and after
-  JIT demotion), new seed 7/7.
+  JIT demotion), new seed 8/8.
 - Rust: `value_tests_glob_precedence.rs` (4 tests) beside the existing
   `value_tests_foreign_thread_bindings.rs`.
 - No change on either binary for `env_get_option_collision_spec`,
@@ -151,6 +151,24 @@ Evidence (old seed `c51f041049ac5486`, new seed built from the branch
   `test/01_unit/lib` specs under `SIMPLE_EXECUTION_MODE=interpreter`
   (pre-existing failures in `same_name_fn_binding`, `spec_wrapper_dsl_gate`,
   `import_warning`, `rt_hal_exact_type_id` are identical on both).
+
+JIT parity, measured per shape (old seed / new seed, `jit` vs `interpreter`):
+
+| shape (in a non-entry module unless noted) | JIT (both seeds) | old interp | new interp |
+|---|---|---|---|
+| selective then glob | `TEXT_FORM` | `OTHER_FORM` | `TEXT_FORM` |
+| two globs, different signatures | ambiguous, demotes | `OTHER_FORM` | ambiguous error |
+| two globs, same signature | ambiguous, demotes | picks one | ambiguous error |
+| two globs splitting an overload set (`f(i64)` / `f(text)`) | ambiguous, demotes | scored by args | ambiguous error |
+| glob of a module that only IMPORTS `f` + glob of a declarer | ambiguous, demotes | declarer's `f` | ambiguous error |
+| ENTRY file with two globs | ambiguous, demotes | first glob's `f` | first glob's `f` (unchanged) |
+
+Residual: the ENTRY module records globs through `interpreter_eval.rs`
+(`ImportTarget::Glob` copies each export into `functions`/env and records only
+the latest `*` edge, no binding layers), so the two-glob check never sees
+both sources there. Entry files (every spec) still pick a definition instead
+of erroring after JIT demotion. Not changed here: spec files carry many globs,
+and widening the hard error to them needs its own false-positive census.
 
 Not covered: module GLOBAL values (non-callables) resolve through the env
 layers, not the binding table; that path was not exercised. The #15370
