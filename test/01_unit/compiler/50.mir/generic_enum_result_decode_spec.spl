@@ -1,0 +1,180 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# A user generic enum built inside a free generic body decodes at the call
+
+Generics are one erased body (2026-10-31). A free generic callee receives a
+`T` argument as a TAGGED word, because `lower_call` boxes it. Its
+`Hold.Full(x)` stores that word unchanged. A concrete `Hold.Full(2.5)`
+stores the RAW declared-slot word instead (f64 bits, a plain int, 0/1).
+
+Every concrete consumer decodes the instantiated slot raw. That covers
+match binding (`decode_instantiated_enum_payload_slot_v1`) and the
+per-instantiation render function (`__enum_to_text_*`, TODO 1007 a).
+So `mk(2.5)` matched or printed as `Hold<f64>` read a heap-box pointer,
+and `mk(3)` read `3 << 3`.
+
+The caller owns the decode, exactly as it does for a `T?` / `Result<T, E>`
+result (`decode_erased_scalar_call_payload`, M1 of
+native_generic_payload_encoding_2026-11-15). When the call binds `T` to an
+int, float, bool or char from an encoded argument slot, each single-slot
+variant whose slot is a bare type parameter is decoded. The enum is then
+rebuilt with the raw word, and never mutated in place.
+
+These keep their word and get no rebuild:
+
+- text, records and u64
+- tuple payloads, which are tagged on both sides
+- a call inside a generic body
+- a generic-class method
+- a callee that takes a generic enum parameter, which could pass a raw
+  concrete value back out
+
+The storage convention itself is unchanged.
+"""
+
+# @tag: unit, compiler, mir
+
+use std.spec
+use compiler.common.config.Logger
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+
+struct FnShape:
+    callees: [text]
+    labels: [text]
+    errors: i64
+
+fn shape_of(src: text, fname: text) -> FnShape:
+    """Callees (in emission order) and block labels of function `fname`."""
+    val file = "testdata/generic_enum_result_decode_spec.spl"
+    val parsed = parse_full_frontend(src, file, "generic_enum_result_decode_spec", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(file)
+    val hir = hir_lowering.lower_module(parsed)
+    var lowering = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val mir = lowering.lower_module(hir)
+    var callees: [text] = []
+    var labels: [text] = []
+    for function in mir.functions.values():
+        if function.name == fname or function.name.ends_with("." + fname):
+            for block in function.blocks:
+                if val label = block.label:
+                    labels = labels.push(label)
+                for instruction in block.instructions:
+                    match instruction.kind:
+                        case MirInstKind.Call(_, callee, _):
+                            match callee.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                    callees = callees.push(name)
+                                case _: pass
+                        case _: pass
+    FnShape(callees: callees, labels: labels, errors: lowering.errors.len())
+
+fn count_of(lst: [text], s: text) -> i64:
+    var n = 0
+    for x in lst:
+        if x == s:
+            n = n + 1
+    n
+
+fn after(lst: [text], marker: text) -> [text]:
+    """The callees emitted after the first `marker` call."""
+    var out: [text] = []
+    var seen = false
+    for x in lst:
+        if seen:
+            out = out.push(x)
+        elif x == marker:
+            seen = true
+    out
+
+val HOLD = "enum Hold<T>:\n    Full(v: T)\n    Empty\n"
+val PAIR = "enum Pair<A, B>:\n    P(a: A, b: B)\n"
+val MK = "fn mk<T>(x: T) -> Hold<T>:\n    Hold.Full(x)\n"
+val DECODE = "erased_enum_payload_decode"
+
+describe "free generic call returning a user generic enum (TODO 1007)":
+    it "decodes and rebuilds an f64 payload before match binding":
+        val s = shape_of(HOLD + MK + "fn f() -> f64:\n    val h = mk(2.5)\n    match h:\n        case Full(v): v\n        case Empty: 0.0\n", "f")
+        expect(s.errors).to_equal(0)
+        val tail = after(s.callees, "mk")
+        expect(count_of(tail, "rt_value_as_float")).to_equal(1)
+        expect(count_of(tail, "rt_enum_new")).to_equal(1)
+        expect(count_of(s.labels, DECODE)).to_equal(1)
+
+    it "decodes and rebuilds an i64 payload before match binding":
+        val s = shape_of(HOLD + MK + "fn f() -> i64:\n    val h = mk(3)\n    match h:\n        case Full(v): v\n        case Empty: 0\n", "f")
+        expect(s.errors).to_equal(0)
+        val tail = after(s.callees, "mk")
+        expect(count_of(tail, "rt_value_as_int_wide")).to_equal(1)
+        expect(count_of(tail, "rt_enum_new")).to_equal(1)
+
+    it "rebuilds before the per-instantiation render function":
+        val s = shape_of(HOLD + MK + "fn f() -> text:\n    val h = mk(2.5)\n    \"x={{h}}\"\n", "f")
+        expect(s.errors).to_equal(0)
+        val tail = after(s.callees, "mk")
+        expect(count_of(tail, "rt_enum_new")).to_equal(1)
+        expect(count_of(s.labels, DECODE)).to_equal(1)
+        # The render reads the merged (rebuilt) word in the merge block, which
+        # precedes the decode block in block order.
+        var renders = 0
+        for x in tail:
+            if x.starts_with("__enum_to_text_Hold_"):
+                renders = renders + 1
+        expect(renders).to_equal(1)
+
+    it "decodes a bool payload":
+        val s = shape_of(HOLD + MK + "fn f() -> bool:\n    val h = mk(true)\n    match h:\n        case Full(v): v\n        case Empty: false\n", "f")
+        expect(s.errors).to_equal(0)
+        expect(count_of(after(s.callees, "mk"), "rt_enum_new")).to_equal(1)
+        expect(count_of(s.labels, DECODE)).to_equal(1)
+
+describe "generic enum storage stays unchanged":
+    it "keeps the erased body a bare rt_enum_new over the tagged word":
+        val s = shape_of(HOLD + MK, "mk")
+        expect(s.errors).to_equal(0)
+        expect(s.callees).to_equal(["rt_enum_new"])
+
+    it "keeps a concrete construction raw (no box, no rebuild)":
+        val s = shape_of(HOLD + "fn f() -> f64:\n    val h = Hold.Full(2.5)\n    match h:\n        case Full(v): v\n        case Empty: 0.0\n", "f")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.callees, "rt_value_float")).to_equal(0)
+        expect(count_of(s.callees, "rt_enum_new")).to_equal(1)
+        expect(count_of(s.labels, DECODE)).to_equal(0)
+
+    it "keeps a text payload word":
+        val s = shape_of(HOLD + MK + "fn f() -> text:\n    val h = mk(\"a\")\n    match h:\n        case Full(v): v\n        case Empty: \"\"\n", "f")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.labels, DECODE)).to_equal(0)
+        expect(count_of(after(s.callees, "mk"), "rt_enum_new")).to_equal(0)
+
+    it "keeps a tuple payload (tagged on both sides)":
+        val s = shape_of(PAIR + "fn mkp<A, B>(a: A, b: B) -> Pair<A, B>:\n    Pair.P(a, b)\nfn f() -> f64:\n    val p = mkp(2.5, true)\n    match p:\n        case P(a, b): a\n", "f")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.labels, DECODE)).to_equal(0)
+        expect(count_of(after(s.callees, "mkp"), "rt_enum_new")).to_equal(0)
+
+    it "does not rebuild when the callee takes a generic enum parameter":
+        val id_src = HOLD + "fn ident<T>(h: Hold<T>) -> Hold<T>:\n    h\nfn f() -> f64:\n    val h = ident(Hold.Full(2.5))\n    match h:\n        case Full(v): v\n        case Empty: 0.0\n"
+        val s = shape_of(id_src, "f")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.labels, DECODE)).to_equal(0)
+        val pick_src = HOLD + "fn pick<T>(h: Hold<T>, x: T) -> Hold<T>:\n    if true: h else: Hold.Full(x)\nfn f() -> f64:\n    val h = pick(Hold.Full(2.5), 1.5)\n    match h:\n        case Full(v): v\n        case Empty: 0.0\n"
+        val p = shape_of(pick_src, "f")
+        expect(p.errors).to_equal(0)
+        expect(count_of(p.labels, DECODE)).to_equal(0)
+
+    it "does not rebuild a call inside a generic body":
+        val s = shape_of(HOLD + MK + "fn g<T>(x: T) -> Hold<T>:\n    mk(x)\n", "g")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.labels, DECODE)).to_equal(0)
+        expect(s.callees).to_equal(["mk"])
+
+    it "does not rebuild a generic-class method result":
+        val src = HOLD + "class Bx<T>:\n    v: T\n    fn hold() -> Hold<T>:\n        Hold.Full(self.v)\nfn f(b: Bx<f64>) -> f64:\n    val h = b.hold()\n    match h:\n        case Full(v): v\n        case Empty: 0.0\n"
+        val s = shape_of(src, "f")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.labels, DECODE)).to_equal(0)
