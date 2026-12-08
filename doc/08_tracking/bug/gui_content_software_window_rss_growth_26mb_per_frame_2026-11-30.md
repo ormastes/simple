@@ -205,3 +205,14 @@ there. The 307 KB per frame left is per-frame session and Draw IR work.
 - Verified (`--mode=interpreter`): `gui_content_oneshot_font_reuse_spec.spl` 1/1 PASS,
   `gui_content_renderer_spec.spl` 7/7 PASS.
 - Status remains `OPEN`: seed JIT stages S3/S5 (~1 MB/frame residue in dead structs/session/Draw IR) and 50-frame JIT RSS probe verification remain pending.
+
+### Update (2026-12-08 FIX-P2-COMP-DRAWIR)
+
+- **Code changes (`src/lib/gc_async_mut/ui/gui_content_renderer.spl`):**
+  - Added single-entry spare CPU `Engine2D` reuse (`_gui_spare_cpu_engine`, `_gui_spare_cpu_backend`, `_gui_cpu_engine_key`, `_gui_acquire_cpu_or_create_engine`, `_gui_park_spare_cpu_engine`, `gui_content_has_spare_cpu_engine`) across one-shot `gui_session_content_frame_on_backend` / `gui_session_content_frame_selected` calls, clearing clip/mask on reuse, replacing mismatched sizes/backends, and releasing the parked engine in `gui_content_frame_cache_clear`.
+- **Verification (`SIMPLE_LIB=.../src` against Dec 5 `/home/yoon/dev/simple/bin/local/simple`):**
+  - `test/01_unit/lib/gc_async_mut/ui/gui_content_software_rss_regression_spec.spl` (`--mode=interpreter`): **1 total, 1 passed, 0 failed** (`outcome=OK`).
+  - `test/01_unit/lib/gc_async_mut/ui/gui_content_oneshot_font_reuse_spec.spl` (`--mode=interpreter`): **1 total, 1 passed, 0 failed** (`outcome=OK`).
+  - `test/01_unit/lib/gc_async_mut/ui/gui_content_renderer_spec.spl` (`--mode=interpreter`): **7 total, 7 passed, 0 failed** (`outcome=OK`).
+  - Baseline 10-frame probe on Dec 5 `bin/local/simple run` hit `[engine-demotion] reason=hybrid-interp-splice` (`frames=5 rss_delta_kb=1976 cap_delta_kb=1342` between frames 4 and 9 before timeout), leaving full 50-frame JIT `simple run` RSS verification unverified on this binary.
+- **Status:** Remains `open` pending clean 50-frame JIT `simple run` RSS probe verification without hybrid-interpreter demotion.

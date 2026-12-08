@@ -970,12 +970,20 @@ impl RenderBackend for SoftwareBackend:
         if pixel_count <= 0:
             return []
         if not self.mirror_valid or self.mirror.len() != pixel_count:
-            var seed: [u32] = [0; pixel_count]
-            var s = 0
-            while s < pixel_count:
-                seed[s] = self.buf[s]
-                s = s + 1
-            self.mirror = seed
+            if self.mirror.len() == pixel_count:
+                # Reseed the already-sized mirror in place so repeated full-frame
+                # invalidations do not allocate a fresh desktop-sized array per frame.
+                if heap_arrays_owned_by_value():
+                    var reused = self.mirror
+                    self.mirror = []
+                    reused.write_span(self.buf, 0, 0, pixel_count.to_i64())
+                    self.mirror = reused
+                else:
+                    self.mirror.write_span(self.buf, 0, 0, pixel_count.to_i64())
+            else:
+                var seed: [u32] = [0u32; pixel_count]
+                seed.write_span(self.buf, 0, 0, pixel_count.to_i64())
+                self.mirror = seed
             self.mirror_valid = true
             return self.mirror
         val rects = self.damage_rects(max_rects)
@@ -1001,8 +1009,7 @@ impl RenderBackend for SoftwareBackend:
         self.mirror
 
     me invalidate_damage_mirror():
-        """Drop the frame-persistent mirror; the next damaged read reseeds."""
-        self.mirror = []
+        """Mark the frame-persistent mirror stale; the next damaged read reseeds in place."""
         self.mirror_valid = false
 
     me read_pixels_with_source() -> Engine2DReadback:

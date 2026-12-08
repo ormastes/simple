@@ -243,6 +243,23 @@ int main(void) {
     assert(rt_array_get(signal_observed, 28) == SIGSEGV);
     assert(rt_array_get(signal_observed, 29) == 0);
 
+    const uint8_t flood_script[] =
+        "i=0; while [ $i -lt 500 ]; do echo filler-diagnostic-line-padding-0123456789 >&2; i=$((i+1)); done; "
+        "echo producer-final-error-unresolved-method >&2; exit 9";
+    int64_t flood_values[] = {test_text(dash_c, 2),
+                              test_text(flood_script, (int64_t)sizeof(flood_script) - 1)};
+    int64_t* flood_tuple = rt_process_run_owned_observed_bounded_value(
+        "/bin/sh", 7, args_of(flood_values, 2), 5000, 16384);
+    assert(flood_tuple);
+    int64_t flood_err_val = rt_tuple_get((int64_t)(uintptr_t)flood_tuple, 1);
+    const char* flood_err = (const char*)rt_string_data(flood_err_val);
+    assert(flood_err && strstr(flood_err, "producer-final-error-unresolved-method") != NULL);
+    assert(strstr(flood_err, "[output truncated:") != NULL);
+    SplArray* flood_observed = (SplArray*)(uintptr_t)rt_tuple_get((int64_t)(uintptr_t)flood_tuple, 2);
+    assert(rt_array_get(flood_observed, 10) == 9);
+    assert(rt_array_get(flood_observed, 17) == 1);
+    assert(rt_array_get(flood_observed, 18) == 0);
+
     assert(!rt_process_run_owned_bounded_value("/bin/sh", 7, NULL, 10, 1));
     int64_t malformed[] = {42};
     assert(!rt_process_run_owned_bounded_value("/bin/sh", 7, args_of(malformed, 1), 10, 1));

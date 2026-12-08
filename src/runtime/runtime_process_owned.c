@@ -67,6 +67,7 @@ static int64_t* owned_tuple3_value(int64_t stdout_value, int64_t stderr_value, S
 #include <sys/wait.h>
 #include <time.h>
 #include "runtime_process_submission_admission_v5.h"
+#include "runtime_capture_splice_private.h"
 #include <unistd.h>
 #ifdef __linux__
 #include <dirent.h>
@@ -600,31 +601,137 @@ static int owned_set_nonblocking(int fd) {
     return rc == 0;
 }
 
-RT_OWNED_MAYBE_UNUSED static void owned_capture(int fd, char* dst, uint64_t capacity, uint64_t limit,
-                          uint64_t* seen, uint64_t* kept, int32_t* truncated,
-                          int* open_flag) {
+typedef struct RtOwnedStreamCapture {
+    char* dst;
+    uint64_t capacity;
+    uint64_t limit;
+    size_t head_limit;
+    size_t tail_limit;
+    size_t head_len;
+    size_t tail_start;
+    size_t tail_len;
+    uint64_t seen;
+    uint64_t kept;
+    int32_t truncated;
+    int keep_head_tail;
+    int open;
+} RtOwnedStreamCapture;
+
+RT_OWNED_MAYBE_UNUSED static void owned_capture_init(RtOwnedStreamCapture* cap, char* dst,
+                                                     uint64_t capacity, uint64_t limit) {
+    memset(cap, 0, sizeof(*cap));
+    cap->dst = dst;
+    cap->capacity = capacity;
+    cap->limit = limit;
+    cap->open = 1;
+    uint64_t usable = 0;
+    if (dst && capacity > 1 && limit > 0) {
+        usable = capacity - 1;
+        if (limit < usable) usable = limit;
+    }
+    if (usable >= 128U) {
+        cap->keep_head_tail = 1;
+        cap->head_limit = (size_t)(usable / 2U + usable % 2U);
+        cap->tail_limit = (size_t)(usable / 2U);
+    } else {
+        cap->keep_head_tail = 0;
+        cap->head_limit = (size_t)usable;
+        cap->tail_limit = 0;
+    }
+}
+
+RT_OWNED_MAYBE_UNUSED static void owned_capture(int fd, RtOwnedStreamCapture* cap) {
     char chunk[4096];
     uint64_t quantum = 0;
     while (quantum < RT_OWNED_DRAIN_QUANTUM) {
         ssize_t n = read(fd, chunk, sizeof(chunk));
         if (n > 0) {
             uint64_t count = (uint64_t)n;
-            *seen = owned_add_sat(*seen, count);
+            cap->seen = owned_add_sat(cap->seen, count);
             quantum = owned_add_sat(quantum, count);
-            uint64_t room = *kept < limit ? limit - *kept : 0;
-            uint64_t buffer_room = capacity > 0 && *kept < capacity - 1
-                                       ? capacity - 1 - *kept : 0;
-            if (room > buffer_room) room = buffer_room;
-            uint64_t take = count < room ? count : room;
-            if (take) memcpy(dst + *kept, chunk, (size_t)take);
-            *kept = owned_add_sat(*kept, take);
-            if (take < count) *truncated = 1;
+            if (cap->head_limit + cap->tail_limit == 0) {
+                cap->truncated = 1;
+                continue;
+            }
+            if (!cap->keep_head_tail) {
+                uint64_t room = cap->kept < (uint64_t)cap->head_limit
+                                    ? (uint64_t)cap->head_limit - cap->kept : 0;
+                uint64_t take = count < room ? count : room;
+                if (take) memcpy(cap->dst + cap->kept, chunk, (size_t)take);
+                cap->kept = owned_add_sat(cap->kept, take);
+                cap->head_len = (size_t)cap->kept;
+                if (take < count) cap->truncated = 1;
+                continue;
+            }
+            size_t prev_total = cap->head_len + cap->tail_len;
+            size_t total_limit = cap->head_limit + cap->tail_limit;
+            if (count > (uint64_t)(total_limit - prev_total)) cap->truncated = 1;
+            rt_capture_ring_append(cap->dst, &cap->head_len, cap->head_limit,
+                                   cap->dst + cap->head_limit, cap->tail_limit,
+                                   &cap->tail_start, &cap->tail_len, chunk, (size_t)count);
+            cap->kept = (uint64_t)(cap->head_len + cap->tail_len);
             continue;
         }
         if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
-            close(fd); *open_flag = 0;
+            close(fd); cap->open = 0;
         }
         return;
+    }
+}
+
+RT_OWNED_MAYBE_UNUSED static void owned_capture_finish(RtOwnedStreamCapture* cap,
+                                                       uint64_t* seen_out,
+                                                       uint64_t* kept_out,
+                                                       int32_t* truncated_out) {
+    if (cap->keep_head_tail && cap->dst && cap->capacity > 0) {
+        char* tail = cap->dst + cap->head_limit;
+        if (cap->tail_start != 0 && cap->tail_len != 0) {
+            rt_capture_reverse_bytes(tail, cap->tail_start);
+            rt_capture_reverse_bytes(tail + cap->tail_start, cap->tail_len - cap->tail_start);
+            rt_capture_reverse_bytes(tail, cap->tail_len);
+            cap->tail_start = 0;
+        }
+        if (cap->truncated) {
+            uint64_t total_kept = (uint64_t)(cap->head_len + cap->tail_len);
+            uint64_t est_omitted = cap->seen > total_kept ? cap->seen - total_kept : 0;
+            char marker[96];
+            int w = snprintf(marker, sizeof(marker),
+                             "\n[output truncated: %llu bytes omitted]\n",
+                             (unsigned long long)est_omitted);
+            if (w > 0 && (size_t)w < total_kept) {
+                size_t mlen = (size_t)w;
+                uint64_t real_omitted = cap->seen > (total_kept - mlen)
+                    ? cap->seen - (total_kept - mlen) : mlen;
+                int w2 = snprintf(marker, sizeof(marker),
+                                  "\n[output truncated: %llu bytes omitted]\n",
+                                  (unsigned long long)real_omitted);
+                if (w2 > 0 && (size_t)w2 < total_kept) mlen = (size_t)w2;
+                size_t trim_head = mlen / 2U;
+                size_t trim_tail = mlen - trim_head;
+                if (trim_head > cap->head_len) {
+                    trim_tail += trim_head - cap->head_len;
+                    trim_head = cap->head_len;
+                }
+                if (trim_tail > cap->tail_len) {
+                    size_t extra = trim_tail - cap->tail_len;
+                    if (extra <= cap->head_len - trim_head) trim_head += extra;
+                    trim_tail = cap->tail_len;
+                }
+                size_t new_head = cap->head_len - trim_head;
+                size_t new_tail = cap->tail_len - trim_tail;
+                memmove(cap->dst + new_head + mlen, tail + trim_tail, new_tail);
+                memcpy(cap->dst + new_head, marker, mlen);
+                cap->kept = (uint64_t)(new_head + mlen + new_tail);
+            }
+        } else {
+            cap->kept = (uint64_t)(cap->head_len + cap->tail_len);
+        }
+    }
+    *seen_out = cap->seen;
+    *kept_out = cap->kept;
+    *truncated_out = cap->truncated;
+    if (cap->dst && cap->capacity > 0) {
+        cap->dst[cap->kept < cap->capacity ? cap->kept : cap->capacity - 1] = '\0';
     }
 }
 
@@ -4810,6 +4917,9 @@ static bool owned_run_bounded_impl(const char* cmd, const char* const* argv,
     return false;
 #else
     RtOwnedCleanup cleanup = {0, 0, 0, 0, -1, -1, -1, 0, 0};
+    RtOwnedStreamCapture out_cap_state, err_cap_state;
+    owned_capture_init(&out_cap_state, out, out_cap, max_output_bytes);
+    owned_capture_init(&err_cap_state, err, err_cap, max_output_bytes);
     struct rusage child_usage;
     memset(&child_usage, 0, sizeof(child_usage));
     volatile int child_usage_available = 0;
@@ -4870,11 +4980,11 @@ static bool owned_run_bounded_impl(const char* cmd, const char* const* argv,
      * cleanup handler, which kills/reaps the group and releases the slot. */
     (void)pthread_setcancelstate(old_cancel_state, NULL);
 
-    int out_open = 1, err_open = 1, child_done = 0, status = 0;
+    int child_done = 0, status = 0;
     int64_t started = owned_now_ms(), term_at = -1, drain_deadline = -1;
     int64_t next_tree_sample_ms = started;
     if (started < 0) { receipt->runtime_error = errno ? errno : EIO; goto done; }
-    while (!child_done || out_open || err_open) {
+    while (!child_done || out_cap_state.open || err_cap_state.open) {
         int64_t now = owned_now_ms();
         if (now < 0) { receipt->runtime_error = errno ? errno : EIO; break; }
         if (observation && !child_done && now >= next_tree_sample_ms) {
@@ -4893,29 +5003,25 @@ static bool owned_run_bounded_impl(const char* cmd, const char* const* argv,
             next_tree_sample_ms = now + 50;
         }
         if (child_done && drain_deadline >= 0 && now >= drain_deadline) {
-            if (out_open) { close(cleanup.out_fd); cleanup.out_fd = -1; out_open = 0; }
-            if (err_open) { close(cleanup.err_fd); cleanup.err_fd = -1; err_open = 0; }
+            if (out_cap_state.open) { close(cleanup.out_fd); cleanup.out_fd = -1; out_cap_state.open = 0; }
+            if (err_cap_state.open) { close(cleanup.err_fd); cleanup.err_fd = -1; err_cap_state.open = 0; }
             break;
         }
         struct pollfd pfds[2]; nfds_t count = 0;
         int out_index = -1, err_index = -1;
-        if (out_open) { out_index = (int)count; pfds[count++] = (struct pollfd){cleanup.out_fd, POLLIN | POLLHUP | POLLERR, 0}; }
-        if (err_open) { err_index = (int)count; pfds[count++] = (struct pollfd){cleanup.err_fd, POLLIN | POLLHUP | POLLERR, 0}; }
+        if (out_cap_state.open) { out_index = (int)count; pfds[count++] = (struct pollfd){cleanup.out_fd, POLLIN | POLLHUP | POLLERR, 0}; }
+        if (err_cap_state.open) { err_index = (int)count; pfds[count++] = (struct pollfd){cleanup.err_fd, POLLIN | POLLHUP | POLLERR, 0}; }
         int poll_ms = 10;
         if (child_done && drain_deadline - now < poll_ms) poll_ms = (int)(drain_deadline - now);
         int poll_rc;
         do poll_rc = poll(pfds, count, poll_ms); while (poll_rc < 0 && errno == EINTR);
         if (poll_rc < 0) { receipt->runtime_error = errno; break; }
         if (out_index >= 0 && (pfds[out_index].revents & (POLLIN | POLLHUP | POLLERR)))
-            owned_capture(cleanup.out_fd, out, out_cap, max_output_bytes,
-                          &receipt->stdout_bytes_seen, &receipt->stdout_bytes_kept,
-                          &receipt->stdout_truncated, &out_open);
-        if (!out_open) cleanup.out_fd = -1;
+            owned_capture(cleanup.out_fd, &out_cap_state);
+        if (!out_cap_state.open) cleanup.out_fd = -1;
         if (err_index >= 0 && (pfds[err_index].revents & (POLLIN | POLLHUP | POLLERR)))
-            owned_capture(cleanup.err_fd, err, err_cap, max_output_bytes,
-                          &receipt->stderr_bytes_seen, &receipt->stderr_bytes_kept,
-                          &receipt->stderr_truncated, &err_open);
-        if (!err_open) cleanup.err_fd = -1;
+            owned_capture(cleanup.err_fd, &err_cap_state);
+        if (!err_cap_state.open) cleanup.err_fd = -1;
 
         if (!child_done) {
             siginfo_t info;
@@ -4985,8 +5091,10 @@ static bool owned_run_bounded_impl(const char* cmd, const char* const* argv,
 done:
     /* Prevent cancellation between manual cleanup and popping its handler. */
     (void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
-    if (out_cap) out[receipt->stdout_bytes_kept < out_cap ? receipt->stdout_bytes_kept : out_cap - 1] = '\0';
-    if (err_cap) err[receipt->stderr_bytes_kept < err_cap ? receipt->stderr_bytes_kept : err_cap - 1] = '\0';
+    owned_capture_finish(&out_cap_state, &receipt->stdout_bytes_seen,
+                         &receipt->stdout_bytes_kept, &receipt->stdout_truncated);
+    owned_capture_finish(&err_cap_state, &receipt->stderr_bytes_seen,
+                         &receipt->stderr_bytes_kept, &receipt->stderr_truncated);
     owned_cleanup(&cleanup);
     if (observation) observation->runtime_error = receipt->runtime_error;
     pthread_cleanup_pop(0);

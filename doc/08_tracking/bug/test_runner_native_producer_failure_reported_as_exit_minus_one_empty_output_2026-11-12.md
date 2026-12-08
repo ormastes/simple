@@ -59,3 +59,17 @@ the runner's `Error:` line with the producer stderr file in `TMPDIR`.
   - `test/01_unit/app/buildrunner/portable_process_hal_spec.spl`: `2 total, 2 passed, 0 failed` (`EXIT=0`).
   - `test/01_unit/app/mcp/ctx_capture_truncation_spec.spl`: `4 total, 4 passed, 0 failed` (`EXIT=0`).
   - `test/01_unit/lib/nogc_sync_mut/io/resource_scope_failed_child_diagnostics_spec.spl`: `2 total, 1 passed, 1 failed` (`EXIT=1`, tail still dropped by prebuilt seed's C `runtime_process_owned.c`).
+
+### Update (2026-12-08 FIX-P2-COMP-DRAWIR)
+
+- **Code changes:**
+  - `src/runtime/runtime_process_owned.c`: included `runtime_capture_splice_private.h` and replaced head-only `owned_capture` in `owned_run_bounded_impl` with `RtOwnedStreamCapture` (`owned_capture_init`, `owned_capture`, `owned_capture_finish`) using `rt_capture_splice_tail` so bounded captures (`usable >= 128`) retain head + `\n[output truncated: N bytes omitted]\n` + tail while preserving head-only for tiny limits (`< 128`, e.g., `limit == 4`).
+  - `src/runtime/test/runtime_process_owned_adapter_selfcheck.c`: added `flood_script` coverage asserting `rt_process_run_owned_observed_bounded_value` preserves real exit code `9`, sets `stderr_truncated == 1`, keeps `runtime_error == 0`, and retains `[output truncated:` and `producer-final-error-unresolved-method`.
+  - `src/lib/nogc_sync_mut/test_runner/native_owned_process.spl`: updated `run_scoped_child` `limit_type` so non-zero `runtime_error` with a non-negative `exit_code` does not misclassify a real child failure as `limit="infrastructure"`.
+  - `test/01_unit/lib/nogc_sync_mut/test_runner/native_owned_process_classification_spec.spl`: added unit spec covering exit classification vs `InfrastructureFailure`.
+- **Verification:**
+  - C selfchecks (`cc -O2 -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -Wno-misleading-indentation -Wno-unused-function -Werror`): `runtime_process_owned_adapter_selfcheck: PASS`, `runtime_process_owned_nonunix_selfcheck: PASS`.
+  - `test/01_unit/lib/nogc_sync_mut/test_runner/native_owned_process_classification_spec.spl` (`--mode=interpreter`): **3 total, 3 passed, 0 failed** (`outcome=OK`).
+  - `test/01_unit/lib/nogc_sync_mut/io/resource_scope_child_spawn_spec.spl` (`--mode=interpreter`): **12 total, 12 passed, 0 failed** (`outcome=OK`).
+  - `test/01_unit/lib/nogc_sync_mut/io/resource_scope_failed_child_diagnostics_spec.spl` (`--mode=interpreter` against un-rebuilt Dec 5 `/home/yoon/dev/simple/bin/local/simple`): **2 total, 1 passed, 1 failed** (`outcome=ERROR`) because the prebuilt seed binary still embeds the old C `runtime_process_owned.c`.
+- **Status:** Remains `open` pending rebuild of the toolchain binary with the updated C runtime (`runtime_process_owned.c`) and re-verification of `resource_scope_failed_child_diagnostics_spec.spl` + Stage 2 native producer failure route.
