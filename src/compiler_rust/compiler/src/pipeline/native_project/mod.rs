@@ -2569,8 +2569,25 @@ impl InterfaceSliceIndex {
             v.sort();
             v
         };
+        // An alias row (`use prov.{provide as pv}` + `export pv`) is the only
+        // row a caller that spells `pv` reaches, but the caller's codegen reads
+        // the TARGET's rows (signature, defaults, arity). So a `map` or
+        // re-export row whose spelling differs from its target names the
+        // module-qualified target symbol as a payload token, and the closure
+        // follows it across any number of hops. Only `__`-qualified runs are
+        // used (the bare owner/member words would widen the slice to every
+        // same-named row), and a row spelled like its target needs nothing:
+        // the caller's own token already reaches the target's rows.
+        let alias_target_tokens = |key: &str, target: &str| -> Vec<String> {
+            if key_name_parts(target).iter().any(|part| part == key) {
+                return Vec::new();
+            }
+            let mut out: Vec<String> = source_identifier_tokens(target).into_iter().filter(|t| t.contains("__")).collect();
+            out.sort();
+            out
+        };
         for (k, v) in result.map.iter() {
-            index.add(&key_name_parts(k), hash_one(&("map", k, v)), Vec::new(), false);
+            index.add(&key_name_parts(k), hash_one(&("map", k, v)), alias_target_tokens(k, v), false);
         }
         for k in result.ambiguous.iter() {
             index.add(&key_name_parts(k), hash_one(&("amb", k)), Vec::new(), false);
@@ -2580,7 +2597,7 @@ impl InterfaceSliceIndex {
         }
         for (prefix, inner) in result.re_exports.iter() {
             for (ik, iv) in inner.iter() {
-                index.add(&key_name_parts(ik), hash_one(&("reexp", prefix, ik, iv)), Vec::new(), false);
+                index.add(&key_name_parts(ik), hash_one(&("reexp", prefix, ik, iv)), alias_target_tokens(ik, iv), false);
             }
         }
         for (trait_name, impls) in result.trait_impls.iter() {
@@ -2666,6 +2683,9 @@ impl InterfaceSliceIndex {
         for (m, defaults) in result.interface_param_defaults.iter() {
             let payload = span_free_debug(defaults);
             index.add(&key_name_parts(m), hash_one(&("pdef", m, &payload)), payload_tokens(&payload), false);
+        }
+        for row in result.interface_decls.iter() {
+            index.add(&key_name_parts(&row.key), row.digest, row.tokens.clone(), false);
         }
         // `codegen/instr/closures_structs.rs` routes a static method call to
         // the inline ctype lowering when ANY import-map entry mentioning
@@ -2801,6 +2821,37 @@ fn payload_tokens(payload: &str) -> Vec<String> {
     let mut tokens: Vec<String> = source_identifier_tokens(payload).into_iter().collect();
     tokens.sort();
     tokens
+}
+
+/// Identifiers inside the QUOTED strings of a Debug payload only. Every name a
+/// declaration header refers to (type names, generic arguments, a default's
+/// identifiers) is a `String` in the AST and so Debug-prints quoted, while the
+/// AST's own variant and field names (`Simple`, `Some`, `name`, `args`, ...)
+/// print bare. Seeding the closure with those bare words would pull every
+/// user row that happens to share one (a fn named `name`) into every slice.
+fn quoted_payload_tokens(payload: &str) -> Vec<String> {
+    let mut tokens = std::collections::HashSet::new();
+    let mut rest = payload;
+    while let Some(open) = rest.find('"') {
+        let after = &rest[open + 1..];
+        let mut end = after.len();
+        let mut escaped = false;
+        for (idx, ch) in after.char_indices() {
+            match ch {
+                '\\' if !escaped => escaped = true,
+                '"' if !escaped => {
+                    end = idx;
+                    break;
+                }
+                _ => escaped = false,
+            }
+        }
+        tokens.extend(source_identifier_tokens(&after[..end]));
+        rest = if end < after.len() { &after[end + 1..] } else { "" };
+    }
+    let mut out: Vec<String> = tokens.into_iter().collect();
+    out.sort();
+    out
 }
 
 /// The component hashes of the global build fingerprint. Stored in the

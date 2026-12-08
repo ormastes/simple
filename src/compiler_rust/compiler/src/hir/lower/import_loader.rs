@@ -183,6 +183,37 @@ impl Lowerer {
         }
     }
 
+    /// Field `= default`s of an IMPORTED struct/class as a constructing module
+    /// may lower them. `register_struct`/`register_class` record the defaults
+    /// verbatim, and an omitted field is lowered in the CONSTRUCTING module's
+    /// scope, where a bare global of the declaring file is an untyped name:
+    /// `y: i64 = B` with `val B = 11` stored 1 (a tagged-value decode of the
+    /// raw word). A default that is the bare name of a scalar-literal
+    /// `const`/`val` of the declaring file (and no function of that name)
+    /// becomes that literal -- the same rule `imported_call_site_defaults`
+    /// applies to imported free-function defaults. Any other default is kept.
+    fn resolve_imported_field_defaults(
+        &mut self,
+        type_name: &str,
+        items: &[Node],
+        own_consts: &super::module_lowering::ConstLiteralCensus,
+    ) {
+        let Some(defaults) = self.struct_field_defaults.get_mut(type_name) else {
+            return;
+        };
+        for default in defaults.values_mut() {
+            let Expr::Identifier(name) = &*default else {
+                continue;
+            };
+            if items.iter().any(|item| matches!(item, Node::Function(f) if f.name == *name)) {
+                continue;
+            }
+            if let Some(literal) = own_consts.get(&(None, name.clone())).cloned().flatten() {
+                *default = literal;
+            }
+        }
+    }
+
     /// Parameter names and defaults of an imported enum or trait method: lets a
     /// named-argument method call bind by name (and fill omitted defaults).
     fn record_imported_method_names(
@@ -1003,6 +1034,7 @@ impl Lowerer {
                         };
                         self.globals.insert(class_def.name.clone(), class_type_id);
                         self.record_imported_type_owner(&class_def.name);
+                        self.resolve_imported_field_defaults(&class_def.name, items, &own_consts);
                         self.record_imported_method_defaults(&class_def.name, &class_def.methods, items, &own_consts);
                         self.register_imported_methods_param_types(
                             &class_def.name,
@@ -1072,6 +1104,7 @@ impl Lowerer {
                         };
                         self.globals.insert(struct_def.name.clone(), struct_type_id);
                         self.record_imported_type_owner(&struct_def.name);
+                        self.resolve_imported_field_defaults(&struct_def.name, items, &own_consts);
                         self.record_imported_method_defaults(&struct_def.name, &struct_def.methods, items, &own_consts);
                         self.register_imported_methods_param_types(
                             &struct_def.name,

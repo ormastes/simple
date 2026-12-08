@@ -102,6 +102,9 @@ pub(crate) struct ImportMapResult {
     /// straight from the imported file, so the object cache key
     /// (`InterfaceSliceIndex`) needs them to see a default-only change.
     pub interface_param_defaults: std::collections::HashMap<String, Vec<Option<simple_parser::ast::Expr>>>,
+    /// Declaration-header rows of every item and method in the closure
+    /// (`InterfaceDeclRow`), hashed into each naming module's interface slice.
+    pub interface_decls: Vec<InterfaceDeclRow>,
 }
 
 /// Sanitize a mangled symbol name for the host platform.
@@ -113,6 +116,324 @@ fn sanitize_mangled(name: String) -> String {
     }
 }
 
+
+/// One declaration-HEADER row of the per-module interface slice
+/// (`InterfaceSliceIndex`). The HIR import loader reads every imported
+/// declaration header -- parameter types, method signatures, field defaults,
+/// global types, enum discriminants, type aliases, extern signatures -- and
+/// the caller's codegen depends on it (an `i64` argument bound to an `f64`
+/// parameter is converted AT THE CALL SITE). `digest` covers the whole header
+/// with spans, doc comments and bodies removed, so a body or doc edit stays
+/// local and any header edit reaches every module that names `key`.
+/// `tokens` are the identifiers inside the header's types and default
+/// expressions, followed transitively like the other rows' payloads.
+#[derive(Clone, Debug)]
+pub(crate) struct InterfaceDeclRow {
+    pub key: String,
+    pub digest: u64,
+    pub tokens: Vec<String>,
+}
+
+fn decl_row<H: std::fmt::Debug, T: std::fmt::Debug>(key: String, header: &H, token_source: &T) -> InterfaceDeclRow {
+    let payload = super::span_free_debug(header);
+    let digest = super::hash_one(&("decl", &key, &payload));
+    let tokens = super::quoted_payload_tokens(&super::span_free_debug(token_source));
+    InterfaceDeclRow { key, digest, tokens }
+}
+
+/// `HashMap` Debug order is per-process random; the digest must not be.
+fn sorted_bindings(
+    bindings: &std::collections::HashMap<String, simple_parser::Type>,
+) -> Vec<(&String, &simple_parser::Type)> {
+    let mut v: Vec<(&String, &simple_parser::Type)> = bindings.iter().collect();
+    v.sort_by(|a, b| a.0.cmp(b.0));
+    v
+}
+
+/// Header row of a free function or method. The destructuring is exhaustive
+/// on purpose: a new `FunctionDef` field fails to compile here until someone
+/// decides whether it is part of the interface.
+fn function_header_row(key: String, f: &simple_parser::ast::FunctionDef) -> InterfaceDeclRow {
+    let simple_parser::ast::FunctionDef {
+        span: _,
+        name,
+        generic_params,
+        params,
+        return_type,
+        where_clause,
+        body: _,
+        visibility,
+        effects,
+        decorators,
+        attributes,
+        doc_comment: _,
+        contract,
+        is_abstract,
+        is_sync,
+        bounds_block,
+        is_static,
+        is_me_method,
+        is_generator,
+        return_constraint,
+        is_generic_template,
+        specialization_of,
+        type_bindings,
+    } = f;
+    let header = (
+        (name, generic_params, params, return_type, where_clause, visibility, effects, decorators, attributes),
+        (contract, is_abstract, is_sync, bounds_block, is_static, is_me_method, is_generator, return_constraint),
+        (is_generic_template, specialization_of, sorted_bindings(type_bindings)),
+    );
+    let types_and_defaults: Vec<(&Option<simple_parser::Type>, &Option<simple_parser::ast::Expr>)> =
+        params.iter().map(|p| (&p.ty, &p.default)).collect();
+    decl_row(key, &header, &(types_and_defaults, return_type))
+}
+
+fn method_header_rows(prefix: &str, owner: &str, methods: &[simple_parser::ast::FunctionDef], rows: &mut Vec<InterfaceDeclRow>) {
+    for m in methods {
+        rows.push(function_header_row(sanitize_mangled(format!("{prefix}__{owner}.{}", m.name)), m));
+    }
+}
+
+fn field_defaults_of(fields: &[simple_parser::ast::Field]) -> Vec<&Option<simple_parser::ast::Expr>> {
+    fields.iter().map(|f| &f.default).collect()
+}
+
+/// Header rows of one top-level item: the item itself (without its methods
+/// or doc comment) plus one row per method, keyed exactly like the method's
+/// `fn_arities` row. Items with no cross-module header contribute nothing.
+fn item_header_rows(prefix: &str, item: &simple_parser::ast::Node, rows: &mut Vec<InterfaceDeclRow>) {
+    use simple_parser::ast::Node;
+    match item {
+        Node::Function(f) => rows.push(function_header_row(format!("{prefix}__{}", f.name), f)),
+        Node::Struct(s) => {
+            let simple_parser::ast::StructDef {
+                span: _,
+                name,
+                generic_params,
+                where_clause,
+                fields,
+                methods,
+                visibility,
+                attributes,
+                doc_comment: _,
+                invariant,
+                is_generic_template,
+                specialization_of,
+                type_bindings,
+            } = s;
+            let header = (
+                (name, generic_params, where_clause, fields, visibility, attributes, invariant),
+                (is_generic_template, specialization_of, sorted_bindings(type_bindings)),
+            );
+            rows.push(decl_row(format!("{prefix}__{name}"), &header, &field_defaults_of(fields)));
+            method_header_rows(prefix, name, methods, rows);
+        }
+        Node::Class(c) => {
+            let simple_parser::ast::ClassDef {
+                span: _,
+                name,
+                generic_params,
+                where_clause,
+                fields,
+                methods,
+                parent,
+                visibility,
+                effects,
+                attributes,
+                doc_comment: _,
+                is_generic_template,
+                specialization_of,
+                type_bindings,
+                invariant,
+                macro_invocations,
+                mixins,
+                is_value_type,
+            } = c;
+            let header = (
+                (name, generic_params, where_clause, fields, parent, visibility, effects, attributes),
+                (is_generic_template, specialization_of, sorted_bindings(type_bindings), invariant),
+                (macro_invocations, mixins, is_value_type),
+            );
+            rows.push(decl_row(format!("{prefix}__{name}"), &header, &field_defaults_of(fields)));
+            method_header_rows(prefix, name, methods, rows);
+        }
+        Node::Enum(e) => {
+            let simple_parser::ast::EnumDef {
+                span: _,
+                name,
+                generic_params,
+                where_clause,
+                variants,
+                methods,
+                visibility,
+                attributes,
+                doc_comment: _,
+                is_generic_template,
+                specialization_of,
+                type_bindings,
+            } = e;
+            let header = (
+                (name, generic_params, where_clause, variants, visibility, attributes),
+                (is_generic_template, specialization_of, sorted_bindings(type_bindings)),
+            );
+            let discriminants: Vec<&Option<simple_parser::ast::Expr>> = variants.iter().map(|v| &v.discriminant).collect();
+            rows.push(decl_row(format!("{prefix}__{name}"), &header, &discriminants));
+            method_header_rows(prefix, name, methods, rows);
+        }
+        Node::Trait(t) => {
+            let simple_parser::ast::TraitDef {
+                span: _,
+                name,
+                generic_params,
+                super_traits,
+                where_clause,
+                associated_types,
+                methods,
+                visibility,
+                doc_comment: _,
+                is_generic_template,
+                specialization_of,
+                type_bindings,
+            } = t;
+            let header = (
+                (name, generic_params, super_traits, where_clause, associated_types, visibility),
+                (is_generic_template, specialization_of, sorted_bindings(type_bindings)),
+            );
+            rows.push(decl_row(format!("{prefix}__{name}"), &header, &()));
+            method_header_rows(prefix, name, methods, rows);
+        }
+        Node::Impl(imp) => {
+            if let Some(type_name) = crate::hir::lower::Lowerer::impl_target_type_name(&imp.target_type) {
+                method_header_rows(prefix, &type_name, &imp.methods, rows);
+            }
+        }
+        Node::Extend(ext) => method_header_rows(prefix, &ext.target_type, &ext.methods, rows),
+        Node::Unit(u) => {
+            // The import loader registers every unit's scalar base
+            // (`register_record_unit_scalar`), so `unit Id: i64` -> `f64`
+            // changes how an importer lowers an `Id`-typed value.
+            let simple_parser::ast::UnitDef {
+                span: _,
+                name,
+                base_types,
+                suffix,
+                visibility,
+            } = u;
+            rows.push(decl_row(format!("{prefix}__{name}"), &(name, base_types, suffix, visibility), base_types));
+        }
+        Node::Mixin(m) => {
+            let simple_parser::ast::MixinDef {
+                span: _,
+                name,
+                generic_params,
+                required_traits,
+                required_mixins,
+                fields,
+                methods,
+                required_methods,
+                visibility,
+                doc_comment: _,
+            } = m;
+            let header = (name, generic_params, required_traits, required_mixins, fields, required_methods, visibility);
+            rows.push(decl_row(format!("{prefix}__{name}"), &header, &field_defaults_of(fields)));
+            method_header_rows(prefix, name, methods, rows);
+        }
+        Node::TypeAlias(ta) => {
+            let simple_parser::ast::TypeAliasDef {
+                span: _,
+                name,
+                ty,
+                visibility,
+                where_clause,
+                attributes,
+            } = ta;
+            rows.push(decl_row(format!("{prefix}__{name}"), &(name, ty, visibility, where_clause, attributes), ty));
+        }
+        Node::Bitfield(b) => {
+            let simple_parser::ast::BitfieldDef {
+                span: _,
+                name,
+                base_type,
+                fields,
+                constants,
+                visibility,
+                attributes,
+                doc_comment: _,
+            } = b;
+            rows.push(decl_row(
+                format!("{prefix}__{name}"),
+                &(name, base_type, fields, constants, visibility, attributes),
+                base_type,
+            ));
+        }
+        Node::Extern(e) => {
+            let simple_parser::ast::ExternDef {
+                span: _,
+                name,
+                params,
+                return_type,
+                visibility,
+                attributes,
+            } = e;
+            let types: Vec<&Option<simple_parser::Type>> = params.iter().map(|p| &p.ty).collect();
+            rows.push(decl_row(format!("{prefix}__{name}"), &(name, params, return_type, visibility, attributes), &(types, return_type)));
+        }
+        Node::ExternClass(ec) => {
+            for m in &ec.methods {
+                let types: Vec<&Option<simple_parser::Type>> = m.params.iter().map(|p| &p.ty).collect();
+                rows.push(decl_row(
+                    sanitize_mangled(format!("{prefix}__{}.{}", ec.name, m.name)),
+                    &(&ec.name, &ec.generic_params, &ec.attributes, m),
+                    &(types, &m.return_type),
+                ));
+            }
+        }
+        Node::Const(c) => {
+            let simple_parser::ast::ConstStmt {
+                span: _,
+                name,
+                ty,
+                value,
+                visibility,
+                attributes,
+            } = c;
+            rows.push(decl_row(format!("{prefix}__{name}"), &(name, ty, value, visibility, attributes), ty));
+        }
+        Node::Static(s) => {
+            let simple_parser::ast::StaticStmt {
+                span: _,
+                name,
+                ty,
+                value,
+                mutability,
+                visibility,
+                attributes,
+            } = s;
+            rows.push(decl_row(format!("{prefix}__{name}"), &(name, ty, value, mutability, visibility, attributes), ty));
+        }
+        Node::Let(l) => {
+            if let Some(name) = extract_let_name(&l.pattern) {
+                let simple_parser::ast::LetStmt {
+                    span: _,
+                    pattern,
+                    ty,
+                    value,
+                    mutability,
+                    storage_class,
+                    is_ghost,
+                    is_suspend,
+                } = l;
+                rows.push(decl_row(
+                    format!("{prefix}__{name}"),
+                    &(pattern, ty, value, mutability, storage_class, is_ghost, is_suspend),
+                    ty,
+                ));
+            }
+        }
+        _ => {}
+    }
+}
 fn has_concrete_body(body: &simple_parser::ast::Block) -> bool {
     !body.statements.is_empty() && !matches!(body.statements.as_slice(), [simple_parser::ast::Node::Pass(_)])
 }
@@ -430,6 +751,7 @@ pub(crate) fn build_import_map(
     let mut fn_return_types: HashMap<String, simple_parser::Type> = HashMap::new();
     let mut mangled_method_defaults: std::collections::HashMap<String, Vec<Option<simple_parser::ast::Expr>>> = HashMap::new();
     let mut interface_param_defaults: std::collections::HashMap<String, Vec<Option<simple_parser::ast::Expr>>> = HashMap::new();
+    let mut interface_decls: Vec<InterfaceDeclRow> = Vec::new();
 
     // Parse and summarize each physical module once in parallel so the worker
     // immediately drops function bodies and AST blocks before returning. The
@@ -521,6 +843,7 @@ pub(crate) fn build_import_map(
     struct ModuleSummary {
         prefix: String,
         items: Vec<ItemSummary>,
+        decl_rows: Vec<InterfaceDeclRow>,
         export_metadata: Option<ExportMetadata>,
     }
 
@@ -579,12 +902,14 @@ pub(crate) fn build_import_map(
                 return ModuleSummary {
                     prefix,
                     items: Vec::new(),
+                    decl_rows: Vec::new(),
                     export_metadata: None,
                 };
             };
 
             let own_consts = crate::hir::lower::module_lowering::const_literal_census(&ast.items);
             let mut items = Vec::new();
+            let mut decl_rows: Vec<InterfaceDeclRow> = Vec::new();
             let mut item_metadata = ExportMetadata {
                 path: canonical_path.clone(),
                 root: per_file_root,
@@ -594,6 +919,7 @@ pub(crate) fn build_import_map(
             let mut internal_imports = Vec::new();
 
             for item in &ast.items {
+                item_header_rows(&prefix, item, &mut decl_rows);
                 match item {
                     simple_parser::ast::Node::UseStmt(u) => {
                         internal_imports.push((u.path.segments.clone(), u.target.clone()));
@@ -917,6 +1243,7 @@ pub(crate) fn build_import_map(
             ModuleSummary {
                 prefix,
                 items,
+                decl_rows,
                 export_metadata: Some(item_metadata),
             }
         })
@@ -1205,6 +1532,7 @@ pub(crate) fn build_import_map(
                 }
             }
         }
+        interface_decls.extend(summary.decl_rows);
         if let Some(item_metadata) = summary.export_metadata {
             metadata.push(item_metadata);
         }
@@ -1568,6 +1896,7 @@ pub(crate) fn build_import_map(
     ImportMapResult {
         method_param_defaults,
         interface_param_defaults,
+        interface_decls,
         map,
         ambiguous,
         all_mangled: raw_to_mangled,
