@@ -204,6 +204,51 @@ valid_semver() {
     printf '%s\n' "$1" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9._-]+)?$'
 }
 
+# A release base is a version floor even if no source/interface bytes changed.
+# Compare decimal components without floating-point precision loss; SemVer
+# prerelease identifiers sort before the corresponding stable version.
+check_pack_version_floors() {
+    LC_ALL=C awk -F '\t' '
+      function numcmp(a,b) {
+        sub(/^0+/, "", a); sub(/^0+/, "", b)
+        if (length(a)!=length(b)) return length(a)<length(b)?-1:1
+        if ("x" a=="x" b) return 0
+        return "x" a<"x" b?-1:1
+      }
+      function vercmp(a,b, ia,ib,ap,bp,ac,bc,aa,bb,i,c,na,nb,an,bn) {
+        ia=index(a,"-"); ib=index(b,"-")
+        ap=ia?substr(a,ia+1):""; bp=ib?substr(b,ib+1):""
+        split(ia?substr(a,1,ia-1):a,ac,".")
+        split(ib?substr(b,1,ib-1):b,bc,".")
+        for(i=1;i<=3;i++) { c=numcmp(ac[i],bc[i]); if(c) return c }
+        if(ap==bp) return 0
+        if(ap=="") return 1
+        if(bp=="") return -1
+        na=split(ap,aa,"."); nb=split(bp,bb,".")
+        for(i=1;i<=na && i<=nb;i++) {
+          an=aa[i]~/^[0-9]+$/; bn=bb[i]~/^[0-9]+$/
+          if(an && bn) { c=numcmp(aa[i],bb[i]); if(c) return c }
+          else if(an!=bn) return an?-1:1
+          else if("x" aa[i]!="x" bb[i]) return "x" aa[i]<"x" bb[i]?-1:1
+        }
+        return na==nb?0:(na<nb?-1:1)
+      }
+      NR==FNR { oldv[$1]=$4; oldmaj[$1]=$5; oldmin[$1]=$6; next }
+      $1 in oldv {
+        if(vercmp($4,oldv[$1])<0) {
+          print $1 ": semver " oldv[$1] " -> " $4
+          bad=1
+        }
+        c=numcmp($5,oldmaj[$1])
+        if(c<0 || (c==0 && numcmp($6,oldmin[$1])<0)) {
+          print $1 ": ABI " oldmaj[$1] "." oldmin[$1] " -> " $5 "." $6
+          bad=1
+        }
+      }
+      END { exit bad }
+    ' "$1" "$2"
+}
+
 valid_uint() {
     case "$1" in
         ''|*[!0-9]*) return 1 ;;
@@ -759,8 +804,23 @@ compute_plan_table() {
     # wave<TAB>pack<TAB>domain<TAB>kind<TAB>semver<TAB>amaj<TAB>amin<TAB>fcnt<TAB>src_sha<TAB>iface_sha<TAB>action<TAB>reason<TAB>roots<TAB>deps<TAB>spec_sha<TAB>exports_sdn
     _base_cfg_ok=0
     if [ -n "$BASE_REF" ]; then
-        if git -C "$ROOT" show "$BASE_REF:$CONFIG_REL" > "$_w/base_cfg.sdn" 2>/dev/null; then
-            parse_packs_sdn "$_w/base_cfg.sdn" > "$_w/base_raw.tsv"
+        _base_commit=$(git -C "$ROOT" rev-parse --verify --end-of-options "$BASE_REF^{commit}" 2>/dev/null) ||
+            fail_verdict "invalid explicit base ref: $BASE_REF"
+        _base_paths=$(git -C "$ROOT" ls-tree -r --name-only "$_base_commit" -- "$CONFIG_REL") ||
+            fail_verdict "cannot inspect base manifest path at $BASE_REF"
+        # Initial history may legitimately predate the manifest, but a present
+        # manifest must pass the same validation as the current one.
+        if [ -n "$_base_paths" ]; then
+            [ "$_base_paths" = "$CONFIG_REL" ] ||
+                fail_verdict "invalid base manifest path at $BASE_REF"
+            git -C "$ROOT" show "$_base_commit:$CONFIG_REL" > "$_w/base_cfg.sdn" 2>/dev/null ||
+                fail_verdict "cannot read base manifest at $BASE_REF"
+            mkdir "$_w/base-validated"
+            parse_and_order_or_fail "$_w/base_cfg.sdn" "$_w/base-validated"
+            cp "$_w/base-validated/raw.tsv" "$_w/base_raw.tsv"
+            if ! _rollback=$(check_pack_version_floors "$_w/base_raw.tsv" "$_w/raw.tsv"); then
+                fail_verdict "VERSION_ROLLBACK against $BASE_REF: $_rollback"
+            fi
             _base_cfg_ok=1
         fi
     fi
@@ -816,7 +876,7 @@ compute_plan_table() {
                 _prev_sv=$(printf '%s\n' "$_brow" | awk -F'\t' '{print $4}')
                 _prev_amaj=$(printf '%s\n' "$_brow" | awk -F'\t' '{print $5}')
                 _broots=$(printf '%s\n' "$_brow" | awk -F'\t' '{print $7}')
-                _bdig=$(compute_pack_digests_git "$ROOT" "$BASE_REF" "$_broots" "$_w")
+                _bdig=$(compute_pack_digests_git "$ROOT" "$_base_commit" "$_broots" "$_w")
                 _prev_src=$(printf '%s\n' "$_bdig" | awk -F'\t' '{print $2}')
                 _prev_iface=$(printf '%s\n' "$_bdig" | awk -F'\t' '{print $3}')
                 _prev_spec=$(printf '%s\n' "$_bdig" | awk -F'\t' '{print $4}')
@@ -1499,6 +1559,54 @@ EOF
     git -C "$_r" add -A
     git -C "$_r" commit -q -m "initial"
 
+    # Version-only changes are still checked against the explicit Git floor.
+    cp "$_r/config/build/carbon_lib_packs.sdn" "$_t/initial-packs.sdn"
+    sed -i 's/simple_common, common, library, 1.0.0/simple_common, common, library, 0.9.9/' "$_r/config/build/carbon_lib_packs.sdn"
+    if _vf=$(sh "$0" --check-versions --root "$_r" --base HEAD 2>&1); then
+        fail_verdict "selftest version rollback passed: $_vf"
+    fi
+    printf '%s\n' "$_vf" | grep -q 'VERSION_ROLLBACK.*simple_common: semver 1.0.0 -> 0.9.9' || fail_verdict "selftest wrong rollback verdict: $_vf"
+    cp "$_t/initial-packs.sdn" "$_r/config/build/carbon_lib_packs.sdn"
+    if _vf=$(sh "$0" --check-versions --root "$_r" --base missing-floor-ref 2>&1); then
+        fail_verdict "selftest invalid explicit base passed: $_vf"
+    fi
+    printf '%s\n' "$_vf" | grep -q 'invalid explicit base ref' || fail_verdict "selftest invalid base verdict: $_vf"
+    if _vf=$(sh "$0" --check-versions --root "$_r" --base "" 2>&1); then
+        fail_verdict "selftest empty explicit base passed: $_vf"
+    fi
+    printf '%s\n' "$_vf" | grep -q 'nonempty REF' || fail_verdict "selftest empty base verdict: $_vf"
+
+    _floor_repo="$_t/floor-repo"
+    cp -R "$_r" "$_floor_repo"
+    grep '^    simple_common,' "$_t/initial-packs.sdn" >> "$_floor_repo/config/build/carbon_lib_packs.sdn"
+    git -C "$_floor_repo" add -f config/build/carbon_lib_packs.sdn
+    git -C "$_floor_repo" commit -q -m 'duplicate base row fixture'
+    _dup_base=$(git -C "$_floor_repo" rev-parse HEAD)
+    cp "$_t/initial-packs.sdn" "$_floor_repo/config/build/carbon_lib_packs.sdn"
+    sed -i 's/simple_common, common, library, 1.0.0/simple_common, common, library, invalid/' "$_floor_repo/config/build/carbon_lib_packs.sdn"
+    git -C "$_floor_repo" add -f config/build/carbon_lib_packs.sdn
+    git -C "$_floor_repo" commit -q -m 'invalid base version fixture'
+    _invalid_base=$(git -C "$_floor_repo" rev-parse HEAD)
+    cp "$_t/initial-packs.sdn" "$_floor_repo/config/build/carbon_lib_packs.sdn"
+    if _vf=$(sh "$0" --check-versions --root "$_floor_repo" --base "$_dup_base" 2>&1); then
+        fail_verdict "selftest duplicate base passed: $_vf"
+    fi
+    printf '%s\n' "$_vf" | grep -q 'duplicate pack name' || fail_verdict "selftest duplicate base verdict: $_vf"
+    if _vf=$(sh "$0" --check-versions --root "$_floor_repo" --base "$_invalid_base" 2>&1); then
+        fail_verdict "selftest invalid base version passed: $_vf"
+    fi
+    printf '%s\n' "$_vf" | grep -q 'invalid semver' || fail_verdict "selftest invalid version verdict: $_vf"
+
+    # Numeric/prerelease and ABI ordering independent of unchanged sources.
+    printf 'p\tcommon\tlibrary\t1.2.0-beta.10\t1\t2\troot\tnone\n' > "$_t/floor.tsv"
+    printf 'p\tcommon\tlibrary\t1.2.0-beta.2\t1\t1\troot\tnone\n' > "$_t/rollback.tsv"
+    if _vf=$(check_pack_version_floors "$_t/floor.tsv" "$_t/rollback.tsv"); then fail_verdict "selftest prerelease/ABI rollback passed"; fi
+    printf '%s\n' "$_vf" | grep -q 'semver 1.2.0-beta.10 -> 1.2.0-beta.2' || fail_verdict "selftest prerelease ordering"
+    printf '%s\n' "$_vf" | grep -q 'ABI 1.2 -> 1.1' || fail_verdict "selftest ABI ordering"
+    printf 'p\tcommon\tlibrary\t1.2.0\t2\t0\troot\tnone\n' > "$_t/advance.tsv"
+    check_pack_version_floors "$_t/floor.tsv" "$_t/advance.tsv" || fail_verdict "selftest valid stable/ABI major advance"
+    if check_pack_version_floors "$_t/advance.tsv" "$_t/floor.tsv" >/dev/null; then fail_verdict "selftest stable to prerelease rollback passed"; fi
+
     # 1. Cold build (synthetic archive fixture mode) -> 3 rebuilt
     _o1=$(SIMPLE_CARBON_ALLOW_SYNTHETIC_ARCHIVE=1 sh "$0" --build --root "$_r" --out-dir "$_t/out" 2>&1)
     _rc1=$?
@@ -1652,7 +1760,7 @@ while [ $# -gt 0 ]; do
             [ $# -ge 2 ] || error_verdict "--root requires a value"
             ROOT="$2"; shift 2 ;;
         --base)
-            [ $# -ge 2 ] || error_verdict "--base requires a value"
+            [ $# -ge 2 ] && [ -n "$2" ] || error_verdict "--base requires a nonempty REF"
             BASE_REF="$2"; shift 2 ;;
         --out-dir)
             [ $# -ge 2 ] || error_verdict "--out-dir requires a value"
