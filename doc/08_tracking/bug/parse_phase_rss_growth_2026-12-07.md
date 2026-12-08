@@ -457,6 +457,8 @@ Items 1-4 of "What remains" (frontend side):
   replaces the containers before any write.
 - The token interner takes a dictionary born in the running scope
   (`core_token_text_intern_begin_source`, from `lex_init_with_path`).
+  Replaced 2026-12-09 by an owner check on every interned lookup; see
+  "Interner owner follow-ups (2026-12-09)".
 - The streaming surface loop releases the representation frames
   (`representation_parser_release_frames_v1`) and the flat declaration pools'
   contents (`decl_pools_release_parse_scratch_v1`) inside the scope, before
@@ -597,16 +599,20 @@ blocks (45 %). The remaining 55 % is **inferred** from the code to come from
 the same carriers, not measured.
 
 The carriers, per surface (x 4,292 surfaces):
-- `promote_fields`: 44 direct `fields.push(ModuleSurfaceRoot.X(...))`
-  shells.
+- `promote_fields`: 43 direct `fields.push(ModuleSurfaceRoot.X(...))`
+  shells, plus one loop push (`for root in module_surface_manifest_roots_v1(...):
+  fields.push(root)`) that copies the manifest roots' shells into `fields`.
+  (Corrected 2026-12-09: this said 44 direct shells.)
 - `manifest_roots_v1`: 4 base roots, plus one `Texts([...])` per read, plus
   `ManifestPolicy` + `Texts([...])` + 10 `Texts(values)` per policy. Every
   literal `Texts([a, ...])` also allocates a fresh list.
 - **The outer arrays.** `module_surface_promote_fields` ends with
   `rt_transient_heap_promote(fields)` (line 653) and never frees `fields`. Its
-  copy of `manifest_roots_v1`'s array is not freed either. Only
-  `module_surface_promote_roots`, the registry-level path, calls
-  `rt_array_free`, and only on the outer array. So each surface also leaves its
+  copy of `manifest_roots_v1`'s array is not freed either. Only two functions
+  in the file call `rt_array_free`: `module_surface_promote_roots`, the
+  registry-level path, on its outer array only, and
+  `module_surface_promote_scope_sentinel`, on its own probe array. Neither
+  frees a per-surface carrier. So each surface also leaves its
   outer `[ModuleSurfaceRoot]` arrays and their data buffers behind as
   paused-born survivors, beside the enum shells and fresh lists inside them.
 
@@ -642,7 +648,10 @@ the carriers outliving the promote. Two options:
      today.
 
    No enum-shell free extern exists today (only `rt_array_free` /
-   `rt_object_free`), so this needs a new runtime entry. It also frees objects
+   `rt_object_free`), so this needs a new runtime entry. `rt_array_free_deep`
+   is not one: it refuses the whole call when an element is an enum (or a
+   dict, tuple, object, closure or foreign pointer), freeing nothing, so it
+   cannot reclaim an array of `ModuleSurfaceRoot` shells. The new entry also frees objects
    the session owns, and the session must drop them, as it does for
    `rt_array_free` since #15377. Option 2 keeps the batching and the verdict.
 
@@ -692,6 +701,11 @@ Not measured:
   scope the dictionary of an earlier scope": with the bool comparison it FAILs
   (`expected 11 to equal 12`), with the identity it PASSes (5 of 5, seed
   `c51f041049ac5486`).
+  **Corrected 2026-12-09:** owner 0 is not process-lived. With a live build
+  session, an allocation made outside a running scope (none, or paused)
+  belongs to the session and is freed at `rt_session_heap_end`. The owner is
+  now the allocator's signed owner key; see "Interner owner follow-ups
+  (2026-12-09)" below.
 - `decl_pools_release_parse_scratch_v1`'s comment no longer claims more than it
   does: a nil pool gets a fresh `[]`, a native out-of-range read may return 0
   instead of failing, and `module_decl_slots` and the declaration environment
@@ -706,6 +720,8 @@ Not measured:
   against base `e01369285938728b` (`6c1f3b09299` + #15422). `parse:returned
   ok=true errors=0` in both; parse end +1521 against +1522 MiB, highest +2503
   against +2505 MiB. Gate PASS on both (1803 / 2657 MiB budgets).
+  These native numbers are for stage2s built from `6c1f3b09299` plus the
+  patches named, not for the release tip, and each figure is a single run.
 
 ## The 601 -> 864 MiB `loop:done` -> `registry:done` step is the checkout path, not a commit (2026-12-08)
 
@@ -763,3 +779,5 @@ Consequences:
   40-character pin read +1759 / +1783 (F3, F4). So one build swings about
   400 MiB at parse end with the checkout path alone. The 20 MiB margin of
   F4 under the end budget is a property of that path, not of the build.
+  The `e01369285938728b` figures are single runs of a stage2 built from
+  `6c1f3b09299` plus #15422, not of the release tip.

@@ -14,50 +14,74 @@ use compiler.core.tokens.{keyword_lookup, token_requires_rhs, token_can_end_expr
 use compiler.core.lexer_chars.{is_digit, is_hex_digit, is_alpha, is_ident_char, is_space}
 use std.string_core.{char_code, char_from_code}
 use std.nogc_sync_mut.io_runtime.{env_set, env_get_nullable}
+use std.nogc_sync_mut.sffi.allocation_owner.{allocation_owner_key_v1, allocation_owner_key_valid_v1}
 
 # Token text is immutable. Reuse common identifier/literal spellings before
 # join allocates another permanently registered no-GC string.
 var core_token_text_intern: {i64: text} = {}
 
-# The interner stores strings allocated while one source file's transient
-# parser scope is active.  That scope reclaims those strings at file teardown,
-# so the owner of that scope must call core_token_text_intern_reset() after
-# ending it and before any further lookup.  A whole-owner replacement is
-# intentional: mutating a dictionary whose backing belonged to the prior scope
-# would itself dereference released storage.
+# The dictionary and its strings belong to whichever owner allocated them: a
+# running transient scope, else the live build session (outside a running
+# scope track_transient_heap gives every allocation to the session), else the
+# process. Ending that scope or session frees them, so a dictionary is only
+# usable while its owner is still the one allocating.
 #
-# The reset runs after the scope has ended, so its dictionary is process-lived.
-# Filling that one inside the next file's scope grew its table outside the
-# scope's accounting, and the next reset dropped it unfreed: one table per
-# parsed file, 32 MiB over a 4,292-file build
-# (doc/08_tracking/bug/parse_phase_rss_growth_2026-12-07.md).  A lexer that
-# starts inside a running scope therefore takes a dictionary born in that
-# scope, which dies with it.
+# The owner is recorded as the allocator's signed owner key
+# (allocation_owner_key_v1, the scalar form of allocation_owner_identity_v1):
+# 0 process, +id transient scope, -id build session; ids are never reissued.
+# Every interned lookup in CoreLexer.char_slice compares it with the current
+# key first and takes a fresh dictionary on a mismatch. That covers every
+# lexer entry, lex_init_with_path and direct make_core_lexer users alike
+# (core_reference_tokens_v1, the outline lexer, run_commands, sprof), and an
+# owner change in the middle of one lexer's life. A process-owned (key 0)
+# dictionary is the only one that outlives every scope and session.
 #
-# The owner is recorded as the scope's identity
-# (rt_transient_array_scope_identity_v1, never reissued), 0 for a
-# process-lived dictionary. A bool "born in a scope" would let a lexer in a
-# later scope reuse a dictionary that an earlier scope already freed.
+# Filling one dictionary across files' scopes grew its table outside the
+# scopes' accounting: one table per parsed file, 32 MiB over a 4,292-file
+# build (doc/08_tracking/bug/parse_phase_rss_growth_2026-12-07.md). A lexer
+# inside a running scope therefore takes a dictionary born in that scope,
+# which dies with it. Whoever ends a parse scope still calls
+# core_token_text_intern_reset() after ending it, so the global stops naming
+# freed storage before anything else runs.
 var core_token_text_intern_owner_scope: i64 = 0
 
+# Replace the dictionary under the current owner. Call after ending a scope or
+# session whose allocations it may hold. Mutating the old dictionary would
+# itself dereference released storage, so it is replaced, never cleared.
 fn core_token_text_intern_reset():
     core_token_text_intern = {}
-    core_token_text_intern_owner_scope = 0
+    core_token_text_intern_owner_scope = allocation_owner_key_v1()
 
-# Called once per source by lex_init_with_path. `scope_identity` is the
-# identity of the running transient scope, 0 when no scope is running (none,
-# or paused: a paused scope's allocations are process-lived).
-fn core_token_text_intern_begin_source(scope_identity: i64):
-    if scope_identity == core_token_text_intern_owner_scope:
-        return
-    core_token_text_intern = {}
-    core_token_text_intern_owner_scope = scope_identity
+# True when the dictionary may be read and grown by the current owner, after
+# replacing it if another owner (or none) holds it. False, with nothing
+# touched, when the allocator reports no valid owner: the caller then skips
+# interning.
+fn core_token_text_intern_claim_v1() -> bool:
+    val owner = allocation_owner_key_v1()
+    if not allocation_owner_key_valid_v1(owner):
+        return false
+    var missing = false
+    unsafe:
+        missing = core_token_text_intern == nil
+    if missing or owner != core_token_text_intern_owner_scope:
+        core_token_text_intern = {}
+        core_token_text_intern_owner_scope = owner
+    true
 
-# Observation for specs: the owner scope identity and the entry count.
+# Observation for specs: the recorded owner key and the entry count. The count
+# is 0 when the recorded owner is no longer the allocating one: that
+# dictionary is not usable, and is not read.
 fn core_token_text_intern_owner_scope_v1() -> i64:
     core_token_text_intern_owner_scope
 
 fn core_token_text_intern_size_v1() -> i64:
+    if core_token_text_intern_owner_scope != allocation_owner_key_v1():
+        return 0
+    var missing = false
+    unsafe:
+        missing = core_token_text_intern == nil
+    if missing:
+        return 0
     core_token_text_intern.len()
 
 # NOTE: intentionally NOT a free function taking `chars: [text]`. Under the seed
@@ -504,9 +528,9 @@ impl CoreLexer:
         val span_len = e - s
         # ponytail: intern short tokens only; widen if profiles show repeated
         # long lexemes are material to Stage4 memory.
-        if span_len <= 128:
-            if core_token_text_intern == nil:
-                core_token_text_intern = {}
+        # The owner check runs on every interned lookup, so no lexer entry can
+        # reach a dictionary that an ended scope or session freed.
+        if span_len <= 128 and core_token_text_intern_claim_v1():
             var hash = span_len + 17
             var hash_i = s
             while hash_i < e:
@@ -2201,7 +2225,7 @@ fn core_lexer_token_end(lexer: CoreLexer) -> i64:
 
 export core_lexer_last_text_get, core_lexer_last_line_get, core_lexer_last_col_get, core_lexer_last_suffix_get, core_token_env_save_set
 export core_lexer_token_start, core_lexer_token_end
-export core_token_text_intern_reset, core_token_text_intern_begin_source
+export core_token_text_intern_reset
 export core_token_text_intern_owner_scope_v1, core_token_text_intern_size_v1
 
 # Request-owned primitive token receipt. Keep the mutable CoreLexer method
