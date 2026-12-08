@@ -1,0 +1,143 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-COMPILER
+
+"""
+Purpose: cross-entry sharing of decoded HIR texts (2026-12-08).
+
+A HIR cache hit decodes one heap string per distinct text line of its entry.
+Every importer's entry repeats the same module names, snapshot paths and
+declaration keys, so a MIR shard worker that loads the 1,896-module full-CLI
+closure kept one copy of each per importer. hir_cache_load now arms a
+process-wide table before its decode scope: a decoded text equal to one an
+earlier committed load kept points at that string, and the strings first seen
+by a committed load join the table after promotion.
+
+The cases pin value semantics (re-encode is byte-identical, a decoded field
+equals the stored text) and the negative cases: an unarmed decode neither
+reads nor fills the table, a rejected decode adds nothing, arming is refused
+inside a scope and while a session heap is live, and short lines never join.
+The seed runner does not free scope-owned memory, so the native residency
+figures are in doc/08_tracking/bug/hir_cache_entry_text_outlives_decode_scope_2026-12-08.md.
+"""
+
+use std.spec.step
+use std.spec
+use compiler.common.config.Logger
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.statements.*
+use compiler.hir.hir_types.{HirModule}
+use compiler.hir.hir_codec.{hir_module_encode, hir_module_decode,
+    hir_decode_intern_lines, hir_decode_share_arm_v1, hir_decode_share_commit_v1,
+    hir_decode_shared_hits_v1, hir_decode_shared_texts_count_v1}
+use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_pause, transient_scope_end,
+    transient_promote, transient_session_heap_begin_v1, transient_session_heap_end_v1}
+use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
+
+val PATH_A = "shared/cross_entry_share/first_module_source.spl"
+val PATH_B = "shared/cross_entry_share/second_module_source.spl"
+val SRC = "struct SharedPointRecord:\n    horizontal_value: i64\n    vertical_value: i64\n\nfn shared_point_total(point: SharedPointRecord) -> i64:\n    point.horizontal_value + point.vertical_value\n"
+
+fn lower_at(path: text, module_name: text) -> HirModule:
+    val parsed = parse_full_frontend(SRC, path, module_name, Logger(level: 0))
+    var hl = HirLowering.with_filename(path)
+    hl.lower_module(parsed)
+
+# The load protocol of hir_cache_load: arm at state 0, decode in a scope the
+# caller owns, pause, promote the hit, commit, end.
+fn load_like_cache(blob: text) -> HirModule?:
+    val armed = hir_decode_share_arm_v1()
+    if not transient_scope_begin():
+        return None
+    var decoded = hir_module_decode(blob)
+    val paused = transient_scope_pause()
+    val hit = decoded.is_some()
+    var promoted = true
+    if paused and hit:
+        promoted = transient_promote(decoded)
+    val committed = hir_decode_share_commit_v1(hit and promoted)
+    val ended = transient_scope_end()
+    if not armed or not paused or not promoted or not committed or not ended or not hit:
+        return None
+    decoded
+
+describe "HIR decode: cross-entry text sharing":
+    it "reuses texts a committed load kept and re-encodes byte-identically":
+        step("Verify: the second module's decode reads the first module's strings")
+        val blob_a = hir_module_encode(lower_at(PATH_A, "cross_entry_a"))
+        val blob_b = hir_module_encode(lower_at(PATH_B, "cross_entry_b"))
+        val first = load_like_cache(blob_a)
+        expect(first.is_some()).to_equal(true)
+        val table_after_first = hir_decode_shared_texts_count_v1()
+        expect(table_after_first > 0).to_equal(true)
+        val hits_before = hir_decode_shared_hits_v1()
+        val second = load_like_cache(blob_b)
+        expect(second.is_some()).to_equal(true)
+        # "SharedPointRecord", "horizontal_value", "shared_point_total" ...
+        expect(hir_decode_shared_hits_v1() > hits_before).to_equal(true)
+        expect(hir_module_encode(first.unwrap()) == blob_a).to_equal(true)
+        expect(hir_module_encode(second.unwrap()) == blob_b).to_equal(true)
+        expect(second.unwrap().path).to_equal(PATH_B)
+        expect(first.unwrap().path).to_equal(PATH_A)
+        expect(transient_array_scope_state_v1()).to_equal(0)
+
+    it "keeps each module's own values when the same text is shared":
+        step("Verify: a shared text read back from two modules is equal and independent of the other module")
+        val blob_a = hir_module_encode(lower_at(PATH_A, "cross_entry_value_a"))
+        val first = load_like_cache(blob_a).unwrap()
+        var second = load_like_cache(blob_a).unwrap()
+        expect(second.name).to_equal(first.name)
+        second.name = "renamed_after_share"
+        expect(first.name).to_equal("cross_entry_value_a")
+        expect(hir_module_encode(first) == blob_a).to_equal(true)
+
+    it "neither reads nor fills the table on an unarmed decode":
+        step("Verify: a decode outside the load protocol is unchanged")
+        val blob = hir_module_encode(lower_at(PATH_A, "cross_entry_unarmed"))
+        val hits = hir_decode_shared_hits_v1()
+        val size = hir_decode_shared_texts_count_v1()
+        val decoded = hir_module_decode(blob)
+        expect(decoded.is_some()).to_equal(true)
+        expect(hir_decode_shared_hits_v1()).to_equal(hits)
+        expect(hir_decode_shared_texts_count_v1()).to_equal(size)
+        expect(hir_module_encode(decoded.unwrap()) == blob).to_equal(true)
+
+    it "adds nothing for a rejected decode":
+        step("Verify: a truncated entry decodes to nothing and leaves the table as it was")
+        val blob = hir_module_encode(lower_at("shared/cross_entry_share/rejected_entry_only.spl", "cross_entry_rejected"))
+        val size = hir_decode_shared_texts_count_v1()
+        val cut = blob.substring(0, blob.len() / 2)
+        expect(load_like_cache(cut).is_some()).to_equal(false)
+        expect(hir_decode_shared_texts_count_v1()).to_equal(size)
+        expect(transient_array_scope_state_v1()).to_equal(0)
+
+    it "refuses to arm inside a scope and while a session heap is live":
+        step("Verify: the table is only filled from a scope the loader owns, never a session's")
+        expect(transient_scope_begin()).to_equal(true)
+        val in_scope = hir_decode_share_arm_v1()
+        expect(hir_decode_share_commit_v1(false)).to_equal(true)
+        expect(transient_scope_end()).to_equal(true)
+        expect(in_scope).to_equal(false)
+        val session = transient_session_heap_begin_v1()
+        val in_session = hir_decode_share_arm_v1()
+        val _commit = hir_decode_share_commit_v1(false)
+        if session != 0u32:
+            expect(transient_session_heap_end_v1(session)).to_equal(true)
+            expect(in_session).to_equal(false)
+
+    it "never shares a short line across entries":
+        step("Verify: scalars and short names stay per entry")
+        expect(hir_decode_share_arm_v1()).to_equal(true)
+        val size = hir_decode_shared_texts_count_v1()
+        expect(transient_scope_begin()).to_equal(true)
+        val lines = hir_decode_intern_lines(["short_name", "0", "N", "a_line_long_enough_to_share"])
+        val paused = transient_scope_pause()
+        val committed = hir_decode_share_commit_v1(true)
+        expect(transient_scope_end()).to_equal(true)
+        expect(paused).to_equal(true)
+        expect(committed).to_equal(true)
+        expect(lines.len()).to_equal(4)
+        expect(lines[0]).to_equal("short_name")
+        expect(lines[3]).to_equal("a_line_long_enough_to_share")
+        expect(hir_decode_shared_texts_count_v1()).to_equal(size + 1)

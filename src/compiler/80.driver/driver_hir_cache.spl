@@ -52,6 +52,7 @@ use std.nogc_async_mut.sosix.environment.{sosix_env_get_nullable}
 use compiler.hir.hir_types.{HirModule}
 use compiler.hir.hir_lowering.required_field_init_v1.{required_init_check_mode_v1}
 use compiler.hir.hir_codec.{hir_module_encode, hir_module_encode_reason, hir_module_decode, hir_module_decode_reason, hir_module_decode_stable, hir_codec_header}
+use compiler.hir.hir_codec.{hir_decode_share_arm_v1, hir_decode_share_commit_v1, hir_decode_shared_hits_v1, hir_decode_shared_texts_count_v1}
 use compiler.frontend.core.flat_pool_codec.{FlatPoolReader, flat_pool_escape}
 use compiler.common.cache_contract.hir_cache_envelope_reader_v1.{hir_cache_envelope_parse, hir_cache_parser_record_valid_v1}
 use compiler.common.module_path_naming.{module_source_relative_path}
@@ -733,7 +734,11 @@ fn hir_cache_load(key: text, parser_binding: text = "", source_path: text = "", 
     # Initialize the persistent frontend identity before entering scratch.
     if key == "" or not hir_cache_enabled():
         return None
+    # Cross-entry decoded-text sharing (hir_codec.spl): armed at state 0 for
+    # this loader's own scope only, committed below on every path.
+    val _share_armed = hir_decode_share_arm_v1()
     if not transient_scope_begin():
+        val _share_closed = hir_decode_share_commit_v1(false)
         return None
     val decoded = hir_cache_load_in_owned_scope(key, parser_binding, source_path, library_mode, interface_only, keep_forwarders)
     val paused = transient_scope_pause()
@@ -762,6 +767,9 @@ fn hir_cache_load(key: text, parser_binding: text = "", source_path: text = "", 
         # (next: probe with the established dict-index read pattern, in
         # place of the .values() chain).
         promoted = transient_promote(decoded) and transient_promote(_hir_cache_last_warnings)
+    # A line that refuses promotion is only left out of the table; it does not
+    # fail the load.
+    val _shared_committed = hir_decode_share_commit_v1(paused and hit and promoted)
     val ended = transient_scope_end()
     if not paused or not promoted or not ended:
         panic("HIR cache decode scope ownership failed")
@@ -1645,7 +1653,9 @@ fn hir_cache_summary() -> text:
     val dir = hir_cache_dir()
     val rejected = hir_cache_rejected_summary()
     val selfcheck = hir_cache_selfcheck_mode()
-    val base = "[hir-cache] hits={hits} misses={misses} stores={stores} refused={refused} io_failed={failures} reason={reason} dir={dir} rejected={rejected} selfcheck={selfcheck} selfchecked={selfchecked} selfcheck_failed={selfcheck_failed}"
+    val shared_hits = hir_decode_shared_hits_v1()
+    val shared_texts = hir_decode_shared_texts_count_v1()
+    val base = "[hir-cache] hits={hits} misses={misses} stores={stores} refused={refused} io_failed={failures} reason={reason} dir={dir} rejected={rejected} selfcheck={selfcheck} selfchecked={selfchecked} selfcheck_failed={selfcheck_failed} shared_text_hits={shared_hits} shared_texts={shared_texts}"
     if failures == 0:
         return base
     base + " store_failures={failures} io_class={io_class}"
