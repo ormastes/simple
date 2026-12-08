@@ -1,0 +1,99 @@
+"""
+## Purpose and audience
+Pins three WP-07 incremental-search properties of the one owned full-text
+index (`search_fts` -> `src/lib/nogc_sync_mut/db/dbfs_engine/fts`):
+re-indexing a changed document replaces its postings without a rebuild,
+composed and decomposed accented text match after NFC + case folding, and
+CJK text becomes searchable bigram units instead of being dropped.
+Audience: notes/mail/wiki search owners who build on `FtsEngine` and need
+every hit to carry the exact source document id (provenance).
+
+## Operator workflow
+`SIMPLE_TIMEOUT_SECONDS=900 src/compiler_rust/target/bootstrap/simple run
+test/01_unit/lib/database/dbfs_fts_incremental_unicode_cjk_spec.spl`, then
+read the `SPEC FILE VERDICT` line and require `executed` > 0.
+
+## Compatibility and limitations
+Normalization reuses the UCD-17 tables in `std.common.search.generated`;
+ASCII-only input keeps the historical byte-for-byte token stream. CJK
+segmentation is overlapping bigrams (a single isolated ideograph stays a
+unigram), so a one-character query does not match inside a longer run.
+Unsupported: dictionary word segmentation and compatibility (NFKC) folding.
+
+## Verification guidance and troubleshooting
+A RED accent scenario means `fts_tokenize_raw` stopped normalizing; a RED
+CJK scenario showing zero tokens means non-ASCII letters are again treated
+as separators. A RED replacement scenario naming a stale doc id means
+`FtsEngine.add_document` lost its remove-before-index upsert.
+"""
+# Lifecycle: doc/03_plan/app/universal_platform/simple_universal_software_infrastructure_plan_2026-12-08.md ;
+# doc/01_research/lib/search/search_pattern_match_catalog_2026-06-15.md ;
+# doc/04_architecture/adr/ADR-008-capability-owner-tier-duplicates.md ;
+# doc/05_design/infra/spipe/spipe_knowledge_compiler_search_providers.md
+# @cover src/lib/nogc_sync_mut/db/dbfs_engine/fts/tokenizer.spl
+
+use std.spipe.*
+use std.spec.step
+use std.common.encoding.utf8.{char_from_codepoint}
+use std.db.dbfs_engine.fts.tokenizer.{fts_tokenize_raw}
+use std.db.dbfs_engine.fts.search.{FtsEngine}
+use std.db.dbfs_engine.fts.bm25.{FtsSearchResult}
+
+fn doc_ids(results: [FtsSearchResult]) -> [i64]:
+    var ids: [i64] = []
+    for r in results:
+        ids.push(r.doc_id)
+    ids
+
+fn composed_cafe() -> text:
+    "caf" + char_from_codepoint(0xE9)
+
+fn decomposed_cafe_upper() -> text:
+    "CAFE" + char_from_codepoint(0x301)
+
+# @manual_section: incremental-unicode-cjk-search
+describe "DBFS FTS incremental, Unicode and CJK search":
+    it "replaces a re-indexed document's postings so the old text no longer hits":
+        # @req REQ-WP07-001
+        var engine = FtsEngine.new()
+        engine.add_document(1, "alpha beta")
+        engine.add_document(2, "beta gamma")
+        # @capture(statistics): doc ids returned before and after re-indexing doc 1
+        step("Re-index document 1 with new text and query old and new terms")
+        engine.add_document(1, "delta epsilon")
+        expect(doc_ids(engine.search_keyword("alpha"))).to_equal([])
+        expect(doc_ids(engine.search_keyword("delta"))).to_equal([1])
+        expect(doc_ids(engine.search_keyword("beta"))).to_equal([2])
+        expect(engine.corpus_stats().document_count).to_equal(2)  # oracle: two live ids, replacement is not an extra document
+
+    it "matches decomposed uppercase CAFE+U+0301 against composed cafe-acute":
+        # @req REQ-WP07-002
+        var engine = FtsEngine.new()
+        engine.add_document(7, "Le " + composed_cafe() + " du coin")
+        engine.add_document(8, "plain cafe here")
+        # @capture(statistics): normalized token stream and provenance of the accent query
+        step("Tokenize both spellings and query with the decomposed uppercase form")
+        expect(fts_tokenize_raw(decomposed_cafe_upper())).to_equal([composed_cafe()])
+        expect(doc_ids(engine.search_keyword(decomposed_cafe_upper()))).to_equal([7])
+        expect(doc_ids(engine.search_keyword("cafe"))).to_equal([8])
+
+    it "segments CJK runs into searchable bigrams with exact provenance":
+        # @req REQ-WP07-003
+        var engine = FtsEngine.new()
+        engine.add_document(3, "東京大学で研究")
+        engine.add_document(4, "京都の大学")
+        # @capture(statistics): bigram token stream and doc ids for CJK queries
+        step("Tokenize a CJK run and a mixed Latin plus CJK string, then query")
+        expect(fts_tokenize_raw("東京大学")).to_equal(["東京", "京大", "大学"])
+        expect(fts_tokenize_raw("Simple言語")).to_equal(["simple", "言語"])
+        expect(doc_ids(engine.search_keyword("東京"))).to_equal([3])
+        expect(doc_ids(engine.search_keyword("京都"))).to_equal([4])
+
+    it "rejects an unrelated CJK query and keeps ASCII tokenization unchanged":
+        # @req REQ-WP07-003
+        var engine = FtsEngine.new()
+        engine.add_document(5, "東京大学")
+        # @capture(statistics): empty hit list for an absent bigram and the ASCII token stream
+        step("Query an absent bigram and tokenize punctuated ASCII text")
+        expect(doc_ids(engine.search_keyword("大阪"))).to_equal([])
+        expect(fts_tokenize_raw("Hello, fresh_12 World!")).to_equal(["hello", "fresh_12", "world"])
