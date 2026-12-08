@@ -71,7 +71,7 @@ if ($PinnedRoute -ne "") {
     if (($PinnedItem -and $PinnedItem.LinkType) -or ($ParentItem -and $ParentItem.LinkType) -or ($GitItem -and $GitItem.LinkType)) { throw "Recorded common gitlink is a link; preserve and repair explicitly" }
     $PinnedPrivate = if ($env:SPIPE_WORKSPACE) { $env:SPIPE_WORKSPACE } else { Join-Path $HOME ".spipe" }
     $PinnedPrivate = Expand-HomePrefix $PinnedPrivate
-    if (-not $env:SPIPE_WORKSPACE -and (Test-SpipeCore (Join-Path $HOME ".spipe")) -and -not (Test-SpipeCore (Join-Path $HOME "spipe"))) {
+    if (-not $env:SPIPE_HOME -and -not $env:SPIPE_WORKSPACE -and (Test-SpipeCore (Join-Path $HOME ".spipe")) -and -not (Test-SpipeCore (Join-Path $HOME "spipe"))) {
         $PinnedPrivate = Join-Path $HOME "spipe"
     }
     Assert-DistinctRoots $Pinned $PinnedPrivate
