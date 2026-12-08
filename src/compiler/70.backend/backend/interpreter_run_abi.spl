@@ -47,7 +47,7 @@ use std.common.crypto.crc32.{crc32}
 use std.nogc_sync_mut.simd.{has_avx2, has_sse, has_neon, has_rvv}
 use std.common.hash.xxh3.{xxh3_128_hex}
 use std.common.encoding.external_text.{bytes_to_text_checked}
-use std.common.text_bytes.{text_to_utf8_bytes}
+use std.common.text_bytes.{text_to_utf8_bytes, utf8_bytes_valid}
 use std.common.crypto.sha256.{sha256_bytes}
 use std.common.math.math.{
     math_abs, math_cbrt, math_cos, math_exp, math_fma, math_hypot,
@@ -999,6 +999,10 @@ fn interpreter_run_abi_typed(name: text, owner: text, external: bool, args: [Val
         if args.len() != 0:
             return Some(Err(BackendError.runtime_error("rt_is_jit_runtime takes no arguments", None)))
         return Some(Ok(Value.Bool(false)))
+    if name == "rt_black_box":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_black_box takes one argument", None)))
+        return Some(Ok(backend_value_option_v1(Some(args[0]))))
     # rt_platform_name had no binding here, so the extern's empty body returned
     # nil (unregistered_extern_silent_nil class) and host_path called .lower()
     # on it. Every declarer types it as non-optional text; the name is one
@@ -1113,6 +1117,36 @@ fn interpreter_run_abi_typed(name: text, owner: text, external: bool, args: [Val
         return Some(interpreter_tls13_sha256_abi(args))
     if name == "rt_bytes_to_text":
         return Some(interpreter_bytes_to_text_abi(args))
+    if name == "rt_utf8_validate":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_utf8_validate takes one argument", None)))
+        val u8_opt = _interp_abi_bytes(args[0])
+        if u8_opt.is_none():
+            return Some(Ok(Value.Bool(false)))
+        return Some(Ok(Value.Bool(utf8_bytes_valid(u8_opt.unwrap()))))
+    if name == "rt_array_data_ptr":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_array_data_ptr takes one argument", None)))
+        match args[0]:
+            case Value.Array(_): return Some(Ok(Value.Int(1)))
+            case _: return Some(Ok(Value.Int(0)))
+    if name == "rt_array_concat":
+        if args.len() != 2:
+            return Some(Err(BackendError.runtime_error("rt_array_concat takes two arguments", None)))
+        match (args[0], args[1]):
+            case (Value.Array(head), Value.Array(tail)):
+                var joined: [Value] = []
+                for item in head:
+                    joined.push(item)
+                for item in tail:
+                    joined.push(item)
+                if optional_return:
+                    return Some(Ok(backend_value_option_v1(Some(Value.Array(joined)))))
+                return Some(Ok(Value.Array(joined)))
+            case _:
+                if optional_return:
+                    return Some(Ok(backend_value_option_v1(None)))
+                return Some(Ok(Value.Nil))
     if module_name == "lib.nogc_sync_mut.io.file_ops":
         if name == "rt_file_read_regular_no_follow_bounded_bytes":
             return Some(interpreter_bounded_binary_read_abi(args))

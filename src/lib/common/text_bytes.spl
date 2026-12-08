@@ -7,6 +7,68 @@ extern fn rt_bytes_to_text(bytes: [u8]) -> text
 extern fn rt_byte_array_new(capacity: i64) -> [u8]?
 @unsafe(reason: "raw byte-array data pointer; contract: raw data pointer of the byte array, 0 when the buffer is invalid", capabilities: [ffi])
 extern fn rt_array_data_ptr(bytes: [u8]) -> i64
+@unsafe(reason: "raw runtime ABI for rt_atomic_int_new; contract: 0 means allocation failed", capabilities: [ffi])
+extern fn rt_atomic_int_new(initial: i64) -> i64
+@unsafe(reason: "raw runtime ABI for rt_atomic_int_free; contract: total handle teardown, no result", capabilities: [ffi])
+extern fn rt_atomic_int_free(handle: i64)
+
+var _text_bytes_runtime_mode: i64 = 0
+
+fn _text_bytes_is_pure_hir_interpreter() -> bool:
+    if _text_bytes_runtime_mode == 0:
+        val probe = unsafe(capabilities: [ffi]):
+            rt_atomic_int_new(0)
+        val is_hir = probe >= 2097152 and probe < 3145728
+        if probe != 0:
+            unsafe(capabilities: [ffi]):
+                rt_atomic_int_free(probe)
+        _text_bytes_runtime_mode = if is_hir: 2 else: 1
+    _text_bytes_runtime_mode == 2
+
+fn _utf8_bytes_valid_pure(bytes: [u8]) -> bool:
+    val n = bytes.len()
+    var i: i64 = 0
+    while i < n:
+        val b0 = bytes[i] as i64
+        if b0 < 0 or b0 > 255:
+            return false
+        if b0 < 0x80:
+            i = i + 1
+        elif b0 >= 0xC2 and b0 <= 0xDF:
+            if i + 1 >= n:
+                return false
+            val b1 = bytes[i + 1] as i64
+            if b1 < 0x80 or b1 > 0xBF:
+                return false
+            i = i + 2
+        elif b0 >= 0xE0 and b0 <= 0xEF:
+            if i + 2 >= n:
+                return false
+            val b1 = bytes[i + 1] as i64
+            val b2 = bytes[i + 2] as i64
+            if b1 < 0x80 or b1 > 0xBF or b2 < 0x80 or b2 > 0xBF:
+                return false
+            if b0 == 0xE0 and b1 < 0xA0:
+                return false
+            if b0 == 0xED and b1 >= 0xA0:
+                return false
+            i = i + 3
+        elif b0 >= 0xF0 and b0 <= 0xF4:
+            if i + 3 >= n:
+                return false
+            val b1 = bytes[i + 1] as i64
+            val b2 = bytes[i + 2] as i64
+            val b3 = bytes[i + 3] as i64
+            if b1 < 0x80 or b1 > 0xBF or b2 < 0x80 or b2 > 0xBF or b3 < 0x80 or b3 > 0xBF:
+                return false
+            if b0 == 0xF0 and b1 < 0x90:
+                return false
+            if b0 == 0xF4 and b1 > 0x8F:
+                return false
+            i = i + 4
+        else:
+            return false
+    true
 
 pub enum TextByteBufferError:
     NegativeCapacity
@@ -25,6 +87,8 @@ pub fn text_byte_buffer(capacity: Capacity) -> Result<[u8], TextByteBufferError>
     val bytes_opt = rt_byte_array_new(capacity.value)
     if bytes_opt == nil: return Err(TextByteBufferError.AllocationFailed)
     val bytes = bytes_opt.unwrap()
+    if _text_bytes_is_pure_hir_interpreter():
+        return Ok(bytes)
     val data_ptr = unsafe(capabilities: [ffi]):
         rt_array_data_ptr(bytes)
     if data_ptr == 0: return Err(TextByteBufferError.AllocationFailed)
@@ -81,6 +145,10 @@ pub fn text_byte_extraction_checked(expected_length: Length, bytes: [u8]) -> Res
     """
     if expected_length.value < 0: return Err(TextByteBufferError.NegativeCapacity)
     if expected_length.value > 9223372036854775767: return Err(TextByteBufferError.CapacityOverflow)
+    if _text_bytes_is_pure_hir_interpreter():
+        if bytes.len() != expected_length.value:
+            return Err(TextByteBufferError.AllocationFailed)
+        return Ok(bytes)
     val data_ptr = unsafe(capabilities: [ffi]):
         rt_array_data_ptr(bytes)
     if data_ptr == 0 or bytes.len() != expected_length.value:
@@ -116,6 +184,8 @@ pub fn utf8_bytes_valid(bytes: [u8]) -> bool:
     # same accessor, so an array whose storage they cannot read as plain bytes
     # (e.g. boxed u8 elements from the seed JIT splice) is refused here and the
     # caller falls back to the per-byte path; it is never misread as valid.
+    if _text_bytes_is_pure_hir_interpreter():
+        return _utf8_bytes_valid_pure(bytes)
     rt_utf8_validate(bytes)
 
 pub fn text_bytes_concat_checked(head: [u8], tail: [u8]) -> Result<[u8], TextByteBufferError>:
@@ -126,6 +196,13 @@ pub fn text_bytes_concat_checked(head: [u8], tail: [u8]) -> Result<[u8], TextByt
     """
     if tail.len() == 0: return Ok(head)
     if head.len() > 9223372036854775767 - tail.len(): return Err(TextByteBufferError.CapacityOverflow)
+    if _text_bytes_is_pure_hir_interpreter():
+        var out: [u8] = []
+        for b in head:
+            out.push(b)
+        for b in tail:
+            out.push(b)
+        return Ok(out)
     # A refused concat is nil. A non-nil result of the wrong length is also a
     # refusal: the exact length check stays in every lane.
     if val joined = rt_array_concat(head, tail):
