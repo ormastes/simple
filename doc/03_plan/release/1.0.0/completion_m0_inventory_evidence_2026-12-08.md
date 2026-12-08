@@ -1,0 +1,92 @@
+# M0 / A1: completion inventory evidence — 2026-12-08
+
+**Plan:** [December completion plan](simple_completion_plan_2026-12-08.md).
+**Evidence pin:** release/1.0.0 at ce6e61c0788aa8f13b93a0df5ebe89b17a1b73fc.
+**State:** partial. This is Git object and source inspection, not release qualification.
+
+## Reproducible inventory
+
+Enumerate Markdown blob IDs with `git ls-tree -r -z <revision> doc/01_research doc/03_plan`.
+Compare paths and blob IDs for each pair of snapshots. Count additions (new path),
+modifications (same path, changed blob), removals (missing path). A rename is
+an add/remove. Do not infer a creation date from first appearance in a snapshot.
+The supplied historical counts reproduce exactly.
+
+| End pin | Research add / modify / remove | Plans add / modify / remove |
+|---|---:|---:|
+| af2ccf6ea6f7 (September) | 121 / 2 / 0 | 184 / 53 / 0 |
+| bde473280a08 (October) | 85 / 11 / 0 | 214 / 26 / 0 |
+| c49d57cdb240 (November) | 54 / 2 / 0 | 197 / 18 / 0 |
+| 5942f0b5de97 (original December) | 34 / 2 / 5 | 159 / 27 / 52 |
+| ce6e61c0788 (synchronized) | 3 / 0 / 0 | 9 / 0 / 0 |
+
+Opening 79126c258229 → original review: 1,073 surviving added/modified paths.
+Opening → synchronized: 1,085 paths. The
+[SDN ledger](completion_path_inventory_2026-12-08.sdn) binds every surviving
+changed path to opening, original and synchronized blob IDs and first changed
+snapshot; 202 paths join by exact path to the
+[November audit](../../../09_report/november_2026_plan_research_audit_2026-12-06.md).
+The other 883 paths are explicitly unmapped/unverified, not classified as
+missing or implemented. The audit has 259 path rows total (57 are outside this
+surviving changed-path join); all 111 historical initiative rows are retained
+without creating duplicate tickets. Status distribution reproduces: 82 partial,
+13 active_dec, 12 implemented, 2 missing, 2 research_only.
+
+The audit Git date is separate from the snapshot pin. Authored document dates,
+accepted decision links, current owner, implementation/test references and
+latest receipts still require per-initiative review. Historical doc verdicts
+and deletion recommendations are not current authorization to remove files.
+
+## B1-01 / B1-07: updated source disposition
+
+The current source inspection detects real assertion calls and no
+`fail("TODO...` matches in these 19 named suites. Counts below are lexical
+`it "..."` headers and `expect(` calls, not observed executions. TODOs 418–431
+remain open until the actual installed-runner evidence is obtained.
+
+| Canonical suite (basename) | Scenario headers | Assertion calls |
+|---|---:|---:|
+| mir_lowering_types_negative_spec.spl | 7 | 20 |
+| mir_lowering_types_property_spec.spl | 5 | 14 |
+| mir_lowering_types_regression_spec.spl | 5 | 21 |
+| mir_lowering_types_stress_spec.spl | 6 | 22 |
+| mir_lowering_types_table_spec.spl | 11 | 73 |
+| dir_tldr_aspect_a1_contract_spec.spl | 7 | 14 |
+| dir_tldr_aspect_b3_join_point_facts_spec.spl | 5 | 12 |
+| dir_tldr_aspect_c1_invalidation_spec.spl | 7 | 10 |
+| dir_tldr_aspect_d1_scheduler_spec.spl | 8 | 17 |
+| dir_tldr_aspect_e1_aspect_model_spec.spl | 4 | 14 |
+| dir_tldr_aspect_f1_traversal_plugin_spec.spl | 5 | 13 |
+| dir_tldr_aspect_g1_plugin_identity_spec.spl | 5 | 10 |
+| dir_tldr_aspect_h1_fail_closed_gate_spec.spl | 4 | 6 |
+| dir_tldr_aspect_h2_determinism_spec.spl | 3 | 7 |
+| dir_tldr_aspect_h3_concurrency_spec.spl | 4 | 13 |
+| dir_tldr_aspect_h4_corruption_spec.spl | 4 | 7 |
+| dir_tldr_aspect_h5_plugin_allowlist_spec.spl | 4 | 9 |
+| dir_tldr_aspect_nfr_spec.spl | 7 | 11 |
+| dir_tldr_aspect_spec.spl | 12 | 19 |
+
+Locations: `test/01_unit/compiler/50.mir/` and
+`test/03_system/app/compiler/feature/`. Owners:
+[MIR expansion plan](../../compiler/mir_lowering_types_expansion_tests_2026-11-02.md)
+and [directory TLDR plan](../../agent_tasks/dir_tldr_aspect.md).
+B1-01 and B1-07 move from historical missing to partial (source present,
+execution unknown); neither is delivered. No new test, bug or feature ID was
+invented.
+
+## A2 runtime admission gap
+
+The Linux RC.76 SPK was downloaded from the published release and its checksum
+verified. The release manifest identifies Linux x86_64 as qualified Phase 1,
+source revision 7f9f9bc1d5a4fffc69c61d0f775f72b6f231f214, package SHA-256
+ee0cd57832eac2aadac077adc5a6bbb1ac530c5d77502de544dfd6b2abde7c61.
+Extracted ELF runtime SHA-256
+12bc11db493ed6fb9eaeb751da0df9ea994ec810af50982b7389719501e3d3a1;
+version output was `simple-bootstrap 1.0.0-rc.1`. The manifest and PHASE file
+agree this is bootstrap-only (Phase 1), not a self-hosted full CLI.
+The installed SDK paths did not contain a Linux `simple` executable.
+A local isolated Phase 2 LLVM build was started from the exact planning tree
+(afd525fe00b, identical source to ce6e61c0788); requested 24 jobs, host
+memory admission resolved 15. No installed-suite run has been claimed.
+A2, B1 qualification, dictionary ordering, checked-channel and whole-edition
+specification gates remain open.
