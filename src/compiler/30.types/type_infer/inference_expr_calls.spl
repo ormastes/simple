@@ -21,6 +21,95 @@ fn result_builtin_method_name(method_name: text) -> bool:
     members.contains(method_name)
 
 impl HmInferContext:
+    # E-OPTION-ARG (bug seed_interp_glob_evicts_selective_import_and_option_arg_unchecked_2026-12-08,
+    # gap 2 stage 1). A `T?` value passed straight to a non-optional parameter.
+    # The argument is checked in Check mode first, so a guarded local
+    # (`if not x.?: return`, `if x.?:`, `if val`, `is_none()` early return)
+    # is already narrowed to `T` and never reaches here; `??` and `.unwrap()`
+    # yield `T`. Classified only for argument shapes where an unguarded value
+    # is certain: an immutable local, or a call / method call result. A `var`
+    # local, a field or an index is never narrowed, so a guarded one would
+    # look unguarded; those keep the plain Mismatch. Only the TOP-LEVEL
+    # argument type is classified: `[text?]` into `[text]` stays a Mismatch.
+    me option_arg_shape_is_certain(arg_value: HirExpr) -> bool:
+        var sym_id = -1
+        match arg_value.kind:
+            case Var(symbol): sym_id = symbol.id
+            case NamedVar(symbol, _): sym_id = symbol.id
+            case Call(_, _, _): return true
+            case MethodCall(_, _, _, _): return true
+            case _: return false
+        val is_mutable = self.mutable_symbols.get(sym_id)
+        not (is_mutable.? and is_mutable.unwrap())
+
+    fn option_arg_callee_name(callee: HirExpr) -> text:
+        match callee.kind:
+            case NamedVar(_, name): name
+            case Var(symbol):
+                if self.symbol_names.contains_key(symbol.id): self.symbol_names[symbol.id] else: ""
+            case _: ""
+
+    fn option_arg_kind_tag(t: HirType) -> text:
+        match t.kind:
+            case Int(bits, signed):
+                val prefix = if signed: "i" else: "u"
+                "{prefix}{bits}"
+            case Float(bits): "f{bits}"
+            case HirTypeKind.Bool: "bool"
+            case HirTypeKind.Char: "char"
+            case Str: "text"
+            case Unit: "unit"
+            case Tuple(_): "tuple"
+            case Array(_, _): "array"
+            case Slice(_): "slice"
+            case Dict(_, _): "dict"
+            case Result(_, _): "result"
+            case Function(_, _, _): "fn"
+            case Named(sym, _): "named#{sym.id}"
+            case _: ""
+
+    me option_arg_message(found: HirType, declared: HirType, callee_name: text) -> text:
+        var found_name = self.nil_compare_type_name(found)
+        match found.kind:
+            case Optional(inner): found_name = self.nil_compare_type_name(self.resolve(inner)) + "?"
+            case _: pass
+        val where_ = if callee_name != "": " in call to `{callee_name}`" else: ""
+        val in_fn = if self.current_fn_name != "": " (in `{self.current_fn_name}`)" else: ""
+        "E-OPTION-ARG: optional value of type '{found_name}' passed to the non-optional parameter type '{self.nil_compare_type_name(declared)}'{where_}{in_fn} without a presence guard; guard it (`if val v = x`, `if not x.?: return`), supply a default with `??`, or declare the parameter optional"
+
+    me classify_option_arg_error(err: TypeInferError, expected_param: HirType, callee_name: text) -> TypeInferError:
+        match err:
+            case TypeInferError.Mismatch(declared, found, span):
+                val f = self.resolve(found)
+                val d = self.resolve(declared)
+                val p = self.resolve(expected_param)
+                val found_is_optional = match f.kind:
+                    case Optional(_): true
+                    case _: false
+                val param_tag = self.option_arg_kind_tag(p)
+                # `d` is the declared side of the reported mismatch; it is the
+                # parameter type itself only for a top-level mismatch.
+                if found_is_optional and param_tag != "" and self.option_arg_kind_tag(d) == param_tag:
+                    return TypeInferError.Other(self.option_arg_message(f, p, callee_name), span)
+                err
+            case _: err
+
+    me tag_option_arg_scalar_errors(err_mark: i64, arg_span: Span, callee_name: text):
+        """The scalar arm of _subsume_fallback reports `T?` into `i64`/`f64`/
+        `bool`/`char` itself and returns Ok. Mark the one reported on THIS
+        argument expression (same span) as E-OPTION-ARG; the same message at
+        a binding/field/assignment site is left at pass severity."""
+        val where_ = if callee_name != "": " in call to `{callee_name}`" else: ""
+        val in_fn = if self.current_fn_name != "": " (in `{self.current_fn_name}`)" else: ""
+        var k = err_mark
+        while k < self.errors.len():
+            match self.errors[k]:
+                case TypeInferError.Other(msg, sp):
+                    if msg.starts_with("optional value of type '") and sp.start == arg_span.start and sp.end == arg_span.end:
+                        self.errors[k] = TypeInferError.Other("E-OPTION-ARG{where_}{in_fn}: " + msg, sp)
+                case _: pass
+            k = k + 1
+
     me infer_function_call(callee: HirExpr, args: [HirCallArg], type_args: [HirType], span: Span) -> Result<HirType, TypeInferError>:
         match self.synthesize_expr(callee):
             case Ok(synthesized_callee):
@@ -46,15 +135,26 @@ impl HmInferContext:
                 val has_expected_params: bool = match resolved_callee.kind:
                     case HirTypeKind.Function(_, _, _): true
                     case _: false
+                val callee_name = self.option_arg_callee_name(callee)
                 var arg_types: [HirType] = []
                 var i = 0
                 for raw_arg in args:
                     val arg: HirCallArg = raw_arg
                     val arg_result = if has_expected_params and i < expected_params.len():
                         val expected_param: HirType = expected_params[i]
+                        val arg_span = arg.value.span
+                        val classify_option_arg = self.option_arg_shape_is_certain(arg.value)
+                        val err_mark = self.errors.len()
                         match self.check_expr(arg.value, expected_param):
-                            case Ok(_): Ok(expected_param)
-                            case Err(e): Err(e)
+                            case Ok(_):
+                                if classify_option_arg:
+                                    self.tag_option_arg_scalar_errors(err_mark, arg_span, callee_name)
+                                Ok(expected_param)
+                            case Err(e):
+                                if classify_option_arg:
+                                    Err(self.classify_option_arg_error(e, expected_param, callee_name))
+                                else:
+                                    Err(e)
                     else:
                         self.synthesize_expr(arg.value)
                     match arg_result:
