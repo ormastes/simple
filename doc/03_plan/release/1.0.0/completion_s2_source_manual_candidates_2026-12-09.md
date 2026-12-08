@@ -12,7 +12,7 @@ The existing guard covers 639 unique module/name pairs across 41 export-bearing 
 | HTTP1, limits and path security | 43 | 0 | 0 |
 | **Total** | **263** | **0** | **6** |
 
-The six parallel-tier candidates (14 distinct document/line sites) are `Bug`, `BugDatabase`, `BugSeverity`, `BugStatus`, `create_bug_database` and `load_bug_database`, all physically guarded in the synchronous bug module. The default-tier counterpart exists and those spellings occur in it. The [library guide](../../../07_guide/lib/database/simple_db.md) and linked candidate lines are review starting points, not proof that the synchronous and default variants share signatures or behavior. **257 rows have no candidate under this explicit search rule; all 263 remain unverified for normative coverage.** A zero means this search found no eligible lexical match, not that an API lacks documentation anywhere in the repository.
+The six parallel-tier candidates (14 distinct symbol/document/line matches across seven unique document/line sites) are `Bug`, `BugDatabase`, `BugSeverity`, `BugStatus`, `create_bug_database` and `load_bug_database`, all physically guarded in the synchronous bug module. The default-tier counterpart exists and those spellings occur in it. The [library guide](../../../07_guide/lib/database/simple_db.md) and linked candidate lines are review starting points, not proof that the synchronous and default variants share signatures or behavior. **257 rows have no candidate under this explicit search rule; all 263 remain unverified for normative coverage.** A zero means this search found no eligible lexical match, not that an API lacks documentation anywhere in the repository.
 
 ## Reproduction method
 
