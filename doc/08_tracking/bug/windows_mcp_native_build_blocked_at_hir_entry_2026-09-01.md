@@ -1,14 +1,7 @@
 # Windows: MCP native build reaches HIR entry, then aborts — MIR error count still unobtainable
 
 - **Filed:** 2026-09-01
-- **Status:** BLOCKED 2026-11-11 (lane p3-comp9; first triaged BLOCKED by lane boot16
-  same day) — verification requires the ~28-min entry-closure native build of
-  `src/app/mcp/main.spl`, forbidden in-lane; boot16 grant intact (re-recorded below).
-  Notably the separately-owned HIR-entry blocker is now FIXED
-  (`hir_register_imported_symbol_inner_self_bound_to_bool_2026-09-01`, comp7
-  2026-11-11; `mcp_native_build_hir_entry_env_get_nil_len_fatal_2026-09-01`), so the
-  granted run has a real chance of reaching MIR lowering and the first measurable
-  MIR error count. Header flipped from "OPEN".
+- **Status:** BLOCKED (Windows-only 32-worker CPU inflation; `sha1.spl:312` E1003 resolved; 2026-12-08 ARM64 audit) — verification requires Windows host / process-shared AST cache work; `7e1d7d0d05c` resolved `sha1.spl:312`.
 - **HEAD:** `da0122d819b` (detached), 18866 dirty paths in a shared worktree
 - **Seed:** `src/compiler_rust/target/release/simple.exe`,
   md5 `286f66b8615dce0e0da788f0550c4008` (carries the COFF `.refptr` ->
@@ -343,3 +336,10 @@ profiler at 32 vs 4 workers). Mitigation available today without code change:
 `--threads 4` (or a lower default worker count on Windows). The parse-thrash
 and repeat-walk costs above remain real but are second-order (~26s at 4
 workers). One run at 4 workers; the host load during it was not controlled.
+
+
+## 2026-12-08 — ARM64 Linux P3 audit (a3-6)
+
+- `src/lib/common/crypto/sha1.spl:312` (`_sha1_load_be_word`) E1003 is already fixed in-tree by commit `7e1d7d0d05c` (`val b0: i64 = (block.get(offset) ?? 0) as i64`, etc.).
+- Verified on ARM64 Linux: `sha1_spec.spl` `11/11 PASS`, `sha1_kat_spec.spl` `4/4 PASS`, `sha1_sha512_boundary_vectors_spec.spl` `8/8 PASS`, `sha1_x4_spec.spl` `6/6 PASS` (after fixing stale `std.crypto.sha1` -> `std.common.crypto.sha1` import for `sha1_x4_message`/`sha1_digest_to_hex`), and `SIMPLE_NATIVE_BUILD_RUST=1` compiled the `sha1` closure (`11/11`, 0 E1003 errors).
+- Remaining 32-worker CPU inflation on Windows (`main_dispatch.spl` 284-348s vs 42s at `--threads 4`) is Windows-specific; shard status set to `blocked`.

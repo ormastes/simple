@@ -432,3 +432,9 @@ group was checked name by name against its target module.
 
 Lower bound: `backend_screenshot_compare_spec` timed out at 120 s in the census. Its strict `test`
 run is listed in the verification log line of the shard.
+
+
+## 2026-12-08 — ARM64 Linux P3 audit (a3-6)
+
+- Source-verified `src/compiler_rust/compiler/src/interpreter_module/module_loader.rs:1295-1314` (`strict_use_enabled()` defaults OFF unless `SIMPLE_STRICT_USE=1`).
+- `UIEC_BIN=/home/yoon/dev/simple/bin/local/simple sh scripts/check/check-undefined-import-run-exit-code.shs`: `FAIL — 5 fixture(s) checked, defect(s): facade-reexport-undefined-exits-0`. Pure-Simple loader parity and 31-file census remain `open`.

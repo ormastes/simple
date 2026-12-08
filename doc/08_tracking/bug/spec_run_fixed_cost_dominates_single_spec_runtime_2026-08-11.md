@@ -295,3 +295,9 @@ so it is not in the table. The client adds **~2.4–2.9 s of CPU per invocation*
 - trimming the client's import closure (`test_runner_modes`, `sdn_wrapper`, `test_config`, ...).
 
 None of these is a contained, verifiable P3 change on this host. Status: **open**.
+
+
+## 2026-12-08 — ARM64 Linux P3 audit (a3-6)
+
+- Source-verified `src/lib/nogc_sync_mut/test_runner/test_runner_args.spl:437` still defaults `session_daemon = true`.
+- ARM64 Linux (`--mode=interpreter --no-session-daemon`): `test/fixtures/concurrency/conc_a_spec.spl` `1/1 PASS` (13ms internal duration, 1.57s wall). Daemon/client routing overhead remains an owner decision; stays `open`.

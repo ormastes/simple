@@ -38,3 +38,8 @@ Carry the defining module path on the lowered function (or swap
 - Next action: point the four sites at `body_diagnostic_file()` in the Rust
   seed, cargo rebuild, redeploy. No pure-Simple lane can change seed
   diagnostics.
+
+
+## 2026-12-08 — ARM64 Linux P3 audit (a3-6)
+
+- Source-verified `src/compiler_rust/compiler/src/hir/lower/expr/control.rs:1255,1369` and `stmt_lowering.rs:3877,4025` still pass `self.current_file.as_deref()` instead of `self.body_diagnostic_file()`. Remains `open` (Rust seed change + rebuild required).
