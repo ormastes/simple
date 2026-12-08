@@ -10895,6 +10895,14 @@ static int64_t _tls_write_runtime_bytes(RuntimeValue out_rv, const uint8_t *buf,
     return 1;
 }
 
+/* Scratch-scope entry points named by std.common.crypto.sha256's
+ * sha256_text. This runtime has no scope machinery: "no scope" (state 0,
+ * begin false) keeps sha256_text on its plain path. Same answers as the
+ * riscv64 core runtime's state_v1; begin refuses instead of pretending. */
+int64_t rt_transient_array_scope_state_v1(void) { return 0; }
+int8_t rt_transient_array_scope_begin(void) { return 0; }
+int8_t rt_transient_array_scope_end(void) { return 0; }
+
 RuntimeValue rt_tls13_sha256(RuntimeValue data_rv)
 {
     uint32_t data_len = 0;

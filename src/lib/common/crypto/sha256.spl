@@ -226,8 +226,106 @@ var _sha256_fallback_used: bool = false
 fn sha256_runtime_fallback_used() -> bool:
     _sha256_fallback_used
 
-@representation_boundary(kind: "ffi", reason: "validate the optional native UTF-8 provider's absent-array sentinel before dereferencing its byte vector", reviewers: ["ormastes", "codex"], capabilities: ["ffi"])
+# The UTF-8 widening and the digest array are scratch: outside a transient
+# scope the no-GC runtime never frees them, so every whole-text digest kept
+# 6 objects / ~9 KiB per 4 KiB hashed (native probe,
+# doc/08_tracking/bug/native_build_worker_rss_growth_tip_builder_2026-12-07.md §6).
+# The fast path runs in its own scratch scope and only eight scalar words of
+# the digest leave it; the hex text is built after the scope ends, so nothing
+# is promoted. Under a caller's scope, when no scope opens, on the first call
+# of the process (lazy tables stay persistent), and whenever the accelerator
+# does not answer 32 bytes, the plain path below runs unchanged.
+var _sha256_text_scratch_warm: bool = false
+
+# Declared here rather than imported from std.nogc_sync_mut.sffi: this module
+# is in freestanding kernel closures, which must define every extern a linked
+# module names. The baremetal runtimes answer "no scope" (state 0 / begin
+# false), which keeps them on the plain path.
+@unsafe(reason: "observe this thread's scratch scope; 0 = none, 2 = paused", capabilities: [ffi])
+extern fn rt_transient_array_scope_state_v1() -> i64
+@unsafe(reason: "open a scratch scope; false = none opened", capabilities: [ffi])
+extern fn rt_transient_array_scope_begin() -> bool
+@unsafe(reason: "free every unpromoted allocation of the scope", capabilities: [ffi])
+extern fn rt_transient_array_scope_end() -> bool
+
+@representation_boundary(kind: "ffi", reason: "observe this thread's scratch scope state", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn _sha256_scope_state() -> i64:
+    unsafe(capabilities: [ffi]):
+        rt_transient_array_scope_state_v1()
+
+@representation_boundary(kind: "ffi", reason: "open sha256_text's scratch scope", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn _sha256_scope_begin() -> bool:
+    unsafe(capabilities: [ffi]):
+        rt_transient_array_scope_begin()
+
+@representation_boundary(kind: "ffi", reason: "close sha256_text's scratch scope", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn _sha256_scope_end() -> bool:
+    unsafe(capabilities: [ffi]):
+        rt_transient_array_scope_end()
+
+@representation_boundary(kind: "ffi", reason: "validate the optional native UTF-8 provider's absent-array sentinel and the accelerator's digest width inside the scratch scope", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 pub fn sha256_text(data: text) -> text:
+    if not _sha256_text_scratch_warm:
+        val first = _sha256_text_plain(data)
+        if _sha256_scope_state() == 0:
+            _sha256_text_scratch_warm = true
+        return first
+    if _sha256_scope_state() != 0 or not _sha256_scope_begin():
+        return _sha256_text_plain(data)
+    # Eight big-endian 32-bit words of the digest: scalars, so they survive
+    # the scope end that frees `raw` and `digest`. Read inline: passing
+    # `digest` to a helper would hand it over by value eight times.
+    var h0: i64 = 0
+    var h1: i64 = 0
+    var h2: i64 = 0
+    var h3: i64 = 0
+    var h4: i64 = 0
+    var h5: i64 = 0
+    var h6: i64 = 0
+    var h7: i64 = 0
+    var ok = false
+    val raw: [u8] = text_to_utf8_bytes(data)
+    val provider_available = unsafe(capabilities: [ffi]):
+        raw != nil
+    if provider_available and raw.len() == data.byte_len():
+        var digest: [u8] = []
+        var digest_missing = false
+        unsafe(capabilities: [ffi]):
+            digest = rt_tls13_sha256(raw)
+            digest_missing = digest == nil
+        if not digest_missing and digest.len() == 32u64:
+            h0 = ((digest[0] as i64) << 24) | ((digest[1] as i64) << 16) | ((digest[2] as i64) << 8) | (digest[3] as i64)
+            h1 = ((digest[4] as i64) << 24) | ((digest[5] as i64) << 16) | ((digest[6] as i64) << 8) | (digest[7] as i64)
+            h2 = ((digest[8] as i64) << 24) | ((digest[9] as i64) << 16) | ((digest[10] as i64) << 8) | (digest[11] as i64)
+            h3 = ((digest[12] as i64) << 24) | ((digest[13] as i64) << 16) | ((digest[14] as i64) << 8) | (digest[15] as i64)
+            h4 = ((digest[16] as i64) << 24) | ((digest[17] as i64) << 16) | ((digest[18] as i64) << 8) | (digest[19] as i64)
+            h5 = ((digest[20] as i64) << 24) | ((digest[21] as i64) << 16) | ((digest[22] as i64) << 8) | (digest[23] as i64)
+            h6 = ((digest[24] as i64) << 24) | ((digest[25] as i64) << 16) | ((digest[26] as i64) << 8) | (digest[27] as i64)
+            h7 = ((digest[28] as i64) << 24) | ((digest[29] as i64) << 16) | ((digest[30] as i64) << 8) | (digest[31] as i64)
+            ok = true
+    val ended = _sha256_scope_end()
+    if ok and ended:
+        return _sha256_words32_hex(h0, h1, h2, h3, h4, h5, h6, h7)
+    _sha256_text_plain(data)
+
+# Lowercase hex of eight big-endian digest words; the same text
+# _sha256_digest_hex builds from the same 32 bytes.
+fn _sha256_words32_hex(h0: i64, h1: i64, h2: i64, h3: i64, h4: i64, h5: i64, h6: i64, h7: i64) -> text:
+    var out: [u8] = [0u8; 64]
+    var oi = 0
+    while oi < 32:
+        val wi = oi / 4
+        val word = if wi == 0: h0 else: (if wi == 1: h1 else: (if wi == 2: h2 else: (if wi == 3: h3 else: (if wi == 4: h4 else: (if wi == 5: h5 else: (if wi == 6: h6 else: h7))))))
+        val v = (word >> ((3 - (oi % 4)) * 8)) & 255
+        val hi = (v >> 4) & 15
+        val lo = v & 15
+        out[oi * 2] = (if hi < 10: 48 + hi else: 87 + hi).to_u8()
+        out[oi * 2 + 1] = (if lo < 10: 48 + lo else: 87 + lo).to_u8()
+        oi = oi + 1
+    bytes_to_text(out)
+
+@representation_boundary(kind: "ffi", reason: "validate the optional native UTF-8 provider's absent-array sentinel before dereferencing its byte vector", reviewers: ["ormastes", "codex"], capabilities: ["ffi"])
+fn _sha256_text_plain(data: text) -> text:
     val raw: [u8] = text_to_utf8_bytes(data)
     val provider_available = unsafe(capabilities: [ffi]):
         raw != nil
