@@ -613,3 +613,20 @@ cases stay on the strict existing path.
 Native targeted SSpec execution and the full CLI are unqualified. No
 seventh full bootstrap repair cycle is authorized by the bounded session
 guard; retain the admitted Stage 2 artifact for independent scoped tests.
+
+### Targeted native diagnostic terminal result (December 9 KST)
+
+The standalone fixture at source `3aa54ddae6d6a0b379679c38876d0ad2ffa2b4bc`
+used the admitted attempt-six compiler SHA-256
+`11634635f66634cc8f8f56a6a5667d63ddc17f98282b99c747e570e225c53464`.
+The entry closure contained 526 modules. The build reached native staging
+(32/526 modules in the last staging progress record) but the 1,800-second
+bound expired with exit **124**. There is no published probe or executed
+assertion. The full build log SHA-256 is
+`410595e30349d63a3a585d3c779f4bb1d9a7e2acd11fb5ee2e052b16912634fe`.
+The retained cache occupies approximately 578 MiB; it is not proof of
+completed native compilation. The log also contains fallback parsing
+messages for `compiler.common.gpu_target_metadata` (arrow-update diagnostic
+near a nullable return type); these are observed messages, not a diagnosed
+cause of the timeout or the original SDN failure. Keep this change in draft
+until actual regression execution, and do not begin another full bootstrap.
