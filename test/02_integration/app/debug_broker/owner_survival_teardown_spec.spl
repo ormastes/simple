@@ -5,10 +5,9 @@
 # kill-on-close). A broker owner spawned from that tool must survive. Emulated here with
 # `taskkill /F /T` on the still-running launcher. Was RED while the launcher used process_spawn_async (inherits the launcher tree);
 # GREEN with app.debug_broker.spawn.broker_spawn_owner (detached owner).
-# Windows-only: taskkill does not exist elsewhere, so the example is skipped on other hosts
-# (the POSIX detach path is covered by owner_survival_spec.spl, which kills nothing).
-use std.spec.{describe, it, expect, skip}
+use std.spec.{describe, it, expect}
 use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+use std.nogc_sync_mut.io.process_ops.{process_spawn_session, process_kill_tree, process_wait}
 use std.io_runtime.{host_os, cwd, file_write, file_exists, dir_remove_all, process_spawn_async, process_kill, thread_sleep, shell, env_get}
 use std.daemon_sdk.lock.{read_daemon_pid, is_daemon_running}
 use app.debug_broker.transport.{broker_config}
@@ -19,36 +18,43 @@ fn simple_bin() -> text:
     val e = env_get("SIMPLE_BIN") ?? ""
     if e != "":
         return e
-    val local = "{cwd()}/bin/simple.exe"
-    if file_exists(local):
-        return local
-    self_exe_path() ?? "bin/simple.exe"
-
-fn teardown_survival_body():
-    dir_remove_all(ROOT)
-    val cfg = broker_config(ROOT, "tear")
-    val fx = "test/02_integration/app/debug_broker/fixtures"
-    val launcher = process_spawn_async(simple_bin(), ["run", "{fx}/survival_launcher.spl", simple_bin(), "{fx}/survival_owner.spl", ROOT, "tear", "hold"])
-    expect(launcher > 0).to_equal(true)
-    var waited = 0
-    while waited < 600 and not file_exists(cfg.lock_path):
-        thread_sleep(100)
-        waited = waited + 1
-    expect(file_exists(cfg.lock_path)).to_equal(true)
-    val owner = read_daemon_pid(cfg.lock_path)
-    val killed = shell("taskkill //F //T //PID {launcher}")
-    expect(killed.exit_code).to_equal(0)
-    thread_sleep(3000)
-    val alive = is_daemon_running(cfg.lock_path)
-    file_write("{ROOT}/tear/stop", "1")
-    thread_sleep(500)
-    if is_daemon_running(cfg.lock_path):
-        process_kill(owner)
-    expect(alive).to_equal(true)
+    # repo-relative Windows binary first when on Windows, else the running binary.
+    if host_os() == "windows":
+        val local = "{cwd()}/bin/simple.exe"
+        if file_exists(local):
+            return local
+    self_exe_path() ?? "bin/simple"
 
 describe "debug broker owner survival under runner tree teardown":
-    if host_os() == "windows":
-        it "keeps the owner alive after the launcher's process tree is killed":
-            teardown_survival_body()
-    else:
-        skip("keeps the owner alive after the launcher's process tree is killed", "taskkill is Windows-only")
+    it "keeps the owner alive after the launcher's process tree is killed":
+        dir_remove_all(ROOT)
+        val cfg = broker_config(ROOT, "tear")
+        val fx = "test/02_integration/app/debug_broker/fixtures"
+        var launcher: i64 = -1
+        if host_os() == "windows":
+            launcher = process_spawn_async(simple_bin(), ["run", "{fx}/survival_launcher.spl", simple_bin(), "{fx}/survival_owner.spl", ROOT, "tear", "hold"])
+        else:
+            match process_spawn_session(simple_bin(), ["run", "{fx}/survival_launcher.spl", simple_bin(), "{fx}/survival_owner.spl", ROOT, "tear", "hold"]):
+                case Ok(pid): launcher = pid
+                case Err(e): expect("spawn failed: {e}").to_equal("")
+        expect(launcher > 0).to_equal(true)
+        var waited = 0
+        while waited < 600 and not file_exists(cfg.lock_path):
+            thread_sleep(100)
+            waited = waited + 1
+        expect(file_exists(cfg.lock_path)).to_equal(true)
+        val owner = read_daemon_pid(cfg.lock_path)
+        if host_os() == "windows":
+            val killed = shell("taskkill //F //T //PID {launcher}")
+            expect(killed.exit_code).to_equal(0)
+        else:
+            val tree_killed = process_kill_tree(launcher)
+            expect(tree_killed).to_equal(true)
+            val _reaped = process_wait(launcher, 5000)
+        thread_sleep(3000)
+        val alive = is_daemon_running(cfg.lock_path)
+        file_write("{ROOT}/tear/stop", "1")
+        thread_sleep(500)
+        if is_daemon_running(cfg.lock_path):
+            process_kill(owner)
+        expect(alive).to_equal(true)
