@@ -1,0 +1,131 @@
+# Purpose and audience: fast unit-scale prevention spec for explicit brace import
+# binding when the provider's first declaration is private `_is_decimal_digit`.
+# @req REQ-SSPEC-UNIT
+"""
+# HIR imports: private explicit brace list with first-decl `_is_decimal_digit` and hash collisions
+
+Pinned contract for `doc/08_tracking/bug/hir_unresolved_first_decl_is_decimal_digit_full_closure_2026-09-04.md`:
+- the provider surface's FIRST callable is private `fn _is_decimal_digit` (not `pub`),
+  matching `src/compiler/80.driver/driver_compile_vhdl_util.spl`;
+- a same-directory consumer imports all 18 explicit members via `resolve_import_list`
+  and every member binds cleanly with zero lowering errors;
+- exact hash-bucket collisions (`hash_text(key) & 4095`) in both the per-surface
+  name index and the completed-registration memo never drop any of the 18 members;
+- unimported provider functions remain unbound.
+"""
+
+# @tag:unit
+# @tag:compiler
+# @tag:hir
+# @tag:imports
+
+use std.spec
+use std.io_runtime.{hash_text}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.frontend.parser_types.{ParserImport, ImportItem}
+use compiler.frontend.parser_types_expr.{Type, TypeKind}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{ModuleSurface, ModuleSurfacesByName}
+use compiler.hir.hir_lowering.module_surface_types.{ModuleSurfaceCallable, ModuleSurfaceParam}
+
+val explicit_members = [
+    "_is_decimal_digit", "_is_decimal_literal", "_simple_decimal_to_i64",
+    "_simple_split_top_level", "_simple_find_top_level", "_simple_is_wrapped_parenthesized",
+    "_simple_vhdl_identifier", "_simple_param_vhdl_name",
+    "vhdl_text_list_contains", "_text_list_index",
+    "_simple_type_to_vhdl", "_simple_integer_width", "_simple_integer_type_for_width",
+    "_simple_implicit_width_type_error", "_simple_strip_return",
+    "_simple_enum_alias_type_name", "_simple_enum_alias_variants", "_simple_enum_alias_payloads"
+]
+
+fn make_callable(name: text, vis: Visibility, is_pub: bool) -> ModuleSurfaceCallable:
+    val bool_ty = Type(kind: TypeKind.Named("bool", []), span: Span.empty())
+    val text_ty = Type(kind: TypeKind.Named("text", []), span: Span.empty())
+    val p = ModuleSurfaceParam(
+        name: "ch", has_type_: true, type_: text_ty,
+        type_name: "text", array_element_name: "",
+        has_default: false, is_mutable: false, span: Span.empty()
+    )
+    ModuleSurfaceCallable(
+        name: name, type_params: [], params: [p],
+        has_return_type: true, return_type: bool_ty,
+        return_type_name: "bool", return_array_element_name: "",
+        visibility: vis, is_async: false, is_static: false,
+        is_public: is_pub, is_method: false, is_mutable: false,
+        is_const: false, is_kernel: false, is_extern: false,
+        span: Span.empty()
+    )
+
+fn build_util_surface(extra_colliders: [text]) -> ModuleSurface:
+    var s = ModuleSurface.empty("probe.driver.vhdl_util")
+    s.canonical_path = "probe/driver/vhdl_util.spl"
+    s.physical_index = 0
+    var names: [text] = []
+    var values: [ModuleSurfaceCallable] = []
+    for m in explicit_members:
+        names.push(m)
+        values.push(make_callable(m, Visibility.Private, false))
+    for extra in ["_extra_unimported_one", "_extra_unimported_two"]:
+        names.push(extra)
+        values.push(make_callable(extra, Visibility.Private, false))
+    for c in extra_colliders:
+        names.push(c)
+        values.push(make_callable(c, Visibility.Private, false))
+    s.callable_names = names
+    s.callable_values = values
+    s
+
+fn build_filler_surface(names: [text]) -> ModuleSurface:
+    var s = ModuleSurface.empty("probe.filler0")
+    s.canonical_path = "probe/filler0.spl"
+    s.physical_index = 1
+    var cnames: [text] = []
+    var cvalues: [ModuleSurfaceCallable] = []
+    for n in names:
+        cnames.push(n)
+        cvalues.push(make_callable(n, Visibility.Public, true))
+    s.callable_names = cnames
+    s.callable_values = cvalues
+    s
+
+describe "explicit 18-name private import list with first-decl _is_decimal_digit and bucket collisions":
+    it "binds all 18 private members and preserves precision":
+        # Precomputed hash-bucket colliders in mask 4095 for the per-surface
+        # name index ("0 0 F ...") and registration memo ("probe.filler0 ...").
+        val col1 = "col_635"
+        val col2 = "col_3177"
+        val f_col = "col_5897"
+        val u_surface = build_util_surface([col1, col2])
+        val f_surface = build_filler_surface([f_col, "filler_alpha", "filler_beta"])
+        val registry = ModuleSurfacesByName.from_parts(
+            [u_surface, f_surface],
+            {"probe.driver.vhdl_util": 0, "probe.filler0": 1},
+            ["probe.driver.vhdl_util", "probe.filler0"],
+            [0, 1]
+        ).unwrap()
+        val surf_gen = registry.generation.to_string()
+        expect(hash_text("{surf_gen} 0 F _is_decimal_digit") & 4095).to_equal(hash_text("{surf_gen} 0 F " + col1) & 4095)
+        expect(hash_text("{surf_gen} 0 F _simple_integer_width") & 4095).to_equal(hash_text("{surf_gen} 0 F " + col2) & 4095)
+        expect(hash_text("probe.driver.vhdl_util _is_decimal_digit _is_decimal_digit E") & 4095).to_equal(hash_text("probe.filler0 " + f_col) & 4095)
+
+        var lowering = hirlowering_for_module("probe/driver/vhdl_expr.spl", registry)
+        lowering.begin_module("probe/driver/vhdl_expr.spl")
+        var items: [ImportItem] = []
+        for m in explicit_members:
+            items.push(ImportItem(name: m, has_alias: false, alias: ""))
+        val filler_imp = ParserImport(module: "probe.filler0", items: [], is_lazy: false, span: Span.empty())
+        val explicit_imp = ParserImport(module: "probe.driver.vhdl_util", items: items, is_lazy: false, span: Span.empty())
+        lowering.resolve_import_list([filler_imp, explicit_imp], "probe/driver/vhdl_expr.spl", false)
+
+        var unrecovered = 0
+        for rec in lowering.diagnostic_recovered:
+            if not rec:
+                unrecovered = unrecovered + 1
+        expect(unrecovered).to_equal(0)
+        for m in explicit_members:
+            expect(lowering.symbols.lookup_or_invalid(m).is_valid()).to_equal(true)
+        expect(lowering.symbols.lookup_or_invalid("_extra_unimported_one").is_valid()).to_equal(false)
+        expect(lowering.symbols.lookup_or_invalid("_extra_unimported_two").is_valid()).to_equal(false)
+        expect(lowering.symbols.lookup_or_invalid(f_col).is_valid()).to_equal(true)

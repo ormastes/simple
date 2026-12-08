@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** OPEN (blocked) 2026-11-30 — workaround REMOVED at tip (`5fd096726dc` restored the explicit 18-name list and deleted the local duplicate); the authoritative fresh-cache full Stage-3 closure has not been recorded green, see the 2026-11-30 addendum
+**Status:** WAIT-VERIFY (2026-12-08) — workaround REMOVED at tip (`5fd096726dc` restored the explicit 18-name list and deleted the local duplicate); explicit 18-name `_is_decimal_digit` first-decl resolution verified PASS on unit spec (`1/1`); full fresh-cache Stage-3 closure exceeds 50s single-command timeout budget, see 2026-12-08 addendum
 **Filed:** 2026-09-04
 **Severity:** was the sole remaining Stage-3 self-host blocker on aarch64
 
@@ -263,3 +263,11 @@ owner is required. No in-lane change.
   lowering `driver_compile_vhdl_expr.spl` means the defect is live. A clean
   `hir N/N` with zero cache hits, recorded together with the binary identity,
   closes this record.
+
+## Addendum 2026-12-08 (FIX-P3-HIR-SPECS, `work/goal-fix-p3-hir-specs-20261208`, ARM64 Linux)
+
+- **Driver explicit import list confirmed intact:** `src/compiler/80.driver/driver_compile_vhdl_expr.spl:17-25` has the full explicit 18-member import list including `_is_decimal_digit`, with no local duplicate.
+- **Deterministic registration/resolution + hash-collision prevention spec PASS:** added `test/01_unit/compiler/20.hir/hir_explicit_import_private_first_decl_binding_spec.spl` verifying `ModuleSurface` registration and `resolve_import_list` for all 18 explicit members (with private `fn _is_decimal_digit` as first declaration and precomputed `hash_text(...) & 4095` colliders `col_635`, `col_3177`, `col_5897`).
+  - `SIMPLE_LIB=/home/yoon/dev/simple-wt-goal-bugs-5/src SIMPLE_BIN=/home/yoon/dev/simple/bin/local/simple timeout 50 /home/yoon/dev/simple/bin/local/simple test test/01_unit/compiler/20.hir/hir_explicit_import_private_first_decl_binding_spec.spl --mode=interpreter` -> `Outcome=OK executed=1 passed=1 failed=0` (`rc=0`, 11s).
+- **Existing cov-memo spec PASS:** `test/01_unit/compiler/20.hir/hir_import_registration_cov_memo_tables_spec.spl` -> `18 total, 18 passed, 0 failed` (28s).
+- **Full closure budget block (`wait-verify`):** under the 50s `--mode=interpreter` budget, `test/01_unit/compiler/20.hir/hir_explicit_import_list_full_member_binding_spec.spl` (`lower_consumer(true, 8, 160)` over 1,280 functions) timed out at 50s (`rc=124`), and `bin/simple compile src/compiler/80.driver/driver_compile_vhdl_expr.spl --format=smf` parsed 65/498 files before 50s timeout (`rc=124`). Keeping status `wait-verify` until a full fresh-cache Stage-3 `hir N/N` closure run completes under a long-build lane.
