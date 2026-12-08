@@ -4213,8 +4213,6 @@ impl Lowerer {
         }
     }
 
-    /// 1. Evaluate the sequence expression and store in a temp
-    /// 2. For each pattern element, create a let binding that indexes into the sequence
     /// A local with a function type (`val f = add1`, a destructured lambda,
     /// `var f: fn() -> i64`) cannot be overwritten by a scalar, text or
     /// tuple/collection value: a later `f()` would be an indirect call through
@@ -4279,6 +4277,8 @@ impl Lowerer {
         )))
     }
 
+    /// 1. Evaluate the sequence expression and store in a temp
+    /// 2. For each pattern element, create a let binding that indexes into the sequence
     fn lower_tuple_destructuring(
         &mut self,
         patterns: &[Pattern],
