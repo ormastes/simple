@@ -1,0 +1,264 @@
+# @req REQ-COMPILER-RESOURCE-002
+"""
+## Purpose and audience
+
+Purpose: prove todo 923 remaining MIR/BorrowChecker lowering slices:
+- `Name.open(...)` (MethodCall and StaticCall) lowers to `prefix + _open` with
+  `MirCallOrigin.Foreign`, marks the result as an owned resource, and auto-drops
+  with `prefix + _close` on scope exit.
+- Non-close wrapper methods lower to `prefix + _<method>(recv, ...)` with
+  `MirCallOrigin.Foreign`.
+- Shared `*R` / atomic `@R` resource bindings retain (`retain:` /
+  `rt_resource_rc_retain` / `rt_resource_arc_retain`), leave source live, and
+  release cleanly on drop/`.close()`; `sharing: none` and non-`thread_safe`
+  `@R` are rejected.
+- `BorrowChecker` rejects double `.close()` and use-after-`.close()` on
+  compiler-lowered MIR, and enforces inv-3 borrow pinning across foreign calls.
+
+## Operator workflow
+
+1. Run `bin/simple test test/01_unit/compiler/resource/resource_sffi_lowering_spec.spl`.
+2. Every scenario must pass.
+"""
+
+use std.spec
+use compiler.borrow.borrow_check.mod.{BorrowChecker}
+use compiler.mir.mir_data.*
+use compiler.mir.mir_instruction_kinds.*
+use compiler.mir.mir_instruction_support.{MirCallOrigin, MirSignature}
+use compiler.mir.mir_instruction_graph.{MirBody, MirBlock, MirInst}
+use compiler.mir.mir_instructions.{MirFunction}
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.hir.hir_definitions.{HirFunction, HirParam, HirBlock, HirStmt, HirStmtKind, HirExpr, HirExprKind, HirCallArg}
+use compiler.hir.hir_types.{HirModule, HirType, HirTypeKind, SymbolId, SymbolTable, SymbolKind, MethodResolution}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.common.attributes.{FunctionAttr}
+use compiler.frontend.resource_registry.*
+
+fn mk_span(line: i64) -> Span:
+    Span(start: 0, end: 0, line: line, col: 1, file: "synthetic", length: 0)
+
+fn i64_type() -> HirType:
+    HirType(kind: HirTypeKind.Int(64, true), span: mk_span(0))
+
+fn named_type(sym: SymbolId) -> HirType:
+    HirType(kind: HirTypeKind.Named(sym, []), span: mk_span(0))
+
+fn resource_type(sym: SymbolId) -> HirType:
+    HirType(kind: HirTypeKind.Isolated(named_type(sym)), span: mk_span(0))
+
+fn shared_resource_type(sym: SymbolId) -> HirType:
+    HirType(kind: HirTypeKind.Shared(named_type(sym)), span: mk_span(0))
+
+fn ptr_resource_type(sym: SymbolId) -> HirType:
+    HirType(kind: HirTypeKind.Ptr(named_type(sym), false), span: mk_span(0))
+
+fn var_read(sym: SymbolId, line: i64) -> HirExpr:
+    HirExpr(kind: HirExprKind.Var(sym), has_type_: true, type_: i64_type(), span: mk_span(line))
+
+fn int_lit(value: i64, line: i64) -> HirExpr:
+    HirExpr(kind: HirExprKind.IntLit(value, nil), has_type_: true, type_: i64_type(), span: mk_span(line))
+
+fn nil_expr() -> HirExpr:
+    HirExpr(kind: HirExprKind.NilLit, has_type_: true, type_: i64_type(), span: mk_span(0))
+
+fn resource_param(sym: SymbolId, res_sym: SymbolId) -> HirParam:
+    HirParam(symbol: sym, name: "a", type_: resource_type(res_sym), has_default: false, default: nil_expr(), span: mk_span(0), is_mutable: false)
+
+fn make_fn(params: [HirParam], body_stmts: [HirStmt], tail: HirExpr, fn_symbol_id: i64) -> HirFunction:
+    HirFunction(
+        symbol: SymbolId(id: fn_symbol_id),
+        name: "res_fn",
+        type_params: [],
+        params: params,
+        return_type: i64_type(),
+        body: HirBlock(stmts: body_stmts, has: true, value: tail, span: mk_span(1)),
+        effects: [],
+        visibility: Visibility.Public,
+        is_async: false,
+        is_static: false,
+        is_public: true,
+        is_method: false,
+        is_mutable: false,
+        is_const: false,
+        is_extern: false,
+        func_attr: FunctionAttr.default(),
+        has_suspension: false,
+        has_doc_comment: false,
+        doc_comment: "",
+        span: mk_span(1)
+    )
+
+fn declare_named_resource(name: text, meta: text) -> (SymbolTable, SymbolId):
+    resource_registry_reset()
+    resource_registry_declare(name, meta)
+    var table = SymbolTable.new()
+    val sym = table.define(name, SymbolKind.Struct, nil, mk_span(0), Visibility.Public, false, nil)
+    (table, sym)
+
+fn count_calls_to(fn_result: MirFunction, callee: text) -> i64:
+    var n = 0
+    for block in fn_result.blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case MirInstKind.Call(_, func_op, _):
+                    match func_op.kind:
+                        case MirOperandKind.Const(MirConstValue.Str(name), _):
+                            if name == callee:
+                                n = n + 1
+                        case _: ()
+                case _: ()
+    n
+
+fn count_foreign_calls_to(fn_result: MirFunction, callee: text) -> i64:
+    var n = 0
+    for block in fn_result.blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case MirInstKind.Call(_, func_op, _):
+                    match func_op.kind:
+                        case MirOperandKind.Const(MirConstValue.Str(name), _):
+                            if name == callee and func_op.call_origin == MirCallOrigin.Foreign:
+                                n = n + 1
+                        case _: ()
+                case _: ()
+    n
+
+fn count_drops(fn_result: MirFunction) -> i64:
+    var n = 0
+    for block in fn_result.blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case MirInstKind.Drop(_):
+                    n = n + 1
+                case _: ()
+    n
+
+describe "resource Name.open(...) and wrapper method MIR lowering":
+    it "lowers MethodCall File.open(...) to rt_io_file_open and auto-releases at scope exit":
+        step("Verify: File.open lowers to foreign open + automatic close/drop")
+        val (table, file_sym) = declare_named_resource("File", "prefix=rt_io_file;invalid=-1")
+        val local_sym = SymbolId(id: 20)
+        val open_recv = HirExpr(kind: HirExprKind.Var(file_sym), has_type_: false, type_: i64_type(), span: mk_span(10))
+        val arg0 = HirCallArg(has_name: false, name: "", value: int_lit(42, 10), span: mk_span(10))
+        val open_expr = HirExpr(kind: HirExprKind.MethodCall(open_recv, "open", [arg0], MethodResolution.Unresolved), has_type_: false, type_: i64_type(), span: mk_span(10))
+        val let_file = HirStmt(kind: HirStmtKind.Let(local_sym, nil, open_expr), span: mk_span(10))
+        val fn_ = make_fn([], [let_file], int_lit(0, 12), 5)
+        var lowering = MirLowering.new(table)
+        val fn_result = lowering.lower_function(fn_)
+        expect(lowering.errors.len()).to_equal(0)
+        expect(count_foreign_calls_to(fn_result, "rt_io_file_open")).to_equal(1)
+        expect(count_calls_to(fn_result, "rt_io_file_close")).to_equal(1)
+        expect(count_drops(fn_result)).to_equal(1)
+
+    it "lowers StaticCall Image.open(...) to rt_image_open and non-close wrapper width() to rt_image_width":
+        step("Verify: StaticCall open + instance wrapper method width()")
+        val (table, img_sym) = declare_named_resource("Image", "prefix=rt_image;invalid=0")
+        val local_sym = SymbolId(id: 21)
+        val w_sym = SymbolId(id: 22)
+        val open_expr = HirExpr(kind: HirExprKind.StaticCall(named_type(img_sym), "open", [HirCallArg(has_name: false, name: "", value: int_lit(7, 10), span: mk_span(10))], MethodResolution.StaticMethod(img_sym, img_sym)), has_type_: false, type_: i64_type(), span: mk_span(10))
+        val let_img = HirStmt(kind: HirStmtKind.Let(local_sym, nil, open_expr), span: mk_span(10))
+        val width_expr = HirExpr(kind: HirExprKind.MethodCall(var_read(local_sym, 11), "width", [], MethodResolution.Unresolved), has_type_: false, type_: i64_type(), span: mk_span(11))
+        val let_w = HirStmt(kind: HirStmtKind.Let(w_sym, nil, width_expr), span: mk_span(11))
+        val fn_ = make_fn([], [let_img, let_w], var_read(w_sym, 12), 6)
+        var lowering = MirLowering.new(table)
+        val fn_result = lowering.lower_function(fn_)
+        expect(lowering.errors.len()).to_equal(0)
+        expect(count_foreign_calls_to(fn_result, "rt_image_open")).to_equal(1)
+        expect(count_foreign_calls_to(fn_result, "rt_image_width")).to_equal(1)
+        expect(count_calls_to(fn_result, "rt_image_close")).to_equal(1)
+
+describe "BorrowChecker enforcement on lowered resource MIR":
+    it "rejects double close() via BorrowChecker":
+        step("Verify: second file.close() triggers BorrowChecker error")
+        val (table, file_sym) = declare_named_resource("File", "prefix=rt_io_file;invalid=-1")
+        val a_sym = SymbolId(id: 1)
+        val close1 = HirStmt(kind: HirStmtKind.Expr(HirExpr(kind: HirExprKind.MethodCall(var_read(a_sym, 10), "close", [], MethodResolution.Unresolved), has_type_: false, type_: i64_type(), span: mk_span(10))), span: mk_span(10))
+        val close2 = HirStmt(kind: HirStmtKind.Expr(HirExpr(kind: HirExprKind.MethodCall(var_read(a_sym, 11), "close", [], MethodResolution.Unresolved), has_type_: false, type_: i64_type(), span: mk_span(11))), span: mk_span(11))
+        val fn_ = make_fn([resource_param(a_sym, file_sym)], [close1, close2], int_lit(0, 12), 7)
+        var lowering = MirLowering.new(table)
+        val fn_result = lowering.lower_function(fn_)
+        var checker = BorrowChecker.create()
+        checker.check_function(MirBody.from_function(fn_result))
+        expect(checker.errors.len()).to_be_greater_than(0)
+
+    it "rejects use-after-close on wrapper method width() via BorrowChecker":
+        step("Verify: image.width() after image.close() triggers BorrowChecker error")
+        val (table, img_sym) = declare_named_resource("Image", "prefix=rt_image;invalid=0")
+        val a_sym = SymbolId(id: 1)
+        val w_sym = SymbolId(id: 2)
+        val close1 = HirStmt(kind: HirStmtKind.Expr(HirExpr(kind: HirExprKind.MethodCall(var_read(a_sym, 10), "close", [], MethodResolution.Unresolved), has_type_: false, type_: i64_type(), span: mk_span(10))), span: mk_span(10))
+        val width_expr = HirExpr(kind: HirExprKind.MethodCall(var_read(a_sym, 11), "width", [], MethodResolution.Unresolved), has_type_: false, type_: i64_type(), span: mk_span(11))
+        val let_w = HirStmt(kind: HirStmtKind.Let(w_sym, nil, width_expr), span: mk_span(11))
+        val fn_ = make_fn([resource_param(a_sym, img_sym)], [close1, let_w], int_lit(0, 12), 8)
+        var lowering = MirLowering.new(table)
+        val fn_result = lowering.lower_function(fn_)
+        var checker = BorrowChecker.create()
+        checker.check_function(MirBody.from_function(fn_result))
+        expect(checker.errors.len()).to_be_greater_than(0)
+
+describe "shared (*R) and atomic (@R) resource RC lowering":
+    it "retains with foreign retain hook for sharing: foreign and releases both owners":
+        step("Verify: CudaPrimaryContext *R lowers to retain + two releases")
+        val (table, ctx_sym) = declare_named_resource("CudaPrimaryContext", "prefix=rt_cuda_primary_ctx;retain=rt_cuda_primary_ctx_retain;release=rt_cuda_primary_ctx_release;sharing=foreign")
+        val ctx1_sym = SymbolId(id: 1)
+        val ctx2_sym = SymbolId(id: 2)
+        val let_ctx2 = HirStmt(kind: HirStmtKind.Let(ctx2_sym, shared_resource_type(ctx_sym), var_read(ctx1_sym, 10)), span: mk_span(10))
+        val fn_ = make_fn([resource_param(ctx1_sym, ctx_sym)], [let_ctx2], int_lit(0, 12), 9)
+        var lowering = MirLowering.new(table)
+        val fn_result = lowering.lower_function(fn_)
+        expect(lowering.errors.len()).to_equal(0)
+        expect(count_foreign_calls_to(fn_result, "rt_cuda_primary_ctx_retain")).to_equal(1)
+        expect(count_calls_to(fn_result, "rt_cuda_primary_ctx_release")).to_equal(2)
+
+    it "emits wrapper RC retain/release for sharing: wrapper (*AtomicCounter)":
+        step("Verify: AtomicCounter *R lowers to rt_resource_rc_retain + rt_resource_rc_release")
+        val (table, cnt_sym) = declare_named_resource("AtomicCounter", "prefix=rt_atomic_int;sharing=wrapper")
+        val c1_sym = SymbolId(id: 1)
+        val c2_sym = SymbolId(id: 2)
+        val let_c2 = HirStmt(kind: HirStmtKind.Let(c2_sym, ptr_resource_type(cnt_sym), var_read(c1_sym, 10)), span: mk_span(10))
+        val fn_ = make_fn([resource_param(c1_sym, cnt_sym)], [let_c2], int_lit(0, 12), 10)
+        var lowering = MirLowering.new(table)
+        val fn_result = lowering.lower_function(fn_)
+        expect(lowering.errors.len()).to_equal(0)
+        expect(count_foreign_calls_to(fn_result, "rt_resource_rc_retain")).to_equal(1)
+        expect(count_calls_to(fn_result, "rt_resource_rc_release")).to_equal(1)
+        expect(count_calls_to(fn_result, "rt_atomic_int_close")).to_equal(1)
+
+    it "emits atomic wrapper ARC retain/release when @R ownership is noted on thread_safe resource":
+        step("Verify: thread_safe @R uses rt_resource_arc_retain and rt_resource_arc_release")
+        val (table, cnt_sym) = declare_named_resource("AtomicCounter", "prefix=rt_atomic_int;sharing=wrapper;thread_safe=true")
+        resource_registry_note_ownership("AtomicCounter", "atomic")
+        val c1_sym = SymbolId(id: 1)
+        val c2_sym = SymbolId(id: 2)
+        val let_c2 = HirStmt(kind: HirStmtKind.Let(c2_sym, shared_resource_type(cnt_sym), var_read(c1_sym, 10)), span: mk_span(10))
+        val fn_ = make_fn([resource_param(c1_sym, cnt_sym)], [let_c2], int_lit(0, 12), 11)
+        var lowering = MirLowering.new(table)
+        val fn_result = lowering.lower_function(fn_)
+        expect(lowering.errors.len()).to_equal(0)
+        expect(count_foreign_calls_to(fn_result, "rt_resource_arc_retain")).to_equal(1)
+        expect(count_calls_to(fn_result, "rt_resource_arc_release")).to_equal(1)
+
+    it "rejects sharing (*R) when resource has sharing: none":
+        step("Verify: File with sharing: none rejects *File")
+        val (table, file_sym) = declare_named_resource("File", "prefix=rt_io_file;sharing=none")
+        val f1_sym = SymbolId(id: 1)
+        val f2_sym = SymbolId(id: 2)
+        val let_f2 = HirStmt(kind: HirStmtKind.Let(f2_sym, shared_resource_type(file_sym), var_read(f1_sym, 10)), span: mk_span(10))
+        val fn_ = make_fn([resource_param(f1_sym, file_sym)], [let_f2], int_lit(0, 12), 12)
+        var lowering = MirLowering.new(table)
+        val _fn_result = lowering.lower_function(fn_)
+        expect(lowering.errors.len()).to_be_greater_than(0)
+
+    it "rejects atomic (@R) when thread_safe is not true":
+        step("Verify: non-thread-safe @R raises lowering error")
+        val (table, cnt_sym) = declare_named_resource("NonThreadSafe", "prefix=rt_nts;sharing=wrapper;thread_safe=false")
+        resource_registry_note_ownership("NonThreadSafe", "atomic")
+        val c1_sym = SymbolId(id: 1)
+        val c2_sym = SymbolId(id: 2)
+        val let_c2 = HirStmt(kind: HirStmtKind.Let(c2_sym, shared_resource_type(cnt_sym), var_read(c1_sym, 10)), span: mk_span(10))
+        val fn_ = make_fn([resource_param(c1_sym, cnt_sym)], [let_c2], int_lit(0, 12), 13)
+        var lowering = MirLowering.new(table)
+        val _fn_result = lowering.lower_function(fn_)
+        expect(lowering.errors.len()).to_be_greater_than(0)

@@ -48,6 +48,7 @@ use compiler.backend.gpu_intrinsics.{is_gpu_intrinsic}
 use compiler.mir.mir_instruction_support.{GpuBarrierScope, GpuMemoryScope}
 use std.io_runtime.{env_get_opt}
 use compiler.common.value_access.{compiler_value_discriminant}
+use compiler.frontend.resource_registry.{resource_is_declared, resource_open_symbol, resource_method_symbol}
 
 # Raw tagged type-kind discriminant, routed through the canonical runtime
 # value-accessor owner (compiler.common.value_access); this module declares no
@@ -3460,6 +3461,70 @@ impl MirLowering:
         self.builder = b
         temp
 
+    me resource_receiver_name_v1(receiver: HirExpr) -> text:
+        val by_ty = self.resource_name_for_hir_type(receiver.type_)
+        if by_ty != "":
+            return by_ty
+        match receiver.kind:
+            case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
+                val loc = self.find_local(sym.id)
+                if loc.id >= 0 and self.local_hir_type_resource_state(loc.id) >= 1:
+                    return self.resource_name_for_local(loc.id)
+                ""
+            case _: ""
+
+    me lower_resource_open_call_v1(res_sym_id: i64, res_name: text, open_sym: text, args: [HirCallArg], span: Span) -> LocalId:
+        var lowered_args: [MirOperand] = []
+        var param_types: [MirType] = []
+        for arg in args:
+            val arg_local = self.lower_expr(arg.value)
+            lowered_args.push(mir_operand_copy(arg_local))
+            param_types.push(self.local_mir_type_of(arg_local) ?? MirType.i64())
+        val open_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str(open_sym),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+                params: param_types,
+                return_type: MirType.i64(),
+                is_variadic: false
+            )))
+        ), call_origin: MirCallOrigin.Foreign)
+        var b_open = self.builder
+        val call_dest = b_open.emit_call(open_fn, lowered_args, MirType.i64())
+        val dest = match call_dest:
+            case Some(d): d
+            case None: b_open.new_temp(MirType.i64())
+        self.builder = b_open
+        if res_sym_id >= 0:
+            val res_hir = HirType(
+                kind: HirTypeKind.Isolated(HirType(kind: HirTypeKind.Named(SymbolId(id: res_sym_id), []), span: span)),
+                span: span
+            )
+            self.remember_local_hir_type(dest.id, res_hir, 1, 1)
+        dest
+
+    me lower_resource_instance_method_v1(recv_local: LocalId, method_sym: text, args: [HirCallArg]) -> LocalId:
+        var call_args: [MirOperand] = [mir_operand_copy(recv_local)]
+        var param_types: [MirType] = [self.local_mir_type_of(recv_local) ?? MirType.i64()]
+        for arg in args:
+            val arg_local = self.lower_expr(arg.value)
+            call_args.push(mir_operand_copy(arg_local))
+            param_types.push(self.local_mir_type_of(arg_local) ?? MirType.i64())
+        val fn_op = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str(method_sym),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+                params: param_types,
+                return_type: MirType.i64(),
+                is_variadic: false
+            )))
+        ), call_origin: MirCallOrigin.Foreign)
+        var b_meth = self.builder
+        val call_dest = b_meth.emit_call(fn_op, call_args, MirType.i64())
+        val dest = match call_dest:
+            case Some(d): d
+            case None: b_meth.new_temp(MirType.i64())
+        self.builder = b_meth
+        dest
+
     me lower_method_call(receiver: HirExpr, method: text, args: [HirCallArg], resolution: MethodResolution, static_receiver_name_hint: text, static_receiver_symbol_hint: i64, bracket_slice: bool = false) -> LocalId:
         """Lower method call based on resolution.
 
@@ -3571,7 +3636,7 @@ impl MirLowering:
         # would just dead-end in the Unresolved arm's error path.
         if method == "close" and mir_expr_kind_is_place(receiver.kind):
             val close_recv_local = self.lower_expr(receiver)
-            if self.local_hir_type_resource_state(close_recv_local.id) == 1:
+            if self.local_hir_type_resource_state(close_recv_local.id) >= 1:
                 self.emit_resource_drop_with_release(close_recv_local)
                 self.consumed_resource_locals[close_recv_local.id] = true
                 var b_close_unit = self.builder
@@ -3656,6 +3721,35 @@ impl MirLowering:
                 static_receiver_name = mir_class_identity_raw(self.symbols, resolved_static_receiver_symbol)
         if mir_mc_trace_state == 1:
             eprint("[mir-method-call] static-owner method={method}\n")
+
+        # todo 923: lower `Name.open(...)` and non-close wrapper methods for declared `@sffi` resources.
+        if (resolution_is_unresolved or resolution_is_static_method) and method == "open":
+            var open_res_sym_id = resolved_static_receiver_symbol
+            var open_res_name = ""
+            if open_res_sym_id >= 0:
+                if val sres = self.symbols.get_symbol_raw(open_res_sym_id):
+                    open_res_name = sres.name
+            elif static_receiver_name != "" and resource_is_declared(static_receiver_name):
+                open_res_name = static_receiver_name
+            else:
+                match receiver.kind:
+                    case HirExprKind.Var(rsym) | HirExprKind.NamedVar(rsym, _):
+                        if val rs = self.symbols.get_symbol_raw(rsym.id):
+                            if resource_is_declared(rs.name):
+                                open_res_sym_id = rsym.id
+                                open_res_name = rs.name
+                    case _: ()
+            if open_res_name != "" and resource_is_declared(open_res_name):
+                val open_sym = resource_open_symbol(open_res_name)
+                if open_sym != "":
+                    return self.lower_resource_open_call_v1(open_res_sym_id, open_res_name, open_sym, args, receiver.span)
+        if (resolution_is_unresolved or resolution_is_instance_method) and method != "close" and static_receiver_name == "":
+            val inst_res_name = self.resource_receiver_name_v1(receiver)
+            if inst_res_name != "":
+                val method_sym = resource_method_symbol(inst_res_name, method)
+                if method_sym != "":
+                    val res_recv_local = self.lower_expr(receiver)
+                    return self.lower_resource_instance_method_v1(res_recv_local, method_sym, args)
 
         # Native entry lowering commonly has no MethodResolution, so probe
         # Option-like receivers once and reuse that local in the Unresolved

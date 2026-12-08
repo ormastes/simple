@@ -36,7 +36,7 @@ use compiler.mir.mir_lowering_types.{MirLowering, MirError, marker_map_without, 
 use compiler.mir.call_argument_slots_v1.{mir_call_argument_slots_v1}
 use compiler.mir._MirLowering.declaration_providers_v1.*
 use compiler.mir._MirLowering.resident_default_global_owner.*
-use compiler.frontend.resource_registry.{resource_is_declared, resource_release_symbol}
+use compiler.frontend.resource_registry.{resource_is_declared, resource_open_symbol, resource_release_symbol, resource_method_symbol, resource_sharing_mode, resource_retain_symbol, resource_wrapper_release_symbol, resource_is_thread_safe, resource_ownership_kind}
 use compiler.mir.mir_types.{LocalId, LocalKind, MirLocal, mir_type_probe_text}  # explicit: a glob is not an import-origin for surface projection
 use std.common.mcdc.model.{McdcSyntheticDecisionKeyV1, mcdc_authored_path_v1, mcdc_runtime_decision_id_v1, mcdc_synthetic_runtime_decision_id_v1, mcdc_path_in_instrumentation_scope}
 use compiler.semantics.rt_hal_tag.{rt_hal_compilation_requires_finalize}
@@ -816,25 +816,115 @@ impl MirLowering:
             case None:
                 false
 
-    fn resource_release_symbol_for_local(local_id: i64) -> text:
-        """todo 923 slice 1: the `@sffi(release: ...)` / `prefix + _close`
-        extern to run for a resource-owned local's Drop, or "" (fail closed)
-        when the local's type is not a declared resource or has no hook."""
-        val found = self.find_local_hir_type(local_id)
-        match found:
+    me resource_symbol_for_hir_type(t: HirType?) -> i64:
+        match t:
             case Some(ht):
                 match ht.kind:
-                    case HirTypeKind.Isolated(inner):
+                    case HirTypeKind.Isolated(inner) | HirTypeKind.Ptr(inner, _) | HirTypeKind.Shared(inner):
                         match inner.kind:
                             case HirTypeKind.Named(sym, _):
-                                val sym_info = self.symbols.get_symbol_raw(sym.id)
-                                if sym_info.?:
-                                    resource_release_symbol(sym_info.name)
-                                else:
-                                    ""
-                            case _: ""
-                    case _: ""
-            case None: ""
+                                val found = self.symbols.get_symbol_raw(sym.id)
+                                if found.? and resource_is_declared(found.name):
+                                    return sym.id
+                                -1
+                            case _: -1
+                    case _: -1
+            case None: -1
+
+    me resource_name_for_hir_type(t: HirType?) -> text:
+        val sym_id = self.resource_symbol_for_hir_type(t)
+        if sym_id < 0:
+            return ""
+        val found = self.symbols.get_symbol_raw(sym_id)
+        if found.?:
+            return found.name
+        ""
+
+    me resource_name_for_local(local_id: i64) -> text:
+        self.resource_name_for_hir_type(self.find_local_hir_type(local_id))
+
+    me mir_hir_type_resource_kind_direct(t: HirType) -> i64:
+        match t:
+            case HirType(kind, _):
+                match kind:
+                    case HirTypeKind.Isolated(inner):
+                        match inner:
+                            case HirType(inner_kind, _):
+                                match inner_kind:
+                                    case HirTypeKind.Named(sym, _):
+                                        if val found = self.symbols.get_symbol_raw(sym.id):
+                                            if resource_is_declared(found.name):
+                                                return 1
+                                    case _: ()
+                            case _: ()
+                        0
+                    case HirTypeKind.Ptr(inner, _) | HirTypeKind.Shared(inner):
+                        match inner:
+                            case HirType(inner_kind, _):
+                                match inner_kind:
+                                    case HirTypeKind.Named(sym, _):
+                                        if val found = self.symbols.get_symbol_raw(sym.id):
+                                            if resource_is_declared(found.name):
+                                                if resource_ownership_kind(found.name) == "atomic":
+                                                    return 3
+                                                return 2
+                                    case _: ()
+                            case _: ()
+                        0
+                    case _:
+                        0
+            case _:
+                0
+
+    me resource_release_symbol_for_local(local_id: i64) -> text:
+        """todo 923: the `@sffi(release: ...)` / `prefix + _close` or wrapper
+        RC release extern to run for a resource-owned local's Drop."""
+        val state = self.local_hir_type_resource_state(local_id)
+        if state == 0:
+            return ""
+        val res_name = self.resource_name_for_local(local_id)
+        if res_name == "":
+            return ""
+        if state == 1:
+            return resource_release_symbol(res_name)
+        val mode = resource_sharing_mode(res_name)
+        if mode == "foreign":
+            return resource_release_symbol(res_name)
+        if mode == "wrapper":
+            val is_atomic = state == 3 or resource_ownership_kind(res_name) == "atomic"
+            return resource_wrapper_release_symbol(is_atomic)
+        ""
+
+    me try_lower_shared_resource_let(init_local: LocalId, local: LocalId, let_type: HirType?, span: Span) -> bool:
+        if not self.mir_hir_type_is_shared_resource(let_type):
+            return false
+        val res_name = self.resource_name_for_hir_type(let_type)
+        val mode = resource_sharing_mode(res_name)
+        val is_atomic = resource_ownership_kind(res_name) == "atomic"
+        if mode == "none":
+            self.error_fatal("cannot share resource '" + res_name + "' with sharing: none", Some(span))
+            return true
+        if is_atomic and not resource_is_thread_safe(res_name):
+            self.error_fatal("cannot use atomic '@R' on non-thread-safe resource '" + res_name + "'", Some(span))
+            return true
+        val retain_sym = resource_retain_symbol(res_name, is_atomic)
+        if retain_sym != "":
+            var b_ret = self.builder
+            val retain_fn = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str(retain_sym),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+                    params: [MirType.i64()],
+                    return_type: MirType.unit(),
+                    is_variadic: false
+                )))
+            ), call_origin: MirCallOrigin.Foreign)
+            val _ = b_ret.emit_call(retain_fn, [mir_operand_copy(init_local)], MirType.unit())
+            self.builder = b_ret
+        val shared_state = if is_atomic: 3 else: 2
+        val shared_hir_type: HirType = let_type ?? HirType(kind: HirTypeKind.Error, span: span)
+        self.remember_local_hir_type(local.id, shared_hir_type, 2, shared_state)
+        self.resource_owned_locals.push(local)
+        true
 
     me emit_resource_drop_with_release(local: LocalId):
         """Call the resource's release hook, THEN MirInstKind.Drop the local.
@@ -2103,7 +2193,11 @@ impl MirLowering:
                         # is false, i.e. every pre-existing case).
                         val struct_sym = self.struct_value_syms.get(init_local.id)
                         val struct_move_hir_type = self.find_local_hir_type(init_local.id)
-                        val initializer_moves = self.ownership_assignment_requires_move(init_local, let_init.kind, span)
+                        val let_is_shared_resource = let_type_present and self.mir_hir_type_is_shared_resource(Some(let_type_value))
+                        val initializer_moves = if let_is_shared_resource:
+                            false
+                        else:
+                            self.ownership_assignment_requires_move(init_local, let_init.kind, span)
                         val struct_is_place_iso = struct_sym != None and initializer_moves
                         val initializer_is_short = self.ownership_assignment_is_short(init_local)
                         # Not only a syntactic place read: any initializer whose
@@ -2226,7 +2320,9 @@ impl MirLowering:
                                         case _: 2
                                 else:
                                     0
-                                if declared_isolation_state == 1:
+                                if let_is_shared_resource:
+                                    val _shared_handled = self.try_lower_shared_resource_let(init_local, local, Some(let_type_value), span)
+                                elif declared_isolation_state == 1:
                                     val declared_resource_state = if self.mir_hir_type_is_resource_direct(let_type_value): 1 else 0
                                     self.remember_local_hir_type(local.id, let_type_value, 1, declared_resource_state)
                                 elif found_init_hir_type.?:
@@ -2590,7 +2686,9 @@ impl MirLowering:
                                             case _: 2
                                     else:
                                         0
-                                    if declared_isolation_state == 1:
+                                    if type_ != None and self.mir_hir_type_is_shared_resource(type_):
+                                        val _shared_handled2 = self.try_lower_shared_resource_let(init_local, local, type_, span)
+                                    elif declared_isolation_state == 1:
                                         val declared_resource_state = if self.mir_hir_type_is_resource_direct(type_): 1 else 0
                                         self.remember_local_hir_type(local.id, type_, 1, declared_resource_state)
                                     elif found_init_hir_type.?:
