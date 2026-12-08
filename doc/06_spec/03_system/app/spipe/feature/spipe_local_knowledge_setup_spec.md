@@ -71,7 +71,22 @@ The isolated Linux shell fixture now targets canonical `~/spipe` and
 `~/.spipe/common`. It checks canonical routes, repeatability, conflicting
 content, explicit paths with spaces, same-root rejection, existing reversed
 layout compatibility, explicit invalid selection, recorded project pin
-precedence, and preservation of a dirty pinned checkout. Additional
+precedence, private-root separation/expansion, preservation of dirty and ignored content, and malformed/nested package identity rejection. Additional
 placeholder, symlink and migration-guard cases remain separate scenarios.
 The wrapper uses a minimal delegate and local Git repos, not an actual
 upstream SPipe installation. No native Windows run is claimed.
+
+Actual Linux exit-0 receipts: 14 full-route scenarios, two explicit home
+placeholder scenarios, one symlink scenario and four migration-guard
+scenarios (21 scenario observations in total). Full-route log SHA-256
+`5ec218b01b2f56cfa7c380a77be58b82fdf0fca6d32179afd3cf52db12837103`;
+placeholder/symlink/migration log SHA-256:
+`29dd3692dbc36453d2d9ea443b92fa2569f7e41aec91386ca078f003504bf60a`,
+`803820ed8f831307123a2ca1a04f9e0292990c3685b413214997cc436615d533`,
+`6e9f8df32c9730b1f9f9bc4c4263d01dedfa63de5229eddb57703951b4410b78`.
+The shell wrapper SHA-256 is
+`52f816c3d6f22e0bae347dcb974791e222ff0b2e6b8c5f11fdad1ea1a9817d86`;
+the fixture SHA-256 is
+`f094037203552464f876128576d24d565db984a59e82d8be8a58ddc0e5401395`.
+PowerShell changes are source-reviewed only; pwsh was unavailable on
+this host. No live home directory or repository submodule was modified.

@@ -12,12 +12,42 @@ function Expand-HomePrefix([string]$Value) {
     }
     return $Value
 }
-function Test-SpipeCore([string]$Path) {
+function Test-SpipeIdentity([string]$Path) {
     $Package = Join-Path $Path "package.json"
-    $Setup = Join-Path $Path "scripts/setup-local-knowledge.ps1"
-    return (Test-Path -LiteralPath $Package -PathType Leaf) -and
-        ((Get-Content -Raw -LiteralPath $Package) -match '"name"\s*:\s*"@simple-lang/spipe"') -and
-        (Test-Path -LiteralPath $Setup -PathType Leaf)
+    if (-not (Test-Path -LiteralPath $Package -PathType Leaf)) { return $false }
+    try {
+        $Raw = (Get-Content -Raw -LiteralPath $Package).Trim()
+        if (-not $Raw.StartsWith("{") -or -not $Raw.EndsWith("}")) { return $false }
+        $Parsed = ConvertFrom-Json -InputObject $Raw -ErrorAction Stop
+        $Names = @($Parsed.PSObject.Properties | Where-Object { $_.Name -ceq 'name' })
+        return ($Names.Count -eq 1) -and ($Names[0].Value -is [string]) -and ($Names[0].Value -ceq "@simple-lang/spipe")
+    } catch { return $false }
+}
+function Test-SpipeCore([string]$Path) {
+    return (Test-SpipeIdentity $Path) -and (Test-Path -LiteralPath (Join-Path $Path "scripts/setup-local-knowledge.ps1") -PathType Leaf)
+}
+function Get-PhysicalPath([string]$Path, [int]$Depth = 0) {
+    if ($Depth -ge 128) { throw "Physical path exceeds resolution bound" }
+    if (-not (Test-Path -LiteralPath $Path)) {
+        if (Get-Item -Force -LiteralPath $Path -ErrorAction SilentlyContinue) { throw "Unresolved physical path" }
+        $Full = [IO.Path]::GetFullPath($Path)
+        return Join-Path (Get-PhysicalPath (Split-Path $Full -Parent) ($Depth + 1)) (Split-Path $Full -Leaf)
+    }
+    $Item = Get-Item -Force -LiteralPath $Path
+    if ($Item.LinkType) {
+        $Target = @($Item.Target)[0]
+        if (-not [IO.Path]::IsPathRooted($Target)) { $Target = Join-Path $Item.Parent.FullName $Target }
+        return Get-PhysicalPath $Target ($Depth + 1)
+    }
+    if (-not $Item.PSIsContainer) { throw "Physical path is not a directory" }
+    if ($Item.Parent) { return Join-Path (Get-PhysicalPath $Item.Parent.FullName ($Depth + 1)) $Item.Name }
+    return $Item.FullName
+}
+function Assert-DistinctRoots([string]$Core, [string]$Private) {
+    $CorePhysical = (Get-PhysicalPath $Core).TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
+    $PrivatePhysical = (Get-PhysicalPath $Private).TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
+    if ($CorePhysical.StartsWith($PrivatePhysical, [StringComparison]::OrdinalIgnoreCase) -or $PrivatePhysical.StartsWith($CorePhysical, [StringComparison]::OrdinalIgnoreCase)) { throw "Core and private workspace must be separate physical roots" }
+    if (Test-SpipeIdentity $Private) { throw "Private workspace contains legacy core; migrate existing data explicitly" }
 }
 $PinnedRoute = ""
 $PinnedOid = ""
@@ -39,22 +69,41 @@ if ($PinnedRoute -ne "") {
     $ParentItem = Get-Item -Force -LiteralPath (Join-Path $Root ".spipe") -ErrorAction SilentlyContinue
     $GitItem = Get-Item -Force -LiteralPath (Join-Path $Pinned ".git") -ErrorAction SilentlyContinue
     if (($PinnedItem -and $PinnedItem.LinkType) -or ($ParentItem -and $ParentItem.LinkType) -or ($GitItem -and $GitItem.LinkType)) { throw "Recorded common gitlink is a link; preserve and repair explicitly" }
+    $PinnedPrivate = if ($env:SPIPE_WORKSPACE) { $env:SPIPE_WORKSPACE } else { Join-Path $HOME ".spipe" }
+    $PinnedPrivate = Expand-HomePrefix $PinnedPrivate
+    if (-not $env:SPIPE_WORKSPACE -and (Test-SpipeCore (Join-Path $HOME ".spipe")) -and -not (Test-SpipeCore (Join-Path $HOME "spipe"))) {
+        $PinnedPrivate = Join-Path $HOME "spipe"
+    }
+    Assert-DistinctRoots $Pinned $PinnedPrivate
+    $NeedsCheckout = $true
     if (Test-Path -LiteralPath (Join-Path $Pinned ".git")) {
         $Dirty = @(& git -C $Pinned status --porcelain=v1 --untracked-files=all)
         if ($LASTEXITCODE -ne 0 -or $Dirty.Count -ne 0) { throw "Recorded common checkout is dirty; preserve it before setup" }
+        $Current = (& git -C $Pinned rev-parse HEAD)
+        if ($LASTEXITCODE -ne 0) { throw "Cannot inspect recorded common checkout" }
+        if ($Current -eq $PinnedOid) { $NeedsCheckout = $false }
+        else {
+            $IncludingIgnored = @(& git -C $Pinned status --porcelain=v1 --untracked-files=all --ignored=matching)
+            if ($LASTEXITCODE -ne 0 -or $IncludingIgnored.Count -ne 0) { throw "Changing recorded common pin could overwrite ignored local content; preserve it" }
+        }
     }
-    & git -C $Root submodule update --init --checkout -- $PinnedRoute
-    if ($LASTEXITCODE -ne 0) { throw "Cannot initialize recorded common pin" }
+    if ($NeedsCheckout) {
+        & git -C $Root submodule update --init --checkout -- $PinnedRoute
+        if ($LASTEXITCODE -ne 0) { throw "Cannot initialize recorded common pin" }
+    }
     $Actual = (& git -C $Pinned rev-parse HEAD)
     if ($LASTEXITCODE -ne 0 -or $Actual -ne $PinnedOid -or -not (Test-SpipeCore $Pinned)) {
         throw "Recorded common pin or package identity is invalid"
     }
     $PreviousCore = $env:SPIPE_HOME
+    $PreviousWorkspace = $env:SPIPE_WORKSPACE
     try {
         $env:SPIPE_HOME = $Pinned
+        $env:SPIPE_WORKSPACE = $PinnedPrivate
         & (Join-Path $Pinned "scripts/setup-local-knowledge.ps1") -Mode project -Destination $Root -Organization $Organization -Project $Project -Yes:$Yes
     } finally {
         $env:SPIPE_HOME = $PreviousCore
+        $env:SPIPE_WORKSPACE = $PreviousWorkspace
     }
     return
 }
@@ -71,25 +120,7 @@ if (-not $env:SPIPE_HOME -and -not $env:SPIPE_WORKSPACE -and
 $PrivateRoute = Join-Path $PrivateHome "common"
 $CommonRoute = Join-Path $Root ".spipe/common"
 if (Test-SpipeCore $CommonHome) {
-    function Get-PhysicalPath([string]$Path) {
-        if (-not (Test-Path -LiteralPath $Path)) {
-            $Full = [IO.Path]::GetFullPath($Path)
-            return Join-Path (Get-PhysicalPath (Split-Path $Full -Parent)) (Split-Path $Full -Leaf)
-        }
-        $Item = Get-Item -Force -LiteralPath $Path
-        if ($Item.LinkType) {
-            $Target = @($Item.Target)[0]
-            if (-not [IO.Path]::IsPathRooted($Target)) { $Target = Join-Path $Item.Parent.FullName $Target }
-            return Get-PhysicalPath $Target
-        }
-        if ($Item.Parent) { return Join-Path (Get-PhysicalPath $Item.Parent.FullName) $Item.Name }
-        return $Item.FullName
-    }
-    $CorePhysical = (Get-PhysicalPath $CommonHome).TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
-    $PrivatePhysical = (Get-PhysicalPath $PrivateHome).TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
-    if ($CorePhysical.StartsWith($PrivatePhysical, [StringComparison]::OrdinalIgnoreCase) -or $PrivatePhysical.StartsWith($CorePhysical, [StringComparison]::OrdinalIgnoreCase)) { throw "Core and private workspace must be disjoint" }
-    $PrivatePackage = Join-Path $PrivateHome "package.json"
-    if ((Test-Path $PrivatePackage) -and ((Get-Content -Raw $PrivatePackage) -match '"name"\s*:\s*"@simple-lang/spipe"')) { throw "Private workspace contains legacy core; migrate existing data explicitly" }
+    Assert-DistinctRoots $CommonHome $PrivateHome
     foreach ($Route in @($PrivateRoute, $CommonRoute)) {
         $Target = if ($Route -eq $PrivateRoute) { $CommonHome } else { $PrivateRoute }
         New-Item -ItemType Directory -Force -Path (Split-Path $Route -Parent) | Out-Null

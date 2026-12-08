@@ -153,5 +153,10 @@ not expose an unimplemented command as working or assert a provider cache hit.
 The December 9 Simple wrapper uses canonical home defaults with existing
 reversed layout compatibility. Recorded Gitlinks are checked before global
 routes; dirty checkout, ambiguous pin or invalid package identity fails
-closed. The exact core path is forwarded to the pinned delegate. No live
+closed. A pin change also rejects ignored local content because checkout
+could replace it with a tracked path at the target commit. Core and private
+roots must be physically distinct before checkout or delegation; both
+expanded roots are forwarded. Package identity is parsed as a single
+top-level JSON object, not a nested string match. POSIX uses jq only in
+this bootstrap wrapper; PowerShell uses its native JSON parser. No live
 home migration or core installer publication is part of this change.

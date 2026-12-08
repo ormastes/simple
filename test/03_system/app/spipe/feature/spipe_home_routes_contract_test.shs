@@ -123,7 +123,7 @@ git -C "$FIXTURE/pinned-core" config user.name "SPipe Fixture"
 git -C "$FIXTURE/pinned-core" config user.email "fixture@example.invalid"
 mkdir -p "$FIXTURE/pinned-core/scripts"
 cp "$FIXTURE/home/spipe/package.json" "$FIXTURE/pinned-core/"
-printf '%s\n' '#!/bin/sh' 'printf "%s\n" pinned "$SPIPE_HOME" "$@" > "$HOME/pinned-delegate"' > "$FIXTURE/pinned-core/scripts/setup-local-knowledge.sh"
+printf '%s\n' '#!/bin/sh' 'printf "%s\n" pinned "$SPIPE_HOME" "$SPIPE_WORKSPACE" "$@" > "$HOME/pinned-delegate"' > "$FIXTURE/pinned-core/scripts/setup-local-knowledge.sh"
 git -C "$FIXTURE/pinned-core" add package.json scripts
 git -C "$FIXTURE/pinned-core" commit -qm fixture
 pin=$(git -C "$FIXTURE/pinned-core" rev-parse HEAD)
@@ -135,13 +135,25 @@ cp "$ROOT/scripts/setup-spipe-local.shs" "$FIXTURE/pinned-project/scripts/"
 GIT_ALLOW_PROTOCOL=file git -C "$FIXTURE/pinned-project" submodule add -q "$FIXTURE/pinned-core" .spipe/spipe
 git -C "$FIXTURE/pinned-project" add .
 git -C "$FIXTURE/pinned-project" commit -qm fixture
-HOME="$FIXTURE/home" SPIPE_HOME="$FIXTURE/home/spipe" SPIPE_WORKSPACE="$FIXTURE/home/.spipe" GIT_ALLOW_PROTOCOL=file sh "$FIXTURE/pinned-project/scripts/setup-spipe-local.shs" --project pinned --yes
+HOME="$FIXTURE/home" SPIPE_HOME="$FIXTURE/home/spipe" SPIPE_WORKSPACE='{home}/.spipe' GIT_ALLOW_PROTOCOL=file sh "$FIXTURE/pinned-project/scripts/setup-spipe-local.shs" --project pinned --yes
 test "$(git -C "$FIXTURE/pinned-project/.spipe/spipe" rev-parse HEAD)" = "$pin"
 test ! -e "$FIXTURE/pinned-project/.spipe/common"
 grep -Fqx pinned "$FIXTURE/home/pinned-delegate"
 grep -Fqx "$FIXTURE/pinned-project/.spipe/spipe" "$FIXTURE/home/pinned-delegate"
+grep -Fqx "$FIXTURE/home/.spipe" "$FIXTURE/home/pinned-delegate"
 SCENARIOS=$((SCENARIOS + 1))
 echo "PASS recorded-project-pin-precedes-home"
+env -u SPIPE_HOME -u SPIPE_WORKSPACE HOME="$FIXTURE/home" GIT_ALLOW_PROTOCOL=file sh "$FIXTURE/pinned-project/scripts/setup-spipe-local.shs" --project pinned-default --yes
+grep -Fqx "$FIXTURE/home/.spipe" "$FIXTURE/home/pinned-delegate"
+SCENARIOS=$((SCENARIOS + 1))
+echo "PASS pinned-default-private-root"
+cp "$FIXTURE/home/pinned-delegate" "$FIXTURE/prior-pinned"
+if HOME="$FIXTURE/home" SPIPE_WORKSPACE="$FIXTURE/pinned-project/.spipe/spipe/nested" GIT_ALLOW_PROTOCOL=file sh "$FIXTURE/pinned-project/scripts/setup-spipe-local.shs" --yes >"$FIXTURE/pinned-overlap.log" 2>&1; then exit 1; fi
+grep -Fq 'private workspace is inside core' "$FIXTURE/pinned-overlap.log"
+test ! -e "$FIXTURE/pinned-project/.spipe/spipe/nested"
+cmp "$FIXTURE/prior-pinned" "$FIXTURE/home/pinned-delegate"
+SCENARIOS=$((SCENARIOS + 1))
+echo "PASS pinned-private-overlap-rejected"
 printf '%s\n' '# local dirty content' >> "$FIXTURE/pinned-project/.spipe/spipe/scripts/setup-local-knowledge.sh"
 cp "$FIXTURE/home/pinned-delegate" "$FIXTURE/prior-delegate"
 if env -u SPIPE_HOME -u SPIPE_WORKSPACE HOME="$FIXTURE/home" GIT_ALLOW_PROTOCOL=file sh "$FIXTURE/pinned-project/scripts/setup-spipe-local.shs" --yes >"$FIXTURE/dirty-pin.log" 2>&1; then exit 1; fi
@@ -151,5 +163,53 @@ cmp "$FIXTURE/prior-delegate" "$FIXTURE/home/pinned-delegate"
 test "$(git -C "$FIXTURE/pinned-project/.spipe/spipe" rev-parse HEAD)" = "$pin"
 SCENARIOS=$((SCENARIOS + 1))
 echo "PASS preserve-dirty-project-common"
+
+# A clean-looking older revision can contain ignored local data that the
+# recorded revision tracks. Refuse the update before replacing that data.
+printf '%s\n' 'local-cache' > "$FIXTURE/pinned-core/.gitignore"
+git -C "$FIXTURE/pinned-core" add .gitignore
+git -C "$FIXTURE/pinned-core" commit -qm ignore-cache
+older=$(git -C "$FIXTURE/pinned-core" rev-parse HEAD)
+printf tracked > "$FIXTURE/pinned-core/local-cache"
+git -C "$FIXTURE/pinned-core" add -f local-cache
+git -C "$FIXTURE/pinned-core" commit -qm track-cache
+newer=$(git -C "$FIXTURE/pinned-core" rev-parse HEAD)
+git init -q "$FIXTURE/ignored-project"
+git -C "$FIXTURE/ignored-project" config user.name "SPipe Fixture"
+git -C "$FIXTURE/ignored-project" config user.email "fixture@example.invalid"
+mkdir -p "$FIXTURE/ignored-project/scripts" "$FIXTURE/ignored-project/.spipe"
+cp "$ROOT/scripts/setup-spipe-local.shs" "$FIXTURE/ignored-project/scripts/"
+GIT_ALLOW_PROTOCOL=file git -C "$FIXTURE/ignored-project" submodule add -q "$FIXTURE/pinned-core" .spipe/spipe
+git -C "$FIXTURE/ignored-project" add .
+git -C "$FIXTURE/ignored-project" commit -qm fixture
+test "$(git -C "$FIXTURE/ignored-project/.spipe/spipe" rev-parse HEAD)" = "$newer"
+git -C "$FIXTURE/ignored-project/.spipe/spipe" checkout -q --detach "$older"
+printf private > "$FIXTURE/ignored-project/.spipe/spipe/local-cache"
+test -z "$(git -C "$FIXTURE/ignored-project/.spipe/spipe" status --porcelain=v1 --untracked-files=all)"
+if env -u SPIPE_HOME -u SPIPE_WORKSPACE HOME="$FIXTURE/home" GIT_ALLOW_PROTOCOL=file sh "$FIXTURE/ignored-project/scripts/setup-spipe-local.shs" --yes >"$FIXTURE/ignored-pin.log" 2>&1; then exit 1; fi
+grep -Fq 'could overwrite ignored local content' "$FIXTURE/ignored-pin.log"
+test "$(cat "$FIXTURE/ignored-project/.spipe/spipe/local-cache")" = private
+test "$(git -C "$FIXTURE/ignored-project/.spipe/spipe" rev-parse HEAD)" = "$older"
+cmp "$FIXTURE/prior-delegate" "$FIXTURE/home/pinned-delegate"
+SCENARIOS=$((SCENARIOS + 1))
+echo "PASS preserve-ignored-content-before-pin-update"
+
+# A nested name or malformed JSON does not identify the package.
+mkdir -p "$FIXTURE/wrong-core/scripts" "$FIXTURE/wrong-project/scripts"
+cp "$FIXTURE/home/spipe/scripts/setup-local-knowledge.sh" "$FIXTURE/wrong-core/scripts/"
+cp "$ROOT/scripts/setup-spipe-local.shs" "$FIXTURE/wrong-project/scripts/"
+git init -q "$FIXTURE/wrong-project"
+printf '%s\n' '{"name":"other","nested":{"name":"@simple-lang/spipe"}}' > "$FIXTURE/wrong-core/package.json"
+if HOME="$FIXTURE/home" SPIPE_HOME="$FIXTURE/wrong-core" SPIPE_WORKSPACE="$FIXTURE/wrong-private" sh "$FIXTURE/wrong-project/scripts/setup-spipe-local.shs" --yes >"$FIXTURE/wrong-core.log" 2>&1; then exit 1; fi
+test ! -e "$FIXTURE/wrong-private"
+test ! -e "$FIXTURE/wrong-project/.spipe/common"
+SCENARIOS=$((SCENARIOS + 1))
+echo "PASS nested-package-name-rejected"
+printf '%s\n' '{"name":"@simple-lang/spipe"' > "$FIXTURE/wrong-core/package.json"
+if HOME="$FIXTURE/home" SPIPE_HOME="$FIXTURE/wrong-core" SPIPE_WORKSPACE="$FIXTURE/wrong-private" sh "$FIXTURE/wrong-project/scripts/setup-spipe-local.shs" --yes >"$FIXTURE/wrong-core.log" 2>&1; then exit 1; fi
+test ! -e "$FIXTURE/wrong-private"
+test ! -e "$FIXTURE/wrong-project/.spipe/common"
+SCENARIOS=$((SCENARIOS + 1))
+echo "PASS malformed-package-manifest-rejected"
 echo "scenarios=$SCENARIOS"
 echo "STATUS: PASS spipe-home-routes"

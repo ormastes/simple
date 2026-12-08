@@ -161,4 +161,4 @@ The September 29 wrapper used the reversed home defaults. December 9 updates
 the Simple wrappers: `SPIPE_HOME` selects core, `SPIPE_WORKSPACE` the
 private workspace, and unpinned projects link through `{home}/.spipe/common`.
 Existing reversed layouts remain discoverable without relocation. Recorded
-project gitlinks win and dirty or ambiguous pins are rejected without delegation.
+project gitlinks win and dirty, ambiguous or ignored-content-bearing changed pins are rejected without delegation. Both roots are independently resolved and checked for physical separation.

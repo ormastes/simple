@@ -46,7 +46,10 @@ Legacy project submodules remain compatibility routes with their pins intact.
 
 ## After cloning a project
 
-Run the host bootstrap:
+Run the host bootstrap. The POSIX pre-SDK wrapper requires Git and `jq`
+for strict package.json identity inspection; PowerShell uses its own JSON
+parser. This is a bootstrap host prerequisite, not an installed Simple
+runtime dependency.
 
 ```sh
 SPIPE_HOME="{home}/spipe" SPIPE_WORKSPACE="{home}/.spipe" sh scripts/setup-spipe-local.shs --project example-project
@@ -136,7 +139,9 @@ setup; runtime probes provide actual capability evidence.
 
 The Simple wrapper first honors recorded project Gitlinks at
 `.spipe/common`, `.spipe/spipe`, `.spipe/spipe_project` or direct `.spipe`;
-ambiguity, dirty checkout or an invalid pin fails closed. For unpinned
+ambiguity, dirty checkout, ignored local content before a pin change,
+an invalid pin or overlapping private root fails closed. Both selected
+roots are expanded, verified and forwarded to the pinned delegate. For unpinned
 projects explicit roots precede home discovery. Home defaults are
 `{home}/spipe` core and `{home}/.spipe` private; the old reversed pair is a
 compatibility fallback in place. The wider shared scope locator remains W1.
