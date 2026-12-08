@@ -43,44 +43,59 @@ var core_token_text_intern: {i64: text} = {}
 # which dies with it. Whoever ends a parse scope still calls
 # core_token_text_intern_reset() after ending it, so the global stops naming
 # freed storage before anything else runs.
-var core_token_text_intern_owner_scope: i64 = 0
+#
+# The owner is kept as a tag, key + 8589934592 (2^33). Every
+# valid key gives a tag in [2^32 + 1, 3 * 2^32 - 1], so tag 0 means "no
+# owner": the initial value, and also what an uninitialised (zeroed) global
+# reads as, so the first lookup always claims a fresh dictionary instead of
+# trusting whatever was allocating at module init. A key outside the valid
+# range never maps onto a recorded tag either. The offset is a literal at
+# every use, not a module val: where module init never runs a val reads 0,
+# and key 0 + 0 would then match tag 0 with no dictionary.
+#
+# Hot path (CoreLexer.char_slice): one owner read plus one compare against the
+# tag. The range check runs only on a mismatch, in claim, which always takes
+# a fresh dictionary (a matching tag was recorded by claim or reset, which
+# both store a dictionary first, so no nil check is needed).
+#
+# Known leak: a replaced dictionary is not freed. A process-owned (key 0) one
+# dropped when a scope or session starts lexing is never reclaimed, one table
+# per paused-scope lexing episode; see
+# doc/08_tracking/bug/parse_phase_rss_growth_2026-12-07.md.
+var core_token_text_intern_owner_tag: i64 = 0
 
 # Replace the dictionary under the current owner. Call after ending a scope or
 # session whose allocations it may hold. Mutating the old dictionary would
 # itself dereference released storage, so it is replaced, never cleared.
 fn core_token_text_intern_reset():
     core_token_text_intern = {}
-    core_token_text_intern_owner_scope = allocation_owner_key_v1()
+    val owner = allocation_owner_key_v1()
+    if allocation_owner_key_valid_v1(owner):
+        core_token_text_intern_owner_tag = owner + 8589934592
+    else:
+        core_token_text_intern_owner_tag = 0
 
-# True when the dictionary may be read and grown by the current owner, after
-# replacing it if another owner (or none) holds it. False, with nothing
-# touched, when the allocator reports no valid owner: the caller then skips
-# interning.
+# Slow path, after char_slice found the tag differs from the current owner:
+# take a fresh dictionary under the current owner and return true, or return
+# false with nothing touched when the allocator reports no valid owner (the
+# caller then skips interning).
 fn core_token_text_intern_claim_v1() -> bool:
     val owner = allocation_owner_key_v1()
     if not allocation_owner_key_valid_v1(owner):
         return false
-    var missing = false
-    unsafe:
-        missing = core_token_text_intern == nil
-    if missing or owner != core_token_text_intern_owner_scope:
-        core_token_text_intern = {}
-        core_token_text_intern_owner_scope = owner
+    core_token_text_intern = {}
+    core_token_text_intern_owner_tag = owner + 8589934592
     true
 
-# Observation for specs: the recorded owner key and the entry count. The count
-# is 0 when the recorded owner is no longer the allocating one: that
-# dictionary is not usable, and is not read.
+# Observation for specs: the recorded owner key (an out-of-range key when no
+# owner is recorded) and the entry count. The count is 0 when the recorded
+# owner is no longer the allocating one: that dictionary is not usable, and
+# is not read.
 fn core_token_text_intern_owner_scope_v1() -> i64:
-    core_token_text_intern_owner_scope
+    core_token_text_intern_owner_tag - 8589934592
 
 fn core_token_text_intern_size_v1() -> i64:
-    if core_token_text_intern_owner_scope != allocation_owner_key_v1():
-        return 0
-    var missing = false
-    unsafe:
-        missing = core_token_text_intern == nil
-    if missing:
+    if allocation_owner_key_v1() + 8589934592 != core_token_text_intern_owner_tag:
         return 0
     core_token_text_intern.len()
 
@@ -529,8 +544,9 @@ impl CoreLexer:
         # ponytail: intern short tokens only; widen if profiles show repeated
         # long lexemes are material to Stage4 memory.
         # The owner check runs on every interned lookup, so no lexer entry can
-        # reach a dictionary that an ended scope or session freed.
-        if span_len <= 128 and core_token_text_intern_claim_v1():
+        # reach a dictionary that an ended scope or session freed. Fast path:
+        # one owner read and one compare; claim runs only on a mismatch.
+        if span_len <= 128 and (allocation_owner_key_v1() + 8589934592 == core_token_text_intern_owner_tag or core_token_text_intern_claim_v1()):
             var hash = span_len + 17
             var hash_i = s
             while hash_i < e:

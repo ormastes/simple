@@ -2848,6 +2848,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_term_write",
     "rt_text_validate_utf8",
     "rt_transient_array_scope_identity_v1",
+    "rt_allocation_owner_identity_v1",
     "rt_transient_array_scope_state_v1",
     "spl_dlclose",
     "spl_dlopen",
