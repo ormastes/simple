@@ -185,6 +185,21 @@ fn _docx_rel_target(rels: [_DocxRelEntry], rid: text) -> text:
         i = i + 1
     ""
 
+fn _docx_toggle_on(run: text, tag: text) -> bool:
+    """Whether run property `<tag/>` / `<tag w:val=".."/>` switches its style
+    on. An explicit w:val of false/0/off (or none, for w:u) switches it off;
+    an absent w:val, or true/1/on/single/..., switches it on."""
+    if run.contains("<{tag}/>"):
+        return true
+    val s = _find_from(run, "<{tag} ", 0)
+    if s < 0:
+        return false
+    val e = _find_from(run, ">", s)
+    if e < 0:
+        return false
+    val v = _xml_attr(run.slice(s, e + 1), "w:val")
+    not (v == "false" or v == "0" or v == "off" or v == "none")
+
 fn _docx_runs_in(region: text) -> [TextSpan]:
     """Every <w:r> run's styled span within `region` (w:b -> Bold, w:i ->
     Italic; bold wins when both are set — the span model carries one style).
@@ -217,10 +232,16 @@ fn _docx_runs_in(region: text) -> [TextSpan]:
             if tag_end >= 0 and te > tag_end:
                 val content = _xml_unescape(run.slice(tag_end + 1, te))
                 var style = InlineStyle.Normal
-                if run.contains("<w:b/>") or run.contains("<w:b "):
+                if _docx_toggle_on(run, "w:b"):
                     style = InlineStyle.Bold
-                elif run.contains("<w:i/>") or run.contains("<w:i "):
+                elif _docx_toggle_on(run, "w:i"):
                     style = InlineStyle.Italic
+                elif _docx_toggle_on(run, "w:u"):
+                    style = InlineStyle.Underline
+                elif _docx_toggle_on(run, "w:strike"):
+                    style = InlineStyle.Strike
+                elif run.contains("w:val=\"InlineCode\""):
+                    style = InlineStyle.Code
                 spans.push(TextSpan(text: content, style: style, link_url: "", footnote_id: "", comment_id: "", revision_id: ""))
         else:
             val fr = _find_from(run, "<w:footnoteReference", 0)
@@ -250,7 +271,7 @@ struct _DocxSpansResult:
     revisions: [RevisionDef]
     next_id: i32
 
-fn _docx_para_spans(para_xml: text, rels: [_DocxRelEntry], start_id: i32) -> _DocxSpansResult:
+fn _docx_para_spans_in(para_xml: text, rels: [_DocxRelEntry], start_id: i32) -> _DocxSpansResult:
     """Every run in the paragraph as a styled span, resolving <w:hyperlink
     r:id="..."> wrappers to their external URL (via `rels`; unresolved ids
     degrade to a plain, non-linked span rather than failing),
@@ -308,6 +329,8 @@ fn _docx_para_spans(para_xml: text, rels: [_DocxRelEntry], start_id: i32) -> _Do
             val close_tag = if is_ins: "</w:ins>" else: "</w:del>"
             val mark_tag_end = _find_from(para_xml, ">", mark_start)
             if mark_tag_end < 0:
+                for sp in _docx_runs_in(para_xml.slice(marker, para_xml.byte_len())):
+                    spans.push(sp)
                 i = para_xml.len()
                 continue
             val open_tag = para_xml.slice(mark_start, mark_tag_end + 1)
@@ -315,12 +338,20 @@ fn _docx_para_spans(para_xml: text, rels: [_DocxRelEntry], start_id: i32) -> _Do
             val date_ = _xml_unescape(_xml_attr(open_tag, "w:date"))
             val mark_end = _find_from(para_xml, close_tag, mark_tag_end)
             if mark_end < 0:
-                i = para_xml.len()
+                # Unbalanced in this slice (a range that partially overlaps
+                # a comment range): drop the wrapper, keep scanning its runs.
+                i = mark_tag_end + 1
                 continue
             val inner = para_xml.slice(mark_tag_end + 1, mark_end)
             val rid = next_id.to_text()
             next_id = next_id + 1
-            for sp in _docx_runs_in(inner):
+            # The writer nests comment and hyperlink wrappers inside the
+            # revision wrapper, so the inner markup is parsed recursively.
+            # The outer revision id wins on every enclosed span, so a nested
+            # revision (a w:del inside a w:ins) is not listed: it would be an
+            # orphan RevisionDef no span refers to.
+            val nested = _docx_para_spans_in(inner, rels, next_id)
+            for sp in nested.spans:
                 spans.push(TextSpan(text: sp.text, style: sp.style, link_url: sp.link_url, footnote_id: sp.footnote_id, comment_id: sp.comment_id, revision_id: rid))
             var kind_ = "insert"
             if is_del:
@@ -331,17 +362,25 @@ fn _docx_para_spans(para_xml: text, rels: [_DocxRelEntry], start_id: i32) -> _Do
         if is_comment:
             val cs_tag_end = _find_from(para_xml, "/>", cs)
             if cs_tag_end < 0:
+                for sp in _docx_runs_in(para_xml.slice(marker, para_xml.byte_len())):
+                    spans.push(sp)
                 i = para_xml.len()
                 continue
             val cid = _xml_attr(para_xml.slice(cs, cs_tag_end + 2), "w:id")
             val range_end_tag = "<w:commentRangeEnd w:id=\"{cid}\"/>"
             val comment_end = _find_from(para_xml, range_end_tag, cs_tag_end)
             if comment_end < 0:
-                i = para_xml.len()
+                # Range ends outside this slice (partial overlap with a
+                # revision): drop the marker, keep scanning its runs.
+                i = cs_tag_end + 2
                 continue
             val inner = para_xml.slice(cs_tag_end + 2, comment_end)
-            for sp in _docx_runs_in(inner):
+            val nested = _docx_para_spans_in(inner, rels, next_id)
+            next_id = nested.next_id
+            for sp in nested.spans:
                 spans.push(TextSpan(text: sp.text, style: sp.style, link_url: sp.link_url, footnote_id: sp.footnote_id, comment_id: cid, revision_id: sp.revision_id))
+            for rd in nested.revisions:
+                revisions.push(rd)
             var after = comment_end + range_end_tag.len()
             val cr_run = _docx_comment_reference_run(cid)
             if after + cr_run.len() <= para_xml.len() and para_xml.slice(after, after + cr_run.len()) == cr_run:
@@ -350,8 +389,13 @@ fn _docx_para_spans(para_xml: text, rels: [_DocxRelEntry], start_id: i32) -> _Do
             continue
         val tag_end = _find_from(para_xml, ">", h)
         val hclose = _find_from(para_xml, "</w:hyperlink>", h)
-        if tag_end < 0 or hclose < 0:
+        if tag_end < 0:
+            for sp in _docx_runs_in(para_xml.slice(marker, para_xml.byte_len())):
+                spans.push(sp)
             i = para_xml.len()
+            continue
+        if hclose < 0:
+            i = tag_end + 1
             continue
         val attrs = para_xml.slice(h, tag_end)
         val url = _docx_rel_target(rels, _xml_attr(attrs, "r:id"))
@@ -359,9 +403,15 @@ fn _docx_para_spans(para_xml: text, rels: [_DocxRelEntry], start_id: i32) -> _Do
         for sp in _docx_runs_in(inner):
             spans.push(TextSpan(text: sp.text, style: sp.style, link_url: url, footnote_id: sp.footnote_id, comment_id: sp.comment_id, revision_id: sp.revision_id))
         i = hclose + 14
-    if spans.len() == 0:
-        spans.push(_span(""))
     _DocxSpansResult(spans: spans, revisions: revisions, next_id: next_id)
+
+fn _docx_para_spans(para_xml: text, rels: [_DocxRelEntry], start_id: i32) -> _DocxSpansResult:
+    """`_docx_para_spans_in` for a whole paragraph: an empty paragraph still
+    yields one empty span."""
+    val r = _docx_para_spans_in(para_xml, rels, start_id)
+    if r.spans.len() > 0:
+        return r
+    _DocxSpansResult(spans: [_span("")], revisions: r.revisions, next_id: r.next_id)
 
 fn _docx_para_text(para_xml: text, rels: [_DocxRelEntry]) -> text:
     """Concatenate every run's text within one paragraph. Revision ids are
@@ -1428,6 +1478,15 @@ fn _xml_attr_escape(s: text) -> text:
     """Escape for use inside a double-quoted XML attribute value."""
     _xml_escape_d(s).replace("\"", "&quot;")
 
+fn _docx_styled_run(style: InlineStyle, content: text) -> text:
+    match style:
+        case Bold: return "<w:r><w:rPr><w:b/></w:rPr>{content}</w:r>"
+        case Italic: return "<w:r><w:rPr><w:i/></w:rPr>{content}</w:r>"
+        case Underline: return "<w:r><w:rPr><w:u w:val=\"single\"/></w:rPr>{content}</w:r>"
+        case Strike: return "<w:r><w:rPr><w:strike/></w:rPr>{content}</w:r>"
+        case Code: return "<w:r><w:rPr><w:rStyle w:val=\"InlineCode\"/></w:rPr>{content}</w:r>"
+        case Normal: return "<w:r>{content}</w:r>"
+
 fn _docx_run(span: TextSpan, rels: _DocxRels, revisions: [RevisionDef]) -> _DocxBuildResult:
     """One <w:r> (or <w:hyperlink><w:r>...</w:r></w:hyperlink> when the span
     carries a link_url), styled runs unaffected by hyperlink-wrapping. A span
@@ -1454,10 +1513,6 @@ fn _docx_run(span: TextSpan, rels: _DocxRels, revisions: [RevisionDef]) -> _Docx
     whose revision_id doesn't resolve to a RevisionDef (dangling id) is
     written as an ordinary, unwrapped run — same defensive-empty-value
     contract as `revision_def_for`."""
-    if span.footnote_id != "":
-        val fid = _xml_attr_escape(span.footnote_id)
-        val fr_run = "<w:r><w:rPr><w:rStyle w:val=\"FootnoteReference\"/></w:rPr><w:footnoteReference w:id=\"{fid}\"/></w:r>"
-        return _DocxBuildResult(xml: fr_run, rels: rels)
     var rd = RevisionDef(id: "", author: "", kind: "", timestamp_text: "")
     if span.revision_id != "":
         rd = revision_def_for(revisions, span.revision_id)
@@ -1468,13 +1523,17 @@ fn _docx_run(span: TextSpan, rels: _DocxRels, revisions: [RevisionDef]) -> _Docx
     else:
         content = "<w:t xml:space=\"preserve\">{_xml_escape_d(span.text)}</w:t>"
     var run = ""
-    match span.style:
-        case Bold: run = "<w:r><w:rPr><w:b/></w:rPr>{content}</w:r>"
-        case Italic: run = "<w:r><w:rPr><w:i/></w:rPr>{content}</w:r>"
-        _: run = "<w:r>{content}</w:r>"
+    if span.footnote_id != "":
+        # The reference marker replaces the text run; it still takes the
+        # comment and revision wrapping below (its style and link are
+        # reported as `styled_footnote` by writer_save_as instead).
+        val fid = _xml_attr_escape(span.footnote_id)
+        run = "<w:r><w:rPr><w:rStyle w:val=\"FootnoteReference\"/></w:rPr><w:footnoteReference w:id=\"{fid}\"/></w:r>"
+    else:
+        run = _docx_styled_run(span.style, content)
     var xml = run
     var out_rels = rels
-    if span.link_url != "":
+    if span.link_url != "" and span.footnote_id == "":
         val added = _docx_rels_add_hyperlink(rels, span.link_url)
         xml = "<w:hyperlink r:id=\"{added.rid}\">{run}</w:hyperlink>"
         out_rels = added.rels
@@ -1615,6 +1674,7 @@ fn _docx_styles_xml() -> text:
     styles_out = "{styles_out}<w:style w:type=\"paragraph\" w:styleId=\"Quote\"><w:name w:val=\"Quote\"/><w:basedOn w:val=\"Normal\"/><w:pPr><w:ind w:left=\"720\"/></w:pPr><w:rPr><w:i/></w:rPr></w:style>"
     styles_out = "{styles_out}<w:style w:type=\"paragraph\" w:styleId=\"Code\"><w:name w:val=\"Code\"/><w:basedOn w:val=\"Normal\"/><w:pPr><w:shd w:val=\"clear\" w:fill=\"F5F5F5\"/></w:pPr><w:rPr><w:rFonts w:ascii=\"Courier New\" w:hAnsi=\"Courier New\" w:cs=\"Courier New\"/></w:rPr></w:style>"
     styles_out = "{styles_out}<w:style w:type=\"paragraph\" w:styleId=\"ListParagraph\"><w:name w:val=\"List Paragraph\"/></w:style>"
+    styles_out = "{styles_out}<w:style w:type=\"character\" w:styleId=\"InlineCode\"><w:name w:val=\"Inline Code\"/><w:rPr><w:rFonts w:ascii=\"Courier New\" w:hAnsi=\"Courier New\" w:cs=\"Courier New\"/></w:rPr></w:style>"
     "{styles_out}</w:styles>"
 
 fn _document_to_docx_bytes_core(doc: RichDocument, header_text: text, footer_text: text) -> [u8]:
