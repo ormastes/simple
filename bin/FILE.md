@@ -9,7 +9,9 @@ Executables, wrappers, and MCP server launchers.
 | `bb` | Bug tool |
 | `bug` | Bug report tool |
 | `caret` | LLM Caret launcher |
-| `cs` | Caret suite (multi-agent session view) |
+| `caret_suite` | Caret Suite unified multi-agent terminal & GUI workbench |
+| `caret_suite.cmd` | Windows Caret Suite wrapper |
+| `cs` | Caret suite (multi-agent session view, alias of `caret_suite`) |
 | `cs.cmd` | Windows caret-suite wrapper |
 | `devhub` | DevHub CLI launcher |
 | `gh` | `gh` shim — routes to the configured git backend (github passthrough, otherwise DevHub) |
