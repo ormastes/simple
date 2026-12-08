@@ -1,0 +1,529 @@
+# Simple Browser Production & Web Compatibility Qualification Policy Evaluator (v1)
+#
+# Fail-closed pure-Simple parser for `config/ui/browser_production_compat_policy_v1.sdn`
+# and deterministic gate evaluators for M0 baseline harness checks, Section 3a
+# Chrome motion comparison, Section 4 `perf_joint_compare_v1` paired regressions,
+# and Section 5 frozen-denominator release gates.
+
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded}
+
+pub val BROWSER_PROD_COMPAT_POLICY_SCHEMA_V1: text = "simple.browser-prod-compat-policy/v1"
+pub val BROWSER_PROD_COMPAT_POLICY_PATH_V1: text = "config/ui/browser_production_compat_policy_v1.sdn"
+
+val MAX_SAFE_MILLI_INPUT: i64 = 9000000000000
+val MAX_SAFE_BPS_INPUT: i64 = 900000000000000
+
+@allow(primitive_api)  # Policy summary scalar counts and threshold booleans
+pub struct BrowserProdCompatPolicySummaryV1:
+    ok: bool
+    error: text
+    schema: text
+    owner_count: i64
+    p0_owner_count: i64
+    market_count: i64
+    rtl_market_count: i64
+    milestone_count: i64
+    verdict_count: i64
+    planned_sites_target: i64
+    planned_pages_target: i64
+    planned_journeys_target: i64
+    frame_4k_p95_budget_ms_tenths: i64
+    paired_perf_blocks_min: i64
+    perf_joint_sum_ceiling_milli: i64
+    min_loop_periods: i64
+    max_dynamic_mask_pct: i64
+    primary_content_mask_allowed: bool
+    overall_usable_min_bps: i64
+    market_usable_min_bps: i64
+    market_journey_min_bps: i64
+    soak_navigations_min: i64
+    qualifying_consecutive_runs_min: i64
+
+fn _error_summary(reason: text, schema: text) -> BrowserProdCompatPolicySummaryV1:
+    BrowserProdCompatPolicySummaryV1(
+        ok: false,
+        error: reason,
+        schema: schema,
+        owner_count: 0,
+        p0_owner_count: 0,
+        market_count: 0,
+        rtl_market_count: 0,
+        milestone_count: 0,
+        verdict_count: 0,
+        planned_sites_target: 0,
+        planned_pages_target: 0,
+        planned_journeys_target: 0,
+        frame_4k_p95_budget_ms_tenths: 0,
+        paired_perf_blocks_min: 0,
+        perf_joint_sum_ceiling_milli: 0,
+        min_loop_periods: 0,
+        max_dynamic_mask_pct: 0,
+        primary_content_mask_allowed: true,
+        overall_usable_min_bps: 0,
+        market_usable_min_bps: 0,
+        market_journey_min_bps: 0,
+        soak_navigations_min: 0,
+        qualifying_consecutive_runs_min: 0
+    )
+
+fn _strip_quotes(raw: text) -> text:
+    val t = raw.trim()
+    val blen = t.byte_len()
+    if blen >= 2 and t.starts_with("\"") and t.ends_with("\""):
+        return t.slice(1, blen - 1)
+    t
+
+fn _parse_strict_nonneg_i64(raw: text) -> i64:
+    val t = raw.trim()
+    val blen = t.byte_len()
+    if blen == 0 or blen > 18:
+        return -1
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < blen:
+        val ch = t.slice(i, i + 1)
+        val digit = match ch:
+            "0": 0
+            "1": 1
+            "2": 2
+            "3": 3
+            "4": 4
+            "5": 5
+            "6": 6
+            "7": 7
+            "8": 8
+            "9": 9
+            _: -1
+        if digit < 0:
+            return -1
+        acc = acc * 10 + digit
+        i = i + 1
+    acc
+
+fn _parse_strict_bool(raw: text) -> (bool, bool):
+    val t = raw.trim()
+    if t == "true":
+        return (true, true)
+    if t == "false":
+        return (true, false)
+    (false, false)
+
+fn _contains_text(items: [text], needle: text) -> bool:
+    for item in items:
+        if item == needle:
+            return true
+    false
+
+fn _verdict_semantics_valid(code: text, as_pass: bool, in_planned: bool, in_comparable: bool) -> bool:
+    if not in_planned:
+        return false
+    if code == "PASS":
+        return as_pass and in_comparable
+    if code == "ENGINE_FAIL" or code == "CRASH" or code == "TIMEOUT" or code == "REFERENCE_DISAGREEMENT":
+        return (not as_pass) and in_comparable
+    if code == "ENV_BLOCKED" or code == "LIVE_ACCESS_RESTRICTED" or code == "EXPECTED_UNSUPPORTED":
+        return (not as_pass) and (not in_comparable)
+    false
+
+# Parse and fail-closed validate `simple.browser-prod-compat-policy/v1` SDN text.
+pub fn parse_browser_prod_compat_policy_sdn_v1(raw: text) -> BrowserProdCompatPolicySummaryV1:
+    """Parse and validate browser production compatibility policy SDN text."""
+    var schema = ""
+    var planned_sites_target: i64 = -1
+    var planned_pages_target: i64 = -1
+    var planned_journeys_target: i64 = -1
+    var frame_4k_p95_budget_ms_tenths: i64 = -1
+    var paired_perf_blocks_min: i64 = -1
+    var perf_joint_sum_ceiling_milli: i64 = -1
+    var min_loop_periods: i64 = -1
+    var max_dynamic_mask_pct: i64 = -1
+    var primary_mask_seen = false
+    var primary_content_mask_allowed = true
+    var overall_usable_min_bps: i64 = -1
+    var market_usable_min_bps: i64 = -1
+    var market_journey_min_bps: i64 = -1
+    var soak_navigations_min: i64 = -1
+    var qualifying_consecutive_runs_min: i64 = -1
+
+    var active_table = ""
+    var owner_count: i64 = 0
+    var p0_owner_count: i64 = 0
+    var market_count: i64 = 0
+    var rtl_market_count: i64 = 0
+    var milestone_count: i64 = 0
+    var verdict_count: i64 = 0
+    var seen_keys: [text] = []
+    var owner_ids: [text] = []
+    var market_ids: [text] = []
+    var milestone_ids: [text] = []
+    var verdict_ids: [text] = []
+
+    val normalized = raw.replace("\r\n", "\n")
+    for raw_line in normalized.split("\n"):
+        val trimmed = raw_line.trim()
+        if trimmed == "" or trimmed.starts_with("#"):
+            continue
+        if trimmed == "feature_owners |domain_id, priority, carbon_pack, source_owner, req_id|":
+            active_table = "feature_owners"
+            continue
+        if trimmed == "launch_markets |market_id, country, primary_locale, script_direction, min_sites|":
+            active_table = "launch_markets"
+            continue
+        if trimmed == "milestones |milestone_id, sites, pages, journeys, gate_mode|":
+            active_table = "milestones"
+            continue
+        if trimmed == "run_verdicts |verdict_code, counts_as_pass, counts_in_planned_denominator, counts_in_comparable_denominator|":
+            active_table = "run_verdicts"
+            continue
+        if (trimmed.starts_with("feature_owners |") or trimmed.starts_with("launch_markets |") or
+                trimmed.starts_with("milestones |") or trimmed.starts_with("run_verdicts |")):
+            return _error_summary("unexpected table header signature", schema)
+
+        val is_indented = raw_line.starts_with(" ") or raw_line.starts_with("\t")
+        if active_table != "" and is_indented:
+            val cols = trimmed.split(",")
+            if active_table == "feature_owners":
+                if cols.len() != 5:
+                    return _error_summary("malformed feature_owners row", schema)
+                val id = cols[0].trim()
+                val prio = cols[1].trim()
+                val pack = cols[2].trim()
+                val owner = cols[3].trim()
+                val req_id = cols[4].trim()
+                if id == "" or prio == "" or pack == "" or owner == "" or req_id == "":
+                    return _error_summary("empty field in feature_owners row", schema)
+                if _contains_text(owner_ids, id):
+                    return _error_summary("duplicate feature_owners id: {id}", schema)
+                if prio != "P0" and prio != "P1":
+                    return _error_summary("invalid feature_owners priority: {prio}", schema)
+                owner_ids.push(id)
+                owner_count = owner_count + 1
+                if prio == "P0":
+                    p0_owner_count = p0_owner_count + 1
+                continue
+            if active_table == "launch_markets":
+                if cols.len() != 5:
+                    return _error_summary("malformed launch_markets row", schema)
+                val id = cols[0].trim()
+                val country = cols[1].trim()
+                val locale = cols[2].trim()
+                val dir = cols[3].trim()
+                val min_sites = _parse_strict_nonneg_i64(cols[4])
+                if id == "" or country == "" or locale == "" or min_sites <= 0:
+                    return _error_summary("invalid launch_markets row", schema)
+                if _contains_text(market_ids, id):
+                    return _error_summary("duplicate launch_markets id: {id}", schema)
+                if dir != "ltr" and dir != "rtl":
+                    return _error_summary("invalid script_direction: {dir}", schema)
+                market_ids.push(id)
+                market_count = market_count + 1
+                if dir == "rtl":
+                    rtl_market_count = rtl_market_count + 1
+                continue
+            if active_table == "milestones":
+                if cols.len() != 5:
+                    return _error_summary("malformed milestones row", schema)
+                val id = cols[0].trim()
+                val sites = _parse_strict_nonneg_i64(cols[1])
+                val pages = _parse_strict_nonneg_i64(cols[2])
+                val journeys = _parse_strict_nonneg_i64(cols[3])
+                val gate_mode = cols[4].trim()
+                if id == "" or sites <= 0 or pages <= 0 or journeys <= 0 or gate_mode == "":
+                    return _error_summary("invalid milestones row", schema)
+                if _contains_text(milestone_ids, id):
+                    return _error_summary("duplicate milestone id: {id}", schema)
+                milestone_ids.push(id)
+                milestone_count = milestone_count + 1
+                continue
+            if active_table == "run_verdicts":
+                if cols.len() != 4:
+                    return _error_summary("malformed run_verdicts row", schema)
+                val code = cols[0].trim()
+                val (ok_p, v_pass) = _parse_strict_bool(cols[1])
+                val (ok_pl, v_planned) = _parse_strict_bool(cols[2])
+                val (ok_c, v_comparable) = _parse_strict_bool(cols[3])
+                if code == "" or not ok_p or not ok_pl or not ok_c:
+                    return _error_summary("invalid run_verdicts row", schema)
+                if _contains_text(verdict_ids, code):
+                    return _error_summary("duplicate run_verdicts code: {code}", schema)
+                if not _verdict_semantics_valid(code, v_pass, v_planned, v_comparable):
+                    return _error_summary("invalid run_verdicts semantics for {code}", schema)
+                verdict_ids.push(code)
+                verdict_count = verdict_count + 1
+                continue
+
+        if is_indented:
+            return _error_summary("unexpected indented row outside active table", schema)
+        active_table = ""
+        val colon_idx = trimmed.index_of(":")
+        if colon_idx <= 0:
+            return _error_summary("expected key:value line", schema)
+        val key = trimmed.slice(0, colon_idx).trim()
+        if _contains_text(seen_keys, key):
+            return _error_summary("duplicate scalar key: {key}", schema)
+        seen_keys.push(key)
+        val raw_val = trimmed.slice(colon_idx + 1, trimmed.byte_len()).trim()
+        if key == "schema":
+            schema = _strip_quotes(raw_val)
+        elif key == "proposal_date" or key == "release_line":
+            if _strip_quotes(raw_val) == "":
+                return _error_summary("empty metadata key: {key}", schema)
+        elif key == "planned_sites_target":
+            planned_sites_target = _parse_strict_nonneg_i64(raw_val)
+        elif key == "planned_pages_target":
+            planned_pages_target = _parse_strict_nonneg_i64(raw_val)
+        elif key == "planned_journeys_target":
+            planned_journeys_target = _parse_strict_nonneg_i64(raw_val)
+        elif key == "frame_4k_p95_budget_ms_tenths":
+            frame_4k_p95_budget_ms_tenths = _parse_strict_nonneg_i64(raw_val)
+        elif key == "paired_perf_blocks_min":
+            paired_perf_blocks_min = _parse_strict_nonneg_i64(raw_val)
+        elif key == "perf_joint_sum_ceiling_milli":
+            perf_joint_sum_ceiling_milli = _parse_strict_nonneg_i64(raw_val)
+        elif key == "min_loop_periods":
+            min_loop_periods = _parse_strict_nonneg_i64(raw_val)
+        elif key == "max_dynamic_mask_pct":
+            max_dynamic_mask_pct = _parse_strict_nonneg_i64(raw_val)
+        elif key == "primary_content_mask_allowed":
+            val (ok_b, bval) = _parse_strict_bool(raw_val)
+            if not ok_b:
+                return _error_summary("invalid primary_content_mask_allowed boolean", schema)
+            primary_mask_seen = true
+            primary_content_mask_allowed = bval
+        elif key == "overall_usable_min_bps":
+            overall_usable_min_bps = _parse_strict_nonneg_i64(raw_val)
+        elif key == "market_usable_min_bps":
+            market_usable_min_bps = _parse_strict_nonneg_i64(raw_val)
+        elif key == "market_journey_min_bps":
+            market_journey_min_bps = _parse_strict_nonneg_i64(raw_val)
+        elif key == "soak_navigations_min":
+            soak_navigations_min = _parse_strict_nonneg_i64(raw_val)
+        elif key == "qualifying_consecutive_runs_min":
+            qualifying_consecutive_runs_min = _parse_strict_nonneg_i64(raw_val)
+        else:
+            return _error_summary("unknown policy key: {key}", schema)
+
+    if schema != BROWSER_PROD_COMPAT_POLICY_SCHEMA_V1:
+        return _error_summary("unexpected schema: {schema}", schema)
+    if planned_sites_target < 1500 or planned_pages_target < 30000 or planned_journeys_target < 3000:
+        return _error_summary("corpus targets below planned minimum", schema)
+    if frame_4k_p95_budget_ms_tenths <= 0 or frame_4k_p95_budget_ms_tenths > 167:
+        return _error_summary("frame_4k_p95_budget_ms_tenths out of 60Hz bounds", schema)
+    if paired_perf_blocks_min < 30:
+        return _error_summary("paired_perf_blocks_min must be >= 30", schema)
+    if perf_joint_sum_ceiling_milli <= 0 or perf_joint_sum_ceiling_milli > 2000:
+        return _error_summary("perf_joint_sum_ceiling_milli out of bounds", schema)
+    if min_loop_periods < 3:
+        return _error_summary("min_loop_periods must be >= 3", schema)
+    if max_dynamic_mask_pct <= 0 or max_dynamic_mask_pct > 15:
+        return _error_summary("max_dynamic_mask_pct exceeds 15% cap", schema)
+    if not primary_mask_seen or primary_content_mask_allowed:
+        return _error_summary("primary_content_mask_allowed must be false", schema)
+    if (overall_usable_min_bps < 9800 or overall_usable_min_bps > 10000 or
+            market_usable_min_bps < 9500 or market_usable_min_bps > 10000 or
+            market_journey_min_bps < 9500 or market_journey_min_bps > 10000):
+        return _error_summary("coverage gates outside [floor, 10000] bps", schema)
+    if soak_navigations_min < 10000 or qualifying_consecutive_runs_min < 2:
+        return _error_summary("soak or consecutive run requirement below floor", schema)
+    if p0_owner_count < 1 or rtl_market_count < 1 or milestone_count < 5 or verdict_count < 8:
+        return _error_summary("required policy table incomplete", schema)
+
+    BrowserProdCompatPolicySummaryV1(
+        ok: true,
+        error: "",
+        schema: schema,
+        owner_count: owner_count,
+        p0_owner_count: p0_owner_count,
+        market_count: market_count,
+        rtl_market_count: rtl_market_count,
+        milestone_count: milestone_count,
+        verdict_count: verdict_count,
+        planned_sites_target: planned_sites_target,
+        planned_pages_target: planned_pages_target,
+        planned_journeys_target: planned_journeys_target,
+        frame_4k_p95_budget_ms_tenths: frame_4k_p95_budget_ms_tenths,
+        paired_perf_blocks_min: paired_perf_blocks_min,
+        perf_joint_sum_ceiling_milli: perf_joint_sum_ceiling_milli,
+        min_loop_periods: min_loop_periods,
+        max_dynamic_mask_pct: max_dynamic_mask_pct,
+        primary_content_mask_allowed: primary_content_mask_allowed,
+        overall_usable_min_bps: overall_usable_min_bps,
+        market_usable_min_bps: market_usable_min_bps,
+        market_journey_min_bps: market_journey_min_bps,
+        soak_navigations_min: soak_navigations_min,
+        qualifying_consecutive_runs_min: qualifying_consecutive_runs_min
+    )
+
+# Load and validate policy manifest from disk without following symlinks.
+pub fn load_browser_prod_compat_policy_v1(path: text) -> BrowserProdCompatPolicySummaryV1:
+    """Load and validate browser production compatibility policy SDN from path."""
+    val content = match file_read_regular_no_follow_bounded(path, 131072):
+        case Ok(txt): txt
+        case Err(reason): return _error_summary("read_failed: {reason}", "")
+    parse_browser_prod_compat_policy_sdn_v1(content)
+
+# Evaluate Milestone M0 harness readiness, crash recovery, and negative controls.
+@allow(primitive_api)  # M0 deterministic scalar gate inputs
+pub fn evaluate_m0_baseline_harness_gate_v1(
+    producer_is_self_hosted: bool,
+    manifest_digest_hex_len: i64,
+    wrong_screenshot_failed_oracle: text,
+    broken_click_failed_oracle: text,
+    killed_renderer_recovered: bool,
+    broker_survived: bool
+) -> text:
+    """Evaluate M0 baseline harness, negative-control discrimination, and crash recovery."""
+    if not producer_is_self_hosted:
+        return "DIAGNOSTIC_SEED_ONLY"
+    if manifest_digest_hex_len != 64:
+        return "FAIL_INVALID_MANIFEST_DIGEST"
+    if wrong_screenshot_failed_oracle != "pixel_region_oracle":
+        return "FAIL_WRONG_SCREENSHOT_ORACLE"
+    if broken_click_failed_oracle != "action_postcondition_oracle":
+        return "FAIL_BROKEN_CLICK_ORACLE"
+    if not killed_renderer_recovered or not broker_survived:
+        return "FAIL_CRASH_RECOVERY"
+    "PASS"
+
+# Evaluate Section 3a Chrome motion comparison and independent clock/loop gates.
+@allow(primitive_api)  # Section 3a deterministic scalar motion telemetry inputs
+pub fn evaluate_motion_comparison_gate_v1(
+    has_clock_provenance: bool,
+    lost_capture_frames: i64,
+    primary_content_masked: bool,
+    dynamic_mask_pct: i64,
+    max_dynamic_mask_pct: i64,
+    chrome_motion_px: i64,
+    simple_motion_px: i64,
+    is_loop: bool,
+    observed_periods: i64,
+    ordered_intermediate_states: i64,
+    period_ambiguous: bool,
+    period_drift_ms: i64,
+    period_tolerance_ms: i64,
+    max_checkpoint_diff_bps: i64,
+    checkpoint_tolerance_bps: i64
+) -> text:
+    """Evaluate Section 3a motion comparison oracle with fail-closed timing rules."""
+    if not has_clock_provenance or lost_capture_frames != 0:
+        return "INCONCLUSIVE_TIMING"
+    if primary_content_masked:
+        return "DISQUALIFIED_PRIMARY_MASKED"
+    if max_dynamic_mask_pct <= 0 or max_dynamic_mask_pct > 15:
+        return "FAIL_MASK_BUDGET_EXCEEDED"
+    if dynamic_mask_pct < 0 or dynamic_mask_pct > max_dynamic_mask_pct:
+        return "FAIL_MASK_BUDGET_EXCEEDED"
+    if chrome_motion_px < 0 or simple_motion_px < 0:
+        return "FAIL_FROZEN_MOTION"
+    if chrome_motion_px > 0 and simple_motion_px <= 0:
+        return "FAIL_FROZEN_MOTION"
+    if is_loop:
+        if chrome_motion_px <= 0 or simple_motion_px <= 0:
+            return "FAIL_FROZEN_MOTION"
+        if observed_periods < 3 or ordered_intermediate_states < 3:
+            return "INCONCLUSIVE_UNDERSAMPLED"
+        if period_ambiguous:
+            return "INCONCLUSIVE_AMBIGUOUS_PERIOD"
+        if period_tolerance_ms < 0 or period_drift_ms < 0 or period_drift_ms > period_tolerance_ms:
+            return "FAIL_PERIOD_DRIFT"
+    if checkpoint_tolerance_bps < 0 or checkpoint_tolerance_bps > 10000:
+        return "FAIL_CHECKPOINT_DIVERGENCE"
+    if max_checkpoint_diff_bps < 0 or max_checkpoint_diff_bps > checkpoint_tolerance_bps:
+        return "FAIL_CHECKPOINT_DIVERGENCE"
+    "PASS"
+
+# Evaluate Section 5 frozen-denominator release cohort gates.
+@allow(primitive_api)  # Section 5 frozen-denominator release metrics
+pub fn evaluate_release_cohort_gate_v1(
+    planned_pages: i64,
+    passed_pages: i64,
+    comparable_pages: i64,
+    worst_market_planned_pages: i64,
+    worst_market_passed_pages: i64,
+    worst_market_planned_journeys: i64,
+    worst_market_passed_journeys: i64,
+    critical_journeys_failed: i64,
+    open_p0_blockers: i64,
+    measured_navigations: i64,
+    invalid_waivers: i64,
+    consecutive_qualifying_runs: i64,
+    rollback_exercised: bool
+) -> text:
+    """Evaluate frozen-denominator release gates and separate comparable diagnostic rates."""
+    if planned_pages <= 0 or planned_pages > MAX_SAFE_BPS_INPUT:
+        return "FAIL_INVALID_DENOMINATOR"
+    if comparable_pages <= 0 or comparable_pages > planned_pages:
+        return "FAIL_INVALID_DENOMINATOR"
+    if (worst_market_planned_pages <= 0 or worst_market_planned_pages > planned_pages or
+            worst_market_planned_journeys <= 0 or worst_market_planned_journeys > MAX_SAFE_BPS_INPUT):
+        return "FAIL_INVALID_MARKET_DENOMINATOR"
+    if passed_pages < 0 or passed_pages > comparable_pages:
+        return "FAIL_INVALID_PASS_COUNT"
+    if (worst_market_passed_pages < 0 or worst_market_passed_pages > worst_market_planned_pages or
+            worst_market_passed_pages > passed_pages or
+            worst_market_passed_journeys < 0 or worst_market_passed_journeys > worst_market_planned_journeys):
+        return "FAIL_INVALID_PASS_COUNT"
+
+    val overall_bps = (passed_pages * 10000) / planned_pages
+    val comparable_bps = (passed_pages * 10000) / comparable_pages
+    val market_page_bps = (worst_market_passed_pages * 10000) / worst_market_planned_pages
+    val market_journey_bps = (worst_market_passed_journeys * 10000) / worst_market_planned_journeys
+
+    if overall_bps < 9800:
+        return "FAIL_OVERALL_USABILITY|overall_bps={overall_bps}|comparable_bps={comparable_bps}"
+    if market_page_bps < 9500:
+        return "FAIL_MARKET_USABILITY|market_page_bps={market_page_bps}|comparable_bps={comparable_bps}"
+    if market_journey_bps < 9500:
+        return "FAIL_MARKET_JOURNEYS|market_journey_bps={market_journey_bps}|comparable_bps={comparable_bps}"
+    if critical_journeys_failed != 0:
+        return "FAIL_CRITICAL_JOURNEYS|overall_bps={overall_bps}|comparable_bps={comparable_bps}"
+    if open_p0_blockers != 0:
+        return "FAIL_OPEN_P0_BLOCKERS|overall_bps={overall_bps}|comparable_bps={comparable_bps}"
+    if measured_navigations < 10000:
+        return "FAIL_SOAK_NAVIGATIONS|overall_bps={overall_bps}|comparable_bps={comparable_bps}"
+    if invalid_waivers != 0:
+        return "FAIL_INVALID_WAIVERS|overall_bps={overall_bps}|comparable_bps={comparable_bps}"
+    if consecutive_qualifying_runs < 2 or not rollback_exercised:
+        return "FAIL_CANDIDATE_OR_ROLLBACK|overall_bps={overall_bps}|comparable_bps={comparable_bps}"
+    "PASS|overall_bps={overall_bps}|comparable_bps={comparable_bps}"
+
+# Evaluate Section 4 paired 30-block perf_joint_compare_v1 gate.
+@allow(primitive_api)  # Section 4 paired block scalar timing and RSS metrics
+pub fn evaluate_perf_joint_gate_v1(
+    producer_is_self_hosted: bool,
+    paired_blocks: i64,
+    candidate_p95_us: i64,
+    baseline_p95_us: i64,
+    hard_budget_p95_us: i64,
+    candidate_rss_kib: i64,
+    baseline_rss_kib: i64,
+    hard_budget_rss_kib: i64
+) -> text:
+    """Evaluate Section 4 paired perf_joint_compare_v1 time+RSS tradeoff bound."""
+    if not producer_is_self_hosted:
+        return "DIAGNOSTIC_SEED_ONLY"
+    if paired_blocks < 30:
+        return "FAIL_INSUFFICIENT_PAIRED_BLOCKS"
+    if (candidate_p95_us <= 0 or baseline_p95_us <= 0 or hard_budget_p95_us <= 0 or
+            candidate_p95_us > MAX_SAFE_MILLI_INPUT or baseline_p95_us > MAX_SAFE_MILLI_INPUT or
+            hard_budget_p95_us > MAX_SAFE_MILLI_INPUT):
+        return "FAIL_INVALID_TIMING"
+    if (candidate_rss_kib <= 0 or baseline_rss_kib <= 0 or hard_budget_rss_kib <= 0 or
+            candidate_rss_kib > MAX_SAFE_MILLI_INPUT or baseline_rss_kib > MAX_SAFE_MILLI_INPUT or
+            hard_budget_rss_kib > MAX_SAFE_MILLI_INPUT):
+        return "FAIL_INVALID_RSS"
+    if candidate_p95_us > hard_budget_p95_us:
+        return "FAIL_HARD_BUDGET_P95"
+    if candidate_rss_kib > hard_budget_rss_kib:
+        return "FAIL_HARD_BUDGET_RSS"
+
+    # Upward-rounding fixed-point division matches perf_joint_compare_v1
+    # (`simulation_profile.spl`) so rounding never creates false passes.
+    val ratio_p95_milli = (candidate_p95_us * 1000 + baseline_p95_us - 1) / baseline_p95_us
+    val ratio_rss_milli = (candidate_rss_kib * 1000 + baseline_rss_kib - 1) / baseline_rss_kib
+    val joint_milli = ratio_p95_milli + ratio_rss_milli
+
+    if candidate_p95_us > baseline_p95_us or candidate_rss_kib > baseline_rss_kib:
+        if joint_milli >= 2000:
+            return "FAIL_JOINT_TRADEOFF_EXCEEDED|joint_milli={joint_milli}"
+    "PASS|joint_milli={joint_milli}"
