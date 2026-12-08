@@ -1834,7 +1834,11 @@ static uint32_t rt_core_transient_scope_for_new_object(void) {
 static _Thread_local uint32_t rt_core_transient_scope_warned_id = 0;
 
 /* Drop list entries whose object is no longer registered (freed since it was
- * listed). Reads the registry only, never the object. Dropping them is safe:
+ * listed). For a malloc'd object it reads the immortal registry only, never
+ * the object. A slab float has no registry entry: core_float_slab_live()
+ * checks the chunk directory and then reads the slot's `kind` word, which is
+ * safe on a stale address because slab chunks are never unmapped (a dead or
+ * reused-as-another-float slot answers by its current kind). Dropping is safe:
  * session end skips an unregistered entry, and an address that is registered
  * again under this session is listed again by that registration or adopt.
  * Without this the list kept one entry per object the session ever owned
