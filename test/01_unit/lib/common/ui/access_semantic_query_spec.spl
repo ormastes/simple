@@ -1,0 +1,179 @@
+"""
+## Purpose and audience
+
+Bounded semantic API over the existing UI access tree (WP-02 of the universal
+software infrastructure plan, sections 3.3 and 3.4): `ui_access_semantic_query`
+pages access-tree nodes by role/id with a stable cursor and hard row/depth
+caps, and `ui_access_semantic_actions` lists a node's typed action
+descriptors derived from the typed UI manifest. Written for the common.ui.access
+owner and for agent/CLI/MCP adapters that consume the semantic surface.
+
+## Operator workflow
+
+Run: `./src/compiler_rust/target/bootstrap/simple run
+test/01_unit/lib/common/ui/access_semantic_query_spec.spl`. Fixtures build a
+real `UiAccessSnapshot` and parse a real manifest text with
+`parse_ui_manifest`; no second hand-written tree is involved.
+
+## Compatibility and limitations
+
+Caps are 100 rows and depth 32; a larger request is clamped and reported, a
+non-positive limit is a typed error. Cursors anchor on canonical ids, so they
+stay valid only while the anchor node remains in the match set.
+
+## Verification guidance and troubleshooting
+
+A duplicate or gap across pages means the cursor anchor drifted from tree
+order. An action list that disagrees with the manifest means the node's live
+`action_names` leaked into the descriptors; they must come from the manifest.
+"""
+# Lifecycle: doc/01_research/ui/protocol/ui_access_protocol.md ;
+# doc/03_plan/app/universal_platform/simple_universal_software_infrastructure_plan_2026-12-08.md ;
+# doc/04_architecture/ui/testing/typed_ui_interface_arch.md ;
+# doc/05_design/ui/access/ui_access_protocol.md
+
+use std.spipe.*
+use common.ui.access.{
+    UiAccessNode,
+    UiAccessSurface,
+    UiAccessSnapshot,
+    UI_ACCESS_SEMANTIC_MAX_ROWS,
+    ui_access_semantic_query,
+    ui_access_semantic_actions
+}
+use std.common.spec.ui_target_resolver.{parse_ui_manifest}
+
+fn _sem_node(id: text, kind: text, children: [text]) -> UiAccessNode:
+    var child_ids: [text] = []
+    for c in children:
+        child_ids.push("calc:main#{c}")
+    UiAccessNode(
+        canonical_id: "calc:main#{id}",
+        surface_id: "calc:main",
+        widget_id: id,
+        kind: kind,
+        visible: true,
+        focused: false,
+        enabled: true,
+        selected: false,
+        text_value: id,
+        props: [],
+        child_ids: child_ids,
+        action_names: ["click"]
+    )
+
+fn _sem_snapshot() -> UiAccessSnapshot:
+    val surface = UiAccessSurface(
+        surface_id: "calc:main",
+        title: "Calc",
+        active: true,
+        window_id: "w1",
+        app_id: "app.office.calc",
+        root_canonical_id: "calc:main#root"
+    )
+    UiAccessSnapshot(
+        protocol_version: 1,
+        snapshot_revision: 7,
+        mode: "gui",
+        active_surface: "calc:main",
+        surfaces: [surface],
+        nodes: [
+            _sem_node("root", "panel", ["cell_grid", "btn_save", "t2", "t3", "t4"]),
+            _sem_node("cell_grid", "table", []),
+            _sem_node("btn_save", "button", []),
+            _sem_node("t2", "table", []),
+            _sem_node("t3", "table", []),
+            _sem_node("t4", "table", ["t5"]),
+            _sem_node("t5", "table", [])
+        ],
+        recent_events: []
+    )
+
+fn _sem_manifest_text() -> text:
+    "app_id: app.office.calc\nnodes:\n  - id: cell_grid\n    kind: table\n    actions: select, edit\n    source_file: src/app/office/sheets/sheets_app.spl\n    source_line: 64\n  - id: btn_save\n    kind: button\n    actions: activate\n    source_file: src/app/office/sheets/sheets_app.spl\n    source_line: 53\n"
+
+fn _sem_page_ids(rows: [UiAccessNode]) -> text:
+    var s = ""
+    for r in rows:
+        s = s + r.widget_id + ","
+    s
+
+# @manual_section: ui-access-semantic-api
+describe "common.ui.access semantic query and actions":
+    it "paginates role=table with a stable cursor and no duplicates or gaps":
+        # @req REQ-WP02-001
+        val snap = _sem_snapshot()
+        # @capture(action_trace): page row ids and next cursors for three pages of size 2
+        step("Query the first page of table nodes with limit 2")
+        val p1 = ui_access_semantic_query(snap, "table", "", "", 2, 8)
+        expect(p1.ok).to_equal(true)
+        expect(_sem_page_ids(p1.rows)).to_equal("cell_grid,t2,")
+        expect(p1.next_cursor).to_equal("after:calc:main#t2")
+        step("Follow the cursor to the second and last pages")
+        val p2 = ui_access_semantic_query(snap, "table", "", p1.next_cursor, 2, 8)
+        expect(_sem_page_ids(p2.rows)).to_equal("t3,t4,")
+        val p3 = ui_access_semantic_query(snap, "table", "", p2.next_cursor, 2, 8)
+        expect(_sem_page_ids(p3.rows)).to_equal("t5,")
+        expect(p3.next_cursor).to_equal("")
+        step("Re-issue the second-page cursor and get the identical page")
+        val p2_again = ui_access_semantic_query(snap, "table", "", p1.next_cursor, 2, 8)
+        expect(_sem_page_ids(p2_again.rows)).to_equal(_sem_page_ids(p2.rows))
+        expect(p3.total_matches).to_equal(5)  # oracle: fixture has five table nodes
+
+    it "clamps a limit above the row cap and reports the clamp, and rejects a non-positive limit as an error":
+        # @req REQ-WP02-002
+        val snap = _sem_snapshot()
+        # @capture(action_trace): effective vs requested limit and depth after clamping
+        step("Request more rows and depth than the hard caps allow")
+        val page = ui_access_semantic_query(snap, "", "", "", 5000, 999)
+        expect(page.ok).to_equal(true)
+        expect(page.limit).to_equal(UI_ACCESS_SEMANTIC_MAX_ROWS)
+        expect(page.requested_limit).to_equal(5000)  # oracle: echo of the request
+        expect(page.limit_clamped).to_equal(true)
+        expect(page.depth_clamped).to_equal(true)
+        step("Prune nodes below the requested depth")
+        val shallow = ui_access_semantic_query(snap, "table", "", "", 10, 1)
+        expect(_sem_page_ids(shallow.rows)).to_equal("cell_grid,t2,t3,t4,")
+        expect(shallow.depth_pruned).to_equal(1)  # oracle: only t5 sits at depth 2
+        step("Reject a zero limit with a typed error")
+        val bad = ui_access_semantic_query(snap, "table", "", "", 0, 4)
+        expect(bad.ok).to_equal(false)
+        expect(bad.error.code()).to_equal("invalid_limit")
+
+    it "derives a node's action descriptors from the typed manifest":
+        # @req REQ-WP02-003
+        val snap = _sem_snapshot()
+        val manifest = parse_ui_manifest(_sem_manifest_text())
+        # @capture(action_trace): action descriptors listed for cell_grid
+        step("List actions for the grid by canonical id")
+        val res = ui_access_semantic_actions(snap, manifest, "calc:main#cell_grid")
+        expect(res.ok).to_equal(true)
+        expect(res.actions.len()).to_equal(2)  # oracle: manifest declares select, edit
+        expect(res.actions[0].action).to_equal("select")
+        expect(res.actions[1].action).to_equal("edit")
+        expect(res.actions[0].node_kind).to_equal("table")
+        expect(res.actions[0].source_line).to_equal(64)  # oracle: manifest source_line
+        step("Confirm the live node's own action names are not used")
+        val save = ui_access_semantic_actions(snap, manifest, "btn_save")
+        expect(save.actions[0].action).to_equal("activate")
+        expect(save.node_id).to_equal("calc:main#btn_save")
+
+    it "returns typed errors for an unknown node, a bad cursor, and a node missing from the manifest":
+        # @req REQ-WP02-004
+        val snap = _sem_snapshot()
+        val manifest = parse_ui_manifest(_sem_manifest_text())
+        # @capture(action_trace): error codes for each rejected request
+        step("Ask for actions and rows of an id that is not in the tree")
+        val act = ui_access_semantic_actions(snap, manifest, "calc:main#nope")
+        expect(act.ok).to_equal(false)
+        expect(act.error.code()).to_equal("unknown_node")
+        val q = ui_access_semantic_query(snap, "", "nope", "", 5, 4)
+        expect(q.error.code()).to_equal("unknown_node")
+        step("Pass a malformed cursor and a cursor whose anchor is outside the match set")
+        val malformed = ui_access_semantic_query(snap, "table", "", "garbage", 5, 4)
+        expect(malformed.error.code()).to_equal("bad_cursor")
+        val stale = ui_access_semantic_query(snap, "table", "", "after:calc:main#btn_save", 5, 4)
+        expect(stale.error.code()).to_equal("bad_cursor")
+        step("Ask for actions of a tree node the manifest does not declare")
+        val missing = ui_access_semantic_actions(snap, manifest, "t3")
+        expect(missing.error.code()).to_equal("not_in_manifest")
