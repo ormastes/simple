@@ -39,3 +39,15 @@
 
 - **REQ-MEM-011 (Persistent read-only `MAP_SHARED` file views with `I7` C/Rust twins):**  
   `src/runtime/runtime_file_view.c`, `src/compiler_rust/runtime/src/file_view.rs`, and `src/lib/nogc_sync_mut/io/read_only_file_view.spl` provide persistent read-only `MAP_SHARED` (`CreateFileMappingW`/`MapViewOfFile` on Win32) mapping handles (`rt_file_view_map_ro_open_v1`, `_size_v1`, `_read_slice_v1`, `_read_u32_le_v1`, `_close_v1`, `PersistentMappedFileViewV1`) allowing parent/worker processes to read validated immutable artifacts concurrently without duplicating heap buffers.
+
+- **REQ-MEM-012 (Linker transport bridge for embedded buffers vs ordered external paths):**  
+  `object_handoff_link_bridge_v1.spl` (`src/compiler/70.backend/linker/object_handoff_link_bridge_v1.spl`) translates `ObjectHandoffQueueV1` into a deterministic `LinkerTransportPlanV1` supporting `LINK_TRANSPORT_EMBEDDED_BUFFER` (keeping in-memory buffers under `max_buffer_total_bytes` and spilling overflow once) and `LINK_TRANSPORT_EXTERNAL_PATHS`, preserving logical position order and repeated archive occurrences, passing `PinnedFileRange` hits with `payload_writes_on_hit == 0`, and bounding header indexing through `ObjectWindowSessionV1` with `window_live_bytes_after_index == 0`.
+
+- **REQ-MEM-013 (Shared test-runner inventory, worker pin cleanup & `FPT1` mmap adapter):**  
+  `shared_memory_inventory_v1.spl` (`src/lib/nogc_sync_mut/test_runner/shared_memory_inventory_v1.spl`) shares generation-pinned test inventories, compiled test image artifacts, and immutable fixture templates across workers while isolating per-worker mutable fixtures/coverage/stdout in `TestWorkerPrivateOverlayV1` and retiring pins unconditionally before unpinned eviction; `frozen_provider_mmap_v1.spl` (`src/compiler/20.hir/frozen_provider_mmap_v1.spl`) binds `FPT1` views to persistent read-only `MAP_SHARED` handles with fail-closed `FPT1` magic (`0x31545046`) and size validation.
+
+- **REQ-MEM-014 (LTO bitcode handoff, MIR retirement gate & bounded backend concurrency):**  
+  `lto_bitcode_handoff_v1.spl` (`src/compiler/80.driver/driver_build/lto_bitcode_handoff_v1.spl`) enforces fail-closed producer MIR retirement (`live_mir_modules == 0` and `producer_mir_retired == true`) before admitting `LtoBitcodeUnitV1` items, bounds ThinLTO parallel jobs within total/cache memory budgets, clamps Full LTO concurrency to `1`, emits `OBJ_INPUT_BITCODE` descriptors in deterministic order, and produces canonical SDN receipts.
+
+- **REQ-MEM-015 (Phase 2 activation readiness & `peer-qualification-v2` threshold gate):**  
+  `memory_qualification_receipt_v1.spl` (`src/compiler/80.driver/driver_build/memory_qualification_receipt_v1.spl`) and `carbon_memory_qualification_gate.shs` (`test/05_perf/compiler/memory/carbon_memory_qualification_gate.shs`) enforce fail-closed Stage-3 default-enablement readiness (`evaluate_driver_memory_activation_v1`), adjudicate correctness/latency/memory/storage against Carbon control-host limits (`<= 6144 MiB`, `<= +5%`, `<= 500 ms` warm-lib, zero hit writes/leaked pins/live MIR), and preserve explicit `null` + `unavailable_reason` on missing RSS/PSS telemetry.

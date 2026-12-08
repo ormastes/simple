@@ -1,4 +1,4 @@
-# @req REQ-MEM-001 REQ-MEM-002 REQ-MEM-003 REQ-MEM-004 REQ-MEM-005 REQ-MEM-006 REQ-MEM-007 REQ-MEM-008 REQ-MEM-009 REQ-MEM-010 REQ-MEM-011
+# @req REQ-MEM-001 REQ-MEM-002 REQ-MEM-003 REQ-MEM-004 REQ-MEM-005 REQ-MEM-006 REQ-MEM-007 REQ-MEM-008 REQ-MEM-009 REQ-MEM-010 REQ-MEM-011 REQ-MEM-012 REQ-MEM-013 REQ-MEM-014 REQ-MEM-015
 # @cover src/app/buildrunner/shared_memory_session_v1.spl 80%
 # @manual_section BuildRunner & Compiler Shared Memory Efficiency
 
@@ -86,8 +86,35 @@ use compiler.driver.driver_frozen_provider_bridge_v1.{
 use std.nogc_sync_mut.io.file_ops.{file_write_bytes}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
 use std.nogc_sync_mut.io.read_only_file_view.{
+    PersistentMappedFileViewV1, ReadOnlyFileViewErrorV1,
     read_only_file_view_map_ro_open_v1, read_only_file_view_map_ro_size_v1,
     read_only_file_view_map_ro_read_u32_le_v1, read_only_file_view_map_ro_close_v1}
+use compiler.backend.linker.object_handoff_link_bridge_v1.{
+    LINK_TRANSPORT_EMBEDDED_BUFFER, LINK_TRANSPORT_EXTERNAL_PATHS,
+    linker_transport_config_embedded_v1, linker_transport_config_external_v1,
+    linker_transport_plan_from_queue_v1, linker_transport_plan_to_sdn_v1}
+use compiler.driver.driver_build.object_handoff_descriptor_v1.{
+    OBJ_INPUT_ARCHIVE, OBJ_INPUT_BITCODE, OBJ_BACKING_OWNED_BUFFER, OBJ_BACKING_SPOOL_FILE,
+    object_handoff_queue_new_v1, object_handoff_enqueue_owned_buffer_v1,
+    object_handoff_admit_cached_v1}
+use std.nogc_sync_mut.test_runner.shared_memory_inventory_v1.{
+    TestInventoryCaseRefV1, TestImageArtifactV1, TestFixtureTemplateV1,
+    test_shared_inventory_new_v1, test_shared_inventory_publish_gen_v1,
+    test_shared_inventory_pin_worker_v1, test_shared_inventory_retire_worker_v1,
+    test_shared_inventory_evict_unpinned_v1, test_shared_inventory_stats_sdn_v1}
+use compiler.hir.frozen_provider_mmap_v1.{
+    FPT1_MAGIC_U32_LE_V1, frozen_provider_mmap_port_custom_v1,
+    frozen_provider_mmap_attach_v1, frozen_provider_mmap_read_slice_v1,
+    frozen_provider_mmap_detach_v1}
+use compiler.driver.driver_build.lto_bitcode_handoff_v1.{
+    LTO_MODE_THIN, LTO_MODE_FULL, LtoBitcodeUnitV1,
+    lto_budget_policy_default_v1, lto_handoff_session_new_v1,
+    lto_handoff_admit_unit_v1, lto_handoff_compute_plan_v1,
+    lto_handoff_to_handoff_descriptors_v1, lto_handoff_receipt_sdn_v1}
+use compiler.driver.driver_build.memory_qualification_receipt_v1.{
+    CarbonMemoryQualSampleV1, evaluate_driver_memory_activation_v1,
+    carbon_memory_qual_thresholds_default_v1, adjudicate_carbon_memory_qual_v1,
+    carbon_memory_qual_to_peer_v2_sdn_v1}
 
 fn _spipe_provider(provider_id: text, gen: i64, body_dig: text, inline_body: text) -> FrozenProviderArtifactV1:
     var b = frozen_provider_builder_new_v1(provider_id, "x86_64-linux")
@@ -386,4 +413,91 @@ describe "BuildRunner shared memory & compiler efficiency SPipe specification":
             val stats = driver_frozen_provider_dedup_stats_v1(store, ovs)
             assert_equal(stats.replicated_rows_avoided, 3)
             assert_true(driver_frozen_provider_dedup_report_sdn_v1(stats).contains("driver_frozen_provider_dedup:"))
+            dir_remove(tmp, true)
+
+    context "linker transport, shared test inventory, FPT1 mmap, LTO gate, and peer-qualification-v2":
+        it "plans embedded/external link transports, pins test inventory, gates LTO & adjudicates qual":
+            # @req REQ-MEM-012 REQ-MEM-013 REQ-MEM-014 REQ-MEM-015
+            val tmp = "build/tmp/spipe_phase256"
+            val policy = ObjectHandoffPolicyV1(
+                high_watermark_bytes: 1024, low_watermark_bytes: 256,
+                max_ram_object_bytes: 512, disk_free_reserve_bytes: 64,
+                provider_accepts_buffers: true, single_unit_emergency_reserve_bytes: 64)
+            var q = object_handoff_queue_new_v1(policy, "{tmp}/spool", "{tmp}/cas")
+            q = object_handoff_enqueue_owned_buffer_v1(
+                q, OBJ_INPUT_NATIVE, "x86_64-linux", "b.o", 1, 1, _spipe_elf(2, 96)).queue
+            q = object_handoff_enqueue_owned_buffer_v1(
+                q, OBJ_INPUT_NATIVE, "x86_64-linux", "a.o", 0, 1, _spipe_elf(1, 96)).queue
+            val arch_pub = object_handoff_publish_file_v1(
+                q, OBJ_INPUT_ARCHIVE, "x86_64-linux", "libx.a", 2, 2, _spipe_elf(3, 80), 8192, false)
+            assert_true(arch_pub.ok)
+            q = object_handoff_admit_cached_v1(
+                arch_pub.queue, OBJ_INPUT_ARCHIVE, "x86_64-linux", "libx.a", 3, 2,
+                arch_pub.descriptor.file_path, 0, arch_pub.descriptor.size_bytes, arch_pub.descriptor.content_digest).queue
+            val lplan = linker_transport_plan_from_queue_v1(
+                q, linker_transport_config_embedded_v1("x86_64-linux", "{tmp}/app.elf", 120, 64))
+            assert_true(lplan.ok)
+            assert_equal(lplan.buffer_input_count, 1)
+            assert_equal(lplan.spooled_from_buffer_count, 1)
+            assert_equal(lplan.zero_copy_hit_count, 1)
+            assert_equal(lplan.payload_writes_on_hit, 0)
+            assert_equal(lplan.window_live_bytes_after_index, 0)
+            assert_equal(lplan.inputs[0].logical_name, "a.o")
+            assert_equal(lplan.inputs[3].logical_name, "libx.a")
+            assert_true(linker_transport_plan_to_sdn_v1(lplan).contains("linker_transport_plan:"))
+
+            step("Verify TestRunner shared inventory pinning and fail-closed FPT1 mmap adapter")
+            var inv = test_shared_inventory_new_v1()
+            val imgs = [TestImageArtifactV1(image_digest: "img1", binary_path: "t1.bin", size_bytes: 2048, generation: 1)]
+            val fixs = [TestFixtureTemplateV1(template_id: "fx1", content_digest: "sha1", backing_path: "fx/1", size_bytes: 512, generation: 1)]
+            inv = test_shared_inventory_publish_gen_v1(
+                inv, 1, [TestInventoryCaseRefV1(case_id: "case1", suite_path: "s1.spl", image_digest: "img1", fixture_template_id: "fx1", generation: 1)], imgs, fixs).unwrap()
+            val wpin = test_shared_inventory_pin_worker_v1(inv, "w1", 1, ["case1"], "{tmp}/w1")
+            assert_true(wpin.ok)
+            inv = test_shared_inventory_retire_worker_v1(wpin.inventory, "w1").unwrap()
+            assert_true(test_shared_inventory_stats_sdn_v1(inv).contains("total_case_copies_avoided: 1"))
+
+            val mport = frozen_provider_mmap_port_custom_v1(
+                fn(r: text, p: text) -> Result<PersistentMappedFileViewV1, ReadOnlyFileViewErrorV1>:
+                    Ok(PersistentMappedFileViewV1(map_handle: 5, size: 128, open: true)),
+                fn(v: PersistentMappedFileViewV1) -> i64: v.size,
+                fn(v: PersistentMappedFileViewV1, o: u64) -> Result<i64, ReadOnlyFileViewErrorV1>:
+                    Ok(FPT1_MAGIC_U32_LE_V1),
+                fn(v: PersistentMappedFileViewV1, o: u64, l: u64) -> Result<[u8], ReadOnlyFileViewErrorV1>:
+                    Ok([70u8, 80u8, 84u8, 49u8]),
+                fn(v: PersistentMappedFileViewV1) -> bool: true
+            )
+            val att = frozen_provider_mmap_attach_v1(mport, "cas", "p.fpt", "core.io", 1, "dig")
+            assert_true(att.ok)
+            assert_equal(frozen_provider_mmap_read_slice_v1(mport, att.handle, 0u64, 4u64).bytes.len(), 4)
+            assert_false(frozen_provider_mmap_detach_v1(mport, att.handle).open)
+
+            step("Verify LTO MIR-retirement gate and Carbon peer-qualification-v2 receipt")
+            val live_c = batch_memory_record_module_live_v1(batch_memory_counters_empty_v1(), 4096, true)
+            val unit = LtoBitcodeUnitV1(module_name: "m0", logical_position: 0, bitcode_path: "m0.bc",
+                bitcode_bytes: 2048, summary_bytes: 256, content_digest: "s0", producer_mir_retired: true, is_cache_hit: true)
+            var lsess = lto_handoff_session_new_v1(lto_budget_policy_default_v1(LTO_MODE_THIN, 4294967296))
+            assert_false(lto_handoff_admit_unit_v1(lsess, unit, live_c).ok)
+            val retired_c = batch_memory_record_module_retired_v1(live_c, 4096, true)
+            val admit_res = lto_handoff_admit_unit_v1(lsess, unit, retired_c)
+            assert_true(admit_res.ok)
+            lsess = admit_res.session
+            val lto_plan = lto_handoff_compute_plan_v1(lsess)
+            assert_true(lto_plan.ok)
+            assert_equal(lto_handoff_to_handoff_descriptors_v1(lto_plan.session, "x86_64-linux")[0].kind, OBJ_INPUT_BITCODE)
+            assert_true(lto_handoff_receipt_sdn_v1(lto_plan.session, lto_plan).contains("lto_handoff_receipt:"))
+
+            val act = evaluate_driver_memory_activation_v1(true, true, 0, 0, 0)
+            assert_true(act.stage3_default_ready)
+            val qsample = CarbonMemoryQualSampleV1(
+                workload_id: "test_runner_260", release_sha: "rel", diagnostics_match: true,
+                outputs_match: true, corrupt_rejected: true, baseline_p50_ms: 1000, candidate_p50_ms: 1010,
+                baseline_p95_ms: 1500, candidate_p95_ms: 1530, warm_lib_build_ms: 340,
+                closure_peak_mib: 5120, closure_peak_available: true, closure_peak_unavailable_reason: "",
+                post_batch_live_mir: 0, leaked_pins: 0, payload_writes_on_hit: 0,
+                steady_state_block_growth_bytes: 0, worker_pss_reduction_pct: 93,
+                worker_pss_available: true, worker_pss_unavailable_reason: "")
+            val qverdict = adjudicate_carbon_memory_qual_v1(qsample, carbon_memory_qual_thresholds_default_v1())
+            assert_equal(qverdict.overall_verdict, "pass")
+            assert_true(carbon_memory_qual_to_peer_v2_sdn_v1(qsample, qverdict, act).contains("overall_verdict: \"pass\""))
             dir_remove(tmp, true)

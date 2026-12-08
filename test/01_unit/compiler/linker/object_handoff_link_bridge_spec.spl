@@ -1,0 +1,226 @@
+# @req REQ-MEM-012
+# @cover src/compiler/70.backend/linker/object_handoff_link_bridge_v1.spl 80%
+# Executable unit specification for linker object handoff bridge and zero-copy transport plan.
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove}
+use compiler.driver.driver_build.smf_object_spool_v1.{
+    smf_object_spool_begin_v1, smf_object_spool_put_v1, smf_object_spool_release_v1}
+use compiler.driver.driver_build.object_handoff_descriptor_v1.{
+    OBJ_INPUT_NATIVE, OBJ_INPUT_ARCHIVE,
+    OBJ_BACKING_PINNED_FILE_RANGE, OBJ_BACKING_OWNED_BUFFER, OBJ_BACKING_SPOOL_FILE,
+    ObjectHandoffPolicyV1,
+    object_handoff_queue_new_v1, object_handoff_from_smf_spool_v1,
+    object_handoff_enqueue_owned_buffer_v1, object_handoff_publish_file_v1,
+    object_handoff_admit_cached_v1}
+use compiler.backend.linker.object_handoff_link_bridge_v1.{
+    LINK_TRANSPORT_EMBEDDED_BUFFER, LINK_TRANSPORT_EXTERNAL_PATHS,
+    linker_transport_config_embedded_v1, linker_transport_config_external_v1,
+    linker_transport_plan_from_queue_v1, linker_transport_plan_to_sdn_v1}
+
+fn _fake_elf_bytes(tag: i64, total_len: i64) -> [u8]:
+    var out: [u8] = [0x7Fu8, 0x45u8, 0x4Cu8, 0x46u8]
+    var i = 4
+    while i < total_len:
+        out.push(((tag + i) % 251).to_u8())
+        i = i + 1
+    out
+
+describe "Object handoff link bridge":
+    it "routes embedded buffers within budget and spills excess buffers in logical order":
+        # @req REQ-MEM-012
+        val tmp = "build/tmp/link_bridge_spec_embedded"
+        dir_remove(tmp, true)
+        val policy = ObjectHandoffPolicyV1(
+            high_watermark_bytes: 1024,
+            low_watermark_bytes: 256,
+            max_ram_object_bytes: 512,
+            disk_free_reserve_bytes: 64,
+            provider_accepts_buffers: true,
+            single_unit_emergency_reserve_bytes: 64
+        )
+        var q = object_handoff_queue_new_v1(policy, "{tmp}/spool", "{tmp}/cas")
+
+        # Insert out of logical order: pos 1 (128B), pos 2 (hit 96B), pos 0 (128B)
+        val b1 = object_handoff_enqueue_owned_buffer_v1(
+            q, OBJ_INPUT_NATIVE, "x86_64-linux", "unit_b.o", 1, 1, _fake_elf_bytes(2, 128))
+        expect(b1.ok).to_be(true)
+        q = b1.queue
+
+        var spool = smf_object_spool_begin_v1("{tmp}/smf_spool")
+        spool = smf_object_spool_put_v1(spool, "cached_hit.o", _fake_elf_bytes(5, 96))
+        val h2 = object_handoff_from_smf_spool_v1(q, spool, "cached_hit.o", 2, 1, "x86_64-linux")
+        expect(h2.ok).to_be(true)
+        q = h2.queue
+
+        val b0 = object_handoff_enqueue_owned_buffer_v1(
+            q, OBJ_INPUT_NATIVE, "x86_64-linux", "unit_a.o", 0, 1, _fake_elf_bytes(1, 128))
+        expect(b0.ok).to_be(true)
+        q = b0.queue
+
+        # Budget allows only the first 128B buffer (unit_a.o at pos 0); unit_b.o (pos 1) must spill.
+        val cfg = linker_transport_config_embedded_v1(
+            "x86_64-linux", "{tmp}/out.elf", 160, 64)
+        val plan = linker_transport_plan_from_queue_v1(q, cfg)
+
+        expect(plan.ok).to_be(true)
+        expect(plan.error).to_equal("")
+        expect(plan.mode).to_equal(LINK_TRANSPORT_EMBEDDED_BUFFER)
+        expect(plan.inputs.len()).to_equal(3)
+        expect(q.descriptors.len()).to_equal(3)
+        val follow_ext = linker_transport_plan_from_queue_v1(
+            q, linker_transport_config_external_v1("x86_64-linux", "{tmp}/out2.elf", 64))
+        expect(follow_ext.ok).to_be(true)
+        expect(follow_ext.external_paths.len()).to_equal(3)
+        expect(plan.buffer_input_count).to_equal(1)
+        expect(plan.spooled_from_buffer_count).to_equal(1)
+        expect(plan.pinned_file_input_count).to_equal(1)
+        expect(plan.zero_copy_hit_count).to_equal(1)
+        expect(plan.payload_writes_on_hit).to_equal(0)
+        expect(plan.window_live_bytes_after_index).to_equal(0)
+        expect(plan.window_peak_bytes).to_be_greater_than(0)
+        expect(plan.window_peak_bytes).to_equal(64)
+
+        expect(plan.inputs[0].logical_name).to_equal("unit_a.o")
+        expect(plan.inputs[0].uses_buffer_route).to_be(true)
+        expect(plan.inputs[0].in_memory_bytes).to_equal(128)
+        expect(plan.inputs[0].backing_kind).to_equal(OBJ_BACKING_OWNED_BUFFER)
+
+        expect(plan.inputs[1].logical_name).to_equal("unit_b.o")
+        expect(plan.inputs[1].uses_buffer_route).to_be(false)
+        expect(plan.inputs[1].in_memory_bytes).to_equal(0)
+        expect(plan.inputs[1].backing_kind).to_equal(OBJ_BACKING_SPOOL_FILE)
+
+        expect(plan.inputs[2].logical_name).to_equal("cached_hit.o")
+        expect(plan.inputs[2].uses_buffer_route).to_be(false)
+        expect(plan.inputs[2].is_cache_hit).to_be(true)
+        expect(plan.inputs[2].backing_kind).to_equal(OBJ_BACKING_PINNED_FILE_RANGE)
+
+        expect(plan.external_paths.len()).to_equal(2)
+        expect(plan.external_paths[0]).to_equal(plan.inputs[1].file_path)
+        expect(plan.external_paths[1]).to_equal(plan.inputs[2].file_path)
+
+        val sdn = linker_transport_plan_to_sdn_v1(plan)
+        expect(sdn).to_contain("linker_transport_plan:")
+        expect(sdn).to_contain("buffer_input_count: 1")
+        expect(sdn).to_contain("spooled_from_buffer_count: 1")
+        expect(sdn).to_contain("payload_writes_on_hit: 0")
+        expect(sdn).to_contain("window_live_bytes_after_index: 0")
+
+        val _sp = smf_object_spool_release_v1(spool)
+        dir_remove(tmp, true)
+
+    it "orders external paths deterministically and preserves duplicate archives and zero-copy hits":
+        # @req REQ-MEM-012
+        val tmp = "build/tmp/link_bridge_spec_external"
+        dir_remove(tmp, true)
+        val policy = ObjectHandoffPolicyV1(
+            high_watermark_bytes: 1024,
+            low_watermark_bytes: 256,
+            max_ram_object_bytes: 512,
+            disk_free_reserve_bytes: 64,
+            provider_accepts_buffers: true,
+            single_unit_emergency_reserve_bytes: 64
+        )
+        var q = object_handoff_queue_new_v1(policy, "{tmp}/spool", "{tmp}/cas")
+
+        # Complete out of logical order: pos 2 (spool), pos 3 (archive), pos 0 (owned buffer), pos 1 (duplicate archive hit)
+        val r2 = object_handoff_publish_file_v1(
+            q, OBJ_INPUT_NATIVE, "x86_64-linux", "unit_c.o", 2, 1, _fake_elf_bytes(2, 96), 8192, false)
+        expect(r2.ok).to_be(true)
+        q = r2.queue
+
+        val r3 = object_handoff_publish_file_v1(
+            q, OBJ_INPUT_ARCHIVE, "x86_64-linux", "libbase.a", 3, 2, _fake_elf_bytes(9, 80), 8192, false)
+        expect(r3.ok).to_be(true)
+        q = r3.queue
+
+        val r0 = object_handoff_enqueue_owned_buffer_v1(
+            q, OBJ_INPUT_NATIVE, "x86_64-linux", "unit_a.o", 0, 1, _fake_elf_bytes(0, 72))
+        expect(r0.ok).to_be(true)
+        q = r0.queue
+
+        val r1 = object_handoff_admit_cached_v1(
+            q, OBJ_INPUT_ARCHIVE, "x86_64-linux", "libbase.a", 1, 2,
+            r3.descriptor.file_path, 0, r3.descriptor.size_bytes, r3.descriptor.content_digest)
+        expect(r1.ok).to_be(true)
+        q = r1.queue
+
+        val cfg = linker_transport_config_external_v1(
+            "x86_64-linux", "{tmp}/app.elf", 48)
+        val plan = linker_transport_plan_from_queue_v1(q, cfg)
+
+        expect(plan.ok).to_be(true)
+        expect(plan.mode).to_equal(LINK_TRANSPORT_EXTERNAL_PATHS)
+        expect(plan.buffer_input_count).to_equal(0)
+        expect(plan.spooled_from_buffer_count).to_equal(1)
+        expect(plan.pinned_file_input_count).to_equal(3)
+        expect(plan.zero_copy_hit_count).to_equal(1)
+        expect(plan.payload_writes_on_hit).to_equal(0)
+        expect(plan.window_live_bytes_after_index).to_equal(0)
+        expect(plan.window_peak_bytes).to_equal(48)
+
+        expect(plan.inputs.len()).to_equal(4)
+        expect(plan.inputs[0].logical_name).to_equal("unit_a.o")
+        expect(plan.inputs[0].logical_position).to_equal(0)
+        expect(plan.inputs[0].uses_buffer_route).to_be(false)
+        expect(plan.inputs[0].backing_kind).to_equal(OBJ_BACKING_SPOOL_FILE)
+
+        expect(plan.inputs[1].logical_name).to_equal("libbase.a")
+        expect(plan.inputs[1].logical_position).to_equal(1)
+        expect(plan.inputs[1].is_cache_hit).to_be(true)
+        expect(plan.inputs[1].backing_kind).to_equal(OBJ_BACKING_PINNED_FILE_RANGE)
+
+        expect(plan.inputs[2].logical_name).to_equal("unit_c.o")
+        expect(plan.inputs[2].logical_position).to_equal(2)
+
+        expect(plan.inputs[3].logical_name).to_equal("libbase.a")
+        expect(plan.inputs[3].logical_position).to_equal(3)
+
+        expect(plan.external_paths.len()).to_equal(4)
+        expect(plan.external_paths[0]).to_equal(plan.inputs[0].file_path)
+        expect(plan.external_paths[1]).to_equal(r3.descriptor.file_path)
+        expect(plan.external_paths[2]).to_equal(r2.descriptor.file_path)
+        expect(plan.external_paths[3]).to_equal(r3.descriptor.file_path)
+
+        dir_remove(tmp, true)
+
+    it "fails closed on empty queue, target_abi mismatch, and unspillable owned buffers":
+        # @req REQ-MEM-012
+        val tmp = "build/tmp/link_bridge_spec_fail_closed"
+        dir_remove(tmp, true)
+        val policy = ObjectHandoffPolicyV1(
+            high_watermark_bytes: 1024,
+            low_watermark_bytes: 256,
+            max_ram_object_bytes: 512,
+            disk_free_reserve_bytes: 64,
+            provider_accepts_buffers: true,
+            single_unit_emergency_reserve_bytes: 64
+        )
+        val empty_q = object_handoff_queue_new_v1(policy, "{tmp}/spool", "{tmp}/cas")
+        val cfg = linker_transport_config_external_v1("x86_64-linux", "{tmp}/out.elf", 64)
+        val empty_plan = linker_transport_plan_from_queue_v1(empty_q, cfg)
+        expect(empty_plan.ok).to_be(false)
+        expect(empty_plan.error).to_contain("empty-handoff-queue")
+
+        val bad_abi_res = object_handoff_publish_file_v1(
+            empty_q, OBJ_INPUT_NATIVE, "aarch64-linux", "wrong.o", 0, 1, _fake_elf_bytes(1, 64), 4096, false)
+        expect(bad_abi_res.ok).to_be(true)
+        val bad_abi_plan = linker_transport_plan_from_queue_v1(bad_abi_res.queue, cfg)
+        expect(bad_abi_plan.ok).to_be(false)
+        expect(bad_abi_plan.error).to_contain("target-abi-mismatch")
+
+        val unbacked_q = object_handoff_queue_new_v1(policy, "", "")
+        val unbacked_buf = object_handoff_enqueue_owned_buffer_v1(
+            unbacked_q, OBJ_INPUT_NATIVE, "x86_64-linux", "nospill.o", 0, 1, _fake_elf_bytes(7, 64))
+        expect(unbacked_buf.ok).to_be(true)
+        val unbacked_plan = linker_transport_plan_from_queue_v1(unbacked_buf.queue, cfg)
+        expect(unbacked_plan.ok).to_be(false)
+        expect(unbacked_plan.error).to_contain("owned-buffer-spill-failed")
+        expect(unbacked_plan.window_live_bytes_after_index).to_equal(0)
+
+        val err_sdn = linker_transport_plan_to_sdn_v1(bad_abi_plan)
+        expect(err_sdn).to_contain("linker_transport_plan:")
+        expect(err_sdn).to_contain("ok: false")
+
+        dir_remove(tmp, true)
