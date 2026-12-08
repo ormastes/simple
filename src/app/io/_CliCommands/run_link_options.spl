@@ -1,0 +1,134 @@
+# Lightweight `--link` and `run` argument parsing + preload helpers.
+# Kept separate from handler_commands.spl / run_commands.spl so light callers
+# and unit specs do not load the full compiler driver closure.
+
+use app.io._CliCommands.profile_policy_helpers.{_run_normalize_profile_name, _run_valid_profile_names_help}
+use app.io._CliCommands.sdn_config_reader.{_run_normalize_value_match_mode}
+use compiler.backend.interpreter_linked_sffi.{interpreter_register_linked_library}
+
+pub struct CliRunParsedArgs:
+    file_path: text
+    program_args: [text]
+    link_libs: [text]
+    result_file: text
+    profile_value: text
+    value_match_cli: text
+    show_help: bool
+    error: text
+
+pub fn cli_run_help_text() -> text:
+    "Usage: simple run [options] <file.spl> [args...]\n" +
+    "Explicitly runs a Simple file\n\n" +
+    "Options:\n" +
+    "  --link <path>                  Preload shared library for extern fn SFFI (repeatable)\n" +
+    "  --link=<path>                  Same as above\n" +
+    "  --profile=<name>               Safety profile\n" +
+    "  --value-match-exhaustiveness=<warn|error>\n" +
+    "  --test-result-file=<path>      Write test result file\n" +
+    "  -h, --help                     Show this help message"
+
+pub fn parse_cli_run_args(run_args: [text]) -> CliRunParsedArgs:
+    var file_path = ""
+    var program_args: [text] = []
+    var link_libs: [text] = []
+    var result_file = ""
+    var profile_value = ""
+    var value_match_cli = ""
+    var parse_internal = true
+    var i = 0
+    while i < run_args.len():
+        val arg = run_args[i]
+        if parse_internal and arg == "--":
+            parse_internal = false
+            if file_path != "":
+                program_args = program_args.push(arg)
+        elif parse_internal and (arg == "--help" or arg == "-h") and file_path == "":
+            return CliRunParsedArgs(
+                file_path: "",
+                program_args: [],
+                link_libs: link_libs,
+                result_file: result_file,
+                profile_value: profile_value,
+                value_match_cli: value_match_cli,
+                show_help: true,
+                error: ""
+            )
+        elif parse_internal and arg == "--link":
+            if i + 1 >= run_args.len() or run_args[i + 1] == "":
+                return CliRunParsedArgs(
+                    file_path: file_path,
+                    program_args: program_args,
+                    link_libs: link_libs,
+                    result_file: result_file,
+                    profile_value: profile_value,
+                    value_match_cli: value_match_cli,
+                    show_help: false,
+                    error: "--link requires a shared library path"
+                )
+            i = i + 1
+            link_libs = link_libs.push(run_args[i])
+        elif parse_internal and arg.starts_with("--link="):
+            val lib = arg.substring(7)
+            if lib == "":
+                return CliRunParsedArgs(
+                    file_path: file_path,
+                    program_args: program_args,
+                    link_libs: link_libs,
+                    result_file: result_file,
+                    profile_value: profile_value,
+                    value_match_cli: value_match_cli,
+                    show_help: false,
+                    error: "--link= requires a non-empty shared library path"
+                )
+            link_libs = link_libs.push(lib)
+        elif parse_internal and arg.starts_with("--test-result-file="):
+            result_file = arg.substring(19)
+        elif parse_internal and arg.starts_with("--value-match-exhaustiveness="):
+            val raw_vm = arg.substring(29)
+            value_match_cli = _run_normalize_value_match_mode(raw_vm)
+            if value_match_cli == "":
+                return CliRunParsedArgs(
+                    file_path: file_path,
+                    program_args: program_args,
+                    link_libs: link_libs,
+                    result_file: result_file,
+                    profile_value: profile_value,
+                    value_match_cli: "",
+                    show_help: false,
+                    error: "invalid value for --value-match-exhaustiveness: {raw_vm}\n  Valid: warn, error"
+                )
+        elif parse_internal and arg.starts_with("--profile="):
+            val raw_profile = arg.substring(10)
+            val normalized = _run_normalize_profile_name(raw_profile)
+            if normalized == "":
+                return CliRunParsedArgs(
+                    file_path: file_path,
+                    program_args: program_args,
+                    link_libs: link_libs,
+                    result_file: result_file,
+                    profile_value: "",
+                    value_match_cli: value_match_cli,
+                    show_help: false,
+                    error: "invalid value for --profile: {raw_profile}\n  Valid: {_run_valid_profile_names_help()}"
+                )
+            profile_value = normalized
+        elif file_path == "":
+            file_path = arg
+        else:
+            program_args = program_args.push(arg)
+        i = i + 1
+    CliRunParsedArgs(
+        file_path: file_path,
+        program_args: program_args,
+        link_libs: link_libs,
+        result_file: result_file,
+        profile_value: profile_value,
+        value_match_cli: value_match_cli,
+        show_help: false,
+        error: ""
+    )
+
+pub fn cli_register_linked_libraries(link_libs: [text]) -> Result<(), text>:
+    for lib in link_libs:
+        interpreter_register_linked_library(lib)?
+    Ok(())

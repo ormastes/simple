@@ -1,0 +1,142 @@
+# Process-scoped `--link <shared-lib>` registry and dynamic SFFI call dispatch
+# for the pure-Simple interpreter (`InterpreterBackendImpl` / `interpreter_run_abi`).
+#
+# Mirrors the Rust seed's `LINKED_LIBRARIES` / `register_linked_library` /
+# `try_call_linked_library` in `interpreter_extern/dynamic_sffi.rs` using the
+# existing runtime loader ABI (`spl_dlopen`, `spl_dlsym`, `spl_wffi_call_i64`).
+
+use compiler.backend.backend_types.{BackendError, Value}
+
+@unsafe(reason: "raw dynamic library admission ABI", capabilities: [ffi])
+extern fn spl_dlopen(path: text) -> i64
+@unsafe(reason: "raw dynamic symbol resolution ABI", capabilities: [ffi, raw_ptr])
+extern fn spl_dlsym(handle: i64, name: text) -> i64
+@unsafe(reason: "untyped integer-only foreign call ABI", capabilities: [ffi, raw_ptr])
+extern fn spl_wffi_call_i64(fptr: i64, args: [i64], nargs: i64) -> i64
+@unsafe(reason: "raw heap allocation for temporary C-string SFFI marshaling", capabilities: [ffi, raw_ptr])
+extern fn rt_alloc(size: i64) -> i64
+@unsafe(reason: "raw heap free for temporary C-string SFFI marshaling", capabilities: [ffi, raw_ptr])
+extern fn rt_free(ptr: i64)
+@unsafe(reason: "raw byte write for NUL-terminated C-string SFFI marshaling", capabilities: [ffi, raw_ptr])
+extern fn rt_ptr_write_u8(addr: i64, offset: i64, value: i64)
+
+val MAX_LINKED_SFFI_ARGS: i64 = 8
+
+var _linked_lib_paths: [text] = []
+var _linked_lib_handles: [i64] = []
+var _linked_symbol_addrs: Dict<text, i64> = {}
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in interpreter_register_linked_library", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+pub fn interpreter_register_linked_library(path: text) -> Result<(), text>:
+    if path.trim() == "":
+        return Err("--link requires a shared library path")
+    for existing in _linked_lib_paths:
+        if existing == path:
+            return Ok(())
+    val handle = unsafe(capabilities: [ffi]):
+        spl_dlopen(path)
+    if handle <= 0:
+        return Err("failed to load linked shared library '{path}'")
+    _linked_lib_paths.push(path)
+    _linked_lib_handles.push(handle)
+    _linked_symbol_addrs = {}
+    Ok(())
+
+pub fn interpreter_clear_linked_libraries():
+    _linked_lib_paths = []
+    _linked_lib_handles = []
+    _linked_symbol_addrs = {}
+
+pub fn interpreter_has_linked_libraries() -> bool:
+    _linked_lib_handles.len() > 0
+
+pub fn interpreter_linked_library_paths() -> [text]:
+    var out: [text] = []
+    for p in _linked_lib_paths:
+        out.push(p)
+    out
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _linked_resolve_symbol", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi", "raw_ptr"])
+fn _linked_resolve_symbol(name: text) -> i64:
+    if _linked_lib_handles.len() == 0:
+        return 0
+    val cached = _linked_symbol_addrs.get(name)
+    if cached.is_some():
+        return cached.unwrap()
+    for handle in _linked_lib_handles:
+        val addr = unsafe(capabilities: [ffi, raw_ptr]):
+            spl_dlsym(handle, name)
+        if addr > 0:
+            _linked_symbol_addrs[name] = addr
+            return addr
+    _linked_symbol_addrs[name] = 0
+    0
+
+pub fn interpreter_has_linked_library_symbol(name: text) -> bool:
+    _linked_resolve_symbol(name) > 0
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _linked_free_c_strings", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi", "raw_ptr"])
+fn _linked_free_c_strings(ptrs: [i64]):
+    for ptr in ptrs:
+        if ptr != 0:
+            unsafe(capabilities: [ffi, raw_ptr]):
+                rt_free(ptr)
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _linked_alloc_c_string", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi", "raw_ptr"])
+fn _linked_alloc_c_string(s: text, fn_name: text, arg_index: i64) -> Result<i64, BackendError>:
+    val bytes = s.bytes()
+    var i: i64 = 0
+    while i < bytes.len():
+        if bytes[i] == 0u8:
+            return Err(BackendError.type_error("linked SFFI function '{fn_name}' argument {arg_index} string contains interior NUL byte", None))
+        i = i + 1
+    val ptr = unsafe(capabilities: [ffi, raw_ptr]):
+        rt_alloc(bytes.len() + 1)
+    if ptr == 0:
+        return Err(BackendError.runtime_error("linked SFFI function '{fn_name}' failed to allocate C string buffer", None))
+    var j: i64 = 0
+    while j < bytes.len():
+        val b = bytes[j] as i64
+        unsafe(capabilities: [ffi, raw_ptr]):
+            rt_ptr_write_u8(ptr, j, b)
+        j = j + 1
+    unsafe(capabilities: [ffi, raw_ptr]):
+        rt_ptr_write_u8(ptr, bytes.len(), 0)
+    Ok(ptr)
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in interpreter_try_call_linked_library", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi", "raw_ptr"])
+pub fn interpreter_try_call_linked_library(name: text, args: [Value]) -> Result<Value, BackendError>?:
+    if _linked_lib_handles.len() == 0:
+        return None
+    val fptr = _linked_resolve_symbol(name)
+    if fptr <= 0:
+        return None
+    val nargs = args.len()
+    if nargs > MAX_LINKED_SFFI_ARGS:
+        return Some(Err(BackendError.runtime_error("linked SFFI dispatch: function '{name}' has {nargs} arguments (max {MAX_LINKED_SFFI_ARGS} supported)", None)))
+    var raw_args: [i64] = []
+    var c_strings: [i64] = []
+    var idx: i64 = 0
+    while idx < nargs:
+        val v = args[idx]
+        match v:
+            case Value.Int(n):
+                raw_args.push(n)
+            case Value.Bool(b):
+                raw_args.push(if b: 1 else: 0)
+            case Value.String(s):
+                match _linked_alloc_c_string(s, name, idx):
+                    case Ok(ptr):
+                        c_strings.push(ptr)
+                        raw_args.push(ptr)
+                    case Err(err):
+                        _linked_free_c_strings(c_strings)
+                        return Some(Err(err))
+            case _:
+                _linked_free_c_strings(c_strings)
+                return Some(Err(BackendError.type_error("linked SFFI function '{name}' argument {idx} has unsupported type", None)))
+        idx = idx + 1
+    val result = unsafe(capabilities: [ffi, raw_ptr]):
+        spl_wffi_call_i64(fptr, raw_args, nargs)
+    _linked_free_c_strings(c_strings)
+    Some(Ok(Value.Int(result)))

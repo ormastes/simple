@@ -1,6 +1,8 @@
 #![allow(REQC004)]
 # CLI commands — web/compile/replay/check handler dispatch
-use app.io._CliCommands.run_commands.{cli_run_file, cli_not_implemented}
+use app.io._CliCommands.run_commands.{cli_run_file, cli_run_file_with_links, cli_not_implemented}
+use app.io._CliCommands.run_link_options.{CliRunParsedArgs, cli_run_help_text, parse_cli_run_args, cli_register_linked_libraries}
+export use app.io._CliCommands.run_link_options.{CliRunParsedArgs, cli_run_help_text, parse_cli_run_args}
 use app.io.strict_jit_run.{cli_backend_jit_required_v1, cli_strict_jit_run_v1}
 use app.io.collection_profile_run.{collection_run_options, collection_run_file}
 # CLI Command Handlers - Command dispatch functions
@@ -138,45 +140,23 @@ pub fn cli_handle_run(args: [text], gc_log: bool, gc_off: bool) -> i64:
     if capture.error != "":
         _cli_eprint("Error: {capture.error}")
         return 1
-    val run_args = capture.args
-    if run_args.len() > 0:
-        var program_args: [text] = []
-        var result_file = ""
-        var profile_value = ""
-        var value_match_cli = ""
-        var parse_internal = true
-        for arg in run_args[1:]:
-            if parse_internal and arg == "--":
-                parse_internal = false
-                program_args = program_args.push(arg)
-            elif parse_internal and arg.starts_with("--test-result-file="):
-                result_file = arg.substring(19)
-            elif parse_internal and arg.starts_with("--value-match-exhaustiveness="):
-                val raw_vm = arg.substring(29)
-                value_match_cli = _run_normalize_value_match_mode(raw_vm)
-                if value_match_cli == "":
-                    _cli_eprint("Error: invalid value for --value-match-exhaustiveness: {raw_vm}")
-                    _cli_eprint("  Valid: warn, error")
-                    return 1
-            elif parse_internal and arg.starts_with("--profile="):
-                val raw_profile = arg.substring(10)
-                val normalized = _run_normalize_profile_name(raw_profile)
-                if normalized == "":
-                    _cli_eprint("Error: invalid value for --profile: {raw_profile}")
-                    _cli_eprint("  Valid: {_run_valid_profile_names_help()}")
-                    return 1
-                profile_value = normalized
-            else:
-                program_args = program_args.push(arg)
+    val parsed = parse_cli_run_args(capture.args)
+    if parsed.show_help:
+        print cli_run_help_text()
+        return 0
+    if parsed.error != "":
+        _cli_eprint("Error: {parsed.error}")
+        return 1
+    if parsed.file_path != "":
         val previous_result_file = env_get("SIMPLE_TEST_RESULT_FILE") ?? ""
-        if result_file != "" and not env_set("SIMPLE_TEST_RESULT_FILE", result_file):
+        if parsed.result_file != "" and not env_set("SIMPLE_TEST_RESULT_FILE", parsed.result_file):
             return 1
-        val resolved_profile = _run_resolve_profile(profile_value)
+        val resolved_profile = _run_resolve_profile(parsed.profile_value)
         val previous_safety_profile = env_get("SIMPLE_SAFETY_PROFILE") ?? ""
         if resolved_profile != "" and not env_set("SIMPLE_SAFETY_PROFILE", resolved_profile):
             return 1
         val previous_value_match = env_get("SIMPLE_VALUE_MATCH_EXHAUSTIVENESS") ?? ""
-        var resolved_value_match = value_match_cli
+        var resolved_value_match = parsed.value_match_cli
         if resolved_value_match == "" and previous_value_match == "":
             resolved_value_match = run_read_sdn_value_match_mode("simple.sdn")
         if resolved_value_match != "" and not env_set("SIMPLE_VALUE_MATCH_EXHAUSTIVENESS", resolved_value_match):
@@ -184,15 +164,24 @@ pub fn cli_handle_run(args: [text], gc_log: bool, gc_off: bool) -> i64:
         # Capture must execute in the owner process: a delegated child has a
         # different ABI channel and cannot contribute to this snapshot.
         val code = if capture.output != "" or capture.input != "":
-            var invocation = capture
-            invocation.args = [run_args[0]]
-            for arg in program_args: invocation.args.push(arg)
-            collection_run_file(invocation, gc_log, gc_off)
+            var link_ok = true
+            match cli_register_linked_libraries(parsed.link_libs):
+                case Ok(_): ()
+                case Err(msg):
+                    _cli_eprint("error: {msg}")
+                    link_ok = false
+            if not link_ok:
+                1
+            else:
+                var invocation = capture
+                invocation.args = [parsed.file_path]
+                for arg in parsed.program_args: invocation.args.push(arg)
+                collection_run_file(invocation, gc_log, gc_off)
         else:
-            cli_run_file(run_args[0], program_args, gc_log, gc_off)
+            cli_run_file_with_links(parsed.file_path, parsed.program_args, gc_log, gc_off, parsed.link_libs)
         if capture.output != "" and code != 0:
             _cli_eprint("Error: collection capture execution or publication failed")
-        if result_file != "" and not env_set("SIMPLE_TEST_RESULT_FILE", previous_result_file):
+        if parsed.result_file != "" and not env_set("SIMPLE_TEST_RESULT_FILE", previous_result_file):
             return 1
         if resolved_profile != "" and not env_set("SIMPLE_SAFETY_PROFILE", previous_safety_profile):
             return 1
