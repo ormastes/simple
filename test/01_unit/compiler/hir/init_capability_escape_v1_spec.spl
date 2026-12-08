@@ -31,15 +31,18 @@ use compiler.hir.hir_lowering.required_field_init_v1.*
 fn check(source: text, name: text, switch: text) -> RequiredInitReportV1:
     val filename = "init_escape_" + name + ".spl"
     val saved_bootstrap = env_get("SIMPLE_BOOTSTRAP")
+    val saved_escape = env_get("SIMPLE_INIT_CAPABILITY_ESCAPE")
     env_set("SIMPLE_BOOTSTRAP", "0")
     env_set("SIMPLE_INIT_CAPABILITY_ESCAPE", switch)
+    init_capability_escape_mode_reload_v1()
     val module = parse_full_frontend(source, filename, filename, Logger(level: 0))
     var hir_lowering = HirLowering.with_filename(filename)
     val hir = hir_lowering.lower_module(module)
     env_set("SIMPLE_BOOTSTRAP", saved_bootstrap)
     val report = hir_required_field_init_check_v1(hir.name, hir.path, hir.symbols, module.classes,
         hir.classes, hir.structs, hir.functions)
-    env_set("SIMPLE_INIT_CAPABILITY_ESCAPE", "")
+    env_set("SIMPLE_INIT_CAPABILITY_ESCAPE", saved_escape)
+    init_capability_escape_mode_reload_v1()
     report
 
 fn codes(report: RequiredInitReportV1) -> text:
@@ -51,7 +54,7 @@ fn codes(report: RequiredInitReportV1) -> text:
 val NODE_CLASS: text = "@support_async_immutable\nclass HirNode:\n    id: i64\n    body: text\n    inferred: i64\n"
 val ASYNC_STAND_IN: text = "fn async_init(x: i64) -> i64:\n    x\n"
 
-describe "Producer capability escape (E_INIT_CAPABILITY_ESCAPE, provisional, default off)":
+describe "Producer capability escape (E_INIT_CAPABILITY_ESCAPE, default on)":
     it "reports a mutable local passed to the producer when the switch is on (repro)":
         # @req REQ-IMM-ASY-ESC
         step("Bind `inferred` to a producer that takes a `var` local")
@@ -60,10 +63,10 @@ describe "Producer capability escape (E_INIT_CAPABILITY_ESCAPE, provisional, def
         expect(codes(report)).to_equal("E_INIT_CAPABILITY_ESCAPE:HirNode.inferred;")
         expect(report.rows[0].diagnostic.fixes.len() >= 1).to_equal(true)
 
-    it "is off by default: identical report to a build without the check (off-identity)":
+    it "is on by default while preserving explicit off override (off-identity)":
         # @req REQ-IMM-ASY-ESC
         val src = NODE_CLASS + ASYNC_STAND_IN + "fn build() -> HirNode:\n    var counter = 3\n    HirNode(id: 1, body: \"b\", inferred: async_init(counter))\n"
-        expect(codes(check(src, "var_off", ""))).to_equal("")
+        expect(codes(check(src, "var_default", ""))).to_equal("E_INIT_CAPABILITY_ESCAPE:HirNode.inferred;")
         expect(codes(check(src, "var_off_word", "off"))).to_equal("")
 
     it "accepts an immutable local and a literal as the producer argument (neighbouring pattern)":
@@ -120,8 +123,8 @@ describe "Owner rule: the producer input must be immutable at the point of assig
         expect(codes(check(producer_src("", "k: i64", "k"), "val_param", "on"))).to_equal("")
         expect(codes(check(producer_src("    val k = 3\n", "", "(\: k)()"), "closure_val", "on"))).to_equal("")
 
-    it "stays off-identical for every new form when the switch is unset":
+    it "stays off-identical for every new form when the switch is off":
         # @req REQ-IMM-ASY-ESC
-        expect(codes(check(producer_src("    var counter = 3\n", "", "counter + 1"), "nested_off", ""))).to_equal("")
-        expect(codes(check(producer_src("", "c: mut i64", "c"), "mut_param_off", ""))).to_equal("")
-        expect(codes(check(producer_src("    var counter = 3\n", "", "(\: counter)()"), "closure_off", ""))).to_equal("")
+        expect(codes(check(producer_src("    var counter = 3\n", "", "counter + 1"), "nested_off", "off"))).to_equal("")
+        expect(codes(check(producer_src("", "c: mut i64", "c"), "mut_param_off", "off"))).to_equal("")
+        expect(codes(check(producer_src("    var counter = 3\n", "", "(\: counter)()"), "closure_off", "off"))).to_equal("")

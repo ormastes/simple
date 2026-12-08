@@ -1212,7 +1212,9 @@ var UNSAFE_ANNOTATIONS: [text] = []
 fn parser_unsafe_annotations_get() -> [text]:
     UNSAFE_ANNOTATIONS
 
-fn parser_record_unsafe_annotation(decl_idx: i64):
+# reason: flat-AST declaration index side-table recorder matching parser_unsafe_annotation_* sibling API
+@allow(primitive_api)
+pub fn parser_record_unsafe_annotation(decl_idx: i64):
     if PENDING_UNSAFE == 1 and decl_idx >= 0:
         UNSAFE_ANNOTATIONS.push("{decl_idx}|" + PENDING_UNSAFE_CAPS.join(",") + "|" + PENDING_UNSAFE_REASON)
 
@@ -1250,7 +1252,7 @@ pub fn parser_unsafe_annotation_reason(decl_idx: i64) -> text:
         return ""
     rest.substring(bar + 1, rest.byte_len())
 
-fn parser_reset_pending_unsafe():
+pub fn parser_reset_pending_unsafe():
     """Clear the pending `@unsafe` slots after they have been attached.
 
     The module-decl loop clears these through
@@ -1289,6 +1291,8 @@ pub fn parser_parse_member_attribute() -> bool:
     val attr_name = declaration_identifier_text(par_kind_get(), par_text_get())
     if attr_name == "":
         parser_error("expected attribute name after `@` in class body")
+        parser_clear_pending_member_attrs_v1()
+        parser_reset_pending_unsafe()
         return true
     parser_advance()
     # Member-position attributes deliberately do NOT run the unknown-decorator
@@ -1306,6 +1310,7 @@ pub fn parser_parse_member_attribute() -> bool:
         return true
     var attr_reason = ""
     var attr_caps: [text] = []
+    var member_raw_args = ""
     if par_kind_get() == 140:
         parser_advance()
         var depth = 1
@@ -1315,6 +1320,18 @@ pub fn parser_parse_member_attribute() -> bool:
                 # EOF inside the argument list: stop rather than spin. The
                 # surrounding member loop reports the real structural error.
                 break
+            if attr_name == "requires_ready":
+                if k == 141 and depth == 1:
+                    depth = 0
+                    parser_advance()
+                    continue
+                if k == 140:
+                    depth = depth + 1
+                elif k == 141:
+                    depth = depth - 1
+                member_raw_args = member_raw_args + parser_attr_token_text()
+                parser_advance()
+                continue
             if k == 140:
                 depth = depth + 1
                 parser_advance()
@@ -1345,6 +1362,11 @@ pub fn parser_parse_member_attribute() -> bool:
         PENDING_UNSAFE = 1
         PENDING_UNSAFE_REASON = attr_reason
         PENDING_UNSAFE_CAPS = attr_caps
+    elif attr_name == "requires_ready":
+        if member_raw_args == "":
+            PENDING_MEMBER_ATTRS.push(attr_name)
+        else:
+            PENDING_MEMBER_ATTRS.push(attr_name + "(" + member_raw_args + ")")
     parser_skip_newlines_and_semicolons()
     true
 
@@ -1381,6 +1403,7 @@ fn parser_attr_token_text() -> text:
 # module-body loop iteration) and are cleared per-declaration by
 # parser_reset_pending_vhdl_decorators, exactly like PENDING_UNSAFE_*.
 var PENDING_DECL_ATTRS: [text] = []
+var PENDING_MEMBER_ATTRS: [text] = []
 # One entry per decorated enum: "enum_name|attr1|attr2". Reset per module.
 # Read by module_assembly.spl so the annotation reaches ParserEnum -> HirEnum
 # (doc/08_tracking/bug/enum_decorators_dropped_before_hir_2026-08-21.md).
@@ -1403,7 +1426,7 @@ fn parser_pending_asm_placement() -> text:
     for spelling in PENDING_DECL_ATTRS:
         val paren = spelling.index_of("(")
         val attr_name = if paren >= 0: spelling[0:paren] else: spelling
-        if attr_name == "naked" or attr_name == "section" or attr_name == "align" or attr_name == "global" or attr_name == "noreturn" or attr_name == "entry" or attr_name == "interrupt" or attr_name == "export" or attr_name == "inline" or attr_name == "simd":
+        if attr_name == "naked" or attr_name == "section" or attr_name == "align" or attr_name == "global" or attr_name == "noreturn" or attr_name == "entry" or attr_name == "interrupt" or attr_name == "export" or attr_name == "inline" or attr_name == "simd" or attr_name == "requires_ready":
             out.push(spelling)
         elif paren < 0:
             # Bare marker decorators (`@logged`) reach ParserFunction.attributes
@@ -1412,6 +1435,14 @@ fn parser_pending_asm_placement() -> text:
             # reinterpreted, and every existing consumer matches by name.
             out.push(spelling)
     out.join("|")
+
+pub fn parser_pending_member_asm_placement() -> text:
+    if PENDING_MEMBER_ATTRS.len() == 0:
+        return ""
+    PENDING_MEMBER_ATTRS.join("|")
+
+pub fn parser_clear_pending_member_attrs_v1():
+    PENDING_MEMBER_ATTRS = []
 
 # Trailing decimal run inside a decorator spelling's parentheses, e.g.
 # "unroll(4)" -> 4, "pipeline(ii=3)" -> 3, "memory(banks=2)" -> 2. Returns 0
@@ -1548,7 +1579,7 @@ pub fn parser_pending_pools_promote_transient_owners() -> bool:
     promoted = _pending_pool_promote_text([PENDING_CLOCKED_ARGS]) and promoted
     promoted = _pending_pool_promote_i64([PENDING_VHDL_GENERIC_ARGS]) and promoted
     promoted = _pending_pool_promote_text([PENDING_UNSAFE_CAPS]) and promoted
-    promoted = _pending_pool_promote_text([PENDING_DECL_ATTRS]) and promoted
+    promoted = _pending_pool_promote_text([PENDING_DECL_ATTRS, PENDING_MEMBER_ATTRS]) and promoted
     promoted
 
 fn parser_record_enum_open_regions(enum_name: text, complete_open: bool, dyn_open: bool):
@@ -1612,6 +1643,7 @@ fn parse_enum_open_section_body():
 fn parser_reset_pending_vhdl_decorators():
     representation_reject_pending_v1()
     PENDING_DECL_ATTRS = []
+    PENDING_MEMBER_ATTRS = []
     PENDING_HARDWARE = 0
     PENDING_CLOCKED_ARGS = []
     PENDING_VHDL_GENERIC_ARGS = []
@@ -1731,11 +1763,13 @@ pub fn parse_module_body():
                 val d = parse_fn_decl(1)  # 1 = is_async
                 decl_set_asm_placement(d, parser_pending_asm_placement())
                 parser_apply_pending_kernel_attrs(d)
+                parser_record_unsafe_annotation(d)
                 module_add_source_decl_v1(d, visibility_observation_row)
                 parser_reset_pending_vhdl_decorators()
             else:
                 representation_reject_pending_v1()
                 parser_error("expected 'fn' after 'async'")
+                parser_reset_pending_vhdl_decorators()
         elif par_kind_get() == 20:
             val d = parse_fn_decl(0)  # 0 = not async
             decl_set_asm_placement(d, parser_pending_asm_placement())
@@ -1753,6 +1787,8 @@ pub fn parse_module_body():
             # an explicit self param (parity with the Rust parser, which routes
             # top-level Me to parse_function).
             val me_d = parse_fn_decl(0)
+            decl_set_asm_placement(me_d, parser_pending_asm_placement())
+            parser_record_unsafe_annotation(me_d)
             module_add_source_decl_v1(me_d, visibility_observation_row)
             parser_reset_pending_vhdl_decorators()
         elif par_kind_get() == 30:
@@ -1768,6 +1804,8 @@ pub fn parse_module_body():
             parser_advance()
             if par_kind_get() == 20 or par_kind_get() == 34:
                 val static_fn_d = parse_fn_decl(0)
+                decl_set_asm_placement(static_fn_d, parser_pending_asm_placement())
+                parser_record_unsafe_annotation(static_fn_d)
                 module_add_source_decl_v1(static_fn_d, visibility_observation_row)
                 parser_reset_pending_vhdl_decorators()
             else:
@@ -1852,6 +1890,8 @@ pub fn parse_module_body():
                 # const fn -- parse as normal function with comptime flag
                 val cfd = parse_fn_decl(0)
                 decl_set_comptime(cfd)
+                decl_set_asm_placement(cfd, parser_pending_asm_placement())
+                parser_record_unsafe_annotation(cfd)
                 module_add_source_decl_v1(cfd, visibility_observation_row)
                 parser_reset_pending_vhdl_decorators()
             else:
@@ -2286,6 +2326,8 @@ pub fn parse_module_body():
                 val eff_is_fn: bool = par_kind_get() == 20 or par_kind_get() == 34
                 if eff_is_fn:
                     val eff_d = parse_fn_decl(0)
+                    decl_set_asm_placement(eff_d, parser_pending_asm_placement())
+                    parser_record_unsafe_annotation(eff_d)
                     module_add_decl(eff_d)
                     val eff_helper = expr_ident("__effect_decl", 0)
                     var eff_args: [i64] = []
@@ -2327,6 +2369,7 @@ pub fn parse_module_body():
                             parser_warn("W-RT-PROFILE-001: implicit @rt defaults to critical; write @rt(critical)")
                     val rt_d = parse_fn_decl(0)
                     decl_set_asm_placement(rt_d, parser_pending_asm_placement())
+                    parser_record_unsafe_annotation(rt_d)
                     if is_hal_tag:
                         var rt_hal_flags = 1
                         var rt_hal_index = 1
@@ -2390,6 +2433,8 @@ pub fn parse_module_body():
                 val adv_is_fn: bool = par_kind_get() == 20 or par_kind_get() == 34
                 if adv_is_fn:
                     val adv_d = parse_fn_decl(0)
+                    decl_set_asm_placement(adv_d, parser_pending_asm_placement())
+                    parser_record_unsafe_annotation(adv_d)
                     module_add_decl(adv_d)
                     # A BARE `@readonly` with no `@advice` above it is not an
                     # advice declaration at all -- recording one would invent a
@@ -2446,6 +2491,8 @@ pub fn parse_module_body():
             elif decorator_name == "gpu_kernel" or decorator_name == "gpu":
                 if par_kind_get() == 20 or par_kind_get() == 34:
                     val d = parse_fn_decl(0)
+                    decl_set_asm_placement(d, parser_pending_asm_placement())
+                    parser_record_unsafe_annotation(d)
                     decl_is_gpu_kernel_set_at(d, 1)
                     if gpu_target_arg.len() > 0:
                         decl_set_gpu_target_text(d, gpu_target_arg)
@@ -2771,6 +2818,8 @@ pub fn parse_module_body():
                     elif par_kind_get() == 20:
                         val ctfd = parse_fn_decl(0)
                         decl_set_comptime(ctfd)
+                        decl_set_asm_placement(ctfd, parser_pending_asm_placement())
+                        parser_record_unsafe_annotation(ctfd)
                         module_add_decl(ctfd)
                         parser_reset_pending_vhdl_decorators()
                     elif par_kind_get() == 161:
@@ -2867,6 +2916,7 @@ pub fn parse_module_body():
 export parse_enum_decl, parse_module_body, parser_enum_attributes_for, parser_class_attributes_for, parser_record_class_attributes, parser_struct_attributes_for, parser_record_struct_attributes, parser_is_class_decl_v1
 export parser_enum_open_regions_for
 export parser_pending_pools_promote_transient_owners
+export parser_pending_member_asm_placement, parser_clear_pending_member_attrs_v1, parser_record_unsafe_annotation, parser_reset_pending_unsafe
 
 # ===== Bitfield Declaration =====
 
@@ -2893,6 +2943,7 @@ pub fn flat_pending_pools_dump() -> text:
     parts = parts.push(flat_pool_enc_text(ENUM_OPEN_REGIONS))
     parts = parts.push(flat_pool_enc_text(PENDING_CLOCKED_ARGS))
     parts = parts.push(flat_pool_enc_text(PENDING_DECL_ATTRS))
+    parts = parts.push(flat_pool_enc_text(PENDING_MEMBER_ATTRS))
     parts = parts.push(flat_pool_enc_scalar_i64(PENDING_FLATTEN_STRUCT_OUTPUT))
     parts = parts.push(flat_pool_enc_scalar_i64(PENDING_HARDWARE))
     parts = parts.push(flat_pool_enc_scalar_i64(PENDING_SFFI))
@@ -2919,6 +2970,7 @@ pub fn flat_pending_pools_restore(r: FlatPoolReader) -> bool:
     ENUM_OPEN_REGIONS = flat_pool_dec_text(r)
     PENDING_CLOCKED_ARGS = flat_pool_dec_text(r)
     PENDING_DECL_ATTRS = flat_pool_dec_text(r)
+    PENDING_MEMBER_ATTRS = flat_pool_dec_text(r)
     PENDING_FLATTEN_STRUCT_OUTPUT = flat_pool_dec_scalar_i64(r)
     PENDING_HARDWARE = flat_pool_dec_scalar_i64(r)
     PENDING_SFFI = flat_pool_dec_scalar_i64(r)
@@ -2958,6 +3010,7 @@ pub struct PendingDeclAttrState:
     PENDING_UNSAFE_CAPS: [text]
     UNSAFE_ANNOTATIONS: [text]
     PENDING_DECL_ATTRS: [text]
+    PENDING_MEMBER_ATTRS: [text]
     ENUM_ATTRIBUTES: [text]
     ENUM_OPEN_REGIONS: [text]
     TOP_LEVEL_VISIBILITY_OFFSETS_V1: [i64]
@@ -2981,6 +3034,7 @@ pub fn pending_decl_attr_state_take() -> PendingDeclAttrState:
         PENDING_UNSAFE_CAPS: PENDING_UNSAFE_CAPS,
         UNSAFE_ANNOTATIONS: UNSAFE_ANNOTATIONS,
         PENDING_DECL_ATTRS: PENDING_DECL_ATTRS,
+        PENDING_MEMBER_ATTRS: PENDING_MEMBER_ATTRS,
         ENUM_ATTRIBUTES: ENUM_ATTRIBUTES,
         ENUM_OPEN_REGIONS: ENUM_OPEN_REGIONS,
         TOP_LEVEL_VISIBILITY_OFFSETS_V1: TOP_LEVEL_VISIBILITY_OFFSETS_V1,
@@ -3002,6 +3056,7 @@ pub fn pending_decl_attr_state_take() -> PendingDeclAttrState:
     PENDING_UNSAFE_CAPS = []
     UNSAFE_ANNOTATIONS = []
     PENDING_DECL_ATTRS = []
+    PENDING_MEMBER_ATTRS = []
     ENUM_ATTRIBUTES = []
     ENUM_OPEN_REGIONS = []
     TOP_LEVEL_VISIBILITY_OFFSETS_V1 = []
@@ -3025,6 +3080,7 @@ pub fn pending_decl_attr_state_install(s: PendingDeclAttrState):
     PENDING_UNSAFE_CAPS = s.PENDING_UNSAFE_CAPS
     UNSAFE_ANNOTATIONS = s.UNSAFE_ANNOTATIONS
     PENDING_DECL_ATTRS = s.PENDING_DECL_ATTRS
+    PENDING_MEMBER_ATTRS = s.PENDING_MEMBER_ATTRS
     ENUM_ATTRIBUTES = s.ENUM_ATTRIBUTES
     ENUM_OPEN_REGIONS = s.ENUM_OPEN_REGIONS
     TOP_LEVEL_VISIBILITY_OFFSETS_V1 = s.TOP_LEVEL_VISIBILITY_OFFSETS_V1

@@ -1,10 +1,10 @@
-use compiler.core.ast.{decl_set_manifest_role_v1, decl_set_manifest_facts_v1}
+use compiler.core.ast.{decl_set_manifest_role_v1, decl_set_manifest_facts_v1, decl_set_asm_placement}
 use compiler.frontend.core.region_kinds.{is_metadata_block_kind}
 use compiler.frontend.core.manifest_metadata_v1.{parser_manifest_arch_tokens_with_lines_v1}
 use compiler.core.parser.{parser_lexical_scope_enter, parser_lexical_scope_leave, parser_lexical_bind_value}
 # Declaration parsing: fn, extern fn, struct/class, type params, domain blocks.
 use compiler.frontend.core.parser_decls.*
-use compiler.frontend.core._ParserDecls.enum_module_body.{parse_top_level_visibility, parser_record_class_attributes, parser_record_struct_attributes}
+use compiler.frontend.core._ParserDecls.enum_module_body.{parse_top_level_visibility, parser_record_class_attributes, parser_record_struct_attributes, parser_pending_member_asm_placement, parser_clear_pending_member_attrs_v1}
 use compiler.frontend.core.static_lock_level_metadata.{lock_level_pending_take, lock_level_record}
 use compiler.frontend.core.lock_level_parser.{lock_level_reject_non_function}
 use compiler.frontend.core.representation_declarations_v1.{representation_declaration_begin_v1, representation_declaration_header_v1, representation_declaration_end_v1, representation_reject_pending_v1}
@@ -1106,6 +1106,8 @@ fn parse_struct_or_trait_decl(is_class: bool, is_trait: bool) -> i64:
             if collection_algorithm_next != "":
                 parser_error("@collection_algorithm must immediately precede a field")
                 collection_algorithm_next = ""
+            parser_clear_pending_member_attrs_v1()
+            parser_reset_pending_unsafe()
             parser_advance()
             parser_skip_newlines_and_semicolons()
             continue
@@ -1129,10 +1131,14 @@ fn parse_struct_or_trait_decl(is_class: bool, is_trait: bool) -> i64:
                 parser_advance()
                 if not parser_expect(TOK_LPAREN):
                     collection_attribute_recover_member()
+                    parser_clear_pending_member_attrs_v1()
+                    parser_reset_pending_unsafe()
                     continue
                 if par_kind_get() != TOK_STRING_LIT:
                     parser_error("@collection_algorithm requires one string algorithm name")
                     collection_attribute_recover_member()
+                    parser_clear_pending_member_attrs_v1()
+                    parser_reset_pending_unsafe()
                     continue
                 val algorithm = par_text_get()
                 parser_advance()
@@ -1143,6 +1149,8 @@ fn parse_struct_or_trait_decl(is_class: bool, is_trait: bool) -> i64:
                         if par_kind_get() != TOK_STRING_LIT or not parser_collection_label_valid(par_text_get()):
                             parser_error("@collection_algorithm site label must be a dotted name of letters, digits, '_', '-' or '.'")
                             collection_attribute_recover_member()
+                            parser_clear_pending_member_attrs_v1()
+                            parser_reset_pending_unsafe()
                             continue
                         label = par_text_get()
                         parser_advance()
@@ -1151,11 +1159,15 @@ fn parse_struct_or_trait_decl(is_class: bool, is_trait: bool) -> i64:
                 if par_kind_get() != TOK_RPAREN:
                     parser_error("@collection_algorithm takes an algorithm name and at most one site label")
                     collection_attribute_recover_member()
+                    parser_clear_pending_member_attrs_v1()
+                    parser_reset_pending_unsafe()
                     continue
                 parser_advance()
                 if algorithm != "auto" and algorithm != "linear" and algorithm != "hash" and algorithm != "ordered":
                     parser_error("unknown collection algorithm: " + algorithm)
                     collection_attribute_recover_member()
+                    parser_clear_pending_member_attrs_v1()
+                    parser_reset_pending_unsafe()
                     continue
                 if collection_algorithm_next != "":
                     parser_error("duplicate @collection_algorithm on one field")
@@ -1173,6 +1185,8 @@ fn parse_struct_or_trait_decl(is_class: bool, is_trait: bool) -> i64:
                 else:
                     parser_error("expected target field name in '@layer_field(NAME)'")
                 parser_expect(141)
+                parser_clear_pending_member_attrs_v1()
+                parser_reset_pending_unsafe()
                 parser_skip_newlines_and_semicolons()
                 lex_snapshot_commit(lf_snap)
                 continue
@@ -1219,6 +1233,8 @@ fn parse_struct_or_trait_decl(is_class: bool, is_trait: bool) -> i64:
                 at_default = parser_parse_type()
             if at_name != "":
                 assoc_type_entries.push(decl_encode_assoc_type_entry(at_name, at_bounds, at_default))
+            parser_clear_pending_member_attrs_v1()
+            parser_reset_pending_unsafe()
             parser_skip_newlines_and_semicolons()
             continue
 
@@ -1236,6 +1252,8 @@ fn parse_struct_or_trait_decl(is_class: bool, is_trait: bool) -> i64:
             if collection_algorithm_next != "":
                 parser_error("@collection_algorithm requires a field")
                 collection_algorithm_next = ""
+            parser_clear_pending_member_attrs_v1()
+            parser_reset_pending_unsafe()
             parser_advance()
             parser_skip_newlines_and_semicolons()
             continue
@@ -1258,8 +1276,12 @@ fn parse_struct_or_trait_decl(is_class: bool, is_trait: bool) -> i64:
             val sm_id = parse_class_body_method(struct_name, true, false)
             if sm_id >= 0:
                 decl_set_visibility_text(sm_id, class_member_visibility)
+                val sm_attrs = parser_pending_member_asm_placement()
+                if sm_attrs != "":
+                    decl_set_asm_placement(sm_id, sm_attrs)
                 class_method_ids.push(sm_id)
                 parser_record_unsafe_annotation(sm_id)
+            parser_clear_pending_member_attrs_v1()
             parser_reset_pending_unsafe()
             continue
         if par_kind_get() == 20:
@@ -1269,8 +1291,12 @@ fn parse_struct_or_trait_decl(is_class: bool, is_trait: bool) -> i64:
             val fm_id = parse_class_body_method(struct_name, false, false)
             if fm_id >= 0:
                 decl_set_visibility_text(fm_id, class_member_visibility)
+                val fm_attrs = parser_pending_member_asm_placement()
+                if fm_attrs != "":
+                    decl_set_asm_placement(fm_id, fm_attrs)
                 class_method_ids.push(fm_id)
                 parser_record_unsafe_annotation(fm_id)
+            parser_clear_pending_member_attrs_v1()
             parser_reset_pending_unsafe()
             continue
         if par_kind_get() == 34:
@@ -1280,10 +1306,17 @@ fn parse_struct_or_trait_decl(is_class: bool, is_trait: bool) -> i64:
             val mm_id = parse_class_body_method(struct_name, false, true)
             if mm_id >= 0:
                 decl_set_visibility_text(mm_id, class_member_visibility)
+                val mm_attrs = parser_pending_member_asm_placement()
+                if mm_attrs != "":
+                    decl_set_asm_placement(mm_id, mm_attrs)
                 class_method_ids.push(mm_id)
                 parser_record_unsafe_annotation(mm_id)
+            parser_clear_pending_member_attrs_v1()
             parser_reset_pending_unsafe()
             continue
+
+        parser_clear_pending_member_attrs_v1()
+        parser_reset_pending_unsafe()
 
         # Field prefixes: `val name: T` / `var name: T`.  A colon immediately
         # after the keyword means the keyword itself is the field name.
@@ -1301,6 +1334,8 @@ fn parse_struct_or_trait_decl(is_class: bool, is_trait: bool) -> i64:
             # Unparseable member: report once and advance so the loop cannot
             # stall on the same token for the full iteration budget.
             parser_error("unexpected token in class body")
+            parser_clear_pending_member_attrs_v1()
+            parser_reset_pending_unsafe()
             parser_advance()
             parser_skip_newlines_and_semicolons()
             continue
@@ -1475,6 +1510,8 @@ fn parse_struct_or_trait_decl(is_class: bool, is_trait: bool) -> i64:
             decl_set_impl_with_trait(impl_d, with_names[0])
         module_add_decl(impl_d)
 
+    parser_clear_pending_member_attrs_v1()
+    parser_reset_pending_unsafe()
     parser_collection_site_owner_restore(previous_collection_owner)
     representation_reject_pending_v1()
     representation_declaration_end_v1(representation_owner, struct_d, struct_name)

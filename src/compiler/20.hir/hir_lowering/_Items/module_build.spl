@@ -2,7 +2,7 @@
 use compiler.hir.binding_annotation_provenance.{hir_local_annotation_copy}
 use compiler.hir.hir_lowering.attr_access_sites.{hir_collect_attr_sites_v1}
 use compiler.hir.hir_lowering.required_field_init_v1.{hir_required_field_init_check_with_imports_v1, required_init_effective_mode_v1,
-    hir_async_immutable_attr_v1, RequiredInitReportV1}
+    hir_async_immutable_attr_v1, hir_requires_ready_attr_v1, RequiredInitReportV1}
 use compiler.hir.hir_lowering._Items.module_lowering.*
 # HIR Lowering - Item Lowering
 #
@@ -197,11 +197,12 @@ impl HirLowering:
                 self.owner_canonical_source_path_v1() + "]", Span.empty())
 
     # Sub-plan P1 wiring (immutable_views_async_init_revisions_2026-11-13.md
-    # section 3.2). Gate SIMPLE_REQUIRED_INIT_CHECK: off (default) | warning |
-    # error, read once per process; a module raises it with
+    # section 3.2). Gate SIMPLE_REQUIRED_INIT_CHECK: off | warning |
+    # error (default), read once per process; a module raises it with
     # The stricter module or process setting governs ordinary classes.
     # Async-managed declarations and imports are checked in every mode.
-    me hir_required_init_apply_v1(built: HirModule, parser_classes: Dict<text, ParserClass>, module_mode: text):
+    me hir_required_init_apply_v1(built: HirModule, parser_classes: Dict<text, ParserClass>, module_mode: text,
+            parser_functions: Dict<text, ParserFunction> = {}, parser_impls: [Impl] = []):
         val mode = required_init_effective_mode_v1(module_mode)
         if mode == "off" and self.imported_required_init.len() == 0:
             var any_async = false
@@ -209,10 +210,20 @@ impl HirLowering:
                 if hir_async_immutable_attr_v1(parser_classes[name].attributes).0:
                     any_async = true
             if not any_async:
+                for fn_name in parser_functions.keys():
+                    if hir_requires_ready_attr_v1(parser_functions[fn_name].attributes).len() > 0:
+                        any_async = true
+            if not any_async:
+                for impl_block in parser_impls:
+                    for m_name in impl_block.methods.keys():
+                        val method: ParserFunction = impl_block.methods[m_name]
+                        if hir_requires_ready_attr_v1(method.attributes).len() > 0:
+                            any_async = true
+            if not any_async:
                 return
         val report: RequiredInitReportV1 = hir_required_field_init_check_with_imports_v1(built.name, built.path,
             built.symbols, parser_classes, built.classes, built.structs, built.functions,
-            self.imported_required_init)
+            self.imported_required_init, parser_functions, parser_impls)
         for row in report.rows:
             val rendered = "{row.code}: {row.message}"
             val async_code = row.code.starts_with("E_ASYNC_INIT")
@@ -715,7 +726,7 @@ impl HirLowering:
                 # positional p2_add printed 0 (xs.len() -> rt_string_len,
                 # xs[0] + xs[1] -> rt_strcat_tagged). Generic templates stay
                 # untyped (declared_callable_type returns nil for them).
-                val bootstrap_decl_type = self.declared_callable_type(bootstrap_decl_fn, nil)
+                val bootstrap_decl_type = self.declared_callable_type(bootstrap_decl_fn, None)
                 val bootstrap_decl_sym = self.symbols.define(bootstrap_decl_fn.name, SymbolKind.Function, bootstrap_decl_type, Span.empty(), Visibility.Private, false, bootstrap_decl_defining_module)
                 self.symbols.mark_generic_callable(bootstrap_decl_sym, bootstrap_decl_fn.type_params.len())
                 self.prescan_generic_function_return(bootstrap_decl_sym, bootstrap_decl_fn)
@@ -945,7 +956,7 @@ impl HirLowering:
                 nogc_strict: module.nogc_strict,
                 attr_sites: hir_collect_attr_sites_v1(module.name, self.symbols, module.classes, classes, functions)
             )
-            self.hir_required_init_apply_v1(built_bootstrap, module.classes, module.required_init_mode)
+            self.hir_required_init_apply_v1(built_bootstrap, module.classes, module.required_init_mode, module.functions, module.impls)
             return built_bootstrap
 
         val lower_module_classes = module.classes
@@ -1111,5 +1122,5 @@ impl HirLowering:
             nogc_strict: module.nogc_strict,
             attr_sites: hir_collect_attr_sites_v1(module.name, self.symbols, module.classes, classes, functions)
         )
-        self.hir_required_init_apply_v1(built, module.classes, module.required_init_mode)
+        self.hir_required_init_apply_v1(built, module.classes, module.required_init_mode, module.functions, module.impls)
         built
