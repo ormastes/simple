@@ -38,3 +38,13 @@ Astra reviewed the exact two repair files against the admitted historical
 source and found no P0/P1. A second native build from the subsequent
 worker-route repair pin 5662ddc79fe also compiled 1,743 modules with zero
 failures (549.9 s compile, 37.5 s link); its separate admission is pending.
+
+## Concurrent release integration
+
+Release PR [#15533](https://github.com/ormastes/simple/pull/15533), merged
+at 59d1d030693, independently landed repairs for these same two blockers.
+Keep its implementation rather than overwrite concurrent work. The
+historical native build receipts above belong to the original source pins,
+not to the release's independently integrated implementation. This PR adds
+the sealed historical records and public receipt-parser boundary cases;
+current-release installed verification remains pending.
