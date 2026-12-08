@@ -1,7 +1,13 @@
 # Cache-key component (AC-9) and release publish manifest (AC-10).
 
-use compiler.driver.libver.identity.{LibIdentity}
-use compiler.driver.libver.sidecar.{sdn_quote}
+use compiler.driver.libver.identity.{
+    LibIdentity, LibAbiFlavor, LibStatWitness,
+    PackManifestRtCoreV1, PackManifestEntryV1, PackManifestV1,
+    libver_abi_flavor_from_name
+}
+use compiler.driver.libver.sidecar.{sdn_quote, sdn_unquote, sdn_cell_text, parse_nonneg_int}
+
+val PACK_MANIFEST_SCHEMA_V1: text = "simple.carbon-pack-manifest/v1"
 
 # Length-prefixed fields so no field value can forge a neighbour's boundary.
 fn libver_cache_component(id: LibIdentity) -> text:
@@ -14,13 +20,34 @@ struct LibPublishEntry:
     file_name: text
     id: LibIdentity
 
+fn _pm_sort_texts(items: [text]) -> [text]:
+    var out: [text] = []
+    var i = 0
+    while i < items.len():
+        val item = items[i]
+        var pos = 0
+        while pos < out.len() and out[pos] < item:
+            pos = pos + 1
+        var next: [text] = []
+        var j = 0
+        while j < out.len():
+            if j == pos:
+                next.push(item)
+            next.push(out[j])
+            j = j + 1
+        if pos == out.len():
+            next.push(item)
+        out = next
+        i = i + 1
+    out
+
 # Deterministic SDN manifest, sorted by file name, for the rc pipeline.
 fn libver_publish_manifest(entries: [LibPublishEntry]) -> text:
     var names: [text] = []
     for e in entries:
         names.push(e.file_name)
     var lines: [text] = ["libs:"]
-    for n in names.sort():
+    for n in _pm_sort_texts(names):
         for e in entries:
             if e.file_name == n:
                 lines.push("  - file: " + sdn_quote(e.file_name))
@@ -31,3 +58,291 @@ fn libver_publish_manifest(entries: [LibPublishEntry]) -> text:
                 lines.push("    sha256: " + sdn_quote(e.id.sha256))
                 break
     lines.join("\n") + "\n"
+
+fn _pm_split_csv(line: text) -> [text]:
+    var cells: [text] = []
+    var current = ""
+    var in_q = false
+    var escaped = false
+    var i = 0
+    while i < line.len():
+        val ch = line[i:i + 1]
+        if in_q:
+            current = current + ch
+            if escaped:
+                escaped = false
+            elif ch == "\\":
+                escaped = true
+            elif ch == "\"":
+                in_q = false
+        elif ch == "\"":
+            in_q = true
+            current = current + ch
+        elif ch == ",":
+            cells.push(current.trim())
+            current = ""
+        else:
+            current = current + ch
+        i = i + 1
+    cells.push(current.trim())
+    cells
+
+fn _pm_deps_join(deps: [text]) -> text:
+    if deps.len() == 0:
+        return "none"
+    deps.join("+")
+
+fn _pm_deps_split(raw: text) -> [text]:
+    val s = raw.trim()
+    if s == "" or s == "none":
+        return []
+    var out: [text] = []
+    for d in s.split("+"):
+        val dt = d.trim()
+        if dt != "":
+            out.push(dt)
+    out
+
+# Deterministic `simple.carbon-pack-manifest/v1` SDN publisher (`pack_manifest.sdn`).
+fn libver_publish_pack_manifest_v1(manifest: PackManifestV1) -> text:
+    val rt = manifest.rt_core_pack
+    var lines: [text] = []
+    lines.push("schema: " + sdn_quote(PACK_MANIFEST_SCHEMA_V1))
+    lines.push("generation_id: " + sdn_quote(manifest.generation_id))
+    lines.push("triple: " + sdn_quote(manifest.triple))
+    lines.push("abi_flavor: " + sdn_quote(manifest.abi_flavor.name()))
+    lines.push("tier: " + sdn_quote(manifest.tier))
+    lines.push("profile: " + sdn_quote(manifest.profile))
+    lines.push("abi_window: {manifest.abi_window}")
+    lines.push("rt_core_pack:")
+    lines.push("    name: " + sdn_quote(rt.name))
+    lines.push("    semver: " + sdn_quote(rt.semver))
+    lines.push("    abi_major: {rt.abi_major}")
+    lines.push("    abi_minor: {rt.abi_minor}")
+    lines.push("    soname: " + sdn_quote(rt.soname))
+    lines.push("    filename: " + sdn_quote(rt.filename))
+    lines.push("    import_lib: " + sdn_quote(rt.import_lib))
+    lines.push("    sha256: " + sdn_quote(rt.witness.sha256))
+    lines.push("    byte_len: {rt.witness.byte_len}")
+    lines.push("    dev: {rt.witness.dev}")
+    lines.push("    ino: {rt.witness.ino}")
+    lines.push("    mtime_ns: {rt.witness.mtime_ns}")
+    lines.push("")
+    lines.push("packs |name, semver, abi_major, abi_minor, filename, soname, import_lib, iface_digest, sha256, byte_len, dev, ino, mtime_ns, deps|")
+
+    var pack_names: [text] = []
+    for p in manifest.packs:
+        pack_names.push(p.id.name)
+    for pname in _pm_sort_texts(pack_names):
+        for p in manifest.packs:
+            if p.id.name == pname:
+                val row = "    " + p.id.name + ", " + p.id.semver + ", {p.id.abi_major}, {p.id.abi_minor}, " +
+                    sdn_quote(p.filename) + ", " + sdn_quote(p.soname) + ", " + sdn_quote(p.import_lib) + ", " +
+                    sdn_quote(p.id.iface_digest) + ", " + sdn_quote(p.witness.sha256) + ", " +
+                    "{p.witness.byte_len}, {p.witness.dev}, {p.witness.ino}, {p.witness.mtime_ns}, " +
+                    _pm_deps_join(p.deps)
+                lines.push(row)
+                break
+    lines.join("\n") + "\n"
+
+fn libver_parse_pack_manifest_opt_v1(src: text) -> Option<PackManifestV1>:
+    if src.trim() == "":
+        return None
+    var schema = ""
+    var generation_id = ""
+    var triple = ""
+    var abi_flavor_raw = ""
+    var tier = ""
+    var profile = ""
+    var abi_window: i64 = 1
+    var has_abi_window = false
+
+    var in_rt_core = false
+    var in_packs_table = false
+
+    var rt_name = ""
+    var rt_semver = "1.0.0"
+    var rt_abi_major: i64 = 1
+    var rt_abi_minor: i64 = 0
+    var rt_soname = ""
+    var rt_filename = ""
+    var rt_import_lib = ""
+    var rt_sha256 = ""
+    var rt_byte_len: i64 = -1
+    var rt_dev: i64 = -1
+    var rt_ino: i64 = -1
+    var rt_mtime_ns: i64 = -1
+
+    var packs: [PackManifestEntryV1] = []
+
+    for raw_line in src.split("\n"):
+        val trimmed = raw_line.trim()
+        if trimmed == "" or trimmed.starts_with("#"):
+            continue
+        val indent = raw_line.len() - raw_line.trim_start().len()
+        if in_packs_table:
+            if indent == 0:
+                in_packs_table = false
+            else:
+                val cells = _pm_split_csv(trimmed)
+                if cells.len() != 14:
+                    return None
+                val cname = sdn_cell_text(cells[0])
+                val csemver = sdn_cell_text(cells[1])
+                val cabi_maj = parse_nonneg_int(cells[2])
+                val cabi_min = parse_nonneg_int(cells[3])
+                val cfile = sdn_cell_text(cells[4])
+                val csoname = sdn_cell_text(cells[5])
+                val cimplib = sdn_cell_text(cells[6])
+                val ciface = sdn_cell_text(cells[7])
+                val csha = sdn_cell_text(cells[8])
+                val clen = parse_nonneg_int(cells[9])
+                val cdev = parse_nonneg_int(cells[10])
+                val cino = parse_nonneg_int(cells[11])
+                val cmtime = parse_nonneg_int(cells[12])
+                val cdeps = sdn_cell_text(cells[13])
+                if cname.is_none() or csemver.is_none() or cabi_maj.is_none() or cabi_min.is_none() or cfile.is_none() or csoname.is_none() or cimplib.is_none() or ciface.is_none() or csha.is_none() or clen.is_none() or cdev.is_none() or cino.is_none() or cmtime.is_none() or cdeps.is_none():
+                    return None
+                if cname.unwrap() == "" or csemver.unwrap() == "" or cfile.unwrap() == "" or csha.unwrap() == "":
+                    return None
+                val id = LibIdentity(
+                    name: cname.unwrap(),
+                    semver: csemver.unwrap(),
+                    abi_major: cabi_maj.unwrap(),
+                    abi_minor: cabi_min.unwrap(),
+                    iface_digest: ciface.unwrap(),
+                    iface_parts: [],
+                    producer: "",
+                    triple: triple,
+                    cpu_tier: tier,
+                    sha256: csha.unwrap()
+                )
+                val w = LibStatWitness(
+                    byte_len: clen.unwrap(),
+                    dev: cdev.unwrap(),
+                    ino: cino.unwrap(),
+                    mtime_ns: cmtime.unwrap(),
+                    sha256: csha.unwrap()
+                )
+                packs.push(PackManifestEntryV1(
+                    id: id,
+                    filename: cfile.unwrap(),
+                    soname: csoname.unwrap(),
+                    import_lib: cimplib.unwrap(),
+                    witness: w,
+                    deps: _pm_deps_split(cdeps.unwrap())
+                ))
+                continue
+
+        if trimmed.starts_with("packs |"):
+            in_rt_core = false
+            in_packs_table = true
+            continue
+
+        if trimmed == "rt_core_pack:":
+            in_rt_core = true
+            in_packs_table = false
+            continue
+
+        val colon = trimmed.index_of(":")
+        if colon <= 0:
+            return None
+        val k = trimmed[0:colon].trim()
+        val v_raw = trimmed[colon + 1:].trim()
+
+        if in_rt_core and indent > 0:
+            if k == "name": rt_name = sdn_cell_text(v_raw) ?? ""
+            elif k == "semver":
+                val sv = sdn_cell_text(v_raw)
+                if sv.is_none() or sv.unwrap() == "":
+                    return None
+                rt_semver = sv.unwrap()
+            elif k == "abi_major": rt_abi_major = parse_nonneg_int(v_raw) ?? -1
+            elif k == "abi_minor": rt_abi_minor = parse_nonneg_int(v_raw) ?? -1
+            elif k == "soname": rt_soname = sdn_cell_text(v_raw) ?? ""
+            elif k == "filename": rt_filename = sdn_cell_text(v_raw) ?? ""
+            elif k == "import_lib":
+                val il = sdn_cell_text(v_raw)
+                if il.is_none():
+                    return None
+                rt_import_lib = il.unwrap()
+            elif k == "sha256": rt_sha256 = sdn_cell_text(v_raw) ?? ""
+            elif k == "byte_len": rt_byte_len = parse_nonneg_int(v_raw) ?? -1
+            elif k == "dev": rt_dev = parse_nonneg_int(v_raw) ?? -1
+            elif k == "ino": rt_ino = parse_nonneg_int(v_raw) ?? -1
+            elif k == "mtime_ns": rt_mtime_ns = parse_nonneg_int(v_raw) ?? -1
+            continue
+
+        in_rt_core = false
+        if k == "schema": schema = sdn_cell_text(v_raw) ?? ""
+        elif k == "generation_id": generation_id = sdn_cell_text(v_raw) ?? ""
+        elif k == "triple": triple = sdn_cell_text(v_raw) ?? ""
+        elif k == "abi_flavor": abi_flavor_raw = sdn_cell_text(v_raw) ?? ""
+        elif k == "tier": tier = sdn_cell_text(v_raw) ?? ""
+        elif k == "profile": profile = sdn_cell_text(v_raw) ?? ""
+        elif k == "abi_window":
+            val aw = parse_nonneg_int(v_raw)
+            if aw.is_none():
+                return None
+            abi_window = aw.unwrap()
+            has_abi_window = true
+
+    if schema != PACK_MANIFEST_SCHEMA_V1:
+        return None
+    if generation_id == "" or triple == "" or abi_flavor_raw == "" or tier == "" or profile == "":
+        return None
+    val abi_flavor = libver_abi_flavor_from_name(abi_flavor_raw)
+    match abi_flavor:
+        case LibAbiFlavor.Unknown: return None
+        case _: ()
+    if rt_name == "" or rt_filename == "" or rt_sha256 == "":
+        return None
+    if rt_abi_major < 0 or rt_abi_minor < 0 or rt_byte_len < 0 or rt_dev < 0 or rt_ino < 0 or rt_mtime_ns < 0:
+        return None
+    if not has_abi_window:
+        abi_window = 1
+    # Propagate manifest-level triple and tier onto parsed pack identities
+    var normalized_packs: [PackManifestEntryV1] = []
+    for p in packs:
+        var pid = p.id
+        pid.triple = triple
+        pid.cpu_tier = tier
+        normalized_packs.push(PackManifestEntryV1(
+            id: pid,
+            filename: p.filename,
+            soname: p.soname,
+            import_lib: p.import_lib,
+            witness: p.witness,
+            deps: p.deps
+        ))
+    val rt_entry = PackManifestRtCoreV1(
+        name: rt_name,
+        semver: rt_semver,
+        abi_major: rt_abi_major,
+        abi_minor: rt_abi_minor,
+        soname: rt_soname,
+        filename: rt_filename,
+        import_lib: rt_import_lib,
+        witness: LibStatWitness(
+            byte_len: rt_byte_len,
+            dev: rt_dev,
+            ino: rt_ino,
+            mtime_ns: rt_mtime_ns,
+            sha256: rt_sha256
+        )
+    )
+    Some(PackManifestV1(
+        schema: schema,
+        generation_id: generation_id,
+        triple: triple,
+        abi_flavor: abi_flavor,
+        tier: tier,
+        profile: profile,
+        abi_window: abi_window,
+        rt_core_pack: rt_entry,
+        packs: normalized_packs
+    ))
+
+export PACK_MANIFEST_SCHEMA_V1, LibPublishEntry
+export libver_cache_component, libver_publish_manifest
+export libver_publish_pack_manifest_v1, libver_parse_pack_manifest_opt_v1
