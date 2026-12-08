@@ -8,7 +8,8 @@ use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw, file_write_bytes}
 use std.nogc_sync_mut.io.dir_ops.{dir_remove_all, dir_is_real_no_follow}
 use std.nogc_sync_mut.io.path_identity.{path_final_existing}
 use app.scv.gateway_config_v1.{scv_gateway_env_name_valid_v1, scv_gateway_bearer_valid_v1}
-use app.scv.gateway_github_publish_v2.{ScvGatewayGithubPublishRequestV2}
+use app.scv.gateway_github_publish_v2.{ScvGatewayGithubPublishRequestV2, scv_gateway_github_topic_ref_v2}
+use app.scv.gateway_publish_queue_v1.{scv_gateway_queue_job_key_v1}
 use app.scv.gateway_publish_service_v2.{
     SCV_GATEWAY_PUBLISH_BODY_LIMIT_V2,
     scv_gateway_publish_request_encode_v2
@@ -105,7 +106,9 @@ pub fn scv_gateway_publish_client_call_v2(config: ScvGatewayPublishClientConfigV
     val response_wire = match bounded_http_post_with_request_limit_v1(target, token, wire,
             config.timeout_ms, 65536, SCV_GATEWAY_PUBLISH_BODY_LIMIT_V2):
         case Ok(value): value
-        case Err(_): return Err("publish_client_transport_failed")
+        case Err(_):
+            if method == "topic-enqueue": return Err("publish_client_queue_admission_unknown")
+            return Err("publish_client_transport_failed")
     val body_bytes = text_to_utf8_bytes(response_wire)
     val limits = SdnStrictLimitsV1(max_source_bytes: 65536, max_depth: 6,
         max_nodes: 256, max_rows: 0, max_cells: 0, max_columns: 16)
@@ -113,7 +116,10 @@ pub fn scv_gateway_publish_client_call_v2(config: ScvGatewayPublishClientConfigV
         case Ok(doc): doc
         case Err(_): return Err("publish_client_response_invalid")
     match parsed.value:
-        case Dict(fields): Ok(fields)
+        case Dict(fields):
+            if method == "topic-enqueue":
+                scv_gateway_publish_queue_ack_validate_v2(fields, request, content_sha256)?
+            Ok(fields)
         case _: Err("publish_client_response_invalid")
 
 fn _publish_response_str_v2(fields: Dict<text, SdnValue>, key: text) -> text:
@@ -122,6 +128,34 @@ fn _publish_response_str_v2(fields: Dict<text, SdnValue>, key: text) -> text:
             case String(s): return s
             case _: ()
     ""
+
+# Queue admission is distinct from a synchronous publication result. Bind
+# the ACK to the exact submitted identity before any caller sees success.
+pub fn scv_gateway_publish_queue_ack_validate_v2(fields: Dict<text, SdnValue>,
+        request: ScvGatewayGithubPublishRequestV2, content_sha256: text) -> Result<(), text>:
+    if not fields.contains_key("version"): return Err("publish_client_queue_ack_invalid")
+    match fields["version"]:
+        case Int(value):
+            if value != 2: return Err("publish_client_queue_ack_invalid")
+        case _: return Err("publish_client_queue_ack_invalid")
+    if _publish_response_str_v2(fields, "status") != "ok" or
+       _publish_response_str_v2(fields, "publication") != "not_acceptance" or
+       _publish_response_str_v2(fields, "repository_id") != request.repository_id or
+       _publish_response_str_v2(fields, "request_id") != request.request_id or
+       _publish_response_str_v2(fields, "content_sha256") != content_sha256 or
+       _publish_response_str_v2(fields, "expected_base_head") != request.expected_base_head or
+       _publish_response_str_v2(fields, "candidate_oid") != request.candidate_oid:
+        return Err("publish_client_queue_ack_invalid")
+    val state = _publish_response_str_v2(fields, "state")
+    if not ["queued", "lease_publish", "reconcile", "lease_reconcile", "published",
+            "conflict", "base_conflict", "denied", "paused", "paused_unknown"].contains(state):
+        return Err("publish_client_queue_ack_invalid")
+    val principal = _publish_response_str_v2(fields, "principal_id")
+    val key = scv_gateway_queue_job_key_v1(request.repository_id, principal, request.request_id)
+    if key == "" or _publish_response_str_v2(fields, "job_key") != key or
+       _publish_response_str_v2(fields, "topic_ref") != scv_gateway_github_topic_ref_v2(request.repository_id, principal, request.request_id):
+        return Err("publish_client_queue_ack_invalid")
+    Ok(())
 
 fn _publish_parse_file_spec_v2(spec: text) -> Result<(text, text), text>:
     val eq = spec.index_of("=")
@@ -519,6 +553,10 @@ pub fn scv_gateway_publish_client_command_v2(args: [text]) -> ScvGatewayPublishC
 
     match scv_gateway_publish_client_call_v2(config, wire_method, request, content_sha256, credentials):
         case Err(reason):
+            if wire_method == "topic-enqueue" and ["publish_client_queue_admission_unknown", "publish_client_queue_ack_invalid",
+                    "publish_client_response_invalid"].contains(reason):
+                return _publish_client_result_v2(1, "admission_unknown", reason + "; retry the same request ID and digest",
+                    "admission_unknown", "", content_sha256)
             _publish_client_result_v2(1, _publish_client_error_status_v2(reason), reason)
         case Ok(fields):
             _publish_response_to_result_v2(fields)
@@ -528,3 +566,5 @@ export scv_gateway_publish_client_help_v2, scv_gateway_publish_client_normalize_
 export scv_gateway_publish_client_target_v2, scv_gateway_publish_client_call_v2
 export scv_gateway_publish_build_candidate_v2, scv_gateway_publish_build_overlay_candidate_v2
 export scv_gateway_publish_client_command_v2
+
+export scv_gateway_publish_queue_ack_validate_v2

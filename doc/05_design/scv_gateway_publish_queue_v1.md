@@ -86,3 +86,14 @@ The existing synchronous publish command remains unchanged until its callers
 explicitly migrate; queue acceptance is intentionally not reported as a
 published branch. The host worker scheduler, operator replay and remote
 qualification still remain open.
+
+The enqueue client validates version, state, publication, repository, request,
+candidate/base OIDs, content digest and the derived job key/topic against the
+authenticated reply's principal before reporting success. A malformed or
+unbound acknowledgement is not a success. A failed store readback or
+post-publication sync/release may already have exposed HEAD; the service
+reports 503 `admission_unknown`. A lost, malformed or ambiguous response
+requires retry of the same request identity and digest rather than a new job.
+Negative host clock samples reject before queue mutation. The loopback
+client-response and server clock/error classification tests are independent
+of a live GitHub deployment.
