@@ -1,8 +1,6 @@
 # Fixed-width Unicode string escapes survive as literal text
 
-Status: source repair independently reviewed. The first projection retained
-nine PASS/one provider FAIL; a separate provider repair then passed the same
-ten groups. No repaired-compiler or full fix PASS claimed.
+Status: wait-verify (2026-12-08 ARM64: `lexer_double_quoted_unicode_escape_spec.spl` 7/7 PASS; updated self-hosted compiler rebuild, native fixture, and unchanged facts-key golden pending). Source repair independently reviewed; the first projection retained nine PASS/one provider FAIL, and a separate provider repair then passed the same ten groups.
 
 The facts-key probe compiled by producer SHA256
 `855f48d3c9f9d915be2c8d732d4da3186caa0fb49f55ba3c780a47a1bb7efd42`

@@ -24,7 +24,7 @@ impossible; this expression-path repair does not claim to settle it.
 
 Historical evidence and failed attempts below are retained unchanged.
 
-**Status:** open, blocking self-hosted deploy. **Filed:** 2026-07-30.
+**Status:** wait-verify (2026-12-08 ARM64: `string_interpolation_spec.spl` 3/3 PASS and `core_expression_interpolation_spec.spl` 5/5 PASS; fresh self-hosted Stage 4 binary `run` without seed sibling delegation pending). **Filed:** 2026-07-30.
 
 ## Symptom (PROVED, reproduced twice, isolated from seed delegation)
 

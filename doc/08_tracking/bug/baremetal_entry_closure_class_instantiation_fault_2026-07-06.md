@@ -1,6 +1,6 @@
 # Bug: Baremetal --entry-closure imported-class instantiation FAULT
 
-- **Status:** fix-implemented-verification-pending (2026-11-27 W2-4: findings 1-3 & `probe_events_len` `pub` fixed in source; host specs PASS; waiting-for QEMU CLASSOK serial probe)
+- **Status:** wait-verify (2026-12-08 ARM64: host specs `entry_closure_imported_class_probe_symbols_spec.spl` 6/6 and `class_probe_imported_class_spec.spl` 2/2 PASS; waiting-for native x86_64 `--entry-closure` build and QEMU CLASSOK serial probe)
 - **Date:** 2026-07-06
 - **Where seen:** `examples/09_embedded/simple_os/arch/x86_64/wm_entry.spl:14-17` — instantiating a class imported from a shared module (e.g. `os.gui.shortcut.ShortcutHandler`) inside an x86_64 `--entry-closure` baremetal kernel faults at runtime. Workaround so far: procedural duplication (the 3603-line WM), factory free-functions in the defining module (`create_fb_engine`), and integer action codes instead of shared enums (arm64 `wm_entry_io`).
 - **Impact:** blocks sharing `src/os/compositor` classes (`HostCompositor`, `CompositorBackend` trait impls) into the QEMU guest WM.

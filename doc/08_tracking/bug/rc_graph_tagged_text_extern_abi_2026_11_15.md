@@ -1,8 +1,7 @@
 # RC graph extern calls unbox tagged text before the runtime owner
 
 Canonical ID: `rc_graph_tagged_text_extern_abi_2026_11_15`.
-Status: OPEN; the focused compiler regression is authored but unrun. No changed producer
-or runtime pass is claimed.
+Status: OPEN (P1) — 2026-12-08 ARM64: `rc_graph_tagged_text_extern_abi_spec.spl` failed 2/4 (`4 total, 2 passed, 2 failed`); `MirToLlvm` still emits `rt_interp_cstr`/`rt_strlen`/`rt_string_new` in `box_runtime_generic_argument_v1` for `extern fn rt_rc_count<T>(value: T)` and module-level `declare ptr @rt_interp_cstr(i64)`. No changed producer or runtime pass is claimed.
 
 ## Source and object evidence
 
