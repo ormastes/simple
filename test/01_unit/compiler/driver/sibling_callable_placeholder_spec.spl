@@ -1,0 +1,112 @@
+# @req REQ-SSPEC-COMPILER
+# Per-file worker regression: complete facade with a local callable referring
+# to a provider that is an identity-only row outside the current unit closure.
+use std.spec.{describe, it, expect, fail}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.core.parser.{parser_has_errors, parser_first_error_get}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_lowering.module_surface.{ModuleSurfaceBuilder, ModuleSurfacesByName,
+    module_surface_placeholder_from_source_v1}
+
+val SCP_LEAF = "pub enum Token:\n    Decoy(text)\npub fn leaf() -> i64:\n    independent()\n"
+val SCP_FACADE = "use external.unbuilt.opts.\\{Token\\}\nexport Token from external.unbuilt.opts\npub fn read_token() -> Result<Token, text>:\n    Err(\"fixture\")\npub fn render_token(value: Token) -> text:\n    \"token\"\npub fn independent() -> i64:\n    37\n"
+val SCP_PROVIDER = "pub enum Token:\n    Actual(i64)\n"
+val SCP_MISSING = "pub struct Other:\n    value: i64\n"
+val SCP_EXPLICIT = "use pkg.facade.\\{read_token\\}\npub fn explicit_user() -> i64:\n    0\n"
+
+class SiblingCallableFixture:
+    surfaces: ModuleSurfacesByName
+    leaf: ParserModule
+    explicit: ParserModule
+
+fn scp_parse(source: SourceFile) -> ParserModule:
+    val parsed = parse_full_frontend(source.content, source.path, source.module_name, Logger(level: 0))
+    if parser_has_errors(): fail(parser_first_error_get())
+    parsed
+
+fn scp_fixture(mode: text) -> SiblingCallableFixture:
+    val leaf_source = SourceFile(path: "src/pkg/leaf.spl", module_name: "pkg.leaf", content: SCP_LEAF)
+    val facade_source = SourceFile(path: "src/pkg/facade.spl", module_name: "pkg.facade", content: SCP_FACADE)
+    val explicit_source = SourceFile(path: "src/consumer/explicit.spl", module_name: "consumer.explicit", content: SCP_EXPLICIT)
+    val provider_text = if mode == "missing": SCP_MISSING else: SCP_PROVIDER
+    val provider_source = SourceFile(path: "src/external/unbuilt/opts.spl", module_name: "external.unbuilt.opts", content: provider_text)
+    val leaf = scp_parse(leaf_source)
+    val facade = scp_parse(facade_source)
+    val explicit = scp_parse(explicit_source)
+    var builder = ModuleSurfaceBuilder.new()
+    expect(builder.add_parsed_canonical(leaf, leaf_source, 0, leaf_source.path).is_ok()).to_equal(true)
+    expect(builder.add_parsed_canonical(facade, facade_source, 1, facade_source.path).is_ok()).to_equal(true)
+    expect(builder.add_parsed_canonical(explicit, explicit_source, 2, explicit_source.path).is_ok()).to_equal(true)
+    if mode == "placeholder":
+        val placeholder = module_surface_placeholder_from_source_v1(provider_source, provider_source.path, 3).unwrap()
+        expect(builder.add_surface_canonical_identity(placeholder, provider_source.module_name, provider_source.path).is_ok()).to_equal(true)
+    else:
+        val provider = scp_parse(provider_source)
+        expect(builder.add_parsed_canonical(provider, provider_source, 3, provider_source.path).is_ok()).to_equal(true)
+    val surfaces = builder.finish().unwrap()
+    val provider_index = surfaces.index_by_name[provider_source.module_name]
+    val facade_index = surfaces.index_by_name[facade_source.module_name]
+    val provider_row = surfaces.surfaces[provider_index]
+    val facade_row = surfaces.surfaces[facade_index]
+    # The exact named import route reaches this row, not another same-leaf type.
+    expect(facade_row.import_target_indices[0]).to_equal(provider_index)
+    expect(provider_row.content_length).to_equal(provider_source.content.byte_len())
+    expect(provider_row.enum_names.contains("Token")).to_equal(mode == "built")
+    SiblingCallableFixture(surfaces: surfaces, leaf: leaf, explicit: explicit)
+
+describe "implicit sibling callable signatures in a partial worker surface registry":
+    it "does not poison an unrelated sibling with a placeholder-only nominal dependency":
+        val fixture = scp_fixture("placeholder")
+        var lowering = hirlowering_for_module("src/pkg/leaf.spl", fixture.surfaces)
+        val hir = lowering.lower_module(fixture.leaf)
+        expect(lowering.errors.len()).to_equal(0)
+        expect(lowering.symbols.lookup_or_invalid("independent").is_valid()).to_equal(true)
+        expect(lowering.symbols.lookup_or_invalid("read_token").is_valid()).to_equal(false)
+        expect(lowering.symbols.lookup_or_invalid("render_token").is_valid()).to_equal(false)
+
+    it "keeps explicit use of a callable with a missing provider a hard failure":
+        val fixture = scp_fixture("placeholder")
+        var lowering = hirlowering_for_module("src/consumer/explicit.spl", fixture.surfaces)
+        val hir = lowering.lower_module(fixture.explicit)
+        expect(lowering.errors.len()).to_be_greater_than(0)
+
+    it "does not hide a missing declaration in a built provider":
+        val fixture = scp_fixture("missing")
+        var lowering = hirlowering_for_module("src/pkg/leaf.spl", fixture.surfaces)
+        val hir = lowering.lower_module(fixture.leaf)
+        expect(lowering.errors.len()).to_be_greater_than(0)
+
+    it "retains the real provider enum in both return and parameter signatures":
+        val fixture = scp_fixture("built")
+        var lowering = hirlowering_for_module("src/pkg/leaf.spl", fixture.surfaces)
+        val hir = lowering.lower_module(fixture.leaf)
+        expect(lowering.errors.len()).to_equal(0)
+        val expected_owner = lowering.symbols.lookup_qualified_type_raw("external.unbuilt.opts", "Token")
+        val local_decoy = lowering.symbols.lookup_qualified_type_raw("pkg.leaf", "Token")
+        expect(expected_owner >= 0 and local_decoy >= 0 and expected_owner != local_decoy).to_equal(true)
+        val read_id = lowering.symbols.lookup_or_invalid("read_token")
+        val write_id = lowering.symbols.lookup_or_invalid("render_token")
+        expect(read_id.is_valid() and write_id.is_valid()).to_equal(true)
+        val read_type = lowering.symbols.symbols[read_id.id].type_.unwrap()
+        val write_type = lowering.symbols.symbols[write_id.id].type_.unwrap()
+        match read_type.kind:
+            case HirTypeKind.Function(_, result, _):
+                match result.kind:
+                    case HirTypeKind.Result(ok, _):
+                        match ok.kind:
+                            case HirTypeKind.Named(owner, _): expect(owner.id).to_equal(expected_owner)
+                            case _: fail("Result payload is not the declared provider enum")
+                    case _: fail("read result lost its Result type")
+            case _: fail("read callable lost its function signature")
+        match write_type.kind:
+            case HirTypeKind.Function(params, _, _):
+                expect(params.len()).to_equal(1)
+                match params[0].kind:
+                    case HirTypeKind.Named(owner, _): expect(owner.id).to_equal(expected_owner)
+                    case _: fail("render parameter is not the declared provider enum")
+            case _: fail("render callable lost its function signature")
