@@ -24,7 +24,7 @@ use app.llm_caret.main.{
     _hidden_commands_enabled, _slash_on_resume, _on_persist,
     _build_session_hooks, _slash_on_hidden_command,
     resolve_resume_backend, apply_resumed_session,
-    proxy_handle, status_for_path, agent_run_status,
+    proxy_handle, proxy_handle_stream_chunked_multimodal, status_for_path, agent_run_status,
     guard_request, bearer_ok, rate_limit_check, rate_limit_reset,
     build_error_response
 }
@@ -808,3 +808,72 @@ describe "agent_run_status":
 
     it "does not treat an ERROR mention later in the text as a failure":
         expect(agent_run_status("fixed the ERROR: branch in x")).to_equal(200)
+
+var _chunked_sse_out: [text] = []
+
+fn _chunked_sse_sink(chunk: text) -> bool:
+    _chunked_sse_out.push(chunk)
+    true
+
+fn _fake_dispatch_mm_ok(prompt: text, model: text, messages_json: text) -> LLMResponse:
+    LLMResponse(
+        content: "echo two tokens", model: "dummy-hello", provider: "dummy",
+        session_id: "", stop_reason: "stop", input_tokens: 4, output_tokens: 3,
+        error: "", is_error: false, raw: ""
+    )
+
+fn _fake_dispatch_mm_err(prompt: text, model: text, messages_json: text) -> LLMResponse:
+    new_llm_error("dummy", "upstream stream down")
+
+describe "chunked SSE proxy delivery (proxy_handle_stream_chunked_multimodal)":
+    it "emits HTTP SSE head and token-by-token OpenAI frames":
+        _chunked_sse_out = []
+        val body = "{\"model\":\"dummy-hello\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+        val (code, err_body) = proxy_handle_stream_chunked_multimodal(
+            "/v1/chat/completions", body, _fake_dispatch_mm_ok, _chunked_sse_sink
+        )
+        expect(code).to_equal(200)
+        expect(err_body).to_equal("")
+        expect(_chunked_sse_out[0]).to_contain("Content-Type: text/event-stream")
+        assert_false(_chunked_sse_out[0].contains("Content-Length"))
+        expect(_chunked_sse_out.len()).to_equal(7)
+        expect(_chunked_sse_out[1]).to_contain("\"role\":\"assistant\"")
+        expect(_chunked_sse_out[2]).to_contain("\"content\":\"echo \"")
+        expect(_chunked_sse_out[3]).to_contain("\"content\":\"two \"")
+        expect(_chunked_sse_out[4]).to_contain("\"content\":\"tokens\"")
+        expect(_chunked_sse_out[5]).to_contain("\"finish_reason\":\"stop\"")
+        expect(_chunked_sse_out[6]).to_equal("data: [DONE]\n\n")
+
+    it "emits Anthropic SSE head and incremental content_block_delta frames":
+        _chunked_sse_out = []
+        val body = "{\"model\":\"claude-sonnet-5\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+        val (code, err_body) = proxy_handle_stream_chunked_multimodal(
+            "/v1/messages", body, _fake_dispatch_mm_ok, _chunked_sse_sink
+        )
+        expect(code).to_equal(200)
+        expect(err_body).to_equal("")
+        expect(_chunked_sse_out[0]).to_contain("Content-Type: text/event-stream")
+        expect(_chunked_sse_out[1]).to_start_with("event: message_start")
+        expect(_chunked_sse_out[3]).to_contain("\"text\":\"echo \"")
+        expect(_chunked_sse_out[4]).to_contain("\"text\":\"two \"")
+        expect(_chunked_sse_out[5]).to_contain("\"text\":\"tokens\"")
+        expect(_chunked_sse_out[_chunked_sse_out.len() - 1]).to_start_with("event: message_stop")
+
+    it "returns 400 and writes no SSE head when messages are empty":
+        _chunked_sse_out = []
+        val (code, err_body) = proxy_handle_stream_chunked_multimodal(
+            "/v1/chat/completions", "{\"stream\":true,\"messages\":[]}", _fake_dispatch_mm_ok, _chunked_sse_sink
+        )
+        expect(code).to_equal(400)
+        expect(err_body).to_contain("messages required")
+        expect(_chunked_sse_out.len()).to_equal(0)
+
+    it "returns 502 and writes no SSE head when backend errors":
+        _chunked_sse_out = []
+        val body = "{\"model\":\"dummy-hello\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+        val (code, err_body) = proxy_handle_stream_chunked_multimodal(
+            "/v1/chat/completions", body, _fake_dispatch_mm_err, _chunked_sse_sink
+        )
+        expect(code).to_equal(502)
+        expect(err_body).to_contain("upstream stream down")
+        expect(_chunked_sse_out.len()).to_equal(0)

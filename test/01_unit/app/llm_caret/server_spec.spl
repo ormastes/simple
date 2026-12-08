@@ -3,6 +3,8 @@
 use app.llm_caret.server.{build_health_response, build_models_response,
     build_chat_completion_response, build_anthropic_response,
     build_chat_completion_stream_response, build_anthropic_stream_response,
+    sse_response_head, split_stream_tokens,
+    emit_chat_completion_stream_frames, emit_anthropic_stream_frames,
     build_error_response, handle_route}
 
 # ============================================================================
@@ -192,6 +194,19 @@ describe "Route Handling":
         val resp = handle_route("POST", "/v1/chat/completions", body)
         expect(resp).to_contain("501")
 
+var _captured_frames: [text] = []
+var _capture_limit: i64 = 999
+
+fn _reset_capture(limit: i64):
+    _captured_frames = []
+    _capture_limit = limit
+
+fn _capture_frame(frame: text) -> bool:
+    if _captured_frames.len() >= _capture_limit:
+        return false
+    _captured_frames.push(frame)
+    true
+
 describe "Streaming Responses":
     it "openai stream terminates with a literal [DONE] frame":
         val resp = build_chat_completion_stream_response("Hello!", "gpt-4o", "stop")
@@ -219,3 +234,48 @@ describe "Streaming Responses":
         for frame in frames:
             if frame != "" and frame != "data: [DONE]":
                 assert_true(frame.contains("chat.completion.chunk"))
+
+    it "sse_response_head omits Content-Length and sets text/event-stream":
+        val head = sse_response_head()
+        expect(head).to_contain("HTTP/1.1 200 OK")
+        expect(head).to_contain("Content-Type: text/event-stream; charset=utf-8")
+        expect(head).to_contain("Cache-Control: no-cache")
+        expect(head).to_end_with("\r\n\r\n")
+        assert_false(head.contains("Content-Length"))
+
+    it "split_stream_tokens splits multi-word text losslessly":
+        val parts = split_stream_tokens("Hello world, streaming tokens!")
+        expect(parts.len()).to_be_greater_than(1)
+        expect(parts.join("")).to_equal("Hello world, streaming tokens!")
+
+    it "emit_chat_completion_stream_frames delivers role, token deltas, finish, and [DONE] incrementally":
+        _reset_capture(999)
+        val ok = emit_chat_completion_stream_frames("Hello world!", "gpt-4o", "stop", _capture_frame)
+        assert_true(ok)
+        expect(_captured_frames.len()).to_equal(5)
+        expect(_captured_frames[0]).to_contain("\"role\":\"assistant\"")
+        expect(_captured_frames[1]).to_contain("\"content\":\"Hello \"")
+        expect(_captured_frames[2]).to_contain("\"content\":\"world!\"")
+        expect(_captured_frames[3]).to_contain("\"finish_reason\":\"stop\"")
+        expect(_captured_frames[4]).to_equal("data: [DONE]\n\n")
+
+    it "emit_chat_completion_stream_frames stops when sink returns false":
+        _reset_capture(2)
+        val ok = emit_chat_completion_stream_frames("Hello world!", "gpt-4o", "stop", _capture_frame)
+        assert_false(ok)
+        expect(_captured_frames.len()).to_equal(2)
+
+    it "emit_anthropic_stream_frames delivers incremental content_block_delta frames in order":
+        _reset_capture(999)
+        val ok = emit_anthropic_stream_frames("Hi there", "claude-sonnet-5", "end_turn", 10, 5, _capture_frame)
+        assert_true(ok)
+        expect(_captured_frames.len()).to_equal(7)
+        expect(_captured_frames[0]).to_start_with("event: message_start")
+        expect(_captured_frames[1]).to_start_with("event: content_block_start")
+        expect(_captured_frames[2]).to_start_with("event: content_block_delta")
+        expect(_captured_frames[2]).to_contain("\"text\":\"Hi \"")
+        expect(_captured_frames[3]).to_start_with("event: content_block_delta")
+        expect(_captured_frames[3]).to_contain("\"text\":\"there\"")
+        expect(_captured_frames[4]).to_start_with("event: content_block_stop")
+        expect(_captured_frames[5]).to_start_with("event: message_delta")
+        expect(_captured_frames[6]).to_start_with("event: message_stop")

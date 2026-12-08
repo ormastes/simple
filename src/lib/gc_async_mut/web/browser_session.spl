@@ -193,6 +193,8 @@ function __simple_dialog_close(v) {
   this.open = false; this.__attrs.open = undefined;
 }
 function __simple_is_connected(n) { var top = n; while (top.parentNode) { top = top.parentNode; } return top === document.documentElement || top === document.body; }
+function __simple_sync_appended(parent, child) { if (!child || child.nodeType === 3) { return; } if (document.__simple_by_id && child.id) { document.__simple_by_id[String(child.id)] = child; } if (document.__simple_elements && __simple_is_connected(parent)) { var all = document.__simple_elements; var has = false; for (var i = 0; i < all.length; i = i + 1) { if (all[i] === child) { has = true; break; } } if (!has) { all.push(child); } var ch = child.children || []; for (var j = 0; j < ch.length; j = j + 1) { __simple_sync_appended(child, ch[j]); } } }
+function __simple_sync_removed(child) { if (!child || child.nodeType === 3) { return; } if (document.__simple_by_id && child.id && document.__simple_by_id[String(child.id)] === child) { document.__simple_by_id[String(child.id)] = undefined; } if (document.__simple_elements) { var all = document.__simple_elements; var kept = []; for (var i = 0; i < all.length; i = i + 1) { if (all[i] !== child) { kept.push(all[i]); } } document.__simple_elements = kept; } var ch = child.children || []; for (var j = 0; j < ch.length; j = j + 1) { __simple_sync_removed(ch[j]); } }
 function __simple_find_id_in(n, k) { var ch = n.children || []; for (var i = 0; i < ch.length; i = i + 1) { if (ch[i].id === k) { return ch[i]; } var hit = __simple_find_id_in(ch[i], k); if (hit) { return hit; } } return null; }
 // <canvas> getContext('2d'): a recorder. Each draw call appends one op line
 // that page_canvas_bridge.spl replays on CanvasContext2D after load. Property
@@ -1505,6 +1507,59 @@ fn _browser_dom_assign_ids(node: BeDomNode, parent_id: i64, mut next_id: i64) ->
     cur.children = out
     (cur, next_id)
 
+fn _browser_dom_assign_ids_preserving(
+    node: BeDomNode, parent_id: i64, old_siblings: [BeDomNode],
+    mut used: [bool], mut next_id: i64
+) -> (BeDomNode, i64):
+    var match_idx: i64 = -1
+    if node.tag_name != "#text":
+        val author_id = be_dom_get_attr(node, "id")
+        if author_id != "":
+            var i = 0
+            while i < old_siblings.len():
+                if (
+                    not used[i] and
+                    old_siblings[i].tag_name == node.tag_name and
+                    be_dom_get_attr(old_siblings[i], "id") == author_id
+                ):
+                    match_idx = i
+                    break
+                i = i + 1
+    if match_idx < 0:
+        var i = 0
+        while i < old_siblings.len():
+            if not used[i] and old_siblings[i].tag_name == node.tag_name:
+                if node.tag_name != "#text" or old_siblings[i].data == node.data:
+                    match_idx = i
+                    break
+            i = i + 1
+    if match_idx < 0 and node.tag_name == "#text":
+        var i = 0
+        while i < old_siblings.len():
+            if not used[i] and old_siblings[i].tag_name == "#text":
+                match_idx = i
+                break
+            i = i + 1
+    if match_idx >= 0:
+        used[match_idx] = true
+        val old_node = old_siblings[match_idx]
+        var cur = node
+        cur.node_id = old_node.node_id
+        cur.parent_id = parent_id
+        var child_used: [bool] = []
+        for _oc in old_node.children:
+            child_used.push(false)
+        var out: [BeDomNode] = []
+        for c in cur.children:
+            val res = _browser_dom_assign_ids_preserving(
+                c, cur.node_id, old_node.children, child_used, next_id
+            )
+            out.push(res.0)
+            next_id = res.1
+        cur.children = out
+        return (cur, next_id)
+    _browser_dom_assign_ids(node, parent_id, next_id)
+
 fn _browser_dom_set_text_child(node: BeDomNode, content: text, mut next_id: i64) -> (BeDomNode, bool, i64):
     var had_elements = false
     for c in node.children:
@@ -1886,6 +1941,55 @@ impl BrowserRuntimeState:
     me _retire_dom_objects():
         self._retire_dom_objects_except({})
 
+    me _retire_removed_dom_objects(
+        old_element_ids: [i64], old_style_ids: [i64], old_attr_ids: [i64],
+        keep_ids: Dict<text, bool>
+    ):
+        var retired: Dict<text, bool> = {}
+        for object_id in old_element_ids:
+            if object_id != self.body_id and not (keep_ids.get(object_id.to_text()) ?? false):
+                retired[object_id.to_text()] = true
+        for style_id in old_style_ids:
+            if not (keep_ids.get(style_id.to_text()) ?? false):
+                retired[style_id.to_text()] = true
+        for attr_id in old_attr_ids:
+            if not (keep_ids.get(attr_id.to_text()) ?? false):
+                retired[attr_id.to_text()] = true
+        if retired.len() == 0:
+            return
+        var runtime = self.runtime
+        var interpreter = runtime.interpreter
+        var store = interpreter.object_store
+        var object_ids: [i64] = []
+        var keys: [text] = []
+        var values: [JsValue] = []
+        var ref_tags: [text] = []
+        var ref_ids: [text] = []
+        var enumerables: [bool] = []
+        var configurables: [bool] = []
+        var index = 0
+        while index < store.prop_obj_ids.len():
+            if not (retired.get(store.prop_obj_ids[index].to_text()) ?? false):
+                object_ids.push(store.prop_obj_ids[index])
+                keys.push(store.prop_keys[index])
+                values.push(store.prop_values[index])
+                ref_tags.push(store.prop_ref_tags[index])
+                ref_ids.push(store.prop_ref_ids[index])
+                enumerables.push(store.prop_enumerables[index])
+                configurables.push(store.prop_configurables[index])
+            index = index + 1
+        store.prop_obj_ids = object_ids
+        store.prop_keys = keys
+        store.prop_values = values
+        store.prop_ref_tags = ref_tags
+        store.prop_ref_ids = ref_ids
+        store.prop_enumerables = enumerables
+        store.prop_configurables = configurables
+        store.reindex_prop_slots()
+        interpreter.object_store = store
+        runtime.interpreter = interpreter
+        self.runtime = runtime
+
     me _retire_dom_objects_except(keep_ids: Dict<text, bool>):
         var retired: Dict<text, bool> = {}
         for object_id in self.dom_element_ids:
@@ -2132,6 +2236,121 @@ impl BrowserRuntimeState:
         for child in node.children:
             self._bind_dom_node(child, element_list_id, generation, element_id)
 
+    me _adopt_js_element_node(
+        node: BeDomNode, element_id: i64, element_list_id: i64,
+        generation: DomDocumentGeneration, parent_elem_id: i64,
+        lookup_gen: DomDocumentGeneration, preserve_same_doc: bool,
+        old_element_index_by_route: Dict<text, i32>,
+        old_element_ids: [i64], old_style_ids: [i64],
+        old_attr_ids: [i64], old_style_snapshots: [text],
+        old_id_snapshots: [text], old_class_snapshots: [text],
+        old_value_snapshots: [text], old_text_snapshots: [text],
+        old_inner_html_snapshots: [text], old_checked_snapshots: [bool],
+        old_disabled_snapshots: [bool], old_selected_snapshots: [bool],
+        old_selected_index_snapshots: [i64], old_hidden_snapshots: [bool],
+        old_open_snapshots: [bool], old_tab_index_snapshots: [i64],
+        old_attr_snapshots: [text], old_element_id_set: Dict<text, bool>
+    ) -> bool:
+        var runtime = self.runtime
+        if strict_equals(
+            runtime.get_host_property(element_id, "addEventListener"),
+            JsValue.Undefined
+        ):
+            runtime = self._bind_event_target(runtime, element_id)
+        var style_id: i64 = match runtime.get_host_property(element_id, "style"):
+            JsValue.Object(id): id
+            _: runtime.create_host_object()
+        var attr_id: i64 = match runtime.get_host_property(element_id, "__attrs"):
+            JsValue.Object(id): id
+            _: runtime.create_host_object()
+        val text_content = be_dom_get_text_content(node)
+        val inner_html = be_dom_serialize_children(node)
+        val author_id = be_dom_get_attr(node, "id")
+        val class_name = be_dom_get_attr(node, "class")
+        val value = if node.tag_name == "select":
+            browser_select_value(node)
+        elif node.tag_name == "textarea":
+            text_content
+        else:
+            be_dom_get_attr(node, "value")
+        val style_text = be_dom_get_attr(node, "style")
+        val is_checked = be_dom_has_attr(node, "checked")
+        val is_disabled = be_dom_has_attr(node, "disabled")
+        val is_selected = be_dom_has_attr(node, "selected")
+        val is_hidden = be_dom_has_attr(node, "hidden")
+        val is_open = be_dom_has_attr(node, "open")
+        val tab_idx = _browser_dom_default_tab_index(node)
+        val sel_idx = if node.tag_name == "select": _browser_dom_select_index(node) else: -1
+        for aname in node.attr_names():
+            if not aname.starts_with("\u0000"):
+                runtime.set_host_property(attr_id, aname, JsValue.String(v: node.get_attr(aname)))
+        runtime.set_host_property(element_id, "style", JsValue.Object(id: style_id))
+        runtime.set_host_property(element_id, "__attrs", JsValue.Object(id: attr_id))
+        runtime.set_host_property(element_id, "__simple_id", JsValue.Number(v: element_id.to_f64()))
+        runtime.set_host_property(element_id, "__simple_parent_id", JsValue.Number(v: parent_elem_id.to_f64()))
+        runtime.set_host_property(element_id, "__simple_children_dirty", JsValue.Boolean(v: false))
+        runtime.set_host_property(element_id, "tagName", JsValue.String(v: node.tag_name.upper()))
+        runtime.set_host_property(element_id, "nodeType", JsValue.Number(v: 1.0))
+        runtime.set_host_property(element_id, "id", JsValue.String(v: author_id))
+        runtime.set_host_property(element_id, "className", JsValue.String(v: class_name))
+        runtime.set_host_property(element_id, "value", JsValue.String(v: value))
+        runtime.set_host_property(element_id, "checked", JsValue.Boolean(v: is_checked))
+        runtime.set_host_property(element_id, "disabled", JsValue.Boolean(v: is_disabled))
+        runtime.set_host_property(element_id, "selected", JsValue.Boolean(v: is_selected))
+        runtime.set_host_property(element_id, "hidden", JsValue.Boolean(v: is_hidden))
+        if node.tag_name == "details" or node.tag_name == "dialog":
+            runtime.set_host_property(element_id, "open", JsValue.Boolean(v: is_open))
+        runtime.set_host_property(element_id, "tabIndex", JsValue.Number(v: tab_idx.to_f64()))
+        runtime.set_host_property(element_id, "selectedIndex", JsValue.Number(v: sel_idx.to_f64()))
+        runtime.set_host_property(element_id, "textContent", JsValue.String(v: text_content))
+        runtime.set_host_property(element_id, "innerText", JsValue.String(v: text_content))
+        runtime.set_host_property(element_id, "innerHTML", JsValue.String(v: inner_html))
+        val element_index = self.dom_element_ids.len()
+        runtime.set_host_property(
+            element_list_id, "{element_index}", JsValue.Object(id: element_id)
+        )
+        self.runtime = runtime
+        val route = DomNodeRoute(generation: generation, node_id: node.node_id)
+        self.dom_routes.push(route)
+        self.dom_element_ids.push(element_id)
+        self.dom_style_ids.push(style_id)
+        self.dom_attr_ids.push(attr_id)
+        self.dom_id_snapshots.push(author_id)
+        self.dom_class_snapshots.push(class_name)
+        self.dom_value_snapshots.push(value)
+        val style_snap = _browser_dom_style_snapshot(runtime, style_id)
+        self.dom_style_snapshots.push(style_snap)
+        self.dom_text_snapshots.push(text_content)
+        self.dom_inner_text_snapshots.push(text_content)
+        self.dom_inner_html_snapshots.push(inner_html)
+        self.dom_checked_snapshots.push(is_checked)
+        self.dom_disabled_snapshots.push(is_disabled)
+        self.dom_selected_snapshots.push(is_selected)
+        self.dom_selected_index_snapshots.push(sel_idx)
+        self.dom_hidden_snapshots.push(is_hidden)
+        self.dom_open_snapshots.push(is_open)
+        self.dom_tab_index_snapshots.push(tab_idx)
+        self.dom_attr_snapshots.push(_browser_dom_attr_snapshot(runtime, attr_id, _browser_dom_is_open_tag(node.tag_name)))
+        self.dom_route_index_by_object_id[element_id.to_text()] = element_index
+        self.dom_element_index_by_route[_browser_dom_route_key(route)] = element_index
+        var child_ord: i64 = 0
+        for child in node.children:
+            if not self._refresh_dom_node(
+                child, element_list_id, generation,
+                old_element_index_by_route, old_element_ids,
+                old_style_ids, old_attr_ids, old_style_snapshots,
+                old_id_snapshots, old_class_snapshots, old_value_snapshots,
+                old_text_snapshots, old_inner_html_snapshots, old_checked_snapshots,
+                old_disabled_snapshots, old_selected_snapshots,
+                old_selected_index_snapshots, old_hidden_snapshots,
+                old_open_snapshots, old_tab_index_snapshots, old_attr_snapshots,
+                element_id, lookup_gen, preserve_same_doc, child_ord, old_element_id_set
+            ):
+                return false
+            if child.tag_name != "#text":
+                child_ord = child_ord + 1
+        true
+
     me _refresh_dom_node(
         node: BeDomNode, element_list_id: i64,
         generation: DomDocumentGeneration,
@@ -2144,9 +2363,15 @@ impl BrowserRuntimeState:
         old_disabled_snapshots: [bool], old_selected_snapshots: [bool],
         old_selected_index_snapshots: [i64], old_hidden_snapshots: [bool],
         old_open_snapshots: [bool], old_tab_index_snapshots: [i64],
-        old_attr_snapshots: [text], parent_elem_id: i64 = -1
+        old_attr_snapshots: [text], parent_elem_id: i64 = -1,
+        lookup_generation: DomDocumentGeneration? = None,
+        preserve_same_doc: bool = false,
+        child_elem_ord: i64 = -1,
+        old_element_id_set: Dict<text, bool> = {}
     ) -> bool:
+        val lookup_gen = lookup_generation ?? generation
         if node.tag_name == "#document":
+            var child_ord: i64 = 0
             for child in node.children:
                 if not self._refresh_dom_node(
                     child, element_list_id, generation,
@@ -2156,23 +2381,64 @@ impl BrowserRuntimeState:
                     old_text_snapshots, old_inner_html_snapshots, old_checked_snapshots,
                     old_disabled_snapshots, old_selected_snapshots,
                     old_selected_index_snapshots, old_hidden_snapshots,
-                    old_open_snapshots, old_tab_index_snapshots, old_attr_snapshots, -1
+                    old_open_snapshots, old_tab_index_snapshots, old_attr_snapshots,
+                    -1, lookup_gen, preserve_same_doc, child_ord, old_element_id_set
                 ):
                     return false
+                if child.tag_name != "#text":
+                    child_ord = child_ord + 1
             return true
         if node.tag_name == "#text":
             return true
         val route = DomNodeRoute(
             generation: generation, node_id: node.node_id
         )
+        val lookup_route = DomNodeRoute(
+            generation: lookup_gen, node_id: node.node_id
+        )
         val old_index = old_element_index_by_route.get(
-            _browser_dom_route_key(route)
+            _browser_dom_route_key(lookup_route)
         ) ?? -1
         if (
             old_index < 0 or old_index >= old_element_ids.len() or
             old_index >= old_style_ids.len()
         ):
-            return false
+            if not preserve_same_doc:
+                return false
+            var adopted_id: i64 = -1
+            if parent_elem_id >= 0 and child_elem_ord >= 0:
+                val children_val = self.runtime.get_host_property(parent_elem_id, "children")
+                val arr_id: i64 = match children_val:
+                    JsValue.Array(id): id
+                    JsValue.Object(id): id
+                    _: -1
+                if arr_id >= 0:
+                    match self.runtime.get_host_property(arr_id, "{child_elem_ord}"):
+                        JsValue.Object(cand_id):
+                            val already_old = old_element_id_set.get(cand_id.to_text()) ?? false
+                            val already_bound = self.dom_route_index_by_object_id.get(cand_id.to_text()).is_some()
+                            val cand_tag = _browser_dom_js_text(
+                                self.runtime.get_host_property(cand_id, "tagName")
+                            ).upper()
+                            if not already_old and not already_bound and cand_tag == node.tag_name.upper():
+                                adopted_id = cand_id
+                        _:
+                            pass_dn
+            if adopted_id >= 0:
+                return self._adopt_js_element_node(
+                    node, adopted_id, element_list_id, generation, parent_elem_id,
+                    lookup_gen, preserve_same_doc,
+                    old_element_index_by_route, old_element_ids, old_style_ids,
+                    old_attr_ids, old_style_snapshots,
+                    old_id_snapshots, old_class_snapshots, old_value_snapshots,
+                    old_text_snapshots, old_inner_html_snapshots, old_checked_snapshots,
+                    old_disabled_snapshots, old_selected_snapshots,
+                    old_selected_index_snapshots, old_hidden_snapshots,
+                    old_open_snapshots, old_tab_index_snapshots, old_attr_snapshots,
+                    old_element_id_set
+                )
+            self._bind_dom_node(node, element_list_id, generation, parent_elem_id)
+            return true
         val element_id = old_element_ids[old_index]
         val style_id = old_style_ids[old_index]
         var runtime = self.runtime
@@ -2256,7 +2522,7 @@ impl BrowserRuntimeState:
                     any_attr_written = true
                 _:
                     pass_dn
-        if old_index >= old_attr_ids.len() or old_index != self.dom_element_ids.len():
+        if old_index >= old_attr_ids.len() or old_index != self.dom_element_ids.len() or preserve_same_doc:
             runtime.set_host_property(
                 element_id, "__simple_parent_id", JsValue.Number(v: parent_elem_id.to_f64())
             )
@@ -2336,6 +2602,7 @@ impl BrowserRuntimeState:
         self.dom_element_index_by_route[
             _browser_dom_route_key(route)
         ] = element_index
+        var child_ord: i64 = 0
         for child in node.children:
             if not self._refresh_dom_node(
                 child, element_list_id, generation,
@@ -2345,21 +2612,26 @@ impl BrowserRuntimeState:
                 old_text_snapshots, old_inner_html_snapshots, old_checked_snapshots,
                 old_disabled_snapshots, old_selected_snapshots,
                 old_selected_index_snapshots, old_hidden_snapshots,
-                old_open_snapshots, old_tab_index_snapshots, old_attr_snapshots, element_id
+                old_open_snapshots, old_tab_index_snapshots, old_attr_snapshots,
+                element_id, lookup_gen, preserve_same_doc, child_ord, old_element_id_set
             ):
                 return false
+            if child.tag_name != "#text":
+                child_ord = child_ord + 1
         true
 
     me install_document_state(
         root: BeDomNode, generation: DomDocumentGeneration,
-        index: DomIdentityIndex
+        index: DomIdentityIndex, preserve_same_doc: bool = false
     ) -> bool:
         """Stage one generation-checked route/object bridge snapshot."""
         if index.generation.value != generation.value:
             return false
         var replaces_document = true
+        var old_gen = generation
         if val Some(current) = self.dom_generation:
             replaces_document = current.value != generation.value
+            old_gen = current
         val root_route = DomNodeRoute(
             generation: generation, node_id: root.node_id
         )
@@ -2384,7 +2656,12 @@ impl BrowserRuntimeState:
         val old_tab_index_snapshots = self.dom_tab_index_snapshots
         val old_attr_snapshots = self.dom_attr_snapshots
         val old_element_list_id = self.dom_element_list_id
-        if replaces_document:
+        val can_preserve_same_doc = (
+            preserve_same_doc and self.dom_generation.is_some() and
+            old_element_list_id >= 0
+        )
+        val reset_document_state = replaces_document and not can_preserve_same_doc
+        if reset_document_state:
             self._retire_dom_objects()
         self.dom_generation = Some(generation)
         self.document_route = Some(root_route)
@@ -2409,13 +2686,13 @@ impl BrowserRuntimeState:
         self.dom_open_snapshots = []
         self.dom_tab_index_snapshots = []
         self.dom_attr_snapshots = []
-        if replaces_document:
+        if reset_document_state:
             self.dom_callable_listeners = []
             self.dom_listener_indices_by_target_event = {}
             self.runtime = _browser_dom_listener_view(self.runtime, [])
 
         var runtime = self.runtime
-        val element_list_id = if replaces_document:
+        val element_list_id = if reset_document_state:
             runtime.create_host_object()
         else:
             old_element_list_id
@@ -2423,19 +2700,51 @@ impl BrowserRuntimeState:
             return false
         self.dom_element_list_id = element_list_id
         self.runtime = runtime
-        if replaces_document:
+        if reset_document_state:
             self._bind_dom_node(root, element_list_id, generation, -1)
-        elif not self._refresh_dom_node(
-            root, element_list_id, generation,
-            old_element_index_by_route, old_element_ids, old_style_ids,
-            old_attr_ids, old_style_snapshots,
-            old_id_snapshots, old_class_snapshots, old_value_snapshots,
-            old_text_snapshots, old_inner_html_snapshots, old_checked_snapshots,
-            old_disabled_snapshots, old_selected_snapshots,
-            old_selected_index_snapshots, old_hidden_snapshots,
-            old_open_snapshots, old_tab_index_snapshots, old_attr_snapshots, -1
-        ):
-            return false
+        else:
+            var old_element_id_set: Dict<text, bool> = {}
+            if can_preserve_same_doc:
+                for eid in old_element_ids:
+                    old_element_id_set[eid.to_text()] = true
+            if not self._refresh_dom_node(
+                root, element_list_id, generation,
+                old_element_index_by_route, old_element_ids, old_style_ids,
+                old_attr_ids, old_style_snapshots,
+                old_id_snapshots, old_class_snapshots, old_value_snapshots,
+                old_text_snapshots, old_inner_html_snapshots, old_checked_snapshots,
+                old_disabled_snapshots, old_selected_snapshots,
+                old_selected_index_snapshots, old_hidden_snapshots,
+                old_open_snapshots, old_tab_index_snapshots, old_attr_snapshots,
+                -1, old_gen, can_preserve_same_doc, -1, old_element_id_set
+            ):
+                return false
+        if can_preserve_same_doc and replaces_document:
+            var keep_ids: Dict<text, bool> = {}
+            keep_ids[self.body_id.to_text()] = true
+            keep_ids[element_list_id.to_text()] = true
+            for eid in self.dom_element_ids:
+                keep_ids[eid.to_text()] = true
+            for sid in self.dom_style_ids:
+                keep_ids[sid.to_text()] = true
+            for aid in self.dom_attr_ids:
+                keep_ids[aid.to_text()] = true
+            self._retire_removed_dom_objects(
+                old_element_ids, old_style_ids, old_attr_ids, keep_ids
+            )
+            var li: i64 = 0
+            while li < self.dom_callable_listeners.len():
+                if self.dom_callable_listeners[li].event_type != "" and self.dom_callable_listeners[li].target_route.is_some():
+                    val new_idx = self.dom_route_index_by_object_id.get(
+                        self.dom_callable_listeners[li].target_object_id.to_text()
+                    ) ?? -1
+                    if new_idx >= 0:
+                        self.dom_callable_listeners[li].target_route = Some(self.dom_routes[new_idx])
+                    else:
+                        self.dom_callable_listeners[li].event_type = ""
+                        self.dom_callable_listeners[li].callback = JsValue.Undefined
+                li = li + 1
+            self.rebuild_listener_buckets()
         runtime = self.runtime
         runtime.set_host_property(
             element_list_id, "length",
@@ -2445,7 +2754,10 @@ impl BrowserRuntimeState:
             self.document_id, "__simple_elements",
             JsValue.Array(id: element_list_id)
         )
-        if replaces_document:
+        if can_preserve_same_doc and replaces_document:
+            if val Err(_) = runtime.eval("__simple_link_tree();"):
+                return false
+        if reset_document_state:
             if val Err(_) = runtime.eval(
                 BROWSER_DOM_SHARED_MEMBERS_JS +
                 "function __simple_array_slice(start, end) { var src = this; if (src === null || src === undefined) { return []; } var len = Number(src.length || 0); var s = start === undefined ? 0 : Number(start); if (s < 0) { s = Math.max(len + s, 0); } else if (s > len) { s = len; } var e = end === undefined ? len : Number(end); if (e < 0) { e = Math.max(len + e, 0); } else if (e > len) { e = len; } var out = []; for (var i = s; i < e; i = i + 1) { out.push(src[i]); } return out; } " +
@@ -2471,9 +2783,9 @@ impl BrowserRuntimeState:
                 "el.setAttribute = function(name, value) { var k = String(name); var s = String(value); this.__attrs[k] = s; if (k === 'id') { this.id = s; if (document.__simple_by_id && s !== '') { document.__simple_by_id[s] = this; } } else if (k === 'class') { this.className = s; } else if (k === 'value') { this.value = s; } else if (k === 'style') { this.style.cssText = s; } else if (k === 'checked') { this.checked = true; } else if (k === 'disabled') { this.disabled = true; } else if (k === 'selected') { this.selected = true; } else if (k === 'hidden') { this.hidden = true; } else if (k === 'open') { this.open = true; } else if (k === 'tabindex') { this.__simple_tabindex_removed = false; var ti = parseInt(s, 10); if (!isNaN(ti)) { this.tabIndex = ti; } } }; " +
                 "el.removeAttribute = function(name) { var k = String(name); this.__attrs[k] = undefined; if (k === 'id') { if (document.__simple_by_id && this.id !== '') { document.__simple_by_id[String(this.id)] = undefined; } this.id = ''; } else if (k === 'class') { this.className = ''; } else if (k === 'value') { this.value = ''; } else if (k === 'style') { this.style.cssText = ''; } else if (k === 'checked') { this.checked = false; } else if (k === 'disabled') { this.disabled = false; } else if (k === 'selected') { this.selected = false; } else if (k === 'hidden') { this.hidden = false; } else if (k === 'open') { this.open = false; } else if (k === 'tabindex') { this.__simple_tabindex_removed = true; var rmTag = String(this.tagName || '').toUpperCase(); this.tabIndex = (rmTag === 'BUTTON' || rmTag === 'INPUT' || rmTag === 'SELECT' || rmTag === 'TEXTAREA' || rmTag === 'A') ? 0 : -1; } }; " +
                 "el.classList = { __el: el, contains: function(c) { var list = __simple_split_ws(this.__el.className); for (var i = 0; i < list.length; i = i + 1) { if (list[i] === String(c)) { return true; } } return false; }, add: function() { var list = __simple_split_ws(this.__el.className); for (var a = 0; a < arguments.length; a = a + 1) { var c = String(arguments[a] || '').trim(); if (c !== '') { var has = false; for (var i = 0; i < list.length; i = i + 1) { if (list[i] === c) { has = true; break; } } if (!has) { list.push(c); } } } var joined = list.join(' '); this.__el.className = joined; this.__el.__attrs['class'] = joined; this.length = list.length; }, remove: function() { var list = __simple_split_ws(this.__el.className); var kept = []; for (var i = 0; i < list.length; i = i + 1) { var drop = false; for (var a = 0; a < arguments.length; a = a + 1) { if (list[i] === String(arguments[a])) { drop = true; break; } } if (!drop) { kept.push(list[i]); } } var joined = kept.join(' '); this.__el.className = joined; this.__el.__attrs['class'] = joined; this.length = kept.length; }, toggle: __simple_cl_toggle, replace: __simple_cl_replace, item: __simple_cl_item, length: __simple_split_ws(el.className).length }; " +
-                "el.appendChild = function(child) { if (!child) { return child; } if (child.parentNode && child.parentNode.removeChild) { child.parentNode.removeChild(child); } child.parentNode = this; this.childNodes.push(child); if (child.nodeType !== 3 && this.children !== this.childNodes) { this.children.push(child); } this.innerHTML = __simple_serialize_children(this); var t = __simple_collect_text(this); this.textContent = t; this.innerText = t; this.__simple_children_dirty = true; __simple_sync_kids(this); return child; }; " +
-                "el.insertBefore = function(child, refNode) { if (!child) { return child; } if (!refNode) { return this.appendChild(child); } if (child.parentNode && child.parentNode.removeChild) { child.parentNode.removeChild(child); } child.parentNode = this; var next = []; var inserted = false; for (var i = 0; i < this.childNodes.length; i = i + 1) { if (this.childNodes[i] === refNode && !inserted) { next.push(child); inserted = true; } next.push(this.childNodes[i]); } if (!inserted) { next.push(child); } this.childNodes = next; var els = []; for (var j = 0; j < next.length; j = j + 1) { if (next[j].nodeType !== 3) { els.push(next[j]); } } this.children = els; this.innerHTML = __simple_serialize_children(this); var t = __simple_collect_text(this); this.textContent = t; this.innerText = t; this.__simple_children_dirty = true; __simple_sync_kids(this); return child; }; " +
-                "el.removeChild = function(child) { var next = []; var els = []; for (var i = 0; i < this.childNodes.length; i = i + 1) { if (this.childNodes[i] !== child) { next.push(this.childNodes[i]); if (this.childNodes[i].nodeType !== 3) { els.push(this.childNodes[i]); } } } this.childNodes = next; this.children = els; if (child) { child.parentNode = null; } this.innerHTML = __simple_serialize_children(this); var t = __simple_collect_text(this); this.textContent = t; this.innerText = t; this.__simple_children_dirty = true; __simple_sync_kids(this); return child; }; " +
+                "el.appendChild = function(child) { if (!child) { return child; } if (child.parentNode && child.parentNode.removeChild) { child.parentNode.removeChild(child); } child.parentNode = this; this.childNodes.push(child); if (child.nodeType !== 3 && this.children !== this.childNodes) { this.children.push(child); } this.__simple_suppress_body_mutation = true; this.innerHTML = __simple_serialize_children(this); var t = __simple_collect_text(this); this.textContent = t; this.innerText = t; this.__simple_suppress_body_mutation = false; this.__simple_children_dirty = true; __simple_sync_kids(this); __simple_sync_appended(this, child); return child; }; " +
+                "el.insertBefore = function(child, refNode) { if (!child) { return child; } if (!refNode) { return this.appendChild(child); } if (child.parentNode && child.parentNode.removeChild) { child.parentNode.removeChild(child); } child.parentNode = this; var next = []; var inserted = false; for (var i = 0; i < this.childNodes.length; i = i + 1) { if (this.childNodes[i] === refNode && !inserted) { next.push(child); inserted = true; } next.push(this.childNodes[i]); } if (!inserted) { next.push(child); } this.childNodes = next; var els = []; for (var j = 0; j < next.length; j = j + 1) { if (next[j].nodeType !== 3) { els.push(next[j]); } } this.children = els; this.__simple_suppress_body_mutation = true; this.innerHTML = __simple_serialize_children(this); var t = __simple_collect_text(this); this.textContent = t; this.innerText = t; this.__simple_suppress_body_mutation = false; this.__simple_children_dirty = true; __simple_sync_kids(this); __simple_sync_appended(this, child); return child; }; " +
+                "el.removeChild = function(child) { var next = []; var els = []; for (var i = 0; i < this.childNodes.length; i = i + 1) { if (this.childNodes[i] !== child) { next.push(this.childNodes[i]); if (this.childNodes[i].nodeType !== 3) { els.push(this.childNodes[i]); } } } this.childNodes = next; this.children = els; if (child) { child.parentNode = null; } this.__simple_suppress_body_mutation = true; this.innerHTML = __simple_serialize_children(this); var t = __simple_collect_text(this); this.textContent = t; this.innerText = t; this.__simple_suppress_body_mutation = false; this.__simple_children_dirty = true; __simple_sync_kids(this); __simple_sync_removed(child); return child; }; " +
                 "el.querySelector = function(sel) { var out = []; __simple_walk_subtree(this, String(sel), true, out); return out.length > 0 ? out[0] : null; }; " +
                 "el.querySelectorAll = function(sel) { var out = []; __simple_walk_subtree(this, String(sel), false, out); return out; }; " +
                 "el.focus = function() { if (document.activeElement && document.activeElement !== this && document.activeElement.removeAttribute) { document.activeElement.removeAttribute('data-focused'); } var prevFocused = document.querySelector('[data-focused=\"true\"]'); if (prevFocused && prevFocused !== this && prevFocused.removeAttribute) { prevFocused.removeAttribute('data-focused'); } document.activeElement = this; this.setAttribute('data-focused', 'true'); }; " +
@@ -3020,13 +3332,21 @@ impl BrowserRuntimeState:
         val old_ih = if index < self.dom_inner_html_snapshots.len(): self.dom_inner_html_snapshots[index] else: ""
         val old_tc = if index < self.dom_text_snapshots.len(): self.dom_text_snapshots[index] else: ""
         val old_it = if index < self.dom_inner_text_snapshots.len(): self.dom_inner_text_snapshots[index] else: ""
-        if next.tag_name != "body" and (children_dirty or (next_inner_html != old_ih and browser_resource_size_allowed(next_inner_html.len()))):
+        if (
+            (next.tag_name != "body" and (children_dirty or (next_inner_html != old_ih and browser_resource_size_allowed(next_inner_html.len())))) or
+            (next.tag_name == "body" and children_dirty and browser_resource_size_allowed(next_inner_html.len()))
+        ):
             val parsed = html_tree_builder_build("<html><body>" + next_inner_html + "</body></html>")
             val bodies = be_dom_find_by_tag(parsed, "body")
             var new_children: [BeDomNode] = []
             if bodies.len() > 0:
+                var child_used: [bool] = []
+                for _oc in next.children:
+                    child_used.push(false)
                 for c in bodies[0].children:
-                    val ares = _browser_dom_assign_ids(c, next.node_id, next_alloc_id)
+                    val ares = _browser_dom_assign_ids_preserving(
+                        c, next.node_id, next.children, child_used, next_alloc_id
+                    )
                     new_children.push(ares.0)
                     next_alloc_id = ares.1
             next = be_dom_set_children(next, new_children)
@@ -3607,7 +3927,8 @@ impl BrowserSession:
 
     me publish_dom_snapshot(
         next_dom: BeDomNode, replace_document: bool,
-        candidate_runtime_state: BrowserRuntimeState?
+        candidate_runtime_state: BrowserRuntimeState?,
+        preserve_same_doc: bool = false
     ) -> Result<bool, text>:
         """Stage every DOM owner, then commit the complete candidate once."""
         val next_generation = if replace_document:
@@ -3629,7 +3950,7 @@ impl BrowserSession:
         if val Some(state) = candidate_runtime_state:
             var next_state = state
             if not next_state.install_document_state(
-                next_dom, next_generation, next_index
+                next_dom, next_generation, next_index, preserve_same_doc
             ):
                 return Err("invalid_document")
             next_runtime_state = Some(next_state)
