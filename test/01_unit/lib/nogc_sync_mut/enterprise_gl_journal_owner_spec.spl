@@ -19,6 +19,7 @@ anyone closing WP-16 of the universal software infrastructure plan.
 | exact money | 0.1 + 0.2 posted as 10 + 20 minor units balances a 30 credit exactly; no float is formed |
 | one reversal | a second reversal of the same original is denied |
 | upgrade | a store whose entry lives only in legacy `gl_lines` reads 1000/1000 after `gl_setup` (run twice), keeps `posted_by`, and refuses re-posting that id |
+| resumable fold | a fold interrupted after line 1 copies only the missing line, then marks; an unbalanced legacy entry fails verification, no marker, gl_lines kept |
 | zero pair | an all-voided restaurant bill closes at 0 and a zero-price sale is accepted, both writing no journal row |
 
 ## Operator workflow
@@ -37,6 +38,7 @@ use std.spec.*
 use std.io_runtime.{file_exists, file_delete, dir_create_all}
 use std.nogc_sync_mut.enterprise_store.store.{
     EnterpriseStore, store_open, store_close, store_rows, store_migrate, store_insert_row,
+    store_migration_applied,
     uow_begin, uow_commit
 }
 use std.nogc_sync_mut.io.sqlite_sffi.{sqlite_row_get}
@@ -82,6 +84,19 @@ fn fresh_store(name: text):
 
 fn journal_row_count(store: EnterpriseStore) -> i64:
     store_rows(store, "journal", "id, tenant_id, order_id, account, side, amount_cents").len()
+
+fn legacy_store(name: text) -> EnterpriseStore:
+    dir_create_all("build/test-artifacts")
+    if file_exists(db_path(name)):
+        file_delete(db_path(name))
+    val store = store_open(db_path(name))
+    store_migrate(store, "gl_001_lines",
+        "CREATE TABLE IF NOT EXISTS gl_lines (id INTEGER PRIMARY KEY, tenant_id TEXT, entry_id TEXT, account TEXT, debit_cents TEXT, credit_cents TEXT, posted_by TEXT)")
+    store
+
+fn legacy_line(store: EnterpriseStore, entry_id: text, account: text, debit: text, credit: text) -> bool:
+    store_insert_row(store, "INSERT INTO gl_lines (tenant_id, entry_id, account, debit_cents, credit_cents, posted_by) VALUES (?, ?, ?, ?, ?, ?)",
+        ["tenant-a", entry_id, account, debit, credit, "cfo-1"])
 
 # @manual_section: business journal single owner
 describe "business journal — the GL owner is the single source of truth":
@@ -301,4 +316,45 @@ describe "business journal — upgrade and zero-amount compatibility":
         expect(r.reason).to_equal("accepted")
         expect(sale_order_status(store, "tenant-a", "ord-free")).to_equal("created")
         expect(journal_row_count(store)).to_equal(0)  # oracle: 0 * 1 minor units posts nothing
+        store_close(store)
+
+    it "completes a legacy fold that was interrupted after the first copied line":
+        # @req REQ-WP16-009
+        val store = legacy_store("partial")
+
+        step("Seed gl_lines with je-1 and a journal holding only its first line plus the author row")
+        legacy_line(store, "je-1", "cash", "1000", "0")
+        legacy_line(store, "je-1", "sales_revenue", "0", "1000")
+        store_migrate(store, "gl_002_journal",
+            "CREATE TABLE IF NOT EXISTS journal (id INTEGER PRIMARY KEY, tenant_id TEXT, order_id TEXT, account TEXT, side TEXT, amount_cents TEXT)")
+        store_migrate(store, "gl_003_entry_meta",
+            "CREATE TABLE IF NOT EXISTS gl_entry_meta (id INTEGER PRIMARY KEY, tenant_id TEXT, entry_id TEXT, posted_by TEXT, reverses TEXT)")
+        store_insert_row(store, "INSERT INTO journal (tenant_id, order_id, account, side, amount_cents) VALUES (?, ?, ?, ?, ?)",
+            ["tenant-a", "je-1", "cash", "debit", "1000"])
+        store_insert_row(store, "INSERT INTO gl_entry_meta (tenant_id, entry_id, posted_by, reverses) VALUES (?, ?, ?, ?)",
+            ["tenant-a", "je-1", "cfo-1", ""])
+
+        # @capture(statistics): line count, trial totals and fold marker after resume
+        step("Run the GL setup: the missing tail is copied, then the fold is marked")
+        assert_true(gl_setup(store))
+        expect(gl_entry_lines_of(store, "tenant-a", "je-1").len()).to_equal(2)  # oracle: both legacy lines, line 1 not duplicated
+        val tb = gl_trial_balance_of(store, "tenant-a")
+        expect(tb.debit_total).to_equal(1000)  # oracle: the single 1000 debit
+        expect(tb.credit_total).to_equal(1000)  # oracle: the copied 1000 credit
+        assert_true(store_migration_applied(store, "gl_004_fold_gl_lines"))
+        store_close(store)
+
+    it "rejects a legacy fold whose entry does not verify and keeps gl_lines":
+        # @req REQ-WP16-010
+        val store = legacy_store("verify_fail")
+
+        step("Seed a legacy entry whose debits (1000) and credits (900) differ")
+        legacy_line(store, "je-2", "cash", "1000", "0")
+        legacy_line(store, "je-2", "sales_revenue", "0", "900")
+
+        # @capture(statistics): setup result, fold marker and surviving legacy rows
+        step("Run the GL setup: verification fails, no marker, legacy table kept")
+        assert_false(gl_setup(store))
+        assert_false(store_migration_applied(store, "gl_004_fold_gl_lines"))
+        expect(store_rows(store, "gl_lines", "id, tenant_id, entry_id, account, debit_cents, credit_cents, posted_by").len()).to_equal(2)  # oracle: both seeded legacy rows survive
         store_close(store)

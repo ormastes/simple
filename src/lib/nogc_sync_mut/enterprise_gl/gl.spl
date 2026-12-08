@@ -101,14 +101,39 @@ fn gl_record_meta(store: EnterpriseStore, tenant_id: text, entry_id: text, poste
 # gl_fold_legacy_lines upgrades a pre-WP-16 store: every `gl_lines` row is
 # copied into the journal (entry id, side, amount kept) with one
 # `gl_entry_meta` row per entry preserving `posted_by`; then `gl_lines` is
-# dropped under migration `gl_004_fold_gl_lines`. Copy, author rows, drop and
-# the migration marker share ONE unit of work (the legacy table is dropped only
-# after every copy succeeded), and a re-run after success is a no-op.
+# dropped under migration `gl_004_fold_gl_lines`. The copy is resumable (only
+# the missing tail of a partially copied entry is appended) and the marker +
+# drop happen only after every entry verifies (line count == legacy, debits ==
+# credits); otherwise setup returns false and gl_lines is kept. A re-run after
+# success is a no-op. Limits: the file backend records the marker but never
+# executes the DROP (no DDL there), so its gl_lines rows stay inert; a legacy
+# entry id equal to an existing operational order_id fails verification
+# (count mismatch) instead of merging — resolving that collision is follow-up.
 fn gl_entry_has_meta(store: EnterpriseStore, tenant_id: text, entry_id: text) -> bool:
     for row in store_rows(store, "gl_entry_meta", GL_META_COLUMNS):
         if sqlite_row_get(row, "tenant_id") == tenant_id and sqlite_row_get(row, "entry_id") == entry_id:
             return true
     false
+
+fn gl_fold_verified(store: EnterpriseStore, legacy: [SqliteRow], tenants: [text], entries: [text]) -> bool:
+    var i = 0
+    while i < entries.len():
+        var want = 0
+        for row in legacy:
+            if sqlite_row_get(row, "tenant_id") == tenants[i] and sqlite_row_get(row, "entry_id") == entries[i]:
+                want = want + 1
+        val lines = gl_entry_lines_of(store, tenants[i], entries[i])
+        if lines.len() != want:
+            return false
+        var debits: i64 = 0
+        var credits: i64 = 0
+        for line in lines:
+            debits = debits + line.debit_cents
+            credits = credits + line.credit_cents
+        if debits != credits:
+            return false
+        i = i + 1
+    true
 
 fn gl_fold_legacy_lines(store: EnterpriseStore) -> bool:
     if not store_migration_applied(store, "gl_001_lines"):
@@ -116,34 +141,52 @@ fn gl_fold_legacy_lines(store: EnterpriseStore) -> bool:
     if store_migration_applied(store, "gl_004_fold_gl_lines"):
         return true
     val legacy = store_rows(store, "gl_lines", GL_LEGACY_COLUMNS)
-    # Entries already carrying a gl_entry_meta row (a previous run that copied but
-    # did not record its marker — the store backend's rollback does not undo
-    # issued inserts, see doc/07_guide/app/enterprise/finance.md) are skipped
-    # so a retry never double-counts them.
-    var skip: [text] = []
+    # Distinct (tenant, entry) keys in legacy order.
+    var tenants: [text] = []
+    var entries: [text] = []
+    var keys: [text] = []
     for row in legacy:
         val k = sqlite_row_get(row, "tenant_id") + "|" + sqlite_row_get(row, "entry_id")
-        if not skip.contains(k) and gl_entry_has_meta(store, sqlite_row_get(row, "tenant_id"), sqlite_row_get(row, "entry_id")):
-            skip.push(k)
+        if not keys.contains(k):
+            keys.push(k)
+            tenants.push(sqlite_row_get(row, "tenant_id"))
+            entries.push(sqlite_row_get(row, "entry_id"))
     uow_begin(store)
-    var authored: [text] = []
-    for row in legacy:
-        val tenant_id = sqlite_row_get(row, "tenant_id")
-        val entry_id = sqlite_row_get(row, "entry_id")
-        if skip.contains(tenant_id + "|" + entry_id):
-            continue
-        val line = GlLine(account: sqlite_row_get(row, "account"),
-            debit_cents: int(sqlite_row_get(row, "debit_cents")),
-            credit_cents: int(sqlite_row_get(row, "credit_cents")))
-        if not gl_append_lines(store, tenant_id, entry_id, [line]):
-            uow_rollback(store)
-            return false
-        val key = tenant_id + "|" + entry_id
-        if not authored.contains(key):
-            authored.push(key)
-            if not gl_record_meta(store, tenant_id, entry_id, sqlite_row_get(row, "posted_by"), ""):
+    # Resumable, append-only copy: the store backend's rollback does not undo
+    # issued inserts (doc/07_guide/app/enterprise/finance.md), so a previous
+    # interrupted run may have left a PREFIX of an entry's lines. Per entry,
+    # copy only the legacy lines past what the journal already holds (order
+    # preserved), then add the author row if absent.
+    var i = 0
+    while i < keys.len():
+        val tenant_id = tenants[i]
+        val entry_id = entries[i]
+        val have = gl_entry_lines_of(store, tenant_id, entry_id).len()
+        var seen = 0
+        var author = ""
+        for row in legacy:
+            if sqlite_row_get(row, "tenant_id") != tenant_id or sqlite_row_get(row, "entry_id") != entry_id:
+                continue
+            author = sqlite_row_get(row, "posted_by")
+            if seen >= have:
+                val line = GlLine(account: sqlite_row_get(row, "account"),
+                    debit_cents: int(sqlite_row_get(row, "debit_cents")),
+                    credit_cents: int(sqlite_row_get(row, "credit_cents")))
+                if not gl_append_lines(store, tenant_id, entry_id, [line]):
+                    uow_rollback(store)
+                    return false
+            seen = seen + 1
+        if not gl_entry_has_meta(store, tenant_id, entry_id):
+            if not gl_record_meta(store, tenant_id, entry_id, author, ""):
                 uow_rollback(store)
                 return false
+        i = i + 1
+    # Verify before the marker and the drop: every legacy entry has exactly its
+    # legacy line count in the journal and balances. Otherwise no marker, no
+    # drop — gl_lines stays as the recovery source.
+    if not gl_fold_verified(store, legacy, tenants, entries):
+        uow_rollback(store)
+        return false
     if not store_migrate(store, "gl_004_fold_gl_lines", "DROP TABLE IF EXISTS gl_lines"):
         uow_rollback(store)
         return false
