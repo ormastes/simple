@@ -388,7 +388,11 @@ off the `current_scope` chain, every kept scope's `binding_versions_v1`, and
 every 256 modules. 3.2 -> 2.0 MiB per module, prescan +1.6 -> +0.3 GiB, and
 the first claimed module now lowers. Trap: the `[hir-cache]` counters
 `scopes_pruned=` / `imported_layouts_dropped=` must be > 0 on a shard run,
-else the projection did not apply.
+else the projection did not apply. Trap: a scope-pruned `SymbolTable` has
+gaps below `next_scope_id`; a reader that takes a scope id must check
+`scopes.has(id)` after the range (a native missing-key `d[k]` reads 0, no
+error). Use the method `.has()`, never the free `rt_dict_contains(self.scopes, ..)`
+that broke Stage 3 in 2026-08. Spec: `symbol_table_scope_gap_spec.spl`.
 
 ## MIR shard interface-only HIR is default on (2026-12-07)
 
