@@ -23,6 +23,10 @@ simple t32 sessions                          # List all sessions
 simple t32 sessions open <host> <port> <name> <arch>  # Open new session
 simple t32 sessions close <id>               # Close session
 simple t32 sessions use <id>                 # Switch active session
+simple t32 sessions detach <id>              # SYStem.Mode NoDebug, then close
+simple t32 sessions reset <id> --yes         # SYStem.Up (refused without --yes)
+simple t32 [--daemon <d>] [--session <d>/<sid>] [--core N] <cmd>   # selection flags; --core binds one op
+simple t32 help bg|daemon                    # background/daemon help topics
 simple t32 sessions info <id>                # Show session details
 ```
 
@@ -32,7 +36,7 @@ process, and `incarnation` identifies that owner, so closing a session cannot
 hand its ID to the next open, and an ID minted by a previous owner process is
 reported as stale (`owner_lost`) rather than matched by position. The legacy
 positional form `t32_<n>` is rejected. Design and the broker-side qualified
-form `<daemon>/t<sid>` (`--session lab/t9 --core 0`, `help bg|daemon`, planned):
+form `<daemon>/t<sid>` (`--session lab/t9 --core 0`; the flags and `help bg|daemon` parse today, a qualified id needs a connected daemon backend, which is not wired yet):
 `doc/05_design/app/t32_session_worker/design.md`.
 
 ### Core Selection (Multi-Core)

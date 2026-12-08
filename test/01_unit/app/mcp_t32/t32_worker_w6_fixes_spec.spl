@@ -1,0 +1,39 @@
+# @req REQ-SSPEC-UNIT
+"""
+T32 worker W6 review fixes (#15512 P2): recorded incarnation, rc in
+JobFinished detail, distinct lifecycle verbs in bridge history.
+"""
+
+use std.spec
+use app.mcp_t32.session_state.{McpT32Core, McpT32Session, MCP_T32_SESSIONS, MCP_T32_CURRENT_SESSION, MCP_T32_CURRENT_CORE, MCP_T32_HISTORY}
+use app.mcp_t32.session_worker.{T32WorkerOp, t32_observe_with_exec, t32_session_recorded_incarnation}
+use app.t32_cli.bridge.{bridge_op_core, bridge_session_close}
+
+fn seed():
+    MCP_T32_SESSIONS = [McpT32Session(id: "t32_9_1", host: "h", port: 20000, intercom_name: "n", architecture: "arm64", connected: true, cores: [McpT32Core(core_id: "0", label: "c0", instance_binding: "")])]
+    MCP_T32_CURRENT_SESSION = "t32_9_1"
+    MCP_T32_HISTORY = []
+
+fn finished_exec() -> fn(text) -> (text, i64):
+    \cmd: if cmd.starts_with("EVAL PRACTICE.STATE()"): ("0", 0) else: if cmd.starts_with("EVAL STATE.RUN()"): ("1", 0) else: ("OK", 0)
+
+describe "T32 W6 review fixes":
+    it "reads the incarnation recorded in the session id":
+        expect(t32_session_recorded_incarnation("t32_9_1")).to_equal(9)
+        expect(t32_session_recorded_incarnation("bogus")).to_equal(0)
+
+    it "binds an op against the session's recorded incarnation, not the process's":
+        seed()
+        val r = bridge_op_core("t32_9_1", "0")
+        expect(r.is_ok()).to_equal(true)
+        expect(r.unwrap()).to_equal("0")
+
+    it "puts rc=<n> in the JobFinished detail":
+        val obs = t32_observe_with_exec(T32WorkerOp.Observe, "0", finished_exec()).unwrap()
+        expect(obs.detail).to_contain("practice finished rc=0")
+
+    it "records the distinct lifecycle verb when a session closes":
+        seed()
+        val r = bridge_session_close("t32_9_1")
+        expect(r.is_ok()).to_equal(true)
+        expect(MCP_T32_HISTORY[MCP_T32_HISTORY.len() - 1].command).to_equal("session.close")

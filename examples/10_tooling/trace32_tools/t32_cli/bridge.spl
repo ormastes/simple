@@ -26,8 +26,7 @@ use app.mcp_t32.session_tools.{
 }
 
 # MCP imports — action/field layer
-use app.mcp_t32.session_worker.{t32_bind_op}
-use app.mcp_t32.session_state.{t32_session_owner_incarnation}
+use app.mcp_t32.session_worker.{t32_bind_op, t32_session_recorded_incarnation, T32WorkerOp, t32_lifecycle_verb, t32_lifecycle_run}
 
 use app.mcp_t32.action_tools.{
     t32_field_to_eval, t32_field_to_set_cmd, t32_field_state_set,
@@ -146,7 +145,7 @@ fn bridge_session_resume(session_id: text) -> Result<T32BridgeResult, text>:
     MCP_T32_CURRENT_SESSION = session_id
     Ok(T32BridgeResult.scalar_titled("Session Resumed", session_id))
 
-fn bridge_session_close(session_id: text) -> Result<T32BridgeResult, text>:
+pub fn bridge_session_close(session_id: text) -> Result<T32BridgeResult, text>:
     if session_id == "":
         return Err("session_id is required.")
     var found = false
@@ -161,8 +160,33 @@ fn bridge_session_close(session_id: text) -> Result<T32BridgeResult, text>:
     MCP_T32_SESSIONS = kept
     if MCP_T32_CURRENT_SESSION == session_id:
         MCP_T32_CURRENT_SESSION = ""
-    t32_add_history("session_close", "ok", session_id, "")
+    t32_add_history(t32_lifecycle_verb(T32WorkerOp.Close), "ok", session_id, "")
     Ok(T32BridgeResult.scalar_titled("Session Closed", session_id))
+
+fn t32_session_by_id(session_id: text) -> Result<McpT32Session, text>:
+    if session_id == "":
+        return Err("session_id is required.")
+    for s in MCP_T32_SESSIONS:
+        if s.id == session_id:
+            return Ok(s)
+    Err("Session not found: {session_id}")
+
+# Detach: SYStem.Mode NoDebug on the target, then release the session.
+pub fn bridge_session_detach(session_id: text) -> Result<T32BridgeResult, text>:
+    val session = t32_session_by_id(session_id)?
+    val op_core = bridge_op_core(session.id, MCP_T32_CURRENT_CORE)?
+    val detail = t32_lifecycle_run(T32WorkerOp.Detach, false, false, false, \cmd: bridge_exec(session, cmd))?
+    t32_add_history(t32_lifecycle_verb(T32WorkerOp.Detach), detail, session.id, op_core)
+    bridge_session_close(session_id)?
+    Ok(T32BridgeResult.scalar_titled("Session Detached", session_id))
+
+# Reset: refused unless confirmed (--yes), then SYStem.Up.
+pub fn bridge_session_reset(session_id: text, confirm: bool) -> Result<T32BridgeResult, text>:
+    val session = t32_session_by_id(session_id)?
+    val op_core = bridge_op_core(session.id, MCP_T32_CURRENT_CORE)?
+    val detail = t32_lifecycle_run(T32WorkerOp.Reset, confirm, false, false, \cmd: bridge_exec(session, cmd))?
+    t32_add_history(t32_lifecycle_verb(T32WorkerOp.Reset), detail, session.id, op_core)
+    Ok(T32BridgeResult.scalar_titled("Session Reset", session_id))
 
 fn bridge_session_info(session_id: text) -> Result<T32BridgeResult, text>:
     var target_session: Option<McpT32Session> = nil
@@ -243,7 +267,7 @@ fn bridge_core_select(core_id: text) -> Result<T32BridgeResult, text>:
     if rc == -1:
         return Err(stdout.trim())
     MCP_T32_CURRENT_CORE = core_id
-    t32_add_history("CORE.select {core_id}", "ok", session.id, core_id)
+    t32_add_history(t32_lifecycle_verb(T32WorkerOp.Select), "CORE.select {core_id} ok", session.id, core_id)
     Ok(T32BridgeResult.scalar_titled("Core Selected", core_id))
 
 # ============================================================================
@@ -252,11 +276,10 @@ fn bridge_core_select(core_id: text) -> Result<T32BridgeResult, text>:
 
 # Snapshot the current core once at op entry (W2); an op never re-reads
 # MCP_T32_CURRENT_CORE afterwards. An unset core is passed through as "".
-fn bridge_op_core(session_id: text) -> Result<text, text>:
-    val core = MCP_T32_CURRENT_CORE
+pub fn bridge_op_core(session_id: text, core: text) -> Result<text, text>:
     if core == "":
         return Ok("")
-    val binding = t32_bind_op(session_id, core, t32_session_owner_incarnation())?
+    val binding = t32_bind_op(session_id, core, t32_session_recorded_incarnation(session_id))?
     Ok(binding.core)
 
 fn bridge_cmd_run(command: text, force: bool) -> Result<T32BridgeResult, text>:
@@ -272,7 +295,7 @@ fn bridge_cmd_run(command: text, force: bool) -> Result<T32BridgeResult, text>:
             items.push("Use --force to execute anyway.")
             return Ok(T32BridgeResult.list("Blocked: {command}", items))
     val session = bridge_require_session()?
-    val op_core = bridge_op_core(session.id)?
+    val op_core = bridge_op_core(session.id, MCP_T32_CURRENT_CORE)?
     var stdout = ""
     var rc: i64 = 0
     (stdout, rc) = bridge_exec(session, command)
@@ -313,7 +336,7 @@ fn bridge_cmm_run(script: text, wait: bool, timeout_ms: i64, capture_area: bool,
             items.push("Use --force to execute anyway.")
             return Ok(T32BridgeResult.list("Blocked: DO {script}", items))
     val session = bridge_require_session()?
-    val op_core = bridge_op_core(session.id)?
+    val op_core = bridge_op_core(session.id, MCP_T32_CURRENT_CORE)?
     var actual_timeout = timeout_ms
     if actual_timeout < 1000:
         actual_timeout = 30000
@@ -406,7 +429,7 @@ fn bridge_setup_headless(area_name: text, semihost: bool, error_handler: bool) -
 
 fn bridge_area_read(area_name: text, clear: bool) -> Result<T32BridgeResult, text>:
     val session = bridge_require_session()?
-    val op_core = bridge_op_core(session.id)?
+    val op_core = bridge_op_core(session.id, MCP_T32_CURRENT_CORE)?
     var actual_area = area_name
     if actual_area == "":
         actual_area = MCP_T32_AREA_NAME
