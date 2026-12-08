@@ -659,6 +659,9 @@ pub extern "C" fn rt_enum_release_fresh(value: RuntimeValue) -> i64 {
 /// (`transient_promote_share_forget`). Returns 1 when the box was freed, 0
 /// (nothing freed) for a non-enum or unregistered value (also a double free)
 /// or a unit payload, which the C twin shares as a per-variant singleton.
+/// The erase re-checks the header type under the same registry shard lock
+/// (`unregister_heap_ptr_checked_typed`), so a value whose address stopped
+/// being an enum after the lookup above is refused, not deallocated.
 /// Twin of `rt_enum_box_free` in src/runtime/runtime_native.c.
 /// First user: the module-surface promote carriers built after the registry
 /// freeze scope is paused (doc/08_tracking/bug/parse_phase_rss_growth_2026-12-07.md,
@@ -672,7 +675,7 @@ pub extern "C" fn rt_enum_box_free(value: RuntimeValue) -> i64 {
     if payload.is_nil() || payload.to_raw() == 0 || payload.is_bool() {
         return 0;
     }
-    if !super::heap::unregister_heap_ptr_checked(ptr as *mut HeapHeader) {
+    if !super::heap::unregister_heap_ptr_checked_typed(ptr as *mut HeapHeader, HeapObjectType::Enum) {
         return 0;
     }
     unsafe {

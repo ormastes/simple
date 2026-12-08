@@ -17,7 +17,10 @@ int main(void) { puts("SKIP: rt_enum_release_fresh_selfcheck is POSIX-only; no W
  *   2. an interned box (Err(-9) shape) is refused and still reads back;
  *   3. unit-payload singletons (None, Ok(true), Err(0)) are refused;
  *   4. a box built inside a transient scope is refused;
- *   5. non-enum values (tagged int, nil, a raw heap-tagged word) are refused.
+ *   5. non-enum values (tagged int, nil, a raw heap-tagged word) are refused;
+ *   6. rt_enum_box_free frees a session-owned paused-born carrier shell;
+ *   7. with no session and the scope paused the carrier shell is interned and
+ *      rt_enum_box_free refuses it; its FreshTexts list must survive.
  *
  * Build + run (from the repo root):
  *   clang -std=gnu11 -O1 -o /tmp/rterf src/runtime/test/rt_enum_release_fresh_selfcheck.c \
@@ -45,6 +48,49 @@ int main(void) {
     check(rt_enum_new(0, 1, tagged_int(-9)) == err9, "Err(-9) is interned (precondition)");
     check(rt_enum_release_fresh(err9) == 0, "interned box is refused");
     check(rt_enum_payload(err9) == tagged_int(-9), "interned box still reads back");
+
+    /* 7. Refusal case of the module-surface carrier free loop
+     *    (module_surface_root_carrier_free_boxes, FreshTexts arm). With no
+     *    session live and the scope paused, rt_enum_new interns the shell, so
+     *    rt_enum_box_free refuses it (0) and the shell outlives the loop. Its
+     *    FreshTexts list must outlive it too: the loop frees the list only
+     *    when the shell free returned exactly 1. Runs before the intern table
+     *    is filled, while interning still happens. */
+    check(rt_transient_array_scope_begin() == 1, "refusal: scope begins");
+    check(rt_transient_array_scope_pause() == 1, "refusal: scope pauses");
+    SplArray* fresh_list = rt_array_new(2);
+    rt_array_push(fresh_list, tagged_int(11));
+    rt_array_push(fresh_list, tagged_int(12));
+    int64_t fresh_word = (int64_t)(uintptr_t)fresh_list;
+    int64_t fresh_shell = rt_enum_new(0, 0, fresh_word);
+    check(rt_enum_new(0, 0, fresh_word) == fresh_shell,
+        "refusal: a paused-born shell with no session is interned (precondition)");
+    int64_t shell_freed = rt_enum_box_free(fresh_shell);
+    check(shell_freed == 0, "refusal: the interned shell is refused");
+    if (shell_freed == 1) rt_array_free(fresh_list); /* the loop's FreshTexts arm */
+    check(rt_core_as_registered_array(fresh_word) != NULL && rt_array_len(fresh_list) == 2,
+        "refusal: the list survives its refused shell");
+    check(rt_enum_payload(fresh_shell) == fresh_word, "refusal: the refused shell still reads its list");
+    /* The order this replaces: list first, then the refused shell free. The
+     * shell is left pointing at a freed list; a later list at the recycled
+     * address is handed that stale shell by rt_enum_new. */
+    SplArray* stale_list = rt_array_new(1);
+    rt_array_push(stale_list, tagged_int(21));
+    int64_t stale_word = (int64_t)(uintptr_t)stale_list;
+    int64_t stale_shell = rt_enum_new(0, 0, stale_word);
+    rt_array_free(stale_list);
+    check(rt_enum_box_free(stale_shell) == 0, "old order: the shell is refused after its list was freed");
+    check(rt_core_as_registered_array(stale_word) == NULL && rt_enum_payload(stale_shell) == stale_word,
+        "old order: the refused shell points at a freed list");
+    SplArray* reused_list = rt_array_new(1);
+    if ((int64_t)(uintptr_t)reused_list == stale_word) {
+        check(rt_enum_new(0, 0, stale_word) == stale_shell,
+            "old order: a list at the recycled address gets the stale shell back");
+    } else {
+        puts("NOTE: refusal section: allocator did not recycle the freed list address; stale-shell reuse not exercised");
+    }
+    rt_array_free(reused_list);
+    check(rt_transient_array_scope_end() == 1, "refusal: scope ends");
 
     /* Fill the intern table so later boxes are private allocations. */
     for (int i = 0; i < RT_ENUM_INTERN_MAX; i++) rt_enum_new(FILL_ENUM_ID, 0, tagged_int(i + 1));

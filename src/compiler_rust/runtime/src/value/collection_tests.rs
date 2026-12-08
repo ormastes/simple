@@ -3144,6 +3144,28 @@ fn enum_box_free_refuses_shared_shapes() {
     assert!(bsm_p1_live(payload) && super::rt_array_len(payload) == 1);
 }
 
+/// `rt_enum_box_free` erases through `unregister_heap_ptr_checked_typed`, so
+/// the registration check and the header-type check happen under one
+/// registry shard lock. The window between its lookup and the erase is not
+/// reproducible deterministically; this pins the typed erase itself: an
+/// `Enum`-typed erase never removes a registered non-enum, and a real shell
+/// is still erased once.
+#[test]
+fn enum_box_free_erase_is_type_checked() {
+    use crate::value::heap::{unregister_heap_ptr_checked_typed, HeapObjectType};
+    use crate::value::objects::{rt_enum_box_free, rt_enum_new};
+    let array = super::rt_array_new(1);
+    assert!(!unregister_heap_ptr_checked_typed(array.as_heap_ptr(), HeapObjectType::Enum));
+    assert!(bsm_p1_live(array), "an Enum-typed erase leaves an array registered");
+    let shell = rt_enum_new(3, 0, RuntimeValue::from_int(5));
+    assert!(!unregister_heap_ptr_checked_typed(shell.as_heap_ptr(), HeapObjectType::Array));
+    assert!(bsm_p1_live(shell), "an Array-typed erase leaves an enum registered");
+    assert_eq!(rt_enum_box_free(shell), 1);
+    assert!(!bsm_p1_live(shell));
+    assert_eq!(rt_enum_box_free(shell), 0, "a freed shell is refused");
+    super::rt_array_free(array);
+}
+
 #[test]
 fn bsm_p1_refusals() {
     assert!(!super::rt_session_heap_end(0));
