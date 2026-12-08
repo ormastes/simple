@@ -97,9 +97,24 @@ extern fn rt_file_read_text(path: text) -> text?
 # hir_codec.spl's entry is ~20.7 MB, so it read back as "" -> "header"
 # rejection on every load, and each file-worker batch re-lowered and
 # re-stored it (a 20 MB rewrite plus a full from-source HIR lowering per batch).
+#
+# The read is scope-tracked. rt_file_read_text allocates its result outside
+# the transient heap and parks it in a one-entry cache that is overwritten,
+# never freed, so every entry text (1.4 MB mean, 2.6 GB over the 1,896-module
+# full-CLI closure) outlived the decode scope that read it: measured
+# 2026-12-08 on a full-CLI MIR shard worker, 1.15 MiB kept per loaded module
+# under this one call stack. rt_file_read_regular_no_follow_bounded returns an
+# ordinary runtime string, which dies with the caller's scope. Where it
+# refuses (a symlinked entry, an entry over the bound) the previous reader
+# answers, so no entry that loaded before is rejected now.
+@unsafe(reason: "raw nullable HIR cache entry read; nil is an absent, unreadable or refused entry", capabilities: [ffi])
+extern fn rt_file_read_regular_no_follow_bounded(path: text, max_bytes: i64) -> text?
+
+val HIR_CACHE_ENTRY_READ_MAX_BYTES_V1: i64 = 1073741824
+
 fn hir_cache_entry_read_v1(path: text) -> text:
     unsafe(capabilities: [ffi]):
-        rt_file_read_text(path) ?? ""
+        rt_file_read_regular_no_follow_bounded(path, HIR_CACHE_ENTRY_READ_MAX_BYTES_V1) ?? (rt_file_read_text(path) ?? "")
 
 # v4: keeps v3's body checksum and adds Any-warning diagnostics to cached HIR
 # semantics. A v3 entry can lack that warning, so reject it before replay.
