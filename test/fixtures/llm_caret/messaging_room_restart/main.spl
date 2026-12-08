@@ -1,0 +1,119 @@
+# Separate-process persistent store evidence; synthetic identities, no network.
+use app.llm_caret.messaging.adapter.store.pure_sql_store.*
+use app.llm_caret.messaging.domain.model.*
+use app.llm_caret.messaging.domain.receipt.{ReceiptState, ReceiptEvidence}
+use app.llm_caret.messaging.application.room_service.{RoomMembership}
+use std.io_runtime.{get_args}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_create_exclusive, file_fsync, directory_fsync, file_read_regular_no_follow_bounded, file_is_regular_no_follow}
+use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
+use std.nogc_sync_mut.io.crypto_sffi.random_hex
+
+fn room() -> Room:
+    Room(room_id: messaging_id("room", "restart-room"), workspace_id: messaging_id("workspace", "fixture-workspace"),
+        kind: RoomKind.Channel, name: "restart-room", topic: "fixture", visibility: "private", mode: "mention",
+        update_policy: "milestones", context_policy: "previous:2", created_by: messaging_id("identity", "alice"), created_at: 10)
+
+fn message(id: text, sender: text, body: text, reply: text) -> RoomMessage:
+    RoomMessage(message_id: messaging_id("message", id), workspace_id: messaging_id("workspace", "fixture-workspace"),
+        room_id: messaging_id("room", "restart-room"), room_seq: 0, thread_root_id: "", reply_to_id: reply,
+        sender_identity_id: messaging_id("identity", sender), sender_agent_id: "", origin: MessageOrigin.Human,
+        body: body, mentions: [], command: "", audience: [], external_ref: "", correlation_id: "",
+        causation_id: "", hop_count: 0, created_at: 20, edited_at: 0)
+
+fn marker(root: text, token: text) -> text:
+    "room-restart-fixture-v1:{root.byte_len()}:{root}:{token}"
+
+fn owned(root: text, token: text) -> bool:
+    if token.byte_len() != 32 or not dir_is_real_no_follow(root): return false
+    for byte in token.bytes():
+        if not ((byte >= 48 and byte <= 57) or (byte >= 97 and byte <= 102)): return false
+    val found = file_read_regular_no_follow_bounded(root + "/fixture-owner", 4096)
+    found.is_ok() and found.unwrap() == marker(root, token) and file_is_regular_no_follow(root + "/room.db")
+
+fn start(root: text) -> i64:
+    val opened = PureSqlMessagingStore.open(root + "/room.db")
+    if opened.is_err():
+        print "OPEN_ERROR=" + opened.unwrap_err()
+        return 11
+    var store = opened.unwrap()
+    if not store.create_room(room()).ok: return 12
+    if not store.put_membership(RoomMembership(room_id: "restart-room", identity_id: "alice", role: "owner", joined_at: 10)).ok: return 13
+    if not store.put_membership(RoomMembership(room_id: "restart-room", identity_id: "bob", role: "member", joined_at: 10)).ok: return 14
+    val appended = store.append_message(message("alice-1", "alice", "hello", ""), "request-alice")
+    if not appended.ok or appended.duplicate or appended.room_seq != 1 or appended.message_id != "alice-1": return 15
+    if not store.advance_cursor("restart-room", "alice", 1, 21).ok: return 16
+    if not store.close(): return 17
+    print "PASS first process durable room and message"
+    0
+
+fn reply(root: text) -> i64:
+    val opened = PureSqlMessagingStore.open(root + "/room.db")
+    if opened.is_err(): return 21
+    var store = opened.unwrap()
+    val before = store.message_history("restart-room", 0, 10).unwrap()
+    if before.len() != 1 or before[0].message_id.value != "alice-1" or before[0].body != "hello" or before[0].sender_identity_id.value != "alice" or before[0].room_seq != 1: return 22
+    if store.cursor("restart-room", "alice").unwrap() != 1: return 23
+    if store.memberships().unwrap().len() != 2: return 24
+    val answer = message("bob-2", "bob", "reply", "alice-1")
+    val appended = store.append_message(answer, "request-bob")
+    if not appended.ok or appended.duplicate or appended.room_seq != 2 or appended.message_id != "bob-2": return 25
+    val replayed = store.append_message(answer, "request-bob")
+    if not replayed.ok or not replayed.duplicate or replayed.room_seq != 2 or replayed.message_id != "bob-2": return 26
+    if not store.advance_cursor("restart-room", "bob", 2, 22).ok: return 27
+    if not store.delete_membership("restart-room", "bob").ok: return 28
+    if not store.close(): return 29
+    print "PASS second process reopened, replied, replayed and recorded cursor/membership change"
+    0
+
+fn recover(root: text) -> i64:
+    val opened = PureSqlMessagingStore.open(root + "/room.db")
+    if opened.is_err(): return 31
+    var store = opened.unwrap()
+    val history = store.message_history("restart-room", 0, 10).unwrap()
+    if history.len() != 2 or store.message_count().unwrap() != 2: return 32
+    if history[0].room_seq != 1 or history[0].message_id.value != "alice-1" or history[0].body != "hello" or history[0].sender_identity_id.value != "alice": return 33
+    if history[1].room_seq != 2 or history[1].message_id.value != "bob-2" or history[1].body != "reply" or history[1].sender_identity_id.value != "bob" or history[1].reply_to_id != "alice-1": return 34
+    val page = store.message_history("restart-room", 1, 1).unwrap()
+    if page.len() != 1 or page[0].message_id.value != "bob-2": return 35
+    if store.cursor("restart-room", "alice").unwrap() != 1 or store.cursor("restart-room", "bob").unwrap() != 2: return 36
+    val members = store.memberships().unwrap()
+    if members.len() != 1 or members[0].room_id != "restart-room" or members[0].identity_id != "alice" or members[0].role != "owner": return 37
+    var first_reads = 0
+    var second_reads = 0
+    for receipt in store.receipts("alice-1").unwrap():
+        if receipt.identity_id == "bob" and receipt.state == ReceiptState.Read and receipt.evidence == ReceiptEvidence.LocalCursor and receipt.occurred_at == 22:
+            first_reads = first_reads + 1
+    for receipt in store.receipts("bob-2").unwrap():
+        if receipt.identity_id == "bob" and receipt.state == ReceiptState.Read and receipt.evidence == ReceiptEvidence.LocalCursor and receipt.occurred_at == 22:
+            second_reads = second_reads + 1
+    if first_reads != 1 or second_reads != 1: return 38
+    if not store.close(): return 39
+    print "PASS third process exact ordered history, page, cursors, read evidence and membership removal"
+    0
+
+fn main() -> i64:
+    val args = get_args()
+    if args.len() < 3: return 90
+    val mode = args[args.len() - 1]
+    if mode == "start":
+        val parent = args[args.len() - 2]
+        val allocated = secure_temp_dir(parent, "room-restart-")
+        if allocated.is_err(): return 91
+        val root = allocated.unwrap()
+        val token = random_hex(16) ?? ""
+        if token.byte_len() != 32: return 92
+        if not file_create_exclusive(root + "/fixture-owner", marker(root, token)) or not file_fsync(root + "/fixture-owner") or not directory_fsync(root): return 93
+        val result = start(root)
+        if result != 0:
+            print "FAIL room start {result}"
+            return result
+        print "FIXTURE_ROOT=" + root
+        print "FIXTURE_TOKEN=" + token
+        return 0
+    if args.len() < 4: return 94
+    val root = args[args.len() - 2]
+    val token = args[args.len() - 3]
+    if not owned(root, token): return 95
+    val result = if mode == "reply": reply(root) else: if mode == "recover": recover(root) else: 96
+    if result != 0: print "FAIL room restart {result}"
+    result
