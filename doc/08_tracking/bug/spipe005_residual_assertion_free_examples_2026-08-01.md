@@ -321,3 +321,10 @@ can be meaningful): `test/01_unit/app/test_runner/quickcheck_spec.spl` (Rng/IntG
 (ExpectedResult etc.: no implementation in src). Decision stays implement-or-delete.
 Remaining ast_convert_expr examples (operators, calls, collections, lambda, match)
 can follow the same `Node.create` + `TreeSitterParser` tree approach.
+
+## Update 2026-12-08 — goal-a3-4 (ARM64 Linux)
+
+- Released stale `fixing` claim (`session=NONE`, `claimed_at=2026-11-09T23:46:56Z`).
+- Re-verified `test/01_unit/compiler/lint/spipe005_multiline_docstring_spec.spl` (`6/6` passed)
+  and `test/01_unit/lib/nogc_async_mut/io/async_buffer_spec.spl` (`18/18` passed) with
+  `--mode=interpreter`. Repo-wide pass-skeleton burn-down remains `open`.

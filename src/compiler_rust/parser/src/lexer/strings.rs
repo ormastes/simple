@@ -385,16 +385,31 @@ impl<'a> super::Lexer<'a> {
                         if let Some(next) = self.peek() {
                             match next {
                                 '"' | '\'' => {
-                                    // Escaped quote - becomes a quote in the expression
+                                    // Escaped quote - becomes a quote in the expression.
+                                    // An escaped double quote at top level outside operand
+                                    // position cannot open a valid nested string; backtrack
+                                    // so later escapes in the outer string are not swallowed.
+                                    if in_string.is_none()
+                                        && next == '"'
+                                        && paren_depth == 0
+                                        && !is_triple
+                                        && !Self::nested_string_may_open(&expr)
+                                    {
+                                        expr_failed = true;
+                                        break;
+                                    }
                                     self.advance();
+                                    let quote_escaped =
+                                        expr.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1;
                                     expr.push(next);
                                     // Track string state
                                     if let Some(quote) = in_string {
-                                        if quote == next {
+                                        if quote == next && !quote_escaped {
                                             in_string = None; // End string
                                         }
                                     } else {
                                         in_string = Some(next); // Start string
+                                        opened_nested_quote = true;
                                     }
                                 }
                                 '\\' => {
