@@ -1,0 +1,70 @@
+# Durable local queue owner. No external provider calls under the SJ writer.
+use app.scv.db.local_store.{db_store_read, db_store_commit}
+use app.scv.gateway_draft_store_v1.{ScvDraftBlobAdmittedScopeV1}
+use app.scv.gateway_github_publish_v2.{ScvGatewayGithubPublishPolicyV2,
+    ScvGatewayGithubPublishRequestV2, scv_gateway_github_publish_outbox_identity_v2}
+use app.scv.gateway_publish_queue_v1.*
+use std.common.crypto.sha256.{sha256_text}
+
+val QUEUE_CHANNEL_V1 = "gateway-publish-work"
+
+pub struct ScvGatewayPublishQueueViewV1:
+    head: text
+    queue: ScvGatewayPublishQueueV1
+
+pub struct ScvGatewayPublishQueueClaimViewV1:
+    head: text
+    job: ScvGatewayPublishQueueJobV1?
+
+pub fn scv_gateway_queue_store_open_v1(root: text) -> Result<ScvGatewayPublishQueueViewV1, text>:
+    val stored = db_store_read(root, QUEUE_CHANNEL_V1)
+    if stored.code == "empty":
+        return Ok(ScvGatewayPublishQueueViewV1(head: stored.head, queue: scv_gateway_queue_empty_v1()))
+    if stored.code != "ok": return Err(stored.code)
+    Ok(ScvGatewayPublishQueueViewV1(head: stored.head, queue: scv_gateway_queue_decode_v1(stored.state)?))
+
+fn _queue_store_commit_v1(root: text, expected_head: text,
+        queue: ScvGatewayPublishQueueV1) -> Result<ScvGatewayPublishQueueViewV1, text>:
+    val encoded = scv_gateway_queue_encode_v1(queue)?
+    val stored = db_store_read(root, QUEUE_CHANNEL_V1)
+    if stored.code != "empty" and stored.code != "ok": return Err(stored.code)
+    if stored.head != expected_head: return Err("SCVDB_STORE_HEAD_ADVANCED")
+    # Even a no-op repeats the existing generation via the atomic store CAS;
+    # the earlier read is not itself a concurrency interlock.
+    val parent = if stored.code == "ok" and stored.state == encoded: stored.parent else: expected_head
+    val committed = db_store_commit(root, parent, sha256_text(encoded), encoded, QUEUE_CHANNEL_V1)
+    if committed.code != "ok": return Err(committed.code)
+    Ok(ScvGatewayPublishQueueViewV1(head: committed.head, queue: queue))
+
+# The authorized immutable outbox is checked by the existing gateway owner
+# before any queue acknowledgement. A worker cannot submit arbitrary jobs.
+pub fn scv_gateway_queue_store_enqueue_v1(policy: ScvGatewayGithubPublishPolicyV2,
+        scope: ScvDraftBlobAdmittedScopeV1, request: ScvGatewayGithubPublishRequestV2,
+        content_sha256: text, expected_head: text, now: i64) -> Result<ScvGatewayPublishQueueViewV1, text>:
+    val prepared = scv_gateway_github_publish_outbox_identity_v2(policy, scope, request, content_sha256)?
+    val view = scv_gateway_queue_store_open_v1(policy.source_root)?
+    if view.head != expected_head: return Err("SCVDB_STORE_HEAD_ADVANCED")
+    val next = scv_gateway_queue_enqueue_v1(view.queue, prepared, now)?
+    _queue_store_commit_v1(policy.source_root, expected_head, next)
+
+# Dispatch may happen only after this committed lease is returned.
+pub fn scv_gateway_queue_store_claim_v1(root: text, expected_head: text, now: i64,
+        ttl: i64, owner: text, repository_limit: i64) -> Result<ScvGatewayPublishQueueClaimViewV1, text>:
+    val view = scv_gateway_queue_store_open_v1(root)?
+    if view.head != expected_head: return Err("SCVDB_STORE_HEAD_ADVANCED")
+    val claimed = scv_gateway_queue_claim_v1(view.queue, now, ttl, owner, repository_limit)?
+    val committed = _queue_store_commit_v1(root, expected_head, claimed.queue)?
+    Ok(ScvGatewayPublishQueueClaimViewV1(head: committed.head, job: claimed.job))
+
+pub fn scv_gateway_queue_store_finish_v1(root: text, expected_head: text, key: text,
+        owner: text, fence: i64, now: i64, outcome: text, observed_oid: text,
+        observation_digest: text, retry_delay: i64) -> Result<ScvGatewayPublishQueueViewV1, text>:
+    val view = scv_gateway_queue_store_open_v1(root)?
+    if view.head != expected_head: return Err("SCVDB_STORE_HEAD_ADVANCED")
+    val next = scv_gateway_queue_finish_v1(view.queue, key, owner, fence, now, outcome,
+        observed_oid, observation_digest, retry_delay)?
+    _queue_store_commit_v1(root, expected_head, next)
+
+export ScvGatewayPublishQueueViewV1, ScvGatewayPublishQueueClaimViewV1
+export scv_gateway_queue_store_open_v1, scv_gateway_queue_store_enqueue_v1
+export scv_gateway_queue_store_claim_v1, scv_gateway_queue_store_finish_v1

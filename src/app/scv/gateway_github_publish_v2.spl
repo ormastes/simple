@@ -266,13 +266,11 @@ pub fn scv_gateway_github_publish_candidate_restore_v2(policy: ScvGatewayGithubP
         case Ok(_): pass
     _scv_gh_publish_candidate_v2(policy, request, lease_held)
 
-pub fn scv_gateway_github_publish_candidate_for_outbox_v2(policy: ScvGatewayGithubPublishPolicyV2,
+# Verify an admitted envelope without fetching or mutating an upstream ref.
+# The durable queue stores only this exact prepared identity.
+pub fn scv_gateway_github_publish_outbox_identity_v2(policy: ScvGatewayGithubPublishPolicyV2,
         scope: ScvDraftBlobAdmittedScopeV1, request: ScvGatewayGithubPublishRequestV2,
-        expected_content_sha256: text,
-        read: fn(ScvGithubReadPolicyV1, ScvGithubReadRequestV1) -> Result<ScvGithubReadResultV1, text>,
-        lease_held: fn() -> bool) -> Result<DbGitPreparedCandidate, text>:
-    # This is the only candidate acquisition seam for a downstream topic writer:
-    # scope, byte identity and durable readback are established before Git fetch.
+        expected_content_sha256: text) -> Result<ScvGatewayGithubPublishResultV2, text>:
     _scv_gh_publish_scope_v2(policy, scope, request, true)?
     if not policy.allow_topic_publish: return Err("SCV_GH_PUBLISH_TOPIC_PUBLISH_DENIED")
     scv_gateway_github_publish_policy_validate_v2(policy)?
@@ -280,12 +278,21 @@ pub fn scv_gateway_github_publish_candidate_for_outbox_v2(policy: ScvGatewayGith
     val envelope = _scv_gh_publish_envelope_v2(policy, scope, request)?
     val digest = sha256_u8_hex(envelope)
     if expected_content_sha256 != digest: return Err("SCV_GH_PUBLISH_OUTBOX_IDENTITY")
-    # get verifies exact object bytes only; the returned state below is an
-    # independent remote observation, never a claim that a local receipt or
-    # upstream acceptance was recorded by this read-only reconcile path.
+    # Read back exact immutable bytes, then reaffirm the existing durable
+    # preparation receipt. This result is local, not an upstream observation.
     val saved = scv_draft_blob_get_v1(policy.outbox_root, scope, digest)?
     if saved != envelope: return Err("SCV_GH_PUBLISH_OUTBOX_IDENTITY")
     _scv_gh_publish_save_v2(policy, scope, request, envelope, digest)?
+    Ok(_scv_gh_publish_result_v2("export_prepared", policy, scope, request, digest))
+
+pub fn scv_gateway_github_publish_candidate_for_outbox_v2(policy: ScvGatewayGithubPublishPolicyV2,
+        scope: ScvDraftBlobAdmittedScopeV1, request: ScvGatewayGithubPublishRequestV2,
+        expected_content_sha256: text,
+        read: fn(ScvGithubReadPolicyV1, ScvGithubReadRequestV1) -> Result<ScvGithubReadResultV1, text>,
+        lease_held: fn() -> bool) -> Result<DbGitPreparedCandidate, text>:
+    # This is the only candidate acquisition seam for a downstream topic writer:
+    # scope, byte identity and durable readback are established before Git fetch.
+    scv_gateway_github_publish_outbox_identity_v2(policy, scope, request, expected_content_sha256)?
     _scv_gh_publish_candidate_v2(policy, request, lease_held)
 
 pub fn scv_gateway_github_publish_landing_candidate_v2(policy: ScvGatewayGithubPublishPolicyV2,
@@ -376,3 +383,5 @@ export scv_gateway_github_publish_prepare_v2, scv_gateway_github_publish_reconci
 export scv_gateway_github_publish_candidate_restore_v2
 export scv_gateway_github_publish_candidate_for_outbox_v2
 export scv_gateway_github_publish_landing_candidate_v2
+
+export scv_gateway_github_publish_outbox_identity_v2

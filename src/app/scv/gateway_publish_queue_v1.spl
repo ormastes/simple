@@ -1,0 +1,305 @@
+# Bounded parent-authoritative scheduling state. No provider I/O.
+use app.scv.gateway_github_publish_v2.{ScvGatewayGithubPublishResultV2}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
+use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
+use std.common.text_bytes.{text_to_utf8_bytes}
+use std.scv.scv_config_fields_v1.{scv_config_dict_v1, scv_config_int_v1}
+
+val QUEUE_CAPACITY_V1: i64 = 64
+val QUEUE_ATTEMPTS_V1: i64 = 16
+val QUEUE_CLOCK_LIMIT_V1: i64 = 9007199254740991
+
+pub struct ScvGatewayPublishQueueJobV1:
+    key: text
+    repository_id: text
+    principal_id: text
+    request_id: text
+    topic_ref: text
+    expected_base_head: text
+    candidate_oid: text
+    content_sha256: text
+    state: text
+    attempts: i64
+    fence: i64
+    lease_owner: text
+    lease_until: i64
+    lease_started: i64
+    not_before: i64
+    last_reason: text
+    observed_oid: text
+    observation_digest: text
+
+pub struct ScvGatewayPublishQueueV1:
+    last_repository: text
+    jobs: [ScvGatewayPublishQueueJobV1]
+
+pub struct ScvGatewayPublishQueueClaimV1:
+    queue: ScvGatewayPublishQueueV1
+    job: ScvGatewayPublishQueueJobV1?
+
+pub fn scv_gateway_queue_empty_v1() -> ScvGatewayPublishQueueV1:
+    ScvGatewayPublishQueueV1(last_repository: "", jobs: [])
+
+fn _queue_id_v1(value: text) -> bool:
+    if value == "" or value.byte_len() > 128 or value == "." or value == "..": return false
+    for code in value.bytes():
+        if not ((code >= 48 and code <= 57) or (code >= 65 and code <= 90) or
+                (code >= 97 and code <= 122) or [45, 46, 95].contains(code.to_i64())):
+            return false
+    true
+
+fn _queue_hex_v1(value: text, length: i64) -> bool:
+    if value.byte_len() != length: return false
+    for code in value.bytes():
+        if not ((code >= 48 and code <= 57) or (code >= 97 and code <= 102)): return false
+    true
+
+fn _queue_key_v1(repository_id: text, principal_id: text, request_id: text) -> text:
+    sha256_text("scv-gateway-queue-v1\n{repository_id}\n{principal_id}\n{request_id}\n")
+
+fn _queue_active_v1(job: ScvGatewayPublishQueueJobV1) -> bool:
+    job.state == "lease_publish" or job.state == "lease_reconcile"
+
+fn _queue_valid_job_v1(job: ScvGatewayPublishQueueJobV1) -> bool:
+    if not _queue_id_v1(job.repository_id) or not _queue_id_v1(job.principal_id) or not _queue_id_v1(job.request_id):
+        return false
+    if job.key != _queue_key_v1(job.repository_id, job.principal_id, job.request_id): return false
+    if not job.topic_ref.starts_with("refs/heads/scv/") or job.topic_ref.byte_len() != 47:
+        return false
+    if not _queue_hex_v1(job.topic_ref[15:47], 32): return false
+    if not _queue_hex_v1(job.expected_base_head, 40) or not _queue_hex_v1(job.candidate_oid, 40) or
+       not _queue_hex_v1(job.content_sha256, 64): return false
+    if not ["queued", "lease_publish", "reconcile", "lease_reconcile", "published", "conflict", "denied", "paused", "paused_unknown"].contains(job.state):
+        return false
+    if job.attempts < 0 or job.attempts > QUEUE_ATTEMPTS_V1 or job.fence != job.attempts: return false
+    if job.not_before < 0 or job.not_before > QUEUE_CLOCK_LIMIT_V1: return false
+    if _queue_active_v1(job):
+        if not _queue_id_v1(job.lease_owner) or job.lease_started < 0 or job.lease_until <= job.lease_started or job.lease_until > QUEUE_CLOCK_LIMIT_V1 or job.fence == 0:
+            return false
+    elif job.lease_owner != "" or job.lease_until != 0 or job.lease_started != 0: return false
+    if (job.state == "queued" or job.state == "reconcile") and job.attempts >= QUEUE_ATTEMPTS_V1: return false
+    if job.attempts == 0 and (job.state != "queued" or job.last_reason != "admitted"): return false
+    if job.state == "published" and job.last_reason != "published": return false
+    if job.state == "conflict" and job.last_reason != "conflict": return false
+    if job.state == "denied" and job.last_reason != "denied": return false
+    if job.state == "published":
+        if job.observed_oid != job.candidate_oid or not _queue_hex_v1(job.observation_digest, 64): return false
+    elif job.state == "conflict":
+        if job.observed_oid == job.candidate_oid or not _queue_hex_v1(job.observed_oid, 40) or not _queue_hex_v1(job.observation_digest, 64): return false
+    elif job.observed_oid != "" or (job.observation_digest != "" and not _queue_hex_v1(job.observation_digest, 64)):
+        return false
+    if not ["admitted", "claimed", "lease_expired", "prewrite_retry", "reconcile_retry", "uncertain", "confirmed_absent", "published", "conflict", "denied"].contains(job.last_reason):
+        return false
+    true
+
+fn _queue_validate_v1(queue: ScvGatewayPublishQueueV1) -> Result<bool, text>:
+    if queue.jobs.len() > QUEUE_CAPACITY_V1: return Err("SCV_GHQ_BACKPRESSURE")
+    if queue.last_repository != "" and not _queue_id_v1(queue.last_repository): return Err("SCV_GHQ_ENCODING")
+    var keys: Dict<text, bool> = {}
+    var refs: Dict<text, bool> = {}
+    for job in queue.jobs:
+        if not _queue_valid_job_v1(job): return Err("SCV_GHQ_ENCODING")
+        val ref_key = "{job.repository_id}/{job.topic_ref}"
+        if keys.contains_key(job.key) or refs.contains_key(ref_key): return Err("SCV_GHQ_COLLISION")
+        keys[job.key] = true
+        refs[ref_key] = true
+    Ok(true)
+
+# Only the gateway outbox owner supplies the admitted result to the durable
+# store. This pure transition does not authorize or inspect remote state.
+pub fn scv_gateway_queue_enqueue_v1(queue: ScvGatewayPublishQueueV1,
+        prepared: ScvGatewayGithubPublishResultV2, now: i64) -> Result<ScvGatewayPublishQueueV1, text>:
+    _queue_validate_v1(queue)?
+    if prepared.state != "export_prepared" or prepared.publication != "not_acceptance" or now < 0 or now > QUEUE_CLOCK_LIMIT_V1:
+        return Err("SCV_GHQ_ADMISSION")
+    val job = ScvGatewayPublishQueueJobV1(key: _queue_key_v1(prepared.repository_id, prepared.principal_id, prepared.request_id),
+        repository_id: prepared.repository_id, principal_id: prepared.principal_id,
+        request_id: prepared.request_id, topic_ref: prepared.topic_ref, expected_base_head: prepared.expected_base_head,
+        candidate_oid: prepared.candidate_oid, content_sha256: prepared.content_sha256,
+        state: "queued", attempts: 0, fence: 0, lease_owner: "", lease_until: 0, lease_started: 0,
+        not_before: now, last_reason: "admitted", observed_oid: "", observation_digest: "")
+    if not _queue_valid_job_v1(job): return Err("SCV_GHQ_ADMISSION")
+    var jobs: [ScvGatewayPublishQueueJobV1] = []
+    for existing in queue.jobs:
+        if existing.key == job.key:
+            if existing.content_sha256 != job.content_sha256 or existing.topic_ref != job.topic_ref or
+               existing.expected_base_head != job.expected_base_head or existing.candidate_oid != job.candidate_oid:
+                return Err("SCV_GHQ_IDENTITY_CONFLICT")
+            return Ok(queue)
+        if existing.repository_id == job.repository_id and existing.topic_ref == job.topic_ref:
+            return Err("SCV_GHQ_REF_CONFLICT")
+        jobs.push(existing)
+    if jobs.len() >= QUEUE_CAPACITY_V1: return Err("SCV_GHQ_BACKPRESSURE")
+    jobs.push(job)
+    Ok(ScvGatewayPublishQueueV1(last_repository: queue.last_repository, jobs: jobs))
+
+# A lease expiry means a worker may already have performed its remote write.
+# Never put expired work directly back into the mutation queue.
+pub fn scv_gateway_queue_claim_v1(queue: ScvGatewayPublishQueueV1, now: i64,
+        ttl: i64, owner: text, repository_limit: i64) -> Result<ScvGatewayPublishQueueClaimV1, text>:
+    _queue_validate_v1(queue)?
+    if now < 0 or ttl < 1 or ttl > 3600 or now > QUEUE_CLOCK_LIMIT_V1 - ttl or
+       not _queue_id_v1(owner) or repository_limit < 1 or repository_limit > 16:
+        return Err("SCV_GHQ_LEASE_POLICY")
+    var jobs: [ScvGatewayPublishQueueJobV1] = []
+    var active: Dict<text, i64> = {}
+    for job in queue.jobs:
+        var next = job
+        if _queue_active_v1(job) and job.lease_until <= now:
+            next.state = if job.attempts >= QUEUE_ATTEMPTS_V1: "paused_unknown" else: "reconcile"
+            next.lease_owner = ""
+            next.lease_until = 0
+            next.lease_started = 0
+            next.not_before = now
+            next.last_reason = "lease_expired"
+        if _queue_active_v1(next):
+            val count = active.get(next.repository_id) ?? 0
+            active[next.repository_id] = count + 1
+        jobs.push(next)
+    var after = -1
+    var first = -1
+    for i in 0..jobs.len():
+        val job = jobs[i]
+        if (job.state != "queued" and job.state != "reconcile") or job.not_before > now or
+           job.attempts >= QUEUE_ATTEMPTS_V1 or (active.get(job.repository_id) ?? 0) >= repository_limit:
+            continue
+        if first < 0 or job.repository_id < jobs[first].repository_id: first = i
+        if job.repository_id > queue.last_repository:
+            if after < 0 or job.repository_id < jobs[after].repository_id: after = i
+    val chosen = if after >= 0: after else: first
+    if chosen < 0:
+        return Ok(ScvGatewayPublishQueueClaimV1(queue: ScvGatewayPublishQueueV1(last_repository: queue.last_repository, jobs: jobs), job: nil))
+    var selected = jobs[chosen]
+    selected.state = if selected.state == "reconcile": "lease_reconcile" else: "lease_publish"
+    selected.attempts = selected.attempts + 1
+    selected.fence = selected.fence + 1
+    selected.lease_owner = owner
+    selected.lease_until = now + ttl
+    selected.lease_started = now
+    selected.last_reason = "claimed"
+    jobs[chosen] = selected
+    Ok(ScvGatewayPublishQueueClaimV1(queue: ScvGatewayPublishQueueV1(last_repository: selected.repository_id, jobs: jobs), job: Some(selected)))
+
+# Worker outcomes are accepted only from the existing owner after its
+# authoritative observation. The queue never converts a result to acceptance.
+pub fn scv_gateway_queue_finish_v1(queue: ScvGatewayPublishQueueV1, key: text,
+        owner: text, fence: i64, now: i64, outcome: text, observed_oid: text,
+        observation_digest: text, retry_delay: i64) -> Result<ScvGatewayPublishQueueV1, text>:
+    _queue_validate_v1(queue)?
+    if now < 0 or retry_delay < 0 or retry_delay > 86400 or now > QUEUE_CLOCK_LIMIT_V1 - retry_delay:
+        return Err("SCV_GHQ_CLOCK")
+    var jobs: [ScvGatewayPublishQueueJobV1] = []
+    var found = false
+    for job in queue.jobs:
+        if job.key != key:
+            jobs.push(job)
+            continue
+        found = true
+        if not _queue_active_v1(job) or job.lease_owner != owner or job.fence != fence or job.lease_until <= now or now < job.lease_started:
+            return Err("SCV_GHQ_STALE_LEASE")
+        var next = job
+        next.lease_until = 0
+        next.lease_started = 0
+        next.lease_owner = ""
+        next.not_before = now + retry_delay
+        next.last_reason = outcome
+        next.observed_oid = ""
+        next.observation_digest = ""
+        if outcome == "published" or outcome == "conflict":
+            if not _queue_hex_v1(observed_oid, 40) or not _queue_hex_v1(observation_digest, 64):
+                return Err("SCV_GHQ_OBSERVATION")
+            if (outcome == "published" and observed_oid != job.candidate_oid) or
+               (outcome == "conflict" and observed_oid == job.candidate_oid): return Err("SCV_GHQ_OBSERVATION")
+            next.state = outcome
+            next.observed_oid = observed_oid
+            next.observation_digest = observation_digest
+        elif outcome == "confirmed_absent":
+            if job.state != "lease_reconcile" or observed_oid != "" or not _queue_hex_v1(observation_digest, 64):
+                return Err("SCV_GHQ_OBSERVATION")
+            next.state = if job.attempts >= QUEUE_ATTEMPTS_V1: "paused" else: "queued"
+            next.observation_digest = observation_digest
+        else:
+            if observed_oid != "" or observation_digest != "": return Err("SCV_GHQ_OBSERVATION")
+            if outcome == "denied":
+                next.state = if job.state == "lease_reconcile": "paused_unknown" else: "denied"
+            elif outcome == "prewrite_retry" and job.state == "lease_publish":
+                next.state = if job.attempts >= QUEUE_ATTEMPTS_V1: "paused" else: "queued"
+            elif outcome == "uncertain" or (outcome == "reconcile_retry" and job.state == "lease_reconcile"):
+                next.state = if job.attempts >= QUEUE_ATTEMPTS_V1: "paused_unknown" else: "reconcile"
+            else:
+                return Err("SCV_GHQ_OUTCOME")
+        jobs.push(next)
+    if not found: return Err("SCV_GHQ_UNKNOWN_JOB")
+    val result = ScvGatewayPublishQueueV1(last_repository: queue.last_repository, jobs: jobs)
+    _queue_validate_v1(result)?
+    Ok(result)
+
+fn _queue_job_wire_v1(job: ScvGatewayPublishQueueJobV1) -> SdnValue:
+    SdnValue.Dict({"key": SdnValue.String(job.key), "repository_id": SdnValue.String(job.repository_id),
+        "principal_id": SdnValue.String(job.principal_id), "request_id": SdnValue.String(job.request_id),
+        "topic_ref": SdnValue.String(job.topic_ref), "expected_base_head": SdnValue.String(job.expected_base_head),
+        "candidate_oid": SdnValue.String(job.candidate_oid), "content_sha256": SdnValue.String(job.content_sha256),
+        "state": SdnValue.String(job.state), "attempts": SdnValue.Int(job.attempts), "fence": SdnValue.Int(job.fence),
+        "lease_owner": SdnValue.String(job.lease_owner), "lease_until": SdnValue.Int(job.lease_until),
+        "lease_started": SdnValue.Int(job.lease_started),
+        "not_before": SdnValue.Int(job.not_before), "last_reason": SdnValue.String(job.last_reason),
+        "observed_oid": SdnValue.String(job.observed_oid), "observation_digest": SdnValue.String(job.observation_digest)})
+
+pub fn scv_gateway_queue_encode_v1(queue: ScvGatewayPublishQueueV1) -> Result<text, text>:
+    _queue_validate_v1(queue)?
+    var rows: [SdnValue] = []
+    for job in queue.jobs:
+        rows.push(_queue_job_wire_v1(job))
+    val encoded = sdn_encode_canonical(SdnValue.Dict({"version": SdnValue.Int(1),
+        "last_repository": SdnValue.String(queue.last_repository), "jobs": SdnValue.Array(rows)}))
+    if encoded.byte_len() > 1048576: return Err("SCV_GHQ_BACKPRESSURE")
+    Ok(encoded)
+
+fn _queue_text_v1(value: SdnValue) -> Result<text, text>:
+    match value:
+        case String(item): Ok(item)
+        case _: Err("SCV_GHQ_ENCODING")
+
+fn _queue_job_decode_v1(value: SdnValue) -> Result<ScvGatewayPublishQueueJobV1, text>:
+    val fields = scv_config_dict_v1(value, "jobs[]", ["key", "repository_id", "principal_id",
+        "request_id", "topic_ref", "expected_base_head", "candidate_oid", "content_sha256",
+        "state", "attempts", "fence", "lease_owner", "lease_until", "lease_started", "not_before",
+        "last_reason", "observed_oid", "observation_digest"])?
+    Ok(ScvGatewayPublishQueueJobV1(key: _queue_text_v1(fields["key"])?,
+        repository_id: _queue_text_v1(fields["repository_id"])?, principal_id: _queue_text_v1(fields["principal_id"])?,
+        request_id: _queue_text_v1(fields["request_id"])?, topic_ref: _queue_text_v1(fields["topic_ref"])?,
+        expected_base_head: _queue_text_v1(fields["expected_base_head"])?, candidate_oid: _queue_text_v1(fields["candidate_oid"])?,
+        content_sha256: _queue_text_v1(fields["content_sha256"])?, state: _queue_text_v1(fields["state"])?,
+        attempts: scv_config_int_v1(fields["attempts"], "attempts", 0, QUEUE_ATTEMPTS_V1)?,
+        fence: scv_config_int_v1(fields["fence"], "fence", 0, QUEUE_ATTEMPTS_V1)?,
+        lease_owner: _queue_text_v1(fields["lease_owner"])?,
+        lease_until: scv_config_int_v1(fields["lease_until"], "lease_until", 0, QUEUE_CLOCK_LIMIT_V1)?,
+        lease_started: scv_config_int_v1(fields["lease_started"], "lease_started", 0, QUEUE_CLOCK_LIMIT_V1)?,
+        not_before: scv_config_int_v1(fields["not_before"], "not_before", 0, QUEUE_CLOCK_LIMIT_V1)?,
+        last_reason: _queue_text_v1(fields["last_reason"])?, observed_oid: _queue_text_v1(fields["observed_oid"])?,
+        observation_digest: _queue_text_v1(fields["observation_digest"])?))
+
+pub fn scv_gateway_queue_decode_v1(encoded: text) -> Result<ScvGatewayPublishQueueV1, text>:
+    if encoded.byte_len() > 1048576: return Err("SCV_GHQ_BACKPRESSURE")
+    val limits = SdnStrictLimitsV1(max_source_bytes: 1048576, max_depth: 8,
+        max_nodes: 4096, max_rows: 0, max_cells: 0, max_columns: 32)
+    val document = sdn_parse_strict_bytes_v1(text_to_utf8_bytes(encoded), limits)?
+    val fields = scv_config_dict_v1(document.value, "queue", ["version", "last_repository", "jobs"])?
+    scv_config_int_v1(fields["version"], "version", 1, 1)?
+    var jobs: [ScvGatewayPublishQueueJobV1] = []
+    match fields["jobs"]:
+        case Array(items):
+            if items.len() > QUEUE_CAPACITY_V1: return Err("SCV_GHQ_BACKPRESSURE")
+            for item in items:
+                jobs.push(_queue_job_decode_v1(item)?)
+        case _: return Err("SCV_GHQ_ENCODING")
+    val queue = ScvGatewayPublishQueueV1(last_repository: _queue_text_v1(fields["last_repository"])?, jobs: jobs)
+    if scv_gateway_queue_encode_v1(queue)? != encoded: return Err("SCV_GHQ_NONCANONICAL")
+    Ok(queue)
+
+export ScvGatewayPublishQueueJobV1, ScvGatewayPublishQueueV1, ScvGatewayPublishQueueClaimV1
+export scv_gateway_queue_empty_v1, scv_gateway_queue_enqueue_v1, scv_gateway_queue_claim_v1
+export scv_gateway_queue_finish_v1, scv_gateway_queue_encode_v1, scv_gateway_queue_decode_v1

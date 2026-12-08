@@ -1,0 +1,128 @@
+# @req REQ-SCV-GHQ-001 REQ-SCV-GHQ-002 REQ-SCV-GHQ-003 REQ-SCV-GHQ-004 NFR-SCV-GHQ-001 NFR-SCV-GHQ-002
+use std.spec.{describe, it, expect, step}
+use app.scv.gateway_github_publish_v2.{ScvGatewayGithubPublishResultV2}
+use app.scv.gateway_publish_queue_v1.*
+use std.common.crypto.sha256.{sha256_text}
+
+fn setup_gateway_queue_prepared(repository_id: text, request_id: text) -> ScvGatewayGithubPublishResultV2:
+    val hash = sha256_text("{repository_id}/{request_id}")
+    ScvGatewayGithubPublishResultV2(state: "export_prepared", publication: "not_acceptance",
+        repository_id: repository_id, principal_id: "queue-owner", request_id: request_id,
+        base_ref: "refs/heads/main", expected_base_head: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        topic_ref: "refs/heads/scv/" + hash[:32], candidate_oid: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        content_sha256: hash)
+
+describe "SCV local gateway publish queue v1":
+    it "admission is idempotent and distinct bytes or duplicate topics conflict":
+        step("Admit the same immutable prepared identity twice")
+        val prepared = setup_gateway_queue_prepared("repo-a", "request-1")
+        val queue = scv_gateway_queue_enqueue_v1(scv_gateway_queue_empty_v1(), prepared, 10).unwrap()
+        val repeated = scv_gateway_queue_enqueue_v1(queue, prepared, 20).unwrap()
+        expect(repeated.jobs.len()).to_equal(1)
+        expect(scv_gateway_queue_encode_v1(repeated).unwrap()).to_equal(scv_gateway_queue_encode_v1(queue).unwrap())
+        step("Reject changed bytes and colliding topic identities")
+        var changed = prepared
+        changed.content_sha256 = sha256_text("different")
+        expect(scv_gateway_queue_enqueue_v1(queue, changed, 10).is_err()).to_equal(true)
+        var colliding = setup_gateway_queue_prepared("repo-a", "request-2")
+        colliding.topic_ref = prepared.topic_ref
+        expect(scv_gateway_queue_enqueue_v1(queue, colliding, 10).is_err()).to_equal(true)
+        expect(scv_gateway_queue_enqueue_v1(queue, prepared, -1).is_err()).to_equal(true)
+
+    it "queued work survives codec restart and expired publish leases reconcile":
+        val prepared = setup_gateway_queue_prepared("repo-a", "request-1")
+        val queue = scv_gateway_queue_enqueue_v1(scv_gateway_queue_empty_v1(), prepared, 10).unwrap()
+        step("Commit through the canonical queue encoding before dispatch")
+        val reopened = scv_gateway_queue_decode_v1(scv_gateway_queue_encode_v1(queue).unwrap()).unwrap()
+        val first = scv_gateway_queue_claim_v1(reopened, 10, 5, "worker-1", 1).unwrap()
+        val job = first.job.unwrap()
+        expect(job.state).to_equal("lease_publish")
+        expect(job.fence).to_equal(1)
+        step("Restart after the worker lease expires")
+        val interrupted = scv_gateway_queue_decode_v1(scv_gateway_queue_encode_v1(first.queue).unwrap()).unwrap()
+        val recovered = scv_gateway_queue_claim_v1(interrupted, 15, 10, "worker-2", 1).unwrap()
+        val resumed = recovered.job.unwrap()
+        expect(resumed.key).to_equal(job.key)
+        expect(resumed.state).to_equal("lease_reconcile")
+        expect(resumed.fence).to_equal(2)
+        expect(scv_gateway_queue_finish_v1(recovered.queue, job.key, "worker-1", 1, 16,
+            "published", job.candidate_oid, sha256_text("observation"), 0).is_err()).to_equal(true)
+        expect(scv_gateway_queue_finish_v1(recovered.queue, resumed.key, "worker-2", 2, 16,
+            "prewrite_retry", "", "", 0).is_err()).to_equal(true)
+        step("Readback confirms the exact already-published candidate")
+        val completed = scv_gateway_queue_finish_v1(recovered.queue, resumed.key,
+            "worker-2", 2, 16, "published", job.candidate_oid, sha256_text("observation"), 0).unwrap()
+        expect(completed.jobs[0].state).to_equal("published")
+        expect(completed.jobs[0].observation_digest).to_equal(sha256_text("observation"))
+        expect(scv_gateway_queue_claim_v1(completed, 20, 5, "worker-3", 1).unwrap().job.is_none()).to_equal(true)
+
+    it "uncertain writes cannot be retried until a definitive absence observation":
+        val queue = scv_gateway_queue_enqueue_v1(scv_gateway_queue_empty_v1(),
+            setup_gateway_queue_prepared("repo-a", "request-1"), 1).unwrap()
+        val c = scv_gateway_queue_claim_v1(queue, 1, 10, "worker-a", 1).unwrap()
+        val job = c.job.unwrap()
+        val uncertain = scv_gateway_queue_finish_v1(c.queue, job.key, "worker-a", job.fence, 2,
+            "uncertain", "", "", 4).unwrap()
+        expect(uncertain.jobs[0].state).to_equal("reconcile")
+        expect(scv_gateway_queue_claim_v1(uncertain, 5, 10, "worker-b", 1).unwrap().job.is_none()).to_equal(true)
+        val read = scv_gateway_queue_claim_v1(uncertain, 6, 10, "worker-b", 1).unwrap()
+        val read_job = read.job.unwrap()
+        expect(read_job.state).to_equal("lease_reconcile")
+        expect(scv_gateway_queue_finish_v1(read.queue, read_job.key, "worker-b", read_job.fence, 7,
+            "confirmed_absent", "", "", 0).is_err()).to_equal(true)
+        val absent = scv_gateway_queue_finish_v1(read.queue, read_job.key, "worker-b", read_job.fence, 7,
+            "confirmed_absent", "", sha256_text("exact absent read"), 0).unwrap()
+        val next = scv_gateway_queue_claim_v1(absent, 7, 10, "worker-c", 1).unwrap()
+        expect(next.job.unwrap().state).to_equal("lease_publish")
+        expect(next.job.unwrap().key).to_equal(job.key)
+
+    it "fair repository selection preserves order and limits concurrent leases":
+        var queue = scv_gateway_queue_empty_v1()
+        queue = scv_gateway_queue_enqueue_v1(queue, setup_gateway_queue_prepared("repo-a", "first"), 1).unwrap()
+        queue = scv_gateway_queue_enqueue_v1(queue, setup_gateway_queue_prepared("repo-a", "second"), 1).unwrap()
+        queue = scv_gateway_queue_enqueue_v1(queue, setup_gateway_queue_prepared("repo-c", "first"), 1).unwrap()
+        queue = scv_gateway_queue_enqueue_v1(queue, setup_gateway_queue_prepared("repo-b", "first"), 1).unwrap()
+        val a = scv_gateway_queue_claim_v1(queue, 1, 10, "one", 1).unwrap()
+        expect(a.job.unwrap().request_id).to_equal("first")
+        expect(a.job.unwrap().repository_id).to_equal("repo-a")
+        val b = scv_gateway_queue_claim_v1(a.queue, 1, 10, "two", 1).unwrap()
+        expect(b.job.unwrap().repository_id).to_equal("repo-b")
+        val c = scv_gateway_queue_claim_v1(b.queue, 1, 10, "three", 1).unwrap()
+        expect(c.job.unwrap().repository_id).to_equal("repo-c")
+        expect(scv_gateway_queue_claim_v1(c.queue, 1, 10, "four", 1).unwrap().job.is_none()).to_equal(true)
+
+    it "only exact observed candidate or a different observed conflict completes":
+        val q = scv_gateway_queue_enqueue_v1(scv_gateway_queue_empty_v1(),
+            setup_gateway_queue_prepared("repo-a", "one"), 1).unwrap()
+        val claim = scv_gateway_queue_claim_v1(q, 2, 10, "worker-a", 1).unwrap()
+        val job = claim.job.unwrap()
+        val different = "cccccccccccccccccccccccccccccccccccccccc"
+        expect(scv_gateway_queue_finish_v1(claim.queue, job.key, "worker-a", job.fence, 1,
+            "published", job.candidate_oid, sha256_text("obs"), 0).is_err()).to_equal(true)
+        expect(scv_gateway_queue_finish_v1(claim.queue, job.key, "worker-a", job.fence, 3,
+            "published", different, sha256_text("obs"), 0).is_err()).to_equal(true)
+        expect(scv_gateway_queue_finish_v1(claim.queue, job.key, "worker-a", job.fence, 3,
+            "conflict", job.candidate_oid, sha256_text("obs"), 0).is_err()).to_equal(true)
+        val done = scv_gateway_queue_finish_v1(claim.queue, job.key, "worker-a", job.fence, 3,
+            "conflict", different, sha256_text("obs"), 0).unwrap()
+        expect(done.jobs[0].state).to_equal("conflict")
+        expect(done.jobs[0].observed_oid).to_equal(different)
+
+    it "bounds capacity and pauses exhausted ambiguous work without permitting mutation":
+        var queue = scv_gateway_queue_empty_v1()
+        for i in 0..64:
+            queue = scv_gateway_queue_enqueue_v1(queue, setup_gateway_queue_prepared("repo-a", "request-{i}"), 1).unwrap()
+        expect(queue.jobs.len()).to_equal(64)
+        expect(scv_gateway_queue_enqueue_v1(queue, setup_gateway_queue_prepared("repo-a", "overflow"), 1).is_err()).to_equal(true)
+        expect(scv_gateway_queue_decode_v1(scv_gateway_queue_encode_v1(queue).unwrap()).unwrap().jobs.len()).to_equal(64)
+        var unresolved = scv_gateway_queue_enqueue_v1(scv_gateway_queue_empty_v1(),
+            setup_gateway_queue_prepared("repo-a", "one"), 1).unwrap()
+        for i in 0..16:
+            val claim = scv_gateway_queue_claim_v1(unresolved, i + 1, 10, "worker", 1).unwrap()
+            val job = claim.job.unwrap()
+            unresolved = scv_gateway_queue_finish_v1(claim.queue, job.key, "worker", job.fence, i + 1,
+                "uncertain", "", "", 0).unwrap()
+        expect(unresolved.jobs[0].attempts).to_equal(16)
+        expect(unresolved.jobs[0].state).to_equal("paused_unknown")
+        expect(scv_gateway_queue_claim_v1(unresolved, 30, 5, "worker", 1).unwrap().job.is_none()).to_equal(true)
+        expect(scv_gateway_queue_decode_v1("not a queue").is_err()).to_equal(true)

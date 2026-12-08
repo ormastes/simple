@@ -1,4 +1,4 @@
-# @req REQ-SCV-GATEWAY-PUBLISH-002
+# @req REQ-SCV-GATEWAY-PUBLISH-002 REQ-SCV-GHQ-001 REQ-SCV-GHQ-005
 # @cover src/app/scv/gateway_github_publish_v2.spl 80%
 # @cover src/app/scv/gateway_publish_service_v2.spl 80%
 # @manual_section SCV GitHub gateway publication preparation and reconcile over loopback HTTP
@@ -49,7 +49,7 @@ use std.common.spec.evidence.format.text_protocol.{
 use std.common.json.parser.{json_parse_strict_with_error}
 use std.common.json.types.{json_get_type, json_to_object}
 use std.common.base_encoding.utilities.{base_encoding_bytes_to_text, base_encoding_text_to_bytes}
-use std.common.crypto.sha256.{sha256_u8_hex}
+use std.common.crypto.sha256.{sha256_u8_hex, sha256_text}
 use std.nogc_sync_mut.env.platform.{get_temp_dir}
 use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw, directory_fsync, file_write, file_read}
 use std.nogc_sync_mut.io.dir_ops.{dir_create, dir_remove_all}
@@ -78,6 +78,7 @@ use app.scv.gateway_github_publish_v2.{
     scv_gateway_github_publish_prepare_v2, scv_gateway_github_publish_reconcile_v2,
     scv_gateway_github_publish_candidate_for_outbox_v2
 }
+use app.scv.gateway_publish_queue_store_v1.*
 use app.scv.gateway_config_v1.{ScvGatewayConfigV1}
 use app.scv.gateway_publish_service_v2.{
     scv_gateway_publish_request_encode_v2,
@@ -475,6 +476,47 @@ describe "SCV GitHub gateway publication preparation v2":
     # @manual: show
     # @capture(text)
     # @troubleshooting(Ensure write scope is explicitly authorized before invoking prepare_v2.)
+    it "durably leases one admitted outbox identity and rejects stale store heads":
+        step("Prepare real immutable bytes in a disposable local authority")
+        val fixture = _gh_pub_with_outbox_v2(_gh_pub_fixture_v2(), "queue-local-1")
+        val (rc, raw_res, seen) = _gh_pub_run_worker_v2(fixture, "repo-42", "prepare", 1, "")
+        expect(rc).to_equal(0)
+        expect(seen).to_equal("refs/heads/main")
+        val digest = _gh_pub_parse_kv_v2(raw_res)["sha"] ?? ""
+        expect(digest.len()).to_equal(64)
+        var policy = fixture.policy
+        policy.allow_topic_publish = true
+        step("Authenticate the prepared identity before acknowledging queue admission")
+        val empty = scv_gateway_queue_store_open_v1(fixture.source).unwrap()
+        expect(empty.queue.jobs.len()).to_equal(0)
+        expect(scv_gateway_queue_store_enqueue_v1(policy, fixture.scope, fixture.request,
+            sha256_text("wrong envelope"), empty.head, 1).is_err()).to_equal(true)
+        val admitted = scv_gateway_queue_store_enqueue_v1(policy, fixture.scope, fixture.request,
+            digest, empty.head, 1).unwrap()
+        val reopened = scv_gateway_queue_store_open_v1(fixture.source).unwrap()
+        expect(reopened.head).to_equal(admitted.head)
+        expect(reopened.queue.jobs[0].content_sha256).to_equal(digest)
+        expect(scv_gateway_queue_store_enqueue_v1(policy, fixture.scope, fixture.request,
+            digest, empty.head, 1).is_err()).to_equal(true)
+        step("Commit a lease, reopen, and fence the expired worker")
+        val claim = scv_gateway_queue_store_claim_v1(fixture.source, reopened.head, 1, 5, "worker-a", 1).unwrap()
+        val old_job = claim.job.unwrap()
+        expect(old_job.state).to_equal("lease_publish")
+        val restart = scv_gateway_queue_store_open_v1(fixture.source).unwrap()
+        val recover = scv_gateway_queue_store_claim_v1(fixture.source, restart.head, 6, 5, "worker-b", 1).unwrap()
+        expect(recover.job.unwrap().state).to_equal("lease_reconcile")
+        expect(recover.job.unwrap().key).to_equal(old_job.key)
+        expect(recover.job.unwrap().fence).to_equal(old_job.fence + 1)
+        expect(scv_gateway_queue_store_finish_v1(fixture.source, claim.head, old_job.key,
+            "worker-a", old_job.fence, 7, "uncertain", "", "", 0).is_err()).to_equal(true)
+        expect(scv_gateway_queue_store_finish_v1(fixture.source, recover.head, old_job.key,
+            "worker-a", old_job.fence, 7, "uncertain", "", "", 0).is_err()).to_equal(true)
+        # The local queue does not perform a remote mutation.
+        val (_stdout, _stderr, ref_code) = process_run_bounded("git",
+            ["-C", fixture.remote, "show-ref", "--verify", "--quiet", old_job.topic_ref], 30000, 65536)
+        expect(ref_code).to_equal(1)
+        _gh_pub_cleanup_v2(fixture)
+
     it "requires authenticated write scope before candidate reads or durable lookup":
         # @req REQ-SCV-GATEWAY-PUBLISH-002
         step("Submit prepare_v2 with can_write=false and verify zero GitHub reads")
