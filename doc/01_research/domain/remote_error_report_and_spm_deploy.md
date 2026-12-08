@@ -31,6 +31,13 @@ Date: 2026-12-08
 - **Interactive Deploy Menu (`npm publish` / `uv publish`):**
   - Developers expect an interactive pre-deploy review loop before publishing immutable artifacts: verify manifest & clean VCS state -> authenticate/check identity -> review target/SemVer bump -> build & SHA-256 pack `.spk` -> local preflight dry-run -> register namespace & publish GitHub Release + registry PR (`simple_registry`).
 
+## 5. Hardware Acceleration Policy: Baseline SIMD vs. Opt-In GPU Offload
+- **SIMD Enabled by Default (`simd: true`):**
+  - Modern 64-bit targets (`x86_64` SSE2, `aarch64` NEON) guarantee baseline vector ISA support in hardware without loading external kernel drivers, allocating device memory, or changing user privacy/power boundaries. Enabling `simd: true` by default delivers predictable compute speedups while still allowing org or per-app `simd: false` fallback to scalar (`SpkSimdTier.Scalar`) for debugging, constrained sandboxes, or strict portability.
+- **GPU Offload Disabled by Default (`gpu_offload: false`) with First-Select Org/App Prompt:**
+  - Unlike baseline CPU SIMD, initializing GPU compute/render offload (CUDA, Vulkan, Metal, OpenCL) triggers cold driver probes, shader JIT compilation, VRAM reservations, and elevated battery/thermal draw — and fails noisily on headless containers or CI runners.
+  - Therefore `gpu_offload` MUST default strictly to `false` across default config, `spm`, shipped tools, and generated app manifests, while offering a **first-select interactive prompt** (`Keep disabled [default]` / `Enable for this app` / `Enable for entire org` / `Keep disabled for entire org`) once per unconfigured org/app, mirroring the privacy/consent ergonomics of org-grouped error-report configuration.
+
 ## References
 - Cloudflare Wrangler crash handling & CI default-off behavior (`github.com/cloudflare/workers-sdk`)
 - Go Telemetry local-first opt-in design (`go.dev/doc/telemetry`, `donottrack.sh`)

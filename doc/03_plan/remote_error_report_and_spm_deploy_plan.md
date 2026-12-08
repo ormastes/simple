@@ -58,6 +58,12 @@ Status: Planning & Acceptance Contract Authoring Complete (Pending User Selectio
   6. Verify or prepare `@scope/name` registration (`register_cli` / `github_registration`).
   7. Upload immutable GitHub Release asset + invoke `publish --prepare-submission` PR bundle for `simple_registry`, or stop at `--dry-run`.
 
+### F6. Org, App, Default & `spm` Compute Policy (`simd` & `gpu_offload`)
+- **F6.1 Safe Defaults (`simd: true`, `gpu_offload: false`):** Built-in policy, `~/.config/simple/config.sdn` (`compute:` mapping), `SpmConfig`, [compute_policy_tools.sdn](../../config/tools/compute_policy_tools.sdn) (all 23 shipped tools), and generated `package.sdn` default `simd` to `true` and `gpu_offload` to `false`.
+- **F6.2 Org & Per-App Allow/Disallow Hierarchy (`~/.config/simple/compute_policy.sdn`):** Both `org` and individual `app` scopes can set `simd` (`allow | disallow | inherit`) and `gpu_offload` (`allow | disallow | inherit`). Untrusted `package.sdn` manifests cannot escalate `gpu_offload` without user/org `allow`; optional `locked: true` org disallows clamp child apps to `false`.
+- **F6.3 First-Select GPU Prompt & Skip-If-Configured:** On interactive TTY install/setup (`spm install`, `npm install`, `spm create`, `spm config compute`) for unconfigured orgs/apps (`gpu_configured == false`), prompts once to keep `false` [default], enable GPU for app, enable GPU for org, or disallow for org, then skips re-asking afterward. Non-TTY/CI/`spk_stub` stays `0 ms` non-blocking.
+- **F6.4 `spm` CLI Enables & Interactive Compute Menu:** `spm` accepts `--simd`/`--no-simd` and `--gpu`/`--no-gpu` (`--gpu-offload=...`), persists `compute:` settings in `package.sdn`, maps `simd == false` to `SpkSimdTier.Scalar`, and provides `spm config compute` (`simple compute menu`).
+
 ---
 
 ## 2. Implementation Waves (W1–W6)
@@ -69,4 +75,5 @@ Status: Planning & Acceptance Contract Authoring Complete (Pending User Selectio
 | **W3** | `simple error-report menu`, CLI & All-23-Tools `gh` Guard (`W3b`) | `src/app/pkg/error_report_cli.spl`, `src/app/spm/cmd_config.spl`, `config/tools/error_report_tools.sdn`, 23 tool entrypoints (`run_with_tool_error_report_guard_v1`) | W1, W2 | Interactive menu + CLI `get/set/preview/reset` + all 23 tools catalog & stdio-safe guard specs |
 | **W4** | `simple` Self-Install & `npm install` Consent Hooks | `src/app/spk_stub/main.spl`, `tools/npm-shared/error_report_postinstall.js`, `tools/*-registry/package.json` | W1 | `node` TTY/CI + already-configured skip tests; `spk_stub` idempotent config init tests |
 | **W5** | App Workspace Specifier (`spm init` / `spm create`) | `src/app/spm/manifest.spl`, `src/app/spm/cmd_init.spl` | W1 (optional integration) | Workspace creation matrix across `no-arg`, `args`, `tui-core`, `error_report=false|true` |
-| **W6** | Interactive `spm deploy` Repository Menu + Acceptance GREEN | `src/app/spm/cmd_deploy.spl`, `src/app/spm/main.spl`, `src/app/pkg/publish_cli.spl` | W1–W5 | Both acceptance specs turn GREEN (remove `# @tag:in-development`) + docgen mirrors regenerated |
+| **W6** | Interactive `spm deploy` Repository Menu + Acceptance GREEN | `src/app/spm/cmd_deploy.spl`, `src/app/spm/main.spl`, `src/app/pkg/publish_cli.spl` | W1–W5 | Error-report & workspace acceptance specs turn GREEN (remove `# @tag:in-development`) + docgen mirrors regenerated |
+| **W7** | Default/Org/App & `spm` SIMD + GPU Offload Policy, First-Select Prompt & Menu | `src/lib/common/compute/compute_policy_v1.spl`, `src/lib/nogc_sync_mut/compute/compute_policy_store_v1.spl`, `src/app/spm/{config,manifest,cmd_init,cmd_install,cmd_config}.spl`, `config/tools/compute_policy_tools.sdn` | W1 | Compute policy SSpec turns GREEN (23-tool catalog, `simd=true`/`gpu_offload=false` defaults, first-select org/app GPU prompt, `SpkSimdTier.Scalar` fallback) |

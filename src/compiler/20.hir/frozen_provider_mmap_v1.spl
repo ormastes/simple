@@ -1,0 +1,187 @@
+# Persistent MAP_SHARED File-View Adapter for Frozen Provider Tables (Carbon Phase 4->2).
+#
+# Design: doc/05_design/compiler/memory/carbon_compiler_runner_memory_design_v1.md §3, §4
+#
+# Connects `FrozenProviderArtifactV1` (`FPT1`) storage artifacts to persistent
+# read-only `MAP_SHARED` file views (`PersistentMappedFileViewV1`) through an
+# injectable `FrozenProviderMmapPortV1`. Validates minimum `FPT1` framing size
+# (`52` header + `64` trailer = `116` bytes) and little-endian `"FPT1"` magic
+# (`0x31545046` = `827609158`) fail-closed before exposing bounded slice reads.
+
+use std.nogc_sync_mut.io.read_only_file_view.{
+    PersistentMappedFileViewV1, ReadOnlyFileViewErrorV1}
+
+pub val FPT1_MAGIC_U32_LE_V1: i64 = 827609158   # "FPT1" LE = 0x31545046
+pub val FPT1_MIN_BACKING_BYTES_V1: i64 = 116     # 52B header + 64B SHA-256 trailer
+
+pub struct FrozenProviderMmapPortV1:
+    open_fn: fn(text, text) -> Result<PersistentMappedFileViewV1, ReadOnlyFileViewErrorV1>
+    size_fn: fn(PersistentMappedFileViewV1) -> i64
+    read_u32_le_fn: fn(PersistentMappedFileViewV1, u64) -> Result<i64, ReadOnlyFileViewErrorV1>
+    read_slice_fn: fn(PersistentMappedFileViewV1, u64, u64) -> Result<[u8], ReadOnlyFileViewErrorV1>
+    close_fn: fn(PersistentMappedFileViewV1) -> bool
+
+# reason: mapped provider generation descriptor carries generation, size, and boolean state
+@allow(primitive_api)
+pub struct FrozenProviderMappedHandleV1:
+    provider_id: text
+    generation: i64
+    content_digest: text
+    backing_path: text
+    view: PersistentMappedFileViewV1
+    mapped_size: i64
+    magic_valid: bool
+    open: bool
+
+# reason: attach outcome carries ok boolean with fail-closed mapped handle
+@allow(primitive_api)
+pub struct FrozenProviderMmapAttachResultV1:
+    ok: bool
+    error: text
+    handle: FrozenProviderMappedHandleV1
+
+# reason: slice read result carries ok boolean alongside bounded copied bytes
+@allow(primitive_api)
+pub struct FrozenProviderMmapSliceResultV1:
+    ok: bool
+    error: text
+    bytes: [u8]
+
+fn _fpm_empty_view() -> PersistentMappedFileViewV1:
+    PersistentMappedFileViewV1(map_handle: -1, size: 0, open: false)
+
+fn _fpm_closed_handle(
+    provider_id: text,
+    generation: i64,
+    content_digest: text,
+    backing_path: text
+) -> FrozenProviderMappedHandleV1:
+    FrozenProviderMappedHandleV1(
+        provider_id: provider_id,
+        generation: generation,
+        content_digest: content_digest,
+        backing_path: backing_path,
+        view: _fpm_empty_view(),
+        mapped_size: 0,
+        magic_valid: false,
+        open: false
+    )
+
+pub fn frozen_provider_mmap_port_custom_v1(
+    open_fn: fn(text, text) -> Result<PersistentMappedFileViewV1, ReadOnlyFileViewErrorV1>,
+    size_fn: fn(PersistentMappedFileViewV1) -> i64,
+    read_u32_le_fn: fn(PersistentMappedFileViewV1, u64) -> Result<i64, ReadOnlyFileViewErrorV1>,
+    read_slice_fn: fn(PersistentMappedFileViewV1, u64, u64) -> Result<[u8], ReadOnlyFileViewErrorV1>,
+    close_fn: fn(PersistentMappedFileViewV1) -> bool
+) -> FrozenProviderMmapPortV1:
+    FrozenProviderMmapPortV1(
+        open_fn: open_fn,
+        size_fn: size_fn,
+        read_u32_le_fn: read_u32_le_fn,
+        read_slice_fn: read_slice_fn,
+        close_fn: close_fn
+    )
+
+# reason: integer generation parameter accompanies provider identity for persistent mmap attach
+@allow(primitive_api)
+pub fn frozen_provider_mmap_attach_v1(
+    port: FrozenProviderMmapPortV1,
+    root_dir: text,
+    rel_path: text,
+    provider_id: text,
+    generation: i64,
+    content_digest: text
+) -> FrozenProviderMmapAttachResultV1:
+    val empty = _fpm_closed_handle(provider_id, generation, content_digest, rel_path)
+    if root_dir == "" or rel_path == "" or provider_id == "" or generation <= 0:
+        return FrozenProviderMmapAttachResultV1(ok: false, error: "invalid-attach-args", handle: empty)
+    val open_res = (port.open_fn)(root_dir, rel_path)
+    match open_res:
+        case Err(_):
+            return FrozenProviderMmapAttachResultV1(ok: false, error: "mmap-open-failed", handle: empty)
+        case Ok(view):
+            val sz = (port.size_fn)(view)
+            if sz < FPT1_MIN_BACKING_BYTES_V1:
+                _ = (port.close_fn)(view)
+                return FrozenProviderMmapAttachResultV1(ok: false, error: "fpt1-too-small", handle: empty)
+            val magic_res = (port.read_u32_le_fn)(view, 0u64)
+            match magic_res:
+                case Err(_):
+                    _ = (port.close_fn)(view)
+                    return FrozenProviderMmapAttachResultV1(ok: false, error: "fpt1-magic-read-failed", handle: empty)
+                case Ok(magic_val):
+                    if magic_val != FPT1_MAGIC_U32_LE_V1:
+                        _ = (port.close_fn)(view)
+                        return FrozenProviderMmapAttachResultV1(ok: false, error: "fpt1-bad-magic", handle: empty)
+                    val handle = FrozenProviderMappedHandleV1(
+                        provider_id: provider_id,
+                        generation: generation,
+                        content_digest: content_digest,
+                        backing_path: rel_path,
+                        view: view,
+                        mapped_size: sz,
+                        magic_valid: true,
+                        open: true
+                    )
+                    return FrozenProviderMmapAttachResultV1(ok: true, error: "", handle: handle)
+
+# reason: byte offset and length range arguments for bounded read from mapped FPT1 view
+@allow(primitive_api)
+pub fn frozen_provider_mmap_read_slice_v1(
+    port: FrozenProviderMmapPortV1,
+    handle: FrozenProviderMappedHandleV1,
+    offset: u64,
+    length: u64
+) -> FrozenProviderMmapSliceResultV1:
+    if not handle.open or not handle.magic_valid:
+        return FrozenProviderMmapSliceResultV1(ok: false, error: "handle-closed-or-invalid", bytes: [])
+    if handle.mapped_size <= 0:
+        return FrozenProviderMmapSliceResultV1(ok: false, error: "empty-mapping", bytes: [])
+    val off_i64 = offset.to_i64()
+    val len_i64 = length.to_i64()
+    if off_i64 < 0 or len_i64 < 0 or off_i64 > handle.mapped_size or (handle.mapped_size - off_i64) < len_i64:
+        return FrozenProviderMmapSliceResultV1(ok: false, error: "slice-out-of-bounds", bytes: [])
+    val slice_res = (port.read_slice_fn)(handle.view, offset, length)
+    match slice_res:
+        case Err(_):
+            return FrozenProviderMmapSliceResultV1(ok: false, error: "mmap-slice-read-failed", bytes: [])
+        case Ok(bytes):
+            if bytes.len().to_u64() != length:
+                return FrozenProviderMmapSliceResultV1(ok: false, error: "mmap-short-read", bytes: [])
+            return FrozenProviderMmapSliceResultV1(ok: true, error: "", bytes: bytes)
+
+pub fn frozen_provider_mmap_detach_v1(
+    port: FrozenProviderMmapPortV1,
+    handle: FrozenProviderMappedHandleV1
+) -> FrozenProviderMappedHandleV1:
+    if handle.open:
+        _ = (port.close_fn)(handle.view)
+    FrozenProviderMappedHandleV1(
+        provider_id: handle.provider_id,
+        generation: handle.generation,
+        content_digest: handle.content_digest,
+        backing_path: handle.backing_path,
+        view: _fpm_empty_view(),
+        mapped_size: handle.mapped_size,
+        magic_valid: handle.magic_valid,
+        open: false
+    )
+
+pub fn frozen_provider_mmap_stats_sdn_v1(handle: FrozenProviderMappedHandleV1) -> text:
+    var lines: [text] = [
+        "frozen_provider_mmap:",
+        "  provider_id: \"{handle.provider_id}\"",
+        "  generation: {handle.generation}",
+        "  backing_path: \"{handle.backing_path}\"",
+        "  mapped_size: {handle.mapped_size}",
+        "  magic_valid: {handle.magic_valid}",
+        "  open: {handle.open}"
+    ]
+    lines.join("\n")
+
+export FPT1_MAGIC_U32_LE_V1, FPT1_MIN_BACKING_BYTES_V1
+export FrozenProviderMmapPortV1, FrozenProviderMappedHandleV1
+export FrozenProviderMmapAttachResultV1, FrozenProviderMmapSliceResultV1
+export frozen_provider_mmap_port_custom_v1
+export frozen_provider_mmap_attach_v1, frozen_provider_mmap_read_slice_v1
+export frozen_provider_mmap_detach_v1, frozen_provider_mmap_stats_sdn_v1

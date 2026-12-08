@@ -210,3 +210,11 @@ resolver/HIR debt).
 ## Addendum 2026-11-13 — lane p3-comp1 (worktree p3comp1-wt, branch work/p3-compiler-p1-20261113)
 
 Concurs with the 2026-11-11 addendum recorded in the body: the ambiguity debt remains tracked as a native-build blocker chain (owner decision 2026-11-09 documented the warning + \$dupN resolution design). No in-lane change.
+
+## Addendum 2026-12-08 — residual 1 narrowed (env_get follow-up to #15370)
+
+On the seed interpreter, a non-entry module's later glob import also evicts
+an earlier selective import of the same name (`value.rs:836`
+`ModuleBindings::push_layer`), so a `use n.{f}` + `use m.*` module calls
+`m.f`. Reproduction, cause and staged plan:
+`seed_interp_glob_evicts_selective_import_and_option_arg_unchecked_2026-12-08.md`.

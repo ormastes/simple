@@ -1,0 +1,293 @@
+# LTO bitcode handoff, MIR retirement gate, and bounded backend concurrency (Carbon Cut 4).
+#
+# Design: doc/05_design/compiler/memory/carbon_compiler_runner_memory_design_v1.md
+#
+# Ensures producer MIR modules are retired (`live_mir_modules == 0` and
+# `producer_mir_retired == true`) before admitting bitcode units for LTO,
+# bounds ThinLTO / Full LTO backend job concurrency against the remaining
+# memory budget, emits deterministic `OBJ_INPUT_BITCODE` handoff descriptors,
+# and produces a canonical SDN receipt.
+
+use compiler.driver.driver_build.batch_memory_reclaim_v1.{BatchMemoryCountersV1}
+use compiler.driver.driver_build.object_handoff_descriptor_v1.{
+    OBJ_INPUT_BITCODE, OBJ_BACKING_PINNED_FILE_RANGE, OBJ_BACKING_SPOOL_FILE,
+    ObjectHandoffDescriptorV1}
+
+pub val LTO_MODE_NONE: i64 = 0
+pub val LTO_MODE_THIN: i64 = 1
+pub val LTO_MODE_FULL: i64 = 2
+
+# reason: LTO memory budget policy carries mode tag, byte ceilings, job cap, and retirement gate flag
+@allow(primitive_api)
+pub struct LtoBudgetPolicyV1:
+    mode: i64
+    total_mem_budget_bytes: i64
+    per_backend_job_bytes: i64
+    backend_cache_budget_bytes: i64
+    max_parallel_jobs: i64
+    require_mir_retired_before_lto: bool
+
+# reason: LTO bitcode unit descriptor carries logical position, byte sizes, retirement status, and cache-hit flag
+@allow(primitive_api)
+pub struct LtoBitcodeUnitV1:
+    module_name: text
+    logical_position: i64
+    bitcode_path: text
+    bitcode_bytes: i64
+    summary_bytes: i64
+    content_digest: text
+    producer_mir_retired: bool
+    is_cache_hit: bool
+
+# reason: LTO handoff session tracks accumulated byte totals, job counts, rejections, and retirement verification
+@allow(primitive_api)
+pub struct LtoHandoffSessionV1:
+    policy: LtoBudgetPolicyV1
+    units: [LtoBitcodeUnitV1]
+    total_bitcode_bytes: i64
+    total_summary_bytes: i64
+    admitted_backend_jobs: i64
+    backend_cache_used_bytes: i64
+    rejected_unretired_producers: i64
+    producer_retire_verified: bool
+
+# reason: unit admission result carries ok boolean alongside error message and updated session
+@allow(primitive_api)
+pub struct LtoHandoffAdmitResultV1:
+    ok: bool
+    error: text
+    session: LtoHandoffSessionV1
+
+# reason: LTO plan result carries ok boolean, recommended backend job count, and estimated peak byte footprint
+@allow(primitive_api)
+pub struct LtoHandoffPlanResultV1:
+    ok: bool
+    error: text
+    session: LtoHandoffSessionV1
+    recommended_jobs: i64
+    estimated_peak_bytes: i64
+
+# reason: mode tag and total byte budget parameterize default LTO memory limits
+@allow(primitive_api)
+pub fn lto_budget_policy_default_v1(mode: i64, total_mem_budget_bytes: i64) -> LtoBudgetPolicyV1:
+    val safe_budget = if total_mem_budget_bytes > 0: total_mem_budget_bytes else: 0
+    val norm_mode = if mode == LTO_MODE_NONE or mode == LTO_MODE_THIN or mode == LTO_MODE_FULL:
+        mode
+    else:
+        LTO_MODE_NONE
+    val max_jobs = if norm_mode == LTO_MODE_THIN:
+        8
+    elif norm_mode == LTO_MODE_FULL:
+        1
+    else:
+        0
+    LtoBudgetPolicyV1(
+        mode: norm_mode,
+        total_mem_budget_bytes: safe_budget,
+        per_backend_job_bytes: 536870912,
+        backend_cache_budget_bytes: safe_budget / 4,
+        max_parallel_jobs: max_jobs,
+        require_mir_retired_before_lto: true
+    )
+
+pub fn lto_handoff_session_new_v1(policy: LtoBudgetPolicyV1) -> LtoHandoffSessionV1:
+    LtoHandoffSessionV1(
+        policy: policy,
+        units: [],
+        total_bitcode_bytes: 0,
+        total_summary_bytes: 0,
+        admitted_backend_jobs: 0,
+        backend_cache_used_bytes: 0,
+        rejected_unretired_producers: 0,
+        producer_retire_verified: not policy.require_mir_retired_before_lto
+    )
+
+pub fn lto_handoff_admit_unit_v1(session: LtoHandoffSessionV1, unit: LtoBitcodeUnitV1,
+        counters: BatchMemoryCountersV1) -> LtoHandoffAdmitResultV1:
+    if session.policy.require_mir_retired_before_lto and (not unit.producer_mir_retired or counters.live_mir_modules > 0):
+        val rejected = LtoHandoffSessionV1(
+            policy: session.policy,
+            units: session.units,
+            total_bitcode_bytes: session.total_bitcode_bytes,
+            total_summary_bytes: session.total_summary_bytes,
+            admitted_backend_jobs: session.admitted_backend_jobs,
+            backend_cache_used_bytes: session.backend_cache_used_bytes,
+            rejected_unretired_producers: session.rejected_unretired_producers + 1,
+            producer_retire_verified: false
+        )
+        return LtoHandoffAdmitResultV1(
+            ok: false,
+            error: "producer-mir-not-retired",
+            session: rejected
+        )
+    if unit.bitcode_path == "" or unit.bitcode_bytes <= 0 or unit.summary_bytes < 0 or unit.logical_position < 0:
+        return LtoHandoffAdmitResultV1(
+            ok: false,
+            error: "invalid-bitcode-unit",
+            session: session
+        )
+    var next_units = session.units
+    next_units.push(unit)
+    val next_cache_used = if unit.is_cache_hit:
+        session.backend_cache_used_bytes + unit.bitcode_bytes
+    else:
+        session.backend_cache_used_bytes
+    val next_session = LtoHandoffSessionV1(
+        policy: session.policy,
+        units: next_units,
+        total_bitcode_bytes: session.total_bitcode_bytes + unit.bitcode_bytes,
+        total_summary_bytes: session.total_summary_bytes + unit.summary_bytes,
+        admitted_backend_jobs: session.admitted_backend_jobs,
+        backend_cache_used_bytes: next_cache_used,
+        rejected_unretired_producers: session.rejected_unretired_producers,
+        producer_retire_verified: true
+    )
+    LtoHandoffAdmitResultV1(
+        ok: true,
+        error: "",
+        session: next_session
+    )
+
+pub fn lto_handoff_compute_plan_v1(session: LtoHandoffSessionV1) -> LtoHandoffPlanResultV1:
+    val p = session.policy
+    if p.mode != LTO_MODE_NONE and p.mode != LTO_MODE_THIN and p.mode != LTO_MODE_FULL:
+        return LtoHandoffPlanResultV1(
+            ok: false,
+            error: "invalid-lto-mode",
+            session: session,
+            recommended_jobs: 0,
+            estimated_peak_bytes: 0
+        )
+    if p.mode == LTO_MODE_NONE:
+        val none_session = LtoHandoffSessionV1(
+            policy: p,
+            units: session.units,
+            total_bitcode_bytes: session.total_bitcode_bytes,
+            total_summary_bytes: session.total_summary_bytes,
+            admitted_backend_jobs: 0,
+            backend_cache_used_bytes: session.backend_cache_used_bytes,
+            rejected_unretired_producers: session.rejected_unretired_producers,
+            producer_retire_verified: session.producer_retire_verified
+        )
+        return LtoHandoffPlanResultV1(
+            ok: true,
+            error: "",
+            session: none_session,
+            recommended_jobs: 0,
+            estimated_peak_bytes: 0
+        )
+    if p.total_mem_budget_bytes <= 0 or p.per_backend_job_bytes <= 0 or p.backend_cache_budget_bytes < 0:
+        return LtoHandoffPlanResultV1(
+            ok: false,
+            error: "lto-budget-exhausted",
+            session: session,
+            recommended_jobs: 0,
+            estimated_peak_bytes: 0
+        )
+    val avail = p.total_mem_budget_bytes - p.backend_cache_budget_bytes - session.total_summary_bytes
+    if avail < p.per_backend_job_bytes:
+        return LtoHandoffPlanResultV1(
+            ok: false,
+            error: "lto-budget-exhausted",
+            session: session,
+            recommended_jobs: 0,
+            estimated_peak_bytes: 0
+        )
+    var jobs: i64 = 1
+    if p.mode == LTO_MODE_FULL:
+        jobs = 1
+    else:
+        jobs = avail / p.per_backend_job_bytes
+        if jobs < 1:
+            jobs = 1
+        if p.max_parallel_jobs > 0 and jobs > p.max_parallel_jobs:
+            jobs = p.max_parallel_jobs
+        elif p.max_parallel_jobs <= 0:
+            jobs = 1
+        if session.units.len() > 0 and jobs > session.units.len():
+            jobs = session.units.len()
+    val peak = session.total_summary_bytes + p.backend_cache_budget_bytes + jobs * p.per_backend_job_bytes
+    val next_session = LtoHandoffSessionV1(
+        policy: p,
+        units: session.units,
+        total_bitcode_bytes: session.total_bitcode_bytes,
+        total_summary_bytes: session.total_summary_bytes,
+        admitted_backend_jobs: jobs,
+        backend_cache_used_bytes: session.backend_cache_used_bytes,
+        rejected_unretired_producers: session.rejected_unretired_producers,
+        producer_retire_verified: session.producer_retire_verified
+    )
+    LtoHandoffPlanResultV1(
+        ok: true,
+        error: "",
+        session: next_session,
+        recommended_jobs: jobs,
+        estimated_peak_bytes: peak
+    )
+
+pub fn lto_handoff_to_handoff_descriptors_v1(session: LtoHandoffSessionV1,
+        target_abi: text) -> [ObjectHandoffDescriptorV1]:
+    var ordered: [LtoBitcodeUnitV1] = []
+    for u in session.units:
+        ordered.push(u)
+    var i = 1
+    while i < ordered.len():
+        val cur = ordered[i]
+        var j = i - 1
+        while j >= 0 and ordered[j].logical_position > cur.logical_position:
+            ordered[j + 1] = ordered[j]
+            j = j - 1
+        ordered[j + 1] = cur
+        i = i + 1
+    var descriptors: [ObjectHandoffDescriptorV1] = []
+    for u in ordered:
+        val backing = if u.is_cache_hit:
+            OBJ_BACKING_PINNED_FILE_RANGE
+        else:
+            OBJ_BACKING_SPOOL_FILE
+        descriptors.push(ObjectHandoffDescriptorV1(
+            kind: OBJ_INPUT_BITCODE,
+            target_abi: target_abi,
+            logical_name: u.module_name,
+            size_bytes: u.bitcode_bytes,
+            content_digest: u.content_digest,
+            logical_position: u.logical_position,
+            group_id: 0,
+            backing_kind: backing,
+            file_path: u.bitcode_path,
+            range_offset: 0,
+            range_length: u.bitcode_bytes,
+            is_cache_hit: u.is_cache_hit,
+            pin_lease_id: 0,
+            owned_bytes: []
+        ))
+    descriptors
+
+pub fn lto_handoff_receipt_sdn_v1(session: LtoHandoffSessionV1,
+        plan: LtoHandoffPlanResultV1) -> text:
+    var lines: [text] = [
+        "lto_handoff_receipt:",
+        "  mode: {session.policy.mode}",
+        "  plan_ok: {plan.ok}",
+        "  error: \"{plan.error}\"",
+        "  units: {session.units.len()}",
+        "  total_bitcode_bytes: {session.total_bitcode_bytes}",
+        "  total_summary_bytes: {session.total_summary_bytes}",
+        "  total_mem_budget_bytes: {session.policy.total_mem_budget_bytes}",
+        "  per_backend_job_bytes: {session.policy.per_backend_job_bytes}",
+        "  backend_cache_budget_bytes: {session.policy.backend_cache_budget_bytes}",
+        "  backend_cache_used_bytes: {session.backend_cache_used_bytes}",
+        "  recommended_jobs: {plan.recommended_jobs}",
+        "  admitted_backend_jobs: {plan.session.admitted_backend_jobs}",
+        "  estimated_peak_bytes: {plan.estimated_peak_bytes}",
+        "  rejected_unretired_producers: {session.rejected_unretired_producers}",
+        "  producer_retire_verified: {session.producer_retire_verified}"
+    ]
+    lines.join("\n")
+
+export LTO_MODE_NONE, LTO_MODE_THIN, LTO_MODE_FULL
+export LtoBudgetPolicyV1, LtoBitcodeUnitV1, LtoHandoffSessionV1
+export LtoHandoffAdmitResultV1, LtoHandoffPlanResultV1
+export lto_budget_policy_default_v1, lto_handoff_session_new_v1
+export lto_handoff_admit_unit_v1, lto_handoff_compute_plan_v1
+export lto_handoff_to_handoff_descriptors_v1, lto_handoff_receipt_sdn_v1

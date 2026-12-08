@@ -1,0 +1,447 @@
+#!/bin/sh
+# check_carbon_memory_improvement.shs — Carbon Memory Improvement Verifier harness.
+#
+# Measures:
+#   1. Real multi-worker MAP_SHARED (rt_file_view_map_ro_*_v1 in runtime_file_view.c)
+#      vs private-heap replica PSS & Private_Dirty via /proc/<pid>/smaps_rollup
+#      for 4 and 8 forked worker processes over a 16 MiB FPT1 payload.
+#   2. In-tree compiler memory budget --selftest gates.
+#   3. Optional live Stage 2 paired A/B check (SIMPLE_BATCH_MIR_RECLAIM=0/1,
+#      SIMPLE_BUILD_SESSION_END=0/1) when --stage2 <bin> is given and idle.
+#
+# Usage:
+#   sh test/05_perf/compiler/memory/check_carbon_memory_improvement.shs --selftest
+#   sh test/05_perf/compiler/memory/check_carbon_memory_improvement.shs --run [--stage2 <bin>]
+
+set -eu
+
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../../.." && pwd)
+MODE=""
+STAGE2_BIN=""
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --selftest)
+            MODE="selftest"
+            shift
+            ;;
+        --run)
+            MODE="run"
+            shift
+            ;;
+        --stage2)
+            if [ $# -lt 2 ]; then
+                echo "ERROR: --stage2 requires a binary path" >&2
+                exit 2
+            fi
+            STAGE2_BIN=$2
+            shift 2
+            ;;
+        *)
+            echo "usage: $0 [--selftest | --run] [--stage2 <bin>]" >&2
+            exit 2
+            ;;
+    esac
+done
+
+if [ -z "$MODE" ]; then
+    echo "usage: $0 [--selftest | --run] [--stage2 <bin>]" >&2
+    exit 2
+fi
+
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/carbon-mem-improve-XXXXXX")
+trap 'rm -rf "$WORK"' EXIT HUP INT TERM
+
+cat > "$WORK/pss_bench.c" <<'EOF'
+#define _POSIX_C_SOURCE 200809L
+#include "runtime.h"
+
+#include <assert.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+typedef struct { const uint8_t *data; int64_t len; } TestText;
+
+const uint8_t *rt_string_data(int64_t value) { return ((const TestText *)(uintptr_t)value)->data; }
+int64_t rt_string_len(int64_t value) { return ((const TestText *)(uintptr_t)value)->len; }
+
+SplArray *rt_array_new(int64_t cap) {
+    SplArray *a = calloc(1, sizeof(*a));
+    if (!a) return NULL;
+    a->cap = cap;
+    a->items = cap ? calloc((size_t)cap, sizeof(*a->items)) : NULL;
+    if (cap && !a->items) { free(a); return NULL; }
+    return a;
+}
+
+SplArray *rt_byte_array_new_len(uint64_t len) {
+    if (len > (uint64_t)INT64_MAX) return NULL;
+    SplArray *array = rt_array_new((int64_t)len);
+    if (array) array->len = (int64_t)len;
+    return array;
+}
+
+void rt_array_free(SplArray *a) { if (a) { free(a->items); free(a); } }
+
+int8_t rt_array_push(SplArray *a, int64_t value) {
+    if (!a || a->len >= a->cap) return 0;
+    a->items[a->len++].as_int = value;
+    return 1;
+}
+
+int8_t rt_array_set(SplArray *a, int64_t idx, int64_t value) {
+    if (!a || idx < 0 || idx >= a->len) return 0;
+    a->items[idx].as_int = value;
+    return 1;
+}
+
+static TestText make_text(const char *s) {
+    TestText t = {(const uint8_t *)s, (int64_t)strlen(s)};
+    return t;
+}
+
+static int64_t tval(const TestText *t) { return (int64_t)(uintptr_t)t; }
+
+typedef struct {
+    int64_t pss_kib;
+    int64_t private_dirty_kib;
+    int64_t shared_clean_kib;
+} RollupStats;
+
+static int read_proc_rollup(pid_t pid, RollupStats *out) {
+    char path[128];
+    snprintf(path, sizeof(path), "/proc/%ld/smaps_rollup", (long)pid);
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    out->pss_kib = 0;
+    out->private_dirty_kib = 0;
+    out->shared_clean_kib = 0;
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        long long val = 0;
+        if (sscanf(line, "Pss: %lld kB", &val) == 1) out->pss_kib = (int64_t)val;
+        else if (sscanf(line, "Private_Dirty: %lld kB", &val) == 1) out->private_dirty_kib = (int64_t)val;
+        else if (sscanf(line, "Shared_Clean: %lld kB", &val) == 1) out->shared_clean_kib = (int64_t)val;
+    }
+    fclose(f);
+    return 0;
+}
+
+static int write_fpt1_payload(const char *path, size_t size_bytes) {
+    int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0600);
+    if (fd < 0) return -1;
+    uint8_t *buf = malloc(size_bytes);
+    if (!buf) { close(fd); return -1; }
+    for (size_t i = 0; i < size_bytes; ++i) {
+        buf[i] = (uint8_t)((((i * 131u) ^ (i >> 8)) & 0xFEu) | 1u);
+    }
+    buf[0] = 'F';
+    buf[1] = 'P';
+    buf[2] = 'T';
+    buf[3] = '1';
+    size_t done = 0;
+    while (done < size_bytes) {
+        ssize_t n = write(fd, buf + done, size_bytes - done);
+        if (n <= 0) { free(buf); close(fd); return -1; }
+        done += (size_t)n;
+    }
+    free(buf);
+    return close(fd) == 0 ? 0 : -1;
+}
+
+static int run_mode(const char *root, const char *rel, const char *full_path,
+                    size_t size_bytes, int nworkers, int shared_mode,
+                    RollupStats *sum_out) {
+    int ready_fds[32][2];
+    int go_pipe[2];
+    pid_t pids[32];
+    assert(nworkers > 0 && nworkers <= 32);
+    if (pipe(go_pipe) != 0) return -1;
+    for (int i = 0; i < nworkers; ++i) {
+        if (pipe(ready_fds[i]) != 0) return -1;
+    }
+
+    for (int i = 0; i < nworkers; ++i) {
+        pid_t pid = fork();
+        if (pid < 0) return -1;
+        if (pid == 0) {
+            close(go_pipe[1]);
+            close(ready_fds[i][0]);
+            for (int j = 0; j < nworkers; ++j) {
+                if (j != i) {
+                    close(ready_fds[j][0]);
+                    close(ready_fds[j][1]);
+                }
+            }
+            volatile uint64_t sink = 0;
+            uint8_t *priv_buf = NULL;
+            int64_t map_h = -1;
+            if (!shared_mode) {
+                int fd = open(full_path, O_RDONLY);
+                assert(fd >= 0);
+                priv_buf = malloc(size_bytes);
+                assert(priv_buf != NULL);
+                size_t done = 0;
+                while (done < size_bytes) {
+                    ssize_t n = read(fd, priv_buf + done, size_bytes - done);
+                    assert(n > 0);
+                    done += (size_t)n;
+                }
+                close(fd);
+                for (size_t off = 0; off < size_bytes; off += 4096u) {
+                    priv_buf[off] ^= (uint8_t)(i + 1);
+                    sink += priv_buf[off];
+                }
+            } else {
+                TestText rt = make_text(root);
+                TestText rl = make_text(rel);
+                int64_t desc = rt_file_view_open_beneath_no_follow_v1(tval(&rt), tval(&rl));
+                assert(desc > 0);
+                map_h = rt_file_view_map_ro_open_v1(desc);
+                assert(map_h > 0);
+                assert(rt_file_view_close_v1(desc) == 1);
+                assert(rt_file_view_map_ro_size_v1(map_h) == (int64_t)size_bytes);
+                int64_t magic = rt_file_view_map_ro_read_u32_le_v1(map_h, 0u);
+                assert(magic == 0x31545046L);
+                for (uint64_t off = 0; off < (uint64_t)size_bytes; off += 4096u) {
+                    int64_t v = rt_file_view_map_ro_read_u32_le_v1(map_h, off);
+                    assert(v >= 0);
+                    sink += (uint64_t)v;
+                }
+            }
+            (void)sink;
+            uint8_t ready = 1;
+            if (write(ready_fds[i][1], &ready, 1) != 1) _exit(2);
+            close(ready_fds[i][1]);
+
+            uint8_t go = 0;
+            while (read(go_pipe[0], &go, 1) > 0) {}
+            close(go_pipe[0]);
+
+            if (priv_buf) free(priv_buf);
+            if (map_h > 0) assert(rt_file_view_map_ro_close_v1(map_h) == 1);
+            _exit(0);
+        }
+        pids[i] = pid;
+        close(ready_fds[i][1]);
+    }
+
+    close(go_pipe[0]);
+    sum_out->pss_kib = 0;
+    sum_out->private_dirty_kib = 0;
+    sum_out->shared_clean_kib = 0;
+
+    for (int i = 0; i < nworkers; ++i) {
+        uint8_t b = 0;
+        assert(read(ready_fds[i][0], &b, 1) == 1);
+        close(ready_fds[i][0]);
+    }
+    for (int i = 0; i < nworkers; ++i) {
+        RollupStats st;
+        if (read_proc_rollup(pids[i], &st) == 0) {
+            sum_out->pss_kib += st.pss_kib;
+            sum_out->private_dirty_kib += st.private_dirty_kib;
+            sum_out->shared_clean_kib += st.shared_clean_kib;
+        }
+    }
+    close(go_pipe[1]);
+    int ok = 1;
+    for (int i = 0; i < nworkers; ++i) {
+        int status = 0;
+        if (waitpid(pids[i], &status, 0) != pids[i] || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            ok = 0;
+        }
+    }
+    return ok ? 0 : -1;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 3) {
+        fprintf(stderr, "usage: %s <root> <payload_bytes>\n", argv[0]);
+        return 2;
+    }
+    const char *root = argv[1];
+    size_t sz = (size_t)strtoull(argv[2], NULL, 10);
+    const char *rel = "provider.fpt1";
+    char full_path[1024];
+    snprintf(full_path, sizeof(full_path), "%s/%s", root, rel);
+    if (write_fpt1_payload(full_path, sz) != 0) return 2;
+
+    FILE *probe = fopen("/proc/self/smaps_rollup", "r");
+    int smaps_ok = (probe != NULL);
+    if (probe) fclose(probe);
+
+    if (!smaps_ok) {
+        printf("smaps_rollup_available=false\n");
+        printf("smaps_rollup_unavailable_reason=no-proc-smaps-rollup\n");
+        return 0;
+    }
+
+    RollupStats b4, s4, b8, s8;
+    if (run_mode(root, rel, full_path, sz, 4, 0, &b4) != 0) return 3;
+    if (run_mode(root, rel, full_path, sz, 4, 1, &s4) != 0) return 3;
+    if (run_mode(root, rel, full_path, sz, 8, 0, &b8) != 0) return 3;
+    if (run_mode(root, rel, full_path, sz, 8, 1, &s8) != 0) return 3;
+
+    int64_t red4 = (b4.pss_kib > 0) ? ((b4.pss_kib - s4.pss_kib) * 100 / b4.pss_kib) : 0;
+    int64_t red8 = (b8.pss_kib > 0) ? ((b8.pss_kib - s8.pss_kib) * 100 / b8.pss_kib) : 0;
+
+    printf("smaps_rollup_available=true\n");
+    printf("base_4w_pss_kib=%lld\n", (long long)b4.pss_kib);
+    printf("shared_4w_pss_kib=%lld\n", (long long)s4.pss_kib);
+    printf("base_4w_private_dirty_kib=%lld\n", (long long)b4.private_dirty_kib);
+    printf("shared_4w_private_dirty_kib=%lld\n", (long long)s4.private_dirty_kib);
+    printf("pss_reduction_4w_pct=%lld\n", (long long)red4);
+    printf("base_8w_pss_kib=%lld\n", (long long)b8.pss_kib);
+    printf("shared_8w_pss_kib=%lld\n", (long long)s8.pss_kib);
+    printf("base_8w_private_dirty_kib=%lld\n", (long long)b8.private_dirty_kib);
+    printf("shared_8w_private_dirty_kib=%lld\n", (long long)s8.private_dirty_kib);
+    printf("pss_reduction_8w_pct=%lld\n", (long long)red8);
+
+    if (red4 < 50 || red8 < 70) {
+        fprintf(stderr, "ERROR: PSS reduction below gate (4w=%lld%%, 8w=%lld%%)\n",
+                (long long)red4, (long long)red8);
+        return 1;
+    }
+    return 0;
+}
+EOF
+
+mkdir -p "$WORK/root"
+${CC:-cc} -std=gnu11 -Wall -Wextra -Werror -O2 -pthread \
+    -I "$ROOT/src/runtime" \
+    "$WORK/pss_bench.c" \
+    "$ROOT/src/runtime/runtime_file_view.c" \
+    -o "$WORK/pss_bench"
+
+"$WORK/pss_bench" "$WORK/root" 16777216 > "$WORK/pss.out"
+cat "$WORK/pss.out"
+
+SMAPS_AVAIL=$(sed -n 's/^smaps_rollup_available=//p' "$WORK/pss.out" | head -n 1)
+if [ "$SMAPS_AVAIL" = "true" ]; then
+    B4_PSS=$(sed -n 's/^base_4w_pss_kib=//p' "$WORK/pss.out")
+    S4_PSS=$(sed -n 's/^shared_4w_pss_kib=//p' "$WORK/pss.out")
+    B4_PD=$(sed -n 's/^base_4w_private_dirty_kib=//p' "$WORK/pss.out")
+    S4_PD=$(sed -n 's/^shared_4w_private_dirty_kib=//p' "$WORK/pss.out")
+    RED4=$(sed -n 's/^pss_reduction_4w_pct=//p' "$WORK/pss.out")
+    B8_PSS=$(sed -n 's/^base_8w_pss_kib=//p' "$WORK/pss.out")
+    S8_PSS=$(sed -n 's/^shared_8w_pss_kib=//p' "$WORK/pss.out")
+    B8_PD=$(sed -n 's/^base_8w_private_dirty_kib=//p' "$WORK/pss.out")
+    S8_PD=$(sed -n 's/^shared_8w_private_dirty_kib=//p' "$WORK/pss.out")
+    RED8=$(sed -n 's/^pss_reduction_8w_pct=//p' "$WORK/pss.out")
+    SMAPS_REASON=""
+else
+    B4_PSS="null"; S4_PSS="null"; B4_PD="null"; S4_PD="null"; RED4="null"
+    B8_PSS="null"; S8_PSS="null"; B8_PD="null"; S8_PD="null"; RED8="null"
+    SMAPS_REASON=$(sed -n 's/^smaps_rollup_unavailable_reason=//p' "$WORK/pss.out" | head -n 1)
+fi
+
+BUDGET_PASS=0
+BUDGET_TOTAL=0
+
+run_gate() {
+    _script="$ROOT/$1"
+    BUDGET_TOTAL=$((BUDGET_TOTAL + 1))
+    sh "$_script" --selftest
+    BUDGET_PASS=$((BUDGET_PASS + 1))
+}
+
+run_gate "test/05_perf/compiler/memory/carbon_memory_qualification_gate.shs"
+if [ "$MODE" = "run" ]; then
+    run_gate "test/05_perf/compiler/driver/prehir_floor_rss_budget.shs"
+    run_gate "test/05_perf/compiler/hir/hir_rss_slope_budget.shs"
+    run_gate "test/05_perf/compiler/driver/parse_phase_rss_budget.shs"
+    run_gate "test/05_perf/compiler/driver/mir_staged_batch_rss_budget.shs"
+fi
+
+S2_AVAIL="false"
+S2_BASE_RSS="null"
+S2_RECLAIM_RSS="null"
+S2_BASE_MS="null"
+S2_RECLAIM_MS="null"
+S2_REASON="stage2-not-requested"
+
+if [ -n "$STAGE2_BIN" ]; then
+    if [ ! -x "$STAGE2_BIN" ]; then
+        S2_REASON="stage2-binary-not-executable"
+    else
+        measure_smf() {
+            _reclaim=$1
+            _sess_end=$2
+            _out_smf=$3
+            _time_log=$4
+            _run_dir="$WORK/s2_run_$_reclaim"
+            mkdir -p "$_run_dir/cache" "$_run_dir/xdg"
+            _t0=$(date +%s%3N)
+            (
+                cd "$_run_dir"
+                if command -v /usr/bin/time >/dev/null 2>&1; then
+                    SIMPLE_CACHE="$_run_dir/cache" \
+                    XDG_CACHE_HOME="$_run_dir/xdg" \
+                    SIMPLE_LIB="$ROOT/src" \
+                    SIMPLE_BATCH_MIR_RECLAIM="$_reclaim" \
+                    SIMPLE_BUILD_SESSION_END="$_sess_end" \
+                    /usr/bin/time -v "$STAGE2_BIN" compile \
+                        "$ROOT/src/compiler/80.driver/driver_build/memory_qualification_receipt_v1.spl" \
+                        --format=smf -o "$_out_smf" >/dev/null 2>"$_time_log"
+                else
+                    SIMPLE_CACHE="$_run_dir/cache" \
+                    XDG_CACHE_HOME="$_run_dir/xdg" \
+                    SIMPLE_LIB="$ROOT/src" \
+                    SIMPLE_BATCH_MIR_RECLAIM="$_reclaim" \
+                    SIMPLE_BUILD_SESSION_END="$_sess_end" \
+                    "$STAGE2_BIN" compile \
+                        "$ROOT/src/compiler/80.driver/driver_build/memory_qualification_receipt_v1.spl" \
+                        --format=smf -o "$_out_smf" >/dev/null 2>"$_time_log"
+                fi
+            )
+            _t1=$(date +%s%3N)
+            _elapsed=$((_t1 - _t0))
+            _rss=$(sed -n 's/.*Maximum resident set size (kbytes):[[:space:]]*//p' "$_time_log" | head -n 1 || true)
+            if [ -z "$_rss" ]; then _rss="null"; fi
+            [ -s "$_out_smf" ]
+            echo "${_rss}:${_elapsed}"
+        }
+        _r0=$(measure_smf 0 0 "$WORK/base.smf" "$WORK/t0.log")
+        _r1=$(measure_smf 1 1 "$WORK/reclaim.smf" "$WORK/t1.log")
+        S2_BASE_RSS=${_r0%%:*}
+        S2_BASE_MS=${_r0#*:}
+        S2_RECLAIM_RSS=${_r1%%:*}
+        S2_RECLAIM_MS=${_r1#*:}
+        S2_AVAIL="true"
+        S2_REASON=""
+    fi
+fi
+
+cat <<SDN
+carbon_memory_improvement_report:
+  mode: "$MODE"
+  payload_bytes: 16777216
+  smaps_rollup_available: $SMAPS_AVAIL
+  smaps_rollup_unavailable_reason: "$SMAPS_REASON"
+  workers_4_base_pss_kib: $B4_PSS
+  workers_4_shared_pss_kib: $S4_PSS
+  workers_4_base_private_dirty_kib: $B4_PD
+  workers_4_shared_private_dirty_kib: $S4_PD
+  workers_4_pss_reduction_pct: $RED4
+  workers_8_base_pss_kib: $B8_PSS
+  workers_8_shared_pss_kib: $S8_PSS
+  workers_8_base_private_dirty_kib: $B8_PD
+  workers_8_shared_private_dirty_kib: $S8_PD
+  workers_8_pss_reduction_pct: $RED8
+  budget_gates_passed: $BUDGET_PASS
+  budget_gates_total: $BUDGET_TOTAL
+  stage2_ab_available: $S2_AVAIL
+  stage2_unavailable_reason: "$S2_REASON"
+  stage2_baseline_rss_kib: $S2_BASE_RSS
+  stage2_reclaim_rss_kib: $S2_RECLAIM_RSS
+  stage2_baseline_ms: $S2_BASE_MS
+  stage2_reclaim_ms: $S2_RECLAIM_MS
+SDN
+
+echo "STATUS: PASS check-carbon-memory-improvement"
