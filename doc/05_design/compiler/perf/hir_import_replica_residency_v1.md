@@ -187,7 +187,31 @@ not `0`:
    and scope without the dropped ids (nothing left dangling).
 
 Any encoder refusal returns the module unchanged. The `[mir-shard]
-hir-residency loaded ...` line reports `symbol_rows_pruned=`.
+hir-residency loaded ...` line and the `[hir-cache]` summary report
+`symbol_rows_pruned=`. `SIMPLE_MIR_SHARD_SYMBOL_PRUNE=0` turns it off;
+`keep:K/N` (equivalence checks only) leaves the modules whose name byte sum
+is K mod N unpruned; a malformed value prunes nothing.
+
+### Measured (native, full CLI MIR shard 0/8, 16 GB cap, 2026-12-08)
+
+Replay of tree 099747a0c47 from warm HIR caches (1,895 hits, 1 miss).
+Binaries are Stage 2 builds of release/1.0.0 e0e482f3e37 (base,
+sha256 c0a447c930bf79d1) and of this change (fix, 76d7008e79ba653a).
+Run order: fix, base, fix.
+
+| | base | fix |
+|---|---|---|
+| RSS at HIR start | 1,607 MiB | 1,614 MiB |
+| growth per loaded module | 6,315 KiB | 3,261 KiB |
+| RSS at end of HIR load (1,896 modules) | 12,309 MiB | 7,086 MiB |
+| `struct_prescan` | 12.1 -> 14.9 GiB (+2.8) at row 2,432/2,483, killed at the cap | 7.0 -> 8.4 GiB (+1.4), done; enum and composite inventories done |
+| how far | dies in `struct_prescan` | dies in the first claimed module's MIR lowering (8.2 -> 16.0 GiB in ~40 s, `compiler.mir._MirLoweringExpr.switch_operators_calls`) |
+| peak | 15.8 GiB (cap) | 16.0 GiB (cap) |
+
+`errors=1` at `ctx_publish` and the one cache miss are the same in both.
+The 2.3 MiB/module target is not met: the fix is 3.2 MiB/module.
+`struct_prescan` shrank from +2.8 GiB to +1.4 GiB without being touched,
+because it stores the (now smaller) provider tables.
 
 ## 5. Step 3 (design): decode without un-sharing
 

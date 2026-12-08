@@ -377,6 +377,12 @@ so warm residency follows encoded size. Traps: `rt_heap_live_bytes` counts
 object headers only; the seed refuses `hc_enc_*` on decoded modules, so
 attribute by walking the cache with `hc_dec_*` and `FlatPoolReader.pos`.
 Design: `doc/05_design/compiler/perf/hir_import_replica_residency_v1.md`.
+MIR shard interface loads also drop foreign callable rows nothing retained
+references (`hir_interface_symbol_prune_v1`, 2026-12-08; references come from
+the generated encoder through a `HirCodecWriter.create_symbol_id_collector`;
+`SIMPLE_MIR_SHARD_SYMBOL_PRUNE=0` off, `keep:K/N` partial). Full CLI shard 0:
+6.3 -> 3.3 MiB per module; the worker now passes prescan and dies in the first
+module lowering.
 
 ## MIR shard interface-only HIR is default on (2026-12-07)
 
