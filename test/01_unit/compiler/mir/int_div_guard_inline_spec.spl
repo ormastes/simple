@@ -21,6 +21,7 @@ use compiler.hir.hir_lowering.items.*
 use compiler.mir.mir.*
 use compiler.mir._MirLowering.module_lowering.*
 use compiler.mir_opt.inline.{create_inline_pass, create_inline_small_pass, inline_run_on_module}
+use compiler.interp.mir_interpreter.{MirInterpreter}
 
 fn cfg_problems(function: MirFunction) -> text:
     # Every block id is unique and every branch target names an existing block.
@@ -74,6 +75,29 @@ fn lower_fn(src: text, target_name: text, inline_mode: i64) -> text:
                 result = result + "CFG_ERROR:" + problems + "\n"
             result = result + serialize_mir_function(function)
     result
+
+fn run_fn(src: text, entry_name: text, inline_mode: i64) -> (i64?, text?):
+    # Executes `entry_name` on the MIR interpreter, before (0) or after (1)
+    # the inline pass, so a split caller is checked by running it.
+    val filename = "divguard.spl"
+    val module = parse_full_frontend(src, filename, filename, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(filename)
+    val hir = hir_lowering.lower_module(module)
+    var mir_lowering = MirLowering.new_for_target(hir.symbols, mir_target_context_from("x86_64-unknown-linux-gnu", "unknown", "unknown", "llvm", -1))
+    var mir = mir_lowering.lower_module(hir)
+    if inline_mode == 1:
+        mir = inline_run_on_module(create_inline_pass(), mir)
+    var table: {text: MirFunction} = {}
+    var entry: MirFunction? = None
+    for function in mir.functions.values():
+        table[function.name] = function
+        if function.name == entry_name or function.name.ends_with("." + entry_name):
+            entry = Some(function)
+    if not entry.?:
+        return (None, Some("missing function"))
+    var interp = MirInterpreter.create()
+    interp.set_function_table(table)
+    interp.execute_function(entry.unwrap())
 
 fn count(haystack: text, needle: text) -> i64:
     haystack.split(needle).len() - 1
@@ -201,3 +225,56 @@ describe "integer div/mod guard keeps inlining and constant divisors cheap", tag
         expect(clean(local_mir)).to_equal(true)
         expect(count(local_mir, "\"Div\"")).to_equal(1)
         expect(count(local_mir, "rt_trap_div_zero")).to_equal(1)  # oracle: a reassigned local is not a constant
+        val branch_mir = lower_fn("fn bq(a: i64, c: bool) -> i64:\n    var d = 0\n    if c:\n        d = 8\n    a / d\n", "bq", 0)
+        expect(clean(branch_mir)).to_equal(true)
+        expect(count(branch_mir, "\"Div\"")).to_equal(1)
+        expect(count(branch_mir, "rt_trap_div_zero")).to_equal(1)  # oracle: a constant stored in another block proves nothing
+        val loop_mir = lower_fn("fn wq(a: i64) -> i64:\n    var d = 8\n    var t = 0\n    while t < 100:\n        t = t + a / d\n        d = d - 1\n    t\n", "wq", 0)
+        expect(clean(loop_mir)).to_equal(true)
+        expect(count(loop_mir, "\"Div\"")).to_equal(1)
+        expect(count(loop_mir, "rt_trap_div_zero")).to_equal(1)  # oracle: d reaches 0 on a later iteration
+
+    it "inlines an assert helper with its failure block intact":
+        # @req REQ-COMPILER-MIR-INLINE-010
+        step("Verify the guard whose else-target aborts is split the same way and keeps its message")
+        val src = "fn chk(a: i64) -> i64:\n    assert a >= 0\n    a * 2\n\nfn user(a: i64) -> i64:\n    chk(a) + 1\n"
+        val before = lower_fn(src, "user", 0)
+        expect(count(before, ".chk\"")).to_equal(1)
+        val after = lower_fn(src, "user", 1)
+        expect(clean(after)).to_equal(true)
+        expect(count(after, ".chk\"")).to_equal(0)
+        expect(count(after, "\"If\"")).to_equal(1)
+        expect(count(after, "rt_panic")).to_equal(1)
+        expect(count(after, "\"Abort\":\"assertion failed")).to_equal(1)
+        expect(count(after, "\"Mul\"")).to_equal(1)
+        expect(count(after, "\"Add\"")).to_equal(1)
+
+    it "runs split callers to the same results as the calls they replace":
+        # @req REQ-COMPILER-MIR-INLINE-011
+        step("Execute inlined MIR: loop body split, two calls in one block, a two-guard chain, an assert")
+        val src = SLOT_SRC + "fn mix(a: i64, b: i64, c: i64) -> i64:\n    (a / b) % c\n\nfn chk(a: i64) -> i64:\n    assert a >= 0\n    a * 2\n\nfn total(n: i64, cap: i64) -> i64:\n    var sum = 0\n    var i = 0\n    while i < n:\n        sum = sum + slot(i, cap)\n        i = i + 1\n    sum\n\nfn pair(a: i64, b: i64) -> i64:\n    slot(a, b) + slot(b, a)\n\nfn chain(a: i64, b: i64, c: i64) -> i64:\n    mix(a, b, c) + 1\n\nfn checked(a: i64) -> i64:\n    chk(a) + 1\n\nfn run_total() -> i64:\n    total(10, 7)\n\nfn run_total_zero() -> i64:\n    total(3, 0)\n\nfn run_pair() -> i64:\n    pair(7, 3)\n\nfn run_pair_zero() -> i64:\n    pair(7, 0)\n\nfn run_chain() -> i64:\n    chain(20, 3, 4)\n\nfn run_chain_zero() -> i64:\n    chain(20, 3, 0)\n\nfn run_checked() -> i64:\n    checked(5)\n\nfn run_checked_neg() -> i64:\n    checked(0 - 1)\n"
+        expect(count(lower_fn(src, "total", 1), ".slot\"")).to_equal(0)  # oracle: the executed callers really are inlined
+        expect(count(lower_fn(src, "pair", 1), ".slot\"")).to_equal(0)
+        expect(count(lower_fn(src, "chain", 1), ".mix\"")).to_equal(0)
+        expect(count(lower_fn(src, "checked", 1), ".chk\"")).to_equal(0)
+        for mode in [0, 1]:
+            val (total_val, total_err) = run_fn(src, "run_total", mode)
+            expect(total_err.is_some()).to_equal(false)
+            expect(total_val ?? -1).to_equal(24)
+            val (pair_val, pair_err) = run_fn(src, "run_pair", mode)
+            expect(pair_err.is_some()).to_equal(false)
+            expect(pair_val ?? -1).to_equal(4)
+            val (chain_val, chain_err) = run_fn(src, "run_chain", mode)
+            expect(chain_err.is_some()).to_equal(false)
+            expect(chain_val ?? -1).to_equal(3)
+            val (checked_val, checked_err) = run_fn(src, "run_checked", mode)
+            expect(checked_err.is_some()).to_equal(false)
+            expect(checked_val ?? -1).to_equal(11)
+            val (_tz, total_zero_err) = run_fn(src, "run_total_zero", mode)
+            expect(total_zero_err.is_some()).to_equal(true)
+            val (_pz, pair_zero_err) = run_fn(src, "run_pair_zero", mode)
+            expect(pair_zero_err.is_some()).to_equal(true)
+            val (_cz, chain_zero_err) = run_fn(src, "run_chain_zero", mode)
+            expect(chain_zero_err.is_some()).to_equal(true)
+            val (_cn, checked_neg_err) = run_fn(src, "run_checked_neg", mode)
+            expect(checked_neg_err.is_some()).to_equal(true)
