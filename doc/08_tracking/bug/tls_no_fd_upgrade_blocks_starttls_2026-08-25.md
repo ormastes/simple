@@ -118,3 +118,11 @@ Verification:
    verifier trusts (`check-llm-caret-infra-live.shs`). None is available here.
 3. The C twin was checked by review only, because this Windows host has no POSIX
    or OpenSSL headers.
+
+---
+
+## 2026-12-08 — ARM64 Linux P3 audit (a3-5)
+
+- Fixed `test/01_unit/lib/nogc_sync_mut/io/tls_upgrade_tcp_spec.spl` (`var addr = ""` declared before `unsafe(capabilities: [ffi])` block so `addr` stays in scope); verified `3/3 PASS` (`outcome=OK`) via `bin/local/simple test --mode=interpreter`.
+- Verified `test/01_unit/app/llm_caret/infra_mail_starttls_spec.spl`: `8/8 PASS` (`outcome=OK`), and `test/01_unit/app/llm_caret/infra_mail_timeout_spec.spl`: `3/3 PASS` (`outcome=OK`).
+- Status stays `open`: `infra_mail` 587/143 STARTTLS wiring and live trusted-certificate STARTTLS verification remain unimplemented/unrun.

@@ -413,3 +413,10 @@ Shard `doc/08_tracking/bug/db/unwired_extractions_audit_2026-08-11.sdn` updated 
   all UNRESOLVABLE; removing it means retiring that legacy package, not one
   file. `simple.sdn dependencies:`, mcpgdb Content-Length framing and the
   systemic orphan gate remain as listed above. Status stays `open`.
+
+---
+
+## 2026-12-08 — ARM64 Linux P3 audit (a3-5)
+
+- Released stale `fixing` claim row (`session=NONE`, `2026-11-09T23:46:56Z`) in `bug_fix_claims`; status remains `open`.
+- Checked `reloc_engine_spec.spl` on ARM64 Linux (`bin/local/simple --mode=interpreter`): exceeded 50s timeout (`rc=124`). Remaining umbrella items (`mcp_common.spl`, `simple.sdn dependencies:`, `mcpgdb` framing, orphan gate) stay open.
