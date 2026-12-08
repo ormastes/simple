@@ -145,6 +145,26 @@ fn abort_module_preserves_other_finished_function_and_successful_execution() {
 
 #[test]
 fn abort_registry_reset_discards_partial_builder_before_backing() {
+    let full_name = format!("{}::abort_registry_reset_child_only", module_path!());
+    let test_name = full_name.split_once("::").unwrap().1;
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test_name, "--ignored", "--nocapture", "--test-threads=1"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "child stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "child did not execute reset case"
+    );
+}
+
+#[test]
+#[ignore = "global registry reset; executed alone by abort_registry_reset_discards_partial_builder_before_backing"]
+fn abort_registry_reset_child_only() {
     unsafe {
         let module = rt_cranelift_new_module(b"reset".as_ptr() as i64, 5, NATIVE_TEST_TARGET);
         let (ctx, _) = partial_function(module, "reset_partial", true);

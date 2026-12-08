@@ -443,7 +443,7 @@ fn pushed_leaf_local(
     if !owned && !prim {
         return false;
     }
-    exprs.extend(array_read_exempt(&def.body, l, prim));
+    exprs.extend(array_read_exempt(&def.body, l, local.ty, prim));
     for leaf in leaves {
         if matches!(leaf.kind, HirExprKind::Local(i) if i == l) {
             exprs.insert(*leaf as *const HirExpr);
@@ -466,7 +466,7 @@ fn pushed_leaf_local(
 /// primitive. Those read the buffer or one element block in place and hand
 /// nothing out; any other mention (a bare `l[i]`, another method, a bare `l`)
 /// stays an escape for `local_escapes_except`.
-fn array_read_exempt(body: &[HirStmt], l: usize, prim_elems: bool) -> HashSet<*const HirExpr> {
+fn array_read_exempt(body: &[HirStmt], l: usize, local_ty: TypeId, prim_elems: bool) -> HashSet<*const HirExpr> {
     fn primitive(ty: TypeId) -> bool {
         matches!(
             ty,
@@ -487,7 +487,11 @@ fn array_read_exempt(body: &[HirStmt], l: usize, prim_elems: bool) -> HashSet<*c
     visit_exprs(body, &mut |e| match &e.kind {
         HirExprKind::MethodCall {
             receiver, method, args, ..
-        } if method == "len" && args.is_empty() && matches!(receiver.kind, HirExprKind::Local(i) if i == l) => {
+        } if method == "len"
+            && args.is_empty()
+            && receiver.ty == local_ty
+            && matches!(receiver.kind, HirExprKind::Local(i) if i == l) =>
+        {
             out.insert(&**receiver as *const HirExpr);
         }
         HirExprKind::FieldAccess { .. } if primitive(e.ty) => {
@@ -496,7 +500,8 @@ fn array_read_exempt(body: &[HirStmt], l: usize, prim_elems: bool) -> HashSet<*c
                 base = receiver;
             }
             if let HirExprKind::Index { receiver, index } = &base.kind {
-                if matches!(receiver.kind, HirExprKind::Local(i) if i == l)
+                if receiver.ty == local_ty
+                    && matches!(receiver.kind, HirExprKind::Local(i) if i == l)
                     && !super::array_move::expr_mentions_local(index, l)
                 {
                     out.insert(&**receiver as *const HirExpr);
@@ -508,6 +513,7 @@ fn array_read_exempt(body: &[HirStmt], l: usize, prim_elems: bool) -> HashSet<*c
         HirExprKind::Index { receiver, index }
             if prim_elems
                 && primitive(e.ty)
+                && receiver.ty == local_ty
                 && matches!(receiver.kind, HirExprKind::Local(i) if i == l)
                 && !super::array_move::expr_mentions_local(index, l) =>
         {
@@ -531,11 +537,16 @@ fn array_read_exempt(body: &[HirStmt], l: usize, prim_elems: bool) -> HashSet<*c
                 continue;
             };
             // A primitive element is copied into the loop variable.
-            if prim_elems && matches!(iterable.kind, HirExprKind::Local(i) if i == l) && *v != l {
+            if prim_elems
+                && iterable.ty == local_ty
+                && matches!(iterable.kind, HirExprKind::Local(i) if i == l)
+                && *v != l
+            {
                 out.insert(iterable as *const HirExpr);
                 continue;
             }
-            if matches!(iterable.kind, HirExprKind::Local(i) if i == l)
+            if iterable.ty == local_ty
+                && matches!(iterable.kind, HirExprKind::Local(i) if i == l)
                 && *v != l
                 && mentions_scalar_except(loop_body, *v, &HashSet::new())
                 && !local_escapes_except(loop_body, *v, &EscapeExempt::default())
@@ -1577,26 +1588,49 @@ pub(crate) fn compute_struct_return_releases(
                     // whether the elements are the array's alone.
                     let local_elem = array_elem(local.ty);
                     let mut push_exempt = HashSet::new();
-                    let array_owned = match (&v.kind, local_elem) {
-                        (HirExprKind::Call { .. }, Some((le, _)))
-                            if fresh_call_name(v, fresh_arrays).is_some() && array_elem(v.ty).map(|x| x.0) == Some(le) =>
-                        {
-                            array_elem(v.ty).map(|x| x.1)
+                    let array_owned = if super::array_move::is_module_init_function(&func.name) {
+                        None
+                    } else {
+                        match (&v.kind, local_elem) {
+                            (HirExprKind::Call { .. }, Some((le, _)))
+                                if fresh_call_name(v, fresh_arrays).is_some()
+                                    && array_elem(v.ty).map(|x| x.0) == Some(le) =>
+                            {
+                                array_elem(v.ty).map(|x| x.1)
+                            }
+                            // `var r: [S] = []` filled by `push`: owned only when every
+                            // push is a fresh block; otherwise the buffer alone.
+                            (HirExprKind::Array(elems), Some((le, value))) if elems.is_empty() => {
+                                let (recv, all_fresh) = push_receivers(
+                                    &func.body,
+                                    func.return_type == TypeId::VOID,
+                                    l,
+                                    le,
+                                    fresh,
+                                    push_chains,
+                                );
+                                push_exempt = recv;
+                                Some(value && all_fresh)
+                            }
+                            (HirExprKind::Array(elems), Some((le, value)))
+                                if !elems.is_empty() && array_elem(v.ty).map(|x| x.0) == Some(le) =>
+                            {
+                                Some(
+                                    value
+                                        && (0..elems.len())
+                                            .all(|i| array_element_owned(elems, i, le, fresh, &HashSet::new())),
+                                )
+                            }
+                            _ => None,
                         }
-                        // `var r: [S] = []` filled by `push`: owned only when every
-                        // push is a fresh block; otherwise the buffer alone.
-                        (HirExprKind::Array(elems), Some((le, value))) if elems.is_empty() => {
-                            let (recv, all_fresh) = push_receivers(&func.body, func.return_type == TypeId::VOID, l, le, fresh, push_chains);
-                            push_exempt = recv;
-                            Some(value && all_fresh)
-                        }
-                        (HirExprKind::Array(elems), Some((le, value))) if !elems.is_empty() && array_elem(v.ty).map(|x| x.0) == Some(le) => {
-                            Some(value && (0..elems.len()).all(|i| array_element_owned(elems, i, le, fresh, &HashSet::new())))
-                        }
-                        _ => None,
                     };
                     if let Some(owned) = array_owned {
-                        let mut exempt = array_read_exempt(&func.body, l, local_elem.is_some_and(|(le, _)| release_primitive_elem(le)));
+                        let mut exempt = array_read_exempt(
+                            &func.body,
+                            l,
+                            local.ty,
+                            local_elem.is_some_and(|(le, _)| release_primitive_elem(le)),
+                        );
                         exempt.extend(push_exempt);
                         let ex = EscapeExempt {
                             exprs: exempt,

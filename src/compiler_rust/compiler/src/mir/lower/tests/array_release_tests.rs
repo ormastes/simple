@@ -187,7 +187,9 @@ fn keeps_type_annotated_locals_that_escape() {
     keeps("", "        val a: [i64] = [i, i]\n        acc = acc + keep_global(a)\n");
     keeps("", "        val a: [i64] = [i, i]\n        val h = Holder(xs: a, n: 1)\n        acc = acc + h.n\n");
     keeps("", "        val a: [i64] = [i, i]\n        val b = a\n        acc = acc + b[0]\n");
-    keeps("", "        val a: [f64] = [1.5, 2.5]\n        acc = acc + a.len()\n");
+    // `[u64]` is not on the release allowlist, `[i64]?` is optional, and `[u32]`
+    // initialized from `[i64]` is an element-type mismatch.
+    keeps("    val u: u64 = 1\n", "        val a: [u64] = [u, u]\n        acc = acc + a.len()\n");
     keeps("", "        val a: [i64]? = [i, i]\n        if a.is_some():\n            acc = acc + 1\n");
     keeps("", "        val a: [u32] = [i, i]\n        acc = acc + a.len()\n");
     // A dead `var` source hands its buffer over (no copy): lowering stores
@@ -463,12 +465,12 @@ fn group_a_packed_for_and_overloaded_fresh_call() {
     assert!(frees == 0 || frees == 2, "{overloaded}: {frees}");
 }
 
-/// Float and u64 elements are heap-boxed; a shallow free would leak the
-/// boxes, so those arrays are not on the allowlist (unified plan, S1
-/// condition 4).
+/// `f32` and `u64` element arrays are not on the release allowlist; packed
+/// `[f64]` literals (`rt_array_new_with_cap_f64`, no heap-boxed elements) are
+/// released buffer-only alongside `[i64]`.
 #[test]
 fn keeps_float_and_u64_element_arrays() {
-    keeps("", "        val a = [1.5, 2.5]\n        if a[0] > 1.0:\n            acc = acc + 1\n");
+    releases("", "        val a = [1.5, 2.5]\n        if a[0] > 1.0:\n            acc = acc + 1\n");
     keeps("    val h: f32 = 1.5\n", "        val a = [h, h]\n        if a[0] > 1.0:\n            acc = acc + 1\n");
     keeps("    val u: u64 = 1\n", "        val a = [u, u]\n        if a[0] > 0:\n            acc = acc + 1\n");
     // Control: the same shape with i64 elements is released.
@@ -501,12 +503,22 @@ fn function_level_release_follows_the_tail_value() {
 
 // ---- lane gate -------------------------------------------------------------
 
-/// Only the in-process JIT lane releases; native-build / AOT lowering keeps
-/// today's behaviour.
+/// Only the in-process JIT lane runs the `array_move.rs` S1/S2 borrowing
+/// release; `lower_to_mir` keeps borrowing-callee shapes unfreed, and
+/// `lower_to_mir_sandbox` emits no array release at all.
 #[test]
 fn default_lowering_emits_no_release() {
-    let src = loop_fn("", "        val a = [i, i + 1, i + 2]\n        acc = acc + a[1]\n");
-    assert_eq!(frees_in(&lower(&src, false), "f"), 0);
+    let borrow_src = loop_fn("", "        val a = [i, i + 1, i + 2]\n        acc = acc + take_len(a)\n");
+    assert_eq!(frees_in(&lower(&borrow_src, false), "f"), 0);
+    assert_eq!(frees_in(&lower(&borrow_src, true), "f"), 1);
+
+    let lit_src = loop_fn("", "        val a = [i, i + 1, i + 2]\n        acc = acc + a[1]\n");
+    let lit_full = format!("{PRELUDE}{lit_src}");
+    let mut parser = Parser::new(&lit_full);
+    let ast = parser.parse().expect("parse failed");
+    let hir_module = hir::lower(&ast).expect("hir lower failed");
+    let sandbox_mir = crate::mir::lower::lower_to_mir_sandbox(&hir_module).expect("sandbox lower");
+    assert_eq!(frees_in(&sandbox_mir, "f"), 0);
 }
 
 // ---- negative: every escape form of the design's section 2.5 -----------------
@@ -1086,9 +1098,10 @@ fn s3_keeps_result_the_caller_hands_on() {
 fn s3_fresh_result_is_not_released_off_the_jit_lane() {
     let source = format!(
         "{S3_DEFS}{}",
-        loop_fn("", "        val a = mk(i)\n        acc = acc + a[1]\n")
+        loop_fn("", "        val a = mk(i)\n        acc = acc + take_len(a)\n")
     );
     assert_eq!(frees_in(&lower(&source, false), "f"), 0);
+    assert_eq!(frees_in(&lower(&source, true), "f"), 1);
 }
 
 /// Only a DIRECT call result is fresh to the lowering: the result of a call
