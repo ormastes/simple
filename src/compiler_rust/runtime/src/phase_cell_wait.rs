@@ -160,6 +160,7 @@ mod imp {
     mod win {
         use std::ffi::c_void;
         use std::sync::OnceLock;
+        use std::sync::atomic::{fence, AtomicU32, Ordering};
         use windows_sys::Win32::Foundation::{GetLastError, BOOL, ERROR_TIMEOUT, HMODULE};
         use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 
