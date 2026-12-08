@@ -19,6 +19,8 @@ val params = parse_multipart(body, boundary ?? "")
 """
 
 use nogc_sync_mut.http.url.{url_decode}
+use std.nogc_sync_mut.io.external_text_io.{io_legacy_utf8}
+use std.nogc_sync_mut.http_server.handler.{MultipartPart, parse_multipart_bytes}
 
 # ============================================================================
 # URL-Encoded Form Parsing
@@ -208,22 +210,22 @@ fn parse_multipart_part(part: text) -> MultipartField:
     MultipartField(name: name, value: value, filename: filename, content_type: ct)
 
 fn extract_header_param(header: text, param_name: text) -> text:
-    """Extract a named parameter from a header value.
+    """Extract a named parameter from a header value at semicolon boundaries.
 
-    e.g., extract_header_param('form-data; name="field"', "name") -> "field"
+    e.g., extract_header_param('form-data; filename="a.jpg"; name="field"', "name") -> "field"
     """
-    val search = "{param_name}=\""
-    val pos = header.index_of(search)
-    if pos < 0:
-        return ""
-
-    val start = pos + search.len()
-    val rest = header[start:]
-    val end_quote = rest.index_of("\"")
-    if end_quote < 0:
-        return rest
-
-    rest[0:end_quote]
+    val target = param_name.to_lower()
+    for seg in header.split(";"):
+        val trimmed = seg.trim()
+        val eq_pos = trimmed.index_of("=")
+        if eq_pos > 0:
+            val key = trimmed.slice(0, eq_pos).trim().to_lower()
+            if key == target:
+                var value = trimmed.slice(eq_pos + 1, trimmed.byte_len()).trim()
+                if value.byte_len() >= 2 and value.starts_with("\"") and value.ends_with("\""):
+                    value = value.slice(1, value.byte_len() - 1)
+                return value
+    ""
 
 # ============================================================================
 # Auto-parse request body
@@ -251,3 +253,123 @@ fn parse_request_body(body: text, content_type: text) -> Dict<text, text>:
                 {}
         _:
             {}
+
+# ============================================================================
+# UTF-8 Safe URL-Encoded & Binary [u8] Multipart Parsing
+# ============================================================================
+
+fn _fp_hex_val(b: i64) -> i64:
+    if b >= 48 and b <= 57: return b - 48
+    if b >= 65 and b <= 70: return b - 55
+    if b >= 97 and b <= 102: return b - 87
+    -1
+
+fn url_decode_utf8(encoded: text) -> text:
+    """Percent-decode a URL/form component preserving multi-byte UTF-8."""
+    if encoded == "":
+        return ""
+    val bs = encoded.bytes()
+    var out: [u8] = []
+    var i: i64 = 0
+    val n = bs.len()
+    while i < n:
+        val b = bs[i] as i64
+        if b == 43:
+            out.push(32u8)
+            i = i + 1
+        elif b == 37 and i + 2 < n:
+            val h1 = _fp_hex_val(bs[i + 1] as i64)
+            val h2 = _fp_hex_val(bs[i + 2] as i64)
+            if h1 >= 0 and h2 >= 0:
+                out.push(((h1 << 4) | h2).to_u8())
+                i = i + 3
+            else:
+                out.push(bs[i])
+                i = i + 1
+        else:
+            out.push(bs[i])
+            i = i + 1
+    if out.len() == 0:
+        return ""
+    match io_legacy_utf8(out):
+        Ok(decoded): decoded
+        Err(_): ""
+
+fn parse_url_encoded_utf8(body: text) -> Dict<text, text>:
+    """Parse application/x-www-form-urlencoded body using UTF-8 percent-decoding."""
+    var result: Dict<text, text> = {}
+    if body.trim() == "":
+        return result
+    for part in body.split("&"):
+        if part == "":
+            continue
+        val eq_pos = part.index_of("=")
+        if eq_pos >= 0:
+            val key = url_decode_utf8(part.slice(0, eq_pos))
+            val value = url_decode_utf8(part.slice(eq_pos + 1, part.byte_len()))
+            if key != "":
+                result[key] = value
+        else:
+            val key = url_decode_utf8(part)
+            if key != "":
+                result[key] = ""
+    result
+
+class BinaryMultipartField:
+    """Binary-safe multipart/form-data field holding either text or file bytes."""
+    name: text
+    filename: text
+    content_type: text
+    text_value: text
+    bytes_value: [u8]
+    is_file: bool
+
+val DEFAULT_MAX_MULTIPART_BYTES: i64 = 10485760
+
+fn parse_multipart_form_bytes(
+    content_type: text, body: [u8], max_bytes: i64
+) -> Result<[BinaryMultipartField], text>:
+    """Parse binary-safe multipart/form-data request bytes using std.nogc_sync_mut.http_server.handler."""
+    val cap = if max_bytes > 0: max_bytes else: DEFAULT_MAX_MULTIPART_BYTES
+    if body.len() > cap:
+        return Err("PayloadTooLarge")
+    if extract_boundary(content_type).is_none():
+        return Err("MissingBoundary")
+    val parsed = match parse_multipart_bytes(body, content_type):
+        Ok(parts): parts
+        Err(msg): return Err("MalformedMultipart:{msg}")
+
+    var fields: [BinaryMultipartField] = []
+    for part in parsed:
+        val p: MultipartPart = part
+        if p.name == "":
+            continue
+        val is_file = p.filename != ""
+        var txt_val = ""
+        if not is_file and p.data.len() > 0:
+            match io_legacy_utf8(p.data):
+                Ok(s): txt_val = s
+                Err(_): return Err("InvalidUtf8Field")
+        val ct = if p.content_type != "": p.content_type else: "application/octet-stream"
+        fields.push(BinaryMultipartField(
+            name: p.name,
+            filename: p.filename,
+            content_type: ct,
+            text_value: txt_val,
+            bytes_value: p.data,
+            is_file: is_file
+        ))
+    Ok(fields)
+
+fn binary_multipart_text(fields: [BinaryMultipartField], name: text) -> text:
+    for f in fields:
+        if f.name == name and not f.is_file:
+            return f.text_value
+    ""
+
+fn binary_multipart_files(fields: [BinaryMultipartField], name: text) -> [[u8]]:
+    var out: [[u8]] = []
+    for f in fields:
+        if f.name == name and f.is_file:
+            out.push(f.bytes_value)
+    out
