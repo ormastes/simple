@@ -1,0 +1,159 @@
+"""
+## Purpose and audience
+Unit specification verifying the unified Simple Browser GUI theme authority (`gui_theme_v1.spl`), headless shell compositor palette switching (`interactive_shell.spl`), `render_adapter.spl` themed HTML/metadata emission, hosted worker theme wire handshake, and live `@media (prefers-color-scheme)` + `@media (prefers-reduced-motion)` pixel output in `browser_engine`.
+
+## Operator workflow
+Run `SIMPLE_LIB=src bin/simple test test/01_unit/app/browser/browser_gui_theme_media_spec.spl --mode=interpreter`.
+
+## Compatibility and limitations
+Uses a small `24x16` pixel viewport when exercising `render_html_to_pixel_array` so cascade+paint completes comfortably within the interpreter step budget.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use app.ui.render.types.{RenderConfig}
+use app.browser.browser_types.{
+    BrowserFlag, BrowserFrameRevision, BrowserViewportExtent, BrowserPixelSize,
+    BrowserShellConfig, BrowserBackendPreference, BrowserPortNumber
+}
+use app.browser.gui_theme_v1.{
+    resolve_browser_gui_theme_v1,
+    apply_browser_gui_theme_to_engine_and_wm_v1,
+    verify_browser_worker_theme_wire_v1
+}
+use app.browser.interactive_shell.{BrowserShellSession}
+use app.browser.render_adapter.{render_browser_html_chrome_only}
+use common.ui.wm_chrome_theme.{active_wm_theme_snapshot_present, active_wm_theme_snapshot_unchecked}
+use os.hosted.hosted_theme_runtime.{hosted_theme_ready_payload_matches}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
+    simple_web_configure_media_preferences,
+    simple_web_current_media_preferences
+}
+use std.gc_async_mut.gpu.browser_engine.browser_renderer.{render_html_to_pixel_array}
+
+fn _make_shell_cfg(theme_id: text, reduced: BrowserFlag) -> BrowserShellConfig:
+    BrowserShellConfig(
+        initial_url: "simple://home",
+        backend_preference: BrowserBackendPreference.Cpu,
+        bookmarks_file: "",
+        export_bookmarks_json: "",
+        import_bookmarks_json: "",
+        ui_access_port: BrowserPortNumber(value: 0),
+        open_window: BrowserFlag.Off,
+        theme_id: theme_id,
+        reduced_motion: reduced
+    )
+
+describe "Simple Browser GUI theme authority and CSS media queries":
+
+    it "resolves all four canonical GUI themes above WCAG AA contrast floor with distinct palettes":
+        step("Resolve aetheric_dark, fluid_dark, fluid_light, and aqua_light profiles")
+        val aetheric = resolve_browser_gui_theme_v1("aetheric_dark", BrowserFlag.Off)
+        val fdark = resolve_browser_gui_theme_v1("fluid_dark", BrowserFlag.Off)
+        val flight = resolve_browser_gui_theme_v1("fluid_light", BrowserFlag.Off)
+        val aqua = resolve_browser_gui_theme_v1("aqua_light", BrowserFlag.On)
+
+        expect(aetheric.theme_id).to_equal("aetheric_dark")
+        expect(aetheric.color_scheme).to_equal("dark")
+        expect(aetheric.contrast_milli.value).to_be_greater_than(4499)
+
+        expect(fdark.theme_id).to_equal("fluid_dark")
+        expect(fdark.color_scheme).to_equal("dark")
+        expect(fdark.contrast_milli.value).to_be_greater_than(4499)
+
+        expect(flight.theme_id).to_equal("fluid_light")
+        expect(flight.color_scheme).to_equal("light")
+        expect(flight.contrast_milli.value).to_be_greater_than(4499)
+
+        expect(aqua.theme_id).to_equal("aqua_light")
+        expect(aqua.color_scheme).to_equal("light")
+        expect(aqua.contrast_milli.value).to_be_greater_than(4499)
+
+        expect(aetheric.chrome_palette.chrome_bg.value == flight.chrome_palette.chrome_bg.value).to_be(false)
+        expect(flight.chrome_palette.chrome_bg.value == aqua.chrome_palette.chrome_bg.value).to_be(false)
+        expect(flight.root_theme_attrs).to_contain("data-wm-theme=\"fluid_light\"")
+        expect(flight.root_theme_attrs).to_contain("data-color-scheme=\"light\"")
+
+    it "synchronizes WM snapshot state and worker theme wire handshake with tamper rejection":
+        step("Apply fluid_light to engine and WM, then verify worker theme ready wire handshake")
+        val _aqua_after_dark = resolve_browser_gui_theme_v1("aqua_light", BrowserFlag.Off)
+        val _apply_dark_first = apply_browser_gui_theme_to_engine_and_wm_v1("aetheric_dark", BrowserFlag.Off, BrowserFlag.On)
+        val aqua_fresh = resolve_browser_gui_theme_v1("aqua_light", BrowserFlag.Off)
+        expect(aqua_fresh.snapshot.background_rgba).to_equal(0xFF5A7FB5u32)
+
+        val _reset_wm = apply_browser_gui_theme_to_engine_and_wm_v1("fluid_light", BrowserFlag.On, BrowserFlag.On)
+        val prof = resolve_browser_gui_theme_v1("fluid_light", BrowserFlag.On)
+        expect(active_wm_theme_snapshot_present()).to_be(true)
+        expect(active_wm_theme_snapshot_unchecked().id).to_equal("fluid_light")
+        expect(simple_web_current_media_preferences()).to_equal("light|reduce")
+
+        val rev = BrowserFrameRevision(value: 7)
+        val wire_res = verify_browser_worker_theme_wire_v1(rev, prof)
+        match wire_res:
+            case Ok(ready_payload):
+                expect(ready_payload).to_contain("hosted-theme-ready-v1")
+                expect(hosted_theme_ready_payload_matches(rev.value, "tampered-wire", ready_payload)).to_be(false)
+            case Err(reason):
+                expect(reason).to_equal("unexpected_err")
+
+    it "paints distinct interactive_shell toolbar pixels and themed render_adapter HTML across themes":
+        step("Create headless interactive shells for fluid_light and aetheric_dark and inspect toolbar pixels")
+        val extent = BrowserViewportExtent(
+            width: BrowserPixelSize(value: 160),
+            height: BrowserPixelSize(value: 100)
+        )
+        var light_shell = BrowserShellSession.create_headless(_make_shell_cfg("fluid_light", BrowserFlag.Off), extent).unwrap()
+        var dark_shell = BrowserShellSession.create_headless(_make_shell_cfg("aetheric_dark", BrowserFlag.Off), extent).unwrap()
+        val light_frame = light_shell.render_current_frame()
+        val dark_frame = dark_shell.render_current_frame()
+        val toolbar_idx: i64 = (5 * 160 + 5).to_i64()
+        expect(light_frame.pixels.len()).to_equal((160 * 100).to_i64())
+        expect(dark_frame.pixels.len()).to_equal((160 * 100).to_i64())
+        expect(light_frame.pixels[toolbar_idx] == dark_frame.pixels[toolbar_idx]).to_be(false)
+
+        step("Verify render_browser_html_chrome_only emits root theme attrs on <html>, dark/light content vars, and preserves reduced-motion")
+        val _keep_red = simple_web_configure_media_preferences("dark", "reduce")
+        var cfg = RenderConfig.html_export()
+        cfg.theme = "aqua_light"
+        val res = render_browser_html_chrome_only(cfg)
+        expect(res.html_output).to_contain("<html lang=\"en\" data-wm-theme=\"aqua_light\"")
+        expect(res.html_output).to_contain("--browser-content-fg:")
+        expect(simple_web_current_media_preferences()).to_equal("light|reduce")
+        expect(res.metadata["theme_id"]).to_equal("aqua_light")
+        expect(res.metadata["color_scheme"]).to_equal("light")
+        expect(res.metadata["material_sha256"].byte_len()).to_equal(64)
+
+    it "flips real browser_engine pixels under @media (prefers-color-scheme) and (prefers-reduced-motion) even through fast DrawIR cache":
+        step("Render flow-text HTML containing @media (prefers-color-scheme: dark) and (prefers-reduced-motion: reduce) at 24x16")
+        val html = r"""<!DOCTYPE html>
+<html>
+<head>
+<style>
+html, body { margin: 0; padding: 0; background-color: rgb(250, 250, 250); }
+.box { width: 24px; height: 16px; background-color: rgb(220, 220, 220); color: rgb(220, 220, 220); }
+@media (prefers-color-scheme: dark) {
+  .box { background-color: rgb(12, 24, 48); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .box { border-top: 6px solid rgb(200, 40, 40); }
+}
+</style>
+</head>
+<body><div class="box">x</div></body>
+</html>"""
+
+        val _m1 = simple_web_configure_media_preferences("light", "no-preference")
+        val light_px = render_html_to_pixel_array(html, 24, 16)
+        val _m2 = simple_web_configure_media_preferences("dark", "no-preference")
+        val dark_px = render_html_to_pixel_array(html, 24, 16)
+        val _m3 = simple_web_configure_media_preferences("dark", "reduce")
+        val reduced_px = render_html_to_pixel_array(html, 24, 16)
+        val _reset = simple_web_configure_media_preferences("light", "no-preference")
+
+        expect(light_px.len()).to_equal(24 * 16)
+        expect(dark_px.len()).to_equal(24 * 16)
+        expect(reduced_px.len()).to_equal(24 * 16)
+        val probe_body_idx: i64 = (10 * 24 + 10).to_i64()
+        val probe_border_idx: i64 = (2 * 24 + 10).to_i64()
+        expect(light_px[probe_body_idx] == dark_px[probe_body_idx]).to_be(false)
+        expect(dark_px[probe_border_idx] == reduced_px[probe_border_idx]).to_be(false)

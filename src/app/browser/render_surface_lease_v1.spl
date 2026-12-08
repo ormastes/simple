@@ -1,0 +1,320 @@
+# Browser Render Surface Lease, Renderer Worker Heartbeat Supervisor & M0 Probes (BPWC-W1)
+#
+# Owns:
+#   - Double-buffered generation-tagged `RenderSurfaceLeaseV1` (front/back isolation,
+#     explicit acquire/commit/revoke lifecycle with zero dangling pointers on crash).
+#   - `BrowserRendererSupervisorV1` per-tab renderer worker health & `500 ms`
+#     heartbeat watchdog (3 consecutive misses = `1500 ms` -> `CRASH_WORKER_HUNG`),
+#     plus tab kill + respawn preserving live sibling tabs and service broker.
+#   - `sync_worker_theme` wiring `BrowserGuiThemeProfileV1` through
+#     `verify_browser_worker_theme_wire_v1` (`hosted-theme-init-v1` / `-ready-v1`).
+#   - Concrete M0 negative-control probes (`probe_m0_wrong_screenshot_oracle_v1`,
+#     `probe_m0_broken_click_oracle_v1`) returning canonical oracle tags.
+
+use app.browser.browser_types.{
+    BrowserFlag, BrowserFrameRevision, BrowserTimeMillis,
+    BrowserViewportExtent, BrowserCoord
+}
+use app.browser.gui_theme_v1.{
+    BrowserGuiThemeProfileV1, resolve_browser_gui_theme_v1,
+    verify_browser_worker_theme_wire_v1
+}
+use std.common.crypto.sha256.{sha256_text}
+
+pub val BROWSER_HEARTBEAT_INTERVAL_MS_V1: i64 = 500
+pub val BROWSER_HEARTBEAT_MAX_MISSES_V1: i64 = 3
+pub val BROWSER_HEARTBEAT_HUNG_MS_V1: i64 = 1500
+
+pub enum BrowserWorkerStatusV1:
+    Idle
+    Ready
+    Hung
+    Restarting
+    Revoked
+
+pub struct RenderSurfaceLeaseV1:
+    lease_id: text
+    tab_id: text
+    extent: BrowserViewportExtent
+    front_generation: BrowserFrameRevision
+    back_generation: BrowserFrameRevision
+    back_acquired: BrowserFlag
+    revoked: BrowserFlag
+    front_pixels: [u32]
+    back_pixels: [u32]
+    front_digest_hex: text
+
+fn _hash_pixels_hex(pixels: [u32]) -> text:
+    var parts: [text] = []
+    var i: i64 = 0
+    while i < pixels.len():
+        parts.push("{pixels[i]}")
+        i = i + 1
+    sha256_text(parts.join(","))
+
+impl RenderSurfaceLeaseV1:
+    @allow(primitive_api)  # ARGB initial fill pixel for newly leased surface buffer
+    static fn create(lease_id: text, tab_id: text, extent: BrowserViewportExtent, initial_argb: u32) -> RenderSurfaceLeaseV1:
+        val count = (extent.width.value * extent.height.value).to_i64()
+        val bounded = if count <= 0: 0 elif count > 8294400: 8294400 else: count
+        var init_front: [u32] = []
+        var i: i64 = 0
+        while i < bounded:
+            init_front.push(initial_argb)
+            i = i + 1
+        val digest = _hash_pixels_hex(init_front)
+        RenderSurfaceLeaseV1(
+            lease_id: lease_id,
+            tab_id: tab_id,
+            extent: extent,
+            front_generation: BrowserFrameRevision(value: 1),
+            back_generation: BrowserFrameRevision(value: 1),
+            back_acquired: BrowserFlag.Off,
+            revoked: BrowserFlag.Off,
+            front_pixels: init_front,
+            back_pixels: [],
+            front_digest_hex: digest
+        )
+
+    fn is_revoked() -> BrowserFlag:
+        self.revoked
+
+    me acquire_back_lease() -> Result<BrowserFrameRevision, text>:
+        if self.revoked == BrowserFlag.On:
+            return Err("surface-lease-revoked")
+        if self.back_acquired == BrowserFlag.On:
+            return Err("back-lease-already-active")
+        self.back_generation = BrowserFrameRevision(value: self.front_generation.value + 1)
+        self.back_pixels = []
+        var i: i64 = 0
+        while i < self.front_pixels.len():
+            self.back_pixels.push(self.front_pixels[i])
+            i = i + 1
+        self.back_acquired = BrowserFlag.On
+        Ok(self.back_generation)
+
+    @allow(primitive_api)  # Indexed back-buffer pixel write during active lease
+    me write_back_pixel(lease_gen: BrowserFrameRevision, index: i64, argb: u32) -> Result<text, text>:
+        if self.revoked == BrowserFlag.On:
+            return Err("surface-lease-revoked")
+        if self.back_acquired == BrowserFlag.Off:
+            return Err("back-lease-not-acquired")
+        if lease_gen.value != self.back_generation.value:
+            return Err("stale-back-generation")
+        if index < 0 or index >= self.back_pixels.len():
+            return Err("back-pixel-out-of-bounds")
+        self.back_pixels[index] = argb
+        Ok("ok")
+
+    me commit_back_lease(lease_gen: BrowserFrameRevision) -> Result<BrowserFrameRevision, text>:
+        if self.revoked == BrowserFlag.On:
+            return Err("surface-lease-revoked")
+        if self.back_acquired == BrowserFlag.Off or lease_gen.value != self.back_generation.value:
+            return Err("stale-or-unacquired-back-lease")
+        self.front_pixels = self.back_pixels
+        self.back_pixels = []
+        self.front_generation = lease_gen
+        self.front_digest_hex = _hash_pixels_hex(self.front_pixels)
+        self.back_acquired = BrowserFlag.Off
+        Ok(self.front_generation)
+
+    me revoke_lease():
+        self.revoked = BrowserFlag.On
+        self.back_acquired = BrowserFlag.Off
+        self.front_pixels = []
+        self.back_pixels = []
+        self.front_digest_hex = ""
+
+    fn read_front_pixels() -> [u32]:
+        if self.revoked == BrowserFlag.On:
+            return []
+        self.front_pixels
+
+pub struct BrowserWorkerSlotV1:
+    tab_id: text
+    worker_pid: BrowserFrameRevision
+    restart_count: BrowserFrameRevision
+    status: BrowserWorkerStatusV1
+    last_heartbeat_ms: BrowserTimeMillis
+    theme_id: text
+    theme_ready_payload: text
+    surface: RenderSurfaceLeaseV1
+
+pub struct BrowserWorkerRecoveryReceiptV1:
+    tab_id: text
+    broker_alive: BrowserFlag
+    sibling_tabs_preserved: BrowserFrameRevision
+    new_worker_pid: BrowserFrameRevision
+    restart_count: BrowserFrameRevision
+    previous_lease_revoked: BrowserFlag
+    theme_ready_synced: BrowserFlag
+    outcome: text
+
+pub struct BrowserRendererSupervisorV1:
+    broker_alive: BrowserFlag
+    next_pid_seq: BrowserFrameRevision
+    slots: [BrowserWorkerSlotV1]
+
+impl BrowserRendererSupervisorV1:
+    static fn create() -> BrowserRendererSupervisorV1:
+        BrowserRendererSupervisorV1(
+            broker_alive: BrowserFlag.On,
+            next_pid_seq: BrowserFrameRevision(value: 1000),
+            slots: []
+        )
+
+    me spawn_tab_worker(
+        tab_id: text,
+        extent: BrowserViewportExtent,
+        now_ms: BrowserTimeMillis,
+        theme_id: text
+    ) -> Result<BrowserWorkerSlotV1, text>:
+        val profile = resolve_browser_gui_theme_v1(theme_id, BrowserFlag.Off)
+        val pid = BrowserFrameRevision(value: self.next_pid_seq.value + 1)
+        self.next_pid_seq = pid
+        val lease_id = "lease-{tab_id}-p{pid.value}"
+        val surface = RenderSurfaceLeaseV1.create(
+            lease_id, tab_id, extent, profile.chrome_palette.content_fallback_bg.value
+        )
+        val wire_res = verify_browser_worker_theme_wire_v1(pid, profile)?
+        val slot = BrowserWorkerSlotV1(
+            tab_id: tab_id,
+            worker_pid: pid,
+            restart_count: BrowserFrameRevision(value: 0),
+            status: BrowserWorkerStatusV1.Ready,
+            last_heartbeat_ms: now_ms,
+            theme_id: profile.theme_id,
+            theme_ready_payload: wire_res,
+            surface: surface
+        )
+        self.slots.push(slot)
+        Ok(slot)
+
+    fn _find_slot_index(tab_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.slots.len():
+            if self.slots[i].tab_id == tab_id:
+                return i
+            i = i + 1
+        -1
+
+    me record_heartbeat(tab_id: text, now_ms: BrowserTimeMillis) -> Result<text, text>:
+        val idx = self._find_slot_index(tab_id)
+        if idx < 0:
+            return Err("unknown-tab")
+        var slot = self.slots[idx]
+        if slot.status == BrowserWorkerStatusV1.Revoked:
+            return Err("worker-revoked")
+        slot.last_heartbeat_ms = now_ms
+        slot.status = BrowserWorkerStatusV1.Ready
+        self.slots[idx] = slot
+        Ok("READY")
+
+    me advance_clock_and_check(tab_id: text, now_ms: BrowserTimeMillis) -> text:
+        val idx = self._find_slot_index(tab_id)
+        if idx < 0:
+            return "ERR_UNKNOWN_TAB"
+        var slot = self.slots[idx]
+        val elapsed = now_ms.value - slot.last_heartbeat_ms.value
+        if elapsed >= BROWSER_HEARTBEAT_HUNG_MS_V1:
+            slot.status = BrowserWorkerStatusV1.Hung
+            self.slots[idx] = slot
+            return "CRASH_WORKER_HUNG"
+        "OK"
+
+    me kill_and_respawn_tab(tab_id: text, now_ms: BrowserTimeMillis) -> BrowserWorkerRecoveryReceiptV1:
+        val idx = self._find_slot_index(tab_id)
+        if idx < 0 or self.broker_alive == BrowserFlag.Off:
+            return BrowserWorkerRecoveryReceiptV1(
+                tab_id: tab_id,
+                broker_alive: self.broker_alive,
+                sibling_tabs_preserved: BrowserFrameRevision(value: 0),
+                new_worker_pid: BrowserFrameRevision(value: 0),
+                restart_count: BrowserFrameRevision(value: 0),
+                previous_lease_revoked: BrowserFlag.Off,
+                theme_ready_synced: BrowserFlag.Off,
+                outcome: "FAIL_CRASH_RECOVERY"
+            )
+        var old_slot = self.slots[idx]
+        var old_surface = old_slot.surface
+        old_surface.revoke_lease()
+        val prev_revoked = old_surface.is_revoked()
+        val new_pid = BrowserFrameRevision(value: self.next_pid_seq.value + 1)
+        self.next_pid_seq = new_pid
+        val restarts = BrowserFrameRevision(value: old_slot.restart_count.value + 1)
+        val profile = resolve_browser_gui_theme_v1(old_slot.theme_id, BrowserFlag.Off)
+        val wire_res = verify_browser_worker_theme_wire_v1(new_pid, profile)
+        var synced = BrowserFlag.Off
+        var ready_payload = ""
+        match wire_res:
+            case Ok(payload):
+                synced = BrowserFlag.On
+                ready_payload = payload
+            case Err(_):
+                synced = BrowserFlag.Off
+        val new_surface = RenderSurfaceLeaseV1.create(
+            "lease-{tab_id}-p{new_pid.value}",
+            tab_id,
+            old_slot.surface.extent,
+            profile.chrome_palette.content_fallback_bg.value
+        )
+        self.slots[idx] = BrowserWorkerSlotV1(
+            tab_id: tab_id,
+            worker_pid: new_pid,
+            restart_count: restarts,
+            status: BrowserWorkerStatusV1.Ready,
+            last_heartbeat_ms: now_ms,
+            theme_id: profile.theme_id,
+            theme_ready_payload: ready_payload,
+            surface: new_surface
+        )
+        var siblings: i64 = 0
+        var i: i64 = 0
+        while i < self.slots.len():
+            if i != idx and self.slots[i].status == BrowserWorkerStatusV1.Ready:
+                siblings = siblings + 1
+            i = i + 1
+        BrowserWorkerRecoveryReceiptV1(
+            tab_id: tab_id,
+            broker_alive: self.broker_alive,
+            sibling_tabs_preserved: BrowserFrameRevision(value: siblings),
+            new_worker_pid: new_pid,
+            restart_count: restarts,
+            previous_lease_revoked: prev_revoked,
+            theme_ready_synced: synced,
+            outcome: if prev_revoked == BrowserFlag.On and synced == BrowserFlag.On: "PASS" else: "FAIL_CRASH_RECOVERY"
+        )
+
+    me sync_worker_theme(tab_id: text, theme_id: text, reduced_motion: BrowserFlag) -> Result<text, text>:
+        val idx = self._find_slot_index(tab_id)
+        if idx < 0:
+            return Err("unknown-tab")
+        var slot = self.slots[idx]
+        val profile = resolve_browser_gui_theme_v1(theme_id, reduced_motion)
+        val payload = verify_browser_worker_theme_wire_v1(slot.worker_pid, profile)?
+        slot.theme_id = profile.theme_id
+        slot.theme_ready_payload = payload
+        self.slots[idx] = slot
+        Ok(payload)
+
+# M0 negative-control probe 1: wrong screenshot must trip `pixel_region_oracle`
+pub fn probe_m0_wrong_screenshot_oracle_v1(expected_pixels: [u32], actual_pixels: [u32]) -> text:
+    if expected_pixels.len() != actual_pixels.len():
+        return "pixel_region_oracle"
+    var i: i64 = 0
+    while i < expected_pixels.len():
+        if expected_pixels[i] != actual_pixels[i]:
+            return "pixel_region_oracle"
+        i = i + 1
+    "PASS"
+
+# M0 negative-control probe 2: broken click must trip `action_postcondition_oracle`
+pub fn probe_m0_broken_click_oracle_v1(
+    rev_before: BrowserFrameRevision,
+    rev_after: BrowserFrameRevision,
+    url_before: text,
+    url_after: text
+) -> text:
+    if rev_before.value == rev_after.value and url_before == url_after:
+        return "action_postcondition_oracle"
+    "PASS"

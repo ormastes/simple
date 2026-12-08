@@ -1,8 +1,8 @@
 # Simple Browser Production & Web Compatibility Carbon Policy — Scenario Manual
 
 **Status:** `AUTHORED` (manual mirror of [browser_production_compat_carbon_policy_spec.spl](../../../../../test/03_system/app/browser/feature/browser_production_compat_carbon_policy_spec.spl); full Stage-4 `spipe-docgen` is not deployed on this host)
-**Source SHA-256:** `c9246676fce1ac867f4401cb93079a7519615f20293ca32f885dedc782c442c9`
-**Requirements Covered:** `REQ-BPWC-001`, `REQ-BPWC-002`, `REQ-BPWC-003`, `REQ-BPWC-004`, `REQ-BPWC-005`, `REQ-BPWC-006`, `REQ-BPWC-007`, `REQ-BPWC-008`
+**Source SHA-256:** `1d93a0aee7264e083cad99221cda5b76745c5a9207b7c0875bcbb6e8fe8e6d61`
+**Requirements Covered:** `REQ-BPWC-001`, `REQ-BPWC-002`, `REQ-BPWC-003`, `REQ-BPWC-004`, `REQ-BPWC-005`, `REQ-BPWC-006`, `REQ-BPWC-007`, `REQ-BPWC-008`, `REQ-BPWC-009`, `REQ-BPWC-010`
 **Plan, Architecture & Design:** [simple_browser_production_and_web_compatibility_plan_2026-12-08.md](../../../../03_plan/ui/web_browser/simple_browser_production_and_web_compatibility_plan_2026-12-08.md) · [simple_browser_production_and_web_compatibility_carbon_review_replan_2026-12-08.md](../../../../03_plan/ui/web_browser/simple_browser_production_and_web_compatibility_carbon_review_replan_2026-12-08.md) · [simple_browser_production_web_compatibility_carbon_v1.md](../../../../04_architecture/simple_browser_production_web_compatibility_carbon_v1.md) · [simple_browser_production_web_compatibility_carbon_design_2026-12-08.md](../../../../05_design/ui/web/simple_browser_production_web_compatibility_carbon_design_2026-12-08.md)
 
 ## Purpose
@@ -34,10 +34,11 @@ Covers `BPWC-W0` policy parsing and deterministic gate evaluation across 8 P0/P1
 
 ## Scenarios
 
-- **Policy Manifest & Ownership Validation (`REQ-BPWC-001`, `REQ-BPWC-002`, `REQ-BPWC-007`, `REQ-BPWC-008`):** Load `config/ui/browser_production_compat_policy_v1.sdn` and assert 8 owners, 10 launch markets (1 RTL `ar-SA`), 5 milestones (`M0..M4`), 8 run verdicts, `1500` sites / `30000` pages / `3000` journeys, and `16.7 ms` (`167` tenths) 4K p95 budget.
+- **Policy Manifest & Ownership Validation (`REQ-BPWC-001`, `REQ-BPWC-002`, `REQ-BPWC-007`, `REQ-BPWC-008`):** Load `config/ui/browser_production_compat_policy_v1.sdn` and assert 8 owners, 10 launch markets (1 RTL `ar-SA`), 5 milestones (`M0..M4`), 8 run verdicts, `1500` sites / `30000` pages / `3000` journeys, `16.7 ms` (`167` tenths) 4K p95 budget, `4` GUI themes, and `4500` milli WCAG AA floor.
 - **M0 Reproducible Baseline & Negative Controls (`REQ-BPWC-003`, `REQ-BPWC-006`):** Assert self-hosted M0 passes with 64-hex digest, wrong screenshot failing `pixel_region_oracle`, broken click failing `action_postcondition_oracle`, and killed renderer recovering with live broker; reject swapped oracles (`FAIL_WRONG_SCREENSHOT_ORACLE`), failed recovery (`FAIL_CRASH_RECOVERY`), and seed-only binaries (`DIAGNOSTIC_SEED_ONLY`).
 - **Section 3a Chrome Motion Comparison (`REQ-BPWC-004`):** Pass finite checkpoints and valid 3-period opaque loops; reject frozen motion (`FAIL_FROZEN_MOTION`), primary-content dynamic masks (`DISQUALIFIED_PRIMARY_MASKED`), undersampled loops (`INCONCLUSIVE_UNDERSAMPLED`), period drift (`FAIL_PERIOD_DRIFT`), and lost capture frames (`INCONCLUSIVE_TIMING`).
 - **Section 4 `perf_joint_compare_v1` & Section 5 Frozen-Denominator Release Gates (`REQ-BPWC-005`, `REQ-BPWC-006`, `REQ-BPWC-008`):** Pass `>= 30` paired blocks with upward-rounded fixed-point ratios satisfying `ratio_p95 + ratio_rss < 2.0` whenever either regresses, `9850 bps` overall (`comparable_bps=9900`), `>= 9500 bps` worst-market pages/journeys, `>= 10000` navigations, `2` consecutive RC runs, and exercised rollback; reject `< 30` blocks, single-run RC / missing rollback (`FAIL_CANDIDATE_OR_ROLLBACK`), and `min_loop_periods < 3`.
+- **Unified GUI Theme Parity & CSS Media Preference Gate (`REQ-BPWC-009`, `REQ-BPWC-010`):** Validate `evaluate_gui_theme_parity_gate_v1` passes with `4` themes, `>= 4500` contrast, `@media` pixel flips, worker theme wire handshake, and `0` hardcoded chrome bypasses; reject bypasses (`FAIL_HARDCODED_CHROME_BYPASS`) and seed-only binaries (`DIAGNOSTIC_SEED_ONLY`).
 
 ## Evidence Captures
 

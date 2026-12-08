@@ -32,6 +32,10 @@ use app.browser.browser_types.{
     BrowserBookmarkItem, BrowserChromeHit, BrowserChromeLayout,
     BrowserRenderFrameBuffer, BrowserShellConfig
 }
+use app.browser.gui_theme_v1.{
+    BROWSER_DEFAULT_THEME_ID, BrowserChromePaletteV1, BrowserGuiThemeProfileV1,
+    resolve_browser_gui_theme_v1, apply_browser_gui_theme_to_engine_and_wm_v1
+}
 use app.browser.navigation_controller.{
     BrowserNavigationController, browser_url_security_level,
     browser_security_badge_text, browser_error_page_html, BROWSER_HOME_HTML
@@ -66,26 +70,8 @@ use app.browser.gui_window.{
 }
 
 # =========================================================================
-# Chrome Colors (ARGB u32)
+# Chrome Colors Resolved via `app.browser.gui_theme_v1.BrowserChromePaletteV1`
 # =========================================================================
-
-val CHROME_BG: u32 = 0xFF161B22u32
-val CHROME_BORDER: u32 = 0xFF30363Du32
-val CHROME_BTN_BG: u32 = 0xFF21262Du32
-val CHROME_BTN_HOVER: u32 = 0xFF30363Du32
-val CHROME_BTN_DISABLED: u32 = 0xFF161B22u32
-val CHROME_ADDR_BG: u32 = 0xFF0D1117u32
-val CHROME_ADDR_FOCUSED_BORDER: u32 = 0xFF58A6FFu32
-val CHROME_TEXT_PRIMARY: u32 = 0xFFF0F6FCu32
-val CHROME_TEXT_DIM: u32 = 0xFF8B949Eu32
-val CHROME_BADGE_INTERNAL: u32 = 0xFF1E3A5Fu32
-val CHROME_BADGE_SECURE: u32 = 0xFF166534u32
-val CHROME_BADGE_INSECURE: u32 = 0xFF92400Eu32
-val CHROME_BADGE_BLOCKED: u32 = 0xFF991B1Bu32
-val CHROME_BOOKMARK_BAR_BG: u32 = 0xFF12171Eu32
-val CHROME_BOOKMARK_PILL_BG: u32 = 0xFF1F2630u32
-val CHROME_BOOKMARK_STAR_ACTIVE: u32 = 0xFFE3B341u32
-val CHROME_CONTENT_FALLBACK_BG: u32 = 0xFFFFFFFFu32
 
 fn _rect(x: i32, y: i32, w: i32, h: i32) -> BrowserRect:
     val safe_w = if w > 0: w else: 0
@@ -254,12 +240,12 @@ pub fn browser_chrome_hit_test(layout: BrowserChromeLayout, point: BrowserPoint)
 # Pure-Simple 2D Chrome + Page Compositor (Buffer Reuse + Dirty Updates)
 # =========================================================================
 
-fn _security_badge_color(level: BrowserSecurityLevel) -> u32:
+fn _security_badge_color(level: BrowserSecurityLevel, palette: BrowserChromePaletteV1) -> u32:
     match level:
-        case BrowserSecurityLevel.Internal: CHROME_BADGE_INTERNAL
-        case BrowserSecurityLevel.Secure: CHROME_BADGE_SECURE
-        case BrowserSecurityLevel.Insecure: CHROME_BADGE_INSECURE
-        case BrowserSecurityLevel.Blocked: CHROME_BADGE_BLOCKED
+        case BrowserSecurityLevel.Internal: palette.badge_internal.value
+        case BrowserSecurityLevel.Secure: palette.badge_secure.value
+        case BrowserSecurityLevel.Insecure: palette.badge_insecure.value
+        case BrowserSecurityLevel.Blocked: palette.badge_blocked.value
 
 fn _truncate_label(label: text, max_chars: i32) -> text:
     if max_chars <= 0:
@@ -270,7 +256,7 @@ fn _truncate_label(label: text, max_chars: i32) -> text:
         return label.slice(0, max_chars.to_i64())
     label.slice(0, (max_chars - 3).to_i64()) + "..."
 
-fn _draw_button(sw: SoftwareBackend, rect: BrowserRect, label: text, enabled: BrowserFlag, hovered: BrowserFlag, fg_override: u32):
+fn _draw_button(sw: SoftwareBackend, rect: BrowserRect, label: text, enabled: BrowserFlag, hovered: BrowserFlag, fg_override: u32, palette: BrowserChromePaletteV1):
     val x = rect.x.value
     val y = rect.y.value
     val w = rect.width.value
@@ -278,19 +264,19 @@ fn _draw_button(sw: SoftwareBackend, rect: BrowserRect, label: text, enabled: Br
     if w <= 0 or h <= 0:
         return
     val bg = if enabled == BrowserFlag.Off:
-        CHROME_BTN_DISABLED
+        palette.btn_disabled.value
     elif hovered == BrowserFlag.On:
-        CHROME_BTN_HOVER
+        palette.btn_hover.value
     else:
-        CHROME_BTN_BG
+        palette.btn_bg.value
     val fg = if fg_override != 0u32:
         fg_override
     elif enabled == BrowserFlag.On:
-        CHROME_TEXT_PRIMARY
+        palette.text_primary.value
     else:
-        CHROME_TEXT_DIM
+        palette.text_dim.value
     sw.draw_rect_filled(x, y, w, h, bg)
-    sw.draw_rect(x, y, w, h, CHROME_BORDER)
+    sw.draw_rect(x, y, w, h, palette.border.value)
     val font_sz: i32 = if h >= 32: 14 else: 12
     val text_x = x + (if w > 18: (w - label.len().to_i32() * 7) / 2 else: 4)
     val text_y = y + (if h > font_sz: (h - font_sz) / 2 else: 2)
@@ -300,13 +286,14 @@ fn _paint_chrome_onto_sw(
     sw: SoftwareBackend,
     layout: BrowserChromeLayout,
     controller: BrowserNavigationController,
-    hovered: BrowserChromeTargetKind
+    hovered: BrowserChromeTargetKind,
+    palette: BrowserChromePaletteV1
 ):
     val summary = controller.state_summary()
     val tb = layout.toolbar_rect
     if tb.width.value > 0 and tb.height.value > 0:
-        sw.draw_rect_filled(tb.x.value, tb.y.value, tb.width.value, tb.height.value, CHROME_BG)
-        sw.draw_rect_filled(0, tb.height.value - 1, tb.width.value, 1, CHROME_BORDER)
+        sw.draw_rect_filled(tb.x.value, tb.y.value, tb.width.value, tb.height.value, palette.chrome_bg.value)
+        sw.draw_rect_filled(0, tb.height.value - 1, tb.width.value, 1, palette.border.value)
 
     val back_hover = if hovered == BrowserChromeTargetKind.BackButton: BrowserFlag.On else: BrowserFlag.Off
     val fwd_hover = if hovered == BrowserChromeTargetKind.ForwardButton: BrowserFlag.On else: BrowserFlag.Off
@@ -314,67 +301,67 @@ fn _paint_chrome_onto_sw(
     val go_hover = if hovered == BrowserChromeTargetKind.GoButton: BrowserFlag.On else: BrowserFlag.Off
     val star_hover = if hovered == BrowserChromeTargetKind.BookmarkToggleButton: BrowserFlag.On else: BrowserFlag.Off
 
-    _draw_button(sw, layout.back_rect, "<", summary.can_go_back, back_hover, 0u32)
-    _draw_button(sw, layout.forward_rect, ">", summary.can_go_forward, fwd_hover, 0u32)
+    _draw_button(sw, layout.back_rect, "<", summary.can_go_back, back_hover, 0u32, palette)
+    _draw_button(sw, layout.forward_rect, ">", summary.can_go_forward, fwd_hover, 0u32, palette)
     val ref_label = if summary.is_loading == BrowserFlag.On: "X" else: "R"
-    _draw_button(sw, layout.refresh_rect, ref_label, BrowserFlag.On, ref_hover, 0u32)
+    _draw_button(sw, layout.refresh_rect, ref_label, BrowserFlag.On, ref_hover, 0u32, palette)
 
     val badge = layout.security_badge_rect
     if badge.width.value > 0 and badge.height.value > 0:
-        val badge_bg = _security_badge_color(summary.security_level)
+        val badge_bg = _security_badge_color(summary.security_level, palette)
         sw.draw_rect_filled(badge.x.value, badge.y.value, badge.width.value, badge.height.value, badge_bg)
-        sw.draw_rect(badge.x.value, badge.y.value, badge.width.value, badge.height.value, CHROME_BORDER)
+        sw.draw_rect(badge.x.value, badge.y.value, badge.width.value, badge.height.value, palette.border.value)
         val bfont: i32 = if badge.height.value >= 32: 13 else: 11
         val by = badge.y.value + (if badge.height.value > bfont: (badge.height.value - bfont) / 2 else: 2)
-        sw.draw_text(badge.x.value + 8, by, summary.security_badge_label, CHROME_TEXT_PRIMARY, bfont)
+        sw.draw_text(badge.x.value + 8, by, summary.security_badge_label, palette.text_primary.value, bfont)
 
     val addr = layout.address_rect
     if addr.width.value > 0 and addr.height.value > 0:
-        sw.draw_rect_filled(addr.x.value, addr.y.value, addr.width.value, addr.height.value, CHROME_ADDR_BG)
-        val border_col = if summary.address_focused == BrowserFlag.On: CHROME_ADDR_FOCUSED_BORDER else: CHROME_BORDER
+        sw.draw_rect_filled(addr.x.value, addr.y.value, addr.width.value, addr.height.value, palette.addr_bg.value)
+        val border_col = if summary.address_focused == BrowserFlag.On: palette.addr_focused_border.value else: palette.border.value
         sw.draw_rect(addr.x.value, addr.y.value, addr.width.value, addr.height.value, border_col)
         val afont: i32 = if addr.height.value >= 32: 14 else: 12
         val max_chars = if addr.width.value > 20: (addr.width.value - 16) / 8 else: 1
         val shown = _truncate_label(summary.address_draft, max_chars)
         val ay = addr.y.value + (if addr.height.value > afont: (addr.height.value - afont) / 2 else: 2)
-        val text_col = if summary.address_focused == BrowserFlag.On: CHROME_TEXT_PRIMARY else: CHROME_TEXT_DIM
+        val text_col = if summary.address_focused == BrowserFlag.On: palette.text_primary.value else: palette.text_dim.value
         sw.draw_text(addr.x.value + 8, ay, shown, text_col, afont)
         if summary.address_focused == BrowserFlag.On:
             val caret_x = addr.x.value + 8 + shown.len().to_i32() * 7
             if caret_x < addr.x.value + addr.width.value - 4:
-                sw.draw_rect_filled(caret_x, addr.y.value + 5, 2, if addr.height.value > 10: addr.height.value - 10 else: addr.height.value, CHROME_ADDR_FOCUSED_BORDER)
+                sw.draw_rect_filled(caret_x, addr.y.value + 5, 2, if addr.height.value > 10: addr.height.value - 10 else: addr.height.value, palette.addr_focused_border.value)
 
-    _draw_button(sw, layout.go_rect, "Go", BrowserFlag.On, go_hover, 0u32)
-    val star_fg = if summary.is_bookmarked == BrowserFlag.On: CHROME_BOOKMARK_STAR_ACTIVE else: 0u32
-    _draw_button(sw, layout.bookmark_toggle_rect, "*", BrowserFlag.On, star_hover, star_fg)
+    _draw_button(sw, layout.go_rect, "Go", BrowserFlag.On, go_hover, 0u32, palette)
+    val star_fg = if summary.is_bookmarked == BrowserFlag.On: palette.bookmark_star_active.value else: 0u32
+    _draw_button(sw, layout.bookmark_toggle_rect, "*", BrowserFlag.On, star_hover, star_fg, palette)
 
     val bb = layout.bookmark_bar_rect
     if bb.width.value > 0 and bb.height.value > 0:
-        sw.draw_rect_filled(bb.x.value, bb.y.value, bb.width.value, bb.height.value, CHROME_BOOKMARK_BAR_BG)
-        sw.draw_rect_filled(0, bb.y.value + bb.height.value - 1, bb.width.value, 1, CHROME_BORDER)
+        sw.draw_rect_filled(bb.x.value, bb.y.value, bb.width.value, bb.height.value, palette.bookmark_bar_bg.value)
+        sw.draw_rect_filled(0, bb.y.value + bb.height.value - 1, bb.width.value, 1, palette.border.value)
         var i = 0
         while i < layout.bookmark_rects.len() and i < layout.bookmark_items.len():
             val r = layout.bookmark_rects[i]
             val item = layout.bookmark_items[i]
-            sw.draw_rect_filled(r.x.value, r.y.value, r.width.value, r.height.value, CHROME_BOOKMARK_PILL_BG)
-            sw.draw_rect(r.x.value, r.y.value, r.width.value, r.height.value, CHROME_BORDER)
+            sw.draw_rect_filled(r.x.value, r.y.value, r.width.value, r.height.value, palette.bookmark_pill_bg.value)
+            sw.draw_rect(r.x.value, r.y.value, r.width.value, r.height.value, palette.border.value)
             val label_raw = if item.title != "": item.title else: item.url
             val max_c = if r.width.value > 16: (r.width.value - 12) / 7 else: 1
-            sw.draw_text(r.x.value + 6, r.y.value + 5, _truncate_label(label_raw, max_c), CHROME_TEXT_PRIMARY, 11)
+            sw.draw_text(r.x.value + 6, r.y.value + 5, _truncate_label(label_raw, max_c), palette.text_primary.value, 11)
             i = i + 1
 
     val sb = layout.status_bar_rect
     if sb.width.value > 0 and sb.height.value > 0:
-        sw.draw_rect_filled(sb.x.value, sb.y.value, sb.width.value, sb.height.value, CHROME_BG)
-        sw.draw_rect_filled(0, sb.y.value, sb.width.value, 1, CHROME_BORDER)
+        sw.draw_rect_filled(sb.x.value, sb.y.value, sb.width.value, sb.height.value, palette.chrome_bg.value)
+        sw.draw_rect_filled(0, sb.y.value, sb.width.value, 1, palette.border.value)
         val status_txt = if summary.status_message != "": summary.status_message else: summary.current_url
         val max_s = if sb.width.value > 20: (sb.width.value - 16) / 7 else: 1
-        sw.draw_text(sb.x.value + 8, sb.y.value + 5, _truncate_label(status_txt, max_s), CHROME_TEXT_DIM, 11)
+        sw.draw_text(sb.x.value + 8, sb.y.value + 5, _truncate_label(status_txt, max_s), palette.text_dim.value, 11)
 
     val sr = layout.sidebar_rect
     if sr.width.value > 0 and sr.height.value > 0:
-        sw.draw_rect_filled(sr.x.value, sr.y.value, sr.width.value, sr.height.value, CHROME_BG)
-        sw.draw_rect_filled(sr.x.value, sr.y.value, 1, sr.height.value, CHROME_BORDER)
+        sw.draw_rect_filled(sr.x.value, sr.y.value, sr.width.value, sr.height.value, palette.chrome_bg.value)
+        sw.draw_rect_filled(sr.x.value, sr.y.value, 1, sr.height.value, palette.border.value)
 
 pub class BrowserShellCompositor:
     sw: SoftwareBackend
@@ -387,10 +374,14 @@ pub class BrowserShellCompositor:
     last_page_pixels: [u32]
     last_backend_label: text
     last_backend_reason: text
+    theme_id: text
+    reduced_motion: BrowserFlag
+    chrome_palette: BrowserChromePaletteV1
 
 impl BrowserShellCompositor:
     static fn create(extent: BrowserViewportExtent, pref: BrowserBackendPreference) -> BrowserShellCompositor:
         val empty_layout = browser_compute_chrome_layout(extent, [], BrowserFlag.On)
+        val default_profile = resolve_browser_gui_theme_v1(BROWSER_DEFAULT_THEME_ID, BrowserFlag.Off)
         BrowserShellCompositor(
             sw: SoftwareBackend.create(),
             initialized: BrowserFlag.Off,
@@ -401,8 +392,20 @@ impl BrowserShellCompositor:
             last_layout: empty_layout,
             last_page_pixels: [],
             last_backend_label: "cpu",
-            last_backend_reason: ""
+            last_backend_reason: "",
+            theme_id: default_profile.theme_id,
+            reduced_motion: BrowserFlag.Off,
+            chrome_palette: default_profile.chrome_palette
         )
+
+    me set_theme(theme_id: text, reduced_motion: BrowserFlag):
+        val profile = apply_browser_gui_theme_to_engine_and_wm_v1(theme_id, reduced_motion, BrowserFlag.On)
+        self.theme_id = profile.theme_id
+        self.reduced_motion = reduced_motion
+        self.chrome_palette = profile.chrome_palette
+        self.initialized = BrowserFlag.Off
+        self.chrome_dirty = BrowserFlag.On
+        self.page_dirty = BrowserFlag.On
 
     me resize(extent: BrowserViewportExtent):
         if extent.width.value <= 0 or extent.height.value <= 0:
@@ -446,7 +449,7 @@ impl BrowserShellCompositor:
             layout.content_rect.height.value != self.last_layout.content_rect.height.value
         )
         if self.initialized == BrowserFlag.Off:
-            val _ = self.sw.init_with_initial_color(w, h, CHROME_ADDR_BG)
+            val _ = self.sw.init_with_initial_color(w, h, self.chrome_palette.addr_bg.value)
             self.initialized = BrowserFlag.On
             self.chrome_dirty = BrowserFlag.On
             self.page_dirty = BrowserFlag.On
@@ -457,6 +460,9 @@ impl BrowserShellCompositor:
         self.last_layout = layout
         val cr = layout.content_rect
         if self.page_dirty == BrowserFlag.On and cr.width.value > 0 and cr.height.value > 0:
+            val _theme_sync = apply_browser_gui_theme_to_engine_and_wm_v1(
+                self.theme_id, self.reduced_motion, BrowserFlag.Off
+            )
             val content_extent = BrowserViewportExtent(width: cr.width, height: cr.height)
             val content_frame = browser_render_html_with_backend(
                 controller.session.current_url,
@@ -469,12 +475,12 @@ impl BrowserShellCompositor:
                 self.sw.draw_image(cr.x.value, cr.y.value, cr.width.value, cr.height.value, content_frame.pixels)
                 self.last_page_pixels = content_frame.pixels
             else:
-                self.sw.draw_rect_filled(cr.x.value, cr.y.value, cr.width.value, cr.height.value, CHROME_CONTENT_FALLBACK_BG)
+                self.sw.draw_rect_filled(cr.x.value, cr.y.value, cr.width.value, cr.height.value, self.chrome_palette.content_fallback_bg.value)
             self.page_dirty = BrowserFlag.Off
             self.chrome_dirty = BrowserFlag.On
 
         if self.chrome_dirty == BrowserFlag.On:
-            _paint_chrome_onto_sw(self.sw, layout, controller, hovered)
+            _paint_chrome_onto_sw(self.sw, layout, controller, hovered, self.chrome_palette)
             self.chrome_dirty = BrowserFlag.Off
 
         val pixels = self.sw.read_pixels_damaged(16)
@@ -534,9 +540,11 @@ impl BrowserShellSession:
             val _ = ctrl.load_persisted_bookmarks()?
         val start_url = if config.initial_url != "": config.initial_url else: "simple://home"
         val _ = ctrl.navigate_to(start_url)
+        var compositor = BrowserShellCompositor.create(extent, config.backend_preference)
+        compositor.set_theme(config.theme_id, config.reduced_motion)
         var session = BrowserShellSession(
             controller: ctrl,
-            compositor: BrowserShellCompositor.create(extent, config.backend_preference),
+            compositor: compositor,
             scroll_y: BrowserScrollOffset(value: 0),
             max_scroll_y: BrowserScrollOffset(value: 0),
             cursor: BrowserPoint(x: BrowserCoord(value: 0), y: BrowserCoord(value: 0)),
@@ -561,9 +569,11 @@ impl BrowserShellSession:
             val _ = export_bookmarks_json_file(config.export_bookmarks_json, ctrl.bookmark_snapshot())?
         val start_url = if config.initial_url != "": config.initial_url else: "simple://home"
         val _ = ctrl.navigate_to(start_url)
+        var compositor = BrowserShellCompositor.create(extent, config.backend_preference)
+        compositor.set_theme(config.theme_id, config.reduced_motion)
         var session = BrowserShellSession(
             controller: ctrl,
-            compositor: BrowserShellCompositor.create(extent, config.backend_preference),
+            compositor: compositor,
             scroll_y: BrowserScrollOffset(value: 0),
             max_scroll_y: BrowserScrollOffset(value: 0),
             cursor: BrowserPoint(x: BrowserCoord(value: 0), y: BrowserCoord(value: 0)),

@@ -33,3 +33,10 @@
 
 - **Least-Privilege Process Boundary:** Separating the trusted Browser Service Broker (profile storage, credentials, OS window/UI grants) from untrusted renderer, network, and media/image decoder processes enables M0 killed-renderer recovery (`kill -9` on renderer worker without losing broker or sibling tabs) and enforces origin isolation on Linux (`namespaces`/`seccomp-bpf`), macOS (`sandbox-exec` Seatbelt), and Windows (`AppContainer`/`JobObject`).
 - **Paired Block Benchmarking & Tradeoff Accounting:** Alternating candidate and baseline runs in `>= 30` paired blocks suppresses host thermal/frequency-governor (`schedutil`) drift. Time-vs-RSS tradeoffs are bounded fail-closed by `perf_joint_compare_v1` (`candidate_p95 / baseline_p95 + candidate_rss / baseline_rss < 2.0` plus independent hard caps).
+
+---
+
+## 5. Browser Chrome Theme Parity & CSS Media Queries Level 5
+
+- **OS Theme & Preference Coupling:** Desktop browsers project the host/WM light/dark theme (`prefers-color-scheme: light|dark`), reduced-motion preference (`prefers-reduced-motion: reduce|no-preference`), and `color-scheme` CSS property simultaneously across browser chrome, compositor frames (`data-wm-theme-*`), and web page media queries without per-frame CSS string drift.
+- **WCAG AA Floor:** Interactive chrome text and control surfaces require `>= 4.5:1` (`4500` milli) measured contrast across both light (`fluid_light`, `aqua_light`) and dark (`fluid_dark`, `aetheric_dark`) palettes, paired with deterministic `material_sha256` verification across host and sandboxed renderer processes.
