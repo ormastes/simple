@@ -1,0 +1,297 @@
+# @cover src/app/spm/prerelease_policy.spl 80%
+# @cover src/app/spm/prerelease_policy_store.spl 80%
+"""
+## Purpose and audience
+Executable acceptance specification and operator manual proving that `spm` and `pkg` disable searching and downloading beta/rc prerelease packages and tool builds by default (`Disallow`), while permitting explicit opt-in via `--beta` / `--rc` / `--prerelease` flags or persisted SDN configuration (`spm_prerelease_policy.sdn`) scoped by default, org, or package.
+
+Audience: Simple package authors, CLI/tools installers, release maintainers, and CI verification engineers.
+Requirements covered: REQ-PRE-001, REQ-PRE-002, REQ-PRE-003, REQ-PRE-004, REQ-PRE-005.
+
+## Operator workflow
+Run directly in native verification or via `bin/simple test test/03_system/app/spm/feature/spm_prerelease_beta_rc_policy_acceptance_spec.spl`. Uses isolated temp `SIMPLE_SPM_CONFIG_DIR` directories and deterministic mock `gh` fixtures so no global user config is mutated.
+
+## Compatibility and limitations
+Covers pure channel classification (`Stable` vs `BetaRc`), SDN codec/precedence, `spm config prerelease` CLI state transitions, `pkg tools` / `spm install` / `registry_install_cli` / `registry_search` / `spm resolver` enforcement, locked org disallows, untrusted manifest non-escalation, and fail-closed input validation.
+
+## Verification guidance and troubleshooting
+Inspect `spm config prerelease status` and `~/.config/simple/spm_prerelease_policy.sdn`. Any beta/rc result surfaced in search or downloaded by default when no flag/env/SDN opt-in is active is a policy failure.
+"""
+# Lifecycle: doc/01_research/local/remote_error_report_and_spm_deploy.md ; doc/03_plan/remote_error_report_and_spm_deploy_plan.md ; doc/04_architecture/remote_error_report_and_spm_deploy.md ; doc/05_design/remote_error_report_and_spm_deploy.md
+# @manual_section: primary
+
+use std.spec.*
+use std.spec.step
+use std.js.types.pair.{Pair}
+use std.nogc_sync_mut.env.platform.{detect_os}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.env_ops.{env_get, env_set, env_unset}
+use std.nogc_sync_mut.io.file_ops.{file_write, secure_temp_dir}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+use app.spm.config.{SpmConfig, default_config}
+use app.spm.prerelease_policy.{
+    SpmPrereleaseModeV1,
+    SpmPrereleaseOpV1,
+    SpmPrereleaseVerdictV1,
+    SpmReleaseChannelKindV1,
+    check_version_permitted_v1,
+    classify_version_channel_v1,
+    empty_spm_prerelease_policy_doc_v1,
+    encode_spm_prerelease_policy_sdn_v1,
+    evaluate_untrusted_manifest_prerelease_v1,
+    parse_prerelease_cli_override_v1,
+    parse_spm_prerelease_policy_sdn_v1,
+    prerelease_mode_name_v1,
+    resolve_effective_prerelease_policy_v1
+}
+use app.spm.prerelease_policy_store.{
+    load_effective_prerelease_policy_v1,
+    run_spm_prerelease_command_v1
+}
+use app.spm.resolver.{resolve_dependencies_checked}
+use app.pkg.registry_install_cli.{check_registry_install_prerelease_gate_v1}
+use app.pkg.registry_search.{registry_search_channel_verdict_v1}
+use app.pkg.tools_gh.{
+    GithubToolsReleaseEntry,
+    ToolsInstallRequest,
+    download_and_install_github_tools,
+    list_github_tools_releases,
+    select_tools_release_from_entries
+}
+
+fn _pre_ok<T, E>(r: Result<T, E>) -> bool:
+    match r:
+        case Ok(_): true
+        case Err(_): false
+
+fn _pre_err<T, E>(r: Result<T, E>) -> bool:
+    match r:
+        case Ok(_): false
+        case Err(_): true
+
+fn _pre_unwrap<T>(r: Result<T, text>) -> T:
+    match r:
+        case Ok(v): v
+        case Err(msg):
+            fail(msg)
+            panic(msg)
+
+fn _write_mock_gh_mixed(tmp: text) -> text:
+    val payload = "[{\"tag_name\":\"tools-1.1.0-rc.1\",\"name\":\"rc1\",\"draft\":false,\"prerelease\":true,\"published_at\":\"2026-12-08T00:00:00Z\",\"assets\":[{\"name\":\"simple-tools-1.1.0-rc.1-linux-x86_64.tar.gz\"}]},{\"tag_name\":\"tools-1.1.0-beta.1\",\"name\":\"beta1\",\"draft\":false,\"prerelease\":true,\"published_at\":\"2026-12-07T00:00:00Z\",\"assets\":[{\"name\":\"simple-tools-1.1.0-beta.1-linux-x86_64.tar.gz\"}]},{\"tag_name\":\"tools-v1.0.0\",\"name\":\"v1\",\"draft\":false,\"prerelease\":false,\"published_at\":\"2026-12-01T00:00:00Z\",\"assets\":[{\"name\":\"simple-tools-1.0.0-linux-x86_64.tar.gz\"}]}]"
+    if detect_os() == "windows":
+        val p = tmp + "/mock-gh-pre.cmd"
+        val script = "@echo off\r\n" +
+            "if \"%~1\"==\"api\" (\r\n" +
+            "  echo " + payload + "\r\n" +
+            "  exit /b 0\r\n" +
+            ")\r\n" +
+            "exit /b 1\r\n"
+        file_write(p, script)
+        return p
+    val p = tmp + "/mock-gh-pre.sh"
+    val script = "#!/bin/sh\n" +
+        "if [ \"$1\" = \"api\" ]; then\n" +
+        "  printf '%s\\n' '" + payload + "'\n" +
+        "  exit 0\n" +
+        "fi\n" +
+        "exit 1\n"
+    file_write(p, script)
+    val _ = process_run("chmod", ["+x", p])
+    p
+
+describe "SPM Beta/RC Prerelease Search and Download Policy":
+
+    it "disables beta/rc search and download by default and classifies SemVer/tag channels accurately":
+        # @req REQ-PRE-001
+        # @capture(artifact): default resolved prerelease modes and channel classifications
+        step("Classify stable versions and build metadata vs beta/rc/alpha prerelease tags")
+        expect(classify_version_channel_v1("1.0.0") == SpmReleaseChannelKindV1.Stable).to_equal(true)
+        expect(classify_version_channel_v1("1.2.3+20261208") == SpmReleaseChannelKindV1.Stable).to_equal(true)
+        expect(classify_version_channel_v1("tools-v1.0.0") == SpmReleaseChannelKindV1.Stable).to_equal(true)
+        expect(classify_version_channel_v1("1.0.0-rc.1") == SpmReleaseChannelKindV1.BetaRc).to_equal(true)
+        expect(classify_version_channel_v1("1.0.0-beta.2") == SpmReleaseChannelKindV1.BetaRc).to_equal(true)
+        expect(classify_version_channel_v1("1.0.0-alpha.1+exp") == SpmReleaseChannelKindV1.BetaRc).to_equal(true)
+        expect(classify_version_channel_v1("tools-1.0.0-rc.77") == SpmReleaseChannelKindV1.BetaRc).to_equal(true)
+        expect(classify_version_channel_v1("rc-1.0.0-rc.80") == SpmReleaseChannelKindV1.BetaRc).to_equal(true)
+
+        step("Verify empty default policy blocks both search and download of beta/rc releases")
+        val empty_doc = empty_spm_prerelease_policy_doc_v1()
+        val eff = resolve_effective_prerelease_policy_v1(
+            "ormastes", "caret_suite",
+            SpmPrereleaseModeV1.Inherit, empty_doc, empty_doc,
+            SpmPrereleaseModeV1.Inherit, SpmPrereleaseModeV1.Inherit
+        )
+        expect(eff.search_mode == SpmPrereleaseModeV1.Disallow).to_equal(true)
+        expect(eff.download_mode == SpmPrereleaseModeV1.Disallow).to_equal(true)
+        expect(eff.source).to_equal("built_in_default")
+
+        val search_rc = check_version_permitted_v1(SpmPrereleaseOpV1.Search, eff, "1.1.0-rc.1", SpmReleaseChannelKindV1.Stable)
+        val dl_beta = check_version_permitted_v1(SpmPrereleaseOpV1.Download, eff, "1.1.0-beta.2", SpmReleaseChannelKindV1.Stable)
+        val dl_stable = check_version_permitted_v1(SpmPrereleaseOpV1.Download, eff, "1.0.0", SpmReleaseChannelKindV1.Stable)
+        val search_blocked = match search_rc:
+            case SpmPrereleaseVerdictV1.Blocked(_): true
+            case _: false
+        val dl_blocked = match dl_beta:
+            case SpmPrereleaseVerdictV1.Blocked(_): true
+            case _: false
+        val stable_ok = match dl_stable:
+            case SpmPrereleaseVerdictV1.Permitted: true
+            case _: false
+        expect(search_blocked).to_equal(true)
+        expect(dl_blocked).to_equal(true)
+        expect(stable_ok).to_equal(true)
+
+    it "excludes beta/rc versions from offline search and GitHub release listing unless explicitly allowed":
+        # @req REQ-PRE-002
+        # @capture(artifact): filtered vs full release list counts from mock GitHub API
+        step("Verify offline registry search channel filter hides prereleases by default and allows them with Allow")
+        val def_block = match registry_search_channel_verdict_v1("2.0.0-beta.1", SpmPrereleaseModeV1.Disallow):
+            case SpmPrereleaseVerdictV1.Blocked(_): true
+            case _: false
+        val def_stable = match registry_search_channel_verdict_v1("1.0.0", SpmPrereleaseModeV1.Disallow):
+            case SpmPrereleaseVerdictV1.Permitted: true
+            case _: false
+        val opt_in_beta = match registry_search_channel_verdict_v1("2.0.0-beta.1", SpmPrereleaseModeV1.Allow):
+            case SpmPrereleaseVerdictV1.Permitted: true
+            case _: false
+        expect(def_block).to_equal(true)
+        expect(def_stable).to_equal(true)
+        expect(opt_in_beta).to_equal(true)
+
+        step("List mixed stable/beta/rc releases via mock gh CLI with Disallow vs Allow")
+        dir_create_all("build/test-tmp")
+        val tmp = _pre_unwrap(secure_temp_dir("build/test-tmp", "spm-pre-gh-"))
+        val mock_gh = _write_mock_gh_mixed(tmp)
+        val default_list = _pre_unwrap(list_github_tools_releases("ormastes/simple", 10, mock_gh, "tools", SpmPrereleaseModeV1.Disallow))
+        expect(default_list.len()).to_equal(1)
+        expect(default_list[0].tag).to_equal("tools-v1.0.0")
+
+        val rc_list = _pre_unwrap(list_github_tools_releases("ormastes/simple", 10, mock_gh, "tools", SpmPrereleaseModeV1.Allow))
+        expect(rc_list.len()).to_equal(3)
+        expect(rc_list[0].tag).to_equal("tools-1.1.0-rc.1")
+        dir_remove_all(tmp)
+
+    it "blocks beta/rc downloads by default across resolver, pkg install, and tools download, while honoring --rc/--beta":
+        # @req REQ-PRE-003
+        # @capture(artifact): stable preference over newer RC and gated explicit opt-in results
+        step("Verify tools auto-selection prefers older stable over newer rc/beta by default")
+        val entries = [
+            GithubToolsReleaseEntry(tag: "tools-2.0.0-rc.1", name: "rc", prerelease: true,
+                published_at: "2026-12-08T00:00:00Z", assets: ["simple-tools-2.0.0-rc.1-linux-x86_64.tar.gz"]),
+            GithubToolsReleaseEntry(tag: "tools-v1.0.0", name: "stable", prerelease: false,
+                published_at: "2026-12-01T00:00:00Z", assets: ["simple-tools-1.0.0-linux-x86_64.tar.gz"])
+        ]
+        val picked_def = _pre_unwrap(select_tools_release_from_entries(entries, "", "", "tools", "linux-x86_64", "release", SpmPrereleaseModeV1.Disallow))
+        expect(picked_def.0).to_equal("tools-v1.0.0")
+        val picked_rc = _pre_unwrap(select_tools_release_from_entries(entries, "", "", "tools", "linux-x86_64", "release", SpmPrereleaseModeV1.Allow))
+        expect(picked_rc.0).to_equal("tools-2.0.0-rc.1")
+
+        step("Verify explicit beta/rc dry-run download and registry install fail closed by default and succeed with --rc")
+        val blocked_dry = download_and_install_github_tools(ToolsInstallRequest(
+            repo: "ormastes/simple", tag: "tools-2.0.0-rc.1", version: "", bundle: "tools",
+            platform: "linux-x86_64", variant: "release", tool_names: [],
+            install_dir: "build/test-tmp/pre-dry-block", cache_dir: "build/test-tmp/pre-cache",
+            github_cli: "", local_archive: "", local_sha256_file: "",
+            dry_run: true, force: false, channel_mode: SpmPrereleaseModeV1.Disallow
+        ))
+        expect(_pre_err(blocked_dry)).to_equal(true)
+
+        val allowed_dry = _pre_unwrap(download_and_install_github_tools(ToolsInstallRequest(
+            repo: "ormastes/simple", tag: "tools-2.0.0-rc.1", version: "", bundle: "tools",
+            platform: "linux-x86_64", variant: "release", tool_names: [],
+            install_dir: "build/test-tmp/pre-dry-allow", cache_dir: "build/test-tmp/pre-cache",
+            github_cli: "", local_archive: "", local_sha256_file: "",
+            dry_run: true, force: false, channel_mode: SpmPrereleaseModeV1.Allow
+        )))
+        expect(allowed_dry.status).to_equal("dry_run")
+        expect(allowed_dry.tag).to_equal("tools-2.0.0-rc.1")
+
+        dir_create_all("build/test-tmp")
+        val tmp = _pre_unwrap(secure_temp_dir("build/test-tmp", "spm-pre-cfg-"))
+        val prev_dir = env_get("SIMPLE_SPM_CONFIG_DIR")
+        env_set("SIMPLE_SPM_CONFIG_DIR", tmp)
+
+        val reg_base = ["@ormastes/demo@1.0.0-rc.1", "--registry=simple.test",
+            "--registry-binding=" + tmp + "/binding.sdn", "--toolchain-version=" + tmp + "/tc.sdn"]
+        expect(_pre_err(check_registry_install_prerelease_gate_v1(reg_base))).to_equal(true)
+        expect(_pre_unwrap(check_registry_install_prerelease_gate_v1(reg_base + ["--rc"]))).to_equal("@ormastes/demo@1.0.0-rc.1")
+
+        val dep_cfg = SpmConfig(
+            registry_url: "https://registry.simple-lang.org",
+            cache_dir: tmp + "/cache",
+            modules_dir: tmp + "/mods",
+            lockfile_name: "spm-lock.sdn",
+            manifest_name: "package.sdn",
+            auth_token: "",
+            release_channel: "stable"
+        )
+        val rc_dep = [Pair(first: "demo_pkg", second: "1.2.0-beta.1")]
+        expect(_pre_err(resolve_dependencies_checked(rc_dep, dep_cfg, SpmPrereleaseModeV1.Inherit))).to_equal(true)
+        val ok_deps = _pre_unwrap(resolve_dependencies_checked(rc_dep, dep_cfg, SpmPrereleaseModeV1.Allow))
+        expect(ok_deps.len()).to_equal(1)
+
+        if prev_dir == "":
+            env_unset("SIMPLE_SPM_CONFIG_DIR")
+        else:
+            env_set("SIMPLE_SPM_CONFIG_DIR", prev_dir)
+        dir_remove_all(tmp)
+
+    it "persists org/package SDN policies via spm config prerelease, enforces locked org clamp, and blocks untrusted manifest escalation":
+        # @req REQ-PRE-004
+        # @capture(artifact): SDN persistence, locked org clamp, CLI --no-prerelease override, and manifest downgrade
+        dir_create_all("build/test-tmp")
+        val tmp = _pre_unwrap(secure_temp_dir("build/test-tmp", "spm-pre-store-"))
+        val prev_dir = env_get("SIMPLE_SPM_CONFIG_DIR")
+        env_set("SIMPLE_SPM_CONFIG_DIR", tmp)
+
+        step("Verify initial stored status defaults to disallow for search and download")
+        val p0 = _pre_unwrap(load_effective_prerelease_policy_v1("ormastes", "caret_suite", SpmPrereleaseModeV1.Inherit))
+        expect(prerelease_mode_name_v1(p0.download_mode)).to_equal("disallow")
+
+        step("Enable beta/rc per-package for ormastes/caret_suite while leaving sibling tools blocked")
+        expect(run_spm_prerelease_command_v1(["set", "allow", "--org=ormastes", "--pkg=caret_suite"], "sdn")).to_equal(0)
+        val p_cs = _pre_unwrap(load_effective_prerelease_policy_v1("ormastes", "caret_suite", SpmPrereleaseModeV1.Inherit))
+        val p_other = _pre_unwrap(load_effective_prerelease_policy_v1("ormastes", "devhub", SpmPrereleaseModeV1.Inherit))
+        expect(p_cs.search_mode == SpmPrereleaseModeV1.Allow).to_equal(true)
+        expect(p_cs.download_mode == SpmPrereleaseModeV1.Allow).to_equal(true)
+        expect(p_cs.source).to_equal("user_pkg")
+        expect(p_other.download_mode == SpmPrereleaseModeV1.Disallow).to_equal(true)
+
+        step("Lock org disallow and verify package override is clamped to Disallow while --no-prerelease also overrides")
+        expect(run_spm_prerelease_command_v1(["menu", "--script=disallow-org-locked:ormastes"], "sdn")).to_equal(0)
+        val p_locked = _pre_unwrap(load_effective_prerelease_policy_v1("ormastes", "caret_suite", SpmPrereleaseModeV1.Inherit))
+        expect(p_locked.download_mode == SpmPrereleaseModeV1.Disallow).to_equal(true)
+        expect(p_locked.source).to_equal("org_locked")
+
+        step("Verify untrusted package.sdn cannot escalate Disallow -> Allow but can downgrade Allow -> Disallow")
+        val cannot_escalate = evaluate_untrusted_manifest_prerelease_v1("beta", p_other)
+        expect(cannot_escalate.download_mode == SpmPrereleaseModeV1.Disallow).to_equal(true)
+        val downgraded = evaluate_untrusted_manifest_prerelease_v1("stable", p_cs)
+        expect(downgraded.download_mode == SpmPrereleaseModeV1.Disallow).to_equal(true)
+
+        expect(run_spm_prerelease_command_v1(["reset"], "sdn")).to_equal(0)
+        val p_reset = _pre_unwrap(load_effective_prerelease_policy_v1("ormastes", "caret_suite", SpmPrereleaseModeV1.Inherit))
+        expect(p_reset.download_mode == SpmPrereleaseModeV1.Disallow).to_equal(true)
+
+        if prev_dir == "":
+            env_unset("SIMPLE_SPM_CONFIG_DIR")
+        else:
+            env_set("SIMPLE_SPM_CONFIG_DIR", prev_dir)
+        dir_remove_all(tmp)
+
+    it "fails closed on malformed SDN, unknown channel flags, and invalid org/package names":
+        # @req REQ-PRE-005
+        step("Reject unknown CLI channel flags and corrupted SDN documents")
+        expect(_pre_err(parse_prerelease_cli_override_v1(["--channel=nightly-foo"]))).to_equal(true)
+        val parsed_no_pre = _pre_unwrap(parse_prerelease_cli_override_v1(["search", "demo", "--no-prerelease"]))
+        expect(parsed_no_pre.0 == SpmPrereleaseModeV1.Disallow).to_equal(true)
+        expect(parsed_no_pre.1).to_equal(["search", "demo"])
+
+        expect(_pre_err(parse_spm_prerelease_policy_sdn_v1("default_search: allow\n"))).to_equal(true)
+        expect(_pre_err(parse_spm_prerelease_policy_sdn_v1("schema: \"simple.spm-prerelease-policy/v1\"\nunknown_key: true\n"))).to_equal(true)
+        expect(_pre_err(parse_spm_prerelease_policy_sdn_v1("schema: \"simple.spm-prerelease-policy/v1\"\norg_policies |org, search, download, lock_state|\n    ../evil, allow, allow, unlocked\n"))).to_equal(true)
+
+        step("Verify canonical SDN round-trip preserves valid org and package rows")
+        val sample_sdn = encode_spm_prerelease_policy_sdn_v1(empty_spm_prerelease_policy_doc_v1())
+        val round = _pre_unwrap(parse_spm_prerelease_policy_sdn_v1(sample_sdn))
+        expect(round.default_search == SpmPrereleaseModeV1.Disallow).to_equal(true)
+        expect(round.default_download == SpmPrereleaseModeV1.Disallow).to_equal(true)

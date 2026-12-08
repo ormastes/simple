@@ -10,6 +10,12 @@ use app.pkg.registry_policy.{PackageRegistryPolicy, PackageInstallPolicyContext,
 use app.pkg.registry_state.{load_registry_snapshot_floor, record_verified_registry_snapshot, require_current_registry_snapshot}
 use app.pkg.release_sidecar.{PackageReleaseSidecar, decode_package_release_sidecar}
 use app.pkg.archive_selection.{PackageArchiveSelection}
+use app.spm.prerelease_policy.{
+    SpmPrereleaseModeV1,
+    SpmReleaseChannelKindV1,
+    SpmPrereleaseVerdictV1,
+    classify_version_channel_v1
+}
 use std.common.sdn.value.{SdnValue}
 use std.common.sdn.encode.{sdn_canonical_key_order}
 use std.common.string_core.{str_to_lower}
@@ -50,8 +56,16 @@ pub fn validate_registry_search_query(query: text, kind: text) -> Result<(), tex
             if byte < 32 or byte == 127: return Err("Search query/filter cannot contain control bytes")
     Ok(())
 
+pub fn registry_search_channel_verdict_v1(version: text, channel_mode: SpmPrereleaseModeV1) -> SpmPrereleaseVerdictV1:
+    if channel_mode == SpmPrereleaseModeV1.Allow:
+        return SpmPrereleaseVerdictV1.Permitted
+    if classify_version_channel_v1(version) == SpmReleaseChannelKindV1.BetaRc:
+        return SpmPrereleaseVerdictV1.Blocked(reason: "Beta/RC version '{version}' excluded from search by default")
+    SpmPrereleaseVerdictV1.Permitted
+
 pub fn search_offline_registry_packages(binding_path: text, snapshot_directory: text,
-        registry: text, query: text, kind: text = "") -> Result<[RegistryOfflineSearchResult], text>:
+        registry: text, query: text, kind: text = "",
+        channel_mode: SpmPrereleaseModeV1 = SpmPrereleaseModeV1.Disallow) -> Result<[RegistryOfflineSearchResult], text>:
     validate_registry_search_query(query, kind)?
     val root = require_registry_snapshot_directory(snapshot_directory)?
     val binding = load_package_registry_binding(binding_path, registry)?
@@ -104,7 +118,10 @@ pub fn search_offline_registry_packages(binding_path: text, snapshot_directory: 
             if spent > 16777216: return Err("Offline search metadata byte budget exceeded")
             val sidecar = decode_package_release_sidecar(bytes, release.sidecar)?
             val allowed = registry_search_release_allowed(sidecar, release, policy, now)?
-            if allowed and identity.name.contains(normalized_query) and (kind == "" or identity.kind == kind):
+            val channel_ok = match registry_search_channel_verdict_v1(identity.version, channel_mode):
+                case SpmPrereleaseVerdictV1.Permitted: true
+                case SpmPrereleaseVerdictV1.Blocked(_): false
+            if allowed and channel_ok and identity.name.contains(normalized_query) and (kind == "" or identity.kind == kind):
                 matches[key] = RegistryOfflineSearchResult(registry: identity.registry, name: identity.name,
                     version: identity.version, kind: identity.kind, publisher_id: release.publisher_id,
                     sidecar_sha256: release.sidecar.sha256)

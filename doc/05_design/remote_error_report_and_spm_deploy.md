@@ -256,3 +256,16 @@ app_policies |org, app, simd, gpu_offload, gpu_backend, gpu_configured|
 ### 6.4 Validation Rules (Fail-Closed)
 - Reject unknown toggle tokens (anything other than `allow`/`true`, `disallow`/`false`, `inherit`) and unsupported `gpu_backend` names (valid set: `probe`, `cuda`, `vulkan`, `metal`, `opencl`, `none`).
 - Never silently mutate `config.sdn` or `compute_policy.sdn` when SDN parsing fails.
+
+---
+
+## 7. SPM Beta/RC Prerelease Search & Download Policy (`src/app/spm/prerelease_policy.spl` + `prerelease_policy_store.spl`)
+
+1. **Channel Classification (`classify_version_channel_v1`):**
+   - Tags starting with `rc-` or SemVer strings containing `-<prerelease>` before `+` classify as `SpmReleaseChannelKindV1.BetaRc`; build metadata alone (`1.2.3+20261208`) remains `Stable`.
+   - GitHub Releases entries also propagate `prerelease == true` into `tools_release_entry_channel_v1`.
+2. **Canonical SDN Schema (`spm_prerelease_policy.sdn`):**
+   - Uses `schema: "simple.spm-prerelease-policy/v1"`, top-level `default_search: disallow`, `default_download: disallow`, `org_policies |org, search, download, lock_state|`, and `package_policies |org, pkg, search, download|`.
+3. **Precedence & Enforcement:**
+   - CLI (`--beta` / `--rc` / `--prerelease` vs `--no-beta` / `--no-rc` / `--no-prerelease`) -> Env (`SIMPLE_SPM_ALLOW_PRERELEASE` / `SPM_ALLOW_PRERELEASE`) -> `org_locked` disallow clamp -> project `package_policies` -> user `package_policies` -> project `org_policies` -> user `org_policies` -> project/user defaults -> `config.sdn` (`spm:`/`prerelease:`) -> built-in `Disallow`.
+   - Wired across `spm search`, `spm install`, `spm config prerelease`, `pkg search`, `pkg tools list|install`, `pkg install-tools`, and `pkg install @org/pkg@ver`.
