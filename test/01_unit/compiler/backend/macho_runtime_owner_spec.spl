@@ -10,7 +10,7 @@ use compiler.backend.llvm_native_link_runtime_owner.{
     llvm_runtime_owner_macho_cputype_v1,
     llvm_runtime_owner_c_macho_archive_v1}
 use compiler.backend.linker.macho_feature.{MACHO_NOT_BUILT_ERROR, macho_support_built}
-use std.nogc_sync_mut.io_runtime.{dir_create_all, file_exists}
+use std.nogc_sync_mut.io_runtime.{dir_create_all, file_exists, env_set}
 
 fn _append_ascii(buf: [u8], text_val: text) -> [u8]:
     var out = buf
@@ -210,6 +210,16 @@ describe "Darwin Mach-O runtime owner switch":
         expect(first.weakened).to_equal(1)
         expect(first.bitcode_neutralized).to_equal(1)
         expect(first.bytes.len()).to_equal(archive.len())
+        # Verify "__LLVM\0" segment name was overwritten in-place with "__LD\0\0\0".
+        # __.SYMDEF member header (60) + name (12) + 4B payload = 76; archive hdr starts at 84;
+        # next member starts at 84: header (60) + ext_name (16) + mach_header_64 (32) + seg header (72) + text_sec (80) = 344;
+        # segname starts at +16 = 360: '_' '_' 'L' 'D' 0 0
+        expect(first.bytes[360] as i64).to_equal(95)
+        expect(first.bytes[361] as i64).to_equal(95)
+        expect(first.bytes[362] as i64).to_equal(76)
+        expect(first.bytes[363] as i64).to_equal(68)
+        expect(first.bytes[364] as i64).to_equal(0)
+        expect(first.bytes[365] as i64).to_equal(0)
 
         val ceded_path = dir + "/native_all.ceded.a"
         expect(macho_runtime_owner_write_bytes_v1(ceded_path, first.bytes)).to_equal(true)
@@ -218,7 +228,7 @@ describe "Darwin Mach-O runtime owner switch":
         expect(second.weakened).to_equal(0)
         expect(second.bitcode_neutralized).to_equal(0)
 
-    it "rejects mismatched cputype and bitcode-only Mach-O members":
+    it "rejects mismatched cputype, bitcode-only, raw bitcode, and malformed ar members":
         val dir = "build/test_tmp/macho_runtime_owner"
         expect(dir_create_all(dir)).to_equal(true)
         val arm_obj = _build_macho_obj(MACHO_OWNER_CPU_ARM64, true, false, [["_rt_a", "15", "1", "0", "0"]])
@@ -231,7 +241,40 @@ describe "Darwin Mach-O runtime owner switch":
         expect(macho_runtime_owner_write_bytes_v1(bc_path, _build_bsd_archive([["bc.o"]], [bc_only_obj]))).to_equal(true)
         expect(macho_runtime_owner_cede_archive_file_v1(bc_path, {}, MACHO_OWNER_CPU_ARM64).is_err()).to_equal(true)
 
-    it "derives, seals, and caches C-owned Mach-O archives in llvm_runtime_owner_c_macho_archive_v1":
+        val raw_bc_path = dir + "/raw_bc.a"
+        val raw_bc: [u8] = [222 as u8, 192 as u8, 23 as u8, 11 as u8, 0 as u8, 0 as u8]
+        expect(macho_runtime_owner_write_bytes_v1(raw_bc_path, _build_bsd_archive([["raw.o"]], [raw_bc]))).to_equal(true)
+        expect(macho_runtime_owner_cede_archive_file_v1(raw_bc_path, {}, MACHO_OWNER_CPU_ARM64).is_err()).to_equal(true)
+
+        # Malformed ar trailer byte (+58) and trailing garbage (< 60 bytes)
+        var bad_trailer = _build_bsd_archive([["a.o"]], [arm_obj])
+        bad_trailer[8 + 58] = 88 as u8
+        val bad_trailer_path = dir + "/bad_trailer.a"
+        expect(macho_runtime_owner_write_bytes_v1(bad_trailer_path, bad_trailer)).to_equal(true)
+        expect(macho_runtime_owner_cede_archive_file_v1(bad_trailer_path, {}, MACHO_OWNER_CPU_ARM64).is_err()).to_equal(true)
+
+        var bad_size = _build_bsd_archive([["a.o"]], [arm_obj])
+        bad_size[8 + 48] = 120 as u8 # 'x'
+        val bad_size_path = dir + "/bad_size.a"
+        expect(macho_runtime_owner_write_bytes_v1(bad_size_path, bad_size)).to_equal(true)
+        expect(macho_runtime_owner_cede_archive_file_v1(bad_size_path, {}, MACHO_OWNER_CPU_ARM64).is_err()).to_equal(true)
+
+        var trailing = _build_bsd_archive([["a.o"]], [arm_obj])
+        trailing.push(1 as u8)
+        val trailing_path = dir + "/trailing.a"
+        expect(macho_runtime_owner_write_bytes_v1(trailing_path, trailing)).to_equal(true)
+        expect(macho_runtime_owner_cede_archive_file_v1(trailing_path, {}, MACHO_OWNER_CPU_ARM64).is_err()).to_equal(true)
+
+        # Odd-sized archive member padding followed by another valid Mach-O member
+        val arm_obj_odd = _build_macho_obj(MACHO_OWNER_CPU_ARM64, true, false, [["_rt_odd", "15", "1", "0", "0"]])
+        expect((arm_obj_odd.len() % 2)).to_equal(1)
+        val odd_path = dir + "/odd_pad.a"
+        expect(macho_runtime_owner_write_bytes_v1(odd_path, _build_bsd_archive([["first.o"], ["second.o"]], [arm_obj_odd, arm_obj]))).to_equal(true)
+        val odd_res = macho_runtime_owner_cede_archive_file_v1(odd_path, {"_rt_odd": true, "_rt_a": true}, MACHO_OWNER_CPU_ARM64).unwrap()
+        expect(odd_res.parsed).to_equal(2)
+        expect(odd_res.weakened).to_equal(2)
+
+    it "derives, seals, caches, and refuses unceded archives under strict authority":
         val dir = "build/test_tmp/macho_runtime_owner"
         expect(dir_create_all(dir)).to_equal(true)
         val c_obj = _build_macho_obj(MACHO_OWNER_CPU_ARM64, true, false, [["_rt_shared", "15", "1", "0", "0"]])
@@ -246,6 +289,7 @@ describe "Darwin Mach-O runtime owner switch":
         expect(macho_runtime_owner_write_bytes_v1(na_path, _build_bsd_archive([["r.o"]], [rust_obj]))).to_equal(true)
 
         val cache_dir = dir + "/cache"
+        env_set("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_PATH", "")
         val res = llvm_runtime_owner_c_macho_archive_v1(na_path, [c_path], cache_dir, "aarch64-apple-darwin", MACHO_OWNER_CPU_ARM64)
         if not macho_support_built():
             expect(res.is_err()).to_equal(true)
@@ -257,3 +301,11 @@ describe "Darwin Mach-O runtime owner switch":
             expect(second).to_equal(first)
             val third = llvm_runtime_owner_c_macho_archive_v1(first, [c_path], cache_dir, "aarch64-apple-darwin", MACHO_OWNER_CPU_ARM64).unwrap()
             expect(third).to_equal(first)
+
+            # Warm cache must NEVER bypass strict managed-authority refusal on an unceded archive.
+            env_set("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_PATH", "/managed/authority")
+            val strict_unceded = llvm_runtime_owner_c_macho_archive_v1(na_path, [c_path], cache_dir, "aarch64-apple-darwin", MACHO_OWNER_CPU_ARM64)
+            val strict_ceded = llvm_runtime_owner_c_macho_archive_v1(first, [c_path], cache_dir, "aarch64-apple-darwin", MACHO_OWNER_CPU_ARM64)
+            env_set("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_PATH", "")
+            expect(strict_unceded.is_err()).to_equal(true)
+            expect(strict_ceded.unwrap()).to_equal(first)

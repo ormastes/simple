@@ -307,16 +307,27 @@ int64_t rt_pty_write(int64_t handle, int64_t data) {
 
 int64_t rt_pty_write_bytes_v1(int64_t handle, SplArray* data) {
     if (!data) return -1;
-    int64_t length = rt_array_len(data);
     uint8_t bytes[4096];
-    if (length < 0) return -1;
-    int64_t offered = length > (int64_t)sizeof(bytes) ? (int64_t)sizeof(bytes) : length;
-    for (int64_t i = 0; i < offered; ++i) {
-        int64_t value = rt_array_get(data, i);
-        if (!rt_value_is_int(value)) return -1;
-        int64_t byte = rt_value_as_int(value);
-        if (byte < 0 || byte > UINT8_MAX) return -1;
-        bytes[i] = (uint8_t)byte;
+    int64_t offered = 0;
+    int64_t packed_len = rt_array_bytes_basis_len(data);
+    if (packed_len >= 0) {
+        const uint8_t* raw = (const uint8_t*)(uintptr_t)rt_array_bytes_basis_ptr(data);
+        if (packed_len > 0 && !raw) return -1;
+        offered = packed_len > (int64_t)sizeof(bytes) ? (int64_t)sizeof(bytes) : packed_len;
+        if (offered > 0) {
+            memcpy(bytes, raw, (size_t)offered);
+        }
+    } else {
+        int64_t length = rt_array_len(data);
+        if (length < 0) return -1;
+        offered = length > (int64_t)sizeof(bytes) ? (int64_t)sizeof(bytes) : length;
+        for (int64_t i = 0; i < offered; ++i) {
+            int64_t value = rt_array_get(data, i);
+            if (!rt_value_is_int(value)) return -1;
+            int64_t byte = rt_value_as_int(value);
+            if (byte < 0 || byte > UINT8_MAX) return -1;
+            bytes[i] = (uint8_t)byte;
+        }
     }
     struct LinuxPty* slot = linux_pty_lock(handle);
     if (!slot) return -1;
