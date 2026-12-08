@@ -1,0 +1,1059 @@
+# Purpose and audience: executable specification for Lane D (POSIX Fork COW + Windows Persistent Mapped Worker Pool).
+# @req REQ-IR-SHM-WIN-POOL
+# @cover src/compiler/80.driver/driver_build/win_mapped_worker_pool_v1.spl 85%
+# @cover src/compiler/80.driver/driver_build/native_mir_fork_v1.spl 80%
+# @cover src/compiler/80.driver/driver_mir_shard_hir_residency_v1.spl 80%
+# @cover src/compiler/80.driver/driver_pipeline_lowering.spl 75%
+# @cover src/app/cli/native_build_main.spl 65%
+# @cover src/app/cli/native_build_worker.spl 65%
+# @cover src/app/cli/native_build_worker_entry.spl 65%
+"""
+# IR SHM Phase 3-4 Lane D: POSIX Fork COW & Windows Persistent Mapped Worker Pool
+
+Verifies:
+1. Windows / `rt_fork_shared_heap_v1 == -3` graceful fallback to `WinPersistentPool`
+2. CLI `--persistent-shm` flag detection, stripping, task argument assembly, and worker dispatch contracts
+3. SDN wire framing (`shm_worker_task_v1` / `shm_worker_result_v1`) + fail-closed corrupt frame rejection
+4. Persistent `WinShmWorkerCacheV1` mapping real `FPT2` & `TLDRP1` slabs once per generation, reusing views across units, and retiring `pin_count == 0` cleanly
+5. Coordinator `WinMappedWorkerPoolV1` multi-task dispatch & mid-build worker crash recovery
+6. POSIX Fork COW SHM calibration (`4194304` KiB), `SIMPLE_BATCH_MIR_RECLAIM=1` + `FPT2` `MirFrozenProviderPortV1` lowering installation, per-batch HIR eviction, and `lto_bitcode_handoff` retirement gate
+"""
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.common.text_bytes.{bytes_to_text, utf8_bytes_valid}
+use std.io_runtime.{env_set, file_write, getpid}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.io_runtime.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.read_only_file_view.{
+    PersistentMappedFileViewV1, ReadOnlyFileViewErrorV1}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.hir.hir_types.{
+    HirModule, HirType, HirTypeKind, SymbolId, SymbolTable}
+use compiler.hir.hir_definitions.{
+    HirFunction, HirBlock, HirExpr, HirExprKind, FunctionAttr}
+use compiler.hir.frozen_provider_mmap_v1.{
+    FrozenProviderMmapPortV1, frozen_provider_mmap_port_custom_v1}
+use compiler.hir.frozen_provider_table_v1.{
+    frozen_provider_fpt2_encode_pack_v1,
+    frozen_provider_fpt2_decode_validated_v1}
+use compiler.driver.driver_frozen_provider_bridge_v1.{
+    driver_frozen_provider_project_hir_to_fpt2_v1}
+use compiler.driver.cache.tldr_summary_v1.{
+    TldrPackPortV1, TldrPackModuleInputV1,
+    tldr_pack_encode_v1, tldr_pack_port_custom_v1}
+use compiler.driver.driver_hir_cache.{
+    hir_cache_ir_shm_memo_reset_v1,
+    hir_fpt2_provider_has_module_v1}
+use compiler.driver.driver_hir_recovery.{
+    hir_shard_recovery_inventory, hir_shard_recovery_claim,
+    hir_shard_recovery_row_terminal_v1, hir_shard_recovery_close_inventory}
+use compiler.driver.driver_mir_shard_hir_residency_v1.{
+    mir_shard_hir_residency_reset_v1,
+    mir_shard_hir_residency_note_v1,
+    mir_shard_hir_residency_refusal_v1,
+    mir_shard_hir_residency_refusal_with_shm_v1,
+    mir_shard_hir_residency_mark_evicted_v1,
+    mir_shard_hir_residency_evicted_count_v1,
+    mir_shard_hir_residency_evicted_v1}
+use compiler.driver.driver_build.batch_memory_reclaim_v1.{
+    BatchMemoryCountersV1, batch_memory_counters_empty_v1}
+use compiler.driver.driver_build.native_mir_fork_v1.{
+    NATIVE_MIR_FORK_CHILD_KB_DEFAULT_V1,
+    NATIVE_MIR_FORK_CHILD_KB_SHM_DEFAULT_V1,
+    NATIVE_MIR_FORK_UNSUPPORTED_CODE_V1,
+    native_mir_fork_child_kb_calibrated_v1,
+    native_mir_fork_child_kb_v1,
+    native_mir_fork_batch_v1,
+    native_mir_fork_set_ir_shm_active_v1,
+    native_mir_fork_env_memo_reset_v1,
+    native_mir_fork_probe_supported_v1,
+    native_mir_fork_last_refusal_code_v1,
+    native_mir_fork_queue_refusal_code_v1,
+    native_mir_fork_set_persistent_worker_v1,
+    native_mir_fork_persistent_exit_code_v1,
+    native_mir_fork_exit_v1,
+    native_mir_fork_workers_cached_v1}
+use compiler.driver.driver_pipeline_lowering.{
+    driver_pipeline_batch_mir_reclaim_active_v1,
+    driver_pipeline_batch_mir_reclaim_memo_reset_v1,
+    driver_pipeline_build_fpt2_mir_port_v1,
+    driver_pipeline_build_fpt2_mir_port_from_handles_v1,
+    driver_pipeline_set_persistent_fpt2_handles_v1,
+    driver_pipeline_clear_persistent_fpt2_handles_v1,
+    driver_pipeline_close_fpt2_mir_port_v1,
+    driver_pipeline_lto_retirement_gate_ready_v1}
+use compiler.mir.mir_frozen_provider_port_v1.{
+    mir_frozen_provider_port_lookup_decl_v1}
+use compiler.driver.driver_build.win_mapped_worker_pool_v1.{
+    WIN_SHM_PERSISTENT_FLAG_V1,
+    WIN_SHM_FORK_UNSUPPORTED_CODE_V1,
+    WinShmPoolBackendModeV1,
+    WinShmForkFallbackActionV1,
+    ShmWorkerTaskV1,
+    ShmWorkerResultV1,
+    WinShmSlabPortsV1,
+    win_shm_pool_select_mode_v1,
+    win_shm_pool_mode_name_v1,
+    win_shm_handle_fork_result_v1,
+    win_shm_args_has_persistent_flag_v1,
+    win_shm_strip_persistent_flag_v1,
+    win_shm_append_persistent_flag_v1,
+    win_shm_task_encode_sdn_v1,
+    win_shm_task_decode_sdn_v1,
+    win_shm_result_encode_sdn_v1,
+    win_shm_result_decode_sdn_v1,
+    win_shm_extract_frame_v1,
+    win_shm_slab_ports_custom_v1,
+    win_shm_worker_cache_new_v1,
+    win_shm_worker_cache_pin_count_v1,
+    win_shm_worker_cache_fpt2_handles_v1,
+    win_shm_worker_prepare_generation_v1,
+    win_shm_worker_retire_all_v1,
+    win_shm_worker_execute_task_v1,
+    win_shm_worker_loop_with_ports_v1,
+    win_shm_pool_transport_custom_v1,
+    win_shm_pool_transport_live_v1,
+    win_mapped_pool_new_v1,
+    win_mapped_pool_active_pin_count_v1,
+    win_mapped_pool_reclaim_dead_worker_v1,
+    win_mapped_pool_run_with_port_v1,
+    win_mapped_pool_stats_sdn_v1}
+use app.cli.native_build_main.{
+    native_build_shm_pool_mode_v1,
+    native_build_mir_shard_plan_with_shm_v1,
+    native_build_persistent_shm_worker_args_v1,
+    native_build_persistent_shm_dispatch_active_v1,
+    native_build_collect_slab_paths_v1}
+use app.cli.native_build_worker.{
+    native_build_worker_is_persistent_shm_v1}
+use app.cli.native_build_worker_entry.{
+    native_build_persistent_shm_task_args_v1}
+
+# ---- Test in-memory mapped slab store (no OS-specific syscalls needed) -------
+
+var _sim_fpt2_g1: [u8] = []
+var _sim_fpt2_g2: [u8] = []
+var _sim_tldr_g1: [u8] = []
+var _sim_tldr_g2: [u8] = []
+var _sim_open_count: i64 = 0
+var _sim_close_count: i64 = 0
+var _w_in_frames: [text] = []
+var _w_in_idx: i64 = 0
+var _w_out_results: [ShmWorkerResultV1] = []
+var _w_mir_port_seen: bool = false
+var _p_spawned: [i64] = []
+var _p_queues: Dict<i64, [text]> = {}
+var _p_killed: [i64] = []
+var _p_waited: [i64] = []
+var _p_spawn_attempt: i64 = 0
+var _p_trace: [text] = []
+var _w_hir_registered_seen: bool = false
+var _w_persistent_port_ok: bool = false
+
+fn _sim_reset_slabs():
+    _sim_fpt2_g1 = []
+    _sim_fpt2_g2 = []
+    _sim_tldr_g1 = []
+    _sim_tldr_g2 = []
+    _sim_open_count = 0
+    _sim_close_count = 0
+    _w_in_frames = []
+    _w_in_idx = 0
+    _w_out_results = []
+    _w_mir_port_seen = false
+    _p_spawned = []
+    _p_queues = {}
+    _p_killed = []
+    _p_waited = []
+    _p_spawn_attempt = 0
+
+fn _sim_bytes_for(path: text) -> [u8]:
+    if path.ends_with("g1.fpt2"): return _sim_fpt2_g1
+    if path.ends_with("g2.fpt2"): return _sim_fpt2_g2
+    if path.ends_with("g1.tldrp1"): return _sim_tldr_g1
+    if path.ends_with("g2.tldrp1"): return _sim_tldr_g2
+    []
+
+fn _sim_mk_view(handle: i64, size_val: i64) -> PersistentMappedFileViewV1:
+    PersistentMappedFileViewV1(
+        map_handle: handle,
+        size: size_val,
+        open: true
+    )
+
+fn _sim_fpt_open(root: text, path: text) -> Result<PersistentMappedFileViewV1, ReadOnlyFileViewErrorV1>:
+    val buf = _sim_bytes_for(path)
+    if buf.len() == 0:
+        return Err(ReadOnlyFileViewErrorV1.open_failed)
+    _sim_open_count = _sim_open_count + 1
+    val h = if path.ends_with("g1.fpt2"): 101 else: 102
+    Ok(_sim_mk_view(h, buf.len()))
+
+fn _sim_fpt_size(view: PersistentMappedFileViewV1) -> i64:
+    if view.map_handle == 101: return _sim_fpt2_g1.len()
+    if view.map_handle == 102: return _sim_fpt2_g2.len()
+    0
+
+fn _sim_fpt_u32(view: PersistentMappedFileViewV1, off: u64) -> Result<i64, ReadOnlyFileViewErrorV1>:
+    val buf = if view.map_handle == 101: _sim_fpt2_g1 else: _sim_fpt2_g2
+    val o = off.to_i64()
+    if o < 0 or o + 4 > buf.len():
+        return Err(ReadOnlyFileViewErrorV1.invalid_range)
+    val b0 = buf[o].to_i64()
+    val b1 = buf[o + 1].to_i64()
+    val b2 = buf[o + 2].to_i64()
+    val b3 = buf[o + 3].to_i64()
+    Ok(b0 + (b1 * 256) + (b2 * 65536) + (b3 * 16777216))
+
+fn _sim_fpt_slice(view: PersistentMappedFileViewV1, off: u64, length: u64) -> Result<[u8], ReadOnlyFileViewErrorV1>:
+    val buf = if view.map_handle == 101: _sim_fpt2_g1 else: _sim_fpt2_g2
+    val o = off.to_i64()
+    val l = length.to_i64()
+    if o < 0 or l < 0 or o + l > buf.len():
+        return Err(ReadOnlyFileViewErrorV1.invalid_range)
+    var out: [u8] = []
+    var i: i64 = 0
+    while i < l:
+        out.push(buf[o + i])
+        i = i + 1
+    Ok(out)
+
+fn _sim_fpt_close(view: PersistentMappedFileViewV1) -> bool:
+    _sim_close_count = _sim_close_count + 1
+    true
+
+fn _sim_tldr_open(root: text, path: text) -> Result<PersistentMappedFileViewV1, ReadOnlyFileViewErrorV1>:
+    val buf = _sim_bytes_for(path)
+    if buf.len() == 0:
+        return Err(ReadOnlyFileViewErrorV1.open_failed)
+    _sim_open_count = _sim_open_count + 1
+    val h = if path.ends_with("g1.tldrp1"): 201 else: 202
+    Ok(_sim_mk_view(h, buf.len()))
+
+fn _sim_tldr_size(view: PersistentMappedFileViewV1) -> i64:
+    if view.map_handle == 201: return _sim_tldr_g1.len()
+    if view.map_handle == 202: return _sim_tldr_g2.len()
+    0
+
+fn _sim_tldr_slice(view: PersistentMappedFileViewV1, off: u64, length: u64) -> Result<[u8], ReadOnlyFileViewErrorV1>:
+    val buf = if view.map_handle == 201: _sim_tldr_g1 else: _sim_tldr_g2
+    val o = off.to_i64()
+    val l = length.to_i64()
+    if o < 0 or l < 0 or o + l > buf.len():
+        return Err(ReadOnlyFileViewErrorV1.invalid_range)
+    var out: [u8] = []
+    var i: i64 = 0
+    while i < l:
+        out.push(buf[o + i])
+        i = i + 1
+    Ok(out)
+
+fn _sim_tldr_utf8(view: PersistentMappedFileViewV1, off: u64, length: u64) -> Result<text, ReadOnlyFileViewErrorV1>:
+    match _sim_tldr_slice(view, off, length):
+        case Err(e): Err(e)
+        case Ok(bytes):
+            if not utf8_bytes_valid(bytes):
+                return Err(ReadOnlyFileViewErrorV1.invalid_range)
+            Ok(bytes_to_text(bytes))
+
+fn _sim_tldr_close(view: PersistentMappedFileViewV1) -> bool:
+    _sim_close_count = _sim_close_count + 1
+    true
+
+fn _sim_ports() -> WinShmSlabPortsV1:
+    val fpt_port = frozen_provider_mmap_port_custom_v1(
+        _sim_fpt_open, _sim_fpt_size, _sim_fpt_u32, _sim_fpt_slice, _sim_fpt_close)
+    val tldr_port = tldr_pack_port_custom_v1(
+        _sim_tldr_open, _sim_tldr_size, _sim_tldr_slice, _sim_tldr_utf8, _sim_tldr_close)
+    val spab_open = \(p): Err("no-spab")
+    val spab_close = \(v): true
+    val sweep = \(): true
+    win_shm_slab_ports_custom_v1(fpt_port, tldr_port, spab_open, spab_close, sweep)
+
+fn _mk_test_hir(mod_name: text, fn_name: text) -> HirModule:
+    val sp = Span.empty()
+    val unit_ty = HirType(kind: HirTypeKind.Unit, span: sp)
+    val expr = HirExpr(kind: HirExprKind.UnitLit, has_type_: false, type_: unit_ty, span: sp, is_uninit_marker: false)
+    val blk = HirBlock(stmts: [], has: false, value: expr, span: sp, unsafe_caps: [])
+    var funcs: Dict<SymbolId, HirFunction> = {}
+    funcs[SymbolId(id: 1)] = HirFunction(
+        symbol: SymbolId(id: 1), name: fn_name, type_params: [], params: [],
+        return_type: unit_ty, body: blk, effects: [], visibility: Visibility.Public,
+        is_async: false, is_static: false, is_public: true, is_method: false,
+        is_mutable: false, is_const: false, is_extern: false,
+        func_attr: FunctionAttr.default(), has_suspension: false,
+        has_doc_comment: false, doc_comment: "", span: sp,
+        is_gpu_kernel: false, gpu_target: "", gpu_backend_order: "",
+        is_generic_template: false
+    )
+    HirModule(
+        name: mod_name, path: "src/" + mod_name + ".spl", imports: [],
+        exports: [fn_name], domain_blocks: [], symbols: SymbolTable.new(),
+        functions: funcs, gpu_function_targets: {}, gpu_function_backend_orders: {},
+        classes: {}, structs: {}, enums: {}, bitfields: {}, traits: {},
+        impls: [], constants: {}, static_asserts: [], aop_advices: [],
+        di_bindings: [], arch_rules: [], mock_decls: [], types: []
+    )
+
+# ---- Spec Cases ---------------------------------------------------------------
+
+describe "Lane D Windows Persistent SHM Pool & -3 Fork Fallback":
+    it "falls back cleanly on Windows or rt_fork_shared_heap_v1 == -3 without failing the build":
+        step("select WinPersistentPool on Windows and on -3 fork probe")
+        val m_win = win_shm_pool_select_mode_v1(true, 4, 4, 0, true, "")
+        expect(win_shm_pool_mode_name_v1(m_win)).to_equal("win-persistent-pool")
+
+        val m_neg3 = win_shm_pool_select_mode_v1(false, 4, 4, WIN_SHM_FORK_UNSUPPORTED_CODE_V1, true, "")
+        expect(win_shm_pool_mode_name_v1(m_neg3)).to_equal("win-persistent-pool")
+        expect(win_shm_handle_fork_result_v1(-3, true, true)).to_equal(
+            WinShmForkFallbackActionV1.FallbackToWinPersistentPool)
+
+        val m_posix = win_shm_pool_select_mode_v1(false, 4, 4, 0, true, "")
+        expect(win_shm_pool_mode_name_v1(m_posix)).to_equal("posix-fork-cow")
+        expect(win_shm_handle_fork_result_v1(0, false, true)).to_equal(
+            WinShmForkFallbackActionV1.UsePosixForkCow)
+
+        step("preserve multi-worker shards on Windows/-3 instead of collapsing to 1 fork-root")
+        val cli_mode_neg3 = native_build_shm_pool_mode_v1(4, 4, false, -3, "1")
+        expect(native_build_persistent_shm_dispatch_active_v1(cli_mode_neg3, "1")).to_equal(true)
+        val cli_mode_auto = native_build_shm_pool_mode_v1(4, 4, false, -3, "")
+        expect(win_shm_pool_mode_name_v1(cli_mode_auto)).to_equal("win-persistent-pool")
+        expect(native_build_persistent_shm_dispatch_active_v1(cli_mode_auto, "")).to_equal(true)
+        expect(native_build_persistent_shm_dispatch_active_v1(cli_mode_auto, "0")).to_equal(false)
+        val (win_count, win_par) = native_build_mir_shard_plan_with_shm_v1(8, 4, 4, cli_mode_neg3)
+        expect(win_count).to_equal(8)
+        expect(win_par).to_equal(4)
+
+        val cli_mode_posix = native_build_shm_pool_mode_v1(4, 4, false, 0, "")
+        val (pos_count, pos_par) = native_build_mir_shard_plan_with_shm_v1(8, 4, 4, cli_mode_posix)
+        expect(pos_count).to_equal(1)
+        expect(pos_par).to_equal(1)
+
+    it "handles --persistent-shm CLI detection, stripping, and per-task arg framing":
+        step("verify --persistent-shm flag roundtrip on worker CLI boundaries")
+        val raw_args = ["--threads=4", "src/app/cli/main.spl", "-o", "out_bin"]
+        val with_flag = native_build_persistent_shm_worker_args_v1(raw_args, WinShmPoolBackendModeV1.WinPersistentPool)
+        expect(win_shm_args_has_persistent_flag_v1(with_flag)).to_equal(true)
+        expect(native_build_worker_is_persistent_shm_v1(with_flag)).to_equal(true)
+        expect(win_shm_append_persistent_flag_v1(with_flag).len()).to_equal(with_flag.len())
+
+        val stripped = win_shm_strip_persistent_flag_v1(with_flag)
+        expect(win_shm_args_has_persistent_flag_v1(stripped)).to_equal(false)
+        expect(stripped.len()).to_equal(raw_args.len())
+
+        val task = ShmWorkerTaskV1(
+            task_id: "task-g1-0",
+            generation: 1,
+            snapshot_digest: "abc123",
+            slab_root_dir: "/tmp/slabs",
+            fpt2_slab_paths: ["g1.fpt2"],
+            tldr_slab_paths: ["g1.tldrp1"],
+            spab_slab_paths: [],
+            module_paths: ["src/a.spl", "src/b.spl"],
+            output_dir: "",
+            mir_queue: "/tmp/q",
+            hir_queue: "",
+            owner: "win-shm-0/2@g1",
+            shutdown: false,
+            worker_args: ["--mir-shard=0/2"]
+        )
+        val task_args = native_build_persistent_shm_task_args_v1(with_flag, task)
+        expect(win_shm_args_has_persistent_flag_v1(task_args)).to_equal(false)
+        expect(task_args.contains("--mir-shard=0/2")).to_equal(true)
+
+        val replace_args = native_build_persistent_shm_task_args_v1(
+            ["--mir-shard=9/9", "--persistent-shm", "src/a.spl"], task)
+        expect(replace_args.contains("--mir-shard=9/9")).to_equal(false)
+        expect(replace_args.contains("--mir-shard=0/2")).to_equal(true)
+        expect(win_shm_args_has_persistent_flag_v1(replace_args)).to_equal(false)
+
+    it "roundtrips SDN task/result frames and rejects corrupt frames fail-closed":
+        step("roundtrip shm_worker_task_v1 and shm_worker_result_v1 SDN payloads")
+        val task = ShmWorkerTaskV1(
+            task_id: "t-42",
+            generation: 3,
+            snapshot_digest: "deadbeef",
+            slab_root_dir: "build/cache/ir_shm",
+            fpt2_slab_paths: ["build/cache/ir_shm/g3.fpt2"],
+            tldr_slab_paths: ["build/cache/ir_shm/g3.tldrp1"],
+            spab_slab_paths: ["build/cache/ir_shm/g3.spab"],
+            module_paths: ["src/m1.spl", "src/m2.spl"],
+            output_dir: "build/obj",
+            mir_queue: "build/q",
+            hir_queue: "build/hq",
+            owner: "win-shm-1/4@g3",
+            shutdown: false,
+            worker_args: ["--threads=1"]
+        )
+        val encoded = win_shm_task_encode_sdn_v1(task)
+        val decoded_res = win_shm_task_decode_sdn_v1(encoded)
+        expect(decoded_res.is_ok()).to_equal(true)
+        val dec = decoded_res.unwrap()
+        expect(dec.task_id).to_equal("t-42")
+        expect(dec.generation).to_equal(3)
+        expect(dec.fpt2_slab_paths.len()).to_equal(1)
+        expect(dec.module_paths.len()).to_equal(2)
+        expect(dec.worker_args[0]).to_equal("--threads=1")
+
+        val res = ShmWorkerResultV1(
+            task_id: "t-42",
+            generation: 3,
+            ok: true,
+            exit_code: 0,
+            modules_completed: 2,
+            mapped_slabs_reused: 2,
+            mapped_slabs_opened: 0,
+            live_mir_modules: 0,
+            session_sweeps: 1,
+            pin_count: 2,
+            error: "",
+            object_paths: ["m1.o", "m2.o"]
+        )
+        val enc_r = win_shm_result_encode_sdn_v1(res)
+        val dec_r = win_shm_result_decode_sdn_v1(enc_r)
+        expect(dec_r.is_ok()).to_equal(true)
+        expect(dec_r.unwrap().mapped_slabs_reused).to_equal(2)
+        expect(dec_r.unwrap().live_mir_modules).to_equal(0)
+
+        step("reject truncated, duplicate-field, invalid-int, bad-escape, or non-SDN frames fail-closed")
+        val lines = encoded.split("\n")
+        val extracted = win_shm_extract_frame_v1(lines)
+        expect(extracted.is_ok()).to_equal(true)
+        expect(win_shm_extract_frame_v1(["bogus"]).is_err()).to_equal(true)
+        expect(win_shm_task_decode_sdn_v1("schema: \"wrong\"\n").is_err()).to_equal(true)
+        expect(win_shm_task_decode_sdn_v1(encoded + "\nextra").is_err()).to_equal(true)
+        expect(win_shm_task_decode_sdn_v1(encoded.replace("generation: 3", "generation: 3x")).is_err()).to_equal(true)
+        expect(win_shm_task_decode_sdn_v1(encoded.replace("  owner: win-shm-1/4@g3", "  owner: a\n  owner: b")).is_err()).to_equal(true)
+        expect(win_shm_task_decode_sdn_v1(encoded.replace("snapshot_digest: deadbeef", "snapshot_digest: bad\\q")).is_err()).to_equal(true)
+        expect(win_shm_result_decode_sdn_v1(enc_r.replace("  ok: true", "")).is_err()).to_equal(true)
+
+        step("preserve multi-byte UTF-8 text and pipes across SDN wire roundtrip")
+        val utf8_task = ShmWorkerTaskV1(
+            task_id: "t-utf8",
+            generation: 1,
+            snapshot_digest: "한글-π-ok",
+            slab_root_dir: "build/cache",
+            fpt2_slab_paths: [],
+            tldr_slab_paths: [],
+            spab_slab_paths: [],
+            module_paths: ["src/한글|pipe.spl"],
+            output_dir: "",
+            mir_queue: "",
+            hir_queue: "",
+            owner: "w0",
+            shutdown: false,
+            worker_args: []
+        )
+        val utf8_dec = win_shm_task_decode_sdn_v1(win_shm_task_encode_sdn_v1(utf8_task))
+        expect(utf8_dec.is_ok()).to_equal(true)
+        expect(utf8_dec.unwrap().snapshot_digest).to_equal("한글-π-ok")
+        expect(utf8_dec.unwrap().module_paths[0]).to_equal("src/한글|pipe.spl")
+
+        val exp_task = ShmWorkerTaskV1(
+            task_id: "t-exp", generation: 1, snapshot_digest: "s", slab_root_dir: "build/ir",
+            fpt2_slab_paths: [], tldr_slab_paths: [], spab_slab_paths: [], module_paths: [],
+            output_dir: "", mir_queue: "", hir_queue: "", owner: "w0", shutdown: false,
+            worker_args: [], export_dir: "build/export"
+        )
+        val exp_dec = win_shm_task_decode_sdn_v1(win_shm_task_encode_sdn_v1(exp_task))
+        expect(exp_dec.is_ok()).to_equal(true)
+        expect(exp_dec.unwrap().export_dir).to_equal("build/export")
+
+    it "maps FPT2 and TLDRP1 slabs once per generation, reuses across tasks, and retires pins deterministically":
+        step("encode real FPT2 and TLDRP1 slabs for generations 1 and 2")
+        _sim_reset_slabs()
+        val hir_g1 = _mk_test_hir("pkg.g1", "fn_g1")
+        val hir_g2 = _mk_test_hir("pkg.g2", "fn_g2")
+        _sim_fpt2_g1 = frozen_provider_fpt2_encode_pack_v1(
+            [driver_frozen_provider_project_hir_to_fpt2_v1(hir_g1, "x86_64-win32")], 1).unwrap()
+        _sim_fpt2_g2 = frozen_provider_fpt2_encode_pack_v1(
+            [driver_frozen_provider_project_hir_to_fpt2_v1(hir_g2, "x86_64-win32")], 2).unwrap()
+        _sim_tldr_g1 = tldr_pack_encode_v1(
+            [TldrPackModuleInputV1(module_id: "pkg.g1", source: "pub fn fn_g1(): pass")], 1).unwrap()
+        _sim_tldr_g2 = tldr_pack_encode_v1(
+            [TldrPackModuleInputV1(module_id: "pkg.g2", source: "pub fn fn_g2(): pass")], 2).unwrap()
+
+        val ports = _sim_ports()
+        val fpt_paths_g1 = ["g1.fpt2"]
+        val tldr_paths_g1 = ["g1.tldrp1"]
+        val t1 = ShmWorkerTaskV1(
+            task_id: "t1", generation: 1, snapshot_digest: "s1", slab_root_dir: ".",
+            fpt2_slab_paths: fpt_paths_g1, tldr_slab_paths: tldr_paths_g1, spab_slab_paths: [],
+            module_paths: ["m1.spl"], output_dir: "", mir_queue: "", hir_queue: "",
+            owner: "w0", shutdown: false, worker_args: []
+        )
+        val t2 = ShmWorkerTaskV1(
+            task_id: "t2", generation: 1, snapshot_digest: "s1", slab_root_dir: ".",
+            fpt2_slab_paths: fpt_paths_g1, tldr_slab_paths: tldr_paths_g1, spab_slab_paths: [],
+            module_paths: ["m2.spl", "m3.spl"], output_dir: "", mir_queue: "", hir_queue: "",
+            owner: "w0", shutdown: false, worker_args: []
+        )
+        val t3 = ShmWorkerTaskV1(
+            task_id: "t3", generation: 2, snapshot_digest: "s2", slab_root_dir: ".",
+            fpt2_slab_paths: ["g2.fpt2"], tldr_slab_paths: ["g2.tldrp1"], spab_slab_paths: [],
+            module_paths: ["m4.spl"], output_dir: "", mir_queue: "", hir_queue: "",
+            owner: "w0", shutdown: false, worker_args: []
+        )
+        val t_stop = ShmWorkerTaskV1(
+            task_id: "stop", generation: 2, snapshot_digest: "s2", slab_root_dir: ".",
+            fpt2_slab_paths: [], tldr_slab_paths: [], spab_slab_paths: [],
+            module_paths: [], output_dir: "", mir_queue: "", hir_queue: "",
+            owner: "w0", shutdown: true, worker_args: []
+        )
+        var flat_lines: [text] = []
+        for raw_frame in [
+            win_shm_task_encode_sdn_v1(t1),
+            win_shm_task_encode_sdn_v1(t2),
+            win_shm_task_encode_sdn_v1(t3),
+            win_shm_task_encode_sdn_v1(t_stop)
+        ]:
+            for ln in raw_frame.split("\n"):
+                flat_lines.push(ln)
+        _w_in_frames = flat_lines
+        _w_in_idx = 0
+        _w_out_results = []
+        _w_mir_port_seen = false
+
+        step("run worker loop across gen 1 reuse, gen 2 rotation, and shutdown")
+        val r_line = \():
+            if _w_in_idx >= _w_in_frames.len():
+                return Ok(None)
+            val frame = _w_in_frames[_w_in_idx]
+            _w_in_idx = _w_in_idx + 1
+            Ok(Some(frame))
+        val w_frame = \(raw_res):
+            match win_shm_result_decode_sdn_v1(raw_res):
+                case Ok(dec): _w_out_results.push(dec)
+                case Err(_): pass
+            true
+        val run_one = \(task, cache):
+            if task.generation == 1 and cache.fpt2_handles.contains_key("1:g1.fpt2"):
+                if cache.fpt2_handles["1:g1.fpt2"].open:
+                    _w_mir_port_seen = true
+            (0, task.module_paths, "")
+        val loop_rc = win_shm_worker_loop_with_ports_v1(
+            "win-w0", 7001, ".", ports, r_line, w_frame, run_one)
+        expect(loop_rc).to_equal(0)
+        expect(_w_mir_port_seen).to_equal(true)
+        expect(_w_out_results.len()).to_equal(4)
+        # Task 1 opens 2 slabs once; Task 2 reuses both with 0 opens; Task 3 rotates to gen 2; Stop retires pins == 0.
+        expect(_w_out_results[0].mapped_slabs_opened).to_equal(2)
+        expect(_w_out_results[0].mapped_slabs_reused).to_equal(0)
+        expect(_w_out_results[0].pin_count).to_equal(2)
+        expect(_w_out_results[1].mapped_slabs_opened).to_equal(0)
+        expect(_w_out_results[1].mapped_slabs_reused).to_equal(2)
+        expect(_w_out_results[2].mapped_slabs_opened).to_equal(2)
+        expect(_w_out_results[3].pin_count).to_equal(0)
+        expect(_sim_open_count).to_equal(4)
+        expect(_sim_close_count).to_equal(4)
+
+        val mir_port = driver_pipeline_build_fpt2_mir_port_v1(
+            ["g1.fpt2"], {"pkg.g1": hir_g1}, ports.fpt2_port, true, 1)
+        expect(mir_port.enabled).to_equal(true)
+        val dq = mir_frozen_provider_port_lookup_decl_v1(mir_port, "pkg.g1", "fn_g1")
+        expect(dq.result.is_ok()).to_equal(true)
+        driver_pipeline_close_fpt2_mir_port_v1(mir_port)
+        expect(_sim_close_count).to_equal(_sim_open_count)
+
+        step("rollback partial mapped handles and pins when prepare_generation fails mid-way")
+        val partial_bad = ShmWorkerTaskV1(
+            task_id: "t-bad-tldr", generation: 1, snapshot_digest: "s1", slab_root_dir: ".",
+            fpt2_slab_paths: ["g1.fpt2"], tldr_slab_paths: ["missing.tldrp1"], spab_slab_paths: [],
+            module_paths: ["m1.spl"], output_dir: "", mir_queue: "", hir_queue: "",
+            owner: "w0", shutdown: false, worker_args: []
+        )
+        val fresh_cache = win_shm_worker_cache_new_v1("win-rollback", 7002, ".")
+        val prep_fail = win_shm_worker_prepare_generation_v1(fresh_cache, partial_bad, ports)
+        expect(prep_fail.ok).to_equal(false)
+        expect(win_shm_worker_cache_pin_count_v1(prep_fail.cache)).to_equal(0)
+        expect(_sim_close_count).to_equal(_sim_open_count)
+
+        val traversal_bad = ShmWorkerTaskV1(
+            task_id: "t-trav", generation: 1, snapshot_digest: "s1", slab_root_dir: "build/slabs",
+            fpt2_slab_paths: ["../secret.fpt2"], tldr_slab_paths: [], spab_slab_paths: [],
+            module_paths: ["m1.spl"], output_dir: "", mir_queue: "", hir_queue: "",
+            owner: "w0", shutdown: false, worker_args: []
+        )
+        val prep_trav = win_shm_worker_prepare_generation_v1(fresh_cache, traversal_bad, ports)
+        expect(prep_trav.ok).to_equal(false)
+        expect(prep_trav.error).to_contain("slab-path-traversal")
+        expect(_sim_close_count).to_equal(_sim_open_count)
+
+        val dot_bad = ShmWorkerTaskV1(
+            task_id: "t-dot", generation: 1, snapshot_digest: "s1", slab_root_dir: "build/slabs",
+            fpt2_slab_paths: ["."], tldr_slab_paths: [], spab_slab_paths: [],
+            module_paths: ["m1.spl"], output_dir: "", mir_queue: "", hir_queue: "",
+            owner: "w0", shutdown: false, worker_args: []
+        )
+        val prep_dot = win_shm_worker_prepare_generation_v1(fresh_cache, dot_bad, ports)
+        expect(prep_dot.ok).to_equal(false)
+        expect(prep_dot.error).to_contain("slab-path-escapes-root")
+        expect(_sim_close_count).to_equal(_sim_open_count)
+        _sim_reset_slabs()
+
+    it "dispatches batches across a persistent worker pool and seals dead worker claims fail-closed":
+        step("run 4 module batches over 2 persistent pool workers")
+        _p_spawned = []
+        _p_queues = {}
+        _p_killed = []
+        _p_waited = []
+
+        val t_spawn = \(slot_id, args):
+            val pid = 9000 + slot_id
+            _p_spawned.push(pid)
+            _p_queues[pid] = []
+            Ok(pid)
+        val t_send = \(pid, frame):
+            match win_shm_task_decode_sdn_v1(frame):
+                case Err(_): false
+                case Ok(t):
+                    var q = _p_queues[pid] ?? []
+                    val res = ShmWorkerResultV1(
+                        task_id: t.task_id,
+                        generation: t.generation,
+                        ok: true,
+                        exit_code: 0,
+                        modules_completed: t.module_paths.len(),
+                        mapped_slabs_reused: if t.task_id.ends_with("-0") or t.task_id.ends_with("-1"): 0 else: 2,
+                        mapped_slabs_opened: if t.task_id.ends_with("-0") or t.task_id.ends_with("-1"): 2 else: 0,
+                        live_mir_modules: 0,
+                        session_sweeps: 1,
+                        pin_count: if t.shutdown: 0 else: 2,
+                        error: "",
+                        object_paths: []
+                    )
+                    q.push(win_shm_result_encode_sdn_v1(res))
+                    _p_queues[pid] = q
+                    true
+        val t_recv = \(pid, timeout_ms):
+            var q = _p_queues[pid] ?? []
+            if q.len() == 0:
+                return Err("empty")
+            val head = q[0]
+            var tail: [text] = []
+            var idx: i64 = 1
+            while idx < q.len():
+                tail.push(q[idx])
+                idx = idx + 1
+            _p_queues[pid] = tail
+            Ok(head)
+        val t_alive = \(pid): true
+        val t_kill = \(pid):
+            _p_killed.push(pid)
+            true
+        val t_wait = \(pid):
+            _p_waited.push(pid)
+            0
+        val port = win_shm_pool_transport_custom_v1(
+            t_spawn, t_send, t_recv, t_alive, t_kill, t_wait)
+
+        val pool = win_mapped_pool_new_v1(
+            WinShmPoolBackendModeV1.WinPersistentPool, 2, 1, "snap1",
+            "build/ir_shm", ["g1.fpt2"], ["g1.tldrp1"], [], "", "", -3
+        )
+        val batches = [["a.spl"], ["b.spl"], ["c.spl"], ["d.spl"]]
+        val done_res = win_mapped_pool_run_with_port_v1(pool, batches, ["--threads=1"], port, 5000)
+        expect(done_res.is_ok()).to_equal(true)
+        val done_pool = done_res.unwrap()
+        expect(done_pool.dispatched_tasks_total).to_equal(4)
+        expect(done_pool.failed_tasks_total).to_equal(0)
+        expect(done_pool.slabs_reused_total).to_equal(4)
+        expect(win_mapped_pool_active_pin_count_v1(done_pool)).to_equal(0)
+        expect(_p_waited.len()).to_equal(2)
+        expect(win_mapped_pool_stats_sdn_v1(done_pool).contains("slabs_reused_total: 4")).to_equal(true)
+
+        val empty_pool = win_mapped_pool_new_v1(
+            WinShmPoolBackendModeV1.WinPersistentPool, 2, 1, "snap_empty",
+            "build/ir_shm", [], [], [], "", "", -3, "build/export"
+        )
+        val empty_run = win_mapped_pool_run_with_port_v1(empty_pool, [], ["--threads=1"], port, 1000)
+        expect(empty_run.is_ok()).to_equal(true)
+        expect(empty_run.unwrap().spawned_workers_total).to_equal(0)
+
+        expect(done_pool.dispatched_owners.len()).to_equal(4)
+        expect(done_pool.dispatched_owners[0]).to_equal("win-shm-0/4@g1")
+        expect(done_pool.dispatched_owners[2]).to_equal("win-shm-2/4@g1")
+
+        step("simulate worker crash and reclaim pin + seal ledger CRASH")
+        val tmp_q = "build/test_tmp/win_pool_crash_{getpid()}"
+        val _created = dir_create_all(tmp_q)
+        expect(hir_shard_recovery_inventory(tmp_q, "id-1", ["mod_x.spl", "mod_y.spl"])).to_equal(true)
+        expect(hir_shard_recovery_claim(tmp_q, "win-shm-0/1@g1", "mod_x.spl", "k_x")).to_equal(1)
+
+        var crash_pool = win_mapped_pool_new_v1(
+            WinShmPoolBackendModeV1.WinPersistentPool, 1, 1, "snap_crash",
+            "build/ir_shm", ["g1.fpt2"], [], [], tmp_q, "", -3
+        )
+        # Simulate crash during pool execution via failing recv transport on task 0
+        val crash_port = win_shm_pool_transport_custom_v1(
+            \(slot_id, args): Ok(9100 + slot_id),
+            \(pid, frame): true,
+            \(pid, timeout_ms): Err("worker-pipe-eof"),
+            \(pid): false,
+            \(pid): true,
+            \(pid): -11
+        )
+        val crash_run = win_mapped_pool_run_with_port_v1(
+            crash_pool, [["mod_x.spl"]], ["--threads=1"], crash_port, 1000)
+        expect(crash_run.is_ok()).to_equal(true)
+        val after_crash = crash_run.unwrap()
+        expect(after_crash.failed_tasks_total).to_equal(1)
+        expect(after_crash.dead_worker_recoveries).to_be_greater_than(0)
+        expect(win_mapped_pool_active_pin_count_v1(after_crash)).to_equal(0)
+        expect(hir_shard_recovery_row_terminal_v1(tmp_q, "mod_x.spl")).to_equal(true)
+        val _closed = hir_shard_recovery_close_inventory(tmp_q, false)
+        val _rm = dir_remove_all(tmp_q)
+
+        step("seal ledger CRASH on send failure and decode failure, and shut down all slots on respawn error")
+        val tmp_q2 = "build/test_tmp/win_pool_err_{getpid()}"
+        val _created2 = dir_create_all(tmp_q2)
+        expect(hir_shard_recovery_inventory(tmp_q2, "id-2", ["mod_s.spl", "mod_d.spl"])).to_equal(true)
+        expect(hir_shard_recovery_claim(tmp_q2, "win-shm-0/1@g1", "mod_s.spl", "k_s")).to_equal(1)
+
+        _p_killed = []
+        _p_waited = []
+        val sf_spawn = \(slot_id, args): Ok(9200 + slot_id)
+        val sf_send = \(pid, frame): false
+        val sf_recv = \(pid, timeout_ms): Err("unused")
+        val sf_alive = \(pid): false
+        val sf_kill = \(pid):
+            _p_killed.push(pid)
+            true
+        val sf_wait = \(pid):
+            _p_waited.push(pid)
+            return -1
+        val send_fail_port = win_shm_pool_transport_custom_v1(
+            sf_spawn, sf_send, sf_recv, sf_alive, sf_kill, sf_wait)
+        val send_fail_pool = win_mapped_pool_new_v1(
+            WinShmPoolBackendModeV1.WinPersistentPool, 1, 1, "snap_sf",
+            "build/ir_shm", [], [], [], tmp_q2, "", -3
+        )
+        val sf_res = win_mapped_pool_run_with_port_v1(
+            send_fail_pool, [["mod_s.spl"]], ["--threads=1"], send_fail_port, 1000)
+        expect(sf_res.is_ok()).to_equal(true)
+        expect(sf_res.unwrap().failed_tasks_total).to_equal(1)
+        expect(sf_res.unwrap().dead_worker_recoveries).to_equal(3)
+        expect(win_mapped_pool_active_pin_count_v1(sf_res.unwrap())).to_equal(0)
+        expect(_p_killed.len()).to_equal(3)
+        expect(_p_waited.len()).to_equal(3)
+        expect(hir_shard_recovery_row_terminal_v1(tmp_q2, "mod_s.spl")).to_equal(true)
+
+        step("retry crashed batch on replacement worker and succeed with unique owners")
+        _p_spawn_attempt = 0
+        _p_queues = {}
+        val retry_spawn = \(slot_id, args):
+            _p_spawn_attempt = _p_spawn_attempt + 1
+            val pid = 9400 + _p_spawn_attempt
+            _p_queues[pid] = []
+            Ok(pid)
+        val retry_send = \(pid, frame):
+            if pid == 9401 and frame.contains("task-g1-0") and frame.contains("shutdown: false"):
+                return true
+            match win_shm_task_decode_sdn_v1(frame):
+                case Err(_): false
+                case Ok(t):
+                    var q = _p_queues[pid] ?? []
+                    val r = ShmWorkerResultV1(
+                        task_id: t.task_id, generation: t.generation, ok: true, exit_code: 0,
+                        modules_completed: t.module_paths.len(), mapped_slabs_reused: 0,
+                        mapped_slabs_opened: 0, live_mir_modules: 0, session_sweeps: 1,
+                        pin_count: 0, error: "", object_paths: []
+                    )
+                    q.push(win_shm_result_encode_sdn_v1(r))
+                    _p_queues[pid] = q
+                    true
+        val retry_recv = \(pid, timeout_ms):
+            if pid == 9401:
+                return Err("worker-crashed-once")
+            var q = _p_queues[pid] ?? []
+            if q.len() == 0:
+                return Err("empty")
+            val head = q[0]
+            _p_queues[pid] = []
+            Ok(head)
+        val retry_alive = \(pid): pid != 9401
+        val retry_kill = \(pid): true
+        val retry_wait = \(pid): 0
+        val retry_port = win_shm_pool_transport_custom_v1(
+            retry_spawn, retry_send, retry_recv, retry_alive, retry_kill, retry_wait)
+        val retry_pool = win_mapped_pool_new_v1(
+            WinShmPoolBackendModeV1.WinPersistentPool, 1, 1, "snap_retry",
+            "build/ir_shm", [], [], [], "", "", -3
+        )
+        val retry_res = win_mapped_pool_run_with_port_v1(
+            retry_pool, [["mod_r.spl"]], ["--threads=1"], retry_port, 1000)
+        expect(retry_res.is_ok()).to_equal(true)
+        expect(retry_res.unwrap().failed_tasks_total).to_equal(0)
+        expect(retry_res.unwrap().dead_worker_recoveries).to_equal(1)
+        expect(retry_res.unwrap().dispatched_owners.len()).to_equal(2)
+        expect(retry_res.unwrap().dispatched_owners[0]).to_equal("win-shm-0/1@g1")
+        expect(retry_res.unwrap().dispatched_owners[1]).to_equal("win-shm-0/1@g1~r1")
+
+        expect(hir_shard_recovery_claim(tmp_q2, "win-shm-0/2@g1", "mod_d.spl", "k_d")).to_equal(1)
+        _p_killed = []
+        _p_spawn_attempt = 0
+        val df_spawn = \(slot_id, args):
+            _p_spawn_attempt = _p_spawn_attempt + 1
+            if _p_spawn_attempt == 1:
+                return Ok(9300 + slot_id)
+            Err("respawn-boom")
+        val df_send = \(pid, frame): true
+        val df_recv = \(pid, timeout_ms): Ok("corrupt-frame")
+        val df_alive = \(pid): false
+        val df_kill = \(pid):
+            _p_killed.push(pid)
+            true
+        val df_wait = \(pid): 0
+        val dec_fail_port = win_shm_pool_transport_custom_v1(
+            df_spawn, df_send, df_recv, df_alive, df_kill, df_wait)
+        val dec_fail_pool = win_mapped_pool_new_v1(
+            WinShmPoolBackendModeV1.WinPersistentPool, 1, 1, "snap_df",
+            "build/ir_shm", [], [], [], tmp_q2, "", -3
+        )
+        val df_res = win_mapped_pool_run_with_port_v1(
+            dec_fail_pool, [["mod_d.spl"], ["mod_e.spl"]], ["--threads=1"], dec_fail_port, 1000)
+        expect(df_res.is_err()).to_equal(true)
+        expect(_p_killed.len()).to_equal(1)
+        expect(hir_shard_recovery_row_terminal_v1(tmp_q2, "mod_d.spl")).to_equal(true)
+        val _closed2 = hir_shard_recovery_close_inventory(tmp_q2, false)
+        val _rm2 = dir_remove_all(tmp_q2)
+        val _live_t = win_shm_pool_transport_live_v1("simple")
+
+describe "Lane D POSIX Fork COW Calibration & Batch MIR Reclaim":
+    it "calibrates child memory budget to 4194304 KiB when IR SHM is active":
+        step("verify calibrated fork child budget and memo behavior")
+        expect(native_mir_fork_child_kb_calibrated_v1("", false)).to_equal(NATIVE_MIR_FORK_CHILD_KB_DEFAULT_V1)
+        expect(native_mir_fork_child_kb_calibrated_v1("", true)).to_equal(NATIVE_MIR_FORK_CHILD_KB_SHM_DEFAULT_V1)
+        expect(NATIVE_MIR_FORK_CHILD_KB_SHM_DEFAULT_V1).to_equal(4194304)
+        expect(native_mir_fork_child_kb_calibrated_v1("2097152", true)).to_equal(2097152)
+
+        native_mir_fork_env_memo_reset_v1()
+        native_mir_fork_set_ir_shm_active_v1(true)
+        val saved_kb = env_get("SIMPLE_MIR_FORK_CHILD_KB") ?? ""
+        val _s1 = env_set("SIMPLE_MIR_FORK_CHILD_KB", "")
+        expect(native_mir_fork_child_kb_v1()).to_equal(4194304)
+        val _s1b = env_set("SIMPLE_MIR_FORK_CHILD_KB", "999")
+        expect(native_mir_fork_child_kb_v1()).to_equal(4194304)
+        val _s2 = env_set("SIMPLE_MIR_FORK_CHILD_KB", saved_kb)
+
+        val saved_batch = env_get("SIMPLE_MIR_FORK_BATCH") ?? ""
+        native_mir_fork_env_memo_reset_v1()
+        val _b1 = env_set("SIMPLE_MIR_FORK_BATCH", "42")
+        expect(native_mir_fork_batch_v1()).to_equal(42)
+        val _b2 = env_set("SIMPLE_MIR_FORK_BATCH", "99")
+        expect(native_mir_fork_batch_v1()).to_equal(42)
+        val _b3 = env_set("SIMPLE_MIR_FORK_BATCH", saved_batch)
+        native_mir_fork_set_ir_shm_active_v1(false)
+        native_mir_fork_env_memo_reset_v1()
+
+    it "unifies fork-workers residency admission with IR SHM and tracks per-batch HIR eviction":
+        step("verify fork-workers refused without SHM but admitted with SHM")
+        expect(mir_shard_hir_residency_refusal_v1("1", "0/2", "", "", "4", "", false, false, false, true, false, false, true, "q")).to_equal("fork-workers")
+        expect(mir_shard_hir_residency_refusal_with_shm_v1("1", "0/2", "", "", "4", "", false, false, false, true, false, false, true, "q", true)).to_equal("")
+        expect(mir_shard_hir_residency_refusal_with_shm_v1("1", "0/2", "", "", "4", "", false, false, false, true, false, false, true, "q", false)).to_equal("fork-workers")
+
+        step("verify HIR residency per-batch eviction counter increments cleanly")
+        mir_shard_hir_residency_reset_v1()
+        val before = mir_shard_hir_residency_evicted_count_v1()
+        mir_shard_hir_residency_note_v1("src/pkg/evicted_demo.spl", "pkg.evicted_demo", "k1", "b1", "lib", "full")
+        expect(mir_shard_hir_residency_mark_evicted_v1("src/pkg/evicted_demo.spl")).to_equal(true)
+        expect(mir_shard_hir_residency_evicted_v1().contains("pkg.evicted_demo")).to_equal(true)
+        expect(mir_shard_hir_residency_evicted_count_v1()).to_equal(before + 1)
+
+    it "gates SIMPLE_BATCH_MIR_RECLAIM=1 and enforces LTO bitcode handoff retirement gate":
+        step("verify SIMPLE_BATCH_MIR_RECLAIM memoized gate")
+        val saved_reclaim = env_get("SIMPLE_BATCH_MIR_RECLAIM") ?? ""
+        driver_pipeline_batch_mir_reclaim_memo_reset_v1()
+        val _r1 = env_set("SIMPLE_BATCH_MIR_RECLAIM", "1")
+        expect(driver_pipeline_batch_mir_reclaim_active_v1(false, false)).to_equal(true)
+
+        driver_pipeline_batch_mir_reclaim_memo_reset_v1()
+        val _r0 = env_set("SIMPLE_BATCH_MIR_RECLAIM", "0")
+        expect(driver_pipeline_batch_mir_reclaim_active_v1(false, false)).to_equal(false)
+
+        driver_pipeline_batch_mir_reclaim_memo_reset_v1()
+        val _rb = env_set("SIMPLE_BATCH_MIR_RECLAIM", "yes")
+        expect(driver_pipeline_batch_mir_reclaim_active_v1(true, true)).to_equal(false)
+
+        driver_pipeline_batch_mir_reclaim_memo_reset_v1()
+        val _rr = env_set("SIMPLE_BATCH_MIR_RECLAIM", saved_reclaim)
+
+        step("verify LTO retirement gate blocks while live_mir_modules > 0")
+        val c_zero = batch_memory_counters_empty_v1()
+        val c_live = BatchMemoryCountersV1(
+            batches_flushed: 1,
+            modules_claimed: 2,
+            modules_reclaimed: 0,
+            modules_release_skipped: 0,
+            live_mir_modules: 2,
+            peak_live_mir_modules: 2,
+            live_mir_bytes_est: 0,
+            peak_live_mir_bytes_est: 0,
+            reclaimed_mir_bytes_est: 0,
+            outstanding_object_bytes: 0,
+            peak_outstanding_object_bytes: 0,
+            spooled_object_bytes: 0,
+            cache_hit_zero_copy_count: 0
+        )
+        expect(driver_pipeline_lto_retirement_gate_ready_v1(c_live, 1)).to_equal(false)
+        expect(driver_pipeline_lto_retirement_gate_ready_v1(c_zero, 1)).to_equal(true)
+        expect(driver_pipeline_lto_retirement_gate_ready_v1(c_live, 0)).to_equal(true)
+
+        step("verify probe_supported treats -3 as unsupported and 0 as supported, and queue refusal receipt parses -3")
+        expect(native_mir_fork_probe_supported_v1(NATIVE_MIR_FORK_UNSUPPORTED_CODE_V1)).to_equal(false)
+        expect(native_mir_fork_probe_supported_v1(0)).to_equal(true)
+        val tmp_refusal_q = "build/test_tmp/fork_refusal_{getpid()}"
+        val _cr_rq = dir_create_all(tmp_refusal_q)
+        val _wr_rq = file_write("{tmp_refusal_q}/fork_refusal_code", "-3")
+        expect(native_mir_fork_queue_refusal_code_v1(tmp_refusal_q)).to_equal(-3)
+        val _rm_rq = dir_remove_all(tmp_refusal_q)
+
+        native_mir_fork_set_persistent_worker_v1(true)
+        native_mir_fork_exit_v1(0)
+        expect(native_mir_fork_persistent_exit_code_v1()).to_equal(0)
+        native_mir_fork_set_persistent_worker_v1(false)
+
+    it "collects relative slab paths, rejects bare '.', pipelines multi-slot dispatch, and wires persistent FPT2 handles":
+        step("verify native_build_collect_slab_paths_v1 yields relative paths accepted under slab_root_dir")
+        val tmp_slabs = "build/test_tmp/collect_slabs_{getpid()}"
+        val _cs_d = dir_create_all(tmp_slabs)
+        val _cs_f1 = file_write("{tmp_slabs}/alpha.fpt2", "stub")
+        val _cs_f2 = file_write("{tmp_slabs}/beta.tldrp1", "stub")
+        val rel_fpt2 = native_build_collect_slab_paths_v1(tmp_slabs, ".fpt2")
+        expect(rel_fpt2.len()).to_equal(1)
+        expect(rel_fpt2[0]).to_equal("alpha.fpt2")
+        val rel_tldr = native_build_collect_slab_paths_v1(tmp_slabs, ".tldrp1")
+        expect(rel_tldr.len()).to_equal(1)
+        expect(rel_tldr[0]).to_equal("beta.tldrp1")
+        val _rm_slabs = dir_remove_all(tmp_slabs)
+        val utf8_slabs = "build/test_tmp/collect_slabs_한글_{getpid()}/"
+        val _cs_ud = dir_create_all(utf8_slabs)
+        val _cs_uf = file_write("{utf8_slabs}gamma.fpt2", "stub")
+        val rel_utf8 = native_build_collect_slab_paths_v1(utf8_slabs, ".fpt2")
+        expect(rel_utf8.len()).to_equal(1)
+        expect(rel_utf8[0]).to_equal("gamma.fpt2")
+        val _rm_uslabs = dir_remove_all("build/test_tmp/collect_slabs_한글_{getpid()}")
+
+        step("verify bare '.' slab path is rejected when slab_root_dir is empty")
+        _sim_reset_slabs()
+        val ports = _sim_ports()
+        val bare_dot_task = ShmWorkerTaskV1(
+            task_id: "t_bare_dot", generation: 1, snapshot_digest: "s_dot", slab_root_dir: "",
+            fpt2_slab_paths: ["."], tldr_slab_paths: [], spab_slab_paths: [],
+            module_paths: ["m1.spl"], output_dir: "", mir_queue: "", hir_queue: "",
+            owner: "w0", shutdown: false, worker_args: []
+        )
+        val bare_dot_prep = win_shm_worker_prepare_generation_v1(
+            win_shm_worker_cache_new_v1("w_dot", 11, ""), bare_dot_task, ports)
+        expect(bare_dot_prep.ok).to_equal(false)
+        expect(bare_dot_prep.error).to_contain("invalid-slab-filename")
+
+        step("verify concurrent multi-slot pipelining sends to both slots before draining slot 0")
+        _p_queues = {}
+        _p_trace = []
+        val pl_spawn = \(slot_id, args):
+            val pid = 9500 + slot_id
+            _p_queues[pid] = []
+            Ok(pid)
+        val pl_send = \(pid, frame):
+            match win_shm_task_decode_sdn_v1(frame):
+                case Err(_): false
+                case Ok(t):
+                    if not t.shutdown:
+                        _p_trace.push("send:{pid}:{t.task_id}")
+                    var q = _p_queues[pid] ?? []
+                    val res = ShmWorkerResultV1(
+                        task_id: t.task_id, generation: t.generation, ok: true, exit_code: 0,
+                        modules_completed: t.module_paths.len(), mapped_slabs_reused: 0,
+                        mapped_slabs_opened: 0, live_mir_modules: 0, session_sweeps: 1,
+                        pin_count: if t.shutdown: 0 else: 1, error: "", object_paths: []
+                    )
+                    q.push(win_shm_result_encode_sdn_v1(res))
+                    _p_queues[pid] = q
+                    true
+        val pl_recv = \(pid, timeout_ms):
+            var q = _p_queues[pid] ?? []
+            if q.len() == 0:
+                return Err("empty")
+            val head = q[0]
+            match win_shm_result_decode_sdn_v1(head):
+                case Ok(r):
+                    if r.modules_completed > 0:
+                        _p_trace.push("recv:{pid}:{r.task_id}")
+                case Err(_): pass
+            var tail: [text] = []
+            var idx: i64 = 1
+            while idx < q.len():
+                tail.push(q[idx])
+                idx = idx + 1
+            _p_queues[pid] = tail
+            Ok(head)
+        val pl_alive = \(pid): true
+        val pl_kill = \(pid): true
+        val pl_wait = \(pid): 0
+        val pl_port = win_shm_pool_transport_custom_v1(
+            pl_spawn, pl_send, pl_recv, pl_alive, pl_kill, pl_wait)
+        val pl_pool = win_mapped_pool_new_v1(
+            WinShmPoolBackendModeV1.WinPersistentPool, 2, 1, "snap_pl",
+            "", [], [], [], "", "", -3
+        )
+        val pl_res = win_mapped_pool_run_with_port_v1(
+            pl_pool, [["a.spl"], ["b.spl"], ["c.spl"], ["d.spl"]], ["--threads=1"], pl_port, 1000)
+        expect(pl_res.is_ok()).to_equal(true)
+        expect(pl_res.unwrap().results.len()).to_equal(4)
+        expect(_p_trace.len()).to_be_greater_than(3)
+        expect(_p_trace[0]).to_start_with("send:9500:")
+        expect(_p_trace[1]).to_start_with("send:9501:")
+        expect(_p_trace[2]).to_start_with("recv:9500:")
+
+        step("verify persistent FPT2 handles wire into HIR registry and MirFrozenProviderPortV1 without double-close")
+        _sim_reset_slabs()
+        val hir_p = _mk_test_hir("pkg.persist", "fn_persist")
+        _sim_fpt2_g1 = frozen_provider_fpt2_encode_pack_v1(
+            [driver_frozen_provider_project_hir_to_fpt2_v1(hir_p, "x86_64-win32")], 1).unwrap()
+        val fpt_mmap = frozen_provider_mmap_port_custom_v1(
+            _sim_fpt_open, _sim_fpt_size, _sim_fpt_u32, _sim_fpt_slice, _sim_fpt_close)
+        val tldr_mmap = tldr_pack_port_custom_v1(
+            _sim_tldr_open, _sim_tldr_size, _sim_tldr_slice, _sim_tldr_utf8, _sim_tldr_close)
+        val sp_open = \(p): Err("no-spab")
+        val sp_close = \(v): true
+        val swp = \(): true
+        val p_ports = win_shm_slab_ports_custom_v1(fpt_mmap, tldr_mmap, sp_open, sp_close, swp)
+
+        val saved_ir_shm = env_get("SIMPLE_IR_SHM") ?? ""
+        hir_cache_ir_shm_memo_reset_v1()
+        val _es1 = env_set("SIMPLE_IR_SHM", "1")
+        _w_hir_registered_seen = false
+        _w_persistent_port_ok = false
+        val p_task = ShmWorkerTaskV1(
+            task_id: "t_persist", generation: 1, snapshot_digest: "s_p", slab_root_dir: ".",
+            fpt2_slab_paths: ["g1.fpt2"], tldr_slab_paths: [], spab_slab_paths: [],
+            module_paths: ["m1.spl"], output_dir: "", mir_queue: "", hir_queue: "",
+            owner: "w0", shutdown: false, worker_args: []
+        )
+        val run_cb = \(t, c):
+            _w_hir_registered_seen = hir_fpt2_provider_has_module_v1("pkg.persist", Some(fpt_mmap))
+            val handles = win_shm_worker_cache_fpt2_handles_v1(c)
+            driver_pipeline_set_persistent_fpt2_handles_v1(handles)
+            val mport = driver_pipeline_build_fpt2_mir_port_from_handles_v1(handles, {}, fpt_mmap)
+            val q = mir_frozen_provider_port_lookup_decl_v1(mport, "pkg.persist", "fn_persist")
+            _w_persistent_port_ok = mport.enabled and q.result.is_ok()
+            driver_pipeline_clear_persistent_fpt2_handles_v1()
+            (0, t.module_paths, "")
+        val c0 = win_shm_worker_cache_new_v1("w_persist", 77, "")
+        val (c1, exec_r1) = win_shm_worker_execute_task_v1(c0, p_task, p_ports, run_cb)
+        expect(exec_r1.ok).to_equal(true)
+        expect(_w_hir_registered_seen).to_equal(true)
+        expect(_w_persistent_port_ok).to_equal(true)
+        # Task end clears HIR handle table without detaching the persistent cache handle
+        expect(_sim_open_count).to_equal(1)
+        expect(_sim_close_count).to_equal(0)
+        expect(hir_fpt2_provider_has_module_v1("pkg.persist", Some(fpt_mmap))).to_equal(false)
+        # Retire closes the mapped view exactly once
+        val c2 = win_shm_worker_retire_all_v1(c1, p_ports)
+        expect(_sim_close_count).to_equal(1)
+        expect(win_shm_worker_cache_pin_count_v1(c2)).to_equal(0)
+        hir_cache_ir_shm_memo_reset_v1()
+        val _es2 = env_set("SIMPLE_IR_SHM", saved_ir_shm)
+        _sim_reset_slabs()

@@ -1,0 +1,2027 @@
+# Windows Persistent Mapped Worker Pool & --persistent-shm Dispatch (SHM Phase 3-4 / Lane D).
+#
+# Design: doc/04_architecture/compiler/carbon_cross_process_ir_cache_sharing.md §3.2
+# Design: doc/05_design/compiler/memory/carbon_cross_process_ir_cache_sharing_design_v1.md §2.3
+#
+# Because Windows does not support POSIX fork() copy-on-write
+# (rt_fork_shared_heap_v1 returns -3), Windows (and explicit persistent-pool
+# runs) spawns N persistent `native_build_worker --persistent-shm` processes
+# once per build session:
+#   1. Coordinator dispatches module batches as stdin/stdout SDN frames
+#      (`shm_worker_task_v1` / `shm_worker_result_v1`).
+#   2. Each worker opens `PersistentMappedFileViewV1` (`CreateFileMappingW` /
+#      `MAP_SHARED` read-only) for `FPT2`, `TLDRP1`, and `.spab` pack slabs
+#      ONCE per generation and reuses those views across tasks in the same
+#      generation (`slabs_reused` increments, zero redundant re-opens).
+#   3. Active generations hold `ProviderPinLeaseV1` (`pin_count > 0`) and
+#      retire old generations cleanly (`pin_count == 0`) before detaching/closing
+#      old views.
+#   4. Between tasks, workers sweep session heaps (`transient_session_heap_end_v1`)
+#      and keep `live_mir_modules == 0`.
+#   5. Zero `app.buildrunner` imports and zero closure expansion beyond this file.
+
+use std.io_runtime.{file_exists, file_read, getpid, time_now_monotonic_ms}
+use std.nogc_sync_mut.io_runtime.{thread_sleep}
+use std.nogc_sync_mut.io.read_only_file_view.{PersistentMappedFileViewV1, ReadOnlyFileViewErrorV1}
+use std.nogc_sync_mut.io.process_ops.{
+    PipedReadV1,
+    process_spawn_piped_result, process_write_stdin_result,
+    process_read_stdout_timeout_result, process_is_piped_alive_result,
+    process_piped_exit_status_v1, process_close_piped_result, process_kill}
+use std.nogc_sync_mut.io.pipe.{Stdin, stdout_flush}
+use std.nogc_sync_mut.sffi.transient.{transient_session_heap_id_v1, transient_session_heap_end_v1}
+use std.common.crypto.sha256.{sha256_text}
+use compiler.hir.frozen_provider_mmap_v1.{
+    FPT2_VERSION_V1, FPT2_HEADER_BYTES_V1,
+    FrozenProviderMmapPortV1, FrozenProviderMappedHandleV1,
+    frozen_provider_mmap_parse_fpt2_header_v1, frozen_provider_mmap_detach_v1}
+use compiler.hir.frozen_provider_mmap_live_port_v1.{frozen_provider_mmap_port_live_v1}
+use compiler.hir.frozen_provider_table_v1.{
+    FrozenProviderArtifactV1, FrozenProviderStoreV1, ProviderPinLeaseV1,
+    frozen_provider_store_new_v1, frozen_provider_publish_v1,
+    frozen_provider_pin_latest_v1, frozen_provider_retire_pin_v1,
+    frozen_provider_pin_count_v1, frozen_provider_evict_unpinned_mmap_v1,
+    frozen_provider_fpt2_attach_artifact_v1}
+use compiler.driver.cache.tldr_summary_v1.{
+    TldrPackPortV1, TldrPackViewV1,
+    tldr_pack_port_live_v1, tldr_pack_open_mmap_v1, tldr_pack_close_v1}
+use compiler.frontend.core.flat_pool_packed_v1.{SpabPackViewV1}
+use compiler.frontend.frontend_spab_cache_v1.{
+    frontend_spab_pack_open_v1, frontend_spab_pack_close_v1}
+use compiler.driver.driver_hir_cache.{
+    hir_fpt2_provider_register_handle_v1, hir_fpt2_provider_clear_v1}
+use compiler.driver.driver_hir_recovery.{hir_shard_recovery_seal, hir_shard_recovery_complete}
+use compiler.driver.driver_build.batch_memory_reclaim_v1.{
+    BatchMemoryCountersV1, batch_memory_counters_empty_v1,
+    batch_memory_record_module_live_v1, batch_memory_record_module_retired_v1,
+    batch_memory_record_batch_flushed_v1}
+
+pub const WIN_SHM_PERSISTENT_FLAG_V1: text = "--persistent-shm"
+pub const WIN_SHM_PERSISTENT_ENV_V1: text = "SIMPLE_WIN_PERSISTENT_SHM_POOL"
+pub const WIN_SHM_FORK_UNSUPPORTED_CODE_V1: i64 = -3
+pub const WIN_SHM_MAX_BATCH_RETRIES_V1: i64 = 2
+pub const SHM_WORKER_TASK_SCHEMA_V1: text = "simple.shm-worker-task/v1"
+pub const SHM_WORKER_RESULT_SCHEMA_V1: text = "simple.shm-worker-result/v1"
+pub const SHM_FRAME_BEGIN_V1: text = "---SHM_FRAME_BEGIN_V1---"
+pub const SHM_FRAME_END_V1: text = "---SHM_FRAME_END_V1---"
+
+pub enum WinShmPoolBackendModeV1:
+    Disabled
+    PosixForkCow
+    WinPersistentPool
+
+pub enum WinShmForkFallbackActionV1:
+    UsePosixForkCow
+    FallbackToWinPersistentPool
+    DeclineFork
+
+# reason: scalar fork return code and boolean platform flags select typed backend mode
+@allow(primitive_api)
+pub fn win_shm_pool_select_mode_v1(
+    is_windows: bool,
+    fork_workers: i64,
+    requested_threads: i64,
+    fork_probe_code: i64,
+    win_pool_enabled: bool,
+    persistent_env: text
+) -> WinShmPoolBackendModeV1:
+    val env_norm = persistent_env.trim()
+    if env_norm == "0":
+        return WinShmPoolBackendModeV1.Disabled
+    if env_norm == "1":
+        if not win_pool_enabled:
+            return WinShmPoolBackendModeV1.Disabled
+        return WinShmPoolBackendModeV1.WinPersistentPool
+    val want_parallel = fork_workers > 1 or requested_threads > 1
+    if is_windows or fork_probe_code == WIN_SHM_FORK_UNSUPPORTED_CODE_V1:
+        if win_pool_enabled and want_parallel:
+            return WinShmPoolBackendModeV1.WinPersistentPool
+        return WinShmPoolBackendModeV1.Disabled
+    if fork_workers > 1:
+        return WinShmPoolBackendModeV1.PosixForkCow
+    WinShmPoolBackendModeV1.Disabled
+
+pub fn win_shm_pool_mode_name_v1(mode: WinShmPoolBackendModeV1) -> text:
+    match mode:
+        case WinShmPoolBackendModeV1.Disabled: "disabled"
+        case WinShmPoolBackendModeV1.PosixForkCow: "posix-fork-cow"
+        case WinShmPoolBackendModeV1.WinPersistentPool: "win-persistent-pool"
+
+# Handle rt_fork_shared_heap_v1() result gracefully: -3 on Windows (or
+# unsupported POSIX host) routes to the persistent mapped worker pool instead
+# of treating -3 as a build failure.
+# reason: raw fork status code and boolean host/policy flags drive fallback enum
+@allow(primitive_api)
+pub fn win_shm_handle_fork_result_v1(
+    fork_code: i64,
+    is_windows: bool,
+    win_pool_enabled: bool
+) -> WinShmForkFallbackActionV1:
+    if fork_code >= 0:
+        return WinShmForkFallbackActionV1.UsePosixForkCow
+    if (fork_code == WIN_SHM_FORK_UNSUPPORTED_CODE_V1 or is_windows) and win_pool_enabled:
+        return WinShmForkFallbackActionV1.FallbackToWinPersistentPool
+    WinShmForkFallbackActionV1.DeclineFork
+
+# reason: CLI argv predicate inspects presence of --persistent-shm flag
+@allow(primitive_api)
+pub fn win_shm_args_has_persistent_flag_v1(args: [text]) -> bool:
+    for arg in args:
+        if arg == WIN_SHM_PERSISTENT_FLAG_V1:
+            return true
+    false
+
+pub fn win_shm_strip_persistent_flag_v1(args: [text]) -> [text]:
+    var out: [text] = []
+    for arg in args:
+        if arg != WIN_SHM_PERSISTENT_FLAG_V1:
+            out.push(arg)
+    out
+
+pub fn win_shm_append_persistent_flag_v1(args: [text]) -> [text]:
+    var out: [text] = []
+    var seen = false
+    for arg in args:
+        if arg == WIN_SHM_PERSISTENT_FLAG_V1:
+            seen = true
+        out.push(arg)
+    if not seen:
+        out.push(WIN_SHM_PERSISTENT_FLAG_V1)
+    out
+
+# reason: SDN wire message carries generation integer and shutdown boolean
+@allow(primitive_api)
+pub struct ShmWorkerTaskV1:
+    schema: text = SHM_WORKER_TASK_SCHEMA_V1
+    task_id: text
+    generation: i64
+    snapshot_digest: text
+    slab_root_dir: text
+    fpt2_slab_paths: [text]
+    tldr_slab_paths: [text]
+    spab_slab_paths: [text]
+    module_paths: [text]
+    output_dir: text
+    mir_queue: text
+    hir_queue: text
+    owner: text
+    shutdown: bool = false
+    worker_args: [text] = []
+    export_dir: text = ""
+
+# reason: SDN wire response carries generation, completion counts, slab reuse metrics, and pin count
+@allow(primitive_api)
+pub struct ShmWorkerResultV1:
+    schema: text = SHM_WORKER_RESULT_SCHEMA_V1
+    task_id: text
+    generation: i64
+    ok: bool
+    exit_code: i64
+    modules_completed: i64
+    mapped_slabs_reused: i64
+    mapped_slabs_opened: i64
+    live_mir_modules: i64
+    session_sweeps: i64
+    pin_count: i64
+    error: text = ""
+    object_paths: [text] = []
+
+fn _win_copy_texts(src: [text]) -> [text]:
+    var out: [text] = []
+    for item in src:
+        out.push(item)
+    out
+
+fn _win_escape_sdn_text(s: text) -> text:
+    s.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r").replace("|", "\\p")
+
+fn _win_unescape_sdn_text(s: text) -> Result<text, text>:
+    var out = ""
+    var seg_start: i64 = 0
+    var i: i64 = 0
+    val n = s.byte_len()
+    while i < n:
+        val b = s.byte_at(i) as i64
+        if b == 92:
+            if i > seg_start:
+                out = out + s.substring(seg_start, i)
+            if i + 1 >= n:
+                return Err("trailing-sdn-escape")
+            val nxt = s.byte_at(i + 1) as i64
+            if nxt == 110:
+                out = out + "\n"
+            elif nxt == 114:
+                out = out + "\r"
+            elif nxt == 112:
+                out = out + "|"
+            elif nxt == 92:
+                out = out + "\\"
+            else:
+                return Err("unknown-sdn-escape")
+            i = i + 2
+            seg_start = i
+            continue
+        i = i + 1
+    if seg_start < n:
+        out = out + s.substring(seg_start, n)
+    Ok(out)
+
+fn _win_encode_list(items: [text]) -> text:
+    var parts: [text] = []
+    for item in items:
+        if item != "":
+            parts.push(_win_escape_sdn_text(item))
+    parts.join("|")
+
+fn _win_decode_list(raw: text) -> Result<[text], text>:
+    if raw == "":
+        return Ok([])
+    var out: [text] = []
+    var current = ""
+    var seg_start: i64 = 0
+    var i: i64 = 0
+    val n = raw.byte_len()
+    while i < n:
+        val b = raw.byte_at(i) as i64
+        if b == 92:
+            if i > seg_start:
+                current = current + raw.substring(seg_start, i)
+            if i + 1 >= n:
+                return Err("trailing-sdn-list-escape")
+            val nxt = raw.byte_at(i + 1) as i64
+            if nxt == 110:
+                current = current + "\n"
+            elif nxt == 114:
+                current = current + "\r"
+            elif nxt == 112:
+                current = current + "|"
+            elif nxt == 92:
+                current = current + "\\"
+            else:
+                return Err("unknown-sdn-list-escape")
+            i = i + 2
+            seg_start = i
+            continue
+        if b == 124:
+            if i > seg_start:
+                current = current + raw.substring(seg_start, i)
+            if current != "":
+                out.push(current)
+            current = ""
+            i = i + 1
+            seg_start = i
+            continue
+        i = i + 1
+    if seg_start < n:
+        current = current + raw.substring(seg_start, n)
+    if current != "":
+        out.push(current)
+    Ok(out)
+
+fn _win_parse_bool(raw: text) -> Result<bool, text>:
+    if raw == "true":
+        return Ok(true)
+    if raw == "false":
+        return Ok(false)
+    Err("invalid-bool:" + raw)
+
+fn _win_parse_i64(raw: text) -> Result<i64, text>:
+    val n = raw.byte_len()
+    if n == 0:
+        return Err("empty-int")
+    var idx: i64 = 0
+    var neg = false
+    if (raw.byte_at(0) as i64) == 45:
+        neg = true
+        idx = 1
+        if idx >= n:
+            return Err("invalid-int:" + raw)
+    if (n - idx) > 18:
+        return Err("int-overflow:" + raw)
+    var acc: i64 = 0
+    while idx < n:
+        val d = (raw.byte_at(idx) as i64) - 48
+        if d < 0 or d > 9:
+            return Err("invalid-int:" + raw)
+        acc = (acc * 10) + d
+        idx = idx + 1
+    Ok(if neg: -acc else: acc)
+
+pub fn win_shm_task_encode_sdn_v1(task: ShmWorkerTaskV1) -> text:
+    var lines: [text] = [
+        SHM_FRAME_BEGIN_V1,
+        "shm_worker_task_v1:",
+        "  schema: " + _win_escape_sdn_text(task.schema),
+        "  task_id: " + _win_escape_sdn_text(task.task_id),
+        "  generation: " + task.generation.to_text(),
+        "  snapshot_digest: " + _win_escape_sdn_text(task.snapshot_digest),
+        "  slab_root_dir: " + _win_escape_sdn_text(task.slab_root_dir),
+        "  fpt2_slab_paths: " + _win_encode_list(task.fpt2_slab_paths),
+        "  tldr_slab_paths: " + _win_encode_list(task.tldr_slab_paths),
+        "  spab_slab_paths: " + _win_encode_list(task.spab_slab_paths),
+        "  module_paths: " + _win_encode_list(task.module_paths),
+        "  output_dir: " + _win_escape_sdn_text(task.output_dir),
+        "  mir_queue: " + _win_escape_sdn_text(task.mir_queue),
+        "  hir_queue: " + _win_escape_sdn_text(task.hir_queue),
+        "  owner: " + _win_escape_sdn_text(task.owner),
+        "  shutdown: " + (if task.shutdown: "true" else: "false"),
+        "  worker_args: " + _win_encode_list(task.worker_args),
+        "  export_dir: " + _win_escape_sdn_text(task.export_dir),
+        SHM_FRAME_END_V1
+    ]
+    lines.join("\n")
+
+pub fn win_shm_task_decode_sdn_v1(raw: text) -> Result<ShmWorkerTaskV1, text>:
+    var saw_begin = false
+    var saw_end = false
+    var saw_header = false
+    var saw_schema = false
+    var saw_task_id = false
+    var saw_generation = false
+    var seen_fields: Dict<text, bool> = {}
+    var schema = ""
+    var task_id = ""
+    var generation: i64 = 0
+    var snapshot_digest = ""
+    var slab_root_dir = ""
+    var fpt2_slab_paths: [text] = []
+    var tldr_slab_paths: [text] = []
+    var spab_slab_paths: [text] = []
+    var module_paths: [text] = []
+    var output_dir = ""
+    var mir_queue = ""
+    var hir_queue = ""
+    var owner = ""
+    var shutdown = false
+    var worker_args: [text] = []
+    var export_dir = ""
+    for raw_line in raw.replace("\r\n", "\n").split("\n"):
+        val line = raw_line.trim()
+        if line == "":
+            continue
+        if saw_end:
+            return Err("trailing-data-after-frame-end")
+        if not saw_begin:
+            if line != SHM_FRAME_BEGIN_V1:
+                return Err("missing-frame-begin")
+            saw_begin = true
+            continue
+        if line == SHM_FRAME_BEGIN_V1:
+            return Err("duplicate-frame-begin")
+        if line == SHM_FRAME_END_V1:
+            saw_end = true
+            continue
+        if not saw_header:
+            if line != "shm_worker_task_v1:":
+                return Err("missing-task-header")
+            saw_header = true
+            continue
+        if line == "shm_worker_task_v1:":
+            return Err("duplicate-task-header")
+        val colon = line.index_of(":")
+        if colon <= 0:
+            return Err("malformed-task-line")
+        val k = line.substring(0, colon).trim()
+        val v = line.substring(colon + 1).trim()
+        if seen_fields.contains_key(k):
+            return Err("duplicate-task-field:" + k)
+        seen_fields[k] = true
+        if k == "schema":
+            schema = _win_unescape_sdn_text(v)?
+            saw_schema = true
+        elif k == "task_id":
+            task_id = _win_unescape_sdn_text(v)?
+            saw_task_id = true
+        elif k == "generation":
+            generation = _win_parse_i64(v)?
+            saw_generation = true
+        elif k == "snapshot_digest":
+            snapshot_digest = _win_unescape_sdn_text(v)?
+        elif k == "slab_root_dir":
+            slab_root_dir = _win_unescape_sdn_text(v)?
+        elif k == "fpt2_slab_paths":
+            fpt2_slab_paths = _win_decode_list(v)?
+        elif k == "tldr_slab_paths":
+            tldr_slab_paths = _win_decode_list(v)?
+        elif k == "spab_slab_paths":
+            spab_slab_paths = _win_decode_list(v)?
+        elif k == "module_paths":
+            module_paths = _win_decode_list(v)?
+        elif k == "output_dir":
+            output_dir = _win_unescape_sdn_text(v)?
+        elif k == "mir_queue":
+            mir_queue = _win_unescape_sdn_text(v)?
+        elif k == "hir_queue":
+            hir_queue = _win_unescape_sdn_text(v)?
+        elif k == "owner":
+            owner = _win_unescape_sdn_text(v)?
+        elif k == "shutdown":
+            shutdown = _win_parse_bool(v)?
+        elif k == "worker_args":
+            worker_args = _win_decode_list(v)?
+        elif k == "export_dir":
+            export_dir = _win_unescape_sdn_text(v)?
+        else:
+            return Err("unknown-task-field:" + k)
+    if not saw_begin or not saw_end:
+        return Err("incomplete-task-frame")
+    if not saw_header:
+        return Err("missing-task-header")
+    if not saw_schema or schema != SHM_WORKER_TASK_SCHEMA_V1:
+        return Err("invalid-task-schema")
+    if not saw_generation:
+        return Err("missing-task-generation")
+    if (not saw_task_id or task_id == "") and not shutdown:
+        return Err("empty-task-id")
+    Ok(ShmWorkerTaskV1(
+        schema: schema,
+        task_id: task_id,
+        generation: generation,
+        snapshot_digest: snapshot_digest,
+        slab_root_dir: slab_root_dir,
+        fpt2_slab_paths: fpt2_slab_paths,
+        tldr_slab_paths: tldr_slab_paths,
+        spab_slab_paths: spab_slab_paths,
+        module_paths: module_paths,
+        output_dir: output_dir,
+        mir_queue: mir_queue,
+        hir_queue: hir_queue,
+        owner: owner,
+        shutdown: shutdown,
+        worker_args: worker_args,
+        export_dir: export_dir
+    ))
+
+pub fn win_shm_result_encode_sdn_v1(res: ShmWorkerResultV1) -> text:
+    var lines: [text] = [
+        SHM_FRAME_BEGIN_V1,
+        "shm_worker_result_v1:",
+        "  schema: " + _win_escape_sdn_text(res.schema),
+        "  task_id: " + _win_escape_sdn_text(res.task_id),
+        "  generation: " + res.generation.to_text(),
+        "  ok: " + (if res.ok: "true" else: "false"),
+        "  exit_code: " + res.exit_code.to_text(),
+        "  modules_completed: " + res.modules_completed.to_text(),
+        "  mapped_slabs_reused: " + res.mapped_slabs_reused.to_text(),
+        "  mapped_slabs_opened: " + res.mapped_slabs_opened.to_text(),
+        "  live_mir_modules: " + res.live_mir_modules.to_text(),
+        "  session_sweeps: " + res.session_sweeps.to_text(),
+        "  pin_count: " + res.pin_count.to_text(),
+        "  error: " + _win_escape_sdn_text(res.error),
+        "  object_paths: " + _win_encode_list(res.object_paths),
+        SHM_FRAME_END_V1
+    ]
+    lines.join("\n")
+
+pub fn win_shm_result_decode_sdn_v1(raw: text) -> Result<ShmWorkerResultV1, text>:
+    var saw_begin = false
+    var saw_end = false
+    var saw_header = false
+    var saw_schema = false
+    var saw_task_id = false
+    var saw_generation = false
+    var saw_ok = false
+    var seen_fields: Dict<text, bool> = {}
+    var schema = ""
+    var task_id = ""
+    var generation: i64 = 0
+    var ok = false
+    var exit_code: i64 = 0
+    var modules_completed: i64 = 0
+    var mapped_slabs_reused: i64 = 0
+    var mapped_slabs_opened: i64 = 0
+    var live_mir_modules: i64 = 0
+    var session_sweeps: i64 = 0
+    var pin_count: i64 = 0
+    var error = ""
+    var object_paths: [text] = []
+    for raw_line in raw.replace("\r\n", "\n").split("\n"):
+        val line = raw_line.trim()
+        if line == "":
+            continue
+        if saw_end:
+            return Err("trailing-data-after-frame-end")
+        if not saw_begin:
+            if line != SHM_FRAME_BEGIN_V1:
+                return Err("missing-frame-begin")
+            saw_begin = true
+            continue
+        if line == SHM_FRAME_BEGIN_V1:
+            return Err("duplicate-frame-begin")
+        if line == SHM_FRAME_END_V1:
+            saw_end = true
+            continue
+        if not saw_header:
+            if line != "shm_worker_result_v1:":
+                return Err("missing-result-header")
+            saw_header = true
+            continue
+        if line == "shm_worker_result_v1:":
+            return Err("duplicate-result-header")
+        val colon = line.index_of(":")
+        if colon <= 0:
+            return Err("malformed-result-line")
+        val k = line.substring(0, colon).trim()
+        val v = line.substring(colon + 1).trim()
+        if seen_fields.contains_key(k):
+            return Err("duplicate-result-field:" + k)
+        seen_fields[k] = true
+        if k == "schema":
+            schema = _win_unescape_sdn_text(v)?
+            saw_schema = true
+        elif k == "task_id":
+            task_id = _win_unescape_sdn_text(v)?
+            saw_task_id = true
+        elif k == "generation":
+            generation = _win_parse_i64(v)?
+            saw_generation = true
+        elif k == "ok":
+            ok = _win_parse_bool(v)?
+            saw_ok = true
+        elif k == "exit_code":
+            exit_code = _win_parse_i64(v)?
+        elif k == "modules_completed":
+            modules_completed = _win_parse_i64(v)?
+        elif k == "mapped_slabs_reused":
+            mapped_slabs_reused = _win_parse_i64(v)?
+        elif k == "mapped_slabs_opened":
+            mapped_slabs_opened = _win_parse_i64(v)?
+        elif k == "live_mir_modules":
+            live_mir_modules = _win_parse_i64(v)?
+        elif k == "session_sweeps":
+            session_sweeps = _win_parse_i64(v)?
+        elif k == "pin_count":
+            pin_count = _win_parse_i64(v)?
+        elif k == "error":
+            val raw_err_val = line.substring(colon + 1)
+            val err_val = if raw_err_val.starts_with(" "): raw_err_val.substring(1) else: raw_err_val
+            error = _win_unescape_sdn_text(err_val)?
+        elif k == "object_paths":
+            object_paths = _win_decode_list(v)?
+        else:
+            return Err("unknown-result-field:" + k)
+    if not saw_begin or not saw_end:
+        return Err("incomplete-result-frame")
+    if not saw_header:
+        return Err("missing-result-header")
+    if not saw_schema or schema != SHM_WORKER_RESULT_SCHEMA_V1:
+        return Err("invalid-result-schema")
+    if not saw_task_id or not saw_generation or not saw_ok:
+        return Err("missing-required-result-field")
+    Ok(ShmWorkerResultV1(
+        schema: schema,
+        task_id: task_id,
+        generation: generation,
+        ok: ok,
+        exit_code: exit_code,
+        modules_completed: modules_completed,
+        mapped_slabs_reused: mapped_slabs_reused,
+        mapped_slabs_opened: mapped_slabs_opened,
+        live_mir_modules: live_mir_modules,
+        session_sweeps: session_sweeps,
+        pin_count: pin_count,
+        error: error,
+        object_paths: object_paths
+    ))
+
+# Extract one framed SDN block from accumulated pipe lines, preserving any
+# trailing lines after SHM_FRAME_END_V1 and ignoring log lines prior to BEGIN.
+pub fn win_shm_extract_frame_v1(lines: [text]) -> Result<(text, [text]), text>:
+    var begin_idx = -1
+    var end_idx = -1
+    var i = 0
+    while i < lines.len():
+        val trimmed = lines[i].trim()
+        if begin_idx < 0:
+            if trimmed == SHM_FRAME_BEGIN_V1:
+                begin_idx = i
+        else:
+            if trimmed == SHM_FRAME_END_V1:
+                end_idx = i
+                break
+        i = i + 1
+    if begin_idx < 0 or end_idx <= begin_idx:
+        return Err("incomplete-shm-frame")
+    var frame_lines: [text] = []
+    var k = begin_idx
+    while k <= end_idx:
+        frame_lines.push(lines[k])
+        k = k + 1
+    var rest: [text] = []
+    var r = end_idx + 1
+    while r < lines.len():
+        rest.push(lines[r])
+        r = r + 1
+    Ok((frame_lines.join("\n"), rest))
+
+pub struct WinShmSlabPortsV1:
+    fpt2_port: FrozenProviderMmapPortV1
+    tldr_port: TldrPackPortV1
+    spab_open_fn: fn(text) -> Result<SpabPackViewV1, text>
+    spab_close_fn: fn(SpabPackViewV1) -> bool
+    session_sweep_fn: fn() -> bool
+
+fn _win_shm_live_session_sweep_v1() -> bool:
+    val sid = transient_session_heap_id_v1()
+    if sid == 0u32:
+        return true
+    transient_session_heap_end_v1(sid)
+
+pub fn win_shm_slab_ports_live_v1() -> WinShmSlabPortsV1:
+    WinShmSlabPortsV1(
+        fpt2_port: frozen_provider_mmap_port_live_v1(),
+        tldr_port: tldr_pack_port_live_v1(),
+        spab_open_fn: frontend_spab_pack_open_v1,
+        spab_close_fn: frontend_spab_pack_close_v1,
+        session_sweep_fn: _win_shm_live_session_sweep_v1
+    )
+
+pub fn win_shm_slab_ports_custom_v1(
+    fpt2_port: FrozenProviderMmapPortV1,
+    tldr_port: TldrPackPortV1,
+    spab_open_fn: fn(text) -> Result<SpabPackViewV1, text>,
+    spab_close_fn: fn(SpabPackViewV1) -> bool,
+    session_sweep_fn: fn() -> bool
+) -> WinShmSlabPortsV1:
+    WinShmSlabPortsV1(
+        fpt2_port: fpt2_port,
+        tldr_port: tldr_port,
+        spab_open_fn: spab_open_fn,
+        spab_close_fn: spab_close_fn,
+        session_sweep_fn: session_sweep_fn
+    )
+
+# reason: persistent mapped cache state tracks integer generations, slab reuse counters, and pin counts
+@allow(primitive_api)
+pub struct WinShmWorkerCacheV1:
+    worker_id: text
+    current_generation: i64
+    current_snapshot_digest: text
+    slab_root_dir: text
+    fpt2_handles: Dict<text, FrozenProviderMappedHandleV1>
+    tldr_packs: Dict<text, TldrPackViewV1>
+    spab_packs: Dict<text, SpabPackViewV1>
+    store: FrozenProviderStoreV1
+    active_pins: [ProviderPinLeaseV1]
+    slabs_opened_total: i64
+    slabs_reused_total: i64
+    generations_retired: i64
+    tasks_executed: i64
+    session_sweeps: i64
+    memory_counters: BatchMemoryCountersV1
+
+# reason: cache initialization accepts scalar worker pid and max byte/entry limits
+@allow(primitive_api)
+pub fn win_shm_worker_cache_new_v1(
+    worker_id: text,
+    pid: i64,
+    cache_root: text,
+    max_bytes: i64 = 268435456,
+    max_entries: i64 = 1024
+) -> WinShmWorkerCacheV1:
+    WinShmWorkerCacheV1(
+        worker_id: worker_id,
+        current_generation: 0,
+        current_snapshot_digest: "",
+        slab_root_dir: "",
+        fpt2_handles: {},
+        tldr_packs: {},
+        spab_packs: {},
+        store: frozen_provider_store_new_v1(max_bytes, max_entries, pid, cache_root),
+        active_pins: [],
+        slabs_opened_total: 0,
+        slabs_reused_total: 0,
+        generations_retired: 0,
+        tasks_executed: 0,
+        session_sweeps: 0,
+        memory_counters: batch_memory_counters_empty_v1()
+    )
+
+fn _win_shm_has_traversal_segment(norm_path: text) -> bool:
+    for seg in norm_path.split("/"):
+        if seg == "..":
+            return true
+    false
+
+fn _win_shm_validate_slab_path_v1(root_dir: text, slab_path: text) -> Result<(text, text), text>:
+    if slab_path == "" or slab_path.contains("\u{0}") or root_dir.contains("\u{0}"):
+        return Err("invalid-slab-path")
+    val norm_root = root_dir.replace("\\", "/")
+    val norm_path = slab_path.replace("\\", "/")
+    if norm_root != "" and _win_shm_has_traversal_segment(norm_root):
+        return Err("slab-root-traversal")
+    if _win_shm_has_traversal_segment(norm_path):
+        return Err("slab-path-traversal")
+    if norm_root != "":
+        if norm_path.starts_with("/") or norm_path.contains(":") or norm_path == "." or norm_path.ends_with("/.") or norm_path.ends_with("/"):
+            return Err("slab-path-escapes-root")
+        return Ok((root_dir, slab_path))
+    val slash = norm_path.rfind("/")
+    if slash < 0:
+        if norm_path == ".":
+            return Err("invalid-slab-filename")
+        return Ok((".", norm_path))
+    val dir = if slash == 0: "/" else: norm_path.substring(0, slash)
+    val rel = norm_path.substring(slash + 1)
+    if rel == "" or rel == ".":
+        return Err("invalid-slab-filename")
+    Ok((dir, rel))
+
+fn _win_shm_resolve_fpt2_generation(
+    port: FrozenProviderMmapPortV1,
+    root_dir: text,
+    rel_path: text,
+    expected_gen: i64
+) -> i64:
+    if expected_gen > 0:
+        return expected_gen
+    match (port.open_fn)(root_dir, rel_path):
+        case Err(_): 0
+        case Ok(view):
+            val sz = (port.size_fn)(view)
+            val hdr_res = (port.read_slice_fn)(view, 0u64, FPT2_HEADER_BYTES_V1.to_u64())
+            _ = (port.close_fn)(view)
+            match hdr_res:
+                case Err(_): 0
+                case Ok(hdr):
+                    match frozen_provider_mmap_parse_fpt2_header_v1(hdr, sz):
+                        case Ok(parsed): parsed.generation
+                        case Err(_): 0
+
+fn _win_shm_copy_fpt2_dict(src: Dict<text, FrozenProviderMappedHandleV1>) -> Dict<text, FrozenProviderMappedHandleV1>:
+    var out: Dict<text, FrozenProviderMappedHandleV1> = {}
+    for k in src.keys():
+        out[k] = src[k]
+    out
+
+fn _win_shm_copy_tldr_dict(src: Dict<text, TldrPackViewV1>) -> Dict<text, TldrPackViewV1>:
+    var out: Dict<text, TldrPackViewV1> = {}
+    for k in src.keys():
+        out[k] = src[k]
+    out
+
+fn _win_shm_copy_spab_dict(src: Dict<text, SpabPackViewV1>) -> Dict<text, SpabPackViewV1>:
+    var out: Dict<text, SpabPackViewV1> = {}
+    for k in src.keys():
+        out[k] = src[k]
+    out
+
+fn _win_shm_copy_pins(src: [ProviderPinLeaseV1]) -> [ProviderPinLeaseV1]:
+    var out: [ProviderPinLeaseV1] = []
+    for p in src:
+        out.push(p)
+    out
+
+# reason: returns active pin lease count scalar for shutdown verification
+@allow(primitive_api)
+pub fn win_shm_worker_cache_pin_count_v1(cache: WinShmWorkerCacheV1) -> i64:
+    var total: i64 = cache.tldr_packs.len() + cache.spab_packs.len()
+    for pid in cache.store.latest_generation.keys():
+        val gen = cache.store.latest_generation[pid]
+        total = total + frozen_provider_pin_count_v1(cache.store, pid, gen)
+    total
+
+fn _win_shm_noop_fpt2_port_v1() -> FrozenProviderMmapPortV1:
+    val base = frozen_provider_mmap_port_live_v1()
+    FrozenProviderMmapPortV1(
+        open_fn: base.open_fn,
+        size_fn: base.size_fn,
+        read_u32_le_fn: base.read_u32_le_fn,
+        read_slice_fn: base.read_slice_fn,
+        close_fn: \_: true,
+        read_u64_le_fn: base.read_u64_le_fn,
+        read_utf8_fn: base.read_utf8_fn
+    )
+
+pub fn win_shm_worker_cache_fpt2_handles_v1(cache: WinShmWorkerCacheV1) -> [FrozenProviderMappedHandleV1]:
+    var out: [FrozenProviderMappedHandleV1] = []
+    for k in cache.fpt2_handles.keys():
+        val h = cache.fpt2_handles[k]
+        if h.open and h.magic_valid and h.format_version == FPT2_VERSION_V1:
+            out.push(h)
+    out
+
+# Retire active generation pins (pin_count -> 0) and close all mapped views
+# deterministically so Windows file locks and OS handles never leak.
+pub fn win_shm_worker_retire_all_v1(
+    cache: WinShmWorkerCacheV1,
+    ports: WinShmSlabPortsV1
+) -> WinShmWorkerCacheV1:
+    hir_fpt2_provider_clear_v1(Some(_win_shm_noop_fpt2_port_v1()))
+    var next_store = cache.store
+    for lease in cache.active_pins:
+        next_store = frozen_provider_retire_pin_v1(next_store, lease).store
+    for k in cache.fpt2_handles.keys():
+        val h = cache.fpt2_handles[k]
+        if h.open:
+            _ = frozen_provider_mmap_detach_v1(ports.fpt2_port, h)
+    for k in cache.tldr_packs.keys():
+        val tp = cache.tldr_packs[k]
+        _ = tldr_pack_close_v1(tp)
+    for k in cache.spab_packs.keys():
+        val sp = cache.spab_packs[k]
+        val close_fn = ports.spab_close_fn
+        _ = close_fn(sp)
+    val clean_store = frozen_provider_store_new_v1(
+        next_store.max_bytes,
+        next_store.max_entries,
+        next_store.process_instance_id,
+        next_store.storage_root
+    )
+    val retired_inc = if cache.current_generation > 0: 1 else: 0
+    WinShmWorkerCacheV1(
+        worker_id: cache.worker_id,
+        current_generation: 0,
+        current_snapshot_digest: "",
+        slab_root_dir: "",
+        fpt2_handles: {},
+        tldr_packs: {},
+        spab_packs: {},
+        store: clean_store,
+        active_pins: [],
+        slabs_opened_total: cache.slabs_opened_total,
+        slabs_reused_total: cache.slabs_reused_total,
+        generations_retired: cache.generations_retired + retired_inc,
+        tasks_executed: cache.tasks_executed,
+        session_sweeps: cache.session_sweeps,
+        memory_counters: cache.memory_counters
+    )
+
+fn _win_shm_partial_cache(
+    base: WinShmWorkerCacheV1,
+    generation: i64,
+    snapshot_digest: text,
+    slab_root_dir: text,
+    fpt2_handles: Dict<text, FrozenProviderMappedHandleV1>,
+    tldr_packs: Dict<text, TldrPackViewV1>,
+    spab_packs: Dict<text, SpabPackViewV1>,
+    store: FrozenProviderStoreV1,
+    active_pins: [ProviderPinLeaseV1]
+) -> WinShmWorkerCacheV1:
+    WinShmWorkerCacheV1(
+        worker_id: base.worker_id,
+        current_generation: generation,
+        current_snapshot_digest: snapshot_digest,
+        slab_root_dir: slab_root_dir,
+        fpt2_handles: fpt2_handles,
+        tldr_packs: tldr_packs,
+        spab_packs: spab_packs,
+        store: store,
+        active_pins: active_pins,
+        slabs_opened_total: base.slabs_opened_total,
+        slabs_reused_total: base.slabs_reused_total,
+        generations_retired: base.generations_retired,
+        tasks_executed: base.tasks_executed,
+        session_sweeps: base.session_sweeps,
+        memory_counters: base.memory_counters
+    )
+
+# reason: preparation delta exposes per-task newly opened and reused slab counts
+@allow(primitive_api)
+pub struct WinShmPrepareResultV1:
+    ok: bool
+    error: text
+    cache: WinShmWorkerCacheV1
+    opened_this_task: i64
+    reused_this_task: i64
+
+# Map FPT2 / TLDRP1 / SPAB slabs once for (generation, snapshot_digest) and
+# reuse already-mapped PersistentMappedFileViewV1 handles across tasks.
+pub fn win_shm_worker_prepare_generation_v1(
+    cache_in: WinShmWorkerCacheV1,
+    task: ShmWorkerTaskV1,
+    ports: WinShmSlabPortsV1
+) -> WinShmPrepareResultV1:
+    var cache = cache_in
+    if task.generation <= 0:
+        return WinShmPrepareResultV1(
+            ok: false, error: "invalid-slab-generation", cache: cache,
+            opened_this_task: 0, reused_this_task: 0)
+    if cache.current_generation != 0 and (
+            cache.current_generation != task.generation or
+            cache.current_snapshot_digest != task.snapshot_digest or
+            cache.slab_root_dir != task.slab_root_dir):
+        cache = win_shm_worker_retire_all_v1(cache, ports)
+
+    var fpt2_handles = _win_shm_copy_fpt2_dict(cache.fpt2_handles)
+    var tldr_packs = _win_shm_copy_tldr_dict(cache.tldr_packs)
+    var spab_packs = _win_shm_copy_spab_dict(cache.spab_packs)
+    var next_store = cache.store
+    var next_pins = _win_shm_copy_pins(cache.active_pins)
+    var opened_now: i64 = 0
+    var reused_now: i64 = 0
+
+    var fi = 0
+    while fi < task.fpt2_slab_paths.len():
+        val fpath = task.fpt2_slab_paths[fi]
+        if fpath != "":
+            val key = "{task.generation}:" + fpath
+            if fpt2_handles.contains_key(key) and fpt2_handles[key].open:
+                reused_now = reused_now + 1
+            else:
+                val path_res = _win_shm_validate_slab_path_v1(task.slab_root_dir, fpath)
+                if path_res.is_err():
+                    val partial = _win_shm_partial_cache(
+                        cache, task.generation, task.snapshot_digest, task.slab_root_dir,
+                        fpt2_handles, tldr_packs, spab_packs, next_store, next_pins)
+                    val rolled = win_shm_worker_retire_all_v1(partial, ports)
+                    return WinShmPrepareResultV1(
+                        ok: false, error: path_res.unwrap_err() + ":" + fpath,
+                        cache: rolled, opened_this_task: 0, reused_this_task: 0)
+                val (rdir, rel) = path_res.unwrap()
+                val gen = _win_shm_resolve_fpt2_generation(ports.fpt2_port, rdir, rel, task.generation)
+                val pack_id = "win-fpt2-" + sha256_text(fpath)
+                if gen <= 0:
+                    val partial = _win_shm_partial_cache(
+                        cache, task.generation, task.snapshot_digest, task.slab_root_dir,
+                        fpt2_handles, tldr_packs, spab_packs, next_store, next_pins)
+                    val rolled = win_shm_worker_retire_all_v1(partial, ports)
+                    return WinShmPrepareResultV1(
+                        ok: false, error: "fpt2-generation-probe-failed:" + fpath,
+                        cache: rolled, opened_this_task: 0, reused_this_task: 0)
+                val att = frozen_provider_fpt2_attach_artifact_v1(
+                    ports.fpt2_port, rdir, rel, pack_id, gen, "", true)
+                if att.is_err():
+                    val partial = _win_shm_partial_cache(
+                        cache, task.generation, task.snapshot_digest, task.slab_root_dir,
+                        fpt2_handles, tldr_packs, spab_packs, next_store, next_pins)
+                    val rolled = win_shm_worker_retire_all_v1(partial, ports)
+                    return WinShmPrepareResultV1(
+                        ok: false, error: "fpt2-attach-failed:" + att.unwrap_err(),
+                        cache: rolled, opened_this_task: 0, reused_this_task: 0)
+                val art = att.unwrap()
+                match art.mapped_handle:
+                    case Some(h):
+                        fpt2_handles[key] = h
+                        val pub_r = frozen_provider_publish_v1(next_store, art)
+                        if pub_r.is_err():
+                            val partial = _win_shm_partial_cache(
+                                cache, task.generation, task.snapshot_digest, task.slab_root_dir,
+                                fpt2_handles, tldr_packs, spab_packs, next_store, next_pins)
+                            val rolled = win_shm_worker_retire_all_v1(partial, ports)
+                            return WinShmPrepareResultV1(
+                                ok: false, error: "fpt2-publish-failed:" + pub_r.unwrap_err(),
+                                cache: rolled, opened_this_task: 0, reused_this_task: 0)
+                        next_store = pub_r.unwrap()
+                        val pin_r = frozen_provider_pin_latest_v1(next_store, pack_id)
+                        if not pin_r.ok:
+                            val partial = _win_shm_partial_cache(
+                                cache, task.generation, task.snapshot_digest, task.slab_root_dir,
+                                fpt2_handles, tldr_packs, spab_packs, next_store, next_pins)
+                            val rolled = win_shm_worker_retire_all_v1(partial, ports)
+                            return WinShmPrepareResultV1(
+                                ok: false, error: "fpt2-pin-failed:" + pin_r.error,
+                                cache: rolled, opened_this_task: 0, reused_this_task: 0)
+                        next_store = pin_r.store
+                        next_pins.push(pin_r.lease)
+                        opened_now = opened_now + 1
+                    case None:
+                        val partial = _win_shm_partial_cache(
+                            cache, task.generation, task.snapshot_digest, task.slab_root_dir,
+                            fpt2_handles, tldr_packs, spab_packs, next_store, next_pins)
+                        val rolled = win_shm_worker_retire_all_v1(partial, ports)
+                        return WinShmPrepareResultV1(
+                            ok: false, error: "fpt2-missing-mapped-handle:" + fpath,
+                            cache: rolled, opened_this_task: 0, reused_this_task: 0)
+        fi = fi + 1
+
+    var ti = 0
+    while ti < task.tldr_slab_paths.len():
+        val tpath = task.tldr_slab_paths[ti]
+        if tpath != "":
+            val key = "{task.generation}:" + tpath
+            if tldr_packs.contains_key(key) and tldr_packs[key].valid:
+                reused_now = reused_now + 1
+            else:
+                val path_res = _win_shm_validate_slab_path_v1(task.slab_root_dir, tpath)
+                if path_res.is_err():
+                    val partial = _win_shm_partial_cache(
+                        cache, task.generation, task.snapshot_digest, task.slab_root_dir,
+                        fpt2_handles, tldr_packs, spab_packs, next_store, next_pins)
+                    val rolled = win_shm_worker_retire_all_v1(partial, ports)
+                    return WinShmPrepareResultV1(
+                        ok: false, error: path_res.unwrap_err() + ":" + tpath,
+                        cache: rolled, opened_this_task: 0, reused_this_task: 0)
+                val (rdir, rel) = path_res.unwrap()
+                val tp_res = tldr_pack_open_mmap_v1(ports.tldr_port, rdir, rel, "", true)
+                if tp_res.is_err():
+                    val partial = _win_shm_partial_cache(
+                        cache, task.generation, task.snapshot_digest, task.slab_root_dir,
+                        fpt2_handles, tldr_packs, spab_packs, next_store, next_pins)
+                    val rolled = win_shm_worker_retire_all_v1(partial, ports)
+                    return WinShmPrepareResultV1(
+                        ok: false, error: "tldr-attach-failed:" + tp_res.unwrap_err(),
+                        cache: rolled, opened_this_task: 0, reused_this_task: 0)
+                tldr_packs[key] = tp_res.unwrap()
+                opened_now = opened_now + 1
+        ti = ti + 1
+
+    var si = 0
+    while si < task.spab_slab_paths.len():
+        val spath = task.spab_slab_paths[si]
+        if spath != "":
+            val key = "{task.generation}:" + spath
+            if spab_packs.contains_key(key) and spab_packs[key].valid:
+                reused_now = reused_now + 1
+            else:
+                val path_res = _win_shm_validate_slab_path_v1(task.slab_root_dir, spath)
+                if path_res.is_err():
+                    val partial = _win_shm_partial_cache(
+                        cache, task.generation, task.snapshot_digest, task.slab_root_dir,
+                        fpt2_handles, tldr_packs, spab_packs, next_store, next_pins)
+                    val rolled = win_shm_worker_retire_all_v1(partial, ports)
+                    return WinShmPrepareResultV1(
+                        ok: false, error: path_res.unwrap_err() + ":" + spath,
+                        cache: rolled, opened_this_task: 0, reused_this_task: 0)
+                val (rdir, rel) = path_res.unwrap()
+                val full_spab = if rdir == ".": rel elif rdir == "/": "/" + rel else: rdir + "/" + rel
+                val open_fn = ports.spab_open_fn
+                val sp_res = open_fn(full_spab)
+                if sp_res.is_err():
+                    val partial = _win_shm_partial_cache(
+                        cache, task.generation, task.snapshot_digest, task.slab_root_dir,
+                        fpt2_handles, tldr_packs, spab_packs, next_store, next_pins)
+                    val rolled = win_shm_worker_retire_all_v1(partial, ports)
+                    return WinShmPrepareResultV1(
+                        ok: false, error: "spab-attach-failed:" + sp_res.unwrap_err(),
+                        cache: rolled, opened_this_task: 0, reused_this_task: 0)
+                spab_packs[key] = sp_res.unwrap()
+                opened_now = opened_now + 1
+        si = si + 1
+
+    val next_cache = WinShmWorkerCacheV1(
+        worker_id: cache.worker_id,
+        current_generation: task.generation,
+        current_snapshot_digest: task.snapshot_digest,
+        slab_root_dir: task.slab_root_dir,
+        fpt2_handles: fpt2_handles,
+        tldr_packs: tldr_packs,
+        spab_packs: spab_packs,
+        store: next_store,
+        active_pins: next_pins,
+        slabs_opened_total: cache.slabs_opened_total + opened_now,
+        slabs_reused_total: cache.slabs_reused_total + reused_now,
+        generations_retired: cache.generations_retired,
+        tasks_executed: cache.tasks_executed,
+        session_sweeps: cache.session_sweeps,
+        memory_counters: cache.memory_counters
+    )
+    WinShmPrepareResultV1(
+        ok: true, error: "", cache: next_cache,
+        opened_this_task: opened_now, reused_this_task: reused_now)
+
+pub fn win_shm_worker_sweep_between_tasks_v1(
+    cache: WinShmWorkerCacheV1,
+    ports: WinShmSlabPortsV1
+) -> WinShmWorkerCacheV1:
+    val sweep_fn = ports.session_sweep_fn
+    val swept = sweep_fn()
+    val next_sweeps = if swept: cache.session_sweeps + 1 else: cache.session_sweeps
+    var next_counters = cache.memory_counters
+    var live_rem = next_counters.live_mir_modules
+    while live_rem > 0:
+        next_counters = batch_memory_record_module_retired_v1(next_counters, 0, swept)
+        live_rem = live_rem - 1
+    if swept:
+        next_counters = batch_memory_record_batch_flushed_v1(next_counters)
+    WinShmWorkerCacheV1(
+        worker_id: cache.worker_id,
+        current_generation: cache.current_generation,
+        current_snapshot_digest: cache.current_snapshot_digest,
+        slab_root_dir: cache.slab_root_dir,
+        fpt2_handles: _win_shm_copy_fpt2_dict(cache.fpt2_handles),
+        tldr_packs: _win_shm_copy_tldr_dict(cache.tldr_packs),
+        spab_packs: _win_shm_copy_spab_dict(cache.spab_packs),
+        store: cache.store,
+        active_pins: _win_shm_copy_pins(cache.active_pins),
+        slabs_opened_total: cache.slabs_opened_total,
+        slabs_reused_total: cache.slabs_reused_total,
+        generations_retired: cache.generations_retired,
+        tasks_executed: cache.tasks_executed + 1,
+        session_sweeps: next_sweeps,
+        memory_counters: next_counters
+    )
+
+# Execute one task in a persistent SHM worker: map/reuse generation slabs,
+# run the provided compilation callback, sweep session memory, and produce a
+# canonical ShmWorkerResultV1.
+pub fn win_shm_worker_execute_task_v1(
+    cache_in: WinShmWorkerCacheV1,
+    task: ShmWorkerTaskV1,
+    ports: WinShmSlabPortsV1,
+    run_task_fn: fn(ShmWorkerTaskV1, WinShmWorkerCacheV1) -> (i64, [text], text)
+) -> (WinShmWorkerCacheV1, ShmWorkerResultV1):
+    if task.shutdown:
+        val retired = win_shm_worker_retire_all_v1(cache_in, ports)
+        val res = ShmWorkerResultV1(
+            task_id: task.task_id,
+            generation: task.generation,
+            ok: true,
+            exit_code: 0,
+            modules_completed: 0,
+            mapped_slabs_reused: 0,
+            mapped_slabs_opened: 0,
+            live_mir_modules: retired.memory_counters.live_mir_modules,
+            session_sweeps: retired.session_sweeps,
+            pin_count: win_shm_worker_cache_pin_count_v1(retired),
+            error: "",
+            object_paths: []
+        )
+        return (retired, res)
+
+    val prep = win_shm_worker_prepare_generation_v1(cache_in, task, ports)
+    if not prep.ok:
+        val err_res = ShmWorkerResultV1(
+            task_id: task.task_id,
+            generation: task.generation,
+            ok: false,
+            exit_code: 1,
+            modules_completed: 0,
+            mapped_slabs_reused: 0,
+            mapped_slabs_opened: 0,
+            live_mir_modules: prep.cache.memory_counters.live_mir_modules,
+            session_sweeps: prep.cache.session_sweeps,
+            pin_count: win_shm_worker_cache_pin_count_v1(prep.cache),
+            error: prep.error,
+            object_paths: []
+        )
+        return (prep.cache, err_res)
+
+    hir_fpt2_provider_clear_v1(Some(_win_shm_noop_fpt2_port_v1()))
+    for fk in prep.cache.fpt2_handles.keys():
+        val _reg = hir_fpt2_provider_register_handle_v1(prep.cache.fpt2_handles[fk])
+    val (rc, objs, run_err) = run_task_fn(task, prep.cache)
+    hir_fpt2_provider_clear_v1(Some(_win_shm_noop_fpt2_port_v1()))
+    var pre_sweep_counters = prep.cache.memory_counters
+    val mod_count = if task.module_paths.len() > 0: task.module_paths.len() else: 1
+    var m_i: i64 = 0
+    while m_i < mod_count:
+        pre_sweep_counters = batch_memory_record_module_live_v1(pre_sweep_counters, 0, true)
+        m_i = m_i + 1
+    val pre_sweep_cache = WinShmWorkerCacheV1(
+        worker_id: prep.cache.worker_id,
+        current_generation: prep.cache.current_generation,
+        current_snapshot_digest: prep.cache.current_snapshot_digest,
+        slab_root_dir: prep.cache.slab_root_dir,
+        fpt2_handles: prep.cache.fpt2_handles,
+        tldr_packs: prep.cache.tldr_packs,
+        spab_packs: prep.cache.spab_packs,
+        store: prep.cache.store,
+        active_pins: prep.cache.active_pins,
+        slabs_opened_total: prep.cache.slabs_opened_total,
+        slabs_reused_total: prep.cache.slabs_reused_total,
+        generations_retired: prep.cache.generations_retired,
+        tasks_executed: prep.cache.tasks_executed,
+        session_sweeps: prep.cache.session_sweeps,
+        memory_counters: pre_sweep_counters
+    )
+    val swept_cache = win_shm_worker_sweep_between_tasks_v1(pre_sweep_cache, ports)
+    val ok = rc == 0 and run_err == ""
+    val res = ShmWorkerResultV1(
+        task_id: task.task_id,
+        generation: task.generation,
+        ok: ok,
+        exit_code: rc,
+        modules_completed: if ok: task.module_paths.len() else: 0,
+        mapped_slabs_reused: prep.reused_this_task,
+        mapped_slabs_opened: prep.opened_this_task,
+        live_mir_modules: swept_cache.memory_counters.live_mir_modules,
+        session_sweeps: swept_cache.session_sweeps,
+        pin_count: win_shm_worker_cache_pin_count_v1(swept_cache),
+        error: run_err,
+        object_paths: objs
+    )
+    (swept_cache, res)
+
+# Persistent worker loop over an injectable line reader / frame writer so
+# both live stdio workers and unit tests share identical framing & lifecycle.
+# reason: returns process exit status scalar (0 on clean shutdown/EOF, nonzero on error)
+@allow(primitive_api)
+pub fn win_shm_worker_loop_with_ports_v1(
+    worker_id: text,
+    pid: i64,
+    cache_root: text,
+    ports: WinShmSlabPortsV1,
+    read_line_fn: fn() -> Result<text?, text>,
+    write_frame_fn: fn(text) -> bool,
+    run_task_fn: fn(ShmWorkerTaskV1, WinShmWorkerCacheV1) -> (i64, [text], text)
+) -> i64:
+    var cache = win_shm_worker_cache_new_v1(worker_id, pid, cache_root)
+    var in_frame = false
+    var frame_lines: [text] = []
+    while true:
+        val line_res = read_line_fn()
+        if line_res.is_err():
+            cache = win_shm_worker_retire_all_v1(cache, ports)
+            return 1
+        val line_opt = line_res.unwrap()
+        if line_opt.is_none():
+            cache = win_shm_worker_retire_all_v1(cache, ports)
+            return 0
+        val line = line_opt.unwrap()
+        val trimmed = line.trim()
+        if not in_frame:
+            if trimmed == SHM_FRAME_BEGIN_V1:
+                in_frame = true
+                frame_lines = [line]
+            continue
+        frame_lines.push(line)
+        if trimmed != SHM_FRAME_END_V1:
+            continue
+        in_frame = false
+        val raw_frame = frame_lines.join("\n")
+        frame_lines = []
+        val task_res = win_shm_task_decode_sdn_v1(raw_frame)
+        if task_res.is_err():
+            val bad_res = ShmWorkerResultV1(
+                task_id: "",
+                generation: cache.current_generation,
+                ok: false,
+                exit_code: 1,
+                modules_completed: 0,
+                mapped_slabs_reused: 0,
+                mapped_slabs_opened: 0,
+                live_mir_modules: cache.memory_counters.live_mir_modules,
+                session_sweeps: cache.session_sweeps,
+                pin_count: win_shm_worker_cache_pin_count_v1(cache),
+                error: task_res.unwrap_err(),
+                object_paths: []
+            )
+            val _w = write_frame_fn(win_shm_result_encode_sdn_v1(bad_res) + "\n")
+            continue
+        val task = task_res.unwrap()
+        val (next_cache, result) = win_shm_worker_execute_task_v1(cache, task, ports, run_task_fn)
+        cache = next_cache
+        if not write_frame_fn(win_shm_result_encode_sdn_v1(result) + "\n"):
+            cache = win_shm_worker_retire_all_v1(cache, ports)
+            return 1
+        if task.shutdown:
+            return 0
+    0
+
+# Live stdin/stdout worker loop invoked by native_build_worker_entry.spl
+# when `--persistent-shm` is passed.
+# reason: returns process exit status scalar for worker main entrypoint
+@allow(primitive_api)
+pub fn win_shm_worker_stdio_loop_v1(
+    worker_id: text,
+    cache_root: text,
+    run_task_fn: fn(ShmWorkerTaskV1, WinShmWorkerCacheV1) -> (i64, [text], text)
+) -> i64:
+    val stdin_pipe = Stdin.new()
+    val pid = getpid()
+    val ports = win_shm_slab_ports_live_v1()
+    val read_line_fn = \():
+        match stdin_pipe.read_line():
+            case Ok(line): Ok(Some(line))
+            case Err(_): Ok(None)
+    val write_frame_fn = \(frame):
+        stdout_flush()
+        print "\n" + frame.trim()
+        stdout_flush()
+        true
+    win_shm_worker_loop_with_ports_v1(
+        worker_id,
+        pid,
+        cache_root,
+        ports,
+        read_line_fn,
+        write_frame_fn,
+        run_task_fn
+    )
+
+# ===== Coordinator Persistent Worker Pool =====================================
+
+# reason: worker slot tracks OS pid, busy flag, active generation, and completed task count
+@allow(primitive_api)
+pub struct WinShmWorkerSlotV1:
+    slot_id: i64
+    pid: i64
+    owner: text
+    alive: bool
+    busy: bool
+    active_task_id: text
+    tasks_completed: i64
+    generation: i64
+    pin_active: bool
+
+# reason: pool state aggregates worker slots, counters, slab reuse stats, and backend mode
+@allow(primitive_api)
+pub struct WinMappedWorkerPoolV1:
+    pool_mode: WinShmPoolBackendModeV1
+    max_workers: i64
+    generation: i64
+    snapshot_digest: text
+    slab_root_dir: text
+    fpt2_slab_paths: [text]
+    tldr_slab_paths: [text]
+    spab_slab_paths: [text]
+    mir_queue: text
+    hir_queue: text
+    slots: [WinShmWorkerSlotV1]
+    results: [ShmWorkerResultV1]
+    spawned_workers_total: i64
+    dispatched_tasks_total: i64
+    slabs_opened_total: i64
+    slabs_reused_total: i64
+    dead_worker_recoveries: i64
+    failed_tasks_total: i64
+    fork_probe_code: i64
+    export_dir: text = ""
+    dispatched_owners: [text] = []
+
+pub struct WinShmPoolTransportPortV1:
+    spawn_fn: fn(i64, [text]) -> Result<i64, text>
+    send_task_fn: fn(i64, text) -> bool
+    recv_result_fn: fn(i64, i64) -> Result<text, text>
+    is_alive_fn: fn(i64) -> bool
+    kill_fn: fn(i64) -> bool
+    wait_fn: fn(i64) -> i64
+
+pub fn win_shm_pool_transport_custom_v1(
+    spawn_fn: fn(i64, [text]) -> Result<i64, text>,
+    send_task_fn: fn(i64, text) -> bool,
+    recv_result_fn: fn(i64, i64) -> Result<text, text>,
+    is_alive_fn: fn(i64) -> bool,
+    kill_fn: fn(i64) -> bool,
+    wait_fn: fn(i64) -> i64
+) -> WinShmPoolTransportPortV1:
+    WinShmPoolTransportPortV1(
+        spawn_fn: spawn_fn,
+        send_task_fn: send_task_fn,
+        recv_result_fn: recv_result_fn,
+        is_alive_fn: is_alive_fn,
+        kill_fn: kill_fn,
+        wait_fn: wait_fn
+    )
+
+var _win_shm_pipe_buffers: Dict<i64, [text]> = {}
+var _win_shm_pipe_partials: Dict<i64, text> = {}
+
+fn _win_shm_live_recv_frame(pid: i64, timeout_ms: i64) -> Result<text, text>:
+    var lines: [text] = if _win_shm_pipe_buffers.contains_key(pid):
+        _win_shm_pipe_buffers[pid]
+    else:
+        []
+    var partial: text = if _win_shm_pipe_partials.contains_key(pid):
+        _win_shm_pipe_partials[pid]
+    else:
+        ""
+    val bounded = timeout_ms > 0
+    val deadline = if bounded: time_now_monotonic_ms() + timeout_ms else: 0
+    while true:
+        match win_shm_extract_frame_v1(lines):
+            case Ok((frame, rest)):
+                _win_shm_pipe_buffers[pid] = rest
+                _win_shm_pipe_partials[pid] = partial
+                return Ok(frame)
+            case Err(_):
+                pass_do_nothing
+        var step_ms: i64 = 250
+        if bounded:
+            val now = time_now_monotonic_ms()
+            if now >= deadline:
+                _win_shm_pipe_buffers[pid] = lines
+                _win_shm_pipe_partials[pid] = partial
+                return Err("timeout-waiting-shm-result")
+            val rem = deadline - now
+            step_ms = if rem < 250: rem else: 250
+        match process_read_stdout_timeout_result(pid, step_ms):
+            case Err(err):
+                _win_shm_pipe_buffers[pid] = lines
+                _win_shm_pipe_partials[pid] = partial
+                return Err(err)
+            case Ok(rd):
+                match rd:
+                    case PipedReadV1.Data(chunk):
+                        if chunk != "":
+                            partial = partial + chunk.replace("\r\n", "\n")
+                            while true:
+                                val nl = partial.index_of("\n")
+                                if nl < 0:
+                                    break
+                                val complete = partial.substring(0, nl)
+                                partial = partial.substring(nl + 1)
+                                if complete != "":
+                                    lines.push(complete)
+                            _win_shm_pipe_buffers[pid] = lines
+                            _win_shm_pipe_partials[pid] = partial
+                    case PipedReadV1.Eof:
+                        if partial != "":
+                            lines.push(partial)
+                            partial = ""
+                        _win_shm_pipe_buffers[pid] = lines
+                        _win_shm_pipe_partials[pid] = ""
+                        match win_shm_extract_frame_v1(lines):
+                            case Ok((frame, rest)):
+                                _win_shm_pipe_buffers[pid] = rest
+                                return Ok(frame)
+                            case Err(_):
+                                return Err("worker-stdout-eof")
+                    case PipedReadV1.Timeout:
+                        match process_is_piped_alive_result(pid):
+                            case Ok(alive):
+                                if not alive:
+                                    if partial != "":
+                                        lines.push(partial)
+                                        partial = ""
+                                        _win_shm_pipe_buffers[pid] = lines
+                                        _win_shm_pipe_partials[pid] = ""
+                                        match win_shm_extract_frame_v1(lines):
+                                            case Ok((frame, rest)):
+                                                _win_shm_pipe_buffers[pid] = rest
+                                                return Ok(frame)
+                                            case Err(_):
+                                                pass_do_nothing
+                                    return Err("worker-stdout-eof")
+                            case Err(_):
+                                return Err("worker-stdout-eof")
+
+pub fn win_shm_pool_transport_live_v1(worker_cmd: text) -> WinShmPoolTransportPortV1:
+    val live_spawn = \(slot_id, args):
+        process_spawn_piped_result(worker_cmd, win_shm_append_persistent_flag_v1(args))
+    val live_send = \(pid, frame):
+        process_write_stdin_result(pid, frame + "\n").is_ok()
+    val live_recv = \(pid, timeout_ms):
+        _win_shm_live_recv_frame(pid, timeout_ms)
+    val live_alive = \(pid):
+        match process_is_piped_alive_result(pid):
+            case Ok(alive): alive
+            case Err(_): false
+    val live_kill = \(pid):
+        process_kill(pid)
+    val live_wait = \(pid):
+        var rc: i64 = -1
+        val reap_deadline = time_now_monotonic_ms() + 5000
+        var settled = false
+        while not settled:
+            match process_piped_exit_status_v1(pid):
+                case Ok(Some(code)):
+                    rc = code
+                    settled = true
+                case Ok(None):
+                    if time_now_monotonic_ms() >= reap_deadline:
+                        val _killed = process_kill(pid)
+                        val kill_deadline = time_now_monotonic_ms() + 1000
+                        while time_now_monotonic_ms() < kill_deadline:
+                            match process_piped_exit_status_v1(pid):
+                                case Ok(Some(kcode)):
+                                    rc = kcode
+                                    break
+                                case Ok(None):
+                                    thread_sleep(10)
+                                case Err(_):
+                                    break
+                        settled = true
+                    else:
+                        thread_sleep(10)
+                case Err(_):
+                    settled = true
+        val _closed = process_close_piped_result(pid)
+        _win_shm_pipe_buffers.remove(pid)
+        _win_shm_pipe_partials.remove(pid)
+        rc
+    WinShmPoolTransportPortV1(
+        spawn_fn: live_spawn,
+        send_task_fn: live_send,
+        recv_result_fn: live_recv,
+        is_alive_fn: live_alive,
+        kill_fn: live_kill,
+        wait_fn: live_wait
+    )
+
+# reason: pool constructor accepts scalar worker limit, generation, and fork probe code
+@allow(primitive_api)
+pub fn win_mapped_pool_new_v1(
+    pool_mode: WinShmPoolBackendModeV1,
+    max_workers: i64,
+    generation: i64,
+    snapshot_digest: text,
+    slab_root_dir: text,
+    fpt2_slab_paths: [text],
+    tldr_slab_paths: [text],
+    spab_slab_paths: [text],
+    mir_queue: text = "",
+    hir_queue: text = "",
+    fork_probe_code: i64 = WIN_SHM_FORK_UNSUPPORTED_CODE_V1,
+    export_dir: text = ""
+) -> WinMappedWorkerPoolV1:
+    val safe_workers = if max_workers > 0: max_workers else: 1
+    WinMappedWorkerPoolV1(
+        pool_mode: pool_mode,
+        max_workers: safe_workers,
+        generation: generation,
+        snapshot_digest: snapshot_digest,
+        slab_root_dir: slab_root_dir,
+        fpt2_slab_paths: _win_copy_texts(fpt2_slab_paths),
+        tldr_slab_paths: _win_copy_texts(tldr_slab_paths),
+        spab_slab_paths: _win_copy_texts(spab_slab_paths),
+        mir_queue: mir_queue,
+        hir_queue: hir_queue,
+        slots: [],
+        results: [],
+        spawned_workers_total: 0,
+        dispatched_tasks_total: 0,
+        slabs_opened_total: 0,
+        slabs_reused_total: 0,
+        dead_worker_recoveries: 0,
+        failed_tasks_total: 0,
+        fork_probe_code: fork_probe_code,
+        export_dir: export_dir,
+        dispatched_owners: []
+    )
+
+# reason: returns live pinned worker slot count scalar for pool retirement checks
+@allow(primitive_api)
+pub fn win_mapped_pool_active_pin_count_v1(pool: WinMappedWorkerPoolV1) -> i64:
+    var count: i64 = 0
+    for s in pool.slots:
+        if s.alive and s.pin_active:
+            count = count + 1
+    count
+
+# reason: reclaims dead worker slot by index scalar and seals CRASH claims fail-closed
+@allow(primitive_api)
+pub fn win_mapped_pool_reclaim_dead_worker_v1(
+    pool: WinMappedWorkerPoolV1,
+    slot_idx: i64,
+    transport: WinShmPoolTransportPortV1
+) -> WinMappedWorkerPoolV1:
+    var next_slots: [WinShmWorkerSlotV1] = []
+    var idx = 0
+    while idx < pool.slots.len():
+        val s = pool.slots[idx]
+        if idx == slot_idx:
+            if s.pid > 0:
+                val wait_fn = transport.wait_fn
+                val _rc = wait_fn(s.pid)
+            if pool.mir_queue != "" and s.owner != "":
+                val _sealed = hir_shard_recovery_seal(pool.mir_queue, s.owner, "CRASH")
+                val _done = hir_shard_recovery_complete(pool.mir_queue, s.owner)
+            next_slots.push(WinShmWorkerSlotV1(
+                slot_id: s.slot_id,
+                pid: 0,
+                owner: s.owner,
+                alive: false,
+                busy: false,
+                active_task_id: "",
+                tasks_completed: s.tasks_completed,
+                generation: s.generation,
+                pin_active: false
+            ))
+        else:
+            next_slots.push(s)
+        idx = idx + 1
+    WinMappedWorkerPoolV1(
+        pool_mode: pool.pool_mode,
+        max_workers: pool.max_workers,
+        generation: pool.generation,
+        snapshot_digest: pool.snapshot_digest,
+        slab_root_dir: pool.slab_root_dir,
+        fpt2_slab_paths: _win_copy_texts(pool.fpt2_slab_paths),
+        tldr_slab_paths: _win_copy_texts(pool.tldr_slab_paths),
+        spab_slab_paths: _win_copy_texts(pool.spab_slab_paths),
+        mir_queue: pool.mir_queue,
+        hir_queue: pool.hir_queue,
+        slots: next_slots,
+        results: pool.results,
+        spawned_workers_total: pool.spawned_workers_total,
+        dispatched_tasks_total: pool.dispatched_tasks_total,
+        slabs_opened_total: pool.slabs_opened_total,
+        slabs_reused_total: pool.slabs_reused_total,
+        dead_worker_recoveries: pool.dead_worker_recoveries + 1,
+        failed_tasks_total: pool.failed_tasks_total,
+        fork_probe_code: pool.fork_probe_code,
+        export_dir: pool.export_dir,
+        dispatched_owners: _win_copy_texts(pool.dispatched_owners)
+    )
+
+fn _win_shm_shutdown_all_slots(
+    slots_in: [WinShmWorkerSlotV1],
+    pool: WinMappedWorkerPoolV1,
+    transport: WinShmPoolTransportPortV1,
+    timeout_ms: i64
+) -> [WinShmWorkerSlotV1]:
+    val send_fn = transport.send_task_fn
+    val recv_fn = transport.recv_result_fn
+    val kill_fn = transport.kill_fn
+    val wait_fn = transport.wait_fn
+    var out: [WinShmWorkerSlotV1] = []
+    var sh_idx: i64 = 0
+    while sh_idx < slots_in.len():
+        val slot = slots_in[sh_idx]
+        if slot.alive and slot.pid > 0:
+            if slot.busy:
+                val _kb = kill_fn(slot.pid)
+            else:
+                val stop_task = ShmWorkerTaskV1(
+                    schema: SHM_WORKER_TASK_SCHEMA_V1,
+                    task_id: "shutdown-g{pool.generation}-{sh_idx}",
+                    generation: pool.generation,
+                    snapshot_digest: pool.snapshot_digest,
+                    slab_root_dir: pool.slab_root_dir,
+                    fpt2_slab_paths: [],
+                    tldr_slab_paths: [],
+                    spab_slab_paths: [],
+                    module_paths: [],
+                    output_dir: "",
+                    mir_queue: pool.mir_queue,
+                    hir_queue: pool.hir_queue,
+                    owner: slot.owner,
+                    shutdown: true,
+                    worker_args: [],
+                    export_dir: pool.export_dir
+                )
+                val sent = send_fn(slot.pid, win_shm_task_encode_sdn_v1(stop_task))
+                if sent:
+                    match recv_fn(slot.pid, timeout_ms):
+                        case Ok(raw_stop):
+                            match win_shm_result_decode_sdn_v1(raw_stop):
+                                case Ok(stop_res):
+                                    if not stop_res.ok or stop_res.pin_count != 0:
+                                        val _k = kill_fn(slot.pid)
+                                case Err(_):
+                                    val _k = kill_fn(slot.pid)
+                        case Err(_):
+                            val _k = kill_fn(slot.pid)
+                else:
+                    val _k = kill_fn(slot.pid)
+            val _rc = wait_fn(slot.pid)
+            out.push(WinShmWorkerSlotV1(
+                slot_id: slot.slot_id,
+                pid: 0,
+                owner: slot.owner,
+                alive: false,
+                busy: false,
+                active_task_id: "",
+                tasks_completed: slot.tasks_completed,
+                generation: pool.generation,
+                pin_active: false
+            ))
+        else:
+            out.push(slot)
+        sh_idx = sh_idx + 1
+    out
+
+# Spawn persistent workers once, dispatch all module-batch tasks across them
+# reusing mapped slabs across units, handle worker crash fail-closed, and shut
+# down cleanly with pin_count == 0.
+# reason: timeout_ms scalar bounds per-task pipe read wait
+@allow(primitive_api)
+pub fn win_mapped_pool_run_with_port_v1(
+    pool_in: WinMappedWorkerPoolV1,
+    module_batches: [[text]],
+    worker_args: [text],
+    transport: WinShmPoolTransportPortV1,
+    timeout_ms: i64 = 30000
+) -> Result<WinMappedWorkerPoolV1, text>:
+    var pool = pool_in
+    if module_batches.len() == 0:
+        return Ok(pool)
+    val target_workers = if module_batches.len() < pool.max_workers:
+        module_batches.len()
+    else:
+        pool.max_workers
+    val spawn_fn = transport.spawn_fn
+    val send_fn = transport.send_task_fn
+    val recv_fn = transport.recv_result_fn
+    val kill_fn = transport.kill_fn
+    val wait_fn = transport.wait_fn
+
+    var init_slots: [WinShmWorkerSlotV1] = []
+    var spawned: i64 = 0
+    var s_idx: i64 = 0
+    while s_idx < target_workers:
+        match spawn_fn(s_idx, worker_args):
+            case Err(err):
+                for live_s in init_slots:
+                    if live_s.alive and live_s.pid > 0:
+                        _ = kill_fn(live_s.pid)
+                        _ = wait_fn(live_s.pid)
+                return Err("win-shm-pool-spawn-failed:" + err)
+            case Ok(pid):
+                init_slots.push(WinShmWorkerSlotV1(
+                    slot_id: s_idx,
+                    pid: pid,
+                    owner: "win-shm-{s_idx}/{target_workers}@g{pool.generation}",
+                    alive: true,
+                    busy: false,
+                    active_task_id: "",
+                    tasks_completed: 0,
+                    generation: pool.generation,
+                    pin_active: true
+                ))
+                spawned = spawned + 1
+        s_idx = s_idx + 1
+
+    var slots = init_slots
+    var results: [ShmWorkerResultV1] = []
+    var dispatched_owners: [text] = _win_copy_texts(pool.dispatched_owners)
+    var dispatched: i64 = 0
+    var opened_sum: i64 = 0
+    var reused_sum: i64 = 0
+    var recoveries: i64 = 0
+    var failed_tasks: i64 = 0
+
+    var slot_batch_idx: [i64] = []
+    var slot_attempt: [i64] = []
+    var slot_task_id: [text] = []
+    var slot_task_owner: [text] = []
+    var si_init: i64 = 0
+    while si_init < slots.len():
+        slot_batch_idx.push(-1)
+        slot_attempt.push(0)
+        slot_task_id.push("")
+        slot_task_owner.push("")
+        si_init = si_init + 1
+
+    var next_batch_idx: i64 = 0
+    var retry_batches: [(i64, i64)] = []
+    var drain_cursor: i64 = 0
+    while true:
+        var any_busy_before = false
+        for s_chk in slots:
+            if s_chk.busy:
+                any_busy_before = true
+                break
+        if next_batch_idx >= module_batches.len() and retry_batches.len() == 0 and not any_busy_before:
+            break
+
+        var assign_idx: i64 = 0
+        while assign_idx < slots.len():
+            if retry_batches.len() == 0 and next_batch_idx >= module_batches.len():
+                break
+            var slot = slots[assign_idx]
+            if not slot.busy:
+                if not slot.alive:
+                    match spawn_fn(slot.slot_id, worker_args):
+                        case Err(err):
+                            slots = _win_shm_shutdown_all_slots(slots, pool, transport, timeout_ms)
+                            return Err("win-shm-pool-respawn-failed:" + err)
+                        case Ok(new_pid):
+                            spawned = spawned + 1
+                            slot = WinShmWorkerSlotV1(
+                                slot_id: slot.slot_id,
+                                pid: new_pid,
+                                owner: "win-shm-{slot.slot_id}/{target_workers}@g{pool.generation}~r{recoveries + 1}",
+                                alive: true,
+                                busy: false,
+                                active_task_id: "",
+                                tasks_completed: slot.tasks_completed,
+                                generation: pool.generation,
+                                pin_active: true
+                            )
+                            slots[assign_idx] = slot
+                var b_idx: i64 = 0
+                var batch_attempt: i64 = 0
+                if retry_batches.len() > 0:
+                    val (rb, ra) = retry_batches[0]
+                    b_idx = rb
+                    batch_attempt = ra
+                    var next_retries: [(i64, i64)] = []
+                    var ri: i64 = 1
+                    while ri < retry_batches.len():
+                        next_retries.push(retry_batches[ri])
+                        ri = ri + 1
+                    retry_batches = next_retries
+                else:
+                    b_idx = next_batch_idx
+                    batch_attempt = 0
+                    next_batch_idx = next_batch_idx + 1
+
+                val base_owner = "win-shm-{b_idx}/{module_batches.len()}@g{pool.generation}"
+                val task_owner = if batch_attempt > 0: "{base_owner}~r{batch_attempt}" else: base_owner
+                val task_id = if batch_attempt > 0: "task-g{pool.generation}-{b_idx}-r{batch_attempt}" else: "task-g{pool.generation}-{b_idx}"
+                val task_delta_args: [text] = if pool.mir_queue != "":
+                    ["--mir-shard={b_idx}/{module_batches.len()}"]
+                else:
+                    []
+                val task = ShmWorkerTaskV1(
+                    schema: SHM_WORKER_TASK_SCHEMA_V1,
+                    task_id: task_id,
+                    generation: pool.generation,
+                    snapshot_digest: pool.snapshot_digest,
+                    slab_root_dir: pool.slab_root_dir,
+                    fpt2_slab_paths: _win_copy_texts(pool.fpt2_slab_paths),
+                    tldr_slab_paths: _win_copy_texts(pool.tldr_slab_paths),
+                    spab_slab_paths: _win_copy_texts(pool.spab_slab_paths),
+                    module_paths: _win_copy_texts(module_batches[b_idx]),
+                    output_dir: "",
+                    mir_queue: pool.mir_queue,
+                    hir_queue: pool.hir_queue,
+                    owner: task_owner,
+                    shutdown: false,
+                    worker_args: task_delta_args,
+                    export_dir: pool.export_dir
+                )
+                val encoded = win_shm_task_encode_sdn_v1(task)
+                if send_fn(slot.pid, encoded):
+                    dispatched = dispatched + 1
+                    dispatched_owners.push(task_owner)
+                    slots[assign_idx] = WinShmWorkerSlotV1(
+                        slot_id: slot.slot_id,
+                        pid: slot.pid,
+                        owner: task_owner,
+                        alive: true,
+                        busy: true,
+                        active_task_id: task_id,
+                        tasks_completed: slot.tasks_completed,
+                        generation: pool.generation,
+                        pin_active: slot.pin_active
+                    )
+                    slot_batch_idx[assign_idx] = b_idx
+                    slot_attempt[assign_idx] = batch_attempt
+                    slot_task_id[assign_idx] = task_id
+                    slot_task_owner[assign_idx] = task_owner
+                else:
+                    _ = kill_fn(slot.pid)
+                    _ = wait_fn(slot.pid)
+                    if pool.mir_queue != "" and task_owner != "":
+                        val _s = hir_shard_recovery_seal(pool.mir_queue, task_owner, "CRASH")
+                    recoveries = recoveries + 1
+                    slots[assign_idx] = WinShmWorkerSlotV1(
+                        slot_id: slot.slot_id,
+                        pid: 0,
+                        owner: slot.owner,
+                        alive: false,
+                        busy: false,
+                        active_task_id: "",
+                        tasks_completed: slot.tasks_completed,
+                        generation: pool.generation,
+                        pin_active: false
+                    )
+                    slot_batch_idx[assign_idx] = -1
+                    slot_attempt[assign_idx] = 0
+                    slot_task_id[assign_idx] = ""
+                    slot_task_owner[assign_idx] = ""
+                    if batch_attempt < WIN_SHM_MAX_BATCH_RETRIES_V1:
+                        retry_batches.push((b_idx, batch_attempt + 1))
+                    else:
+                        failed_tasks = failed_tasks + 1
+                        results.push(ShmWorkerResultV1(
+                            task_id: task_id,
+                            generation: pool.generation,
+                            ok: false,
+                            exit_code: -1,
+                            modules_completed: 0,
+                            mapped_slabs_reused: 0,
+                            mapped_slabs_opened: 0,
+                            live_mir_modules: 0,
+                            session_sweeps: 0,
+                            pin_count: 0,
+                            error: "send-task-failed",
+                            object_paths: []
+                        ))
+            assign_idx = assign_idx + 1
+
+        var found_busy: i64 = -1
+        var probe_k: i64 = 0
+        while probe_k < slots.len():
+            val cand = (drain_cursor + probe_k) % slots.len()
+            if slots[cand].busy:
+                found_busy = cand
+                break
+            probe_k = probe_k + 1
+        if found_busy < 0:
+            continue
+        drain_cursor = (found_busy + 1) % slots.len()
+        val busy_slot = slots[found_busy]
+        val cur_b_idx = slot_batch_idx[found_busy]
+        val cur_attempt = slot_attempt[found_busy]
+        val cur_task_id = slot_task_id[found_busy]
+        val cur_task_owner = slot_task_owner[found_busy]
+        var transport_err = ""
+        var handled_ok = false
+        match recv_fn(busy_slot.pid, timeout_ms):
+            case Ok(raw_res):
+                match win_shm_result_decode_sdn_v1(raw_res):
+                    case Ok(res):
+                        results.push(res)
+                        opened_sum = opened_sum + res.mapped_slabs_opened
+                        reused_sum = reused_sum + res.mapped_slabs_reused
+                        if not res.ok:
+                            failed_tasks = failed_tasks + 1
+                        slots[found_busy] = WinShmWorkerSlotV1(
+                            slot_id: busy_slot.slot_id,
+                            pid: busy_slot.pid,
+                            owner: "win-shm-{busy_slot.slot_id}/{target_workers}@g{pool.generation}",
+                            alive: true,
+                            busy: false,
+                            active_task_id: "",
+                            tasks_completed: busy_slot.tasks_completed + 1,
+                            generation: pool.generation,
+                            pin_active: res.pin_count > 0
+                        )
+                        handled_ok = true
+                    case Err(dec_err):
+                        transport_err = "decode-failed:" + dec_err
+            case Err(recv_err):
+                transport_err = recv_err
+
+        slot_batch_idx[found_busy] = -1
+        slot_attempt[found_busy] = 0
+        slot_task_id[found_busy] = ""
+        slot_task_owner[found_busy] = ""
+        if handled_ok:
+            continue
+
+        _ = kill_fn(busy_slot.pid)
+        _ = wait_fn(busy_slot.pid)
+        if pool.mir_queue != "" and cur_task_owner != "":
+            val _s = hir_shard_recovery_seal(pool.mir_queue, cur_task_owner, "CRASH")
+        recoveries = recoveries + 1
+        slots[found_busy] = WinShmWorkerSlotV1(
+            slot_id: busy_slot.slot_id,
+            pid: 0,
+            owner: busy_slot.owner,
+            alive: false,
+            busy: false,
+            active_task_id: "",
+            tasks_completed: busy_slot.tasks_completed,
+            generation: pool.generation,
+            pin_active: false
+        )
+        if cur_attempt < WIN_SHM_MAX_BATCH_RETRIES_V1:
+            retry_batches.push((cur_b_idx, cur_attempt + 1))
+            continue
+        failed_tasks = failed_tasks + 1
+        results.push(ShmWorkerResultV1(
+            task_id: cur_task_id,
+            generation: pool.generation,
+            ok: false,
+            exit_code: -1,
+            modules_completed: 0,
+            mapped_slabs_reused: 0,
+            mapped_slabs_opened: 0,
+            live_mir_modules: 0,
+            session_sweeps: 0,
+            pin_count: 0,
+            error: transport_err,
+            object_paths: []
+        ))
+
+    # Retire and shutdown all persistent workers cleanly so pin_count == 0.
+    slots = _win_shm_shutdown_all_slots(slots, pool, transport, timeout_ms)
+
+    Ok(WinMappedWorkerPoolV1(
+        pool_mode: pool.pool_mode,
+        max_workers: pool.max_workers,
+        generation: pool.generation,
+        snapshot_digest: pool.snapshot_digest,
+        slab_root_dir: pool.slab_root_dir,
+        fpt2_slab_paths: _win_copy_texts(pool.fpt2_slab_paths),
+        tldr_slab_paths: _win_copy_texts(pool.tldr_slab_paths),
+        spab_slab_paths: _win_copy_texts(pool.spab_slab_paths),
+        mir_queue: pool.mir_queue,
+        hir_queue: pool.hir_queue,
+        slots: slots,
+        results: results,
+        spawned_workers_total: pool.spawned_workers_total + spawned,
+        dispatched_tasks_total: pool.dispatched_tasks_total + dispatched,
+        slabs_opened_total: pool.slabs_opened_total + opened_sum,
+        slabs_reused_total: pool.slabs_reused_total + reused_sum,
+        dead_worker_recoveries: pool.dead_worker_recoveries + recoveries,
+        failed_tasks_total: pool.failed_tasks_total + failed_tasks,
+        fork_probe_code: pool.fork_probe_code,
+        export_dir: pool.export_dir,
+        dispatched_owners: dispatched_owners
+    ))
+
+pub fn win_mapped_pool_stats_sdn_v1(pool: WinMappedWorkerPoolV1) -> text:
+    var lines: [text] = [
+        "win_mapped_worker_pool_v1:",
+        "  mode: " + win_shm_pool_mode_name_v1(pool.pool_mode),
+        "  max_workers: {pool.max_workers}",
+        "  generation: {pool.generation}",
+        "  spawned_workers_total: {pool.spawned_workers_total}",
+        "  dispatched_tasks_total: {pool.dispatched_tasks_total}",
+        "  slabs_opened_total: {pool.slabs_opened_total}",
+        "  slabs_reused_total: {pool.slabs_reused_total}",
+        "  dead_worker_recoveries: {pool.dead_worker_recoveries}",
+        "  failed_tasks_total: {pool.failed_tasks_total}",
+        "  active_pin_count: {win_mapped_pool_active_pin_count_v1(pool)}",
+        "  fork_probe_code: {pool.fork_probe_code}"
+    ]
+    lines.join("\n")
+
+export WIN_SHM_PERSISTENT_FLAG_V1, WIN_SHM_PERSISTENT_ENV_V1, WIN_SHM_FORK_UNSUPPORTED_CODE_V1
+export SHM_WORKER_TASK_SCHEMA_V1, SHM_WORKER_RESULT_SCHEMA_V1
+export SHM_FRAME_BEGIN_V1, SHM_FRAME_END_V1
+export WinShmPoolBackendModeV1, WinShmForkFallbackActionV1
+export ShmWorkerTaskV1, ShmWorkerResultV1
+export WinShmSlabPortsV1, WinShmWorkerCacheV1, WinShmPrepareResultV1
+export WinShmWorkerSlotV1, WinMappedWorkerPoolV1, WinShmPoolTransportPortV1
+export win_shm_pool_select_mode_v1, win_shm_pool_mode_name_v1, win_shm_handle_fork_result_v1
+export win_shm_args_has_persistent_flag_v1, win_shm_strip_persistent_flag_v1, win_shm_append_persistent_flag_v1
+export win_shm_task_encode_sdn_v1, win_shm_task_decode_sdn_v1
+export win_shm_result_encode_sdn_v1, win_shm_result_decode_sdn_v1
+export win_shm_extract_frame_v1
+export win_shm_slab_ports_live_v1, win_shm_slab_ports_custom_v1
+export win_shm_worker_cache_new_v1, win_shm_worker_cache_pin_count_v1, win_shm_worker_cache_fpt2_handles_v1
+export win_shm_worker_retire_all_v1, win_shm_worker_prepare_generation_v1
+export win_shm_worker_sweep_between_tasks_v1, win_shm_worker_execute_task_v1
+export win_shm_worker_loop_with_ports_v1, win_shm_worker_stdio_loop_v1
+export win_shm_pool_transport_custom_v1, win_shm_pool_transport_live_v1
+export win_mapped_pool_new_v1, win_mapped_pool_active_pin_count_v1
+export win_mapped_pool_reclaim_dead_worker_v1, win_mapped_pool_run_with_port_v1
+export win_mapped_pool_stats_sdn_v1

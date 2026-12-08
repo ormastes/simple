@@ -2,7 +2,7 @@
 # Backend composition is installed by each caller before entering this module.
 use app.io._CliCompile.compile_targets.{
     cli_native_build_with_environment_variant_policy_v1}
-use app.io.env_ops.{env_get}
+use app.io.env_ops.{env_get, env_set, env_unset}
 use app.cli.worker_hir_profile_v1.{worker_hir_child_validate_v1}
 use app.cli.environment_variant_policy_handoff_owner_v1.{
     environment_variant_policy_handoff_extract_v1,
@@ -13,6 +13,53 @@ use compiler.driver.driver_build.native_file_worker_v1.{
     native_file_worker_env_failure_receipt_publish_v1, native_file_worker_role_requested_v1}
 use app.cli.native_build_main.{native_build_file_worker_admitted_entry_v1}
 use app.cli.native_build_inherited_worker_authority_v1.{native_build_inherited_worker_admit_v1}
+use compiler.driver.driver_build.native_mir_fork_v1.{
+    native_mir_fork_env_memo_reset_v1,
+    native_mir_fork_set_persistent_worker_v1,
+    native_mir_fork_persistent_exit_code_v1}
+use compiler.driver.driver_hir_cache.{hir_cache_ir_shm_memo_reset_v1}
+use compiler.driver.driver_pipeline_lowering.{
+    driver_pipeline_set_persistent_fpt2_handles_v1,
+    driver_pipeline_clear_persistent_fpt2_handles_v1}
+use compiler.driver.driver_mir_shard_hir_residency_v1.{
+    mir_shard_hir_residency_reset_v1}
+use compiler.driver.driver_build.win_mapped_worker_pool_v1.{
+    ShmWorkerTaskV1, WinShmWorkerCacheV1,
+    win_shm_args_has_persistent_flag_v1, win_shm_strip_persistent_flag_v1,
+    win_shm_worker_stdio_loop_v1, win_shm_worker_cache_fpt2_handles_v1}
+
+fn _task_args_has_mir_shard(args: [text]) -> bool:
+    for arg in args:
+        if arg == "--mir-shard" or arg.starts_with("--mir-shard="):
+            return true
+    false
+
+# Construct clean per-task worker CLI arguments for `--persistent-shm` mode.
+pub fn native_build_persistent_shm_task_args_v1(
+    base_args: [text],
+    task: ShmWorkerTaskV1
+) -> [text]:
+    var out: [text] = []
+    val clean_base = win_shm_strip_persistent_flag_v1(base_args)
+    val replace_mir_shard = _task_args_has_mir_shard(task.worker_args)
+    var i = 0
+    while i < clean_base.len():
+        val arg = clean_base[i]
+        if replace_mir_shard and arg == "--mir-shard":
+            i = i + 2
+            continue
+        if replace_mir_shard and arg.starts_with("--mir-shard="):
+            i = i + 1
+            continue
+        out.push(arg)
+        i = i + 1
+    var j = 0
+    while j < task.worker_args.len():
+        val arg = task.worker_args[j]
+        if arg != "":
+            out.push(arg)
+        j = j + 1
+    out
 
 # Publish a bounded HIR/MIR shard failure receipt before returning nonzero when
 # stdout/stderr is unavailable to the parent coordinator.
@@ -62,6 +109,56 @@ pub fn run_native_build_worker_entry(args: [text]) -> i64:
                 return 1
     if build_trace_enabled():
         log_build_trace("worker:start args={opened.user_args.len()} argv={build_trace_list(opened.user_args)}")
+    if win_shm_args_has_persistent_flag_v1(opened.user_args):
+        val worker_id = env_get("SIMPLE_WIN_SHM_WORKER_ID") ?? (env_get("SIMPLE_MIR_SHARD_OWNER") ?? "win-shm-worker-0")
+        val cache_root = env_get("SIMPLE_WIN_SHM_CACHE_ROOT") ?? (env_get("SIMPLE_CACHE") ?? "")
+        val base_args = win_shm_strip_persistent_flag_v1(opened.user_args)
+        log_build_trace("worker:persistent-shm:enter id={worker_id}")
+        val task_runner = \(task, cache):
+            if task.mir_queue != "":
+                val _q = env_set("SIMPLE_MIR_SHARD_QUEUE", task.mir_queue)
+            else:
+                val _uq = env_unset("SIMPLE_MIR_SHARD_QUEUE")
+            if task.owner != "":
+                val _o = env_set("SIMPLE_MIR_SHARD_OWNER", task.owner)
+            else:
+                val _uo = env_unset("SIMPLE_MIR_SHARD_OWNER")
+            if task.export_dir != "":
+                val _s = env_set("SIMPLE_MIR_SHARD_EXPORT_DIR", task.export_dir)
+            else:
+                val _us = env_unset("SIMPLE_MIR_SHARD_EXPORT_DIR")
+            if task.slab_root_dir != "":
+                val _ir = env_set("SIMPLE_IR_SHM_DIR", task.slab_root_dir)
+            else:
+                val _uir = env_unset("SIMPLE_IR_SHM_DIR")
+            val _ums = env_unset("SIMPLE_MIR_SHARD")
+            val _ufw = env_unset("SIMPLE_MIR_FORK_WORKERS")
+            hir_cache_ir_shm_memo_reset_v1()
+            mir_shard_hir_residency_reset_v1()
+            native_mir_fork_env_memo_reset_v1()
+            native_mir_fork_set_persistent_worker_v1(true)
+            driver_pipeline_set_persistent_fpt2_handles_v1(win_shm_worker_cache_fpt2_handles_v1(cache))
+            val task_args = native_build_persistent_shm_task_args_v1(base_args, task)
+            val raw_rc = cli_native_build_with_environment_variant_policy_v1(
+                task_args, opened.handoff.collection)
+            val persistent_shard_rc = native_mir_fork_persistent_exit_code_v1()
+            driver_pipeline_clear_persistent_fpt2_handles_v1()
+            native_mir_fork_set_persistent_worker_v1(false)
+            hir_cache_ir_shm_memo_reset_v1()
+            mir_shard_hir_residency_reset_v1()
+            native_mir_fork_env_memo_reset_v1()
+            val _ums_after = env_unset("SIMPLE_MIR_SHARD")
+            val task_rc = if persistent_shard_rc >= 0: persistent_shard_rc else: raw_rc
+            if task_rc != 0:
+                val _r = native_build_worker_publish_failure_receipt_v1(task_args, task_rc, "")
+                (task_rc, [], "native-build persistent-shm task failed exit={task_rc}")
+            else:
+                (0, task.module_paths, "")
+        val loop_rc = win_shm_worker_stdio_loop_v1(worker_id, cache_root, task_runner)
+        if loop_rc != 0:
+            val _r = native_build_worker_publish_failure_receipt_v1(base_args, loop_rc, "")
+        log_build_trace("worker:persistent-shm:done rc={loop_rc}")
+        return loop_rc
     val rc = cli_native_build_with_environment_variant_policy_v1(
         opened.user_args, opened.handoff.collection)
     if rc != 0:
