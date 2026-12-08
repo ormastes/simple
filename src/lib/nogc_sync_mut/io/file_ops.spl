@@ -1,5 +1,5 @@
 use std.nogc_sync_mut.io.file_text_session.{file_default_text_codec, file_session_encode, file_session_decode}
-use std.nogc_sync_mut.io.file_external_compat.{file_atomic_write_encoded_text, file_create_encoded_text_exclusive}
+use std.nogc_sync_mut.io.file_external_compat.{file_atomic_write_encoded_text, file_write_encoded_text, file_create_encoded_text_exclusive}
 use std.nogc_sync_mut.io.file_bytes.{file_atomic_write_last_error_raw}
 use std.nogc_sync_mut.io.external_file.{external_file_read_bytes_at}
 use std.nogc_sync_mut.io.external_text_io.{io_legacy_utf8, io_text_error_message, TextIoError}
@@ -17,9 +17,9 @@ use std.io_runtime.{read_file_text, read_file_text_result, file_delete, file_cop
 # (doc/08_tracking/bug/file_read_has_23_definitions_with_two_return_types_2026-08-16.md).
 use std.io_runtime.{file_read}
 use std.io_runtime.{dir_exists}
-use std.nogc_sync_mut.fs.host_path.{host_path_native, host_path_canonical}
+use std.nogc_sync_mut.fs.host_path.{host_path_native, host_path_canonical, host_is_windows_host}
 use std.nogc_sync_mut.sffi.file_bytes.{file_write_bytes_tagged_native, file_atomic_write_bytes_tagged_native, file_write_under_root_bytes_tagged_native}
-use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow, dir_list}
+use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
 use std.nogc_sync_mut.sffi.fs.{file_canonicalize}
 # Cycle-170 split crossing (parent slot, prefix slot, make) is a SOSIX
 # operation; see std.nogc_sync_mut.sosix.secure_temp_dir.
@@ -202,9 +202,14 @@ fn file_write_bytes(path: text, data: [u8]) -> bool:
     file_write_bytes_tagged_native(host_path_native(path), data)
 
 
-# Index of the last path separator, `/` or `\`, or -1.
+# Index of the last path separator, or -1. `\` separates only on a Windows
+# host or in a Windows-shaped path (drive letter `X:` or a `\\` prefix); on
+# POSIX it is an ordinary file-name byte.
 fn _last_path_separator(path: text) -> i64:
     val slash = path.rfind("/")
+    val windows_shaped = path.starts_with("\\\\") or (path.len() >= 2 and path.substring(1, 2) == ":")
+    if not windows_shaped and not host_is_windows_host():
+        return slash
     val back = path.rfind("\\")
     if back > slash: back else: slash
 
@@ -214,31 +219,97 @@ fn _last_path_separator(path: text) -> i64:
 # The final component is resolved only when it is a link: realpath semantics
 # (rt_file_canonicalize) follow the whole chain, resolve relative links
 # against each link's directory and stop at the OS hop limit (ELOOP -> None).
-# None = refuse: a link that cannot be resolved, or a DANGLING link (visible
-# in its parent's listing while stat(2) sees nothing). An in-place writer
+# None = refuse: a link that cannot be resolved, or a DANGLING link (an entry
+# rename(2) finds while stat(2) sees nothing). An in-place writer
 # would have created the dangling target; with no readlink provider in every
 # runtime lane the target is unknown here, and refusing beats silently
 # replacing the link.
 # ponytail: hardlinks are NOT preserved -- the rename gives the path a new
 # inode, so other names of the old inode keep the old bytes (inherent to
 # atomic replace). Owner/group of the replaced file are not carried over.
+# Every probe is per path -- O(1) in the size of the directory; the parent is
+# never listed (a listing made filling a big directory quadratic, and an
+# unreadable parent listed as empty let a dangling link be replaced).
 fn _atomic_write_target(path: text) -> text?:
+    if file_is_regular_no_follow(path) or dir_is_real_no_follow(path):
+        return Some(path)
     if file_exists(path) or dir_exists(path):
-        if file_is_regular_no_follow(path) or dir_is_real_no_follow(path):
-            return Some(path)
-        return file_canonicalize(host_path_native(path))
-    val cut = _last_path_separator(path)
-    val parent = if cut > 0: path.substring(0, cut) elif cut == 0: path.substring(0, 1) else: "."
-    val name = path.substring(cut + 1)
-    for entry in dir_list(parent):
-        if entry == name:
-            return None
+        # A link to an existing object, or a lane whose no-follow probes
+        # always answer false (simple-core): realpath names the real object.
+        if val real = file_canonicalize(host_path_native(path)):
+            return Some(real)
+        # Neither realpath nor the no-follow probes answer in this lane
+        # (SimpleOS realpath is ENOSYS by design): the path itself is the only
+        # target we can name, so write through it rather than refuse every
+        # overwrite.
+        return Some(path)
+    # Nothing stat-visible: absent, or a dangling/looping link. rename(2) of a
+    # name onto itself succeeds, doing nothing, exactly when the directory
+    # holds an entry of that name (it never follows a link), and fails with
+    # ENOENT when it does not -- a side-effect-free per-path lstat.
+    if file_rename(path, path):
+        return None
     Some(path)
 
+# Non-atomic in-place fallback (owner decision 2026-12-09). When the staged
+# temp file cannot be created beside the target (read-only directory) or the
+# final rename is refused the way a single-file bind mount refuses it (EXDEV,
+# EBUSY), every atomic entry below rewrites an EXISTING, owner-writable,
+# regular target in place -- the old pre-atomic behaviour, NOT crash-safe --
+# and reports it through file_atomic_write_last_non_atomic(). A missing
+# target is never created this way and a read-only target still fails. The
+# native writer removes its own temp file before returning a refusal.
+# 0 = the last atomic write did not fall back; otherwise the native failure
+# word that triggered the fallback (-1 when the refusing step is unknown).
+var _atomic_fallback_word: i64 = 0
+
+# True when the most recent atomic write on this path family succeeded by the
+# non-atomic in-place fallback instead of a rename.
+pub fn file_atomic_write_last_non_atomic() -> bool:
+    _atomic_fallback_word != 0
+
+fn _atomic_target_owner_writable(target: text) -> bool:
+    if not file_is_regular_no_follow(target):
+        return false
+    var mode: i64 = -1
+    unsafe(capabilities: [ffi]):
+        mode = rt_file_mode(host_path_native(target))
+    mode >= 0 and (mode & 128) != 0
+
+# Whether the native refusal just recorded is one the fallback may answer.
+fn _atomic_in_place_allowed(target: text) -> bool:
+    val word = file_atomic_write_last_error_code()
+    if word == 0:
+        return false
+    val step = (word >> 32) & 255
+    val domain = (word >> 40) & 255
+    val code = word & 4294967295
+    val staging_refused = step == 8
+    val rename_refused = step == 16 and domain == 4 and (code == 16 or code == 18)
+    if not staging_refused and not rename_refused:
+        return false
+    _atomic_target_owner_writable(target)
+
 fn file_atomic_write_bytes(path: text, data: [u8]) -> bool:
+    _atomic_fallback_word = 0
     if val target = _atomic_write_target(path):
-        return file_atomic_write_bytes_tagged_native(host_path_native(target), data)
+        if file_atomic_write_bytes_tagged_native(host_path_native(target), data):
+            return true
+        if _atomic_in_place_allowed(target) and file_write_bytes(target, data):
+            _atomic_fallback_word = file_atomic_write_last_error_code()
+            return true
     false
+
+# Text payload through the shared atomic writer, with the in-place fallback.
+fn _atomic_write_text_target(target: text, content: text) -> Result<(), TextIoError>:
+    val written = file_atomic_write_encoded_text(target, content, utf8_format())
+    if written.is_ok():
+        return written
+    if val TextIoError.Io(_) = written.unwrap_err():
+        if _atomic_in_place_allowed(target) and file_write_encoded_text(target, content, utf8_format()).is_ok():
+            _atomic_fallback_word = file_atomic_write_last_error_code()
+            return Ok(())
+    written
 
 # Durable variant of the atomic byte write: stage beside the target, fsync the
 # staged bytes, then rename over the target. A rename failure (target is a
@@ -250,10 +321,16 @@ pub fn file_atomic_write_bytes_durable(link_path: text, data: [u8]) -> bool:
     val resolved = _atomic_write_target(link_path)
     if resolved.is_none():
         return false
+    _atomic_fallback_word = 0
     val path = resolved.unwrap()
     val staging = path + ".durable-staging-" + "{_time_now_unix_micros()}" + "-" + "{_getpid()}"
     if not file_write_bytes(staging, data):
-        return false
+        # Staging could not be created beside the target (read-only
+        # directory): the in-place fallback above, then fsync the target.
+        if file_exists(staging):
+            file_delete(staging)
+            return false
+        return _durable_in_place(path, data)
     val durable = unsafe(capabilities: [ffi]):
         rt_file_fsync(host_path_native(staging))
     if not durable:
@@ -262,8 +339,22 @@ pub fn file_atomic_write_bytes_durable(link_path: text, data: [u8]) -> bool:
     if file_rename(staging, path):
         true
     else:
+        # file_rename reports no errno; a rename refused over an existing
+        # regular file whose staging sibling was created is the bind-mount
+        # case (EBUSY/EXDEV), answered by the same in-place fallback.
         file_delete(staging)
-        false
+        _durable_in_place(path, data)
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _durable_in_place", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn _durable_in_place(path: text, data: [u8]) -> bool:
+    if not _atomic_target_owner_writable(path) or not file_write_bytes(path, data):
+        return false
+    val synced = unsafe(capabilities: [ffi]):
+        rt_file_fsync(host_path_native(path))
+    if not synced:
+        return false
+    _atomic_fallback_word = -1
+    true
 
 # Open-time confinement (todo 479): the runtime walks `rel` below the trusted
 # `root`, refusing a reparse point/symlink at EVERY component at open time and
@@ -330,10 +421,11 @@ pub fn file_apply_staged_mode_under_root(root: text, rel: text, mode: i64) -> Re
 # reason positional io file_ops API
 # A symlinked path rewrites the link target (see _atomic_write_target).
 pub fn file_atomic_write(link_path: text, content: text) -> bool:
+    _atomic_fallback_word = 0
     val resolved = _atomic_write_target(link_path)
     if resolved.is_none():
         return false
-    match file_atomic_write_encoded_text(resolved.unwrap(), content, utf8_format()):
+    match _atomic_write_text_target(resolved.unwrap(), content):
         case Ok(_): true
         case Err(_): false
 
@@ -357,15 +449,19 @@ pub fn file_atomic_write_existing_parent(path: text, content: text) -> bool:
 # status-2 refusal, with file_atomic_write_last_error().
 # A symlink that cannot be resolved (dangling, loop) is also 2, refused
 # before the native writer runs, so the last error does not describe it.
+# 0 also covers the non-atomic in-place fallback (see _atomic_fallback_word):
+# file_atomic_write_last_non_atomic() is true and file_atomic_write_last_error()
+# reads "non-atomic in-place save (...)" right after such a save.
 # reason: 0/1/2 publication status code shared by HIR cache store callers
 @allow(primitive_api)
 pub fn file_atomic_write_status(path: text, content: text) -> i64:
     # Explicit returns, no nested match value join (native codegen once
     # rejected an untyped if/match value join, 2026-12-03).
+    _atomic_fallback_word = 0
     val resolved = _atomic_write_target(path)
     if resolved.is_none():
         return 2
-    val written = file_atomic_write_encoded_text(resolved.unwrap(), content, utf8_format())
+    val written = _atomic_write_text_target(resolved.unwrap(), content)
     if written.is_ok():
         return 0
     if val TextIoError.Io(_) = written.unwrap_err():
@@ -378,7 +474,13 @@ pub fn file_atomic_write_status(path: text, content: text) -> i64:
 # and sets it only on a failure path, so the success path pays one
 # thread-local store. Read it straight after a native refusal: a codec
 # refusal (file_atomic_write_status == 1) never reaches the native writer.
+# After a save that succeeded by the non-atomic in-place fallback this reads
+# "non-atomic in-place save (<refusal that forced it>)" instead of "".
 pub fn file_atomic_write_last_error() -> text:
+    if _atomic_fallback_word > 0:
+        return "non-atomic in-place save ({file_atomic_write_error_text(_atomic_fallback_word)})"
+    if _atomic_fallback_word != 0:
+        return "non-atomic in-place save"
     file_atomic_write_error_text(file_atomic_write_last_error_code())
 
 # The raw packed word behind file_atomic_write_last_error (0 = no failure).

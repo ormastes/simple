@@ -11,7 +11,11 @@ does to the user's file.
 bin/simple test test/01_unit/app/office/sheets/sheet_save_atomic_spec.spl
 ## Compatibility and limitations
 Scenarios run on real temp directories. The read-only-directory scenarios
-rely on POSIX directory permissions and a non-root user.
+rely on POSIX directory permissions and a non-root user. Owner-approved
+contract change 2026-12-09: a writable file in a read-only directory is now
+rewritten in place (not crash-safe, reported by
+`file_atomic_write_last_non_atomic()`), so the refusal scenarios pin a
+read-only file; one ODS scenario pins the durable writer's in-place fallback.
 ## Verification guidance and troubleshooting
 If a failed save returns true or truncates the original, `sheet_save` has
 regressed to an in-place write: check it still routes through
@@ -23,6 +27,8 @@ regressed to an in-place write: check it still routes through
 use std.spec
 use app.office.sheets.spreadsheet.{Sheet}
 use app.office.sheets.sheet_io.{sheet_save, sheet_load}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write_last_non_atomic}
+use std.nogc_sync_mut.io_runtime.{file_read_bytes}
 use std.io_runtime.{file_read, file_write, dir_create_all, dir_list_or_empty, dir_remove_all, getpid, time_now_unix_micros, process_run, env_get_or}
 
 fn fresh_dir(tag: text) -> text:
@@ -56,18 +62,20 @@ describe "atomic sheet save":
         expect(dir_list_or_empty(dir).len()).to_equal(2)  # oracle: only book.csv and probe.csv
         dir_remove_all(dir)
 
-    it "refuses a CSV save into a read-only directory and keeps the original byte-identical":
+    it "refuses a CSV save of a read-only file in a read-only directory and keeps the original byte-identical":
         # @req REQ-UAKDOC-016
-        step("Create the original CSV, then make its directory read-only")
+        step("Create the original CSV, then make it and its directory read-only")
         val dir = fresh_dir("ro")
         val path = dir + "/book.csv"
         val original = "keep,me\n1,2\n"
         file_write(path, original)
         val sheet = Sheet.new(path)
+        set_mode(path, "0444")
         set_mode(dir, "0555")
         step("Attempt to save an empty sheet over the original")
         val ok = sheet_save(sheet, path)
         set_mode(dir, "0755")
+        set_mode(path, "0644")
         # @capture(text): save outcome, original bytes and directory listing
         step("Verify failure, the untouched original and no staging file")
         assert_false(ok)
@@ -75,18 +83,44 @@ describe "atomic sheet save":
         expect(dir_list_or_empty(dir).len()).to_equal(1)  # oracle: only book.csv
         dir_remove_all(dir)
 
-    it "refuses an ODS save into a read-only directory and keeps the original byte-identical":
+    it "saves a writable ODS file in a read-only directory in place through the durable writer":
         # @req REQ-UAKDOC-017
-        step("Create a placeholder .ods original, then make its directory read-only")
+        # Owner-approved contract change 2026-12-09 (was: refused).
+        step("Save the sheet as ODS to a writable reference, then over a writable original in a read-only directory")
+        val dir = fresh_dir("ods_inplace")
+        val reference = dir + "/reference.ods"
+        val sheet = Sheet.new(reference)
+        assert_true(sheet_save(sheet, reference))
+        val ro_dir = dir + "/ro"
+        dir_create_all(ro_dir)
+        val path = ro_dir + "/book.ods"
+        file_write(path, "not really ods but original bytes")
+        set_mode(ro_dir, "0555")
+        val ok = sheet_save(sheet, path)
+        val non_atomic = file_atomic_write_last_non_atomic()
+        set_mode(ro_dir, "0755")
+        # @capture(text): save outcome, non-atomic report, byte equality and directory listing
+        step("Verify success, the non-atomic report, the reference bytes and no staging file")
+        assert_true(ok)
+        assert_true(non_atomic)
+        expect(file_read_bytes(path)).to_equal(file_read_bytes(reference))
+        expect(dir_list_or_empty(ro_dir).len()).to_equal(1)  # oracle: only book.ods
+        dir_remove_all(dir)
+
+    it "refuses an ODS save of a read-only file in a read-only directory and keeps the original byte-identical":
+        # @req REQ-UAKDOC-017
+        step("Create a placeholder .ods original, then make it and its directory read-only")
         val dir = fresh_dir("ods")
         val path = dir + "/book.ods"
         val original = "not really ods but original bytes"
         file_write(path, original)
         val sheet = Sheet.new(path)
+        set_mode(path, "0444")
         set_mode(dir, "0555")
         step("Attempt to save the sheet as ODS over the original")
         val ok = sheet_save(sheet, path)
         set_mode(dir, "0755")
+        set_mode(path, "0644")
         # @capture(text): save outcome, original bytes and directory listing
         step("Verify failure, the untouched original and no staging file")
         assert_false(ok)
