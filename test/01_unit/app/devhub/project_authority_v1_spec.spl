@@ -1,0 +1,42 @@
+# @req REQ-SEC-PHASE0-AUTHORITY REQ-SEC-PHASE2-SSOD-SSH
+# A3 of simple_completion_plan_2026-12-08.md: exact project operation authorization.
+use std.spec.{describe, it, expect, step}
+use app.devhub.project_authority_v1.*
+use std.common.contracts.security.authority_v1.{AuthenticatedSessionV1, ExecutionPermitV1,
+    AuthorizationDenialV1, AuditDurabilityObligation, RealmId}
+use std.nogc_sync_mut.security.ssod.authority_store_v1.{AuthorityStoreV1}
+
+fn project_test_scope(project: text, revision: i64) -> DevHubProjectScopeV1:
+    DevHubProjectScopeV1(realm: RealmId(value: "team"), project_id: project, policy_revision: revision)
+
+fn project_test_permit(session: AuthenticatedSessionV1, scope: DevHubProjectScopeV1,
+        operation: DevHubProjectOperationV1) -> ExecutionPermitV1:
+    ExecutionPermitV1(permit_id: "fixture-permit", operation: devhub_project_operation_v1(operation),
+        resource: devhub_project_resource_v1(scope), principal: session.principal, session_id: session.session_id,
+        session_generation: session.session_generation, policy_revision: scope.policy_revision,
+        expires_at_ms: 500, durability: AuditDurabilityObligation.Buffered)
+
+describe "DevHub project authority":
+    it "binds a verified session and exact project permit without an implicit operation upgrade":
+        step("Register two independent synthetic principals and sessions with the existing authority store")
+        var store = AuthorityStoreV1.new("team")
+        store.register_principal("alice")
+        store.register_principal("bob")
+        val alice = store.create_session("alice", "a-device", "fixture", 100, 1000).unwrap()
+        val bob = store.create_session("bob", "b-device", "fixture", 100, 1000).unwrap()
+        val left = project_test_scope("left", store.policy_revision)
+        val right = project_test_scope("right", store.policy_revision)
+        val permit = project_test_permit(alice, left, DevHubProjectOperationV1.Read)
+        step("Admit only the matching principal/session/project/operation")
+        expect(devhub_project_authorize_v1(store, alice.session_id, left, DevHubProjectOperationV1.Read, permit, 200).is_ok()).to_equal(true)
+        expect(devhub_project_authorize_v1(store, bob.session_id, left, DevHubProjectOperationV1.Read, permit, 200).is_err()).to_equal(true)
+        expect(devhub_project_authorize_v1(store, alice.session_id, right, DevHubProjectOperationV1.Read, permit, 200).is_err()).to_equal(true)
+        expect(devhub_project_authorize_v1(store, alice.session_id, left, DevHubProjectOperationV1.Edit, permit, 200).is_err()).to_equal(true)
+        step("Revoke the original session at the authoritative owner")
+        expect(store.revoke_session(alice.session_id.value)).to_equal(true)
+        expect(devhub_project_authorize_v1(store, alice.session_id, left, DevHubProjectOperationV1.Read, permit, 200).is_err()).to_equal(true)
+
+    it "frames resource identities without delimiter ambiguity":
+        val first = DevHubProjectScopeV1(realm: RealmId(value: "a:b"), project_id: "c", policy_revision: 1)
+        val second = DevHubProjectScopeV1(realm: RealmId(value: "a"), project_id: "b:c", policy_revision: 1)
+        expect(devhub_project_resource_v1(first) == devhub_project_resource_v1(second)).to_equal(false)
