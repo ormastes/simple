@@ -133,3 +133,50 @@ describe "Bounded local PAX archive framing":
         step("Observe both resolved files and a completed expanded-byte receipt")
         expect(paths).to_equal(["bin/simple", "share/next"])
         expect(finished).to_be(true)
+
+    it "streams UTF-8 local PAX path overrides in the opt-in UTF-8 stream profile":
+        step("Build a local PAX header with UTF-8 path share/café/tool (25-byte record) and strict checksum")
+        var hdr = ustar_encode_header(UstarEntryHeader(path: "PaxHeader", mode: 420, size: 25)).unwrap()
+        hdr[156] = 120u8
+        val csum = "007633"
+        for index in 0..6: hdr[148 + index] = csum.byte_at(index) as u8
+        var pax_block: [u8] = []
+        for byte in hdr: pax_block.push(byte)
+        val prefix = "25 path=share/caf"
+        for index in 0..prefix.byte_len(): pax_block.push(prefix.byte_at(index) as u8)
+        pax_block.push(0xc3u8)
+        pax_block.push(0xa9u8)
+        val suffix = "/tool\n"
+        for index in 0..suffix.byte_len(): pax_block.push(suffix.byte_at(index) as u8)
+        for index in 0..487: pax_block.push(0u8)
+        val member = ustar_encode_header(UstarEntryHeader(path: "placeholder", mode: 420, size: 0)).unwrap()
+        for byte in member: pax_block.push(byte)
+        for index in 0..1024: pax_block.push(0u8)
+
+        step("Verify strict ASCII local PAX stream refuses UTF-8 while opt-in UTF-8 stream decodes it")
+        val limits = PackageArchiveLimits(compressed_bytes: 8192, expanded_bytes: 2560, files: 1)
+        var ascii_stream = PackageArchiveStream.create_with_local_pax(limits, 0, 25).unwrap()
+        expect(ascii_stream.feed(gzip_compress(pax_block)).is_ok()).to_be(true)
+        expect(ascii_stream.finish_input().is_ok()).to_be(true)
+        expect(ascii_stream.pull().is_err()).to_be(true)
+
+        var utf8_stream = PackageArchiveStream.create_with_local_pax_utf8(limits, 0, 25).unwrap()
+        expect(utf8_stream.feed(gzip_compress(pax_block)).is_ok()).to_be(true)
+        expect(utf8_stream.finish_input().is_ok()).to_be(true)
+        var resolved_paths: [text] = []
+        var completed = false
+        for index in 0..8:
+            match utf8_stream.pull().unwrap():
+                case PackageArchiveStreamStep.Events(events):
+                    for event in events:
+                        match event:
+                            case UstarStreamEvent.Start(header): resolved_paths.push(header.path)
+                            case UstarStreamEvent.Data(_): ()
+                            case UstarStreamEvent.End: ()
+                case PackageArchiveStreamStep.Finished(_):
+                    completed = true
+                    break
+                case PackageArchiveStreamStep.NeedInput: break
+        expect(completed).to_be(true)
+        expect(resolved_paths.len()).to_equal(1)
+        expect(resolved_paths[0].byte_len()).to_equal(16)

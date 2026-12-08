@@ -12,6 +12,7 @@ use app.pkg.registry_graph_activation.{registry_root_has_active_graph}
 use app.pkg.registry_graph_lock.{PackageRegistryGraphLock, REGISTRY_GRAPH_LOCK_MAX_BYTES, decode_registry_graph_lock, write_registry_graph_lock_noreplace}
 use app.pkg.registry_graph_plan.{plan_authenticated_registry_graph}
 use app.pkg.registry_graph_replay.{replay_authenticated_registry_graph}
+use app.pkg.registry_graph_resolver.{RegistryUpdatePreferenceScope, filter_registry_preferences_for_update}
 use app.pkg.registry_install.{PackageRegistryMetadataSource, PackageRegistryHttpsMetadata, open_registry_install_root}
 use app.pkg.registry_offline.{require_registry_snapshot_directory}
 use app.pkg.registry_release_shard.{registry_release_shard_key}
@@ -44,6 +45,8 @@ struct RegistryInstallOptions:
     snapshot_directory: text?
     lock_path: text?
     preference_lock_path: text?
+    update_packages: [text]
+    update_scope: RegistryUpdatePreferenceScope
     frozen: bool
     observe_stages: bool
     observe_work: bool
@@ -64,6 +67,9 @@ fn parse_registry_install_arguments(args: [text]) -> Result<RegistryInstallOptio
     var snapshot_directory: text? = None
     var lock_path: text? = None
     var preference_lock_path: text? = None
+    var update_packages: [text] = []
+    var update_scope: RegistryUpdatePreferenceScope = RegistryUpdatePreferenceScope.Exact
+    var update_scope_set = false
     var frozen = false
     var observe_stages = false
     var observe_work = false
@@ -84,6 +90,27 @@ fn parse_registry_install_arguments(args: [text]) -> Result<RegistryInstallOptio
             if not is_absolute_path(path) or path.ends_with("/") or path_basename(path) == "":
                 return Err("Registry preference lock requires an explicit absolute filename")
             preference_lock_path = Some(path)
+        elif arg.starts_with("--update-package="):
+            val pkg = arg.substring(17)
+            validate_registration_package(pkg)?
+            if update_packages.contains(pkg):
+                return Err("Duplicate registry update package: {pkg}")
+            if update_packages.len() >= 128:
+                return Err("Registry update package list exceeds the 128-node limit")
+            update_packages.push(pkg)
+        elif arg.starts_with("--update-scope=") and not update_scope_set:
+            val scope_name = arg.substring(15)
+            if scope_name == "exact":
+                update_scope = RegistryUpdatePreferenceScope.Exact
+            elif scope_name == "patch":
+                update_scope = RegistryUpdatePreferenceScope.Patch
+            elif scope_name == "minor":
+                update_scope = RegistryUpdatePreferenceScope.Minor
+            elif scope_name == "latest":
+                update_scope = RegistryUpdatePreferenceScope.Latest
+            else:
+                return Err("Unsupported registry update scope: {scope_name}")
+            update_scope_set = true
         elif arg == "--observe-stages" and not observe_stages:
             observe_stages = true
         elif arg == "--observe-work" and not observe_work:
@@ -117,6 +144,10 @@ fn parse_registry_install_arguments(args: [text]) -> Result<RegistryInstallOptio
         if val output = lock_path:
             if prior == output:
                 return Err("Registry preference lock cannot also be the output lock")
+    elif update_packages.len() > 0 or update_scope_set:
+        return Err("Registry update preferences require --registry-preference-lock=FILE")
+    if frozen and (update_packages.len() > 0 or update_scope_set):
+        return Err("Registry update preferences forbid --frozen")
     if kind == "":
         kind = "app"
     if kind == "compiler":
@@ -139,7 +170,8 @@ fn parse_registry_install_arguments(args: [text]) -> Result<RegistryInstallOptio
         phase = Some(PackageDescriptorPhase(schema: "simple-bootstrap-phase/1", number: phase_number))
     val request = PackageArchiveRequest(role: "distribution", profile: "release", phase: phase)
     Ok(RegistryInstallOptions(binding_path: binding, toolchain_version_path: toolchain, identity: identity,
-        request: request, snapshot_directory: snapshot_directory, lock_path: lock_path, preference_lock_path: preference_lock_path, frozen: frozen, observe_stages: observe_stages, observe_work: observe_work))
+        request: request, snapshot_directory: snapshot_directory, lock_path: lock_path, preference_lock_path: preference_lock_path,
+        update_packages: update_packages, update_scope: update_scope, frozen: frozen, observe_stages: observe_stages, observe_work: observe_work))
 
 pub fn run_registry_install_command(args: [text], as_json: bool) -> i64:
     for arg in args:
@@ -410,7 +442,7 @@ fn _install_registry_release(args: [text]) -> Result<RegistryInstallCommandResul
     if root.sidecar.dependencies.len() > 0 or active_graph or options.lock_path.?:
         val graph = match locked:
             case Some(lock): replay_authenticated_registry_graph(lock, root, source, host)?
-            case None: plan_authenticated_registry_graph(root.plan, root.sidecar, root.catalog, root.snapshot, source, host, preferred)?
+            case None: plan_authenticated_registry_graph(root.plan, root.sidecar, root.catalog, root.snapshot, source, host, preferred, options.update_scope)?
         if not locked.?:
             match options.lock_path:
                 case Some(path): write_registry_graph_lock_noreplace(path_parent(path), path_basename(path), graph.graph, lock_inputs)?
@@ -489,4 +521,4 @@ fn read_registry_install_preferences(options: RegistryInstallOptions, inputs: te
             if prior_identity.registry != options.identity.registry or prior_identity.name != options.identity.name or
                     prior_identity.version != options.identity.version or prior_identity.kind != options.identity.kind:
                 return Err("Registry preference root differs from requested install")
-            Ok(prior.graph.nodes)
+            filter_registry_preferences_for_update(prior.graph.nodes, options.update_packages)

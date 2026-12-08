@@ -13,7 +13,7 @@ canonical USTAR reader is unchanged; this inspection never stages a file.
 **Research:** N/A
 """
 use std.spec.{describe, it, expect, step}
-use std.common.archive.pax_local.{pax_local_metadata_v1, pax_local_metadata_utf8_v1}
+use std.common.archive.pax_local.{pax_local_metadata_v1, pax_local_metadata_utf8_v1, pax_local_metadata_extended_v1}
 
 fn _wire(value: text) -> [u8]:
     var bytes: [u8] = []
@@ -69,3 +69,21 @@ describe "Bounded local PAX metadata inspection":
         bad_utf8.push(0xffu8)
         bad_utf8.push(10u8)
         expect(pax_local_metadata_utf8_v1(bad_utf8, 64, 123).is_err()).to_be(true)
+
+    it "supports bounded extended POSIX PAX keys while preserving strict v1 refusal":
+        step("Decode extended mtime, uid, gid, uname, gname and UTF-8 path records")
+        val ext_wire = _wire("24 mtime=1764633600.125\n12 uid=1000\n12 gid=1000\n15 uname=alice\n15 gname=staff\n12 size=256\n")
+        expect(pax_local_metadata_v1(ext_wire, 256, 1024).is_err()).to_be(true)
+        val ext = pax_local_metadata_extended_v1(ext_wire, 256, 1024, true).unwrap()
+        expect(ext.mtime).to_equal(Some("1764633600.125"))
+        expect(ext.uid).to_equal(Some(1000))
+        expect(ext.gid).to_equal(Some(1000))
+        expect(ext.uname).to_equal(Some("alice"))
+        expect(ext.gname).to_equal(Some("staff"))
+        expect(ext.size).to_equal(Some(256))
+
+        step("Refuse malformed mtime, out-of-range uid, path separators in uname, and duplicates")
+        expect(pax_local_metadata_extended_v1(_wire("15 mtime=1.2.3\n"), 64, 1024, false).is_err()).to_be(true)
+        expect(pax_local_metadata_extended_v1(_wire("18 uid=4294967296\n"), 64, 1024, false).is_err()).to_be(true)
+        expect(pax_local_metadata_extended_v1(_wire("13 uname=a/b\n"), 64, 1024, false).is_err()).to_be(true)
+        expect(pax_local_metadata_extended_v1(_wire("8 uid=1\n8 uid=2\n"), 64, 1024, false).is_err()).to_be(true)

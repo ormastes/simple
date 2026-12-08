@@ -1,0 +1,92 @@
+"""
+Bounded retained flat ZIP32 DEFLATE+STORE extraction into a private stage.
+
+**Requirements:** N/A
+**Plan:** doc/08_tracking/todo/package_registry_remaining_acceptance_2026-12-02.md
+**Design:** doc/05_design/infra/archived_candidate_preflight.md
+**Research:** N/A
+"""
+use std.spec.*
+use std.spec.step
+use std.nogc_sync_mut.archive.zip_reader.{RetainedZipLimits, inspect_retained_flat_zip, inspect_retained_flat_zip_deflate, verify_retained_flat_zip_payloads_deflate, bind_retained_flat_zip_members_deflate, extract_retained_flat_zip_deflate_to_private_stage}
+use std.nogc_sync_mut.io.retained_file.{retained_file_open}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_read_regular_no_follow_bounded_bytes}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all, dir_list}
+
+# Independently hashed Python ZIP32 fixture: DEFLATE a.bin (56 bytes) and STORE b.sha (2 bytes).
+fn _deflate_store_fixture() -> [u8]:
+    [
+        80u8, 75u8, 3u8, 4u8, 20u8, 0u8, 0u8, 0u8, 8u8, 0u8, 0u8, 0u8, 130u8, 93u8, 234u8, 142u8,
+        15u8, 76u8, 19u8, 0u8, 0u8, 0u8, 56u8, 0u8, 0u8, 0u8, 5u8, 0u8, 0u8, 0u8, 97u8, 46u8,
+        98u8, 105u8, 110u8, 203u8, 72u8, 205u8, 201u8, 201u8, 87u8, 72u8, 73u8, 77u8, 203u8, 73u8,
+        44u8, 73u8, 229u8, 202u8, 32u8, 154u8, 7u8, 0u8, 80u8, 75u8, 3u8, 4u8, 20u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 130u8, 93u8, 8u8, 36u8, 23u8, 68u8, 2u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8,
+        0u8, 5u8, 0u8, 0u8, 0u8, 98u8, 46u8, 115u8, 104u8, 97u8, 119u8, 88u8, 80u8, 75u8, 1u8, 2u8,
+        20u8, 3u8, 20u8, 0u8, 0u8, 0u8, 8u8, 0u8, 0u8, 0u8, 130u8, 93u8, 234u8, 142u8, 15u8, 76u8,
+        19u8, 0u8, 0u8, 0u8, 56u8, 0u8, 0u8, 0u8, 5u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 164u8, 129u8, 0u8, 0u8, 0u8, 0u8, 97u8, 46u8, 98u8, 105u8, 110u8, 80u8, 75u8, 1u8,
+        2u8, 20u8, 3u8, 20u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 130u8, 93u8, 8u8, 36u8, 23u8, 68u8,
+        2u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 5u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 164u8, 129u8, 54u8, 0u8, 0u8, 0u8, 98u8, 46u8, 115u8, 104u8, 97u8, 80u8, 75u8, 5u8,
+        6u8, 0u8, 0u8, 0u8, 0u8, 2u8, 0u8, 2u8, 0u8, 102u8, 0u8, 0u8, 0u8, 91u8, 0u8, 0u8, 0u8, 0u8, 0u8
+    ]
+
+describe "Retained flat ZIP DEFLATE+STORE extraction":
+    it "extracts bounded DEFLATE+STORE flat archives and verifies member SHA-256 digests":
+        val bytes = _deflate_store_fixture()
+        val digest = "6312195166f57a37e35c80dd7794b996508c25d576d81e67f04a5e2d2b8d1282"
+        val limits = RetainedZipLimits(max_metadata_bytes: 194u64, max_member_bytes: 56u64, max_total_expanded_bytes: 58u64)
+        val parent = secure_temp_dir("/tmp", "retained-zip-deflate-in-").unwrap()
+        val stage_parent = secure_temp_dir("/tmp", "retained-zip-deflate-out-").unwrap()
+        val archive_path = parent + "/deflate.zip"
+        var writer = retained_file_open(archive_path, 215u64, true).unwrap()
+        expect(writer.write(bytes).unwrap()).to_equal(true)
+        expect(writer.close()).to_equal(true)
+        var reader = retained_file_open(archive_path, 215u64).unwrap()
+
+        step("Verify strict STORE-only profile refuses DEFLATE while DEFLATE profile extracts exact bytes")
+        expect(inspect_retained_flat_zip(reader, ["a.bin", "b.sha"], limits).unwrap_err()).to_equal("ZIP_RETAINED_MEMBER_UNSUPPORTED")
+        val inspected = inspect_retained_flat_zip_deflate(reader, ["a.bin", "b.sha"], limits).unwrap()
+        expect(inspected[0].method).to_equal(8u16)
+        expect(inspected[1].method).to_equal(0u16)
+        expect(verify_retained_flat_zip_payloads_deflate(reader, ["a.bin", "b.sha"], limits).is_ok()).to_equal(true)
+        val bound = bind_retained_flat_zip_members_deflate(reader, ["a.bin", "b.sha"], limits, 215u64, digest).unwrap()
+        expect(bound[0].sha256).to_equal("4303188a9795ba92614e663398750e44b3ae7930d38c74a0dd4e235c9be30e84")
+        expect(bound[1].sha256).to_equal("247a8d4ce5bdc3b3a5bbf4fbd392899c7b96d931553e2386b51e18373e33ef95")
+        val extracted = extract_retained_flat_zip_deflate_to_private_stage(reader, ["a.bin", "b.sha"],
+            limits, 215u64, digest, stage_parent).unwrap()
+        expect(file_read_regular_no_follow_bounded_bytes(extracted.root + "/a.bin", 64).unwrap().len()).to_equal(56)
+        expect(file_read_regular_no_follow_bounded_bytes(extracted.root + "/b.sha", 4).unwrap()).to_equal([119u8, 88u8])
+        expect(dir_remove_all(extracted.root)).to_equal(true)
+        expect(reader.close()).to_equal(true)
+        expect(dir_remove_all(parent)).to_equal(true)
+        expect(dir_remove_all(stage_parent)).to_equal(true)
+
+    it "refuses over-budget expansion and corrupt DEFLATE payloads without leaving partial stages":
+        val bytes = _deflate_store_fixture()
+        val digest = "6312195166f57a37e35c80dd7794b996508c25d576d81e67f04a5e2d2b8d1282"
+        val limits = RetainedZipLimits(max_metadata_bytes: 194u64, max_member_bytes: 56u64, max_total_expanded_bytes: 58u64)
+        val parent = secure_temp_dir("/tmp", "retained-zip-deflate-err-").unwrap()
+        val stage_parent = secure_temp_dir("/tmp", "retained-zip-deflate-err-out-").unwrap()
+        val archive_path = parent + "/deflate.zip"
+        var writer = retained_file_open(archive_path, 215u64, true).unwrap()
+        expect(writer.write(bytes).unwrap()).to_equal(true)
+        expect(writer.close()).to_equal(true)
+        var reader = retained_file_open(archive_path, 215u64).unwrap()
+        val tight = RetainedZipLimits(max_metadata_bytes: 194u64, max_member_bytes: 55u64, max_total_expanded_bytes: 58u64)
+        expect(extract_retained_flat_zip_deflate_to_private_stage(reader, ["a.bin", "b.sha"],
+            tight, 215u64, digest, stage_parent).unwrap_err()).to_equal("ZIP_RETAINED_EXPANSION_QUOTA")
+        expect(reader.close()).to_equal(true)
+
+        var bad = bytes
+        bad[36] = bad[36] ^ 1u8
+        val bad_path = parent + "/bad-deflate.zip"
+        var bad_writer = retained_file_open(bad_path, 215u64, true).unwrap()
+        expect(bad_writer.write(bad).unwrap()).to_equal(true)
+        expect(bad_writer.close()).to_equal(true)
+        var bad_reader = retained_file_open(bad_path, 215u64).unwrap()
+        expect(verify_retained_flat_zip_payloads_deflate(bad_reader, ["a.bin", "b.sha"], limits).is_err()).to_equal(true)
+        expect(bad_reader.close()).to_equal(true)
+        expect(dir_list(stage_parent).len()).to_equal(0)
+        expect(dir_remove_all(parent)).to_equal(true)
+        expect(dir_remove_all(stage_parent)).to_equal(true)

@@ -25,7 +25,8 @@ use std.spec.*
 use std.nogc_sync_mut.http_client.bounded_response_v1.{BoundedHttpReadV1}
 use std.nogc_sync_mut.http_client.bounded_endpoint_v1.{BoundedHttpTargetV1}
 use app.pkg.archive_integrity.{package_bytes_sha256}
-use app.release.archived_candidate_preflight.{ArchivedCandidateIdentity, ArchivedCandidateAcquisition, check_archived_candidate_identity, check_archived_candidate_qualification, check_archived_candidate_provider_metadata, plan_archived_candidate_provider_reads, plan_archived_candidate_metadata_targets, check_archived_candidate_provider_archive, check_archived_candidate_attempt_summary, check_archived_candidate_attempt_archive, ArchivedCandidateMetadataAuthority, ArchivedCandidateMetadataResponse, plan_archived_candidate_scoped_metadata, check_archived_candidate_scoped_metadata_target, check_archived_candidate_scoped_metadata_pair, spool_archived_candidate_artifact_v1}
+use app.release.archived_candidate_preflight.{ArchivedCandidateIdentity, ArchivedCandidateAcquisition, check_archived_candidate_identity, check_archived_candidate_qualification, check_archived_candidate_provider_metadata, plan_archived_candidate_provider_reads, plan_archived_candidate_metadata_targets, check_archived_candidate_provider_archive, check_archived_candidate_attempt_summary, check_archived_candidate_attempt_archive, ArchivedCandidateMetadataAuthority, ArchivedCandidateMetadataResponse, plan_archived_candidate_scoped_metadata, check_archived_candidate_scoped_metadata_target, check_archived_candidate_scoped_metadata_pair, spool_archived_candidate_artifact_v1, extract_spooled_archived_candidate_v1}
+use std.nogc_sync_mut.archive.zip_reader.{RetainedZipLimits}
 use app.release.policy.{CandidateManifest, ReleaseAdmission, candidate_identity}
 use app.release.support_policy.{parse_support_policy, required_support_json}
 use std.common.base_encoding.utilities.{text_to_bytes_linear}
@@ -371,7 +372,44 @@ describe "Archived Windows candidate preflight":
         expect(spooled.archive_sha256).to_equal(FIXTURE_ARCHIVE_SHA)
         expect(spooled.archive_bytes).to_equal(120u64)
         expect(file_read_regular_no_follow_bounded_bytes(spooled.archive_path, 120).unwrap()).to_equal(bytes)
+        val stage_parent = secure_temp_dir("/tmp", "archived-extract-parent-").unwrap()
+        val zip_limits = RetainedZipLimits(max_metadata_bytes: 120u64, max_member_bytes: 32u64, max_total_expanded_bytes: 64u64)
+        expect(extract_spooled_archived_candidate_v1(spooled, ["a.txt"], zip_limits, stage_parent, false).unwrap_err()).to_equal("ZIP_RETAINED_MEMBER_KIND")
+        expect(dir_list(stage_parent).len()).to_equal(0)
         expect(dir_remove_all(spooled.spool_root)).to_equal(true)
+        expect(dir_list(parent).len()).to_equal(0)
+
+        step("Spool and extract a regular Unix STORE candidate archive into an exclusive private stage")
+        val unix_zip: [u8] = [
+            80u8, 75u8, 3u8, 4u8, 20u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 130u8, 93u8, 172u8, 42u8,
+            147u8, 216u8, 2u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 5u8, 0u8, 0u8, 0u8, 97u8, 46u8,
+            98u8, 105u8, 110u8, 104u8, 105u8, 80u8, 75u8, 1u8, 2u8, 20u8, 3u8, 20u8, 0u8, 0u8, 0u8, 0u8,
+            0u8, 0u8, 0u8, 130u8, 93u8, 172u8, 42u8, 147u8, 216u8, 2u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8,
+            5u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 164u8, 129u8, 0u8, 0u8, 0u8, 0u8,
+            97u8, 46u8, 98u8, 105u8, 110u8, 80u8, 75u8, 5u8, 6u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8,
+            51u8, 0u8, 0u8, 0u8, 37u8, 0u8, 0u8, 0u8, 0u8, 0u8
+        ]
+        val unix_sha = "d59c254fd75b97539245b577b455d52aaeb00741c831ba726fa9617fe75c7e80"
+        val unix_summary_text = _attempt_summary().replace(ARCHIVE, unix_sha)
+        val unix_summary_sha = _sha(unix_summary_text)
+        var unix_pins = _pins("7")
+        unix_pins.archive_sha256 = unix_sha
+        unix_pins.archive_bytes = 110u64
+        val unix_targets = plan_archived_candidate_scoped_metadata(candidate, unix_pins, authority, "fixture-reader").unwrap()
+        val unix_attempt = _metadata_response(unix_targets.attempt, _provider_run())
+        val unix_artifact_json = _provider_artifact().replace("\"size_in_bytes\":120", "\"size_in_bytes\":110").replace(ARCHIVE, unix_sha)
+        val unix_artifact = _metadata_response(unix_targets.artifact, unix_artifact_json)
+        val unix_summary = text_to_bytes_linear(unix_summary_text)
+        val unix_spooled = spool_archived_candidate_artifact_v1(candidate, unix_pins, authority, unix_attempt, unix_artifact,
+            unix_summary_sha, unix_summary, unix_zip, parent).unwrap()
+        val extracted = extract_spooled_archived_candidate_v1(unix_spooled, ["a.bin"], zip_limits, stage_parent, false).unwrap()
+        expect(extracted.members.len()).to_equal(1)
+        expect(file_read_regular_no_follow_bounded_bytes(extracted.root + "/a.bin", 16).unwrap()).to_equal([104u8, 105u8])
+        expect(extract_spooled_archived_candidate_v1(unix_spooled, ["wrong.bin"], zip_limits, stage_parent, false).is_err()).to_equal(true)
+        expect(dir_remove_all(extracted.root)).to_equal(true)
+        expect(dir_list(stage_parent).len()).to_equal(0)
+        expect(dir_remove_all(stage_parent)).to_equal(true)
+        expect(dir_remove_all(unix_spooled.spool_root)).to_equal(true)
         expect(dir_list(parent).len()).to_equal(0)
 
         step("Refuse a same-length tampered archive and leave no partial spool directory behind")
