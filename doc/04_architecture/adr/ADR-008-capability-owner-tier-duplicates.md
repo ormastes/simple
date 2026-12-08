@@ -129,6 +129,60 @@ were both wrappers; the real implementation was missing from the row.
 
 Migration notes: none required; the wrappers may stay or be deleted.
 
+## Addendum (2026-12-08): the three registry gaps were existing engines
+
+WP-00 must search before declaring a gap. `collaboration_sync`,
+`audio_dsp_graph` and `business_journal` were listed `gap`; a search
+(`/usr/bin/grep -rli` over `src/` for crdt, operational_transform, lww,
+vector_clock, merge3, coauthor, conflict; mixer, audio_graph, AudioNode,
+bus, biquad, process_block; journal_entry, ledger, double_entry, debit,
+Money, Decimal) found a real, spec-covered implementation for each.
+Owner criterion as above, plus: a general lib engine owns over a
+domain-specific app adapter.
+
+### collaboration_sync — owner `src/lib/scv/db_reducer.spl`
+
+| path | size | what it is |
+|---|---|---|
+| `src/lib/scv/db_reducer.spl` (+ `db_patch.spl` 266, `db_remove_wins.spl` 83, `db_conflict_model.spl` 38) | 415 lines | typed ops (`DbOperation`: Create/UpdateFields/Tombstone/set add-remove), versioned `DbPatch` (`base_revision`, `causal_dependencies`, actor counter), CRDT field rules (`FieldMergeRule`: ObservedRemoveSet, AddWinsSet, RemoveWinsSet, AuthorityWins, ScalarConflict), `MergePlan` with `DbConflict`/`DbConflictRecord` (base/local/incoming revisions). Specs `test/01_unit/lib/scv/db_{patch,reducer,remove_wins,conflict_resolution}_spec.spl` |
+| `src/app/office/sheets/sync.spl` | 217 | sheet-only op model (`SheetOp` set/clear/hide/unhide), diff/apply |
+| `src/app/office/sheets/merge.spl` | 228 | sheet-only cell three-way merge, mine-wins `MergeConflict` |
+| `src/app/office/sheets/coauthor.spl` | 60 | revision counter + last-writer-wins over `sync.spl` |
+
+The sheets files are a domain adapter for one document type, not a second
+general engine; they stay as recorded non-owners. New collaboration work
+(other document types, OT/CRDT text) reuses the scv db patch/reducer model.
+Not covered by either: character-level text OT/CRDT
+(`src/lib/editor/document/transaction.spl` states it has no OT).
+
+### audio_dsp_graph — owner `src/lib/nogc_async_mut/engine/audio/bus.spl`
+
+| path | size | what it is |
+|---|---|---|
+| `src/lib/nogc_async_mut/engine/audio/bus.spl` | 215 lines | `BusGraph` of `AudioBusNode` (dB volume, mute, `send_target` routing that must stay a DAG to master, `effect_ids`), `route`, `effective_gain`. Spec `test/01_unit/lib/engine/audio_bus_spec.spl` |
+| `src/lib/nogc_sync_mut/engine/audio/bus.spl` | 1 | re-export of the owner (gc tier re-exports via `__init__.spl`) |
+| `src/lib/common/media/dsp.spl` | 355 | pure sample-block kernels the graph reuses: `BiquadFilter`, `matrix_mix_frame`, `soft_peak_limiter`, FIR/resampler, FFT/MDCT |
+
+Default tier owns per the tier rule; `dsp.spl` is the `common/` kernel layer,
+not a competing graph. Limitation, stated: `BusGraph` is a control-plane
+graph (routing + gain); no node in this tree pulls sample blocks through the
+graph per period. That executor is follow-up work on the owner, reusing
+`dsp.spl` kernels, not a new module.
+
+### business_journal — owner `src/lib/nogc_sync_mut/enterprise_gl/gl.spl`
+
+| path | size | what it is |
+|---|---|---|
+| `src/lib/nogc_sync_mut/enterprise_gl/gl.spl` | 218 lines | N-line balanced double-entry journal: `GlLine`, `gl_entry_balanced` (debits == credits, integer cents), insert-only `gl_lines`, `gl_post` guarded command, `gl_account_balance`, `gl_trial_balance`. Spec `test/01_unit/lib/nogc_sync_mut/enterprise_gl_spec.spl` |
+| `src/lib/nogc_sync_mut/enterprise_store/records.spl` | 178 | `journal_post_pair` (two-line debit/credit pair into the `journal` table, period-lock guarded) used by goods_sale/restaurant, plus the event log: transactional `outbox_append` and sha256-chained `audit_append` |
+
+Typed money is `Money` (integer minor units + currency) in the frozen
+`src/lib/nogc_sync_mut/enterprise_sale/foundation.spl`. The enterprise
+verticals are sync-tier only (SQLite SFFI is synchronous); the async
+`enterprise_store` is a wrapper, so the tier rule does not move the owner.
+The pair-posting `journal` table is a recorded non-owner: new posting code
+uses `gl_post`; unifying the two journal tables is follow-up, not done here.
+
 ## Consequences
 
 - The four rows in `config/api/capability_owners.sdn` become `owned` with the
