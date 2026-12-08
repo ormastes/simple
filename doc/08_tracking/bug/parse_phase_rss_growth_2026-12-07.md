@@ -916,3 +916,41 @@ Byte identity, `native-build src/app/test_runner_new/main.spl` with the base
 and fix stage2: all 534 cached artifacts (273 objects, 261 SMF parts) have
 identical content hashes. Both runs stop at the final link on the same
 pre-existing `rt_font_load_bytes` undefined symbol.
+
+### Interner owner fast path (2026-12-09, after #15609)
+
+- Seed JIT: `rt_allocation_owner_identity_v1` was missing from
+  `runtime_symbols.rs` and `runtime_sffi.rs`, so every interned token on the
+  seed left JIT through `[engine-demotion] reason=hybrid-interp-splice
+  detail=rt_allocation_owner_identity_v1`. Registered next to
+  `rt_transient_array_scope_identity_v1`. Same tree, two seeds (only those
+  two lines differ): a 200k-call loop prints the demotion line on the base
+  seed and not on the fix seed; lexing 165,680 tokens x10 through
+  `core_reference_tokens_v1` the same (base 5.10 / 5.61 s, fix 4.85 /
+  5.01 s, under a concurrent Stage 2 build).
+- Hot path: `char_slice` now does one `allocation_owner_key_v1()` (which
+  calls the extern directly; `allocation_owner_encoded_v1` is gone) and one
+  compare against a tag, `key + 2^33`. The range check runs only on a
+  mismatch, in `core_token_text_intern_claim_v1`, which always takes a fresh
+  dictionary. Tag 0 means no owner: the initial value and what a zeroed
+  global reads as, so the first lookup always claims instead of trusting
+  the module-init `{}` as process-owned. The runtime read stays on every
+  lookup: the hit path reads the table first, and module_assembly reaches
+  scope externs directly, so a Simple-side generation counter would miss
+  owner changes.
+- Not freed: a replaced dictionary. A process-owned table dropped when a
+  scope or session starts lexing (lexing while a scope is paused) is never
+  reclaimed, one table per episode. There is no dictionary free in Simple
+  to call (`rt_array_free` is arrays only); left as a known leak.
+- Native parse time, `test_runner_new` on the `e29f4077340` pin (48-character
+  path), gate PASS on all 14 runs. B = #15609 stage2 `a4db3487`, F = this
+  fix `f205cb17`, P = before #15609 `07f901c6`; run order B F P F B P F B,
+  then F B B F F B:
+  - B: 34.27, 34.50, 33.65, 53.46, 40.66, 34.27 s (median 34.39)
+  - F: 36.01, 33.71, 33.64, 36.08, 39.72, 35.11 s (median 35.56)
+  - P: 34.72, 34.41 s
+  - Host load average was ~20 on 20 cores from other sessions during the
+    second batch (the 53 s and 40 s runs). The spread inside each side is
+    larger than any difference between them, so neither the earlier +2 %
+    nor a removal of it is shown. Filed:
+    `lexer_intern_owner_parse_time_unresolved_2026-12-09.md`.

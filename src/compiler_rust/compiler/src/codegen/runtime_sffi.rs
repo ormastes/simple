@@ -2813,6 +2813,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_term_write", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_text_validate_utf8", &[I64], &[I8]),
     RuntimeFuncSpec::new("rt_transient_array_scope_identity_v1", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_allocation_owner_identity_v1", &[], &[I64]),
     RuntimeFuncSpec::new("rt_transient_array_scope_state_v1", &[], &[I64]),
     // Caret JIT extern wave 2: scalar-ABI C runtime exports (int64_t/double/void only).
     RuntimeFuncSpec::new("rt_alloc_probe_count_v1", &[], &[I64]),
