@@ -246,3 +246,18 @@ WP-B..WP-H remain open feature work. Status: still OPEN, accurately headed.
 - `test/01_unit/compiler/resource/resource_sffi_synth_spec.spl` (`--mode=interpreter`): **13/13 PASS**.
 - `test/01_unit/compiler/resource/resource_sffi_lowering_spec.spl` (`--mode=interpreter`): **9/9 PASS**.
 - `test/01_unit/compiler/resource/resource_sffi_pilot_spec.spl` (`--mode=interpreter`): **0/4 FAIL**.
+
+## 2026-12-08 Advance & Verification (`FIX-P2-FRONTEND-VIS`)
+
+- **Changes:**
+  - `src/compiler/10.frontend/_FlatAstBridge/module_assembly.spl`: in the `__resource_decl` branch, emit an empty `ParserStruct` into `structs[resource_name]` (preserving `visibility`, `is_public`, and `declaration_target_ids`) alongside `resource_registry_declare`, matching `src/compiler_rust/parser` `Node::Struct` lowering so HIR/MIR/surface resolution see the declared resource type.
+  - `src/compiler/10.frontend/core/_ParserDecls/enum_module_body.spl`: `parse_sffi_arg_value()` accepts keyword bool tokens (`58`/`59`) in addition to `TOK_BOOL_LIT` (`4`), and `parse_module_body()` resets pending decorators even when `visible_decl < 0`.
+  - Added `pub resource` + `ParserStruct` assertions to `test/01_unit/compiler/resource/resource_decl_spec.spl` and `test/01_unit/compiler/resource/resource_hir_metadata_spec.spl`.
+- **Verification (`--mode=interpreter`, Dec 5 Rust seed binary):**
+  - `resource_decl_spec.spl`: **19/19 PASS**
+  - `resource_hir_metadata_spec.spl`: **10/10 PASS**
+  - `resource_ownership_sigil_spec.spl`: **6/6 PASS**
+  - `resource_wrapper_gen_spec.spl`: **7/7 PASS**
+  - `resource_sffi_synth_spec.spl`: **13/13 PASS**
+  - `resource_sffi_lowering_spec.spl`: **9/9 PASS**
+  - `resource_sffi_pilot_spec.spl`: **0/4 FAIL** (`unknown static method open on class File/Image/CudaPrimaryContext/AtomicCounter`; requires Stage-3 self-host and negative-compile spec split). Status remains `open`.

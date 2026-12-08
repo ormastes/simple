@@ -328,3 +328,17 @@ can follow the same `Node.create` + `TreeSitterParser` tree approach.
 - Re-verified `test/01_unit/compiler/lint/spipe005_multiline_docstring_spec.spl` (`6/6` passed)
   and `test/01_unit/lib/nogc_async_mut/io/async_buffer_spec.spl` (`18/18` passed) with
   `--mode=interpreter`. Repo-wide pass-skeleton burn-down remains `open`.
+
+## Update 2026-12-08 — `FIX-P2-FRONTEND-VIS`
+
+- **Scanner fixes (`src/compiler/90.tools/lint/_LintMain/traceability_and_assertions.spl`):**
+  - Added `extract_inline_example_body` in `check_spipe_example_bodies` so single-line `it "...": <stmt>` / `slow_it "...": <stmt>` bodies are collected and checked (fixes all 6 false-positive `empty` firings on `test/02_integration/lib/daemon_sdk/responsive_safety_v1_spec.spl`, while preserving SPIPE005 on inline `pass` or setup-only forms).
+  - Added `_strip_helper_fn_modifiers` and generic `<...>` name trimming in `collect_asserting_helpers` so `pub`/`pri`/`static`/`async` and generic file-local helpers are recognized.
+- **Verification:**
+  - `test/01_unit/compiler/lint/spipe005_inline_examples_spec.spl`: **3/3 PASS** (`--mode=interpreter`, 15s)
+  - `test/01_unit/compiler/lint/spipe005_multiline_docstring_spec.spl`: **6/6 PASS** (`--mode=interpreter`)
+  - `test/01_unit/compiler/lint/spipe_no_print_based_tests_spec.spl`: **3/3 PASS** (`--mode=interpreter`)
+  - `sh scripts/check/check-orphan-part-files.shs`: **PASS — 312 part-file(s) checked, 0 new orphan(s)**
+- **Updated repo-wide SPIPE005 static scan (`test/` + `src/`):**
+  - `131 files / 390 firings` (`empty: 6`) → **`130 files / 384 firings`** (`empty: 0`, `single_stmt: 16`, `pass_placeholder: 26`, `pending: 35`, `mixed_pass: 99`, `setup_only: 208`).
+  - Status remains `open` for repo-wide pass-skeleton / setup-only burn-down.
