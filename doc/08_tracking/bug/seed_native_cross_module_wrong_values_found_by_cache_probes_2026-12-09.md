@@ -76,6 +76,13 @@ Pinned by `src/compiler_rust/compiler/src/pipeline/native_project/cross_module_v
   are fixed only in a build whose source set holds the gc declaration alone.
   No file under `gc_async_mut/gpu/engine2d/` imports the other two directly;
   the transitive closure was not computed.
+  **Known limit, duplicate TYPE names:** two same-named types used in one
+  consumer (`q.code() * 1000 + p.code()` over an `a.Pt` and a `b.Pt`) give
+  100100 or 3 on base and here -- the bare `Pt.code` key cannot tell them
+  apart. The inherited row itself is scoped to the type's modules (the
+  impl's module, plus the single module declaring the type), so an
+  unrelated same-named `Pt` elsewhere no longer suppresses the default
+  (`same_named_type_in_another_module_keeps_its_own_trait_default`).
 - **Row 1, int argument to an imported static `f64` parameter (0 -> 6).** A
   cross-module `Pt.mk(3)` lowers to `Call(Global("prov__Pt_dot_mk"))`
   (qualified-import path in `hir/lower/expr/mod.rs`), but the imported
@@ -114,6 +121,11 @@ Also open (Fable probes, 2026-12-09; cold build, value printed):
   float global is checked).
 - A `var` inside a default expression (`y: i64 = B + 1` with `var B`) is not
   rejected (only a bare `var` name is checked).
+- `class Pt with Coder` plus a separate `impl Pt: fn code(self) -> f64`:
+  one module gives 14 (the trait default wins over the own method), split
+  gives 0.
+- `class Pt with Namer, Coder` with an `f64` default from the SECOND trait
+  gives 0 across modules; `struct Pt(Namer, Coder)` fails to build.
 
 ## Next step
 

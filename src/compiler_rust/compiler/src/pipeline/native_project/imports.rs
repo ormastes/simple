@@ -576,13 +576,38 @@ fn inherit_trait_defaults(
         let Some([defaults]) = trait_default_methods.get(&trait_name).map(Vec::as_slice) else {
             continue;
         };
+        // Modules whose own `Type.method` belongs to THIS type: the impl's
+        // module, and the module declaring the type when the impl's module
+        // does not declare it and exactly one module does (a trait impl for an
+        // imported type). A same-named but unrelated type elsewhere, or that
+        // type's inherited row, is not this type's method: keying on the bare
+        // `Type.method` suppressed the default (an unrelated `Pt`'s
+        // `code -> f64` was then called through the default's signature).
+        let type_suffix = format!("__{type_name}");
+        let declaring: Vec<&str> = raw_to_mangled
+            .get(&type_name)
+            .into_iter()
+            .flatten()
+            .filter_map(|mangled| mangled.strip_suffix(type_suffix.as_str()))
+            .collect();
+        let mut owning_prefixes = vec![owner_prefix.clone()];
+        if let [declaring_prefix] = declaring.as_slice() {
+            if *declaring_prefix != owner_prefix.as_str() {
+                owning_prefixes.push((*declaring_prefix).to_string());
+            }
+        }
         for (bare, arity, param_defaults) in defaults {
             let raw = format!("{type_name}.{bare}");
-            // The type already owns `Type.method` somewhere in the project (an
-            // inherent `impl T`, a class/struct body, another impl block):
-            // that method is what the call binds, so the default must not
-            // add a second owner or replace its arity and defaults.
-            if own_names.contains(bare) || raw_to_mangled.contains_key(&raw) {
+            // The type already owns `Type.method` (an inherent `impl T`, a
+            // class/struct body, another impl block): that method is what the
+            // call binds, so the default must not add a second owner or
+            // replace its arity and defaults.
+            let owned = raw_to_mangled.get(&raw).is_some_and(|owners| {
+                owning_prefixes
+                    .iter()
+                    .any(|prefix| owners.contains(&sanitize_mangled(format!("{prefix}__{raw}"))))
+            });
+            if own_names.contains(bare) || owned {
                 continue;
             }
             let mangled = sanitize_mangled(format!("{owner_prefix}__{raw}"));

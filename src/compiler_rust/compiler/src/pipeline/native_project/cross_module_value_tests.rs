@@ -115,6 +115,36 @@ fn own_method_named_like_a_trait_default_wins_across_modules() {
     }
 }
 
+/// An UNRELATED same-named type in another module does not take the default
+/// away: its own `Pt.code` belongs to that module only. Keying the own-method
+/// check on the bare `Pt.code` made the caller of b's `Pt` call a's method
+/// (100, or a's `f64` bits through the default's `i64` signature), and when
+/// both `Pt`s inherit the default the second one lost its row (101, a's
+/// `base()`, instead of 11).
+#[cfg(target_os = "linux")]
+#[test]
+fn same_named_type_in_another_module_keeps_its_own_trait_default() {
+    let tr = "trait Coder:\n    fn code(self) -> i64:\n        return 7\n";
+    let b = "use tr.{Coder}\n\nstruct Pt:\n    x: i64\n\nimpl Coder for Pt:\n    fn zz(self) -> i64:\n        return 1\n\nfn make_pt() -> Pt:\n    return Pt(x: 1)\n";
+    let cons = "use b.{make_pt, Pt}\n\nfn consume() -> i64:\n    val p = make_pt()\n    return p.code() as i64\n";
+    for a_code in ["    fn code(self) -> i64:\n        return 100\n", "    fn code(self) -> f64:\n        return 2.5\n"] {
+        let a = format!("struct Pt:\n    y: i64\n    z: i64\n\nimpl Pt:\n{a_code}\nfn make_a() -> Pt:\n    return Pt(y: 1, z: 2)\n");
+        assert_eq!(
+            cold(&[("tr", tr), ("a", a.as_str()), ("b", b), ("cons", cons), ("other", OTHER)]),
+            "consume=7",
+            "unrelated a.Pt with {a_code}"
+        );
+    }
+    let trs = "trait Coder:\n    fn base(self) -> i64\n    fn code(self) -> i64:\n        return self.base() + 1\n";
+    let a2 = "use tr.{Coder}\n\nstruct Pt:\n    y: i64\n\nimpl Coder for Pt:\n    fn base(self) -> i64:\n        return 100\n\nfn make_a() -> Pt:\n    return Pt(y: 1)\n";
+    let b2 = "use tr.{Coder}\n\nstruct Pt:\n    x: i64\n\nimpl Coder for Pt:\n    fn base(self) -> i64:\n        return 10\n\nfn make_pt() -> Pt:\n    return Pt(x: 1)\n";
+    assert_eq!(
+        cold(&[("tr", trs), ("a", a2), ("b", b2), ("cons", cons), ("other", OTHER)]),
+        "consume=11",
+        "both same-named types inherit the default"
+    );
+}
+
 /// The importer binds `Pt.code` through the trait's default, so an edit of
 /// that default's signature must rebuild the caller even though the caller
 /// never names the trait.
