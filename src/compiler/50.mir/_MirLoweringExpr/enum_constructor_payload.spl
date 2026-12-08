@@ -994,10 +994,26 @@ impl MirLowering:
         payloads are tagged on both sides, and text / records / u64 keep
         their word. The value is REBUILT, never mutated (the callee may
         return a stored enum): one rt_enum_new per decoded call result, the
-        same cost M1 pays. Every other result is returned unchanged."""
+        same cost M1 pays. Every other result is returned unchanged.
+
+        The same body-built tagged word also sits one level down, and the
+        walk follows the declared result type (erased_enum_decode_plan_v1):
+        a single-slot variant whose slot is itself a generic user enum
+        (`Wrap<T>.W(h: Hold<T>)`) decodes and rebuilds the inner enum, then
+        the outer one; a `Hold<T>?` result rebuilds `Some` around the
+        decoded enum (rt_is_some / rt_unwrap_or_self, as M1 reads a `T?`).
+        Each rebuilt level costs one rt_enum_new. A self-referential slot
+        (`Nest<T>.More(n: Nest<T>)`) is not walked; its other slots still
+        decode. Tuple and array results keep their words."""
         val declared_return: HirType? = self.resolved_call_hir_return_type(callee)
         if declared_return == None: return result
-        val return_hir: HirType = declared_return.unwrap()
+        var return_hir: HirType = declared_return.unwrap()
+        var optional_return = false
+        match return_hir.kind:
+            case HirTypeKind.Optional(optional_inner):
+                return_hir = optional_inner
+                optional_return = true
+            case _: ()
         var enum_symbol = SymbolId(id: -1)
         var return_args: [HirType] = []
         match return_hir.kind:
@@ -1049,46 +1065,178 @@ impl MirLowering:
             if not bound.has(name): return result
             bound_args.push(bound[name])
         val instance = HirType(kind: HirTypeKind.Named(enum_symbol, bound_args), span: return_hir.span)
-        # Variants to decode: (variant, discriminant, decode type, kind).
+        if not self.erased_enum_decode_plan_v1(instance, []).decodes(): return result
+        if optional_return:
+            val optional_instance = HirType(kind: HirTypeKind.Optional(instance), span: return_hir.span)
+            val merged_optional = self.emit_erased_option_rebuild_v1(result, instance, [])
+            if merged_optional.id == result.id: return result
+            self.remember_local_hir_type(merged_optional.id, optional_instance, 0, 0)
+            if self.option_value_locals.contains(result.id):
+                self.option_value_locals[merged_optional.id] = true
+            if self.is_runtime_value_local(result.id):
+                self.mark_runtime_value_local(merged_optional.id)
+            return merged_optional
+        val merged = self.emit_erased_enum_rebuild_v1(result, instance, [])
+        if merged.id == result.id: return result
+        val tagged_merged = self.tag_enum_construct_result(merged)
+        self.remember_local_hir_type(tagged_merged.id, instance, 0, 0)
+        tagged_merged
+
+    me erased_enum_decode_plan_v1(instance: HirType, visiting: [text]) -> ErasedEnumDecodePlanV1:
+        """Which variants of the concrete generic user enum `instance` hold a
+        body-built tagged word the caller must decode (TODO 1007). A
+        single-slot variant whose slot is a bare type parameter bound to int
+        (not u64) / char / float / bool decodes that word; one whose slot is
+        a generic user enum (or an Optional of one) over the enum's own
+        parameters decodes when that instantiated slot does. `visiting`
+        holds the enum keys on the walk: a self-referential slot is not
+        walked, so the static plan always ends."""
+        val plan = ErasedEnumDecodePlanV1(enum_key: "", enum_name: "", enum_id: -1, variants: [], discs: [], kinds: [], types: [], nested: [])
+        var named = instance
+        match instance.kind:
+            case HirTypeKind.Optional(optional_inner): named = optional_inner
+            case _: ()
+        var enum_symbol = SymbolId(id: -1)
+        match named.kind:
+            case HirTypeKind.Named(named_sym, named_args):
+                if named_args.len() == 0: return plan
+                enum_symbol = named_sym
+            case _: return plan
+        if self.hir_type_mentions_type_param(named, self.symbols): return plan
+        val enum_name = self.symbols.symbol_name_scalar_raw(enum_symbol.id)
+        if enum_name == "": return plan
+        val enum_qkey = self.enum_qualified_key(enum_symbol)
+        val enum_key = if enum_qkey != "" and self.enum_variant_index_q.has(enum_qkey): enum_qkey else: enum_name
+        if visiting.contains(enum_key): return plan
+        if not self.is_generic_enum_constructor_owner(enum_key): return plan
+        val bare = self.enum_bare_of(enum_key)
+        if bare == "Option" or bare == "Result": return plan
+        val rt_id_key = if self.enum_runtime_id_index_q.has(enum_key): enum_key else: enum_name
+        val enum_id = self.enum_runtime_id(rt_id_key)
+        if enum_id < 0: return plan
+        var inner_visiting: [text] = []
+        for seen in visiting:
+            inner_visiting.push(seen)
+        inner_visiting.push(enum_key)
         var dec_variants: [text] = []
         var dec_discs: [i64] = []
-        var dec_types: [MirType] = []
         var dec_kinds: [i64] = []
+        var dec_types: [MirType] = []
+        var dec_nested: [HirType] = []
         for variant in self.enum_variant_names(enum_key):
             val payload_key = "{enum_key}::{variant}"
             self.ensure_declaration_enum_payloads_v1(payload_key)
             if self.enum_variant_payload_types.has(payload_key):
                 val slots: [HirType] = self.enum_variant_payload_types[payload_key]
-                if slots.len() == 1 and self.erased_type_param_name_v1(slots[0]) != "":
-                    val inst_slot = self.substitute_enum_payload_type_params_v1(enum_key, bare, slots[0], Some(instance))
-                    # kind: 0 int/char (cast), 1 float (bitcast), 2 bool.
+                if slots.len() == 1:
+                    val inst_slot = self.substitute_enum_payload_type_params_v1(enum_key, bare, slots[0], Some(named))
+                    # kind: 0 int/char (cast), 1 float (bitcast), 2 bool, 3 nested enum.
                     var kind = -1
                     var decode_type = MirType.i64()
-                    match inst_slot.kind:
-                        case HirTypeKind.Int(bits, signed):
-                            if bits != 64 or signed:
+                    if self.erased_type_param_name_v1(slots[0]) != "":
+                        match inst_slot.kind:
+                            case HirTypeKind.Int(bits, signed):
+                                if bits != 64 or signed:
+                                    kind = 0
+                                    decode_type = self.lower_type(inst_slot)
+                            case HirTypeKind.Char:
                                 kind = 0
-                                decode_type = self.lower_type(inst_slot)
-                        case HirTypeKind.Char:
-                            kind = 0
-                            decode_type = MirType(kind: MirTypeKind.Char)
-                        case HirTypeKind.Float(_):
-                            kind = 1
-                            decode_type = MirType.f64()
-                        case HirTypeKind.Bool:
-                            kind = 2
-                            decode_type = MirType.bool()
-                        case _: ()
+                                decode_type = MirType(kind: MirTypeKind.Char)
+                            case HirTypeKind.Float(_):
+                                kind = 1
+                                decode_type = MirType.f64()
+                            case HirTypeKind.Bool:
+                                kind = 2
+                                decode_type = MirType.bool()
+                            case _: ()
+                    elif self.hir_type_mentions_type_param(slots[0], self.symbols):
+                        if self.erased_enum_decode_plan_v1(inst_slot, inner_visiting).decodes():
+                            kind = 3
                     val disc = self.enum_variant_discriminant(enum_key, variant)
                     if kind >= 0 and disc >= 0:
                         dec_variants.push(variant)
                         dec_discs.push(disc)
-                        dec_types.push(decode_type)
                         dec_kinds.push(kind)
-        if dec_variants.len() == 0: return result
-        val rt_id_key = if self.enum_runtime_id_index_q.has(enum_key): enum_key else: enum_name
-        val enum_id = self.enum_runtime_id(rt_id_key)
-        if enum_id < 0: return result
+                        dec_types.push(decode_type)
+                        dec_nested.push(inst_slot)
+        ErasedEnumDecodePlanV1(enum_key: enum_key, enum_name: enum_name, enum_id: enum_id, variants: dec_variants, discs: dec_discs, kinds: dec_kinds, types: dec_types, nested: dec_nested)
+
+    me emit_erased_value_rebuild_v1(word: LocalId, instance: HirType, visiting: [text]) -> LocalId:
+        """Decode the generic-built enum `word` typed `instance` (an enum or an
+        Optional of one); returns `word` itself when nothing decodes."""
+        match instance.kind:
+            case HirTypeKind.Optional(optional_inner):
+                return self.emit_erased_option_rebuild_v1(word, optional_inner, visiting)
+            case _: ()
+        self.emit_erased_enum_rebuild_v1(word, instance, visiting)
+
+    me emit_erased_option_rebuild_v1(word: LocalId, inner: HirType, visiting: [text]) -> LocalId:
+        """`Some(e)` with a generic-built enum `e`: decode `e` and rebuild the
+        Option (one more rt_enum_new); `None` keeps its word."""
+        if not self.erased_enum_decode_plan_v1(inner, visiting).decodes(): return word
+        val option_id = self.enum_runtime_id("Option")
+        if option_id < 0: return word
+        val is_some_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_is_some"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.bool(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val unwrap_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_unwrap_or_self"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val ctor_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_enum_new"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType(kind: MirTypeKind.I32), MirType(kind: MirTypeKind.I32), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        var b = self.builder
+        val slot = b.emit_alloc(MirType.i64())
+        b.emit_store(mir_operand_copy(slot), mir_operand_copy(word))
+        val is_some = b.emit_call(is_some_fn, [mir_operand_copy(word)], MirType.bool())
+        if is_some == None:
+            self.builder = b
+            return word
+        val decode_block = b.new_block(Some("erased_enum_option_decode"))
+        val merge_block = b.new_block(Some("erased_enum_option_merge"))
+        b.terminate_if(mir_operand_copy(is_some.unwrap()), decode_block, merge_block)
+        b.switch_to_block(decode_block)
+        val payload = b.emit_call(unwrap_fn, [mir_operand_copy(word)], MirType.i64())
+        self.builder = b
+        if val inner_word = payload:
+            val decoded_inner = self.emit_erased_enum_rebuild_v1(inner_word, inner, visiting)
+            var d = self.builder
+            val id_i32 = d.new_temp(MirType(kind: MirTypeKind.I32))
+            d.emit_const(id_i32, MirConstValue.Int(option_id), MirType(kind: MirTypeKind.I32))
+            val disc_i32 = d.new_temp(MirType(kind: MirTypeKind.I32))
+            d.emit_const(disc_i32, MirConstValue.Int(0), MirType(kind: MirTypeKind.I32))
+            val rebuilt = d.emit_call(ctor_fn, [mir_operand_copy(id_i32), mir_operand_copy(disc_i32), mir_operand_copy(decoded_inner)], MirType.i64())
+            if val rebuilt_local = rebuilt:
+                d.emit_store(mir_operand_copy(slot), mir_operand_copy(rebuilt_local))
+            self.builder = d
+        var m = self.builder
+        m.terminate_goto(merge_block)
+        m.switch_to_block(merge_block)
+        val merged = m.emit_load(mir_operand_copy(slot), MirType.i64())
+        self.builder = m
+        merged
+
+    me emit_erased_enum_rebuild_v1(word: LocalId, instance: HirType, visiting: [text]) -> LocalId:
+        """Branch on `word`'s discriminant; each planned variant decodes its
+        slot (a scalar, or a nested generic-built enum walked recursively)
+        and rebuilds the variant with the raw word. Returns the merged raw
+        handle, or `word` itself when nothing decodes."""
+        val plan = self.erased_enum_decode_plan_v1(instance, visiting)
+        if not plan.decodes(): return word
+        var inner_visiting: [text] = []
+        for seen in visiting:
+            inner_visiting.push(seen)
+        inner_visiting.push(plan.enum_key)
+        val enum_id = plan.enum_id
+        val enum_name = plan.enum_name
+        val dec_variants = plan.variants
+        val dec_discs = plan.discs
+        val dec_types = plan.types
+        val dec_kinds = plan.kinds
+        val result = word
         val disc_fn = MirOperand(kind: MirOperandKind.Const(
             MirConstValue.Str("rt_enum_discriminant"),
             MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
@@ -1121,7 +1269,16 @@ impl MirLowering:
                 val kind = dec_kinds[vi]
                 val decode_type: MirType = dec_types[vi]
                 # Bool reads both true words (tagged 11, raw 1), as M1 does.
-                var decoded = if kind == 2: self.enum_payload_value(tagged, decode_type) else: self.decode_runtime_value(tagged, decode_type)
+                # A nested generic-built enum is walked; it returns its raw
+                # rebuilt handle, which is the payload word as-is.
+                var decoded = tagged
+                if kind == 3:
+                    val nested_instance: HirType = plan.nested[vi]
+                    decoded = self.emit_erased_value_rebuild_v1(tagged, nested_instance, inner_visiting)
+                elif kind == 2:
+                    decoded = self.enum_payload_value(tagged, decode_type)
+                else:
+                    decoded = self.decode_runtime_value(tagged, decode_type)
                 var d = self.builder
                 if kind == 1:
                     # Same bit-preserving word as a concrete `Hold.Full(2.5)`
@@ -1151,9 +1308,23 @@ impl MirLowering:
         m.switch_to_block(merge_block)
         val merged = m.emit_load(mir_operand_copy(slot), MirType.i64())
         self.builder = m
-        val tagged_merged = self.tag_enum_construct_result(merged)
-        self.remember_local_hir_type(tagged_merged.id, instance, 0, 0)
-        tagged_merged
+        merged
+
+struct ErasedEnumDecodePlanV1:
+    """erased_enum_decode_plan_v1's per-variant decode table for one
+    concrete generic user enum instance."""
+    enum_key: text
+    enum_name: text
+    enum_id: i64
+    variants: [text]
+    discs: [i64]
+    kinds: [i64]
+    types: [MirType]
+    nested: [HirType]
+
+impl ErasedEnumDecodePlanV1:
+    fn decodes() -> bool:
+        self.variants.len() > 0
 
 fn enum_payload_type_unsettled_v1(t: HirType) -> bool:
     match t.kind:
