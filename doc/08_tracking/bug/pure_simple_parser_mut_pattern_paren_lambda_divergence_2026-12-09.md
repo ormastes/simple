@@ -69,13 +69,32 @@ change. It is recorded here rather than silently accepted.
 ## Ratchet
 
 `scripts/check/check-pure-simple-parse-tree.shs` parses every `src/**/*.spl`
-(excluding `src/compiler_rust/**` and `*/vendor/*`) with the pure-Simple parser
-(`src/app/check/main.spl --syntax-only`, classified on parser diagnostic
-`E0002` only) and compares the failing set with
-`scripts/check/pure_simple_parse_tree_baseline.txt`. New failures FAIL, stale
-baseline entries FAIL. Wired as the bootstrap-tier automated row
-`pure-simple-parse-tree` in `config/check/must_check_gates.sdn` (too slow and
-binary-dependent for the push or `local` tier; see the row text).
+(excluding `src/compiler_rust/**` and `*/vendor/*`; the four symlinked dirs
+`src/app/{t32_lsp_mcp,cmm_lsp,t32_cli,mcp_t32}` into `examples/` are not
+followed) with the pure-Simple parser. The oracle is the parse-only worker
+`src/app/check/parse_tree_main.spl`, which calls `parse_module_silent_checked`
+(the entry `simple lint` uses) once per listed file and prints
+`PARSE-OK` / `PARSE-FAIL` / `PARSE-UNREADABLE` per file plus a `PARSE-DONE <n>`
+trailer. It is not `simple check --syntax-only`: that command skips parsing
+SSpec files and mixes non-parse lint errors into its verdict. The gate compares
+the failing set with `scripts/check/pure_simple_parse_tree_baseline.txt`. New
+failures FAIL, stale baseline entries FAIL. An unreadable source (read error,
+or non-zero size that reads back empty, e.g. mode 000 or invalid UTF-8) is
+ERROR and cannot be baselined; a truly empty file parses. Wired as the
+bootstrap-tier automated row `pure-simple-parse-tree` in
+`config/check/must_check_gates.sdn` (too slow and binary-dependent for the push
+or `local` tier; see the row text).
+
+**Bootstrap risk.** A red verdict from this row is fatal to the bootstrap:
+`scripts/bootstrap/bootstrap-from-scratch.sh` (~line 8181) runs
+`check-bootstrap-must-pass.shs --record-bootstrap-success` with the Stage 4
+binary as `SIMPLE_BIN`, and exits FAILED if any automated row fails. The gate
+and its baseline have only been measured under the seed interpreter. A Stage 2
+bootstrap CLI cannot stand in: given the worker `.spl` it compiles it (~90 s)
+and then stops with `unbound extern function: rt_io_file_seek`. No Stage 4
+binary was available on the host to measure (2026-12-09). If the first
+bootstrap run reports a different failing set under Stage 4, that difference
+is itself a parser-divergence finding, not a reason to regenerate the baseline.
 
 First run (2026-12-09, seed-interpreted pure-Simple parser, aarch64, 4 jobs x 400 files):
 `PASS — 20478 file(s) parsed, 76 baselined failure(s), 0 new, 0 stale`, 167 s scan /

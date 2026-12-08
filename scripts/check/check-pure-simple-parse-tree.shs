@@ -17,8 +17,13 @@
 # (proved by the selftest: the seed accepts `\(a, b):`, the worker rejects it).
 #
 # SCOPE: src/**/*.spl minus src/compiler_rust/** and any */vendor/* path.
+# `find -type f` does not follow symlinked directories, so the four symlinks
+# src/app/{t32_lsp_mcp,cmm_lsp,t32_cli,mcp_t32} (into examples/10_tooling/
+# trace32_tools/) are NOT scanned; their sources live outside src/.
 #
-# FAIL CLOSED: a worker exit other than 0, a missing trailer, a trailer count
+# FAIL CLOSED: an unreadable source (read error, or non-zero size that reads
+# back empty: permission denied, invalid UTF-8) is ERROR and can never be
+# baselined. A worker exit other than 0, a missing trailer, a trailer count
 # that differs from the chunk, or a record for a path outside the chunk is
 # ERROR. A NEW failure is re-parsed ALONE before it is reported; if it parses
 # alone the batch result is unexplained and the verdict is ERROR, never PASS.
@@ -28,6 +33,11 @@
 # parses (or no longer exists) is STALE and FAILS. --generate-baseline is for
 # reviewed updates only; do not "fix" a FAIL with it.
 #
+# BOOTSTRAP RISK: as an automated bootstrap row a FAIL/ERROR here is FATAL to
+# bootstrap-from-scratch.sh (it exits FAILED on any failing automated row),
+# and that run uses the Stage 4 binary as SIMPLE_BIN. Gate and baseline have
+# so far only been measured under the seed interpreter; a Stage 2 bootstrap
+# CLI cannot run the worker (unbound extern rt_io_file_seek, 2026-12-09).
 # COST: whole tree 20478 files in ~167 s (4 jobs x 400, seed, aarch64, 3.5 GB peak
 # RSS, 2026-12-09); too slow for the 20 s push tier and fast-gates has no binary,
 # so this is a bootstrap-tier automated row, not a push/local row.
@@ -77,7 +87,7 @@ list_files() {
 
 # run_chunk SIMPLE ROOT LIST OUT — runs the worker; writes rc to OUT.rc.
 run_chunk() {
-    ( cd "$2" && timeout "$TIMEOUT_S" "$1" "$WORKER" "$3" ) > "$4" 2>"$4.err" < /dev/null
+    ( cd "$2" && PURE_PARSE_LIST="$3" timeout "$TIMEOUT_S" "$1" "$WORKER" "$3" ) > "$4" 2>"$4.err" < /dev/null
     _rc=$?
     echo "$_rc" > "$4.rc"
 }
@@ -107,7 +117,15 @@ check_chunk() {
         echo "record for a path outside the chunk: $_foreign"
         return 2
     fi
-    awk -F '\t' '$1 == "PARSE-FAIL" || $1 == "PARSE-UNREADABLE" { print $2 }' "$2" >> "$3"
+    # An unreadable file (read error, or non-zero size that reads back empty:
+    # permission denied, invalid UTF-8) was not parsed at all, so it can
+    # never be baselined: the whole run is ERROR, naming it.
+    _unread=$(awk -F '\t' '$1 == "PARSE-UNREADABLE" { print $2 }' "$2" | head -n 1)
+    if [ -n "$_unread" ]; then
+        echo "unreadable source (not parsed): $_unread"
+        return 2
+    fi
+    awk -F '\t' '$1 == "PARSE-FAIL" { print $2 }' "$2" >> "$3"
     awk -F '\t' '$1 == "PARSE-FAIL" { print $2 ": " $3 }' "$2" >> "$3.why"
     return 0
 }
@@ -196,6 +214,7 @@ selftest() {
     printf 'fn main() -> i64:\n    val f = \\(a,b): a + b\n    return f(1, 2)\n' > "$_t/fx/src/paren_lambda.spl"
     cp "$_t/fx/src/mut_pattern.spl" "$_t/fx/src/compiler_rust/excluded.spl"
     cp "$_t/fx/src/paren_lambda.spl" "$_t/fx/src/x/vendor/excluded.spl"
+    : > "$_t/fx/src/empty.spl"
     if [ ! -x "$_sb" ]; then
         st "real parser fixtures need SIMPLE_BIN ($_sb not executable)" bad
     else
@@ -204,7 +223,8 @@ selftest() {
             st "real parser fixture scan finished ($_o)" bad
         else
             _n=$(grep -c . "$_t/w3/files" | tr -d ' ')
-            [ "$_n" -eq 3 ] && st "compiler_rust/ and vendor/ excluded (3 files in scope)" ok || st "exclusions (scope $_n, want 3)" bad
+            [ "$_n" -eq 4 ] && st "compiler_rust/ and vendor/ excluded (4 files in scope)" ok || st "exclusions (scope $_n, want 4)" bad
+            grep -qxF src/empty.spl "$_t/w3/fails" && st "truly empty file parses" bad || st "truly empty file parses" ok
             grep -qxF src/good.spl "$_t/w3/fails" && st "good file parses" bad || st "good file parses" ok
             grep -qxF src/mut_pattern.spl "$_t/w3/fails" && st "Some(mut x) fails" ok || st "Some(mut x) fails" bad
             grep -qxF src/paren_lambda.spl "$_t/w3/fails" && st "\\(a,b): fails" ok || st "\\(a,b): fails" bad
@@ -219,6 +239,21 @@ selftest() {
             compare "$_t/w3/fails" "$_t/b_stale" "$_t/w3"; _c=$?
             [ "$_c" -eq 1 ] && grep -qxF src/good.spl "$_t/w3/stale" && st "stale baseline entry -> FAIL naming it" ok || st "stale entry -> FAIL" bad
         fi
+    fi
+    # 11-12. unreadable sources are ERROR, never PASS (and never baselinable)
+    if [ -x "$_sb" ]; then
+        mkdir -p "$_t/np/src" "$_t/nu/src"
+        printf 'fn f():\n    val g = \\(a,b): a\n' > "$_t/np/src/noperm.spl"; chmod 000 "$_t/np/src/noperm.spl"
+        printf 'fn f():\n    val g = \\(a,b): a\n# \377\376 bad\n' > "$_t/nu/src/nonutf8.spl"
+        if [ -r "$_t/np/src/noperm.spl" ]; then
+            st "chmod 000 file is ERROR (skipped: running user can read mode 000, e.g. root)" ok
+        else
+            _o=$(scan "$_sb" "$_t/np" "$_t/w4"); _rc=$?
+            [ "$_rc" -eq 2 ] && printf "%s" "$_o" | grep -q "unreadable source" && st "chmod 000 file is ERROR ($_o)" ok || st "chmod 000 file is ERROR (rc=$_rc)" bad
+        fi
+        chmod 600 "$_t/np/src/noperm.spl"
+        _o=$(scan "$_sb" "$_t/nu" "$_t/w5"); _rc=$?
+        [ "$_rc" -eq 2 ] && printf "%s" "$_o" | grep -q "unreadable source" && st "non-UTF-8 file is ERROR ($_o)" ok || st "non-UTF-8 file is ERROR (rc=$_rc)" bad
     fi
     rm -rf "$_t"
     if [ "$ST_FAIL" -ne 0 ]; then

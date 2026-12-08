@@ -2,6 +2,8 @@
 #
 # Usage: simple src/app/check/parse_tree_main.spl <list-file>
 #   <list-file> holds one source path per line.
+#   or PURE_PARSE_LIST=<list-file> (a natively compiled run, e.g. a Stage 2
+#   binary given this .spl, does not forward trailing argv to the program).
 #
 # For every path it runs the pure-Simple parser (the same
 # parse_module_silent_checked entry `simple lint` uses) and prints exactly one
@@ -19,9 +21,12 @@ use compiler.core.ast.{ast_reset}
 use compiler.core.types.{reset_all_pools}
 use compiler.frontend.core.lexer.{lexer_release_parse_source_globals}
 use compiler.frontend.core.lexer_struct.{core_token_text_intern_reset}
-use std.io_runtime.{get_args, file_exists, read_file_text}
+use std.io_runtime.{get_args, env_get, file_exists, read_file_text, read_file_text_result, file_size_signed}
 
 fn parse_tree_list_arg() -> text:
+    val from_env = env_get("PURE_PARSE_LIST")
+    if from_env != "":
+        return from_env
     val raw_args = get_args()
     var i = 0
     var found_entry = false
@@ -45,10 +50,21 @@ fn main() -> i64:
         if path == "":
             continue
         count = count + 1
+        # Unreadable is fail-closed, never an empty parse: a read error, or a
+        # file whose on-disk size is non-zero but whose text reads back empty
+        # (permission denied, invalid UTF-8), would otherwise parse as an
+        # empty module and report PARSE-OK. A truly empty file (size 0) parses.
         if not file_exists(path):
             print "PARSE-UNREADABLE\t{path}"
             continue
-        val source = read_file_text(path)
+        val read_result = read_file_text_result(path)
+        if read_result.is_err():
+            print "PARSE-UNREADABLE\t{path}"
+            continue
+        val source = read_result.unwrap()
+        if source == "" and file_size_signed(path) != 0:
+            print "PARSE-UNREADABLE\t{path}"
+            continue
         reset_all_pools()
         ast_reset()
         val failed = parse_module_silent_checked(source, path)
