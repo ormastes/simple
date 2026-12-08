@@ -6,11 +6,44 @@
 #   FAIL — <what broke>                          (exit 1)
 #   ERROR — nothing was checked (<reason>)       (exit 2)
 set -u
+if [ "${1:-}" = "--selftest" ]; then
+    st=$(mktemp -d "${TMPDIR:-/tmp}/alloc-churn-selftest.XXXXXX")
+    trap 'rm -rf "$st"' EXIT HUP INT TERM
+    cat >"$st/pass_cc" <<'EOF'
+#!/bin/sh
+prev=""; out=""
+for a in "$@"; do
+    if [ "$prev" = "-o" ]; then out="$a"; fi
+    prev="$a"
+done
+[ -n "$out" ] && printf '#!/bin/sh\necho "SELFCHECK PASSED (0 failures)"\n' >"$out" && chmod +x "$out"
+EOF
+    cat >"$st/silent_cc" <<'EOF'
+#!/bin/sh
+prev=""; out=""
+for a in "$@"; do
+    if [ "$prev" = "-o" ]; then out="$a"; fi
+    prev="$a"
+done
+[ -n "$out" ] && printf '#!/bin/sh\nexit 0\n' >"$out" && chmod +x "$out"
+EOF
+    chmod +x "$st/pass_cc" "$st/silent_cc"
+    out=$(SIMPLE_REGISTRY_CHURN_OUTPUT="$st/out1" CC="$st/pass_cc" sh "$0" 2>&1); rc=$?
+    [ "$rc" -eq 0 ] && printf '%s\n' "$out" | grep -q '^PASS —' || { echo "FAIL — selftest pass_cc failed (rc=$rc): $out"; exit 1; }
+    out=$(SIMPLE_REGISTRY_CHURN_OUTPUT="$st/out2" CC="$st/silent_cc" sh "$0" 2>&1); rc=$?
+    [ "$rc" -eq 1 ] && printf '%s\n' "$out" | grep -q '^FAIL —' || { echo "FAIL — selftest silent_cc expected rc=1 FAIL, got rc=$rc: $out"; exit 1; }
+    out=$(SIMPLE_REGISTRY_CHURN_OUTPUT="$st/out3" CC="$st/missing_cc" sh "$0" 2>&1); rc=$?
+    [ "$rc" -eq 2 ] && printf '%s\n' "$out" | grep -q '^ERROR —' || { echo "FAIL — selftest missing_cc expected rc=2 ERROR, got rc=$rc: $out"; exit 1; }
+    echo "PASS — check-allocation-registry-churn selftest verified (3 fixtures)"
+    exit 0
+fi
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 [ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$ROOT/scripts/lib/host.shs"
 OUT=${SIMPLE_REGISTRY_CHURN_OUTPUT:-"$ROOT/build/native_probe/allocation-registry-churn"}
-CC=${CC:-clang}
-command -v "$CC" >/dev/null 2>&1 || { echo "ERROR — nothing was checked (clang '$CC' not found)"; exit 2; }
+if [ -z "${CC:-}" ]; then
+    CC=$(command -v clang || command -v cc || true)
+fi
+command -v "$CC" >/dev/null 2>&1 || { echo "ERROR — nothing was checked (C compiler '$CC' not found)"; exit 2; }
 mkdir -p "$OUT" || { echo "ERROR — nothing was checked (cannot create $OUT)"; exit 2; }
 case "$(host_os)" in
     linux) discard='-Wl,--gc-sections' ;;
@@ -25,7 +58,7 @@ for provider in native memory; do
     if ! "$CC" -std=gnu11 -O1 -ffunction-sections -fdata-sections $define \
         "$ROOT/src/runtime/test/rt_allocation_registry_churn_selfcheck.c" \
         $discard -pthread -lm -o "$OUT/$provider" >"$OUT/$provider.build.log" 2>&1; then
-        echo "FAIL — registry-churn probe '$provider' did not compile (clang=$CC; log $OUT/$provider.build.log)" >&2
+        echo "FAIL — registry-churn probe '$provider' did not compile (compiler=$CC; log $OUT/$provider.build.log)" >&2
         exit 1
     fi
     if ! "$OUT/$provider" >"$OUT/$provider.run.log" 2>&1; then
@@ -34,6 +67,10 @@ for provider in native memory; do
         exit 1
     fi
     cat "$OUT/$provider.run.log"
+    if ! grep -q 'SELFCHECK PASSED (0 failures)' "$OUT/$provider.run.log"; then
+        echo "FAIL — registry-churn probe '$provider' exited 0 without SELFCHECK PASSED marker" >&2
+        exit 1
+    fi
     checked=$((checked + 1))
 done
 echo "PASS — $checked registry-churn probe(s) checked (native + memory providers; table-byte boundedness holds)"

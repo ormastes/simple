@@ -539,3 +539,12 @@ this note changes it.
 - Unchanged: the 587-entry unwired baseline and the 1384 dangling references
   (2026-11-29 Linux figures). The full `check-guard-wiring.shs` scan was not
   re-run on this host. Status stays **open**.
+
+## Update 2026-12-08 (p3-gates-lint wiring & opt-out repair)
+
+- Repaired all 15 `NEW unwired` guards and 1 stale opt-out entry (`produce-native-link-attribution.shs`) across `.github/workflows/repo-hygiene.yml`, `.github/workflows/code-idiom-gates.yml`, and `scripts/check/guard_wiring_optout.txt`:
+  - `.github/workflows/repo-hygiene.yml`: wired `check-bootstrap-three-script-allowlist.shs`, `check-slim-core-acceptance.shs --selftest`, and `compiler-sync-io-audit.shs --check` (`advisory-gates`, `continue-on-error: true`).
+  - `.github/workflows/code-idiom-gates.yml`: wired `check-torch-dyn-facade-registration-parity.shs`, `spk-crypto-policy-guard.shs`, `compiler-sync-io-audit.shs --selftest`, `check-comment-policy.shs`, and `check-host-access-sosix-hal.shs --inventory-only`.
+  - `scripts/check/guard_wiring_optout.txt`: removed stale `produce-native-link-attribution.shs` and opted out 8 benchmark/builder/hardware scripts (`bench-trace-enforce-warm-build.shs`, `build-tilelang-aot-provider.shs`, `check-freestanding-utf8-raw-index-qemu.shs`, `check-mcp-lsp-endurance.shs`, `check-native-pool-i64-return-abi.shs`, `pin-linux-phase23-llvm23.shs`, `pin-macos-phase23-llvm23.shs`, `test_profile_build_children.shs`).
+- Verified `sh scripts/check/check-guard-wiring.shs`: `PASS — 2182 guard(s) checked, 984 invoked, 1173 orphaned (584 baselined as known unwired debt, rest justified), 0 NEW unwired, 0 copied hook(s)` (`guard_optout_listed=589`, `guard_unwired_baselined=584`, `guard_unwired_new=0`, `dead_dispatch_arms=0`, `rc=0`).
+- Status stays **open** for shrinking the 584 baselined orphan entries and 1450 dangling references.

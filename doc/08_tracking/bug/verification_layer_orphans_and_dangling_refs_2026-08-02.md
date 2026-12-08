@@ -535,3 +535,10 @@ Backlog 2 (dangling references, 1384 per the 2026-11-29 Linux run) and the
   - `sh scripts/check/check-extern-registration.shs`: `extern_decl_total=15163 extern_registered=3771 extern_bare_exempt=29 extern_unregistered=1449 extern_registration_ok=true`.
   - `sh scripts/check/check-dangling-references.shs`: `FAIL -- 1450 dangling reference(s) in 21149 file(s)`.
 - Backlog 2 (1,450 dangling references) and 587-entry unwired baseline remain `open`.
+
+## Update 2026-12-08 (p3-gates-lint wiring & dangling-ref re-measurement)
+
+- `sh scripts/check/check-guard-wiring.shs`: repaired 15 `NEW unwired` + 1 stale opt-out; now passes (`PASS — 2182 guard(s) checked, 984 invoked, 1173 orphaned (584 baselined as known unwired debt, rest justified), 0 NEW unwired, 0 copied hook(s)`, `rc=0`).
+- `sh scripts/check/check-extern-registration.shs`: `extern_decl_total=15172`, `extern_registered=3773`, `extern_bare_exempt=29`, `extern_unregistered=1446`, `extern_registration_ok=true` (`rc=0`).
+- `sh scripts/check/check-dangling-references.shs`: `FAIL -- 1450 dangling reference(s) in 21175 file(s)` (`rc=1`; top hits include unlanded `compiler.driver.cache.{remote.namespace_policy,promotion.promotion_gate,promotion.git_provenance}` imports in `src/app/cache_gateway/` plus `src/os/` service/protocol imports).
+- Backlog 2 (`1450` dangling references) and `584` baselined orphan entries remain `open`.
