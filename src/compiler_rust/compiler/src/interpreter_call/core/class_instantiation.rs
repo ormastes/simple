@@ -152,6 +152,23 @@ pub(crate) fn instantiate_class(
     // same-named overload whose fields do. Only rescues constructions that would
     // otherwise fail, so it cannot change the result of an already-valid literal.
     let class_def = pick_fitting_class_def(class_name, class_def, args);
+    instantiate_class_with_def(class_name, class_def, args, env, functions, classes, enums, impl_methods)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn instantiate_class_with_def(
+    class_name: &str,
+    class_def: Arc<ClassDef>,
+    args: &[Argument],
+    env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+) -> Result<Value, CompileError> {
+    if diagram_sffi::is_diagram_enabled() {
+        diagram_sffi::trace_method(class_name, "new");
+    }
     // A class renamed to its owner-exact symbol (same-named classes of several
     // flattened modules) names its instances by that symbol, so method dispatch
     // on the instance reaches this owner's bodies from any module.
