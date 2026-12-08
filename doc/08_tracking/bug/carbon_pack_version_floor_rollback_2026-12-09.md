@@ -1,0 +1,35 @@
+# Carbon pack version floors lost during release merge
+
+Protected release commit `dae46671801b73aa38e8b843a88d3ed54d2461f7`
+contained these admitted manifest floors. Subsequent merge `9d48fe5db78`
+(PR #15585; source changes include the IAS front/HIR work) lowered five
+unrelated manifest entries. The later release revision
+`33836fa622b18a599ea6409e36bc33f2dc6884b0` retained the rollback.
+
+| Pack | Prior semver / ABI | Rolled back semver / ABI |
+|---|---|---|
+| simple_nogc_sync_mut | 1.13.0 / 1.13 | 1.11.0 / 1.11 |
+| simple_gc_async_mut | 1.3.0 / 1.3 | 1.2.0 / 1.2 |
+| compiler_mir | 1.4.0 / 1.4 | 1.3.0 / 1.3 |
+| compiler_codegen | 1.4.0 / 1.4 | 1.2.0 / 1.2 |
+| compiler_driver | 1.13.1 / 1.13 | 1.11.0 / 1.11 |
+
+The exact source comparison shows no changes in those five pack roots
+between the protected revisions. Preserve the independently advanced
+compiler_front 1.7.0 and compiler_hir 1.4.0. Restore the five floors; do
+not revert IAS source or infer new ABI claims. These are manifest corrections,
+not a new SDK or package release.
+
+The Carbon planner previously checked unchanged semver/ABI-major when a
+public interface changed, but an unchanged source tree with a lower version
+could pass. Validate the requested explicit Git base manifest before any
+plan/build work: semver precedence (numeric core and prerelease) and ABI
+major/minor must not decrease for retained pack IDs. ABI major advancement
+may reset minor. Keep the existing interface-change checks in addition.
+New pack IDs have no previous floor. An absent base manifest retains the
+existing initial-history behavior; a present invalid/empty base fails.
+
+The executable selftest adds an unchanged-source Git rollback negative case,
+numeric prerelease reversal and ABI-minor reversal, stable advancement,
+ABI-major reset, and stable-to-prerelease reversal. The exact previous
+protected manifest is the historical floor for checking the repair.
