@@ -61,6 +61,7 @@ fn _og_find(known: [FnOriginSummary], name: text) -> i64:
 class _OgFnWalk:
     copy_of: Dict<i64, i64>
     init_of: Dict<i64, HirExpr>
+    let_type_of: Dict<i64, text>
     field_sets: Dict<i64, [HirExpr]>
     field_sets_by: Dict<text, [HirExpr]>
     ctor_names: [text]
@@ -94,74 +95,82 @@ fn _og_callee_name(hir: HirModule, source: text, callee: HirExpr) -> text:
         case _:
             ""
 
-fn _og_walk_expr(w: _OgFnWalk, e: HirExpr):
+fn _og_walk_expr(hir: HirModule, source: text, w: _OgFnWalk, e: HirExpr):
     match e.kind:
         case HirExprKind.Call(callee, args, _):
             w.calls.push(e)
-            _og_walk_expr(w, callee)
+            _og_walk_expr(hir, source, w, callee)
             for a in args:
-                _og_walk_expr(w, a.value)
+                _og_walk_expr(hir, source, w, a.value)
         case HirExprKind.MethodCall(receiver, _, args, _):
             w.calls.push(e)
-            _og_walk_expr(w, receiver)
+            _og_walk_expr(hir, source, w, receiver)
             for a in args:
-                _og_walk_expr(w, a.value)
+                _og_walk_expr(hir, source, w, a.value)
         case HirExprKind.StaticCall(_, _, args, _):
             w.calls.push(e)
             for a in args:
-                _og_walk_expr(w, a.value)
+                _og_walk_expr(hir, source, w, a.value)
         case HirExprKind.MatchCase(scrutinee, arms):
-            _og_walk_expr(w, scrutinee)
+            _og_walk_expr(hir, source, w, scrutinee)
             for arm in arms:
-                _og_walk_block(w, arm.body)
+                _og_walk_block(hir, source, w, arm.body)
         case HirExprKind.Binary(_, l, r):
-            _og_walk_expr(w, l)
-            _og_walk_expr(w, r)
+            _og_walk_expr(hir, source, w, l)
+            _og_walk_expr(hir, source, w, r)
         case HirExprKind.Unary(_, operand):
-            _og_walk_expr(w, operand)
+            _og_walk_expr(hir, source, w, operand)
         case HirExprKind.Cast(inner, _):
-            _og_walk_expr(w, inner)
+            _og_walk_expr(hir, source, w, inner)
         case HirExprKind.Return(value):
             if val v = value:
-                _og_walk_expr(w, v)
+                _og_walk_expr(hir, source, w, v)
         case HirExprKind.If(cond, then_, else_):
-            _og_walk_expr(w, cond)
-            _og_walk_block(w, then_)
+            _og_walk_expr(hir, source, w, cond)
+            _og_walk_block(hir, source, w, then_)
             if val eb = else_:
-                _og_walk_block(w, eb)
+                _og_walk_block(hir, source, w, eb)
         case HirExprKind.IfChain(arms, else_):
             for arm in arms:
-                _og_walk_expr(w, arm.cond)
-                _og_walk_block(w, arm.then_)
+                _og_walk_expr(hir, source, w, arm.cond)
+                _og_walk_block(hir, source, w, arm.then_)
             if val eb = else_:
-                _og_walk_block(w, eb)
+                _og_walk_block(hir, source, w, eb)
         case HirExprKind.Loop(body, _):
-            _og_walk_block(w, body)
+            _og_walk_block(hir, source, w, body)
         case HirExprKind.While(cond, body, _):
-            _og_walk_expr(w, cond)
-            _og_walk_block(w, body)
+            _og_walk_expr(hir, source, w, cond)
+            _og_walk_block(hir, source, w, body)
         case HirExprKind.For(_, iter, body, _):
-            _og_walk_expr(w, iter)
-            _og_walk_block(w, body)
+            _og_walk_expr(hir, source, w, iter)
+            _og_walk_block(hir, source, w, body)
         case HirExprKind.Block(b):
-            _og_walk_block(w, b)
+            _og_walk_block(hir, source, w, b)
         case HirExprKind.UnsafeBlock(b):
-            _og_walk_block(w, b)
+            _og_walk_block(hir, source, w, b)
         case _:
             ()
 
-fn _og_walk_block(w: _OgFnWalk, b: HirBlock):
+fn _og_walk_block(hir: HirModule, source: text, w: _OgFnWalk, b: HirBlock):
     for stmt in b.stmts:
         match stmt.kind:
-            case HirStmtKind.Let(symbol, _, init):
+            case HirStmtKind.Let(symbol, let_ty, init):
+                var lts = ""
+                if let_ty != None:
+                    val lt_val: HirType = let_ty
+                    lts = _og_type_spec(hir, source, lt_val)
+                if lts == "":
+                    lts = _og_let_type_from_source(source, stmt.span)
+                if lts != "":
+                    w.let_type_of[symbol.id] = lts
                 val src = _og_sym(init)
                 if src >= 0:
                     w.copy_of[symbol.id] = src
                 else:
                     w.init_of[symbol.id] = init
-                _og_walk_expr(w, init)
+                _og_walk_expr(hir, source, w, init)
             case HirStmtKind.Expr(e):
-                _og_walk_expr(w, e)
+                _og_walk_expr(hir, source, w, e)
             case HirStmtKind.Assign(target, _, value):
                 match target.kind:
                     case HirExprKind.Field(fbase, fname, _):
@@ -179,13 +188,13 @@ fn _og_walk_block(w: _OgFnWalk, b: HirBlock):
                             w.field_sets[bs] = prior
                     case _:
                         ()
-                _og_walk_expr(w, value)
+                _og_walk_expr(hir, source, w, value)
             case HirStmtKind.Block(inner):
-                _og_walk_block(w, inner)
+                _og_walk_block(hir, source, w, inner)
             case _:
                 ()
     if b.has:
-        _og_walk_expr(w, b.value)
+        _og_walk_expr(hir, source, w, b.value)
 
 # Follow let-copy links (`val b = a`) back to the first non-copy symbol.
 fn _og_root_sym(w: _OgFnWalk, sym: i64) -> i64:
@@ -230,90 +239,456 @@ fn _og_tail(b: HirBlock) -> HirExpr?:
 fn _og_is_ctor(w: _OgFnWalk, name: text) -> bool:
     name != "" and w.ctor_names.contains(name)
 
+fn _og_is_upper_char(c: text) -> bool:
+    c >= "A" and c <= "Z"
+
+fn _og_find_header_end(source: text, start: i64, limit: i64) -> i64:
+    var i = start
+    while i < limit:
+        val c = source.substring(i, i + 1)
+        if c == "\n" or c == "\r":
+            return i
+        i = i + 1
+    limit
+
+fn _og_extract_balanced_type_at(txt: text, start_idx: i64) -> text:
+    var i = start_idx
+    val n = txt.byte_len()
+    while i < n and txt.substring(i, i + 1) == " ":
+        i = i + 1
+    var angle = 0
+    var j = i
+    while j < n:
+        val c = txt.substring(j, j + 1)
+        if c == "<":
+            angle = angle + 1
+        elif c == ">":
+            if angle == 0:
+                break
+            angle = angle - 1
+        elif angle == 0:
+            if c == "," or c == ")" or c == " " or c == "?" or c == "=" or c == ":" or c == "\n" or c == "\r" or c == "#":
+                break
+        j = j + 1
+    var raw = txt.substring(i, j).trim()
+    if raw.ends_with("?"):
+        raw = raw.substring(0, raw.byte_len() - 1).trim()
+    if raw == "" or raw.contains(".") or raw.contains("(") or raw.contains("["):
+        return ""
+    if _og_is_upper_char(raw.substring(0, 1)):
+        return raw
+    ""
+
+fn _og_base_type(spec: text) -> text:
+    if spec == "":
+        return ""
+    var s = spec.trim()
+    if s.ends_with("?"):
+        s = s.substring(0, s.byte_len() - 1).trim()
+    val lt = s.find("<")
+    if lt > 0:
+        s = s.substring(0, lt).trim()
+    if s == "" or s.contains(".") or s.contains(" ") or s.contains("[") or s.contains("("):
+        return ""
+    if _og_is_upper_char(s.substring(0, 1)):
+        return s
+    ""
+
+fn _og_generic_args(spec: text) -> [text]:
+    var out: [text] = []
+    val lt = spec.find("<")
+    if lt <= 0:
+        return out
+    val gt = spec.byte_len() - 1
+    if gt <= lt + 1 or spec.substring(gt, gt + 1) != ">":
+        return out
+    val inner = spec.substring(lt + 1, gt)
+    var angle = 0
+    var start = 0
+    var i = 0
+    while i < inner.byte_len():
+        val c = inner.substring(i, i + 1)
+        if c == "<":
+            angle = angle + 1
+        elif c == ">":
+            if angle > 0:
+                angle = angle - 1
+        elif c == "," and angle == 0:
+            val part = inner.substring(start, i).trim()
+            if part != "":
+                out.push(part)
+            start = i + 1
+        i = i + 1
+    val tail = inner.substring(start, inner.byte_len()).trim()
+    if tail != "":
+        out.push(tail)
+    out
+
+fn _og_find_text_index(xs: [text], name: text) -> i64:
+    var i = 0
+    while i < xs.len():
+        if xs[i] == name:
+            return i
+        i = i + 1
+    -1
+
+fn _og_normalize_type_spec(raw: text, owner_tps: [text], param_tp_map: Dict<text, text>) -> text:
+    if raw == "":
+        return ""
+    var s = raw.trim()
+    if s.ends_with("?"):
+        s = s.substring(0, s.byte_len() - 1).trim()
+    if s.starts_with("@"):
+        return s
+    val lt = s.find("<")
+    if lt > 0 and s.ends_with(">"):
+        val base = s.substring(0, lt).trim()
+        if base == "" or not _og_is_upper_char(base.substring(0, 1)):
+            return ""
+        val args = _og_generic_args(s)
+        var norm_args: [text] = []
+        for a in args:
+            val na = _og_normalize_type_spec(a, owner_tps, param_tp_map)
+            if na != "":
+                norm_args.push(na)
+        if norm_args.len() > 0:
+            return base + "<" + norm_args.join(", ") + ">"
+        return base
+    if val pm = param_tp_map.get(s):
+        return pm
+    val oi = _og_find_text_index(owner_tps, s)
+    if oi >= 0:
+        return "@{oi}"
+    if _og_is_upper_char(s.substring(0, 1)):
+        return s
+    ""
+
+fn _og_substitute_type(spec: text, owner_args: [text], call_args: [text]) -> text:
+    if spec == "":
+        return ""
+    if spec.starts_with("@p"):
+        val idx = spec.substring(2, spec.byte_len()).to_int() ?? -1
+        if idx >= 0 and idx < call_args.len():
+            return call_args[idx]
+        return ""
+    if spec.starts_with("@"):
+        val idx = spec.substring(1, spec.byte_len()).to_int() ?? -1
+        if idx >= 0 and idx < owner_args.len():
+            return owner_args[idx]
+        return ""
+    val lt = spec.find("<")
+    if lt > 0 and spec.ends_with(">"):
+        val base = spec.substring(0, lt).trim()
+        val args = _og_generic_args(spec)
+        var sub_args: [text] = []
+        for a in args:
+            val sa = _og_substitute_type(a, owner_args, call_args)
+            if sa != "":
+                sub_args.push(sa)
+        if sub_args.len() > 0:
+            return base + "<" + sub_args.join(", ") + ">"
+        return base
+    spec
+
+fn _og_span_type_spec(source: text, t: HirType) -> text:
+    if t.span.start < 0 or t.span.end <= t.span.start or t.span.end > source.byte_len():
+        return ""
+    _og_extract_balanced_type_at(source.substring(t.span.start, t.span.end), 0)
+
+# Type specification of a HIR type, preserving generic arguments (e.g. Box<Tainted>).
+fn _og_type_spec(hir: HirModule, source: text, t: HirType) -> text:
+    match t.kind:
+        case HirTypeKind.Named(symbol, args):
+            var base = ""
+            if val s = hir.symbols.symbols.get(symbol.id):
+                if s.name != "":
+                    base = s.name
+            if base == "":
+                return _og_span_type_spec(source, t)
+            if args.len() > 0:
+                var arg_specs: [text] = []
+                for a in args:
+                    val sa = _og_type_spec(hir, source, a)
+                    if sa != "":
+                        arg_specs.push(sa)
+                if arg_specs.len() > 0:
+                    return base + "<" + arg_specs.join(", ") + ">"
+            val sp = _og_span_type_spec(source, t)
+            if sp.starts_with(base + "<"):
+                return sp
+            base
+        case HirTypeKind.Ref(inner, _) | HirTypeKind.Optional(inner) | HirTypeKind.Isolated(inner) | HirTypeKind.Shared(inner) | HirTypeKind.Ptr(inner, _):
+            _og_type_spec(hir, source, inner)
+        case _:
+            _og_span_type_spec(source, t)
+
 # Type name of a HIR type. Imported types are not lowered here, so an
 # unresolved type is read back from the source at its span.
 fn _og_type_name(hir: HirModule, source: text, t: HirType) -> text:
-    match t.kind:
-        case HirTypeKind.Named(symbol, _):
-            if val s = hir.symbols.symbols.get(symbol.id):
-                if s.name != "":
-                    return s.name
-            _og_span_type(source, t)
-        case HirTypeKind.Ref(inner, _):
-            _og_type_name(hir, source, inner)
-        case HirTypeKind.Optional(inner):
-            _og_type_name(hir, source, inner)
-        case _:
-            _og_span_type(source, t)
+    _og_base_type(_og_type_spec(hir, source, t))
 
-fn _og_span_type(source: text, t: HirType) -> text:
-    if t.span.start < 0 or t.span.end <= t.span.start or t.span.end > source.byte_len():
+fn _og_fn_header(source: text, f: HirFunction) -> text:
+    if f.span.start < 0 or f.span.end <= f.span.start or f.span.end > source.byte_len():
         return ""
-    val n = source.substring(t.span.start, t.span.end).trim()
-    if n == "" or n.contains(" ") or n.contains("<") or n.contains("[") or n.contains("(") or n.contains("."):
-        return ""
-    val c = n.substring(0, 1)
-    if c >= "A" and c <= "Z":
-        return n
-    ""
+    val hend = _og_find_header_end(source, f.span.start, f.span.end)
+    source.substring(f.span.start, hend)
 
 # An imported parameter type lowers to an Error type with no span, so read
-# `name: Type` back from the function's own source text.
+# `name: Type` (including generic `<...>`) back from the function's header.
 fn _og_param_type_from_source(source: text, f: HirFunction, pname: text) -> text:
-    if pname == "" or f.span.start < 0 or f.span.end <= f.span.start or f.span.end > source.byte_len():
+    if pname == "":
         return ""
-    val sig = source.substring(f.span.start, f.span.end)
+    val sig = _og_fn_header(source, f)
+    if sig == "":
+        return ""
     val at = sig.find(pname + ":")
     if at < 0:
         return ""
-    var i = at + pname.byte_len() + 1
-    while i < sig.byte_len() and sig.substring(i, i + 1) == " ":
-        i = i + 1
-    var j = i
-    while j < sig.byte_len():
-        val c = sig.substring(j, j + 1)
-        if c == "," or c == ")" or c == " " or c == "<" or c == "?":
-            break
-        j = j + 1
-    val n = sig.substring(i, j)
-    if n == "" or n.contains("."):
-        return ""
-    val c0 = n.substring(0, 1)
-    if c0 >= "A" and c0 <= "Z":
-        return n
-    ""
+    _og_extract_balanced_type_at(sig, at + pname.byte_len() + 1)
 
-# Owner type of a method receiver: its own HIR type, else the declared type of
-# the parameter it roots at, else the type its let-initialiser constructs.
-# "" when unknown (the caller then falls back to the bare method name).
-fn _og_owner_of(hir: HirModule, source: text, f: HirFunction, w: _OgFnWalk, recv: HirExpr) -> text:
+fn _og_fn_type_params_from_source(source: text, f: HirFunction) -> [text]:
+    var out: [text] = []
+    for tp in f.type_params:
+        out.push(tp.name)
+    if out.len() > 0:
+        return out
+    val sig = _og_fn_header(source, f)
+    val paren = sig.find("(")
+    val prefix = if paren > 0: sig.substring(0, paren) else: sig
+    val lt = prefix.find("<")
+    val gt = prefix.find(">")
+    if lt >= 0 and gt > lt + 1:
+        for p in prefix.substring(lt + 1, gt).split(","):
+            val tp = p.trim()
+            if tp != "":
+                out.push(tp)
+    out
+
+fn _og_fn_return_type_spec(hir: HirModule, source: text, f: HirFunction, owner_tps: [text]) -> text:
+    val fn_tps = _og_fn_type_params_from_source(source, f)
+    var param_tp_map: Dict<text, text> = {}
+    if fn_tps.len() > 0:
+        var pi = 0
+        while pi < f.params.len():
+            var pt = _og_type_spec(hir, source, f.params[pi].type_)
+            if pt == "":
+                pt = _og_param_type_from_source(source, f, f.params[pi].name)
+            val pbase = _og_base_type(pt)
+            if _og_find_text_index(fn_tps, pbase) >= 0 and not param_tp_map.contains(pbase):
+                param_tp_map[pbase] = "@p{pi}"
+            pi = pi + 1
+    var raw_ret = _og_type_spec(hir, source, f.return_type)
+    if raw_ret == "" or (not raw_ret.contains("<") and fn_tps.len() > 0):
+        val sig = _og_fn_header(source, f)
+        val arrow = sig.find("->")
+        if arrow >= 0:
+            val src_ret = _og_extract_balanced_type_at(sig, arrow + 2)
+            if src_ret != "":
+                raw_ret = src_ret
+    _og_normalize_type_spec(raw_ret, owner_tps, param_tp_map)
+
+fn _og_let_type_from_source(source: text, stmt_span: Span) -> text:
+    if stmt_span.start < 0 or stmt_span.end <= stmt_span.start or stmt_span.end > source.byte_len():
+        return ""
+    val line = source.substring(stmt_span.start, _og_find_header_end(source, stmt_span.start, stmt_span.end))
+    val eq = line.find("=")
+    val lhs = if eq >= 0: line.substring(0, eq) else: line
+    val colon = lhs.find(":")
+    if colon < 0:
+        return ""
+    _og_extract_balanced_type_at(lhs, colon + 1)
+
+fn _og_type_params_from_decl(source: text, span: Span, hir_tps: [HirTypeParam]) -> [text]:
+    var out: [text] = []
+    for tp in hir_tps:
+        out.push(tp.name)
+    if out.len() > 0 or span.start < 0 or span.end <= span.start or span.end > source.byte_len():
+        return out
+    val hdr = source.substring(span.start, _og_find_header_end(source, span.start, span.end))
+    val lt = hdr.find("<")
+    val gt = hdr.find(">")
+    if lt >= 0 and gt > lt + 1:
+        for p in hdr.substring(lt + 1, gt).split(","):
+            val tp = p.trim()
+            if tp != "":
+                out.push(tp)
+    out
+
+fn _og_extract_decl_fields(hir: HirModule, source: text, span: Span, fields: [HirField], owner_tps: [text]) -> [(text, text)]:
+    var out: [(text, text)] = []
+    var seen: Dict<text, bool> = {}
+    val empty_map: Dict<text, text> = {}
+    for fld in fields:
+        var ft = _og_type_spec(hir, source, fld.type_)
+        if ft != "":
+            val norm = _og_normalize_type_spec(ft, owner_tps, empty_map)
+            if norm != "":
+                out.push((fld.name, norm))
+                seen[fld.name] = true
+    if span.start >= 0 and span.end > span.start and span.end <= source.byte_len():
+        val body = source.substring(span.start, span.end)
+        val lines = body.split("\n")
+        var li = 1
+        while li < lines.len():
+            val trimmed = lines[li].trim()
+            if trimmed == "" or trimmed.starts_with("#"):
+                li = li + 1
+                continue
+            if trimmed.starts_with("fn ") or trimmed.starts_with("me ") or trimmed.starts_with("static ") or trimmed.starts_with("pub fn ") or trimmed.starts_with("pub me ") or trimmed.starts_with("pub static "):
+                break
+            var fpart = trimmed
+            if fpart.starts_with("pub "):
+                fpart = fpart.substring(4, fpart.byte_len()).trim()
+            if fpart.starts_with("val "):
+                fpart = fpart.substring(4, fpart.byte_len()).trim()
+            elif fpart.starts_with("var "):
+                fpart = fpart.substring(4, fpart.byte_len()).trim()
+            val colon = fpart.find(":")
+            if colon > 0:
+                val fname = fpart.substring(0, colon).trim()
+                if fname != "" and not fname.contains(" ") and not fname.contains("(") and not seen.contains(fname):
+                    val ft_src = _og_extract_balanced_type_at(fpart, colon + 1)
+                    val norm_src = _og_normalize_type_spec(ft_src, owner_tps, empty_map)
+                    if norm_src != "":
+                        out.push((fname, norm_src))
+                        seen[fname] = true
+            li = li + 1
+    out
+
+# Recursive depth-bounded receiver type inference (resolves call results, fields,
+# and generic containers when HIR erased imported types to Error).
+fn _og_type_of_expr(hir: HirModule, source: text, f: HirFunction, w: _OgFnWalk, recv: HirExpr, known: [FnOriginSummary], depth: i64) -> text:
+    if depth >= OG_ORIGIN_MAX_DEPTH:
+        return ""
     if recv.has_type_:
-        val n = _og_type_name(hir, source, recv.type_)
+        val n = _og_type_spec(hir, source, recv.type_)
         if n != "":
             return n
-    val sym = _og_sym(recv)
-    if sym < 0:
-        return ""
-    val root = _og_root_sym(w, sym)
-    val pi = _og_param_index(f, root)
-    if pi >= 0:
-        val tn = _og_type_name(hir, source, f.params[pi].type_)
-        if tn != "":
-            return tn
-        return _og_param_type_from_source(source, f, f.params[pi].name)
-    if val init = w.init_of.get(root):
-        match init.kind:
-            case HirExprKind.Call(callee, _, _):
-                val cn = _og_callee_name(hir, source, callee)
-                if _og_is_ctor(w, cn):
-                    return cn
-                ""
-            case HirExprKind.StaticCall(t, _, _, _):
-                _og_type_name(hir, source, t)
-            case _:
-                ""
-    else:
-        ""
+    match recv.kind:
+        case HirExprKind.Cast(inner, ty):
+            val cast_ty = _og_type_spec(hir, source, ty)
+            if cast_ty != "":
+                return cast_ty
+            return _og_type_of_expr(hir, source, f, w, inner, known, depth + 1)
+        case HirExprKind.Field(base, fname, _):
+            val base_ty = _og_type_of_expr(hir, source, f, w, base, known, depth + 1)
+            val base_owner = _og_base_type(base_ty)
+            val base_args = _og_generic_args(base_ty)
+            if base_owner != "":
+                val fi = _og_find(known, base_owner + ".#field." + fname)
+                if fi >= 0 and known[fi].return_origin != "":
+                    val resolved = _og_substitute_type(known[fi].return_origin, base_args, [])
+                    if resolved != "":
+                        return resolved
+            val bsym = _og_sym(base)
+            if bsym >= 0:
+                val broot = _og_root_sym(w, bsym)
+                if val sets = w.field_sets_by.get("{broot}.{fname}"):
+                    for sv in sets:
+                        val st = _og_type_of_expr(hir, source, f, w, sv, known, depth + 1)
+                        if st != "":
+                            return st
+                if val binit = w.init_of.get(broot):
+                    match binit.kind:
+                        case HirExprKind.Call(_, cargs, _):
+                            for ca in cargs:
+                                if ca.has_name and ca.name == fname:
+                                    val at = _og_type_of_expr(hir, source, f, w, ca.value, known, depth + 1)
+                                    if at != "":
+                                        return at
+                        case _: ()
+            return ""
+        case HirExprKind.Call(callee, args, _):
+            val cn = _og_callee_name(hir, source, callee)
+            if cn == "":
+                return ""
+            if _og_is_ctor(w, cn):
+                var inferred_tps: [text] = []
+                val field_prefix = cn + ".#field."
+                for ca in args:
+                    val arg_ty = _og_type_of_expr(hir, source, f, w, ca.value, known, depth + 1)
+                    if arg_ty == "":
+                        continue
+                    var fspec = ""
+                    if ca.has_name:
+                        val fi = _og_find(known, field_prefix + ca.name)
+                        if fi >= 0:
+                            fspec = known[fi].return_origin
+                    else:
+                        for entry in known:
+                            if entry.fn_name.starts_with(field_prefix) and entry.return_origin.starts_with("@"):
+                                fspec = entry.return_origin
+                                break
+                    if fspec.starts_with("@") and not fspec.starts_with("@p"):
+                        val tp_i = fspec.substring(1, fspec.byte_len()).to_int() ?? -1
+                        if tp_i >= 0:
+                            while inferred_tps.len() <= tp_i:
+                                inferred_tps.push("")
+                            if inferred_tps[tp_i] == "":
+                                inferred_tps[tp_i] = arg_ty
+                var non_empty: [text] = []
+                for it in inferred_tps:
+                    if it != "":
+                        non_empty.push(it)
+                if non_empty.len() > 0 and non_empty.len() == inferred_tps.len():
+                    return cn + "<" + non_empty.join(", ") + ">"
+                return cn
+            var call_arg_types: [text] = []
+            for ca in args:
+                call_arg_types.push(_og_type_of_expr(hir, source, f, w, ca.value, known, depth + 1))
+            val ri = _og_find(known, cn + ".#ret")
+            if ri >= 0 and known[ri].return_origin != "":
+                return _og_substitute_type(known[ri].return_origin, [], call_arg_types)
+            return ""
+        case HirExprKind.MethodCall(inner_recv, method, args, _):
+            val recv_ty = _og_type_of_expr(hir, source, f, w, inner_recv, known, depth + 1)
+            val recv_owner = _og_base_type(recv_ty)
+            val recv_args = _og_generic_args(recv_ty)
+            var call_arg_types: [text] = []
+            for ca in args:
+                call_arg_types.push(_og_type_of_expr(hir, source, f, w, ca.value, known, depth + 1))
+            var ri = -1
+            if recv_owner != "":
+                ri = _og_find(known, recv_owner + "." + method + ".#ret")
+            if ri < 0:
+                ri = _og_find(known, method + ".#ret")
+            if ri >= 0 and known[ri].return_origin != "":
+                return _og_substitute_type(known[ri].return_origin, recv_args, call_arg_types)
+            return ""
+        case HirExprKind.StaticCall(st, method, args, _):
+            val st_ty = _og_type_spec(hir, source, st)
+            val st_owner = _og_base_type(st_ty)
+            val st_args = _og_generic_args(st_ty)
+            var call_arg_types: [text] = []
+            for ca in args:
+                call_arg_types.push(_og_type_of_expr(hir, source, f, w, ca.value, known, depth + 1))
+            if st_owner != "":
+                val ri = _og_find(known, st_owner + "." + method + ".#ret")
+                if ri >= 0 and known[ri].return_origin != "":
+                    return _og_substitute_type(known[ri].return_origin, st_args, call_arg_types)
+            return st_ty
+        case _:
+            val sym = _og_sym(recv)
+            if sym < 0:
+                return ""
+            val root = _og_root_sym(w, sym)
+            val pi = _og_param_index(f, root)
+            if pi >= 0:
+                val tn = _og_type_spec(hir, source, f.params[pi].type_)
+                if tn != "":
+                    return tn
+                return _og_param_type_from_source(source, f, f.params[pi].name)
+            if val lts = w.let_type_of.get(root):
+                if lts != "":
+                    return lts
+            if val init = w.init_of.get(root):
+                return _og_type_of_expr(hir, source, f, w, init, known, depth + 1)
+            ""
+
+# Owner type of a method receiver (typed params, constructor locals, let annotations,
+# call results, aggregate fields, and generic containers). "" when unknown.
+fn _og_owner_of(hir: HirModule, source: text, f: HirFunction, w: _OgFnWalk, recv: HirExpr, known: [FnOriginSummary]) -> text:
+    _og_base_type(_og_type_of_expr(hir, source, f, w, recv, known, 0))
 
 # Owner-qualified summary first; the bare name only when the owner is unknown
 # or has no qualified entry.
@@ -413,7 +788,7 @@ fn _og_origin_of_value_step(hir: HirModule, source: text, table: HirOriginTable,
             var mvals: [HirExpr] = [receiver]
             for a in args:
                 mvals.push(a.value)
-            _og_call_origin(hir, source, table, f, w, _og_owner_of(hir, source, f, w, receiver), method, mvals, known)
+            _og_call_origin(hir, source, table, f, w, _og_owner_of(hir, source, f, w, receiver, known), method, mvals, known)
         case HirExprKind.StaticCall(st, method, args, _):
             _og_call_origin(hir, source, table, f, w, _og_type_name(hir, source, st), method, _og_vals(args), known)
         case _:
@@ -439,8 +814,8 @@ fn _og_origin_of_value_step(hir: HirModule, source: text, table: HirOriginTable,
             ""
 
 fn _og_summarise_fn(hir: HirModule, source: text, table: HirOriginTable, hir_fn_rets: Dict<text, text>, f: HirFunction, known: [FnOriginSummary], ctor_names: [text], name_is_shared: bool) -> FnOriginSummary:
-    var w = _OgFnWalk(copy_of: {}, init_of: {}, field_sets: {}, field_sets_by: {}, ctor_names: ctor_names, calls: [], depth: 0)
-    _og_walk_block(w, f.body)
+    var w = _OgFnWalk(copy_of: {}, init_of: {}, let_type_of: {}, field_sets: {}, field_sets_by: {}, ctor_names: ctor_names, calls: [], depth: 0)
+    _og_walk_block(hir, source, w, f.body)
     var origin = ""
     if not f.unsafe_caps.contains("ffi"):
         # The HIR table is keyed by bare name; a name shared by several owners
@@ -471,7 +846,7 @@ fn _og_summarise_fn(hir: HirModule, source: text, table: HirOriginTable, hir_fn_
                     cvals = _og_vals(args)
                 case HirExprKind.MethodCall(receiver, method, args, _):
                     cname = method
-                    cowner = _og_owner_of(hir, source, f, w, receiver)
+                    cowner = _og_owner_of(hir, source, f, w, receiver, known)
                     cvals = [receiver]
                     for a in args:
                         cvals.push(a.value)
@@ -523,11 +898,19 @@ pub fn origin_summary_of_source(source: text, imported: [OriginModuleSummary]) -
     var ctor_names: [text] = []
     var owner_of_fn: Dict<i64, text> = {}
     var owners_of_bare: Dict<text, [text]> = {}
+    var owner_tps: Dict<text, [text]> = {}
+    var meta_out: [FnOriginSummary] = []
     var out: [FnOriginSummary] = []
     # HirClass.methods is not populated by lowering, so a method's owner is the
     # class whose source span contains it.
     for c in hir.classes.values():
         ctor_names.push(c.name)
+        val c_tps = _og_type_params_from_decl(source, c.span, c.type_params)
+        owner_tps[c.name] = c_tps
+        for fld in _og_extract_decl_fields(hir, source, c.span, c.fields, c_tps):
+            val fe = FnOriginSummary(fn_name: c.name + ".#field." + fld.0, return_origin: fld.1, boundary_params: [])
+            known.push(fe)
+            meta_out.push(fe)
         for mf in fns:
             if mf.is_method and mf.span.start >= c.span.start and mf.span.start < c.span.end:
                 owner_of_fn[mf.symbol.id] = c.name
@@ -538,6 +921,12 @@ pub fn origin_summary_of_source(source: text, imported: [OriginModuleSummary]) -
                 owners_of_bare[mf.name] = prior
     for st in hir.structs.values():
         ctor_names.push(st.name)
+        val s_tps = _og_type_params_from_decl(source, st.span, st.type_params)
+        owner_tps[st.name] = s_tps
+        for fld in _og_extract_decl_fields(hir, source, st.span, st.fields, s_tps):
+            val fe = FnOriginSummary(fn_name: st.name + ".#field." + fld.0, return_origin: fld.1, boundary_params: [])
+            known.push(fe)
+            meta_out.push(fe)
         for mf in fns:
             if mf.is_method and mf.span.start >= st.span.start and mf.span.start < st.span.end:
                 owner_of_fn[mf.symbol.id] = st.name
@@ -546,17 +935,42 @@ pub fn origin_summary_of_source(source: text, imported: [OriginModuleSummary]) -
                     sprior = sp
                 sprior.push(st.name)
                 owners_of_bare[mf.name] = sprior
+    # Pre-seed nominal / type-param `.#ret` summaries into `known` before summarising
+    # bodies (and defer emitting them to the tail of `out` so positional `out[i]`
+    # expectations in existing tests stay untouched).
+    for f in fns:
+        val own_opt = owner_of_fn.get(f.symbol.id)
+        val o_tps = if val own_n = own_opt: owner_tps.get(own_n) ?? [] else: []
+        val rspec = _og_fn_return_type_spec(hir, source, f, o_tps)
+        if rspec != "":
+            if val own_n = own_opt:
+                val qret = FnOriginSummary(fn_name: own_n + "." + f.name + ".#ret", return_origin: rspec, boundary_params: [])
+                known.push(qret)
+                meta_out.push(qret)
+                var shared_ret = false
+                if val os = owners_of_bare.get(f.name):
+                    shared_ret = os.len() > 1
+                if not shared_ret:
+                    val bret = FnOriginSummary(fn_name: f.name + ".#ret", return_origin: rspec, boundary_params: [])
+                    known.push(bret)
+                    meta_out.push(bret)
+            else:
+                val fret = FnOriginSummary(fn_name: f.name + ".#ret", return_origin: rspec, boundary_params: [])
+                known.push(fret)
+                meta_out.push(fret)
     for k in known:
+        if k.fn_name.ends_with(".#ret"):
+            continue
         val dot = k.fn_name.find(".")
         if dot > 0:
             val on = k.fn_name.substring(0, dot)
-            if not ctor_names.contains(on):
+            if on != "" and _og_is_upper_char(on.substring(0, 1)) and not ctor_names.contains(on):
                 ctor_names.push(on)
     # Marker so importers learn this type is a constructor even with no methods.
     for cn in ctor_names:
         val mk = cn + ".#type"
         if _og_find(known, mk) < 0 and _og_find(out, mk) < 0:
-            out.push(FnOriginSummary(fn_name: mk, return_origin: "", boundary_params: []))
+            meta_out.push(FnOriginSummary(fn_name: mk, return_origin: "", boundary_params: []))
     for f in fns:
         if f.is_extern:
             var all: [i64] = []
@@ -583,6 +997,8 @@ pub fn origin_summary_of_source(source: text, imported: [OriginModuleSummary]) -
             else:
                 known.push(s)
                 out.push(s)
+    for me_item in meta_out:
+        out.push(me_item)
     out
 
 fn _og_memo_get(memo: OriginGraphMemo, path: text) -> text:
