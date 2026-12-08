@@ -183,6 +183,49 @@ impl Lowerer {
         }
     }
 
+    /// An imported impl block's methods as its declaring module emits them: its
+    /// own methods plus every non-abstract method of the implemented trait it
+    /// does not override (lowered there as `Type.method`, module_pass Pass 2).
+    /// The trait is looked up in the declaring file, then among the traits that
+    /// file imports. Borrowed unchanged when nothing is inherited.
+    fn impl_methods_with_inherited_defaults<'a>(
+        &self,
+        impl_block: &'a simple_parser::ast::ImplBlock,
+        items: &[Node],
+        declaration_file: &std::path::Path,
+    ) -> std::borrow::Cow<'a, [simple_parser::ast::FunctionDef]> {
+        let Some(trait_name) = impl_block.trait_name.as_deref() else {
+            return std::borrow::Cow::Borrowed(&impl_block.methods);
+        };
+        let own: std::collections::HashSet<&str> = impl_block.methods.iter().map(|m| m.name.as_str()).collect();
+        let imported_decl;
+        let trait_def = match items.iter().find_map(|item| match item {
+            Node::Trait(t) if t.name == trait_name => Some(t),
+            _ => None,
+        }) {
+            Some(local) => local,
+            None => match self.trait_declaration_in_file(trait_name, Some(declaration_file)) {
+                Some(decl) => {
+                    imported_decl = decl;
+                    &imported_decl.declaration
+                }
+                None => return std::borrow::Cow::Borrowed(&impl_block.methods),
+            },
+        };
+        let inherited: Vec<_> = trait_def
+            .methods
+            .iter()
+            .filter(|m| !m.is_abstract && !own.contains(m.name.as_str()))
+            .cloned()
+            .collect();
+        if inherited.is_empty() {
+            return std::borrow::Cow::Borrowed(&impl_block.methods);
+        }
+        let mut all = impl_block.methods.clone();
+        all.extend(inherited);
+        std::borrow::Cow::Owned(all)
+    }
+
     /// Field `= default`s of an IMPORTED struct/class as a constructing module
     /// may lower them. `register_struct`/`register_class` record the defaults
     /// verbatim, and an omitted field is lowered in the CONSTRUCTING module's
@@ -1307,18 +1350,33 @@ impl Lowerer {
                             .as_deref()
                             .is_some_and(|tn| self.should_import_symbol(tn, target));
                         if self.should_import_symbol(type_name, target) || import_for_trait {
-                            self.record_imported_method_defaults(type_name, &impl_block.methods, items, &own_consts);
+                            // The impl's module emits every inherited (non-overridden)
+                            // trait default body as `Type.method` (module_pass Pass 2),
+                            // so the importer must know their signatures like the
+                            // impl's own methods': without the row a default returning
+                            // `f64` was read in another module as a raw int word
+                            // (`p.code() as i64` printed the f64 bits). The symbol
+                            // binding itself is `imports.rs` `inherit_trait_defaults`.
+                            let methods = self.impl_methods_with_inherited_defaults(impl_block, items, declaration_file);
+                            self.record_imported_method_defaults(type_name, &methods, items, &own_consts);
                             let saved_scope = self.enter_impl_signature_scope(impl_block, type_name);
                             let loop_res: LowerResult<()> = (|| {
                                 self.register_imported_methods_param_types(
                                     type_name,
                                     None,
                                     &[],
-                                    &impl_block.methods,
+                                    &methods,
                                     &declared_aliases,
                                 );
-                                for method in &impl_block.methods {
-                                    let ret_ty = self.resolve_type_opt(&method.return_type)?;
+                                for (index, method) in methods.iter().enumerate() {
+                                    let ret_ty = match self.resolve_type_opt(&method.return_type) {
+                                        Ok(ty) => ty,
+                                        // An inherited default whose signature names a type
+                                        // only the trait's own file can see stays unknown
+                                        // here, as before; the impl's own methods still fail.
+                                        Err(_) if index >= impl_block.methods.len() => continue,
+                                        Err(err) => return Err(err),
+                                    };
                                     let method_full_name = format!("{}.{}", type_name, method.name);
                                     self.globals.insert(method_full_name.clone(), ret_ty);
                                     self.method_return_types.insert(method_full_name.clone(), ret_ty);

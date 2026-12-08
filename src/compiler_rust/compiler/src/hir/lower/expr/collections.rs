@@ -721,7 +721,9 @@ impl Lowerer {
                 // `class D: var n: i64 = 0; var m: i64 = 7` printed `n=3 m=3`
                 // under the JIT against `n=0 m=7` in the interpreter.
                 // A field with NO declared default still gets `Nil`, unchanged.
-                out.push(self.lower_expr(&default_expr, ctx)?);
+                let value = self.lower_expr(&default_expr, ctx)?;
+                let field_ty = trusted_field_types.as_ref().and_then(|t| t.get(field_index)).copied();
+                out.push(widen_int_default_for_float_field(field_ty, value));
             } else if let Some(default_expr) = global_defaults
                 .as_ref()
                 .and_then(|m| m.get(field_name.as_str()))
@@ -887,6 +889,31 @@ impl Lowerer {
             ty: result_ty,
         })
     }
+}
+
+/// A declared field `= default` of an integer type stored into a float field
+/// widens like any int -> float assignment. The raw int word used to be
+/// stored as f64 bits: `val B = 2` into `y: f64` read 0 when built in one
+/// module. (A float default of an integer field is rejected where it is
+/// declared, `reject_unsound_field_defaults`.)
+fn widen_int_default_for_float_field(field_ty: Option<TypeId>, value: HirExpr) -> HirExpr {
+    match field_ty {
+        Some(target @ (TypeId::F32 | TypeId::F64)) if is_integer_type(value.ty) => HirExpr {
+            kind: HirExprKind::Cast {
+                expr: Box::new(value),
+                target,
+            },
+            ty: target,
+        },
+        _ => value,
+    }
+}
+
+fn is_integer_type(ty: TypeId) -> bool {
+    matches!(
+        ty,
+        TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64 | TypeId::U8 | TypeId::U16 | TypeId::U32 | TypeId::U64
+    )
 }
 
 /// A field `= default` that references no name, so it lowers identically in

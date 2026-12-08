@@ -43,6 +43,8 @@ mod entry_closure_global_init_tests;
 mod coalesce_array_tests;
 #[cfg(test)]
 mod object_cache_slice_tests;
+#[cfg(test)]
+mod cross_module_value_tests;
 
 pub use config::*;
 pub use compiler::*;

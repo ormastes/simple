@@ -431,7 +431,68 @@ fn item_header_rows(prefix: &str, item: &simple_parser::ast::Node, rows: &mut Ve
                 ));
             }
         }
-        _ => {}
+        // No interface row: the import loader reads no declaration from these
+        // (`use`/`export` forms are followed by the re-export resolution, not by
+        // rows; the rest are statements or kinds the loader skips). Listed by
+        // name (no `_` arm) so a new Node kind fails to compile here until
+        // someone decides whether it needs a row, instead of silently getting
+        // none.
+        Node::InterfaceBinding(_)
+        | Node::Actor(_)
+        | Node::ClassAlias(_)
+        | Node::FunctionAlias(_)
+        | Node::Macro(_)
+        | Node::UnitFamily(_)
+        | Node::CompoundUnit(_)
+        | Node::HandlePool(_)
+        | Node::LiteralFunction(_)
+        | Node::DomainBlock(_)
+        | Node::ModDecl(_)
+        | Node::UseStmt(_)
+        | Node::MultiUse(_)
+        | Node::CommonUseStmt(_)
+        | Node::ExportUseStmt(_)
+        | Node::StructuredExportStmt(_)
+        | Node::AutoImportStmt(_)
+        | Node::RequiresCapabilities(_)
+        | Node::FriendDecl(_)
+        | Node::InternalExportDecl(_)
+        | Node::LayerDecl(_)
+        | Node::AopAdvice(_)
+        | Node::DiBinding(_)
+        | Node::InjectGraph(_)
+        | Node::SecurityPolicy(_)
+        | Node::SecurityGate(_)
+        | Node::SandboxPolicy(_)
+        | Node::CapabilityPolicy(_)
+        | Node::UiPolicy(_)
+        | Node::ArchitectureRule(_)
+        | Node::MockDecl(_)
+        | Node::Assignment(_)
+        | Node::Return(_)
+        | Node::If(_)
+        | Node::Match(_)
+        | Node::For(_)
+        | Node::While(_)
+        | Node::Loop(_)
+        | Node::Break(_)
+        | Node::Continue(_)
+        | Node::Pass(_)
+        | Node::Skip(_)
+        | Node::Defer(_)
+        | Node::ErrDefer(_)
+        | Node::Guard(_)
+        | Node::Assert(_)
+        | Node::Assume(_)
+        | Node::Admit(_)
+        | Node::ProofHint(_)
+        | Node::Calc(_)
+        | Node::Context(_)
+        | Node::With(_)
+        | Node::Expression(_)
+        | Node::LeanBlock(_)
+        | Node::InlineAsm(_)
+        | Node::Newtype(_) => {}
     }
 }
 fn has_concrete_body(body: &simple_parser::ast::Block) -> bool {
@@ -491,6 +552,45 @@ fn method_arity(method: &simple_parser::ast::FunctionDef) -> usize {
     let has_self = method.params.iter().any(|param| param.name == "self");
     let implicit_self = !has_self && (!method.is_static || crate::hir::block_uses_self(&method.body));
     method.params.len() + usize::from(implicit_self)
+}
+
+/// Default methods a type inherits from a trait it implements (an `impl Trait
+/// for Type` block, a struct trait header `struct T(Trait):`, or a `class T
+/// with Trait`). The owner's module lowers every non-overridden default body as
+/// its own `Type.method` (module_pass), so an importer must bind `Type.method`
+/// to `<owner prefix>__Type.method` like an own method. Without the row a
+/// cross-module `p.code()` bound to no definition and returned 3 (the nil
+/// tag) while the same call inside the owner's module returned the default's
+/// value. Only the qualified spelling is added: the bare method name already
+/// names the trait's own default symbol. A trait name declared more than once
+/// in the project is skipped (no unique default set to inherit).
+fn inherit_trait_defaults(
+    pending: Vec<(String, String, String, std::collections::HashSet<String>)>,
+    trait_default_methods: &std::collections::HashMap<String, Vec<Vec<(String, usize, Option<Vec<Option<simple_parser::ast::Expr>>>)>>>,
+    fn_arities: &mut std::collections::HashMap<String, usize>,
+    mangled_method_defaults: &mut std::collections::HashMap<String, Vec<Option<simple_parser::ast::Expr>>>,
+    raw_to_mangled: &mut std::collections::HashMap<String, Vec<String>>,
+) {
+    for (owner_prefix, type_name, trait_name, own_names) in pending {
+        let Some([defaults]) = trait_default_methods.get(&trait_name).map(Vec::as_slice) else {
+            continue;
+        };
+        for (bare, arity, param_defaults) in defaults {
+            if own_names.contains(bare) {
+                continue;
+            }
+            let raw = format!("{type_name}.{bare}");
+            let mangled = sanitize_mangled(format!("{owner_prefix}__{raw}"));
+            fn_arities.insert(mangled.clone(), *arity);
+            if let Some(param_defaults) = param_defaults {
+                mangled_method_defaults.entry(mangled.clone()).or_insert_with(|| param_defaults.clone());
+            }
+            let owners = raw_to_mangled.entry(raw).or_default();
+            if !owners.contains(&mangled) {
+                owners.push(mangled);
+            }
+        }
+    }
 }
 
 /// Try alternate name forms to resolve a call target through use_map/import_map.
@@ -743,6 +843,11 @@ pub(crate) fn build_import_map(
     // declaration in the project has been scanned (see the resolution below).
     let mut pending_class_with: Vec<(String, String, String, HashSet<String>)> = Vec::new();
     let mut trait_abstract_methods: HashMap<String, Vec<HashSet<String>>> = HashMap::new();
+    // Trait name -> one entry per declaration: its default-bodied methods as
+    // (bare name, arity, defaults). See `inherit_trait_defaults` below.
+    let mut trait_default_methods: HashMap<String, Vec<Vec<(String, usize, Option<Vec<Option<simple_parser::ast::Expr>>>)>>> = HashMap::new();
+    // (owner module prefix, type name, trait name, names the owner defines itself).
+    let mut pending_inherited_defaults: Vec<(String, String, String, HashSet<String>)> = Vec::new();
     let mut mixin_def_names: HashSet<String> = HashSet::new();
     let mut trait_method_names: HashSet<String> = HashSet::new();
     // Bare function name -> declared return type. This includes primitive
@@ -833,6 +938,7 @@ pub(crate) fn build_import_map(
         Impl {
             type_name: String,
             trait_name: Option<String>,
+            own_names: HashSet<String>,
             methods: Vec<CallableSummary>,
         },
         Extend {
@@ -1202,6 +1308,7 @@ pub(crate) fn build_import_map(
                             items.push(ItemSummary::Impl {
                                 type_name,
                                 trait_name: imp.trait_name.clone(),
+                                own_names: imp.methods.iter().map(|m| m.name.clone()).collect(),
                                 methods,
                             });
                         }
@@ -1376,6 +1483,8 @@ pub(crate) fn build_import_map(
                     methods,
                 } => {
                     if let Some(trait_name) = implements_trait {
+                        let own_names = methods.iter().map(|m| m.bare.clone()).collect();
+                        pending_inherited_defaults.push((prefix.clone(), name.clone(), trait_name.clone(), own_names));
                         pending_vtable_impls.push((prefix.clone(), name.clone(), trait_name));
                     }
                     raw_to_mangled.entry(name.clone()).or_default().push(type_mangled.clone());
@@ -1491,6 +1600,10 @@ pub(crate) fn build_import_map(
                 } => {
                     trait_def_names.insert(name.clone());
                     trait_method_names.extend(method_names);
+                    trait_default_methods
+                        .entry(name.clone())
+                        .or_default()
+                        .push(concrete_methods.iter().map(|c| (c.bare.clone(), c.arity, c.defaults.clone())).collect());
                     trait_abstract_methods.entry(name).or_default().push(abstract_methods);
                     for c in concrete_methods {
                         fn_arities.insert(c.mangled.clone(), c.arity);
@@ -1504,9 +1617,11 @@ pub(crate) fn build_import_map(
                 ItemSummary::Impl {
                     type_name,
                     trait_name,
+                    own_names,
                     methods,
                 } => {
                     if let Some(trait_name) = trait_name {
+                        pending_inherited_defaults.push((prefix.clone(), type_name.clone(), trait_name.clone(), own_names));
                         let implementations = trait_impls.entry(trait_name.clone()).or_default();
                         if !implementations.iter().any(|candidate| candidate == &type_name) {
                             implementations.push(type_name.clone());
@@ -1778,8 +1893,17 @@ pub(crate) fn build_import_map(
         if !implementations.iter().any(|candidate| candidate == &class_name) {
             implementations.push(class_name.clone());
         }
+        pending_inherited_defaults.push((class_prefix.clone(), class_name.clone(), trait_name.clone(), own_methods));
         pending_vtable_impls.push((class_prefix, class_name, trait_name));
     }
+
+    inherit_trait_defaults(
+        pending_inherited_defaults,
+        &trait_default_methods,
+        &mut fn_arities,
+        &mut mangled_method_defaults,
+        &mut raw_to_mangled,
+    );
 
     // Resolve trait-impl target ownership after every class/struct definition
     // has been scanned. Split `impl Trait for Type` files are common, so the

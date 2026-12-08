@@ -2012,6 +2012,73 @@ impl Lowerer {
         }
     }
 
+    /// Struct/class field `= default`s that no construction site can fill
+    /// correctly, rejected where they are DECLARED so every importer sees the
+    /// same verdict (a default is filled at the construction site, in another
+    /// module too):
+    /// - a default naming a module-level `var`: a mutable global is not a
+    ///   call-site constant, exactly as for a parameter default (a cold native
+    ///   build printed 1 across modules and 11 in one module for `var B = 11`);
+    /// - a float default of an integer field, directly or through a `val`/
+    ///   `const` of this file: float -> int is a type error for a parameter or
+    ///   return (owner decision 2026-11-24), and the slot got the raw f64 bits
+    ///   across modules and 0 in one module for `val B = 1.5`.
+    fn reject_unsound_field_defaults(ast_module: &Module) -> LowerResult<()> {
+        let mut mutable_globals: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut float_globals: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for item in &ast_module.items {
+            let (name, mutable, ty, value) = match item {
+                Node::Let(l) => match extract_pattern_name(&l.pattern) {
+                    Some(name) => (
+                        name,
+                        matches!(l.mutability, ast::Mutability::Mutable),
+                        l.ty.clone().or_else(|| extract_pattern_type(&l.pattern)),
+                        l.value.as_ref(),
+                    ),
+                    None => continue,
+                },
+                Node::Static(s) => (s.name.clone(), matches!(s.mutability, ast::Mutability::Mutable), s.ty.clone(), Some(&s.value)),
+                Node::Const(c) => (c.name.clone(), false, c.ty.clone(), Some(&c.value)),
+                _ => continue,
+            };
+            if mutable {
+                mutable_globals.insert(name);
+            } else if ty.as_ref().map_or_else(|| value.is_some_and(is_float_literal), is_float_type_name) {
+                float_globals.insert(name);
+            }
+        }
+        for item in &ast_module.items {
+            let (owner, fields) = match item {
+                Node::Struct(s) => (&s.name, &s.fields),
+                Node::Class(c) => (&c.name, &c.fields),
+                _ => continue,
+            };
+            for field in fields {
+                let Some(default) = &field.default else { continue };
+                if let Expr::Identifier(name) = default {
+                    if mutable_globals.contains(name) {
+                        return Err(LowerError::Unsupported(format!(
+                            "{LOWERING_TYPE_ERROR_TAG} field default `{owner}.{}` names the mutable global `{name}`; \
+                             a field default must be a call-site constant, declare `{name}` with `val`/`const`",
+                            field.name
+                        )));
+                    }
+                }
+                let float_default = is_float_literal(default)
+                    || matches!(default, Expr::Identifier(name) if float_globals.contains(name));
+                if float_default && is_int_type_name(&field.ty) {
+                    return Err(LowerError::Unsupported(format!(
+                        "{LOWERING_TYPE_ERROR_TAG} type mismatch: field default `{owner}.{}` is declared as `{}` but receives a float; \
+                         convert explicitly with `as` or use an integer default",
+                        field.name,
+                        type_display(&field.ty)
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn collect_type_names(ty: &ast::Type, out: &mut Vec<String>) {
         match ty {
             ast::Type::Simple(name) => out.push(name.clone()),
@@ -2652,6 +2719,7 @@ impl Lowerer {
         }
 
         self.refine_module_global_types(ast_module);
+        Self::reject_unsound_field_defaults(ast_module)?;
 
         // Second pass: lower function bodies and class/struct methods.
         // E1003-class type errors are collected (not propagated) so every
@@ -3038,6 +3106,7 @@ impl Lowerer {
         }
 
         self.refine_module_global_types(ast_module);
+        Self::reject_unsound_field_defaults(ast_module)?;
 
         // Second pass: lower function bodies. Same E1003 collection as
         // `lower_module_with_return_types` — see
@@ -3246,6 +3315,36 @@ fn extract_pattern_type(pattern: &simple_parser::Pattern) -> Option<simple_parse
     match pattern {
         Pattern::Typed { ty, .. } => Some(ty.clone()),
         _ => None,
+    }
+}
+
+/// A float literal, possibly negated (`1.5`, `-1.5`, `2.0f32`).
+fn is_float_literal(expr: &Expr) -> bool {
+    match expr {
+        Expr::Float(_) | Expr::TypedFloat(..) => true,
+        Expr::Unary { operand, .. } => is_float_literal(operand),
+        _ => false,
+    }
+}
+
+fn is_float_type_name(ty: &ast::Type) -> bool {
+    matches!(ty, ast::Type::Simple(name) if matches!(name.as_str(), "f32" | "f64" | "float"))
+}
+
+fn is_int_type_name(ty: &ast::Type) -> bool {
+    matches!(
+        ty,
+        ast::Type::Simple(name) if matches!(
+            name.as_str(),
+            "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "int" | "uint" | "isize" | "usize"
+        )
+    )
+}
+
+fn type_display(ty: &ast::Type) -> &str {
+    match ty {
+        ast::Type::Simple(name) => name.as_str(),
+        _ => "integer",
     }
 }
 
