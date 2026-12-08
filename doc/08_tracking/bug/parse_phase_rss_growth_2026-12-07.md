@@ -1,6 +1,6 @@
 # Parse phase adds 2.7 GB to a frontend child on the full CLI (2026-12-07)
 
-Status: OPEN, partly fixed. The input fact snapshots no longer keep their
+Status: OPEN, partly fixed (per-file parse scratch, 2026-12-08: see the last section; parse end growth 1956 -> 1759-1783 MiB at release `6c1f3b09299`). The input fact snapshots no longer keep their
 scratch (669 -> 37 MiB on the full CLI) and the aspect registry no longer
 rebuilds its path table for every file past its 1,024-path cap (parse end
 growth 2133 -> 1704 MiB, see "Loop growth is allocation" below). The per-file
@@ -440,3 +440,73 @@ established: this doc does not record the `SIMPLE_CACHE_SCOPE` lane or the envir
 (follow-up review, 2026-12-08). Both runs then fail the final link identically
 (`undefined symbol: rt_font_load_bytes`), which does not depend on this change.
 Parse growth on that closure: 683 -> 676 MiB at `parse:returned`.
+
+## Per-file parse scratch (2026-12-08)
+
+Items 1-4 of "What remains" (frontend side):
+
+- Registry module resets (`aspect_registry`, `effect_registry`,
+  `layer_eq_registry`, `rt_criticality_registry`) no longer rebuild their
+  claim containers when the path has no claim, and the aspect declaration
+  begin updates the path table in place when the path has no rows. That
+  includes a known path at the 1,024 cap: the old rebuild dropped it and
+  re-admitted it at 1,023 others, so it stays admitted with a pending state and
+  `aspect_declaration_bytes_v2` is recomputed the same way. While an owner
+  snapshot may hold the live containers (`*_owner_snapshot_v1` /
+  `*_owner_restore_v1` set an `*_owners_borrowed_v1` flag) every reset still
+  replaces the containers before any write.
+- The token interner takes a dictionary born in the running scope
+  (`core_token_text_intern_begin_source`, from `lex_init_with_path`).
+- The streaming surface loop releases the representation frames
+  (`representation_parser_release_frames_v1`) and the flat declaration pools'
+  contents (`decl_pools_release_parse_scratch_v1`) inside the scope, before
+  the owner promotion.
+
+`rt_transient_heap_promote` walks persistent arrays and dicts, so a
+scope-born value written into a process-lived container is kept by the next
+promotion.
+
+Probes (seed `c688899df5f4d1b1` native build):
+- `test/02_integration/compiler/parse_scope_scratch_alloc_probe.spl`: release
+  `5af46195328` `FAIL reason=aux-bytes-grew files=64 kept_aux=7627264 ...
+  released_aux=7988224 released_objects=68610`; fix `PASS files=64
+  kept_aux=4187904 kept_objects=67330 released_aux=1188864 released_objects=13570`.
+- `test/02_integration/compiler/aspect_registry_path_cap_alloc_probe.spl`:
+  release `5af46195328` `FAIL reason=aux-bytes-grew-1015808-over-256-begins`;
+  fix `PASS ... known_aux_grown=0 known_objects_grown=258`. It now also checks
+  that claims declared inside a scope into the process-lived containers survive
+  64 churn scopes (aspect and effect registries), that a re-parse drops only
+  its own claim, and that a reset under a borrowed snapshot leaves the snapshot
+  unchanged. With the borrowed flag ignored it fails
+  `reason=borrow-snapshot-claims-mutated`.
+- Value specs: `test/01_unit/compiler/frontend/aspect_declaration_inventory_v2_spec.spl`
+  (19 of 19), `test/01_unit/compiler/frontend/parse_scratch_scope_owner_spec.spl` (2 of 2).
+
+Equivalence on the full CLI (probe stage2 `93fff7121366d9d8`, not committed):
+every aspect begin replays the old rebuild into locals and compares rows kept,
+path count, byte sum, flags and every other path's state:
+`[tmp-aspect-check] checked=4352 bad=0 known=28 borrowed=0 had_rows=0
+paths=1024 bytes=189239 overflow=true`, no line with `bad` above 0. 28 begins
+were for a known path (the in-place cap path runs); no begin was borrowed and
+no path had rows, so those branches are covered by the probe only.
+
+Full CLI, MIR shard 0, seed `c688899df5f4d1b1`, pin tree `5af46195328`, run in
+the order base, fix, fix, base, one at a time, `swap_kib=0` on every line.
+Base stage2 `4623a1b3cae562d3` (release `6c1f3b09299`), fix stage2
+`a2d586db160e1ffb` (same tree plus the change). RSS growth over
+`phase2:parse:start`, MiB:
+
+| mark | base B3 | fix F3 | fix F4 | base B4 |
+|---|---|---|---|---|
+| `surface:loop:done` | 1097 | 842 | 828 | 1097 |
+| `registry:freeze:done` (highest) | 2775 | 2515 | 2502 | 2775 |
+| `registry:done` | 1960 | 1763 | 1754 | 1960 |
+| `parse:returned` (end) | 1956 | 1759 | 1783 | 1956 |
+
+The base fails the 240 KiB/row end budget on its own (1956 > 1803 MiB): at
+`6c1f3b09299` the step from `loop:done` to `registry:done` is 864 MiB, against
+601 in the path-cap fix run on `099747a0c47`; the loop itself matches (1097
+against 1098). What owns that step's growth is not attributed. The fix takes
+the end to 1759-1783 MiB (PASS, 20 MiB under the budget) and the highest mark
+to 2502-2515. The high budget goes down from 390 to 360 KiB/row (2657 MiB);
+the end budget stays at 240. Target 220 (1660 MiB) is not reached.
