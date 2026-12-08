@@ -8,6 +8,7 @@ use app.pkg.tools_gh.{
     TOOLS_INSTALL_RECEIPT_FILE,
     TOOLS_INSTALL_RECEIPT_SCHEMA,
     ToolsInstallRequest,
+    ToolsInstallResult,
     compare_tools_tags,
     compute_file_sha256,
     default_plugins_install_dir,
@@ -47,7 +48,28 @@ fn _is_err<T, E>(r: Result<T, E>) -> bool:
         case Ok(_): false
         case Err(_): true
 
-fn _unwrap<T>(r: Result<T, text>) -> T:
+fn _unwrap_text(r: Result<text, text>) -> text:
+    match r:
+        case Ok(v): v
+        case Err(msg):
+            fail(msg)
+            ""
+
+fn _unwrap_triple(r: Result<(text, text, text), text>) -> (text, text, text):
+    match r:
+        case Ok(v): v
+        case Err(msg):
+            fail(msg)
+            ("", "", "")
+
+fn _unwrap_entries(r: Result<[GithubToolsReleaseEntry], text>) -> [GithubToolsReleaseEntry]:
+    match r:
+        case Ok(v): v
+        case Err(msg):
+            fail(msg)
+            []
+
+fn _unwrap_install(r: Result<ToolsInstallResult, text>) -> ToolsInstallResult:
     match r:
         case Ok(v): v
         case Err(msg):
@@ -64,15 +86,15 @@ fn _make_test_archive(root: text, ver: text, platform: text, bundle: text) -> (t
     file_write(src_dir + "/bin/simple_test_runner", "#!/bin/sh\necho runner-ok\n")
     file_write(src_dir + "/bin/simple_mcp_server", "#!/bin/sh\necho mcp-ok\n")
     file_write(src_dir + "/lib/libsimple_editor.a", "!<arch>\n")
-    val runner_sha = _unwrap(compute_file_sha256(src_dir + "/bin/simple_test_runner"))
+    val runner_sha = _unwrap_text(compute_file_sha256(src_dir + "/bin/simple_test_runner"))
     file_write(src_dir + "/bin/simple_test_runner.sha256", "{runner_sha}  simple_test_runner\n")
-    val editor_lib_sha = _unwrap(compute_file_sha256(src_dir + "/lib/libsimple_editor.a"))
+    val editor_lib_sha = _unwrap_text(compute_file_sha256(src_dir + "/lib/libsimple_editor.a"))
     file_write(src_dir + "/lib/libsimple_editor.a.sha256", "{editor_lib_sha}  libsimple_editor.a\n")
     val archive_name = "{folder_name}.tar.gz"
     val archive_path = root + "/" + archive_name
     val (_, _, rc) = process_run("tar", ["-czf", archive_path, "-C", root + "/src", folder_name])
     expect(rc).to_equal(0)
-    val archive_sha = _unwrap(compute_file_sha256(archive_path))
+    val archive_sha = _unwrap_text(compute_file_sha256(archive_path))
     val sha_path = archive_path + ".sha256"
     file_write(sha_path, "{archive_sha}  {archive_name}\n")
     (archive_path, sha_path, archive_sha)
@@ -105,9 +127,9 @@ describe "Package Manager GitHub Tools Downloader (app.pkg.tools_gh)":
 
         expect(_is_ok(validate_tools_bundle("tools"))).to_equal(true)
         expect(_is_ok(validate_tools_bundle("mcp"))).to_equal(true)
-        expect(_unwrap(validate_tools_bundle("backends"))).to_equal("backends")
-        expect(_unwrap(validate_tools_bundle("plugin"))).to_equal("backends")
-        expect(_unwrap(validate_tools_bundle("plugins"))).to_equal("backends")
+        expect(_unwrap_text(validate_tools_bundle("backends"))).to_equal("backends")
+        expect(_unwrap_text(validate_tools_bundle("plugin"))).to_equal("backends")
+        expect(_unwrap_text(validate_tools_bundle("plugins"))).to_equal("backends")
         expect(_is_err(validate_tools_bundle("other"))).to_equal(true)
 
         expect(_is_ok(validate_tools_variant("release"))).to_equal(true)
@@ -142,7 +164,7 @@ describe "Package Manager GitHub Tools Downloader (app.pkg.tools_gh)":
             .to_equal(["simple_mcp_server", "simple_lsp_mcp_server", "serial_mcp", "t32_mcp", "t32_lsp_mcp"])
 
         val url = tools_github_download_url("ormastes/simple", "tools-1.0.0-rc.77", "simple-tools-1.0.0-rc.77-linux-x86_64.tar.gz")
-        expect(_unwrap(url)).to_equal("https://github.com/ormastes/simple/releases/download/tools-1.0.0-rc.77/simple-tools-1.0.0-rc.77-linux-x86_64.tar.gz")
+        expect(_unwrap_text(url)).to_equal("https://github.com/ormastes/simple/releases/download/tools-1.0.0-rc.77/simple-tools-1.0.0-rc.77-linux-x86_64.tar.gz")
 
         expect(platform_from_host_triple("aarch64-unknown-linux-gnu")).to_equal("linux-aarch64")
         expect(platform_from_host_triple("x86_64-pc-windows-msvc")).to_equal("windows-x86_64-msvc")
@@ -165,21 +187,21 @@ describe "Package Manager GitHub Tools Downloader (app.pkg.tools_gh)":
                 published_at: "2026-12-07T00:00:00Z",
                 assets: ["simple-tools-1.0.0-rc.77-linux-x86_64.tar.gz", "simple-tools-1.0.0-rc.77-windows-x86_64-msvc.tar.gz"])
         ]
-        val picked_arm = _unwrap(select_tools_release_from_entries(entries, "", "", "tools", "linux-aarch64", "release", SpmPrereleaseModeV1.Allow))
+        val picked_arm = _unwrap_triple(select_tools_release_from_entries(entries, "", "", "tools", "linux-aarch64", "release", SpmPrereleaseModeV1.Allow))
         expect(picked_arm.0).to_equal("tools-1.0.0-rc.76")
         expect(picked_arm.2).to_equal("simple-tools-1.0.0-rc.76-linux-aarch64.tar.gz")
 
-        val picked_x64 = _unwrap(select_tools_release_from_entries(entries, "", "", "tools", "linux-x86_64", "release", SpmPrereleaseModeV1.Allow))
+        val picked_x64 = _unwrap_triple(select_tools_release_from_entries(entries, "", "", "tools", "linux-x86_64", "release", SpmPrereleaseModeV1.Allow))
         expect(picked_x64.0).to_equal("tools-1.0.0-rc.77")
 
-        val picked_win_fallback = _unwrap(select_tools_release_from_entries(entries, "", "", "tools", "windows-x86_64", "release", SpmPrereleaseModeV1.Allow))
+        val picked_win_fallback = _unwrap_triple(select_tools_release_from_entries(entries, "", "", "tools", "windows-x86_64", "release", SpmPrereleaseModeV1.Allow))
         expect(picked_win_fallback.0).to_equal("tools-1.0.0-rc.77")
         expect(picked_win_fallback.2).to_equal("simple-tools-1.0.0-rc.77-windows-x86_64-msvc.tar.gz")
 
     it "parses sha256 sidecars strictly and rejects path traversal in tar listings":
         val digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-        expect(_unwrap(parse_sha256_sidecar("{digest}  simple-tools.tar.gz\n", "simple-tools.tar.gz"))).to_equal(digest)
-        expect(_unwrap(parse_sha256_sidecar("{digest} *simple-tools.tar.gz\n", "simple-tools.tar.gz"))).to_equal(digest)
+        expect(_unwrap_text(parse_sha256_sidecar("{digest}  simple-tools.tar.gz\n", "simple-tools.tar.gz"))).to_equal(digest)
+        expect(_unwrap_text(parse_sha256_sidecar("{digest} *simple-tools.tar.gz\n", "simple-tools.tar.gz"))).to_equal(digest)
         expect(_is_err(parse_sha256_sidecar("{digest}  wrong.tar.gz\n", "simple-tools.tar.gz"))).to_equal(true)
         expect(_is_err(parse_sha256_sidecar("not-a-hash  simple-tools.tar.gz\n", "simple-tools.tar.gz"))).to_equal(true)
 
@@ -190,7 +212,7 @@ describe "Package Manager GitHub Tools Downloader (app.pkg.tools_gh)":
 
     it "installs verified tools from archive, writes SDN receipt, filters tool selection, and fails closed on bad SHA-256":
         dir_create_all("build/test-tmp")
-        val tmp = _unwrap(secure_temp_dir("build/test-tmp", "tools-gh-spec-"))
+        val tmp = _unwrap_text(secure_temp_dir("build/test-tmp", "tools-gh-spec-"))
         val (archive_path, sha_path, archive_sha) = _make_test_archive(tmp, "1.0.0-rc.77", "linux-aarch64", "tools")
 
         # 1. Tampered SHA-256 must fail closed
@@ -209,7 +231,7 @@ describe "Package Manager GitHub Tools Downloader (app.pkg.tools_gh)":
 
         # 2. Full install verifies SHA-256, extracts bin/ and lib/, writes receipt
         val install_dir = tmp + "/install-full/bin"
-        val ok_res = _unwrap(download_and_install_github_tools(ToolsInstallRequest(
+        val ok_res = _unwrap_install(download_and_install_github_tools(ToolsInstallRequest(
             repo: "ormastes/simple", tag: "tools-1.0.0-rc.77", version: "", bundle: "tools",
             platform: "linux-aarch64", variant: "release", tool_names: [],
             install_dir: install_dir, cache_dir: tmp + "/cache", github_cli: "",
@@ -224,14 +246,14 @@ describe "Package Manager GitHub Tools Downloader (app.pkg.tools_gh)":
         expect(file_exists(tmp + "/install-full/lib/libsimple_editor.a")).to_equal(true)
         expect(file_exists(install_dir + "/" + TOOLS_INSTALL_RECEIPT_FILE)).to_equal(true)
 
-        val receipt = _unwrap(read_tools_install_receipt_text(install_dir))
+        val receipt = _unwrap_text(read_tools_install_receipt_text(install_dir))
         expect(receipt).to_contain(TOOLS_INSTALL_RECEIPT_SCHEMA)
         expect(receipt).to_contain("tools-1.0.0-rc.77")
         expect(receipt).to_contain(archive_sha)
 
         # 3. Single-tool filter installs only the requested binary
         val single_dir = tmp + "/install-single"
-        val single_res = _unwrap(download_and_install_github_tools(ToolsInstallRequest(
+        val single_res = _unwrap_install(download_and_install_github_tools(ToolsInstallRequest(
             repo: "ormastes/simple", tag: "tools-1.0.0-rc.77", version: "", bundle: "tools",
             platform: "linux-aarch64", variant: "release", tool_names: ["simple_test_runner"],
             install_dir: single_dir, cache_dir: tmp + "/cache", github_cli: "",
@@ -244,7 +266,7 @@ describe "Package Manager GitHub Tools Downloader (app.pkg.tools_gh)":
 
         # 3b. Single static-lib filter installs requested archive into sibling lib/ dir
         val lib_bin_dir = tmp + "/install-lib/bin"
-        val lib_res = _unwrap(download_and_install_github_tools(ToolsInstallRequest(
+        val lib_res = _unwrap_install(download_and_install_github_tools(ToolsInstallRequest(
             repo: "ormastes/simple", tag: "tools-1.0.0-rc.77", version: "", bundle: "tools",
             platform: "linux-aarch64", variant: "release", tool_names: ["libsimple_editor"],
             install_dir: lib_bin_dir, cache_dir: tmp + "/cache", github_cli: "",
@@ -257,7 +279,7 @@ describe "Package Manager GitHub Tools Downloader (app.pkg.tools_gh)":
 
         # 4. Dry-run with explicit tag makes zero disk changes
         val dry_dir = tmp + "/install-dry"
-        val dry_res = _unwrap(download_and_install_github_tools(ToolsInstallRequest(
+        val dry_res = _unwrap_install(download_and_install_github_tools(ToolsInstallRequest(
             repo: "ormastes/simple", tag: "tools-1.0.0-rc.77", version: "", bundle: "tools",
             platform: "linux-aarch64", variant: "release", tool_names: [],
             install_dir: dry_dir, cache_dir: tmp + "/cache", github_cli: "",
@@ -273,16 +295,16 @@ describe "Package Manager GitHub Tools Downloader (app.pkg.tools_gh)":
         dir_create_all(cs_root + "/bin")
         file_write(cs_root + "/LICENSE", "MIT\n")
         file_write(cs_root + "/bin/cs", "#!/bin/sh\necho cs-ok\n")
-        val cs_sha = _unwrap(compute_file_sha256(cs_root + "/bin/cs"))
+        val cs_sha = _unwrap_text(compute_file_sha256(cs_root + "/bin/cs"))
         file_write(cs_root + "/bin/cs.sha256", "{cs_sha}  cs\n")
         val cs_tar = tmp + "/simple-tools-cs-only.tar.gz"
         val (_, _, cs_tar_rc) = process_run("tar", ["-czf", cs_tar, "-C", tmp + "/cs-src", "simple-tools-1.0.0-rc.77-linux-aarch64"])
         expect(cs_tar_rc).to_equal(0)
-        val cs_tar_sha = _unwrap(compute_file_sha256(cs_tar))
+        val cs_tar_sha = _unwrap_text(compute_file_sha256(cs_tar))
         val cs_tar_sha_file = cs_tar + ".sha256"
         file_write(cs_tar_sha_file, "{cs_tar_sha}  simple-tools-cs-only.tar.gz\n")
         val cs_install_dir = tmp + "/install-cs-alias/bin"
-        val alias_res = _unwrap(download_and_install_github_tools(ToolsInstallRequest(
+        val alias_res = _unwrap_install(download_and_install_github_tools(ToolsInstallRequest(
             repo: "ormastes/simple", tag: "tools-1.0.0-rc.77", version: "", bundle: "tools",
             platform: "linux-aarch64", variant: "release", tool_names: ["caret-suite"],
             install_dir: cs_install_dir, cache_dir: tmp + "/cache", github_cli: "",
@@ -297,7 +319,7 @@ describe "Package Manager GitHub Tools Downloader (app.pkg.tools_gh)":
 
     it "queries and downloads tools end-to-end via an explicit GitHub CLI mock":
         dir_create_all("build/test-tmp")
-        val tmp = _unwrap(secure_temp_dir("build/test-tmp", "tools-gh-mock-"))
+        val tmp = _unwrap_text(secure_temp_dir("build/test-tmp", "tools-gh-mock-"))
         val (archive_path, sha_path, archive_sha) = _make_test_archive(tmp, "1.0.0-rc.77", "linux-aarch64", "tools")
         var mock_gh = ""
         if detect_os() == "windows":
@@ -369,15 +391,15 @@ describe "Package Manager GitHub Tools Downloader (app.pkg.tools_gh)":
             val (_, _, chmod_rc) = process_run("chmod", ["+x", mock_gh])
             expect(chmod_rc).to_equal(0)
 
-        val listed = _unwrap(list_github_tools_releases("ormastes/simple", 10, mock_gh, "tools", SpmPrereleaseModeV1.Allow))
+        val listed = _unwrap_entries(list_github_tools_releases("ormastes/simple", 10, mock_gh, "tools", SpmPrereleaseModeV1.Allow))
         expect(listed.len()).to_equal(1)
         expect(listed[0].tag).to_equal("tools-1.0.0-rc.77")
 
-        val listed_default = _unwrap(list_github_tools_releases("ormastes/simple", 10, mock_gh, "tools", SpmPrereleaseModeV1.Disallow))
+        val listed_default = _unwrap_entries(list_github_tools_releases("ormastes/simple", 10, mock_gh, "tools", SpmPrereleaseModeV1.Disallow))
         expect(listed_default.len()).to_equal(0)
 
         val install_dir = tmp + "/gh-installed"
-        val res = _unwrap(download_and_install_github_tools(ToolsInstallRequest(
+        val res = _unwrap_install(download_and_install_github_tools(ToolsInstallRequest(
             repo: "ormastes/simple", tag: "", version: "", bundle: "tools",
             platform: "linux-aarch64", variant: "release", tool_names: [],
             install_dir: install_dir, cache_dir: tmp + "/gh-cache", github_cli: mock_gh,
@@ -407,13 +429,13 @@ describe "Package Manager GitHub Tools Downloader (app.pkg.tools_gh)":
                 published_at: "2026-12-07T01:00:00Z",
                 assets: ["simple-backends-1.0.0-rc.80-linux-x86_64.tar.gz"])
         ]
-        val picked = _unwrap(select_tools_release_from_entries(backend_entries, "", "", "plugin", "linux-x86_64", "release", SpmPrereleaseModeV1.Allow))
+        val picked = _unwrap_triple(select_tools_release_from_entries(backend_entries, "", "", "plugin", "linux-x86_64", "release", SpmPrereleaseModeV1.Allow))
         expect(picked.0).to_equal("rc-1.0.0-rc.80")
         expect(picked.2).to_equal("simple-backends-1.0.0-rc.80-linux-x86_64.tar.gz")
         expect(default_plugins_install_dir()).to_end_with("simple/plugins")
 
         dir_create_all("build/test-tmp")
-        val tmp = _unwrap(secure_temp_dir("build/test-tmp", "backends-gh-spec-"))
+        val tmp = _unwrap_text(secure_temp_dir("build/test-tmp", "backends-gh-spec-"))
         val src_dir = tmp + "/src/simple-backends-1.0.0-rc.80-linux-x86_64"
         dir_create_all(src_dir + "/lib")
         file_write(src_dir + "/LICENSE", "MIT\n")
@@ -422,12 +444,12 @@ describe "Package Manager GitHub Tools Downloader (app.pkg.tools_gh)":
         val archive_path = tmp + "/" + archive_name
         val (_, _, rc) = process_run("tar", ["-czf", archive_path, "-C", tmp + "/src", "simple-backends-1.0.0-rc.80-linux-x86_64"])
         expect(rc).to_equal(0)
-        val archive_sha = _unwrap(compute_file_sha256(archive_path))
+        val archive_sha = _unwrap_text(compute_file_sha256(archive_path))
         val sha_path = archive_path + ".sha256"
         file_write(sha_path, "{archive_sha}  {archive_name}\n")
 
         val plugin_dir = tmp + "/plugins"
-        val res = _unwrap(download_and_install_github_tools(ToolsInstallRequest(
+        val res = _unwrap_install(download_and_install_github_tools(ToolsInstallRequest(
             repo: "ormastes/simple", tag: "rc-1.0.0-rc.80", version: "", bundle: "plugin",
             platform: "linux-x86_64", variant: "release", tool_names: [],
             install_dir: plugin_dir, cache_dir: tmp + "/cache", github_cli: "",
@@ -454,7 +476,7 @@ describe "Package Manager GitHub Tools Downloader (app.pkg.tools_gh)":
                 published_at: "2026-12-01T00:00:00Z",
                 assets: ["simple-tools-1.0.0-linux-x86_64.tar.gz"])
         ]
-        val picked_stable = _unwrap(select_tools_release_from_entries(mixed_entries, "", "", "tools", "linux-x86_64", "release", SpmPrereleaseModeV1.Disallow))
+        val picked_stable = _unwrap_triple(select_tools_release_from_entries(mixed_entries, "", "", "tools", "linux-x86_64", "release", SpmPrereleaseModeV1.Disallow))
         expect(picked_stable.0).to_equal("tools-v1.0.0")
 
         val blocked_tag = select_tools_release_from_entries(mixed_entries, "tools-2.0.0-rc.1", "", "tools", "linux-x86_64", "release", SpmPrereleaseModeV1.Disallow)
