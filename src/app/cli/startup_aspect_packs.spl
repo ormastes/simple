@@ -53,8 +53,24 @@ use std.common.aspect_pack.{apk_loader_new, apk_loader_register_pack,
     apk_validate_pack_directory_v1, APK_FLAG_ASPECT_PACK}
 use compiler.loader.aspect_pack_io.{pack_read_range, pack_file_size,
     APKIO_MAX_RANGE_BYTES}
+use compiler.loader.aspect_pack_section.{
+    smf_validate_optional_aspect_pack, smf_validate_optional_aspect_pack_with_digest,
+    smf_register_validated_aspect_pack
+}
+use compiler.backend.linker.smf_reader_memory.{SmfReaderMemory}
+use std.common.crypto.sha256.{sha256_u8_hex}
+use std.nogc_sync_mut.io.file_ops.{
+    file_is_regular_no_follow, file_read_regular_no_follow_bounded
+}
+use std.nogc_sync_mut.io.read_only_file_view.{
+    ReadOnlyFileViewErrorV1, read_only_file_view_open_v1,
+    read_only_file_view_close_v1
+}
+use std.common.io.file_read_policy.{FileReadPolicyV1}
+use std.nogc_sync_mut.path.{dirname, basename}
 use app.io.env_ops.{env_get}
-use std.io_runtime.{platform_name}
+use app.io.cli_ops.{_cli_eprint}
+use std.io_runtime.{file_exists, platform_name}
 
 """Environment variable naming the aspect packs to load at startup.
 Value is a PATH-style list of pack file paths (`:` on Unix, `;` on Windows)."""
@@ -92,12 +108,86 @@ fn startup_aspect_pack_paths_for_platform(spec: text, windows: bool) -> [text]:
 fn startup_aspect_pack_paths(spec: text) -> [text]:
     startup_aspect_pack_paths_for_platform(spec, platform_name() == "windows")
 
+fn _startup_unquote_sdn(raw: text) -> text:
+    val s = raw.trim()
+    if s.byte_len() >= 2 and s.starts_with("\"") and s.ends_with("\""):
+        return s.substring(1, s.byte_len() - 1)
+    s
+
+fn _startup_sidecar_is_symlink_or_non_regular(sidecar: text) -> bool:
+    if file_exists(sidecar) and not file_is_regular_no_follow(sidecar):
+        return true
+    val parent_raw = dirname(sidecar)
+    val parent = if parent_raw == "": "." else: parent_raw
+    val leaf = basename(sidecar)
+    match read_only_file_view_open_v1(parent, leaf, "sidecar", FileReadPolicyV1.buffered):
+        case Ok(view):
+            val _c = read_only_file_view_close_v1(view)
+            false
+        case Err(err):
+            err == ReadOnlyFileViewErrorV1.symlink_or_non_regular
+
+fn startup_verify_aspect_pack_sidecar_v1(path: text, bytes: [u8]) -> Result<text, text>:
+    """Verify `.lib.sdn` receipt SHA-256 before opening/registering an aspect pack."""
+    val sidecar = "{path}.lib.sdn"
+    val require_sidecar = (env_get("SIMPLE_ASPECT_PACKS_REQUIRE_SIDECAR") ?? "") == "1"
+    if _startup_sidecar_is_symlink_or_non_regular(sidecar):
+        return Err("aspect pack receipt is a symlink or non-regular file: {sidecar}")
+    if not file_exists(sidecar):
+        if require_sidecar:
+            return Err("aspect pack {path} requires a .lib.sdn receipt")
+        return Ok("")
+    if not file_is_regular_no_follow(sidecar):
+        return Err("aspect pack receipt is a symlink or non-regular file: {sidecar}")
+    val text_res = file_read_regular_no_follow_bounded(sidecar, 65536)
+    val sdn_text = match text_res:
+        case Ok(t): t
+        case Err(err): return Err("unreadable aspect pack receipt {sidecar}: {err}")
+    var schema = ""
+    var status = ""
+    var expected_sha256 = ""
+    var auto_count: i64 = -1
+    for line in sdn_text.split("\n"):
+        val trimmed = line.trim()
+        if trimmed == "" or trimmed.starts_with("#"):
+            continue
+        val colon = trimmed.index_of(":")
+        if colon <= 0:
+            continue
+        val k = trimmed.substring(0, colon).trim()
+        val v = _startup_unquote_sdn(trimmed.substring(colon + 1))
+        match k:
+            case "schema": schema = v
+            case "status": status = v
+            case "pack_sha256": expected_sha256 = v
+            case "automatic_pack_count": auto_count = v.to_i64() ?? -1
+            case _: ()
+    if schema != "" and schema != "simple.aspect-pack-receipt/v1":
+        return Err("aspect pack receipt {sidecar} has unsupported schema: {schema}")
+    if status == "no-aspects-declared" or auto_count == 0:
+        return Err("aspect pack receipt {sidecar} declares zero aspects and cannot be loaded as a pack")
+    if expected_sha256.len() != 64:
+        return Err("aspect pack receipt {sidecar} missing valid pack_sha256")
+    val actual = sha256_u8_hex(bytes)
+    if actual != expected_sha256:
+        return Err("aspect pack {path} SHA-256 mismatch against {sidecar}: expected {expected_sha256}, got {actual}")
+    Ok(expected_sha256)
+
+fn _startup_bytes_has_smfapk_magic(bytes: [u8]) -> bool:
+    bytes.len() >= 8 and
+        bytes[0] == 83u8 and bytes[1] == 77u8 and bytes[2] == 70u8 and bytes[3] == 65u8 and
+        bytes[4] == 80u8 and bytes[5] == 75u8 and bytes[6] == 49u8 and bytes[7] == 0u8
+
 """Read one pack file whole and register it with `ld`.
 
-Returns "" on success, or a human-readable reason. The read goes through
-aspect_pack_io's positioned read, which refuses a short read rather than
-handing back a truncated pack."""
+Returns "" on success, or a human-readable reason. Refuses symlinks, verifies
+any `.lib.sdn` sidecar SHA-256 before parsing, and validates both `SMFAPK1`
+containers and standalone `.aspect_pack` SMF images."""
 fn startup_register_aspect_pack(ld: i64, path: text) -> text:
+    if not file_exists(path):
+        return "aspect pack not found or empty: {path}"
+    if not file_is_regular_no_follow(path):
+        return "aspect pack symlink or non-regular file rejected: {path}"
     val size = pack_file_size(path)
     if size <= 0:
         return "aspect pack not found or empty: {path}"
@@ -106,6 +196,27 @@ fn startup_register_aspect_pack(ld: i64, path: text) -> text:
     val bytes = pack_read_range(path, 0, size)
     if bytes.len() != size:
         return "aspect pack {path}: short read ({bytes.len()} of {size} bytes)"
+    val expected_sha256 = match startup_verify_aspect_pack_sidecar_v1(path, bytes):
+        case Ok(h): h
+        case Err(msg): return msg
+    if not _startup_bytes_has_smfapk_magic(bytes):
+        if path.ends_with(".smf") or path.ends_with(".aspect_pack.smf"):
+            match SmfReaderMemory.from_data(bytes):
+                case Ok(reader):
+                    val cand_res = if expected_sha256 != "":
+                        smf_validate_optional_aspect_pack_with_digest(reader, expected_sha256)
+                    else:
+                        smf_validate_optional_aspect_pack(reader)
+                    match cand_res:
+                        case Err(smf_err):
+                            return "aspect pack {path} SMF validation failed: {smf_err}"
+                        case Ok(candidate):
+                            if not candidate.present:
+                                return "aspect pack {path} SMF has no .aspect_pack section"
+                            match smf_register_validated_aspect_pack(ld, path, candidate):
+                                case Err(reg_err): return reg_err
+                                case Ok(_): return ""
+                case Err(_): ()
     # Validate the container BEFORE registering it: apk_loader_register_pack
     # deliberately does not open or validate, so without this a garbage file
     # would register happily and only fail much later, at facet-load time.
@@ -174,6 +285,6 @@ fn apply_startup_aspect_packs() -> i64:
         return 0
     val result = startup_load_aspect_packs(spec)
     if result.exit_code != 0:
-        print "ERROR: {STARTUP_ASPECT_PACK_ENV}: {result.error}"
+        _cli_eprint("ERROR: {STARTUP_ASPECT_PACK_ENV}: {result.error}")
         return result.exit_code
     0

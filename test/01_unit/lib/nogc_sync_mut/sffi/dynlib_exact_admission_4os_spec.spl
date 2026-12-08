@@ -1,0 +1,515 @@
+# @tag: unit, lib, sffi, dynlib, security
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_exists, file_write, file_delete, process_run, getpid, platform_name, env_get}
+use std.nogc_sync_mut.io.file_ops.{file_write_bytes, file_atomic_write, file_is_regular_no_follow}
+use std.common.crypto.sha256.{sha256_u8_hex}
+use std.nogc_sync_mut.sffi.dynlib_exact_admission_v1.{
+    DYNLIB_ADMIT_RESOLVE_NOW_V1,
+    DynlibAdmissionErrorV1,
+    DynlibClosureRefusalV1,
+    DynlibAdmittedPackEntryV1,
+    dynlib_artifact_digest_hex_v1,
+    dynlib_artifact_size_v1,
+    dynlib_artifact_unchanged_v1,
+    dynlib_probe_file_identity_v1,
+    dynlib_admit_exact_v1,
+    dynlib_symbol_address_v1,
+    dynlib_admitted_close_v1,
+    dynlib_extract_needed_deps_v1,
+    dynlib_is_system_dependency_v1,
+    dynlib_verify_and_admit_closure_v1
+}
+
+fn _push_le(buf: [u8], value: i64, width: i64) -> [u8]:
+    var out = buf
+    var i = 0
+    var v = value
+    while i < width:
+        out.push((v & 255) as u8)
+        v = v >> 8
+        i = i + 1
+    out
+
+fn _push_ascii_nul(buf: [u8], s: text) -> [u8]:
+    var out = buf
+    for b in s.bytes():
+        out.push(b)
+    out.push(0u8)
+    out
+
+fn _push_be32(buf: [u8], value: i64) -> [u8]:
+    var out = buf
+    out.push(((value >> 24) & 255) as u8)
+    out.push(((value >> 16) & 255) as u8)
+    out.push(((value >> 8) & 255) as u8)
+    out.push((value & 255) as u8)
+    out
+
+fn _pad_to(buf: [u8], target_len: i64) -> [u8]:
+    var out = buf
+    while out.len() < target_len:
+        out.push(0u8)
+    out
+
+# Build minimal valid little-endian ELF64 DSO with DT_NEEDED entries.
+fn _synthetic_elf64_with_needed(needed: [text]) -> [u8]:
+    var strtab: [u8] = [0u8]
+    var str_offs: [i64] = []
+    for n in needed:
+        str_offs.push(strtab.len())
+        strtab = _push_ascii_nul(strtab, n)
+    var dyn_bytes: [u8] = []
+    for off in str_offs:
+        dyn_bytes = _push_le(dyn_bytes, 1, 8)   # DT_NEEDED
+        dyn_bytes = _push_le(dyn_bytes, off, 8)
+    dyn_bytes = _push_le(dyn_bytes, 0, 8)       # DT_NULL
+    dyn_bytes = _push_le(dyn_bytes, 0, 8)
+    var shstrtab: [u8] = [0u8]
+    val dyn_name_off = shstrtab.len()
+    shstrtab = _push_ascii_nul(shstrtab, ".dynamic")
+    val dynstr_name_off = shstrtab.len()
+    shstrtab = _push_ascii_nul(shstrtab, ".dynstr")
+    val shstr_name_off = shstrtab.len()
+    shstrtab = _push_ascii_nul(shstrtab, ".shstrtab")
+
+    val dyn_off = 64
+    val dynstr_off = dyn_off + dyn_bytes.len()
+    val shstr_off = dynstr_off + strtab.len()
+    val shoff = shstr_off + shstrtab.len()
+
+    var b: [u8] = [0x7Fu8, 69u8, 76u8, 70u8, 2u8, 1u8, 1u8]
+    b = _pad_to(b, 16)
+    b = _push_le(b, 3, 2)        # ET_DYN
+    b = _push_le(b, 62, 2)       # EM_X86_64
+    b = _push_le(b, 1, 4)        # EV_CURRENT
+    b = _push_le(b, 0, 8)
+    b = _push_le(b, 0, 8)
+    b = _push_le(b, shoff, 8)
+    b = _push_le(b, 0, 4)
+    b = _push_le(b, 64, 2)
+    b = _push_le(b, 0, 2)
+    b = _push_le(b, 0, 2)
+    b = _push_le(b, 64, 2)
+    b = _push_le(b, 4, 2)        # shnum: null, .dynamic, .dynstr, .shstrtab
+    b = _push_le(b, 3, 2)        # shstrndx
+    for x in dyn_bytes: b.push(x)
+    for x in strtab: b.push(x)
+    for x in shstrtab: b.push(x)
+    # 0: SHT_NULL
+    b = _pad_to(b, shoff + 64)
+    # 1: .dynamic (sh_type=6, sh_link=2)
+    b = _push_le(b, dyn_name_off, 4)
+    b = _push_le(b, 6, 4)
+    b = _push_le(b, 0, 8)
+    b = _push_le(b, 0, 8)
+    b = _push_le(b, dyn_off, 8)
+    b = _push_le(b, dyn_bytes.len(), 8)
+    b = _push_le(b, 2, 4)
+    b = _push_le(b, 0, 4)
+    b = _push_le(b, 8, 8)
+    b = _push_le(b, 16, 8)
+    # 2: .dynstr (sh_type=3)
+    b = _push_le(b, dynstr_name_off, 4)
+    b = _push_le(b, 3, 4)
+    b = _push_le(b, 0, 8)
+    b = _push_le(b, 0, 8)
+    b = _push_le(b, dynstr_off, 8)
+    b = _push_le(b, strtab.len(), 8)
+    b = _push_le(b, 0, 4)
+    b = _push_le(b, 0, 4)
+    b = _push_le(b, 1, 8)
+    b = _push_le(b, 0, 8)
+    # 3: .shstrtab (sh_type=3)
+    b = _push_le(b, shstr_name_off, 4)
+    b = _push_le(b, 3, 4)
+    b = _push_le(b, 0, 8)
+    b = _push_le(b, 0, 8)
+    b = _push_le(b, shstr_off, 8)
+    b = _push_le(b, shstrtab.len(), 8)
+    b = _push_le(b, 0, 4)
+    b = _push_le(b, 0, 4)
+    b = _push_le(b, 1, 8)
+    b = _push_le(b, 0, 8)
+    b
+
+# Build minimal Mach-O 64 dylib with LC_LOAD_DYLIB commands.
+fn _synthetic_macho64_with_needed(dylibs: [text]) -> [u8]:
+    var cmds: [u8] = []
+    for d in dylibs:
+        var cmd_buf: [u8] = []
+        val raw_len = 24 + d.bytes().len() + 1
+        var aligned = raw_len
+        while (aligned % 8) != 0:
+            aligned = aligned + 1
+        cmd_buf = _push_le(cmd_buf, 0x0C, 4)   # LC_LOAD_DYLIB
+        cmd_buf = _push_le(cmd_buf, aligned, 4)
+        cmd_buf = _push_le(cmd_buf, 24, 4)     # dylib.name.offset
+        cmd_buf = _push_le(cmd_buf, 0, 4)      # timestamp
+        cmd_buf = _push_le(cmd_buf, 0x10000, 4) # current_version
+        cmd_buf = _push_le(cmd_buf, 0x10000, 4) # compat_version
+        cmd_buf = _push_ascii_nul(cmd_buf, d)
+        cmd_buf = _pad_to(cmd_buf, aligned)
+        for x in cmd_buf: cmds.push(x)
+    var out: [u8] = []
+    out = _push_le(out, 0xFEEDFACF, 4)
+    out = _push_le(out, 0x01000007, 4)
+    out = _push_le(out, 3, 4)
+    out = _push_le(out, 6, 4)              # MH_DYLIB
+    out = _push_le(out, dylibs.len(), 4)
+    out = _push_le(out, cmds.len(), 4)
+    out = _push_le(out, 0, 4)
+    out = _push_le(out, 0, 4)
+    for x in cmds: out.push(x)
+    out
+
+# Build minimal PE32+ DLL with IMAGE_DIRECTORY_ENTRY_IMPORT DLL names.
+fn _synthetic_pe64_with_imports(dlls: [text]) -> [u8]:
+    val pe_off = 64
+    val opt_sz = 128 # covers DataDirectory[0..1] (dd_rel=112 + 16 = 128)
+    val sec_off = pe_off + 24 + opt_sz
+    val raw_off = 512
+    val rva_base = 0x1000
+    var idata: [u8] = []
+    val desc_tbl_sz = (dlls.len() + 1) * 20
+    var name_bytes: [u8] = []
+    var name_rvas: [i64] = []
+    for dll in dlls:
+        name_rvas.push(rva_base + desc_tbl_sz + name_bytes.len())
+        name_bytes = _push_ascii_nul(name_bytes, dll)
+    for nrva in name_rvas:
+        idata = _push_le(idata, 0, 4)
+        idata = _push_le(idata, 0, 4)
+        idata = _push_le(idata, 0, 4)
+        idata = _push_le(idata, nrva, 4)
+        idata = _push_le(idata, 0, 4)
+    idata = _pad_to(idata, desc_tbl_sz)
+    for nb in name_bytes: idata.push(nb)
+
+    var out: [u8] = [77u8, 90u8]
+    out = _pad_to(out, 60)
+    out = _push_le(out, pe_off, 4)
+    out = _pad_to(out, pe_off)
+    out.push(80u8); out.push(69u8); out.push(0u8); out.push(0u8)
+    out = _push_le(out, 0x8664, 2)         # AMD64
+    out = _push_le(out, 1, 2)              # NumberOfSections
+    out = _push_le(out, 0, 4)
+    out = _push_le(out, 0, 4)
+    out = _push_le(out, 0, 4)
+    out = _push_le(out, opt_sz, 2)
+    out = _push_le(out, 0x2000, 2)         # IMAGE_FILE_DLL
+    # Optional header (PE32+ = 0x20B)
+    val opt_start = out.len()
+    out = _push_le(out, 0x20B, 2)
+    out = _pad_to(out, opt_start + 112 + 8)
+    out = _push_le(out, rva_base, 4)       # ImportDirectory RVA
+    out = _push_le(out, idata.len(), 4)    # ImportDirectory Size
+    out = _pad_to(out, sec_off)
+    # Section header ".idata"
+    out = _push_ascii_nul(out, ".idata")
+    out = _pad_to(out, sec_off + 8)
+    out = _push_le(out, idata.len(), 4)    # VirtualSize
+    out = _push_le(out, rva_base, 4)       # VirtualAddress
+    out = _push_le(out, idata.len(), 4)    # SizeOfRawData
+    out = _push_le(out, raw_off, 4)        # PointerToRawData
+    out = _pad_to(out, sec_off + 40)
+    out = _pad_to(out, raw_off)
+    for x in idata: out.push(x)
+    out
+
+# Build minimal stripped ELF64 (e_shoff == 0) using PT_LOAD + PT_DYNAMIC.
+fn _synthetic_stripped_elf64_pt_dynamic(needed: [text]) -> [u8]:
+    var strtab: [u8] = [0u8]
+    var str_offs: [i64] = []
+    for n in needed:
+        str_offs.push(strtab.len())
+        strtab = _push_ascii_nul(strtab, n)
+    val phoff = 64
+    val phnum = 2
+    val dyn_off = phoff + phnum * 56
+    val dyn_entries = needed.len() + 3 # DT_NEEDEDs + DT_STRTAB + DT_STRSZ + DT_NULL
+    val dynstr_off = dyn_off + dyn_entries * 16
+    val vaddr_base = 0x400000
+    var dyn_bytes: [u8] = []
+    for off in str_offs:
+        dyn_bytes = _push_le(dyn_bytes, 1, 8)
+        dyn_bytes = _push_le(dyn_bytes, off, 8)
+    dyn_bytes = _push_le(dyn_bytes, 5, 8)                  # DT_STRTAB
+    dyn_bytes = _push_le(dyn_bytes, vaddr_base + dynstr_off, 8)
+    dyn_bytes = _push_le(dyn_bytes, 10, 8)                 # DT_STRSZ
+    dyn_bytes = _push_le(dyn_bytes, strtab.len(), 8)
+    dyn_bytes = _push_le(dyn_bytes, 0, 8)                  # DT_NULL
+    dyn_bytes = _push_le(dyn_bytes, 0, 8)
+    val total_sz = dynstr_off + strtab.len()
+    var b: [u8] = [0x7Fu8, 69u8, 76u8, 70u8, 2u8, 1u8, 1u8]
+    b = _pad_to(b, 16)
+    b = _push_le(b, 3, 2)
+    b = _push_le(b, 62, 2)
+    b = _push_le(b, 1, 4)
+    b = _push_le(b, 0, 8)
+    b = _push_le(b, phoff, 8)
+    b = _push_le(b, 0, 8)        # e_shoff == 0 (stripped)
+    b = _push_le(b, 0, 4)
+    b = _push_le(b, 64, 2)
+    b = _push_le(b, 56, 2)       # e_phentsize
+    b = _push_le(b, phnum, 2)    # e_phnum
+    b = _push_le(b, 64, 2)
+    b = _push_le(b, 0, 2)        # e_shnum
+    b = _push_le(b, 0, 2)
+    # Phdr 0: PT_LOAD
+    b = _push_le(b, 1, 4)
+    b = _push_le(b, 5, 4)
+    b = _push_le(b, 0, 8)
+    b = _push_le(b, vaddr_base, 8)
+    b = _push_le(b, vaddr_base, 8)
+    b = _push_le(b, total_sz, 8)
+    b = _push_le(b, total_sz, 8)
+    b = _push_le(b, 0x1000, 8)
+    # Phdr 1: PT_DYNAMIC
+    b = _push_le(b, 2, 4)
+    b = _push_le(b, 6, 4)
+    b = _push_le(b, dyn_off, 8)
+    b = _push_le(b, vaddr_base + dyn_off, 8)
+    b = _push_le(b, vaddr_base + dyn_off, 8)
+    b = _push_le(b, dyn_bytes.len(), 8)
+    b = _push_le(b, dyn_bytes.len(), 8)
+    b = _push_le(b, 8, 8)
+    for x in dyn_bytes: b.push(x)
+    for x in strtab: b.push(x)
+    b
+
+fn _synthetic_fat_macho(dylibs: [text]) -> [u8]:
+    val slice = _synthetic_macho64_with_needed(dylibs)
+    val slice_off = 28 # 8 (fat_header) + 20 (fat_arch)
+    var out: [u8] = []
+    out = _push_be32(out, 0xCAFEBABE)
+    out = _push_be32(out, 1)
+    out = _push_be32(out, 0x01000007)
+    out = _push_be32(out, 3)
+    out = _push_be32(out, slice_off)
+    out = _push_be32(out, slice.len())
+    out = _push_be32(out, 3)
+    for x in slice: out.push(x)
+    out
+
+fn _make_temp_dir(tag: text) -> text:
+    val base = "/tmp/cbs_w3_{tag}_{getpid()}"
+    val (_, _, rc) = process_run("mkdir", ["-p", base])
+    expect(rc).to_equal(0)
+    base
+
+fn _rm_temp_dir(path: text):
+    val _ = process_run("rm", ["-rf", path])
+
+describe "L3-ADMIT-C 4-OS exact DSO admission and transitive closure":
+    it "extracts DT_NEEDED from ELF64 binaries":
+        val bytes = _synthetic_elf64_with_needed(["libsimple_rt_core.so.1", "libc.so.6"])
+        val deps = dynlib_extract_needed_deps_v1(bytes).unwrap()
+        expect(deps).to_equal(["libsimple_rt_core.so.1", "libc.so.6"])
+
+    it "extracts LC_LOAD_DYLIB from Mach-O 64 binaries":
+        val bytes = _synthetic_macho64_with_needed(["@rpath/libsimple_rt_core.1.dylib", "/usr/lib/libSystem.B.dylib"])
+        val deps = dynlib_extract_needed_deps_v1(bytes).unwrap()
+        expect(deps).to_equal(["@rpath/libsimple_rt_core.1.dylib", "/usr/lib/libSystem.B.dylib"])
+
+    it "extracts Import Directory DLLs from PE32+ binaries":
+        val bytes = _synthetic_pe64_with_imports(["simple_rt_core-v1.dll", "KERNEL32.dll"])
+        val deps = dynlib_extract_needed_deps_v1(bytes).unwrap()
+        expect(deps).to_equal(["simple_rt_core-v1.dll", "KERNEL32.dll"])
+
+    it "classifies OS system dependencies vs pack dependencies":
+        expect(dynlib_is_system_dependency_v1("libc.so.6", [])).to_equal(true)
+        expect(dynlib_is_system_dependency_v1("/usr/lib/libSystem.B.dylib", [])).to_equal(true)
+        expect(dynlib_is_system_dependency_v1("KERNEL32.dll", [])).to_equal(true)
+        expect(dynlib_is_system_dependency_v1("libsimple_rt_core.so.1", [])).to_equal(false)
+
+    it "verifies transitive NEEDED closure in topological order and rejects unadmitted deps, symlinks, stale inodes, and cycles":
+        val dir = _make_temp_dir("closure")
+        val rt_path = "{dir}/libsimple_rt_core.so.1"
+        val front_path = "{dir}/libcompiler_front.so.1"
+        val rogue_path = "{dir}/librogue.so.1"
+        val sym_path = "{dir}/libcompiler_front_link.so.1"
+
+        val rt_bytes = _synthetic_elf64_with_needed(["libc.so.6"])
+        val front_bytes = _synthetic_elf64_with_needed(["libsimple_rt_core.so.1", "libc.so.6"])
+        val rogue_bytes = _synthetic_elf64_with_needed(["libunadmitted_evil.so.1"])
+        expect(file_write_bytes(rt_path, rt_bytes)).to_equal(true)
+        expect(file_write_bytes(front_path, front_bytes)).to_equal(true)
+        expect(file_write_bytes(rogue_path, rogue_bytes)).to_equal(true)
+        val (_, _, ln_rc) = process_run("ln", ["-s", front_path, sym_path])
+        expect(ln_rc).to_equal(0)
+
+        val rt_id = dynlib_probe_file_identity_v1(rt_path)
+        val front_id = dynlib_probe_file_identity_v1(front_path)
+        val rogue_id = dynlib_probe_file_identity_v1(rogue_path)
+        expect(rt_id.ok).to_equal(true)
+        expect(front_id.ok).to_equal(true)
+
+        val reg = [
+            DynlibAdmittedPackEntryV1(
+                logical_name: "simple_rt_core",
+                soname: "libsimple_rt_core.so.1",
+                path: rt_path,
+                expected_sha256: rt_id.sha256,
+                expected_size: rt_id.size,
+                expected_dev: rt_id.dev,
+                expected_ino: rt_id.ino,
+                deps: []
+            ),
+            DynlibAdmittedPackEntryV1(
+                logical_name: "compiler_front",
+                soname: "libcompiler_front.so.1",
+                path: front_path,
+                expected_sha256: front_id.sha256,
+                expected_size: front_id.size,
+                expected_dev: front_id.dev,
+                expected_ino: front_id.ino,
+                deps: ["simple_rt_core"]
+            )
+        ]
+
+        # Valid closure resolves leaf-first: simple_rt_core -> compiler_front
+        val ok_res = dynlib_verify_and_admit_closure_v1("compiler_front", reg, [], false)
+        expect(ok_res.ok).to_equal(true)
+        expect(ok_res.order).to_equal(["simple_rt_core", "compiler_front"])
+
+        # Unadmitted binary NEEDED dependency rejected fail-closed
+        val rogue_reg = [
+            DynlibAdmittedPackEntryV1(
+                logical_name: "rogue",
+                soname: "librogue.so.1",
+                path: rogue_path,
+                expected_sha256: rogue_id.sha256,
+                expected_size: rogue_id.size,
+                expected_dev: rogue_id.dev,
+                expected_ino: rogue_id.ino,
+                deps: []
+            )
+        ]
+        val rogue_res = dynlib_verify_and_admit_closure_v1("rogue", rogue_reg, [], false)
+        expect(rogue_res.ok).to_equal(false)
+        expect(rogue_res.refusal.unwrap().name()).to_equal("UnadmittedDependency")
+
+        # Symlink rejected fail-closed
+        val sym_reg = [
+            DynlibAdmittedPackEntryV1(
+                logical_name: "sym_front",
+                soname: "libcompiler_front_link.so.1",
+                path: sym_path,
+                expected_sha256: front_id.sha256,
+                expected_size: front_id.size,
+                expected_dev: -1,
+                expected_ino: -1,
+                deps: []
+            )
+        ]
+        val sym_res = dynlib_verify_and_admit_closure_v1("sym_front", sym_reg, [], false)
+        expect(sym_res.ok).to_equal(false)
+        expect(sym_res.refusal.unwrap().name()).to_equal("SymlinkRejected")
+
+        # Stale inode rejected fail-closed
+        val stale_reg = [
+            DynlibAdmittedPackEntryV1(
+                logical_name: "simple_rt_core",
+                soname: "libsimple_rt_core.so.1",
+                path: rt_path,
+                expected_sha256: rt_id.sha256,
+                expected_size: rt_id.size,
+                expected_dev: rt_id.dev,
+                expected_ino: rt_id.ino + 999999,
+                deps: []
+            )
+        ]
+        val stale_res = dynlib_verify_and_admit_closure_v1("simple_rt_core", stale_reg, [], false)
+        expect(stale_res.ok).to_equal(false)
+        expect(stale_res.refusal.unwrap().name()).to_equal("StaleInode")
+
+        # Dependency cycle rejected fail-closed
+        val cyc_reg = [
+            DynlibAdmittedPackEntryV1(
+                logical_name: "a",
+                soname: "libsimple_rt_core.so.1",
+                path: rt_path,
+                expected_sha256: rt_id.sha256,
+                expected_size: rt_id.size,
+                expected_dev: -1,
+                expected_ino: -1,
+                deps: ["b"]
+            ),
+            DynlibAdmittedPackEntryV1(
+                logical_name: "b",
+                soname: "libcompiler_front.so.1",
+                path: front_path,
+                expected_sha256: front_id.sha256,
+                expected_size: front_id.size,
+                expected_dev: -1,
+                expected_ino: -1,
+                deps: ["a"]
+            )
+        ]
+        val cyc_res = dynlib_verify_and_admit_closure_v1("a", cyc_reg, [], false)
+        expect(cyc_res.ok).to_equal(false)
+        expect(cyc_res.refusal.unwrap().name()).to_equal("NeededCycle")
+
+        _rm_temp_dir(dir)
+
+    it "loads real host shared library with exact SHA-256 and rejects symlinks and tampered digests":
+        if platform_name() != "linux":
+            return
+        val dir = _make_temp_dir("real_so")
+        val c_src = "{dir}/probe.c"
+        val so_path = "{dir}/libexactprobe.so"
+        val sym_path = "{dir}/libexactprobe_sym.so"
+        expect(file_write(c_src, "int exact_probe_fn(void) { return 77; }\n")).to_equal(true)
+        val (_, _, cc_rc) = process_run("cc", ["-std=c11", "-fPIC", "-shared", c_src, "-o", so_path])
+        if cc_rc != 0:
+            _rm_temp_dir(dir)
+            return
+        val (_, _, ln_rc) = process_run("ln", ["-s", so_path, sym_path])
+        expect(ln_rc).to_equal(0)
+
+        val digest = dynlib_artifact_digest_hex_v1(so_path)
+        expect(digest.len()).to_equal(64)
+        expect(dynlib_artifact_digest_hex_v1(sym_path)).to_equal("")
+
+        # Symlink admission fails closed
+        match dynlib_admit_exact_v1(sym_path, digest):
+            case Ok(_): expect("symlink admitted").to_equal("should fail")
+            case Err(err):
+                expect(err == DynlibAdmissionErrorV1.DigestUnreadable).to_equal(true)
+
+        # Tampered digest fails closed
+        val bad_digest = "0000000000000000000000000000000000000000000000000000000000000000"
+        match dynlib_admit_exact_v1(so_path, bad_digest):
+            case Ok(_): expect("bad digest admitted").to_equal("should fail")
+            case Err(err):
+                expect(err == DynlibAdmissionErrorV1.DigestMismatch).to_equal(true)
+
+        # Exact digest loads and resolves symbol
+        val handle = dynlib_admit_exact_v1(so_path, digest).unwrap()
+        expect(handle > 0).to_equal(true)
+        val sym_addr = dynlib_symbol_address_v1(handle, "exact_probe_fn")
+        expect(sym_addr != 0).to_equal(true)
+        expect(dynlib_admitted_close_v1(handle)).to_equal(true)
+
+        _rm_temp_dir(dir)
+
+    it "extracts PT_DYNAMIC from stripped ELF64, supports fat Mach-O, and fails closed on malformed ELF/PE":
+        val stripped = _synthetic_stripped_elf64_pt_dynamic(["libsimple_rt_core.so.1", "libc.so.6"])
+        val stripped_deps = dynlib_extract_needed_deps_v1(stripped).unwrap()
+        expect(stripped_deps).to_equal(["libsimple_rt_core.so.1", "libc.so.6"])
+
+        val fat = _synthetic_fat_macho(["@rpath/libsimple_rt_core.1.dylib"])
+        val fat_deps = dynlib_extract_needed_deps_v1(fat).unwrap()
+        expect(fat_deps).to_equal(["@rpath/libsimple_rt_core.1.dylib"])
+
+        # Truncated ELF64 header (< 64 bytes) must fail closed
+        var trunc_elf: [u8] = [0x7Fu8, 69u8, 76u8, 70u8, 2u8, 1u8, 1u8]
+        trunc_elf = _pad_to(trunc_elf, 56)
+        expect(dynlib_extract_needed_deps_v1(trunc_elf).is_err()).to_equal(true)
+
+        # PE with invalid opt_magic must fail closed (not Ok([]))
+        var bad_pe = _synthetic_pe64_with_imports(["simple_rt_core-v1.dll"])
+        bad_pe[64 + 24] = 0x99u8
+        bad_pe[64 + 25] = 0x99u8
+        expect(dynlib_extract_needed_deps_v1(bad_pe).is_err()).to_equal(true)

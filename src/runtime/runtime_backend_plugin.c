@@ -15,6 +15,82 @@
 
 /* Keep platform operations separate from session/buffer ownership. Admitted
  * handle packets borrow their mapping; only legacy path loads are owned here. */
+#ifdef _WIN32
+#ifndef LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR
+#define LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR 0x00000100
+#endif
+#ifndef LOAD_LIBRARY_SEARCH_APPLICATION_DIR
+#define LOAD_LIBRARY_SEARCH_APPLICATION_DIR 0x00000200
+#endif
+#ifndef LOAD_LIBRARY_SEARCH_USER_DIRS
+#define LOAD_LIBRARY_SEARCH_USER_DIRS 0x00000400
+#endif
+#ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
+#define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
+#endif
+#ifndef LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
+#define LOAD_LIBRARY_SEARCH_DEFAULT_DIRS 0x00001000
+#endif
+
+enum { BRIDGE_DYNLOAD_DIR_CACHE_CAP_W = 32 };
+static wchar_t *bridge_dynload_dir_cache_w[BRIDGE_DYNLOAD_DIR_CACHE_CAP_W];
+static size_t bridge_dynload_dir_cache_len_w = 0;
+static LONG bridge_dynload_dir_cache_spin_w = 0;
+
+static wchar_t *bridge_full_path_w(const wchar_t *wide_path) {
+    if (!wide_path || !wide_path[0]) return NULL;
+    DWORD needed = GetFullPathNameW(wide_path, 0, NULL, NULL);
+    if (needed == 0) return NULL;
+    wchar_t *full = (wchar_t *)malloc((size_t)needed * sizeof(wchar_t));
+    if (!full) return NULL;
+    if (GetFullPathNameW(wide_path, needed, full, NULL) == 0) {
+        free(full);
+        return NULL;
+    }
+    return full;
+}
+
+static void bridge_register_parent_dll_dir_w(const wchar_t *wide_path) {
+    typedef void *(WINAPI *bridge_add_dll_dir_fn)(const wchar_t *);
+    union { FARPROC proc; bridge_add_dll_dir_fn fn; } add_dir;
+    const wchar_t *last_sep = NULL;
+    for (const wchar_t *p = wide_path; *p; ++p) {
+        if (*p == L'\\' || *p == L'/') last_sep = p;
+    }
+    if (!last_sep || last_sep == wide_path) return;
+    size_t dir_len = (size_t)(last_sep - wide_path);
+    wchar_t *wide_dir = (wchar_t *)malloc((dir_len + 1) * sizeof(wchar_t));
+    if (!wide_dir) return;
+    memcpy(wide_dir, wide_path, dir_len * sizeof(wchar_t));
+    wide_dir[dir_len] = L'\0';
+    const wchar_t *arg = wide_dir;
+    int seen = 0;
+    while (InterlockedCompareExchange(&bridge_dynload_dir_cache_spin_w, 1, 0) != 0) {}
+    for (size_t i = 0; i < bridge_dynload_dir_cache_len_w; ++i) {
+        if (bridge_dynload_dir_cache_w[i] &&
+                wcscmp(bridge_dynload_dir_cache_w[i], wide_dir) == 0) {
+            seen = 1;
+            break;
+        }
+    }
+    if (!seen && bridge_dynload_dir_cache_len_w < BRIDGE_DYNLOAD_DIR_CACHE_CAP_W) {
+        bridge_dynload_dir_cache_w[bridge_dynload_dir_cache_len_w++] = wide_dir;
+        wide_dir = NULL;
+    }
+    InterlockedExchange(&bridge_dynload_dir_cache_spin_w, 0);
+    if (seen) {
+        free(wide_dir);
+        return;
+    }
+    HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
+    if (kernel32) {
+        add_dir.proc = GetProcAddress(kernel32, "AddDllDirectory");
+        if (add_dir.fn && arg) (void)add_dir.fn(arg);
+    }
+    free(wide_dir);
+}
+#endif
+
 static void *bridge_library_open(const char *path) {
 #ifdef _WIN32
     int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);
@@ -22,10 +98,28 @@ static void *bridge_library_open(const char *path) {
     wchar_t *wide = malloc((size_t)count * sizeof(*wide));
     if (!wide) return NULL;
     HMODULE library = NULL;
-    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, count))
-        library = LoadLibraryW(wide);
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, count)) {
+        int has_sep = 0;
+        for (const wchar_t *p = wide; *p; ++p) {
+            if (*p == L'\\' || *p == L'/') { has_sep = 1; break; }
+        }
+        if (has_sep) {
+            wchar_t *full = bridge_full_path_w(wide);
+            if (full) {
+                bridge_register_parent_dll_dir_w(full);
+                library = LoadLibraryExW(
+                    full, NULL,
+                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+                free(full);
+            }
+        } else {
+            library = LoadLibraryExW(wide, NULL, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+        }
+    }
     free(wide);
     return (void *)library;
+#elif defined(__APPLE__)
+    return dlopen(path, RTLD_NOW | RTLD_LOCAL | RTLD_FIRST);
 #else
     return dlopen(path, RTLD_NOW | RTLD_LOCAL);
 #endif
