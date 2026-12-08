@@ -53,8 +53,12 @@ The opposite direction, `raw_status as CompilerDriverKpfStatusV1`
 
 1. The rule: declared `= N`, else previous + 1 from 0 (C/Rust), or the
    ordinal (what the interpreter does). They differ only when an enum mixes
-   explicit and implicit values or declares non-ordinal ones. **Owner
-   decision.**
+   explicit and implicit values or declares non-ordinal ones. The
+   self-hosted compiler's spec already implies the first rule:
+   `doc/06_spec/02_integration/compiler/enum_discriminant_adapter_spec.md`
+   item 2 expects `A = 2 + 3; B; C = 6` to report the collision `B / C = 6`,
+   i.e. declared `= N`, otherwise previous + 1. The interpreter's ordinal
+   disagrees with it. **Owner decision** (to confirm, not to invent).
 2. Per-enum variant values carried into HIR for local enums (`register_enum`)
    and imported ones (`import_loader` Enum arm; `global_enum_defs` carries no
    values).

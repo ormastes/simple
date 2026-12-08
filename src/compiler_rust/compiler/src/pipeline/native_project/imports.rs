@@ -563,7 +563,8 @@ fn method_arity(method: &simple_parser::ast::FunctionDef) -> usize {
 /// tag) while the same call inside the owner's module returned the default's
 /// value. Only the qualified spelling is added: the bare method name already
 /// names the trait's own default symbol. A trait name declared more than once
-/// in the project is skipped (no unique default set to inherit).
+/// in the project is skipped (no unique default set to inherit) -- a known
+/// limit: such a call still binds nothing across modules.
 fn inherit_trait_defaults(
     pending: Vec<(String, String, String, std::collections::HashSet<String>)>,
     trait_default_methods: &std::collections::HashMap<String, Vec<Vec<(String, usize, Option<Vec<Option<simple_parser::ast::Expr>>>)>>>,
@@ -576,10 +577,14 @@ fn inherit_trait_defaults(
             continue;
         };
         for (bare, arity, param_defaults) in defaults {
-            if own_names.contains(bare) {
+            let raw = format!("{type_name}.{bare}");
+            // The type already owns `Type.method` somewhere in the project (an
+            // inherent `impl T`, a class/struct body, another impl block):
+            // that method is what the call binds, so the default must not
+            // add a second owner or replace its arity and defaults.
+            if own_names.contains(bare) || raw_to_mangled.contains_key(&raw) {
                 continue;
             }
-            let raw = format!("{type_name}.{bare}");
             let mangled = sanitize_mangled(format!("{owner_prefix}__{raw}"));
             fn_arities.insert(mangled.clone(), *arity);
             if let Some(param_defaults) = param_defaults {

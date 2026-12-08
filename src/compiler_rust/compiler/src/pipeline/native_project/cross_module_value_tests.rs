@@ -63,6 +63,58 @@ fn trait_default_method_called_cross_module_takes_the_default_body() {
     }
 }
 
+/// A trait default returning `f64` is inherited the same way by all three
+/// forms: before the import loader registered the inherited signature for the
+/// struct-header and class-with forms, the caller read the raw f64 bits.
+#[cfg(target_os = "linux")]
+#[test]
+fn inherited_f64_trait_default_called_cross_module_in_all_three_forms() {
+    let tr = "trait Coder:\n    fn code(self) -> f64:\n        return 7.5\n";
+    let call = "fn consume() -> i64:\n    val p = make_pt()\n    return (p.code() * 2.0) as i64\n";
+    let cons = format!("use prov.{{make_pt, Pt}}\nuse tr.{{Coder}}\n\n{call}");
+    for owner in [
+        "struct Pt:\n    x: i64\n\nimpl Coder for Pt:\n    fn a(self) -> i64:\n        return 1\n",
+        "struct Pt(Coder):\n    x: i64\n",
+        "class Pt with Coder:\n    x: i64\n",
+    ] {
+        let prov = format!("use tr.{{Coder}}\n\n{owner}\nfn make_pt() -> Pt:\n    return Pt(x: 1)\n");
+        assert_eq!(
+            cold(&[("tr", tr), ("prov", prov.as_str()), ("cons", cons.as_str()), ("other", OTHER)]),
+            "consume=15",
+            "{owner}"
+        );
+    }
+}
+
+/// A method the type defines itself -- in an inherent `impl T` or its class
+/// body -- wins over a same-named trait default the trait impl does not
+/// override, across modules as in one: the inherited row must not replace its
+/// return type or its parameter defaults.
+#[cfg(target_os = "linux")]
+#[test]
+fn own_method_named_like_a_trait_default_wins_across_modules() {
+    let tr = "trait Coder:\n    fn code(self) -> i64:\n        return 7\n";
+    let timpl = "impl Coder for Pt:\n    fn zz(self) -> i64:\n        return 1\n";
+    let mk = "fn make_pt() -> Pt:\n    return Pt(x: 1)\n";
+    let callf = "fn consume() -> i64:\n    val p = make_pt()\n    return (p.code() * 2.0) as i64\n";
+    let calli = "fn consume() -> i64:\n    val p = make_pt()\n    return p.code() as i64\n";
+    for (own, call, want) in [
+        ("struct Pt:\n    x: i64\n\nimpl Pt:\n    fn code(self) -> f64:\n        return 2.5\n", callf, "consume=5"),
+        ("class Pt:\n    x: i64\n    fn code(self) -> f64:\n        return 2.5\n", callf, "consume=5"),
+        ("struct Pt:\n    x: i64\n\nimpl Pt:\n    fn code(self, k: i64 = 5) -> i64:\n        return 9 + k\n", calli, "consume=14"),
+    ] {
+        let single = format!("{tr}\n{own}\n{timpl}\n{mk}\n{call}");
+        assert_eq!(cold(&[("cons", single.as_str()), ("other", OTHER)]), want, "single module: {own}");
+        let prov = format!("use tr.{{Coder}}\n\n{own}\n{timpl}\n{mk}");
+        let cons = format!("use prov.{{make_pt, Pt}}\n\n{call}");
+        assert_eq!(
+            cold(&[("tr", tr), ("prov", prov.as_str()), ("cons", cons.as_str()), ("other", OTHER)]),
+            want,
+            "cross module: {own}"
+        );
+    }
+}
+
 /// The importer binds `Pt.code` through the trait's default, so an edit of
 /// that default's signature must rebuild the caller even though the caller
 /// never names the trait.

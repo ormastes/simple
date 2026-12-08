@@ -56,10 +56,26 @@ Pinned by `src/compiler_rust/compiler/src/pipeline/native_project/cross_module_v
   nothing mapped `Pt.code` to `prov__Pt.code`. `inherit_trait_defaults` now
   adds that row for `impl Trait for Type`, a struct trait header
   (`struct Pt(Coder):`) and `class ... with Trait`. The HIR import loader
-  also registers the inherited defaults' signatures for importers: without
-  that, a default returning `f64` was read across modules as a raw int word
-  (pinned by `inherited_trait_default_signature_edit_recompiles_the_caller`,
-  which also checks a warm rebuild after the edit prints the cold value).
+  registers the inherited defaults' signatures for importers in all three
+  forms (`register_inherited_trait_default_signatures` for the struct and
+  class arms): without that, a default returning `f64` was read across
+  modules as raw bits (`inherited_f64_trait_default_called_cross_module_in_all_three_forms`,
+  15; `inherited_trait_default_signature_edit_recompiles_the_caller` also
+  checks a warm rebuild after a signature edit).
+  A method the TYPE defines itself (inherent `impl T`, class/struct body,
+  another impl block) is never replaced by an inherited row: the first cut
+  took the inherited signature for it across modules (own `-> f64` 2.5 read
+  as `i64::MAX`; own `code(self, k = 5)` lost its default) -- pinned by
+  `own_method_named_like_a_trait_default_wins_across_modules`.
+  **Known limit:** a trait name declared more than once in the build's
+  source set is skipped (no unique default set), so such a call still binds
+  nothing across modules (34 of 307 trait names in `src/` are duplicated).
+  `trait RenderBackend` is declared in `src/lib/gc_async_mut/gpu/engine2d/backend.spl`,
+  `src/lib/common/ui/backend.spl` and `src/lib/nogc_async_mut/gpu/engine2d/backend.spl`;
+  the two concrete hits (`backend_cuda_vulkan.spl:530`, `engine.spl:6610`)
+  are fixed only in a build whose source set holds the gc declaration alone.
+  No file under `gc_async_mut/gpu/engine2d/` imports the other two directly;
+  the transitive closure was not computed.
 - **Row 1, int argument to an imported static `f64` parameter (0 -> 6).** A
   cross-module `Pt.mk(3)` lowers to `Call(Global("prov__Pt_dot_mk"))`
   (qualified-import path in `hir/lower/expr/mod.rs`), but the imported
@@ -88,6 +104,16 @@ returns "arg N is i64 but the callee declares f64" for an int literal MIR
 coerced into an imported callee's float slot ("no implicit coercion" across
 modules), which conflicts with the 2026-11-13 decision. Not changed here
 (code reading only; no self-hosted binary was available to verify).
+
+Also open (Fable probes, 2026-12-09; cold build, value printed):
+
+- Row 1, alias form: `use prov.{Pt as Q}` then `Q.mk(3)` gives 0.
+- Expression argument: `Pt.mk(1 + 2)` gives 0 (only a literal is converted).
+- Untyped `val B = 2.0` as the default of an `f64` field gives 0.
+- `y: i64 = B + 1.0` is not rejected (only a bare float literal or a bare
+  float global is checked).
+- A `var` inside a default expression (`y: i64 = B + 1` with `var B`) is not
+  rejected (only a bare `var` name is checked).
 
 ## Next step
 

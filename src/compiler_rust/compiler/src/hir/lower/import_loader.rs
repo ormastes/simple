@@ -186,18 +186,51 @@ impl Lowerer {
     /// An imported impl block's methods as its declaring module emits them: its
     /// own methods plus every non-abstract method of the implemented trait it
     /// does not override (lowered there as `Type.method`, module_pass Pass 2).
-    /// The trait is looked up in the declaring file, then among the traits that
-    /// file imports. Borrowed unchanged when nothing is inherited.
+    /// Borrowed unchanged when nothing is inherited.
     fn impl_methods_with_inherited_defaults<'a>(
         &self,
         impl_block: &'a simple_parser::ast::ImplBlock,
         items: &[Node],
         declaration_file: &std::path::Path,
     ) -> std::borrow::Cow<'a, [simple_parser::ast::FunctionDef]> {
-        let Some(trait_name) = impl_block.trait_name.as_deref() else {
+        let (Some(trait_name), Some(type_name)) =
+            (impl_block.trait_name.as_deref(), Self::impl_target_type_name(&impl_block.target_type))
+        else {
             return std::borrow::Cow::Borrowed(&impl_block.methods);
         };
-        let own: std::collections::HashSet<&str> = impl_block.methods.iter().map(|m| m.name.as_str()).collect();
+        let inherited = self.inherited_trait_defaults(&type_name, trait_name, &impl_block.methods, items, declaration_file);
+        if inherited.is_empty() {
+            return std::borrow::Cow::Borrowed(&impl_block.methods);
+        }
+        let mut all = impl_block.methods.clone();
+        all.extend(inherited);
+        std::borrow::Cow::Owned(all)
+    }
+
+    /// The non-abstract methods of `trait_name` that `type_name` inherits:
+    /// those it defines nowhere in its declaring file -- not in `block_methods`,
+    /// any `impl` of the type, or its struct/class body. A type's own method
+    /// named like a trait default is what a call binds, so the default must not
+    /// replace its signature or arity for importers. The trait is looked up in
+    /// the declaring file, then among the traits that file imports.
+    fn inherited_trait_defaults(
+        &self,
+        type_name: &str,
+        trait_name: &str,
+        block_methods: &[simple_parser::ast::FunctionDef],
+        items: &[Node],
+        declaration_file: &std::path::Path,
+    ) -> Vec<simple_parser::ast::FunctionDef> {
+        let mut own: std::collections::HashSet<&str> = block_methods.iter().map(|m| m.name.as_str()).collect();
+        for item in items {
+            let methods = match item {
+                Node::Impl(other) if Self::impl_target_type_name(&other.target_type).as_deref() == Some(type_name) => &other.methods,
+                Node::Struct(s) if s.name == type_name => &s.methods,
+                Node::Class(c) if c.name == type_name => &c.methods,
+                _ => continue,
+            };
+            own.extend(methods.iter().map(|m| m.name.as_str()));
+        }
         let imported_decl;
         let trait_def = match items.iter().find_map(|item| match item {
             Node::Trait(t) if t.name == trait_name => Some(t),
@@ -209,21 +242,48 @@ impl Lowerer {
                     imported_decl = decl;
                     &imported_decl.declaration
                 }
-                None => return std::borrow::Cow::Borrowed(&impl_block.methods),
+                None => return Vec::new(),
             },
         };
-        let inherited: Vec<_> = trait_def
+        trait_def
             .methods
             .iter()
             .filter(|m| !m.is_abstract && !own.contains(m.name.as_str()))
             .cloned()
-            .collect();
-        if inherited.is_empty() {
-            return std::borrow::Cow::Borrowed(&impl_block.methods);
+            .collect()
+    }
+
+    /// Signatures of the trait defaults an imported struct (`struct T(Trait):`,
+    /// an `@implements(Trait)` attribute) or class (`class T with Trait`)
+    /// inherits, registered like the `Node::Impl` arm registers an impl's
+    /// inherited defaults. Without them a default returning `f64` was read
+    /// across modules as a raw int word. A default whose signature names a type
+    /// this importer cannot resolve stays unknown, as before.
+    fn register_inherited_trait_default_signatures(
+        &mut self,
+        type_name: &str,
+        trait_names: &[String],
+        block_methods: &[simple_parser::ast::FunctionDef],
+        items: &[Node],
+        declaration_file: &std::path::Path,
+        own_consts: &super::module_lowering::ConstLiteralCensus,
+        declared_aliases: &std::collections::HashMap<String, simple_parser::ast::Type>,
+    ) {
+        for trait_name in trait_names {
+            let inherited = self.inherited_trait_defaults(type_name, trait_name, block_methods, items, declaration_file);
+            if inherited.is_empty() {
+                continue;
+            }
+            self.record_imported_method_defaults(type_name, &inherited, items, own_consts);
+            self.register_imported_methods_param_types(type_name, None, &[], &inherited, declared_aliases);
+            for method in &inherited {
+                let Ok(ret_ty) = self.resolve_type_opt(&method.return_type) else { continue };
+                let method_full_name = format!("{}.{}", type_name, method.name);
+                self.globals.entry(method_full_name.clone()).or_insert(ret_ty);
+                self.method_return_types.entry(method_full_name.clone()).or_insert(ret_ty);
+                self.imported_function_names.insert(method_full_name);
+            }
         }
-        let mut all = impl_block.methods.clone();
-        all.extend(inherited);
-        std::borrow::Cow::Owned(all)
     }
 
     /// Field `= default`s of an IMPORTED struct/class as a constructing module
@@ -1086,6 +1146,16 @@ impl Lowerer {
                             &class_def.methods,
                             &declared_aliases,
                         );
+                        let class_traits: Vec<String> = class_def.mixins.iter().map(|m| m.name.clone()).collect();
+                        self.register_inherited_trait_default_signatures(
+                            &class_def.name,
+                            &class_traits,
+                            &class_def.methods,
+                            items,
+                            declaration_file,
+                            &own_consts,
+                            &declared_aliases,
+                        );
                         imported_count += 1;
                     }
                 }
@@ -1154,6 +1224,25 @@ impl Lowerer {
                             Some(struct_type_id),
                             &struct_def.generic_params,
                             &struct_def.methods,
+                            &declared_aliases,
+                        );
+                        let struct_traits: Vec<String> = struct_def
+                            .attributes
+                            .iter()
+                            .filter(|a| a.name == "implements")
+                            .filter_map(|a| a.args.as_ref()?.first())
+                            .filter_map(|arg| match arg {
+                                Expr::Identifier(name) => Some(name.clone()),
+                                _ => None,
+                            })
+                            .collect();
+                        self.register_inherited_trait_default_signatures(
+                            &struct_def.name,
+                            &struct_traits,
+                            &struct_def.methods,
+                            items,
+                            declaration_file,
+                            &own_consts,
                             &declared_aliases,
                         );
                         imported_count += 1;
