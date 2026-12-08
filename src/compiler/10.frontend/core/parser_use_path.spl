@@ -1,15 +1,20 @@
 # Shared use-path parser: module and lexical imports retain identical syntax.
 # This owner does not import statement/block parsing, avoiding a dependency cycle.
-use compiler.core.tokens.{tok_kind_name, keyword_lookup, TOK_DOT, TOK_DOTDOT, TOK_DOTDOTDOT, TOK_MINUS, TOK_SLASH, TOK_KW_AS}
+use compiler.core.tokens.{tok_kind_name, keyword_lookup, TOK_DOT, TOK_DOTDOT, TOK_DOTDOTDOT, TOK_MINUS, TOK_SLASH, TOK_KW_AS, TOK_IDENT, TOK_INT_LIT, TOK_FLOAT_LIT, TOK_SUFFIXED_INT, TOK_SUFFIXED_FLOAT, TOK_ERROR}
 use compiler.core.parser.{par_kind_get, par_text_get, par_line_get, par_col_get, parser_advance, parser_expect, parser_note_use_import}
-use compiler.frontend.core.lexer.{lex_token_start_get, lex_token_end_get, lex_source_byte_offset}
+use compiler.frontend.core.lexer.{lex_token_start_get, lex_token_end_get, lex_source_byte_offset, lex_source_slice}
+use compiler.core.lexer_chars.{is_digit, is_ident_char}
 use compiler.core.types.{flat_span_new}
 use compiler.core.ast.{decl_use_import, decl_set_lazy}
 
 var _parser_last_use_was_wildcard: bool = false
+var _last_use_segment_end: i64 = 0
 
 fn last_use_was_wildcard() -> bool:
     _parser_last_use_was_wildcard
+
+fn last_use_segment_end() -> i64:
+    _last_use_segment_end
 
 fn use_kw_segment_text(kind: i64) -> text:
     if kind == 6:
@@ -18,6 +23,98 @@ fn use_kw_segment_text(kind: i64) -> text:
     if keyword_lookup(kn) == kind:
         return kn
     return ""
+
+fn _is_digit_led_path_segment_lexeme(lexeme: text) -> bool:
+    if lexeme.len() == 0:
+        return false
+    if not is_digit(lexeme[0:1]):
+        return false
+    var i: i64 = 1
+    while i < lexeme.len():
+        if not is_ident_char(lexeme[i:i + 1]):
+            return false
+        i = i + 1
+    true
+
+fn _is_adjacent_path_segment_continuation(lexeme: text) -> bool:
+    if lexeme.len() == 0:
+        return false
+    var i: i64 = 0
+    while i < lexeme.len():
+        if not is_ident_char(lexeme[i:i + 1]):
+            return false
+        i = i + 1
+    true
+
+fn _is_digit_led_dotted_lexeme(lexeme: text) -> bool:
+    if lexeme.len() == 0:
+        return false
+    var part_len: i64 = 0
+    var i: i64 = 0
+    while i < lexeme.len():
+        val ch = lexeme[i:i + 1]
+        if ch == ".":
+            if part_len == 0:
+                return false
+            part_len = 0
+        elif part_len == 0:
+            if not is_digit(ch):
+                return false
+            part_len = 1
+        else:
+            if not is_ident_char(ch):
+                return false
+            part_len = part_len + 1
+        i = i + 1
+    part_len > 0
+
+fn consume_use_path_segment() -> text:
+    """Consume one identifier, keyword, or digit-led module-path segment.
+
+    Preserves exact source spelling (including leading zeros) for numeric-led
+    directories such as `03_system`, `00`, `03.04_system`, and `1e_exp`.
+    """
+    val kind = par_kind_get()
+    if kind == TOK_IDENT:
+        val seg = par_text_get()
+        _last_use_segment_end = lex_token_end_get()
+        parser_advance()
+        return seg
+    val kw: text = use_kw_segment_text(kind)
+    if kw != "":
+        _last_use_segment_end = lex_token_end_get()
+        parser_advance()
+        return kw
+    val is_num_or_err = (kind == TOK_INT_LIT or kind == TOK_SUFFIXED_INT or
+        kind == TOK_FLOAT_LIT or kind == TOK_SUFFIXED_FLOAT or kind == TOK_ERROR)
+    if not is_num_or_err:
+        return ""
+    val raw = lex_source_slice(lex_token_start_get(), lex_token_end_get())
+    val valid_start = if kind == TOK_FLOAT_LIT or kind == TOK_SUFFIXED_FLOAT:
+        _is_digit_led_dotted_lexeme(raw)
+    else:
+        _is_digit_led_path_segment_lexeme(raw)
+    if not valid_start:
+        return ""
+    var seg = raw
+    var last_end = lex_token_end_get()
+    _last_use_segment_end = last_end
+    parser_advance()
+    while lex_token_start_get() == last_end:
+        val next_k = par_kind_get()
+        val next_allowed = (next_k == TOK_IDENT or next_k == TOK_INT_LIT or
+            next_k == TOK_SUFFIXED_INT or next_k == TOK_ERROR or
+            use_kw_segment_text(next_k) != "")
+        if not next_allowed:
+            break
+        val next_raw = lex_source_slice(lex_token_start_get(), lex_token_end_get())
+        if not _is_adjacent_path_segment_continuation(next_raw):
+            break
+        seg = seg + next_raw
+        last_end = lex_token_end_get()
+        _last_use_segment_end = last_end
+        parser_advance()
+    seg
 
 fn parse_use_decl() -> i64:
     _parser_last_use_was_wildcard = false
@@ -57,21 +154,17 @@ fn parse_use_decl() -> i64:
         module_path = "."
 
     # Parse module path: a.b.c
-    if par_kind_get() == 6:
+    val first_seg = consume_use_path_segment()
+    if first_seg != "":
         if module_path != "":
-            module_path = module_path + par_text_get()
+            module_path = module_path + first_seg
         else:
-            module_path = par_text_get()
+            module_path = first_seg
+        import_end = _last_use_segment_end
+    elif module_path == "":
+        module_path = par_text_get()
         import_end = lex_token_end_get()
-        parser_advance()
-    elif use_kw_segment_text(par_kind_get()) != "":
-        val kw0: text = use_kw_segment_text(par_kind_get())
-        if module_path != "":
-            module_path = module_path + kw0
-        else:
-            module_path = kw0
-        import_end = lex_token_end_get()
-        parser_advance()
+        parser_expect(TOK_IDENT)
     while true:
         val sep_kind = par_kind_get()
         val is_dot_sep: bool = sep_kind == TOK_DOT
@@ -101,15 +194,14 @@ fn parse_use_decl() -> i64:
                 if is_lazy == 1:
                     decl_set_lazy(wc_result)
                 return wc_result
-        val kw_seg: text = use_kw_segment_text(par_kind_get())
-        if kw_seg != "":
-            module_path = module_path + sep_text + kw_seg
-            import_end = lex_token_end_get()
-            parser_advance()
+        val next_seg = consume_use_path_segment()
+        if next_seg != "":
+            module_path = module_path + sep_text + next_seg
+            import_end = _last_use_segment_end
         else:
             module_path = module_path + sep_text + par_text_get()
             import_end = lex_token_end_get()
-            parser_expect(6)
+            parser_expect(TOK_IDENT)
         # Check for trailing * without dot: use ffi.io*
         if par_kind_get() == 62:
             _parser_last_use_was_wildcard = true
@@ -196,4 +288,4 @@ fn parse_use_decl() -> i64:
         decl_set_lazy(use_result)
     use_result
 
-export parse_use_decl, use_kw_segment_text, last_use_was_wildcard
+export parse_use_decl, use_kw_segment_text, last_use_was_wildcard, consume_use_path_segment
