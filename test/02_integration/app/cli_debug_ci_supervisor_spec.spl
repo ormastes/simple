@@ -14,7 +14,7 @@ use std.nogc_sync_mut.io_runtime.{dir_create_all, file_exists, file_read, file_w
 use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
 use app.cli_debug.output_journal_v1.{output_journal_new_v1}
 use app.cli_debug.ci_failure_contract_v1.{
-    CiRunIdentityV1, CiDumpStatusV1, CiFailureLatchV1, CiFileSinkV1, CiStartV1,
+    CiRunIdentityV1, CiDumpStatusV1, CiFailureLatchV1, CiFileSinkV1, CiStartV1, CiArtifactSinkV1,
     ci_write_starting_status_v1, ci_finish_started_v1,
 }
 use app.cli_debug.ci_supervisor_v1.{CiRunSpecV1, ci_artifact_dir_v1, ci_supervise_v1}
@@ -85,7 +85,7 @@ describe "supervised real child":
         # @req: REQ-009
         # @req: REQ-014
         step("assert child")
-        val script = fixture("assert_fail.spl", "print \"before\"\nassert 1 == 2, \"queue overflow\"\nprint \"second\"\nassert 3 == 4, \"second\"\n")
+        val script = fixture("assert_fail.spl", "print \"before\"\neprint \"ASSERT-RECORD site=__assert at queue.spl:9 thread=main cond=false message=queue overflow\"\nassert 1 == 2, \"queue overflow\"\nprint \"second\"\nassert 3 == 4, \"second\"\n")
         val r = ci_supervise_v1(CiFileSinkV1(), spec_for("build/test-ci-supervisor-assert", script, 60000))
         expect(r.finish.exit_code).to_equal(134)
         expect(r.finish.error_written).to_equal(true)
@@ -145,3 +145,63 @@ describe "assert record parsing":
         expect(error.contains("Thread: main")).to_equal(true)
         expect(error.contains("Expected: queue overflow")).to_equal(true)
         expect(r.console_lines[0].contains("queue.spl:9")).to_equal(true)
+
+struct FailFirstSinkV1:
+    attempts: i64
+
+impl CiArtifactSinkV1 for FailFirstSinkV1:
+    me fn write_atomic(path: text, content: text) -> bool:
+        self.attempts = self.attempts + 1
+        if self.attempts == 1:
+            return false
+        file_write(path, content)
+
+describe "non-assert child failure classification":
+    it "a child that exits non-zero without an ASSERT-RECORD is not reported as an assert abort":
+        # @req: REQ-014
+        step("crash child")
+        val script = fixture("crash_no_record.spl", "print \"start\"\nundefined_function_for_ci_p2()\n")
+        val r = ci_supervise_v1(CiFileSinkV1(), spec_for("build/test-ci-supervisor-crash", script, 60000))
+        expect(r.finish.exit_code != 0).to_equal(true)
+        expect(r.finish.exit_code != 134).to_equal(true)
+        val status = file_read(r.artifact_dir + "/status.json")
+        expect(status.contains("\"outcome\": \"assert_abort\"")).to_equal(false)
+        expect(status.contains("\"outcome\": \"crash\"")).to_equal(true)
+        expect(r.finish.error_written).to_equal(true)
+
+    it "the real exit value is recorded in status.json raw.exit_code":
+        # @req: REQ-014
+        step("raw exit recorded")
+        val script = fixture("crash_raw.spl", "undefined_function_for_ci_p2()\n")
+        val r = ci_supervise_v1(CiFileSinkV1(), spec_for("build/test-ci-supervisor-crash-raw", script, 60000))
+        val status = file_read(r.artifact_dir + "/status.json")
+        expect(status.contains("\"exit_code\": 134")).to_equal(false)
+        expect(status.contains("\"exit_code\": 0,")).to_equal(false)
+        expect(status.contains("\"exit_code\": -1")).to_equal(false)
+
+describe "atomic exclusive artifact dir":
+    it "an already existing stem yields a distinct, already-created directory":
+        # @req: REQ-008
+        step("exclusive create")
+        val base = "build/test-ci-supervisor-exclusive"
+        val a = ci_artifact_dir_v1(base, "run-x", 1, "w0", "s1")
+        expect(file_exists(a)).to_equal(true)
+        val b = ci_artifact_dir_v1(base, "run-x", 1, "w0", "s1")
+        val c = ci_artifact_dir_v1(base, "run-x", 1, "w0", "s1")
+        expect(b == a).to_equal(false)
+        expect(c == a).to_equal(false)
+        expect(c == b).to_equal(false)
+        expect(file_exists(b)).to_equal(true)
+        expect(file_exists(c)).to_equal(true)
+
+describe "starting status write failure":
+    it "is recorded in reporter_errors and the failing run stays red":
+        # @req: REQ-008
+        step("starting status failure")
+        val script = fixture("assert_fail_start.spl", "eprint \"ASSERT-RECORD site=__assert at q.spl:3 thread=main cond=false message=boom\"\nassert 1 == 2, \"boom\"\n")
+        val r = ci_supervise_v1(FailFirstSinkV1(attempts: 0), spec_for("build/test-ci-supervisor-startfail", script, 60000))
+        expect(r.finish.exit_code).to_equal(134)
+        expect(r.finish.reporter_errors.len() >= 1).to_equal(true)
+        expect(r.finish.reporter_errors[0].contains("starting status.json")).to_equal(true)
+        val status = file_read(r.artifact_dir + "/status.json")
+        expect(status.contains("starting status.json")).to_equal(true)

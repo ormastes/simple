@@ -65,4 +65,8 @@ Implements fail-closed policy parsing and evaluation in `app.browser.qual_policy
 
 ### 3.3 `ObjectStore` Shape-Guarded JIR & `DomIdentityIndex` Benchmarks (`BPWC-W4`)
 - Extend `js_jir_lower.spl` to admit simple shaped constructors and property getters (`vm_object_store.spl` shape ID guard -> `TRAP_DEOPT` on prototype mutation, setter, `delete`, or freeze).
-- Keep `DomIdentityIndex` (`dom_identity_index.spl`) zero-whole-document-rebuild on leaf edits across `128`, `1,024`, and `10,000` nodes, counting nodes copied, index rebuilds, wrapper allocations, and dirty ancestors separately.
+- **Keep `DomIdentityIndex` (`dom_identity_index.spl`) zero-whole-document-rebuild on leaf edits across `128`, `1,024`, and `10,000` nodes, counting nodes copied, index rebuilds, wrapper allocations, and dirty ancestors separately.**
+
+### 3.4 Unified Browser GUI Theme & CSS Media Preference Authority (`C8`, `BPWC-W1`)
+- Full detail design: [simple_browser_gui_theme_carbon_design_2026-12-08.md](simple_browser_gui_theme_carbon_design_2026-12-08.md).
+- `src/app/browser/gui_theme_v1.spl` maps `fluid_light`, `fluid_dark`, `aetheric_dark`, and `aqua_light` snapshots into `BrowserChromePaletteV1` + `data-wm-theme-*` + `hosted-theme-init-v1` wire verification, while `simple_web_configure_media_preferences` drives CSS Media Queries Level 5 `@media (prefers-color-scheme)` and `@media (prefers-reduced-motion)` inside `simple_gc_async_mut` (`1.3.0`).

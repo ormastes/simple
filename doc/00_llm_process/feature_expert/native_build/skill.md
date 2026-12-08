@@ -388,7 +388,11 @@ off the `current_scope` chain, every kept scope's `binding_versions_v1`, and
 every 256 modules. 3.2 -> 2.0 MiB per module, prescan +1.6 -> +0.3 GiB, and
 the first claimed module now lowers. Trap: the `[hir-cache]` counters
 `scopes_pruned=` / `imported_layouts_dropped=` must be > 0 on a shard run,
-else the projection did not apply.
+else the projection did not apply. Trap: a scope-pruned `SymbolTable` has
+gaps below `next_scope_id`; a reader that takes a scope id must check
+`scopes.has(id)` after the range (a native missing-key `d[k]` reads 0, no
+error). Use the method `.has()`, never the free `rt_dict_contains(self.scopes, ..)`
+that broke Stage 3 in 2026-08. Spec: `symbol_table_scope_gap_spec.spl`.
 
 ## MIR shard interface-only HIR is default on (2026-12-07)
 
@@ -456,6 +460,17 @@ The no-GC runtime frees nothing outside a transient scope, so a whole-inventory 
 ## MIR shard worker: what a non-owned module keeps (2026-12-08)
 
 The worker re-runs the whole frontend, but after HIR it keeps only two things per non-owned module: the promoted `ModuleSurface` (its builders' blocks are ~26 KiB per row; runtime bookkeeping tables add more, sized by block counts) and the interface-only HIR (~1.1-2.0 MiB per module). The AST is dropped before HIR and the source text is freed after it. Skeleton parse is a no-op here: with `SIMPLE_FRONTEND_CACHE=1` the streaming route reuses the warm full-source cache entry. Dropping `imported_layouts` from the interface projection is unproven: the typecheck lint reads its keys, and whether that pass sees interface modules in a shard child is not confirmed. The lever is interface-only symbol tables (`hir_import_replica_residency_v1.md` step 2, option 3), which needs the 73 provider-symbol readers in `50.mir` closed. Per row, a `build10`-sized worker (2,455 files, ~2,455-4,170 rows, 1,872 modules) is estimated at ~3.4-5.8 GB, 50-70 % of it interface HIR. Record: `doc/08_tracking/bug/native_build_worker_rss_growth_tip_builder_2026-12-07.md` §6.4-§6.5.
+
+## HIR pool worker: one scope per module, store in a second one (2026-12-09)
+
+A HIR pool worker's peak is a per-module spike, not a slope: it sits at a floor (1.1-1.3 GB in a replay, 1.6-2.0 GB between modules in a pool run) and spikes for 10-25 s on each 0.4-0.8 MB source. `lower_streaming_hir_shard_receipt_transaction_v1` ran parse, lowering, encode and the cache store in ONE transient scope, so the store's decode, sampled self-check and entry text (1.25 GB on `generated/hir_codec.spl`) sat on top of the dead AST and lowering scratch (1.6 GB). The default shard route now stages the encoded body to `{queue}/{sha256(path)}.hirstage` (`driver_hir_shard_stage_v1.spl`), ends the lowering scope, and runs the unchanged store in a second scope. Replay: process peak 4,609 -> 3,480 MiB, entries identical up to producer identity.
+- Never move a blob between scopes by promotion: it is kept for the worker's life (~1.3 MB mean per entry). Cross by file, and pass only a bool.
+- Phase split per large module (`SIMPLE_PHASE_RSS=1` probe marks, removed): parse 0.25-1.1 GB, lowering 0.7-1.1 GB, encode 0.18-0.37 GB, store decode 0.16-0.44 GB, self-check 0.67 GB when drawn (every 8th store; the first store of a worker draws it), scope-end tail up to 0.25 GB.
+- Single-worker replay recipe: stop a full-CLI capture run after a few HIR terminals, reuse its `hirchild.*.{cmdline,environ}`, ledger snapshot and HOME (the package index snapshot lives in `$HOME/.cache/simple`), pre-publish foreign claim+terminal rows for every inventory path but the targets, empty HIR cache. The closure request identity binds the binary: capture once per binary.
+- A pool worker's relayed stdout is capped at 1 MiB, so per-module phase marks never reach the coordinator log; read them from a replay.
+- HIR cache entries differ between two runs by lane and frontend exe (line 1 header, line 2 checksum, line 4 parser binding = sha256 over the header). Compare with those three lines removed.
+- On `cc69c198833` the default `--entry-closure` route (unified file-worker pool) fails before HIR with `file not found: --target`; measure the HIR pool with `SIMPLE_FILE_WORKERS=0`.
+- Record: `doc/08_tracking/bug/hir_pool_worker_store_stacked_on_lowering_scope_2026-12-09.md`.
 
 ## HIR loop scratch leaves (2026-12-07)
 

@@ -38,6 +38,11 @@ pub struct BrowserProdCompatPolicySummaryV1:
     market_journey_min_bps: i64
     soak_navigations_min: i64
     qualifying_consecutive_runs_min: i64
+    gui_theme_count: i64
+    gui_light_theme_count: i64
+    gui_dark_theme_count: i64
+    gui_theme_contrast_min_milli: i64
+    default_gui_theme_id: text
 
 fn _error_summary(reason: text, schema: text) -> BrowserProdCompatPolicySummaryV1:
     BrowserProdCompatPolicySummaryV1(
@@ -63,7 +68,12 @@ fn _error_summary(reason: text, schema: text) -> BrowserProdCompatPolicySummaryV
         market_usable_min_bps: 0,
         market_journey_min_bps: 0,
         soak_navigations_min: 0,
-        qualifying_consecutive_runs_min: 0
+        qualifying_consecutive_runs_min: 0,
+        gui_theme_count: 0,
+        gui_light_theme_count: 0,
+        gui_dark_theme_count: 0,
+        gui_theme_contrast_min_milli: 0,
+        default_gui_theme_id: ""
     )
 
 fn _strip_quotes(raw: text) -> text:
@@ -144,6 +154,7 @@ pub fn parse_browser_prod_compat_policy_sdn_v1(raw: text) -> BrowserProdCompatPo
     var market_journey_min_bps: i64 = -1
     var soak_navigations_min: i64 = -1
     var qualifying_consecutive_runs_min: i64 = -1
+    var gui_theme_contrast_min_milli: i64 = -1
 
     var active_table = ""
     var owner_count: i64 = 0
@@ -152,11 +163,16 @@ pub fn parse_browser_prod_compat_policy_sdn_v1(raw: text) -> BrowserProdCompatPo
     var rtl_market_count: i64 = 0
     var milestone_count: i64 = 0
     var verdict_count: i64 = 0
+    var gui_theme_count: i64 = 0
+    var gui_light_theme_count: i64 = 0
+    var gui_dark_theme_count: i64 = 0
+    var default_gui_theme_id = ""
     var seen_keys: [text] = []
     var owner_ids: [text] = []
     var market_ids: [text] = []
     var milestone_ids: [text] = []
     var verdict_ids: [text] = []
+    var gui_theme_ids: [text] = []
 
     val normalized = raw.replace("\r\n", "\n")
     for raw_line in normalized.split("\n"):
@@ -175,8 +191,12 @@ pub fn parse_browser_prod_compat_policy_sdn_v1(raw: text) -> BrowserProdCompatPo
         if trimmed == "run_verdicts |verdict_code, counts_as_pass, counts_in_planned_denominator, counts_in_comparable_denominator|":
             active_table = "run_verdicts"
             continue
+        if trimmed == "gui_themes |theme_id, family_id, color_scheme, material_mode, min_contrast_milli, default_for_browser|":
+            active_table = "gui_themes"
+            continue
         if (trimmed.starts_with("feature_owners |") or trimmed.starts_with("launch_markets |") or
-                trimmed.starts_with("milestones |") or trimmed.starts_with("run_verdicts |")):
+                trimmed.starts_with("milestones |") or trimmed.starts_with("run_verdicts |") or
+                trimmed.starts_with("gui_themes |")):
             return _error_summary("unexpected table header signature", schema)
 
         val is_indented = raw_line.starts_with(" ") or raw_line.starts_with("\t")
@@ -251,6 +271,36 @@ pub fn parse_browser_prod_compat_policy_sdn_v1(raw: text) -> BrowserProdCompatPo
                 verdict_ids.push(code)
                 verdict_count = verdict_count + 1
                 continue
+            if active_table == "gui_themes":
+                if cols.len() != 6:
+                    return _error_summary("malformed gui_themes row", schema)
+                val id = cols[0].trim()
+                val fam = cols[1].trim()
+                val scheme = cols[2].trim()
+                val mat_mode = cols[3].trim()
+                val contrast = _parse_strict_nonneg_i64(cols[4])
+                val (ok_def, is_default) = _parse_strict_bool(cols[5])
+                if id == "" or fam == "" or not ok_def:
+                    return _error_summary("invalid gui_themes row", schema)
+                if _contains_text(gui_theme_ids, id):
+                    return _error_summary("duplicate gui_themes id: {id}", schema)
+                if scheme != "light" and scheme != "dark":
+                    return _error_summary("invalid gui_themes color_scheme: {scheme}", schema)
+                if mat_mode != "glass" and mat_mode != "solid":
+                    return _error_summary("invalid gui_themes material_mode: {mat_mode}", schema)
+                if contrast < 4500:
+                    return _error_summary("gui_themes min_contrast_milli below 4500", schema)
+                if is_default:
+                    if default_gui_theme_id != "":
+                        return _error_summary("multiple default gui_themes rows", schema)
+                    default_gui_theme_id = id
+                gui_theme_ids.push(id)
+                gui_theme_count = gui_theme_count + 1
+                if scheme == "light":
+                    gui_light_theme_count = gui_light_theme_count + 1
+                else:
+                    gui_dark_theme_count = gui_dark_theme_count + 1
+                continue
 
         if is_indented:
             return _error_summary("unexpected indented row outside active table", schema)
@@ -300,6 +350,8 @@ pub fn parse_browser_prod_compat_policy_sdn_v1(raw: text) -> BrowserProdCompatPo
             soak_navigations_min = _parse_strict_nonneg_i64(raw_val)
         elif key == "qualifying_consecutive_runs_min":
             qualifying_consecutive_runs_min = _parse_strict_nonneg_i64(raw_val)
+        elif key == "gui_theme_contrast_min_milli":
+            gui_theme_contrast_min_milli = _parse_strict_nonneg_i64(raw_val)
         else:
             return _error_summary("unknown policy key: {key}", schema)
 
@@ -325,7 +377,11 @@ pub fn parse_browser_prod_compat_policy_sdn_v1(raw: text) -> BrowserProdCompatPo
         return _error_summary("coverage gates outside [floor, 10000] bps", schema)
     if soak_navigations_min < 10000 or qualifying_consecutive_runs_min < 2:
         return _error_summary("soak or consecutive run requirement below floor", schema)
-    if p0_owner_count < 1 or rtl_market_count < 1 or milestone_count < 5 or verdict_count < 8:
+    if gui_theme_contrast_min_milli < 4500:
+        return _error_summary("gui_theme_contrast_min_milli below 4500 WCAG AA floor", schema)
+    if (p0_owner_count < 1 or rtl_market_count < 1 or milestone_count < 5 or verdict_count < 8 or
+            gui_theme_count < 4 or gui_light_theme_count < 1 or gui_dark_theme_count < 1 or
+            default_gui_theme_id == ""):
         return _error_summary("required policy table incomplete", schema)
 
     BrowserProdCompatPolicySummaryV1(
@@ -351,7 +407,12 @@ pub fn parse_browser_prod_compat_policy_sdn_v1(raw: text) -> BrowserProdCompatPo
         market_usable_min_bps: market_usable_min_bps,
         market_journey_min_bps: market_journey_min_bps,
         soak_navigations_min: soak_navigations_min,
-        qualifying_consecutive_runs_min: qualifying_consecutive_runs_min
+        qualifying_consecutive_runs_min: qualifying_consecutive_runs_min,
+        gui_theme_count: gui_theme_count,
+        gui_light_theme_count: gui_light_theme_count,
+        gui_dark_theme_count: gui_dark_theme_count,
+        gui_theme_contrast_min_milli: gui_theme_contrast_min_milli,
+        default_gui_theme_id: default_gui_theme_id
     )
 
 # Load and validate policy manifest from disk without following symlinks.
@@ -527,3 +588,32 @@ pub fn evaluate_perf_joint_gate_v1(
         if joint_milli >= 2000:
             return "FAIL_JOINT_TRADEOFF_EXCEEDED|joint_milli={joint_milli}"
     "PASS|joint_milli={joint_milli}"
+
+# Evaluate unified browser GUI theme parity, WCAG AA contrast, media preferences, and worker handshake gate.
+@allow(primitive_api)  # Deterministic GUI theme & media preference parity gate inputs
+pub fn evaluate_gui_theme_parity_gate_v1(
+    producer_is_self_hosted: bool,
+    theme_count_verified: i64,
+    min_observed_contrast_milli: i64,
+    contrast_floor_milli: i64,
+    prefers_color_scheme_flipped_pixels: bool,
+    prefers_reduced_motion_applied: bool,
+    worker_theme_ready_verified: bool,
+    hardcoded_chrome_bypass_count: i64
+) -> text:
+    """Evaluate unified browser/GUI theme parity, @media prefers-* responsiveness, and worker handshake."""
+    if not producer_is_self_hosted:
+        return "DIAGNOSTIC_SEED_ONLY"
+    if theme_count_verified < 4:
+        return "FAIL_THEME_COUNT"
+    if contrast_floor_milli < 4500 or min_observed_contrast_milli < contrast_floor_milli:
+        return "FAIL_CONTRAST_FLOOR"
+    if not prefers_color_scheme_flipped_pixels:
+        return "FAIL_MEDIA_COLOR_SCHEME"
+    if not prefers_reduced_motion_applied:
+        return "FAIL_MEDIA_REDUCED_MOTION"
+    if not worker_theme_ready_verified:
+        return "FAIL_WORKER_THEME_WIRE"
+    if hardcoded_chrome_bypass_count != 0:
+        return "FAIL_HARDCODED_CHROME_BYPASS"
+    "PASS"

@@ -12,7 +12,7 @@ use compiler.driver.cache.package_module_index.{
     package_module_index_read_snapshot_v1}
 use std.common.crypto.sha256.{sha256_text}
 use std.scv.compile_snapshot_values_v1.{ScvCompileSnapshotV1}
-use app.compiler_entrypoint.source_authority.{compiler_source_authority_acquire_v1,
+use app.compiler_entrypoint.source_authority.{CompilerSourceAuthorityV1, compiler_source_authority_acquire_v1,
     compiler_source_authority_publish_v1, compiler_source_authority_clear_v1,
     compiler_source_authority_open_published_v1}
 use std.scv.compile_source_inventory_core.{compile_source_inventory_checkout_cache_root_v1,
@@ -166,6 +166,25 @@ fn compiler_entrypoint_admit_v1(source_roots: [text]) -> CompilerEntrypointAdmis
         root, snapshot.snapshot_root, snapshot.revision_id,
         active_index_digest, authority.inventory_generation)
 
+# A coordinator that also needs the exact source handle (for warm receipt
+# selection) must use the paired admission, never publish source alone.
+pub fn compiler_entrypoint_admit_source_authority_v1(source_roots: [text]) -> Result<CompilerSourceAuthorityV1, text>:
+    val admitted = compiler_entrypoint_admit_v1(source_roots)
+    if not admitted.valid:
+        return Err(admitted.reason)
+    val authority = compiler_source_authority_open_published_v1(admitted.root)
+    if not authority.valid:
+        if not compiler_source_authority_clear_v1():
+            return Err("source-authority-env-clear-failed")
+        return Err(authority.reason)
+    if authority.snapshot.snapshot_root != admitted.snapshot_root or
+            authority.snapshot.revision_id != admitted.revision_id or
+            authority.inventory_generation != admitted.inventory_generation:
+        if not compiler_source_authority_clear_v1():
+            return Err("source-authority-env-clear-failed")
+        return Err("source-authority-admission-binding-mismatch")
+    Ok(authority)
+
 # The same binding rules as fresh admission, but no publication.
 fn compiler_entrypoint_inherited_index_reason_v1(
     index: PackageModuleIndexReadV1, snapshot: ScvCompileSnapshotV1,
@@ -275,6 +294,7 @@ fn compiler_entrypoint_frozen_env_path_v1(path: text) -> text:
 
 export CompilerEntrypointAdmissionV1
 export compiler_entrypoint_admit_v1, compiler_entrypoint_frozen_path_v1
+export compiler_entrypoint_admit_source_authority_v1
 export compiler_entrypoint_frozen_env_path_v1
 export compiler_entrypoint_index_transition_v1
 export compiler_entrypoint_binding_generation_v1

@@ -135,6 +135,49 @@ pub fn native_source_admission_from_loaded_or_subset_v1(root: text,
         inventory_generation, selection.binding_digest, selection_receipt_digest,
         sha256_text(loaded_wire), paths.len())))
 
+# Ordinary unit children load logical aliases of authenticated physical
+# SourceFiles. Check every logical row, but do not mint compact authority for
+# an expanded alias vector: the full environment identity is the safe owner.
+# The explicit physical proof path below remains strict and duplicate-free.
+@allow(primitive_api)  # internal admitted inventory generation and source byte counts
+pub fn native_ordinary_source_admission_from_logical_v1(root: text,
+        source_inventory_digest: text, inventory_generation: i64,
+        selection: NativeEntryClosureSelectionV1, selection_receipt_digest: text,
+        paths: [text], digests: [text], byte_counts: [i64], module_names: [text]) -> Result<NativePostMirSourceAdmissionV1?, text>:
+    if paths.len() < 1 or paths.len() != digests.len() or
+            paths.len() != byte_counts.len() or paths.len() != module_names.len():
+        return Err("post-mir-source-owner-shape")
+    var physical_rows: {text: i64} = {}
+    var logical_rows: {text: bool} = {}
+    var unique_paths: [text] = []
+    var unique_digests: [text] = []
+    var unique_lengths: [i64] = []
+    var has_aliases = false
+    for row in 0..paths.len():
+        val path = paths[row]
+        val name = module_names[row]
+        if name == "" or name.contains("\n") or name.contains("\r") or logical_rows.contains_key(name):
+            return Err("post-mir-source-ambiguous")
+        logical_rows[name] = true
+        if physical_rows.contains_key(path):
+            val first = physical_rows[path]
+            if digests[first] != digests[row] or byte_counts[first] != byte_counts[row]:
+                return Err("post-mir-source-ambiguous")
+            has_aliases = true
+        else:
+            # The receipt cap applies to distinct physical identities, not
+            # the already-loaded logical alias rows.
+            if unique_paths.len() >= 20000: return Err("post-mir-source-owner-shape")
+            physical_rows[path] = row
+            unique_paths.push(path)
+            unique_digests.push(digests[row])
+            unique_lengths.push(byte_counts[row])
+    val checked = native_source_admission_from_loaded_or_subset_v1(root,
+        source_inventory_digest, inventory_generation, selection, selection_receipt_digest,
+        unique_paths, unique_digests, unique_lengths, true)?
+    if has_aliases: return Ok(None)
+    Ok(checked)
+
 @allow(primitive_api)
 pub fn native_post_mir_source_admission_from_loaded_v1(root: text,
         source_inventory_digest: text, inventory_generation: i64,

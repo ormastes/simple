@@ -1,0 +1,89 @@
+# @req REQ-SSPEC-APP
+# design: doc/05_design/app/debug_session_broker/{design.md,impl_brief.md} item G
+# End to end through parser -> mode -> in-process broker seam -> owner loop -> DebugServiceV1
+# adapter -> renderers. Cross-process launch is item H; here one seam spans launch and wait.
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io_runtime.{env_set, file_exists}
+use app.cli_debug.debug_bg_cli_v1.{
+    DebugBgArgsV1, parse_debug_bg_args, seam_new, debug_bg_launch_on_v1, debug_wait_on_v1,
+    debug_inspect_session_on_v1, debug_help_topic_v1, debug_ci_run_v1,
+}
+
+fn parsed(args: [text]) -> DebugBgArgsV1:
+    parse_debug_bg_args(args).unwrap()
+
+fn count_next(lines: [text]) -> i64:
+    var n = 0
+    for l in lines:
+        if l.starts_with("Next:"):
+            n = n + 1
+    n
+
+describe "simple debug --bg then wait (one seam)":
+    it "prints RUNNING, Output and exactly one Next":
+        val a = parsed(["--bg", "./queue"])
+        val r = debug_bg_launch_on_v1(seam_new("host"), "host", a, false)
+        expect(r.out.code).to_equal(0)
+        expect(r.out.lines.len()).to_equal(3)
+        expect(r.out.lines[0]).to_equal("RUNNING host/d1")
+        expect(r.out.lines[1].starts_with("Output: ")).to_equal(true)
+        expect(r.out.lines[1].ends_with("host/d1/output.jsonl")).to_equal(true)
+        expect(count_next(r.out.lines)).to_equal(1)
+        expect(r.out.lines[2]).to_equal("Next: simple debug wait host/d1 --after 0 --timeout 5s")
+
+    it "a second launch mints a new, non-recycled sid on the same seam":
+        val a = parsed(["--bg", "./queue"])
+        val r1 = debug_bg_launch_on_v1(seam_new("host"), "host", a, false)
+        val r2 = debug_bg_launch_on_v1(r1.seam, "host", a, false)
+        expect(r2.out.lines[0]).to_equal("RUNNING host/d2")
+
+    it "wait on a running session times out with sampled state, cursor and a wait hint":
+        val a = parsed(["--bg", "./queue"])
+        val r1 = debug_bg_launch_on_v1(seam_new("host"), "host", a, false)
+        val w = debug_wait_on_v1(r1.seam, parsed(["wait", "host/d1", "--after", "0", "--timeout", "5s"]), false)
+        expect(w.out.code).to_equal(0)
+        expect(w.out.lines[0]).to_equal("RUNNING host/d1  stop=0  cursor=0")
+        expect(w.out.lines[1]).to_equal("Next: simple debug wait host/d1 --after 0 --timeout 5s")
+        expect(count_next(w.out.lines)).to_equal(1)
+
+    it "wait on an unknown session is an error, not a fabricated state":
+        val w = debug_wait_on_v1(seam_new("host"), parsed(["wait", "host/d9", "--after", "0"]), false)
+        expect(w.out.code).to_equal(1)
+        expect(w.out.lines[0].starts_with("Error: ")).to_equal(true)
+
+    it "inspect <daemon>/<sid> --session observes the live session":
+        val r1 = debug_bg_launch_on_v1(seam_new("host"), "host", parsed(["--bg", "./queue"]), false)
+        val i = debug_inspect_session_on_v1(r1.seam, parsed(["inspect", "--session", "host/d1"]), false)
+        expect(i.out.code).to_equal(0)
+        expect(i.out.lines[0]).to_equal("RUNNING host/d1  stop=0  cursor=0")
+
+    it "--json returns exactly one parseable object":
+        val r = debug_bg_launch_on_v1(seam_new("host"), "host", parsed(["--bg", "./queue"]), true)
+        expect(r.out.lines.len()).to_equal(1)
+        val j = r.out.lines[0]
+        expect(j.starts_with("\{")).to_equal(true)
+        expect(j.ends_with("\}")).to_equal(true)
+        expect(j.contains("\"session\":\"host/d1\"")).to_equal(true)
+        expect(j.contains("\"argv\":[\"simple\",\"debug\",\"wait\",\"host/d1\",\"--after\",\"0\",\"--timeout\",\"5s\"]")).to_equal(true)
+
+describe "CI mode":
+    it "an unsupported live mode under CI is a config error (125)":
+        val live = debug_ci_run_v1(parsed(["wait", "host/d1"]), false)
+        expect(live.code).to_equal(125)
+        val repl = debug_ci_run_v1(parsed(["--ci"]), false)
+        expect(repl.code).to_equal(125)
+
+describe "help topics stay startup-light":
+    it "help bg and help daemon print one Next line and never create the daemon registry":
+        val root = "build/test-debug-bg-no-registry"
+        val _e = env_set("SIMPLE_DEBUG_ROOT", root)
+        val bg = debug_help_topic_v1("bg", false)
+        val dm = debug_help_topic_v1("daemon", false)
+        expect(bg.code).to_equal(0)
+        expect(dm.code).to_equal(0)
+        expect(count_next(bg.lines[0].split("\n"))).to_equal(1)
+        expect(count_next(dm.lines[0].split("\n"))).to_equal(1)
+        expect(file_exists(root)).to_equal(false)
+
+    it "an unknown topic is an error":
+        expect(debug_help_topic_v1("nope", false).code).to_equal(2)

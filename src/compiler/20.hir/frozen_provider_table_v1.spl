@@ -40,6 +40,11 @@ use std.common.binary_inspect.{hex_to_bytes}
 use std.common.crypto.sha256.{sha256_u8_hex, sha256_text}
 use std.common.hash.xxh3.{xxh3_128_hex_text}
 use std.common.text_bytes.{text_to_utf8_bytes, bytes_to_text, utf8_bytes_valid}
+use compiler.common.cache_contract.canonical_cache_codec_v1.{
+    FrozenPayloadFormatV1,
+    canonical_frozen_immutable_encode_parts_v1,
+    canonical_frozen_immutable_decode_v1
+}
 use std.nogc_sync_mut.io.file_ops.{file_write_bytes,
     file_read_regular_no_follow_bounded_bytes, file_publish_noreplace_raw,
     secure_temp_dir_raw}
@@ -152,7 +157,18 @@ pub struct FrozenProviderBuilderV1:
     seen_names: Dict<text, bool>
     sealed: bool
 
-# reason: immutable sealed FPT1/FPT2 artifact stores binary offsets, lengths, optional mapped handle, and generation number
+# reason: pin lease tracks generation, monotonic lease ID, active boolean guard, and optional SCV revision pin
+@allow(primitive_api)
+pub struct ProviderPinLeaseV1:
+    artifact_id: text
+    provider_id: text
+    generation: i64
+    process_instance_id: text
+    lease_id: i64
+    active: bool
+    scv_revision_id: text = ""
+
+# reason: immutable sealed FPT1/FPT2 artifact stores binary offsets, lengths, optional mapped handle, SCV pin, and generation number
 @allow(primitive_api)
 pub struct FrozenProviderArtifactV1:
     artifact_id: text
@@ -169,6 +185,12 @@ pub struct FrozenProviderArtifactV1:
     name_to_ordinal: Dict<text, i64>
     backing_path: text
     mapped_handle: FrozenProviderMappedHandleV1? = None
+    scv_revision_id: text = ""
+    pin_lease: ProviderPinLeaseV1? = None
+
+pub struct FrozenProviderScvPinPortV1:
+    pin_fn: fn(text, text) -> Result<i64, text>
+    unpin_fn: fn(text, text)
 
 # reason: FPT2 flat HirType arena record input carries integer type tag, flags, and parameter span
 @allow(primitive_api)
@@ -215,15 +237,7 @@ pub struct Fpt2ResolvedDeclV1:
     body_off: i64
     body_len: i64
 
-# reason: pin lease tracks generation, monotonic lease ID, and active boolean guard
-@allow(primitive_api)
-pub struct ProviderPinLeaseV1:
-    artifact_id: text
-    provider_id: text
-    generation: i64
-    process_instance_id: text
-    lease_id: i64
-    active: bool
+# Removed duplicate ProviderPinLeaseV1 (moved above FrozenProviderArtifactV1)
 
 # reason: private importer overlay entry stores reexport and inline-use booleans
 @allow(primitive_api)
@@ -257,6 +271,8 @@ pub struct FrozenProviderStoreV1:
     next_lease_id: i64
     process_instance_id: text
     storage_root: text
+    scv_pin_counts: Dict<text, i64> = {}
+    retired_lease_ids: Dict<text, bool> = {}
 
 # reason: pin operation result carries ok/error status around updated store and lease
 @allow(primitive_api)
@@ -1698,6 +1714,218 @@ pub fn frozen_provider_fpt2_load_inline_body_mmap_v1(
         port, handle, handle.body_section_off, handle.body_section_len,
         resolved.body_off, resolved.body_len)
 
+# ============================================================================
+# IAS M5 / REV-01: ProviderPinLeaseV1 + SCV Pin Binding & Kind-6 Envelope
+# ============================================================================
+
+pub val FPT_KIND6_SCHEMA_ID_V1: text = "simple.frozen-hir-provider-fpt1/v1"
+
+pub fn frozen_provider_scv_pin_port_v1(
+    pin_fn: fn(text, text) -> Result<i64, text>,
+    unpin_fn: fn(text, text)
+) -> FrozenProviderScvPinPortV1:
+    FrozenProviderScvPinPortV1(pin_fn: pin_fn, unpin_fn: unpin_fn)
+
+pub fn frozen_provider_attach_pin_lease_v1(
+    artifact: FrozenProviderArtifactV1,
+    lease: ProviderPinLeaseV1,
+    scv_revision_id: text = ""
+) -> Result<FrozenProviderArtifactV1, text>:
+    if not lease.active:
+        return Err("lease-inactive")
+    if (lease.artifact_id != artifact.artifact_id or
+            lease.provider_id != artifact.provider_id or
+            lease.generation != artifact.generation):
+        return Err("lease-artifact-mismatch")
+    val resolved_rev = if scv_revision_id != "": scv_revision_id else: lease.scv_revision_id
+    val bound_lease = ProviderPinLeaseV1(
+        artifact_id: lease.artifact_id,
+        provider_id: lease.provider_id,
+        generation: lease.generation,
+        process_instance_id: lease.process_instance_id,
+        lease_id: lease.lease_id,
+        active: true,
+        scv_revision_id: resolved_rev
+    )
+    var next_art = artifact
+    next_art.scv_revision_id = resolved_rev
+    next_art.pin_lease = Some(bound_lease)
+    Ok(next_art)
+
+fn _fpt_clone_i64_dict(src: Dict<text, i64>) -> Dict<text, i64>:
+    var out: Dict<text, i64> = {}
+    for k in src.keys():
+        out[k] = src[k]
+    out
+
+fn _fpt_clone_bool_dict(src: Dict<text, bool>) -> Dict<text, bool>:
+    var out: Dict<text, bool> = {}
+    for k in src.keys():
+        out[k] = src[k]
+    out
+
+fn _fpt_clone_artifacts_dict(
+    src: Dict<text, FrozenProviderArtifactV1>
+) -> Dict<text, FrozenProviderArtifactV1>:
+    var out: Dict<text, FrozenProviderArtifactV1> = {}
+    for k in src.keys():
+        out[k] = src[k]
+    out
+
+fn _fpt_scv_pin_key(scv_cache_root: text, scv_revision_id: text) -> text:
+    scv_cache_root + "|" + scv_revision_id
+
+# reason: integer generation parameter accompanies provider identity for SCV-pinned provider lease acquisition
+@allow(primitive_api)
+pub fn frozen_provider_pin_with_scv_v1(
+    store: FrozenProviderStoreV1,
+    provider_id: text,
+    generation: i64,
+    scv_cache_root: text,
+    scv_revision_id: text,
+    scv_port: FrozenProviderScvPinPortV1?
+) -> FrozenProviderPinResultV1:
+    val base = frozen_provider_pin_v1(store, provider_id, generation)
+    if not base.ok:
+        return base
+    var next_store = base.store
+    var next_scv_counts = _fpt_clone_i64_dict(next_store.scv_pin_counts)
+    if scv_revision_id != "" and scv_cache_root != "":
+        val scv_key = _fpt_scv_pin_key(scv_cache_root, scv_revision_id)
+        val prev_scv = next_scv_counts.get(scv_key) ?? 0
+        if prev_scv == 0:
+            match scv_port:
+                case Some(port):
+                    match (port.pin_fn)(scv_cache_root, scv_revision_id):
+                        case Err(err):
+                            val rolled_back = frozen_provider_retire_pin_v1(base.store, base.lease)
+                            return FrozenProviderPinResultV1(
+                                ok: false, error: err, store: rolled_back.store,
+                                lease: _fpt_empty_lease(store.process_instance_id))
+                        case Ok(_): pass
+                case None: pass
+        next_scv_counts[scv_key] = prev_scv + 1
+    next_store.scv_pin_counts = next_scv_counts
+    val bound_lease = ProviderPinLeaseV1(
+        artifact_id: base.lease.artifact_id,
+        provider_id: base.lease.provider_id,
+        generation: base.lease.generation,
+        process_instance_id: base.lease.process_instance_id,
+        lease_id: base.lease.lease_id,
+        active: true,
+        scv_revision_id: scv_revision_id
+    )
+    val key = _fpt_artifact_key(provider_id, generation)
+    if next_store.artifacts.contains_key(key):
+        val attached = frozen_provider_attach_pin_lease_v1(
+            next_store.artifacts[key], bound_lease, scv_revision_id)
+        if attached.is_ok():
+            var next_arts = _fpt_clone_artifacts_dict(next_store.artifacts)
+            next_arts[key] = attached.unwrap()
+            next_store.artifacts = next_arts
+    FrozenProviderPinResultV1(ok: true, error: "", store: next_store, lease: bound_lease)
+
+pub fn frozen_provider_retire_pin_with_scv_v1(
+    store: FrozenProviderStoreV1,
+    lease: ProviderPinLeaseV1,
+    scv_cache_root: text,
+    scv_port: FrozenProviderScvPinPortV1?
+) -> FrozenProviderPinResultV1:
+    val lid_key = "{lease.lease_id}"
+    if store.retired_lease_ids.contains_key(lid_key):
+        return FrozenProviderPinResultV1(
+            ok: false, error: "stale-or-foreign-lease", store: store, lease: lease)
+    val retired = frozen_provider_retire_pin_v1(store, lease)
+    if not retired.ok:
+        return retired
+    var next_store = retired.store
+    var next_retired = _fpt_clone_bool_dict(next_store.retired_lease_ids)
+    next_retired[lid_key] = true
+    next_store.retired_lease_ids = next_retired
+    val key = _fpt_artifact_key(lease.provider_id, lease.generation)
+    val remaining = next_store.pin_counts.get(key) ?? 0
+    if remaining == 0 and next_store.artifacts.contains_key(key):
+        var art = next_store.artifacts[key]
+        art.pin_lease = None
+        art.scv_revision_id = ""
+        var next_arts = _fpt_clone_artifacts_dict(next_store.artifacts)
+        next_arts[key] = art
+        next_store.artifacts = next_arts
+    if lease.scv_revision_id != "" and scv_cache_root != "":
+        val scv_key = _fpt_scv_pin_key(scv_cache_root, lease.scv_revision_id)
+        var next_scv_counts = _fpt_clone_i64_dict(next_store.scv_pin_counts)
+        val cur_scv = next_scv_counts.get(scv_key) ?? 0
+        val rem_scv = if cur_scv > 1: cur_scv - 1 else: 0
+        if rem_scv == 0:
+            next_scv_counts.remove(scv_key)
+            match scv_port:
+                case Some(port):
+                    (port.unpin_fn)(scv_cache_root, lease.scv_revision_id)
+                case None: pass
+        else:
+            next_scv_counts[scv_key] = rem_scv
+        next_store.scv_pin_counts = next_scv_counts
+    FrozenProviderPinResultV1(ok: true, error: "", store: next_store, lease: retired.lease)
+
+fn _fpt_kind6_type_args_digest(provider_id: text, type_args_digest: text) -> text:
+    if type_args_digest != "":
+        return type_args_digest
+    sha256_text("frozen-provider-table/v1:" + provider_id)
+
+pub fn frozen_provider_artifact_to_kind6_v1(
+    artifact: FrozenProviderArtifactV1,
+    revision_id: text,
+    type_args_digest: text = ""
+) -> Result<[u8], text>:
+    if artifact.encoded_bytes.len() < FPT_HEADER_BYTES_V1 + FPT_TRAILER_DIGEST_BYTES_V1:
+        return Err("E_FROZEN_TAMPERED: provider artifact has no encoded FPT1/FPT2 payload bytes")
+    val resolved_rev = if revision_id != "": revision_id else: artifact.scv_revision_id
+    val resolved_args = _fpt_kind6_type_args_digest(artifact.provider_id, type_args_digest)
+    val fmt = if (artifact.encoded_bytes.len() >= 4 and
+            artifact.encoded_bytes[0] == 0x46u8 and artifact.encoded_bytes[1] == 0x50u8 and
+            artifact.encoded_bytes[2] == 0x54u8 and artifact.encoded_bytes[3] == 0x31u8):
+        FrozenPayloadFormatV1.Fpt1
+    else:
+        FrozenPayloadFormatV1.Raw
+    canonical_frozen_immutable_encode_parts_v1(
+        FPT_KIND6_SCHEMA_ID_V1, resolved_args, resolved_rev, fmt, artifact.encoded_bytes)
+
+pub fn frozen_provider_artifact_from_kind6_v1(
+    encoded: [u8],
+    provider_id: text,
+    revision_id: text,
+    type_args_digest: text = ""
+) -> Result<FrozenProviderArtifactV1, text>:
+    val resolved_args = _fpt_kind6_type_args_digest(provider_id, type_args_digest)
+    val dec = canonical_frozen_immutable_decode_v1(
+        encoded, FPT_KIND6_SCHEMA_ID_V1, resolved_args, revision_id)
+    if not dec.ok:
+        return Err(dec.error)
+    val obj = match dec.value:
+        case Some(v): v
+        case None: return Err("E_FROZEN_TAMPERED: missing decoded kind-6 provider payload")
+    val is_fpt1_magic = (obj.payload_bytes.len() >= 4 and
+        obj.payload_bytes[0] == 0x46u8 and obj.payload_bytes[1] == 0x50u8 and
+        obj.payload_bytes[2] == 0x54u8 and obj.payload_bytes[3] == 0x31u8)
+    val is_fpt2_magic = (obj.payload_bytes.len() >= 4 and
+        obj.payload_bytes[0] == 0x46u8 and obj.payload_bytes[1] == 0x50u8 and
+        obj.payload_bytes[2] == 0x54u8 and obj.payload_bytes[3] == 0x32u8)
+    var art = match obj.payload_format:
+        case FrozenPayloadFormatV1.Fpt1:
+            if not is_fpt1_magic:
+                return Err("E_FROZEN_TAMPERED: Fpt1 format payload missing FPT1 magic")
+            frozen_provider_decode_validated_v1(obj.payload_bytes)?
+        case FrozenPayloadFormatV1.Raw:
+            if not is_fpt2_magic:
+                return Err("E_FROZEN_TAMPERED: Raw format provider payload missing FPT2 magic")
+            frozen_provider_fpt2_decode_validated_v1(obj.payload_bytes)?
+        case _:
+            return Err("E_FROZEN_TAMPERED: unexpected kind-6 provider payload format")
+    if art.provider_id != provider_id:
+        return Err("E_FROZEN_TAMPERED: decoded provider_id '{art.provider_id}' != '{provider_id}'")
+    art.scv_revision_id = revision_id
+    Ok(art)
+
 export FPT_HEADER_BYTES_V1, FPT_ROW_BYTES_V1, FPT_TRAILER_DIGEST_BYTES_V1, FPT_VERSION_V1, FPT_VERSION_V2
 export FPT_TABLE_DECL, FPT_TABLE_INLINE_BODY
 export FPT_DECL_FN, FPT_DECL_STRUCT, FPT_DECL_CLASS, FPT_DECL_ENUM, FPT_DECL_TRAIT, FPT_DECL_CONST, FPT_DECL_EXTERN_FN
@@ -1708,6 +1936,11 @@ export ProviderDeclInputV1, ProviderDeclRefV1, FrozenProviderDeclRowV1, Resolved
 export Fpt2TypeNodeInputV1, Fpt2LayoutNodeInputV1, Fpt2DeclInputV1, Fpt2ModuleInputV1
 export Fpt2ModuleDirectoryEntryV1, Fpt2ResolvedDeclV1
 export FrozenProviderBuilderV1, FrozenProviderArtifactV1, ProviderPinLeaseV1
+export FrozenProviderScvPinPortV1
+export FPT_KIND6_SCHEMA_ID_V1
+export frozen_provider_scv_pin_port_v1, frozen_provider_attach_pin_lease_v1
+export frozen_provider_pin_with_scv_v1, frozen_provider_retire_pin_with_scv_v1
+export frozen_provider_artifact_to_kind6_v1, frozen_provider_artifact_from_kind6_v1
 export ImporterBindingEntryV1, ImporterBindingOverlayV1, FrozenProviderStoreV1
 export FrozenProviderPinResultV1, FrozenProviderResolveResultV1, FrozenProviderBodyResultV1
 export frozen_provider_builder_new_v1, frozen_provider_builder_add_v1, frozen_provider_seal_v1

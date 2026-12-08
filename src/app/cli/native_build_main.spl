@@ -31,10 +31,10 @@ use compiler.common.build_mode_resolver.{build_mode_resolve_with_cap_from_args_v
 use compiler.backend.linker.mold.{probe_build_mode_capability_v1}
 use app.cli.bootstrap_focused_native_build_args.{focused_native_build_target}
 use app.compiler_entrypoint.source_authority.{CompilerSourceAuthorityV1,
-    compiler_source_authority_acquire_v1,
-    compiler_source_authority_publish_v1, compiler_source_authority_clear_v1,
+    compiler_source_authority_clear_v1,
     compiler_source_authority_open_published_v1,
     compiler_source_authority_selected_scope_v1}
+use app.compiler_entrypoint.admission.{compiler_entrypoint_admit_source_authority_v1}
 use app.cli.native_build_shard_admission.{native_build_hir_shard_policy_v1,
     native_build_capsule_hir_warmup_selected_v1,
     native_build_shard_count_for_closure_v1, native_build_small_closure_max_v1}
@@ -49,8 +49,7 @@ use app.io._CliCompile.native_build_closure_request_admit.{native_build_closure_
 use compiler.common.library_mode_policy_v1.{library_mode_parse_args_v1, library_mode_closure_digest_v1}
 use compiler.driver.driver_build.native_entry_closure_owner.{native_entry_closure_request_open_v1,
     native_entry_closure_handoff_prepare_capsule_v1, native_entry_closure_handoff_clear_v1}
-use std.scv.compile_source_inventory.{compile_source_inventory_plain_checkout_v1,
-    compile_source_inventory_checkout_cache_root_v1}
+use std.scv.compile_source_inventory.{compile_source_inventory_plain_checkout_v1}
 use app.io._CliCompile.native_build_snapshot_roots.{native_build_authority_source_roots_v1,
     native_build_is_value_consuming_flag, native_build_entry_and_sources_v1}
 use app.cli.optional_tool_dispatch_v1.{optional_tool_refresh_workarounds_here_v1}
@@ -147,7 +146,7 @@ use compiler.driver.driver_build.native_file_worker_v1.{NATIVE_FILE_WORKERS_ENV_
     NATIVE_FILE_WORKER_QUEUE_ENV_V1, NATIVE_FILE_WORKER_HIR_QUEUE_ENV_V1, NATIVE_FILE_WORKER_OWNER_ENV_V1,
     NativeFileWorkerReceiptV1, native_bootstrap_stage3_per_file_selected_v1, native_unit_pool_pricing_selected_v1,
     native_file_worker_spec_from_args_v1,
-    native_file_worker_spec_valid_v1, native_file_worker_child_args_v1, native_file_worker_batch_from_env_v1,
+    native_file_worker_spec_valid_v1, native_file_worker_final_role_v1, native_file_worker_child_args_v1, native_file_worker_batch_from_env_v1,
     NATIVE_FILE_WORKER_BATCH_ENV_V1, native_file_worker_plan_batch_v1, native_file_worker_plan_batch_for_host_v1,
     native_file_worker_mir_count_v1, native_file_worker_receipt_publish_v1, native_file_worker_receipts_in_v1,
     native_file_worker_owner_claims_v1, native_file_worker_terminal_state_v1, native_file_worker_inventory_rows_v1,
@@ -1721,6 +1720,8 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
     var peak_live: i64 = 0
     # Says once per pool when the probe ran unscoped (its garbage then leaks).
     var probe_scope_noted = false
+    # Same, once per pool, for the HIR steady-tick check's scope.
+    var steady_scope_noted = false
     while pending.len() > 0 and not hir_shard_recovery_blocked(queue_dir):
         var replacements: [i64] = []
         # Slot pool, not waves: a worker starts as soon as any of the
@@ -1906,7 +1907,10 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                     val steady_scope = shard_pool_live_probe_scope_begin_v1()
                     hir_steady = not hir_shard_recovery_blocked(queue_dir) and
                         hir_owners[idx].tick_is_steady_v1(false, time_now_monotonic_ms())
-                    val _steady_scope_closed = shard_pool_live_probe_scope_end_v1(steady_scope)
+                    val steady_scope_closed = shard_pool_live_probe_scope_end_v1(steady_scope)
+                    if (not steady_scope or not steady_scope_closed) and not steady_scope_noted:
+                        steady_scope_noted = true
+                        eprint("[{label}] steady-tick check ran without a transient scope (begin={steady_scope} end={steady_scope_closed}); its garbage is not reclaimed")
                 if hir_steady:
                     pass
                 elif label == "hir-shard":
@@ -2532,7 +2536,10 @@ pub fn native_build_focused_capsule_shards_v1(base: [text], args: [text], allow_
             capsule_closure_files, capsule_small_closure_max)
     if parse_count > 1 and (not allow_mir or not native_bootstrap_stage3_per_file_selected_v1(env_get_nullable(NATIVE_FILE_WORKERS_ENV_V1) ?? NATIVE_PER_FILE_PIPELINE_DEFAULT_V1, env_get(NATIVE_BOOTSTRAP_WHOLE_PROGRAM_ENV_V1) ?? "") or (env_get("SIMPLE_MIR_SHARDING") ?? "") == "0" or (env_get("SIMPLE_PARSE_SHARDING") ?? "") == "1"):
         print "[capsule-shard] parse shards={parse_count}"
-        run_parse_shards_with_base(base, parse_count, simple_bin, timeout_ms)
+        var parse_base = ["run", "src/app/cli/parse_shard_main.spl"]
+        for i in 2..base.len():
+            parse_base = parse_base.push(base[i])
+        run_parse_shards_with_base(parse_base, parse_count, simple_bin, timeout_ms)
     # The DEFAULT per-file worker pool (explicit SIMPLE_FILE_WORKERS=0 opts out)
     # replaces the HIR pass + MIR pass below with one claim-loop pool. A refused
     # pool returns "fail" (error on stderr); it never continues to the two-pass path.
@@ -3275,6 +3282,16 @@ pub fn native_build_child_bind_parent_v1() -> bool:
 # child, then lowers + emits objects through a MIR child once the HIR ledger is
 # complete (whole-program HIR gate -- see native_file_worker_v1.spl). Exit 0 only
 # when every child succeeded and the MIR ledger has no unclaimed row.
+@allow(primitive_api)  # internal process exit status contract
+pub fn native_build_file_worker_admitted_entry_v1(payload: [text]) -> i64:
+    if (env_get("SIMPLE_NATIVE_BUILD_WORKER") ?? "") != "1" or not native_file_worker_final_role_v1(payload):
+        eprint "[file-worker] invalid admitted role"
+        return 1
+    var base = ["run", "src/app/cli/native_build_worker.spl"]
+    for arg in payload:
+        base = base.push(arg)
+    run_native_file_worker_v1(base)
+
 pub fn run_native_file_worker_v1(args: [text]) -> i64:
     val spec = native_file_worker_spec_from_args_v1(args)
     val owner = env_get(NATIVE_FILE_WORKER_OWNER_ENV_V1) ?? spec
@@ -3792,17 +3809,13 @@ fn _run_native_build_worker_request_v1(
             native_build_admission_hint_eprint_v1(args, scv_root)
             log_build_trace("coordinator:admission:refused reason=source-inventory-scope-unsupported (entry and --source dirs must live under root)")
             return 1
-        val cold_init = (env_get("SIMPLE_SCV_INVENTORY_COLD_INIT") ?? "") == "1"
-        val authority = compiler_source_authority_acquire_v1(scv_root,
-            compile_source_inventory_checkout_cache_root_v1(scv_root), source_roots, cold_init)
-        if not authority.valid:
-            eprint "SCV-E-ADMISSION: " + authority.reason
-            native_build_admission_hint_eprint_v1(args, scv_root)
-            log_build_trace("coordinator:admission:refused reason={authority.reason}")
-            return 1
-        if not compiler_source_authority_publish_v1(authority):
-            eprint "SCV-E-ADMISSION: snapshot-authority-env-publish-failed"
-            return 1
+        val authority = match compiler_entrypoint_admit_source_authority_v1(source_roots):
+            case Ok(value): value
+            case Err(reason):
+                eprint "SCV-E-ADMISSION: " + reason
+                native_build_admission_hint_eprint_v1(args, scv_root)
+                log_build_trace("coordinator:admission:refused reason={reason}")
+                return 1
         coordinator_authority = Some(authority)
     native_build_coordinator_span_end_v1("source_admission", source_admission_start_ms)
     if phase_tracker.is_some() and res_span_id >= 0:
@@ -3961,7 +3974,7 @@ fn _run_native_build_worker_request_v1(
                 env_get(NATIVE_BOOTSTRAP_WHOLE_PROGRAM_ENV_V1) ?? "",
                 env_get_nullable(NATIVE_FILE_WORKERS_ENV_V1) ?? NATIVE_PER_FILE_PIPELINE_DEFAULT_V1,
                 env_get("SIMPLE_MIR_SHARDING") ?? "")):
-        val unified_result = native_build_focused_capsule_shards_v1(forwarded_args, args, true)
+        val unified_result = native_build_focused_capsule_shards_v1(worker_args, args, true)
         if unified_result == "fail":
             native_build_env_restore_v1("SIMPLE_MIR_SHARD_LINK", old_mir_link)
             native_build_env_restore_v1("SIMPLE_MIR_SHARD_EXPORT_DIR", old_mir_export_dir)

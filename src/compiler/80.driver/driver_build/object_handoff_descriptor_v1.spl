@@ -22,8 +22,11 @@ use std.common.task_runner.fiber_scheduler.{FiberSchedV1,
 use std.common.crypto.sha256.{sha256_u8_hex}
 use std.nogc_sync_mut.io.file_ops.{file_write_bytes,
     file_read_regular_no_follow_bounded_bytes, file_publish_noreplace_raw,
-    secure_temp_dir_raw}
+    secure_temp_dir_raw, file_is_regular_no_follow, file_remove}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove}
+use std.nogc_sync_mut.io.read_only_file_view.{
+    read_only_file_view_map_ro_open_v1, read_only_file_view_map_ro_size_v1,
+    read_only_file_view_map_ro_read_slice_v1, read_only_file_view_map_ro_close_v1}
 
 pub val OBJ_INPUT_NATIVE: i64 = 1
 pub val OBJ_INPUT_BITCODE: i64 = 2
@@ -443,6 +446,103 @@ pub fn object_handoff_publish_file_v1(queue: ObjectHandoffQueueV1, kind: i64,
     out = _ohd_update_watermark(out)
     ObjectHandoffQueueResultV1(ok: true, error: "", queue: out, descriptor: desc)
 
+fn _ohd_lower_win_drive(s: text) -> text:
+    if s.byte_len() >= 2 and (s.byte_at(1) as i64) == 58:
+        val c0 = s.byte_at(0) as i64
+        if c0 >= 65 and c0 <= 90:
+            return s.substring(0, 1).lower() + s.substring(1)
+    s
+
+fn _ohd_normalize_dir_prefix(path: text) -> text:
+    var norm = _ohd_lower_win_drive(path.replace("\\", "/"))
+    while norm.byte_len() > 1 and norm.ends_with("/"):
+        if norm.byte_len() == 3 and norm.substring(1, 3) == ":/":
+            break
+        norm = norm.substring(0, norm.byte_len() - 1)
+    norm
+
+fn _ohd_path_within_dir(file_path: text, dir_path: text) -> bool:
+    val dir_norm = _ohd_normalize_dir_prefix(dir_path)
+    if dir_norm == "" or dir_norm == "/":
+        return false
+    val file_norm = _ohd_lower_win_drive(file_path.replace("\\", "/"))
+    if file_norm == "" or file_norm.contains("/../") or file_norm.ends_with("/.."):
+        return false
+    val prefix = if dir_norm.ends_with("/"): dir_norm else: dir_norm + "/"
+    file_norm.starts_with(prefix)
+
+fn _ohd_cleanup_retired_spools(queue: ObjectHandoffQueueV1):
+    if queue.active_pins != 0 or queue.spool_root == "":
+        return
+    for d in queue.descriptors:
+        if (d.backing_kind == OBJ_BACKING_SPOOL_FILE and
+                not d.is_cache_hit and
+                d.file_path != "" and
+                _ohd_path_within_dir(d.file_path, queue.spool_root)):
+            if queue.cas_root != "" and _ohd_path_within_dir(d.file_path, queue.cas_root):
+                continue
+            if file_is_regular_no_follow(d.file_path):
+                val _deleted = file_remove(d.file_path)
+
+fn _ohd_split_parent_and_leaf(file_path: text) -> (text, text):
+    val norm = file_path.replace("\\", "/")
+    if norm == "" or norm.ends_with("/"):
+        return ("", "")
+    val slash = norm.last_index_of("/")
+    if slash < 0:
+        return (".", norm)
+    if slash == 0:
+        return ("/", norm.substring(1))
+    var parent = norm.substring(0, slash)
+    val leaf = norm.substring(slash + 1)
+    if parent.byte_len() == 2 and parent.substring(1, 2) == ":":
+        parent = parent + "/"
+    else:
+        while parent.byte_len() > 1 and parent.ends_with("/"):
+            if parent.byte_len() == 3 and parent.substring(1, 3) == ":/":
+                break
+            parent = parent.substring(0, parent.byte_len() - 1)
+    (parent, leaf)
+
+# Prefer persistent MAP_SHARED / Win32 CreateFileMappingW read-only mapping so
+# window indexing and slice rereads copy ONLY `[read_offset, read_offset + read_length)`
+# instead of reading the entire object file into heap; fall back cleanly to
+# bounded no-follow read when RO mapping is unavailable (e.g. interpreter).
+fn _ohd_read_window_slice(file_path: text, check_offset: i64, check_length: i64,
+        read_offset: i64, read_length: i64) -> Result<[u8], text>:
+    if file_path == "":
+        return Err("read-failed")
+    val (parent, leaf) = _ohd_split_parent_and_leaf(file_path)
+    if parent != "" and leaf != "":
+        match read_only_file_view_map_ro_open_v1(parent, leaf):
+            case Ok(view):
+                val total_len = read_only_file_view_map_ro_size_v1(view)
+                if total_len >= 0:
+                    if (not _ohd_range_valid(total_len, check_offset, check_length) or
+                            not _ohd_range_valid(total_len, read_offset, read_length)):
+                        val _closed = read_only_file_view_map_ro_close_v1(view)
+                        return Err("range-invalid")
+                    val slice_res = read_only_file_view_map_ro_read_slice_v1(
+                        view, read_offset.to_u64(), read_length.to_u64())
+                    val _closed = read_only_file_view_map_ro_close_v1(view)
+                    match slice_res:
+                        case Ok(slice):
+                            return Ok(slice)
+                        case Err(_):
+                            ()
+                else:
+                    val _closed = read_only_file_view_map_ro_close_v1(view)
+            case Err(_):
+                ()
+    match file_read_regular_no_follow_bounded_bytes(file_path, BINARY_OBJECT_CAS_MAX_BYTES):
+        case Err(_):
+            Err("read-failed")
+        case Ok(raw):
+            if (not _ohd_range_valid(raw.len(), check_offset, check_length) or
+                    not _ohd_range_valid(raw.len(), read_offset, read_length)):
+                return Err("range-invalid")
+            Ok(_ohd_slice_bytes(raw, read_offset, read_length))
+
 pub fn object_handoff_retire_pin_v1(queue: ObjectHandoffQueueV1,
         desc: ObjectHandoffDescriptorV1) -> ObjectHandoffQueueV1:
     var out = queue
@@ -453,6 +553,8 @@ pub fn object_handoff_retire_pin_v1(queue: ObjectHandoffQueueV1,
             out.ram_queued_bytes = out.ram_queued_bytes - desc.size_bytes
         else:
             out.ram_queued_bytes = 0
+    if out.active_pins == 0:
+        _ohd_cleanup_retired_spools(out)
     _ohd_update_watermark(out)
 
 # Deterministic link recipe ordering by `logical_position` (breaking ties by
@@ -529,17 +631,19 @@ pub fn object_window_index_descriptor_v1(session: ObjectWindowSessionV1,
         desc: ObjectHandoffDescriptorV1) -> Result<ObjectWindowSessionV1, text>:
     if desc.file_path == "":
         return Err("window-requires-file-backing")
-    match file_read_regular_no_follow_bounded_bytes(desc.file_path, BINARY_OBJECT_CAS_MAX_BYTES):
-        case Err(_):
-            return Err("window-read-failed")
-        case Ok(raw):
-            if not _ohd_range_valid(raw.len(), desc.range_offset, desc.range_length):
+    val hdr_len = if desc.range_length < 0:
+        0
+    elif desc.range_length < session.max_window_bytes:
+        desc.range_length
+    else:
+        session.max_window_bytes
+    match _ohd_read_window_slice(desc.file_path, desc.range_offset, desc.range_length,
+            desc.range_offset, hdr_len):
+        case Err(reason):
+            if reason == "range-invalid":
                 return Err("window-range-out-of-bounds")
-            val hdr_len = if desc.range_length < session.max_window_bytes:
-                desc.range_length
-            else:
-                session.max_window_bytes
-            val header_slice = _ohd_slice_bytes(raw, desc.range_offset, hdr_len)
+            return Err("window-read-failed")
+        case Ok(header_slice):
             val magic_ok = if desc.kind == OBJ_INPUT_NATIVE:
                 binary_object_magic_valid(header_slice)
             elif desc.kind == OBJ_INPUT_BITCODE:
@@ -583,16 +687,16 @@ pub fn object_window_read_slice_v1(session: ObjectWindowSessionV1,
     if length > session.max_window_bytes:
         return ObjectWindowReadResultV1(ok: false, error: "slice-exceeds-window-cap",
             bytes: [], session: session)
-    match file_read_regular_no_follow_bounded_bytes(desc.file_path, BINARY_OBJECT_CAS_MAX_BYTES):
-        case Err(_):
-            return ObjectWindowReadResultV1(ok: false, error: "slice-read-failed",
+    val abs_off = desc.range_offset + rel_offset
+    match _ohd_read_window_slice(desc.file_path, abs_off, length, abs_off, length):
+        case Err(reason):
+            val err_msg = if reason == "range-invalid":
+                "backing-range-invalid"
+            else:
+                "slice-read-failed"
+            return ObjectWindowReadResultV1(ok: false, error: err_msg,
                 bytes: [], session: session)
-        case Ok(raw):
-            val abs_off = desc.range_offset + rel_offset
-            if not _ohd_range_valid(raw.len(), abs_off, length):
-                return ObjectWindowReadResultV1(ok: false, error: "backing-range-invalid",
-                    bytes: [], session: session)
-            val slice = _ohd_slice_bytes(raw, abs_off, length)
+        case Ok(slice):
             var next_peak = session.peak_window_bytes
             if length > next_peak:
                 next_peak = length

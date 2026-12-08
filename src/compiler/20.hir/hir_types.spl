@@ -464,19 +464,19 @@ impl SymbolTable:
             case SymbolKind.TypeAlias: true
             case _: false
 
-        # Same Dict-free `next_scope_id` range check `lookup()` uses (see its
-        # long comment): `self.scopes` is append-only with scope 0 always
-        # present (both `new()` and `reset_module()` insert it), so an
-        # out-of-range `current_scope` can only come from a corrupted/stale
-        # read of this scalar field. Without this, the bracket reads below
-        # trap ud2 "field access on nil receiver" exactly like `lookup()` did
-        # -- the guard landed there covered only 2 of the 5 bracket reads of
-        # `self.scopes` in this file. Recovering to the root scope is the
-        # behaviour-preserving repair: in every correct execution the guard
-        # is a no-op, and scope 0 is the scope a flat/bootstrap symbol table
-        # is supposed to be in anyway.
+        # Same range-then-membership check `lookup_binding_scope_raw_v1` uses
+        # (see its comment). Scope 0 is present in a table from `new()` or
+        # `reset_module()`, and push_scope inserts every id below
+        # `next_scope_id`, but an interface-pruned table
+        # (`hir_interface_scope_prune_v1`) keeps only the current-scope chain
+        # and the root, so an in-range `current_scope` can still be absent.
+        # Out of range or absent, the bracket reads below would read a
+        # missing key (0 natively; ud2 "field access on nil receiver").
+        # Recovering to the root scope is the behaviour-preserving repair:
+        # in every correct execution the guard is a no-op, and scope 0 is
+        # the scope a flat/bootstrap symbol table is supposed to be in anyway.
         # doc/08_tracking/bug/stage3_symboltable_lookup_ud2_field_access_nil_receiver_2026-08-06.md
-        if self.current_scope.id < 0 or self.current_scope.id >= self.next_scope_id:
+        if self.current_scope.id < 0 or self.current_scope.id >= self.next_scope_id or not self.scopes.has(self.current_scope.id):
             self.current_scope = ScopeId(id: 0)
 
         # A lexical spelling is only a binding, never a type identity.  Two
@@ -673,13 +673,15 @@ impl SymbolTable:
         val raw_id = self.next_scope_id
         val id = ScopeId(id: raw_id)
 
-        # Insert BEFORE advancing `next_scope_id`. The range guards in
-        # `lookup`/`lookup_or_invalid`/`declare`/`pop_scope` treat
-        # `0 <= id < next_scope_id` as an EXACT substitute for
-        # `id in self.scopes`, and that identity only holds if the counter
-        # never leads the dict. (This used to advance first, which made the
-        # guards' own comments false and left a window where `next_scope_id`
-        # admitted a key `self.scopes` did not yet have.)
+        # Insert BEFORE advancing `next_scope_id`, so the counter never
+        # leads the dict: every id below `next_scope_id` was inserted. That
+        # makes the range check a cheap first filter, NOT a substitute for
+        # membership: an interface-pruned table (`hir_interface_scope_prune_v1`
+        # keeps only the current-scope chain and the root) has gaps below
+        # `next_scope_id`. Every by-id reader (`lookup_binding_scope_raw_v1`,
+        # `binding_version_v1`, `lookup_local_or_invalid`, `define`,
+        # `pop_scope`, `mir_visible_scalar_traits_v1`) checks the range and
+        # then `self.scopes.has(id)`, and treats a gap as a miss.
         self.scopes[raw_id] = Scope(
             id: id,
             parent: Some(self.current_scope),
@@ -694,11 +696,12 @@ impl SymbolTable:
 
     me pop_scope():
         """Pop current scope."""
-        # Same Dict-free range check as `lookup()`/`declare()`. An
-        # out-of-range `current_scope` here would trap ud2 "field access on
-        # nil receiver" on the bracket read below; there is no parent to walk
-        # to in that state, so reset to the always-present root scope.
-        if self.current_scope.id < 0 or self.current_scope.id >= self.next_scope_id:
+        # Same range-then-membership check as `lookup()`/`define()`. An
+        # out-of-range or pruned (absent) `current_scope` here would read a
+        # missing key on the bracket read below (ud2 "field access on nil
+        # receiver"); there is no parent to walk to in that state, so reset
+        # to the root scope.
+        if self.current_scope.id < 0 or self.current_scope.id >= self.next_scope_id or not self.scopes.has(self.current_scope.id):
             self.current_scope = ScopeId(id: 0)
             return
         val scope = self.scopes[self.current_scope.id]

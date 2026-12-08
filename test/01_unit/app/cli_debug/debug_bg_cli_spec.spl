@@ -1,0 +1,137 @@
+# @req REQ-SSPEC-APP
+# design: doc/05_design/app/debug_session_broker/{design.md,impl_brief.md} item G
+# Pure argument parser, mode inputs, renderers and the DebugServiceV1 backend adapter.
+# No process spawning, no daemon, no registry access.
+use std.spec.{describe, it, expect}
+use app.debug_broker.selection.{DebugModeV1, select_mode}
+use app.debug_broker.ids.{QualifiedSessionId, DaemonName}
+use app.debug_broker.backend.{BrokerBackendV1}
+use app.cli_debug.debug_bg_cli_v1.{
+    DebugBgArgsV1, parse_debug_bg_args, debug_mode_input_v1, debug_duration_ms_v1,
+    render_running_v1, render_wait_v1, render_json_v1,
+}
+use app.cli_debug.debug_broker_adapter_v1.{DebugServiceBackendV1, debug_service_backend_v1}
+
+fn parsed(args: [text]) -> DebugBgArgsV1:
+    parse_debug_bg_args(args).unwrap()
+
+describe "parse_debug_bg_args":
+    it "parses --bg with daemon, output and a program with args":
+        val a = parsed(["--daemon", "host", "--bg", "--output", "both", "./queue", "x", "y"])
+        expect(a.flag_bg).to_equal(true)
+        expect(a.daemon).to_equal("host")
+        expect(a.output).to_equal("both")
+        expect(a.program).to_equal("./queue")
+        expect(a.run_args.len()).to_equal(2)
+
+    it "accepts --background as an alias of --bg":
+        expect(parsed(["--background", "./p"]).flag_bg).to_equal(true)
+
+    it "parses wait with --after and --timeout":
+        val a = parsed(["wait", "host/d17", "--after", "3", "--timeout", "5s"])
+        expect(a.sub).to_equal("wait")
+        expect(a.target).to_equal("host/d17")
+        expect(a.after).to_equal(3)
+        expect(a.timeout_ms).to_equal(5000)
+
+    it "rejects wait without a qualified id and bad cursors":
+        expect(parse_debug_bg_args(["wait"]).is_err()).to_equal(true)
+        expect(parse_debug_bg_args(["wait", "d17"]).is_err()).to_equal(true)
+        expect(parse_debug_bg_args(["wait", "host/d1", "--after", "x"]).is_err()).to_equal(true)
+
+    it "parses help topics":
+        val a = parsed(["help", "bg"])
+        expect(a.sub).to_equal("help")
+        expect(a.target).to_equal("bg")
+
+    it "rejects an unknown --output sink":
+        expect(parse_debug_bg_args(["--bg", "--output", "tape", "./p"]).is_err()).to_equal(true)
+
+    it "parses --session as the inspect escape":
+        val a = parsed(["inspect", "--session", "host/d1"])
+        expect(a.force_session).to_equal(true)
+        expect(a.target).to_equal("host/d1")
+
+    it "leaves legacy sdb flags alone and keeps a plain program":
+        val a = parsed(["--backend", "lldb", "./bin"])
+        expect(a.backend).to_equal("lldb")
+        expect(a.program).to_equal("./bin")
+        expect(a.flag_bg).to_equal(false)
+
+describe "debug_duration_ms_v1":
+    it "reads ms, s, m and bare seconds":
+        expect(debug_duration_ms_v1("500ms").unwrap()).to_equal(500)
+        expect(debug_duration_ms_v1("5s").unwrap()).to_equal(5000)
+        expect(debug_duration_ms_v1("2m").unwrap()).to_equal(120000)
+        expect(debug_duration_ms_v1("7").unwrap()).to_equal(7000)
+        expect(debug_duration_ms_v1("soon").is_err()).to_equal(true)
+
+describe "mode selection inputs":
+    fn mode_for(args: [text], env_ci: text, agent: bool, tty: bool) -> DebugModeV1:
+        select_mode(debug_mode_input_v1(parsed(args), env_ci, agent, tty, tty)).unwrap()
+
+    it "explicit flag beats CI env":
+        expect(mode_for(["--interactive", "./p"], "true", false, false) == DebugModeV1.Interactive).to_equal(true)
+        expect(mode_for(["--bg", "./p"], "true", false, false) == DebugModeV1.Background).to_equal(true)
+        expect(mode_for(["--ci", "./p"], "", false, true) == DebugModeV1.Ci).to_equal(true)
+
+    it "CI=true selects CI and CI=false does not":
+        expect(mode_for(["./p"], "true", true, true) == DebugModeV1.Ci).to_equal(true)
+        expect(mode_for(["./p"], "false", true, true) == DebugModeV1.Background).to_equal(true)
+
+    it "agent context selects background; TTY selects interactive; no TTY alone is a script":
+        expect(mode_for(["./p"], "", true, false) == DebugModeV1.Background).to_equal(true)
+        expect(mode_for(["./p"], "", false, true) == DebugModeV1.Interactive).to_equal(true)
+        expect(mode_for(["./p"], "", false, false) == DebugModeV1.Script).to_equal(true)
+
+describe "renderers":
+    it "prints RUNNING, Output and exactly one Next line":
+        val lines = render_running_v1("host/d17", ".simple/debug/host/d17/output.jsonl")
+        expect(lines.len()).to_equal(3)
+        expect(lines[0]).to_equal("RUNNING host/d17")
+        expect(lines[1]).to_equal("Output: .simple/debug/host/d17/output.jsonl")
+        expect(lines[2]).to_equal("Next: simple debug wait host/d17 --after 0 --timeout 5s")
+
+    it "wait on a stopped session ends with STOPPED and an inspect hint":
+        val lines = render_wait_v1("host/d17", "STOPPED", 1, 3, "simple debug wait host/d17 --after 3 --timeout 5s")
+        expect(lines[0]).to_equal("STOPPED host/d17  stop=1  cursor=3")
+        expect(lines[1]).to_equal("Next: simple debug inspect host/d17 --stop 1")
+
+    it "wait on a running session reports sampled state and the wait hint":
+        val lines = render_wait_v1("host/d17", "RUNNING", 0, 3, "simple debug wait host/d17 --after 3 --timeout 5s")
+        expect(lines[0]).to_equal("RUNNING host/d17  stop=0  cursor=3")
+        expect(lines[1]).to_equal("Next: simple debug wait host/d17 --after 3 --timeout 5s")
+
+    it "json is one object with argv and actions":
+        val j = render_json_v1("running", "host/d17", 0, ["simple", "debug", "wait", "host/d17", "--after", "0"])
+        expect(j.starts_with("{")).to_equal(true)
+        expect(j.ends_with("}")).to_equal(true)
+        expect(j.contains("\"argv\":[\"simple\",\"debug\",\"wait\",\"host/d17\",\"--after\",\"0\"]")).to_equal(true)
+        expect(j.contains("\"actions\"")).to_equal(true)
+
+describe "DebugServiceBackendV1 adapter":
+    fn id_of(sid: text) -> QualifiedSessionId:
+        QualifiedSessionId(daemon: DaemonName(value: "host"), sid: sid, incarnation: 1)
+
+    it "launch opens a DebugServiceV1 session and observe sees it":
+        var b = debug_service_backend_v1()
+        var spec: {text: text} = {}
+        spec["payload"] = "./queue"
+        val l = b.launch(spec, id_of("d1"))
+        expect(l.is_ok()).to_equal(true)
+        expect(b.service_session_count()).to_equal(1)
+        val o = b.observe(id_of("d1"), "")
+        expect(o.is_ok()).to_equal(true)
+
+    it "close releases the underlying service session":
+        var b = debug_service_backend_v1()
+        var spec: {text: text} = {}
+        spec["payload"] = "./queue"
+        val _l = b.launch(spec, id_of("d1"))
+        val c = b.close(id_of("d1"), "")
+        expect(c.is_ok()).to_equal(true)
+        expect(b.service_session_count()).to_equal(0)
+
+    it "an unknown session is an error, not a fabricated record":
+        var b = debug_service_backend_v1()
+        expect(b.observe(id_of("d9"), "").is_err()).to_equal(true)

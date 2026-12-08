@@ -26,7 +26,8 @@ use app.browser.qual_policy_v1.{
     evaluate_m0_baseline_harness_gate_v1,
     evaluate_motion_comparison_gate_v1,
     evaluate_release_cohort_gate_v1,
-    evaluate_perf_joint_gate_v1
+    evaluate_perf_joint_gate_v1,
+    evaluate_gui_theme_parity_gate_v1
 }
 
 # @step: Load and parse the canonical policy manifest from disk
@@ -57,6 +58,11 @@ describe "app.browser.qual_policy_v1 unit specification":
         expect(summary.frame_4k_p95_budget_ms_tenths).to_equal(167)  # oracle: Section 4 60 Hz 4K p95 budget is 16.7 ms
         expect(summary.max_dynamic_mask_pct).to_equal(15)  # oracle: NFR-BPWC-004 caps dynamic masks at 15 percent
         expect(summary.primary_content_mask_allowed).to_be(false)
+        expect(summary.gui_theme_count).to_equal(4)  # oracle: 4 canonical themes (aetheric_dark, fluid_dark, fluid_light, aqua_light)
+        expect(summary.gui_light_theme_count).to_equal(2)  # oracle: fluid_light and aqua_light
+        expect(summary.gui_dark_theme_count).to_equal(2)  # oracle: aetheric_dark and fluid_dark
+        expect(summary.gui_theme_contrast_min_milli).to_equal(4500)  # oracle: WCAG AA 4.5:1 floor
+        expect(summary.default_gui_theme_id).to_equal("aetheric_dark")
 
     it "rejects invalid schemas, duplicate keys, unknown keys, tampered verdicts, and weakened thresholds":
         # @req REQ-BPWC-001
@@ -102,6 +108,30 @@ describe "app.browser.qual_policy_v1 unit specification":
         ].join("\n")
         # @capture(protocol_text): fail-closed errors on duplicate key, unknown key, tampered verdict, and primary_content_mask_allowed=true
         step("Verify parser rejects primary_content_mask_allowed=true")
+        val bad_gui_sdn = [
+            "schema: \"simple.browser-prod-compat-policy/v1\"",
+            "planned_sites_target: 1500",
+            "planned_pages_target: 30000",
+            "planned_journeys_target: 3000",
+            "frame_4k_p95_budget_ms_tenths: 167",
+            "paired_perf_blocks_min: 30",
+            "perf_joint_sum_ceiling_milli: 2000",
+            "min_loop_periods: 3",
+            "max_dynamic_mask_pct: 15",
+            "primary_content_mask_allowed: false",
+            "overall_usable_min_bps: 9800",
+            "market_usable_min_bps: 9500",
+            "market_journey_min_bps: 9500",
+            "soak_navigations_min: 10000",
+            "qualifying_consecutive_runs_min: 2",
+            "gui_theme_contrast_min_milli: 4500",
+            "gui_themes |theme_id, family_id, color_scheme, material_mode, min_contrast_milli, default_for_browser|",
+            "    weak_theme, aetheric, dark, glass, 3200, true"
+        ].join("\n")
+        val bad_gui = parse_policy_text(bad_gui_sdn)
+        expect(bad_gui.ok).to_be(false)
+        expect(bad_gui.error).to_contain("4500")
+
         val weak_mask = parse_policy_text(weak_mask_sdn)
         expect(weak_mask.ok).to_be(false)
         expect(weak_mask.error).to_contain("primary_content_mask_allowed")
@@ -136,3 +166,13 @@ describe "app.browser.qual_policy_v1 unit specification":
         expect(evaluate_release_cohort_gate_v1(30000, 29600, 29600, 3000, 2900, 300, 290, 0, 0, 9999, 0, 2, true)).to_start_with("FAIL_SOAK_NAVIGATIONS")
         expect(evaluate_release_cohort_gate_v1(30000, 29600, 29600, 3000, 2900, 300, 290, 0, 0, 10000, -1, 2, true)).to_start_with("FAIL_INVALID_WAIVERS")
         expect(evaluate_release_cohort_gate_v1(30000, 29600, 29600, 3000, 3001, 300, 290, 0, 0, 10000, 0, 2, true)).to_equal("FAIL_INVALID_PASS_COUNT")
+
+        step("Exercise unified GUI theme parity gate pass and every fail-closed condition")
+        expect(evaluate_gui_theme_parity_gate_v1(false, 4, 6416, 4500, true, true, true, 0)).to_equal("DIAGNOSTIC_SEED_ONLY")
+        expect(evaluate_gui_theme_parity_gate_v1(true, 3, 6416, 4500, true, true, true, 0)).to_equal("FAIL_THEME_COUNT")
+        expect(evaluate_gui_theme_parity_gate_v1(true, 4, 4100, 4500, true, true, true, 0)).to_equal("FAIL_CONTRAST_FLOOR")
+        expect(evaluate_gui_theme_parity_gate_v1(true, 4, 6416, 4500, false, true, true, 0)).to_equal("FAIL_MEDIA_COLOR_SCHEME")
+        expect(evaluate_gui_theme_parity_gate_v1(true, 4, 6416, 4500, true, false, true, 0)).to_equal("FAIL_MEDIA_REDUCED_MOTION")
+        expect(evaluate_gui_theme_parity_gate_v1(true, 4, 6416, 4500, true, true, false, 0)).to_equal("FAIL_WORKER_THEME_WIRE")
+        expect(evaluate_gui_theme_parity_gate_v1(true, 4, 6416, 4500, true, true, true, 1)).to_equal("FAIL_HARDCODED_CHROME_BYPASS")
+        expect(evaluate_gui_theme_parity_gate_v1(true, 4, 6416, 4500, true, true, true, 0)).to_equal("PASS")

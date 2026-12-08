@@ -10,10 +10,16 @@ use std.common.crypto.sha256.{sha256_u8_hex}
 use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
 use std.nogc_sync_mut.io.file_ops.{file_write_bytes,
     file_read_regular_no_follow_bounded_bytes, file_publish_noreplace_raw,
-    secure_temp_dir_raw}
-use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove}
+    secure_temp_dir_raw, file_clone_extents, file_hardlink, file_remove,
+    file_modified_time}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove, dir_list, dir_is_real_no_follow}
+use std.nogc_sync_mut.io.time_ops.{time_now_seconds}
 
 pub val BINARY_OBJECT_CAS_MAX_BYTES: i64 = 1073741824
+val BINARY_OBJECT_CAS_STAGE_PREFIX: text = "simple-object-cas"
+val BINARY_OBJECT_CAS_STALE_STAGE_AGE_SECS: i64 = 3600
+val BINARY_OBJECT_CAS_STAGE_CLEANUP_LIMIT: i64 = 16
+val BINARY_OBJECT_CAS_STAGE_SCAN_LIMIT: i64 = 256
 
 fn binary_object_magic_kind(bytes: [u8]) -> text:
     if bytes.len() < 4:
@@ -66,24 +72,39 @@ fn binary_object_cas_verify(root: text, digest: text) -> bool:
         return true
     false
 
-fn binary_object_cas_put(root: text, bytes: [u8]) -> text:
-    if (root == "" or bytes.len() < 4 or bytes.len() > BINARY_OBJECT_CAS_MAX_BYTES or
-            not binary_object_magic_valid(bytes)):
-        return ""
-    val digest = sha256_u8_hex(bytes)
-    val destination = binary_object_cas_blob_path(root, digest)
-    if destination == "":
-        return ""
-    val parent = "{root}/objects/sha256/{digest.substring(0, 2)}"
-    if not dir_create_all(parent):
-        return ""
+fn _binary_object_cas_basename(path: text) -> text:
+    val norm = path.replace("\\", "/")
+    val slash = norm.last_index_of("/")
+    if slash < 0:
+        return norm
+    norm.substring(slash + 1)
 
-    # An existing name is accepted only after a bounded, no-follow read proves
-    # both object magic and the requested digest. Never trust path presence.
-    if binary_object_cas_verify(root, digest):
-        return digest
+fn _binary_object_cas_cleanup_stale_stage_dirs(parent: text):
+    if parent == "":
+        return
+    val now_secs = time_now_seconds()
+    if now_secs <= 0:
+        return
+    var seen: i64 = 0
+    var inspected: i64 = 0
+    for entry in dir_list(parent):
+        seen = seen + 1
+        if seen > BINARY_OBJECT_CAS_STAGE_SCAN_LIMIT or inspected >= BINARY_OBJECT_CAS_STAGE_CLEANUP_LIMIT:
+            break
+        val name = _binary_object_cas_basename(entry)
+        if not name.starts_with(BINARY_OBJECT_CAS_STAGE_PREFIX):
+            continue
+        inspected = inspected + 1
+        val stage_path = "{parent}/{name}"
+        if not dir_is_real_no_follow(stage_path):
+            continue
+        val mtime = file_modified_time(stage_path)
+        if mtime > 0 and now_secs - mtime >= BINARY_OBJECT_CAS_STALE_STAGE_AGE_SECS:
+            val _removed = dir_remove(stage_path, true)
 
-    val stage_dir = secure_temp_dir_raw(parent, "simple-object-cas")
+fn _binary_object_cas_put_staged_bytes(root: text, digest: text,
+        destination: text, parent: text, bytes: [u8]) -> text:
+    val stage_dir = secure_temp_dir_raw(parent, BINARY_OBJECT_CAS_STAGE_PREFIX)
     if stage_dir == "":
         return ""
     val staged = stage_dir + "/object"
@@ -261,6 +282,63 @@ pub fn binary_object_cas_put_bitcode_v1(root: text, bytes: [u8]) -> BinaryObject
         hit: false, digest: "", blob_path: "", byte_len: 0,
         payload_writes: 0, reason: "cas-publish-failed")
 
+fn binary_object_cas_put(root: text, bytes: [u8]) -> text:
+    if (root == "" or bytes.len() < 4 or bytes.len() > BINARY_OBJECT_CAS_MAX_BYTES or
+            not binary_object_magic_valid(bytes)):
+        return ""
+    val digest = sha256_u8_hex(bytes)
+    val destination = binary_object_cas_blob_path(root, digest)
+    if destination == "":
+        return ""
+    val parent = "{root}/objects/sha256/{digest.substring(0, 2)}"
+    if not dir_create_all(parent):
+        return ""
+
+    _binary_object_cas_cleanup_stale_stage_dirs(parent)
+
+    # An existing name is accepted only after a bounded, no-follow read proves
+    # both object magic and the requested digest. Never trust path presence.
+    if binary_object_cas_verify(root, digest):
+        return digest
+
+    _binary_object_cas_put_staged_bytes(root, digest, destination, parent, bytes)
+
+fn binary_object_cas_put_file(root: text, source_path: text) -> text:
+    if root == "" or source_path == "":
+        return ""
+    match file_read_regular_no_follow_bounded_bytes(source_path, BINARY_OBJECT_CAS_MAX_BYTES):
+        case Err(_):
+            return ""
+        case Ok(bytes):
+            if (bytes.len() < 4 or bytes.len() > BINARY_OBJECT_CAS_MAX_BYTES or
+                    not binary_object_magic_valid(bytes)):
+                return ""
+            val digest = sha256_u8_hex(bytes)
+            val destination = binary_object_cas_blob_path(root, digest)
+            if destination == "":
+                return ""
+            val parent = "{root}/objects/sha256/{digest.substring(0, 2)}"
+            if not dir_create_all(parent):
+                return ""
+
+            _binary_object_cas_cleanup_stale_stage_dirs(parent)
+
+            if binary_object_cas_verify(root, digest):
+                return digest
+
+            # Prefer zero-copy CoW block-clone (independent inode) or hardlink.
+            # Unlink immediately if post-link verification fails so an unverified
+            # blob never lingers at the authoritative CAS digest path.
+            if file_clone_extents(source_path, destination) or file_hardlink(source_path, destination):
+                if binary_object_cas_verify(root, digest):
+                    return digest
+                val _unlinked = file_remove(destination)
+
+            if binary_object_cas_verify(root, digest):
+                return digest
+
+            _binary_object_cas_put_staged_bytes(root, digest, destination, parent, bytes)
+
 export BINARY_OBJECT_CAS_MAX_BYTES
 export BinaryObjectCasHitV1
 export binary_object_magic_kind, binary_object_magic_valid, binary_object_is_llvm_bitcode_v1
@@ -268,3 +346,4 @@ export binary_object_cas_blob_path, binary_object_cas_read
 export binary_object_cas_verify, binary_object_cas_put
 export binary_object_cas_lookup_verified_v1, binary_object_cas_put_zero_copy_v1
 export binary_object_cas_verify_bitcode_v1, binary_object_cas_put_bitcode_v1
+export binary_object_cas_put_file

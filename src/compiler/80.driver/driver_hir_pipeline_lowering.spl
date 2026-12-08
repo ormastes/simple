@@ -25,6 +25,10 @@ use compiler.driver.cache.driver_hir_source_body_custody_identity_v1.{
     driver_hir_source_body_lowerer_context_v1}
 use compiler.driver.cache.driver_hir_source_body_surfaces_v1.{driver_hir_source_body_replay_surfaces_v1}
 use std.io_runtime.{exit, hash_text, env_get_opt}
+use std.nogc_sync_mut.io_runtime.{file_read_nullable, file_delete}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
+use compiler.driver.driver_hir_shard_stage_v1.{DriverHirShardStageV1, driver_hir_shard_stage_path_v1,
+    driver_hir_shard_stage_text_v1, driver_hir_shard_stage_parse_v1}
 use std.env.{env_get}
 use compiler.driver.driver_log_helpers.{build_trace_enabled, log_build_trace}
 use compiler.driver.driver_types.{CompileContext, driver_native_parsed_module_has_no_runtime_body_v1,
@@ -219,6 +223,52 @@ fn driver_hir_failed_shard_receipt_v1(status: i64) -> DriverHirShardTransactionR
 
 pub fn driver_hir_shard_cache_stored_v1(status: i64) -> bool:
     status == 0 or status == 1
+
+# Staged HIR shard store, first half (driver_hir_shard_stage_v1): runs inside
+# the lowering scope and writes the encoded body to the row's hand-off file.
+# False means nothing was staged and the caller stores in this scope as
+# before: no ledger directory, a body that cannot be framed (a codec refusal
+# has an empty blob), or a failed write.
+fn driver_hir_shard_stage_write_v1(queue: text, source_path: text, parser_record: text,
+        parser_binding: text, body: HirEncodedBodyV1) -> bool:
+    val stage_path = driver_hir_shard_stage_path_v1(queue, source_path)
+    if stage_path == "": return false
+    val stage_text = driver_hir_shard_stage_text_v1(DriverHirShardStageV1(source_path: source_path,
+        parser_record: parser_record, parser_binding: parser_binding, module_name: body.module_name,
+        module_path: body.module_path, digest: body.digest, blob: body.blob))
+    stage_text != "" and file_atomic_write(stage_path, stage_text)
+
+# Second half, after the lowering scope has ended: reads the hand-off back in
+# a scope of its own, runs the unchanged store on it, publishes the key
+# sidecar, and removes the hand-off. Only the bool escapes. A scope that
+# cannot be opened, or a hand-off that is not this module's complete stage,
+# refuses the store (the row finishes PASS+UNCACHED); the decode never runs
+# unscoped.
+fn driver_hir_shard_stage_publish_v1(queue: text, source_path: text, cache_key: text,
+        warnings: [text], library_mode: text) -> bool:
+    val stage_path = driver_hir_shard_stage_path_v1(queue, source_path)
+    if stage_path == "": return false
+    if transient_array_scope_state_v1() != 0 or not transient_scope_begin():
+        eprint("[hir-shard] staged store refused: no transient scope for {source_path}")
+        return false
+    var stored = false
+    val staged = driver_hir_shard_stage_parse_v1(file_read_nullable(stage_path) ?? "", source_path)
+    if val stage = staged:
+        val body = HirEncodedBodyV1(module_name: stage.module_name, module_path: stage.module_path,
+            blob: stage.blob, digest: stage.digest)
+        stored = hir_cache_store_encoded_in_owned_scope(cache_key, body, warnings,
+            stage.parser_record, library_mode)
+        if stored:
+            hir_shard_key_sidecar_write_v1(queue, source_path, cache_key, stage.parser_binding)
+    if not stored:
+        eprint(hir_shard_store_refusal_note_v1(source_path))
+    val _removed = file_delete(stage_path)
+    val paused = transient_scope_pause()
+    val reason_owned = paused and hir_cache_promote_diagnostic_owner_v1()
+    val ended = transient_scope_end()
+    if not paused or not reason_owned or not ended:
+        panic("HIR shard staged store scope ownership failed")
+    stored
 
 # The digest exists only for this trace line. Encoding the full typed ABI of
 # every module is not free (canon text + SHA-256 per module), so skip it when
@@ -915,6 +965,9 @@ impl CompilerDriver:
         var module: HirModule = nil
         var cached = false
         var stored = false
+        # True once the encoded body went to the stage hand-off: the store then
+        # runs in its own scope after this one ends (driver_hir_shard_stage_v1).
+        var staged_store = false
         # Set when the verified-cache store was REFUSED for a non-I/O reason
         # (codec encode-reject / selfcheck / unstable roundtrip). The blob is
         # not admitted as a cache entry. The caller records PASS+UNCACHED;
@@ -1009,11 +1062,21 @@ impl CompilerDriver:
                     infrastructure_error = "HIR shard parser binding unavailable for {source.path}"
                 else:
                     registration_body = Some(hir_encoded_body_v1(module))
-                    if val body = registration_body:
-                        stored = hir_cache_store_encoded_in_owned_scope(
-                            transaction_cache_key, body, warnings, parser_record,
-                            self.ctx.options.library_mode)
-                    if not stored:
+                    # Default shard route: hand the body to a second scope
+                    # (driver_hir_shard_stage_v1) so the store's decode and
+                    # self-check do not stack on this scope's parse AST and
+                    # lowering scratch. The archive route keeps its in-scope
+                    # store: its publisher below needs the same encoded body.
+                    if archive_input.is_none():
+                        if val body = registration_body:
+                            staged_store = driver_hir_shard_stage_write_v1(hir_shard_queue_dir_v1(),
+                                source.path, parser_record, parser_binding, body)
+                    if not staged_store:
+                        if val body = registration_body:
+                            stored = hir_cache_store_encoded_in_owned_scope(
+                                transaction_cache_key, body, warnings, parser_record,
+                                self.ctx.options.library_mode)
+                    if not stored and not staged_store:
                         # Every refusal -- codec, storage cap, or an I/O
                         # publication failure the store already retried once --
                         # stays local until scratch reclamation and reports
@@ -1101,6 +1164,13 @@ impl CompilerDriver:
         if not driver_publish_reverse_reference_parse_scope_v1(reverse_token):
             self.ctx.add_error("HIR shard scope publication/reclamation failed for {source.path}")
             return driver_hir_failed_shard_receipt_v1(-1)
+        # The staged store runs in a scope of its own, now that the parse AST and
+        # lowering scratch of this transaction are reclaimed.
+        if staged_store:
+            stored = driver_hir_shard_stage_publish_v1(hir_shard_queue_dir_v1(), source.path,
+                transaction_cache_key, warnings, self.ctx.options.library_mode)
+            if not stored:
+                store_refused_codec = true
         # These context allocations happen AFTER scratch reclamation.
         if abi_receipt.0 != "":
             driver_log_typed_hir_abi_result_v1(abi_receipt.0, abi_receipt.1, source.path, self.ctx.options.diagnostics_to_stderr)

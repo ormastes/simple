@@ -1,0 +1,64 @@
+# @req REQ-SSPEC-UNIT
+"""
+T32 worker W6 review fixes: ops bind against the live owner incarnation
+(owner_lost is real), rc in JobFinished detail, distinct lifecycle verbs in
+bridge history, and agent-mode reset refusal.
+"""
+
+use std.spec
+use app.mcp_t32.session_state.{McpT32Core, McpT32Session, MCP_T32_SESSIONS, MCP_T32_CURRENT_SESSION, MCP_T32_CURRENT_CORE, MCP_T32_HISTORY, t32_session_owner_incarnation}
+use app.mcp_t32.session_worker.{T32WorkerOp, t32_observe_with_exec}
+use app.t32_cli.bridge.{bridge_op_core, bridge_session_close, bridge_session_reset}
+use app.t32_cli.session_flags.{t32_parse_session_flags}
+
+fn seed(id: text):
+    MCP_T32_SESSIONS = [McpT32Session(id: id, host: "h", port: 20000, intercom_name: "n", architecture: "arm64", connected: true, cores: [McpT32Core(core_id: "0", label: "c0", instance_binding: "")])]
+    MCP_T32_CURRENT_SESSION = id
+    MCP_T32_HISTORY = []
+
+fn live_id() -> text:
+    "t32_" + str(t32_session_owner_incarnation()) + "_1"
+
+fn finished_exec() -> fn(text) -> (text, i64):
+    \cmd: if cmd.starts_with("EVAL PRACTICE.STATE()"): ("0", 0) else: if cmd.starts_with("EVAL STATE.RUN()"): ("1", 0) else: ("OK", 0)
+
+describe "T32 W6 review fixes":
+    it "binds an op for a session minted by this owner":
+        seed(live_id())
+        val r = bridge_op_core(live_id(), "0")
+        expect(r.is_ok()).to_equal(true)
+        expect(r.unwrap()).to_equal("0")
+
+    it "reports owner_lost for a session id from another owner incarnation":
+        val other = t32_session_owner_incarnation() + 1
+        val stale = "t32_" + str(other) + "_1"
+        seed(stale)
+        val r = bridge_op_core(stale, "0")
+        expect(r.is_err()).to_equal(true)
+        expect(r.unwrap_err()).to_contain("owner_lost")
+
+    it "puts rc=<n> in the JobFinished detail":
+        val obs = t32_observe_with_exec(T32WorkerOp.Observe, "0", finished_exec()).unwrap()
+        expect(obs.detail).to_contain("practice finished rc=0")
+
+    it "records the distinct lifecycle verb when a session closes":
+        seed(live_id())
+        val r = bridge_session_close(live_id())
+        expect(r.is_ok()).to_equal(true)
+        expect(MCP_T32_HISTORY[MCP_T32_HISTORY.len() - 1].command).to_equal("session.close")
+
+    it "declares agent mode from the runner task context":
+        expect(t32_parse_session_flags(["status"], "", "lab", "").unwrap().agent_mode).to_equal(true)
+        expect(t32_parse_session_flags(["status"], "", "", "").unwrap().agent_mode).to_equal(false)
+
+    it "refuses reset --yes in agent mode when no policy allows it":
+        seed(live_id())
+        val r = bridge_session_reset(live_id(), true, true)
+        expect(r.is_err()).to_equal(true)
+        expect(r.unwrap_err()).to_contain("agent mode")
+        expect(MCP_T32_HISTORY.len()).to_equal(0)
+
+    it "refuses reset without --yes":
+        seed(live_id())
+        val r = bridge_session_reset(live_id(), false, false)
+        expect(r.unwrap_err()).to_contain("--yes")

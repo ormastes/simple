@@ -87,40 +87,57 @@ fn stored_record(obs: SessionObservationV1, id: QualifiedSessionId) -> SessionRe
         stop_generation: obs.stop_generation, output_cursor: obs.output_cursor,
         last_observed_at: obs.observed_at, core: r.core)
 
-fn finish(o: BrokerOwnerV1, req: BrokerRequestV1, reply: BrokerReplyV1, records: [SessionRecordV1], counter: i64) -> OwnerStepV1:
+# Backend-threading step: a backend with its own mutable state (a struct, not a class) is
+# passed by value, so every handler returns the updated backend and callers carry it forward.
+pub struct OwnerStepBV1<B>:
+    owner: BrokerOwnerV1
+    reply: BrokerReplyV1
+    backend: B
+
+pub struct OwnerRunBV1<B>:
+    owner: BrokerOwnerV1
+    replies: [BrokerReplyV1]
+    backend: B
+
+fn finish<B>(o: BrokerOwnerV1, be: B, req: BrokerRequestV1, reply: BrokerReplyV1, records: [SessionRecordV1], counter: i64) -> OwnerStepBV1<B>:
     var ledger = o.ledger
     if is_recorded_op(req.op):
         ledger = ledger_record(o.ledger, req, reply)
-    OwnerStepV1(owner: owner_with(o, counter, ledger, records), reply: reply)
+    OwnerStepBV1(owner: owner_with(o, counter, ledger, records), reply: reply, backend: be)
 
-fn handle_launch<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, req: BrokerRequestV1, now: i64) -> OwnerStepV1:
+fn unchanged<B>(o: BrokerOwnerV1, be: B, reply: BrokerReplyV1) -> OwnerStepBV1<B>:
+    OwnerStepBV1(owner: o, reply: reply, backend: be)
+
+fn handle_launch<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, req: BrokerRequestV1, now: i64) -> OwnerStepBV1<B>:
+    var be = backend
     val mint = next_sid("d", o.sid_counter)
     val id = qualified_id_with_incarnation(QualifiedSessionId(daemon: DaemonName(value: o.daemon), sid: mint.sid, incarnation: 0), o.incarnation)
     var spec: {text: text} = {}
     spec["payload"] = req.wire.payload
     spec["core"] = req.core
-    match backend.launch(spec, id):
+    match be.launch(spec, id):
         case Err(e):
-            finish(o, req, reject(req, BrokerStatusV1.Error, e, None, now), o.records, mint.counter)
+            finish(o, be, req, reject(req, BrokerStatusV1.Error, e, None, now), o.records, mint.counter)
         case Ok(obs):
             val rec = stored_record(obs, id)
-            finish(o, req, ok_reply(req, rec, now), put_record(o.records, rec), mint.counter)
+            finish(o, be, req, ok_reply(req, rec, now), put_record(o.records, rec), mint.counter)
 
-fn handle_session_op<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, req: BrokerRequestV1, cur: SessionRecordV1, now: i64) -> OwnerStepV1:
+fn handle_session_op<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, req: BrokerRequestV1, cur: SessionRecordV1, now: i64) -> OwnerStepBV1<B>:
+    var be = backend
     var result: Result<SessionObservationV1, text> = Err("unsupported op {req.op}")
     if req.op == "observe":
-        result = backend.observe(cur.id, req.core)
+        result = be.observe(cur.id, req.core)
     elif req.op == "resume":
-        result = backend.resume(cur.id, req.core, false)
+        result = be.resume(cur.id, req.core, false)
     elif req.op == "step":
-        result = backend.resume(cur.id, req.core, true)
+        result = be.resume(cur.id, req.core, true)
     elif req.op == "close":
-        result = backend.close(cur.id, req.core)
+        result = be.close(cur.id, req.core)
     elif req.op == "detach":
-        result = backend.detach(cur.id, req.core)
+        result = be.detach(cur.id, req.core)
     match result:
         case Err(e):
-            finish(o, req, reject(req, BrokerStatusV1.Error, e, Some(cur), now), o.records, o.sid_counter)
+            finish(o, be, req, reject(req, BrokerStatusV1.Error, e, Some(cur), now), o.records, o.sid_counter)
         case Ok(obs):
             var rec = stored_record(obs, cur.id)
             if req.op == "close":
@@ -129,81 +146,100 @@ fn handle_session_op<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, req: Brok
                 rec = SessionRecordV1(id: rec.id, backend: rec.backend, target: rec.target, session: SessionStateV1.Detached,
                     stop_generation: rec.stop_generation, output_cursor: rec.output_cursor,
                     last_observed_at: rec.last_observed_at, core: rec.core)
-            finish(o, req, ok_reply(req, rec, now), put_record(o.records, rec), o.sid_counter)
+            finish(o, be, req, ok_reply(req, rec, now), put_record(o.records, rec), o.sid_counter)
 
 # wait = repeated observe until the stop generation or output cursor advances past the
 # request's baseline, bounded by owner.wait_polls (sleeping/deadlines belong to the transport).
-fn handle_wait<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, req: BrokerRequestV1, cur: SessionRecordV1, now: i64) -> OwnerStepV1:
+fn handle_wait<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, req: BrokerRequestV1, cur: SessionRecordV1, now: i64) -> OwnerStepBV1<B>:
+    var be = backend
     var last = cur
     var polls = 0
     val limit = if o.wait_polls < 1: 1 else: o.wait_polls
     while polls < limit:
         polls = polls + 1
-        match backend.observe(cur.id, req.core):
+        match be.observe(cur.id, req.core):
             case Err(e):
-                return finish(o, req, reject(req, BrokerStatusV1.Error, e, Some(last), now), put_record(o.records, last), o.sid_counter)
+                return finish(o, be, req, reject(req, BrokerStatusV1.Error, e, Some(last), now), put_record(o.records, last), o.sid_counter)
             case Ok(obs):
                 last = stored_record(obs, cur.id)
                 if last.stop_generation > cur.stop_generation or last.output_cursor > req.after_cursor:
-                    return finish(o, req, ok_reply(req, last, now), put_record(o.records, last), o.sid_counter)
+                    return finish(o, be, req, ok_reply(req, last, now), put_record(o.records, last), o.sid_counter)
     val t = wait_timeout_reply(qid_of(req.daemon, cur.id.sid), last.output_cursor, now)
     val reply = broker_reply_v1(req.request_id, t.status, t.reason, Some(last), t.cursor, t.observed_at, t.next_hint)
-    finish(o, req, reply, put_record(o.records, last), o.sid_counter)
+    finish(o, be, req, reply, put_record(o.records, last), o.sid_counter)
 
-fn handle_existing<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, req: BrokerRequestV1, cur: SessionRecordV1, now: i64) -> OwnerStepV1:
+fn handle_existing<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, req: BrokerRequestV1, cur: SessionRecordV1, now: i64) -> OwnerStepBV1<B>:
     if cur.session == SessionStateV1.Lost:
-        return OwnerStepV1(owner: o, reply: reject(req, BrokerStatusV1.OwnerLost, "session lost across owner restart", Some(cur), now))
+        return unchanged(o, backend, reject(req, BrokerStatusV1.OwnerLost, "session lost across owner restart", Some(cur), now))
     if cur.session == SessionStateV1.Closed and req.op != "observe" and req.op != "wait":
-        return OwnerStepV1(owner: o, reply: reject(req, BrokerStatusV1.Error, "session closed", Some(cur), now))
+        return unchanged(o, backend, reject(req, BrokerStatusV1.Error, "session closed", Some(cur), now))
     if is_mutation(req.op):
         match stale_stop_check(cur, req.expected_stop_gen):
             case Some(stale):
                 val reply = broker_reply_v1(req.request_id, stale.status, stale.reason, stale.record,
                     stale.cursor, stale.observed_at, stale.next_hint)
-                return finish(o, req, reply, o.records, o.sid_counter)
+                return finish(o, backend, req, reply, o.records, o.sid_counter)
             case None: ()
     if req.op == "wait":
         return handle_wait(o, backend, req, cur, now)
     handle_session_op(o, backend, req, cur, now)
 
-pub fn owner_handle<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, req: BrokerRequestV1, now: i64) -> OwnerStepV1:
+# Core entry: returns the updated backend alongside the step. Use this (or owner_run_b)
+# whenever the backend keeps its own mutable state.
+pub fn owner_handle_b<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, req: BrokerRequestV1, now: i64) -> OwnerStepBV1<B>:
     match ledger_admit(o.ledger, req):
         case AdmitV1.Replay(recorded):
-            return OwnerStepV1(owner: o, reply: recorded)
+            return unchanged(o, backend, recorded)
         case AdmitV1.Conflict(reason):
-            return OwnerStepV1(owner: o, reply: reject(req, BrokerStatusV1.Error, reason, None, now))
+            return unchanged(o, backend, reject(req, BrokerStatusV1.Error, reason, None, now))
         case AdmitV1.Fresh: ()
     if req.op == "ping":
-        return OwnerStepV1(owner: o, reply: broker_reply_v1(req.request_id, BrokerStatusV1.Ok, "incarnation={o.incarnation}", None, 0, now, ""))
+        return unchanged(o, backend, broker_reply_v1(req.request_id, BrokerStatusV1.Ok, "incarnation={o.incarnation}", None, 0, now, ""))
     if req.op == "list":
         var names: [text] = []
         for r in o.records:
             names.push(qualified_id_format(r.id))
-        return OwnerStepV1(owner: o, reply: broker_reply_v1(req.request_id, BrokerStatusV1.Ok, names.join(","), None, 0, now, ""))
+        return unchanged(o, backend, broker_reply_v1(req.request_id, BrokerStatusV1.Ok, names.join(","), None, 0, now, ""))
     if req.op != "launch" and req.incarnation != 0 and req.incarnation != o.incarnation:
-        return OwnerStepV1(owner: o, reply: reject(req, BrokerStatusV1.OwnerLost,
+        return unchanged(o, backend, reject(req, BrokerStatusV1.OwnerLost,
             "owner incarnation is {o.incarnation}, request carried {req.incarnation}", find_record(o.records, req.sid), now))
     if req.op == "launch":
         return handle_launch(o, backend, req, now)
     match find_record(o.records, req.sid):
         case None:
-            OwnerStepV1(owner: o, reply: reject(req, BrokerStatusV1.Error, "unknown session {qid_of(req.daemon, req.sid)}", None, now))
+            unchanged(o, backend, reject(req, BrokerStatusV1.Error, "unknown session {qid_of(req.daemon, req.sid)}", None, now))
         case Some(cur):
             handle_existing(o, backend, req, cur, now)
 
-pub fn owner_run<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, reqs: [BrokerRequestV1], now: i64) -> OwnerRunV1:
+pub fn owner_run_b<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, reqs: [BrokerRequestV1], now: i64) -> OwnerRunBV1<B>:
     var cur = o
+    var be = backend
     var replies: [BrokerReplyV1] = []
     for r in reqs:
-        val step = owner_handle(cur, backend, r, now)
+        val step = owner_handle_b(cur, be, r, now)
         cur = step.owner
+        be = step.backend
         replies.push(step.reply)
-    OwnerRunV1(owner: cur, replies: replies)
+    OwnerRunBV1(owner: cur, replies: replies, backend: be)
 
 # Raw spool entry: protocol/validation failures answer with their status, never reach the backend.
-pub fn owner_handle_raw<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, d: DaemonRequest, now: i64) -> OwnerStepV1:
+pub fn owner_handle_raw_b<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, d: DaemonRequest, now: i64) -> OwnerStepBV1<B>:
     match validate_request(d):
         case Err(status):
-            OwnerStepV1(owner: o, reply: broker_reply_v1(d.id, status, "request rejected by validation", None, 0, now, ""))
+            unchanged(o, backend, broker_reply_v1(d.id, status, "request rejected by validation", None, 0, now, ""))
         case Ok(req):
-            owner_handle(o, backend, req, now)
+            owner_handle_b(o, backend, req, now)
+
+# State-dropping wrappers: correct for class backends (reference semantics) and stateless
+# backends; a struct backend with mutable state must use the *_b entry points.
+pub fn owner_handle<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, req: BrokerRequestV1, now: i64) -> OwnerStepV1:
+    val s = owner_handle_b(o, backend, req, now)
+    OwnerStepV1(owner: s.owner, reply: s.reply)
+
+pub fn owner_run<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, reqs: [BrokerRequestV1], now: i64) -> OwnerRunV1:
+    val r = owner_run_b(o, backend, reqs, now)
+    OwnerRunV1(owner: r.owner, replies: r.replies)
+
+pub fn owner_handle_raw<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, d: DaemonRequest, now: i64) -> OwnerStepV1:
+    val s = owner_handle_raw_b(o, backend, d, now)
+    OwnerStepV1(owner: s.owner, reply: s.reply)

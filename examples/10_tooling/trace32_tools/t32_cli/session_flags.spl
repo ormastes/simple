@@ -1,0 +1,52 @@
+# T32 CLI leading selection flags: --daemon NAME, --session <daemon>/<sid>, --core N.
+# Design: doc/05_design/app/t32_session_worker/design.md section 6. Pure.
+# --core is part of the op binding (t32_bind_op), never process state.
+use app.debug_broker.selection.{SelectionInputV1, select_session}
+use app.debug_broker.help.{help_topic}
+
+pub struct T32CliSelection:
+    daemon: text
+    session: text
+    core: text
+    agent_mode: bool
+    rest: [text]
+
+# Strip leading selection flags (any order) and resolve daemon/session through
+# the broker selection order. Flags stop at the first non-flag token.
+# `task_daemon`/`task_session` are the runner-passed task context
+# (env SIMPLE_DEBUG_DAEMON / SIMPLE_DEBUG_SESSION, broker design section 5);
+# either one present declares agent mode. A missing TTY never does.
+pub fn t32_parse_session_flags(args: [text], current_daemon: text, task_daemon: text, task_session: text) -> Result<T32CliSelection, text>:
+    var daemon = ""
+    var session = ""
+    var core = ""
+    var i = 0
+    while i < args.len():
+        val a = args[i]
+        if a == "--daemon" or a == "--session" or a == "--core":
+            if i + 1 >= args.len():
+                return Err("{a} requires a value")
+            val v = args[i + 1]
+            if a == "--daemon":
+                daemon = v
+            elif a == "--session":
+                session = v
+            else:
+                core = v
+            i = i + 2
+        else:
+            break
+    var rest: [text] = []
+    while i < args.len():
+        rest.push(args[i])
+        i = i + 1
+    var qualified = ""
+    if session.contains("/"):
+        qualified = session
+    val sel = select_session(SelectionInputV1(explicit_daemon: daemon, qualified_id: qualified, task_daemon: task_daemon, task_session: task_session, current_daemon: current_daemon))?
+    val agent_mode = task_daemon != "" or task_session != ""
+    Ok(T32CliSelection(daemon: sel.daemon, session: session, core: core, agent_mode: agent_mode, rest: rest))
+
+# `simple t32 help bg|daemon`
+pub fn t32_help_text(topic: text) -> Result<text, text>:
+    help_topic("t32", topic)
