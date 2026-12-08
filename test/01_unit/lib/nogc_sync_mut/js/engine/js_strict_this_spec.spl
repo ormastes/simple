@@ -1,0 +1,58 @@
+# Strict-mode `this` binding (todo 631), checked against ECMAScript / Chromium.
+# When a host window is attached, sloppy plain calls coerce undefined `this` to
+# `window`, whereas `'use strict'` functions, functions nested inside strict
+# code, and class bodies keep `this` as `undefined` (or `null` via `.call`).
+# Top-level script `this` remains `window` even in `'use strict'` scripts.
+
+use std.spec.*
+use std.js.engine.js_error.{JsLogger, LogLevel}
+use std.js.engine.parser.{JsParser}
+use std.js.engine.interpreter_types.{js_to_string}
+use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter_exec.*
+
+fn run_with_window_tier(source: text, bytecode: bool) -> text:
+    val logger = JsLogger.new("js-strict-this-spec", LogLevel.Error)
+    val parser = JsParser.new(source, logger)
+    match parser.parse_program():
+        Ok(statements):
+            var interpreter = JsInterpreter.new(logger)
+            interpreter.bytecode.enabled = bytecode
+            val win_id = interpreter.create_object()
+            interpreter.host_window_id = win_id
+            interpreter.setup_globals()
+            match interpreter.execute(statements):
+                Ok(_):
+                    match interpreter.lookup_global_value("r"):
+                        Some(v): js_to_string(v)
+                        None: "<no r>"
+                Err(error): "ERR: {error.message}"
+        Err(error): "PARSE-ERR: {error.message}"
+
+fn both_tiers_with_window(source: text) -> text:
+    val tree = run_with_window_tier(source, false)
+    val bc = run_with_window_tier(source, true)
+    if tree == bc:
+        return tree
+    "tree={tree} bytecode={bc}"
+
+describe "JS strict mode `this` binding (tree-walker + bytecode)":
+    it "coerces sloppy plain calls to window while strict plain calls keep undefined":
+        # @req JSLANG-STRICT-001
+        expect(both_tiers_with_window("function f() { return this === window; } var r = f();")).to_equal("true")
+        expect(both_tiers_with_window("function f() { 'use strict'; return this === undefined; } var r = f();")).to_equal("true")
+        expect(both_tiers_with_window("function f() { \"use strict\"; return typeof this; } var r = f();")).to_equal("undefined")
+
+    it "propagates script-level and enclosing-function strict mode to nested functions":
+        # @req JSLANG-STRICT-002
+        expect(both_tiers_with_window("'use strict'; function f() { return this === undefined; } var r = (this === window) + ':' + f();")).to_equal("true:true")
+        expect(both_tiers_with_window("'use strict'; function outer() { function inner() { return this === undefined; } return inner(); } var r = outer();")).to_equal("true")
+        expect(both_tiers_with_window("'use strict'; function outer() { return () => this === undefined; } var r = outer()();")).to_equal("true")
+
+    it "keeps detached class method `this` undefined while bound method calls pass receiver":
+        # @req JSLANG-STRICT-003
+        expect(both_tiers_with_window("class C { constructor(v) { this.v = v; } m() { return this === undefined ? 'undef' : this.v; } } var c = new C('ok'); var detached = c.m; var r = c.m() + ':' + detached();")).to_equal("ok:undef")
+
+    it "preserves explicit null/undefined receivers in strict .call()":
+        # @req JSLANG-STRICT-004
+        expect(both_tiers_with_window("function f() { 'use strict'; return (this === null) + ':' + (this === undefined); } var r = f.call(null) + ',' + f.call(undefined);")).to_equal("true:false,false:true")

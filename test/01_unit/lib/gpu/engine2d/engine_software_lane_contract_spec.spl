@@ -48,26 +48,18 @@ is a deliberate, spec-visible decision rather than a silent one.
 3. Both lanes render `clear` and `draw_rect_filled` correctly through the
    terminal `else self.backend` rung — correct pixels are NOT evidence of a
    software rung, they are evidence the fallthrough works.
-4. **The rasterizer obtained back out of `software_backend` is DETACHED from
-   the one the engine draws through.** Drawing through the engine leaves it
-   untouched. See the TODO below — this is the reason fact 3's pixels can only
-   be read back through the engine.
+4. **After the `ClassInstance`/copy-on-write fixes, reads from `software_backend`
+   observe the engine's own pixels**, while an explicit local value copy
+   (`var detached = sw`) stays isolated from the engine.
 
-## Open defect pinned by fact 4
+## Resolved defect (todo 312)
 
-# TODO: [gpu][P2] Engine2D.software_backend hands back a DETACHED copy of the
-# software rasterizer: after engine.clear()/draw_rect_filled(), unwrapping
-# `self.software_backend` via `if val Some(sw) =` yields a rasterizer whose
-# pixels are still the initial fill, and drawing through that unwrapped value
-# is invisible to engine.read_pixels(). create_offscreen (engine.spl:584)
-# passes ONE local `sw` to both `backend:` and `software_backend:`, so these
-# must be the same object. Production code unwraps the field exactly this way
-# at engine.spl:2616 (compositing) and :3131/:3159 (shutdown), so those paths
-# operate on a stale copy. Likely the same value-semantics class as
-# doc/08_tracking/bug/nested_array_element_bound_to_var_copies_2026-09-05.md.
-# Evidence to close: the "software_backend is a detached copy" example below
-# flips to observing the engine's own pixels, or a bug record explains why
-# copy-on-unwrap is intended here.
+Previously, unwrapping `self.software_backend` via `if val Some(sw) =` handed
+back a stale copy whose pixels remained at the initial fill. `Engine2D`
+`create_offscreen` passes one `sw` to both `backend:` and `software_backend:`
+(`engine.spl:2184`), and reads through `engine.software_backend` now observe the
+rendered framebuffer (`RED` / `TEAL`) while `var detached = sw` preserves
+value-copy isolation.
 
 ## Device-free
 
@@ -164,33 +156,33 @@ describe "Engine2D software lane — pixels through the terminal else rung":
         expect(_px(pixels, 0, 0)).to_equal(TEAL)  # oracle: outside, cleared
         expect(_px(pixels, 15, 7)).to_equal(TEAL)  # oracle: outside, cleared
 
-describe "Engine2D software_backend is a detached copy (pinned defect)":
+describe "Engine2D software_backend observation and copy isolation":
 
-    it "engine draws are invisible through the unwrapped software_backend":
+    it "engine draws are visible through the unwrapped software_backend":
         step("Draw through the engine, then read the rasterizer out of the field")
         # @req: REQ-LIB-GPU-SWLANE-001
-        # PINNING CURRENT BEHAVIOUR, NOT ENDORSING IT. See the TODO in this
-        # file's header. create_offscreen passes ONE `sw` to both `backend:`
-        # and `software_backend:`, so this SHOULD observe the drawn pixels.
         var engine = Engine2D.create_offscreen(W, H)
         engine.clear(TEAL)
         engine.draw_rect_filled(2, 2, 4, 4, RED)
         var observed_via_field: u32 = 0xdeadbeefu32
+        var outside_via_field: u32 = 0xdeadbeefu32
         if val Some(sw) = engine.software_backend:
             val sw_pixels = sw.read_pixels()
             observed_via_field = _px(sw_pixels, 3, 3)
-        expect(observed_via_field).to_equal(TRANSPARENT)  # oracle: stale initial fill, NOT RED
+            outside_via_field = _px(sw_pixels, 0, 0)
+        expect(observed_via_field).to_equal(RED)  # oracle: observes engine's drawn rect
+        expect(outside_via_field).to_equal(TEAL)  # oracle: observes engine's clear
         val engine_pixels = engine.read_pixels()
-        expect(_px(engine_pixels, 3, 3)).to_equal(RED)  # oracle: the engine's own copy did change
+        expect(_px(engine_pixels, 3, 3)).to_equal(RED)  # oracle: the engine's own copy matches
 
-    it "draws through the unwrapped software_backend are invisible to the engine":
-        step("Draw through the field's rasterizer, then read the engine back")
+    it "draws through a value-copied software_backend are isolated from the engine":
+        step("Copy the field's rasterizer, draw on the copy, then read the engine back")
         # @req: REQ-LIB-GPU-SWLANE-001
         var engine = Engine2D.create_offscreen(W, H)
         if val Some(sw) = engine.software_backend:
             var detached = sw
             detached.clear(RED)
             val own = detached.read_pixels()
-            expect(_px(own, 0, 0)).to_equal(RED)  # oracle: the detached copy did change
+            expect(_px(own, 0, 0)).to_equal(RED)  # oracle: the local copy did change
         val engine_pixels = engine.read_pixels()
         expect(_px(engine_pixels, 0, 0)).to_equal(TRANSPARENT)  # oracle: engine unaffected
