@@ -213,6 +213,21 @@ The 2.3 MiB/module target is not met: the fix is 3.2 MiB/module.
 `struct_prescan` shrank from +2.8 GiB to +1.4 GiB without being touched,
 because it stores the (now smaller) provider tables.
 
+A second fix run (Stage 2 sha256 f9dfd281b5179f7d, with the `keep:` plan)
+repeated 3,261 KiB/module, pruned 1,780,532 rows, and printed the same
+`aot:mir_setup:inventory_digest` (24,911 rows, sha256 54258cbb...) as the
+first. test_runner_new (base vs fix, same tree, fresh caches): 277/277 `.o`
+and 265/265 `.smfpart` content-identical; each of 16 MIR shard children
+pruned 88,596 rows; sampled peak 2.50 -> 2.19 GB. Both runs end rc=1 at the
+same pre-existing LLVM link step.
+Full-CLI equivalence (no unpruned run fits in 16 GB): `keep:0/2` and
+`keep:1/2` each leave half the modules unpruned (877,404 + 903,128 rows
+pruned = the 1,780,532 of the full run) and print the same inventory digest.
+The digest covers six of the about 20 registries the MIR setup phases write
+(`driver_mir_inventory_digest_v1`), so it proves prescan and inventory
+equivalence for those only. Full-CLI object identity is unproved: no run
+finishes a module.
+
 ## 5. Step 3 (design): decode without un-sharing
 
 `hir_module_decode` builds a fresh `Span`, `HirType` and default expression
