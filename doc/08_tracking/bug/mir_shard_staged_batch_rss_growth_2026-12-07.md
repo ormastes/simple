@@ -392,7 +392,10 @@ growth could not be measured there. What blocks 6 GB per worker, in order:
 
 1. the frontend re-run inside every MIR worker: more than 16.0 GiB before MIR
    starts, against 1.44 GB for test_runner_new's 260 modules;
-2. the coordinator: 6.6 GB while it supervises the HIR pool;
+2. the coordinator: 6.6 GB while it supervises the HIR pool; per-poll garbage
+   of the pool loop, fixed 2026-12-08 (coordinator 583,156 kB at MIR admission,
+   one MIR worker admitted under 12 GB):
+   `hir_pool_coordinator_unscoped_poll_growth_2026-12-08.md`;
 3. the MIR stage: on test_runner_new 239 to 842 MiB per 32 modules after this
    fix, set by the allocators in the table above and by promoted raw structs.
 
