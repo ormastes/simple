@@ -66,6 +66,11 @@ Specs: `test/01_unit/compiler/cache/{generic_open_need_v1,generic_template_secti
   its MC/DC spec is red on the seed (S3-F10 owns that). Keep new logic out of it.
 - New pub API must not add bare primitives (`check-primitive-api-added.shs`):
   use enums, newtypes (`GenericSourceOffsetV1`) and `Result`.
+- The `.tldr` emit (`_module_artifacts_emit_impl_v1`) runs its own transient
+  scope. A process-lived owner that its parse or projection grows has to be
+  promoted at pause; see the promoter list there. If you add one and forget the
+  promote, the result is a dangling global, not a leak.
+  `native_build_worker_rss_growth_tip_builder_2026-12-07.md` §0.
 
 ## Not wired yet
 - No typed-HIR producer fills `open_needs` or writes `needed-instance|`
