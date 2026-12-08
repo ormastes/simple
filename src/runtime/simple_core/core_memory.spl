@@ -798,6 +798,7 @@ pub fn rt_free(ptr: i64) -> i64:
     if ptr < 1:
         return 0
     struct_table_unregister(ptr)
+    struct_type_unregister(ptr)
     persistent_raw_unregister(ptr)
     transient_raw_erase(ptr)
     free(ptr)
@@ -823,6 +824,75 @@ pub fn rt_struct_alloc(size: i64) -> i64:
         rt_free(ptr)
         return 0
     return ptr
+
+var struct_type_items: i64 = 0
+var struct_type_len: i64 = 0
+var struct_type_cap: i64 = 0
+
+fn struct_type_find(ptr: i64) -> i64:
+    var i = 0
+    while i < struct_type_len:
+        if spl_load_i64(struct_type_items, i * 16) == ptr:
+            return i
+        i = i + 1
+    return -1
+
+fn struct_type_register(ptr: i64, type_id: i64) -> i64:
+    if ptr < 1 or type_id == 0:
+        return 0
+    val existing = struct_type_find(ptr)
+    if existing >= 0:
+        spl_store_i64(struct_type_items, existing * 16 + 8, type_id)
+        return 1
+    if struct_type_len >= struct_type_cap:
+        val next_cap = if struct_type_cap < 1: 64 else: struct_type_cap * 2
+        val next_items = realloc(struct_type_items, next_cap * 16)
+        if next_items < 1:
+            return 0
+        struct_type_items = next_items
+        struct_type_cap = next_cap
+    spl_store_i64(struct_type_items, struct_type_len * 16, ptr)
+    spl_store_i64(struct_type_items, struct_type_len * 16 + 8, type_id)
+    struct_type_len = struct_type_len + 1
+    return 1
+
+fn struct_type_unregister(ptr: i64):
+    if ptr < 1 or struct_type_len == 0:
+        return
+    val idx = struct_type_find(ptr)
+    if idx < 0:
+        return
+    val last = struct_type_len - 1
+    if idx < last:
+        spl_store_i64(struct_type_items, idx * 16, spl_load_i64(struct_type_items, last * 16))
+        spl_store_i64(struct_type_items, idx * 16 + 8, spl_load_i64(struct_type_items, last * 16 + 8))
+    struct_type_len = last
+
+pub fn rt_struct_alloc_typed(size: i64, type_id: i64) -> i64:
+    if size <= 0:
+        return 0
+    val ptr = rt_alloc(size)
+    if ptr < 1:
+        return 0
+    if type_id != 0:
+        if struct_type_register(ptr, type_id) < 1:
+            rt_free(ptr)
+            return 0
+    return ptr
+
+pub fn rt_struct_check_type(value: i64, expected_type_id: i64) -> i8:
+    if expected_type_id == 0:
+        return 0
+    if (value & 7) != 1:
+        return 0
+    val ptr = value & -8
+    if ptr < 4096:
+        return 0
+    val idx = struct_type_find(ptr)
+    if idx < 0:
+        return 0
+    val actual = spl_load_i64(struct_type_items, idx * 16 + 8)
+    return if actual == expected_type_id: 1 else: 0
 
 pub fn rt_struct_receiver_valid(receiver: i64, byte_offset: i64, access_width: i64) -> i8:
     if receiver == 0 or byte_offset < 0 or access_width <= 0:

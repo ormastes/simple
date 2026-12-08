@@ -282,7 +282,7 @@ const LANGUAGE_RUNTIME: &[&str] = &[
     "rt_string_substr_from", "rt_string_swapcase", "rt_string_title", "rt_string_to_byte_array", "rt_string_to_digit",
     "rt_string_to_float", "rt_string_to_int", "rt_string_to_int_lenient", "rt_string_to_lower", "rt_string_to_upper",
     "rt_string_trim", "rt_string_trim_end", "rt_string_trim_end_matches", "rt_string_trim_start",
-    "rt_string_trim_start_matches", "rt_string_zfill", "rt_struct_alloc", "rt_struct_receiver_valid",
+    "rt_string_trim_start_matches", "rt_string_zfill", "rt_struct_alloc", "rt_struct_alloc_typed", "rt_struct_check_type", "rt_struct_receiver_valid",
     "rt_text_cmp_any", "rt_text_count_codepoints", "rt_text_eq_any", "rt_text_find", "rt_text_to_bytes",
     "rt_text_to_lower_ascii", "rt_text_to_upper_ascii", "rt_text_validate_utf8", "rt_to_int_dynamic",
     // Declared for every module with an indexed read or an integer `/`, `%`;

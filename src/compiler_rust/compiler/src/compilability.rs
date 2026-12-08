@@ -20,6 +20,11 @@ pub enum FallbackReason {
     /// List/dict comprehension. HIR lowering has no comprehension form (the
     /// lenient lane turns it into `nil`), so only the interpreter evaluates it.
     Comprehension,
+    /// Block-local `enum` declared inside a function or block body. HIR
+    /// hoists at most one flat enum to module scope (`nested_def_hoist.rs`)
+    /// and drops shadowing declarations, so block-local enum statics silently
+    /// hit the wrong enum on the JIT lane.
+    BlockLocalEnum,
     /// Array/tuple/dict literals
     CollectionLiteral,
     /// String operations (beyond simple constants)
@@ -161,6 +166,65 @@ pub fn analyze_module(items: &[Node], mode: CompilabilityMode) -> HashMap<String
     }
 
     results
+}
+
+/// First function or method in `items` whose body declares a block-local
+/// `enum`, which HIR/JIT cannot block-scope (`FallbackReason::BlockLocalEnum`).
+pub fn first_block_local_enum_fn(items: &[Node]) -> Option<String> {
+    for item in items {
+        match item {
+            Node::Function(f) => {
+                if analyze_function(f, CompilabilityMode::HybridJit)
+                    .reasons()
+                    .contains(&FallbackReason::BlockLocalEnum)
+                {
+                    return Some(f.name.clone());
+                }
+            }
+            Node::Class(c) => {
+                for m in &c.methods {
+                    if analyze_function(m, CompilabilityMode::HybridJit)
+                        .reasons()
+                        .contains(&FallbackReason::BlockLocalEnum)
+                    {
+                        return Some(format!("{}.{}", c.name, m.name));
+                    }
+                }
+            }
+            Node::Struct(s) => {
+                for m in &s.methods {
+                    if analyze_function(m, CompilabilityMode::HybridJit)
+                        .reasons()
+                        .contains(&FallbackReason::BlockLocalEnum)
+                    {
+                        return Some(format!("{}.{}", s.name, m.name));
+                    }
+                }
+            }
+            Node::Impl(i) => {
+                for m in &i.methods {
+                    if analyze_function(m, CompilabilityMode::HybridJit)
+                        .reasons()
+                        .contains(&FallbackReason::BlockLocalEnum)
+                    {
+                        return Some(m.name.clone());
+                    }
+                }
+            }
+            Node::Enum(e) => {
+                for m in &e.methods {
+                    if analyze_function(m, CompilabilityMode::HybridJit)
+                        .reasons()
+                        .contains(&FallbackReason::BlockLocalEnum)
+                    {
+                        return Some(format!("{}.{}", e.name, m.name));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Names of functions/externs whose declared return type marshals to a boxed
@@ -468,6 +532,11 @@ fn analyze_node(node: &Node, reasons: &mut Vec<FallbackReason>, mode: Compilabil
             crate::hir::lower::expr::control::collect_identifiers_function(f, &mut bound, &mut free_reads);
             if free_reads.contains(&f.name) {
                 add_reason(reasons, FallbackReason::Closure);
+            }
+        }
+        Node::Enum(e) => {
+            if mode != CompilabilityMode::AotNative || !e.methods.is_empty() {
+                add_reason(reasons, FallbackReason::BlockLocalEnum);
             }
         }
         // Definitions in blocks are not typical, skip for now
@@ -1755,5 +1824,48 @@ fn run_one() -> i64:
         assert!(is_actor_builtin("spawn"));
         assert!(is_actor_builtin("send"));
         assert!(!is_actor_builtin("print"));
+    }
+
+    #[test]
+    fn test_block_local_enum_statics_flagged_for_jit_demotion() {
+        let source = "\
+enum Opt:
+    Yes
+    No
+    static fn make() -> i64:
+        7000
+
+fn local() -> i64:
+    enum Opt:
+        Yes
+        No
+        static fn c() -> i64:
+            1
+        static fn make() -> i64:
+            Opt.c() + 10
+    var r = Opt.make()
+    if true:
+        enum Opt:
+            A
+            B
+        r = r * 100
+    r
+
+fn main() -> i64:
+    local()
+";
+        let mut parser = simple_parser::Parser::new(source);
+        let module = parser.parse().unwrap();
+        let results = analyze_module(&module.items, CompilabilityMode::HybridJit);
+        assert!(
+            results.get("local").unwrap().reasons().contains(&FallbackReason::BlockLocalEnum),
+            "block-local enum must be flagged with BlockLocalEnum: {:?}",
+            results.get("local").unwrap().reasons()
+        );
+        assert!(
+            !results.get("main").unwrap().reasons().contains(&FallbackReason::BlockLocalEnum),
+            "main without local enum must not be flagged"
+        );
+        assert_eq!(first_block_local_enum_fn(&module.items).as_deref(), Some("local"));
     }
 }

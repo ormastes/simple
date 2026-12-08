@@ -122,6 +122,8 @@ pub const CORE_REQUIRED_RUNTIME_SYMBOLS: &[&str] = &[
     "rt_is_jit_runtime",
     "rt_alloc",
     "rt_struct_alloc",
+    "rt_struct_alloc_typed",
+    "rt_struct_check_type",
     "rt_struct_receiver_valid",
     "rt_free",
     "rt_realloc",
@@ -395,6 +397,8 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "__simple_runtime_init",
     "__simple_runtime_shutdown",
     "rt_struct_alloc",
+    "rt_struct_alloc_typed",
+    "rt_struct_check_type",
     "rt_realloc",
     "print_raw",
     "rt_time_now_unix",
@@ -3021,7 +3025,12 @@ mod tests {
 
     #[test]
     fn struct_allocator_pair_is_present_in_core_and_full_manifests() {
-        for symbol in ["rt_struct_alloc", "rt_struct_receiver_valid"] {
+        for symbol in [
+            "rt_struct_alloc",
+            "rt_struct_receiver_valid",
+            "rt_struct_alloc_typed",
+            "rt_struct_check_type",
+        ] {
             assert!(CORE_REQUIRED_RUNTIME_SYMBOLS.contains(&symbol));
             assert!(RUNTIME_SYMBOL_NAMES.contains(&symbol));
         }

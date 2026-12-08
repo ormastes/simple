@@ -15,6 +15,7 @@ impl LlvmBackend {
     pub(in crate::codegen::llvm) fn compile_struct_init(
         &self,
         dest: crate::mir::VReg,
+        struct_name: Option<&str>,
         struct_size: u32,
         vtable_symbol: Option<&str>,
         field_offsets: &[u32],
@@ -27,19 +28,34 @@ impl LlvmBackend {
         let i8_ptr_type = self.context_ref().ptr_type(inkwell::AddressSpace::default());
         let i64_type = self.runtime_int_type();
 
-        // Allocate struct on the HEAP via rt_alloc (matching Cranelift behavior).
+        // Allocate struct on the HEAP via rt_alloc (or rt_struct_alloc_typed
+        // when the module performs runtime struct type checks).
         // Stack alloca would create dangling pointers when passed cross-module.
         let module_ref = self.module.borrow();
         let module = module_ref.as_ref().unwrap();
-        let alloc_fn_type = i8_ptr_type.fn_type(&[i64_type.into()], false);
-        let alloc_fn = module
-            .get_function("rt_alloc")
-            .unwrap_or_else(|| module.add_function("rt_alloc", alloc_fn_type, None));
         let header_size = u64::from(vtable_symbol.is_some()) * 8;
-        let size_val = i64_type.const_int(struct_size as u64 + header_size, false);
-        let alloc_call = builder
-            .build_call(alloc_fn, &[size_val.into()], "struct_alloc")
-            .map_err(|e| crate::error::factory::llvm_build_failed("rt_alloc call", &e))?;
+        let alloc_call = if let (Some(name), true) = (struct_name, module.get_function("rt_struct_check_type").is_some())
+        {
+            let alloc_typed_fn_type = i8_ptr_type.fn_type(&[i64_type.into(), i64_type.into()], false);
+            let alloc_typed_fn = module
+                .get_function("rt_struct_alloc_typed")
+                .unwrap_or_else(|| module.add_function("rt_struct_alloc_typed", alloc_typed_fn_type, None));
+            let alloc_bytes = (struct_size as u64 + header_size).max(8);
+            let size_val = i64_type.const_int(alloc_bytes, false);
+            let tid_val = i64_type.const_int(crate::codegen::shared::struct_runtime_type_id(name) as u64, false);
+            builder
+                .build_call(alloc_typed_fn, &[size_val.into(), tid_val.into()], "struct_alloc_typed")
+                .map_err(|e| crate::error::factory::llvm_build_failed("rt_struct_alloc_typed call", &e))?
+        } else {
+            let alloc_fn_type = i8_ptr_type.fn_type(&[i64_type.into()], false);
+            let alloc_fn = module
+                .get_function("rt_alloc")
+                .unwrap_or_else(|| module.add_function("rt_alloc", alloc_fn_type, None));
+            let size_val = i64_type.const_int(struct_size as u64 + header_size, false);
+            builder
+                .build_call(alloc_fn, &[size_val.into()], "struct_alloc")
+                .map_err(|e| crate::error::factory::llvm_build_failed("rt_alloc call", &e))?
+        };
         let alloc_value = alloc_call
             .try_as_basic_value()
             .basic()

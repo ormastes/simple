@@ -1090,6 +1090,7 @@ pub fn compile_instruction<M: Module>(
                     field_types,
                     field_values,
                     vtable_data_id,
+                    struct_name.as_deref(),
                 );
             }
         }

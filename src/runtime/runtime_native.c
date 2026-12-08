@@ -8508,13 +8508,29 @@ int8_t rt_is_some(int64_t value) {
  * doc/08_tracking/bug/native_codegen_dotq_true_on_empty_array_2026-09-13.md */
 int8_t rt_is_present(int64_t value) {
     if (rt_is_none(value)) return 0;
-    /* `Err(e).?` is absent, as in the Rust twin and the interpreter. */
+    /* `Err(e).?` is absent, `Ok(v).?` checks `v` (`Ok("")` absent), and an
+     * explicit `Option::Some("")` stays present, matching the interpreter. */
+    int is_explicit_some = 0;
+    int has_payload = 0;
+    int64_t payload = 0;
     RtCoreEnum* result = rt_core_as_enum(value);
-    if (result && rt_is_result_enum_id(result->enum_id) && rt_result_disc_is_err(result->discriminant)) return 0;
-    int64_t payload = rt_unwrap_or_self(value);
+    if (result) {
+        if (result->enum_id == RT_OPTION_ENUM_ID) {
+            is_explicit_some = 1;
+            payload = result->payload;
+            has_payload = 1;
+        } else if (rt_is_result_enum_id(result->enum_id)) {
+            if (rt_result_disc_is_err(result->discriminant)) return 0;
+            if (rt_result_disc_is_ok(result->discriminant)) {
+                payload = result->payload;
+                has_payload = 1;
+            }
+        }
+    }
+    if (!has_payload) payload = rt_unwrap_or_self(value);
     if (payload == rt_core_nil()) return 0;
     RtCoreString* s = rt_core_as_string(payload);
-    if (s) return s->len > 0;
+    if (s) return is_explicit_some || s->len > 0;
     RtCoreArray* a = rt_core_as_registered_array(payload);
     if (a) return a->len > 0;
     RtCoreDict* d = rt_core_as_dict(payload);
@@ -10478,6 +10494,9 @@ int64_t rt_net_http_plain_local_probe(void) {
 #endif
 #include "struct_alloc_registry_impl.h"
 
+#define STRUCT_TYPE_REGISTRY_HASH(ptr) rt_core_immortal_hash_ptr(ptr)
+#include "struct_type_registry_impl.h"
+
 static void rt_core_transient_raw_reclaim_batch(void** raws, size_t count) {
 #if defined(SIMPLE_RUNTIME_MEMORY_OWNER)
     /* The composed allocator may add hardening headers, quarantine, or
@@ -10488,6 +10507,7 @@ static void rt_core_transient_raw_reclaim_batch(void** raws, size_t count) {
     rt_struct_alloc_lock_acquire();
     for (size_t i = 0; i < count; i++) rt_struct_alloc_unregister_locked(raws[i]);
     rt_struct_alloc_lock_release();
+    rt_struct_type_unregister_batch((uint8_t**)raws, count);
     rt_persistent_raw_lock_acquire();
     if (rt_persistent_raw_cap != 0 && rt_persistent_raw_len != 0) {
         for (size_t i = 0; i < count; i++) rt_persistent_raw_unregister_locked(raws[i]);
@@ -10584,6 +10604,28 @@ void* rt_struct_alloc(int64_t size) {
         return NULL;
     }
     return ptr;
+}
+
+void* rt_struct_alloc_typed(int64_t size, int64_t type_id) {
+    if (size <= 0) return NULL;
+    void* ptr = rt_alloc(size);
+    if (ptr && type_id != 0) {
+        if (!rt_struct_type_register_ptr(ptr, (uint64_t)type_id)) {
+            rt_free(ptr);
+            return NULL;
+        }
+    }
+    return ptr;
+}
+
+int8_t rt_struct_check_type(int64_t value, int64_t expected_type_id) {
+    if (expected_type_id == 0) return 0;
+    if ((((uintptr_t)value) & (uintptr_t)7) != 1) return 0;
+    uintptr_t ptr = ((uintptr_t)value) & ~(uintptr_t)7;
+    if (ptr < 4096) return 0;
+    uint64_t actual_type_id = 0;
+    if (!rt_struct_type_lookup_ptr((void*)ptr, &actual_type_id)) return 0;
+    return actual_type_id == (uint64_t)expected_type_id ? 1 : 0;
 }
 
 int8_t rt_struct_receiver_valid(int64_t receiver, int64_t byte_offset, int64_t access_width) {
@@ -10736,6 +10778,7 @@ void* rt_realloc(void* ptr, int64_t size) {
 void rt_free(void* ptr) {
     if (!ptr) return;
     rt_struct_alloc_unregister(ptr);
+    rt_struct_type_unregister_ptr(ptr);
     rt_persistent_raw_unregister(ptr);
     if (rt_mem_guard_is_slot(ptr)) {
         rt_core_transient_raw_erase(ptr);

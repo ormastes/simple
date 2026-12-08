@@ -627,6 +627,9 @@ uint8_t* rt_alloc_ptrmap(int64_t size, int64_t ptrmap) {
 #endif
 #include "struct_alloc_registry_impl.h"
 
+#define STRUCT_TYPE_REGISTRY_HASH(ptr) rt_transient_raw_hash(ptr)
+#include "struct_type_registry_impl.h"
+
 #define PERSISTENT_RAW_REGISTRY_HASH(ptr) rt_transient_raw_hash(ptr)
 #include "persistent_raw_registry_impl.h"
 
@@ -638,6 +641,28 @@ uint8_t* rt_struct_alloc(int64_t size) {
         return NULL;
     }
     return ptr;
+}
+
+uint8_t* rt_struct_alloc_typed(int64_t size, int64_t type_id) {
+    if (size <= 0) return NULL;
+    uint8_t* ptr = rt_alloc(size);
+    if (ptr && type_id != 0) {
+        if (!rt_struct_type_register_ptr(ptr, (uint64_t)type_id)) {
+            rt_free(ptr);
+            return NULL;
+        }
+    }
+    return ptr;
+}
+
+int8_t rt_struct_check_type(int64_t value, int64_t expected_type_id) {
+    if (expected_type_id == 0) return 0;
+    if ((((uintptr_t)value) & (uintptr_t)7) != 1) return 0;
+    uintptr_t ptr = ((uintptr_t)value) & ~(uintptr_t)7;
+    if (ptr < 4096) return 0;
+    uint64_t actual_type_id = 0;
+    if (!rt_struct_type_lookup_ptr((void*)ptr, &actual_type_id)) return 0;
+    return actual_type_id == (uint64_t)expected_type_id ? 1 : 0;
 }
 
 int8_t rt_struct_receiver_valid(
@@ -677,6 +702,7 @@ static void rt_free_struct_unregistered_checked(uint8_t* ptr, int harden_check);
  * the HARDEN membership check would misreport it as an untracked pointer. */
 static void rt_realloc_abandon_next(uint8_t* next) {
     rt_struct_alloc_unregister(next);
+    rt_struct_type_unregister_ptr(next);
     rt_free_struct_unregistered_checked(next, 0);
 }
 
@@ -835,6 +861,7 @@ void rt_free(uint8_t* ptr) {
     if (!rt_transient_raw_owner_thread_allows()) return;
 #endif
     rt_struct_alloc_unregister(ptr);
+    rt_struct_type_unregister_ptr(ptr);
     rt_free_struct_unregistered(ptr);
 }
 
@@ -850,6 +877,7 @@ void spl_free_batch_v1(uint8_t** ptrs, size_t count) {
     rt_struct_alloc_lock_acquire();
     for (size_t i = 0; i < count; i++) rt_struct_alloc_unregister_locked(ptrs[i]);
     rt_struct_alloc_lock_release();
+    rt_struct_type_unregister_batch(ptrs, count);
     rt_persistent_raw_lock_acquire();
     if (rt_persistent_raw_cap != 0 && rt_persistent_raw_len != 0) {
         for (size_t i = 0; i < count; i++) rt_persistent_raw_unregister_locked(ptrs[i]);

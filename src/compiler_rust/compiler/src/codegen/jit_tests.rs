@@ -915,3 +915,31 @@ fn probe() -> i64:
     assert_eq!(rem_bits(17.0, 5.0), 2.0);
     assert_eq!(unsafe { jit.call_i64_void("probe").expect("call probe") }, 1);
 }
+
+#[test]
+fn test_jit_some_empty_text_and_ok_empty_text_presence() {
+    let source = r#"
+fn f_some() -> text?:
+    Some("")
+
+fn f_ok_empty() -> Result<text, text>:
+    Ok("")
+
+fn f_ok_nonempty() -> Result<text, text>:
+    Ok("x")
+
+fn probe() -> i64:
+    val a = f_some()
+    val b: text? = ""
+    val c = f_ok_empty()
+    val d = f_ok_nonempty()
+    val ra = if a.?: 1 else: 0
+    val rb = if b.?: 1 else: 0
+    val rc = if c.?: 1 else: 0
+    val rd = if d.?: 1 else: 0
+    ra * 1000 + rb * 100 + rc * 10 + rd
+"#;
+    let jit = jit_compile(source).expect("compile empty text presence fixture");
+    let v = unsafe { jit.call_i64_void("probe").expect("run empty text presence fixture") };
+    assert_eq!(v, 1001, "expected Some(\"\")=1, bare \"\"=0, Ok(\"\")=0, Ok(\"x\")=1");
+}

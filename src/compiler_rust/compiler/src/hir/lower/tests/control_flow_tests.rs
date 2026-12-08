@@ -609,6 +609,26 @@ fn test_enum_variant_pattern_condition_uses_identity_and_discriminant() {
     );
 }
 
+#[test]
+fn test_any_struct_pattern_emits_rt_struct_check_type() {
+    let source = "struct P:\n    x: i64\n\nfn check(p: any) -> i64:\n    match p:\n        case P { x }:\n            return x\n        case _:\n            return -1\n";
+    let module = parse_and_lower(source).unwrap();
+    let func = &module.functions[0];
+    let match_if = func
+        .body
+        .iter()
+        .find(|s| matches!(s, HirStmt::If { .. }))
+        .unwrap_or_else(|| panic!("expected a HirStmt::If in function body"));
+    let HirStmt::If { condition, .. } = match_if else {
+        unreachable!()
+    };
+    let repr = format!("{:?}", condition.kind);
+    assert!(
+        repr.contains("rt_struct_check_type"),
+        "any-typed struct pattern condition must check runtime struct type; got: {repr}"
+    );
+}
+
 /// A bare unit variant inside a tuple / array / enum-payload sub-pattern is a
 /// variant test (one `rt_enum_check_variant` per such element), not an
 /// irrefutable binder; lowercase names and names that are not variants of the

@@ -1182,21 +1182,38 @@ pub extern "C" fn rt_is_present(value: RuntimeValue) -> bool {
     if rt_is_none(value) {
         return false;
     }
-    // `Err(e).?` is absent, exactly as the interpreter's `ExistsCheck` arm
-    // decides (seed_jit_dotq_coalesce_parity_2026-11-06).
+    // `Err(e).?` is absent, and `Ok(v).?` checks `v` (so `Ok("").?` and
+    // `Ok([]).?` are absent), while an explicit `Option::Some("")` stays
+    // present — matching the tree-walk interpreter's `Expr::ExistsCheck` arm
+    // (`some_empty_text_presence_differs_interp_vs_jit_2026-11-06`).
+    let mut is_explicit_some = false;
+    let mut result_ok_payload = None;
     if let Some(p) = get_typed_ptr::<RuntimeEnum>(value, HeapObjectType::Enum) {
-        let (enum_id, discriminant) = unsafe { ((*p).enum_id, (*p).discriminant) };
-        if is_result_enum_id(enum_id) && discriminant == hash_variant_discriminant("Err") {
-            return false;
+        let (enum_id, discriminant, payload) = unsafe { ((*p).enum_id, (*p).discriminant, (*p).payload) };
+        if enum_id == OPTION_ENUM_ID {
+            is_explicit_some = true;
+        } else if is_result_enum_id(enum_id) {
+            if discriminant == 1
+                || discriminant == 4200179024
+                || discriminant == hash_variant_discriminant("Err")
+            {
+                return false;
+            }
+            if discriminant == 0
+                || discriminant == 2405352012
+                || discriminant == hash_variant_discriminant("Ok")
+            {
+                result_ok_payload = Some(payload);
+            }
         }
     }
-    let payload = rt_unwrap_or_self(value);
+    let payload = result_ok_payload.unwrap_or_else(|| rt_unwrap_or_self(value));
     if payload.is_nil() {
         return false;
     }
     match payload.heap_type() {
         Some(HeapObjectType::Array) => super::collections::rt_array_len(payload) > 0,
-        Some(HeapObjectType::String) => super::collections::rt_string_len(payload) > 0,
+        Some(HeapObjectType::String) => is_explicit_some || super::collections::rt_string_len(payload) > 0,
         Some(HeapObjectType::Dict) => super::dict::rt_dict_len(payload) > 0,
         _ => true,
     }

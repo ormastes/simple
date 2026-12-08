@@ -142,6 +142,7 @@ fn qualified_runtime_arity(method: &str, rt_name: &str) -> Option<usize> {
         | "rt_get"
         | "rt_index_set"
         | "rt_enum_check_discriminant"
+        | "rt_struct_check_type"
         | "lib__common__string_core__str_repeat" => Some(2),
         "rt_enum_check_variant" | "rt_try_is_absent" => Some(3),
         _ if matches!(method, "slice" | "substring") => Some(2),
@@ -2576,6 +2577,7 @@ impl LlvmBackend {
                                 | "rt_is_present"
                                 | "rt_enum_check_discriminant"
                                 | "rt_enum_check_variant"
+                                | "rt_struct_check_type"
                         ) || (rt_fn_name == "rt_array_push" && !fam_push_returns_header);
                         let fn_type = if returns_bool {
                             self.context_ref().bool_type().fn_type(&param_types, false)

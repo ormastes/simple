@@ -59,6 +59,22 @@ pub(crate) fn enum_runtime_type_id(runtime_name: &str) -> u32 {
     (positive.rem_euclid(2_147_483_646) as u32) + 2
 }
 
+/// Stable nonzero 63-bit runtime type ID for a struct/class, computed from its
+/// owner-qualified canonical name (FNV-1a). Zero is reserved as untyped.
+pub(crate) fn struct_runtime_type_id(runtime_name: &str) -> i64 {
+    let mut hash = 0xcbf29ce484222325_u64;
+    for byte in runtime_name.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    let id = (hash & 0x7fff_ffff_ffff_ffff_u64) as i64;
+    if id == 0 {
+        1
+    } else {
+        id
+    }
+}
+
 /// Return the host calling convention for host-only JIT/FFI entry points.
 ///
 /// On Windows, Cranelift JIT-compiled code must use WindowsFastcall to match
