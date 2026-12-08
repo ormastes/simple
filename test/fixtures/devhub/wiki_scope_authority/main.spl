@@ -1,0 +1,75 @@
+# Actual authority store and private registry file; synthetic session/permit issuance.
+use app.devhub.project_authority_v1.*
+use app.devhub.wiki_scope_authority_v1.*
+use app.spipe.knowledge_scope_resolver_v1.*
+use std.common.contracts.security.authority_v1.{AuthenticatedSessionV1, ExecutionPermitV1, AuditDurabilityObligation, RealmId}
+use std.nogc_sync_mut.security.ssod.authority_store_v1.{AuthorityStoreV1}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_create_exclusive, file_read_regular_no_follow_bounded}
+use std.io_runtime.{cwd}
+
+var fixture_root: text = ""
+var lookups: i64 = 0
+var wrong_mount: bool = false
+
+fn permit_for(session: AuthenticatedSessionV1, scope: DevHubProjectScopeV1,
+        operation: DevHubProjectOperationV1) -> ExecutionPermitV1:
+    ExecutionPermitV1(permit_id: "fixture-{session.session_id.value}", operation: devhub_project_operation_v1(operation),
+        resource: devhub_project_resource_v1(scope), principal: session.principal, session_id: session.session_id,
+        session_generation: session.session_generation, policy_revision: scope.policy_revision, expires_at_ms: 500,
+        durability: AuditDurabilityObligation.Buffered)
+
+fn lookup(key: KnowledgeScopeKeyV1) -> Result<KnowledgeScopeMountV1, KnowledgeScopeMountErrorV1>:
+    lookups = lookups + 1
+    val path = if key.id == "left": fixture_root + "/left" else: if key.id == "right": fixture_root + "/right" else: ""
+    if path == "": return Err(KnowledgeScopeMountErrorV1.Missing)
+    val result = file_read_regular_no_follow_bounded(path, 64)
+    if result.is_err(): return Err(KnowledgeScopeMountErrorV1.Unavailable)
+    val expected = if key.id == "left": "left-revision" else: "right-revision"
+    if result.unwrap() != expected: return Err(KnowledgeScopeMountErrorV1.Invalid)
+    val returned = if wrong_mount: KnowledgeScopeKeyV1(kind: KnowledgeScopeKindV1.Project, id: "wrong") else: key
+    Ok(KnowledgeScopeMountV1(key: returned, owner_id: "fixture-team", revision: expected, wiki_root: path))
+
+fn main() -> i64:
+    val private_dir = secure_temp_dir(cwd(), "wiki-project-policy-")
+    if private_dir.is_err(): return 10
+    fixture_root = private_dir.unwrap()
+    if not file_create_exclusive(fixture_root + "/left", "left-revision"): return 11
+    if not file_create_exclusive(fixture_root + "/right", "right-revision"): return 12
+    var store = AuthorityStoreV1.new("team")
+    store.register_principal("alice")
+    store.register_principal("bob")
+    val alice = store.create_session("alice", "alice-device", "fixture", 100, 1000).unwrap()
+    val bob = store.create_session("bob", "bob-device", "fixture", 100, 1000).unwrap()
+    val revision = KnowledgeScopePolicyRevisionV1(value: store.policy_revision)
+    val left = DevHubProjectScopeV1(realm: RealmId(value: "team"), project_id: "left", policy_revision: revision.value)
+    val right = DevHubProjectScopeV1(realm: RealmId(value: "team"), project_id: "right", policy_revision: revision.value)
+    val left_key = KnowledgeScopeKeyV1(kind: KnowledgeScopeKindV1.Project, id: "left")
+    val right_key = KnowledgeScopeKeyV1(kind: KnowledgeScopeKindV1.Project, id: "right")
+    val use_left = permit_for(alice, left, DevHubProjectOperationV1.Read)
+    val use_right = permit_for(bob, right, DevHubProjectOperationV1.Read)
+    val observed = devhub_wiki_project_scope_access_v1(store, alice, left, left_key, revision, use_left, 200)
+    if observed.verdict != KnowledgeScopeAccessV1.Allowed or lookups != 0: return 13
+    val left_mount = devhub_wiki_project_scope_lookup_v1(store, alice, left, left_key, revision, use_left, 200, lookup)
+    val right_mount = devhub_wiki_project_scope_lookup_v1(store, bob, right, right_key, revision, use_right, 200, lookup)
+    if left_mount.is_err() or right_mount.is_err() or lookups != 2: return 14
+    if left_mount.unwrap().revision != "left-revision" or right_mount.unwrap().revision != "right-revision": return 15
+    if devhub_wiki_project_scope_access_v1(store, alice, right, right_key, revision, use_left, 200).verdict != KnowledgeScopeAccessV1.Denied: return 16
+    if devhub_wiki_project_scope_lookup_v1(store, alice, right, right_key, revision, use_left, 200, lookup).is_ok(): return 17
+    val not_project = KnowledgeScopeKeyV1(kind: KnowledgeScopeKindV1.User, id: "left")
+    if devhub_wiki_project_scope_lookup_v1(store, alice, left, not_project, revision, use_left, 200, lookup).is_ok(): return 18
+    if devhub_wiki_project_scope_lookup_v1(store, alice, left, right_key, revision, use_left, 200, lookup).is_ok(): return 19
+    val stale = KnowledgeScopePolicyRevisionV1(value: revision.value + 1)
+    if devhub_wiki_project_scope_lookup_v1(store, alice, left, left_key, stale, use_left, 200, lookup).is_ok(): return 20
+    if devhub_wiki_project_scope_lookup_v1(store, alice, left, left_key, revision, use_left, 500, lookup).is_ok(): return 21
+    val edit = permit_for(alice, left, DevHubProjectOperationV1.Edit)
+    if devhub_wiki_project_scope_lookup_v1(store, alice, left, left_key, revision, edit, 200, lookup).is_ok(): return 22
+    if lookups != 2: return 23
+    wrong_mount = true
+    if devhub_wiki_project_scope_lookup_v1(store, alice, left, left_key, revision, use_left, 200, lookup).is_ok() or lookups != 3: return 24
+    wrong_mount = false
+    if not store.revoke_session(alice.session_id.value): return 25
+    if devhub_wiki_project_scope_lookup_v1(store, alice, left, left_key, revision, use_left, 200, lookup).is_ok() or lookups != 3: return 26
+    store.policy_revision = store.policy_revision + 1
+    if devhub_wiki_project_scope_lookup_v1(store, bob, right, right_key, revision, use_right, 200, lookup).is_ok() or lookups != 3: return 27
+    print "PASS exact current project read authority before private index lookup; stale, denied and revoked never invoke lookup"
+    0
