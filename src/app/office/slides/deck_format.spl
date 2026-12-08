@@ -28,6 +28,11 @@
 #   @layout: title-only|title-body|section
 #   @notes: <speaker notes text>
 #   @transition: fade|wipe|push
+# plus any number of geometry directives for elements moved or resized off
+# their default slot (slot 0 = title, slot n = the n-th body element):
+#   @geom: <slot> <x> <y> <width> <height>
+# A missing `@geom:` line means the slot's default geometry, so older files
+# load unchanged.
 # Directive lines are not treated as title/body content. An empty transition
 # (the directive line absent) means "no transition"; an absent or `title-body`
 # layout tag means the default title+body arrangement.
@@ -37,6 +42,7 @@ use app.office.slides.slide.{Slide, SlideElement, SlideLayout, blank_slide, add_
 val _NOTES_PREFIX = "@notes:"
 val _TRANSITION_PREFIX = "@transition:"
 val _LAYOUT_PREFIX = "@layout:"
+val _GEOM_PREFIX = "@geom:"
 
 # =========================================================================
 # Bullet helpers (shared with pptx export and html render)
@@ -313,7 +319,7 @@ fn parse_deck(content: text) -> [Slide]:
             s = Slide(
                 id: s.id,
                 layout: _layout_from_tag(layout_tag),
-                elements: s.elements,
+                elements: _apply_geometry(s.elements, all_lines),
                 notes: notes,
                 background: s.background,
                 transition: transition
@@ -362,9 +368,42 @@ fn _strip_directives(lines: [text]) -> [text]:
     var out: [text] = []
     for line in lines:
         val t = line.trim()
-        if not (t.starts_with(_NOTES_PREFIX) or t.starts_with(_TRANSITION_PREFIX) or t.starts_with(_LAYOUT_PREFIX)):
+        if not (t.starts_with(_NOTES_PREFIX) or t.starts_with(_TRANSITION_PREFIX) or t.starts_with(_LAYOUT_PREFIX) or t.starts_with(_GEOM_PREFIX)):
             out.push(line)
     out
+
+fn _apply_geometry(elements: [SlideElement], lines: [text]) -> [SlideElement]:
+    """Override slot geometry from `@geom: <slot> <x> <y> <w> <h>` lines.
+    Malformed lines and out-of-range slots are ignored (default geometry)."""
+    var out: [SlideElement] = []
+    for e in elements:
+        out.push(e)
+    for line in lines:
+        val t = line.trim()
+        if t.starts_with(_GEOM_PREFIX):
+            var nums: [text] = []
+            for part in t.slice(_GEOM_PREFIX.len(), t.byte_len()).trim().split(" "):
+                if part != "":
+                    nums.push(part)
+            if nums.len() == 5:
+                val slot = nums[0].to_i32()
+                if slot >= 0 and slot < out.len():
+                    val e = out[slot]
+                    out[slot] = SlideElement(
+                        id: e.id,
+                        kind: e.kind,
+                        x: nums[1].to_i32(),
+                        y: nums[2].to_i32(),
+                        width: nums[3].to_i32(),
+                        height: nums[4].to_i32()
+                    )
+    out
+
+fn _geom_line(slot: i32, e: SlideElement, dx: i32, dy: i32, dw: i32, dh: i32) -> text:
+    """`@geom:` line when `e` sits off its default slot geometry, else ""."""
+    if e.x == dx and e.y == dy and e.width == dw and e.height == dh:
+        return ""
+    "{_GEOM_PREFIX} {slot} {e.x} {e.y} {e.width} {e.height}"
 
 # =========================================================================
 # Serialization
@@ -402,10 +441,14 @@ fn deck_to_text(slides: [Slide]) -> text:
     out
 
 fn _slide_to_lines(slide: Slide) -> [text]:
-    """Extract text lines from a slide in order (title first, then bodies)."""
+    """Extract text lines from a slide in order (title first, then bodies),
+    then directive lines; elements off their default slot geometry get an
+    `@geom:` line so moves and resizes survive a reload."""
     var lines: [text] = []
     var title_text = ""
+    var title_geom: [SlideElement] = []
     var body_texts: [text] = []
+    var body_els: [SlideElement] = []
 
     # Scan elements for title, body, and bullet boxes
     for e in slide.elements:
@@ -413,18 +456,23 @@ fn _slide_to_lines(slide: Slide) -> [text]:
             SlideElementKind.TextBox(content: content):
                 if e.id == "title":
                     title_text = content
+                    title_geom = [e]
                 elif e.id.starts_with("bullet"):
                     val level = bullet_id_level(e.id)
                     val indent = _bullet_indent(level)
                     body_texts.push("{indent}- {content}")
+                    body_els.push(e)
                 elif e.id.starts_with("body"):
                     body_texts.push(content)
+                    body_els.push(e)
             SlideElementKind.ImageEl(src: src, alt: alt):
                 body_texts.push("![{alt}]({src})")
+                body_els.push(e)
             SlideElementKind.TableEl(rows: rows):
                 val row_lines = rows.split("\n")
                 for row_line in row_lines:
                     body_texts.push(row_line)
+                body_els.push(e)
             _:
                 pass_do_nothing("shape elements ignored")
 
@@ -436,7 +484,7 @@ fn _slide_to_lines(slide: Slide) -> [text]:
     for body in body_texts:
         lines.push(body)
 
-    # Directive lines (layout / notes / transition) come last
+    # Directive lines (layout / notes / transition / geometry) come last
     val layout_tag = deck_layout_tag(slide.layout)
     if layout_tag != "":
         lines.push("{_LAYOUT_PREFIX} {layout_tag}")
@@ -444,5 +492,17 @@ fn _slide_to_lines(slide: Slide) -> [text]:
         lines.push("{_NOTES_PREFIX} {slide.notes}")
     if slide.transition != "":
         lines.push("{_TRANSITION_PREFIX} {slide.transition}")
+    # Slots mirror parse_deck: slot 0 is the title, slot n the n-th body
+    # element at default y = 220 + 90 * (n - 1).
+    if title_text != "":
+        val tg = _geom_line(0, title_geom[0], 60, 60, 840, 120)
+        if tg != "":
+            lines.push(tg)
+        var bi = 0
+        while bi < body_els.len():
+            val bg = _geom_line(bi + 1, body_els[bi], 60, 220 + 90 * bi, 840, 80)
+            if bg != "":
+                lines.push(bg)
+            bi = bi + 1
 
     lines
