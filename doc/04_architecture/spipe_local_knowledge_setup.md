@@ -11,7 +11,7 @@ and performance claims are historical input, not newly verified measurements.
 
 | ID | User-selected outcome |
 |---|---|
-| REQ-001 | Preserve the original `.spipe/.spipe` user layout; September 29 refines new global installs to `{home}/.spipe` common and `{home}/spipe` private workspace with `common` link. |
+| REQ-001 | Preserve the original `.spipe/.spipe` user layout; December 8 selects new global installs at `{home}/spipe` common and `{home}/.spipe` private workspace with `common` link. |
 | REQ-002 | Interactive setup supports first installation and use after cloning a project. |
 | REQ-003 | Common, company, organization, project, user, and host content retains independent ownership. |
 | REQ-004 | Shared configuration contains logical identities and revision pins; local configuration owns machine paths. |
@@ -25,7 +25,7 @@ and performance claims are historical input, not newly verified measurements.
 ## Ownership and physical layout
 
 The following September 8 layout remains a supported compatibility contract.
-The September 29 preferred layout below supersedes it for new global installs.
+The latest selected preferred layout below supersedes it for new global installs.
 
 ```text
 <user-root>/.spipe/                 user repository; {home}/.spipe is a default
@@ -47,9 +47,9 @@ checkouts remain in place; registration does not copy their contents.
 Preferred global layout:
 
 ```text
-{home}/.spipe/                                 independent common checkout
-{home}/spipe/                                  private workspace
-├── common -> {home}/.spipe
+{home}/spipe/                                  independent common checkout
+{home}/.spipe/                                 private workspace
+├── common -> {home}/spipe
 ├── companies/<company>/organizations/<organization>/
 ├── projects/<project>/                    registrations only
 ├── users/<user>/hosts/<host>/mounts.json   private account-specific mounts
@@ -126,14 +126,15 @@ The installer must diagnose the legacy nested submodule and preserve it. Moving
 it requires a separately reviewed migration that accounts for state, registry
 files, Git metadata, and dirty content. Newly created installations use the
 canonical external core and `common` link; recorded nested submodules remain readable.
-New global installations use the September 29 preferred layout.
+New global installations use the December 8 selected preferred layout.
 
-The latest user refinement routes Simple `.spipe/common` to canonical `{home}/.spipe`.
-The locator resolves explicit `SPIPE_HOME`, then project `.spipe/common`,
-`.spipe/spipe`, `.spipe/spipe_project`, and direct `.spipe` packages while
-walking ancestor projects. Home fallbacks are `{home}/.spipe`, `{home}/spipe/common`,
-legacy `{home}/spipe`, and legacy `{home}/.spipe/common`, followed by the current package.
-Project pins keep precedence over global installations.
+The latest user refinement routes unpinned Simple `.spipe/common` through
+`{home}/.spipe/common` to canonical `{home}/spipe`. A recorded project
+gitlink at `.spipe/common`, `.spipe/spipe`, `.spipe/spipe_project` or direct
+`.spipe` retains revision precedence. For unpinned projects, explicit
+roots precede home discovery; home fallbacks prefer `{home}/spipe` and
+`{home}/.spipe/common`, then the verified reversed legacy pair in place.
+The shared locator's wider ancestor and provider integration remains W1.
 Explicit invalid selections fail; an existing project revision requirement
 must match the selected common or produce an incompatibility diagnostic until
 a reviewed migration changes it. No physical submodule relocation is part of
@@ -156,6 +157,8 @@ Next: hosted research controller and exact context manifests, then Slang
 instrumentation/isolation and serial exact-prefix restore. No cache capability
 is claimed by completing this setup phase.
 
-The September 29 deployment uses `SPIPE_HOME` for core and `SPIPE_WORKSPACE`
-for private/local knowledge. Simple setup links project `.spipe/common` through
-`{home}/spipe/common`, rejects conflicting existing routes, and preserves legacy pins.
+The September 29 wrapper used the reversed home defaults. December 9 updates
+the Simple wrappers: `SPIPE_HOME` selects core, `SPIPE_WORKSPACE` the
+private workspace, and unpinned projects link through `{home}/.spipe/common`.
+Existing reversed layouts remain discoverable without relocation. Recorded
+project gitlinks win and dirty or ambiguous pins are rejected without delegation.

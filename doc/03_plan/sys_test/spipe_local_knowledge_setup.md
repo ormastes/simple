@@ -36,8 +36,9 @@ Primary manual step text:
 | Test | Requirements | Observable assertion |
 |---|---|---|
 | Legacy first-user install | REQ-001, REQ-002 | Explicit compatibility mode retains outer `.spipe` and inner pinned `.spipe` gitlink with existing routes. |
-| Preferred global install | REQ-001, REQ-002 | Approved common checkout is `~/.spipe`; private workspace common link and Simple `.spipe/common` resolve to it. |
-| Project clone | REQ-002, REQ-004 | Recorded common gitlink is initialized at its existing commit; local registration resolves the exact project. |
+| Preferred global install | REQ-001, REQ-002 | Approved common checkout is `~/spipe`; private `~/.spipe/common` and unpinned Simple `.spipe/common` resolve to it. |
+| Project clone | REQ-002, REQ-004 | Recorded common gitlink takes precedence over home roots, initializes its recorded commit and supplies the exact core path to the delegate. Dirty/ambiguous pins fail without delegation. |
+| Reversed home compatibility | REQ-001, REQ-007 | Existing reversed pair remains usable without moving data; explicit invalid selection does not fall back. |
 | Repeat install | REQ-007 | Existing owned file bytes and common commit remain identical; no duplicate registration. |
 | Personal project | REQ-003, REQ-008 | Common plus project setup succeeds with no organization and no LLM executable. |
 | Existing organization checkout | REQ-003 | Registry references original checkout; no copied canonical source appears in common. |

@@ -12,15 +12,65 @@ function Expand-HomePrefix([string]$Value) {
     }
     return $Value
 }
-$CommonHome = if ($env:SPIPE_HOME) { $env:SPIPE_HOME } else { Join-Path $HOME ".spipe" }
-$PrivateHome = if ($env:SPIPE_WORKSPACE) { $env:SPIPE_WORKSPACE } else { Join-Path $HOME "spipe" }
+function Test-SpipeCore([string]$Path) {
+    $Package = Join-Path $Path "package.json"
+    $Setup = Join-Path $Path "scripts/setup-local-knowledge.ps1"
+    return (Test-Path -LiteralPath $Package -PathType Leaf) -and
+        ((Get-Content -Raw -LiteralPath $Package) -match '"name"\s*:\s*"@simple-lang/spipe"') -and
+        (Test-Path -LiteralPath $Setup -PathType Leaf)
+}
+$PinnedRoute = ""
+$PinnedOid = ""
+foreach ($Relative in @(".spipe/common", ".spipe/spipe", ".spipe/spipe_project", ".spipe")) {
+    $Escaped = [regex]::Escape($Relative)
+    $AllRows = @(& git -C $Root ls-files --stage -- $Relative)
+    if ($LASTEXITCODE -ne 0) { throw "Cannot inspect project common gitlink" }
+    $Rows = @($AllRows | Where-Object { $_ -match "^160000 [0-9a-f]+ [0-3]`t$Escaped$" })
+    if ($Rows.Count -eq 0) { continue }
+    if ($Rows.Count -ne 1 -or $PinnedRoute -ne "" -or $Rows[0] -notmatch "^160000 ([0-9a-f]+) 0`t$Escaped$") {
+        throw "Ambiguous or unresolved project common gitlink; preserve recorded pins"
+    }
+    $PinnedRoute = $Relative
+    $PinnedOid = $Matches[1]
+}
+if ($PinnedRoute -ne "") {
+    $Pinned = Join-Path $Root $PinnedRoute
+    $PinnedItem = Get-Item -Force -LiteralPath $Pinned -ErrorAction SilentlyContinue
+    $ParentItem = Get-Item -Force -LiteralPath (Join-Path $Root ".spipe") -ErrorAction SilentlyContinue
+    $GitItem = Get-Item -Force -LiteralPath (Join-Path $Pinned ".git") -ErrorAction SilentlyContinue
+    if (($PinnedItem -and $PinnedItem.LinkType) -or ($ParentItem -and $ParentItem.LinkType) -or ($GitItem -and $GitItem.LinkType)) { throw "Recorded common gitlink is a link; preserve and repair explicitly" }
+    if (Test-Path -LiteralPath (Join-Path $Pinned ".git")) {
+        $Dirty = @(& git -C $Pinned status --porcelain=v1 --untracked-files=all)
+        if ($LASTEXITCODE -ne 0 -or $Dirty.Count -ne 0) { throw "Recorded common checkout is dirty; preserve it before setup" }
+    }
+    & git -C $Root submodule update --init --checkout -- $PinnedRoute
+    if ($LASTEXITCODE -ne 0) { throw "Cannot initialize recorded common pin" }
+    $Actual = (& git -C $Pinned rev-parse HEAD)
+    if ($LASTEXITCODE -ne 0 -or $Actual -ne $PinnedOid -or -not (Test-SpipeCore $Pinned)) {
+        throw "Recorded common pin or package identity is invalid"
+    }
+    $PreviousCore = $env:SPIPE_HOME
+    try {
+        $env:SPIPE_HOME = $Pinned
+        & (Join-Path $Pinned "scripts/setup-local-knowledge.ps1") -Mode project -Destination $Root -Organization $Organization -Project $Project -Yes:$Yes
+    } finally {
+        $env:SPIPE_HOME = $PreviousCore
+    }
+    return
+}
+$CommonHome = if ($env:SPIPE_HOME) { $env:SPIPE_HOME } else { Join-Path $HOME "spipe" }
+$PrivateHome = if ($env:SPIPE_WORKSPACE) { $env:SPIPE_WORKSPACE } else { Join-Path $HOME ".spipe" }
 $CommonHome = Expand-HomePrefix $CommonHome
 $PrivateHome = Expand-HomePrefix $PrivateHome
+if (-not $env:SPIPE_HOME -and -not $env:SPIPE_WORKSPACE -and
+        -not (Test-SpipeCore $CommonHome) -and (Test-SpipeCore (Join-Path $HOME ".spipe"))) {
+    $CommonHome = Join-Path $HOME ".spipe"
+    $PrivateHome = Join-Path $HOME "spipe"
+    Write-Warning "Using existing reversed home layout; migrate explicitly"
+}
 $PrivateRoute = Join-Path $PrivateHome "common"
 $CommonRoute = Join-Path $Root ".spipe/common"
-$CommonPackage = Join-Path $CommonHome "package.json"
-$Legacy = ((& git -C $Root ls-files --stage -- .spipe/spipe) -join "`n").StartsWith("160000 ")
-if ((Test-Path $CommonPackage) -and ((Get-Content -Raw $CommonPackage) -match '"name"\s*:\s*"@simple-lang/spipe"')) {
+if (Test-SpipeCore $CommonHome) {
     function Get-PhysicalPath([string]$Path) {
         if (-not (Test-Path -LiteralPath $Path)) {
             $Full = [IO.Path]::GetFullPath($Path)
@@ -59,7 +109,4 @@ if ((Test-Path $CommonPackage) -and ((Get-Content -Raw $CommonPackage) -match '"
         $env:SPIPE_HOME = $PreviousCore
         $env:SPIPE_WORKSPACE = $PreviousWorkspace
     }
-} elseif ($Legacy) {
-    & git -C $Root submodule update --init -- .spipe/spipe
-    & (Join-Path $Root ".spipe/spipe/scripts/setup-local-knowledge.ps1") -Mode project -Destination $Root -Organization $Organization -Project $Project -Yes:$Yes
-} else { throw "Install canonical common at $CommonHome; no usable legacy submodule is recorded" }
+} else { throw "Install canonical common at $CommonHome; no usable project common gitlink is recorded" }

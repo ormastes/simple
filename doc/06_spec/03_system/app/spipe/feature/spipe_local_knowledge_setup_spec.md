@@ -16,7 +16,7 @@ for these additions remain planned; this manual does not claim they pass yet.
 
 The user initializer creates an outer user-owned `.spipe` Git repository and
 an inner `.spipe` common gitlink in the existing compatibility mode.
-The September 29 deployment uses canonical `~/.spipe`, a private `~/spipe` workspace
+The December 8 selected deployment uses canonical `~/spipe`, a private `~/.spipe` workspace
 with a common link, and Simple's `.spipe/common` route to that checkout. Company,
 department, project, user, host, and account-specific mount paths have separate
 owners. This target remains planned until integrated execution evidence exists.
@@ -31,8 +31,7 @@ and does not duplicate scope registrations.
 The project bootstrap initializes the common revision already recorded by the
 clone and registers the exact checkout in machine-local configuration. It also
 recognizes the legacy `.spipe/spipe` layout without moving dirty state.
-The latest locator target prefers project `.spipe/common` and `~/.spipe`; legacy
-project submodules remain migration fallbacks. Existing revision requirements
+The Simple wrapper honors recorded project Gitlinks before unpinned home routes; canonical home common is `~/spipe`, reached through `~/.spipe/common`. Existing reversed layouts stay in place; the shared locator remains planned. Existing revision requirements
 must match the selected checkout or yield an explicit incompatibility result.
 
 ## Update owner-approved knowledge
@@ -59,9 +58,20 @@ acceptance work recorded in the companion system-test plan.
 ## September 29 home routing evidence
 
 Run `sh test/03_system/app/spipe/feature/spipe_home_routes_contract_test.shs`.
-The isolated shell fixture passed on Linux: default home routes resolve through
+The historical September 29 shell fixture passed on Linux for the old reversed defaults: home routes resolved through
 `~/spipe/common`, repeated setup preserves routes, conflicting private content
 remains unchanged, explicit roots with spaces work, and identical roots fail.
 The fixture uses a minimal core delegate to isolate the Simple wrapper contract;
 it does not establish SPipe core installation or scope registration correctness.
 The PowerShell counterpart requires native Windows verification.
+
+## December 9 corrected wrapper routing evidence
+
+The isolated Linux shell fixture now targets canonical `~/spipe` and
+`~/.spipe/common`. It checks canonical routes, repeatability, conflicting
+content, explicit paths with spaces, same-root rejection, existing reversed
+layout compatibility, explicit invalid selection, recorded project pin
+precedence, and preservation of a dirty pinned checkout. Additional
+placeholder, symlink and migration-guard cases remain separate scenarios.
+The wrapper uses a minimal delegate and local Git repos, not an actual
+upstream SPipe installation. No native Windows run is claimed.
