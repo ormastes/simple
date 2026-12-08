@@ -13,6 +13,15 @@
 #     blob copy (`blob: ""`, `blob_bytes: 0`) so live pools remain the single backing.
 #   - A foreign task attempting to reset pools owned by another active task is
 #     blocked (`blocked_foreign_resets += 1`) instead of wiping another task's AST.
+#   - Shared read-only `SPAB_PACK_V1` pack slabs attach to `ParseSessionRegistryV1`
+#     and resolve modules via `frontend_spab_load_from_pack_v1` with zero foreign resets.
+
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.frontend.core.flat_pool_packed_v1.{
+    SpabPackViewV1, SpabViewV1, flat_packed_pack_lookup_v1}
+use compiler.frontend.frontend_spab_cache_v1.{
+    frontend_spab_pack_open_v1, frontend_spab_pack_close_v1,
+    frontend_spab_load_from_pack_v1, frontend_spab_load_v1}
 
 pub struct ParseSessionPoolPortV1:
     dump_fn: fn() -> text
@@ -40,7 +49,7 @@ pub struct ParseSessionPoolSnapshotV1:
     epoch: i64
     active: bool
 
-# reason: task registry tracks scalar yield/restore/blocked-reset counters and epoch sequence
+# reason: task registry tracks scalar yield/restore/blocked-reset counters, epoch sequence, and shared SPAB pack hit/miss stats
 @allow(primitive_api)
 pub struct ParseSessionRegistryV1:
     active_task_id: text
@@ -50,6 +59,69 @@ pub struct ParseSessionRegistryV1:
     resume_restores: i64
     blocked_foreign_resets: i64
     next_epoch: i64
+    spab_packs: [SpabPackViewV1] = []
+    spab_pack_paths: [text] = []
+    spab_pack_hits: i64 = 0
+    spab_pack_misses: i64 = 0
+    spab_pack_fallbacks: i64 = 0
+
+# reason: SPAB view lookup result exposes boolean hit flag alongside registry and optional view
+@allow(primitive_api)
+pub struct ParseSessionSpabViewResultV1:
+    hit: bool
+    registry: ParseSessionRegistryV1
+    view: SpabViewV1?
+
+# reason: SPAB module load result exposes boolean hit and used_pack telemetry flags
+@allow(primitive_api)
+pub struct ParseSessionSpabModuleResultV1:
+    hit: bool
+    used_pack: bool
+    registry: ParseSessionRegistryV1
+    module: ParserModule?
+    error: text
+
+fn _pso_copy_packs(src: [SpabPackViewV1]) -> [SpabPackViewV1]:
+    var out: [SpabPackViewV1] = []
+    for p in src:
+        out.push(p)
+    out
+
+fn _pso_copy_paths(src: [text]) -> [text]:
+    var out: [text] = []
+    for p in src:
+        out.push(p)
+    out
+
+fn _pso_copy_sessions(src: Dict<text, ParseSessionPoolSnapshotV1>) -> Dict<text, ParseSessionPoolSnapshotV1>:
+    var out: Dict<text, ParseSessionPoolSnapshotV1> = {}
+    for k in src.keys():
+        out[k] = src[k]
+    out
+
+fn _pso_rebuild_registry(
+    base: ParseSessionRegistryV1,
+    active_task_id: text,
+    sessions: Dict<text, ParseSessionPoolSnapshotV1>,
+    yield_saves: i64,
+    resume_restores: i64,
+    blocked_foreign_resets: i64,
+    next_epoch: i64
+) -> ParseSessionRegistryV1:
+    ParseSessionRegistryV1(
+        active_task_id: active_task_id,
+        sessions: sessions,
+        empty_baseline_blob: base.empty_baseline_blob,
+        yield_saves: yield_saves,
+        resume_restores: resume_restores,
+        blocked_foreign_resets: blocked_foreign_resets,
+        next_epoch: next_epoch,
+        spab_packs: _pso_copy_packs(base.spab_packs),
+        spab_pack_paths: _pso_copy_paths(base.spab_pack_paths),
+        spab_pack_hits: base.spab_pack_hits,
+        spab_pack_misses: base.spab_pack_misses,
+        spab_pack_fallbacks: base.spab_pack_fallbacks
+    )
 
 # reason: operation result exposes boolean ok status and snapshot byte count
 @allow(primitive_api)
@@ -91,14 +163,9 @@ fn _pso_yield_active_locked(reg: ParseSessionRegistryV1, port: ParseSessionPoolP
     var next_sessions = reg.sessions
     next_sessions[cur_id] = snap
     (port.reset_fn)()
-    val next_reg = ParseSessionRegistryV1(
-        active_task_id: "",
-        sessions: next_sessions,
-        empty_baseline_blob: reg.empty_baseline_blob,
-        yield_saves: reg.yield_saves + 1,
-        resume_restores: reg.resume_restores,
-        blocked_foreign_resets: reg.blocked_foreign_resets,
-        next_epoch: reg.next_epoch + 1
+    val next_reg = _pso_rebuild_registry(
+        reg, "", next_sessions, reg.yield_saves + 1,
+        reg.resume_restores, reg.blocked_foreign_resets, reg.next_epoch + 1
     )
     ParseSessionOpResultV1(ok: true, error: "", registry: next_reg, snapshot_bytes: blob.len())
 
@@ -130,14 +197,9 @@ pub fn parse_session_begin_task_v1(
         epoch: work_reg.next_epoch,
         active: true
     )
-    val next_reg = ParseSessionRegistryV1(
-        active_task_id: task_id,
-        sessions: next_sessions,
-        empty_baseline_blob: work_reg.empty_baseline_blob,
-        yield_saves: work_reg.yield_saves,
-        resume_restores: work_reg.resume_restores,
-        blocked_foreign_resets: work_reg.blocked_foreign_resets,
-        next_epoch: work_reg.next_epoch + 1
+    val next_reg = _pso_rebuild_registry(
+        work_reg, task_id, next_sessions, work_reg.yield_saves,
+        work_reg.resume_restores, work_reg.blocked_foreign_resets, work_reg.next_epoch + 1
     )
     ParseSessionOpResultV1(ok: true, error: "", registry: next_reg, snapshot_bytes: 0)
 
@@ -186,14 +248,9 @@ pub fn parse_session_resume_task_v1(
         epoch: work_reg.next_epoch,
         active: true
     )
-    val next_reg = ParseSessionRegistryV1(
-        active_task_id: task_id,
-        sessions: next_sessions,
-        empty_baseline_blob: work_reg.empty_baseline_blob,
-        yield_saves: work_reg.yield_saves,
-        resume_restores: work_reg.resume_restores + 1,
-        blocked_foreign_resets: work_reg.blocked_foreign_resets,
-        next_epoch: work_reg.next_epoch + 1
+    val next_reg = _pso_rebuild_registry(
+        work_reg, task_id, next_sessions, work_reg.yield_saves,
+        work_reg.resume_restores + 1, work_reg.blocked_foreign_resets, work_reg.next_epoch + 1
     )
     ParseSessionOpResultV1(ok: true, error: "", registry: next_reg, snapshot_bytes: target.blob_bytes)
 
@@ -203,14 +260,9 @@ pub fn parse_session_reset_guard_v1(
     caller_task_id: text
 ) -> ParseSessionOpResultV1:
     if reg.active_task_id != "" and caller_task_id != reg.active_task_id:
-        val blocked_reg = ParseSessionRegistryV1(
-            active_task_id: reg.active_task_id,
-            sessions: reg.sessions,
-            empty_baseline_blob: reg.empty_baseline_blob,
-            yield_saves: reg.yield_saves,
-            resume_restores: reg.resume_restores,
-            blocked_foreign_resets: reg.blocked_foreign_resets + 1,
-            next_epoch: reg.next_epoch
+        val blocked_reg = _pso_rebuild_registry(
+            reg, reg.active_task_id, _pso_copy_sessions(reg.sessions), reg.yield_saves,
+            reg.resume_restores, reg.blocked_foreign_resets + 1, reg.next_epoch
         )
         return ParseSessionOpResultV1(
             ok: false,
@@ -236,14 +288,9 @@ pub fn parse_session_retire_task_v1(
     for key in reg.sessions.keys():
         if key != task_id:
             next_sessions[key] = reg.sessions[key]
-    val next_reg = ParseSessionRegistryV1(
-        active_task_id: next_active,
-        sessions: next_sessions,
-        empty_baseline_blob: reg.empty_baseline_blob,
-        yield_saves: reg.yield_saves,
-        resume_restores: reg.resume_restores,
-        blocked_foreign_resets: reg.blocked_foreign_resets,
-        next_epoch: reg.next_epoch + 1
+    val next_reg = _pso_rebuild_registry(
+        reg, next_active, next_sessions, reg.yield_saves,
+        reg.resume_restores, reg.blocked_foreign_resets, reg.next_epoch + 1
     )
     ParseSessionOpResultV1(ok: true, error: "", registry: next_reg, snapshot_bytes: 0)
 
@@ -254,6 +301,193 @@ pub fn parse_session_active_task_v1(reg: ParseSessionRegistryV1) -> text:
 @allow(primitive_api)
 pub fn parse_session_count_v1(reg: ParseSessionRegistryV1) -> i64:
     reg.sessions.keys().len()
+
+pub fn parse_session_attach_spab_pack_view_v1(
+    reg: ParseSessionRegistryV1,
+    pack_path: text,
+    pack: SpabPackViewV1
+) -> ParseSessionOpResultV1:
+    if pack_path == "" or not pack.valid:
+        return ParseSessionOpResultV1(ok: false, error: "invalid-spab-pack", registry: reg, snapshot_bytes: 0)
+    for existing in reg.spab_pack_paths:
+        if existing == pack_path:
+            return ParseSessionOpResultV1(ok: true, error: "", registry: reg, snapshot_bytes: 0)
+    var next_packs = _pso_copy_packs(reg.spab_packs)
+    var next_paths = _pso_copy_paths(reg.spab_pack_paths)
+    next_packs.push(pack)
+    next_paths.push(pack_path)
+    val next_reg = ParseSessionRegistryV1(
+        active_task_id: reg.active_task_id,
+        sessions: _pso_copy_sessions(reg.sessions),
+        empty_baseline_blob: reg.empty_baseline_blob,
+        yield_saves: reg.yield_saves,
+        resume_restores: reg.resume_restores,
+        blocked_foreign_resets: reg.blocked_foreign_resets,
+        next_epoch: reg.next_epoch,
+        spab_packs: next_packs,
+        spab_pack_paths: next_paths,
+        spab_pack_hits: reg.spab_pack_hits,
+        spab_pack_misses: reg.spab_pack_misses,
+        spab_pack_fallbacks: reg.spab_pack_fallbacks
+    )
+    ParseSessionOpResultV1(ok: true, error: "", registry: next_reg, snapshot_bytes: pack.payload_end)
+
+pub fn parse_session_attach_spab_pack_v1(
+    reg: ParseSessionRegistryV1,
+    pack_path: text
+) -> ParseSessionOpResultV1:
+    if pack_path == "":
+        return ParseSessionOpResultV1(ok: false, error: "invalid-spab-pack-path", registry: reg, snapshot_bytes: 0)
+    for existing in reg.spab_pack_paths:
+        if existing == pack_path:
+            return ParseSessionOpResultV1(ok: true, error: "", registry: reg, snapshot_bytes: 0)
+    match frontend_spab_pack_open_v1(pack_path):
+        case Err(err):
+            ParseSessionOpResultV1(ok: false, error: err, registry: reg, snapshot_bytes: 0)
+        case Ok(pack):
+            parse_session_attach_spab_pack_view_v1(reg, pack_path, pack)
+
+pub fn parse_session_close_spab_packs_v1(reg: ParseSessionRegistryV1) -> ParseSessionRegistryV1:
+    for pack in reg.spab_packs:
+        _ = frontend_spab_pack_close_v1(pack)
+    ParseSessionRegistryV1(
+        active_task_id: reg.active_task_id,
+        sessions: _pso_copy_sessions(reg.sessions),
+        empty_baseline_blob: reg.empty_baseline_blob,
+        yield_saves: reg.yield_saves,
+        resume_restores: reg.resume_restores,
+        blocked_foreign_resets: reg.blocked_foreign_resets,
+        next_epoch: reg.next_epoch,
+        spab_packs: [],
+        spab_pack_paths: [],
+        spab_pack_hits: reg.spab_pack_hits,
+        spab_pack_misses: reg.spab_pack_misses,
+        spab_pack_fallbacks: reg.spab_pack_fallbacks
+    )
+
+fn _pso_bump_spab_counters(
+    reg: ParseSessionRegistryV1,
+    hit_delta: i64,
+    miss_delta: i64,
+    fallback_delta: i64
+) -> ParseSessionRegistryV1:
+    ParseSessionRegistryV1(
+        active_task_id: reg.active_task_id,
+        sessions: _pso_copy_sessions(reg.sessions),
+        empty_baseline_blob: reg.empty_baseline_blob,
+        yield_saves: reg.yield_saves,
+        resume_restores: reg.resume_restores,
+        blocked_foreign_resets: reg.blocked_foreign_resets,
+        next_epoch: reg.next_epoch,
+        spab_packs: _pso_copy_packs(reg.spab_packs),
+        spab_pack_paths: _pso_copy_paths(reg.spab_pack_paths),
+        spab_pack_hits: reg.spab_pack_hits + hit_delta,
+        spab_pack_misses: reg.spab_pack_misses + miss_delta,
+        spab_pack_fallbacks: reg.spab_pack_fallbacks + fallback_delta
+    )
+
+fn _pso_hex64_valid(hex: text) -> bool:
+    if hex.byte_len() != 64:
+        return false
+    var i = 0
+    while i < 64:
+        val c = hex.byte_at(i) as i64
+        if not ((c >= 48 and c <= 57) or (c >= 97 and c <= 102)):
+            return false
+        i = i + 1
+    true
+
+pub fn parse_session_lookup_spab_pack_v1(
+    reg: ParseSessionRegistryV1,
+    logical_path: text,
+    source_sha256: text
+) -> ParseSessionSpabViewResultV1:
+    if logical_path == "" or not _pso_hex64_valid(source_sha256) or reg.spab_packs.len() == 0:
+        return ParseSessionSpabViewResultV1(
+            hit: false,
+            registry: _pso_bump_spab_counters(reg, 0, 1, 0),
+            view: None
+        )
+    for pack in reg.spab_packs:
+        match flat_packed_pack_lookup_v1(pack, logical_path, "", source_sha256):
+            case Ok(view):
+                return ParseSessionSpabViewResultV1(
+                    hit: true,
+                    registry: _pso_bump_spab_counters(reg, 1, 0, 0),
+                    view: Some(view)
+                )
+            case Err(_):
+                pass_do_nothing
+    ParseSessionSpabViewResultV1(
+        hit: false,
+        registry: _pso_bump_spab_counters(reg, 0, 1, 0),
+        view: None
+    )
+
+pub fn parse_session_load_module_from_spab_pack_v1(
+    reg: ParseSessionRegistryV1,
+    port: ParseSessionPoolPortV1,
+    task_id: text,
+    key: text,
+    source: text,
+    source_sha256: text,
+    file_path: text,
+    logical_path: text
+) -> ParseSessionSpabModuleResultV1:
+    if task_id == "" or file_path == "":
+        return ParseSessionSpabModuleResultV1(
+            hit: false, used_pack: false, registry: reg, module: None,
+            error: "invalid-task-or-path"
+        )
+    if not _pso_hex64_valid(source_sha256):
+        return ParseSessionSpabModuleResultV1(
+            hit: false, used_pack: false,
+            registry: _pso_bump_spab_counters(reg, 0, 1, 0),
+            module: None, error: "invalid-source-sha256"
+        )
+    var work_reg = reg
+    if work_reg.active_task_id != task_id:
+        val owner_res = if work_reg.sessions.contains_key(task_id):
+            parse_session_resume_task_v1(work_reg, port, task_id)
+        else:
+            parse_session_begin_task_v1(work_reg, port, task_id, file_path)
+        if not owner_res.ok:
+            return ParseSessionSpabModuleResultV1(
+                hit: false, used_pack: false, registry: owner_res.registry, module: None,
+                error: owner_res.error
+            )
+        work_reg = owner_res.registry
+
+    if logical_path != "" and key != "":
+        for pack in work_reg.spab_packs:
+            val built_opt = frontend_spab_load_from_pack_v1(
+                pack, key, source, source_sha256, file_path, logical_path)
+            if built_opt.is_some():
+                return ParseSessionSpabModuleResultV1(
+                    hit: true, used_pack: true,
+                    registry: _pso_bump_spab_counters(work_reg, 1, 0, 0),
+                    module: built_opt, error: ""
+                )
+
+    work_reg = _pso_bump_spab_counters(work_reg, 0, 1, 0)
+    if key != "":
+        val fallback_opt = frontend_spab_load_v1(key, source, source_sha256, file_path)
+        if fallback_opt.is_some():
+            return ParseSessionSpabModuleResultV1(
+                hit: true, used_pack: false,
+                registry: _pso_bump_spab_counters(work_reg, 0, 0, 1),
+                module: fallback_opt, error: ""
+            )
+
+    ParseSessionSpabModuleResultV1(
+        hit: false, used_pack: false, registry: work_reg, module: None,
+        error: "spab-pack-miss"
+    )
+
+# reason: scalar count of attached shared SPAB pack slabs
+@allow(primitive_api)
+pub fn parse_session_spab_pack_count_v1(reg: ParseSessionRegistryV1) -> i64:
+    reg.spab_packs.len()
 
 pub fn parse_session_stats_sdn_v1(reg: ParseSessionRegistryV1) -> text:
     var total_bytes: i64 = 0
@@ -266,6 +500,10 @@ pub fn parse_session_stats_sdn_v1(reg: ParseSessionRegistryV1) -> text:
         "  total_snapshot_bytes: " + total_bytes.to_text(),
         "  yield_saves: " + reg.yield_saves.to_text(),
         "  resume_restores: " + reg.resume_restores.to_text(),
-        "  blocked_foreign_resets: " + reg.blocked_foreign_resets.to_text()
+        "  blocked_foreign_resets: " + reg.blocked_foreign_resets.to_text(),
+        "  spab_pack_count: " + reg.spab_packs.len().to_text(),
+        "  spab_pack_hits: " + reg.spab_pack_hits.to_text(),
+        "  spab_pack_misses: " + reg.spab_pack_misses.to_text(),
+        "  spab_pack_fallbacks: " + reg.spab_pack_fallbacks.to_text()
     ]
     lines.join("\n")

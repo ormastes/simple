@@ -28,6 +28,10 @@ use compiler.mir.native_trait_metadata.{NativeTraitLayout, NativeTraitImplementa
 
 use compiler.mir.hir_declaration_types_v1.{MirHirDeclarationRepositoryV1,
     MirHirCallableDefaultsV1, MirHirFieldDeclarationV1}
+use compiler.mir.mir_frozen_provider_port_v1.{MirFrozenProviderPortV1,
+    MirFrozenProviderLayoutSummaryV1,
+    mir_frozen_provider_port_lookup_layout_v1}
+use compiler.hir.frozen_provider_table_v1.{FPT_DECL_CLASS, FPT_DECL_ENUM}
 
 struct MirAdaptedFileWriteBytesExternReceiptV1:
     owner: text
@@ -1153,8 +1157,70 @@ struct MirLowering:
     # Destructured for-in bindings (`for (i, p) in ps.enumerate()` / `for (k, v) in d`)
     # whose per-iteration struct copy is elided safely for the enclosing loop body.
     for_destructure_elided_syms: Dict<i64, bool> = {}
+    # Read-only FPT2 interface-HIR query port injected by driver when SIMPLE_IR_SHM=1.
+    frozen_provider_port: MirFrozenProviderPortV1? = None
 
 impl MirLowering:
+    me install_frozen_provider_port_v1(port: MirFrozenProviderPortV1):
+        self.frozen_provider_port = Some(port)
+
+    fn has_frozen_provider_port_v1() -> bool:
+        match self.frozen_provider_port:
+            case Some(p): p.enabled
+            case None: false
+
+    me query_frozen_provider_layout_v1(module_id: text, type_name: text) -> MirFrozenProviderLayoutSummaryV1:
+        match self.frozen_provider_port:
+            case None:
+                return MirFrozenProviderLayoutSummaryV1(
+                    found: false, module_id: module_id, decl_name: type_name, kind: 0,
+                    field_names: [], field_offsets: [], field_type_indices: [],
+                    header_align: 0, header_size: 0, variant_names: [], variant_tags: [],
+                    vtable_methods: [], vtable_slots: [], type_nodes: [],
+                    inline_body_loads: 0, error: "frozen-provider-port-unset"
+                )
+            case Some(port):
+                val q = mir_frozen_provider_port_lookup_layout_v1(port, module_id, type_name)
+                self.frozen_provider_port = Some(q.port)
+                if q.summary.found:
+                    if q.summary.kind == FPT_DECL_STRUCT or q.summary.kind == FPT_DECL_CLASS or q.summary.field_names.len() > 0:
+                        var fields_bare: [text] = []
+                        var fields_qual: [text] = []
+                        for fn_name in q.summary.field_names:
+                            fields_bare.push(fn_name)
+                            fields_qual.push(fn_name)
+                        val qual_key = module_id + "::" + type_name
+                        if not self.struct_field_order.contains_key(type_name):
+                            self.struct_field_order[type_name] = fields_bare
+                        if not self.struct_bare_layout_owner.contains_key(type_name):
+                            self.struct_bare_layout_owner[type_name] = qual_key
+                        if not self.struct_field_order.contains_key(qual_key):
+                            self.struct_field_order[qual_key] = fields_qual
+                        self.struct_identity_layout_key[qual_key] = qual_key
+                    if q.summary.kind == FPT_DECL_CLASS:
+                        self.class_type_names[type_name] = true
+                    if q.summary.kind == FPT_DECL_ENUM:
+                        var vnames: [text] = []
+                        var vtags: [i64] = []
+                        for vn in q.summary.variant_names:
+                            vnames.push(vn)
+                        for vt in q.summary.variant_tags:
+                            vtags.push(vt)
+                        val qual_enum = module_id + "." + type_name
+                        if not self.enum_variant_index.contains_key(type_name):
+                            self.enum_variant_index[type_name] = vnames
+                            self.enum_variant_discriminants[type_name] = vtags
+                        if not self.enum_variant_index_q.contains_key(qual_enum):
+                            var vnames_q: [text] = []
+                            var vtags_q: [i64] = []
+                            for vn in q.summary.variant_names:
+                                vnames_q.push(vn)
+                            for vt in q.summary.variant_tags:
+                                vtags_q.push(vt)
+                            self.enum_variant_index_q[qual_enum] = vnames_q
+                            self.enum_variant_discriminants_q[qual_enum] = vtags_q
+                            self.enum_runtime_to_bare[qual_enum] = type_name
+                q.summary
     fn local_symbol_slot(symbol_id: i64) -> i64:
         if symbol_id < 0:
             return -1

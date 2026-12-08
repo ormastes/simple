@@ -10,20 +10,41 @@
 # single shared provider generation instead of replicating provider symbol tables.
 
 use std.common.crypto.sha256.{sha256_text}
-use std.common.text_bytes.{text_to_utf8_bytes}
+use std.common.text_bytes.{text_to_utf8_bytes, bytes_to_text, utf8_bytes_valid}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded_bytes}
+use std.nogc_sync_mut.io.process_ops.{eprint}
+use std.nogc_sync_mut.io.read_only_file_view.{
+    PersistentMappedFileViewV1, ReadOnlyFileViewErrorV1}
 use compiler.hir.hir_types.{HirModule, HirImport, HirImportItem}
 use compiler.hir.hir_definitions.{HirFunction, HirStruct, HirClass, HirEnum, HirTrait, HirConst}
+use compiler.hir.frozen_provider_mmap_v1.{
+    FPT2_VERSION_V1, FPT2_MAX_BACKING_BYTES_V1,
+    FrozenProviderMmapPortV1, FrozenProviderMappedHandleV1,
+    frozen_provider_mmap_port_custom_v2, frozen_provider_mmap_parse_fpt2_header_v1,
+    frozen_provider_mmap_detach_v1}
+use compiler.hir.frozen_provider_mmap_live_port_v1.{frozen_provider_mmap_port_live_v1}
 use compiler.hir.frozen_provider_table_v1.{
     FPT_DECL_FN, FPT_DECL_STRUCT, FPT_DECL_CLASS, FPT_DECL_ENUM,
     FPT_DECL_TRAIT, FPT_DECL_CONST, FPT_DECL_EXTERN_FN,
+    FPT_TABLE_DECL, FPT_MAX_ARTIFACT_BYTES_V1,
+    FPT2_TYPE_PRIM, FPT2_TYPE_FN, FPT2_TYPE_STRUCT, FPT2_TYPE_ENUM,
+    FPT2_LAYOUT_FIELD, FPT2_LAYOUT_VARIANT, FPT2_LAYOUT_VTABLE_SLOT, FPT2_LAYOUT_HEADER,
     ProviderDeclInputV1, ProviderDeclRefV1,
+    Fpt2TypeNodeInputV1, Fpt2LayoutNodeInputV1, Fpt2DeclInputV1, Fpt2ModuleInputV1,
+    Fpt2ResolvedDeclV1,
     FrozenProviderBuilderV1, FrozenProviderArtifactV1,
     ImporterBindingOverlayV1, FrozenProviderStoreV1,
     frozen_provider_builder_new_v1, frozen_provider_builder_add_v1,
     frozen_provider_seal_v1, frozen_provider_publish_v1,
+    frozen_provider_evict_unpinned_mmap_v1,
     frozen_provider_overlay_new_v1, frozen_provider_overlay_bind_v1,
-    frozen_provider_decl_ref_v1
+    frozen_provider_decl_ref_v1,
+    frozen_provider_fpt2_encode_pack_v1, frozen_provider_fpt2_decode_validated_v1,
+    frozen_provider_fpt2_attach_artifact_v1, frozen_provider_fpt2_lookup_decl_v1
 }
+use compiler.driver.driver_compiler_type.{
+    CompilerDriver, DriverIrShmPolicyV1,
+    driver_ir_shm_policy_cached_v1, driver_ir_shm_requested_v1}
 
 # reason: publish result carries ok/error status, artifact metrics, and updated provider store
 @allow(primitive_api)
@@ -71,7 +92,9 @@ fn _dfp_empty_artifact() -> FrozenProviderArtifactV1:
     )
 
 fn _dfp_sort_texts(xs: [text]) -> [text]:
-    var out = xs
+    var out: [text] = []
+    for x in xs:
+        out.push(x)
     var i = 1
     while i < out.len():
         val key = out[i]
@@ -274,7 +297,13 @@ pub fn driver_frozen_provider_publish_hir_module_v1(
             store: store, artifact: _dfp_empty_artifact(), provider_row_count: 0
         )
     val art = sealed_r.unwrap()
-    val next_store = frozen_provider_publish_v1(store, art)
+    val pub_r = frozen_provider_publish_v1(store, art)
+    if pub_r.is_err():
+        return DriverProviderPublishResultV1(
+            ok: false, error: pub_r.unwrap_err(),
+            store: store, artifact: _dfp_empty_artifact(), provider_row_count: 0
+        )
+    val next_store = pub_r.unwrap()
     DriverProviderPublishResultV1(
         ok: true,
         error: "",
@@ -377,3 +406,678 @@ pub fn driver_frozen_provider_dedup_report_sdn_v1(stats: DriverProviderDedupStat
         "  provider_bytes: " + stats.provider_bytes.to_text()
     ]
     lines.join("\n")
+
+# reason: capability probe reports boolean map_ro readiness and bootstrap fallback state
+@allow(primitive_api)
+pub struct DriverIrShmCapabilityProbeV1:
+    map_ro_capable: bool
+    used_fallback: bool
+    reason: text
+
+pub fn driver_frozen_provider_probe_capability_v1(
+    port: FrozenProviderMmapPortV1,
+    root_dir: text,
+    rel_path: text,
+    policy: DriverIrShmPolicyV1
+) -> DriverIrShmCapabilityProbeV1:
+    val req = driver_ir_shm_requested_v1(policy)
+    if not req.enabled:
+        return DriverIrShmCapabilityProbeV1(
+            map_ro_capable: false, used_fallback: false, reason: req.reason
+        )
+    if root_dir == "" or rel_path == "":
+        return DriverIrShmCapabilityProbeV1(
+            map_ro_capable: true, used_fallback: false, reason: "probe-deferred-no-file"
+        )
+    match (port.open_fn)(root_dir, rel_path):
+        case Ok(view):
+            _ = (port.close_fn)(view)
+            DriverIrShmCapabilityProbeV1(
+                map_ro_capable: true, used_fallback: false, reason: "map-ro-ready"
+            )
+        case Err(err):
+            match err:
+                case ReadOnlyFileViewErrorV1.mapping_unsupported:
+                    DriverIrShmCapabilityProbeV1(
+                        map_ro_capable: false, used_fallback: policy.allow_bootstrap_fallback,
+                        reason: "map-ro-unavailable"
+                    )
+                case ReadOnlyFileViewErrorV1.mapping_failed:
+                    DriverIrShmCapabilityProbeV1(
+                        map_ro_capable: false, used_fallback: policy.allow_bootstrap_fallback,
+                        reason: "map-ro-unavailable"
+                    )
+                case _:
+                    DriverIrShmCapabilityProbeV1(
+                        map_ro_capable: true, used_fallback: false, reason: "probe-open-absent"
+                    )
+
+pub fn driver_frozen_provider_configure_driver_v1(
+    driver: CompilerDriver,
+    probe_root_dir: text = "",
+    probe_rel_path: text = ""
+) -> CompilerDriver:
+    val policy = driver_ir_shm_policy_cached_v1()
+    val probe = driver_frozen_provider_probe_capability_v1(
+        frozen_provider_mmap_port_live_v1(), probe_root_dir, probe_rel_path, policy
+    )
+    var out = driver
+    out.ir_shm_enabled = probe.map_ro_capable
+    out.ir_shm_capability_reason = probe.reason
+    out.ir_shm_map_capacity_limit = policy.map_capacity_limit
+    out.ir_shm_max_slab_bytes = policy.max_slab_bytes
+    out.ir_shm_allow_bootstrap_fallback = policy.allow_bootstrap_fallback
+    out.ir_shm_capability_probed = true
+    if probe.used_fallback and not out.ir_shm_fallback_logged:
+        eprint("[ir-shm] capability=fallback reason={probe.reason}")
+        out.ir_shm_fallback_logged = true
+    out
+
+# Project one HirModule into an FPT2 interface-HIR module input (layout + types, zero non-inline bodies).
+pub fn driver_frozen_provider_project_hir_to_fpt2_v1(
+    module: HirModule,
+    variant_digest: text
+) -> Fpt2ModuleInputV1:
+    val exp_set = _dfp_exports_set(module)
+    var decls: [Fpt2DeclInputV1] = []
+    var seen: Dict<text, bool> = {}
+
+    var fn_names: [text] = []
+    var fn_by_name: Dict<text, HirFunction> = {}
+    for fn_key in module.functions.keys():
+        val fn_val: HirFunction = module.functions[fn_key]
+        if fn_val.name != "" and not fn_by_name.contains_key(fn_val.name):
+            fn_by_name[fn_val.name] = fn_val
+            fn_names.push(fn_val.name)
+    for name in _dfp_sort_texts(fn_names):
+        val fn_val = fn_by_name[name]
+        if not seen.contains_key(name):
+            seen[name] = true
+            val kind = if fn_val.is_extern: FPT_DECL_EXTERN_FN else: FPT_DECL_FN
+            val is_inline = (not fn_val.is_extern) and _dfp_fn_requires_inline_body(fn_val)
+            val meta = "params=" + fn_val.params.len().to_text() + ";const=" + fn_val.is_const.to_text()
+            val inline_bytes = if is_inline:
+                text_to_utf8_bytes("hir_inline:" + module.name + "::" + name + ";" + meta)
+            else:
+                []
+            val base = _dfp_make_decl_input(
+                module.name, name, kind,
+                _dfp_is_exported(name, fn_val.is_public, exp_set),
+                is_inline, meta, inline_bytes
+            )
+            val tn = Fpt2TypeNodeInputV1(
+                type_tag: FPT2_TYPE_FN, flags: if fn_val.is_public: 1 else: 0,
+                name: "fn(" + fn_val.params.len().to_text() + ")",
+                param_start: 0, param_count: fn_val.params.len()
+            )
+            decls.push(Fpt2DeclInputV1(base: base, type_nodes: [tn], layout_nodes: []))
+
+    var st_names: [text] = []
+    var st_by_name: Dict<text, HirStruct> = {}
+    for st_key in module.structs.keys():
+        val st_val: HirStruct = module.structs[st_key]
+        if st_val.name != "" and not st_by_name.contains_key(st_val.name):
+            st_by_name[st_val.name] = st_val
+            st_names.push(st_val.name)
+    for name in _dfp_sort_texts(st_names):
+        val st_val = st_by_name[name]
+        if not seen.contains_key(name):
+            seen[name] = true
+            val meta = "fields=" + st_val.fields.len().to_text() + ";tparams=" + st_val.type_params.len().to_text()
+            val base = _dfp_make_decl_input(
+                module.name, name, FPT_DECL_STRUCT,
+                _dfp_is_exported(name, st_val.is_public, exp_set),
+                false, meta, []
+            )
+            var lnodes: [Fpt2LayoutNodeInputV1] = [
+                Fpt2LayoutNodeInputV1(
+                    layout_kind: FPT2_LAYOUT_HEADER, ordinal_or_slot: 0, name: name,
+                    byte_offset_or_tag: 8, byte_size_or_type_idx: st_val.fields.len() * 8
+                )
+            ]
+            var fi = 0
+            while fi < st_val.fields.len():
+                val fld = st_val.fields[fi]
+                lnodes.push(Fpt2LayoutNodeInputV1(
+                    layout_kind: FPT2_LAYOUT_FIELD, ordinal_or_slot: fi, name: fld.name,
+                    byte_offset_or_tag: fi * 8, byte_size_or_type_idx: 0
+                ))
+                fi = fi + 1
+            val tn = Fpt2TypeNodeInputV1(
+                type_tag: FPT2_TYPE_STRUCT, flags: 0, name: name,
+                param_start: 0, param_count: st_val.fields.len()
+            )
+            decls.push(Fpt2DeclInputV1(base: base, type_nodes: [tn], layout_nodes: lnodes))
+
+    var cl_names: [text] = []
+    var cl_by_name: Dict<text, HirClass> = {}
+    for cl_key in module.classes.keys():
+        val cl_val: HirClass = module.classes[cl_key]
+        if cl_val.name != "" and not cl_by_name.contains_key(cl_val.name):
+            cl_by_name[cl_val.name] = cl_val
+            cl_names.push(cl_val.name)
+    for name in _dfp_sort_texts(cl_names):
+        val cl_val = cl_by_name[name]
+        if not seen.contains_key(name):
+            seen[name] = true
+            val meta = "fields=" + cl_val.fields.len().to_text() + ";methods=" + cl_val.methods.keys().len().to_text()
+            val base = _dfp_make_decl_input(
+                module.name, name, FPT_DECL_CLASS,
+                _dfp_is_exported(name, cl_val.is_public, exp_set),
+                false, meta, []
+            )
+            var lnodes: [Fpt2LayoutNodeInputV1] = [
+                Fpt2LayoutNodeInputV1(
+                    layout_kind: FPT2_LAYOUT_HEADER, ordinal_or_slot: 0, name: name,
+                    byte_offset_or_tag: 8, byte_size_or_type_idx: cl_val.fields.len() * 8
+                )
+            ]
+            var fi = 0
+            while fi < cl_val.fields.len():
+                val fld = cl_val.fields[fi]
+                lnodes.push(Fpt2LayoutNodeInputV1(
+                    layout_kind: FPT2_LAYOUT_FIELD, ordinal_or_slot: fi, name: fld.name,
+                    byte_offset_or_tag: fi * 8, byte_size_or_type_idx: 0
+                ))
+                fi = fi + 1
+            var mi = 0
+            for mname in _dfp_sort_texts(cl_val.methods.keys()):
+                lnodes.push(Fpt2LayoutNodeInputV1(
+                    layout_kind: FPT2_LAYOUT_VTABLE_SLOT, ordinal_or_slot: mi, name: mname,
+                    byte_offset_or_tag: 0, byte_size_or_type_idx: 0
+                ))
+                mi = mi + 1
+            val tn = Fpt2TypeNodeInputV1(
+                type_tag: FPT2_TYPE_STRUCT, flags: 1, name: name,
+                param_start: 0, param_count: cl_val.fields.len()
+            )
+            decls.push(Fpt2DeclInputV1(base: base, type_nodes: [tn], layout_nodes: lnodes))
+
+    var en_names: [text] = []
+    var en_by_name: Dict<text, HirEnum> = {}
+    for en_key in module.enums.keys():
+        val en_val: HirEnum = module.enums[en_key]
+        if en_val.name != "" and not en_by_name.contains_key(en_val.name):
+            en_by_name[en_val.name] = en_val
+            en_names.push(en_val.name)
+    for name in _dfp_sort_texts(en_names):
+        val en_val = en_by_name[name]
+        if not seen.contains_key(name):
+            seen[name] = true
+            val meta = "variants=" + en_val.variants.len().to_text()
+            val base = _dfp_make_decl_input(
+                module.name, name, FPT_DECL_ENUM,
+                _dfp_is_exported(name, en_val.is_public, exp_set),
+                false, meta, []
+            )
+            var lnodes: [Fpt2LayoutNodeInputV1] = []
+            var vi = 0
+            while vi < en_val.variants.len():
+                val vr = en_val.variants[vi]
+                lnodes.push(Fpt2LayoutNodeInputV1(
+                    layout_kind: FPT2_LAYOUT_VARIANT, ordinal_or_slot: vi, name: vr.name,
+                    byte_offset_or_tag: vi, byte_size_or_type_idx: 0
+                ))
+                vi = vi + 1
+            val tn = Fpt2TypeNodeInputV1(
+                type_tag: FPT2_TYPE_ENUM, flags: 0, name: name,
+                param_start: 0, param_count: en_val.variants.len()
+            )
+            decls.push(Fpt2DeclInputV1(base: base, type_nodes: [tn], layout_nodes: lnodes))
+
+    var tr_names: [text] = []
+    var tr_by_name: Dict<text, HirTrait> = {}
+    for tr_key in module.traits.keys():
+        val tr_val: HirTrait = module.traits[tr_key]
+        if tr_val.name != "" and not tr_by_name.contains_key(tr_val.name):
+            tr_by_name[tr_val.name] = tr_val
+            tr_names.push(tr_val.name)
+    for name in _dfp_sort_texts(tr_names):
+        val tr_val = tr_by_name[name]
+        if not seen.contains_key(name):
+            seen[name] = true
+            val meta = "methods=" + tr_val.methods.len().to_text() + ";defaults=" + tr_val.defaults.len().to_text()
+            val base = _dfp_make_decl_input(
+                module.name, name, FPT_DECL_TRAIT,
+                _dfp_is_exported(name, tr_val.is_public, exp_set),
+                false, meta, []
+            )
+            var lnodes: [Fpt2LayoutNodeInputV1] = []
+            var ti = 0
+            while ti < tr_val.methods.len():
+                lnodes.push(Fpt2LayoutNodeInputV1(
+                    layout_kind: FPT2_LAYOUT_VTABLE_SLOT, ordinal_or_slot: ti, name: tr_val.methods[ti].name,
+                    byte_offset_or_tag: 0, byte_size_or_type_idx: 0
+                ))
+                ti = ti + 1
+            decls.push(Fpt2DeclInputV1(base: base, type_nodes: [], layout_nodes: lnodes))
+
+    var co_names: [text] = []
+    var co_by_name: Dict<text, HirConst> = {}
+    for co_key in module.constants.keys():
+        val co_val: HirConst = module.constants[co_key]
+        if co_val.name != "" and not co_by_name.contains_key(co_val.name):
+            co_by_name[co_val.name] = co_val
+            co_names.push(co_val.name)
+    for name in _dfp_sort_texts(co_names):
+        val co_val = co_by_name[name]
+        if not seen.contains_key(name):
+            seen[name] = true
+            val meta = "mut=" + co_val.is_mutable.to_text()
+            val base = _dfp_make_decl_input(
+                module.name, name, FPT_DECL_CONST,
+                _dfp_is_exported(name, co_val.is_public, exp_set),
+                false, meta, []
+            )
+            val tn = Fpt2TypeNodeInputV1(
+                type_tag: FPT2_TYPE_PRIM, flags: if co_val.is_mutable: 1 else: 0, name: name,
+                param_start: 0, param_count: 0
+            )
+            decls.push(Fpt2DeclInputV1(base: base, type_nodes: [tn], layout_nodes: []))
+
+    Fpt2ModuleInputV1(
+        provider_id: module.name,
+        variant_digest: variant_digest,
+        decls: decls
+    )
+
+var _dfp_buf_mem: [u8] = []
+
+fn _dfp_buf_open(root: text, rel: text) -> Result<PersistentMappedFileViewV1, ReadOnlyFileViewErrorV1>:
+    Ok(PersistentMappedFileViewV1(map_handle: 0, size: _dfp_buf_mem.len(), open: true))
+
+fn _dfp_buf_size(view: PersistentMappedFileViewV1) -> i64:
+    _dfp_buf_mem.len()
+
+fn _dfp_buf_read_u32_le(view: PersistentMappedFileViewV1, off: u64) -> Result<i64, ReadOnlyFileViewErrorV1>:
+    val o = off.to_i64()
+    if o < 0 or o + 4 > _dfp_buf_mem.len():
+        return Err(ReadOnlyFileViewErrorV1.invalid_range)
+    val b0 = _dfp_buf_mem[o] as i64
+    val b1 = _dfp_buf_mem[o + 1] as i64
+    val b2 = _dfp_buf_mem[o + 2] as i64
+    val b3 = _dfp_buf_mem[o + 3] as i64
+    Ok(b0 + (b1 << 8) + (b2 << 16) + (b3 << 24))
+
+fn _dfp_buf_read_u64_le(view: PersistentMappedFileViewV1, off: u64) -> Result<i64, ReadOnlyFileViewErrorV1>:
+    val o = off.to_i64()
+    if o < 0 or o + 8 > _dfp_buf_mem.len():
+        return Err(ReadOnlyFileViewErrorV1.invalid_range)
+    var v: i64 = 0
+    var i = 7
+    while i >= 0:
+        v = (v << 8) + (_dfp_buf_mem[o + i] as i64)
+        i = i - 1
+    Ok(v)
+
+fn _dfp_buf_read_slice(view: PersistentMappedFileViewV1, off: u64, length: u64) -> Result<[u8], ReadOnlyFileViewErrorV1>:
+    val o = off.to_i64()
+    val l = length.to_i64()
+    if o < 0 or l < 0 or o + l > _dfp_buf_mem.len():
+        return Err(ReadOnlyFileViewErrorV1.invalid_range)
+    var out: [u8] = []
+    var i = 0
+    while i < l:
+        out.push(_dfp_buf_mem[o + i])
+        i = i + 1
+    Ok(out)
+
+fn _dfp_buf_read_utf8(view: PersistentMappedFileViewV1, off: u64, length: u64) -> Result<text, ReadOnlyFileViewErrorV1>:
+    val o = off.to_i64()
+    val l = length.to_i64()
+    if o < 0 or l < 0 or o + l > _dfp_buf_mem.len():
+        return Err(ReadOnlyFileViewErrorV1.invalid_range)
+    var out: [u8] = []
+    var i = 0
+    while i < l:
+        out.push(_dfp_buf_mem[o + i])
+        i = i + 1
+    if not utf8_bytes_valid(out):
+        return Err(ReadOnlyFileViewErrorV1.invalid_range)
+    Ok(bytes_to_text(out))
+
+fn _dfp_buf_close(view: PersistentMappedFileViewV1) -> bool:
+    true
+
+fn _dfp_buf_port() -> FrozenProviderMmapPortV1:
+    frozen_provider_mmap_port_custom_v2(
+        _dfp_buf_open, _dfp_buf_size, _dfp_buf_read_u32_le, _dfp_buf_read_slice,
+        _dfp_buf_close, _dfp_buf_read_u64_le, _dfp_buf_read_utf8
+    )
+
+fn _dfp_lookup_fpt2_buffered_v1(
+    art: FrozenProviderArtifactV1,
+    module_id: text,
+    decl_name: text
+) -> Result<Fpt2ResolvedDeclV1, text>:
+    if art.encoded_bytes.len() == 0:
+        return Err("decl-not-found")
+    val hdr_res = frozen_provider_mmap_parse_fpt2_header_v1(art.encoded_bytes, art.encoded_bytes.len())
+    if hdr_res.is_err():
+        return Err(hdr_res.unwrap_err())
+    var mem_h = hdr_res.unwrap()
+    mem_h.open = true
+    mem_h.provider_id = art.provider_id
+    mem_h.content_digest = art.content_digest
+    mem_h.backing_path = art.backing_path
+    mem_h.view = PersistentMappedFileViewV1(map_handle: 0, size: art.encoded_bytes.len(), open: true)
+    _dfp_buf_mem = art.encoded_bytes
+    val res = frozen_provider_fpt2_lookup_decl_v1(_dfp_buf_port(), mem_h, module_id, decl_name)
+    _dfp_buf_mem = []
+    res
+
+fn _dfp_probe_map_ro_unavailable_v1(
+    port: FrozenProviderMmapPortV1,
+    root_dir: text,
+    rel_path: text,
+    orig_err: text
+) -> (bool, text):
+    if orig_err != "mmap-open-failed":
+        return (false, orig_err)
+    match (port.open_fn)(root_dir, rel_path):
+        case Ok(view):
+            _ = (port.close_fn)(view)
+            (false, orig_err)
+        case Err(open_err):
+            match open_err:
+                case ReadOnlyFileViewErrorV1.mapping_unsupported:
+                    (true, "map-ro-unavailable")
+                case ReadOnlyFileViewErrorV1.mapping_failed:
+                    (true, "map-ro-unavailable")
+                case ReadOnlyFileViewErrorV1.symlink_or_non_regular:
+                    (false, "symlink-or-non-regular")
+                case ReadOnlyFileViewErrorV1.path_outside_snapshot:
+                    (false, "path-outside-snapshot")
+                case _:
+                    (false, orig_err)
+
+# Attach an FPT2 slab onto `store` using `port` when SHM is enabled, with fail-closed
+# corruption checks and clean buffered fallback only when pre-Stage-2 `map_ro` is unavailable.
+# reason: generation, verify_trailer, shm_enabled, and allow_fallback configure slab attachment
+@allow(primitive_api)
+pub fn driver_frozen_provider_attach_fpt2_slab_v1(
+    store: FrozenProviderStoreV1,
+    port: FrozenProviderMmapPortV1,
+    root_dir: text,
+    rel_path: text,
+    pack_id: text,
+    generation: i64,
+    content_digest: text,
+    verify_trailer: bool,
+    shm_enabled: bool,
+    allow_fallback: bool
+) -> DriverProviderPublishResultV1:
+    if root_dir == "" or rel_path == "" or pack_id == "" or generation <= 0:
+        return DriverProviderPublishResultV1(
+            ok: false, error: "invalid-attach-args",
+            store: store, artifact: _dfp_empty_artifact(), provider_row_count: 0
+        )
+    val policy = driver_ir_shm_policy_cached_v1()
+    if not policy.valid:
+        return DriverProviderPublishResultV1(
+            ok: false, error: policy.parse_error,
+            store: store, artifact: _dfp_empty_artifact(), provider_row_count: 0
+        )
+    val eff_verify = verify_trailer or policy.require_trailer_sha256
+    val max_slab_bytes = if policy.max_slab_bytes > 0 and policy.max_slab_bytes < FPT2_MAX_BACKING_BYTES_V1:
+        policy.max_slab_bytes
+    else:
+        FPT2_MAX_BACKING_BYTES_V1
+
+    if shm_enabled:
+        val att_res = frozen_provider_fpt2_attach_artifact_v1(
+            port, root_dir, rel_path, pack_id, generation, content_digest, eff_verify
+        )
+        if att_res.is_ok():
+            val art = att_res.unwrap()
+            match art.mapped_handle:
+                case Some(h):
+                    if h.mapped_size > max_slab_bytes:
+                        _ = frozen_provider_mmap_detach_v1(port, h)
+                        return DriverProviderPublishResultV1(
+                            ok: false, error: "fpt2-slab-exceeds-policy-max",
+                            store: store, artifact: _dfp_empty_artifact(), provider_row_count: 0
+                        )
+                case None:
+                    pass_do_nothing
+            val art_key = pack_id + "@" + generation.to_text()
+            if store.artifacts.contains_key(art_key):
+                val existing_art = store.artifacts[art_key]
+                if existing_art.content_digest == art.content_digest:
+                    match art.mapped_handle:
+                        case Some(h):
+                            _ = frozen_provider_mmap_detach_v1(port, h)
+                        case None:
+                            pass_do_nothing
+                    val existing_rows = match existing_art.mapped_handle:
+                        case Some(eh): eh.decl_row_count
+                        case None:
+                            val hdr_r = frozen_provider_mmap_parse_fpt2_header_v1(existing_art.encoded_bytes, existing_art.encoded_bytes.len())
+                            match hdr_r:
+                                case Ok(eh): eh.decl_row_count
+                                case Err(_): existing_art.rows.len()
+                    return DriverProviderPublishResultV1(
+                        ok: true, error: "", store: store,
+                        artifact: existing_art, provider_row_count: existing_rows
+                    )
+            val pub_r = frozen_provider_publish_v1(store, art)
+            if pub_r.is_err():
+                match art.mapped_handle:
+                    case Some(h):
+                        _ = frozen_provider_mmap_detach_v1(port, h)
+                    case None:
+                        pass_do_nothing
+                return DriverProviderPublishResultV1(
+                    ok: false, error: pub_r.unwrap_err(),
+                    store: store, artifact: _dfp_empty_artifact(), provider_row_count: 0
+                )
+            val row_count = match art.mapped_handle:
+                case Some(h): h.decl_row_count
+                case None: art.rows.len()
+            return DriverProviderPublishResultV1(
+                ok: true, error: "", store: pub_r.unwrap(),
+                artifact: art, provider_row_count: row_count
+            )
+        val err = att_res.unwrap_err()
+        val (can_fb, fb_reason) = if allow_fallback:
+            _dfp_probe_map_ro_unavailable_v1(port, root_dir, rel_path, err)
+        else:
+            (false, err)
+        if not can_fb:
+            return DriverProviderPublishResultV1(
+                ok: false, error: fb_reason,
+                store: store, artifact: _dfp_empty_artifact(), provider_row_count: 0
+            )
+        eprint("[ir-shm] capability=fallback reason={fb_reason} path={rel_path}")
+
+    val full_path = "{root_dir}/{rel_path}"
+    match file_read_regular_no_follow_bounded_bytes(full_path, max_slab_bytes):
+        case Err(_):
+            DriverProviderPublishResultV1(
+                ok: false, error: "buffered-read-failed",
+                store: store, artifact: _dfp_empty_artifact(), provider_row_count: 0
+            )
+        case Ok(bytes):
+            val dec = frozen_provider_fpt2_decode_validated_v1(bytes)
+            if dec.is_err():
+                return DriverProviderPublishResultV1(
+                    ok: false, error: dec.unwrap_err(),
+                    store: store, artifact: _dfp_empty_artifact(), provider_row_count: 0
+                )
+            var art = dec.unwrap()
+            if art.generation != generation:
+                return DriverProviderPublishResultV1(
+                    ok: false, error: "fpt2-generation-mismatch",
+                    store: store, artifact: _dfp_empty_artifact(), provider_row_count: 0
+                )
+            if content_digest != "" and art.content_digest != content_digest:
+                return DriverProviderPublishResultV1(
+                    ok: false, error: "fpt2-content-digest-mismatch",
+                    store: store, artifact: _dfp_empty_artifact(), provider_row_count: 0
+                )
+            art.provider_id = pack_id
+            art.backing_path = rel_path
+            val hdr_res = frozen_provider_mmap_parse_fpt2_header_v1(bytes, bytes.len())
+            val row_count = match hdr_res:
+                case Ok(h): h.decl_row_count
+                case Err(_): art.rows.len()
+            val art_key = pack_id + "@" + generation.to_text()
+            if store.artifacts.contains_key(art_key):
+                val existing_art = store.artifacts[art_key]
+                if existing_art.content_digest == art.content_digest:
+                    match art.mapped_handle:
+                        case Some(h):
+                            _ = frozen_provider_mmap_detach_v1(port, h)
+                        case None:
+                            pass_do_nothing
+                    val existing_rows = match existing_art.mapped_handle:
+                        case Some(eh): eh.decl_row_count
+                        case None:
+                            val hdr_r = frozen_provider_mmap_parse_fpt2_header_v1(existing_art.encoded_bytes, existing_art.encoded_bytes.len())
+                            match hdr_r:
+                                case Ok(eh): eh.decl_row_count
+                                case Err(_): existing_art.rows.len()
+                    return DriverProviderPublishResultV1(
+                        ok: true, error: "", store: store,
+                        artifact: existing_art, provider_row_count: existing_rows
+                    )
+            val pub_r = frozen_provider_publish_v1(store, art)
+            if pub_r.is_err():
+                return DriverProviderPublishResultV1(
+                    ok: false, error: pub_r.unwrap_err(),
+                    store: store, artifact: _dfp_empty_artifact(), provider_row_count: 0
+                )
+            DriverProviderPublishResultV1(
+                ok: true, error: "", store: pub_r.unwrap(),
+                artifact: art, provider_row_count: row_count
+            )
+
+# reason: generation, verify_trailer, shm_enabled, and allow_fallback configure live mmap attach
+@allow(primitive_api)
+pub fn driver_frozen_provider_attach_fpt2_live_v1(
+    store: FrozenProviderStoreV1,
+    root_dir: text,
+    rel_path: text,
+    pack_id: text,
+    generation: i64,
+    content_digest: text,
+    verify_trailer: bool,
+    shm_enabled: bool,
+    allow_fallback: bool
+) -> DriverProviderPublishResultV1:
+    driver_frozen_provider_attach_fpt2_slab_v1(
+        store, frozen_provider_mmap_port_live_v1(),
+        root_dir, rel_path, pack_id, generation, content_digest,
+        verify_trailer, shm_enabled, allow_fallback
+    )
+
+pub fn driver_frozen_provider_lookup_fpt2_decl_v1(
+    port: FrozenProviderMmapPortV1,
+    store: FrozenProviderStoreV1,
+    module_id: text,
+    decl_name: text
+) -> Result<Fpt2ResolvedDeclV1, text>:
+    if module_id == "" or decl_name == "":
+        return Err("invalid-lookup-args")
+    for k in store.artifacts.keys():
+        val art = store.artifacts[k]
+        match art.mapped_handle:
+            case Some(h):
+                if h.open and h.magic_valid and h.format_version == FPT2_VERSION_V1:
+                    val r = frozen_provider_fpt2_lookup_decl_v1(port, h, module_id, decl_name)
+                    if r.is_ok():
+                        return r
+                    val err = r.unwrap_err()
+                    if err != "module-not-found" and err != "decl-not-found":
+                        return Err(err)
+            case None:
+                val is_fpt1 = art.rows.len() > 0 or (
+                    art.encoded_bytes.len() >= 4 and
+                    art.encoded_bytes[0] == 0x46u8 and
+                    art.encoded_bytes[1] == 0x50u8 and
+                    art.encoded_bytes[2] == 0x54u8 and
+                    art.encoded_bytes[3] == 0x31u8
+                )
+                if not is_fpt1 and art.encoded_bytes.len() > 0:
+                    val r = _dfp_lookup_fpt2_buffered_v1(art, module_id, decl_name)
+                    if r.is_ok():
+                        return r
+                    val err = r.unwrap_err()
+                    if err != "module-not-found" and err != "decl-not-found":
+                        return Err(err)
+    Err("decl-not-found")
+
+pub fn driver_frozen_provider_bind_fpt2_importer_v1(
+    port: FrozenProviderMmapPortV1,
+    store: FrozenProviderStoreV1,
+    importer_module: HirModule
+) -> DriverImporterBindResultV1:
+    if importer_module.name == "":
+        return DriverImporterBindResultV1(
+            ok: false, error: "importer-module-name-empty",
+            overlay: frozen_provider_overlay_new_v1(""),
+            bound_count: 0, unresolved_count: 0
+        )
+    var overlay = frozen_provider_overlay_new_v1(importer_module.name)
+    var bound_count: i64 = 0
+    var unresolved_count: i64 = 0
+
+    for imp in importer_module.imports:
+        val span_label = imp.span.file + ":" + imp.span.line.to_text()
+        var handled_fpt1 = false
+        if store.latest_generation.contains_key(imp.module_path):
+            val gen_id = store.latest_generation[imp.module_path]
+            val art_key = imp.module_path + "@" + gen_id.to_text()
+            if store.artifacts.contains_key(art_key):
+                val art = store.artifacts[art_key]
+                if art.rows.len() > 0:
+                    handled_fpt1 = true
+                    for item in imp.items:
+                        val ref_r = frozen_provider_decl_ref_v1(art, item.name)
+                        if ref_r.is_err():
+                            unresolved_count = unresolved_count + 1
+                        else:
+                            val dref = ref_r.unwrap()
+                            val local_name = item.alias ?? item.name
+                            val uses_inline = (art.rows[dref.ordinal].flags & 2) != 0
+                            overlay = frozen_provider_overlay_bind_v1(
+                                overlay, local_name, dref, false, span_label, uses_inline
+                            )
+                            bound_count = bound_count + 1
+        if handled_fpt1:
+            continue
+
+        for item in imp.items:
+            val fpt2_r = driver_frozen_provider_lookup_fpt2_decl_v1(port, store, imp.module_path, item.name)
+            if fpt2_r.is_err():
+                val err = fpt2_r.unwrap_err()
+                if err != "module-not-found" and err != "decl-not-found":
+                    return DriverImporterBindResultV1(
+                        ok: false, error: err,
+                        overlay: overlay,
+                        bound_count: bound_count, unresolved_count: unresolved_count
+                    )
+                unresolved_count = unresolved_count + 1
+            else:
+                val resolved = fpt2_r.unwrap()
+                val local_name = item.alias ?? item.name
+                overlay = frozen_provider_overlay_bind_v1(
+                    overlay, local_name, resolved.decl.decl_ref, false, span_label, resolved.decl.is_inline
+                )
+                bound_count = bound_count + 1
+
+    DriverImporterBindResultV1(
+        ok: true,
+        error: "",
+        overlay: overlay,
+        bound_count: bound_count,
+        unresolved_count: unresolved_count
+    )
+
+# reason: boolean retention policy controls whether non-latest unpinned generations are pruned
+@allow(primitive_api)
+pub fn driver_frozen_provider_evict_mmap_v1(
+    store: FrozenProviderStoreV1,
+    keep_latest_only: bool
+) -> FrozenProviderStoreV1:
+    frozen_provider_evict_unpinned_mmap_v1(store, frozen_provider_mmap_port_live_v1(), keep_latest_only)

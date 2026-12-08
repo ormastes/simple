@@ -14,16 +14,24 @@
 # Imported generic bodies are never loaded on demand: the template-body seam
 # was removed (2026-10-31).
 use std.io_runtime.{file_exists, file_read}
+use std.common.crypto.sha256.{sha256_text}
 use std.nogc_sync_mut.io.env_ops.{env_get}
-use compiler.driver.cache.tldr_summary_v1.{tldr_summary_ensure_v1}
-use compiler.driver.driver_compiler_type.{CompilerDriver}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded_bytes}
+use std.nogc_sync_mut.io.process_ops.{eprint}
+use std.nogc_sync_mut.io.read_only_file_view.{ReadOnlyFileViewErrorV1}
+use compiler.driver.cache.tldr_summary_v1.{
+    tldr_summary_ensure_v1, TldrPackPortV1, TldrPackViewV1, TLDRP1_MAX_BYTES_V1,
+    tldr_pack_port_live_v1, tldr_pack_open_mmap_v1, tldr_pack_open_bytes_v1,
+    tldr_pack_close_v1, tldr_pack_lookup_v1}
+use compiler.driver.driver_compiler_type.{
+    CompilerDriver, driver_ir_shm_policy_cached_v1, driver_ir_shm_requested_v1}
 # Split impl provider of CompilerDriver.stage_lower_hir_check_v1 (narrow: no
 # driver_orchestration -> driver_aot_pipeline -> backend_vhdl closure).
 use compiler.driver.driver_stage_hir_v1.*
 use compiler.common.driver_compile_result.{CompileResult}
 use compiler.driver.driver_tldr_import_route_v1.{tldr_route_import_specs_v1, unit_tldr_imports_enabled_v1}
 use compiler.driver.driver_tldr_surface_register_v1.{driver_register_tldr_surfaces_v1}
-use compiler.driver.driver_hir_cache.{hir_shard_key_sidecar_published_v1}
+use compiler.driver.driver_hir_cache.{hir_shard_key_sidecar_published_v1, hir_fpt2_provider_has_module_v1}
 use compiler.driver.driver_unit_tldr_metadata_v1.{unit_tldr_required_nominals_v1, unit_tldr_nominal_hir_required_v1}
 use compiler.common.module_path_naming.{module_logical_name_from_path, module_canonical_fold_name}
 use compiler.frontend.core.interpreter.module_loader_resolve.{resolve_module_path}
@@ -87,6 +95,132 @@ pub fn unit_tldr_plan_with_sources_v1(unit_id: text, root: text, picked: [text],
         source_contents: Dict<text, text>) -> UnitTldrPlanV1:
     _unit_tldr_plan_core_v1(unit_id, root, picked, module_paths, source_contents, "", true).plan
 
+pub fn unit_tldr_plan_with_packs_v1(unit_id: text, root: text, picked: [text],
+        module_paths: Dict<text, text>, source_contents: Dict<text, text>,
+        packs: [TldrPackViewV1], fpt2_provider_modules: Dict<text, bool> = {},
+        hir_shard_queue: text = "") -> UnitTldrPlanV1:
+    _unit_tldr_plan_core_v1(unit_id, root, picked, module_paths, source_contents,
+        hir_shard_queue, true, packs, fpt2_provider_modules).plan
+
+pub fn unit_tldr_plan_facts_with_packs_v1(unit_id: text, root: text, picked: [text],
+        module_paths: Dict<text, text>, source_contents: Dict<text, text>,
+        packs: [TldrPackViewV1], fpt2_provider_modules: Dict<text, bool> = {},
+        hir_shard_queue: text = "") -> UnitTldrOffloadPlanFactsV1:
+    _unit_tldr_plan_core_v1(unit_id, root, picked, module_paths, source_contents,
+        hir_shard_queue, false, packs, fpt2_provider_modules)
+
+fn _unit_tldr_probe_map_ro_unavailable_v1(
+    port: TldrPackPortV1,
+    root_dir: text,
+    rel_path: text,
+    orig_err: text
+) -> (bool, text):
+    if orig_err != "mmap-open-failed":
+        return (false, orig_err)
+    match (port.open_fn)(root_dir, rel_path):
+        case Ok(view):
+            _ = (port.close_fn)(view)
+            (false, orig_err)
+        case Err(open_err):
+            match open_err:
+                case ReadOnlyFileViewErrorV1.mapping_unsupported:
+                    (true, "map-ro-unavailable")
+                case ReadOnlyFileViewErrorV1.mapping_failed:
+                    (true, "map-ro-unavailable")
+                case ReadOnlyFileViewErrorV1.symlink_or_non_regular:
+                    (false, "symlink-or-non-regular")
+                case ReadOnlyFileViewErrorV1.path_outside_snapshot:
+                    (false, "path-outside-snapshot")
+                case _:
+                    (false, orig_err)
+
+# reason: shm_enabled and allow_fallback govern TLDRP1 mmap attach vs buffered fallback
+@allow(primitive_api)
+pub fn unit_tldr_open_packs_with_port_v1(
+    port: TldrPackPortV1,
+    root_dir: text,
+    rel_paths: [text],
+    shm_enabled: bool,
+    allow_fallback: bool
+) -> Result<[TldrPackViewV1], text>:
+    var opened: [TldrPackViewV1] = []
+    if rel_paths.len() == 0:
+        return Ok(opened)
+    val policy = driver_ir_shm_policy_cached_v1()
+    if not policy.valid:
+        return Err(policy.parse_error)
+    val verify_trailer = policy.require_trailer_sha256
+    val max_bytes = if policy.max_slab_bytes > 0 and policy.max_slab_bytes < TLDRP1_MAX_BYTES_V1:
+        policy.max_slab_bytes
+    else:
+        TLDRP1_MAX_BYTES_V1
+    for rel in rel_paths:
+        if rel == "":
+            _ = unit_tldr_close_packs_v1(opened)
+            return Err("invalid-tldr-pack-path")
+        if shm_enabled:
+            val mm_res = tldr_pack_open_mmap_v1(port, root_dir, rel, "", verify_trailer)
+            if mm_res.is_ok():
+                opened.push(mm_res.unwrap())
+                continue
+            val mm_err = mm_res.unwrap_err()
+            val (can_fb, fb_reason) = if allow_fallback:
+                _unit_tldr_probe_map_ro_unavailable_v1(port, root_dir, rel, mm_err)
+            else:
+                (false, mm_err)
+            if not can_fb:
+                _ = unit_tldr_close_packs_v1(opened)
+                return Err(fb_reason)
+            eprint("[ir-shm] capability=fallback reason={fb_reason} path={rel}")
+        val full_path = if root_dir != "": "{root_dir}/{rel}" else: rel
+        match file_read_regular_no_follow_bounded_bytes(full_path, max_bytes):
+            case Ok(bytes):
+                val dec = tldr_pack_open_bytes_v1(bytes)
+                if dec.is_err():
+                    _ = unit_tldr_close_packs_v1(opened)
+                    return Err(dec.unwrap_err())
+                opened.push(dec.unwrap())
+            case Err(_):
+                _ = unit_tldr_close_packs_v1(opened)
+                return Err("tldr-pack-buffered-read-failed")
+    Ok(opened)
+
+# reason: shm_enabled and allow_fallback govern TLDRP1 mmap attach vs buffered fallback
+@allow(primitive_api)
+pub fn unit_tldr_open_packs_v1(
+    root_dir: text,
+    rel_paths: [text],
+    shm_enabled: bool,
+    allow_fallback: bool
+) -> [TldrPackViewV1]:
+    match unit_tldr_open_packs_with_port_v1(tldr_pack_port_live_v1(), root_dir, rel_paths, shm_enabled, allow_fallback):
+        case Ok(opened): opened
+        case Err(err):
+            eprint("[ir-shm] tldr-pack-open-failed reason={err}")
+            []
+
+# reason: explicit boolean close result matching tldr_pack_close_v1
+@allow(primitive_api)
+pub fn unit_tldr_close_packs_v1(packs: [TldrPackViewV1]) -> bool:
+    var all_ok = true
+    for pack in packs:
+        if not tldr_pack_close_v1(pack):
+            all_ok = false
+    all_ok
+
+pub fn unit_tldr_lookup_in_packs_v1(packs: [TldrPackViewV1], module_id: text, source: text) -> [text]?:
+    if packs.len() == 0 or module_id == "":
+        return None
+    val src_sha = sha256_text(source)
+    for pack in packs:
+        val res = tldr_pack_lookup_v1(pack, module_id, src_sha)
+        if res.hit:
+            var out: [text] = []
+            for e in res.entries:
+                out.push(e)
+            return Some(out)
+    None
+
 pub fn unit_tldr_plan_facts_v1(unit_id: text, root: text, picked: [text],
         module_paths: Dict<text, text>) -> UnitTldrOffloadPlanFactsV1:
     unit_tldr_plan_facts_with_sources_v1(unit_id, root, picked, module_paths, {}, "")
@@ -122,8 +256,10 @@ pub fn unit_tldr_plan_offload_facts_from_plan_v1(plan: UnitTldrPlanV1) -> UnitTl
 
 fn _unit_tldr_plan_core_v1(unit_id: text, root: text, picked: [text], module_paths: Dict<text, text>,
         source_contents: Dict<text, text>, hir_shard_queue: text,
-        emit_fallback_logs: bool) -> UnitTldrOffloadPlanFactsV1:
+        emit_fallback_logs: bool, packs: [TldrPackViewV1] = [],
+        fpt2_provider_modules: Dict<text, bool> = {}) -> UnitTldrOffloadPlanFactsV1:
     val effective_queue = if hir_shard_queue != "": hir_shard_queue else: env_get("SIMPLE_HIR_SHARD_QUEUE")
+    val ir_shm_active = driver_ir_shm_requested_v1(driver_ir_shm_policy_cached_v1()).enabled
     var is_init_unit = false
     var parse_paths: [text] = []
     var parse_path_set: Dict<text, bool> = {}
@@ -209,7 +345,11 @@ fn _unit_tldr_plan_core_v1(unit_id: text, root: text, picked: [text], module_pat
         if _unit_tldr_is_init_path_v1(src_path):
             fact_reason = "init-module"
         else:
-            val summary_rows: [text]? = if root != "": tldr_summary_ensure_v1(root, module_id, source) else: None
+            var summary_rows: [text]? = None
+            if ir_shm_active and packs.len() > 0:
+                summary_rows = unit_tldr_lookup_in_packs_v1(packs, module_id, source)
+            if summary_rows.is_none() and root != "":
+                summary_rows = tldr_summary_ensure_v1(root, module_id, source)
             match summary_rows:
                 case Option.Some(rows):
                     summaries = summaries + 1
@@ -237,7 +377,11 @@ fn _unit_tldr_plan_core_v1(unit_id: text, root: text, picked: [text], module_pat
                         val needs_class_hir = unit_tldr_nominal_hir_required_v1(
                             required_nominals, summary.composite_values.len(), summary.impls.len())
                         val needs_decl_hir = summary.constant_values.len() > 0 or summary.enum_values.len() > 0 or summary.trait_values.len() > 0
+                        val has_fpt2_iface = ir_shm_active and (
+                            fpt2_provider_modules.contains_key(module_id) or
+                            hir_fpt2_provider_has_module_v1(module_id))
                         if (needs_class_hir or needs_decl_hir) and
+                                not has_fpt2_iface and
                                 not hir_shard_key_sidecar_published_v1(effective_queue, src_path):
                             fallback_reason = if needs_class_hir: "class-without-interface-hir" else: "decl-without-interface-hir"
                             fact_reason = fallback_reason
@@ -316,7 +460,24 @@ pub fn unit_lower_v1(driver: CompilerDriver, unit_id: text, root: text, picked: 
     var summaries = 0
     var fallbacks = 0
     if unit_tldr_imports_enabled_v1(unit_active):
-        val plan = unit_tldr_plan_v1(unit_id, root, picked, module_paths)
+        var tldr_packs: [TldrPackViewV1] = []
+        if driver.ir_shm_enabled and driver.ir_shm_tldr_pack_paths.len() > 0:
+            match unit_tldr_open_packs_with_port_v1(
+                tldr_pack_port_live_v1(), root, driver.ir_shm_tldr_pack_paths,
+                driver.ir_shm_enabled, driver.ir_shm_allow_bootstrap_fallback
+            ):
+                case Ok(opened):
+                    tldr_packs = opened
+                case Err(err):
+                    val line = unit_tldr_log_line_v1(unit_id, parsed, summaries, fallbacks, 0)
+                    return UnitLowerResultV1(gap: "tldr-pack-error:" + err, parsed: parsed, summaries: summaries,
+                        fallbacks: fallbacks, import_hir_lowered: 0, line: line)
+        val plan = if tldr_packs.len() > 0:
+            unit_tldr_plan_with_packs_v1(unit_id, root, picked, module_paths, {}, tldr_packs)
+        else:
+            unit_tldr_plan_v1(unit_id, root, picked, module_paths)
+        if tldr_packs.len() > 0:
+            _ = unit_tldr_close_packs_v1(tldr_packs)
         parsed = plan.parsed
         summaries = plan.summaries
         fallbacks = plan.fallbacks
@@ -613,6 +774,8 @@ pub fn unit_tldr_surface_for_row_with_ids_v1(plan: UnitTldrPlanV1, module_name: 
 
 export UnitTldrPlanV1, UnitLowerResultV1, UnitTldrSurfaceIndexV1, UnitTldrOffloadPlanFactsV1
 export unit_tldr_log_line_v1, unit_tldr_plan_v1, unit_tldr_plan_with_sources_v1, unit_lower_v1
+export unit_tldr_plan_with_packs_v1, unit_tldr_plan_facts_with_packs_v1
+export unit_tldr_open_packs_with_port_v1, unit_tldr_open_packs_v1, unit_tldr_close_packs_v1, unit_tldr_lookup_in_packs_v1
 export unit_tldr_plan_facts_v1, unit_tldr_plan_facts_with_sources_v1, unit_tldr_plan_offload_facts_from_plan_v1
 export unit_tldr_empty_plan_v1, unit_tldr_module_paths_v1, unit_tldr_needed_flags_v1, unit_tldr_surface_for_v1
 export unit_tldr_module_path_for_v1, unit_tldr_surface_for_row_v1, unit_tldr_surface_path_ids_v1, unit_tldr_surface_for_row_with_ids_v1, unit_tldr_relative_module_id_v1
