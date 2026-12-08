@@ -147,7 +147,7 @@ use compiler.driver.driver_build.native_file_worker_v1.{NATIVE_FILE_WORKERS_ENV_
     NATIVE_FILE_WORKER_QUEUE_ENV_V1, NATIVE_FILE_WORKER_HIR_QUEUE_ENV_V1, NATIVE_FILE_WORKER_OWNER_ENV_V1,
     NativeFileWorkerReceiptV1, native_bootstrap_stage3_per_file_selected_v1, native_unit_pool_pricing_selected_v1,
     native_file_worker_spec_from_args_v1,
-    native_file_worker_spec_valid_v1, native_file_worker_child_args_v1, native_file_worker_batch_from_env_v1,
+    native_file_worker_spec_valid_v1, native_file_worker_final_role_v1, native_file_worker_child_args_v1, native_file_worker_batch_from_env_v1,
     NATIVE_FILE_WORKER_BATCH_ENV_V1, native_file_worker_plan_batch_v1, native_file_worker_plan_batch_for_host_v1,
     native_file_worker_mir_count_v1, native_file_worker_receipt_publish_v1, native_file_worker_receipts_in_v1,
     native_file_worker_owner_claims_v1, native_file_worker_terminal_state_v1, native_file_worker_inventory_rows_v1,
@@ -2532,7 +2532,10 @@ pub fn native_build_focused_capsule_shards_v1(base: [text], args: [text], allow_
             capsule_closure_files, capsule_small_closure_max)
     if parse_count > 1 and (not allow_mir or not native_bootstrap_stage3_per_file_selected_v1(env_get_nullable(NATIVE_FILE_WORKERS_ENV_V1) ?? NATIVE_PER_FILE_PIPELINE_DEFAULT_V1, env_get(NATIVE_BOOTSTRAP_WHOLE_PROGRAM_ENV_V1) ?? "") or (env_get("SIMPLE_MIR_SHARDING") ?? "") == "0" or (env_get("SIMPLE_PARSE_SHARDING") ?? "") == "1"):
         print "[capsule-shard] parse shards={parse_count}"
-        run_parse_shards_with_base(base, parse_count, simple_bin, timeout_ms)
+        var parse_base = ["run", "src/app/cli/parse_shard_main.spl"]
+        for i in 2..base.len():
+            parse_base = parse_base.push(base[i])
+        run_parse_shards_with_base(parse_base, parse_count, simple_bin, timeout_ms)
     # The DEFAULT per-file worker pool (explicit SIMPLE_FILE_WORKERS=0 opts out)
     # replaces the HIR pass + MIR pass below with one claim-loop pool. A refused
     # pool returns "fail" (error on stderr); it never continues to the two-pass path.
@@ -3275,6 +3278,16 @@ pub fn native_build_child_bind_parent_v1() -> bool:
 # child, then lowers + emits objects through a MIR child once the HIR ledger is
 # complete (whole-program HIR gate -- see native_file_worker_v1.spl). Exit 0 only
 # when every child succeeded and the MIR ledger has no unclaimed row.
+@allow(primitive_api)  # internal process exit status contract
+pub fn native_build_file_worker_admitted_entry_v1(payload: [text]) -> i64:
+    if (env_get("SIMPLE_NATIVE_BUILD_WORKER") ?? "") != "1" or not native_file_worker_final_role_v1(payload):
+        eprint "[file-worker] invalid admitted role"
+        return 1
+    var base = ["run", "src/app/cli/native_build_worker.spl"]
+    for arg in payload:
+        base = base.push(arg)
+    run_native_file_worker_v1(base)
+
 pub fn run_native_file_worker_v1(args: [text]) -> i64:
     val spec = native_file_worker_spec_from_args_v1(args)
     val owner = env_get(NATIVE_FILE_WORKER_OWNER_ENV_V1) ?? spec
@@ -3961,7 +3974,7 @@ fn _run_native_build_worker_request_v1(
                 env_get(NATIVE_BOOTSTRAP_WHOLE_PROGRAM_ENV_V1) ?? "",
                 env_get_nullable(NATIVE_FILE_WORKERS_ENV_V1) ?? NATIVE_PER_FILE_PIPELINE_DEFAULT_V1,
                 env_get("SIMPLE_MIR_SHARDING") ?? "")):
-        val unified_result = native_build_focused_capsule_shards_v1(forwarded_args, args, true)
+        val unified_result = native_build_focused_capsule_shards_v1(worker_args, args, true)
         if unified_result == "fail":
             native_build_env_restore_v1("SIMPLE_MIR_SHARD_LINK", old_mir_link)
             native_build_env_restore_v1("SIMPLE_MIR_SHARD_EXPORT_DIR", old_mir_export_dir)
