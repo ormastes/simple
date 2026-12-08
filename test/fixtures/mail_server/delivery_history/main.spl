@@ -1,0 +1,121 @@
+# Admission/transition/recovery are separate processes in the host harness.
+use app.mail_server.delivery_state_v1.*
+use app.mail_server.spool_admission_v1.*
+use app.mail_server.delivery_history_v1.*
+use std.io_runtime.{get_args, file_delete}
+use std.common.crypto.sha256.sha256_text
+
+fn mid() -> MailMessageIdV1: MailMessageIdV1(value: "mail-history-fixture")
+fn did(value: text) -> MailDeliveryIdV1: MailDeliveryIdV1(value: value)
+fn event(id: text, op: MailHistoryOperationV1, worker: text, gen: i64, at: i64, expires: i64, observation: text) -> MailHistoryEventV1:
+    MailHistoryEventV1(event_id: id, operation: op, worker: MailDeliveryWorkerV1(value: worker),
+        generation: MailDeliveryGenerationV1(value: gen), at: MailDeliveryClockV1(value: at),
+        expires: MailDeliveryClockV1(value: expires), retry_at: MailDeliveryClockV1(value: 0),
+        phase: MailHistoryPhaseV1.NoPhase, code: MailSmtpCodeV1(value: 0), observation: MailDeliveryObservationV1(value: observation))
+
+fn start(root: text) -> i64:
+    val batch = MailSpoolAdmissionV1(message_id: mid(), raw_message: [65, 0, 255],
+        envelope_sender: "sender@example.invalid", submission_identity: "fixture",
+        recipients: [
+            MailSpoolRecipientV1(delivery_id: did("a"), recipient: MailRecipientV1(value: "a@example.invalid")),
+            MailSpoolRecipientV1(delivery_id: did("b"), recipient: MailRecipientV1(value: "b@example.invalid"))],
+        admitted_at: MailDeliveryClockV1(value: 1))
+    if not mail_spool_admit_v1(root, batch).durable: return 1
+    val initial = mail_delivery_history_open_v1(root, mid(), did("a"))
+    if initial.is_err(): return 2
+    val old = initial.unwrap()
+    if old.events.len() != 0: return 3
+    val lease = event("lease-a", MailHistoryOperationV1.Lease, "worker", 1, 2, 10, "")
+    val leased = mail_delivery_history_commit_v1(root, mid(), did("a"), old.revision, lease)
+    if leased.is_err(): return 4
+    val current = leased.unwrap().history
+    val boundary = event("boundary-a", MailHistoryOperationV1.Boundary, "worker", 1, 3, 0, "")
+    if mail_delivery_history_commit_v1(root, mid(), did("a"), old.revision, boundary).is_ok(): return 5
+    var changed = lease
+    changed.expires = MailDeliveryClockV1(value: 11)
+    if mail_delivery_history_commit_v1(root, mid(), did("a"), current.revision, changed).is_ok(): return 6
+    val crossed = mail_delivery_history_commit_v1(root, mid(), did("a"), current.revision, boundary)
+    if crossed.is_err(): return 7
+    match crossed.unwrap().disposition:
+        case MailHistoryDispositionV1.Applied: pass
+        case _: return 8
+    val replay = mail_delivery_history_commit_v1(root, mid(), did("a"), current.revision, boundary)
+    if replay.is_err(): return 9
+    match replay.unwrap().disposition:
+        case MailHistoryDispositionV1.Replayed: pass
+        case _: return 10
+    if replay.unwrap().history.events.len() != 2: return 11
+    print "PASS initial history lease, CAS/refusal, durable boundary and identity replay"
+    0
+
+fn recover(root: text) -> i64:
+    val opened = mail_delivery_history_open_v1(root, mid(), did("a"))
+    if opened.is_err(): return 12
+    val history = opened.unwrap()
+    if history.events.len() != 2: return 13
+    match history.record.state:
+        case MailDeliveryStateV1.Submitting: pass
+        case _: return 14
+    val expiry = event("expired-a", MailHistoryOperationV1.Expired, "", 1, 11, 0, "restart-expiry")
+    val recovered = mail_delivery_history_commit_v1(root, mid(), did("a"), history.revision, expiry)
+    if recovered.is_err(): return 15
+    val result = recovered.unwrap().history
+    match result.record.state:
+        case MailDeliveryStateV1.Uncertain: pass
+        case _: return 16
+    if result.events.len() != 3 or result.record.observation.value != "restart-expiry": return 17
+    val retry = event("lease-2", MailHistoryOperationV1.Lease, "worker2", 2, 12, 20, "")
+    if mail_delivery_history_commit_v1(root, mid(), did("a"), result.revision, retry).is_ok(): return 18
+    val sibling = mail_delivery_history_open_v1(root, mid(), did("b"))
+    if sibling.is_err(): return 19
+    match sibling.unwrap().record.state:
+        case MailDeliveryStateV1.Pending: pass
+        case _: return 20
+    print "PASS restart replays submission and expired boundary becomes uncertain"
+    print "RACE_REVISION=" + sibling.unwrap().revision
+    0
+
+fn race_worker(root: text, expected: text, worker: text) -> i64:
+    val next = event("lease-" + worker, MailHistoryOperationV1.Lease, worker, 1, 2, 10, "")
+    val committed = mail_delivery_history_commit_v1(root, mid(), did("b"), expected, next)
+    if committed.is_err():
+        if committed.unwrap_err() != "stale history revision": return 21
+        print "CAS_CONFLICT"
+        return 0
+    match committed.unwrap().disposition:
+        case MailHistoryDispositionV1.Applied: pass
+        case _: return 22
+    print "CAS_APPLIED"
+    0
+
+fn check_race(root: text) -> i64:
+    val history = mail_delivery_history_open_v1(root, mid(), did("b"))
+    if history.is_err(): return 23
+    val value = history.unwrap()
+    if value.events.len() != 1 or value.record.generation.value != 1: return 24
+    match value.record.state:
+        case MailDeliveryStateV1.Leased: pass
+        case _: return 25
+    print "PASS one durable winner"
+    0
+
+fn missing_snapshot(root: text) -> i64:
+    val m = mid().value
+    val d = "a"
+    val path = root + "/delivery-" + sha256_text(m.byte_len().to_text() + ":" + m + d.byte_len().to_text() + ":" + d) + ".sdn"
+    if not file_delete(path): return 26
+    if mail_delivery_history_open_v1(root, mid(), did("a")).is_ok(): return 27
+    print "PASS retained initial marker refuses missing snapshot"
+    0
+
+fn main() -> i64:
+    val args = get_args()
+    if args.len() < 3: return 90
+    val root = args[args.len() - 2]
+    val mode = args[args.len() - 1]
+    if mode == "race":
+        if args.len() < 5: return 91
+        return race_worker(root, args[args.len() - 4], args[args.len() - 3])
+    val result = if mode == "start": start(root) else: if mode == "recover": recover(root) else: if mode == "check": check_race(root) else: if mode == "missing": missing_snapshot(root) else: 92
+    if result != 0: print "FAIL history check {result}"
+    result
