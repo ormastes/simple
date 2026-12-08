@@ -17,6 +17,8 @@ use std.common.crypto.word_ops.{rotr32}
 use std.common.crypto.sha256_core.{sha256_initial_hash, sha256_pad_message, sha256_process_block}
 use std.common.crypto.secure_memory.{SecureZeroReport, secure_zero_u8_slots}
 use std.common.text_bytes.{text_to_utf8_bytes, bytes_to_text}
+use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_end}
+use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
 
 # SHA-256 round constants (first 32 bits of fractional parts of cube roots of first 64 primes).
 # Do not cache in a module `var` array: if first initialized inside an
@@ -226,8 +228,83 @@ var _sha256_fallback_used: bool = false
 fn sha256_runtime_fallback_used() -> bool:
     _sha256_fallback_used
 
-@representation_boundary(kind: "ffi", reason: "validate the optional native UTF-8 provider's absent-array sentinel before dereferencing its byte vector", reviewers: ["ormastes", "codex"], capabilities: ["ffi"])
+# The UTF-8 widening and the digest array are scratch: outside a transient
+# scope the no-GC runtime never frees them, so every whole-text digest kept
+# 6 objects / ~9 KiB per 4 KiB hashed (native probe,
+# doc/08_tracking/bug/native_build_worker_rss_growth_tip_builder_2026-12-07.md §6).
+# The fast path runs in its own scratch scope and only eight scalar words of
+# the digest leave it; the hex text is built after the scope ends, so nothing
+# is promoted. Under a caller's scope, when no scope opens, on the first call
+# of the process (lazy tables stay persistent), and whenever the accelerator
+# does not answer 32 bytes, the plain path below runs unchanged.
+var _sha256_text_scratch_warm: bool = false
+
+@representation_boundary(kind: "ffi", reason: "validate the optional native UTF-8 provider's absent-array sentinel and the accelerator's digest width inside the scratch scope", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 pub fn sha256_text(data: text) -> text:
+    if not _sha256_text_scratch_warm:
+        val first = _sha256_text_plain(data)
+        if transient_array_scope_state_v1() == 0:
+            _sha256_text_scratch_warm = true
+        return first
+    if transient_array_scope_state_v1() != 0 or not transient_scope_begin():
+        return _sha256_text_plain(data)
+    # Eight big-endian 32-bit words of the digest: scalars, so they survive
+    # the scope end that frees `raw` and `digest`.
+    var h0: i64 = 0
+    var h1: i64 = 0
+    var h2: i64 = 0
+    var h3: i64 = 0
+    var h4: i64 = 0
+    var h5: i64 = 0
+    var h6: i64 = 0
+    var h7: i64 = 0
+    var ok = false
+    val raw: [u8] = text_to_utf8_bytes(data)
+    val provider_available = unsafe(capabilities: [ffi]):
+        raw != nil
+    if provider_available and raw.len() == data.byte_len():
+        var digest: [u8] = []
+        var digest_missing = false
+        unsafe(capabilities: [ffi]):
+            digest = rt_tls13_sha256(raw)
+            digest_missing = digest == nil
+        if not digest_missing and digest.len() == 32u64:
+            h0 = _sha256_digest_word32(digest, 0)
+            h1 = _sha256_digest_word32(digest, 4)
+            h2 = _sha256_digest_word32(digest, 8)
+            h3 = _sha256_digest_word32(digest, 12)
+            h4 = _sha256_digest_word32(digest, 16)
+            h5 = _sha256_digest_word32(digest, 20)
+            h6 = _sha256_digest_word32(digest, 24)
+            h7 = _sha256_digest_word32(digest, 28)
+            ok = true
+    val ended = transient_scope_end()
+    if ok and ended:
+        return _sha256_words32_hex(h0, h1, h2, h3, h4, h5, h6, h7)
+    _sha256_text_plain(data)
+
+# Big-endian 32-bit word of the four digest bytes at `offset`.
+fn _sha256_digest_word32(digest: [u8], offset: i64) -> i64:
+    ((digest[offset] as i64) << 24) | ((digest[offset + 1] as i64) << 16) | ((digest[offset + 2] as i64) << 8) | (digest[offset + 3] as i64)
+
+# Lowercase hex of eight big-endian digest words; the same text
+# _sha256_digest_hex builds from the same 32 bytes.
+fn _sha256_words32_hex(h0: i64, h1: i64, h2: i64, h3: i64, h4: i64, h5: i64, h6: i64, h7: i64) -> text:
+    var out: [u8] = [0u8; 64]
+    var oi = 0
+    while oi < 32:
+        val wi = oi / 4
+        val word = if wi == 0: h0 else: (if wi == 1: h1 else: (if wi == 2: h2 else: (if wi == 3: h3 else: (if wi == 4: h4 else: (if wi == 5: h5 else: (if wi == 6: h6 else: h7))))))
+        val v = (word >> ((3 - (oi % 4)) * 8)) & 255
+        val hi = (v >> 4) & 15
+        val lo = v & 15
+        out[oi * 2] = (if hi < 10: 48 + hi else: 87 + hi).to_u8()
+        out[oi * 2 + 1] = (if lo < 10: 48 + lo else: 87 + lo).to_u8()
+        oi = oi + 1
+    bytes_to_text(out)
+
+@representation_boundary(kind: "ffi", reason: "validate the optional native UTF-8 provider's absent-array sentinel before dereferencing its byte vector", reviewers: ["ormastes", "codex"], capabilities: ["ffi"])
+fn _sha256_text_plain(data: text) -> text:
     val raw: [u8] = text_to_utf8_bytes(data)
     val provider_available = unsafe(capabilities: [ffi]):
         raw != nil
