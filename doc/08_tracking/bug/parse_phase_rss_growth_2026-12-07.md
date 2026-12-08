@@ -332,16 +332,20 @@ C raw-block tables and glibc `mallinfo2`, printed at scope ends) at
 |---|---|---|---|
 | heap registry, 64 hashbrown shards | 10.2 M / 11.8 M | 28.5 M / 23.5 M | about 300 MiB |
 | session `owned` set | 8.6 M / 10.1 M | 14.7 M | live session objects |
-| session ordered list (Rust `SessionHeap.objects`) | 11.0 M at end | 16.8 M | 10.2 M live (duplicates of `owned`), about 0.8 M stale |
+| session ordered list (Rust `SessionHeap.objects`) | 11.0 M at end | 16.8 M | about 10.1 M live (duplicates of `owned`, so equal to its count), about 0.9 M stale |
 | C persistent raw-block table (16 B/entry) | 3.7 M / 5.3 M | 8.4 M | 128 MiB, 60 % growth load |
 
 (a) What over-retains is one table. The session kept an ordered `Vec` of every
 object it adopted beside the `owned` set. A free removed only the set
 entry, and the Vec was not needed: session end can rebuild the values
 from the set. It held 128 MiB mapped, 84 MiB resident, at parse end. Of
-its 11.0 M entries about 10.2 M were live objects the set already
-recorded and about 0.8 M were stale entries for freed objects, so most of
-the saving is the removed duplicate record, not the stale entries. The
+its 11.0 M entries about 10.1 M were live objects the set already
+recorded and about 0.9 M were stale entries for freed objects, so most of
+the saving is the removed duplicate record, not the stale entries. (An
+earlier version said 10.2 M live / 0.8 M stale, which disagreed with the
+10.1 M `owned` count in the row above; the live entries duplicate `owned`,
+so the split is taken from that count. The unrounded probe numbers were not
+kept; this is a reconciliation of rounded figures, 2026-12-09.) The
 C twin (`rt_core_session_heap_objects`, `runtime_native.c`) appended one
 entry per owned object and never dropped freed ones either.
 - Fix, Rust: the set is the only record (`take_owned_objects` at session end).
@@ -357,23 +361,41 @@ entry per owned object and never dropped freed ones either.
   is already 1 on the base, so it could not go red; it was replaced.
   `tests/session_heap_freed_object_bytes.rs` counts this thread's net heap
   bytes (counting `#[global_allocator]`) over 65,536 alloc/free cycles under
-  one session after a warm-up, whatever structure holds the bookkeeping. On
+  one session after a warm-up. It catches any table that grows per freed
+  object. It cannot see a stale key in an address-keyed table such as
+  `owned`: freed addresses are reused, so the stale key is overwritten in
+  place at no byte cost. The lib test
+  `array_free_inside_session_drops_ownership` pins that case. On
   the base `88a442a1d74` (= `4c18dc23bdb^1`, detached throwaway worktree, test
   file copied in): `grew this thread's net heap by 524288 bytes (8.00
   bytes/cycle)`, FAIL. On the fix: PASS. C `rt_session_heap_selfcheck` (f)
   FAILs on the tip and passes 60/60 with the fix.
+- CI (follow-up, 2026-12-09): the runtime crate sets `autotests = false`, and
+  `cargo test --workspace --lib` skips `[[test]]` binaries, so until then no
+  lane ran this test. The Linux leg of
+  `.github/workflows/runtime-link-completeness-platforms.yml` now runs it on
+  release/main pushes touching its paths (`src/compiler_rust/runtime/**`
+  among them), on `ci:full` PRs and on `workflow_dispatch`. It is not a
+  required check, and a newer push to the same ref cancels a running push run.
 - Free order (follow-up): with the set as the only record, session-end frees
   ran in hash-set order, and ahash keys are random per process.
   `take_owned_objects` now sorts the addresses, so frees run in ascending
   address order within each registry shard (shard = fixed function of the
-  address). Unit test `session_end_frees_in_address_order` FAILs with the sort
+  address). Unit test `take_owned_objects_returns_ascending_addresses` FAILs with the sort
   removed and passes with it. Session end over 1 M live arrays
   (`session_end_sweep_timing` in `tests/session_heap_end_sweep_timing.rs`, release, 5 reps per run; base and sorted runs
   alternated, the hash-order figure is one run):
   base (insertion-ordered Vec) 137-157 ms, hash order (#15377) 373-383 ms,
-  sorted 135-176 ms (median ~138 ms), of which the sort is ~10 ms. Hash order
+  sorted 135-176 ms (median ~138 ms). Hash order
   was a 2.7x slowdown of the sweep; sorting removes it. In this bench
   insertion order is close to address order, so base is a best case for it.
+  The sort cost: the first figure here (~10 ms) sorted the addresses in
+  allocation order, which is already close to ascending. Session end sorts
+  hash-set order, so the bench now shuffles first (deterministic
+  Fisher-Yates). Re-measured 2026-12-09 at `06387d1a344`, release, 9 reps,
+  host load ~50 on 20 cores: 1 M shuffled addresses sort in 11.4-17.2 ms
+  (median ~14 ms). Session end in the same runs: 150-194 ms, higher than the
+  figures above because the host was loaded; not a like-for-like A/B.
 
 The other tables hold live entries. The registry's capacity comes from
 churn, not from a peak. hashbrown leaves tombstones; when it runs out of
@@ -429,7 +451,9 @@ no published scope), the scope falls back to `hir_cache_identity_scope_v1`
 `SIMPLE_FRONTEND_CACHE=0`, else empty. The published scope
 (`native_build_cache_scope_key`, `driver_build/incremental.spl`) folds the
 `SIMPLE_CACHE_SCOPE` lane, backend, cpu, target features, opt level, compiler
-identity, provider and optimizer identities and the cfg guard context. The
+identity, provider and optimizer identities and the cfg guard context; with
+`SIMPLE_MIR_SELECTIVE=1` it appends `;mir-selective-object-owner-v1=` and the
+framed `SIMPLE_MIR_SELECTIVE_OBJECT_CONTEXT`. The
 publishers (`native_build_main.spl`, `driver_source_parse_support.spl`) pass
 `native_build_frontend_identity()` as the compiler identity:
 `frontend-exe=<executable + dynlib-closure hash>;sources=<frontend source
