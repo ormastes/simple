@@ -50,11 +50,35 @@ backward-compatible:
 
 - `Channel.try_send_status<T>(value) -> ChannelSendStatus` (`Accepted`, `Full`,
   `Closed`, `UnsupportedTransfer`) and `rt_channel_send_checked` (`1=Accepted`,
-  `2=Full`, `0=Closed/Invalid`) report the authoritative decision atomically.
+  `2=Full`, `3=UnsupportedTransfer` where supported, `0=Closed/Invalid`)
+  define the checked provider contract. However, the current Simple adapter
+  calls the boolean-compatible `rt_channel_send` rather than
+  `rt_channel_send_checked`; its status mapping is not atomic and can
+  misclassify a provider-full rejection. See the [open source finding](../../08_tracking/bug/checked_channel_provider_status_collapse_2026-12-08.md).
 - `bounded_typed_channel<T>(capacity)` creates a finite-capacity typed channel
   whose `Sender<T>.try_send_checked(value) -> Result<(), CheckedSendError<T>>`
   distinguishes `CheckedSendError.Full(value)`, `CheckedSendError.Closed(value)`,
   and `CheckedSendError.UnsupportedTransfer(value)`, returning ownership of the
   unsent value on every rejection.
-- Legacy `Sender<T>.send` and `Channel.try_send` remain unchanged for existing
-  exhaustive-match callers.
+- Legacy `Sender<T>.send` and `Sender<T>.try_send` return the same
+  `Err(SendError.Closed(value))` for Full, Closed and UnsupportedTransfer.
+  This compatibility result does not prove the channel is closed.
+  Existing exhaustive matches remain valid; workers needing backpressure
+  must use the checked method. Raw `Channel.try_send` remains unchanged.
+- Full is retryable once capacity becomes available; the caller retains the
+  payload until a checked send succeeds. Closed requires a new endpoint;
+  UnsupportedTransfer requires a provider-supported value or transport, not
+  an unbounded retry of the same rejected value.
+
+### Qualification scenarios
+
+The owning suite is
+[`typed_channel_spec.spl`](../../../test/01_unit/lib/nogc_sync_mut/concurrent/typed_channel_spec.spl)
+(REQ-STRONGER-TYPES-P4-CHANNEL, REQ-PROD-005, NFR-PROD-003). The capacity-one
+acceptance workflow sends A, receives Full with B retained, drains A, resends B, receives
+B once, then closes and receives Closed with C retained. The legacy acceptance workflow
+checks that Full and Closed share the compatibility error while the full
+endpoint is still open. Exercise UnsupportedTransfer separately against a
+provider fixture known to reject that representation; a successful transfer
+on another provider is not a rejection test. Source wording and scenario
+presence do not constitute installed-runtime qualification.
