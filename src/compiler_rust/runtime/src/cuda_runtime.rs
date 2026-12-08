@@ -40,9 +40,7 @@ use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 use std::os::raw::{c_int, c_uint, c_void};
 use std::ptr;
-#[cfg(feature = "cuda")]
 use std::sync::atomic::{AtomicI64, Ordering};
-#[cfg(feature = "cuda")]
 use std::sync::Mutex;
 use std::sync::OnceLock;
 
@@ -235,7 +233,6 @@ pub fn cuda_device_uuid_identity(bytes: &[u8; 16]) -> i64 {
     }
 }
 
-#[cfg(feature = "cuda")]
 #[allow(non_snake_case)]
 mod cuda_driver {
     use super::*;
@@ -859,33 +856,11 @@ mod cuda_driver {
     }
 }
 
-#[cfg(feature = "cuda")]
 use cuda_driver::*;
 
-// Stub implementations when CUDA is not available
-#[cfg(not(feature = "cuda"))]
-mod cuda_stubs {
-    use super::*;
-
-    pub unsafe fn cuInit(_flags: c_uint) -> c_int {
-        CudaError::NotInitialized as c_int
-    }
-
-    pub unsafe fn cuDeviceGetCount(count: *mut c_int) -> c_int {
-        *count = 0;
-        CudaError::Success as c_int
-    }
-
-    // Add other stubs as needed...
-}
-
-#[cfg(not(feature = "cuda"))]
-#[allow(unused_imports)]
-use cuda_stubs::*;
 
 /// CUDA runtime initialization
 static CUDA_INIT_RESULT: OnceLock<CudaResult<()>> = OnceLock::new();
-#[cfg(feature = "cuda")]
 static DEFAULT_CONTEXT: OnceLock<Result<usize, CudaError>> = OnceLock::new();
 
 pub const F64_BINARY_PTX: &str = r#".version 7.0
@@ -1341,7 +1316,6 @@ done_2d:
 /// Initialize CUDA driver
 fn init_cuda() -> CudaResult<()> {
     *CUDA_INIT_RESULT.get_or_init(|| {
-        #[cfg(feature = "cuda")]
         {
             unsafe {
                 let err = cuInit(0);
@@ -1353,14 +1327,9 @@ fn init_cuda() -> CudaResult<()> {
             }
         }
 
-        #[cfg(not(feature = "cuda"))]
-        {
-            Err(CudaError::NotInitialized)
-        }
     })
 }
 
-#[cfg(feature = "cuda")]
 fn get_or_create_default_context() -> CudaResult<CUcontext> {
     let stored = DEFAULT_CONTEXT.get_or_init(|| {
         if let Err(err) = init_cuda() {
@@ -1390,7 +1359,6 @@ fn get_or_create_default_context() -> CudaResult<CUcontext> {
     }
 }
 
-#[cfg(feature = "cuda")]
 fn ensure_default_context_current() -> Result<(), c_int> {
     unsafe {
         let mut current: CUcontext = ptr::null_mut();
@@ -1429,7 +1397,6 @@ pub struct CudaDevice {
 
 impl CudaDevice {
     /// Get device by ordinal
-    #[cfg(feature = "cuda")]
     pub fn new(ordinal: i32) -> CudaResult<Self> {
         init_cuda()?;
 
@@ -1498,11 +1465,6 @@ impl CudaDevice {
         }
     }
 
-    #[cfg(not(feature = "cuda"))]
-    pub fn new(_ordinal: i32) -> CudaResult<Self> {
-        Err(CudaError::NotInitialized)
-    }
-
     /// Get device name
     pub fn name(&self) -> &str {
         &self.name
@@ -1524,7 +1486,6 @@ impl CudaDevice {
     }
 
     /// Load PTX module
-    #[cfg(feature = "cuda")]
     pub fn load_ptx(&self, ptx: &str) -> CudaResult<CudaModule> {
         unsafe {
             // Make sure context is current
@@ -1548,13 +1509,7 @@ impl CudaDevice {
         }
     }
 
-    #[cfg(not(feature = "cuda"))]
-    pub fn load_ptx(&self, _ptx: &str) -> CudaResult<CudaModule> {
-        Err(CudaError::NotInitialized)
-    }
-
     /// Allocate device memory
-    #[cfg(feature = "cuda")]
     pub fn malloc(&self, size: usize) -> CudaResult<CudaDevicePtr> {
         unsafe {
             cuCtxSetCurrent(self.context);
@@ -1567,13 +1522,7 @@ impl CudaDevice {
         }
     }
 
-    #[cfg(not(feature = "cuda"))]
-    pub fn malloc(&self, _size: usize) -> CudaResult<CudaDevicePtr> {
-        Err(CudaError::NotInitialized)
-    }
-
     /// Synchronize device
-    #[cfg(feature = "cuda")]
     pub fn synchronize(&self) -> CudaResult<()> {
         unsafe {
             cuCtxSetCurrent(self.context);
@@ -1585,15 +1534,10 @@ impl CudaDevice {
         }
     }
 
-    #[cfg(not(feature = "cuda"))]
-    pub fn synchronize(&self) -> CudaResult<()> {
-        Err(CudaError::NotInitialized)
-    }
 }
 
 impl Drop for CudaDevice {
     fn drop(&mut self) {
-        #[cfg(feature = "cuda")]
         unsafe {
             if !self.context.is_null() {
                 cuCtxDestroy_v2(self.context);
@@ -1610,7 +1554,6 @@ pub struct CudaModule {
 
 impl CudaModule {
     /// Get kernel by name
-    #[cfg(feature = "cuda")]
     pub fn get_kernel(&mut self, name: &str) -> CudaResult<&CudaKernel> {
         if !self.kernels.contains_key(name) {
             let kernel = self.load_kernel(name)?;
@@ -1619,12 +1562,6 @@ impl CudaModule {
         Ok(self.kernels.get(name).unwrap())
     }
 
-    #[cfg(not(feature = "cuda"))]
-    pub fn get_kernel(&mut self, _name: &str) -> CudaResult<&CudaKernel> {
-        Err(CudaError::NotInitialized)
-    }
-
-    #[cfg(feature = "cuda")]
     fn load_kernel(&self, name: &str) -> CudaResult<CudaKernel> {
         unsafe {
             let name_cstr = CString::new(name).map_err(|_| CudaError::InvalidValue)?;
@@ -1643,7 +1580,6 @@ impl CudaModule {
 
 impl Drop for CudaModule {
     fn drop(&mut self) {
-        #[cfg(feature = "cuda")]
         unsafe {
             if !self.handle.is_null() {
                 cuModuleUnload(self.handle);
@@ -1665,7 +1601,6 @@ impl CudaKernel {
     }
 
     /// Launch kernel with specified grid/block dimensions
-    #[cfg(feature = "cuda")]
     pub fn launch(
         &self,
         grid_dim: (u32, u32, u32),
@@ -1692,17 +1627,6 @@ impl CudaKernel {
             }
             Ok(())
         }
-    }
-
-    #[cfg(not(feature = "cuda"))]
-    pub fn launch(
-        &self,
-        _grid_dim: (u32, u32, u32),
-        _block_dim: (u32, u32, u32),
-        _shared_mem: u32,
-        _args: &mut [*mut c_void],
-    ) -> CudaResult<()> {
-        Err(CudaError::NotInitialized)
     }
 
     /// Launch 1D kernel (convenience method)
@@ -1737,7 +1661,6 @@ impl CudaDevicePtr {
     }
 
     /// Copy data from host to device
-    #[cfg(feature = "cuda")]
     pub fn copy_from_host<T>(&self, data: &[T]) -> CudaResult<()> {
         let byte_size = std::mem::size_of_val(data);
         if byte_size > self.size {
@@ -1752,13 +1675,7 @@ impl CudaDevicePtr {
         }
     }
 
-    #[cfg(not(feature = "cuda"))]
-    pub fn copy_from_host<T>(&self, _data: &[T]) -> CudaResult<()> {
-        Err(CudaError::NotInitialized)
-    }
-
     /// Copy data from device to host
-    #[cfg(feature = "cuda")]
     pub fn copy_to_host<T>(&self, data: &mut [T]) -> CudaResult<()> {
         let byte_size = std::mem::size_of_val(data);
         if byte_size > self.size {
@@ -1773,15 +1690,10 @@ impl CudaDevicePtr {
         }
     }
 
-    #[cfg(not(feature = "cuda"))]
-    pub fn copy_to_host<T>(&self, _data: &mut [T]) -> CudaResult<()> {
-        Err(CudaError::NotInitialized)
-    }
 }
 
 impl Drop for CudaDevicePtr {
     fn drop(&mut self) {
-        #[cfg(feature = "cuda")]
         unsafe {
             if self.ptr != 0 {
                 cuMemFree_v2(self.ptr);
@@ -1791,7 +1703,6 @@ impl Drop for CudaDevicePtr {
 }
 
 /// Get number of CUDA devices
-#[cfg(feature = "cuda")]
 pub fn get_device_count() -> CudaResult<i32> {
     init_cuda()?;
     unsafe {
@@ -1802,11 +1713,6 @@ pub fn get_device_count() -> CudaResult<i32> {
         }
         Ok(count)
     }
-}
-
-#[cfg(not(feature = "cuda"))]
-pub fn get_device_count() -> CudaResult<i32> {
-    Ok(0) // No CUDA devices when feature not enabled
 }
 
 // =============================================================================
@@ -1855,7 +1761,6 @@ pub extern "C" fn rt_cuda_provider_available() -> i64 {
 
 /// Get CUDA device handle by ID
 #[no_mangle]
-#[cfg(feature = "cuda")]
 pub extern "C" fn rt_cuda_device_get(device_id: i64) -> i64 {
     if init_cuda().is_err() {
         return -3; // NotInitialized
@@ -1870,23 +1775,14 @@ pub extern "C" fn rt_cuda_device_get(device_id: i64) -> i64 {
     }
 }
 
-#[no_mangle]
-#[cfg(not(feature = "cuda"))]
-pub extern "C" fn rt_cuda_device_get(_device_id: i64) -> i64 {
-    -3
-}
-
-#[cfg(feature = "cuda")]
 static CUDA_DEVICE_NAMES: OnceLock<Mutex<HashMap<i64, CString>>> = OnceLock::new();
 
-#[cfg(feature = "cuda")]
 fn cuda_device_names() -> &'static Mutex<HashMap<i64, CString>> {
     CUDA_DEVICE_NAMES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// Get CUDA device name
 #[no_mangle]
-#[cfg(feature = "cuda")]
 pub extern "C" fn rt_cuda_device_name(device: i64) -> *const c_char {
     if let Ok(names) = cuda_device_names().lock() {
         if let Some(name) = names.get(&device) {
@@ -1916,15 +1812,8 @@ pub extern "C" fn rt_cuda_device_name(device: i64) -> *const c_char {
     }
 }
 
-#[no_mangle]
-#[cfg(not(feature = "cuda"))]
-pub extern "C" fn rt_cuda_device_name(_device: i64) -> *const c_char {
-    c"No CUDA".as_ptr()
-}
-
 /// Get compute capability as major*10+minor
 #[no_mangle]
-#[cfg(feature = "cuda")]
 pub extern "C" fn rt_cuda_device_compute_capability(device: i64) -> i64 {
     unsafe {
         let mut major = 0i32;
@@ -1943,15 +1832,8 @@ pub extern "C" fn rt_cuda_device_compute_capability(device: i64) -> i64 {
     }
 }
 
-#[no_mangle]
-#[cfg(not(feature = "cuda"))]
-pub extern "C" fn rt_cuda_device_compute_capability(_device: i64) -> i64 {
-    0
-}
-
 /// Get a stable nonzero tagged-i64-safe identity derived from the CUDA device UUID.
 #[no_mangle]
-#[cfg(feature = "cuda")]
 pub extern "C" fn rt_cuda_device_identity(device: i64) -> i64 {
     unsafe {
         let mut uuid = CUuuid::default();
@@ -1962,16 +1844,9 @@ pub extern "C" fn rt_cuda_device_identity(device: i64) -> i64 {
     }
 }
 
-#[no_mangle]
-#[cfg(not(feature = "cuda"))]
-pub extern "C" fn rt_cuda_device_identity(_device: i64) -> i64 {
-    0
-}
-
 /// Versioned optional cold query. The 64-byte little-endian output is written
 /// only after all driver operations succeed; no CUDA context or buffer is made.
 #[no_mangle]
-#[cfg(feature = "cuda")]
 pub extern "C" fn rt_cuda_processing_device_snapshot_v1(ordinal: i64, output: i64, size: i64) -> i64 {
     let Ok(ordinal) = c_int::try_from(ordinal) else {
         return -1;
@@ -1990,12 +1865,6 @@ pub extern "C" fn rt_cuda_processing_device_snapshot_v1(ordinal: i64, output: i6
         chunk.copy_from_slice(&value.to_le_bytes());
     }
     0
-}
-
-#[no_mangle]
-#[cfg(not(feature = "cuda"))]
-pub extern "C" fn rt_cuda_processing_device_snapshot_v1(_ordinal: i64, _output: i64, _size: i64) -> i64 {
-    -3
 }
 
 /// Optional provider export used only under a retained hosted CUDA mapping.
@@ -2082,7 +1951,6 @@ unsafe fn retire_processing_buffer_attempt_v1(attempt: &mut CudaProcessingBuffer
 
 /// Create CUDA context for device
 #[no_mangle]
-#[cfg(feature = "cuda")]
 pub extern "C" fn rt_cuda_ctx_create(device: i64) -> i64 {
     unsafe {
         let mut ctx: CUcontext = ptr::null_mut();
@@ -2094,15 +1962,8 @@ pub extern "C" fn rt_cuda_ctx_create(device: i64) -> i64 {
     }
 }
 
-#[no_mangle]
-#[cfg(not(feature = "cuda"))]
-pub extern "C" fn rt_cuda_ctx_create(_device: i64) -> i64 {
-    -3
-}
-
 /// Make a retained CUDA context current on this thread.
 #[no_mangle]
-#[cfg(feature = "cuda")]
 pub extern "C" fn rt_cuda_ctx_set_current(ctx: i64) -> i64 {
     if ctx <= 0 {
         return -1;
@@ -2116,15 +1977,8 @@ pub extern "C" fn rt_cuda_ctx_set_current(ctx: i64) -> i64 {
     0
 }
 
-#[no_mangle]
-#[cfg(not(feature = "cuda"))]
-pub extern "C" fn rt_cuda_ctx_set_current(_ctx: i64) -> i64 {
-    -3
-}
-
 /// Destroy CUDA context
 #[no_mangle]
-#[cfg(feature = "cuda")]
 pub extern "C" fn rt_cuda_ctx_destroy(ctx: i64) -> i64 {
     // 0 is no context and a negative value is the CUresult of a failed
     // create; neither is a handle cuCtxDestroy may be given.
@@ -2140,15 +1994,8 @@ pub extern "C" fn rt_cuda_ctx_destroy(ctx: i64) -> i64 {
     }
 }
 
-#[no_mangle]
-#[cfg(not(feature = "cuda"))]
-pub extern "C" fn rt_cuda_ctx_destroy(_ctx: i64) -> i64 {
-    -3
-}
-
 /// Synchronize current CUDA context
 #[no_mangle]
-#[cfg(feature = "cuda")]
 pub extern "C" fn rt_cuda_ctx_synchronize() -> i64 {
     if let Err(err) = ensure_default_context_current() {
         return -(err as i64);
@@ -2162,15 +2009,8 @@ pub extern "C" fn rt_cuda_ctx_synchronize() -> i64 {
     }
 }
 
-#[no_mangle]
-#[cfg(not(feature = "cuda"))]
-pub extern "C" fn rt_cuda_ctx_synchronize() -> i64 {
-    -3
-}
-
 /// Allocate device memory
 #[no_mangle]
-#[cfg(feature = "cuda")]
 pub extern "C" fn rt_cuda_mem_alloc(size: i64) -> i64 {
     if let Err(err) = ensure_default_context_current() {
         return -(err as i64);
@@ -2185,15 +2025,8 @@ pub extern "C" fn rt_cuda_mem_alloc(size: i64) -> i64 {
     }
 }
 
-#[no_mangle]
-#[cfg(not(feature = "cuda"))]
-pub extern "C" fn rt_cuda_mem_alloc(_size: i64) -> i64 {
-    -3
-}
-
 /// Free device memory
 #[no_mangle]
-#[cfg(feature = "cuda")]
 pub extern "C" fn rt_cuda_mem_free(ptr: i64) -> i64 {
     if let Err(err) = ensure_default_context_current() {
         return -(err as i64);
@@ -2207,15 +2040,8 @@ pub extern "C" fn rt_cuda_mem_free(ptr: i64) -> i64 {
     }
 }
 
-#[no_mangle]
-#[cfg(not(feature = "cuda"))]
-pub extern "C" fn rt_cuda_mem_free(_ptr: i64) -> i64 {
-    -3
-}
-
 /// Copy host to device
 #[no_mangle]
-#[cfg(feature = "cuda")]
 pub extern "C" fn rt_cuda_memcpy_htod(dst: i64, src: i64, size: i64) -> i64 {
     if let Err(err) = ensure_default_context_current() {
         return -(err as i64);
@@ -2227,12 +2053,6 @@ pub extern "C" fn rt_cuda_memcpy_htod(dst: i64, src: i64, size: i64) -> i64 {
         }
         0
     }
-}
-
-#[no_mangle]
-#[cfg(not(feature = "cuda"))]
-pub extern "C" fn rt_cuda_memcpy_htod(_dst: i64, _src: i64, _size: i64) -> i64 {
-    -3
 }
 
 /// Call-scoped packed-byte upload. The backing address never crosses this ABI.
@@ -2252,7 +2072,6 @@ pub extern "C" fn rt_cuda_memcpy_htod_array(dst: i64, data: RuntimeValue, byte_c
 
 /// Copy device to host
 #[no_mangle]
-#[cfg(feature = "cuda")]
 pub extern "C" fn rt_cuda_memcpy_dtoh(dst: i64, src: i64, size: i64) -> i64 {
     if let Err(err) = ensure_default_context_current() {
         return -(err as i64);
@@ -2266,15 +2085,8 @@ pub extern "C" fn rt_cuda_memcpy_dtoh(dst: i64, src: i64, size: i64) -> i64 {
     }
 }
 
-#[no_mangle]
-#[cfg(not(feature = "cuda"))]
-pub extern "C" fn rt_cuda_memcpy_dtoh(_dst: i64, _src: i64, _size: i64) -> i64 {
-    -3
-}
-
 /// Copy device to device
 #[no_mangle]
-#[cfg(feature = "cuda")]
 pub extern "C" fn rt_cuda_memcpy_dtod(dst: i64, src: i64, size: i64) -> i64 {
     if let Err(err) = ensure_default_context_current() {
         return -(err as i64);
@@ -2288,15 +2100,8 @@ pub extern "C" fn rt_cuda_memcpy_dtod(dst: i64, src: i64, size: i64) -> i64 {
     }
 }
 
-#[no_mangle]
-#[cfg(not(feature = "cuda"))]
-pub extern "C" fn rt_cuda_memcpy_dtod(_dst: i64, _src: i64, _size: i64) -> i64 {
-    -3
-}
-
 /// Memset device memory
 #[no_mangle]
-#[cfg(feature = "cuda")]
 pub extern "C" fn rt_cuda_memset(ptr: i64, value: i64, size: i64) -> i64 {
     if let Err(err) = ensure_default_context_current() {
         return -(err as i64);
@@ -2310,12 +2115,6 @@ pub extern "C" fn rt_cuda_memset(ptr: i64, value: i64, size: i64) -> i64 {
     }
 }
 
-#[no_mangle]
-#[cfg(not(feature = "cuda"))]
-pub extern "C" fn rt_cuda_memset(_ptr: i64, _value: i64, _size: i64) -> i64 {
-    -3
-}
-
 /// Fill device memory with a 32-bit pattern.
 ///
 /// `count` is a number of 32-BIT ELEMENTS (cuMemsetD32_v2's `N`), NOT bytes,
@@ -2323,7 +2122,6 @@ pub extern "C" fn rt_cuda_memset(_ptr: i64, _value: i64, _size: i64) -> i64 {
 /// This is the granularity-correct primitive for i32/f32 fills; the byte-wise
 /// rt_cuda_memset replicates its value across all four bytes of each word.
 #[no_mangle]
-#[cfg(feature = "cuda")]
 pub extern "C" fn rt_cuda_memset_d32(ptr: i64, pattern: i64, count: i64) -> i64 {
     if let Err(err) = ensure_default_context_current() {
         return -(err as i64);
@@ -2338,13 +2136,6 @@ pub extern "C" fn rt_cuda_memset_d32(ptr: i64, pattern: i64, count: i64) -> i64 
 }
 
 #[no_mangle]
-#[cfg(not(feature = "cuda"))]
-pub extern "C" fn rt_cuda_memset_d32(_ptr: i64, _pattern: i64, _count: i64) -> i64 {
-    -3
-}
-
-#[no_mangle]
-#[cfg(feature = "cuda")]
 pub extern "C" fn rt_cuda_f64_binary_op(dst: i64, left: i64, right: i64, n: i64, op: i64) -> i64 {
     if dst <= 0 || left <= 0 || right <= 0 || n < 0 {
         return -1;
@@ -2423,13 +2214,6 @@ pub extern "C" fn rt_cuda_f64_binary_op(dst: i64, left: i64, right: i64, n: i64,
 }
 
 #[no_mangle]
-#[cfg(not(feature = "cuda"))]
-pub extern "C" fn rt_cuda_f64_binary_op(_dst: i64, _left: i64, _right: i64, _n: i64, _op: i64) -> i64 {
-    -3
-}
-
-#[no_mangle]
-#[cfg(feature = "cuda")]
 pub extern "C" fn rt_cuda_f64_sum(dst_host_bits: i64, src: i64, n: i64) -> i64 {
     if dst_host_bits <= 0 || src <= 0 || n < 0 {
         return -1;
@@ -2510,13 +2294,6 @@ pub extern "C" fn rt_cuda_f64_sum(dst_host_bits: i64, src: i64, n: i64) -> i64 {
 }
 
 #[no_mangle]
-#[cfg(not(feature = "cuda"))]
-pub extern "C" fn rt_cuda_f64_sum(_dst_host_bits: i64, _src: i64, _n: i64) -> i64 {
-    -3
-}
-
-#[no_mangle]
-#[cfg(feature = "cuda")]
 pub extern "C" fn rt_cuda_f64_minmax(dst_host_bits: i64, src: i64, n: i64, op: i64) -> i64 {
     if dst_host_bits <= 0 || src <= 0 || n <= 0 {
         return -1;
@@ -2602,13 +2379,6 @@ pub extern "C" fn rt_cuda_f64_minmax(dst_host_bits: i64, src: i64, n: i64, op: i
 }
 
 #[no_mangle]
-#[cfg(not(feature = "cuda"))]
-pub extern "C" fn rt_cuda_f64_minmax(_dst_host_bits: i64, _src: i64, _n: i64, _op: i64) -> i64 {
-    -3
-}
-
-#[no_mangle]
-#[cfg(feature = "cuda")]
 pub extern "C" fn rt_cuda_f64_sum_axis(dst: i64, src: i64, rows: i64, cols: i64, axis: i64) -> i64 {
     if dst <= 0 || src <= 0 || rows <= 0 || cols <= 0 {
         return -1;
@@ -2682,13 +2452,6 @@ pub extern "C" fn rt_cuda_f64_sum_axis(dst: i64, src: i64, rows: i64, cols: i64,
 }
 
 #[no_mangle]
-#[cfg(not(feature = "cuda"))]
-pub extern "C" fn rt_cuda_f64_sum_axis(_dst: i64, _src: i64, _rows: i64, _cols: i64, _axis: i64) -> i64 {
-    -3
-}
-
-#[no_mangle]
-#[cfg(feature = "cuda")]
 pub extern "C" fn rt_cuda_f64_scalar_div(dst: i64, src: i64, n: i64, scalar_bits: i64) -> i64 {
     if dst <= 0 || src <= 0 || n < 0 {
         return -1;
@@ -2764,13 +2527,6 @@ pub extern "C" fn rt_cuda_f64_scalar_div(dst: i64, src: i64, n: i64, scalar_bits
 }
 
 #[no_mangle]
-#[cfg(not(feature = "cuda"))]
-pub extern "C" fn rt_cuda_f64_scalar_div(_dst: i64, _src: i64, _n: i64, _scalar_bits: i64) -> i64 {
-    -3
-}
-
-#[no_mangle]
-#[cfg(feature = "cuda")]
 pub extern "C" fn rt_cuda_f64_slice_1d(dst: i64, src: i64, start: i64, step: i64, n: i64) -> i64 {
     if dst <= 0 || src <= 0 || start < 0 || step == 0 || n < 0 {
         return -1;
@@ -2782,13 +2538,6 @@ pub extern "C" fn rt_cuda_f64_slice_1d(dst: i64, src: i64, start: i64, step: i64
 }
 
 #[no_mangle]
-#[cfg(not(feature = "cuda"))]
-pub extern "C" fn rt_cuda_f64_slice_1d(_dst: i64, _src: i64, _start: i64, _step: i64, _n: i64) -> i64 {
-    -3
-}
-
-#[no_mangle]
-#[cfg(feature = "cuda")]
 pub extern "C" fn rt_cuda_f64_slice_2d(
     dst: i64,
     src: i64,
@@ -2829,23 +2578,6 @@ pub extern "C" fn rt_cuda_f64_slice_2d(
     )
 }
 
-#[no_mangle]
-#[cfg(not(feature = "cuda"))]
-pub extern "C" fn rt_cuda_f64_slice_2d(
-    _dst: i64,
-    _src: i64,
-    _source_cols: i64,
-    _row_start: i64,
-    _row_step: i64,
-    _row_count: i64,
-    _col_start: i64,
-    _col_step: i64,
-    _col_count: i64,
-) -> i64 {
-    -3
-}
-
-#[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
 fn launch_f64_slice_kernel(
     kernel_name: &str,
@@ -2953,7 +2685,6 @@ fn launch_f64_slice_kernel(
 /// Native codegen passes `text` extern arguments as a raw `(ptr, len)`
 /// byte-span pair, not a NUL-terminated C string.
 #[no_mangle]
-#[cfg(feature = "cuda")]
 pub extern "C" fn rt_cuda_module_load(path_ptr: *const u8, path_len: u64) -> i64 {
     if path_ptr.is_null() || path_len == 0 {
         return -1;
@@ -2975,17 +2706,10 @@ pub extern "C" fn rt_cuda_module_load(path_ptr: *const u8, path_len: u64) -> i64
     }
 }
 
-#[no_mangle]
-#[cfg(not(feature = "cuda"))]
-pub extern "C" fn rt_cuda_module_load(_path_ptr: *const u8, _path_len: u64) -> i64 {
-    -3
-}
-
 /// Load CUDA module from PTX string
 /// Native codegen passes `text` extern arguments as a raw `(ptr, len)`
 /// byte-span pair, not a NUL-terminated C string.
 #[no_mangle]
-#[cfg(feature = "cuda")]
 pub extern "C" fn rt_cuda_module_load_data(ptx_ptr: *const u8, ptx_len: u64) -> i64 {
     if ptx_ptr.is_null() || ptx_len == 0 {
         return -1;
@@ -3012,7 +2736,6 @@ pub extern "C" fn rt_cuda_module_load_data(ptx_ptr: *const u8, ptx_len: u64) -> 
 
 /// Load CUDA module from a length-tracked PTX byte buffer.
 #[no_mangle]
-#[cfg(feature = "cuda")]
 pub extern "C" fn rt_cuda_module_load_data_bytes(ptx_ptr: i64, ptx_len: i64) -> i64 {
     if ptx_ptr == 0 || ptx_len < 0 {
         return -1;
@@ -3041,18 +2764,6 @@ pub extern "C" fn rt_cuda_module_load_data_bytes(ptx_ptr: i64, ptx_len: i64) -> 
     }
 }
 
-#[no_mangle]
-#[cfg(not(feature = "cuda"))]
-pub extern "C" fn rt_cuda_module_load_data_bytes(_ptx_ptr: i64, _ptx_len: i64) -> i64 {
-    -3
-}
-
-#[no_mangle]
-#[cfg(not(feature = "cuda"))]
-pub extern "C" fn rt_cuda_module_load_data(_ptx_ptr: *const u8, _ptx_len: u64) -> i64 {
-    -3
-}
-
 /// Call-scoped PTX/cubin input. The owned copy remains live through dispatch.
 #[no_mangle]
 pub extern "C" fn rt_cuda_module_load_data_array(data: RuntimeValue) -> i64 {
@@ -3067,7 +2778,6 @@ pub extern "C" fn rt_cuda_module_load_data_array(data: RuntimeValue) -> i64 {
 
 /// Unload CUDA module
 #[no_mangle]
-#[cfg(feature = "cuda")]
 pub extern "C" fn rt_cuda_module_unload(module: i64) -> i64 {
     if module <= 0 {
         return -1;
@@ -3084,15 +2794,8 @@ pub extern "C" fn rt_cuda_module_unload(module: i64) -> i64 {
     }
 }
 
-#[no_mangle]
-#[cfg(not(feature = "cuda"))]
-pub extern "C" fn rt_cuda_module_unload(_module: i64) -> i64 {
-    -3
-}
-
 /// Get kernel function from module
 #[no_mangle]
-#[cfg(feature = "cuda")]
 pub extern "C" fn rt_cuda_module_get_function(module: i64, func_name: *const c_char) -> i64 {
     if func_name.is_null() || module <= 0 {
         return -1;
@@ -3110,17 +2813,10 @@ pub extern "C" fn rt_cuda_module_get_function(module: i64, func_name: *const c_c
     }
 }
 
-#[no_mangle]
-#[cfg(not(feature = "cuda"))]
-pub extern "C" fn rt_cuda_module_get_function(_module: i64, _func_name: *const c_char) -> i64 {
-    -3
-}
-
 /// Launch CUDA kernel (module handle + function name)
 /// Native codegen passes `text` extern arguments as a raw `(ptr, len)`
 /// byte-span pair, not a NUL-terminated C string.
 #[no_mangle]
-#[cfg(feature = "cuda")]
 pub extern "C" fn rt_cuda_launch_kernel(
     module: i64,
     func_name_ptr: *const u8,
@@ -3173,7 +2869,6 @@ pub extern "C" fn rt_cuda_launch_kernel(
 
 /// Launch CUDA kernel using a length-tracked UTF-8 function name.
 #[no_mangle]
-#[cfg(feature = "cuda")]
 pub extern "C" fn rt_cuda_launch_kernel_name(
     module: i64,
     func_name_ptr: i64,
@@ -3201,23 +2896,6 @@ pub extern "C" fn rt_cuda_launch_kernel_name(
         block_z,
         args_ptr,
     )
-}
-
-#[no_mangle]
-#[cfg(not(feature = "cuda"))]
-pub extern "C" fn rt_cuda_launch_kernel_name(
-    _module: i64,
-    _func_name_ptr: i64,
-    _func_name_len: i64,
-    _grid_x: i64,
-    _grid_y: i64,
-    _grid_z: i64,
-    _block_x: i64,
-    _block_y: i64,
-    _block_z: i64,
-    _args_ptr: i64,
-) -> i64 {
-    -3
 }
 
 /// Call-scoped kernel-name input. Embedded NUL is rejected by the raw owner.
@@ -3253,23 +2931,6 @@ pub extern "C" fn rt_cuda_launch_kernel_name_array(
     )
 }
 
-#[no_mangle]
-#[cfg(not(feature = "cuda"))]
-pub extern "C" fn rt_cuda_launch_kernel(
-    _module: i64,
-    _func_name_ptr: *const u8,
-    _func_name_len: u64,
-    _grid_x: i64,
-    _grid_y: i64,
-    _grid_z: i64,
-    _block_x: i64,
-    _block_y: i64,
-    _block_z: i64,
-    _args_ptr: i64,
-) -> i64 {
-    -3
-}
-
 // ============================================================================
 // Streams / events / async copies / extended launch (plan E2, 2026-08-25)
 //
@@ -3279,7 +2940,6 @@ pub extern "C" fn rt_cuda_launch_kernel(
 // and is accepted everywhere a stream is taken.
 // ============================================================================
 
-#[cfg(feature = "cuda")]
 fn cuda_status(err: c_int) -> i64 {
     if err == 0 {
         0
@@ -3290,7 +2950,6 @@ fn cuda_status(err: c_int) -> i64 {
 
 /// Create a CUDA stream. `flags`: 0 = CU_STREAM_DEFAULT, 1 = CU_STREAM_NON_BLOCKING.
 #[no_mangle]
-#[cfg(feature = "cuda")]
 pub extern "C" fn rt_cuda_stream_create(flags: i64) -> i64 {
     if let Err(err) = ensure_default_context_current() {
         return -(err as i64);
@@ -3308,15 +2967,8 @@ pub extern "C" fn rt_cuda_stream_create(flags: i64) -> i64 {
     }
 }
 
-#[no_mangle]
-#[cfg(not(feature = "cuda"))]
-pub extern "C" fn rt_cuda_stream_create(_flags: i64) -> i64 {
-    -3
-}
-
 /// Destroy a stream. Handle 0 (default stream) is a no-op success.
 #[no_mangle]
-#[cfg(feature = "cuda")]
 pub extern "C" fn rt_cuda_stream_destroy(stream: i64) -> i64 {
     if stream < 0 {
         return -1;
@@ -3327,15 +2979,8 @@ pub extern "C" fn rt_cuda_stream_destroy(stream: i64) -> i64 {
     cuda_status(unsafe { cuStreamDestroy_v2(stream as CUstream) })
 }
 
-#[no_mangle]
-#[cfg(not(feature = "cuda"))]
-pub extern "C" fn rt_cuda_stream_destroy(_stream: i64) -> i64 {
-    -3
-}
-
 /// Wait for every operation queued on `stream` (0 = default stream).
 #[no_mangle]
-#[cfg(feature = "cuda")]
 pub extern "C" fn rt_cuda_stream_synchronize(stream: i64) -> i64 {
     if stream < 0 {
         return -1;
@@ -3346,15 +2991,8 @@ pub extern "C" fn rt_cuda_stream_synchronize(stream: i64) -> i64 {
     cuda_status(unsafe { cuStreamSynchronize(stream as CUstream) })
 }
 
-#[no_mangle]
-#[cfg(not(feature = "cuda"))]
-pub extern "C" fn rt_cuda_stream_synchronize(_stream: i64) -> i64 {
-    -3
-}
-
 /// Create an event. `flags`: 0 = CU_EVENT_DEFAULT (timing enabled).
 #[no_mangle]
-#[cfg(feature = "cuda")]
 pub extern "C" fn rt_cuda_event_create(flags: i64) -> i64 {
     if let Err(err) = ensure_default_context_current() {
         return -(err as i64);
@@ -3372,18 +3010,11 @@ pub extern "C" fn rt_cuda_event_create(flags: i64) -> i64 {
     }
 }
 
-#[no_mangle]
-#[cfg(not(feature = "cuda"))]
-pub extern "C" fn rt_cuda_event_create(_flags: i64) -> i64 {
-    -3
-}
-
 /// Allocate pinned host memory the device can address (`cuMemHostAlloc`).
 /// `flags` is the OR of CU_MEMHOSTALLOC_PORTABLE (1), _DEVICEMAP (2) and
 /// _WRITECOMBINED (4). Returns the HOST pointer as a positive i64; negative
 /// on failure (-1 bad input, -(CUresult), -3 without CUDA).
 #[no_mangle]
-#[cfg(feature = "cuda")]
 pub extern "C" fn rt_cuda_mem_host_alloc(size: i64, flags: i64) -> i64 {
     if size <= 0 || !(0..=7).contains(&flags) {
         return -1;
@@ -3404,18 +3035,11 @@ pub extern "C" fn rt_cuda_mem_host_alloc(size: i64, flags: i64) -> i64 {
     }
 }
 
-#[no_mangle]
-#[cfg(not(feature = "cuda"))]
-pub extern "C" fn rt_cuda_mem_host_alloc(_size: i64, _flags: i64) -> i64 {
-    -3
-}
-
 /// Free pinned host memory from `rt_cuda_mem_host_alloc` (`cuMemFreeHost`).
 /// Like `rt_cuda_mem_free`, this keeps no allocation table: a pointer that
 /// did not come from `rt_cuda_mem_host_alloc` is rejected by the driver
 /// (CUDA_ERROR_INVALID_VALUE, surfaced as -(CUresult)), not by this layer.
 #[no_mangle]
-#[cfg(feature = "cuda")]
 pub extern "C" fn rt_cuda_mem_host_free(host_ptr: i64) -> i64 {
     if host_ptr <= 0 {
         return -1;
@@ -3426,17 +3050,10 @@ pub extern "C" fn rt_cuda_mem_host_free(host_ptr: i64) -> i64 {
     cuda_status(unsafe { cuMemFreeHost(host_ptr as *mut c_void) })
 }
 
-#[no_mangle]
-#[cfg(not(feature = "cuda"))]
-pub extern "C" fn rt_cuda_mem_host_free(_host_ptr: i64) -> i64 {
-    -3
-}
-
 /// Device-side address of a DEVICEMAP host allocation
 /// (`cuMemHostGetDevicePointer`; `flags` must be 0). Positive device pointer
 /// on success, negative on failure.
 #[no_mangle]
-#[cfg(feature = "cuda")]
 pub extern "C" fn rt_cuda_mem_host_get_device_pointer(host_ptr: i64, flags: i64) -> i64 {
     if host_ptr <= 0 || flags != 0 {
         return -1;
@@ -3457,18 +3074,11 @@ pub extern "C" fn rt_cuda_mem_host_get_device_pointer(host_ptr: i64, flags: i64)
     }
 }
 
-#[no_mangle]
-#[cfg(not(feature = "cuda"))]
-pub extern "C" fn rt_cuda_mem_host_get_device_pointer(_host_ptr: i64, _flags: i64) -> i64 {
-    -3
-}
-
 /// `cuDeviceGetAttribute` for device ordinal `device`. Returns the attribute
 /// value (>= 0) on success; negative on failure (-1 bad input, -(CUresult),
 /// -3 without CUDA). Attributes with legitimately negative values are not
 /// representable through this entry.
 #[no_mangle]
-#[cfg(feature = "cuda")]
 pub extern "C" fn rt_cuda_device_get_attribute(device: i64, attribute: i64) -> i64 {
     if device < 0 || attribute <= 0 || attribute > i32::MAX as i64 {
         return -1;
@@ -3495,13 +3105,6 @@ pub extern "C" fn rt_cuda_device_get_attribute(device: i64, attribute: i64) -> i
 }
 
 #[no_mangle]
-#[cfg(not(feature = "cuda"))]
-pub extern "C" fn rt_cuda_device_get_attribute(_device: i64, _attribute: i64) -> i64 {
-    -3
-}
-
-#[no_mangle]
-#[cfg(feature = "cuda")]
 pub extern "C" fn rt_cuda_event_destroy(event: i64) -> i64 {
     if event <= 0 {
         return -1;
@@ -3509,15 +3112,8 @@ pub extern "C" fn rt_cuda_event_destroy(event: i64) -> i64 {
     cuda_status(unsafe { cuEventDestroy_v2(event as CUevent) })
 }
 
-#[no_mangle]
-#[cfg(not(feature = "cuda"))]
-pub extern "C" fn rt_cuda_event_destroy(_event: i64) -> i64 {
-    -3
-}
-
 /// Record `event` on `stream` (0 = default stream).
 #[no_mangle]
-#[cfg(feature = "cuda")]
 pub extern "C" fn rt_cuda_event_record(event: i64, stream: i64) -> i64 {
     if event <= 0 || stream < 0 {
         return -1;
@@ -3529,13 +3125,6 @@ pub extern "C" fn rt_cuda_event_record(event: i64, stream: i64) -> i64 {
 }
 
 #[no_mangle]
-#[cfg(not(feature = "cuda"))]
-pub extern "C" fn rt_cuda_event_record(_event: i64, _stream: i64) -> i64 {
-    -3
-}
-
-#[no_mangle]
-#[cfg(feature = "cuda")]
 pub extern "C" fn rt_cuda_event_synchronize(event: i64) -> i64 {
     if event <= 0 {
         return -1;
@@ -3546,15 +3135,8 @@ pub extern "C" fn rt_cuda_event_synchronize(event: i64) -> i64 {
     cuda_status(unsafe { cuEventSynchronize(event as CUevent) })
 }
 
-#[no_mangle]
-#[cfg(not(feature = "cuda"))]
-pub extern "C" fn rt_cuda_event_synchronize(_event: i64) -> i64 {
-    -3
-}
-
 /// Elapsed milliseconds between two recorded events; negative on error.
 #[no_mangle]
-#[cfg(feature = "cuda")]
 pub extern "C" fn rt_cuda_event_elapsed_ms(start: i64, end: i64) -> f64 {
     if start <= 0 || end <= 0 {
         return -1.0;
@@ -3567,12 +3149,6 @@ pub extern "C" fn rt_cuda_event_elapsed_ms(start: i64, end: i64) -> f64 {
         }
         ms as f64
     }
-}
-
-#[no_mangle]
-#[cfg(not(feature = "cuda"))]
-pub extern "C" fn rt_cuda_event_elapsed_ms(_start: i64, _end: i64) -> f64 {
-    -3.0
 }
 
 /// Elapsed nanoseconds (integer) between two recorded events; negative on
@@ -3589,7 +3165,6 @@ pub extern "C" fn rt_cuda_event_elapsed_ns(start: i64, end: i64) -> i64 {
 /// Async host->device copy on `stream` (0 = default stream). The host buffer
 /// must stay alive until the stream is synchronized.
 #[no_mangle]
-#[cfg(feature = "cuda")]
 pub extern "C" fn rt_cuda_memcpy_htod_async(dst: i64, src: i64, size: i64, stream: i64) -> i64 {
     if stream < 0 || size < 0 {
         return -1;
@@ -3607,15 +3182,8 @@ pub extern "C" fn rt_cuda_memcpy_htod_async(dst: i64, src: i64, size: i64, strea
     })
 }
 
-#[no_mangle]
-#[cfg(not(feature = "cuda"))]
-pub extern "C" fn rt_cuda_memcpy_htod_async(_dst: i64, _src: i64, _size: i64, _stream: i64) -> i64 {
-    -3
-}
-
 /// Async device->host copy on `stream` (0 = default stream).
 #[no_mangle]
-#[cfg(feature = "cuda")]
 pub extern "C" fn rt_cuda_memcpy_dtoh_async(dst: i64, src: i64, size: i64, stream: i64) -> i64 {
     if stream < 0 || size < 0 {
         return -1;
@@ -3633,19 +3201,12 @@ pub extern "C" fn rt_cuda_memcpy_dtoh_async(dst: i64, src: i64, size: i64, strea
     })
 }
 
-#[no_mangle]
-#[cfg(not(feature = "cuda"))]
-pub extern "C" fn rt_cuda_memcpy_dtoh_async(_dst: i64, _src: i64, _size: i64, _stream: i64) -> i64 {
-    -3
-}
-
 /// `rt_cuda_launch_kernel` plus dynamic shared memory and a stream slot.
 /// `func_name` is ONE NUL-terminated C string, unlike `rt_cuda_launch_kernel`:
 /// this name has no `text_extern_abi.spl` row, so native codegen passes its
 /// `text` argument as the single `rt_interp_cstr` word
 /// (cuda_launch_kernel_ex_text_abi_unregistered_2026-11-26).
 #[no_mangle]
-#[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn rt_cuda_launch_kernel_ex(
     module: i64,
@@ -3688,28 +3249,8 @@ pub extern "C" fn rt_cuda_launch_kernel_ex(
     }
 }
 
-#[no_mangle]
-#[cfg(not(feature = "cuda"))]
-#[allow(clippy::too_many_arguments)]
-pub extern "C" fn rt_cuda_launch_kernel_ex(
-    _module: i64,
-    _func_name: *const c_char,
-    _grid_x: i64,
-    _grid_y: i64,
-    _grid_z: i64,
-    _block_x: i64,
-    _block_y: i64,
-    _block_z: i64,
-    _shared_bytes: i64,
-    _stream: i64,
-    _args_ptr: i64,
-) -> i64 {
-    -3
-}
-
 /// Synchronize device
 #[no_mangle]
-#[cfg(feature = "cuda")]
 pub extern "C" fn rt_cuda_sync() -> i64 {
     if let Err(err) = ensure_default_context_current() {
         return -(err as i64);
@@ -3721,12 +3262,6 @@ pub extern "C" fn rt_cuda_sync() -> i64 {
         }
         0
     }
-}
-
-#[no_mangle]
-#[cfg(not(feature = "cuda"))]
-pub extern "C" fn rt_cuda_sync() -> i64 {
-    -3
 }
 
 /// Get error string for CUDA error code
@@ -3741,6 +3276,8 @@ pub extern "C" fn rt_cuda_get_error_string(error_code: i64) -> *const c_char {
         -200 => c"CUDA_ERROR_INVALID_IMAGE".as_ptr(),
         -218 => c"CUDA_ERROR_INVALID_PTX".as_ptr(),
         -301 => c"CUDA_ERROR_FILE_NOT_FOUND".as_ptr(),
+        -302 => c"CUDA_ERROR_SHARED_OBJECT_SYMBOL_NOT_FOUND".as_ptr(),
+        -303 => c"CUDA_ERROR_SHARED_OBJECT_INIT_FAILED".as_ptr(),
         -500 => c"CUDA_ERROR_NOT_FOUND".as_ptr(),
         -700 => c"CUDA_ERROR_ILLEGAL_ADDRESS".as_ptr(),
         -701 => c"CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES".as_ptr(),
@@ -3752,7 +3289,6 @@ pub extern "C" fn rt_cuda_get_error_string(error_code: i64) -> *const c_char {
 // External Memory & Semaphore Interop (Vulkan <-> CUDA OPAQUE_FD)
 // =============================================================================
 
-#[cfg(feature = "cuda")]
 #[derive(Clone, Copy)]
 struct CudaExtMemEntry {
     ext_mem: usize,
@@ -3761,27 +3297,20 @@ struct CudaExtMemEntry {
     size: u64,
 }
 
-#[cfg(feature = "cuda")]
 static NEXT_CUDA_EXT_MEM_HANDLE: AtomicI64 = AtomicI64::new(1);
-#[cfg(feature = "cuda")]
 static CUDA_EXT_MEMS: OnceLock<Mutex<HashMap<i64, CudaExtMemEntry>>> = OnceLock::new();
-#[cfg(feature = "cuda")]
 static NEXT_CUDA_EXT_SEM_HANDLE: AtomicI64 = AtomicI64::new(1);
-#[cfg(feature = "cuda")]
 static CUDA_EXT_SEMS: OnceLock<Mutex<HashMap<i64, usize>>> = OnceLock::new();
 
-#[cfg(feature = "cuda")]
 fn cuda_ext_mems() -> &'static Mutex<HashMap<i64, CudaExtMemEntry>> {
     CUDA_EXT_MEMS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-#[cfg(feature = "cuda")]
 fn cuda_ext_sems() -> &'static Mutex<HashMap<i64, usize>> {
     CUDA_EXT_SEMS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 #[no_mangle]
-#[cfg(feature = "cuda")]
 pub extern "C" fn rt_cuda_vulkan_interop_supported(cuda_dev: i64) -> i64 {
     if cuda_dev < 0 || init_cuda().is_err() || !supports_external_interop_fns() {
         return 0;
@@ -3808,13 +3337,6 @@ pub extern "C" fn rt_cuda_vulkan_interop_supported(cuda_dev: i64) -> i64 {
 }
 
 #[no_mangle]
-#[cfg(not(feature = "cuda"))]
-pub extern "C" fn rt_cuda_vulkan_interop_supported(_cuda_dev: i64) -> i64 {
-    0
-}
-
-#[no_mangle]
-#[cfg(feature = "cuda")]
 pub extern "C" fn rt_cuda_import_external_memory_fd(fd: i64, size: i64) -> i64 {
     if fd < 0 || size <= 0 || fd > i64::from(c_int::MAX) {
         return -1;
@@ -3871,13 +3393,6 @@ pub extern "C" fn rt_cuda_import_external_memory_fd(fd: i64, size: i64) -> i64 {
 }
 
 #[no_mangle]
-#[cfg(not(feature = "cuda"))]
-pub extern "C" fn rt_cuda_import_external_memory_fd(_fd: i64, _size: i64) -> i64 {
-    -3
-}
-
-#[no_mangle]
-#[cfg(feature = "cuda")]
 pub extern "C" fn rt_cuda_external_memory_devptr(handle: i64) -> i64 {
     if handle <= 0 {
         return 0;
@@ -3889,13 +3404,6 @@ pub extern "C" fn rt_cuda_external_memory_devptr(handle: i64) -> i64 {
 }
 
 #[no_mangle]
-#[cfg(not(feature = "cuda"))]
-pub extern "C" fn rt_cuda_external_memory_devptr(_handle: i64) -> i64 {
-    0
-}
-
-#[no_mangle]
-#[cfg(feature = "cuda")]
 pub extern "C" fn rt_cuda_destroy_external_memory(handle: i64) -> i64 {
     if handle <= 0 {
         return -1;
@@ -3922,13 +3430,6 @@ pub extern "C" fn rt_cuda_destroy_external_memory(handle: i64) -> i64 {
 }
 
 #[no_mangle]
-#[cfg(not(feature = "cuda"))]
-pub extern "C" fn rt_cuda_destroy_external_memory(_handle: i64) -> i64 {
-    -3
-}
-
-#[no_mangle]
-#[cfg(feature = "cuda")]
 pub extern "C" fn rt_cuda_import_external_semaphore_fd(fd: i64) -> i64 {
     if fd < 0 || fd > i64::from(c_int::MAX) {
         return -1;
@@ -3962,13 +3463,6 @@ pub extern "C" fn rt_cuda_import_external_semaphore_fd(fd: i64) -> i64 {
 }
 
 #[no_mangle]
-#[cfg(not(feature = "cuda"))]
-pub extern "C" fn rt_cuda_import_external_semaphore_fd(_fd: i64) -> i64 {
-    -3
-}
-
-#[no_mangle]
-#[cfg(feature = "cuda")]
 pub extern "C" fn rt_cuda_wait_external_semaphore(sem_handle: i64, stream: i64) -> i64 {
     if sem_handle <= 0 || stream < 0 {
         return -1;
@@ -4001,13 +3495,6 @@ pub extern "C" fn rt_cuda_wait_external_semaphore(sem_handle: i64, stream: i64) 
 }
 
 #[no_mangle]
-#[cfg(not(feature = "cuda"))]
-pub extern "C" fn rt_cuda_wait_external_semaphore(_sem_handle: i64, _stream: i64) -> i64 {
-    -3
-}
-
-#[no_mangle]
-#[cfg(feature = "cuda")]
 pub extern "C" fn rt_cuda_signal_external_semaphore(sem_handle: i64, stream: i64) -> i64 {
     if sem_handle <= 0 || stream < 0 {
         return -1;
@@ -4040,13 +3527,6 @@ pub extern "C" fn rt_cuda_signal_external_semaphore(sem_handle: i64, stream: i64
 }
 
 #[no_mangle]
-#[cfg(not(feature = "cuda"))]
-pub extern "C" fn rt_cuda_signal_external_semaphore(_sem_handle: i64, _stream: i64) -> i64 {
-    -3
-}
-
-#[no_mangle]
-#[cfg(feature = "cuda")]
 pub extern "C" fn rt_cuda_destroy_external_semaphore(sem_handle: i64) -> i64 {
     if sem_handle <= 0 {
         return -1;
@@ -4067,12 +3547,6 @@ pub extern "C" fn rt_cuda_destroy_external_semaphore(sem_handle: i64) -> i64 {
     } else {
         0
     }
-}
-
-#[no_mangle]
-#[cfg(not(feature = "cuda"))]
-pub extern "C" fn rt_cuda_destroy_external_semaphore(_sem_handle: i64) -> i64 {
-    -3
 }
 
 #[cfg(test)]
@@ -4115,40 +3589,53 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(feature = "cuda"))]
-    fn test_cuda_sffi_stubs_report_not_initialized() {
+    fn test_cuda_sffi_dlopen_dispatch_without_cuda_feature() {
         let ptx = CString::new(".version 7.0\n.target sm_50\n.address_size 64\n").unwrap();
-        assert_eq!(
-            rt_cuda_module_load_data(ptx.as_ptr() as *const u8, ptx.as_bytes().len() as u64),
-            -3
-        );
-        assert_eq!(
-            rt_cuda_launch_kernel(
-                0,
-                ptx.as_ptr() as *const u8,
-                ptx.as_bytes().len() as u64,
-                1,
-                1,
-                1,
-                1,
-                1,
-                1,
-                0
-            ),
-            -3
-        );
-        assert_eq!(rt_cuda_f64_binary_op(0, 0, 0, 1, 0), -3);
-        assert_eq!(rt_cuda_f64_sum(0, 0, 1), -3);
-        assert_eq!(rt_cuda_f64_minmax(0, 0, 1, 0), -3);
-        assert_eq!(rt_cuda_f64_sum_axis(0, 0, 2, 2, 0), -3);
-        assert_eq!(rt_cuda_f64_scalar_div(0, 0, 1, 1.0_f64.to_bits() as i64), -3);
-        assert_eq!(rt_cuda_f64_slice_1d(0, 0, 0, 1, 1), -3);
-        assert_eq!(rt_cuda_f64_slice_2d(0, 0, 1, 0, 1, 1, 0, 1, 1), -3);
-        assert_eq!(rt_cuda_sync(), -3);
+        // Invalid inputs are always rejected fail-closed regardless of driver presence.
+        assert_eq!(rt_cuda_f64_binary_op(0, 0, 0, 1, 0), -1);
+        assert_eq!(rt_cuda_f64_sum(0, 0, 1), -1);
+        assert_eq!(rt_cuda_f64_minmax(0, 0, 1, 0), -1);
+        assert_eq!(rt_cuda_f64_sum_axis(0, 0, 2, 2, 0), -1);
+        assert_eq!(rt_cuda_f64_scalar_div(0, 0, 1, 1.0_f64.to_bits() as i64), -1);
+        assert_eq!(rt_cuda_f64_slice_1d(0, 0, 0, 1, 1), -1);
+        assert_eq!(rt_cuda_f64_slice_2d(0, 0, 1, 0, 1, 1, 0, 1, 1), -1);
+
+        match get_device_count() {
+            Ok(count) if count > 0 => {
+                assert_eq!(rt_cuda_available(), 1);
+                let dev = rt_cuda_device_get(0);
+                assert!(dev >= 0, "expected valid device 0, got {dev}");
+                let cc = rt_cuda_device_compute_capability(dev);
+                assert!(cc > 0, "expected real compute capability via dlopen, got {cc}");
+                let attr = rt_cuda_device_get_attribute(dev, 75);
+                assert!(attr > 0, "expected major compute capability attr > 0, got {attr}");
+            }
+            _ => {
+                // Driver/device unavailable: fail closed with negative error codes, never hardcoded 0/-3 success.
+                assert!(rt_cuda_device_compute_capability(0) < 0);
+                assert!(
+                    rt_cuda_module_load_data(ptx.as_ptr() as *const u8, ptx.as_bytes().len() as u64) < 0
+                );
+                assert!(
+                    rt_cuda_launch_kernel(
+                        0,
+                        ptx.as_ptr() as *const u8,
+                        ptx.as_bytes().len() as u64,
+                        1,
+                        1,
+                        1,
+                        1,
+                        1,
+                        1,
+                        0,
+                    ) < 0
+                );
+                assert!(rt_cuda_sync() < 0);
+            }
+        }
     }
 
     #[test]
-    #[cfg(feature = "cuda")]
     fn test_invalid_ptx_is_rejected_when_cuda_is_available() {
         let Ok(device_count) = get_device_count() else {
             return;
@@ -4173,7 +3660,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "cuda")]
     fn test_raw_sffi_invalid_ptx_is_rejected_when_cuda_is_available() {
         let Ok(device_count) = get_device_count() else {
             return;
@@ -4191,7 +3677,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "cuda")]
     fn test_raw_sffi_can_load_and_launch_noop_kernel_when_cuda_is_available() {
         let Ok(device_count) = get_device_count() else {
             return;
@@ -4258,7 +3743,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "cuda")]
     fn test_raw_sffi_f64_binary_kernel_when_cuda_is_available() {
         let Ok(device_count) = get_device_count() else {
             return;
@@ -4301,7 +3785,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "cuda")]
     fn test_raw_sffi_f64_sum_kernel_when_cuda_is_available() {
         let Ok(device_count) = get_device_count() else {
             return;
@@ -4327,7 +3810,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "cuda")]
     fn test_raw_sffi_f64_minmax_kernels_when_cuda_is_available() {
         let Ok(device_count) = get_device_count() else {
             return;
@@ -4359,7 +3841,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "cuda")]
     fn test_raw_sffi_f64_sum_axis_kernels_when_cuda_is_available() {
         let Ok(device_count) = get_device_count() else {
             return;
@@ -4407,7 +3888,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "cuda")]
     fn test_raw_sffi_f64_scalar_div_kernel_when_cuda_is_available() {
         let Ok(device_count) = get_device_count() else {
             return;
@@ -4437,7 +3917,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "cuda")]
     fn test_raw_sffi_f64_slice_kernels_when_cuda_is_available() {
         let Ok(device_count) = get_device_count() else {
             return;
@@ -4508,7 +3987,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "cuda")]
     fn ctx_destroy_refuses_failed_create_status() {
         // A negative value is the CUresult of a failed create, never a handle.
         assert_eq!(rt_cuda_ctx_destroy(0), -1);
