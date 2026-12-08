@@ -14,7 +14,240 @@ use compiler.driver.driver_build.go_to_end.{GoToEndLedgerV1}
 use compiler.common.cache_contract.retained_source_traversal_v1.{RetainedSourceTraversalProjectionV1}
 use compiler.core.ast.{expr_attr_driver_latch}
 use lazy compiler.driver.driver_collection_policy_latch.{driver_collection_policy_latch_v1}
-use std.nogc_sync_mut.io_runtime.{env_get_nullable}
+use std.nogc_sync_mut.io_runtime.{env_get_nullable, file_exists, file_read_nullable}
+
+# Memoized once per process so hot inner loops never re-read SIMPLE_IR_SHM or ir_shm_policy.sdn.
+# "@@unset@@" = unread; "" = env var unset; otherwise raw value ("0", "1", etc.).
+var _driver_ir_shm_env_memo_v1: text = "@@unset@@"
+var _driver_ir_shm_policy_memo_v1: DriverIrShmPolicyV1? = None
+
+pub fn driver_ir_shm_memo_reset_v1():
+    _driver_ir_shm_env_memo_v1 = "@@unset@@"
+    _driver_ir_shm_policy_memo_v1 = None
+
+pub fn driver_ir_shm_env_raw_v1() -> text:
+    if _driver_ir_shm_env_memo_v1 == "@@unset@@":
+        _driver_ir_shm_env_memo_v1 = env_get_nullable("SIMPLE_IR_SHM") ?? ""
+    _driver_ir_shm_env_memo_v1
+
+# reason: scalar SDN policy limits and feature flags from config/build/ir_shm_policy.sdn
+@allow(primitive_api)
+pub struct DriverIrShmPolicyV1:
+    enabled: bool
+    map_capacity_limit: i64
+    max_slab_bytes: i64
+    pack_consolidation: bool
+    allow_bootstrap_fallback: bool
+    require_trailer_sha256: bool
+    valid: bool = true
+    parse_error: text = ""
+
+pub fn driver_ir_shm_policy_defaults_v1() -> DriverIrShmPolicyV1:
+    DriverIrShmPolicyV1(
+        enabled: true,
+        map_capacity_limit: 1024,
+        max_slab_bytes: 268435456,
+        pack_consolidation: true,
+        allow_bootstrap_fallback: true,
+        require_trailer_sha256: true,
+        valid: true,
+        parse_error: ""
+    )
+
+fn _driver_ir_shm_invalid_policy_v1(err: text) -> DriverIrShmPolicyV1:
+    DriverIrShmPolicyV1(
+        enabled: false,
+        map_capacity_limit: 1024,
+        max_slab_bytes: 268435456,
+        pack_consolidation: false,
+        allow_bootstrap_fallback: false,
+        require_trailer_sha256: true,
+        valid: false,
+        parse_error: err
+    )
+
+fn _driver_ir_shm_parse_strict_bool_v1(raw: text) -> Result<bool, text>:
+    if raw == "true":
+        return Ok(true)
+    if raw == "false":
+        return Ok(false)
+    Err("invalid-bool")
+
+fn _driver_ir_shm_parse_strict_nonneg_i64_v1(raw: text) -> Result<i64, text>:
+    if raw.byte_len() == 0:
+        return Err("empty-int")
+    var idx = 0
+    while idx < raw.byte_len():
+        val ch = raw.byte_at(idx) as i64
+        if ch < 48 or ch > 57:
+            return Err("invalid-int")
+        idx = idx + 1
+    match raw.to_i64():
+        case Some(v): Ok(v)
+        case None: Err("invalid-int")
+
+fn _driver_ir_shm_policy_parse_core_v1(sdn_text: text, require_header: bool) -> Result<DriverIrShmPolicyV1, text>:
+    if sdn_text.trim() == "":
+        return Err("ir-shm-policy-empty")
+    var enabled = true
+    var map_capacity_limit: i64 = 1024
+    var max_slab_bytes: i64 = 268435456
+    var pack_consolidation = true
+    var allow_bootstrap_fallback = true
+    var require_trailer_sha256 = true
+    var saw_schema = false
+    var saw_section = false
+    var saw_field = false
+
+    for raw_line in sdn_text.replace("\r\n", "\n").split("\n"):
+        val line = raw_line.trim()
+        if line == "" or line.starts_with("#"):
+            continue
+        if line == "ir_shm_policy:":
+            saw_section = true
+            continue
+        val colon = line.index_of(":")
+        if colon <= 0:
+            return Err("ir-shm-policy-malformed-line")
+        val k = line.substring(0, colon).trim()
+        val v = line.substring(colon + 1).trim()
+        if k == "schema":
+            if v != "\"simple.ir-shm-policy/v1\"" and v != "simple.ir-shm-policy/v1":
+                return Err("ir-shm-policy-bad-schema")
+            saw_schema = true
+        elif k == "enabled":
+            match _driver_ir_shm_parse_strict_bool_v1(v):
+                case Ok(b):
+                    enabled = b
+                    saw_field = true
+                case Err(_):
+                    return Err("ir-shm-policy-invalid-bool:enabled")
+        elif k == "map_capacity_limit":
+            match _driver_ir_shm_parse_strict_nonneg_i64_v1(v):
+                case Ok(n):
+                    if n <= 0:
+                        return Err("ir-shm-policy-nonpositive-int:map_capacity_limit")
+                    map_capacity_limit = n
+                    saw_field = true
+                case Err(_):
+                    return Err("ir-shm-policy-invalid-int:map_capacity_limit")
+        elif k == "max_slab_bytes":
+            match _driver_ir_shm_parse_strict_nonneg_i64_v1(v):
+                case Ok(n):
+                    if n <= 0:
+                        return Err("ir-shm-policy-nonpositive-int:max_slab_bytes")
+                    max_slab_bytes = n
+                    saw_field = true
+                case Err(_):
+                    return Err("ir-shm-policy-invalid-int:max_slab_bytes")
+        elif k == "pack_consolidation":
+            match _driver_ir_shm_parse_strict_bool_v1(v):
+                case Ok(b):
+                    pack_consolidation = b
+                    saw_field = true
+                case Err(_):
+                    return Err("ir-shm-policy-invalid-bool:pack_consolidation")
+        elif k == "allow_bootstrap_fallback":
+            match _driver_ir_shm_parse_strict_bool_v1(v):
+                case Ok(b):
+                    allow_bootstrap_fallback = b
+                    saw_field = true
+                case Err(_):
+                    return Err("ir-shm-policy-invalid-bool:allow_bootstrap_fallback")
+        elif k == "require_trailer_sha256":
+            match _driver_ir_shm_parse_strict_bool_v1(v):
+                case Ok(b):
+                    require_trailer_sha256 = b
+                    saw_field = true
+                case Err(_):
+                    return Err("ir-shm-policy-invalid-bool:require_trailer_sha256")
+        elif k == "posix_fork_workers_default":
+            match _driver_ir_shm_parse_strict_nonneg_i64_v1(v):
+                case Ok(_):
+                    saw_field = true
+                case Err(_):
+                    return Err("ir-shm-policy-invalid-int:posix_fork_workers_default")
+        elif k == "posix_fork_child_kb_default":
+            match _driver_ir_shm_parse_strict_nonneg_i64_v1(v):
+                case Ok(n):
+                    if n <= 0:
+                        return Err("ir-shm-policy-nonpositive-int:posix_fork_child_kb_default")
+                    saw_field = true
+                case Err(_):
+                    return Err("ir-shm-policy-invalid-int:posix_fork_child_kb_default")
+        elif k == "win32_persistent_pool_default" or k == "batch_mir_reclaim":
+            match _driver_ir_shm_parse_strict_bool_v1(v):
+                case Ok(_):
+                    saw_field = true
+                case Err(_):
+                    return Err("ir-shm-policy-invalid-bool:" + k)
+        else:
+            return Err("ir-shm-policy-unknown-key:" + k)
+
+    if require_header and (not saw_schema or not saw_section):
+        return Err("ir-shm-policy-missing-header")
+    if not saw_field:
+        return Err("ir-shm-policy-no-fields")
+    Ok(DriverIrShmPolicyV1(
+        enabled: enabled,
+        map_capacity_limit: map_capacity_limit,
+        max_slab_bytes: max_slab_bytes,
+        pack_consolidation: pack_consolidation,
+        allow_bootstrap_fallback: allow_bootstrap_fallback,
+        require_trailer_sha256: require_trailer_sha256,
+        valid: true,
+        parse_error: ""
+    ))
+
+pub fn driver_ir_shm_policy_parse_strict_v1(sdn_text: text) -> Result<DriverIrShmPolicyV1, text>:
+    _driver_ir_shm_policy_parse_core_v1(sdn_text, true)
+
+pub fn driver_ir_shm_policy_parse_v1(sdn_text: text) -> DriverIrShmPolicyV1:
+    if sdn_text.trim() == "":
+        return driver_ir_shm_policy_defaults_v1()
+    match _driver_ir_shm_policy_parse_core_v1(sdn_text, false):
+        case Ok(policy): policy
+        case Err(err): _driver_ir_shm_invalid_policy_v1(err)
+
+pub fn driver_ir_shm_policy_load_v1(path: text = "config/build/ir_shm_policy.sdn") -> DriverIrShmPolicyV1:
+    if path == "" or not file_exists(path):
+        return driver_ir_shm_policy_defaults_v1()
+    val raw_opt = file_read_nullable(path)
+    match raw_opt:
+        case None:
+            _driver_ir_shm_invalid_policy_v1("ir-shm-policy-read-failed")
+        case Some(raw):
+            match driver_ir_shm_policy_parse_strict_v1(raw):
+                case Ok(policy): policy
+                case Err(err): _driver_ir_shm_invalid_policy_v1(err)
+
+pub fn driver_ir_shm_policy_cached_v1() -> DriverIrShmPolicyV1:
+    match _driver_ir_shm_policy_memo_v1:
+        case Some(cached): cached
+        case None:
+            val loaded = driver_ir_shm_policy_load_v1()
+            _driver_ir_shm_policy_memo_v1 = Some(loaded)
+            loaded
+
+# reason: capability decision pairs boolean enablement with diagnostic reason text
+@allow(primitive_api)
+pub struct DriverIrShmDecisionV1:
+    enabled: bool
+    reason: text
+
+pub fn driver_ir_shm_requested_v1(policy: DriverIrShmPolicyV1) -> DriverIrShmDecisionV1:
+    if not policy.valid:
+        return DriverIrShmDecisionV1(enabled: false, reason: policy.parse_error)
+    val env_val = driver_ir_shm_env_raw_v1().trim()
+    if env_val == "0" or env_val == "false" or env_val == "off":
+        return DriverIrShmDecisionV1(enabled: false, reason: "env-disabled")
+    if env_val == "1" or env_val == "true" or env_val == "on":
+        return DriverIrShmDecisionV1(enabled: true, reason: "env-enabled")
+    if env_val != "":
+        return DriverIrShmDecisionV1(enabled: false, reason: "env-invalid-value")
+    if policy.enabled:
+        return DriverIrShmDecisionV1(enabled: true, reason: "policy-enabled")
+    DriverIrShmDecisionV1(enabled: false, reason: "policy-disabled")
 
 # Process-unique, never-reused driver identity. Per-compilation pins and holds
 # key on it instead of an object address, which the interpreter cannot provide
@@ -73,6 +306,29 @@ pub class CompilerDriver:
     native_staged_codegen: NativeStagedCodegenStateV1 = NativeStagedCodegenStateV1.inactive()
     # native-build --go-to-end (driver_build/go_to_end.spl). Last field, defaulted.
     go_to_end: GoToEndLedgerV1 = GoToEndLedgerV1.empty()
+    # Cross-process IR SHM capability & slab paths (gated by SIMPLE_IR_SHM + ir_shm_policy.sdn).
+    # reason: runtime capability gate latched on CompilerDriver initialization
+    @allow(primitive_api)
+    ir_shm_enabled: bool = false
+    ir_shm_capability_reason: text = "unprobed"
+    # reason: mmap view capacity limit from ir_shm_policy.sdn
+    @allow(primitive_api)
+    ir_shm_map_capacity_limit: i64 = 1024
+    # reason: maximum slab byte ceiling from ir_shm_policy.sdn
+    @allow(primitive_api)
+    ir_shm_max_slab_bytes: i64 = 268435456
+    # reason: bootstrap pre-Stage-2 fallback permission flag from ir_shm_policy.sdn
+    @allow(primitive_api)
+    ir_shm_allow_bootstrap_fallback: bool = true
+    ir_shm_fpt2_pack_paths: [text] = []
+    ir_shm_tldr_pack_paths: [text] = []
+    ir_shm_spab_pack_paths: [text] = []
+    # reason: one-shot warning emission guard for pre-Stage-2 capability fallback
+    @allow(primitive_api)
+    ir_shm_fallback_logged: bool = false
+    # reason: one-shot capability probe completion flag per driver instance
+    @allow(primitive_api)
+    ir_shm_capability_probed: bool = false
 
     static fn create(options: CompileOptions) -> CompilerDriver:
         # C.2: latch the node-attribute switch once per process (default off).
@@ -84,6 +340,8 @@ pub class CompilerDriver:
             case Some(collection_policy_path):
                 val _collection_policy = driver_collection_policy_latch_v1(collection_policy_path)
             case None: pass
+        val ir_shm_policy = driver_ir_shm_policy_cached_v1()
+        val ir_shm_req = driver_ir_shm_requested_v1(ir_shm_policy)
         val ctx = CompileContext.create(options)
         CompilerDriver(
             identity_id: compiler_driver_next_identity_v1(),
@@ -99,4 +357,14 @@ pub class CompilerDriver:
             collection_registry_error: "",
             collection_analyses: {}, collection_archived_analyses: {},
             native_staged_codegen: NativeStagedCodegenStateV1.inactive(),
-            go_to_end: GoToEndLedgerV1.empty())
+            go_to_end: GoToEndLedgerV1.empty(),
+            ir_shm_enabled: ir_shm_req.enabled,
+            ir_shm_capability_reason: ir_shm_req.reason,
+            ir_shm_map_capacity_limit: ir_shm_policy.map_capacity_limit,
+            ir_shm_max_slab_bytes: ir_shm_policy.max_slab_bytes,
+            ir_shm_allow_bootstrap_fallback: ir_shm_policy.allow_bootstrap_fallback,
+            ir_shm_fpt2_pack_paths: [],
+            ir_shm_tldr_pack_paths: [],
+            ir_shm_spab_pack_paths: [],
+            ir_shm_fallback_logged: false,
+            ir_shm_capability_probed: false)
