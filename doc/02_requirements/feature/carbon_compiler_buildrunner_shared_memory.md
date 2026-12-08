@@ -30,3 +30,12 @@
 
 - **REQ-MEM-008 (BuildRunner shared-memory session governance & SDN receipts):**  
   `BuildRunnerSharedMemorySessionV1` (`src/app/buildrunner/shared_memory_session_v1.spl`) shares `FrozenProviderStoreV1` generations across pipelined `compiler_service_execute_pipelined_v1` builds, rolls back partial pins fail-closed on missing providers, unconditionally retires all build pins and evicts unpinned generations on completion or mid-pipeline cancellation, and emits canonical SDN resource receipts (`BuildRunnerSharedMemoryReceiptV1`).
+
+- **REQ-MEM-009 (Explicit flat-AST parse-session task owner):**  
+  `ParseSessionRegistryV1` (`src/compiler/10.frontend/parse_session_owner_v1.spl`) owns `flat_pools_dump_all` / `flat_pools_restore_all` / `reset_all_pools` across interleaved parser tasks, auto-saves an active task's pool snapshot on yield or task switch, restores exact snapshots on resume, refuses foreign-task resets with `blocked_foreign_resets`, and reports session metrics in SDN (`parse_session_stats_sdn_v1`).
+
+- **REQ-MEM-010 (Driver `HirModule` → `FPT1` provider bridge & dedup telemetry):**  
+  `driver_frozen_provider_bridge_v1.spl` (`src/compiler/80.driver/driver_frozen_provider_bridge_v1.spl`) projects real `HirModule` functions, structs, classes, enums, traits, and constants into one sealed `FPT1` generation (`driver_frozen_provider_publish_hir_module_v1`), binds each importer's `HirModule.imports` onto a private `ImporterBindingOverlayV1` (`driver_frozen_provider_bind_importer_v1`), resolves ordinary lookups with zero body loads, and emits SDN deduplication metrics (`driver_frozen_provider_dedup_report_sdn_v1`).
+
+- **REQ-MEM-011 (Persistent read-only `MAP_SHARED` file views with `I7` C/Rust twins):**  
+  `src/runtime/runtime_file_view.c`, `src/compiler_rust/runtime/src/file_view.rs`, and `src/lib/nogc_sync_mut/io/read_only_file_view.spl` provide persistent read-only `MAP_SHARED` (`CreateFileMappingW`/`MapViewOfFile` on Win32) mapping handles (`rt_file_view_map_ro_open_v1`, `_size_v1`, `_read_slice_v1`, `_read_u32_le_v1`, `_close_v1`, `PersistentMappedFileViewV1`) allowing parent/worker processes to read validated immutable artifacts concurrently without duplicating heap buffers.

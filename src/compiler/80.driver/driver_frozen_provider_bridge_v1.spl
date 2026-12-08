@@ -1,0 +1,379 @@
+# Driver HirModule -> FrozenProviderStoreV1 & ImporterBindingOverlayV1 bridge (Carbon Phase 3B).
+#
+# Design: doc/05_design/compiler/memory/carbon_compiler_runner_memory_design_v1.md §3, §4
+# Plan:   doc/03_plan/compiler/memory/carbon_compiler_runner_memory_plan_2026-12-07.md (Phase 3)
+#
+# Extracts exported/public-surface declarations from a provider `HirModule`, seals
+# one compact `FPT1` artifact generation per provider, and projects each importer's
+# `HirModule.imports` onto a private `ImporterBindingOverlayV1` pointing by typed
+# `(artifact_id, provider_id, generation, table_kind, ordinal)` reference into the
+# single shared provider generation instead of replicating provider symbol tables.
+
+use std.common.crypto.sha256.{sha256_text}
+use std.common.text_bytes.{text_to_utf8_bytes}
+use compiler.hir.hir_types.{HirModule, HirImport, HirImportItem}
+use compiler.hir.hir_definitions.{HirFunction, HirStruct, HirClass, HirEnum, HirTrait, HirConst}
+use compiler.hir.frozen_provider_table_v1.{
+    FPT_DECL_FN, FPT_DECL_STRUCT, FPT_DECL_CLASS, FPT_DECL_ENUM,
+    FPT_DECL_TRAIT, FPT_DECL_CONST, FPT_DECL_EXTERN_FN,
+    ProviderDeclInputV1, ProviderDeclRefV1,
+    FrozenProviderBuilderV1, FrozenProviderArtifactV1,
+    ImporterBindingOverlayV1, FrozenProviderStoreV1,
+    frozen_provider_builder_new_v1, frozen_provider_builder_add_v1,
+    frozen_provider_seal_v1, frozen_provider_publish_v1,
+    frozen_provider_overlay_new_v1, frozen_provider_overlay_bind_v1,
+    frozen_provider_decl_ref_v1
+}
+
+# reason: publish result carries ok/error status, artifact metrics, and updated provider store
+@allow(primitive_api)
+pub struct DriverProviderPublishResultV1:
+    ok: bool
+    error: text
+    store: FrozenProviderStoreV1
+    artifact: FrozenProviderArtifactV1
+    provider_row_count: i64
+
+# reason: importer bind result tracks bound/unresolved declaration counts alongside overlay
+@allow(primitive_api)
+pub struct DriverImporterBindResultV1:
+    ok: bool
+    error: text
+    overlay: ImporterBindingOverlayV1
+    bound_count: i64
+    unresolved_count: i64
+
+# reason: dedup summary metrics compare shared provider rows against replicated import tables
+@allow(primitive_api)
+pub struct DriverProviderDedupStatsV1:
+    provider_count: i64
+    provider_decl_rows: i64
+    importer_count: i64
+    overlay_bindings: i64
+    replicated_rows_avoided: i64
+    provider_bytes: i64
+
+fn _dfp_empty_artifact() -> FrozenProviderArtifactV1:
+    FrozenProviderArtifactV1(
+        artifact_id: "",
+        provider_id: "",
+        generation: 0,
+        variant_digest: "",
+        content_digest: "",
+        encoded_bytes: [],
+        string_pool_offset: 0,
+        string_pool_len: 0,
+        body_section_offset: 0,
+        body_section_len: 0,
+        rows: [],
+        name_to_ordinal: {},
+        backing_path: ""
+    )
+
+fn _dfp_sort_texts(xs: [text]) -> [text]:
+    var out = xs
+    var i = 1
+    while i < out.len():
+        val key = out[i]
+        var j = i - 1
+        while j >= 0 and out[j] > key:
+            out[j + 1] = out[j]
+            j = j - 1
+        out[j + 1] = key
+        i = i + 1
+    out
+
+fn _dfp_exports_set(module: HirModule) -> Dict<text, bool>:
+    var exp: Dict<text, bool> = {}
+    for name in module.exports:
+        exp[name] = true
+    exp
+
+fn _dfp_is_exported(name: text, explicit_public: bool, exp_set: Dict<text, bool>) -> bool:
+    explicit_public or exp_set.contains_key(name)
+
+fn _dfp_make_decl_input(
+    provider_id: text,
+    name: text,
+    kind: i64,
+    is_public: bool,
+    is_inline: bool,
+    meta: text,
+    inline_bytes: [u8]
+) -> ProviderDeclInputV1:
+    val sig_d = sha256_text(provider_id + "|sig|" + kind.to_text() + "|" + name + "|" + meta)
+    val abi_d = sha256_text(provider_id + "|abi|" + kind.to_text() + "|" + name + "|" + is_public.to_text())
+    val body_d = if is_inline:
+        sha256_text(provider_id + "|inline|" + name + "|" + inline_bytes.len().to_text())
+    else:
+        ""
+    ProviderDeclInputV1(
+        name: name,
+        kind: kind,
+        is_public: is_public,
+        is_inline: is_inline,
+        signature_digest: sig_d,
+        abi_digest: abi_d,
+        body_digest: body_d,
+        inline_body_bytes: inline_bytes
+    )
+
+fn _dfp_fn_requires_inline_body(function: HirFunction) -> bool:
+    function.type_params.len() > 0 or function.is_const or
+        function.is_generic_template or function.func_attr.is_inline
+
+fn _dfp_collect_decls_from_hir(module: HirModule) -> [ProviderDeclInputV1]:
+    val exp_set = _dfp_exports_set(module)
+    var decls: [ProviderDeclInputV1] = []
+    var seen: Dict<text, bool> = {}
+
+    var fn_names: [text] = []
+    var fn_by_name: Dict<text, HirFunction> = {}
+    for fn_key in module.functions.keys():
+        val fn_val: HirFunction = module.functions[fn_key]
+        if fn_val.name != "" and not fn_by_name.contains_key(fn_val.name):
+            fn_by_name[fn_val.name] = fn_val
+            fn_names.push(fn_val.name)
+    for name in _dfp_sort_texts(fn_names):
+        val fn_val = fn_by_name[name]
+        if not seen.contains_key(name):
+            seen[name] = true
+            val kind = if fn_val.is_extern: FPT_DECL_EXTERN_FN else: FPT_DECL_FN
+            val is_inline = (not fn_val.is_extern) and _dfp_fn_requires_inline_body(fn_val)
+            val meta = "params=" + fn_val.params.len().to_text() + ";const=" + fn_val.is_const.to_text()
+            val inline_bytes = if is_inline:
+                text_to_utf8_bytes("hir_inline:" + module.name + "::" + name + ";" + meta)
+            else:
+                []
+            decls.push(_dfp_make_decl_input(
+                module.name, name, kind,
+                _dfp_is_exported(name, fn_val.is_public, exp_set),
+                is_inline, meta, inline_bytes
+            ))
+
+    var st_names: [text] = []
+    var st_by_name: Dict<text, HirStruct> = {}
+    for st_key in module.structs.keys():
+        val st_val: HirStruct = module.structs[st_key]
+        if st_val.name != "" and not st_by_name.contains_key(st_val.name):
+            st_by_name[st_val.name] = st_val
+            st_names.push(st_val.name)
+    for name in _dfp_sort_texts(st_names):
+        val st_val = st_by_name[name]
+        if not seen.contains_key(name):
+            seen[name] = true
+            val meta = "fields=" + st_val.fields.len().to_text() + ";tparams=" + st_val.type_params.len().to_text()
+            decls.push(_dfp_make_decl_input(
+                module.name, name, FPT_DECL_STRUCT,
+                _dfp_is_exported(name, st_val.is_public, exp_set),
+                false, meta, []
+            ))
+
+    var cl_names: [text] = []
+    var cl_by_name: Dict<text, HirClass> = {}
+    for cl_key in module.classes.keys():
+        val cl_val: HirClass = module.classes[cl_key]
+        if cl_val.name != "" and not cl_by_name.contains_key(cl_val.name):
+            cl_by_name[cl_val.name] = cl_val
+            cl_names.push(cl_val.name)
+    for name in _dfp_sort_texts(cl_names):
+        val cl_val = cl_by_name[name]
+        if not seen.contains_key(name):
+            seen[name] = true
+            val meta = "fields=" + cl_val.fields.len().to_text() + ";methods=" + cl_val.methods.keys().len().to_text()
+            decls.push(_dfp_make_decl_input(
+                module.name, name, FPT_DECL_CLASS,
+                _dfp_is_exported(name, cl_val.is_public, exp_set),
+                false, meta, []
+            ))
+
+    var en_names: [text] = []
+    var en_by_name: Dict<text, HirEnum> = {}
+    for en_key in module.enums.keys():
+        val en_val: HirEnum = module.enums[en_key]
+        if en_val.name != "" and not en_by_name.contains_key(en_val.name):
+            en_by_name[en_val.name] = en_val
+            en_names.push(en_val.name)
+    for name in _dfp_sort_texts(en_names):
+        val en_val = en_by_name[name]
+        if not seen.contains_key(name):
+            seen[name] = true
+            val meta = "variants=" + en_val.variants.len().to_text()
+            decls.push(_dfp_make_decl_input(
+                module.name, name, FPT_DECL_ENUM,
+                _dfp_is_exported(name, en_val.is_public, exp_set),
+                false, meta, []
+            ))
+
+    var tr_names: [text] = []
+    var tr_by_name: Dict<text, HirTrait> = {}
+    for tr_key in module.traits.keys():
+        val tr_val: HirTrait = module.traits[tr_key]
+        if tr_val.name != "" and not tr_by_name.contains_key(tr_val.name):
+            tr_by_name[tr_val.name] = tr_val
+            tr_names.push(tr_val.name)
+    for name in _dfp_sort_texts(tr_names):
+        val tr_val = tr_by_name[name]
+        if not seen.contains_key(name):
+            seen[name] = true
+            val meta = "methods=" + tr_val.methods.len().to_text() + ";defaults=" + tr_val.defaults.len().to_text()
+            decls.push(_dfp_make_decl_input(
+                module.name, name, FPT_DECL_TRAIT,
+                _dfp_is_exported(name, tr_val.is_public, exp_set),
+                false, meta, []
+            ))
+
+    var co_names: [text] = []
+    var co_by_name: Dict<text, HirConst> = {}
+    for co_key in module.constants.keys():
+        val co_val: HirConst = module.constants[co_key]
+        if co_val.name != "" and not co_by_name.contains_key(co_val.name):
+            co_by_name[co_val.name] = co_val
+            co_names.push(co_val.name)
+    for name in _dfp_sort_texts(co_names):
+        val co_val = co_by_name[name]
+        if not seen.contains_key(name):
+            seen[name] = true
+            val meta = "mut=" + co_val.is_mutable.to_text()
+            decls.push(_dfp_make_decl_input(
+                module.name, name, FPT_DECL_CONST,
+                _dfp_is_exported(name, co_val.is_public, exp_set),
+                false, meta, []
+            ))
+
+    decls
+
+# Publish one provider HirModule as a sealed FPT1 generation inside `store`.
+# reason: generation selects explicit monotonic revision for this provider table
+@allow(primitive_api)
+pub fn driver_frozen_provider_publish_hir_module_v1(
+    store: FrozenProviderStoreV1,
+    module: HirModule,
+    variant_digest: text,
+    generation: i64
+) -> DriverProviderPublishResultV1:
+    if module.name == "":
+        return DriverProviderPublishResultV1(
+            ok: false, error: "provider-module-name-empty",
+            store: store, artifact: _dfp_empty_artifact(), provider_row_count: 0
+        )
+    var builder = frozen_provider_builder_new_v1(module.name, variant_digest)
+    val decls = _dfp_collect_decls_from_hir(module)
+    for decl in decls:
+        val added = frozen_provider_builder_add_v1(builder, decl)
+        if added.is_err():
+            return DriverProviderPublishResultV1(
+                ok: false, error: added.unwrap_err(),
+                store: store, artifact: _dfp_empty_artifact(), provider_row_count: 0
+            )
+        builder = added.unwrap()
+    val sealed_r = frozen_provider_seal_v1(builder, generation)
+    if sealed_r.is_err():
+        return DriverProviderPublishResultV1(
+            ok: false, error: sealed_r.unwrap_err(),
+            store: store, artifact: _dfp_empty_artifact(), provider_row_count: 0
+        )
+    val art = sealed_r.unwrap()
+    val next_store = frozen_provider_publish_v1(store, art)
+    DriverProviderPublishResultV1(
+        ok: true,
+        error: "",
+        store: next_store,
+        artifact: art,
+        provider_row_count: art.rows.len()
+    )
+
+# Project an importer's `HirModule.imports` onto a lightweight `ImporterBindingOverlayV1`
+# borrowing declarations from `store`'s single shared provider generations.
+pub fn driver_frozen_provider_bind_importer_v1(
+    store: FrozenProviderStoreV1,
+    importer_module: HirModule
+) -> DriverImporterBindResultV1:
+    if importer_module.name == "":
+        return DriverImporterBindResultV1(
+            ok: false, error: "importer-module-name-empty",
+            overlay: frozen_provider_overlay_new_v1(""),
+            bound_count: 0, unresolved_count: 0
+        )
+    var overlay = frozen_provider_overlay_new_v1(importer_module.name)
+    var bound_count: i64 = 0
+    var unresolved_count: i64 = 0
+
+    for imp in importer_module.imports:
+        if not store.latest_generation.contains_key(imp.module_path):
+            unresolved_count = unresolved_count + imp.items.len()
+        else:
+            val gen = store.latest_generation[imp.module_path]
+            val art_key = imp.module_path + "@" + gen.to_text()
+            if not store.artifacts.contains_key(art_key):
+                unresolved_count = unresolved_count + imp.items.len()
+            else:
+                val art = store.artifacts[art_key]
+                val span_label = imp.span.file + ":" + imp.span.line.to_text()
+                for item in imp.items:
+                    val ref_r = frozen_provider_decl_ref_v1(art, item.name)
+                    if ref_r.is_err():
+                        unresolved_count = unresolved_count + 1
+                    else:
+                        val dref = ref_r.unwrap()
+                        val local_name = item.alias ?? item.name
+                        val uses_inline = (art.rows[dref.ordinal].flags & 2) != 0
+                        overlay = frozen_provider_overlay_bind_v1(
+                            overlay, local_name, dref, false, span_label, uses_inline
+                        )
+                        bound_count = bound_count + 1
+
+    DriverImporterBindResultV1(
+        ok: true,
+        error: "",
+        overlay: overlay,
+        bound_count: bound_count,
+        unresolved_count: unresolved_count
+    )
+
+pub fn driver_frozen_provider_dedup_stats_v1(
+    store: FrozenProviderStoreV1,
+    overlays: [ImporterBindingOverlayV1]
+) -> DriverProviderDedupStatsV1:
+    var provider_count: i64 = 0
+    var provider_decl_rows: i64 = 0
+    var provider_bytes: i64 = 0
+    for prov_id in store.latest_generation.keys():
+        val gen = store.latest_generation[prov_id]
+        val art_key = prov_id + "@" + gen.to_text()
+        if store.artifacts.contains_key(art_key):
+            val art = store.artifacts[art_key]
+            provider_count = provider_count + 1
+            provider_decl_rows = provider_decl_rows + art.rows.len()
+            provider_bytes = provider_bytes + art.encoded_bytes.len()
+
+    var overlay_bindings: i64 = 0
+    for ov in overlays:
+        overlay_bindings = overlay_bindings + ov.binding_order.len()
+
+    val importer_count = overlays.len()
+    val avoided = if importer_count > 1 and provider_decl_rows > 0:
+        (importer_count - 1) * provider_decl_rows
+    else:
+        0
+
+    DriverProviderDedupStatsV1(
+        provider_count: provider_count,
+        provider_decl_rows: provider_decl_rows,
+        importer_count: importer_count,
+        overlay_bindings: overlay_bindings,
+        replicated_rows_avoided: avoided,
+        provider_bytes: provider_bytes
+    )
+
+pub fn driver_frozen_provider_dedup_report_sdn_v1(stats: DriverProviderDedupStatsV1) -> text:
+    var lines: [text] = [
+        "driver_frozen_provider_dedup:",
+        "  provider_count: " + stats.provider_count.to_text(),
+        "  provider_decl_rows: " + stats.provider_decl_rows.to_text(),
+        "  importer_count: " + stats.importer_count.to_text(),
+        "  overlay_bindings: " + stats.overlay_bindings.to_text(),
+        "  replicated_rows_avoided: " + stats.replicated_rows_avoided.to_text(),
+        "  provider_bytes: " + stats.provider_bytes.to_text()
+    ]
+    lines.join("\n")

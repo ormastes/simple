@@ -273,6 +273,92 @@ fn read_only_file_view_close_descriptor_v1(descriptor: i64):
     unsafe(capabilities: [ffi]):
         _ = rt_file_view_close_v1(descriptor)
 
+@allow(primitive_api) # reason: FFI descriptor handle and mapped byte length for shared MAP_SHARED read-only file views
+pub class PersistentMappedFileViewV1:
+    map_handle: i64
+    size: i64
+    open: bool
+
+@allow(primitive_api) # reason: POSIX/Win32 shared read-only mapping boundary returns a descriptor-backed view
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in read_only_file_view_map_ro_open_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+pub fn read_only_file_view_map_ro_open_v1(
+    snapshot_root: text,
+    path: text
+) -> Result<PersistentMappedFileViewV1, ReadOnlyFileViewErrorV1>:
+    var descriptor: i64 = -1
+    unsafe(capabilities: [ffi]):
+        descriptor = rt_file_view_open_beneath_no_follow_v1(snapshot_root, path)
+    if descriptor == -2:
+        return Err(ReadOnlyFileViewErrorV1.path_outside_snapshot)
+    if descriptor == -3:
+        return Err(ReadOnlyFileViewErrorV1.symlink_or_non_regular)
+    if descriptor < 0:
+        return Err(ReadOnlyFileViewErrorV1.open_failed)
+    var map_handle: i64 = -1
+    unsafe(capabilities: [ffi]):
+        map_handle = rt_file_view_map_ro_open_v1(descriptor)
+        _ = rt_file_view_close_v1(descriptor)
+    if map_handle < 0:
+        return Err(ReadOnlyFileViewErrorV1.mapping_failed)
+    var size: i64 = -1
+    unsafe(capabilities: [ffi]):
+        size = rt_file_view_map_ro_size_v1(map_handle)
+    if size < 0:
+        unsafe(capabilities: [ffi]):
+            _ = rt_file_view_map_ro_close_v1(map_handle)
+        return Err(ReadOnlyFileViewErrorV1.mapping_failed)
+    Ok(PersistentMappedFileViewV1(map_handle: map_handle, size: size, open: true))
+
+@allow(primitive_api) # reason: raw byte length query on persistent mapped file view
+pub fn read_only_file_view_map_ro_size_v1(view: PersistentMappedFileViewV1) -> i64:
+    if not view.open or view.map_handle < 0:
+        return -1
+    view.size
+
+@allow(primitive_api) # reason: raw offset/length slice copy from persistent MAP_SHARED file view
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in read_only_file_view_map_ro_read_slice_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+pub fn read_only_file_view_map_ro_read_slice_v1(
+    view: PersistentMappedFileViewV1,
+    offset: u64,
+    length: u64
+) -> Result<[u8], ReadOnlyFileViewErrorV1>:
+    if not view.open or view.map_handle < 0:
+        return Err(ReadOnlyFileViewErrorV1.closed)
+    var slice: [u8]? = None
+    unsafe(capabilities: [ffi]):
+        slice = rt_file_view_map_ro_read_slice_v1(view.map_handle, offset, length)
+    if not slice.is_some():
+        return Err(ReadOnlyFileViewErrorV1.invalid_range)
+    if slice!.len().to_u64() != length:
+        return Err(ReadOnlyFileViewErrorV1.short_read)
+    Ok(slice!)
+
+@allow(primitive_api) # reason: raw byte offset little-endian u32 read from persistent MAP_SHARED file view
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in read_only_file_view_map_ro_read_u32_le_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+pub fn read_only_file_view_map_ro_read_u32_le_v1(
+    view: PersistentMappedFileViewV1,
+    offset: u64
+) -> Result<i64, ReadOnlyFileViewErrorV1>:
+    if not view.open or view.map_handle < 0:
+        return Err(ReadOnlyFileViewErrorV1.closed)
+    var val_i64: i64 = -1
+    unsafe(capabilities: [ffi]):
+        val_i64 = rt_file_view_map_ro_read_u32_le_v1(view.map_handle, offset)
+    if val_i64 < 0:
+        return Err(ReadOnlyFileViewErrorV1.invalid_range)
+    Ok(val_i64)
+
+@allow(primitive_api) # reason: explicit boolean close result on persistent mapped file view
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in read_only_file_view_map_ro_close_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+pub fn read_only_file_view_map_ro_close_v1(view: PersistentMappedFileViewV1) -> bool:
+    if not view.open or view.map_handle < 0:
+        return false
+    var closed = false
+    unsafe(capabilities: [ffi]):
+        closed = rt_file_view_map_ro_close_v1(view.map_handle)
+    view.open = false
+    closed
+
 @unsafe(reason: "open a regular file beneath an admitted immutable snapshot without following links; contract: 0 means the operation failed", capabilities: [ffi])
 extern fn rt_file_view_open_beneath_no_follow_v1(snapshot_root: text, path: text) -> i64
 @unsafe(reason: "query whether the pinned descriptor supports stable read-only mapping; contract: false means the operation failed or the handle is invalid", capabilities: [ffi])
@@ -284,11 +370,25 @@ extern fn rt_file_view_prefetch_v1(descriptor: i64, offset: u64, length: u64) ->
 @unsafe(reason: "consume a pinned read-only file descriptor; contract: false means the operation failed or the handle is invalid", capabilities: [ffi])
 extern fn rt_file_view_close_v1(descriptor: i64) -> bool
 
+@unsafe(reason: "create a persistent mmap MAP_SHARED read-only mapping from an admitted descriptor; negative return indicates error", capabilities: [ffi])
+extern fn rt_file_view_map_ro_open_v1(descriptor: i64) -> i64
+@unsafe(reason: "query mapped byte size of persistent MAP_SHARED view handle; -1 indicates invalid/closed handle", capabilities: [ffi])
+extern fn rt_file_view_map_ro_size_v1(handle: i64) -> i64
+@unsafe(reason: "read bounded byte slice directly from persistent MAP_SHARED mapping; nil indicates out-of-range or closed handle", capabilities: [ffi])
+extern fn rt_file_view_map_ro_read_slice_v1(handle: i64, offset: u64, length: u64) -> [u8]?
+@unsafe(reason: "read little-endian u32 directly from persistent MAP_SHARED mapping; -1 indicates out-of-range or closed handle", capabilities: [ffi])
+extern fn rt_file_view_map_ro_read_u32_le_v1(handle: i64, offset: u64) -> i64
+@unsafe(reason: "munmap and close persistent MAP_SHARED mapping handle; false indicates invalid or already-closed handle", capabilities: [ffi])
+extern fn rt_file_view_map_ro_close_v1(handle: i64) -> bool
+
 export FILE_VIEW_DEFAULT_ADDRESS_SPACE_BUDGET_V1
-export ReadOnlyFileViewErrorV1, FileViewSliceV1, ReadOnlyFileViewV1
+export ReadOnlyFileViewErrorV1, FileViewSliceV1, ReadOnlyFileViewV1, PersistentMappedFileViewV1
 export read_only_file_view_open_v1, read_only_file_view_adopt_descriptor_v1
 export read_only_file_view_read_async_v1
 export read_only_file_view_read_v1, read_only_file_view_prefetch_async_v1
 export read_only_file_view_close_v1
+export read_only_file_view_map_ro_open_v1, read_only_file_view_map_ro_size_v1
+export read_only_file_view_map_ro_read_slice_v1, read_only_file_view_map_ro_read_u32_le_v1
+export read_only_file_view_map_ro_close_v1
 
 export read_only_file_view_read_beneath_bounded_v1

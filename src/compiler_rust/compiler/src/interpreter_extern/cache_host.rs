@@ -136,6 +136,11 @@ const SUPPORTED: &[&str] = &[
     "rt_file_view_inode_v1",
     "rt_file_view_size_v1",
     "rt_file_view_close_v1",
+    "rt_file_view_map_ro_open_v1",
+    "rt_file_view_map_ro_size_v1",
+    "rt_file_view_map_ro_read_slice_v1",
+    "rt_file_view_map_ro_read_u32_le_v1",
+    "rt_file_view_map_ro_close_v1",
 ];
 
 pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, CompileError> {
@@ -386,6 +391,31 @@ pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, CompileError> {
             "rt_file_view_close_v1" => {
                 arity(n, a, 1)?;
                 return Ok(Value::Bool(view::rt_file_view_close_v1(int(n, a, 0)?) != 0));
+            }
+            "rt_file_view_map_ro_open_v1" => {
+                arity(n, a, 1)?;
+                view::rt_file_view_map_ro_open_v1(int(n, a, 0)?)
+            }
+            "rt_file_view_map_ro_size_v1" => {
+                arity(n, a, 1)?;
+                view::rt_file_view_map_ro_size_v1(int(n, a, 0)?)
+            }
+            "rt_file_view_map_ro_read_slice_v1" => {
+                arity(n, a, 3)?;
+                let raw = view::rt_file_view_map_ro_read_slice_v1(
+                    int(n, a, 0)?,
+                    int(n, a, 1)? as u64,
+                    int(n, a, 2)? as u64,
+                );
+                return Ok(runtime_bytes_or_nil(raw));
+            }
+            "rt_file_view_map_ro_read_u32_le_v1" => {
+                arity(n, a, 2)?;
+                view::rt_file_view_map_ro_read_u32_le_v1(int(n, a, 0)?, int(n, a, 1)? as u64)
+            }
+            "rt_file_view_map_ro_close_v1" => {
+                arity(n, a, 1)?;
+                return Ok(Value::Bool(view::rt_file_view_map_ro_close_v1(int(n, a, 0)?) != 0));
             }
             _ => return Err(super::common::unknown_function(name)),
         }

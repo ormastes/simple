@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 3 | 3 | 0 | 0 |
+| 4 | 4 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -19,11 +19,11 @@ Coordinates shared frozen provider tables (`FrozenProviderStoreV1`), file-backed
 |-------|-------|
 | Category | Application / Compiler |
 | Status | Active |
-| Requirements | `doc/02_requirements/feature/carbon_compiler_buildrunner_shared_memory.md` (`REQ-MEM-001`..`REQ-MEM-008`) |
+| Requirements | `doc/02_requirements/feature/carbon_compiler_buildrunner_shared_memory.md` (`REQ-MEM-001`..`REQ-MEM-011`) |
 | Plan | `doc/03_plan/sys_test/carbon_compiler_buildrunner_shared_memory.md` |
 | Design | `doc/05_design/compiler/memory/carbon_compiler_runner_memory_design_v1.md` |
 | Source | `test/03_system/app/buildrunner/feature/carbon_shared_memory_efficiency_spec.spl` |
-| Updated | 2026-12-07 |
+| Updated | 2026-12-08 |
 
 ## Scenarios & Verified Contracts
 
@@ -38,6 +38,10 @@ Coordinates shared frozen provider tables (`FrozenProviderStoreV1`), file-backed
    - Per-batch counters track live/peak/reclaimed MIR bytes and flush cleanly (`live_mir_modules == 0`, `modules_reclaimed == 1`).
    - Cached empty AOP match (`execution(trace_*)`) misses when generated join point `jp_gen` changes the directory facts witness.
    - `SmfObjectSpoolV1` adapts to `OBJ_BACKING_PINNED_FILE_RANGE` with `payload_writes_on_hit == 0`, disk reserve exhaustion returns `Err("disk-reserve-exhausted")`, `ObjectHandoffQueueV1` preserves link order `[late.o, unit.cached]`, and `ObjectWindowSessionV1` drops `live_window_bytes` to `0` after header indexing while serving bounded slice rereads.
+4. **Parse-Session Ownership, Driver HIR->FPT1 Bridge & Persistent `MAP_SHARED` File View (`REQ-MEM-009`, `REQ-MEM-010`, `REQ-MEM-011`)**
+   - `ParseSessionRegistryV1` (`parse_session_owner_v1.spl`) with separated thin live adapter (`parse_session_live_port_v1.spl`) saves per-task flat-AST pool snapshots on yield, clears suspended snapshot payloads on resume (`blob_bytes == 0` single physical backing), and blocks foreign task resets (`blocked_foreign_resets`).
+   - `driver_frozen_provider_publish_hir_module_v1` and `driver_frozen_provider_bind_importer_v1` (`driver_frozen_provider_bridge_v1.spl`) project `HirModule` declarations into one sealed `FPT1` generation, bind 16 distinct importer overlays with zero ordinary body loads, and report SDN dedup telemetry (`replicated_rows_avoided`).
+   - `PersistentMappedFileViewV1` (`read_only_file_view.spl`) backed by `rt_file_view_map_ro_*_v1` in C (`src/runtime/runtime_file_view.c`) and Rust (`src/compiler_rust/runtime/src/file_view.rs`, `I7` parity) maps immutable files read-only via `MAP_SHARED` (`CreateFileMappingW`/`MapViewOfFile` on Win32) and closes the source descriptor immediately for zero fd leaks.
 
 ## Recovery and Troubleshooting
 
@@ -52,5 +56,16 @@ Coordinates shared frozen provider tables (`FrozenProviderStoreV1`), file-backed
   - **AOP Negative Match:** `AOP_OK matched_id=jp2`
   - **Cut 3:** `CUT3_OK ordered=2 window_peak=64 backpressure_pauses=1` (`SmfObjectSpoolV1` zero-write hits, disk-reserve/cancel recovery, `ObjectWindowSessionV1` `live_window_bytes=0` and byte-exact slice reread, Carbon `FiberSchedV1` backpressure)
   - **BuildRunner Shared Memory:** `BUILDRUNNER_OK pinned=1 resident=371 post_pins=0` (normal + mid-pipeline cancellation pin cleanup + SDN receipt)
+
+### Phase 3 & 4 Verification Evidence (2026-12-08)
+
+- **Lane A (`verify_p3a_bin`, pure-Simple Stage 2 `native-build --threads 8`, 2 linked objects):** **PASS** (exit 0)
+  - Output: `PHASE3A_OK yield_saves=2 resume_restores=1 blocked_foreign_resets=1` (verifies single-backing snapshot clear `blob_bytes == 0` on resume and foreign-reset rejection).
+- **Lane C (`LANE_C_ALL_PASS`, C selfcheck + Rust metadata + static guards + 4 `.smf` compiles):** **PASS** (exit 0)
+  - `sh scripts/check/check-runtime-file-view.shs`: `rt_file_view_selfcheck: PASS` (persistent `MAP_SHARED` `FPT1` magic/slice/u32_le/bounds, closed-fd persistence, stale-handle rejection, 0-byte & >64KB cases, POSIX `fork()` + `waitpid()` cross-process test).
+  - `rustc --edition 2021 --emit=metadata --crate-type lib src/compiler_rust/runtime/src/file_view.rs`: **PASS** (`RUST_FILE_VIEW_META_OK`). Note: offline `cargo test --offline -p simple-runtime --test file_view_capability` could not execute due to uncached `anes v0.1.6`; verified instead via `rustc --emit=metadata`, `sh scripts/check/check-rt-dual-implementation-ratchet.shs` (`0` new single-lane `rt_file_view_map_ro_*_v1` symbols), and C `fork()` selfcheck.
+  - `sh scripts/audit/direct-env-runtime-guard.shs --working`: `STATUS: PASS direct-env-runtime-guard`.
+  - `find doc/06_spec -name '*_spec.spl' | wc -l`: `SPEC_SPL_COUNT=0`.
+  - Stage 2 `compile --format=smf` on `read_only_file_view.spl`, `parse_session_owner_v1.spl`, `parse_session_live_port_v1.spl`, and `driver_frozen_provider_bridge_v1.spl`: all **PASS** (`LANE_C_ALL_PASS`).
 
 </details>

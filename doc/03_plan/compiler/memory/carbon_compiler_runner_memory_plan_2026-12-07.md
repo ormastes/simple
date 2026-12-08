@@ -23,11 +23,15 @@
    - Add [shared_memory_session_v1.spl](../../../../src/app/buildrunner/shared_memory_session_v1.spl) (`BuildRunnerSharedMemorySessionV1`) to pin shared frozen provider generations once per build ID across `compiler_service_execute_pipelined_v1`, fail-closed rollback on missing providers, unconditional pin/eviction cleanup on completion or cancellation, and SDN telemetry receipts.
    - Add SPipe requirements ([carbon_compiler_buildrunner_shared_memory.md](../../../02_requirements/feature/carbon_compiler_buildrunner_shared_memory.md)), system test plan ([carbon_compiler_buildrunner_shared_memory.md](../../sys_test/carbon_compiler_buildrunner_shared_memory.md)), executable system spec ([carbon_shared_memory_efficiency_spec.spl](../../../../test/03_system/app/buildrunner/feature/carbon_shared_memory_efficiency_spec.spl)), unit specs under `test/01_unit/compiler/memory/`, and SPipe manual ([carbon_shared_memory_efficiency_spec.md](../../../06_spec/03_system/app/buildrunner/feature/carbon_shared_memory_efficiency_spec.md)).
 
-### Phases 2–6 — Subsequent Follow-On Cuts (Out of Scope for Cut 1)
+### Phases 3–4 — Parse-Session Ownership, Driver HIR Bridge & RO `MAP_SHARED` (Current Cut)
+
+- **Phase 3A (`src/compiler/10.frontend/parse_session_owner_v1.spl`):** **Implemented.** Places flat AST module-global pool snapshots (`flat_pools_dump_all`, `flat_pools_restore_all`, `reset_all_pools`) behind explicit task ownership (`ParseSessionRegistryV1`), blocking foreign resets and preserving per-task snapshots across yield/resume.
+- **Phase 3B (`src/compiler/80.driver/driver_frozen_provider_bridge_v1.spl`):** **Implemented.** Bridges real `HirModule` declarations and `HirModule.imports` directly into `FrozenProviderStoreV1` (`FPT1`) and private `ImporterBindingOverlayV1` tables with SDN dedup accounting (`replicated_rows_avoided`).
+- **Phase 4 (`src/runtime/runtime_file_view.c`, `src/compiler_rust/runtime/src/file_view.rs`, `src/lib/nogc_sync_mut/io/read_only_file_view.spl`):** **Implemented.** Adds persistent read-only `MAP_SHARED` (`CreateFileMappingW`/`MapViewOfFile` on Win32) mapping primitives (`rt_file_view_map_ro_open_v1`, `_size_v1`, `_read_slice_v1`, `_read_u32_le_v1`, `_close_v1`), passing `I7` C/Rust dual-implementation parity, C `fork()` selfcheck, and `PersistentMappedFileViewV1` wrapper tests.
+
+### Phases 2, 5–6 — Remaining Bootstrap & Linker Integration Cuts
 
 - **Phase 2:** Qualify full Stage-3 bootstrap with `SIMPLE_BATCH_MIR_RECLAIM=1` enabled by default once cross-module tag-0 aliases are verified clean; enable `SIMPLE_BUILD_SESSION_END=1` end-to-end.
-- **Phase 3:** Migrate flat AST module-global pools behind explicit parse-session task owners (`src/compiler/10.frontend/`) and integrate provider lookups directly into driver HIR/TLDR resolution.
-- **Phase 4:** Add persistent RO `MAP_SHARED` file-view handle in `src/runtime/runtime_file_view.c` + Rust twin (`src/compiler_rust/runtime/src/value/`) passing `check-rt-dual-implementation-ratchet.shs` (`I7`).
 - **Phase 5:** Wire qualified embedded buffer-capable linker transport alongside external path recipes, maintaining `<500 ms` Carbon warm-library gate and `≤6 GiB` 260-module closure target on a matched runtime.
 - **Phase 6:** ThinLTO / full LTO bitcode handoff integration and full `peer-qualification-v2` SDN matrix run.
 

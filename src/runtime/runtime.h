@@ -662,6 +662,11 @@ int64_t  rt_file_view_device_v1(int64_t handle);
 int64_t  rt_file_view_inode_v1(int64_t handle);
 int64_t  rt_file_view_size_v1(int64_t handle);
 int8_t   rt_file_view_close_v1(int64_t handle);
+int64_t  rt_file_view_map_ro_open_v1(int64_t handle);
+int64_t  rt_file_view_map_ro_size_v1(int64_t map_handle);
+int64_t  rt_file_view_map_ro_read_slice_v1(int64_t map_handle, uint64_t offset, uint64_t length);
+int64_t  rt_file_view_map_ro_read_u32_le_v1(int64_t map_handle, uint64_t offset);
+int8_t   rt_file_view_map_ro_close_v1(int64_t map_handle);
 int64_t  rt_pinned_archive_open_beneath_v1(int64_t root, int64_t path);
 int64_t  rt_pinned_archive_device_v1(int64_t handle);
 int64_t  rt_pinned_archive_inode_v1(int64_t handle);
@@ -2047,6 +2052,12 @@ int64_t     rt_file_view_pread_exact_v1(int64_t descriptor, uint64_t offset,
 int64_t     rt_file_view_device_v1(int64_t descriptor);
 int64_t     rt_file_view_inode_v1(int64_t descriptor);
 int64_t     rt_file_view_size_v1(int64_t descriptor);
+int64_t     rt_file_view_map_ro_open_v1(int64_t descriptor);
+int64_t     rt_file_view_map_ro_size_v1(int64_t map_handle);
+int64_t     rt_file_view_map_ro_read_slice_v1(int64_t map_handle, uint64_t offset,
+                                              uint64_t length);
+int64_t     rt_file_view_map_ro_read_u32_le_v1(int64_t map_handle, uint64_t offset);
+int8_t      rt_file_view_map_ro_close_v1(int64_t map_handle);
 int64_t     rt_pinned_archive_open_beneath_v1(int64_t root_value,
                                                int64_t path_value);
 int64_t     rt_pinned_archive_device_v1(int64_t descriptor);
