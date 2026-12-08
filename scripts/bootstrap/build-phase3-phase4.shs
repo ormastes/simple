@@ -28,7 +28,7 @@ FILE_WORKER_BATCH="${SIMPLE_FILE_WORKER_BATCH:-64}"
 LINK_MODE="${SIMPLE_P3_LINK_MODE:-one-binary}"
 P4_LINK_MODE="${SIMPLE_P4_LINK_MODE:-one-binary}"
 P4_NEEDED_BACKENDS="${SIMPLE_P4_NEEDED_BACKENDS:-auto}"
-P4_COMPOSITION="${SIMPLE_P4_COMPOSITION:-auto}"
+P4_COMPOSITION="${SIMPLE_P4_COMPOSITION:-${SIMPLE_P3_COMPOSITION:-${SIMPLE_BOOTSTRAP_COMPOSITION:-auto}}}"
 P4_CLOSURE_BUDGET="${SIMPLE_P4_CLOSURE_BUDGET:-0}"
 P4_SLIM_ACCEPTANCE="${SIMPLE_P4_SLIM_ACCEPTANCE:-auto}"
 P4_STAGE5_TOOLS="${SIMPLE_P4_STAGE5_TOOLS:-all}"
@@ -74,8 +74,8 @@ Options:
                                  Phase 4 CLI link mode (DEFAULT: one-binary static link)
   --needed-backends=<auto|all|none|csv>
                                  Phase 4 backend dynlibs to build (DEFAULT: auto; alias: --p4-needed-backends)
-  --composition=default|core-host-slim
-                                 Phase 4 composition overlay (DEFAULT: default; core-host-slim uses src/compositions/core_host_slim without src/os)
+  --composition=auto|default|core-host-slim
+                                 Phase 3/4 composition overlay (DEFAULT: auto -> core-host-slim if present; uses src/compositions/core_host_slim without src/os)
   --closure-budget=<N>           Fail Phase 4 if measured source_closure exceeds N (0 disables, DEFAULT: 0)
   --with-slim-acceptance         Run scripts/check/check-slim-core-acceptance.shs after P4b (auto-enabled for core-host-slim)
   --no-slim-acceptance           Skip scripts/check/check-slim-core-acceptance.shs after P4b
@@ -284,8 +284,10 @@ run_selftest() {
   fi
   if [ -d src/compositions/core_host_slim ] && \
      { ! printf '%s\n' "$st_slim_dry" | grep -F 'CMD_P3A:' | grep -Fq -- 'src/compositions/core_host_slim' || \
-       ! printf '%s\n' "$st_slim_dry" | grep -F 'CMD_P3A:' | grep -Fq -- '--source src/os'; }; then
-    echo "SELFTEST FAIL (2h-c2): slim-core CMD_P3A must add core_host_slim and keep src/os" >&2
+       ! printf '%s\n' "$st_slim_dry" | grep -F 'CMD_P3B:' | grep -Fq -- 'src/compositions/core_host_slim' || \
+       printf '%s\n' "$st_slim_dry" | grep -F 'CMD_P3A:' | grep -Fq -- '--source src/os' || \
+       printf '%s\n' "$st_slim_dry" | grep -F 'CMD_P3B:' | grep -Fq -- '--source src/os'; }; then
+    echo "SELFTEST FAIL (2h-c2): slim-core CMD_P3A/CMD_P3B must add core_host_slim and omit src/os" >&2
     st_fails=$((st_fails + 1))
   fi
   if sh "$st_shs" --dry-run --composition=bogus --simulate-host=linux-x86_64 >/dev/null 2>&1 || \
@@ -306,6 +308,10 @@ run_selftest() {
       *"P4_COMPOSITION=default"*) ;;
       *) echo "SELFTEST FAIL (2h2-b): --composition=default opt-out not honoured" >&2; st_fails=$((st_fails + 1)) ;;
     esac
+    if ! printf '%s\n' "$st_opt_out" | grep -F 'CMD_P3A:' | grep -Fq -- '--source src/os'; then
+      echo "SELFTEST FAIL (2h2-c): --composition=default opt-out CMD_P3A must keep --source src/os" >&2
+      st_fails=$((st_fails + 1))
+    fi
   fi
 
   # 2h3. pure-Simple linker gate is ON by default (non-Windows), opt-out works; cranelift reaches P3/P4/Stage-5 builds
@@ -1002,13 +1008,23 @@ p4_require_k1_root() {
 }
 
 build_p3_sources_str() {
-  _bp3_out="$STAGE3_POLICY_SOURCE_ARGS"
-  if [ "$P4_COMPOSITION" = "core-host-slim" ] && [ -d "$SOURCE_ROOT/src/compositions/core_host_slim" ]; then
-    # P3 keeps src/os: main.spl's closure reaches os.* (e.g. app/cli/bootstrap_driver_provider_client_v1.spl)
-    # and core_host_slim provides no os.* modules, so only the slim root is added.
-    _bp3_out=$(printf '%s\n' "$_bp3_out" | sed -e 's#--source src/compiler#--source src/compositions/core_host_slim --source src/compiler#')
+  _bp3_comp="${P4_COMPOSITION:-auto}"
+  if [ "$_bp3_comp" = "auto" ]; then
+    if [ -d "${SOURCE_ROOT:-.}/src/compositions/core_host_slim" ]; then
+      _bp3_comp="core-host-slim"
+    else
+      _bp3_comp="default"
+    fi
   fi
-  printf '%s\n' "$_bp3_out"
+  if [ "$_bp3_comp" = "core-host-slim" ] && [ -d "${SOURCE_ROOT:-.}/src/compositions/core_host_slim" ]; then
+    _bp3_out="--source $STAGE3_POLICY_K1_ROOT --source src/compositions/cuda_disabled --source src/compositions/core_host_slim --source src/compositions/backends_host_only --source src/compiler --source src/app --source src/lib"
+    if [ "${SIMPLE_STAGE3_BUILD_EXTRA_DYNLIBS:-0}" = "1" ]; then
+      _bp3_out="$_bp3_out --source src/plugins"
+    fi
+    printf '%s\n' "$_bp3_out"
+    return 0
+  fi
+  printf '%s\n' "$STAGE3_POLICY_SOURCE_ARGS"
 }
 
 build_p4_sources_str() {

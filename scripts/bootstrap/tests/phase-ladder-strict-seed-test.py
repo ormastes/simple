@@ -35,6 +35,9 @@ def fixture(root, production, ambient, fail_seed):
 echo 'controlled resolver: no candidate' >&2
 exit 1
 """)
+    write_script(root / "scripts/check/check-bootstrap-preflight.shs", """#!/bin/sh
+exit 0
+""")
 
     fakebin = root / "fakebin"
     fakebin.mkdir()
@@ -314,10 +317,11 @@ def next_phase_os_root_contract(base):
     ordinary_roots = [
         "src/compositions/kernel_llvm_cranelift",
         "src/compositions/cuda_disabled",
-        "src/compiler", "src/app", "src/lib", "src/plugins",
+        "src/compositions/core_host_slim",
+        "src/compiler", "src/app", "src/lib",
     ]
     for platform, phase, extra_roots in (
-        (PLATFORM, 1, ["src/os"]),
+        (PLATFORM, 1, []),
         (PLATFORM, 2, []),
         ("windows-x86_64", 1, []),
     ):

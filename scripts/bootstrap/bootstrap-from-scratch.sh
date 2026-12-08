@@ -100,7 +100,7 @@ while [ "${bootstrap_argc}" -gt 0 ]; do
     --resume-managed-from-admitted|\
     --mode|--diagnostic-root|--diagnostic-child-compiler|--target|--arch|--jobs|--jobs-memory-policy|\
     --progress-interval|--invalidate-cache|--refresh-stage2-source-cache|\
-    --compile-mode|--win-config|--simulate-host)
+    --compile-mode|--win-config|--simulate-host|--composition)
       bootstrap_value_missing=1
       if [ "${bootstrap_argc}" -gt 0 ]; then
         case "$1" in -*) ;; *) bootstrap_value_missing=0 ;; esac
@@ -774,6 +774,8 @@ execution_profile="${SIMPLE_BOOTSTRAP_EXECUTION_PROFILE:-incremental}"
 bootstrap_strategy="${SIMPLE_BOOTSTRAP_STRATEGY:-normal}"
 bootstrap_mode="${SIMPLE_BOOTSTRAP_MODE:-dynload}"
 bootstrap_mode_explicit=0
+bootstrap_composition="${SIMPLE_BOOTSTRAP_COMPOSITION:-auto}"
+bootstrap_composition_explicit=0
 if [ -n "${SIMPLE_BOOTSTRAP_MODE:-}" ]; then
   bootstrap_mode_explicit=1
 fi
@@ -955,6 +957,17 @@ while [ "$#" -gt 0 ]; do
       if [ -z "${bootstrap_mode}" ]; then
         bootstrap_mode=dynload
       fi
+      ;;
+    --composition=*)
+      bootstrap_composition=${1#*=}
+      bootstrap_composition_explicit=1
+      case "${bootstrap_composition}" in
+        auto|default|core-host-slim) ;;
+        *)
+          echo "error: invalid --composition='${bootstrap_composition}' (expected auto, default, or core-host-slim)" >&2
+          exit 2
+          ;;
+      esac
       ;;
     --verbose)
       verbose=1
@@ -1184,6 +1197,9 @@ if [ "${path_check}" -eq 1 ]; then
   fi
   if [ -n "${simulate_host}" ]; then
     set -- "$@" --simulate-host="${simulate_host}"
+  fi
+  if [ "${bootstrap_composition_explicit}" -eq 1 ]; then
+    set -- "$@" --composition="${bootstrap_composition}"
   fi
   if [ "${force_from_seed}" -eq 0 ] && [ "${full_bootstrap}" -eq 0 ] && [ "${pc_has_phase3}" -eq 1 ]; then
     printf 'PATH_ACTION|script=bootstrap-from-scratch.sh|platform=%s|cpu=%s|win_config=%s|phase=init|step=detect-phase3-compiler|compile_mode=%s|link_mode=dynlib|xray=0|release=0|status=ALIVE\n' \
@@ -2318,7 +2334,7 @@ export SIMPLE_PLUGIN_MANIFEST_POLICY
 bootstrap_checkout_source_root() {
   bootstrap_checkout_relative=$1
   case "${bootstrap_checkout_relative}" in
-    src/plugins|src/compositions/cuda_static|src/compositions/cuda_dynamic|src/compositions/cuda_disabled) ;;
+    src/plugins|src/compositions/core_host_slim|src/compositions/cuda_static|src/compositions/cuda_dynamic|src/compositions/cuda_disabled) ;;
     *) echo 'error: unsupported canonical checkout source root' >&2; return 1 ;;
   esac
   bootstrap_checkout_expected="${repo_root}/${bootstrap_checkout_relative}"
@@ -2330,6 +2346,36 @@ bootstrap_checkout_source_root() {
   printf '%s\n' "${bootstrap_checkout_relative}"
 }
 plugin_policy_source_root=$(bootstrap_checkout_source_root src/plugins) || exit 1
+case "${bootstrap_composition}" in
+  auto)
+    if [ -d "${repo_root}/src/compositions/core_host_slim" ]; then
+      bootstrap_composition=core-host-slim
+    else
+      bootstrap_composition=default
+    fi
+    ;;
+  core-host-slim)
+    [ -d "${repo_root}/src/compositions/core_host_slim" ] && [ ! -L "${repo_root}/src/compositions/core_host_slim" ] || {
+      echo "error: missing slim composition root src/compositions/core_host_slim under ${repo_root}" >&2
+      exit 1
+    }
+    ;;
+  default) ;;
+  *)
+    echo "error: invalid --composition='${bootstrap_composition}' (expected auto, default, or core-host-slim)" >&2
+    exit 2
+    ;;
+esac
+if [ "${bootstrap_composition}" = "core-host-slim" ]; then
+  slim_composition_source_root=$(bootstrap_checkout_source_root src/compositions/core_host_slim) || exit 1
+  bootstrap_slim_source_args="--source ${slim_composition_source_root}"
+  bootstrap_stage2_tail_source_args=""
+  bootstrap_stage4_tail_source_args=""
+else
+  bootstrap_slim_source_args=""
+  bootstrap_stage2_tail_source_args="--source ${plugin_policy_source_root}"
+  bootstrap_stage4_tail_source_args="--source src/os --source ${plugin_policy_source_root}"
+fi
 # CUDA is a compiler composition choice, not a host-device probe. Generate an
 # immutable selected source root from the canonical compiler manifest, so a
 # disabled build never imports the PTX implementation. Each manifest identity
@@ -3512,7 +3558,7 @@ bootstrap_native_build_main() {
     --target "${PLATFORM}" \
     --backend "${backend}" \
     --runtime-bundle core-c-bootstrap \
-    --source "${cuda_source_root}" --source src/compiler --source src/app --source src/lib --source src/os --source "${plugin_policy_source_root}" \
+    ${k1_composition_source_args-} --source "${cuda_source_root}" ${bootstrap_slim_source_args---source src/compositions/core_host_slim} --source src/compiler --source src/app --source src/lib ${bootstrap_stage4_tail_source_args-} \
     --entry-closure \
     --timeout "${NATIVE_FILE_TIMEOUT_SECONDS}" \
     $([ "${NATIVE_LOW_MEMORY}" = 0 ] || printf -- --low-memory)
@@ -3741,6 +3787,7 @@ bootstrap_run_shared_phase3_phase4() {
     --win-config="${win_config}" \
     --target="${PLATFORM}" \
     --backend="${backend:-llvm}" \
+    --composition="${bootstrap_composition}" \
     --threads="${selfhost_jobs:-${jobs:-4}}" \
     --p2-bin="${detected_p3_bin}" \
     --seed-dir="${detected_runtime_dir}" \
@@ -5339,7 +5386,7 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
       ${stage2_diagnostic_env} \
       native-build --target "${PLATFORM}" --backend "${backend}" \
       --runtime-bundle core-c-bootstrap \
-      ${k1_composition_source_args} --source "${cuda_source_root}" --source src/compiler --source src/app --source src/lib --source "${plugin_policy_source_root}" \
+      ${k1_composition_source_args} --source "${cuda_source_root}" ${bootstrap_slim_source_args---source src/compositions/core_host_slim} --source src/compiler --source src/app --source src/lib ${bootstrap_stage2_tail_source_args-} \
       --entry-closure --threads "${jobs}" \
       ${native_verbose_arg} \
       ${stage2_timeout_args} \
@@ -5486,6 +5533,7 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
       native-build --target "${PLATFORM}" --backend "${backend}" \
       --runtime-bundle core-c-bootstrap \
       ${k1_composition_source_args} --source "${cuda_source_root}" \
+      ${bootstrap_slim_source_args---source src/compositions/core_host_slim} \
       --source src/compiler --source src/app --source src/lib \
       --entry-closure --threads "${selfhost_jobs}" \
       --cache-dir "${stage3_cache_absolute}" --mode "${bootstrap_mode}" \
@@ -5622,7 +5670,7 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
     --target "${PLATFORM}" \
     --backend "${backend}" \
     --runtime-bundle core-c-bootstrap \
-    ${k1_composition_source_args} --source "${cuda_source_root}" --source src/compiler --source src/app --source src/lib --source "${plugin_policy_source_root}" \
+    ${k1_composition_source_args} --source "${cuda_source_root}" ${bootstrap_slim_source_args---source src/compositions/core_host_slim} --source src/compiler --source src/app --source src/lib ${bootstrap_stage2_tail_source_args-} \
     --entry-closure \
     --threads "${jobs}" \
     ${native_verbose_arg} \
@@ -6638,9 +6686,8 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
   [ ! -e "${stage3_memory_snapshot}" ] && [ ! -L "${stage3_memory_snapshot}" ] || exit 1
   [ ! -e "${stage3_phase_profile}" ] && [ ! -L "${stage3_phase_profile}" ] || exit 1
   [ "${stage2_status}" -eq 0 ] && [ -x "${stage2_bin}" ] && \
-  # Stage 3 (exact capsule) rejects more than five --source roots; the driver has
-  # five root slots (k1 composition, cuda, compiler, app, lib). src/plugins is
-  # reached through entry closure. Keep in sync with stage3_build_args_sha256.
+  # Stage 3 (exact capsule) accepts up to ten --source roots (k1, cuda,
+  # core_host_slim, compiler, app, lib). Keep in sync with stage3_build_args_sha256.
   bootstrap_stage3_run_transcribed \
     "$(absolute_path "${stage3_command_transcript}")" "${repo_root}" \
     "$(absolute_path "${log_dir}/stage3-native-build.log")" \
@@ -6699,6 +6746,7 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
     --backend "${backend}" \
     --runtime-bundle core-c-bootstrap \
     ${k1_composition_source_args} --source "${cuda_source_root}" \
+    ${bootstrap_slim_source_args---source src/compositions/core_host_slim} \
     --source src/compiler --source src/app --source src/lib \
     --entry-closure \
     --threads "${selfhost_jobs}" \

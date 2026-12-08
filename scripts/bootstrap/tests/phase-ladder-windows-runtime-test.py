@@ -15,8 +15,9 @@ essentials_start = source.index('build_essentials() {')
 essentials_end = source.index('\nif [ "$have" -ge 4 ]; then', essentials_start)
 essentials = source[essentials_start:essentials_end]
 expected_sources = ['src/compositions/kernel_llvm_cranelift',
-                    'src/compositions/cuda_disabled', 'src/compiler',
-                    'src/app', 'src/lib', 'src/plugins']
+                    'src/compositions/cuda_disabled',
+                    'src/compositions/core_host_slim',
+                    'src/compiler', 'src/app', 'src/lib']
 with tempfile.TemporaryDirectory(prefix='ladder-runtime-') as directory:
     fixture = Path(directory)
     seed = fixture/'src/compiler_rust/target/bootstrap'

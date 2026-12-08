@@ -24,6 +24,8 @@ Options:
   --refresh-source-cache=<dir>     Refresh Stage-2 source cache directory
   --produce-receipt=<typed-reason> Produce //bootstrap:stage3 receipt & run P2-tail self-host
   --backend=llvm|cranelift         Compiler backend (default: llvm)
+  --composition=auto|default|core-host-slim
+                                   Phase 2 composition overlay (default: auto -> core-host-slim if present)
   --output=<dir>                   Output root
   --mingw | /mingw | --msvc | /msvc | --win-config=mingw|msvc
   --fresh-cache | --clean          Force fresh cache / rebuild
@@ -38,6 +40,7 @@ arg_error() { echo "error: $*" >&2; exit 2; }
 policy_error() { echo "bootstrap-policy-error: $*" >&2; exit 64; }
 
 backend=llvm
+composition="${SIMPLE_P2_COMPOSITION:-${SIMPLE_BOOTSTRAP_COMPOSITION:-auto}}"
 jobs=''
 output=''
 refresh_source_cache=''
@@ -71,7 +74,7 @@ while [ "$argc" -gt 0 ]; do
   case "$arg" in
     --backend|--jobs|--threads|--output|--refresh-source-cache|\
     --refresh-stage2-source-cache|--produce-receipt|--produce-stage3-receipt|\
-    --win-config|--target|--arch|--strategy|--jobs-memory-policy|\
+    --composition|--win-config|--target|--arch|--strategy|--jobs-memory-policy|\
     --progress-interval|--progress-log|--max-rss-kib|--rss-cap-mode|\
     --timeout-seconds|--simulate-host|--bootstrap-receipt)
       missing=1
@@ -94,6 +97,12 @@ while [ "$#" -gt 0 ]; do
     --backend=*)
       backend=${1#*=}
       case "$backend" in llvm|cranelift) ;; *) arg_error "--backend must be llvm or cranelift (got '$backend')" ;; esac ;;
+    --composition=*)
+      composition=${1#*=}
+      case "$composition" in
+        auto|default|core-host-slim) ;;
+        *) arg_error "invalid --composition='$composition' (expected auto, default, or core-host-slim)" ;;
+      esac ;;
     --jobs=*|--threads=*) jobs=${1#*=} ;;
     --output=*) output=${1#*=} ;;
     --refresh-source-cache=*|--refresh-stage2-source-cache=*)
@@ -149,6 +158,17 @@ fi
 
 win_abi=gnu
 [ "$win_config" = "msvc" ] && win_abi=msvc
+
+if [ "$composition" = "auto" ]; then
+  if [ -d "$repo_root/src/compositions/core_host_slim" ]; then
+    composition="core-host-slim"
+  else
+    composition="default"
+  fi
+fi
+if [ "$composition" = "core-host-slim" ] && [ -d "$repo_root/src/compositions" ] && [ ! -d "$repo_root/src/compositions/core_host_slim" ]; then
+  arg_error "missing slim composition root src/compositions/core_host_slim under $repo_root"
+fi
 
 resolve_p2_host() {
   if [ -n "$simulate_host" ]; then
@@ -211,7 +231,7 @@ if [ "$path_check" -eq 1 ]; then
 fi
 
 build_stage2_args() {
-  set -- "$@" --full-bootstrap --stop-after-stage2 --mode=dynload "--backend=$backend" "--win-config=$win_config"
+  set -- "$@" --full-bootstrap --stop-after-stage2 --mode=dynload "--backend=$backend" "--win-config=$win_config" "--composition=$composition"
   [ -n "$output" ] && set -- "$@" "--output=$output"
   [ -n "$jobs" ] && set -- "$@" "--jobs=$jobs"
   [ -n "$refresh_source_cache" ] && set -- "$@" "--refresh-stage2-source-cache=$refresh_source_cache"
@@ -234,8 +254,8 @@ build_stage3_tail_args() {
 }
 
 if [ "$dry_run" -eq 1 ]; then
-  printf 'PHASE2_PLAN|backend=%s|win_config=%s|abi=%s|refresh_source_cache=%s|produce_receipt=%s\n' \
-    "$backend" "$win_config" "$win_abi" "${refresh_source_cache:-none}" "${produce_receipt:-none}"
+  printf 'PHASE2_PLAN|backend=%s|win_config=%s|abi=%s|refresh_source_cache=%s|produce_receipt=%s|composition=%s\n' \
+    "$backend" "$win_config" "$win_abi" "${refresh_source_cache:-none}" "${produce_receipt:-none}" "$composition"
   print_p2_cmd() { printf 'PHASE2_CMD|%s\n' "$*"; }
   build_stage2_args print_p2_cmd sh "$script_dir/bootstrap-from-scratch.sh"
   if [ -n "$produce_receipt" ]; then
@@ -282,6 +302,8 @@ fi
 
 # Stage 2 is the receipt-free trust-root lane; clear any ambient receipt env var.
 unset SIMPLE_BOOTSTRAP_REASON_RECEIPT || true
+SIMPLE_BOOTSTRAP_COMPOSITION="$composition"
+export SIMPLE_BOOTSTRAP_COMPOSITION
 
 build_stage2_args sh "$script_dir/bootstrap-from-scratch.sh"
 rc=$?
