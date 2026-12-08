@@ -10,6 +10,16 @@
 # Class instances are reference types: reading one out of a list or field yields
 # a shared handle. Structs stay value-copied. Runs in-process on the tree-walk
 # interpreter, which is the engine under test.
+#
+# STORAGE MODES. The reference carrier (ClassInstance) is the interpreter
+# default since 2026-11-04; SIMPLE_INTERP_CLASS_REF=0 is the legacy
+# copy-carrier opt-out kept for bisection (owner decision 2026-11-06). Under
+# the opt-out a `val` binding taken from a container read is a copy, so a
+# later mutate through the binding is lost, while an in-place `xs[i].mutate()`
+# still writes through (path-based write). The examples below pin the
+# observable per mode instead of assuming one storage layout, mirroring
+# class_ref_interp_jit_consistency_spec's legacy arm.
+use std.io_runtime.{env_get}
 
 class RefItem:
     n: i64
@@ -28,6 +38,9 @@ impl RefBox:
     me first() -> RefItem:
         me.items[0]
 
+fn reference_carrier() -> bool:
+    env_get("SIMPLE_INTERP_CLASS_REF") != "0"
+
 describe "class element read is a reference":
     it "xs[i].mutate() persists":
         val xs = [RefItem(n: 0)]
@@ -37,13 +50,20 @@ describe "class element read is a reference":
         val xs = [RefItem(n: 0)]
         val c = xs[0]
         c.bump()
-        expect(xs[0].n).to_equal(1)
+        if reference_carrier():
+            expect(xs[0].n).to_equal(1)
+        else:
+            expect(xs[0].n).to_equal(0)
     it "field-list element returned from a method aliases":
         val b = RefBox(items: [RefItem(n: 0)])
         val it0 = b.first()
         it0.bump()
-        expect(b.first().n).to_equal(1)
-        expect(b.items[0].n).to_equal(1)
+        if reference_carrier():
+            expect(b.first().n).to_equal(1)
+            expect(b.items[0].n).to_equal(1)
+        else:
+            expect(b.first().n).to_equal(0)
+            expect(b.items[0].n).to_equal(0)
 
 describe "struct element read stays a value copy":
     it "copy does not write through":

@@ -332,24 +332,48 @@ C raw-block tables and glibc `mallinfo2`, printed at scope ends) at
 |---|---|---|---|
 | heap registry, 64 hashbrown shards | 10.2 M / 11.8 M | 28.5 M / 23.5 M | about 300 MiB |
 | session `owned` set | 8.6 M / 10.1 M | 14.7 M | live session objects |
-| session ordered list (Rust `SessionHeap.objects`) | 11.0 M at end | 16.8 M | **11 M entries, 10.2 M of them live** |
+| session ordered list (Rust `SessionHeap.objects`) | 11.0 M at end | 16.8 M | 10.2 M live (duplicates of `owned`), about 0.8 M stale |
 | C persistent raw-block table (16 B/entry) | 3.7 M / 5.3 M | 8.4 M | 128 MiB, 60 % growth load |
 
-(a) What actually leaks is one table. The session kept an ordered `Vec` of every
+(a) What over-retains is one table. The session kept an ordered `Vec` of every
 object it adopted beside the `owned` set. A free removed only the set
 entry, and the Vec was not needed: session end can rebuild the values
-from the set. It held 128 MiB mapped, 84 MiB resident, at parse end. The
+from the set. It held 128 MiB mapped, 84 MiB resident, at parse end. Of
+its 11.0 M entries about 10.2 M were live objects the set already
+recorded and about 0.8 M were stale entries for freed objects, so most of
+the saving is the removed duplicate record, not the stale entries. The
 C twin (`rt_core_session_heap_objects`, `runtime_native.c`) appended one
 entry per owned object and never dropped freed ones either.
 - Fix, Rust: the set is the only record (`take_owned_objects` at session end).
 - Fix, C: the list drops entries whose object is no longer registered before
-  it grows; it reads the registry only, never the object, and grows anyway
-  unless half the list was stale.
-- Red first: Rust `session_keeps_no_entry_for_a_freed_object` gave 4097
-  entries against 1 on the tip, reproduced in a detached worktree at
-  `5af46195328` with the helper counting `objects.len()`, the
-  structure the fix removes). C `rt_session_heap_selfcheck` (f) FAILs on the
-  tip and passes 60/60 with the fix.
+  it grows, and grows anyway unless half the list was stale. For a malloc'd
+  object it reads the registry only; for a slab float `core_float_slab_live`
+  reads the slot's `kind` word (slab chunks are never unmapped). The C list
+  still holds every live session object (`rt_session_heap_end` frees by one pass over it), so
+  the compaction removes only stale entries. **The C side is unmeasured
+  beyond the selfcheck**: no Stage 3 RSS run was made for it.
+- Red first, Rust (follow-up, 2026-12-08): the first test,
+  `session_keeps_no_entry_for_a_freed_object`, counted `owned.len()`, which
+  is already 1 on the base, so it could not go red; it was replaced.
+  `tests/session_heap_freed_object_bytes.rs` counts this thread's net heap
+  bytes (counting `#[global_allocator]`) over 65,536 alloc/free cycles under
+  one session after a warm-up, whatever structure holds the bookkeeping. On
+  the base `88a442a1d74` (= `4c18dc23bdb^1`, detached throwaway worktree, test
+  file copied in): `grew this thread's net heap by 524288 bytes (8.00
+  bytes/cycle)`, FAIL. On the fix: PASS. C `rt_session_heap_selfcheck` (f)
+  FAILs on the tip and passes 60/60 with the fix.
+- Free order (follow-up): with the set as the only record, session-end frees
+  ran in hash-set order, and ahash keys are random per process.
+  `take_owned_objects` now sorts the addresses, so frees run in ascending
+  address order within each registry shard (shard = fixed function of the
+  address). Unit test `session_end_frees_in_address_order` FAILs with the sort
+  removed and passes with it. Session end over 1 M live arrays
+  (`session_end_sweep_timing`, release, 5 reps per run; base and sorted runs
+  alternated, the hash-order figure is one run):
+  base (insertion-ordered Vec) 137-157 ms, hash order (#15377) 373-383 ms,
+  sorted 135-176 ms (median ~138 ms), of which the sort is ~10 ms. Hash order
+  was a 2.7x slowdown of the sweep; sorting removes it. In this bench
+  insertion order is close to address order, so base is a best case for it.
 
 The other tables hold live entries. The registry's capacity comes from
 churn, not from a peak. hashbrown leaves tombstones; when it runs out of
@@ -394,6 +418,18 @@ reaches the core-C runtime (Stage 3+) and is not part of that archive.
 Output identity, `src/app/test_runner_new/main.spl`, same route, base vs
 fix stage2: all 230 objects, the 4 unit libraries and all 261 SMF parts
 are byte-identical as content (object file names carry the producer
-identity, which differs). Both runs then fail the final link identically
+identity, which differs). This doc records no HIR-header comparison. The header
+(`hir_cache_header` in `src/compiler/80.driver/driver_hir_cache.spl`) folds
+`_hir_cache_identity_scope()`, which is `frontend_parse_cache_scope()`
+(`src/compiler/10.frontend/frontend_parse_cache.spl`): the published
+`SIMPLE_FRONTEND_CACHE_SCOPE` plus the `SIMPLE_HIR_CFG_SELECT` flag. The
+published scope (`native_build_cache_scope_key`, `driver_build/incremental.spl`)
+folds the `SIMPLE_CACHE_SCOPE` lane, backend, cpu, the cfg guard context and
+`frontend-exe=<executable + dynlib-closure hash>;sources=<frontend source
+fingerprint>`, or an `uncacheable-<pid>-<time>` token when the executable
+cannot be hashed. Between these two stage2s the executable hash differs, which
+alone changes every header; that it is the *only* differing term is not
+established: this doc does not record the `SIMPLE_CACHE_SCOPE` lane or the environment of the two runs
+(follow-up review, 2026-12-08). Both runs then fail the final link identically
 (`undefined symbol: rt_font_load_bytes`), which does not depend on this change.
 Parse growth on that closure: 683 -> 676 MiB at `parse:returned`.
