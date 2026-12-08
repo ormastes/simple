@@ -1,7 +1,7 @@
 # @cover src/lib/nogc_async_mut/gpu/object_vm/descriptor_table.spl 80%
 # @cover src/lib/nogc_async_mut/gpu/object_vm/residency_model.spl 80%
 # @cover src/lib/common/compute/placement_contracts/handles.spl 80%
-"""GPU MMU operator scenario.
+"""GPU MMU operator scenario."""
 
 use std.spec
 use std.common.compute.placement_contracts.schema.{
@@ -16,6 +16,8 @@ use std.common.compute.placement_contracts.schema.{
     RESIDENCY_TIER_MAX
 }
 use std.common.compute.placement_contracts.planner.{PlacementBudget, PlacementRequest}
+use std.common.compute.placement_contracts.handles.{ObjectRef, object_ref}
+use std.common.compute.placement_contracts.residency.{ResidencyTier}
 use std.common.compute.placement_contracts.backend.{PlacementError}
 use std.common.compute.placement_contracts.storage.{artifact_id}
 use std.common.compute.placement_contracts.semantic.{
@@ -60,6 +62,7 @@ use std.nogc_async_mut.gpu.object_vm.descriptor_table.{
 use std.nogc_async_mut.gpu.object_vm.residency_model.{
     OBJECT_VM_TIER_DEVICE_LOCAL,
     ObjectVmDecisionKind,
+    object_vm_decision_kind_to_u8,
     object_vm_plan_residency,
     object_vm_plan_receipt,
     object_vm_residency_request
@@ -67,108 +70,59 @@ use std.nogc_async_mut.gpu.object_vm.residency_model.{
 
 val TIER_HOST_COLD: i64 = 4
 val TIER_SSD_CAS: i64 = 5
+val LANE_ARTIFACT_DIGEST: text = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
-class RssProbeEvidence:
-    status: text
-    corpus_count: i64
-    runtime_base_bytes: i64
-    peak_host_rss_bytes: i64
-    staging_high_water: i64
-    staging_budget_bytes: i64
-    driver_queue_budget_bytes: i64
-    manifest_cache_bytes: i64
-    elapsed_us: i64
-    reason: text
-
-fn _field(record: text, name: text) -> text:
-    val prefix = "{name}="
-    for part in record.split(" "):
-        if part.starts_with(prefix): return part.slice(prefix.len(), part.len())
-    ""
-
-fn _rss_evidence(stdout: text) -> RssProbeEvidence:
-    var record = ""
-    for line in stdout.split("\n"):
-        if line.starts_with("gpu-mmu-rss/v1 "): record = line
-    RssProbeEvidence(
-        status: _field(record, "status"),
-        corpus_count: _field(record, "corpus_count").to_i64() ?? 0,
-        runtime_base_bytes: _field(record, "runtime_base_bytes").to_i64() ?? 0,
-        peak_host_rss_bytes: _field(record, "peak_host_rss_bytes").to_i64() ?? 0,
-        staging_high_water: _field(record, "staging_high_water").to_i64() ?? 0,
-        staging_budget_bytes: _field(record, "staging_budget_bytes").to_i64() ?? 0,
-        driver_queue_budget_bytes: _field(record, "driver_queue_budget_bytes").to_i64() ?? 0,
-        manifest_cache_bytes: _field(record, "manifest_cache_bytes").to_i64() ?? 0,
-        elapsed_us: _field(record, "elapsed_us").to_i64() ?? 0,
-        reason: _field(record, "reason")
-    )
-
-fn _run_rss_probe(corpus_count: i64) -> RssProbeEvidence:
-    val simple_binary = env_get("SIMPLE_BINARY")
-    if simple_binary == "": fail("SIMPLE_BINARY must name an admitted pure-Simple full CLI")
-    val result = process_run_timeout(simple_binary, ["run", RSS_PROBE, "{corpus_count}"], 120000)
-    expect(result.2).to_equal(0)
-    _rss_evidence(result.0)
-
-fn expect_stage_receipt(receipt: TransferReceipt, sequence: i64, ring_slot: i64, checksum: text):
-    expect(receipt.completed).to_be(true)
-    expect(receipt.sequence).to_equal(sequence)
-    expect(receipt.ring_slot).to_equal(ring_slot)
-    expect(receipt.bytes_transferred).to_equal(4)
-    expect(receipt.checksum).to_equal(checksum)
-
-fn _budget() -> PlacementBudget:
+fn _budget(device_bytes: i64) -> PlacementBudget:
     PlacementBudget(
-        device_bytes: 8, host_pinned_bytes: 16, host_hot_bytes: 8,
+        device_bytes: device_bytes, host_pinned_bytes: 16, host_hot_bytes: 8,
         staging_bytes: 16, driver_queue_bytes: 32, manifest_cache_bytes: 16,
         runtime_base_bytes: 64
     )
 
-fn _placement_request(object_slot: u32, recompute_cost: u64, transfer_cost: u64, reuse_distance: u32) -> PlacementRequest:
+fn _kind(kind: ObjectVmDecisionKind) -> i64:
+    object_vm_decision_kind_to_u8(kind)
+
+fn _lane_budget() -> PlacementBudget:
+    PlacementBudget(
+        device_bytes: 256, host_pinned_bytes: 128, host_hot_bytes: 64,
+        staging_bytes: 256, driver_queue_bytes: 32, manifest_cache_bytes: 16,
+        runtime_base_bytes: 64
+    )
+
+fn _lane_object_ref(slot: i64) -> ObjectRef<AnyObject>:
+    object_ref(object_slot: slot.to_u32(), generation: 1u32)
+
+fn _lane_request(slot: i64, reuse_distance: i64) -> PlacementRequest:
     PlacementRequest(
-        object: object_ref<AnyObject>(object_slot, 1u32),
+        object: _lane_object_ref(slot),
         access: AccessPattern.ReadMostly,
         required_tiers: ResidencyTierSet(tiers: []),
         preferred_tiers: [ResidencyTier.DeviceLocal],
         device_mask: DeviceMask(bits: 1u64),
         expected_first_use: StageEpoch(value: 0u64),
         expected_last_use: StageEpoch(value: 10u64),
-        expected_reuse_distance: reuse_distance,
-        recompute_cost: CostUnit(value: recompute_cost),
-        transfer_cost_hint: CostUnit(value: transfer_cost),
+        expected_reuse_distance: reuse_distance.to_u32(),
+        recompute_cost: CostUnit(value: 50u64),
+        transfer_cost_hint: CostUnit(value: 10u64),
         persistence: PersistencePolicy.Recomputable,
         affinity_group: AffinityGroupId(value: 7u64),
         deadline: nil
     )
 
-fn _placement_states() -> [PlacementObjectState]:
-    [
-        placement_object_state(_placement_request(1u32, 100u64, 10u64, 1u32), 8, false, false),
-        placement_object_state(_placement_request(2u32, 5u64, 20u64, 50u32), 8, false, false)
-    ]
+fn _lane_requests() -> [PlacementRequest]:
+    [_lane_request(1, 20), _lane_request(2, 10), _lane_request(3, 5)]
 
-fn _placement_result() -> PlacementPlanResult:
-    placement_plan_states(_placement_states(), _budget())
-
-fn expect_placement_plan(first: PlacementPlanResult, second: PlacementPlanResult):
-    expect(first.ok).to_be(true)
-    expect(first.operations.reservations.len()).to_equal(1)
-    expect(first.operations.reservations[0].object.object_slot).to_equal(1u32)
-    expect(first.operations.reservations[0].tier).to_equal(ResidencyTier.DeviceLocal)
-    expect(first.operations.reservations[0].bytes).to_equal(8)
-    expect(first.operations.transfers.len()).to_equal(1)
-    expect(first.operations.transfers[0].receipt_sequence).to_equal(0)
-    expect(first.operations.evictions.len()).to_equal(1)
-    expect(first.operations.evictions[0].object.object_slot).to_equal(2u32)
-    expect(first.operations.prefetches.len()).to_equal(1)
-    expect(first.operations.leases.len()).to_equal(1)
-    expect(first.plan.estimated_cost.host_to_device_bytes).to_equal(8u64)
-    expect(first.plan.estimated_cost.ssd_read_bytes).to_equal(8u64)
-    expect(first.plan.estimated_cost.synchronization_points).to_equal(1u32)
-    expect(first.plan.estimated_cost.predicted_latency_us).to_equal(15u64)
-    expect(first.plan.receipt_seed.value.len()).to_equal(64)
-    expect(first.plan.receipt_seed.value).to_equal(second.plan.receipt_seed.value)
-    expect(first.plan.estimated_cost.predicted_latency_us).to_equal(second.plan.estimated_cost.predicted_latency_us)
+fn _staged_peak(count: i64) -> i64:
+    var backend = StagedPlacementBackend.with_budget(256, 512)
+    val plan = staged_plan(_lane_budget())
+    var i = 0
+    while i < count:
+        val transfer = backend.prefetch(plan)
+        match transfer:
+            case Result.Ok(_): ()
+            case Result.Err(_): return -1
+        i = i + 1
+    backend.ring_high_water
 
 describe "GPU MMU contract surface (system-level)":
     it "stamps a frozen schema and wire-order constants":
@@ -207,26 +161,8 @@ describe "GPU MMU handles and leases":
     it "resolves a live device arena and rejects stale lease reads":
         val d = object_vm_define(object_vm_table_empty(), OBJECT_VM_TIER_DEVICE_LOCAL, TIER_HOST_COLD, 1024, 5)
         expect(d.ok).to_equal(true)
-
-        val linker_input = LinkerInputPort(
-            object_file_count: 1, library_count: 0, output_type: "executable",
-            output_path: "build/gpu-mmu-consumer",
-            input_residency: ArenaResidency(
-                object: object_ref<AnyObject>(103u32, 4u32),
-                entity_count: 1u64, byte_len: 128u64
-            )
-        )
-        val linker_output = LinkerOutputPort(
-            output_path: "build/gpu-mmu-consumer", output_size_bytes: 256,
-            success: true, error_message: "",
-            output_residency: ArenaResidency(
-                object: object_ref<AnyObject>(104u32, 5u32),
-                entity_count: 1u64, byte_len: 256u64
-            )
-        )
-        expect(linker_input.input_residency.object.object_slot).to_equal(103u32)
-        expect(linker_output.output_residency.object.generation).to_equal(5u32)
-        expect(linker_output.output_residency.byte_len).to_equal(256u64)
+        val lease = object_vm_acquire_lease(d.table, d.slot, d.generation)
+        expect(lease.resolve.ok).to_equal(true)
 
         val ok = object_vm_resolve(lease.table, d.slot, d.generation, lease.resolve.lease_epoch)
         expect(ok.ok).to_equal(true)
@@ -234,43 +170,11 @@ describe "GPU MMU handles and leases":
         expect(ok.length).to_equal(1024)
         expect(ok.slot).to_equal(d.slot)
 
-        val web_result = simple_web_layout_render_html_draw_ir_result(
-            "<main>resident</main>", 64, 32
-        )
-        val resident_web = simple_web_layout_bind_arena_residency(
-            web_result,
-            ArenaResidency(
-                object: object_ref<Style>(106u32, 7u32),
-                entity_count: web_result.base_styles.len() as u64,
-                byte_len: 1024u64
-            ),
-            ArenaResidency(
-                object: object_ref<LayoutResult>(107u32, 8u32),
-                entity_count: web_result.raw_boxes.bx.len() as u64,
-                byte_len: 512u64
-            )
-        )
-        match resident_web.style_residency:
-            case Some(actual): expect(actual.object.object_slot).to_equal(106u32)
-            case None: fail("style result dropped arena residency")
-        match resident_web.layout_residency:
-            case Some(actual): expect(actual.object.object_slot).to_equal(107u32)
-            case None: fail("web layout result dropped arena residency")
-
-        val scene_request = draw_ir_v3_empty_request()
-        val scene_plan = draw_ir_v3_plan_emission(scene_request)
-        val scene_result = draw_ir_v3_emit(
-            scene_request, scene_plan, 108u32, 9u32,
-            ArenaResidency(
-                object: object_ref<DrawIrV3Scene>(108u32, 9u32),
-                entity_count: 0u64, byte_len: 0u64
-            )
-        )
-        match scene_result.scene_residency:
-            case Some(actual):
-                expect(actual.object.object_slot).to_equal(108u32)
-                expect(actual.object.generation).to_equal(9u32)
-            case None: fail("WebScene result dropped arena residency")
+        val released = object_vm_release_lease(lease.table, d.slot, lease.resolve.lease_epoch)
+        expect(released.resolve.ok).to_equal(true)
+        val stale_read = object_vm_resolve(released.table, d.slot, d.generation, lease.resolve.lease_epoch)
+        expect(stale_read.ok).to_equal(false)
+        expect(stale_read.fault).to_equal(ObjectVmFault.StaleLease)
 
     it "distinguishes missing and stale-generation handles":
         val d = object_vm_define(object_vm_table_empty(), OBJECT_VM_TIER_DEVICE_LOCAL, TIER_HOST_COLD, 256, 1)
@@ -444,15 +348,25 @@ describe "GPU MMU staged transfers, store recovery, and gated backends (system-l
                     direct_bytes = -2
             expect(direct_bytes).to_equal(staged_bytes)
         else:
-            expect(capability.backend.value).to_equal("staged_simulation")
-            expect(capability.reason).to_equal("usm-malloc-host-is-heap-backed")
-            val first = backend.stage_transfer(artifact, [1u8, 2u8, 3u8, 4u8], 4096)
-            val second = backend.stage_transfer(artifact, [5u8, 6u8, 7u8, 8u8], 8192)
-            val third = backend.stage_transfer(artifact, [9u8, 10u8, 11u8, 12u8], 12288)
-            expect_stage_receipt(first, 0, 0, "4:10:30")
-            expect_stage_receipt(second, 1, 1, "4:26:70")
-            expect_stage_receipt(third, 2, 0, "4:42:110")
-            expect(backend.readback_bytes(third)).to_equal([9u8, 10u8, 11u8, 12u8])
+            val caps = direct.probe()
+            expect(caps.backend.value).to_equal("direct")
+            expect(caps.available).to_equal(false)
+            expect(caps.production).to_equal(false)
+            expect(caps.reason).to_equal("direct path disabled by default")
+            var direct_outcome = ""
+            match direct.prefetch(plan):
+                case Result.Ok(_):
+                    direct_outcome = "ok"
+                case Result.Err(err):
+                    match err:
+                        case PlacementError.Unsupported:
+                            direct_outcome = "unsupported"
+                        case _:
+                            direct_outcome = "other-error"
+            expect(direct_outcome).to_equal("unsupported")
+            val recovered = direct.recover(artifact_id(digest: LANE_ARTIFACT_DIGEST, byte_len: 4))
+            expect(recovered.ok).to_equal(false)
+            expect(recovered.error).to_equal("direct-disabled")
 
     it "keeps device-initiated placement behind its own explicit gate":
         val device = DeviceInitiatedPlacementBackend()
