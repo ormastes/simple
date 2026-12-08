@@ -9,7 +9,9 @@ use std.common.traceability.query_status_v1.{TracePassingEvidenceV1}
 use std.common.traceability.passing_evidence_v1.{TraceRunOrderV1, TraceAttemptObservationV1,
     trace_passing_evidence_from_attempts_v1}
 use std.common.traceability.test_query.{TestCasePath, TestCaseName, TestCaseKey, TestRunId, TestQueryLimit,
-    TestQuery, TestQueryTruncation, TestQueryError, TestQueryErrorKind}
+    TestQuery, TestQueryTruncation, TestQueryError, TestQueryErrorKind, TestQueryRow,
+    TestPlannedCaseId, TestPlannedCaseIdentity, TestAttemptIdentity, TestQueryStatus,
+    TestQualification, TestEvidenceProvenance, test_level_of_path}
 use std.nogc_sync_mut.test_runner.test_db_compat.{RunnerTestDb}
 use app.test_runner_new.test_query_cli.{TestDbFilePath, open_test_db_read_only}
 
@@ -43,8 +45,8 @@ fn _runs_in_start_order(owner: RunnerTestDb) -> [RunKeyV1]:
 fn _store_error(detail: text) -> TestQueryError:
     TestQueryError(kind: TestQueryErrorKind.StoreUnreadable, detail: detail)
 
-# One observation per attempt row of every planned case of every run that has a
-# frozen plan. Runs without a plan have no snapshot and contribute nothing.
+# One observation per attempt row and a nonpassing pending marker for every
+# frozen planned case with no rows. Runs without a plan contribute nothing.
 pub fn trace_testdb_observations_v1(owner: RunnerTestDb) -> Result<[TraceAttemptObservationV1], TestQueryError>:
     var out: [TraceAttemptObservationV1] = []
     val runs = _runs_in_start_order(owner)
@@ -67,6 +69,16 @@ pub fn trace_testdb_observations_v1(owner: RunnerTestDb) -> Result<[TraceAttempt
                 case TestQueryTruncation.Truncated(_):
                     return Err(_store_error("attempt rows truncated for " + item.test_path + " in run " + run_id))
                 case TestQueryTruncation.Complete: pass
+            if page.rows.len() == 0:
+                # This is a plan-only marker, not evidence of execution. Keep
+                # both the recorded case identity and absent attempt explicit.
+                val pending = TestQueryRow(case_key: query.case_key, level: test_level_of_path(query.case_key.path),
+                    run_id: TestRunId(value: run_id),
+                    planned_case: TestPlannedCaseIdentity.Recorded(id: TestPlannedCaseId(value: item.case_id)),
+                    attempt: TestAttemptIdentity.Missing, status: TestQueryStatus.Pending,
+                    qualification: TestQualification.NotPass, provenance: TestEvidenceProvenance.UnverifiedFrameworkObservation)
+                out.push(TraceAttemptObservationV1(snapshot: TraceSnapshotIdV1(value: frozen.subject_id),
+                    run_order: TraceRunOrderV1(value: rank), row: pending))
             for row in page.rows:
                 out.push(TraceAttemptObservationV1(snapshot: TraceSnapshotIdV1(value: frozen.subject_id),
                     run_order: TraceRunOrderV1(value: rank), row: row))
