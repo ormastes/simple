@@ -190,9 +190,11 @@ pub fn expand_requested_tool_names(names: [text]) -> [text]:
         val key = str_to_lower(name)
         var items: [text] = []
         if key == "caret-suite" or key == "caret_suite":
-            items = ["caret", "cs"]
+            items = ["caret", "cs", "smux", "ide", "editor", "svim", "devhub", "spm"]
         elif key == "caret-devhub" or key == "caret_devhub":
             items = ["caret", "cs", "devhub"]
+        elif key == "ide-libs" or key == "ide_libs":
+            items = ["libsimple_editor", "libsimple_gui", "libsimple_skia", "libsimple_tooling_kernel", "libsimple_smux"]
         elif key == "mcp" or key == "mcp-suite":
             items = ["simple_mcp_server", "simple_lsp_mcp_server", "serial_mcp", "t32_mcp", "t32_lsp_mcp"]
         else:
@@ -645,6 +647,30 @@ fn _is_shared_library_name(name: text) -> bool:
     val lower = str_to_lower(name)
     lower.ends_with(".so") or lower.ends_with(".dylib") or lower.ends_with(".dll")
 
+fn _is_static_library_name(name: text) -> bool:
+    val lower = str_to_lower(name)
+    lower.ends_with(".a") or lower.ends_with(".lib")
+
+fn _find_extracted_lib_dir(stage_root: text) -> text:
+    if dir_is_real_no_follow(stage_root + "/lib"):
+        return stage_root + "/lib"
+    val entries = dir_list(stage_root)
+    for name in entries:
+        val candidate = stage_root + "/" + name + "/lib"
+        if dir_is_real_no_follow(candidate):
+            return candidate
+    ""
+
+fn _resolve_lib_install_dir(bin_install_dir: text) -> text:
+    val norm = bin_install_dir.replace("\\", "/")
+    if norm.ends_with("/bin") and norm.byte_len() > 4:
+        return bin_install_dir.substring(0, bin_install_dir.byte_len() - 4) + "/lib"
+    if norm.ends_with("/bin/") and norm.byte_len() > 5:
+        return bin_install_dir.substring(0, bin_install_dir.byte_len() - 5) + "/lib"
+    if norm.ends_with("/"):
+        return bin_install_dir + "lib"
+    bin_install_dir + "/lib"
+
 fn _dir_has_shared_library(dir_path: text) -> bool:
     if not dir_is_real_no_follow(dir_path):
         return false
@@ -678,8 +704,14 @@ fn _tool_entry_stem(filename: text, bundle: text, is_win_target: bool) -> text:
         if lower.ends_with(".so") and total_bytes > 3:
             return filename.substring(0, total_bytes - 3)
         return filename
-    if is_win_target and filename.ends_with(".exe") and filename.byte_len() > 4:
-        return filename.substring(0, filename.byte_len() - 4)
+    val lower = str_to_lower(filename)
+    val total_bytes = filename.byte_len()
+    if lower.ends_with(".lib") and total_bytes > 4:
+        return filename.substring(0, total_bytes - 4)
+    if lower.ends_with(".a") and total_bytes > 2:
+        return filename.substring(0, total_bytes - 2)
+    if is_win_target and filename.ends_with(".exe") and total_bytes > 4:
+        return filename.substring(0, total_bytes - 4)
     filename
 
 fn _matches_requested_tool(filename: text, requested: [text], is_windows: bool, bundle: text = "tools") -> bool:
@@ -690,6 +722,33 @@ fn _matches_requested_tool(filename: text, requested: [text], is_windows: bool, 
         if req == filename or req == stem:
             return true
     false
+
+fn _install_single_staged_entry(src_path: text, entry_name: text, dst_dir: text, set_exec: bool) -> Result<InstalledToolEntry, text>:
+    if not file_is_regular_no_follow(src_path):
+        return Err("Refusing non-regular file in tools archive: '{entry_name}'")
+    val tool_sha = compute_file_sha256(src_path)?
+    val tool_sidecar = src_path + ".sha256"
+    if file_exists(tool_sidecar):
+        val ts_text = file_read_regular_no_follow_bounded(tool_sidecar, 4096)?
+        val ts_expected = parse_sha256_sidecar(ts_text, entry_name)?
+        if ts_expected != tool_sha:
+            return Err("Per-tool SHA-256 mismatch for '{entry_name}': expected {ts_expected}, got {tool_sha}")
+    val tmp_dst = dst_dir + "/." + entry_name + ".tmp"
+    val final_dst = dst_dir + "/" + entry_name
+    file_delete(tmp_dst)
+    if not file_copy(src_path, tmp_dst):
+        return Err("Failed staging artifact '{entry_name}' into '{dst_dir}'")
+    if set_exec and detect_os() != "windows":
+        val (_, _, chmod_code) = process_run("chmod", ["+x", tmp_dst])
+        if chmod_code != 0:
+            file_delete(tmp_dst)
+            return Err("Failed setting executable mode on '{entry_name}'")
+    if detect_os() == "windows" and file_exists(final_dst):
+        file_delete(final_dst)
+    if not file_rename(tmp_dst, final_dst):
+        file_delete(tmp_dst)
+        return Err("Failed publishing artifact '{final_dst}'")
+    Ok(InstalledToolEntry(name: entry_name, path: final_dst, sha256: tool_sha))
 
 fn _write_tools_install_receipt(result: ToolsInstallResult) -> Result<text, text>:
     var tool_nodes: [SdnValue] = []
@@ -880,51 +939,41 @@ pub fn download_and_install_github_tools(req: ToolsInstallRequest) -> Result<Too
         if not _matches_requested_tool(entry_name, clean_tools, is_win_target, bundle):
             continue
         val src_path = bin_dir + "/" + entry_name
-        if not file_is_regular_no_follow(src_path):
-            dir_remove_all(stage_dir)
-            return Err("Refusing non-regular file in tools archive bin/: '{entry_name}'")
-        val tool_sha = match compute_file_sha256(src_path):
-            case Ok(h): h
+        val staged_entry = match _install_single_staged_entry(src_path, entry_name, install_dir, true):
+            case Ok(item): item
             case Err(reason):
                 dir_remove_all(stage_dir)
                 return Err(reason)
-        val tool_sidecar = src_path + ".sha256"
-        if file_exists(tool_sidecar):
-            val ts_text = match file_read_regular_no_follow_bounded(tool_sidecar, 4096):
-                case Ok(t): t
-                case Err(reason):
-                    dir_remove_all(stage_dir)
-                    return Err(reason)
-            val ts_expected = match parse_sha256_sidecar(ts_text, entry_name):
-                case Ok(h): h
-                case Err(reason):
-                    dir_remove_all(stage_dir)
-                    return Err(reason)
-            if ts_expected != tool_sha:
-                dir_remove_all(stage_dir)
-                return Err("Per-tool SHA-256 mismatch for '{entry_name}': expected {ts_expected}, got {tool_sha}")
-        val tmp_dst = install_dir + "/." + entry_name + ".tmp"
-        val final_dst = install_dir + "/" + entry_name
-        file_delete(tmp_dst)
-        if not file_copy(src_path, tmp_dst):
-            dir_remove_all(stage_dir)
-            return Err("Failed staging tool binary '{entry_name}' into '{install_dir}'")
-        if detect_os() != "windows":
-            val (_, _, chmod_code) = process_run("chmod", ["+x", tmp_dst])
-            if chmod_code != 0:
-                file_delete(tmp_dst)
-                dir_remove_all(stage_dir)
-                return Err("Failed setting executable mode on '{entry_name}'")
-        if detect_os() == "windows" and file_exists(final_dst):
-            file_delete(final_dst)
-        if not file_rename(tmp_dst, final_dst):
-            file_delete(tmp_dst)
-            dir_remove_all(stage_dir)
-            return Err("Failed publishing tool binary '{final_dst}'")
-        installed.push(InstalledToolEntry(name: entry_name, path: final_dst, sha256: tool_sha))
+        installed.push(staged_entry)
         val stem = _tool_entry_stem(entry_name, bundle, is_win_target)
         matched_names.push(entry_name)
         matched_names.push(stem)
+
+    if bundle == "tools":
+        val lib_dir = _find_extracted_lib_dir(stage_dir)
+        if lib_dir != "":
+            val lib_install_dir = _resolve_lib_install_dir(install_dir)
+            for entry_name in dir_list(lib_dir):
+                if entry_name.ends_with(".sha256") or entry_name == "STATUS" or entry_name.starts_with("."):
+                    continue
+                if not _is_static_library_name(entry_name):
+                    continue
+                if not _matches_requested_tool(entry_name, clean_tools, is_win_target, bundle):
+                    continue
+                if not dir_is_real_no_follow(lib_install_dir):
+                    if not dir_create_all(lib_install_dir) or not dir_is_real_no_follow(lib_install_dir):
+                        dir_remove_all(stage_dir)
+                        return Err("Cannot create tools lib directory: {lib_install_dir}")
+                val src_path = lib_dir + "/" + entry_name
+                val staged_entry = match _install_single_staged_entry(src_path, entry_name, lib_install_dir, false):
+                    case Ok(item): item
+                    case Err(reason):
+                        dir_remove_all(stage_dir)
+                        return Err(reason)
+                installed.push(staged_entry)
+                val stem = _tool_entry_stem(entry_name, bundle, is_win_target)
+                matched_names.push(entry_name)
+                matched_names.push(stem)
 
     dir_remove_all(stage_dir)
 

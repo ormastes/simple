@@ -17,8 +17,11 @@
 #   caret         : caret, cs
 #   devhub        : devhub
 #   caret_devhub  : caret, cs, devhub
+#   caret_suite   : caret, cs, smux, ide, editor, svim, devhub, spm + ide_libs
+#   ide_libs      : libsimple_editor, libsimple_gui, libsimple_skia,
+#                   libsimple_tooling_kernel, libsimple_smux
 #   macos_sandbox : macos_sandbox_worker, macos_sandbox_host
-#   all           : core + serial_mcp, sj, cmm_lsp, t32_mcp, t32_lsp_mcp, t32_cli
+#   all           : core (incl. spm) + extended tools + caret_suite + ide_libs
 set -eu
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
@@ -28,12 +31,14 @@ DEFAULT_SOURCE_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd -P)
 
 ALL_PLATFORMS="linux-x86_64 linux-aarch64 linux-riscv64 windows-x86_64 windows-aarch64 windows-x86_64-msvc darwin-arm64 darwin-x86_64 freebsd-x86_64 freebsd-aarch64 freebsd-riscv64"
 MCP_TOOLS="simple_mcp_server,simple_lsp_mcp_server,serial_mcp,t32_mcp,t32_lsp_mcp"
-CORE_TOOLS="simple_mcp_server,simple_lsp_mcp_server,simple_test_runner,simple_build_runner,simple_interpreter"
+CORE_TOOLS="simple_mcp_server,simple_lsp_mcp_server,simple_test_runner,simple_build_runner,simple_interpreter,spm"
 CARET_TOOLS="caret,cs"
 DEVHUB_TOOLS="devhub"
 CARET_DEVHUB_TOOLS="caret,cs,devhub"
+IDE_LIB_TOOLS="libsimple_editor,libsimple_gui,libsimple_skia,libsimple_tooling_kernel,libsimple_smux"
+CARET_SUITE_TOOLS="caret,cs,smux,ide,editor,svim,devhub,spm,$IDE_LIB_TOOLS"
 MACOS_SANDBOX_TOOLS="macos_sandbox_worker,macos_sandbox_host"
-ALL_TOOLS="simple_mcp_server,simple_lsp_mcp_server,simple_test_runner,simple_build_runner,simple_interpreter,serial_mcp,sj,cmm_lsp,t32_mcp,t32_lsp_mcp,t32_cli"
+ALL_TOOLS="simple_mcp_server,simple_lsp_mcp_server,simple_test_runner,simple_build_runner,simple_interpreter,serial_mcp,sj,cmm_lsp,t32_mcp,t32_lsp_mcp,t32_cli,caret,cs,smux,ide,editor,svim,devhub,spm,$IDE_LIB_TOOLS"
 
 usage() {
   cat <<'EOF'
@@ -48,7 +53,7 @@ Options:
   --simple-rc-tag <tag>      Simple RC tag that supplied --compiler (recorded in receipt)
   --out <dir>                Output directory for bin/, logs/, receipt.sdn
   --source-root <dir>        Repository root (default: script repo root)
-  --tools <spec>             all (default) | core | mcp | caret | devhub | caret_devhub | macos_sandbox | comma-separated tool names
+  --tools <spec>             all (default) | core | mcp | caret | devhub | caret_devhub | caret_suite | ide_libs | macos_sandbox | comma-separated tool names
   --composition <spec>       auto (default -> core-host-slim if present) | core-host-slim | default
   --variant <mode>           release (default) | debug
   --link-mode <mode>         Link mode: one-binary (default) | dynlib | static
@@ -114,6 +119,7 @@ resolve_platform() {
   T_CLANG_TRIPLE=""
   T_FAMILY=""
   T_EXE=""
+  T_LIB_EXT=".a"
   T_CLASS="ELF64"
   T_ARCH_RE=""
   T_GNU_MULTIARCH=""
@@ -162,6 +168,7 @@ resolve_platform() {
       T_CLANG_TRIPLE="x86_64-pc-windows-msvc"
       T_FAMILY="windows-msvc"
       T_EXE=".exe"
+      T_LIB_EXT=".lib"
       T_CLASS="PE32+"
       T_ARCH_RE="x86-64|AMD64|X86-64"
       ;;
@@ -219,14 +226,22 @@ resolve_tools_csv() {
       caret) _exp="$CARET_TOOLS" ;;
       devhub) _exp="$DEVHUB_TOOLS" ;;
       caret_devhub) _exp="$CARET_DEVHUB_TOOLS" ;;
+      caret_suite|caret-suite) _exp="$CARET_SUITE_TOOLS" ;;
+      ide_libs|ide-libs) _exp="$IDE_LIB_TOOLS" ;;
       macos_sandbox) _exp="$MACOS_SANDBOX_TOOLS" ;;
       *) _exp="$_tok" ;;
     esac
-    if [ -z "$_out_csv" ]; then
-      _out_csv="$_exp"
-    else
-      _out_csv="${_out_csv},${_exp}"
-    fi
+    for _item in $_exp; do
+      [ -n "$_item" ] || continue
+      case ",${_out_csv}," in
+        *",$_item,"*) continue ;;
+      esac
+      if [ -z "$_out_csv" ]; then
+        _out_csv="$_item"
+      else
+        _out_csv="${_out_csv},${_item}"
+      fi
+    done
   done
   IFS=$_old_ifs
   echo "$_out_csv"
@@ -322,6 +337,96 @@ resolve_tool() {
         TOOL_EXTRA_SOURCES="src/compositions/cuda_disabled src/compositions/core_host_slim"
       else
         TOOL_EXTRA_SOURCES="src/compositions/cuda_disabled src/compositions/backends_host_only"
+      fi
+      ;;
+    smux)
+      TOOL_ENTRY="src/app/hosted_apps/smux_client.spl"
+      TOOL_KIND="cli"
+      if [ "$COMPOSITION" = "core-host-slim" ]; then
+        TOOL_EXTRA_SOURCES="src/compositions/cuda_disabled src/compositions/core_host_slim src/os"
+      else
+        TOOL_EXTRA_SOURCES="src/compositions/cuda_disabled src/compositions/backends_host_only src/os"
+      fi
+      ;;
+    ide)
+      TOOL_ENTRY="src/app/ide/main.spl"
+      TOOL_KIND="cli"
+      if [ "$COMPOSITION" = "core-host-slim" ]; then
+        TOOL_EXTRA_SOURCES="src/compositions/cuda_disabled src/compositions/core_host_slim src/os"
+      else
+        TOOL_EXTRA_SOURCES="src/compositions/cuda_disabled src/compositions/backends_host_only src/os"
+      fi
+      ;;
+    editor)
+      TOOL_ENTRY="src/app/editor/main.spl"
+      TOOL_KIND="cli"
+      if [ "$COMPOSITION" = "core-host-slim" ]; then
+        TOOL_EXTRA_SOURCES="src/compositions/cuda_disabled src/compositions/core_host_slim src/os"
+      else
+        TOOL_EXTRA_SOURCES="src/compositions/cuda_disabled src/compositions/backends_host_only src/os"
+      fi
+      ;;
+    svim)
+      TOOL_ENTRY="src/app/svim/main.spl"
+      TOOL_KIND="cli"
+      if [ "$COMPOSITION" = "core-host-slim" ]; then
+        TOOL_EXTRA_SOURCES="src/compositions/cuda_disabled src/compositions/core_host_slim"
+      else
+        TOOL_EXTRA_SOURCES="src/compositions/cuda_disabled src/compositions/backends_host_only"
+      fi
+      ;;
+    spm)
+      TOOL_ENTRY="src/app/spm/main.spl"
+      TOOL_KIND="cli"
+      if [ "$COMPOSITION" = "core-host-slim" ]; then
+        TOOL_EXTRA_SOURCES="src/compositions/cuda_disabled src/compositions/core_host_slim"
+      else
+        TOOL_EXTRA_SOURCES="src/compositions/cuda_disabled src/compositions/backends_host_only"
+      fi
+      ;;
+    libsimple_editor)
+      TOOL_ENTRY="src/lib/editor/core/launch.spl"
+      TOOL_KIND="lib"
+      if [ "$COMPOSITION" = "core-host-slim" ]; then
+        TOOL_EXTRA_SOURCES="src/compositions/cuda_disabled src/compositions/core_host_slim"
+      else
+        TOOL_EXTRA_SOURCES="src/compositions/cuda_disabled src/compositions/backends_host_only"
+      fi
+      ;;
+    libsimple_gui)
+      TOOL_ENTRY="src/lib/gui/__init__.spl"
+      TOOL_KIND="lib"
+      if [ "$COMPOSITION" = "core-host-slim" ]; then
+        TOOL_EXTRA_SOURCES="src/compositions/cuda_disabled src/compositions/core_host_slim"
+      else
+        TOOL_EXTRA_SOURCES="src/compositions/cuda_disabled src/compositions/backends_host_only"
+      fi
+      ;;
+    libsimple_skia)
+      TOOL_ENTRY="src/lib/skia/__init__.spl"
+      TOOL_KIND="lib"
+      if [ "$COMPOSITION" = "core-host-slim" ]; then
+        TOOL_EXTRA_SOURCES="src/compositions/cuda_disabled src/compositions/core_host_slim"
+      else
+        TOOL_EXTRA_SOURCES="src/compositions/cuda_disabled src/compositions/backends_host_only"
+      fi
+      ;;
+    libsimple_tooling_kernel)
+      TOOL_ENTRY="src/lib/tooling_kernel/__init__.spl"
+      TOOL_KIND="lib"
+      if [ "$COMPOSITION" = "core-host-slim" ]; then
+        TOOL_EXTRA_SOURCES="src/compositions/cuda_disabled src/compositions/core_host_slim"
+      else
+        TOOL_EXTRA_SOURCES="src/compositions/cuda_disabled src/compositions/backends_host_only"
+      fi
+      ;;
+    libsimple_smux)
+      TOOL_ENTRY="src/os/apps/smux/mod.spl"
+      TOOL_KIND="lib"
+      if [ "$COMPOSITION" = "core-host-slim" ]; then
+        TOOL_EXTRA_SOURCES="src/compositions/cuda_disabled src/compositions/core_host_slim src/os"
+      else
+        TOOL_EXTRA_SOURCES="src/compositions/cuda_disabled src/compositions/backends_host_only src/os"
       fi
       ;;
     macos_sandbox_worker)
@@ -517,6 +622,23 @@ verify_tool_artifact() {
   return 0
 }
 
+verify_lib_artifact() {
+  _art=$1
+  [ -f "$_art" ] && [ -s "$_art" ] || { echo "verify FAIL: missing or empty $_art" >&2; return 1; }
+  _magic=$(head -c 7 "$_art" 2>/dev/null || echo "")
+  _finfo=$(file -b "$_art" 2>/dev/null || echo "")
+  if [ "$_magic" != "!<arch>" ]; then
+    if [ -n "$_finfo" ] && printf '%s\n' "$_finfo" | grep -E -i -q 'ar archive|archive'; then
+      :
+    else
+      echo "verify FAIL: expected static ar archive for $_art, got magic='$_magic' file='$_finfo'" >&2
+      return 1
+    fi
+  fi
+  echo "verify PASS [lib] $(basename -- "$_art"): ${_finfo:-ar archive}"
+  return 0
+}
+
 smoke_tool_on_host() {
   _tname=$1
   _tkind=$2
@@ -631,7 +753,24 @@ run_selftest() {
   printf '%s\n' "$_dry_combo" | grep -Fqx 'TOOL_ARTIFACT=cs' || { echo "SELFTEST FAIL: missing cs in combo" >&2; exit 1; }
   printf '%s\n' "$_dry_combo" | grep -Fqx 'TOOL_ARTIFACT=macos_sandbox_worker' || { echo "SELFTEST FAIL: missing macos_sandbox_worker in combo" >&2; exit 1; }
   printf '%s\n' "$_dry_combo" | grep -Fqx 'TOOL_ARTIFACT=macos_sandbox_host' || { echo "SELFTEST FAIL: missing macos_sandbox_host in combo" >&2; exit 1; }
-  echo "PASS — cross-compile-platform-tools selftest (11 platforms, 16 tools + dry-run verified)"
+  _dry_cs=$(sh "$0" --platform darwin-arm64 --compiler /bin/true --out "$_st_tmp/cs" --tools caret_suite --dry-run)
+  printf '%s\n' "$_dry_cs" | grep -Fqx 'TOOL_ARTIFACT=spm' || { echo "SELFTEST FAIL: missing spm in caret_suite" >&2; exit 1; }
+  printf '%s\n' "$_dry_cs" | grep -Fqx 'TOOL_ARTIFACT=smux' || { echo "SELFTEST FAIL: missing smux in caret_suite" >&2; exit 1; }
+  printf '%s\n' "$_dry_cs" | grep -Fqx 'TOOL_ARTIFACT=ide' || { echo "SELFTEST FAIL: missing ide in caret_suite" >&2; exit 1; }
+  printf '%s\n' "$_dry_cs" | grep -Fqx 'TOOL_ARTIFACT=editor' || { echo "SELFTEST FAIL: missing editor in caret_suite" >&2; exit 1; }
+  printf '%s\n' "$_dry_cs" | grep -Fqx 'TOOL_ARTIFACT=svim' || { echo "SELFTEST FAIL: missing svim in caret_suite" >&2; exit 1; }
+  printf '%s\n' "$_dry_cs" | grep -Fqx 'TOOL_ARTIFACT=libsimple_editor.a' || { echo "SELFTEST FAIL: missing libsimple_editor.a in caret_suite" >&2; exit 1; }
+  printf '%s\n' "$_dry_cs" | grep -Fqx 'TOOL_ARTIFACT=libsimple_smux.a' || { echo "SELFTEST FAIL: missing libsimple_smux.a in caret_suite" >&2; exit 1; }
+  _dry_idelib=$(sh "$0" --platform windows-x86_64-msvc --compiler /bin/true --out "$_st_tmp/idelib" --tools ide_libs --dry-run)
+  printf '%s\n' "$_dry_idelib" | grep -Fqx 'TOOL_ARTIFACT=libsimple_editor.lib' || { echo "SELFTEST FAIL: missing libsimple_editor.lib" >&2; exit 1; }
+  printf '%s\n' "$_dry_idelib" | grep -Fqx 'TOOL_ARTIFACT=libsimple_gui.lib' || { echo "SELFTEST FAIL: missing libsimple_gui.lib" >&2; exit 1; }
+  printf '%s\n' "$_dry_idelib" | grep -Fqx 'TOOL_ARTIFACT=libsimple_skia.lib' || { echo "SELFTEST FAIL: missing libsimple_skia.lib" >&2; exit 1; }
+  printf '%s\n' "$_dry_idelib" | grep -Fqx 'TOOL_ARTIFACT=libsimple_tooling_kernel.lib' || { echo "SELFTEST FAIL: missing libsimple_tooling_kernel.lib" >&2; exit 1; }
+  printf '%s\n' "$_dry_idelib" | grep -Fqx 'TOOL_ARTIFACT=libsimple_smux.lib' || { echo "SELFTEST FAIL: missing libsimple_smux.lib" >&2; exit 1; }
+  _dry_dedup=$(sh "$0" --platform linux-x86_64 --compiler /bin/true --out "$_st_tmp/dedup" --tools core,caret_suite --dry-run)
+  _spm_cnt=$(printf '%s\n' "$_dry_dedup" | grep -Fxc 'TOOL_ARTIFACT=spm' || true)
+  [ "$_spm_cnt" -eq 1 ] || { echo "SELFTEST FAIL: expected deduplicated spm count=1, got $_spm_cnt" >&2; exit 1; }
+  echo "PASS — cross-compile-platform-tools selftest (11 platforms, 26 tools/libs + dry-run verified)"
   exit 0
 }
 
@@ -723,7 +862,7 @@ if [ "$DO_LIST_PLATFORMS" -eq 1 ]; then
   exit 0
 fi
 if [ "$DO_LIST_TOOLS" -eq 1 ]; then
-  for _t in $(printf '%s' "$ALL_TOOLS,$CARET_TOOLS,$DEVHUB_TOOLS,$MACOS_SANDBOX_TOOLS" | tr ',' ' '); do
+  for _t in $(printf '%s' "$ALL_TOOLS,$MACOS_SANDBOX_TOOLS" | tr ',' ' '); do
     resolve_tool "$_t"
     printf '%s\t%s\t%s\n' "$TOOL_NAME" "$TOOL_KIND" "$TOOL_ENTRY"
   done
@@ -784,7 +923,11 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "TOOLS=$TOOLS_CSV"
   for _t in $(printf '%s' "$TOOLS_CSV" | tr ',' ' '); do
     resolve_tool "$_t"
-    echo "TOOL_ARTIFACT=${TOOL_NAME}${T_EXE}"
+    if [ "$TOOL_KIND" = "lib" ]; then
+      echo "TOOL_ARTIFACT=${TOOL_NAME}${T_LIB_EXT}"
+    else
+      echo "TOOL_ARTIFACT=${TOOL_NAME}${T_EXE}"
+    fi
     echo "TOOL_EXTRA_SOURCES=${TOOL_NAME}:${TOOL_EXTRA_SOURCES}"
   done
   exit 0
@@ -1032,8 +1175,14 @@ for _t in $(printf '%s' "$TOOLS_CSV" | tr ',' ' '); do
     continue
   fi
   TOOLS_TOTAL=$((TOOLS_TOTAL + 1))
-  _art_name="${TOOL_NAME}${T_EXE}"
-  _art_path="$OUT_DIR/bin/$_art_name"
+  if [ "$TOOL_KIND" = "lib" ]; then
+    mkdir -p "$OUT_DIR/lib"
+    _art_name="${TOOL_NAME}${T_LIB_EXT}"
+    _art_path="$OUT_DIR/lib/$_art_name"
+  else
+    _art_name="${TOOL_NAME}${T_EXE}"
+    _art_path="$OUT_DIR/bin/$_art_name"
+  fi
   _tlog="$OUT_DIR/logs/tool-${TOOL_NAME}.log"
   _tcdir="$CACHE_DIR"
   echo "=== [tools-rc:$T_PLATFORM:$VARIANT] Building $_art_name ($TOOL_ENTRY) ==="
@@ -1061,27 +1210,37 @@ for _t in $(printf '%s' "$TOOLS_CSV" | tr ',' ' '); do
   if [ -n "$RUNTIME_PATH" ]; then
     set -- "$@" --runtime-path "$(native_path "$RUNTIME_PATH")"
   fi
-  _tool_mode_flags="--mode one-binary"
-  case "$LINK_MODE" in
-    one-binary)
-      _tool_mode_flags="--mode one-binary${LIBRARY_UNITS_FLAG:+ $LIBRARY_UNITS_FLAG}"
-      ;;
-    dynlib)
-      if [ "$T_FAMILY" = "windows-mingw" ] || [ "$T_FAMILY" = "windows-msvc" ]; then
+  if [ "$TOOL_KIND" = "lib" ]; then
+    if [ "$VARIANT" = "debug" ]; then
+      _t_profile="--profile=dev"
+    else
+      _t_profile="--profile=prod --release"
+    fi
+    _tool_mode_flags="--emit-archive --no-mangle"
+  else
+    _t_profile="$PROFILE_ARGS"
+    _tool_mode_flags="--mode one-binary"
+    case "$LINK_MODE" in
+      one-binary)
+        _tool_mode_flags="--mode one-binary${LIBRARY_UNITS_FLAG:+ $LIBRARY_UNITS_FLAG}"
+        ;;
+      dynlib)
+        if [ "$T_FAMILY" = "windows-mingw" ] || [ "$T_FAMILY" = "windows-msvc" ]; then
+          _tool_mode_flags="--mode one-binary --library-units"
+        else
+          _tool_mode_flags="--mode dynload --library-units-dynlib"
+        fi
+        ;;
+      static)
         _tool_mode_flags="--mode one-binary --library-units"
-      else
-        _tool_mode_flags="--mode dynload --library-units-dynlib"
-      fi
-      ;;
-    static)
-      _tool_mode_flags="--mode one-binary --library-units"
-      ;;
-  esac
+        ;;
+    esac
+  fi
   # shellcheck disable=SC2086
   set -- "$@" \
     --entry-closure \
     $_tool_mode_flags \
-    $PROFILE_ARGS \
+    $_t_profile \
     --threads "$THREADS" \
     --cache-dir "$(native_path "$_tcdir")" \
     --entry "$TOOL_ENTRY" \
@@ -1100,24 +1259,35 @@ for _t in $(printf '%s' "$TOOLS_CSV" | tr ',' ' '); do
   _tstatus="failed"
   _tsha="none"
   if [ "$_trc" -eq 0 ] && [ -s "$_art_path" ]; then
-    chmod +x "$_art_path" 2>/dev/null || true
-    if [ "$T_FAMILY" = "darwin" ] && command -v codesign >/dev/null 2>&1; then
-      if [ "$LINK_MODE" = "dynlib" ] && [ -d "$OUT_DIR/bin/lib" ]; then
-        for _dylib in "$OUT_DIR/bin/lib"/*.dylib; do
-          [ -f "$_dylib" ] && codesign -s - --force "$_dylib"
-        done
+    if [ "$TOOL_KIND" = "lib" ]; then
+      if [ "$VERIFY" -eq 1 ] && ! verify_lib_artifact "$_art_path"; then
+        _tstatus="failed_verify"
+        rm -f "$_art_path"
+      else
+        _tstatus="ok"
+        _tsha=$(sha256_of "$_art_path")
+        write_sha256_file "$_art_path"
       fi
-      codesign -s - --force "$_art_path"
-    fi
-    if [ "$VERIFY" -eq 1 ] && ! verify_tool_artifact "$_art_path"; then
-      _tstatus="failed_verify"
-      rm -f "$_art_path"
-    elif [ "$SMOKE_HOST" -eq 1 ] && [ "$HOST_PLAT" = "$T_PLATFORM" ] && ! smoke_tool_on_host "$TOOL_NAME" "$TOOL_KIND" "$_art_path"; then
-      _tstatus="failed_smoke"
     else
-      _tstatus="ok"
-      _tsha=$(sha256_of "$_art_path")
-      write_sha256_file "$_art_path"
+      chmod +x "$_art_path" 2>/dev/null || true
+      if [ "$T_FAMILY" = "darwin" ] && command -v codesign >/dev/null 2>&1; then
+        if [ "$LINK_MODE" = "dynlib" ] && [ -d "$OUT_DIR/bin/lib" ]; then
+          for _dylib in "$OUT_DIR/bin/lib"/*.dylib; do
+            [ -f "$_dylib" ] && codesign -s - --force "$_dylib"
+          done
+        fi
+        codesign -s - --force "$_art_path"
+      fi
+      if [ "$VERIFY" -eq 1 ] && ! verify_tool_artifact "$_art_path"; then
+        _tstatus="failed_verify"
+        rm -f "$_art_path"
+      elif [ "$SMOKE_HOST" -eq 1 ] && [ "$HOST_PLAT" = "$T_PLATFORM" ] && ! smoke_tool_on_host "$TOOL_NAME" "$TOOL_KIND" "$_art_path"; then
+        _tstatus="failed_smoke"
+      else
+        _tstatus="ok"
+        _tsha=$(sha256_of "$_art_path")
+        write_sha256_file "$_art_path"
+      fi
     fi
   else
     echo "ERROR: [tools-rc:$T_PLATFORM:$VARIANT] $_art_name failed (rc=$_trc); tail:" >&2

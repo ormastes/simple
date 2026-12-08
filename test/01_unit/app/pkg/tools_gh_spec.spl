@@ -51,11 +51,15 @@ fn _make_test_archive(root: text, ver: text, platform: text, bundle: text) -> (t
     val folder_name = "{prefix}-{ver}-{platform}"
     val src_dir = root + "/src/" + folder_name
     dir_create_all(src_dir + "/bin")
+    dir_create_all(src_dir + "/lib")
     file_write(src_dir + "/LICENSE", "MIT\n")
     file_write(src_dir + "/bin/simple_test_runner", "#!/bin/sh\necho runner-ok\n")
     file_write(src_dir + "/bin/simple_mcp_server", "#!/bin/sh\necho mcp-ok\n")
+    file_write(src_dir + "/lib/libsimple_editor.a", "!<arch>\n")
     val runner_sha = compute_file_sha256(src_dir + "/bin/simple_test_runner").unwrap()
     file_write(src_dir + "/bin/simple_test_runner.sha256", "{runner_sha}  simple_test_runner\n")
+    val editor_lib_sha = compute_file_sha256(src_dir + "/lib/libsimple_editor.a").unwrap()
+    file_write(src_dir + "/lib/libsimple_editor.a.sha256", "{editor_lib_sha}  libsimple_editor.a\n")
     val archive_name = "{folder_name}.tar.gz"
     val archive_path = root + "/" + archive_name
     val (_, _, rc) = process_run("tar", ["-czf", archive_path, "-C", root + "/src", folder_name])
@@ -119,9 +123,11 @@ describe "Package Manager GitHub Tools Downloader (app.pkg.tools_gh)":
             .to_equal("simple-backends-1.0.0-rc.80-linux-x86_64.tar.gz")
 
         expect(expand_requested_tool_names(["caret-suite", "devhub", "caret"]))
-            .to_equal(["caret", "cs", "devhub"])
+            .to_equal(["caret", "cs", "smux", "ide", "editor", "svim", "devhub", "spm"])
         expect(expand_requested_tool_names(["caret-devhub"]))
             .to_equal(["caret", "cs", "devhub"])
+        expect(expand_requested_tool_names(["ide-libs"]))
+            .to_equal(["libsimple_editor", "libsimple_gui", "libsimple_skia", "libsimple_tooling_kernel", "libsimple_smux"])
         expect(expand_requested_tool_names(["mcp"]))
             .to_equal(["simple_mcp_server", "simple_lsp_mcp_server", "serial_mcp", "t32_mcp", "t32_lsp_mcp"])
 
@@ -191,8 +197,8 @@ describe "Package Manager GitHub Tools Downloader (app.pkg.tools_gh)":
         expect(_is_err(bad_res)).to_equal(true)
         expect(file_exists(bad_dir + "/simple_test_runner")).to_equal(false)
 
-        # 2. Full install verifies SHA-256, extracts bin/, writes receipt
-        val install_dir = tmp + "/install-full"
+        # 2. Full install verifies SHA-256, extracts bin/ and lib/, writes receipt
+        val install_dir = tmp + "/install-full/bin"
         val ok_res = download_and_install_github_tools(ToolsInstallRequest(
             repo: "ormastes/simple", tag: "tools-1.0.0-rc.77", version: "", bundle: "tools",
             platform: "linux-aarch64", variant: "release", tool_names: [],
@@ -202,9 +208,10 @@ describe "Package Manager GitHub Tools Downloader (app.pkg.tools_gh)":
         )).unwrap()
         expect(ok_res.status).to_equal("installed")
         expect(ok_res.archive_sha256).to_equal(archive_sha)
-        expect(ok_res.installed.len()).to_equal(2)
+        expect(ok_res.installed.len()).to_equal(3)
         expect(file_exists(install_dir + "/simple_test_runner")).to_equal(true)
         expect(file_exists(install_dir + "/simple_mcp_server")).to_equal(true)
+        expect(file_exists(tmp + "/install-full/lib/libsimple_editor.a")).to_equal(true)
         expect(file_exists(install_dir + "/" + TOOLS_INSTALL_RECEIPT_FILE)).to_equal(true)
 
         val receipt = read_tools_install_receipt_text(install_dir).unwrap()
@@ -224,6 +231,19 @@ describe "Package Manager GitHub Tools Downloader (app.pkg.tools_gh)":
         expect(single_res.installed.len()).to_equal(1)
         expect(file_exists(single_dir + "/simple_test_runner")).to_equal(true)
         expect(file_exists(single_dir + "/simple_mcp_server")).to_equal(false)
+
+        # 3b. Single static-lib filter installs requested archive into sibling lib/ dir
+        val lib_bin_dir = tmp + "/install-lib/bin"
+        val lib_res = download_and_install_github_tools(ToolsInstallRequest(
+            repo: "ormastes/simple", tag: "tools-1.0.0-rc.77", version: "", bundle: "tools",
+            platform: "linux-aarch64", variant: "release", tool_names: ["libsimple_editor"],
+            install_dir: lib_bin_dir, cache_dir: tmp + "/cache", github_cli: "",
+            local_archive: archive_path, local_sha256_file: sha_path,
+            dry_run: false, force: false
+        )).unwrap()
+        expect(lib_res.installed.len()).to_equal(1)
+        expect(file_exists(tmp + "/install-lib/lib/libsimple_editor.a")).to_equal(true)
+        expect(file_exists(lib_bin_dir + "/simple_test_runner")).to_equal(false)
 
         # 4. Dry-run with explicit tag makes zero disk changes
         val dry_dir = tmp + "/install-dry"

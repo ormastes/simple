@@ -26,7 +26,7 @@ and publish an immutable GitHub prerelease (tools-<ver> / tools-v<ver>).
 
 Options:
   --tools <spec>         Tool preset or CSV (default: caret_devhub)
-                         Presets: caret_devhub, all, core, mcp, caret, macos_sandbox
+                         Presets: caret_devhub, caret_suite, ide_libs, all, core, mcp, caret, macos_sandbox
   --platform <name>      Target platform or 'auto' (default: auto)
   --compiler <path>      Simple compiler binary (optional; downloads SPK if omitted)
   --simple-rc-tag <tag>  Simple RC tag supplying compiler SPK (auto-discovered if empty)
@@ -97,7 +97,7 @@ platform_exe_suffix() {
 
 is_known_tool() {
   case "$1" in
-    simple_mcp_server|simple_lsp_mcp_server|simple_test_runner|simple_build_runner|simple_interpreter|serial_mcp|sj|cmm_lsp|t32_mcp|t32_lsp_mcp|t32_cli|caret|cs|devhub|macos_sandbox_worker|macos_sandbox_host)
+    simple_mcp_server|simple_lsp_mcp_server|simple_test_runner|simple_build_runner|simple_interpreter|serial_mcp|sj|cmm_lsp|t32_mcp|t32_lsp_mcp|t32_cli|caret|cs|smux|ide|editor|svim|devhub|spm|libsimple_editor|libsimple_gui|libsimple_skia|libsimple_tooling_kernel|libsimple_smux|macos_sandbox_worker|macos_sandbox_host)
       return 0
       ;;
     *)
@@ -123,11 +123,17 @@ resolve_tools_spec() {
     caret_devhub)
       printf '%s\n' "caret,cs,devhub"
       ;;
+    caret_suite|caret-suite)
+      printf '%s\n' "caret,cs,smux,ide,editor,svim,devhub,spm,libsimple_editor,libsimple_gui,libsimple_skia,libsimple_tooling_kernel,libsimple_smux"
+      ;;
+    ide_libs|ide-libs)
+      printf '%s\n' "libsimple_editor,libsimple_gui,libsimple_skia,libsimple_tooling_kernel,libsimple_smux"
+      ;;
     all)
-      printf '%s\n' "simple_mcp_server,simple_lsp_mcp_server,simple_test_runner,simple_build_runner,simple_interpreter,serial_mcp,sj,cmm_lsp,t32_mcp,t32_lsp_mcp,t32_cli"
+      printf '%s\n' "simple_mcp_server,simple_lsp_mcp_server,simple_test_runner,simple_build_runner,simple_interpreter,serial_mcp,sj,cmm_lsp,t32_mcp,t32_lsp_mcp,t32_cli,caret,cs,smux,ide,editor,svim,devhub,spm,libsimple_editor,libsimple_gui,libsimple_skia,libsimple_tooling_kernel,libsimple_smux"
       ;;
     core)
-      printf '%s\n' "simple_mcp_server,simple_lsp_mcp_server,simple_test_runner,simple_build_runner,simple_interpreter"
+      printf '%s\n' "simple_mcp_server,simple_lsp_mcp_server,simple_test_runner,simple_build_runner,simple_interpreter,spm"
       ;;
     mcp)
       printf '%s\n' "simple_mcp_server,simple_lsp_mcp_server,serial_mcp,t32_mcp,t32_lsp_mcp"
@@ -420,6 +426,13 @@ package_and_qualify() {
     [ -f "$_pq_f" ] || continue
     cp "$_pq_f" "$_pq_tdir/bin/"
   done
+  if [ -d "$_pq_pdir/lib" ]; then
+    for _pq_l in "$_pq_pdir/lib/"*; do
+      [ -f "$_pq_l" ] || continue
+      mkdir -p "$_pq_tdir/lib"
+      cp "$_pq_l" "$_pq_tdir/lib/"
+    done
+  fi
 
   sh "$PAYLOAD_CHECK_SCRIPT" --dir "$_pq_tdir" >/dev/null
   (cd "$_pq_pkg_dir" && tar -czf "${_pq_tname}.tar.gz" "$_pq_tname")
@@ -486,31 +499,35 @@ run_selftest() {
   printf '%s\n' "$_st_dry1" | grep -Fq "THREADS=1" || { echo "SELFTEST FAIL: expected default THREADS=1" >&2; exit 1; }
   printf '%s\n' "$_st_dry1" | grep -Fq "TOOLS_ARCHIVE=simple-tools-" || { echo "SELFTEST FAIL: missing TOOLS_ARCHIVE" >&2; exit 1; }
 
-  # 3. Debug variant + MCP + explicit tag dry-run
+  # 3. Debug variant + MCP + explicit tag dry-run + caret_suite dry-run
   _st_dry2=$(sh "$0" --platform linux-x86_64 --tools all --variant debug --tag tools-v1.0.0-rc.2 --simple-rc-tag compiler-v1.0.0-rc.2 --threads 2 --out-dir "$_st_tmp/out2" --dry-run)
   printf '%s\n' "$_st_dry2" | grep -Fq "TOOLS_ARCHIVE=simple-tools-1.0.0-rc.2-linux-x86_64-debug.tar.gz" || { echo "SELFTEST FAIL: missing debug tools archive name" >&2; exit 1; }
   printf '%s\n' "$_st_dry2" | grep -Fq "MCP_ARCHIVE=simple-mcp-1.0.0-rc.2-linux-x86_64-debug.tar.gz" || { echo "SELFTEST FAIL: missing debug mcp archive name" >&2; exit 1; }
   printf '%s\n' "$_st_dry2" | grep -Fq "THREADS=2" || { echo "SELFTEST FAIL: missing THREADS=2" >&2; exit 1; }
+  _st_dry3=$(sh "$0" --platform linux-x86_64 --tools caret_suite --out-dir "$_st_tmp/out3" --dry-run)
+  printf '%s\n' "$_st_dry3" | grep -Fq "TOOLS=caret,cs,smux,ide,editor,svim,devhub,spm,libsimple_editor" || { echo "SELFTEST FAIL: missing caret_suite tools list" >&2; exit 1; }
 
   # 4. Offline mock packaging + payload validation + platform-wide-tools-manifest qualification
   _st_sha="0123456789abcdef0123456789abcdef01234567"
   _st_exe=$(platform_exe_suffix "$_st_host")
   _st_pdir="$_st_tmp/in/platform-tools-$_st_host"
-  mkdir -p "$_st_pdir/bin"
+  mkdir -p "$_st_pdir/bin" "$_st_pdir/lib"
   for _st_b in caret cs devhub simple_mcp_server; do
     printf '#!/bin/sh\necho %s\n' "$_st_b" > "$_st_pdir/bin/${_st_b}${_st_exe}"
     chmod +x "$_st_pdir/bin/${_st_b}${_st_exe}"
     write_sha256_file "$_st_pdir/bin/${_st_b}${_st_exe}"
   done
+  printf '!<arch>\n' > "$_st_pdir/lib/libsimple_editor.a"
+  write_sha256_file "$_st_pdir/lib/libsimple_editor.a"
   cat > "$_st_pdir/receipt.sdn" <<EOF
 schema: simple-platform-tools-rc-receipt-v1
 source_revision: $_st_sha
 simple_rc_tag: compiler-v1.0.0-rc.9
 platform: $_st_host
 overall_status: ok
-tool_ok_count: 4
+tool_ok_count: 5
 tool_fail_count: 0
-tool_total_count: 4
+tool_total_count: 5
 EOF
   _st_manifest="$_st_tmp/platform-wide-tools-rc-manifest.sdn"
   package_and_qualify "tools-v1.0.0-rc.9" "compiler-v1.0.0-rc.9" "$_st_sha" "$_st_host" "release" "$_st_tmp/in" "$_st_tmp/pkg" "$_st_manifest"
@@ -519,6 +536,7 @@ EOF
   _st_mpkg="$_st_tmp/pkg/simple-mcp-1.0.0-rc.9-${_st_host}.tar.gz"
   [ -f "$_st_tpkg" ] && [ -f "${_st_tpkg}.sha256" ] || { echo "SELFTEST FAIL: missing packaged tools archive or sha256" >&2; exit 1; }
   [ -f "$_st_mpkg" ] && [ -f "${_st_mpkg}.sha256" ] || { echo "SELFTEST FAIL: missing packaged mcp archive or sha256" >&2; exit 1; }
+  tar -tzf "$_st_tpkg" | grep -Fq "lib/libsimple_editor.a" || { echo "SELFTEST FAIL: missing lib/libsimple_editor.a in tools archive" >&2; exit 1; }
   verify_sha256_file "$_st_tpkg" "${_st_tpkg}.sha256" || { echo "SELFTEST FAIL: tools sha256 verification failed" >&2; exit 1; }
   verify_sha256_file "$_st_mpkg" "${_st_mpkg}.sha256" || { echo "SELFTEST FAIL: mcp sha256 verification failed" >&2; exit 1; }
   grep -Fq "release_status: ready" "$_st_manifest" || { echo "SELFTEST FAIL: manifest not ready" >&2; exit 1; }
