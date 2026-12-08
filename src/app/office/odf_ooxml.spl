@@ -329,6 +329,8 @@ fn _docx_para_spans_in(para_xml: text, rels: [_DocxRelEntry], start_id: i32) -> 
             val close_tag = if is_ins: "</w:ins>" else: "</w:del>"
             val mark_tag_end = _find_from(para_xml, ">", mark_start)
             if mark_tag_end < 0:
+                for sp in _docx_runs_in(para_xml.slice(marker, para_xml.byte_len())):
+                    spans.push(sp)
                 i = para_xml.len()
                 continue
             val open_tag = para_xml.slice(mark_start, mark_tag_end + 1)
@@ -336,35 +338,41 @@ fn _docx_para_spans_in(para_xml: text, rels: [_DocxRelEntry], start_id: i32) -> 
             val date_ = _xml_unescape(_xml_attr(open_tag, "w:date"))
             val mark_end = _find_from(para_xml, close_tag, mark_tag_end)
             if mark_end < 0:
-                i = para_xml.len()
+                # Unbalanced in this slice (a range that partially overlaps
+                # a comment range): drop the wrapper, keep scanning its runs.
+                i = mark_tag_end + 1
                 continue
             val inner = para_xml.slice(mark_tag_end + 1, mark_end)
             val rid = next_id.to_text()
             next_id = next_id + 1
             # The writer nests comment and hyperlink wrappers inside the
             # revision wrapper, so the inner markup is parsed recursively.
+            # The outer revision id wins on every enclosed span, so a nested
+            # revision (a w:del inside a w:ins) is not listed: it would be an
+            # orphan RevisionDef no span refers to.
             val nested = _docx_para_spans_in(inner, rels, next_id)
-            next_id = nested.next_id
             for sp in nested.spans:
                 spans.push(TextSpan(text: sp.text, style: sp.style, link_url: sp.link_url, footnote_id: sp.footnote_id, comment_id: sp.comment_id, revision_id: rid))
             var kind_ = "insert"
             if is_del:
                 kind_ = "delete"
             revisions.push(RevisionDef(id: rid, author: author, kind: kind_, timestamp_text: date_))
-            for rd in nested.revisions:
-                revisions.push(rd)
             i = mark_end + close_tag.len()
             continue
         if is_comment:
             val cs_tag_end = _find_from(para_xml, "/>", cs)
             if cs_tag_end < 0:
+                for sp in _docx_runs_in(para_xml.slice(marker, para_xml.byte_len())):
+                    spans.push(sp)
                 i = para_xml.len()
                 continue
             val cid = _xml_attr(para_xml.slice(cs, cs_tag_end + 2), "w:id")
             val range_end_tag = "<w:commentRangeEnd w:id=\"{cid}\"/>"
             val comment_end = _find_from(para_xml, range_end_tag, cs_tag_end)
             if comment_end < 0:
-                i = para_xml.len()
+                # Range ends outside this slice (partial overlap with a
+                # revision): drop the marker, keep scanning its runs.
+                i = cs_tag_end + 2
                 continue
             val inner = para_xml.slice(cs_tag_end + 2, comment_end)
             val nested = _docx_para_spans_in(inner, rels, next_id)
@@ -381,8 +389,13 @@ fn _docx_para_spans_in(para_xml: text, rels: [_DocxRelEntry], start_id: i32) -> 
             continue
         val tag_end = _find_from(para_xml, ">", h)
         val hclose = _find_from(para_xml, "</w:hyperlink>", h)
-        if tag_end < 0 or hclose < 0:
+        if tag_end < 0:
+            for sp in _docx_runs_in(para_xml.slice(marker, para_xml.byte_len())):
+                spans.push(sp)
             i = para_xml.len()
+            continue
+        if hclose < 0:
+            i = tag_end + 1
             continue
         val attrs = para_xml.slice(h, tag_end)
         val url = _docx_rel_target(rels, _xml_attr(attrs, "r:id"))

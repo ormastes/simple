@@ -137,6 +137,16 @@ fn _doc_payload(doc: RichDocument) -> text:
         out = "{out}{line}\n"
     out
 
+fn _wr(t: text) -> text:
+    "<w:r><w:t>{t}</w:t></w:r>"
+
+fn _para_text(doc: RichDocument) -> text:
+    var out = ""
+    for block in doc.blocks:
+        for s in block.spans:
+            out = "{out}{s.text}"
+    out
+
 fn _docx_run_style(rpr: text) -> text:
     """Style of the single run in a one-paragraph document.xml carrying `rpr`."""
     val xml = "<w:body><w:p><w:r><w:rPr>{rpr}</w:rPr><w:t>x</w:t></w:r></w:p></w:body>"
@@ -269,8 +279,24 @@ describe "Writer save-as: lossy exports are refused or reported, never silent":
         val path = "{dir}/report.txt"
         write_file(path, "ORIGINAL")
         file_set_mode(dir, 0o555)
-        val outcome = _outcome(writer_save_as(_plain_doc(), path, "txt", false))
-        val kept = read_file(path)
+        # Root ignores directory modes: when a probe write still succeeds, use
+        # a target root cannot replace either, a non-empty directory, and
+        # check that its content is unchanged.
+        val probe = "{dir}/probe.tmp"
+        val as_root = write_file(probe, "x")
+        var outcome = ""
+        var kept = ""
+        if as_root:
+            file_set_mode(dir, 0o755)
+            file_delete(probe)
+            val target = "{dir}/report_dir"
+            mkdir_p(target)
+            write_file("{target}/keep.txt", "ORIGINAL")
+            outcome = _outcome(writer_save_as(_plain_doc(), target, "txt", false))
+            kept = read_file("{target}/keep.txt")
+        else:
+            outcome = _outcome(writer_save_as(_plain_doc(), path, "txt", false))
+            kept = read_file(path)
         file_set_mode(dir, 0o755)
         # @capture(text): outcome and file content after the refused write
         step("Verify the save reported WriteFailed and the original content is unchanged")
@@ -306,3 +332,24 @@ describe "Writer save-as: lossy exports are refused or reported, never silent":
         # @capture(text): block/span payload of the reloaded document
         step("Verify the reloaded payload matches the saved document span for span")
         expect(_doc_payload(back)).to_equal(_doc_payload(doc))
+
+    it "keeps every run's text when a comment range and a tracked insertion partially overlap":
+        # @req REQ-WP12-013
+        step("Parse a comment that starts inside an insertion and ends after it")
+        val starts_inside = "<w:body><w:p><w:ins w:id=\"1\" w:author=\"a\" w:date=\"d\">{_wr("A")}<w:commentRangeStart w:id=\"3\"/>{_wr("B")}</w:ins>{_wr("C")}<w:commentRangeEnd w:id=\"3\"/></w:p></w:body>"
+        step("Parse a comment that starts before an insertion and ends inside it")
+        val ends_inside = "<w:body><w:p><w:commentRangeStart w:id=\"3\"/>{_wr("A")}<w:ins w:id=\"1\" w:author=\"a\" w:date=\"d\">{_wr("B")}<w:commentRangeEnd w:id=\"3\"/>{_wr("C")}</w:ins>{_wr("D")}</w:p></w:body>"
+        # @capture(text): concatenated span text of each parsed paragraph
+        step("Verify no run's text is lost in either overlap shape")
+        expect(_para_text(docx_document_xml_to_document(starts_inside, "t"))).to_equal("ABC")
+        expect(_para_text(docx_document_xml_to_document(ends_inside, "t"))).to_equal("ABCD")
+
+    it "records exactly one revision for a deletion nested inside an insertion":
+        # @req REQ-WP12-014
+        step("Parse an insertion whose runs include a nested deletion")
+        val xml = "<w:body><w:p><w:ins w:id=\"1\" w:author=\"a\" w:date=\"d\">{_wr("A")}<w:del w:id=\"2\" w:author=\"b\" w:date=\"d\"><w:r><w:delText>B</w:delText></w:r></w:del></w:ins></w:p></w:body>"
+        val doc = docx_document_xml_to_document(xml, "t")
+        # @capture(text): revision count and the payload of every span
+        step("Verify every span's revision resolves and no orphan revision is listed")
+        expect(doc.revisions.len()).to_equal(1)
+        expect(_doc_payload(doc)).to_equal("p|A/n////a:insert|B/n////a:insert\n")
