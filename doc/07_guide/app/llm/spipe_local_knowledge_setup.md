@@ -6,16 +6,16 @@ machine-specific checkout paths remain in a private local registry.
 
 ## Canonical home deployment
 
-The September 29 layout places reusable core at `{home}/.spipe` and private/local
-knowledge at `{home}/spipe`. `{home}/spipe/common` links to `{home}/.spipe`; project
+The December 8 selected layout places reusable core at `{home}/spipe` and private/local
+knowledge at `{home}/.spipe`. `{home}/.spipe/common` links to `{home}/spipe`; project
 `.spipe/common` links through that private workspace route. Set `SPIPE_HOME`
 to override core and `SPIPE_WORKSPACE` to override the private workspace.
 Keep these roots distinct, including when either is a symlink.
 
 ```text
-{home}/.spipe/                 reusable SPipe core checkout
-{home}/spipe/                  private/local workspace
-├── common -> {home}/.spipe
+{home}/spipe/                 reusable SPipe core checkout
+{home}/.spipe/                  private/local workspace
+├── common -> {home}/spipe
 ├── companies/            authorized company and organization knowledge
 ├── projects/             independent project registrations
 ├── users/                personal knowledge and private mount paths
@@ -30,30 +30,36 @@ Use real checkout-relative executable paths when launching commands.
 From an existing core checkout, preview installation and then apply it:
 
 ```sh
-node scripts/install-spipe.mjs --checkout "{home}/.spipe" --workspace "{home}/spipe"
-node scripts/install-spipe.mjs --checkout "{home}/.spipe" --workspace "{home}/spipe" --apply
+node scripts/install-spipe.mjs --checkout "{home}/spipe" --workspace "{home}/.spipe"
+node scripts/install-spipe.mjs --checkout "{home}/spipe" --workspace "{home}/.spipe" --apply
 ```
 
 From the core checkout, run `sh scripts/setup-local-knowledge.sh --mode user`
 (or `scripts/setup-local-knowledge.ps1 -Mode user`). Setup creates no remote
 and uploads no private content. Use the core installer for a new installation.
-Existing reversed-layout directories must be inventoried and migrated explicitly;
-setup must preserve existing data and reject a conflicting `common` link.
+Existing reversed-layout directories are discovered in place only when neither
+root is explicitly selected. Migration remains an explicit reviewed operation;
+setup preserves existing data and rejects a conflicting `common` link.
+The external core installer must implement the same contract; the Simple
+wrapper evidence below is not upstream core installation qualification.
 Legacy project submodules remain compatibility routes with their pins intact.
 
 ## After cloning a project
 
-Run the host bootstrap:
+Run the host bootstrap. The POSIX pre-SDK wrapper requires Git and `jq`
+for strict package.json identity inspection; PowerShell uses its own JSON
+parser. This is a bootstrap host prerequisite, not an installed Simple
+runtime dependency.
 
 ```sh
-SPIPE_HOME="{home}/.spipe" SPIPE_WORKSPACE="{home}/spipe" sh scripts/setup-spipe-local.shs --project example-project
+SPIPE_HOME="{home}/spipe" SPIPE_WORKSPACE="{home}/.spipe" sh scripts/setup-spipe-local.shs --project example-project
 ```
 
 On PowerShell, launch from the Simple checkout:
 
 ```powershell
-$env:SPIPE_HOME = '{home}/.spipe'
-$env:SPIPE_WORKSPACE = '{home}/spipe'
+$env:SPIPE_HOME = '{home}/spipe'
+$env:SPIPE_WORKSPACE = '{home}/.spipe'
 ./scripts/setup-spipe-local.ps1 -Project example-project
 ```
 
@@ -131,12 +137,15 @@ knowledge to `hosts/machines/<host>/`, and private account paths to
 `users/<user>/hosts/<host>/mounts.json`. Host defaults/profiles describe desired
 setup; runtime probes provide actual capability evidence.
 
-The canonical resolver selects explicit `SPIPE_HOME`, then project `.spipe/common`,
-legacy `.spipe/spipe`, `.spipe/spipe_project`, and identified `.spipe` packages.
-Home fallbacks are `{home}/.spipe`, `{home}/spipe/common`, legacy `{home}/spipe`,
-and legacy `{home}/.spipe/common`, followed by the current identified package.
-Project pins retain precedence; route migration never silently upgrades or
-removes a recorded submodule.
+The Simple wrapper first honors recorded project Gitlinks at
+`.spipe/common`, `.spipe/spipe`, `.spipe/spipe_project` or direct `.spipe`;
+ambiguity, dirty checkout, ignored local content before a pin change,
+an invalid pin or overlapping private root fails closed. Both selected
+roots are expanded, verified and forwarded to the pinned delegate. For unpinned
+projects explicit roots precede home discovery. Home defaults are
+`{home}/spipe` core and `{home}/.spipe` private; the old reversed pair is a
+compatibility fallback in place. The wider shared scope locator remains W1.
+Route migration never silently upgrades or removes a recorded submodule.
 
 Load task skills, enter authorized scope/wiki indexes, retrieve relevant leaves,
 reuse only matching runtime state, then follow `doc` for approved decisions and
