@@ -19,7 +19,7 @@ use simple_runtime::value::diagram_sffi;
 
 use crate::error::CompileError;
 use crate::interpreter::{
-    evaluate_expr, is_coverage_enabled, is_execution_limit_enabled, is_timeout_exceeded,
+    check_execution_limit, evaluate_expr, is_coverage_enabled, is_execution_limit_enabled, is_timeout_exceeded,
     recursion_depth_budget, timeout_limit_secs, CONST_NAMES, EXTERN_FUNCTIONS,
     FUNCTION_OVERLOADS, GLOBAL_ENUMS, IMMUTABLE_VARS, MODULE_GLOBALS, PRELUDE_UNSHADOWABLE,
 };
@@ -607,6 +607,7 @@ struct ExecCtx<'a> {
     call_count: u64,
     depth: usize,
     depth_limit: Option<usize>,
+    execution_limit_enabled: bool,
 }
 
 fn eval_unary(op: FastUnaryOp, v: FastVal) -> Result<FastVal, CompileError> {
@@ -842,6 +843,9 @@ fn exec_stmts(
                             timeout_secs: timeout_limit_secs(),
                         });
                     }
+                    if ctx.execution_limit_enabled {
+                        check_execution_limit()?;
+                    }
                     iter = iter.wrapping_add(1);
                     let c = eval_expr(cond, slots, callee_map, ctx)?;
                     if !truthy(c)? {
@@ -876,6 +880,9 @@ fn call_fn(fn_idx: usize, slots: &mut [FastVal], ctx: &mut ExecCtx<'_>) -> Resul
         return Err(CompileError::TimeoutExceeded {
             timeout_secs: timeout_limit_secs(),
         });
+    }
+    if ctx.execution_limit_enabled {
+        check_execution_limit()?;
     }
     ctx.call_count = ctx.call_count.wrapping_add(1);
     ctx.depth += 1;
@@ -943,7 +950,6 @@ pub(crate) fn try_exec_fast_fn(
     impl_methods: &ImplMethods,
 ) -> Result<FastCallOutcome, CompileError> {
     if is_coverage_enabled()
-        || is_execution_limit_enabled()
         || crate::runtime_profile::is_profiling_active()
         || diagram_sffi::is_diagram_enabled()
         || is_call_trace_active()
@@ -1024,6 +1030,7 @@ pub(crate) fn try_exec_fast_fn(
         call_count: 0,
         depth: base_depth,
         depth_limit,
+        execution_limit_enabled: is_execution_limit_enabled(),
     };
     if resolved.iter().all(|f| f.is_pure_i64) {
         let mut i64_slots = [0i64; 8];
@@ -1245,6 +1252,9 @@ fn exec_i64_stmts(
                             timeout_secs: timeout_limit_secs(),
                         });
                     }
+                    if ctx.execution_limit_enabled {
+                        check_execution_limit()?;
+                    }
                     iter = iter.wrapping_add(1);
                     if !eval_i64_cond(cond, slots, callee_map, ctx)? {
                         break;
@@ -1278,6 +1288,9 @@ fn call_i64_fn(fn_idx: usize, slots: &mut [i64; 8], ctx: &mut ExecCtx<'_>) -> Re
         return Err(CompileError::TimeoutExceeded {
             timeout_secs: timeout_limit_secs(),
         });
+    }
+    if ctx.execution_limit_enabled {
+        check_execution_limit()?;
     }
     ctx.call_count = ctx.call_count.wrapping_add(1);
     ctx.depth += 1;
