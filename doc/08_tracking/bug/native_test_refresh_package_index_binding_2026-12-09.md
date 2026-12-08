@@ -32,3 +32,21 @@ inherited admission read to match the refreshed source handle. Also execute
 the original native spec via the standalone runner and require actual
 assertions, not merely a successful compiler process. No automatic cold
 graph admission or fallback is permitted. Execution remains pending.
+
+## Executed scoped regression
+
+Candidate source `82b75c0f18a6e9f765694496c15484408df6e94f` was compiled
+by the attempt-4 admitted native producer SHA `5113610940bf...`. Its build
+log records the published executable (SHA-256
+`261848298cdd8c3cb5ad2f2b68785fcc20f3f9e335975ef47c33e96db835db4d`).
+The outer compile command later terminated with status 143; no successful
+build-row or installed SDK qualification is inferred from it.
+
+The retained executable actually ran from isolated committed fixture
+`2889413d587d61cce33ba4a15f941227d7ee8d46` with a fresh private cache and cold
+source inventory. It returned exit 0 and printed `PASS
+package_index_refresh_native_probe: two source scopes, two bound index digests`.
+Output SHA-256 `9ffcf578275a03230f1881a56b50ebc5dc39b9cf64a7e9d2778c7f19e378221d`.
+This proves the paired helper and inherited check on two real source scopes
+in one process; the standalone native runner and actual spawned workers
+remain to be qualified using a complete compiler CLI.
