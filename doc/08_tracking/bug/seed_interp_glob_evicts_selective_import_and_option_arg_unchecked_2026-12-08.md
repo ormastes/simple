@@ -1,11 +1,13 @@
 # Seed interpreter: a later glob import evicts a selective import; `T?` -> `T` call args unchecked on run/test
 
 Date: 2026-12-08
-Status: OPEN. Half 1 and the run/test half of 2 are in the Rust seed, which
-needs a rebuild and redeploy; nothing landed there. The self-hosted compile
-half of 2 has a **warning-level** stage 1 (E-OPTION-ARG, 2026-12-08, see
-"Stage 1 landed" below); it is not a hard error yet because the cross-module
-fallout could not be measured on this host.
+Status: PART 1 FIXED in the Rust seed (branch
+`work/seed-glob-import-20261208`; needs a seed redeploy to take effect on
+`bin/local/simple`). PART 2 is still OPEN: the run/test half is in the Rust
+seed and nothing landed there; the self-hosted compile half has a
+**warning-level** stage 1 (E-OPTION-ARG, 2026-12-08, see "Stage 1 landed"
+below); it is not a hard error yet because the cross-module fallout could not
+be measured on this host.
 Found by: follow-up to PR #15370 (`compiler.common.config.env_get` collision).
 Same-lane code fix: branch `work/env-get-collisions-20261208` removed the three
 remaining `env_get -> text?` collisions. That PR fixes instances only, not
@@ -104,7 +106,80 @@ protects it, and `push_layer` removes it from that table. The lookup at
 `value.rs` `ModuleBindings::get` would already prefer `forward` over layers
 if the entry still existed.
 
-### Proposed fix (needs a seed rebuild)
+### Fix (2026-12-08, branch `work/seed-glob-import-20261208`)
+
+Scope: callables resolved through the binding table (the Priority-4
+overload / import-bound call path), which is where both cases surfaced.
+
+- `value.rs` `ModuleBindings` now tracks which `forward` entries came from a
+  glob expanded name by name (`from_glob`). `push_layer` evicts only those;
+  an EXPLICIT entry (selective import, alias, selective re-export) is kept,
+  and `insert_from_glob` never replaces one. `get` already preferred
+  `forward` over layers, so an explicit import now wins in either `use`
+  order. The flattened-marker glob expansion
+  (`interpreter_eval.rs` `record_resolved_import_binding`, local `*`) records
+  through the new `record_owner_glob_binding`.
+- `interpreter_call/mod.rs` `import_bound_candidate`: when the caller does not
+  define the name and no `forward` entry answers it, the new
+  `ModuleBindings::layer_bindings` lists every distinct binding the glob
+  layers offer. Each is walked through re-export facades
+  (`walk_import_binding_to_declaration`, the former inline loop) to its
+  DECLARING (owner, name); invisible declarations are dropped and public ones
+  preferred, as in `flatten_glob_declarers`. Two or more distinct
+  declarations are the error `ambiguous call to `name`: N glob imports of
+  `<module>` provide it ...` (same `[compiler_cross_module_private_symbol_collision]`
+  tag as `lowerer.rs`). Exactly one is used directly.
+- Same-signature duplicates: measured on the old seed, the JIT lane ALSO
+  refuses two same-signature glob sources (`ambiguous call to gip_probe`,
+  then demotes). The interpreter now matches it and errors too, so the
+  "same-signature keeps the warning" line of the proposal below was not
+  followed. The co-compiled-definition WARNING is unchanged.
+
+Evidence (old seed `c51f041049ac5486`, new seed built from the branch
+`a89e5739d544dab2`, `build/cargo-target/release/simple`):
+
+- `test/01_unit/compiler/95.interp/glob_import_explicit_precedence_spec.spl`
+  (fixtures `test/fixtures/compiler/glob_import_precedence/`, binary from
+  `SIMPLE_BIN`): old seed 3/8 pass (selective-then-glob printed
+  `OTHER_FORM`; two globs printed `OTHER_FORM` rc=0 on interpreter and after
+  JIT demotion), new seed 8/8.
+- Rust: `value_tests_glob_precedence.rs` (4 tests) beside the existing
+  `value_tests_foreign_thread_bindings.rs`.
+- No change on either binary for `env_get_option_collision_spec`,
+  `driver_config_layout_spec`, `same_name_fn_binding_spec`,
+  `local_fn_shadows_spec_dsl_spec`, `spec_wrapper_dsl_gate_spec`,
+  `ambiguous_co_compiled_call_compile_error_spec`,
+  `ambiguous_co_compiled_fn_call_error_spec`, `import_warning_spec`,
+  `jit_module_namespace_import_spec`, `use_lazy_first_use_spec`,
+  `dbd_implicit_self_read_and_imported_static_call_spec`, and six multi-glob
+  `test/01_unit/lib` specs under `SIMPLE_EXECUTION_MODE=interpreter`
+  (pre-existing failures in `same_name_fn_binding`, `spec_wrapper_dsl_gate`,
+  `import_warning`, `rt_hal_exact_type_id` are identical on both).
+
+JIT parity, measured per shape (old seed / new seed, `jit` vs `interpreter`):
+
+| shape (in a non-entry module unless noted) | JIT (both seeds) | old interp | new interp |
+|---|---|---|---|
+| selective then glob | `TEXT_FORM` | `OTHER_FORM` | `TEXT_FORM` |
+| two globs, different signatures | ambiguous, demotes | `OTHER_FORM` | ambiguous error |
+| two globs, same signature | ambiguous, demotes | picks one | ambiguous error |
+| two globs splitting an overload set (`f(i64)` / `f(text)`) | ambiguous, demotes | scored by args | ambiguous error |
+| glob of a module that only IMPORTS `f` + glob of a declarer | ambiguous, demotes | declarer's `f` | ambiguous error |
+| ENTRY file with two globs | ambiguous, demotes | first glob's `f` | first glob's `f` (unchanged) |
+
+Residual: the ENTRY module records globs through `interpreter_eval.rs`
+(`ImportTarget::Glob` copies each export into `functions`/env and records only
+the latest `*` edge, no binding layers), so the two-glob check never sees
+both sources there. Entry files (every spec) still pick a definition instead
+of erroring after JIT demotion. Not changed here: spec files carry many globs,
+and widening the hard error to them needs its own false-positive census.
+
+Not covered: module GLOBAL values (non-callables) resolve through the env
+layers, not the binding table; that path was not exercised. The #15370
+"transitive" residual above was
+not reproduced and is not addressed.
+
+### Original proposal (superseded by the fix above)
 
 - In `push_layer`, do not evict `forward` entries recorded by a selective
   import. Keep a per-entry `explicit` flag, or keep a set of explicit names.
