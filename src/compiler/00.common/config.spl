@@ -3,15 +3,19 @@
 # Configuration types and loaders for the compiler.
 # Supports: .sdn files, env vars, CLI args, profile selection.
 
-# env_get inlined here to avoid L0→L7 layer violation (was: use compiler.backend.sffi)
+# Env lookup inlined here to avoid L0→L7 layer violation (was: use compiler.backend.sffi).
+# Private and uniquely named on purpose: as `pub fn env_get(key) -> text?` it
+# collided with std.env.env_get (`-> text`); the interpreter resolved whichever
+# module loaded first, so driver_types.spl passed an unset SIMPLE_SAFETY_PROFILE
+# to policy_from_env_value(raw: text) as Option::None (to_lower on enum).
 use std.common.mcdc.model.{McdcMode, mcdc_mode_from_text}
 use std.common.convert.{try_parse_int}
 @unsafe(reason: "raw nullable compiler environment lookup", capabilities: [ffi])
 extern fn rt_env_get(key: text) -> text?
 
-@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in env_get", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _compiler_config_env_get_opt", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 @always_inline
-pub fn env_get(key: text) -> text?:
+fn _compiler_config_env_get_opt(key: text) -> text?:
     unsafe(capabilities: [ffi]):
         rt_env_get(key)
 
@@ -87,14 +91,14 @@ struct CompilerConfig:
     mcdc_exclude: text
 
 pub fn compiler_mcdc_owner_bytes_from_env() -> i64:
-    if val owner_value = env_get("SIMPLE_MCDC_OWNER_BYTES"):
+    if val owner_value = _compiler_config_env_get_opt("SIMPLE_MCDC_OWNER_BYTES"):
         if val parsed_owner = try_parse_int(owner_value):
             if parsed_owner > 0:
                 return parsed_owner
     1048576
 
 pub fn compiler_mcdc_global_bytes_from_env(owner_bytes: i64) -> i64:
-    if val global_value = env_get("SIMPLE_MCDC_GLOBAL_BYTES"):
+    if val global_value = _compiler_config_env_get_opt("SIMPLE_MCDC_GLOBAL_BYTES"):
         if val parsed_global = try_parse_int(global_value):
             if parsed_global >= owner_bytes:
                 return parsed_global
@@ -126,11 +130,11 @@ impl CompilerConfig:
         config.mcdc_global_bytes = compiler_mcdc_global_bytes_from_env(
             config.mcdc_owner_bytes)
 
-        val profile_env = env_get("SIMPLE_PROFILE")
+        val profile_env = _compiler_config_env_get_opt("SIMPLE_PROFILE")
         if val profile_value = profile_env:
             config.profile = CompilerProfile.from_text(profile_value)
 
-        val log_env = env_get("SIMPLE_LOG")
+        val log_env = _compiler_config_env_get_opt("SIMPLE_LOG")
         if val log_value = log_env:
             config.log_level = match log_value:
                 case "trace": 20
@@ -140,26 +144,26 @@ impl CompilerConfig:
                 case "error": 1
                 case _: 0
 
-        val det_env = env_get("SIMPLE_DETERMINISTIC")
+        val det_env = _compiler_config_env_get_opt("SIMPLE_DETERMINISTIC")
         if val det_value = det_env:
             if det_value == "1":
                 config.deterministic = true
 
-        val cov_env = env_get("SIMPLE_COVERAGE")
+        val cov_env = _compiler_config_env_get_opt("SIMPLE_COVERAGE")
         if val cov_value = cov_env:
             if cov_value == "1":
                 config.coverage_enabled = true
 
-        val mcdc_env = env_get("SIMPLE_MCDC_MODE")
+        val mcdc_env = _compiler_config_env_get_opt("SIMPLE_MCDC_MODE")
         if val mcdc_value = mcdc_env:
             if val parsed_mode = mcdc_mode_from_text(mcdc_value):
                 config.mcdc_mode = parsed_mode
 
-        if val include_value = env_get("SIMPLE_MCDC_INCLUDE"):
+        if val include_value = _compiler_config_env_get_opt("SIMPLE_MCDC_INCLUDE"):
             config.mcdc_include = include_value
-        if val exclude_value = env_get("SIMPLE_MCDC_EXCLUDE"):
+        if val exclude_value = _compiler_config_env_get_opt("SIMPLE_MCDC_EXCLUDE"):
             config.mcdc_exclude = exclude_value
-        if val rt_hal_plan = env_get("SIMPLE_RT_HAL_PLAN"):
+        if val rt_hal_plan = _compiler_config_env_get_opt("SIMPLE_RT_HAL_PLAN"):
             config.values["rt-hal-plan"] = rt_hal_plan
 
         config
@@ -264,7 +268,7 @@ class Logger:
 
     static fn from_env() -> Logger:
         """Create logger with level from SIMPLE_LOG env var."""
-        val env_val = env_get("SIMPLE_LOG")
+        val env_val = _compiler_config_env_get_opt("SIMPLE_LOG")
         var level = 0
         if val log_value = env_val:
             level = match log_value:

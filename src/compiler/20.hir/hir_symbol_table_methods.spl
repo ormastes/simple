@@ -36,6 +36,13 @@ pub fn hir_declaration_origin_snapshot_skipped_v1(symbol_defining_module: text, 
         return false
     _hir_symbol_path_is_scv_snapshot_v1(symbol_defining_module) or _hir_symbol_path_is_scv_snapshot_v1(source_path) or _hir_symbol_path_is_scv_snapshot_v1(owner)
 
+fn _hir_prune_name_ids_v1(source: Dict<text, i64>, drop: Dict<i64, bool>) -> Dict<text, i64>:
+    var kept: Dict<text, i64> = {}
+    for key in source.keys():
+        if not drop.has(source[key]):
+            kept[key] = source[key]
+    kept
+
 fn _hir_module_callable_key(module_name: text, field_name: text) -> text:
     module_name + "#" + field_name
 
@@ -466,6 +473,48 @@ impl SymbolTable:
                 kept_callables[key] = self.module_callables[key]
         self.module_callables = kept_callables
         retract.len()
+
+    me prune_symbol_rows_v1(drop: Dict<i64, bool>) -> i64:
+        """Drop the symbol rows in `drop` and every name index entry that
+        resolves to one of them: `exact_symbols`, `qualified_functions`,
+        `qualified_types`, `module_callables`, `root_scope_symbols`,
+        `structural_union_symbols`/`_owners` and each scope's `symbols`.
+        Unlike retract_symbol_rows_v1 no index is left pointing at a missing
+        row. Entries that resolve to kept rows are carried unchanged, and
+        `next_symbol_id` is not rewound. Every map is rebuilt without the
+        keys (no Dict remove/clear; see retract_symbol_rows_v1). Caller: the
+        MIR shard interface projection (hir_interface_symbol_prune_v1).
+        Returns the number of symbol rows removed."""
+        var removed: i64 = 0
+        for raw in drop.keys():
+            if self.symbols.has(raw):
+                removed = removed + 1
+        if removed == 0:
+            return 0
+        var kept_symbols: Dict<i64, HirSymbol> = {}
+        for raw in self.symbols.keys():
+            if not drop.has(raw):
+                kept_symbols[raw] = self.symbols[raw]
+        self.symbols = kept_symbols
+        self.exact_symbols = _hir_prune_name_ids_v1(self.exact_symbols, drop)
+        self.qualified_functions = _hir_prune_name_ids_v1(self.qualified_functions, drop)
+        self.qualified_types = _hir_prune_name_ids_v1(self.qualified_types, drop)
+        self.module_callables = _hir_prune_name_ids_v1(self.module_callables, drop)
+        self.structural_union_symbols = _hir_prune_name_ids_v1(self.structural_union_symbols, drop)
+        var kept_owners: Dict<i64, text> = {}
+        for raw in self.structural_union_owners.keys():
+            if not drop.has(raw):
+                kept_owners[raw] = self.structural_union_owners[raw]
+        self.structural_union_owners = kept_owners
+        var kept_scopes: Dict<i64, Scope> = {}
+        for key in self.scopes.keys():
+            val scope: Scope = self.scopes[key]
+            kept_scopes[key] = Scope(..scope, symbols: _hir_prune_name_ids_v1(scope.symbols, drop))
+        self.scopes = kept_scopes
+        # A decoded table carries root_scope_symbols as its own dictionary;
+        # rebuild it the same way rather than aliasing scope 0.
+        self.root_scope_symbols = _hir_prune_name_ids_v1(self.root_scope_symbols, drop)
+        removed
 
     fn symbol_name_scalar_raw(raw: i64) -> text:
         """Return a symbol name without transporting `HirSymbol?`.

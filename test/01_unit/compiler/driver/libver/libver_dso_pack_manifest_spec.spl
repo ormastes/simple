@@ -1,0 +1,311 @@
+"""
+Unit specification for Carbon 4-OS DSO / import-lib naming, `simple_rt_core`,
+`pack_manifest.sdn` (`simple.carbon-pack-manifest/v1`), stat-witness admission,
+and AC-8 zero-`Any` / typed-`LibRefusal` compliance.
+"""
+
+use std.spec
+use std.spec.step
+use std.io_runtime.{file_read}
+use compiler.driver.libver.identity.{
+    LibIdentity, LibAbiFlavor, LibStatWitness,
+    PackManifestRtCoreV1, PackManifestEntryV1, PackManifestV1,
+    libver_abi_flavor_of
+}
+use compiler.driver.libver.naming.{
+    libver_platform_names, name_lib_pack_dso, name_lib_pack_import_lib,
+    name_rt_core_dso, name_rt_core_import_lib,
+    parse_lib_pack_name, parse_lib_pack_dso_name
+}
+use compiler.driver.libver.cache.{
+    PACK_MANIFEST_SCHEMA_V1, libver_publish_pack_manifest_v1
+}
+use compiler.driver.libver.admit.{
+    LibRefusal, PackManifestHostReqV1, PackWitnessObservationV1,
+    libver_parse_pack_manifest_v1, libver_admit_stat_witness, libver_admit_pack_manifest_v1
+}
+use compiler.common.compiler_instantiation_port_v1.{
+    COMPILER_INSTANTIATION_PORT_SCHEMA_V1,
+    instantiation_default_type_info_v1,
+    compiler_instantiation_port_noop_v1,
+    compiler_instantiation_create_context_v1,
+    compiler_instantiation_destroy_context_v1,
+    compiler_instantiation_infer_types_v1,
+    compiler_instantiation_instantiate_typed_v1,
+    compiler_instantiation_check_types_v1
+}
+use compiler.driver.libver.pack_plan.{
+    PACK_ACTION_UP_TO_DATE, PACK_ACTION_REBUILD_LIB,
+    carbon_lib_plan_new, carbon_lib_plan_add_pack, carbon_lib_plan_add_dep,
+    carbon_lib_plan_compute_shared_dso
+}
+
+fn _sample_manifest(triple: text, flavor: LibAbiFlavor) -> PackManifestV1:
+    val rt_file = name_rt_core_dso("1.0.0", triple, "generic", 1)
+    val rt_implib = name_rt_core_import_lib("1.0.0", triple, "generic")
+    val rt_plat = libver_platform_names(triple, "simple_rt_core", 1, 0)
+    val rt_soname = if rt_plat.soname != "": rt_plat.soname else: rt_plat.install_name
+
+    val front_file = name_lib_pack_dso("compiler_front", "1.2.0", triple, "generic", 1)
+    val front_implib = name_lib_pack_import_lib("compiler_front", "1.2.0", triple, "generic")
+    val front_plat = libver_platform_names(triple, "compiler_front", 1, 2)
+    val front_soname = if front_plat.soname != "": front_plat.soname else: front_plat.install_name
+
+    val codegen_file = name_lib_pack_dso("compiler_codegen", "1.2.0", triple, "generic", 1)
+    val codegen_implib = name_lib_pack_import_lib("compiler_codegen", "1.2.0", triple, "generic")
+    val codegen_plat = libver_platform_names(triple, "compiler_codegen", 1, 2)
+    val codegen_soname = if codegen_plat.soname != "": codegen_plat.soname else: codegen_plat.install_name
+
+    val rt = PackManifestRtCoreV1(
+        name: "simple_rt_core",
+        semver: "1.0.0",
+        abi_major: 1,
+        abi_minor: 0,
+        soname: rt_soname,
+        filename: rt_file,
+        import_lib: rt_implib,
+        witness: LibStatWitness(byte_len: 1024, dev: 66306, ino: 9001, mtime_ns: 1796701200, sha256: "sha_rt_1")
+    )
+    val e_front = PackManifestEntryV1(
+        id: LibIdentity(
+            name: "compiler_front", semver: "1.2.0", abi_major: 1, abi_minor: 2,
+            iface_digest: "ifc_front", iface_parts: [], producer: "", triple: triple, cpu_tier: "generic", sha256: "sha_front_1"
+        ),
+        filename: front_file,
+        soname: front_soname,
+        import_lib: front_implib,
+        witness: LibStatWitness(byte_len: 2048, dev: 66306, ino: 9002, mtime_ns: 1796701201, sha256: "sha_front_1"),
+        deps: ["simple_rt_core"]
+    )
+    val e_codegen = PackManifestEntryV1(
+        id: LibIdentity(
+            name: "compiler_codegen", semver: "1.2.0", abi_major: 1, abi_minor: 2,
+            iface_digest: "ifc_cg", iface_parts: [], producer: "", triple: triple, cpu_tier: "generic", sha256: "sha_cg_1"
+        ),
+        filename: codegen_file,
+        soname: codegen_soname,
+        import_lib: codegen_implib,
+        witness: LibStatWitness(byte_len: 4096, dev: 66306, ino: 9003, mtime_ns: 1796701202, sha256: "sha_cg_1"),
+        deps: ["compiler_front", "simple_rt_core"]
+    )
+    PackManifestV1(
+        schema: PACK_MANIFEST_SCHEMA_V1,
+        generation_id: "gen-20261208-test",
+        triple: triple,
+        abi_flavor: flavor,
+        tier: "generic",
+        profile: "release",
+        abi_window: 1,
+        rt_core_pack: rt,
+        packs: [e_codegen, e_front]
+    )
+
+fn _sample_host(triple: text, flavor: LibAbiFlavor, strict: bool) -> PackManifestHostReqV1:
+    PackManifestHostReqV1(
+        host_triple: triple,
+        expected_abi_flavor: flavor,
+        host_tier_base: "x86-64-v3",
+        host_tier_features: [],
+        abi_major_supported: 1,
+        abi_minor_supported: 2,
+        abi_window: 1,
+        deprecated_abi: [0],
+        strict_mode: strict,
+        expected_generation_id: Some("gen-20261208-test"),
+        required_packs: ["simple_rt_core", "compiler_front"]
+    )
+
+fn _sample_obs_warm() -> [PackWitnessObservationV1]:
+    [
+        PackWitnessObservationV1(
+            name: "simple_rt_core",
+            observed: LibStatWitness(byte_len: 1024, dev: 66306, ino: 9001, mtime_ns: 1796701200, sha256: "")
+        ),
+        PackWitnessObservationV1(
+            name: "compiler_front",
+            observed: LibStatWitness(byte_len: 2048, dev: 66306, ino: 9002, mtime_ns: 1796701201, sha256: "")
+        )
+    ]
+
+describe "LibVer 4-OS DSO, import-lib, and simple_rt_core naming":
+    it "names and parses Linux, FreeBSD, and SimpleOS .so packs and rt_core":
+        step("Verify ELF DSO naming and DT_SONAME across Linux, FreeBSD, and SimpleOS")
+        for triple in ["x86_64-unknown-linux-gnu", "x86_64-unknown-freebsd", "x86_64-unknown-simpleos"]:
+            val dso = name_lib_pack_dso("compiler_front", "1.2.0", triple, "generic", 1)
+            expect(dso).to_equal("libcompiler_front-1.2.0-" + triple + "-generic.so")
+            expect(name_lib_pack_import_lib("compiler_front", "1.2.0", triple, "generic")).to_equal("")
+            val rt = name_rt_core_dso("1.0.0", triple, "generic", 1)
+            expect(rt).to_equal("libsimple_rt_core-1.0.0-" + triple + "-generic.so")
+            val parsed = parse_lib_pack_name(rt)
+            expect(parsed.is_some()).to_equal(true)
+            val p = parsed.unwrap()
+            expect(p.name).to_equal("simple_rt_core")
+            expect(p.triple).to_equal(triple)
+            val plat = libver_platform_names(triple, "simple_rt_core", 1, 0)
+            expect(plat.ext).to_equal("so")
+            expect(plat.soname).to_equal("libsimple_rt_core.so.1")
+            expect(plat.abi_flavor).to_equal("elf-gnu")
+
+    it "names and parses macOS .dylib packs with @rpath install_name":
+        step("Verify Mach-O .dylib naming and compatibility version")
+        val triple = "aarch64-apple-darwin"
+        val dso = name_lib_pack_dso("compiler_hir", "1.0.0", triple, "generic", 1)
+        expect(dso).to_equal("libcompiler_hir-1.0.0-aarch64-apple-darwin-generic.dylib")
+        expect(name_lib_pack_import_lib("compiler_hir", "1.0.0", triple, "generic")).to_equal("")
+        val parsed = parse_lib_pack_dso_name(dso)
+        expect(parsed.is_some()).to_equal(true)
+        expect(parsed.unwrap().name).to_equal("compiler_hir")
+        val plat = libver_platform_names(triple, "compiler_hir", 1, 0)
+        expect(plat.ext).to_equal("dylib")
+        expect(plat.install_name).to_equal("@rpath/libcompiler_hir.1.dylib")
+        expect(plat.compat_version).to_equal("1.0.0")
+        expect(plat.abi_flavor).to_equal("macho-darwin")
+
+    it "names and parses Windows MinGW (.dll.a) and MSVC (.lib) import libs and DLLs":
+        step("Verify MinGW and MSVC Windows DSO and import-lib naming")
+        val mingw = "x86_64-pc-windows-gnu"
+        expect(name_rt_core_dso("1.0.0", mingw, "generic", 1)).to_equal("simple_rt_core-v1.dll")
+        val mingw_imp = name_rt_core_import_lib("1.0.0", mingw, "generic")
+        expect(mingw_imp).to_equal("libsimple_rt_core-1.0.0-x86_64-pc-windows-gnu-generic.dll.a")
+        val p_mingw = parse_lib_pack_name(mingw_imp)
+        expect(p_mingw.is_some()).to_equal(true)
+        expect(p_mingw.unwrap().name).to_equal("simple_rt_core")
+        expect(p_mingw.unwrap().triple).to_equal(mingw)
+        expect(libver_platform_names(mingw, "simple_rt_core", 1, 0).import_lib_ext).to_equal("dll.a")
+
+        val msvc = "x86_64-pc-windows-msvc"
+        expect(name_rt_core_dso("1.0.0", msvc, "generic", 1)).to_equal("simple_rt_core-v1.dll")
+        val msvc_imp = name_rt_core_import_lib("1.0.0", msvc, "generic")
+        expect(msvc_imp).to_equal("simple_rt_core-1.0.0-x86_64-pc-windows-msvc-generic.lib")
+        val p_msvc = parse_lib_pack_name(msvc_imp)
+        expect(p_msvc.is_some()).to_equal(true)
+        expect(p_msvc.unwrap().name).to_equal("simple_rt_core")
+        expect(p_msvc.unwrap().triple).to_equal(msvc)
+        expect(libver_platform_names(msvc, "simple_rt_core", 1, 0).import_lib_ext).to_equal("lib")
+        expect(libver_abi_flavor_of(msvc).name()).to_equal("pe-msvc")
+
+describe "pack_manifest.sdn publish, parse, and stat-witness admission":
+    it "round-trips simple.carbon-pack-manifest/v1 deterministically":
+        step("Emit pack_manifest.sdn and parse it back")
+        val m = _sample_manifest("x86_64-unknown-linux-gnu", LibAbiFlavor.ElfGnu)
+        val sdn = libver_publish_pack_manifest_v1(m)
+        expect(sdn).to_contain("simple.carbon-pack-manifest/v1")
+        expect(sdn).to_contain("abi_window: 1")
+        expect(sdn.index_of("compiler_codegen") < sdn.index_of("compiler_front")).to_equal(true)
+
+        match libver_parse_pack_manifest_v1(sdn):
+            case Ok(parsed):
+                expect(parsed.generation_id).to_equal("gen-20261208-test")
+                expect(parsed.rt_core_pack.name).to_equal("simple_rt_core")
+                expect(parsed.rt_core_pack.witness.dev).to_equal(66306)
+                expect(parsed.packs.len()).to_equal(2)
+            case Err(r):
+                fail("Expected Ok(PackManifestV1), got refusal: " + r.name())
+
+    it "admits matching warm stat-witness and fails closed on every mismatch":
+        step("Verify warm stat-witness admission and typed LibRefusal variants")
+        val triple = "x86_64-unknown-linux-gnu"
+        val sdn = libver_publish_pack_manifest_v1(_sample_manifest(triple, LibAbiFlavor.ElfGnu))
+        val host = _sample_host(triple, LibAbiFlavor.ElfGnu, false)
+        val obs = _sample_obs_warm()
+
+        val ok_res = libver_admit_pack_manifest_v1(sdn, host, obs)
+        expect(ok_res.ok).to_equal(true)
+
+        val missing_res = libver_admit_pack_manifest_v1("", host, obs)
+        expect(missing_res.refusal.unwrap().name()).to_equal("PackManifestMissing")
+
+        val bad_sdn_res = libver_admit_pack_manifest_v1("schema: \"wrong\"\n", host, obs)
+        expect(bad_sdn_res.refusal.unwrap().name()).to_equal("PackManifestMalformed")
+
+        var bad_triple_host = host
+        bad_triple_host.host_triple = "aarch64-unknown-linux-gnu"
+        expect(libver_admit_pack_manifest_v1(sdn, bad_triple_host, obs).refusal.unwrap().name()).to_equal("TripleMismatch")
+
+        var bad_flavor_host = host
+        bad_flavor_host.expected_abi_flavor = LibAbiFlavor.PeMingw
+        expect(libver_admit_pack_manifest_v1(sdn, bad_flavor_host, obs).refusal.unwrap().name()).to_equal("AbiFlavorMismatch")
+
+        var bad_gen_host = host
+        bad_gen_host.expected_generation_id = Some("gen-other")
+        expect(libver_admit_pack_manifest_v1(sdn, bad_gen_host, obs).refusal.unwrap().name()).to_equal("PackGenerationMismatch")
+
+        var bad_major_host = host
+        bad_major_host.abi_major_supported = 0
+        expect(libver_admit_pack_manifest_v1(sdn, bad_major_host, obs).refusal.unwrap().name()).to_equal("AbiMajorMismatch")
+
+        var bad_stat_obs = obs
+        bad_stat_obs[1] = PackWitnessObservationV1(
+            name: "compiler_front",
+            observed: LibStatWitness(byte_len: 2048, dev: 66306, ino: 9999, mtime_ns: 1796701201, sha256: "")
+        )
+        expect(libver_admit_pack_manifest_v1(sdn, host, bad_stat_obs).refusal.unwrap().name()).to_equal("StatWitnessMismatch")
+
+        var strict_host = host
+        strict_host.strict_mode = true
+        var bad_sha_obs = obs
+        bad_sha_obs[0] = PackWitnessObservationV1(
+            name: "simple_rt_core",
+            observed: LibStatWitness(byte_len: 1024, dev: 66306, ino: 9001, mtime_ns: 1796701200, sha256: "sha_rt_1")
+        )
+        bad_sha_obs[1] = PackWitnessObservationV1(
+            name: "compiler_front",
+            observed: LibStatWitness(byte_len: 2048, dev: 66306, ino: 9002, mtime_ns: 1796701201, sha256: "tampered_sha")
+        )
+        expect(libver_admit_pack_manifest_v1(sdn, strict_host, bad_sha_obs).refusal.unwrap().name()).to_equal("HashMismatch")
+
+        # Missing observation must fail closed in both warm (StatWitnessMismatch) and strict (HashMismatch) modes
+        val empty_obs: [PackWitnessObservationV1] = []
+        expect(libver_admit_pack_manifest_v1(sdn, host, empty_obs).refusal.unwrap().name()).to_equal("StatWitnessMismatch")
+        expect(libver_admit_pack_manifest_v1(sdn, strict_host, empty_obs).refusal.unwrap().name()).to_equal("HashMismatch")
+        val only_rt_obs = [obs[0]]
+        expect(libver_admit_pack_manifest_v1(sdn, host, only_rt_obs).refusal.unwrap().name()).to_equal("StatWitnessMismatch")
+        expect(libver_admit_pack_manifest_v1(sdn, strict_host, only_rt_obs).refusal.unwrap().name()).to_equal("HashMismatch")
+
+        # Empty/malformed pack_manifest.sdn cells must be rejected as PackManifestMalformed
+        val bad_row_sdn = sdn.replace("    compiler_front, ", "    , ")
+        expect(libver_admit_pack_manifest_v1(bad_row_sdn, host, obs).refusal.unwrap().name()).to_equal("PackManifestMalformed")
+
+    it "invokes compiler_instantiation_port_noop_v1 fail-closed contract":
+        step("Exercise CompilerInstantiationPortV1 noop vtable")
+        expect(COMPILER_INSTANTIATION_PORT_SCHEMA_V1).to_equal("simple.compiler-instantiation-port/v1")
+        val port = compiler_instantiation_port_noop_v1()
+        expect(port.name).to_equal("noop")
+        val ctx = compiler_instantiation_create_context_v1(port)
+        expect(ctx.handle).to_equal(0)
+        expect(ctx.alive).to_equal(false)
+        val inferred = compiler_instantiation_infer_types_v1(port, ctx.handle, "{}", "{}")
+        expect(inferred).to_contain("not bound")
+        val ty = instantiation_default_type_info_v1()
+        val res = compiler_instantiation_instantiate_typed_v1(port, ctx.handle, "Box", ["T"], [ty])
+        expect(res.success).to_equal(false)
+        expect(res.has_error).to_equal(true)
+        expect(res.error).to_contain("not bound")
+        expect(compiler_instantiation_check_types_v1(port, ctx.handle, [])).to_equal(false)
+        compiler_instantiation_destroy_context_v1(port, ctx.handle)
+
+    it "plans zero downstream tool relinks on shared-DSO body-only edits":
+        step("Verify carbon_lib_plan_compute_shared_dso marks consumer UP_TO_DATE")
+        var plan = carbon_lib_plan_new(true)
+        plan = carbon_lib_plan_add_pack(plan, "compiler_codegen", "compiler", "1.2.0", 1, 2, "src2", "ifc1", "src1", "ifc1", "1.2.0", 1, false)
+        plan = carbon_lib_plan_add_pack(plan, "simple_cli", "app", "1.0.0", 1, 0, "app1", "app_i1", "app1", "app_i1", "1.0.0", 1, true)
+        plan = carbon_lib_plan_add_dep(plan, "simple_cli", "compiler_codegen")
+        val computed = carbon_lib_plan_compute_shared_dso(plan)
+        expect(computed.actions[0]).to_equal(PACK_ACTION_REBUILD_LIB)
+        expect(computed.actions[1]).to_equal(PACK_ACTION_UP_TO_DATE)
+        expect(computed.reasons[1]).to_equal("dep-dso-body-rebuilt-no-relink")
+
+describe "AC-8 zero Any across libver and instantiation port":
+    it "contains zero Any type annotations in libver and compiler_instantiation_port_v1":
+        for path in [
+            "src/compiler/80.driver/libver/identity.spl",
+            "src/compiler/80.driver/libver/naming.spl",
+            "src/compiler/80.driver/libver/sidecar.spl",
+            "src/compiler/80.driver/libver/admit.spl",
+            "src/compiler/80.driver/libver/cache.spl",
+            "src/compiler/80.driver/libver/pack_plan.spl",
+            "src/compiler/00.common/compiler_instantiation_port_v1.spl"
+        ]:
+            val src = file_read(path)
+            expect(src.len() > 0).to_equal(true)
+            expect(src.contains(": Any") or src.contains(" Any ")).to_equal(false)

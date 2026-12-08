@@ -512,3 +512,8 @@ hosts). It now defaults to `clang`, parses the selfcheck's own
 | `CC=nonexistent-cc` | `ERROR — nothing was checked (C compiler ... not found)` | 2 |
 
 Still OPEN: 63 verdict-format scripts and the Tier-3 items above.
+
+
+## Update 2026-12-08 (ARM64 Linux, lane a3-2)
+
+- Re-checked on ARM64 Linux (`thor`, HEAD `4892c7549c3`): multi-gate audit census across `config/check/must_check_gates.sdn` (remaining verdict-format scripts and Tier-3 items) remains `open`. Note: `check-jit-unresolved-symbol-guard.shs` fails closed with `ERROR` (exit 2) when worktree `bin/simple` is absent.

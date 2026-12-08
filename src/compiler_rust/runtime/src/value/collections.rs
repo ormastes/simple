@@ -141,10 +141,15 @@ static TRANSIENT_HEAP_NEXT_ID: std::sync::atomic::AtomicU32 = std::sync::atomic:
 /// Objects owned by a build session (doc/05_design/compiler/memory/
 /// build_session_memory_model_v1.md §2-§4). Rust objects carry no scope tag,
 /// so ownership is membership: `owned` holds header addresses for O(1) checks.
+/// It is the only record, and a freed object leaves it at once. A second
+/// ordered list of the same objects used to sit beside it (8 bytes per
+/// adoption, never removed by a free). At the end of parse on a full-CLI
+/// frontend worker it held 11.0 M entries, 84 MiB resident; about 10.2 M of
+/// them duplicated live objects the set already recorded, about 0.8 M were
+/// stale entries for freed objects.
 struct SessionHeap {
     id: u32,
     alloc_depth: i32,
-    objects: Vec<RuntimeValue>,
     owned: super::heap::HeapPtrSet<usize>,
     inbox: Arc<ForeignUntrackInbox>,
     inbox_reg: Option<InboxRegistration>,
@@ -169,31 +174,39 @@ impl SessionHeap {
 
     fn adopt(&mut self, value: RuntimeValue) {
         self.drain_pending();
-        if value.is_heap() && self.owned.insert(value.as_heap_ptr() as usize) {
-            self.objects.push(value);
+        if value.is_heap() {
+            self.owned.insert(value.as_heap_ptr() as usize);
         }
     }
 
     /// Drop every session-owned object whose exact value bits are in
-    /// `reachable` (it became an rc root's graph). Entries are tombstoned to
-    /// NIL, as the module scope does, so `free_transient_objects` skips them.
-    /// O(objects) per call; shares are rare (dataset puts), adopts are not.
+    /// `reachable` (it became an rc root's graph).
     fn release_reachable(&mut self, reachable: &super::heap::HeapPtrSet<u64>) {
-        let mut removed = false;
         for bits in reachable.iter() {
             let value = RuntimeValue(*bits);
-            if value.is_heap() && self.owned.remove(&(value.as_heap_ptr() as usize)) {
-                removed = true;
+            if value.is_heap() {
+                self.owned.remove(&(value.as_heap_ptr() as usize));
             }
         }
-        if !removed {
-            return;
-        }
-        for object in self.objects.iter_mut() {
-            if object.is_heap() && reachable.contains(&object.0) {
-                *object = RuntimeValue::NIL;
-            }
-        }
+    }
+
+    /// Ends the session's ownership record and returns what it still owned.
+    /// A heap address has one RuntimeValue representation, so the values
+    /// are rebuilt from the addresses. They are returned in ascending address
+    /// order, so session-end frees do not depend on the set's iteration order
+    /// (ahash keys are random per process). `free_transient_objects` then
+    /// groups them by registry shard, a fixed function of the address, so the
+    /// whole free order is a function of the set of addresses alone. It is
+    /// also faster than hash order: ending a session of 1 M live arrays took
+    /// ~375 ms in hash order and ~138 ms sorted, the sort itself ~10 ms
+    /// (tests/session_heap_end_sweep_timing.rs, `session_end_sweep_timing`).
+    fn take_owned_objects(&mut self) -> Vec<RuntimeValue> {
+        let mut addrs: Vec<usize> = std::mem::take(&mut self.owned).into_iter().collect();
+        addrs.sort_unstable();
+        addrs
+            .into_iter()
+            .map(|addr| RuntimeValue(addr as u64 | super::tags::TAG_HEAP))
+            .collect()
     }
 }
 
@@ -4408,7 +4421,6 @@ pub extern "C" fn rt_session_heap_begin() -> u32 {
         *slot = Some(SessionHeap {
             id,
             alloc_depth: 0,
-            objects: Vec::new(),
             owned: Default::default(),
             inbox,
             inbox_reg: Some(inbox_reg),
@@ -4441,12 +4453,10 @@ pub extern "C" fn rt_session_heap_end(session: u32) -> bool {
     let mut heap = heap;
     heap.inbox_reg.take();
     heap.drain_pending();
-    let owned = std::mem::take(&mut heap.owned);
-    heap.objects
-        .retain(|object| object.is_heap() && owned.contains(&(object.as_heap_ptr() as usize)));
-    drop(owned);
-    free_transient_objects(&heap.objects);
-    // Release the session's own Vec/HashSet allocations before asking libc to
+    let objects = heap.take_owned_objects();
+    free_transient_objects(&objects);
+    drop(objects);
+    // Release the session's own allocations before asking libc to
     // return unused arena pages. The TLS borrow and object registry locks are
     // already released; no live object ownership changes at this boundary.
     drop(heap);
@@ -4517,7 +4527,6 @@ pub fn sandbox_heap_new() -> Option<SandboxHeap> {
     Some(SandboxHeap(SessionHeap {
         id,
         alloc_depth: 1,
-        objects: Vec::new(),
         owned: Default::default(),
         inbox,
         inbox_reg: Some(inbox_reg),
@@ -4541,11 +4550,8 @@ pub fn sandbox_heap_free(heap: SandboxHeap) {
     let mut heap = heap.0;
     heap.inbox_reg.take();
     heap.drain_pending();
-    let owned = std::mem::take(&mut heap.owned);
-    heap.objects
-        .retain(|object| object.is_heap() && owned.contains(&(object.as_heap_ptr() as usize)));
-    drop(owned);
-    free_transient_objects(&heap.objects);
+    let objects = heap.take_owned_objects();
+    free_transient_objects(&objects);
     drop(heap);
 }
 
@@ -11780,6 +11786,28 @@ mod transient_scope_stale_entry_tests {
             assert!(!scope.objects.iter().any(|o| o.is_heap() && o.as_heap_ptr() as usize == addr));
         });
         assert!(rt_transient_array_scope_end());
+    }
+
+    /// Session end must free in a reproducible order: ascending address,
+    /// not the per-process-seeded hash-set order. Freed-object bookkeeping
+    /// is pinned by tests/session_heap_freed_object_bytes.rs (net bytes).
+    #[test]
+    fn session_end_frees_in_address_order() {
+        let session = rt_session_heap_begin();
+        assert_ne!(session, 0);
+        let live: Vec<RuntimeValue> = (0..512).map(|_| rt_array_new(4)).collect();
+        let taken = SESSION_HEAP.with(|slot| slot.borrow_mut().as_mut().unwrap().take_owned_objects());
+        assert!(
+            taken.windows(2).all(|pair| pair[0].to_raw() < pair[1].to_raw()),
+            "session-end objects must come back in ascending address order"
+        );
+        let mut expected: Vec<u64> = live.iter().map(|value| value.to_raw()).collect();
+        expected.sort_unstable();
+        let got: Vec<u64> = taken.iter().map(|value| value.to_raw()).collect();
+        assert_eq!(got, expected);
+        free_transient_objects(&taken);
+        assert!(rt_session_heap_end(session));
+        assert!(!super::super::heap::is_registered_heap_ptr(live[0].as_heap_ptr()));
     }
 }
 

@@ -1,7 +1,7 @@
 # Six part-files under `_<Name>/` split directories are never imported, so nothing compiles them
 
 - **id:** orphaned_part_files_never_imported_2026-09-18
-- **status:** FIX-IMPLEMENTED-VERIFICATION-PENDING
+- **status:** wait-verify (2026-12-08 ARM64 audit; `src/os/apps/shell/shell_app.spl` re-export of `_ShellApp.support` restored so `check-orphan-part-files.shs` passes 311 part-files; formal closure still requires a second distinct `.spl` prevention spec).
 
 The shell regression passed. Formal closure still requires separate executable
 reproducer and prevention specs.
@@ -264,3 +264,11 @@ Provider-reported token counts are unavailable for this verification.
 The comparable BugDB token category is other. The release snapshot has no
 structured token receipts for that category, so the average and ratio are
 unavailable.
+
+## 2026-12-08 ARM64 verification & `_ShellApp/support.spl` re-export fix
+
+- `sh scripts/check/check-orphan-part-files.shs` initially failed on `1 new: src/os/apps/shell/_ShellApp/support.spl` (commit `c314355e70f` removed the `_ShellApp.support` re-export from `src/os/apps/shell/shell_app.spl` even though `commands_fs.spl`, `commands_script.spl`, and `commands_system.spl` still call `_parse_u64`, `_parent_path`, `_join_lines`, `_basename_of`, `_unquote_simple`, and `_find_char_pos`).
+- Restored `export use os.apps.shell._ShellApp.support.*` in `src/os/apps/shell/shell_app.spl`.
+- Re-ran `sh scripts/check/check-orphan-part-files.shs`: `selftest: 9 fixture(s) passed`, `PASS — 311 part-file(s) checked, 0 new orphan(s), 0 stale baseline entr(ies) (0 baselined)`.
+- `test/01_unit/compiler/hir/module_tldr_registration_spec.spl` (`--mode=interpreter`): `1 total, 1 passed, 0 failed` (`outcome=OK`).
+- Status `wait-verify`: formal closure still requires a second distinct `.spl` prevention spec.

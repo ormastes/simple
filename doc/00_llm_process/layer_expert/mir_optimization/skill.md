@@ -45,3 +45,16 @@ descriptors, a benefit estimate and entered-code evidence is
 Hotspot, tier and JIT-entry work that a web script engine will consume follows
 `doc/05_design/ui/web/simple_web_shared_execution.md` (sections 5, 6 and appendix R.4 a, lane L10).
 Read [simple_web_shared_execution](../../feature_expert/simple_web_shared_execution/skill.md) first; TODO ids 660 and up.
+
+## Inliner and abort guards (2026-12-08, todo 1108)
+
+`ModuleInliner` (`mir_opt/_Inline/driver.spl`) inlines single-block callees and
+"guard chains": straight-line callees whose only branches are `If` -> leaf
+`Abort` block (the integer div/mod zero-divisor check of todo 1099). The caller
+block is split; the head keeps its id, the trap and continuation blocks get
+fresh ids appended after the caller's blocks, and the trap is copied, never
+dropped. Any other control flow stays a call. A caller with `enum_matches`
+records is not split. MIR lowering skips the zero-divisor guard only when the
+divisor's latest definition in the current block is a non-zero `Const` i64
+(`val N = 8`). Spec: `test/01_unit/compiler/mir/int_div_guard_inline_spec.spl`.
+The Rust seed inliner (`codegen/mir_inline.rs`) is separate and unchanged.

@@ -47,3 +47,12 @@ first two today) and a native run through a Stage 2-built runner as the green ev
 - `test/01_unit/app/test_runner/doctest_child_execution_spec.spl`: 7/7 PASS.
 - `test/01_unit/lib/test_runner/test_runner_doctest_scope_path_spec.spl`: 3/3 PASS.
 - Stage 2 native `--sdoctest --native-backend=<backend>` compilation/execution verification remains pending outside this Windows seed host.
+
+## Addendum 2026-12-08 (lane goal-a2-v6)
+
+- Re-verified on ARM64 Linux (`--mode=interpreter`):
+  - `test/01_unit/lib/test_runner/native_framework_wrapper_spec.spl`: `22/22` PASS
+  - `test/01_unit/app/test_runner/doctest_child_execution_spec.spl`: `7/7` PASS
+  - `test/01_unit/lib/test_runner/test_runner_doctest_scope_path_spec.spl`: `3/3` PASS
+  - `test/01_unit/lib/nogc_sync_mut/test_runner/wrapper_filename_owners_spec.spl`: `4/7` PASS (`3` failed because Rust seed `bin/local/simple` lacks `sffi_env_remove`).
+- Status remains `fix-implemented-verification-pending` (`wait-verify`): Stage 2 native `--sdoctest --native-backend=<backend>` verification remains pending.

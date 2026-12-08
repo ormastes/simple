@@ -11483,6 +11483,7 @@ impl MirLowering:
         var direct_pair_text_indices: [i64] = []
         var direct_boxed_text_indices: [i64] = []
         var direct_tagged_text_indices: [i64] = []
+        var direct_identity_tagged_text_indices: [i64] = []
         if is_direct and not self.provider_callable_accepts_text_value(direct_symbol):
             val text_boundary_name = self.provider_callable_symbol_name(direct_symbol, direct_name)
             # These registered externs already derive ptr+len or box the whole
@@ -11498,7 +11499,9 @@ impl MirLowering:
             if self.provider_callable_call_origin_v1(direct_symbol) == MirCallOrigin.Foreign:
                 val tagged_identity_only = tagged_text_value_arg_is_identity(text_boundary_name)
                 for tagged_index in tagged_text_value_arg_indices(text_boundary_name) ?? []:
-                    if not tagged_identity_only and not int_list_contains(direct_boxed_text_indices, tagged_index):
+                    if tagged_identity_only:
+                        direct_identity_tagged_text_indices = direct_identity_tagged_text_indices.push(tagged_index)
+                    elif not int_list_contains(direct_boxed_text_indices, tagged_index):
                         direct_tagged_text_indices = direct_tagged_text_indices.push(tagged_index)
                     direct_boxed_text_indices = direct_boxed_text_indices.push(tagged_index)
             # Match the pair expander's applicability guards, including raw
@@ -11751,7 +11754,13 @@ impl MirLowering:
                         # copied either: the generic-argument boxer hands
                         # over its owner (2026-11-18, defect 2 of
                         # stage3_selfbuild_raw_text_strict_extern).
-                        arg_local = self.box_runtime_generic_argument_v1(arg_local)
+                        # Identity-tagged-text foreign externs (rt_rc_*, rt_string_free,
+                        # rt_heap_ref_wellformed) must receive the original text operand
+                        # unchanged rather than boxing or copying a raw operand.
+                        if direct_runtime_value_abi == 0 and int_list_contains(direct_identity_tagged_text_indices, current_arg_index) and self.local_is_str(arg_local):
+                            ()
+                        else:
+                            arg_local = self.box_runtime_generic_argument_v1(arg_local)
                     case HirTypeKind.Optional(opt_inner):
                         if self.hir_type_is_bare_type_param(opt_inner):
                             var expected_opt_inner: HirType? = None
@@ -11994,7 +12003,8 @@ impl MirLowering:
                         self.mark_runtime_value_local(result.id)
                     case _:
                         ()
-            val final_call_result = self.decode_erased_scalar_call_payload(result, direct_symbol, source_call_args, source_call_types, arg_source_locals, call_type_args, erased_opt_callable_inners)
+            val scalar_call_result = self.decode_erased_scalar_call_payload(result, direct_symbol, source_call_args, source_call_types, arg_source_locals, call_type_args, erased_opt_callable_inners)
+            val final_call_result = self.decode_erased_user_enum_call_payload_v1(scalar_call_result, direct_symbol, source_call_args, source_call_types, arg_source_locals)
             if not self.verification_capture_enabled:
                 # A redirected generic call is published under its clone's link name: only that name reaches
                 # `fresh_*_returns`, so a call that stayed on the erased (aliasing) body is never released.

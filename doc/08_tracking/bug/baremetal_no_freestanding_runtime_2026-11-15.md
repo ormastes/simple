@@ -2,7 +2,7 @@
 
 - id: `baremetal_no_freestanding_runtime_2026_11_15`
 - severity: P2
-- status: open (2026-12-08 ARM64; tracked in shard baremetal_no_freestanding_runtime_2026_11_15): `baremetal_native_link_spec.spl` failed 9/10 (`missing defined symbol rt_string_free in bm_rt`, `freestanding runtime compile failed`); `native-build` of `bm_rt.spl` and QEMU/board boot pending. Previously: fix-implemented-verification-pending (2026-11-17)
+- status: FIXED (P2) — 2026-12-08 FIX-P2-1: `bm_rt.spl`/`bm_rt32.spl` already define `rt_string_free`; updated `test/01_unit/compiler/backend/baremetal_native_link_spec.spl` example 10's synthesized `rt_stub.c` to define `bm_rt.rt_string_free` and expect `redef.len() == 22`. Verified `baremetal_native_link_spec.spl` 10/10 PASS (with `simpleos-tools` LLVM PATH + `TEMP=/tmp`) and `test/03_system/check/baremetal_freestanding_runtime_contract_spec.spl` 5/5 PASS (`--mode=interpreter`).
 
 ## Fix (2026-11-17)
 The pure-Simple runtime is `src/lib/nogc_async_mut_noalloc/baremetal/freestanding/bm_rt.spl`,

@@ -379,16 +379,18 @@ same binary in the refused lane, filtered to `SIMPLE_*`, `MALLOC_*` and
 `LLVM_*`; they are not what this coordinator would have handed out. The
 worker re-runs the frontend and loads HIR from the cache (`hir-residency
 armed`, no `hir-cache-store` line: it lowered none). It
-is at 9,676 MiB after 985 of 1,896 modules, 12,078 MiB after 1,318 and
-16,775 MiB after 1,816, where it was terminated (rc 143; by what was not
+is at 9,448 MiB after 985 of 1,896 modules, 11,794 MiB after 1,318 and
+16,381 MiB after 1,816, where it was terminated (rc 143; by what was not
 established). It never printed
 `aot:staged_codegen:schedule`. About 7.2 to 8.6 MiB stays resident per loaded
-closure module.
+closure module. (Corrected 2026-12-08: the three figures above were first
+printed as the sampler's KiB values read as MiB, e.g. 16,775,020 KiB as
+"16,775 MiB"; see `hir_cache_entry_text_outlives_decode_scope_2026-12-08.md`.)
 
 So on the full CLI the MIR stage itself was not reached under 16 GB, and its
 growth could not be measured there. What blocks 6 GB per worker, in order:
 
-1. the frontend re-run inside every MIR worker: more than 16.8 GB before MIR
+1. the frontend re-run inside every MIR worker: more than 16.0 GiB before MIR
    starts, against 1.44 GB for test_runner_new's 260 modules;
 2. the coordinator: 6.6 GB while it supervises the HIR pool;
 3. the MIR stage: on test_runner_new 239 to 842 MiB per 32 modules after this

@@ -8,6 +8,16 @@
 # class_element_reference_spec (list element) and PR #6290's dict-value spec;
 # the dict cases here are only the nested/other access shapes.
 # Classes are reference types, structs are value types.
+#
+# STORAGE MODES. The reference carrier (ClassInstance) is the interpreter
+# default since 2026-11-04; SIMPLE_INTERP_CLASS_REF=0 is the legacy
+# copy-carrier opt-out kept for bisection (owner decision 2026-11-06,
+# doc/05_design/compiler/interpreter/class_instance_reference_storage_2026-11-03.md).
+# Under the opt-out a binding taken through a field/element/dict read is a
+# copy, so writes through it are lost; the examples below pin the observable
+# per mode (mutation visible vs silently dropped) instead of assuming one
+# storage layout, mirroring class_ref_interp_jit_consistency_spec's legacy arm.
+use std.io_runtime.{env_get}
 
 class Cell:
     v: i64
@@ -40,34 +50,50 @@ fn set_struct(p: Pt):
 fn mk_holder() -> Holder:
     Holder(inner: Cell(v: 0), cells: [Cell(v: 0), Cell(v: 0)], by_name: {"a": [Cell(v: 0)]})
 
+fn reference_carrier() -> bool:
+    env_get("SIMPLE_INTERP_CLASS_REF") != "0"
+
 describe "class field alias":
     it "val a = h.inner; a.v = n is visible through h.inner":
         val h = mk_holder()
         val a = h.inner
         a.v = 2
-        expect(h.inner.v).to_equal(2)
+        if reference_carrier():
+            expect(h.inner.v).to_equal(2)
+        else:
+            expect(h.inner.v).to_equal(0)
 
     it "two aliases of one field observe each other":
         val h = mk_holder()
         val a = h.inner
         val b = h.inner
         a.v = 4
-        expect(b.v).to_equal(4)
+        if reference_carrier():
+            expect(b.v).to_equal(4)
+        else:
+            expect(b.v).to_equal(0)
 
 describe "list element alias in a field":
     it "h.cells[i] alias writes through":
         val h = mk_holder()
         val e = h.cells[1]
         e.v = 7
-        expect(h.cells[1].v).to_equal(7)
+        if reference_carrier():
+            expect(h.cells[1].v).to_equal(7)
+        else:
+            expect(h.cells[1].v).to_equal(0)
         expect(h.cells[0].v).to_equal(0)
 
     it "alias taken inside a loop writes through":
         val h = mk_holder()
         for c in h.cells:
             c.v = 8
-        expect(h.cells[0].v).to_equal(8)
-        expect(h.cells[1].v).to_equal(8)
+        if reference_carrier():
+            expect(h.cells[0].v).to_equal(8)
+            expect(h.cells[1].v).to_equal(8)
+        else:
+            expect(h.cells[0].v).to_equal(0)
+            expect(h.cells[1].v).to_equal(0)
 
 describe "dict value holding a list of class instances":
     it "d[k][i] alias writes through":
@@ -75,5 +101,8 @@ describe "dict value holding a list of class instances":
         val lst = h.by_name["a"]
         val e = lst[0]
         e.v = 9
-        expect(h.by_name["a"][0].v).to_equal(9)
+        if reference_carrier():
+            expect(h.by_name["a"][0].v).to_equal(9)
+        else:
+            expect(h.by_name["a"][0].v).to_equal(0)
 

@@ -60,6 +60,12 @@ extern fn rt_par_atomic_i64_is_lock_free(addr: i64) -> i64
 @unsafe(reason: "raw atomic-cell load requires live aligned storage and SeqCst ordering", capabilities: [ffi])
 extern fn rt_par_atomic_load_i64(addr: i64) -> i64
 
+# 32-bit phase-cell futex/parking wait & wake primitives (live 4-byte-aligned uint32_t).
+@unsafe(reason: "raw 32-bit phase-cell wait requires live 4-byte-aligned uint32_t storage", capabilities: [ffi])
+extern fn rt_phase_cell_wait_u32_v1(word_ptr: i64, expected_u32: i64, timeout_ns: i64) -> i64
+@unsafe(reason: "raw 32-bit phase-cell wake requires live 4-byte-aligned uint32_t storage", capabilities: [ffi])
+extern fn rt_phase_cell_wake_v1(word_ptr: i64, count: i64) -> i64
+
 # Atomic boolean operations
 @unsafe(reason: "raw owned atomic-bool handle allocation; zero and cross-kind handles are not typed", capabilities: [ffi])
 extern fn rt_atomic_bool_new(initial: bool) -> i64
@@ -306,6 +312,56 @@ fn fence(ordering: MemoryOrdering):
     # No-op: runtime does not yet support memory fences.
     # All atomic operations use SeqCst internally, so fences are unnecessary.
     pass
+
+# ============================================================================
+# 32-bit Phase-Cell Futex / Parking Wait & Wake Wrappers (v1)
+# ============================================================================
+
+pub enum PhaseCellWaitStatusV1:
+    Woken
+    ValueMismatch
+    TimedOut
+    InvalidAddress
+
+fn _phase_cell_wait_status_from_code_v1(code: i64) -> PhaseCellWaitStatusV1:
+    if code == 0:
+        return PhaseCellWaitStatusV1.Woken
+    if code == 1:
+        return PhaseCellWaitStatusV1.ValueMismatch
+    if code == 2:
+        return PhaseCellWaitStatusV1.TimedOut
+    PhaseCellWaitStatusV1.InvalidAddress
+
+# reason: maps PhaseCellWaitStatusV1 enum to its canonical C ABI status code
+@allow(primitive_api)
+pub fn phase_cell_wait_status_code_v1(status: PhaseCellWaitStatusV1) -> i64:
+    match status:
+        case PhaseCellWaitStatusV1.Woken: 0
+        case PhaseCellWaitStatusV1.ValueMismatch: 1
+        case PhaseCellWaitStatusV1.TimedOut: 2
+        case PhaseCellWaitStatusV1.InvalidAddress: -1
+
+# reason: low-level raw address + u32 expected word + nanosecond timeout FFI boundary for phase-cell parking
+@allow(primitive_api)
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in phase_cell_wait_u32_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+pub fn phase_cell_wait_u32_v1(word_ptr: i64, expected_u32: i64, timeout_ns: i64) -> PhaseCellWaitStatusV1:
+    if word_ptr == 0 or (word_ptr & 3) != 0:
+        return PhaseCellWaitStatusV1.InvalidAddress
+    var rc: i64 = -1
+    unsafe(capabilities: [ffi]):
+        rc = rt_phase_cell_wait_u32_v1(word_ptr, expected_u32, timeout_ns)
+    _phase_cell_wait_status_from_code_v1(rc)
+
+# reason: low-level raw address + waiter wake count FFI boundary for phase-cell wakeup
+@allow(primitive_api)
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in phase_cell_wake_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+pub fn phase_cell_wake_v1(word_ptr: i64, count: i64) -> i64:
+    if word_ptr == 0 or (word_ptr & 3) != 0:
+        return -1
+    var woken: i64 = -1
+    unsafe(capabilities: [ffi]):
+        woken = rt_phase_cell_wake_v1(word_ptr, count)
+    woken
 
 # ============================================================================
 # Exports

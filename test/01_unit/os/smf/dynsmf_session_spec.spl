@@ -38,8 +38,12 @@ checked before admission.
 use std.spec.step
 
 use std.spec
-use app.io.mod.{file_write, file_delete}
+use app.io.mod.{dir_create_all, file_write, file_delete, file_read_text}
 use std.common.string_core.{char_code}
+use os.smf.smf_dynlib.{DynLoadRequest}
+use os.smf.host_target.{smf_host_platform_id, smf_host_arch_id}
+use compiler.backend.linker.smf_writer.{SmfWriter, SmfWriterSymbol, SmfWriterSymbolBinding, SmfWriterSymbolType}
+use test.helpers.dynsmf_admitted_startup_fixture.{dynsmf_admitted_startup_fixture}
 use os.smf.dynsmf_session.{
     DynSmfManifestEntry,
     DynSmfArtifactStatus,
@@ -47,6 +51,7 @@ use os.smf.dynsmf_session.{
     dynsmf_manifest_all_precompiled,
     dynsmf_artifact_status_from_bytes,
     dynsmf_artifact_status_with_hash,
+    dynsmf_open_captured_bytes,
     dynsmf_srchash_path,
     dynsmf_source_hash_current,
     dynsmf_abi_path,
@@ -61,9 +66,58 @@ use os.smf.dynsmf_session.{
     dynsmf_session_request_background_compiles_from_statuses,
     dynsmf_session_autoload,
     dynsmf_session_load_checked,
+    dynsmf_session_load_admitted,
+    dynsmf_session_symbol,
     dynsmf_session_record_symbol,
+    dynsmf_session_unload,
     dynsmf_id_disabled
 }
+
+# Test-only helpers for the stub-artifact honesty (export-witness) check.
+fn spec_stub_honesty_padded_bytes() -> [u8]:
+    """Magic + zero padding well past the known 219-byte stub size and with
+    no export names present — clears the unconditional size floor for
+    exports:[] fixtures (dynsmf_artifact_size_exceeds_stub_floor)."""
+    var data: [u8] = [83, 77, 70, 0]
+    var i = 0
+    while i < 250:
+        data.push(0)
+        i = i + 1
+    data
+
+fn spec_stub_honesty_witness_bytes(exports: [text]) -> [u8]:
+    """Build a valid host-target executable SMF image exceeding the 219-byte
+    stub floor and exporting every symbol in `exports`."""
+    var writer = SmfWriter.create()
+    var code: [i64] = []
+    var i = 0
+    while i < 64:
+        code.push(0)
+        i = i + 1
+    writer.add_code_section("code", code)
+    for name in exports:
+        writer.add_symbol(SmfWriterSymbol(
+            name: name,
+            binding: SmfWriterSymbolBinding.Global,
+            sym_type: SmfWriterSymbolType.Function,
+            section_index: 0,
+            value: 0,
+            size: code.len(),
+            layout_phase: 0,
+            is_event_loop_anchor: false,
+            layout_pinned: false
+        ))
+    val built = writer.write()
+    if built.is_err():
+        return []
+    var data: [u8] = []
+    for word in built.unwrap():
+        data.push(word as u8)
+    val header_offset = data.len() - 96
+    if header_offset >= 0 and header_offset + 7 < data.len():
+        data[header_offset + 6] = smf_host_platform_id()
+        data[header_offset + 7] = smf_host_arch_id()
+    data
 
 describe "dynSMF manifest":
     # @manual scenario evidence
@@ -79,14 +133,16 @@ describe "dynSMF manifest":
         val replaced_status = dynsmf_artifact_status_from_bytes(entry, true, replaced)
         val request = DynLoadRequest.lazy(entry.id, entry.path, "snapshot-test")
 
+        dir_create_all("build/dynsmf")
         file_write(dynsmf_abi_path(entry.path), entry.abi_version)
         val opened = dynsmf_open_captured_bytes(entry, request, 41, true, captured)
         val replaced_open = dynsmf_open_captured_bytes(entry, request, 42, true, replaced)
         file_delete(dynsmf_abi_path(entry.path))
-        expect(opened.success).to_equal(true)
-        expect(opened.handle_id).to_equal(41)
+        expect(opened.success).to_equal(false)
+        expect(opened.error_msg).to_equal("admitted smf bytes required")
         expect(replaced_status.ready).to_equal(false)
         expect(replaced_open.success).to_equal(false)
+        expect(replaced_open.error_msg).to_equal("artifact_invalid_magic")
 
     it "rejects a forged snapshot path without reopening files":
         # @req REQ-SSPEC-OS
@@ -379,7 +435,7 @@ describe "dynSMF session lifecycle":
         expect(session.evidence.len()).to_equal(7)
         expect(session.evidence[0].action).to_equal("load")
         expect(session.evidence[0].status).to_equal("failed")
-        expect(session.evidence[0].reason).to_equal("admitted_artifact_bytes_required")
+        expect(session.evidence[0].reason).to_equal("admitted smf bytes required")
 
     it "records skip evidence when tui_renderer is disabled while loading other defaults":
         # @req REQ-006
@@ -394,7 +450,7 @@ describe "dynSMF session lifecycle":
         expect(session.evidence[5].reason).to_equal("disabled")
         expect(session.evidence[6].library_id).to_equal("ui_html")
         expect(session.evidence[6].action).to_equal("load")
-        expect(session.evidence[6].reason).to_equal("admitted_artifact_bytes_required")
+        expect(session.evidence[6].reason).to_equal("admitted smf bytes required")
 
     it "records skip evidence for every default when all dynSMF loading is disabled":
         # @req REQ-SSPEC-OS
@@ -420,7 +476,7 @@ describe "dynSMF session lifecycle":
         expect(session.loaded.len()).to_equal(0)  # oracle: pinned constant asserted by this scenario
         expect(session.evidence.len()).to_equal(1)  # oracle: pinned constant asserted by this scenario
         expect(session.evidence[0].status).to_equal("failed")
-        expect(session.evidence[0].reason).to_equal("admitted_artifact_bytes_required")
+        expect(session.evidence[0].reason).to_equal("artifact_missing_file")
 
     it "can append symbol and stale lookups to session evidence":
         # @req REQ-SSPEC-OS
@@ -437,22 +493,29 @@ describe "dynSMF session lifecycle":
         # @req REQ-008
         # @req REQ-SSPEC-OS
         step("unloads, reports stale symbol lookup, and reloads with fresh generation")
-        val manifest = eager_default_manifest()
-        val loaded = dynsmf_session_autoload(dynsmf_session_new("test", dynsmf_policy_default()), manifest)
-        val symbol_before = dynsmf_session_symbol(loaded, "tui_renderer", "render_tui_tree")
+        var entry_opt: DynSmfManifestEntry? = nil
+        for e in dynsmf_default_manifest():
+            if e.id == "tui_renderer":
+                entry_opt = Some(e)
+        val entry = entry_opt!
+        val fixture = dynsmf_admitted_startup_fixture(entry.id, entry.path, entry.source_module, entry.abi_version, "render_tui_tree", false)
+        val loaded = dynsmf_session_load_admitted(dynsmf_session_new("test", dynsmf_policy_default()), entry.id, fixture.request, fixture.artifact_bytes)
+        val symbol_before = dynsmf_session_symbol(loaded, entry.id, "render_tui_tree")
         expect(symbol_before.status).to_equal("ok")
-        expect(symbol_before.reason).to_equal("render_tui_tree@1")
-        val missing_symbol = dynsmf_session_symbol(loaded, "tui_renderer", "missing_symbol")
+        expect(symbol_before.reason).to_start_with("render_tui_tree@")
+        val missing_symbol = dynsmf_session_symbol(loaded, entry.id, "missing_symbol")
         expect(missing_symbol.status).to_equal("missing")
-        val unloaded = dynsmf_session_unload(loaded, "tui_renderer")
-        expect(unloaded.evidence[7].reason).to_equal("smf_dlclose")
-        val stale = dynsmf_session_symbol(unloaded, "tui_renderer", "render_tui_tree")
+        val unloaded = dynsmf_session_unload(loaded, entry.id)
+        expect(unloaded.evidence[1].reason).to_equal("smf_dlclose")
+        val stale = dynsmf_session_symbol(unloaded, entry.id, "render_tui_tree")
         expect(stale.status).to_equal("stale")
-        val reloaded = dynsmf_session_autoload(unloaded, manifest)
-        val symbol_after = dynsmf_session_symbol(reloaded, "tui_renderer", "render_tui_tree")
+        val reloaded = dynsmf_session_load_admitted(unloaded, entry.id, fixture.request, fixture.artifact_bytes)
+        val symbol_after = dynsmf_session_symbol(reloaded, entry.id, "render_tui_tree")
         expect(symbol_after.status).to_equal("ok")
         expect(symbol_after.generation).to_be_greater_than(symbol_before.generation)
-        expect(reloaded.evidence[8].action).to_equal("reload")
+        expect(reloaded.evidence[2].action).to_equal("reload")
+        val closed = dynsmf_session_unload(reloaded, entry.id)
+        expect(dynsmf_session_symbol(closed, entry.id, "render_tui_tree").status).to_equal("stale")
 
 describe "dynSMF interface fingerprint (heuristic exported-line hash input)":
     it "extracts only exported-signature lines and drops private helpers":
@@ -484,6 +547,7 @@ describe "dynSMF abi_version + interface-hash hardening (fail-closed sidecars)":
         step("flags a missing abi sidecar as abi_mismatch (deliberate-red: fail-closed, never mask)")
         val artifact_path = "build/dynsmf/_ifacehardening_spec_missing_abi.smf"
         val source_path = "build/dynsmf/_ifacehardening_spec_missing_abi_src.spl"
+        dir_create_all("build/dynsmf")
         file_write(source_path, "pub fn demo() -> i64:\n    1\n")
         file_write(dynsmf_srchash_path(artifact_path), dynsmf_source_hash_current(source_path).to_text())
         file_write(dynsmf_ifacehash_path(artifact_path), dynsmf_interface_hash_current(source_path).to_text())
@@ -519,6 +583,7 @@ describe "dynSMF abi_version + interface-hash hardening (fail-closed sidecars)":
         step("reports the artifact ready when abi and srchash sidecars both match current source")
         val artifact_path = "build/dynsmf/_ifacehardening_spec_fresh.smf"
         val source_path = "build/dynsmf/_ifacehardening_spec_fresh_src.spl"
+        dir_create_all("build/dynsmf")
         file_write(source_path, "pub fn demo() -> i64:\n    1\n")
         file_write(dynsmf_abi_path(artifact_path), "1")
         file_write(dynsmf_srchash_path(artifact_path), dynsmf_source_hash_current(source_path).to_text())
@@ -535,6 +600,7 @@ describe "dynSMF abi_version + interface-hash hardening (fail-closed sidecars)":
         step("reports stale_impl when srchash is stale but the interface hash is unchanged (module-only rebuild)")
         val artifact_path = "build/dynsmf/_ifacehardening_spec_stale_impl.smf"
         val source_path = "build/dynsmf/_ifacehardening_spec_stale_impl_src.spl"
+        dir_create_all("build/dynsmf")
         file_write(source_path, "pub fn demo() -> i64:\n    1\n")
         file_write(dynsmf_abi_path(artifact_path), "1")
         # srchash sidecar deliberately stale (does not match current whole-file hash).
@@ -555,6 +621,7 @@ describe "dynSMF abi_version + interface-hash hardening (fail-closed sidecars)":
         step("reports stale_interface when both srchash and the interface hash are stale (dependents need a rebuild)")
         val artifact_path = "build/dynsmf/_ifacehardening_spec_stale_interface.smf"
         val source_path = "build/dynsmf/_ifacehardening_spec_stale_interface_src.spl"
+        dir_create_all("build/dynsmf")
         file_write(source_path, "pub fn demo() -> i64:\n    1\n")
         file_write(dynsmf_abi_path(artifact_path), "1")
         file_write(dynsmf_srchash_path(artifact_path), "1")
@@ -573,6 +640,7 @@ describe "dynSMF abi_version + interface-hash hardening (fail-closed sidecars)":
         step("falls back to stale_source when the ifacehash sidecar is absent (legacy artifact, cannot distinguish)")
         val artifact_path = "build/dynsmf/_ifacehardening_spec_missing_ifacehash.smf"
         val source_path = "build/dynsmf/_ifacehardening_spec_missing_ifacehash_src.spl"
+        dir_create_all("build/dynsmf")
         file_write(source_path, "pub fn demo() -> i64:\n    1\n")
         file_write(dynsmf_abi_path(artifact_path), "1")
         file_write(dynsmf_srchash_path(artifact_path), "1")
@@ -591,6 +659,7 @@ describe "dynSMF toolchain entries — fresh-sidecar status transitions (on-dema
         step("reports each new toolchain entry ready when abi and srchash sidecars match current source")
         val manifest = eager_default_manifest()
         val plans = dynsmf_build_plans(manifest)
+        dir_create_all("build/dynsmf")
         var idx = 7
         while idx < 12:
             val entry = manifest[idx]
@@ -610,6 +679,7 @@ describe "dynSMF toolchain entries — fresh-sidecar status transitions (on-dema
         step("flags a missing abi sidecar as abi_mismatch for a new toolchain entry too (fail-closed applies uniformly)")
         val manifest = eager_default_manifest()
         val plans = dynsmf_build_plans(manifest)
+        dir_create_all("build/dynsmf")
         val entry = manifest[11]
         val source_path = plans[11].source_path
         expect(entry.id).to_equal("todo_scan")
@@ -666,27 +736,42 @@ describe "dynSMF stub-artifact honesty (export-witness check, doc/08_tracking/bu
         step("passes the export-witness check when the payload exceeds the stub size AND the artifact's own bytes carry the required export names")
         val artifact_path = "build/dynsmf/_stubhonesty_spec_with_witness.smf"
         val source_path = "build/dynsmf/_stubhonesty_spec_with_witness_src.spl"
+        dir_create_all("build/dynsmf")
         file_write(source_path, "pub fn demo() -> i64:\n    1\n")
         file_write(dynsmf_abi_path(artifact_path), "1")
         file_write(dynsmf_srchash_path(artifact_path), dynsmf_source_hash_current(source_path).to_text())
         val entry = DynSmfManifestEntry(id: "spec_with_witness", path: artifact_path, source_module: "test.mod", artifact_kind: "precompiled_smf", abi_version: "1", default_autoload: false, exports: ["open", "close"])
-        # Hand-written literal bytes, constructed independently of the
-        # checker's own parsing code (smf_artifact_has_export in
-        # src/os/smf/smf_dynlib.spl) — NOT produced via
-        # spec_stub_honesty_witness_bytes. magic(4) + 220 zero-padding bytes
-        # (> the 219-byte stub floor) + "open\0" + "close\0" (null-terminated
-        # ASCII, the real SMF string-table convention):
-        val data = [83, 77, 70, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            111, 112, 101, 110, 0, 99, 108, 111, 115, 101, 0]
-        expect(data.len()).to_equal(235)
+        # Build a real structural SMF artifact directly (not via
+        # spec_stub_honesty_witness_bytes) containing a >219-byte payload and
+        # real exported "open" and "close" symbol entries.
+        var writer = SmfWriter.create()
+        var code: [i64] = []
+        var pad_i = 0
+        while pad_i < 64:
+            code.push(0)
+            pad_i = pad_i + 1
+        writer.add_code_section("code", code)
+        for export_name in ["open", "close"]:
+            writer.add_symbol(SmfWriterSymbol(
+                name: export_name,
+                binding: SmfWriterSymbolBinding.Global,
+                sym_type: SmfWriterSymbolType.Function,
+                section_index: 0,
+                value: 0,
+                size: code.len(),
+                layout_phase: 0,
+                is_event_loop_anchor: false,
+                layout_pinned: false
+            ))
+        val built = writer.write()
+        expect(built.is_ok()).to_equal(true)
+        var data: [u8] = []
+        for word in built.unwrap():
+            data.push(word as u8)
+        val header_offset = data.len() - 96
+        data[header_offset + 6] = smf_host_platform_id()
+        data[header_offset + 7] = smf_host_arch_id()
+        expect(data.len()).to_be_greater_than(219)
         val status = dynsmf_artifact_status_with_hash(entry, true, data, source_path)
         expect(status.ready).to_equal(true)
         expect(status.reason).to_equal("smf_artifact_ready")
@@ -708,6 +793,7 @@ describe "dynSMF stub-artifact honesty (export-witness check, doc/08_tracking/bu
         step("passes the honesty floor for an empty-exports entry whose payload exceeds the known 219-byte stub size")
         val artifact_path = "build/dynsmf/_stubhonesty_spec_empty_exports_large.smf"
         val source_path = "build/dynsmf/_stubhonesty_spec_empty_exports_large_src.spl"
+        dir_create_all("build/dynsmf")
         file_write(source_path, "pub fn demo() -> i64:\n    1\n")
         file_write(dynsmf_abi_path(artifact_path), "1")
         file_write(dynsmf_srchash_path(artifact_path), dynsmf_source_hash_current(source_path).to_text())

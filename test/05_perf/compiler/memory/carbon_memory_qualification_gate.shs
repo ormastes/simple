@@ -1,0 +1,180 @@
+#!/bin/sh
+# carbon_memory_qualification_gate.shs — Carbon Component 6 peer-qualification-v2
+# threshold gate for compiler/runner memory qualification receipts.
+#
+# Usage:
+#   sh test/05_perf/compiler/memory/carbon_memory_qualification_gate.shs --selftest
+#   sh test/05_perf/compiler/memory/carbon_memory_qualification_gate.shs --receipt <file.sdn>
+
+set -eu
+
+field_val() {
+    _file=$1
+    _key=$2
+    sed -n "s/^[[:space:]]*${_key}:[[:space:]]*//p" "$_file" | head -n 1 | tr -d '"' | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
+}
+
+is_uint() {
+    case "$1" in
+        ''|*[!0-9]*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+is_int() {
+    case "$1" in
+        -[0-9]*) is_uint "${1#-}" ;;
+        *) is_uint "$1" ;;
+    esac
+}
+
+check_receipt() {
+    _path=$1
+    if [ ! -f "$_path" ]; then
+        echo "STATUS: FAIL carbon-memory-qualification-gate missing receipt $_path"
+        return 1
+    fi
+
+    _schema=$(field_val "$_path" "schema")
+    _overall=$(field_val "$_path" "overall_verdict")
+    _ready=$(field_val "$_path" "stage3_default_ready")
+    _peak=$(field_val "$_path" "closure_peak_mib")
+    _p50=$(field_val "$_path" "p50_delta_bps")
+    _p95=$(field_val "$_path" "p95_delta_bps")
+    _warm=$(field_val "$_path" "warm_lib_build_ms")
+    _writes=$(field_val "$_path" "payload_writes_on_hit")
+    _pins=$(field_val "$_path" "leaked_pins")
+    _growth=$(field_val "$_path" "steady_state_block_growth_bytes")
+    _live=$(field_val "$_path" "post_batch_live_mir")
+
+    if [ "$_schema" != "peer-qualification-v2" ]; then
+        echo "STATUS: FAIL carbon-memory-qualification-gate invalid schema '$_schema'"
+        return 1
+    fi
+    if [ "$_overall" != "pass" ]; then
+        echo "STATUS: FAIL carbon-memory-qualification-gate overall_verdict=$_overall"
+        return 1
+    fi
+    if [ "$_ready" != "true" ]; then
+        echo "STATUS: FAIL carbon-memory-qualification-gate stage3_default_ready=$_ready"
+        return 1
+    fi
+    if ! is_uint "$_peak" || [ "$_peak" -le 0 ] || [ "$_peak" -gt 6144 ]; then
+        echo "STATUS: FAIL carbon-memory-qualification-gate closure_peak_mib=$_peak (limit 6144)"
+        return 1
+    fi
+    if ! is_int "$_p50" || [ "$_p50" -gt 500 ]; then
+        echo "STATUS: FAIL carbon-memory-qualification-gate p50_delta_bps=$_p50 (limit 500)"
+        return 1
+    fi
+    if ! is_int "$_p95" || [ "$_p95" -gt 500 ]; then
+        echo "STATUS: FAIL carbon-memory-qualification-gate p95_delta_bps=$_p95 (limit 500)"
+        return 1
+    fi
+    if ! is_uint "$_warm" || [ "$_warm" -gt 500 ]; then
+        echo "STATUS: FAIL carbon-memory-qualification-gate warm_lib_build_ms=$_warm (limit 500)"
+        return 1
+    fi
+    if [ "$_writes" != "0" ]; then
+        echo "STATUS: FAIL carbon-memory-qualification-gate payload_writes_on_hit=$_writes"
+        return 1
+    fi
+    if [ "$_pins" != "0" ]; then
+        echo "STATUS: FAIL carbon-memory-qualification-gate leaked_pins=$_pins"
+        return 1
+    fi
+    if [ "$_growth" != "0" ]; then
+        echo "STATUS: FAIL carbon-memory-qualification-gate steady_state_block_growth_bytes=$_growth"
+        return 1
+    fi
+    if [ "$_live" != "0" ]; then
+        echo "STATUS: FAIL carbon-memory-qualification-gate post_batch_live_mir=$_live"
+        return 1
+    fi
+
+    echo "STATUS: PASS carbon-memory-qualification-gate $_path"
+    return 0
+}
+
+write_receipt() {
+    _out=$1
+    _overall=$2
+    _ready=$3
+    _peak=$4
+    _p50=$5
+    _p95=$6
+    _warm=$7
+    _writes=$8
+    _pins=$9
+    _growth=${10}
+    _live=${11}
+    cat > "$_out" <<EOF
+peer_qualification_v2:
+  schema: "peer-qualification-v2"
+  workload_id: "test_runner_260_closure"
+  release_sha: "test-sha"
+  activation_mode: "default-ready"
+  stage3_default_ready: ${_ready}
+  overall_verdict: "${_overall}"
+  p50_delta_bps: ${_p50}
+  p95_delta_bps: ${_p95}
+  warm_lib_build_ms: ${_warm}
+  closure_peak_mib: ${_peak}
+  closure_peak_unavailable_reason: ""
+  worker_pss_reduction_pct: 93
+  worker_pss_unavailable_reason: ""
+  post_batch_live_mir: ${_live}
+  leaked_pins: ${_pins}
+  payload_writes_on_hit: ${_writes}
+  steady_state_block_growth_bytes: ${_growth}
+EOF
+}
+
+run_selftest() {
+    _tmp=$(mktemp -d)
+    trap 'rm -rf "$_tmp"' EXIT HUP INT TERM
+
+    write_receipt "$_tmp/pass.sdn" "pass" "true" "5120" "120" "200" "340" "0" "0" "0" "0"
+    write_receipt "$_tmp/fail_rss.sdn" "pass" "true" "7200" "120" "200" "340" "0" "0" "0" "0"
+    write_receipt "$_tmp/fail_lat.sdn" "pass" "true" "5120" "650" "200" "340" "0" "0" "0" "0"
+    write_receipt "$_tmp/fail_write.sdn" "pass" "true" "5120" "120" "200" "340" "2" "0" "0" "0"
+    write_receipt "$_tmp/fail_pin.sdn" "pass" "true" "5120" "120" "200" "340" "0" "1" "0" "0"
+    write_receipt "$_tmp/fail_unavail.sdn" "pass" "true" "null" "120" "200" "340" "0" "0" "0" "0"
+
+    check_receipt "$_tmp/pass.sdn" || { echo "selftest: expected pass"; return 1; }
+    if check_receipt "$_tmp/fail_rss.sdn" >/dev/null 2>&1; then
+        echo "selftest: rss > 6144 must fail"; return 1
+    fi
+    if check_receipt "$_tmp/fail_lat.sdn" >/dev/null 2>&1; then
+        echo "selftest: latency > 500 bps must fail"; return 1
+    fi
+    if check_receipt "$_tmp/fail_write.sdn" >/dev/null 2>&1; then
+        echo "selftest: hit writes > 0 must fail"; return 1
+    fi
+    if check_receipt "$_tmp/fail_pin.sdn" >/dev/null 2>&1; then
+        echo "selftest: leaked pins > 0 must fail"; return 1
+    fi
+    if check_receipt "$_tmp/fail_unavail.sdn" >/dev/null 2>&1; then
+        echo "selftest: null closure_peak_mib must fail"; return 1
+    fi
+
+    echo "STATUS: PASS carbon-memory-qualification-gate --selftest"
+    return 0
+}
+
+case "${1:-}" in
+    --selftest)
+        run_selftest
+        ;;
+    --receipt)
+        if [ $# -lt 2 ]; then
+            echo "usage: $0 --receipt <path.sdn>" >&2
+            exit 2
+        fi
+        check_receipt "$2"
+        ;;
+    *)
+        echo "usage: $0 [--selftest | --receipt <path.sdn>]" >&2
+        exit 2
+        ;;
+esac

@@ -31,6 +31,13 @@ use compiler.driver.driver_hir_cache.{
 }
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
 use std.nogc_sync_mut.io_runtime.{env_get_opt, getpid, file_delete}
+use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_end}
+use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
+
+extern fn rt_heap_registry_count() -> i64
+extern fn rt_dir_create_all(path: text) -> bool
+extern fn rt_dir_remove_all(path: text) -> bool
+extern fn rt_package_create_symlink(target: text, link_path: text) -> i32
 use test.helpers.lowering_harness.{expect_lowered_hir_functions}
 
 val HEADER: text = HIR_CACHE_ENTRY_VERSION + " spl-hircodec-test scope-test"
@@ -136,3 +143,87 @@ describe "HIR cache entry integrity (8a / IR-05)":
         # so an appended line reads as "expected empty, got b" on line 2.
         val longer = hir_cache_first_difference("a\n", "a\nb\n")
         expect(longer).to_equal("line=2 field=1 expected= got=b")
+
+# The entry reader must hand back a string the caller's transient scope owns.
+# rt_file_read_text does not: its result is allocated outside the transient
+# heap, so a cache-hit load kept the whole entry text of every module (bug
+# hir_cache_entry_text_outlives_decode_scope_2026-12-08).
+describe "HIR cache entry read (scope-owned text)":
+    it "returns the stored bytes exactly: CR, CRLF and a missing final newline are kept":
+        val path = (env_get_opt("TMPDIR") ?? "/tmp") + "/hir_cache_read_exact_{getpid()}.hir"
+        val content = "h1\r\nC x\rbody\n\nlast"
+        expect(file_atomic_write(path, content)).to_equal(true)
+        val raw = hir_cache_entry_read_v1(path)
+        val _removed = file_delete(path)
+        expect(raw).to_equal(content)
+        expect(raw.len()).to_equal(18)
+
+    it "answers the empty text for an absent entry, a directory and an empty file":
+        val dir = (env_get_opt("TMPDIR") ?? "/tmp") + "/hir_cache_read_neg_{getpid()}"
+        expect(rt_dir_create_all(dir)).to_equal(true)
+        expect(hir_cache_entry_read_v1(dir + "/absent.hir")).to_equal("")
+        expect(hir_cache_entry_read_v1(dir)).to_equal("")
+        expect(file_atomic_write(dir + "/empty.hir", "")).to_equal(true)
+        expect(hir_cache_entry_read_v1(dir + "/empty.hir")).to_equal("")
+        expect(rt_dir_remove_all(dir)).to_equal(true)
+
+    it "reads the new bytes after an entry is replaced by one of the same length":
+        val path = (env_get_opt("TMPDIR") ?? "/tmp") + "/hir_cache_read_replace_{getpid()}.hir"
+        expect(file_atomic_write(path, "entry-one\n")).to_equal(true)
+        expect(hir_cache_entry_read_v1(path)).to_equal("entry-one\n")
+        expect(file_atomic_write(path, "entry-two\n")).to_equal(true)
+        val second = hir_cache_entry_read_v1(path)
+        val _removed = file_delete(path)
+        expect(second).to_equal("entry-two\n")
+
+    it "still reads an entry reached through a symlink, which the no-follow reader refuses":
+        val dir = (env_get_opt("TMPDIR") ?? "/tmp") + "/hir_cache_read_link_{getpid()}"
+        expect(rt_dir_create_all(dir)).to_equal(true)
+        expect(file_atomic_write(dir + "/target.hir", "linked entry\n")).to_equal(true)
+        expect(rt_package_create_symlink(dir + "/target.hir", dir + "/link.hir")).to_equal(0)
+        val linked = hir_cache_entry_read_v1(dir + "/link.hir")
+        expect(rt_dir_remove_all(dir)).to_equal(true)
+        expect(linked).to_equal("linked entry\n")
+
+    it "keeps a caller's open scope and opens none of its own":
+        val path = (env_get_opt("TMPDIR") ?? "/tmp") + "/hir_cache_read_scope_{getpid()}.hir"
+        expect(file_atomic_write(path, "scoped entry\n")).to_equal(true)
+        expect(transient_array_scope_state_v1()).to_equal(0)
+        val unscoped = hir_cache_entry_read_v1(path) == "scoped entry\n"
+        expect(transient_array_scope_state_v1()).to_equal(0)
+        expect(transient_scope_begin()).to_equal(true)
+        val scoped = hir_cache_entry_read_v1(path) == "scoped entry\n"
+        val still_open = transient_array_scope_state_v1() != 0
+        expect(transient_scope_end()).to_equal(true)
+        val _removed = file_delete(path)
+        expect(unscoped).to_equal(true)
+        expect(scoped).to_equal(true)
+        expect(still_open).to_equal(true)
+        expect(transient_array_scope_state_v1()).to_equal(0)
+
+    it "leaves no entry text registered after the scope that read it ends":
+        # Where the registry counter is live (native), the previous reader
+        # kept one heap string per read: 64 after this loop. The Rust seed
+        # runner reports 0, so there this holds without discriminating; the
+        # native figures are in the bug record.
+        val path = (env_get_opt("TMPDIR") ?? "/tmp") + "/hir_cache_read_bound_{getpid()}.hir"
+        var body = "0123456789abcdef"
+        var doublings = 0
+        while doublings < 12:
+            body = body + body
+            doublings = doublings + 1
+        expect(file_atomic_write(path, body)).to_equal(true)
+        val before = rt_heap_registry_count()
+        var matched = 0
+        var i = 0
+        while i < 64:
+            if transient_scope_begin():
+                if hir_cache_entry_read_v1(path).len() == 65536:
+                    matched = matched + 1
+                val _ended = transient_scope_end()
+            i = i + 1
+        val grown = rt_heap_registry_count() - before
+        val _removed = file_delete(path)
+        expect(matched).to_equal(64)
+        expect(grown <= 8).to_equal(true)
+        expect(transient_array_scope_state_v1()).to_equal(0)

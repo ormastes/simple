@@ -343,3 +343,11 @@ a scoped `test/` corpus) and then wire it into `code-idiom-gates.yml`;
 ## Resolved 2026-12-01
 
 - `test/01_unit/app/test_runner/quickcheck_spec.spl` and `test/01_unit/app/test_runner/integration_spec.spl` were deleted (100% `pass` skeletons, zero `expect`, API `Rng`/`IntGen`/`ExpectedResult` absent from `src/`); implement-or-delete.
+
+
+## Update 2026-12-08 (ARM64 Linux, lane a3-2)
+
+- Re-verified on ARM64 Linux (`thor`, HEAD `4892c7549c3`, seed `f900ca27a8 --mode=interpreter`):
+  - `sh scripts/check/check-vacuous-specs.shs --selftest` -> `PASS — selftest only, 22 fixtures checked, 0 flagged in corpus`.
+  - `test/01_unit/app/tooling/command_dispatch_spec.spl` -> `144 total, 144 passed, 0 failed`.
+- `check-vacuous-specs.shs` still exits 0 unconditionally on corpus scan and remains unwired; sections 2+ of `command_dispatch_spec.spl` and V0 baseline ratchet remain open.

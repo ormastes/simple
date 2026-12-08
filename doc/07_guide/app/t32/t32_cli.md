@@ -26,6 +26,15 @@ simple t32 sessions use <id>                 # Switch active session
 simple t32 sessions info <id>                # Show session details
 ```
 
+**Session IDs are never recycled.** An open returns `t32_<incarnation>_<seq>`
+(e.g. `t32_4242001000_3`): `seq` only advances within one `simple t32` owner
+process, and `incarnation` identifies that owner, so closing a session cannot
+hand its ID to the next open, and an ID minted by a previous owner process is
+reported as stale (`owner_lost`) rather than matched by position. The legacy
+positional form `t32_<n>` is rejected. Design and the broker-side qualified
+form `<daemon>/t<sid>` (`--session lab/t9 --core 0`, `help bg|daemon`, planned):
+`doc/05_design/app/t32_session_worker/design.md`.
+
 ### Core Selection (Multi-Core)
 
 ```bash

@@ -238,3 +238,10 @@ in-guest, and this file must not be claimed green.
   - `test/01_unit/os/kernel/abi/syscall_shim_process_state_spec.spl` -> `2 examples, 0 failures`.
 - **Verification pending**: `waiting-for: QEMU x86_64 SimpleOS boot verification` (`sh scripts/os/build_spawn_wait_ring3.shs && sh scripts/os/ssh_ring3_uefi_boot.shs`).
 
+## ARM64 Audit (2026-12-08, A2-V3)
+
+- `test/01_unit/os/kernel/loader/x86_64_fs_exec_ring3_task_registration_spec.spl`: `ERROR` (`0/5` executed) — pre-existing `semantic: private fn 'mutex_new' of module 'src/lib/nogc_sync_mut/sffi/concurrent.spl' is not visible to src/os/kernel/fs/block_device_identity_owner_v1.spl`.
+- `test/01_unit/os/kernel_bf9/bf9_fork_exec_spawn_contract_spec.spl`: `ERROR` (`0/2` executed) — same `sffi/concurrent.spl` `mutex_new` visibility error in `src/lib/nogc_sync_mut/fs_driver/nvfs_device_identity_owner_v1.spl`.
+- `test/01_unit/os/kernel/abi/syscall_shim_process_state_spec.spl`: `ERROR` (`0/2` executed) — same `sffi/concurrent.spl` `mutex_new` visibility error in `src/os/kernel/fs/block_device_identity_owner_v1.spl`.
+- Disposition: `open` (consistent with `Status: OPEN (P2)` above; unit specs fail pre-execution on HEAD and QEMU x86_64 SimpleOS verification remains pending).
+

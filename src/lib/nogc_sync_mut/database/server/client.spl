@@ -1,0 +1,719 @@
+# Simple DB server tier — official client library
+#
+# Provides BOTH:
+#   - `InMemoryDbClient`: in-process client driving `DbServerCapsule` via
+#     `bounded_message_response(...)` (safe for interpreter specs and embedded tests).
+#   - `TcpDbClient`: network client over `TcpDbTransport`, using a non-starving
+#     short-lived TCP session model for standalone ops/autocommit writes while
+#     also supporting explicit `open_session()` / `begin_txn()` .. `commit_txn()`
+#     / `rollback_txn()` / `close_session()` lifecycles.
+#
+# Values passed through `put` / `get` are escaped/unescaped cleanly via
+# `escape_wire_value` / `unescape_wire_value` so newlines, carriage returns,
+# quotes, percent signs, and multi-byte UTF-8 (e.g. Korean) round-trip
+# losslessly across the single-line wire protocol, while identifiers and
+# credentials are strictly validated against wire injection.
+
+use std.database.core.{SdnDatabase}
+use std.database.server.protocol.{
+    DbResponse,
+    encode_request, parse_response, is_valid_wire_ident,
+    escape_wire_value, unescape_wire_value
+}
+use std.database.server.server.{DbServerCapsule}
+use std.database.server.transport.{TcpDbTransport}
+
+val DEFAULT_CLIENT_TIMEOUT_MS: i64 = 5000
+val CLIENT_RANGE_PAGE_LIMIT: i64 = 64
+
+fn _is_safe_wire_credential(raw: text) -> bool:
+    val bs = raw.bytes()
+    if bs.len() == 0:
+        return false
+    for raw_b in bs:
+        val b = raw_b as i64
+        # Reject controls, whitespace, quotes so server authenticate_principal matches raw string
+        if b <= 32 or b == 127 or b == 34:
+            return false
+    true
+
+fn _is_safe_optional_bound(raw: text) -> bool:
+    if raw == "":
+        return true
+    is_valid_wire_ident(raw)
+
+fn build_open_line(principal: text, credential: text) -> Result<text, text>:
+    if not is_valid_wire_ident(principal):
+        return Err("invalid principal identifier")
+    if not _is_safe_wire_credential(credential):
+        return Err("invalid credential characters")
+    var args: Dict<text, text> = {}
+    args["as"] = principal
+    args["credential"] = credential
+    Ok(encode_request("OPEN", args))
+
+fn build_session_line(op: text, session_id: text, extra: Dict<text, text>) -> text:
+    var args: Dict<text, text> = {}
+    for (k, v) in extra:
+        args[k] = v
+    args["session"] = session_id
+    encode_request(op, args)
+
+fn parse_range_ids(fields: Dict<text, text>) -> [text]:
+    if not fields.contains_key("ids"):
+        return []
+    val raw = fields["ids"]
+    if raw == "":
+        return []
+    raw.split(",")
+
+# ============================================================================
+# InMemoryDbClient
+# ============================================================================
+
+class InMemoryDbClient:
+    server: DbServerCapsule
+    principal: text
+    credential: text
+    session_id: text
+    last_error: text
+
+    static fn connect(capsule: DbServerCapsule, principal: text, credential: text) -> InMemoryDbClient:
+        InMemoryDbClient(
+            server: capsule,
+            principal: principal,
+            credential: credential,
+            session_id: "",
+            last_error: ""
+        )
+
+    fn is_open() -> bool:
+        self.session_id != ""
+
+    fn store_snapshot() -> SdnDatabase:
+        self.server.store
+
+    me send_cmd(line: text) -> Result<DbResponse, text>:
+        var srv = self.server
+        val reply_line = srv.bounded_message_response(line)
+        self.server = srv
+        match parse_response(reply_line):
+            Ok(resp):
+                if resp.ok:
+                    self.last_error = ""
+                    Ok(resp)
+                else:
+                    val msg = if resp.fields.contains_key("msg"): resp.fields["msg"] else: resp.code
+                    self.last_error = "{resp.code}: {msg}"
+                    Err(self.last_error)
+            Err(err_msg):
+                self.last_error = err_msg
+                Err(err_msg)
+
+    me open_session() -> bool:
+        if self.session_id != "":
+            return true
+        val line_res = build_open_line(self.principal, self.credential)
+        var line = ""
+        match line_res:
+            Ok(l): line = l
+            Err(e):
+                self.last_error = e
+                return false
+        match self.send_cmd(line):
+            Ok(resp):
+                if resp.fields.contains_key("session"):
+                    self.session_id = resp.fields["session"]
+                    return true
+                self.last_error = "missing session id in OPEN reply"
+                false
+            Err(_):
+                false
+
+    me close_session() -> bool:
+        if self.session_id == "":
+            return true
+        val sid = self.session_id
+        self.session_id = ""
+        val line = build_session_line("CLOSE", sid, {})
+        match self.send_cmd(line):
+            Ok(_): true
+            Err(_): false
+
+    me ping() -> bool:
+        if self.session_id == "":
+            if not self.open_session():
+                return false
+        val line = build_session_line("PING", self.session_id, {})
+        match self.send_cmd(line):
+            Ok(_): true
+            Err(_): false
+
+    me begin_txn() -> bool:
+        if self.session_id == "":
+            if not self.open_session():
+                return false
+        val line = build_session_line("BEGIN", self.session_id, {})
+        match self.send_cmd(line):
+            Ok(_): true
+            Err(_): false
+
+    me commit_txn() -> bool:
+        if self.session_id == "":
+            self.last_error = "no open session"
+            return false
+        val line = build_session_line("COMMIT", self.session_id, {})
+        match self.send_cmd(line):
+            Ok(_): true
+            Err(_): false
+
+    me rollback_txn() -> bool:
+        if self.session_id == "":
+            self.last_error = "no open session"
+            return false
+        val line = build_session_line("ROLLBACK", self.session_id, {})
+        match self.send_cmd(line):
+            Ok(_): true
+            Err(_): false
+
+    me put_fields(tbl: text, id: text, fields: Dict<text, text>) -> bool:
+        if self.session_id == "":
+            self.last_error = "no open session"
+            return false
+        if not is_valid_wire_ident(tbl) or not is_valid_wire_ident(id):
+            self.last_error = "invalid table or record identifier"
+            return false
+        var args: Dict<text, text> = {}
+        for (k, v) in fields:
+            if not is_valid_wire_ident(k) or k == "tbl" or k == "id" or k == "session":
+                self.last_error = "invalid field key: {k}"
+                return false
+            args[k] = escape_wire_value(v)
+        args["tbl"] = tbl
+        args["id"] = id
+        val line = build_session_line("PUT", self.session_id, args)
+        match self.send_cmd(line):
+            Ok(_): true
+            Err(_): false
+
+    me put(tbl: text, id: text, val_str: text) -> bool:
+        var fields: Dict<text, text> = {}
+        fields["value"] = val_str
+        fields["valid"] = "true"
+        self.put_fields(tbl, id, fields)
+
+    me get_field(tbl: text, id: text, col: text) -> text?:
+        if self.session_id == "":
+            self.last_error = "no open session"
+            return None
+        if not is_valid_wire_ident(tbl) or not is_valid_wire_ident(id):
+            self.last_error = "invalid table or record identifier"
+            return None
+        if col != "" and not is_valid_wire_ident(col):
+            self.last_error = "invalid column identifier"
+            return None
+        var args: Dict<text, text> = {}
+        args["tbl"] = tbl
+        args["id"] = id
+        if col != "":
+            args["col"] = col
+        val line = build_session_line("GET", self.session_id, args)
+        match self.send_cmd(line):
+            Ok(resp):
+                if resp.fields.contains_key("value"):
+                    return Some(unescape_wire_value(resp.fields["value"]))
+                if resp.fields.contains_key("id"):
+                    return Some(resp.fields["id"])
+                None
+            Err(_):
+                None
+
+    me get(tbl: text, id: text) -> text?:
+        self.get_field(tbl, id, "value")
+
+    me del(tbl: text, id: text) -> bool:
+        if self.session_id == "":
+            self.last_error = "no open session"
+            return false
+        if not is_valid_wire_ident(tbl) or not is_valid_wire_ident(id):
+            self.last_error = "invalid table or record identifier"
+            return false
+        var args: Dict<text, text> = {}
+        args["tbl"] = tbl
+        args["id"] = id
+        val line = build_session_line("DEL", self.session_id, args)
+        match self.send_cmd(line):
+            Ok(_): true
+            Err(_): false
+
+    me range_get_bounds(tbl: text, start: text, end: text, limit: i64) -> [text]:
+        if self.session_id == "":
+            self.last_error = "no open session"
+            return []
+        if not is_valid_wire_ident(tbl) or not _is_safe_optional_bound(start) or not _is_safe_optional_bound(end):
+            self.last_error = "invalid range argument"
+            return []
+        var args: Dict<text, text> = {}
+        args["tbl"] = tbl
+        args["limit"] = "{limit}"
+        if start != "":
+            args["start"] = start
+        if end != "":
+            args["end"] = end
+        val line = build_session_line("RANGE_GET", self.session_id, args)
+        match self.send_cmd(line):
+            Ok(resp): parse_range_ids(resp.fields)
+            Err(_): []
+
+    me range_get(tbl: text, limit: i64) -> [text]:
+        self.range_get_bounds(tbl, "", "", limit)
+
+    me range_get_all(tbl: text) -> [text]:
+        var all: [text] = []
+        var cursor = ""
+        while true:
+            val page = self.range_get_bounds(tbl, cursor, "", CLIENT_RANGE_PAGE_LIMIT)
+            if self.last_error != "":
+                return []
+            if page.len() == 0:
+                break
+            var added = 0
+            for item in page:
+                if cursor != "" and item == cursor:
+                    continue
+                all.push(item)
+                added = added + 1
+            if page.len() < CLIENT_RANGE_PAGE_LIMIT or added == 0:
+                break
+            cursor = page[page.len() - 1]
+        all
+
+# ============================================================================
+# TcpDbClient — short-lived non-starving connections by default, plus explicit
+# open_session / begin_txn support without fd double-close or stale open state
+# ============================================================================
+
+class TcpDbClient:
+    host: text
+    port: i64
+    principal: text
+    credential: text
+    timeout_ms: i64
+    session_id: text
+    txn_active: bool
+    manual_session: bool
+    transport: TcpDbTransport?
+    last_error: text
+
+    static fn connect(host: text, port: i64, principal: text, credential: text) -> TcpDbClient:
+        TcpDbClient.connect_with_timeout(host, port, principal, credential, DEFAULT_CLIENT_TIMEOUT_MS)
+
+    static fn connect_with_timeout(
+        host: text, port: i64, principal: text, credential: text, timeout_ms: i64
+    ) -> TcpDbClient:
+        TcpDbClient(
+            host: host,
+            port: port,
+            principal: principal,
+            credential: credential,
+            timeout_ms: timeout_ms,
+            session_id: "",
+            txn_active: false,
+            manual_session: false,
+            transport: nil,
+            last_error: ""
+        )
+
+    fn endpoint() -> text:
+        "{self.host}:{self.port}"
+
+    fn is_open() -> bool:
+        self.session_id != "" and self.transport.is_some()
+
+    # Sends one command over `ch`.
+    # Returns `Ok((conn, resp))` on OK reply.
+    # Returns `Err((Some(conn), msg))` on protocol ERR reply (socket still alive).
+    # Returns `Err((None, msg))` when transport failed and has ALREADY been closed.
+    me send_on_transport(ch: TcpDbTransport, line: text) -> Result<(TcpDbTransport, DbResponse), (TcpDbTransport?, text)>:
+        var conn = ch
+        if not conn.write_message(line):
+            conn.close()
+            self.last_error = "transport write failed"
+            return Err((None, self.last_error))
+        match conn.read_message():
+            Some(reply):
+                match parse_response(reply):
+                    Ok(resp):
+                        if resp.ok:
+                            self.last_error = ""
+                            Ok((conn, resp))
+                        else:
+                            val msg = if resp.fields.contains_key("msg"): resp.fields["msg"] else: resp.code
+                            self.last_error = "{resp.code}: {msg}"
+                            Err((Some(conn), self.last_error))
+                    Err(err_msg):
+                        conn.close()
+                        self.last_error = err_msg
+                        Err((None, err_msg))
+            nil:
+                conn.close()
+                self.last_error = "connection closed before response"
+                Err((None, self.last_error))
+
+    me close_connection(ch: TcpDbTransport, sid: text):
+        var conn = ch
+        if sid != "":
+            val close_line = build_session_line("CLOSE", sid, {})
+            if conn.write_message(close_line):
+                val _ = conn.read_message()
+        conn.close()
+
+    me open_fresh_connection() -> Result<(TcpDbTransport, text), text>:
+        var open_line = ""
+        match build_open_line(self.principal, self.credential):
+            Ok(l): open_line = l
+            Err(e):
+                self.last_error = e
+                return Err(e)
+        match TcpDbTransport.connect(self.endpoint(), self.timeout_ms):
+            Err(io_err):
+                self.last_error = "connect failed: {io_err.message}"
+                Err(self.last_error)
+            Ok(ch):
+                match self.send_on_transport(ch, open_line):
+                    Ok((conn, resp)):
+                        if resp.fields.contains_key("session"):
+                            Ok((conn, resp.fields["session"]))
+                        else:
+                            var dead = conn
+                            dead.close()
+                            self.last_error = "missing session id in OPEN reply"
+                            Err(self.last_error)
+                    Err((maybe_conn, msg)):
+                        match maybe_conn:
+                            Some(alive):
+                                var d = alive
+                                d.close()
+                            nil:
+                                pass
+                        Err(msg)
+
+    me send_active(line: text) -> Result<DbResponse, text>:
+        match self.transport:
+            nil:
+                self.last_error = "no active transport"
+                Err(self.last_error)
+            Some(ch):
+                self.transport = nil
+                match self.send_on_transport(ch, line):
+                    Ok((conn, resp)):
+                        self.transport = Some(conn)
+                        Ok(resp)
+                    Err((maybe_conn, msg)):
+                        match maybe_conn:
+                            Some(alive):
+                                self.transport = Some(alive)
+                            nil:
+                                self.session_id = ""
+                                self.txn_active = false
+                                self.manual_session = false
+                        Err(msg)
+
+    me open_session() -> bool:
+        if self.is_open():
+            self.manual_session = true
+            return true
+        match self.open_fresh_connection():
+            Ok((conn, sid)):
+                self.transport = Some(conn)
+                self.session_id = sid
+                self.manual_session = true
+                self.txn_active = false
+                true
+            Err(_):
+                false
+
+    me close_session() -> bool:
+        val sid = self.session_id
+        match self.transport:
+            Some(ch):
+                self.close_connection(ch, sid)
+            nil:
+                pass
+        self.transport = nil
+        self.session_id = ""
+        self.txn_active = false
+        self.manual_session = false
+        true
+
+    me ping() -> bool:
+        if self.is_open():
+            val line = build_session_line("PING", self.session_id, {})
+            match self.send_active(line):
+                Ok(_): return true
+                Err(_): return false
+        match self.open_fresh_connection():
+            Ok((conn, sid)):
+                val line = build_session_line("PING", sid, {})
+                match self.send_on_transport(conn, line):
+                    Ok((next_conn, _)):
+                        self.close_connection(next_conn, sid)
+                        true
+                    Err((maybe_conn, _)):
+                        match maybe_conn:
+                            Some(alive): self.close_connection(alive, sid)
+                            nil: pass
+                        false
+            Err(_):
+                false
+
+    me begin_txn() -> bool:
+        if not self.is_open():
+            match self.open_fresh_connection():
+                Ok((conn, sid)):
+                    self.transport = Some(conn)
+                    self.session_id = sid
+                Err(_):
+                    return false
+        val line = build_session_line("BEGIN", self.session_id, {})
+        match self.send_active(line):
+            Ok(_):
+                self.txn_active = true
+                true
+            Err(_):
+                if not self.manual_session:
+                    val _ = self.close_session()
+                false
+
+    me commit_txn() -> bool:
+        if not self.is_open():
+            self.last_error = "no open session"
+            return false
+        val line = build_session_line("COMMIT", self.session_id, {})
+        val res = self.send_active(line)
+        self.txn_active = false
+        if not self.manual_session:
+            val _ = self.close_session()
+        match res:
+            Ok(_): true
+            Err(_): false
+
+    me rollback_txn() -> bool:
+        if not self.is_open():
+            self.last_error = "no open session"
+            return false
+        val line = build_session_line("ROLLBACK", self.session_id, {})
+        val res = self.send_active(line)
+        self.txn_active = false
+        if not self.manual_session:
+            val _ = self.close_session()
+        match res:
+            Ok(_): true
+            Err(_): false
+
+    me put_fields(tbl: text, id: text, fields: Dict<text, text>) -> bool:
+        if not is_valid_wire_ident(tbl) or not is_valid_wire_ident(id):
+            self.last_error = "invalid table or record identifier"
+            return false
+        var args: Dict<text, text> = {}
+        for (k, v) in fields:
+            if not is_valid_wire_ident(k) or k == "tbl" or k == "id" or k == "session":
+                self.last_error = "invalid field key: {k}"
+                return false
+            args[k] = escape_wire_value(v)
+        args["tbl"] = tbl
+        args["id"] = id
+
+        if self.is_open():
+            val line = build_session_line("PUT", self.session_id, args)
+            match self.send_active(line):
+                Ok(_): return true
+                Err(_): return false
+
+        match self.open_fresh_connection():
+            Ok((conn, sid)):
+                val begin_line = build_session_line("BEGIN", sid, {})
+                match self.send_on_transport(conn, begin_line):
+                    Ok((c1, _)):
+                        val put_line = build_session_line("PUT", sid, args)
+                        match self.send_on_transport(c1, put_line):
+                            Ok((c2, _)):
+                                val commit_line = build_session_line("COMMIT", sid, {})
+                                match self.send_on_transport(c2, commit_line):
+                                    Ok((c3, _)):
+                                        self.close_connection(c3, sid)
+                                        true
+                                    Err((maybe_c3, _)):
+                                        match maybe_c3:
+                                            Some(alive): self.close_connection(alive, sid)
+                                            nil: pass
+                                        false
+                            Err((maybe_c2, _)):
+                                match maybe_c2:
+                                    Some(alive): self.close_connection(alive, sid)
+                                    nil: pass
+                                false
+                    Err((maybe_c1, _)):
+                        match maybe_c1:
+                            Some(alive): self.close_connection(alive, sid)
+                            nil: pass
+                        false
+            Err(_):
+                false
+
+    me put(tbl: text, id: text, val_str: text) -> bool:
+        var fields: Dict<text, text> = {}
+        fields["value"] = val_str
+        fields["valid"] = "true"
+        self.put_fields(tbl, id, fields)
+
+    me get_field(tbl: text, id: text, col: text) -> text?:
+        if not is_valid_wire_ident(tbl) or not is_valid_wire_ident(id):
+            self.last_error = "invalid table or record identifier"
+            return None
+        if col != "" and not is_valid_wire_ident(col):
+            self.last_error = "invalid column identifier"
+            return None
+        var args: Dict<text, text> = {}
+        args["tbl"] = tbl
+        args["id"] = id
+        if col != "":
+            args["col"] = col
+
+        if self.is_open():
+            val line = build_session_line("GET", self.session_id, args)
+            match self.send_active(line):
+                Ok(resp):
+                    if resp.fields.contains_key("value"):
+                        return Some(unescape_wire_value(resp.fields["value"]))
+                    if resp.fields.contains_key("id"):
+                        return Some(resp.fields["id"])
+                    return None
+                Err(_):
+                    return None
+
+        match self.open_fresh_connection():
+            Ok((conn, sid)):
+                val line = build_session_line("GET", sid, args)
+                match self.send_on_transport(conn, line):
+                    Ok((c1, resp)):
+                        self.close_connection(c1, sid)
+                        if resp.fields.contains_key("value"):
+                            return Some(unescape_wire_value(resp.fields["value"]))
+                        if resp.fields.contains_key("id"):
+                            return Some(resp.fields["id"])
+                        None
+                    Err((maybe_c1, _)):
+                        match maybe_c1:
+                            Some(alive): self.close_connection(alive, sid)
+                            nil: pass
+                        None
+            Err(_):
+                None
+
+    me get(tbl: text, id: text) -> text?:
+        self.get_field(tbl, id, "value")
+
+    me del(tbl: text, id: text) -> bool:
+        if not is_valid_wire_ident(tbl) or not is_valid_wire_ident(id):
+            self.last_error = "invalid table or record identifier"
+            return false
+        var args: Dict<text, text> = {}
+        args["tbl"] = tbl
+        args["id"] = id
+
+        if self.is_open():
+            val line = build_session_line("DEL", self.session_id, args)
+            match self.send_active(line):
+                Ok(_): return true
+                Err(_): return false
+
+        match self.open_fresh_connection():
+            Ok((conn, sid)):
+                val begin_line = build_session_line("BEGIN", sid, {})
+                match self.send_on_transport(conn, begin_line):
+                    Ok((c1, _)):
+                        val del_line = build_session_line("DEL", sid, args)
+                        match self.send_on_transport(c1, del_line):
+                            Ok((c2, _)):
+                                val commit_line = build_session_line("COMMIT", sid, {})
+                                match self.send_on_transport(c2, commit_line):
+                                    Ok((c3, _)):
+                                        self.close_connection(c3, sid)
+                                        true
+                                    Err((maybe_c3, _)):
+                                        match maybe_c3:
+                                            Some(alive): self.close_connection(alive, sid)
+                                            nil: pass
+                                        false
+                            Err((maybe_c2, _)):
+                                match maybe_c2:
+                                    Some(alive): self.close_connection(alive, sid)
+                                    nil: pass
+                                false
+                    Err((maybe_c1, _)):
+                        match maybe_c1:
+                            Some(alive): self.close_connection(alive, sid)
+                            nil: pass
+                        false
+            Err(_):
+                false
+
+    me range_get_bounds(tbl: text, start: text, end: text, limit: i64) -> [text]:
+        if not is_valid_wire_ident(tbl) or not _is_safe_optional_bound(start) or not _is_safe_optional_bound(end):
+            self.last_error = "invalid range argument"
+            return []
+        var args: Dict<text, text> = {}
+        args["tbl"] = tbl
+        args["limit"] = "{limit}"
+        if start != "":
+            args["start"] = start
+        if end != "":
+            args["end"] = end
+
+        if self.is_open():
+            val line = build_session_line("RANGE_GET", self.session_id, args)
+            match self.send_active(line):
+                Ok(resp): return parse_range_ids(resp.fields)
+                Err(_): return []
+
+        match self.open_fresh_connection():
+            Ok((conn, sid)):
+                val line = build_session_line("RANGE_GET", sid, args)
+                match self.send_on_transport(conn, line):
+                    Ok((c1, resp)):
+                        self.close_connection(c1, sid)
+                        parse_range_ids(resp.fields)
+                    Err((maybe_c1, _)):
+                        match maybe_c1:
+                            Some(alive): self.close_connection(alive, sid)
+                            nil: pass
+                        []
+            Err(_):
+                []
+
+    me range_get(tbl: text, limit: i64) -> [text]:
+        self.range_get_bounds(tbl, "", "", limit)
+
+    me range_get_all(tbl: text) -> [text]:
+        var all: [text] = []
+        var cursor = ""
+        while true:
+            val page = self.range_get_bounds(tbl, cursor, "", CLIENT_RANGE_PAGE_LIMIT)
+            if self.last_error != "":
+                return []
+            if page.len() == 0:
+                break
+            var added = 0
+            for item in page:
+                if cursor != "" and item == cursor:
+                    continue
+                all.push(item)
+                added = added + 1
+            if page.len() < CLIENT_RANGE_PAGE_LIMIT or added == 0:
+                break
+            cursor = page[page.len() - 1]
+        all
+
+export DEFAULT_CLIENT_TIMEOUT_MS, CLIENT_RANGE_PAGE_LIMIT
+export InMemoryDbClient, TcpDbClient

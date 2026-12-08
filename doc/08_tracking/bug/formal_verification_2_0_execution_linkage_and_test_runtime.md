@@ -146,3 +146,8 @@ re-confirmed, not silently stale.
 - `doc/04_architecture/simple_formal_verification_2_0.md` and `src/lib/hardware/fpga_linux/riscv_fpga_linux.spl` remain in tree; FV 2.0 Gates 4/5 and `lean4export`/`nanoda` provisioning remain open for the bootstrap and FV 2.0 integration lanes.
 
 Shard `doc/08_tracking/bug/db/formal_verification_2_0_execution_linkage_and_test_runtime.sdn` created (`status = open`, `updated_at = 2026-11-29`).
+
+
+## Update 2026-12-08 (ARM64 Linux, lane a3-2)
+
+- Re-checked on ARM64 Linux (`thor`, HEAD `4892c7549c3`): `bin/release/` absent, `bin/local/simple` is Rust bootstrap seed (`f900ca27a8`), and `lean`, `nanoda`, `lean4export` are absent on PATH. FV 2.0 Gates 4-5 remain `open`.

@@ -32,3 +32,12 @@ native-build sets the env (or the target config) from `--target` on every path.
 
 Related: `baremetal_riscv_target_contract_not_applied_2026_11_16` (on RISC-V the
 env does not help; objects stay base `rv32i`/`rv64i`).
+
+## Addendum 2026-12-08 (lane goal-a2-v6)
+
+- Confirmed `_bind_native_build_target_env_v1` in `src/app/cli/native_build_main.spl:4222`.
+- Re-verified specs in `--mode=interpreter` on ARM64 Linux:
+  - `test/01_unit/app/cli/native_build_target_env_propagation_spec.spl`: `2/2` PASS
+  - `test/01_unit/app/cli/native_build_env_restore_v1_spec.spl`: `3/3` PASS
+  - `test/01_unit/app/cli/focused_native_build_env_owner_contract_spec.spl`: `1/1` PASS
+- Status remains `fix-implemented-verification-pending` (`wait-verify`): rebuilt Stage-2/3 `bin/simple native-build --target thumbv7em-none-eabihf` ELF check remains pending.

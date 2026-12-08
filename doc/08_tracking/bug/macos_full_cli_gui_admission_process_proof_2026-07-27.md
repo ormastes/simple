@@ -120,3 +120,8 @@ missing Apple identity/entitlement; the canonical bug remains open.
 - `config/security/macos_gui_es_collector_policy.env` still records `status=unavailable`, `signing_identity=unassigned`, `team_identifier=unassigned`, `unavailable_reason=endpointsecurity-entitlement-and-signing-team-not-provisioned`.
 
 Shard `doc/08_tracking/bug/db/macos_full_cli_gui_admission_process_proof_2026-07-27.sdn` created preserving `status = fixing`, `bug_fix_claims` (`shared-gui-admission-20261103`), and `updated_at = 2026-11-29`.
+
+## Update 2026-12-08 (ARM64 Linux verification)
+
+- Re-verified on Linux aarch64: `sh test/01_unit/scripts/macos_es_history_collector_contract.shs` exits `1` (non-Darwin host); `config/security/macos_gui_es_collector_policy.env` still records `status=unavailable`, `signing_identity=unassigned`, `team_identifier=unassigned`.
+- Shard transitioned `fixing` -> `open` (stale 2026-11-03 claim released; blocked on macOS host + Apple EndpointSecurity signing/entitlement).

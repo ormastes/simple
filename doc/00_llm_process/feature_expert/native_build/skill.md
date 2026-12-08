@@ -377,6 +377,12 @@ so warm residency follows encoded size. Traps: `rt_heap_live_bytes` counts
 object headers only; the seed refuses `hc_enc_*` on decoded modules, so
 attribute by walking the cache with `hc_dec_*` and `FlatPoolReader.pos`.
 Design: `doc/05_design/compiler/perf/hir_import_replica_residency_v1.md`.
+MIR shard interface loads also drop foreign callable rows nothing retained
+references (`hir_interface_symbol_prune_v1`, 2026-12-08; references come from
+the generated encoder through a `HirCodecWriter.create_symbol_id_collector`;
+`SIMPLE_MIR_SHARD_SYMBOL_PRUNE=0` off, `keep:K/N` partial). Full CLI shard 0:
+6.3 -> 3.3 MiB per module; the worker now passes prescan and dies in the first
+module lowering.
 
 ## MIR shard interface-only HIR is default on (2026-12-07)
 
@@ -428,7 +434,7 @@ Each per-file unit is a fresh process (`NativeFileUnitProcessInvokerV1.run_unit`
 ## Pre-HIR floor: scratch that never dies (2026-12-07)
 
 The no-GC runtime frees nothing outside a transient scope, so a whole-inventory pass keeps all of its scratch. On a full-CLI MIR shard child the phase-1 floor at `parse:start` was 3.9 GB for ~96 MiB of source text.
-- `sha256_text` widens the text to a `[u8]`: ~9.6 retained KiB per source KiB. Use `driver_scratch_sha256_text_v1` for whole bodies.
+- `sha256_text` widened the text to a `[u8]`: ~9.6 retained KiB per source KiB. Since 2026-12-08 it digests in its own scratch scope (seed JIT: 5 -> 2 objects, 33 -> 0.1 KiB per 4 KiB digest; native pending), so every caller is covered; `driver_scratch_sha256_text_v1` still works. Its three scope probes are declared in `sha256.spl` itself because freestanding kernel closures link it: a new extern in a `common/` module needs an arm64 shim (`src/os/kernel/arch/arm64/text_runtime_shims.spl`) and an x86_64 stub (`baremetal_stubs.c`). The interpreter keeps byte arrays out of the heap registry, so a retention spec must shell out to `SIMPLE_EXECUTION_MODE=jit` (`sha256_text_scratch_spec.spl`).
 - `sosix_env_get_nullable` admits key and value through byte arrays: ~31 KiB per call with a long value. Never call it per row; `_driver_sync_scv_snapshot_cache_v1` now reads in scratch.
 - The source interface index slices each body in its own scratch scope (`native_source_interface_fact_scratch_v1`) and promotes only the fact.
 - Pattern: `transient_scope_begin` only when `transient_array_scope_state_v1() == 0`, compute, pause, `rt_transient_heap_promote` on the concrete answer, end; no writes to process containers inside the scope.
@@ -438,6 +444,10 @@ The no-GC runtime frees nothing outside a transient scope, so a whole-inventory 
 - RSS that grows without `rt_heap_live_bytes` + `rt_heap_aux_live_bytes` growing is not proof of fragmentation: those counters miss boxed struct values, runtime tables and untracked strings. Measured 2026-12-08 on the per-file parse loop (glibc `mallinfo2` and a live-bytes-per-call-site `LD_PRELOAD` shim): 1.4 GB of the 1.5 GB was in use. The registry freeze is the opposite case (+108 MiB live, +600 MiB RSS).
 - Per-file owner rebuilds leak: a module-global container rebuilt inside the file scope is promoted with the frontend owners, and the container it replaces is permanent and never freed. `_aspect_declaration_begin_v2` copied 1,024 path states per file past its path cap (281 MiB and 4.09 M blocks on the full CLI); it now returns without copying when the rebuild would change nothing. `parse:returned` growth 2133 -> 1704 MiB. Same shape, still open: `representation_frames_v1`, the token interner dict, `reset_all_pools`. Probe: `test/02_integration/compiler/aspect_registry_path_cap_alloc_probe.spl` (native build only; the seed interpreter counters do not move). Gate budgets are now 240 (end) and 390 (highest) KiB per row.
 - Record: `doc/08_tracking/bug/parse_phase_rss_growth_2026-12-07.md`.
+
+## MIR shard worker: what a non-owned module keeps (2026-12-08)
+
+The worker re-runs the whole frontend, but after HIR it keeps only two things per non-owned module: the promoted `ModuleSurface` (its builders' blocks are ~26 KiB per row; runtime bookkeeping tables add more, sized by block counts) and the interface-only HIR (~1.1-2.0 MiB per module). The AST is dropped before HIR and the source text is freed after it. Skeleton parse is a no-op here: with `SIMPLE_FRONTEND_CACHE=1` the streaming route reuses the warm full-source cache entry. Dropping `imported_layouts` from the interface projection is unproven: the typecheck lint reads its keys, and whether that pass sees interface modules in a shard child is not confirmed. The lever is interface-only symbol tables (`hir_import_replica_residency_v1.md` step 2, option 3), which needs the 73 provider-symbol readers in `50.mir` closed. Per row, a `build10`-sized worker (2,455 files, ~2,455-4,170 rows, 1,872 modules) is estimated at ~3.4-5.8 GB, 50-70 % of it interface HIR. Record: `doc/08_tracking/bug/native_build_worker_rss_growth_tip_builder_2026-12-07.md` §6.4-§6.5.
 
 ## HIR loop scratch leaves (2026-12-07)
 

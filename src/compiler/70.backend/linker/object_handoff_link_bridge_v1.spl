@@ -1,0 +1,335 @@
+# Linker object handoff bridge & zero-copy transport plan (Carbon Cut 3 / REQ-MEM-012).
+#
+# Translates a completed `ObjectHandoffQueueV1` into a deterministic,
+# order-preserving `LinkerTransportPlanV1` for either:
+#   - `LINK_TRANSPORT_EMBEDDED_BUFFER` (in-memory buffers up to `max_buffer_total_bytes`,
+#     spilling overflow buffers onto spool/CAS files), or
+#   - `LINK_TRANSPORT_EXTERNAL_PATHS` (all inputs resolved to ordered external file paths).
+#
+# Preserves exact `logical_position` recipe order and duplicate archive entries,
+# keeps `PinnedFileRange` zero-copy hits (`payload_writes_on_hit == 0`), and indexes
+# file headers through `ObjectWindowSessionV1` with `window_live_bytes_after_index == 0`.
+
+use compiler.driver.driver_build.object_handoff_descriptor_v1.*
+
+pub val LINK_TRANSPORT_EMBEDDED_BUFFER: i64 = 1
+pub val LINK_TRANSPORT_EXTERNAL_PATHS: i64 = 2
+
+# reason: transport configuration carries mode tag, buffer capability flag, byte caps, and ABI/output
+@allow(primitive_api)
+pub struct LinkerTransportConfigV1:
+    mode: i64
+    provider_accepts_buffers: bool
+    max_buffer_total_bytes: i64
+    window_cap_bytes: i64
+    target_abi: text
+    output_path: text
+
+# reason: resolved linker input carries logical ordering, kind/backing tags, byte range, and route flags
+@allow(primitive_api)
+pub struct LinkerResolvedInputV1:
+    logical_name: text
+    logical_position: i64
+    group_id: i64
+    kind: i64
+    backing_kind: i64
+    file_path: text
+    range_offset: i64
+    range_length: i64
+    is_cache_hit: bool
+    in_memory_bytes: i64
+    uses_buffer_route: bool
+
+# reason: linker transport plan carries ok flag, mode tag, input counts, hit writes, and window byte metrics
+@allow(primitive_api)
+pub struct LinkerTransportPlanV1:
+    ok: bool
+    error: text
+    mode: i64
+    inputs: [LinkerResolvedInputV1]
+    external_paths: [text]
+    buffer_input_count: i64
+    pinned_file_input_count: i64
+    spooled_from_buffer_count: i64
+    zero_copy_hit_count: i64
+    payload_writes_on_hit: i64
+    window_peak_bytes: i64
+    window_live_bytes_after_index: i64
+
+# reason: constructs embedded-buffer transport config with explicit byte budget and window cap
+@allow(primitive_api)
+pub fn linker_transport_config_embedded_v1(target_abi: text, output_path: text,
+        max_buffer_total_bytes: i64, window_cap_bytes: i64) -> LinkerTransportConfigV1:
+    LinkerTransportConfigV1(
+        mode: LINK_TRANSPORT_EMBEDDED_BUFFER,
+        provider_accepts_buffers: true,
+        max_buffer_total_bytes: max_buffer_total_bytes,
+        window_cap_bytes: window_cap_bytes,
+        target_abi: target_abi,
+        output_path: output_path
+    )
+
+# reason: constructs external-paths transport config with explicit bounded header window cap
+@allow(primitive_api)
+pub fn linker_transport_config_external_v1(target_abi: text, output_path: text,
+        window_cap_bytes: i64) -> LinkerTransportConfigV1:
+    LinkerTransportConfigV1(
+        mode: LINK_TRANSPORT_EXTERNAL_PATHS,
+        provider_accepts_buffers: false,
+        max_buffer_total_bytes: 0,
+        window_cap_bytes: window_cap_bytes,
+        target_abi: target_abi,
+        output_path: output_path
+    )
+
+fn _link_plan_error_v1(mode: i64, error: text, payload_writes_on_hit: i64) -> LinkerTransportPlanV1:
+    LinkerTransportPlanV1(
+        ok: false,
+        error: error,
+        mode: mode,
+        inputs: [],
+        external_paths: [],
+        buffer_input_count: 0,
+        pinned_file_input_count: 0,
+        spooled_from_buffer_count: 0,
+        zero_copy_hit_count: 0,
+        payload_writes_on_hit: payload_writes_on_hit,
+        window_peak_bytes: 0,
+        window_live_bytes_after_index: 0
+    )
+
+fn _sdn_quote(s: text) -> text:
+    val escaped = s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r")
+    "\"{escaped}\""
+
+# Builds a deterministic linker transport plan from `ObjectHandoffQueueV1`,
+# indexing file-backed descriptors under a bounded `ObjectWindowSessionV1` and
+# spilling owned buffers whenever embedded mode is disabled or over budget.
+pub fn linker_transport_plan_from_queue_v1(queue: ObjectHandoffQueueV1,
+        cfg: LinkerTransportConfigV1) -> LinkerTransportPlanV1:
+    if cfg.mode != LINK_TRANSPORT_EMBEDDED_BUFFER and cfg.mode != LINK_TRANSPORT_EXTERNAL_PATHS:
+        return _link_plan_error_v1(cfg.mode, "invalid-transport-mode", queue.payload_writes_on_hit)
+    if cfg.target_abi == "":
+        return _link_plan_error_v1(cfg.mode, "empty-target-abi", queue.payload_writes_on_hit)
+    if queue.descriptors.len() == 0:
+        return _link_plan_error_v1(cfg.mode, "empty-handoff-queue", queue.payload_writes_on_hit)
+
+    val ordered = object_handoff_ordered_descriptors_v1(queue)
+    for d in ordered:
+        if d.target_abi == "" or d.target_abi != cfg.target_abi:
+            return _link_plan_error_v1(
+                cfg.mode,
+                "target-abi-mismatch:{d.logical_name}:{d.target_abi}!={cfg.target_abi}",
+                queue.payload_writes_on_hit
+            )
+
+    var work_queue = ObjectHandoffQueueV1(
+        policy: queue.policy,
+        descriptors: [],
+        ram_queued_bytes: queue.ram_queued_bytes,
+        peak_ram_queued_bytes: queue.peak_ram_queued_bytes,
+        spilled_to_storage: queue.spilled_to_storage,
+        cache_hit_direct_count: queue.cache_hit_direct_count,
+        payload_writes_on_hit: queue.payload_writes_on_hit,
+        spilled_object_count: queue.spilled_object_count,
+        ram_object_count: queue.ram_object_count,
+        active_pins: queue.active_pins,
+        next_pin_lease_id: queue.next_pin_lease_id,
+        spool_root: queue.spool_root,
+        cas_root: queue.cas_root
+    )
+    var window_session = object_window_begin_v1(cfg.window_cap_bytes)
+    var inputs: [LinkerResolvedInputV1] = []
+    var external_paths: [text] = []
+    var total_buffer_bytes: i64 = 0
+    var buffer_input_count: i64 = 0
+    var pinned_file_input_count: i64 = 0
+    var spooled_from_buffer_count: i64 = 0
+    var zero_copy_hit_count: i64 = 0
+
+    for d in ordered:
+        if d.backing_kind == OBJ_BACKING_PINNED_FILE_RANGE or d.backing_kind == OBJ_BACKING_SPOOL_FILE:
+            if d.file_path == "":
+                return _link_plan_error_v1(
+                    cfg.mode,
+                    "missing-file-path:{d.logical_name}",
+                    queue.payload_writes_on_hit
+                )
+            if d.range_length <= 0:
+                return _link_plan_error_v1(
+                    cfg.mode,
+                    "invalid-file-range:{d.logical_name}",
+                    queue.payload_writes_on_hit
+                )
+            match object_window_index_descriptor_v1(window_session, d):
+                case Err(err):
+                    return _link_plan_error_v1(
+                        cfg.mode,
+                        "window-index-failed:{d.logical_name}:{err}",
+                        queue.payload_writes_on_hit
+                    )
+                case Ok(next_session):
+                    val entry = next_session.entries[d.logical_name]
+                    if not entry.header_magic_ok:
+                        return _link_plan_error_v1(
+                            cfg.mode,
+                            "invalid-object-header-magic:{d.logical_name}",
+                            queue.payload_writes_on_hit
+                        )
+                    window_session = next_session
+            external_paths.push(d.file_path)
+            pinned_file_input_count = pinned_file_input_count + 1
+            if d.is_cache_hit:
+                zero_copy_hit_count = zero_copy_hit_count + 1
+            inputs.push(LinkerResolvedInputV1(
+                logical_name: d.logical_name,
+                logical_position: d.logical_position,
+                group_id: d.group_id,
+                kind: d.kind,
+                backing_kind: d.backing_kind,
+                file_path: d.file_path,
+                range_offset: d.range_offset,
+                range_length: d.range_length,
+                is_cache_hit: d.is_cache_hit,
+                in_memory_bytes: 0,
+                uses_buffer_route: false
+            ))
+        elif d.backing_kind == OBJ_BACKING_OWNED_BUFFER:
+            if d.size_bytes <= 0 or d.owned_bytes.len() != d.size_bytes:
+                return _link_plan_error_v1(
+                    cfg.mode,
+                    "invalid-owned-buffer:{d.logical_name}",
+                    queue.payload_writes_on_hit
+                )
+            val can_embed = (cfg.mode == LINK_TRANSPORT_EMBEDDED_BUFFER and
+                cfg.provider_accepts_buffers and
+                cfg.max_buffer_total_bytes >= 0 and
+                total_buffer_bytes <= cfg.max_buffer_total_bytes and
+                d.size_bytes <= cfg.max_buffer_total_bytes - total_buffer_bytes)
+            if can_embed:
+                total_buffer_bytes = total_buffer_bytes + d.size_bytes
+                buffer_input_count = buffer_input_count + 1
+                inputs.push(LinkerResolvedInputV1(
+                    logical_name: d.logical_name,
+                    logical_position: d.logical_position,
+                    group_id: d.group_id,
+                    kind: d.kind,
+                    backing_kind: d.backing_kind,
+                    file_path: "",
+                    range_offset: 0,
+                    range_length: d.size_bytes,
+                    is_cache_hit: d.is_cache_hit,
+                    in_memory_bytes: d.size_bytes,
+                    uses_buffer_route: true
+                ))
+            else:
+                val spill = object_handoff_publish_file_v1(
+                    work_queue,
+                    d.kind,
+                    d.target_abi,
+                    d.logical_name,
+                    d.logical_position,
+                    d.group_id,
+                    d.owned_bytes,
+                    -1,
+                    false
+                )
+                if not spill.ok:
+                    return _link_plan_error_v1(
+                        cfg.mode,
+                        "owned-buffer-spill-failed:{d.logical_name}:{spill.error}",
+                        queue.payload_writes_on_hit
+                    )
+                work_queue = spill.queue
+                val spilled_desc = spill.descriptor
+                match object_window_index_descriptor_v1(window_session, spilled_desc):
+                    case Err(err):
+                        return _link_plan_error_v1(
+                            cfg.mode,
+                            "spilled-window-index-failed:{d.logical_name}:{err}",
+                            queue.payload_writes_on_hit
+                        )
+                    case Ok(next_session):
+                        val entry = next_session.entries[spilled_desc.logical_name]
+                        if not entry.header_magic_ok:
+                            return _link_plan_error_v1(
+                                cfg.mode,
+                                "spilled-invalid-header-magic:{d.logical_name}",
+                                queue.payload_writes_on_hit
+                            )
+                        window_session = next_session
+                external_paths.push(spilled_desc.file_path)
+                spooled_from_buffer_count = spooled_from_buffer_count + 1
+                inputs.push(LinkerResolvedInputV1(
+                    logical_name: d.logical_name,
+                    logical_position: d.logical_position,
+                    group_id: d.group_id,
+                    kind: d.kind,
+                    backing_kind: spilled_desc.backing_kind,
+                    file_path: spilled_desc.file_path,
+                    range_offset: spilled_desc.range_offset,
+                    range_length: spilled_desc.range_length,
+                    is_cache_hit: d.is_cache_hit,
+                    in_memory_bytes: 0,
+                    uses_buffer_route: false
+                ))
+        else:
+            return _link_plan_error_v1(
+                cfg.mode,
+                "unsupported-backing-kind:{d.logical_name}:{d.backing_kind}",
+                queue.payload_writes_on_hit
+            )
+
+    LinkerTransportPlanV1(
+        ok: true,
+        error: "",
+        mode: cfg.mode,
+        inputs: inputs,
+        external_paths: external_paths,
+        buffer_input_count: buffer_input_count,
+        pinned_file_input_count: pinned_file_input_count,
+        spooled_from_buffer_count: spooled_from_buffer_count,
+        zero_copy_hit_count: zero_copy_hit_count,
+        payload_writes_on_hit: work_queue.payload_writes_on_hit,
+        window_peak_bytes: window_session.peak_window_bytes,
+        window_live_bytes_after_index: window_session.live_window_bytes
+    )
+
+# Formats a `LinkerTransportPlanV1` as a canonical SDN receipt starting with `linker_transport_plan:`.
+pub fn linker_transport_plan_to_sdn_v1(plan: LinkerTransportPlanV1) -> text:
+    var lines: [text] = [
+        "linker_transport_plan:",
+        "  ok: {plan.ok}",
+        "  error: {_sdn_quote(plan.error)}",
+        "  mode: {plan.mode}",
+        "  buffer_input_count: {plan.buffer_input_count}",
+        "  pinned_file_input_count: {plan.pinned_file_input_count}",
+        "  spooled_from_buffer_count: {plan.spooled_from_buffer_count}",
+        "  zero_copy_hit_count: {plan.zero_copy_hit_count}",
+        "  payload_writes_on_hit: {plan.payload_writes_on_hit}",
+        "  window_peak_bytes: {plan.window_peak_bytes}",
+        "  window_live_bytes_after_index: {plan.window_live_bytes_after_index}",
+        "  external_path_count: {plan.external_paths.len()}",
+        "  external_paths:"
+    ]
+    for p in plan.external_paths:
+        lines.push("    - {_sdn_quote(p)}")
+    lines.push("  inputs:")
+    for inp in plan.inputs:
+        lines.push("    - logical_name: {_sdn_quote(inp.logical_name)}")
+        lines.push("      logical_position: {inp.logical_position}")
+        lines.push("      group_id: {inp.group_id}")
+        lines.push("      kind: {inp.kind}")
+        lines.push("      backing_kind: {inp.backing_kind}")
+        lines.push("      file_path: {_sdn_quote(inp.file_path)}")
+        lines.push("      range_offset: {inp.range_offset}")
+        lines.push("      range_length: {inp.range_length}")
+        lines.push("      is_cache_hit: {inp.is_cache_hit}")
+        lines.push("      in_memory_bytes: {inp.in_memory_bytes}")
+        lines.push("      uses_buffer_route: {inp.uses_buffer_route}")
+    lines.join("\n")
+
+export LINK_TRANSPORT_EMBEDDED_BUFFER, LINK_TRANSPORT_EXTERNAL_PATHS
+export LinkerTransportConfigV1, LinkerResolvedInputV1, LinkerTransportPlanV1
+export linker_transport_config_embedded_v1, linker_transport_config_external_v1
+export linker_transport_plan_from_queue_v1, linker_transport_plan_to_sdn_v1

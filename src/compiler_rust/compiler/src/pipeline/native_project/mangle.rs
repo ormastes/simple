@@ -550,8 +550,13 @@ pub(crate) fn mangle_mir(
         }
         // `@global` (design A.2): the symbol keeps its unmangled Simple name
         // so `.S`-era labels (`_start`, `vector_table`) survive to the linker.
+        // A variant-test body (`rt_is_some` / `rt_is_none` /
+        // `rt_enum_check_variant`) beside its `extern fn` is still mangled:
+        // the raw symbol would bind every other unit's variant tests, whose
+        // lowering cannot see this body and keeps its wrapped releases
+        // (todo 927). `@export` / `@global` remain the declared runtime.
         let keeps_abi_name = func.attributes.iter().any(|attr| attr == "export" || attr == "global")
-            || extern_fns.contains(&func.name)
+            || (extern_fns.contains(&func.name) && !is_variant_test_name(&func.name))
             || func.name.starts_with("__simple_")
             || func.name.starts_with("__module_init_")
             || func.name.starts_with("__get_global_")
@@ -776,6 +781,20 @@ pub(crate) fn mangle_mir(
                             *target = target.with_name(canonical_name);
                         }
                         let name = target.name().to_string();
+                        if is_variant_test_name(&name) {
+                            // This unit's own body wins (codegen binds it and
+                            // `defines_variant_test_body` turned this unit's
+                            // wrapped releases off); otherwise the runtime's,
+                            // never another unit's body: lowering planned this
+                            // unit's wrapped releases against the runtime's
+                            // read-only contract (todo 927). Checked before
+                            // `known_mangled`, which holds the bare name when
+                            // any unit declares it `extern fn`.
+                            if let Some(mangled) = local_mangled.get(&name) {
+                                *target = target.with_name(mangled.clone());
+                            }
+                            continue;
+                        }
                         if known_mangled.contains(name.as_str()) {
                             continue;
                         }
@@ -855,6 +874,12 @@ pub(crate) fn mangle_mir(
                             *func_name = mangled.clone();
                             continue;
                         }
+                        // Same rule as `MirInst::Call`: a variant test binds
+                        // this unit's own body (above) or the runtime's, never
+                        // another unit's body via `use_map` (todo 927/1111).
+                        if is_variant_test_name(func_name) {
+                            continue;
+                        }
                         if extern_fns.contains(func_name.as_str()) || known_mangled.contains(func_name.as_str()) {
                             continue;
                         }
@@ -888,6 +913,11 @@ pub(crate) fn mangle_mir(
                             }
                         }) {
                             *global_name = mangled.clone();
+                            continue;
+                        }
+                        // A variant-test function value follows the
+                        // `MirInst::Call` rule too (todo 1111).
+                        if is_variant_test_name(global_name) {
                             continue;
                         }
                         if extern_fns.contains(global_name.as_str()) {
@@ -1634,6 +1664,12 @@ fn canonicalize_equivalent_dot_name(name: &mut String, known_mangled: &std::coll
     }
 }
 
+/// The runtime variant tests the wrapped-release planner trusts
+/// (`returned_struct_free::VARIANT_TESTS`).
+fn is_variant_test_name(name: &str) -> bool {
+    crate::mir::VARIANT_TESTS.contains(&name)
+}
+
 /// Check if a name is a runtime/builtin that should never be mangled.
 fn is_runtime_or_builtin_name(name: &str, extern_fns: &std::collections::HashSet<String>) -> bool {
     extern_fns.contains(name)
@@ -1829,6 +1865,10 @@ fn is_runtime_or_builtin_name(name: &str, extern_fns: &std::collections::HashSet
 #[cfg(test)]
 #[path = "mangle_symbol_tests.rs"]
 mod symbol_tests;
+
+#[cfg(test)]
+#[path = "cross_unit_variant_test_tests.rs"]
+mod cross_unit_variant_test_tests;
 
 #[cfg(test)]
 mod tests {

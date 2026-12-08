@@ -1,6 +1,6 @@
 # native_method_result_overwrites_receiver_slot_2026_10_21
 
-Status: open. Workaround pinned by n88b_native_workaround_shapes_spec; native repro n88b_native_producer_idioms_native.spl; real fix still needed (20.hir/50.mir type propagation or runtime class layout). Native-codegen defect (HIR/MIR); source @workaround sites: src/compiler/10.frontend/generated/ast_semantic_value.spl.
+Status: fix-implemented-verification-pending. Root fix landed (`switch_operators_calls.spl:12241`); Stage 3 native-build of `n88b_native_producer_idioms_native.spl` pending. Native-codegen defect (HIR/MIR).
 The real fix is in 20.hir/50.mir type propagation (owned by phase-3 agent a508755bae341480a); not changed here.
 
 ## Workaround pinned only (n88_b, 2026-11-04) - real fix still open
@@ -37,3 +37,10 @@ n88b_native_workaround_shapes_spec.spl 8/8. @workaround tag at
 ast_semantic_value.spl:30 intentionally retained until the stage3 repro runs
 (native-build of test/fixtures/compiler/n88b_native_producer_idioms_native.spl,
 exact command in build/review/p2fix-compiler-20261110.sdn). Cycles: 1.
+
+## Addendum 2026-12-08 (lane goal-a2-v6)
+
+- Confirmed `case "merge": true` in `is_mutating_method` at `src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl:12241` (`ast_semantic_value.spl` no longer carries a `@workaround` tag).
+- Re-verified `test/01_unit/compiler/50.mir/merge_field_update_writeback_spec.spl` (`2/2` PASS in `--mode=interpreter` on ARM64 Linux).
+- Note: `test/01_unit/compiler/80.driver/n88b_native_workaround_shapes_spec.spl` ran `6/8` PASS (the 2 failures are unrelated moved/retired workaround markers in `incremental.spl` -> `library_unit_dynlib_v1.spl` and `reverse_reference_facts.spl`).
+- Status synced to `fix-implemented-verification-pending` (`wait-verify`): Stage 3 `native-build` of `test/fixtures/compiler/n88b_native_producer_idioms_native.spl` remains pending.

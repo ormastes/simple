@@ -1,0 +1,156 @@
+# @tag:in-development
+"""
+## Purpose and audience
+Purpose: This spec pins the output journal: per-stream order, monotonic seq,
+exclusive `--after` cursors, evicted-data reporting (earliest cursor + log path),
+invalid UTF-8 and huge output with explicit truncation, and sink configuration.
+Audience: Maintainers of the Simple debug CLI and the session broker lane.
+Design: doc/05_design/app/debug_ci_failure_contract/design.md §2.1
+"""
+# @req REQ-008 NFR-001 NFR-007
+use std.spec.{describe, it, expect, step}
+use std.common.base_encoding.{text_to_bytes}
+use std.nogc_sync_mut.io_runtime.{dir_create_all, file_exists, file_read}
+use app.cli_debug.output_journal_v1.{
+    JournalStreamV1, JournalSinkModeV1, output_journal_new_v1,
+}
+
+describe "output journal ordering and cursors":
+    it "assigns monotonic seq across streams and keeps per-stream order":
+        # @req: REQ-008
+        step("assigns monotonic seq across streams and keeps per-stream order")
+        val j = output_journal_new_v1(65536, 4096)
+        val s1 = j.append(JournalStreamV1.Stdout, text_to_bytes("a\n"))
+        val s2 = j.append(JournalStreamV1.Stderr, text_to_bytes("b\n"))
+        val s3 = j.append(JournalStreamV1.Stdout, text_to_bytes("c\n"))
+        expect(s1 < s2).to_equal(true)
+        expect(s2 < s3).to_equal(true)
+        val read = j.read_after(0, 10)
+        expect(read.entries.len()).to_equal(3)
+        expect(read.entries[0].seq).to_equal(s1)
+        expect(read.entries[2].seq).to_equal(s3)
+        expect(read.next_cursor).to_equal(s3)
+
+    it "--after is exclusive: the entry at the cursor is not returned":
+        # @req: REQ-008
+        step("--after is exclusive: the entry at the cursor is not returned")
+        val j = output_journal_new_v1(65536, 4096)
+        val s1 = j.append(JournalStreamV1.Stdout, text_to_bytes("a\n"))
+        val s2 = j.append(JournalStreamV1.Stdout, text_to_bytes("b\n"))
+        val read = j.read_after(s1, 10)
+        expect(read.entries.len()).to_equal(1)
+        expect(read.entries[0].seq).to_equal(s2)
+        val empty = j.read_after(s2, 10)
+        expect(empty.entries.len()).to_equal(0)
+        expect(empty.next_cursor).to_equal(s2)
+
+    it "bounds a read by max_entries and returns a resumable cursor":
+        # @req: REQ-008
+        step("bounds a read by max_entries and returns a resumable cursor")
+        val j = output_journal_new_v1(65536, 4096)
+        var i = 0
+        while i < 5:
+            j.append(JournalStreamV1.Stdout, text_to_bytes("line" + str(i) + "\n"))
+            i = i + 1
+        val first = j.read_after(0, 2)
+        expect(first.entries.len()).to_equal(2)
+        val rest = j.read_after(first.next_cursor, 10)
+        expect(rest.entries.len()).to_equal(3)
+
+describe "output journal eviction and truncation are explicit":
+    it "reports earliest_available and dropped_bytes when old data was evicted":
+        # @req: NFR-007
+        step("reports earliest_available and dropped_bytes when old data was evicted")
+        val j = output_journal_new_v1(64, 4096)
+        var i = 0
+        while i < 20:
+            j.append(JournalStreamV1.Stdout, text_to_bytes("0123456789\n"))
+            i = i + 1
+        val read = j.read_after(0, 100)
+        expect(read.earliest_available > 1).to_equal(true)
+        expect(read.dropped_bytes > 0).to_equal(true)
+        expect(j.dropped_bytes()).to_equal(read.dropped_bytes)
+
+    it "cuts a huge single write at the entry cap and flags it truncated":
+        # @req: NFR-007
+        step("cuts a huge single write at the entry cap and flags it truncated")
+        val j = output_journal_new_v1(1048576, 16)
+        var huge = ""
+        var i = 0
+        while i < 100:
+            huge = huge + "x"
+            i = i + 1
+        j.append(JournalStreamV1.Stdout, text_to_bytes(huge))
+        val read = j.read_after(0, 10)
+        expect(read.entries.len()).to_equal(1)
+        expect(read.entries[0].truncated).to_equal(true)
+        expect(read.entries[0].bytes.len()).to_equal(16)
+        expect(read.dropped_bytes).to_equal(84)
+
+    it "keeps invalid UTF-8 bytes and flags the entry":
+        # @req: NFR-007
+        step("keeps invalid UTF-8 bytes and flags the entry")
+        val j = output_journal_new_v1(65536, 4096)
+        val bad: [u8] = [0xff, 0xfe, 0x41]
+        j.append(JournalStreamV1.Stderr, bad)
+        j.append(JournalStreamV1.Stderr, text_to_bytes("ok\n"))
+        val read = j.read_after(0, 10)
+        expect(read.entries[0].valid_utf8).to_equal(false)
+        expect(read.entries[0].bytes.len()).to_equal(3)
+        expect(read.entries[1].valid_utf8).to_equal(true)
+
+describe "output journal sinks":
+    it "default sink is session only and reports no log path":
+        # @req: REQ-008
+        step("default sink is session only and reports no log path")
+        val j = output_journal_new_v1(65536, 4096)
+        j.append(JournalStreamV1.Stdout, text_to_bytes("a\n"))
+        expect(j.read_after(0, 10).log_path).to_equal("")
+
+    it "configure --output both writes a jsonl file and reports its path":
+        # @req: REQ-008
+        step("configure --output both writes a jsonl file and reports its path")
+        val dir = "build/test-output-journal-both"
+        expect(dir_create_all(dir)).to_equal(true)
+        val path = dir + "/output.jsonl"
+        val j = output_journal_new_v1(65536, 4096)
+        expect(j.configure_sink(JournalSinkModeV1.Both, path).is_ok()).to_equal(true)
+        j.append(JournalStreamV1.Stdout, text_to_bytes("hello\n"))
+        val read = j.read_after(0, 10)
+        expect(read.log_path).to_equal(path)
+        expect(read.entries.len()).to_equal(1)
+        expect(file_exists(path)).to_equal(true)
+        expect(file_read(path).contains("hello")).to_equal(true)
+
+    it "an unopenable file sink is reported and the previous mode is kept":
+        # @req: NFR-007
+        step("an unopenable file sink is reported and the previous mode is kept")
+        val j = output_journal_new_v1(65536, 4096)
+        val bad = j.configure_sink(JournalSinkModeV1.File, "build/no-such-dir-xyz/nested/out.jsonl")
+        expect(bad.is_err()).to_equal(true)
+        j.append(JournalStreamV1.Stdout, text_to_bytes("still here\n"))
+        val read = j.read_after(0, 10)
+        expect(read.entries.len()).to_equal(1)
+        expect(read.log_path).to_equal("")
+
+    it "tail_text returns at most max_bytes from the end for error.md":
+        # @req: REQ-008
+        step("tail_text returns at most max_bytes from the end for error.md")
+        val j = output_journal_new_v1(65536, 4096)
+        j.append(JournalStreamV1.Stdout, text_to_bytes("first line\n"))
+        j.append(JournalStreamV1.Stdout, text_to_bytes("last line\n"))
+        val tail = j.tail_text(10)
+        expect(tail.len() <= 10).to_equal(true)
+        expect(tail.contains("last")).to_equal(true)
+
+describe "printed assertion text is output, not a stop":
+    it "a line containing 'assertion failed' is just a journal entry":
+        # @req: REQ-008
+        step("a line containing 'assertion failed' is just a journal entry")
+        val j = output_journal_new_v1(65536, 4096)
+        j.append(JournalStreamV1.Stderr, text_to_bytes("assertion failed: decoy\n"))
+        val read = j.read_after(0, 10)
+        expect(read.entries.len()).to_equal(1)
+        expect(read.entries[0].valid_utf8).to_equal(true)
+        # The journal has no stop state at all; stop comes only from the latch
+        # after backend confirmation (design.md §3).

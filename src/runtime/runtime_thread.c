@@ -44,6 +44,11 @@
     #include <unistd.h>
     #include <time.h>
     #include <errno.h>
+    #include <limits.h>
+    #if defined(__linux__)
+        #include <sys/syscall.h>
+        #include <linux/futex.h>
+    #endif
     #if defined(__APPLE__) || defined(__MACH__)
         #include <sys/sysctl.h>
     #endif
@@ -731,6 +736,8 @@ bool spl_thread_join(spl_thread_handle handle) {
 #define rt_thread_is_done spl_c_thread_is_done
 #define rt_thread_id spl_c_thread_id
 #define rt_thread_free spl_c_thread_free
+#define rt_phase_cell_wait_u32_v1 spl_c_phase_cell_wait_u32_v1
+#define rt_phase_cell_wake_v1 spl_c_phase_cell_wake_v1
 #endif
 
 typedef int64_t (*rt_closure_fn_t)(int64_t);
@@ -1191,6 +1198,315 @@ void rt_thread_sleep(int64_t millis) {
 void rt_thread_yield(void) {
     spl_thread_yield();
 }
+
+/* ================================================================
+ * 32-bit Phase-Cell Futex / Parking Wait & Wake Primitives (v1)
+ * ================================================================ */
+
+static uint32_t spl_phase_atomic_load_u32_seqcst(const volatile uint32_t* word) {
+#if defined(_MSC_VER)
+    MemoryBarrier();
+    uint32_t v = *word;
+    MemoryBarrier();
+    return v;
+#else
+    return __atomic_load_n(word, __ATOMIC_SEQ_CST);
+#endif
+}
+
+static void spl_phase_atomic_seqcst_fence(void) {
+#if defined(_MSC_VER)
+    MemoryBarrier();
+#else
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+}
+
+#if defined(SPL_THREAD_WINDOWS)
+typedef BOOL (WINAPI *SplWaitOnAddressFn)(volatile VOID*, PVOID, SIZE_T, DWORD);
+typedef VOID (WINAPI *SplWakeByAddressFn)(PVOID);
+
+static INIT_ONCE g_spl_win_wait_once = INIT_ONCE_STATIC_INIT;
+static SplWaitOnAddressFn g_spl_wait_on_address = NULL;
+static SplWakeByAddressFn g_spl_wake_by_address_single = NULL;
+static SplWakeByAddressFn g_spl_wake_by_address_all = NULL;
+
+#define SPL_PHASE_PARK_BUCKETS 64
+typedef struct {
+    SRWLOCK lock;
+    CONDITION_VARIABLE cond;
+    uint32_t waiters;
+} SplWinPhaseParkBucket;
+static SplWinPhaseParkBucket g_spl_win_phase_buckets[SPL_PHASE_PARK_BUCKETS];
+
+static BOOL CALLBACK spl_win_phase_park_init_cb(PINIT_ONCE once, PVOID param, PVOID* ctx) {
+    (void)once;
+    (void)param;
+    (void)ctx;
+    for (size_t i = 0; i < SPL_PHASE_PARK_BUCKETS; i++) {
+        InitializeSRWLock(&g_spl_win_phase_buckets[i].lock);
+        InitializeConditionVariable(&g_spl_win_phase_buckets[i].cond);
+        g_spl_win_phase_buckets[i].waiters = 0;
+    }
+    HMODULE mod = GetModuleHandleW(L"api-ms-win-core-synch-l1-2-0.dll");
+    if (!mod) {
+        mod = LoadLibraryW(L"api-ms-win-core-synch-l1-2-0.dll");
+    }
+    if (!mod) {
+        mod = GetModuleHandleW(L"kernel32.dll");
+    }
+    if (mod) {
+        g_spl_wait_on_address = (SplWaitOnAddressFn)(void*)GetProcAddress(mod, "WaitOnAddress");
+        g_spl_wake_by_address_single = (SplWakeByAddressFn)(void*)GetProcAddress(mod, "WakeByAddressSingle");
+        g_spl_wake_by_address_all = (SplWakeByAddressFn)(void*)GetProcAddress(mod, "WakeByAddressAll");
+    }
+    return TRUE;
+}
+
+static size_t spl_phase_bucket_index(uintptr_t addr) {
+    return (size_t)(((addr >> 2) * (uintptr_t)2654435761U) & (SPL_PHASE_PARK_BUCKETS - 1));
+}
+#elif !defined(__linux__)
+#define SPL_PHASE_PARK_BUCKETS 64
+typedef struct {
+    pthread_mutex_t mutex;
+    pthread_cond_t cond;
+    uint32_t waiters;
+} SplPosixPhaseParkBucket;
+
+static SplPosixPhaseParkBucket g_spl_posix_phase_buckets[SPL_PHASE_PARK_BUCKETS];
+static pthread_once_t g_spl_posix_phase_once = PTHREAD_ONCE_INIT;
+
+static void spl_posix_phase_buckets_init(void) {
+    for (size_t i = 0; i < SPL_PHASE_PARK_BUCKETS; i++) {
+        pthread_mutex_init(&g_spl_posix_phase_buckets[i].mutex, NULL);
+        pthread_cond_init(&g_spl_posix_phase_buckets[i].cond, NULL);
+        g_spl_posix_phase_buckets[i].waiters = 0;
+    }
+}
+
+static size_t spl_phase_bucket_index(uintptr_t addr) {
+    return (size_t)(((addr >> 2) * (uintptr_t)2654435761U) & (SPL_PHASE_PARK_BUCKETS - 1));
+}
+#endif
+
+int64_t rt_phase_cell_wait_u32_v1(int64_t word_ptr, int64_t expected_u32, int64_t timeout_ns) {
+    if (word_ptr == 0) {
+        return -1;
+    }
+    uintptr_t addr = (uintptr_t)(uint64_t)word_ptr;
+    if ((addr & (uintptr_t)3U) != 0) {
+        return -1;
+    }
+    const volatile uint32_t* word = (const volatile uint32_t*)addr;
+    uint32_t expected = (uint32_t)(uint64_t)expected_u32;
+
+    if (spl_phase_atomic_load_u32_seqcst(word) != expected) {
+        return 1;
+    }
+    if (timeout_ns == 0) {
+        return 2;
+    }
+
+#if defined(__linux__)
+    struct timespec ts;
+    struct timespec* pts = NULL;
+    bool has_deadline = false;
+    int64_t deadline_ns = 0;
+    if (timeout_ns > 0) {
+        struct timespec now;
+        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+            return -1;
+        }
+        int64_t now_ns = (int64_t)now.tv_sec * 1000000000LL + (int64_t)now.tv_nsec;
+        deadline_ns = (timeout_ns > INT64_MAX - now_ns) ? INT64_MAX : (now_ns + timeout_ns);
+        has_deadline = true;
+    }
+    for (;;) {
+        if (spl_phase_atomic_load_u32_seqcst(word) != expected) {
+            return 1;
+        }
+        if (has_deadline) {
+            struct timespec now;
+            if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+                return -1;
+            }
+            int64_t now_ns = (int64_t)now.tv_sec * 1000000000LL + (int64_t)now.tv_nsec;
+            int64_t rem = deadline_ns - now_ns;
+            if (rem <= 0) {
+                return 2;
+            }
+            int64_t secs = rem / 1000000000LL;
+            if (secs > (int64_t)LONG_MAX) {
+                secs = (int64_t)LONG_MAX;
+            }
+            ts.tv_sec = (time_t)secs;
+            ts.tv_nsec = (long)(rem % 1000000000LL);
+            pts = &ts;
+        }
+        long r = syscall(SYS_futex, (void*)addr, FUTEX_WAIT_PRIVATE, (uint32_t)expected, pts, NULL, 0);
+        if (r == 0) {
+            return 0;
+        }
+        if (errno == EAGAIN) {
+            return 1;
+        }
+        if (errno == ETIMEDOUT) {
+            return 2;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        return -1;
+    }
+#elif defined(SPL_THREAD_WINDOWS)
+    InitOnceExecuteOnce(&g_spl_win_wait_once, spl_win_phase_park_init_cb, NULL, NULL);
+    DWORD wait_ms = INFINITE;
+    if (timeout_ns > 0) {
+        uint64_t u_ns = (uint64_t)timeout_ns;
+        uint64_t ms64 = (u_ns / 1000000ULL) + ((u_ns % 1000000ULL) != 0ULL ? 1ULL : 0ULL);
+        if (ms64 == 0ULL) ms64 = 1ULL;
+        if (ms64 >= (uint64_t)INFINITE) ms64 = (uint64_t)(INFINITE - 1U);
+        wait_ms = (DWORD)ms64;
+    }
+    if (g_spl_wait_on_address && g_spl_wake_by_address_single && g_spl_wake_by_address_all) {
+        uint32_t captured = expected;
+        BOOL ok = g_spl_wait_on_address((volatile VOID*)addr, &captured, sizeof(uint32_t), wait_ms);
+        if (ok) {
+            return 0;
+        }
+        DWORD err = GetLastError();
+        if (err == ERROR_TIMEOUT) {
+            return (spl_phase_atomic_load_u32_seqcst(word) != expected) ? 1 : 2;
+        }
+        return -1;
+    }
+    SplWinPhaseParkBucket* bucket = &g_spl_win_phase_buckets[spl_phase_bucket_index(addr)];
+    AcquireSRWLockExclusive(&bucket->lock);
+    if (spl_phase_atomic_load_u32_seqcst(word) != expected) {
+        ReleaseSRWLockExclusive(&bucket->lock);
+        return 1;
+    }
+    bucket->waiters++;
+    BOOL ok = SleepConditionVariableSRW(&bucket->cond, &bucket->lock, wait_ms, 0);
+    bucket->waiters--;
+    uint32_t cur = spl_phase_atomic_load_u32_seqcst(word);
+    ReleaseSRWLockExclusive(&bucket->lock);
+    if (ok) {
+        return 0;
+    }
+    if (GetLastError() == ERROR_TIMEOUT) {
+        return (cur != expected) ? 1 : 2;
+    }
+    return -1;
+#else
+    pthread_once(&g_spl_posix_phase_once, spl_posix_phase_buckets_init);
+    SplPosixPhaseParkBucket* bucket = &g_spl_posix_phase_buckets[spl_phase_bucket_index(addr)];
+    pthread_mutex_lock(&bucket->mutex);
+    if (spl_phase_atomic_load_u32_seqcst(word) != expected) {
+        pthread_mutex_unlock(&bucket->mutex);
+        return 1;
+    }
+    bucket->waiters++;
+    if (timeout_ns < 0) {
+        int rc = pthread_cond_wait(&bucket->cond, &bucket->mutex);
+        bucket->waiters--;
+        pthread_mutex_unlock(&bucket->mutex);
+        return (rc == 0) ? 0 : -1;
+    }
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+        bucket->waiters--;
+        pthread_mutex_unlock(&bucket->mutex);
+        return -1;
+    }
+    int64_t add_sec = timeout_ns / 1000000000LL;
+    int64_t add_nsec = timeout_ns % 1000000000LL;
+    int64_t max_time_sec = (sizeof(time_t) >= 8) ? INT64_MAX : (int64_t)INT32_MAX;
+    if (add_sec >= max_time_sec - (int64_t)ts.tv_sec) {
+        ts.tv_sec = (time_t)max_time_sec;
+        ts.tv_nsec = 999999999L;
+    } else {
+        ts.tv_sec += (time_t)add_sec;
+        ts.tv_nsec += (long)add_nsec;
+        if (ts.tv_nsec >= 1000000000L) {
+            if ((int64_t)ts.tv_sec < max_time_sec) {
+                ts.tv_sec += 1;
+                ts.tv_nsec -= 1000000000L;
+            } else {
+                ts.tv_nsec = 999999999L;
+            }
+        }
+    }
+    int rc = pthread_cond_timedwait(&bucket->cond, &bucket->mutex, &ts);
+    bucket->waiters--;
+    uint32_t cur = spl_phase_atomic_load_u32_seqcst(word);
+    pthread_mutex_unlock(&bucket->mutex);
+    if (rc == 0) {
+        return 0;
+    }
+    if (rc == ETIMEDOUT) {
+        return (cur != expected) ? 1 : 2;
+    }
+    return -1;
+#endif
+}
+
+int64_t rt_phase_cell_wake_v1(int64_t word_ptr, int64_t count) {
+    if (word_ptr == 0) {
+        return -1;
+    }
+    uintptr_t addr = (uintptr_t)(uint64_t)word_ptr;
+    if ((addr & (uintptr_t)3U) != 0) {
+        return -1;
+    }
+    if (count == 0) {
+        return 0;
+    }
+    spl_phase_atomic_seqcst_fence();
+
+#if defined(__linux__)
+    int wake_n = (count < 0 || count > (int64_t)INT_MAX) ? INT_MAX : (int)count;
+    long r = syscall(SYS_futex, (void*)addr, FUTEX_WAKE_PRIVATE, wake_n, NULL, NULL, 0);
+    if (r < 0) {
+        return -1;
+    }
+    return (int64_t)r;
+#elif defined(SPL_THREAD_WINDOWS)
+    InitOnceExecuteOnce(&g_spl_win_wait_once, spl_win_phase_park_init_cb, NULL, NULL);
+    if (g_spl_wait_on_address && g_spl_wake_by_address_single && g_spl_wake_by_address_all) {
+        if (count == 1) {
+            g_spl_wake_by_address_single((PVOID)addr);
+            return 1;
+        }
+        g_spl_wake_by_address_all((PVOID)addr);
+        return 1;
+    }
+    SplWinPhaseParkBucket* bucket = &g_spl_win_phase_buckets[spl_phase_bucket_index(addr)];
+    AcquireSRWLockExclusive(&bucket->lock);
+    uint32_t w = bucket->waiters;
+    if (w > 0) {
+        WakeAllConditionVariable(&bucket->cond);
+    }
+    ReleaseSRWLockExclusive(&bucket->lock);
+    return (int64_t)w;
+#else
+    pthread_once(&g_spl_posix_phase_once, spl_posix_phase_buckets_init);
+    SplPosixPhaseParkBucket* bucket = &g_spl_posix_phase_buckets[spl_phase_bucket_index(addr)];
+    pthread_mutex_lock(&bucket->mutex);
+    uint32_t w = bucket->waiters;
+    if (w > 0) {
+        pthread_cond_broadcast(&bucket->cond);
+    }
+    pthread_mutex_unlock(&bucket->mutex);
+    return (int64_t)w;
+#endif
+}
+
+#if defined(SIMPLE_RUNTIME_THREAD_RUST_OWNER)
+#undef rt_phase_cell_wait_u32_v1
+#undef rt_phase_cell_wake_v1
+#endif
 
 /* ================================================================
  * rt_pool_* — Runtime-owned closure task pool (native codegen)

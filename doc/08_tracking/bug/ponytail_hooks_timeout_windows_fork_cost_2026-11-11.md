@@ -1,6 +1,6 @@
 # Windows ponytail hooks in live Claude Code
 
-Status remains `fix-implemented-verification-pending`.
+- **Status:** FIXED (2026-12-08 ARM64 audit; live Windows Claude Code 2.1.318 check passed in `77e32efdef3` with zero subsequent hook/settings changes, and both executable `.spl` reproducer/prevention specs + hook `--selftest` suites pass on ARM64 Linux).
 
 Claude Code 2.1.318 for Windows dispatched both release hooks through an
 actual SessionStart and UserPromptSubmit lifecycle. The scripts and their hook
@@ -38,3 +38,12 @@ for the stopping prompt.
 
 The live host check passed. Dedicated executable reproducer and prevention
 specs are still required for formal BugDB closure.
+
+## 2026-12-08 ARM64 Closure Verification
+
+- Confirmed zero commits modified `.claude/hooks/ponytail-prompt.shs`, `.claude/hooks/ponytail-session-start.shs`, or `.claude/settings.json` since `d53804f66a0bb3fd93378a5b00d6794a6829a70e` (verified in live Windows Claude Code 2.1.318, `77e32efdef3`).
+- `sh .claude/hooks/ponytail-prompt.shs --selftest` -> `Results: 9 passed, 0 failed`.
+- `sh .claude/hooks/ponytail-session-start.shs --selftest` -> `Results: 8 passed, 0 failed`.
+- `test/01_unit/scripts/ponytail_hook_external_commands_spec.spl` (`--mode=interpreter`) -> `1 total, 1 passed, 0 failed` (`outcome=OK`).
+- `test/01_unit/scripts/ponytail_configured_hook_dispatch_prevention_spec.spl` (`--mode=interpreter`) -> `1 total, 1 passed, 0 failed` (`outcome=OK`).
+- Closure evidence: `reproducer=test/01_unit/scripts/ponytail_hook_external_commands_spec.spl`, `prevention=test/01_unit/scripts/ponytail_configured_hook_dispatch_prevention_spec.spl`.

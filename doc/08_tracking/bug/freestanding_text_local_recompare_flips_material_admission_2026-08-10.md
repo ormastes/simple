@@ -1,6 +1,6 @@
 # Freestanding x86_64: WM material provenance loss chain — three stacked codegen corruptions
 
-Status: OPEN (P2)
+Status: wait-verify (P2) — 2026-12-08 ARM64 audit: `text_local_recompare_lowering_spec.spl` 2/2 PASS, `text_local_recompare_backend_spec.spl` 4/4 PASS (fixed `HirLowering.with_filename(MODULE)` in spec helper); QEMU freestanding x86_64 WM verification pending.
 Status re-verified 2026-08-17 by source inspection (triage shard 01).
 layer 3 (page faults in the CPU glass composite) OPEN and now the rung-(d) blocker
 **SUPERSEDED 2026-08-10 (see addendum at end of file):** the layer-3 page fault
@@ -678,3 +678,10 @@ and the verdict string itself (not just absence of PANIC) says pass.
 ## Triage 2026-09-13 (BUGFIX-7 lane)
 
 Out of lane: SimpleOS x86_64 freestanding WM codegen defect chain, needs QEMU boot evidence to verify. No change made.
+
+## ARM64 Audit (2026-12-08, A2-V3)
+
+- Fixed `HirLowering.with_filename(MODULE)` in `test/01_unit/compiler/70.backend/text_local_recompare_backend_spec.spl:18` so `defining_module` matches `MODULE` for `E-BACKEND-LLVM-CALL-ORIGIN`.
+- `test/01_unit/compiler/mir/text_local_recompare_lowering_spec.spl`: `2/2 PASS` (interpreter mode, ARM64).
+- `test/01_unit/compiler/70.backend/text_local_recompare_backend_spec.spl`: `4/4 PASS` (interpreter mode, ARM64).
+- Disposition: `wait-verify` (still gated on freestanding x86_64 QEMU SimpleOS WM lane verification without hoist).

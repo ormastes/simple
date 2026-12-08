@@ -52,6 +52,7 @@ use std.nogc_async_mut.sosix.environment.{sosix_env_get_nullable}
 use compiler.hir.hir_types.{HirModule}
 use compiler.hir.hir_lowering.required_field_init_v1.{required_init_check_mode_v1}
 use compiler.hir.hir_codec.{hir_module_encode, hir_module_encode_reason, hir_module_decode, hir_module_decode_reason, hir_module_decode_stable, hir_codec_header}
+use compiler.hir.hir_codec.{hir_decode_share_arm_v1, hir_decode_share_commit_v1, hir_decode_shared_hits_v1, hir_decode_shared_texts_count_v1}
 use compiler.frontend.core.flat_pool_codec.{FlatPoolReader, flat_pool_escape}
 use compiler.common.cache_contract.hir_cache_envelope_reader_v1.{hir_cache_envelope_parse, hir_cache_parser_record_valid_v1}
 use compiler.common.module_path_naming.{module_source_relative_path}
@@ -59,7 +60,10 @@ use compiler.hir.hir_lowering.module_surface.{ModuleSurfacesByName}
 use compiler.frontend.frontend_parse_cache.{frontend_parse_cache_scope}
 use compiler.driver.driver_cache_scope_policy_v1.{hir_cache_identity_scope_v1, hir_cache_header_diff_v1}
 use compiler.driver.driver_target_hir_cache_v1.{target_hir_cache_key_suffix}
-use compiler.driver.driver_mir_shard_hir_residency_v1.{hir_module_interface_only_v1}
+use compiler.driver.driver_mir_shard_hir_residency_v1.{hir_module_interface_only_v1,
+    hir_interface_symbol_prune_v1, mir_shard_symbol_prune_flag_v1, MIR_SHARD_SYMBOL_PRUNE_ENV_V1,
+    mir_shard_symbol_prune_plan_v1, mir_shard_symbol_prune_applies_v1,
+    mir_shard_hir_residency_armed_v1}
 use compiler.hir.target_hir.target_hir_flags.{target_hir_mode}
 use compiler.hir.target_hir.hir_target_constraints.{HirTargetConstraints, hir_target_constraints_digest, hir_target_constraints_capture}
 use compiler.hir.target_hir.hir_guard_read_scan.{hir_guard_reads_from_source}
@@ -97,9 +101,24 @@ extern fn rt_file_read_text(path: text) -> text?
 # hir_codec.spl's entry is ~20.7 MB, so it read back as "" -> "header"
 # rejection on every load, and each file-worker batch re-lowered and
 # re-stored it (a 20 MB rewrite plus a full from-source HIR lowering per batch).
+#
+# The read is scope-tracked. rt_file_read_text allocates its result outside
+# the transient heap and parks it in a one-entry cache that is overwritten,
+# never freed, so every entry text (1.4 MB mean, 2.6 GB over the 1,896-module
+# full-CLI closure) outlived the decode scope that read it: measured
+# 2026-12-08 on a full-CLI MIR shard worker, 1.15 MiB kept per loaded module
+# under this one call stack. rt_file_read_regular_no_follow_bounded returns an
+# ordinary runtime string, which dies with the caller's scope. Where it
+# refuses (a symlinked entry, an entry over the bound) the previous reader
+# answers, so no entry that loaded before is rejected now.
+@unsafe(reason: "raw nullable HIR cache entry read; nil is an absent, unreadable or refused entry", capabilities: [ffi])
+extern fn rt_file_read_regular_no_follow_bounded(path: text, max_bytes: i64) -> text?
+
+val HIR_CACHE_ENTRY_READ_MAX_BYTES_V1: i64 = 1073741824
+
 fn hir_cache_entry_read_v1(path: text) -> text:
     unsafe(capabilities: [ffi]):
-        rt_file_read_text(path) ?? ""
+        rt_file_read_regular_no_follow_bounded(path, HIR_CACHE_ENTRY_READ_MAX_BYTES_V1) ?? (rt_file_read_text(path) ?? "")
 
 # v4: keeps v3's body checksum and adds Any-warning diagnostics to cached HIR
 # semantics. A v3 entry can lack that warning, so reject it before replay.
@@ -639,6 +658,25 @@ fn hir_cache_note_interface_only_bodies_dropped_v1(count: i64):
     if count > 0:
         _hir_cache_interface_only_bodies_dropped = _hir_cache_interface_only_bodies_dropped + count
 
+# Imported-callable replica rows dropped from interface-only loads in the MIR
+# shard arm (hir_interface_symbol_prune_v1). Scalars only: these are written
+# inside the decode scope.
+var _hir_cache_symbol_prune_decided: bool = false
+var _hir_cache_symbol_prune_mode: i64 = 0
+var _hir_cache_symbol_prune_keep_k: i64 = 0
+var _hir_cache_symbol_prune_keep_n: i64 = 0
+var _hir_cache_symbol_rows_pruned: i64 = 0
+fn hir_cache_symbol_rows_pruned_v1() -> i64: _hir_cache_symbol_rows_pruned
+fn _hir_cache_symbol_prune_applies_v1(module_name: text) -> bool:
+    if not _hir_cache_symbol_prune_decided:
+        _hir_cache_symbol_prune_decided = true
+        val plan = mir_shard_symbol_prune_plan_v1(mir_shard_symbol_prune_flag_v1(hir_cache_env_scratch_v1(MIR_SHARD_SYMBOL_PRUNE_ENV_V1)))
+        _hir_cache_symbol_prune_mode = plan[0]
+        _hir_cache_symbol_prune_keep_k = plan[1]
+        _hir_cache_symbol_prune_keep_n = plan[2]
+    mir_shard_symbol_prune_applies_v1(_hir_cache_symbol_prune_mode,
+        _hir_cache_symbol_prune_keep_k, _hir_cache_symbol_prune_keep_n, module_name)
+
 # Hits stored under another SCV snapshot root and rebased onto the consuming
 # root before decode, so module.path, every Span.file and the replayed
 # warnings name the consuming snapshot instead of the storing one.
@@ -718,7 +756,11 @@ fn hir_cache_load(key: text, parser_binding: text = "", source_path: text = "", 
     # Initialize the persistent frontend identity before entering scratch.
     if key == "" or not hir_cache_enabled():
         return None
+    # Cross-entry decoded-text sharing (hir_codec.spl): armed at state 0 for
+    # this loader's own scope only, committed below on every path.
+    val _share_armed = hir_decode_share_arm_v1()
     if not transient_scope_begin():
+        val _share_closed = hir_decode_share_commit_v1(false)
         return None
     val decoded = hir_cache_load_in_owned_scope(key, parser_binding, source_path, library_mode, interface_only, keep_forwarders)
     val paused = transient_scope_pause()
@@ -747,6 +789,9 @@ fn hir_cache_load(key: text, parser_binding: text = "", source_path: text = "", 
         # (next: probe with the established dict-index read pattern, in
         # place of the .values() chain).
         promoted = transient_promote(decoded) and transient_promote(_hir_cache_last_warnings)
+    # A line that refuses promotion is only left out of the table; it does not
+    # fail the load.
+    val _shared_committed = hir_decode_share_commit_v1(paused and hit and promoted)
     val ended = transient_scope_end()
     if not paused or not promoted or not ended:
         panic("HIR cache decode scope ownership failed")
@@ -825,6 +870,12 @@ fn hir_cache_load_in_owned_scope(key: text, parser_binding: text = "", source_pa
         # the caller, every dropped body is freed at scope end.
         val (projected, stripped) = hir_module_interface_only_v1(decoded.unwrap(), keep_forwarders)
         _hir_cache_interface_only_bodies_dropped = _hir_cache_interface_only_bodies_dropped + stripped
+        # MIR shard arm only (the per-file unit arm has other readers): drop
+        # the imported-callable replica rows nothing retained references.
+        if mir_shard_hir_residency_armed_v1() and _hir_cache_symbol_prune_applies_v1(projected.name):
+            val (pruned, pruned_rows) = hir_interface_symbol_prune_v1(projected)
+            _hir_cache_symbol_rows_pruned = _hir_cache_symbol_rows_pruned + pruned_rows
+            return Some(pruned)
         return Some(projected)
     decoded
 
@@ -1630,7 +1681,9 @@ fn hir_cache_summary() -> text:
     val dir = hir_cache_dir()
     val rejected = hir_cache_rejected_summary()
     val selfcheck = hir_cache_selfcheck_mode()
-    val base = "[hir-cache] hits={hits} misses={misses} stores={stores} refused={refused} io_failed={failures} reason={reason} dir={dir} rejected={rejected} selfcheck={selfcheck} selfchecked={selfchecked} selfcheck_failed={selfcheck_failed}"
+    val shared_hits = hir_decode_shared_hits_v1()
+    val shared_texts = hir_decode_shared_texts_count_v1()
+    val base = "[hir-cache] hits={hits} misses={misses} stores={stores} refused={refused} io_failed={failures} reason={reason} dir={dir} rejected={rejected} selfcheck={selfcheck} selfchecked={selfchecked} selfcheck_failed={selfcheck_failed} shared_text_hits={shared_hits} shared_texts={shared_texts} symbol_rows_pruned={_hir_cache_symbol_rows_pruned}"
     if failures == 0:
         return base
     base + " store_failures={failures} io_class={io_class}"
@@ -2029,6 +2082,7 @@ export hir_shard_inventory
 export hir_cache_parser_binding_v1, hir_cache_last_parser_objectless
 export hir_cache_load_parsed_v1
 export hir_cache_interface_only_bodies_dropped_v1
+export hir_cache_symbol_rows_pruned_v1
 export hir_cache_note_interface_only_bodies_dropped_v1
 export hir_cache_path
 export _hir_cache_write_failed_diagnostic_v1, HIR_CACHE_FAILED_DIAGNOSTIC_MAX_BYTES_V1
