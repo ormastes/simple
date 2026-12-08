@@ -677,6 +677,30 @@ pub(crate) fn compile_indirect_call<M: Module>(
     builder.switch_to_block(call_block);
     builder.seal_block(call_block);
 
+    // Raw-ABI fast path for a float signature (see `raw_lambda_candidates`):
+    // one entry-pointer compare per candidate lambda; a miss falls through to
+    // the boxed door below, which every other callee keeps.
+    // A call whose argument count is not the signature's (a program the
+    // interpreter rejects with "too many arguments") gets no fast path: the
+    // boxed call below fails verification, as it always did.
+    let candidates = if args.len() == param_types.len() {
+        raw_lambda_candidates(ctx, param_types, return_type)
+    } else {
+        Vec::new()
+    };
+    let mut direct_blocks = Vec::new();
+    for (boxed_id, body_id) in candidates {
+        let boxed_ref = ctx.module.declare_func_in_func(boxed_id, builder.func);
+        let boxed_addr = builder.ins().func_addr(types::I64, boxed_ref);
+        let is_this = builder.ins().icmp(IntCC::Equal, fn_ptr, boxed_addr);
+        let direct = builder.create_block();
+        let next = builder.create_block();
+        builder.ins().brif(is_this, direct, &[], next, &[]);
+        builder.switch_to_block(next);
+        builder.seal_block(next);
+        direct_blocks.push((direct, body_id));
+    }
+
     let mut sig = Signature::new(ctx.module.isa().default_call_conv());
     sig.params.push(AbiParam::new(types::I64));
     for _ in param_types {
@@ -704,13 +728,40 @@ pub(crate) fn compile_indirect_call<M: Module>(
     } else {
         builder.inst_results(call)[0]
     };
+    let result_ty = builder.func.dfg.value_type(result);
     if dest.is_some() {
         // The merge param takes the call result's ACTUAL type (e.g. f64 for a
         // float-returning callee), not a fixed I64.
-        builder.append_block_param(merge_block, builder.func.dfg.value_type(result));
+        builder.append_block_param(merge_block, result_ty);
         builder.ins().jump(merge_block, &[result]);
     } else {
         builder.ins().jump(merge_block, &[]);
+    }
+
+    for (direct, body_id) in direct_blocks {
+        builder.switch_to_block(direct);
+        builder.seal_block(direct);
+        let body_ref = ctx.module.declare_func_in_func(body_id, builder.func);
+        let body_sig = builder.func.dfg.ext_funcs[body_ref].signature;
+        let wants: Vec<types::Type> = builder.func.dfg.signatures[body_sig]
+            .params
+            .iter()
+            .map(|p| p.value_type)
+            .collect();
+        // Slot 0 is the closure ctx, exactly as the boxed thunk passes it.
+        let mut direct_args = vec![closure_ptr];
+        for (i, arg) in args.iter().enumerate() {
+            let raw = get_vreg_or_default(ctx, builder, arg);
+            direct_args.push(raw_arg_for_lambda_body(builder, raw, param_types[i], wants[i + 1]));
+        }
+        let call = builder.ins().call(body_ref, &direct_args);
+        if dest.is_some() {
+            let raw = builder.inst_results(call)[0];
+            let value = raw_result_from_lambda_body(builder, raw, return_type, result_ty);
+            builder.ins().jump(merge_block, &[value]);
+        } else {
+            builder.ins().jump(merge_block, &[]);
+        }
     }
 
     builder.switch_to_block(merge_block);
@@ -795,6 +846,138 @@ fn unbox_from_closure_boundary<M: Module>(
         TypeId::I64 | TypeId::U64 => super::helpers::unbox_i64_inline_ctx(ctx, builder, tagged),
         _ => tagged,
     }
+}
+
+/// Most lambdas a single indirect call site guards against before the boxed door.
+const MAX_RAW_LAMBDA_CANDIDATES: usize = 4;
+
+/// Lambdas an indirect call may enter through their raw body instead of the
+/// boxed door: `(L$boxed, L)` for each lambda this function creates whose
+/// MIR signature is EXACTLY the call's, when that signature crosses a float.
+///
+/// The boxed door heap-boxes every f32/f64 argument and result
+/// (`rt_value_float`), one `HeapFloat` per crossing, none freed during
+/// the run (+2 live per call measured), so a `fn(f64) -> f64` local called 1e7 times
+/// took ~6 s and ~640 MB. The call site compares the closure's entry with
+/// each candidate's `L$boxed` address, so a closure of any other provenance
+/// (a lambda whose body was compiled with open `any` parameters, a named fn
+/// value, another module's closure) still takes the boxed door. Boxing and
+/// unboxing a raw scalar is the identity, so the direct call computes the same
+/// value. Bool and void results are left to the boxed door (a bool body is
+/// declared `i64`; the thunk owns that re-tagging).
+fn raw_lambda_candidates<M: Module>(
+    ctx: &InstrContext<'_, M>,
+    param_types: &[TypeId],
+    return_type: TypeId,
+) -> Vec<(FuncId, FuncId)> {
+    let mut out = Vec::new();
+    for create in ctx.float_closure_creates {
+        if create.return_type != return_type || create.params.as_slice() != param_types {
+            continue;
+        }
+        let boxed_name = crate::codegen::boxed_entry_name(&create.func_name);
+        let (Some(&boxed_id), Some(&body_id)) = (
+            ctx.func_ids.get(boxed_name.as_str()),
+            ctx.func_ids.get(create.func_name.as_str()),
+        ) else {
+            continue;
+        };
+        // The body is `fn(ctx, p1..pn) -> r` (what the boxed thunk calls).
+        let body_sig = &ctx.module.declarations().get_function_decl(body_id).signature;
+        if body_sig.params.len() != param_types.len() + 1 || body_sig.returns.len() != 1 {
+            continue;
+        }
+        out.push((boxed_id, body_id));
+        if out.len() == MAX_RAW_LAMBDA_CANDIDATES {
+            break;
+        }
+    }
+    out
+}
+
+/// A `ClosureCreate` whose lambda signature crosses a float (see
+/// `raw_lambda_candidates`).
+pub(crate) struct FloatClosureCreate {
+    func_name: String,
+    params: Vec<TypeId>,
+    return_type: TypeId,
+}
+
+/// The distinct lambdas `func` creates whose parameters and result are all
+/// `f64`/`i64` with at least one `f64` -- the only signatures the raw fast
+/// path takes. For these two types the outlined body's own parameter and
+/// result types are exactly the `ClosureCreate`'s (`expand_with_outlined`,
+/// `lambda_outlined_return_type`), so the call site and the boxed thunk agree
+/// on the encoding. (An f32 boundary is refused by the JIT closure ABI;
+/// narrow integers do not box.) Usually empty, so a function without such
+/// lambdas pays nothing per indirect call.
+pub(crate) fn float_closure_creates(func: &crate::mir::MirFunction) -> Vec<FloatClosureCreate> {
+    let admitted = |t: TypeId| matches!(t, TypeId::F64 | TypeId::I64);
+    let mut out: Vec<FloatClosureCreate> = Vec::new();
+    for block in &func.blocks {
+        for inst in &block.instructions {
+            let crate::mir::MirInst::ClosureCreate {
+                func_name,
+                lambda_params,
+                return_type,
+                ..
+            } = inst
+            else {
+                continue;
+            };
+            let params: Vec<TypeId> = lambda_params.iter().map(|p| p.ty).collect();
+            if !admitted(*return_type)
+                || !params.iter().copied().all(admitted)
+                || !(*return_type == TypeId::F64 || params.contains(&TypeId::F64))
+                || out.iter().any(|c| &c.func_name == func_name)
+            {
+                continue;
+            }
+            out.push(FloatClosureCreate {
+                func_name: func_name.clone(),
+                params,
+                return_type: *return_type,
+            });
+        }
+    }
+    out
+}
+
+/// A raw `f64`/`i64` argument as the lambda body receives it from its boxed
+/// thunk (`box_for_closure_boundary` then `closure_boxed_entry::unbox_arg`,
+/// minus the box), in the Cranelift type the body declares (`want`).
+fn raw_arg_for_lambda_body(
+    builder: &mut FunctionBuilder,
+    val: cranelift_codegen::ir::Value,
+    ty: TypeId,
+    want: types::Type,
+) -> cranelift_codegen::ir::Value {
+    let vt = builder.func.dfg.value_type(val);
+    let raw = match (ty, vt) {
+        (TypeId::F64, types::I64) => builder.ins().bitcast(types::F64, MemFlags::new(), val),
+        (TypeId::I64, types::F64) => builder.ins().bitcast(types::I64, MemFlags::new(), val),
+        _ => val,
+    };
+    crate::codegen::closure_boxed_entry::coerce(builder, raw, want)
+}
+
+/// The body's raw `f64`/`i64` result as the caller would decode it from the
+/// boxed thunk (`closure_boxed_entry::box_result` then
+/// `unbox_from_closure_boundary`, minus the box), in the boxed path's result
+/// type `result_ty` (the merge param).
+fn raw_result_from_lambda_body(
+    builder: &mut FunctionBuilder,
+    val: cranelift_codegen::ir::Value,
+    ty: TypeId,
+    result_ty: types::Type,
+) -> cranelift_codegen::ir::Value {
+    let vt = builder.func.dfg.value_type(val);
+    let value = match (ty, vt) {
+        (TypeId::F64, types::I64) => builder.ins().bitcast(types::F64, MemFlags::new(), val),
+        (TypeId::I64, types::F64) => builder.ins().bitcast(types::I64, MemFlags::new(), val),
+        _ => val,
+    };
+    crate::codegen::closure_boxed_entry::coerce(builder, value, result_ty)
 }
 
 #[allow(clippy::too_many_arguments)] // reason: struct init requires all field context
