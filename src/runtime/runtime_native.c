@@ -13180,7 +13180,17 @@ int64_t rt_array_bytes_basis_ptr(SplArray* a) {
     return (int64_t)(uintptr_t)array->data;
 }
 
-#if defined(__GNUC__) || defined(__clang__)
+/* The byte-array helpers below must have the SAME owner as the allocator
+ * that built the array. Hosted, that is this file: rt_array_new above is a
+ * strong definition, so these are strong too. Weak only on SimpleOS, where
+ * the pure-Simple core archive (simple_core/core_array.spl) owns the whole
+ * array family and must override them. A weak hosted copy silently lost to
+ * the Rust seed runtime's strong rt_array_bytes_* whenever a hosted link also
+ * took libsimple_native_all.a (--runtime-path): arrays were still allocated
+ * here, the Rust validator answered -22 for every one of them, and every
+ * file_write_bytes failed (SCV-E-ADMISSION: snapshot-chunk-publish-failed,
+ * builder3 7457b4b97e1a7a6a, 2026-12-08). */
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__simpleos__)
 #define SPL_ARRAY_OWNER_WEAK __attribute__((weak))
 #else
 #define SPL_ARRAY_OWNER_WEAK
