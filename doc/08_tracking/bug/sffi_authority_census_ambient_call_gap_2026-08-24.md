@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** Open
+**Status:** wait-verify
 **Observed:** 2026-08-24
 
 ## Evidence
@@ -89,3 +89,12 @@ Remaining: running the 3 specs on a native binary, driving `sffi_hir_call_rows`
 over the whole tree, and having interpreter/JIT/native/dynload/SimpleOS
 inventories consume the same contract ID (criterion 4); see todo row 895. The
 shell census stays labelled partial.
+
+## 2026-12-08 ARM64 Linux verification (A3-V3)
+
+- **Status:** `wait-verify`
+- `sh scripts/audit/sffi-call-authority-census.shs --selftest`: PASS (`14792 missing`, `4159 lexical_unsafe`, `2121 ambient`, `1905 function_unsafe`).
+- `test/02_integration/compiler/sffi_hir_call_rows_spec.spl`: 1/1 PASS (`--mode=interpreter`).
+- `test/03_system/compiler/sffi_ambient_census_acceptance_spec.spl`: 2/2 PASS (`--mode=interpreter`).
+- `test/01_unit/compiler/tools/sffi_hir_call_rows_spec.spl`: timed out (>50s) in Rust seed interpreter.
+- Pending: native binary run of all 3 specs, whole-tree `sffi_hir_call_rows` run, and cross-runtime contract ID consumption (criterion 4).

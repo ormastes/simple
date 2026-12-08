@@ -1,7 +1,7 @@
 # Browser-engine path resolves the Engine2D backend twice, independently
 
 - **Date:** 2026-11-26
-- **Status:** fix-implemented-verification-pending (2026-11-27 W4-5; waiting-for: Linux host 2x discrete NVIDIA GPU `ulimit -n 44` verification)
+- **Status:** wait-verify (2026-11-27 W4-5; waiting-for: Linux host 2x discrete NVIDIA GPU `ulimit -n 44` verification)
 - **Area:** `src/lib/gc_async_mut/ui/web_render_pixel_backend.spl`
   (`web_render_resolved_engine2d_backend_name`) and
   `src/lib/gc_async_mut/gpu/browser_engine/simple_web_engine2d_renderer.spl`
@@ -38,3 +38,11 @@ renderer, and have the facade report what the renderer actually used.
   - `test/01_unit/lib/gc_async_mut/gpu/browser_engine/web_engine2d_resolver_agreement_spec.spl`: `4/4 PASS` (covers `SIMPLE_2D_PROBE_FAULT=vulkan` parity across facade/renderer, `SIMPLE_2D_CREATE_FAULT=cpu_simd` actual-backend reporting, `SimpleWebEngine2DStaticPixelCache` single-resolve behavior, and zero-size viewport behavior).
   - `test/01_unit/lib/gc_async_mut/ui/web_render_pixel_backend_queue_spec.spl`: `4/4 PASS` (GPU branch skipped due to unavailable GPU device on headless Windows).
 - **Waiting for:** Live `ulimit -n 44` verification on a Linux host with 2x discrete NVIDIA GPUs.
+
+## 2026-12-08 ARM64 Linux verification (A3-V3)
+
+- **Status:** `wait-verify`
+- Fixed `src/lib/nogc_sync_mut/gpu/native_session_owner_v1.spl` (`mutex_new(0)` -> `mutex_new_gate(0)`) and `src/lib/gc_async_mut/gpu/browser_engine/simple_web_layout_engine2d_fast.spl` (`lane_demoted` excludes `"cpu_simd"` from accelerated-lane demotion).
+- `test/01_unit/lib/gc_async_mut/gpu/browser_engine/web_engine2d_resolver_agreement_spec.spl`: 4/4 PASS (`--mode=interpreter`).
+- `test/01_unit/lib/gc_async_mut/ui/web_render_pixel_backend_queue_spec.spl`: 4/4 PASS (`--mode=interpreter`).
+- Pending: `ulimit -n 44` device-pressure verification on a Linux host with 2x discrete NVIDIA GPUs (`thor` has 1x integrated NVIDIA Thor GPU).
