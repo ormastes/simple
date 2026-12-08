@@ -13,6 +13,8 @@ Please select one NFR profile (`NFR Option 1`, `NFR Option 2`, or `NFR Option 3`
 - **Idempotent Duplicate Prevention:** Every `gh` creation carries `<!-- simple-idempotency-key:<key> -->` and searches open/closed issues in target repo before creating; uncertain in-flight states transition to `InFlightUncertain` rather than double-posting.
 - **Atomic & Non-Overwriting Config Persistence:** `~/.config/simple/error_report.sdn` updates use `file_lock` + `file_atomic_write`; existing user/org entries are **never** overwritten by `spk-installer/1` or `npm postinstall` when `configured == true` or org already exists.
 - **Warm Resolution Latency & Zero Opt-Out Overhead:** Warm policy lookup `<= 2 ms`; generated app workspaces with `error_report.support: false` introduce `0` bytes of `incident`/`github_adapter`/`http` imports.
+- **Zero Silent GPU Driver Initialization:** `0` GPU runtime probes, CUDA/Vulkan/Metal context loads, or device enumerations when effective `gpu_offload == false`; `~/.config/simple/config.sdn` (`compute:` block) and `compute_policy.sdn` updates use atomic file writes with non-overwriting org/app checks.
+- **Deterministic Scalar Fallback:** When `simd == false` at default, org, app, or CLI level, `SpkSimdTier.Scalar` is selected deterministically with zero vector-ISA assumptions and warm policy resolution `<= 2 ms`.
 
 - **Pros:** Meets production privacy expectations, guarantees CI never hangs, prevents duplicate GitHub issues and leaked tokens, and protects tiny `no-arg`/`tui-core` binaries from bloat.
 - **Cons:** Strict redaction and idempotency pre-checks require `gh issue list` + atomic file locking overhead (~1 extra local lock + 1 idempotency check per `always`/`ask` send).

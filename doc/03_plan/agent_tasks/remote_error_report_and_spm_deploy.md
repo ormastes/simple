@@ -5,7 +5,7 @@ Master Plan: [remote_error_report_and_spm_deploy_plan.md](../remote_error_report
 
 ## Ownership & Review Structure
 - **Coordinator / Primary Architect & Final Reviewer:** Gemini 4 Carbon (High)
-- **Sidecar Lanes:** `N/A` for this planning/research/SSpec-authoring pass. After user option selection, implementation Waves **W1–W6** may fan out across parallel isolated worktrees targeting the frozen interface contracts below, with all diffs verified against [remote_error_report_org_config_acceptance_spec.spl](../../../test/03_system/app/spm/feature/remote_error_report_org_config_acceptance_spec.spl) and [spm_workspace_and_repo_deploy_menu_acceptance_spec.spl](../../../test/03_system/app/spm/feature/spm_workspace_and_repo_deploy_menu_acceptance_spec.spl) and accepted by the primary reviewer.
+- **Sidecar Lanes:** `N/A` for this planning/research/SSpec-authoring pass. After user option selection, implementation Waves **W1–W7** may fan out across parallel isolated worktrees targeting the frozen interface contracts below, with all diffs verified against [remote_error_report_org_config_acceptance_spec.spl](../../../test/03_system/app/spm/feature/remote_error_report_org_config_acceptance_spec.spl), [spm_workspace_and_repo_deploy_menu_acceptance_spec.spl](../../../test/03_system/app/spm/feature/spm_workspace_and_repo_deploy_menu_acceptance_spec.spl), and [spm_org_app_simd_gpu_policy_acceptance_spec.spl](../../../test/03_system/app/spm/feature/spm_org_app_simd_gpu_policy_acceptance_spec.spl) and accepted by the primary reviewer.
 - **Merge Owner:** PR-only merge to `release/1.0.0` (verified clean diff, zero P0/P1 findings, all SSpec & guard checks PASS).
 
 ---
@@ -32,7 +32,15 @@ All Wave W1–W6 workers MUST target these exact module paths and symbol signatu
 - `run_spm_workspace_create(config, binary_type, arg_mode, tui_core, error_report_support, ...)`
 - `run_spm_deploy_menu_command(args, project_dir)`
 
-### 4. Manual-Facing SSpec `step("...")` Helpers
+### 4. Compute Policy (`src/lib/common/compute/compute_policy_v1.spl`, `src/lib/nogc_sync_mut/compute/compute_policy_store_v1.spl`)
+- `enum ComputeToggleV1`: `Allow`, `Disallow`, `Inherit`
+- `struct DefaultComputeConfigV1`: `simd`, `gpu_offload`, `gpu_backend`
+- `struct OrgComputePolicyV1`: `org`, `simd`, `gpu_offload`, `locked`, `gpu_configured`
+- `struct AppComputePolicyV1`: `org`, `app`, `simd`, `gpu_offload`, `gpu_backend`, `gpu_configured`
+- `struct EffectiveComputePolicyV1`: `org`, `app`, `simd`, `gpu_offload`, `gpu_backend`, `simd_tier_policy`, `prompt_needed`, `source`
+- Functions: `resolve_effective_compute_policy_v1`, `parse_compute_policy_sdn_v1`, `encode_compute_policy_sdn_v1`, `load_compute_policy_v1`, `save_compute_policy_v1`, `prompt_gpu_offload_first_select_v1`, `run_compute_policy_menu_command`
+
+### 5. Manual-Facing SSpec `step("...")` Helpers
 1. **Remote Error Report Spec (`remote_error_report_org_config_acceptance_spec.spl`):**
    - `inspect_error_report_default_policy`
    - `inspect_shipped_tools_gh_catalog`
@@ -46,6 +54,14 @@ All Wave W1–W6 workers MUST target these exact module paths and symbol signatu
    - `inspect_workspace_build_and_report_wiring`
    - `launch_spm_repo_deploy_menu`
    - `attempt_invalid_repo_deploy`
+3. **Org, App & SPM Compute Policy Spec (`spm_org_app_simd_gpu_policy_acceptance_spec.spl`):**
+   - `inspect_shipped_compute_catalog`
+   - `inspect_default_compute_policy`
+   - `run_first_select_gpu_prompt`
+   - `configure_org_and_app_compute_policy`
+   - `evaluate_untrusted_manifest_compute_policy`
+   - `run_spm_compute_cli_or_menu`
+   - `reject_invalid_compute_policy_input`
 
 All placeholder helpers MUST fail fast via `fail("unimplemented acceptance contract: ...")` until the corresponding implementation wave lands.
 
@@ -62,3 +78,4 @@ All placeholder helpers MUST fail fast via `fail("unimplemented acceptance contr
 | `RER-W4` | W4 | `npm install` hook + `spk_stub` silent `not` bootstrap | `tools/npm-shared/error_report_postinstall.js`, `tools/*-registry/package.json`, `src/app/spk_stub/main.spl` | `REQ-RER-004`, `REQ-RER-005` |
 | `SPM-W5` | W5 | Workspace builder (`binary_type`, `arg_mode`, `tui_core`, `error_report`) | `src/app/spm/manifest.spl`, `src/app/spm/cmd_init.spl` | `REQ-SPM-001`, `REQ-SPM-002` |
 | `SPM-W6` | W6 | Interactive `spm deploy` SPM repo menu & final acceptance turn-on | `src/app/spm/cmd_deploy.spl`, `src/app/spm/main.spl`, both SSpec files | `REQ-SPM-003`, `REQ-SPM-004` |
+| `ACC-W7` | W7 | Default, Org & Per-App `simd`/`gpu_offload` policy, first-select GPU prompt, `spm` flags & menu | `src/lib/common/compute/compute_policy_v1.spl`, `src/lib/nogc_sync_mut/compute/compute_policy_store_v1.spl`, `src/app/spm/{config,manifest,cmd_init,cmd_install,cmd_config}.spl`, `config/tools/compute_policy_tools.sdn` | `REQ-ACC-001`, `REQ-ACC-002`, `REQ-ACC-003`, `REQ-ACC-004` |

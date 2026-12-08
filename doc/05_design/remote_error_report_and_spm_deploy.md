@@ -155,8 +155,15 @@ error_report:
     level: severe
     gh_repo: ""
     url: ""
+
+compute:
+    org: "ormastes"
+    simd: true               # true | false (default: true; false forces SpkSimdTier.Scalar)
+    gpu_offload: false       # false | true (default: false; untrusted manifest cannot self-enable)
+    gpu_capable: false       # true | false (triggers first-select GPU prompt when unconfigured)
+    gpu_backend: "probe"     # probe | cuda | vulkan | metal | none
 ```
-When `error_report.support == false`, `_scaffold_main_source` emits a minimal entrypoint with zero `std.nogc_sync_mut.incident` imports. When `error_report.support == true`, it wires `error_report_policy_v1` / `SpoolIncidentSinkV1` initialization cleanly behind user consent (`not` by default).
+When `error_report.support == false`, `_scaffold_main_source` emits a minimal entrypoint with zero `std.nogc_sync_mut.incident` imports. When `error_report.support == true`, it wires `error_report_policy_v1` / `SpoolIncidentSinkV1` initialization cleanly behind user consent (`not` by default). Similarly, when `compute.gpu_capable == false` or resolved `gpu_offload == false`, zero GPU backend probe calls are emitted.
 
 ---
 
@@ -166,3 +173,86 @@ Both `simple error-report menu` (`spm config error-report`) and `spm deploy` sha
 - `spm deploy`:
   - Subcommands: `spm deploy` (interactive menu on TTY; guided steps) | `spm deploy --dry-run` | `spm deploy --yes --registry-binding=...`
   - Uses existing `app.pkg.pack_cli`, `app.pkg.publish_cli` (`preflight_local_package_publication`, `package_submission_proposal`), `app.pkg.register_cli`, and `gh release upload`.
+
+---
+
+## 6. Default, Org, App & `spm` Compute Policy (`simd` & `gpu_offload`)
+
+### 6.1 `src/lib/common/compute/compute_policy_v1.spl`
+```simple
+pub enum ComputeToggleV1:
+    Allow       # true
+    Disallow    # false
+    Inherit     # defer to parent scope (org / default config)
+
+pub struct DefaultComputeConfigV1:
+    simd: bool                 # default: true
+    gpu_offload: bool          # default: false
+    gpu_backend: text          # default: "probe"
+
+pub struct OrgComputePolicyV1:
+    org: text
+    simd: ComputeToggleV1      # default: Allow (true)
+    gpu_offload: ComputeToggleV1 # default: Disallow (false)
+    locked: bool               # true => per-app cannot escalate past Disallow
+    gpu_configured: bool       # true => skip first-select GPU prompt for org apps
+
+pub struct AppComputePolicyV1:
+    org: text
+    app: text
+    simd: ComputeToggleV1      # Inherit falls back to org/default (true)
+    gpu_offload: ComputeToggleV1 # Inherit falls back to org/default (false)
+    gpu_backend: text
+    gpu_configured: bool       # true => skip first-select GPU prompt for this app
+
+pub struct ComputePolicyDocumentV1:
+    schema_version: i64
+    defaults: DefaultComputeConfigV1
+    org_policies: [OrgComputePolicyV1]
+    app_policies: [AppComputePolicyV1]
+
+pub struct EffectiveComputePolicyV1:
+    org: text
+    app: text
+    simd: bool
+    gpu_offload: bool
+    gpu_backend: text
+    simd_tier_policy: text     # "baseline_or_host" | "scalar"
+    prompt_needed: bool        # true only when interactive & gpu_capable & !gpu_configured
+    source: text               # "cli_or_env" | "project" | "user_app" | "user_org" | "org_locked" | "default_config" | "built_in"
+```
+
+### 6.2 Canonical SDN Files (`~/.config/simple/config.sdn` & `compute_policy.sdn`)
+In `~/.config/simple/config.sdn` (alongside existing `environment_variants:` read by `environment_variant_policy_sources_v1.spl`):
+```sdn
+compute:
+    simd: true
+    gpu_offload: false
+    gpu_backend: "probe"
+```
+In `~/.config/simple/compute_policy.sdn` (and optional `.simple/compute_policy.sdn`):
+```sdn
+schema: "simple.compute-policy-config/v1"
+default_org: "ormastes"
+default_simd: true
+default_gpu_offload: false
+
+org_policies |org, simd, gpu_offload, locked, gpu_configured|
+    ormastes, allow, disallow, false, true
+
+app_policies |org, app, simd, gpu_offload, gpu_backend, gpu_configured|
+    ormastes, ide, inherit, allow, "vulkan", true
+    ormastes, tiny-ping, disallow, disallow, "none", true
+```
+
+### 6.3 Precedence, Untrusted Manifest Rule & First-Select Prompt
+`resolve_effective_compute_policy_v1(org, app, manifest_simd, manifest_gpu_capable, user_cfg, project_doc, user_doc, cli_simd, cli_gpu, env_simd, env_gpu)`:
+1. **CLI / Env Override:** `--simd` / `--no-simd` (`SIMPLE_SIMD=1|0`) and `--gpu` / `--no-gpu` / `--gpu-offload=...` (`SIMPLE_GPU_OFFLOAD=1|0`) win immediately.
+2. **Locked Org Disallow Clamp:** If user/project `org_policies` has `locked == true` and `simd == Disallow` or `gpu_offload == Disallow`, cap child `app_policies` to `false` (`source = "org_locked"`).
+3. **App -> Org -> Default Config Resolution:** Check `project_doc.app_policies`, `user_doc.app_policies`, `project_doc.org_policies`, `user_doc.org_policies`, `~/.config/simple/config.sdn` `compute:` (`DefaultComputeConfigV1`), and finally built-in defaults (`simd = true`, `gpu_offload = false`).
+4. **Untrusted `package.sdn` Rule:** An app manifest (`manifest_simd: false`) CAN lower `simd` to `false` (`SpkSimdTier.Scalar`), and declare `gpu_capable: true`, but `package.sdn` alone MUST NEVER raise `gpu_offload` to `true` without an `allow` record in `compute_policy.sdn` or explicit CLI/env enable.
+5. **First-Select Prompt (`prompt_gpu_offload_first_select_v1`):** When `manifest_gpu_capable == true` AND neither `app_policies` nor `org_policies` has `gpu_configured == true`, set `prompt_needed = true`. Interactive `spm install` / `spm create` / `npm install` asks once (`[1] Disabled (false) [default]`, `[2] Enable this app`, `[3] Enable entire org`, `[4] Disallow entire org`), persists `gpu_configured: true`, and never re-prompts. CI/non-TTY/`spk_stub` skips prompting (`0 ms`, `gpu_offload = false`).
+
+### 6.4 Validation Rules (Fail-Closed)
+- Reject unknown toggle tokens (anything other than `allow`/`true`, `disallow`/`false`, `inherit`) and unsupported `gpu_backend` names (valid set: `probe`, `cuda`, `vulkan`, `metal`, `opencl`, `none`).
+- Never silently mutate `config.sdn` or `compute_policy.sdn` when SDN parsing fails.

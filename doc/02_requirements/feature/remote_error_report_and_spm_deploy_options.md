@@ -19,40 +19,44 @@ All options address these capabilities requested by the user:
 - **REQ-SPM-002 (Opt-Out Binary Hygiene):** Workspaces with `error_report.support: false` do not pull in remote reporting adapters or issue dispatchers.
 - **REQ-SPM-003 (NPM-Like `spm deploy` Repo Menu):** Interactive menu (with `--yes` / `--dry-run` flags) walking authors through manifest check -> auth/`whoami` -> SemVer check -> target `.spk` `pack` -> preflight verify -> `register` -> release upload + `prepare-submission` for `simple_registry`.
 - **REQ-SPM-004 (Fail-Closed Publication & Redaction Integrity):** Rejects invalid policies, `DO_NOT_TRACK=1` bypasses, tampered `.sha256` sidecars, unscoped registry packages, or unmasked secrets before any external call.
+- **REQ-ACC-001 (`simd` Default `true` & `gpu_offload` Default `false` Across Default Config, Catalog & Manifests):** Built-in policy, `~/.config/simple/config.sdn` (`compute:` section), `~/.config/simple/compute_policy.sdn`, `SpmConfig`, [compute_policy_tools.sdn](../../../config/tools/compute_policy_tools.sdn) (all 23 shipped tools), and `spm init`/`create` `package.sdn` (`compute:` section) MUST default `simd` to `true` and `gpu_offload` to `false`.
+- **REQ-ACC-002 (Org & Per-App Allow/Disallow Hierarchy & Untrusted Manifest Safety):** Default config, org policies (`org_policies`), and per-app policies (`app_policies`) allow setting `simd` and `gpu_offload` to `allow` (`true`), `disallow` (`false`), or `inherit`. An untrusted `package.sdn` alone MUST NOT self-escalate `gpu_offload` to `true` at runtime without explicit user/org `allow` or CLI/env override; an optional `locked: true` org disallow clamps per-app overrides to `false`.
+- **REQ-ACC-003 (First-Select Prompt to Enable GPU Offload on Org or App):** During interactive TTY install/setup (`spm install`, `npm install`, `spm create`, or `spm config compute`) for an app/org where `gpu_configured == false`, present a first-select prompt offering `[1] Keep disabled (false) [default]`, `[2] Enable GPU offload for this app (<org>/<app>)`, `[3] Enable GPU offload for org (<org>)`, and `[4] Disallow for entire org (<org>)`; record `gpu_configured: true` and skip re-asking on subsequent runs, while keeping non-TTY/CI/`spk_stub` strictly `0 ms` non-blocking (`gpu_offload = false`).
+- **REQ-ACC-004 (`spm` Compute CLI Flags, Workspace Scaffolding & Interactive Menu):** `spm` supports `--simd` / `--no-simd` (`--simd=true|false`) and `--gpu` / `--no-gpu` (`--gpu-offload=true|false`) enables on workspace/package commands, persists `compute:` settings in `package.sdn`, maps `simd == false` cleanly to `SpkSimdTier.Scalar`, and provides an interactive `spm config compute` (`simple compute menu`) menu to inspect/toggle org and per-app `simd` and `gpu_offload` settings.
 
 ---
 
 ## Option A: Minimal CLI Flag & Config-Only MVP
-Implement only non-interactive CLI subcommands (`simple pkg error-report set/get`, `spm init --binary-type=... --error-report=...`, `spm deploy --yes`) and static SDN read/write, with no TUI menus and no `npm install` consent prompt.
+Implement only non-interactive CLI subcommands (`simple pkg error-report set/get`, `simple compute set/get`, `spm init --binary-type=... --error-report=... --simd=... --gpu-offload=...`, `spm deploy --yes`) and static SDN read/write, with no TUI menus, no `npm install` consent prompt, and no interactive first-select GPU offload prompt.
 
 - **Pros:**
   - Fastest to implement and test deterministically with zero TTY mocking.
   - Zero risk of stalling scripts or package installs in automated shells.
   - Small binary footprint across all tools.
 - **Cons:**
-  - Misses interactive `npm install` org-vs-tool onboarding (`REQ-RER-004`).
-  - Lacks interactive menu to inspect/change org & tool policies (`REQ-RER-006`).
+  - Misses interactive `npm install` org-vs-tool onboarding (`REQ-RER-004`) and first-select GPU offload prompt (`REQ-ACC-003`).
+  - Lacks interactive menus to inspect/change org & tool error-report or `simd`/`gpu_offload` compute policies (`REQ-RER-006`, `REQ-ACC-004`).
   - Lacks npm-like guided `spm deploy` interactive menu (`REQ-SPM-003`).
-- **Effort Estimate:** **S** (~2–3 days across incident config, `gh` dispatcher, and CLI flags).
+- **Effort Estimate:** **S** (~2–3 days across incident/compute config, `gh` dispatcher, and CLI flags).
 
 ---
 
 ## Option B: Full Org/Tool SDN Policy + Guarded Install Hooks + TUI-Core Menus & `spm deploy` Wizard *(Recommended)*
 Implement the complete feature set natively across:
-1. Shared SDN policy & resolver in `std.common.incident` / `std.nogc_sync_mut.incident` (`error_report.sdn`), defaulting to `not` with `DO_NOT_TRACK=1` hard guard.
+1. Shared SDN policy & resolvers in `std.common.incident` / `std.nogc_sync_mut.incident` (`error_report.sdn`, defaulting to `not` with `DO_NOT_TRACK=1` guard) and `std.common.compute` / `std.nogc_sync_mut.compute` (`config.sdn` `compute:` + `compute_policy.sdn`, defaulting `simd = true`, `gpu_offload = false`).
 2. Live `gh` & URL outbox dispatcher (`gh issue list/create/comment`, HTTPS webhook POST, interactive `ask` prompt) re-using `OutboxStoreV1` and `github_plan_publication_v1`.
-3. Non-blocking TTY/CI-guarded `postinstall` script shared by `@simple-lang/*` npm packages (asks org vs tool-only, defaults to `not`, skips if org already configured) + `spk-installer/1` silent default-`not` initialization (skipping if config already exists).
-4. Guided `tui-core` / CLI-fallback menus for `simple error-report menu`, `spm create` / `spm init` interactive workspace builder (`binary_type`, `no-arg|args|subcommands`, `tui_core`, `error_report.support`), and `spm deploy` (npm-like SPM repository deploy workflow).
+3. Non-blocking TTY/CI-guarded `postinstall` / `spm install` consent & first-select hooks (asks org vs tool/app for error reporting and GPU offload enablement, defaults to safe off values, skips if org already configured) + `spk-installer/1` silent initialization (`error_report = not`, `simd = true`, `gpu_offload = false`).
+4. Guided `tui-core` / CLI-fallback menus for `simple error-report menu`, `simple compute menu` (`spm config compute`), `spm create` / `spm init` interactive workspace builder (`binary_type`, `no-arg|args|subcommands`, `tui_core`, `error_report.support`, `simd`, `gpu_offload`), and `spm deploy` (npm-like SPM repository deploy workflow).
 
 - **Pros:**
-  - Satisfies **every** requirement (`REQ-RER-001..006` and `REQ-SPM-001..004`) end to end.
-  - Reuses existing `OutboxStoreV1`, `github_adapter_v1`, `secret_mask_v1`, `pack_cli`, `publish_cli`, `register_cli`, and `tui-core` profile infrastructure rather than duplicating logic.
-  - Keeps `tui-core` small-binary profile intact (no `Engine2D` GPU dependencies) and excludes reporting code cleanly when `error_report.support: false`.
+  - Satisfies **every** requirement (`REQ-RER-001..007`, `REQ-SPM-001..004`, and `REQ-ACC-001..004`) end to end.
+  - Reuses existing `OutboxStoreV1`, `github_adapter_v1`, `secret_mask_v1`, `SpkSimdTier`, `pack_cli`, `publish_cli`, `register_cli`, and `tui-core` profile infrastructure rather than duplicating logic.
+  - Keeps `tui-core` small-binary profile intact (no `Engine2D` GPU dependencies unless opted in) and excludes reporting/GPU code cleanly when `false`.
   - CI-safe (`CI=true`, non-TTY, and `--yes` skip prompts deterministically).
 - **Cons:**
   - Touches multiple integration surfaces (`std`, `spk_stub`, `spm`, `pkg`, and npm `tools/*-registry`).
   - Requires interactive TTY fixture coverage as well as unit/integration specs.
-- **Effort Estimate:** **M** (~5–7 days across 6 parallelizable waves).
+- **Effort Estimate:** **M** (~6–8 days across 7 parallelizable waves).
 
 ---
 
