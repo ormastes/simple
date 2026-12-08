@@ -1,0 +1,144 @@
+# @req REQ-RTS-001 REQ-RTS-002 REQ-RTS-003 REQ-RTS-004 REQ-RTS-005 REQ-RTS-006
+# @cover src/lib/scv/read_through_snapshot_v1.spl 80%
+
+use std.spec.{describe, it, expect}
+use app.io.file_ops.{file_atomic_write, file_write_bytes, file_remove, secure_temp_dir_raw}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.scv.read_through_snapshot_v1.{
+    ReadThroughSnapshotSessionV1,
+    ReadThroughReadSetManifestV1,
+    read_through_snapshot_open_v1,
+    read_through_snapshot_load_bytes_v1,
+    read_through_snapshot_load_text_v1,
+    read_through_snapshot_telemetry_v1,
+    read_through_snapshot_seal_manifest_v1,
+    read_through_manifest_to_sdn_v1,
+    read_through_manifest_from_sdn_v1,
+    read_through_snapshot_revalidate_v1
+}
+
+fn _rts_unit_temp_root(prefix: text) -> text:
+    val base = get_temp_dir()
+    dir_create_all(base)
+    secure_temp_dir_raw(base, prefix)
+
+describe "ReadThroughSnapshotV1 unit invariants":
+    it "performs 0 upfront reads and 0 git execs on open":
+        val root = _rts_unit_temp_root("rts-open-")
+        expect(root.len() > 0).to_equal(true)
+        dir_create_all(root + "/src")
+        expect(file_atomic_write(root + "/src/a.spl", "val a = 1\n")).to_equal(true)
+        expect(file_atomic_write(root + "/src/b.spl", "val b = 2\n")).to_equal(true)
+
+        val session = read_through_snapshot_open_v1(root).unwrap()
+        val telem = read_through_snapshot_telemetry_v1(session)
+        expect(telem.upfront_reads).to_equal(0)
+        expect(telem.git_execs).to_equal(0)
+        expect(telem.disk_reads).to_equal(0)
+        expect(telem.pin_hits).to_equal(0)
+        dir_remove_all(root)
+
+    it "pins bytes on single read and isolates mid-run disk edits":
+        val root = _rts_unit_temp_root("rts-pin-")
+        dir_create_all(root + "/src")
+        expect(file_atomic_write(root + "/src/main.spl", "val v = 1\n")).to_equal(true)
+
+        val session = read_through_snapshot_open_v1(root).unwrap()
+        val first = read_through_snapshot_load_text_v1(session, "src/main.spl").unwrap()
+        expect(first).to_equal("val v = 1\n")
+
+        # Overwrite on disk mid-run; session must serve pinned bytes with 0 new disk reads.
+        expect(file_atomic_write(root + "/src/main.spl", "val v = 999\n")).to_equal(true)
+        val second = read_through_snapshot_load_text_v1(session, "src/main.spl").unwrap()
+        expect(second).to_equal("val v = 1\n")
+
+        val telem = read_through_snapshot_telemetry_v1(session)
+        expect(telem.disk_reads).to_equal(1)
+        expect(telem.pin_hits).to_equal(1)
+        expect(telem.git_execs).to_equal(0)
+        dir_remove_all(root)
+
+    it "pins negative lookups without re-reading disk":
+        val root = _rts_unit_temp_root("rts-neg-")
+        dir_create_all(root + "/src")
+        val session = read_through_snapshot_open_v1(root).unwrap()
+
+        val miss1 = read_through_snapshot_load_bytes_v1(session, "src/missing.spl")
+        expect(miss1.is_err()).to_equal(true)
+        expect(miss1.unwrap_err()).to_contain("file-absent:")
+
+        # Create the file mid-run; pinned negative entry still holds within session.
+        expect(file_atomic_write(root + "/src/missing.spl", "val created = true\n")).to_equal(true)
+        val miss2 = read_through_snapshot_load_bytes_v1(session, "src/missing.spl")
+        expect(miss2.is_err()).to_equal(true)
+        expect(miss2.unwrap_err()).to_contain("file-absent:")
+
+        val telem = read_through_snapshot_telemetry_v1(session)
+        expect(telem.negative_pins).to_equal(1)
+        expect(telem.negative_hits).to_equal(1)
+        expect(telem.disk_reads).to_equal(1)
+        dir_remove_all(root)
+
+    it "rejects path traversal and protected VCS prefixes":
+        val root = _rts_unit_temp_root("rts-trav-")
+        val session = read_through_snapshot_open_v1(root).unwrap()
+        for bad in ["../secret.spl", "src/../a.spl", "/etc/passwd", "src\\a.spl", "C:/a.spl", ".git/HEAD", ".scv/meta", ""]:
+            val res = read_through_snapshot_load_bytes_v1(session, bad)
+            expect(res.is_err()).to_equal(true)
+            expect(res.unwrap_err()).to_contain("path-invalid:")
+        val telem = read_through_snapshot_telemetry_v1(session)
+        expect(telem.disk_reads).to_equal(0)
+        dir_remove_all(root)
+
+    it "rejects invalid UTF-8 on .spl source files fail-closed":
+        val root = _rts_unit_temp_root("rts-utf8-")
+        dir_create_all(root + "/src")
+        val invalid_bytes: [u8] = [118u8, 97u8, 108u8, 32u8, 255u8, 254u8, 10u8]
+        expect(file_write_bytes(root + "/src/bad.spl", invalid_bytes)).to_equal(true)
+
+        val session = read_through_snapshot_open_v1(root).unwrap()
+        val res = read_through_snapshot_load_bytes_v1(session, "src/bad.spl")
+        expect(res.is_err()).to_equal(true)
+        expect(res.unwrap_err()).to_contain("invalid-utf8:")
+        dir_remove_all(root)
+
+    it "roundtrips sealed manifest via SDN and performs O(K) warm revalidation":
+        val root = _rts_unit_temp_root("rts-reval-")
+        dir_create_all(root + "/src")
+        expect(file_atomic_write(root + "/src/k1.spl", "val k1 = 10\n")).to_equal(true)
+        expect(file_atomic_write(root + "/src/k2.spl", "val k2 = 20\n")).to_equal(true)
+        expect(file_atomic_write(root + "/src/untouched.spl", "val u = 99\n")).to_equal(true)
+
+        val session = read_through_snapshot_open_v1(root).unwrap()
+        expect(read_through_snapshot_load_text_v1(session, "src/k2.spl").unwrap()).to_equal("val k2 = 20\n")
+        expect(read_through_snapshot_load_text_v1(session, "src/k1.spl").unwrap()).to_equal("val k1 = 10\n")
+        val manifest = read_through_snapshot_seal_manifest_v1(session).unwrap()
+        expect(manifest.entry_count).to_equal(2)
+
+        val sdn = read_through_manifest_to_sdn_v1(manifest).unwrap()
+        val decoded = read_through_manifest_from_sdn_v1(sdn).unwrap()
+        expect(decoded.snapshot_id).to_equal(manifest.snapshot_id)
+        expect(decoded.manifest_digest).to_equal(manifest.manifest_digest)
+        expect(decoded.entry_count).to_equal(2)
+
+        # Modifying untouched file does NOT invalidate the O(K) read-set manifest.
+        expect(file_atomic_write(root + "/src/untouched.spl", "val u = 100\n")).to_equal(true)
+        val clean_hit = read_through_snapshot_revalidate_v1(decoded).unwrap()
+        expect(clean_hit.valid).to_equal(true)
+        expect(clean_hit.checked_count).to_equal(2)
+        expect(clean_hit.disk_reads).to_equal(2)
+        expect(clean_hit.git_execs).to_equal(0)
+
+        # 1-file edit in k1 invalidates.
+        expect(file_atomic_write(root + "/src/k1.spl", "val k1 = 11\n")).to_equal(true)
+        val edited = read_through_snapshot_revalidate_v1(decoded).unwrap()
+        expect(edited.valid).to_equal(false)
+        expect(edited.reason).to_contain("file-changed:src/k1.spl")
+
+        # Deleting k2 reports deletion.
+        expect(file_remove(root + "/src/k2.spl")).to_equal(true)
+        val deleted = read_through_snapshot_revalidate_v1(decoded).unwrap()
+        expect(deleted.valid).to_equal(false)
+        expect(deleted.changed_paths.len()).to_equal(2)
+        dir_remove_all(root)
