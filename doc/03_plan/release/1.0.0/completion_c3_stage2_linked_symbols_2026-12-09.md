@@ -77,7 +77,7 @@ bodies eligible for removal.
 
 Host audit producers: GNU nm, GNU/LLVM addr2line, ar, a one-time Python
 ELF64 little-endian section/symbol/relocation reader (host evidence
-collection, not a release runtime dependency). The raw command products
+collection, not a release runtime dependency). The [host-only replay source](../../../08_tracking/evidence/completion_c3_stage2_symbol_audit_replay_2026-12-09.md) regenerates the retained SDN byte-for-byte. The raw command products
 are retained locally under
 `/home/yoon/dev/simple-completion-c3-stage2-symbol-map/` with their
 SHA-256s in the SDN. The direct inputs were the admitted Phase 2 ELF and
