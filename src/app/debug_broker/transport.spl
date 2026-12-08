@@ -7,7 +7,7 @@ use std.daemon_sdk.types.{DaemonConfig, DaemonRequest, DaemonResponse, daemon_co
 use std.daemon_sdk.client.{daemon_submit_and_wait}
 use std.daemon_sdk.lock.{is_daemon_running, try_acquire_daemon_lock_owned, release_daemon_lock_owned, DaemonLockReceiptV1}
 use std.io_runtime.{read_file_text, file_exists, mkdir_p, dir_list_or_empty, getpid, time_now_unix_micros}
-use app.debug_broker.protocol_v1.{BrokerRequestV1, BrokerReplyV1, BrokerStatusV1, broker_request_v1, broker_reply_v1, request_encode, reply_decode, reply_from_spool_timeout}
+use app.debug_broker.protocol_v1.{BrokerRequestV1, BrokerReplyV1, BrokerStatusV1, broker_request_v1, broker_reply_v1, request_encode, reply_decode, op_changes_state, reply_from_spool_timeout}
 use std.common.debug.contracts_v1.{debug_wire_v1}
 
 pub enum OwnerHealthV1:
@@ -41,16 +41,13 @@ pub fn broker_owner_claim(cfg: DaemonConfig) -> DaemonLockReceiptV1:
 pub fn broker_owner_release(receipt: DaemonLockReceiptV1) -> bool:
     release_daemon_lock_owned(receipt)
 
-fn is_mutation(op: text) -> bool:
-    op == "resume" or op == "step" or op == "close"
-
 # One call, one request id. A lost ack on a mutation is OutcomeUnknown under the SAME
 # id; the client never mints a replacement id (a retry is the caller re-sending `req`).
 pub fn broker_call(cfg: DaemonConfig, req: BrokerRequestV1, timeout_ms: i64) -> BrokerReplyV1:
     broker_prepare_dirs(cfg)
     val resp = daemon_submit_and_wait(request_encode(req), cfg, timeout_ms)
     if resp.request_id == "" and resp.status == -1:
-        if is_mutation(req.op):
+        if op_changes_state(req.op):
             return reply_from_spool_timeout(req)
         return broker_reply_v1(req.request_id, BrokerStatusV1.Error, "no reply within deadline", None, 0, 0, "")
     match reply_decode(resp):
