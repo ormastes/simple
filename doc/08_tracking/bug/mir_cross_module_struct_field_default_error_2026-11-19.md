@@ -1,6 +1,6 @@
 # MIR lowering rejects a cross-module struct field default `= None` as `HirExprKind.Error`
 
-- Status: fix-implemented-verification-pending (root MIR fix landed in `0393bef2378`; caller workaround retained at `src/lib/nogc_sync_mut/orchestration/host_linux_service_agent_v4.spl:1363` for pinned Phase 2 producers)
+- Status: wait-verify (2026-12-08 ARM64 Linux: `provider_default_builtin_none_spec.spl` 11/11 PASS; `wa_src_lane2_workaround_audit_spec.spl` timed out at 55s bound; root MIR fix landed in `0393bef2378`; waiting for Phase 2 producer rebuild past `0393bef2378` and workaround retirement at `src/lib/nogc_sync_mut/orchestration/host_linux_service_agent_v4.spl:1363`)
 - Found: 2026-11-19 (native Stage 2 full-CLI build, "Phase 4", go-to-end mode)
 - Component: `src/compiler/50.mir` (struct-literal lowering of omitted defaulted fields)
 

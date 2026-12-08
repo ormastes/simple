@@ -1,6 +1,6 @@
 # macOS Vulkan 2D vector-font empty-batch native fault
 
-Status: fix-implemented-verification-pending (2026-11-27 W2-4: host compositor empty-batch/empty-text guards added; macOS Vulkan/Metal hardware verification pending)
+Status: wait-verify (2026-12-08 ARM64: host_compositor_empty_batch_guard_spec 5/5 PASS, font_empty_batch_fail_closed_spec 5/5 PASS; macOS Vulkan/Metal hardware verification pending)
 
 ## 2026-09-22 delegated continuation: truncated producer receipt
 

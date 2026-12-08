@@ -7,7 +7,7 @@
   spec (ByteEncode/ByteDecode round-trip, NTT round-trip, NTT pointwise
   multiply, SHAKE-128 KAT); the underlying ML-KEM-768 arithmetic is
   UNVERIFIED as a result (assertions never execute).
-- **Status:** RESOLVED (2026-11-26 — BF-4 unified all 28 postfix BDD matchers for chained-call receivers ahead of `TRAIT_IMPLS`/`UFCS`).
+- **Status:** FIXED (verified 2026-12-08 on ARM64 Linux — `postfix_matcher_chained_receiver_spec.spl` 6/6 PASS, `ml_kem_768_kat_spec.spl` 10/10 PASS; BF-4 unified all 28 postfix BDD matchers for chained-call receivers ahead of `TRAIT_IMPLS`/`UFCS`).
 
 ## Symptom
 

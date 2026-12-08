@@ -1,4 +1,6 @@
 # MCP interpreter-mode startup takes ~11-13s before `initialize` answers
+
+Status: FIXED — verified 2026-12-08 on ARM64 Linux (`mcp_startup_lazy_dispatch_spec.spl` 5/5 PASS, `mcp_startup_closure_isolation_prevention_spec.spl` 4/4 PASS, `handler_graph_lazy_boundary_spec.spl` 3/3 PASS; `src/app/mcp/main.spl --probe` tools=189 in 0.52s interpreter / 1.25s default)
 ## Open 2026-09-16 — needs owner triage
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
