@@ -1,5 +1,5 @@
 # native-build: std.env closure blocked by unsupported array/text methods
-## Closed 2026-11-25 — remaining native-method gap (text.find) landed in source; verified by inspection (native run env-blocked)
+## Verification pending 2026-11-25 — remaining native-method gap (text.find) landed in source; native run env-blocked
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
@@ -29,8 +29,7 @@ this bug's method-support gap resolved on the landed lowering.
 **Severity:** medium (loud fail — no silent wrongness; blocks any native-build
 entry that transitively imports std.env.variables / std.path)
 **Found:** 2026-07-16, q_optiontry_dynload lane (parity case dynload_tagged_text)
-**Status:** three compile-path root bugs fixed; remaining gap is native method
-support (find/join/last/pop) plus the known rt_env_* text-ABI runtime cluster
+**Status:** fix-implemented-verification-pending (three compile-path root bugs + text.find fixed in source; whole-closure native-build and rt_env_* text-ABI runtime cluster pending)
 
 ## Symptom
 
@@ -131,3 +130,9 @@ env -u SIMPLE_BOOTSTRAP -u SIMPLE_RUNTIME_PATH SIMPLE_NO_STUB_FALLBACK=1 \
 natively this session. Left OPEN; next step: native-build an entry importing
 `std.nogc_sync_mut.env.platform.{detect_os}` with s3_fable44 and record whether
 array find/join/last/pop and text methods still fail.
+
+## Addendum 2026-12-08 (lane goal-a2-v6)
+
+- Re-verified `test/01_unit/compiler/mir/env_closure_text_array_method_lowering_spec.spl` (`5/5` PASS in `--mode=interpreter` on ARM64 Linux).
+- Synced doc status to `fix-implemented-verification-pending` (was mistakenly titled `Closed 2026-11-25` while shard status is `fix-implemented-verification-pending`).
+- Status remains `fix-implemented-verification-pending` (`wait-verify`): whole-closure Stage 3 `native-build` + `env_get("HOME")` execution remains pending.

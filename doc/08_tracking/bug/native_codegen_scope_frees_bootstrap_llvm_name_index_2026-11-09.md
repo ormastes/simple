@@ -36,3 +36,10 @@ sites. This follows the same pattern as the tool-discovery caches that are alrea
 
 ## Evidence still missing
 A native "after" run needs a stage2 rebuilt from this change. That build was not done in this lane.
+
+## Addendum 2026-12-08 (lane goal-a2-v6)
+
+- Confirmed `bootstrap_llvm_name_index_ensure()` warm-up before `transient_scope_begin()` in `src/compiler/70.backend/backend/llvm_codegen_adapter.spl:186` and `src/compiler/70.backend/backend/backend_helpers.spl`.
+- Verified `sh test/01_unit/compiler/backend/llvm_codegen_pool_ir_scope_source_contract_test.shs` (`PASS`) and `test/01_unit/compiler/backend/llvm_bootstrap_string_cache_scope_spec.spl` (`4/4` PASS in `--mode=interpreter`).
+- Note: `test/01_unit/compiler/backend/llvm_codegen_module_scope_default_spec.spl` ran `2/3` PASS (`1` heap-growth assertion failed in interpreter mode; spec notes native qualification requires llc/runtime scopes).
+- Status remains `fix-implemented-verification-pending` (`wait-verify`): same-host red->green on a pre-fix/post-fix Stage 2 or Windows x86_64 `w5_use_io_runtime.spl` native verification remains pending.
