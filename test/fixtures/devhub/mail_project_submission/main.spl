@@ -6,7 +6,8 @@ use app.mail_server.delivery_state_v1.*
 use std.common.contracts.security.authority_v1.{AuthenticatedSessionV1, ExecutionPermitV1, AuditDurabilityObligation, RealmId}
 use std.nogc_sync_mut.security.ssod.authority_store_v1.{AuthorityStoreV1}
 use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
-use std.io_runtime.{cwd}
+use std.io_runtime.{cwd, file_exists, dir_exists}
+use std.common.crypto.sha256.sha256_text
 
 fn permit_for(session: AuthenticatedSessionV1, scope: DevHubProjectScopeV1, operation: DevHubProjectOperationV1,
         durability: AuditDurabilityObligation) -> ExecutionPermitV1:
@@ -27,7 +28,9 @@ fn mail(id: text, sender: text, recipients: [MailSpoolRecipientV1]) -> MailProje
 
 fn denied(root: text, result: Result<MailSpoolPublishV1, MailProjectSubmissionDenialV1>,
         envelope: MailProjectSubmissionEnvelopeV1, expected: MailProjectSubmissionDenialV1) -> bool:
-    result.is_err() and result.unwrap_err() == expected and mail_spool_load_admission_v1(root, envelope.message_id).is_err()
+    val leaf = root + "/" + sha256_text(envelope.message_id.value) + ".sdn"
+    result.is_err() and result.unwrap_err() == expected and
+        not file_exists(leaf) and not dir_exists(leaf) and mail_spool_load_admission_v1(root, envelope.message_id).is_err()
 
 fn main() -> i64:
     val private = secure_temp_dir(cwd(), "mail-project-submission-")
@@ -51,6 +54,9 @@ fn main() -> i64:
     if reopened.is_err(): return 12
     val saved = reopened.unwrap().admission
     if saved.envelope_sender != alice_account.sender or saved.raw_message != first.raw_message or saved.recipients.len() != 2: return 13
+    if saved.recipients[0].delivery_id.value != "first-b" or saved.recipients[0].recipient.value != "bob@local.invalid": return 29
+    if saved.recipients[1].delivery_id.value != "first-a" or saved.recipients[1].recipient.value != "alice@local.invalid": return 30
+    if saved.admitted_at.value != clock.value: return 31
     if saved.submission_identity != "mail-account-v1:4:team:7:project:5:alice:6:mail-a": return 14
     val retry = devhub_mail_project_submit_local_v1(root, store, alice, scope, alice_permit, alice_account, first, 201, clock)
     if retry.is_err() or not retry.unwrap().durable or retry.unwrap().disposition != "replayed": return 15
