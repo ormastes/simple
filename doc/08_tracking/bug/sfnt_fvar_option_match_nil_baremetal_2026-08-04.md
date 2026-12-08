@@ -1,4 +1,7 @@
 # Option payload extraction via `val x = match opt: Some(v): v` yields nil on freestanding native lane
+
+Status: fix-implemented-verification-pending (2026-12-08 audit: sfnt_fvar_option_match_spec 4/4 and bf9_sfnt_option_match_boundary_spec 2/2 pass on ARM64; awaiting QEMU OVMF fullscreen evidence)
+
 ## Open 2026-09-16 — needs owner triage
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution

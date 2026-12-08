@@ -1,6 +1,6 @@
 # SimpleOS x86_64 bump heap never reclaims — the FIRST interaction after boot panics "heap exhausted" (2026-07-26)
 
-Status: FIXING (explicit C allocation release repaired; renderer lifetime integration remains incomplete)
+Status: fix-implemented-verification-pending (2026-12-08 audit: baremetal free() & heap.spl reclaim implemented, host specs 5/5 + 6/6 pass; awaiting QEMU SimpleOS fullscreen verification)
 Lane: `scripts/check/check-simpleos-wm-fullscreen-evidence.shs` (SimpleOS-WM x QEMU showcase cell)
 
 ## Symptom

@@ -22,7 +22,7 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 **Date:** 2026-08-06
-**Status:** OPEN
+**Status:** fix-implemented-verification-pending (2026-12-08 audit: syscall_shim_init_spec 2/2 and syscall_shim_keepalive_spec 2/2 pass on ARM64; awaiting native-build symbol-retention verification)
 **Severity:** Medium (blocks unit-spec coverage of the C-ABI syscall shim
 layer's real boot entrypoint; does not affect native/board behavior)
 
