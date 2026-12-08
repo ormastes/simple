@@ -33,7 +33,8 @@ use app.cli_debug.probe_executor_v1.{execute_cli_debug_probe_v1}
 use app.cli_debug.evidence_replay_v1.{execute_debug_evidence_semantic_v1}
 use app.cli_debug.debug_bg_cli_v1.{
     parse_debug_bg_args, debug_mode_input_v1, debug_agent_ctx_from_env, debug_bg_launch_v1, debug_wait_v1,
-    debug_inspect_session_v1, debug_inspect_is_session_v1, debug_help_topic_v1, debug_ci_run_v1, debug_out_print_v1
+    debug_inspect_session_v1, debug_inspect_is_session_v1, debug_help_topic_v1, debug_ci_run_v1, debug_out_print_v1,
+    debug_fail_v1, DebugBgArgsV1
 }
 use app.debug_broker.selection.{DebugModeV1, select_mode}
 use std.nogc_sync_mut.io_runtime.{env_get_or}
@@ -186,15 +187,18 @@ fn main() -> i64:
     if args.len() > 0 and args[0] == "wait":
         match parse_debug_bg_args(args):
             case Err(reason):
-                print "Error: {reason}"
-                return 2
+                return debug_out_print_v1(debug_fail_v1(json, reason, 2))
             case Ok(bg):
+                if debug_live_under_ci(bg):
+                    return debug_out_print_v1(debug_ci_run_v1(bg, json))
                 return debug_out_print_v1(debug_wait_v1(bg, json))
 
     if args.len() > 0 and args[0] == "inspect":
         match parse_debug_bg_args(args):
             case Ok(bg):
                 if bg.target != "" and debug_inspect_is_session_v1(bg.target, bg.force_session):
+                    if debug_live_under_ci(bg):
+                        return debug_out_print_v1(debug_ci_run_v1(bg, json))
                     return debug_out_print_v1(debug_inspect_session_v1(bg, json))
             case Err(_): ()
     if args.len() > 0 and args[0] == "inspect":
@@ -282,20 +286,25 @@ fn main() -> i64:
     # Interactive TTY and piped scripts fall through to the unchanged sdb REPL.
     match parse_debug_bg_args(args):
         case Err(reason):
-            print "Error: {reason}"
-            return 2
+            return debug_out_print_v1(debug_fail_v1(json, reason, 2))
         case Ok(bg):
             match select_mode(debug_mode_input_v1(bg, env_get_or("CI", ""), debug_agent_ctx_from_env(),
                     terminal_stdin_is_tty(), terminal_stdout_is_tty())):
                 case Err(reason):
-                    print "Error: {reason}"
-                    return 2
+                    return debug_out_print_v1(debug_fail_v1(json, reason, 2))
                 case Ok(mode):
                     if mode == DebugModeV1.Ci:
                         return debug_out_print_v1(debug_ci_run_v1(bg, json))
                     if mode == DebugModeV1.Background:
                         return debug_out_print_v1(debug_bg_launch_v1(bg, json))
     run_debug_repl()
+
+# A live session op (wait / inspect <session>) selected CI mode: debug_ci_run_v1 answers 125.
+fn debug_live_under_ci(bg: DebugBgArgsV1) -> bool:
+    match select_mode(debug_mode_input_v1(bg, env_get_or("CI", ""), debug_agent_ctx_from_env(),
+            terminal_stdin_is_tty(), terminal_stdout_is_tty())):
+        case Ok(mode): mode == DebugModeV1.Ci
+        case Err(_): false
 
 fn debug_is_log_option(arg: text) -> bool:
     arg == "--human" or arg == "--llm" or arg == "--json" or

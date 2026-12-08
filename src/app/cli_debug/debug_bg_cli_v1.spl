@@ -82,7 +82,10 @@ pub fn parse_debug_bg_args(args: [text]) -> Result<DebugBgArgsV1, text>:
         i = 1
     while i < args.len():
         val a = args[i]
-        if a == "--bg" or a == "--background":
+        # Everything after the program belongs to the inferior (unchanged sdb REPL argv).
+        if sub == "" and program != "":
+            run_args.push(a)
+        elif a == "--bg" or a == "--background":
             flag_bg = true
         elif a == "--interactive":
             flag_interactive = true
@@ -117,10 +120,8 @@ pub fn parse_debug_bg_args(args: [text]) -> Result<DebugBgArgsV1, text>:
                 backend = v
         elif sub != "" and target == "":
             target = a
-        elif sub == "" and program == "":
-            program = a
         elif sub == "":
-            run_args.push(a)
+            program = a
         i = i + 1
     if sub == "wait":
         if not qualified_id_grammar_ok(target):
@@ -145,11 +146,14 @@ pub fn debug_agent_ctx_from_env() -> bool:
 pub fn render_running_v1(qid: text, output_path: text) -> [text]:
     ["RUNNING {qid}", "Output: {output_path}", "Next: simple debug wait {qid} --after 0 --timeout 5s"]
 
-pub fn render_wait_v1(qid: text, state: text, stop: i64, cursor: i64, hint: text) -> [text]:
-    val head = "{state} {qid}  stop={stop}  cursor={cursor}"
+# The one executable next command for a wait/inspect reply (text `Next:` and JSON argv agree).
+pub fn wait_next_v1(qid: text, state: text, hint: text) -> text:
     if state == "STOPPED":
-        return [head, "Next: simple debug inspect {qid} --stop {stop}"]
-    [head, "Next: {hint}"]
+        return "simple debug inspect {qid}"
+    hint
+
+pub fn render_wait_v1(qid: text, state: text, stop: i64, cursor: i64, hint: text) -> [text]:
+    ["{state} {qid}  stop={stop}  cursor={cursor}", "Next: {wait_next_v1(qid, state, hint)}"]
 
 fn json_str(s: text) -> text:
     "\"" + json_escape_string(s) + "\""
@@ -194,7 +198,7 @@ fn shown(json: bool, lines: [text], status: text, qid: text, cursor: i64, hint: 
         return [render_json_v1(status, qid, cursor, argv_of(hint))]
     lines
 
-fn debug_fail_v1(json: bool, reason: text, code: i64) -> DebugOutV1:
+pub fn debug_fail_v1(json: bool, reason: text, code: i64) -> DebugOutV1:
     if json:
         return DebugOutV1(code: code, lines: [render_error_json_v1(reason)])
     DebugOutV1(code: code, lines: ["Error: {reason}"])
@@ -258,6 +262,8 @@ pub fn debug_bg_launch_on_v1(seam: BrokerSeamV1, daemon: text, a: DebugBgArgsV1,
         case None:
             seam_out(call.seam, debug_fail_v1(json, call.reply.reason, 1))
         case Some(rec):
+            if call.reply.status != BrokerStatusV1.Ok:
+                return seam_out(call.seam, debug_fail_v1(json, call.reply.reason, 1))
             val qid = qualified_id_format(rec.id)
             val out = "{debug_root_display()}/{daemon}/{rec.id.sid}/output.jsonl"
             val lines = shown(json, render_running_v1(qid, out), "running", qid, rec.output_cursor,
@@ -271,10 +277,12 @@ pub fn debug_wait_on_v1(seam: BrokerSeamV1, a: DebugBgArgsV1, json: bool) -> Sea
         case None:
             seam_out(call.seam, debug_fail_v1(json, call.reply.reason, 1))
         case Some(rec):
+            if call.reply.status != BrokerStatusV1.Ok:
+                return seam_out(call.seam, debug_fail_v1(json, call.reply.reason, 1))
             val qid = qualified_id_format(rec.id)
             val word = state_word(rec)
             val lines = shown(json, render_wait_v1(qid, word, rec.stop_generation, call.reply.cursor, call.reply.next_hint),
-                word.lower(), qid, call.reply.cursor, call.reply.next_hint)
+                word.lower(), qid, call.reply.cursor, wait_next_v1(qid, word, call.reply.next_hint))
             seam_out(call.seam, DebugOutV1(code: 0, lines: lines))
 
 pub fn debug_inspect_session_on_v1(seam: BrokerSeamV1, a: DebugBgArgsV1, json: bool) -> SeamOutV1:
@@ -286,10 +294,12 @@ pub fn debug_inspect_session_on_v1(seam: BrokerSeamV1, a: DebugBgArgsV1, json: b
         case None:
             seam_out(call.seam, debug_fail_v1(json, call.reply.reason, 1))
         case Some(rec):
+            if call.reply.status != BrokerStatusV1.Ok:
+                return seam_out(call.seam, debug_fail_v1(json, call.reply.reason, 1))
             val qid = qualified_id_format(rec.id)
             val word = state_word(rec)
             val lines = shown(json, render_wait_v1(qid, word, rec.stop_generation, call.reply.cursor, call.reply.next_hint),
-                word.lower(), qid, call.reply.cursor, call.reply.next_hint)
+                word.lower(), qid, call.reply.cursor, wait_next_v1(qid, word, call.reply.next_hint))
             seam_out(call.seam, DebugOutV1(code: 0, lines: lines))
 
 # CLI entry points: a fresh seam per process (see ponytail above).
