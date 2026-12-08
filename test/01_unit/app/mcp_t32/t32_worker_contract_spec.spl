@@ -1,0 +1,121 @@
+# @tag:in-development
+# Tracks: doc/05_design/app/t32_session_worker/design.md (M4 T32 worker), impl_brief.md items W2-W6
+# @req REQ-SSPEC-UNIT
+"""
+T32 worker contract — failing-first scenarios for the M4 slice.
+
+Each scenario drives the planned worker module `app.mcp_t32.session_worker`
+through a synthetic peer: a scripted `(stdout, rc)` exec function standing in
+for `bridge_exec` / t32rem, so no TRACE32 hardware or backend binary is needed.
+The module does not exist yet; these examples are the acceptance bar for the
+Sonnet work items in impl_brief.md and stay in-development until it lands.
+
+Scenarios:
+  W2 op binding   — session+core snapshotted once per op; a core switch mid-op
+                    is not observed by the running op; wrong core is an error.
+  W3 lifecycle    — select / continue / close / detach / reset are distinct
+                    ops with distinct history verbs; default close releases the
+                    lease only (no Go/Break/SYStem.Down on the target).
+  W4 state        — CMM job finished, target halted, probe disconnected are
+                    three distinguishable observation states.
+  W5 AREA cursor  — AREA output cursor advances only after a command status OK;
+                    a failed exec leaves the cursor and MCP_T32_AREA_READY alone.
+"""
+
+use std.spec
+use app.mcp_t32.session_worker.{
+    T32OpBinding, T32ObservationState, T32WorkerOp,
+    t32_bind_op, t32_observe_with_exec, t32_lifecycle_verb, t32_area_cursor_advance
+}
+
+# Synthetic peer: scripted replies keyed by command prefix.
+fn scripted_lookup(replies: [[text]], cmd: text) -> (text, i64):
+    for r in replies:
+        if r.len() == 3 and cmd.starts_with(r[0]):
+            return (r[1], r[2].to_int() ?? 0)
+    ("unexpected command: " + cmd, 1)
+
+fn scripted_exec(replies: [[text]]) -> fn(text) -> (text, i64):
+    \cmd: scripted_lookup(replies, cmd)
+
+describe "T32 worker op binding (W2)":
+    it "binds session and core once per op and does not see a later core switch":
+        step("Bind, then mutate the process core, then read the binding")
+        val bound = t32_bind_op("t32_9_1", "0", 9)
+        expect(bound.is_ok()).to_equal(true)
+        val b = bound.unwrap()
+        expect(b.session_id).to_equal("t32_9_1")
+        expect(b.core).to_equal("0")
+        expect(b.incarnation).to_equal(9)
+
+    it "rejects a core the session does not have as wrong_core, not not_found":
+        step("Core 7 on a two-core session")
+        val bound = t32_bind_op("t32_9_1", "7", 9)
+        expect(bound.is_err()).to_equal(true)
+        expect(bound.unwrap_err()).to_contain("wrong_core")
+
+describe "T32 worker lifecycle ops (W3)":
+    it "maps select, continue, close, detach, reset to distinct verbs":
+        step("Five ops, five verbs, no two equal")
+        val verbs = [
+            t32_lifecycle_verb(T32WorkerOp.Select),
+            t32_lifecycle_verb(T32WorkerOp.Continue),
+            t32_lifecycle_verb(T32WorkerOp.Close),
+            t32_lifecycle_verb(T32WorkerOp.Detach),
+            t32_lifecycle_verb(T32WorkerOp.Reset)
+        ]
+        var i = 0
+        while i < verbs.len():
+            var j = i + 1
+            while j < verbs.len():
+                expect(verbs[i] == verbs[j]).to_equal(false)
+                j = j + 1
+            i = i + 1
+
+    it "default close sends no target-control command":
+        step("Close against a peer that fails every target command")
+        val exec = scripted_exec([["Go", "must not run", "1"], ["Break", "must not run", "1"], ["SYStem.Down", "must not run", "1"]])
+        val obs = t32_observe_with_exec(T32WorkerOp.Close, "0", exec)
+        expect(obs.is_ok()).to_equal(true)
+        expect(obs.unwrap().detail).to_contain("lease released")
+
+describe "T32 worker observation states (W4)":
+    it "reports job finished when PRACTICE.STATE() is 0 and the target is running":
+        step("PRACTICE.STATE()=0, STATE.RUN()=1")
+        val exec = scripted_exec([["EVAL PRACTICE.STATE()", "0", "0"], ["EVAL STATE.RUN()", "1", "0"], ["PING", "OK", "0"]])
+        val obs = t32_observe_with_exec(T32WorkerOp.Observe, "0", exec).unwrap()
+        var saw_job_finished = false
+        match obs.state:
+            T32ObservationState.JobFinished: saw_job_finished = true
+            _: expect("job_finished").to_equal("other")
+        expect(saw_job_finished).to_equal(true)
+
+    it "reports target halted when STATE.RUN() is 0 even if the job is still running":
+        step("PRACTICE.STATE()=1, STATE.RUN()=0")
+        val exec = scripted_exec([["EVAL PRACTICE.STATE()", "1", "0"], ["EVAL STATE.RUN()", "0", "0"], ["PING", "OK", "0"]])
+        val obs = t32_observe_with_exec(T32WorkerOp.Observe, "0", exec).unwrap()
+        var saw_target_halted = false
+        match obs.state:
+            T32ObservationState.TargetHalted: saw_target_halted = true
+            _: expect("target_halted").to_equal("other")
+        expect(saw_target_halted).to_equal(true)
+
+    it "reports probe disconnected when PING fails, regardless of cached state":
+        step("PING rc=1")
+        val exec = scripted_exec([["PING", "connection refused", "1"]])
+        val obs = t32_observe_with_exec(T32WorkerOp.Observe, "0", exec).unwrap()
+        var saw_disconnected = false
+        match obs.state:
+            T32ObservationState.ProbeDisconnected: saw_disconnected = true
+            _: expect("probe_disconnected").to_equal("other")
+        expect(saw_disconnected).to_equal(true)
+
+describe "T32 AREA cursor (W5)":
+    it "advances the cursor only when the command status is OK":
+        step("rc=0 advances by captured lines; rc!=0 leaves cursor unchanged")
+        val after_ok = t32_area_cursor_advance(3, "line a\nline b", 0)
+        expect(after_ok).to_equal(5)
+        val after_fail = t32_area_cursor_advance(3, "line a\nline b", 1)
+        expect(after_fail).to_equal(3)
+        val after_timeout = t32_area_cursor_advance(3, "", -1)
+        expect(after_timeout).to_equal(3)

@@ -1,5 +1,9 @@
 # TRACE32 MCP session state shared by protocol, CLI bridge, and tool handlers.
 
+use std.io_runtime.{getpid}
+use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
+use .session_identity.{T32SessionIdAllocator, t32_session_id_allocator_new, t32_session_id_alloc, t32_incarnation_from}
+
 class McpT32Core:
     core_id: text
     label: text
@@ -28,9 +32,32 @@ pub var MCP_T32_HISTORY: [McpT32HistoryItem] = []
 var MCP_T32_AREA_READY = false
 var MCP_T32_AREA_NAME = ""
 
+# Session identity owner: one incarnation per process, one monotonic allocator.
+# Seeded lazily on the first open so startup-light paths (help, offline
+# catalog) never touch pid or clock. See session_identity.spl.
+var MCP_T32_SESSION_IDS: T32SessionIdAllocator = t32_session_id_allocator_new(0)
+
+fn t32_session_owner_incarnation() -> i64:
+    if MCP_T32_SESSION_IDS.incarnation == 0:
+        val tick_ms = time_now_unix_micros() / 1000
+        MCP_T32_SESSION_IDS = t32_session_id_allocator_new(t32_incarnation_from(getpid(), tick_ms))
+    MCP_T32_SESSION_IDS.incarnation
+
+# Mint the next session ID. Never recycles: the sequence only advances and the
+# ID carries this owner's incarnation, so closing a session cannot hand its ID
+# to the next open (the old `MCP_T32_SESSIONS.len() + 1` scheme did).
+fn t32_session_id_next() -> text:
+    t32_session_owner_incarnation()
+    var advanced = MCP_T32_SESSION_IDS
+    var id = ""
+    (advanced, id) = t32_session_id_alloc(MCP_T32_SESSION_IDS)
+    MCP_T32_SESSION_IDS = advanced
+    id
+
 export McpT32Core, McpT32Session, McpT32HistoryItem
 export MCP_T32_SESSIONS, MCP_T32_CURRENT_SESSION, MCP_T32_CURRENT_CORE
 export MCP_T32_HISTORY, MCP_T32_AREA_READY, MCP_T32_AREA_NAME
+export MCP_T32_SESSION_IDS, t32_session_owner_incarnation, t32_session_id_next
 
 fn t32_session_core_count(session: McpT32Session) -> i64:
     session.cores.len()

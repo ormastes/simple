@@ -1,0 +1,90 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-UNIT
+# design: doc/05_design/app/t32_session_worker/design.md (ID recycling fix)
+#
+# Regression: bridge_session_open minted IDs as "t32_" + str(sessions.len() + 1).
+# open A -> t32_1; open B -> t32_2; close t32_1; open C -> t32_2 (B's ID).
+# A client holding "t32_2" for B now talks to C with no error.
+
+use std.spec
+use app.mcp_t32.session_identity.{
+    T32SessionIdAllocator, T32SessionIdCheck, T32SessionIdSeq,
+    t32_session_id_allocator_new, t32_session_id_alloc, t32_session_id_format,
+    t32_session_id_parse, t32_session_id_check, t32_incarnation_from
+}
+
+# Synthetic registry peer: mirrors the bridge's open/close list mutations
+# without a TRACE32 backend.
+fn registry_without(ids: [text], gone: text) -> [text]:
+    var kept: [text] = []
+    for id in ids:
+        if id != gone:
+            kept = kept + [id]
+    kept
+
+describe "T32 session identity":
+    it "never reuses an ID after a close":
+        step("Replay open/open/close/open against the allocator")
+        var alloc = t32_session_id_allocator_new(7)
+        var a = ""
+        var b = ""
+        var c = ""
+        (alloc, a) = t32_session_id_alloc(alloc)
+        (alloc, b) = t32_session_id_alloc(alloc)
+        var live = [a, b]
+        live = registry_without(live, a)
+        (alloc, c) = t32_session_id_alloc(alloc)
+        expect(a).to_equal("t32_7_1")
+        expect(b).to_equal("t32_7_2")
+        expect(c).to_equal("t32_7_3")
+        expect(c == b).to_equal(false)
+        expect(alloc.next_seq).to_equal(4)
+
+    it "formats and parses incarnation plus sequence round-trip":
+        step("Format then parse")
+        val id = t32_session_id_format(T32SessionIdSeq(incarnation: 123456, seq: 42))
+        expect(id).to_equal("t32_123456_42")
+        val parts = t32_session_id_parse(id)
+        expect(parts.is_some()).to_equal(true)
+        expect(parts.unwrap().incarnation).to_equal(123456)
+        expect(parts.unwrap().seq).to_equal(42)
+
+    it "rejects the legacy positional form and junk":
+        step("Legacy t32_<n> carries no incarnation; fail closed")
+        expect(t32_session_id_parse("t32_1").is_none()).to_equal(true)
+        expect(t32_session_id_parse("t32_a_1").is_none()).to_equal(true)
+        expect(t32_session_id_parse("t32_1_-1").is_none()).to_equal(true)
+        expect(t32_session_id_parse("s1").is_none()).to_equal(true)
+        expect(t32_session_id_parse("").is_none()).to_equal(true)
+
+    it "distinguishes stale incarnation from unknown ID":
+        step("Owner restarted: old handle is Stale, not NotFound")
+        val live = ["t32_9_1", "t32_9_2"]
+        var saw_live = false
+        match t32_session_id_check("t32_9_2", 9, live):
+            T32SessionIdCheck.Live: saw_live = true
+            _: expect("live").to_equal("not live")
+        expect(saw_live).to_equal(true)
+        var saw_not_found = false
+        match t32_session_id_check("t32_9_5", 9, live):
+            T32SessionIdCheck.NotFound: saw_not_found = true
+            _: expect("not_found").to_equal("other")
+        expect(saw_not_found).to_equal(true)
+        match t32_session_id_check("t32_8_2", 9, live):
+            T32SessionIdCheck.Stale(owner_incarnation, id_incarnation):
+                expect(owner_incarnation).to_equal(9)
+                expect(id_incarnation).to_equal(8)
+            _: expect("stale").to_equal("other")
+        var saw_malformed = false
+        match t32_session_id_check("t32_2", 9, live):
+            T32SessionIdCheck.Malformed: saw_malformed = true
+            _: expect("malformed").to_equal("other")
+        expect(saw_malformed).to_equal(true)
+
+    it "derives a non-zero incarnation that differs across a pid reuse":
+        step("Same pid, different start tick -> different incarnation")
+        val first = t32_incarnation_from(4242, 1000)
+        val second = t32_incarnation_from(4242, 2000)
+        expect(first > 0).to_equal(true)
+        expect(first == second).to_equal(false)
+        expect(t32_incarnation_from(-1, 5) > 0).to_equal(true)
