@@ -7,6 +7,7 @@ use std.common.crypto.sha256.sha256_text
 fn sample() -> MailSpoolAdmissionV1:
     MailSpoolAdmissionV1(message_id: MailMessageIdV1(value: "msg/a"),
         raw_message: [65, 0, 255, 13, 10],
+        envelope_sender: "sender@example.invalid", submission_identity: "submission-a",
         recipients: [
             MailSpoolRecipientV1(delivery_id: MailDeliveryIdV1(value: "delivery-a"), recipient: MailRecipientV1(value: "a@example.invalid")),
             MailSpoolRecipientV1(delivery_id: MailDeliveryIdV1(value: "delivery-b"), recipient: MailRecipientV1(value: "b@example.invalid"))],
@@ -15,6 +16,7 @@ fn sample() -> MailSpoolAdmissionV1:
 fn maximum() -> MailSpoolAdmissionV1:
     var record = sample()
     record.message_id = MailMessageIdV1(value: "maximum")
+    record.envelope_sender = ""
     var recipients: [MailSpoolRecipientV1] = []
     for i in 0..64:
         recipients.push(MailSpoolRecipientV1(delivery_id: MailDeliveryIdV1(value: "max-" + i.to_text()), recipient: MailRecipientV1(value: "a@example.invalid")))
@@ -31,6 +33,13 @@ fn admit(root: text) -> i64:
     other.raw_message = [65, 1, 255, 13, 10]
     val conflict = mail_spool_admit_v1(root, other)
     if conflict.durable or conflict.disposition != "identity-conflict": return 3
+    var redirected = record
+    redirected.envelope_sender = "other@example.invalid"
+    if mail_spool_admit_v1(root, redirected).disposition != "identity-conflict": return 28
+    var unattributed = record
+    unattributed.message_id = MailMessageIdV1(value: "unattributed")
+    unattributed.submission_identity = ""
+    if mail_spool_admit_v1(root, unattributed).durable: return 29
     var duplicate = record
     duplicate.message_id = MailMessageIdV1(value: "duplicate")
     duplicate.recipients = [record.recipients[0], record.recipients[0]]
@@ -50,6 +59,7 @@ fn reopen(root: text) -> i64:
     val loaded = mail_spool_load_admission_v1(root, sample().message_id)
     if loaded.is_err(): return 6
     val row = loaded.unwrap()
+    if row.admission.envelope_sender != "sender@example.invalid" or row.admission.submission_identity != "submission-a": return 30
     if row.payload_digest.value != "sha256:76d04b349840e2065f489c0dfa011445ae0ddb640254e93b7d4c6f7968decdfb": return 7
     if row.admission.raw_message.len() != 5: return 8
     if row.admission.raw_message[0] != 65 or row.admission.raw_message[1] != 0 or row.admission.raw_message[2] != 255 or row.admission.raw_message[3] != 13 or row.admission.raw_message[4] != 10: return 9
@@ -64,6 +74,7 @@ fn reopen(root: text) -> i64:
             case _: return 15
     val max_loaded = mail_spool_load_admission_v1(root, maximum().message_id)
     if max_loaded.is_err(): return 26
+    if max_loaded.unwrap().admission.envelope_sender != "": return 31
     val max_records = max_loaded.unwrap().deliveries
     if max_records.len() != 64 or max_records[63].delivery_id.value != "max-63": return 27
     print "PASS reopened raw binary message, exact digest and 2/64 initial delivery identities"

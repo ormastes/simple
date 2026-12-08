@@ -23,6 +23,8 @@ pub struct MailSpoolRecipientV1:
 pub struct MailSpoolAdmissionV1:
     message_id: MailMessageIdV1
     raw_message: [u8]
+    envelope_sender: text
+    submission_identity: text
     recipients: [MailSpoolRecipientV1]
     admitted_at: MailDeliveryClockV1
 
@@ -51,6 +53,10 @@ fn _payload_digest(raw: [u8]) -> MailPayloadDigestV1:
 fn _verify(admission: MailSpoolAdmissionV1) -> Result<MailSpoolLoadedV1, text>:
     if not _identity_valid(admission.message_id.value, 256) or admission.raw_message.len() < 1 or admission.raw_message.len() > MAIL_SPOOL_PAYLOAD_MAX_V1 or admission.recipients.len() < 1 or admission.recipients.len() > MAIL_SPOOL_RECIPIENT_MAX_V1 or admission.admitted_at.value < 0:
         return Err("admission bounds")
+    # Empty reverse path is valid for an SMTP bounce. Authentication and
+    # envelope normalization belong to the submitting transport.
+    if (admission.envelope_sender != "" and not _identity_valid(admission.envelope_sender, 512)) or not _identity_valid(admission.submission_identity, 256):
+        return Err("invalid submission identity or reverse path")
     val digest = _payload_digest(admission.raw_message)
     var deliveries: [MailDeliveryRecordV1] = []
     var seen: [text] = []
@@ -70,6 +76,8 @@ fn _encode(loaded: MailSpoolLoadedV1) -> text:
     val fields: Dict<text, SdnValue> = {"version": SdnValue.Int(1),
         "messageId": SdnValue.String(loaded.admission.message_id.value),
         "admittedAt": SdnValue.Int(loaded.admission.admitted_at.value),
+        "envelopeSender": SdnValue.String(loaded.admission.envelope_sender),
+        "submissionIdentity": SdnValue.String(loaded.admission.submission_identity),
         "payloadDigest": SdnValue.String(loaded.payload_digest.value),
         "rawBase64": SdnValue.String(base64_encode_bytes(loaded.admission.raw_message)),
         "recipients": SdnValue.Array(rows)}
@@ -83,7 +91,7 @@ fn _wire_equal(raw: [u8], wire: text) -> bool:
 
 fn _decode(wire: [u8]) -> Result<MailSpoolLoadedV1, text>:
     val parsed = sdn_parse_strict_bytes_v1(wire, SdnStrictLimitsV1(max_source_bytes: MAIL_SPOOL_WIRE_MAX_V1,
-        max_depth: 4, max_nodes: 13 + 5 * MAIL_SPOOL_RECIPIENT_MAX_V1, max_rows: 0, max_cells: 0, max_columns: 16))
+        max_depth: 4, max_nodes: 17 + 5 * MAIL_SPOOL_RECIPIENT_MAX_V1, max_rows: 0, max_cells: 0, max_columns: 16))
     if parsed.is_err(): return Err("invalid or excessive SDN")
     val root: SdnValue = parsed.unwrap().value
     val id = match root.get("messageId"):
@@ -92,6 +100,12 @@ fn _decode(wire: [u8]) -> Result<MailSpoolLoadedV1, text>:
     val clock = match root.get("admittedAt"):
         case Some(SdnValue.Int(value)): value
         case _: return Err("admission clock absent")
+    val sender = match root.get("envelopeSender"):
+        case Some(SdnValue.String(value)): value
+        case _: return Err("reverse path absent")
+    val submission = match root.get("submissionIdentity"):
+        case Some(SdnValue.String(value)): value
+        case _: return Err("submission identity absent")
     val raw = match root.get("rawBase64"):
         case Some(SdnValue.String(value)): base64_decode_bytes(value)
         case _: return Err("payload absent")
@@ -108,7 +122,7 @@ fn _decode(wire: [u8]) -> Result<MailSpoolLoadedV1, text>:
             case Some(SdnValue.String(value)): value
             case _: return Err("recipient absent")
         recipients.push(MailSpoolRecipientV1(delivery_id: MailDeliveryIdV1(value: did), recipient: MailRecipientV1(value: recipient)))
-    val loaded = _verify(MailSpoolAdmissionV1(message_id: MailMessageIdV1(value: id), raw_message: raw, recipients: recipients, admitted_at: MailDeliveryClockV1(value: clock)))?
+    val loaded = _verify(MailSpoolAdmissionV1(message_id: MailMessageIdV1(value: id), raw_message: raw, envelope_sender: sender, submission_identity: submission, recipients: recipients, admitted_at: MailDeliveryClockV1(value: clock)))?
     # Exact canonical replay checks version, digest, strict base64, duplicate
     # keys and unknown fields together. Never reinterpret corrupt admission.
     if not _wire_equal(wire, _encode(loaded)): return Err("noncanonical or corrupt admission")
