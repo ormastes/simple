@@ -2191,6 +2191,58 @@ impl MirLowering:
                 work = work.push(child)
         rsf_count_symbol_mentions_block_v1(body, collection_sym_id) == safe_coll_reads
 
+    me rsf_collect_for_destructure_elidable_syms_v1(body: HirBlock, loop_var_id: i64, collection_sym_id: i64) -> [i64]:
+        """Return destructured value-struct binding symbol IDs from leading
+        `Let(sym, ty, __elem[idx])` statements in `body` (emitted by HIR for
+        `for (i, p) in ps.enumerate()` and `for (k, v) in d`) whose per-iteration
+        struct copy can be safely elided over the tail of `body`."""
+        if loop_var_id < 0 or collection_sym_id < 0 or loop_var_id == collection_sym_id:
+            return []
+        if self.find_local(collection_sym_id).id < 0:
+            return []
+        var candidate_syms: [i64] = []
+        var candidate_layouts: [text] = []
+        var prefix_len: i64 = 0
+        for stmt in body.stmts:
+            var matched = false
+            match stmt.kind:
+                case HirStmtKind.Let(sym, let_type, init_expr):
+                    match init_expr.kind:
+                        case HirExprKind.Index(base, idx_expr):
+                            val idx_ok = match idx_expr.kind:
+                                case HirExprKind.IntLit(_, _): true
+                                case _: false
+                            if idx_ok and rsf_bare_symbol_v1(base) == loop_var_id and sym.id >= 0:
+                                matched = true
+                                var elem_layout = self.rsf_value_struct_layout_key_v1(let_type)
+                                if elem_layout == "":
+                                    if val sym_info = self.symbols.get_symbol_raw(sym.id):
+                                        if val sym_ty = sym_info.type_:
+                                            elem_layout = self.rsf_value_struct_layout_key_v1(sym_ty)
+                                if elem_layout != "":
+                                    candidate_syms.push(sym.id)
+                                    candidate_layouts.push(elem_layout)
+                        case _: ()
+                case _: ()
+            if not matched:
+                break
+            prefix_len = prefix_len + 1
+        if candidate_syms.len() == 0:
+            return []
+        val tail_stmts = if prefix_len >= body.stmts.len(): [] else: body.stmts[prefix_len:body.stmts.len()]
+        val tail_block = HirBlock(stmts: tail_stmts, has: body.has, value: body.value, span: body.span)
+        if rsf_count_symbol_mentions_block_v1(tail_block, loop_var_id) != 0:
+            return []
+        var elidable: [i64] = []
+        var i = 0
+        while i < candidate_syms.len():
+            val target_id = candidate_syms[i]
+            val layout = candidate_layouts[i]
+            if self.rsf_for_loop_struct_copy_elidable_v1(tail_block, target_id, collection_sym_id, layout):
+                elidable.push(target_id)
+            i = i + 1
+        elidable
+
     fn rsf_wrapped_parts_v1(t: HirType) -> [HirType]:
         """`[payload]` for `Option<S>` / `S?`, `[ok, err]` for `Result<S, E>`; [] for other types."""
         match t.kind:
