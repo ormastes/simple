@@ -56,3 +56,18 @@ adapter carries the full verified caller snapshot and compares it to the
 current store record; the native fixture pins all seven operation strings
 and includes two independent realms allocating the same session ID.
 The original PASS does not qualify the revised source until re-executed.
+
+## Executed revised authority fixture
+
+Source `0ee6dfa5c56f29726335f19fc4a318ef0d188223` with the same admitted
+attempt-6 compiler. Native entry-closure build exit 0, executable SHA-256
+`a67f222ab63175bdd317684aec74a80959da5d0a190ba9809a1503ff63eecf4c`.
+Build/run log SHA-256:
+`8301630139924c54e09ecff99899faa1b14704db6ce2d875d7153c10066b3f37` /
+`76f8fe28862b0353ef7d2da1b535c9af4b400b352cdf086a22b43c7758a17737`.
+Run exit 0. The actual final fixture passed the earlier assertions and
+the same-local-session-ID/different-realm denial, wrong-device denial,
+and independent seven-operation-name oracle. No assertion performed a
+domain effect or authenticated a real transport. Astra's exact source
+review of this revised adapter closed the original P1 and P2; no
+remaining source findings.
