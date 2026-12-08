@@ -14,4 +14,4 @@ failure is silent). No CUDA hardware on the dev host; fix needs: switch the solv
 module/name launch (or the `_ex` variant for shared memory), pass a device args pointer, check
 the returned status, and add a shape/arity spec. Verify on a CUDA host.
 
-Status: open.
+Status: closed (2026-12-08 ARM64: switched `gpu_solver.spl` to canonical 9-arg `rt_cuda_launch_kernel(module, func_name, ..., args_ptr)` with `rt_cuda_module_load_data`/`rt_cuda_module_unload`/`rt_cuda_sync`, host `void**` parameter staging, and checked launch/sync status returns; verified via `gpu_solver_launch_arity_spec.spl` 2/2 PASS and `sffi_remaining_contracts_spec.spl` 5/5 PASS).

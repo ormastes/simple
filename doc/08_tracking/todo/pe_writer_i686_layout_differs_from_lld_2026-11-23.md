@@ -1,7 +1,7 @@
 # TODO: Pure Simple PE writer section layout differs from lld (i686 hello)
 
 **Filed:** 2026-11-23 | **Area:** compiler/linker (pure-Simple COFF/PE) | **Type:** output parity
-**Status:** PARTIAL (COFF `$` section merging/folding & single `.bss` fixed; debug-section option remains OPEN)
+**Status:** CLOSED (2026-12-08 ARM64: added explicit `PeImagePolicy.strip_debug` (default `true`) and `coff_link_i386_debug(req, strip_debug)` in `coff_link.spl` / `pe_image_writer.spl`, keeping DWARF `.debug_*` and `.buildid` with COFF string-table `/N` long section names and `pe_inspect.spl` PE32/long-name resolution when `strip_debug = false`; verified via `coff_i386_debug_sections_spec.spl` 1/1, `pe_image_writer_spec.spl` 19/19, `coff_link_spec.spl` 48/48, `coff_mingw_crt_spec.spl` 8/8, `coff_section_merge_parity_spec.spl` 5/5 PASS).
 
 ## Gap
 The i686 hello linked by the Pure Simple linker (`coff_link_driver.spl`)
@@ -32,9 +32,7 @@ these differences from lld:
    - Note: the exact Windows `scratchpad/h2` objects/archives from the original
      filing were not present on the macOS verification host, so the specific `h2`
      input archive member was not re-dumped directly.
-4. **OPEN (explicit option):** `.debug_*` and CodeView `.debug$*` are dropped by
-   `_coff_section_is_image_input` (and `.buildid` is not synthesized); keeping or
-   dropping debug sections should be an explicit option.
+4. **FIXED (explicit option):** Added `PeImagePolicy.strip_debug` (default `true`) and `coff_link_i386_debug(request, strip_debug)` in `coff_link.spl` / `pe_image_writer.spl`, stripping DWARF `.debug_*` and `.buildid` when `strip_debug = true` and emitting them via the PE COFF string table when `strip_debug = false` (always dropping CodeView `.debug$*`).
 
 Same in both: machine 0x14c, PE32, image base 0x400000, subsystem,
 header/DLL characteristics, the imported symbol set otherwise, `.eh_fram`.
@@ -55,8 +53,7 @@ header/DLL characteristics, the imported symbol set otherwise, `.eh_fram`.
   and updated `coff_link_spec.spl` and `coff_mingw_crt_spec.spl`.
 
 ## Remaining
-- Add an explicit option for keeping or stripping DWARF `.debug_*` / `.buildid`
-  debug sections.
+- None (`coff_i386_debug_sections_spec.spl` pins keep/strip behavior and PE32 long-name string table emission).
 
 ## Evidence
 Images, `llvm-readobj` dumps and logs from the original Windows filing:
