@@ -21,7 +21,8 @@ use std.nogc_sync_mut.tui.style.{Style, styled, make_style, COLOR_NONE,
     COLOR_BLACK, COLOR_BLUE, COLOR_CYAN, COLOR_WHITE}
 use std.nogc_async_mut.sosix.host_facade.{sosix_proc_usage, sosix_is_running, sosix_which,
     sosix_platform, sosix_host_os}
-use std.io_runtime.{env_get, file_exists, cwd}
+use std.io_runtime.{env_get, file_exists, cwd, time_now_monotonic_ms}
+use app.llm_caret.cs_monitor_v1.{cs_monitor_observe_dashboard_v1, cs_monitor_report_v1}
 use app.io.mod.{file_remove, dir_remove_all, host_arch}
 use std.nogc_sync_mut.fs.host_path.{host_path_is_absolute, host_path_native_for}
 use std.nogc_sync_mut.container_session.macos_seatbelt_session_v1.{macos_seatbelt_image_selected_v1,
@@ -204,6 +205,10 @@ fn cs_help_text() -> text:
         "/pin [n|id]  /unpin [n|id]   keep an agent at the top of the roster",
         "/max             maximize the selected agent's pane",
         "/key <name>      press enter|esc|tab|space|up|down|left|right|ctrl-c in its pane",
+        "/key-to <n|id|q> <key>     press a named key in a target agent's pane without switching",
+        "/send <n|id|q> <text>      send a specific message/command to one agent without switching (alias /tell)",
+        "/all <text>                broadcast a common comment to every live agent pane (/broadcast, /common)",
+        "/monitor [--sdn|--json] [n|id|q]  inspect idle/activity, descendant subagents & term state",
         "/kill <n|id>     kill an agent's pane",
         "/agents          list agents",
         "/browser <show|use-tab|take-control|return-control|detach-view> <target>  coordinate shared browser tab/control",
@@ -531,6 +536,72 @@ fn cs_handle_command(d: CsDashboard, line: text) -> (CsDashboard, text):
         if target.pane_id == "":
             return (d, "agent " + target.agent_id + " has no pane to press keys in")
         return (d, "key:" + target.agent_id + " " + target.pane_id + " " + arg)
+
+    if cmd == "/key-to":
+        val kto_words = cs_shell_words(trimmed)
+        if kto_words.len() < 3:
+            return (d, "usage: /key-to <n|id|query> <key>")
+        val ktarget = kto_words[1]
+        val kname = kto_words[2]
+        if pane_key_bytes(kname) == "":
+            return (d, "unknown key " + kname + ": enter|esc|tab|space|up|down|left|right|ctrl-c")
+        val found = _resolve_fuzzy(d, ktarget)
+        if found.len() == 0:
+            return (d, "no such agent: " + ktarget)
+        if found.len() > 1:
+            return (d, "ambiguous: " + ktarget + " matches" + _candidates_text(d, found))
+        val target = d.agents[found[0]]
+        if target.pane_id == "":
+            return (d, "agent " + target.agent_id + " has no pane to press keys in")
+        return (d, "key:" + target.agent_id + " " + target.pane_id + " " + kname)
+
+    if cmd == "/send" or cmd == "/tell":
+        val sp1 = trimmed.index_of(" ")
+        if sp1 < 0:
+            return (d, "usage: " + cmd + " <n|id|query> <message>")
+        val after_cmd = trimmed.substring(sp1 + 1, trimmed.byte_len()).trim()
+        val sp2 = after_cmd.index_of(" ")
+        if sp2 <= 0:
+            return (d, "usage: " + cmd + " <n|id|query> <message>")
+        val qkey = after_cmd.substring(0, sp2).trim()
+        val msg_body = after_cmd.substring(sp2 + 1, after_cmd.byte_len()).trim()
+        if msg_body == "":
+            return (d, "usage: " + cmd + " <n|id|query> <message>")
+        val found = _resolve_fuzzy(d, qkey)
+        if found.len() == 0:
+            return (d, "no such agent: " + qkey)
+        if found.len() > 1:
+            return (d, "ambiguous: " + qkey + " matches" + _candidates_text(d, found))
+        val target = d.agents[found[0]]
+        val next = _dash(d, d.manager_status, d.agents, d.selected,
+            _logged(d, "-> " + target.agent_id + ": " + msg_body))
+        return (next, "chat:" + target.agent_id + " " + msg_body)
+
+    if cmd == "/all" or cmd == "/broadcast" or cmd == "/common":
+        val sp = trimmed.index_of(" ")
+        val body = if sp > 0: trimmed.substring(sp + 1, trimmed.byte_len()).trim() else: ""
+        if body == "":
+            return (d, "usage: " + cmd + " <comment>")
+        if d.agents.len() == 0:
+            return (d, "no agents launched: /launch <spec> first")
+        val next = _dash(d, d.manager_status, d.agents, d.selected,
+            _logged(d, "-> *ALL*: " + body))
+        return (next, "broadcast:" + body)
+
+    if cmd == "/monitor" or cmd == "/inspect":
+        val mwords = _words(arg)
+        var fmt = "human"
+        var tq = ""
+        for mw in mwords:
+            if mw == "--sdn" or mw == "sdn":
+                fmt = "sdn"
+            elif mw == "--json" or mw == "json":
+                fmt = "json"
+            elif mw == "--human" or mw == "human":
+                fmt = "human"
+            elif tq == "":
+                tq = mw
+        return (d, "monitor:" + fmt + (if tq != "": " " + tq else: ""))
 
     if cmd == "/reap":
         return (d, "container:reap-session")
@@ -915,7 +986,9 @@ fn cs_refresh(d: CsDashboard) -> CsDashboard:
                 status: status, pid: rec_pid, pane_id: rec_pane_id, cpu_pct: -1.0,
                 rss_mb: -1, detail: rec.worktree_path, subscription_id: rec_sub))
     # The header derives agent and running counts from the roster itself.
-    _with_screen(_dash(d, "connected: " + backend, agents, d.selected, d.log))
+    val refreshed = _with_screen(_dash(d, "connected: " + backend, agents, d.selected, d.log))
+    cs_monitor_observe_dashboard_v1(refreshed, cs_agent_smux_session, time_now_monotonic_ms())
+    refreshed
 
 # Lines kept for the right-hand agent screen; the render shows the newest ones
 # that fit.
@@ -947,7 +1020,9 @@ fn cs_poll_screens(d: CsDashboard) -> CsDashboard:
                 val sess = cs_agent_smux_session(d.session, a.agent_id)
                 val _drained = pane_capture(sess, pane_id, 1)
             i = i + 1
-    _with_screen(d)
+    val updated = _with_screen(d)
+    cs_monitor_observe_dashboard_v1(updated, cs_agent_smux_session, time_now_monotonic_ms())
+    updated
 
 # Agent pane geometry for new spawns; 0 leaves the backend default.
 var _cs_pane_cols: i64 = 0
@@ -1806,6 +1881,32 @@ fn cs_apply_action_with_subscriptions(
         if not pane_send(target_sess, chat_pane, body):
             return (d, "pane backend refused the message for " + chat_id)
         return (d, "sent to " + chat_id + " (pane " + chat_pane + ")")
+    if head.starts_with("broadcast:"):
+        val b_body = action.substring(10, action.byte_len()).trim()
+        if b_body == "":
+            return (d, "empty broadcast not sent")
+        var delivered: [text] = []
+        var skipped: [text] = []
+        for idx in _roster_indices(d):
+            val ag = d.agents[idx]
+            if ag.pane_id == "":
+                skipped.push(ag.agent_id + "(no-pane)")
+            else:
+                val tsess = cs_agent_smux_session(d.session, ag.agent_id)
+                if pane_send(tsess, ag.pane_id, b_body):
+                    delivered.push(ag.agent_id)
+                else:
+                    skipped.push(ag.agent_id + "(send-failed)")
+        if delivered.len() == 0:
+            return (d, "no live agent panes received broadcast: " + skipped.join(", "))
+        val tail = if skipped.len() > 0: " (skipped: " + skipped.join(", ") + ")" else: ""
+        return (d, "broadcast sent to " + delivered.len().to_text() + "/" + d.agents.len().to_text() + " agents (" + delivered.join(", ") + ")" + tail)
+    if head.starts_with("monitor:"):
+        val mrest = action.substring(8, action.byte_len()).trim()
+        val msp = mrest.index_of(" ")
+        val fmt = if msp >= 0: mrest.substring(0, msp) else: (if mrest != "": mrest else: "human")
+        val tq = if msp >= 0: mrest.substring(msp + 1, mrest.byte_len()).trim() else: ""
+        return (d, cs_monitor_report_v1(d, tq, fmt, cs_agent_smux_session))
     (d, action)
 
 export CsAgent, CsDashboard
