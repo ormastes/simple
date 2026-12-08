@@ -207,6 +207,28 @@ verticals are sync-tier only (SQLite SFFI is synchronous); the async
 The pair-posting `journal` table is a recorded non-owner: new posting code
 uses `gl_post`; unifying the two journal tables is follow-up, not done here.
 
+## Addendum (2026-12-08): kernel work packages WP-01, WP-03, WP-04
+
+Each kernel contract landed on an existing owner rather than a new tree. The
+registry rows record the owner and the siblings that must not grow a parallel
+implementation.
+
+- **app_session** (WP-01, #15515) — `src/lib/common/ui/access_session.spl`,
+  re-exported from `common.ui.access`; describe reuses `UiAccessSnapshot`.
+  `embedded_runtime.spl` (`AppSession`, frame/config only) and
+  `scoped_view_service.spl` (editor view attachment) stay non-owners.
+- **async_job_scheduler** (WP-03, #15514) — `PriorityJobScheduler` in
+  `src/lib/nogc_async_mut/async/scheduler.spl`, a pure model the executor
+  drives. Host/actor/baremetal schedulers are runtime-specific, not
+  alternative priority models. Open: deadlines, budgets, DAG, tenant caps.
+- **document_transactions** (WP-04, #15513) — compare-and-commit, undo/redo
+  and all-or-nothing edits in `src/lib/editor/document/transaction.spl`.
+  `registry.spl` (no expected-revision check) and `buffer/undo_manager.spl`
+  migrate onto it; svim/office undo stacks are later consumers.
+
+WP-02 (`common/ui/access_semantic.spl`) belongs to the `app_session` family
+in `common.ui.access` and gets no separate row.
+
 ## Consequences
 
 - The four rows in `config/api/capability_owners.sdn` become `owned` with the
