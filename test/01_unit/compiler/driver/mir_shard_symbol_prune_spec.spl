@@ -40,7 +40,8 @@ use compiler.mir.mir_lowering_stmts.*
 use test.helpers.lowering_harness.{mir_module_text, first_text_difference}
 use compiler.driver.driver_mir_shard_hir_residency_v1.{hir_module_interface_only_v1,
     hir_interface_symbol_prune_v1, hir_interface_symbol_references_v1,
-    hir_symbol_is_foreign_callable_v1, mir_shard_symbol_prune_flag_v1}
+    hir_symbol_is_foreign_callable_v1, mir_shard_symbol_prune_flag_v1,
+    mir_shard_symbol_prune_plan_v1, mir_shard_symbol_prune_applies_v1}
 
 val PRUNE_BASE_SOURCE = "pub struct Item:\n    v: i64\n\npub fn helper(x: i64) -> i64:\n    x + 1\n\npub fn unused_a(x: i64) -> i64:\n    x * 3\n\npub fn unused_b() -> Item:\n    Item(v: 2)\n\npub fn base_default() -> i64:\n    41\n\npub fn ident<T>(a: T) -> T:\n    a\n\npub fn reexported(x: i64) -> i64:\n    x * 5\n\npub fn shadowed(x: i64) -> i64:\n    x - 100\n"
 val PRUNE_MID_SOURCE = "use app.probe.base.*\nexport use app.probe.base.\{reexported\}\n\npub fn shadowed(x: i64) -> i64:\n    x + 100\n\npub fn mid_calls(x: i64) -> i64:\n    helper(x) + unused_a(0) * 0\n\npub fn mid_generic<T>(a: T) -> T:\n    ident(a)\n\npub fn mid_default(x: i64 = base_default()) -> i64:\n    x\n\npub fn mid_item(v: i64) -> Item:\n    Item(v: v)\n"
@@ -166,6 +167,25 @@ describe "imported-callable prune flag":
         expect(mir_shard_symbol_prune_flag_v1("")).to_equal("1")
         expect(mir_shard_symbol_prune_flag_v1("0")).to_equal("0")
         expect(mir_shard_symbol_prune_flag_v1("1")).to_equal("1")
+
+    it "parses on, off, a partial keep:K/N plan, and fails closed on a malformed one":
+        expect(mir_shard_symbol_prune_plan_v1("1")).to_equal([1, 0, 0])
+        expect(mir_shard_symbol_prune_plan_v1("0")).to_equal([0, 0, 0])
+        expect(mir_shard_symbol_prune_plan_v1("keep:1/4")).to_equal([2, 1, 4])
+        expect(mir_shard_symbol_prune_plan_v1("keep:4/4")).to_equal([0, 0, 0])
+        expect(mir_shard_symbol_prune_plan_v1("keep:x/4")).to_equal([0, 0, 0])
+        expect(mir_shard_symbol_prune_plan_v1("keep:1")).to_equal([0, 0, 0])
+        expect(mir_shard_symbol_prune_plan_v1("yes")).to_equal([0, 0, 0])
+
+    it "keeps exactly the K-th residue class unpruned under keep:K/N":
+        val names = ["app.probe.base", "app.probe.mid", "app.probe.main", "compiler.hir.hir_types", "std.text"]
+        expect(mir_shard_symbol_prune_applies_v1(1, 0, 0, "anything")).to_equal(true)
+        expect(mir_shard_symbol_prune_applies_v1(0, 0, 0, "anything")).to_equal(false)
+        for name in names:
+            var kept_by = 0
+            for k in 0..3:
+                if not mir_shard_symbol_prune_applies_v1(2, k, 3, name): kept_by = kept_by + 1
+            expect(kept_by).to_equal(1)
 
 describe "imported-callable prune: what is dropped":
     it "drops the replicas of imported callables nothing retained references":

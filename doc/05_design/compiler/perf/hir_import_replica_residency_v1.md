@@ -1,9 +1,11 @@
 # HIR residency is dominated by per-importer replicas of imported declarations
 
-Status (2026-11-14): attribution measured on the run-32 HIR cache; step 1
-(identity-only `imported_layouts` rows) landed in source with specs; steps 2-4
-are design only. No native before/after exists yet: every RSS figure for a
-change below is an **estimate** until a Stage 2 built from this source runs.
+Status (2026-12-08): step 1 (identity-only `imported_layouts` rows) landed
+2026-11-14; step 2 landed 2026-12-08 in its contained form (option 3, MIR
+shard arm, imported callables only; section 4a, with the provider-table read
+inventory and native measurements). Steps 3-4 are design only. Older status
+(2026-11-14): attribution measured on the run-32 HIR cache; RSS figures in
+sections 1-3 are estimates from that era.
 
 Related: `mir_shard_hir_residency_v1.md` (interface-only HIR for unclaimed
 modules, opt-in), `per_module_stream_to_object_v1.md` (post-mono batching),
@@ -137,6 +139,55 @@ in order of containment:
    process will not lower, keep only its own rows (0.8 %) plus what
    `providers` reads; today the projection keeps the whole table. Needs the
    reader inventory of `provider.symbols` in 50.mir to be closed first.
+
+## 4a. Step 2 (landed in source 2026-12-08): imported-callable replicas in the MIR shard arm
+
+Scope: option 3 above, restricted to the MIR shard arm's cache-hit
+interface loads and to foreign **callables** (Function / Method rows). No
+SymbolId is reallocated and the cache format is unchanged; a claimed module
+is reloaded in full from the cache, so its own lowering sees its whole table.
+
+### Inventory: what reads an interface-only module's symbol table
+
+Traced from `providers: [HirModule]`, `ctx.mir_feed_modules` and
+`ctx.hir_modules[k].symbols` through every callee that takes the table as a
+parameter (`provider`, `provider_symbols`, `module_symbols`,
+`frame.provider.symbols`):
+
+| class | readers | ids come from |
+|---|---|---|
+| by id | `relocate_provider_type_symbol`, `relocate_provider_callable`, `relocate_provider_default` (provider_metadata.spl); `provider_method_dispatch_key_v1`; `mir_method_receiver_is_handle_word_v1`, `mir_abi_named_param_stand_in_v1` (module_lowering.spl); `prescan_module_struct_names` / `prescan_one_function_v1` (struct, class, return, element and error types); `register_provider_global_bindings` (constant initialisers); `declaration_default_bindings_v1`, `declaration_providers_v1`, `declaration_enum_metadata_v1` (own declaration ids); `_unit_tldr_declaration_symbol_valid_v1` (own ids) | the provider's own retained HIR: declaration keys, signatures, field types, parameter defaults, constant initialisers, impls, kept (generic / inline / extern / forwarder) bodies, imports' `resolved` |
+| by name | `mir_provider_declares_value_method_owner` (`lookup_qualified_type_raw`, `lookup_exact_type`) | a TYPE name; type rows are never pruned |
+| whole-table iteration | none on a provider table: `mir_imported_extern_consumers_v1`, `mir_visible_scalar_traits_v1`, `verification_source_environment_v1` and the `exact_symbols` sweeps run on the module being lowered (`self.symbols` / `module.symbols`), which is a claimed module reloaded in full | - |
+| table install | `register_declaration_enums_v1` installs `provider.symbols` while registering one enum's variants (ids from that enum declaration); `self.symbols = present_direct_hir.symbols` installs the claimed module's full table | - |
+| other | `bootstrap_default_provider_register` stores the table for default evaluation (by id, from defaults); `mir_provider_session_content_key_v1` hashes names and paths only | - |
+
+So no MIR reader resolves an imported callable through an interface-only
+module's replica row unless an id in that module's retained HIR names it.
+
+### Rule
+
+`hir_interface_symbol_prune_v1` (driver_mir_shard_hir_residency_v1.spl) runs
+inside the decode scope, after `hir_module_interface_only_v1`, when
+`mir_shard_hir_residency_armed_v1()` and `SIMPLE_MIR_SHARD_SYMBOL_PRUNE` is
+not `0`:
+
+1. references = every SymbolId the projected module holds outside its
+   table. They come from the generated encoder run over the module with an
+   empty table (`HirCodecWriter.create_symbol_id_collector`): every
+   SymbolId-typed field is written through one site, so no field is missed.
+   The raw-i64 id fields (`nogc_param_effect_symbol_ids`,
+   `local_annotation_provenance`) only name own rows, which are never
+   candidates.
+2. candidates = rows whose kind is Function or Method, whose
+   `defining_module` names another module, and that are not referenced.
+3. closure: every kept row is encoded with the same collector; a candidate
+   it names is revived; repeat to a fixed point.
+4. `SymbolTable.prune_symbol_rows_v1` rebuilds the rows and every name index
+   and scope without the dropped ids (nothing left dangling).
+
+Any encoder refusal returns the module unchanged. The `[mir-shard]
+hir-residency loaded ...` line reports `symbol_rows_pruned=`.
 
 ## 5. Step 3 (design): decode without un-sharing
 

@@ -62,6 +62,7 @@ use compiler.driver.driver_cache_scope_policy_v1.{hir_cache_identity_scope_v1, h
 use compiler.driver.driver_target_hir_cache_v1.{target_hir_cache_key_suffix}
 use compiler.driver.driver_mir_shard_hir_residency_v1.{hir_module_interface_only_v1,
     hir_interface_symbol_prune_v1, mir_shard_symbol_prune_flag_v1, MIR_SHARD_SYMBOL_PRUNE_ENV_V1,
+    mir_shard_symbol_prune_plan_v1, mir_shard_symbol_prune_applies_v1,
     mir_shard_hir_residency_armed_v1}
 use compiler.hir.target_hir.target_hir_flags.{target_hir_mode}
 use compiler.hir.target_hir.hir_target_constraints.{HirTargetConstraints, hir_target_constraints_digest, hir_target_constraints_capture}
@@ -661,14 +662,20 @@ fn hir_cache_note_interface_only_bodies_dropped_v1(count: i64):
 # shard arm (hir_interface_symbol_prune_v1). Scalars only: these are written
 # inside the decode scope.
 var _hir_cache_symbol_prune_decided: bool = false
-var _hir_cache_symbol_prune_on: bool = false
+var _hir_cache_symbol_prune_mode: i64 = 0
+var _hir_cache_symbol_prune_keep_k: i64 = 0
+var _hir_cache_symbol_prune_keep_n: i64 = 0
 var _hir_cache_symbol_rows_pruned: i64 = 0
 fn hir_cache_symbol_rows_pruned_v1() -> i64: _hir_cache_symbol_rows_pruned
-fn _hir_cache_symbol_prune_on_v1() -> bool:
+fn _hir_cache_symbol_prune_applies_v1(module_name: text) -> bool:
     if not _hir_cache_symbol_prune_decided:
         _hir_cache_symbol_prune_decided = true
-        _hir_cache_symbol_prune_on = mir_shard_symbol_prune_flag_v1(hir_cache_env_scratch_v1(MIR_SHARD_SYMBOL_PRUNE_ENV_V1)) == "1"
-    _hir_cache_symbol_prune_on
+        val plan = mir_shard_symbol_prune_plan_v1(mir_shard_symbol_prune_flag_v1(hir_cache_env_scratch_v1(MIR_SHARD_SYMBOL_PRUNE_ENV_V1)))
+        _hir_cache_symbol_prune_mode = plan[0]
+        _hir_cache_symbol_prune_keep_k = plan[1]
+        _hir_cache_symbol_prune_keep_n = plan[2]
+    mir_shard_symbol_prune_applies_v1(_hir_cache_symbol_prune_mode,
+        _hir_cache_symbol_prune_keep_k, _hir_cache_symbol_prune_keep_n, module_name)
 
 # Hits stored under another SCV snapshot root and rebased onto the consuming
 # root before decode, so module.path, every Span.file and the replayed
@@ -865,7 +872,7 @@ fn hir_cache_load_in_owned_scope(key: text, parser_binding: text = "", source_pa
         _hir_cache_interface_only_bodies_dropped = _hir_cache_interface_only_bodies_dropped + stripped
         # MIR shard arm only (the per-file unit arm has other readers): drop
         # the imported-callable replica rows nothing retained references.
-        if mir_shard_hir_residency_armed_v1() and _hir_cache_symbol_prune_on_v1():
+        if mir_shard_hir_residency_armed_v1() and _hir_cache_symbol_prune_applies_v1(projected.name):
             val (pruned, pruned_rows) = hir_interface_symbol_prune_v1(projected)
             _hir_cache_symbol_rows_pruned = _hir_cache_symbol_rows_pruned + pruned_rows
             return Some(pruned)
@@ -1676,7 +1683,7 @@ fn hir_cache_summary() -> text:
     val selfcheck = hir_cache_selfcheck_mode()
     val shared_hits = hir_decode_shared_hits_v1()
     val shared_texts = hir_decode_shared_texts_count_v1()
-    val base = "[hir-cache] hits={hits} misses={misses} stores={stores} refused={refused} io_failed={failures} reason={reason} dir={dir} rejected={rejected} selfcheck={selfcheck} selfchecked={selfchecked} selfcheck_failed={selfcheck_failed} shared_text_hits={shared_hits} shared_texts={shared_texts}"
+    val base = "[hir-cache] hits={hits} misses={misses} stores={stores} refused={refused} io_failed={failures} reason={reason} dir={dir} rejected={rejected} selfcheck={selfcheck} selfchecked={selfchecked} selfcheck_failed={selfcheck_failed} shared_text_hits={shared_hits} shared_texts={shared_texts} symbol_rows_pruned={_hir_cache_symbol_rows_pruned}"
     if failures == 0:
         return base
     base + " store_failures={failures} io_class={io_class}"

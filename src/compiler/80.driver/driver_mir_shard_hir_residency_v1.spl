@@ -350,6 +350,35 @@ pub const MIR_SHARD_SYMBOL_PRUNE_ENV_V1: text = "SIMPLE_MIR_SHARD_SYMBOL_PRUNE"
 pub fn mir_shard_symbol_prune_flag_v1(raw: text) -> text:
     if raw == "": "1" else: raw
 
+# [mode, k, n] for a resolved flag: mode 1 prunes every interface load, 0
+# none. `keep:K/N` (equivalence checks only) is mode 2: modules whose name
+# byte sum is K modulo N keep their replicas, so a pruned and a partly
+# unpruned run can be compared where an unpruned run does not fit. A
+# malformed `keep:` value is mode 0 (fail closed: nothing pruned).
+# reason: driver-internal arm state over a raw env value
+@allow(primitive_api)
+pub fn mir_shard_symbol_prune_plan_v1(flag: text) -> [i64]:
+    if flag == "1": return [1, 0, 0]
+    if not flag.starts_with("keep:"): return [0, 0, 0]
+    val parts = flag.substring(5).split("/")
+    if parts.len() != 2: return [0, 0, 0]
+    val k = parts[0].to_i64() ?? -1
+    val n = parts[1].to_i64() ?? 0
+    if n <= 0 or k < 0 or k >= n: return [0, 0, 0]
+    [2, k, n]
+
+# reason: driver-internal arm state and a module identity text
+@allow(primitive_api)
+pub fn mir_shard_symbol_prune_applies_v1(mode: i64, k: i64, n: i64, module_name: text) -> bool:
+    if mode == 1: return true
+    if mode != 2 or n <= 0: return false
+    var sum: i64 = 0
+    var index: i64 = 0
+    while index < module_name.byte_len():
+        sum = sum + module_name.byte_at(index)
+        index = index + 1
+    sum % n != k
+
 # True for a row that replicates another module's function or method.
 # `owner` is hir_symbol_owner_module(module.name).
 # reason: driver-internal owner identity text compared with the row's defining module
