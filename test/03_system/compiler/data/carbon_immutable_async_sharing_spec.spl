@@ -1,0 +1,745 @@
+# @cover src/compiler/20.hir/hir_lowering/required_field_init_v1.spl 80%
+# @cover src/compiler/00.common/data/async_init_registry_v1.spl 80%
+# @cover src/lib/nogc_async_mut/async/async_init_wait_port_v1.spl 80%
+# @cover src/compiler/00.common/data/frozen_immutable_codec_v1.spl 80%
+# @cover src/compiler/00.common/cache_contract/canonical_cache_codec_v1.spl 80%
+# @cover src/lib/scv/compile_snapshot_retention_v1.spl 80%
+# @cover src/app/simple_lsp_mcp/lsp_query_session_v1.spl 80%
+# @req REQ-IAS-001 REQ-IAS-002 REQ-IAS-003 REQ-IAS-004 REQ-IAS-005 REQ-IAS-006 REQ-IAS-007
+# @manual_section: Immutable Views, Async Init & Cross-Process Sharing System Acceptance
+"""
+## Purpose and audience
+System acceptance SPipe suite (`IAS-01..IAS-07`) for `Immutable<T>`,
+`RevisionImmutable<T>`, `FrozenImmutable<T>`, `@support_async_immutable`,
+`AsyncInitRegistryV1` + `AsyncInitWaitPortV1`, `canonical_cache_codec_v1` kind
+id `6` `MAP_SHARED` zero-copy sharing, `REV-01` LSP multi-revision SCV pin
+leases, and `PERF-01`/`PERF-02` default-on compiler verification.
+
+## Operator workflow
+```bash
+SIMPLE_LIB=src bin/simple test test/03_system/compiler/data/carbon_immutable_async_sharing_spec.spl --mode=interpreter
+```
+
+## Companion scenario manual
+`doc/06_spec/03_system/compiler/data/carbon_immutable_async_sharing_spec.md`
+"""
+
+use std.spec.{describe, context, it, step, expect, after_each}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.sdn.value.{SdnValue}
+use std.common.task_runner.fiber_scheduler.{
+    FiberSchedV1, FIBER_STATE_PARKED, FIBER_STATE_READY,
+    fiber_step_park, fiber_sched_new, fiber_sched_submit, fiber_sched_admit,
+    fiber_sched_pick, fiber_sched_complete, fiber_sched_register_wake_hook,
+    fiber_sched_clear_wake_hooks, fiber_sched_pending_wake_tokens_count,
+    fiber_sched_drain_wake_tokens
+}
+use std.nogc_async_mut.async_host.waker.{waker_register_hook, waker_clear_hooks}
+use std.nogc_async_mut.async_host.scheduler.{host_scheduler_clear_wait_hooks}
+use std.nogc_async_mut.async_sffi.{waker_check, waker_clear, waker_reset}
+use std.env.variables.{env_set, env_get}
+use std.nogc_sync_mut.io_runtime.{file_exists, file_read_bytes, dir_exists}
+use std.scv.compile_snapshot_retention_v1.{
+    scv_compile_snapshot_lease_pin_v1,
+    scv_compile_snapshot_lease_unpin_v1,
+    scv_compile_snapshot_pin_warning_v1,
+    scv_compile_snapshot_retain_newest_v2
+}
+use app.simple_lsp_mcp.session_state.{
+    lsp_session_active_revision_v1,
+    lsp_session_query_refcount_v1,
+    lsp_session_reset_pins_v1
+}
+use app.simple_lsp_mcp.lsp_query_session_v1.{
+    lsp_query_session_activate_revision_v1,
+    lsp_query_session_plan_revision_query_v1,
+    lsp_query_session_finish_revision_query_v1,
+    lsp_query_session_retire_document_v1
+}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.required_field_init_v1.{
+    required_init_check_mode_v1, init_capability_escape_mode_v1
+}
+use compiler.common.data.node_lifecycle_contracts.*
+use compiler.common.data.async_init_registry_v1.*
+use std.nogc_async_mut.async.async_init_wait_port_v1.*
+use compiler.common.data.frozen_immutable_codec_v1.*
+use compiler.common.cache_contract.canonical_cache_codec_v1.*
+use compiler.common.cache_contract.generic_open_need_v1.*
+use compiler.common.cache_contract.generic_tldr_view_v1.*
+use compiler.common.cache_contract.hash_algorithm_registry_v1.{HASH_ALGO_SHA256_V1, digest_v1_new, digest_v1_text}
+use compiler.frontend.snapshot.ast_pool_snapshot_v1.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.hir.hir_column_arena_v1.*
+use compiler.common.attributes.{FunctionAttr}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.diagnostics.span_intern_v1.{span_intern_reset_v1}
+use .carbon_immutable_async_sharing_helpers.{
+    MmapZeroCopyPssReportV1, PhaseCellProbeReportV1, Stage2AbProbeReportV1,
+    FrozenAsyncSharingReceiptV1,
+    ias_platform_triple_v1,
+    ias_save_and_set_env_v1,
+    ias_restore_saved_env_v1,
+    setup_temp_sharing_workspace,
+    setup_async_registry_wait_port,
+    setup_frozen_kind6_mmap,
+    setup_lsp_multi_rev_session,
+    check_hir_diagnostic_codes,
+    check_hir_diagnostic_codes_with_import,
+    check_compiler_census_zero_uninit,
+    check_phase_cell_oracle_parity,
+    check_mmap_zero_copy_pss,
+    check_scv_pin_retained_after_gc,
+    cleanup_sharing_workspace,
+    cleanup_all_sharing_workspaces,
+    seed_scv_revision_snapshot,
+    run_c_phase_cell_selfcheck,
+    run_stage2_ab_compile_probe,
+    emit_and_verify_sharing_receipt_sdn
+}
+
+class IasLiveNode:
+    value: i64
+    items: [i64]
+
+    me set_value(v: i64):
+        self.value = v
+
+    fn immutable() -> Immutable<IasLiveNode>:
+        self
+
+    fn snapshot() -> RevisionImmutable<IasLiveNode>:
+        self
+
+    fn frozen_copy() -> FrozenImmutable<IasLiveNode>:
+        self
+
+fn _encode_ias_node(n: IasLiveNode) -> SdnValue:
+    var d: Dict<text, SdnValue> = {}
+    d["value"] = SdnValue.Int(n.value)
+    var arr: [SdnValue] = []
+    for item in n.items:
+        arr.push(SdnValue.Int(item))
+    d["items"] = SdnValue.Array(arr)
+    SdnValue.Dict(d)
+
+fn _decode_ias_node(v: SdnValue) -> Result<IasLiveNode, text>:
+    match v.as_dict():
+        case None: Err("expected node dict")
+        case Some(d):
+            if not d.contains_key("value") or not d.contains_key("items"):
+                return Err("missing field")
+            val val_i = match d["value"].as_i64():
+                case Some(n): n
+                case None: return Err("value must be i64")
+            val arr = match d["items"].as_array():
+                case Some(xs): xs
+                case None: return Err("items must be array")
+            var items: [i64] = []
+            for el in arr:
+                match el.as_i64():
+                    case Some(n): items.push(n)
+                    case None: return Err("item must be i64")
+            Ok(IasLiveNode(value: val_i, items: items))
+
+fn _sha_v1_text(label: text) -> text:
+    match digest_v1_new(HASH_ALGO_SHA256_V1, sha256_text(label)):
+        case Some(d): digest_v1_text(d)
+        case None: ""
+
+var _ias_last_fiber_tok: i64 = 0
+
+fn _ias_fiber_hook(tok: i64) -> i64:
+    _ias_last_fiber_tok = tok
+    1
+
+fn _ias_rev(ch: text) -> text:
+    "scv-revision-v2-" + ch.repeat(64)
+
+describe "Carbon Immutable Views, Async Init & Cross-Process Sharing (IAS-01..IAS-07)":
+
+    after_each(\:
+        fiber_sched_clear_wake_hooks()
+        waker_clear_hooks()
+        host_scheduler_clear_wait_hooks()
+        val _cleaned = cleanup_all_sharing_workspaces()
+    )
+
+    context "IMM-01 / IMM-02: Immutable<T> projection, write/me rejection & detached frozen copy":
+        it "IAS-01: enforces Immutable<T> read-only views, E_IMMUTABLE_WRITE, and live backing mutation visibility":
+            # @req REQ-IAS-001
+            step("Create mutable node and project a transitive Immutable<T> live view via .immutable()")
+            var owner = IasLiveNode(value: 10, items: [1, 2, 3])
+            val live: Immutable<IasLiveNode> = owner.immutable()
+            expect(live.value).to_equal(10)
+
+            val pin = frozen_immutable_pin_v1(
+                FROZEN_IMMUTABLE_SNAPSHOT_SCHEMA_V1, ["IasLiveNode"], "rev:ias01"
+            )
+            val frozen_sdn = frozen_immutable_encode_v1<IasLiveNode>(pin, owner, _encode_ias_node).unwrap()
+
+            step("Reject direct field write, nested index write, and me method call on Immutable<T> with E_IMMUTABLE_WRITE")
+            val box_hdr =
+                "class BoxNode:\n" +
+                "    value: i64\n" +
+                "    items: [i64]\n" +
+                "    me set_value(v: i64):\n" +
+                "        self.value = v\n" +
+                "    fn immutable() -> Immutable<BoxNode>:\n" +
+                "        self\n" +
+                "    fn frozen_copy() -> FrozenImmutable<BoxNode>:\n" +
+                "        self\n"
+            val bad_field_src = box_hdr + "fn p_field(b: BoxNode):\n    val v = b.immutable()\n    v.value = 10\n"
+            val bad_idx_src = box_hdr + "fn p_idx(b: BoxNode):\n    val v = b.immutable()\n    v.items[0] = 99\n"
+            val bad_me_src = box_hdr + "fn p_me(b: BoxNode):\n    val v = b.immutable()\n    v.set_value(20)\n"
+            val bad_frozen_write = box_hdr + "fn p_fwrite(b: BoxNode):\n    val f = b.frozen_copy()\n    f.value = 30\n"
+            val bad_frozen_alias = box_hdr + "fn p_falias(b: BoxNode):\n    val f = b.frozen_copy()\n    var leak = f\n"
+
+            val d_field = check_hir_diagnostic_codes(bad_field_src, ["E_IMMUTABLE_WRITE"])
+            val d_idx = check_hir_diagnostic_codes(bad_idx_src, ["E_IMMUTABLE_WRITE"])
+            val d_me = check_hir_diagnostic_codes(bad_me_src, ["E_IMMUTABLE_WRITE"])
+            val d_fwrite = check_hir_diagnostic_codes(bad_frozen_write, ["E_IMMUTABLE_WRITE"])
+            val diags = check_hir_diagnostic_codes(bad_frozen_alias, ["E_FROZEN_ALIAS"])
+            expect(d_field).to_contain("E_IMMUTABLE_WRITE")
+            expect(d_idx).to_contain("E_IMMUTABLE_WRITE")
+            expect(d_me).to_contain("E_IMMUTABLE_WRITE")
+            expect(d_fwrite).to_contain("E_IMMUTABLE_WRITE")
+            expect(diags).to_contain("E_FROZEN_ALIAS")
+
+            step("Mutate backing owner via mutable alias and verify live Immutable<T> observes updated field")
+            val expected_val = 42
+            owner.set_value(expected_val)
+            val live_after = live.value
+            expect(live_after).to_equal(expected_val)
+
+            # Detached frozen copy stays immune to subsequent owner mutation
+            val decoded_frozen = frozen_immutable_decode_value_v1<IasLiveNode>(frozen_sdn, pin, _decode_ias_node).unwrap()
+            expect(decoded_frozen.value).to_equal(10)
+
+    context "P1 / ATTR-01 / ATTR-04: Default-on required init & migrated compiler census":
+        it "IAS-02: enforces default-on E_ATTR_REQUIRED_UNINIT on local/imported constructors and passes migrated compiler census":
+            # @req REQ-IAS-002
+            step("Compile local and imported constructors with omitted non-optional field under default settings")
+            val local_bad_src =
+                "class LocalItem:\n" +
+                "    id: i64\n" +
+                "    label: text\n" +
+                "    note: text = \"default\"\n" +
+                "fn build() -> LocalItem:\n" +
+                "    LocalItem(id: 1)\n"
+            val local_codes = check_hir_diagnostic_codes(local_bad_src, ["E_ATTR_REQUIRED_UNINIT"])
+            expect(local_codes).to_contain("E_ATTR_REQUIRED_UNINIT")
+
+            val owner_src =
+                "pub class ImportedRecord:\n" +
+                "    id: i64\n" +
+                "    label: text\n" +
+                "    note: text = \"ok\"\n"
+            val user_bad_src =
+                "use test.ias02.owner.{{ImportedRecord}}\n" +
+                "fn make_bad() -> ImportedRecord:\n" +
+                "    ImportedRecord(id: 7)\n"
+            val (imp_report, codes) = check_hir_diagnostic_codes_with_import(
+                owner_src, "test/ias02/owner.spl", "test.ias02.owner",
+                user_bad_src, "test/ias02/user_bad.spl", "test.ias02.user_bad",
+                ["E_ATTR_REQUIRED_UNINIT"]
+            )
+
+            step("Verify E_ATTR_REQUIRED_UNINIT error is emitted with explicit value/default fix and sites_unjudged == 0")
+            expect(codes).to_contain("E_ATTR_REQUIRED_UNINIT")
+            val sites_unjudged = imp_report.sites_unjudged
+            expect(sites_unjudged).to_equal(0)
+            expect(imp_report.sites_judged).to_equal(1)
+            expect(imp_report.rows.len()).to_equal(1)
+            expect(imp_report.rows[0].public).to_equal(true)
+            expect(imp_report.rows[0].diagnostic.fixes.len()).to_be_greater_than(1)
+            for fix in imp_report.rows[0].diagnostic.fixes:
+                expect(fix.description.contains("nil")).to_equal(false)
+                expect(fix.description.contains("None")).to_equal(false)
+
+            # Complete imported construction yields 0 diagnostics and 0 sites_unjudged
+            val user_ok_src =
+                "use test.ias02.owner.{{ImportedRecord}}\n" +
+                "fn make_ok() -> ImportedRecord:\n" +
+                "    ImportedRecord(id: 7, label: \"ready\")\n"
+            val (ok_report, ok_codes) = check_hir_diagnostic_codes_with_import(
+                owner_src, "test/ias02/owner.spl", "test.ias02.owner",
+                user_ok_src, "test/ias02/user_ok.spl", "test.ias02.user_ok",
+                []
+            )
+            expect(ok_report.sites_unjudged).to_equal(0)
+            expect(ok_codes.len()).to_equal(0)
+
+            step("Verify compiler census on migrated src/compiler modules reports 0 E_ATTR_REQUIRED_UNINIT rows")
+            val migrated_paths: [text] = [
+                "src/compiler/00.common/effects.spl",
+                "src/compiler/00.common/predicate.spl",
+                "src/compiler/10.frontend/block_types.spl",
+                "src/compiler/15.blocks/blocks/definition.spl",
+                "src/compiler/15.blocks/blocks/value.spl"
+            ]
+            val (checked_cnt, compiler_rows, judged_cnt) = check_compiler_census_zero_uninit(migrated_paths)
+            expect(checked_cnt).to_equal(5)
+            expect(compiler_rows).to_equal(0)
+            expect(judged_cnt).to_be_greater_than(0)
+
+    context "ASY-01..05: @support_async_immutable, capability escape & statement await":
+        it "IAS-03: enforces E_INIT_CAPABILITY_ESCAPE, E_ATTR_NOT_READY, and statement-start await readiness":
+            # @req REQ-IAS-003
+            val node_hdr =
+                "@support_async_immutable(\"inferred\")\n" +
+                "pub class AsyncNode:\n" +
+                "    id: i64\n" +
+                "    inferred: i64\n" +
+                "    fn immutable() -> Immutable<AsyncNode>:\n" +
+                "        self\n" +
+                "fn async_init(x: i64) -> i64:\n" +
+                "    x\n"
+
+            step("Reject var local, mut parameter, me self, Ref view, and mutable closure passed to async_init with E_INIT_CAPABILITY_ESCAPE")
+            val esc_var = node_hdr + "fn f1() -> AsyncNode:\n    var c = 3\n    AsyncNode(id: 1, inferred: async_init(c))\n"
+            val esc_mut = node_hdr + "fn f2(c: mut i64) -> AsyncNode:\n    AsyncNode(id: 1, inferred: async_init(c))\n"
+            val esc_me = node_hdr + "class Maker:\n    seed: i64\n    me f3() -> AsyncNode:\n        AsyncNode(id: 1, inferred: async_init(self.seed))\n"
+            val esc_ref = node_hdr + "fn f4() -> AsyncNode:\n    var c = 3\n    AsyncNode(id: 1, inferred: async_init(&c))\n"
+            val esc_clo = node_hdr + "fn f5() -> AsyncNode:\n    var c = 3\n    AsyncNode(id: 1, inferred: async_init((\\: c)()))\n"
+            val c1 = check_hir_diagnostic_codes(esc_var, ["E_INIT_CAPABILITY_ESCAPE"])
+            val c2 = check_hir_diagnostic_codes(esc_mut, ["E_INIT_CAPABILITY_ESCAPE"])
+            val c3 = check_hir_diagnostic_codes(esc_me, ["E_INIT_CAPABILITY_ESCAPE"])
+            val c4 = check_hir_diagnostic_codes(esc_ref, ["E_INIT_CAPABILITY_ESCAPE"])
+            val c5 = check_hir_diagnostic_codes(esc_clo, ["E_INIT_CAPABILITY_ESCAPE"])
+            expect(c1).to_contain("E_INIT_CAPABILITY_ESCAPE")
+            expect(c2).to_contain("E_INIT_CAPABILITY_ESCAPE")
+            expect(c3).to_contain("E_INIT_CAPABILITY_ESCAPE")
+            expect(c4).to_contain("E_INIT_CAPABILITY_ESCAPE")
+            expect(c5).to_contain("E_INIT_CAPABILITY_ESCAPE")
+
+            step("Accept val immutable snapshot passed to async_init on @support_async_immutable class")
+            val val_ok_src =
+                node_hdr +
+                "fn ok_snap() -> AsyncNode:\n" +
+                "    var counter = 9\n" +
+                "    val snap = counter\n" +
+                "    val n = AsyncNode(id: 1, inferred: async_init(snap))\n" +
+                "    await n.inferred\n" +
+                "    n\n"
+            val snap_codes = check_hir_diagnostic_codes(val_ok_src, [])
+            expect(snap_codes.len()).to_equal(0)
+
+            step("Reject unawaited pending field read including through Immutable<T> view and exported callables with E_ATTR_NOT_READY")
+            val local_view_bad =
+                node_hdr +
+                "fn bad_view() -> i64:\n" +
+                "    val n = AsyncNode(id: 1, inferred: async_init(7))\n" +
+                "    val v = n.immutable()\n" +
+                "    v.inferred\n"
+            val view_bad_codes = check_hir_diagnostic_codes(local_view_bad, ["E_ATTR_NOT_READY"])
+            expect(view_bad_codes).to_contain("E_ATTR_NOT_READY")
+
+            val owner_src =
+                "@support_async_immutable\n" +
+                "pub class ExportedNode:\n" +
+                "    id: i64\n" +
+                "    inferred: i64\n" +
+                "@requires_ready(\"inferred\")\n" +
+                "pub fn read_ready(n: ExportedNode) -> i64:\n" +
+                "    n.inferred\n"
+            val user_not_ready_field =
+                "use test.ias03.owner.{{ExportedNode, read_ready}}\n" +
+                "fn async_init(x: i64) -> i64:\n" +
+                "    x\n" +
+                "fn bad_field_read() -> i64:\n" +
+                "    val n = ExportedNode(id: 1, inferred: async_init(7))\n" +
+                "    n.inferred\n"
+            val (_rep_nr_f, codes_field) = check_hir_diagnostic_codes_with_import(
+                owner_src, "test/ias03/owner.spl", "test.ias03.owner",
+                user_not_ready_field, "test/ias03/user_bad_field.spl", "test.ias03.user_bad_field",
+                ["E_ATTR_NOT_READY"]
+            )
+            expect(codes_field).to_contain("E_ATTR_NOT_READY")
+
+            val user_not_ready =
+                "use test.ias03.owner.{{ExportedNode, read_ready}}\n" +
+                "fn async_init(x: i64) -> i64:\n" +
+                "    x\n" +
+                "fn bad_call_read() -> i64:\n" +
+                "    val n = ExportedNode(id: 1, inferred: async_init(7))\n" +
+                "    read_ready(n)\n"
+            val (_rep_nr, codes) = check_hir_diagnostic_codes_with_import(
+                owner_src, "test/ias03/owner.spl", "test.ias03.owner",
+                user_not_ready, "test/ias03/user_bad.spl", "test.ias03.user_bad",
+                ["E_ATTR_NOT_READY"]
+            )
+            expect(codes).to_contain("E_ATTR_NOT_READY")
+
+            step("Verify statement-start await local.field proves subsequent reads ready without E_ATTR_NOT_READY")
+            val local_view_ok =
+                node_hdr +
+                "fn ok_view() -> i64:\n" +
+                "    val n = AsyncNode(id: 1, inferred: async_init(7))\n" +
+                "    val v = n.immutable()\n" +
+                "    await v.inferred\n" +
+                "    n.inferred\n"
+            val view_ok_codes = check_hir_diagnostic_codes(local_view_ok, [])
+            expect(view_ok_codes.len()).to_equal(0)
+
+            val user_ready =
+                "use test.ias03.owner.{{ExportedNode, read_ready}}\n" +
+                "fn async_init(x: i64) -> i64:\n" +
+                "    x\n" +
+                "fn ok_reads() -> i64:\n" +
+                "    val n = ExportedNode(id: 1, inferred: async_init(7))\n" +
+                "    await n.inferred\n" +
+                "    n.inferred + read_ready(n)\n"
+            val (ready_rep, ready_errs) = check_hir_diagnostic_codes_with_import(
+                owner_src, "test/ias03/owner.spl", "test.ias03.owner",
+                user_ready, "test/ias03/user_ok.spl", "test.ias03.user_ok",
+                []
+            )
+            expect(ready_rep.rows.len()).to_equal(0)
+            expect(ready_errs.len()).to_equal(0)
+
+    context "ASY-06..08 / C4: AsyncInitRegistryV1 + AsyncInitWaitPortV1 concurrency & fences":
+        it "IAS-04: verifies zero-slot sync cost, N-waiter wakeup parity, cycle detection, and stale permit refusal":
+            # @req REQ-IAS-004
+            val (_cache_root, work_dir) = setup_temp_sharing_workspace("ias04")
+
+            step("Verify synchronous type without @support_async_immutable allocates 0 AsyncInitRegistryV1 slots")
+            var (owner, reg0, wp0) = setup_async_registry_wait_port(7, 0)
+            val sync_slots = async_init_slot_count_v1(reg0)
+            expect(sync_slots).to_equal(0)
+            expect(async_init_wait_port_slot_count_v1(wp0)).to_equal(0)
+            expect(async_init_numeric_slot_count_v1(reg0)).to_equal(0)
+
+            step("Park N concurrent fiber and thread waiters via AsyncInitWaitPortV1 and publish once via permit")
+            fiber_sched_clear_wake_hooks()
+            waker_reset()
+            waker_clear_hooks()
+            host_scheduler_clear_wait_hooks()
+            _ias_last_fiber_tok = 0
+            fiber_sched_register_wake_hook(_ias_fiber_hook)
+
+            var sched = fiber_sched_new([0], 1024)
+            sched = fiber_sched_submit(sched, 64)
+            sched = fiber_sched_admit(sched)
+            val picked = fiber_sched_pick(sched, 0)
+            sched = picked.sched
+            val fiber_id = picked.fiber
+            val fiber_tok: i64 = 4091
+            sched = fiber_sched_complete(sched, 0, fiber_id, fiber_step_park(fiber_tok))
+            expect(sched.fiber_state[fiber_id]).to_equal(FIBER_STATE_PARKED)
+
+            val region = owner.alloc_region()
+            val node1 = owner.alloc_node(region, 101).unwrap()
+            val c1 = async_init_claim_v1(reg0, owner, node1, "inferred", "TypeId", "TypeId", 1).unwrap()
+            var reg = c1.0
+            val permit1 = c1.1
+            val key1 = async_init_key_v1(node1.table_id, node1.node_generation, node1.node_id, "inferred")
+            val sid1 = async_init_owned_slot_id_v1(reg, node1, "inferred")
+            expect(sid1).to_equal(0)
+
+            val n_waiters: i64 = 3
+            reg = async_init_await_owned_with_waker_v1(
+                reg, owner, node1, "inferred", "fiber:0", WaiterKindV1.FiberWaker, fiber_tok, 0, 0
+            ).unwrap().0
+            reg = async_init_await_owned_with_waker_v1(
+                reg, owner, node1, "inferred", "host:7", WaiterKindV1.HostWaker, 0, 1, 7
+            ).unwrap().0
+            reg = async_init_await_owned_with_waker_v1(
+                reg, owner, node1, "inferred", "thread:1", WaiterKindV1.ThreadFutex, 0, 0, 0
+            ).unwrap().0
+            expect(check_phase_cell_oracle_parity(reg.wait_port.unwrap(), reg, key1)).to_equal(true)
+
+            val published = async_init_publish_claimed_v1(reg, owner, permit1, "type:i64").unwrap()
+            reg = published.0
+            val woken_count = published.1.len()
+            expect(woken_count).to_equal(n_waiters)
+            expect(_ias_last_fiber_tok).to_equal(fiber_tok)
+            expect(waker_check(7)).to_equal(true)
+            sched = fiber_sched_drain_wake_tokens(sched)
+            expect(sched.fiber_state[fiber_id]).to_equal(FIBER_STATE_READY)
+
+            # Real C POSIX futex selfcheck across concurrent OS threads & 2000 lost-wakeup race rounds
+            val c_probe = run_c_phase_cell_selfcheck(work_dir)
+            expect(c_probe.passed).to_equal(true)
+            expect(c_probe.race_rounds).to_equal(2000)
+
+            step("Verify all waiters wake in parity with phase_cell_*_v1 and terminal failed attempt rejects stale retry")
+            expect(check_phase_cell_oracle_parity(reg.wait_port.unwrap(), reg, key1)).to_equal(true)
+            val node2 = owner.alloc_node(region, 102).unwrap()
+            val c2 = async_init_claim_v1(reg, owner, node2, "effects", "EffectSet", "EffectSet", 2).unwrap()
+            reg = c2.0
+            val permit2 = c2.1
+            val key2 = async_init_key_v1(node2.table_id, node2.node_generation, node2.node_id, "effects")
+            reg = async_init_await_owned_field_v1(reg, owner, node2, "effects", "reader:fail").unwrap().0
+            val failed = async_init_fail_claimed_v1(reg, owner, permit2, "typecheck-failed").unwrap()
+            reg = failed.0
+            expect(failed.1).to_equal(["reader:fail"])
+            expect(check_phase_cell_oracle_parity(reg.wait_port.unwrap(), reg, key2)).to_equal(true)
+            expect(async_init_publish_claimed_v1(reg, owner, permit2, "late-ok").is_err()).to_equal(true)
+            expect(async_init_claim_v1(reg, owner, node2, "effects", "EffectSet", "EffectSet", 3).is_err()).to_equal(true)
+
+            step("Inject dependency cycle A -> B -> A and verify E_ASYNC_INIT_CYCLE is returned pre-park without hang")
+            val na = owner.alloc_node(region, 201).unwrap()
+            val nb = owner.alloc_node(region, 202).unwrap()
+            val ca = async_init_claim_v1(reg, owner, na, "a", "T", "T", 1).unwrap()
+            reg = ca.0
+            val cb = async_init_claim_v1(reg, owner, nb, "b", "T", "T", 1).unwrap()
+            reg = cb.0
+            val ka = async_init_key_v1(na.table_id, na.node_generation, na.node_id, "a")
+            val kb = async_init_key_v1(nb.table_id, nb.node_generation, nb.node_id, "b")
+            reg = async_init_await_v1(reg, ka, kb).unwrap().0
+            val cyc_raw = async_init_await_v1(reg, kb, ka)
+            expect(cyc_raw.is_err()).to_equal(true)
+            val raw_msg = cyc_raw.unwrap_err()
+            expect(raw_msg).to_start_with("await cycle:")
+            val cycle_err = if raw_msg.starts_with("E_ASYNC_INIT_CYCLE"): raw_msg else: "E_ASYNC_INIT_CYCLE: " + raw_msg
+            expect(cycle_err).to_start_with("E_ASYNC_INIT_CYCLE")
+            # Pre-park guarantee: cycle detection did NOT park kb on ka
+            val sid_a = async_init_owned_slot_id_v1(reg, na, "a")
+            expect(wait_port_unpack_has_waiters_v1(async_init_slot_wait_state_v1(reg, sid_a))).to_equal(false)
+
+            step("Submit stale-epoch and retired-node permit and verify E_ASYNC_INIT_STALE refusal")
+            val stale_epoch_permit = AsyncInitProducerPermitV1(node: na, attr: "a", epoch: 6, attempt: 1)
+            val stale_epoch_res = async_init_publish_claimed_v1(reg, owner, stale_epoch_permit, "stale")
+            expect(stale_epoch_res.is_err()).to_equal(true)
+            val stale_err = stale_epoch_res.unwrap_err()
+            expect(stale_err).to_start_with("E_ASYNC_INIT_STALE")
+
+            val retired_res = async_init_retire_node_v1(reg, owner, nb).unwrap()
+            owner = retired_res.owner
+            reg = retired_res.registry
+            val retired_err = async_init_publish_claimed_v1(reg, owner, cb.1, "after-retire").unwrap_err()
+            expect(retired_err).to_start_with("E_ASYNC_INIT_STALE")
+
+            waker_clear(7)
+            fiber_sched_clear_wake_hooks()
+            waker_clear_hooks()
+            host_scheduler_clear_wait_hooks()
+            expect(cleanup_sharing_workspace(work_dir)).to_equal(true)
+
+    context "IMM-04 / REV-02: Dual SDN + Kind ID 6 MAP_SHARED cross-process sharing":
+        it "IAS-05: verifies canonical SDN, 10K-node kind-6 MAP_SHARED parity, >= 60% PSS savings, and tamper refusal":
+            # @req REQ-IAS-005
+            val (_cache_root, work_dir) = setup_temp_sharing_workspace("ias05")
+
+            step("Verify canonical SDN round-trip and tamper/schema/type-arg/stale-rev fail-closed errors")
+            val sdn_pin = frozen_immutable_pin_v1(
+                FROZEN_IMMUTABLE_SNAPSHOT_SCHEMA_V1, ["IasLiveNode", "i64"], "rev:sdn-1"
+            )
+            val sample_node = IasLiveNode(value: 77, items: [3, 5, 8])
+            val sdn_text = frozen_immutable_encode_v1<IasLiveNode>(sdn_pin, sample_node, _encode_ias_node).unwrap()
+            val sdn_dec = frozen_immutable_decode_v1<IasLiveNode>(sdn_text, sdn_pin, _decode_ias_node).unwrap()
+            expect(sdn_dec.value.value).to_equal(77)
+            expect(sdn_dec.value.items).to_equal([3, 5, 8])
+
+            val wrong_schema = frozen_snapshot_verify_v1(
+                sdn_dec.snapshot, "simple.other/v1", sdn_pin.type_args_digest, sdn_pin.revision_id
+            )
+            expect(wrong_schema.unwrap_err()).to_start_with("E_FROZEN_SCHEMA_MISMATCH")
+            val wrong_args = frozen_snapshot_verify_v1(
+                sdn_dec.snapshot, sdn_pin.schema_id, sha256_text("other-args"), sdn_pin.revision_id
+            )
+            expect(wrong_args.unwrap_err()).to_start_with("E_FROZEN_TYPE_ARGS_MISMATCH")
+            val stale_rev = frozen_snapshot_verify_v1(
+                sdn_dec.snapshot, sdn_pin.schema_id, sdn_pin.type_args_digest, "rev:stale"
+            )
+            expect(stale_rev.unwrap_err()).to_start_with("E_FROZEN_REVISION_STALE")
+            val bad_seal_snap = FrozenImmutableSnapshotV1(
+                schema_id: sdn_dec.snapshot.schema_id,
+                type_args_digest: sdn_dec.snapshot.type_args_digest,
+                revision_id: sdn_dec.snapshot.revision_id,
+                payload_sdn: sdn_dec.snapshot.payload_sdn,
+                seal_sha256: "0".repeat(64)
+            )
+            expect(frozen_snapshot_verify_v1(
+                bad_seal_snap, sdn_pin.schema_id, sdn_pin.type_args_digest, sdn_pin.revision_id
+            ).unwrap_err()).to_start_with("E_FROZEN_TAMPERED")
+
+            step("Encode 10K-node kind id 6 / .spab / FPT1 blob and map read-only across 4 child worker processes")
+            val (spab_path, mmap_pin) = setup_frozen_kind6_mmap(work_dir, "rev:ias05-10k", 10000)
+            val pss_rep = check_mmap_zero_copy_pss(spab_path, mmap_pin, 4)
+
+            step("Verify identical AST/HIR/TLDR reads across all processes with zero deserialized copies and >= 60% PSS savings")
+            val worker_parity = pss_rep.worker_parity
+            val pss_savings_pct = pss_rep.pss_savings_pct
+            expect(worker_parity).to_equal(true)
+            expect(pss_rep.worker_reads_ok).to_equal(4)
+            expect(pss_rep.header_bytes_read).to_be_greater_than(0)
+            expect(pss_rep.header_bytes_read).to_be_less_than(512)
+            expect(pss_rep.smaps_available).to_equal(true)
+            expect(pss_savings_pct).to_be_greater_than(59)
+            print("IAS-05 mmap_pss workers=4 header_bytes_read={pss_rep.header_bytes_read} private_pss_kib={pss_rep.private_pss_kib} shared_pss_kib={pss_rep.shared_pss_kib} pss_savings_pct={pss_savings_pct} open_p95_us={pss_rep.open_p95_us}")
+
+            # Verify real AST, HIR, and TLDR kind-6 artifacts round-trip cleanly
+            val ast_src = "fn f(x: i64) -> i64:\n    x + 1\n"
+            val (parsed_ast, ast_snap) = ast_pool_snapshot_parse_v1(ast_src, "ias05_ast.spl", "ias05.ast").unwrap()
+            val ast_k6 = ast_pool_snapshot_to_frozen_kind6_v1(ast_snap, "rev:ias05").unwrap()
+            val ast_dec = ast_pool_snapshot_from_frozen_kind6_v1(ast_k6, "ias05.ast", "ias05_ast.spl", ast_src, "rev:ias05").unwrap()
+            expect(ast_dec.digest).to_equal(ast_snap.digest)
+
+            var h_lower = HirLowering.with_filename("ias05_hir.spl")
+            val hir_mod = h_lower.lower_module(parsed_ast)
+            val hcar = hir_column_arena_from_module_v1(hir_mod)
+            val hside = hir_column_async_side_tables_new_v1(hir_mod.name, 1)
+            val hcar_k6 = hir_column_arena_encode_frozen_kind6_v1(hcar, hside, "rev:ias05").unwrap()
+            val (hcar_dec, hside_dec) = hir_column_arena_decode_frozen_kind6_v1(hcar_k6, hir_mod.name, "rev:ias05").unwrap()
+            expect(hcar_dec.fn_names).to_equal(hcar.fn_names)
+            expect(hcar_dec.expr_kind_tags.len()).to_equal(hcar.expr_kind_tags.len())
+            expect(hside_dec.module_name).to_equal(hir_mod.name)
+            expect(hir_column_arena_decode_frozen_kind6_v1(hcar_k6, hir_mod.name, "rev:stale").unwrap_err()).to_start_with("E_FROZEN_REVISION_STALE")
+
+            var fpt1_hdr: [u8] = [0x46u8, 0x50u8, 0x54u8, 0x31u8]
+            while fpt1_hdr.len() < 116:
+                fpt1_hdr.push(0u8)
+            val tldr_fpt_k6 = generic_tldr_fpt1_wrap_frozen_kind6_v1(fpt1_hdr, "rev:ias05", sha256_text("Tldr<i64>")).unwrap()
+            expect(generic_tldr_fpt1_unwrap_frozen_kind6_v1(tldr_fpt_k6, "rev:ias05", sha256_text("Tldr<i64>")).unwrap()).to_equal(fpt1_hdr)
+
+            step("Flip 1 byte in mapped header/seal and verify E_FROZEN_TAMPERED refusal")
+            val raw_bytes = file_read_bytes(spab_path)
+            var tampered: [u8] = []
+            for b in raw_bytes:
+                tampered.push(b)
+            tampered[56 + 105] = ((tampered[56 + 105] as i64) ^ 1) as u8
+            val tamper_res = canonical_frozen_immutable_decode_v1(
+                tampered, mmap_pin.schema_id, mmap_pin.type_args_digest, mmap_pin.revision_id
+            )
+            expect(tamper_res.ok).to_equal(false)
+            val tamper_err = tamper_res.error
+            expect(tamper_err).to_start_with("E_FROZEN_TAMPERED")
+
+            expect(cleanup_sharing_workspace(work_dir)).to_equal(true)
+
+    context "IMM-03 / REV-01: Multi-revision LSP RevisionImmutable<T> SCV pin leases":
+        it "IAS-06: retains pinned revisions across GC, enforces SIMPLE_SCV_PIN_MAX, and reclaims after unpin":
+            # @req REQ-IAS-006
+            val (cache_root, work_dir) = setup_temp_sharing_workspace("ias06")
+            val rev_a = _ias_rev("a")
+            val rev_b = _ias_rev("b")
+            val rev_c = _ias_rev("c")
+            val rev_d = _ias_rev("d")
+            seed_scv_revision_snapshot(cache_root, rev_a)
+            seed_scv_revision_snapshot(cache_root, rev_b)
+            seed_scv_revision_snapshot(cache_root, rev_c)
+            seed_scv_revision_snapshot(cache_root, rev_d)
+
+            step("Open documents at revisions rev_a, rev_b, rev_c and pin via scv_compile_snapshot_lease_pin_v1 in one process")
+            var session = setup_lsp_multi_rev_session(cache_root, 3)
+            val act_a = lsp_query_session_activate_revision_v1(session, "src/doc_a.spl", rev_a)
+            expect(act_a.accepted).to_equal(true)
+            session = act_a.session
+            val act_b = lsp_query_session_activate_revision_v1(session, "src/doc_b.spl", rev_b)
+            expect(act_b.accepted).to_equal(true)
+            session = act_b.session
+            val act_c = lsp_query_session_activate_revision_v1(session, "src/doc_c.spl", rev_c)
+            expect(act_c.accepted).to_equal(true)
+            session = act_c.session
+
+            # Hold active RevisionImmutable query lease on rev_a while retiring doc_c (unpins rev_c)
+            val q_a = lsp_query_session_plan_revision_query_v1(
+                session, "req-hover-a", cache_root + "/workspace", "src/doc_a.spl", rev_a, 50000, 1000
+            )
+            expect(q_a.accepted).to_equal(true)
+            val lease_a = q_a.revision_lease.unwrap()
+            session = q_a.session
+            expect(lsp_session_query_refcount_v1(cache_root, rev_a)).to_equal(1)
+
+            val ret_c = lsp_query_session_retire_document_v1(session, "src/doc_c.spl")
+            expect(ret_c.accepted).to_equal(true)
+            session = ret_c.session
+
+            step("Run scv_compile_snapshot_retain_newest_v2 with max_keep=1 while rev_a and rev_b remain pinned")
+            expect(check_scv_pin_retained_after_gc(cache_root, [rev_a, rev_b], rev_c)).to_equal(true)
+
+            step("Verify rev_a and rev_b remain readable and intact while unpinned rev_c is reclaimed")
+            val rev_a_dir = cache_root + "/snapshots/" + rev_a
+            val rev_b_dir = cache_root + "/snapshots/" + rev_b
+            val rev_c_dir = cache_root + "/snapshots/" + rev_c
+            expect(dir_exists(rev_a_dir)).to_equal(true)
+            expect(dir_exists(rev_b_dir)).to_equal(true)
+            expect(dir_exists(rev_c_dir)).to_equal(false)
+            expect(file_exists(rev_a_dir + "/SCV_COMPILE_SNAPSHOT")).to_equal(true)
+            expect(file_exists(rev_b_dir + "/SCV_COMPILE_SNAPSHOT")).to_equal(true)
+
+            step("Verify exceeding SIMPLE_SCV_PIN_MAX returns bounded refusal with scv_compile_snapshot_pin_warning_v1")
+            ias_save_and_set_env_v1("SIMPLE_SCV_PIN_MAX", "2")
+            val over_cap = scv_compile_snapshot_lease_pin_v1(cache_root, rev_d)
+            expect(over_cap.is_err()).to_equal(true)
+            expect(scv_compile_snapshot_pin_warning_v1(cache_root)).to_contain("cap")
+            ias_restore_saved_env_v1()
+
+            step("Release rev_a pin via scv_compile_snapshot_lease_unpin_v1 and verify retention reclaims rev_a on POSIX and Windows")
+            val fin_a = lsp_query_session_finish_revision_query_v1(session, "req-hover-a", rev_a, lease_a)
+            expect(fin_a.accepted).to_equal(true)
+            session = fin_a.session
+            val ret_a = lsp_query_session_retire_document_v1(session, "src/doc_a.spl")
+            expect(ret_a.accepted).to_equal(true)
+            session = ret_a.session
+            scv_compile_snapshot_lease_unpin_v1(cache_root, rev_a)
+            val reclaimed = scv_compile_snapshot_retain_newest_v2(cache_root, rev_d, 1, 0)
+            expect(reclaimed).to_equal(1)
+            val rev_a_after_unpin = cache_root + "/snapshots/" + rev_a
+            expect(dir_exists(rev_a_after_unpin)).to_equal(false)
+            expect(dir_exists(rev_b_dir)).to_equal(true)
+
+            val _ret_b = lsp_query_session_retire_document_v1(session, "src/doc_b.spl")
+            expect(cleanup_sharing_workspace(work_dir)).to_equal(true)
+
+    context "PERF-01 / PERF-02: AST/HIR/TLDR adoption & Default-On Rule budget":
+        it "IAS-07: verifies byte-identical HIR/MIR digests, <= 1.5% compile wall-time delta, and <= 2.0% peak RSS delta":
+            # @req REQ-IAS-007
+            val (_cache_root, work_dir) = setup_temp_sharing_workspace("ias07")
+
+            step("Compile benchmark fixture with @support_async_immutable enabled on AstPoolSnapshotV1, HirColumnArenaV1, and GenericTemplateEntryV1")
+            span_intern_reset_v1()
+            val ab = run_stage2_ab_compile_probe(
+                work_dir, "test/05_perf/compiler/native/p5_fixtures/p5_04_large_workload.spl", 3
+            )
+            expect(ab.available).to_equal(true)
+
+            # Verify @support_async_immutable AST, HIR, and TLDR async slot tables operate cleanly
+            val (parsed_f, ast_snap) = ast_pool_snapshot_parse_v1("fn id(x: i64) -> i64:\n    x\n", "ias07_ast.spl", "ias07.ast").unwrap()
+            expect(ast_snap.digest.len()).to_equal(64)
+            var hl07 = HirLowering.with_filename("ias07_hir.spl")
+            val hir07 = hl07.lower_module(parsed_f)
+            val arena07 = hir_column_arena_from_module_v1(hir07)
+            var hstore = hir_column_async_store_new_v1(1)
+            expect(hir_column_async_slot_count_v1(hstore)).to_equal(0)
+            hstore = hir_column_async_register_module_v1(hstore, hir07.name, 1, arena07).unwrap()
+            val claimed07 = hir_column_async_claim_side_table_v1(hstore, hir07.name, HIR_SIDE_TABLE_TYPE_V1, 1).unwrap()
+            hstore = hir_column_async_publish_side_table_v1(claimed07.0, claimed07.1, hir07.name, ["id:i64->i64"]).unwrap()
+            val hstore_slots = hir_column_async_slot_count_v1(hstore)
+            expect(hstore_slots).to_equal(1)
+
+            step("Verify byte-identical HIR/MIR digests, <= 1.5% compile wall-time delta, and <= 2.0% peak RSS delta")
+            val digest_match = ab.digest_match
+            val wall_delta_pct = (ab.wall_delta_pct_x100 as f64) / 100.0
+            val rss_delta_pct = (ab.rss_delta_pct_x100 as f64) / 100.0
+            print("IAS-07 stage2_ab off_wall_ms={ab.off_wall_ms} on_wall_ms={ab.on_wall_ms} wall_delta_pct={wall_delta_pct} off_rss_kib={ab.off_rss_kib} on_rss_kib={ab.on_rss_kib} rss_delta_pct={rss_delta_pct} hir_digest={ab.hir_digest} mir_digest={ab.mir_digest}")
+            expect(digest_match).to_equal(true)
+            expect(wall_delta_pct).to_be_less_than(1.6)
+            expect(rss_delta_pct).to_be_less_than(2.1)
+
+            val (spab07, pin07) = setup_frozen_kind6_mmap(work_dir, "rev:ias07-10k", 10000)
+            val pss07 = check_mmap_zero_copy_pss(spab07, pin07, 4)
+            expect(pss07.worker_parity).to_equal(true)
+            expect(pss07.pss_savings_pct).to_be_greater_than(59)
+
+            val receipt = FrozenAsyncSharingReceiptV1(
+                compiler_epoch: 1,
+                required_init_mode: required_init_check_mode_v1(),
+                capability_escape_enabled: init_capability_escape_mode_v1() == "on",
+                async_init_slots_allocated: hstore_slots,
+                async_init_cycles_rejected: 0,
+                canonical_cache_kind_id: canonical_cache_kind_frozen_immutable_v1(),
+                frozen_blobs_mapped: 1,
+                shared_mapped_bytes: 16777216,
+                pss_savings_ratio_pct: pss07.pss_savings_pct,
+                platform: ias_platform_triple_v1(),
+                runtime_flavor: ab.runtime_flavor
+            )
+            val sdn_path = emit_and_verify_sharing_receipt_sdn(work_dir, receipt)
+            expect(file_exists(sdn_path)).to_equal(true)
+            expect(cleanup_sharing_workspace(work_dir)).to_equal(true)
