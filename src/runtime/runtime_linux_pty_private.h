@@ -424,6 +424,7 @@ static bool linux_pty_wait(struct LinuxPty* slot, int64_t begin, int64_t limit) 
 /* Unreaped leader pins the process group ID. Count non-zombie members via
  * KERN_PROC_PGRP; snapshot failure fails closed (never treated as empty). */
 static int darwin_pty_group_live_count(pid_t group, size_t* live) {
+    if (group <= 1 || !live) return EINVAL;
     int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PGRP, group};
     for (int attempt = 0; attempt < 3; ++attempt) {
         size_t bytes = 0;
@@ -455,6 +456,7 @@ static int darwin_pty_group_live_count(pid_t group, size_t* live) {
 }
 
 static bool darwin_pty_group_drain(pid_t group, int64_t limit_ms) {
+    if (group <= 1) return false;
     const struct timespec slice = {.tv_sec = 0, .tv_nsec = 5000000L};
     int64_t begin = linux_pty_now_ms();
     if (begin < 0) return false;
@@ -488,7 +490,7 @@ int64_t rt_pty_close(int64_t handle) {
          * zero non-zombie members via KERN_PROC_PGRP before reaping leader. */
         if (kill(-slot->child, SIGKILL) == 0 || errno == ESRCH || errno == EPERM) {
             if (!stopped) stopped = linux_pty_wait(slot, linux_pty_now_ms(), LINUX_PTY_KILL_MS);
-            if (stopped) stopped = darwin_pty_group_drain(slot->child, LINUX_PTY_KILL_MS);
+            if (stopped && slot->child > 1) stopped = darwin_pty_group_drain(slot->child, LINUX_PTY_KILL_MS);
         } else stopped = false;
 #else
         if (kill(-slot->child, SIGKILL) == 0 || errno == ESRCH) {
