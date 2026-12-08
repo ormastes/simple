@@ -1,0 +1,82 @@
+"""
+## Purpose and audience
+Atomic notebook save for Notes (UAK-DOC): `notebook_save` writes every page
+and the `index.md` manifest through the shared atomic writer (temp beside the
+target, fsync, rename). It returns true only after every rename succeeded; a
+failed save leaves the existing files byte-identical and no staging file
+behind.
+Audience: office maintainers who need to know what a failed notebook save
+does to the user's pages.
+## Operator workflow
+bin/simple test test/01_unit/app/office/notes_save_atomic_spec.spl
+## Compatibility and limitations
+Scenarios run on real temp directories. The read-only-directory scenario
+relies on POSIX directory permissions and a non-root user. Each file is
+replaced atomically; the notebook as a whole is not one transaction.
+## Verification guidance and troubleshooting
+If a failed save returns true or truncates `index.md`, `notebook_save` has
+regressed to an in-place write: check it still routes through
+`file_atomic_write_status`.
+"""
+# doc-path: doc/03_plan/app/universal_platform/simple_universal_software_infrastructure_plan_2026-12-08.md
+# @manual_section: notebook-atomic-save
+
+use std.spec
+use app.office.notes.notebook.{Notebook, notebook_new, add_section, add_page, notebook_save, notebook_load}
+use std.io_runtime.{file_read, file_write, dir_create_all, dir_list_or_empty, dir_remove_all, getpid, time_now_unix_micros, process_run, env_get_or}
+
+fn fresh_dir(tag: text) -> text:
+    val base = env_get_or("TMPDIR", "/tmp")
+    val dir = "{base}/uakdoc_notes_{tag}_{getpid()}_{time_now_unix_micros()}"
+    dir_create_all(dir)
+    dir
+
+fn set_mode(path: text, mode: text):
+    process_run("chmod", [mode, path])
+
+fn one_page_notebook() -> Notebook:
+    var nb = notebook_new("Demo")
+    nb = add_section(nb, "Work")
+    add_page(nb, "Work", "Plan", "Ship the release.")
+
+describe "atomic notebook save":
+
+    it "writes the manifest byte-exactly and leaves no staging file":
+        # @req REQ-UAKDOC-018
+        step("Save a one-page notebook into a fresh directory holding an old index.md")
+        val dir = fresh_dir("ok")
+        file_write(dir + "/index.md", "stale manifest\n")
+        val ok = notebook_save(one_page_notebook(), dir)
+        # @capture(text): save outcome, manifest bytes and directory listing
+        step("Confirm success, the new manifest bytes, a loadable notebook and no temp sibling")
+        assert_true(ok)
+        expect(file_read(dir + "/index.md")).to_equal("# Demo\n\nsection: Work\npage: Work|Plan|Work/Plan.md\n")
+        expect(notebook_load(dir).page_titles.len()).to_equal(1)
+        expect(dir_list_or_empty(dir).len()).to_equal(2)  # oracle: only index.md and the Work section dir
+        expect(dir_list_or_empty(dir + "/Work").len()).to_equal(1)  # oracle: only Plan.md
+        dir_remove_all(dir)
+
+    it "refuses to save into a read-only notebook and keeps existing files byte-identical":
+        # @req REQ-UAKDOC-019
+        step("Save once, edit the page, then make the notebook and section directories read-only")
+        val dir = fresh_dir("ro")
+        assert_true(notebook_save(one_page_notebook(), dir))
+        val index_before = file_read(dir + "/index.md") ?? ""
+        val page_before = file_read(dir + "/Work/Plan.md") ?? ""
+        var nb = notebook_new("Renamed")
+        nb = add_section(nb, "Work")
+        nb = add_page(nb, "Work", "Plan", "REPLACED body")
+        set_mode(dir + "/Work", "0555")
+        set_mode(dir, "0555")
+        step("Attempt to save the edited notebook")
+        val ok = notebook_save(nb, dir)
+        set_mode(dir, "0755")
+        set_mode(dir + "/Work", "0755")
+        # @capture(text): save outcome, page and manifest bytes, directory listings
+        step("Verify failure, the untouched page and manifest, and no staging files")
+        assert_false(ok)
+        expect(file_read(dir + "/Work/Plan.md")).to_equal(page_before)
+        expect(file_read(dir + "/index.md")).to_equal(index_before)
+        expect(dir_list_or_empty(dir).len()).to_equal(2)  # oracle: only index.md and Work
+        expect(dir_list_or_empty(dir + "/Work").len()).to_equal(1)  # oracle: only Plan.md
+        dir_remove_all(dir)

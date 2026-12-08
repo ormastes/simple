@@ -40,6 +40,8 @@ use compiler.mir.mir_lowering_stmts.*
 use test.helpers.lowering_harness.{mir_module_text, first_text_difference}
 use compiler.driver.driver_mir_shard_hir_residency_v1.{hir_module_interface_only_v1,
     hir_interface_symbol_prune_v1, hir_interface_symbol_references_v1,
+    hir_interface_scope_prune_v1, hir_interface_scope_chain_v1,
+    hir_interface_imported_layouts_drop_v1,
     hir_symbol_is_foreign_callable_v1, mir_shard_symbol_prune_flag_v1,
     mir_shard_symbol_prune_plan_v1, mir_shard_symbol_prune_applies_v1}
 
@@ -349,3 +351,246 @@ describe "imported-callable prune: purity":
         val (again, removed_again) = hir_interface_symbol_prune_v1(pruned)
         expect(removed_again).to_equal(0)
         expect(again.symbols.symbols.len()).to_equal(pruned.symbols.symbols.len())
+
+# ===== nested-scope prune (hir_interface_scope_prune_v1) =====================
+
+# A table whose current scope is `scope_id` (a new table object; the input
+# module is not touched).
+fn with_current_scope(module: HirModule, scope_id: i64) -> HirModule:
+    val source = module.symbols
+    val table = SymbolTable(symbols: source.symbols, scopes: source.scopes,
+        current_scope: ScopeId(id: scope_id), next_symbol_id: source.next_symbol_id,
+        next_scope_id: source.next_scope_id,
+        gpu_function_targets: source.gpu_function_targets,
+        gpu_function_backend_orders: source.gpu_function_backend_orders,
+        qualified_functions: source.qualified_functions,
+        qualified_types: source.qualified_types, exact_symbols: source.exact_symbols,
+        module_callables: source.module_callables,
+        root_scope_symbols: source.root_scope_symbols,
+        structural_union_symbols: source.structural_union_symbols,
+        structural_union_owners: source.structural_union_owners)
+    var out = module
+    out.symbols = table
+    out
+
+# A scope with a parent other than the root, or -1.
+fn nested_scope_id(table: SymbolTable) -> i64:
+    for key in table.scopes.keys():
+        val scope: Scope = table.scopes[key]
+        if val parent = scope.parent:
+            if parent.id != 0 and table.scopes.has(parent.id):
+                return key
+    -1
+
+fn sorted_scope_ids(table: SymbolTable) -> [i64]:
+    var ids: [i64] = table.scopes.keys()
+    ids.sort()
+    ids
+
+describe "interface scope prune: what is dropped":
+    it "keeps only the root scope of a lowered module and drops every nested scope":
+        val fixture = prune_fixture()
+        val projected = mid_interface(fixture)
+        val before = projected.symbols.scopes.len()
+        expect(projected.symbols.current_scope.id).to_equal(0)
+        expect(before > 1).to_equal(true)
+        val (scoped, dropped) = hir_interface_scope_prune_v1(projected)
+        expect(dropped).to_equal(before - 1)
+        expect(sorted_scope_ids(scoped.symbols)).to_equal([0])
+        # Rows, name indexes and the root bindings are carried unchanged.
+        expect(scoped.symbols.symbols.len()).to_equal(projected.symbols.symbols.len())
+        expect(scoped.symbols.exact_symbols.len()).to_equal(projected.symbols.exact_symbols.len())
+        expect(scoped.symbols.scopes[0].symbols.len()).to_equal(projected.symbols.scopes[0].symbols.len())
+        expect(scoped.symbols.root_scope_symbols.len()).to_equal(projected.symbols.root_scope_symbols.len())
+        # The root keeps its bindings but drops its binding versions.
+        expect(projected.symbols.scopes[0].binding_versions_v1.len() > 0).to_equal(true)
+        expect(scoped.symbols.scopes[0].binding_versions_v1.len()).to_equal(0)
+
+    it "keeps the whole current-scope chain and the root when the current scope is nested":
+        val fixture = prune_fixture()
+        val projected = mid_interface(fixture)
+        val nested = nested_scope_id(projected.symbols)
+        expect(nested >= 0).to_equal(true)
+        val moved = with_current_scope(projected, nested)
+        val chain = hir_interface_scope_chain_v1(moved.symbols)
+        expect(chain.has(nested)).to_equal(true)
+        expect(chain.has(0)).to_equal(true)
+        val (scoped, dropped) = hir_interface_scope_prune_v1(moved)
+        expect(dropped).to_equal(projected.symbols.scopes.len() - chain.len())
+        for key in chain.keys():
+            expect(scoped.symbols.scopes.has(key)).to_equal(true)
+        expect(scoped.symbols.scopes.len()).to_equal(chain.len())
+
+describe "interface scope prune: fail closed":
+    it "keeps every scope when the current scope is not in the table":
+        val fixture = prune_fixture()
+        val projected = mid_interface(fixture)
+        val broken = with_current_scope(projected, 999999)
+        expect(hir_interface_scope_chain_v1(broken.symbols).len()).to_equal(0)
+        val (same, dropped) = hir_interface_scope_prune_v1(broken)
+        expect(dropped).to_equal(0)
+        expect(sorted_scope_ids(same.symbols)).to_equal(sorted_scope_ids(projected.symbols))
+
+    it "drops nothing from a table that only has its root scope":
+        val fixture = prune_fixture()
+        val (scoped, _dropped) = hir_interface_scope_prune_v1(mid_interface(fixture))
+        val (again, dropped_again) = hir_interface_scope_prune_v1(scoped)
+        expect(dropped_again).to_equal(0)
+        expect(sorted_scope_ids(again.symbols)).to_equal([0])
+
+describe "interface scope prune: value semantics":
+    it "resolves every root name to the same row after the prune":
+        val fixture = prune_fixture()
+        val projected = mid_interface(fixture)
+        val (scoped, _dropped) = hir_interface_scope_prune_v1(projected)
+        var names: [text] = projected.symbols.scopes[0].symbols.keys()
+        expect(names.len() > 0).to_equal(true)
+        for name in names:
+            expect(scoped.symbols.lookup_or_invalid(name).id).to_equal(projected.symbols.lookup_or_invalid(name).id)
+        expect(scoped.symbols.lookup_or_invalid("no_such_name_here").id).to_equal(projected.symbols.lookup_or_invalid("no_such_name_here").id)
+
+    it "lowers the consumer to byte-identical MIR with scope- and row-pruned providers":
+        val fixture = prune_fixture()
+        val full_text = lower_consumer_text(fixture.consumer, fixture.mid, fixture.base)
+        val (mid_scoped, mid_dropped) = hir_interface_scope_prune_v1(mid_interface(fixture))
+        expect(mid_dropped > 0).to_equal(true)
+        val (mid_pruned, _mid_removed) = hir_interface_symbol_prune_v1(mid_scoped)
+        val (base_projected, _base_stripped) = hir_module_interface_only_v1(fixture.base, false)
+        val (base_scoped, _base_dropped) = hir_interface_scope_prune_v1(base_projected)
+        val (base_pruned, _base_removed) = hir_interface_symbol_prune_v1(base_scoped)
+        val pruned_text = lower_consumer_text(fixture.consumer, mid_pruned, base_pruned)
+        expect(full_text.contains("reexported")).to_equal(true)
+        expect(first_text_difference("scope-pruned", full_text, pruned_text)).to_equal("")
+        expect(dangling_index_entries(mid_pruned.symbols)).to_equal([])
+
+    it "registers identical cross-module prescan facts with a scope-pruned provider":
+        val fixture = prune_fixture()
+        val projected = mid_interface(fixture)
+        val (scoped, _dropped) = hir_interface_scope_prune_v1(projected)
+        expect(first_text_difference("prescan", prescan_facts(fixture.consumer, projected), prescan_facts(fixture.consumer, scoped))).to_equal("")
+
+describe "interface scope prune: purity":
+    it "does not mutate the input module":
+        val fixture = prune_fixture()
+        val projected = mid_interface(fixture)
+        val before = sorted_scope_ids(projected.symbols)
+        val (_scoped, dropped) = hir_interface_scope_prune_v1(projected)
+        expect(dropped > 0).to_equal(true)
+        expect(sorted_scope_ids(projected.symbols)).to_equal(before)
+
+# A provider with a class, methods with nested blocks and loops, and a struct;
+# the consumer constructs, calls methods and reads fields across the boundary.
+val SCOPE_LIB_SOURCE = "pub struct Pair:\n    a: i64\n    b: i64\n\npub class Counter:\n    n: i64\n    step: i64\n\nimpl Counter:\n    fn total(limit: i64) -> i64:\n        var acc = 0\n        var i = 0\n        while i < limit:\n            if i % 2 == 0:\n                val bump = self.step + i\n                acc = acc + bump\n            else:\n                acc = acc - 1\n            i = i + 1\n        acc + self.n\n\n    fn pair() -> Pair:\n        Pair(a: self.n, b: self.step)\n\npub fn make_counter(n: i64) -> Counter:\n    if n < 0:\n        val zero = 0\n        return Counter(n: zero, step: 1)\n    Counter(n: n, step: 2)\n"
+val SCOPE_USER_SOURCE = "use app.scope.lib.\{Counter, Pair, make_counter\}\n\nfn run() -> i64:\n    val c = make_counter(3)\n    val p: Pair = c.pair()\n    c.total(5) + p.a + p.b + c.n\n"
+
+fn scope_fixture() -> (HirModule, HirModule):
+    val log = Logger(level: 0)
+    val lib_ast = parse_full_frontend(SCOPE_LIB_SOURCE, "app/scope/lib.spl", "app.scope.lib", log)
+    val user_ast = parse_full_frontend(SCOPE_USER_SOURCE, "app/scope/main.spl", "app.scope.main", log)
+    var modules: Dict<text, Module> = {}
+    modules["app.scope.lib"] = lib_ast
+    modules["app.scope.main"] = user_ast
+    val files = [SourceFile(path: "app/scope/lib.spl", content: SCOPE_LIB_SOURCE, module_name: "app.scope.lib"),
+        SourceFile(path: "app/scope/main.spl", content: SCOPE_USER_SOURCE, module_name: "app.scope.main")]
+    match module_surfaces_from_modules(modules, files):
+        case Err(reason): fail("module surface construction failed: {reason}")
+        case Ok(surfaces):
+            var lib_lowering = hirlowering_for_module("app/scope/lib.spl", surfaces)
+            var user_lowering = hirlowering_for_module("app/scope/main.spl", surfaces)
+            val lib = lib_lowering.lower_module(lib_ast)
+            val user = user_lowering.lower_module(user_ast)
+            expect(lib_lowering.errors.len()).to_equal(0)
+            expect(user_lowering.errors.len()).to_equal(0)
+            return (lib, user)
+
+fn lower_user_text(user: HirModule, lib: HirModule) -> text:
+    var lowering = MirLowering.new(user.symbols)
+    var prescan_mods: Dict<text, HirModule> = {}
+    prescan_mods["user"] = user
+    prescan_mods["lib"] = lib
+    lowering.prescan_module_struct_names(prescan_mods, "user")
+    lowering.prescan_module_struct_names(prescan_mods, "lib")
+    val mir = lowering.lower_module(user, [user, lib])
+    expect(lowering.errors.len()).to_equal(0)
+    mir_module_text(mir)
+
+describe "interface scope prune: classes, methods and nested blocks":
+    it "drops the class, method, block and loop scopes of the provider":
+        val (lib, _user) = scope_fixture()
+        val (projected, _stripped) = hir_module_interface_only_v1(lib, false)
+        var kinds: [text] = []
+        for key in projected.symbols.scopes.keys():
+            val scope: Scope = projected.symbols.scopes[key]
+            match scope.kind:
+                case ScopeKind.Class: kinds.push("class")
+                case ScopeKind.Function: kinds.push("function")
+                case ScopeKind.Loop: kinds.push("loop")
+                case ScopeKind.Block: kinds.push("block")
+                case _: ()
+        expect(kinds.contains("function")).to_equal(true)
+        expect(kinds.contains("loop") or kinds.contains("block")).to_equal(true)
+        val (scoped, dropped) = hir_interface_scope_prune_v1(projected)
+        expect(dropped).to_equal(projected.symbols.scopes.len() - 1)
+        expect(sorted_scope_ids(scoped.symbols)).to_equal([0])
+        expect(scoped.symbols.lookup_or_invalid("Counter").id).to_equal(projected.symbols.lookup_or_invalid("Counter").id)
+        expect(scoped.symbols.lookup_or_invalid("Counter").id >= 0).to_equal(true)
+        expect(scoped.symbols.lookup_exact_type_raw("Pair")).to_equal(projected.symbols.lookup_exact_type_raw("Pair"))
+
+    it "lowers the consumer to byte-identical MIR with the scope- and row-pruned provider":
+        val (lib, user) = scope_fixture()
+        val full_text = lower_user_text(user, lib)
+        val (projected, _stripped) = hir_module_interface_only_v1(lib, false)
+        val (scoped, dropped) = hir_interface_scope_prune_v1(projected)
+        expect(dropped > 0).to_equal(true)
+        val (pruned, _removed) = hir_interface_symbol_prune_v1(scoped)
+        val pruned_text = lower_user_text(user, pruned)
+        expect(full_text.contains("run")).to_equal(true)
+        expect(full_text.contains("total")).to_equal(true)
+        expect(first_text_difference("class-scope-pruned", full_text, pruned_text)).to_equal("")
+
+    it "registers identical prescan facts for the class provider":
+        val (lib, user) = scope_fixture()
+        val (projected, _stripped) = hir_module_interface_only_v1(lib, false)
+        val (scoped, _dropped) = hir_interface_scope_prune_v1(projected)
+        val full_facts = prescan_facts(user, lib)
+        expect(full_facts.contains("Pair")).to_equal(true)
+        expect(first_text_difference("class-prescan", full_facts, prescan_facts(user, scoped))).to_equal("")
+
+describe "interface imported-layout drop (hir_interface_imported_layouts_drop_v1)":
+    it "drops every imported struct row of an importer and leaves its own structs":
+        val fixture = prune_fixture()
+        val projected = mid_interface(fixture)
+        val before = projected.imported_layouts.len()
+        expect(before > 0).to_equal(true)
+        val (dropped_module, dropped) = hir_interface_imported_layouts_drop_v1(projected)
+        expect(dropped).to_equal(before)
+        expect(dropped_module.imported_layouts.len()).to_equal(0)
+        expect(dropped_module.structs.len()).to_equal(projected.structs.len())
+        expect(dropped_module.functions.len()).to_equal(projected.functions.len())
+        expect(dropped_module.symbols.symbols.len()).to_equal(projected.symbols.symbols.len())
+        # The input is not mutated.
+        expect(projected.imported_layouts.len()).to_equal(before)
+
+    it "drops nothing from a module that holds no imported struct row":
+        val fixture = prune_fixture()
+        val (once, _first) = hir_interface_imported_layouts_drop_v1(mid_interface(fixture))
+        expect(once.imported_layouts.len()).to_equal(0)
+        val (twice, dropped) = hir_interface_imported_layouts_drop_v1(once)
+        expect(dropped).to_equal(0)
+        expect(twice.structs.len()).to_equal(once.structs.len())
+        expect(twice.functions.len()).to_equal(once.functions.len())
+
+    it "lowers the consumer to byte-identical MIR with layout-free, scope- and row-pruned providers":
+        val fixture = prune_fixture()
+        val full_text = lower_consumer_text(fixture.consumer, fixture.mid, fixture.base)
+        val (mid_free, mid_dropped) = hir_interface_imported_layouts_drop_v1(mid_interface(fixture))
+        expect(mid_dropped > 0).to_equal(true)
+        val (mid_scoped, _mid_scopes) = hir_interface_scope_prune_v1(mid_free)
+        val (mid_pruned, _mid_rows) = hir_interface_symbol_prune_v1(mid_scoped)
+        val (base_projected, _base_stripped) = hir_module_interface_only_v1(fixture.base, false)
+        val (base_scoped, _base_scopes) = hir_interface_scope_prune_v1(base_projected)
+        val (base_pruned, _base_rows) = hir_interface_symbol_prune_v1(base_scoped)
+        val trimmed_text = lower_consumer_text(fixture.consumer, mid_pruned, base_pruned)
+        expect(full_text.contains("mid_item")).to_equal(true)
+        expect(first_text_difference("layout-free", full_text, trimmed_text)).to_equal("")
+        expect(first_text_difference("layout-free-prescan", prescan_facts(fixture.consumer, mid_interface(fixture)), prescan_facts(fixture.consumer, mid_pruned))).to_equal("")

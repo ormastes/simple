@@ -30,7 +30,7 @@
 # (compile-time evaluated) and @inline/@always_inline. Trait default bodies
 # live in HirTrait.defaults, which the projection never touches.
 
-use compiler.hir.hir_types.{HirModule, HirType, HirTypeKind, SymbolId, SymbolKind, HirSymbol, SymbolTable}
+use compiler.hir.hir_types.{HirModule, HirType, HirTypeKind, SymbolId, SymbolKind, HirSymbol, SymbolTable, Scope, ScopeId}
 use compiler.hir.hir_symbol_table_methods.*
 use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
 use compiler.hir.hir_codec_support.{HirCodecWriter}
@@ -463,6 +463,79 @@ pub fn hir_interface_symbol_prune_v1(module: HirModule) -> (HirModule, i64):
     var out = module
     out.symbols = table
     (out, removed)
+
+# ===== nested scopes of an interface-only table ==============================
+#
+# A decoded table keeps every scope its lowering opened: one per class,
+# struct, enum, impl, function, block, loop and match arm, most of them empty
+# once lowering is done (full-CLI sample: 154 to 967 scopes per module, all
+# but the root holding 16 to 235 names in total). Each is a Scope row and two
+# dictionaries. Every scope reader walks the parent chain from
+# `current_scope` (lookup, lookup_binding_v1, define, mir_visible_scalar_traits_v1),
+# and the only reader of a scope by a row's own `scope` id is
+# verification_source_environment_v1, which runs on the module being lowered,
+# a claimed module reloaded in full. So an interface-only table in the MIR
+# shard arm keeps the current-scope chain and the root, and drops the rest.
+# Rows keep their `scope` ids.
+#
+# The kept scopes also drop their `binding_versions_v1` (one entry per root
+# name, as many as the bindings). It is read only through lookup_binding_v1
+# (HIR import registration, 20.hir) and written by define; no MIR, MIR-opt,
+# backend or driver reader exists for an interface-only table, and the frozen
+# semantic and union-admission copies (30.types, 35.semantics) run on freshly
+# lowered modules, never on a cache-hit projection. Fail closed: a current
+# scope that is not in the table keeps every scope and every version.
+
+# The scope ids to keep: the chain from `current_scope` through its parents,
+# plus the root (0) when present. Empty when the current scope is missing.
+pub fn hir_interface_scope_chain_v1(table: SymbolTable) -> Dict<i64, bool>:
+    var keep: Dict<i64, bool> = {}
+    var sid = table.current_scope.id
+    if not table.scopes.has(sid):
+        return keep
+    while table.scopes.has(sid) and not keep.has(sid):
+        keep[sid] = true
+        val parent: ScopeId? = table.scopes[sid].parent
+        if val present_parent = parent:
+            sid = present_parent.id
+        else:
+            break
+    if table.scopes.has(0):
+        keep[0] = true
+    keep
+
+# The module with only the kept scopes (their binding versions emptied), and
+# the number of scopes dropped.
+# Never mutates the caller's module (a new table object over the same rows).
+pub fn hir_interface_scope_prune_v1(module: HirModule) -> (HirModule, i64):
+    val keep = hir_interface_scope_chain_v1(module.symbols)
+    if keep.len() == 0:
+        return (module, 0)
+    var kept_scopes: Dict<i64, Scope> = {}
+    for key in module.symbols.scopes.keys():
+        if keep.has(key):
+            val scope: Scope = module.symbols.scopes[key]
+            kept_scopes[key] = Scope(..scope, binding_versions_v1: {})
+    val dropped = module.symbols.scopes.len() - kept_scopes.len()
+    var table = hir_symbol_table_shallow_copy_v1(module.symbols)
+    table.scopes = kept_scopes
+    var out = module
+    out.symbols = table
+    (out, dropped)
+
+# `imported_layouts` holds one identity-only HirStruct per imported struct
+# (hir_imported_struct_row_v1). Its readers are HIR lowering, which writes it,
+# the codec, and the frontend lint hir_frontend_type_unresolved (key membership,
+# through the typecheck receipt of a freshly lowered module). Nothing in
+# 50.mir, 60, 70 or the MIR driver reads it, so an interface-only module in the
+# MIR shard arm drops it. Returns the module and the number of rows dropped.
+pub fn hir_interface_imported_layouts_drop_v1(module: HirModule) -> (HirModule, i64):
+    val rows = module.imported_layouts.len()
+    if rows == 0:
+        return (module, 0)
+    var out = module
+    out.imported_layouts = {}
+    (out, rows)
 
 # ===== residency plan (pure) ================================================
 

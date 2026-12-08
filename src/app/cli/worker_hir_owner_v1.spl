@@ -300,6 +300,53 @@ pub class WorkerHirOwnerV1:
             self.done = true
             self.stopped = false
 
+    # True when tick_observed_v1(cancel_requested, now) would change no field:
+    # the owner is live with no cancel, deadline or cleanup armed, and its
+    # child is running (state and observation neither no-child, terminal nor
+    # cleanup). Writes no field, so the pool runs it inside a transient scope
+    # that reclaims the observation receipt (a few KB per owner and poll
+    # round, never freed in the coordinator), and calls tick() only on false.
+    # tick() then observes again: a frozen receipt replays, and a running
+    # child's stdout/stderr stay in the runtime-owned buffers until the
+    # terminal receipt prints them.
+    # reason: monotonic-ms observation and bool gate, same seam as tick_observed_v1
+    @allow(primitive_api)
+    pub fn tick_is_steady_v1(self, cancel_requested: bool, now: i64) -> bool:
+        if not worker_hir_tick_steady_gate_v1(self.done, now, cancel_requested, self.deadline_ms,
+                self.cancelled, self.cleanup_deadline_ms, not self.reservations.is_empty()):
+            return false
+        val reservation = self.reservations[0]
+        match reservation.state():
+            case Ok(state):
+                if not worker_hir_state_steady_v1(state): return false
+            case Err(_): return false
+        match reservation.observe(0, LaunchRetirementMode.KeepRunning):
+            case Ok(receipt): worker_hir_packet_steady_v1(receipt.packet.packet_kind)
+            case Err(_): false
+
+# Owner-state half of WorkerHirOwnerV1.tick_is_steady_v1: the entry branches of
+# tick_observed_v1 that change a field (done, clock failure, cancel, wall
+# deadline, a cleanup deadline already armed, no reservation) are not steady.
+# reason: pure predicate over scalar owner state for unit verification
+@allow(primitive_api)
+pub fn worker_hir_tick_steady_gate_v1(done: bool, now: i64, cancel_requested: bool,
+        deadline_ms: i64, cancelled: bool, cleanup_deadline_ms: i64, has_reservation: bool) -> bool:
+    if done or now <= 0 or cancel_requested or cancelled: return false
+    if now >= deadline_ms or cleanup_deadline_ms != 0: return false
+    has_reservation
+
+# A reservation that is ready or has no child makes tick release it.
+# reason: pure predicate over the runtime reservation state code
+@allow(primitive_api)
+pub fn worker_hir_state_steady_v1(state: i64) -> bool:
+    state != PROCESS_OBSERVATION_RESERVED_READY_V4 and state != PROCESS_OBSERVATION_RESERVED_NO_CHILD_V4
+
+# A frozen or cleanup-frozen packet makes tick retire the worker.
+# reason: pure predicate over the observation packet kind for unit verification
+@allow(primitive_api)
+pub fn worker_hir_packet_steady_v1(kind: ProcessObservationPacketKindV4) -> bool:
+    kind != ProcessObservationPacketKindV4.Frozen and kind != ProcessObservationPacketKindV4.CleanupFrozen
+
 fn _worker_hir_has_unretired_authority_v1() -> bool:
     not _worker_hir_retained_failures_v1.is_empty() or
         not _worker_hir_retained_shared_pins_v1.is_empty()

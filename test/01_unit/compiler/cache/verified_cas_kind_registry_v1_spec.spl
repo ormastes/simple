@@ -7,7 +7,10 @@ use compiler.common.cache_contract.canonical_cache_codec_v1.{
     canonical_cache_encode_envelope_v1, canonical_cache_kind_source_blob_v1,
     canonical_cache_kind_compile_snapshot_v1,
     canonical_cache_kind_public_summary_v1, canonical_cache_kind_file_ast_v1,
-    canonical_cache_kind_semantic_read_set_v1}
+    canonical_cache_kind_semantic_read_set_v1,
+    canonical_cache_kind_frozen_immutable_v1,
+    FrozenPayloadFormatV1,
+    canonical_frozen_immutable_encode_parts_v1}
 use compiler.common.cache_contract.semantic_query_read_manifest_v1.{
     SemanticCoverageV1, SemanticQueryKeyV1, SemanticQueryReadManifestV1,
     semantic_query_read_manifest_encode_v1}
@@ -132,8 +135,9 @@ describe "Verified CAS kind registry V1":
     it "binds the deterministic ordered registry including closed kinds":
         val canonical = verified_cas_verifier_registry_canonical_v1()
         val expected_order = ["source_blob", "compile_snapshot", "public_summary",
-            "file_ast", "semantic_read_set", "generation_manifest", "worker_result",
-            "forward_manifest", "diagnostic_manifest", "reverse_reference_shard",
+            "file_ast", "semantic_read_set", "frozen_immutable",
+            "generation_manifest", "worker_result", "forward_manifest",
+            "diagnostic_manifest", "reverse_reference_shard",
             "portable_hir_object", "target_artifact"]
         var prior: i64 = -1
         for kind in expected_order:
@@ -179,6 +183,39 @@ describe "Verified CAS kind registry V1":
         val reversed = DiagnosticManifestV1(schema: 1,
             sorted_entries: [value.sorted_entries[1], value.sorted_entries[0]])
         expect(diagnostic_manifest_encode_v1(reversed).len()).to_equal(0)
+
+    it "admits kind id 6 frozen_immutable and rejects tampered or raw envelopes":
+        expect(canonical_cache_kind_frozen_immutable_v1()).to_equal(6)
+        expect(verified_cas_kind_known_v1("frozen_immutable")).to_equal(true)
+        expect(verified_cas_kind_available_v1("frozen_immutable")).to_equal(true)
+        expect(verified_cas_kind_schema_v1("frozen_immutable")).to_equal(1)
+
+        val encoded_res = canonical_frozen_immutable_encode_parts_v1(
+            "simple.frozen-immutable-snapshot/v1",
+            d("type-args-1"),
+            "rev:42",
+            FrozenPayloadFormatV1.Sdn,
+            "1".bytes()
+        )
+        expect(encoded_res.is_ok()).to_equal(true)
+        val bytes = encoded_res.unwrap()
+        val verified = verified_cas_verify_kind_bytes_v1("frozen_immutable", bytes)
+        expect(verified.ok).to_equal(true)
+        expect(verified.schema).to_equal(1)
+        expect(verified.canonical_bytes).to_equal(bytes)
+        expect(verified_cas_kind_digest_v1("frozen_immutable", bytes)).to_equal(
+            verified_cas_digest_v1(bytes))
+
+        # Reject trailing byte, tampered byte, and unframed kind-6 envelope
+        expect(verified_cas_verify_kind_bytes_v1("frozen_immutable",
+            with_trailing_byte(bytes)).ok).to_equal(false)
+        var tampered = bytes.copy()
+        tampered[bytes.len() - 1] = 50 as u8
+        val tampered_res = verified_cas_verify_kind_bytes_v1("frozen_immutable", tampered)
+        expect(tampered_res.ok).to_equal(false)
+        expect(tampered_res.error).to_start_with("E_FROZEN_TAMPERED")
+        val raw_kind6 = canonical_cache_encode_envelope_v1(6, 1, [6 as u8])
+        expect(verified_cas_verify_kind_bytes_v1("frozen_immutable", raw_kind6).ok).to_equal(false)
 
     it "fails closed for unknown target and generic portable admission":
         expect(portable_hir_semantic_verifier_available_v1()).to_equal(false)

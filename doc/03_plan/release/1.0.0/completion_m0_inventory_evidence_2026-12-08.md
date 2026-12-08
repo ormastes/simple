@@ -90,3 +90,42 @@ A local isolated Phase 2 LLVM build was started from the exact planning tree
 memory admission resolved 15. No installed-suite run has been claimed.
 A2, B1 qualification, dictionary ordering, checked-channel and whole-edition
 specification gates remain open.
+
+## First-parent incorporation and document dates
+
+The companion [date ledger](completion_path_dates_2026-12-08.sdn) adds a
+first observed release-history commit, its author and committer timestamps,
+a separately declared document date (with source line), a filename date hint,
+and exact completion-plan task links to all 1,085 existing inventory paths.
+It does not replace the November audit's original dates or dispositions.
+
+Reproduce Git history with:
+
+```sh
+git log --first-parent --diff-merges=first-parent \
+  --format='COMMIT%x09%H%x09%aI%x09%cI' --name-only \
+  --diff-filter=AM --no-renames --reverse \
+  79126c258229..ce6e61c0788 -- doc/01_research doc/03_plan
+```
+
+Keep the first occurrence of each inventory path. These are first-parent
+release incorporation observations within the window, not necessarily original
+creation events: September documents incorporated by the October 1 merge can
+have an October first-parent timestamp. Read document headers from the exact
+synchronized blob, not the current worktree; the first 40 lines provide an
+explicit Date, Document date, Created or Written field, or a terminal
+parenthesized ISO date in a heading. A filename date is only a hint.
+
+| Evidence | Paths |
+|---|---:|
+| First-parent commit and both ISO timestamps present | 1,085 |
+| Explicit document date | 361 |
+| Explicit document date unavailable | 724 |
+| Filename date hint | 417 |
+| Direct source link to a completion-plan task | 9 |
+
+Task labels are routing hints copied from the plan's explicit source links;
+they are not canonical Feature DB or BugDB identifiers. In particular,
+unmapped documents remain unresolved, and the ledger does not infer accepted
+decisions, implementation, or test results from either date. This resolves
+the date provenance subtask of A1 without closing the disposition audit.

@@ -61,7 +61,7 @@ use compiler.frontend.frontend_parse_cache.{frontend_parse_cache_scope}
 use compiler.driver.driver_cache_scope_policy_v1.{hir_cache_identity_scope_v1, hir_cache_header_diff_v1}
 use compiler.driver.driver_target_hir_cache_v1.{target_hir_cache_key_suffix}
 use compiler.driver.driver_mir_shard_hir_residency_v1.{hir_module_interface_only_v1,
-    hir_interface_symbol_prune_v1, mir_shard_symbol_prune_flag_v1, MIR_SHARD_SYMBOL_PRUNE_ENV_V1,
+    hir_interface_symbol_prune_v1, hir_interface_scope_prune_v1, hir_interface_imported_layouts_drop_v1, mir_shard_symbol_prune_flag_v1, MIR_SHARD_SYMBOL_PRUNE_ENV_V1,
     mir_shard_symbol_prune_plan_v1, mir_shard_symbol_prune_applies_v1,
     mir_shard_hir_residency_armed_v1}
 use compiler.hir.target_hir.target_hir_flags.{target_hir_mode}
@@ -667,6 +667,10 @@ var _hir_cache_symbol_prune_keep_k: i64 = 0
 var _hir_cache_symbol_prune_keep_n: i64 = 0
 var _hir_cache_symbol_rows_pruned: i64 = 0
 fn hir_cache_symbol_rows_pruned_v1() -> i64: _hir_cache_symbol_rows_pruned
+# Nested scopes and imported-layout rows dropped from the same loads
+# (hir_interface_scope_prune_v1, hir_interface_imported_layouts_drop_v1).
+var _hir_cache_scopes_pruned: i64 = 0
+var _hir_cache_imported_layouts_dropped: i64 = 0
 fn _hir_cache_symbol_prune_applies_v1(module_name: text) -> bool:
     if not _hir_cache_symbol_prune_decided:
         _hir_cache_symbol_prune_decided = true
@@ -872,8 +876,14 @@ fn hir_cache_load_in_owned_scope(key: text, parser_binding: text = "", source_pa
         _hir_cache_interface_only_bodies_dropped = _hir_cache_interface_only_bodies_dropped + stripped
         # MIR shard arm only (the per-file unit arm has other readers): drop
         # the imported-callable replica rows nothing retained references.
+        # Nested scopes go first, so the row prune rebuilds only the kept
+        # scopes' name maps; imported_layouts has no MIR reader.
         if mir_shard_hir_residency_armed_v1() and _hir_cache_symbol_prune_applies_v1(projected.name):
-            val (pruned, pruned_rows) = hir_interface_symbol_prune_v1(projected)
+            val (layout_free, layouts_dropped) = hir_interface_imported_layouts_drop_v1(projected)
+            _hir_cache_imported_layouts_dropped = _hir_cache_imported_layouts_dropped + layouts_dropped
+            val (scoped, scopes_dropped) = hir_interface_scope_prune_v1(layout_free)
+            _hir_cache_scopes_pruned = _hir_cache_scopes_pruned + scopes_dropped
+            val (pruned, pruned_rows) = hir_interface_symbol_prune_v1(scoped)
             _hir_cache_symbol_rows_pruned = _hir_cache_symbol_rows_pruned + pruned_rows
             return Some(pruned)
         return Some(projected)
@@ -1683,7 +1693,7 @@ fn hir_cache_summary() -> text:
     val selfcheck = hir_cache_selfcheck_mode()
     val shared_hits = hir_decode_shared_hits_v1()
     val shared_texts = hir_decode_shared_texts_count_v1()
-    val base = "[hir-cache] hits={hits} misses={misses} stores={stores} refused={refused} io_failed={failures} reason={reason} dir={dir} rejected={rejected} selfcheck={selfcheck} selfchecked={selfchecked} selfcheck_failed={selfcheck_failed} shared_text_hits={shared_hits} shared_texts={shared_texts} symbol_rows_pruned={_hir_cache_symbol_rows_pruned}"
+    val base = "[hir-cache] hits={hits} misses={misses} stores={stores} refused={refused} io_failed={failures} reason={reason} dir={dir} rejected={rejected} selfcheck={selfcheck} selfchecked={selfchecked} selfcheck_failed={selfcheck_failed} shared_text_hits={shared_hits} shared_texts={shared_texts} symbol_rows_pruned={_hir_cache_symbol_rows_pruned} scopes_pruned={_hir_cache_scopes_pruned} imported_layouts_dropped={_hir_cache_imported_layouts_dropped}"
     if failures == 0:
         return base
     base + " store_failures={failures} io_class={io_class}"
