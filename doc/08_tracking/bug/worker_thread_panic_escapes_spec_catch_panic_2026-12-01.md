@@ -52,3 +52,8 @@ neither carrying an `E3017` panic payload. No spec in `test/` covers the
 join / let `panic_payload()` see through the `name_callee` wrapper) and its
 verification require seed (Rust) changes and a seed rebuild; nothing in pure
 Simple can change what `spec_catch_panic` observes. Not fixed in this lane.
+
+
+## 2026-12-08 — ARM64 Linux P3 audit (a3-6)
+
+- Source-verified `join_isolated_thread` in `src/compiler_rust/compiler/src/interpreter_extern/concurrency.rs:582` still turns worker panics into `CompileError::Runtime("isolated thread {handle_id} panicked")` without an `E3017` panic payload. Remains `open` (Rust seed change + rebuild required).

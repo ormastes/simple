@@ -60,3 +60,8 @@ Concurs with p3-misc-b: bootstrap-blocking; two prior lanes hit their cycle limi
 ## Disposition 2026-11-29 (p3-wd) — STAYS OPEN, blocked
 
 Not attempted: architecture work for the struct-receiver lane; needs native 4.2M-call and Stage 2/3/4 verification.
+
+
+## 2026-12-08 — ARM64 Linux P3 audit (a3-6)
+
+- Source-verified `CoreLexer.peek` (`src/compiler/10.frontend/core/lexer_struct.spl:247`) remains an immutable struct receiver. Architectural fix (explicit receiver kind or function-scoped copy ownership) and 4.2M-call native / Stage 2-4 admission remain unimplemented. Stays `open`.

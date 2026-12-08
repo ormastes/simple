@@ -904,6 +904,14 @@ fn heap_value_to_display_string(v: RuntimeValue) -> String {
             else {
                 return fallback();
             };
+            // The compiler-generated render function, when registered, renders
+            // the variant with its payload; a non-text result falls back.
+            if let Some(render) = crate::value::objects::enum_renderer(enum_id) {
+                let rendered = RuntimeValue::from_raw(render(v.to_raw() as i64) as u64);
+                if let Some(s) = get_typed_ptr::<RuntimeString>(rendered, HeapObjectType::String) {
+                    return unsafe { String::from_utf8_lossy((*s).as_bytes()).into_owned() };
+                }
+            }
             let Some((name, arity)) = crate::value::objects::enum_display_name(enum_id, discriminant) else {
                 return fallback();
             };
@@ -1264,6 +1272,39 @@ mod tests {
         // Unregistered ids keep the address fallback.
         let unknown = rt_enum_new(910_002, 0, RuntimeValue::NIL);
         assert!(value_to_display_string(unknown).starts_with("<enum@"));
+    }
+
+    extern "C" fn render_shape_for_test(handle: i64) -> i64 {
+        let v = RuntimeValue::from_raw(handle as u64);
+        let text = if crate::value::objects::rt_enum_discriminant(v) == 1 {
+            "Shape::Dot".to_string()
+        } else {
+            format!("Shape::Circle({})", value_to_display_string(crate::value::objects::rt_enum_payload(v)))
+        };
+        unsafe { crate::value::collections::rt_string_new(text.as_ptr(), text.len() as u64) }.to_raw() as i64
+    }
+
+    extern "C" fn render_wrong_for_test(_handle: i64) -> i64 {
+        let text = "WRONG";
+        unsafe { crate::value::collections::rt_string_new(text.as_ptr(), text.len() as u64) }.to_raw() as i64
+    }
+
+    #[test]
+    fn enum_values_display_through_registered_renderer() {
+        use crate::value::objects::{register_enum_display_name, rt_enum_new, rt_enum_register_renderer};
+        let circle = rt_enum_new(910_101, 0, RuntimeValue::from_int(2));
+        let dot = rt_enum_new(910_101, 1, RuntimeValue::NIL);
+        assert!(value_to_display_string(circle).starts_with("<enum@"));
+        rt_enum_register_renderer(910_101, render_shape_for_test as usize as i64);
+        assert_eq!(value_to_display_string(circle), "Shape::Circle(2)");
+        assert_eq!(value_to_display_string(dot), "Shape::Dot");
+        // Write-once: the first registration wins.
+        rt_enum_register_renderer(910_101, render_wrong_for_test as usize as i64);
+        assert_eq!(value_to_display_string(dot), "Shape::Dot");
+        // The renderer takes precedence over a registered name; null is ignored.
+        register_enum_display_name(910_102, 0, "Mark", "On", 0);
+        rt_enum_register_renderer(910_102, 0);
+        assert_eq!(value_to_display_string(rt_enum_new(910_102, 0, RuntimeValue::NIL)), "Mark::On");
     }
     use crate::value::sffi::io_capture::{
         rt_capture_stdout_start, rt_capture_stdout_stop, rt_capture_stderr_start, rt_capture_stderr_stop, rt_set_stdin,

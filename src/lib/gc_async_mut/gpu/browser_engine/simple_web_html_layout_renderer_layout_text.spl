@@ -1149,6 +1149,36 @@ fn _table_shrink_to_fit_max_content_width(nodes: [HNode], styles: [Style], child
     val total_w = grid_w + spacing_x * (column_count + 1) + collapse_outer + st.pad_l + st.pad_r + st.border_l + st.border_r
     if cap_max > total_w: cap_max else: total_w
 
+# @allow(primitive_api)
+pub fn summary_marker_symbol_64(font_size: i32) -> i32:
+    font_size * 66 * 64 / 100
+
+# reason: font size and the marker's inline width are whole layout pixels.
+# @allow(primitive_api)
+pub fn summary_marker_inline_width(font_size: i32) -> i32:
+    (summary_marker_symbol_64(font_size) + font_size * 4 * 64 / 10 + 32) / 64
+
+# The same advance at device scale k, in milli CSS px. Chrome zooms the symbol
+# (0.66em of the device font) but adds the inside marker's 0.4em end margin at
+# the CSS font size, each truncated to 1/64 device px (Chrome 159, 16 px):
+# k=1 16.9375, k=2 13.75, k=4 48.625 device px = 12.15625 CSS px.
+# reason: font size and scale are layout scalars; result in milli CSS px.
+# @allow(primitive_api)
+pub fn summary_marker_inline_milli(font_size: i32, k: i32) -> i64:
+    val kk = if k < 1: 1 else: k
+    val device_64 = (font_size * kk * 66 * 64 / 100 + font_size * 4 * 64 / 10) as i64
+    device_64 * 1000 / ((64 * kk) as i64)
+
+# The k = 1 advance in milli CSS px, rounded UP: 16 px is 1084/64 = 16937.5
+# milli, and a LayoutUnit pen on a quarter-px tie must not land under itself
+# (same convention as `layout_unit_ceil_q20_milli`). 20 px 21187.5 -> 21188,
+# 24 px 25421.875 -> 25422, 13 px 13765.625 -> 13766.
+# reason: font size in whole px; result in milli CSS px.
+# @allow(primitive_api)
+pub fn summary_marker_inline_milli_k1(font_size: i32) -> i64:
+    val device_64 = (summary_marker_symbol_64(font_size) + font_size * 4 * 64 / 10) as i64
+    (device_64 * 1000 + 63) / 64
+
 fn _lay_flex_item_max_content_width_inner(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, i: i32) -> i32:
     if styles[i].display == "table" and styles[i].width_px <= 0:
         return _table_shrink_to_fit_max_content_width(nodes, styles, child_index, i)
@@ -1158,7 +1188,8 @@ fn _lay_flex_item_max_content_width_inner(nodes: [HNode], styles: [Style], child
             val spaced_ceil = layout_unit_ceil_milli(spaced_exact)
             val spaced_px = ((spaced_ceil + 500) / 1000) as i32
             return spaced_px + styles[i].pad_l + styles[i].pad_r + styles[i].border_l + styles[i].border_r
-    var inline_run = 0
+    val is_summary_marker = nodes[i].is_details_summary and styles[i].display == "list-item"
+    var inline_run = if is_summary_marker: summary_marker_inline_width(styles[i].font_size) else: 0
     var widest = 0
     # A row flex container lays its items side by side: its max-content is
     # their sum (outer widths plus column gaps), not the widest one.
@@ -1389,7 +1420,8 @@ pub fn inline_line_exact_milli(nodes: [HNode], styles: [Style], child_index: Htm
     val walked = _inline_line_exact_walk(nodes, styles, child_index, i, [0, 0, 0, 0])
     if walked[2] <= 0:
         return -1
-    if walked[0] < 0: 0 else: walked[0]
+    val marker_milli: i64 = if nodes[i].is_details_summary and styles[i].display == "list-item": summary_marker_inline_milli_k1(styles[i].font_size) else: 0
+    if walked[0] < 0: marker_milli else: walked[0] + marker_milli
 
 # reason: node index into the layout tables, edge flags, and milli-px width matching inline_line_exact_milli
 # @allow(primitive_api)

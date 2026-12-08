@@ -193,3 +193,15 @@ SimpleOS compositor, desktop shell), so product windows are reduced to one
 frame per frame, not bounded. The hosted compositor passes frames on to
 images, nested frames and the composition, so a sole holder is not proven
 there. The 307 KB per frame left is per-frame session and Draw IR work.
+
+## 2026-12-08: one-shot font-owner reuse (`work/goal-fix-p2-open-5-20261208`)
+
+- `src/lib/gc_async_mut/ui/gui_content_renderer.spl`: added `_gui_spare_fonts`
+  (`_gui_adopt_spare_fonts`, `_gui_park_spare_fonts`, `gui_content_has_spare_font_owner`)
+  so `gui_session_content_frame_on_backend` (used by `gui_session_content_frame_selected`)
+  and `_gui_content_target_evict` / `gui_session_content_frame` reuse the healthy
+  `Engine2DFontOwner` across one-shot CPU renders instead of rebuilding the
+  `FontRenderer` face and glyph atlas on every frame.
+- Verified (`--mode=interpreter`): `gui_content_oneshot_font_reuse_spec.spl` 1/1 PASS,
+  `gui_content_renderer_spec.spl` 7/7 PASS.
+- Status remains `OPEN`: seed JIT stages S3/S5 (~1 MB/frame residue in dead structs/session/Draw IR) and 50-frame JIT RSS probe verification remain pending.

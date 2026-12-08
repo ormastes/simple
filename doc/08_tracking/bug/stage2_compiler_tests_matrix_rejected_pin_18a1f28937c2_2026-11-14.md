@@ -1,6 +1,7 @@
 # Stage 2 compiler-test matrix rejected on pin 18a1f28937c2 (Windows GNU)
 
-Date: 2026-11-14 · Severity: P1 · Status: open
+Date: 2026-11-14 · Severity: P1
+Status: wait-verify (2026-12-08 ARM64 audit: unit specs + admit-lane selftest PASS; rebuilt Windows Stage 2 matrix verification pending)
 
 Evidence root (V): `<lane>/build/bootstrap/pinned-src/pinned-18a1f28937c2/
 .simple/storage/build/bootstrap/stage2-compiler-tests/x86_64-pc-windows-gnu`
@@ -69,3 +70,13 @@ when the matrix rejects again; then resume Stage 3 the same way.
   `2/2` pass, `begin_module_detaches_module_owners_spec.spl` `7/7` pass).
 - Shard `doc/08_tracking/bug/db/stage2_compiler_tests_matrix_rejected_pin_18a1f28937c2_2026-11-14.sdn`
   set to `fix-implemented-verification-pending` pending rebuilt Stage 2 matrix verification.
+
+## 2026-12-08 ARM64 Audit (`A1-V7`)
+
+- **Disposition:** `wait-verify` (gated on rebuilt `x86_64-pc-windows-gnu` Stage 2 compiler-test matrix run).
+- Confirmed both pin `18a1f28937c2` blockers and `scripts/bootstrap/admit-built-stage2-compiler-tests.shs:58` `.exe` handling at tip.
+- `test/01_unit/compiler/held_verify/stage2_matrix_noop_and_parse_shard_spec.spl`: `6 total, 6 passed, 0 failed` (`EXIT=0`).
+- `test/01_unit/compiler/held_verify/struct_dict_key_and_hir_scope_reset_spec.spl`: `3 total, 3 passed, 0 failed` (`EXIT=0`).
+- `test/01_unit/compiler/driver/native_noop_windows_exe_output_spec.spl`: `2 total, 2 passed, 0 failed` (`EXIT=0`).
+- `test/01_unit/compiler/hir/hir_lowering/begin_module_detaches_module_owners_spec.spl`: `7 total, 7 passed, 0 failed` (`EXIT=0`).
+- `sh scripts/check/admit-stage2-compiler-tests-lane-test.shs`: `PASS — 21 admit-lane case(s) checked`.

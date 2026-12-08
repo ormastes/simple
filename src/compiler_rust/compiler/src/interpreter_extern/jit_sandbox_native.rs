@@ -258,7 +258,7 @@ const LANGUAGE_RUNTIME: &[&str] = &[
     "rt_dict_entries", "rt_dict_free", "rt_dict_get", "rt_dict_get_i64_raw", "rt_dict_insert", "rt_dict_keys",
     "rt_dict_len", "rt_dict_new", "rt_dict_remove", "rt_dict_set", "rt_dict_set_i64_raw", "rt_dict_values",
     "rt_enum_check_discriminant", "rt_enum_check_variant", "rt_enum_discriminant", "rt_enum_id", "rt_enum_new",
-    "rt_enum_new_none", "rt_enum_payload", "rt_enum_register_name", "rt_find", "rt_for_iterable", "rt_hash_text",
+    "rt_enum_new_none", "rt_enum_payload", "rt_enum_register_name", "rt_enum_register_renderer", "rt_find", "rt_for_iterable", "rt_hash_text",
     "rt_i64_to_hex", "rt_index_get", "rt_index_set", "rt_is_none", "rt_is_present", "rt_is_some", "rt_len", "rt_map",
     "rt_math_abs", "rt_math_acos", "rt_math_asin", "rt_math_atan", "rt_math_atan2", "rt_math_cbrt", "rt_math_ceil",
     "rt_math_clamp", "rt_math_cos", "rt_math_cosh", "rt_math_exp", "rt_math_floor", "rt_math_fma", "rt_math_gcd",

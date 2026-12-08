@@ -45,3 +45,17 @@ the runner's `Error:` line with the producer stderr file in `TMPDIR`.
   - `test/01_unit/app/mcp/ctx_capture_truncation_spec.spl`: `4 passed, 0 failed`.
   - `test/01_unit/lib/nogc_sync_mut/io/resource_scope_failed_child_diagnostics_spec.spl`: `1 passed, 1 failed` (tail dropped by `runtime_process_owned.c`).
   - `test/01_unit/lib/nogc_sync_mut/io/resource_scope_child_spawn_spec.spl`: `10 passed, 2 failed` (`mawk` 8192-byte `sprintf` limit skips `MemoryMax` overrun).
+
+## 2026-12-08 Pure-Simple Fix & ARM64 Audit (`A1-V7`)
+
+- **Disposition:** `open` (pure-Simple truncation and spec issues fixed below; Linux C `src/runtime/runtime_process_owned.c:824-836` `owned_async_capture_one` head-only capture still requires a C runtime fix and binary rebuild).
+- **Pure-Simple fixes landed:**
+  - `src/lib/nogc_sync_mut/test_runner/test_runner_execute.spl:906-912` (exported in `nogc_sync_mut` and `nogc_async_mut`): `bounded_native_compile_output` changed from head-only `output[0:4096]` to head+tail (`2048` head + truncation marker + `2048` tail) so MIR/linker errors at the end of >4096-char producer logs are not dropped.
+  - `test/01_unit/app/test/coverage_wrapper_fail_closed_spec.spl`: added unit test asserting `bounded_native_compile_output` preserves tail linker error past 4096 chars.
+  - `test/01_unit/lib/nogc_sync_mut/io/resource_scope_child_spawn_spec.spl`: replaced `mawk`-capped `sprintf("%200000000s","")` with portable `awk` string doubling and checked `result.process.usage.signal.value`.
+- **Specs on ARM64 Linux (`bin/local/simple --mode=interpreter`):**
+  - `test/01_unit/lib/nogc_sync_mut/io/resource_scope_child_spawn_spec.spl`: `12 total, 12 passed, 0 failed` (`EXIT=0`).
+  - `test/01_unit/app/test/coverage_wrapper_fail_closed_spec.spl`: `19 total, 19 passed, 0 failed` (`EXIT=0`).
+  - `test/01_unit/app/buildrunner/portable_process_hal_spec.spl`: `2 total, 2 passed, 0 failed` (`EXIT=0`).
+  - `test/01_unit/app/mcp/ctx_capture_truncation_spec.spl`: `4 total, 4 passed, 0 failed` (`EXIT=0`).
+  - `test/01_unit/lib/nogc_sync_mut/io/resource_scope_failed_child_diagnostics_spec.spl`: `2 total, 1 passed, 1 failed` (`EXIT=1`, tail still dropped by prebuilt seed's C `runtime_process_owned.c`).

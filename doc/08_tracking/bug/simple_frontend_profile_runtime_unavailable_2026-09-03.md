@@ -47,3 +47,8 @@ Concurs with the record's own required resolution: this needs a producer-authent
 - `src/app/optimize/main.spl` remains present; the required resolution (self-hosted runtime executing tiny fixture + optimizer without Rust-seed fallback) remains owned by the self-host/deploy lane.
 
 Shard `doc/08_tracking/bug/db/simple_frontend_profile_runtime_unavailable_2026-09-03.sdn` created (`status = open`, `updated_at = 2026-11-29`).
+
+
+## 2026-12-08 — ARM64 Linux P3 audit (a3-6)
+
+- Confirmed on ARM64 Linux (`thor`): `bin/release/` is absent in this worktree and `bin/local/simple` is the Rust bootstrap seed (`Simple Language v1.0.0-rc.1`, `f900ca27a82`), not an admitted self-hosted release binary with frontend phase counters. Stays `open`.
