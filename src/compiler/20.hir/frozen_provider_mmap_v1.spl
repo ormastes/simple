@@ -1,18 +1,34 @@
 # Persistent MAP_SHARED File-View Adapter for Frozen Provider Tables (Carbon Phase 4->2).
 #
 # Design: doc/05_design/compiler/memory/carbon_compiler_runner_memory_design_v1.md §3, §4
+# Design: doc/05_design/compiler/memory/carbon_cross_process_ir_cache_sharing_design_v1.md §1.2
 #
-# Connects `FrozenProviderArtifactV1` (`FPT1`) storage artifacts to persistent
-# read-only `MAP_SHARED` file views (`PersistentMappedFileViewV1`) through an
-# injectable `FrozenProviderMmapPortV1`. Validates minimum `FPT1` framing size
-# (`52` header + `64` trailer = `116` bytes) and little-endian `"FPT1"` magic
-# (`0x31545046` = `827609158`) fail-closed before exposing bounded slice reads.
+# Connects `FrozenProviderArtifactV1` (`FPT1` and `FPT2`) storage artifacts to
+# persistent read-only `MAP_SHARED` file views (`PersistentMappedFileViewV1`)
+# through an injectable `FrozenProviderMmapPortV1`. Validates `FPT1` (`116` min
+# bytes, `"FPT1"`) and `FPT2` (`128`-byte 64B-aligned header + `64`-byte SHA-256
+# trailer, `"FPT2"`) fail-closed before exposing bounded slice/u32/u64/utf8 reads.
 
+use std.common.binary_io.{bytes_read_le_at}
+use std.common.crypto.sha256.{Sha256StreamV1, sha256_stream_v1_new}
+use std.common.text_bytes.{bytes_to_text, utf8_bytes_valid}
 use std.nogc_sync_mut.io.read_only_file_view.{
     PersistentMappedFileViewV1, ReadOnlyFileViewErrorV1}
 
 pub val FPT1_MAGIC_U32_LE_V1: i64 = 827609158   # "FPT1" LE = 0x31545046
 pub val FPT1_MIN_BACKING_BYTES_V1: i64 = 116     # 52B header + 64B SHA-256 trailer
+
+pub val FPT2_MAGIC_U32_LE_V1: i64 = 844386374   # "FPT2" LE = 0x32545046
+pub val FPT2_VERSION_V1: i64 = 2
+pub val FPT2_LAYOUT_TAG_V1: i64 = 33817090       # 0x02040202
+pub val FPT2_HEADER_BYTES_V1: i64 = 128          # 80B header + 48B zero pad
+pub val FPT2_MOD_DIR_ENTRY_BYTES_V1: i64 = 40
+pub val FPT2_DECL_ROW_BYTES_V1: i64 = 64
+pub val FPT2_TYPE_RECORD_BYTES_V1: i64 = 24
+pub val FPT2_LAYOUT_RECORD_BYTES_V1: i64 = 24
+pub val FPT2_TRAILER_DIGEST_BYTES_V1: i64 = 64
+pub val FPT2_MIN_BACKING_BYTES_V1: i64 = 192     # 128B header + 64B SHA-256 trailer
+pub val FPT2_MAX_BACKING_BYTES_V1: i64 = 268435456  # 256 MiB
 
 pub struct FrozenProviderMmapPortV1:
     open_fn: fn(text, text) -> Result<PersistentMappedFileViewV1, ReadOnlyFileViewErrorV1>
@@ -20,8 +36,10 @@ pub struct FrozenProviderMmapPortV1:
     read_u32_le_fn: fn(PersistentMappedFileViewV1, u64) -> Result<i64, ReadOnlyFileViewErrorV1>
     read_slice_fn: fn(PersistentMappedFileViewV1, u64, u64) -> Result<[u8], ReadOnlyFileViewErrorV1>
     close_fn: fn(PersistentMappedFileViewV1) -> bool
+    read_u64_le_fn: fn(PersistentMappedFileViewV1, u64) -> Result<i64, ReadOnlyFileViewErrorV1>
+    read_utf8_fn: fn(PersistentMappedFileViewV1, u64, u64) -> Result<text, ReadOnlyFileViewErrorV1>
 
-# reason: mapped provider generation descriptor carries generation, size, and boolean state
+# reason: mapped provider generation descriptor carries generation, size, format version, section offsets, and boolean state
 @allow(primitive_api)
 pub struct FrozenProviderMappedHandleV1:
     provider_id: text
@@ -32,6 +50,22 @@ pub struct FrozenProviderMappedHandleV1:
     mapped_size: i64
     magic_valid: bool
     open: bool
+    format_version: i64 = 1
+    module_count: i64 = 0
+    decl_row_count: i64 = 0
+    mod_dir_off: i64 = 0
+    mod_dir_len: i64 = 0
+    decl_table_off: i64 = 0
+    decl_table_len: i64 = 0
+    type_arena_off: i64 = 0
+    type_arena_len: i64 = 0
+    layout_arena_off: i64 = 0
+    layout_arena_len: i64 = 0
+    str_pool_off: i64 = 0
+    str_pool_len: i64 = 0
+    body_section_off: i64 = 0
+    body_section_len: i64 = 0
+    payload_end: i64 = 0
 
 # reason: attach outcome carries ok boolean with fail-closed mapped handle
 @allow(primitive_api)
@@ -64,8 +98,64 @@ fn _fpm_closed_handle(
         view: _fpm_empty_view(),
         mapped_size: 0,
         magic_valid: false,
-        open: false
+        open: false,
+        format_version: 1,
+        module_count: 0,
+        decl_row_count: 0,
+        mod_dir_off: 0,
+        mod_dir_len: 0,
+        decl_table_off: 0,
+        decl_table_len: 0,
+        type_arena_off: 0,
+        type_arena_len: 0,
+        layout_arena_off: 0,
+        layout_arena_len: 0,
+        str_pool_off: 0,
+        str_pool_len: 0,
+        body_section_off: 0,
+        body_section_len: 0,
+        payload_end: 0
     )
+
+fn _fpm_hex64_valid(hex: text) -> bool:
+    if hex.byte_len() != 64:
+        return false
+    var i = 0
+    while i < 64:
+        val c = hex.byte_at(i) as i64
+        if not ((c >= 48 and c <= 57) or (c >= 97 and c <= 102)):
+            return false
+        i = i + 1
+    true
+
+fn _fpm_fallback_read_u64_le(
+    read_slice_fn: fn(PersistentMappedFileViewV1, u64, u64) -> Result<[u8], ReadOnlyFileViewErrorV1>,
+    view: PersistentMappedFileViewV1,
+    offset: u64
+) -> Result<i64, ReadOnlyFileViewErrorV1>:
+    match read_slice_fn(view, offset, 8u64):
+        case Err(e): Err(e)
+        case Ok(bytes):
+            if bytes.len() != 8:
+                return Err(ReadOnlyFileViewErrorV1.short_read)
+            Ok(bytes_read_le_at(bytes, 0, 8) as i64)
+
+fn _fpm_fallback_read_utf8(
+    read_slice_fn: fn(PersistentMappedFileViewV1, u64, u64) -> Result<[u8], ReadOnlyFileViewErrorV1>,
+    view: PersistentMappedFileViewV1,
+    offset: u64,
+    length: u64
+) -> Result<text, ReadOnlyFileViewErrorV1>:
+    if length == 0u64:
+        return Ok("")
+    match read_slice_fn(view, offset, length):
+        case Err(e): Err(e)
+        case Ok(bytes):
+            if bytes.len().to_u64() != length:
+                return Err(ReadOnlyFileViewErrorV1.short_read)
+            if not utf8_bytes_valid(bytes):
+                return Err(ReadOnlyFileViewErrorV1.invalid_range)
+            Ok(bytes_to_text(bytes))
 
 pub fn frozen_provider_mmap_port_custom_v1(
     open_fn: fn(text, text) -> Result<PersistentMappedFileViewV1, ReadOnlyFileViewErrorV1>,
@@ -79,8 +169,161 @@ pub fn frozen_provider_mmap_port_custom_v1(
         size_fn: size_fn,
         read_u32_le_fn: read_u32_le_fn,
         read_slice_fn: read_slice_fn,
-        close_fn: close_fn
+        close_fn: close_fn,
+        read_u64_le_fn: \view, offset: _fpm_fallback_read_u64_le(read_slice_fn, view, offset),
+        read_utf8_fn: \view, offset, length: _fpm_fallback_read_utf8(read_slice_fn, view, offset, length)
     )
+
+pub fn frozen_provider_mmap_port_custom_v2(
+    open_fn: fn(text, text) -> Result<PersistentMappedFileViewV1, ReadOnlyFileViewErrorV1>,
+    size_fn: fn(PersistentMappedFileViewV1) -> i64,
+    read_u32_le_fn: fn(PersistentMappedFileViewV1, u64) -> Result<i64, ReadOnlyFileViewErrorV1>,
+    read_slice_fn: fn(PersistentMappedFileViewV1, u64, u64) -> Result<[u8], ReadOnlyFileViewErrorV1>,
+    close_fn: fn(PersistentMappedFileViewV1) -> bool,
+    read_u64_le_fn: fn(PersistentMappedFileViewV1, u64) -> Result<i64, ReadOnlyFileViewErrorV1>,
+    read_utf8_fn: fn(PersistentMappedFileViewV1, u64, u64) -> Result<text, ReadOnlyFileViewErrorV1>
+) -> FrozenProviderMmapPortV1:
+    FrozenProviderMmapPortV1(
+        open_fn: open_fn,
+        size_fn: size_fn,
+        read_u32_le_fn: read_u32_le_fn,
+        read_slice_fn: read_slice_fn,
+        close_fn: close_fn,
+        read_u64_le_fn: read_u64_le_fn,
+        read_utf8_fn: read_utf8_fn
+    )
+
+# Validate a 128-byte 64B-aligned FPT2 header buffer against total backing size.
+# reason: total_size is an explicit backing byte count for fail-closed header validation
+@allow(primitive_api)
+pub fn frozen_provider_mmap_parse_fpt2_header_v1(
+    hdr: [u8],
+    total_size: i64
+) -> Result<FrozenProviderMappedHandleV1, text>:
+    if total_size < FPT2_MIN_BACKING_BYTES_V1 or total_size > FPT2_MAX_BACKING_BYTES_V1 or hdr.len() < FPT2_HEADER_BYTES_V1:
+        return Err("truncated-or-out-of-bounds")
+    if not (hdr[0].to_i64() == 0x46 and hdr[1].to_i64() == 0x50 and
+            hdr[2].to_i64() == 0x54 and hdr[3].to_i64() == 0x32):
+        return Err("fpt2-bad-magic")
+    val version = bytes_read_le_at(hdr, 4, 4) as i64
+    val layout_tag = bytes_read_le_at(hdr, 8, 4) as i64
+    val module_count = bytes_read_le_at(hdr, 12, 4) as i64
+    val decl_row_count = bytes_read_le_at(hdr, 16, 4) as i64
+    val hdr_generation = bytes_read_le_at(hdr, 20, 4) as i64
+    val mod_dir_off = bytes_read_le_at(hdr, 24, 4) as i64
+    val mod_dir_len = bytes_read_le_at(hdr, 28, 4) as i64
+    val decl_table_off = bytes_read_le_at(hdr, 32, 4) as i64
+    val decl_table_len = bytes_read_le_at(hdr, 36, 4) as i64
+    val type_arena_off = bytes_read_le_at(hdr, 40, 4) as i64
+    val type_arena_len = bytes_read_le_at(hdr, 44, 4) as i64
+    val layout_arena_off = bytes_read_le_at(hdr, 48, 4) as i64
+    val layout_arena_len = bytes_read_le_at(hdr, 52, 4) as i64
+    val str_pool_off = bytes_read_le_at(hdr, 56, 4) as i64
+    val str_pool_len = bytes_read_le_at(hdr, 60, 4) as i64
+    val body_section_off = bytes_read_le_at(hdr, 64, 4) as i64
+    val body_section_len = bytes_read_le_at(hdr, 68, 4) as i64
+    val payload_end = bytes_read_le_at(hdr, 72, 4) as i64
+    val reserved_pad = bytes_read_le_at(hdr, 76, 4) as i64
+    if version != FPT2_VERSION_V1 or layout_tag != FPT2_LAYOUT_TAG_V1 or reserved_pad != 0:
+        return Err("fpt2-bad-header")
+    var zi = 80
+    while zi < 128:
+        if hdr[zi] != 0u8:
+            return Err("fpt2-bad-header")
+        zi = zi + 1
+    if hdr_generation <= 0 or module_count < 0 or decl_row_count < 0:
+        return Err("fpt2-bad-header")
+    if (mod_dir_off % 64 != 0 or decl_table_off % 64 != 0 or
+            type_arena_off % 64 != 0 or layout_arena_off % 64 != 0 or
+            str_pool_off % 64 != 0 or body_section_off % 64 != 0):
+        return Err("fpt2-bad-alignment")
+    if (mod_dir_len != module_count * FPT2_MOD_DIR_ENTRY_BYTES_V1 or
+            decl_table_len != decl_row_count * FPT2_DECL_ROW_BYTES_V1 or
+            type_arena_len % FPT2_TYPE_RECORD_BYTES_V1 != 0 or
+            layout_arena_len % FPT2_LAYOUT_RECORD_BYTES_V1 != 0):
+        return Err("truncated-or-out-of-bounds")
+    if (mod_dir_off < FPT2_HEADER_BYTES_V1 or
+            mod_dir_off + mod_dir_len > decl_table_off or
+            decl_table_off + decl_table_len > type_arena_off or
+            type_arena_off + type_arena_len > layout_arena_off or
+            layout_arena_off + layout_arena_len > str_pool_off or
+            str_pool_off + str_pool_len > body_section_off or
+            body_section_off + body_section_len != payload_end or
+            payload_end + FPT2_TRAILER_DIGEST_BYTES_V1 != total_size):
+        return Err("truncated-or-out-of-bounds")
+    Ok(FrozenProviderMappedHandleV1(
+        provider_id: "",
+        generation: hdr_generation,
+        content_digest: "",
+        backing_path: "",
+        view: _fpm_empty_view(),
+        mapped_size: total_size,
+        magic_valid: true,
+        open: false,
+        format_version: FPT2_VERSION_V1,
+        module_count: module_count,
+        decl_row_count: decl_row_count,
+        mod_dir_off: mod_dir_off,
+        mod_dir_len: mod_dir_len,
+        decl_table_off: decl_table_off,
+        decl_table_len: decl_table_len,
+        type_arena_off: type_arena_off,
+        type_arena_len: type_arena_len,
+        layout_arena_off: layout_arena_off,
+        layout_arena_len: layout_arena_len,
+        str_pool_off: str_pool_off,
+        str_pool_len: str_pool_len,
+        body_section_off: body_section_off,
+        body_section_len: body_section_len,
+        payload_end: payload_end
+    ))
+
+fn _fpm_attach_fpt2(
+    port: FrozenProviderMmapPortV1,
+    view: PersistentMappedFileViewV1,
+    sz: i64,
+    rel_path: text,
+    provider_id: text,
+    generation: i64,
+    content_digest: text
+) -> FrozenProviderMmapAttachResultV1:
+    val empty = _fpm_closed_handle(provider_id, generation, content_digest, rel_path)
+    if sz < FPT2_MIN_BACKING_BYTES_V1 or sz > FPT2_MAX_BACKING_BYTES_V1:
+        _ = (port.close_fn)(view)
+        return FrozenProviderMmapAttachResultV1(ok: false, error: "truncated-or-out-of-bounds", handle: empty)
+    val hdr_res = (port.read_slice_fn)(view, 0u64, FPT2_HEADER_BYTES_V1.to_u64())
+    match hdr_res:
+        case Err(_):
+            _ = (port.close_fn)(view)
+            return FrozenProviderMmapAttachResultV1(ok: false, error: "truncated-or-out-of-bounds", handle: empty)
+        case Ok(hdr):
+            val parsed_res = frozen_provider_mmap_parse_fpt2_header_v1(hdr, sz)
+            if parsed_res.is_err():
+                _ = (port.close_fn)(view)
+                return FrozenProviderMmapAttachResultV1(ok: false, error: parsed_res.unwrap_err(), handle: empty)
+            var parsed_h = parsed_res.unwrap()
+            if parsed_h.generation != generation:
+                _ = (port.close_fn)(view)
+                return FrozenProviderMmapAttachResultV1(ok: false, error: "fpt2-generation-mismatch", handle: empty)
+            val trailer_res = (port.read_utf8_fn)(view, parsed_h.payload_end.to_u64(), FPT2_TRAILER_DIGEST_BYTES_V1.to_u64())
+            match trailer_res:
+                case Err(_):
+                    _ = (port.close_fn)(view)
+                    return FrozenProviderMmapAttachResultV1(ok: false, error: "fpt2-bad-trailer", handle: empty)
+                case Ok(trailer_hex):
+                    if not _fpm_hex64_valid(trailer_hex):
+                        _ = (port.close_fn)(view)
+                        return FrozenProviderMmapAttachResultV1(ok: false, error: "fpt2-bad-trailer", handle: empty)
+                    if content_digest != "" and trailer_hex != content_digest:
+                        _ = (port.close_fn)(view)
+                        return FrozenProviderMmapAttachResultV1(ok: false, error: "fpt2-content-digest-mismatch", handle: empty)
+                    val resolved_digest = if content_digest != "": content_digest else: trailer_hex
+                    parsed_h.provider_id = provider_id
+                    parsed_h.content_digest = resolved_digest
+                    parsed_h.backing_path = rel_path
+                    parsed_h.view = view
+                    parsed_h.open = true
+                    return FrozenProviderMmapAttachResultV1(ok: true, error: "", handle: parsed_h)
 
 # reason: integer generation parameter accompanies provider identity for persistent mmap attach
 @allow(primitive_api)
@@ -110,6 +353,8 @@ pub fn frozen_provider_mmap_attach_v1(
                     _ = (port.close_fn)(view)
                     return FrozenProviderMmapAttachResultV1(ok: false, error: "fpt1-magic-read-failed", handle: empty)
                 case Ok(magic_val):
+                    if magic_val == FPT2_MAGIC_U32_LE_V1:
+                        return _fpm_attach_fpt2(port, view, sz, rel_path, provider_id, generation, content_digest)
                     if magic_val != FPT1_MAGIC_U32_LE_V1:
                         _ = (port.close_fn)(view)
                         return FrozenProviderMmapAttachResultV1(ok: false, error: "fpt1-bad-magic", handle: empty)
@@ -121,11 +366,23 @@ pub fn frozen_provider_mmap_attach_v1(
                         view: view,
                         mapped_size: sz,
                         magic_valid: true,
-                        open: true
+                        open: true,
+                        format_version: 1
                     )
                     return FrozenProviderMmapAttachResultV1(ok: true, error: "", handle: handle)
 
-# reason: byte offset and length range arguments for bounded read from mapped FPT1 view
+fn _fpm_check_bounds(handle: FrozenProviderMappedHandleV1, offset: u64, length: u64) -> text:
+    if not handle.open or not handle.magic_valid:
+        return "handle-closed-or-invalid"
+    if handle.mapped_size <= 0:
+        return "empty-mapping"
+    val off_i64 = offset.to_i64()
+    val len_i64 = length.to_i64()
+    if off_i64 < 0 or len_i64 < 0 or off_i64 > handle.mapped_size or (handle.mapped_size - off_i64) < len_i64:
+        return "slice-out-of-bounds"
+    ""
+
+# reason: byte offset and length range arguments for bounded read from mapped FPT1/FPT2 view
 @allow(primitive_api)
 pub fn frozen_provider_mmap_read_slice_v1(
     port: FrozenProviderMmapPortV1,
@@ -133,14 +390,11 @@ pub fn frozen_provider_mmap_read_slice_v1(
     offset: u64,
     length: u64
 ) -> FrozenProviderMmapSliceResultV1:
-    if not handle.open or not handle.magic_valid:
-        return FrozenProviderMmapSliceResultV1(ok: false, error: "handle-closed-or-invalid", bytes: [])
-    if handle.mapped_size <= 0:
-        return FrozenProviderMmapSliceResultV1(ok: false, error: "empty-mapping", bytes: [])
-    val off_i64 = offset.to_i64()
-    val len_i64 = length.to_i64()
-    if off_i64 < 0 or len_i64 < 0 or off_i64 > handle.mapped_size or (handle.mapped_size - off_i64) < len_i64:
-        return FrozenProviderMmapSliceResultV1(ok: false, error: "slice-out-of-bounds", bytes: [])
+    val bounds_err = _fpm_check_bounds(handle, offset, length)
+    if bounds_err != "":
+        return FrozenProviderMmapSliceResultV1(ok: false, error: bounds_err, bytes: [])
+    if length == 0u64:
+        return FrozenProviderMmapSliceResultV1(ok: true, error: "", bytes: [])
     val slice_res = (port.read_slice_fn)(handle.view, offset, length)
     match slice_res:
         case Err(_):
@@ -149,6 +403,84 @@ pub fn frozen_provider_mmap_read_slice_v1(
             if bytes.len().to_u64() != length:
                 return FrozenProviderMmapSliceResultV1(ok: false, error: "mmap-short-read", bytes: [])
             return FrozenProviderMmapSliceResultV1(ok: true, error: "", bytes: bytes)
+
+# reason: byte offset for bounded little-endian u32 read from mapped FPT1/FPT2 view
+@allow(primitive_api)
+pub fn frozen_provider_mmap_read_u32_le_v1(
+    port: FrozenProviderMmapPortV1,
+    handle: FrozenProviderMappedHandleV1,
+    offset: u64
+) -> Result<i64, text>:
+    val bounds_err = _fpm_check_bounds(handle, offset, 4u64)
+    if bounds_err != "":
+        return Err(bounds_err)
+    match (port.read_u32_le_fn)(handle.view, offset):
+        case Ok(v): Ok(v)
+        case Err(_): Err("mmap-u32-read-failed")
+
+# reason: byte offset for bounded little-endian u64 read from mapped FPT1/FPT2 view
+@allow(primitive_api)
+pub fn frozen_provider_mmap_read_u64_le_v1(
+    port: FrozenProviderMmapPortV1,
+    handle: FrozenProviderMappedHandleV1,
+    offset: u64
+) -> Result<i64, text>:
+    val bounds_err = _fpm_check_bounds(handle, offset, 8u64)
+    if bounds_err != "":
+        return Err(bounds_err)
+    match (port.read_u64_le_fn)(handle.view, offset):
+        case Ok(v): Ok(v)
+        case Err(_): Err("mmap-u64-read-failed")
+
+# reason: byte offset and length for bounded direct UTF-8 read from mapped FPT1/FPT2 view
+@allow(primitive_api)
+pub fn frozen_provider_mmap_read_utf8_v1(
+    port: FrozenProviderMmapPortV1,
+    handle: FrozenProviderMappedHandleV1,
+    offset: u64,
+    length: u64
+) -> Result<text, text>:
+    val bounds_err = _fpm_check_bounds(handle, offset, length)
+    if bounds_err != "":
+        return Err(bounds_err)
+    if length == 0u64:
+        return Ok("")
+    match (port.read_utf8_fn)(handle.view, offset, length):
+        case Ok(s): Ok(s)
+        case Err(_): Err("invalid-utf8-span")
+
+pub fn frozen_provider_mmap_verify_fpt2_trailer_v1(
+    port: FrozenProviderMmapPortV1,
+    handle: FrozenProviderMappedHandleV1
+) -> Result<text, text>:
+    if not handle.open or not handle.magic_valid or handle.format_version != FPT2_VERSION_V1:
+        return Err("handle-closed-or-not-fpt2")
+    if handle.payload_end < FPT2_HEADER_BYTES_V1 or handle.payload_end + FPT2_TRAILER_DIGEST_BYTES_V1 != handle.mapped_size:
+        return Err("truncated-or-out-of-bounds")
+    val trailer_res = frozen_provider_mmap_read_utf8_v1(port, handle, handle.payload_end.to_u64(), FPT2_TRAILER_DIGEST_BYTES_V1.to_u64())
+    if trailer_res.is_err():
+        return Err("fpt2-bad-trailer")
+    val claimed = trailer_res.unwrap()
+    if not _fpm_hex64_valid(claimed):
+        return Err("fpt2-bad-trailer")
+    var stream: Sha256StreamV1 = sha256_stream_v1_new()
+    var pos: i64 = 0
+    val chunk_size: i64 = 65536
+    while pos < handle.payload_end:
+        val rem = handle.payload_end - pos
+        val take = if rem < chunk_size: rem else: chunk_size
+        val rd = frozen_provider_mmap_read_slice_v1(port, handle, pos.to_u64(), take.to_u64())
+        if not rd.ok:
+            return Err(rd.error)
+        if not stream.update(rd.bytes):
+            return Err("fpt2-sha256-stream-failed")
+        pos = pos + take
+    match stream.finish_hex():
+        case None: Err("fpt2-sha256-finish-failed")
+        case Some(actual):
+            if actual != claimed:
+                return Err("content-digest-mismatch")
+            Ok(actual)
 
 pub fn frozen_provider_mmap_detach_v1(
     port: FrozenProviderMmapPortV1,
@@ -164,7 +496,23 @@ pub fn frozen_provider_mmap_detach_v1(
         view: _fpm_empty_view(),
         mapped_size: handle.mapped_size,
         magic_valid: handle.magic_valid,
-        open: false
+        open: false,
+        format_version: handle.format_version,
+        module_count: handle.module_count,
+        decl_row_count: handle.decl_row_count,
+        mod_dir_off: handle.mod_dir_off,
+        mod_dir_len: handle.mod_dir_len,
+        decl_table_off: handle.decl_table_off,
+        decl_table_len: handle.decl_table_len,
+        type_arena_off: handle.type_arena_off,
+        type_arena_len: handle.type_arena_len,
+        layout_arena_off: handle.layout_arena_off,
+        layout_arena_len: handle.layout_arena_len,
+        str_pool_off: handle.str_pool_off,
+        str_pool_len: handle.str_pool_len,
+        body_section_off: handle.body_section_off,
+        body_section_len: handle.body_section_len,
+        payload_end: handle.payload_end
     )
 
 pub fn frozen_provider_mmap_stats_sdn_v1(handle: FrozenProviderMappedHandleV1) -> text:
@@ -172,16 +520,26 @@ pub fn frozen_provider_mmap_stats_sdn_v1(handle: FrozenProviderMappedHandleV1) -
         "frozen_provider_mmap:",
         "  provider_id: \"{handle.provider_id}\"",
         "  generation: {handle.generation}",
+        "  format_version: {handle.format_version}",
         "  backing_path: \"{handle.backing_path}\"",
         "  mapped_size: {handle.mapped_size}",
+        "  module_count: {handle.module_count}",
+        "  decl_row_count: {handle.decl_row_count}",
         "  magic_valid: {handle.magic_valid}",
         "  open: {handle.open}"
     ]
     lines.join("\n")
 
 export FPT1_MAGIC_U32_LE_V1, FPT1_MIN_BACKING_BYTES_V1
+export FPT2_MAGIC_U32_LE_V1, FPT2_VERSION_V1, FPT2_LAYOUT_TAG_V1
+export FPT2_HEADER_BYTES_V1, FPT2_MOD_DIR_ENTRY_BYTES_V1, FPT2_DECL_ROW_BYTES_V1
+export FPT2_TYPE_RECORD_BYTES_V1, FPT2_LAYOUT_RECORD_BYTES_V1
+export FPT2_TRAILER_DIGEST_BYTES_V1, FPT2_MIN_BACKING_BYTES_V1, FPT2_MAX_BACKING_BYTES_V1
 export FrozenProviderMmapPortV1, FrozenProviderMappedHandleV1
 export FrozenProviderMmapAttachResultV1, FrozenProviderMmapSliceResultV1
-export frozen_provider_mmap_port_custom_v1
+export frozen_provider_mmap_port_custom_v1, frozen_provider_mmap_port_custom_v2
+export frozen_provider_mmap_parse_fpt2_header_v1
 export frozen_provider_mmap_attach_v1, frozen_provider_mmap_read_slice_v1
+export frozen_provider_mmap_read_u32_le_v1, frozen_provider_mmap_read_u64_le_v1
+export frozen_provider_mmap_read_utf8_v1, frozen_provider_mmap_verify_fpt2_trailer_v1
 export frozen_provider_mmap_detach_v1, frozen_provider_mmap_stats_sdn_v1

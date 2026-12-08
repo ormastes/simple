@@ -48,22 +48,31 @@
 # This step still encodes FROM and decodes TO the canonical line blob
 # (flat_pools_dump_all / flat_pools_restore_all); the encoder refuses (returns
 # []) unless decode(encode(lines)) reproduces its input byte for byte.
-use std.common.text_bytes.{text_to_utf8_bytes, bytes_to_text}
+use std.common.binary_io.{bytes_read_le_at}
+use std.common.binary_inspect.{hex_to_bytes}
+use std.common.text_bytes.{text_to_utf8_bytes, bytes_to_text, utf8_bytes_valid}
 use std.common.encoding.external_text.{bytes_to_text_checked}
+use std.common.crypto.sha256.{sha256_u8_hex, Sha256StreamV1, sha256_stream_v1_new}
+use std.common.hash.xxh3.{xxh3_128_hex_text}
 use std.io_runtime.{file_write_bytes, file_read_bytes, file_rename, file_delete, getpid}
-use std.nogc_sync_mut.io_runtime.{dir_create_all}
+use std.nogc_sync_mut.io_runtime.{dir_create_all, file_exists, file_size}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove}
 use compiler.frontend.core.flat_pool_codec.{flat_pool_escape, flat_pool_unescape, flat_pool_parse_i64}
 use compiler.common.cache_contract.hash_algorithm_registry_v1.{hash_algorithm_by_id_v1,
     HASH_ALGO_SHA256_V1, HASH_ALGO_XXH3_64_V1, digest_admits_identity_v1}
 use compiler.common.cache_contract.hash_algorithm_compute_v1.{hash_algorithm_name_v1,
     hash_algorithm_computable_v1, hash_algorithm_digest_v1, hash_algorithm_digest_native_v1}
-use std.nogc_async_mut.sosix.packed_blob_view.{PackedBlobView, packed_blob_map, packed_blob_unmap,
-    packed_blob_view_ok, packed_blob_u8, packed_blob_u16, packed_blob_u32, packed_blob_u64}
-use std.nogc_sync_mut.io_runtime.{file_exists, file_size}
-use std.nogc_sync_mut.io.file_ops.{file_modified_time}
+use std.nogc_sync_mut.io.read_only_file_view.{
+    PersistentMappedFileViewV1, ReadOnlyFileViewErrorV1,
+    read_only_file_view_map_ro_open_v1, read_only_file_view_map_ro_size_v1,
+    read_only_file_view_map_ro_read_slice_v1, read_only_file_view_map_ro_read_u32_le_v1,
+    read_only_file_view_map_ro_read_u64_le_v1, read_only_file_view_map_ro_read_utf8_v1,
+    read_only_file_view_map_ro_close_v1}
+use std.nogc_sync_mut.io.file_ops.{file_modified_time,
+    file_read_regular_no_follow_bounded_bytes, file_publish_noreplace_raw,
+    secure_temp_dir_raw}
 use std.nogc_sync_mut.sffi.runtime.{xxh3_128_text}
 
-extern fn rt_string_new(bytes: i64, len: i64) -> text
 extern fn rt_is_interpreter_runtime() -> bool
 
 pub val SPAB_MAGIC_V1: text = "SPLARTF1"
@@ -175,11 +184,13 @@ fn _put_le(mut out: [u8], value: i64, width: i64) -> [u8]:
 
 fn _get_le(bytes: [u8], at: i64, width: i64) -> i64:
     # Unsigned below 8 bytes; two's complement at 8.
+    if width < 8:
+        return bytes_read_le_at(bytes, at, width) as i64
     var v: i64 = 0
     var i = width - 1
     while i >= 0:
         var b = bytes[at + i] as i64
-        if width == 8 and i == 7 and b >= 128:
+        if i == 7 and b >= 128:
             b = b - 256
         v = v * 256 + b
         i = i - 1
@@ -212,18 +223,14 @@ fn _slice(bytes: [u8], at: i64, len: i64) -> [u8]:
     part
 
 fn _hex_bytes(hex: text) -> [u8]:
-    val digits = "0123456789abcdef"
-    if hex.len() % 2 != 0:
+    val blen = hex.byte_len()
+    if blen % 2 != 0:
         return []
     var out: [u8] = []
-    var i = 0
-    while i < hex.len():
-        val hi = digits.index_of(hex.char_at(i).to_lower())
-        val lo = digits.index_of(hex.char_at(i + 1).to_lower())
-        if hi < 0 or lo < 0:
-            return []
-        out.push((hi * 16 + lo) as u8)
-        i = i + 2
+    for b in hex_to_bytes(hex):
+        out.push(b.to_u8())
+    if out.len() * 2 != blen:
+        return []
     out
 
 fn _bytes_hex(bytes: [u8]) -> text:
@@ -743,48 +750,106 @@ pub fn flat_packed_encode_refs_v1(lines_blob: text, trace: [i64], refs: [SpabImp
         return _encode_refuse("roundtrip-decode-mismatch")
     out
 
-# ---- byte source: mmap view (native) or an in-memory copy ----------------------
+# ---- byte source: persistent MAP_SHARED view (native) or in-memory copy ------
 #
-# The reader runs over either a mapping (std.nogc_async_mut.sosix.packed_blob_view,
-# #4436: map once, bounds-checked loads, nothing copied but requested strings)
-# or a byte array (seed interpreter, which has no mmap, and freshly encoded
-# blobs). Every load is bounds-checked by the validator before use.
+# The reader runs over either a persistent read-only mapping
+# (`std.nogc_sync_mut.io.read_only_file_view.PersistentMappedFileViewV1`:
+# map once, bounds-checked loads, nothing copied but requested strings, zero
+# `simple_nogc_async_mut` dependency) or a byte array (seed interpreter and
+# freshly encoded blobs). `base_offset` enables zero-copy reads directly inside
+# consolidated `.spab` pack slabs (`SPABPCK1`) without copying member blobs.
 
+pub struct SpabPackPortV1:
+    open_fn: fn(text, text) -> Result<PersistentMappedFileViewV1, ReadOnlyFileViewErrorV1>
+    size_fn: fn(PersistentMappedFileViewV1) -> i64
+    read_slice_fn: fn(PersistentMappedFileViewV1, u64, u64) -> Result<[u8], ReadOnlyFileViewErrorV1>
+    read_utf8_fn: fn(PersistentMappedFileViewV1, u64, u64) -> Result<text, ReadOnlyFileViewErrorV1>
+    close_fn: fn(PersistentMappedFileViewV1) -> bool
+
+# reason: byte source view descriptor carries mapping flag, slice bounds, and ownership boolean
+@allow(primitive_api)
 pub struct SpabSourceV1:
     mapped: bool
-    view: PackedBlobView
+    view: PersistentMappedFileViewV1
     bytes: [u8]
     size: i64
+    base_offset: i64 = 0
+    owns_view: bool = true
+    port: SpabPackPortV1? = None
+
+fn _empty_ro_view() -> PersistentMappedFileViewV1:
+    PersistentMappedFileViewV1(map_handle: -1, size: 0, open: false)
 
 fn _bytes_src(bytes: [u8]) -> SpabSourceV1:
-    SpabSourceV1(mapped: false, view: PackedBlobView(addr: 0, size: 0, format_version: 0, flags: 0,
-        section_count: 0, section_table_offset: 0, error: "unmapped"),
-        bytes: bytes, size: bytes.len())
+    SpabSourceV1(mapped: false, view: _empty_ro_view(), bytes: bytes, size: bytes.len(),
+        base_offset: 0, owns_view: true)
 
 fn _le(src: SpabSourceV1, at: i64, width: i64) -> i64:
+    val off = src.base_offset + at
+    if at < 0 or width <= 0 or at + width > src.size:
+        return -1
     if not src.mapped:
-        return _get_le(src.bytes, at, width)
-    if width == 1: return packed_blob_u8(src.view, at)
-    if width == 2: return packed_blob_u16(src.view, at)
-    if width == 4: return packed_blob_u32(src.view, at)
-    packed_blob_u64(src.view, at)
+        return _get_le(src.bytes, off, width)
+    match src.port:
+        case Some(p):
+            match (p.read_slice_fn)(src.view, off.to_u64(), width.to_u64()):
+                case Ok(part):
+                    if part.len() == width:
+                        return _get_le(part, 0, width)
+                    return -1
+                case Err(_):
+                    return -1
+        case None:
+            pass_do_nothing
+    if width == 4:
+        match read_only_file_view_map_ro_read_u32_le_v1(src.view, off.to_u64()):
+            case Ok(v): return v
+            case Err(_): return -1
+    if width == 8:
+        match read_only_file_view_map_ro_read_u64_le_v1(src.view, off.to_u64()):
+            case Ok(v): return v
+            case Err(_): return -1
+    match read_only_file_view_map_ro_read_slice_v1(src.view, off.to_u64(), width.to_u64()):
+        case Ok(part):
+            if part.len() == width:
+                return _get_le(part, 0, width)
+            return -1
+        case Err(_):
+            return -1
 
 fn _sl(src: SpabSourceV1, at: i64, len: i64) -> [u8]:
+    if at < 0 or len <= 0 or at + len > src.size:
+        return []
+    val off = src.base_offset + at
     if not src.mapped:
-        return _slice(src.bytes, at, len)
-    var part: [u8] = []
-    var i = 0
-    while i < len:
-        part.push(packed_blob_u8(src.view, at + i) as u8)
-        i = i + 1
-    part
+        return _slice(src.bytes, off, len)
+    match src.port:
+        case Some(p):
+            match (p.read_slice_fn)(src.view, off.to_u64(), len.to_u64()):
+                case Ok(part): return part
+                case Err(_): return []
+        case None:
+            pass_do_nothing
+    match read_only_file_view_map_ro_read_slice_v1(src.view, off.to_u64(), len.to_u64()):
+        case Ok(part): part
+        case Err(_): []
 
 fn _txt(src: SpabSourceV1, at: i64, len: i64) -> text:
-    if len <= 0:
+    if at < 0 or len <= 0 or at + len > src.size:
         return ""
+    val off = src.base_offset + at
     if src.mapped:
-        return rt_string_new(src.view.addr + at, len)
-    bytes_to_text(_slice(src.bytes, at, len))
+        match src.port:
+            case Some(p):
+                match (p.read_utf8_fn)(src.view, off.to_u64(), len.to_u64()):
+                    case Ok(s): return s
+                    case Err(_): return ""
+            case None:
+                pass_do_nothing
+        match read_only_file_view_map_ro_read_utf8_v1(src.view, off.to_u64(), len.to_u64()):
+            case Ok(s): return s
+            case Err(_): return ""
+    bytes_to_text(_slice(src.bytes, off, len))
 
 # ---- reader -------------------------------------------------------------------
 
@@ -966,6 +1031,12 @@ pub fn flat_packed_view_src_v1(src: SpabSourceV1) -> SpabViewV1:
 # the sealed one, and every structural/bounds check below still runs.
 fn _view_src(src: SpabSourceV1, sealed_body_hex: text) -> SpabViewV1:
     val sealed = sealed_body_hex != ""
+    if src.base_offset < 0 or src.size < 0:
+        return _miss(src, "source bounds out of range")
+    if not src.mapped and (src.base_offset > src.bytes.len() or src.size > src.bytes.len() - src.base_offset):
+        return _miss(src, "source bounds out of range")
+    if src.mapped and src.view.size > 0 and (src.base_offset > src.view.size or src.size > src.view.size - src.base_offset):
+        return _miss(src, "source bounds out of range")
     if src.size < SPAB_HEADER_BYTES:
         return _miss(src, "truncated header")
     if _txt(src, 0, 8) != SPAB_MAGIC_V1:
@@ -1080,6 +1151,14 @@ pub fn flat_packed_view_v1(bytes: [u8]) -> SpabViewV1:
     """Validated view over an in-memory blob."""
     flat_packed_view_src_v1(_bytes_src(bytes))
 
+fn _split_root_rel(path: text) -> (text, text):
+    val slash = path.rfind("/")
+    if slash == 0:
+        return ("/", path.substring(1))
+    if slash > 0:
+        return (path.substring(0, slash), path.substring(slash + 1))
+    (".", path)
+
 pub fn flat_packed_open_v1(path: text) -> SpabViewV1:
     """Map `path` (native) or read it (no mmap), then validate; a miss carries a reason."""
     if not file_exists(path):
@@ -1092,10 +1171,14 @@ pub fn flat_packed_open_v1(path: text) -> SpabViewV1:
     var src = _bytes_src([])
     var have_src = false
     if not rt_is_interpreter_runtime():
-        val mapped = packed_blob_map(path)
-        if packed_blob_view_ok(mapped):
-            src = SpabSourceV1(mapped: true, view: mapped, bytes: [], size: mapped.size)
-            have_src = true
+        val (root, rel) = _split_root_rel(path)
+        match read_only_file_view_map_ro_open_v1(root, rel):
+            case Ok(mapped):
+                src = SpabSourceV1(mapped: true, view: mapped, bytes: [], size: mapped.size,
+                    base_offset: 0, owns_view: true)
+                have_src = true
+            case Err(_):
+                have_src = false
     if not have_src:
         src = _bytes_src(file_read_bytes(path))
     var view = _view_src(src, seal)
@@ -1169,8 +1252,8 @@ fn _seal_body_for(path: text) -> text:
     parts[3]
 
 pub fn flat_packed_close_v1(view: SpabViewV1) -> bool:
-    if view.src.mapped:
-        return packed_blob_unmap(view.src.view)
+    if view.src.mapped and view.src.owns_view:
+        return read_only_file_view_map_ro_close_v1(view.src.view)
     true
 
 # Hit admission: the blob must be valid AND carry a matching digest for every
@@ -1483,6 +1566,550 @@ fn _stored_body_hex(bytes: [u8]) -> text:
                 return d.hex
     ""
 
+# ============================================================================
+# SPAB_PACK_V1 Consolidated Pack Slab (`SPABPCK1`) Zero-Copy Reader & Lookup
+# ============================================================================
+
+pub val SPAB_PACK_MAGIC_V1: text = "SPABPCK1"
+pub val SPAB_PACK_VERSION_V1: i64 = 1
+pub val SPAB_PACK_LAYOUT_TAG_V1: i64 = 17039875    # 0x01040203
+pub val SPAB_PACK_HEADER_BYTES_V1: i64 = 64
+pub val SPAB_PACK_DIR_ENTRY_BYTES_V1: i64 = 48
+pub val SPAB_PACK_TRAILER_BYTES_V1: i64 = 64
+pub val SPAB_PACK_MAX_BYTES_V1: i64 = 268435456   # 256 MiB
+pub val SPAB_PACK_MIN_BYTES_V1: i64 = 128         # 64B header + 64B trailer
+
+# reason: pack slab input entry carries flags bitmask alongside member .spab blob
+@allow(primitive_api)
+pub struct SpabPackEntryInputV1:
+    logical_path: text
+    module_key_hex: text
+    source_sha256: text
+    blob_bytes: [u8]
+    flags: i64
+
+# reason: consolidated .spab pack slab view exposes header section offsets and residency state
+@allow(primitive_api)
+pub struct SpabPackViewV1:
+    valid: bool
+    mapped: bool
+    generation: i64
+    entry_count: i64
+    dir_off: i64
+    dir_len: i64
+    str_pool_off: i64
+    str_pool_len: i64
+    blobs_off: i64
+    blobs_len: i64
+    payload_end: i64
+    content_digest: text
+    bytes: [u8]
+    mapped_view: PersistentMappedFileViewV1
+    port: SpabPackPortV1?
+
+pub fn spab_pack_port_custom_v1(
+    open_fn: fn(text, text) -> Result<PersistentMappedFileViewV1, ReadOnlyFileViewErrorV1>,
+    size_fn: fn(PersistentMappedFileViewV1) -> i64,
+    read_slice_fn: fn(PersistentMappedFileViewV1, u64, u64) -> Result<[u8], ReadOnlyFileViewErrorV1>,
+    read_utf8_fn: fn(PersistentMappedFileViewV1, u64, u64) -> Result<text, ReadOnlyFileViewErrorV1>,
+    close_fn: fn(PersistentMappedFileViewV1) -> bool
+) -> SpabPackPortV1:
+    SpabPackPortV1(
+        open_fn: open_fn,
+        size_fn: size_fn,
+        read_slice_fn: read_slice_fn,
+        read_utf8_fn: read_utf8_fn,
+        close_fn: close_fn
+    )
+
+pub fn spab_pack_port_live_v1() -> SpabPackPortV1:
+    spab_pack_port_custom_v1(
+        read_only_file_view_map_ro_open_v1,
+        read_only_file_view_map_ro_size_v1,
+        read_only_file_view_map_ro_read_slice_v1,
+        read_only_file_view_map_ro_read_utf8_v1,
+        read_only_file_view_map_ro_close_v1
+    )
+
+fn _spab_pack_hex64_valid(hex: text) -> bool:
+    if hex.byte_len() != 64:
+        return false
+    var i = 0
+    while i < 64:
+        val c = hex.byte_at(i) as i64
+        if not ((c >= 48 and c <= 57) or (c >= 97 and c <= 102)):
+            return false
+        i = i + 1
+    true
+
+fn _spab_pack_compare_bytes(a: [u8], b: [u8]) -> i64:
+    val n = if a.len() < b.len(): a.len() else: b.len()
+    var i = 0
+    while i < n:
+        val av = a[i] as i64
+        val bv = b[i] as i64
+        if av < bv: return -1
+        if av > bv: return 1
+        i = i + 1
+    if a.len() < b.len(): return -1
+    if a.len() > b.len(): return 1
+    0
+
+fn _spab_pack_range_valid(total_len: i64, off: i64, length: i64) -> bool:
+    if off < 0 or length < 0 or total_len < 0:
+        return false
+    if off > total_len or length > total_len:
+        return false
+    off + length <= total_len
+
+struct _SpabPackPrepared:
+    key16: [u8]
+    logical_path: text
+    source_sha256: text
+    blob_bytes: [u8]
+    flags: i64
+
+# Encode multiple validated `.spab` blobs into one 64-byte-aligned SPABPCK1 slab.
+# reason: generation is an explicit positive revision integer on the boundary
+@allow(primitive_api)
+pub fn flat_packed_pack_encode_v1(
+    entries: [SpabPackEntryInputV1],
+    generation: i64
+) -> Result<[u8], text>:
+    if generation <= 0:
+        return Err("generation-must-be-positive")
+    var prepared: [_SpabPackPrepared] = []
+    var seen_keys: Dict<text, bool> = {}
+    for e in entries:
+        if e.logical_path == "":
+            return Err("logical-path-empty")
+        val key_hex = if e.module_key_hex != "": e.module_key_hex else: xxh3_128_hex_text(e.logical_path)
+        val key16 = _hex_bytes(key_hex)
+        if key16.len() != 16:
+            return Err("bad-module-key")
+        if seen_keys.contains_key(key_hex):
+            return Err("duplicate-module-key")
+        seen_keys[key_hex] = true
+        if not _spab_pack_hex64_valid(e.source_sha256):
+            return Err("bad-source-sha256")
+        if not flat_packed_view_v1(e.blob_bytes).valid:
+            return Err("invalid-member-spab-blob")
+        prepared.push(_SpabPackPrepared(
+            key16: key16,
+            logical_path: e.logical_path,
+            source_sha256: e.source_sha256,
+            blob_bytes: e.blob_bytes,
+            flags: e.flags
+        ))
+
+    var pi = 1
+    while pi < prepared.len():
+        val cur = prepared[pi]
+        var pj = pi
+        while pj > 0 and _spab_pack_compare_bytes(cur.key16, prepared[pj - 1].key16) < 0:
+            prepared[pj] = prepared[pj - 1]
+            pj = pj - 1
+        prepared[pj] = cur
+        pi = pi + 1
+
+    var str_pool: [u8] = []
+    var blob_buf: [u8] = []
+    var blob_rel_offs: [i64] = []
+    var blob_lens: [i64] = []
+    var path_offs: [i64] = []
+    var path_lens: [i64] = []
+    var sha_offs: [i64] = []
+
+    for item in prepared:
+        val pbytes = text_to_utf8_bytes(item.logical_path)
+        if not utf8_bytes_valid(pbytes):
+            return Err("invalid-utf8")
+        val poff = str_pool.len()
+        str_pool = _append(str_pool, pbytes)
+        val soff = str_pool.len()
+        str_pool = _append(str_pool, text_to_utf8_bytes(item.source_sha256))
+        path_offs.push(poff)
+        path_lens.push(pbytes.len())
+        sha_offs.push(soff)
+
+        blob_buf = _pad_to(blob_buf, SPAB_ALIGN)
+        blob_rel_offs.push(blob_buf.len())
+        blob_lens.push(item.blob_bytes.len())
+        blob_buf = _append(blob_buf, item.blob_bytes)
+
+    val dir_off = SPAB_PACK_HEADER_BYTES_V1
+    val dir_len = prepared.len() * SPAB_PACK_DIR_ENTRY_BYTES_V1
+    val str_pool_off = ((dir_off + dir_len + 63) / 64) * 64
+    val str_pool_len = str_pool.len()
+    val blobs_off = ((str_pool_off + str_pool_len + 63) / 64) * 64
+    val blobs_len = blob_buf.len()
+    val payload_end = blobs_off + blobs_len
+    if payload_end + SPAB_PACK_TRAILER_BYTES_V1 > SPAB_PACK_MAX_BYTES_V1:
+        return Err("spab-pack-exceeds-max-bytes")
+
+    var out: [u8] = text_to_utf8_bytes(SPAB_PACK_MAGIC_V1)
+    out = _put_le(out, SPAB_PACK_VERSION_V1, 4)
+    out = _put_le(out, SPAB_PACK_LAYOUT_TAG_V1, 4)
+    out = _put_le(out, generation, 4)
+    out = _put_le(out, prepared.len(), 4)
+    out = _put_le(out, dir_off, 4)
+    out = _put_le(out, dir_len, 4)
+    out = _put_le(out, str_pool_off, 4)
+    out = _put_le(out, str_pool_len, 4)
+    out = _put_le(out, blobs_off, 4)
+    out = _put_le(out, blobs_len, 4)
+    out = _put_le(out, payload_end, 4)
+    var zi = 0
+    while zi < 12:
+        out.push(0u8)
+        zi = zi + 1
+
+    var idx = 0
+    while idx < prepared.len():
+        val item = prepared[idx]
+        out = _append(out, item.key16)
+        out = _put_le(out, path_offs[idx], 4)
+        out = _put_le(out, path_lens[idx], 4)
+        out = _put_le(out, sha_offs[idx], 4)
+        out = _put_le(out, blobs_off + blob_rel_offs[idx], 4)
+        out = _put_le(out, blob_lens[idx], 4)
+        out = _put_le(out, item.flags, 4)
+        out = _put_le(out, 0, 8)
+        idx = idx + 1
+
+    out = _pad_to(out, SPAB_ALIGN)
+    out = _append(out, str_pool)
+    out = _pad_to(out, SPAB_ALIGN)
+    out = _append(out, blob_buf)
+
+    val digest = sha256_u8_hex(out)
+    val trailer = text_to_utf8_bytes(digest)
+    if trailer.len() != SPAB_PACK_TRAILER_BYTES_V1:
+        return Err("digest-trailer-length-mismatch")
+    Ok(_append(out, trailer))
+
+# Atomically publish a validated SPABPCK1 slab without overwriting existing mapped files in place.
+# reason: explicit boolean store result matching flat_packed_store_v1
+@allow(primitive_api)
+pub fn flat_packed_pack_store_v1(path: text, bytes: [u8]) -> bool:
+    if bytes.len() == 0 or bytes.len() > SPAB_PACK_MAX_BYTES_V1 or path == "":
+        return false
+    val verified = flat_packed_pack_open_bytes_v1(bytes)
+    if verified.is_err():
+        return false
+    val want_digest = verified.unwrap().content_digest
+    val slash = path.rfind("/")
+    val parent = if slash > 0: path.substring(0, slash) else: "."
+    if slash > 0 and not dir_create_all(parent):
+        return false
+    match file_read_regular_no_follow_bounded_bytes(path, SPAB_PACK_MAX_BYTES_V1):
+        case Ok(existing):
+            val pe = flat_packed_pack_open_bytes_v1(existing)
+            return pe.is_ok() and pe.unwrap().content_digest == want_digest
+        case Err(_):
+            val stage_dir = secure_temp_dir_raw(parent, "spabpack-stage")
+            if stage_dir == "":
+                return false
+            val staged = "{stage_dir}/pack.spabpack"
+            if not file_write_bytes(staged, bytes):
+                dir_remove(stage_dir, true)
+                return false
+            match file_read_regular_no_follow_bounded_bytes(staged, SPAB_PACK_MAX_BYTES_V1):
+                case Err(_):
+                    dir_remove(stage_dir, true)
+                    return false
+                case Ok(rb):
+                    val rb_parsed = flat_packed_pack_open_bytes_v1(rb)
+                    if rb_parsed.is_err() or rb_parsed.unwrap().content_digest != want_digest:
+                        dir_remove(stage_dir, true)
+                        return false
+            val pub_status = file_publish_noreplace_raw(staged, path)
+            dir_remove(stage_dir, true)
+            if pub_status == 1:
+                return true
+            if pub_status == 0:
+                match file_read_regular_no_follow_bounded_bytes(path, SPAB_PACK_MAX_BYTES_V1):
+                    case Ok(existing2):
+                        val p2 = flat_packed_pack_open_bytes_v1(existing2)
+                        return p2.is_ok() and p2.unwrap().content_digest == want_digest
+                    case Err(_):
+                        return false
+            false
+
+fn _spab_pack_parse_header_buf(hdr: [u8], total_size: i64) -> Result<SpabPackViewV1, text>:
+    if total_size < SPAB_PACK_MIN_BYTES_V1 or total_size > SPAB_PACK_MAX_BYTES_V1 or hdr.len() < SPAB_PACK_HEADER_BYTES_V1:
+        return Err("truncated-or-out-of-bounds")
+    if bytes_to_text(_slice(hdr, 0, 8)) != SPAB_PACK_MAGIC_V1:
+        return Err("spab-pack-bad-magic")
+    val version = _get_le(hdr, 8, 4)
+    val layout_tag = _get_le(hdr, 12, 4)
+    val generation = _get_le(hdr, 16, 4)
+    val entry_count = _get_le(hdr, 20, 4)
+    val dir_off = _get_le(hdr, 24, 4)
+    val dir_len = _get_le(hdr, 28, 4)
+    val str_pool_off = _get_le(hdr, 32, 4)
+    val str_pool_len = _get_le(hdr, 36, 4)
+    val blobs_off = _get_le(hdr, 40, 4)
+    val blobs_len = _get_le(hdr, 44, 4)
+    val payload_end = _get_le(hdr, 48, 4)
+    if version != SPAB_PACK_VERSION_V1 or layout_tag != SPAB_PACK_LAYOUT_TAG_V1:
+        return Err("spab-pack-bad-header")
+    var zi = 52
+    while zi < 64:
+        if hdr[zi] != 0u8:
+            return Err("spab-pack-bad-header")
+        zi = zi + 1
+    if generation <= 0 or entry_count < 0:
+        return Err("spab-pack-bad-header")
+    if dir_off != SPAB_PACK_HEADER_BYTES_V1 or str_pool_off % 64 != 0 or blobs_off % 64 != 0:
+        return Err("spab-pack-bad-alignment")
+    if dir_len != entry_count * SPAB_PACK_DIR_ENTRY_BYTES_V1:
+        return Err("truncated-or-out-of-bounds")
+    if (dir_off + dir_len > str_pool_off or
+            str_pool_off + str_pool_len > blobs_off or
+            blobs_off + blobs_len != payload_end or
+            payload_end + SPAB_PACK_TRAILER_BYTES_V1 != total_size):
+        return Err("truncated-or-out-of-bounds")
+    Ok(SpabPackViewV1(
+        valid: true,
+        mapped: false,
+        generation: generation,
+        entry_count: entry_count,
+        dir_off: dir_off,
+        dir_len: dir_len,
+        str_pool_off: str_pool_off,
+        str_pool_len: str_pool_len,
+        blobs_off: blobs_off,
+        blobs_len: blobs_len,
+        payload_end: payload_end,
+        content_digest: "",
+        bytes: [],
+        mapped_view: _empty_ro_view(),
+        port: None
+    ))
+
+pub fn flat_packed_pack_open_bytes_v1(bytes: [u8]) -> Result<SpabPackViewV1, text>:
+    var parsed = _spab_pack_parse_header_buf(bytes, bytes.len())?
+    val payload_bytes = _slice(bytes, 0, parsed.payload_end)
+    val trailer_bytes = _slice(bytes, parsed.payload_end, SPAB_PACK_TRAILER_BYTES_V1)
+    if not utf8_bytes_valid(trailer_bytes):
+        return Err("spab-pack-invalid-trailer")
+    val claimed = bytes_to_text(trailer_bytes)
+    if not _spab_pack_hex64_valid(claimed) or sha256_u8_hex(payload_bytes) != claimed:
+        return Err("checksum-mismatch")
+    var prev_key: [u8] = []
+    var ei = 0
+    while ei < parsed.entry_count:
+        val off = parsed.dir_off + ei * SPAB_PACK_DIR_ENTRY_BYTES_V1
+        val key16 = _slice(bytes, off, 16)
+        if ei > 0 and _spab_pack_compare_bytes(prev_key, key16) >= 0:
+            return Err("spab-pack-unsorted-dir")
+        prev_key = key16
+        val path_off = _get_le(bytes, off + 16, 4)
+        val path_len = _get_le(bytes, off + 20, 4)
+        val sha_off = _get_le(bytes, off + 24, 4)
+        val blob_off = _get_le(bytes, off + 28, 4)
+        val blob_len = _get_le(bytes, off + 32, 4)
+        if (not _spab_pack_range_valid(parsed.str_pool_len, path_off, path_len) or
+                not _spab_pack_range_valid(parsed.str_pool_len, sha_off, 64) or
+                blob_off < parsed.blobs_off or blob_off % SPAB_ALIGN != 0 or
+                not _spab_pack_range_valid(parsed.payload_end, blob_off, blob_len)):
+            return Err("truncated-or-out-of-bounds")
+        if not utf8_bytes_valid(_slice(bytes, parsed.str_pool_off + path_off, path_len)):
+            return Err("invalid-utf8")
+        ei = ei + 1
+    parsed.content_digest = claimed
+    parsed.bytes = bytes
+    Ok(parsed)
+
+# reason: verify_trailer boolean controls whether full streaming SHA-256 runs on attach
+@allow(primitive_api)
+pub fn flat_packed_pack_open_mmap_v1(
+    port: SpabPackPortV1,
+    root_dir: text,
+    rel_path: text,
+    expected_digest: text = "",
+    verify_trailer: bool = true
+) -> Result<SpabPackViewV1, text>:
+    if root_dir == "" or rel_path == "":
+        return Err("invalid-attach-args")
+    match (port.open_fn)(root_dir, rel_path):
+        case Err(err):
+            match err:
+                case ReadOnlyFileViewErrorV1.symlink_or_non_regular:
+                    return Err("symlink-or-outside-snapshot")
+                case ReadOnlyFileViewErrorV1.path_outside_snapshot:
+                    return Err("symlink-or-outside-snapshot")
+                case ReadOnlyFileViewErrorV1.mapping_unsupported:
+                    return Err("mmap-unavailable")
+                case ReadOnlyFileViewErrorV1.mapping_failed:
+                    return Err("mmap-unavailable")
+                case _:
+                    return Err("mmap-open-failed")
+        case Ok(view):
+            val sz = (port.size_fn)(view)
+            if sz < SPAB_PACK_MIN_BYTES_V1 or sz > SPAB_PACK_MAX_BYTES_V1:
+                _ = (port.close_fn)(view)
+                return Err("truncated-or-out-of-bounds")
+            match (port.read_slice_fn)(view, 0u64, SPAB_PACK_HEADER_BYTES_V1.to_u64()):
+                case Err(_):
+                    _ = (port.close_fn)(view)
+                    return Err("truncated-or-out-of-bounds")
+                case Ok(hdr):
+                    val parse_res = _spab_pack_parse_header_buf(hdr, sz)
+                    if parse_res.is_err():
+                        _ = (port.close_fn)(view)
+                        return Err(parse_res.unwrap_err())
+                    var parsed = parse_res.unwrap()
+                    match (port.read_utf8_fn)(view, parsed.payload_end.to_u64(), SPAB_PACK_TRAILER_BYTES_V1.to_u64()):
+                        case Err(_):
+                            _ = (port.close_fn)(view)
+                            return Err("spab-pack-invalid-trailer")
+                        case Ok(claimed):
+                            if not _spab_pack_hex64_valid(claimed):
+                                _ = (port.close_fn)(view)
+                                return Err("spab-pack-invalid-trailer")
+                            if expected_digest != "" and claimed != expected_digest:
+                                _ = (port.close_fn)(view)
+                                return Err("checksum-mismatch")
+                            if verify_trailer:
+                                var stream: Sha256StreamV1 = sha256_stream_v1_new()
+                                var pos = 0
+                                while pos < parsed.payload_end:
+                                    val rem = parsed.payload_end - pos
+                                    val take = if rem < 65536: rem else: 65536
+                                    match (port.read_slice_fn)(view, pos.to_u64(), take.to_u64()):
+                                        case Err(_):
+                                            _ = (port.close_fn)(view)
+                                            return Err("truncated-or-out-of-bounds")
+                                        case Ok(chunk):
+                                            if chunk.len() != take or not stream.update(chunk):
+                                                _ = (port.close_fn)(view)
+                                                return Err("checksum-mismatch")
+                                    pos = pos + take
+                                match stream.finish_hex():
+                                    case None:
+                                        _ = (port.close_fn)(view)
+                                        return Err("checksum-mismatch")
+                                    case Some(actual):
+                                        if actual != claimed:
+                                            _ = (port.close_fn)(view)
+                                            return Err("checksum-mismatch")
+                            parsed.mapped = true
+                            parsed.content_digest = claimed
+                            parsed.mapped_view = view
+                            parsed.port = Some(port)
+                            return Ok(parsed)
+
+pub fn flat_packed_pack_open_v1(path: text) -> Result<SpabPackViewV1, text>:
+    if not file_exists(path):
+        return Err("absent")
+    if not rt_is_interpreter_runtime():
+        val (root, rel) = _split_root_rel(path)
+        val res = flat_packed_pack_open_mmap_v1(spab_pack_port_live_v1(), root, rel, "", true)
+        if res.is_ok():
+            return res
+        val err = res.unwrap_err()
+        if err != "mmap-unavailable":
+            return Err(err)
+    match file_read_regular_no_follow_bounded_bytes(path, SPAB_PACK_MAX_BYTES_V1):
+        case Err(_): Err("symlink-or-read-failed")
+        case Ok(rb): flat_packed_pack_open_bytes_v1(rb)
+
+# reason: explicit boolean close result matching flat_packed_close_v1
+@allow(primitive_api)
+pub fn flat_packed_pack_close_v1(pack: SpabPackViewV1) -> bool:
+    if pack.mapped:
+        match pack.port:
+            case Some(p): return (p.close_fn)(pack.mapped_view)
+            case None: return false
+    true
+
+fn _spab_pack_read_slice(pack: SpabPackViewV1, off: i64, length: i64) -> Result<[u8], text>:
+    if not pack.valid or off < 0 or length < 0 or off + length > pack.payload_end:
+        return Err("truncated-or-out-of-bounds")
+    if pack.mapped:
+        match pack.port:
+            case None: return Err("handle-closed")
+            case Some(p):
+                match (p.read_slice_fn)(pack.mapped_view, off.to_u64(), length.to_u64()):
+                    case Err(_): return Err("mmap-slice-read-failed")
+                    case Ok(b):
+                        if b.len() != length:
+                            return Err("truncated-or-out-of-bounds")
+                        return Ok(b)
+    Ok(_slice(pack.bytes, off, length))
+
+fn _spab_pack_read_str(pack: SpabPackViewV1, rel_off: i64, length: i64) -> Result<text, text>:
+    if not _spab_pack_range_valid(pack.str_pool_len, rel_off, length):
+        return Err("truncated-or-out-of-bounds")
+    val abs_off = pack.str_pool_off + rel_off
+    if pack.mapped:
+        match pack.port:
+            case None: return Err("handle-closed")
+            case Some(p):
+                match (p.read_utf8_fn)(pack.mapped_view, abs_off.to_u64(), length.to_u64()):
+                    case Err(_): return Err("invalid-utf8")
+                    case Ok(s): return Ok(s)
+    val b = _slice(pack.bytes, abs_off, length)
+    if not utf8_bytes_valid(b):
+        return Err("invalid-utf8")
+    Ok(bytes_to_text(b))
+
+# O(log M) binary-search lookup returning a zero-copy SpabViewV1 anchored at entry.blob_off.
+pub fn flat_packed_pack_lookup_v1(
+    pack: SpabPackViewV1,
+    logical_path: text,
+    module_key_hex: text,
+    source_sha256: text
+) -> Result<SpabViewV1, text>:
+    if not pack.valid:
+        return Err("invalid-pack")
+    if logical_path == "" or pack.entry_count == 0:
+        return Err("module-not-found")
+    val key_hex = if module_key_hex != "": module_key_hex else: xxh3_128_hex_text(logical_path)
+    val target_key = _hex_bytes(key_hex)
+    if target_key.len() != 16:
+        return Err("bad-module-key")
+    var lo = 0
+    var hi = pack.entry_count - 1
+    while lo <= hi:
+        val mid = lo + (hi - lo) / 2
+        val entry_off = pack.dir_off + mid * SPAB_PACK_DIR_ENTRY_BYTES_V1
+        val eb = _spab_pack_read_slice(pack, entry_off, SPAB_PACK_DIR_ENTRY_BYTES_V1)?
+        val entry_key = _slice(eb, 0, 16)
+        val cmp = _spab_pack_compare_bytes(target_key, entry_key)
+        if cmp < 0:
+            hi = mid - 1
+        elif cmp > 0:
+            lo = mid + 1
+        else:
+            val path_off = _get_le(eb, 16, 4)
+            val path_len = _get_le(eb, 20, 4)
+            val sha_off = _get_le(eb, 24, 4)
+            val blob_off = _get_le(eb, 28, 4)
+            val blob_len = _get_le(eb, 32, 4)
+            val found_path = _spab_pack_read_str(pack, path_off, path_len)?
+            if found_path != logical_path:
+                return Err("module-key-collision-mismatch")
+            val stored_sha = _spab_pack_read_str(pack, sha_off, 64)?
+            if source_sha256 != "" and stored_sha != source_sha256:
+                return Err("source-digest-mismatch")
+            if (blob_off < pack.blobs_off or blob_off % SPAB_ALIGN != 0 or
+                    not _spab_pack_range_valid(pack.payload_end, blob_off, blob_len)):
+                return Err("truncated-or-out-of-bounds")
+            val src = if pack.mapped:
+                SpabSourceV1(mapped: true, view: pack.mapped_view, bytes: [], size: blob_len,
+                    base_offset: blob_off, owns_view: false, port: pack.port)
+            else:
+                SpabSourceV1(mapped: false, view: _empty_ro_view(), bytes: pack.bytes, size: blob_len,
+                    base_offset: blob_off, owns_view: false)
+            val view = flat_packed_view_src_v1(src)
+            if not view.valid:
+                return Err(view.reason)
+            return Ok(view)
+    Err("module-not-found")
+
 export SPAB_MAGIC_V1, SPAB_FORMAT_VERSION_V1, SPAB_MIN_READER_VERSION_V1, SPAB_MISS_NATIVE_DIGEST_UNAVAILABLE_V1
 export SPAB_FLAG_DESUGARED, SPAB_FLAG_HAS_TLDR, SPAB_FLAG_STRINGS_UTF8, SPAB_FLAG_TARGET_DEPENDENT
 export SPAB_SUBJECT_SOURCE, SPAB_SUBJECT_COMPILER, SPAB_SUBJECT_BODY
@@ -1495,3 +2122,11 @@ export flat_packed_encode_v1, flat_packed_view_v1, flat_packed_admit_v1, flat_pa
 export SpabSourceV1, SpabTokensV1, flat_packed_view_src_v1, flat_packed_open_v1, flat_packed_close_v1
 export flat_packed_admit_view_v1, flat_packed_admit_view_strict_v1, flat_packed_tokens_v1
 export module_artifact_path_v1, flat_packed_store_v1, flat_packed_seal_v1, flat_packed_seal_path_v1
+export SPAB_PACK_MAGIC_V1, SPAB_PACK_VERSION_V1, SPAB_PACK_LAYOUT_TAG_V1
+export SPAB_PACK_HEADER_BYTES_V1, SPAB_PACK_DIR_ENTRY_BYTES_V1, SPAB_PACK_TRAILER_BYTES_V1
+export SPAB_PACK_MAX_BYTES_V1, SPAB_PACK_MIN_BYTES_V1
+export SpabPackEntryInputV1, SpabPackPortV1, SpabPackViewV1
+export spab_pack_port_custom_v1, spab_pack_port_live_v1
+export flat_packed_pack_encode_v1, flat_packed_pack_store_v1
+export flat_packed_pack_open_bytes_v1, flat_packed_pack_open_mmap_v1, flat_packed_pack_open_v1
+export flat_packed_pack_close_v1, flat_packed_pack_lookup_v1

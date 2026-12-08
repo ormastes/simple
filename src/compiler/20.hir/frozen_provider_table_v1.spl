@@ -35,19 +35,49 @@
 #   Inline body section (body_section_len bytes): inline payloads only
 #   Trailer (64 bytes): lowercase SHA-256 hex digest of header..end-of-body
 
+use std.common.binary_io.{bytes_read_le_at}
+use std.common.binary_inspect.{hex_to_bytes}
 use std.common.crypto.sha256.{sha256_u8_hex, sha256_text}
+use std.common.hash.xxh3.{xxh3_128_hex_text}
 use std.common.text_bytes.{text_to_utf8_bytes, bytes_to_text, utf8_bytes_valid}
 use std.nogc_sync_mut.io.file_ops.{file_write_bytes,
     file_read_regular_no_follow_bounded_bytes, file_publish_noreplace_raw,
     secure_temp_dir_raw}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove}
+use compiler.hir.frozen_provider_mmap_v1.{
+    FPT2_MAGIC_U32_LE_V1, FPT2_VERSION_V1, FPT2_LAYOUT_TAG_V1,
+    FPT2_HEADER_BYTES_V1, FPT2_MOD_DIR_ENTRY_BYTES_V1, FPT2_DECL_ROW_BYTES_V1,
+    FPT2_TYPE_RECORD_BYTES_V1, FPT2_LAYOUT_RECORD_BYTES_V1,
+    FPT2_TRAILER_DIGEST_BYTES_V1, FPT2_MAX_BACKING_BYTES_V1,
+    FrozenProviderMmapPortV1, FrozenProviderMappedHandleV1,
+    frozen_provider_mmap_parse_fpt2_header_v1,
+    frozen_provider_mmap_attach_v1, frozen_provider_mmap_read_slice_v1,
+    frozen_provider_mmap_read_u32_le_v1, frozen_provider_mmap_read_utf8_v1,
+    frozen_provider_mmap_verify_fpt2_trailer_v1, frozen_provider_mmap_detach_v1}
 
 pub val FPT_HEADER_BYTES_V1: i64 = 52
 pub val FPT_ROW_BYTES_V1: i64 = 48
 pub val FPT_TRAILER_DIGEST_BYTES_V1: i64 = 64
 pub val FPT_VERSION_V1: i64 = 1
+pub val FPT_VERSION_V2: i64 = 2
 pub val FPT_LAYOUT_TAG_V1: i64 = 17039873  # 0x01040201
 pub val FPT_MAX_ARTIFACT_BYTES_V1: i64 = 268435456  # 256 MiB
+
+pub val FPT2_TYPE_PRIM: i64 = 1
+pub val FPT2_TYPE_NAMED: i64 = 2
+pub val FPT2_TYPE_FN: i64 = 3
+pub val FPT2_TYPE_ARRAY: i64 = 4
+pub val FPT2_TYPE_OPTION: i64 = 5
+pub val FPT2_TYPE_RESULT: i64 = 6
+pub val FPT2_TYPE_TUPLE: i64 = 7
+pub val FPT2_TYPE_STRUCT: i64 = 8
+pub val FPT2_TYPE_ENUM: i64 = 9
+pub val FPT2_TYPE_GENERIC: i64 = 10
+
+pub val FPT2_LAYOUT_FIELD: i64 = 1
+pub val FPT2_LAYOUT_VARIANT: i64 = 2
+pub val FPT2_LAYOUT_VTABLE_SLOT: i64 = 3
+pub val FPT2_LAYOUT_HEADER: i64 = 4
 
 pub val FPT_TABLE_DECL: i64 = 1
 pub val FPT_TABLE_INLINE_BODY: i64 = 2
@@ -122,7 +152,7 @@ pub struct FrozenProviderBuilderV1:
     seen_names: Dict<text, bool>
     sealed: bool
 
-# reason: immutable sealed FPT1 artifact stores binary offsets, lengths, and generation number
+# reason: immutable sealed FPT1/FPT2 artifact stores binary offsets, lengths, optional mapped handle, and generation number
 @allow(primitive_api)
 pub struct FrozenProviderArtifactV1:
     artifact_id: text
@@ -138,6 +168,52 @@ pub struct FrozenProviderArtifactV1:
     rows: [FrozenProviderDeclRowV1]
     name_to_ordinal: Dict<text, i64>
     backing_path: text
+    mapped_handle: FrozenProviderMappedHandleV1? = None
+
+# reason: FPT2 flat HirType arena record input carries integer type tag, flags, and parameter span
+@allow(primitive_api)
+pub struct Fpt2TypeNodeInputV1:
+    type_tag: i64
+    flags: i64
+    name: text
+    param_start: i64
+    param_count: i64
+
+# reason: FPT2 layout arena record input carries layout kind, ordinal/slot, byte offset/tag, and size/type index
+@allow(primitive_api)
+pub struct Fpt2LayoutNodeInputV1:
+    layout_kind: i64
+    ordinal_or_slot: i64
+    name: text
+    byte_offset_or_tag: i64
+    byte_size_or_type_idx: i64
+
+pub struct Fpt2DeclInputV1:
+    base: ProviderDeclInputV1
+    type_nodes: [Fpt2TypeNodeInputV1]
+    layout_nodes: [Fpt2LayoutNodeInputV1]
+
+pub struct Fpt2ModuleInputV1:
+    provider_id: text
+    variant_digest: text
+    decls: [Fpt2DeclInputV1]
+
+# reason: FPT2 module directory entry stores declaration range indices in the sorted module table
+@allow(primitive_api)
+pub struct Fpt2ModuleDirectoryEntryV1:
+    module_id: text
+    variant_digest: text
+    decl_start_ord: i64
+    decl_count: i64
+
+# reason: FPT2 resolved declaration carries base declaration view alongside flat HirType and layout records
+@allow(primitive_api)
+pub struct Fpt2ResolvedDeclV1:
+    decl: ResolvedProviderDeclV1
+    type_nodes: [Fpt2TypeNodeInputV1]
+    layout_nodes: [Fpt2LayoutNodeInputV1]
+    body_off: i64
+    body_len: i64
 
 # reason: pin lease tracks generation, monotonic lease ID, and active boolean guard
 @allow(primitive_api)
@@ -219,20 +295,44 @@ fn _fpt_range_valid(total_len: i64, offset: i64, length: i64) -> bool:
         return false
     offset + length <= total_len
 
-fn _fpt_push_u32_le(out: [u8], v: i64) -> [u8]:
-    var buf = out
-    buf.push((v & 255).to_u8())
-    buf.push(((v >> 8) & 255).to_u8())
-    buf.push(((v >> 16) & 255).to_u8())
-    buf.push(((v >> 24) & 255).to_u8())
-    buf
+fn _fpt_u32_valid(v: i64) -> bool:
+    v >= 0 and v <= 4294967295
 
-fn _fpt_read_u32_le(bytes: [u8], offset: i64) -> i64:
-    val b0 = bytes[offset].to_i64()
-    val b1 = bytes[offset + 1].to_i64()
-    val b2 = bytes[offset + 2].to_i64()
-    val b3 = bytes[offset + 3].to_i64()
-    b0 + (b1 << 8) + (b2 << 16) + (b3 << 24)
+class _FptByteBuf:
+    var bytes: [u8]
+
+    static fn empty() -> _FptByteBuf:
+        _FptByteBuf(bytes: [])
+
+    me push_u32(v: i64):
+        self.bytes.push((v & 255).to_u8())
+        self.bytes.push(((v >> 8) & 255).to_u8())
+        self.bytes.push(((v >> 16) & 255).to_u8())
+        self.bytes.push(((v >> 24) & 255).to_u8())
+
+    me append(src: [u8]):
+        var i = 0
+        while i < src.len():
+            self.bytes.push(src[i])
+            i = i + 1
+
+    me pad64():
+        while self.bytes.len() % 64 != 0:
+            self.bytes.push(0u8)
+
+    me push_decl_row_48(r: FrozenProviderDeclRowV1):
+        self.push_u32(r.name_off)
+        self.push_u32(r.name_len)
+        self.push_u32(r.kind)
+        self.push_u32(r.flags)
+        self.push_u32(r.sig_digest_off)
+        self.push_u32(r.sig_digest_len)
+        self.push_u32(r.abi_digest_off)
+        self.push_u32(r.abi_digest_len)
+        self.push_u32(r.body_digest_off)
+        self.push_u32(r.body_digest_len)
+        self.push_u32(r.body_off)
+        self.push_u32(r.body_len)
 
 fn _fpt_slice_bytes(bytes: [u8], offset: i64, length: i64) -> [u8]:
     var out: [u8] = []
@@ -242,13 +342,54 @@ fn _fpt_slice_bytes(bytes: [u8], offset: i64, length: i64) -> [u8]:
         i = i + 1
     out
 
-fn _fpt_append_bytes(dst: [u8], src: [u8]) -> [u8]:
-    var out = dst
-    var i = 0
-    while i < src.len():
-        out.push(src[i])
-        i = i + 1
+fn _fpt_verify_trailer_sha256(bytes: [u8], payload_end: i64) -> Result<text, text>:
+    if payload_end < 0 or payload_end + FPT_TRAILER_DIGEST_BYTES_V1 != bytes.len():
+        return Err("truncated-or-out-of-bounds")
+    val payload_bytes = _fpt_slice_bytes(bytes, 0, payload_end)
+    val trailer_bytes = _fpt_slice_bytes(bytes, payload_end, FPT_TRAILER_DIGEST_BYTES_V1)
+    if not utf8_bytes_valid(trailer_bytes):
+        return Err("invalid-digest-trailer")
+    val claimed_digest = bytes_to_text(trailer_bytes)
+    if not _fpt_digest_valid(claimed_digest):
+        return Err("malformed-digest-trailer")
+    val actual_digest = sha256_u8_hex(payload_bytes)
+    if actual_digest != claimed_digest:
+        return Err("content-digest-mismatch")
+    Ok(claimed_digest)
+
+fn _fpt_hex16_bytes(hex: text) -> [u8]:
+    if hex.byte_len() != 32:
+        return []
+    val raw = hex_to_bytes(hex)
+    if raw.len() != 16:
+        return []
+    var out: [u8] = []
+    for b in raw:
+        out.push(b.to_u8())
     out
+
+fn _fpt_module_key16_bytes(module_id: text) -> [u8]:
+    _fpt_hex16_bytes(xxh3_128_hex_text(module_id))
+
+fn _fpt_compare_bytes(a: [u8], b: [u8]) -> i64:
+    val n = if a.len() < b.len(): a.len() else: b.len()
+    var i = 0
+    while i < n:
+        val av = a[i] as i64
+        val bv = b[i] as i64
+        if av < bv:
+            return -1
+        if av > bv:
+            return 1
+        i = i + 1
+    if a.len() < b.len():
+        return -1
+    if a.len() > b.len():
+        return 1
+    0
+
+fn _fpt_compare_text_utf8(a: text, b: text) -> i64:
+    _fpt_compare_bytes(text_to_utf8_bytes(a), text_to_utf8_bytes(b))
 
 fn _fpt_decode_utf8_range(bytes: [u8], section_off: i64, section_len: i64,
         rel_off: i64, length: i64) -> Result<text, text>:
@@ -328,23 +469,23 @@ pub fn frozen_provider_seal_v1(builder: FrozenProviderBuilderV1,
     if generation <= 0:
         return Err("generation-must-be-positive")
 
-    var string_pool: [u8] = []
+    var string_pool_buf = _FptByteBuf.empty()
     val prov_bytes = text_to_utf8_bytes(builder.provider_id)
     if not utf8_bytes_valid(prov_bytes):
         return Err("provider-id-invalid-utf8")
-    val prov_off = string_pool.len()
+    val prov_off = string_pool_buf.bytes.len()
     val prov_len = prov_bytes.len()
-    string_pool = _fpt_append_bytes(string_pool, prov_bytes)
+    string_pool_buf.append(prov_bytes)
 
     val var_bytes = text_to_utf8_bytes(builder.variant_digest)
     if not utf8_bytes_valid(var_bytes):
         return Err("variant-invalid-utf8")
-    val var_off = string_pool.len()
+    val var_off = string_pool_buf.bytes.len()
     val var_len = var_bytes.len()
-    string_pool = _fpt_append_bytes(string_pool, var_bytes)
+    string_pool_buf.append(var_bytes)
 
     var rows: [FrozenProviderDeclRowV1] = []
-    var body_pool: [u8] = []
+    var body_pool_buf = _FptByteBuf.empty()
     var name_to_ordinal: Dict<text, i64> = {}
     var ord = 0
     while ord < builder.inputs.len():
@@ -362,19 +503,19 @@ pub fn frozen_provider_seal_v1(builder: FrozenProviderBuilderV1,
                 utf8_bytes_valid(abi_b) and utf8_bytes_valid(bdig_b)):
             return Err("invalid-decl-utf8")
 
-        val name_off = string_pool.len()
-        string_pool = _fpt_append_bytes(string_pool, name_b)
-        val sig_off = string_pool.len()
-        string_pool = _fpt_append_bytes(string_pool, sig_b)
-        val abi_off = string_pool.len()
-        string_pool = _fpt_append_bytes(string_pool, abi_b)
-        val bdig_off = string_pool.len()
-        string_pool = _fpt_append_bytes(string_pool, bdig_b)
+        val name_off = string_pool_buf.bytes.len()
+        string_pool_buf.append(name_b)
+        val sig_off = string_pool_buf.bytes.len()
+        string_pool_buf.append(sig_b)
+        val abi_off = string_pool_buf.bytes.len()
+        string_pool_buf.append(abi_b)
+        val bdig_off = string_pool_buf.bytes.len()
+        string_pool_buf.append(bdig_b)
 
-        val body_off = body_pool.len()
+        val body_off = body_pool_buf.bytes.len()
         val body_len = if item.is_inline: item.inline_body_bytes.len() else: 0
         if item.is_inline and item.inline_body_bytes.len() > 0:
-            body_pool = _fpt_append_bytes(body_pool, item.inline_body_bytes)
+            body_pool_buf.append(item.inline_body_bytes)
 
         var flags = 0
         if item.is_public: flags = flags + FPT_FLAG_PUBLIC
@@ -392,48 +533,38 @@ pub fn frozen_provider_seal_v1(builder: FrozenProviderBuilderV1,
         ord = ord + 1
 
     val string_pool_offset = FPT_HEADER_BYTES_V1 + rows.len() * FPT_ROW_BYTES_V1
-    val string_pool_len = string_pool.len()
+    val string_pool_len = string_pool_buf.bytes.len()
     val body_section_offset = string_pool_offset + string_pool_len
-    val body_section_len = body_pool.len()
+    val body_section_len = body_pool_buf.bytes.len()
     val total_payload = body_section_offset + body_section_len
     if total_payload + FPT_TRAILER_DIGEST_BYTES_V1 > FPT_MAX_ARTIFACT_BYTES_V1:
         return Err("artifact-exceeds-max-bytes")
 
-    var encoded: [u8] = [0x46u8, 0x50u8, 0x54u8, 0x31u8]  # "FPT1"
-    encoded = _fpt_push_u32_le(encoded, FPT_VERSION_V1)
-    encoded = _fpt_push_u32_le(encoded, FPT_LAYOUT_TAG_V1)
-    encoded = _fpt_push_u32_le(encoded, rows.len())
-    encoded = _fpt_push_u32_le(encoded, prov_off)
-    encoded = _fpt_push_u32_le(encoded, prov_len)
-    encoded = _fpt_push_u32_le(encoded, var_off)
-    encoded = _fpt_push_u32_le(encoded, var_len)
-    encoded = _fpt_push_u32_le(encoded, string_pool_offset)
-    encoded = _fpt_push_u32_le(encoded, string_pool_len)
-    encoded = _fpt_push_u32_le(encoded, body_section_offset)
-    encoded = _fpt_push_u32_le(encoded, body_section_len)
-    encoded = _fpt_push_u32_le(encoded, generation)
+    var enc_buf = _FptByteBuf(bytes: [0x46u8, 0x50u8, 0x54u8, 0x31u8])  # "FPT1"
+    enc_buf.push_u32(FPT_VERSION_V1)
+    enc_buf.push_u32(FPT_LAYOUT_TAG_V1)
+    enc_buf.push_u32(rows.len())
+    enc_buf.push_u32(prov_off)
+    enc_buf.push_u32(prov_len)
+    enc_buf.push_u32(var_off)
+    enc_buf.push_u32(var_len)
+    enc_buf.push_u32(string_pool_offset)
+    enc_buf.push_u32(string_pool_len)
+    enc_buf.push_u32(body_section_offset)
+    enc_buf.push_u32(body_section_len)
+    enc_buf.push_u32(generation)
 
     for r in rows:
-        encoded = _fpt_push_u32_le(encoded, r.name_off)
-        encoded = _fpt_push_u32_le(encoded, r.name_len)
-        encoded = _fpt_push_u32_le(encoded, r.kind)
-        encoded = _fpt_push_u32_le(encoded, r.flags)
-        encoded = _fpt_push_u32_le(encoded, r.sig_digest_off)
-        encoded = _fpt_push_u32_le(encoded, r.sig_digest_len)
-        encoded = _fpt_push_u32_le(encoded, r.abi_digest_off)
-        encoded = _fpt_push_u32_le(encoded, r.abi_digest_len)
-        encoded = _fpt_push_u32_le(encoded, r.body_digest_off)
-        encoded = _fpt_push_u32_le(encoded, r.body_digest_len)
-        encoded = _fpt_push_u32_le(encoded, r.body_off)
-        encoded = _fpt_push_u32_le(encoded, r.body_len)
+        enc_buf.push_decl_row_48(r)
 
-    encoded = _fpt_append_bytes(encoded, string_pool)
-    encoded = _fpt_append_bytes(encoded, body_pool)
-    val content_digest = sha256_u8_hex(encoded)
+    enc_buf.append(string_pool_buf.bytes)
+    enc_buf.append(body_pool_buf.bytes)
+    val content_digest = sha256_u8_hex(enc_buf.bytes)
     val trailer_bytes = text_to_utf8_bytes(content_digest)
     if trailer_bytes.len() != FPT_TRAILER_DIGEST_BYTES_V1:
         return Err("digest-trailer-length-mismatch")
-    encoded = _fpt_append_bytes(encoded, trailer_bytes)
+    enc_buf.append(trailer_bytes)
+    val encoded = enc_buf.bytes
 
     val artifact_id = sha256_text("{builder.provider_id}@{generation}:{content_digest}")
     Ok(FrozenProviderArtifactV1(
@@ -461,22 +592,22 @@ pub fn frozen_provider_decode_validated_v1(bytes: [u8]) -> Result<FrozenProvider
     if not (bytes[0].to_i64() == 0x46 and bytes[1].to_i64() == 0x50 and
             bytes[2].to_i64() == 0x54 and bytes[3].to_i64() == 0x31):
         return Err("invalid-magic")
-    val version = _fpt_read_u32_le(bytes, 4)
+    val version = bytes_read_le_at(bytes, 4, 4) as i64
     if version != FPT_VERSION_V1:
         return Err("unsupported-version")
-    val layout_tag = _fpt_read_u32_le(bytes, 8)
+    val layout_tag = bytes_read_le_at(bytes, 8, 4) as i64
     if layout_tag != FPT_LAYOUT_TAG_V1:
         return Err("unsupported-layout-tag")
-    val row_count = _fpt_read_u32_le(bytes, 12)
-    val prov_off = _fpt_read_u32_le(bytes, 16)
-    val prov_len = _fpt_read_u32_le(bytes, 20)
-    val var_off = _fpt_read_u32_le(bytes, 24)
-    val var_len = _fpt_read_u32_le(bytes, 28)
-    val string_pool_offset = _fpt_read_u32_le(bytes, 32)
-    val string_pool_len = _fpt_read_u32_le(bytes, 36)
-    val body_section_offset = _fpt_read_u32_le(bytes, 40)
-    val body_section_len = _fpt_read_u32_le(bytes, 44)
-    val generation = _fpt_read_u32_le(bytes, 48)
+    val row_count = bytes_read_le_at(bytes, 12, 4) as i64
+    val prov_off = bytes_read_le_at(bytes, 16, 4) as i64
+    val prov_len = bytes_read_le_at(bytes, 20, 4) as i64
+    val var_off = bytes_read_le_at(bytes, 24, 4) as i64
+    val var_len = bytes_read_le_at(bytes, 28, 4) as i64
+    val string_pool_offset = bytes_read_le_at(bytes, 32, 4) as i64
+    val string_pool_len = bytes_read_le_at(bytes, 36, 4) as i64
+    val body_section_offset = bytes_read_le_at(bytes, 40, 4) as i64
+    val body_section_len = bytes_read_le_at(bytes, 44, 4) as i64
+    val generation = bytes_read_le_at(bytes, 48, 4) as i64
 
     if generation <= 0 or row_count < 0:
         return Err("invalid-header-counts")
@@ -491,16 +622,10 @@ pub fn frozen_provider_decode_validated_v1(bytes: [u8]) -> Result<FrozenProvider
         return Err("total-length-mismatch")
 
     val payload_end = body_section_offset + body_section_len
-    val payload_bytes = _fpt_slice_bytes(bytes, 0, payload_end)
-    val trailer_bytes = _fpt_slice_bytes(bytes, payload_end, FPT_TRAILER_DIGEST_BYTES_V1)
-    if not utf8_bytes_valid(trailer_bytes):
-        return Err("invalid-digest-trailer")
-    val claimed_digest = bytes_to_text(trailer_bytes)
-    if not _fpt_digest_valid(claimed_digest):
-        return Err("malformed-digest-trailer")
-    val actual_digest = sha256_u8_hex(payload_bytes)
-    if actual_digest != claimed_digest:
-        return Err("content-digest-mismatch")
+    val digest_res = _fpt_verify_trailer_sha256(bytes, payload_end)
+    if digest_res.is_err():
+        return Err(digest_res.unwrap_err())
+    val claimed_digest = digest_res.unwrap()
 
     val prov_res = _fpt_decode_utf8_range(bytes, string_pool_offset, string_pool_len, prov_off, prov_len)
     if prov_res.is_err():
@@ -519,18 +644,18 @@ pub fn frozen_provider_decode_validated_v1(bytes: [u8]) -> Result<FrozenProvider
     var ord = 0
     while ord < row_count:
         val base = FPT_HEADER_BYTES_V1 + ord * FPT_ROW_BYTES_V1
-        val name_off = _fpt_read_u32_le(bytes, base)
-        val name_len = _fpt_read_u32_le(bytes, base + 4)
-        val kind = _fpt_read_u32_le(bytes, base + 8)
-        val flags = _fpt_read_u32_le(bytes, base + 12)
-        val sig_off = _fpt_read_u32_le(bytes, base + 16)
-        val sig_len = _fpt_read_u32_le(bytes, base + 20)
-        val abi_off = _fpt_read_u32_le(bytes, base + 24)
-        val abi_len = _fpt_read_u32_le(bytes, base + 28)
-        val bdig_off = _fpt_read_u32_le(bytes, base + 32)
-        val bdig_len = _fpt_read_u32_le(bytes, base + 36)
-        val body_off = _fpt_read_u32_le(bytes, base + 40)
-        val body_len = _fpt_read_u32_le(bytes, base + 44)
+        val name_off = bytes_read_le_at(bytes, base, 4) as i64
+        val name_len = bytes_read_le_at(bytes, base + 4, 4) as i64
+        val kind = bytes_read_le_at(bytes, base + 8, 4) as i64
+        val flags = bytes_read_le_at(bytes, base + 12, 4) as i64
+        val sig_off = bytes_read_le_at(bytes, base + 16, 4) as i64
+        val sig_len = bytes_read_le_at(bytes, base + 20, 4) as i64
+        val abi_off = bytes_read_le_at(bytes, base + 24, 4) as i64
+        val abi_len = bytes_read_le_at(bytes, base + 28, 4) as i64
+        val bdig_off = bytes_read_le_at(bytes, base + 32, 4) as i64
+        val bdig_len = bytes_read_le_at(bytes, base + 36, 4) as i64
+        val body_off = bytes_read_le_at(bytes, base + 40, 4) as i64
+        val body_len = bytes_read_le_at(bytes, base + 44, 4) as i64
 
         if not _fpt_kind_valid(kind):
             return Err("row-kind-invalid")
@@ -643,12 +768,11 @@ fn _fpt_publish_backing_file(storage_root: text, artifact: FrozenProviderArtifac
                         return Err("provider-concurrent-read-failed")
             Err("provider-publish-failed")
 
-# Evict only unpinned entries (pin_count == 0). Never evicts a generation
-# whose pin_count > 0 (`Paused reader` invariant).
-# reason: boolean retention policy controls whether non-latest unpinned generations are pruned
-@allow(primitive_api)
-pub fn frozen_provider_evict_unpinned_v1(store: FrozenProviderStoreV1,
-        keep_latest_only: bool) -> FrozenProviderStoreV1:
+fn _fpt_evict_unpinned_impl(
+    store: FrozenProviderStoreV1,
+    port: FrozenProviderMmapPortV1?,
+    keep_latest_only: bool
+) -> FrozenProviderStoreV1:
     var out = store
     var remaining_lru: [text] = []
     for key in out.lru_order:
@@ -662,6 +786,15 @@ pub fn frozen_provider_evict_unpinned_v1(store: FrozenProviderStoreV1,
             (out.artifacts.keys().len() > out.max_entries)
         val should_evict = pins == 0 and (over_budget or (keep_latest_only and not is_latest))
         if should_evict:
+            match port:
+                case Some(p):
+                    match art.mapped_handle:
+                        case Some(h):
+                            _ = frozen_provider_mmap_detach_v1(p, h)
+                        case None:
+                            pass_do_nothing
+                case None:
+                    pass_do_nothing
             out.resident_bytes = out.resident_bytes - art.encoded_bytes.len()
             if out.resident_bytes < 0: out.resident_bytes = 0
             out.artifacts.remove(key)
@@ -671,6 +804,24 @@ pub fn frozen_provider_evict_unpinned_v1(store: FrozenProviderStoreV1,
             remaining_lru.push(key)
     out.lru_order = remaining_lru
     out
+
+# Evict only unpinned entries (pin_count == 0). Never evicts a generation
+# whose pin_count > 0 (`Paused reader` invariant).
+# reason: boolean retention policy controls whether non-latest unpinned generations are pruned
+@allow(primitive_api)
+pub fn frozen_provider_evict_unpinned_v1(store: FrozenProviderStoreV1,
+        keep_latest_only: bool) -> FrozenProviderStoreV1:
+    _fpt_evict_unpinned_impl(store, None, keep_latest_only)
+
+# Evict unpinned entries and detach any mapped FPT1/FPT2 backing handles via `port`.
+# reason: boolean retention policy controls whether non-latest unpinned generations are pruned
+@allow(primitive_api)
+pub fn frozen_provider_evict_unpinned_mmap_v1(
+    store: FrozenProviderStoreV1,
+    port: FrozenProviderMmapPortV1,
+    keep_latest_only: bool
+) -> FrozenProviderStoreV1:
+    _fpt_evict_unpinned_impl(store, Some(port), keep_latest_only)
 
 # Publish an immutable sealed artifact without overwriting earlier generations.
 pub fn frozen_provider_publish_v1(store: FrozenProviderStoreV1,
@@ -946,16 +1097,626 @@ pub fn frozen_provider_stats_sdn_v1(store: FrozenProviderStoreV1) -> text:
     ]
     lines.join("\n")
 
-export FPT_HEADER_BYTES_V1, FPT_ROW_BYTES_V1, FPT_TRAILER_DIGEST_BYTES_V1, FPT_VERSION_V1
+# ============================================================================
+# FPT2 Interface-HIR & Provider Declaration Pack Slab Codec & Mmap Queries
+# ============================================================================
+
+class _Fpt2InternState:
+    var pool: _FptByteBuf
+    var offsets: Dict<text, (i64, i64)>
+
+    static fn empty() -> _Fpt2InternState:
+        _Fpt2InternState(pool: _FptByteBuf.empty(), offsets: {})
+
+    me intern(value: text) -> Result<(i64, i64), text>:
+        if self.offsets.contains_key(value):
+            return Ok(self.offsets[value])
+        val raw = text_to_utf8_bytes(value)
+        if not utf8_bytes_valid(raw):
+            return Err("invalid-utf8-span")
+        val off = self.pool.bytes.len()
+        val slen = raw.len()
+        self.pool.append(raw)
+        self.offsets[value] = (off, slen)
+        Ok((off, slen))
+
+struct _Fpt2SortedMod:
+    key16: [u8]
+    module_id: text
+    variant_digest: text
+    decls: [Fpt2DeclInputV1]
+
+fn _fpt2_sort_modules(modules: [Fpt2ModuleInputV1]) -> Result<[_Fpt2SortedMod], text>:
+    var items: [_Fpt2SortedMod] = []
+    var seen: Dict<text, bool> = {}
+    for m in modules:
+        if m.provider_id == "":
+            return Err("provider-id-empty")
+        if seen.contains_key(m.provider_id):
+            return Err("duplicate-provider-id")
+        seen[m.provider_id] = true
+        val key16 = _fpt_module_key16_bytes(m.provider_id)
+        if key16.len() != 16:
+            return Err("invalid-module-key")
+        var sorted_decls: [Fpt2DeclInputV1] = []
+        var seen_decls: Dict<text, bool> = {}
+        for d in m.decls:
+            if d.base.name == "" or not _fpt_kind_valid(d.base.kind):
+                return Err("invalid-decl-entry")
+            if seen_decls.contains_key(d.base.name):
+                return Err("duplicate-decl-name")
+            seen_decls[d.base.name] = true
+            sorted_decls.push(d)
+        var di = 1
+        while di < sorted_decls.len():
+            val cur = sorted_decls[di]
+            var dj = di
+            while dj > 0 and _fpt_compare_text_utf8(cur.base.name, sorted_decls[dj - 1].base.name) < 0:
+                sorted_decls[dj] = sorted_decls[dj - 1]
+                dj = dj - 1
+            sorted_decls[dj] = cur
+            di = di + 1
+        items.push(_Fpt2SortedMod(
+            key16: key16,
+            module_id: m.provider_id,
+            variant_digest: m.variant_digest,
+            decls: sorted_decls
+        ))
+    var mi = 1
+    while mi < items.len():
+        val cur = items[mi]
+        var mj = mi
+        while mj > 0 and _fpt_compare_bytes(cur.key16, items[mj - 1].key16) < 0:
+            items[mj] = items[mj - 1]
+            mj = mj - 1
+        items[mj] = cur
+        mi = mi + 1
+    Ok(items)
+
+# Seal multiple provider modules into one 64-byte-aligned FPT2 pack slab.
+# reason: generation is an explicit positive revision integer on the boundary
+@allow(primitive_api)
+pub fn frozen_provider_fpt2_encode_pack_v1(
+    modules: [Fpt2ModuleInputV1],
+    generation: i64
+) -> Result<[u8], text>:
+    if generation <= 0:
+        return Err("generation-must-be-positive")
+    val sorted_res = _fpt2_sort_modules(modules)
+    if sorted_res.is_err():
+        return Err(sorted_res.unwrap_err())
+    val sorted_mods = sorted_res.unwrap()
+
+    var intern = _Fpt2InternState.empty()
+    var mod_dir_buf = _FptByteBuf.empty()
+    var decl_table_buf = _FptByteBuf.empty()
+    var type_arena_buf = _FptByteBuf.empty()
+    var layout_arena_buf = _FptByteBuf.empty()
+    var body_pool = _FptByteBuf.empty()
+    var total_decls = 0
+
+    for m in sorted_mods:
+        val mn_t = intern.intern(m.module_id)?
+        val name_off = mn_t.0
+        val name_len = mn_t.1
+
+        val vr_t = intern.intern(m.variant_digest)?
+        val var_off = vr_t.0
+        val var_len = vr_t.1
+
+        val decl_start_ord = total_decls
+        val decl_count = m.decls.len()
+
+        mod_dir_buf.append(m.key16)
+        mod_dir_buf.push_u32(name_off)
+        mod_dir_buf.push_u32(name_len)
+        mod_dir_buf.push_u32(var_off)
+        mod_dir_buf.push_u32(var_len)
+        mod_dir_buf.push_u32(decl_start_ord)
+        mod_dir_buf.push_u32(decl_count)
+
+        for d in m.decls:
+            val item = d.base
+            val t1 = intern.intern(item.name)?
+            val t2 = intern.intern(item.signature_digest)?
+            val t3 = intern.intern(item.abi_digest)?
+            val t4 = intern.intern(item.body_digest)?
+
+            val body_off = body_pool.bytes.len()
+            val body_len = if item.is_inline: item.inline_body_bytes.len() else: 0
+            if item.is_inline and item.inline_body_bytes.len() > 0:
+                body_pool.append(item.inline_body_bytes)
+
+            var flags = 0
+            if item.is_public: flags = flags + FPT_FLAG_PUBLIC
+            if item.is_inline: flags = flags + FPT_FLAG_INLINE
+
+            val type_off = type_arena_buf.bytes.len()
+            for tn in d.type_nodes:
+                if not (_fpt_u32_valid(tn.type_tag) and _fpt_u32_valid(tn.flags) and
+                        _fpt_u32_valid(tn.param_start) and _fpt_u32_valid(tn.param_count)):
+                    return Err("fpt2-u32-out-of-range")
+                val tt = intern.intern(tn.name)?
+                type_arena_buf.push_u32(tn.type_tag)
+                type_arena_buf.push_u32(tn.flags)
+                type_arena_buf.push_u32(tt.0)
+                type_arena_buf.push_u32(tt.1)
+                type_arena_buf.push_u32(tn.param_start)
+                type_arena_buf.push_u32(tn.param_count)
+            val type_len = type_arena_buf.bytes.len() - type_off
+
+            val layout_off = layout_arena_buf.bytes.len()
+            for ln in d.layout_nodes:
+                if not (_fpt_u32_valid(ln.layout_kind) and _fpt_u32_valid(ln.ordinal_or_slot) and
+                        _fpt_u32_valid(ln.byte_offset_or_tag) and _fpt_u32_valid(ln.byte_size_or_type_idx)):
+                    return Err("fpt2-u32-out-of-range")
+                val lt = intern.intern(ln.name)?
+                layout_arena_buf.push_u32(ln.layout_kind)
+                layout_arena_buf.push_u32(ln.ordinal_or_slot)
+                layout_arena_buf.push_u32(lt.0)
+                layout_arena_buf.push_u32(lt.1)
+                layout_arena_buf.push_u32(ln.byte_offset_or_tag)
+                layout_arena_buf.push_u32(ln.byte_size_or_type_idx)
+            val layout_len = layout_arena_buf.bytes.len() - layout_off
+
+            val row48 = FrozenProviderDeclRowV1(
+                name_off: t1.0, name_len: t1.1,
+                kind: item.kind, flags: flags,
+                sig_digest_off: t2.0, sig_digest_len: t2.1,
+                abi_digest_off: t3.0, abi_digest_len: t3.1,
+                body_digest_off: t4.0, body_digest_len: t4.1,
+                body_off: body_off, body_len: body_len
+            )
+            decl_table_buf.push_decl_row_48(row48)
+            decl_table_buf.push_u32(type_off)
+            decl_table_buf.push_u32(type_len)
+            decl_table_buf.push_u32(layout_off)
+            decl_table_buf.push_u32(layout_len)
+            total_decls = total_decls + 1
+
+    val str_pool = intern.pool.bytes
+    val mod_dir_off = FPT2_HEADER_BYTES_V1
+    val mod_dir_len = mod_dir_buf.bytes.len()
+    val decl_table_off = ((mod_dir_off + mod_dir_len + 63) / 64) * 64
+    val decl_table_len = decl_table_buf.bytes.len()
+    val type_arena_off = ((decl_table_off + decl_table_len + 63) / 64) * 64
+    val type_arena_len = type_arena_buf.bytes.len()
+    val layout_arena_off = ((type_arena_off + type_arena_len + 63) / 64) * 64
+    val layout_arena_len = layout_arena_buf.bytes.len()
+    val str_pool_off = ((layout_arena_off + layout_arena_len + 63) / 64) * 64
+    val str_pool_len = str_pool.len()
+    val body_section_off = ((str_pool_off + str_pool_len + 63) / 64) * 64
+    val body_section_len = body_pool.bytes.len()
+    val payload_end = body_section_off + body_section_len
+    if payload_end + FPT2_TRAILER_DIGEST_BYTES_V1 > FPT2_MAX_BACKING_BYTES_V1:
+        return Err("artifact-exceeds-max-bytes")
+
+    var enc_buf = _FptByteBuf(bytes: [0x46u8, 0x50u8, 0x54u8, 0x32u8])  # "FPT2"
+    enc_buf.push_u32(FPT2_VERSION_V1)
+    enc_buf.push_u32(FPT2_LAYOUT_TAG_V1)
+    enc_buf.push_u32(sorted_mods.len())
+    enc_buf.push_u32(total_decls)
+    enc_buf.push_u32(generation)
+    enc_buf.push_u32(mod_dir_off)
+    enc_buf.push_u32(mod_dir_len)
+    enc_buf.push_u32(decl_table_off)
+    enc_buf.push_u32(decl_table_len)
+    enc_buf.push_u32(type_arena_off)
+    enc_buf.push_u32(type_arena_len)
+    enc_buf.push_u32(layout_arena_off)
+    enc_buf.push_u32(layout_arena_len)
+    enc_buf.push_u32(str_pool_off)
+    enc_buf.push_u32(str_pool_len)
+    enc_buf.push_u32(body_section_off)
+    enc_buf.push_u32(body_section_len)
+    enc_buf.push_u32(payload_end)
+    enc_buf.push_u32(0)
+    var pad_i = 0
+    while pad_i < 48:
+        enc_buf.bytes.push(0u8)
+        pad_i = pad_i + 1
+
+    enc_buf.append(mod_dir_buf.bytes)
+    enc_buf.pad64()
+    enc_buf.append(decl_table_buf.bytes)
+    enc_buf.pad64()
+    enc_buf.append(type_arena_buf.bytes)
+    enc_buf.pad64()
+    enc_buf.append(layout_arena_buf.bytes)
+    enc_buf.pad64()
+    enc_buf.append(str_pool)
+    enc_buf.pad64()
+    enc_buf.append(body_pool.bytes)
+
+    val digest = sha256_u8_hex(enc_buf.bytes)
+    val trailer_bytes = text_to_utf8_bytes(digest)
+    if trailer_bytes.len() != FPT2_TRAILER_DIGEST_BYTES_V1:
+        return Err("digest-trailer-length-mismatch")
+    enc_buf.append(trailer_bytes)
+    Ok(enc_buf.bytes)
+
+fn _fpt2_decode_decl_from_row_bytes(
+    row_bytes: [u8],
+    provider_id: text,
+    artifact_id: text,
+    generation: i64,
+    ordinal: i64,
+    type_arena_len: i64,
+    layout_arena_len: i64,
+    body_section_len: i64,
+    str_pool_len: i64,
+    read_str: fn(i64, i64) -> Result<text, text>,
+    read_type_slice: fn(i64, i64) -> Result<[u8], text>,
+    read_layout_slice: fn(i64, i64) -> Result<[u8], text>
+) -> Result<Fpt2ResolvedDeclV1, text>:
+    if row_bytes.len() != FPT2_DECL_ROW_BYTES_V1:
+        return Err("truncated-or-out-of-bounds")
+    val name_off = bytes_read_le_at(row_bytes, 0, 4) as i64
+    val name_len = bytes_read_le_at(row_bytes, 4, 4) as i64
+    val kind = bytes_read_le_at(row_bytes, 8, 4) as i64
+    val flags = bytes_read_le_at(row_bytes, 12, 4) as i64
+    val sig_off = bytes_read_le_at(row_bytes, 16, 4) as i64
+    val sig_len = bytes_read_le_at(row_bytes, 20, 4) as i64
+    val abi_off = bytes_read_le_at(row_bytes, 24, 4) as i64
+    val abi_len = bytes_read_le_at(row_bytes, 28, 4) as i64
+    val bdig_off = bytes_read_le_at(row_bytes, 32, 4) as i64
+    val bdig_len = bytes_read_le_at(row_bytes, 36, 4) as i64
+    val body_off = bytes_read_le_at(row_bytes, 40, 4) as i64
+    val body_len = bytes_read_le_at(row_bytes, 44, 4) as i64
+    val type_off = bytes_read_le_at(row_bytes, 48, 4) as i64
+    val type_len = bytes_read_le_at(row_bytes, 52, 4) as i64
+    val layout_off = bytes_read_le_at(row_bytes, 56, 4) as i64
+    val layout_len = bytes_read_le_at(row_bytes, 60, 4) as i64
+
+    if not _fpt_kind_valid(kind):
+        return Err("row-kind-invalid")
+    if not _fpt_range_valid(body_section_len, body_off, body_len):
+        return Err("truncated-or-out-of-bounds")
+    if (not _fpt_range_valid(type_arena_len, type_off, type_len) or
+            type_len % FPT2_TYPE_RECORD_BYTES_V1 != 0):
+        return Err("truncated-or-out-of-bounds")
+    if (not _fpt_range_valid(layout_arena_len, layout_off, layout_len) or
+            layout_len % FPT2_LAYOUT_RECORD_BYTES_V1 != 0):
+        return Err("truncated-or-out-of-bounds")
+    if (not _fpt_range_valid(str_pool_len, name_off, name_len) or
+            not _fpt_range_valid(str_pool_len, sig_off, sig_len) or
+            not _fpt_range_valid(str_pool_len, abi_off, abi_len) or
+            not _fpt_range_valid(str_pool_len, bdig_off, bdig_len)):
+        return Err("truncated-or-out-of-bounds")
+
+    val dname = read_str(name_off, name_len)?
+    if dname == "":
+        return Err("row-duplicate-or-empty-name")
+    val sig_d = read_str(sig_off, sig_len)?
+    val abi_d = read_str(abi_off, abi_len)?
+    val body_d = read_str(bdig_off, bdig_len)?
+
+    var tnodes: [Fpt2TypeNodeInputV1] = []
+    if type_len > 0:
+        val tbytes = read_type_slice(type_off, type_len)?
+        val tcount = type_len / FPT2_TYPE_RECORD_BYTES_V1
+        var ti = 0
+        while ti < tcount:
+            val tb = ti * FPT2_TYPE_RECORD_BYTES_V1
+            val tname_off = bytes_read_le_at(tbytes, tb + 8, 4) as i64
+            val tname_len = bytes_read_le_at(tbytes, tb + 12, 4) as i64
+            if not _fpt_range_valid(str_pool_len, tname_off, tname_len):
+                return Err("truncated-or-out-of-bounds")
+            val tname = read_str(tname_off, tname_len)?
+            tnodes.push(Fpt2TypeNodeInputV1(
+                type_tag: bytes_read_le_at(tbytes, tb, 4) as i64,
+                flags: bytes_read_le_at(tbytes, tb + 4, 4) as i64,
+                name: tname,
+                param_start: bytes_read_le_at(tbytes, tb + 16, 4) as i64,
+                param_count: bytes_read_le_at(tbytes, tb + 20, 4) as i64
+            ))
+            ti = ti + 1
+
+    var lnodes: [Fpt2LayoutNodeInputV1] = []
+    if layout_len > 0:
+        val lbytes = read_layout_slice(layout_off, layout_len)?
+        val lcount = layout_len / FPT2_LAYOUT_RECORD_BYTES_V1
+        var li = 0
+        while li < lcount:
+            val lb = li * FPT2_LAYOUT_RECORD_BYTES_V1
+            val lname_off = bytes_read_le_at(lbytes, lb + 8, 4) as i64
+            val lname_len = bytes_read_le_at(lbytes, lb + 12, 4) as i64
+            if not _fpt_range_valid(str_pool_len, lname_off, lname_len):
+                return Err("truncated-or-out-of-bounds")
+            val lname = read_str(lname_off, lname_len)?
+            lnodes.push(Fpt2LayoutNodeInputV1(
+                layout_kind: bytes_read_le_at(lbytes, lb, 4) as i64,
+                ordinal_or_slot: bytes_read_le_at(lbytes, lb + 4, 4) as i64,
+                name: lname,
+                byte_offset_or_tag: bytes_read_le_at(lbytes, lb + 16, 4) as i64,
+                byte_size_or_type_idx: bytes_read_le_at(lbytes, lb + 20, 4) as i64
+            ))
+            li = li + 1
+
+    val resolved = ResolvedProviderDeclV1(
+        decl_ref: ProviderDeclRefV1(
+            artifact_id: artifact_id,
+            provider_id: provider_id,
+            generation: generation,
+            table_kind: FPT_TABLE_DECL,
+            ordinal: ordinal
+        ),
+        name: dname,
+        kind: kind,
+        is_public: (flags & FPT_FLAG_PUBLIC) != 0,
+        is_inline: (flags & FPT_FLAG_INLINE) != 0,
+        signature_digest: sig_d,
+        abi_digest: abi_d,
+        body_digest: body_d,
+        inline_body_len: body_len
+    )
+    Ok(Fpt2ResolvedDeclV1(
+        decl: resolved,
+        type_nodes: tnodes,
+        layout_nodes: lnodes,
+        body_off: body_off,
+        body_len: body_len
+    ))
+
+# Validate full FPT2 blob (header, alignment, bounds, UTF-8 spans, and SHA-256 trailer).
+pub fn frozen_provider_fpt2_decode_validated_v1(bytes: [u8]) -> Result<FrozenProviderArtifactV1, text>:
+    val hdr = frozen_provider_mmap_parse_fpt2_header_v1(bytes, bytes.len())?
+    val claimed_digest = _fpt_verify_trailer_sha256(bytes, hdr.payload_end)?
+
+    var first_provider = ""
+    var first_variant = ""
+    var prev_key16: [u8] = []
+    var expected_ord = 0
+    var mi = 0
+    while mi < hdr.module_count:
+        val mbase = hdr.mod_dir_off + mi * FPT2_MOD_DIR_ENTRY_BYTES_V1
+        val key16 = _fpt_slice_bytes(bytes, mbase, 16)
+        if mi > 0 and _fpt_compare_bytes(prev_key16, key16) >= 0:
+            return Err("fpt2-unsorted-module-dir")
+        prev_key16 = key16
+        val mn_off = bytes_read_le_at(bytes, mbase + 16, 4) as i64
+        val mn_len = bytes_read_le_at(bytes, mbase + 20, 4) as i64
+        val vr_off = bytes_read_le_at(bytes, mbase + 24, 4) as i64
+        val vr_len = bytes_read_le_at(bytes, mbase + 28, 4) as i64
+        val d_start = bytes_read_le_at(bytes, mbase + 32, 4) as i64
+        val d_count = bytes_read_le_at(bytes, mbase + 36, 4) as i64
+        if d_start != expected_ord or not _fpt_range_valid(hdr.decl_row_count, d_start, d_count):
+            return Err("truncated-or-out-of-bounds")
+        expected_ord = expected_ord + d_count
+        val mname = _fpt_decode_utf8_range(bytes, hdr.str_pool_off, hdr.str_pool_len, mn_off, mn_len)?
+        if mname == "":
+            return Err("provider-id-empty")
+        val vname = _fpt_decode_utf8_range(bytes, hdr.str_pool_off, hdr.str_pool_len, vr_off, vr_len)?
+        if mi == 0:
+            first_provider = mname
+            first_variant = vname
+        var prev_dname = ""
+        var di = 0
+        while di < d_count:
+            val ord = d_start + di
+            val rbytes = _fpt_slice_bytes(bytes, hdr.decl_table_off + ord * FPT2_DECL_ROW_BYTES_V1, FPT2_DECL_ROW_BYTES_V1)
+            val dr = _fpt2_decode_decl_from_row_bytes(
+                rbytes, mname, claimed_digest, hdr.generation, ord,
+                hdr.type_arena_len, hdr.layout_arena_len, hdr.body_section_len, hdr.str_pool_len,
+                \off, len: _fpt_decode_utf8_range(bytes, hdr.str_pool_off, hdr.str_pool_len, off, len),
+                \off, len: Ok(_fpt_slice_bytes(bytes, hdr.type_arena_off + off, len)),
+                \off, len: Ok(_fpt_slice_bytes(bytes, hdr.layout_arena_off + off, len))
+            )?
+            if di > 0 and _fpt_compare_text_utf8(prev_dname, dr.decl.name) >= 0:
+                return Err("fpt2-unsorted-decl-rows")
+            prev_dname = dr.decl.name
+            di = di + 1
+        mi = mi + 1
+    if expected_ord != hdr.decl_row_count:
+        return Err("truncated-or-out-of-bounds")
+
+    val prov_label = if first_provider != "": first_provider else: "fpt2-pack"
+    val artifact_id = sha256_text("{prov_label}@{hdr.generation}:{claimed_digest}")
+    Ok(FrozenProviderArtifactV1(
+        artifact_id: artifact_id,
+        provider_id: prov_label,
+        generation: hdr.generation,
+        variant_digest: first_variant,
+        content_digest: claimed_digest,
+        encoded_bytes: bytes,
+        string_pool_offset: hdr.str_pool_off,
+        string_pool_len: hdr.str_pool_len,
+        body_section_offset: hdr.body_section_off,
+        body_section_len: hdr.body_section_len,
+        rows: [],
+        name_to_ordinal: {},
+        backing_path: "",
+        mapped_handle: None
+    ))
+
+# Attach a mapped FPT2 slab as a zero-heap-copy FrozenProviderArtifactV1 (`encoded_bytes: []`, `rows: []`).
+# reason: integer generation and verify_trailer boolean govern persistent mmap attach behavior
+@allow(primitive_api)
+pub fn frozen_provider_fpt2_attach_artifact_v1(
+    port: FrozenProviderMmapPortV1,
+    root_dir: text,
+    rel_path: text,
+    provider_id: text,
+    generation: i64,
+    content_digest: text,
+    verify_trailer: bool
+) -> Result<FrozenProviderArtifactV1, text>:
+    val att = frozen_provider_mmap_attach_v1(port, root_dir, rel_path, provider_id, generation, content_digest)
+    if not att.ok:
+        return Err(att.error)
+    val handle = att.handle
+    if handle.format_version != FPT2_VERSION_V1:
+        _ = frozen_provider_mmap_detach_v1(port, handle)
+        return Err("expected-fpt2-format")
+    if verify_trailer:
+        val ver = frozen_provider_mmap_verify_fpt2_trailer_v1(port, handle)
+        if ver.is_err():
+            _ = frozen_provider_mmap_detach_v1(port, handle)
+            return Err(ver.unwrap_err())
+    val artifact_id = sha256_text("{provider_id}@{handle.generation}:{handle.content_digest}")
+    Ok(FrozenProviderArtifactV1(
+        artifact_id: artifact_id,
+        provider_id: provider_id,
+        generation: handle.generation,
+        variant_digest: "",
+        content_digest: handle.content_digest,
+        encoded_bytes: [],
+        string_pool_offset: handle.str_pool_off,
+        string_pool_len: handle.str_pool_len,
+        body_section_offset: handle.body_section_off,
+        body_section_len: handle.body_section_len,
+        rows: [],
+        name_to_ordinal: {},
+        backing_path: rel_path,
+        mapped_handle: Some(handle)
+    ))
+
+fn _fpt2_mmap_read_str(
+    port: FrozenProviderMmapPortV1,
+    handle: FrozenProviderMappedHandleV1,
+    rel_off: i64,
+    length: i64
+) -> Result<text, text>:
+    if not _fpt_range_valid(handle.str_pool_len, rel_off, length):
+        return Err("truncated-or-out-of-bounds")
+    frozen_provider_mmap_read_utf8_v1(port, handle, (handle.str_pool_off + rel_off).to_u64(), length.to_u64())
+
+fn _fpt2_mmap_read_slice_checked(
+    port: FrozenProviderMmapPortV1,
+    handle: FrozenProviderMappedHandleV1,
+    section_off: i64,
+    section_len: i64,
+    rel_off: i64,
+    length: i64
+) -> Result<[u8], text>:
+    if not _fpt_range_valid(section_len, rel_off, length):
+        return Err("truncated-or-out-of-bounds")
+    val rd = frozen_provider_mmap_read_slice_v1(port, handle, (section_off + rel_off).to_u64(), length.to_u64())
+    if not rd.ok:
+        return Err(rd.error)
+    Ok(rd.bytes)
+
+# O(log M) binary-search module lookup directly on a mapped FPT2 slab.
+pub fn frozen_provider_fpt2_lookup_module_v1(
+    port: FrozenProviderMmapPortV1,
+    handle: FrozenProviderMappedHandleV1,
+    module_id: text
+) -> Result<Fpt2ModuleDirectoryEntryV1, text>:
+    if not handle.open or not handle.magic_valid or handle.format_version != FPT2_VERSION_V1:
+        return Err("handle-closed-or-not-fpt2")
+    if module_id == "" or handle.module_count == 0:
+        return Err("module-not-found")
+    val target_key = _fpt_module_key16_bytes(module_id)
+    if target_key.len() != 16:
+        return Err("invalid-module-key")
+    var lo = 0
+    var hi = handle.module_count - 1
+    while lo <= hi:
+        val mid = lo + (hi - lo) / 2
+        val entry_off = handle.mod_dir_off + mid * FPT2_MOD_DIR_ENTRY_BYTES_V1
+        val rd = frozen_provider_mmap_read_slice_v1(port, handle, entry_off.to_u64(), FPT2_MOD_DIR_ENTRY_BYTES_V1.to_u64())
+        if not rd.ok:
+            return Err(rd.error)
+        val eb = rd.bytes
+        val entry_key = _fpt_slice_bytes(eb, 0, 16)
+        val cmp = _fpt_compare_bytes(target_key, entry_key)
+        if cmp < 0:
+            hi = mid - 1
+        elif cmp > 0:
+            lo = mid + 1
+        else:
+            val mn_off = bytes_read_le_at(eb, 16, 4) as i64
+            val mn_len = bytes_read_le_at(eb, 20, 4) as i64
+            val vr_off = bytes_read_le_at(eb, 24, 4) as i64
+            val vr_len = bytes_read_le_at(eb, 28, 4) as i64
+            val d_start = bytes_read_le_at(eb, 32, 4) as i64
+            val d_count = bytes_read_le_at(eb, 36, 4) as i64
+            if not _fpt_range_valid(handle.decl_row_count, d_start, d_count):
+                return Err("truncated-or-out-of-bounds")
+            val found_name = _fpt2_mmap_read_str(port, handle, mn_off, mn_len)?
+            if found_name != module_id:
+                return Err("module-key-collision-mismatch")
+            val found_var = _fpt2_mmap_read_str(port, handle, vr_off, vr_len)?
+            return Ok(Fpt2ModuleDirectoryEntryV1(
+                module_id: found_name,
+                variant_digest: found_var,
+                decl_start_ord: d_start,
+                decl_count: d_count
+            ))
+    Err("module-not-found")
+
+# O(log M + log D) binary-search declaration lookup directly on a mapped FPT2 slab.
+pub fn frozen_provider_fpt2_lookup_decl_v1(
+    port: FrozenProviderMmapPortV1,
+    handle: FrozenProviderMappedHandleV1,
+    module_id: text,
+    decl_name: text
+) -> Result<Fpt2ResolvedDeclV1, text>:
+    if decl_name == "":
+        return Err("decl-name-empty")
+    val mod_entry = frozen_provider_fpt2_lookup_module_v1(port, handle, module_id)?
+    if mod_entry.decl_count == 0:
+        return Err("decl-not-found")
+    var lo = 0
+    var hi = mod_entry.decl_count - 1
+    while lo <= hi:
+        val mid = lo + (hi - lo) / 2
+        val ord = mod_entry.decl_start_ord + mid
+        val row_off = handle.decl_table_off + ord * FPT2_DECL_ROW_BYTES_V1
+        val rd = frozen_provider_mmap_read_slice_v1(port, handle, row_off.to_u64(), FPT2_DECL_ROW_BYTES_V1.to_u64())
+        if not rd.ok:
+            return Err(rd.error)
+        val rbytes = rd.bytes
+        val n_off = bytes_read_le_at(rbytes, 0, 4) as i64
+        val n_len = bytes_read_le_at(rbytes, 4, 4) as i64
+        val cur_name = _fpt2_mmap_read_str(port, handle, n_off, n_len)?
+        val cmp = _fpt_compare_text_utf8(decl_name, cur_name)
+        if cmp < 0:
+            hi = mid - 1
+        elif cmp > 0:
+            lo = mid + 1
+        else:
+            return _fpt2_decode_decl_from_row_bytes(
+                rbytes, module_id, handle.content_digest, handle.generation, ord,
+                handle.type_arena_len, handle.layout_arena_len, handle.body_section_len, handle.str_pool_len,
+                \off, len: _fpt2_mmap_read_str(port, handle, off, len),
+                \off, len: _fpt2_mmap_read_slice_checked(port, handle, handle.type_arena_off, handle.type_arena_len, off, len),
+                \off, len: _fpt2_mmap_read_slice_checked(port, handle, handle.layout_arena_off, handle.layout_arena_len, off, len)
+            )
+    Err("decl-not-found")
+
+pub fn frozen_provider_fpt2_load_inline_body_mmap_v1(
+    port: FrozenProviderMmapPortV1,
+    handle: FrozenProviderMappedHandleV1,
+    module_id: text,
+    decl_name: text
+) -> Result<[u8], text>:
+    val resolved = frozen_provider_fpt2_lookup_decl_v1(port, handle, module_id, decl_name)?
+    if not resolved.decl.is_inline:
+        return Err("decl-is-not-inline")
+    _fpt2_mmap_read_slice_checked(
+        port, handle, handle.body_section_off, handle.body_section_len,
+        resolved.body_off, resolved.body_len)
+
+export FPT_HEADER_BYTES_V1, FPT_ROW_BYTES_V1, FPT_TRAILER_DIGEST_BYTES_V1, FPT_VERSION_V1, FPT_VERSION_V2
 export FPT_TABLE_DECL, FPT_TABLE_INLINE_BODY
 export FPT_DECL_FN, FPT_DECL_STRUCT, FPT_DECL_CLASS, FPT_DECL_ENUM, FPT_DECL_TRAIT, FPT_DECL_CONST, FPT_DECL_EXTERN_FN
+export FPT2_TYPE_PRIM, FPT2_TYPE_NAMED, FPT2_TYPE_FN, FPT2_TYPE_ARRAY, FPT2_TYPE_OPTION
+export FPT2_TYPE_RESULT, FPT2_TYPE_TUPLE, FPT2_TYPE_STRUCT, FPT2_TYPE_ENUM, FPT2_TYPE_GENERIC
+export FPT2_LAYOUT_FIELD, FPT2_LAYOUT_VARIANT, FPT2_LAYOUT_VTABLE_SLOT, FPT2_LAYOUT_HEADER
 export ProviderDeclInputV1, ProviderDeclRefV1, FrozenProviderDeclRowV1, ResolvedProviderDeclV1
+export Fpt2TypeNodeInputV1, Fpt2LayoutNodeInputV1, Fpt2DeclInputV1, Fpt2ModuleInputV1
+export Fpt2ModuleDirectoryEntryV1, Fpt2ResolvedDeclV1
 export FrozenProviderBuilderV1, FrozenProviderArtifactV1, ProviderPinLeaseV1
 export ImporterBindingEntryV1, ImporterBindingOverlayV1, FrozenProviderStoreV1
 export FrozenProviderPinResultV1, FrozenProviderResolveResultV1, FrozenProviderBodyResultV1
 export frozen_provider_builder_new_v1, frozen_provider_builder_add_v1, frozen_provider_seal_v1
 export frozen_provider_decode_validated_v1
-export frozen_provider_store_new_v1, frozen_provider_publish_v1, frozen_provider_evict_unpinned_v1
+export frozen_provider_fpt2_encode_pack_v1, frozen_provider_fpt2_decode_validated_v1
+export frozen_provider_fpt2_attach_artifact_v1, frozen_provider_fpt2_lookup_module_v1
+export frozen_provider_fpt2_lookup_decl_v1, frozen_provider_fpt2_load_inline_body_mmap_v1
+export frozen_provider_store_new_v1, frozen_provider_publish_v1
+export frozen_provider_evict_unpinned_v1, frozen_provider_evict_unpinned_mmap_v1
 export frozen_provider_pin_v1, frozen_provider_pin_latest_v1, frozen_provider_retire_pin_v1
 export frozen_provider_pin_count_v1, frozen_provider_has_generation_v1
 export frozen_provider_overlay_new_v1, frozen_provider_overlay_bind_v1, frozen_provider_decl_ref_v1
