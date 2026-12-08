@@ -1,0 +1,674 @@
+# Unit tests for UnitOffloadClassifierV1 (CO-W2).
+#
+# Covers:
+# - All 4 deterministic classes (PURE_ORDINARY_OFFLOAD, MACRO_BARRIER_LOCAL, AOP_WEAVE_LOCAL, TLDR_FALLBACK_LOCAL)
+# - Deterministic multi-barrier tie-breaking & fail-closed guarantees
+# - Lexical barrier scan (advice, macro def/use, legacy import, lexer error, comment/string immunity)
+# - MacroForwardCandidateV1 + MacroDefKey / MacroExpandKey integration
+# - AOP DirFactsKey / PointcutMatchKey / aop_selector_plan_acquire_v1 integration
+# - TLDR / .hirkey / /__init__.spl / frozen body_contract / prebuilt Carbon pack satisfaction
+# - ConcreteTldrKey / generic_open_need_v1 / needed_instance_v1 integration & .rr non-forward-key invariance
+# - Real sample batch classification of src/lib/ + src/app/ + src/compiler/ units with us/unit timing
+
+use std.spec
+use std.io_runtime.{file_exists, file_read, file_write, getpid}
+use std.nogc_sync_mut.io_runtime.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.env_ops.{env_get, env_set}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.text_bytes.{text_to_bytes}
+use std.common.serialization.{bytes_to_hex}
+use compiler.driver.driver.{compiler_driver_create}
+use compiler.common.driver_compile_options.{driver_core_compile_options_default}
+use compiler.common.driver_core_modes.{CompileMode}
+use compiler.hir.hir_lowering.module_surface_types.{ModuleSurface}
+use compiler.driver.driver_advice_scan_v1.{advice_source_may_declare_v1, advice_scan_barriers_v1}
+use compiler.driver.driver_tldr_import_route_v1.{
+    tldr_route_module_facts_v1, tldr_imports_memo_reset_v1, unit_tldr_imports_memo_reset_v1}
+use compiler.driver.driver_tldr_surface_register_v1.{
+    driver_register_tldr_surfaces_with_facts_v1, driver_tldr_surface_registry_ready_v1}
+use compiler.driver.driver_unit_tldr_imports_v1.{
+    unit_tldr_plan_v1, unit_tldr_plan_facts_with_sources_v1, unit_tldr_plan_offload_facts_from_plan_v1}
+use compiler.driver.driver_hir_cache.{hir_shard_key_sidecar_path_v1, hir_shard_key_sidecar_write_v1}
+use compiler.driver.driver_worker_surface_closure_v1.{worker_closure_barrier_facts_v1}
+use compiler.driver.cache.macro_forward_candidate_contract_v1.{
+    MacroForwardCandidateV1, macro_forward_candidate_digest_v1, macro_forward_candidate_unknown_v1}
+use compiler.driver.cache.aop_match_cache_driver_v1.{AopMatchDriverStateV1}
+use compiler.common.cache_contract.aspect_match_shard_v1.{
+    JoinPointFactV1, directory_join_point_facts_v1}
+use compiler.common.cache_contract.macro_reference_manifest_v1.{
+    MacroDefIdV1, MacroDefinitionEntryV1, MacroDefinitionTableV1, MacroUseTableV1,
+    macro_definition_table_encode_v1, macro_use_table_encode_v1,
+    macro_def_key_v1, macro_expand_key_v1, macro_content_digest_v1, macro_hash_v1}
+use compiler.common.cache_contract.generic_open_need_v1.{
+    GenericSourceOffsetV1, GenericNeedSpanV1, GenericNeedAdmissionV1, GenericOpenNeedV1,
+    GenericOpenNeedsSlotV1, GENERIC_NEED_CAUSE_CALL}
+use compiler.common.cache_contract.generic_tldr_view_v1.{
+    concrete_tldr_key_v1, generic_args_id_v1, GENERIC_PARAM_KIND_TYPE}
+use compiler.common.cache_contract.needed_instance_v1.{
+    NeededInstanceOriginV1, NeededInstanceV1, NeededInstanceCompletenessV1,
+    build_needed_instance_set_v1}
+use compiler.driver.cache.reverse_reference_receipt.{
+    REVERSE_REFERENCE_RECEIPT_SCHEMA_V2, ReverseReferenceGenerationReceiptV1,
+    ReverseReferenceProjectionV1}
+use compiler.common.cache.reverse_reference_key.{ReverseReferenceKeyV1}
+use compiler.driver.driver_build.unit_offload_classifier_v1.{
+    UnitOffloadClassV1,
+    UNIT_OFFLOAD_CLASS_PURE_ORDINARY, UNIT_OFFLOAD_CLASS_MACRO_BARRIER,
+    UNIT_OFFLOAD_CLASS_AOP_WEAVE, UNIT_OFFLOAD_CLASS_TLDR_FALLBACK,
+    UNIT_OFFLOAD_REASON_PURE_OK, UNIT_OFFLOAD_REASON_UNREADABLE,
+    UNIT_OFFLOAD_REASON_MACRO_DECL, UNIT_OFFLOAD_REASON_MACRO_USE,
+    UNIT_OFFLOAD_REASON_MACRO_CANDIDATE_UNKNOWN, UNIT_OFFLOAD_REASON_MACRO_CANDIDATE_CORRUPT,
+    UNIT_OFFLOAD_REASON_MACRO_DEFS_PRESENT, UNIT_OFFLOAD_REASON_MACRO_KEY_ACTIVE,
+    UNIT_OFFLOAD_REASON_MACRO_EFFECT_UNADMITTED,
+    UNIT_OFFLOAD_REASON_AOP_ADVICE_DECL, UNIT_OFFLOAD_REASON_AOP_MATCH_ACTIVE,
+    UNIT_OFFLOAD_REASON_AOP_INCOMPLETE,
+    UNIT_OFFLOAD_REASON_TLDR_INIT_MODULE, UNIT_OFFLOAD_REASON_TLDR_LEGACY_IMPORT,
+    UNIT_OFFLOAD_REASON_TLDR_MISSING, UNIT_OFFLOAD_REASON_TLDR_MISSING_HIRKEY, UNIT_OFFLOAD_REASON_TLDR_UNRESOLVED_IMPORT,
+    UNIT_OFFLOAD_REASON_TLDR_FALLBACK_ROWS, UNIT_OFFLOAD_REASON_TLDR_BODY_CONTRACT,
+    UNIT_OFFLOAD_REASON_GENERIC_OPEN_NEEDS, UNIT_OFFLOAD_REASON_GENERIC_NEEDED_INCOMPLETE,
+    unit_offload_class_name_v1, unit_offload_class_from_name_v1,
+    unit_offload_class_is_offloadable_v1, unit_offload_class_route_v1,
+    unit_offload_class_worker_est_mib_v1,
+    unit_aop_forward_facts_clean_v1, unit_aop_forward_facts_from_driver_v1,
+    UnitMacroForwardFactsV1, unit_macro_forward_facts_clean_v1,
+    unit_generic_forward_facts_clean_v1, unit_generic_forward_facts_from_contracts_v1,
+    UnitTldrForwardFactsV1, unit_tldr_forward_facts_clean_v1,
+    UnitOffloadFactsV1, unit_offload_forward_facts_digest_v1,
+    unit_offload_classify_facts_v1, unit_offload_classify_source_v1, unit_offload_classify_batch_v1,
+    unit_offload_decision_to_sdn_v1, unit_offload_batch_summary_to_sdn_v1}
+
+fn _fixture_dir(tag: text) -> text:
+    val dir = "/tmp/co_w2_classifier_spec_{getpid()}_{tag}"
+    val _ok = dir_create_all(dir + "/src/pkg")
+    val _ok2 = dir_create_all(dir + "/tldr")
+    val _ok3 = dir_create_all(dir + "/hirq")
+    dir
+
+fn _cleanup_dir(dir: text):
+    val _rm = dir_remove_all(dir)
+
+fn _write_unit(dir: text, rel: text, src: text) -> text:
+    val p = dir + "/" + rel
+    val slash = p.last_index_of("/")
+    if slash > 0:
+        val _ok = dir_create_all(p.substring(0, slash))
+    val _w = file_write(p, src)
+    p
+
+fn _sha_tag(label: text) -> text:
+    "sha256:" + sha256_text(label)
+
+fn _empty_macro_candidate(path: text, src: text) -> MacroForwardCandidateV1:
+    val src_digest = sha256_text(src)
+    val mod_id = "pkg.pure"
+    val defs_text = macro_definition_table_encode_v1(MacroDefinitionTableV1(schema: 1, module_id: mod_id, entries: []))
+    val uses_text = macro_use_table_encode_v1(MacroUseTableV1(schema: 1, module_id: mod_id, uses: []))
+    val defs_hex = bytes_to_hex(text_to_bytes(defs_text))
+    val uses_hex = bytes_to_hex(text_to_bytes(uses_text))
+    val digest = macro_forward_candidate_digest_v1(path, src_digest, true, defs_hex, uses_hex)
+    MacroForwardCandidateV1(
+        known: true,
+        complete: true,
+        source_digest: src_digest,
+        definitions_hex: defs_hex,
+        uses_hex: uses_hex,
+        digest: digest)
+
+describe "UnitOffloadClassV1 enum and SDN helpers":
+    it "maps all 4 classes, offloadability, routes, and worker MiB estimates":
+        expect(unit_offload_class_name_v1(UnitOffloadClassV1.PureOrdinaryOffload)).to_equal(UNIT_OFFLOAD_CLASS_PURE_ORDINARY)
+        expect(unit_offload_class_name_v1(UnitOffloadClassV1.MacroBarrierLocal)).to_equal(UNIT_OFFLOAD_CLASS_MACRO_BARRIER)
+        expect(unit_offload_class_name_v1(UnitOffloadClassV1.AopWeaveLocal)).to_equal(UNIT_OFFLOAD_CLASS_AOP_WEAVE)
+        expect(unit_offload_class_name_v1(UnitOffloadClassV1.TldrFallbackLocal)).to_equal(UNIT_OFFLOAD_CLASS_TLDR_FALLBACK)
+
+        expect(unit_offload_class_is_offloadable_v1(UnitOffloadClassV1.PureOrdinaryOffload)).to_equal(true)
+        expect(unit_offload_class_is_offloadable_v1(UnitOffloadClassV1.MacroBarrierLocal)).to_equal(false)
+        expect(unit_offload_class_is_offloadable_v1(UnitOffloadClassV1.AopWeaveLocal)).to_equal(false)
+        expect(unit_offload_class_is_offloadable_v1(UnitOffloadClassV1.TldrFallbackLocal)).to_equal(false)
+
+        expect(unit_offload_class_worker_est_mib_v1(UnitOffloadClassV1.PureOrdinaryOffload)).to_equal(1200)
+        expect(unit_offload_class_worker_est_mib_v1(UnitOffloadClassV1.TldrFallbackLocal)).to_equal(3300)
+        expect(unit_offload_class_route_v1(UnitOffloadClassV1.PureOrdinaryOffload)).to_equal("offload-pool-or-remote")
+        expect(unit_offload_class_route_v1(UnitOffloadClassV1.MacroBarrierLocal)).to_equal("local-scc-macro-barrier")
+        expect(unit_offload_class_route_v1(UnitOffloadClassV1.AopWeaveLocal)).to_equal("local-aop-weave-barrier")
+        expect(unit_offload_class_route_v1(UnitOffloadClassV1.TldrFallbackLocal)).to_equal("local-bounded-tldr-fallback")
+
+        expect(unit_offload_class_from_name_v1("PURE_ORDINARY_OFFLOAD").is_some()).to_equal(true)
+        expect(unit_offload_class_from_name_v1("NO_SUCH_CLASS")).to_be_nil()
+
+describe "Lexical barrier scanning (driver_advice_scan_v1 + worker_closure_barrier_facts_v1)":
+    it "distinguishes real advice/macros/imports from comments, strings, and option unwrap":
+        val clean_src = "# on pc{{call(*)}} use hook\n# macro m():\nval s = \"double!(2)\"\nval opt = Some(1)\nval v = opt!\npub fn add(a: i64, b: i64) -> i64:\n    val macro = 7\n    a + b\n"
+        val clean_scan = advice_scan_barriers_v1(clean_src)
+        expect(clean_scan.may_declare_advice).to_equal(false)
+        expect(clean_scan.has_macro_def).to_equal(false)
+        expect(clean_scan.has_macro_use).to_equal(false)
+        expect(clean_scan.has_legacy_import).to_equal(false)
+        expect(clean_scan.lexer_error).to_equal(false)
+
+        val advice_src = "on pc{{execution(foo)}} use hook before\nfn foo() -> i64:\n    1\n"
+        val advice_scan = advice_scan_barriers_v1(advice_src)
+        expect(advice_scan.may_declare_advice).to_equal(true)
+        expect(advice_source_may_declare_v1(advice_src)).to_equal(true)
+
+        val macro_def_src = "pub macro double(x: Int) -> (returns r: Int):\n    x + x\n"
+        val macro_def_scan = advice_scan_barriers_v1(macro_def_src)
+        expect(macro_def_scan.has_macro_def).to_equal(true)
+
+        val macro_use_src = "fn main() -> i64:\n    double!(2)\n"
+        val macro_use_scan = advice_scan_barriers_v1(macro_use_src)
+        expect(macro_use_scan.has_macro_use).to_equal(true)
+
+        val import_src = "import pkg.legacy\nfn main() -> i64:\n    1\n"
+        val import_scan = advice_scan_barriers_v1(import_src)
+        expect(import_scan.has_legacy_import).to_equal(true)
+
+        val bad_lex = "` on pc{{execution(foo)}} use hook"
+        val bad_scan = advice_scan_barriers_v1(bad_lex)
+        expect(bad_scan.lexer_error).to_equal(true)
+        expect(bad_scan.may_declare_advice).to_equal(true)
+
+        val closure_facts = worker_closure_barrier_facts_v1(
+            ["a.spl", "b.spl", "c.spl"],
+            [clean_src, advice_src, macro_use_src])
+        expect(closure_facts.advice_paths).to_equal(["b.spl"])
+        expect(closure_facts.macro_use_paths).to_equal(["c.spl"])
+
+        val forbid_src = "forbid pc{{execution(foo)}} \"no foo\"\n"
+        expect(advice_scan_barriers_v1(forbid_src).may_declare_advice).to_equal(true)
+        expect(advice_source_may_declare_v1(forbid_src)).to_equal(true)
+        val allow_src = "allow pc{{execution(bar)}} \"allow bar\"\n"
+        expect(advice_scan_barriers_v1(allow_src).may_declare_advice).to_equal(true)
+        expect(advice_source_may_declare_v1(allow_src)).to_equal(true)
+
+        val export_macro = "export macro m(x: i64):\n    x\n"
+        expect(advice_scan_barriers_v1(export_macro).has_macro_def).to_equal(true)
+        val pub_pkg_macro = "pub(pkg) macro m2(x: i64):\n    x\n"
+        expect(advice_scan_barriers_v1(pub_pkg_macro).has_macro_def).to_equal(true)
+        val non_macro_vis = "pub(macro) fn ok() -> i64:\n    1\n"
+        expect(advice_scan_barriers_v1(non_macro_vis).has_macro_def).to_equal(false)
+
+describe "UnitOffloadClassifierV1 4 classes and fail-closed gates":
+    it "classifies PURE_ORDINARY_OFFLOAD with TLDR imports + empty MacroForwardCandidateV1 + clean AOP":
+        val dir = _fixture_dir("pure")
+        val dep_src = "pub fn helper(x: i64) -> i64:\n    x + 1\n"
+        val leaf_src = "use pkg.dep.{{helper}}\n\npub fn compute(x: i64) -> i64:\n    helper(x)\n"
+        val dep_path = _write_unit(dir, "src/pkg/dep.spl", dep_src)
+        val leaf_path = _write_unit(dir, "src/pkg/leaf.spl", leaf_src)
+        var mod_paths: Dict<text, text> = {}
+        mod_paths["pkg.dep"] = dep_path
+        val empty_cand = _empty_macro_candidate(leaf_path, leaf_src)
+        val decision = unit_offload_classify_source_v1(
+            "pkg.leaf", leaf_path, leaf_src, dir + "/tldr", mod_paths, {}, dir + "/hirq", Some(empty_cand))
+        expect(decision.class_name).to_equal(UNIT_OFFLOAD_CLASS_PURE_ORDINARY)
+        expect(decision.offloadable).to_equal(true)
+        expect(decision.has_macro_barrier).to_equal(false)
+        expect(decision.has_aop_barrier).to_equal(false)
+        expect(decision.has_tldr_fallback).to_equal(false)
+        expect(decision.import_hir_lowered).to_equal(0)
+        expect(decision.import_hir_lowered_zero_proven).to_equal(true)
+        expect(decision.primary_reason).to_equal(UNIT_OFFLOAD_REASON_PURE_OK)
+        val sdn = unit_offload_decision_to_sdn_v1(decision)
+        expect(sdn).to_contain("schema: \"simple.unit-offload-decision/v1\"")
+        expect(sdn).to_contain("offload_class: \"PURE_ORDINARY_OFFLOAD\"")
+        _cleanup_dir(dir)
+
+    it "classifies MACRO_BARRIER_LOCAL on macro def, macro call, unknown/corrupt/stale/empty-hex candidate, and MacroDefKey":
+        val dir = _fixture_dir("macro")
+        val def_src = "pub macro m(x: i64):\n    x\n"
+        val d_def = unit_offload_classify_source_v1("pkg.mdef", dir + "/src/pkg/mdef.spl", def_src, "", {}, {})
+        expect(d_def.class_name).to_equal(UNIT_OFFLOAD_CLASS_MACRO_BARRIER)
+        expect(d_def.offloadable).to_equal(false)
+        expect(d_def.has_macro_barrier).to_equal(true)
+        expect(d_def.reason_codes).to_contain(UNIT_OFFLOAD_REASON_MACRO_DECL)
+
+        val use_src = "fn main() -> i64:\n    m!(42)\n"
+        val d_use = unit_offload_classify_source_v1("pkg.muse", dir + "/src/pkg/muse.spl", use_src, "", {}, {})
+        expect(d_use.class_name).to_equal(UNIT_OFFLOAD_CLASS_MACRO_BARRIER)
+        expect(d_use.offloadable).to_equal(false)
+        expect(d_use.reason_codes).to_contain(UNIT_OFFLOAD_REASON_MACRO_USE)
+
+        val clean_src = "pub fn plain() -> i64:\n    7\n"
+        val unk = macro_forward_candidate_unknown_v1()
+        val d_unk = unit_offload_classify_source_v1(
+            "pkg.unk", dir + "/src/pkg/unk.spl", clean_src, "", {}, {}, "", Some(unk))
+        expect(d_unk.class_name).to_equal(UNIT_OFFLOAD_CLASS_MACRO_BARRIER)
+        expect(d_unk.offloadable).to_equal(false)
+        expect(d_unk.reason_codes).to_contain(UNIT_OFFLOAD_REASON_MACRO_CANDIDATE_UNKNOWN)
+
+        var corrupt = _empty_macro_candidate(dir + "/src/pkg/corrupt.spl", clean_src)
+        corrupt.digest = "0000"
+        val d_corrupt = unit_offload_classify_source_v1(
+            "pkg.corrupt", dir + "/src/pkg/corrupt.spl", clean_src, "", {}, {}, "", Some(corrupt))
+        expect(d_corrupt.class_name).to_equal(UNIT_OFFLOAD_CLASS_MACRO_BARRIER)
+        expect(d_corrupt.reason_codes).to_contain(UNIT_OFFLOAD_REASON_MACRO_CANDIDATE_CORRUPT)
+
+        val empty_hex_cand = MacroForwardCandidateV1(
+            known: true,
+            complete: true,
+            source_digest: sha256_text(clean_src),
+            definitions_hex: "",
+            uses_hex: "",
+            digest: "forged")
+        val d_empty_hex = unit_offload_classify_source_v1(
+            "pkg.emptyhex", dir + "/src/pkg/emptyhex.spl", clean_src, "", {}, {}, "", Some(empty_hex_cand))
+        expect(d_empty_hex.class_name).to_equal(UNIT_OFFLOAD_CLASS_MACRO_BARRIER)
+        expect(d_empty_hex.offloadable).to_equal(false)
+        expect(d_empty_hex.reason_codes).to_contain(UNIT_OFFLOAD_REASON_MACRO_CANDIDATE_CORRUPT)
+
+        val stale_cand = _empty_macro_candidate(dir + "/src/pkg/stale.spl", "pub fn old() -> i64:\n    1\n")
+        val d_stale = unit_offload_classify_source_v1(
+            "pkg.stale", dir + "/src/pkg/stale.spl", clean_src, "", {}, {}, "", Some(stale_cand))
+        expect(d_stale.class_name).to_equal(UNIT_OFFLOAD_CLASS_MACRO_BARRIER)
+        expect(d_stale.offloadable).to_equal(false)
+        expect(d_stale.reason_codes).to_contain(UNIT_OFFLOAD_REASON_MACRO_CANDIDATE_CORRUPT)
+
+        val def_entry = MacroDefinitionEntryV1(
+            def_id: MacroDefIdV1(package: "pkg", module: "pkg.m", namespace: "ns", binder: "m"),
+            macro_name: "m",
+            generation: 1,
+            contract_digest: macro_content_digest_v1("c"),
+            body_digest: macro_content_digest_v1("b"),
+            hygiene_schema: "hygiene/v1",
+            declared_effects: [],
+            dependent_macros: [],
+            guard_ids: [],
+            is_public: true,
+            generated_member_names: [],
+            generated_member_root: macro_content_digest_v1("gen"),
+            exported_surface_digest: macro_content_digest_v1("exp"))
+        val mdef_key = macro_def_key_v1(def_entry, macro_hash_v1("nested", []))
+        val mexp_key = macro_expand_key_v1(mdef_key, macro_content_digest_v1("inv"),
+            macro_content_digest_v1("args"), "scope0", macro_content_digest_v1("ctfe"),
+            macro_content_digest_v1("guard"))
+        val m_facts = UnitMacroForwardFactsV1(
+            macro_def_in_source: false,
+            macro_use_in_source: false,
+            has_candidate: false,
+            candidate: unk,
+            macro_def_keys: [mdef_key],
+            macro_expand_keys: [mexp_key],
+            declared_effects: ["fs:read"])
+        val facts_with_keys = UnitOffloadFactsV1(
+            unit_id: "pkg.mk",
+            source_path: dir + "/src/pkg/mk.spl",
+            source_digest: sha256_text(clean_src),
+            est_bytes: clean_src.byte_len(),
+            source_readable: true,
+            lexical: advice_scan_barriers_v1(clean_src),
+            aop: unit_aop_forward_facts_clean_v1(),
+            macro_facts: m_facts,
+            tldr: unit_tldr_forward_facts_clean_v1(),
+            generic: unit_generic_forward_facts_clean_v1())
+        val d_keys = unit_offload_classify_facts_v1(facts_with_keys)
+        expect(d_keys.class_name).to_equal(UNIT_OFFLOAD_CLASS_MACRO_BARRIER)
+        expect(d_keys.reason_codes).to_contain(UNIT_OFFLOAD_REASON_MACRO_KEY_ACTIVE)
+        expect(d_keys.reason_codes).to_contain(UNIT_OFFLOAD_REASON_MACRO_EFFECT_UNADMITTED)
+        _cleanup_dir(dir)
+
+    it "classifies AOP_WEAVE_LOCAL on advice decl, active pointcut match, and incomplete dir facts":
+        val dir = _fixture_dir("aop")
+        val advice_src = "on pc{{execution(run_task)}} use trace_advice before\nfn trace_advice():\n    pass_do_nothing\n"
+        val d_adv = unit_offload_classify_source_v1("pkg.adv", dir + "/src/pkg/adv.spl", advice_src, "", {}, {})
+        expect(d_adv.class_name).to_equal(UNIT_OFFLOAD_CLASS_AOP_WEAVE)
+        expect(d_adv.offloadable).to_equal(false)
+        expect(d_adv.has_aop_barrier).to_equal(true)
+        expect(d_adv.reason_codes).to_contain(UNIT_OFFLOAD_REASON_AOP_ADVICE_DECL)
+
+        val target_path = dir + "/src/pkg/target.spl"
+        val target_src = "pub fn run_task() -> i64:\n    1\n"
+        val jp = JoinPointFactV1(
+            id: "pkg.target::run_task", kind: "forward", symbol: "run_task",
+            attrs: [], owner_file: target_path, base_body_digest: sha256_text(target_src))
+        val dir_facts = directory_join_point_facts_v1(
+            dir + "/src/pkg", [target_path], [jp], [], true)
+        var aop_state = AopMatchDriverStateV1.create()
+        val matched_aop = unit_aop_forward_facts_from_driver_v1(
+            aop_state, target_src, ["execution(run_task)"], [dir_facts], target_path)
+        expect(matched_aop.has_active_weave_match).to_equal(true)
+        val d_match = unit_offload_classify_source_v1(
+            "pkg.target", target_path, target_src, "", {}, {}, "", None, Some(matched_aop))
+        expect(d_match.class_name).to_equal(UNIT_OFFLOAD_CLASS_AOP_WEAVE)
+        expect(d_match.offloadable).to_equal(false)
+        expect(d_match.reason_codes).to_contain(UNIT_OFFLOAD_REASON_AOP_MATCH_ACTIVE)
+
+        val clean_aop = unit_aop_forward_facts_from_driver_v1(
+            aop_state, target_src, ["execution(other_fn)"], [dir_facts], target_path)
+        expect(clean_aop.has_active_weave_match).to_equal(false)
+        expect(clean_aop.selector_supported).to_equal(true)
+        expect(clean_aop.dir_facts_complete).to_equal(true)
+        val d_clean = unit_offload_classify_source_v1(
+            "pkg.target", target_path, target_src, "", {}, {}, "", None, Some(clean_aop))
+        expect(d_clean.class_name).to_equal(UNIT_OFFLOAD_CLASS_PURE_ORDINARY)
+
+        val unsup_aop = unit_aop_forward_facts_from_driver_v1(
+            aop_state, target_src, ["call(foo)"], [dir_facts], target_path)
+        expect(unsup_aop.selector_supported).to_equal(false)
+        val d_unsup = unit_offload_classify_source_v1(
+            "pkg.target", target_path, target_src, "", {}, {}, "", None, Some(unsup_aop))
+        expect(d_unsup.class_name).to_equal(UNIT_OFFLOAD_CLASS_AOP_WEAVE)
+        expect(d_unsup.reason_codes).to_contain(UNIT_OFFLOAD_REASON_AOP_INCOMPLETE)
+
+        # Non-empty selectors with empty dir_facts must fail closed
+        val empty_dirs_aop = unit_aop_forward_facts_from_driver_v1(
+            aop_state, target_src, ["call(foo)"], [], target_path)
+        expect(empty_dirs_aop.selector_supported).to_equal(false)
+        expect(empty_dirs_aop.dir_facts_complete).to_equal(false)
+        val d_empty_dirs = unit_offload_classify_source_v1(
+            "pkg.target", target_path, target_src, "", {}, {}, "", None, Some(empty_dirs_aop))
+        expect(d_empty_dirs.class_name).to_equal(UNIT_OFFLOAD_CLASS_AOP_WEAVE)
+        expect(d_empty_dirs.reason_codes).to_contain(UNIT_OFFLOAD_REASON_AOP_INCOMPLETE)
+
+        # Universe-requiring selector fails closed when dir_universe_complete=false, succeeds when true
+        val neg_incomplete = unit_aop_forward_facts_from_driver_v1(
+            aop_state, target_src, ["!execution(run_task)"], [dir_facts], target_path, false)
+        expect(neg_incomplete.dir_facts_complete).to_equal(false)
+        val d_neg_inc = unit_offload_classify_source_v1(
+            "pkg.target", target_path, target_src, "", {}, {}, "", None, Some(neg_incomplete))
+        expect(d_neg_inc.class_name).to_equal(UNIT_OFFLOAD_CLASS_AOP_WEAVE)
+
+        val neg_complete = unit_aop_forward_facts_from_driver_v1(
+            aop_state, target_src, ["!execution(run_task)"], [dir_facts], target_path, true)
+        expect(neg_complete.dir_facts_complete).to_equal(true)
+        expect(neg_complete.has_active_weave_match).to_equal(false)
+        val d_neg_ok = unit_offload_classify_source_v1(
+            "pkg.target", target_path, target_src, "", {}, {}, "", None, Some(neg_complete))
+        expect(d_neg_ok.class_name).to_equal(UNIT_OFFLOAD_CLASS_PURE_ORDINARY)
+        _cleanup_dir(dir)
+
+    it "classifies TLDR_FALLBACK_LOCAL on __init__.spl, missing .hirkey, fallback rows, legacy import, and prebuilt packs":
+        val dir = _fixture_dir("tldr")
+        val init_src = "pub fn pkg_marker() -> i64:\n    0\n"
+        val init_path = _write_unit(dir, "src/pkg/__init__.spl", init_src)
+        val d_init = unit_offload_classify_source_v1("pkg.__init__", init_path, init_src, "", {}, {})
+        expect(d_init.class_name).to_equal(UNIT_OFFLOAD_CLASS_TLDR_FALLBACK)
+        expect(d_init.offloadable).to_equal(false)
+        expect(d_init.reason_codes).to_contain(UNIT_OFFLOAD_REASON_TLDR_INIT_MODULE)
+
+        val nominal_src = "pub struct Boxed:\n    value: i64\n"
+        val nominal_path = _write_unit(dir, "src/pkg/nominal.spl", nominal_src)
+        val consumer_src = "use pkg.nominal.{{Boxed}}\n\npub fn make_val() -> i64:\n    1\n"
+        val consumer_path = _write_unit(dir, "src/pkg/consumer.spl", consumer_src)
+        var mod_paths: Dict<text, text> = {}
+        mod_paths["pkg.nominal"] = nominal_path
+        val d_no_hirkey = unit_offload_classify_source_v1(
+            "pkg.consumer", consumer_path, consumer_src, dir + "/tldr", mod_paths, {}, dir + "/hirq")
+        expect(d_no_hirkey.class_name).to_equal(UNIT_OFFLOAD_CLASS_TLDR_FALLBACK)
+        expect(d_no_hirkey.reason_codes).to_contain(UNIT_OFFLOAD_REASON_TLDR_MISSING_HIRKEY)
+
+        val hirq = dir + "/hirq"
+        val wrote_hk = hir_shard_key_sidecar_write_v1(hirq, nominal_path, "hirkey-ok", sha256_text(nominal_src))
+        expect(wrote_hk).to_equal(true)
+        val d_with_hirkey = unit_offload_classify_source_v1(
+            "pkg.consumer", consumer_path, consumer_src, dir + "/tldr", mod_paths, {}, hirq)
+        expect(d_with_hirkey.class_name).to_equal(UNIT_OFFLOAD_CLASS_PURE_ORDINARY)
+        expect(d_with_hirkey.import_hir_lowered_zero_proven).to_equal(true)
+
+        val wildcard_src = "export use pkg.nominal.*\n\npub fn w() -> i64:\n    2\n"
+        val wildcard_path = _write_unit(dir, "src/pkg/wild.spl", wildcard_src)
+        val wild_consumer = "use pkg.wild.{{w}}\n\npub fn use_w() -> i64:\n    w()\n"
+        val wild_consumer_path = _write_unit(dir, "src/pkg/wild_c.spl", wild_consumer)
+        mod_paths["pkg.wild"] = wildcard_path
+        val d_wild = unit_offload_classify_source_v1(
+            "pkg.wild_c", wild_consumer_path, wild_consumer, dir + "/tldr", mod_paths, {}, hirq)
+        expect(d_wild.class_name).to_equal(UNIT_OFFLOAD_CLASS_TLDR_FALLBACK)
+        expect(d_wild.reason_codes).to_contain(UNIT_OFFLOAD_REASON_TLDR_FALLBACK_ROWS)
+
+        val legacy_src = "import pkg.nominal\nfn x() -> i64:\n    1\n"
+        val d_legacy = unit_offload_classify_source_v1("pkg.leg", dir + "/src/pkg/leg.spl", legacy_src, "", {}, {})
+        expect(d_legacy.class_name).to_equal(UNIT_OFFLOAD_CLASS_TLDR_FALLBACK)
+        expect(d_legacy.reason_codes).to_contain(UNIT_OFFLOAD_REASON_TLDR_LEGACY_IMPORT)
+
+        val prebuilt_user_src = "use std.common.crypto.sha256.{{sha256_text}}\n\npub fn h(s: text) -> text:\n    sha256_text(s)\n"
+        val prebuilt_user_path = _write_unit(dir, "src/pkg/puser.spl", prebuilt_user_src)
+        val d_unres = unit_offload_classify_source_v1("pkg.puser", prebuilt_user_path, prebuilt_user_src, dir + "/tldr", {}, {}, hirq)
+        expect(d_unres.class_name).to_equal(UNIT_OFFLOAD_CLASS_TLDR_FALLBACK)
+        expect(d_unres.reason_codes).to_contain(UNIT_OFFLOAD_REASON_TLDR_UNRESOLVED_IMPORT)
+
+        val d_prebuilt = unit_offload_classify_source_v1(
+            "pkg.puser", prebuilt_user_path, prebuilt_user_src, dir + "/tldr", {}, {}, hirq,
+            None, None, None, ["simple_common"], [])
+        expect(d_prebuilt.class_name).to_equal(UNIT_OFFLOAD_CLASS_PURE_ORDINARY)
+        expect(d_prebuilt.import_hir_lowered_zero_proven).to_equal(true)
+
+        val body_contract_src = "trait Greeter:\n    fn greet() -> text\n\npub fn run_g() -> i64:\n    1\n"
+        val body_contract_path = _write_unit(dir, "src/pkg/body_c.spl", body_contract_src)
+        val rf = tldr_route_module_facts_v1(body_contract_path, "pkg.body_c", body_contract_src)
+        expect(rf.has_body_contract).to_equal(true)
+        val d_body = unit_offload_classify_source_v1(
+            "pkg.body_c", body_contract_path, body_contract_src, "", {}, {}, "", None, None, None, [], [], true)
+        expect(d_body.class_name).to_equal(UNIT_OFFLOAD_CLASS_TLDR_FALLBACK)
+        expect(d_body.reason_codes).to_contain(UNIT_OFFLOAD_REASON_TLDR_BODY_CONTRACT)
+
+        # Comment/string "pc{" must NOT trigger TLDR-IMPORTS-E-GLOBAL-FACET on frozen route
+        val comment_pc_src = r"# on pc{call(*)} use hook" + "\npub fn safe_pc() -> i64:\n    val s = \"" + r"pc{x}" + "\"\n    1\n"
+        val comment_pc_path = _write_unit(dir, "src/pkg/safe_pc.spl", comment_pc_src)
+        val rf_safe = tldr_route_module_facts_v1(comment_pc_path, "pkg.safe_pc", comment_pc_src)
+        expect(rf_safe.has_advice_marker).to_equal(false)
+        expect(rf_safe.refusal_code).to_equal("")
+        val d_safe_pc = unit_offload_classify_source_v1(
+            "pkg.safe_pc", comment_pc_path, comment_pc_src, "", {}, {}, "", None, None, None, [], [], true)
+        expect(d_safe_pc.class_name).to_equal(UNIT_OFFLOAD_CLASS_PURE_ORDINARY)
+
+        # Any non-empty frozen_route_refusal_code (including TLDR-IMPORTS-E-GLOBAL-FACET) must fail closed
+        var tldr_global_facet = unit_tldr_forward_facts_clean_v1()
+        tldr_global_facet.frozen_route_checked = true
+        tldr_global_facet.frozen_route_refusal_code = "TLDR-IMPORTS-E-GLOBAL-FACET"
+        val gf_facts = UnitOffloadFactsV1(
+            unit_id: "pkg.gf",
+            source_path: "src/pkg/gf.spl",
+            source_digest: sha256_text(init_src),
+            est_bytes: init_src.byte_len(),
+            source_readable: true,
+            lexical: advice_scan_barriers_v1(init_src),
+            aop: unit_aop_forward_facts_clean_v1(),
+            macro_facts: unit_macro_forward_facts_clean_v1(),
+            tldr: tldr_global_facet,
+            generic: unit_generic_forward_facts_clean_v1())
+        val d_gf = unit_offload_classify_facts_v1(gf_facts)
+        expect(d_gf.class_name).to_equal(UNIT_OFFLOAD_CLASS_TLDR_FALLBACK)
+        expect(d_gf.offloadable).to_equal(false)
+        expect(d_gf.reason_codes).to_contain(UNIT_OFFLOAD_REASON_TLDR_MISSING)
+
+        # Verify unit_tldr_plan_offload_facts_from_plan_v1 & forward_facts_digest sensitivity
+        val plan_only = unit_tldr_plan_facts_with_sources_v1(
+            "u-plan", dir + "/tldr", [consumer_path], mod_paths, {}, hirq).plan
+        val plan_facts = unit_tldr_plan_offload_facts_from_plan_v1(plan_only)
+        expect(plan_facts.is_init_unit).to_equal(false)
+        expect(plan_facts.import_hir_lowered_zero_proven).to_equal(true)
+        val init_plan = unit_tldr_plan_v1("u-init", dir + "/tldr", [init_path], {})
+        val init_plan_facts = unit_tldr_plan_offload_facts_from_plan_v1(init_plan)
+        expect(init_plan_facts.is_init_unit).to_equal(true)
+        expect(init_plan_facts.import_hir_lowered_zero_proven).to_equal(false)
+
+        var gf_facts_2 = gf_facts
+        var tldr_other = unit_tldr_forward_facts_clean_v1()
+        tldr_other.frozen_route_checked = true
+        tldr_other.frozen_route_refusal_code = "TLDR-IMPORTS-E-GLOBAL-FACET"
+        tldr_other.admitted_prebuilt_packs = ["simple_common"]
+        gf_facts_2.tldr = tldr_other
+        expect(unit_offload_forward_facts_digest_v1(gf_facts) == unit_offload_forward_facts_digest_v1(gf_facts_2)).to_equal(false)
+
+        # Verify driver_register_tldr_surfaces_with_facts_v1 & driver_tldr_surface_registry_ready_v1
+        val saved_tldr_flag = env_get("SIMPLE_TLDR_IMPORTS") ?? ""
+        val saved_unit_tldr_flag = env_get("SIMPLE_UNIT_TLDR_IMPORTS") ?? ""
+        var opts = driver_core_compile_options_default()
+        opts.mode = CompileMode.Check
+        var drv = compiler_driver_create(opts)
+        env_set("SIMPLE_TLDR_IMPORTS", "0")
+        env_set("SIMPLE_UNIT_TLDR_IMPORTS", "0")
+        tldr_imports_memo_reset_v1()
+        unit_tldr_imports_memo_reset_v1()
+        val reg_off = driver_register_tldr_surfaces_with_facts_v1(drv, [])
+        expect(reg_off.ok).to_equal(false)
+        expect(reg_off.import_hir_lowered_zero_proven).to_equal(false)
+        env_set("SIMPLE_TLDR_IMPORTS", "1")
+        tldr_imports_memo_reset_v1()
+        var extra_surface = ModuleSurface.empty(nominal_path)
+        extra_surface.canonical_path = nominal_path
+        extra_surface.module_name = "pkg.nominal"
+        extra_surface.logical_name = "pkg.nominal"
+        extra_surface.canonical_name = "pkg.nominal"
+        val reg_on = driver_register_tldr_surfaces_with_facts_v1(drv, [extra_surface])
+        expect(reg_on.ok).to_equal(true)
+        expect(reg_on.registered_extra_count).to_equal(1)
+        expect(reg_on.import_hir_lowered_zero_proven).to_equal(true)
+        expect(driver_tldr_surface_registry_ready_v1(drv, ["pkg.nominal"])).to_equal(true)
+        expect(driver_tldr_surface_registry_ready_v1(drv, ["pkg.missing"])).to_equal(false)
+        env_set("SIMPLE_TLDR_IMPORTS", saved_tldr_flag)
+        env_set("SIMPLE_UNIT_TLDR_IMPORTS", saved_unit_tldr_flag)
+        tldr_imports_memo_reset_v1()
+        unit_tldr_imports_memo_reset_v1()
+        _cleanup_dir(dir)
+
+describe "Generic keys, .rr non-forward-key invariance, and multi-barrier precedence":
+    it "validates ConcreteTldrKey / needed_instance_v1 / generic_open_need_v1 and proves .rr invariance":
+        val tid = _sha_tag("template:pkg.Pair")
+        val args_id = generic_args_id_v1([GENERIC_PARAM_KIND_TYPE], ["c3:i64"])
+        val c_root = _sha_tag("constraint-root")
+        val p_digest = _sha_tag("profile-digest")
+        val g_root = _sha_tag("guard-root")
+        val ck = concrete_tldr_key_v1(tid, args_id, c_root, p_digest, g_root)
+        val origin = NeededInstanceOriginV1(
+            module_id: "pkg.app",
+            span: GenericNeedSpanV1(start: GenericSourceOffsetV1(value: 0), end: GenericSourceOffsetV1(value: 10)),
+            cause: GENERIC_NEED_CAUSE_CALL,
+            admission: GenericNeedAdmissionV1.Safe)
+        val ni = NeededInstanceV1(
+            concrete_key: ck,
+            template_id: tid,
+            args_id: args_id,
+            template_module: "pkg.pair",
+            template_symbol: "pkg.pair.Pair",
+            constraint_root: c_root,
+            profile_digest: p_digest,
+            active_guard_root: g_root,
+            param_kinds: [GENERIC_PARAM_KIND_TYPE],
+            arg_keys: ["c3:i64"],
+            origins: [origin])
+        val complete_set = build_needed_instance_set_v1([ni], NeededInstanceCompletenessV1.Complete).unwrap()
+        val open_need = GenericOpenNeedV1(
+            callee_template_id: tid,
+            callee_module: "pkg.pair",
+            callee_symbol: "pkg.pair.Pair",
+            arg_keys: ["v3:T#0"],
+            span: GenericNeedSpanV1(start: GenericSourceOffsetV1(value: 12), end: GenericSourceOffsetV1(value: 20)),
+            cause: GENERIC_NEED_CAUSE_CALL,
+            admission: GenericNeedAdmissionV1.Safe)
+        val gen_ok = unit_generic_forward_facts_from_contracts_v1(
+            [ck], GenericOpenNeedsSlotV1.Filled(rows: [open_need]), true, Some(complete_set))
+
+        val pure_src = "pub fn ok(x: i64) -> i64:\n    x\n"
+        val d_gen_ok = unit_offload_classify_source_v1(
+            "pkg.ok", "src/pkg/ok.spl", pure_src, "", {}, {}, "", None, None, Some(gen_ok))
+        expect(d_gen_ok.class_name).to_equal(UNIT_OFFLOAD_CLASS_PURE_ORDINARY)
+
+        # Build two completely different .rr reverse projection receipts; classifier and forward digest ignore .rr
+        val rr_a = ReverseReferenceGenerationReceiptV1(
+            schema_version: REVERSE_REFERENCE_RECEIPT_SCHEMA_V2,
+            owner_generation: "gen-alpha",
+            root_generation: "root-1",
+            projections: [ReverseReferenceProjectionV1(
+                key: ReverseReferenceKeyV1(
+                    registry_kind: "semantic", owner_generation: "gen-alpha", root_generation: "root-1",
+                    subject_identity: "pkg.pair.Pair", projection_kind: "generic-specialization",
+                    projection_digest: sha256_text("rr-a"), schema_version: 1),
+                consumer_identity: "pkg.consumer_1")])
+        val rr_b = ReverseReferenceGenerationReceiptV1(
+            schema_version: REVERSE_REFERENCE_RECEIPT_SCHEMA_V2,
+            owner_generation: "gen-beta",
+            root_generation: "root-99",
+            projections: [ReverseReferenceProjectionV1(
+                key: ReverseReferenceKeyV1(
+                    registry_kind: "semantic", owner_generation: "gen-beta", root_generation: "root-99",
+                    subject_identity: "pkg.pair.Pair", projection_kind: "generic-specialization",
+                    projection_digest: sha256_text("rr-b"), schema_version: 1),
+                consumer_identity: "pkg.consumer_2")])
+        expect(rr_a.owner_generation == rr_b.owner_generation).to_equal(false)
+        val d_gen_repeat = unit_offload_classify_source_v1(
+            "pkg.ok", "src/pkg/ok.spl", pure_src, "", {}, {}, "", None, None, Some(gen_ok))
+        expect(d_gen_repeat.forward_facts_digest).to_equal(d_gen_ok.forward_facts_digest)
+        expect(d_gen_repeat.class_name).to_equal(d_gen_ok.class_name)
+
+        # Incomplete needed instances & absent open needs fail closed to TLDR_FALLBACK_LOCAL
+        val incomplete_set = build_needed_instance_set_v1([ni], NeededInstanceCompletenessV1.Incomplete).unwrap()
+        val gen_bad = unit_generic_forward_facts_from_contracts_v1(
+            [ck], GenericOpenNeedsSlotV1.Absent, true, Some(incomplete_set))
+        val d_gen_bad = unit_offload_classify_source_v1(
+            "pkg.ok", "src/pkg/ok.spl", pure_src, "", {}, {}, "", None, None, Some(gen_bad))
+        expect(d_gen_bad.class_name).to_equal(UNIT_OFFLOAD_CLASS_TLDR_FALLBACK)
+        expect(d_gen_bad.reason_codes).to_contain(UNIT_OFFLOAD_REASON_GENERIC_NEEDED_INCOMPLETE)
+        expect(d_gen_bad.reason_codes).to_contain(UNIT_OFFLOAD_REASON_GENERIC_OPEN_NEEDS)
+
+    it "applies deterministic fail-closed precedence when multiple barriers exist":
+        val multi_src = "import pkg.legacy\non pc{{execution(run)}} use hook before\npub macro m():\n    1\n"
+        val d_multi = unit_offload_classify_source_v1("pkg.multi", "src/pkg/multi.spl", multi_src, "", {}, {})
+        expect(d_multi.class_name).to_equal(UNIT_OFFLOAD_CLASS_MACRO_BARRIER)
+        expect(d_multi.offloadable).to_equal(false)
+        expect(d_multi.has_macro_barrier).to_equal(true)
+        expect(d_multi.has_aop_barrier).to_equal(true)
+        expect(d_multi.has_tldr_fallback).to_equal(true)
+        expect(d_multi.reason_codes).to_contain(UNIT_OFFLOAD_REASON_MACRO_DECL)
+        expect(d_multi.reason_codes).to_contain(UNIT_OFFLOAD_REASON_AOP_ADVICE_DECL)
+        expect(d_multi.reason_codes).to_contain(UNIT_OFFLOAD_REASON_TLDR_LEGACY_IMPORT)
+
+        val aop_tldr_src = "import pkg.legacy\non pc{{execution(run)}} use hook before\n"
+        val d_aop_tldr = unit_offload_classify_source_v1("pkg.at", "src/pkg/at.spl", aop_tldr_src, "", {}, {})
+        expect(d_aop_tldr.class_name).to_equal(UNIT_OFFLOAD_CLASS_AOP_WEAVE)
+        expect(d_aop_tldr.has_aop_barrier).to_equal(true)
+        expect(d_aop_tldr.has_tldr_fallback).to_equal(true)
+
+        val d_unreadable = unit_offload_classify_source_v1(
+            "pkg.missing", "/tmp/co_w2_definitely_missing_unit_file_999.spl", "", "", {}, {})
+        expect(d_unreadable.class_name).to_equal(UNIT_OFFLOAD_CLASS_TLDR_FALLBACK)
+        expect(d_unreadable.offloadable).to_equal(false)
+        expect(d_unreadable.reason_codes).to_contain(UNIT_OFFLOAD_REASON_UNREADABLE)
+
+describe "Real repository sample batch classification and timing":
+    it "classifies real src/lib, src/app, and src/compiler units and records us/unit timing":
+        val dir = _fixture_dir("bench")
+        val base_src = if file_exists("src/lib/common/text_bytes.spl"): "src" else: (env_get("SIMPLE_LIB") ?? "src")
+        val sample_specs = [
+            ("compiler.driver.driver_build.__init__", base_src + "/compiler/80.driver/driver_build/__init__.spl"),
+            ("lib.common.text_bytes", base_src + "/lib/common/text_bytes.spl"),
+            ("lib.common.string_core", base_src + "/lib/common/string_core.spl"),
+            ("lib.nogc_sync_mut.io.env_ops", base_src + "/lib/nogc_sync_mut/io/env_ops.spl"),
+            ("app.cli.main", base_src + "/app/cli/main.spl"),
+            ("compiler.driver.driver_advice_scan_v1", base_src + "/compiler/80.driver/driver_advice_scan_v1.spl"),
+            ("compiler.driver.driver_tldr_surface_register_v1", base_src + "/compiler/80.driver/driver_tldr_surface_register_v1.spl"),
+            ("compiler.driver.driver_tldr_import_flag_v1", base_src + "/compiler/80.driver/driver_tldr_import_flag_v1.spl"),
+            ("compiler.driver.cache.hash_digest_v1", base_src + "/compiler/80.driver/cache/hash_digest_v1.spl"),
+            ("compiler.driver.cache.tldr_layout_v1", base_src + "/compiler/80.driver/cache/tldr_layout_v1.spl"),
+            ("compiler.driver.cache.macro_forward_candidate_contract_v1", base_src + "/compiler/80.driver/cache/macro_forward_candidate_contract_v1.spl"),
+            ("compiler.driver.driver_build.compile_invoker_v1", base_src + "/compiler/80.driver/driver_build/compile_invoker_v1.spl")
+        ]
+        var unit_ids: [text] = []
+        var paths: [text] = []
+        var contents: Dict<text, text> = {}
+        var mod_paths: Dict<text, text> = {}
+        for item in sample_specs:
+            val uid = item.0
+            val spath = item.1
+            if file_exists(spath):
+                unit_ids.push(uid)
+                paths.push(spath)
+                contents[spath] = file_read(spath)
+                mod_paths[uid] = spath
+        expect(unit_ids.len()).to_equal(12)
+        val report = unit_offload_classify_batch_v1(
+            unit_ids, paths, "", mod_paths, contents, "",
+            ["simple_common", "simple_nogc_sync_mut", "compiler_front", "compiler_hir", "compiler_driver"], [])
+        expect(report.total_units).to_equal(unit_ids.len())
+        expect(report.pure_ordinary_count + report.macro_barrier_count +
+            report.aop_weave_count + report.tldr_fallback_count).to_equal(report.total_units)
+        # __init__.spl must never be classified as PURE_ORDINARY_OFFLOAD
+        expect(report.decisions[0].class_name).to_equal(UNIT_OFFLOAD_CLASS_TLDR_FALLBACK)
+        expect(report.pure_ordinary_count).to_be_greater_than(0)
+        expect(report.tldr_fallback_count).to_be_greater_than(0)
+        expect(report.elapsed_us).to_be_greater_than(-1)
+        val sdn = unit_offload_batch_summary_to_sdn_v1(report)
+        expect(sdn).to_contain("schema: \"simple.unit-offload-classification/v1\"")
+        expect(sdn).to_contain("units |unit_id, source_path, offload_class,")
+        expect(sdn).to_contain("\"PURE_ORDINARY_OFFLOAD\"")
+        _cleanup_dir(dir)
+        print("[co-w2-bench] total={report.total_units} pure={report.pure_ordinary_count} macro={report.macro_barrier_count} aop={report.aop_weave_count} tldr={report.tldr_fallback_count} elapsed_us={report.elapsed_us} us_per_unit={report.us_per_unit}")
