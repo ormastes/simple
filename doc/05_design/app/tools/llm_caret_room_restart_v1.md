@@ -4,8 +4,8 @@ A6 extends the canonical messaging SQL owner and [cursor/receipt transaction](ll
 
 | Mode | Expected durable observation |
 |---|---|
-| `start <parent>` | Allocate a private child, retain a random owner marker, create one room and two memberships, append Alice's message at sequence 1 and advance Alice's cursor. Close the process connection. |
-| `reply <token> <root>` | Independently open the exact private database, read sequence 1, append Bob's reply at sequence 2, retry that same key and preserve one logical message, advance Bob's cursor, remove Bob's membership, close. |
-| `recover <token> <root>` | Independently reopen and verify two exact messages, sender/body/reply chain, bounded history page after sequence 1, distinct cursors, read receipt evidence and retained membership removal. |
+| `<parent> start` | Allocate a private child, retain a random owner marker, create one room and two memberships, append Alice's message at sequence 1 and advance Alice's cursor. Close the process connection. |
+| `<token> <root> reply` | Independently open the exact private database, verify the room and both exact initial memberships, read sequence 1, append Bob's reply at sequence 2, retry that same key and preserve one logical message, advance Bob's cursor, remove Bob's membership, close. |
+| `<token> <root> recover` | Independently reopen, verify the room, check persisted idempotency by replaying Bob's original key (internal store only, no new send), and verify two exact messages, sender/body/reply chain, bounded history page after sequence 1, distinct cursors, read receipt evidence and retained membership removal. |
 
 The fixture entry is `test/fixtures/llm_caret/messaging_room_restart/main.spl`. A positive start supplies the generated private root and token; subsequent modes require the matching marker and expected regular database. Verify that a wrong token and unrelated root return refusal before opening the store. The harness must use only a fresh private parent, never an existing user database. The fixture invokes no provider or network path. It exercises store persistence and membership state, not authenticated application authorization after removal, concurrent writers, abrupt power-loss, hosted chat exchange or external acknowledgements. Native execution receipts remain outstanding.
