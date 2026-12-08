@@ -368,7 +368,7 @@ entry per owned object and never dropped freed ones either.
   address order within each registry shard (shard = fixed function of the
   address). Unit test `session_end_frees_in_address_order` FAILs with the sort
   removed and passes with it. Session end over 1 M live arrays
-  (`session_end_sweep_timing` in `tests/session_heap_end_sweep_timing.rs`, release, 5 reps per run; base and sorted runs
+  (`session_end_sweep_timing`, release, 5 reps per run; base and sorted runs
   alternated, the hash-order figure is one run):
   base (insertion-ordered Vec) 137-157 ms, hash order (#15377) 373-383 ms,
   sorted 135-176 ms (median ~138 ms), of which the sort is ~10 ms. Hash order
@@ -420,21 +420,14 @@ fix stage2: all 230 objects, the 4 unit libraries and all 261 SMF parts
 are byte-identical as content (object file names carry the producer
 identity, which differs). This doc records no HIR-header comparison. The header
 (`hir_cache_header` in `src/compiler/80.driver/driver_hir_cache.spl`) folds
-`_hir_cache_identity_scope()`. When `frontend_parse_cache_scope()`
-(`src/compiler/10.frontend/frontend_parse_cache.spl`) is non-empty, that is
-the scope: the published `SIMPLE_FRONTEND_CACHE_SCOPE` plus the
-`SIMPLE_HIR_CFG_SELECT` flag. When it is empty (`SIMPLE_FRONTEND_CACHE=0`, or
-no published scope), the scope falls back to `hir_cache_identity_scope_v1`
-(`driver_cache_scope_policy_v1.spl`): the raw published scope when
-`SIMPLE_FRONTEND_CACHE=0`, else empty. The published scope
-(`native_build_cache_scope_key`, `driver_build/incremental.spl`) folds the
-`SIMPLE_CACHE_SCOPE` lane, backend, cpu, target features, opt level, compiler
-identity, provider and optimizer identities and the cfg guard context. The
-publishers (`native_build_main.spl`, `driver_source_parse_support.spl`) pass
-`native_build_frontend_identity()` as the compiler identity:
+`_hir_cache_identity_scope()`, which is `frontend_parse_cache_scope()`
+(`src/compiler/10.frontend/frontend_parse_cache.spl`): the published
+`SIMPLE_FRONTEND_CACHE_SCOPE` plus the `SIMPLE_HIR_CFG_SELECT` flag. The
+published scope (`native_build_cache_scope_key`, `driver_build/incremental.spl`)
+folds the `SIMPLE_CACHE_SCOPE` lane, backend, cpu, the cfg guard context and
 `frontend-exe=<executable + dynlib-closure hash>;sources=<frontend source
-fingerprint>`, or an `uncacheable-<pid>-<time>` token when
-the executable cannot be hashed or its dynamic-library closure is unavailable. Between these two stage2s the executable hash differs, which
+fingerprint>`, or an `uncacheable-<pid>-<time>` token when the executable
+cannot be hashed. Between these two stage2s the executable hash differs, which
 alone changes every header; that it is the *only* differing term is not
 established: this doc does not record the `SIMPLE_CACHE_SCOPE` lane or the environment of the two runs
 (follow-up review, 2026-12-08). Both runs then fail the final link identically
