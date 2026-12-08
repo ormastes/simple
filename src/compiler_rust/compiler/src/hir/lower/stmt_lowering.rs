@@ -983,13 +983,11 @@ impl Lowerer {
                     self.bind_uninferred_local(local_index, value.as_ref(), ctx);
                 }
                 ctx.locals[local_index].trait_dispatch_owner = trait_dispatch_owner;
-                // A lambda, or a block yielding one (`val h = f >> g`).
-                if let Some(v) = value
-                    .as_ref()
-                    .filter(|v| matches!(v.kind, HirExprKind::Lambda { .. } | HirExprKind::Block(_)))
-                {
-                    if let Some(fn_ty) = self.function_value_type(v, ctx) {
-                        ctx.lambda_local_fn_types.insert(local_index, fn_ty);
+                // An immutable local bound to a lambda, or to another such
+                // local, is known to hold a lambda closure (todo 1110).
+                if matches!(let_stmt.mutability, ast::Mutability::Immutable) {
+                    if let Some(sig) = value.as_ref().and_then(|v| self.lambda_closure_signature(v, ctx)) {
+                        ctx.fn_local_resolved_sigs.insert(local_index, sig);
                     }
                 }
                 self.record_optional_trait_payload(let_stmt.ty.as_ref().or(pattern_type), local_index, ctx);
@@ -1143,7 +1141,36 @@ impl Lowerer {
                 }
 
                 let target = self.lower_expr(assign_target, ctx)?;
-                let value = self.lower_expr(&assign.value, ctx)?;
+                // A lambda (or a `>>` composition) written into a
+                // function-typed local takes its parameter and result types
+                // from the local, as a `let` with an annotation does (todo 1110).
+                let fn_target = matches!(target.kind, HirExprKind::Local(_))
+                    && matches!(self.module.types.get(target.ty), Some(HirType::Function { .. }));
+                // (An operand lambda of `>>` would itself pick up the slot's
+                // type, which is only right for the left one: keep those as
+                // they are.)
+                let takes_slot_type = match &assign.value {
+                    ast::ast::Expr::Lambda { .. } => true,
+                    ast::ast::Expr::Binary {
+                        op: ast::ast::BinOp::ShiftRight | ast::ast::BinOp::Compose,
+                        left,
+                        right,
+                    } => {
+                        !matches!(**left, ast::ast::Expr::Lambda { .. })
+                            && !matches!(**right, ast::ast::Expr::Lambda { .. })
+                    }
+                    _ => false,
+                };
+                let lambda_expected = (fn_target && takes_slot_type).then_some(target.ty);
+                let value = match lambda_expected {
+                    Some(fn_ty) => {
+                        let prev_expected = std::mem::replace(&mut self.expected_target_type, Some(fn_ty));
+                        let lowered = self.lower_expr(&assign.value, ctx);
+                        self.expected_target_type = prev_expected;
+                        lowered?
+                    }
+                    None => self.lower_expr(&assign.value, ctx)?,
+                };
                 self.reject_float_join_for_int_slot(target.ty, &value, "the assignment target")?;
                 self.reject_scalar_into_function_local(&target, &value, ctx)?;
                 // An untyped `var w = []` has no declared element type yet:
@@ -1904,12 +1931,12 @@ impl Lowerer {
                     capture_all: false,
                 };
                 // Bind the closure at its DECLARED signature when the fn is
-                // fully annotated. HIR types a lambda as its BODY type, so an
-                // unannotated binding is not a function type, and a call to it
-                // from INSIDE another nested fn (where it is a capture, out of
-                // reach of the intraprocedural `propagate_closure_call_types`)
-                // got an `ANY` call boundary that the JIT closure ABI refuses --
-                // dropping the whole module to the interpreter. Partially
+                // fully annotated, so the closure's parameter types are the
+                // declared ones rather than the erased `ANY` of an unannotated
+                // lambda. (Before todo 1110 a lambda was typed as its BODY type
+                // and a call to an unannotated binding from INSIDE another
+                // nested fn got an `ANY` call boundary that the JIT closure ABI
+                // refused -- dropping the whole module to the interpreter.) Partially
                 // annotated, generic or variadic fns keep the untyped binding.
                 // Bug: doc/08_tracking/bug/jit_lowering_clamp_f_engine_color_2026-07-02.md
                 let declared_fn_ty = match &f.return_type {
@@ -4203,54 +4230,91 @@ impl Lowerer {
     /// tuple/collection value: a later `f()` would be an indirect call through
     /// a non-pointer. MIR lowering rejects such a call only when the CALLEE is
     /// typed non-callable, which a function-typed local never is.
-    /// Nil stays allowed (it is the optional-callback idiom), and `unsafe`
-    /// code and script functions keep the untyped write, as for value joins.
+    ///
+    /// Owner decision 2026-12-08 ("like Rust", todo 1110): the local has ONE
+    /// function type. Writing a function of a different signature (arity,
+    /// parameter or result types) into it is the same E1003 type mismatch.
+    /// This is the only guard left (MIR's closure-local workaround is gone),
+    /// so it holds in `unsafe` code and scripts too; only `nil` is still
+    /// accepted inside `unsafe` (nil is unsafe-only).
+    ///
+    /// A parameter or result an unannotated lambda left open (`val t = \x: x`)
+    /// unifies with a concrete signature in ONE direction: the open lambda may
+    /// be written into a concretely typed local, which binds it to that
+    /// signature (`fn_local_resolved_sigs`), so writing it into a local of
+    /// another signature afterwards is the mismatch. A local whose own type
+    /// is still open takes no concrete function: that needs function-wide
+    /// inference, which this single-pass lowering does not have.
     fn reject_scalar_into_function_local(
-        &self,
+        &mut self,
         target: &HirExpr,
         value: &HirExpr,
-        ctx: &FunctionContext,
+        ctx: &mut FunctionContext,
     ) -> LowerResult<()> {
         use super::super::types::BinOp;
         let HirExprKind::Local(idx) = target.kind else {
             return Ok(());
         };
-        if !matches!(self.module.types.get(target.ty), Some(HirType::Function { .. })) {
+        if self.known_fn_signature(target).is_none() {
             return Ok(());
         }
-        let script_fn = crate::hir::lower::lowerer::entry_script_mode() && self.current_function_owner.is_none();
-        if ctx.unsafe_depth > 0 || script_fn {
-            return Ok(());
+        if self.known_fn_signature(value).is_some() {
+            let slot_ty = target.ty;
+            let closure_sig = self.lambda_closure_signature(value, ctx);
+            let value_ty = closure_sig.unwrap_or(value.ty);
+            if self.fn_types_equal(slot_ty, value_ty) {
+                return Ok(());
+            }
+            // Nothing fills a position the local's own type leaves open: a
+            // concrete function (or a lambda with a concrete result) sitting
+            // in a slot typed `fn(_) -> _` would be carried by an alias or an
+            // element of the local into a slot of another signature, and be
+            // called through it. The other direction is fine for a value
+            // known to be a lambda closure: it may sit in a concretely typed
+            // slot, and is bound to that signature from here on.
+            let fills_open = self.fn_type_fills_open_position(slot_ty, value_ty);
+            let unifies = self.unify_fn_types(slot_ty, value_ty).is_some();
+            if unifies && !fills_open && closure_sig.is_some() {
+                if let HirExprKind::Local(source) = value.kind {
+                    ctx.fn_local_resolved_sigs.insert(source, slot_ty);
+                }
+                return Ok(());
+            }
+            let name = ctx.locals.get(idx).map(|l| l.name.as_str()).unwrap_or("<local>");
+            let advice = if unifies && fills_open {
+                format!(
+                    "the unannotated lambda `{name}` was bound to keeps its open parameter and result types; \
+                     give the local its function type (`var {name}: fn(..) -> .. = ..`)"
+                )
+            } else {
+                "a function-valued local keeps one signature".to_string()
+            };
+            return Err(LowerError::Unsupported(format!(
+                "{} type mismatch: `{name}` holds a function `{}` but is assigned a function `{}`; {advice}",
+                super::error::LOWERING_TYPE_ERROR_TAG,
+                self.join_type_name(slot_ty),
+                self.join_type_name(value_ty)
+            )));
         }
-        // Only a value whose own shape proves it is not a closure: HIR types a
-        // lambda, and a local, call or field holding one, with the lambda
-        // BODY's type, so those stay allowed whatever their type says. That
-        // includes the function-valued operators (`x |> mk` where `mk` returns
-        // a closure, layer `~>`, parallel): HIR types their result from an
-        // operand, not as a function. `f >> g` never reaches here as a Binary:
-        // the parser emits ShiftRight, and `lower_binary` desugars it to a
-        // closure-yielding block whenever an operand is a function value, so a
-        // `>>` still Binary here is an integer shift and is rejected (it used
-        // to exempt `BinOp::Compose`, which nothing produced, and so rejected
-        // `f = first >> second` with E1003 while the interpreter composed).
-        if !matches!(
-            value.kind,
-            HirExprKind::Integer(_)
-                | HirExprKind::Float(_)
-                | HirExprKind::Bool(_)
-                | HirExprKind::String(_)
-                | HirExprKind::Tuple(_)
-                | HirExprKind::Array(_)
-                | HirExprKind::Dict(_)
-                | HirExprKind::Unary { .. }
-        ) && !matches!(
+        let name = ctx.locals.get(idx).map(|l| l.name.as_str()).unwrap_or("<local>");
+        // A lambda, and a local, call, field or element holding one, is
+        // function-typed (todo 1110), so a non-callable TYPE is evidence on
+        // its own. Except the function-valued operators (`x |> mk` where `mk`
+        // returns a closure, layer `~>`, parallel): HIR types their result
+        // from an operand, not as a function. `f >> g` of function values is
+        // desugared by `lower_binary` into a function-typed closure block, so
+        // a `>>` still Binary here is an integer shift. A suffix-guessed
+        // return type is not evidence either.
+        if matches!(
             value.kind,
             HirExprKind::Binary { op, .. }
-                if !matches!(op, BinOp::PipeForward | BinOp::LayerConnect | BinOp::Parallel)
-        ) {
+                if matches!(op, BinOp::PipeForward | BinOp::LayerConnect | BinOp::Parallel)
+        ) || self.suffix_guessed_return_types.contains(&value.ty)
+        {
             return Ok(());
         }
         let found = match self.module.types.get(value.ty) {
+            Some(HirType::Nil) if ctx.unsafe_depth == 0 => "a nil",
             Some(HirType::Int { .. }) => "an integer",
             Some(HirType::Float { .. }) => "a float",
             Some(HirType::Bool) => "a bool",
@@ -4260,11 +4324,18 @@ impl Lowerer {
             Some(HirType::Array { .. } | HirType::Dict { .. }) => "a collection",
             _ => return Ok(()),
         };
-        let name = ctx.locals.get(idx).map(|l| l.name.as_str()).unwrap_or("<local>");
         Err(LowerError::Unsupported(format!(
             "{} type mismatch: `{name}` holds a function but is assigned {found} value, which is not callable",
             super::error::LOWERING_TYPE_ERROR_TAG
         )))
+    }
+
+    /// The function signature `e` has, when its type is a function type.
+    fn known_fn_signature(&self, e: &HirExpr) -> Option<(Vec<TypeId>, TypeId)> {
+        match self.module.types.get(e.ty) {
+            Some(HirType::Function { params, ret }) => Some((params.clone(), *ret)),
+            _ => None,
+        }
     }
 
     /// 1. Evaluate the sequence expression and store in a temp

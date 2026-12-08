@@ -205,7 +205,7 @@ impl Lowerer {
         }
     }
 
-    fn hir_types_structurally_equal(
+    pub(super) fn hir_types_structurally_equal(
         &self,
         a: TypeId,
         b: TypeId,

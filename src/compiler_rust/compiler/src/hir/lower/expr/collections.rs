@@ -27,18 +27,8 @@ impl Lowerer {
         let mut types = Vec::new();
         for e in exprs {
             let hir = self.lower_expr(e, ctx)?;
-            // A lambda element's slot holds a closure, so the tuple records its
-            // function type (as an array literal does), not the lambda BODY's
-            // type the expression carries. A body-typed slot made a
-            // destructured `val (f, n) = (\: 1, 2)` an i64 local (todo 1109).
-            let elem_ty = match &hir.kind {
-                HirExprKind::Lambda { params, body, .. } => self.module.types.register(HirType::Function {
-                    params: params.iter().map(|(_, ty)| *ty).collect(),
-                    ret: body.ty,
-                }),
-                _ => hir.ty,
-            };
-            types.push(elem_ty);
+            // A lambda element is function-typed (todo 1109/1110).
+            types.push(hir.ty);
             hir_exprs.push(hir);
         }
 
@@ -102,16 +92,7 @@ impl Lowerer {
             self.expected_target_type = None;
 
             let elem_ty = if let Some(first) = hir_exprs.first() {
-                match &first.kind {
-                    HirExprKind::Lambda { params, body, .. } => {
-                        let param_types = params.iter().map(|(_, ty)| *ty).collect();
-                        self.module.types.register(HirType::Function {
-                            params: param_types,
-                            ret: body.ty,
-                        })
-                    }
-                    _ => first.ty,
-                }
+                first.ty
             } else if let Some(element) = elem_target {
                 element
             } else {

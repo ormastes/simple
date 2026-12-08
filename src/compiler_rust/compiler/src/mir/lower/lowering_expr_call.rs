@@ -144,11 +144,8 @@ impl<'a> MirLowerer<'a> {
             | HirExprKind::Nil
             | HirExprKind::Array(_)
             | HirExprKind::Dict(_) => return Some("the callee is a literal value, not a function"),
-            // HIR types a lambda, and a local bound to one, with the lambda
-            // BODY's type (`val f = \: 7` makes `f` an i64 local), so the
-            // type checks below cannot tell them apart from scalars.
-            HirExprKind::Lambda { .. } => return None,
-            HirExprKind::Local(idx) if self.closure_holding_locals.contains(idx) => return None,
+            // A lambda, and every local, slot or arm holding one, is
+            // function-typed in HIR (todo 1110), so its type decides.
             _ => {}
         }
         non_callable_type_reason(self.type_registry?, callee.ty)
@@ -1458,8 +1455,9 @@ impl<'a> MirLowerer<'a> {
             let callee_reg = self.lower_expr(callee)?;
 
             let (param_types, mut return_type, signature_declared) = self.function_signature_for_callee(callee, args);
-            // An undeclared callee (a lambda local) answers a tagged word, but
-            // the call expression is typed with the lambda's body type. When
+            // An undeclared callee (an `any` value holding a closure) answers a
+            // tagged word, but the call expression may be typed with a raw
+            // scalar (before todo 1110 a lambda local had the body's type). When
             // that is a raw scalar, a consumer (a `-> i64` return, an `i64`
             // slot) takes the vreg as raw, and the closure boundary's result
             // was never decoded: the lambda's own boxed entry then boxed the
@@ -1542,9 +1540,7 @@ impl<'a> MirLowerer<'a> {
 }
 
 /// Why a value of type `ty` cannot be called, or `None` when it may be.
-/// Shared with `compute_closure_holding_locals`, which must judge "provably
-/// not a closure" with exactly this list.
-pub(super) fn non_callable_type_reason(registry: &crate::hir::TypeRegistry, ty: TypeId) -> Option<&'static str> {
+fn non_callable_type_reason(registry: &crate::hir::TypeRegistry, ty: TypeId) -> Option<&'static str> {
     match registry.get(ty) {
         Some(HirType::Tuple(_) | HirType::LabeledTuple(_)) => {
             Some("the callee is a tuple/unit value, not a function")
