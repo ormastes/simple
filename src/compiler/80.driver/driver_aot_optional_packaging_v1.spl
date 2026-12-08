@@ -9,6 +9,10 @@
 # - Go-to-end trial linking
 # - Native group manifest SMF/object packaging
 
+use std.common.aspect_pack.{
+    ApkModuleSourceV1, ApkBuildResultV1,
+    apk_build_pack_v1, APK_FLAG_ASPECT_PACK
+}
 use std.common.build_manager.grouped_native_contract.{
     NativeGroupManifestV1, NativeModuleResultV1, NativeGroupResultV1,
     native_group_manifest_identity_v1, native_group_result_encode_v1,
@@ -28,7 +32,9 @@ use std.io_runtime.{
     file_write_exact}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove}
 use std.nogc_sync_mut.io.file_ops.{
-    file_atomic_write, file_read_regular_no_follow_bounded_bytes,
+    file_atomic_write, file_atomic_write_bytes,
+    file_is_regular_no_follow, file_read_regular_no_follow_bounded,
+    file_read_regular_no_follow_bounded_bytes,
     file_write_bytes, secure_temp_dir_raw}
 use std.nogc_sync_mut.io.pipe.{stdout_flush}
 use std.nogc_sync_mut.io_runtime.{env_get_nullable, process_run}
@@ -40,7 +46,14 @@ use compiler.backend.linker.linker_wrapper.{NativeLinkConfig}
 use compiler.backend.llvm_capability.{find_archive_portable}
 use compiler.backend.runtime_compiler.{compile_runtime_objects, cleanup_runtime_objects, find_c_compiler_for_target}
 use compiler.backend.llvm_native_link.{NativeLinkOptions}
+use compiler.backend.linker.smf_writer.{SmfWriter, smf_build_aspect_pack_image}
 use compiler.common.config.{Logger}
+use compiler.frontend.aspect_registry.{
+    aspect_registry_claim_keys, aspect_claim_path, aspect_claim_fn,
+    aspect_registry_kind_of_key, aspect_registry_selector_of_key,
+    aspect_registry_mode_of_key, aspect_registry_readonly_of_key,
+    aspect_registry_noalloc_of_key, aspect_registry_bounded_time_of_key
+}
 use compiler.driver.driver_build.go_to_end.{go_to_end_enabled_v1}
 use compiler.driver.driver_build.go_to_end_trial_link_v1.{
     go_to_end_trial_link_run_v1, go_to_end_trial_manifest_block_v1,
@@ -226,9 +239,33 @@ pub fn driver_native_collection_link_input_directory_v1(output: text) -> text:
     if parent.len() <= 0 or not dir_create_all(parent): return ""
     secure_temp_dir_raw(parent, "simple-collection-link-inputs")
 
+# reason: Returns emitted aspect-pack count i64 at driver optional-packaging boundary
+@allow(primitive_api)
+pub fn driver_aot_emit_dynload_aspect_pack_v1(
+    output: text, build_mode: text, target: text
+) -> Result<i64, text>:
+    val effective_mode = if build_mode != "":
+        build_mode
+    else:
+        env_get_nullable("SIMPLE_NATIVE_BUILD_MODE") ?? ""
+    if effective_mode != "dynload":
+        return Ok(0)
+    val decls = aspect_pack_collect_declared_v1()
+    val receipt = aspect_pack_emit_for_output_v1(output, effective_mode, target, decls)?
+    Ok(receipt.automatic_pack_count)
+
+# reason: Preserves existing launch metadata helper signature with emit_aspect_pack bool toggle
+@allow(primitive_api)
 pub fn driver_native_success_with_launch_metadata(ctx: CompileContext, output: text,
     collection_bindings: [text] = [], collection_objects: [text] = [],
-    collection_link_input_dir: text = "") -> CompileResult:
+    collection_link_input_dir: text = "", build_mode: text = "",
+    emit_aspect_pack: bool = true) -> CompileResult:
+    if emit_aspect_pack:
+        match driver_aot_emit_dynload_aspect_pack_v1(output, build_mode, ctx.options.native_target):
+            case Ok(_): pass
+            case Err(pack_err):
+                val _ = driver_native_collection_link_inputs_cleanup_v1(collection_link_input_dir)
+                return CompileResult.CodegenError("dynload aspect-pack emission failed: {pack_err}")
     if ctx.options.collection_memory_budget_bytes >= 0:
         val request = ctx.config["collection-native-request-identity"] ?? ""
         val verdict = collection_native_publish_v1(output, request, collection_bindings, collection_objects)
@@ -298,7 +335,7 @@ pub fn driver_aot_emit_entry_object_v1(
     log_phase("native-entry-object:published capsule={entry_object_ready_capsule} " +
         "object={output} sha256={requested_digest}")
     driver_native_success_with_launch_metadata(ctx, output,
-        collection_bindings, object_files)
+        collection_bindings, object_files, "", "", false)
 
 pub fn driver_aot_emit_relocatable_object_v1(
     ctx: CompileContext, log: Logger, output: text, native_target: text,
@@ -342,7 +379,7 @@ pub fn driver_aot_emit_relocatable_object_v1(
                 collection_link_input_dir,
                 CompileResult.CodegenError("emit-object relocatable link failed ({linker}): {link_stderr}{link_stdout}"))
     log.info("Native object written to {output}")
-    driver_native_success_with_launch_metadata(ctx, output, collection_bindings, object_files, collection_link_input_dir)
+    driver_native_success_with_launch_metadata(ctx, output, collection_bindings, object_files, collection_link_input_dir, "", false)
 
 pub fn driver_aot_emit_archive_v1(
     ctx: CompileContext, log: Logger, output: text, effective_backend: text,
@@ -381,7 +418,7 @@ pub fn driver_aot_emit_archive_v1(
             collection_link_input_dir,
             CompileResult.CodegenError("emit-archive failed: {stderr}"))
     log.info("Native archive written to {output}")
-    val archive_result = driver_native_success_with_launch_metadata(ctx, output, collection_bindings, object_files, collection_link_input_dir)
+    val archive_result = driver_native_success_with_launch_metadata(ctx, output, collection_bindings, object_files, collection_link_input_dir, "", false)
     match archive_result:
         case CompileResult.Success(_):
             driver_native_cleanup_archive_intermediates_v1(output, object_files)
@@ -471,7 +508,7 @@ pub fn driver_aot_emit_shared_library_v1(
     match shared_res:
         case Ok(_):
             log.info("Native shared library written to {output}")
-            driver_native_success_with_launch_metadata(ctx, output, collection_bindings, object_files, collection_link_input_dir)
+            driver_native_success_with_launch_metadata(ctx, output, collection_bindings, object_files, collection_link_input_dir, "", false)
         case Err(e):
             driver_native_collection_link_cleanup_error_v1(
                 collection_link_input_dir,
@@ -774,7 +811,679 @@ pub fn driver_aot_package_native_group_v1(
             "native group has failed or unqualified SCCs")
     CompileResult.Success(group_result_path)
 
+# ============================================================================
+# Aspect-Pack Producer & Section Emitter (CBS-W3 L4-ASPECT-PACK)
+# Hosted here so cli/main.spl closure adds 0 new modules; re-exported via
+# compiler.driver.driver_build.aspect_pack_emitter_v1.
+# ============================================================================
+
+pub val ASPECT_PACK_RECEIPT_SCHEMA_V1: text = "simple.aspect-pack-receipt/v1"
+pub val ASPECT_PACK_SECTION_NAME_V1: text = ".aspect_pack"
+val _AP_MAX_PACK_READ_BYTES: i64 = 268435456
+
+# reason: Declared aspect metadata carries readonly/noalloc/bounded_time boolean flags
+@allow(primitive_api)
+pub struct AspectPackDeclInputV1:
+    module_id: text
+    aspect_id: text
+    kind: text
+    selector: text
+    mode: text
+    readonly: bool
+    noalloc: bool
+    bounded_time: bool
+    payload: [u8]
+
+# reason: SDN build receipt carries count and embedded-section status primitives
+@allow(primitive_api)
+pub struct AspectPackBuildReceiptV1:
+    schema: text
+    output: text
+    build_mode: text
+    automatic_pack_count: i64
+    aspects_declared: i64
+    status: text
+    pack_path: text
+    smf_section_path: text
+    smf_section_embedded: bool
+    pack_sha256: text
+    iface_digest: text
+    object_format: text
+
+fn _ap_push_le(bytes: [u8], value: i64, width: i64) -> [u8]:
+    var out = bytes
+    var i = 0
+    var v = value
+    while i < width:
+        out.push((v & 255) as u8)
+        v = v >> 8
+        i = i + 1
+    out
+
+fn _ap_push_fixed_ascii(bytes: [u8], s: text, width: i64) -> [u8]:
+    var out = bytes
+    val raw = s.bytes()
+    var i = 0
+    while i < width:
+        if i < raw.len():
+            out.push(raw[i])
+        else:
+            out.push(0u8)
+        i = i + 1
+    out
+
+fn _ap_append_bytes(dst: [u8], src: [u8]) -> [u8]:
+    var out = dst
+    for b in src:
+        out.push(b)
+    out
+
+fn _ap_sort_texts(items: [text]) -> [text]:
+    var out: [text] = []
+    for it in items:
+        out.push(it)
+    var i = 0
+    while i < out.len():
+        var j = i + 1
+        while j < out.len():
+            if out[j] < out[i]:
+                val tmp = out[i]
+                out[i] = out[j]
+                out[j] = tmp
+            j = j + 1
+        i = i + 1
+    out
+
+fn _ap_effective_target(target: text) -> text:
+    if target != "" and target != "host" and target != "native":
+        return target
+    val os = host_os().trim().lower()
+    val arch = host_arch().trim().lower()
+    if os == "macos" or os == "darwin":
+        return "{arch}-apple-darwin"
+    if os == "windows":
+        return "{arch}-pc-windows-gnu"
+    if os == "freebsd":
+        return "{arch}-unknown-freebsd"
+    "{arch}-unknown-linux-gnu"
+
+pub fn aspect_pack_object_format_for_target_v1(target: text) -> text:
+    val t = _ap_effective_target(target).lower()
+    if t.contains("darwin") or t.contains("macos"):
+        return "mach-o"
+    if t.contains("windows"):
+        return "coff"
+    "elf"
+
+# Collect declared `@advice` registrations from `aspect_registry` into deterministic inputs.
+pub fn aspect_pack_collect_declared_v1() -> [AspectPackDeclInputV1]:
+    val keys = _ap_sort_texts(aspect_registry_claim_keys())
+    var out: [AspectPackDeclInputV1] = []
+    for key in keys:
+        val path = aspect_claim_path(key)
+        val fn_name = aspect_claim_fn(key)
+        val kind = aspect_registry_kind_of_key(key)
+        val selector = aspect_registry_selector_of_key(key)
+        val mode = aspect_registry_mode_of_key(key)
+        val ro = aspect_registry_readonly_of_key(key)
+        val na = aspect_registry_noalloc_of_key(key)
+        val bt = aspect_registry_bounded_time_of_key(key)
+        val module_id = if path != "": "{path}:{fn_name}" else: fn_name
+        val aspect_id = if kind != "": kind else: "advice"
+        val meta_text = "aspect-decl/v1\nmodule={module_id}\nkind={aspect_id}\nselector={selector}\nmode={mode}\nreadonly={ro}\nnoalloc={na}\nbounded_time={bt}\n"
+        out.push(AspectPackDeclInputV1(
+            module_id: module_id,
+            aspect_id: aspect_id,
+            kind: aspect_id,
+            selector: selector,
+            mode: mode,
+            readonly: ro,
+            noalloc: na,
+            bounded_time: bt,
+            payload: meta_text.bytes()
+        ))
+    out
+
+pub fn aspect_pack_interface_digest_v1(decls: [AspectPackDeclInputV1]) -> text:
+    if decls.len() == 0:
+        return ""
+    var lines: [text] = []
+    for d in decls:
+        lines.push("{d.module_id}|{d.aspect_id}|{d.kind}|{d.selector}|{d.mode}|{d.readonly}|{d.noalloc}|{d.bounded_time}")
+    val sorted = _ap_sort_texts(lines)
+    sha256_text(sorted.join("\n"))
+
+fn _ap_read_le_u16(bytes: [u8], off: i64) -> i64:
+    (bytes[off] as i64) | ((bytes[off + 1] as i64) << 8)
+
+fn _ap_read_le_u32(bytes: [u8], off: i64) -> i64:
+    (bytes[off] as i64) | ((bytes[off + 1] as i64) << 8) | ((bytes[off + 2] as i64) << 16) | ((bytes[off + 3] as i64) << 24)
+
+fn _ap_read_le_u64(bytes: [u8], off: i64) -> i64:
+    var acc: i64 = 0
+    var i = 0
+    while i < 8:
+        acc = acc | ((bytes[off + i] as i64) << (i * 8))
+        i = i + 1
+    acc
+
+fn _ap_verify_smfapk1_container(bytes: [u8]) -> Result<i64, text>:
+    if bytes.len() < 32:
+        return Err("SMFAPK1 container too small ({bytes.len()} bytes)")
+    val magic: [u8] = [83u8, 77u8, 70u8, 65u8, 80u8, 75u8, 49u8, 0u8]
+    var i = 0
+    while i < 8:
+        if bytes[i] != magic[i]:
+            return Err("SMFAPK1 invalid magic")
+        i = i + 1
+    val schema = _ap_read_le_u16(bytes, 8)
+    if schema != 1:
+        return Err("SMFAPK1 unsupported schema {schema}")
+    val flags = _ap_read_le_u16(bytes, 10)
+    if (flags & APK_FLAG_ASPECT_PACK) == 0:
+        return Err("SMFAPK1 missing APK_FLAG_ASPECT_PACK")
+    val module_count = _ap_read_le_u32(bytes, 12)
+    val dir_size = _ap_read_le_u64(bytes, 16)
+    val total_size = _ap_read_le_u64(bytes, 24)
+    if total_size != bytes.len():
+        return Err("SMFAPK1 total_size mismatch ({total_size} vs {bytes.len()})")
+    if dir_size < 0 or total_size < 32 or dir_size > total_size - 32:
+        return Err("SMFAPK1 directory bounds escape container")
+    Ok(module_count)
+
+# Build canonical `SMFAPK1` container bytes + interface digest from declared aspects.
+pub fn aspect_pack_build_container_v1(decls: [AspectPackDeclInputV1]) -> Result<([u8], text), text>:
+    if decls.len() == 0:
+        return Err("aspect pack requires at least one declared aspect")
+    val iface_digest = aspect_pack_interface_digest_v1(decls)
+    var modules: [ApkModuleSourceV1] = []
+    var idx = 0
+    while idx < decls.len():
+        val d = decls[idx]
+        val mod_id = if d.module_id != "": d.module_id else: "aspect_{idx}"
+        val asp_id = if d.aspect_id != "": d.aspect_id else: "advice"
+        val payload = if d.payload.len() > 0:
+            d.payload
+        else:
+            "aspect-decl/v1\nmodule={mod_id}\nkind={d.kind}\nselector={d.selector}\nmode={d.mode}\n".bytes()
+        modules.push(ApkModuleSourceV1(
+            module_id: mod_id,
+            aspect_id: asp_id,
+            payload: payload
+        ))
+        idx = idx + 1
+    val built: ApkBuildResultV1 = apk_build_pack_v1(modules)
+    if not built.ok:
+        return Err("SMFAPK1 container build failed ({built.error_code}): {built.error_message}")
+    val _mod_count = _ap_verify_smfapk1_container(built.bytes)?
+    Ok((built.bytes, iface_digest))
+
+# Embed `.aspect_pack` section into an existing SmfWriter (wire type 16 + SMF_FLAG_ASPECT_PACK).
+# reason: SmfWriter.add_aspect_pack_section returns raw i64 section index
+@allow(primitive_api)
+pub fn aspect_pack_embed_smf_writer_v1(writer: SmfWriter, pack_bytes: [u8]) -> Result<i64, text>:
+    if pack_bytes.len() == 0:
+        return Err("cannot embed empty aspect-pack payload")
+    val _mod_count = _ap_verify_smfapk1_container(pack_bytes)?
+    Ok(writer.add_aspect_pack_section(pack_bytes))
+
+# Emit standalone `.aspect_pack` SMF image via `smf_build_aspect_pack_image`.
+pub fn aspect_pack_emit_smf_section_image_v1(pack_bytes: [u8]) -> Result<[u8], text>:
+    if pack_bytes.len() == 0:
+        return Err("cannot emit empty aspect-pack SMF image")
+    val _mod_count = _ap_verify_smfapk1_container(pack_bytes)?
+    smf_build_aspect_pack_image(pack_bytes)
+
+# Emit deterministic ELF64/ELF32 ET_REL object containing non-alloc `.aspect_pack` (SHT_PROGBITS).
+pub fn aspect_pack_emit_elf_section_object_v1(target: text, pack_bytes: [u8]) -> Result<[u8], text>:
+    if pack_bytes.len() == 0:
+        return Err("cannot emit empty ELF .aspect_pack section")
+    val t = _ap_effective_target(target).lower()
+    val is32 = t.starts_with("i686-") or t.starts_with("i586-") or t.starts_with("i386-") or t.starts_with("armv7-")
+    val machine = if t.starts_with("aarch64-"): 183
+        elif t.starts_with("riscv64"): 243
+        elif t.starts_with("armv7-"): 40
+        elif is32: 3
+        else: 62
+    val ehdr_sz = if is32: 52 else: 64
+    val shdr_sz = if is32: 40 else: 64
+    var shstrtab: [u8] = [0u8]
+    val asp_name_off = shstrtab.len()
+    for c in ".aspect_pack".bytes():
+        shstrtab.push(c)
+    shstrtab.push(0u8)
+    val str_name_off = shstrtab.len()
+    for c in ".shstrtab".bytes():
+        shstrtab.push(c)
+    shstrtab.push(0u8)
+
+    # Align data_off to 8 bytes (ELF32 ehdr_sz=52 -> data_off=56; ELF64 ehdr_sz=64 -> data_off=64)
+    val data_off = if is32: 56 else: ehdr_sz
+    val str_off = data_off + pack_bytes.len()
+    var shoff = str_off + shstrtab.len()
+    while (shoff % 8) != 0:
+        shoff = shoff + 1
+
+    var out: [u8] = [0x7Fu8, 69u8, 76u8, 70u8]
+    out.push(if is32: 1u8 else: 2u8)
+    out.push(1u8)
+    out.push(1u8)
+    var pad = 0
+    while pad < 9:
+        out.push(0u8)
+        pad = pad + 1
+    out = _ap_push_le(out, 1, 2)
+    out = _ap_push_le(out, machine, 2)
+    out = _ap_push_le(out, 1, 4)
+    if is32:
+        out = _ap_push_le(out, 0, 4)
+        out = _ap_push_le(out, 0, 4)
+        out = _ap_push_le(out, shoff, 4)
+        out = _ap_push_le(out, 0, 4)
+        out = _ap_push_le(out, ehdr_sz, 2)
+        out = _ap_push_le(out, 0, 2)
+        out = _ap_push_le(out, 0, 2)
+        out = _ap_push_le(out, shdr_sz, 2)
+        out = _ap_push_le(out, 3, 2)
+        out = _ap_push_le(out, 2, 2)
+    else:
+        out = _ap_push_le(out, 0, 8)
+        out = _ap_push_le(out, 0, 8)
+        out = _ap_push_le(out, shoff, 8)
+        out = _ap_push_le(out, 0, 4)
+        out = _ap_push_le(out, ehdr_sz, 2)
+        out = _ap_push_le(out, 0, 2)
+        out = _ap_push_le(out, 0, 2)
+        out = _ap_push_le(out, shdr_sz, 2)
+        out = _ap_push_le(out, 3, 2)
+        out = _ap_push_le(out, 2, 2)
+
+    while out.len() < data_off:
+        out.push(0u8)
+    out = _ap_append_bytes(out, pack_bytes)
+    out = _ap_append_bytes(out, shstrtab)
+    while out.len() < shoff:
+        out.push(0u8)
+
+    var z = 0
+    while z < shdr_sz:
+        out.push(0u8)
+        z = z + 1
+    if is32:
+        out = _ap_push_le(out, asp_name_off, 4)
+        out = _ap_push_le(out, 1, 4)
+        out = _ap_push_le(out, 0, 4)
+        out = _ap_push_le(out, 0, 4)
+        out = _ap_push_le(out, data_off, 4)
+        out = _ap_push_le(out, pack_bytes.len(), 4)
+        out = _ap_push_le(out, 0, 4)
+        out = _ap_push_le(out, 0, 4)
+        out = _ap_push_le(out, 8, 4)
+        out = _ap_push_le(out, 0, 4)
+        out = _ap_push_le(out, str_name_off, 4)
+        out = _ap_push_le(out, 3, 4)
+        out = _ap_push_le(out, 0, 4)
+        out = _ap_push_le(out, 0, 4)
+        out = _ap_push_le(out, str_off, 4)
+        out = _ap_push_le(out, shstrtab.len(), 4)
+        out = _ap_push_le(out, 0, 4)
+        out = _ap_push_le(out, 0, 4)
+        out = _ap_push_le(out, 1, 4)
+        out = _ap_push_le(out, 0, 4)
+    else:
+        out = _ap_push_le(out, asp_name_off, 4)
+        out = _ap_push_le(out, 1, 4)
+        out = _ap_push_le(out, 0, 8)
+        out = _ap_push_le(out, 0, 8)
+        out = _ap_push_le(out, data_off, 8)
+        out = _ap_push_le(out, pack_bytes.len(), 8)
+        out = _ap_push_le(out, 0, 4)
+        out = _ap_push_le(out, 0, 4)
+        out = _ap_push_le(out, 8, 8)
+        out = _ap_push_le(out, 0, 8)
+        out = _ap_push_le(out, str_name_off, 4)
+        out = _ap_push_le(out, 3, 4)
+        out = _ap_push_le(out, 0, 8)
+        out = _ap_push_le(out, 0, 8)
+        out = _ap_push_le(out, str_off, 8)
+        out = _ap_push_le(out, shstrtab.len(), 8)
+        out = _ap_push_le(out, 0, 4)
+        out = _ap_push_le(out, 0, 4)
+        out = _ap_push_le(out, 1, 8)
+        out = _ap_push_le(out, 0, 8)
+    Ok(out)
+
+# Emit deterministic 64-bit Mach-O MH_OBJECT containing read-only `__DATA_CONST,__aspect_pack`.
+pub fn aspect_pack_emit_macho_section_object_v1(target: text, pack_bytes: [u8]) -> Result<[u8], text>:
+    if pack_bytes.len() == 0:
+        return Err("cannot emit empty Mach-O __aspect_pack section")
+    val t = _ap_effective_target(target).lower()
+    val cputype = if t.starts_with("aarch64-") or t.starts_with("arm64-"): 0x0100000C else: 0x01000007
+    val cpusubtype = if t.starts_with("aarch64-") or t.starts_with("arm64-"): 0 else: 3
+    val mach_hdr_sz = 32
+    val seg_cmd_sz = 72 + 80
+    val data_off = mach_hdr_sz + seg_cmd_sz # 184 (8-byte aligned)
+
+    var out: [u8] = []
+    out = _ap_push_le(out, 0xFEEDFACF, 4)
+    out = _ap_push_le(out, cputype, 4)
+    out = _ap_push_le(out, cpusubtype, 4)
+    out = _ap_push_le(out, 1, 4)
+    out = _ap_push_le(out, 1, 4)
+    out = _ap_push_le(out, seg_cmd_sz, 4)
+    out = _ap_push_le(out, 0, 4)
+    out = _ap_push_le(out, 0, 4)
+
+    out = _ap_push_le(out, 0x19, 4)
+    out = _ap_push_le(out, seg_cmd_sz, 4)
+    out = _ap_push_fixed_ascii(out, "", 16)
+    out = _ap_push_le(out, 0, 8)
+    out = _ap_push_le(out, pack_bytes.len(), 8)
+    out = _ap_push_le(out, data_off, 8)
+    out = _ap_push_le(out, pack_bytes.len(), 8)
+    out = _ap_push_le(out, 1, 4)          # maxprot = VM_PROT_READ
+    out = _ap_push_le(out, 1, 4)          # initprot = VM_PROT_READ
+    out = _ap_push_le(out, 1, 4)
+    out = _ap_push_le(out, 0, 4)
+
+    out = _ap_push_fixed_ascii(out, "__aspect_pack", 16)
+    out = _ap_push_fixed_ascii(out, "__DATA_CONST", 16)
+    out = _ap_push_le(out, 0, 8)
+    out = _ap_push_le(out, pack_bytes.len(), 8)
+    out = _ap_push_le(out, data_off, 4)
+    out = _ap_push_le(out, 3, 4)
+    out = _ap_push_le(out, 0, 4)
+    out = _ap_push_le(out, 0, 4)
+    out = _ap_push_le(out, 0, 4)
+    out = _ap_push_le(out, 0, 4)
+    out = _ap_push_le(out, 0, 4)
+    out = _ap_push_le(out, 0, 4)
+
+    out = _ap_append_bytes(out, pack_bytes)
+    Ok(out)
+
+# Emit deterministic PE/COFF object containing 8-byte-aligned `.aspect_pack`.
+pub fn aspect_pack_emit_coff_section_object_v1(target: text, pack_bytes: [u8]) -> Result<[u8], text>:
+    if pack_bytes.len() == 0:
+        return Err("cannot emit empty COFF .aspect_pack section")
+    val t = _ap_effective_target(target).lower()
+    val machine = if t.starts_with("aarch64-") or t.starts_with("arm64-"): 0xAA64
+        elif t.starts_with("i686-") or t.starts_with("i586-") or t.starts_with("i386-"): 0x014C
+        else: 0x8664
+    val hdr_sz = 20
+    val sec_sz = 40
+    # Pad 4 bytes after 60-byte header+sec so PointerToRawData = 64 (8-byte aligned)
+    val data_off = 64
+    val strtab_off = data_off + pack_bytes.len()
+    val strtab_sz = 4 + 13
+
+    var out: [u8] = []
+    out = _ap_push_le(out, machine, 2)
+    out = _ap_push_le(out, 1, 2)
+    out = _ap_push_le(out, 0, 4)
+    out = _ap_push_le(out, strtab_off, 4)
+    out = _ap_push_le(out, 0, 4)
+    out = _ap_push_le(out, 0, 2)
+    out = _ap_push_le(out, 0, 2)
+
+    out = _ap_push_fixed_ascii(out, "/4", 8)
+    out = _ap_push_le(out, 0, 4)
+    out = _ap_push_le(out, 0, 4)
+    out = _ap_push_le(out, pack_bytes.len(), 4)
+    out = _ap_push_le(out, data_off, 4)
+    out = _ap_push_le(out, 0, 4)
+    out = _ap_push_le(out, 0, 4)
+    out = _ap_push_le(out, 0, 2)
+    out = _ap_push_le(out, 0, 2)
+    out = _ap_push_le(out, 0x40400040, 4)
+
+    while out.len() < data_off:
+        out.push(0u8)
+    out = _ap_append_bytes(out, pack_bytes)
+    out = _ap_push_le(out, strtab_sz, 4)
+    out = _ap_push_fixed_ascii(out, ".aspect_pack", 13)
+    Ok(out)
+
+pub fn aspect_pack_emit_object_section_v1(target: text, pack_bytes: [u8]) -> Result<[u8], text>:
+    val fmt = aspect_pack_object_format_for_target_v1(target)
+    if fmt == "mach-o":
+        return aspect_pack_emit_macho_section_object_v1(target, pack_bytes)
+    if fmt == "coff":
+        return aspect_pack_emit_coff_section_object_v1(target, pack_bytes)
+    aspect_pack_emit_elf_section_object_v1(target, pack_bytes)
+
+pub fn aspect_pack_path_for_output_v1(output: text) -> text:
+    "{output}.aspk"
+
+pub fn aspect_pack_smf_path_for_output_v1(output: text) -> text:
+    "{output}.aspect_pack.smf"
+
+pub fn aspect_pack_receipt_path_v1(output: text) -> text:
+    "{output}.aspk.lib.sdn"
+
+pub fn aspect_pack_render_receipt_sdn_v1(receipt: AspectPackBuildReceiptV1) -> text:
+    var lines: [text] = [
+        "schema: \"{receipt.schema}\"",
+        "output: \"{receipt.output}\"",
+        "build_mode: \"{receipt.build_mode}\"",
+        "automatic_pack_count: {receipt.automatic_pack_count}",
+        "aspects_declared: {receipt.aspects_declared}",
+        "status: \"{receipt.status}\"",
+        "pack_path: \"{receipt.pack_path}\"",
+        "smf_section_path: \"{receipt.smf_section_path}\"",
+        "smf_section_embedded: {receipt.smf_section_embedded}",
+        "pack_sha256: \"{receipt.pack_sha256}\"",
+        "iface_digest: \"{receipt.iface_digest}\"",
+        "object_format: \"{receipt.object_format}\""
+    ]
+    lines.join("\n") + "\n"
+
+fn _ap_unquote(raw: text) -> text:
+    val s = raw.trim()
+    if s.byte_len() >= 2 and s.starts_with("\"") and s.ends_with("\""):
+        return s.substring(1, s.byte_len() - 1)
+    s
+
+pub fn aspect_pack_parse_receipt_sdn_v1(sdn_text: text) -> Result<AspectPackBuildReceiptV1, text>:
+    if sdn_text.trim() == "":
+        return Err("aspect-pack receipt is empty")
+    var schema = ""
+    var output = ""
+    var build_mode = ""
+    var automatic_pack_count: i64 = -1
+    var aspects_declared: i64 = -1
+    var status = ""
+    var pack_path = ""
+    var smf_section_path = ""
+    var smf_section_embedded = false
+    var saw_embedded = false
+    var pack_sha256 = ""
+    var iface_digest = ""
+    var object_format = ""
+    for line in sdn_text.split("\n"):
+        val t = line.trim()
+        if t == "" or t.starts_with("#"):
+            continue
+        val colon = t.index_of(":")
+        if colon <= 0:
+            continue
+        val key = t.substring(0, colon).trim()
+        val raw_val = t.substring(colon + 1).trim()
+        val value = _ap_unquote(raw_val)
+        match key:
+            case "schema": schema = value
+            case "output": output = value
+            case "build_mode": build_mode = value
+            case "automatic_pack_count": automatic_pack_count = value.to_i64() ?? -1
+            case "aspects_declared": aspects_declared = value.to_i64() ?? -1
+            case "status": status = value
+            case "pack_path": pack_path = value
+            case "smf_section_path": smf_section_path = value
+            case "smf_section_embedded":
+                smf_section_embedded = value == "true"
+                saw_embedded = true
+            case "pack_sha256": pack_sha256 = value
+            case "iface_digest": iface_digest = value
+            case "object_format": object_format = value
+            case _: ()
+    if schema != ASPECT_PACK_RECEIPT_SCHEMA_V1:
+        return Err("unexpected aspect-pack receipt schema: {schema}")
+    if output == "" or automatic_pack_count < 0 or aspects_declared < 0 or status == "" or not saw_embedded:
+        return Err("aspect-pack receipt missing required fields")
+    Ok(AspectPackBuildReceiptV1(
+        schema: schema,
+        output: output,
+        build_mode: build_mode,
+        automatic_pack_count: automatic_pack_count,
+        aspects_declared: aspects_declared,
+        status: status,
+        pack_path: pack_path,
+        smf_section_path: smf_section_path,
+        smf_section_embedded: smf_section_embedded,
+        pack_sha256: pack_sha256,
+        iface_digest: iface_digest,
+        object_format: object_format
+    ))
+
+# Emit `.aspk`, `.aspect_pack.smf`, and `.aspk.lib.sdn` receipt for a build output.
+pub fn aspect_pack_emit_for_output_v1(
+    output: text,
+    build_mode: text,
+    target: text,
+    decls: [AspectPackDeclInputV1]
+) -> Result<AspectPackBuildReceiptV1, text>:
+    if output == "":
+        return Err("aspect-pack emission requires non-empty output path")
+    val fmt = aspect_pack_object_format_for_target_v1(target)
+    val receipt_path = aspect_pack_receipt_path_v1(output)
+    if decls.len() == 0:
+        val empty_receipt = AspectPackBuildReceiptV1(
+            schema: ASPECT_PACK_RECEIPT_SCHEMA_V1,
+            output: output,
+            build_mode: build_mode,
+            automatic_pack_count: 0,
+            aspects_declared: 0,
+            status: "no-aspects-declared",
+            pack_path: "",
+            smf_section_path: "",
+            smf_section_embedded: false,
+            pack_sha256: "",
+            iface_digest: "",
+            object_format: fmt
+        )
+        val rendered = aspect_pack_render_receipt_sdn_v1(empty_receipt)
+        if not file_atomic_write(receipt_path, rendered):
+            return Err("failed writing aspect-pack receipt: {receipt_path}")
+        return Ok(empty_receipt)
+
+    val (pack_bytes, iface_digest) = aspect_pack_build_container_v1(decls)?
+    val smf_bytes = aspect_pack_emit_smf_section_image_v1(pack_bytes)?
+    val pack_path = aspect_pack_path_for_output_v1(output)
+    val smf_path = aspect_pack_smf_path_for_output_v1(output)
+    if not file_atomic_write_bytes(pack_path, pack_bytes):
+        return Err("failed writing aspect-pack container: {pack_path}")
+    if not file_atomic_write_bytes(smf_path, smf_bytes):
+        return Err("failed writing aspect-pack SMF section image: {smf_path}")
+    val pack_sha256 = sha256_u8_hex(pack_bytes)
+    val receipt = AspectPackBuildReceiptV1(
+        schema: ASPECT_PACK_RECEIPT_SCHEMA_V1,
+        output: output,
+        build_mode: build_mode,
+        automatic_pack_count: 1,
+        aspects_declared: decls.len(),
+        status: "emitted",
+        pack_path: pack_path,
+        smf_section_path: smf_path,
+        smf_section_embedded: true,
+        pack_sha256: pack_sha256,
+        iface_digest: iface_digest,
+        object_format: fmt
+    )
+    val rendered = aspect_pack_render_receipt_sdn_v1(receipt)
+    if not file_atomic_write(receipt_path, rendered):
+        return Err("failed writing aspect-pack receipt: {receipt_path}")
+    Ok(receipt)
+
+# Publish staged aspect-pack artifacts atomically alongside `staged_output -> final_output`.
+pub fn aspect_pack_publish_staged_v1(
+    staged_output: text,
+    final_output: text,
+    build_mode: text
+) -> Result<AspectPackBuildReceiptV1, text>:
+    val staged_receipt_path = aspect_pack_receipt_path_v1(staged_output)
+    val final_receipt_path = aspect_pack_receipt_path_v1(final_output)
+    if not file_exists(staged_receipt_path) or not file_is_regular_no_follow(staged_receipt_path):
+        return Err("staged aspect-pack receipt missing or symlink: {staged_receipt_path}")
+    val raw = file_read_regular_no_follow_bounded(staged_receipt_path, 65536)?
+    val staged_receipt = aspect_pack_parse_receipt_sdn_v1(raw)?
+    var final_pack_path = ""
+    var final_smf_path = ""
+    if staged_receipt.automatic_pack_count > 0:
+        val staged_pack = aspect_pack_path_for_output_v1(staged_output)
+        final_pack_path = aspect_pack_path_for_output_v1(final_output)
+        if not file_exists(staged_pack) or not file_is_regular_no_follow(staged_pack):
+            return Err("staged aspect-pack container missing or symlink: {staged_pack}")
+        val pack_bytes = file_read_regular_no_follow_bounded_bytes(staged_pack, _AP_MAX_PACK_READ_BYTES)?
+        if staged_receipt.pack_sha256.len() != 64 or sha256_u8_hex(pack_bytes) != staged_receipt.pack_sha256:
+            return Err("staged aspect-pack SHA-256 mismatch: {staged_pack}")
+        if staged_pack != final_pack_path:
+            if not file_atomic_write_bytes(final_pack_path, pack_bytes):
+                return Err("failed publishing aspect-pack container: {final_pack_path}")
+            val _ = file_delete(staged_pack)
+        val staged_smf = aspect_pack_smf_path_for_output_v1(staged_output)
+        final_smf_path = aspect_pack_smf_path_for_output_v1(final_output)
+        if staged_smf != final_smf_path and file_exists(staged_smf):
+            if not file_is_regular_no_follow(staged_smf):
+                return Err("staged aspect-pack SMF image is symlink: {staged_smf}")
+            val smf_bytes = file_read_regular_no_follow_bounded_bytes(staged_smf, _AP_MAX_PACK_READ_BYTES)?
+            if not file_atomic_write_bytes(final_smf_path, smf_bytes):
+                return Err("failed publishing aspect-pack SMF image: {final_smf_path}")
+            val _ = file_delete(staged_smf)
+    if staged_receipt_path != final_receipt_path:
+        val _ = file_delete(staged_receipt_path)
+    val updated = AspectPackBuildReceiptV1(
+        schema: staged_receipt.schema,
+        output: final_output,
+        build_mode: if build_mode != "": build_mode else: staged_receipt.build_mode,
+        automatic_pack_count: staged_receipt.automatic_pack_count,
+        aspects_declared: staged_receipt.aspects_declared,
+        status: staged_receipt.status,
+        pack_path: final_pack_path,
+        smf_section_path: final_smf_path,
+        smf_section_embedded: staged_receipt.smf_section_embedded,
+        pack_sha256: staged_receipt.pack_sha256,
+        iface_digest: staged_receipt.iface_digest,
+        object_format: staged_receipt.object_format
+    )
+    val rendered = aspect_pack_render_receipt_sdn_v1(updated)
+    if not file_atomic_write(final_receipt_path, rendered):
+        return Err("failed writing published aspect-pack receipt: {final_receipt_path}")
+    Ok(updated)
+
+pub fn aspect_pack_read_and_verify_receipt_v1(output: text) -> Result<AspectPackBuildReceiptV1, text>:
+    val receipt_path = aspect_pack_receipt_path_v1(output)
+    if not file_exists(receipt_path) or not file_is_regular_no_follow(receipt_path):
+        return Err("aspect-pack receipt missing or symlink: {receipt_path}")
+    val raw = file_read_regular_no_follow_bounded(receipt_path, 65536)?
+    val receipt = aspect_pack_parse_receipt_sdn_v1(raw)?
+    if receipt.output != output:
+        return Err("aspect-pack receipt output mismatch: expected {output}, got {receipt.output}")
+    if receipt.automatic_pack_count > 0:
+        if receipt.pack_path == "" or not file_exists(receipt.pack_path) or not file_is_regular_no_follow(receipt.pack_path):
+            return Err("aspect-pack artifact missing or symlink: {receipt.pack_path}")
+        if receipt.pack_sha256.len() != 64:
+            return Err("aspect-pack receipt missing pack_sha256")
+        val pack_bytes = file_read_regular_no_follow_bounded_bytes(receipt.pack_path, _AP_MAX_PACK_READ_BYTES)?
+        val actual = sha256_u8_hex(pack_bytes)
+        if actual != receipt.pack_sha256:
+            return Err("aspect-pack SHA-256 mismatch for {receipt.pack_path}: expected {receipt.pack_sha256}, got {actual}")
+        if receipt.smf_section_path != "" and file_exists(receipt.smf_section_path):
+            if not file_is_regular_no_follow(receipt.smf_section_path):
+                return Err("aspect-pack SMF artifact is symlink: {receipt.smf_section_path}")
+    Ok(receipt)
+
 export driver_native_entry_object_copy_v1
+export driver_aot_emit_dynload_aspect_pack_v1
 export driver_native_collection_link_inputs_cleanup_v1
 export driver_native_cleanup_archive_intermediates_v1
 export driver_native_collection_link_input_directory_v1
@@ -791,3 +1500,14 @@ export driver_aot_go_to_end_enabled_v1
 export DriverGoToEndTrialOutputV1
 export driver_aot_run_go_to_end_trial_v1
 export driver_aot_package_native_group_v1
+export ASPECT_PACK_RECEIPT_SCHEMA_V1, ASPECT_PACK_SECTION_NAME_V1
+export AspectPackDeclInputV1, AspectPackBuildReceiptV1
+export aspect_pack_object_format_for_target_v1
+export aspect_pack_collect_declared_v1, aspect_pack_interface_digest_v1
+export aspect_pack_build_container_v1
+export aspect_pack_embed_smf_writer_v1, aspect_pack_emit_smf_section_image_v1
+export aspect_pack_emit_elf_section_object_v1, aspect_pack_emit_macho_section_object_v1
+export aspect_pack_emit_coff_section_object_v1, aspect_pack_emit_object_section_v1
+export aspect_pack_path_for_output_v1, aspect_pack_smf_path_for_output_v1, aspect_pack_receipt_path_v1
+export aspect_pack_render_receipt_sdn_v1, aspect_pack_parse_receipt_sdn_v1
+export aspect_pack_emit_for_output_v1, aspect_pack_publish_staged_v1, aspect_pack_read_and_verify_receipt_v1

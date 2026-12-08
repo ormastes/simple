@@ -21,6 +21,9 @@ use app.cli.bootstrap_backend_installer.{bootstrap_backend_request_error_v1}
 # Helpers from cli_ops.spl
 use app.io.env_ops (env_get, env_set)
 use app.cli.native_build_env_restore_v1.{native_build_env_saved_v1, native_build_env_restore_v1}
+use compiler.driver.driver_aot_optional_packaging_v1.{
+    aspect_pack_publish_staged_v1, aspect_pack_read_and_verify_receipt_v1,
+    aspect_pack_receipt_path_v1}
 use compiler.driver.driver_log_helpers.{log_build_trace}
 use app.io.process_ops (process_run)
 use app.io.file_ops (file_exists, file_read, file_write, file_remove, file_append)
@@ -315,11 +318,14 @@ fn cli_native_build_resolve_output(output: text, output_explicit: bool, entry_po
     else:
         "build/native/{_cli_native_build_stem(entry_point)}"
 
-# A dynload build currently produces the native artifact plus an ordinary SMF,
-# but no automatic aspect pack. Keep that partial success visible until the
-# pack producer publishes a real emission count into this success funnel.
-pub fn cli_native_build_dynload_pack_notice(build_mode: text, non_launchable_output: bool, automatic_pack_count: i64) -> text:
-    if build_mode != "dynload" or non_launchable_output or automatic_pack_count > 0:
+# A dynload build emits either a real SMFAPK1 `.aspk` + `.aspk.lib.sdn` receipt
+# or an explicit zero-aspect receipt (`aspects_declared: 0`, `status: "no-aspects-declared"`).
+# Emit `W-NATIVE-BUILD-DYNLOAD-ASPECT-PACK-NOT-PRODUCED` only when a dynload
+# launchable build completed without a verified producer pack or zero-aspect receipt.
+# reason: CLI build notice helper preserves existing bool/i64 signature with verified-no-aspects flag
+@allow(primitive_api)
+pub fn cli_native_build_dynload_pack_notice(build_mode: text, non_launchable_output: bool, automatic_pack_count: i64, receipt_verified_no_aspects: bool = false) -> text:
+    if build_mode != "dynload" or non_launchable_output or automatic_pack_count > 0 or receipt_verified_no_aspects:
         return ""
     "warning: W-NATIVE-BUILD-DYNLOAD-ASPECT-PACK-NOT-PRODUCED: --mode dynload completed without an automatically produced aspect pack; the native artifact remains usable, but dynamic aspect acquisition is unavailable (use --mode one-binary for the implemented artifact contract; automatic aspect-pack packaging is not yet available)"
 
@@ -2345,6 +2351,24 @@ fn _cli_native_build_inner(
                     old_native_threads, runtime_bundle_explicit, set_native_target, set_native_cpu,
                     native_threads
                 )
+                var automatic_pack_count: i64 = 0
+                var receipt_verified_no_aspects = false
+                if build_mode == "dynload" and not non_launchable_output:
+                    val staged_receipt_path = aspect_pack_receipt_path_v1(staged_output)
+                    if _cli_file_exists_impl(staged_receipt_path):
+                        match aspect_pack_publish_staged_v1(staged_output, output, build_mode):
+                            case Ok(receipt):
+                                automatic_pack_count = receipt.automatic_pack_count
+                                receipt_verified_no_aspects = receipt.status == "no-aspects-declared" and receipt.aspects_declared == 0
+                            case Err(pack_err):
+                                _cli_eprint("error: dynload aspect-pack publication failed: {pack_err}")
+                                return 1
+                    else:
+                        match aspect_pack_read_and_verify_receipt_v1(output):
+                            case Ok(receipt):
+                                automatic_pack_count = receipt.automatic_pack_count
+                                receipt_verified_no_aspects = receipt.status == "no-aspects-declared" and receipt.aspects_declared == 0
+                            case Err(_): pass
                 if verbose:
                     _cli_eprint("[native-build] Build successful: {output}")
                     if not non_launchable_output:
@@ -2352,9 +2376,8 @@ fn _cli_native_build_inner(
                 # Unconditional machine-readable receipt for the parent worker
                 # guard; the human success line remains verbose-only.
                 _cli_eprint("\n[native-build] Artifact published: {output}\n")
-                # TODO(dynload-visible-skip): replace the zero with the real
-                # automatic pack emission receipt when CLI packaging lands.
-                val dynload_pack_notice = cli_native_build_dynload_pack_notice(build_mode, non_launchable_output, 0)
+                val dynload_pack_notice = cli_native_build_dynload_pack_notice(
+                    build_mode, non_launchable_output, automatic_pack_count, receipt_verified_no_aspects)
                 if dynload_pack_notice != "":
                     _cli_eprint(dynload_pack_notice)
                 return 0

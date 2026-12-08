@@ -2140,6 +2140,16 @@ int64_t spl_dlsym(int64_t handle, int64_t name_value);
 int64_t spl_dlsym_checked(int64_t handle, int64_t name_value, int64_t* out_symbol);
 int64_t spl_dlsym_process_checked(int64_t name_value, int64_t* out_symbol);
 int64_t spl_dlclose(int64_t handle);
+/* 4-OS exact DSO admission status codes:
+ * 0 = OK, 1 = PlatformUnavailable, 2 = ArtifactAbsent,
+ * 3 = DigestUnreadable, 4 = DigestMismatch, 5 = LoadFailed,
+ * 6 = SwappedDuringLoad. */
+int64_t spl_dynlib_admit_exact_v1(const char *path,
+                                  const char *expected_sha256_hex,
+                                  int64_t *out_handle);
+int64_t spl_dynlib_admit_exact_checked_v1(int64_t path_value,
+                                          int64_t expected_hex_value,
+                                          int64_t *out_handle);
 int64_t spl_wffi_try_call_i64_c(void* fptr, const int64_t* args, int64_t nargs, int64_t* out);
 int64_t spl_wffi_call_i64_c(void* fptr, int64_t* args, int64_t nargs);
 int64_t spl_wffi_call_i64(int64_t fptr, int64_t args_value, int64_t nargs);
