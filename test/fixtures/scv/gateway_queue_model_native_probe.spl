@@ -1,6 +1,6 @@
 # Standalone diagnostic of the queue model and wire recovery only.
 # This does not execute a remote write, durable store, or worker process.
-use app.scv.gateway_github_publish_v2.{ScvGatewayGithubPublishResultV2, scv_gateway_github_topic_ref_v2}
+use app.scv.gateway_github_publish_contract_v2.{ScvGatewayGithubPublishResultV2, scv_gateway_github_topic_ref_v2}
 use app.scv.gateway_publish_queue_v1.*
 use std.common.crypto.sha256.{sha256_text}
 
@@ -31,7 +31,11 @@ fn main() -> i64:
     val first = scv_gateway_queue_claim_v1(repeated, 10, 5, "worker-a", 1).unwrap()
     val job = first.job.unwrap()
     val frozen = scv_gateway_queue_decode_v1(scv_gateway_queue_encode_v1(first.queue).unwrap()).unwrap()
-    val recovered = scv_gateway_queue_claim_v1(frozen, 16, 5, "worker-b", 1).unwrap()
+    val early = scv_gateway_queue_claim_v1(frozen, 14, 5, "worker-b", 1).unwrap()
+    if not early.job.is_none():
+        print "FAIL: publish lease reclaimed before expiry"
+        return 8
+    val recovered = scv_gateway_queue_claim_v1(early.queue, 16, 5, "worker-b", 1).unwrap()
     val resumed = recovered.job.unwrap()
     if resumed.key != job.key or resumed.state != "lease_reconcile" or resumed.fence != job.fence + 1:
         print "FAIL: expired publish lease did not become fenced reconciliation"
@@ -41,6 +45,10 @@ fn main() -> i64:
             "published", job.candidate_oid, evidence, 0).is_err():
         print "FAIL: expired owner authorized"
         return 4
+    if not scv_gateway_queue_finish_v1(recovered.queue, job.key, "worker-b", job.fence, 16,
+            "published", job.candidate_oid, evidence, 0).is_err():
+        print "FAIL: current owner with stale fence authorized"
+        return 9
     val different = "cccccccccccccccccccccccccccccccccccccccc"
     if not scv_gateway_queue_finish_v1(recovered.queue, resumed.key, "worker-b", resumed.fence, 16,
             "published", different, evidence, 0).is_err():
