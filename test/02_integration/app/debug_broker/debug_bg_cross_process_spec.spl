@@ -1,0 +1,92 @@
+# @req REQ-SSPEC-APP
+# RELEASE GATE (auto_debug_plan.md section 4): "second independent client after launcher exits".
+# Real processes, no fakes: process A runs `simple debug --bg ./prog args`, spawns the broker
+# owner detached and EXITS; process B (`debug wait <d>/<sid>`) and process C
+# (`debug inspect --session <d>/<sid>`) are separate invocations that must see the session A
+# launched. Also: help / doctor-free startup never starts an owner.
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+use std.io_runtime.{host_os, cwd, file_write, file_exists, dir_remove_all, process_run, process_kill, thread_sleep, env_get, env_set}
+use std.daemon_sdk.lock.{read_daemon_pid, is_daemon_running}
+use app.debug_broker.transport.{broker_config}
+
+val ROOT: text = "build/tmp/debug_xproc_spec"
+val MAIN: text = "src/app/cli_debug/main.spl"
+
+fn simple_bin() -> text:
+    val e = env_get("SIMPLE_BIN") ?? ""
+    if e != "":
+        return e
+    if host_os() == "windows":
+        val local = "{cwd()}/bin/simple.exe"
+        if file_exists(local):
+            return local
+    self_exe_path() ?? "bin/simple"
+
+fn debug_run(args: [text]) -> (text, text, i64):
+    process_run(simple_bin(), ["run", MAIN] + args)
+
+fn line_with(out: text, prefix: text) -> text:
+    for l in out.split("\n"):
+        if l.trim().starts_with(prefix):
+            return l.trim()
+    ""
+
+describe "simple debug --bg across processes":
+    it "a second and third independent client see the session after the launcher exited":
+        dir_remove_all(ROOT)
+        env_set("SIMPLE_DEBUG_ROOT", ROOT)
+        env_set("CI", "false")
+        env_set("SIMPLE_DEBUG_DAEMON", "")
+        env_set("SIMPLE_DEBUG_SESSION", "")
+        val cfg = broker_config(ROOT, "xp")
+
+        # Process A: launch, then exit.
+        val a = debug_run(["--bg", "--daemon", "xp", "./prog", "first arg", "second"])
+        expect(a.2).to_equal(0)
+        expect(line_with(a.0, "RUNNING")).to_equal("RUNNING xp/d1")
+        expect(line_with(a.0, "Next:")).to_equal("Next: simple debug wait xp/d1 --after 0 --timeout 5s")
+        # The launcher is gone; the owner must still be the one holding the lock.
+        expect(is_daemon_running(cfg.lock_path)).to_equal(true)
+        val owner = read_daemon_pid(cfg.lock_path)
+
+        # Process B: a fresh `simple debug wait`, no shared memory with A.
+        val b = debug_run(["wait", "xp/d1", "--after", "0", "--timeout", "2s"])
+        expect(b.2).to_equal(0)
+        expect(line_with(b.0, "RUNNING")).to_equal("RUNNING xp/d1  stop=0  cursor=0")
+        expect(line_with(b.0, "Next:")).to_equal("Next: simple debug wait xp/d1 --after 0 --timeout 5s")
+
+        # Process C: inspect through the transport.
+        val c = debug_run(["inspect", "--session", "xp/d1"])
+        expect(c.2).to_equal(0)
+        expect(line_with(c.0, "RUNNING")).to_equal("RUNNING xp/d1  stop=0  cursor=0")
+
+        # A second launch from a new process reuses the live owner and mints d2 (no replacement).
+        val a2 = debug_run(["--bg", "--daemon", "xp", "./prog"])
+        expect(a2.2).to_equal(0)
+        expect(line_with(a2.0, "RUNNING")).to_equal("RUNNING xp/d2")
+        expect(read_daemon_pid(cfg.lock_path)).to_equal(owner)
+
+        file_write("{ROOT}/xp/stop", "1")
+        var waited = 0
+        while waited < 100 and is_daemon_running(cfg.lock_path):
+            thread_sleep(100)
+            waited = waited + 1
+        if is_daemon_running(cfg.lock_path):
+            process_kill(owner)
+        expect(waited < 100).to_equal(true)
+
+    it "wait against a daemon with no owner is an error and never starts one":
+        dir_remove_all(ROOT)
+        env_set("SIMPLE_DEBUG_ROOT", ROOT)
+        env_set("CI", "false")
+        val w = debug_run(["wait", "none/d1", "--after", "0", "--timeout", "1s"])
+        expect(w.2).to_equal(1)
+        expect(is_daemon_running(broker_config(ROOT, "none").lock_path)).to_equal(false)
+
+    it "help never starts an owner":
+        dir_remove_all(ROOT)
+        env_set("SIMPLE_DEBUG_ROOT", ROOT)
+        val h = debug_run(["help", "bg"])
+        expect(h.2).to_equal(0)
+        expect(file_exists(ROOT)).to_equal(false)

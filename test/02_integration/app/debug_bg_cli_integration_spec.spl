@@ -1,12 +1,17 @@
 # @req REQ-SSPEC-APP
 # design: doc/05_design/app/debug_session_broker/{design.md,impl_brief.md} item G
-# End to end through parser -> mode -> in-process broker seam -> owner loop -> DebugServiceV1
-# adapter -> renderers. Cross-process launch is item H; here one seam spans launch and wait.
+# parser -> request -> owner core -> DebugServiceV1 adapter -> reply renderers, with the owner
+# core driven in-process (a test double for the transport only). The real cross-process
+# path is debug_bg_cross_process_spec.spl.
 use std.spec.{describe, it, expect}
+use std.common.debug.contracts_v1.{debug_wire_v1}
 use std.nogc_sync_mut.io_runtime.{env_set, file_exists}
+use app.debug_broker.owner.{BrokerOwnerV1, owner_start, owner_handle_b}
+use app.debug_broker.protocol_v1.{BrokerReplyV1, broker_request_v1}
+use app.cli_debug.debug_broker_adapter_v1.{DebugServiceBackendV1, debug_service_backend_v1}
 use app.cli_debug.debug_bg_cli_v1.{
-    DebugBgArgsV1, parse_debug_bg_args, seam_new, debug_bg_launch_on_v1, debug_wait_on_v1,
-    debug_inspect_session_on_v1, debug_help_topic_v1, debug_ci_run_v1,
+    DebugBgArgsV1, parse_debug_bg_args, debug_launch_request_v1, debug_launch_out_v1, debug_session_out_v1, DebugOutV1,
+    debug_help_topic_v1, debug_ci_run_v1,
 }
 
 fn parsed(args: [text]) -> DebugBgArgsV1:
@@ -19,48 +24,68 @@ fn count_next(lines: [text]) -> i64:
             n = n + 1
     n
 
-describe "simple debug --bg then wait (one seam)":
-    it "prints RUNNING, Output and exactly one Next":
-        val a = parsed(["--bg", "./queue"])
-        val r = debug_bg_launch_on_v1(seam_new("host"), "host", a, false)
-        expect(r.out.code).to_equal(0)
-        expect(r.out.lines.len()).to_equal(3)
-        expect(r.out.lines[0]).to_equal("RUNNING host/d1")
-        expect(r.out.lines[1].starts_with("Output: ")).to_equal(true)
-        expect(r.out.lines[1].ends_with("host/d1/output.jsonl")).to_equal(true)
-        expect(count_next(r.out.lines)).to_equal(1)
-        expect(r.out.lines[2]).to_equal("Next: simple debug wait host/d1 --after 0 --timeout 5s")
+struct World:
+    owner: BrokerOwnerV1
+    backend: DebugServiceBackendV1
+    reply: Option<BrokerReplyV1>
 
-    it "a second launch mints a new, non-recycled sid on the same seam":
+fn world_after_launch(w: World, daemon: text, a: DebugBgArgsV1) -> World:
+    val step = owner_handle_b(w.owner, w.backend, debug_launch_request_v1(a, daemon, "t-launch-{w.owner.sid_counter}"), 1)
+    World(owner: step.owner, backend: step.backend, reply: Some(step.reply))
+
+fn world_after_op(w: World, op: text, daemon: text, sid: text, after: i64) -> World:
+    val rid = "t-{op}-{sid}"
+    val req = broker_request_v1(rid, op, daemon, sid, w.owner.incarnation, "", 0, after, 5000,
+        debug_wire_v1(rid, "{daemon}/{sid}", "control", "debug", op, "text", ""))
+    val step = owner_handle_b(w.owner, w.backend, req, 2)
+    World(owner: step.owner, backend: step.backend, reply: Some(step.reply))
+
+fn fresh(daemon: text) -> World:
+    World(owner: owner_start(daemon, 0, 0, [], 1, 64, 1), backend: debug_service_backend_v1(),
+        reply: None)
+
+describe "simple debug --bg then wait (in-process owner core)":
+    it "prints RUNNING, Output and exactly one Next":
+        val w = world_after_launch(fresh("host"), "host", parsed(["--bg", "./queue"]))
+        val out = debug_launch_out_v1(w.reply.unwrap(), "host", false)
+        expect(out.code).to_equal(0)
+        expect(out.lines.len()).to_equal(3)
+        expect(out.lines[0]).to_equal("RUNNING host/d1")
+        expect(out.lines[1].starts_with("Output: ")).to_equal(true)
+        expect(out.lines[1].ends_with("host/d1/output.jsonl")).to_equal(true)
+        expect(count_next(out.lines)).to_equal(1)
+        expect(out.lines[2]).to_equal("Next: simple debug wait host/d1 --after 0 --timeout 5s")
+
+    it "a second launch mints a new, non-recycled sid":
         val a = parsed(["--bg", "./queue"])
-        val r1 = debug_bg_launch_on_v1(seam_new("host"), "host", a, false)
-        val r2 = debug_bg_launch_on_v1(r1.seam, "host", a, false)
-        expect(r2.out.lines[0]).to_equal("RUNNING host/d2")
+        val w2 = world_after_launch(world_after_launch(fresh("host"), "host", a), "host", a)
+        expect(debug_launch_out_v1(w2.reply.unwrap(), "host", false).lines[0]).to_equal("RUNNING host/d2")
 
     it "wait on a running session times out with sampled state, cursor and a wait hint":
-        val a = parsed(["--bg", "./queue"])
-        val r1 = debug_bg_launch_on_v1(seam_new("host"), "host", a, false)
-        val w = debug_wait_on_v1(r1.seam, parsed(["wait", "host/d1", "--after", "0", "--timeout", "5s"]), false)
-        expect(w.out.code).to_equal(0)
-        expect(w.out.lines[0]).to_equal("RUNNING host/d1  stop=0  cursor=0")
-        expect(w.out.lines[1]).to_equal("Next: simple debug wait host/d1 --after 0 --timeout 5s")
-        expect(count_next(w.out.lines)).to_equal(1)
+        val w = world_after_op(world_after_launch(fresh("host"), "host", parsed(["--bg", "./queue"])), "wait", "host", "d1", 0)
+        val out = debug_session_out_v1(w.reply.unwrap(), false)
+        expect(out.code).to_equal(0)
+        expect(out.lines[0]).to_equal("RUNNING host/d1  stop=0  cursor=0")
+        expect(out.lines[1]).to_equal("Next: simple debug wait host/d1 --after 0 --timeout 5s")
+        expect(count_next(out.lines)).to_equal(1)
 
     it "wait on an unknown session is an error, not a fabricated state":
-        val w = debug_wait_on_v1(seam_new("host"), parsed(["wait", "host/d9", "--after", "0"]), false)
-        expect(w.out.code).to_equal(1)
-        expect(w.out.lines[0].starts_with("Error: ")).to_equal(true)
+        val w = world_after_op(fresh("host"), "wait", "host", "d9", 0)
+        val out = debug_session_out_v1(w.reply.unwrap(), false)
+        expect(out.code).to_equal(1)
+        expect(out.lines[0].starts_with("Error: ")).to_equal(true)
 
-    it "inspect <daemon>/<sid> --session observes the live session":
-        val r1 = debug_bg_launch_on_v1(seam_new("host"), "host", parsed(["--bg", "./queue"]), false)
-        val i = debug_inspect_session_on_v1(r1.seam, parsed(["inspect", "--session", "host/d1"]), false)
-        expect(i.out.code).to_equal(0)
-        expect(i.out.lines[0]).to_equal("RUNNING host/d1  stop=0  cursor=0")
+    it "observe of a live session reports its state":
+        val w = world_after_op(world_after_launch(fresh("host"), "host", parsed(["--bg", "./queue"])), "observe", "host", "d1", 0)
+        val out = debug_session_out_v1(w.reply.unwrap(), false)
+        expect(out.code).to_equal(0)
+        expect(out.lines[0]).to_equal("RUNNING host/d1  stop=0  cursor=0")
 
     it "--json returns exactly one parseable object":
-        val r = debug_bg_launch_on_v1(seam_new("host"), "host", parsed(["--bg", "./queue"]), true)
-        expect(r.out.lines.len()).to_equal(1)
-        val j = r.out.lines[0]
+        val w = world_after_launch(fresh("host"), "host", parsed(["--bg", "./queue"]))
+        val out = debug_launch_out_v1(w.reply.unwrap(), "host", true)
+        expect(out.lines.len()).to_equal(1)
+        val j = out.lines[0]
         expect(j.starts_with("\{")).to_equal(true)
         expect(j.ends_with("\}")).to_equal(true)
         expect(j.contains("\"session\":\"host/d1\"")).to_equal(true)
