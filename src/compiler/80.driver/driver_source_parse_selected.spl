@@ -28,6 +28,9 @@ use std.common.crypto.sha256.{sha256_text}
 use compiler.driver.cache.native_source_interface_index.{NativeSourceInterfaceIndexV1}
 use compiler.driver.cache.native_module_input_fact_snapshots.{native_module_input_fact_snapshots_v1}
 use compiler.driver.driver_parse_diagnostic.{driver_parse_error_message}
+use compiler.driver.cache.module_artifacts_v1.{module_tldr_companion_render_sections_v1,
+    module_tldr_companion_view_sections_v1}
+use compiler.core.types.{reset_all_pools}
 use compiler.driver.perf.compiler_work_counters.{compiler_work_parser_schedule_v1}
 use compiler.common.driver_core_types.{SourceFile}
 use compiler.common.driver_core_modes.{CompileMode}
@@ -284,6 +287,69 @@ impl CompilerDriver:
         if not (result_ok and owners_ok and receipt_ok and ended):
             panic("transient retained parser ownership failed for {source_path} (result_ok={result_ok} owners_ok={owners_ok} receipt_ok={receipt_ok} ended={ended})")
         parsed
+
+    # Parse-fibers child (driver_parse_shard_entry.spl): it parses to warm the
+    # frontend cache and keeps only the rendered TLDR companion. The retained
+    # route above promotes the whole ParserModule into the permanent heap, and
+    # the child dropped it right away: about 2 MB per file that nothing could
+    # free (two children grew past 9 GB on the full CLI). Here the parse, the
+    # TLDR view and its render share one per-file transient scope; only the
+    # TLDR text (Ok) or the parse error text (Err) and the process registries
+    # outlive it.
+    pub me parse_tldr_companion_scoped_v1(source_content: text, source_path: text,
+            source_module_name: text, module_id: text) -> Result<text, text>:
+        val parse_text = driver_surface_parse_text_v1(source_content,
+            driver_parse_env_get_v1("SIMPLE_HIR_SHARD") ?? "", driver_parse_env_get_v1("SIMPLE_HIR_WORKER_SKELETON") ?? "")
+        ast_prepare_persistent_owner_v1()
+        val parser_generation = parser_initialization_generation_v1()
+        if not driver_parse_transient_scope_begin_v1():
+            panic("transient parse-fiber scope unavailable for {source_path}")
+        val parsed = self.parse_full_frontend_in_borrowed_scope_selected_v1(
+            parse_text, source_path, source_module_name)
+        var outcome: Result<text, text> = Err("")
+        if parsed.is_err():
+            outcome = Err(parsed.unwrap_err())
+        elif par_had_error_get():
+            outcome = Err(driver_parse_error_message(source_path))
+        else:
+            # The summary projection runs a second low-level parse that pushes
+            # into the flat type/span pools; give it fresh pools owned by this
+            # scope, as the unscoped caller did with process-lived ones.
+            reset_all_pools()
+            val (sections, _refusal) = module_tldr_companion_view_sections_v1(parsed.unwrap(),
+                source_path, source_content, module_id)
+            outcome = Ok(module_tldr_companion_render_sections_v1(module_id, source_content, sections))
+        self.end_parse_fiber_scope_v1(source_path, parser_generation, parsed.is_ok(), outcome)
+
+    # Skeleton warm for the same child: the parse only stores the frontend
+    # cache entry, so no parse result outlives the scope. True when the parse
+    # succeeded without a parse error.
+    pub me warm_frontend_cache_scoped_v1(parse_text: text, source_path: text,
+            source_module_name: text) -> bool:
+        ast_prepare_persistent_owner_v1()
+        val parser_generation = parser_initialization_generation_v1()
+        if not driver_parse_transient_scope_begin_v1():
+            panic("transient parse-fiber scope unavailable for {source_path}")
+        val parsed = self.parse_full_frontend_in_borrowed_scope_selected_v1(
+            parse_text, source_path, source_module_name)
+        val warmed: Result<text, text> = if parsed.is_ok() and not par_had_error_get(): Ok("") else: Err("")
+        self.end_parse_fiber_scope_v1(source_path, parser_generation, parsed.is_ok(), warmed).is_ok()
+
+    # Same teardown order as parse_exact_frontend_selected_v1: pause, promote
+    # the escaping value and the registries, publish the target receipt, end.
+    me end_parse_fiber_scope_v1(source_path: text, parser_generation: i64, parse_ok: bool,
+            outcome: Result<text, text>) -> Result<text, text>:
+        if not driver_parse_transient_scope_pause_v1():
+            val _ended = driver_end_transient_parse_scope()
+            panic("transient parse-fiber scope pause failed for {source_path}")
+        val outcome_ok = rt_transient_heap_promote(outcome)
+        val owners_ok = driver_promote_retained_frontend_owners_v1(
+            parser_initialization_generation_v1() != parser_generation)
+        val receipt_ok = if parse_ok: self.promote_target_cfg_receipt_v1(source_path) else: true
+        val ended = driver_end_transient_parse_scope()
+        if not (outcome_ok and owners_ok and receipt_ok and ended):
+            panic("transient parse-fiber ownership failed for {source_path} (outcome_ok={outcome_ok} owners_ok={owners_ok} receipt_ok={receipt_ok} ended={ended})")
+        outcome
 
     me parse_full_frontend_unscoped_selected_v1(source_content: text, source_path: text,
         source_module_name: text) -> Result<ParserModule, text>:
