@@ -7,7 +7,8 @@ reported only after the rename; on failure the original file is
 byte-identical, the failure is reported and no staging file is left behind.
 Each caller keeps its parent-directory contract: note writes that never
 created a missing parent still refuse it; buffer and config saves that did
-create one still do.
+create one still do. A save through a symbolic link rewrites the link's
+target and keeps the link; a dangling link is refused.
 Audience: authors of editor persistence code who need to know what a failed
 save does to the user's file.
 ## Operator workflow
@@ -33,6 +34,7 @@ use std.editor.common.types.{EditorBufferId}
 use std.editor.common.config.{editor_config_default, editor_config_save}
 use app.editor.editor_controller.{EditorController}
 use app.editor.editor_ctrl_wiki.{ctrl_wiki_template_insert}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_atomic_write_status, file_atomic_write_existing_parent}
 use std.io_runtime.{file_read, file_write, dir_create_all, dir_list_or_empty, dir_remove_all, getpid, time_now_unix_micros, process_run, env_get_or}
 
 fn fresh_dir(tag: text) -> text:
@@ -167,4 +169,73 @@ describe "atomic editor saves":
         step("Verify the refusal and that no parent was created")
         expect(action.status_msg).to_equal("failed to insert template")
         expect(dir_list_or_empty(dir).len()).to_equal(1)  # oracle: only tpl.md, no absent/ directory
+        dir_remove_all(dir)
+
+fn make_symlink(target: text, link: text):
+    process_run("ln", ["-s", target, link])
+
+fn is_symlink(path: text) -> bool:
+    val (_out, _err, code) = process_run("test", ["-L", path])
+    code == 0
+
+describe "atomic saves through a symbolic link":
+
+    it "saving through a symlink rewrites the target and keeps the link":
+        # @req REQ-UAKDOC-026
+        step("Create a real note and a symlink pointing at it by absolute path")
+        val dir = fresh_dir("symlink_abs")
+        file_write(dir + "/real.md", "old\n")
+        make_symlink(dir + "/real.md", dir + "/link.md")
+        step("Save new bytes through the link with the shared atomic writer")
+        val ok = file_atomic_write(dir + "/link.md", "new bytes\n")
+        # @capture(text): write status, link kind, target bytes, directory listing
+        step("Confirm the link survived and the real target carries the exact new bytes")
+        assert_true(ok)
+        assert_true(is_symlink(dir + "/link.md"))
+        expect(file_read(dir + "/real.md")).to_equal("new bytes\n")
+        expect(dir_list_or_empty(dir).len()).to_equal(2)  # oracle: real.md + link.md, no staging file
+        dir_remove_all(dir)
+
+    it "a relative symlink into another directory resolves against the link's directory":
+        # @req REQ-UAKDOC-027
+        step("Create notes/real.md and links/note.md -> ../notes/real.md")
+        val dir = fresh_dir("symlink_rel")
+        dir_create_all(dir + "/notes")
+        dir_create_all(dir + "/links")
+        file_write(dir + "/notes/real.md", "old\n")
+        make_symlink("../notes/real.md", dir + "/links/note.md")
+        step("Save through the relative link, including the status-reporting entry")
+        val status = file_atomic_write_status(dir + "/links/note.md", "rel bytes\n")
+        # @capture(text): write status, link kind, target bytes, listings of both directories
+        step("Confirm the target changed in its own directory and no temp was left in either")
+        expect(status).to_equal(0)
+        assert_true(is_symlink(dir + "/links/note.md"))
+        expect(file_read(dir + "/notes/real.md")).to_equal("rel bytes\n")
+        expect(dir_list_or_empty(dir + "/notes").len()).to_equal(1)  # oracle: only real.md
+        expect(dir_list_or_empty(dir + "/links").len()).to_equal(1)  # oracle: only the link
+        dir_remove_all(dir)
+
+    it "saving through a dangling symlink is refused and leaves the link in place":
+        # @req REQ-UAKDOC-028
+        step("Create a symlink whose target does not exist")
+        val dir = fresh_dir("symlink_dangling")
+        make_symlink(dir + "/missing.md", dir + "/link.md")
+        step("Attempt an atomic save through it")
+        val ok = file_atomic_write(dir + "/link.md", "x\n")
+        # @capture(text): write status, link kind, directory listing
+        step("Confirm the refusal: the link is still a symlink and nothing was created")
+        assert_false(ok)
+        assert_true(is_symlink(dir + "/link.md"))
+        expect(dir_list_or_empty(dir).len()).to_equal(1)  # oracle: only the dangling link
+        dir_remove_all(dir)
+
+    it "the existing-parent check also splits on a backslash separator":
+        # @req REQ-UAKDOC-029
+        step("Name a note under a missing parent using a backslash separator")
+        val dir = fresh_dir("backslash")
+        val ok = file_atomic_write_existing_parent(dir + "\\absent\\note.md", "x\n")
+        # @capture(text): write status, directory listing
+        step("Confirm the refusal and that nothing was created")
+        assert_false(ok)
+        expect(dir_list_or_empty(dir).len()).to_equal(0)  # oracle: directory left empty
         dir_remove_all(dir)
