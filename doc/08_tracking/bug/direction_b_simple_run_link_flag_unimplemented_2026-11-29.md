@@ -1,6 +1,6 @@
 # `simple run --link` CLI flag is unimplemented (`direction_b_import_roundtrip_spec`)
 
-- Status: open
+- Status: verification-pending (fixed in PR #15352 on release/1.0.0; deployed native CLI verification tracked in todo 1106)
 - Severity: P2 (unimplemented CLI flag blocks 1/8 scenario in `direction_b_import_roundtrip_spec.spl`)
 - Found: 2026-11-29 (Windows x86_64 GNU-PE SFFI verification sweep)
 - Component: `test/02_integration/sffi/direction_b_import_roundtrip_spec.spl`, `src/app/cli/` (`simple run` CLI)
@@ -23,3 +23,7 @@ The single failing scenario invokes `simple run <src> --link <shared-lib>`, expe
 ## Next Steps
 
 - Decide whether `simple run --link <shared-lib>` should be implemented on the CLI dispatch path (interpreter/JIT shared library preload + native-run link argument forwarding) or whether `direction_b_import_roundtrip_spec.spl` should invoke the supported SFFI load/build mechanism instead.
+
+## Resolution (2026-12-08, PR #15352)
+
+Implemented repeatable `--link <path>` and `--link=<path>` across `src/compiler_rust/driver/src/cli/commands/misc_commands.rs`, `src/compiler_rust/driver/src/main.rs`, `src/app/run/main.spl`, `src/compiler_rust/compiler/src/interpreter_extern/dynamic_sffi.rs` (`LINKED_LIBRARIES`, `register_linked_library`, `try_call_linked_library`), and `src/compiler_rust/compiler/src/interpreter_sffi.rs` (`has_linked_library_symbol`), with `SIMPLE_BINARY` support in `direction_b_import_roundtrip_spec.spl` and `rsa_sha512_reference_import_spec.spl`. Verified `direction_b_import_roundtrip_spec.spl` `8/8 PASS` and `cargo test -p simple-compiler dynamic_sffi` `23 passed; 0 failed` on `SEED_BIN`; deployed native CLI verification awaits Stage-4 self-hosted deployment (`todo 1106`).
