@@ -5,9 +5,11 @@ Decision proposal · 8 December 2026 · ormastes/simple, release/1.0.0
 > - Carbon Review & Replan: [simple_browser_production_and_web_compatibility_carbon_review_replan_2026-12-08.md](simple_browser_production_and_web_compatibility_carbon_review_replan_2026-12-08.md)
 > - Carbon Architecture v1: [simple_browser_production_web_compatibility_carbon_v1.md](../../../04_architecture/simple_browser_production_web_compatibility_carbon_v1.md)
 > - Carbon Detail Design: [simple_browser_production_web_compatibility_carbon_design_2026-12-08.md](../../../05_design/ui/web/simple_browser_production_web_compatibility_carbon_design_2026-12-08.md)
+> - GUI Theme & W1-W4 Carbon Design: [simple_browser_gui_theme_carbon_design_2026-12-08.md](../../../05_design/ui/web/simple_browser_gui_theme_carbon_design_2026-12-08.md)
+> - GUI & TUI Theme Mockups: [simple_browser_production_web_compatibility_carbon_gui.md](../../../05_design/simple_browser_production_web_compatibility_carbon_gui.md) · [simple_browser_production_web_compatibility_carbon_tui.md](../../../05_design/simple_browser_production_web_compatibility_carbon_tui.md)
 > - Carbon Agent Tasks: [simple_browser_production_and_web_compatibility_carbon.md](../../agent_tasks/simple_browser_production_and_web_compatibility_carbon.md)
-> - Canonical SDN Policy: [browser_production_compat_policy_v1.sdn](../../../../config/ui/browser_production_compat_policy_v1.sdn)
-> - SPipe Acceptance Spec: [browser_production_compat_carbon_policy_spec.spl](../../../../test/03_system/app/browser/feature/browser_production_compat_carbon_policy_spec.spl)
+> - Canonical SDN Policy & M0 Corpus: [browser_production_compat_policy_v1.sdn](../../../../config/ui/browser_production_compat_policy_v1.sdn) · [browser_m0_corpus_manifest_v1.sdn](../../../../config/ui/browser_m0_corpus_manifest_v1.sdn)
+> - SPipe Acceptance Specs: [browser_production_compat_carbon_policy_spec.spl](../../../../test/03_system/app/browser/feature/browser_production_compat_carbon_policy_spec.spl) · [browser_gui_theme_and_carbon_qual_spec.spl](../../../../test/03_system/app/browser/feature/browser_gui_theme_and_carbon_qual_spec.spl)
 
 ## 1. Product boundary and implementation owners
 

@@ -1,0 +1,178 @@
+"""
+## Purpose and audience
+Unit specification covering the pure-Simple BPWC Carbon Wave `BPWC-W1..W4` modules: `RenderSurfaceLeaseV1` + `BrowserRendererSupervisorV1` (crash recovery & M0 probes), `corpus_cas_v1` (M0 10-market SHA-256 CAS & 135-tile signatures), `composited_motion_oracle_v1` (SoA promotion & periodic loop autocorrelation), and `perf_paired_runner_v1` (30-block AB/BA paired runner & sparse DOM guard).
+
+## Operator workflow
+Run `SIMPLE_LIB=src bin/simple test test/01_unit/app/browser_qual/browser_qual_carbon_waves_spec.spl --mode=interpreter`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use app.browser.browser_types.{
+    BrowserFlag, BrowserFrameRevision, BrowserTimeMillis,
+    BrowserViewportExtent, BrowserPixelSize, BrowserCoord
+}
+use app.browser.render_surface_lease_v1.{
+    RenderSurfaceLeaseV1, BrowserRendererSupervisorV1, BrowserWorkerStatusV1,
+    probe_m0_wrong_screenshot_oracle_v1, probe_m0_broken_click_oracle_v1
+}
+use app.browser_qual.corpus_cas_v1.{
+    BROWSER_M0_CORPUS_MANIFEST_PATH_V1,
+    BROWSER_TILE_SIG_MAX_BYTES_V1,
+    load_browser_m0_corpus_manifest_v1,
+    m0_micro_fixture_payload_v1,
+    verify_cas_entry_digest_v1,
+    evaluate_cohort_split_v1,
+    compute_tile_signatures_135_v1,
+    diff_tile_signatures_135_bps_v1,
+    tile_signature_byte_budget_v1
+}
+use app.browser_qual.composited_motion_oracle_v1.{
+    CompositedLayerCandidateV1,
+    browser_motion_7_checkpoints_ms_v1,
+    promote_composited_tracks_v1,
+    analyze_loop_autocorr_v1,
+    evaluate_motion_suite_oracle_v1
+}
+use app.browser_qual.perf_paired_runner_v1.{
+    DomSparseEditCounterV1,
+    PerfBlockSampleV1,
+    evaluate_paired_perf_campaign_v1
+}
+
+describe "BPWC-W1..W4 pure-Simple browser qualification modules":
+
+    it "manages RenderSurfaceLeaseV1 lifecycle, 500ms heartbeat watchdog, tab respawn, and M0 probes":
+        step("Test double-buffered RenderSurfaceLeaseV1 acquire, commit, and crash revoke")
+        val ext = BrowserViewportExtent(width: BrowserPixelSize(value: 16), height: BrowserPixelSize(value: 8))
+        var lease = RenderSurfaceLeaseV1.create("lease-1", "tab-1", ext, 0xFF101010u32)
+        val gen2 = lease.acquire_back_lease().unwrap()
+        expect(gen2.value).to_equal(2)
+        val _w = lease.write_back_pixel(gen2, 0, 0xFF224466u32).unwrap()
+        val committed = lease.commit_back_lease(gen2).unwrap()
+        expect(committed.value).to_equal(2)
+        expect(lease.read_front_pixels()[0]).to_equal(0xFF224466u32)
+
+        step("Verify heartbeat misses trigger CRASH_WORKER_HUNG and kill+respawn preserves sibling tabs and broker")
+        var sup = BrowserRendererSupervisorV1.create()
+        val _t1 = sup.spawn_tab_worker("tab-a", ext, BrowserTimeMillis(value: 0), "fluid_light").unwrap()
+        val _t2 = sup.spawn_tab_worker("tab-b", ext, BrowserTimeMillis(value: 0), "aetheric_dark").unwrap()
+        expect(sup.advance_clock_and_check("tab-a", BrowserTimeMillis(value: 500))).to_equal("OK")
+        expect(sup.advance_clock_and_check("tab-a", BrowserTimeMillis(value: 1500))).to_equal("CRASH_WORKER_HUNG")
+        val receipt = sup.kill_and_respawn_tab("tab-a", BrowserTimeMillis(value: 1600))
+        expect(receipt.outcome).to_equal("PASS")
+        expect(receipt.broker_alive == BrowserFlag.On).to_be(true)
+        expect(receipt.sibling_tabs_preserved.value).to_equal(1)
+        expect(receipt.previous_lease_revoked == BrowserFlag.On).to_be(true)
+        expect(receipt.theme_ready_synced == BrowserFlag.On).to_be(true)
+
+        step("Verify wrong-screenshot and broken-click M0 negative-control probes")
+        expect(probe_m0_wrong_screenshot_oracle_v1([0xFFFFFFFFu32], [0xFF000000u32])).to_equal("pixel_region_oracle")
+        expect(probe_m0_wrong_screenshot_oracle_v1([0xFFFFFFFFu32], [0xFFFFFFFFu32])).to_equal("PASS")
+        expect(probe_m0_broken_click_oracle_v1(BrowserFrameRevision(value: 1), BrowserFrameRevision(value: 1), "https://a", "https://a")).to_equal("action_postcondition_oracle")
+        expect(probe_m0_broken_click_oracle_v1(BrowserFrameRevision(value: 1), BrowserFrameRevision(value: 2), "https://a", "https://b")).to_equal("PASS")
+
+    it "validates the 10-market M0 corpus manifest, SHA-256 CAS digests, 80/20 split, and 135-tile packer":
+        step("Load config/ui/browser_m0_corpus_manifest_v1.sdn and check all 20 CAS SHA-256 digests")
+        val manifest = load_browser_m0_corpus_manifest_v1(BROWSER_M0_CORPUS_MANIFEST_PATH_V1)
+        expect(manifest.ok).to_be(true)
+        expect(manifest.entry_count).to_equal(20)
+        expect(manifest.market_count).to_equal(10)
+        expect(manifest.dev_count).to_equal(16)
+        expect(manifest.holdout_count).to_equal(4)
+        expect(evaluate_cohort_split_v1(manifest)).to_equal("PASS")
+
+        var verified_count: i64 = 0
+        for entry in manifest.entries:
+            val payload = m0_micro_fixture_payload_v1(entry.fixture_id)
+            if verify_cas_entry_digest_v1(entry.sha256, payload) == BrowserFlag.On:
+                verified_count = verified_count + 1
+        expect(verified_count).to_equal(20)
+        expect(verify_cas_entry_digest_v1(manifest.entries[0].sha256, "tampered") == BrowserFlag.Off).to_be(true)
+
+        step("Pack 135 FNV-1a tile signatures within <= 1,080 bytes and detect localized pixel change")
+        var frame_a: [u32] = []
+        var frame_b: [u32] = []
+        var i: i64 = 0
+        while i < 30 * 18:
+            frame_a.push(0xFF102030u32)
+            frame_b.push(0xFF102030u32)
+            i = i + 1
+        frame_b[0] = 0xFFAA5500u32
+        val sig_a = compute_tile_signatures_135_v1(frame_a, 30, 18)
+        val sig_b = compute_tile_signatures_135_v1(frame_b, 30, 18)
+        expect(sig_a.len()).to_equal(135)
+        expect(tile_signature_byte_budget_v1(sig_a).value).to_equal(BROWSER_TILE_SIG_MAX_BYTES_V1)
+        expect(diff_tile_signatures_135_bps_v1(sig_a, sig_a)).to_equal(0)
+        expect(diff_tile_signatures_135_bps_v1(sig_a, sig_b)).to_be_greater_than(0)
+
+    it "promotes composited motion tracks selectively and enforces periodic loop & lost-frame controls":
+        step("Verify static z-index is NOT promoted while animated transform and opacity are promoted to SoA")
+        val cands = [
+            CompositedLayerCandidateV1(
+                node_id: BrowserCoord(value: 10),
+                has_transform_animation: BrowserFlag.On,
+                has_opacity_animation: BrowserFlag.Off,
+                has_will_change_transform: BrowserFlag.Off,
+                has_will_change_opacity: BrowserFlag.Off,
+                is_static_z_index_only: BrowserFlag.Off,
+                tx_milli: BrowserTimeMillis(value: 12000),
+                ty_milli: BrowserTimeMillis(value: 0),
+                opacity_milli: BrowserTimeMillis(value: 1000)
+            ),
+            CompositedLayerCandidateV1(
+                node_id: BrowserCoord(value: 20),
+                has_transform_animation: BrowserFlag.Off,
+                has_opacity_animation: BrowserFlag.Off,
+                has_will_change_transform: BrowserFlag.On,
+                has_will_change_opacity: BrowserFlag.On,
+                is_static_z_index_only: BrowserFlag.On,
+                tx_milli: BrowserTimeMillis(value: 0),
+                ty_milli: BrowserTimeMillis(value: 0),
+                opacity_milli: BrowserTimeMillis(value: 1000)
+            )
+        ]
+        val tracks = promote_composited_tracks_v1(cands)
+        expect(tracks.node_ids.len()).to_equal(1)
+        expect(tracks.node_ids[0]).to_equal(10)
+        expect(tracks.property_kinds[0]).to_equal("transform")
+        expect(browser_motion_7_checkpoints_ms_v1().len()).to_equal(7)
+
+        step("Analyze 3-period periodic loop and verify lost_capture_frames produces INCONCLUSIVE_TIMING")
+        val loop_samples = [0, 20, 50, 20, 0, 20, 50, 20, 0, 20, 50, 20]
+        val ac = analyze_loop_autocorr_v1(loop_samples, 50)
+        expect(ac.status).to_equal("PASS")
+        expect(ac.detected_period_samples).to_equal(4)
+        expect(ac.observed_periods).to_equal(3)
+        expect(evaluate_motion_suite_oracle_v1(true, 0, false, 4, 80, 80, true, loop_samples, 50, 4, 15)).to_equal("PASS")
+        expect(evaluate_motion_suite_oracle_v1(true, 2, false, 4, 80, 80, true, loop_samples, 50, 4, 15)).to_equal("INCONCLUSIVE_TIMING")
+
+    it "evaluates >=30 AB/BA paired perf blocks, sparse DOM index rebuilds, and qual SDN receipt":
+        step("Build 30 alternating AB/BA paired samples with zero whole-index DOM rebuilds")
+        var samples: [PerfBlockSampleV1] = []
+        var b: i64 = 0
+        while b < 30:
+            val ab = if b % 2 == 0: BrowserFlag.On else: BrowserFlag.Off
+            samples.push(PerfBlockSampleV1(
+                block_index: b,
+                order_ab: ab,
+                candidate_p95_us: 14200 + (b % 5) * 100,
+                baseline_p95_us: 15000 + (b % 3) * 100,
+                candidate_rss_kib: 128000,
+                baseline_rss_kib: 130000
+            ))
+            b = b + 1
+        var dom_ok = DomSparseEditCounterV1.zero()
+        dom_ok.record_localized_mutation(2)
+        val pass_receipt = evaluate_paired_perf_campaign_v1(BrowserFlag.On, samples, dom_ok, 16700, 500000)
+        expect(pass_receipt.verdict).to_start_with("PASS|joint_milli=")
+        expect(pass_receipt.blocks_count).to_equal(30)
+        expect(pass_receipt.ab_blocks).to_equal(15)
+        expect(pass_receipt.ba_blocks).to_equal(15)
+        expect(pass_receipt.sdn_receipt).to_contain("schema: \"simple.browser-qual-run-receipt/v1\"")
+
+        step("Verify whole-index DOM rebuild failure and insufficient block failure")
+        var dom_bad = DomSparseEditCounterV1.zero()
+        dom_bad.record_full_rebuild()
+        val rebuild_fail = evaluate_paired_perf_campaign_v1(BrowserFlag.On, samples, dom_bad, 16700, 500000)
+        expect(rebuild_fail.verdict).to_equal("FAIL_DOM_WHOLE_INDEX_REBUILD")

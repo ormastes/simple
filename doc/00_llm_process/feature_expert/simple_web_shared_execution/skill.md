@@ -113,4 +113,5 @@ PRs numbered from 527 independently: renumber into the range before landing.
   2. Enforce `TODO 581-583` sandboxed JIT readiness before running compiled page tiers (`D10`);
   3. Route `ObjectStore` shape-guarded constructor/getter JIR lowering through the shared IR entry (`D02`, `TODO 584`);
   4. Run `>= 30` alternating paired blocks under `perf_joint_compare_v1` (upward-rounded fixed-point ratios; `ratio_p95 + ratio_rss < 2.0` required whenever either regresses), keeping seed timings strictly separated as `DIAGNOSTIC_SEED_ONLY`.
+  5. Enforce sparse DOM indexing (`whole_index_rebuilds == 0` via `DomSparseEditCounterV1` in `src/app/browser_qual/perf_paired_runner_v1.spl`) alongside canonical `simple.browser-qual-run-receipt/v1` SDN receipts.
 

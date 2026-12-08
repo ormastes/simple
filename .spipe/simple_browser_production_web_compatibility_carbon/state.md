@@ -19,11 +19,15 @@ Save the December 8, 2026 Simple Browser production and web compatibility decisi
 - **AC-7 (Independent Pro Review & Local Audits):** Pass independent high-capability subagent review (`0` unresolved P0/P1/P2 findings) and all repository audits (`build-carbon-libs.shs --check-versions`, `direct-env-runtime-guard.shs`, `compiler-sync-io-audit.shs`, `check-primitive-api-added.shs`, `check-nil-option-reader-mix.shs`, `doc/06_spec` `*_spec.spl == 0`).
 - **AC-8 (Knowledge Update):** Refresh:
   - `doc/07_guide/app/simple_web_browser_fable_guide.md` (append Dec 8 Carbon Production & Web Compatibility contract + honest M0 vs `BPWC-W1..W8` scope)
+  - `doc/07_guide/testing/gui_beauty_theme_check_guide.md`
+  - `.claude/skills/simple_browser.md`
   - `doc/00_llm_process/feature_expert/browser/skill.md`
   - `doc/00_llm_process/layer_expert/browser_engine/skill.md`
   - `doc/00_llm_process/feature_expert/simple_web_shared_execution/skill.md`
   - `doc/08_tracking/bug/`: `N/A` (no new unfixed defects opened in this lane; existing bugs linked directly)
   - Must-check ledger v3 rows: `N/A` (no bootstrap ledger v3 rows added or altered)
+- **AC-9 (Unified GUI Theme & CSS Media Preference Parity — `C8`):** Ship `src/app/browser/gui_theme_v1.spl`, wire `--theme` / `--reduced-motion` across `main.spl`, `interactive_shell.spl`, and `render_adapter.spl`, implement `@media (prefers-color-scheme)` & `(prefers-reduced-motion)` in `simple_web_html_layout_renderer_core_css_rules.spl` (`simple_gc_async_mut` `1.2.0 -> 1.3.0`), register `simple_browser` (#24) in `compute_policy_tools.sdn` & `error_report_tools.sdn` (lockstep with `spm` specs), and enforce via `evaluate_gui_theme_parity_gate_v1`.
+- **AC-10 (Carbon Waves W1–W4 Pure-Simple Qualification Owners):** Ship `src/app/browser/render_surface_lease_v1.spl`, `config/ui/browser_m0_corpus_manifest_v1.sdn`, `src/app/browser_qual/corpus_cas_v1.spl`, `src/app/browser_qual/composited_motion_oracle_v1.spl`, and `src/app/browser_qual/perf_paired_runner_v1.spl` (`0` CLI closure growth) with unit + system SSpecs (`GATE >= 95`, `SCAN >= 95`).
 
 ## Cooperative Review
 

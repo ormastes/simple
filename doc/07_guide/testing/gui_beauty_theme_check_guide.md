@@ -136,3 +136,4 @@ subjective checklist → file bugs or approve.
   actual, screenshot), not a subjective shrug.
 - Headless Linux event tests are mandatory even when the final target is
   macOS-only — event logic bugs are cheaper to catch there.
+- **Simple Browser Theme Parity (`REQ-BPWC-009`, `REQ-BPWC-010`):** Verify `fluid_light`, `fluid_dark`, `aetheric_dark`, and `aqua_light` via `src/app/browser/gui_theme_v1.spl`, `evaluate_gui_theme_parity_gate_v1` (WCAG AA `>= 4500` milli, `0` hardcoded chrome color bypasses), and `test/01_unit/app/browser/browser_gui_theme_media_spec.spl` (shell pixel switching + `@media (prefers-color-scheme)` and `(prefers-reduced-motion)` live pixel diffs).

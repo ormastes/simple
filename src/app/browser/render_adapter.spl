@@ -30,7 +30,11 @@ use app.browser.page_loader.{browser_load_page_html}
 use app.browser.subresource_pump.{browser_drain_subresources}
 use app.browser.browser_types.{
     BrowserBackendPreference, BrowserViewportExtent, BrowserScrollOffset,
-    BrowserRenderFrameBuffer, BrowserSecurityLevel
+    BrowserRenderFrameBuffer, BrowserSecurityLevel, BrowserFlag
+}
+use app.browser.gui_theme_v1.{
+    BrowserGuiThemeProfileV1, resolve_browser_gui_theme_v1,
+    apply_browser_gui_theme_to_engine_and_wm_v1
 }
 use app.browser.navigation_controller.{
     browser_url_security_level, browser_security_badge_text
@@ -38,6 +42,9 @@ use app.browser.navigation_controller.{
 use std.gc_async_mut.web.browser_session.{BrowserSession}
 use std.gc_async_mut.web.browser_session_runtime.*
 use std.gc_async_mut.web.browser_session_loading.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
+    simple_web_current_media_preferences
+}
 
 val SIMPLE_BROWSER_HOME_URL: text = "simple://home"
 val SIMPLE_BROWSER_TITLE: text = "Simple Browser"
@@ -118,13 +125,19 @@ fn render_browser(config: RenderConfig) -> RenderResult:
 # Text Rendering
 # =========================================================================
 
+fn _resolve_adapter_theme(config: RenderConfig) -> BrowserGuiThemeProfileV1:
+    val cur_reduced = if simple_web_current_media_preferences().ends_with("|reduce"): BrowserFlag.On else: BrowserFlag.Off
+    apply_browser_gui_theme_to_engine_and_wm_v1(config.theme, cur_reduced, BrowserFlag.Off)
+
 fn render_browser_text(config: RenderConfig) -> RenderResult:
     """Render the browser as a plain-text chrome + page summary."""
     var lines: [text] = []
+    val profile = _resolve_adapter_theme(config)
     val url = browser_url(config)
 
     lines.push(colorize(SIMPLE_BROWSER_TITLE, BOLD))
     lines.push(colorize("Address: {url}", DIM))
+    lines.push(colorize("Theme: " + profile.theme_id + " (color-scheme: " + profile.color_scheme + ")", DIM))
     lines.push("")
     lines.push(colorize("--------------------------------", DIM))
     for line in browser_page_text_lines(url):
@@ -141,26 +154,47 @@ fn render_browser_text(config: RenderConfig) -> RenderResult:
         lines.push(colorize("Status:", BOLD) + " " + colorize("failed: {failure}", RED))
 
     var result = RenderResult.text(lines.join("\n"))
-    result.metadata = browser_metadata(url: url)
+    result.metadata = browser_metadata_with_theme(url: url, profile: profile)
     return result
 
 # =========================================================================
 # HTML Rendering
 # =========================================================================
 
+fn _wrap_themed_browser_html(
+    url: text,
+    profile: BrowserGuiThemeProfileV1,
+    proof_text: text
+) -> text:
+    val base_theme_css = if profile.color_scheme == "light": css_light_theme() else: css_dark_theme()
+    val css = css_reset() + base_theme_css + profile.composed_chrome_css + css_for_components(["card"]) + browser_css()
+    val body = browser_chrome_html_with_theme(url, profile, proof_text)
+    val raw_page = html_page(SIMPLE_BROWSER_TITLE, css, body)
+    if raw_page.contains("<html lang=\"en\">"):
+        return raw_page.replace("<html lang=\"en\">", "<html lang=\"en\" " + profile.root_theme_attrs + ">")
+    raw_page.replace("<html>", "<html " + profile.root_theme_attrs + ">")
+
 pub fn render_browser_html(config: RenderConfig) -> RenderResult:
     """Render the browser as a full HTML page: chrome (address bar) around
     the loaded page's own content. The loaded page is real HTML —
     `browser_page_body_html` — routed through the same cascade + layout +
     paint path as any other browser window; nothing here is a pixel shortcut."""
-    val theme_css = if config.theme == "light": css_light_theme() else: css_dark_theme()
-    val css = css_reset() + theme_css + css_for_components(["card"]) + browser_css()
+    val profile = _resolve_adapter_theme(config)
     val url = browser_url(config)
-    val body = browser_chrome_html(url)
-    val page = html_page(SIMPLE_BROWSER_TITLE, css, body)
+    val page = _wrap_themed_browser_html(url, profile, browser_render_proof(url))
 
     var result = RenderResult.html(page)
-    result.metadata = browser_metadata(url: url)
+    result.metadata = browser_metadata_with_theme(url: url, profile: profile)
+    return result
+
+pub fn render_browser_html_chrome_only(config: RenderConfig) -> RenderResult:
+    """Render themed browser chrome HTML + metadata without forcing a 4K proof raster pass."""
+    val profile = _resolve_adapter_theme(config)
+    val url = browser_url(config)
+    val page = _wrap_themed_browser_html(url, profile, "theme=" + profile.theme_id + " scheme=" + profile.color_scheme)
+
+    var result = RenderResult.html(page)
+    result.metadata = browser_metadata_with_theme(url: url, profile: profile)
     return result
 
 fn browser_url(config: RenderConfig) -> text:
@@ -412,7 +446,7 @@ fn browser_css() -> text:
     s = "{s}  color: var(--text-dim, #8b949e);\n"
     s = "{s}}\n"
     s = "{s}.browser-viewport {\n"
-    s = "{s}  background: #ffffff;\n"
+    s = "{s}  background: var(--browser-content-bg, #ffffff);\n"
     s = "{s}  border: 2px solid var(--border, #30363d);\n"
     s = "{s}  border-radius: 8px;\n"
     s = "{s}  padding: 24px;\n"
@@ -420,12 +454,12 @@ fn browser_css() -> text:
     s = "{s}}\n"
     s = "{s}.browser-page-title {\n"
     s = "{s}  font-size: 20px;\n"
-    s = "{s}  color: #0b1f33;\n"
+    s = "{s}  color: var(--browser-content-fg, #0b1f33);\n"
     s = "{s}  margin: 0 0 8px 0;\n"
     s = "{s}}\n"
     s = "{s}.browser-page-lede {\n"
     s = "{s}  font-size: 13px;\n"
-    s = "{s}  color: #33475b;\n"
+    s = "{s}  color: var(--browser-content-lede, #33475b);\n"
     s = "{s}}\n"
     s = "{s}.browser-render-proof {\n"
     s = "{s}  font-size: 11px;\n"
@@ -498,11 +532,11 @@ pub fn browser_render_html_with_backend(
         reason: frame.reason
     )
 
-fn browser_chrome_html(url: text) -> text:
-    """Tab strip + address bar wrapping the loaded page's real content."""
+fn browser_chrome_html_with_theme(url: text, profile: BrowserGuiThemeProfileV1, proof_text: text) -> text:
+    """Tab strip + address bar wrapping the loaded page's real content with theme attributes."""
     val badge = html_escape(browser_security_badge_label(url))
     var h = ""
-    h = "{h}<div class=\"browser-container\">\n"
+    h = "{h}<div class=\"browser-container\" " + profile.root_theme_attrs + ">\n"
     h = "{h}  <div class=\"browser-tabstrip\">\n"
     h = "{h}    <div class=\"browser-tab active\">Simple Browser</div>\n"
     h = "{h}  </div>\n"
@@ -516,9 +550,14 @@ fn browser_chrome_html(url: text) -> text:
     h = "{h}  <div class=\"browser-viewport\">\n"
     h = "{h}    " + browser_page_body_html(url) + "\n"
     h = "{h}  </div>\n"
-    h = "{h}  <div class=\"browser-render-proof\">" + html_escape(browser_render_proof(url)) + "</div>\n"
+    h = "{h}  <div class=\"browser-render-proof\">" + html_escape(proof_text) + "</div>\n"
     h = "{h}</div>\n"
     return h
+
+fn browser_chrome_html(url: text) -> text:
+    """Tab strip + address bar wrapping the loaded page's real content."""
+    val profile = resolve_browser_gui_theme_v1("", BrowserFlag.Off)
+    browser_chrome_html_with_theme(url, profile, browser_render_proof(url))
 
 # =========================================================================
 # Helpers
@@ -534,12 +573,19 @@ pub fn browser_page_load_failure(url: text) -> text:
         Ok(_): ""
         Err(reason): reason
 
-fn browser_metadata(url: text) -> Dict<text, text>:
+fn browser_metadata_with_theme(url: text, profile: BrowserGuiThemeProfileV1) -> Dict<text, text>:
     var meta: Dict<text, text> = {}
     meta["adapter"] = "browser"
     meta["url"] = url
     meta["title"] = SIMPLE_BROWSER_TITLE
+    meta["theme_id"] = profile.theme_id
+    meta["color_scheme"] = profile.color_scheme
+    meta["material_sha256"] = profile.material_sha256
     val failure = browser_page_load_failure(url)
     meta["status"] = if failure == "": "loaded" else: "failed"
     meta["error"] = failure
     return meta
+
+fn browser_metadata(url: text) -> Dict<text, text>:
+    val profile = resolve_browser_gui_theme_v1("", BrowserFlag.Off)
+    browser_metadata_with_theme(url: url, profile: profile)
