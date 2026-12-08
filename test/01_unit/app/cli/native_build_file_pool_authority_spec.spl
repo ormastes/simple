@@ -1,0 +1,143 @@
+use std.spec.{describe, it, expect, step}
+use app.cli.native_build_file_pool_authority_v1.{
+    NativeBuildFixedWorkerRoleV1, NativeBuildFilePoolBindingV1,
+    native_build_fixed_worker_role_v1, native_build_file_pool_entry_closure_v1,
+    native_build_file_pool_publish_v1, native_build_file_pool_issue_owner_v1,
+    native_build_file_pool_issue_unit_v1, native_build_file_pool_issue_parse_v1,
+    native_build_file_pool_role_admit_v1, native_build_file_pool_role_finish_v1,
+    native_build_file_pool_cache_scope_v1}
+use app.cli.native_build_main.{LedgerShardRunV1, native_build_file_pool_terminal_pass_v1}
+use app.cli.environment_variant_policy_handoff_owner_v1.{
+    environment_variant_policy_handoff_prepare_from_snapshot_v1,
+    environment_variant_policy_handoff_attach_v1}
+use app.cli.environment_variant_policy_sources_v1.{EnvironmentVariantConfigSourceV1}
+use app.io.env_ops.{env_set, env_unset}
+use app.io.file_ops.{secure_temp_dir, file_create_exclusive}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.env.variables.{env_snapshot, env_restore}
+use std.io_runtime.{dir_create_all, dir_remove_all, file_write}
+use std.common.crypto.sha256.{sha256_text}
+use compiler.driver.driver_hir_recovery.{HIR_SHARD_FORK_OWNER_MARK_V1}
+use compiler.driver.driver_build.native_cache_lease.{native_cache_lease_begin, native_cache_lease_end}
+
+describe "Unified per-file worker admission":
+    it "classifies exactly one actual role and ignores role-looking option values":
+        expect(native_build_fixed_worker_role_v1(
+            ["--output", "--file-worker=7/8", "--file-worker=0/2"], false).unwrap().spec).to_equal("0/2")
+        expect(native_build_fixed_worker_role_v1(
+            ["--file-worker=0/2", "--hir-shard=0/2"], false).is_err()).to_equal(true)
+        expect(native_build_fixed_worker_role_v1(
+            ["--file-worker=0/2", "--output", "x"], false).is_err()).to_equal(true)
+        expect(native_build_fixed_worker_role_v1(["--parse-fibers=1/2"], true).is_ok()).to_equal(true)
+        expect(native_build_fixed_worker_role_v1(["--parse-fibers=1/2"], false).is_err()).to_equal(true)
+        expect(native_build_fixed_worker_role_v1(["--hir-shard=0/2"], true).is_err()).to_equal(true)
+        expect(native_build_file_pool_entry_closure_v1(["--output", "--entry-closure"])).to_equal(false)
+        expect(native_build_file_pool_entry_closure_v1(["--entry-closure"])).to_equal(true)
+
+    it "admits only the exact issued owner, request, policy, queues and unit round":
+        val root = secure_temp_dir(get_temp_dir(), "file-pool-authority-test-").unwrap()
+        val hir = root + "/hir"
+        val mir = root + "/mir"
+        val parse = root + "/parse"
+        expect(dir_create_all(hir)).to_equal(true)
+        expect(dir_create_all(mir)).to_equal(true)
+        expect(dir_create_all(parse)).to_equal(true)
+        val cache = root + "/cache"
+        val parent_lease = native_cache_lease_begin(cache).unwrap()
+        val scope = native_build_file_pool_cache_scope_v1(parent_lease).unwrap()
+        val args = ["--entry-closure", "--entry", "src/main.spl", "--cache-dir", cache]
+        val absent = EnvironmentVariantConfigSourceV1(present: false, source_identity: "", content: "")
+        val prepared = environment_variant_policy_handoff_prepare_from_snapshot_v1(args, [], absent, absent).unwrap()
+        val handed = environment_variant_policy_handoff_attach_v1(args, prepared.encoded_payload).unwrap()
+        val policy = prepared.handoff.policy_digest
+        val request = sha256_text("fixture request digest")
+        val saved = env_snapshot()
+        env_set("SIMPLE_PARSE_CLOSURE_REQUEST_DIGEST", request)
+        env_set("SIMPLE_FILE_WORKER_HIR_QUEUE", hir)
+        env_set("SIMPLE_FILE_WORKER_QUEUE", mir)
+        env_set("SIMPLE_FILE_WORKER_OWNER", "0/2@7")
+        env_unset("SIMPLE_FILE_WORKER_UNIT")
+        step("Publish actual bounded ledger and exact owner records")
+        expect(native_build_file_pool_publish_v1(NativeBuildFilePoolBindingV1(hir, mir, request, policy, 2, scope))).to_equal(true)
+        expect(native_build_file_pool_issue_owner_v1(hir, mir, "0/2@7")).to_equal(true)
+        expect(native_build_file_pool_issue_owner_v1(hir, mir, "0/2@7")).to_equal(false)
+        val file_role = NativeBuildFixedWorkerRoleV1("file", "0/2")
+        val wrong_cache = root + "/foreign-cache"
+        expect(dir_create_all(wrong_cache)).to_equal(true)
+        var wrong_args = handed
+        wrong_args[4] = wrong_cache
+        expect(native_build_file_pool_role_admit_v1(file_role, wrong_args).unwrap_err()).to_equal(
+            "file-pool-child-cache-root-mismatch")
+        val owner_admission = native_build_file_pool_role_admit_v1(file_role, handed).unwrap()
+        expect(owner_admission.pool_worker).to_equal(true)
+        expect(owner_admission.lease!.registry).to_equal(parent_lease.registry)
+        expect(native_build_file_pool_role_admit_v1(file_role, handed).unwrap_err()).to_equal("file-pool-owner-already-admitted")
+        env_set("SIMPLE_FILE_WORKER_OWNER", "0/2@8")
+        expect(native_build_file_pool_role_admit_v1(file_role, handed).is_err()).to_equal(true)
+        env_set("SIMPLE_FILE_WORKER_OWNER", "0/2@7")
+        env_set("SIMPLE_PARSE_CLOSURE_REQUEST_DIGEST", sha256_text("other request"))
+        expect(native_build_file_pool_role_admit_v1(file_role, handed).is_err()).to_equal(true)
+        env_set("SIMPLE_PARSE_CLOSURE_REQUEST_DIGEST", request)
+        env_set("SIMPLE_FILE_WORKER_QUEUE", parse)
+        expect(native_build_file_pool_role_admit_v1(file_role, handed).is_err()).to_equal(true)
+        env_set("SIMPLE_FILE_WORKER_QUEUE", mir)
+        val hir_owner = "0/2@7~h3"
+        val mir_owner = "0/2@7" + HIR_SHARD_FORK_OWNER_MARK_V1 + "-m3"
+        expect(native_build_file_pool_issue_unit_v1(hir, mir, "0/2@7", hir_owner, mir_owner, 2)).to_equal(true)
+        env_set("SIMPLE_FILE_WORKER_UNIT", "1")
+        env_set("SIMPLE_HIR_SHARD_QUEUE", hir)
+        env_set("SIMPLE_MIR_SHARD_QUEUE", mir)
+        env_set("SIMPLE_HIR_SHARD_OWNER", hir_owner)
+        env_set("SIMPLE_MIR_SHARD_OWNER", mir_owner)
+        env_set("SIMPLE_HIR_SHARD_CLAIM_LIMIT", "2")
+        env_set("SIMPLE_MIR_SHARD", "0/1")
+        val unit = NativeBuildFixedWorkerRoleV1("hir", "0/2")
+        val unit_admission = native_build_file_pool_role_admit_v1(unit, handed).unwrap()
+        expect(unit_admission.pool_worker).to_equal(false)
+        expect(unit_admission.lease!.registry).to_equal(parent_lease.registry)
+        expect(unit_admission.lease!.directory == owner_admission.lease!.directory).to_equal(false)
+        expect(native_build_file_pool_role_admit_v1(unit, handed).unwrap_err()).to_equal("file-pool-unit-already-admitted")
+        env_set("SIMPLE_HIR_SHARD_CLAIM_LIMIT", "3")
+        expect(native_build_file_pool_role_admit_v1(unit, handed).is_err()).to_equal(true)
+        env_set("SIMPLE_HIR_SHARD_CLAIM_LIMIT", "2")
+        env_set("SIMPLE_MIR_SHARD_OWNER", "0/2@7" + HIR_SHARD_FORK_OWNER_MARK_V1 + "-m4")
+        expect(native_build_file_pool_role_admit_v1(unit, handed).is_err()).to_equal(true)
+        for key in ["SIMPLE_FILE_WORKER_UNIT", "SIMPLE_FILE_WORKER_OWNER", "SIMPLE_FILE_WORKER_QUEUE",
+                "SIMPLE_FILE_WORKER_HIR_QUEUE"]:
+            env_unset(key)
+        env_set("SIMPLE_BOOTSTRAP", "1")
+        env_set("SIMPLE_FILE_WORKERS", "1")
+        env_set("SIMPLE_PARSE_SHARD_QUEUE", parse)
+        expect(native_build_file_pool_issue_parse_v1(parse, handed, 2, scope)).to_equal(true)
+        val parse_role = NativeBuildFixedWorkerRoleV1("parse", "0/2")
+        val parse_admission = native_build_file_pool_role_admit_v1(parse_role, handed).unwrap()
+        expect(parse_admission.pool_worker).to_equal(false)
+        expect(parse_admission.lease!.registry).to_equal(parent_lease.registry)
+        env_set("SIMPLE_PARSE_SHARD_QUEUE", hir)
+        expect(native_build_file_pool_role_admit_v1(parse_role, handed).is_err()).to_equal(true)
+        native_build_file_pool_role_finish_v1(parse_admission)
+        native_build_file_pool_role_finish_v1(unit_admission)
+        native_build_file_pool_role_finish_v1(owner_admission)
+        native_cache_lease_end(parent_lease)
+        env_restore(saved)
+        expect(dir_remove_all(root)).to_equal(true)
+
+    it "requires actual terminal inventories and a clean stopped aggregate before link":
+        val root = secure_temp_dir(get_temp_dir(), "file-pool-terminal-test-").unwrap()
+        val hir = root + "/hir"
+        val mir = root + "/mir"
+        expect(dir_create_all(hir)).to_equal(true)
+        expect(dir_create_all(mir)).to_equal(true)
+        val passed = LedgerShardRunV1(0, 0, 2, "", true, false)
+        expect(native_build_file_pool_terminal_pass_v1(passed, hir, mir)).to_equal(false)
+        for queue in [hir, mir]:
+            expect(file_write(queue + "/inventory", "inventory-v1\nsrc/a.spl\n")).to_equal(true)
+        expect(file_write(hir + "/" + sha256_text("src/a.spl") + ".terminal", "PASS\n1\n2\n3\n4\n5")).to_equal(true)
+        expect(native_build_file_pool_terminal_pass_v1(passed, hir, mir)).to_equal(false)
+        expect(file_write(mir + "/" + sha256_text("src/a.spl") + ".terminal", "PASS\n1\n2\n3\n4\n5")).to_equal(true)
+        expect(native_build_file_pool_terminal_pass_v1(passed, hir, mir)).to_equal(true)
+        expect(native_build_file_pool_terminal_pass_v1(LedgerShardRunV1(0, 0, 0, "", true, false), hir, mir)).to_equal(false)
+        expect(native_build_file_pool_terminal_pass_v1(LedgerShardRunV1(0, 0, 2, "", false, false), hir, mir)).to_equal(false)
+        expect(file_write(mir + "/" + sha256_text("src/a.spl") + ".terminal", "FAILED\n1\n2\n3\n4\n5")).to_equal(true)
+        expect(native_build_file_pool_terminal_pass_v1(passed, hir, mir)).to_equal(false)
+        expect(dir_remove_all(root)).to_equal(true)

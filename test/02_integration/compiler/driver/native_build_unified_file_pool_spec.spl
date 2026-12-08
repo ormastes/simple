@@ -1,0 +1,176 @@
+# NOT_RUN: source-matched full self-hosted SIMPLE_BINARY only, private Git
+# checkout, outer process-tree watchdog. No seed or mock compiler qualifies.
+use std.spec.{describe, it, expect, step}
+use app.io.env_ops.{env_get, env_set, env_unset, host_os}
+use app.io.file_ops.{path_absolute, file_exists, file_remove, file_read_text}
+use app.io.process_ops.{process_run_timeout}
+use app.io.sysinfo_ops.{getpid}
+use std.nogc_sync_mut.env.variables.{env_snapshot, env_restore}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_list}
+use std.io_runtime.{file_write, dir_remove_all}
+use app.cli.environment_variant_policy_handoff_owner_v1.{
+    environment_variant_policy_handoff_prepare_from_snapshot_v1,
+    environment_variant_policy_handoff_attach_v1}
+use app.cli.environment_variant_policy_sources_v1.{EnvironmentVariantConfigSourceV1}
+use compiler.driver.driver_build.native_file_worker_v1.{
+    native_file_worker_hir_ledger_state_v1, native_file_worker_receipts_in_v1,
+    native_file_worker_inventory_rows_v1}
+
+fn pool_fixture_write(root: text, edited: bool) -> bool:
+    if not dir_create_all(root): return false
+    var imports = ""
+    var sum = ""
+    var index: i64 = 1
+    while index <= 6:
+        val name = "part_{index}"
+        imports = imports + "use {name}.value_{index}\n"
+        sum = sum + (if sum == "": "" else: " + ") + "value_{index}()"
+        val value = if edited and index == 1: 11 else: index
+        if not file_write(root + "/" + name + ".spl", "pub fn value_{index}() -> i64: {value}\n"):
+            return false
+        index = index + 1
+    file_write(root + "/main.spl", imports + "fn main() -> i64:\n    val total = " + sum +
+        "\n    print \"pool \" + total.to_text()\n    0\n")
+
+fn pool_fixture_args(source: text, cache: text, output: text) -> [text]:
+    ["--backend=llvm", "--runtime-bundle", "core-c-bootstrap", "--threads", "2",
+        "--source", source, "--entry-closure", "--entry", source + "/main.spl",
+        "--cache-dir", cache, "--output", output]
+
+fn pool_fixture_configure():
+    for key in ["SIMPLE_NATIVE_BUILD_WORKER", "SIMPLE_PARSE_CLOSURE_REQUEST",
+            "SIMPLE_PARSE_CLOSURE_REQUEST_DIGEST", "SIMPLE_PARSE_CLOSURE_CONSUMER",
+            "SIMPLE_FILE_WORKER_OWNER", "SIMPLE_FILE_WORKER_UNIT",
+            "SIMPLE_FILE_WORKER_QUEUE", "SIMPLE_FILE_WORKER_HIR_QUEUE",
+            "SIMPLE_MIR_SHARD_LINK", "SIMPLE_HIR_SHARD", "SIMPLE_MIR_SHARD",
+            "SIMPLE_PARSE_SHARD", "SIMPLE_BOOTSTRAP_WHOLE_PROGRAM",
+            "SIMPLE_NATIVE_BUILD_CACHE_DIR", "SIMPLE_FRONTEND_CACHE_DIR", "SIMPLE_HIR_CACHE_DIR"]:
+        env_unset(key)
+    env_set("SIMPLE_BOOTSTRAP", "1")
+    env_set("SIMPLE_FILE_WORKERS", "1")
+    env_set("SIMPLE_FILE_WORKER_BATCH", "1")
+    env_set("SIMPLE_HIR_CACHE", "1")
+    env_set("SIMPLE_FRONTEND_CACHE", "1")
+    env_set("SIMPLE_PARSE_SHARDING", "1")
+    env_set("SIMPLE_HIR_SHARDING", "1")
+    env_set("SIMPLE_MIR_SHARDING", "1")
+    env_set("SIMPLE_TLDR_IMPORTS", "0")
+    env_set("SIMPLE_KEEP_SHARD_LEDGERS", "1")
+    env_set("SIMPLE_KEEP_CLOSURE_REQUEST", "1")
+    env_set("SIMPLE_NO_STUB_FALLBACK", "1")
+    env_set("SIMPLE_BUILD_TRACE", "1")
+
+fn pool_fixture_ledgers(log: text) -> (text, text):
+    for line in log.split("\n"):
+        val hir_pos = line.index_of(" hir_ledger=")
+        val mir_pos = line.index_of(" mir_ledger=")
+        if line.contains("[file-worker] workers=") and hir_pos >= 0 and mir_pos > hir_pos:
+            return (line.substring(hir_pos + " hir_ledger=".len(), mir_pos).trim(),
+                line.substring(mir_pos + " mir_ledger=".len()).trim())
+    ("", "")
+
+fn pool_fixture_output(output: text, expected: text):
+    expect(file_exists(output)).to_equal(true)
+    val (stdout, stderr, code) = process_run_timeout(output, [], 30000)
+    expect(code).to_equal(0)
+    expect(stdout.trim()).to_equal(expected)
+
+describe "Unified CLI actual per-file bootstrap pool":
+    it "compiles multiple batches, seals both ledgers, repeats and edits with real native output":
+        val binary = env_get("SIMPLE_BINARY") ?? ""
+        expect(binary == "").to_equal(false)
+        expect(file_exists(binary)).to_equal(true)
+        val source = "test/fixtures/native_file_pool_route_{getpid()}"
+        val root = path_absolute("build/test-artifacts/native-file-pool-route-{getpid()}")
+        val cache = root + "/cache"
+        val output = root + "/hello" + (if host_os() == "windows": ".exe" else: "")
+        expect(dir_create_all(root)).to_equal(true)
+        expect(pool_fixture_write(source, false)).to_equal(true)
+        val saved = env_snapshot()
+        pool_fixture_configure()
+        env_set("SIMPLE_SCV_INVENTORY_COLD_INIT", "1")
+        val args = pool_fixture_args(source, cache, output)
+        step("Cold build the real seven-module program through the explicit file pool")
+        val (stdout, stderr, code) = process_run_timeout(binary, ["native-build"] + args, 600000)
+        val log = stdout + "\n" + stderr
+        expect(code).to_equal(0)
+        expect(log).to_contain("[file-worker] unified coordinator route")
+        expect(log.contains("HIR worker process observation unavailable")).to_equal(false)
+        val (hir, mir) = pool_fixture_ledgers(log)
+        expect(hir == "" or mir == "").to_equal(false)
+        expect(native_file_worker_inventory_rows_v1(hir)).to_be_greater_than(4)
+        expect(native_file_worker_inventory_rows_v1(mir)).to_be_greater_than(4)
+        expect(native_file_worker_hir_ledger_state_v1(hir)).to_equal(1)
+        expect(native_file_worker_hir_ledger_state_v1(mir)).to_equal(1)
+        var rounds: i64 = 0
+        for name in dir_list(hir):
+            if name.contains("pool-unit-") and name.ends_with(".v1"): rounds = rounds + 1
+        expect(rounds).to_be_greater_than(2)
+        var objects: i64 = 0
+        for receipt in native_file_worker_receipts_in_v1(mir):
+            if receipt.status == "PASS" and receipt.object != "" and file_exists(receipt.object):
+                objects = objects + 1
+        expect(objects).to_be_greater_than(4)
+        pool_fixture_output(output, "pool 21")
+        env_set("SIMPLE_SCV_INVENTORY_COLD_INIT", "0")
+        step("Repeat with absent output and then modify one source module")
+        expect(file_remove(output)).to_equal(true)
+        val (repeat_out, repeat_err, repeat_code) = process_run_timeout(binary, ["native-build"] + args, 600000)
+        expect(repeat_code).to_equal(0)
+        pool_fixture_output(output, "pool 21")
+        expect(pool_fixture_write(source, true)).to_equal(true)
+        expect(file_remove(output)).to_equal(true)
+        val (edit_out, edit_err, edit_code) = process_run_timeout(binary,
+            ["native-build", "--refresh-source-authority"] + args, 600000)
+        expect(edit_code).to_equal(0)
+        pool_fixture_output(output, "pool 31")
+        step("A forged marked fixed child without parent request must not claim or produce output")
+        val bad = root + "/bad-child-output"
+        val bad_args = pool_fixture_args(source, cache, bad)
+        val absent = EnvironmentVariantConfigSourceV1(present: false, source_identity: "", content: "")
+        val prepared = environment_variant_policy_handoff_prepare_from_snapshot_v1(bad_args, [], absent, absent).unwrap()
+        val handed = environment_variant_policy_handoff_attach_v1(bad_args, prepared.encoded_payload).unwrap()
+        env_set("SIMPLE_NATIVE_BUILD_WORKER", "1")
+        env_set("SIMPLE_FILE_WORKER_OWNER", "0/2@999")
+        env_set("SIMPLE_FILE_WORKER_HIR_QUEUE", hir)
+        env_set("SIMPLE_FILE_WORKER_QUEUE", mir)
+        val (bad_out, bad_err, bad_code) = process_run_timeout(binary,
+            ["run", "src/app/cli/native_build_worker.spl"] + handed + ["--file-worker=0/2"], 30000)
+        expect(bad_code != 0).to_equal(true)
+        expect(bad_out + bad_err).to_contain("inherited-closure-request-incomplete")
+        expect(file_exists(bad)).to_equal(false)
+        env_restore(saved)
+        expect(dir_remove_all(source)).to_equal(true)
+
+
+    it "blocks final output on an actual bounded pool-owner timeout and preserves unconfirmed input":
+        # Run under the outer process-tree watchdog; the CLI must not equate
+        # reaping a top-level owner with its nested unit's retirement.
+        expect((env_get("SIMPLE_BOOTSTRAP_SESSION_ID") ?? "") != "").to_equal(true)
+        val binary = env_get("SIMPLE_BINARY") ?? ""
+        expect(file_exists(binary)).to_equal(true)
+        val source = "test/fixtures/native_file_pool_timeout_{getpid()}"
+        val root = path_absolute("build/test-artifacts/native-file-pool-timeout-{getpid()}")
+        val output = root + "/timeout-output" + (if host_os() == "windows": ".exe" else: "")
+        expect(dir_create_all(root)).to_equal(true)
+        expect(pool_fixture_write(source, false)).to_equal(true)
+        val saved = env_snapshot()
+        pool_fixture_configure()
+        # Skip only the optional parse-cache warm-up; HIR cache/pool remain
+        # enabled. The one-second budget applies to the actual worker owner.
+        env_set("SIMPLE_FRONTEND_CACHE", "0")
+        env_set("SIMPLE_SCV_INVENTORY_COLD_INIT", "1")
+        val args = pool_fixture_args(source, root + "/cache", output) + ["--timeout", "1"]
+        val (stdout, stderr, code) = process_run_timeout(binary, ["native-build"] + args, 600000)
+        env_restore(saved)
+        val log = stdout + "\n" + stderr
+        expect(code != 0).to_equal(true)
+        expect(log).to_contain("[file-worker] unified coordinator route")
+        expect(log).to_contain("all_stopped=false")
+        expect(log).to_contain("final link blocked")
+        expect(file_exists(output)).to_equal(false)
+        val (hir, mir) = pool_fixture_ledgers(log)
+        expect(file_exists(hir + "/pool-authority.v1")).to_equal(true)
+        expect(file_exists(mir + "/pool-authority.v1")).to_equal(true)
+        # Leave source and queue input for watchdog-confirmed quiescence;
+        # this spec never deletes a possibly live unit's source directory.

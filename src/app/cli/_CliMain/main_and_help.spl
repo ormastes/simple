@@ -58,7 +58,11 @@ use app.cli.parse_shard_main.{run_parse_shard}
 use app.cli.bootstrap_surface_inspection_route_v1.{run_bootstrap_surface_inspection_v1}
 use app.cli.native_build_worker_entry.{run_native_build_worker_entry,
     native_build_worker_publish_failure_receipt_v1}
-use app.cli.native_build_main.{run_native_build_worker}
+use app.cli.native_build_main.{run_native_build_worker, run_native_file_worker_v1,
+    native_build_child_bind_parent_v1}
+use app.cli.native_build_file_pool_authority_v1.{
+    native_build_fixed_worker_role_v1, native_build_file_pool_role_admit_v1,
+    native_build_unified_file_pool_requested_v1, native_build_file_pool_role_finish_v1}
 use app.cli.native_build_inherited_worker_authority_v1.{native_build_inherited_worker_admit_v1}
 use std.scv.compile_source_inventory_core.{compile_source_inventory_plain_checkout_v1}
 use app.cli._CliMain.native_request_policy.{cli_native_build_admission_roots_v1, cli_native_build_uses_coordinator_policy_v1}
@@ -166,9 +170,10 @@ fn run_native_build_bootstrap(args: [text]) -> i64:
 # reason: preserve the existing public CLI predicate over the private request policy
 @allow(primitive_api)
 pub fn cli_native_build_uses_coordinator_v1(args: [text], worker_env: text, parse_shard: text,
-        hir_shard: text, mir_shard: text, hir_sharding: text, mir_sharding: text) -> bool:
+        hir_shard: text, mir_shard: text, hir_sharding: text, mir_sharding: text,
+        explicit_file_pool: bool = false) -> bool:
     cli_native_build_uses_coordinator_policy_v1(args, worker_env, parse_shard,
-        hir_shard, mir_shard, hir_sharding, mir_sharding)
+        hir_shard, mir_shard, hir_sharding, mir_sharding, explicit_file_pool)
 
 fn run_native_build_coordinator_v1(args: [text]) -> i64:
     val worker_args = _cli_args_from(args, 1)
@@ -359,18 +364,45 @@ fn _cli_main_with_args(force_interpreter: bool, has_prepared_args: bool, prepare
             if bootstrap_internal_worker_run_v1(process_args, worker_marker):
                 val worker_payload = bootstrap_internal_worker_args_v1(
                     process_args, worker_marker)
+                val parse_route = bootstrap_internal_worker_is_parse_v1(process_args, worker_marker)
+                val role = match native_build_fixed_worker_role_v1(worker_payload, parse_route):
+                    case Ok(value): value
+                    case Err(reason):
+                        _cli_eprint("SCV-E-ADMISSION: " + reason)
+                        return 1
                 match native_build_inherited_worker_admit_v1(worker_payload):
                     case Ok(_): pass
                     case Err(reason):
                         _cli_eprint("SCV-E-ADMISSION: " + reason)
-                        val _r = native_build_worker_publish_failure_receipt_v1(worker_payload, 1, "SCV-E-ADMISSION: " + reason)
+                        # Do not write even a failure receipt into an unadmitted
+                        # file-pool queue supplied by a forged child.
+                        if role.kind != "file" and (env_get("SIMPLE_FILE_WORKER_UNIT") ?? "") != "1":
+                            val _r = native_build_worker_publish_failure_receipt_v1(worker_payload, 1, "SCV-E-ADMISSION: " + reason)
                         return 1
-                if bootstrap_internal_worker_is_parse_v1(process_args, worker_marker):
-                    return run_parse_shard(worker_payload)
-                if _ensure_k1_backends_installed(selected_k1_policy) != 0:
-                    return 1
-                native_build_declare_linked_worker_entry_v1()
-                return run_native_build_worker_entry(worker_payload)
+                val pool_admission = match native_build_file_pool_role_admit_v1(role, worker_payload):
+                    case Ok(value): value
+                    case Err(reason):
+                        _cli_eprint("SCV-E-ADMISSION: " + reason)
+                        return 1
+                var worker_code: i64 = 1
+                if not native_build_child_bind_parent_v1():
+                    val _r = native_build_worker_publish_failure_receipt_v1(worker_payload, 1,
+                        "native-build child failed parent death binding")
+                elif parse_route:
+                    worker_code = run_parse_shard(worker_payload)
+                elif pool_admission.pool_worker:
+                    if process_args[2] != "src/app/cli/native_build_worker.spl":
+                        _cli_eprint("SCV-E-ADMISSION: file-pool fixed entry path mismatch")
+                    else:
+                        worker_code = run_native_file_worker_v1(process_args[1:])
+                elif _ensure_k1_backends_installed(selected_k1_policy) == 0:
+                    native_build_declare_linked_worker_entry_v1()
+                    worker_code = run_native_build_worker_entry(worker_payload)
+                # Each actual process holds its own OS lease until its terminal
+                # return. If killed, the OS releases the owner lock and the
+                # canonical lease registry's stale-policy handles the directory.
+                native_build_file_pool_role_finish_v1(pool_admission)
+                return worker_code
 
     # Diagnostic route shared with the bootstrap entry (one handler, no copy).
     if raw_args.len() > 0 and str_eq(raw_args[0], "inspect-native-surfaces"):
@@ -472,7 +504,7 @@ fn _cli_main_with_args(force_interpreter: bool, has_prepared_args: bool, prepare
             if cli_native_build_uses_coordinator_v1(args, env_get("SIMPLE_NATIVE_BUILD_WORKER") ?? "",
                     env_get("SIMPLE_PARSE_SHARD") ?? "", env_get("SIMPLE_HIR_SHARD") ?? "",
                     env_get("SIMPLE_MIR_SHARD") ?? "", env_get("SIMPLE_HIR_SHARDING") ?? "",
-                    env_get("SIMPLE_MIR_SHARDING") ?? ""):
+                    env_get("SIMPLE_MIR_SHARDING") ?? "", native_build_unified_file_pool_requested_v1()):
                 nb_result = run_native_build_coordinator_v1(args)
             else:
                 nb_result = cli_native_build(args)

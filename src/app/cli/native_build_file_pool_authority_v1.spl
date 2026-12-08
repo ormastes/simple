@@ -1,0 +1,325 @@
+# Parent-issued invocation authority for the unified per-file pool. The
+# authenticated closure request already binds source, producer and policy;
+# these bounded records bind the exact ledger and actual owner generation.
+use app.io.env_ops.{env_get}
+use app.io.file_ops.{path_absolute, file_create_exclusive,
+    file_read_regular_no_follow_bounded}
+use std.io_runtime.{dir_exists}
+use std.nogc_sync_mut.sffi.fs.{file_canonicalize}
+use app.io.native_build_cache_admission.{native_build_worker_cache_root_v1}
+use compiler.driver.driver_build.native_cache_lease.{NativeCacheLease,
+    native_cache_lease_begin, native_cache_lease_end}
+use std.common.crypto.sha256.{sha256_text}
+use app.io._CliCompile.native_build_snapshot_roots.{native_build_is_value_consuming_flag}
+use app.cli.environment_variant_policy_handoff_owner_v1.{environment_variant_policy_handoff_extract_v1}
+use compiler.driver.driver_build.native_file_worker_v1.{native_file_worker_spec_valid_v1,
+    NATIVE_FILE_WORKER_QUEUE_ENV_V1, NATIVE_FILE_WORKER_HIR_QUEUE_ENV_V1,
+    NATIVE_FILE_WORKER_OWNER_ENV_V1, NATIVE_FILE_WORKER_UNIT_ENV_V1}
+use compiler.driver.driver_hir_recovery.{HIR_SHARD_FORK_OWNER_MARK_V1}
+
+# reason: explicit bootstrap route selection is a boolean CLI policy predicate
+@allow(primitive_api)
+pub fn native_build_unified_file_pool_requested_v1() -> bool:
+    (env_get("SIMPLE_BOOTSTRAP") ?? "") == "1" and
+        (env_get("SIMPLE_FILE_WORKERS") ?? "") == "1"
+
+# reason: classify existing native-build argv, skipping actual option operands
+@allow(primitive_api)
+pub fn native_build_file_pool_entry_closure_v1(args: [text]) -> bool:
+    var index = 0
+    while index < args.len():
+        val arg = args[index]
+        if native_build_is_value_consuming_flag(arg):
+            index = index + 2
+            continue
+        if arg == "--entry-closure": return true
+        index = index + 1
+    false
+
+pub struct NativeBuildFixedWorkerRoleV1:
+    kind: text
+    spec: text
+
+# reason: classify the fixed child argv transport without accepting option operands as role flags
+@allow(primitive_api)
+pub fn native_build_fixed_worker_role_v1(args: [text], parse_route: bool) -> Result<NativeBuildFixedWorkerRoleV1, text>:
+    var role = NativeBuildFixedWorkerRoleV1("compile", "")
+    var index = 0
+    while index < args.len():
+        val arg = args[index]
+        if native_build_is_value_consuming_flag(arg):
+            index = index + 2
+            continue
+        var kind = ""
+        var spec = ""
+        for pair in [("--file-worker=", "file"), ("--hir-shard=", "hir"),
+                ("--mir-shard=", "mir"), ("--parse-shard=", "parse"),
+                ("--parse-fibers=", "parse")]:
+            if arg.starts_with(pair.0):
+                kind = pair.1
+                spec = arg.substring(pair.0.len())
+        if kind != "":
+            if role.kind != "compile" or not native_file_worker_spec_valid_v1(spec):
+                return Err("invalid-or-duplicate-fixed-worker-role")
+            role = NativeBuildFixedWorkerRoleV1(kind, spec)
+        index = index + 1
+    if role.kind == "file" and (args.is_empty() or
+            args[args.len() - 1] != "--file-worker=" + role.spec):
+        return Err("fixed-file-worker-role-not-terminal")
+    if parse_route != (role.kind == "parse"):
+        return Err("fixed-worker-entry-role-mismatch")
+    Ok(role)
+
+pub struct NativeBuildFilePoolCacheScopeV1:
+    root: text
+    registry: text
+
+pub struct NativeBuildFilePoolRoleAdmissionV1:
+    pool_worker: bool
+    lease: NativeCacheLease?
+
+# Derive the transport from the live coordinator's existing canonical lease.
+pub fn native_build_file_pool_cache_scope_v1(lease: NativeCacheLease) -> Result<NativeBuildFilePoolCacheScopeV1, text>:
+    if lease.handle < 0: return Err("file-pool-parent-cache-lease-invalid")
+    val root = match file_canonicalize(lease.cache_root):
+        case Some(path): path.replace("\\", "/")
+        case None: return Err("file-pool-parent-cache-root-unavailable")
+    Ok(NativeBuildFilePoolCacheScopeV1(root, lease.registry.replace("\\", "/")))
+
+fn file_pool_child_lease(scope: NativeBuildFilePoolCacheScopeV1, args: [text]) -> Result<NativeCacheLease, text>:
+    val requested = native_build_worker_cache_root_v1(args)
+    val root = match file_canonicalize(requested):
+        case Some(path): path.replace("\\", "/")
+        case None: return Err("file-pool-child-cache-root-unavailable")
+    if root != scope.root:
+        return Err("file-pool-child-cache-root-mismatch")
+    val lease = native_cache_lease_begin(requested)?
+    val admitted_scope = native_build_file_pool_cache_scope_v1(lease)
+    if admitted_scope.is_err() or admitted_scope.unwrap().root != scope.root or
+            admitted_scope.unwrap().registry != scope.registry:
+        native_cache_lease_end(lease)
+        return Err("file-pool-child-cache-registry-mismatch")
+    Ok(lease)
+
+pub fn native_build_file_pool_role_finish_v1(admission: NativeBuildFilePoolRoleAdmissionV1):
+    if val lease = admission.lease:
+        native_cache_lease_end(lease)
+
+pub struct NativeBuildFilePoolBindingV1:
+    hir_queue: text
+    mir_queue: text
+    request_digest: text
+    policy_digest: text
+    workers: i64
+    cache_scope: NativeBuildFilePoolCacheScopeV1
+
+fn pool_path(path: text) -> text:
+    if path == "": return ""
+    path_absolute(path).replace("\\", "/")
+
+fn pool_binding_wire(binding: NativeBuildFilePoolBindingV1) -> text:
+    ["native-file-pool-authority-v1", pool_path(binding.hir_queue),
+        pool_path(binding.mir_queue), binding.request_digest, binding.policy_digest,
+        binding.workers.to_text(), binding.cache_scope.root,
+        binding.cache_scope.registry, ""].join("\n")
+
+fn pool_read(path: text) -> text:
+    val read = file_read_regular_no_follow_bounded(path, 16384)
+    if read.is_ok(): read.unwrap() else: ""
+
+fn pool_binding_read(hir_queue: text, mir_queue: text) -> Result<NativeBuildFilePoolBindingV1, text>:
+    if hir_queue == "" or mir_queue == "" or pool_path(hir_queue) == pool_path(mir_queue) or
+            not dir_exists(hir_queue) or not dir_exists(mir_queue):
+        return Err("file-pool-ledgers-invalid")
+    val wire = pool_read(hir_queue + "/pool-authority.v1")
+    if wire == "" or wire != pool_read(mir_queue + "/pool-authority.v1"):
+        return Err("file-pool-ledger-authority-mismatch")
+    val rows = wire.split("\n")
+    if rows.len() != 9 or rows[0] != "native-file-pool-authority-v1" or rows[8] != "":
+        return Err("file-pool-ledger-authority-malformed")
+    val binding = NativeBuildFilePoolBindingV1(rows[1], rows[2], rows[3], rows[4],
+        rows[5].to_i64() ?? -1, NativeBuildFilePoolCacheScopeV1(rows[6], rows[7]))
+    if binding.workers <= 0 or binding.workers > 128 or pool_binding_wire(binding) != wire or
+            rows[1] != pool_path(hir_queue) or rows[2] != pool_path(mir_queue):
+        return Err("file-pool-ledger-authority-invalid")
+    Ok(binding)
+
+# reason: publication returns a fail-closed boolean transport verdict
+@allow(primitive_api)
+pub fn native_build_file_pool_publish_v1(binding: NativeBuildFilePoolBindingV1) -> bool:
+    if binding.hir_queue == "" or binding.mir_queue == "" or
+            pool_path(binding.hir_queue) == pool_path(binding.mir_queue) or
+            binding.request_digest.len() != 64 or binding.policy_digest.len() != 64 or
+            binding.workers <= 0 or binding.workers > 128 or
+            binding.cache_scope.root == "" or binding.cache_scope.registry == "":
+        return false
+    val wire = pool_binding_wire(binding)
+    file_create_exclusive(binding.hir_queue + "/pool-authority.v1", wire) and
+        file_create_exclusive(binding.mir_queue + "/pool-authority.v1", wire)
+
+fn canonical_nonnegative(raw: text) -> bool:
+    val n = raw.to_i64() ?? -1
+    n >= 0 and n.to_text() == raw
+
+fn owner_spec(owner: text, workers: i64) -> text:
+    val pieces = owner.split("@")
+    if pieces.len() != 2 or not canonical_nonnegative(pieces[1]) or
+            not native_file_worker_spec_valid_v1(pieces[0]):
+        return ""
+    val parts = pieces[0].split("/")
+    if parts.len() != 2 or not canonical_nonnegative(parts[0]) or
+            parts[1] != workers.to_text():
+        return ""
+    pieces[0]
+
+fn owner_wire(binding: NativeBuildFilePoolBindingV1, owner: text) -> text:
+    "native-file-pool-owner-v1\n" + sha256_text(pool_binding_wire(binding)) + "\n" + owner + "\n"
+
+fn owner_path(mir_queue: text, owner: text) -> text:
+    mir_queue + "/pool-owner-" + sha256_text(owner) + ".v1"
+
+fn owner_admitted_path(mir_queue: text, owner: text) -> text:
+    mir_queue + "/pool-owner-admitted-" + sha256_text(owner) + ".v1"
+
+# reason: the parent passes exact queue and generation owner protocol text
+@allow(primitive_api)
+pub fn native_build_file_pool_issue_owner_v1(hir_queue: text, mir_queue: text, owner: text) -> bool:
+    val opened = pool_binding_read(hir_queue, mir_queue)
+    if opened.is_err(): return false
+    val binding = opened.unwrap()
+    if owner_spec(owner, binding.workers) == "": return false
+    file_create_exclusive(owner_path(mir_queue, owner), owner_wire(binding, owner))
+
+fn unit_round(owner: text, hir_owner: text, mir_owner: text) -> text:
+    val prefix = owner + "~h"
+    if not hir_owner.starts_with(prefix): return ""
+    val round = hir_owner.substring(prefix.len())
+    if not canonical_nonnegative(round) or mir_owner != owner + HIR_SHARD_FORK_OWNER_MARK_V1 + "-m" + round:
+        return ""
+    round
+
+fn unit_wire(binding: NativeBuildFilePoolBindingV1, owner: text, hir_owner: text,
+        mir_owner: text, batch: i64) -> text:
+    ["native-file-pool-unit-v1", sha256_text(pool_binding_wire(binding)), owner,
+        hir_owner, mir_owner, batch.to_text(), ""].join("\n")
+
+fn unit_path(hir_queue: text, hir_owner: text) -> text:
+    hir_queue + "/pool-unit-" + sha256_text(hir_owner) + ".v1"
+
+# reason: unit launch binds exact inherited role protocol fields to the parent-issued record
+@allow(primitive_api)
+pub fn native_build_file_pool_issue_unit_v1(hir_queue: text, mir_queue: text,
+        owner: text, hir_owner: text, mir_owner: text, batch: i64) -> bool:
+    val opened = pool_binding_read(hir_queue, mir_queue)
+    if opened.is_err(): return false
+    val binding = opened.unwrap()
+    if owner_spec(owner, binding.workers) == "" or batch <= 0 or
+            unit_round(owner, hir_owner, mir_owner) == "" or
+            pool_read(owner_path(mir_queue, owner)) != owner_wire(binding, owner) or
+            pool_read(owner_admitted_path(mir_queue, owner)) != owner_wire(binding, owner):
+        return false
+    file_create_exclusive(unit_path(hir_queue, hir_owner),
+        unit_wire(binding, owner, hir_owner, mir_owner, batch))
+
+fn parse_wire(queue: text, request: text, policy: text, count: i64,
+        scope: NativeBuildFilePoolCacheScopeV1) -> text:
+    ["native-file-pool-parse-v1", pool_path(queue), request, policy,
+        count.to_text(), scope.root, scope.registry, ""].join("\n")
+
+# reason: parent publishes exact parse queue, request and typed policy transport
+@allow(primitive_api)
+pub fn native_build_file_pool_issue_parse_v1(queue: text, args: [text], count: i64,
+        scope: NativeBuildFilePoolCacheScopeV1) -> bool:
+    val request = env_get("SIMPLE_PARSE_CLOSURE_REQUEST_DIGEST") ?? ""
+    val opened = environment_variant_policy_handoff_extract_v1(args)
+    if queue == "" or request.len() != 64 or count <= 0 or count > 128 or opened.is_err():
+        return false
+    file_create_exclusive(queue + "/pool-parse-authority.v1",
+        parse_wire(queue, request, opened.unwrap().handoff.policy_digest, count, scope))
+
+fn parse_role_admit(role: NativeBuildFixedWorkerRoleV1, args: [text]) -> Result<NativeBuildFilePoolRoleAdmissionV1, text>:
+    val queue = env_get("SIMPLE_PARSE_SHARD_QUEUE") ?? ""
+    val request = env_get("SIMPLE_PARSE_CLOSURE_REQUEST_DIGEST") ?? ""
+    val opened = environment_variant_policy_handoff_extract_v1(args)
+    val parts = role.spec.split("/")
+    if queue == "" or request.len() != 64 or opened.is_err() or parts.len() != 2:
+        return Err("file-pool-parse-authority-mismatch")
+    val count = parts[1].to_i64() ?? -1
+    if count <= 0 or count > 128 or not canonical_nonnegative(parts[0]) or
+            parts[1] != count.to_text():
+        return Err("file-pool-parse-authority-mismatch")
+    val path = queue + "/pool-parse-authority.v1"
+    val wire = pool_read(path)
+    val rows = wire.split("\n")
+    if rows.len() != 8 or rows[7] != "":
+        return Err("file-pool-parse-authority-mismatch")
+    val scope = NativeBuildFilePoolCacheScopeV1(rows[5], rows[6])
+    if wire != parse_wire(queue, request, opened.unwrap().handoff.policy_digest, count, scope):
+        return Err("file-pool-parse-authority-mismatch")
+    val lease = file_pool_child_lease(scope, opened.unwrap().user_args)?
+    if pool_read(path) != wire:
+        native_cache_lease_end(lease)
+        return Err("file-pool-parse-authority-changed")
+    Ok(NativeBuildFilePoolRoleAdmissionV1(false, Some(lease)))
+
+# Reauthenticate both immutable ledgers and exact generation while holding the
+# independent process lease, then consume the one-shot owner/unit admission.
+fn pool_role_admit_bound(role: NativeBuildFixedWorkerRoleV1,
+        binding: NativeBuildFilePoolBindingV1, owner: text, unit: bool) -> Result<bool, text>:
+    val hir_queue = binding.hir_queue
+    val mir_queue = binding.mir_queue
+    val reopened = pool_binding_read(hir_queue, mir_queue)
+    if reopened.is_err() or pool_binding_wire(reopened.unwrap()) != pool_binding_wire(binding) or
+            owner_spec(owner, binding.workers) != role.spec or
+            pool_read(owner_path(mir_queue, owner)) != owner_wire(binding, owner):
+        return Err("file-pool-owner-authority-mismatch")
+    if unit:
+        val hir_owner = env_get("SIMPLE_HIR_SHARD_OWNER") ?? ""
+        val mir_owner = env_get("SIMPLE_MIR_SHARD_OWNER") ?? ""
+        val batch = (env_get("SIMPLE_HIR_SHARD_CLAIM_LIMIT") ?? "").to_i64() ?? -1
+        if pool_read(owner_admitted_path(mir_queue, owner)) != owner_wire(binding, owner) or
+                pool_path(env_get("SIMPLE_HIR_SHARD_QUEUE") ?? "") != pool_path(hir_queue) or
+                pool_path(env_get("SIMPLE_MIR_SHARD_QUEUE") ?? "") != pool_path(mir_queue) or
+                (env_get("SIMPLE_MIR_SHARD") ?? "") != "0/1" or
+                unit_round(owner, hir_owner, mir_owner) == "" or batch <= 0 or
+                pool_read(unit_path(hir_queue, hir_owner)) != unit_wire(binding, owner, hir_owner, mir_owner, batch):
+            return Err("file-pool-unit-authority-mismatch")
+        if not file_create_exclusive(unit_path(hir_queue, hir_owner) + ".admitted",
+                unit_wire(binding, owner, hir_owner, mir_owner, batch)):
+            return Err("file-pool-unit-already-admitted")
+    elif not file_create_exclusive(owner_admitted_path(mir_queue, owner), owner_wire(binding, owner)):
+        return Err("file-pool-owner-already-admitted")
+    Ok(role.kind == "file")
+
+# Called only after the inherited closure request and typed policy have admitted.
+# Lease registration is the canonical OS-held owner, not a permanent marker.
+pub fn native_build_file_pool_role_admit_v1(role: NativeBuildFixedWorkerRoleV1,
+        args: [text]) -> Result<NativeBuildFilePoolRoleAdmissionV1, text>:
+    val hir_queue = env_get(NATIVE_FILE_WORKER_HIR_QUEUE_ENV_V1) ?? ""
+    val mir_queue = env_get(NATIVE_FILE_WORKER_QUEUE_ENV_V1) ?? ""
+    val owner = env_get(NATIVE_FILE_WORKER_OWNER_ENV_V1) ?? ""
+    val unit_marker = env_get(NATIVE_FILE_WORKER_UNIT_ENV_V1) ?? ""
+    if unit_marker != "" and unit_marker != "1": return Err("file-pool-unit-marker-invalid")
+    val unit = unit_marker == "1"
+    if role.kind == "parse" and native_build_unified_file_pool_requested_v1():
+        if unit or hir_queue != "" or mir_queue != "" or owner != "":
+            return Err("file-pool-role-mismatch")
+        return parse_role_admit(role, args)
+    val pool_role = role.kind == "file" or unit or hir_queue != "" or mir_queue != "" or owner != ""
+    if not pool_role: return Ok(NativeBuildFilePoolRoleAdmissionV1(false, None))
+    if (role.kind != "file" and not (role.kind == "hir" and unit)) or
+            (role.kind == "file" and unit):
+        return Err("file-pool-role-mismatch")
+    val opened = environment_variant_policy_handoff_extract_v1(args)
+    if opened.is_err(): return Err("file-pool-policy-invalid")
+    val binding = pool_binding_read(hir_queue, mir_queue)?
+    if binding.request_digest != (env_get("SIMPLE_PARSE_CLOSURE_REQUEST_DIGEST") ?? "") or
+            binding.policy_digest != opened.unwrap().handoff.policy_digest or
+            owner_spec(owner, binding.workers) != role.spec:
+        return Err("file-pool-owner-authority-mismatch")
+    val lease = file_pool_child_lease(binding.cache_scope, opened.unwrap().user_args)?
+    val admitted = pool_role_admit_bound(role, binding, owner, unit)
+    if admitted.is_err():
+        native_cache_lease_end(lease)
+        return Err(admitted.unwrap_err())
+    Ok(NativeBuildFilePoolRoleAdmissionV1(admitted.unwrap(), Some(lease)))

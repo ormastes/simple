@@ -1,0 +1,109 @@
+# NOT_RUN: requires a source-matched full self-hosted SIMPLE_BINARY. This
+# intentionally tests a real subprocess/OS lock, not compiler output.
+use std.spec.{describe, it, expect, step}
+use app.cli.native_build_file_pool_authority_v1.{
+    NativeBuildFilePoolBindingV1, NativeBuildFixedWorkerRoleV1,
+    native_build_file_pool_cache_scope_v1, native_build_file_pool_publish_v1,
+    native_build_file_pool_issue_owner_v1, native_build_file_pool_issue_unit_v1,
+    native_build_file_pool_role_admit_v1, native_build_file_pool_role_finish_v1}
+use compiler.driver.driver_build.native_cache_lease.{native_cache_lease_begin,
+    native_cache_lease_end, native_cache_sweep_with_lease}
+use compiler.driver.driver_hir_recovery.{HIR_SHARD_FORK_OWNER_MARK_V1}
+use app.cli.environment_variant_policy_handoff_owner_v1.{
+    environment_variant_policy_handoff_prepare_from_snapshot_v1,
+    environment_variant_policy_handoff_attach_v1}
+use app.cli.environment_variant_policy_sources_v1.{EnvironmentVariantConfigSourceV1}
+use app.cli.shard_worker_reap_v1.{shard_worker_confirm_kill_v1}
+use app.cli.native_build_main.{native_build_normalize_exit_code}
+use app.io.env_ops.{env_get, env_set, env_unset}
+use app.io.file_ops.{secure_temp_dir, file_exists, file_create_exclusive}
+use app.io.process_ops.{process_spawn_async, process_wait, process_kill}
+use app.io.time_ops.{sleep_ms}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.env.variables.{env_snapshot, env_restore}
+use std.io_runtime.{dir_create_all, dir_remove_all}
+use std.common.crypto.sha256.{sha256_text}
+
+describe "Independent live combined-unit cache lease":
+    it "blocks a concurrent sweep after the parent releases until actual timeout retirement":
+        val binary = env_get("SIMPLE_BINARY") ?? ""
+        expect(file_exists(binary)).to_equal(true)
+        val root = secure_temp_dir(get_temp_dir(), "native-file-unit-live-").unwrap()
+        val cache = root + "/cache"
+        val hir = root + "/hir"
+        val mir = root + "/mir"
+        val stale = cache + "/s264d59a3c4d238c02222a5fc874a842c"
+        expect(dir_create_all(hir)).to_equal(true)
+        expect(dir_create_all(mir)).to_equal(true)
+        expect(dir_create_all(stale)).to_equal(true)
+        expect(file_create_exclusive(stale + "/object.o", "lease fixture bytes")).to_equal(true)
+        val parent = native_cache_lease_begin(cache).unwrap()
+        val scope = native_build_file_pool_cache_scope_v1(parent).unwrap()
+        val args = ["--entry-closure", "--entry", "src/main.spl", "--cache-dir", cache]
+        val absent = EnvironmentVariantConfigSourceV1(present: false, source_identity: "", content: "")
+        val prepared = environment_variant_policy_handoff_prepare_from_snapshot_v1(args, [], absent, absent).unwrap()
+        val handed = environment_variant_policy_handoff_attach_v1(args, prepared.encoded_payload).unwrap()
+        val request = sha256_text("lease protocol fixture")
+        val owner = "0/1@0"
+        val hir_owner = owner + "~h0"
+        val mir_owner = owner + HIR_SHARD_FORK_OWNER_MARK_V1 + "-m0"
+        val saved = env_snapshot()
+        env_set("SIMPLE_PARSE_CLOSURE_REQUEST_DIGEST", request)
+        env_set("SIMPLE_FILE_WORKER_HIR_QUEUE", hir)
+        env_set("SIMPLE_FILE_WORKER_QUEUE", mir)
+        env_set("SIMPLE_FILE_WORKER_OWNER", owner)
+        env_unset("SIMPLE_FILE_WORKER_UNIT")
+        expect(native_build_file_pool_publish_v1(NativeBuildFilePoolBindingV1(hir, mir,
+            request, prepared.handoff.policy_digest, 1, scope))).to_equal(true)
+        expect(native_build_file_pool_issue_owner_v1(hir, mir, owner)).to_equal(true)
+        val file_owner = native_build_file_pool_role_admit_v1(
+            NativeBuildFixedWorkerRoleV1("file", "0/1"), handed).unwrap()
+        expect(native_build_file_pool_issue_unit_v1(hir, mir, owner, hir_owner, mir_owner, 1)).to_equal(true)
+        env_set("SIMPLE_FILE_WORKER_UNIT", "1")
+        env_set("SIMPLE_HIR_SHARD_QUEUE", hir)
+        env_set("SIMPLE_MIR_SHARD_QUEUE", mir)
+        env_set("SIMPLE_HIR_SHARD_OWNER", hir_owner)
+        env_set("SIMPLE_MIR_SHARD_OWNER", mir_owner)
+        env_set("SIMPLE_HIR_SHARD_CLAIM_LIMIT", "1")
+        env_set("SIMPLE_MIR_SHARD", "0/1")
+        val ready = root + "/ready"
+        val args_file = root + "/args"
+        expect(file_create_exclusive(args_file, handed.join("\n"))).to_equal(true)
+        env_set("SIMPLE_FILE_POOL_LEASE_TEST_ARGS", args_file)
+        env_set("SIMPLE_FILE_POOL_LEASE_TEST_READY", ready)
+        val pid = process_spawn_async(binary, ["run", "test/fixtures/native_file_pool_live_lease/main.spl"])
+        env_restore(saved)
+        var polls = 0
+        while not file_exists(ready) and polls < 1800:
+            sleep_ms(100)
+            polls = polls + 1
+        val actual_ready = file_exists(ready)
+        # Release both coordinator and file-owner leases while the real unit
+        # subprocess still owns its independently registered lock.
+        native_build_file_pool_role_finish_v1(file_owner)
+        native_cache_lease_end(parent)
+        val sweeper = native_cache_lease_begin(cache).unwrap()
+        val while_live = native_cache_sweep_with_lease(sweeper, "", 1, 0)
+        val preserved = file_exists(stale + "/object.o")
+        val wait_code = if pid > 0: native_build_normalize_exit_code(process_wait(pid, 50)) else: -1
+        var stopped = false
+        if pid > 0 and wait_code == -2:
+            stopped = shard_worker_confirm_kill_v1(pid, process_kill(pid))
+        elif pid > 0 and wait_code != -1:
+            stopped = true
+        # Never sweep/delete a possibly live process merely because the
+        # timeout elapsed. Canonical stale leases become collectible only
+        # after its OS-held lock is truly released.
+        val after = if stopped: native_cache_sweep_with_lease(sweeper, "", 1, 0) else: -1
+        val retired = not file_exists(stale + "/object.o")
+        native_cache_lease_end(sweeper)
+        if stopped:
+            val _removed = dir_remove_all(root)
+        step("Require real live-lock observation, an actual timeout and confirmed retirement")
+        expect(actual_ready).to_equal(true)
+        expect(while_live).to_equal(0)
+        expect(preserved).to_equal(true)
+        expect(wait_code).to_equal(-2)
+        expect(stopped).to_equal(true)
+        expect(after).to_equal(1)
+        expect(retired).to_equal(true)

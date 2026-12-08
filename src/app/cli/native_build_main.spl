@@ -18,7 +18,7 @@ use app.cli.native_build_hir_warmup_outcome.{native_build_hir_warmup_outcome_v1,
 use app.io.env_ops.{env_get, env_set, env_unset, cwd, host_os}
 use app.io.native_build_cache_admission.{native_build_cache_invocation_cwd_v1,
     native_build_cache_admit_at_v1, native_build_cache_admission_apply_v1,
-    native_build_cache_admission_restore_v1}
+    native_build_cache_admission_restore_v1, native_build_worker_cache_root_v1}
 use app.cli.native_build_env_restore_v1.{native_build_env_saved_v1, native_build_env_restore_v1}
 use app.io.process_ops.{process_run_timeout, process_run_timeout_live, process_spawn_async, process_wait, process_kill}
 use app.io.process_ops.{PROCESS_PARENT_DEATH_UNSUPPORTED, process_arm_parent_death_kill, process_exists}
@@ -45,6 +45,11 @@ use app.cli.native_build_parse_closure_owner.{native_build_publish_parse_closure
     native_build_closure_transport_save_v1, native_build_closure_transport_restore_v1,
     NATIVE_BUILD_PARSE_CLOSURE_CONSUMER_ENV_V1, NATIVE_BUILD_PARSE_CLOSURE_SELECTED_ENV_V1}
 use app.cli.native_build_inherited_worker_authority_v1.{native_build_inherited_worker_payload_requires_v1}
+use app.cli.native_build_file_pool_authority_v1.{NativeBuildFilePoolBindingV1,
+    native_build_file_pool_publish_v1, native_build_file_pool_issue_owner_v1,
+    native_build_file_pool_issue_unit_v1, native_build_file_pool_issue_parse_v1,
+    native_build_unified_file_pool_requested_v1, native_build_file_pool_entry_closure_v1,
+    native_build_file_pool_cache_scope_v1}
 use app.io._CliCompile.native_build_closure_request_admit.{native_build_closure_request_admit_v1}
 use compiler.common.library_mode_policy_v1.{library_mode_parse_args_v1, library_mode_closure_digest_v1}
 use compiler.driver.driver_build.native_entry_closure_owner.{native_entry_closure_request_open_v1,
@@ -207,7 +212,7 @@ use compiler.driver.driver_build.phase_span_profiler_v1.{
 }
 use app.cli.environment_variant_policy_handoff_owner_v1.{
     environment_variant_policy_handoff_prepare_v1,
-    environment_variant_policy_handoff_attach_v1,
+    environment_variant_policy_handoff_attach_v1, environment_variant_policy_handoff_extract_v1,
     environment_variant_policy_handoff_owner_error_label_v1
 }
 
@@ -786,23 +791,6 @@ pub fn native_build_coordinator_cache_finish(lease: NativeCacheLease, args: [tex
             val _removed = native_cache_sweep_with_lease(lease, "", keep + 1)
     native_cache_lease_end(lease)
 
-fn native_build_worker_cache_root(args: [text]) -> text:
-    # Full CLI workers default to build/native_cache and take the last
-    # --cache-dir, unlike bootstrap's focused capsule argument reader.
-    var root = "build/native_cache"
-    var index = 0
-    while index < args.len():
-        val arg = args[index]
-        if arg == "--cache-dir" and index + 1 < args.len():
-            index = index + 1
-            root = args[index]
-        elif arg.starts_with("--cache-dir="):
-            val value = arg.substring(12)
-            root = if value == "": "build/native_cache" else: value
-        elif native_build_is_value_consuming_flag(arg) and index + 1 < args.len():
-            index = index + 1
-        index = index + 1
-    root
 
 # Focused Stage3/Stage4 capsules and their shard/unit children receive `--cache-dir`
 # or `SIMPLE_NATIVE_BUILD_CACHE_DIR` without entering `run_native_build_worker`,
@@ -1168,7 +1156,8 @@ fn spawn_parse_shards(base: [text], indices: [i64], count: i64, simple_bin: text
     val grace_ms = if grace_raw == "": PARSE_SHARD_DEATH_GRACE_MS_V1 else: grace_raw.to_i64() ?? PARSE_SHARD_DEATH_GRACE_MS_V1
     parse_shard_reap_v1(pids, indices, count, timeout_ms, grace_ms)
 
-fn run_parse_shards(args: [text], count: i64, simple_bin: text, timeout_ms: i64):
+fn run_parse_shards(args: [text], count: i64, simple_bin: text, timeout_ms: i64,
+        parent_lease: NativeCacheLease? = None) -> bool:
     # Parse warming only needs source discovery and the front-end parser.  Do
     # not route it through native_build_worker: importing that full CLI pulls
     # the complete compiler/JIT prelude into every shard before its first line
@@ -1186,7 +1175,7 @@ fn run_parse_shards(args: [text], count: i64, simple_bin: text, timeout_ms: i64)
     # same-child import parking). SIMPLE_FILE_FIBERS=0 keeps the plain shard.
     # The capsule route (bootstrap_main children) stays on --parse-shard.
     val split_flag = if (env_get("SIMPLE_FILE_FIBERS") ?? "") == "0": "--parse-shard" else: "--parse-fibers"
-    run_parse_shards_with_base(base, count, simple_bin, timeout_ms, split_flag)
+    run_parse_shards_with_base(base, count, simple_bin, timeout_ms, split_flag, parent_lease)
 
 # Measured knee for the exact Stage3 capsule on the 80-thread windows-gnu host
 # (bootstrap_main closure, 1441 files, claim queue): 1 worker 459 s, 8 -> 103 s,
@@ -1215,15 +1204,29 @@ pub fn parse_shard_retry_allowed_v1(failed_count: i64, total_count: i64, release
     failed_count > 0 and (released > 0 or failed_count < total_count)
 
 fn run_parse_shards_with_base(base: [text], count: i64, simple_bin: text, timeout_ms: i64,
-        split_flag: text = "--parse-shard"):
+        split_flag: text = "--parse-shard", parent_lease: NativeCacheLease? = None) -> bool:
     # PR2c: parse shards walk the whole closure; forbidden under SIMPLE_TLDR_IMPORTS=1.
     match tldr_closure_walk_check_v1(tldr_imports_enabled_v1(), "run_parse_shards"):
         case Err(msg): panic(msg)
         case Ok(_): pass
     val queue_dir = parse_shard_queue_dir()
     val old_queue = native_build_env_saved_v1("SIMPLE_PARSE_SHARD_QUEUE")
+    if native_build_unified_file_pool_requested_v1():
+        val scope = if parent_lease.is_some():
+            native_build_file_pool_cache_scope_v1(parent_lease!)
+        else:
+            Err("per-file parse parent cache lease missing")
+        if scope.is_err() or not native_build_file_pool_issue_parse_v1(
+                queue_dir, base, count, scope.unwrap()):
+            if queue_dir != "":
+                val _removed = dir_remove_all(queue_dir)
+            eprint "error: per-file parse queue authority publication failed"
+            return false
     if queue_dir != "":
-        env_set("SIMPLE_PARSE_SHARD_QUEUE", queue_dir)
+        if not env_set("SIMPLE_PARSE_SHARD_QUEUE", queue_dir):
+            native_build_env_restore_v1("SIMPLE_PARSE_SHARD_QUEUE", old_queue)
+            val _removed = dir_remove_all(queue_dir)
+            return false
     var indices: [i64] = []
     var i: i64 = 0
     while i < count:
@@ -1265,6 +1268,7 @@ fn run_parse_shards_with_base(base: [text], count: i64, simple_bin: text, timeou
             val _evicted = cache_dir_evict_frontend_to_cap_v1(fe_root, cache_dir_max_bytes())
     val mode = if queue_dir != "": "queue" else: "static"
     print "[parse-shard] {done}/{count} shard(s) completed split={mode}"
+    live.len() == 0
 
 # ===== HIR sharding =========================================================
 #
@@ -1803,7 +1807,10 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                 val index = pending[next_pending]
                 next_pending = next_pending + 1
                 val owner = "{index}/{count}@{generation}"
-                val owner_installed = env_set(owner_env, owner)
+                var owner_installed = env_set(owner_env, owner)
+                if label == "file-worker" and owner_installed:
+                    owner_installed = native_build_file_pool_issue_owner_v1(
+                        env_get(NATIVE_FILE_WORKER_HIR_QUEUE_ENV_V1) ?? "", queue_dir, owner)
                 # Per-process surface retention cap for the child (P5 GlobalDataset).
                 val _dataset_cap = env_set("SIMPLE_GLOBAL_DATASET_MAX_BYTES", "{est_kib * 1024}")
                 var shard_args = base
@@ -1981,6 +1988,12 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                     owner_stopped = shard_worker_reaped_stopped_v1(pid, code)
                     if pid > 0 and code == -2:
                         owner_stopped = shard_worker_confirm_kill_v1(pid, batch_kills[b])
+                    # A top-level file owner may have an outstanding unit
+                    # process. Its abnormal exit alone cannot prove nested
+                    # quiescence; retain inputs and suppress replacement.
+                    if label == "file-worker" and pid > 0 and code != 0:
+                        owner_stopped = false
+                        stop_dispatch = true
                     if not owner_stopped:
                         all_stopped = false
                         val _blocked = hir_shard_recovery_block(queue_dir, "worker could not be reaped")
@@ -2628,7 +2641,26 @@ pub fn native_build_pool_refusal_message_v1(refusal: text, hir_disabled_by: text
     val route_label = if args.contains("--entry-closure"): "per-file route" else: "positional/per-file route"
     "{refusal} (the {route_label} requires the HIR cache to share lowered HIR across workers; unset SIMPLE_HIR_CACHE=0 to keep the parallel per-file pool, or pass SIMPLE_FILE_WORKERS=0 with --entry-closure or SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 for cache-off compilation)"
 
-fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout_ms: i64) -> text:
+# reason: inspect actual HIR/MIR terminal ledgers against the existing aggregate owner verdict
+@allow(primitive_api)
+pub fn native_build_file_pool_terminal_pass_v1(run: LedgerShardRunV1, hir_queue: text, mir_queue: text) -> bool:
+    run.code == 0 and run.all_stopped and run.failed_modules == 0 and
+        run.total_claims > 0 and run.blocked_reason == "" and not run.refused_before_spawn and
+        native_file_worker_inventory_rows_v1(hir_queue) > 0 and
+        native_file_worker_inventory_rows_v1(mir_queue) > 0 and
+        native_file_worker_hir_ledger_state_v1(hir_queue) == 1 and
+        native_file_worker_hir_ledger_state_v1(mir_queue) == 1
+
+fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout_ms: i64,
+        parent_lease: NativeCacheLease? = None) -> text:
+    if parent_lease.is_none():
+        eprint "error: per-file pool requires a live parent cache lease"
+        return "fail"
+    val cache_scope = match native_build_file_pool_cache_scope_v1(parent_lease!):
+        case Ok(value): value
+        case Err(reason):
+            eprint reason
+            return "fail"
     # Admission-only argv: an unrequested thread count defaults to live host
     # effective CPUs (bounded by cgroup quota and host config). Children keep
     # the original argv.
@@ -2683,7 +2715,6 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
             val _rm_mir = dir_remove_all(mir_queue)
         eprint "error: per-file worker pool could not publish the HIR queue; no fallback"
         return "fail"
-    print "[file-worker] workers={parallel} hir_ledger={hir_queue} mir_ledger={mir_queue}"
     # P-E incremental: reuse cached objects for modules the planner keeps.
     val inc_output = output_path_arg(args)
     if (env_get("SIMPLE_BINARY") ?? "") == "":
@@ -2700,6 +2731,19 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
                 (paths, digests, selected_digest, inventory_digest)
             case Err(_): ([], {}, "", "")
     parallel = native_file_worker_clamp_parallel_v1(parallel, selected_scope_paths.len())
+    val opened_policy = environment_variant_policy_handoff_extract_v1(base)
+    if opened_policy.is_err() or not native_build_file_pool_publish_v1(
+            NativeBuildFilePoolBindingV1(hir_queue, mir_queue,
+                env_get("SIMPLE_PARSE_CLOSURE_REQUEST_DIGEST") ?? "",
+                if opened_policy.is_ok(): opened_policy.unwrap().handoff.policy_digest else: "",
+                parallel, cache_scope)):
+        native_build_env_restore_v1(NATIVE_FILE_WORKER_HIR_QUEUE_ENV_V1, old_hir_queue)
+        if (env_get("SIMPLE_KEEP_SHARD_LEDGERS") ?? "") != "1":
+            val _rm_hir = dir_remove_all(hir_queue)
+            val _rm_mir = dir_remove_all(mir_queue)
+        eprint "error: per-file worker pool authority publication failed; no fallback"
+        return "fail"
+    print "[file-worker] workers={parallel} hir_ledger={hir_queue} mir_ledger={mir_queue}"
     val frontend_env = env_get("SIMPLE_FRONTEND_CACHE_DIR") ?? ""
     val frontend = if frontend_env != "": frontend_env else: native_build_frontend_cache_dir_arg(args)
     val frontend_tldr_root = if frontend != "": frontend + "/tldr" else: ""
@@ -2748,13 +2792,16 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
         simple_bin, timeout_ms)
     native_build_env_restore_v1(FILE_WORKER_REUSE_ENV_V1, old_reuse)
     native_build_env_restore_v1(NATIVE_FILE_WORKER_HIR_QUEUE_ENV_V1, old_hir_queue)
-    if reuse_path != "":
+    if reuse_path != "" and run.all_stopped:
         val _dropped = file_delete(reuse_path)
     var receipts = native_file_worker_receipts_in_v1(hir_queue)
     for r in native_file_worker_receipts_in_v1(mir_queue):
         receipts = receipts.push(r)
     print "[file-worker] receipts={receipts.len()} overlap_proven={file_worker_overlap_proven_v1(receipts)}"
-    val outcome = native_mir_shard_outcome_v1(run.code, run.failed_modules, run.total_claims, run.all_stopped)
+    if not run.all_stopped:
+        _native_build_private_closure_unconfirmed_v1 = true
+    val strict_pass = native_build_file_pool_terminal_pass_v1(run, hir_queue, mir_queue)
+    val outcome = if strict_pass: "link" else: "fail"
     if outcome == "link":
         if inc_dir != "":
             val fin = file_worker_inc_finish_v1(inc_dir, inc_producer, mir_queue, hir_queue,
@@ -2770,12 +2817,8 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
         return mir_queue
     if run.all_stopped and (env_get("SIMPLE_KEEP_SHARD_LEDGERS") ?? "") != "1":
         val _cleaned_hir_q = dir_remove_all(hir_queue)
-    if outcome == "fail":
-        eprint "[file-worker] aggregate failure exit={run.code} failed_modules={run.failed_modules} blocked={run.blocked_reason}; link blocked"
-        _shard_aggregate_fail_reason_v1 = "file-worker pool exit={run.code} failed_modules={run.failed_modules} claims={run.total_claims} blocked={run.blocked_reason}; see the [file-worker] owner= lines above"
-        return "fail"
-    eprint "[file-worker] no MIR module verdict; per-file pool selected, no in-process fallback"
-    _shard_aggregate_fail_reason_v1 = "file-worker pool recorded no MIR module verdict exit={run.code} claims={run.total_claims}"
+    eprint "[file-worker] aggregate failure exit={run.code} failed_modules={run.failed_modules} claims={run.total_claims} all_stopped={run.all_stopped} blocked={run.blocked_reason}; link blocked"
+    _shard_aggregate_fail_reason_v1 = "file-worker pool exit={run.code} failed_modules={run.failed_modules} claims={run.total_claims} blocked={run.blocked_reason}; see the [file-worker] owner= lines above"
     "fail"
 
 # Reason behind the last "fail" from the per-file pool / capsule shard pre-pass
@@ -3183,7 +3226,7 @@ fn run_native_build_worker_admitted_v1(raw_args: [text]) -> i64:
     if not native_build_child_bind_parent_v1():
         val _r = native_file_worker_env_failure_receipt_publish_v1(raw_args, 1, "native-build child failed parent death binding")
         return 1
-    val lease = match native_cache_lease_begin(native_build_worker_cache_root(raw_args)):
+    val lease = match native_cache_lease_begin(native_build_worker_cache_root_v1(raw_args)):
         case Ok(value): value
         case Err(reason):
             eprint(reason)
@@ -3224,6 +3267,11 @@ fn run_native_build_worker_inner(raw_args: [text], lease: NativeCacheLease) -> i
     if private_parent != "":
         print "[parse-closure] private transport={private_parent}"
     val grouped_scope = (env_get("SIMPLE_NATIVE_GROUP_RESULT") ?? "") != ""
+    val pool_scope = native_build_unified_file_pool_requested_v1()
+    val borrowed_mir = native_build_env_saved_v1("SIMPLE_MIR_SHARD_LINK")
+    val borrowed_inc_dir = native_build_env_saved_v1(FILE_WORKER_INC_DIR_ENV_V1)
+    val borrowed_inc_producer = native_build_env_saved_v1(FILE_WORKER_INC_PRODUCER_ENV_V1)
+    val borrowed_link_placed = native_build_env_saved_v1(FILE_WORKER_LINK_PLACED_ENV_V1)
     val borrowed_transport = native_build_closure_transport_save_v1()
     val prior_unconfirmed = _native_build_private_closure_unconfirmed_v1
     _native_build_private_closure_unconfirmed_v1 = false
@@ -3234,11 +3282,16 @@ fn run_native_build_worker_inner(raw_args: [text], lease: NativeCacheLease) -> i
     native_build_env_restore_v1("SIMPLE_SCV_MODE", old_inner_scv_mode)
     val all_stopped = not _native_build_private_closure_unconfirmed_v1
     _native_build_private_closure_unconfirmed_v1 = prior_unconfirmed
-    if private_parent != "" or grouped_scope:
+    if pool_scope:
+        native_build_env_restore_v1("SIMPLE_MIR_SHARD_LINK", borrowed_mir)
+        native_build_env_restore_v1(FILE_WORKER_INC_DIR_ENV_V1, borrowed_inc_dir)
+        native_build_env_restore_v1(FILE_WORKER_INC_PRODUCER_ENV_V1, borrowed_inc_producer)
+        native_build_env_restore_v1(FILE_WORKER_LINK_PLACED_ENV_V1, borrowed_link_placed)
+    if private_parent != "" or grouped_scope or pool_scope:
         val owned_request = env_get("SIMPLE_PARSE_CLOSURE_REQUEST") ?? ""
         # The grouped branch bypasses normal final-worker teardown. Retire only
         # a request it published itself, never an inherited parent request.
-        if grouped_scope and private_parent == "" and owned_request != "" and
+        if (grouped_scope or pool_scope) and private_parent == "" and owned_request != "" and
                 owned_request != (borrowed_transport.request ?? ""):
             if all_stopped:
                 val _retired = native_build_parse_closure_retire_request_v1(owned_request)
@@ -3488,7 +3541,8 @@ fn _run_native_build_worker_request_v1(
     # --refresh-source-authority replaced the authority above, so a request
     # prepublished (bootstrap_main) under the pre-refresh authority can no
     # longer admit. Drop it; this coordinator republishes after the refresh.
-    if native_build_closure_drop_prepublished_v1(request.refresh, private_closure_parent == ""):
+    if native_build_closure_drop_prepublished_v1(request.refresh, private_closure_parent == "" and
+            not native_build_unified_file_pool_requested_v1()):
         eprint "error: stale parse closure request could not be cleared"
         native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_WORKER", old_worker_marker)
         native_build_env_restore_v1(NATIVE_BUILD_WARM_CANDIDATE_ENV, old_warm_candidate)
@@ -3514,7 +3568,19 @@ fn _run_native_build_worker_request_v1(
     # load_sources before claiming a unit; a tiny closure still runs faster
     # in process.
     val presealed_mir_link = (env_get("SIMPLE_MIR_SHARD_LINK") ?? "") != ""
+    val old_mir_link = native_build_env_saved_v1("SIMPLE_MIR_SHARD_LINK")
     val closure_files = native_build_closure_selected_count_v1()
+    val per_file_requested = native_build_unified_file_pool_requested_v1()
+    val per_file_selected = per_file_requested and not shard_child
+    if per_file_selected and (presealed_mir_link or not native_bootstrap_stage3_per_file_selected_v1("1",
+            env_get(NATIVE_BOOTSTRAP_WHOLE_PROGRAM_ENV_V1) ?? "") or
+            (env_get("SIMPLE_MIR_SHARDING") ?? "") == "0" or
+            tldr_imports_enabled_v1() or not native_build_file_pool_entry_closure_v1(args) or
+            closure_files <= 0 or not native_build_shard_worker_closure_reused_v1()):
+        native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_WORKER", old_worker_marker)
+        native_build_env_restore_v1(NATIVE_BUILD_WARM_CANDIDATE_ENV, old_warm_candidate)
+        eprint "error: explicit per-file bootstrap requires an admitted entry closure and module-scoped pool"
+        return 1
     val small_closure_max = native_build_small_closure_max_v1(
         env_get("SIMPLE_SHARD_SMALL_CLOSURE_MAX") ?? "")
     val small_closure_skip_shards = not presealed_mir_link and
@@ -3530,7 +3596,7 @@ fn _run_native_build_worker_request_v1(
     # all hits too. Runs AFTER the parse shards: each HIR child's own parse
     # phase is then pure cache hits. Skip when an upstream per-file worker pool
     # already lowered and sealed SIMPLE_MIR_SHARD_LINK.
-    var hir_shard_count = if presealed_mir_link or small_closure_skip_shards: 0 else: native_build_shard_count_for_closure_v1(
+    var hir_shard_count = if presealed_mir_link or small_closure_skip_shards or per_file_selected: 0 else: native_build_shard_count_for_closure_v1(
         native_build_hir_shard_count(args), closure_files, small_closure_max)
     # The HIR worker profile admits only a frozen entry closure. An ordinary
     # warm-up over a bulk (--entry without --entry-closure) build lowers HIR in
@@ -3555,8 +3621,32 @@ fn _run_native_build_worker_request_v1(
         # (worker_hir_profile_v1.spl) must never see this key.
         if hir_shard_count > 0:
             env_set(parse_shard_skeleton_env_v1(), "1")
-        run_parse_shards(forwarded_args, shard_count, simple_bin, native_build_timeout_ms(args))
+        val parse_stopped = run_parse_shards(forwarded_args, shard_count, simple_bin, native_build_timeout_ms(args), Some(lease))
         native_build_env_restore_v1(parse_shard_skeleton_env_v1(), old_skeleton_warm)
+        if per_file_selected and not parse_stopped:
+            native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_WORKER", old_worker_marker)
+            native_build_env_restore_v1(NATIVE_BUILD_WARM_CANDIDATE_ENV, old_warm_candidate)
+            eprint "error: per-file parse warm-up authority or retirement failed"
+            return 1
+    if per_file_selected:
+        if _native_build_private_closure_unconfirmed_v1:
+            native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_WORKER", old_worker_marker)
+            native_build_env_restore_v1(NATIVE_BUILD_WARM_CANDIDATE_ENV, old_warm_candidate)
+            eprint "error: parse workers not confirmed stopped; per-file pool blocked"
+            return 1
+        env_unset(FILE_WORKER_INC_DIR_ENV_V1)
+        env_unset(FILE_WORKER_INC_PRODUCER_ENV_V1)
+        env_unset(FILE_WORKER_LINK_PLACED_ENV_V1)
+        val previous_pool_entered = native_build_unit_pool_entered_v1
+        native_build_unit_pool_entered_v1 = true
+        print "[file-worker] unified coordinator route"
+        val ledger = run_file_worker_pool_v1(worker_args, args, simple_bin, native_build_timeout_ms(args), Some(lease))
+        native_build_unit_pool_entered_v1 = previous_pool_entered
+        if ledger == "" or ledger == "fail" or not env_set("SIMPLE_MIR_SHARD_LINK", ledger):
+            native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_WORKER", old_worker_marker)
+            native_build_env_restore_v1(NATIVE_BUILD_WARM_CANDIDATE_ENV, old_warm_candidate)
+            eprint "error: per-file pool did not seal complete PASS ledger; final link blocked"
+            return 1
     # native_build_hir_ledger_run_v1 may extend the ICE skip list under
     # go-to-end (HIR pool CRASH rows); restored after the final worker.
     val go_to_end_skip_saved = native_build_env_saved_v1("SIMPLE_ICE_SKIP_MODULES")
@@ -3601,11 +3691,10 @@ fn _run_native_build_worker_request_v1(
     # MIR + codegen in bounded worker processes (opt-in SIMPLE_MIR_SHARDING=1).
     # On aggregate PASS the final worker links from the ledger and lowers
     # nothing; any failed module blocks the final worker entirely.
-    val old_mir_link = native_build_env_saved_v1("SIMPLE_MIR_SHARD_LINK")
     val old_mir_export_dir = native_build_env_saved_v1("SIMPLE_MIR_SHARD_EXPORT_DIR")
-    val requested_mir_parallel = if presealed_mir_link or small_closure_skip_shards: 0 else: native_build_mir_shard_parallel(args, closure_files)
+    val requested_mir_parallel = if presealed_mir_link or small_closure_skip_shards or per_file_selected: 0 else: native_build_mir_shard_parallel(args, closure_files)
     # A refusal (< 0) stays a refusal; only an admitted fan-out is clamped.
-    val mir_shard_parallel = if presealed_mir_link or small_closure_skip_shards: 0 elif requested_mir_parallel < 0: requested_mir_parallel else: native_build_shard_count_for_closure_v1(requested_mir_parallel, closure_files, small_closure_max)
+    val mir_shard_parallel = if presealed_mir_link or small_closure_skip_shards or per_file_selected: 0 elif requested_mir_parallel < 0: requested_mir_parallel else: native_build_shard_count_for_closure_v1(requested_mir_parallel, closure_files, small_closure_max)
     log_build_trace("coordinator:shards mir_parallel={mir_shard_parallel}")
     if mir_shard_parallel < 0:
         native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_WORKER", old_worker_marker)
@@ -3788,12 +3877,13 @@ fn _run_native_build_worker_request_v1(
     # (every reader uses `?? ""`, so unset is the same "no request").
     # Retire the coordinator's completed closure-request-* directory right before
     # unsetting SIMPLE_PARSE_CLOSURE_REQUEST (unless SIMPLE_KEEP_CLOSURE_REQUEST == "1").
-    if not shard_child_run and private_closure_parent == "":
+    if not shard_child_run and private_closure_parent == "" and not per_file_requested:
         val _retired = native_build_parse_closure_retire_request_v1("")
-    env_unset("SIMPLE_PARSE_CLOSURE_REQUEST")
-    env_unset("SIMPLE_PARSE_CLOSURE_REQUEST_DIGEST")
-    env_unset(NATIVE_BUILD_PARSE_CLOSURE_CONSUMER_ENV_V1)
-    env_unset(NATIVE_BUILD_PARSE_CLOSURE_SELECTED_ENV_V1)
+    if not per_file_requested:
+        env_unset("SIMPLE_PARSE_CLOSURE_REQUEST")
+        env_unset("SIMPLE_PARSE_CLOSURE_REQUEST_DIGEST")
+        env_unset(NATIVE_BUILD_PARSE_CLOSURE_CONSUMER_ENV_V1)
+        env_unset(NATIVE_BUILD_PARSE_CLOSURE_SELECTED_ENV_V1)
     native_build_env_restore_v1("SIMPLE_MIR_SHARD_LINK", old_mir_link)
     native_build_env_restore_v1("SIMPLE_MIR_SHARD_EXPORT_DIR", old_mir_export_dir)
     val strict_no_stub = (env_get("SIMPLE_NO_STUB_FALLBACK") ?? "") == "1"
@@ -4423,6 +4513,10 @@ struct NativeFileUnitProcessInvokerV1:
 
 impl CompileInvoker for NativeFileUnitProcessInvokerV1:
     fn run_unit(hir_owner: text, mir_owner: text) -> i64:
+        if not native_build_file_pool_issue_unit_v1(self.hir_queue, self.mir_queue,
+                env_get(NATIVE_FILE_WORKER_OWNER_ENV_V1) ?? "", hir_owner, mir_owner, self.batch):
+            eprint "error: per-file unit authority publication failed"
+            return 1
         val old_file_workers = native_build_env_saved_v1("SIMPLE_NATIVE_FILE_WORKERS")
         val unit_pool_workers = native_file_worker_plan_batch_v1("", self.spec, []).worker_count
         env_set(NATIVE_FILE_WORKER_UNIT_ENV_V1, "1")
