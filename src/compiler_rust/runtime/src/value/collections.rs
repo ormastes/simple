@@ -4993,9 +4993,57 @@ pub extern "C" fn rt_string_free(value: RuntimeValue) -> i64 {
 // Tuple SFFI functions
 // ============================================================================
 
+// `SIMPLE_TUPLE_NEW_CENSUS=1`: count `rt_tuple_new` calls and allocations by
+// arity and print them at exit (`[tuple-new-census] ...` on stderr). Off by
+// default: one cached flag read per call, no lock (atomic counters only).
+// Bug: doc/08_tracking/bug/unit_match_arm_allocates_tuple_2026-12-09.md.
+static TUPLE_NEW_CENSUS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static TUPLE_NEW_UNIT_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TUPLE_NEW_UNIT_ALLOCS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TUPLE_NEW_OTHER_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn tuple_new_census_enabled() -> bool {
+    *TUPLE_NEW_CENSUS.get_or_init(|| {
+        let enabled = std::env::var("SIMPLE_TUPLE_NEW_CENSUS").is_ok_and(|v| v == "1");
+        if enabled {
+            unsafe {
+                libc::atexit(tuple_new_census_report);
+            }
+        }
+        enabled
+    })
+}
+
+extern "C" fn tuple_new_census_report() {
+    use std::sync::atomic::Ordering::Relaxed;
+    eprintln!(
+        "[tuple-new-census] pid={} unit_calls={} unit_allocs={} other_calls={}",
+        std::process::id(),
+        TUPLE_NEW_UNIT_CALLS.load(Relaxed),
+        TUPLE_NEW_UNIT_ALLOCS.load(Relaxed),
+        TUPLE_NEW_OTHER_CALLS.load(Relaxed)
+    );
+}
+
+fn tuple_new_census_note(len: u64, allocated: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !tuple_new_census_enabled() {
+        return;
+    }
+    if len == 0 {
+        TUPLE_NEW_UNIT_CALLS.fetch_add(1, Relaxed);
+        if allocated {
+            TUPLE_NEW_UNIT_ALLOCS.fetch_add(1, Relaxed);
+        }
+    } else {
+        TUPLE_NEW_OTHER_CALLS.fetch_add(1, Relaxed);
+    }
+}
+
 /// Allocate a new tuple with the given length
 #[no_mangle]
 pub extern "C" fn rt_tuple_new(len: u64) -> RuntimeValue {
+    tuple_new_census_note(len, true);
     let size = std::mem::size_of::<RuntimeTuple>() + len as usize * std::mem::size_of::<RuntimeValue>();
     let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
 
