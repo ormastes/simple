@@ -21,3 +21,5 @@ passes seed, stale warm refusal, and explicit cold admission against the same
 cache. The cold step verifies the new frozen source, empty warm compatibility
 markers, an unchanged prior graph pointer, and clearing of pending authority
 when a later warm retry fails.
+
+The child-side scenario validates the exact inherited package index digest and compatibility markers without republishing CURRENT. A wrong digest or producer and missing rebuild marker fail closed. Explicit pending cold rebuild is accepted only for the validated stale-graph transition with empty active binding and compatibility markers; pending without cold authorization is refused.
