@@ -184,21 +184,19 @@ fn _narrowable_symbol_id(e: HirExpr) -> i64:
         case NamedVar(symbol, _): symbol.id
         case _: -1
 
-fn _nil_compare_symbol_id(left: HirExpr, right: HirExpr) -> i64:
-    """Symbol id of `x` in `x <op> nil` or `nil <op> x`, else -1."""
-    match right.kind:
-        case NilLit: return _narrowable_symbol_id(left)
-        case _: pass
-    match left.kind:
-        case NilLit: _narrowable_symbol_id(right)
-        case _: -1
-
 fn _analyze_neq(left: HirExpr, right: HirExpr, span: Span, type_lookup: fn(i64) -> HirType?) -> [NarrowingFact]:
-    """Analyze x != nil or nil != x for narrowing."""
-    val sym_id = _nil_compare_symbol_id(left, right)
-    if sym_id < 0:
-        return []
-    _make_nil_check_fact(sym_id, span, false, type_lookup)
+    """Analyze x != nil or nil != x for narrowing.
+
+    Only a `Var` operand narrows; the lowered `NamedVar` spelling is left
+    unnarrowed on purpose: in compiled Simple `None == nil` is false, so a
+    nil comparison is not a presence guard for a None-producing value. Use
+    `x.?` / `x.is_none()` / `x.is_some()` (owner rule: never widen nil)."""
+    match (left.kind, right.kind):
+        case (Var(symbol), NilLit):
+            _make_nil_check_fact(symbol.id, span, false, type_lookup)
+        case (NilLit, Var(symbol)):
+            _make_nil_check_fact(symbol.id, span, false, type_lookup)
+        case _: []
 
 fn _analyze_eq(left: HirExpr, right: HirExpr, span: Span, type_lookup: fn(i64) -> HirType?) -> [NarrowingFact]:
     """Analyze x == nil or nil == x for narrowing.
@@ -207,10 +205,12 @@ fn _analyze_eq(left: HirExpr, right: HirExpr, span: Span, type_lookup: fn(i64) -
     The interesting narrowing happens in the else-branch (via negation).
     We store a NilCheck(negated: true) fact which negate_facts will flip.
     """
-    val sym_id = _nil_compare_symbol_id(left, right)
-    if sym_id < 0:
-        return []
-    _make_nil_check_fact(sym_id, span, true, type_lookup)
+    match (left.kind, right.kind):
+        case (Var(symbol), NilLit):
+            _make_nil_check_fact(symbol.id, span, true, type_lookup)
+        case (NilLit, Var(symbol)):
+            _make_nil_check_fact(symbol.id, span, true, type_lookup)
+        case _: []
 
 fn _analyze_option_probe_call(receiver: HirExpr, method: text, arg_count: i64, span: Span, type_lookup: fn(i64) -> HirType?) -> [NarrowingFact]:
     """Analyze `x.is_none()` / `x.is_some()` for narrowing (Option probes).
@@ -420,16 +420,18 @@ pub fn negate_facts(facts: [NarrowingFact]) -> [NarrowingFact]:
 
 fn _negate_condition_facts(facts: [NarrowingFact]) -> [NarrowingFact]:
     """Facts for `not cond`. Like negate_facts, except a presence fact
-    (`x != nil`, `x.?`, truthiness) becomes the "x is nil" fact
+    (`x.?`, truthiness) becomes the "x is absent" fact
     (NilCheck(negated: true), narrowed type = the original optional, so no
     narrowing in the then-branch) instead of being dropped. Negating that
     again yields `T`, so `if not x.?: return` narrows x for the rest of the
-    block, as `if x == nil: return` and `if x.is_none(): return` already do.
+    block, as `if x.is_none(): return` already does.
     negate_facts itself is unchanged: else-branches still get no fact."""
     var result: [NarrowingFact] = []
     for fact in facts:
         val presence = match fact.condition:
-            case NilCheck(negated): not negated
+            # NilCheck(negated: false) is deliberately NOT a presence fact here:
+            # it also comes from a nil comparison, and `not (x != nil)` is not a
+            # guard for a None-producing value (None == nil is false).
             case ExistsCheck: true
             case Truthiness: true
             case _: false

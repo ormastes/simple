@@ -239,19 +239,24 @@ Branch `work/option-arg-check-20261208`. No Rust seed change.
   error as a plain mismatch, so Deny behaviour is unchanged.
 - **Narrowing fixes** (`src/compiler/35.semantics/narrowing.spl`). Two bugs
   made correct guarded code look unguarded:
-  1. `x.?`, `x != nil` and `x == nil` narrowed only `Var`, but HIR lowering
-     spells a named local as `NamedVar`. `is_some()`/`is_none()` already
-     accepted both.
+  1. `x.?` narrowed only `Var`, but HIR lowering spells a named local as
+     `NamedVar`. `is_some()`/`is_none()` already accepted both. `x == nil` /
+     `x != nil` deliberately stay `Var`-only and give a `NamedVar` local NO
+     narrowing: in compiled Simple `None == nil` is false, so a nil
+     comparison is not a presence guard (owner rule: never widen nil).
+     `if v == nil: return; f(v)` is therefore still reported (spec case).
   2. `not <presence fact>` negated through `negate_facts`, which drops a
      presence fact. A second negation then had nothing to restore, so
      `if not x.?: return` never narrowed `x` afterwards. `not` now yields the
      "x is nil" fact (`NilCheck(negated: true)`, no narrowing), and negating
      that gives `T`. `negate_facts` itself is unchanged, so else-branches
-     still get no fact.
+     still get no fact. Only `x.?` and truthiness facts take this path;
+     `not (x != nil)` gives no narrowing.
 - **Specs** (red then green, seed `bin/local/simple` running the worktree's
   pure-Simple source):
   - `test/01_unit/compiler/type_infer/option_arg_into_plain_param_receipt_spec.spl`:
-    20 examples; 8 red on base, 20/20 green.
+    20 examples; 8 red on base, 20/20 green (the `== nil` early-return
+    case is reported).
   - `test/01_unit/compiler/semantics/narrowing_spec.spl`: 5 new examples;
     4 red on base, 41/41 green.
 

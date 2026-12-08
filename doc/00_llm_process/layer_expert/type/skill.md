@@ -31,8 +31,9 @@ Maintain process knowledge for the `type` layer: owned source, architecture link
   Promotion to a hard error waits on a cross-module census; see
   `doc/08_tracking/bug/seed_interp_glob_evicts_selective_import_and_option_arg_unchecked_2026-12-08.md`.
 - **Narrowing traps** (`src/compiler/35.semantics/narrowing.spl`). HIR spells
-  a named local as `NamedVar`, so every condition analyser must accept it as
-  well as `Var`. `negate_facts` drops presence facts by design (the else
+  a named local as `NamedVar`; `x.?`, `is_some()` and `is_none()` accept it.
+  `x == nil` / `x != nil` must NOT narrow it: `None == nil` is false in
+  compiled Simple, so a nil comparison is no presence guard (never widen nil). `negate_facts` drops presence facts by design (the else
   branch learns nothing), so a `not` condition goes through
   `_negate_condition_facts`. That keeps the "x is nil" fact, which lets
   `if not x.?: return` narrow `x` afterwards.
