@@ -5,9 +5,11 @@ publication authority. Completion plan A10 selects separate frozen outbox,
 durable queue, guarded remote transport and landing/import boundaries.
 
 The gateway publish owner validates the exact envelope, original request-bound
-durable intent and repository/principal grant before exposing a local prepared
-identity. Scoped blob presence alone cannot create a preparation. Receipt
-repair is allowed only for an existing intent.
+gateway-purpose preparation marker, durable intent and repository/principal grant before exposing a local prepared
+identity. Scoped blob presence or a generic draft intent alone cannot create a preparation.
+Receipt repair requires the existing intent and gateway-purpose marker. Legacy
+direct-publisher receipts remain compatible; migration into the queue requires
+a fresh authorized base observation and candidate verification.
 `gateway_publish_queue_v1` owns bounded scheduling state and deterministic
 fenced transitions. `gateway_publish_queue_store_v1` persists canonical SDN
 through `db/local_store` on a dedicated channel; it never invokes a provider

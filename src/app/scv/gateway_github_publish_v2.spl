@@ -8,7 +8,8 @@ use app.scv.db.git_candidate.{DbGitCandidateFile, DbGitCandidateRequest,
 use app.scv.db.settlement_journal_codec.{db_settlement_files_bytes}
 use app.scv.gateway_draft_store_v1.{ScvDraftBlobAdmittedScopeV1,
     ScvDraftBlobRequestV1, ScvDraftBlobReceiptV1, scv_draft_blob_put_v1,
-    scv_draft_blob_get_v1, scv_draft_blob_reaffirm_request_v1}
+    scv_draft_blob_get_v1, scv_draft_blob_reaffirm_request_v1,
+    scv_draft_blob_mark_gateway_prepared_v1, scv_draft_blob_reaffirm_gateway_prepared_v1}
 use app.scv.gateway_github_v1.{ScvGithubRepositoryV1, ScvGithubReadPolicyV1,
     ScvGithubReadKindV1, ScvGithubReadRequestV1, ScvGithubReadResultV1,
     scv_gateway_github_read_live_v1, scv_gateway_github_result_validate_v1,
@@ -280,6 +281,11 @@ pub fn scv_gateway_github_publish_candidate_restore_v2(policy: ScvGatewayGithubP
 pub fn scv_gateway_github_publish_outbox_identity_v2(policy: ScvGatewayGithubPublishPolicyV2,
         scope: ScvDraftBlobAdmittedScopeV1, request: ScvGatewayGithubPublishRequestV2,
         expected_content_sha256: text) -> Result<ScvGatewayGithubPublishResultV2, text>:
+    _scv_gh_publish_outbox_identity_v2(policy, scope, request, expected_content_sha256, true)
+
+fn _scv_gh_publish_outbox_identity_v2(policy: ScvGatewayGithubPublishPolicyV2,
+        scope: ScvDraftBlobAdmittedScopeV1, request: ScvGatewayGithubPublishRequestV2,
+        expected_content_sha256: text, require_gateway_marker: bool) -> Result<ScvGatewayGithubPublishResultV2, text>:
     _scv_gh_publish_scope_v2(policy, scope, request, true)?
     if not policy.allow_topic_publish: return Err("SCV_GH_PUBLISH_TOPIC_PUBLISH_DENIED")
     scv_gateway_github_publish_policy_validate_v2(policy)?
@@ -291,7 +297,18 @@ pub fn scv_gateway_github_publish_outbox_identity_v2(policy: ScvGatewayGithubPub
     # preparation receipt. This result is local, not an upstream observation.
     val saved = scv_draft_blob_get_v1(policy.outbox_root, scope, digest)?
     if saved != envelope: return Err("SCV_GH_PUBLISH_OUTBOX_IDENTITY")
-    _scv_gh_publish_save_v2(policy, scope, request, envelope, digest, true)?
+    if require_gateway_marker:
+        val blob = ScvDraftBlobRequestV1(repository_id: scope.repository_id, principal_id: scope.principal_id,
+            request_id: request.request_id, content_sha256: digest, bytes: envelope)
+        match scv_draft_blob_reaffirm_gateway_prepared_v1(policy.outbox_root, scope, blob):
+            case Ok(_): pass
+            case Err(reason):
+                if reason == "SCV_DRAFT_BLOB_GATEWAY_PREPARED_MISSING":
+                    return Err("SCV_GH_PUBLISH_PREPARATION_MISSING")
+                return Err("SCV_GH_PUBLISH_DURABILITY")
+    else:
+        # Existing direct topic callers retain legacy receipt compatibility.
+        _scv_gh_publish_save_v2(policy, scope, request, envelope, digest, true)?
     Ok(_scv_gh_publish_result_v2("export_prepared", policy, scope, request, digest))
 
 pub fn scv_gateway_github_publish_candidate_for_outbox_v2(policy: ScvGatewayGithubPublishPolicyV2,
@@ -301,7 +318,7 @@ pub fn scv_gateway_github_publish_candidate_for_outbox_v2(policy: ScvGatewayGith
         lease_held: fn() -> bool) -> Result<DbGitPreparedCandidate, text>:
     # This is the only candidate acquisition seam for a downstream topic writer:
     # scope, byte identity and durable readback are established before Git fetch.
-    scv_gateway_github_publish_outbox_identity_v2(policy, scope, request, expected_content_sha256)?
+    _scv_gh_publish_outbox_identity_v2(policy, scope, request, expected_content_sha256, false)?
     _scv_gh_publish_candidate_v2(policy, request, lease_held)
 
 pub fn scv_gateway_github_publish_landing_candidate_v2(policy: ScvGatewayGithubPublishPolicyV2,
@@ -343,6 +360,16 @@ pub fn scv_gateway_github_publish_prepare_v2(policy: ScvGatewayGithubPublishPoli
                 case Ok(_):
                     val existing = _scv_gh_publish_candidate_v2(policy, request, lease_held)?
                     db_git_candidate_cleanup(existing)?
+                    val blob = ScvDraftBlobRequestV1(repository_id: scope.repository_id, principal_id: scope.principal_id,
+                        request_id: request.request_id, content_sha256: digest, bytes: envelope)
+                    match scv_draft_blob_reaffirm_gateway_prepared_v1(policy.outbox_root, scope, blob):
+                        case Ok(_): pass
+                        case Err(reason):
+                            if reason != "SCV_DRAFT_BLOB_GATEWAY_PREPARED_MISSING": return Err("SCV_GH_PUBLISH_DURABILITY")
+                            # Historical receipts remain valid on the direct
+                            # route. Queue migration requires a current base.
+                            if _scv_gh_publish_read_ref_v2(policy, request.base_ref, request.expected_base_head, read).is_ok():
+                                scv_draft_blob_mark_gateway_prepared_v1(policy.outbox_root, scope, blob)?
                     return Ok(_scv_gh_publish_result_v2("export_prepared", policy, scope, request, digest))
                 case Err(reason):
                     if reason != "SCV_GH_PUBLISH_PREPARE_INTENT_MISSING": return Err(reason)
@@ -359,6 +386,9 @@ pub fn scv_gateway_github_publish_prepare_v2(policy: ScvGatewayGithubPublishPoli
             cleaned?
             return Err(reason)
     cleaned?
+    val blob = ScvDraftBlobRequestV1(repository_id: scope.repository_id, principal_id: scope.principal_id,
+        request_id: request.request_id, content_sha256: digest, bytes: envelope)
+    scv_draft_blob_mark_gateway_prepared_v1(policy.outbox_root, scope, blob)?
     Ok(_scv_gh_publish_result_v2("export_prepared", policy, scope, request, digest))
 
 pub fn scv_gateway_github_publish_reconcile_v2(policy: ScvGatewayGithubPublishPolicyV2,
