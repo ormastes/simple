@@ -346,7 +346,8 @@ entry per owned object and never dropped freed ones either.
   it grows; it reads the registry only, never the object, and grows anyway
   unless half the list was stale.
 - Red first: Rust `session_keeps_no_entry_for_a_freed_object` gave 4097
-  entries against 1 on the tip (the helper counted `objects.len()`, the
+  entries against 1 on the tip, reproduced in a detached worktree at
+  `5af46195328` with the helper counting `objects.len()`, the
   structure the fix removes). C `rt_session_heap_selfcheck` (f) FAILs on the
   tip and passes 60/60 with the fix.
 
@@ -376,6 +377,7 @@ Before/after, full CLI shard 0, alternated base1, fix1, fix2, base2, RSS MiB:
 | `loop:done` | 2421 | 2223 | 2352 | 2429 |
 | `registry:freeze:done` | 4082 | 3987 | 4022 | 4100 |
 | `registry:done` | 3269 | 3173 | 3201 | 3289 |
+| `fact_snapshots:done` | 3267 | 3168 | 3196 | 3318 |
 | `parse:returned` | 3267 | 3168 | 3196 | 3318 |
 | growth (gate) | 1938 | 1866 | 1894 | 1976 |
 
