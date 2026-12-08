@@ -1,0 +1,93 @@
+# @cover src/app/ui/chrome_showcase/pixel_diff.spl 80%
+# @cover src/lib/common/image/ppm_decode.spl 80%
+# @tag: unit, ui, pixel_diff, ppm
+"""Regression specs for fast interpreter-mode row/block diffing and P6 PPM decoding.
+
+Verifies that:
+- `diff_argb` row/block skipping matches scalar `argb_channel_max_delta` pixel-for-pixel
+  on identical rows, repeated differing rows, flat blocks, and mixed sub-blocks.
+- `decode_ppm_to_argb` row/block P6 maxval=255 path round-trips `encode_ppm_p6`
+  pixel-for-pixel across flat rows, repeated rows, flat blocks, and mixed pixels.
+"""
+
+use std.spec.{describe, it, expect}
+use app.ui.chrome_showcase.pixel_diff.{diff_argb, TOLERANCE}
+use common.image.ppm_decode.{encode_ppm_p6, decode_ppm_to_argb}
+use common.ui.pixel_diff_core.{argb_channel_max_delta}
+
+fn _scalar_diff_oracle(a: [u32], b: [u32]) -> (i64, i32):
+    var mismatch: i64 = 0
+    var max_delta: i32 = 0
+    var i: i64 = 0
+    while i < a.len():
+        val d = argb_channel_max_delta(a[i], b[i])
+        if d > max_delta:
+            max_delta = d
+        if d > TOLERANCE:
+            mismatch = mismatch + 1
+        i = i + 1
+    (mismatch, max_delta)
+
+describe "pixel_diff fast row/block path":
+    it "matches scalar oracle on identical, flat-block, repeated-row, and mixed regions":
+        val w: i32 = 160
+        val h: i32 = 16
+        val n: i64 = (w as i64) * (h as i64)
+        var a: [u32] = [0xFFF8F8F8u32; n]
+        var b: [u32] = [0xFFF8F8F8u32; n]
+        # Rows 2..4: identical differing flat blocks in columns 0..64 (delta = 10 > TOLERANCE)
+        var y: i64 = 2
+        while y < 5:
+            var x: i64 = 0
+            while x < 64:
+                b[y * (w as i64) + x] = 0xFFEEF8F8u32
+                x = x + 1
+            # Mixed sub-block at columns 70..90: one within TOLERANCE (5), one outside (25)
+            a[y * (w as i64) + 72] = 0xFF102030u32
+            b[y * (w as i64) + 72] = 0xFF152030u32
+            a[y * (w as i64) + 85] = 0xFF102030u32
+            b[y * (w as i64) + 85] = 0xFF292030u32
+            y = y + 1
+        val got = diff_argb(a, w, h, b, w, h)
+        val (exp_mm, exp_md) = _scalar_diff_oracle(a, b)
+        expect(got.ok).to_equal(true)
+        expect(got.pixels).to_equal(n)
+        expect(got.mismatch).to_equal(exp_mm)
+        expect(got.max_delta).to_equal(exp_md)
+        expect(got.mismatch).to_equal(3 * 65)
+        expect(got.max_delta).to_equal(25)
+
+    it "rejects dimension mismatches and truncated buffers":
+        val a: [u32] = [0xFF000000u32; 64]
+        val b: [u32] = [0xFF000000u32; 64]
+        expect(diff_argb(a, 8, 8, b, 16, 4).ok).to_equal(false)
+        expect(diff_argb(a, 16, 16, b, 16, 16).ok).to_equal(false)
+
+describe "decode_ppm_to_argb row/block path":
+    it "round-trips P6 PPM with flat rows, repeated rows, flat blocks, and mixed pixels":
+        val w: u32 = 128u32
+        val h: u32 = 16u32
+        val n: i64 = 128 * 16
+        var px: [u32] = [0xFFFFFFFFu32; n]
+        # Rows 2..4: repeated mixed + flat gray block
+        var y: i64 = 2
+        while y < 5:
+            var x: i64 = 0
+            while x < 64:
+                px[y * 128 + x] = 0xFFCCCCCCu32
+                x = x + 1
+            px[y * 128 + 70] = 0xFF123456u32
+            px[y * 128 + 95] = 0xFFABCDEFu32
+            y = y + 1
+        # Row 10: solid mid-gray flat row
+        var gx: i64 = 0
+        while gx < 128:
+            px[10 * 128 + gx] = 0xFF404040u32
+            gx = gx + 1
+        val encoded = encode_ppm_p6(w, h, px)
+        val decoded = decode_ppm_to_argb(encoded)
+        expect(decoded.is_ok()).to_equal(true)
+        val img = decoded.unwrap()
+        expect(img.width).to_equal(128)
+        expect(img.height).to_equal(16)
+        expect(img.pixels == px).to_equal(true)
