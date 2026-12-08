@@ -2,7 +2,7 @@
 
 - **Bug ID:** `text_index_char_compiler_codegen_switch_held_2026-11-03`
 - **Severity:** `P1`
-- **Status:** `fix-implemented-verification-pending` (staging, HIR diagnostics, lexer migration, and `MirTypeKind.Char` lowering readiness verified; final `50.mir` `Opaque("str")` -> `Char` switch intentionally held pending Stage 3 completion)
+- **Status:** `wait-verify` (2026-12-08 ARM64: `text_index_char_switch_readiness_spec.spl` 6/6, `text_index_ruby_semantics_spec.spl` 13/13, `char_int_context_spec.spl` 16/16 PASS; final `50.mir` `Opaque("str")` -> `Char` switch and `eval_builtins.spl:54,63` intentionally held pending Stage 3 completion)
 - **Related ADR / Siblings:** `doc/04_architecture/adr/ADR-005-text-index-yields-char.md`, `doc/08_tracking/bug/char_literal_lexer_switch_staged_2026-11-03.md`, `doc/08_tracking/bug/db/text_index_char_int_context_warning_to_error_2026-11-03.sdn`
 
 ## Current Implementation Audit (`origin/release/1.0.0`, 2026-11-26)

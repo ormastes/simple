@@ -1,5 +1,7 @@
 # Process session inspection failures reported as complete enumeration
 
+Status: wait-verify (2026-12-08 ARM64: `process_owned_child_selfcheck.c` 0 failures and `process_enumeration_failure_selfcheck.c` 0 failures; gated on macOS/FreeBSD native verification and Simple-wrapper spec)
+
 Linux session enumeration skipped every failed `getsid` and treated any `readdir` NULL as end of directory. macOS also skipped all failed `getsid` calls. Consequently permission or I/O errors could produce a successful empty/member count even though inspection was incomplete. Only ESRCH means an entry vanished benignly.
 
 The enumerator now propagates all other inspection errors; Linux resets/checks errno around every readdir. A separate physical API, `rt_process_owned_child_state`, observes WNOWAIT child status and returns negative ECHILD for a nonchild or reaped child. It never substitutes numeric-PID liveness. The legacy is_running API is unchanged. This new API supplies an ownership observation; it does not promise that a session has no escaped descendants or authorize post-reap signalling.

@@ -1,6 +1,6 @@
 # Interpreter byte-to-text adapter checked API mismatch
 
-Status: production correction independently landed; canonical bootstrap and additional regression verification pending. No executable PASS or admission claimed.
+Status: wait-verify — production correction independently landed and ARM64 interpreter specs (`interpreter_binop_bitwise_spec.spl` 11/11, `bytes_to_text_checked_spec.spl` 5/5) PASS; canonical Stage-2/3/4 bootstrap verification pending. No native bootstrap admission claimed.
 
 Frozen554c4e50 MSVC compilation reported SPL-PAT-001 at interpreter_run_abi.spl:185: Some expects Option but deprecated bytes_to_text returns text (artifact15446670356 stage2-native-build.log; compiled1707/reused0/failed1 before link). The documented checked external_text API returns Result<Text, CodecError>. Release commit4a68535eee8e3a6442192db9d30d399d58898a47 independently corrected the import/call and Ok/Err patterns while preserving compact grammar and Nil on decode error.
 

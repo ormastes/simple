@@ -1,6 +1,6 @@
 # Detached expression attributes survive a store take
 
-Status: implementation prepared; verification pending.
+Status: FIXED (2026-12-08 ARM64: `expr_store_state_take_install_spec.spl` 2/2 PASS, `expr_attr_switch_spec.spl` 23/23 PASS, `node_lifetime_v1_spec.spl` 22/22 PASS).
 Canonical ID: `node_attr_expr_take_reuses_detached_values_2026_11_14`.
 
 Source review of release `9a1efcc9940513b63fb7140483a4d5d27a1d9449`

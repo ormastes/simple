@@ -1,5 +1,7 @@
 # VirtIO split ring corrupts neighboring fields and reuses live descriptors
 
+Status: wait-verify (2026-12-08 ARM64: `virtio_split_ring_spec.spl` 10/10 PASS; native-build/run of `native_memory.spl` and QEMU/device evidence pending)
+
 Priority: P1. Source fix implemented; runtime verification pending.
 
 Owner: `src/os/drivers/virtio/virtio_common.spl`, `Virtqueue`.
