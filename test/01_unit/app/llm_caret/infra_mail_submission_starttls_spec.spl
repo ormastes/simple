@@ -1,0 +1,103 @@
+"""
+## Purpose and audience
+SMTP submission on port 587 for the LLM Caret `mail_send` tool: the client
+must upgrade the plaintext socket with STARTTLS before it authenticates.
+Audience: the operator who points `[mail] smtp_port: 587` at a submission
+server and must be able to trust that the account password never crosses
+the network in cleartext.
+
+## Operator workflow
+`mail_send` connects, reads the 220 greeting, then drives the submission
+state machine: EHLO, STARTTLS, wait for 220, upgrade the live socket to TLS,
+EHLO again over TLS, and only then AUTH PLAIN.
+
+## Compatibility and limitations
+Driven here with scripted server transcripts at the protocol seam: no
+network, no TLS server, no mail is sent. The fake transport reports the TLS
+upgrade outcome. IMAP STARTTLS on 143 is out of scope.
+
+## Verification guidance and troubleshooting
+Each scenario reads the command trace the client produced. A trace that
+contains an `AUTH` line without a preceding `<tls-upgrade>` marker means
+credentials would have been sent in cleartext.
+"""
+# Lifecycle: doc/01_research/domain/sspec_documentization_maintenance.md ;
+# doc/03_plan/sspec_modernization_plan.md ;
+# doc/04_architecture/sspec_documentization_maintenance.md ;
+# doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+
+use std.spec.step
+
+use std.spec.*
+use app.llm_caret.infra_mail_starttls.{
+    SMTP_SUBMIT_TLS_UPGRADE, smtp_submit_run_script
+}
+
+val AUTH_WIRE = "AUTH PLAIN AGNhcmV0QGV4YW1wbGUudGVzdABodW50ZXIy\r\n"
+
+fn ehlo_with_starttls() -> [text]:
+    ["250-submit.example.test Hello", "250-STARTTLS", "250-AUTH PLAIN LOGIN", "250 SIZE 10485760"]
+
+fn ehlo_without_starttls() -> [text]:
+    ["250-submit.example.test Hello", "250-AUTH PLAIN LOGIN", "250 SIZE 10485760"]
+
+fn ehlo_over_tls() -> [text]:
+    ["250-submit.example.test Hello", "250-AUTH PLAIN LOGIN", "250 SIZE 10485760"]
+
+fn auth_lines(trace: [text]) -> i64:
+    var n = 0
+    for line in trace:
+        if line.starts_with("AUTH"):
+            n = n + 1
+    n
+
+# @manual_section: smtp-submission-starttls
+describe "SMTP submission on 587 upgrades to TLS before authenticating":
+    it "authenticates only after EHLO, STARTTLS, the TLS upgrade and a second EHLO":
+        # @req REQ-MAIL-010
+        # @capture(protocol_json): client command trace for a STARTTLS-capable submission server
+        step("Script a server that advertises STARTTLS, answers 220, then accepts EHLO and AUTH over TLS")
+        val st = smtp_submit_run_script("localhost", AUTH_WIRE,
+            [ehlo_with_starttls(), ["220 2.0.0 Ready to start TLS"], ehlo_over_tls(), ["235 2.7.0 Authentication successful"]], true)
+        step("Confirm the submission completed without error")
+        expect(st.error).to_equal("")
+        expect(st.done).to_equal(true)
+        step("Confirm the wire order is EHLO, STARTTLS, upgrade, EHLO, AUTH")
+        expect(st.trace).to_equal(["EHLO localhost\r\n", "STARTTLS\r\n", SMTP_SUBMIT_TLS_UPGRADE, "EHLO localhost\r\n", AUTH_WIRE])
+
+    it "returns an error and never sends AUTH when the server does not advertise STARTTLS":
+        # @req REQ-MAIL-011
+        # @capture(protocol_json): client command trace against a server without STARTTLS
+        step("Script a server whose EHLO reply lists AUTH but not STARTTLS")
+        val st = smtp_submit_run_script("localhost", AUTH_WIRE,
+            [ehlo_without_starttls(), ["235 2.7.0 Authentication successful"]], true)
+        step("Confirm the client stops with a STARTTLS error instead of downgrading")
+        expect(st.done).to_equal(true)
+        expect(st.error).to_contain("does not advertise STARTTLS")
+        step("Confirm only EHLO left the client: no STARTTLS, no upgrade, no AUTH")
+        expect(st.trace).to_equal(["EHLO localhost\r\n"])
+        expect(auth_lines(st.trace)).to_equal(0)  # oracle: credentials must never be sent in cleartext
+
+    it "returns an error and never sends AUTH when the STARTTLS reply is not 220":
+        # @req REQ-MAIL-012
+        # @capture(protocol_json): client command trace when STARTTLS is refused with 454
+        step("Script a server that advertises STARTTLS but answers 454 to it")
+        val st = smtp_submit_run_script("localhost", AUTH_WIRE,
+            [ehlo_with_starttls(), ["454 4.7.0 TLS not available due to temporary reason"], ["235 2.7.0 Authentication successful"]], true)
+        step("Confirm the refusal is reported with the server code")
+        expect(st.error).to_contain("STARTTLS refused (454)")
+        step("Confirm no upgrade happened and AUTH was never sent")
+        expect(st.trace).to_equal(["EHLO localhost\r\n", "STARTTLS\r\n"])
+        expect(auth_lines(st.trace)).to_equal(0)  # oracle: credentials must never be sent in cleartext
+
+    it "returns an error and never sends AUTH when the TLS handshake itself fails":
+        # @req REQ-MAIL-013
+        # @capture(protocol_json): client command trace when the in-place TLS upgrade fails
+        step("Script a server that answers 220 to STARTTLS, and a transport whose handshake fails")
+        val st = smtp_submit_run_script("localhost", AUTH_WIRE,
+            [ehlo_with_starttls(), ["220 2.0.0 Ready to start TLS"], ehlo_over_tls(), ["235 2.7.0 Authentication successful"]], false)
+        step("Confirm the upgrade failure is the reported error")
+        expect(st.error).to_contain("TLS upgrade failed")
+        step("Confirm nothing was sent after the failed upgrade")
+        expect(st.trace).to_equal(["EHLO localhost\r\n", "STARTTLS\r\n"])
+        expect(auth_lines(st.trace)).to_equal(0)  # oracle: credentials must never be sent in cleartext
