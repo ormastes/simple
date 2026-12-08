@@ -777,16 +777,12 @@ impl CompilerPipeline {
         })
     }
 
-    /// Run `f` with MIR lowering set to `target`'s runtime ABI, then restore it.
-    /// Freestanding and WASM runtimes do not define the `[i64]` word lane, and a
-    /// FAM target's push returns the possibly realloc-moved header, which
-    /// codegen already declares (`runtime_sffi::runtime_funcs_for_target`), so
-    /// MIR must capture it too (todo 901).
+    /// Run `f` with MIR lowering set to `target`'s runtime ABI
+    /// (`mir::target_lowering_abi`), then restore it.
     fn with_target_lowering_abi<R>(&mut self, target: Target, f: impl FnOnce(&mut Self) -> R) -> R {
         let previous_lane = self.signed_word_lane;
         let previous_push = self.array_push_returns_header;
-        self.signed_word_lane = !target.is_baremetal() && !target.is_wasm();
-        self.array_push_returns_header = target.array_push_returns_header();
+        (self.signed_word_lane, self.array_push_returns_header) = crate::mir::target_lowering_abi(&target);
         let result = f(self);
         self.signed_word_lane = previous_lane;
         self.array_push_returns_header = previous_push;
@@ -1157,9 +1153,10 @@ impl CompilerPipeline {
             let hir = lowerer
                 .lower_module(&ast_module)
                 .map_err(|e| crate::error::factory::hir_lowering_failed(&e))?;
+            let (signed_word_lane, array_push_returns_header) = crate::mir::target_lowering_abi(&target);
             crate::mir::MirLowerer::new()
-                .with_signed_word_lane(!target.is_baremetal() && !target.is_wasm())
-                .with_array_push_returns_header(target.array_push_returns_header())
+                .with_signed_word_lane(signed_word_lane)
+                .with_array_push_returns_header(array_push_returns_header)
                 .with_refined_types(&hir.refined_types)
                 .with_type_registry(&hir.types)
                 .with_trait_infos(&hir.trait_infos)

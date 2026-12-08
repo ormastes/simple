@@ -74,17 +74,15 @@ pub fn compile_to_native_binary(
     builder.build()
 }
 
-/// Lower for `target`'s runtime ABI. Freestanding and WASM runtimes do not
-/// define the `[i64]` word lane, and a FAM target's push returns the possibly
-/// realloc-moved header that codegen already declares
-/// (`runtime_sffi::runtime_funcs_for_target`), so MIR must capture it (todo 901).
+/// Lower for `target`'s runtime ABI (`mir::target_lowering_abi`).
 fn lower_for_target(
     hir_module: &crate::hir::HirModule,
     target: &simple_common::target::Target,
 ) -> crate::mir::MirLowerResult<crate::mir::MirModule> {
+    let (signed_word_lane, array_push_returns_header) = crate::mir::target_lowering_abi(target);
     crate::mir::MirLowerer::new()
-        .with_signed_word_lane(!target.is_baremetal() && !target.is_wasm())
-        .with_array_push_returns_header(target.array_push_returns_header())
+        .with_signed_word_lane(signed_word_lane)
+        .with_array_push_returns_header(array_push_returns_header)
         .with_refined_types(&hir_module.refined_types)
         .with_type_registry(&hir_module.types)
         .with_trait_infos(&hir_module.trait_infos)
