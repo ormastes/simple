@@ -43,8 +43,11 @@ executable code sections. When bytes differ, exclude only known-width
 x86_64 relocation fields located within the archive function extent, and
 compare every remaining byte. Keep both original and unmasked SHA-256
 digests, counts, and the actual object/source-name candidate. A differing
-unmasked byte is not admitted as a match. Neither matching nor differing
-code proves a unique link origin without the link input/relocation record.
+unmasked byte is not admitted as a match. Relocation targets and addends
+are not compared: 23 positive candidates have four or fewer unmasked bytes,
+so a masked-byte match alone can be weak evidence. Neither matching nor
+differing bytes proves semantic equivalence or a unique link origin without
+the link input/relocation record.
 
 | Comparison outcome | All 290 candidates | Non-`rt_` candidates |
 |---|---:|---:|
@@ -54,7 +57,7 @@ code proves a unique link origin without the link input/relocation record.
 | Size/identity not eligible for comparison | 2 | 0 |
 | Total | 290 | 67 |
 
-This finds 65 non-`rt_` code-equivalent candidates for C migration review
+This finds 65 non-`rt_` candidates with exact bytes or equality outside relocation fields for C migration review
 that an `rt_` name-only inventory would miss. The two differing non-`rt_`
 candidates remain unresolved, not excluded as dead or foreign. Archive
 member basenames are joined to unique tracked C basenames at the pinned
@@ -63,7 +66,7 @@ build manifest. An archive member can be unused, duplicate or replaced
 by another definition with identical bytes.
 
 GNU `addr2line` returns 65 named file **hints** among the 2,330 `rt_` code
-rows in both independent address orderings, but no source line. LLVM
+rows in both the rt-only and full-code scans, but no source line. LLVM
 `llvm-addr2line` returns no resolved `rt_` source line. The GNU full-code
 scan also reports malformed DWARF line-table warnings. No source origin
 is admitted on this evidence, including for `runtime_native.c`, which
