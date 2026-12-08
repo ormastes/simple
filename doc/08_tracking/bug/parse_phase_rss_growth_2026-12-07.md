@@ -900,8 +900,11 @@ bool; the loop's disassembly then has no allocator call.
 Measured on full-CLI shard 0, seed `c688899df5f4d1b1`, one rebuilt
 `libsimple_native_all.a` for both sides, stage2 from `6c1f3b09299` + #15422
 (the seed cannot build the release tip: 3 frontend failures on base), entry
-`src/app/cli/main.spl`, pin `5af46195328`; order B35 F35 F40 B40 B35 F35 F40
-B40 alternated. MiB, RSS / `[heap]` Rss at `parse:done`:
+`src/app/cli/main.spl`, pin `5af46195328`. Counted runs, in order: B35, then
+B40 F40 F35 B35 B40 F40 (one F35, two of each other cell). Every fix run used
+the corrected-loop stage2 (`8e7c955a`); two earlier fix runs, at 35 and 40
+characters, used the `case _: ()` stage2 (`6f58d003`) and are not in the
+table. MiB, RSS / `[heap]` Rss at `parse:done`:
 
 | checkout | base | fix | change |
 |---|---|---|---|
@@ -911,6 +914,31 @@ B40 alternated. MiB, RSS / `[heap]` Rss at `parse:done`:
 At `registry:done` the 40-char drop is the same (1587 -> 1390). The fix at 40
 characters reads below base at 35. Freeze wall time unchanged (44-54 s both
 sides). Saving is about half the ~420 MiB upper bound above.
+
+Post-merge review follow-up (2026-12-09):
+
+- The loop freed a `FreshTexts` list before its shell, then ignored a refused
+  shell free. On the C runtime, with no session live and the scope paused,
+  `rt_enum_new` interns the shell, so `rt_enum_box_free` refuses it (0) and
+  the shell outlived a freed list. A later list at the recycled address got
+  that shell back, which an open share window had already committed, so the
+  new list was not walked. The loop now frees the shell first and frees the
+  list only when the result is exactly 1 (the bootstrap weak stub returns 3).
+  A live build session (production) and the Rust runtime (never interns) were
+  not affected. Pinned by section 7 of
+  `src/runtime/test/rt_enum_release_fresh_selfcheck.c` and the shape check in
+  `module_surface_promote_carrier_free_spec.spl`.
+- The spec now checks that every `FreshTexts(` constructor wraps a `[` list
+  literal; a retained list tagged `FreshTexts` would be freed under its owner.
+- The Rust `rt_enum_box_free` erases with `unregister_heap_ptr_checked_typed`
+  (registration and header type checked under one shard lock).
+- Open: the frozen seed archive
+  (`src/compiler_rust/target/bootstrap/libsimple_native_all.a`, 2026-11-05)
+  and the deployed seed lack `rt_enum_box_free`. A stage2 link against them
+  fails, or with `SIMPLE_BOOTSTRAP=1` it gets a weak stub that returns 3 (no
+  shell or list is freed). Remedy: rebuild the provider with
+  `sh scripts/bootstrap/build-coherent-frozen-provider.shs <frozen-provider-dir>
+  <derived-provider-dir> <cargo-target-dir>`, or redeploy the seed.
 
 Byte identity, `native-build src/app/test_runner_new/main.spl` with the base
 and fix stage2: all 534 cached artifacts (273 objects, 261 SMF parts) have

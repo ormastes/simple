@@ -91,23 +91,31 @@ fn module_surface_root_carrier_free_boxes(roots: [ModuleSurfaceRoot]) -> i64:
     shells freed, or -1 where the runtime does not free.
 
     An index loop, not `for`: the walk must allocate nothing. A shell the
-    runtime refuses (a C-runtime interned box) is left as it was before."""
+    runtime refuses (a C-runtime interned box) is left as it was before,
+    and so is its FreshTexts list: the list is freed only after its shell
+    was (result exactly 1). Freeing it first left a refused, interned shell
+    pointing at a freed list; a later list at the recycled address got that
+    shell back from `rt_enum_new`, already committed in an open share
+    window, so the new list was not walked."""
     if not module_surface_root_carrier_free_supported():
         return -1
     var freed = 0
     var index = 0
     while index < roots.len():
         val root = roots[index]
-        # Both arms yield a bool: a `()` arm lowers to `rt_tuple_new(0)`, a
-        # session-owned allocation per root that cancels the shell it frees
+        # Every arm and branch yields an i64: a `()` value lowers to
+        # `rt_tuple_new(0)`, a session-owned allocation per root that cancels
+        # the shell it frees
         # (doc/08_tracking/bug/unit_match_arm_allocates_tuple_2026-12-09.md).
-        val _fresh_list_freed = match root:
+        val shell_freed = match root:
             case ModuleSurfaceRoot.FreshTexts(values):
-                rt_array_free(values)
-                true
+                val fresh_shell_freed = rt_enum_box_free(root)
+                if fresh_shell_freed == 1:
+                    rt_array_free(values)
+                fresh_shell_freed
             case _:
-                false
-        freed = freed + rt_enum_box_free(root)
+                rt_enum_box_free(root)
+        freed = freed + shell_freed
         index = index + 1
     freed
 
