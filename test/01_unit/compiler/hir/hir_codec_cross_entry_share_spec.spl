@@ -15,7 +15,8 @@ by a committed load join the table after promotion.
 The cases pin value semantics (re-encode is byte-identical, a decoded field
 equals the stored text) and the negative cases: an unarmed decode neither
 reads nor fills the table, a rejected decode adds nothing, arming is refused
-inside a scope and while a session heap is live, and short lines never join.
+inside a scope the loader does not own, the table is dropped when the
+build session changes, and short lines never join.
 The seed runner does not free scope-owned memory, so the native residency
 figures are in doc/08_tracking/bug/hir_cache_entry_text_outlives_decode_scope_2026-12-08.md.
 """
@@ -112,19 +113,30 @@ describe "HIR decode: cross-entry text sharing":
         expect(hir_decode_shared_texts_count_v1()).to_equal(size)
         expect(transient_array_scope_state_v1()).to_equal(0)
 
-    it "refuses to arm inside a scope and while a session heap is live":
-        step("Verify: the table is only filled from a scope the loader owns, never a session's")
+    it "refuses to arm inside a scope the loader does not own":
+        step("Verify: the table is only read and filled from a decode scope hir_cache_load opened")
         expect(transient_scope_begin()).to_equal(true)
         val in_scope = hir_decode_share_arm_v1()
         expect(hir_decode_share_commit_v1(false)).to_equal(true)
         expect(transient_scope_end()).to_equal(true)
         expect(in_scope).to_equal(false)
+
+    it "drops the table when the build session changes":
+        step("Verify: strings a session owned are never answered after that session ends")
+        val blob = hir_module_encode(lower_at("shared/cross_entry_share/session_bound_module.spl", "cross_entry_session"))
+        expect(load_like_cache(blob).is_some()).to_equal(true)
+        expect(hir_decode_shared_texts_count_v1() > 0).to_equal(true)
         val session = transient_session_heap_begin_v1()
-        val in_session = hir_decode_share_arm_v1()
-        val _commit = hir_decode_share_commit_v1(false)
         if session != 0u32:
+            expect(hir_decode_share_arm_v1()).to_equal(true)
+            val in_session = hir_decode_shared_texts_count_v1()
+            expect(hir_decode_share_commit_v1(false)).to_equal(true)
             expect(transient_session_heap_end_v1(session)).to_equal(true)
-            expect(in_session).to_equal(false)
+            expect(in_session).to_equal(0)
+            expect(hir_decode_share_arm_v1()).to_equal(true)
+            val after_session = hir_decode_shared_texts_count_v1()
+            expect(hir_decode_share_commit_v1(false)).to_equal(true)
+            expect(after_session).to_equal(0)
 
     it "never shares a short line across entries":
         step("Verify: scalars and short names stay per entry")

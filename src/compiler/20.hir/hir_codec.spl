@@ -37,7 +37,7 @@ use compiler.hir.generated.hir_codec.{hc_enc_hir_module, hc_dec_hir_module}
 use std.common.encoding.utf8.{text_byte_len}
 use std.common.crypto.sha256.{sha256_text}
 use std.env.{env_get}
-use std.nogc_sync_mut.sffi.transient.{transient_promote, transient_session_heap_live_v1}
+use std.nogc_sync_mut.sffi.transient.{transient_promote}
 use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
 
 # v8 uses typed dictionary key order and rejects v7 bucket-order records.
@@ -601,26 +601,38 @@ fn hir_decode_interned_texts() -> i64:
 # scope, arms a process-wide table before that scope: a decoded line equal to
 # a text an earlier COMMITTED load kept points at that string; after the hit
 # is promoted, the lines first seen by this load are promoted and join the
-# table. So the table only ever holds persistent strings. Texts are immutable
-# values: the decoded module is value-identical and re-encodes byte-for-byte.
+# table. So the table only ever holds strings that outlive the decode scope.
+# Texts are immutable values: the decoded module is value-identical and
+# re-encodes byte-for-byte.
 # - Lines shorter than HIR_DECODE_SHARE_MIN_BYTES_V1 stay per entry (scalars,
 #   sentinels and short names: little to gain, more table rows).
-# - Refused inside a scope (a HIR shard transaction or another owner's scope)
-#   and while a session heap is live: a session takes what a paused scope
-#   promotes and frees it at session end, which would leave the table
-#   pointing at freed strings.
+# - Refused inside a scope (a HIR shard transaction or another owner's scope).
+# - Tied to the build session heap (on by default, SIMPLE_BUILD_SESSION): with
+#   a live session the table, its promoted strings and the decoded modules
+#   that point at them are all session-owned and die together at session end.
+#   The table is dropped and recreated whenever the session id differs from
+#   the one it was built under, so it never answers with a string a previous
+#   session freed, nor fills a session's table with persistent strings.
 # - A rejected decode commits nothing; its lines die with the scope.
 # - Cost: every distinct long line the loads see stays resident once, used or
 #   not (46.8 MiB with headers over all 1,895 full-CLI entries, measured).
 # SIMPLE_HIR_DECODE_SHARE=0 turns it off (A/B switch), read once.
+@unsafe(reason: "observe the live build session id that owns the shared decode-text table", capabilities: [ffi])
+extern fn rt_session_heap_id() -> u32
+
 val HIR_DECODE_SHARE_MIN_BYTES_V1: i64 = 12
 var _hir_decode_share_ready: bool = false
 var _hir_decode_share_on: bool = false
 var _hir_decode_share_armed: bool = false
+var _hir_decode_share_session: u32 = 0u32
 var _hir_decode_shared_texts: Dict<text, text> = {}
 var _hir_decode_share_idle: [text] = []
 var _hir_decode_share_pending: [text] = []
 var _hir_decode_shared_hits: i64 = 0
+
+fn _hir_decode_share_session_id_v1() -> u32:
+    unsafe(capabilities: [ffi]):
+        rt_session_heap_id()
 
 # Process-lifetime count of decoded lines that reused a text from an earlier entry.
 fn hir_decode_shared_hits_v1() -> i64:
@@ -630,14 +642,17 @@ fn hir_decode_shared_texts_count_v1() -> i64:
     _hir_decode_shared_texts.len()
 
 # Arm sharing for the next decode. Call at scope state 0, right before opening
-# the decode scope the caller owns: the table and the idle list are created
-# here, outside every scope, so they are persistent. False when refused.
+# the decode scope the caller owns: a (re)created table and idle list belong to
+# the current session, or are persistent without one. False when refused.
 fn hir_decode_share_arm_v1() -> bool:
-    if transient_array_scope_state_v1() != 0 or transient_session_heap_live_v1():
+    if transient_array_scope_state_v1() != 0:
         return false
-    if not _hir_decode_share_ready:
+    val session = _hir_decode_share_session_id_v1()
+    if not _hir_decode_share_ready or session != _hir_decode_share_session:
+        if not _hir_decode_share_ready:
+            _hir_decode_share_on = (env_get("SIMPLE_HIR_DECODE_SHARE") ?? "") != "0"
         _hir_decode_share_ready = true
-        _hir_decode_share_on = (env_get("SIMPLE_HIR_DECODE_SHARE") ?? "") != "0"
+        _hir_decode_share_session = session
         _hir_decode_shared_texts = {}
         _hir_decode_share_idle = []
         _hir_decode_share_pending = _hir_decode_share_idle
@@ -647,7 +662,7 @@ fn hir_decode_share_arm_v1() -> bool:
 # Close the armed decode. Call after the caller paused its decode scope (and
 # promoted a hit) and before it ends the scope, on every path. `hit` commits
 # this load's new lines; otherwise they die with the scope. Leaves the pending
-# list pointing at the persistent idle list, never at a scope-owned one. False
+# list pointing at the idle list made at arm time, never at a scope-owned one. False
 # only when a line refused promotion (it is then left out of the table).
 fn hir_decode_share_commit_v1(hit: bool) -> bool:
     if not _hir_decode_share_armed:
