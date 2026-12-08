@@ -49,7 +49,16 @@ use compiler.driver.driver_phase_gates.{driver_streaming_surface_enabled}
 use compiler.driver.driver_hir_worker_surface_v1.{driver_hir_worker_skeleton_text_v1,
     driver_parse_shard_skeleton_warm_v1, parse_shard_skeleton_env_v1}
 use std.nogc_sync_mut.io_runtime.{env_get}
-use compiler.driver.driver_log_helpers.{log_build_trace, build_trace_enabled}
+use compiler.driver.driver_log_helpers.{log_build_trace, build_trace_enabled, log_phase}
+
+extern fn rt_heap_live_bytes() -> i64
+extern fn rt_heap_aux_live_bytes() -> i64
+
+# Runtime-owned heap (objects + container buffers). The parse-fibers child
+# attributes its growth per stage with deltas of this counter; RSS itself is
+# carried by every log_phase line under SIMPLE_PHASE_RSS=1.
+fn _parse_fiber_heap_bytes_v1() -> i64:
+    rt_heap_live_bytes() + rt_heap_aux_live_bytes()
 
 # Same slot layout as cli_native_build_add_bootstrap_input (compile_targets.spl):
 # the driver reads bootstrap_input_0..10 and bootstrap_input_count.
@@ -315,6 +324,13 @@ fn _driver_run_parse_fibers(
             env_get("SIMPLE_HIR_WORKER_SKELETON") ?? "")
     var skeletons = 0
     var skeleton_failures = 0
+    # Heap growth per stage, summed over this child's files (bytes). Each
+    # window and the end of the loop log a phase mark with the running sums,
+    # so SIMPLE_PHASE_RSS=1 shows where the child grows while it parses.
+    var heap_parse = 0
+    var heap_tldr = 0
+    var heap_skeleton = 0
+    log_phase("phase2:parse-fibers:start sources={sources.len()} skeletons={warm_skeletons}")
     while source_index < sources.len():
         var entries: [FileFiberEntryV1] = []
         _g_parse_fiber_keys = {}
@@ -342,7 +358,10 @@ fn _driver_run_parse_fibers(
                 val src_text = if run.source[i] != "": run.source[i] else: e.content
                 if build_trace_enabled():
                     log_build_trace("parse-fibers:file:start n={parsed} path={e.path} bytes={src_text.len()}")
+                val heap_before_parse = _parse_fiber_heap_bytes_v1()
                 val selected = driver.parse_full_frontend_selected_v1(src_text, e.path, e.module_key)
+                val heap_after_parse = _parse_fiber_heap_bytes_v1()
+                heap_parse = heap_parse + heap_after_parse - heap_before_parse
                 if selected.is_err():
                     run.parse_done(i, "", selected.unwrap_err())
                 elif par_had_error_get():
@@ -372,6 +391,8 @@ fn _driver_run_parse_fibers(
                     if build_trace_enabled():
                         log_build_trace("parse-fibers:file:tldr-done n={parsed} path={e.path}")
                     run.parse_done(i, tldr, "")
+                    val heap_after_tldr = _parse_fiber_heap_bytes_v1()
+                    heap_tldr = heap_tldr + heap_after_tldr - heap_after_parse
                     # HIR shard workers parse the SKELETON of every module
                     # (driver_surface_parse_text_v1), a different cache key from
                     # the full source above, so without this every worker
@@ -390,6 +411,7 @@ fn _driver_run_parse_fibers(
                             else:
                                 skeleton_failures = skeleton_failures + 1
                             par_had_error_clear_v1()
+                    heap_skeleton = heap_skeleton + _parse_fiber_heap_bytes_v1() - heap_after_tldr
         file_fiber_end_v1(run)
         if run.close_error != "":
             eprint "error: parse child: FileFiber scope remains open: {run.close_error}"
@@ -404,7 +426,9 @@ fn _driver_run_parse_fibers(
                 if errors < 5: eprint "error: parse fiber {err_entry.path}: {err}"
                 errors = errors + 1
             ei = ei + 1
+        log_phase("phase2:parse-fibers:window ordinal={window_ordinal} claimed={claimed} parsed={parsed} heap_parse_kib={heap_parse / 1024} heap_tldr_kib={heap_tldr / 1024} heap_skeleton_kib={heap_skeleton / 1024} heap_live_kib={_parse_fiber_heap_bytes_v1() / 1024}")
     _g_parse_fiber_keys = {}
+    log_phase("phase2:parse-fibers:done claimed={claimed} parsed={parsed} errors={errors} heap_parse_kib={heap_parse / 1024} heap_tldr_kib={heap_tldr / 1024} heap_skeleton_kib={heap_skeleton / 1024} heap_live_kib={_parse_fiber_heap_bytes_v1() / 1024}")
     print "[parse-fibers] files={claimed} parsed={parsed} done={done} errors={errors} import_parks={import_parks} cache_hits={frontend_parse_cache_hits()} cache_misses={frontend_parse_cache_misses()} skeletons={skeletons} skeleton_failures={skeleton_failures}"
     # This result controls the parse-shard child's exit status.
     errors == 0
