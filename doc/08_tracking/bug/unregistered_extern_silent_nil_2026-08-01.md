@@ -932,3 +932,9 @@ default lane on both the old and the new binary.
 ## Lane disposition 2026-11-13 (p3-misc-b)
 
 partially fixed (_cos/_sin instance closed); the extern-registration policy remainder belongs to the linker/extern lane.
+
+
+## 2026-12-08 — ARM64 Linux P3 audit (a3-6)
+
+- Probed `@extern fn _bogus_arm64_probe` via `bin/local/simple run` on ARM64 Linux: fails closed (`refusing to substitute nil for an unresolved extern`, `rc=1`).
+- `sh scripts/check/check-extern-registration.shs`: `extern_decl_total=15163 extern_registered=3771 extern_bare_exempt=29 extern_unregistered=1449 extern_registration_ok=true`. Native-link weak-stub lanes C1-C3 and 3 legacy externs remain; stays `open`.

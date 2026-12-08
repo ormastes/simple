@@ -53,3 +53,9 @@ split whatever remains into scene-HTML vs renderer bugs.
 ## 2026-12-08 — ARM64 Linux P3 audit (a3-5)
 
 - Released stale `fixing` claim (`session=NONE`, `2026-11-09T23:46:56Z`) back to `open`. Residual `backdrop-filter` blur and `host_compositor` gate timeout remain open.
+
+
+## 2026-12-08 — ARM64 Linux P3 audit (a3-6)
+
+- Verified on ARM64 Linux (`--mode=interpreter`): `simple_web_backdrop_admission_spec.spl` `3/3 PASS`, `glass_css_backdrop_admission_spec.spl` `5/5 PASS`; `backdrop_filter_blur_chrome159_spec.spl`, `wm_scene_spec.spl`, and `wm_scene_css_render_perf_spec.spl` timed out at 50s (`rc=124`).
+- `simple_web_html_layout_renderer_compose_support.spl:564` (`cpu-raster-backdrop-sampling-unavailable`) and `simple_web_html_layout_renderer_core.spl:2297` (`native-device-backdrop-path-pending`) confirm residual `backdrop-filter` blur and `host_compositor` gate timeout remain `open`.

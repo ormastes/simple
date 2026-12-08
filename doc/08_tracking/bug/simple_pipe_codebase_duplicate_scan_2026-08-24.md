@@ -112,3 +112,9 @@ Separate finding (not fixed, out of scope): the `nogc_async_mut` copy builds
 its `rg` and child commands with `shell_cmd` string concatenation of the raw
 `query`, `file` and `requester` (`:440-464`). That is a shell-injection surface.
 The `src/app/mcp` copy avoids it by passing argv. The `nogc_async_mut` copy is live: `src/lib/nogc_async_mut/mcp/main_lazy.spl:67` imports it (`use lazy`).
+
+
+## 2026-12-08 — ARM64 Linux P3 audit (a3-6)
+
+- Source-verified `handle_simple_pipe_codebase` in both `src/app/mcp/main_lazy_query_tools.spl:556` and `src/lib/nogc_async_mut/mcp/main_lazy_query_tools.spl:577` still performs `rg` scan plus child `query.spl lsp-workspace-symbols-json` spawn.
+- ARM64 Linux (`--mode=interpreter`): `pipe_surfaces_spec.spl` `5/6 PASS` (1 fail: `rg` not installed on host); `mcp_simple_pipe_codebase_spec.spl` timed out at 50s (`rc=124`). Stays `open`.
