@@ -80,21 +80,29 @@ SSpec files and mixes non-parse lint errors into its verdict. The gate compares
 the failing set with `scripts/check/pure_simple_parse_tree_baseline.txt`. New
 failures FAIL, stale baseline entries FAIL. An unreadable source (read error,
 or non-zero size that reads back empty, e.g. mode 000 or invalid UTF-8) is
-ERROR and cannot be baselined; a truly empty file parses. Wired as the
-bootstrap-tier automated row `pure-simple-parse-tree` in
-`config/check/must_check_gates.sdn` (too slow and binary-dependent for the push
-or `local` tier; see the row text).
+ERROR and cannot be baselined; a truly empty file parses. Registered as the
+bootstrap-tier row `pure-simple-parse-tree` in
+`config/check/must_check_gates.sdn` in **`todo` mode, not `automated`** (too
+slow and binary-dependent for the push or `local` tier; see the row text).
+Until then it is run by hand: `SIMPLE_BIN=<seed> sh scripts/check/check-pure-simple-parse-tree.shs`.
 
-**Bootstrap risk.** A red verdict from this row is fatal to the bootstrap:
-`scripts/bootstrap/bootstrap-from-scratch.sh` (~line 8181) runs
-`check-bootstrap-must-pass.shs --record-bootstrap-success` with the Stage 4
-binary as `SIMPLE_BIN`, and exits FAILED if any automated row fails. The gate
-and its baseline have only been measured under the seed interpreter. A Stage 2
-bootstrap CLI cannot stand in: given the worker `.spl` it compiles it (~90 s)
-and then stops with `unbound extern function: rt_io_file_seek`. No Stage 4
-binary was available on the host to measure (2026-12-09). If the first
-bootstrap run reports a different failing set under Stage 4, that difference
-is itself a parser-divergence finding, not a reason to regenerate the baseline.
+**Why `todo`, not `automated`.** An automated bootstrap row that exits
+non-zero is fatal: `check-bootstrap-must-pass.shs` (~lines 633-650) fails it,
+and `scripts/bootstrap/bootstrap-from-scratch.sh` (~line 8181) then exits
+FAILED after the deploy commit, so the binary is published but ADMITTED is
+lost. That run uses the Stage 4 binary as `SIMPLE_BIN`, and the worker is
+unproven there. The gate and baseline have only been measured under the seed
+interpreter. A Stage 2 bootstrap CLI cannot stand in: given the worker `.spl`
+it compiles it (~90 s), then `get_args()` is empty
+(`stage2_interpreted_script_get_args_empty_2026-12-09.md`, worked around with
+`PURE_PARSE_LIST`) and the read stops with `unbound extern function:
+rt_io_file_seek` (`selfhosted_interpreter_rt_io_file_seek_unbound_2026-12-09.md`;
+every std file read goes through that extern, so Stage 4 almost certainly
+fails the same way). No Stage 4 binary was on the host to measure
+(2026-12-09). Promote the row to `automated` only after one PASS is recorded
+with a real Stage 4 `SIMPLE_BIN`. If that run reports a different failing set,
+the difference is itself a parser-divergence finding, not a reason to
+regenerate the baseline.
 
 First run (2026-12-09, seed-interpreted pure-Simple parser, aarch64, 4 jobs x 400 files):
 `PASS — 20478 file(s) parsed, 76 baselined failure(s), 0 new, 0 stale`, 167 s scan /
@@ -118,7 +126,7 @@ Pick one, so the two parsers stop disagreeing:
    capture-all split then has no spelling for "no params, narrow capture";
    decide whether `\:` should keep capture-all in the seed at all.
 
-Until decided, the ratchet keeps new occurrences out of `src/`.
+Until decided, the ratchet (run by hand until its bootstrap row is promoted from `todo`) keeps new occurrences out of `src/`.
 
 ## Related: release tip Stage 2 after #15640 (not this bug)
 
