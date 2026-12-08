@@ -26,43 +26,61 @@ fn main() -> i64:
     val bob = store.create_session("bob", "bob-device", "fixture", 100, 1000).unwrap()
     val left = DevHubProjectScopeV1(realm: RealmId(value: "team"), project_id: "left", policy_revision: store.policy_revision)
     val right = DevHubProjectScopeV1(realm: RealmId(value: "team"), project_id: "right", policy_revision: store.policy_revision)
+    if devhub_project_operation_v1(DevHubProjectOperationV1.Read) != "devhub.project.read" or
+            devhub_project_operation_v1(DevHubProjectOperationV1.Edit) != "devhub.project.edit" or
+            devhub_project_operation_v1(DevHubProjectOperationV1.WikiPromote) != "devhub.wiki.promote" or
+            devhub_project_operation_v1(DevHubProjectOperationV1.MessengerSend) != "devhub.messenger.send" or
+            devhub_project_operation_v1(DevHubProjectOperationV1.MailSend) != "devhub.mail.send" or
+            devhub_project_operation_v1(DevHubProjectOperationV1.GithubPublish) != "devhub.github.publish" or
+            devhub_project_operation_v1(DevHubProjectOperationV1.ContainerExecute) != "devhub.container.execute": return 18
     val read_left = make_permit(alice, left, DevHubProjectOperationV1.Read, AuditDurabilityObligation.Buffered)
     val read_right = make_permit(bob, right, DevHubProjectOperationV1.Read, AuditDurabilityObligation.Buffered)
-    match devhub_project_authorize_v1(store, alice.session_id, left, DevHubProjectOperationV1.Read, read_left, 200):
+    match devhub_project_authorize_v1(store, alice, left, DevHubProjectOperationV1.Read, read_left, 200):
         case Ok(admission):
             if admission.principal.value != "alice" or admission.project_id != "left" or admission.session_id.value != alice.session_id.value: return 1
         case Err(_): return 1
-    if not devhub_project_authorize_v1(store, bob.session_id, right, DevHubProjectOperationV1.Read, read_right, 200).is_ok(): return 2
-    if not denied(devhub_project_authorize_v1(store, alice.session_id, right, DevHubProjectOperationV1.Read, read_left, 200), "PERMIT_SCOPE_DENIED"): return 3
-    if not denied(devhub_project_authorize_v1(store, bob.session_id, left, DevHubProjectOperationV1.Read, read_left, 200), "PERMIT_CALLER_MISMATCH"): return 4
+    if not devhub_project_authorize_v1(store, bob, right, DevHubProjectOperationV1.Read, read_right, 200).is_ok(): return 2
+    if not denied(devhub_project_authorize_v1(store, alice, right, DevHubProjectOperationV1.Read, read_left, 200), "PERMIT_SCOPE_DENIED"): return 3
+    if not denied(devhub_project_authorize_v1(store, bob, left, DevHubProjectOperationV1.Read, read_left, 200), "PERMIT_CALLER_MISMATCH"): return 4
     for op in [DevHubProjectOperationV1.Edit, DevHubProjectOperationV1.WikiPromote,
             DevHubProjectOperationV1.MessengerSend, DevHubProjectOperationV1.MailSend,
             DevHubProjectOperationV1.GithubPublish, DevHubProjectOperationV1.ContainerExecute]:
-        if not denied(devhub_project_authorize_v1(store, alice.session_id, left, op, read_left, 200), "PERMIT_SCOPE_DENIED"): return 5
+        if not denied(devhub_project_authorize_v1(store, alice, left, op, read_left, 200), "PERMIT_SCOPE_DENIED"): return 5
     val edit = make_permit(alice, left, DevHubProjectOperationV1.Edit, AuditDurabilityObligation.Buffered)
-    if not denied(devhub_project_authorize_v1(store, alice.session_id, left, DevHubProjectOperationV1.Edit, edit, 200), "DURABLE_INTENT_REQUIRED"): return 6
+    if not denied(devhub_project_authorize_v1(store, alice, left, DevHubProjectOperationV1.Edit, edit, 200), "DURABLE_INTENT_REQUIRED"): return 6
     val durable_edit = make_permit(alice, left, DevHubProjectOperationV1.Edit, AuditDurabilityObligation.DurableIntentBeforeEffect)
-    if not devhub_project_authorize_v1(store, alice.session_id, left, DevHubProjectOperationV1.Edit, durable_edit, 200).is_ok(): return 7
+    if not devhub_project_authorize_v1(store, alice, left, DevHubProjectOperationV1.Edit, durable_edit, 200).is_ok(): return 7
     var wildcard = read_left
     wildcard.resource = "*"
-    if not denied(devhub_project_authorize_v1(store, alice.session_id, left, DevHubProjectOperationV1.Read, wildcard, 200), "PERMIT_SCOPE_DENIED"): return 8
-    if not denied(devhub_project_authorize_v1(store, alice.session_id, left, DevHubProjectOperationV1.Read, read_left, 500), "PERMIT_SCOPE_DENIED"): return 9
+    if not denied(devhub_project_authorize_v1(store, alice, left, DevHubProjectOperationV1.Read, wildcard, 200), "PERMIT_SCOPE_DENIED"): return 8
+    if not denied(devhub_project_authorize_v1(store, alice, left, DevHubProjectOperationV1.Read, read_left, 500), "PERMIT_SCOPE_DENIED"): return 9
     var foreign_realm = left
     foreign_realm.realm = RealmId(value: "foreign")
-    if not denied(devhub_project_authorize_v1(store, alice.session_id, foreign_realm, DevHubProjectOperationV1.Read, read_left, 200), "INVALID_PROJECT_SCOPE"): return 13
+    if not denied(devhub_project_authorize_v1(store, alice, foreign_realm, DevHubProjectOperationV1.Read, read_left, 200), "INVALID_PROJECT_SCOPE"): return 13
+    # A different authority realm can allocate the same local session ID.
+    var other_store = AuthorityStoreV1.new("foreign")
+    other_store.register_principal("alice")
+    val foreign_caller = other_store.create_session("alice", "alice-device", "fixture", 100, 1000).unwrap()
+    if foreign_caller.session_id.value != alice.session_id.value: return 19
+    if not denied(devhub_project_authorize_v1(store, foreign_caller, left, DevHubProjectOperationV1.Read, read_left, 200), "CALLER_REALM_MISMATCH"): return 20
+    val wrong_caller = AuthenticatedSessionV1(session_id: alice.session_id, realm: alice.realm,
+        principal: alice.principal, device_id: bob.device_id, session_generation: alice.session_generation,
+        policy_revision: alice.policy_revision, expires_at_ms: alice.expires_at_ms, revoked: false,
+        assurance: alice.assurance)
+    if not denied(devhub_project_authorize_v1(store, wrong_caller, left, DevHubProjectOperationV1.Read, read_left, 200), "CALLER_SESSION_MISMATCH"): return 21
     var wrong_principal = read_left
     wrong_principal.principal = PrincipalId(value: "bob")
-    if not denied(devhub_project_authorize_v1(store, alice.session_id, left, DevHubProjectOperationV1.Read, wrong_principal, 200), "PERMIT_CALLER_MISMATCH"): return 14
+    if not denied(devhub_project_authorize_v1(store, alice, left, DevHubProjectOperationV1.Read, wrong_principal, 200), "PERMIT_CALLER_MISMATCH"): return 14
     var stale_gen = read_left
     stale_gen.session_generation = 0
-    if not denied(devhub_project_authorize_v1(store, alice.session_id, left, DevHubProjectOperationV1.Read, stale_gen, 200), "PERMIT_SCOPE_DENIED"): return 15
+    if not denied(devhub_project_authorize_v1(store, alice, left, DevHubProjectOperationV1.Read, stale_gen, 200), "PERMIT_SCOPE_DENIED"): return 15
     var overlong = read_left
     overlong.expires_at_ms = alice.expires_at_ms + 1
-    if not denied(devhub_project_authorize_v1(store, alice.session_id, left, DevHubProjectOperationV1.Read, overlong, 200), "PERMIT_SCOPE_DENIED"): return 16
-    if not denied(devhub_project_authorize_v1(store, alice.session_id, left, DevHubProjectOperationV1.Read, read_left, alice.expires_at_ms), "SESSION_NOT_ACTIVE"): return 17
+    if not denied(devhub_project_authorize_v1(store, alice, left, DevHubProjectOperationV1.Read, overlong, 200), "PERMIT_SCOPE_DENIED"): return 16
+    if not denied(devhub_project_authorize_v1(store, alice, left, DevHubProjectOperationV1.Read, read_left, alice.expires_at_ms), "SESSION_NOT_ACTIVE"): return 17
     if not store.revoke_session(alice.session_id.value): return 10
-    if not denied(devhub_project_authorize_v1(store, alice.session_id, left, DevHubProjectOperationV1.Read, read_left, 200), "SESSION_NOT_ACTIVE"): return 11
+    if not denied(devhub_project_authorize_v1(store, alice, left, DevHubProjectOperationV1.Read, read_left, 200), "SESSION_NOT_ACTIVE"): return 11
     store.policy_revision = store.policy_revision + 1
-    if not denied(devhub_project_authorize_v1(store, bob.session_id, right, DevHubProjectOperationV1.Read, read_right, 200), "STALE_PROJECT_POLICY"): return 12
+    if not denied(devhub_project_authorize_v1(store, bob, right, DevHubProjectOperationV1.Read, read_right, 200), "STALE_PROJECT_POLICY"): return 12
     print "PASS project authority: two sessions, two scopes, exact operations, audit obligation, expiry, revocation and policy revision"
     0

@@ -9,14 +9,14 @@ and domain operation dispatch. It does not create another session/permit
 database.
 
 The new adapter is a check over the current authority store, a verified
-transport session identity, an exact project binding from the trusted
+transport-bound realm/principal/device/session snapshot, an exact project binding from the trusted
 resolver, a typed operation and a permit issued by the existing authority.
-It rejects wildcard grants and cross-principal, cross-session, cross-realm,
+It rejects wildcard grants and cross-principal, cross-session, cross-realm (including equal local session IDs in separate realms),
 cross-project and cross-operation use. It applies session generation, policy
 revision and expiry checks and requires durable intent before a mutation.
 Its output records attribution but is not a transferable permit.
 
-The future CLI/browser/agent transport must derive caller identity from
+The future CLI/browser/agent transport must derive the entire caller identity snapshot from
 verified transport, never a request body or raw forwarded header. The
 project binding and permit must be loaded/issued by their trusted owners.
 Call the same adapter within the current authority read/transaction
@@ -40,3 +40,19 @@ the gate to every read/mutation and index/cache/stream surface, enforce
 atomic domain admission and audit; qualify authenticated TLS, restart,
 two real clients and two real project scopes. The existing read-only
 loopback dashboard remains unchanged.
+
+## Initial native observation and review
+
+Source `3fcf59c29a3c7ded845719d1ad53ee34df1b511c`, admitted attempt-6
+compiler SHA-256 `11634635f66634cc8f8f56a6a5667d63ddc17f98282b99c747e570e225c53464`.
+Native entry-closure build exit 0, executable SHA-256
+`926dc88a6606afba8632ebeeeab6657c0d3c49284acad4fbf26094d044714a26`,
+run exit 0. Build/run log hashes:
+`1e7c64369c682c4780e4910bee108413a16ecd4748ecca60041b0e2092bb95bb` /
+`76f8fe28862b0353ef7d2da1b535c9af4b400b352cdf086a22b43c7758a17737`.
+The initial fixture passed its original cases but Astra identified a missing
+caller realm binding and an incomplete operation-name oracle. The revised
+adapter carries the full verified caller snapshot and compares it to the
+current store record; the native fixture pins all seven operation strings
+and includes two independent realms allocating the same session ID.
+The original PASS does not qualify the revised source until re-executed.

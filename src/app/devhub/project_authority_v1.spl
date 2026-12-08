@@ -50,11 +50,11 @@ fn _devhub_project_denial_v1(code: text, operation: text, resource: text, revisi
         resource: resource, policy_revision: revision)
 
 # Called within the authority owner's trusted read/transaction boundary.
-# caller_session_id comes from verified transport identity; permit comes from
+# caller is a verified transport-bound session snapshot; permit comes from
 # CapabilityGate/the admitted authority, not from untrusted serialized input.
 # Revalidate against the current store at immediate effect admission. A returned
 # observation is not authority to perform a deferred or unrelated operation.
-pub fn devhub_project_authorize_v1(store: AuthorityStoreV1, caller_session_id: SessionId,
+pub fn devhub_project_authorize_v1(store: AuthorityStoreV1, caller: AuthenticatedSessionV1,
         scope: DevHubProjectScopeV1, operation: DevHubProjectOperationV1,
         permit: ExecutionPermitV1, now_ms: i64) -> Result<DevHubProjectAdmissionV1, AuthorizationDenialV1>:
     val op = devhub_project_operation_v1(operation)
@@ -64,14 +64,21 @@ pub fn devhub_project_authorize_v1(store: AuthorityStoreV1, caller_session_id: S
         return Err(_devhub_project_denial_v1("INVALID_PROJECT_SCOPE", op, resource, revision))
     if scope.policy_revision != revision:
         return Err(_devhub_project_denial_v1("STALE_PROJECT_POLICY", op, resource, revision))
-    if caller_session_id.value == "" or not store.sessions.contains_key(caller_session_id.value):
+    # Session IDs are local to a realm; matching a bare ID is not caller proof.
+    if caller.realm.value != store.realm:
+        return Err(_devhub_project_denial_v1("CALLER_REALM_MISMATCH", op, resource, revision))
+    if caller.session_id.value == "" or not store.sessions.contains_key(caller.session_id.value):
         return Err(_devhub_project_denial_v1("SESSION_NOT_ACTIVE", op, resource, revision))
-    val session: AuthenticatedSessionV1 = store.sessions[caller_session_id.value]
-    if session.session_id.value != caller_session_id.value or session.realm.value != scope.realm.value or
+    val session: AuthenticatedSessionV1 = store.sessions[caller.session_id.value]
+    if session.session_id.value != caller.session_id.value or session.realm.value != scope.realm.value or
             session.device_id.value == "" or session.assurance == "" or session.session_generation <= 0 or
             session.policy_revision != revision or not store.principals.contains_key(session.principal.value) or
             not session.is_active_at(now_ms, session.session_generation, revision):
         return Err(_devhub_project_denial_v1("SESSION_NOT_ACTIVE", op, resource, revision))
+    if caller.principal.value != session.principal.value or caller.device_id.value != session.device_id.value or
+            caller.assurance != session.assurance or caller.policy_revision != revision or
+            not caller.is_active_at(now_ms, session.session_generation, revision):
+        return Err(_devhub_project_denial_v1("CALLER_SESSION_MISMATCH", op, resource, revision))
     if permit.session_id.value != session.session_id.value or permit.principal.value != session.principal.value:
         return Err(_devhub_project_denial_v1("PERMIT_CALLER_MISMATCH", op, resource, revision))
     # The common permit supports wildcard resources for other owners; DevHub
