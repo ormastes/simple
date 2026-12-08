@@ -7,6 +7,8 @@ use std.common.traceability.trace_ids_v1.{TracePageCompletenessV1}
 use std.common.traceability.selection_v1.{TraceRevisionPinModeV1}
 use std.common.traceability.case_events.{trace_capture_completeness_name}
 use std.common.traceability.obligations.{trace_qualification_status_name, trace_test_kind_name}
+use std.common.traceability.coverage_v1.{trace_coverage_status_name_v1, trace_coverage_status_v1}
+use std.common.traceability.model_v2.{trace_test_level_name_v2, trace_capture_completeness_name_v2}
 use std.common.ui.a2ui.types.{A2uiValue, A2uiObjectEntry, A2uiDataEntry}
 use std.common.ui.a2ui.screen_table.{KeyedRowRecord, KeyedCollectionView}
 
@@ -23,6 +25,9 @@ fn _trace_frame(value: text) -> text:
 
 fn _trace_text_field(key: text, value: text) -> A2uiObjectEntry:
     A2uiObjectEntry(key: key, value: A2uiValue.Text(value))
+
+fn _trace_int_field(key: text, value: i64) -> A2uiObjectEntry:
+    A2uiObjectEntry(key: key, value: A2uiValue.Int(value))
 
 fn _trace_bool_field(key: text, value: bool) -> A2uiObjectEntry:
     A2uiObjectEntry(key: key, value: A2uiValue.Bool(value))
@@ -88,6 +93,9 @@ pub fn trace_a2ui_evidence_projection_v1(bundle: TraceEvidenceBundleV2) -> Resul
     var modules: [KeyedRowRecord] = []
     var obligations: [KeyedRowRecord] = []
     var diagnostics: [KeyedRowRecord] = []
+    var coverage: [KeyedRowRecord] = []
+    var exclusions: [KeyedRowRecord] = []
+    var defects: [KeyedRowRecord] = []
     val prefix = _trace_frame(s.repository_id) + _trace_frame(s.snapshot_id) + _trace_frame(s.graph_generation_id)
     for matrix in bundle.matrices:
         if attempts.len() >= TRACE_A2UI_ROWS_MAX_V1: return Err("trace_a2ui_page_bound")
@@ -144,6 +152,41 @@ pub fn trace_a2ui_evidence_projection_v1(bundle: TraceEvidenceBundleV2) -> Resul
                 _trace_text_list("observation_ids", result.selected_observation_ids)?,
                 _trace_text_list("reasons", result.reasons)?
             ]))
+    for record in bundle.coverage:
+        if coverage.len() >= TRACE_A2UI_ROWS_MAX_V1: return Err("trace_a2ui_page_bound")
+        if record.metric_name == "" or record.source_revision == "": return Err("trace_a2ui_missing_coverage_identity")
+        val level = trace_test_level_name_v2(record.level)
+        val key = prefix + _trace_frame(level) + _trace_frame(record.metric_name) + _trace_frame(record.source_revision)
+        coverage.push(KeyedRowRecord(key: key, fields: [
+            _trace_text_field("level", level),
+            _trace_text_field("metric", record.metric_name),
+            _trace_text_field("source_revision", record.source_revision),
+            _trace_text_field("capture", trace_capture_completeness_name_v2(record.completeness)),
+            _trace_text_field("status", trace_coverage_status_name_v1(trace_coverage_status_v1(record))),
+            _trace_int_field("target_permille", record.target_ratio_permille),
+            _trace_int_field("eligible_denominator", record.eligible_denominator),
+            _trace_int_field("observed_numerator", record.observed_numerator),
+            _trace_int_field("excluded_count", record.excluded_count),
+            _trace_text_field("reduced_domain_note", record.reduced_domain_note)
+        ]))
+        for exclusion in record.exclusions:
+            if exclusions.len() >= TRACE_A2UI_ROWS_MAX_V1: return Err("trace_a2ui_page_bound")
+            if exclusion.target_id == "": return Err("trace_a2ui_missing_exclusion_identity")
+            exclusions.push(KeyedRowRecord(key: key + _trace_frame(exclusion.target_id) + _trace_frame(exclusion.reviewer_id) + _trace_frame(exclusion.reason), fields: [
+                _trace_text_field("coverage_key", key),
+                _trace_text_field("target_id", exclusion.target_id),
+                _trace_text_field("reason", exclusion.reason),
+                _trace_text_field("reviewer_id", exclusion.reviewer_id),
+                _trace_text_field("expires_snapshot_id", exclusion.expires_snapshot_id ?? "")
+            ]))
+    for defect in bundle.defects:
+        if defects.len() >= TRACE_A2UI_ROWS_MAX_V1: return Err("trace_a2ui_page_bound")
+        if defect.bug_id == "": return Err("trace_a2ui_missing_defect_identity")
+        defects.push(KeyedRowRecord(key: prefix + _trace_frame(defect.bug_id), fields: [
+            _trace_text_field("bug_id", defect.bug_id),
+            _trace_bool_field("reopened", defect.reopened),
+            _trace_int_field("recurrence_count", defect.recurrence_count)
+        ]))
     for diagnostic in bundle.diagnostics:
         if diagnostics.len() >= TRACE_A2UI_ROWS_MAX_V1: return Err("trace_a2ui_page_bound")
         val key = prefix + _trace_frame(diagnostic.code) + _trace_frame(diagnostic.entity_id) + _trace_frame(diagnostic.path) + _trace_frame(diagnostic.rule_id) + _trace_frame(diagnostic.message)
@@ -160,5 +203,8 @@ pub fn trace_a2ui_evidence_projection_v1(bundle: TraceEvidenceBundleV2) -> Resul
         _trace_collection("/view/trace/cells", cells)?,
         _trace_collection("/view/trace/modules", modules)?,
         _trace_collection("/view/trace/obligations", obligations)?,
-        _trace_collection("/view/trace/diagnostics", diagnostics)?
+        _trace_collection("/view/trace/diagnostics", diagnostics)?,
+        _trace_collection("/view/trace/coverage", coverage)?,
+        _trace_collection("/view/trace/exclusions", exclusions)?,
+        _trace_collection("/view/trace/defects", defects)?
     ]))
