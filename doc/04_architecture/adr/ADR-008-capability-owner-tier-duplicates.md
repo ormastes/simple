@@ -164,10 +164,17 @@ Not covered by either: character-level text OT/CRDT
 | `src/lib/common/media/dsp.spl` | 355 | pure sample-block kernels the graph reuses: `BiquadFilter`, `matrix_mix_frame`, `soft_peak_limiter`, FIR/resampler, FFT/MDCT |
 
 Default tier owns per the tier rule; `dsp.spl` is the `common/` kernel layer,
-not a competing graph. Limitation, stated: `BusGraph` is a control-plane
-graph (routing + gain); no node in this tree pulls sample blocks through the
-graph per period. That executor is follow-up work on the owner, reusing
-`dsp.spl` kernels, not a new module.
+not a competing graph. Per-period mix (2026-12-08): `BusGraph.render_period`
+on the owner takes one fixed-length mono `[f64]` block per `AudioSourceBlock`,
+sums sources into their bus, applies `_db_to_linear(volume_db)` (muted bus =
+silence), routes child buses into parents deepest-first and returns the master
+block; block-length mismatch, unknown bus or no root bus is an `Err`. Spec
+`test/01_unit/lib/engine/audio_bus_render_spec.spl` (absolute sample oracles).
+Still open, stated: effects are not rendered — `effect_ids` are opaque with no
+mapping to a `dsp.spl` kernel, so a bus naming effects is rejected (`Err`),
+not passed through; the mix allocates per call (not yet a preallocated,
+allocation-free RT callback); mono only (`matrix_mix_frame` is the multichannel
+kernel to reuse when channels are added).
 
 ### business_journal — owner `src/lib/nogc_sync_mut/enterprise_gl/gl.spl`
 
