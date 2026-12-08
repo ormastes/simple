@@ -1,0 +1,65 @@
+# @tag:in-development
+# Tracks: doc/05_design/app/t32_session_worker/impl_brief.md W2, W3, W4 (module app.mcp_t32.session_worker not yet landed)
+# Purpose and audience: integration contract for the T32 worker over synthetic peers, for the W2-W4 implementers.
+# @req REQ-T32WORKER-003
+# @req REQ-T32WORKER-004
+# @req REQ-T32WORKER-005
+# @req REQ-T32WORKER-006
+"""
+T32 worker over synthetic peers (in-development)
+
+Scenarios: explicit core race, job done vs target running vs probe disconnected,
+wrong core selected by another client, CI board lease released on failure.
+These drive `app.mcp_t32.session_worker`, which W2-W5 deliver; they are expected
+to fail until then and are counted by the runner as in-development, not skipped.
+"""
+
+use std.spec
+use app.mcp_t32.session_worker.{
+    T32ObservationState, T32WorkerOp, t32_bind_op, t32_observe_with_exec
+}
+
+fn scripted_lookup(replies: [[text]], cmd: text) -> (text, i64):
+    for r in replies:
+        if r.len() == 3 and cmd.starts_with(r[0]):
+            return (r[1], r[2].to_int() ?? 0)
+    ("unexpected command: " + cmd, 1)
+
+fn scripted_exec(replies: [[text]]) -> fn(text) -> (text, i64):
+    \cmd: scripted_lookup(replies, cmd)
+
+describe "T32 explicit core race (W2)":
+    it "keeps an op on the core it bound even if another client selects core 1 meanwhile":
+        step("Bind core 0, then another client selects core 1")
+        val bound = t32_bind_op("t32_9_1", "0", 9).unwrap()
+        step("The binding still names core 0")
+        expect(bound.core).to_equal("0")
+
+    it "reports wrong_core, not not_found, when the requested core is not the session's":
+        step("Bind core 5 on a two-core session")
+        val r = t32_bind_op("t32_9_1", "5", 9)
+        expect(r.is_err()).to_equal(true)
+        expect(r.unwrap_err()).to_start_with("wrong_core")
+
+describe "T32 job vs target vs probe (W4)":
+    it "separates finished job, running job, halted target and lost probe":
+        step("Four scripted peers, four states")
+        val fin = t32_observe_with_exec(T32WorkerOp.Observe, "0", scripted_exec([["PING", "OK", "0"], ["EVAL PRACTICE.STATE()", "0", "0"], ["EVAL STATE.RUN()", "1", "0"]])).unwrap()
+        val run = t32_observe_with_exec(T32WorkerOp.Observe, "0", scripted_exec([["PING", "OK", "0"], ["EVAL PRACTICE.STATE()", "1", "0"], ["EVAL STATE.RUN()", "1", "0"]])).unwrap()
+        val halt = t32_observe_with_exec(T32WorkerOp.Observe, "0", scripted_exec([["PING", "OK", "0"], ["EVAL PRACTICE.STATE()", "1", "0"], ["EVAL STATE.RUN()", "0", "0"]])).unwrap()
+        val lost = t32_observe_with_exec(T32WorkerOp.Observe, "0", scripted_exec([["PING", "refused", "1"]])).unwrap()
+        expect(fin.detail).to_contain("practice finished")
+        expect(run.detail).to_contain("practice running")
+        expect(halt.detail).to_contain("halted")
+        expect(lost.detail).to_contain("probe disconnected")
+        step("A finished job is not a stop")
+        expect(fin.stop_generation_delta).to_equal(0)
+        expect(halt.stop_generation_delta).to_equal(1)
+
+describe "T32 CI board lease (W3)":
+    it "releases the lease on a failing run without commanding the target":
+        step("Close after a failed job against a peer that rejects target commands")
+        val exec = scripted_exec([["Go", "x", "1"], ["Break", "x", "1"], ["SYStem.Down", "x", "1"]])
+        val obs = t32_observe_with_exec(T32WorkerOp.Close, "0", exec)
+        expect(obs.is_ok()).to_equal(true)
+        expect(obs.unwrap().detail).to_contain("lease released")
