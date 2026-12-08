@@ -1,6 +1,6 @@
 # `dynsmf_session_unload_reload_spec` pins a 6-entry manifest that the product grew to 12 — red since the 2026-07-17 toolchain additions (2026-08-04)
 
-Status: RESOLVED (2026-11-25) — see verification note at bottom.
+Status: OPEN (P2) — 2026-12-08 ARM64: `dynsmf_session_unload_reload_spec.spl` FAILS 3/5 (examples 1-3 manifest/policy pass; examples 4-5 admitted lifecycle fail: `expected 0 to equal 1` on `loaded.loaded.len()`, `expected load_admitted to equal reload`) and `dynsmf_session_spec.spl` FAILS 26/42 (`spec_stub_honesty_padded_bytes` not found + `admitted_artifact_bytes_required`); previously marked RESOLVED (2026-11-25) — see verification note at bottom.
 Status re-verified 2026-08-17 by source inspection (triage shard 01).
 `SIMPLE_TIMEOUT_SECONDS=190 bin/simple test
 test/03_system/stdlib/dynload/dynsmf_session_unload_reload_spec.spl

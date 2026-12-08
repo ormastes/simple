@@ -1,6 +1,6 @@
 # Retained damage replay rejects every scene with an unfocused (opacity 930) window
 
-- Status: open (P2), found 2026-11-26 on this Linux aarch64 host (GB10 and
+- Status: FIXED (P2) — 2026-12-08 ARM64: `engine2d_retained_group_opacity_damage_spec.spl` 2/2 PASS and `engine2d_themed_wm_fresh_device_spec.spl` 8/8 PASS on CPU + NVIDIA GB10 Vulkan (`_engine2d_draw_ir_retained_layer_batch` wired across damaged, prepared-plan, and single-root paths in `draw_ir_adv.spl`; parent-sampling tracked separately as `wm_retained_damage_rejects_parent_sampling_window_material_2026-11-26`); originally found 2026-11-26 on this Linux aarch64 host (GB10 and
   llvmpipe), seed `cargo-target-wr-seed1126b`.
 - File: `src/lib/gc_async_mut/gpu/engine2d/draw_ir_adv.spl`, the
   embedding loop in `_engine2d_draw_ir_render_composition_damaged_with_images`

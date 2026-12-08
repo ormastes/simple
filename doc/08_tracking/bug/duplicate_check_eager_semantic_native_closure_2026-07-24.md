@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** TAGGED-TEXT HTTP ARG ABI FIXED (`50.mir/text_extern_abi.spl`); NATIVE CLOSURE & HTTP TUPLE FACADES HOST-EXCLUDED / OUT-OF-SCOPE (`runtime_native.c` raw-block HTTP tuple facades + Stage-4 native link/smoke pending)
+**Status:** wait-verify (2026-12-08 ARM64: `phase2_integration_spec.spl` 12/12 PASS, `duplicate_check_spec.spl` 7/7 PASS, `semantic_spec.spl` 41/41 PASS, `llvm_http_extern_abi_spec.spl` 4/4 PASS via `bin/local/simple --mode=interpreter`; still gated on `runtime_native.c` raw-block HTTP tuple facades + Stage-4 native link/smoke; previously TAGGED-TEXT HTTP ARG ABI FIXED (`50.mir/text_extern_abi.spl`); NATIVE CLOSURE & HTTP TUPLE FACADES HOST-EXCLUDED / OUT-OF-SCOPE (`runtime_native.c` raw-block HTTP tuple facades + Stage-4 native link/smoke pending))
 
 ## Reproduction
 

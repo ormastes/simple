@@ -2,6 +2,7 @@
 
 - **Id:** engine2d_retained_damage_replay_differs_from_full_frame_on_vulkan_embedded_surfaces_2026-11-26
 - **Severity:** P2
+- **Status:** wait-verify (2026-12-08 ARM64: `engine2d_themed_wm_fresh_device_spec.spl` 8/8 PASS and `engine2d_retained_group_opacity_damage_spec.spl` 2/2 PASS on NVIDIA GB10 Vulkan; named reproducer `engine2d_wm_local_lane_clock_tick_spec.spl` ERROR at load (`0 executed`) due to unrelated `mutex_new` visibility error in `src/os/kernel/fs/block_device_identity_owner_v1.spl`, and Metal unproven on Linux)
 
 ## Symptom
 On Vulkan, `_engine2d_draw_ir_render_batch_embedded` renders every embedded

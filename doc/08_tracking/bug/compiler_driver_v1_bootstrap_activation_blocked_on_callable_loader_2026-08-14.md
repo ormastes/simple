@@ -1,4 +1,7 @@
 # CompilerDriverV1 bootstrap activation is blocked on a callable provider loader
+
+- **Status:** wait-verify (2026-12-08 ARM64: `src/app/cli/bootstrap_main.spl` retired in `a6d7d7489b9`; `bootstrap_driver_provider_client_v1_spec.spl` 9/9 PASS and `native_build_bootstrap_lane_contract_spec.spl` 8/8 PASS; `driver_provider_v1_spec.spl` 3/4 on unrelated `atomic_int_new` visibility in `process_ops.spl`; waiting-for self-host bootstrap activation verification in `src/app/cli/main.spl`)
+
 ## Open 2026-09-16 — needs owner triage
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
