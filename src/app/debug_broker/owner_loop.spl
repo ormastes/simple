@@ -86,7 +86,8 @@ pub struct OwnerServeV1<B>:
 # One poll: read the spool, answer each request through the pure core, publish state, write
 # the response, then acknowledge. A request is acknowledged only after its reply is
 # published; a failed publish stops the cycle and leaves the request for the next owner
-# (the ledger replays the recorded reply for a repeated id).
+# (within one owner the ledger replays the recorded reply for a repeated id; the ledger is
+# not persisted, so a retry across an owner restart is answered afresh).
 pub fn owner_serve_cycle<B: BrokerBackendV1>(cfg: DaemonConfig, owner: BrokerOwnerV1, backend: B, now: i64) -> OwnerServeV1<B>:
     var cur = owner
     var be = backend
@@ -95,7 +96,8 @@ pub fn owner_serve_cycle<B: BrokerBackendV1>(cfg: DaemonConfig, owner: BrokerOwn
         val step = owner_handle_raw_b(cur, be, d, now)
         cur = step.owner
         be = step.backend
-        owner_publish_state(cfg, cur)
+        if not owner_publish_state(cfg, cur):
+            break
         if not write_daemon_response(reply_encode(step.reply), cfg.response_dir):
             break
         done.push(d.id)
@@ -115,7 +117,9 @@ pub fn broker_owner_serve<B: BrokerBackendV1>(root: text, daemon: text, backend:
     if file_exists(stop):
         file_delete(stop)
     var owner = owner_load_state(cfg, daemon, time_now_monotonic_ms())
-    owner_publish_state(cfg, owner)
+    if not owner_publish_state(cfg, owner):
+        broker_owner_release(receipt)
+        return false
     registry_publish(root, DaemonRecordV1(name: daemon, endpoint_dir: broker_dir(root, daemon), pid: getpid(),
         incarnation: owner.incarnation, started_at: time_now_unix_micros()))
     var be = backend
