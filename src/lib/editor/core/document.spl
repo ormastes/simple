@@ -9,7 +9,8 @@ use std.editor.view.markdown_state.{MarkdownState}
 use std.editor.view.md_editing.{MdEditorState, md_editor_state_new}
 use std.editor.view.outline_panel.{OutlineItem, OutlinePanel, outline_panel_from_items, outline_panel_new}
 use std.editor.view.preview_pane.{preview_pane_create}
-use std.io_runtime.{file_read, file_write}
+use std.io_runtime.{file_read}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write_status, file_atomic_write_last_error}
 
 fn _language_id_from_path(path: text) -> text:
     if path.ends_with(".md") or path.ends_with(".markdown"):
@@ -25,6 +26,19 @@ fn _language_id_from_path(path: text) -> text:
     if path.ends_with(".js") or path.ends_with(".jsx"):
         return "javascript"
     "plaintext"
+
+# Typed outcome of EditorDocument.save_result. Io carries the native step and
+# errno, e.g. "step=temp-open errno=13 (EACCES: permission denied)".
+pub enum DocumentSaveError:
+    NoPath
+    Encoding(detail: text)
+    Io(detail: text)
+
+pub fn document_save_error_text(error: DocumentSaveError) -> text:
+    match error:
+        case DocumentSaveError.NoPath: "document has no path"
+        case DocumentSaveError.Encoding(detail): "encoding refused: {detail}"
+        case DocumentSaveError.Io(detail): "write failed: {detail}"
 
 class EditorDocument:
     id: EditorDocumentId
@@ -138,14 +152,24 @@ class EditorDocument:
         me.id
 
     me save(new_content: text) -> bool:
+        me.save_result(new_content).is_ok()
+
+    # Atomic save (UAK-DOC): stage a temp file beside the target, fsync it,
+    # rename it over the target. Ok only after the rename succeeded; on any
+    # Err the file on disk is the original, byte-identical, no staging file
+    # remains, and the document stays modified.
+    me save_result(new_content: text) -> Result<Nil, DocumentSaveError>:
         if me._path == "":
-            return false
-        val ok = file_write(me._path, new_content)
-        if ok:
-            me.content = new_content
-            me.cached_md_stats = md_compute_stats(new_content)
-            me.modified = false
-        ok
+            return Err(DocumentSaveError.NoPath)
+        val status = file_atomic_write_status(me._path, new_content)
+        if status == 1:
+            return Err(DocumentSaveError.Encoding("content is not encodable as UTF-8"))
+        if status != 0:
+            return Err(DocumentSaveError.Io(file_atomic_write_last_error()))
+        me.content = new_content
+        me.cached_md_stats = md_compute_stats(new_content)
+        me.modified = false
+        Ok(nil)
 
 fn _editor_document_outline_from_content(content: text) -> OutlinePanel:
     val lines = content.split("\n")

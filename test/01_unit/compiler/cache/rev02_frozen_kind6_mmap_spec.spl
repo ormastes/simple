@@ -1,0 +1,578 @@
+# @cover src/compiler/00.common/cache_contract/canonical_cache_codec_v1.spl 80%
+# @cover src/compiler/80.driver/cache/cas/verified_cas_store.spl 80%
+# @cover src/compiler/80.driver/cache/cas/verified_cas_kind_registry_v1.spl 80%
+"""
+REV-02 / IAS M2 unit specification for canonical_cache_codec_v1 Kind ID 6
+(FrozenImmutable<T>) binary / .spab / FPT1 encoding, CAS registry admission,
+fail-closed header/seal/bounds checks, and O(1) MAP_SHARED / ReadOnlyFileViewV1
+zero-copy integration.
+"""
+
+use std.spec.*
+use std.common.crypto.sha256.{sha256_text}
+use std.common.string_core.{text_to_bytes}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw, file_write_bytes}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.read_only_file_view.{
+    PersistentMappedFileViewV1, ReadOnlyFileViewErrorV1}
+use std.nogc_sync_mut.io_runtime.{time_now_unix_micros, file_read_nullable}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.sffi.host_heap.{is_interpreter_runtime}
+use std.async.cancellation.{cancellation_registry_live_count}
+use compiler.common.cache_contract.canonical_cache_codec_v1.{
+    canonical_cache_kind_source_blob_v1,
+    canonical_cache_kind_compile_snapshot_v1,
+    canonical_cache_kind_public_summary_v1,
+    canonical_cache_kind_file_ast_v1,
+    canonical_cache_kind_semantic_read_set_v1,
+    canonical_cache_kind_frozen_immutable_v1,
+    canonical_cache_encode_envelope_v1,
+    canonical_cache_object_digest_v1,
+    CANONICAL_FROZEN_ENVELOPE_AND_HEADER_BYTES_V1,
+    CANONICAL_SPAB_HEADER_BYTES_V1,
+    CANONICAL_SPAB_SECTION_ENTRY_BYTES_V1,
+    CANONICAL_FPT1_MIN_BYTES_V1,
+    CANONICAL_FPT1_MAGIC_U32_LE_V1,
+    FrozenPayloadFormatV1,
+    canonical_frozen_format_tag_v1,
+    canonical_frozen_format_from_tag_v1,
+    canonical_frozen_immutable_build_v1,
+    canonical_frozen_immutable_encode_v1,
+    canonical_frozen_immutable_encode_parts_v1,
+    canonical_frozen_immutable_inspect_header_v1,
+    canonical_frozen_immutable_verify_envelope_v1,
+    canonical_frozen_immutable_decode_v1,
+    canonical_frozen_spab_validate_header_and_sections_v1
+}
+use compiler.driver.cache.cas.verified_cas_kind_registry_v1.{
+    verified_cas_kind_known_v1, verified_cas_kind_available_v1,
+    verified_cas_kind_schema_v1, verified_cas_verify_kind_bytes_v1}
+use compiler.driver.cache.cas.verified_cas_store.{
+    VerifiedCasMappedTransportV1,
+    VerifiedCasFrozenMappedViewV1,
+    verified_cas_digest_v1,
+    verified_cas_object_path_v1,
+    verified_cas_put_v1,
+    verified_cas_get_v1,
+    verified_cas_frozen_mmap_port_custom_v1,
+    verified_cas_open_frozen_mapped_v1,
+    verified_cas_open_frozen_mapped_with_port_v1,
+    verified_cas_frozen_mapped_read_slice_v1,
+    verified_cas_frozen_mapped_read_slice_with_port_v1,
+    verified_cas_frozen_mapped_read_u32_le_v1,
+    verified_cas_frozen_mapped_read_u32_le_with_port_v1,
+    verified_cas_frozen_mapped_read_u64_le_v1,
+    verified_cas_frozen_mapped_read_u64_le_with_port_v1,
+    verified_cas_frozen_mapped_read_utf8_v1,
+    verified_cas_frozen_mapped_read_utf8_with_port_v1,
+    verified_cas_close_frozen_mapped_v1,
+    verified_cas_close_frozen_mapped_with_port_v1
+}
+
+val TMP_ROOT: text = get_temp_dir().replace("\\", "/")
+
+fn _d(label: text) -> text: sha256_text(label)
+
+fn _push_u16_le(mut out: [u8], v: i64) -> [u8]:
+    out.push((v & 255) as u8)
+    out.push(((v >> 8) & 255) as u8)
+    out
+
+fn _push_u32_le(mut out: [u8], v: i64) -> [u8]:
+    var s = 0
+    while s < 32:
+        out.push(((v >> s) & 255) as u8)
+        s = s + 8
+    out
+
+fn _push_u64_le(mut out: [u8], v: i64) -> [u8]:
+    var s = 0
+    while s < 64:
+        out.push(((v >> s) & 255) as u8)
+        s = s + 8
+    out
+
+fn _push_zeros(mut out: [u8], count: i64) -> [u8]:
+    var chunk: [u8] = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8
+    ]
+    var rem = count
+    while rem >= 64:
+        for b in chunk:
+            out.push(b)
+        rem = rem - 64
+    var i: i64 = 0
+    while i < rem:
+        out.push(0u8)
+        i = i + 1
+    out
+
+fn _pad_64(mut out: [u8]) -> [u8]:
+    while out.len() % 64 != 0:
+        out.push(0u8)
+    out
+
+fn _make_spab_10k_nodes_fixture() -> ([u8], i64, i64):
+    # Builds a valid SPLARTF1 (.spab v1) blob with 3 sorted sections:
+    #   0x0001: decl pool (64B)
+    #   0x0200: 10,000-node kind-tag pool + 4B tail sentinel (10,112B, 64B-aligned)
+    #   0x0502: string bytes containing "fn_9999" at offset 0 of section
+    val sec1_off: i64 = 192
+    val sec1_len: i64 = 64
+    val sec2_off: i64 = 256
+    val sec2_len: i64 = 10112
+    val sec3_off: i64 = sec2_off + sec2_len  # 10368 (multiple of 64)
+    val str_bytes = text_to_bytes("fn_9999\u0000")
+    val sec3_len: i64 = str_bytes.len()
+    val total_blob_bytes: i64 = sec3_off + 64
+
+    var out: [u8] = []
+    # 64B SPLARTF1 header
+    for b in text_to_bytes("SPLARTF1"):
+        out.push(b)
+    out = _push_u16_le(out, 1)      # format_version
+    out = _push_u16_le(out, 1)      # min_reader_version
+    out = _push_u16_le(out, 64)     # header_bytes
+    out = _push_u16_le(out, 32)     # section_entry_bytes
+    out = _push_u32_le(out, 4)      # flags = SPAB_FLAG_STRINGS_UTF8
+    out = _push_u32_le(out, 3)      # section_count = 3
+    out = _push_u64_le(out, 64)     # section_table_offset = 64
+    out = _push_u64_le(out, total_blob_bytes)
+    out = _push_zeros(out, 24)      # module_key[16] + reserved[8]
+
+    # Section entry 0: id=0x0001
+    out = _push_u32_le(out, 1)
+    out = _push_u16_le(out, 32769)
+    out = _push_u16_le(out, 0)
+    out = _push_u64_le(out, sec1_off)
+    out = _push_u64_le(out, sec1_len)
+    out = _push_zeros(out, 8)
+
+    # Section entry 1: id=0x0200 (10,000 nodes)
+    out = _push_u32_le(out, 512)
+    out = _push_u16_le(out, 32769)
+    out = _push_u16_le(out, 0)
+    out = _push_u64_le(out, sec2_off)
+    out = _push_u64_le(out, sec2_len)
+    out = _push_zeros(out, 8)
+
+    # Section entry 2: id=0x0502 (string pool)
+    out = _push_u32_le(out, 1282)
+    out = _push_u16_le(out, 32774)
+    out = _push_u16_le(out, 0)
+    out = _push_u64_le(out, sec3_off)
+    out = _push_u64_le(out, sec3_len)
+    out = _push_zeros(out, 8)
+
+    # Pad section table (64 + 96 = 160) to 192
+    out = _pad_64(out)
+    # Section 1 (64B)
+    out = _push_u32_le(out, 10000)
+    out = _push_zeros(out, 60)
+    # Section 2 (10,112B: write recognizable u32 tag 0xCAFE1234 at last node)
+    out = _push_zeros(out, sec2_len - 4)
+    out = _push_u32_le(out, 0xCAFE1234)
+    # Section 3 (64B padded)
+    for b in str_bytes:
+        out.push(b)
+    out = _pad_64(out)
+    (out, sec2_off + sec2_len - 4, sec3_off)
+
+fn _make_fpt1_fixture() -> [u8]:
+    var out: [u8] = []
+    out = _push_u32_le(out, CANONICAL_FPT1_MAGIC_U32_LE_V1)
+    out = _push_u32_le(out, 1)
+    out = _push_zeros(out, CANONICAL_FPT1_MIN_BYTES_V1 - 8)
+    out
+
+fn _read_smaps_private_dirty_kb() -> i64:
+    val content = file_read_nullable("/proc/self/smaps_rollup") ?? ""
+    if content == "":
+        return -1
+    for line in content.split("\n"):
+        if line.starts_with("Private_Dirty:"):
+            val trimmed = line.replace("Private_Dirty:", "").replace("kB", "").trim()
+            return trimmed.to_int()
+    -1
+
+fn _sort_i64(values: [i64]) -> [i64]:
+    var out: [i64] = []
+    for v in values:
+        out.push(v)
+    var i: i64 = 1
+    while i < out.len():
+        val held = out[i]
+        var j = i
+        while j > 0 and held < out[j - 1]:
+            out[j] = out[j - 1]
+            j = j - 1
+        out[j] = held
+        i = i + 1
+    out
+
+# Mock port state for exercising PersistentMappedFileViewV1 callback wiring
+# in pre-Stage-2 interpreter while strictly counting every byte read.
+var _mock_slab_bytes: [u8] = []
+var _mock_bytes_read: i64 = 0
+var _mock_close_calls: i64 = 0
+var _mock_open_should_fail: bool = false
+
+fn _mock_open(root: text, rel: text) -> Result<PersistentMappedFileViewV1, ReadOnlyFileViewErrorV1>:
+    if _mock_open_should_fail or rel.contains(".."):
+        return Err(ReadOnlyFileViewErrorV1.path_outside_snapshot)
+    Ok(PersistentMappedFileViewV1(map_handle: 77, size: _mock_slab_bytes.len(), open: true))
+
+fn _mock_size(view: PersistentMappedFileViewV1) -> i64:
+    if not view.open:
+        return -1
+    _mock_slab_bytes.len()
+
+fn _mock_slice(view: PersistentMappedFileViewV1, off: u64, length: u64) -> Result<[u8], ReadOnlyFileViewErrorV1>:
+    if not view.open:
+        return Err(ReadOnlyFileViewErrorV1.closed)
+    val o = off.to_i64()
+    val n = length.to_i64()
+    if o < 0 or n < 0 or o > _mock_slab_bytes.len() or n > _mock_slab_bytes.len() - o:
+        return Err(ReadOnlyFileViewErrorV1.invalid_range)
+    var out: [u8] = []
+    var i: i64 = 0
+    while i < n:
+        out.push(_mock_slab_bytes[o + i])
+        i = i + 1
+    _mock_bytes_read = _mock_bytes_read + n
+    Ok(out)
+
+fn _mock_u32(view: PersistentMappedFileViewV1, off: u64) -> Result<i64, ReadOnlyFileViewErrorV1>:
+    val b = _mock_slice(view, off, 4u64)?
+    Ok((b[0] as i64) | ((b[1] as i64) << 8) | ((b[2] as i64) << 16) | ((b[3] as i64) << 24))
+
+fn _mock_u64(view: PersistentMappedFileViewV1, off: u64) -> Result<i64, ReadOnlyFileViewErrorV1>:
+    val b = _mock_slice(view, off, 8u64)?
+    var val_i64: i64 = 0
+    var i: i64 = 7
+    while i >= 0:
+        var byte_val = b[i] as i64
+        if i == 7 and byte_val >= 128:
+            byte_val = byte_val - 256
+        val_i64 = val_i64 * 256 + byte_val
+        i = i - 1
+    Ok(val_i64)
+
+fn _mock_utf8(view: PersistentMappedFileViewV1, off: u64, byte_len: u64) -> Result<text, ReadOnlyFileViewErrorV1>:
+    val b = _mock_slice(view, off, byte_len)?
+    var chars: [text] = []
+    for byte in b:
+        chars.push((byte as i64).to_char())
+    Ok(chars.join(""))
+
+fn _mock_close(view: PersistentMappedFileViewV1) -> bool:
+    if not view.open:
+        return false
+    _mock_close_calls = _mock_close_calls + 1
+    true
+
+describe "REV-02 / IAS M2 canonical_cache_codec_v1 Kind ID 6":
+    it "preserves kinds 1..5 and registers kind id 6 with deterministic framing":
+        expect(canonical_cache_kind_source_blob_v1()).to_equal(1)
+        expect(canonical_cache_kind_compile_snapshot_v1()).to_equal(2)
+        expect(canonical_cache_kind_public_summary_v1()).to_equal(3)
+        expect(canonical_cache_kind_file_ast_v1()).to_equal(4)
+        expect(canonical_cache_kind_semantic_read_set_v1()).to_equal(5)
+        expect(canonical_cache_kind_frozen_immutable_v1()).to_equal(6)
+        expect(canonical_frozen_format_tag_v1(FrozenPayloadFormatV1.Spab)).to_equal(1)
+        expect(canonical_frozen_format_tag_v1(FrozenPayloadFormatV1.Fpt1)).to_equal(2)
+        expect(canonical_frozen_format_tag_v1(FrozenPayloadFormatV1.Sdn)).to_equal(3)
+        expect(canonical_frozen_format_tag_v1(FrozenPayloadFormatV1.Raw)).to_equal(4)
+        expect(canonical_frozen_format_from_tag_v1(99).is_none()).to_equal(true)
+
+        val fpt = _make_fpt1_fixture()
+        val enc = canonical_frozen_immutable_encode_parts_v1(
+            "simple.hir.provider/v1", _d("Pair<i64,text>"), "rev:100",
+            FrozenPayloadFormatV1.Fpt1, fpt).unwrap()
+        val dec = canonical_frozen_immutable_decode_v1(
+            enc, "simple.hir.provider/v1", _d("Pair<i64,text>"), "rev:100")
+        expect(dec.ok).to_equal(true)
+        val val_obj = dec.value.unwrap()
+        expect(val_obj.payload_bytes).to_equal(fpt)
+        expect(canonical_frozen_immutable_encode_v1(val_obj)).to_equal(enc)
+        expect(dec.cas_object_digest).to_equal(canonical_cache_object_digest_v1(enc))
+
+    it "fails closed with typed codes on schema, type_args, revision, truncation, unknown kind, and tamper":
+        val fpt = _make_fpt1_fixture()
+        val schema_id = "simple.frozen-spab/v1"
+        val type_args = _d("Vec<i64>")
+        val rev_id = "rev:7"
+        val enc = canonical_frozen_immutable_encode_parts_v1(
+            schema_id, type_args, rev_id, FrozenPayloadFormatV1.Fpt1, fpt).unwrap()
+
+        val wrong_schema = canonical_frozen_immutable_decode_v1(
+            enc, "simple.other/v1", type_args, rev_id)
+        expect(wrong_schema.ok).to_equal(false)
+        expect(wrong_schema.error).to_start_with("E_FROZEN_SCHEMA_MISMATCH")
+
+        val wrong_args = canonical_frozen_immutable_decode_v1(
+            enc, schema_id, _d("Vec<text>"), rev_id)
+        expect(wrong_args.ok).to_equal(false)
+        expect(wrong_args.error).to_start_with("E_FROZEN_TYPE_ARGS_MISMATCH")
+
+        val stale_rev = canonical_frozen_immutable_decode_v1(
+            enc, schema_id, type_args, "rev:8")
+        expect(stale_rev.ok).to_equal(false)
+        expect(stale_rev.error).to_start_with("E_FROZEN_REVISION_STALE")
+
+        # Unknown kind (kind 99) and truncated envelope
+        val unknown_kind = canonical_cache_encode_envelope_v1(99, 1, [1u8, 2u8])
+        val unknown_res = canonical_frozen_immutable_decode_v1(
+            unknown_kind, schema_id, type_args, rev_id)
+        expect(unknown_res.ok).to_equal(false)
+        expect(unknown_res.error).to_start_with("E_FROZEN_TAMPERED")
+
+        var trunc: [u8] = []
+        var ti: i64 = 0
+        while ti < 100:
+            trunc.push(enc[ti])
+            ti = ti + 1
+        expect(canonical_frozen_immutable_decode_v1(trunc, schema_id, type_args, rev_id).error).to_start_with("E_FROZEN_TAMPERED")
+
+        # Tampered inner payload byte
+        var tampered_payload = enc.copy()
+        tampered_payload[enc.len() - 1] = 255u8
+        expect(canonical_frozen_immutable_decode_v1(tampered_payload, schema_id, type_args, rev_id).error).to_start_with("E_FROZEN_TAMPERED")
+
+        # Tampered inner seal byte
+        var tampered_seal = enc.copy()
+        tampered_seal[56 + 105] = ((tampered_seal[56 + 105] as i64) ^ 1) as u8
+        expect(canonical_frozen_immutable_decode_v1(tampered_seal, schema_id, type_args, rev_id).error).to_start_with("E_FROZEN_TAMPERED")
+
+        # Tampered header flags in SMPLCAV1 (byte 12) and FRZNIMM1 (byte 56+12=68)
+        var bad_env_flags = enc.copy()
+        bad_env_flags[12] = 1u8
+        expect(canonical_frozen_immutable_inspect_header_v1(bad_env_flags, schema_id, type_args, rev_id).error).to_start_with("E_FROZEN_TAMPERED")
+        var bad_inner_flags = enc.copy()
+        bad_inner_flags[56 + 12] = 1u8
+        expect(canonical_frozen_immutable_inspect_header_v1(bad_inner_flags, schema_id, type_args, rev_id).error).to_start_with("E_FROZEN_TAMPERED")
+
+        # Empty pin expectations must fail closed (never bypass schema/type_args/revision check)
+        expect(canonical_frozen_immutable_inspect_header_v1(enc, "", type_args, rev_id).error).to_start_with("E_FROZEN_TAMPERED")
+        expect(canonical_frozen_immutable_inspect_header_v1(enc, schema_id, "", rev_id).error).to_start_with("E_FROZEN_TAMPERED")
+        expect(canonical_frozen_immutable_inspect_header_v1(enc, schema_id, type_args, "").error).to_start_with("E_FROZEN_TAMPERED")
+        expect(canonical_frozen_immutable_decode_v1(enc, "", type_args, rev_id).error).to_start_with("E_FROZEN_TAMPERED")
+
+        # Reject invalid FPT1 (< 116 bytes) and corrupted/overlapping .spab section table
+        val bad_fpt = canonical_frozen_immutable_build_v1(
+            schema_id, type_args, rev_id, FrozenPayloadFormatV1.Fpt1, [1u8, 2u8])
+        expect(bad_fpt.is_err()).to_equal(true)
+        expect(bad_fpt.unwrap_err()).to_start_with("E_FROZEN_TAMPERED")
+
+        val (valid_spab, _, _) = _make_spab_10k_nodes_fixture()
+        var spab_hdr64: [u8] = []
+        var hi: i64 = 0
+        while hi < 64:
+            spab_hdr64.push(valid_spab[hi])
+            hi = hi + 1
+        var spab_tbl96: [u8] = []
+        while hi < 160:
+            spab_tbl96.push(valid_spab[hi])
+            hi = hi + 1
+        expect(canonical_frozen_spab_validate_header_and_sections_v1(spab_hdr64, spab_tbl96, valid_spab.len()).is_ok()).to_equal(true)
+        # Unsorted section IDs (swap section 1 id=512 down to id=1)
+        var unsorted_tbl = spab_tbl96.copy()
+        unsorted_tbl[32] = 1u8
+        unsorted_tbl[33] = 0u8
+        expect(canonical_frozen_spab_validate_header_and_sections_v1(spab_hdr64, unsorted_tbl, valid_spab.len()).unwrap_err()).to_start_with("E_FROZEN_TAMPERED")
+        # Overlapping section (section 1 offset points inside section 0 [192..256))
+        var overlap_tbl = spab_tbl96.copy()
+        overlap_tbl[32 + 8] = 192u8
+        overlap_tbl[32 + 9] = 0u8
+        expect(canonical_frozen_spab_validate_header_and_sections_v1(spab_hdr64, overlap_tbl, valid_spab.len()).unwrap_err()).to_start_with("E_FROZEN_TAMPERED")
+        # Reject overlapping .spab inside canonical_frozen_immutable_build_v1 as well
+        var overlap_spab = valid_spab.copy()
+        overlap_spab[64 + 32 + 8] = 192u8
+        overlap_spab[64 + 32 + 9] = 0u8
+        expect(canonical_frozen_immutable_build_v1(schema_id, type_args, rev_id, FrozenPayloadFormatV1.Spab, overlap_spab).unwrap_err()).to_start_with("E_FROZEN_TAMPERED")
+
+describe "REV-02 / IAS M2 verified_cas_store Kind 6 & O(1) MAP_SHARED":
+    it "admits kind id 6 in verified_cas_store without unknown-cas-kind and rejects tampered bytes":
+        val root = secure_temp_dir_raw(TMP_ROOT, "kind6-cas-")
+        expect(root.len()).to_be_greater_than(0)
+        expect(verified_cas_kind_known_v1("frozen_immutable")).to_equal(true)
+        expect(verified_cas_kind_available_v1("frozen_immutable")).to_equal(true)
+        expect(verified_cas_kind_schema_v1("frozen_immutable")).to_equal(1)
+
+        val payload = _make_fpt1_fixture()
+        val envelope = canonical_frozen_immutable_encode_parts_v1(
+            "simple.cas.frozen/v1", _d("AstPool"), "rev:11",
+            FrozenPayloadFormatV1.Fpt1, payload).unwrap()
+        val digest = verified_cas_digest_v1(envelope)
+
+        val obj_path = verified_cas_object_path_v1(root, "frozen_immutable", digest)
+        expect(obj_path.is_ok()).to_equal(true)
+        expect(obj_path.unwrap()).to_contain("/cas/frozen_immutable/")
+
+        # Absent lookup must succeed with present=false (never unknown-cas-kind)
+        val absent_res = verified_cas_get_v1(root, "frozen_immutable", digest, envelope.len())
+        expect(absent_res.is_ok()).to_equal(true)
+        expect(absent_res.unwrap().present).to_equal(false)
+
+        # Tampered kind-6 envelope must fail with CacheCorrupt before touching host CAS
+        var tampered = envelope.copy()
+        tampered[envelope.len() - 1] = 99u8
+        val bad_put = verified_cas_put_v1(root, "frozen_immutable", tampered)
+        expect(bad_put.is_err()).to_equal(true)
+        expect(bad_put.unwrap_err().reject.bounded_detail).to_contain("E_FROZEN_TAMPERED")
+
+        # Valid put passes all verification gates (note: pre-existing host C/Rust
+        # rt_cache_host_open_cas_kind_v1 allowlists only the 5 legacy names, so
+        # CacheUnavailable/cas-hierarchy-authority-unavailable is expected until
+        # runtime_cache_host_authority_v1 adds "frozen_immutable").
+        val put_res = verified_cas_put_v1(root, "frozen_immutable", envelope)
+        match put_res:
+            case Ok(stored_digest):
+                expect(stored_digest).to_equal(digest)
+                val got_res = verified_cas_get_v1(root, "frozen_immutable", digest, envelope.len())
+                expect(got_res.is_ok()).to_equal(true)
+                val got = got_res.unwrap()
+                expect(got.present).to_equal(true)
+                expect(got.kind).to_equal("frozen_immutable")
+                expect(got.canonical_envelope).to_equal(envelope)
+            case Err(err):
+                expect(err.reject.bounded_detail).to_equal("cas-hierarchy-authority-unavailable")
+        expect(dir_remove_all(root)).to_equal(true)
+
+    it "validates 10K-node .spab via PersistentMappedFileViewV1 port in O(1) without full-body scan":
+        val (spab_blob, last_node_off, str_off) = _make_spab_10k_nodes_fixture()
+        val schema_id = "simple.ast-pool.spab/v1"
+        val type_args = _d("AstPool<Module>")
+        val rev_id = "rev:2026-12-08"
+        val envelope = canonical_frozen_immutable_encode_parts_v1(
+            schema_id, type_args, rev_id, FrozenPayloadFormatV1.Spab, spab_blob).unwrap()
+
+        _mock_slab_bytes = envelope
+        _mock_bytes_read = 0
+        _mock_close_calls = 0
+        _mock_open_should_fail = false
+
+        val port = verified_cas_frozen_mmap_port_custom_v1(
+            _mock_open, _mock_size, _mock_slice, _mock_u32, _mock_u64, _mock_utf8, _mock_close)
+        val opened = verified_cas_open_frozen_mapped_with_port_v1(
+            port, "/tmp/snap", "graph_10k.spab.k6", schema_id, type_args, rev_id)
+        expect(opened.ok).to_equal(true)
+        val view = opened.view.unwrap()
+        expect(view.spab_section_count).to_equal(3)
+        expect(view.mapped_size).to_be_greater_than(10000)
+        # O(1) open+verify must inspect only fixed header + metadata + section dir, NOT the 10KB+ body
+        expect(_mock_bytes_read).to_be_less_than(512)
+        expect(view.header_bytes_read).to_be_less_than(512)
+
+        # Lazy zero-copy reads from the end of the 10,000-node pool and string table
+        expect(verified_cas_frozen_mapped_read_u32_le_with_port_v1(port, view, 20).unwrap()).to_equal(3)
+        expect(verified_cas_frozen_mapped_read_u64_le_with_port_v1(port, view, 32).unwrap()).to_equal(spab_blob.len())
+        expect(verified_cas_frozen_mapped_read_u32_le_with_port_v1(port, view, last_node_off).unwrap()).to_equal(0xCAFE1234)
+        expect(verified_cas_frozen_mapped_read_utf8_with_port_v1(port, view, str_off, 7).unwrap()).to_equal("fn_9999")
+
+        # Out-of-bounds read fails closed
+        expect(verified_cas_frozen_mapped_read_slice_with_port_v1(port, view, spab_blob.len() - 2, 8).is_err()).to_equal(true)
+
+        # Close and refuse post-close reads
+        val closed_view = verified_cas_close_frozen_mapped_with_port_v1(port, view)
+        expect(closed_view.open).to_equal(false)
+        expect(_mock_close_calls).to_equal(1)
+        expect(verified_cas_frozen_mapped_read_u32_le_with_port_v1(port, closed_view, 20).is_err()).to_equal(true)
+
+        # Fail closed on pin mismatch and empty pins through the port
+        val stale = verified_cas_open_frozen_mapped_with_port_v1(
+            port, "/tmp/snap", "graph_10k.spab.k6", schema_id, type_args, "rev:stale")
+        expect(stale.ok).to_equal(false)
+        expect(stale.error).to_start_with("E_FROZEN_REVISION_STALE")
+        expect(_mock_close_calls).to_equal(2)
+        val empty_pin_port = verified_cas_open_frozen_mapped_with_port_v1(
+            port, "/tmp/snap", "graph_10k.spab.k6", "", type_args, rev_id)
+        expect(empty_pin_port.ok).to_equal(false)
+        expect(empty_pin_port.error).to_start_with("E_FROZEN_TAMPERED")
+
+        # Reject short-returning slice port
+        val short_port = verified_cas_frozen_mmap_port_custom_v1(
+            _mock_open, _mock_size,
+            fn(v: PersistentMappedFileViewV1, off: u64, n: u64) -> Result<[u8], ReadOnlyFileViewErrorV1>: Ok([]),
+            _mock_u32, _mock_u64, _mock_utf8, _mock_close)
+        val short_open = verified_cas_open_frozen_mapped_with_port_v1(
+            short_port, "/tmp/snap", "graph_10k.spab.k6", schema_id, type_args, rev_id)
+        expect(short_open.ok).to_equal(false)
+        expect(short_open.error).to_start_with("E_FROZEN_TAMPERED")
+        expect(_mock_close_calls).to_equal(3)
+
+    it "opens real 10K-node .spab kind-6 backing file with O(1) verify, confinement, and latency/dirty probe":
+        val root = secure_temp_dir_raw(TMP_ROOT, "kind6-mmap-real-")
+        expect(root.len()).to_be_greater_than(0)
+        val (spab_blob, last_node_off, str_off) = _make_spab_10k_nodes_fixture()
+        val schema_id = "simple.ast-pool.spab/v1"
+        val type_args = _d("AstPool<Module>")
+        val rev_id = "rev:bench-10k"
+        val envelope = canonical_frozen_immutable_encode_parts_v1(
+            schema_id, type_args, rev_id, FrozenPayloadFormatV1.Spab, spab_blob).unwrap()
+        val file_path = root + "/graph_10k.spab.k6"
+        expect(file_write_bytes(file_path, envelope)).to_equal(true)
+
+        # Path escape must fail closed via openat+NOFOLLOW
+        val escape_res = verified_cas_open_frozen_mapped_v1(
+            root, "../escape.spab.k6", schema_id, type_args, rev_id)
+        expect(escape_res.ok).to_equal(false)
+        expect(escape_res.error).to_start_with("E_FROZEN_TAMPERED")
+
+        # Empty pin must fail closed on live/buffered open too
+        val empty_live = verified_cas_open_frozen_mapped_v1(
+            root, "graph_10k.spab.k6", schema_id, "", rev_id)
+        expect(empty_live.ok).to_equal(false)
+        expect(empty_live.error).to_start_with("E_FROZEN_TAMPERED")
+
+        # Real backing open + lazy read without leaking CancellationToken registry slots
+        val cancel_live_before = cancellation_registry_live_count()
+        val opened = verified_cas_open_frozen_mapped_v1(
+            root, "graph_10k.spab.k6", schema_id, type_args, rev_id)
+        expect(opened.ok).to_equal(true)
+        val view = opened.view.unwrap()
+        expect(view.spab_section_count).to_equal(3)
+        expect(view.header_bytes_read).to_be_less_than(512)
+        expect(verified_cas_frozen_mapped_read_u32_le_v1(view, last_node_off).unwrap()).to_equal(0xCAFE1234)
+        expect(verified_cas_frozen_mapped_read_utf8_v1(view, str_off, 7).unwrap()).to_equal("fn_9999")
+        var r_i: i64 = 0
+        while r_i < 60:
+            expect(verified_cas_frozen_mapped_read_u32_le_v1(view, 20).unwrap()).to_equal(3)
+            r_i = r_i + 1
+        val closed_v = verified_cas_close_frozen_mapped_v1(view)
+        expect(closed_v.open).to_equal(false)
+        expect(cancellation_registry_live_count()).to_equal(cancel_live_before)
+
+        # Benchmark probe: 25 open+verify+close iterations on the 10K-node real file
+        val dirty_before = _read_smaps_private_dirty_kb()
+        var samples_us: [i64] = []
+        var iter: i64 = 0
+        while iter < 25:
+            val t0 = time_now_unix_micros()
+            val probe_open = verified_cas_open_frozen_mapped_v1(
+                root, "graph_10k.spab.k6", schema_id, type_args, rev_id)
+            expect(probe_open.ok).to_equal(true)
+            val pv = probe_open.view.unwrap()
+            _ = verified_cas_close_frozen_mapped_v1(pv)
+            val dt = time_now_unix_micros() - t0
+            samples_us.push(if dt >= 0: dt else: 0)
+            iter = iter + 1
+        val dirty_after = _read_smaps_private_dirty_kb()
+        val sorted = _sort_i64(samples_us)
+        val p50_us = sorted[sorted.len() / 2]
+        val p95_idx = (sorted.len() * 95) / 100
+        val p95_us = sorted[if p95_idx < sorted.len(): p95_idx else: sorted.len() - 1]
+        val interpreted = is_interpreter_runtime()
+        print("rev02_kind6_probe interpreted={interpreted} file_bytes={envelope.len()} header_read_bytes={view.header_bytes_read} p50_us={p50_us} p95_us={p95_us} smaps_private_dirty_before_kb={dirty_before} smaps_private_dirty_after_kb={dirty_after}")
+        if not interpreted:
+            expect(p95_us <= 150).to_equal(true)
+            if dirty_before >= 0 and dirty_after >= 0:
+                expect(dirty_after - dirty_before).to_equal(0)
+        expect(dir_remove_all(root)).to_equal(true)

@@ -1,9 +1,23 @@
 use std.spec.{describe, it, expect}
 use app.cli.worker_hir_owner_v1.{
+    WorkerHirOwnerV1,
     worker_hir_cleanup_deadline_v1,
     worker_hir_remaining_budget_v1,
     worker_hir_should_emit_stderr_v1,
+    worker_hir_tick_steady_gate_v1,
+    worker_hir_state_steady_v1,
+    worker_hir_packet_steady_v1,
     PROCESS_OBSERVATION_V4_MAX_WALL_BUDGET_NS}
+use std.nogc_sync_mut.io.process_observation_v4.{PROCESS_OBSERVATION_RESERVED_READY_V4,
+    PROCESS_OBSERVATION_RESERVED_NO_CHILD_V4}
+use std.common.process.observation_v4.{ProcessObservationPacketKindV4}
+
+# An owner with no reservation, as a retired or never-launched worker leaves it.
+fn unreserved_owner(done: bool, cleanup_deadline_ms: i64) -> WorkerHirOwnerV1:
+    WorkerHirOwnerV1(executable: [], directory: [], reservations: [], deadline_ms: 10000,
+        cleanup_deadline_ms: cleanup_deadline_ms, cancelled: false, deadline_expired: false,
+        uncertain_launch: false, done: done, stopped: done, code: 0, reason: "", budget_ms: 10000,
+        _stderr_emitted: false, _owns_exec_pin: false)
 
 describe "worker_hir_owner_v1 helpers":
     it "preserves an existing cleanup deadline and adds 5s grace otherwise":
@@ -21,3 +35,50 @@ describe "worker_hir_owner_v1 helpers":
         expect(worker_hir_should_emit_stderr_v1(false, true)).to_equal(true)
         expect(worker_hir_should_emit_stderr_v1(true, true)).to_equal(false)
         expect(worker_hir_should_emit_stderr_v1(false, false)).to_equal(false)
+
+# The coordinator skips tick() (and its unreclaimed receipt) only when the tick
+# would change nothing; every branch of tick_observed_v1 that writes a field
+# must read as not steady.
+describe "worker_hir steady tick":
+    it "is steady only for a live, uncancelled owner inside its deadline with a reservation":
+        expect(worker_hir_tick_steady_gate_v1(false, 1000, false, 5000, false, 0, true)).to_equal(true)
+
+    it "is not steady once done, cancelled, or asked to cancel":
+        expect(worker_hir_tick_steady_gate_v1(true, 1000, false, 5000, false, 0, true)).to_equal(false)
+        expect(worker_hir_tick_steady_gate_v1(false, 1000, false, 5000, true, 0, true)).to_equal(false)
+        expect(worker_hir_tick_steady_gate_v1(false, 1000, true, 5000, false, 0, true)).to_equal(false)
+
+    it "is not steady on a failed clock or at the wall deadline":
+        expect(worker_hir_tick_steady_gate_v1(false, 0, false, 5000, false, 0, true)).to_equal(false)
+        expect(worker_hir_tick_steady_gate_v1(false, -1, false, 5000, false, 0, true)).to_equal(false)
+        expect(worker_hir_tick_steady_gate_v1(false, 5000, false, 5000, false, 0, true)).to_equal(false)
+        expect(worker_hir_tick_steady_gate_v1(false, 4999, false, 5000, false, 0, true)).to_equal(true)
+
+    it "is not steady with a cleanup deadline armed or no reservation":
+        expect(worker_hir_tick_steady_gate_v1(false, 1000, false, 5000, false, 6000, true)).to_equal(false)
+        expect(worker_hir_tick_steady_gate_v1(false, 1000, false, 5000, false, -1, true)).to_equal(false)
+        expect(worker_hir_tick_steady_gate_v1(false, 1000, false, 5000, false, 0, false)).to_equal(false)
+
+    it "treats a ready or no-child reservation as a change":
+        expect(worker_hir_state_steady_v1(PROCESS_OBSERVATION_RESERVED_READY_V4)).to_equal(false)
+        expect(worker_hir_state_steady_v1(PROCESS_OBSERVATION_RESERVED_NO_CHILD_V4)).to_equal(false)
+        expect(worker_hir_state_steady_v1(4)).to_equal(true)
+
+    it "treats a frozen or cleanup-frozen packet as a change and a poll as steady":
+        expect(worker_hir_packet_steady_v1(ProcessObservationPacketKindV4.Poll)).to_equal(true)
+        expect(worker_hir_packet_steady_v1(ProcessObservationPacketKindV4.Frozen)).to_equal(false)
+        expect(worker_hir_packet_steady_v1(ProcessObservationPacketKindV4.CleanupFrozen)).to_equal(false)
+
+    it "reports an owner without a reservation as not steady and leaves its fields alone":
+        val owner = unreserved_owner(false, 0)
+        expect(owner.tick_is_steady_v1(false, 1000)).to_equal(false)
+        expect(owner.done).to_equal(false)
+        expect(owner.cancelled).to_equal(false)
+        expect(owner.cleanup_deadline_ms).to_equal(0)
+        expect(owner.code).to_equal(0)
+        expect(owner.reason).to_equal("")
+
+    it "reports a done owner as not steady":
+        val owner = unreserved_owner(true, 0)
+        expect(owner.tick_is_steady_v1(false, 1000)).to_equal(false)
+        expect(owner.done).to_equal(true)

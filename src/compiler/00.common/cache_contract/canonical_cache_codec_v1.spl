@@ -18,6 +18,9 @@ pub fn canonical_cache_kind_source_blob_v1() -> i64: 1
 pub fn canonical_cache_kind_compile_snapshot_v1() -> i64: 2
 pub fn canonical_cache_kind_file_ast_v1() -> i64: 4
 pub fn canonical_cache_kind_semantic_read_set_v1() -> i64: 5
+# reason: wire-format cache kind tag enum ordinal matching CCH1 specification
+@allow(primitive_api)
+pub fn canonical_cache_kind_frozen_immutable_v1() -> i64: 6
 
 # Cache codecs must remain executable in the self-hosted interpreter, whose
 # runtime surface does not provide secure_memory's rt_array_data_ptr seam.
@@ -1599,3 +1602,628 @@ pub fn canonical_public_summary_decode_v1(bytes: [u8]) -> PublicSummaryDecodeV1:
     if canonical_public_summary_payload_v1(summary).len() == 0:
         return _summary_decode_failure_v1("noncanonical_summary_identity_or_graph")
     PublicSummaryDecodeV1(ok: true, value: summary, error: "")
+
+# ============================================================================
+# Kind ID 6: FrozenImmutable<T> binary / .spab / FPT1 zero-copy codec
+# ============================================================================
+
+pub val CANONICAL_FROZEN_HEADER_BYTES_V1: i64 = 136
+pub val CANONICAL_FROZEN_ENVELOPE_AND_HEADER_BYTES_V1: i64 = 192
+pub val CANONICAL_FROZEN_MAGIC_V1: text = "FRZNIMM1"
+pub val CANONICAL_FROZEN_SEAL_DOMAIN_V1: text = "simple.frozen-immutable-bin-seal/v1"
+pub val CANONICAL_FROZEN_FORMAT_SPAB_V1: i64 = 1
+pub val CANONICAL_FROZEN_FORMAT_FPT1_V1: i64 = 2
+pub val CANONICAL_FROZEN_FORMAT_SDN_V1: i64 = 3
+pub val CANONICAL_FROZEN_FORMAT_RAW_V1: i64 = 4
+pub val CANONICAL_SPAB_HEADER_BYTES_V1: i64 = 64
+pub val CANONICAL_SPAB_SECTION_ENTRY_BYTES_V1: i64 = 32
+pub val CANONICAL_SPAB_MAX_SECTIONS_V1: i64 = 4096
+pub val CANONICAL_FPT1_MIN_BYTES_V1: i64 = 116
+pub val CANONICAL_FPT1_MAGIC_U32_LE_V1: i64 = 827609158
+
+pub enum FrozenPayloadFormatV1:
+    Spab
+    Fpt1
+    Sdn
+    Raw
+
+pub struct CanonicalFrozenImmutableV1:
+    schema_id: text
+    type_args_digest: text
+    revision_id: text
+    payload_format: FrozenPayloadFormatV1
+    payload_bytes: [u8]
+    payload_digest: text
+    seal_sha256: text
+
+# reason: O(1) decoded header metadata carries wire byte counts and inner payload offset
+@allow(primitive_api)
+pub struct CanonicalFrozenImmutableHeaderV1:
+    schema_id: text
+    type_args_digest: text
+    revision_id: text
+    payload_format: FrozenPayloadFormatV1
+    payload_len: i64
+    payload_digest: text
+    seal_sha256: text
+    inner_payload_offset: i64
+
+# reason: fixed 192-byte CCH1+FRZNIMM1 wire header fields and framing bounds
+@allow(primitive_api)
+pub struct CanonicalFrozenImmutableFixedHeaderV1:
+    ok: bool
+    payload_format: FrozenPayloadFormatV1
+    schema_id_len: i64
+    revision_id_len: i64
+    payload_len: i64
+    type_args_digest: text
+    payload_digest: text
+    seal_sha256: text
+    envelope_payload_len: i64
+    inner_payload_offset: i64
+    error: text
+
+# reason: typed decode outcome carries ok status alongside optional decoded value
+@allow(primitive_api)
+pub struct CanonicalFrozenImmutableDecodeV1:
+    ok: bool
+    value: CanonicalFrozenImmutableV1?
+    cas_object_digest: text
+    error: text
+
+# reason: O(1) header inspect outcome carries ok status and .spab section count
+@allow(primitive_api)
+pub struct CanonicalFrozenImmutableInspectV1:
+    ok: bool
+    header: CanonicalFrozenImmutableHeaderV1?
+    spab_section_count: i64
+    error: text
+
+# reason: wire-format enum tag encoding for kind-6 payload format
+@allow(primitive_api)
+pub fn canonical_frozen_format_tag_v1(fmt: FrozenPayloadFormatV1) -> i64:
+    match fmt:
+        case FrozenPayloadFormatV1.Spab: CANONICAL_FROZEN_FORMAT_SPAB_V1
+        case FrozenPayloadFormatV1.Fpt1: CANONICAL_FROZEN_FORMAT_FPT1_V1
+        case FrozenPayloadFormatV1.Sdn: CANONICAL_FROZEN_FORMAT_SDN_V1
+        case FrozenPayloadFormatV1.Raw: CANONICAL_FROZEN_FORMAT_RAW_V1
+
+# reason: wire-format enum tag decoding for kind-6 payload format
+@allow(primitive_api)
+pub fn canonical_frozen_format_from_tag_v1(tag: i64) -> FrozenPayloadFormatV1?:
+    # Use if/elif instead of match to avoid emitting .rodata jump tables in SMF.
+    if tag == CANONICAL_FROZEN_FORMAT_SPAB_V1:
+        return Some(FrozenPayloadFormatV1.Spab)
+    elif tag == CANONICAL_FROZEN_FORMAT_FPT1_V1:
+        return Some(FrozenPayloadFormatV1.Fpt1)
+    elif tag == CANONICAL_FROZEN_FORMAT_SDN_V1:
+        return Some(FrozenPayloadFormatV1.Sdn)
+    elif tag == CANONICAL_FROZEN_FORMAT_RAW_V1:
+        return Some(FrozenPayloadFormatV1.Raw)
+    None
+
+fn _frozen_bytes_match_ascii_v1(bytes: [u8], offset: i64, expected_ascii: text) -> bool:
+    val expected = text_to_bytes(expected_ascii)
+    if offset < 0 or offset > bytes.len() - expected.len():
+        return false
+    var i = 0
+    while i < expected.len():
+        if bytes[offset + i] != expected[i]:
+            return false
+        i = i + 1
+    true
+
+fn _frozen_lp_text_v1(value: text) -> text:
+    val byte_count = text_to_bytes(value).len()
+    "{byte_count}:{value}"
+
+# reason: seal framing binds payload byte length from wire header
+@allow(primitive_api)
+pub fn canonical_frozen_immutable_seal_v1(
+    schema_id: text,
+    type_args_digest: text,
+    revision_id: text,
+    payload_format: FrozenPayloadFormatV1,
+    payload_len: i64,
+    payload_digest: text
+) -> text:
+    val tag = canonical_frozen_format_tag_v1(payload_format)
+    val canonical = CANONICAL_FROZEN_SEAL_DOMAIN_V1 + "\n" +
+        _frozen_lp_text_v1(schema_id) + "\n" +
+        _frozen_lp_text_v1(type_args_digest) + "\n" +
+        _frozen_lp_text_v1(revision_id) + "\n" +
+        "{tag}\n" +
+        "{payload_len}\n" +
+        _frozen_lp_text_v1(payload_digest)
+    _canonical_sha256_u8_hex_v1(text_to_bytes(canonical))
+
+# reason: O(1) .spab header/section validator operates on total blob byte size and returns section count
+@allow(primitive_api)
+pub fn canonical_frozen_spab_validate_header_and_sections_v1(
+    header_64: [u8],
+    section_table: [u8],
+    total_blob_bytes: i64
+) -> Result<i64, text>:
+    if header_64.len() != CANONICAL_SPAB_HEADER_BYTES_V1:
+        return Err("E_FROZEN_TAMPERED: spab header must be 64 bytes")
+    if total_blob_bytes < CANONICAL_SPAB_HEADER_BYTES_V1 or total_blob_bytes > canonical_cache_max_payload_bytes_v1():
+        return Err("E_FROZEN_TAMPERED: spab blob size out of bounds")
+    if not _frozen_bytes_match_ascii_v1(header_64, 0, "SPLARTF1"):
+        return Err("E_FROZEN_TAMPERED: invalid spab magic")
+    val format_version = _read_le_v1(header_64, 8, 2)
+    val min_reader_version = _read_le_v1(header_64, 10, 2)
+    val header_bytes = _read_le_v1(header_64, 12, 2)
+    val entry_bytes = _read_le_v1(header_64, 14, 2)
+    if format_version != 1 or min_reader_version < 1 or min_reader_version > 1:
+        return Err("E_FROZEN_TAMPERED: unsupported spab format version")
+    if header_bytes != CANONICAL_SPAB_HEADER_BYTES_V1 or entry_bytes != CANONICAL_SPAB_SECTION_ENTRY_BYTES_V1:
+        return Err("E_FROZEN_TAMPERED: invalid spab framing widths")
+    val section_count = _read_le_v1(header_64, 20, 4)
+    if section_count <= 0 or section_count > CANONICAL_SPAB_MAX_SECTIONS_V1:
+        return Err("E_FROZEN_TAMPERED: spab section_count out of bounds")
+    val table_offset = _read_le_v1(header_64, 24, 8)
+    val blob_bytes = _read_le_v1(header_64, 32, 8)
+    if blob_bytes != total_blob_bytes:
+        return Err("E_FROZEN_TAMPERED: spab blob_bytes mismatch")
+    val table_bytes = section_count * CANONICAL_SPAB_SECTION_ENTRY_BYTES_V1
+    if table_offset < CANONICAL_SPAB_HEADER_BYTES_V1 or table_offset > total_blob_bytes - table_bytes:
+        return Err("E_FROZEN_TAMPERED: spab section_table_offset out of bounds")
+    if section_table.len() != table_bytes:
+        return Err("E_FROZEN_TAMPERED: spab section table length mismatch")
+    val min_data_offset = table_offset + table_bytes
+    var prev_id: i64 = -1
+    var last_end: i64 = min_data_offset
+    var idx: i64 = 0
+    while idx < section_count:
+        val base = idx * CANONICAL_SPAB_SECTION_ENTRY_BYTES_V1
+        val sec_id = _read_le_v1(section_table, base, 4)
+        if idx > 0 and sec_id <= prev_id:
+            return Err("E_FROZEN_TAMPERED: spab section ids must be strictly sorted")
+        prev_id = sec_id
+        val sec_off = _read_le_v1(section_table, base + 8, 8)
+        val sec_len = _read_le_v1(section_table, base + 16, 8)
+        if sec_off < last_end or sec_off > total_blob_bytes or (sec_off % 64) != 0:
+            return Err("E_FROZEN_TAMPERED: spab section offset misaligned, overlapping, or out of bounds")
+        if sec_len < 0 or sec_len > total_blob_bytes - sec_off:
+            return Err("E_FROZEN_TAMPERED: spab section length out of bounds")
+        last_end = sec_off + sec_len
+        idx = idx + 1
+    Ok(section_count)
+
+# reason: O(1) FPT1 header validator operates on total blob byte size
+@allow(primitive_api)
+pub fn canonical_frozen_fpt1_validate_header_v1(
+    header_4: [u8],
+    total_blob_bytes: i64
+) -> Result<i64, text>:
+    if total_blob_bytes < CANONICAL_FPT1_MIN_BYTES_V1 or total_blob_bytes > canonical_cache_max_payload_bytes_v1():
+        return Err("E_FROZEN_TAMPERED: fpt1 blob smaller than minimum 116-byte framing")
+    if header_4.len() < 4:
+        return Err("E_FROZEN_TAMPERED: truncated fpt1 magic header")
+    val magic_u32 = _read_le_v1(header_4, 0, 4)
+    if magic_u32 != CANONICAL_FPT1_MAGIC_U32_LE_V1:
+        return Err("E_FROZEN_TAMPERED: invalid FPT1 magic")
+    Ok(0)
+
+fn _frozen_validate_inner_payload_bytes_v1(
+    payload_format: FrozenPayloadFormatV1,
+    payload_bytes: [u8]
+) -> Result<i64, text>:
+    if payload_bytes.len() <= 0 or payload_bytes.len() > canonical_cache_max_payload_bytes_v1():
+        return Err("E_FROZEN_TAMPERED: frozen inner payload size out of bounds")
+    match payload_format:
+        case FrozenPayloadFormatV1.Spab:
+            if payload_bytes.len() < CANONICAL_SPAB_HEADER_BYTES_V1:
+                return Err("E_FROZEN_TAMPERED: spab payload truncated")
+            val hdr = _copy_u8_range_v1(payload_bytes, 0, CANONICAL_SPAB_HEADER_BYTES_V1)
+            val sec_count = _read_le_v1(hdr, 20, 4)
+            val tbl_off = _read_le_v1(hdr, 24, 8)
+            if sec_count <= 0 or sec_count > CANONICAL_SPAB_MAX_SECTIONS_V1:
+                return Err("E_FROZEN_TAMPERED: spab section_count out of bounds")
+            val tbl_bytes = sec_count * CANONICAL_SPAB_SECTION_ENTRY_BYTES_V1
+            if tbl_off < CANONICAL_SPAB_HEADER_BYTES_V1 or tbl_off > payload_bytes.len() - tbl_bytes:
+                return Err("E_FROZEN_TAMPERED: spab section table out of bounds")
+            val tbl = _copy_u8_range_v1(payload_bytes, tbl_off, tbl_off + tbl_bytes)
+            canonical_frozen_spab_validate_header_and_sections_v1(hdr, tbl, payload_bytes.len())
+        case FrozenPayloadFormatV1.Fpt1:
+            if payload_bytes.len() < CANONICAL_FPT1_MIN_BYTES_V1:
+                return Err("E_FROZEN_TAMPERED: fpt1 payload smaller than 116 bytes")
+            val hdr4 = _copy_u8_range_v1(payload_bytes, 0, 4)
+            canonical_frozen_fpt1_validate_header_v1(hdr4, payload_bytes.len())
+        case FrozenPayloadFormatV1.Sdn:
+            if payload_bytes.len() > 1048576:
+                return Err("E_FROZEN_TAMPERED: sdn frozen payload exceeds 1 MiB budget")
+            if validated_utf8_bytes_to_text_linear(payload_bytes).is_err():
+                return Err("E_FROZEN_TAMPERED: sdn frozen payload is not valid UTF-8")
+            Ok(0)
+        case FrozenPayloadFormatV1.Raw:
+            Ok(0)
+
+pub fn canonical_frozen_immutable_build_v1(
+    schema_id: text,
+    type_args_digest: text,
+    revision_id: text,
+    payload_format: FrozenPayloadFormatV1,
+    payload_bytes: [u8]
+) -> Result<CanonicalFrozenImmutableV1, text>:
+    val schema_bytes = text_to_bytes(schema_id)
+    val rev_bytes = text_to_bytes(revision_id)
+    if schema_bytes.len() == 0 or schema_bytes.len() > canonical_cache_max_text_bytes_v1():
+        return Err("E_FROZEN_TAMPERED: invalid schema_id length")
+    if rev_bytes.len() == 0 or rev_bytes.len() > canonical_cache_max_text_bytes_v1():
+        return Err("E_FROZEN_TAMPERED: invalid revision_id length")
+    if _digest_hex_to_raw_v1(type_args_digest).len() != 32:
+        return Err("E_FROZEN_TAMPERED: invalid type_args_digest")
+    _frozen_validate_inner_payload_bytes_v1(payload_format, payload_bytes)?
+    val payload_digest = _canonical_sha256_u8_hex_v1(payload_bytes)
+    val seal = canonical_frozen_immutable_seal_v1(
+        schema_id, type_args_digest, revision_id, payload_format,
+        payload_bytes.len(), payload_digest)
+    var copied_payload: [u8] = _copy_u8_range_v1(payload_bytes, 0, payload_bytes.len())
+    Ok(CanonicalFrozenImmutableV1(
+        schema_id: schema_id,
+        type_args_digest: type_args_digest,
+        revision_id: revision_id,
+        payload_format: payload_format,
+        payload_bytes: copied_payload,
+        payload_digest: payload_digest,
+        seal_sha256: seal
+    ))
+
+pub fn canonical_frozen_immutable_payload_v1(frozen: CanonicalFrozenImmutableV1) -> [u8]:
+    val schema_bytes = text_to_bytes(frozen.schema_id)
+    val rev_bytes = text_to_bytes(frozen.revision_id)
+    if schema_bytes.len() == 0 or schema_bytes.len() > canonical_cache_max_text_bytes_v1():
+        return []
+    if rev_bytes.len() == 0 or rev_bytes.len() > canonical_cache_max_text_bytes_v1():
+        return []
+    val type_args_raw = _digest_hex_to_raw_v1(frozen.type_args_digest)
+    val payload_digest_raw = _digest_hex_to_raw_v1(frozen.payload_digest)
+    val seal_raw = _digest_hex_to_raw_v1(frozen.seal_sha256)
+    if type_args_raw.len() != 32 or payload_digest_raw.len() != 32 or seal_raw.len() != 32:
+        return []
+    if _frozen_validate_inner_payload_bytes_v1(frozen.payload_format, frozen.payload_bytes).is_err():
+        return []
+    if _canonical_sha256_u8_hex_v1(frozen.payload_bytes) != frozen.payload_digest:
+        return []
+    val expected_seal = canonical_frozen_immutable_seal_v1(
+        frozen.schema_id, frozen.type_args_digest, frozen.revision_id,
+        frozen.payload_format, frozen.payload_bytes.len(), frozen.payload_digest)
+    if frozen.seal_sha256 != expected_seal:
+        return []
+    val total_len = CANONICAL_FROZEN_HEADER_BYTES_V1 + schema_bytes.len() + rev_bytes.len() + frozen.payload_bytes.len()
+    if total_len > canonical_cache_max_payload_bytes_v1():
+        return []
+    var buf: [u8] = []
+    buf = _append_bytes_v1(buf, text_to_bytes(CANONICAL_FROZEN_MAGIC_V1))
+    buf = _push_u16_v1(buf, 1)
+    buf = _push_u16_v1(buf, canonical_frozen_format_tag_v1(frozen.payload_format))
+    buf = _push_u32_v1(buf, 0)
+    buf = _push_u64_v1(buf, schema_bytes.len())
+    buf = _push_u64_v1(buf, rev_bytes.len())
+    buf = _push_u64_v1(buf, frozen.payload_bytes.len())
+    buf = _append_bytes_v1(buf, type_args_raw)
+    buf = _append_bytes_v1(buf, payload_digest_raw)
+    buf = _append_bytes_v1(buf, seal_raw)
+    buf = _append_bytes_v1(buf, schema_bytes)
+    buf = _append_bytes_v1(buf, rev_bytes)
+    buf = _append_bytes_v1(buf, frozen.payload_bytes)
+    buf
+
+pub fn canonical_frozen_immutable_encode_v1(frozen: CanonicalFrozenImmutableV1) -> [u8]:
+    val payload = canonical_frozen_immutable_payload_v1(frozen)
+    if payload.len() == 0:
+        return payload
+    canonical_cache_encode_envelope_v1(canonical_cache_kind_frozen_immutable_v1(), 1, payload)
+
+pub fn canonical_frozen_immutable_encode_parts_v1(
+    schema_id: text,
+    type_args_digest: text,
+    revision_id: text,
+    payload_format: FrozenPayloadFormatV1,
+    payload_bytes: [u8]
+) -> Result<[u8], text>:
+    val built = canonical_frozen_immutable_build_v1(
+        schema_id, type_args_digest, revision_id, payload_format, payload_bytes)?
+    val encoded = canonical_frozen_immutable_encode_v1(built)
+    if encoded.len() == 0:
+        return Err("E_FROZEN_TAMPERED: failed to encode canonical kind-6 envelope")
+    Ok(encoded)
+
+fn _frozen_fixed_header_failure_v1(error: text) -> CanonicalFrozenImmutableFixedHeaderV1:
+    CanonicalFrozenImmutableFixedHeaderV1(
+        ok: false,
+        payload_format: FrozenPayloadFormatV1.Raw,
+        schema_id_len: 0,
+        revision_id_len: 0,
+        payload_len: 0,
+        type_args_digest: "",
+        payload_digest: "",
+        seal_sha256: "",
+        envelope_payload_len: 0,
+        inner_payload_offset: 0,
+        error: error
+    )
+
+# reason: O(1) wire header parser enforces explicit byte budget parameters
+@allow(primitive_api)
+pub fn canonical_frozen_parse_fixed_header_v1(
+    prefix_192: [u8],
+    total_file_bytes: i64,
+    max_payload_bytes: i64,
+    max_text_bytes: i64
+) -> CanonicalFrozenImmutableFixedHeaderV1:
+    if max_payload_bytes < 0 or max_payload_bytes > canonical_cache_max_payload_bytes_v1() or
+            max_text_bytes < 0 or max_text_bytes > canonical_cache_max_text_bytes_v1():
+        return _frozen_fixed_header_failure_v1("E_FROZEN_TAMPERED: invalid header decode limits")
+    val env_hdr = canonical_cache_header_bytes_v1()
+    val min_total = env_hdr + CANONICAL_FROZEN_HEADER_BYTES_V1
+    if total_file_bytes < min_total or prefix_192.len() < min_total:
+        return _frozen_fixed_header_failure_v1("E_FROZEN_TAMPERED: truncated kind-6 header")
+    if not _frozen_bytes_match_ascii_v1(prefix_192, 0, "SMPLCAV1"):
+        return _frozen_fixed_header_failure_v1("E_FROZEN_TAMPERED: invalid envelope magic")
+    val kind = _read_le_v1(prefix_192, 8, 2)
+    val schema = _read_le_v1(prefix_192, 10, 2)
+    val env_flags = _read_le_v1(prefix_192, 12, 4)
+    if kind != canonical_cache_kind_frozen_immutable_v1() or schema != 1:
+        return _frozen_fixed_header_failure_v1("E_FROZEN_TAMPERED: unexpected kind or schema version")
+    if env_flags != 0:
+        return _frozen_fixed_header_failure_v1("E_FROZEN_TAMPERED: nonzero envelope flags")
+    val env_payload_len = _read_le_v1(prefix_192, 16, 8)
+    if env_payload_len < CANONICAL_FROZEN_HEADER_BYTES_V1 or env_payload_len > max_payload_bytes:
+        return _frozen_fixed_header_failure_v1("E_FROZEN_TAMPERED: envelope payload bounds exceeded")
+    if env_payload_len != total_file_bytes - env_hdr:
+        return _frozen_fixed_header_failure_v1("E_FROZEN_TAMPERED: envelope size mismatch or trailing bytes")
+    if not _frozen_bytes_match_ascii_v1(prefix_192, env_hdr, CANONICAL_FROZEN_MAGIC_V1):
+        return _frozen_fixed_header_failure_v1("E_FROZEN_TAMPERED: invalid frozen header magic")
+    val inner_version = _read_le_v1(prefix_192, env_hdr + 8, 2)
+    val fmt_tag = _read_le_v1(prefix_192, env_hdr + 10, 2)
+    val inner_flags = _read_le_v1(prefix_192, env_hdr + 12, 4)
+    if inner_version != 1 or inner_flags != 0:
+        return _frozen_fixed_header_failure_v1("E_FROZEN_TAMPERED: invalid frozen header version or flags")
+    val payload_format = match canonical_frozen_format_from_tag_v1(fmt_tag):
+        case Some(v): v
+        case None: return _frozen_fixed_header_failure_v1("E_FROZEN_TAMPERED: unknown frozen payload format")
+    val schema_id_len = _read_le_v1(prefix_192, env_hdr + 16, 8)
+    val revision_id_len = _read_le_v1(prefix_192, env_hdr + 24, 8)
+    val inner_payload_len = _read_le_v1(prefix_192, env_hdr + 32, 8)
+    if schema_id_len <= 0 or schema_id_len > max_text_bytes:
+        return _frozen_fixed_header_failure_v1("E_FROZEN_TAMPERED: schema_id length out of bounds")
+    if revision_id_len <= 0 or revision_id_len > max_text_bytes:
+        return _frozen_fixed_header_failure_v1("E_FROZEN_TAMPERED: revision_id length out of bounds")
+    if inner_payload_len <= 0 or inner_payload_len > max_payload_bytes:
+        return _frozen_fixed_header_failure_v1("E_FROZEN_TAMPERED: inner payload length out of bounds")
+    val meta_budget = env_payload_len - CANONICAL_FROZEN_HEADER_BYTES_V1
+    if schema_id_len > meta_budget or revision_id_len > meta_budget - schema_id_len:
+        return _frozen_fixed_header_failure_v1("E_FROZEN_TAMPERED: header text bounds exceed envelope")
+    if inner_payload_len != meta_budget - schema_id_len - revision_id_len:
+        return _frozen_fixed_header_failure_v1("E_FROZEN_TAMPERED: inner payload size mismatch or trailing bytes")
+    val type_args_digest = _raw_digest_to_hex_v1(prefix_192, env_hdr + 40)
+    val payload_digest = _raw_digest_to_hex_v1(prefix_192, env_hdr + 72)
+    val seal_sha256 = _raw_digest_to_hex_v1(prefix_192, env_hdr + 104)
+    val inner_offset = min_total + schema_id_len + revision_id_len
+    CanonicalFrozenImmutableFixedHeaderV1(
+        ok: true,
+        payload_format: payload_format,
+        schema_id_len: schema_id_len,
+        revision_id_len: revision_id_len,
+        payload_len: inner_payload_len,
+        type_args_digest: type_args_digest,
+        payload_digest: payload_digest,
+        seal_sha256: seal_sha256,
+        envelope_payload_len: env_payload_len,
+        inner_payload_offset: inner_offset,
+        error: ""
+    )
+
+fn _canonical_frozen_verify_header_fields_internal_v1(
+    fixed: CanonicalFrozenImmutableFixedHeaderV1,
+    schema_id: text,
+    revision_id: text,
+    expected_schema_id: text,
+    expected_type_args_digest: text,
+    expected_revision_id: text,
+    require_pins: bool
+) -> Result<CanonicalFrozenImmutableHeaderV1, text>:
+    if not fixed.ok:
+        return Err(fixed.error)
+    if text_to_bytes(schema_id).len() != fixed.schema_id_len or text_to_bytes(revision_id).len() != fixed.revision_id_len:
+        return Err("E_FROZEN_TAMPERED: header text byte length mismatch")
+    if require_pins and (expected_schema_id == "" or expected_type_args_digest == "" or expected_revision_id == ""):
+        return Err("E_FROZEN_TAMPERED: pin expectation fields must be non-empty")
+    if (require_pins or expected_schema_id != "") and schema_id != expected_schema_id:
+        return Err("E_FROZEN_SCHEMA_MISMATCH: expected schema '{expected_schema_id}', got '{schema_id}'")
+    if (require_pins or expected_type_args_digest != "") and fixed.type_args_digest != expected_type_args_digest:
+        return Err("E_FROZEN_TYPE_ARGS_MISMATCH: expected type_args_digest '{expected_type_args_digest}', got '{fixed.type_args_digest}'")
+    if (require_pins or expected_revision_id != "") and revision_id != expected_revision_id:
+        return Err("E_FROZEN_REVISION_STALE: expected revision_id '{expected_revision_id}', got '{revision_id}'")
+    val expected_seal = canonical_frozen_immutable_seal_v1(
+        schema_id, fixed.type_args_digest, revision_id,
+        fixed.payload_format, fixed.payload_len, fixed.payload_digest)
+    if fixed.seal_sha256 != expected_seal:
+        return Err("E_FROZEN_TAMPERED: seal_sha256 mismatch")
+    Ok(CanonicalFrozenImmutableHeaderV1(
+        schema_id: schema_id,
+        type_args_digest: fixed.type_args_digest,
+        revision_id: revision_id,
+        payload_format: fixed.payload_format,
+        payload_len: fixed.payload_len,
+        payload_digest: fixed.payload_digest,
+        seal_sha256: fixed.seal_sha256,
+        inner_payload_offset: fixed.inner_payload_offset
+    ))
+
+pub fn canonical_frozen_verify_header_fields_v1(
+    fixed: CanonicalFrozenImmutableFixedHeaderV1,
+    schema_id: text,
+    revision_id: text,
+    expected_schema_id: text,
+    expected_type_args_digest: text,
+    expected_revision_id: text
+) -> Result<CanonicalFrozenImmutableHeaderV1, text>:
+    _canonical_frozen_verify_header_fields_internal_v1(
+        fixed, schema_id, revision_id, expected_schema_id,
+        expected_type_args_digest, expected_revision_id, true)
+
+fn _frozen_inspect_failure_v1(error: text) -> CanonicalFrozenImmutableInspectV1:
+    CanonicalFrozenImmutableInspectV1(ok: false, header: None, spab_section_count: 0, error: error)
+
+pub fn canonical_frozen_immutable_inspect_header_v1(
+    bytes: [u8],
+    expected_schema_id: text,
+    expected_type_args_digest: text,
+    expected_revision_id: text
+) -> CanonicalFrozenImmutableInspectV1:
+    val fixed = canonical_frozen_parse_fixed_header_v1(
+        bytes, bytes.len(), canonical_cache_max_payload_bytes_v1(), canonical_cache_max_text_bytes_v1())
+    if not fixed.ok:
+        return _frozen_inspect_failure_v1(fixed.error)
+    val text_start = CANONICAL_FROZEN_ENVELOPE_AND_HEADER_BYTES_V1
+    val rev_start = text_start + fixed.schema_id_len
+    val schema_raw = _copy_u8_range_v1(bytes, text_start, rev_start)
+    val rev_raw = _copy_u8_range_v1(bytes, rev_start, fixed.inner_payload_offset)
+    val schema_id = match validated_utf8_bytes_to_text_linear(schema_raw):
+        case Ok(v): v
+        case Err(_): return _frozen_inspect_failure_v1("E_FROZEN_TAMPERED: invalid UTF-8 in schema_id")
+    val revision_id = match validated_utf8_bytes_to_text_linear(rev_raw):
+        case Ok(v): v
+        case Err(_): return _frozen_inspect_failure_v1("E_FROZEN_TAMPERED: invalid UTF-8 in revision_id")
+    val header = match canonical_frozen_verify_header_fields_v1(
+            fixed, schema_id, revision_id, expected_schema_id,
+            expected_type_args_digest, expected_revision_id):
+        case Ok(h): h
+        case Err(err): return _frozen_inspect_failure_v1(err)
+    var spab_sections: i64 = 0
+    match header.payload_format:
+        case FrozenPayloadFormatV1.Spab:
+            if header.payload_len < CANONICAL_SPAB_HEADER_BYTES_V1:
+                return _frozen_inspect_failure_v1("E_FROZEN_TAMPERED: spab header truncated")
+            val spab_hdr = _copy_u8_range_v1(bytes, header.inner_payload_offset,
+                header.inner_payload_offset + CANONICAL_SPAB_HEADER_BYTES_V1)
+            val sec_count = _read_le_v1(spab_hdr, 20, 4)
+            val tbl_off = _read_le_v1(spab_hdr, 24, 8)
+            if sec_count <= 0 or sec_count > CANONICAL_SPAB_MAX_SECTIONS_V1:
+                return _frozen_inspect_failure_v1("E_FROZEN_TAMPERED: spab section_count out of bounds")
+            val tbl_bytes = sec_count * CANONICAL_SPAB_SECTION_ENTRY_BYTES_V1
+            if tbl_off < CANONICAL_SPAB_HEADER_BYTES_V1 or tbl_off > header.payload_len - tbl_bytes:
+                return _frozen_inspect_failure_v1("E_FROZEN_TAMPERED: spab section table out of bounds")
+            val tbl_abs = header.inner_payload_offset + tbl_off
+            val tbl = _copy_u8_range_v1(bytes, tbl_abs, tbl_abs + tbl_bytes)
+            match canonical_frozen_spab_validate_header_and_sections_v1(spab_hdr, tbl, header.payload_len):
+                case Ok(n): spab_sections = n
+                case Err(err): return _frozen_inspect_failure_v1(err)
+        case FrozenPayloadFormatV1.Fpt1:
+            if header.payload_len < CANONICAL_FPT1_MIN_BYTES_V1:
+                return _frozen_inspect_failure_v1("E_FROZEN_TAMPERED: fpt1 payload smaller than 116 bytes")
+            val fpt_hdr = _copy_u8_range_v1(bytes, header.inner_payload_offset,
+                header.inner_payload_offset + 4)
+            match canonical_frozen_fpt1_validate_header_v1(fpt_hdr, header.payload_len):
+                case Ok(_): pass
+                case Err(err): return _frozen_inspect_failure_v1(err)
+        case _:
+            pass
+    CanonicalFrozenImmutableInspectV1(ok: true, header: Some(header), spab_section_count: spab_sections, error: "")
+
+fn _frozen_decode_failure_v1(error: text) -> CanonicalFrozenImmutableDecodeV1:
+    CanonicalFrozenImmutableDecodeV1(ok: false, value: None, cas_object_digest: "", error: error)
+
+fn _frozen_decode_bounded_internal_v1(
+    bytes: [u8],
+    expected_schema_id: text,
+    expected_type_args_digest: text,
+    expected_revision_id: text,
+    max_payload_bytes: i64,
+    max_text_bytes: i64,
+    require_pins: bool
+) -> CanonicalFrozenImmutableDecodeV1:
+    if max_payload_bytes < 0 or max_payload_bytes > canonical_cache_max_payload_bytes_v1() or
+            max_text_bytes < 0 or max_text_bytes > canonical_cache_max_text_bytes_v1():
+        return _frozen_decode_failure_v1("E_FROZEN_TAMPERED: invalid frozen decode limits")
+    if require_pins and (expected_schema_id == "" or expected_type_args_digest == "" or expected_revision_id == ""):
+        return _frozen_decode_failure_v1("E_FROZEN_TAMPERED: pin expectation fields must be non-empty")
+    val decoded = canonical_cache_decode_envelope_bounded_v1(bytes, max_payload_bytes)
+    if not decoded.ok:
+        return _frozen_decode_failure_v1("E_FROZEN_TAMPERED: " + decoded.error)
+    val envelope = match decoded.value:
+        case Some(value): value
+        case None: return _frozen_decode_failure_v1("E_FROZEN_TAMPERED: missing envelope")
+    if not _envelope_kind_schema_matches_v1(envelope.kind, envelope.schema,
+            canonical_cache_kind_frozen_immutable_v1()):
+        return _frozen_decode_failure_v1("E_FROZEN_TAMPERED: kind_or_schema_mismatch")
+    val fixed = canonical_frozen_parse_fixed_header_v1(
+        bytes, bytes.len(), max_payload_bytes, max_text_bytes)
+    if not fixed.ok:
+        return _frozen_decode_failure_v1(fixed.error)
+    val schema_start = CANONICAL_FROZEN_HEADER_BYTES_V1
+    val rev_start = schema_start + fixed.schema_id_len
+    val payload_start = rev_start + fixed.revision_id_len
+    val schema_raw = _copy_u8_range_v1(envelope.payload, schema_start, rev_start)
+    val rev_raw = _copy_u8_range_v1(envelope.payload, rev_start, payload_start)
+    val schema_id = match validated_utf8_bytes_to_text_linear(schema_raw):
+        case Ok(v): v
+        case Err(_): return _frozen_decode_failure_v1("E_FROZEN_TAMPERED: invalid UTF-8 schema_id")
+    val revision_id = match validated_utf8_bytes_to_text_linear(rev_raw):
+        case Ok(v): v
+        case Err(_): return _frozen_decode_failure_v1("E_FROZEN_TAMPERED: invalid UTF-8 revision_id")
+    val header = match _canonical_frozen_verify_header_fields_internal_v1(
+            fixed, schema_id, revision_id, expected_schema_id,
+            expected_type_args_digest, expected_revision_id, require_pins):
+        case Ok(h): h
+        case Err(err): return _frozen_decode_failure_v1(err)
+    val inner_bytes = _copy_u8_range_v1(envelope.payload, payload_start, envelope.payload.len())
+    match _frozen_validate_inner_payload_bytes_v1(header.payload_format, inner_bytes):
+        case Ok(_): pass
+        case Err(err): return _frozen_decode_failure_v1(err)
+    if _canonical_sha256_u8_hex_v1(inner_bytes) != header.payload_digest:
+        return _frozen_decode_failure_v1("E_FROZEN_TAMPERED: inner payload digest mismatch")
+    val value = CanonicalFrozenImmutableV1(
+        schema_id: header.schema_id,
+        type_args_digest: header.type_args_digest,
+        revision_id: header.revision_id,
+        payload_format: header.payload_format,
+        payload_bytes: inner_bytes,
+        payload_digest: header.payload_digest,
+        seal_sha256: header.seal_sha256
+    )
+    if canonical_frozen_immutable_encode_v1(value) != bytes:
+        return _frozen_decode_failure_v1("E_FROZEN_TAMPERED: noncanonical frozen immutable bytes")
+    CanonicalFrozenImmutableDecodeV1(
+        ok: true,
+        value: Some(value),
+        cas_object_digest: envelope.object_digest,
+        error: ""
+    )
+
+# reason: bounded kind-6 decoder enforces explicit payload and text byte budgets
+@allow(primitive_api)
+pub fn canonical_frozen_immutable_decode_bounded_v1(
+    bytes: [u8],
+    expected_schema_id: text,
+    expected_type_args_digest: text,
+    expected_revision_id: text,
+    max_payload_bytes: i64,
+    max_text_bytes: i64
+) -> CanonicalFrozenImmutableDecodeV1:
+    _frozen_decode_bounded_internal_v1(
+        bytes, expected_schema_id, expected_type_args_digest, expected_revision_id,
+        max_payload_bytes, max_text_bytes, true)
+
+pub fn canonical_frozen_immutable_verify_envelope_v1(bytes: [u8]) -> CanonicalFrozenImmutableDecodeV1:
+    _frozen_decode_bounded_internal_v1(
+        bytes, "", "", "",
+        canonical_cache_max_payload_bytes_v1(),
+        canonical_cache_max_text_bytes_v1(),
+        false)
+
+pub fn canonical_frozen_immutable_decode_v1(
+    bytes: [u8],
+    expected_schema_id: text,
+    expected_type_args_digest: text,
+    expected_revision_id: text
+) -> CanonicalFrozenImmutableDecodeV1:
+    if expected_schema_id == "" or expected_type_args_digest == "" or expected_revision_id == "":
+        return _frozen_decode_failure_v1("E_FROZEN_TAMPERED: pin expectation fields must be non-empty")
+    canonical_frozen_immutable_decode_bounded_v1(
+        bytes, expected_schema_id, expected_type_args_digest, expected_revision_id,
+        canonical_cache_max_payload_bytes_v1(),
+        canonical_cache_max_text_bytes_v1())

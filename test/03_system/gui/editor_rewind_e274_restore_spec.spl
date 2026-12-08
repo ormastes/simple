@@ -1,0 +1,96 @@
+# @cover src/app/editor/editor_controller.spl 5%
+# @cover src/app/editor/gui_shell_render.spl 5%
+# @req REQ-IDE-EXT-KERNEL-L1
+"""
+# Editor — Work Restored After the e274cd33719 Rewind
+
+**Feature IDs:** IDE-EXT-KERNEL L1, editor rename preview
+**Category:** Regression
+**Status:** Active
+**Audit:** doc/08_tracking/bug/editor_rewind_e274cd33719_remaining_audit_2026-12-08.md
+
+## Overview
+
+Commit `e274cd33719` was a stale-snapshot merge that rewound landed editor
+work. Two user-visible behaviours it dropped are pinned here:
+
+- running **Markdown: Toggle Bold** from the command palette wraps the word
+  under the cursor in `**` (and a second run unwraps it), through the
+  extension kernel's typed handler (`035e419d5aa`);
+- a rename preview row that conflicts tells the user **why**, not only that
+  it conflicts (`ccab10fb12b`).
+"""
+
+use std.spec
+use std.editor.buffer.buffer.*
+use std.editor.core.session.{EditSession}
+use app.editor.editor_controller.*
+use app.editor.gui_shell.{gui_shell_new, gui_shell_render_frame}
+use app.io.mod.{dir_create_all, file_write}
+
+fn rewind_tmp_path(name: text) -> text:
+    val dir = "build/test/editor_rewind_e274"
+    dir_create_all(dir)
+    dir + "/" + name
+
+describe "editor — work rewound by e274cd33719":
+
+    # @req REQ-IDE-EXT-KERNEL-L1
+    it "wraps the word under the cursor in bold and unwraps it again from the palette":
+        # @capture(bit_table): the active markdown line after each palette run
+        step("open a markdown note with the cursor inside the word world")
+        val path = rewind_tmp_path("toggle_bold.md")
+        expect(file_write(path, "hello world\n")).to_equal(true)
+        var session = EditSession.new()
+        session.open_file(path)
+        var ctrl: EditorController = EditorController.new(session)
+        var buffer = ctrl.session.active_buffer()
+        buffer.move_cursor(0, 8)
+        ctrl.session.update_active_buffer(buffer)
+
+        step("run Markdown: Toggle Bold from the palette")
+        val bolded = ctrl._execute_palette_command("markdown.toggle_bold", "")
+        expect(bolded.status_msg).to_equal("markdown: toggle bold")
+        expect(ctrl.session.active_buffer().line_at(0)).to_equal("hello **world**")
+
+        step("run it again with the cursor still inside the bold word")
+        var again = ctrl.session.active_buffer()
+        again.move_cursor(0, 10)
+        ctrl.session.update_active_buffer(again)
+        ctrl._execute_palette_command("markdown.toggle_bold", "")
+        expect(ctrl.session.active_buffer().line_at(0)).to_equal("hello world")
+
+    # @req REQ-IDE-EXT-KERNEL-L1
+    it "refuses to toggle bold on a document that is not markdown":
+        step("open a Simple source file")
+        val path = rewind_tmp_path("toggle_bold_not_md.spl")
+        expect(file_write(path, "fn main():\n    val world = 1\n")).to_equal(true)
+        var session = EditSession.new()
+        session.open_file(path)
+        var ctrl: EditorController = EditorController.new(session)
+
+        step("run Markdown: Toggle Bold from the palette")
+        val action = ctrl._execute_palette_command("markdown.toggle_bold", "")
+        expect(action.status_msg).to_equal("markdown.toggle_bold: not a markdown document")
+        expect(ctrl.session.active_buffer().line_at(1)).to_equal("    val world = 1")
+
+    it "shows the reason next to a conflicting rename preview row":
+        # @capture(bit_table): the conflict badge and its reason span
+        step("preview a rename that targets a file which does not exist")
+        val path = rewind_tmp_path("rename_conflict.spl")
+        val missing_path = rewind_tmp_path("rename_conflict_missing/target.spl")
+        expect(file_write(path, "fn main():\n    val answer = 1\n")).to_equal(true)
+        var session = EditSession.new()
+        session.open_file(path)
+        var state = gui_shell_new(session)
+        var ctrl = state.ctrl
+        val close = "}"
+        val range_json = "{\"start\":{\"line\":1,\"character\":8" + close + ",\"end\":{\"line\":1,\"character\":14" + close + close
+        val edit_json = "{\"changes\":{\"file://" + missing_path + "\":[{\"range\":" + range_json + ",\"newText\":\"conflict_answer\"" + close + "]" + close + close
+        ctrl._show_workspace_edit_preview(edit_json, "rename")
+        state.ctrl = ctrl
+
+        step("render the GUI frame")
+        val frame = gui_shell_render_frame(state)
+        expect(frame.editor_html.contains("<span class=\"workspace-edit-conflict\">Conflict</span>")).to_equal(true)
+        expect(frame.editor_html.contains("<span class=\"workspace-edit-conflict-reason\">conflict: missing file")).to_equal(true)
