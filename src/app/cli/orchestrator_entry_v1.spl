@@ -1,10 +1,67 @@
 # Linked CLI entry: no source interpreter, implicit executable lookup or seed.
 use app.orchestrator.command.orchestrator_command_v1
 use app.orchestrator.reply_cleanup_v2.orchestrator_reply_cleanup_v2
+use app.buildrunner.pack_generation_pin_v1.{
+    PackGenerationRegistryV1, PackGenerationPinResultV1,
+    PackGenerationOutcomeV1, PackGenerationRetireV1,
+    pack_generation_registry_new_v1, pack_generation_pin_from_env_v1,
+    pack_generation_pin_id_v1, pack_generation_verify_request_v1,
+    pack_generation_unpin_v1
+}
 use std.nogc_async_mut.sosix.host_facade.sosix_print_raw
 
+fn _orchestrator_extract_pack_gen_arg(args: [text]) -> (text, [text]):
+    var req_gen = ""
+    var clean: [text] = []
+    var i = 0
+    while i < args.len():
+        val a = args[i]
+        if a.starts_with("--pack-generation="):
+            req_gen = a.substring(18).trim()
+        elif a == "--pack-generation" and i + 1 < args.len():
+            i = i + 1
+            req_gen = args[i].trim()
+        else:
+            clean.push(a)
+        i = i + 1
+    (req_gen, clean)
+
+pub fn orchestrator_pin_pack_generation_v1(
+    presented_generation_id: text,
+    consumer_id: text
+) -> PackGenerationPinResultV1:
+    val reg0 = pack_generation_registry_new_v1("simple-orchestrator", consumer_id)
+    val env_pin = pack_generation_pin_from_env_v1(reg0, consumer_id)
+    if env_pin.outcome != PackGenerationOutcomeV1.Ok:
+        return env_pin
+    val presented = presented_generation_id.trim()
+    if presented == "":
+        return env_pin
+    if env_pin.pinned_generation_id == "":
+        return pack_generation_pin_id_v1(env_pin.registry, presented, consumer_id)
+    pack_generation_verify_request_v1(env_pin.registry, presented)
+
 pub fn cli_orchestrator_entry_v1(args: [text]) -> i64:
-    val reply = orchestrator_reply_cleanup_v2(orchestrator_command_v1(args))
+    val is_help = args.len() == 1 and ["help", "--help", "-h"].contains(args[0])
+    if is_help:
+        val reply = orchestrator_reply_cleanup_v2(orchestrator_command_v1(args))
+        val output = if reply.output.ends_with("\n"): reply.output else: reply.output + "\n"
+        sosix_print_raw(output)
+        return reply.exit_code
+
+    val extracted = _orchestrator_extract_pack_gen_arg(args)
+    val req_gen = extracted.0
+    val clean_args = extracted.1
+    val pin_res = orchestrator_pin_pack_generation_v1(req_gen, "orchestrator-cli")
+    if pin_res.outcome != PackGenerationOutcomeV1.Ok:
+        sosix_print_raw("error: " + pin_res.diagnostic + "\n")
+        val _retired = pack_generation_unpin_v1(pin_res.registry, PackGenerationRetireV1.RetireCell)
+        return 1
+
+    val reply = orchestrator_reply_cleanup_v2(orchestrator_command_v1(clean_args))
+    val _unpinned = pack_generation_unpin_v1(pin_res.registry, PackGenerationRetireV1.RetireCell)
     val output = if reply.output.ends_with("\n"): reply.output else: reply.output + "\n"
     sosix_print_raw(output)
     reply.exit_code
+
+export cli_orchestrator_entry_v1, orchestrator_pin_pack_generation_v1
