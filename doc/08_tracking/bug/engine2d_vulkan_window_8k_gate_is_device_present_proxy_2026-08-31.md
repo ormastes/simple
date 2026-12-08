@@ -5,7 +5,7 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 **Filed:** 2026-08-31
-**Status:** OPEN
+**Status:** wait-verify (2026-12-08: `set_present_readback` verified in `swapchain.rs` + `vulkan_graphics_runtime_swapchain.rs`; `check-engine2d-vulkan-window-8k.shs` requires Xvfb/8K display)
 **Gate:** `scripts/check/check-engine2d-vulkan-window-8k.shs`
 
 ## What the gate actually proves

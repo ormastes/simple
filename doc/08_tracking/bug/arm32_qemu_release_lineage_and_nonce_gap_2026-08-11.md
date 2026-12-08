@@ -5,7 +5,7 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 **Date:** 2026-08-11  
-**Status:** fix-implemented-verification-pending
+**Status:** wait-verify (2026-12-08: `qemu_lineage_and_nonce_spec.spl` 5/5 + lineage/matrix shell checks PASS on ARM64 Linux; live `qemu-system-arm` Stage-4 boot pending)
 **Acceptance criteria:** AC-4 through AC-7, AC-14
 
 ## Diagnostic result
