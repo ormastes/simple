@@ -144,6 +144,11 @@ impl<'a> MirLowerer<'a> {
             | HirExprKind::Nil
             | HirExprKind::Array(_)
             | HirExprKind::Dict(_) => return Some("the callee is a literal value, not a function"),
+            // HIR types a lambda, and a local bound to one, with the lambda
+            // BODY's type (`val f = \: 7` makes `f` an i64 local), so the
+            // type checks below cannot tell them apart from scalars.
+            HirExprKind::Lambda { .. } => return None,
+            HirExprKind::Local(idx) if self.closure_holding_locals.contains(idx) => return None,
             _ => {}
         }
         let registry = self.type_registry?;

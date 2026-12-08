@@ -338,6 +338,11 @@ pub struct MirLowerer<'a> {
     /// `Any` local is never statically pinned to one class.
     /// See doc/08_tracking/bug/riscv64_erased_receiver_routes_class_method_to_rt_find_2026-08-31.md
     pub(super) erased_local_class_types: HashMap<usize, TypeId>,
+    /// Locals of the current function that may hold a closure: bound or
+    /// assigned a lambda (or another such local). HIR types them with the
+    /// lambda body's type, so `non_callable_callee_reason` must not reject a
+    /// call through one as a call through a scalar.
+    pub(super) closure_holding_locals: HashSet<usize>,
     /// Authored names for locals whose registry type is intentionally erased.
     /// Trait parameters alias to `Any`, but native dispatch still needs the
     /// declared trait owner to select its vtable slot.
@@ -640,6 +645,7 @@ impl<'a> MirLowerer<'a> {
             type_registry: None,
             defer_accessor_unbox: false,
             erased_local_class_types: HashMap::new(),
+            closure_holding_locals: HashSet::new(),
             local_type_name_hints: HashMap::new(),
             local_trait_dispatch: HashMap::new(),
             type_value_kinds: HashMap::new(),
@@ -739,6 +745,7 @@ impl<'a> MirLowerer<'a> {
             type_registry: None,
             defer_accessor_unbox: false,
             erased_local_class_types: HashMap::new(),
+            closure_holding_locals: HashSet::new(),
             local_type_name_hints: HashMap::new(),
             local_trait_dispatch: HashMap::new(),
             type_value_kinds: HashMap::new(),
@@ -3755,6 +3762,7 @@ impl<'a> MirLowerer<'a> {
         // recomputed (not accumulated) or one function's locals would be read
         // as another's.
         self.erased_local_class_types = compute_single_assignment_class_types(func, self.type_registry);
+        self.closure_holding_locals = compute_closure_holding_locals(func);
         self.array_param_moves = super::returned_struct_free::array_literal_param_moves(func, &|i| {
             self.site_j_keeps_entry_copy(func, i)
         });
@@ -4101,6 +4109,85 @@ impl<'a> Default for MirLowerer<'a> {
 /// A `For` loop's `pattern_local` is recorded as a write with the ITERABLE's
 /// type, which is deliberately not the element type: it only has to be a write
 /// so the loop variable can never look single-assigned to a class.
+/// Locals that may hold a closure: written (`Let` / `Assign`) with a lambda,
+/// an `if` with a lambda branch, or another such local. Lambda bodies and
+/// block expressions are entered: their locals keep function-wide indices.
+/// Deliberately over-inclusive -- a missed local turns a valid call into a
+/// "value is not callable" compile error.
+fn compute_closure_holding_locals(func: &HirFunction) -> HashSet<usize> {
+    use super::array_move::{child_stmt_lists, expr_children, stmt_direct_exprs};
+
+    fn walk_stmts<'a>(stmts: &'a [HirStmt], writes: &mut Vec<(usize, &'a HirExpr)>) {
+        for stmt in stmts {
+            match stmt {
+                HirStmt::Let {
+                    local_index,
+                    value: Some(value),
+                    ..
+                } => writes.push((*local_index, value)),
+                HirStmt::Assign { target, value } => {
+                    if let HirExprKind::Local(idx) = &target.kind {
+                        writes.push((*idx, value));
+                    }
+                }
+                _ => {}
+            }
+            for list in child_stmt_lists(stmt) {
+                walk_stmts(list, writes);
+            }
+            for e in stmt_direct_exprs(stmt) {
+                walk_expr(e, writes);
+            }
+        }
+    }
+    fn walk_expr<'a>(e: &'a HirExpr, writes: &mut Vec<(usize, &'a HirExpr)>) {
+        match &e.kind {
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+                walk_stmts(stmts, writes)
+            }
+            _ => {
+                let mut children = Vec::new();
+                expr_children(e, &mut children);
+                for c in children {
+                    walk_expr(c, writes);
+                }
+            }
+        }
+    }
+    fn may_hold_closure(e: &HirExpr, set: &HashSet<usize>) -> bool {
+        match &e.kind {
+            HirExprKind::Lambda { .. } => true,
+            HirExprKind::Local(idx) => set.contains(idx),
+            HirExprKind::If {
+                then_branch,
+                else_branch,
+                ..
+            } => may_hold_closure(then_branch, set) || else_branch.as_ref().is_some_and(|b| may_hold_closure(b, set)),
+            HirExprKind::Block(stmts) => match stmts.last() {
+                Some(HirStmt::Expr(tail)) => may_hold_closure(tail, set),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    let mut writes = Vec::new();
+    walk_stmts(&func.body, &mut writes);
+    let mut set = HashSet::new();
+    // Fixpoint over aliases (`val g = f`): each round adds at least one local.
+    loop {
+        let before = set.len();
+        for (idx, value) in &writes {
+            if !set.contains(idx) && may_hold_closure(value, &set) {
+                set.insert(*idx);
+            }
+        }
+        if set.len() == before {
+            return set;
+        }
+    }
+}
+
 fn collect_local_writes(stmts: &[HirStmt], out: &mut Vec<(usize, TypeId)>) {
     for stmt in stmts {
         match stmt {

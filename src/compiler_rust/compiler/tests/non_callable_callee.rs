@@ -87,3 +87,48 @@ fn callable_shapes_are_not_rejected() {
         5
     );
 }
+
+/// A local bound to a lambda carries the lambda BODY's type in HIR (its
+/// function type lives only in HIR's `lambda_local_fn_types`), so a scalar
+/// body must not make the local look like a non-callable scalar.
+/// Bug: todo 1107 (`fresh_array_local_release` failed 37/39 at MIR lowering).
+#[test]
+fn lambda_locals_with_scalar_bodies_stay_callable() {
+    let cases: &[(&str, i64)] = &[
+        // i64 body, zero params
+        ("fn main() -> i64:\n    val f = \\: 7\n    f()\n", 7),
+        // i64 body over a capture
+        ("fn main() -> i64:\n    val r = [1, 2, 3]\n    val f = \\: r.len()\n    f()\n", 3),
+        // bool body
+        ("fn main() -> i64:\n    val f = \\: 2 > 1\n    if f():\n        1\n    else:\n        0\n", 1),
+        // f64 body
+        ("fn main() -> i64:\n    val f = \\: 2.5\n    val x = f()\n    if x > 2.0:\n        1\n    else:\n        0\n", 1),
+        // text body
+        ("fn main() -> i64:\n    val f = \\: \"abc\"\n    val s = f()\n    s.len()\n", 3),
+        // reassigned var
+        ("fn main() -> i64:\n    var f = \\: 1\n    f = \\: 2\n    f()\n", 2),
+        // alias of a lambda local
+        ("fn main() -> i64:\n    val f = \\: 6\n    val g = f\n    g()\n", 6),
+        // lambda local called inside another lambda's body
+        ("fn main() -> i64:\n    val h = \\: 9\n    val w = \\: h()\n    w()\n", 9),
+        // lambda local declared and called inside a for body
+        ("fn main() -> i64:\n    var t = 0\n    for i in [1, 2]:\n        val f = \\: i\n        t = t + f()\n    t\n", 3),
+        // immediately invoked zero-param lambda
+        ("fn main() -> i64:\n    (\\: 4)()\n", 4),
+    ];
+    let mut failures = Vec::new();
+    for (src, want) in cases {
+        match lower(src) {
+            Err(e) => failures.push(format!("{src:?}: lowering failed: {e}")),
+            Ok(m) => {
+                let mut jit = JitCompiler::new_static().expect("JIT");
+                jit.compile_module(&m).expect("JIT compile");
+                let got = unsafe { jit.call_i64_void("main").expect("run") };
+                if got != *want {
+                    failures.push(format!("{src:?}: got {got}, want {want}"));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
