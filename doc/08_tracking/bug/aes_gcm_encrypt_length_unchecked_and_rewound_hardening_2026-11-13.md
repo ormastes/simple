@@ -2,7 +2,7 @@
 
 - **ID:** aes_gcm_encrypt_length_unchecked_and_rewound_hardening_2026-11-13
 - **Severity:** P2 (fail-open crypto input handling)
-- **Status:** fix-implemented-verification-pending (2026-11-27 W2-4: baremetal decrypt stub status-prefix encoding + record13 key/IV guards fixed; QEMU baremetal verification & out-of-scope runtime/lib follow-ups pending)
+- **Status:** wait-verify (2026-12-08 ARM64 unit specs 82/82 PASS + clang C harness PASS; SimpleOS x86_64 QEMU baremetal verification & out-of-scope runtime/lib follow-ups pending)
 - **Found by:** lane work/aesgcm-copies-20261113 (follow-up to PR #8878)
 - **Related:** `aes128_gcm_verification_blocked_by_env_access_parse_2026-08-25.md`
 

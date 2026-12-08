@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** the defect is real *in situ*; the **mechanism** the campaign has been
+**Status:** wait-verify (2026-12-08 ARM64 frontend unit specs 12/12 PASS; Stage-2/3 native verification and 3rd-module import visibility decision pending). Originally: the defect is real *in situ*; the **mechanism** the campaign has been
 renaming against is **unproven**, and the primary evidence for it has an internal
 contradiction. Run inline by the orchestrator after the subagent lane was halted
 on an API quota.

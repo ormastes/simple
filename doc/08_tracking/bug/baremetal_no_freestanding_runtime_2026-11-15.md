@@ -2,7 +2,7 @@
 
 - id: `baremetal_no_freestanding_runtime_2026_11_15`
 - severity: P2
-- status: fix-implemented-verification-pending (2026-11-17)
+- status: open (2026-12-08 ARM64; tracked in shard baremetal_no_freestanding_runtime_2026_11_15): `baremetal_native_link_spec.spl` failed 9/10 (`missing defined symbol rt_string_free in bm_rt`, `freestanding runtime compile failed`); `native-build` of `bm_rt.spl` and QEMU/board boot pending. Previously: fix-implemented-verification-pending (2026-11-17)
 
 ## Fix (2026-11-17)
 The pure-Simple runtime is `src/lib/nogc_async_mut_noalloc/baremetal/freestanding/bm_rt.spl`,

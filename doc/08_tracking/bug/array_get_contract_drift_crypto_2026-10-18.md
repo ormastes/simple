@@ -1,6 +1,6 @@
 # Array get contract drift exposed by crypto nested access
 
-Status: fix-implemented-verification-pending (2026-11-09).
+Status: FIXED (2026-12-08) — ARM64 Linux verified (`curve25519_bigint_nested_return_spec.spl` 6/6 PASS, `array_get_option_spec.spl` 6/6 PASS, `array_get_optional_spec.spl` 6/6 PASS, `module_var_array_get_method_spec.spl` 5/5 PASS). Previously: fix-implemented-verification-pending (2026-11-09).
 
 ## Resolution (2026-11-09)
 

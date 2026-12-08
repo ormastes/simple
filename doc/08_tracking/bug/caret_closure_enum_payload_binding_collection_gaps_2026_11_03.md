@@ -1,6 +1,6 @@
 # Caret closure: enum payload, local binding, collection method HIR/MIR failures
 
-Status: fixed 2026-11-11 (lane p3-caret1) — interpreted regression spec verified 22/22 at release/1.0.0 tip; fix 00e1c8a97203 is an ancestor of tip.
+Status: OPEN (P2) — 2026-12-08 ARM64: `caret_closure_enum_payload_binding_collection_spec.spl` failed 17/22 (5 failed) and `caret_closure_enum_payload_prevention_spec.spl` failed 1/2 (1 failed) due to `E-MIR-TYPE-Any` emitted into `ml.errors`. Previously: fixed 2026-11-11 (lane p3-caret1).
 
 The parent bug covered missing leaf providers (file_read, print_raw, pane-manager
 adapters) and leaf type gaps (ModelProfileV1 import, SMTP `List` return types).
