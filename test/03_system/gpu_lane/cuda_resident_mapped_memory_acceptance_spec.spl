@@ -12,8 +12,14 @@ is tracked by todo row `cuda-mapped-host-memory-on-device-run`.
 
 use std.spec
 use std.sffi.io.{file_read_bytes}
-use std.gc_async_mut.gpu_lane.cuda_resident_session.{live_watchdog_attr, ResidentSession, WATCHDOG_UNKNOWN}
-use std.nogc_sync_mut.cuda.{cuda_available, cuda_mem_host_alloc_mapped, cuda_mem_host_free, cuda_device_kernel_exec_timeout}
+use std.fs.{read_file}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.gc_async_mut.gpu_lane.cuda_resident_session.{
+    live_watchdog_attr, ResidentSession, WATCHDOG_UNKNOWN, WATCHDOG_DISABLED,
+    WATCHDOG_ENABLED, run_mapped_ring_probe}
+use std.nogc_sync_mut.cuda.{
+    cuda_available, cuda_mem_host_alloc_mapped, cuda_mem_host_free,
+    cuda_mem_host_device_pointer, cuda_device_kernel_exec_timeout}
 
 describe "resident session mapped-memory and watchdog SFFI (no GPU host)":
     it "refuses resident start and exposes no mapped buffer":
@@ -33,3 +39,42 @@ describe "resident session mapped-memory and watchdog SFFI (no GPU host)":
             var session = ResidentSession.create(bytes)
             val reason = session.start(bytes, live_watchdog_attr(0))
             expect(reason.starts_with("refuse:")).to_equal(true)
+
+describe "resident session mapped-memory and svmg_resident_loop on live CUDA device (todo 908)":
+    it "allocates mapped host memory, checks watchdog attr, and round-trips svmg_resident_loop":
+        step("Given a host with a live CUDA device")
+        # @req: REQ-CUDA-HOSTMAP-012
+        if cuda_available():
+            val tmo = cuda_device_kernel_exec_timeout(0)
+            expect(tmo == 0 or tmo == 1).to_equal(true)
+            val attr = live_watchdog_attr(0)
+            expect(attr == WATCHDOG_DISABLED or attr == WATCHDOG_ENABLED).to_equal(true)
+
+            val host = cuda_mem_host_alloc_mapped(65536)
+            expect(host).to_be_greater_than(0)
+            val dev = cuda_mem_host_device_pointer(host)
+            expect(dev).to_be_greater_than(0)
+            expect(cuda_mem_host_free(host)).to_equal(0)
+
+            val ptx_text = read_file("src/lib/gc_async_mut/gpu_lane/svmg_cuda_kernel.ptx")
+            val bytes = file_read_bytes("src/lib/gc_async_mut/gpu_lane/svmg_cuda_kernel.ptx")
+            if attr == WATCHDOG_ENABLED and env_get("CUDA_RESIDENT_FORCE") != "1":
+                var session = ResidentSession.create(bytes)
+                expect(session.start(bytes, attr)).to_equal("refuse:cuda-resident-watchdog-enabled")
+
+            val probe = run_mapped_ring_probe(
+                ptx_text,
+                [64u32, 128u32, 256u32],
+                [0x11223344u32, 0x55667788u32, 0x99AABBCCu32],
+                50000000
+            )
+            expect(probe.ok).to_equal(true)
+            expect(probe.host_ptr).to_be_greater_than(0)
+            expect(probe.device_ptr).to_be_greater_than(0)
+            expect(probe.completed_count).to_equal(3)
+            expect(probe.sentinel).to_equal(0xCAFE0003)
+            expect(probe.shutdown_ack).to_equal(true)
+            expect(probe.echoed_tags.len()).to_equal(3)
+            expect(probe.echoed_tags[0]).to_equal(0x11223344u32)
+            expect(probe.echoed_tags[1]).to_equal(0x55667788u32)
+            expect(probe.echoed_tags[2]).to_equal(0x99AABBCCu32)

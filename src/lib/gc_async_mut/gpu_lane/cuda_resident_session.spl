@@ -62,10 +62,24 @@ use std.nogc_sync_mut.test_runner.gpu_mailbox.{
     MailboxArena, ARENA_SIZE, service_trigger, ServiceOutcome, ResultRecord,
     drain_log, drain_records}
 use std.nogc_sync_mut.io.env_ops.{env_get}
-use std.nogc_sync_mut.cuda.sffi.{rt_cuda_device_get_attribute}
+use std.nogc_sync_mut.cuda.sffi.{
+    rt_cuda_init, rt_cuda_device_get_attribute, rt_cuda_mem_host_alloc,
+    rt_cuda_mem_host_free, rt_cuda_mem_host_get_device_pointer,
+    rt_cuda_module_load_data, rt_cuda_module_unload,
+    rt_cuda_module_get_function, rt_cuda_launch_kernel_ex,
+    rt_cuda_stream_create, rt_cuda_stream_destroy, rt_cuda_sync}
 use std.gc_async_mut.gpu_lane.cuda_lane_session.{CudaLaneSession}
 use std.gc_async_mut.gpu_lane.cuda_vm_executor.{
     CudaVmExecutor, step_budget_from_env}
+
+extern fn rt_alloc(size: i64) -> i64
+extern fn rt_free(ptr: i64)
+@unsafe(reason: "nonnull caller-owned mapped host memory with checked byte offset", capabilities: [ffi, raw_ptr])
+extern fn rt_ptr_read_i32(addr: i64, offset: i64) -> i32
+@unsafe(reason: "nonnull caller-owned mapped host memory with checked byte offset", capabilities: [ffi, raw_ptr])
+extern fn rt_ptr_write_i32(addr: i64, offset: i64, value: i64)
+@unsafe(reason: "nonnull caller-owned CUDA launch arg array with checked byte offset", capabilities: [ffi, raw_ptr])
+extern fn rt_ptr_write_i64(addr: i64, offset: i64, value: i64)
 
 # =========================================================================
 # Command ring / doorbell protocol (design §5.3, pure host-side bytes)
@@ -351,10 +365,173 @@ pub class ResidentSession:
         self.started = false
         self.executor.shutdown()
 
+# =========================================================================
+# Live mapped host-memory ring-polling driver (svmg_resident_loop, Todo 908)
+# =========================================================================
+
+pub val SVMG_RESIDENT_ENTRY: text = "svmg_resident_loop"
+
+pub struct MappedRingProbeResult:
+    ok: bool
+    error: text
+    host_ptr: i64
+    device_ptr: i64
+    completed_count: i64
+    sentinel: i64
+    echoed_tags: [u32]
+    shutdown_ack: bool
+
+fn _fail_mapped_ring(msg: text, host_ptr: i64, device_ptr: i64) -> MappedRingProbeResult:
+    MappedRingProbeResult(
+        ok: false, error: msg, host_ptr: host_ptr, device_ptr: device_ptr,
+        completed_count: 0, sentinel: 0, echoed_tags: [], shutdown_ack: false)
+
+fn run_mapped_ring_probe(ptx_text: text, slot_offsets: [u32], host_tags: [u32], max_polls: i64) -> MappedRingProbeResult:
+    """Execute a live host<->GPU CommandRing round-trip over `cuMemHostAlloc`
+    mapped host memory via `svmg_resident_loop`.
+
+    Zero-copies host-written 32-bit tags through the running GPU kernel on an
+    async stream using `ld.acquire.sys` / `st.release.sys` atomics, then submits
+    `SGP_OFFSET_SHUTDOWN` and synchronizes cleanly.
+    """
+    if ptx_text == "" or slot_offsets.len() != host_tags.len():
+        return _fail_mapped_ring("cuda-resident-mapped-invalid-args", 0, 0)
+    val init_rc = rt_cuda_init()
+    if init_rc != 0:
+        return _fail_mapped_ring("cuda-resident-init-failed:{init_rc}", 0, 0)
+    val total_bytes = RING_TOTAL_BYTES + ARENA_SIZE
+    val host_ptr = rt_cuda_mem_host_alloc(total_bytes, 3)
+    if host_ptr <= 0:
+        return _fail_mapped_ring("cuda-resident-host-alloc-failed:{host_ptr}", host_ptr, 0)
+    val dev_ptr = rt_cuda_mem_host_get_device_pointer(host_ptr, 0)
+    if dev_ptr <= 0:
+        val _f = rt_cuda_mem_host_free(host_ptr)
+        return _fail_mapped_ring("cuda-resident-dev-ptr-failed:{dev_ptr}", host_ptr, dev_ptr)
+
+    # Zero CommandRing (0..64) and mapped status words (arena+0x8000..0x8010)
+    var zi = 0
+    while zi < RING_TOTAL_BYTES:
+        rt_ptr_write_i32(host_ptr, zi, 0)
+        zi = zi + 4
+    val arena_off = RING_TOTAL_BYTES
+    val arena_host = host_ptr + arena_off
+    val arena_dev = dev_ptr + arena_off
+    rt_ptr_write_i32(arena_host, 0x8000, 0)
+    rt_ptr_write_i32(arena_host, 0x8004, 0)
+    rt_ptr_write_i32(arena_host, 0x8008, 0)
+    rt_ptr_write_i32(arena_host, 0x800C, 0)
+
+    val mod_handle = rt_cuda_module_load_data(ptx_text)
+    if mod_handle <= 0:
+        val _f = rt_cuda_mem_host_free(host_ptr)
+        return _fail_mapped_ring("cuda-resident-module-load-failed:{mod_handle}", host_ptr, dev_ptr)
+    val fn_handle = rt_cuda_module_get_function(mod_handle, SVMG_RESIDENT_ENTRY)
+    if fn_handle <= 0:
+        val _u = rt_cuda_module_unload(mod_handle)
+        val _f = rt_cuda_mem_host_free(host_ptr)
+        return _fail_mapped_ring("cuda-resident-fn-resolve-failed:{fn_handle}", host_ptr, dev_ptr)
+
+    val stream = rt_cuda_stream_create(0)
+    if stream <= 0:
+        val _u = rt_cuda_module_unload(mod_handle)
+        val _f = rt_cuda_mem_host_free(host_ptr)
+        return _fail_mapped_ring("cuda-resident-stream-create-failed:{stream}", host_ptr, dev_ptr)
+
+    val values_ptr = rt_alloc(24)
+    val args_ptr = rt_alloc(24)
+    if values_ptr == 0 or args_ptr == 0:
+        if values_ptr != 0: rt_free(values_ptr)
+        if args_ptr != 0: rt_free(args_ptr)
+        val _sd = rt_cuda_stream_destroy(stream)
+        val _u = rt_cuda_module_unload(mod_handle)
+        val _f = rt_cuda_mem_host_free(host_ptr)
+        return _fail_mapped_ring("cuda-resident-args-alloc-failed", host_ptr, dev_ptr)
+
+    rt_ptr_write_i64(values_ptr, 0, dev_ptr)
+    rt_ptr_write_i64(values_ptr, 8, arena_dev)
+    rt_ptr_write_i32(values_ptr, 16, max_polls)
+    rt_ptr_write_i64(args_ptr, 0, values_ptr)
+    rt_ptr_write_i64(args_ptr, 8, values_ptr + 8)
+    rt_ptr_write_i64(args_ptr, 16, values_ptr + 16)
+
+    val launch_rc = rt_cuda_launch_kernel_ex(
+        mod_handle, SVMG_RESIDENT_ENTRY, 1, 1, 1, 1, 1, 1, 0, stream, args_ptr)
+    rt_free(args_ptr)
+    rt_free(values_ptr)
+    if launch_rc != 0:
+        val _sd = rt_cuda_stream_destroy(stream)
+        val _u = rt_cuda_module_unload(mod_handle)
+        val _f = rt_cuda_mem_host_free(host_ptr)
+        return _fail_mapped_ring("cuda-resident-launch-failed:{launch_rc}", host_ptr, dev_ptr)
+
+    var echoed: [u32] = []
+    var idx = 0
+    while idx < slot_offsets.len():
+        val slot = idx % RING_SLOTS
+        val slot_off = slot * RING_SLOT_BYTES
+        val data_off = (slot_offsets[idx] as i64) & 0xFFFFFFFF
+        val tag_val = (host_tags[idx] as i64) & 0xFFFFFFFF
+        if data_off < 0 or data_off + 4 > 0x8000:
+            rt_ptr_write_i32(host_ptr, slot_off, -1)
+            rt_ptr_write_i32(host_ptr, slot_off + 4, DOORBELL_RUNG as i64)
+            val _ss = rt_cuda_sync()
+            val _sd = rt_cuda_stream_destroy(stream)
+            val _u = rt_cuda_module_unload(mod_handle)
+            val _f = rt_cuda_mem_host_free(host_ptr)
+            return _fail_mapped_ring("cuda-resident-offset-out-of-range:{data_off}", host_ptr, dev_ptr)
+        rt_ptr_write_i32(arena_host, data_off, tag_val)
+        rt_ptr_write_i32(host_ptr, slot_off, data_off)
+        rt_ptr_write_i32(host_ptr, slot_off + 4, DOORBELL_RUNG as i64)
+        var spin = 0
+        var acked = false
+        while spin < 5000000:
+            if (rt_ptr_read_i32(host_ptr, slot_off + 4).to_i64() & 0xFFFFFFFF) == 0:
+                acked = true
+                spin = 5000000
+            else:
+                spin = spin + 1
+        if not acked:
+            val sd_slot = (idx + 1) % RING_SLOTS
+            val sd_off = sd_slot * RING_SLOT_BYTES
+            rt_ptr_write_i32(host_ptr, sd_off, -1)
+            rt_ptr_write_i32(host_ptr, sd_off + 4, DOORBELL_RUNG as i64)
+            val _ss = rt_cuda_sync()
+            val _sd = rt_cuda_stream_destroy(stream)
+            val _u = rt_cuda_module_unload(mod_handle)
+            val _f = rt_cuda_mem_host_free(host_ptr)
+            return _fail_mapped_ring("cuda-resident-slot-ack-timeout:{idx}", host_ptr, dev_ptr)
+        val echoed_raw = rt_ptr_read_i32(arena_host, 0x8008).to_i64() & 0xFFFFFFFF
+        echoed.push(echoed_raw as u32)
+        idx = idx + 1
+
+    # Enqueue SGP_OFFSET_SHUTDOWN and synchronize stream cleanly
+    val shutdown_slot = slot_offsets.len() % RING_SLOTS
+    val shutdown_off = shutdown_slot * RING_SLOT_BYTES
+    rt_ptr_write_i32(host_ptr, shutdown_off, -1)
+    rt_ptr_write_i32(host_ptr, shutdown_off + 4, DOORBELL_RUNG as i64)
+    val sync_rc = rt_cuda_sync()
+    val shutdown_ack = (rt_ptr_read_i32(host_ptr, shutdown_off + 4).to_i64() & 0xFFFFFFFF) == 0
+    val completed = rt_ptr_read_i32(arena_host, 0x8004).to_i64() & 0xFFFFFFFF
+    val sentinel = rt_ptr_read_i32(arena_host, 0x8000).to_i64() & 0xFFFFFFFF
+
+    val _sd = rt_cuda_stream_destroy(stream)
+    val _u = rt_cuda_module_unload(mod_handle)
+    val free_rc = rt_cuda_mem_host_free(host_ptr)
+    if sync_rc != 0:
+        return _fail_mapped_ring("cuda-resident-sync-failed:{sync_rc}", host_ptr, dev_ptr)
+    if free_rc != 0:
+        return _fail_mapped_ring("cuda-resident-host-free-failed:{free_rc}", host_ptr, dev_ptr)
+
+    MappedRingProbeResult(
+        ok: true, error: "", host_ptr: host_ptr, device_ptr: dev_ptr,
+        completed_count: completed, sentinel: sentinel,
+        echoed_tags: echoed, shutdown_ack: shutdown_ack)
+
 export CommandRing, RING_SLOTS, RING_SLOT_BYTES, RING_TOTAL_BYTES
 export DOORBELL_CLEAR, DOORBELL_RUNG, CMD_SHUTDOWN, SGP_OFFSET_SHUTDOWN
 export WATCHDOG_UNKNOWN, WATCHDOG_DISABLED, WATCHDOG_ENABLED
 export unknown_watchdog_attr, live_watchdog_attr, watchdog_attr_from_exec_timeout, resident_refusal_gate
 export InteractiveServicer
 export ResidentSession, ResidentProgramResult
+export SVMG_RESIDENT_ENTRY, MappedRingProbeResult, run_mapped_ring_probe
 export ARENA_SIZE
