@@ -18,7 +18,7 @@ use compiler.frontend.flat_ast_bridge.{flat_bootstrap_function_count, flat_boots
 use compiler.common.diagnostics.span.{Span}
 use std.io_runtime.{hash_text}
 use std.nogc_sync_mut.io_runtime.{env_get_opt}
-use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.types.{HirLowering, read_only_handle_spec}
 use compiler.hir.hir_lowering.binding_types.{hir_const_type_settled}
 use compiler.hir.hir_symbol_table_methods.{hir_symbol_declaration_category_v1}
 use compiler.hir.hir_lowering.type_aliases.*
@@ -26,8 +26,8 @@ use compiler.hir.hir_lowering._Items.module_reexport_materialization.{hir_depend
 use compiler.hir.hir_lowering.context_helpers.*
 use compiler.hir.hir_lowering.module_surface.*
 use compiler.common.visibility.{effective_visibility}
-use compiler.hir.hir_lowering.required_field_init_v1.{hir_required_init_field_v1, RequiredInitClassV1, RequiredInitFieldV1}
-use compiler.hir.hir_lowering.module_surface_types.{module_surface_declaration_authority_lookup_typed_v1, module_surface_export_origin_index_lookup, module_surface_name_position, ModuleSurfaceEnum, ModuleSurfaceTrait, ModuleSurfaceComposite}
+use compiler.hir.hir_lowering.required_field_init_v1.{hir_required_init_field_v1, hir_required_init_field_with_schema_v1, RequiredInitClassV1, RequiredInitFieldV1}
+use compiler.hir.hir_lowering.module_surface_types.{module_surface_declaration_authority_lookup_typed_v1, module_surface_export_origin_index_lookup, module_surface_name_position, ModuleSurfaceEnum, ModuleSurfaceTrait, ModuleSurfaceComposite, ModuleSurfaceImpl, ModuleSurfaceCallable, ModuleSurfaceParam}
 use compiler.hir.hir_lowering._Items.module_reexport_materialization.{hir_dependency_is_builtin_container, hir_compilation_declares_nominal}
 use compiler.hir.hir_lowering._Items.module_import_resolution.{private_import_is_test_importer}
 use compiler.hir.hir_lowering.module_surface_registry_index.{module_surfaces_frozen_alignment}
@@ -857,17 +857,53 @@ impl HirLowering:
             self.prescan_type_parameters = saved_parameters
             val canonical_composite_name = imported_mod.module_name + "." + imported_name
             self.struct_field_types_by_name[canonical_composite_name] = imported_field_types
-            if composite.async_immutable:
-                var required_fields: [RequiredInitFieldV1] = []
-                for raw_field in composite.fields:
-                    val field: ModuleSurfaceField = raw_field
-                    required_fields.push(hir_required_init_field_v1(self.symbols,
-                        field.name, imported_field_types[field.name], field.has_default))
-                self.imported_required_init[imported_type.id] = RequiredInitClassV1(
-                    name: canonical_composite_name, symbol_id: imported_type.id,
-                    public: effective_visibility(composite.name, imported_mod.canonical_path, composite.is_public),
-                    async_enabled: true, async_fields: composite.async_immutable_fields,
-                    tree: "", fields: required_fields, span: composite.span)
+            var required_fields: [RequiredInitFieldV1] = []
+            for raw_field in composite.fields:
+                val field: ModuleSurfaceField = raw_field
+                val field_schema_ok = composite.schema_facts_present and field.has_default_known and field.required_known
+                required_fields.push(hir_required_init_field_with_schema_v1(self.symbols,
+                    field.name, imported_field_types[field.name], field.has_default, field_schema_ok))
+                val f_handle = read_only_handle_spec(field.type_.kind)
+                if f_handle.0 != "":
+                    self.field_handle_capabilities[imported_type.id.to_text() + "." + field.name] = f_handle
+                    self.field_handle_capabilities[canonical_composite_name + "." + field.name] = f_handle
+                    self.field_handle_capabilities[imported_name + "." + field.name] = f_handle
+            var method_readiness: Dict<text, [text]> = {}
+            var method_param_names: Dict<text, [text]> = {}
+            var method_schema_ok = composite.schema_facts_present
+            for raw_impl in imported_mod.impls:
+                val impl_: ModuleSurfaceImpl = raw_impl
+                if parser_type_kind_named_name(impl_.type_.kind) == imported_name:
+                    for m_name in impl_.methods.keys():
+                        val m_callable: ModuleSurfaceCallable = impl_.methods[m_name]
+                        if not m_callable.schema_facts_present:
+                            method_schema_ok = false
+                        if m_callable.requires_ready_fields.len() > 0:
+                            method_readiness[m_name] = m_callable.requires_ready_fields
+                            var mpnames: [text] = []
+                            for raw_mp in m_callable.params:
+                                val mp: ModuleSurfaceParam = raw_mp
+                                mpnames.push(mp.name)
+                            method_param_names[m_name] = mpnames
+                        val m_ret_spec = read_only_handle_spec(m_callable.return_type.kind)
+                        if m_ret_spec.0 != "":
+                            self.callable_return_handles_by_name[imported_type.id.to_text() + "::" + m_name] = m_ret_spec
+                            self.callable_return_handles_by_name[canonical_composite_name + "::" + m_name] = m_ret_spec
+                            self.callable_return_handles_by_name[imported_name + "::" + m_name] = m_ret_spec
+            val eff_pub = if composite.effective_public_known:
+                composite.effective_public
+            else:
+                effective_visibility(composite.name, imported_mod.canonical_path, composite.is_public)
+            self.imported_required_init[imported_type.id] = RequiredInitClassV1(
+                name: canonical_composite_name, symbol_id: imported_type.id,
+                public: eff_pub,
+                async_enabled: composite.async_immutable,
+                async_fields: composite.async_immutable_fields,
+                tree: composite.tree,
+                fields: required_fields, span: composite.span,
+                schema_known: composite.schema_facts_present and method_schema_ok,
+                method_readiness: method_readiness,
+                method_param_names: method_param_names)
             # bug=hir_imported_nominal_return_layout_not_transported_2026-11-12:
             # record the imported struct in the NON-owning side table. The row
             # is identity-only (imported_layout_row_v1.spl): a per-importer copy
@@ -1006,6 +1042,35 @@ impl HirLowering:
             if not self.imported_traits.contains_key(local_name):
                 self.imported_traits[local_name] = hir_surface_trait_to_trait(
                     imported_mod.trait_values[trait_position], local_name)
+            var trait_method_readiness: Dict<text, [text]> = {}
+            var trait_method_params: Dict<text, [text]> = {}
+            var trait_schema_ok = true
+            for raw_tm in trait_template.methods:
+                val tm: ModuleSurfaceCallable = raw_tm
+                if not tm.schema_facts_present:
+                    trait_schema_ok = false
+                if tm.requires_ready_fields.len() > 0:
+                    trait_method_readiness[tm.name] = tm.requires_ready_fields
+                    var tpnames: [text] = []
+                    for raw_tp in tm.params:
+                        val tp: ModuleSurfaceParam = raw_tp
+                        tpnames.push(tp.name)
+                    trait_method_params[tm.name] = tpnames
+                val tm_ret_spec = read_only_handle_spec(tm.return_type.kind)
+                if tm_ret_spec.0 != "":
+                    self.callable_return_handles_by_name[imported_trait.id.to_text() + "::" + tm.name] = tm_ret_spec
+                    self.callable_return_handles_by_name[imported_mod.module_name + "." + imported_name + "::" + tm.name] = tm_ret_spec
+                    self.callable_return_handles_by_name[imported_name + "::" + tm.name] = tm_ret_spec
+            if trait_method_readiness.len() > 0 or not trait_schema_ok:
+                self.imported_required_init[imported_trait.id] = RequiredInitClassV1(
+                    name: imported_mod.module_name + "." + imported_name,
+                    symbol_id: imported_trait.id,
+                    public: trait_template.is_public,
+                    async_enabled: false, async_fields: [], tree: "",
+                    fields: [], span: trait_template.span,
+                    schema_known: trait_schema_ok,
+                    method_readiness: trait_method_readiness,
+                    method_param_names: trait_method_params)
             # lower_impl materializes defaults only when this trait is used.
         elif alias_position >= 0:
             # TAL3 (2026-08-04): an IMPORTED `type X = Y` alias was never entered
@@ -1178,6 +1243,26 @@ impl HirLowering:
                 self.symbols.rename_symbol(imported_fn_sym, imported_name)
             self.qualify_imported_function_symbol(imported_fn_sym, imported_mod.module_name, imported_name)
             val imported_callable: ModuleSurfaceCallable = imported_mod.callable_values[callable_position]
+            if imported_callable.requires_ready_fields.len() > 0 or not imported_callable.schema_facts_present:
+                var c_param_names: [text] = []
+                for raw_cp in imported_callable.params:
+                    val cp: ModuleSurfaceParam = raw_cp
+                    c_param_names.push(cp.name)
+                self.imported_required_init[imported_fn_sym.id] = RequiredInitClassV1(
+                    name: imported_mod.module_name + "." + imported_name,
+                    symbol_id: imported_fn_sym.id,
+                    public: imported_callable.is_public,
+                    async_enabled: false, async_fields: [], tree: "",
+                    fields: [], span: imported_callable.span,
+                    schema_known: imported_callable.schema_facts_present,
+                    is_callable_contract: true,
+                    requires_ready_fields: imported_callable.requires_ready_fields,
+                    param_names: c_param_names)
+            val ret_handle_spec = read_only_handle_spec(imported_callable.return_type.kind)
+            if ret_handle_spec.0 != "":
+                self.callable_return_handles[imported_fn_sym.id] = ret_handle_spec
+                self.callable_return_handles_by_name[local_name] = ret_handle_spec
+                self.callable_return_handles_by_name[imported_name] = ret_handle_spec
             # Candidate literals only become facts after selecting the physical
             # standard-library declaration, never the importing alias.
             val defaults = imported_callable.cooperative_tile_literal_defaults_v1
