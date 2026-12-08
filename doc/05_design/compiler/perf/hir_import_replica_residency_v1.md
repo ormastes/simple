@@ -256,6 +256,14 @@ order, before `hir_interface_symbol_prune_v1`:
    `verification_source_environment`, `typed_module_owner_v1` and
    `source_union_admission` see claimed or freshly lowered modules only.
    Fail closed: a current scope missing from the table keeps everything.
+   A pruned table has gaps below `next_scope_id`, so the range check is no
+   longer a substitute for membership (2026-12-09). Every by-id reader
+   (`lookup_binding_scope_raw_v1` and the lookups built on it,
+   `binding_version_v1`, `lookup_local_or_invalid`, `define_with_binding`,
+   `pop_scope`, `mir_visible_scalar_traits_v1`) checks the range, then
+   `scopes.has(id)`, and returns its miss value (-1 / `None` / no traits) or
+   recovers to the root scope (`define`, `pop_scope`) for a pruned id. Spec:
+   `test/01_unit/compiler/hir/symbol_table_scope_gap_spec.spl`.
 3. The row prune now rebuilds only the kept scopes.
 
 `struct_prescan` (`driver_pipeline_lowering.spl`, both branches) ends and
