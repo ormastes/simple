@@ -1,5 +1,7 @@
 # T32 session worker (M4). W5: AREA read cursor.
 # design: doc/05_design/app/t32_session_worker/design.md
+use .session_state.{MCP_T32_SESSIONS, t32_session_owner_incarnation}
+use .session_identity.{T32SessionIdCheck, t32_session_id_check}
 
 # Advance the AREA read cursor by the captured line count, only on status OK.
 fn t32_area_cursor_advance(cursor: i64, stdout: text, rc: i64) -> i64:
@@ -14,4 +16,42 @@ fn t32_area_cursor_advance(cursor: i64, stdout: text, rc: i64) -> i64:
 fn t32_area_setup_ready(create_rc: i64, select_rc: i64) -> bool:
     create_rc == 0 and select_rc == 0
 
-export t32_area_cursor_advance, t32_area_setup_ready
+# TRACE32 session worker: op binding (W2).
+# Design: doc/05_design/app/t32_session_worker/design.md. An op takes session
+# and core ONCE at entry; later core switches by other clients are not seen.
+
+
+pub struct T32OpBinding:
+    session_id: text
+    core: text
+    incarnation: i64
+
+# Snapshot of (session, core) for one op. `owner_incarnation` is the
+# incarnation the caller believes owns the session.
+pub fn t32_bind_op(session_id: text, core: text, owner_incarnation: i64) -> Result<T32OpBinding, text>:
+    var live_ids: [text] = []
+    for s in MCP_T32_SESSIONS:
+        live_ids.push(s.id)
+    val check = t32_session_id_check(session_id, owner_incarnation, live_ids)
+    match check:
+        T32SessionIdCheck.Live:
+            pass
+        T32SessionIdCheck.Stale(_, _):
+            return Err("owner_lost: session {session_id} belongs to another owner incarnation")
+        T32SessionIdCheck.NotFound:
+            return Err("not_found: session {session_id}")
+        T32SessionIdCheck.Malformed:
+            return Err("not_found: malformed session id {session_id}")
+    for s in MCP_T32_SESSIONS:
+        if s.id == session_id:
+            if s.cores.len() == 0:
+                if core == "":
+                    return Ok(T32OpBinding(session_id: session_id, core: core, incarnation: owner_incarnation))
+                return Err("wrong_core: session {session_id} has no core list, got {core}")
+            for c in s.cores:
+                if c.core_id == core:
+                    return Ok(T32OpBinding(session_id: session_id, core: core, incarnation: owner_incarnation))
+            return Err("wrong_core: {core} not in session {session_id}")
+    Err("not_found: session {session_id}")
+
+export T32OpBinding, t32_bind_op, t32_area_cursor_advance, t32_area_setup_ready
