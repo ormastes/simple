@@ -833,11 +833,31 @@ Fable post-merge review of #15422 / #15526.
     220,880 / 220,988, fix 220,880 / 220,936. Parse wall time base 32.65 /
     33.05 s, fix 33.35 / 33.77 s (+2 %, the per-lookup owner call is the
     likely cost; not measured apart).
-  - Full CLI: not measurable on this tree. All four runs stop in phase 1 on
-    the same parse error (`src/lib/gc_async_mut/ui/gui_content_renderer.spl:1384:25:
-    expected ), got Ident`), base and fix alike, so no `phase2` line exists.
-    Phase-1 peak: base 847,472 / 847,548 KiB, fix 848,740 / 849,876 KiB
-    (+1.2 to +2.3 MiB, larger than the base spread of 76 KiB; not explained).
+  - Full CLI: phase 2 not reached, so the parse-phase gate could not judge
+    it. On the `e29f4077340` pin all four runs stop in phase 1 on the same
+    parse error (`src/lib/gc_async_mut/ui/gui_content_renderer.spl:1384:25:
+    expected ), got Ident`), base and fix alike. On a `5af46195328` pin (the
+    record's tree, before that file changed; 51-character path
+    `/home/yoon/dev/simple-lexer-intern-pin-5af46195328`) all four are
+    OOM-killed by the 12 GB cgroup right after
+    `phase1:load_sources:interface_index:done`, base and fix alike: the
+    `SIMPLE_FILE_WORKERS=0` route keeps the whole program in one process.
+    The cap was not raised.
+  - Phase 1, full CLI. `e29f4077340` pin: peak base 847,472 / 847,548 KiB,
+    fix 848,740 / 849,876 KiB. The ~2 MiB difference is a constant offset
+    from the first phase line to file 4,346 of 4,347, not per-file growth,
+    and it does not reproduce on the `5af46195328` pin:
+    `interface_index:done` base 838,264 / 839,976 KiB, fix 839,856 /
+    838,716 KiB.
+  - Route: the default per-file worker pool could not run with these
+    stage2s. `native-build --entry <file> ...` (and the positional form)
+    failed in every worker child with `ERROR: file not found: --entry` /
+    `--target` and `Core commands unavailable: generated CLI surface is
+    stale`, base and fix alike, so all runs above used
+    `SIMPLE_FILE_WORKERS=0`. Their figures are not comparable with this
+    record's earlier per-file-route figures.
+  - Seed interpreter, lexing an unchanged 165,680-token file 10 times
+    (`core_reference_tokens_v1`): base 14.32 / 13.81 s, fix 14.24 / 13.87 s.
 - `parse_phase_rss_budget.shs`: `--checkout <dir>` puts `[checkout path
   length <n>: <dir>]` on the PASS/FAIL line (`[... unrecorded]` and a NOTE
   without it); `--compare <base.log> <dir> <fix.log> <dir>` is an ERROR when
