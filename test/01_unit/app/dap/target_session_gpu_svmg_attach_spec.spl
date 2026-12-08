@@ -1,0 +1,270 @@
+# @cover src/app/dap/target_session.spl 85%
+# @cover src/compiler/70.backend/svmg_lowering.spl 85%
+#
+# Unit specification for wiring `lower_svmg_program` / `lower_svmg_hir_module`
+# into DAP GPU attach (`TargetDapSession`) over `RefDebugTarget`.
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use app.dap.target_session.{
+    TargetDapSession,
+    target_dap_session_launch_svmg,
+    target_dap_session_launch_svmg_with_policy,
+    target_dap_session_launch_svmg_module,
+}
+use compiler.backend.svmg_lowering.{
+    SvmgHelperFn, LoweredProgram, lower_svmg_program, lower_svmg_hir_module,
+}
+use compiler.hir.hir_types.{SymbolId, HirType, HirTypeKind, HirModule, SymbolTable}
+use compiler.hir.hir_definitions.{
+    HirExpr, HirExprKind, HirStmt, HirStmtKind, HirBlock, HirFunction,
+    HirBinOp, HirCallArg, HirParam,
+}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+use std.common.debug.contracts_v1.{debug_policy_development_v1}
+use std.common.debug.service_v1.{central_debug_service_v1_session}
+use std.common.debug.session_core.{attach_opts_default}
+use std.common.svmg.ref_vm.{assemble_and_run}
+use std.notebook.gpu_config.{GpuConfig, default_gpu_config}
+use std.notebook.gpu_mode_resolver.{GpuBackendProbe}
+
+class StaticGpuProbe:
+    available: [text]
+
+impl StaticGpuProbe:
+    static fn with_available(available: [text]) -> StaticGpuProbe:
+        StaticGpuProbe(available: available)
+
+impl GpuBackendProbe for StaticGpuProbe:
+    me probe_backend(backend: text) -> text:
+        for name in self.available:
+            if name == backend:
+                return ""
+        "skip:{backend}-absent"
+
+fn i32_ty() -> HirType:
+    HirType(kind: HirTypeKind.Int(bits: 32, signed: true), span: Span.empty())
+
+fn e(kind: HirExprKind) -> HirExpr:
+    HirExpr(kind: kind, has_type_: true, type_: i32_ty(), span: Span.empty())
+
+fn s(kind: HirStmtKind) -> HirStmt:
+    HirStmt(kind: kind, span: Span.empty())
+
+fn int_lit(v: i64) -> HirExpr:
+    e(HirExprKind.IntLit(value: v, suffix: None))
+
+fn var_(sym: SymbolId) -> HirExpr:
+    e(HirExprKind.Var(symbol: sym))
+
+fn named_var(sym: SymbolId, name: text) -> HirExpr:
+    e(HirExprKind.NamedVar(symbol: sym, name: name))
+
+fn binop(op: HirBinOp, l: HirExpr, r: HirExpr) -> HirExpr:
+    e(HirExprKind.Binary(op: op, left: l, right: r))
+
+fn call(callee: HirExpr, args: [HirExpr]) -> HirExpr:
+    var call_args: [HirCallArg] = []
+    for a in args:
+        call_args = call_args.push(HirCallArg(has_name: false, name: "", value: a, span: Span.empty()))
+    e(HirExprKind.Call(callee: callee, args: call_args, type_args: []))
+
+fn mk_fn(sym_id: i64, name: text, params: [HirParam], body: HirBlock) -> HirFunction:
+    HirFunction(
+        symbol: SymbolId(id: sym_id),
+        name: name,
+        type_params: [],
+        params: params,
+        return_type: i32_ty(),
+        body: body,
+        effects: [],
+        visibility: Visibility.Public,
+        is_async: false,
+        is_static: false,
+        is_public: true,
+        is_method: false,
+        is_mutable: false,
+        is_const: false,
+        is_extern: false,
+        func_attr: nil,
+        has_suspension: false,
+        has_doc_comment: false,
+        doc_comment: "",
+        span: Span.empty(),
+    )
+
+fn mk_module(name: text, fns: [HirFunction]) -> HirModule:
+    var fn_map: Dict<SymbolId, HirFunction> = {}
+    for f in fns:
+        fn_map[f.symbol] = f
+    HirModule(
+        name: name,
+        path: "synthetic/{name}.spl",
+        imports: [],
+        exports: [],
+        domain_blocks: [],
+        symbols: SymbolTable.new(),
+        functions: fn_map,
+        gpu_function_targets: {},
+        gpu_function_backend_orders: {},
+        classes: {},
+        structs: {},
+        enums: {},
+        bitfields: {},
+        traits: {},
+        impls: [],
+        constants: {},
+        static_asserts: [],
+        aop_advices: [],
+        di_bindings: [],
+        arch_rules: [],
+        mock_decls: [],
+        types: [],
+        extend_enums: [],
+    )
+
+fn sample_body_and_helper() -> (HirBlock, [SvmgHelperFn]):
+    val x_sym = SymbolId(id: 1)
+    val a_sym = SymbolId(id: 2)
+    val p = HirParam(symbol: x_sym, name: "x", type_: i32_ty(), has_default: false, default: int_lit(0), span: Span.empty())
+    val helper_body = HirBlock(
+        stmts: [],
+        has: true,
+        value: binop(HirBinOp.Add, var_(x_sym), int_lit(1)),
+        span: Span.empty(),
+    )
+    val helper = SvmgHelperFn(name: "inc", params: [p], body: helper_body)
+    val main_body = HirBlock(
+        stmts: [
+            s(HirStmtKind.Let(symbol: a_sym, type_: i32_ty(), init: call(named_var(SymbolId(id: 10), "inc"), [int_lit(41)]))),
+            s(HirStmtKind.Expr(binop(HirBinOp.Add, var_(a_sym), int_lit(0)))),
+        ],
+        has: false,
+        value: int_lit(0),
+        span: Span.empty(),
+    )
+    (main_body, [helper])
+
+describe "SVM-G module lowering and DAP GPU attach":
+    it "lowers a checked HirModule entry function plus helpers via lower_svmg_program":
+        step("lower a synthetic HirModule with main + helper inc")
+        val (main_body, helpers) = sample_body_and_helper()
+        val inc_fn = mk_fn(10, "inc", helpers[0].params, helpers[0].body)
+        val main_fn = mk_fn(11, "main", [], main_body)
+        val mod = mk_module("gpu_demo", [inc_fn, main_fn])
+        val lowered = lower_svmg_hir_module(mod, "main", 10000)
+        expect(lowered.ok).to_equal(true)
+        expect(lowered.code.len() > 0).to_equal(true)
+        val vm_res = assemble_and_run(lowered.code, lowered.step_budget, lowered.entry_pc)
+        expect(vm_res.halted).to_equal(true)
+        expect(vm_res.trapped).to_equal(false)
+
+    it "rejects a HirModule missing the requested entry function":
+        step("fail closed when entry function is absent")
+        val (main_body, _) = sample_body_and_helper()
+        val helper_fn = mk_fn(12, "not_main", [], main_body)
+        val mod = mk_module("gpu_missing_entry", [helper_fn])
+        val lowered = lower_svmg_hir_module(mod, "main", 10000)
+        expect(lowered.ok).to_equal(false)
+        expect(lowered.error).to_contain("no entry function 'main'")
+
+    it "attaches a lowered SVM-G program to a resolved GPU DAP session and supports step, breakpoint, continue, profile, and detach":
+        step("attach checked HIR program to TargetDapSession GPU lane")
+        val (main_body, helpers) = sample_body_and_helper()
+        var session = target_dap_session_launch_svmg(
+            "{\"program\":\"gpu_demo.spl\",\"gpu\":true,\"buildId\":\"build-svmg-1\"}",
+            default_gpu_config(),
+            StaticGpuProbe.with_available(["cuda"]),
+            main_body,
+            helpers,
+            attach_opts_default(),
+        )
+        expect(session.launched).to_equal(true)
+        expect(session.is_usable()).to_equal(true)
+        expect(session.is_svmg).to_equal(true)
+        expect(session.target_kind).to_equal("cuda")
+        expect(session.mode_spec).to_equal("interpreter(remote(cuda(sm80)))")
+
+        val stack = session.handle("{\"seq\":1,\"command\":\"stackTrace\"}")
+        expect(stack).to_contain("\"target\":\"cuda\"")
+        expect(stack).to_contain("\"pcKind\":\"svmg_pc\"")
+
+        val prof_begin = session.handle("{\"seq\":2,\"command\":\"simple/profileBegin\"}")
+        expect(prof_begin).to_contain("\"armed\":true")
+        expect(prof_begin).to_contain("\"level\":\"emulated\"")
+
+        val stepped = session.handle("{\"seq\":3,\"command\":\"next\"}")
+        expect(stepped).to_contain("\"stopReason\":\"step\"")
+        expect(stepped).to_contain("\"pcKind\":\"svmg_pc\"")
+
+        val bp_resp = session.handle("{\"seq\":4,\"command\":\"setBreakpoints\",\"arguments\":{\"breakpoints\":[{\"line\":0}]}}")
+        expect(bp_resp).to_contain("\"verified\":true")
+
+        val cont_bp = session.handle("{\"seq\":5,\"command\":\"continue\"}")
+        expect(cont_bp).to_contain("\"stopReason\":\"breakpoint\"")
+        expect(cont_bp).to_contain("\"pc\":0")
+
+        val cont_halt = session.handle("{\"seq\":6,\"command\":\"continue\"}")
+        expect(cont_halt).to_contain("\"stopReason\":\"halt\"")
+
+        val prof_end = session.handle("{\"seq\":7,\"command\":\"simple/profileEnd\"}")
+        expect(prof_end).to_contain("\"level\":\"emulated\"")
+        expect(prof_end).to_contain("\"deviceNs\":-1")
+
+        val disc = session.handle("{\"seq\":8,\"command\":\"disconnect\"}")
+        expect(disc).to_contain("\"success\":true")
+        match central_debug_service_v1_session(session.session_id):
+            case Some(rec): expect(rec.open).to_equal(false)
+            case None: expect(false).to_equal(true)
+
+    it "attaches via launch_svmg_module and hits a bytecode PC breakpoint before halting":
+        step("attach HirModule through target_dap_session_launch_svmg_module")
+        val (main_body, helpers) = sample_body_and_helper()
+        val inc_fn = mk_fn(20, "inc", helpers[0].params, helpers[0].body)
+        val main_fn = mk_fn(21, "main", [], main_body)
+        val mod = mk_module("gpu_mod_bp", [inc_fn, main_fn])
+        val lowered = lower_svmg_hir_module(mod, "main", 10000)
+        expect(lowered.ok).to_equal(true)
+        # First instruction after entry_pc is at entry_pc + 5 (PUSHI slot is 5 bytes).
+        val bp_pc = lowered.entry_pc + 5
+        var session = target_dap_session_launch_svmg_module(
+            "{\"program\":\"gpu_mod_bp.spl\",\"gpuModeSpec\":\"interpreter(remote(vulkan(spv15)))\",\"buildId\":\"build-svmg-bp\"}",
+            default_gpu_config(),
+            StaticGpuProbe.with_available([]),
+            mod,
+            "main",
+            attach_opts_default(),
+        )
+        expect(session.launched).to_equal(true)
+        expect(session.target_kind).to_equal("vulkan")
+        val bp_resp = session.handle("{\"seq\":1,\"command\":\"setBreakpoints\",\"arguments\":{\"breakpoints\":[{\"line\":{bp_pc}}]}}")
+        expect(bp_resp).to_contain("\"verified\":true")
+        val cont_bp = session.handle("{\"seq\":2,\"command\":\"continue\"}")
+        expect(cont_bp).to_contain("\"stopReason\":\"breakpoint\"")
+        expect(cont_bp).to_contain("\"pc\":{bp_pc}")
+        session.detach()
+
+    it "fails closed without host fallback when SVM-G lowering rejects an unsupported construct":
+        step("reject unsupported HirExprKind.Lambda during DAP GPU attach")
+        val unsupported_body = HirBlock(
+            stmts: [
+                s(HirStmtKind.Expr(e(HirExprKind.Lambda(params: [], body: HirBlock(stmts: [], has: true, value: int_lit(1), span: Span.empty()), captures: []))))
+            ],
+            has: false,
+            value: int_lit(0),
+            span: Span.empty(),
+        )
+        val session = target_dap_session_launch_svmg_with_policy(
+            "{\"program\":\"bad_gpu.spl\",\"gpu\":true}",
+            default_gpu_config(),
+            StaticGpuProbe.with_available(["cuda"]),
+            unsupported_body,
+            [],
+            attach_opts_default(),
+            debug_policy_development_v1(),
+        )
+        expect(session.launched).to_equal(false)
+        expect(session.is_usable()).to_equal(false)
+        expect(session.error).to_contain("SVM-G lowering failed")
+        expect(session.error).to_contain("closures are not supported")

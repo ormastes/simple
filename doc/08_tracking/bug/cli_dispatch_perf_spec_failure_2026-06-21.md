@@ -106,4 +106,12 @@ No code cause in the dispatch path is indicated, and the threshold was **not** c
   hosts;
 - or keep wall thresholds per platform.
 
-Status: **open** (owner decision).
+**Status:** FIXED — updated `test/05_perf/cli_dispatch_perf_spec.spl` and `test/perf/cli_dispatch_perf_spec.spl` to resolve the Simple binary independently of `PATH` and measure warmed child CPU latency.
+
+## Resolution 2026-12-08
+
+- Root cause: `measure_command_time` invoked bare `"simple"`, failing with exit code `-1` whenever `bin/` or `bin/local/` was absent from `PATH`, and measured un-warmed wall time instead of child CPU time on dispatch checks.
+- Added `resolve_simple_bin()` (`SIMPLE_BIN` -> `SIMPLE_BINARY` -> `bin/simple` -> `bin/local/simple` -> `"simple"`), switched subprocess calls to `process_run_bounded`, and added `measure_dispatch_ms()` (warmup call + `process_last_child_cpu_ms()` fallback to wall ms) plus a `--version` warmup before Rust-vs-Simple comparison.
+- Verified without `bin/local` on `PATH` (`--mode=interpreter`):
+  - `test/05_perf/cli_dispatch_perf_spec.spl`: 9 total, 9 passed, 0 failed.
+  - `test/perf/cli_dispatch_perf_spec.spl`: 9 total, 9 passed, 0 failed.

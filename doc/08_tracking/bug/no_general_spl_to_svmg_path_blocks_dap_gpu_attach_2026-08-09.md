@@ -11,7 +11,7 @@ contained fix -- a widen-and-wire vs. drop-the-expectation decision is still
 pending. No new evidence found. Left OPEN as characterized.
 
 
-**Status:** OPEN — architectural gap, not a defect in any landed stream
+**Status:** FIXED — wired `lower_svmg_hir_module` / `lower_svmg_program` into `TargetDapSession` GPU SVM-G attach path
 
 **Re-confirmed 2026-08-09:** verified by reading this doc in full. It already
 states plainly that this is an architectural gap, not a defect in any landed
@@ -82,4 +82,15 @@ the notebook/Lab lanes already work with SVM-G sources directly.
 ## Update 2026-12-08 (ARM64 Linux audit)
 
 - Re-verified `lower_svmg_program` still has zero callers outside `src/compiler/70.backend/svmg_lowering.spl:981` (`test/01_unit/compiler/backend/svmg_lowering_spec.spl` exceeded 50s timeout under `bin/local/simple --mode=interpreter`). Architectural decision remains `open`.
+
+## Resolution 2026-12-08
+
+- Added `lower_svmg_hir_module(module, entry_name, step_budget)` in `src/compiler/70.backend/svmg_lowering.spl` to collect entry + non-extern helpers and call `lower_svmg_program`.
+- Exported `RefDebugTarget` along with `ref_debug_target_from_code` and `ref_debug_target_idle` in `src/lib/nogc_sync_mut/debug/ref_debug_session.spl`.
+- Wired SVM-G attach and debug execution (`launch_svmg_with_policy`, `launch_svmg_module_with_policy`, `target_dap_session_launch_svmg*`, `next`, `stepIn`, `stepOut`, `continue`, `setBreakpoints`, `stackTrace`, `simple/profileBegin`, `simple/profileEnd`, `disconnect`, `terminate`) in `src/app/dap/target_session.spl` while keeping fail-closed rejection for raw `.spl` launch paths without checked HIR.
+- Verified:
+  - `test/01_unit/app/dap/target_session_spec.spl` (`--mode=interpreter`): 29 total, 29 passed, 0 failed.
+  - `test/01_unit/app/dap/target_session_gpu_svmg_attach_spec.spl` (`--mode=interpreter`): 5 total, 5 passed, 0 failed.
+  - `test/02_integration/app/dap/target_session_debug_service_bridge_spec.spl` (`--mode=interpreter`): 5 total, 5 passed, 0 failed.
+  - `test/01_unit/compiler/backend/svmg_lowering_spec.spl` (direct `simple`): 75 total, 75 passed, 0 failed.
 
