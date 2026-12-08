@@ -9,10 +9,15 @@ use compiler.driver.driver_tldr_import_route_v1.{tldr_guards_active_v1}
 use compiler.hir.hir_lowering.module_surface_types.{ModuleSurface, ModuleSurfacesByName}
 use compiler.hir.hir_lowering.module_surface_registry.{ModuleSurfaceBuilder}
 
+fn _current_surface_registry_v1(driver: CompilerDriver) -> ModuleSurfacesByName:
+    if driver.streaming_surface_owner_ready:
+        return driver.streaming_module_surfaces_owner
+    driver.ctx.module_surfaces ?? ModuleSurfacesByName.empty()
+
 pub fn driver_register_tldr_surfaces_v1(driver: CompilerDriver, extras: [ModuleSurface]) -> text:
     if not tldr_guards_active_v1():
         return "TLDR-IMPORTS-E-FLAG-OFF: summary surfaces are only registered with SIMPLE_TLDR_IMPORTS=1 or an active unit-lane TLDR switch"
-    val current = if driver.streaming_surface_owner_ready: driver.streaming_module_surfaces_owner else: (driver.ctx.module_surfaces ?? ModuleSurfacesByName.empty())
+    val current = _current_surface_registry_v1(driver)
     var builder = ModuleSurfaceBuilder.new(current.library_mode)
     for existing in current.surfaces:
         val added = builder.add_surface_canonical_identity(existing, existing.module_name, existing.canonical_path)
@@ -31,4 +36,59 @@ pub fn driver_register_tldr_surfaces_v1(driver: CompilerDriver, extras: [ModuleS
     driver.ctx.module_surfaces = Some(registry)
     ""
 
-export driver_register_tldr_surfaces_v1
+# reason: surface registration outcome record exposes boolean readiness and surface counts
+@allow(primitive_api)
+pub struct TldrSurfaceRegistrationFactsV1:
+    ok: bool
+    error: text
+    guards_active: bool
+    existing_surface_count: i64
+    registered_extra_count: i64
+    total_surface_count: i64
+    import_hir_lowered_zero_proven: bool
+
+pub fn driver_register_tldr_surfaces_with_facts_v1(driver: CompilerDriver, extras: [ModuleSurface]) -> TldrSurfaceRegistrationFactsV1:
+    val guards_active = tldr_guards_active_v1()
+    val current = _current_surface_registry_v1(driver)
+    val existing_count = current.surfaces.len()
+    val err = driver_register_tldr_surfaces_v1(driver, extras)
+    if err != "":
+        return TldrSurfaceRegistrationFactsV1(
+            ok: false,
+            error: err,
+            guards_active: guards_active,
+            existing_surface_count: existing_count,
+            registered_extra_count: 0,
+            total_surface_count: existing_count,
+            import_hir_lowered_zero_proven: false)
+    val updated = _current_surface_registry_v1(driver)
+    TldrSurfaceRegistrationFactsV1(
+        ok: true,
+        error: "",
+        guards_active: guards_active,
+        existing_surface_count: existing_count,
+        registered_extra_count: extras.len(),
+        total_surface_count: updated.surfaces.len(),
+        import_hir_lowered_zero_proven: guards_active and updated.frozen)
+
+# reason: boolean readiness predicate confirms all expected module surfaces are frozen in registry
+@allow(primitive_api)
+pub fn driver_tldr_surface_registry_ready_v1(driver: CompilerDriver, expected_module_ids: [text]) -> bool:
+    val current = _current_surface_registry_v1(driver)
+    if not current.frozen:
+        return false
+    for mod_id in expected_module_ids:
+        if mod_id == "":
+            continue
+        if not current.index_by_name.contains_key(mod_id):
+            var found = false
+            for s in current.surfaces:
+                if s.module_name == mod_id or s.logical_name == mod_id or s.canonical_name == mod_id:
+                    found = true
+                    break
+            if not found:
+                return false
+    true
+
+export driver_register_tldr_surfaces_v1, TldrSurfaceRegistrationFactsV1
+export driver_register_tldr_surfaces_with_facts_v1, driver_tldr_surface_registry_ready_v1

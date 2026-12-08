@@ -1,0 +1,952 @@
+# Deterministic pre-dispatch unit offload classifier (CO-W2).
+#
+# Design: doc/05_design/compiler/perf/carbon_large_app_offload_codegen_design_v1.md §2.1
+# Cache plans:
+#   - doc/03_plan/compiler/cache/generic_aop_macro_semantic_cache_plan_2026-10-24.md
+#   - doc/03_plan/compiler/cache/aop_directory_plan_cache_2026-10-30.md
+#
+# Classifies every unit into one of four fail-closed classes in O(|u_bytes|)
+# lexical/metadata cost:
+#   - PURE_ORDINARY_OFFLOAD : eligible for local CarbonProcessPoolV1 or remote BuildRunner
+#   - MACRO_BARRIER_LOCAL   : local SCC-ordered macro barrier (has_macro_barrier = true)
+#   - AOP_WEAVE_LOCAL       : local coordinated AOP weave barrier (has_aop_barrier = true)
+#   - TLDR_FALLBACK_LOCAL   : local bounded unit worker (missing .tldr/.hirkey, /__init__.spl, fallback)
+#
+# Forward-key invariant: ConcreteTldrKey, DirFactsKey, PointcutMatchKey,
+# MacroDefKey, and MacroExpandKey are forward keys; `.rr` reverse projections
+# are NEVER a forward key input to classification or unit action keys.
+#
+# Slim-core ceiling invariant: NOT imported by src/app/cli/main.spl or
+# src/compiler/15.blocks/blocks/default_composition.spl (CO-W3 hooks it up externally).
+
+use std.io_runtime.{file_exists, file_read}
+use std.nogc_sync_mut.io_runtime.{time_now_unix_micros}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.encoding.external_text.{bytes_to_text_checked}
+use compiler.common.cache_contract.aspect_match_shard_v1.{
+    DirectoryJoinPointFactsV1, PointcutSelectorV1, PointcutMatchShardV1,
+    directory_facts_key_v1, pointcut_match_key_v1, aop_digest_known_v1}
+use compiler.common.cache_contract.generic_open_need_v1.{
+    GenericOpenNeedsSlotV1,
+    generic_open_needs_identity_digest_v1, generic_open_need_check_v1}
+use compiler.common.cache_contract.needed_instance_v1.{
+    NeededInstanceSetV1, NeededInstanceCompletenessV1,
+    needed_instance_root_check_v1}
+use compiler.common.cache_contract.macro_reference_manifest_v1.{
+    macro_definition_table_decode_v1, macro_use_table_decode_v1,
+    macro_effect_admitted_v1, macro_reference_schema_v1}
+use compiler.driver.driver_advice_scan_v1.{AdviceBarrierScanV1}
+use compiler.driver.driver_worker_surface_closure_v1.{
+    worker_source_may_declare_advice_v1, worker_source_barrier_scan_v1}
+use compiler.driver.driver_tldr_import_route_v1.{
+    TldrFrozenRouteFactsV1, tldr_route_module_facts_v1, tldr_route_import_specs_v1}
+use compiler.driver.driver_unit_tldr_imports_v1.{
+    UnitTldrOffloadPlanFactsV1, unit_tldr_plan_facts_with_sources_v1}
+use compiler.driver.cache.macro_forward_candidate_contract_v1.{
+    MacroForwardCandidateV1, MACRO_FORWARD_CANDIDATE_MAX_HEX_BYTES_V1,
+    macro_forward_candidate_digest_v1, macro_forward_candidate_unknown_v1}
+use compiler.driver.cache.aop_match_cache_driver_v1.{
+    AopMatchDriverStateV1, aop_selector_plan_acquire_v1, aop_match_shard_acquire_v1}
+
+pub val UNIT_OFFLOAD_CLASS_PURE_ORDINARY: text = "PURE_ORDINARY_OFFLOAD"
+pub val UNIT_OFFLOAD_CLASS_MACRO_BARRIER: text = "MACRO_BARRIER_LOCAL"
+pub val UNIT_OFFLOAD_CLASS_AOP_WEAVE: text = "AOP_WEAVE_LOCAL"
+pub val UNIT_OFFLOAD_CLASS_TLDR_FALLBACK: text = "TLDR_FALLBACK_LOCAL"
+
+pub val UNIT_OFFLOAD_REASON_PURE_OK: text = "pure-ordinary-ok"
+pub val UNIT_OFFLOAD_REASON_UNREADABLE: text = "classifier-unreadable-source"
+pub val UNIT_OFFLOAD_REASON_LEXER_ERROR: text = "classifier-lexer-error"
+pub val UNIT_OFFLOAD_REASON_MACRO_DECL: text = "macro-decl-present"
+pub val UNIT_OFFLOAD_REASON_MACRO_USE: text = "macro-invocation-present"
+pub val UNIT_OFFLOAD_REASON_MACRO_CANDIDATE_UNKNOWN: text = "macro-forward-candidate-unknown"
+pub val UNIT_OFFLOAD_REASON_MACRO_CANDIDATE_CORRUPT: text = "macro-forward-candidate-corrupt"
+pub val UNIT_OFFLOAD_REASON_MACRO_DEFS_PRESENT: text = "macro-forward-definitions-present"
+pub val UNIT_OFFLOAD_REASON_MACRO_USES_PRESENT: text = "macro-forward-uses-present"
+pub val UNIT_OFFLOAD_REASON_MACRO_KEY_ACTIVE: text = "macro-imported-def-or-expand-key"
+pub val UNIT_OFFLOAD_REASON_MACRO_EFFECT_UNADMITTED: text = "macro-uncacheable-effect"
+pub val UNIT_OFFLOAD_REASON_AOP_ADVICE_DECL: text = "aop-advice-decl-present"
+pub val UNIT_OFFLOAD_REASON_AOP_MATCH_ACTIVE: text = "aop-active-pointcut-match"
+pub val UNIT_OFFLOAD_REASON_AOP_INCOMPLETE: text = "aop-selector-unsupported-or-incomplete"
+pub val UNIT_OFFLOAD_REASON_TLDR_INIT_MODULE: text = "tldr-init-module"
+pub val UNIT_OFFLOAD_REASON_TLDR_LEGACY_IMPORT: text = "tldr-legacy-import"
+pub val UNIT_OFFLOAD_REASON_TLDR_MISSING: text = "tldr-missing-or-unverified"
+pub val UNIT_OFFLOAD_REASON_TLDR_MISSING_HIRKEY: text = "tldr-missing-hirkey"
+pub val UNIT_OFFLOAD_REASON_TLDR_FALLBACK_ROWS: text = "tldr-summary-fallback-rows"
+pub val UNIT_OFFLOAD_REASON_TLDR_BODY_CONTRACT: text = "tldr-body-contract-required"
+pub val UNIT_OFFLOAD_REASON_TLDR_UNRESOLVED_IMPORT: text = "tldr-unresolved-import"
+pub val UNIT_OFFLOAD_REASON_TLDR_IMPORT_HIR_LOWERED: text = "tldr-import-hir-lowered-nonzero"
+pub val UNIT_OFFLOAD_REASON_GENERIC_OPEN_NEEDS: text = "generic-open-needs-unresolved"
+pub val UNIT_OFFLOAD_REASON_GENERIC_NEEDED_INCOMPLETE: text = "generic-needed-instances-incomplete"
+
+pub enum UnitOffloadClassV1:
+    PureOrdinaryOffload
+    MacroBarrierLocal
+    AopWeaveLocal
+    TldrFallbackLocal
+
+pub fn unit_offload_class_name_v1(cls: UnitOffloadClassV1) -> text:
+    match cls:
+        case UnitOffloadClassV1.PureOrdinaryOffload: UNIT_OFFLOAD_CLASS_PURE_ORDINARY
+        case UnitOffloadClassV1.MacroBarrierLocal: UNIT_OFFLOAD_CLASS_MACRO_BARRIER
+        case UnitOffloadClassV1.AopWeaveLocal: UNIT_OFFLOAD_CLASS_AOP_WEAVE
+        case UnitOffloadClassV1.TldrFallbackLocal: UNIT_OFFLOAD_CLASS_TLDR_FALLBACK
+
+pub fn unit_offload_class_from_name_v1(name: text) -> UnitOffloadClassV1?:
+    if name == UNIT_OFFLOAD_CLASS_PURE_ORDINARY:
+        return Some(UnitOffloadClassV1.PureOrdinaryOffload)
+    if name == UNIT_OFFLOAD_CLASS_MACRO_BARRIER:
+        return Some(UnitOffloadClassV1.MacroBarrierLocal)
+    if name == UNIT_OFFLOAD_CLASS_AOP_WEAVE:
+        return Some(UnitOffloadClassV1.AopWeaveLocal)
+    if name == UNIT_OFFLOAD_CLASS_TLDR_FALLBACK:
+        return Some(UnitOffloadClassV1.TldrFallbackLocal)
+    None
+
+# reason: boolean capability predicate distinguishes offloadable pure ordinary units from local barriers
+@allow(primitive_api)
+pub fn unit_offload_class_is_offloadable_v1(cls: UnitOffloadClassV1) -> bool:
+    match cls:
+        case UnitOffloadClassV1.PureOrdinaryOffload: true
+        case _: false
+
+pub fn unit_offload_class_route_v1(cls: UnitOffloadClassV1) -> text:
+    match cls:
+        case UnitOffloadClassV1.PureOrdinaryOffload: "offload-pool-or-remote"
+        case UnitOffloadClassV1.MacroBarrierLocal: "local-scc-macro-barrier"
+        case UnitOffloadClassV1.AopWeaveLocal: "local-aop-weave-barrier"
+        case UnitOffloadClassV1.TldrFallbackLocal: "local-bounded-tldr-fallback"
+
+# reason: per-worker memory estimate in MiB per offload class (1200 MiB pure vs 3300 MiB local barrier)
+@allow(primitive_api)
+pub fn unit_offload_class_worker_est_mib_v1(cls: UnitOffloadClassV1) -> i64:
+    match cls:
+        case UnitOffloadClassV1.PureOrdinaryOffload: 1200
+        case UnitOffloadClassV1.MacroBarrierLocal: 3300
+        case UnitOffloadClassV1.AopWeaveLocal: 3300
+        case UnitOffloadClassV1.TldrFallbackLocal: 3300
+
+# reason: forward AOP facts record carries boolean completeness/match predicates for classifier
+@allow(primitive_api)
+pub struct UnitAopForwardFactsV1:
+    advice_declared_in_source: bool
+    dir_facts_key: text
+    pointcut_match_key: text
+    selector_digest: text
+    selector_supported: bool
+    dir_facts_complete: bool
+    has_active_weave_match: bool
+
+pub fn unit_aop_forward_facts_clean_v1() -> UnitAopForwardFactsV1:
+    UnitAopForwardFactsV1(
+        advice_declared_in_source: false,
+        dir_facts_key: "",
+        pointcut_match_key: "",
+        selector_digest: "",
+        selector_supported: true,
+        dir_facts_complete: true,
+        has_active_weave_match: false)
+
+# reason: builds forward-only AOP facts from driver selector plans and directory join-point facts
+@allow(primitive_api)
+pub fn unit_aop_forward_facts_from_driver_v1(aop_state: AopMatchDriverStateV1, source: text,
+        selectors: [text], dir_facts: [DirectoryJoinPointFactsV1],
+        unit_member_path: text, dir_universe_complete: bool = false) -> UnitAopForwardFactsV1:
+    val advice_decl = worker_source_may_declare_advice_v1(source)
+    var selector_supported = true
+    var dir_facts_complete = true
+    var has_active_match = false
+    var last_dir_key = ""
+    var last_match_key = ""
+    var last_selector_digest = ""
+    val norm_unit_path = unit_member_path.replace("\\", "/")
+    var compiled_selectors: [PointcutSelectorV1] = []
+    for selector in selectors:
+        val sel: PointcutSelectorV1 = aop_selector_plan_acquire_v1(aop_state, selector)
+        compiled_selectors.push(sel)
+        last_selector_digest = sel.selector_digest
+        if not sel.supported:
+            selector_supported = false
+        if sel.needs_universe and not dir_universe_complete:
+            dir_facts_complete = false
+    if selectors.len() > 0 and dir_facts.len() == 0:
+        dir_facts_complete = false
+    for df in dir_facts:
+        val computed_df_key = directory_facts_key_v1(df)
+        last_dir_key = df.facts_key
+        if not df.complete or df.facts_key != computed_df_key or not aop_digest_known_v1(df.facts_key):
+            dir_facts_complete = false
+        var sel_idx = 0
+        while sel_idx < selectors.len():
+            val selector = selectors[sel_idx]
+            val sel = compiled_selectors[sel_idx]
+            val shard: PointcutMatchShardV1 = aop_match_shard_acquire_v1(aop_state, selector, df, "unit-offload-classifier")
+            val mk = pointcut_match_key_v1(sel, df)
+            if mk != "":
+                last_match_key = mk
+            if not shard.complete:
+                dir_facts_complete = false
+            if shard.sorted_matching_ids.len() > 0:
+                for jp in df.sorted_join_points:
+                    if jp.owner_file.replace("\\", "/") == norm_unit_path and shard.sorted_matching_ids.contains(jp.id):
+                        has_active_match = true
+                        break
+            sel_idx = sel_idx + 1
+    UnitAopForwardFactsV1(
+        advice_declared_in_source: advice_decl,
+        dir_facts_key: last_dir_key,
+        pointcut_match_key: last_match_key,
+        selector_digest: last_selector_digest,
+        selector_supported: selector_supported,
+        dir_facts_complete: dir_facts_complete,
+        has_active_weave_match: has_active_match)
+
+# reason: forward macro facts record carries boolean source/candidate flags alongside MacroDefKey/MacroExpandKey digests
+@allow(primitive_api)
+pub struct UnitMacroForwardFactsV1:
+    macro_def_in_source: bool
+    macro_use_in_source: bool
+    has_candidate: bool
+    candidate: MacroForwardCandidateV1
+    macro_def_keys: [text]
+    macro_expand_keys: [text]
+    declared_effects: [text]
+
+pub fn unit_macro_forward_facts_clean_v1() -> UnitMacroForwardFactsV1:
+    UnitMacroForwardFactsV1(
+        macro_def_in_source: false,
+        macro_use_in_source: false,
+        has_candidate: false,
+        candidate: macro_forward_candidate_unknown_v1(),
+        macro_def_keys: [],
+        macro_expand_keys: [],
+        declared_effects: [])
+
+fn _classifier_hex_nibble_v1(value: text) -> i64:
+    if value >= "0" and value <= "9": return value.char_code_at(0) - "0".char_code_at(0)
+    if value >= "a" and value <= "f": return value.char_code_at(0) - "a".char_code_at(0) + 10
+    if value >= "A" and value <= "F": return value.char_code_at(0) - "A".char_code_at(0) + 10
+    -1
+
+fn _classifier_text_from_hex_v1(value: text) -> text?:
+    if value == "" or value.byte_len() % 2 != 0:
+        return None
+    var bytes: [u8] = []
+    var i = 0
+    while i < value.byte_len():
+        val hi = _classifier_hex_nibble_v1(value.substring(i, i + 1))
+        val lo = _classifier_hex_nibble_v1(value.substring(i + 1, i + 2))
+        if hi < 0 or lo < 0:
+            return None
+        bytes.push((hi * 16 + lo) as u8)
+        i = i + 2
+    match bytes_to_text_checked(bytes):
+        case Ok(t): Some(t)
+        case Err(_): None
+
+# reason: returns (clean_and_empty_bool, reason_code) for a MacroForwardCandidateV1 contract
+@allow(primitive_api)
+pub fn unit_macro_candidate_empty_and_valid_v1(path: text, candidate: MacroForwardCandidateV1,
+        expected_source_digest: text = "") -> (bool, text):
+    if not candidate.known or not candidate.complete:
+        return (false, UNIT_OFFLOAD_REASON_MACRO_CANDIDATE_UNKNOWN)
+    if expected_source_digest != "" and candidate.source_digest != expected_source_digest:
+        return (false, UNIT_OFFLOAD_REASON_MACRO_CANDIDATE_CORRUPT)
+    if candidate.definitions_hex == "" or candidate.uses_hex == "":
+        return (false, UNIT_OFFLOAD_REASON_MACRO_CANDIDATE_CORRUPT)
+    if candidate.definitions_hex.len() + candidate.uses_hex.len() > MACRO_FORWARD_CANDIDATE_MAX_HEX_BYTES_V1:
+        return (false, UNIT_OFFLOAD_REASON_MACRO_CANDIDATE_CORRUPT)
+    val expected_digest = macro_forward_candidate_digest_v1(
+        path, candidate.source_digest, candidate.complete,
+        candidate.definitions_hex, candidate.uses_hex)
+    if candidate.digest != expected_digest:
+        return (false, UNIT_OFFLOAD_REASON_MACRO_CANDIDATE_CORRUPT)
+    val defs_text = _classifier_text_from_hex_v1(candidate.definitions_hex)
+    val uses_text = _classifier_text_from_hex_v1(candidate.uses_hex)
+    if defs_text.is_none() or uses_text.is_none():
+        return (false, UNIT_OFFLOAD_REASON_MACRO_CANDIDATE_CORRUPT)
+    val defs = macro_definition_table_decode_v1(defs_text!)
+    val uses = macro_use_table_decode_v1(uses_text!)
+    if not defs.ok or not uses.ok or
+            defs.value.schema != macro_reference_schema_v1() or
+            uses.value.schema != macro_reference_schema_v1():
+        return (false, UNIT_OFFLOAD_REASON_MACRO_CANDIDATE_CORRUPT)
+    if defs.value.entries.len() > 0:
+        return (false, UNIT_OFFLOAD_REASON_MACRO_DEFS_PRESENT)
+    if uses.value.uses.len() > 0:
+        return (false, UNIT_OFFLOAD_REASON_MACRO_USES_PRESENT)
+    (true, "")
+
+# reason: forward generic template/instance facts carry boolean completeness flags and ConcreteTldrKey digests
+@allow(primitive_api)
+pub struct UnitGenericForwardFactsV1:
+    concrete_keys: [text]
+    open_needs_slot: GenericOpenNeedsSlotV1
+    open_needs_required: bool
+    needed_instances_present: bool
+    needed_instances_complete: bool
+    needed_instance_set_digest: text
+    open_needs_identity_digest: text
+
+pub fn unit_generic_forward_facts_clean_v1() -> UnitGenericForwardFactsV1:
+    UnitGenericForwardFactsV1(
+        concrete_keys: [],
+        open_needs_slot: GenericOpenNeedsSlotV1.Filled(rows: []),
+        open_needs_required: false,
+        needed_instances_present: false,
+        needed_instances_complete: true,
+        needed_instance_set_digest: "",
+        open_needs_identity_digest: "")
+
+# reason: builds forward-only generic template/instance facts (no .rr inputs)
+@allow(primitive_api)
+pub fn unit_generic_forward_facts_from_contracts_v1(concrete_keys: [text],
+        open_needs_slot: GenericOpenNeedsSlotV1, open_needs_required: bool,
+        needed_set: NeededInstanceSetV1?) -> UnitGenericForwardFactsV1:
+    var open_digest = ""
+    match open_needs_slot:
+        case GenericOpenNeedsSlotV1.Absent:
+            open_digest = "absent"
+        case GenericOpenNeedsSlotV1.Filled(rows):
+            open_digest = generic_open_needs_identity_digest_v1(rows)
+    var ni_present = false
+    var ni_complete = true
+    var ni_digest = ""
+    var keys_copy: [text] = []
+    for k in concrete_keys:
+        keys_copy.push(k)
+    match needed_set:
+        case Some(ns):
+            ni_present = true
+            ni_complete = ns.completeness == NeededInstanceCompletenessV1.Complete
+            ni_digest = ns.digest
+            for row in ns.rows:
+                if not keys_copy.contains(row.concrete_key):
+                    keys_copy.push(row.concrete_key)
+        case None:
+            pass
+    UnitGenericForwardFactsV1(
+        concrete_keys: keys_copy,
+        open_needs_slot: open_needs_slot,
+        open_needs_required: open_needs_required,
+        needed_instances_present: ni_present,
+        needed_instances_complete: ni_complete,
+        needed_instance_set_digest: ni_digest,
+        open_needs_identity_digest: open_digest)
+
+fn _framed_list_entry_v1(tag: text, items: [text]) -> text:
+    var chunks: [text] = ["{tag}:{items.len()}"]
+    for item in items:
+        chunks.push("{item.byte_len()}:{item}")
+    chunks.join("\u0000")
+
+pub fn unit_generic_forward_facts_digest_v1(facts: UnitGenericForwardFactsV1) -> text:
+    val parts: [text] = [
+        "generic-forward-facts/v2",
+        if facts.open_needs_required: "1" else: "0",
+        if facts.needed_instances_present: "1" else: "0",
+        if facts.needed_instances_complete: "1" else: "0",
+        "{facts.needed_instance_set_digest.byte_len()}:{facts.needed_instance_set_digest}",
+        "{facts.open_needs_identity_digest.byte_len()}:{facts.open_needs_identity_digest}",
+        _framed_list_entry_v1("ck", facts.concrete_keys)
+    ]
+    sha256_text(parts.join("\n"))
+
+# reason: TLDR forward facts record carries boolean route/init/registry predicates and fallback counters
+@allow(primitive_api)
+pub struct UnitTldrForwardFactsV1:
+    is_init_unit: bool
+    tldr_plan_evaluated: bool
+    tldr_fallbacks: i64
+    import_hir_lowered: i64
+    summary_fallback_rows: i64
+    missing_hirkey_modules: [text]
+    unresolved_module_ids: [text]
+    admitted_prebuilt_packs: [text]
+    prebuilt_satisfied_modules: [text]
+    frozen_route_checked: bool
+    frozen_route_has_body_contract: bool
+    frozen_route_has_fallback_rows: bool
+    frozen_route_refusal_code: text
+    surface_registry_checked: bool
+    surface_registry_ready: bool
+
+pub fn unit_tldr_forward_facts_clean_v1() -> UnitTldrForwardFactsV1:
+    UnitTldrForwardFactsV1(
+        is_init_unit: false,
+        tldr_plan_evaluated: false,
+        tldr_fallbacks: 0,
+        import_hir_lowered: 0,
+        summary_fallback_rows: 0,
+        missing_hirkey_modules: [],
+        unresolved_module_ids: [],
+        admitted_prebuilt_packs: [],
+        prebuilt_satisfied_modules: [],
+        frozen_route_checked: false,
+        frozen_route_has_body_contract: false,
+        frozen_route_has_fallback_rows: false,
+        frozen_route_refusal_code: "",
+        surface_registry_checked: false,
+        surface_registry_ready: false)
+
+# reason: unified forward-only classifier input facts (never includes .rr reverse projections)
+@allow(primitive_api)
+pub struct UnitOffloadFactsV1:
+    unit_id: text
+    source_path: text
+    source_digest: text
+    est_bytes: i64
+    source_readable: bool
+    lexical: AdviceBarrierScanV1
+    aop: UnitAopForwardFactsV1
+    macro_facts: UnitMacroForwardFactsV1
+    tldr: UnitTldrForwardFactsV1
+    generic: UnitGenericForwardFactsV1
+
+pub fn unit_offload_forward_facts_digest_v1(facts: UnitOffloadFactsV1) -> text:
+    val norm_path = facts.source_path.replace("\\", "/")
+    val parts: [text] = [
+        "unit-offload-forward-facts/v2",
+        "{facts.unit_id.byte_len()}:{facts.unit_id}",
+        "{norm_path.byte_len()}:{norm_path}",
+        "{facts.source_digest.byte_len()}:{facts.source_digest}",
+        "{facts.est_bytes}",
+        if facts.source_readable: "1" else: "0",
+        if facts.lexical.may_declare_advice: "1" else: "0",
+        if facts.lexical.has_macro_def: "1" else: "0",
+        if facts.lexical.has_macro_use: "1" else: "0",
+        if facts.lexical.has_legacy_import: "1" else: "0",
+        if facts.lexical.lexer_error: "1" else: "0",
+        if facts.aop.advice_declared_in_source: "1" else: "0",
+        "{facts.aop.dir_facts_key.byte_len()}:{facts.aop.dir_facts_key}",
+        "{facts.aop.pointcut_match_key.byte_len()}:{facts.aop.pointcut_match_key}",
+        "{facts.aop.selector_digest.byte_len()}:{facts.aop.selector_digest}",
+        if facts.aop.selector_supported: "1" else: "0",
+        if facts.aop.dir_facts_complete: "1" else: "0",
+        if facts.aop.has_active_weave_match: "1" else: "0",
+        if facts.macro_facts.macro_def_in_source: "1" else: "0",
+        if facts.macro_facts.macro_use_in_source: "1" else: "0",
+        if facts.macro_facts.has_candidate: "1" else: "0",
+        if facts.macro_facts.candidate.known: "1" else: "0",
+        if facts.macro_facts.candidate.complete: "1" else: "0",
+        "{facts.macro_facts.candidate.source_digest.byte_len()}:{facts.macro_facts.candidate.source_digest}",
+        "{facts.macro_facts.candidate.digest.byte_len()}:{facts.macro_facts.candidate.digest}",
+        _framed_list_entry_v1("mdef", facts.macro_facts.macro_def_keys),
+        _framed_list_entry_v1("mexp", facts.macro_facts.macro_expand_keys),
+        _framed_list_entry_v1("meff", facts.macro_facts.declared_effects),
+        if facts.tldr.is_init_unit: "1" else: "0",
+        if facts.tldr.tldr_plan_evaluated: "1" else: "0",
+        "{facts.tldr.tldr_fallbacks}",
+        "{facts.tldr.import_hir_lowered}",
+        "{facts.tldr.summary_fallback_rows}",
+        _framed_list_entry_v1("mh", facts.tldr.missing_hirkey_modules),
+        _framed_list_entry_v1("um", facts.tldr.unresolved_module_ids),
+        _framed_list_entry_v1("pk", facts.tldr.admitted_prebuilt_packs),
+        _framed_list_entry_v1("sm", facts.tldr.prebuilt_satisfied_modules),
+        if facts.tldr.frozen_route_checked: "1" else: "0",
+        if facts.tldr.frozen_route_has_body_contract: "1" else: "0",
+        if facts.tldr.frozen_route_has_fallback_rows: "1" else: "0",
+        "{facts.tldr.frozen_route_refusal_code.byte_len()}:{facts.tldr.frozen_route_refusal_code}",
+        if facts.tldr.surface_registry_checked: "1" else: "0",
+        if facts.tldr.surface_registry_ready: "1" else: "0",
+        unit_generic_forward_facts_digest_v1(facts.generic)
+    ]
+    sha256_text(parts.join("\n"))
+
+# reason: deterministic unit classification decision carrying offload flags, counters, and forward digest
+@allow(primitive_api)
+pub struct UnitOffloadDecisionV1:
+    unit_id: text
+    source_path: text
+    source_digest: text
+    offload_class: UnitOffloadClassV1
+    class_name: text
+    route: text
+    offloadable: bool
+    has_macro_barrier: bool
+    has_aop_barrier: bool
+    has_tldr_fallback: bool
+    import_hir_lowered: i64
+    import_hir_lowered_zero_proven: bool
+    worker_est_mib: i64
+    reason_codes: [text]
+    primary_reason: text
+    forward_facts_digest: text
+
+fn _push_reason_unique_v1(reasons: [text], code: text) -> [text]:
+    var out: [text] = []
+    for r in reasons:
+        out.push(r)
+    if code != "" and not out.contains(code):
+        out.push(code)
+    out
+
+fn _prebuilt_pack_for_module_v1(module_id: text) -> text:
+    var norm = module_id
+    if norm.starts_with("std."):
+        norm = "lib." + norm.substring(4)
+    if norm.starts_with("lib.common.") or norm == "lib.common" or norm.starts_with("common."):
+        return "simple_common"
+    if norm.starts_with("lib.nogc_sync_immut.") or norm == "lib.nogc_sync_immut":
+        return "simple_nogc_sync_immut"
+    if norm.starts_with("lib.nogc_async_immut.") or norm == "lib.nogc_async_immut":
+        return "simple_nogc_async_immut"
+    if norm.starts_with("lib.nogc_sync_mut.") or norm == "lib.nogc_sync_mut":
+        return "simple_nogc_sync_mut"
+    if norm.starts_with("lib.nogc_async_mut.") or norm == "lib.nogc_async_mut":
+        return "simple_nogc_async_mut"
+    if norm.starts_with("lib.nogc_async_mut_noalloc.") or norm == "lib.nogc_async_mut_noalloc":
+        return "simple_nogc_noalloc"
+    if norm.starts_with("lib.gc_sync_immut.") or norm == "lib.gc_sync_immut":
+        return "simple_gc_sync_immut"
+    if norm.starts_with("lib.gc_async_immut.") or norm == "lib.gc_async_immut":
+        return "simple_gc_async_immut"
+    if norm.starts_with("lib.gc_sync_mut.") or norm == "lib.gc_sync_mut":
+        return "simple_gc_sync_mut"
+    if norm.starts_with("lib.gc_async_mut.") or norm == "lib.gc_async_mut":
+        return "simple_gc_async_mut"
+    if norm.starts_with("compiler.common.") or norm.starts_with("compiler.frontend.") or norm.starts_with("compiler.blocks."):
+        return "compiler_front"
+    if norm.starts_with("compiler.hir.") or norm.starts_with("compiler.traits.") or norm.starts_with("compiler.types.") or norm.starts_with("compiler.semantics."):
+        return "compiler_hir"
+    if norm.starts_with("compiler.mir.") or norm.starts_with("compiler.borrow.") or norm.starts_with("compiler.mir_opt."):
+        return "compiler_mir"
+    if norm.starts_with("compiler.backend.") or norm.starts_with("compiler.tools."):
+        return "compiler_codegen"
+    if norm.starts_with("compiler.interp."):
+        return "compiler_interp"
+    if norm.starts_with("compiler.driver.") or norm.starts_with("compiler.mdsoc.") or norm.starts_with("compiler.loader."):
+        return "compiler_driver"
+    ""
+
+# reason: boolean predicate checks whether an import module ID is covered by an admitted prebuilt pack
+@allow(primitive_api)
+pub fn unit_module_satisfied_by_prebuilt_v1(module_id: text, admitted_packs: [text],
+        satisfied_modules: [text]) -> bool:
+    if satisfied_modules.contains(module_id):
+        return true
+    val pack = _prebuilt_pack_for_module_v1(module_id)
+    pack != "" and admitted_packs.contains(pack)
+
+pub fn unit_offload_classify_facts_v1(facts: UnitOffloadFactsV1) -> UnitOffloadDecisionV1:
+    var has_macro_barrier = false
+    var has_aop_barrier = false
+    var has_tldr_fallback = false
+    var reasons: [text] = []
+
+    if not facts.source_readable:
+        has_tldr_fallback = true
+        reasons = _push_reason_unique_v1(reasons, UNIT_OFFLOAD_REASON_UNREADABLE)
+    else:
+        if facts.lexical.lexer_error:
+            has_tldr_fallback = true
+            reasons = _push_reason_unique_v1(reasons, UNIT_OFFLOAD_REASON_LEXER_ERROR)
+
+        # 1. Macro barrier evaluation (MacroForwardCandidateV1, MacroDefKey, MacroExpandKey, lexical)
+        if facts.lexical.has_macro_def or facts.macro_facts.macro_def_in_source:
+            has_macro_barrier = true
+            reasons = _push_reason_unique_v1(reasons, UNIT_OFFLOAD_REASON_MACRO_DECL)
+        if facts.lexical.has_macro_use or facts.macro_facts.macro_use_in_source:
+            has_macro_barrier = true
+            reasons = _push_reason_unique_v1(reasons, UNIT_OFFLOAD_REASON_MACRO_USE)
+        if facts.macro_facts.has_candidate:
+            val (cand_ok, cand_reason) = unit_macro_candidate_empty_and_valid_v1(
+                facts.source_path, facts.macro_facts.candidate, facts.source_digest)
+            if not cand_ok:
+                has_macro_barrier = true
+                reasons = _push_reason_unique_v1(reasons, cand_reason)
+        if facts.macro_facts.macro_def_keys.len() > 0 or facts.macro_facts.macro_expand_keys.len() > 0:
+            has_macro_barrier = true
+            reasons = _push_reason_unique_v1(reasons, UNIT_OFFLOAD_REASON_MACRO_KEY_ACTIVE)
+        for eff in facts.macro_facts.declared_effects:
+            if not macro_effect_admitted_v1(eff):
+                has_macro_barrier = true
+                reasons = _push_reason_unique_v1(reasons, UNIT_OFFLOAD_REASON_MACRO_EFFECT_UNADMITTED)
+
+        # 2. AOP weave barrier evaluation (advice_source_may_declare_v1, DirFactsKey, PointcutMatchKey)
+        if facts.lexical.may_declare_advice or facts.aop.advice_declared_in_source:
+            has_aop_barrier = true
+            reasons = _push_reason_unique_v1(reasons, UNIT_OFFLOAD_REASON_AOP_ADVICE_DECL)
+        if facts.aop.has_active_weave_match:
+            has_aop_barrier = true
+            reasons = _push_reason_unique_v1(reasons, UNIT_OFFLOAD_REASON_AOP_MATCH_ACTIVE)
+        if not facts.aop.selector_supported or not facts.aop.dir_facts_complete:
+            has_aop_barrier = true
+            reasons = _push_reason_unique_v1(reasons, UNIT_OFFLOAD_REASON_AOP_INCOMPLETE)
+        if facts.aop.dir_facts_key != "" and not aop_digest_known_v1(facts.aop.dir_facts_key):
+            has_aop_barrier = true
+            reasons = _push_reason_unique_v1(reasons, UNIT_OFFLOAD_REASON_AOP_INCOMPLETE)
+
+        # 3. TLDR / .hirkey / init-module / generic-spec fallback evaluation
+        val norm_path = facts.source_path.replace("\\", "/")
+        if facts.tldr.is_init_unit or norm_path.ends_with("/__init__.spl") or norm_path == "__init__.spl":
+            has_tldr_fallback = true
+            reasons = _push_reason_unique_v1(reasons, UNIT_OFFLOAD_REASON_TLDR_INIT_MODULE)
+        if facts.lexical.has_legacy_import:
+            has_tldr_fallback = true
+            reasons = _push_reason_unique_v1(reasons, UNIT_OFFLOAD_REASON_TLDR_LEGACY_IMPORT)
+        if facts.tldr.import_hir_lowered > 0:
+            has_tldr_fallback = true
+            reasons = _push_reason_unique_v1(reasons, UNIT_OFFLOAD_REASON_TLDR_IMPORT_HIR_LOWERED)
+        if facts.tldr.missing_hirkey_modules.len() > 0:
+            has_tldr_fallback = true
+            reasons = _push_reason_unique_v1(reasons, UNIT_OFFLOAD_REASON_TLDR_MISSING_HIRKEY)
+        if facts.tldr.summary_fallback_rows > 0 or facts.tldr.frozen_route_has_fallback_rows:
+            has_tldr_fallback = true
+            reasons = _push_reason_unique_v1(reasons, UNIT_OFFLOAD_REASON_TLDR_FALLBACK_ROWS)
+        if facts.tldr.tldr_fallbacks > 0:
+            has_tldr_fallback = true
+            reasons = _push_reason_unique_v1(reasons, UNIT_OFFLOAD_REASON_TLDR_MISSING)
+        if facts.tldr.frozen_route_checked:
+            if facts.tldr.frozen_route_refusal_code == "TLDR-IMPORTS-E-UNSUPPORTED-IMPORT":
+                has_tldr_fallback = true
+                reasons = _push_reason_unique_v1(reasons, UNIT_OFFLOAD_REASON_TLDR_LEGACY_IMPORT)
+            elif facts.tldr.frozen_route_refusal_code != "":
+                has_tldr_fallback = true
+                reasons = _push_reason_unique_v1(reasons, UNIT_OFFLOAD_REASON_TLDR_MISSING)
+            if facts.tldr.frozen_route_has_body_contract:
+                has_tldr_fallback = true
+                reasons = _push_reason_unique_v1(reasons, UNIT_OFFLOAD_REASON_TLDR_BODY_CONTRACT)
+        for u_mod in facts.tldr.unresolved_module_ids:
+            if not unit_module_satisfied_by_prebuilt_v1(
+                    u_mod, facts.tldr.admitted_prebuilt_packs, facts.tldr.prebuilt_satisfied_modules):
+                has_tldr_fallback = true
+                reasons = _push_reason_unique_v1(reasons, UNIT_OFFLOAD_REASON_TLDR_UNRESOLVED_IMPORT)
+                break
+        if facts.tldr.surface_registry_checked and not facts.tldr.surface_registry_ready:
+            has_tldr_fallback = true
+            reasons = _push_reason_unique_v1(reasons, UNIT_OFFLOAD_REASON_TLDR_MISSING)
+
+        # 4. Generic template/instance key integration (ConcreteTldrKey, open needs, needed instances)
+        var generic_key_bad = false
+        for ck in facts.generic.concrete_keys:
+            if needed_instance_root_check_v1("concrete_key", ck).is_err():
+                generic_key_bad = true
+                break
+        if generic_key_bad or (facts.generic.needed_instances_present and not facts.generic.needed_instances_complete):
+            has_tldr_fallback = true
+            reasons = _push_reason_unique_v1(reasons, UNIT_OFFLOAD_REASON_GENERIC_NEEDED_INCOMPLETE)
+        match facts.generic.open_needs_slot:
+            case GenericOpenNeedsSlotV1.Absent:
+                if facts.generic.open_needs_required:
+                    has_tldr_fallback = true
+                    reasons = _push_reason_unique_v1(reasons, UNIT_OFFLOAD_REASON_GENERIC_OPEN_NEEDS)
+            case GenericOpenNeedsSlotV1.Filled(rows):
+                for row in rows:
+                    if generic_open_need_check_v1(row).is_err():
+                        has_tldr_fallback = true
+                        reasons = _push_reason_unique_v1(reasons, UNIT_OFFLOAD_REASON_GENERIC_OPEN_NEEDS)
+                        break
+
+    # Deterministic fail-closed precedence:
+    # Unreadable -> TLDR_FALLBACK_LOCAL
+    # Macro barrier -> MACRO_BARRIER_LOCAL
+    # AOP barrier -> AOP_WEAVE_LOCAL
+    # TLDR/generic fallback -> TLDR_FALLBACK_LOCAL
+    # All barriers absent -> PURE_ORDINARY_OFFLOAD
+    var offload_class = UnitOffloadClassV1.PureOrdinaryOffload
+    if not facts.source_readable:
+        offload_class = UnitOffloadClassV1.TldrFallbackLocal
+    elif has_macro_barrier:
+        offload_class = UnitOffloadClassV1.MacroBarrierLocal
+    elif has_aop_barrier:
+        offload_class = UnitOffloadClassV1.AopWeaveLocal
+    elif has_tldr_fallback:
+        offload_class = UnitOffloadClassV1.TldrFallbackLocal
+
+    if reasons.len() == 0:
+        reasons = _push_reason_unique_v1(reasons, UNIT_OFFLOAD_REASON_PURE_OK)
+    val zero_proven = (offload_class == UnitOffloadClassV1.PureOrdinaryOffload and
+        facts.tldr.import_hir_lowered == 0 and facts.tldr.tldr_fallbacks == 0)
+
+    UnitOffloadDecisionV1(
+        unit_id: facts.unit_id,
+        source_path: facts.source_path,
+        source_digest: facts.source_digest,
+        offload_class: offload_class,
+        class_name: unit_offload_class_name_v1(offload_class),
+        route: unit_offload_class_route_v1(offload_class),
+        offloadable: unit_offload_class_is_offloadable_v1(offload_class),
+        has_macro_barrier: has_macro_barrier,
+        has_aop_barrier: has_aop_barrier,
+        has_tldr_fallback: has_tldr_fallback,
+        import_hir_lowered: facts.tldr.import_hir_lowered,
+        import_hir_lowered_zero_proven: zero_proven,
+        worker_est_mib: unit_offload_class_worker_est_mib_v1(offload_class),
+        reason_codes: reasons,
+        primary_reason: reasons[0],
+        forward_facts_digest: unit_offload_forward_facts_digest_v1(facts))
+
+# reason: classifies a single unit from source text, TLDR root, and optional forward contracts
+@allow(primitive_api)
+pub fn unit_offload_classify_source_v1(
+        unit_id: text,
+        source_path: text,
+        source: text,
+        tldr_root: text,
+        module_paths: Dict<text, text>,
+        source_contents: Dict<text, text>,
+        hir_shard_queue: text = "",
+        macro_candidate: MacroForwardCandidateV1? = None,
+        aop_facts: UnitAopForwardFactsV1? = None,
+        generic_facts: UnitGenericForwardFactsV1? = None,
+        admitted_prebuilt_packs: [text] = [],
+        prebuilt_satisfied_modules: [text] = [],
+        check_frozen_route: bool = false) -> UnitOffloadDecisionV1:
+    val norm_path = source_path.replace("\\", "/")
+    val readable = source != "" or (source_path != "" and file_exists(source_path))
+    val actual_source = if source != "": source elif source_path != "" and file_exists(source_path): file_read(source_path) else: ""
+    val source_digest = if readable: sha256_text(actual_source) else: ""
+    val lexical = if readable:
+        worker_source_barrier_scan_v1(actual_source)
+    else:
+        AdviceBarrierScanV1(
+            may_declare_advice: false,
+            has_macro_def: false,
+            has_macro_use: false,
+            has_legacy_import: false,
+            lexer_error: false)
+
+    val effective_aop = match aop_facts:
+        case Some(af):
+            UnitAopForwardFactsV1(
+                advice_declared_in_source: af.advice_declared_in_source or lexical.may_declare_advice,
+                dir_facts_key: af.dir_facts_key,
+                pointcut_match_key: af.pointcut_match_key,
+                selector_digest: af.selector_digest,
+                selector_supported: af.selector_supported,
+                dir_facts_complete: af.dir_facts_complete,
+                has_active_weave_match: af.has_active_weave_match)
+        case None:
+            UnitAopForwardFactsV1(
+                advice_declared_in_source: lexical.may_declare_advice,
+                dir_facts_key: "",
+                pointcut_match_key: "",
+                selector_digest: "",
+                selector_supported: true,
+                dir_facts_complete: true,
+                has_active_weave_match: false)
+
+    var has_cand = false
+    var cand_val = macro_forward_candidate_unknown_v1()
+    match macro_candidate:
+        case Some(mc):
+            has_cand = true
+            cand_val = mc
+        case None:
+            pass
+    val effective_macro = UnitMacroForwardFactsV1(
+        macro_def_in_source: lexical.has_macro_def,
+        macro_use_in_source: lexical.has_macro_use,
+        has_candidate: has_cand,
+        candidate: cand_val,
+        macro_def_keys: [],
+        macro_expand_keys: [],
+        declared_effects: [])
+
+    val effective_generic = generic_facts ?? unit_generic_forward_facts_clean_v1()
+
+    var local_contents: Dict<text, text> = {}
+    for k in source_contents.keys():
+        local_contents[k] = source_contents[k]
+    if source_path != "" and actual_source != "":
+        local_contents[source_path] = actual_source
+
+    var is_init = norm_path.ends_with("/__init__.spl") or norm_path == "__init__.spl"
+    var tldr_evaluated = false
+    var tldr_fallbacks: i64 = 0
+    var import_hir_lowered: i64 = 0
+    var summary_fallback_rows: i64 = 0
+    var missing_hirkey_modules: [text] = []
+    var unresolved_module_ids: [text] = []
+    if readable and (tldr_root != "" or module_paths.len() > 0):
+        tldr_evaluated = true
+        val plan_facts: UnitTldrOffloadPlanFactsV1 = unit_tldr_plan_facts_with_sources_v1(
+            unit_id, tldr_root, [source_path], module_paths, local_contents, hir_shard_queue)
+        is_init = is_init or plan_facts.is_init_unit
+        tldr_fallbacks = plan_facts.plan.fallbacks
+        import_hir_lowered = plan_facts.plan.import_hir_lowered
+        summary_fallback_rows = plan_facts.summary_fallback_rows_count
+        missing_hirkey_modules = plan_facts.missing_hirkey_modules
+        unresolved_module_ids = plan_facts.unresolved_module_ids
+    elif readable:
+        val specs = tldr_route_import_specs_v1(actual_source, true)
+        for spec in specs:
+            if spec.0 != "" and not unresolved_module_ids.contains(spec.0):
+                unresolved_module_ids.push(spec.0)
+
+    var frozen_has_body_contract = false
+    var frozen_has_fallback_rows = false
+    var frozen_refusal = ""
+    if readable and check_frozen_route:
+        val rf: TldrFrozenRouteFactsV1 = tldr_route_module_facts_v1(source_path, unit_id, actual_source)
+        frozen_has_body_contract = rf.has_body_contract
+        frozen_has_fallback_rows = rf.has_fallback_rows
+        frozen_refusal = rf.refusal_code
+
+    var packs_copy: [text] = []
+    for pk in admitted_prebuilt_packs:
+        packs_copy.push(pk)
+    var sat_copy: [text] = []
+    for sm in prebuilt_satisfied_modules:
+        sat_copy.push(sm)
+
+    val tldr_facts = UnitTldrForwardFactsV1(
+        is_init_unit: is_init,
+        tldr_plan_evaluated: tldr_evaluated,
+        tldr_fallbacks: tldr_fallbacks,
+        import_hir_lowered: import_hir_lowered,
+        summary_fallback_rows: summary_fallback_rows,
+        missing_hirkey_modules: missing_hirkey_modules,
+        unresolved_module_ids: unresolved_module_ids,
+        admitted_prebuilt_packs: packs_copy,
+        prebuilt_satisfied_modules: sat_copy,
+        frozen_route_checked: check_frozen_route,
+        frozen_route_has_body_contract: frozen_has_body_contract,
+        frozen_route_has_fallback_rows: frozen_has_fallback_rows,
+        frozen_route_refusal_code: frozen_refusal,
+        surface_registry_checked: false,
+        surface_registry_ready: false)
+
+    val facts = UnitOffloadFactsV1(
+        unit_id: unit_id,
+        source_path: source_path,
+        source_digest: source_digest,
+        est_bytes: actual_source.byte_len(),
+        source_readable: readable,
+        lexical: lexical,
+        aop: effective_aop,
+        macro_facts: effective_macro,
+        tldr: tldr_facts,
+        generic: effective_generic)
+    unit_offload_classify_facts_v1(facts)
+
+# reason: batch classification result aggregates per-class counts and microsecond timing
+@allow(primitive_api)
+pub struct UnitOffloadBatchReportV1:
+    decisions: [UnitOffloadDecisionV1]
+    total_units: i64
+    pure_ordinary_count: i64
+    macro_barrier_count: i64
+    aop_weave_count: i64
+    tldr_fallback_count: i64
+    elapsed_us: i64
+    us_per_unit: i64
+
+# reason: classifies a batch of (unit_id, source_path) pairs and records microsecond timing
+@allow(primitive_api)
+pub fn unit_offload_classify_batch_v1(
+        unit_ids: [text],
+        source_paths: [text],
+        tldr_root: text,
+        module_paths: Dict<text, text>,
+        source_contents: Dict<text, text>,
+        hir_shard_queue: text = "",
+        admitted_prebuilt_packs: [text] = [],
+        prebuilt_satisfied_modules: [text] = [],
+        check_frozen_route: bool = false) -> UnitOffloadBatchReportV1:
+    val start_us = time_now_unix_micros()
+    var decisions: [UnitOffloadDecisionV1] = []
+    var pure_count: i64 = 0
+    var macro_count: i64 = 0
+    var aop_count: i64 = 0
+    var tldr_count: i64 = 0
+    var i = 0
+    while i < unit_ids.len() and i < source_paths.len():
+        val uid = unit_ids[i]
+        val spath = source_paths[i]
+        val src = if source_contents.contains_key(spath): source_contents[spath] else: ""
+        val d = unit_offload_classify_source_v1(
+            uid, spath, src, tldr_root, module_paths, source_contents,
+            hir_shard_queue, None, None, None,
+            admitted_prebuilt_packs, prebuilt_satisfied_modules, check_frozen_route)
+        decisions.push(d)
+        match d.offload_class:
+            case UnitOffloadClassV1.PureOrdinaryOffload: pure_count = pure_count + 1
+            case UnitOffloadClassV1.MacroBarrierLocal: macro_count = macro_count + 1
+            case UnitOffloadClassV1.AopWeaveLocal: aop_count = aop_count + 1
+            case UnitOffloadClassV1.TldrFallbackLocal: tldr_count = tldr_count + 1
+        i = i + 1
+    val end_us = time_now_unix_micros()
+    val elapsed_us = if end_us >= start_us: end_us - start_us else: 0
+    val us_per_unit = if decisions.len() > 0: elapsed_us / decisions.len() else: 0
+    UnitOffloadBatchReportV1(
+        decisions: decisions,
+        total_units: decisions.len(),
+        pure_ordinary_count: pure_count,
+        macro_barrier_count: macro_count,
+        aop_weave_count: aop_count,
+        tldr_fallback_count: tldr_count,
+        elapsed_us: elapsed_us,
+        us_per_unit: us_per_unit)
+
+fn _sdn_quote_v1(v: text) -> text:
+    val escaped = v.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+    "\"{escaped}\""
+
+pub fn unit_offload_decision_to_sdn_v1(d: UnitOffloadDecisionV1) -> text:
+    var lines: [text] = []
+    lines.push("schema: \"simple.unit-offload-decision/v1\"")
+    lines.push("unit_id: " + _sdn_quote_v1(d.unit_id))
+    lines.push("source_path: " + _sdn_quote_v1(d.source_path))
+    lines.push("source_digest: " + _sdn_quote_v1(d.source_digest))
+    lines.push("offload_class: " + _sdn_quote_v1(d.class_name))
+    lines.push("route: " + _sdn_quote_v1(d.route))
+    lines.push("offloadable: " + if d.offloadable: "true" else: "false")
+    lines.push("has_macro_barrier: " + if d.has_macro_barrier: "true" else: "false")
+    lines.push("has_aop_barrier: " + if d.has_aop_barrier: "true" else: "false")
+    lines.push("has_tldr_fallback: " + if d.has_tldr_fallback: "true" else: "false")
+    lines.push("import_hir_lowered: {d.import_hir_lowered}")
+    lines.push("import_hir_lowered_zero_proven: " + if d.import_hir_lowered_zero_proven: "true" else: "false")
+    lines.push("worker_est_mib: {d.worker_est_mib}")
+    lines.push("primary_reason: " + _sdn_quote_v1(d.primary_reason))
+    lines.push("reason_codes: " + _sdn_quote_v1(d.reason_codes.join(",")))
+    lines.push("forward_facts_digest: " + _sdn_quote_v1(d.forward_facts_digest))
+    lines.join("\n")
+
+pub fn unit_offload_batch_summary_to_sdn_v1(report: UnitOffloadBatchReportV1) -> text:
+    var lines: [text] = []
+    lines.push("schema: \"simple.unit-offload-classification/v1\"")
+    lines.push("total_units: {report.total_units}")
+    lines.push("pure_ordinary_offload_count: {report.pure_ordinary_count}")
+    lines.push("macro_barrier_local_count: {report.macro_barrier_count}")
+    lines.push("aop_weave_local_count: {report.aop_weave_count}")
+    lines.push("tldr_fallback_local_count: {report.tldr_fallback_count}")
+    lines.push("elapsed_us: {report.elapsed_us}")
+    lines.push("us_per_unit: {report.us_per_unit}")
+    lines.push("")
+    lines.push("units |unit_id, source_path, offload_class, offloadable, has_macro_barrier, has_aop_barrier, has_tldr_fallback, import_hir_lowered_zero_proven, primary_reason, forward_facts_digest|")
+    for d in report.decisions:
+        val off_s = if d.offloadable: "true" else: "false"
+        val mac_s = if d.has_macro_barrier: "true" else: "false"
+        val aop_s = if d.has_aop_barrier: "true" else: "false"
+        val tldr_s = if d.has_tldr_fallback: "true" else: "false"
+        val zero_s = if d.import_hir_lowered_zero_proven: "true" else: "false"
+        lines.push("    {_sdn_quote_v1(d.unit_id)}, {_sdn_quote_v1(d.source_path)}, {_sdn_quote_v1(d.class_name)}, {off_s}, {mac_s}, {aop_s}, {tldr_s}, {zero_s}, {_sdn_quote_v1(d.primary_reason)}, {_sdn_quote_v1(d.forward_facts_digest)}")
+    lines.join("\n")
+
+export UnitOffloadClassV1
+export UNIT_OFFLOAD_CLASS_PURE_ORDINARY, UNIT_OFFLOAD_CLASS_MACRO_BARRIER
+export UNIT_OFFLOAD_CLASS_AOP_WEAVE, UNIT_OFFLOAD_CLASS_TLDR_FALLBACK
+export UNIT_OFFLOAD_REASON_PURE_OK, UNIT_OFFLOAD_REASON_UNREADABLE, UNIT_OFFLOAD_REASON_LEXER_ERROR
+export UNIT_OFFLOAD_REASON_MACRO_DECL, UNIT_OFFLOAD_REASON_MACRO_USE
+export UNIT_OFFLOAD_REASON_MACRO_CANDIDATE_UNKNOWN, UNIT_OFFLOAD_REASON_MACRO_CANDIDATE_CORRUPT
+export UNIT_OFFLOAD_REASON_MACRO_DEFS_PRESENT, UNIT_OFFLOAD_REASON_MACRO_USES_PRESENT
+export UNIT_OFFLOAD_REASON_MACRO_KEY_ACTIVE, UNIT_OFFLOAD_REASON_MACRO_EFFECT_UNADMITTED
+export UNIT_OFFLOAD_REASON_AOP_ADVICE_DECL, UNIT_OFFLOAD_REASON_AOP_MATCH_ACTIVE, UNIT_OFFLOAD_REASON_AOP_INCOMPLETE
+export UNIT_OFFLOAD_REASON_TLDR_INIT_MODULE, UNIT_OFFLOAD_REASON_TLDR_LEGACY_IMPORT
+export UNIT_OFFLOAD_REASON_TLDR_MISSING, UNIT_OFFLOAD_REASON_TLDR_MISSING_HIRKEY
+export UNIT_OFFLOAD_REASON_TLDR_FALLBACK_ROWS, UNIT_OFFLOAD_REASON_TLDR_BODY_CONTRACT
+export UNIT_OFFLOAD_REASON_TLDR_UNRESOLVED_IMPORT, UNIT_OFFLOAD_REASON_TLDR_IMPORT_HIR_LOWERED
+export UNIT_OFFLOAD_REASON_GENERIC_OPEN_NEEDS, UNIT_OFFLOAD_REASON_GENERIC_NEEDED_INCOMPLETE
+export unit_offload_class_name_v1, unit_offload_class_from_name_v1
+export unit_offload_class_is_offloadable_v1, unit_offload_class_route_v1, unit_offload_class_worker_est_mib_v1
+export UnitAopForwardFactsV1, unit_aop_forward_facts_clean_v1, unit_aop_forward_facts_from_driver_v1
+export UnitMacroForwardFactsV1, unit_macro_forward_facts_clean_v1, unit_macro_candidate_empty_and_valid_v1
+export UnitGenericForwardFactsV1, unit_generic_forward_facts_clean_v1
+export unit_generic_forward_facts_from_contracts_v1, unit_generic_forward_facts_digest_v1
+export UnitTldrForwardFactsV1, unit_tldr_forward_facts_clean_v1
+export UnitOffloadFactsV1, unit_offload_forward_facts_digest_v1
+export UnitOffloadDecisionV1, UnitOffloadBatchReportV1
+export unit_module_satisfied_by_prebuilt_v1
+export unit_offload_classify_facts_v1, unit_offload_classify_source_v1, unit_offload_classify_batch_v1
+export unit_offload_decision_to_sdn_v1, unit_offload_batch_summary_to_sdn_v1
