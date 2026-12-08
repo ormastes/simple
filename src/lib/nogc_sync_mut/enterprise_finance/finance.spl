@@ -21,13 +21,13 @@ that `enterprise_sale.goods_sale.post_journal` and
   capturing the trial-balance totals at close for later comparison
   (`fin_close_report`).
 - **The period seam**: the lock is ENFORCED in
-  `enterprise_store.records.journal_post_pair` — the single shared posting
+  `enterprise_gl.gl.gl_post_pair` — the single shared posting
   helper — so goods_sale and restaurant inherit the check without knowing
   finance exists. `fin_post_journal_guarded` is the finance-facing guarded
   posting command over the same seam for explicitly dated adjustments.
 
 ## Known limitation (documented, spec'd)
-Only postings routed through `records.journal_post_pair` are period-checked.
+Only postings routed through `enterprise_gl.gl.gl_post_pair` are period-checked.
 goods_sale and restaurant are wired through it; a module inserting into
 `journal` with raw `store_insert_row` bypasses the lock. New journal writers
 MUST use the seam. See doc/07_guide/app/enterprise/finance.md.
@@ -40,8 +40,9 @@ use std.nogc_sync_mut.enterprise_store.store.{
 use std.nogc_sync_mut.enterprise_store.records.{
     idempotency_seen, idempotency_result, idempotency_record,
     outbox_append, audit_append,
-    period_latest_close, journal_post_pair
+    period_latest_close
 }
+use std.nogc_sync_mut.enterprise_gl.gl.{gl_post_pair}
 use std.nogc_sync_mut.io.sqlite_sffi.{sqlite_row_get}
 use std.nogc_sync_mut.enterprise_sale.foundation.{
     TenantContext, ActorContext, SessionContext,
@@ -160,7 +161,7 @@ fn fin_order_revenue(store: EnterpriseStore, tenant_id: text, order_id: text) ->
 # journal is authoritative and modules read it rather than mirroring it.
 # `enterprise_procurement.proc_receive` already credits `accounts_payable`
 # through the shared journal, and a settlement debits the same account
-# through `records.journal_post_pair`, so the outstanding balance is fully
+# through `enterprise_gl.gl.gl_post_pair`, so the outstanding balance is fully
 # determined there. Adding a `payables` projection would be a SECOND copy of
 # state that could drift from the ledger and would need its own period-lock
 # story. Every future payable writer (any module crediting
@@ -269,7 +270,7 @@ fn fin_post_journal_guarded(store: EnterpriseStore, session: SessionContext, ten
     if idempotency_seen(store, tenant.tenant_id, envelope.idempotency_key):
         return CommandResult(ok: true, reason: "duplicate-key", detail: idempotency_result(store, tenant.tenant_id, envelope.idempotency_key))
     uow_begin(store)
-    if not journal_post_pair(store, tenant.tenant_id, ref_id, debit_account, credit_account, amount_cents, posted_at_epoch):
+    if not gl_post_pair(store, tenant.tenant_id, ref_id, debit_account, credit_account, amount_cents, posted_at_epoch):
         uow_rollback(store)
         return denied("invalid-transition", ref_id)
     audit_append(store, tenant.tenant_id, who.actor_id, "finance.journal.post", ref_id + ":{amount_cents}")

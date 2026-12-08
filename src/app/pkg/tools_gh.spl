@@ -10,6 +10,11 @@
 
 use app.io.env_ops.{env_get}
 use app.pkg.archive_integrity.{package_bytes_sha256}
+use app.spm.prerelease_policy.{
+    SpmPrereleaseModeV1,
+    SpmReleaseChannelKindV1,
+    classify_version_channel_v1
+}
 use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
 use std.common.json.value.{JsonValue, json_parse_value_strict, json_value_as_array,
     json_value_as_bool, json_value_as_text, json_value_field}
@@ -49,6 +54,7 @@ pub struct ToolsInstallRequest:
     local_sha256_file: text
     dry_run: bool
     force: bool
+    channel_mode: SpmPrereleaseModeV1
 
 pub struct InstalledToolEntry:
     name: text
@@ -190,9 +196,11 @@ pub fn expand_requested_tool_names(names: [text]) -> [text]:
         val key = str_to_lower(name)
         var items: [text] = []
         if key == "caret-suite" or key == "caret_suite":
-            items = ["caret", "cs", "smux", "ide", "editor", "svim", "devhub", "spm"]
+            items = ["caret_suite", "cs"]
+        elif key == "caret-suite-full" or key == "caret_suite_full":
+            items = ["caret", "caret_suite", "cs", "smux", "ide", "editor", "svim", "devhub", "spm"]
         elif key == "caret-devhub" or key == "caret_devhub":
-            items = ["caret", "cs", "devhub"]
+            items = ["caret", "caret_suite", "cs", "devhub"]
         elif key == "ide-libs" or key == "ide_libs":
             items = ["libsimple_editor", "libsimple_gui", "libsimple_skia", "libsimple_tooling_kernel", "libsimple_smux"]
         elif key == "mcp" or key == "mcp-suite":
@@ -499,7 +507,19 @@ fn _tag_matches_bundle(tag: text, bundle: text) -> bool:
         return is_backends_release_tag(tag)
     is_tools_release_tag(tag)
 
-fn _parse_github_releases_json(raw: text, bundle: text = "tools") -> Result<[GithubToolsReleaseEntry], text>:
+pub fn tools_release_entry_channel_v1(entry: GithubToolsReleaseEntry) -> SpmReleaseChannelKindV1:
+    if entry.prerelease or classify_version_channel_v1(entry.tag) == SpmReleaseChannelKindV1.BetaRc:
+        return SpmReleaseChannelKindV1.BetaRc
+    SpmReleaseChannelKindV1.Stable
+
+fn _prerelease_block_message(label: text, target: text) -> text:
+    "Beta/RC prerelease '{target}' {label} is disabled by default; pass --beta / --rc / --prerelease or run 'spm config prerelease set allow'"
+
+fn _parse_github_releases_json(
+    raw: text,
+    bundle: text = "tools",
+    channel_mode: SpmPrereleaseModeV1 = SpmPrereleaseModeV1.Allow
+) -> Result<[GithubToolsReleaseEntry], text>:
     val norm_bundle = match validate_tools_bundle(if bundle.trim() == "": "tools" else: bundle):
         case Ok(b): b
         case Err(_): "tools"
@@ -517,6 +537,9 @@ fn _parse_github_releases_json(raw: text, bundle: text = "tools") -> Result<[Git
             continue
         val title = json_value_as_text(json_value_field(item, "name")) ?? tag
         val prerelease = json_value_as_bool(json_value_field(item, "prerelease")) ?? false
+        if channel_mode != SpmPrereleaseModeV1.Allow and
+                (prerelease or classify_version_channel_v1(tag) == SpmReleaseChannelKindV1.BetaRc):
+            continue
         val published = json_value_as_text(json_value_field(item, "published_at")) ?? ""
         var asset_names: [text] = []
         match json_value_as_array(json_value_field(item, "assets")):
@@ -537,7 +560,13 @@ fn _gh_binary(explicit: text) -> text:
     "gh"
 
 @allow(primitive_api) # reason: bounded release list page size (1..100) for GitHub API pagination
-pub fn list_github_tools_releases(repo: text, limit: i64, github_cli: text, bundle: text = "tools") -> Result<[GithubToolsReleaseEntry], text>:
+pub fn list_github_tools_releases(
+    repo: text,
+    limit: i64,
+    github_cli: text,
+    bundle: text = "tools",
+    channel_mode: SpmPrereleaseModeV1 = SpmPrereleaseModeV1.Disallow
+) -> Result<[GithubToolsReleaseEntry], text>:
     val clean_repo = validate_gh_repo(repo)?
     val norm_bundle = validate_tools_bundle(if bundle.trim() == "": "tools" else: bundle)?
     val bounded_limit = if limit < 1: 20 elif limit > 100: 100 else: limit
@@ -546,7 +575,7 @@ pub fn list_github_tools_releases(repo: text, limit: i64, github_cli: text, bund
     val (gh_out, gh_err, gh_code) = process_run_bounded(gh_cmd,
         ["api", "--hostname", "github.com", "--method", "GET", endpoint], 30000, 4194304)
     if gh_code == 0:
-        return _parse_github_releases_json(gh_out, norm_bundle)
+        return _parse_github_releases_json(gh_out, norm_bundle, channel_mode)
     if github_cli.trim() != "":
         val detail = if gh_err.trim() != "": gh_err.trim() else: "exit {gh_code}"
         return Err("GitHub CLI '{gh_cmd}' failed querying {clean_repo} releases: {detail}")
@@ -557,7 +586,7 @@ pub fn list_github_tools_releases(repo: text, limit: i64, github_cli: text, bund
     if curl_code != 0:
         val detail = if curl_err.trim() != "": curl_err.trim() else: "exit {curl_code}"
         return Err("Failed to query GitHub releases for {clean_repo} via gh and curl: {detail}")
-    _parse_github_releases_json(curl_out, norm_bundle)
+    _parse_github_releases_json(curl_out, norm_bundle, channel_mode)
 
 fn _platform_fallback_candidates(platform: text) -> [text]:
     match platform:
@@ -571,17 +600,23 @@ pub fn select_tools_release_from_entries(
     requested_version: text,
     bundle: text,
     platform: text,
-    variant: text
+    variant: text,
+    channel_mode: SpmPrereleaseModeV1 = SpmPrereleaseModeV1.Disallow
 ) -> Result<(text, text, text), text>:
     val norm_bundle = validate_tools_bundle(if bundle.trim() == "": "tools" else: bundle)?
     val sorted = _sort_releases_newest_first(entries)
     val candidates = _platform_fallback_candidates(platform)
+    val allow_pre = channel_mode == SpmPrereleaseModeV1.Allow
     if requested_tag.trim() != "":
         val tag = validate_gh_tools_tag(requested_tag)?
+        if not allow_pre and classify_version_channel_v1(tag) == SpmReleaseChannelKindV1.BetaRc:
+            return Err(_prerelease_block_message("download", tag))
         val ver = tools_version_from_tag(tag)
         val primary_asset = tools_archive_name(norm_bundle, ver, platform, variant)
         for entry in sorted:
             if entry.tag == tag:
+                if not allow_pre and tools_release_entry_channel_v1(entry) == SpmReleaseChannelKindV1.BetaRc:
+                    return Err(_prerelease_block_message("download", tag))
                 if entry.assets.len() == 0:
                     return Ok((tag, ver, primary_asset))
                 for cand_plat in candidates:
@@ -592,11 +627,15 @@ pub fn select_tools_release_from_entries(
         return Ok((tag, ver, primary_asset))
     if requested_version.trim() != "":
         val ver = requested_version.trim()
+        if not allow_pre and classify_version_channel_v1(ver) == SpmReleaseChannelKindV1.BetaRc:
+            return Err(_prerelease_block_message("download", ver))
         val primary_asset = tools_archive_name(norm_bundle, ver, platform, variant)
         for entry in sorted:
             if not _tag_matches_bundle(entry.tag, norm_bundle):
                 continue
             if tools_version_from_tag(entry.tag) == ver:
+                if not allow_pre and tools_release_entry_channel_v1(entry) == SpmReleaseChannelKindV1.BetaRc:
+                    return Err(_prerelease_block_message("download", entry.tag))
                 if entry.assets.len() == 0:
                     return Ok((entry.tag, ver, primary_asset))
                 for cand_plat in candidates:
@@ -605,14 +644,20 @@ pub fn select_tools_release_from_entries(
                         return Ok((entry.tag, ver, cand_asset))
                 return Err("Release '{entry.tag}' for version '{ver}' does not publish asset '{primary_asset}'")
         return Err("No GitHub tools release found for version '{ver}'")
+    var skipped_pre = false
     for entry in sorted:
         if not _tag_matches_bundle(entry.tag, norm_bundle):
+            continue
+        if not allow_pre and tools_release_entry_channel_v1(entry) == SpmReleaseChannelKindV1.BetaRc:
+            skipped_pre = true
             continue
         val ver = tools_version_from_tag(entry.tag)
         for cand_plat in candidates:
             val cand_asset = tools_archive_name(norm_bundle, ver, cand_plat, variant)
             if entry.assets.contains(cand_asset):
                 return Ok((entry.tag, ver, cand_asset))
+    if skipped_pre:
+        return Err("No stable GitHub tools release found for platform '{platform}' (beta/rc releases are disabled by default; pass --beta or --rc to allow)")
     Err("No published GitHub tools release contains '{norm_bundle}' archive for platform '{platform}' ({variant})")
 
 fn _download_github_asset(repo: text, tag: text, asset_name: text, dest_dir: text, github_cli: text) -> Result<text, text>:
@@ -714,12 +759,20 @@ fn _tool_entry_stem(filename: text, bundle: text, is_win_target: bool) -> text:
         return filename.substring(0, total_bytes - 4)
     filename
 
+fn _caret_suite_alias_stem(stem: text) -> text:
+    if stem == "caret_suite":
+        return "cs"
+    if stem == "cs":
+        return "caret_suite"
+    ""
+
 fn _matches_requested_tool(filename: text, requested: [text], is_windows: bool, bundle: text = "tools") -> bool:
     if requested.len() == 0:
         return true
     val stem = _tool_entry_stem(filename, bundle, is_windows)
+    val alias_stem = _caret_suite_alias_stem(stem)
     for req in requested:
-        if req == filename or req == stem:
+        if req == filename or req == stem or (alias_stem != "" and req == alias_stem):
             return true
     false
 
@@ -806,6 +859,12 @@ pub fn download_and_install_github_tools(req: ToolsInstallRequest) -> Result<Too
     var archive_path = ""
     var sha_path = ""
 
+    if req.channel_mode != SpmPrereleaseModeV1.Allow:
+        if req.tag.trim() != "" and classify_version_channel_v1(req.tag) == SpmReleaseChannelKindV1.BetaRc:
+            return Err(_prerelease_block_message("download", req.tag))
+        if req.version.trim() != "" and classify_version_channel_v1(req.version) == SpmReleaseChannelKindV1.BetaRc:
+            return Err(_prerelease_block_message("download", req.version))
+
     if req.local_archive.trim() != "":
         archive_path = req.local_archive.trim()
         if not file_exists(archive_path):
@@ -826,8 +885,8 @@ pub fn download_and_install_github_tools(req: ToolsInstallRequest) -> Result<Too
             val v = tools_version_from_tag(t)
             (t, v, tools_archive_name(bundle, v, platform, variant))
         else:
-            val releases = list_github_tools_releases(repo, 50, req.github_cli, bundle)?
-            select_tools_release_from_entries(releases, req.tag, req.version, bundle, platform, variant)?
+            val releases = list_github_tools_releases(repo, 50, req.github_cli, bundle, req.channel_mode)?
+            select_tools_release_from_entries(releases, req.tag, req.version, bundle, platform, variant, req.channel_mode)?
         resolved_tag = tag
         resolved_ver = ver
         asset_name = asset
@@ -976,6 +1035,27 @@ pub fn download_and_install_github_tools(req: ToolsInstallRequest) -> Result<Too
                 matched_names.push(stem)
 
     dir_remove_all(stage_dir)
+
+    if bundle == "tools":
+        val exe_suffix = if is_win_target: ".exe" else: ""
+        var alias_adds: [InstalledToolEntry] = []
+        for req_name in clean_tools:
+            if matched_names.contains(req_name):
+                continue
+            val sibling_stem = _caret_suite_alias_stem(req_name)
+            if sibling_stem == "":
+                continue
+            val sibling_entry_name = sibling_stem + exe_suffix
+            val sibling_path = install_dir + "/" + sibling_entry_name
+            if not file_exists(sibling_path):
+                continue
+            val alias_entry_name = req_name + exe_suffix
+            val staged_alias = _install_single_staged_entry(sibling_path, alias_entry_name, install_dir, true)?
+            alias_adds.push(staged_alias)
+            matched_names.push(alias_entry_name)
+            matched_names.push(req_name)
+        for added in alias_adds:
+            installed.push(added)
 
     if installed.len() == 0:
         return Err("No matching tool binaries found in archive '{asset_name}'")

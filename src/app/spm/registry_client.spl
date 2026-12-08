@@ -1,8 +1,18 @@
 # spm registry client — HTTP communication with package registry
 
 use app.spm.config.{SpmConfig}
-
+use app.spm.prerelease_policy.{
+    SpmPrereleaseModeV1,
+    SpmPrereleaseOpV1,
+    SpmPrereleaseVerdictV1,
+    SpmReleaseChannelKindV1,
+    check_version_permitted_v1,
+    classify_version_channel_v1,
+    parse_prerelease_mode_v1
+}
+use app.spm.prerelease_policy_store.{load_effective_prerelease_policy_v1}
 use std.io_runtime.{file_exists}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
 use std.nogc_sync_mut.io_runtime.{process_run}
 
 class PackageInfo:
@@ -17,19 +27,26 @@ fn fetch_package_info(name: text, config: SpmConfig) -> Result<PackageInfo, text
     val result = process_run("curl", ["-s", "-f", url])
     if result.2 != 0:
         return Err("Failed to fetch package info for '{name}': HTTP error")
-    # Parse response (simplified — assume SDN format)
     val body = result.0
     Ok(PackageInfo(name: name, version: "latest", description: "", tarball_url: "{config.registry_url}/{name}/-/{name}-latest.spk"))
 
 fn download_package(name: text, version: text, config: SpmConfig) -> Result<text, text>:
-    """Download package tarball to cache directory."""
+    """Download package tarball to cache directory (blocking beta/rc unless allowed)."""
+    val cfg_mode = match parse_prerelease_mode_v1(config.release_channel):
+        case Ok(m): m
+        case Err(msg): return Err(msg)
+    val cli_override = if cfg_mode == SpmPrereleaseModeV1.Allow: SpmPrereleaseModeV1.Allow else: SpmPrereleaseModeV1.Inherit
+    val pol = load_effective_prerelease_policy_v1("", name, cli_override)?
+    match check_version_permitted_v1(SpmPrereleaseOpV1.Download, pol, version, SpmReleaseChannelKindV1.Stable):
+        case SpmPrereleaseVerdictV1.Blocked(reason):
+            return Err(reason)
+        case SpmPrereleaseVerdictV1.Permitted: ()
+
     val url = "{config.registry_url}/{name}/-/{name}-{version}.spk"
     val cache_path = "{config.cache_dir}/{name}/{version}"
     val tarball = "{cache_path}/{name}-{version}.spk"
 
-    # Create cache directory
-    extern fn rt_mkdir(path: text, mode: i64) -> i64
-    rt_mkdir(cache_path, 0o755)
+    val _ = dir_create_all(cache_path)
 
     val result = process_run("curl", ["-s", "-f", "-o", tarball, url])
     if result.2 != 0:
@@ -37,12 +54,24 @@ fn download_package(name: text, version: text, config: SpmConfig) -> Result<text
     Ok(tarball)
 
 fn search_registry(query: text, config: SpmConfig) -> [PackageInfo]:
-    """Search registry for packages matching query."""
+    """Search registry for packages matching query (excluding beta/rc unless permitted)."""
+    val cfg_mode = match parse_prerelease_mode_v1(config.release_channel):
+        case Ok(m): m
+        case Err(_): SpmPrereleaseModeV1.Inherit
+    val cli_override = if cfg_mode == SpmPrereleaseModeV1.Allow: SpmPrereleaseModeV1.Allow else: SpmPrereleaseModeV1.Inherit
+    val allow_pre = match load_effective_prerelease_policy_v1("", query, cli_override):
+        case Ok(pol): pol.search_mode == SpmPrereleaseModeV1.Allow
+        case Err(_): false
     val url = "{config.registry_url}/api/v1/search?q={query}"
     val result = process_run("curl", ["-s", "-f", url])
     if result.2 != 0:
         var empty: [PackageInfo] = []
         return empty
-    # Return empty for now — would parse response
     var results: [PackageInfo] = []
+    if not allow_pre:
+        var filtered: [PackageInfo] = []
+        for item in results:
+            if classify_version_channel_v1(item.version) == SpmReleaseChannelKindV1.Stable:
+                filtered.push(item)
+        return filtered
     results

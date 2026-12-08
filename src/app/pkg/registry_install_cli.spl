@@ -32,6 +32,14 @@ use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros, time_sample_monotonic_n
 use app.pkg.archive_lifecycle.{rollback_package_generation, uninstall_package_generation}
 use app.pkg.registry_bundle_provider.{install_verified_canonical_archive_v2}
 use app.pkg.registry_trust_v2.{default_v2_trust_floor, SpkReleaseMetadataV2, SpkTrustKeysV2}
+use app.spm.prerelease_policy.{
+    SpmPrereleaseOpV1,
+    SpmPrereleaseVerdictV1,
+    SpmReleaseChannelKindV1,
+    check_version_permitted_v1,
+    parse_prerelease_cli_override_v1
+}
+use app.spm.prerelease_policy_store.{load_effective_prerelease_policy_v1}
 use std.common.crypto.purpose.{TaggedDigest, tagged_digest_parse}
 use std.common.binary_inspect.{hex_to_bytes}
 use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
@@ -58,6 +66,7 @@ pub fn is_registry_install_request(args: [text]) -> bool:
     false
 
 fn parse_registry_install_arguments(args: [text]) -> Result<RegistryInstallOptions, text>:
+    val (cli_mode, clean_args) = parse_prerelease_cli_override_v1(args)?
     var selector = ""
     var binding = ""
     var registry = ""
@@ -73,7 +82,7 @@ fn parse_registry_install_arguments(args: [text]) -> Result<RegistryInstallOptio
     var frozen = false
     var observe_stages = false
     var observe_work = false
-    for arg in args:
+    for arg in clean_args:
         if arg.starts_with("@") and selector == "":
             selector = arg
         elif arg.starts_with("--registry-binding=") and binding == "":
@@ -164,6 +173,14 @@ fn parse_registry_install_arguments(args: [text]) -> Result<RegistryInstallOptio
     validate_registration_package(name)?
     if not is_exact_package_semver(parts[2]):
         return Err("Registry install requires an exact semantic version")
+    val slash_parts = parts[1].split("/")
+    val pkg_org = if slash_parts.len() > 0: slash_parts[0] else: ""
+    val pkg_leaf = if slash_parts.len() > 1: slash_parts[1] else: parts[1]
+    val pre_policy = load_effective_prerelease_policy_v1(pkg_org, pkg_leaf, cli_mode)?
+    match check_version_permitted_v1(SpmPrereleaseOpV1.Download, pre_policy, parts[2], SpmReleaseChannelKindV1.Stable):
+        case SpmPrereleaseVerdictV1.Blocked(reason):
+            return Err(reason)
+        case SpmPrereleaseVerdictV1.Permitted: ()
     val identity = PackageDescriptorIdentity(registry: registry, name: name, version: parts[2], kind: kind)
     var phase: PackageDescriptorPhase? = None
     if phase_number != 0:
@@ -172,6 +189,10 @@ fn parse_registry_install_arguments(args: [text]) -> Result<RegistryInstallOptio
     Ok(RegistryInstallOptions(binding_path: binding, toolchain_version_path: toolchain, identity: identity,
         request: request, snapshot_directory: snapshot_directory, lock_path: lock_path, preference_lock_path: preference_lock_path,
         update_packages: update_packages, update_scope: update_scope, frozen: frozen, observe_stages: observe_stages, observe_work: observe_work))
+
+pub fn check_registry_install_prerelease_gate_v1(args: [text]) -> Result<text, text>:
+    val opts = parse_registry_install_arguments(args)?
+    Ok(opts.identity.name + "@" + opts.identity.version)
 
 pub fn run_registry_install_command(args: [text], as_json: bool) -> i64:
     for arg in args:

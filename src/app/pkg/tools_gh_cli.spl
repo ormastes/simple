@@ -13,14 +13,17 @@ use app.pkg.tools_gh.{
     default_tools_repo,
     detect_host_tools_platform,
     download_and_install_github_tools,
+    expand_requested_tool_names,
     list_github_tools_releases,
     read_tools_install_receipt_text,
     tools_archive_name,
     tools_version_from_tag,
     validate_tools_bundle
 }
+use app.spm.prerelease_policy.{SpmPrereleaseModeV1, parse_prerelease_cli_override_v1}
+use app.spm.prerelease_policy_store.{load_effective_prerelease_policy_v1}
 use std.common.json.value.{JsonValue, json_value_object_from, json_value_serialize, json_value_str_array}
-use std.common.string_core.{str_to_lower}
+use std.common.string_core.{str_index_of, str_to_lower}
 use std.log.{error}
 
 pub fn print_pkg_tools_help():
@@ -47,6 +50,8 @@ pub fn print_pkg_tools_help():
     print "  --sha256-file=FILE           Explicit .sha256 sidecar for --archive"
     print "  --github-cli=PATH            Explicit path to gh executable"
     print "  --limit=N                    Max releases to query in list (default: 20)"
+    print "  --beta / --rc / --prerelease Allow searching and downloading beta/rc prereleases (disabled by default)"
+    print "  --no-beta / --no-rc          Disallow beta/rc prereleases even if enabled in SDN config"
     print "  --dry-run                    Resolve release and show plan without downloading or installing"
     print "  --force                      Re-download even when verified cache archive exists"
     print "  --json                       Output structured JSON"
@@ -55,6 +60,7 @@ pub fn print_pkg_tools_help():
     print "  simple pkg tools list"
     print "  simple pkg tools list --bundle=plugin"
     print "  simple pkg tools install"
+    print "  simple pkg tools install caret_suite cs"
     print "  simple pkg tools install caret-suite devhub"
     print "  simple pkg tools install plugin"
     print "  simple pkg tools install --bundle=mcp --tag=tools-1.0.0-rc.77"
@@ -113,15 +119,26 @@ fn _render_install_json(result: ToolsInstallResult) -> text:
         ("installed", JsonValue.Array(tools_arr))
     ]))
 
+fn _repo_org_name(repo: text) -> text:
+    val slash = str_index_of(repo, "/")
+    if slash > 0:
+        return repo.substring(0, slash)
+    ""
+
 fn _run_tools_list(args: [text], as_json: bool) -> i64:
+    val (cli_mode, clean_args) = match parse_prerelease_cli_override_v1(args):
+        case Ok(pair): pair
+        case Err(msg):
+            error("pkg", "pkg tools list: {msg}")
+            return 1
     var repo = default_tools_repo()
     var bundle = "tools"
     var platform = ""
     var github_cli = ""
     var limit: i64 = 20
     var i = 0
-    while i < args.len():
-        val arg = args[i]
+    while i < clean_args.len():
+        val arg = clean_args[i]
         if arg == "-h" or arg == "--help":
             print_pkg_tools_help()
             return 0
@@ -144,11 +161,16 @@ fn _run_tools_list(args: [text], as_json: bool) -> i64:
         case Err(reason):
             error("pkg", "pkg tools list: {reason}")
             return 1
+    val pre_policy = match load_effective_prerelease_policy_v1(_repo_org_name(repo), "", cli_mode):
+        case Ok(pol): pol
+        case Err(reason):
+            error("pkg", "pkg tools list: {reason}")
+            return 1
     if platform == "":
         platform = match detect_host_tools_platform():
             case Ok(p): p
             case Err(_): "unknown"
-    val entries = match list_github_tools_releases(repo, limit, github_cli, norm_bundle):
+    val entries = match list_github_tools_releases(repo, limit, github_cli, norm_bundle, pre_policy.search_mode):
         case Ok(xs): xs
         case Err(reason):
             error("pkg", "pkg tools list: {reason}")
@@ -169,6 +191,11 @@ fn _run_tools_list(args: [text], as_json: bool) -> i64:
     0
 
 fn _run_tools_install(args: [text], as_json: bool) -> i64:
+    val (cli_mode, clean_args) = match parse_prerelease_cli_override_v1(args):
+        case Ok(pair): pair
+        case Err(msg):
+            error("pkg", "pkg tools install: {msg}")
+            return 1
     var repo = default_tools_repo()
     var tag = ""
     var version = ""
@@ -185,8 +212,8 @@ fn _run_tools_install(args: [text], as_json: bool) -> i64:
     var force = false
     var tool_names: [text] = []
     var i = 0
-    while i < args.len():
-        val arg = args[i]
+    while i < clean_args.len():
+        val arg = clean_args[i]
         if arg == "-h" or arg == "--help":
             print_pkg_tools_help()
             return 0
@@ -230,6 +257,14 @@ fn _run_tools_install(args: [text], as_json: bool) -> i64:
             return 1
         i = i + 1
 
+    val expanded_for_pol = expand_requested_tool_names(tool_names)
+    val pkg_key = if expanded_for_pol.len() > 0: expanded_for_pol[0] else: ""
+    val pre_policy = match load_effective_prerelease_policy_v1(_repo_org_name(repo), pkg_key, cli_mode):
+        case Ok(pol): pol
+        case Err(reason):
+            error("pkg", "pkg tools install: {reason}")
+            return 1
+
     val req = ToolsInstallRequest(
         repo: repo,
         tag: tag,
@@ -244,7 +279,8 @@ fn _run_tools_install(args: [text], as_json: bool) -> i64:
         local_archive: local_archive,
         local_sha256_file: local_sha256,
         dry_run: dry_run,
-        force: force
+        force: force,
+        channel_mode: pre_policy.download_mode
     )
     val result = match download_and_install_github_tools(req):
         case Ok(res): res

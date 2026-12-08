@@ -40,7 +40,7 @@ the refs that still owe money. There is no `payables` table anywhere in the
 suite, and there must not be one: the journal is authoritative and modules
 read it rather than mirroring it. `enterprise_procurement.proc_receive`
 already credits `accounts_payable` through the shared journal; a settlement
-debits the same account through `records.journal_post_pair`. A separate
+debits the same account through `enterprise_gl.gl.gl_post_pair`. A separate
 payables projection would be a second copy of state that can drift from the
 ledger and would need its own period-lock story. Any future module that
 credits `accounts_payable` is picked up by this report for free.
@@ -70,12 +70,12 @@ period functions:
   crash: `period_locks_present` checks the migration ledger first).
 - `journal_post_allowed(store, tenant, posted_at)` — **read-only** predicate,
   true when a posting dated `posted_at` would be accepted.
-- `journal_post_pair(store, tenant, ref, debit_acct, credit_acct, cents, posted_at)`
+- `gl_post_pair(store, tenant, ref, debit_acct, credit_acct, cents, posted_at)` (in `enterprise_gl.gl`, the journal owner; formerly `records.journal_post_pair`)
   — the single write helper. Returns `false` and writes **no rows** when
-  `posted_at <= period_latest_close(...)`.
+  `posted_at <= period_latest_close(...)` or the amount is negative; a zero amount writes nothing and returns `true`.
 
 `goods_sale.post_journal` and `restaurant.rest_post_journal` are now thin
-wrappers over `journal_post_pair`, so both verticals inherit the period lock
+wrappers over `gl_post_pair`, so both verticals inherit the period lock
 without importing anything from finance — finance depends on the store layer,
 never the reverse.
 
@@ -84,7 +84,7 @@ never the reverse.
 Each guarded command samples `time_now()` **once**, calls
 `journal_post_allowed` during domain validation — **before** `uow_begin` — and
 denies `invalid-transition` there; the same timestamp is then passed into
-`journal_post_pair`, which re-checks inside the unit of work.
+`gl_post_pair`, which re-checks inside the unit of work.
 
 The pre-UoW check is not redundant. On the current store backend
 `uow_rollback` does **not** undo already-issued inserts: a refund denied only
@@ -95,7 +95,7 @@ caller that posts outside a command.
 
 ### Coverage limits — read this before adding a journal writer
 
-- **Only postings routed through `journal_post_pair` are period-checked.** A
+- **Only postings routed through `gl_post_pair` are period-checked.** The manual-entry command `gl_post` is not (follow-up). A
   module that inserts into `journal` with raw `store_insert_row` bypasses the
   lock entirely. `goods_sale` and `restaurant` are wired through the seam; any
   NEW journal writer MUST use it.

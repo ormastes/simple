@@ -1,0 +1,414 @@
+# Pure policy and SemVer beta/rc channel classifier for SPM and Simple PKG.
+#
+# Safety & defaults:
+#   - Default search_mode and download_mode for beta/rc/alpha prereleases is Disallow.
+#   - Stable releases (no prerelease identifier; build metadata '+...' alone stays Stable)
+#     are always permitted.
+#   - Explicit CLI (--beta, --rc, --prerelease, --channel=beta|rc) or SDN allow rules can
+#     opt in per user default, org, or individual package.
+#   - Locked org disallows clamp child package policies to Disallow.
+#   - Untrusted package.sdn manifests can only downgrade (Allow -> Disallow), never escalate.
+
+use std.common.string_core.{str_index_of, str_to_lower}
+
+pub val SPM_PRERELEASE_POLICY_SCHEMA = "simple.spm-prerelease-policy/v1"
+
+pub enum SpmReleaseChannelKindV1:
+    Stable
+    BetaRc
+
+pub enum SpmPrereleaseModeV1:
+    Disallow
+    Allow
+    Inherit
+
+pub enum SpmPrereleaseOpV1:
+    Search
+    Download
+
+pub enum SpmPrereleaseVerdictV1:
+    Permitted
+    Blocked(reason: text)
+
+pub struct OrgPrereleasePolicyV1:
+    org: text
+    search_mode: SpmPrereleaseModeV1
+    download_mode: SpmPrereleaseModeV1
+    lock_state: text
+
+pub struct PackagePrereleasePolicyV1:
+    org: text
+    pkg: text
+    search_mode: SpmPrereleaseModeV1
+    download_mode: SpmPrereleaseModeV1
+
+pub struct SpmPrereleasePolicyDocV1:
+    schema: text
+    default_search: SpmPrereleaseModeV1
+    default_download: SpmPrereleaseModeV1
+    org_policies: [OrgPrereleasePolicyV1]
+    package_policies: [PackagePrereleasePolicyV1]
+
+pub struct EffectivePrereleasePolicyV1:
+    org: text
+    pkg: text
+    search_mode: SpmPrereleaseModeV1
+    download_mode: SpmPrereleaseModeV1
+    source: text
+
+pub fn empty_spm_prerelease_policy_doc_v1() -> SpmPrereleasePolicyDocV1:
+    SpmPrereleasePolicyDocV1(
+        schema: SPM_PRERELEASE_POLICY_SCHEMA,
+        default_search: SpmPrereleaseModeV1.Disallow,
+        default_download: SpmPrereleaseModeV1.Disallow,
+        org_policies: [],
+        package_policies: []
+    )
+
+pub fn normalize_prerelease_org_v1(raw: text) -> text:
+    val clean = str_to_lower(raw.trim())
+    if clean.starts_with("@"):
+        return clean.substring(1).trim()
+    clean
+
+pub fn validate_prerelease_ident_v1(raw: text, kind: text) -> Result<text, text>:
+    val norm = if kind == "org": normalize_prerelease_org_v1(raw) else: str_to_lower(raw.trim())
+    if norm == "" or norm.byte_len() > 128 or norm == "." or norm == ".." or
+            norm.contains("..") or norm.contains("/") or norm.contains("\\") or norm.contains(" "):
+        return Err("Invalid prerelease policy {kind} name '{raw}'")
+    for i in 0..norm.byte_len():
+        val b = norm.byte_at(i) as i64
+        if b < 33 or b == 127:
+            return Err("Invalid character in prerelease policy {kind} name '{raw}'")
+    Ok(norm)
+
+pub fn classify_version_channel_v1(version_or_tag: text) -> SpmReleaseChannelKindV1:
+    val raw = str_to_lower(version_or_tag.trim())
+    if raw == "":
+        return SpmReleaseChannelKindV1.Stable
+    if raw.starts_with("rc-"):
+        return SpmReleaseChannelKindV1.BetaRc
+    var ver = raw
+    if ver.starts_with("tools-v"):
+        ver = ver.substring(7)
+    elif ver.starts_with("tools-"):
+        ver = ver.substring(6)
+    elif ver.starts_with("compiler-v"):
+        ver = ver.substring(10)
+    elif ver.starts_with("v"):
+        ver = ver.substring(1)
+    val plus_idx = str_index_of(ver, "+")
+    val before_build = if plus_idx >= 0: ver.substring(0, plus_idx) else: ver
+    if str_index_of(before_build, "-") >= 0:
+        return SpmReleaseChannelKindV1.BetaRc
+    SpmReleaseChannelKindV1.Stable
+
+pub fn release_channel_name_v1(kind: SpmReleaseChannelKindV1) -> text:
+    match kind:
+        case SpmReleaseChannelKindV1.Stable: "stable"
+        case SpmReleaseChannelKindV1.BetaRc: "beta-rc"
+
+pub fn parse_prerelease_mode_v1(raw: text) -> Result<SpmPrereleaseModeV1, text>:
+    val key = str_to_lower(raw.trim())
+    match key:
+        case "disallow" | "false" | "not" | "no" | "off" | "0" | "stable" | "stable-only":
+            Ok(SpmPrereleaseModeV1.Disallow)
+        case "allow" | "true" | "yes" | "on" | "1" | "beta" | "rc" | "beta-rc" | "prerelease" | "pre" | "include-prerelease":
+            Ok(SpmPrereleaseModeV1.Allow)
+        case "inherit" | "":
+            Ok(SpmPrereleaseModeV1.Inherit)
+        case _:
+            Err("Invalid prerelease policy mode '{raw}' (expected allow|disallow|inherit|stable|beta|rc)")
+
+pub fn prerelease_mode_name_v1(mode: SpmPrereleaseModeV1) -> text:
+    match mode:
+        case SpmPrereleaseModeV1.Disallow: "disallow"
+        case SpmPrereleaseModeV1.Allow: "allow"
+        case SpmPrereleaseModeV1.Inherit: "inherit"
+
+pub fn parse_prerelease_cli_override_v1(args: [text]) -> Result<(SpmPrereleaseModeV1, [text]), text>:
+    var mode = SpmPrereleaseModeV1.Inherit
+    var remaining: [text] = []
+    for arg in args:
+        val lower = str_to_lower(arg.trim())
+        if lower == "--beta" or lower == "--rc" or lower == "--pre" or lower == "--prerelease" or
+                lower == "--include-prerelease" or lower == "--allow-prerelease" or
+                lower == "--channel=beta" or lower == "--channel=rc" or lower == "--channel=prerelease" or
+                lower == "--prerelease=true" or lower == "--prerelease=allow" or lower == "--beta=true":
+            mode = SpmPrereleaseModeV1.Allow
+        elif lower == "--no-beta" or lower == "--no-rc" or lower == "--no-prerelease" or
+                lower == "--stable-only" or lower == "--channel=stable" or
+                lower == "--prerelease=false" or lower == "--prerelease=disallow" or lower == "--beta=false":
+            mode = SpmPrereleaseModeV1.Disallow
+        elif lower.starts_with("--channel=") or lower.starts_with("--prerelease=") or lower.starts_with("--beta="):
+            return Err("Unsupported prerelease/channel flag '{arg}'")
+        else:
+            remaining.push(arg)
+    Ok((mode, remaining))
+
+fn _strip_sdn_quotes(raw: text) -> text:
+    val t = raw.trim()
+    if t.byte_len() >= 2 and t.starts_with("\"") and t.ends_with("\""):
+        return t.substring(1, t.byte_len() - 1)
+    t
+
+fn _split_kv_line(line: text) -> (text, text):
+    val idx = str_index_of(line, ":")
+    if idx <= 0:
+        return ("", "")
+    val k = line.substring(0, idx).trim()
+    val v = _strip_sdn_quotes(line.substring(idx + 1))
+    (k, v)
+
+pub fn parse_user_config_prerelease_mode_v1(config_sdn: text) -> Result<SpmPrereleaseModeV1, text>:
+    if config_sdn.trim() == "":
+        return Ok(SpmPrereleaseModeV1.Inherit)
+    var in_section = false
+    var resolved = SpmPrereleaseModeV1.Inherit
+    for raw_line in config_sdn.replace("\r\n", "\n").split("\n"):
+        val trimmed = raw_line.trim()
+        if trimmed == "" or trimmed.starts_with("#"):
+            continue
+        if not raw_line.starts_with(" ") and not raw_line.starts_with("\t"):
+            val sec = trimmed
+            in_section = sec == "spm:" or sec == "prerelease:"
+            continue
+        if in_section:
+            val (k, v) = _split_kv_line(trimmed)
+            if k == "allow_prerelease" or k == "beta_rc" or k == "release_channel" or k == "prerelease":
+                resolved = parse_prerelease_mode_v1(v)?
+    Ok(resolved)
+
+pub fn parse_spm_prerelease_policy_sdn_v1(content: text) -> Result<SpmPrereleasePolicyDocV1, text>:
+    if content.trim() == "":
+        return Ok(empty_spm_prerelease_policy_doc_v1())
+    var schema = ""
+    var def_search = SpmPrereleaseModeV1.Disallow
+    var def_download = SpmPrereleaseModeV1.Disallow
+    var org_rows: [OrgPrereleasePolicyV1] = []
+    var pkg_rows: [PackagePrereleasePolicyV1] = []
+    var table_kind = ""
+    for raw_line in content.replace("\r\n", "\n").split("\n"):
+        val trimmed = raw_line.trim()
+        if trimmed == "" or trimmed.starts_with("#"):
+            continue
+        if trimmed.starts_with("org_policies |"):
+            table_kind = "org"
+            continue
+        if trimmed.starts_with("package_policies |"):
+            table_kind = "pkg"
+            continue
+        if table_kind != "" and (raw_line.starts_with(" ") or raw_line.starts_with("\t")):
+            val cols = trimmed.split(",")
+            if table_kind == "org":
+                if cols.len() != 4:
+                    return Err("Malformed org_policies row '{trimmed}' (expected 4 columns: org, search, download, lock_state)")
+                val org = validate_prerelease_ident_v1(_strip_sdn_quotes(cols[0]), "org")?
+                val s_mode = parse_prerelease_mode_v1(_strip_sdn_quotes(cols[1]))?
+                val d_mode = parse_prerelease_mode_v1(_strip_sdn_quotes(cols[2]))?
+                val lock_state = str_to_lower(_strip_sdn_quotes(cols[3]))
+                if lock_state != "unlocked" and lock_state != "locked":
+                    return Err("Invalid lock_state '{lock_state}' in org_policies (expected unlocked|locked)")
+                org_rows.push(OrgPrereleasePolicyV1(
+                    org: org, search_mode: s_mode, download_mode: d_mode, lock_state: lock_state
+                ))
+            else:
+                if cols.len() != 4:
+                    return Err("Malformed package_policies row '{trimmed}' (expected 4 columns: org, pkg, search, download)")
+                val raw_org = _strip_sdn_quotes(cols[0])
+                val org = if raw_org == "" or raw_org == "*": "" else: validate_prerelease_ident_v1(raw_org, "org")?
+                val pkg = validate_prerelease_ident_v1(_strip_sdn_quotes(cols[1]), "pkg")?
+                val s_mode = parse_prerelease_mode_v1(_strip_sdn_quotes(cols[2]))?
+                val d_mode = parse_prerelease_mode_v1(_strip_sdn_quotes(cols[3]))?
+                pkg_rows.push(PackagePrereleasePolicyV1(
+                    org: org, pkg: pkg, search_mode: s_mode, download_mode: d_mode
+                ))
+            continue
+        table_kind = ""
+        val (k, v) = _split_kv_line(trimmed)
+        if k == "":
+            return Err("Malformed SDN line in prerelease policy: '{trimmed}'")
+        if k == "schema":
+            if v != SPM_PRERELEASE_POLICY_SCHEMA:
+                return Err("Unsupported prerelease policy schema '{v}'")
+            schema = v
+        elif k == "default_search":
+            def_search = parse_prerelease_mode_v1(v)?
+        elif k == "default_download":
+            def_download = parse_prerelease_mode_v1(v)?
+        else:
+            return Err("Unknown prerelease policy key '{k}'")
+    if schema == "":
+        return Err("Missing 'schema: \"{SPM_PRERELEASE_POLICY_SCHEMA}\"' in prerelease policy")
+    Ok(SpmPrereleasePolicyDocV1(
+        schema: schema,
+        default_search: def_search,
+        default_download: def_download,
+        org_policies: org_rows,
+        package_policies: pkg_rows
+    ))
+
+pub fn encode_spm_prerelease_policy_sdn_v1(doc: SpmPrereleasePolicyDocV1) -> text:
+    var out = "schema: \"{SPM_PRERELEASE_POLICY_SCHEMA}\"\n"
+    out = out + "default_search: " + prerelease_mode_name_v1(doc.default_search) + "\n"
+    out = out + "default_download: " + prerelease_mode_name_v1(doc.default_download) + "\n"
+    if doc.org_policies.len() > 0:
+        out = out + "\norg_policies |org, search, download, lock_state|\n"
+        for row in doc.org_policies:
+            val ls = if row.lock_state == "locked": "locked" else: "unlocked"
+            out = out + "    " + row.org + ", " + prerelease_mode_name_v1(row.search_mode) + ", " +
+                prerelease_mode_name_v1(row.download_mode) + ", " + ls + "\n"
+    if doc.package_policies.len() > 0:
+        out = out + "\npackage_policies |org, pkg, search, download|\n"
+        for row in doc.package_policies:
+            val o = if row.org == "": "*" else: row.org
+            out = out + "    " + o + ", " + row.pkg + ", " + prerelease_mode_name_v1(row.search_mode) + ", " +
+                prerelease_mode_name_v1(row.download_mode) + "\n"
+    out
+
+fn _find_org_row(rows: [OrgPrereleasePolicyV1], org: text) -> OrgPrereleasePolicyV1?:
+    if org == "":
+        return None
+    var found: OrgPrereleasePolicyV1? = None
+    for row in rows:
+        if row.org == org:
+            found = Some(row)
+    found
+
+fn _find_pkg_row(rows: [PackagePrereleasePolicyV1], org: text, pkg: text) -> PackagePrereleasePolicyV1?:
+    if pkg == "":
+        return None
+    var found: PackagePrereleasePolicyV1? = None
+    for row in rows:
+        val org_matches = row.org == org or (row.org == "" and org == "")
+        if org_matches and row.pkg == pkg:
+            found = Some(row)
+    found
+
+fn _resolve_one_op(
+    op: SpmPrereleaseOpV1,
+    org: text,
+    pkg: text,
+    user_config_mode: SpmPrereleaseModeV1,
+    user_doc: SpmPrereleasePolicyDocV1,
+    project_doc: SpmPrereleasePolicyDocV1,
+    cli_mode: SpmPrereleaseModeV1,
+    env_mode: SpmPrereleaseModeV1
+) -> (SpmPrereleaseModeV1, text):
+    if cli_mode != SpmPrereleaseModeV1.Inherit:
+        return (cli_mode, "cli")
+    if env_mode != SpmPrereleaseModeV1.Inherit:
+        return (env_mode, "env")
+    # Locked org disallows clamp package overrides and user defaults to Disallow.
+    match _find_org_row(project_doc.org_policies, org):
+        case Some(row):
+            val om = if op == SpmPrereleaseOpV1.Search: row.search_mode else: row.download_mode
+            if row.lock_state == "locked" and om == SpmPrereleaseModeV1.Disallow:
+                return (SpmPrereleaseModeV1.Disallow, "org_locked")
+        case None: ()
+    match _find_org_row(user_doc.org_policies, org):
+        case Some(row):
+            val om = if op == SpmPrereleaseOpV1.Search: row.search_mode else: row.download_mode
+            if row.lock_state == "locked" and om == SpmPrereleaseModeV1.Disallow:
+                return (SpmPrereleaseModeV1.Disallow, "org_locked")
+        case None: ()
+    match _find_pkg_row(project_doc.package_policies, org, pkg):
+        case Some(row):
+            val pm = if op == SpmPrereleaseOpV1.Search: row.search_mode else: row.download_mode
+            if pm != SpmPrereleaseModeV1.Inherit:
+                return (pm, "project_pkg")
+        case None: ()
+    match _find_pkg_row(user_doc.package_policies, org, pkg):
+        case Some(row):
+            val pm = if op == SpmPrereleaseOpV1.Search: row.search_mode else: row.download_mode
+            if pm != SpmPrereleaseModeV1.Inherit:
+                return (pm, "user_pkg")
+        case None: ()
+    match _find_org_row(project_doc.org_policies, org):
+        case Some(row):
+            val om = if op == SpmPrereleaseOpV1.Search: row.search_mode else: row.download_mode
+            if om != SpmPrereleaseModeV1.Inherit:
+                return (om, "project_org")
+        case None: ()
+    match _find_org_row(user_doc.org_policies, org):
+        case Some(row):
+            val om = if op == SpmPrereleaseOpV1.Search: row.search_mode else: row.download_mode
+            if om != SpmPrereleaseModeV1.Inherit:
+                return (om, "user_org")
+        case None: ()
+    val pd = if op == SpmPrereleaseOpV1.Search: project_doc.default_search else: project_doc.default_download
+    if pd != SpmPrereleaseModeV1.Inherit:
+        # Project document only overrides built-in disallow when it explicitly opts into Allow
+        # or if user doc is also Disallow; check user_doc default if project_doc stayed Inherit.
+        if pd == SpmPrereleaseModeV1.Allow:
+            return (pd, "project_default")
+    val ud = if op == SpmPrereleaseOpV1.Search: user_doc.default_search else: user_doc.default_download
+    if ud == SpmPrereleaseModeV1.Allow:
+        return (ud, "user_default")
+    if user_config_mode == SpmPrereleaseModeV1.Allow:
+        return (SpmPrereleaseModeV1.Allow, "user_config")
+    (SpmPrereleaseModeV1.Disallow, "built_in_default")
+
+pub fn resolve_effective_prerelease_policy_v1(
+    org: text,
+    pkg: text,
+    user_config_mode: SpmPrereleaseModeV1,
+    user_doc: SpmPrereleasePolicyDocV1,
+    project_doc: SpmPrereleasePolicyDocV1,
+    cli_mode: SpmPrereleaseModeV1,
+    env_mode: SpmPrereleaseModeV1
+) -> EffectivePrereleasePolicyV1:
+    val clean_org = normalize_prerelease_org_v1(org)
+    val clean_pkg = str_to_lower(pkg.trim())
+    val (search_m, search_src) = _resolve_one_op(
+        SpmPrereleaseOpV1.Search, clean_org, clean_pkg, user_config_mode, user_doc, project_doc, cli_mode, env_mode
+    )
+    val (download_m, download_src) = _resolve_one_op(
+        SpmPrereleaseOpV1.Download, clean_org, clean_pkg, user_config_mode, user_doc, project_doc, cli_mode, env_mode
+    )
+    val combined_src = if download_src == search_src: download_src else: search_src + "/" + download_src
+    EffectivePrereleasePolicyV1(
+        org: clean_org,
+        pkg: clean_pkg,
+        search_mode: search_m,
+        download_mode: download_m,
+        source: combined_src
+    )
+
+pub fn evaluate_untrusted_manifest_prerelease_v1(
+    manifest_channel: text,
+    effective: EffectivePrereleasePolicyV1
+) -> EffectivePrereleasePolicyV1:
+    val key = str_to_lower(manifest_channel.trim())
+    if key == "stable" or key == "stable-only" or key == "disallow" or key == "false":
+        return EffectivePrereleasePolicyV1(
+            org: effective.org,
+            pkg: effective.pkg,
+            search_mode: SpmPrereleaseModeV1.Disallow,
+            download_mode: SpmPrereleaseModeV1.Disallow,
+            source: "untrusted_manifest_downgrade"
+        )
+    # Untrusted manifests cannot escalate Disallow -> Allow on their own.
+    effective
+
+pub fn check_version_permitted_v1(
+    op: SpmPrereleaseOpV1,
+    policy: EffectivePrereleasePolicyV1,
+    version_or_tag: text,
+    release_flag: SpmReleaseChannelKindV1
+) -> SpmPrereleaseVerdictV1:
+    val is_pre = release_flag == SpmReleaseChannelKindV1.BetaRc or
+        classify_version_channel_v1(version_or_tag) == SpmReleaseChannelKindV1.BetaRc
+    if not is_pre:
+        return SpmPrereleaseVerdictV1.Permitted
+    val active_mode = match op:
+        case SpmPrereleaseOpV1.Search: policy.search_mode
+        case SpmPrereleaseOpV1.Download: policy.download_mode
+    if active_mode == SpmPrereleaseModeV1.Allow:
+        return SpmPrereleaseVerdictV1.Permitted
+    val label = match op:
+        case SpmPrereleaseOpV1.Search: "search"
+        case SpmPrereleaseOpV1.Download: "download"
+    SpmPrereleaseVerdictV1.Blocked(
+        reason: "Beta/RC prerelease '{version_or_tag}' {label} is disabled by default; pass --beta / --rc / --prerelease or run 'spm config prerelease set allow'"
+    )
