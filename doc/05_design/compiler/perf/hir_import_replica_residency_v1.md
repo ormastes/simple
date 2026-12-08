@@ -228,6 +228,69 @@ The digest covers six of the about 20 registries the MIR setup phases write
 equivalence for those only. Full-CLI object identity is unproved: no run
 finishes a module.
 
+## 4b. Step 2b (landed in source 2026-12-08): nested scopes, binding versions, imported layouts, chunked prescan
+
+Profiled base (release/1.0.0 24cdc0a68cd, 471 modules between two heap
+dumps, 1,261 MiB attributed): decoding scopes 166 MiB, the row prune
+rebuilding every scope's name map 287 MiB, the persistent raw registry of
+promoted blocks 192 MiB (runtime lane), struct/enum/symbol decode 205 MiB.
+A census of ten full-CLI cache entries: `current_scope` is 0 in all ten,
+modules carry 40-967 scopes, nearly all nested ones empty or holding 16-235
+local names, and the root's `binding_versions_v1` is about as large as the
+root itself (1,000-3,600 entries).
+
+Three more projections run on the MIR shard arm's interface loads, in this
+order, before `hir_interface_symbol_prune_v1`:
+
+1. `hir_interface_imported_layouts_drop_v1` empties `imported_layouts`.
+   Readers: HIR lowering (writes it), the codec, and the frontend lint
+   `hir_frontend_type_unresolved` (key membership, run by the typecheck
+   receipt on a freshly lowered module). No 50.mir / 60 / 70 / MIR driver
+   reader.
+2. `hir_interface_scope_prune_v1` keeps only the chain from `current_scope`
+   through its parents plus the root, and empties each kept scope's
+   `binding_versions_v1`. Every scope reader walks that chain
+   (`synthetic_driver_registration`, the lookup helpers); `binding_version_v1`
+   / `lookup_binding_v1` are read only by HIR `module_import_registration`;
+   `archive_borrowed_module_v1`, `transient_owner`,
+   `verification_source_environment`, `typed_module_owner_v1` and
+   `source_union_admission` see claimed or freshly lowered modules only.
+   Fail closed: a current scope missing from the table keeps everything.
+3. The row prune now rebuilds only the kept scopes.
+
+`struct_prescan` (`driver_pipeline_lowering.spl`, both branches) ends and
+reopens its transient scope every `MIR_PRESCAN_SCOPE_CHUNK_V1` (256) modules
+when it owns the outermost scope (`mir_prescan_scope_cut_v1`). Its scratch
+(provider-function raw registrations, `hir_type_mentions_type_param`,
+`compile_source_inventory` strings) was held for the whole phase.
+
+The `[hir-cache]` summary reports `scopes_pruned=` and
+`imported_layouts_dropped=`.
+
+### Measured (native, full CLI MIR shard 0/8, 16 GB cap, unprofiled)
+
+Same replay as 4a (tree 099747a0c47, 1,895 hits, 1 miss). Stage 2 of
+24cdc0a68cd plus a local, uncommitted build-only patch (690ad2a60ab made
+`native_build_main.spl` use `selected_compiler` before its declaration, so
+24cdc0a68cd does not build, fixed upstream by 9a84749b639; the patch
+passes `None` there): base sha256
+355e7a2c12234062, fix 4b3a56da981ec243. Order: fix, base, fix.
+
+| | base (RB1) | fix (RF1) | fix (RF2) |
+|---|---|---|---|
+| growth per loaded module | 3,232 KiB | 2,038 KiB | 2,037 KiB |
+| RSS at end of HIR load | 6,662 MiB | 4,524 MiB | 4,521 MiB |
+| `struct_prescan` delta | +1,630 MiB | +309 MiB | +309 MiB |
+| `struct_prescan` highest mark | 9,291 MiB | 4,964 MiB | 4,963 MiB |
+| `struct_prescan` wall | 95.8 s | 42.7 s | 44.3 s |
+| claimed modules lowered | 0 (killed at 16 GiB in the first) | 152 (timeout 2,700 s) | 208 (timeout 2,700 s) |
+
+Both print the same `aot:mir_setup:inventory_digest` (24,911 rows, sha256
+54258cbb4c34efa7) and `symbol_rows_pruned=1780532`; the fix also prints
+`scopes_pruned=923291 imported_layouts_dropped=508136`.
+The fix's peak (15.4 GiB) is the first claimed module's MIR lowering
+(`switch_operators_calls`), not HIR load or prescan.
+
 ## 5. Step 3 (design): decode without un-sharing
 
 `hir_module_decode` builds a fresh `Span`, `HirType` and default expression
