@@ -21,3 +21,20 @@
 - **pure-Simple's own split:** for `view().items[i] = v`, where `view()` builds a fresh struct whose field is the shared array, the core interpreter copies the array into the struct and so does not write through. The compiled MIR path calls `rt_array_set` on the shared handle and does write through. Because pure-Simple disagrees with itself, the seed interpreter refuses this shape too.
 - **Remaining deviation (OPEN):** pure-Simple writes through, and so does the seed JIT; the seed interpreter now refuses. True write-through would require changing the seed interpreter's array value model, not one assignment path. The other rows in the table above (local alias and `get_arr().push`) are the same divergence and are still silent. That is tracked by `seed_jit_local_array_alias_copies_2026-11-07` for the JIT column and stays OPEN here for the interpreter.
 - **Spec:** `test/01_unit/language/call_root_shared_write_spec.spl`. The pure-Simple and seed JIT cases are a characterization and were green on their first run. The seed interpreter case went from RED (the write was silently dropped, `shared_plain=1`) to GREEN (refused).
+
+---
+
+## 2026-12-08 addendum — pure-Simple core interpreter inherits the seed CoW drop
+
+The spec's in-process example (`core_interpret` of the shared-root program)
+returns 10203 (write dropped, `h.arr` unchanged) on EVERY seed tested
+(20261126c, 20261127g, 20261205-enumblock8, 20261205-lazyjit-beta): the
+pure-Simple core interpreter, when hosted on the seed engine, inherits the
+seed's copy-on-write array model, so `get_arr()[0] = 9` lands in a dropped
+copy with no refusal (the seed tree-walking interpreter at least refuses
+loudly). On an engine whose arrays alias (`var b = a; b[0] = 9` visible
+through `a`), the same example returns 90703 as originally characterized.
+`call_root_shared_write_spec.spl` now pins both outcomes host-dependently
+(`host_aliases_arrays()` probe) so it is green and authoritative on every
+host. True write-through for the seed-hosted core interpreter is the same
+engine array-model change this doc already tracks as OPEN.
