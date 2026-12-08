@@ -61,6 +61,15 @@ fn _obs_with(path: text, planned: TestPlannedCaseIdentity, attempt: TestAttemptI
             status: TestQueryStatus.Passed, qualification: qualify_test_query_status(TestQueryStatus.Passed),
             provenance: TestEvidenceProvenance.UnverifiedFrameworkObservation))
 
+fn _pending(snapshot: text, run: i64, path: text, name: text) -> TraceAttemptObservationV1:
+    TraceAttemptObservationV1(snapshot: TraceSnapshotIdV1(value: snapshot), run_order: TraceRunOrderV1(value: run),
+        row: TestQueryRow(case_key: TestCaseKey(path: TestCasePath(value: path), name: TestCaseName(value: name)), level: TestLevel.Other,
+            run_id: TestRunId(value: "run-{run}"),
+            planned_case: TestPlannedCaseIdentity.Recorded(id: TestPlannedCaseId(value: "case-{name}")),
+            attempt: TestAttemptIdentity.Missing, status: TestQueryStatus.Pending,
+            qualification: qualify_test_query_status(TestQueryStatus.Pending),
+            provenance: TestEvidenceProvenance.UnverifiedFrameworkObservation))
+
 fn _ids(evidence: [TracePassingEvidenceV1]) -> [text]:
     var out: [text] = []
     for item in evidence:
@@ -130,7 +139,7 @@ describe "passing evidence from TestDB attempts":
             _obs("snapshot:one", 1, "test/two_b_spec.spl", "y", 0, TestQueryStatus.Passed)]
         expect(_ids(trace_passing_evidence_from_attempts_v1(_graph(), _sidecar(), all))).to_equal(["req:two"])
 
-    it "ignores attempts without a plan identity or an attempt identity":
+    it "never qualifies rows without a recorded plan or real attempt identity":
         # @req REQ-TRC-021
         step("A passing row with no recorded planned case is not evidence")
         val unplanned = _obs_with("test/edge_spec.spl", TestPlannedCaseIdentity.Missing,
@@ -145,6 +154,26 @@ describe "passing evidence from TestDB attempts":
             TestPlannedCaseIdentity.Recorded(id: TestPlannedCaseId(value: "case-b")),
             TestAttemptIdentity.StreamOrder(ordinal: TestAttemptOrdinal(value: 0)))
         expect(_ids(trace_passing_evidence_from_attempts_v1(_graph(), _sidecar(), [control]))).to_equal(["req:edge"])
+
+    it "does not verify a spec with a planned but unstarted sibling case":
+        # @req REQ-TRC-021
+        val path = "test/edge_spec.spl"
+        val passed = _obs("snapshot:one", 1, path, "b", 0, TestQueryStatus.Passed)
+        val pending = _pending("snapshot:one", 1, path, "c")
+        expect(_ids(trace_passing_evidence_from_attempts_v1(_graph(), _sidecar(), [passed, pending])).len()).to_equal(0)
+        val recovered = _obs("snapshot:one", 2, path, "c", 0, TestQueryStatus.Passed)
+        expect(_ids(trace_passing_evidence_from_attempts_v1(_graph(), _sidecar(), [passed, pending, recovered]))).to_equal(["req:edge"])
+
+    it "orders plan-only markers by run and does not shadow a real same-run attempt":
+        # @req REQ-TRC-021
+        val path = "test/edge_spec.spl"
+        val old = _obs("snapshot:one", 1, path, "b", 0, TestQueryStatus.Passed)
+        val pending = _pending("snapshot:one", 2, path, "b")
+        expect(_ids(trace_passing_evidence_from_attempts_v1(_graph(), _sidecar(), [old, pending])).len()).to_equal(0)
+        val retried = _obs("snapshot:one", 2, path, "b", 0, TestQueryStatus.Passed)
+        expect(_ids(trace_passing_evidence_from_attempts_v1(_graph(), _sidecar(), [retried, pending, old]))).to_equal(["req:edge"])
+        val stale = _pending("snapshot:old", 9, path, "b")
+        expect(_ids(trace_passing_evidence_from_attempts_v1(_graph(), _sidecar(), [old, stale]))).to_equal(["req:edge"])
 
     it "yields nothing without observations, and never invents a requirement":
         # @req REQ-TRC-021

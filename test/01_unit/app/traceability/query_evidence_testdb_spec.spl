@@ -35,17 +35,21 @@ fn _sidecar() -> [TraceSidecarReferenceV1]:
     [TraceSidecarReferenceV1(source_kind: "annotation", from_id: "req:side", relation: "verified_by",
         path: "test/a_spec.spl", locator: "header", authority: "annotation-claim")]
 
-fn _plan(run_id: text, subject: text) -> TraceRunPlan:
+fn _plan(run_id: text, subject: text, include_pending: bool = false) -> TraceRunPlan:
+    var cases = [TracePlannedCase(case_id: "case-adds", test_path: "test/a_spec.spl", case_name: "adds",
+        test_definition_id: "def-adds", lane_id: "lane")]
+    if include_pending:
+        cases.push(TracePlannedCase(case_id: "case-pending", test_path: "test/a_spec.spl", case_name: "pending",
+            test_definition_id: "def-pending", lane_id: "lane"))
     TraceRunPlan(run_id: run_id, subject_id: subject, configuration_id: "cfg", expectation_id: "exp", binary_id: "bin",
-        cases: [TracePlannedCase(case_id: "case-adds", test_path: "test/a_spec.spl", case_name: "adds",
-            test_definition_id: "def-adds", lane_id: "lane")])
+        cases: cases)
 
 # One run: optionally frozen to a plan, with started + finished(outcome) events for "adds".
-fn _record_run(owner: RunnerTestDb, subject: text, outcome: text) -> RunnerTestDb:
+fn _record_run(owner: RunnerTestDb, subject: text, outcome: text, include_pending: bool = false) -> RunnerTestDb:
     var db = owner
     val run_id = db.start_run()
     if subject != "":
-        match db.db.record_trace_run_plan(_plan(run_id, subject)):
+        match db.db.record_trace_run_plan(_plan(run_id, subject, include_pending)):
             case Ok(_): pass
             case Err(reason): fail("fixture plan rejected: {reason}")
     match db.db.record_trace_case_events(run_id, "test/a_spec.spl",
@@ -115,6 +119,13 @@ describe "trace evidence from a TestDB file":
         owner = _record_run(owner, "snapshot:one", "passed")
         _save(owner)
         expect(_ids(path, "snapshot:one")).to_equal(["req:side"])
+        dir_remove_all(SCRATCH_DIR)
+
+    it "does not verify when a frozen plan includes a case with no attempt rows":
+        # @req REQ-TRC-021
+        val path = _fresh("pending.sdn")
+        _save(_record_run(RunnerTestDb(db: TestDatabaseExtended.create(path), current_run_id: ""), "snapshot:one", "passed", true))
+        expect(_ids(path, "snapshot:one").len()).to_equal(0)
         dir_remove_all(SCRATCH_DIR)
 
     it "fails closed on a missing database and creates nothing":
