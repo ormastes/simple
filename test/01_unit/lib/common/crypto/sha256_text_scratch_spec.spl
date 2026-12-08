@@ -1,7 +1,7 @@
 use std.spec
 use std.io.{process_run, env_get}
 use std.common.crypto.sha256.{sha256_text}
-use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_end}
+use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_pause, transient_scope_end}
 use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
 
 # sha256_text's UTF-8 widening and digest array are scratch released before
@@ -13,10 +13,17 @@ use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
 # and the interpreter keeps these arrays out of the runtime heap registry, so
 # an in-process count reads 0 before and after the fix. The fixture runs under
 # the JIT, where the seed measured 5 objects / 33 KiB per 4 KiB digest before
-# and 2 objects / 0.1 KiB after. Set SIMPLE_BIN to target another binary.
+# and 2 objects / 0.1 KiB after. Set SIMPLE_BIN (or SIMPLE_BINARY,
+# SIMPLE_RUNTIME, SIMPLE_TEST_BINARY) to target another binary.
 
 fn simple_binary() -> text:
-    val configured = env_get("SIMPLE_BIN") ?? ""
+    var configured = env_get("SIMPLE_BIN") ?? ""
+    if configured == "":
+        configured = env_get("SIMPLE_BINARY") ?? ""
+    if configured == "":
+        configured = env_get("SIMPLE_RUNTIME") ?? ""
+    if configured == "":
+        configured = env_get("SIMPLE_TEST_BINARY") ?? ""
     if configured.len() > 0:
         return configured
     "bin/simple"
@@ -71,6 +78,17 @@ describe "sha256_text scratch":
         expect(inside_len).to_equal(64)
         step("And the caller's scope was neither closed nor replaced")
         expect(still_open).to_equal(true)
+
+    it "leaves a caller's paused scope paused":
+        val outside = sha256_text("paused-scope probe")
+        expect(transient_scope_begin()).to_equal(true)
+        expect(transient_scope_pause()).to_equal(true)
+        val inside = sha256_text("paused-scope probe")
+        val state_after = transient_array_scope_state_v1()
+        expect(transient_scope_end()).to_equal(true)
+        step("Then the digest is unchanged and the scope is still the caller's, paused")
+        expect(inside).to_equal(outside)
+        expect(state_after).to_equal(2)
 
     it "keeps at most the hex text and its buffer per call under the JIT":
         val out = probe_output()

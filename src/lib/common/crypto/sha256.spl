@@ -17,8 +17,6 @@ use std.common.crypto.word_ops.{rotr32}
 use std.common.crypto.sha256_core.{sha256_initial_hash, sha256_pad_message, sha256_process_block}
 use std.common.crypto.secure_memory.{SecureZeroReport, secure_zero_u8_slots}
 use std.common.text_bytes.{text_to_utf8_bytes, bytes_to_text}
-use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_end}
-use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
 
 # SHA-256 round constants (first 32 bits of fractional parts of cube roots of first 64 primes).
 # Do not cache in a module `var` array: if first initialized inside an
@@ -239,14 +237,37 @@ fn sha256_runtime_fallback_used() -> bool:
 # does not answer 32 bytes, the plain path below runs unchanged.
 var _sha256_text_scratch_warm: bool = false
 
+# Declared here rather than imported from std.nogc_sync_mut.sffi: this module
+# is in freestanding kernel closures, which must define every extern a linked
+# module names. The baremetal runtimes answer "no scope" (state 0 / begin
+# false), which keeps them on the plain path.
+@unsafe(reason: "observe this thread's scratch scope; 0 = none, 2 = paused", capabilities: [ffi])
+extern fn rt_transient_array_scope_state_v1() -> i64
+@unsafe(reason: "open a scratch scope; false = none opened", capabilities: [ffi])
+extern fn rt_transient_array_scope_begin() -> bool
+@unsafe(reason: "free every unpromoted allocation of the scope", capabilities: [ffi])
+extern fn rt_transient_array_scope_end() -> bool
+
+fn _sha256_scope_state() -> i64:
+    unsafe(capabilities: [ffi]):
+        rt_transient_array_scope_state_v1()
+
+fn _sha256_scope_begin() -> bool:
+    unsafe(capabilities: [ffi]):
+        rt_transient_array_scope_begin()
+
+fn _sha256_scope_end() -> bool:
+    unsafe(capabilities: [ffi]):
+        rt_transient_array_scope_end()
+
 @representation_boundary(kind: "ffi", reason: "validate the optional native UTF-8 provider's absent-array sentinel and the accelerator's digest width inside the scratch scope", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 pub fn sha256_text(data: text) -> text:
     if not _sha256_text_scratch_warm:
         val first = _sha256_text_plain(data)
-        if transient_array_scope_state_v1() == 0:
+        if _sha256_scope_state() == 0:
             _sha256_text_scratch_warm = true
         return first
-    if transient_array_scope_state_v1() != 0 or not transient_scope_begin():
+    if _sha256_scope_state() != 0 or not _sha256_scope_begin():
         return _sha256_text_plain(data)
     # Eight big-endian 32-bit words of the digest: scalars, so they survive
     # the scope end that frees `raw` and `digest`.
@@ -278,7 +299,7 @@ pub fn sha256_text(data: text) -> text:
             h6 = _sha256_digest_word32(digest, 24)
             h7 = _sha256_digest_word32(digest, 28)
             ok = true
-    val ended = transient_scope_end()
+    val ended = _sha256_scope_end()
     if ok and ended:
         return _sha256_words32_hex(h0, h1, h2, h3, h4, h5, h6, h7)
     _sha256_text_plain(data)
