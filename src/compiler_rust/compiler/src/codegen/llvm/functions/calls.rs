@@ -2686,8 +2686,15 @@ impl LlvmBackend {
                 || !module_has_method_leaf(module, func_name_raw)
         };
         let lookup_guarded = |name: &str| module.get_function(name).filter(|f| bare_leaf_arity_ok(f, name));
+        // A variant-test call mangle_mir bound to this unit's OWN body
+        // (`<prefix>__rt_is_some`, todo 927) must reach that body, not the
+        // prefix-stripped runtime symbol an earlier call declared (todo 1112).
+        let own_variant_body = (func_name_raw != sffi_name && crate::mir::VARIANT_TESTS.contains(&sffi_name))
+            .then(|| lookup_guarded(func_name_raw))
+            .flatten();
         // Get or declare the called function (with suffix matching safety net)
-        let called_func = lookup_guarded(sffi_name)
+        let called_func = own_variant_body
+            .or_else(|| lookup_guarded(sffi_name))
             .or_else(|| lookup_guarded(resolved_name))
             .or_else(|| lookup_guarded(&resolved_dotted))
             .or_else(|| lookup_guarded(func_name_raw))
@@ -3884,6 +3891,50 @@ mod tests {
             let ir = backend.get_ir().unwrap();
             assert!(ir.contains(expected_decl), "expected `{expected_decl}` in IR:\n{ir}");
             backend.verify().unwrap();
+        }
+    }
+
+    /// todo 1112: once the untyped `is_ok` fallback has declared the runtime
+    /// `rt_enum_check_variant`, a call that mangle_mir bound to this unit's
+    /// OWN body (`m__rt_enum_check_variant`, todo 927) must still reach that
+    /// body, not the prefix-stripped runtime symbol.
+    #[test]
+    fn variant_test_call_binds_own_mangled_body_over_runtime() {
+        use crate::codegen::backend_trait::NativeBackend;
+        use crate::mir::{CallTarget, LocalKind, MirLocal};
+        // (runtime name, call that declares the runtime first, its arity)
+        for (rt, first_call, arity) in [("rt_enum_check_variant", "is_ok", 3), ("rt_is_some", "rt_is_some", 1)] {
+            let own = format!("m__{rt}");
+            let mut body = MirFunction::new(own.clone(), T::I64, Visibility::Public);
+            for i in 0..arity {
+                body.params.push(MirLocal { name: format!("p{i}"), ty: T::I64, kind: LocalKind::Parameter, is_ghost: false });
+            }
+            body.blocks[0].instructions.push(MirInst::ConstInt { dest: VReg(arity as u32), value: 7 });
+            body.blocks[0].terminator = Terminator::Return(Some(VReg(arity as u32)));
+
+            let mut main = MirFunction::new("main".to_string(), T::I64, Visibility::Public);
+            let b = &mut main.blocks[0].instructions;
+            b.push(MirInst::ConstInt { dest: VReg(0), value: 0 });
+            b.push(MirInst::Call { dest: Some(VReg(1)), target: CallTarget::from_name(first_call), args: vec![VReg(0)] });
+            b.push(MirInst::Call { dest: Some(VReg(2)), target: CallTarget::from_name(&own), args: vec![VReg(0); arity] });
+            main.blocks[0].terminator = Terminator::Return(Some(VReg(2)));
+
+            // `main` first: the own body is only pre-declared when the call is lowered.
+            let mut backend = LlvmBackend::new(Target::parse("x86_64-unknown-linux-gnu").unwrap()).unwrap();
+            let mut mir_module = MirModule::new();
+            mir_module.name = Some("own_variant_body".to_string());
+            mir_module.functions = vec![main, body];
+            backend.compile(&mir_module).unwrap();
+
+            let ir = backend.get_ir().unwrap();
+            let main_ir = ir.split("define").find(|d| d.contains("@main(")).unwrap_or_else(|| panic!("{ir}"));
+            let calls = |callee: &str| main_ir.lines().filter(|l| l.contains("call") && l.contains(callee)).count();
+            assert_eq!(calls(&format!("@{rt}(")), 1, "first call keeps the runtime: {main_ir}");
+            // The optimiser may inline the own body: then main returns its 7.
+            assert!(
+                calls(&format!("@{own}(")) == 1 || main_ir.contains("ret i64 7"),
+                "own body must be called: {main_ir}"
+            );
         }
     }
 }
