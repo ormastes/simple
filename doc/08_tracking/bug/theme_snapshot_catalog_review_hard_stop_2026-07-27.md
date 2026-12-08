@@ -98,3 +98,9 @@ hosted/freestanding split + review), far beyond a bounded bug fix. The
 bookkeeping boilerplate; the body is a complete hard-stop report. Resume
 belongs to a dedicated feature lane following the "Fresh-lane resume contract"
 above. No code change made.
+
+---
+
+## 2026-12-08 — ARM64 Linux P3 audit (a3-5)
+
+- Released stale `fixing` claim (`session=NONE`, `2026-11-09T23:46:56Z`) back to `open`. Status remains `open / fail-closed`.

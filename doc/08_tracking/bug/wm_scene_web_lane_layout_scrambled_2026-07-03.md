@@ -1,6 +1,6 @@
 # WM scenes through the web-render lane compose visually scrambled layout
 
-- **Status:** LARGELY RESOLVED 2026-07-03 — "scrambled" was translucency, not layout.
+- **Status:** OPEN (P3) — LARGELY RESOLVED 2026-07-03 — "scrambled" was translucency, not layout.
   Chrome ground-truth render of the same HTML proved geometry was correct all
   along. Two-part fix landed: (1) renderer parses solid `background`/
   `background-color` rgba() alpha-aware and composites via blend_opacity
@@ -47,3 +47,9 @@ lane (`doc/08_tracking/bug/simple_web_widget_css_divergence_vs_chromium_2026-07-
 absolute-position/containing-block and flex composition errors scramble
 `scene_to_html()` output. Re-run this gate after the parity fixes land; then
 split whatever remains into scene-HTML vs renderer bugs.
+
+---
+
+## 2026-12-08 — ARM64 Linux P3 audit (a3-5)
+
+- Released stale `fixing` claim (`session=NONE`, `2026-11-09T23:46:56Z`) back to `open`. Residual `backdrop-filter` blur and `host_compositor` gate timeout remain open.

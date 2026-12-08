@@ -285,3 +285,10 @@ src/app/watch/watcher_daemon.spl
 | `vm/qemu_manager.spl` | consistent — QEMU (native) writes `-pidfile /tmp/...` and the manager reads it with raw `rt_file_*`: both drive-root. Mapping only the reader would split it. |
 
 Status stays OPEN: the seed runtime has no central path normaliser for raw `rt_file_*`.
+
+---
+
+## 2026-12-08 — ARM64 Linux P3 audit (a3-5)
+
+- Verified `test/01_unit/lib/nogc_sync_mut/fs/host_path_spec.spl`: `9/9 PASS` (`outcome=OK`) via `bin/local/simple test --mode=interpreter`.
+- Status stays `open` (Windows-specific + seed `rt_file_*` normaliser).
