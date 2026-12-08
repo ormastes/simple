@@ -224,6 +224,18 @@ fn key_name_parts_drop_module_prefix_and_split_methods() {
 }
 
 #[test]
+fn quoted_payload_tokens_keep_names_and_drop_ast_words() {
+    let payload = r#"([(Some(Generic { name: "List", args: [Simple("Pt")] }), Some(Identifier("LIMIT")))], Some(Simple("i64")), "a \"q\" b")"#;
+    let tokens = super::quoted_payload_tokens(payload);
+    for expected in ["List", "Pt", "LIMIT", "i64", "a", "q", "b"] {
+        assert!(tokens.iter().any(|t| t == expected), "missing {expected} in {tokens:?}");
+    }
+    for ast_word in ["Some", "Generic", "name", "args", "Simple", "Identifier"] {
+        assert!(!tokens.iter().any(|t| t == ast_word), "AST word {ast_word} leaked: {tokens:?}");
+    }
+}
+
+#[test]
 fn span_free_debug_strips_every_span_group() {
     let arg = simple_parser::ast::Argument {
         name: None,
@@ -897,6 +909,9 @@ fn method_parameter_type_change_recompiles_the_caller() {
     );
 }
 
+/// Enum names are universal slice seeds (`register_global_enums` registers
+/// every enum into every module), and a method row is keyed under its owner,
+/// so an enum METHOD header edit conservatively rebuilds every module.
 #[cfg(target_os = "linux")]
 #[test]
 fn enum_method_return_type_change_recompiles_the_caller() {
@@ -907,7 +922,7 @@ fn enum_method_return_type_change_recompiles_the_caller() {
         "prov",
         "fn code(self) -> i64:\n        return 7",
         "fn code(self) -> f64:\n        return 7.5",
-        &["cons", "prov"],
+        &["cons", "other", "prov"],
         "consume=7",
         "consume=7",
     );
@@ -1105,4 +1120,24 @@ fn identical_rebuild_reuses_the_entry_module_and_keys_it_by_role_and_interface()
         "an interface change the entry names must rebuild the cached entry object"
     );
     assert_eq!(fixture.object_files("e1").difference(&before).count(), 2);
+}
+
+/// Fable #15607 review, item 3: `y: i64 = B` built as `Pt(x: 1)` in ANOTHER
+/// module printed 1 for `B = 11` on a cold build. The importing module
+/// lowered the default `B` in its own scope, where `B` is an untyped global,
+/// so the stored word went through a tagged-value decode (8 -> 1, 11 -> 1,
+/// 16 -> 2; 12, 13, 100 survived). A default naming a literal `val`/`const`
+/// of the declaring file now takes that literal, exactly as an imported free
+/// function's default does, and a literal edit rebuilds the constructor.
+#[cfg(target_os = "linux")]
+#[test]
+fn imported_struct_field_default_naming_a_literal_global_takes_its_value() {
+    let cons = "use prov.{Pt}\n\nfn consume() -> i64:\n    val p = Pt(x: 1)\n    return p.y\n";
+    for (decl, from, to) in [("val B = 11\n", "val B = 11", "val B = 16"), ("const B: i64 = 8\n", "= 8", "= 16")] {
+        let prov = format!("{decl}\nstruct Pt:\n    x: i64\n    y: i64 = B\n");
+        let before = if decl.contains("11") { "consume=11" } else { "consume=8" };
+        assert_warm_rebuild_matches_cold(&[("prov", prov.as_str()), ("cons", cons), ("other", OTHER)], "prov", from, to, &["cons", "prov"], before, "consume=16");
+    }
+    let class_prov = "val B = 11\n\nclass Pt:\n    x: i64\n    y: i64 = B\n";
+    assert_warm_rebuild_matches_cold(&[("prov", class_prov), ("cons", cons), ("other", OTHER)], "prov", "val B = 11", "val B = 16", &["cons", "prov"], "consume=11", "consume=16");
 }
