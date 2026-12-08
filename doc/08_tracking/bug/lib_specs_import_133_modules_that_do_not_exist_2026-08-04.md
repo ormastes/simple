@@ -303,3 +303,11 @@ No spec edits this pass: nothing left that can be repointed. **Blocked on owner
 decision** (restore the deleted modules from `2cca0bc59c4~1` / `88aac2ffe28~1`
 or delete the 3 specs), plus the re-merge of the set-aside modules. Status
 stays `open`.
+
+
+## Update 2026-12-08 (ARM64 Linux, lane a3-2)
+
+- Re-verified on ARM64 Linux (`thor`, HEAD `4892c7549c3`, seed `f900ca27a8 --mode=interpreter`):
+  - `test/01_unit/lib/math/bignum/bignat_spec.spl` -> `36 total, 36 passed, 0 failed`.
+  - Deleted-module owner-decision specs resolved in commit `d2661bbc004`: `test/01_unit/lib/math/field/fe25519_spec.spl` (`23 total, 23 passed, 0 failed`), `test/01_unit/lib/engine/signal_spec.spl` (`6 total, 6 passed, 0 failed`), `adapter_honesty_spec.spl` deleted.
+- Remaining `@tag:in-development` specs stay `open` pending re-merge of modules set aside in `fcbec1c3b62`/`e9da588ee61`.

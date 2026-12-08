@@ -1,5 +1,7 @@
 # Full-rendering reports credit fixture syntax
 
+- **Status:** OPEN (P3)
+
 The browser-engine Draw-IR oracle from the November 28 sweep compares each typed inventory row with a focused witness and a declaration-free control. Its closure evidence explicitly deferred wiring the shell aggregators. The shell manifest gate still accepted tags and CSS property tokens hidden in comments. The full-rendering report copied the resulting counts into its rendered-feature fields.
 
 On protected commit `56f0bb513fa6fbdb2ff23977f7e6a423f455c3f2`, the manifest checker exited successfully for 55 comment-only scenes and credited 105 HTML tags. The portable contract runs the same checker against genuine fixtures, HTML comments, and text, attribute, and stylesheet-comment decoys. It checks that fixture coverage does not enter the full-rendering report as rendered-feature coverage.
@@ -35,3 +37,11 @@ Remaining (not fixed, feature work):
   wording, and CRLF-tainted evidence values); after = `outcome=OK ... passed=4
   failed=0`. The `_value_of` helper now trims values, which fixes CRLF evidence
   files on Windows.
+
+## Update 2026-12-08 (ARM64 Linux, lane a3-2)
+
+- **Fixed regression:** commit `c6511de8048` ("fix(check): restore +x on html-css manifest traceability gate") had accidentally reverted `scripts/check/check-html-css-rendering-manifest-traceability.shs` to a pre-`012f4283c5a` copy, dropping `FixtureStructure`, `evidence_scope=fixture-structure`, and `as_posix()`. Restored `461c11bc2ce` content with `+x` (`100755`).
+- **Verified post-edit:**
+  - `sh test/01_unit/scripts/html_css_fixture_evidence_contract_test.shs` -> `PASS` (exit 0; was exit 1).
+  - `test/03_system/check/html_css_rendering_manifest_traceability_spec.spl --mode=interpreter` -> `4 total, 4 passed, 0 failed` (was 2 passed, 2 failed).
+- **Remaining:** persisted per-row Draw-IR render-oracle verdict producer (`*_rendered_count=0` by design) and `check-html-css-sspec-traceability.shs` (`evidence-blocked`). Status stays `open`.
