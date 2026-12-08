@@ -59,3 +59,16 @@ Verified on ARM64 Linux (`bin/local/simple` seed `f900ca27a82`, `--mode=interpre
 - `test/01_unit/compiler/lexer_brace_nested_json_literal_spec.spl`: 0/1 PASS (1 failed — reproduces)
 - `test/01_unit/compiler/lexer_brace_json_concat_prevention_spec.spl`: 2/2 PASS
 - Root cause confirmed in both `src/compiler_rust/parser/src/lexer/strings.rs` (`scan_fstring_impl`) and pure-Simple `src/compiler/10.frontend/core/lexer_struct.spl:1192-1199` + `src/compiler/10.frontend/core/string_interpolation_expand.spl:235-272`: `{\` routes as a literal `{` with only a `W-STR-BRACE-001` warning, while trailing `}}` collapses to a single `}`. Kept open awaiting owner decision between ratcheting `W-STR-BRACE-001` to error (blocked on 18,394-site corpus codemod in `string_interp_malformed_brace_warning_to_error_2026-11-09`) vs applying the region rule consistently (requires `src/compiler_rust/` change + seed rebuild).
+
+## 2026-12-08 Pure-Simple Diagnostic Parity (work/goal-fix-p2-strbrace-nonascii-20261208)
+
+- **Fixed silent `{` + escape/quote gap in pure-Simple `CoreLexer`:**
+  - `src/compiler/10.frontend/core/lexer_struct.spl`: `scan_string` now records `W-STR-BRACE-001` warnings into `core_lexer_brace_warnings` (preserved in `CoreTokenSlotState`) when `{` is followed by `\` or `"`/`'` (`la_literal_brace`), instead of silently emitting `{{` without any diagnostic.
+  - `src/compiler/10.frontend/core/string_interpolation_expand.spl` + `src/compiler/10.frontend/_FlatAstBridge/convert_nodes.spl`: drain `core_lexer_brace_warnings_drain()` into `interp_brace_warnings` and reset in `interp_brace_warnings_reset()`.
+- **Verified (`bin/local/simple`, `--mode=interpreter`):**
+  - `test/01_unit/compiler/frontend/lexer_brace_nested_json_diagnostic_spec.spl`: **2/2 PASS** (`"{\"p\":{\"x\":1}}"` records 2 `W-STR-BRACE-001` warnings; `"{{\"p\":{{\"x\":1}}}}"` parses strictly with 0 warnings).
+  - `test/01_unit/compiler/frontend/interp_brace_literal_collision_spec.spl`: **11/11 PASS**
+  - `test/01_unit/compiler/frontend/brace_fastpath_and_unit_exports_spec.spl`: **8/8 PASS**
+  - `test/01_unit/compiler/frontend/string_interp_brace_escape_spec.spl`: **7/7 PASS**
+  - `test/01_unit/compiler/lexer_brace_json_concat_prevention_spec.spl`: **2/2 PASS**
+  - `test/01_unit/compiler/lexer_brace_nested_json_literal_spec.spl` (`@tag:in-development`): **0/1 PASS** (reproduces on Rust seed `bin/local/simple`; remains `open` awaiting owner decision on `W-STR-BRACE-001` vs seed region rule).

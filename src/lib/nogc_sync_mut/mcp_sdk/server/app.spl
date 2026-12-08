@@ -43,16 +43,18 @@ fn app_unwrap_text(opt: text?) -> text:
 
 # --- Low-level JSON field extraction (no index_of match binding) ---
 
-# Find the byte position of needle in haystack by walking characters.
+# Find the byte offset of needle in haystack.
 # Returns -1 if not found.
 fn app_find(haystack: text, needle: text) -> i64:
     if not haystack.contains(needle):
         return -1
-    val nlen = needle.len()
-    val hlen = haystack.len()
+    val nlen = needle.byte_len()
+    val hlen = haystack.byte_len()
+    if nlen == 0:
+        return 0
     var i = 0
     while i <= hlen - nlen:
-        if haystack[i:i + nlen] == needle:
+        if haystack.substring(i, i + nlen) == needle:
             return i
         i = i + 1
     -1
@@ -63,10 +65,10 @@ fn app_extract_after(s: text, search: text) -> text:
     val pos = app_find(s, search)
     if pos < 0:
         return ""
-    s.substring(pos + search.len())
+    s.substring(pos + search.byte_len())
 
-fn _app_is_ws(ch: text) -> bool:
-    ch == " " or ch == "\n" or ch == "\r" or ch == "\t"
+fn _app_is_ws_byte(b: i64) -> bool:
+    b == 32 or b == 10 or b == 13 or b == 9
 
 # Extract a JSON string value for a key: "key":"value" → value (unquoted).
 # Whitespace (space, tab, CR, LF) is allowed around the colon, so a
@@ -78,28 +80,30 @@ fn app_extract_str(msg: text, key: text) -> text:
     val after_key = app_extract_after(msg, "\"" + key + "\"")
     if after_key == "":
         return ""
+    val a_len = after_key.byte_len()
     var p = 0
-    while p < after_key.len() and _app_is_ws(after_key[p:p + 1]):
+    while p < a_len and _app_is_ws_byte(after_key.byte_at(p)):
         p = p + 1
-    if p >= after_key.len() or after_key[p:p + 1] != ":":
+    if p >= a_len or after_key.byte_at(p) != 58:
         return ""
     p = p + 1
-    while p < after_key.len() and _app_is_ws(after_key[p:p + 1]):
+    while p < a_len and _app_is_ws_byte(after_key.byte_at(p)):
         p = p + 1
-    if p >= after_key.len() or after_key[p:p + 1] != "\"":
+    if p >= a_len or after_key.byte_at(p) != 34:
         return ""
     val after = after_key.substring(p + 1)
+    val rest_len = after.byte_len()
     var end = 0
     var escaped = false
-    while end < after.len():
-        val ch = after[end:end + 1]
+    while end < rest_len:
+        val b = after.byte_at(end)
         if escaped:
             escaped = false
             end = end + 1
-        elif ch == "\\":
+        elif b == 92:
             escaped = true
             end = end + 1
-        elif ch == "\"":
+        elif b == 34:
             return after.substring(0, end)
         else:
             end = end + 1
@@ -113,10 +117,11 @@ fn app_extract_id(msg: text) -> text:
     val trimmed = after.trim()
     if trimmed == "":
         return "null"
+    val tlen = trimmed.byte_len()
     var end = 0
-    while end < trimmed.len():
-        val ch = trimmed[end:end + 1]
-        if ch == "," or ch == "}" or ch == "]":
+    while end < tlen:
+        val b = trimmed.byte_at(end)
+        if b == 44 or b == 125 or b == 93:
             return trimmed.substring(0, end).trim()
         end = end + 1
     trimmed.trim()
@@ -130,16 +135,29 @@ fn app_extract_obj(msg: text, key: text) -> text:
     val trimmed = after.trim()
     if not trimmed.starts_with(LB()):
         return ""
+    val tlen = trimmed.byte_len()
     var depth = 0
+    var in_str = false
+    var escaped = false
     var pos = 0
-    while pos < trimmed.len():
-        val ch = trimmed[pos:pos + 1]
-        if ch == LB():
-            depth = depth + 1
-        elif ch == RB():
-            depth = depth - 1
-            if depth == 0:
-                return trimmed.substring(0, pos + 1)
+    while pos < tlen:
+        val b = trimmed.byte_at(pos)
+        if in_str:
+            if escaped:
+                escaped = false
+            elif b == 92:
+                escaped = true
+            elif b == 34:
+                in_str = false
+        else:
+            if b == 34:
+                in_str = true
+            elif b == 123:
+                depth = depth + 1
+            elif b == 125:
+                depth = depth - 1
+                if depth == 0:
+                    return trimmed.substring(0, pos + 1)
         pos = pos + 1
     ""
 
