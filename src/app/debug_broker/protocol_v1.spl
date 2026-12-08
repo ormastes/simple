@@ -1,0 +1,167 @@
+# reason: design fixes i64 cursors/timestamps and text ids in the broker wire contract; specs and sibling items depend on these signatures.
+#![allow(primitive_api)]
+# Debug broker protocol v1: versioned request/reply over DaemonRequest/DaemonResponse.
+# design: doc/05_design/app/debug_session_broker/design.md section 6
+use std.common.debug.contracts_v1.{DebugWireV1}
+use std.common.crypto.sha256.{sha256_text}
+use std.daemon_sdk.types.{DaemonRequest, DaemonResponse}
+use app.debug_broker.state.{SessionRecordV1, record_encode, record_decode}
+
+pub enum BrokerStatusV1:
+    Ok
+    Error
+    OutcomeUnknown
+    StaleStop
+    OwnerLost
+    VersionUnsupported
+
+pub struct BrokerRequestV1:
+    request_id: text
+    op: text
+    daemon: text
+    sid: text
+    incarnation: i64
+    core: text
+    expected_stop_gen: i64
+    after_cursor: i64
+    timeout_ms: i64
+    wire: DebugWireV1
+
+pub struct BrokerReplyV1:
+    request_id: text
+    status: BrokerStatusV1
+    reason: text
+    record: Option<SessionRecordV1>
+    cursor: i64
+    observed_at: i64
+    next_hint: text
+
+pub fn broker_request_v1(request_id: text, op: text, daemon: text, sid: text, incarnation: i64,
+        core: text, expected_stop_gen: i64, after_cursor: i64, timeout_ms: i64,
+        wire: DebugWireV1) -> BrokerRequestV1:
+    BrokerRequestV1(request_id: request_id, op: op, daemon: daemon, sid: sid,
+        incarnation: incarnation, core: core, expected_stop_gen: expected_stop_gen,
+        after_cursor: after_cursor, timeout_ms: timeout_ms, wire: wire)
+
+pub fn broker_reply_v1(request_id: text, status: BrokerStatusV1, reason: text,
+        record: Option<SessionRecordV1>, cursor: i64, observed_at: i64,
+        next_hint: text) -> BrokerReplyV1:
+    BrokerReplyV1(request_id: request_id, status: status, reason: reason, record: record,
+        cursor: cursor, observed_at: observed_at, next_hint: next_hint)
+
+fn protocol_name() -> text:
+    "debug-broker-v1"
+
+pub fn request_encode(r: BrokerRequestV1) -> DaemonRequest:
+    var f: {text: text} = {}
+    f["broker_protocol"] = protocol_name()
+    f["request_id"] = r.request_id
+    f["op"] = r.op
+    f["daemon"] = r.daemon
+    f["session"] = r.sid
+    f["incarnation"] = "{r.incarnation}"
+    f["core"] = r.core
+    f["expected_stop_gen"] = "{r.expected_stop_gen}"
+    f["after_cursor"] = "{r.after_cursor}"
+    f["timeout_ms"] = "{r.timeout_ms}"
+    f["wire_version"] = r.wire.version
+    f["wire_request_id"] = r.wire.request_id
+    f["wire_session_id"] = r.wire.session_id
+    f["wire_operation"] = r.wire.operation
+    f["wire_domain"] = r.wire.domain
+    f["wire_command"] = r.wire.command
+    f["wire_payload_type"] = r.wire.payload_type
+    f["wire_payload"] = r.wire.payload
+    DaemonRequest(id: r.request_id, kind: 0, timestamp: 0, fields: f)
+
+fn field_i64(f: {text: text}, key: text) -> i64:
+    (f[key] ?? "0").to_int() ?? 0
+
+pub fn request_decode(d: DaemonRequest) -> Result<BrokerRequestV1, text>:
+    val f = d.fields
+    val op = f["op"] ?? ""
+    if op == "":
+        return Err("request: missing op")
+    val wire = DebugWireV1(version: f["wire_version"] ?? "", request_id: f["wire_request_id"] ?? "",
+        session_id: f["wire_session_id"] ?? "", operation: f["wire_operation"] ?? "",
+        domain: f["wire_domain"] ?? "", command: f["wire_command"] ?? "",
+        payload_type: f["wire_payload_type"] ?? "", payload: f["wire_payload"] ?? "")
+    Ok(broker_request_v1(f["request_id"] ?? d.id, op, f["daemon"] ?? "", f["session"] ?? "",
+        field_i64(f, "incarnation"), f["core"] ?? "", field_i64(f, "expected_stop_gen"),
+        field_i64(f, "after_cursor"), field_i64(f, "timeout_ms"), wire))
+
+fn is_mutation(op: text) -> bool:
+    op == "resume" or op == "step" or op == "close"
+
+fn incarnation_zero_ok(op: text) -> bool:
+    op == "ping" or op == "list" or op == "launch"
+
+# Err carries the status the owner must answer with.
+pub fn validate_request(d: DaemonRequest) -> Result<BrokerRequestV1, BrokerStatusV1>:
+    if (d.fields["broker_protocol"] ?? "") != protocol_name():
+        return Err(BrokerStatusV1.VersionUnsupported)
+    match request_decode(d):
+        case Err(_): Err(BrokerStatusV1.Error)
+        case Ok(r):
+            if is_mutation(r.op) and r.expected_stop_gen < 0:
+                return Err(BrokerStatusV1.Error)
+            if r.incarnation == 0 and not incarnation_zero_ok(r.op):
+                return Err(BrokerStatusV1.Error)
+            Ok(r)
+
+pub fn payload_digest(r: BrokerRequestV1) -> text:
+    val w = r.wire
+    val canon = "{r.op}|{r.daemon}/{r.sid}|{r.incarnation}|{r.core}|{r.expected_stop_gen}|{w.version}|{w.request_id}|{w.session_id}|{w.operation}|{w.domain}|{w.command}|{w.payload_type}|{w.payload}"
+    sha256_text(canon)
+
+fn status_code(s: BrokerStatusV1) -> i64:
+    match s:
+        case BrokerStatusV1.Ok: 0
+        case BrokerStatusV1.Error: 1
+        case BrokerStatusV1.OutcomeUnknown: 2
+        case BrokerStatusV1.StaleStop: 3
+        case BrokerStatusV1.OwnerLost: 4
+        case BrokerStatusV1.VersionUnsupported: 5
+
+fn status_of(code: i64) -> BrokerStatusV1:
+    match code:
+        case 0: BrokerStatusV1.Ok
+        case 2: BrokerStatusV1.OutcomeUnknown
+        case 3: BrokerStatusV1.StaleStop
+        case 4: BrokerStatusV1.OwnerLost
+        case 5: BrokerStatusV1.VersionUnsupported
+        case _: BrokerStatusV1.Error
+
+pub fn reply_encode(r: BrokerReplyV1) -> DaemonResponse:
+    var f: {text: text} = {}
+    f["reason"] = r.reason
+    f["cursor"] = "{r.cursor}"
+    f["observed_at"] = "{r.observed_at}"
+    f["next_hint"] = r.next_hint
+    match r.record:
+        case Some(rec):
+            val rf = record_encode(rec)
+            for k in rf.keys():
+                f["rec_{k}"] = rf[k] ?? ""
+        case None: ()
+    DaemonResponse(request_id: r.request_id, status: status_code(r.status), timestamp: r.observed_at, fields: f)
+
+pub fn reply_decode(d: DaemonResponse) -> Result<BrokerReplyV1, text>:
+    val f = d.fields
+    var rec: Option<SessionRecordV1> = None
+    if (f["rec_sid"] ?? "") != "":
+        var rf: {text: text} = {}
+        for k in f.keys():
+            if k.starts_with("rec_"):
+                rf[k.substring(4)] = f[k] ?? ""
+        match record_decode(rf):
+            case Err(e): return Err(e)
+            case Ok(r): rec = Some(r)
+    Ok(broker_reply_v1(d.request_id, status_of(d.status), f["reason"] ?? "", rec,
+        field_i64(f, "cursor"), field_i64(f, "observed_at"), f["next_hint"] ?? ""))
+
+# A lost ack on a mutation: outcome unknown under the same request id; never a fresh id.
+pub fn reply_from_spool_timeout(req: BrokerRequestV1) -> BrokerReplyV1:
+    broker_reply_v1(req.request_id, BrokerStatusV1.OutcomeUnknown,
+        "no reply within deadline; request may have been applied", None, 0, 0,
+        "simple debug observe {req.daemon}/{req.sid}")

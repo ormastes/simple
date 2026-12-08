@@ -1,0 +1,91 @@
+# reason: design fixes i64 cursors/timestamps and text ids in the broker wire contract; specs and sibling items depend on these signatures.
+#![allow(primitive_api)]
+# Session selection, mode auto-select, inspect-resource classification (design §5). Pure.
+use app.debug_broker.ids.{qualified_id_grammar_ok}
+
+pub struct SelectionInputV1:
+    explicit_daemon: text
+    qualified_id: text
+    task_daemon: text
+    task_session: text
+    current_daemon: text
+
+pub struct SelectionV1:
+    daemon: text
+    session: text
+
+fn daemon_of_qid(qid: text) -> text:
+    val idx = qid.index_of("/")
+    if idx.is_none():
+        return ""
+    qid.substring(0, idx.unwrap())
+
+pub fn select_session(i: SelectionInputV1) -> Result<SelectionV1, text>:
+    if i.qualified_id != "":
+        val qd = daemon_of_qid(i.qualified_id)
+        if i.explicit_daemon != "" and i.explicit_daemon != qd:
+            return Err("daemon mismatch: --daemon {i.explicit_daemon} vs session {i.qualified_id}")
+        return Ok(SelectionV1(daemon: qd, session: i.qualified_id))
+    if i.task_session != "":
+        val td = daemon_of_qid(i.task_session)
+        if i.explicit_daemon != "" and i.explicit_daemon != td:
+            return Err("daemon mismatch: --daemon {i.explicit_daemon} vs session {i.task_session}")
+        return Ok(SelectionV1(daemon: td, session: i.task_session))
+    if i.explicit_daemon != "":
+        return Ok(SelectionV1(daemon: i.explicit_daemon, session: ""))
+    if i.task_daemon != "":
+        return Ok(SelectionV1(daemon: i.task_daemon, session: ""))
+    Ok(SelectionV1(daemon: i.current_daemon, session: ""))
+
+pub enum DebugModeV1:
+    Background
+    Interactive
+    Ci
+    Script
+
+pub struct ModeInputV1:
+    flag_bg: bool
+    flag_interactive: bool
+    flag_ci: bool
+    env_ci: text
+    agent_ctx: bool
+    stdin_tty: bool
+    stdout_tty: bool
+
+fn env_truthy(v: text) -> bool:
+    val l = v.lower()
+    l == "true" or l == "1"
+
+pub fn select_mode(m: ModeInputV1) -> Result<DebugModeV1, text>:
+    var n = 0
+    if m.flag_bg:
+        n = n + 1
+    if m.flag_interactive:
+        n = n + 1
+    if m.flag_ci:
+        n = n + 1
+    if n > 1:
+        return Err("conflicting mode flags: use only one of --bg, --interactive, --ci")
+    if m.flag_bg:
+        return Ok(DebugModeV1.Background)
+    if m.flag_interactive:
+        return Ok(DebugModeV1.Interactive)
+    if m.flag_ci:
+        return Ok(DebugModeV1.Ci)
+    if env_truthy(m.env_ci):
+        return Ok(DebugModeV1.Ci)
+    if m.agent_ctx:
+        return Ok(DebugModeV1.Background)
+    if m.stdin_tty and m.stdout_tty:
+        return Ok(DebugModeV1.Interactive)
+    Ok(DebugModeV1.Script)
+
+pub enum ResourceKindV1:
+    SessionRef
+    BundlePath
+
+# <daemon>/<sid>: daemon ^[a-z][a-z0-9_-]{0,31}$, sid ^[a-z][0-9]+$ (design §3).
+pub fn classify_inspect_resource(arg: text, force_session: bool, exists_on_disk: bool) -> ResourceKindV1:
+    if force_session or (qualified_id_grammar_ok(arg) and not exists_on_disk):
+        return ResourceKindV1.SessionRef
+    ResourceKindV1.BundlePath

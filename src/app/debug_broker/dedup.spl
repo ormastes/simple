@@ -1,0 +1,48 @@
+# reason: design fixes i64 cursors/timestamps and text ids in the broker wire contract; specs and sibling items depend on these signatures.
+#![allow(primitive_api)]
+# Request-id idempotency ledger and stale-stop check.
+# design: doc/05_design/app/debug_session_broker/design.md section 7
+use app.debug_broker.protocol_v1.{BrokerRequestV1, BrokerReplyV1, BrokerStatusV1, broker_reply_v1, payload_digest}
+use app.debug_broker.state.{SessionRecordV1}
+
+pub struct LedgerEntryV1:
+    request_id: text
+    digest: text
+    reply: BrokerReplyV1
+
+pub struct RequestLedgerV1:
+    entries: [LedgerEntryV1]
+    capacity: i64
+
+pub enum AdmitV1:
+    Fresh
+    Replay(reply: BrokerReplyV1)
+    Conflict(reason: text)
+
+pub fn ledger_new(capacity: i64) -> RequestLedgerV1:
+    RequestLedgerV1(entries: [], capacity: capacity)
+
+pub fn ledger_admit(l: RequestLedgerV1, req: BrokerRequestV1) -> AdmitV1:
+    val digest = payload_digest(req)
+    for e in l.entries:
+        if e.request_id == req.request_id:
+            if e.digest == digest:
+                return AdmitV1.Replay(reply: e.reply)
+            return AdmitV1.Conflict(reason: "request id {req.request_id} reused with a different payload")
+    AdmitV1.Fresh
+
+pub fn ledger_record(l: RequestLedgerV1, req: BrokerRequestV1, reply: BrokerReplyV1) -> RequestLedgerV1:
+    var entries = l.entries
+    entries.push(LedgerEntryV1(request_id: req.request_id, digest: payload_digest(req), reply: reply))
+    while entries.len() > l.capacity:
+        entries = entries[1:]
+    RequestLedgerV1(entries: entries, capacity: l.capacity)
+
+pub fn stale_stop_check(record: SessionRecordV1, expected_stop_gen: i64) -> Option<BrokerReplyV1>:
+    if record.stop_generation == expected_stop_gen:
+        return None
+    val q = "{record.id.daemon.value}/{record.id.sid}"
+    Some(broker_reply_v1("", BrokerStatusV1.StaleStop,
+        "stop generation is {record.stop_generation}, request expected {expected_stop_gen}",
+        Some(record), record.output_cursor, record.last_observed_at,
+        "simple debug inspect {q} --stop {record.stop_generation}"))
