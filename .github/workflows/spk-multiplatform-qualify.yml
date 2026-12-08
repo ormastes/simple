@@ -1,0 +1,570 @@
+name: SPK Multiplatform Qualification
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches:
+      - 'release/**'
+      - main
+    paths:
+      - '.github/workflows/spk-multiplatform-qualify.yml'
+      - 'test/fixtures/spk/**'
+      - 'src/lib/common/spk/**'
+      - 'src/lib/nogc_sync_mut/spk/**'
+      - 'src/app/spk_stub/**'
+      - 'src/app/pkg/pack_spk.spl'
+      - 'src/app/pkg/registry_trust_v2.spl'
+      - 'src/app/pkg/registry_bundle_provider.spl'
+      - 'src/app/pkg/archive_lifecycle.spl'
+      - 'src/compiler_rust/loader/src/package/**'
+      - 'src/compiler_rust/runtime/src/loader/package/**'
+  push:
+    branches:
+      - 'release/**'
+      - main
+    paths:
+      - '.github/workflows/spk-multiplatform-qualify.yml'
+      - 'test/fixtures/spk/**'
+      - 'src/lib/common/spk/**'
+      - 'src/lib/nogc_sync_mut/spk/**'
+      - 'src/app/spk_stub/**'
+      - 'src/app/pkg/pack_spk.spl'
+      - 'src/app/pkg/registry_trust_v2.spl'
+      - 'src/app/pkg/registry_bundle_provider.spl'
+      - 'src/app/pkg/archive_lifecycle.spl'
+      - 'src/compiler_rust/loader/src/package/**'
+      - 'src/compiler_rust/runtime/src/loader/package/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: spk-multiplatform-qualify-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || 'pr' }}
+  cancel-in-progress: true
+
+jobs:
+  rust_spk_parity:
+    name: Rust SPK1 Parity (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Host identity
+        shell: bash
+        run: uname -a
+      - name: Run Rust loader::package tests
+        shell: bash
+        run: cargo test --manifest-path src/compiler_rust/Cargo.toml -p simple-runtime --lib loader::package
+
+  linux_x86_64_native:
+    name: Native SPK Qualification (linux-x86_64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Install host LLVM/clang and timing tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld time
+          uname -a
+      - name: Configure swap
+        run: |
+          sudo swapoff -a || :
+          sudo rm -f /mnt/swapfile /mnt/ladder.swap /ladder.swap
+          root_avail_bytes=$(df -B1 --output=avail / | tail -1 | tr -dc 0-9)
+          avail=$((root_avail_bytes / 1073741824))
+          size=$((avail - 10))
+          [ "$size" -gt 16 ] && size=16
+          if [ "$size" -ge 4 ]; then
+            sudo fallocate -l "${size}G" /ladder.swap
+            sudo chmod 600 /ladder.swap
+            sudo mkswap /ladder.swap
+            sudo swapon /ladder.swap
+          fi
+          free -h
+      - name: Download rc-1.0.0-rc.76 linux-x86_64 runtime
+        id: rc
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/rc/dl" "$RUNNER_TEMP/rc/ext"
+          gh release download rc-1.0.0-rc.76 --repo ormastes/simple \
+            -p "simple-bootstrap-1.0.0-rc.76-linux-x86_64.spk" \
+            -p "simple-bootstrap-1.0.0-rc.76-linux-x86_64.spk.sha256" \
+            -D "$RUNNER_TEMP/rc/dl"
+          (cd "$RUNNER_TEMP/rc/dl" && sha256sum -c simple-bootstrap-1.0.0-rc.76-linux-x86_64.spk.sha256)
+          tar -xzf "$RUNNER_TEMP/rc/dl/simple-bootstrap-1.0.0-rc.76-linux-x86_64.spk" -C "$RUNNER_TEMP/rc/ext"
+          bin=$(find "$RUNNER_TEMP/rc/ext" -type f -name 'simple-runtime' | head -n 1)
+          [ -n "$bin" ] || bin=$(find "$RUNNER_TEMP/rc/ext" -type f -name 'simple' | head -n 1)
+          chmod +x "$bin"
+          "$bin" --version
+          echo "bin=$bin" >> "$GITHUB_OUTPUT"
+      - name: Cache Linux x86_64 native build artifacts
+        uses: actions/cache@v4
+        with:
+          path: build/spk-qualify-cache-linux-x86_64
+          key: spk-qualify-linux-x86_64-${{ hashFiles('src/app/spk_stub/**', 'src/lib/common/spk/**', 'src/lib/nogc_sync_mut/spk/**', 'test/fixtures/spk/**') }}
+          restore-keys: |
+            spk-qualify-linux-x86_64-
+      - name: Build demo_app, spk_stub, qualify_spk_host
+        env:
+          SIMPLE_BUILD_MEMORY_RESERVE_BYTES: "536870912"
+        run: |
+          set -euo pipefail
+          SB="${{ steps.rc.outputs.bin }}"
+          OUT="$RUNNER_TEMP/spk-out"
+          CACHE_DIR="$PWD/build/spk-qualify-cache-linux-x86_64"
+          mkdir -p "$OUT" "$CACHE_DIR"
+          "$SB" native-build --entry-closure --cache-dir "$CACHE_DIR" --source src/app --source src/lib --source src/compiler --source src/os --source test/fixtures/spk \
+            --entry test/fixtures/spk/qualify_spk_host.spl -o "$OUT/qualify_spk_host"
+          "$SB" native-build --entry-closure --cache-dir "$CACHE_DIR" --source src/app --source src/lib --source src/compiler --source src/os --source test/fixtures/spk \
+            --entry src/app/spk_stub/main.spl -o "$OUT/spk_stub"
+          "$SB" native-build --entry-closure --cache-dir "$CACHE_DIR" --source src/app --source src/lib --source src/compiler --source src/os --source test/fixtures/spk \
+            --entry test/fixtures/spk/demo_app.spl -o "$OUT/demo_app"
+      - name: Verify Rust<->Simple golden parity and clean-host SPK workflows
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/spk-out"
+          TEST_DIR="/tmp/spk clean host 테스트"
+          rm -rf "$TEST_DIR"
+          mkdir -p "$OUT/golden" "$OUT/pkg/payload/bin" "$TEST_DIR"
+          SPK_GOLDEN_DIR="$OUT/golden" "$OUT/qualify_spk_host"
+          SPK_GOLDEN_DIR="$OUT/golden" cargo test --manifest-path src/compiler_rust/Cargo.toml -p simple-runtime --lib loader::package
+          "$OUT/qualify_spk_host" --inspect-rust-fixture "$OUT/golden/from_rust.spk"
+
+          printf 'Hello from bundled SPK resource!\n' > "$OUT/greeting.txt"
+          "$OUT/qualify_spk_host" --pack-exec "$OUT/spk_stub" "$OUT/demo_app" "$OUT/greeting.txt" x86_64-unknown-linux-gnu sse2 "$TEST_DIR/demo_app.spk"
+          chmod 0555 "$TEST_DIR/demo_app.spk"
+          (set +e; cd /tmp && env -i PATH=/usr/bin:/bin /usr/bin/time -v "$TEST_DIR/demo_app.spk" hello world; rc=$?; set -e; echo "COLD_EXEC_RC=$rc"; test "$rc" -eq 7)
+          (cd /tmp && env -i PATH=/usr/bin:/bin SPK_PRINT_RESOURCE=assets/greeting.txt /usr/bin/time -v "$TEST_DIR/demo_app.spk")
+
+          cat > "$OUT/pkg/payload/bin/hello.sh" << 'EOF'
+          #!/bin/sh
+          echo "HELLO_FROM_INSTALLED_PKG"
+          EOF
+          chmod 0755 "$OUT/pkg/payload/bin/hello.sh"
+          cat > "$OUT/pkg/plan.sdn" << 'EOF'
+          schema: simple-package-pack-plan/1
+          descriptor:
+              package:
+                  schema: simple-package/1
+                  registry: simple.local
+                  name: @demo/hello
+                  version: 1.0.0
+                  kind: app
+              archive:
+                  format: simple-spk-archive/1
+                  container: tar
+                  compression: gzip
+              artifact:
+                  role: distribution
+              platform:
+                  host: x86_64-unknown-linux-gnu
+                  profile: release
+              compatibility:
+                  package_epoch: 1
+              dependencies: []
+          entries:
+              - path: bin/hello.sh
+                mode: 493
+          EOF
+          "$OUT/qualify_spk_host" --pack-archive "$OUT/pkg/plan.sdn" "$OUT/pkg/payload" x86_64-unknown-linux-gnu "$OUT/pkg/demo-1.0.0.spk"
+          "$OUT/qualify_spk_host" --pack-installer "$OUT/spk_stub" "$OUT/pkg/demo-1.0.0.spk" x86_64-unknown-linux-gnu sse2 "$TEST_DIR/simple_setup"
+          chmod 0555 "$TEST_DIR/simple_setup"
+          "$OUT/qualify_spk_host" --sign-installer-fixture \
+            "$TEST_DIR/simple_setup" "$OUT/pkg/demo-1.0.0.spk" \
+            "$OUT/pkg/installer.manifest.sdn" "$OUT/pkg/installer.trust.sdn" \
+            @demo/hello 1.0.0 x86_64-unknown-linux-gnu distribution bin/hello.sh
+          "$TEST_DIR/simple_setup" --inspect
+          /usr/bin/time -v "$TEST_DIR/simple_setup" --prefix="$TEST_DIR/prefix1" --unattended --detached-manifest="$OUT/pkg/installer.manifest.sdn" --trust-root="$OUT/pkg/installer.trust.sdn" --now=1800000000
+          "$TEST_DIR/prefix1/bin/hello.sh"
+          /usr/bin/time -v "$TEST_DIR/simple_setup" --prefix="$TEST_DIR/prefix1" --unattended --detached-manifest="$OUT/pkg/installer.manifest.sdn" --trust-root="$OUT/pkg/installer.trust.sdn" --now=1800000000 | grep "already_active"
+          "$TEST_DIR/simple_setup" --uninstall --prefix="$TEST_DIR/prefix1" --package=@demo/hello
+          sha512sum "$OUT/demo_app" "$OUT/spk_stub" "$TEST_DIR/demo_app.spk" "$TEST_DIR/simple_setup"
+
+  macos_arm64_native:
+    name: Native SPK Qualification (darwin-arm64 + codesign)
+    runs-on: macos-15
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Bind Homebrew LLVM and Apple SDK
+        run: |
+          set -euo pipefail
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install llvm coreutils
+          llvm_prefix=$(brew --prefix llvm)
+          sdkroot=$(xcrun --sdk macosx --show-sdk-path)
+          macos_target=$(xcrun --sdk macosx --show-sdk-version)
+          echo "LLVM_PREFIX=$llvm_prefix" >> "$GITHUB_ENV"
+          echo "SDKROOT=$sdkroot" >> "$GITHUB_ENV"
+          echo "MACOSX_DEPLOYMENT_TARGET=$macos_target" >> "$GITHUB_ENV"
+          echo "DYLD_LIBRARY_PATH=$llvm_prefix/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+          echo "$llvm_prefix/bin" >> "$GITHUB_PATH"
+          uname -a
+      - name: Download rc-1.0.0-rc.76 darwin-arm64 runtime
+        id: rc
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/rc/dl" "$RUNNER_TEMP/rc/ext"
+          gh release download rc-1.0.0-rc.76 --repo ormastes/simple \
+            -p "simple-bootstrap-1.0.0-rc.76-darwin-arm64.spk" \
+            -p "simple-bootstrap-1.0.0-rc.76-darwin-arm64.spk.sha256" \
+            -D "$RUNNER_TEMP/rc/dl"
+          expected=$(awk '{print $1; exit}' "$RUNNER_TEMP/rc/dl/simple-bootstrap-1.0.0-rc.76-darwin-arm64.spk.sha256")
+          actual=$(shasum -a 256 "$RUNNER_TEMP/rc/dl/simple-bootstrap-1.0.0-rc.76-darwin-arm64.spk" | awk '{print $1}')
+          [ "$expected" = "$actual" ]
+          tar -xzf "$RUNNER_TEMP/rc/dl/simple-bootstrap-1.0.0-rc.76-darwin-arm64.spk" -C "$RUNNER_TEMP/rc/ext"
+          bin=$(find "$RUNNER_TEMP/rc/ext" -type f -name 'simple-runtime' | head -n 1)
+          [ -n "$bin" ] || bin=$(find "$RUNNER_TEMP/rc/ext" -type f -name 'simple' | head -n 1)
+          chmod +x "$bin"
+          "$bin" --version
+          echo "bin=$bin" >> "$GITHUB_OUTPUT"
+      - name: Cache darwin-arm64 native build artifacts
+        uses: actions/cache@v4
+        with:
+          path: build/spk-qualify-cache-darwin-arm64
+          key: spk-qualify-darwin-arm64-${{ hashFiles('src/app/spk_stub/**', 'src/lib/common/spk/**', 'src/lib/nogc_sync_mut/spk/**', 'test/fixtures/spk/**') }}
+          restore-keys: |
+            spk-qualify-darwin-arm64-
+      - name: Build demo_app, spk_stub, qualify_spk_host (macOS arm64)
+        env:
+          SIMPLE_BUILD_MEMORY_RESERVE_BYTES: "536870912"
+        run: |
+          set -euo pipefail
+          SB="${{ steps.rc.outputs.bin }}"
+          OUT="$RUNNER_TEMP/spk-out"
+          CACHE_DIR="$PWD/build/spk-qualify-cache-darwin-arm64"
+          mkdir -p "$OUT" "$CACHE_DIR"
+          "$SB" native-build --entry-closure --cache-dir "$CACHE_DIR" --source src/app --source src/lib --source src/compiler --source src/os --source test/fixtures/spk \
+            --entry test/fixtures/spk/qualify_spk_host.spl -o "$OUT/qualify_spk_host"
+          "$SB" native-build --entry-closure --cache-dir "$CACHE_DIR" --source src/app --source src/lib --source src/compiler --source src/os --source test/fixtures/spk \
+            --entry src/app/spk_stub/main.spl -o "$OUT/spk_stub"
+          "$SB" native-build --entry-closure --cache-dir "$CACHE_DIR" --source src/app --source src/lib --source src/compiler --source src/os --source test/fixtures/spk \
+            --entry test/fixtures/spk/demo_app.spl -o "$OUT/demo_app"
+      - name: Verify Rust<->Simple golden, native launch, codesign tail, and installer
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/spk-out"
+          TEST_DIR="/tmp/spk clean host 테스트"
+          rm -rf "$TEST_DIR"
+          mkdir -p "$OUT/golden" "$OUT/pkg/payload/bin" "$TEST_DIR"
+          SPK_GOLDEN_DIR="$OUT/golden" "$OUT/qualify_spk_host"
+          SPK_GOLDEN_DIR="$OUT/golden" cargo test --manifest-path src/compiler_rust/Cargo.toml -p simple-runtime --lib loader::package
+          "$OUT/qualify_spk_host" --inspect-rust-fixture "$OUT/golden/from_rust.spk"
+
+          printf 'Hello from bundled SPK resource!\n' > "$OUT/greeting.txt"
+          "$OUT/qualify_spk_host" --pack-exec "$OUT/spk_stub" "$OUT/demo_app" "$OUT/greeting.txt" aarch64-apple-darwin neon "$TEST_DIR/demo_app.spk"
+          chmod 0555 "$TEST_DIR/demo_app.spk"
+          echo "UNSIGNED_EXEC_BYTES=$(stat -f%z "$TEST_DIR/demo_app.spk")"
+          set +e
+          (cd /tmp && env -i PATH=/usr/bin:/bin "$TEST_DIR/demo_app.spk" hello world)
+          unsigned_rc=$?
+          set -e
+          echo "UNSIGNED_COLD_EXEC_RC=$unsigned_rc"
+          if [ "$unsigned_rc" -eq 7 ]; then
+            (cd /tmp && env -i PATH=/usr/bin:/bin SPK_PRINT_RESOURCE=assets/greeting.txt "$TEST_DIR/demo_app.spk")
+          fi
+
+          cp "$TEST_DIR/demo_app.spk" "$TEST_DIR/demo_app_signed.spk"
+          chmod 0755 "$TEST_DIR/demo_app_signed.spk"
+          codesign --force --sign - "$TEST_DIR/demo_app_signed.spk"
+          echo "SIGNED_EXEC_BYTES=$(stat -f%z "$TEST_DIR/demo_app_signed.spk")"
+          codesign --verify --verbose=2 "$TEST_DIR/demo_app_signed.spk"
+          "$OUT/qualify_spk_host" --verify-signed-tail "$TEST_DIR/demo_app_signed.spk"
+          set +e
+          (cd /tmp && env -i PATH=/usr/bin:/bin "$TEST_DIR/demo_app_signed.spk" signed ok)
+          signed_rc=$?
+          set -e
+          echo "SIGNED_COLD_EXEC_RC=$signed_rc"
+          test "$signed_rc" -eq 7
+          (cd /tmp && env -i PATH=/usr/bin:/bin SPK_PRINT_RESOURCE=assets/greeting.txt "$TEST_DIR/demo_app_signed.spk")
+
+          cat > "$OUT/pkg/payload/bin/hello.sh" << 'EOF'
+          #!/bin/sh
+          echo "HELLO_FROM_INSTALLED_PKG"
+          EOF
+          chmod 0755 "$OUT/pkg/payload/bin/hello.sh"
+          cat > "$OUT/pkg/plan.sdn" << 'EOF'
+          schema: simple-package-pack-plan/1
+          descriptor:
+              package:
+                  schema: simple-package/1
+                  registry: simple.local
+                  name: @demo/hello
+                  version: 1.0.0
+                  kind: app
+              archive:
+                  format: simple-spk-archive/1
+                  container: tar
+                  compression: gzip
+              artifact:
+                  role: distribution
+              platform:
+                  host: aarch64-apple-darwin
+                  profile: release
+              compatibility:
+                  package_epoch: 1
+              dependencies: []
+          entries:
+              - path: bin/hello.sh
+                mode: 493
+          EOF
+          "$OUT/qualify_spk_host" --pack-archive "$OUT/pkg/plan.sdn" "$OUT/pkg/payload" aarch64-apple-darwin "$OUT/pkg/demo-1.0.0.spk"
+          "$OUT/qualify_spk_host" --pack-installer "$OUT/spk_stub" "$OUT/pkg/demo-1.0.0.spk" aarch64-apple-darwin neon "$TEST_DIR/simple_setup"
+          chmod 0755 "$TEST_DIR/simple_setup"
+          echo "UNSIGNED_SETUP_BYTES=$(stat -f%z "$TEST_DIR/simple_setup")"
+          set +e
+          "$TEST_DIR/simple_setup" --inspect
+          setup_unsigned_rc=$?
+          set -e
+          echo "UNSIGNED_SETUP_INSPECT_RC=$setup_unsigned_rc"
+          codesign --force --sign - "$TEST_DIR/simple_setup"
+          echo "SIGNED_SETUP_BYTES=$(stat -f%z "$TEST_DIR/simple_setup")"
+          codesign --verify --verbose=2 "$TEST_DIR/simple_setup"
+          "$OUT/qualify_spk_host" --verify-signed-tail "$TEST_DIR/simple_setup"
+          chmod 0555 "$TEST_DIR/simple_setup"
+          "$OUT/qualify_spk_host" --sign-installer-fixture \
+            "$TEST_DIR/simple_setup" "$OUT/pkg/demo-1.0.0.spk" \
+            "$OUT/pkg/installer.manifest.sdn" "$OUT/pkg/installer.trust.sdn" \
+            @demo/hello 1.0.0 aarch64-apple-darwin distribution bin/hello.sh
+          "$TEST_DIR/simple_setup" --inspect
+          "$TEST_DIR/simple_setup" --prefix="$TEST_DIR/prefix1" --unattended --detached-manifest="$OUT/pkg/installer.manifest.sdn" --trust-root="$OUT/pkg/installer.trust.sdn" --now=1800000000
+          "$TEST_DIR/prefix1/bin/hello.sh"
+          "$TEST_DIR/simple_setup" --prefix="$TEST_DIR/prefix1" --unattended --detached-manifest="$OUT/pkg/installer.manifest.sdn" --trust-root="$OUT/pkg/installer.trust.sdn" --now=1800000000 | grep "already_active"
+          "$TEST_DIR/simple_setup" --uninstall --prefix="$TEST_DIR/prefix1" --package=@demo/hello
+          shasum -a 512 "$OUT/demo_app" "$OUT/spk_stub" "$TEST_DIR/demo_app.spk" "$TEST_DIR/demo_app_signed.spk" "$TEST_DIR/simple_setup"
+
+  windows_x86_64_native:
+    name: Native SPK Qualification (windows-x86_64-msvc + Authenticode)
+    runs-on: windows-2025
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Cache LLVM 23.1.1 (windows-x86_64-msvc)
+        id: llvm_cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}\.toolchains\llvm-23.1.1
+          key: llvm-${{ runner.os }}-${{ runner.arch }}-23.1.1-c8a12d754b5050c5668b56a5425c806792d46c70f7244b1216046164aa4b6462
+      - name: Install LLVM 23.1.1 (windows-x86_64-msvc)
+        if: steps.llvm_cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $llvmRoot = Join-Path $env:GITHUB_WORKSPACE '.toolchains\llvm-23.1.1'
+          $archive = Join-Path $env:RUNNER_TEMP 'clang+llvm-23.1.1-x86_64-pc-windows-msvc.tar.zst'
+          $staging = Join-Path $env:RUNNER_TEMP 'simple-llvm-23.1.1-extract'
+          $uri = 'https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.1/clang%2Bllvm-23.1.1-x86_64-pc-windows-msvc.tar.zst'
+          $ProgressPreference = 'SilentlyContinue'
+          Invoke-WebRequest -Uri $uri -OutFile $archive
+          $actualHash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualHash -ne 'c8a12d754b5050c5668b56a5425c806792d46c70f7244b1216046164aa4b6462') { throw "SHA mismatch" }
+          New-Item -ItemType Directory -Force -Path $staging | Out-Null
+          & 7z x $archive "-o$staging" -y | Out-Null
+          $tar = Join-Path $staging 'clang+llvm-23.1.1-x86_64-pc-windows-msvc.tar'
+          & 7z x $tar "-o$staging" -y | Out-Null
+          $sourceRoot = Join-Path $staging 'clang+llvm-23.1.1-x86_64-pc-windows-msvc'
+          New-Item -ItemType Directory -Force -Path (Split-Path -Parent $llvmRoot) | Out-Null
+          if (Test-Path -LiteralPath $llvmRoot) { Remove-Item -Recurse -Force -LiteralPath $llvmRoot }
+          Move-Item -LiteralPath $sourceRoot -Destination $llvmRoot
+      - name: Setup MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+      - name: Bind MSVC LLVM 23.1.1 toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $llvmRoot = Join-Path $env:GITHUB_WORKSPACE '.toolchains\llvm-23.1.1'
+          $binDir = Join-Path $llvmRoot 'bin'
+          $binDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "SIMPLE_LLVM_WIN_ROOT_23=$llvmRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SIMPLE_LLVM_ROOT=$llvmRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SIMPLE_LLVM_PATH=$binDir\LLVM-C.dll" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CC=$binDir\clang-cl.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "LD=$binDir\lld-link.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SIMPLE_WINDOWS_ABI=msvc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SIMPLE_LINKER_FLAVOR=msvc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "MSYS2_ENV_CONV_EXCL=CL=" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Run Rust SPK1 Parity (windows-2025 clang-cl)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo test --manifest-path src/compiler_rust/Cargo.toml -p simple-runtime --lib loader::package
+          if ($LASTEXITCODE -ne 0) { throw "windows rust loader::package failed" }
+      - name: Hide Git link.exe & materialize Windows symlinks
+        run: |
+          if [ -f /usr/bin/link ]; then mv /usr/bin/link /usr/bin/link.bak; fi
+          if [ -f scripts/setup/materialize-symlinks-windows.shs ]; then
+            mkdir -p build/spk-win-evidence
+            bash scripts/setup/materialize-symlinks-windows.shs \
+              --allow-receipt-root "$PWD/build/spk-win-evidence" \
+              --receipt "$PWD/build/spk-win-evidence/symlinks.sdn" "$PWD"
+          fi
+      - name: Download rc-1.0.0-rc.75 windows-x86_64-msvc runtime
+        id: rc
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          rc_dir="$(cygpath -u "$RUNNER_TEMP")/simple-rc"
+          mkdir -p "$rc_dir/dl" "$rc_dir/ext"
+          gh release download rc-1.0.0-rc.75 --repo ormastes/simple \
+            -p "simple-bootstrap-1.0.0-rc.75-x86_64-pc-windows-msvc.spk" \
+            -p "simple-bootstrap-1.0.0-rc.75-x86_64-pc-windows-msvc.spk.sha256" \
+            -D "$rc_dir/dl"
+          (cd "$rc_dir/dl" && sha256sum -c simple-bootstrap-1.0.0-rc.75-x86_64-pc-windows-msvc.spk.sha256)
+          tar -xzf "$rc_dir/dl/simple-bootstrap-1.0.0-rc.75-x86_64-pc-windows-msvc.spk" -C "$rc_dir/ext"
+          bin=$(find "$rc_dir/ext" -type f -name 'simple.exe' | head -n 1)
+          "$bin" --version
+          win_bin=$(cygpath -w "$bin")
+          echo "bin=$win_bin" >> "$GITHUB_OUTPUT"
+      - name: Cache windows-x86_64-msvc native build artifacts
+        uses: actions/cache@v4
+        with:
+          path: build\spk-qualify-cache-windows-x86_64
+          key: spk-qualify-windows-x86_64-${{ hashFiles('src/app/spk_stub/**', 'src/lib/common/spk/**', 'src/lib/nogc_sync_mut/spk/**', 'test/fixtures/spk/**') }}
+          restore-keys: |
+            spk-qualify-windows-x86_64-
+      - name: Build & verify Windows PE SPK binaries, Authenticode trailer, and setup
+        shell: pwsh
+        env:
+          SIMPLE_FILE_WORKERS: "0"
+          SIMPLE_HIR_SHARDING: "0"
+          SIMPLE_MIR_SHARDING: "0"
+          SIMPLE_NATIVE_ARENA_DECLS: "1"
+          SIMPLE_STAGE3_STREAMING_SURFACES: "1"
+          SIMPLE_MIR_SHARD_WORKER_KB: "4194304"
+          SIMPLE_SHARD_MEM_CLAMP: "1"
+          SIMPLE_BUILD_MEMORY_RESERVE_BYTES: "536870912"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sb = "${{ steps.rc.outputs.bin }}"
+          $out = Join-Path $env:RUNNER_TEMP 'spk-out'
+          $testDir = Join-Path $env:RUNNER_TEMP 'spk clean host win'
+          $cacheDir = Join-Path $env:GITHUB_WORKSPACE 'build\spk-qualify-cache-windows-x86_64'
+          New-Item -ItemType Directory -Force -Path $out, (Join-Path $out 'golden'), (Join-Path $out 'pkg\payload\bin'), $testDir, $cacheDir | Out-Null
+
+          & $sb native-build --threads 2 --entry-closure --cache-dir $cacheDir --source src/app --source src/lib --source src/compiler --source src/os --source test/fixtures/spk --entry test/fixtures/spk/qualify_spk_host.spl -o (Join-Path $out 'qualify_spk_host.exe')
+          if ($LASTEXITCODE -ne 0) { throw "qualify_spk_host build failed" }
+          & $sb native-build --threads 2 --entry-closure --cache-dir $cacheDir --source src/app --source src/lib --source src/compiler --source src/os --source test/fixtures/spk --entry src/app/spk_stub/main.spl -o (Join-Path $out 'spk_stub.exe')
+          if ($LASTEXITCODE -ne 0) { throw "spk_stub build failed" }
+          & $sb native-build --threads 2 --entry-closure --cache-dir $cacheDir --source src/app --source src/lib --source src/compiler --source src/os --source test/fixtures/spk --entry test/fixtures/spk/demo_app.spl -o (Join-Path $out 'demo_app.exe')
+          if ($LASTEXITCODE -ne 0) { throw "demo_app build failed" }
+
+          $qual = Join-Path $out 'qualify_spk_host.exe'
+          $golden = Join-Path $out 'golden'
+          $env:SPK_GOLDEN_DIR = $golden
+          & $qual
+          if ($LASTEXITCODE -ne 0) { throw "qualify_spk_host core failed" }
+          cargo test --manifest-path src/compiler_rust/Cargo.toml -p simple-runtime --lib loader::package
+          if ($LASTEXITCODE -ne 0) { throw "rust loader::package failed" }
+          & $qual --inspect-rust-fixture (Join-Path $golden 'from_rust.spk')
+          if ($LASTEXITCODE -ne 0) { throw "inspect-rust-fixture failed" }
+
+          [IO.File]::WriteAllText((Join-Path $out 'greeting.txt'), "Hello from bundled SPK resource!`n")
+          $execSpk = Join-Path $testDir 'demo_app_spk.exe'
+          & $qual --pack-exec (Join-Path $out 'spk_stub.exe') (Join-Path $out 'demo_app.exe') (Join-Path $out 'greeting.txt') x86_64-pc-windows-msvc sse2 $execSpk
+          if ($LASTEXITCODE -ne 0) { throw "pack-exec failed" }
+
+          & $execSpk hello world
+          if ($LASTEXITCODE -ne 7) { throw "demo_app_spk.exe expected rc=7 got $LASTEXITCODE" }
+          $env:SPK_PRINT_RESOURCE = 'assets/greeting.txt'
+          & $execSpk
+          if ($LASTEXITCODE -ne 0) { throw "resource read failed" }
+          Remove-Item Env:SPK_PRINT_RESOURCE -ErrorAction SilentlyContinue
+
+          # Authenticode PE signature + format-aware trailer verification
+          $signedExe = Join-Path $testDir 'demo_app_signed.exe'
+          Copy-Item $execSpk $signedExe
+          Write-Host "UNSIGNED_PE_BYTES=$((Get-Item $execSpk).Length)"
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=SimpleSPKTest' -CertStoreLocation 'Cert:\CurrentUser\My'
+          $sigRes = Set-AuthenticodeSignature -FilePath $signedExe -Certificate $cert
+          Write-Host "AUTHENTICODE_STATUS=$($sigRes.Status) SIGNED_PE_BYTES=$((Get-Item $signedExe).Length)"
+          & $qual --verify-signed-tail $signedExe
+          if ($LASTEXITCODE -ne 0) { throw "verify-signed-tail failed" }
+          & $signedExe signed win
+          if ($LASTEXITCODE -ne 7) { throw "signed PE SPK expected rc=7 got $LASTEXITCODE" }
+
+          $winCmd = "@echo off`r`necho HELLO_FROM_INSTALLED_PKG`r`n"
+          [IO.File]::WriteAllText((Join-Path $out 'pkg\payload\bin\hello.cmd'), $winCmd)
+          $plan = @"
+          schema: simple-package-pack-plan/1
+          descriptor:
+              package:
+                  schema: simple-package/1
+                  registry: simple.local
+                  name: @demo/hello
+                  version: 1.0.0
+                  kind: app
+              archive:
+                  format: simple-spk-archive/1
+                  container: tar
+                  compression: gzip
+              artifact:
+                  role: distribution
+              platform:
+                  host: x86_64-pc-windows-msvc
+                  profile: release
+              compatibility:
+                  package_epoch: 1
+              dependencies: []
+          entries:
+              - path: bin/hello.cmd
+                mode: 493
+          "@
+          [IO.File]::WriteAllText((Join-Path $out 'pkg\plan.sdn'), $plan)
+          $pkgArc = Join-Path $out 'pkg\demo-1.0.0.spk'
+          & $qual --pack-archive (Join-Path $out 'pkg\plan.sdn') (Join-Path $out 'pkg\payload') x86_64-pc-windows-msvc $pkgArc
+          if ($LASTEXITCODE -ne 0) { throw "pack-archive failed" }
+          $setupExe = Join-Path $testDir 'simple_setup.exe'
+          & $qual --pack-installer (Join-Path $out 'spk_stub.exe') $pkgArc x86_64-pc-windows-msvc sse2 $setupExe
+          if ($LASTEXITCODE -ne 0) { throw "pack-installer failed" }
+          $man = Join-Path $out 'pkg\installer.manifest.sdn'
+          $trust = Join-Path $out 'pkg\installer.trust.sdn'
+          & $qual --sign-installer-fixture $setupExe $pkgArc $man $trust '@demo/hello' '1.0.0' 'x86_64-pc-windows-msvc' 'distribution' 'bin/hello.cmd'
+          if ($LASTEXITCODE -ne 0) { throw "sign-installer-fixture failed" }
+          & $setupExe --inspect
+          if ($LASTEXITCODE -ne 0) { throw "setup inspect failed" }
+          $pfx = Join-Path $testDir 'prefix1'
+          & $setupExe "--prefix=$pfx" --unattended "--detached-manifest=$man" "--trust-root=$trust" --now=1800000000
+          if ($LASTEXITCODE -ne 0) { throw "setup install failed" }
+          if (-not (Test-Path (Join-Path $pfx 'store\demo_hello\active.sdn'))) { throw "active.sdn missing" }
+          & $setupExe --uninstall "--prefix=$pfx" --package=@demo/hello
+          if ($LASTEXITCODE -ne 0) { throw "setup uninstall failed" }
+          Get-FileHash -Algorithm SHA512 (Join-Path $out 'demo_app.exe'), (Join-Path $out 'spk_stub.exe'), $execSpk, $signedExe, $setupExe | Format-List
+
+  freebsd_x86_64_vm:
+    name: FreeBSD 14.2 x86_64 VM Parity
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Run FreeBSD x86_64 SPK1 tests inside VM
+        uses: vmactions/freebsd-vm@v1
+        with:
+          release: '14.2'
+          usesh: true
+          mem: 4G
+          run: |
+            uname -a
+            pkg install -y rust
+            cargo test --manifest-path src/compiler_rust/Cargo.toml -p simple-runtime --lib loader::package
