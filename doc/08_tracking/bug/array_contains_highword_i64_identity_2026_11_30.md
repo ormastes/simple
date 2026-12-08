@@ -1,7 +1,7 @@
 # Array.contains rejects exact highword i64 values retained by typed equality
 
 - **ID:** `array_contains_highword_i64_identity_2026_11_30`
-- **Status:** FIX-IMPLEMENTED-VERIFICATION-PENDING (P2)
+- **Status:** wait-verify (P2) — 2026-12-08 ARM64: interpreter repro/prevention specs PASS; seed rebuild + JIT verification pending. Previously: FIX-IMPLEMENTED-VERIFICATION-PENDING (P2)
 - **Severity:** P2
 - **Filed:** 2026-11-30
 - **Updated:** 2026-11-30

@@ -1,6 +1,6 @@
 # ANY-typed slots hold RAW untagged scalars (JIT) — 2026-08-05
 
-Status: OPEN (P2)
+Status: wait-verify (P2) — 2026-12-08 ARM64: `any_runtime_value_consumer_spec.spl` 12/12 PASS (`--mode=interpreter`); native/JIT Stage-2+ admission pending. Previously: OPEN (P2)
 Status re-verified 2026-08-17 by source inspection (triage shard 00).
 (commit `688e40ff147243f2de8118ef071ccf96ce8e17ca`, confirmed on
 `origin/main`) — see "Pure-Simple parity gap — storage side FIXED" below.
