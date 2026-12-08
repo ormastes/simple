@@ -20,6 +20,7 @@ anyone closing WP-16 of the universal software infrastructure plan.
 | one reversal | a second reversal of the same original is denied |
 | upgrade | a store whose entry lives only in legacy `gl_lines` reads 1000/1000 after `gl_setup` (run twice), keeps `posted_by`, and refuses re-posting that id |
 | resumable fold | a fold interrupted after line 1 copies only the missing line, then marks; an unbalanced legacy entry fails verification, no marker, gl_lines kept |
+| fold collision | a legacy entry whose id already carries different journal rows (an operational order, or a mismatched prefix) is refused: setup false, no marker, gl_lines kept, nothing appended |
 | zero pair | an all-voided restaurant bill closes at 0 and a zero-price sale is accepted, both writing no journal row |
 
 ## Operator workflow
@@ -357,4 +358,46 @@ describe "business journal — upgrade and zero-amount compatibility":
         assert_false(gl_setup(store))
         assert_false(store_migration_applied(store, "gl_004_fold_gl_lines"))
         expect(store_rows(store, "gl_lines", "id, tenant_id, entry_id, account, debit_cents, credit_cents, posted_by").len()).to_equal(2)  # oracle: both seeded legacy rows survive
+        store_close(store)
+
+    it "refuses a legacy fold whose entry id collides with an operational order and keeps gl_lines":
+        # @req REQ-WP16-011
+        val store = legacy_store("collision")
+
+        step("Seed a legacy manual entry order-1 and an operational sale pair under the same id")
+        legacy_line(store, "order-1", "office_expense", "1000", "0")
+        legacy_line(store, "order-1", "cash", "0", "1000")
+        store_migrate(store, "gl_002_journal",
+            "CREATE TABLE IF NOT EXISTS journal (id INTEGER PRIMARY KEY, tenant_id TEXT, order_id TEXT, account TEXT, side TEXT, amount_cents TEXT)")
+        store_insert_row(store, "INSERT INTO journal (tenant_id, order_id, account, side, amount_cents) VALUES (?, ?, ?, ?, ?)",
+            ["tenant-a", "order-1", "cash", "debit", "250"])
+        store_insert_row(store, "INSERT INTO journal (tenant_id, order_id, account, side, amount_cents) VALUES (?, ?, ?, ?, ?)",
+            ["tenant-a", "order-1", "sales_revenue", "credit", "250"])
+
+        # @capture(statistics): setup result, fold marker, surviving legacy rows and journal rows
+        step("Run the GL setup: the journal rows are not the legacy lines, so nothing is skipped, marked or dropped")
+        assert_false(gl_setup(store))
+        assert_false(store_migration_applied(store, "gl_004_fold_gl_lines"))
+        expect(store_rows(store, "gl_lines", "id, tenant_id, entry_id, account, debit_cents, credit_cents, posted_by").len()).to_equal(2)  # oracle: both seeded legacy lines survive
+        expect(journal_row_count(store)).to_equal(2)  # oracle: only the 2 operational rows; no legacy line appended
+        store_close(store)
+
+    it "refuses a resumed legacy fold whose journal prefix differs from the legacy lines":
+        # @req REQ-WP16-011
+        val store = legacy_store("prefix_mismatch")
+
+        step("Seed legacy je-3 (expense debit, cash credit) and a journal whose only je-3 row is a cash debit")
+        legacy_line(store, "je-3", "office_expense", "1000", "0")
+        legacy_line(store, "je-3", "cash", "0", "1000")
+        store_migrate(store, "gl_002_journal",
+            "CREATE TABLE IF NOT EXISTS journal (id INTEGER PRIMARY KEY, tenant_id TEXT, order_id TEXT, account TEXT, side TEXT, amount_cents TEXT)")
+        store_insert_row(store, "INSERT INTO journal (tenant_id, order_id, account, side, amount_cents) VALUES (?, ?, ?, ?, ?)",
+            ["tenant-a", "je-3", "cash", "debit", "1000"])
+
+        # @capture(statistics): setup result, fold marker, surviving legacy rows and journal rows
+        step("Run the GL setup: the prefix does not match line 1, so the tail is not appended and nothing is marked")
+        assert_false(gl_setup(store))
+        assert_false(store_migration_applied(store, "gl_004_fold_gl_lines"))
+        expect(store_rows(store, "gl_lines", "id, tenant_id, entry_id, account, debit_cents, credit_cents, posted_by").len()).to_equal(2)  # oracle: both seeded legacy lines survive
+        expect(journal_row_count(store)).to_equal(1)  # oracle: the single pre-existing row; no tail appended
         store_close(store)
