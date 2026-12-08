@@ -1,0 +1,79 @@
+# Direct native diagnostic of frozen plan/persisted TestDB ingestion.
+use std.database.test_extended.database.{TestDatabaseExtended}
+use std.database.test_extended.{TestRunCount}
+use std.nogc_sync_mut.test_runner.test_db_compat.{RunnerTestDb}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_exists, file_remove}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove}
+use std.common.traceability.case_events.{TraceCaseEvent}
+use std.common.traceability.run_plan.{TraceRunPlan, TracePlannedCase}
+use std.common.traceability.test_query.{TestLevel, TestPlannedCaseId, TestPlannedCaseIdentity, TestAttemptIdentity, TestAttemptOrdinal, TestQueryStatus, TestQualification, TestEvidenceProvenance}
+use app.test_runner_new.test_query_cli.{TestDbFilePath, open_test_db_read_only}
+use app.traceability.query_evidence_testdb_v1.{trace_testdb_observations_v1}
+
+fn _exercise(path: text) -> i64:
+    var owner = RunnerTestDb(db: TestDatabaseExtended.create(path), current_run_id: "")
+    val run_id = owner.start_run()
+    val plan = TraceRunPlan(run_id: run_id, subject_id: "snapshot:one", configuration_id: "cfg", expectation_id: "exp", binary_id: "bin",
+        cases: [TracePlannedCase(case_id: "case-adds", test_path: "test/a_spec.spl", case_name: "adds", test_definition_id: "def-adds", lane_id: "lane"),
+            TracePlannedCase(case_id: "case-pending", test_path: "test/a_spec.spl", case_name: "pending", test_definition_id: "def-pending", lane_id: "lane")])
+    if owner.db.record_trace_run_plan(plan).is_err():
+        print "FAIL record frozen plan"
+        return 1
+    if owner.db.record_trace_case_events(run_id, "test/a_spec.spl", [TraceCaseEvent("adds", "started", "not_finished"), TraceCaseEvent("adds", "finished", "passed")]).is_err():
+        print "FAIL record case attempt"
+        return 2
+    owner.complete_run(run_id, TestRunCount(value: 1), TestRunCount(value: 1), TestRunCount(value: 0), TestRunCount(value: 0))
+    if owner.save().is_err():
+        print "FAIL persist TestDB"
+        return 3
+    val reader = match open_test_db_read_only(TestDbFilePath(value: path)):
+        case Ok(found): found
+        case Err(error):
+            print "FAIL read TestDB: {error.detail}"
+            return 4
+    val observations = match trace_testdb_observations_v1(reader):
+        case Ok(found): found
+        case Err(error):
+            print "FAIL query TestDB: {error.detail}"
+            return 5
+    if observations.len() != 2:
+        print "FAIL expected both frozen cases"
+        return 6
+    var pending = 0
+    var passed = 0
+    for obs in observations:
+        if obs.snapshot.value != "snapshot:one" or obs.run_order.value != 0 or obs.row.run_id.value != run_id or obs.row.case_key.path.value != "test/a_spec.spl" or obs.row.level != TestLevel.Other or obs.row.provenance != TestEvidenceProvenance.UnverifiedFrameworkObservation:
+            print "FAIL observation identity"
+            return 7
+        if obs.row.case_key.name.value == "pending":
+            pending = pending + 1
+            if obs.row.planned_case != TestPlannedCaseIdentity.Recorded(id: TestPlannedCaseId(value: "case-pending")) or obs.row.attempt != TestAttemptIdentity.Missing or obs.row.status != TestQueryStatus.Pending or obs.row.qualification != TestQualification.NotPass:
+                print "FAIL pending case identity or outcome"
+                return 8
+        elif obs.row.case_key.name.value == "adds":
+            passed = passed + 1
+            if obs.row.planned_case != TestPlannedCaseIdentity.Recorded(id: TestPlannedCaseId(value: "case-adds")) or obs.row.attempt != TestAttemptIdentity.StreamOrder(ordinal: TestAttemptOrdinal(value: 0)) or obs.row.status != TestQueryStatus.Passed or obs.row.qualification != TestQualification.Pass:
+                print "FAIL real attempt identity or outcome"
+                return 9
+    if pending != 1 or passed != 1:
+        print "FAIL exact case population"
+        return 10
+    0
+
+fn main() -> i64:
+    val scratch = match secure_temp_dir(".", "simple-planned-case-testdb-"):
+        case Ok(path): path
+        case Err(reason):
+            print "FAIL scratch: {reason}"
+            return 11
+    val path = scratch + "/testdb.sdn"
+    val result = _exercise(path)
+    if file_exists(path) and not file_remove(path):
+        print "FAIL remove fixture-owned TestDB"
+        return 12
+    if not dir_remove(scratch, false):
+        print "FAIL remove empty scratch directory"
+        return 13
+    if result == 0:
+        print "PASS persisted TestDB frozen case and absent attempt identity"
+    result
