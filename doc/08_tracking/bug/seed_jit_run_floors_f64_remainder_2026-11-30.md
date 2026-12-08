@@ -57,3 +57,8 @@ adds the user-visible consequence and the per-mode measurements.
 Lower f64 `%` in the seed Cranelift/JIT path as truncated (`fmod`), matching
 the interpreter and LLVM, once the owner settles the sign rule. Then add a
 spec that runs the JIT tier and asserts `rem_of(-17.0, 5.0) == -2.0`.
+
+
+## 2026-12-08 — ARM64 Linux P3 audit (a3-6)
+
+- Live-reproduced on ARM64 Linux (`bin/local/simple run`): `rem_of(-17.0, 5.0)` prints `REM=3.0` (floored). `test/01_unit/lib/nogc_sync_mut/js/engine/js_arith_sort_spec.spl` timed out at 50s (`rc=124`) under `--mode=interpreter`. Seed JIT `f64 %` lowering remains unfixed; stays `open`.

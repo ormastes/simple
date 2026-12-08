@@ -550,3 +550,8 @@ Verification: `cargo +stable-x86_64-pc-windows-gnu test -p simple-compiler --lib
 gives `test result: ok. 6 passed; 0 failed`. The sabotage run was not repeated
 this pass; the 2026-08-04 sabotage evidence above covers the same rewritten assertions.
 Status stays `open`, because the census is a floor and remaining class-(ii) items are still unfiled.
+
+
+## 2026-12-08 — ARM64 Linux P3 audit (a3-6)
+
+- Source-verified `should_keep_selective_export` remains test-only at `src/compiler_rust/compiler/src/interpreter_module/module_loader.rs:539` (test assertions at `:3122-3203`). Census tracking row stays `open`.

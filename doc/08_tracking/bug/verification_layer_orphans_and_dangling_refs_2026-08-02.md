@@ -527,3 +527,11 @@ file names the script. CI's "Guard-wiring ratchet gate" step will confirm.
 
 Backlog 2 (dangling references, 1384 per the 2026-11-29 Linux run) and the
 587-entry unwired baseline are unchanged. Status stays **open**.
+
+
+## 2026-12-08 — ARM64 Linux P3 audit (a3-6)
+
+- Re-measured on ARM64 Linux (`thor`):
+  - `sh scripts/check/check-extern-registration.shs`: `extern_decl_total=15163 extern_registered=3771 extern_bare_exempt=29 extern_unregistered=1449 extern_registration_ok=true`.
+  - `sh scripts/check/check-dangling-references.shs`: `FAIL -- 1450 dangling reference(s) in 21149 file(s)`.
+- Backlog 2 (1,450 dangling references) and 587-entry unwired baseline remain `open`.
