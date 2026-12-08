@@ -57,6 +57,7 @@ static int create_symlink_entry(const char *target, const char *linkpath, int is
 #else
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 static int make_dir(const char *path) { return mkdir(path, 0700); }
 static int remove_dir(const char *path) { return rmdir(path); }
@@ -353,7 +354,85 @@ int main(void) {
         }
     }
 
+    /* Persistent MAP_SHARED file-view tests (regular, empty, >64KB, fork). */
+    char fpt_file[1024];
+    assert(snprintf(fpt_file, sizeof(fpt_file), "%s/nested/fpt1.bin", root) < (int)sizeof(fpt_file));
+    const uint8_t fpt_bytes[12] = {
+        'F', 'P', 'T', '1',
+        0x78, 0x56, 0x34, 0x12,
+        0xDE, 0xAD, 0xBE, 0xEF
+    };
+    assert(write_exact_file(fpt_file, fpt_bytes, sizeof(fpt_bytes)) == 0);
+    TestText fpt_text = text("nested/fpt1.bin");
+    int64_t fpt_fd = rt_file_view_open_beneath_no_follow_v1(tval(&root_text), tval(&fpt_text));
+    assert(fpt_fd > 0);
+    int64_t ro_h = rt_file_view_map_ro_open_v1(fpt_fd);
+    assert(ro_h > 0);
+    assert(rt_file_view_map_ro_size_v1(ro_h) == 12);
+    assert(rt_file_view_map_ro_read_u32_le_v1(ro_h, 0) == 0x31545046LL);
+    assert(rt_file_view_map_ro_read_u32_le_v1(ro_h, 4) == 0x12345678LL);
+    assert(rt_file_view_map_ro_read_u32_le_v1(ro_h, 9) == -1);
+    assert(rt_file_view_map_ro_read_u32_le_v1(ro_h, UINT64_MAX - 2U) == -1);
+    assert_bytes_eq(rt_file_view_map_ro_read_slice_v1(ro_h, 8, 4), fpt_bytes + 8, 4);
+    assert_bytes_eq(rt_file_view_map_ro_read_slice_v1(ro_h, 12, 0), (const uint8_t *)"", 0);
+    assert(rt_file_view_map_ro_read_slice_v1(ro_h, 10, 4) == 3);
+
+#if !defined(_WIN32)
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        if (rt_file_view_map_ro_size_v1(ro_h) != 12) _exit(10);
+        if (rt_file_view_map_ro_read_u32_le_v1(ro_h, 0) != 0x31545046LL) _exit(11);
+        int64_t child_fd = rt_file_view_open_beneath_no_follow_v1(tval(&root_text), tval(&fpt_text));
+        if (child_fd <= 0) _exit(12);
+        int64_t child_ro = rt_file_view_map_ro_open_v1(child_fd);
+        if (child_ro <= 0) _exit(13);
+        if (rt_file_view_close_v1(child_fd) != 1) _exit(14);
+        if (rt_file_view_map_ro_read_u32_le_v1(child_ro, 4) != 0x12345678LL) _exit(15);
+        if (rt_file_view_map_ro_close_v1(child_ro) != 1) _exit(16);
+        _exit(0);
+    }
+    int child_status = 0;
+    assert(waitpid(pid, &child_status, 0) == pid);
+    assert(WIFEXITED(child_status) && WEXITSTATUS(child_status) == 0);
+#endif
+
+    assert(rt_file_view_close_v1(fpt_fd) == 1);
+    /* Mapping persists independently after closing source fd. */
+    assert(rt_file_view_map_ro_read_u32_le_v1(ro_h, 0) == 0x31545046LL);
+    assert(rt_file_view_map_ro_close_v1(ro_h) == 1);
+    assert(rt_file_view_map_ro_close_v1(ro_h) == 0);
+    assert(rt_file_view_map_ro_size_v1(ro_h) == -1);
+    assert(rt_file_view_map_ro_read_u32_le_v1(ro_h, 0) == -1);
+    assert(rt_file_view_map_ro_read_slice_v1(ro_h, 0, 1) == 3);
+    assert(rt_file_view_map_ro_open_v1(fpt_fd) == -1);
+    assert(rt_file_view_map_ro_open_v1(-1) == -1);
+
+    int64_t empty_fd2 = rt_file_view_open_beneath_no_follow_v1(tval(&root_text), tval(&empty_text));
+    assert(empty_fd2 > 0);
+    int64_t ro_empty = rt_file_view_map_ro_open_v1(empty_fd2);
+    assert(ro_empty > 0);
+    assert(rt_file_view_close_v1(empty_fd2) == 1);
+    assert(rt_file_view_map_ro_size_v1(ro_empty) == 0);
+    assert_bytes_eq(rt_file_view_map_ro_read_slice_v1(ro_empty, 0, 0), (const uint8_t *)"", 0);
+    assert(rt_file_view_map_ro_read_u32_le_v1(ro_empty, 0) == -1);
+    assert(rt_file_view_map_ro_close_v1(ro_empty) == 1);
+
+    int64_t big_fd2 = rt_file_view_open_beneath_no_follow_v1(tval(&root_text), tval(&big_text));
+    assert(big_fd2 > 0);
+    int64_t ro_big = rt_file_view_map_ro_open_v1(big_fd2);
+    assert(ro_big > 0);
+    assert(rt_file_view_close_v1(big_fd2) == 1);
+    assert(rt_file_view_map_ro_size_v1(ro_big) == (int64_t)big_len);
+    assert(rt_file_view_map_ro_read_u32_le_v1(ro_big, 65540) >= 0);
+    assert(rt_file_view_map_ro_close_v1(ro_big) == 1);
+
+    assert(remove_file(fpt_file) == 0);
+#if defined(_WIN32)
     if (dir_symlink_made) assert(remove_dir(dir_link) == 0);
+#else
+    if (dir_symlink_made) assert(remove_file(dir_link) == 0);
+#endif
     if (symlink_made) assert(remove_file(link_path) == 0);
     assert(remove_file(big_file) == 0);
     assert(remove_file(empty_file) == 0);

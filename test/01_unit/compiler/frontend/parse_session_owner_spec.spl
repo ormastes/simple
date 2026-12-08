@@ -1,0 +1,94 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-MEM-009
+# @cover src/compiler/10.frontend/parse_session_owner_v1.spl 80%
+"""
+# Explicit Flat-AST Parse-Session Task Owner
+
+**Category:** Compiler / Frontend
+**Design:** doc/05_design/compiler/memory/carbon_compiler_runner_memory_design_v1.md
+**Plan:** doc/03_plan/compiler/memory/carbon_compiler_runner_memory_plan_2026-12-07.md
+
+Verifies that overlapping parser tasks serialize safely over flat AST global
+pools: yielding freezes snapshots cleanly, resuming restores the exact task
+pool state, foreign-task resets are blocked, and task retirement reclaims space.
+"""
+use std.spec.step
+use std.spec.{describe, it, assert_equal, assert_true, assert_false}
+use compiler.frontend.parse_session_owner_v1.{
+    ParseSessionPoolPortV1, ParseSessionRegistryV1,
+    parse_session_pool_port_v1, parse_session_registry_new_v1,
+    parse_session_begin_task_v1, parse_session_yield_task_v1,
+    parse_session_resume_task_v1, parse_session_reset_guard_v1,
+    parse_session_retire_task_v1, parse_session_active_task_v1,
+    parse_session_count_v1, parse_session_stats_sdn_v1}
+
+var _sim_pool_state: text = "EMPTY"
+
+fn _sim_dump() -> text:
+    _sim_pool_state
+
+fn _sim_restore(blob: text) -> bool:
+    if not blob.starts_with("POOL:"):
+        return false
+    _sim_pool_state = blob
+    true
+
+fn _sim_reset():
+    _sim_pool_state = "EMPTY"
+
+describe "ParseSessionRegistryV1 flat-AST pool ownership":
+    it "isolates interleaved task yields/resumes, blocks foreign resets, and retires sessions":
+        _sim_pool_state = "EMPTY"
+        val port = parse_session_pool_port_v1(_sim_dump, _sim_restore, _sim_reset)
+        var reg = parse_session_registry_new_v1(port)
+        assert_equal(parse_session_active_task_v1(reg), "")
+        assert_equal(parse_session_count_v1(reg), 0)
+
+        step("Task A begins parsing module alpha and accumulates flat AST state")
+        val b1 = parse_session_begin_task_v1(reg, port, "task-A", "src/alpha.spl")
+        assert_true(b1.ok)
+        reg = b1.registry
+        assert_equal(parse_session_active_task_v1(reg), "task-A")
+        _sim_pool_state = "POOL:alpha:decls=12"
+
+        step("Foreign task reset attempt is blocked while task A owns pools")
+        val guard_bad = parse_session_reset_guard_v1(reg, port, "task-B")
+        assert_false(guard_bad.ok)
+        assert_equal(guard_bad.error, "foreign-reset-blocked")
+        reg = guard_bad.registry
+        assert_equal(reg.blocked_foreign_resets, 1)
+        assert_equal(_sim_pool_state, "POOL:alpha:decls=12")
+
+        step("Task B begins directly: task A snapshot is auto-saved and pools reset for B")
+        val b2 = parse_session_begin_task_v1(reg, port, "task-B", "src/beta.spl")
+        assert_true(b2.ok)
+        reg = b2.registry
+        assert_equal(parse_session_active_task_v1(reg), "task-B")
+        assert_equal(_sim_pool_state, "EMPTY")
+        assert_equal(reg.yield_saves, 1)
+        _sim_pool_state = "POOL:beta:decls=7"
+
+        step("Task B yields and Task A resumes with its exact restored snapshot")
+        val y2 = parse_session_yield_task_v1(reg, port, "task-B")
+        assert_true(y2.ok)
+        reg = y2.registry
+        assert_equal(_sim_pool_state, "EMPTY")
+        val r1 = parse_session_resume_task_v1(reg, port, "task-A")
+        assert_true(r1.ok)
+        reg = r1.registry
+        assert_equal(_sim_pool_state, "POOL:alpha:decls=12")
+        assert_equal(parse_session_active_task_v1(reg), "task-A")
+        assert_equal(reg.sessions["task-A"].blob_bytes, 0)
+        assert_equal(reg.resume_restores, 1)
+
+        step("Owner-authorized reset clears active pool and retire removes session bytes")
+        val guard_ok = parse_session_reset_guard_v1(reg, port, "task-A")
+        assert_true(guard_ok.ok)
+        assert_equal(_sim_pool_state, "EMPTY")
+        val ret_a = parse_session_retire_task_v1(reg, port, "task-A")
+        assert_true(ret_a.ok)
+        reg = ret_a.registry
+        assert_equal(parse_session_count_v1(reg), 1)
+        val sdn = parse_session_stats_sdn_v1(reg)
+        assert_true(sdn.contains("yield_saves: 2"))
+        assert_true(sdn.contains("blocked_foreign_resets: 1"))

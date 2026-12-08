@@ -1,0 +1,123 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-MEM-010
+# @cover src/compiler/80.driver/driver_frozen_provider_bridge_v1.spl 80%
+"""
+# Driver HirModule -> FrozenProviderStoreV1 & ImporterBindingOverlayV1 Bridge
+
+**Category:** Compiler / Driver
+**Design:** doc/05_design/compiler/memory/carbon_compiler_runner_memory_design_v1.md
+**Plan:** doc/03_plan/compiler/memory/carbon_compiler_runner_memory_plan_2026-12-07.md
+
+Verifies projecting real `HirModule` exports into a single shared `FPT1`
+provider generation, binding multiple importer `HirModule.imports` onto
+lightweight `ImporterBindingOverlayV1` records, ordinary zero-body lookups, and
+SDN deduplication accounting.
+"""
+use std.spec.step
+use std.spec.{describe, it, assert_equal, assert_true, assert_false}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.hir.hir_types.{
+    HirModule, HirImport, HirImportItem, HirType, HirTypeKind,
+    SymbolId, SymbolTable}
+use compiler.hir.hir_definitions.{
+    HirFunction, HirBlock, HirExpr, HirExprKind, FunctionAttr}
+use compiler.hir.frozen_provider_table_v1.{
+    frozen_provider_store_new_v1, frozen_provider_pin_v1,
+    frozen_provider_retire_pin_v1, frozen_provider_resolve_ordinary_v1}
+use compiler.driver.driver_frozen_provider_bridge_v1.{
+    driver_frozen_provider_publish_hir_module_v1,
+    driver_frozen_provider_bind_importer_v1,
+    driver_frozen_provider_dedup_stats_v1,
+    driver_frozen_provider_dedup_report_sdn_v1}
+
+fn _bridge_fn(sym_id: i64, name: text, is_const: bool) -> HirFunction:
+    val sp = Span.empty()
+    val unit_ty = HirType(kind: HirTypeKind.Unit, span: sp)
+    val expr = HirExpr(kind: HirExprKind.UnitLit, has_type_: false, type_: unit_ty, span: sp, is_uninit_marker: false)
+    val blk = HirBlock(stmts: [], has: false, value: expr, span: sp, unsafe_caps: [])
+    HirFunction(
+        symbol: SymbolId(id: sym_id), name: name, type_params: [], params: [],
+        return_type: unit_ty, body: blk, effects: [], visibility: Visibility.Public,
+        is_async: false, is_static: false, is_public: true, is_method: false,
+        is_mutable: false, is_const: is_const, is_extern: false,
+        func_attr: FunctionAttr.default(), has_suspension: false,
+        has_doc_comment: false, doc_comment: "", span: sp,
+        is_gpu_kernel: false, gpu_target: "", gpu_backend_order: "",
+        is_generic_template: false
+    )
+
+fn _bridge_provider_hir() -> HirModule:
+    var funcs: Dict<SymbolId, HirFunction> = {}
+    funcs[SymbolId(id: 1)] = _bridge_fn(1, "read_bytes", false)
+    funcs[SymbolId(id: 2)] = _bridge_fn(2, "write_bytes", false)
+    funcs[SymbolId(id: 3)] = _bridge_fn(3, "fast_crc", true)
+    HirModule(
+        name: "core.io", path: "src/core/io.spl", imports: [],
+        exports: ["read_bytes", "write_bytes", "fast_crc"],
+        domain_blocks: [], symbols: SymbolTable.new(), functions: funcs,
+        gpu_function_targets: {}, gpu_function_backend_orders: {},
+        classes: {}, structs: {}, enums: {}, bitfields: {}, traits: {},
+        impls: [], constants: {}, static_asserts: [], aop_advices: [],
+        di_bindings: [], arch_rules: [], mock_decls: [], types: []
+    )
+
+fn _bridge_importer_hir(name: text, alias_prefix: text) -> HirModule:
+    val sp = Span.empty()
+    val items = [
+        HirImportItem(name: "read_bytes", alias: Some(alias_prefix + "_read"), resolved: nil),
+        HirImportItem(name: "fast_crc", alias: nil, resolved: nil)
+    ]
+    val imp = HirImport(module_path: "core.io", items: items, is_lazy: false, span: sp)
+    HirModule(
+        name: name, path: "src/" + name + ".spl", imports: [imp],
+        exports: [], domain_blocks: [], symbols: SymbolTable.new(), functions: {},
+        gpu_function_targets: {}, gpu_function_backend_orders: {},
+        classes: {}, structs: {}, enums: {}, bitfields: {}, traits: {},
+        impls: [], constants: {}, static_asserts: [], aop_advices: [],
+        di_bindings: [], arch_rules: [], mock_decls: [], types: []
+    )
+
+describe "Driver HirModule -> FrozenProviderStoreV1 bridge":
+    it "publishes a HirModule provider once and deduplicates 12 importers onto overlays":
+        var store = frozen_provider_store_new_v1(1048576, 16, "driver-bridge-test", "build/tmp/dfp_store")
+        val prov = _bridge_provider_hir()
+
+        step("Publish core.io HirModule exports into one FPT1 generation")
+        val pub_res = driver_frozen_provider_publish_hir_module_v1(store, prov, "x86_64-linux", 1)
+        assert_true(pub_res.ok)
+        assert_equal(pub_res.provider_row_count, 3)
+        store = pub_res.store
+
+        step("Bind 12 importer HirModules onto private overlays and resolve ordinary imports")
+        val pin = frozen_provider_pin_v1(store, "core.io", 1)
+        assert_true(pin.ok)
+        store = pin.store
+        var overlays = []
+        var idx = 0
+        while idx < 12:
+            val imp_mod = _bridge_importer_hir("app.worker_" + idx.to_text(), "w" + idx.to_text())
+            val bind_res = driver_frozen_provider_bind_importer_v1(store, imp_mod)
+            assert_true(bind_res.ok)
+            assert_equal(bind_res.bound_count, 2)
+            assert_equal(bind_res.unresolved_count, 0)
+            val resolved = frozen_provider_resolve_ordinary_v1(
+                store, pin.lease, bind_res.overlay, "w" + idx.to_text() + "_read"
+            )
+            assert_true(resolved.ok)
+            assert_equal(resolved.decl.name, "read_bytes")
+            assert_equal(resolved.overlay.inline_body_loads, 0)
+            overlays.push(resolved.overlay)
+            idx = idx + 1
+        store = frozen_provider_retire_pin_v1(store, pin.lease).store
+
+        step("Verify deduplication stats and SDN report")
+        val stats = driver_frozen_provider_dedup_stats_v1(store, overlays)
+        assert_equal(stats.provider_count, 1)
+        assert_equal(stats.provider_decl_rows, 3)
+        assert_equal(stats.importer_count, 12)
+        assert_equal(stats.overlay_bindings, 24)
+        assert_equal(stats.replicated_rows_avoided, 33)
+        val sdn = driver_frozen_provider_dedup_report_sdn_v1(stats)
+        assert_true(sdn.contains("driver_frozen_provider_dedup:"))
+        assert_true(sdn.contains("replicated_rows_avoided: 33"))

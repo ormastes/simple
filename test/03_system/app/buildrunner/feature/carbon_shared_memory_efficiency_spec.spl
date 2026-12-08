@@ -1,4 +1,4 @@
-# @req REQ-MEM-001 REQ-MEM-002 REQ-MEM-003 REQ-MEM-004 REQ-MEM-005 REQ-MEM-006 REQ-MEM-007 REQ-MEM-008
+# @req REQ-MEM-001 REQ-MEM-002 REQ-MEM-003 REQ-MEM-004 REQ-MEM-005 REQ-MEM-006 REQ-MEM-007 REQ-MEM-008 REQ-MEM-009 REQ-MEM-010 REQ-MEM-011
 # @cover src/app/buildrunner/shared_memory_session_v1.spl 80%
 # @manual_section BuildRunner & Compiler Shared Memory Efficiency
 
@@ -64,6 +64,30 @@ use app.buildrunner.shared_memory_session_v1.{
     buildrunner_shared_mem_session_new_v1, buildrunner_shared_mem_publish_provider_v1,
     buildrunner_shared_mem_pin_build_v1, buildrunner_shared_mem_retire_build_v1,
     buildrunner_shared_mem_execute_pipelined_v1, buildrunner_shared_mem_receipt_sdn_v1}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.hir.hir_types.{
+    HirModule, HirImport, HirImportItem, HirType, HirTypeKind,
+    SymbolId, SymbolTable}
+use compiler.hir.hir_definitions.{
+    HirFunction, HirBlock, HirExpr, HirExprKind, FunctionAttr}
+use compiler.hir.frozen_provider_table_v1.{
+    frozen_provider_store_new_v1}
+use compiler.frontend.parse_session_owner_v1.{
+    parse_session_pool_port_v1, parse_session_registry_new_v1,
+    parse_session_begin_task_v1, parse_session_yield_task_v1,
+    parse_session_resume_task_v1, parse_session_reset_guard_v1,
+    parse_session_retire_task_v1, parse_session_stats_sdn_v1}
+use compiler.driver.driver_frozen_provider_bridge_v1.{
+    driver_frozen_provider_publish_hir_module_v1,
+    driver_frozen_provider_bind_importer_v1,
+    driver_frozen_provider_dedup_stats_v1,
+    driver_frozen_provider_dedup_report_sdn_v1}
+use std.nogc_sync_mut.io.file_ops.{file_write_bytes}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use std.nogc_sync_mut.io.read_only_file_view.{
+    read_only_file_view_map_ro_open_v1, read_only_file_view_map_ro_size_v1,
+    read_only_file_view_map_ro_read_u32_le_v1, read_only_file_view_map_ro_close_v1}
 
 fn _spipe_provider(provider_id: text, gen: i64, body_dig: text, inline_body: text) -> FrozenProviderArtifactV1:
     var b = frozen_provider_builder_new_v1(provider_id, "x86_64-linux")
@@ -291,4 +315,75 @@ describe "BuildRunner shared memory & compiler efficiency SPipe specification":
             assert_true(sl.ok)
             assert_equal(sl.bytes.len(), 64)
             val _sp = smf_object_spool_release_v1(spool)
+            dir_remove(tmp, true)
+
+    context "parse-session task owner, driver HirModule bridge, and persistent MAP_SHARED view":
+        it "isolates interleaved flat-AST tasks, deduplicates HirModule imports, and maps FPT1 RO":
+            # @req REQ-MEM-009 REQ-MEM-010 REQ-MEM-011
+            var sp_pool: text = "CLEAN"
+            val pport = parse_session_pool_port_v1(
+                fn() -> text: sp_pool,
+                fn(b: text) -> bool:
+                    sp_pool = b
+                    true,
+                fn(): sp_pool = "CLEAN"
+            )
+            var reg = parse_session_registry_new_v1(pport)
+            reg = parse_session_begin_task_v1(reg, pport, "t1", "a.spl").registry
+            sp_pool = "AST:a=1"
+            assert_false(parse_session_reset_guard_v1(reg, pport, "t2").ok)
+            reg = parse_session_begin_task_v1(reg, pport, "t2", "b.spl").registry
+            assert_equal(sp_pool, "CLEAN")
+            reg = parse_session_resume_task_v1(reg, pport, "t1").registry
+            assert_equal(sp_pool, "AST:a=1")
+            assert_equal(reg.sessions["t1"].blob_bytes, 0)
+            reg = parse_session_retire_task_v1(reg, pport, "t1").registry
+            assert_true(parse_session_stats_sdn_v1(reg).contains("parse_session_owner:"))
+
+            step("Publish a HirModule provider and bind 4 importer HirModules onto overlays")
+            val sp = Span.empty()
+            val unit_ty = HirType(kind: HirTypeKind.Unit, span: sp)
+            val blk = HirBlock(stmts: [], has: false,
+                value: HirExpr(kind: HirExprKind.UnitLit, has_type_: false, type_: unit_ty, span: sp, is_uninit_marker: false),
+                span: sp, unsafe_caps: [])
+            val f1 = HirFunction(symbol: SymbolId(id: 10), name: "emit", type_params: [], params: [],
+                return_type: unit_ty, body: blk, effects: [], visibility: Visibility.Public,
+                is_async: false, is_static: false, is_public: true, is_method: false,
+                is_mutable: false, is_const: false, is_extern: false,
+                func_attr: FunctionAttr.default(), has_suspension: false,
+                has_doc_comment: false, doc_comment: "", span: sp,
+                is_gpu_kernel: false, gpu_target: "", gpu_backend_order: "", is_generic_template: false)
+            val prov_mod = HirModule(name: "core.emit", path: "core/emit.spl", imports: [],
+                exports: ["emit"], domain_blocks: [], symbols: SymbolTable.new(),
+                functions: {SymbolId(id: 10): f1}, gpu_function_targets: {}, gpu_function_backend_orders: {},
+                classes: {}, structs: {}, enums: {}, bitfields: {}, traits: {}, impls: [], constants: {},
+                static_asserts: [], aop_advices: [], di_bindings: [], arch_rules: [], mock_decls: [], types: [])
+            val tmp = "build/tmp/spipe_phase34"
+            dir_create_all(tmp)
+            var store = frozen_provider_store_new_v1(1048576, 8, "spipe-p34", "{tmp}/store")
+            val pub_r = driver_frozen_provider_publish_hir_module_v1(store, prov_mod, "x86_64-linux", 1)
+            assert_true(pub_r.ok)
+            store = pub_r.store
+            assert_true(file_write_bytes("{tmp}/emit.fpt1", pub_r.artifact.encoded_bytes))
+            val ro_res = read_only_file_view_map_ro_open_v1(tmp, "emit.fpt1")
+            assert_true(ro_res.is_ok())
+            val ro_v = ro_res.unwrap()
+            assert_equal(read_only_file_view_map_ro_size_v1(ro_v), pub_r.artifact.encoded_bytes.len())
+            assert_equal(read_only_file_view_map_ro_read_u32_le_v1(ro_v, 0).unwrap(), 827609158)  # 0x31545046 "FPT1"
+            assert_true(read_only_file_view_map_ro_close_v1(ro_v))
+            var ovs = []
+            var k = 0
+            while k < 4:
+                val imp = HirImport(module_path: "core.emit",
+                    items: [HirImportItem(name: "emit", alias: nil, resolved: nil)], is_lazy: false, span: sp)
+                val imod = HirModule(name: "u{k}", path: "u{k}.spl", imports: [imp],
+                    exports: [], domain_blocks: [], symbols: SymbolTable.new(), functions: {},
+                    gpu_function_targets: {}, gpu_function_backend_orders: {}, classes: {}, structs: {},
+                    enums: {}, bitfields: {}, traits: {}, impls: [], constants: {}, static_asserts: [],
+                    aop_advices: [], di_bindings: [], arch_rules: [], mock_decls: [], types: [])
+                ovs.push(driver_frozen_provider_bind_importer_v1(store, imod).overlay)
+                k = k + 1
+            val stats = driver_frozen_provider_dedup_stats_v1(store, ovs)
+            assert_equal(stats.replicated_rows_avoided, 3)
+            assert_true(driver_frozen_provider_dedup_report_sdn_v1(stats).contains("driver_frozen_provider_dedup:"))
             dir_remove(tmp, true)

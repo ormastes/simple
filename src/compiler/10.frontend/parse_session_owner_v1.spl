@@ -1,0 +1,271 @@
+# Explicit flat-AST parse-session task owner (Carbon Memory Plan Phase 3A).
+#
+# Design: doc/05_design/compiler/memory/carbon_compiler_runner_memory_design_v1.md §2
+# Plan:   doc/03_plan/compiler/memory/carbon_compiler_runner_memory_plan_2026-12-07.md (Phase 3)
+#
+# Simple's flat AST uses module-global pools that are normally wiped per file
+# with `reset_all_pools()`. Before overlapping parser tasks yield across files,
+# this module places those pools behind an explicit task session owner:
+#   - At most one task owns the live global pools at a time (`active_task_id`).
+#   - Yielding or switching away freezes the current task's pool snapshot before
+#     resetting the live pools.
+#   - Resuming a task restores its exact snapshot and clears the redundant suspended
+#     blob copy (`blob: ""`, `blob_bytes: 0`) so live pools remain the single backing.
+#   - A foreign task attempting to reset pools owned by another active task is
+#     blocked (`blocked_foreign_resets += 1`) instead of wiping another task's AST.
+
+pub struct ParseSessionPoolPortV1:
+    dump_fn: fn() -> text
+    restore_fn: fn(text) -> bool
+    reset_fn: fn()
+
+pub fn parse_session_pool_port_v1(
+    dump_fn: fn() -> text,
+    restore_fn: fn(text) -> bool,
+    reset_fn: fn()
+) -> ParseSessionPoolPortV1:
+    ParseSessionPoolPortV1(
+        dump_fn: dump_fn,
+        restore_fn: restore_fn,
+        reset_fn: reset_fn
+    )
+
+# reason: snapshot record exposes byte length, monotonic epoch counter, and active state flag
+@allow(primitive_api)
+pub struct ParseSessionPoolSnapshotV1:
+    task_id: text
+    module_path: text
+    blob: text
+    blob_bytes: i64
+    epoch: i64
+    active: bool
+
+# reason: task registry tracks scalar yield/restore/blocked-reset counters and epoch sequence
+@allow(primitive_api)
+pub struct ParseSessionRegistryV1:
+    active_task_id: text
+    sessions: Dict<text, ParseSessionPoolSnapshotV1>
+    empty_baseline_blob: text
+    yield_saves: i64
+    resume_restores: i64
+    blocked_foreign_resets: i64
+    next_epoch: i64
+
+# reason: operation result exposes boolean ok status and snapshot byte count
+@allow(primitive_api)
+pub struct ParseSessionOpResultV1:
+    ok: bool
+    error: text
+    registry: ParseSessionRegistryV1
+    snapshot_bytes: i64
+
+pub fn parse_session_registry_new_v1(port: ParseSessionPoolPortV1) -> ParseSessionRegistryV1:
+    (port.reset_fn)()
+    val baseline = (port.dump_fn)()
+    ParseSessionRegistryV1(
+        active_task_id: "",
+        sessions: {},
+        empty_baseline_blob: baseline,
+        yield_saves: 0,
+        resume_restores: 0,
+        blocked_foreign_resets: 0,
+        next_epoch: 1
+    )
+
+fn _pso_yield_active_locked(reg: ParseSessionRegistryV1, port: ParseSessionPoolPortV1) -> ParseSessionOpResultV1:
+    val cur_id = reg.active_task_id
+    if cur_id == "":
+        return ParseSessionOpResultV1(ok: true, error: "", registry: reg, snapshot_bytes: 0)
+    if not reg.sessions.contains_key(cur_id):
+        return ParseSessionOpResultV1(ok: false, error: "active-session-missing", registry: reg, snapshot_bytes: 0)
+    val blob = (port.dump_fn)()
+    val prev = reg.sessions[cur_id]
+    val snap = ParseSessionPoolSnapshotV1(
+        task_id: prev.task_id,
+        module_path: prev.module_path,
+        blob: blob,
+        blob_bytes: blob.len(),
+        epoch: reg.next_epoch,
+        active: false
+    )
+    var next_sessions = reg.sessions
+    next_sessions[cur_id] = snap
+    (port.reset_fn)()
+    val next_reg = ParseSessionRegistryV1(
+        active_task_id: "",
+        sessions: next_sessions,
+        empty_baseline_blob: reg.empty_baseline_blob,
+        yield_saves: reg.yield_saves + 1,
+        resume_restores: reg.resume_restores,
+        blocked_foreign_resets: reg.blocked_foreign_resets,
+        next_epoch: reg.next_epoch + 1
+    )
+    ParseSessionOpResultV1(ok: true, error: "", registry: next_reg, snapshot_bytes: blob.len())
+
+pub fn parse_session_begin_task_v1(
+    reg: ParseSessionRegistryV1,
+    port: ParseSessionPoolPortV1,
+    task_id: text,
+    module_path: text
+) -> ParseSessionOpResultV1:
+    if task_id == "" or module_path == "":
+        return ParseSessionOpResultV1(ok: false, error: "invalid-task-or-module", registry: reg, snapshot_bytes: 0)
+    if reg.sessions.contains_key(task_id):
+        return ParseSessionOpResultV1(ok: false, error: "duplicate-task-id", registry: reg, snapshot_bytes: 0)
+
+    var work_reg = reg
+    if work_reg.active_task_id != "":
+        val yielded = _pso_yield_active_locked(work_reg, port)
+        if not yielded.ok:
+            return yielded
+        work_reg = yielded.registry
+
+    (port.reset_fn)()
+    var next_sessions = work_reg.sessions
+    next_sessions[task_id] = ParseSessionPoolSnapshotV1(
+        task_id: task_id,
+        module_path: module_path,
+        blob: "",
+        blob_bytes: 0,
+        epoch: work_reg.next_epoch,
+        active: true
+    )
+    val next_reg = ParseSessionRegistryV1(
+        active_task_id: task_id,
+        sessions: next_sessions,
+        empty_baseline_blob: work_reg.empty_baseline_blob,
+        yield_saves: work_reg.yield_saves,
+        resume_restores: work_reg.resume_restores,
+        blocked_foreign_resets: work_reg.blocked_foreign_resets,
+        next_epoch: work_reg.next_epoch + 1
+    )
+    ParseSessionOpResultV1(ok: true, error: "", registry: next_reg, snapshot_bytes: 0)
+
+pub fn parse_session_yield_task_v1(
+    reg: ParseSessionRegistryV1,
+    port: ParseSessionPoolPortV1,
+    task_id: text
+) -> ParseSessionOpResultV1:
+    if task_id == "" or reg.active_task_id != task_id:
+        return ParseSessionOpResultV1(ok: false, error: "task-not-active-owner", registry: reg, snapshot_bytes: 0)
+    _pso_yield_active_locked(reg, port)
+
+pub fn parse_session_resume_task_v1(
+    reg: ParseSessionRegistryV1,
+    port: ParseSessionPoolPortV1,
+    task_id: text
+) -> ParseSessionOpResultV1:
+    if task_id == "" or not reg.sessions.contains_key(task_id):
+        return ParseSessionOpResultV1(ok: false, error: "unknown-task-id", registry: reg, snapshot_bytes: 0)
+    if reg.active_task_id == task_id:
+        val snap = reg.sessions[task_id]
+        return ParseSessionOpResultV1(ok: true, error: "", registry: reg, snapshot_bytes: snap.blob_bytes)
+
+    var work_reg = reg
+    if work_reg.active_task_id != "":
+        val yielded = _pso_yield_active_locked(work_reg, port)
+        if not yielded.ok:
+            return yielded
+        work_reg = yielded.registry
+
+    val target = work_reg.sessions[task_id]
+    if target.blob == "":
+        (port.reset_fn)()
+    else:
+        val ok_restore = (port.restore_fn)(target.blob)
+        if not ok_restore:
+            return ParseSessionOpResultV1(ok: false, error: "pool-restore-failed", registry: work_reg, snapshot_bytes: 0)
+
+    var next_sessions = work_reg.sessions
+    # Clear suspended blob after restore so active pools hold the single backing copy.
+    next_sessions[task_id] = ParseSessionPoolSnapshotV1(
+        task_id: target.task_id,
+        module_path: target.module_path,
+        blob: "",
+        blob_bytes: 0,
+        epoch: work_reg.next_epoch,
+        active: true
+    )
+    val next_reg = ParseSessionRegistryV1(
+        active_task_id: task_id,
+        sessions: next_sessions,
+        empty_baseline_blob: work_reg.empty_baseline_blob,
+        yield_saves: work_reg.yield_saves,
+        resume_restores: work_reg.resume_restores + 1,
+        blocked_foreign_resets: work_reg.blocked_foreign_resets,
+        next_epoch: work_reg.next_epoch + 1
+    )
+    ParseSessionOpResultV1(ok: true, error: "", registry: next_reg, snapshot_bytes: target.blob_bytes)
+
+pub fn parse_session_reset_guard_v1(
+    reg: ParseSessionRegistryV1,
+    port: ParseSessionPoolPortV1,
+    caller_task_id: text
+) -> ParseSessionOpResultV1:
+    if reg.active_task_id != "" and caller_task_id != reg.active_task_id:
+        val blocked_reg = ParseSessionRegistryV1(
+            active_task_id: reg.active_task_id,
+            sessions: reg.sessions,
+            empty_baseline_blob: reg.empty_baseline_blob,
+            yield_saves: reg.yield_saves,
+            resume_restores: reg.resume_restores,
+            blocked_foreign_resets: reg.blocked_foreign_resets + 1,
+            next_epoch: reg.next_epoch
+        )
+        return ParseSessionOpResultV1(
+            ok: false,
+            error: "foreign-reset-blocked",
+            registry: blocked_reg,
+            snapshot_bytes: 0
+        )
+    (port.reset_fn)()
+    ParseSessionOpResultV1(ok: true, error: "", registry: reg, snapshot_bytes: 0)
+
+pub fn parse_session_retire_task_v1(
+    reg: ParseSessionRegistryV1,
+    port: ParseSessionPoolPortV1,
+    task_id: text
+) -> ParseSessionOpResultV1:
+    if not reg.sessions.contains_key(task_id):
+        return ParseSessionOpResultV1(ok: false, error: "unknown-task-id", registry: reg, snapshot_bytes: 0)
+    var next_active = reg.active_task_id
+    if next_active == task_id:
+        (port.reset_fn)()
+        next_active = ""
+    var next_sessions: Dict<text, ParseSessionPoolSnapshotV1> = {}
+    for key in reg.sessions.keys():
+        if key != task_id:
+            next_sessions[key] = reg.sessions[key]
+    val next_reg = ParseSessionRegistryV1(
+        active_task_id: next_active,
+        sessions: next_sessions,
+        empty_baseline_blob: reg.empty_baseline_blob,
+        yield_saves: reg.yield_saves,
+        resume_restores: reg.resume_restores,
+        blocked_foreign_resets: reg.blocked_foreign_resets,
+        next_epoch: reg.next_epoch + 1
+    )
+    ParseSessionOpResultV1(ok: true, error: "", registry: next_reg, snapshot_bytes: 0)
+
+pub fn parse_session_active_task_v1(reg: ParseSessionRegistryV1) -> text:
+    reg.active_task_id
+
+# reason: scalar count of active and suspended parse sessions
+@allow(primitive_api)
+pub fn parse_session_count_v1(reg: ParseSessionRegistryV1) -> i64:
+    reg.sessions.keys().len()
+
+pub fn parse_session_stats_sdn_v1(reg: ParseSessionRegistryV1) -> text:
+    var total_bytes: i64 = 0
+    for key in reg.sessions.keys():
+        total_bytes = total_bytes + reg.sessions[key].blob_bytes
+    var lines: [text] = [
+        "parse_session_owner:",
+        "  active_task_id: \"" + reg.active_task_id + "\"",
+        "  session_count: " + reg.sessions.keys().len().to_text(),
+        "  total_snapshot_bytes: " + total_bytes.to_text(),
+        "  yield_saves: " + reg.yield_saves.to_text(),
+        "  resume_restores: " + reg.resume_restores.to_text(),
+        "  blocked_foreign_resets: " + reg.blocked_foreign_resets.to_text()
+    ]
+    lines.join("\n")

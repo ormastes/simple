@@ -17,6 +17,11 @@ mod unix {
         fn rt_file_view_mapping_supported_v1(descriptor: i64) -> i8;
         fn rt_file_view_prefetch_v1(descriptor: i64, offset: u64, length: u64) -> i8;
         fn rt_file_view_close_v1(descriptor: i64) -> i8;
+        fn rt_file_view_map_ro_open_v1(descriptor: i64) -> i64;
+        fn rt_file_view_map_ro_size_v1(map_handle: i64) -> i64;
+        fn rt_file_view_map_ro_read_slice_v1(map_handle: i64, offset: u64, length: u64) -> i64;
+        fn rt_file_view_map_ro_read_u32_le_v1(map_handle: i64, offset: u64) -> i64;
+        fn rt_file_view_map_ro_close_v1(map_handle: i64) -> i8;
         fn rt_pinned_archive_open_beneath_v1(root: i64, path: i64) -> i64;
         fn rt_pinned_archive_close_v1(descriptor: i64) -> i8;
     }
@@ -57,6 +62,15 @@ mod unix {
             assert_eq!(rt_file_view_size_v1(descriptor), 10);
             assert_eq!(bytes(rt_file_view_pread_exact_v1(descriptor, 2, 4)), b"2345");
             assert_eq!(bytes(rt_file_view_map_copy_v1(descriptor, 4, 3)), b"456");
+            let ro_map = rt_file_view_map_ro_open_v1(descriptor);
+            assert!(ro_map > 0);
+            assert_eq!(rt_file_view_map_ro_size_v1(ro_map), 10);
+            assert_eq!(bytes(rt_file_view_map_ro_read_slice_v1(ro_map, 2, 4)), b"2345");
+            assert_eq!(rt_file_view_map_ro_read_u32_le_v1(ro_map, 0), 0x33323130);
+            assert_eq!(rt_file_view_map_ro_read_slice_v1(ro_map, 8, 4), 3);
+            assert_eq!(rt_file_view_map_ro_read_u32_le_v1(ro_map, 8), -1);
+            assert_eq!(rt_file_view_map_ro_close_v1(ro_map), 1);
+            assert_eq!(rt_file_view_map_ro_close_v1(ro_map), 0);
             assert_eq!(rt_file_view_close_v1(descriptor), 1);
 
             let relative = text("cas/sha256/ab/payload.bin");
