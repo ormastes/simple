@@ -18,3 +18,14 @@ with a competing same-named enum, checking canonical ownership of the
 parameter and nested Result return. The full CLI build must pass the prior
 failure point on a new frozen candidate. Until the test executes and the new
 full CLI row succeeds, this is a source candidate, not a qualified repair.
+
+### Reduced producer probe (non-reproducing)
+
+The admitted attempt-4 compiler was run on two independent six-file Git
+fixtures using the actual before/after facade and synthetic parser, enum,
+I/O and consumer. Fixture commits: before `417cd289b96f7fa911124eed48968f35bfa8387d`,
+after `689cf22ddbbf7b118178772a1a9ecb093b5449fb`. Both passed HIR and MIR
+and reached native link, which failed because the deliberately small fixture
+had no runtime source directory. This does not reproduce the full frozen
+closure's failure or establish that the candidate fixes it. The full CLI row
+remains the differential qualification gate.
