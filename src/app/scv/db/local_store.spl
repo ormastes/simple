@@ -5,7 +5,7 @@
 
 use app.io.mod (is_dir, dir_create, dir_remove_all, file_exists, file_write, file_read_regular_no_follow_bounded, file_is_regular_no_follow, file_atomic_write, file_fsync, directory_fsync)
 use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
-use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_publish_noreplace}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_publish_noreplace, file_rename}
 use std.nogc_sync_mut.io.path_identity.{path_final_existing, path_identity_same, path_identity_contains, path_entry_present}
 use std.common.crypto.sha256.{sha256_text}
 use std.nogc_sync_mut.io.crypto_sffi.{random_hex}
@@ -70,7 +70,7 @@ fn _db_store_read_bounded(path: text, limit: i64) -> Result<text, text>:
         return Err("SCVDB_STORE_FILE_SCOPE")
     file_read_regular_no_follow_bounded(path, limit)
 
-fn _db_store_stage_publish(stage: text, object_path: text, encoded: text) -> text:
+fn _db_store_stage_publish(stage: text, object_path: text, encoded: text, replace: bool, publish_allowed: fn() -> bool) -> text:
     val staged = "{stage}/generation"
     if not file_write(staged, encoded): return "SCVDB_STORE_OBJECT_WRITE"
     if not file_fsync(staged) or not directory_fsync(stage): return "SCVDB_STORE_OBJECT_SYNC"
@@ -78,9 +78,18 @@ fn _db_store_stage_publish(stage: text, object_path: text, encoded: text) -> tex
         Ok(actual):
             if actual != encoded: return "SCVDB_STORE_OBJECT_CORRUPT"
         Err(error): return "SCVDB_STORE_OBJECT_CORRUPT"
-    match file_publish_noreplace(staged, object_path):
-        Ok(inserted): ()
-        Err(error): return "SCVDB_STORE_OBJECT_WRITE"
+    if replace:
+        if not file_is_regular_no_follow(object_path) or not db_local_existing_canonical(object_path):
+            return "SCVDB_STORE_HEAD_CORRUPT"
+        # The staged file is already synced and the destination checked.
+        # This is the final local admission point before rename(2) / MoveFileEx.
+        if not publish_allowed(): return "SCVDB_STORE_PUBLICATION_GUARD"
+        if not file_rename(staged, object_path): return "SCVDB_STORE_OBJECT_WRITE"
+    else:
+        if not publish_allowed(): return "SCVDB_STORE_PUBLICATION_GUARD"
+        match file_publish_noreplace(staged, object_path):
+            Ok(inserted): ()
+            Err(error): return "SCVDB_STORE_OBJECT_WRITE"
     match _db_store_read_bounded(object_path, 67108864):
         Ok(actual):
             if actual != encoded: return "SCVDB_STORE_OBJECT_CORRUPT"
@@ -88,6 +97,9 @@ fn _db_store_stage_publish(stage: text, object_path: text, encoded: text) -> tex
     ""
 
 fn _db_store_publish_object(objects: text, object_path: text, encoded: text) -> text:
+    _db_store_publish_staged(objects, object_path, encoded, false, \: true)
+
+fn _db_store_publish_staged(objects: text, object_path: text, encoded: text, replace: bool, publish_allowed: fn() -> bool) -> text:
     var stage = ""
     match secure_temp_dir(objects, "generation-"):
         Ok(value): stage = value
@@ -101,7 +113,7 @@ fn _db_store_publish_object(objects: text, object_path: text, encoded: text) -> 
         Ok(value): value
         Err(error): return "SCVDB_STORE_SCOPE"
     if not path_identity_contains(parent_identity, stage_identity): return "SCVDB_STORE_SCOPE"
-    val result = _db_store_stage_publish(stage, object_path, encoded)
+    val result = _db_store_stage_publish(stage, object_path, encoded, replace, publish_allowed)
     val cleanup_identity = match path_final_existing(stage):
         Ok(value): value
         Err(error): return "SCVDB_STORE_CLEANUP"
@@ -216,18 +228,18 @@ fn db_store_read(root: text, channel: text = "semantic") -> DbStoreView:
         Err(error): _db_store_error(error)
 
 
-fn _db_store_commit_owned(root: text, expected_head: text, transaction_id: text, state: text, channel: text) -> DbStoreView:
+fn _db_store_commit_owned(root: text, expected_head: text, transaction_id: text, state: text, channel: text, publish_allowed: fn() -> bool) -> DbStoreView:
     if channel != "checkpoint-install":
         match db_store_checkpoint_barrier(root):
             Ok(active):
                 if active: return _db_store_error("SCVDB_CHECKPOINT_INSTALL_PENDING")
             Err(error): return _db_store_error(error)
-    _db_store_publish_owned(root, expected_head, transaction_id, state, channel, nil)
+    _db_store_publish_owned(root, expected_head, transaction_id, state, channel, nil, publish_allowed)
 
 # Trusted internal publication; the ordinary entry above always checks the
 # install barrier. The install-specific entry verifies the actual descriptor
 # and held lease before supplying an explicit checkpoint anchor here.
-fn _db_store_publish_owned(root: text, expected_head: text, transaction_id: text, state: text, channel: text, anchor_override: text?) -> DbStoreView:
+fn _db_store_publish_owned(root: text, expected_head: text, transaction_id: text, state: text, channel: text, anchor_override: text?, publish_allowed: fn() -> bool) -> DbStoreView:
     # Backend exclusion is checked under the actual SJ lease, including held
     # commits. A separately checked empty channel is not a race-safe guard.
     var incompatible: [text] = []
@@ -251,6 +263,7 @@ fn _db_store_publish_owned(root: text, expected_head: text, transaction_id: text
         val directory = _db_store_directory(root, channel)
         if not file_fsync(_db_store_object(root, current.head, channel)) or not directory_fsync("{directory}/objects") or not file_fsync("{directory}/HEAD") or not directory_fsync(directory) or not directory_fsync("{root}/.scv") or not directory_fsync(root):
             return DbStoreView(code: "SCVDB_STORE_DURABILITY_UNCERTAIN", head: current.head, parent: current.parent, transaction_id: current.transaction_id, state: current.state, checkpoint_anchor: current.checkpoint_anchor)
+        if not publish_allowed(): return _db_store_error("SCVDB_STORE_PUBLICATION_GUARD")
         return current
     if current.head != expected_head:
         return DbStoreView(code: "SCVDB_STORE_HEAD_ADVANCED", head: current.head, parent: current.parent, transaction_id: current.transaction_id, state: current.state, checkpoint_anchor: current.checkpoint_anchor)
@@ -276,7 +289,15 @@ fn _db_store_publish_owned(root: text, expected_head: text, transaction_id: text
     if not directory_fsync(directory) or not directory_fsync("{root}/.scv") or not directory_fsync(root):
         return _db_store_error("SCVDB_STORE_DIRECTORY_SYNC")
     val pointer = "{directory}/HEAD"
-    if current.code == "empty":
+    if channel == "gateway-publish-work":
+        # Queue completion may have a time-dependent admission guard. Stage
+        # and fsync the HEAD itself before checking the guard; the ordinary
+        # atomic-write owner would sync a temp file after checking the clock.
+        val pointer_result = _db_store_publish_staged(directory, pointer, "{head}\n",
+            current.code != "empty", publish_allowed)
+        if pointer_result == "SCVDB_STORE_PUBLICATION_GUARD": return _db_store_error(pointer_result)
+        if pointer_result != "": return _db_store_error("SCVDB_STORE_PUBLICATION_UNCERTAIN")
+    elif current.code == "empty":
         # Atomic no-replace publication also rejects dangling symlinks which
         # exists() cannot distinguish from absence. Readers see complete bytes.
         if _db_store_publish_object(directory, pointer, "{head}\n") != "":
@@ -317,20 +338,26 @@ fn db_store_commit_held(root: text, holder: text, expected_head: text, transacti
     if scope != "": return _db_store_error(scope)
     if holder == "" or not scv_sj_lease_is_held(root) or scv_sj_lease_holder(root) != holder:
         return _db_store_error("SCVDB_STORE_LEASE_IDENTITY")
-    _db_store_commit_owned(root, expected_head, transaction_id, state, channel)
+    _db_store_commit_owned(root, expected_head, transaction_id, state, channel, \: true)
 
 fn db_store_commit(root: text, expected_head: text, transaction_id: text, state: text, channel: text = "semantic") -> DbStoreView:
     db_store_commit_with_absent_channels(root, expected_head, transaction_id, state, channel, [])
 
 fn db_store_commit_with_absent_channels(root: text, expected_head: text, transaction_id: text, state: text, channel: text, absent_channels: [text]) -> DbStoreView:
-    _db_store_commit_with_policy(root, expected_head, transaction_id, state, channel, absent_channels, false)
+    _db_store_commit_with_policy(root, expected_head, transaction_id, state, channel, absent_channels, false, \: true)
 
 # Dispatch authority is not an idempotent transaction reply. Require the
 # current head under the actual SJ lease, even for otherwise identical bytes.
 fn db_store_commit_strict(root: text, expected_head: text, transaction_id: text, state: text, channel: text) -> DbStoreView:
-    _db_store_commit_with_policy(root, expected_head, transaction_id, state, channel, [], true)
+    _db_store_commit_with_policy(root, expected_head, transaction_id, state, channel, [], true, \: true)
 
-fn _db_store_commit_with_policy(root: text, expected_head: text, transaction_id: text, state: text, channel: text, absent_channels: [text], strict_current: bool) -> DbStoreView:
+# Only the queue owner uses a local clock guard here. It must not perform
+# provider I/O or acquire another SJ lease while executing this callback.
+fn db_store_commit_strict_guarded(root: text, expected_head: text, transaction_id: text, state: text, channel: text, publish_allowed: fn() -> bool) -> DbStoreView:
+    if channel != "gateway-publish-work": return _db_store_error("SCVDB_STORE_CHANNEL")
+    _db_store_commit_with_policy(root, expected_head, transaction_id, state, channel, [], true, publish_allowed)
+
+fn _db_store_commit_with_policy(root: text, expected_head: text, transaction_id: text, state: text, channel: text, absent_channels: [text], strict_current: bool, publish_allowed: fn() -> bool) -> DbStoreView:
     val scope = _db_store_request_scope(root, expected_head, transaction_id, state, channel)
     if scope != "": return _db_store_error(scope)
     var seen: [text] = []
@@ -366,9 +393,9 @@ fn _db_store_commit_with_policy(root: text, expected_head: text, transaction_id:
                     current.parent
                 else:
                     expected_head
-                result = _db_store_commit_owned(root, parent, transaction_id, state, channel)
+                result = _db_store_commit_owned(root, parent, transaction_id, state, channel, publish_allowed)
         else:
-            result = _db_store_commit_owned(root, expected_head, transaction_id, state, channel)
+            result = _db_store_commit_owned(root, expected_head, transaction_id, state, channel, publish_allowed)
     elif channel == "paged": result = _db_store_error("SCVDB_PAGED_MIGRATION_REQUIRED")
     val released = scv_sj_lease_release(root, holder)
     if not released.starts_with("ok:") or scv_sj_lease_is_held(root):
@@ -420,9 +447,9 @@ fn db_store_checkpoint_install_held(root: text, holder: text, expected_journal_h
     val current = db_store_read(root, channel)
     if current.code != "ok" and current.code != "empty": return current
     if current.head != expected_source_head and current.head != installed_head: return _db_store_error("SCVDB_STORE_HEAD_ADVANCED")
-    _db_store_publish_owned(root, expected_source_head, transaction_id, state, channel, Some(checkpoint_anchor))
+    _db_store_publish_owned(root, expected_source_head, transaction_id, state, channel, Some(checkpoint_anchor), \: true)
 
-export DbStoreView, db_store_read, db_store_commit, db_store_commit_held, db_store_commit_strict
+export DbStoreView, db_store_read, db_store_commit, db_store_commit_held, db_store_commit_strict, db_store_commit_strict_guarded
 export db_store_commit_with_absent_channels
 export db_local_path_scope, db_local_existing_canonical
 export db_store_generation_head, db_store_checkpoint_barrier, db_store_checkpoint_install_held

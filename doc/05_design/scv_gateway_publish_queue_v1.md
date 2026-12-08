@@ -39,3 +39,31 @@ not a polling/retry loop. Reconciliation uses only the authenticated
 read port; known publication and base/topic conflicts reuse the topic
 owner's existing observation. Each observation has a fence-bound immutable
 receipt, then completion advances the current queue head through strict CAS.
+
+### Reviewed worker completion boundaries
+
+Astra's review identified a stale-clock completion gap, a restore quota
+mismatch, ambiguous absence, and an omitted reconciliation grant. The
+completion now samples the host clock after observation persistence and checks
+it again under the existing SJ writer, after immutable object/directory sync, staging and syncing the new HEAD,
+validating its destination, and immediately before atomic replacement. An expired guard rejects without
+advancing HEAD. Any orphan immutable object is not an admitted transition.
+
+The restore decoder shares the settlement journal's 1,024-file bound; the
+256-file limit belongs to the HTTP request decoder. It still checks the
+immutable outbox byte limit and exact canonical candidate identity. Dedicated
+reconciliation requires both current topic and reconciliation grants; denial
+pauses unknown work before any provider access.
+
+The live topic view uses a Contents-read matching-ref request bracketed by
+the two numeric-repository identity reads, keeping the three-call view budget.
+Only a validated HTTP 200 response array lacking the exact selector proves
+absence; a 404, malformed response, duplicate exact selector or oversized
+result remains unknown. Prefix-matched refs do not count as the exact ref.
+See [GitHub list matching references](https://docs.github.com/en/rest/git/refs?apiVersion=2022-11-28#list-matching-references).
+The guarded create remains the only remote mutation path.
+
+Regression inputs exercise an expired clock during local HEAD publication,
+257 admitted files, revoked reconciliation grant with zero provider calls, and
+matching-ref reply decoding. Installed execution and live qualification remain
+pending.

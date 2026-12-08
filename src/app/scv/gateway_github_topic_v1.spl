@@ -16,7 +16,7 @@ use std.common.sdn.encode.{sdn_encode_canonical}
 use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
 use app.io.mod.{process_run_bounded, process_bounded_timed_out}
 use std.common.json.value.{JsonValue, json_parse_value_strict, json_value_type,
-    json_value_get, json_value_as_text, json_value_as_i64}
+    json_value_get, json_value_as_text, json_value_as_i64, json_value_as_array}
 
 pub struct ScvGithubTopicRefObservationV1:
     repository_id: text
@@ -242,6 +242,48 @@ fn _scv_gh_topic_repo_identity_v1(policy: ScvGithubReadPolicyV1,
         return Err("SCV_GH_TOPIC_REPOSITORY_IDENTITY")
     Ok(true)
 
+fn _scv_gh_topic_exact_oid_v1(parsed: JsonValue, selector: text) -> Result<text, text>:
+    if json_value_type(parsed) != "object": return Err("SCV_GH_TOPIC_RESPONSE_JSON")
+    if _scv_gh_topic_json_text_v1(parsed, "ref")? != selector:
+        return Err("SCV_GH_TOPIC_READBACK_IDENTITY")
+    val object = _scv_gh_topic_json_field_v1(parsed, "object")?
+    if _scv_gh_topic_json_text_v1(object, "type")? != "commit":
+        return Err("SCV_GH_TOPIC_READBACK_TYPE")
+    val oid = _scv_gh_topic_json_text_v1(object, "sha")?
+    if oid.len() != 40: return Err("SCV_GH_TOPIC_READBACK_OID")
+    for code in oid.bytes():
+        if not ((code >= 48 and code <= 57) or (code >= 97 and code <= 102)):
+            return Err("SCV_GH_TOPIC_READBACK_OID")
+    Ok(oid)
+
+# A 404 from an exact ref lookup may be a permissions-masked response.
+# Only a successful Contents-read matching-ref query can establish absence;
+# the API may return prefix matches, so inspect the exact selector.
+pub fn scv_gateway_github_topic_matching_ref_v1(status: i64, body: text,
+        selector: text) -> Result<(bool, text), text>:
+    if status != 200 or not _scv_gh_topic_selector_valid_v1(selector):
+        return Err("SCV_GH_TOPIC_ABSENCE_UNCONFIRMED")
+    _scv_gh_topic_json_depth_v1(body)?
+    val parsed = match json_parse_value_strict(body):
+        case Ok(value): value
+        case Err(_): return Err("SCV_GH_TOPIC_RESPONSE_JSON")
+    val items = match json_value_as_array(parsed):
+        case Some(value): value
+        case _: return Err("SCV_GH_TOPIC_RESPONSE_JSON")
+    if items.len() > 512: return Err("SCV_GH_TOPIC_RESPONSE_BOUND")
+    var found = false
+    var oid = ""
+    for item in items:
+        val name = _scv_gh_topic_json_text_v1(item, "ref")?
+        if not name.starts_with(selector) or not _scv_gh_topic_selector_valid_v1(name):
+            return Err("SCV_GH_TOPIC_READBACK_IDENTITY")
+        val item_oid = _scv_gh_topic_exact_oid_v1(item, name)?
+        if name == selector:
+            if found: return Err("SCV_GH_TOPIC_READBACK_IDENTITY")
+            found = true
+            oid = item_oid
+    Ok((found, oid))
+
 pub fn scv_gateway_github_topic_read_ref_live_v1(policy: ScvGithubReadPolicyV1,
         selector: text, lease_held: fn() -> bool) -> Result<ScvGithubTopicRefObservationV1, text>:
     if policy.allowlist.len() != 1: return Err("SCV_GH_TOPIC_POLICY")
@@ -250,27 +292,11 @@ pub fn scv_gateway_github_topic_read_ref_live_v1(policy: ScvGithubReadPolicyV1,
         return Err("SCV_GH_TOPIC_READ_SCOPE")
     if not _scv_gh_topic_selector_valid_v1(selector): return Err("SCV_GH_TOPIC_READ_SCOPE")
     _scv_gh_topic_repo_identity_v1(policy, lease_held)?
-    val endpoint = "repositories/{repository.github_repository_id}/git/ref/{selector[5:]}"
+    # One Contents-read request between two identity checks; do not exceed
+    # the existing three-request per-view budget with an extra fallback call.
+    val endpoint = "repositories/{repository.github_repository_id}/git/matching-refs/{selector[5:]}"
     val (status, body) = _scv_gh_topic_http_v1(policy, endpoint, lease_held)?
-    var exists = false
-    var oid = ""
-    if status == 200:
-        _scv_gh_topic_json_depth_v1(body)?
-        val parsed = match json_parse_value_strict(body):
-            case Ok(value): value
-            case Err(_): return Err("SCV_GH_TOPIC_RESPONSE_JSON")
-        if json_value_type(parsed) != "object": return Err("SCV_GH_TOPIC_RESPONSE_JSON")
-        if _scv_gh_topic_json_text_v1(parsed, "ref")? != selector:
-            return Err("SCV_GH_TOPIC_READBACK_IDENTITY")
-        val object = _scv_gh_topic_json_field_v1(parsed, "object")?
-        if _scv_gh_topic_json_text_v1(object, "type")? != "commit":
-            return Err("SCV_GH_TOPIC_READBACK_TYPE")
-        oid = _scv_gh_topic_json_text_v1(object, "sha")?
-        if oid.len() != 40: return Err("SCV_GH_TOPIC_READBACK_OID")
-        for code in oid.bytes():
-            if not ((code >= 48 and code <= 57) or (code >= 97 and code <= 102)):
-                return Err("SCV_GH_TOPIC_READBACK_OID")
-        exists = true
+    val (exists, oid) = scv_gateway_github_topic_matching_ref_v1(status, body, selector)?
     _scv_gh_topic_repo_identity_v1(policy, lease_held)?
     Ok(ScvGithubTopicRefObservationV1(repository_id: repository.repository_id,
         github_repository_id: repository.github_repository_id, selector: selector,
@@ -457,6 +483,7 @@ export ScvGithubTopicRefObservationV1, ScvGatewayGithubTopicPortV1
 export ScvGatewayGithubTopicResultV1, scv_gateway_github_topic_publish_v1
 export scv_gateway_github_topic_git_create_v1
 export scv_gateway_github_topic_read_ref_live_v1, scv_gateway_github_topic_publish_live_v1
+export scv_gateway_github_topic_matching_ref_v1
 
 export ScvGatewayGithubTopicPublishObservedV1, scv_gateway_github_topic_publish_observed_v1
 export scv_gateway_github_topic_record_queue_observation_v1
