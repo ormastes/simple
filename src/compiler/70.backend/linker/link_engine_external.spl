@@ -496,6 +496,156 @@ pub fn link_request_recipe_record_v1(
     cache.store_recipe(key_input, recipe)
     recipe
 
+pub enum SharedPackLinkKindV1:
+    Elf
+    MachO
+    PeMinGW
+    PeMsvc
+
+pub struct SharedPackLinkInputV1:
+    pack_name: text
+    soname: text
+    dso_path: text
+    import_lib_path: text
+    rpath_entry: text
+    kind: SharedPackLinkKindV1
+
+pub fn shared_pack_link_kind_for_triple_v1(triple: text) -> SharedPackLinkKindV1:
+    val t = triple.lower()
+    if t.contains("darwin") or t.contains("macos"):
+        return SharedPackLinkKindV1.MachO
+    if t.contains("windows") or t.contains("win32") or t.contains("mingw") or t.contains("msvc"):
+        if t.contains("msvc"):
+            return SharedPackLinkKindV1.PeMsvc
+        return SharedPackLinkKindV1.PeMinGW
+    SharedPackLinkKindV1.Elf
+
+fn _shared_pack_is_rt_core_name_v1(name: text) -> bool:
+    val n = name.lower()
+    n == "simple_rt_core" or n == "libsimple_rt_core" or n == "rt_core"
+
+pub fn shared_pack_validate_inputs_v1(packs: [SharedPackLinkInputV1]) -> Result<[SharedPackLinkInputV1], text>:
+    var out: [SharedPackLinkInputV1] = []
+    var rt_core_count: i64 = 0
+    for p in packs:
+        if _shared_pack_is_rt_core_name_v1(p.pack_name):
+            rt_core_count = rt_core_count + 1
+            if rt_core_count > 1:
+                return Err("duplicate simple_rt_core provider in shared-pack link plan")
+        match p.kind:
+            case PeMinGW:
+                val imp_low = p.import_lib_path.lower()
+                if p.import_lib_path == "" or imp_low.ends_with(".dll"):
+                    return Err("Windows MinGW shared pack '{p.pack_name}' requires .dll.a import library")
+            case PeMsvc:
+                val imp_low = p.import_lib_path.lower()
+                if p.import_lib_path == "" or imp_low.ends_with(".dll"):
+                    return Err("Windows MSVC shared pack '{p.pack_name}' requires .lib import library")
+            case Elf:
+                if p.dso_path == "":
+                    return Err("ELF shared pack '{p.pack_name}' requires .so path")
+            case MachO:
+                if p.dso_path == "":
+                    return Err("Mach-O shared pack '{p.pack_name}' requires .dylib path")
+        out.push(p)
+    Ok(out)
+
+pub fn shared_pack_link_args_v1(packs: [SharedPackLinkInputV1], rpath_entries: [text], triple: text) -> [text]:
+    val t = triple.lower()
+    var args: [text] = []
+    if t.contains("freebsd"):
+        var has_origin = false
+        for rp in rpath_entries:
+            if rp.contains("$ORIGIN"):
+                has_origin = true
+        if has_origin:
+            args.push("-Wl,-z,origin")
+    if not (t.contains("windows") or t.contains("win32") or t.contains("mingw") or t.contains("msvc")):
+        for rp in rpath_entries:
+            if rp != "":
+                args.push("-Wl,-rpath," + rp)
+    for inp in packs:
+        match inp.kind:
+            case PeMinGW:
+                if inp.import_lib_path != "":
+                    args.push(inp.import_lib_path)
+            case PeMsvc:
+                if inp.import_lib_path != "":
+                    args.push(inp.import_lib_path)
+            case Elf:
+                if inp.dso_path != "":
+                    args.push(inp.dso_path)
+            case MachO:
+                if inp.dso_path != "":
+                    args.push(inp.dso_path)
+    args
+
+pub fn link_request_config_with_shared_packs_v1(
+    req: LinkRequestV1,
+    config: NativeLinkConfig,
+    packs: [SharedPackLinkInputV1],
+    rpath_entries: [text]
+) -> Result<NativeLinkConfig, text>:
+    val validated = shared_pack_validate_inputs_v1(packs)?
+    val triple = if config.target_triple != "": config.target_triple else: link_target_triple(req.target)
+    val abi = if config.linker_abi != "": config.linker_abi else: native_linker_abi_for_target(triple)
+    var eff_rpaths: [text] = []
+    for rp in rpath_entries:
+        if rp != "" and not eff_rpaths.contains(rp):
+            eff_rpaths.push(rp)
+    for p in validated:
+        if p.rpath_entry != "" and not eff_rpaths.contains(p.rpath_entry):
+            eff_rpaths.push(p.rpath_entry)
+    var libs: [text] = []
+    for lib in config.libraries:
+        libs.push(lib)
+    var lib_paths: [text] = []
+    for lp in config.library_paths:
+        lib_paths.push(lp)
+    var retained: [text] = []
+    for sym in config.retained_symbols:
+        retained.push(sym)
+    var extra: [text] = []
+    for ef in config.extra_flags:
+        extra.push(ef)
+    for sp_arg in shared_pack_link_args_v1(validated, eff_rpaths, triple):
+        extra.push(sp_arg)
+    Ok(NativeLinkConfig(
+        libraries: libs,
+        library_paths: lib_paths,
+        runtime_path: config.runtime_path,
+        target_triple: triple,
+        linker_abi: abi,
+        pie: config.pie,
+        debug: config.debug,
+        strip_output: config.strip_output,
+        verbose: config.verbose,
+        allow_duplicate_definitions: config.allow_duplicate_definitions,
+        allow_cc_fallback: config.allow_cc_fallback,
+        retained_symbols: retained,
+        extra_flags: extra,
+        runtime_bundle: config.runtime_bundle
+    ))
+
+pub fn link_request_to_native_with_shared_packs_v1(
+    req: LinkRequestV1,
+    policy: LinkExecutionPolicyV1,
+    config: NativeLinkConfig,
+    object_files: [text],
+    packs: [SharedPackLinkInputV1],
+    rpath_entries: [text],
+    output: text
+) -> LinkReceiptV1:
+    val cfg_res = link_request_config_with_shared_packs_v1(req, config, packs, rpath_entries)
+    if cfg_res.is_err():
+        debug("link-engine-external", "shared-pack plan rejected: {cfg_res.unwrap_err()}")
+        return base_receipt(req, policy, "none", LinkOutcomeV1.InputError, LinkAccountingClassV1.NotCertified)
+    var objs: [text] = []
+    for o in object_files:
+        if o != "":
+            objs.push(o)
+    link_request_to_native_with_config(req, policy, cfg_res.unwrap(), objs, output)
+
 export LINK_ARCH_X86_64, LINK_ARCH_AARCH64
 export LINK_OS_LINUX, LINK_OS_MACOS, LINK_OS_FREEBSD, LINK_OS_WINDOWS
 export LINK_ABI_GNU, LINK_ABI_MSVC
@@ -507,3 +657,6 @@ export link_request_target_error_v1
 export classify_link_error
 export link_request_classify_linker_kind_v1, link_request_recipe_key_input_v1
 export link_request_recipe_resolve_v1, link_request_recipe_record_v1, link_external_recipe_cache_v1
+export SharedPackLinkKindV1, SharedPackLinkInputV1
+export shared_pack_link_kind_for_triple_v1, shared_pack_validate_inputs_v1, shared_pack_link_args_v1
+export link_request_config_with_shared_packs_v1, link_request_to_native_with_shared_packs_v1

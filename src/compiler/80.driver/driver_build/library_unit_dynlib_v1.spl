@@ -34,6 +34,8 @@ use std.nogc_sync_mut.io.native_tool_authority_v1.{
 }
 use compiler.common.cache.canonical_identity.{canonical_identity_sort_texts}
 use compiler.common.cache.darwin_runtime_provider_manifest.{darwin_runtime_artifact_error_v1}
+use compiler.common.build_mode_resolver.{BuildModeCapabilityV1}
+use compiler.backend.io_compat.{backend_tool_on_path}
 use compiler.backend.runtime_compiler.{find_c_compiler}
 use compiler.backend.llvm_capability.{find_nm_portable, find_archive_portable}
 use compiler.backend.linker.archive_response_file.{archive_command_build}
@@ -62,9 +64,22 @@ use compiler.driver.driver_build.library_unit_archive_v1.{
 }
 use compiler.driver.driver_build.library_unit_link_v1.{library_unit_link_set_v1}
 
+# reason: naming request carries ABI major/minor ints and hardening toggle across unit builder boundary
+@allow(primitive_api)
 pub struct LibraryUnitDynlibNamingRequestV1:
     unit: text
     target_or_os: text
+    hardened: bool = false
+    semver: text = "1.0.0"
+    abi_major: i64 = 1
+    abi_minor: i64 = 0
+    tier: text = "generic"
+    triple: text = ""
+    version_script_path: text = ""
+    exported_symbols_path: text = ""
+    def_path: text = ""
+    implib_path: text = ""
+    dt_relr_supported: bool = false
 
 pub struct LibraryUnitDynlibNamingV1:
     os_kind: text       # darwin | elf | windows
@@ -72,17 +87,37 @@ pub struct LibraryUnitDynlibNamingV1:
     extension: text
     filename: text
     install_name: text
+    soname: text = ""
+    import_lib_ext: text = ""
+    import_lib_filename: text = ""
+    abi_flavor: text = ""
+    compat_version: text = ""
+    current_version: text = ""
 
+# reason: write request carries ABI major/minor ints and hardening/import-lib options across unit builder boundary
+@allow(primitive_api)
 pub struct LibraryUnitDynlibWriteRequestV1:
     dir: text
     unit: text
     objects: [text]
     dep_dynlibs: [text]
     target_or_os: text
+    hardened: bool = false
+    semver: text = "1.0.0"
+    abi_major: i64 = 1
+    abi_minor: i64 = 0
+    tier: text = "generic"
+    triple: text = ""
+    exported_symbols: [text] = []
+    rt_core_import_lib: text = ""
+    emit_import_lib: bool = false
+    dt_relr_supported: bool = false
 
 pub struct LibraryUnitDynlibWriteResultV1:
     dynlib_path: text
     init_symbols: [text]
+    import_lib_path: text = ""
+    export_file_path: text = ""
 
 pub struct LibraryUnitDynlibCompleteRequestV1:
     dir: text
@@ -101,9 +136,13 @@ pub struct LibraryUnitDynlibArtifactV1:
     init_symbols: [text]
     reused: bool
 
+# reason: exec rpath request carries legacy export-dynamic compatibility flag for legacy plugin hosts
+@allow(primitive_api)
 pub struct LibraryUnitExecRpathRequestV1:
     target_or_os: text
     unit_dirs: [text]
+    legacy_export_dynamic: bool = true
+    triple: text = ""
 
 pub struct LibraryUnitNmParseRequestV1:
     nm_stdout: text
@@ -367,22 +406,82 @@ fn _dynlib_normalize_os_kind_v1(target_or_os: text) -> text:
         return "windows"
     "elf"
 
+fn _dynlib_patch_from_semver_v1(semver: text) -> text:
+    val parts = semver.trim().split(".")
+    if parts.len() >= 3:
+        val p = parts[2].split("-")[0]
+        if p != "":
+            return p
+    "0"
+
+fn _dynlib_is_freebsd_target_v1(target_or_os: text) -> bool:
+    val raw = (if target_or_os == "": host_os() else: target_or_os).trim().lower()
+    raw == "freebsd" or raw.contains("-freebsd") or raw.starts_with("freebsd-")
+
+fn _dynlib_is_msvc_target_v1(target_or_os: text) -> bool:
+    val raw = target_or_os.trim().lower()
+    raw == "windows-msvc" or raw.ends_with("-windows-msvc") or
+        (raw == "windows" and not raw.contains("gnu") and not raw.contains("mingw"))
+
+fn _dynlib_effective_triple_v1(target_or_os: text, explicit_triple: text) -> text:
+    if explicit_triple != "":
+        return explicit_triple
+    val raw = target_or_os.trim()
+    if raw != "" and raw != "host" and raw != "native" and raw.contains("-"):
+        return raw
+    val tag = library_unit_resolve_host_tag_v1(target_or_os, host_os(), host_arch())
+    if tag.platform == "darwin":
+        return "{tag.cpu}-apple-darwin"
+    if tag.platform == "freebsd":
+        return "{tag.cpu}-unknown-freebsd"
+    if tag.platform == "windows":
+        if _dynlib_is_msvc_target_v1(target_or_os):
+            return "{tag.cpu}-pc-windows-msvc"
+        return "{tag.cpu}-pc-windows-gnu"
+    "{tag.cpu}-unknown-linux-gnu"
+
 pub fn library_unit_dynlib_naming_v1(req: LibraryUnitDynlibNamingRequestV1) -> LibraryUnitDynlibNamingV1:
-    val os_kind = _dynlib_normalize_os_kind_v1(req.target_or_os)
+    val eff_triple = _dynlib_effective_triple_v1(req.target_or_os, req.triple)
+    val os_target = if req.triple != "": eff_triple else: req.target_or_os
+    val os_kind = _dynlib_normalize_os_kind_v1(os_target)
+    val abi_major = if req.abi_major > 0: req.abi_major else: 1
+    val abi_minor = if req.abi_minor >= 0: req.abi_minor else: 0
+    val patch = _dynlib_patch_from_semver_v1(req.semver)
     if os_kind == "darwin":
         val fname = "lib{req.unit}.dylib"
+        val soname = "lib{req.unit}.{abi_major}.dylib"
+        val install = if req.hardened: "@rpath/" + soname else: "@rpath/" + fname
         return LibraryUnitDynlibNamingV1(
             os_kind: "darwin", prefix: "lib", extension: ".dylib",
-            filename: fname, install_name: "@rpath/" + fname)
+            filename: fname, install_name: install,
+            soname: soname, import_lib_ext: "", import_lib_filename: "",
+            abi_flavor: "macho-darwin",
+            compat_version: "{abi_major}.{abi_minor}.0",
+            current_version: "{abi_major}.{abi_minor}.{patch}")
     if os_kind == "windows":
-        val fname = "{req.unit}.dll"
+        val is_msvc = _dynlib_is_msvc_target_v1(os_target)
+        val eff_tier = if req.tier != "": req.tier else: "generic"
+        val dll_name = if req.hardened: "{req.unit}-v{abi_major}.dll" else: "{req.unit}.dll"
+        val implib_ext = if is_msvc: ".lib" else: ".dll.a"
+        val implib_name = if is_msvc:
+            "{req.unit}-{req.semver}-{eff_triple}-{eff_tier}.lib"
+        else:
+            "lib{req.unit}-{req.semver}-{eff_triple}-{eff_tier}.dll.a"
+        val abi_flavor = if is_msvc: "pe-msvc" else: "pe-mingw"
         return LibraryUnitDynlibNamingV1(
             os_kind: "windows", prefix: "", extension: ".dll",
-            filename: fname, install_name: fname)
+            filename: dll_name, install_name: "{req.unit}-v{abi_major}.dll",
+            soname: "{req.unit}-v{abi_major}.dll",
+            import_lib_ext: implib_ext, import_lib_filename: implib_name,
+            abi_flavor: abi_flavor,
+            compat_version: "", current_version: "")
     val fname = "lib{req.unit}.so"
+    val soname = if req.hardened: "lib{req.unit}.so.{abi_major}" else: fname
     LibraryUnitDynlibNamingV1(
         os_kind: "elf", prefix: "lib", extension: ".so",
-        filename: fname, install_name: fname)
+        filename: fname, install_name: soname,
+        soname: soname, import_lib_ext: "", import_lib_filename: "",
+        abi_flavor: "elf-gnu", compat_version: "", current_version: "")
 
 pub fn library_unit_dynlib_path_v1(dir: text, unit: text) -> text:
     val naming = library_unit_dynlib_naming_v1(
@@ -392,7 +491,76 @@ pub fn library_unit_dynlib_path_v1(dir: text, unit: text) -> text:
 pub fn library_unit_iface_root_dir_v1(dir: text) -> text:
     "{dir}/iface_root"
 
+pub fn library_unit_hardened_dso_link_flags_v1(req: LibraryUnitDynlibNamingRequestV1) -> [text]:
+    """Cross-platform hardened Carbon DSO flags (visibility hidden, RELRO+BIND_NOW, RELR, fixup_chains, PE implib+.def)."""
+    var h_req = req
+    h_req.hardened = true
+    val naming = library_unit_dynlib_naming_v1(h_req)
+    val eff_triple = _dynlib_effective_triple_v1(req.target_or_os, req.triple)
+    val cap = BuildModeCapabilityV1.for_target(eff_triple, host_os())
+    val use_relr = req.dt_relr_supported and cap.dt_relr_supported == "true"
+    if naming.os_kind == "darwin":
+        val exp_path = if req.exported_symbols_path != "": req.exported_symbols_path else: "{req.unit}.exp"
+        return [
+            "-dynamiclib",
+            "-fPIC",
+            "-fvisibility=hidden",
+            "-Wl,-exported_symbols_list," + exp_path,
+            "-Wl,-install_name," + naming.install_name,
+            "-Wl,-compatibility_version," + naming.compat_version,
+            "-Wl,-current_version," + naming.current_version,
+            "-Wl,-fixup_chains",
+            "-Wl,-rpath,@loader_path",
+            "-Wl,-rpath,@executable_path/../lib/simple/" + eff_triple
+        ]
+    if naming.os_kind == "windows":
+        val def_path = if req.def_path != "": req.def_path else: "{req.unit}.def"
+        val implib_path = if req.implib_path != "": req.implib_path else: naming.import_lib_filename
+        if naming.abi_flavor == "pe-msvc":
+            return [
+                "/DLL",
+                "/IMPLIB:" + implib_path,
+                "/DEF:" + def_path,
+                "/NXCOMPAT",
+                "/DYNAMICBASE",
+                "/OPT:REF",
+                "/OPT:ICF"
+            ]
+        return [
+            "-shared",
+            "-fvisibility=hidden",
+            "-Wl,--out-implib," + implib_path,
+            "-Wl,--exclude-all-symbols",
+            def_path,
+            "-Wl,--nxcompat",
+            "-Wl,--dynamicbase"
+        ]
+    val ver_path = if req.version_script_path != "": req.version_script_path else: "{req.unit}.ver"
+    var flags: [text] = [
+        "-shared",
+        "-fPIC",
+        "-fvisibility=hidden",
+        "-Wl,--version-script," + ver_path,
+        "-Wl,-Bsymbolic-functions",
+        "-Wl,-z,relro",
+        "-Wl,-z,now"
+    ]
+    val os_target = if req.triple != "": eff_triple else: req.target_or_os
+    if _dynlib_is_freebsd_target_v1(os_target):
+        flags.push("-Wl,-z,origin")
+    if use_relr:
+        if _dynlib_is_freebsd_target_v1(os_target):
+            flags.push("-Wl,--pack-dyn-relocs=relr")
+        else:
+            flags.push("-Wl,-z,pack-relative-relocs")
+    flags.push("-Wl,-soname," + naming.soname)
+    flags.push("-Wl,-rpath,$ORIGIN:$ORIGIN/../lib/simple/" + eff_triple)
+    flags.push("-Wl,--enable-new-dtags")
+    flags
+
 pub fn library_unit_dynlib_link_flags_v1(req: LibraryUnitDynlibNamingRequestV1) -> [text]:
+    if req.hardened:
+        return library_unit_hardened_dso_link_flags_v1(req)
     val naming = library_unit_dynlib_naming_v1(req)
     if naming.os_kind == "darwin":
         return [
@@ -421,16 +589,24 @@ pub fn library_unit_exec_rpath_flags_v1(req: LibraryUnitExecRpathRequestV1) -> [
     if os_kind == "darwin":
         flags = [
             "-rpath", "@executable_path",
-            "-rpath", "@executable_path/lib",
-            "-Wl,-export_dynamic"
+            "-rpath", "@executable_path/lib"
         ]
+        if req.triple != "":
+            flags.push("-rpath")
+            flags.push("@executable_path/../lib/simple/" + req.triple)
+        if req.legacy_export_dynamic:
+            flags.push("-Wl,-export_dynamic")
     else:
         flags = [
             "-rpath", "$ORIGIN",
-            "-rpath", "$ORIGIN/lib",
-            "-Wl,--export-dynamic",
-            "-Wl,--no-gc-sections"
+            "-rpath", "$ORIGIN/lib"
         ]
+        if req.triple != "":
+            flags.push("-rpath")
+            flags.push("$ORIGIN/../lib/simple/" + req.triple)
+        if req.legacy_export_dynamic:
+            flags.push("-Wl,--export-dynamic")
+        flags.push("-Wl,--no-gc-sections")
     if (env_get("SIMPLE_DYNLIB_EMBED_CACHE_RPATH") ?? "") == "1":
         var seen: {text: bool} = {}
         for unit_dir in req.unit_dirs:
@@ -580,15 +756,94 @@ fn _dynlib_target_triple_flag_v1(target_or_os: text) -> text:
         return "--target=" + t
     ""
 
+fn _dynlib_render_version_script_v1(unit: text, symbols: [text]) -> text:
+    val tag = unit.replace("-", "_").upper() + "_1.0"
+    var lines: [text] = [tag + " {", "  global:"]
+    for sym in canonical_identity_sort_texts(symbols):
+        if sym != "":
+            lines.push("    " + sym + ";")
+    lines.push("  local:")
+    lines.push("    *;")
+    lines.push("};")
+    lines.join("\n") + "\n"
+
+fn _dynlib_render_macho_exp_v1(symbols: [text]) -> text:
+    var lines: [text] = []
+    for sym in canonical_identity_sort_texts(symbols):
+        if sym != "":
+            lines.push("_" + sym)
+    lines.join("\n") + "\n"
+
+fn _dynlib_render_windows_def_v1(dll_name: text, symbols: [text]) -> text:
+    var lines: [text] = ["LIBRARY " + dll_name, "EXPORTS"]
+    for sym in canonical_identity_sort_texts(symbols):
+        if sym != "":
+            lines.push("  " + sym)
+    lines.join("\n") + "\n"
+
+fn _dynlib_is_rt_core_unit_v1(unit: text) -> bool:
+    val low = unit.trim().lower()
+    low == "simple_rt_core" or low == "simple-rt-core"
+
+fn _dynlib_is_windows_import_lib_path_v1(path: text) -> bool:
+    val low = path.trim().lower()
+    low.ends_with(".lib") or low.ends_with(".dll.a")
+
+fn _dynlib_count_rt_core_providers_v1(unit: text, rt_core_import_lib: text, dep_dynlibs: [text]) -> i64:
+    var count: i64 = 0
+    if _dynlib_is_rt_core_unit_v1(unit):
+        count = count + 1
+    if rt_core_import_lib != "":
+        count = count + 1
+    for dep in dep_dynlibs:
+        val low = dep.lower()
+        if low.contains("simple_rt_core") or low.contains("simple-rt-core"):
+            count = count + 1
+    count
+
+fn _dynlib_ensure_soname_link_v1(dir: text, naming: LibraryUnitDynlibNamingV1, final_path: text) -> Result<bool, text>:
+    if naming.os_kind != "windows" and naming.soname != "" and naming.soname != naming.filename:
+        val soname_path = "{dir}/{naming.soname}"
+        val (_lo, _le, ln_rc) = process_run("ln", ["-sf", naming.filename, soname_path])
+        if ln_rc != 0:
+            if not file_copy(final_path, soname_path):
+                return Err("cannot publish DT_SONAME symlink/copy {soname_path}")
+    Ok(true)
+
 # Write-once and lockless shared-library builder: links `<dir>/objects/<name>`
-# into `<dir>/lib<unit>.dylib` (`.so`) via a private temp directory,
-# ad-hoc codesigns on Darwin before rename so kernel vnode signature caches
-# never observe an unsigned mutation, and renames into place.
+# into `<dir>/lib<unit>.dylib` (`.so`) or `<dir>/<unit>-v<abi>.dll` (+ `.dll.a`/`.lib`)
+# via a private temp directory, ad-hoc codesigns on Darwin before rename, and
+# renames into place.
 pub fn library_unit_dynlib_write_v1(req: LibraryUnitDynlibWriteRequestV1) -> Result<LibraryUnitDynlibWriteResultV1, text>:
-    val naming = library_unit_dynlib_naming_v1(
-        LibraryUnitDynlibNamingRequestV1(unit: req.unit, target_or_os: req.target_or_os))
+    val use_hardened = req.hardened or req.emit_import_lib or req.rt_core_import_lib != ""
+    val naming_req = LibraryUnitDynlibNamingRequestV1(
+        unit: req.unit,
+        target_or_os: req.target_or_os,
+        hardened: use_hardened,
+        semver: req.semver,
+        abi_major: req.abi_major,
+        abi_minor: req.abi_minor,
+        tier: req.tier,
+        triple: req.triple,
+        dt_relr_supported: req.dt_relr_supported)
+    val naming = library_unit_dynlib_naming_v1(naming_req)
     if naming.os_kind == "windows":
-        return Err("unit '{req.unit}': PE/COFF .dll library units are not supported without host import libraries; use static archives or flat objects")
+        if not req.emit_import_lib and req.rt_core_import_lib == "":
+            return Err("unit '{req.unit}': PE/COFF .dll library units are not supported without host import libraries; pass emit_import_lib=true and rt_core_import_lib")
+        for dep in req.dep_dynlibs:
+            if dep.trim().lower().ends_with(".dll"):
+                return Err("unit '{req.unit}': Windows DLL link cannot pass raw .dll '{dep}'; use import library (.lib or .dll.a)")
+        if req.rt_core_import_lib != "" and not _dynlib_is_windows_import_lib_path_v1(req.rt_core_import_lib):
+            return Err("unit '{req.unit}': rt_core_import_lib '{req.rt_core_import_lib}' must be a .lib or .dll.a import library")
+        if not _dynlib_is_rt_core_unit_v1(req.unit) and req.rt_core_import_lib == "":
+            return Err("unit '{req.unit}': Windows DLL pack must link against simple_rt_core import library to enforce single heap")
+        val rt_core_count = _dynlib_count_rt_core_providers_v1(req.unit, req.rt_core_import_lib, req.dep_dynlibs)
+        if rt_core_count == 0:
+            return Err("unit '{req.unit}': Windows DLL pack must link against simple_rt_core import library to enforce single heap")
+        if rt_core_count > 1:
+            return Err("unit '{req.unit}': duplicate simple_rt_core provider (single simple_rt_core heap required)")
+        if req.rt_core_import_lib != "" and not file_exists(req.rt_core_import_lib):
+            return Err("unit '{req.unit}': simple_rt_core import library '{req.rt_core_import_lib}' does not exist")
     val object_paths = match _dynlib_resolve_object_paths_v1(req.dir, req.unit, req.objects):
         case Ok(ps): ps
         case Err(e): return Err(e)
@@ -596,61 +851,149 @@ pub fn library_unit_dynlib_write_v1(req: LibraryUnitDynlibWriteRequestV1) -> Res
         if not file_exists(dep):
             return Err("unit '{req.unit}': dependency shared library '{dep}' does not exist")
     val final_path = "{req.dir}/{naming.filename}"
-    val (_defs, _undefs, init_symbols) = match _dynlib_nm_defined_and_undefined_v1(object_paths, req.target_or_os):
+    val final_implib = if naming.os_kind == "windows" and naming.import_lib_filename != "":
+        "{req.dir}/{naming.import_lib_filename}"
+    else:
+        ""
+    val (defs, _undefs, init_symbols) = match _dynlib_nm_defined_and_undefined_v1(object_paths, req.target_or_os):
         case Ok(triple): triple
         case Err(e): return Err("unit '{req.unit}': {e}")
     if file_exists(final_path) and file_size_raw(final_path) > 0:
-        return Ok(LibraryUnitDynlibWriteResultV1(dynlib_path: final_path, init_symbols: init_symbols))
-    var cc = ""
-    if native_tool_strict_requested_v1():
-        cc = match native_tool_strict_resolve_v1("cc"):
-            case Ok(v): v
-            case Err(e): return Err("unit '{req.unit}': {e}")
-        if not cc.lower().contains("clang"):
-            return Err("unit '{req.unit}': managed shared-library link requires admitted clang")
-    else:
-        val cc_env = env_get("SIMPLE_CC") ?? ""
-        cc = if cc_env != "": cc_env else: find_c_compiler()
-    if cc == "":
-        return Err("unit '{req.unit}': shared-library build requires a clang C compiler driver")
+        if final_implib == "" or (file_exists(final_implib) and file_size_raw(final_implib) > 0):
+            _dynlib_ensure_soname_link_v1(req.dir, naming, final_path)?
+            return Ok(LibraryUnitDynlibWriteResultV1(
+                dynlib_path: final_path, init_symbols: init_symbols,
+                import_lib_path: final_implib, export_file_path: ""))
+
     val tmp_dir = "{req.dir}/.dynlib-tmp-{getpid()}"
     if not dir_create_all(tmp_dir):
         return Err("unit '{req.unit}': cannot create temp directory {tmp_dir}")
     val tmp_output = "{tmp_dir}/{naming.filename}"
+    val tmp_implib = if final_implib != "": "{tmp_dir}/{naming.import_lib_filename}" else: ""
     val _stale = file_delete(tmp_output)
-    var argv: [text] = []
-    val target_flag = _dynlib_target_triple_flag_v1(req.target_or_os)
-    if target_flag != "":
-        argv.push(target_flag)
-    for lf in library_unit_dynlib_link_flags_v1(
-            LibraryUnitDynlibNamingRequestV1(unit: req.unit, target_or_os: req.target_or_os)):
-        argv.push(lf)
-    var total_obj_bytes = 0
-    for obj in object_paths:
-        total_obj_bytes = total_obj_bytes + obj.byte_len() + 1
-    var rsp_path = ""
-    if total_obj_bytes > 8192:
-        rsp_path = "{tmp_dir}/objects.rsp"
-        var rsp_lines: [text] = []
-        for obj in object_paths:
-            rsp_lines.push(_dynlib_rsp_quote_v1(obj))
-        if not file_write(rsp_path, rsp_lines.join("\n") + "\n"):
+
+    val export_symbols = if req.exported_symbols.len() > 0: req.exported_symbols else: defs
+    var export_file_path = ""
+    var export_body = ""
+    var tmp_ver_path = ""
+    var tmp_exp_path = ""
+    var tmp_def_path = ""
+    if use_hardened:
+        if naming.os_kind == "darwin":
+            export_file_path = "{req.dir}/{req.unit}.exp"
+            tmp_exp_path = "{tmp_dir}/{req.unit}.exp"
+            export_body = _dynlib_render_macho_exp_v1(export_symbols)
+            if not file_atomic_write(tmp_exp_path, export_body):
+                val _rm = dir_remove_all(tmp_dir)
+                return Err("unit '{req.unit}': cannot write {tmp_exp_path}")
+        elif naming.os_kind == "windows":
+            export_file_path = "{req.dir}/{req.unit}.def"
+            tmp_def_path = "{tmp_dir}/{req.unit}.def"
+            export_body = _dynlib_render_windows_def_v1(naming.filename, export_symbols)
+            if not file_atomic_write(tmp_def_path, export_body):
+                val _rm = dir_remove_all(tmp_dir)
+                return Err("unit '{req.unit}': cannot write {tmp_def_path}")
+        else:
+            export_file_path = "{req.dir}/{req.unit}.ver"
+            tmp_ver_path = "{tmp_dir}/{req.unit}.ver"
+            export_body = _dynlib_render_version_script_v1(req.unit, export_symbols)
+            if not file_atomic_write(tmp_ver_path, export_body):
+                val _rm = dir_remove_all(tmp_dir)
+                return Err("unit '{req.unit}': cannot write {tmp_ver_path}")
+
+    val link_flag_req = LibraryUnitDynlibNamingRequestV1(
+        unit: req.unit,
+        target_or_os: req.target_or_os,
+        hardened: use_hardened,
+        semver: req.semver,
+        abi_major: req.abi_major,
+        abi_minor: req.abi_minor,
+        tier: req.tier,
+        triple: req.triple,
+        version_script_path: tmp_ver_path,
+        exported_symbols_path: tmp_exp_path,
+        def_path: tmp_def_path,
+        implib_path: tmp_implib,
+        dt_relr_supported: req.dt_relr_supported)
+
+    if naming.os_kind == "windows" and naming.abi_flavor == "pe-msvc":
+        val link_tool = if native_tool_strict_requested_v1():
+            match native_tool_strict_resolve_v1("linker"):
+                case Ok(v): v
+                case Err(e):
+                    val _rm = dir_remove_all(tmp_dir)
+                    return Err("unit '{req.unit}': {e}")
+        else:
+            backend_tool_on_path(["lld-link", "link"])
+        if link_tool == "":
             val _rm = dir_remove_all(tmp_dir)
-            return Err("unit '{req.unit}': cannot write response file {rsp_path}")
-        argv.push("@" + rsp_path)
-    else:
+            return Err("unit '{req.unit}': Windows MSVC DLL build requires lld-link or link.exe")
+        var msvc_argv: [text] = []
+        for lf in library_unit_dynlib_link_flags_v1(link_flag_req):
+            msvc_argv.push(lf)
+        msvc_argv.push("/OUT:" + tmp_output)
         for obj in object_paths:
-            argv.push(obj)
-    for dep in req.dep_dynlibs:
-        argv.push(dep)
-    argv.push("-o")
-    argv.push(tmp_output)
-    val (stdout, stderr, code) = process_run(cc, argv)
-    if rsp_path != "":
-        val _del_rsp = file_delete(rsp_path)
-    if code != 0:
-        val _rm = dir_remove_all(tmp_dir)
-        return Err("unit '{req.unit}': shared-library link ({cc}) exited {code}: {stderr}{stdout}")
+            msvc_argv.push(obj)
+        if req.rt_core_import_lib != "":
+            msvc_argv.push(req.rt_core_import_lib)
+        for dep in req.dep_dynlibs:
+            msvc_argv.push(dep)
+        val (m_out, m_err, m_code) = process_run(link_tool, msvc_argv)
+        if m_code != 0:
+            val _rm = dir_remove_all(tmp_dir)
+            return Err("unit '{req.unit}': MSVC DLL link ({link_tool}) exited {m_code}: {m_err}{m_out}")
+    else:
+        var cc = ""
+        if native_tool_strict_requested_v1():
+            cc = match native_tool_strict_resolve_v1("cc"):
+                case Ok(v): v
+                case Err(e):
+                    val _rm = dir_remove_all(tmp_dir)
+                    return Err("unit '{req.unit}': {e}")
+            if not cc.lower().contains("clang"):
+                val _rm = dir_remove_all(tmp_dir)
+                return Err("unit '{req.unit}': managed shared-library link requires admitted clang")
+        else:
+            val cc_env = env_get("SIMPLE_CC") ?? ""
+            cc = if cc_env != "": cc_env else: find_c_compiler()
+        if cc == "":
+            val _rm = dir_remove_all(tmp_dir)
+            return Err("unit '{req.unit}': shared-library build requires a clang C compiler driver")
+        var argv: [text] = []
+        val target_flag = _dynlib_target_triple_flag_v1(req.target_or_os)
+        if target_flag != "":
+            argv.push(target_flag)
+        for lf in library_unit_dynlib_link_flags_v1(link_flag_req):
+            argv.push(lf)
+        var total_obj_bytes = 0
+        for obj in object_paths:
+            total_obj_bytes = total_obj_bytes + obj.byte_len() + 1
+        var rsp_path = ""
+        if total_obj_bytes > 8192:
+            rsp_path = "{tmp_dir}/objects.rsp"
+            var rsp_lines: [text] = []
+            for obj in object_paths:
+                rsp_lines.push(_dynlib_rsp_quote_v1(obj))
+            if not file_write(rsp_path, rsp_lines.join("\n") + "\n"):
+                val _rm = dir_remove_all(tmp_dir)
+                return Err("unit '{req.unit}': cannot write response file {rsp_path}")
+            argv.push("@" + rsp_path)
+        else:
+            for obj in object_paths:
+                argv.push(obj)
+        if req.rt_core_import_lib != "":
+            argv.push(req.rt_core_import_lib)
+        for dep in req.dep_dynlibs:
+            argv.push(dep)
+        argv.push("-o")
+        argv.push(tmp_output)
+        val (stdout, stderr, code) = process_run(cc, argv)
+        if rsp_path != "":
+            val _del_rsp = file_delete(rsp_path)
+        if code != 0:
+            val _rm = dir_remove_all(tmp_dir)
+            return Err("unit '{req.unit}': shared-library link ({cc}) exited {code}: {stderr}{stdout}")
+
     if not file_exists(tmp_output) or file_size_raw(tmp_output) <= 0:
         val _rm = dir_remove_all(tmp_dir)
         return Err("unit '{req.unit}': linker exited 0 but produced no {tmp_output}")
@@ -661,13 +1004,37 @@ pub fn library_unit_dynlib_write_v1(req: LibraryUnitDynlibWriteRequestV1) -> Res
                 val _rm = dir_remove_all(tmp_dir)
                 return Err("unit '{req.unit}': {e}")
     if file_exists(final_path) and file_size_raw(final_path) > 0:
+        if export_file_path != "" and not file_exists(export_file_path):
+            val _pub_exp = file_atomic_write(export_file_path, export_body)
+        match _dynlib_ensure_soname_link_v1(req.dir, naming, final_path):
+            case Ok(_): pass
+            case Err(e):
+                val _rm = dir_remove_all(tmp_dir)
+                return Err("unit '{req.unit}': {e}")
         val _rm = dir_remove_all(tmp_dir)
-        return Ok(LibraryUnitDynlibWriteResultV1(dynlib_path: final_path, init_symbols: init_symbols))
+        return Ok(LibraryUnitDynlibWriteResultV1(
+            dynlib_path: final_path, init_symbols: init_symbols,
+            import_lib_path: final_implib, export_file_path: export_file_path))
+    if export_file_path != "":
+        if not file_atomic_write(export_file_path, export_body):
+            val _rm = dir_remove_all(tmp_dir)
+            return Err("unit '{req.unit}': cannot publish {export_file_path}")
+    if final_implib != "" and file_exists(tmp_implib):
+        if not file_rename(tmp_implib, final_implib):
+            val _rm = dir_remove_all(tmp_dir)
+            return Err("unit '{req.unit}': cannot rename {tmp_implib} to {final_implib}")
     if not file_rename(tmp_output, final_path):
         val _rm = dir_remove_all(tmp_dir)
         return Err("unit '{req.unit}': cannot rename {tmp_output} to {final_path}")
+    match _dynlib_ensure_soname_link_v1(req.dir, naming, final_path):
+        case Ok(_): pass
+        case Err(e):
+            val _rm = dir_remove_all(tmp_dir)
+            return Err("unit '{req.unit}': {e}")
     val _rm = dir_remove_all(tmp_dir)
-    Ok(LibraryUnitDynlibWriteResultV1(dynlib_path: final_path, init_symbols: init_symbols))
+    Ok(LibraryUnitDynlibWriteResultV1(
+        dynlib_path: final_path, init_symbols: init_symbols,
+        import_lib_path: final_implib, export_file_path: export_file_path))
 
 # Fail-closed reuse gate: requires verified ok dynlib receipt, verified matching
 # iface.sdn, and a valid non-empty shared-library image on disk.
@@ -1439,7 +1806,7 @@ pub fn library_unit_partition_and_package_closure_v1(
         []
     val rpath_flags = if staged_dynlibs.len() > 0:
         library_unit_exec_rpath_flags_v1(
-            LibraryUnitExecRpathRequestV1(target_or_os: req.target_or_os, unit_dirs: unit_dirs))
+            LibraryUnitExecRpathRequestV1(target_or_os: req.target_or_os, unit_dirs: unit_dirs, legacy_export_dynamic: false))
     else:
         []
     Ok(LibraryUnitClosureLinkPlanV1(
@@ -1920,7 +2287,7 @@ pub fn library_unit_dynlib_build_project_v1(
         case Ok(syms): syms
         case Err(e): return Err(e)
     val rpath_flags = library_unit_exec_rpath_flags_v1(
-        LibraryUnitExecRpathRequestV1(target_or_os: req.target_or_os, unit_dirs: unit_dirs))
+        LibraryUnitExecRpathRequestV1(target_or_os: req.target_or_os, unit_dirs: unit_dirs, legacy_export_dynamic: false))
     val out_slash = req.output_path.rfind("/")
     if out_slash > 0:
         val _mk_out = dir_create_all(req.output_path.substring(0, out_slash))
