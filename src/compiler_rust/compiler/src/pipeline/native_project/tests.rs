@@ -9789,6 +9789,7 @@ fn empty_import_map_result() -> imports::ImportMapResult {
         enum_runtime_names: std::collections::HashMap::new(),
         enum_runtime_collision: None,
         data_exports: std::collections::HashSet::new(),
+        data_literals: std::collections::HashMap::new(),
         fn_arities: std::collections::HashMap::new(),
         fn_return_types: std::collections::HashMap::new(),
         method_param_defaults: std::collections::HashMap::new(),
