@@ -243,11 +243,17 @@ self-hosted compiler over the full CLI), which was not run here.
 
 Release/1.0.0 `099747a0c47`, stage2 `45c4b5e7c0cc2de0` (base). All rows below
 run with `SIMPLE_BOOTSTRAP=1 MALLOC_ARENA_MAX=2 MALLOC_TRIM_THRESHOLD_=0`, as
-Stage 3 does, from a clean environment (`env -i`): with the caller's
-environment the HIR warm-up pool is refused (`unsupported HIR worker
-environment key`) and every MIR child lowers HIR itself, which is not the lane
-a bootstrap runs. The earlier rows of this record ran in that refused lane;
-their growth figures are the same within 1 % (915 against 919 MiB).
+Stage 3 does. Two lanes, named per row:
+
+- **clean** (`env -i`): the HIR warm-up pool runs and MIR children load HIR
+  from the cache. The before/after table, the retraction row and the
+  per-module kept figures ran here.
+- **refused**: with the caller's environment, or with `LD_PRELOAD` or a knob
+  the pool does not list, the pool is refused (`unsupported HIR worker
+  environment key`) and every MIR child lowers HIR itself. The segment split,
+  the trim and reclaim rows and the heap profile ran here, as did the earlier
+  rows of this record. Shard growth is the same in both lanes within 1 %
+  (915 against 919 MiB).
 
 ### Review items of #15310
 
@@ -289,11 +295,10 @@ what stays live after those modules' scopes end:
 | | 22.6 MiB | `rt_string_bytes` < `sha256_text` < `driver_mir_inventory_digest_v1` |
 
 The round figures are raw-struct blocks in 16 MiB steps that are still
-allocated after the scope that used them has ended. Read: the peak demand for
-transient raw structs of one module stays resident for the rest of the
-process, so a module with one pathological allocator sets the level for the
-shard. That reading is an inference from the sizes; the runtime side was not
-inspected (see "Dead ends").
+allocated after the scope that used them has ended. Why they stay was not
+established: the runtime side was not inspected (see "Dead ends"), and
+lowering the demand of one such allocator (the fix below) cut that module's
+spike by 134 MiB and what it keeps by only 14.
 
 ### Fix: one assignment no longer copies every local
 
@@ -315,8 +320,16 @@ objects, 260 SMF parts and the 4 output files are byte-identical (content-hash
 multisets); no `[codegen-scope] WARNING`. Both runs fail the final link on the
 same undefined `rt_font_load_bytes`, as before.
 
-The worst shard drops 73 MiB (8 %), not 256: the next allocator in the table
-above sets the level instead. Gate budget lowered from 23,000 to 20,000 KiB
+Per module the fix cuts the lowering spike, not what is kept: sha512 spikes
+207 MiB instead of 341 and keeps 89 instead of 103; `process_ops` spikes 258
+instead of 384 and keeps 132 (130 before); `test_runner_main` is unchanged
+(its allocator is `tar_inst_shape`). The gate takes the highest phase line
+of a process, so the worst shard drops 73 MiB (8 %) through its spike.
+sha512 lowers in 3.7 s instead of 7.4 s. Whole-run timing was not
+comparable: other builds shared the host (user time 1,237 s base, 1,328 s
+fix). Byte-identity covers these 260 modules, not the full CLI.
+
+Gate budget lowered from 23,000 to 20,000 KiB
 per released module (881 MiB for 32 modules): the base log FAILs at 914 MiB,
 the fix log PASSes at 842 MiB.
 
@@ -355,11 +368,15 @@ plus the 9.0 GB admission floor against 12 GB). Wall 1 h 54 min. Two modules
 failed in the HIR pool on base (`60.mir_opt/mir_opt/pattern_dispatch.spl`
 CRASH, `70.backend/backend/sdn.spl` FAILED).
 
-MIR shard 0/8 replayed alone from that run's caches (same argv and
-environment as the coordinator hands a worker, 16 GB cgroup): the worker
-re-runs the frontend, loads HIR from the cache with `hir-residency armed`,
-and is at 9,676 MiB after 985 of 1,896 modules, 12,078 MiB after 1,318 and
-16,775 MiB after 1,816, where it was terminated. It never printed
+MIR shard 0/8 replayed alone on that run's caches, 16 GB cgroup. Its argv and
+environment are those of a MIR worker captured from an earlier run of the
+same binary in the refused lane, filtered to `SIMPLE_*`, `MALLOC_*` and
+`LLVM_*`; they are not what this coordinator would have handed out. The
+worker re-runs the frontend and loads HIR from the cache (`hir-residency
+armed`, no `hir-cache-store` line: it lowered none). It
+is at 9,676 MiB after 985 of 1,896 modules, 12,078 MiB after 1,318 and
+16,775 MiB after 1,816, where it was terminated (rc 143; by what was not
+established). It never printed
 `aot:staged_codegen:schedule`. About 7.2 to 8.6 MiB stays resident per loaded
 closure module.
 
@@ -374,3 +391,19 @@ growth could not be measured there. What blocks 6 GB per worker, in order:
 
 The 9.0 GB admission floor is unchanged: no measurement here supports a lower
 value.
+
+### Not done
+
+- **Stage 3 byte-compare with the SMF scope on and off.** The HIR pool
+  admission refuses `SIMPLE_CODEGEN_MODULE_SCOPE`, so the knob cannot reach a
+  MIR worker of the pooled lane, and a replayed full-CLI worker does not reach
+  MIR under 16 GB. The 260-module pair of "Follow-up" is still the only on/off
+  evidence.
+- **The two HIR-pool module failures and the first HIR worker's crash on
+  base** were observed, not diagnosed.
+- **Next allocators**, by size: `text_accum_release_v1.tar_inst_shape`
+  (128 MiB after `test_runner_main`); the other loops in
+  `mir_lowering_stmts.spl` that bind every local to a `MirLocal`
+  (`ownership_assignment_is_short`, `ownership_assignment_requires_move`);
+  `retract_symbol_rows_v1` (71 MiB); the claim-loop reload text (40 MiB);
+  `_ssa_collect_raw_operand_local` (32 MiB).
