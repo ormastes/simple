@@ -1,0 +1,175 @@
+#![allow(primitive_api)] # supervisor spec/result carry scalar CI wire values (ids, ms budgets, exit codes)
+# CI supervisor glue (WI-H): runs one child under the CI failure contract.
+# Sequence (design section 3): unique artifact dir -> starting status.json ->
+# launch `<program> <args> --on-assert=debug` -> drain output into the journal
+# -> latch the FIRST failure -> optional evidence bundle -> ci_finish_started_v1
+# (error.md, then final status.json as commit marker). The exit code is fixed
+# by the first failure; a reporter failure never turns it green.
+# The child is launched through the bounded process runner; the broker drain
+# loop is not published yet, so captured stdout/stderr feed the journal after
+# the run (same journal API the broker will use).
+use std.common.base_encoding.{text_to_bytes}
+use std.nogc_sync_mut.io_runtime.{dir_create_all, file_exists, file_write}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded, process_bounded_timed_out}
+use std.nogc_sync_mut.io.time_ops.{time_now_nanos}
+use app.cli_debug.output_journal_v1.{JournalStreamV1, JournalSinkModeV1, output_journal_new_v1}
+use app.cli_debug.evidence_write_v1.{write_debug_evidence_bundle_v1}
+use app.cli_debug.ci_failure_contract_v1.{
+    CiRunIdentityV1, CiOutcomeV1, CiRawExitV1, CiFailureRecordV1, CiFailureLatchV1,
+    CiDumpStatusV1, CiArtifactSinkV1, CiFinishResultV1, CiStartV1,
+    ci_write_starting_status_v1, ci_finish_started_v1, ci_console_lines_v1, ci_failure_id_v1,
+}
+
+val _SUP_MAX_OUTPUT_BYTES: i64 = 1048576
+val _SUP_SESSION_CAP_BYTES: i64 = 1048576
+val _SUP_ENTRY_CAP_BYTES: i64 = 65536
+val _SUP_DRAIN_BUDGET_NS: i64 = 2000000000
+
+pub struct CiRunSpecV1:
+    base_dir: text
+    run_id: text
+    attempt: i64
+    worker: text
+    session_id: text
+    backend: text
+    incarnation: i64
+    test: text
+    build_id: text
+    program: text
+    args: [text]
+    timeout_ms: i64
+    dump_enabled: bool
+
+pub struct CiSuperviseResultV1:
+    finish: CiFinishResultV1
+    artifact_dir: text
+    console_lines: [text]
+
+fn _safe_segment(s: text) -> text:
+    s.replace("/", "_").replace("\\", "_").replace(":", "_")
+
+# Unique per run/attempt/worker/session. An existing directory is never reused:
+# a numeric suffix keeps two supervisors of the same identity apart.
+pub fn ci_artifact_dir_v1(base_dir: text, run_id: text, attempt: i64, worker: text, session_id: text) -> text:
+    val stem = base_dir + "/" + _safe_segment(run_id) + "/" + "{attempt}" + "/" + _safe_segment(worker) + "/" + _safe_segment(session_id)
+    if not file_exists(stem):
+        return stem
+    var n = 2
+    while n < 10000:
+        val candidate = stem + "-{n}"
+        if not file_exists(candidate):
+            return candidate
+        n = n + 1
+    stem + "-overflow"
+
+fn _after(haystack: text, marker: text) -> text:
+    val idx = haystack.index_of(marker)
+    if idx < 0:
+        return ""
+    haystack.substring(idx + marker.byte_len(), haystack.byte_len())
+
+fn _before(haystack: text, marker: text) -> text:
+    val idx = haystack.index_of(marker)
+    if idx < 0:
+        return haystack
+    haystack.substring(0, idx)
+
+# First `ASSERT-RECORD site=.. at file:line thread=.. cond=.. message=..` line
+# (assert_record_render_v1) in the child's output, or "" when none.
+fn _first_assert_line(output: text) -> text:
+    for raw in output.split("\n"):
+        val line = raw.trim()
+        if line.starts_with("ASSERT-RECORD "):
+            return line
+    ""
+
+fn _assert_failure(failure_id: text, line: text) -> CiFailureRecordV1:
+    val site = _before(_after(line, "site="), " at ")
+    val location = _before(_after(line, " at "), " thread=")
+    val thread = _before(_after(line, " thread="), " cond=")
+    val cond = _before(_after(line, " cond="), " message=")
+    val message = _after(line, " message=")
+    CiFailureRecordV1(
+        failure_id: failure_id, outcome: CiOutcomeV1.AssertAbort,
+        reason: "assertion failed", site: site, location: location,
+        actual: cond, expected: message, thread: thread,
+        raw: CiRawExitV1(exit_code: 134, signal: "SIGABRT", exception: ""))
+
+fn _plain_failure(failure_id: text, outcome: CiOutcomeV1, reason: text, raw_code: i64, signal: text) -> CiFailureRecordV1:
+    CiFailureRecordV1(
+        failure_id: failure_id, outcome: outcome, reason: reason, site: "", location: "supervisor",
+        actual: "", expected: "", thread: "",
+        raw: CiRawExitV1(exit_code: raw_code, signal: signal, exception: ""))
+
+fn _early_exit(sink_ok: bool, dir: text) -> CiSuperviseResultV1:
+    CiSuperviseResultV1(
+        finish: CiFinishResultV1(exit_code: 125, status_written: sink_ok, error_written: false, reporter_errors: ["artifact dir: create failed"]),
+        artifact_dir: dir, console_lines: [])
+
+fn _build_id_exact(build_id: text) -> bool:
+    build_id.starts_with("sha256:") and build_id.byte_len() == 71
+
+pub fn ci_supervise_v1<S: CiArtifactSinkV1>(sink: S, spec: CiRunSpecV1) -> CiSuperviseResultV1:
+    val dir = ci_artifact_dir_v1(spec.base_dir, spec.run_id, spec.attempt, spec.worker, spec.session_id)
+    if not dir_create_all(dir):
+        return _early_exit(false, dir)
+    val identity = CiRunIdentityV1(run_id: spec.run_id, attempt: spec.attempt, worker: spec.worker, session_id: spec.session_id, artifact_dir: dir)
+    val started_ns = time_now_nanos()
+    val start = CiStartV1(backend: spec.backend, incarnation: spec.incarnation, test: spec.test, build_id: spec.build_id, started_at_ns: started_ns)
+    # Step 1: starting status immediately, before launch. A reporter failure
+    # here must not stop the run; the final status is still attempted.
+    val _starting = ci_write_starting_status_v1(sink, identity, spec.backend, spec.incarnation, spec.test, spec.build_id, started_ns)
+    var journal = output_journal_new_v1(_SUP_SESSION_CAP_BYTES, _SUP_ENTRY_CAP_BYTES)
+    val journal_path = dir + "/output.jsonl"
+    val _sink_cfg = journal.configure_sink(JournalSinkModeV1.Both, journal_path)
+    # Launch. --on-assert=debug is an argument, never an exported env var.
+    var child_args: [text] = []
+    for a in spec.args:
+        child_args = child_args + [a]
+    child_args = child_args + ["--on-assert=debug"]
+    val ran = process_run_bounded(spec.program, child_args, spec.timeout_ms, _SUP_MAX_OUTPUT_BYTES)
+    val out = ran.0
+    val err = ran.1
+    val code = ran.2
+    journal.append(JournalStreamV1.Stdout, text_to_bytes(out))
+    journal.append(JournalStreamV1.Stderr, text_to_bytes(err))
+    # Step 2: latch the first failure (set-once).
+    val latch = CiFailureLatchV1()
+    val failure_id = ci_failure_id_v1("", "F-" + _safe_segment(spec.run_id) + "-{spec.attempt}-" + _safe_segment(spec.worker))
+    val assert_line = _first_assert_line(out + "\n" + err)
+    val launch_failed = code == -1 and (err.starts_with("command not found:") or err.starts_with("NOT_RUN:"))
+    if launch_failed:
+        val _l = latch.latch(_plain_failure(failure_id, CiOutcomeV1.LaunchFailed, "launch failed: " + err.trim(), code, ""))
+    else if process_bounded_timed_out(code, err):
+        val _t = latch.latch(_plain_failure(failure_id, CiOutcomeV1.Timeout, "deadline expired ({spec.timeout_ms} ms)", code, "SIGKILL"))
+    else if assert_line != "":
+        val _a = latch.latch(_assert_failure(failure_id, assert_line))
+    else if code != 0:
+        val _n = latch.latch(_plain_failure(failure_id, CiOutcomeV1.AssertAbort, "child exited with code {code}", code, ""))
+    # Step 5: evidence bundle only for a failure with an exact sha256 build id.
+    var dump = CiDumpStatusV1(status: "disabled", reason: "pass", bundle_root: "")
+    val first = latch.first()
+    if first.is_some():
+        val rec = first.unwrap()
+        if not spec.dump_enabled:
+            dump = CiDumpStatusV1(status: "disabled", reason: "--dump=off", bundle_root: "")
+        else if not _build_id_exact(spec.build_id):
+            dump = CiDumpStatusV1(status: "unavailable", reason: "no exact sha256 build id", bundle_root: "")
+        else:
+            val failure_txt = dir + "/failure.txt"
+            val body = "failure={rec.failure_id}\nreason={rec.reason}\nlocation={rec.location}\nactual={rec.actual}\nexpected={rec.expected}\n"
+            if file_write(failure_txt, body) and file_exists(journal_path):
+                match write_debug_evidence_bundle_v1(dir + "/bundle", spec.build_id, [journal_path, failure_txt]):
+                    case Ok(written):
+                        dump = CiDumpStatusV1(status: "written", reason: "", bundle_root: written.bundle_root)
+                    case Err(reason):
+                        dump = CiDumpStatusV1(status: "unavailable", reason: reason, bundle_root: "")
+            else:
+                dump = CiDumpStatusV1(status: "unavailable", reason: "evidence artifacts not writable", bundle_root: "")
+    # Steps 3-8: exit code fixed first, then error.md, then final status.json.
+    val now_ns = time_now_nanos()
+    val finish = ci_finish_started_v1(sink, identity, start, latch, journal, dump, now_ns + _SUP_DRAIN_BUDGET_NS, now_ns)
+    var console: [text] = []
+    if first.is_some():
+        console = ci_console_lines_v1(spec.test, first.unwrap(), dir + "/status.json", dir + "/error.md", dump)
+    CiSuperviseResultV1(finish: finish, artifact_dir: dir, console_lines: console)
