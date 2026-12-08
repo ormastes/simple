@@ -138,7 +138,7 @@ Extend existing spipe_docgen, SSpec and export owners. One edition manifest per 
 | C6 compatibility/release | Support/ABI matrix, producer handoffs, package formats, compiler RC/tool versions pinned separately; signature/provenance/license/rollback/closure. | Two clean reproducible unsigned payloads and final signed identity; upgrade/downgrade/rollback/reinstall every advertised Tier 1 target. |
 | C7 MDSOC+ tools | Shared parser/IR/runner/cache/solver/trace/semantic UI/text services; SOSIX/config ownership/async budgets/error codes/help/debug reports; prioritize TODOs by release reachability. | Forbidden dependency caught, reproducible defects; CLI/TUI/web/LLM operation parity; clean SDK build/test/debug/trace/spec/install. |
 
-Carryovers: B9-01 A2UI, B9-04 decorator default/strict conformance; B9-02/03 SOSIX host replacements, restart and installed Phase 4; B9-05 actual two-process display/input; B9-06 inference/specialization/safe any/thin SFFI by profile. B11-10/12 compiler/tools, B12-05/06 registry/SCV, B12-08 SSO. GPU/mobile/browser gate only advertised combinations. Preserve original [ledger][nov]. Reuse Carbon pack graph, qualification receipt and release authority; do not add duplicate scheduler or manifest.
+Carryovers: B9-01 A2UI, B9-04 decorator default/strict conformance; B9-02/03 SOSIX host replacements, restart and installed Phase 4; B9-05 actual two-process display/input; B9-06 inference/specialization/safe any/thin SFFI by profile. B11-10/12 compiler/tools, B12-05/06 registry/SCV, B12-08 SSO. GPU/mobile/browser gate only advertised combinations. Preserve original [ledger][nov]. Reuse Carbon pack graph, qualification receipt and release authority; do not add duplicate scheduler or manifest. **C7 baseline audit:** the synchronized checkout fails compiler-sync-io audit with 12 violations (sync-library imports in compiler common/frontend/HIR/semantics/backend/driver and app CLI/I/O, blocking-runtime imports in MIR/backend/driver/app CLI). No source, script or configuration changed in this documentation lane. Track the existing failures as release gaps, not document regressions; do not relax the baseline to make the audit green.
 
 ## 7. Simply home, every project and every public tool
 
@@ -193,6 +193,11 @@ Record revision, package/toolchain digest, fixture, OS/arch/backend/profile, act
 6. Independently qualify mail/messenger/container providers; complete runtime replacement, package compatibility and platform gates before promotion.
 
 ## Source map (original review pins)
+
+Earlier saved designs complement these repository records:
+- [Production readiness](https://chatgpt.com/library?file_id=libfile_fde3_f-8f0e3ab2ddb08191bc76852b46b8c542_d42b59d4f8f08191864ae013c9e4242e&account_id=personal) · [Caret trace](https://chatgpt.com/library?file_id=libfile_fde3_f-27e307c1e4fc81919aca3b9f109cac15_d42b59d4f8f08191864ae013c9e4242e&account_id=personal)
+- [Developer hub and messenger](https://chatgpt.com/library?file_id=libfile_0d07cbaa5df08191b0a735d457ae9dcf&account_id=personal) · [Distributed textual DB](https://chatgpt.com/library?file_id=libfile_6bcc022357408191a4a45f51bebcaf98&account_id=personal)
+- [Bootstrap and release separation](https://chatgpt.com/library?file_id=libfile_fde3_f-84da934a90688191944eb6cf5c1a7771_d42b59d4f8f08191864ae013c9e4242e&account_id=personal) · [SPK completion](https://chatgpt.com/library?file_id=libfile_fde3_f-787671325ffc819189569b2fc2a11e98_d42b59d4f8f08191864ae013c9e4242e&account_id=personal) · [Shared app infrastructure](https://chatgpt.com/library?file_id=libfile_fde3_f-a3b5a990b3b481919a798201060c19d4_d42b59d4f8f08191864ae013c9e4242e&account_id=personal)
 
 [simple]: https://github.com/ormastes/simple/tree/5942f0b5de97677e47caa25d7e311b9b42ab5ff6
 [simply]: https://github.com/ormastes/simply/tree/11a58e7713f61c6a11e3ebe49444dff890fea747
