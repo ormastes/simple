@@ -199,7 +199,7 @@ impl SessionHeap {
     /// whole free order is a function of the set of addresses alone. It is
     /// also faster than hash order: ending a session of 1 M live arrays took
     /// ~375 ms in hash order and ~138 ms sorted, the sort itself ~10 ms
-    /// (tests/session_heap_end_sweep_timing.rs, `session_end_sweep_timing`).
+    /// (tests/session_heap_freed_object_bytes.rs, `session_end_sweep_timing`).
     fn take_owned_objects(&mut self) -> Vec<RuntimeValue> {
         let mut addrs: Vec<usize> = std::mem::take(&mut self.owned).into_iter().collect();
         addrs.sort_unstable();
