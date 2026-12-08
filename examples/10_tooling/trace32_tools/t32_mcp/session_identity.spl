@@ -1,0 +1,106 @@
+# TRACE32 session identity: non-recycled session IDs with owner incarnation.
+#
+# Why this exists (M4 T32 worker, doc/05_design/app/t32_session_worker/design.md):
+# the bridge used to mint IDs as "t32_" + str(MCP_T32_SESSIONS.len() + 1).
+# Closing a session shrinks the list, so the next open reuses the ID of the
+# session just closed; a client holding the stale ID then talks to a different
+# connection with no error. IDs here come from a monotonic sequence that never
+# goes backwards within one owner, and carry the owner incarnation so a handle
+# minted by a previous process is recognised as stale instead of being matched
+# by position.
+#
+# Pure: the allocator is a value; `t32_session_id_alloc` returns the advanced
+# allocator plus the ID. Process wiring (pid / start tick) lives in the caller.
+# Local IDs are `t32_<incarnation>_<seq>`; the broker's qualified form
+# `<daemon>/t<sid>` is minted by the broker, not here.
+
+pub struct T32SessionIdAllocator:
+    incarnation: i64
+    next_seq: i64
+
+pub struct T32SessionIdParts:
+    incarnation: i64
+    seq: i64
+
+pub fn t32_session_id_allocator_new(incarnation: i64) -> T32SessionIdAllocator:
+    T32SessionIdAllocator(incarnation: incarnation, next_seq: 1)
+
+# Mint the next ID. The returned allocator must replace the caller's; the old
+# value never mints the same ID twice because `next_seq` only advances.
+pub fn t32_session_id_alloc(alloc: T32SessionIdAllocator) -> (T32SessionIdAllocator, text):
+    val seq = alloc.next_seq
+    val id = t32_session_id_format(T32SessionIdSeq(incarnation: alloc.incarnation, seq: seq))
+    val advanced = T32SessionIdAllocator(incarnation: alloc.incarnation, next_seq: seq + 1)
+    (advanced, id)
+
+pub struct T32SessionIdSeq:
+    incarnation: i64
+    seq: i64
+
+pub fn t32_session_id_format(parts: T32SessionIdSeq) -> text:
+    "t32_" + str(parts.incarnation) + "_" + str(parts.seq)
+
+# Strict unsigned decimal: `text.to_int()` accepts a sign and whitespace, which
+# an ID must not carry, so those are rejected before parsing.
+fn parse_decimal(s: text) -> Option<i64>:
+    if s.byte_len() == 0:
+        return None
+    var i = 0
+    while i < s.byte_len():
+        val code = s.byte_at(i)
+        if code < 48 or code > 57:
+            return None
+        i = i + 1
+    s.to_int()
+
+# Accepts only the `t32_<incarnation>_<seq>` form. The legacy positional form
+# `t32_<n>` has no incarnation and is reported as None so callers fail closed.
+pub fn t32_session_id_parse(id: text) -> Option<T32SessionIdParts>:
+    if not id.starts_with("t32_"):
+        return None
+    val body = id.substring(4, id.byte_len())
+    val parts = body.split("_")
+    if parts.len() != 2:
+        return None
+    var inc: Option<i64> = None
+    var seq: Option<i64> = None
+    var index = 0
+    for part in parts:
+        if index == 0:
+            inc = parse_decimal(part)
+        else:
+            seq = parse_decimal(part)
+        index = index + 1
+    if inc.is_none() or seq.is_none():
+        return None
+    Some(T32SessionIdParts(incarnation: inc.unwrap(), seq: seq.unwrap()))
+
+pub enum T32SessionIdCheck:
+    Live
+    NotFound
+    Stale(owner_incarnation: i64, id_incarnation: i64)
+    Malformed
+
+# Classify a client-supplied ID against the live owner. A well-formed ID from
+# another incarnation is `Stale` (the broker's `owner_lost`), never `NotFound`,
+# so a client can tell "my owner restarted" from "I typed the wrong ID".
+pub fn t32_session_id_check(id: text, owner_incarnation: i64, live_ids: [text]) -> T32SessionIdCheck:
+    val parsed = t32_session_id_parse(id)
+    if parsed.is_none():
+        return T32SessionIdCheck.Malformed
+    val parts = parsed.unwrap()
+    if parts.incarnation != owner_incarnation:
+        return T32SessionIdCheck.Stale(owner_incarnation: owner_incarnation, id_incarnation: parts.incarnation)
+    for live in live_ids:
+        if live == id:
+            return T32SessionIdCheck.Live
+    T32SessionIdCheck.NotFound
+
+# Owner incarnation for this process: pid-derived with a start tick mixed in so
+# a pid reused by the OS after a crash does not reproduce the old incarnation.
+pub fn t32_incarnation_from(pid: i64, start_tick_ms: i64) -> i64:
+    val tick = start_tick_ms % 1000000
+    val base = pid % 1000000
+    if base < 0 or tick < 0:
+        return 1
+    base * 1000000 + tick + 1
