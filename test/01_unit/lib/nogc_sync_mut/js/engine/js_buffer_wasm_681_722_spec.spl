@@ -1,0 +1,61 @@
+# Verification tests for JS/Wasm TODOs #681 and #722:
+# - #681: Buffer.from(new Uint8Array([...])) and Buffer.from(new ArrayBuffer(n))
+# - #722: Two WebAssembly.Instance objects from one WebAssembly.Module isolate memory, globals, and captured imports
+
+use std.spec.*
+use std.js.types.js_types.{JsValue}
+use std.js.engine.js_error.{JsLogger, LogLevel}
+use std.js.engine.interpreter_types.{js_to_string}
+use std.nogc_sync_mut.js.engine.runtime.{
+    JsRuntime,
+    NATIVE_WEBASSEMBLY_VALIDATE, NATIVE_WEBASSEMBLY_INSTANTIATE,
+    NATIVE_WEBASSEMBLY_COMPILE, NATIVE_WEBASSEMBLY_MODULE_CONSTRUCTOR,
+    NATIVE_WEBASSEMBLY_INSTANCE_CONSTRUCTOR, NATIVE_WEBASSEMBLY_MEMORY_CONSTRUCTOR,
+    NATIVE_WEBASSEMBLY_TABLE_CONSTRUCTOR, NATIVE_WEBASSEMBLY_GLOBAL_CONSTRUCTOR,
+    NATIVE_WEBASSEMBLY_MODULE_EXPORTS, NATIVE_WEBASSEMBLY_MODULE_IMPORTS
+}
+
+fn eval_rt(source: text) -> text:
+    var rt = JsRuntime.new(JsLogger.new("js-681-722-spec", LogLevel.Error))
+    match rt.eval(source):
+        Ok(v): js_to_string(v)
+        Err(e): "ERR: {e.message}"
+
+fn eval_wasm_rt(source: text) -> text:
+    var rt = JsRuntime.new(JsLogger.new("js-722-wasm-spec", LogLevel.Error))
+    val wa_id = rt.create_host_object()
+    rt.set_host_property(wa_id, "__simple_wasm_host", JsValue.Boolean(v: true))
+    rt._define_method_on(wa_id, "validate", NATIVE_WEBASSEMBLY_VALIDATE)
+    rt._define_method_on(wa_id, "instantiate", NATIVE_WEBASSEMBLY_INSTANTIATE)
+    rt._define_method_on(wa_id, "compile", NATIVE_WEBASSEMBLY_COMPILE)
+    rt._define_method_on(wa_id, "Module", NATIVE_WEBASSEMBLY_MODULE_CONSTRUCTOR)
+    match rt.get_host_property(wa_id, "Module"):
+        JsValue.Function(fn_id):
+            rt._define_method_on(fn_id, "exports", NATIVE_WEBASSEMBLY_MODULE_EXPORTS)
+            rt._define_method_on(fn_id, "imports", NATIVE_WEBASSEMBLY_MODULE_IMPORTS)
+        _: pass_dn
+    rt._define_method_on(wa_id, "Instance", NATIVE_WEBASSEMBLY_INSTANCE_CONSTRUCTOR)
+    rt._define_method_on(wa_id, "Memory", NATIVE_WEBASSEMBLY_MEMORY_CONSTRUCTOR)
+    rt._define_method_on(wa_id, "Table", NATIVE_WEBASSEMBLY_TABLE_CONSTRUCTOR)
+    rt._define_method_on(wa_id, "Global", NATIVE_WEBASSEMBLY_GLOBAL_CONSTRUCTOR)
+    rt.interpreter.define_global_value("WebAssembly", JsValue.Object(id: wa_id))
+    match rt.eval(source):
+        Ok(v): js_to_string(v)
+        Err(e): "ERR: {e.message}"
+
+describe "Buffer.from typed arrays and ArrayBuffer (#681)":
+    it "constructs Buffers from Uint8Array and ArrayBuffer without throwing":
+        expect(eval_rt(r"Buffer.from(new Uint8Array([104, 105])).toString('utf8')")).to_equal("hi")
+        expect(eval_rt(r"Buffer.from(new Uint8Array([226, 130, 172])).toString('utf8')")).to_equal("€")
+        expect(eval_rt(r"Buffer.from(new Uint8Array([1, 2, 3, 4]).subarray(1, 3)).toString('hex')")).to_equal("0203")
+        expect(eval_rt(r"Buffer.from(new ArrayBuffer(3)).toString('hex')")).to_equal("000000")
+        expect(eval_rt(r"var ab = new ArrayBuffer(2); var u = new Uint8Array(ab); u[0] = 0xab; u[1] = 0xcd; Buffer.from(ab).toString('hex')")).to_equal("abcd")
+
+describe "WebAssembly.Instance store and import isolation (#722)":
+    it "isolates linear memory, mutable globals, and captured imports across instances of one Module":
+        val wasm_mem = "[0,97,115,109,1,0,0,0,1,6,1,96,2,127,127,0,3,2,1,0,5,3,1,0,1,7,17,2,6,109,101,109,111,114,121,2,0,4,102,105,108,108,0,0,10,13,1,11,0,65,0,32,0,32,1,252,11,0,11]"
+        expect(eval_wasm_rt("var m = new WebAssembly.Module(new Uint8Array(" + wasm_mem + ")); var i1 = new WebAssembly.Instance(m); var i2 = new WebAssembly.Instance(m); i1.exports.fill(9, 4); var m1 = new Uint8Array(i1.exports.memory.buffer); var m2 = new Uint8Array(i2.exports.memory.buffer); [m1[0], m1[3], m2[0], m2[3]].join(',')")).to_equal("9,9,0,0")
+        val wasm_global = "[0,97,115,109,1,0,0,0,1,9,2,96,0,1,127,96,1,127,0,3,3,2,0,1,6,6,1,127,1,65,1,11,7,13,2,3,103,101,116,0,0,3,115,101,116,0,1,10,13,2,4,0,35,0,11,6,0,32,0,36,0,11]"
+        expect(eval_wasm_rt("var m = new WebAssembly.Module(new Uint8Array(" + wasm_global + ")); var i1 = new WebAssembly.Instance(m); var i2 = new WebAssembly.Instance(m); i1.exports.set(42); [i1.exports.get(), i2.exports.get()].join(',')")).to_equal("42,1")
+        val wasm_import = "[0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,2,9,1,3,101,110,118,1,102,0,0,3,2,1,0,7,7,1,3,114,117,110,0,1,10,6,1,4,0,16,0,11]"
+        expect(eval_wasm_rt(r"var m = new WebAssembly.Module(new Uint8Array(" + wasm_import + r")); var i1 = new WebAssembly.Instance(m, { env: { f: function() { return 11; } } }); var i2 = new WebAssembly.Instance(m, { env: { f: function() { return 29; } } }); [i1.exports.run(), i2.exports.run()].join(',')")).to_equal("11,29")
