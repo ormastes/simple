@@ -9,6 +9,23 @@ and HIR_CODEC_VERSION stay untouched).
 
 use compiler.common.diagnostics.span.{Span}
 use compiler.common.diagnostics.span_intern_v1.{span_intern_file_v1, span_file_text_v1}
+use compiler.common.data.node_lifecycle_contracts.{
+    NodeRegionTableV1, NodeRegionIdV1, NodeRegionHandleV1, PhaseAwaitOutcomeV1
+}
+use compiler.common.data.async_init_registry_v1.{
+    AsyncInitRegistryV1, AsyncInitProducerPermitV1,
+    async_init_registry_new_v1, async_init_attach_wait_port_v1,
+    async_init_claim_v1, async_init_publish_claimed_v1, async_init_fail_claimed_v1,
+    async_init_await_owned_field_v1, async_init_owned_slot_id_v1,
+    async_init_slot_count_v1
+}
+use compiler.common.cache_contract.canonical_cache_codec_v1.{
+    FrozenPayloadFormatV1,
+    canonical_frozen_immutable_encode_parts_v1,
+    canonical_frozen_immutable_decode_v1
+}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.text_bytes.{text_to_utf8_bytes, bytes_to_text, utf8_bytes_valid}
 use compiler.hir.hir_types.{HirModule, SymbolId}
 use compiler.hir.hir_definitions.{HirFunction, HirExpr, HirExprKind, HirStmt, HirStmtKind}
 
@@ -16,6 +33,11 @@ val HIR_EXPR_FLAG_HAS_TYPE: i64 = 1
 val HIR_EXPR_FLAG_UNINIT_MARKER: i64 = 2
 val HIR_EXPR_FLAG_BRACKET_SLICE: i64 = 4
 val HIR_EXPR_FLAG_ARROW_UPDATE: i64 = 8
+
+val HIR_SIDE_TABLE_TYPE_V1: text = "type_side_table"
+val HIR_SIDE_TABLE_EFFECT_V1: text = "effect_side_table"
+val HIR_SIDE_TABLE_BORROW_V1: text = "borrow_side_table"
+val HIR_COLUMN_FROZEN_SCHEMA_ID_V1: text = "simple.frozen-hir-column-arena/v1"
 
 class HirColumnArenaV1:
     span_file_ids: [i64]
@@ -223,6 +245,506 @@ fn hir_column_arena_stats_v1(arena: HirColumnArenaV1) -> HirColumnStatsV1:
         columnar_span_bytes_est: columnar_bytes
     )
 
+# ---------------------------------------------------------------------------
+# Lazy @support_async_immutable side tables & Kind-6 FrozenImmutable snapshot
+# ---------------------------------------------------------------------------
+@support_async_immutable("type_side_table", "effect_side_table", "borrow_side_table")
+class HirColumnAsyncSideTablesV1:
+    module_name: text
+    generation: i64
+    type_side_table: [text]
+    effect_side_table: [text]
+    borrow_side_table: [text]
+
+struct HirColumnAsyncStoreV1:
+    owner: NodeRegionTableV1
+    region: NodeRegionIdV1
+    registry: AsyncInitRegistryV1
+    module_nodes: Dict<text, NodeRegionHandleV1>
+    arenas: Dict<text, HirColumnArenaV1>
+    side_tables: Dict<text, HirColumnAsyncSideTablesV1>
+    next_node_tag: i64
+
+fn _hir_side_table_valid_v1(name: text) -> bool:
+    name == HIR_SIDE_TABLE_TYPE_V1 or name == HIR_SIDE_TABLE_EFFECT_V1 or name == HIR_SIDE_TABLE_BORROW_V1
+
+fn _hir_clone_texts_v1(src: [text]) -> [text]:
+    var out: [text] = []
+    for item in src:
+        out.push(item)
+    out
+
+fn _hir_clone_i64s_v1(src: [i64]) -> [i64]:
+    var out: [i64] = []
+    for item in src:
+        out.push(item)
+    out
+
+fn _hir_clone_node_dict_v1(src: Dict<text, NodeRegionHandleV1>) -> Dict<text, NodeRegionHandleV1>:
+    var out: Dict<text, NodeRegionHandleV1> = {}
+    for k in src.keys():
+        out[k] = src[k]
+    out
+
+fn _hir_clone_arena_dict_v1(src: Dict<text, HirColumnArenaV1>) -> Dict<text, HirColumnArenaV1>:
+    var out: Dict<text, HirColumnArenaV1> = {}
+    for k in src.keys():
+        out[k] = src[k]
+    out
+
+fn _hir_clone_side_tables_dict_v1(
+    src: Dict<text, HirColumnAsyncSideTablesV1>
+) -> Dict<text, HirColumnAsyncSideTablesV1>:
+    var out: Dict<text, HirColumnAsyncSideTablesV1> = {}
+    for k in src.keys():
+        out[k] = src[k]
+    out
+
+fn hir_column_async_side_tables_new_v1(module_name: text, generation: i64) -> HirColumnAsyncSideTablesV1:
+    HirColumnAsyncSideTablesV1(
+        module_name: module_name,
+        generation: generation,
+        type_side_table: [],
+        effect_side_table: [],
+        borrow_side_table: []
+    )
+
+fn hir_column_async_store_new_v1(epoch: i64 = 1) -> HirColumnAsyncStoreV1:
+    var owner = NodeRegionTableV1.create(1)
+    val region = owner.alloc_region()
+    val reg = async_init_attach_wait_port_v1(async_init_registry_new_v1(epoch))
+    val nodes: Dict<text, NodeRegionHandleV1> = {}
+    val arenas: Dict<text, HirColumnArenaV1> = {}
+    val tables: Dict<text, HirColumnAsyncSideTablesV1> = {}
+    HirColumnAsyncStoreV1(
+        owner: owner,
+        region: region,
+        registry: reg,
+        module_nodes: nodes,
+        arenas: arenas,
+        side_tables: tables,
+        next_node_tag: 1
+    )
+
+fn hir_column_async_register_module_v1(
+    store: HirColumnAsyncStoreV1,
+    module_name: text,
+    generation: i64,
+    arena: HirColumnArenaV1
+) -> Result<HirColumnAsyncStoreV1, text>:
+    if module_name == "":
+        return Err("hir column async: module_name must not be empty")
+    if store.module_nodes.contains_key(module_name):
+        return Err("E_ASYNC_INIT_DUPLICATE: hir column module '{module_name}' already registered")
+    var next_owner = store.owner
+    val node = match next_owner.alloc_node(store.region, store.next_node_tag):
+        case Ok(h): h
+        case Err(why): return Err("hir column async '{module_name}': {why}")
+    var next_nodes = _hir_clone_node_dict_v1(store.module_nodes)
+    next_nodes[module_name] = node
+    var next_arenas = _hir_clone_arena_dict_v1(store.arenas)
+    next_arenas[module_name] = arena
+    var next_tables = _hir_clone_side_tables_dict_v1(store.side_tables)
+    next_tables[module_name] = hir_column_async_side_tables_new_v1(module_name, generation)
+    Ok(HirColumnAsyncStoreV1(
+        owner: next_owner,
+        region: store.region,
+        registry: store.registry,
+        module_nodes: next_nodes,
+        arenas: next_arenas,
+        side_tables: next_tables,
+        next_node_tag: store.next_node_tag + 1
+    ))
+
+fn hir_column_async_claim_side_table_v1(
+    store: HirColumnAsyncStoreV1,
+    module_name: text,
+    side_table_name: text,
+    attempt: i64 = 1
+) -> Result<(HirColumnAsyncStoreV1, AsyncInitProducerPermitV1), text>:
+    if not _hir_side_table_valid_v1(side_table_name):
+        return Err("E_ASYNC_INIT_UNSUPPORTED: '{side_table_name}' is not an @support_async_immutable HIR side table")
+    if not store.module_nodes.contains_key(module_name):
+        return Err("E_ASYNC_INIT_MISSING: hir column module '{module_name}' is not registered")
+    val node = store.module_nodes[module_name]
+    val claimed = async_init_claim_v1(
+        store.registry, store.owner, node, side_table_name,
+        "[text]", "[text]", attempt)?
+    val next_store = HirColumnAsyncStoreV1(
+        owner: store.owner,
+        region: store.region,
+        registry: claimed.0,
+        module_nodes: store.module_nodes,
+        arenas: store.arenas,
+        side_tables: store.side_tables,
+        next_node_tag: store.next_node_tag
+    )
+    Ok((next_store, claimed.1))
+
+fn _hir_side_table_digest_v1(module_name: text, attr: text, rows: [text]) -> text:
+    var parts: [text] = [module_name, attr, "{rows.len()}"]
+    for row in rows:
+        parts.push("{row.byte_len()}:" + row)
+    sha256_text(parts.join("\n"))
+
+fn hir_column_async_publish_side_table_v1(
+    store: HirColumnAsyncStoreV1,
+    permit: AsyncInitProducerPermitV1,
+    module_name: text,
+    rows: [text]
+) -> Result<HirColumnAsyncStoreV1, text>:
+    if not _hir_side_table_valid_v1(permit.attr):
+        return Err("E_ASYNC_INIT_UNSUPPORTED: '{permit.attr}' is not an @support_async_immutable HIR side table")
+    if not store.side_tables.contains_key(module_name):
+        return Err("E_ASYNC_INIT_MISSING: hir column module '{module_name}' is not registered")
+    val digest = _hir_side_table_digest_v1(module_name, permit.attr, rows)
+    val published = async_init_publish_claimed_v1(store.registry, store.owner, permit, digest)?
+    val cur_tables = store.side_tables[module_name]
+    val copied_rows = _hir_clone_texts_v1(rows)
+    val next_type = if permit.attr == HIR_SIDE_TABLE_TYPE_V1: copied_rows else: _hir_clone_texts_v1(cur_tables.type_side_table)
+    val next_effect = if permit.attr == HIR_SIDE_TABLE_EFFECT_V1: copied_rows else: _hir_clone_texts_v1(cur_tables.effect_side_table)
+    val next_borrow = if permit.attr == HIR_SIDE_TABLE_BORROW_V1: copied_rows else: _hir_clone_texts_v1(cur_tables.borrow_side_table)
+    var next_tables = _hir_clone_side_tables_dict_v1(store.side_tables)
+    next_tables[module_name] = HirColumnAsyncSideTablesV1(
+        module_name: cur_tables.module_name,
+        generation: cur_tables.generation,
+        type_side_table: next_type,
+        effect_side_table: next_effect,
+        borrow_side_table: next_borrow
+    )
+    Ok(HirColumnAsyncStoreV1(
+        owner: store.owner,
+        region: store.region,
+        registry: published.0,
+        module_nodes: store.module_nodes,
+        arenas: store.arenas,
+        side_tables: next_tables,
+        next_node_tag: store.next_node_tag
+    ))
+
+fn hir_column_async_fail_side_table_v1(
+    store: HirColumnAsyncStoreV1,
+    permit: AsyncInitProducerPermitV1,
+    reason: text
+) -> Result<HirColumnAsyncStoreV1, text>:
+    if not _hir_side_table_valid_v1(permit.attr):
+        return Err("E_ASYNC_INIT_UNSUPPORTED: '{permit.attr}' is not an @support_async_immutable HIR side table")
+    val failed = async_init_fail_claimed_v1(store.registry, store.owner, permit, reason)?
+    Ok(HirColumnAsyncStoreV1(
+        owner: store.owner,
+        region: store.region,
+        registry: failed.0,
+        module_nodes: store.module_nodes,
+        arenas: store.arenas,
+        side_tables: store.side_tables,
+        next_node_tag: store.next_node_tag
+    ))
+
+fn hir_column_async_await_side_table_v1(
+    store: HirColumnAsyncStoreV1,
+    consumer: text,
+    module_name: text,
+    side_table_name: text
+) -> Result<(HirColumnAsyncStoreV1, PhaseAwaitOutcomeV1), text>:
+    if not _hir_side_table_valid_v1(side_table_name):
+        return Err("E_ASYNC_INIT_UNSUPPORTED: '{side_table_name}' is not an @support_async_immutable HIR side table")
+    if not store.module_nodes.contains_key(module_name):
+        return Err("E_ASYNC_INIT_MISSING: hir column module '{module_name}' is not registered")
+    val node = store.module_nodes[module_name]
+    val awaited = async_init_await_owned_field_v1(
+        store.registry, store.owner, node, side_table_name, consumer)?
+    val next_store = HirColumnAsyncStoreV1(
+        owner: store.owner,
+        region: store.region,
+        registry: awaited.0,
+        module_nodes: store.module_nodes,
+        arenas: store.arenas,
+        side_tables: store.side_tables,
+        next_node_tag: store.next_node_tag
+    )
+    Ok((next_store, awaited.1))
+
+fn hir_column_async_get_side_table_v1(
+    store: HirColumnAsyncStoreV1,
+    module_name: text,
+    side_table_name: text
+) -> Result<[text], text>:
+    if not _hir_side_table_valid_v1(side_table_name):
+        return Err("E_ASYNC_INIT_UNSUPPORTED: '{side_table_name}' is not an @support_async_immutable HIR side table")
+    if not store.module_nodes.contains_key(module_name) or not store.side_tables.contains_key(module_name):
+        return Err("E_ASYNC_INIT_MISSING: hir column module '{module_name}' is not registered")
+    val node = store.module_nodes[module_name]
+    val awaited = async_init_await_owned_field_v1(
+        store.registry, store.owner, node, side_table_name, "reader:" + module_name)?
+    match awaited.1:
+        case PhaseAwaitOutcomeV1.Ready(_):
+            val tbl = store.side_tables[module_name]
+            if side_table_name == HIR_SIDE_TABLE_TYPE_V1:
+                return Ok(_hir_clone_texts_v1(tbl.type_side_table))
+            if side_table_name == HIR_SIDE_TABLE_EFFECT_V1:
+                return Ok(_hir_clone_texts_v1(tbl.effect_side_table))
+            Ok(_hir_clone_texts_v1(tbl.borrow_side_table))
+        case PhaseAwaitOutcomeV1.Waiting:
+            Err("E_ATTR_NOT_READY: '{module_name}.{side_table_name}' is still pending")
+        case PhaseAwaitOutcomeV1.ProducerFailed(why):
+            Err("E_ATTR_NOT_READY: '{module_name}.{side_table_name}' failed: {why}")
+
+fn hir_column_async_side_table_slot_id_v1(
+    store: HirColumnAsyncStoreV1, module_name: text, side_table_name: text
+) -> i64:
+    if not store.module_nodes.contains_key(module_name):
+        return -1
+    async_init_owned_slot_id_v1(store.registry, store.module_nodes[module_name], side_table_name)
+
+fn hir_column_async_slot_count_v1(store: HirColumnAsyncStoreV1) -> i64:
+    async_init_slot_count_v1(store.registry)
+
+fn _hcar_lp_text(v: text) -> text:
+    "{v.byte_len()}:" + v
+
+fn _hcar_append_i64_list(parts: [text], values: [i64]) -> [text]:
+    var out = parts
+    out.push("{values.len()}")
+    for v in values:
+        out.push("{v}")
+    out
+
+fn _hcar_append_text_list(parts: [text], values: [text]) -> [text]:
+    var out = parts
+    out.push("{values.len()}")
+    for v in values:
+        out.push(_hcar_lp_text(v))
+    out
+
+fn _hcar_parse_i64_bytes(bs: [u8], start_pos: i64, stop_pos: i64) -> Result<i64, text>:
+    if start_pos >= stop_pos or start_pos < 0 or stop_pos > bs.len():
+        return Err("empty integer")
+    var neg = false
+    var start = start_pos
+    if bs[start] == 45u8:
+        neg = true
+        start = start + 1
+    if start >= stop_pos:
+        return Err("invalid integer")
+    var acc: i64 = 0
+    var i = start
+    while i < stop_pos:
+        val b = bs[i] as i64
+        if b < 48 or b > 57:
+            return Err("non-digit in integer")
+        val digit = b - 48
+        if neg:
+            # Allow down to INT64_MIN (-9223372036854775808) safely
+            if acc < (-9223372036854775807 - 1 + digit) / 10:
+                return Err("integer overflow")
+            acc = acc * 10 - digit
+        else:
+            if acc > (9223372036854775807 - digit) / 10:
+                return Err("integer overflow")
+            acc = acc * 10 + digit
+        i = i + 1
+    Ok(acc)
+
+fn _hcar_slice_bytes(bs: [u8], start_pos: i64, stop_pos: i64) -> [u8]:
+    var out: [u8] = []
+    var i = start_pos
+    while i < stop_pos and i < bs.len():
+        out.push(bs[i])
+        i = i + 1
+    out
+
+fn _hcar_take_line_bytes(bs: [u8], pos: i64) -> Result<(i64, i64, i64), text>:
+    if pos >= bs.len():
+        return Err("E_FROZEN_TAMPERED: truncated HCAR1 payload")
+    var end = pos
+    while end < bs.len() and bs[end] != 10u8:
+        end = end + 1
+    val next_pos = if end < bs.len() and bs[end] == 10u8: end + 1 else: end
+    Ok((pos, end, next_pos))
+
+fn _hcar_read_lp_bytes(bs: [u8], pos: i64) -> Result<(text, i64), text>:
+    if pos >= bs.len():
+        return Err("E_FROZEN_TAMPERED: truncated HCAR1 text entry")
+    var colon = pos
+    while colon < bs.len() and bs[colon] != 58u8:
+        if bs[colon] == 10u8:
+            return Err("E_FROZEN_TAMPERED: missing length colon before newline")
+        colon = colon + 1
+    if colon >= bs.len():
+        return Err("E_FROZEN_TAMPERED: missing length colon")
+    val len_val = _hcar_parse_i64_bytes(bs, pos, colon)?
+    val data_start = colon + 1
+    if len_val < 0 or len_val > bs.len() - data_start:
+        return Err("E_FROZEN_TAMPERED: HCAR1 text length out of bounds")
+    val stop = data_start + len_val
+    val slice = _hcar_slice_bytes(bs, data_start, stop)
+    if not utf8_bytes_valid(slice):
+        return Err("E_FROZEN_TAMPERED: invalid UTF-8 in HCAR1 text entry")
+    var next_pos = stop
+    if next_pos < bs.len():
+        if bs[next_pos] != 10u8:
+            return Err("E_FROZEN_TAMPERED: trailing bytes in HCAR1 text entry")
+        next_pos = next_pos + 1
+    Ok((bytes_to_text(slice), next_pos))
+
+fn _hcar_default_type_args_digest(module_name: text, type_args_digest: text) -> text:
+    if type_args_digest != "":
+        return type_args_digest
+    sha256_text("hir-column-arena/v1:" + module_name)
+
+fn hir_column_arena_encode_frozen_kind6_v1(
+    arena: HirColumnArenaV1,
+    side_tables: HirColumnAsyncSideTablesV1,
+    revision_id: text,
+    type_args_digest: text = ""
+) -> Result<[u8], text>:
+    var parts: [text] = [
+        "HCAR1",
+        _hcar_lp_text(side_tables.module_name),
+        "{side_tables.generation}"
+    ]
+    parts = _hcar_append_i64_list(parts, arena.span_file_ids)
+    parts = _hcar_append_i64_list(parts, arena.span_starts)
+    parts = _hcar_append_i64_list(parts, arena.span_ends)
+    parts = _hcar_append_i64_list(parts, arena.span_lines)
+    parts = _hcar_append_i64_list(parts, arena.span_cols)
+    parts = _hcar_append_i64_list(parts, arena.expr_kind_tags)
+    parts = _hcar_append_i64_list(parts, arena.expr_span_ids)
+    parts = _hcar_append_i64_list(parts, arena.expr_flags)
+    parts = _hcar_append_i64_list(parts, arena.stmt_kind_tags)
+    parts = _hcar_append_i64_list(parts, arena.stmt_span_ids)
+    parts = _hcar_append_text_list(parts, arena.fn_names)
+    parts = _hcar_append_i64_list(parts, arena.fn_span_ids)
+    parts = _hcar_append_i64_list(parts, arena.fn_stmt_offsets)
+    parts = _hcar_append_i64_list(parts, arena.fn_stmt_counts)
+    parts = _hcar_append_i64_list(parts, arena.unique_file_ids)
+    parts = _hcar_append_text_list(parts, side_tables.type_side_table)
+    parts = _hcar_append_text_list(parts, side_tables.effect_side_table)
+    parts = _hcar_append_text_list(parts, side_tables.borrow_side_table)
+    val payload_bytes = text_to_utf8_bytes(parts.join("\n"))
+    val resolved_args = _hcar_default_type_args_digest(side_tables.module_name, type_args_digest)
+    canonical_frozen_immutable_encode_parts_v1(
+        HIR_COLUMN_FROZEN_SCHEMA_ID_V1, resolved_args, revision_id,
+        FrozenPayloadFormatV1.Raw, payload_bytes)
+
+fn _hcar_read_i64_list_bytes(bs: [u8], start_pos: i64) -> Result<([i64], i64), text>:
+    val hdr = _hcar_take_line_bytes(bs, start_pos)?
+    val count = _hcar_parse_i64_bytes(bs, hdr.0, hdr.1)?
+    if count < 0:
+        return Err("E_FROZEN_TAMPERED: negative HCAR1 list count")
+    var pos = hdr.2
+    var out: [i64] = []
+    var i = 0
+    while i < count:
+        val item = _hcar_take_line_bytes(bs, pos)?
+        out.push(_hcar_parse_i64_bytes(bs, item.0, item.1)?)
+        pos = item.2
+        i = i + 1
+    Ok((out, pos))
+
+fn _hcar_read_text_list_bytes(bs: [u8], start_pos: i64) -> Result<([text], i64), text>:
+    val hdr = _hcar_take_line_bytes(bs, start_pos)?
+    val count = _hcar_parse_i64_bytes(bs, hdr.0, hdr.1)?
+    if count < 0:
+        return Err("E_FROZEN_TAMPERED: negative HCAR1 text count")
+    var pos = hdr.2
+    var out: [text] = []
+    var i = 0
+    while i < count:
+        val lp = _hcar_read_lp_bytes(bs, pos)?
+        out.push(lp.0)
+        pos = lp.1
+        i = i + 1
+    Ok((out, pos))
+
+fn hir_column_arena_decode_frozen_kind6_v1(
+    encoded: [u8],
+    module_name: text,
+    revision_id: text,
+    type_args_digest: text = ""
+) -> Result<(HirColumnArenaV1, HirColumnAsyncSideTablesV1), text>:
+    val resolved_args = _hcar_default_type_args_digest(module_name, type_args_digest)
+    val dec = canonical_frozen_immutable_decode_v1(
+        encoded, HIR_COLUMN_FROZEN_SCHEMA_ID_V1, resolved_args, revision_id)
+    if not dec.ok:
+        return Err(dec.error)
+    val obj = match dec.value:
+        case Some(v): v
+        case None: return Err("E_FROZEN_TAMPERED: missing decoded kind-6 hir column payload")
+    val fmt_ok = match obj.payload_format:
+        case FrozenPayloadFormatV1.Raw: true
+        case _: false
+    if not fmt_ok:
+        return Err("E_FROZEN_TAMPERED: unexpected kind-6 hir column payload format")
+    val bs = obj.payload_bytes
+    val hdr_line = _hcar_take_line_bytes(bs, 0)?
+    val hdr_slice = _hcar_slice_bytes(bs, hdr_line.0, hdr_line.1)
+    if not utf8_bytes_valid(hdr_slice) or bytes_to_text(hdr_slice) != "HCAR1":
+        return Err("E_FROZEN_TAMPERED: invalid HCAR1 header")
+    val mod_lp = _hcar_read_lp_bytes(bs, hdr_line.2)?
+    if mod_lp.0 != module_name:
+        return Err("E_FROZEN_TAMPERED: HCAR1 module_name mismatch")
+    val gen_line = _hcar_take_line_bytes(bs, mod_lp.1)?
+    val generation = _hcar_parse_i64_bytes(bs, gen_line.0, gen_line.1)?
+    var pos = gen_line.2
+    val sfids = _hcar_read_i64_list_bytes(bs, pos)?; pos = sfids.1
+    val sstarts = _hcar_read_i64_list_bytes(bs, pos)?; pos = sstarts.1
+    val sends = _hcar_read_i64_list_bytes(bs, pos)?; pos = sends.1
+    val slines = _hcar_read_i64_list_bytes(bs, pos)?; pos = slines.1
+    val scols = _hcar_read_i64_list_bytes(bs, pos)?; pos = scols.1
+    val ekinds = _hcar_read_i64_list_bytes(bs, pos)?; pos = ekinds.1
+    val espans = _hcar_read_i64_list_bytes(bs, pos)?; pos = espans.1
+    val eflags = _hcar_read_i64_list_bytes(bs, pos)?; pos = eflags.1
+    val skinds = _hcar_read_i64_list_bytes(bs, pos)?; pos = skinds.1
+    val sspans = _hcar_read_i64_list_bytes(bs, pos)?; pos = sspans.1
+    val fnames = _hcar_read_text_list_bytes(bs, pos)?; pos = fnames.1
+    val fspans = _hcar_read_i64_list_bytes(bs, pos)?; pos = fspans.1
+    val foffs = _hcar_read_i64_list_bytes(bs, pos)?; pos = foffs.1
+    val fcnts = _hcar_read_i64_list_bytes(bs, pos)?; pos = fcnts.1
+    val ufiles = _hcar_read_i64_list_bytes(bs, pos)?; pos = ufiles.1
+    val tside = _hcar_read_text_list_bytes(bs, pos)?; pos = tside.1
+    val eside = _hcar_read_text_list_bytes(bs, pos)?; pos = eside.1
+    val bside = _hcar_read_text_list_bytes(bs, pos)?; pos = bside.1
+    if pos != bs.len():
+        return Err("E_FROZEN_TAMPERED: trailing bytes in HCAR1 payload")
+    val n_spans = sfids.0.len()
+    if (sstarts.0.len() != n_spans or sends.0.len() != n_spans or
+            slines.0.len() != n_spans or scols.0.len() != n_spans):
+        return Err("E_FROZEN_TAMPERED: HCAR1 span column length mismatch")
+    val n_exprs = ekinds.0.len()
+    if espans.0.len() != n_exprs or eflags.0.len() != n_exprs:
+        return Err("E_FROZEN_TAMPERED: HCAR1 expr column length mismatch")
+    if skinds.0.len() != sspans.0.len():
+        return Err("E_FROZEN_TAMPERED: HCAR1 stmt column length mismatch")
+    val n_fns = fnames.0.len()
+    if fspans.0.len() != n_fns or foffs.0.len() != n_fns or fcnts.0.len() != n_fns:
+        return Err("E_FROZEN_TAMPERED: HCAR1 fn column length mismatch")
+    val arena = HirColumnArenaV1(
+        span_file_ids: sfids.0,
+        span_starts: sstarts.0,
+        span_ends: sends.0,
+        span_lines: slines.0,
+        span_cols: scols.0,
+        expr_kind_tags: ekinds.0,
+        expr_span_ids: espans.0,
+        expr_flags: eflags.0,
+        stmt_kind_tags: skinds.0,
+        stmt_span_ids: sspans.0,
+        fn_names: fnames.0,
+        fn_span_ids: fspans.0,
+        fn_stmt_offsets: foffs.0,
+        fn_stmt_counts: fcnts.0,
+        unique_file_ids: ufiles.0
+    )
+    val tables = HirColumnAsyncSideTablesV1(
+        module_name: mod_lp.0,
+        generation: generation,
+        type_side_table: tside.0,
+        effect_side_table: eside.0,
+        borrow_side_table: bside.0
+    )
+    Ok((arena, tables))
+
 export HirColumnArenaV1, HirColumnStatsV1
 export HIR_EXPR_FLAG_HAS_TYPE, HIR_EXPR_FLAG_UNINIT_MARKER
 export HIR_EXPR_FLAG_BRACKET_SLICE, HIR_EXPR_FLAG_ARROW_UPDATE
@@ -230,3 +752,12 @@ export hir_column_arena_new_v1, hir_column_arena_push_span_v1, hir_column_arena_
 export hir_column_arena_pack_expr_flags_v1, hir_column_arena_has_flag_v1
 export hir_column_arena_push_expr_v1, hir_column_arena_push_stmt_v1
 export hir_column_arena_from_module_v1, hir_column_arena_stats_v1
+export HIR_SIDE_TABLE_TYPE_V1, HIR_SIDE_TABLE_EFFECT_V1, HIR_SIDE_TABLE_BORROW_V1
+export HIR_COLUMN_FROZEN_SCHEMA_ID_V1
+export HirColumnAsyncSideTablesV1, HirColumnAsyncStoreV1
+export hir_column_async_side_tables_new_v1, hir_column_async_store_new_v1
+export hir_column_async_register_module_v1, hir_column_async_claim_side_table_v1
+export hir_column_async_publish_side_table_v1, hir_column_async_fail_side_table_v1, hir_column_async_await_side_table_v1
+export hir_column_async_get_side_table_v1, hir_column_async_side_table_slot_id_v1
+export hir_column_async_slot_count_v1
+export hir_column_arena_encode_frozen_kind6_v1, hir_column_arena_decode_frozen_kind6_v1
