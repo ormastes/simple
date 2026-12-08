@@ -349,7 +349,7 @@ entry per owned object and never dropped freed ones either.
   it grows, and grows anyway unless half the list was stale. For a malloc'd
   object it reads the registry only; for a slab float `core_float_slab_live`
   reads the slot's `kind` word (slab chunks are never unmapped). The C list
-  still holds every live session object (it is the twin's only record), so
+  still holds every live session object (`rt_session_heap_end` frees by one pass over it), so
   the compaction removes only stale entries. **The C side is unmeasured
   beyond the selfcheck**: no Stage 3 RSS run was made for it.
 - Red first, Rust (follow-up, 2026-12-08): the first test,
@@ -368,7 +368,8 @@ entry per owned object and never dropped freed ones either.
   address order within each registry shard (shard = fixed function of the
   address). Unit test `session_end_frees_in_address_order` FAILs with the sort
   removed and passes with it. Session end over 1 M live arrays
-  (`session_end_sweep_timing`, release, 5 reps, runs alternated):
+  (`session_end_sweep_timing`, release, 5 reps per run; base and sorted runs
+  alternated, the hash-order figure is one run):
   base (insertion-ordered Vec) 137-157 ms, hash order (#15377) 373-383 ms,
   sorted 135-176 ms (median ~138 ms), of which the sort is ~10 ms. Hash order
   was a 2.7x slowdown of the sweep; sorting removes it. In this bench
@@ -417,7 +418,7 @@ reaches the core-C runtime (Stage 3+) and is not part of that archive.
 Output identity, `src/app/test_runner_new/main.spl`, same route, base vs
 fix stage2: all 230 objects, the 4 unit libraries and all 261 SMF parts
 are byte-identical as content (object file names carry the producer
-identity, which differs). HIR cache entries were not compared. Their header
+identity, which differs). This doc records no HIR-header comparison. The header
 (`hir_cache_header` in `src/compiler/80.driver/driver_hir_cache.spl`) folds
 `_hir_cache_identity_scope()`, which is `frontend_parse_cache_scope()`
 (`src/compiler/10.frontend/frontend_parse_cache.spl`): the published
@@ -428,7 +429,7 @@ folds the `SIMPLE_CACHE_SCOPE` lane, backend, cpu, the cfg guard context and
 fingerprint>`, or an `uncacheable-<pid>-<time>` token when the executable
 cannot be hashed. Between these two stage2s the executable hash differs, which
 alone changes every header; that it is the *only* differing term is not
-established, since the lane and environment of the two runs were not recorded
+established: this doc does not record the `SIMPLE_CACHE_SCOPE` lane or the environment of the two runs
 (follow-up review, 2026-12-08). Both runs then fail the final link identically
 (`undefined symbol: rt_font_load_bytes`), which does not depend on this change.
 Parse growth on that closure: 683 -> 676 MiB at `parse:returned`.
