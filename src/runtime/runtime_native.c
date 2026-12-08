@@ -25756,36 +25756,49 @@ int64_t rt_channel_send(int64_t id, int64_t value) {
     return rt_channel_send_checked(id, value) == 1 ? 1 : 0;
 }
 
-int64_t rt_channel_recv(int64_t id) {
-    if (id < 0 || id >= RT_CHAN_MAX) return 0;
+/* Checked receive status is determined at the dequeue decision point under
+ * the same channel lock. The out word changes only on Present (1), so a
+ * real zero (or any other runtime word) never denotes absence.
+ *   1 = Present; 2 = OpenEmpty (nonblocking only); 0 = Closed/invalid.
+ * Legacy scalar entrypoints below deliberately retain their zero sentinel. */
+static int64_t rt_channel_pop_checked(int64_t id, int64_t* out, int blocking) {
+    if (out == NULL || id < 0 || id >= RT_CHAN_MAX) return 0;
     RtChannel* ch = &rt_channels[id];
     if (!ch->in_use) return 0;
     pthread_mutex_lock(&ch->lock);
-    while (ch->count == 0 && !ch->closed)
+    while (blocking && ch->count == 0 && !ch->closed)
         pthread_cond_wait(&ch->not_empty, &ch->lock);
-    int64_t val = 0;
+    int64_t status = 0;
     if (ch->count > 0) {
-        val = ch->queue[ch->head];
+        *out = ch->queue[ch->head];
         ch->head = (ch->head + 1) % ch->capacity;
         ch->count--;
+        status = 1;
+    } else if (!ch->closed) {
+        status = 2;
     }
     pthread_mutex_unlock(&ch->lock);
-    return val;
+    return status;
+}
+
+int64_t rt_channel_recv_checked(int64_t id, int64_t* out) {
+    return rt_channel_pop_checked(id, out, 1);
+}
+
+int64_t rt_channel_try_recv_checked(int64_t id, int64_t* out) {
+    return rt_channel_pop_checked(id, out, 0);
+}
+
+int64_t rt_channel_recv(int64_t id) {
+    int64_t value = 0;
+    (void)rt_channel_recv_checked(id, &value);
+    return value;
 }
 
 int64_t rt_channel_try_recv(int64_t id) {
-    if (id < 0 || id >= RT_CHAN_MAX) return 0;
-    RtChannel* ch = &rt_channels[id];
-    if (!ch->in_use) return 0;
-    pthread_mutex_lock(&ch->lock);
-    int64_t val = 0;
-    if (ch->count > 0) {
-        val = ch->queue[ch->head];
-        ch->head = (ch->head + 1) % ch->capacity;
-        ch->count--;
-    }
-    pthread_mutex_unlock(&ch->lock);
-    return val;
+    int64_t value = 0;
+    (void)rt_channel_try_recv_checked(id, &value);
+    return value;
 }
 
 void rt_channel_close(int64_t id) {
@@ -25808,6 +25821,10 @@ int64_t rt_channel_new(void) { return -1; }
 int64_t rt_channel_new_bounded(int64_t max_capacity) { (void)max_capacity; return -1; }
 int64_t rt_channel_send_checked(int64_t id, int64_t v) { (void)id; (void)v; return 0; }
 int64_t rt_channel_send(int64_t id, int64_t v) { (void)id; (void)v; return 0; }
+/* Status 3 identifies a provider without channel support. No output word
+ * is written; the legacy scalar ABI remains unchanged. */
+int64_t rt_channel_recv_checked(int64_t id, int64_t* out) { (void)id; (void)out; return 3; }
+int64_t rt_channel_try_recv_checked(int64_t id, int64_t* out) { (void)id; (void)out; return 3; }
 int64_t rt_channel_recv(int64_t id) { (void)id; return 0; }
 int64_t rt_channel_try_recv(int64_t id) { (void)id; return 0; }
 void rt_channel_close(int64_t id) { (void)id; }
