@@ -61,6 +61,8 @@ Design Target: `tui-core` compatible (zero GPU/`Engine2D` dependency; plain ANSI
 \x1b[36m│\x1b[0m  3. TUI core     : \x1b[32m[yes (core) | no (heavy/none)]\x1b[0m       -> yes      \x1b[36m│\x1b[0m
 \x1b[36m│\x1b[0m  4. Error report : \x1b[32m[disabled (default) | enabled]\x1b[0m       -> disabled \x1b[36m│\x1b[0m
 \x1b[36m│\x1b[0m     (if enabled) : org=ormastes, way=not, method=gh, level=severe    \x1b[36m│\x1b[0m
+\x1b[36m│\x1b[0m  5. SIMD         : \x1b[32m[enabled (true, default) | disabled (false)]\x1b[0m -> true\x1b[36m│\x1b[0m
+\x1b[36m│\x1b[0m  6. GPU offload  : \x1b[32m[disabled (false, default) | app | org]\x1b[0m     -> false\x1b[36m│\x1b[0m
 \x1b[36m└──────────────────────────────────────────────────────────────────────┘\x1b[0m
 ```
 
@@ -84,5 +86,48 @@ Design Target: `tui-core` compatible (zero GPU/`Engine2D` dependency; plain ANSI
 \x1b[36m├──────────────────────────────────────────────────────────────────────┤\x1b[0m
 \x1b[36m│\x1b[0m  Actions: [b] Bump version  [p] Dry-run pack+preflight  [d] Deploy   \x1b[36m│\x1b[0m
 \x1b[36m│\x1b[0m           [r] Check/Run register  [a] Auth login        [q] Cancel   \x1b[36m│\x1b[0m
+\x1b[36m└──────────────────────────────────────────────────────────────────────┘\x1b[0m
+```
+
+---
+
+## 5. First-Select GPU Offload Prompt (`spm install` / First App Setup)
+
+```text
+\x1b[36m┌──────────────────────────────────────────────────────────────────────┐\x1b[0m
+\x1b[36m│\x1b[0m \x1b[1mCompute Policy Setup — GPU Offload Opt-In (First Select)\x1b[0m             \x1b[36m│\x1b[0m
+\x1b[36m├──────────────────────────────────────────────────────────────────────┤\x1b[0m
+\x1b[36m│\x1b[0m Org: \x1b[33mormastes\x1b[0m   App: \x1b[33mide\x1b[0m (gpu_capable=true)                           \x1b[36m│\x1b[0m
+\x1b[36m│\x1b[0m SIMD: \x1b[32mtrue\x1b[0m (default enabled)   GPU offload: \x1b[33mfalse\x1b[0m (default disabled) \x1b[36m│\x1b[0m
+\x1b[36m├──────────────────────────────────────────────────────────────────────┤\x1b[0m
+\x1b[36m│\x1b[0m  [1] \x1b[1mKeep GPU offload disabled (false)\x1b[0m for ide  [default]            \x1b[36m│\x1b[0m
+\x1b[36m│\x1b[0m  [2] \x1b[1mEnable GPU offload for this app only\x1b[0m (ormastes/ide -> true)     \x1b[36m│\x1b[0m
+\x1b[36m│\x1b[0m  [3] \x1b[1mEnable GPU offload for entire org\x1b[0m (ormastes/* -> true)          \x1b[36m│\x1b[0m
+\x1b[36m│\x1b[0m  [4] \x1b[1mDisallow GPU offload for entire org\x1b[0m (ormastes/* -> false)       \x1b[36m│\x1b[0m
+\x1b[36m└──────────────────────────────────────────────────────────────────────┘\x1b[0m
+\x1b[32mSelect [1/2/3/4] (Enter = 1):\x1b[0m 
+```
+Once any option is selected, `gpu_configured: true` is persisted in `~/.config/simple/compute_policy.sdn` so future runs skip prompting cleanly.
+
+---
+
+## 6. Interactive Compute Policy Menu (`spm config compute` / `simple compute menu`)
+
+```text
+\x1b[36m┌──────────────────────────────────────────────────────────────────────┐\x1b[0m
+\x1b[36m│\x1b[0m \x1b[1mSimple Compute Policy Manager (SIMD & GPU Offload)\x1b[0m                   \x1b[36m│\x1b[0m
+\x1b[36m├──────────────────────────────────────────────────────────────────────┤\x1b[0m
+\x1b[36m│\x1b[0m Default (~/.config/simple/config.sdn): simd=\x1b[32mtrue\x1b[0m  gpu_offload=\x1b[33mfalse\x1b[0m  \x1b[36m│\x1b[0m
+\x1b[36m├──────────────────────┬─────────┬─────────────┬───────────────────────┤\x1b[0m
+\x1b[36m│\x1b[0m Scope (Org / App)    \x1b[36m│\x1b[0m SIMD    \x1b[36m│\x1b[0m GPU Offload \x1b[36m│\x1b[0m Backend / Configured  \x1b[36m│\x1b[0m
+\x1b[36m├──────────────────────┼─────────┼─────────────┼───────────────────────┤\x1b[0m
+\x1b[36m│\x1b[0m org: ormastes        \x1b[36m│\x1b[0m \x1b[32mallow\x1b[0m   \x1b[36m│\x1b[0m \x1b[33mdisallow\x1b[0m    \x1b[36m│\x1b[0m probe (configured)    \x1b[36m│\x1b[0m
+\x1b[36m│\x1b[0m   app: ide           \x1b[36m│\x1b[0m inherit \x1b[36m│\x1b[0m \x1b[32mallow\x1b[0m       \x1b[36m│\x1b[0m vulkan (configured)   \x1b[36m│\x1b[0m
+\x1b[36m│\x1b[0m   app: tiny-ping     \x1b[36m│\x1b[0m \x1b[33mdisallow\x1b[0m\x1b[36m│\x1b[0m disallow    \x1b[36m│\x1b[0m none (scalar)         \x1b[36m│\x1b[0m
+\x1b[36m├──────────────────────┴─────────┴─────────────┴───────────────────────┤\x1b[0m
+\x1b[36m│\x1b[0m [1] Edit global defaults (simd=true, gpu_offload=false)              \x1b[36m│\x1b[0m
+\x1b[36m│\x1b[0m [2] Toggle org policy (allow / disallow / lock gpu_offload & simd)   \x1b[36m│\x1b[0m
+\x1b[36m│\x1b[0m [3] Add or override per-app compute policy                           \x1b[36m│\x1b[0m
+\x1b[36m│\x1b[0m [4] Reset defaults (simd=true, gpu_offload=false)      [q] Save/Quit \x1b[36m│\x1b[0m
 \x1b[36m└──────────────────────────────────────────────────────────────────────┘\x1b[0m
 ```

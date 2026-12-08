@@ -17,24 +17,30 @@ flowchart TB
     NPM_HOOK["tools/npm-shared/error_report_postinstall.js\n(TTY/CI-guarded org vs tool consent)"]
   end
 
-  subgraph HOST_IO["src/lib/nogc_sync_mut/incident/* (Locked SDN Store & Outbox Transports)"]
+  subgraph HOST_IO["src/lib/nogc_sync_mut/incident & compute/* (Locked SDN Store & Transports)"]
     STORE["error_report_store_v1\n(~/.config/simple/error_report.sdn\n+ .simple/error_report.sdn)"]
+    COMP_STORE["compute_policy_store_v1\n(~/.config/simple/config.sdn [compute:]\n+ compute_policy.sdn + first-select prompt)"]
     DISPATCH["error_report_dispatcher_v1\n(gh CLI / HTTPS URL / ask TTY prompt)"]
     OUTBOX["outbox_store_v1\n(Offline retry queue)"]
   end
 
-  subgraph PURE["src/lib/common/incident/* (Zero-I/O Pure Policy & Adapters)"]
+  subgraph PURE["src/lib/common/incident & compute/* (Zero-I/O Pure Policy & Adapters)"]
     POLICY["error_report_policy_v1\n(Org -> Tool -> Project -> Env precedence)"]
+    COMP_POLICY["compute_policy_v1\n(simd=true, gpu_offload=false,\nOrg/App/Default precedence)"]
     GH_ADAPTER["github_adapter_v1\n(github_plan_publication_v1 + secret_mask_v1)"]
   end
 
   ER_MENU --> STORE
+  ER_MENU --> COMP_STORE
   SPK_INIT --> STORE
+  SPK_INIT --> COMP_STORE
   SPM_INIT --> POLICY
+  SPM_INIT --> COMP_POLICY
   DISPATCH --> POLICY
   DISPATCH --> GH_ADAPTER
   DISPATCH --> OUTBOX
   STORE --> POLICY
+  COMP_STORE --> COMP_POLICY
   NPM_HOOK -. "SDN user file" .- STORE
   SPM_DEPLOY --> SPM_INIT
 ```
@@ -44,7 +50,8 @@ flowchart TB
 | Layer | Owns | Excludes | Existing Dependencies Reused |
 |---|---|---|---|
 | Pure Incident Policy (`std.common.incident.error_report_policy_v1`) | Enums (`not/ask/always/inherit`, `gh/http/spool`, `severe/error/warn/info`), SDN codec, `config/tools/error_report_tools.sdn` 23-tool catalog defaults, org/tool precedence merge, URL/repo validation | Filesystem I/O, `env_get`, `process_run`, TTY prompts | `std.common.redaction.secret_mask_v1`, `std.common.incident.github_adapter_v1`, `std.common.sdn.*` |
-| Hosted Policy Store & Dispatcher (`std.nogc_sync_mut.incident.*`) | Locked atomic read/write of user/tool `error_report.sdn`, `DO_NOT_TRACK=1` env check, `run_with_tool_error_report_guard_v1` (with `stdio_protocol` MCP/LSP outbox queuing), `gh` search/create/comment, bounded HTTPS POST, interactive `ask` prompt | Interactive menus, package scaffolding, registry PR assembly | `std.nogc_sync_mut.io.{file_ops,env_ops,process_ops}`, `outbox_store_v1`, `spool_sink_v1` |
+| Pure Compute Policy (`std.common.compute.compute_policy_v1`) | `ComputeToggleV1` (`Allow`/`Disallow`/`Inherit`), default `simd: true`, `gpu_offload: false`, `config/tools/compute_policy_tools.sdn` catalog defaults, org/app/default precedence + `locked` org clamp + `SpkSimdTier` scalar mapping | Filesystem I/O, `env_get`, GPU driver calls | `std.common.spk.format.{SpkSimdTier}`, `std.common.sdn.*` |
+| Hosted Policy Store & Dispatcher (`std.nogc_sync_mut.{incident,compute}.*`) | Locked atomic read/write of user/tool `error_report.sdn`, `config.sdn` `compute:` section, and `compute_policy.sdn`; `DO_NOT_TRACK=1` & `SIMPLE_SIMD`/`SIMPLE_GPU_OFFLOAD` env checks; `run_with_tool_error_report_guard_v1`; `gh` search/create/comment; interactive `ask` & first-select GPU prompts | Interactive menus, package scaffolding, registry PR assembly | `std.nogc_sync_mut.io.{file_ops,env_ops,process_ops}`, `outbox_store_v1`, `spool_sink_v1` |
 | Install Consent Adapters (`app.spk_stub`, `tools/npm-shared/`) | Silent default-`not` initialization in `simple` self-install; TTY-only org-vs-tool prompt in `npm install` (skip if org configured or CI/non-TTY) | Unsolicited network calls, overwriting existing user config | Shared SDN schema matching `error_report_policy_v1` |
 | SPM Workspace & Deploy Menus (`app.spm`, `app.pkg`) | Guided `spm create` / `spm init` (binary type, arg mode, `tui-core`, `error_report`), `simple error-report menu`, npm-like `spm deploy` workflow | Custom hosted registry server, unmasked dumps | `app.pkg.{pack_cli,publish_cli,register_cli,github_registration,tools_gh}`, `std.cli.*` |
 
