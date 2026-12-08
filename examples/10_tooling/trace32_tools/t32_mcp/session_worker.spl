@@ -54,7 +54,6 @@ pub fn t32_bind_op(session_id: text, core: text, owner_incarnation: i64) -> Resu
             return Err("wrong_core: {core} not in session {session_id}")
     Err("not_found: session {session_id}")
 
-export T32OpBinding, t32_bind_op, t32_area_cursor_advance, t32_area_setup_ready, T32WorkerOp, t32_lifecycle_verb, t32_lifecycle_run
 # T32 session worker (M4): lifecycle ops (W3).
 # Design: doc/05_design/app/t32_session_worker/design.md
 # Pure module: target commands go through the injected exec seam
@@ -104,3 +103,52 @@ pub fn t32_lifecycle_run(op: T32WorkerOp, yes: bool, agent_mode: bool, policy_al
             Ok("go")
         _:
             Err("op has no lifecycle action: " + t32_lifecycle_verb(op))
+pub enum T32ObservationState:
+    JobRunning
+    JobFinished
+    TargetHalted
+    ProbeDisconnected
+
+pub struct T32Observation:
+    state: T32ObservationState
+    detail: text
+    stop_generation_delta: i64
+
+pub fn t32_observation_state_name(state: T32ObservationState) -> text:
+    match state:
+        T32ObservationState.JobRunning: "job_running"
+        T32ObservationState.JobFinished: "job_finished"
+        T32ObservationState.TargetHalted: "target_halted"
+        T32ObservationState.ProbeDisconnected: "probe_disconnected"
+
+fn t32_eval_flag(exec: fn(text) -> (text, i64), expr: text) -> Result<bool, text>:
+    val r = exec("EVAL " + expr)
+    if r.1 != 0:
+        return Err(expr + " failed rc=" + str(r.1) + ": " + r.0.trim())
+    val v = r.0.trim()
+    if v == "1":
+        return Ok(true)
+    if v == "0":
+        return Ok(false)
+    Err(expr + " unparseable: " + v)
+
+# Order: PING, PRACTICE.STATE(), STATE.RUN(). A failed PING is an Ok
+# ProbeDisconnected observation (never "running"); a failed state query is Err.
+pub fn t32_observe_with_exec(op: T32WorkerOp, core: text, exec: fn(text) -> (text, i64)) -> Result<T32Observation, text>:
+    var is_close = false
+    match op:
+        T32WorkerOp.Close: is_close = true
+        _: is_close = false
+    if is_close:
+        return Ok(T32Observation(state: T32ObservationState.JobFinished, detail: "lease released core=" + core, stop_generation_delta: 0))
+    val ping = exec("PING")
+    if ping.1 != 0:
+        return Ok(T32Observation(state: T32ObservationState.ProbeDisconnected, detail: "probe disconnected: " + ping.0.trim(), stop_generation_delta: 0))
+    val job_running = t32_eval_flag(exec, "PRACTICE.STATE()")?
+    val target_running = t32_eval_flag(exec, "STATE.RUN()")?
+    if not target_running:
+        return Ok(T32Observation(state: T32ObservationState.TargetHalted, detail: "halted core=" + core, stop_generation_delta: 1))
+    if job_running:
+        return Ok(T32Observation(state: T32ObservationState.JobRunning, detail: "practice running", stop_generation_delta: 0))
+    Ok(T32Observation(state: T32ObservationState.JobFinished, detail: "practice finished", stop_generation_delta: 0))
+export T32OpBinding, t32_bind_op, t32_area_cursor_advance, t32_area_setup_ready, T32WorkerOp, t32_lifecycle_verb, t32_lifecycle_run, T32ObservationState, T32Observation, t32_observation_state_name, t32_observe_with_exec

@@ -1,0 +1,50 @@
+# @req REQ-SSPEC-UNIT
+"""
+T32 worker W4: observation classification over a synthetic peer.
+Design: doc/05_design/app/t32_session_worker/design.md section 2 (W4), 5.
+"""
+
+use std.spec
+use app.mcp_t32.session_worker.{T32ObservationState, T32WorkerOp, t32_observe_with_exec, t32_observation_state_name}
+
+fn lookup(replies: [[text]], cmd: text) -> (text, i64):
+    for r in replies:
+        if cmd.starts_with(r[0]):
+            return (r[1], r[2].to_int() ?? 0)
+    ("unexpected command: " + cmd, 1)
+
+fn peer(replies: [[text]]) -> fn(text) -> (text, i64):
+    \cmd: lookup(replies, cmd)
+
+fn observed(replies: [[text]]) -> text:
+    val r = t32_observe_with_exec(T32WorkerOp.Observe, "0", peer(replies))
+    if r.is_err():
+        return "err"
+    t32_observation_state_name(r.unwrap().state)
+
+describe "T32 worker observation (W4)":
+    it "job running: PRACTICE.STATE()=1 and target running":
+        expect(observed([["PING", "OK", "0"], ["EVAL PRACTICE.STATE()", "1", "0"], ["EVAL STATE.RUN()", "1", "0"]])).to_equal("job_running")
+
+    it "job finished: PRACTICE.STATE()=0 and target running":
+        expect(observed([["PING", "OK", "0"], ["EVAL PRACTICE.STATE()", "0", "0"], ["EVAL STATE.RUN()", "1", "0"]])).to_equal("job_finished")
+
+    it "target halted wins over a running job and bumps stop generation":
+        val r = t32_observe_with_exec(T32WorkerOp.Observe, "0", peer([["PING", "OK", "0"], ["EVAL PRACTICE.STATE()", "1", "0"], ["EVAL STATE.RUN()", "0", "0"]])).unwrap()
+        expect(t32_observation_state_name(r.state)).to_equal("target_halted")
+        expect(r.stop_generation_delta).to_equal(1)
+
+    it "unreachable board is probe_disconnected, never running, and Ok not Err":
+        val r = t32_observe_with_exec(T32WorkerOp.Observe, "0", peer([["PING", "connection refused", "1"]]))
+        expect(r.is_ok()).to_equal(true)
+        val o = r.unwrap()
+        expect(t32_observation_state_name(o.state)).to_equal("probe_disconnected")
+        expect(o.detail).to_contain("connection refused")
+        expect(o.stop_generation_delta).to_equal(0)
+
+    it "a failed state query is an error, not a healthy running state":
+        expect(observed([["PING", "OK", "0"], ["EVAL PRACTICE.STATE()", "boom", "1"]])).to_equal("err")
+
+    it "close releases the lease without touching the target":
+        val r = t32_observe_with_exec(T32WorkerOp.Close, "0", peer([["Go", "no", "1"]])).unwrap()
+        expect(r.detail).to_contain("lease released")
