@@ -8,6 +8,7 @@ use std.nogc_async_mut.sosix.environment.{sosix_cwd}
 use std.common.crypto.sha256.{sha256_text}
 use std.io_runtime.{file_exists, file_read, file_write}
 use compiler.common.driver_core_types.{SourceFile}
+use compiler.driver.driver_build.native_entry_closure_receipt.{NativeEntryClosureSelectionV1, native_entry_closure_publish_records_v1, native_ordinary_source_admission_from_logical_v1}
 use compiler.driver.driver_preclosed_source_aliases.{driver_preclosed_source_aliases_v1,
     driver_preclosed_alias_resolution_count_v1}
 use compiler.driver.driver_preclosed_alias_index_v1.{driver_preclosed_source_aliases_indexed_v1,
@@ -77,6 +78,38 @@ fn expect_same_rows(left: [SourceFile], right: [SourceFile]):
         expect(left[index].module_name).to_equal(right[index].module_name)
         expect(left[index].content).to_equal(right[index].content)
         index = index + 1
+
+describe "ordinary file-worker proof over actual alias construction":
+    it "validates admitted physical rows while declining compact authority for logical aliases":
+        val root = fresh_root("ordinary-proof")
+        val original = fixture(root)
+        val aliased = with_snapshot_indexed(original, roots_of(root), root, true, root + "/queue").unwrap()
+        expect(aliased.len()).to_be_greater_than(original.len())
+        var identities: [text] = []
+        var digests: [text] = []
+        var sizes: [i64] = []
+        var seen: Dict<text, bool> = {}
+        for source in original:
+            if not seen.contains_key(source.path):
+                seen[source.path] = true
+                identities.push(source.path.substring(root.byte_len() + 1))
+                digests.push(sha256_text(source.content))
+                sizes.push(source.content.byte_len())
+        val selected = NativeEntryClosureSelectionV1(sha256_text("binding"), identities, digests, sizes)
+        val receipt = native_entry_closure_publish_records_v1(root + "/ordinary-selection.v1", selected).unwrap()
+        var paths: [text] = []
+        var logical_digests: [text] = []
+        var logical_sizes: [i64] = []
+        var names: [text] = []
+        for source in aliased:
+            paths.push(source.path)
+            logical_digests.push(sha256_text(source.content))
+            logical_sizes.push(source.content.byte_len())
+            names.push(source.module_name)
+        val proof = native_ordinary_source_admission_from_logical_v1(root, sha256_text("inventory"), 1,
+            selected, receipt, paths, logical_digests, logical_sizes, names)
+        expect(proof.is_ok()).to_equal(true)
+        expect(proof.unwrap().is_none()).to_equal(true)
 
 describe "preclosed alias index":
     it "replays the second consumer with zero import resolutions and identical rows":
