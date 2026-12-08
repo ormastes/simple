@@ -14,10 +14,10 @@ use std.nogc_sync_mut.io_runtime.{dir_create_all, file_exists, file_read, file_w
 use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
 use app.cli_debug.output_journal_v1.{output_journal_new_v1}
 use app.cli_debug.ci_failure_contract_v1.{
-    CiRunIdentityV1, CiDumpStatusV1, CiFailureLatchV1, CiFileSinkV1, CiStartV1, CiArtifactSinkV1,
-    ci_write_starting_status_v1, ci_finish_started_v1,
+    CiRunIdentityV1, CiDumpStatusV1, CiFailureLatchV1, CiFileSinkV1, CiStartV1, CiArtifactSinkV1, CiOutcomeV1,
+    ci_write_starting_status_v1, ci_finish_started_v1, ci_exit_code_for_record_v1,
 }
-use app.cli_debug.ci_supervisor_v1.{CiRunSpecV1, ci_artifact_dir_v1, ci_supervise_v1}
+use app.cli_debug.ci_supervisor_v1.{CiRunSpecV1, ci_artifact_dir_v1, ci_supervise_v1, ci_exit_failure_v1}
 
 val BUILD_ID = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
@@ -205,3 +205,40 @@ describe "starting status write failure":
         expect(r.finish.reporter_errors[0].contains("starting status.json")).to_equal(true)
         val status = file_read(r.artifact_dir + "/status.json")
         expect(status.contains("starting status.json")).to_equal(true)
+
+describe "exit classification without an ASSERT-RECORD":
+    it "raw 134 with no record is a Crash (SIGABRT) and exits 134":
+        # @req: REQ-014
+        step("sigabrt no record")
+        val rec = ci_exit_failure_v1("f1", 134)
+        expect(rec.outcome == CiOutcomeV1.Crash).to_equal(true)
+        expect(rec.raw.signal).to_equal("SIGABRT")
+        expect(ci_exit_code_for_record_v1(rec)).to_equal(134)
+
+    it "a POSIX signal death passes through as 128+N":
+        # @req: REQ-014
+        step("signal passthrough")
+        val rec = ci_exit_failure_v1("f2", 139)
+        expect(rec.outcome == CiOutcomeV1.Crash).to_equal(true)
+        expect(ci_exit_code_for_record_v1(rec)).to_equal(139)
+
+    it "unsigned NTSTATUS codes map to 134 with the code in raw.exception":
+        # @req: REQ-014
+        step("ntstatus unsigned")
+        val av = ci_exit_failure_v1("f3", 3221225477)
+        expect(av.outcome == CiOutcomeV1.Crash).to_equal(true)
+        expect(av.raw.exception).to_equal("0xC0000005")
+        expect(ci_exit_code_for_record_v1(av)).to_equal(134)
+        val bp = ci_exit_failure_v1("f4", 2147483651)
+        expect(bp.raw.exception).to_equal("0x80000003")
+        expect(ci_exit_code_for_record_v1(bp)).to_equal(134)
+        val neg = ci_exit_failure_v1("f5", -1073741819)
+        expect(neg.raw.exception).to_equal("0xC0000005")
+        expect(ci_exit_code_for_record_v1(neg)).to_equal(134)
+
+    it "a plain non-zero exit passes through unchanged":
+        # @req: REQ-014
+        step("plain passthrough")
+        val rec = ci_exit_failure_v1("f6", 3)
+        expect(rec.raw.exception).to_equal("")
+        expect(ci_exit_code_for_record_v1(rec)).to_equal(3)
