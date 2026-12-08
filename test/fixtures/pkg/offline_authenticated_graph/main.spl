@@ -1,0 +1,181 @@
+# Private offline graph fixture. Fixed RFC 8032 test vectors; no live keys,
+# registry publication, network transport or installed toolchain claim.
+use app.pkg.archive.*
+use app.pkg.archive_descriptor.{PackageDescriptorIdentity}
+use app.pkg.archive_host.{PackageArchiveHost}
+use app.pkg.archive_selection.{PackageArchiveRequest, select_package_archive}
+use app.pkg.archive_integrity.{package_bytes_sha256}
+use app.pkg.release_sidecar.{PackageReleaseSidecarBinding}
+use app.pkg.registry_dependency.{PackageRegistryDependency, decode_registry_dependency, encode_registry_dependencies}
+use app.pkg.registry_snapshot_export.*
+use app.pkg.registry_snapshot_signing.*
+use app.pkg.registry_snapshot.*
+use app.pkg.registry_policy.{PackageInstallPolicyContext, decode_package_registry_policy, require_registry_install_policy}
+use app.pkg.registry_release_shard.{registry_release_shard_key, lookup_package_release_shard}
+use app.pkg.registry_install.{PackageRegistryMetadataSource, PackageRegistryInstallRoot, PackageRegistryInstallPlan, read_registry_install_catalog, read_registry_install_sidecar}
+use app.pkg.registry_graph_plan.{plan_authenticated_registry_graph}
+use app.pkg.registry_graph_lock.{write_registry_graph_lock_noreplace, decode_registry_graph_lock}
+use app.pkg.registry_graph_replay.{replay_authenticated_registry_graph}
+use app.pkg.registry_offline.*
+use std.common.archive.ustar.UstarFile
+use std.common.sdn.value.SdnValue
+use std.common.sdn.encode.sdn_encode_canonical
+use std.common.base_encoding.utilities.text_to_bytes_linear
+use std.common.binary_inspect.hex_char_value
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_read_regular_no_follow_bounded_bytes}
+use std.io_runtime.{cwd, dir_create, file_write_bytes}
+
+val REGISTRY = "simple.drill"
+val HOST = "x86_64-unknown-linux-gnu"
+val ROOT_PACKAGE = "@drill/app"
+val DEP_PACKAGE = "@drill/lib-core-22"
+
+struct LocalRelease:
+    reviewed: PackageReviewedReleaseExport
+    archive: [u8]
+    digest: text
+
+fn checked(ok: bool, reason: text) -> Result<(), text>:
+    if not ok: return Err(reason)
+    Ok(())
+
+fn vector(value: text) -> [u8]:
+    var bytes: [u8] = []
+    var index = 0
+    while index < value.byte_len():
+        val high = hex_char_value(value.substring(index, index + 1))
+        val low = hex_char_value(value.substring(index + 1, index + 2))
+        if high < 0 or low < 0: panic("invalid fixed public test vector")
+        bytes.push((high * 16 + low) as u8)
+        index = index + 2
+    bytes
+
+fn release(name: text, version: text, kind: text, deps: [PackageRegistryDependency]) -> Result<LocalRelease, text>:
+    val identity = PackageDescriptorIdentity(registry: REGISTRY, name: name, version: version, kind: kind)
+    val pkg = SdnValue.Dict({"registry": SdnValue.String(REGISTRY), "name": SdnValue.String(name),
+        "version": SdnValue.String(version), "kind": SdnValue.String(kind)})
+    val descriptor_package = SdnValue.Dict({"schema": SdnValue.String("simple-package/1"), "registry": SdnValue.String(REGISTRY),
+        "name": SdnValue.String(name), "version": SdnValue.String(version), "kind": SdnValue.String(kind)})
+    val platform = SdnValue.Dict({"host": SdnValue.String(HOST), "profile": SdnValue.String("release")})
+    val compat = SdnValue.Dict({"package_epoch": SdnValue.Int(3)})
+    val artifact_role = SdnValue.Dict({"role": SdnValue.String("distribution")})
+    val dep_array = encode_registry_dependencies(deps)?
+    val descriptor = SdnValue.Dict({"package": descriptor_package,
+        "archive": SdnValue.Dict({"format": SdnValue.String("simple-spk-archive/1"), "container": SdnValue.String("tar"), "compression": SdnValue.String("gzip")}),
+        "artifact": artifact_role, "platform": platform, "compatibility": compat, "dependencies": dep_array})
+    val payload = text_to_bytes_linear("offline fixture " + name + "\n")
+    val archive = encode_package_archive([
+        UstarFile(path: "metadata/package.sdn", mode: 420, data: text_to_bytes_linear(sdn_encode_canonical(descriptor))),
+        UstarFile(path: "share/fixture/data.txt", mode: 420, data: payload)
+    ], package_buffered_archive_limits())?
+    val digest = package_bytes_sha256(archive)?
+    val artifact = SdnValue.Dict({"sha256": SdnValue.String(digest), "length": SdnValue.Int(archive.len()),
+        "artifact": artifact_role, "platform": platform, "compatibility": compat})
+    val sidecar = SdnValue.Dict({"schema": SdnValue.String("simple-registry-release/1"), "package": pkg,
+        "dependencies": dep_array, "artifacts": SdnValue.Array([artifact])})
+    val bytes = text_to_bytes_linear(sdn_encode_canonical(sidecar) + "\n")
+    val reviewed = PackageReviewedReleaseExport(publisher_id: "fixture-publisher",
+        sidecar: PackageReleaseSidecarBinding(identity: identity, sha256: package_bytes_sha256(bytes)?, length: bytes.len()),
+        sidecar_bytes: bytes, locations: [PackageReviewedArtifactLocation(sha256: digest, length: archive.len(),
+            https: "https://publisher.invalid/fixture/" + digest + ".spk")])
+    Ok(LocalRelease(reviewed: reviewed, archive: archive, digest: digest))
+
+fn qualify(root: text) -> Result<(), text>:
+    val dependency = decode_registry_dependency(SdnValue.Dict({"registry": SdnValue.String(REGISTRY),
+        "name": SdnValue.String(DEP_PACKAGE), "constraint": SdnValue.String("^1.0.0"),
+        "kind": SdnValue.String("library"), "role": SdnValue.String("distribution")}))?
+    val app = release(ROOT_PACKAGE, "1.0.0", "app", [dependency])?
+    val lib = release(DEP_PACKAGE, "1.5.0", "library", [])?
+    val snapshot_key = vector("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+    val shard_key = vector("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c")
+    val unsigned = export_unsigned_package_snapshot(PackageSnapshotExportInput(registry: REGISTRY, generation: 1, previous_generation: 0,
+        policy_revision: 1, previous_policy_revision: 0, previous_denial_content_sha256: None,
+        issued_unix_seconds: 100, expires_unix_seconds: 1000, now_unix_seconds: 110,
+        snapshot_public_key: snapshot_key, release_shard_public_key: shard_key, releases: [app.reviewed, lib.reviewed], denials: []))?
+    val scope = PackageSnapshotSigningScope(registry: REGISTRY, generation: 1, policy_revision: 1, now_unix_seconds: 110,
+        snapshot_sha256: unsigned.snapshot.sha256, denial_content_sha256: unsigned.denial_content_sha256,
+        snapshot_public_key: snapshot_key, release_shard_public_key: shard_key)
+    val seeds = PackageSnapshotRoleSeeds(snapshot_seed: vector("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"),
+        release_shard_seed: vector("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb"))
+    val signed = sign_package_snapshot_export(unsigned, scope, seeds)?
+    checked(signed.signatures.len() == unsigned.signing_requests.len(), "signature count mismatch")?
+    checked(dir_create(root + "/objects/sha256", true), "fixture object directory")?
+    checked(file_write_bytes(root + "/snapshot.sdn", unsigned.snapshot.bytes), "snapshot write")?
+    for object in unsigned.objects:
+        checked(file_write_bytes(root + "/" + object.relative_path, object.bytes), "metadata write")?
+    for signature in signed.signatures:
+        checked(file_write_bytes(root + "/" + signature.signature_path, signature.bytes), "signature write")?
+    checked(file_write_bytes(root + "/objects/sha256/" + app.digest + ".spk", app.archive), "app archive write")?
+    checked(file_write_bytes(root + "/objects/sha256/" + lib.digest + ".spk", lib.archive), "library archive write")?
+    val validated_root = require_registry_snapshot_directory(root)?
+    val trust = PackageSnapshotTrust(registry: REGISTRY, snapshot_key: snapshot_key, release_shard_key: shard_key,
+        now_unix_seconds: 110, minimum_generation: 1, previous_sha256: None, minimum_policy_revision: 1)
+    val snap_bytes = read_offline_registry_snapshot(validated_root, false)?
+    val sig_bytes = read_offline_registry_snapshot(validated_root, true)?
+    val snapshot = verify_package_snapshot(snap_bytes, sig_bytes, trust)?
+    checked(snapshot.sha256 == unsigned.snapshot.sha256 and snapshot.generation == 1, "snapshot identity mismatch")?
+    val policy_bytes = read_offline_registry_bound_document(validated_root, snapshot.policy_sha256, snapshot.policy_length)?
+    val policy = decode_package_registry_policy(policy_bytes, snapshot)?
+    val source = PackageRegistryMetadataSource.Offline(validated_root)
+    val shard = registry_release_shard_key(ROOT_PACKAGE)?
+    val catalog = read_registry_install_catalog(source, snapshot, PackageShardRequest(shard: shard, minimum_generation: 1, previous_sha256: None))?
+    val root_identity = app.reviewed.sidecar.identity
+    val reference = lookup_package_release_shard(catalog, root_identity)?
+    val sidecar = read_registry_install_sidecar(source, reference)?
+    val host = PackageArchiveHost(triple: HOST, cpu_baselines: [], libc: None, libc_version: None,
+        package_epoch: 3, compiler_abi: None, runtime_abi: None, plugin_abi: None)
+    val selection = select_package_archive(sidecar.artifacts, PackageArchiveRequest(role: "distribution", profile: "release", phase: None), host)?
+    val context = PackageInstallPolicyContext(policy: policy, release: reference, now_unix_seconds: 110)
+    require_registry_install_policy(selection, context)?
+    val root_plan = PackageRegistryInstallPlan(selection: selection, policy_context: context)
+    val authenticated = PackageRegistryInstallRoot(snapshot: snapshot, catalog: catalog, sidecar: sidecar, plan: root_plan)
+    val plan = plan_authenticated_registry_graph(root_plan, sidecar, catalog, snapshot, source, host)?
+    checked(plan.nodes.len() == 2 and plan.graph.edges.len() == 1, "dependency graph size mismatch")?
+    val inputs = package_bytes_sha256(text_to_bytes_linear("fixture locked inputs v1"))?
+    write_registry_graph_lock_noreplace(validated_root, "fixture.lock.sdn", plan.graph, inputs)?
+    val locked_bytes = file_read_regular_no_follow_bounded_bytes(validated_root + "/fixture.lock.sdn", 1048576)?
+    val lock = decode_registry_graph_lock(locked_bytes, inputs)?
+    val replayed = replay_authenticated_registry_graph(lock, authenticated, source, host)?
+    checked(replayed.nodes.len() == 2 and replayed.graph.edges.len() == 1, "frozen replay size mismatch")?
+    var root_seen = false
+    var dep_seen = false
+    for node in replayed.nodes:
+        val sel = node.selection
+        val archive = read_offline_registry_archive(validated_root, sel, 1048576)?
+        val files = decode_verified_package_archive(archive, sel.artifact.sha256, package_buffered_archive_limits())?
+        var payload_seen = false
+        for file in files:
+            if file.path == "share/fixture/data.txt":
+                checked(file.data == text_to_bytes_linear("offline fixture " + sel.identity.name + "\n"), "archive payload mismatch")?
+                payload_seen = true
+        checked(payload_seen, "archive payload missing")?
+        if sel.identity.name == ROOT_PACKAGE:
+            checked(sel.identity.version == "1.0.0" and sel.artifact.sha256 == app.digest, "root lock mismatch")?
+            root_seen = true
+        elif sel.identity.name == DEP_PACKAGE:
+            checked(sel.identity.version == "1.5.0" and sel.artifact.sha256 == lib.digest, "dependency lock mismatch")?
+            dep_seen = true
+        else: return Err("unexpected locked package")
+    checked(root_seen and dep_seen, "locked nodes missing")?
+    # Defensive failure controls: no metadata or artifact mutation leaves this private root.
+    var wrong_trust = trust
+    wrong_trust.now_unix_seconds = 1000
+    checked(verify_package_snapshot(snap_bytes, sig_bytes, wrong_trust).is_err(), "expired snapshot accepted")?
+    wrong_trust = trust
+    wrong_trust.minimum_generation = 2
+    checked(verify_package_snapshot(snap_bytes, sig_bytes, wrong_trust).is_err(), "old generation accepted")?
+    checked(verify_package_snapshot(snap_bytes, [0u8], trust).is_err(), "short signature accepted")?
+    checked(decode_verified_package_archive(lib.archive + [0u8], lib.digest, package_buffered_archive_limits()).is_err(), "modified archive accepted")?
+    val different = package_bytes_sha256(text_to_bytes_linear("different inputs"))?
+    checked(decode_registry_graph_lock(locked_bytes, different).is_err(), "stale lock input accepted")?
+    Ok(())
+
+fn main() -> i64:
+    val private = secure_temp_dir(cwd(), "offline-authenticated-graph-")
+    if private.is_err(): return 10
+    val result = qualify(private.unwrap())
+    if result.is_err():
+        print "OFFLINE_GRAPH_ERROR=" + result.unwrap_err()
+        return 11
+    print "PASS actual signed offline snapshot/shard, real SPK bytes, exact frozen dependency graph and expiry/digest refusal"
+    0
