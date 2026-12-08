@@ -1,0 +1,105 @@
+# @tag: unit, compiler, driver, hir_shard
+#
+# HIR pool worker store hand-off (driver_hir_shard_stage_v1). The worker ends
+# its lowering scope before the cache store runs and hands the encoded body to
+# a second scope through a `.hirstage` file in its ledger directory. The store
+# input must come back byte-identical, and anything that is not this module's
+# own complete stage must be refused (the module is then recorded UNCACHED).
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, process_run, getpid}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
+use std.common.crypto.sha256.{sha256_text}
+use compiler.driver.driver_hir_shard_stage_v1.{
+    DriverHirShardStageV1,
+    DRIVER_HIR_SHARD_STAGE_MAGIC_V1,
+    driver_hir_shard_stage_path_v1,
+    driver_hir_shard_stage_text_v1,
+    driver_hir_shard_stage_parse_v1}
+
+# A codec-shaped blob: header line, body lines, and a trailing newline.
+fn _blob() -> text:
+    "spl-hir-codec-v9\nM name=app.demo\nF main 2\n  ret 0\n\n"
+
+fn _stage(source_path: text, blob: text) -> DriverHirShardStageV1:
+    DriverHirShardStageV1(source_path: source_path, parser_record: "bodyful:" + sha256_text("binding"),
+        parser_binding: sha256_text("binding"), module_name: "app.demo",
+        module_path: source_path, digest: sha256_text(blob), blob: blob)
+
+fn _tmp_dir(tag: text) -> text:
+    val dir = "/tmp/hir_shard_stage_{tag}_{getpid()}"
+    val (_, _, rc) = process_run("mkdir", ["-p", dir])
+    expect(rc).to_equal(0)
+    dir
+
+describe "driver_hir_shard_stage_path_v1":
+    it "names one .hirstage per ledger row":
+        val p = driver_hir_shard_stage_path_v1("/q", "/src/a.spl")
+        expect(p).to_equal("/q/" + sha256_text("/src/a.spl") + ".hirstage")
+        expect(p == driver_hir_shard_stage_path_v1("/q", "/src/b.spl")).to_equal(false)
+
+    it "refuses an empty queue, an empty path or a multi-line path":
+        expect(driver_hir_shard_stage_path_v1("", "/src/a.spl")).to_equal("")
+        expect(driver_hir_shard_stage_path_v1("/q", "")).to_equal("")
+        expect(driver_hir_shard_stage_path_v1("/q", "/src/a\n.spl")).to_equal("")
+
+describe "driver_hir_shard_stage_text_v1 / parse_v1":
+    it "round-trips every field and the blob byte for byte":
+        val stage = _stage("/src/a.spl", _blob())
+        val text = driver_hir_shard_stage_text_v1(stage)
+        expect(text.starts_with(DRIVER_HIR_SHARD_STAGE_MAGIC_V1 + "\n")).to_equal(true)
+        val back = driver_hir_shard_stage_parse_v1(text, "/src/a.spl")
+        expect(back.is_some()).to_equal(true)
+        val got = back.unwrap()
+        expect(got.source_path).to_equal("/src/a.spl")
+        expect(got.parser_record).to_equal(stage.parser_record)
+        expect(got.parser_binding).to_equal(stage.parser_binding)
+        expect(got.module_name).to_equal("app.demo")
+        expect(got.module_path).to_equal("/src/a.spl")
+        expect(got.digest).to_equal(sha256_text(_blob()))
+        expect(got.blob).to_equal(_blob())
+        expect(got.blob.byte_len()).to_equal(_blob().byte_len())
+
+    it "keeps a blob that is only newlines, or carries no trailing newline":
+        val nl_only = "\n\n\n"
+        expect(driver_hir_shard_stage_parse_v1(driver_hir_shard_stage_text_v1(_stage("/s.spl", nl_only)), "/s.spl").unwrap().blob).to_equal(nl_only)
+        val bare = "spl-hir-codec-v9\nM name=x"
+        expect(driver_hir_shard_stage_parse_v1(driver_hir_shard_stage_text_v1(_stage("/s.spl", bare)), "/s.spl").unwrap().blob).to_equal(bare)
+
+    it "frames nothing for an empty blob, a wrong digest or a bad header field":
+        expect(driver_hir_shard_stage_text_v1(_stage("/s.spl", ""))).to_equal("")
+        var wrong_digest = _stage("/s.spl", _blob())
+        wrong_digest.digest = sha256_text("other")
+        expect(driver_hir_shard_stage_text_v1(wrong_digest)).to_equal("")
+        var multi_line_name = _stage("/s.spl", _blob())
+        multi_line_name.module_name = "app\ndemo"
+        expect(driver_hir_shard_stage_text_v1(multi_line_name)).to_equal("")
+        var empty_record = _stage("/s.spl", _blob())
+        empty_record.parser_record = ""
+        expect(driver_hir_shard_stage_text_v1(empty_record)).to_equal("")
+
+    it "refuses another module's stage":
+        val text = driver_hir_shard_stage_text_v1(_stage("/src/a.spl", _blob()))
+        expect(driver_hir_shard_stage_parse_v1(text, "/src/b.spl").is_none()).to_equal(true)
+        expect(driver_hir_shard_stage_parse_v1(text, "").is_none()).to_equal(true)
+
+    it "refuses a tampered blob, a truncated header and a wrong magic":
+        val text = driver_hir_shard_stage_text_v1(_stage("/src/a.spl", _blob()))
+        val tampered = text.replace("ret 0", "ret 1")
+        expect(tampered == text).to_equal(false)
+        expect(driver_hir_shard_stage_parse_v1(tampered, "/src/a.spl").is_none()).to_equal(true)
+        val cut = text.slice(0, text.index_of("app.demo", 0))
+        expect(driver_hir_shard_stage_parse_v1(cut, "/src/a.spl").is_none()).to_equal(true)
+        expect(driver_hir_shard_stage_parse_v1("", "/src/a.spl").is_none()).to_equal(true)
+        val other_magic = "hirstage-v0" + text.slice(DRIVER_HIR_SHARD_STAGE_MAGIC_V1.byte_len(), text.byte_len())
+        expect(driver_hir_shard_stage_parse_v1(other_magic, "/src/a.spl").is_none()).to_equal(true)
+
+    it "round-trips through the ledger file the worker writes":
+        val dir = _tmp_dir("rt")
+        val path = driver_hir_shard_stage_path_v1(dir, "/src/a.spl")
+        val stage = _stage("/src/a.spl", _blob())
+        expect(file_atomic_write(path, driver_hir_shard_stage_text_v1(stage))).to_equal(true)
+        val back = driver_hir_shard_stage_parse_v1(file_read(path), "/src/a.spl")
+        expect(back.is_some()).to_equal(true)
+        expect(back.unwrap().blob).to_equal(_blob())
+        expect(back.unwrap().digest).to_equal(stage.digest)
+        val _ = process_run("rm", ["-rf", dir])
