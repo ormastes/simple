@@ -583,7 +583,21 @@ fn join_isolated_thread(handle_id: i64) -> Option<Result<Value, CompileError>> {
     let worker = THREAD_HANDLES.lock().unwrap().remove(&handle_id)?;
     Some(match worker.join() {
         Ok(result) => result,
-        Err(_) => Err(CompileError::Runtime(format!("isolated thread {handle_id} panicked"))),
+        Err(payload) => {
+            let detail = if let Some(msg) = payload.downcast_ref::<&str>() {
+                (*msg).to_string()
+            } else if let Some(msg) = payload.downcast_ref::<String>() {
+                msg.clone()
+            } else {
+                String::new()
+            };
+            let message = if detail.is_empty() {
+                format!("isolated thread {handle_id} panicked")
+            } else {
+                format!("isolated thread {handle_id} panicked: {detail}")
+            };
+            Err(CompileError::panic_raised(&message))
+        }
     })
 }
 
@@ -1345,6 +1359,20 @@ mod backend_aware_spawn_tests {
         assert_eq!(spl_mutex_destroy(&[Value::Int(handle)]).unwrap(), Value::Nil);
         assert!(spl_mutex_lock(&[Value::Int(handle)]).is_err());
         assert!(spl_mutex_lock(&[Value::Int(0)]).is_err());
+    }
+
+    #[test]
+    fn join_isolated_thread_propagates_e3017_panic_payload() {
+        let handle_id = alloc_thread_handle_id();
+        let worker = std::thread::spawn(move || -> Result<Value, CompileError> {
+            std::panic::panic_any("worker boom");
+        });
+        THREAD_HANDLES.lock().unwrap().insert(handle_id, worker);
+        let err = rt_thread_join(&[Value::Int(handle_id)]).expect_err("panicking worker must return Err");
+        let payload = err
+            .panic_payload()
+            .expect("worker panic must carry E3017 panic payload");
+        assert!(payload.contains("worker boom"), "unexpected payload: {payload}");
     }
 }
 
