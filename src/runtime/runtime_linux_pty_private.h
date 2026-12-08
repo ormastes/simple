@@ -3,6 +3,7 @@
 
 #if defined(__APPLE__)
 #include <crt_externs.h>
+#include <sys/sysctl.h>
 #endif
 
 /* Included by runtime_process.c after the POSIX process and text helpers. */
@@ -419,6 +420,58 @@ static bool linux_pty_wait(struct LinuxPty* slot, int64_t begin, int64_t limit) 
     return true;
 }
 
+#if defined(__APPLE__)
+/* Unreaped leader pins the process group ID. Count non-zombie members via
+ * KERN_PROC_PGRP; snapshot failure fails closed (never treated as empty). */
+static int darwin_pty_group_live_count(pid_t group, size_t* live) {
+    if (group <= 1 || !live) return EINVAL;
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PGRP, group};
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        size_t bytes = 0;
+        if (sysctl(mib, 4, NULL, &bytes, NULL, 0) != 0) return errno ? errno : EIO;
+        if (bytes > 16U * 1024U * 1024U) return EOVERFLOW;
+        size_t capacity = bytes + 32U * sizeof(struct kinfo_proc);
+        struct kinfo_proc* procs = (struct kinfo_proc*)malloc(capacity);
+        if (!procs) return ENOMEM;
+        bytes = capacity;
+        if (sysctl(mib, 4, procs, &bytes, NULL, 0) != 0) {
+            int e = errno ? errno : EIO;
+            free(procs);
+            if (e == ENOMEM) continue;
+            return e;
+        }
+        if (bytes % sizeof(*procs) != 0) {
+            free(procs);
+            return EPROTO;
+        }
+        size_t count = 0;
+        for (size_t i = 0; i < bytes / sizeof(*procs); ++i) {
+            if (procs[i].kp_proc.p_stat != SZOMB) ++count;
+        }
+        free(procs);
+        *live = count;
+        return 0;
+    }
+    return EAGAIN;
+}
+
+static bool darwin_pty_group_drain(pid_t group, int64_t limit_ms) {
+    if (group <= 1) return false;
+    const struct timespec slice = {.tv_sec = 0, .tv_nsec = 5000000L};
+    int64_t begin = linux_pty_now_ms();
+    if (begin < 0) return false;
+    for (;;) {
+        size_t live = 1;
+        if (darwin_pty_group_live_count(group, &live) != 0) return false;
+        if (live == 0) return true;
+        int64_t now = linux_pty_now_ms();
+        if (now < 0 || now - begin >= limit_ms) return false;
+        (void)kill(-group, SIGKILL);
+        nanosleep(&slice, NULL);
+    }
+}
+#endif
+
 int64_t rt_pty_close(int64_t handle) {
     struct LinuxPty* slot = linux_pty_lock(handle);
     if (!slot) return rt_value_bool(handle > 0 && handle <= INT32_MAX);
@@ -431,9 +484,19 @@ int64_t rt_pty_close(int64_t handle) {
     if (slot->child > 0) {
         /* The unreaped leader still pins the original group. Stop remaining
          * members of that group before releasing the PID. */
+#if defined(__APPLE__)
+        /* Darwin XNU returns EPERM from kill(-pgrp, SIGKILL) when only zombies
+         * (or dying unsignalable members) remain in the pinned group. Verify
+         * zero non-zombie members via KERN_PROC_PGRP before reaping leader. */
+        if (kill(-slot->child, SIGKILL) == 0 || errno == ESRCH || errno == EPERM) {
+            if (!stopped) stopped = linux_pty_wait(slot, linux_pty_now_ms(), LINUX_PTY_KILL_MS);
+            if (stopped && slot->child > 1) stopped = darwin_pty_group_drain(slot->child, LINUX_PTY_KILL_MS);
+        } else stopped = false;
+#else
         if (kill(-slot->child, SIGKILL) == 0 || errno == ESRCH) {
             if (!stopped) stopped = linux_pty_wait(slot, linux_pty_now_ms(), LINUX_PTY_KILL_MS);
         } else stopped = false;
+#endif
         if (stopped && slot->child > 0) {
             pid_t reaped;
             do { reaped = waitpid(slot->child, NULL, 0); } while (reaped < 0 && errno == EINTR);
