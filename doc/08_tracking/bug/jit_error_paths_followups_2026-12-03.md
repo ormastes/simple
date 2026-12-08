@@ -451,7 +451,7 @@ and caveats in the perf report § 6 item 4). It native-built the probes in
 - **`!`:** a Stage 3-compiled program takes the pure-Simple twin's `Unwrap`
   arm (`src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl`), not the
   seed's lowering. On `None` and on a nil `text?` it exits 1 after `start`
-  with `panic: called \`!\` force-unwrap on a nil Option`; the interpreter
+  with ``panic: called `!` force-unwrap on a nil Option``; the interpreter
   prints `force unwrap failed: expected Some or Ok, got Option::None`, so
   the exit codes match and the texts do not (row 1101, fixed on
   `release/1.0.0` by `#15360` after this pin). A present `!` prints
@@ -460,8 +460,12 @@ and caveats in the perf report § 6 item 4). It native-built the probes in
 - **Runtime symbols through `extern fn` (r01-r07):** kind 5 exits 1 with
   `assertion failed: Assertion violation in function 'main': contract
   condition failed`; kind 0 exits 1 without the prefix; `_msg` appends
-  ` (why)`; a passing check returns; `rt_trap_div_zero` (div and mod) and
-  `rt_trap_index_oob` exit 1 with the interpreter's text. This is the
+  ` (why)` (the C runtime's wording; the interpreter puts the message
+  before `(contract condition failed)`); a passing check returns;
+  `rt_trap_div_zero` (div) and `rt_trap_index_oob` exit 1 with the text
+  the interpreter prints for `a / 0` and `xs[7]`, and the mod trap exits 1
+  with `error: semantic: modulo by zero` (the probe checks only
+  `modulo by zero`). This is the
   fork harness above, now on a bootstrap-built binary.
 - **Gaps at this pin (not counted):** native `xs[7]` exits 1 with
   `PANIC: bounds_check intrinsic index=7 len=3` (row 1100) and native
