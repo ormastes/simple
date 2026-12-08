@@ -1,7 +1,7 @@
 # JIT `run`: any program importing a comprehension runs fully interpreted (perf)
 
 - **Date:** 2026-11-06
-- **Status:** open
+- **Status:** wait-verify (list & dict comprehensions fixed in `src/compiler_rust`, pending seed rebuild)
 - **Severity:** P2 (perf)
 - **Area:** `src/compiler_rust/driver/src/exec_core.rs` `run_file_jit`; HIR lowering of comprehensions
 
@@ -41,3 +41,15 @@ restores JIT for all importers. As a stopgap, rewrite the 4 skia sites as plain 
   -> 0.05 s / 57 MB (JIT).
 - Note: the interpreter evaluates all filter conditions before any element expression; the
   desugar interleaves cond/expr per element (identical for pure code).
+
+## Resolution (2026-12-08 ARM64 — DictComprehension)
+
+- **Fix:** Desugared `Expr::DictComprehension` in HIR lowering (`lower_dict_comprehension` in `src/compiler_rust/compiler/src/hir/lower/expr/control.rs`, dispatched from `src/compiler_rust/compiler/src/hir/lower/expr/mod.rs`) into `do: var __dict_comp_N = {}; for pat in iter: [if cond:] __dict_comp_N[k] = v; __dict_comp_N`, matching `lower_list_comprehension`.
+- Removed `FallbackReason::Comprehension` from `Expr::DictComprehension` in `src/compiler_rust/compiler/src/compilability.rs` and updated `src/compiler_rust/compiler/src/hir/lower/tests/lenient_global_diag_tests.rs`.
+- **Verification:**
+  - `cargo test -p simple-compiler --test jit_dict_comprehension_and_leaf_match_elision`: 4/4 PASS (confirms `analyze_module(..., CompilabilityMode::HybridJit)` emits no `FallbackReason::Comprehension` and filtered int/text dict comprehensions + eval order + loop-var shadowing run in JIT).
+  - `test/01_unit/language/jit_list_comprehension_spec.spl`: 2/2 PASS (`--mode=interpreter`).
+  - `test/01_unit/language/comprehension_eval_order_and_shadow_spec.spl`: 5/5 PASS (`--mode=interpreter`).
+  - `test/01_unit/language/dict_comprehension_repro_spec.spl`: 2/2 PASS (`--mode=interpreter`).
+  - `test/01_unit/language/dict_comprehension_prevention_spec.spl`: 2/2 PASS (`--mode=interpreter`).
+- **Pending:** Rebuild `bin/local/simple` from `src/compiler_rust` to verify `DictComprehension` end-to-end under `SIMPLE_JIT_STRICT=1` (note: stage2 pure-Simple `src/compiler/50.mir/_MirLoweringExpr/builtin_method_extras.spl:1735` still rejects non-List comprehensions).

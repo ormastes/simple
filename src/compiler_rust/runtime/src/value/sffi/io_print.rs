@@ -1757,10 +1757,8 @@ mod tests {
             return String::new();
         }
         unsafe {
-            let base = ptr as *const u8;
-            let len = *(base.add(8) as *const u64) as usize;
-            let data = base.add(24);
-            String::from_utf8_lossy(std::slice::from_raw_parts(data, len)).into_owned()
+            let s = &*(ptr as *const crate::value::collections::RuntimeString);
+            String::from_utf8_lossy(s.as_bytes()).into_owned()
         }
     }
 

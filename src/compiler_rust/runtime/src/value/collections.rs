@@ -1147,6 +1147,9 @@ fn neon_byte_split_ranges(haystack: &str, delimiter: &str) -> Vec<(usize, usize)
 // Heap-allocated collection structures
 // ============================================================================
 
+/// Sentinel stored in [`RuntimeString::cp_len`] meaning "not computed yet".
+pub(crate) const STRING_CP_LEN_UNCOMPUTED: i64 = -1;
+
 /// A heap-allocated string
 #[repr(C)]
 pub struct RuntimeString {
@@ -1155,6 +1158,10 @@ pub struct RuntimeString {
     pub len: u64,
     /// Cached hash value
     pub hash: u64,
+    /// Cached Unicode scalar (code point) count, or `STRING_CP_LEN_UNCOMPUTED` (`-1`).
+    /// Computed lazily on first `rt_string_char_count` / `rt_len` / `rt_slice`
+    /// so repeated `.len()` calls on non-ASCII text stay O(1).
+    pub cp_len: std::sync::atomic::AtomicI64,
     // Followed by UTF-8 bytes (flexible array member)
 }
 
@@ -1191,6 +1198,7 @@ pub(crate) unsafe fn alloc_runtime_string(len: u64) -> Option<*mut RuntimeString
     }
     (*ptr).header = HeapHeader::new(HeapObjectType::String, size as u32);
     (*ptr).len = len;
+    std::ptr::addr_of_mut!((*ptr).cp_len).write(std::sync::atomic::AtomicI64::new(STRING_CP_LEN_UNCOMPUTED));
     Some(ptr)
 }
 
@@ -5659,6 +5667,23 @@ pub(crate) fn text_is_ascii_memo(string: RuntimeValue, bytes: &[u8]) -> bool {
 
 #[inline]
 pub(crate) fn text_cp_len_memo(string: RuntimeValue, bytes: &[u8]) -> usize {
+    if let Some(str_ptr) = get_typed_ptr::<RuntimeString>(string, HeapObjectType::String) {
+        unsafe {
+            let cached = (*str_ptr).cp_len.load(std::sync::atomic::Ordering::Relaxed);
+            if cached >= 0 {
+                return cached as usize;
+            }
+            let cp = if text_is_ascii_memo(string, bytes) {
+                bytes.len()
+            } else {
+                bytes.iter().filter(|b| (**b & 0xC0) != 0x80).count()
+            };
+            if let Ok(cp_i64) = i64::try_from(cp) {
+                (*str_ptr).cp_len.store(cp_i64, std::sync::atomic::Ordering::Relaxed);
+            }
+            return cp;
+        }
+    }
     if text_is_ascii_memo(string, bytes) {
         return bytes.len();
     }
@@ -5672,20 +5697,33 @@ pub(crate) fn text_cp_len_memo(string: RuntimeValue, bytes: &[u8]) -> usize {
 /// non-text receiver, matching `rt_string_len` and `rt_len`.
 #[no_mangle]
 pub extern "C" fn rt_string_char_count(string: RuntimeValue) -> i64 {
-    let len = rt_string_len(string);
-    if len < 0 {
-        return -1;
+    let str_ptr = as_typed_ptr!(string, HeapObjectType::String, RuntimeString, -1);
+    unsafe {
+        let cached = (*str_ptr).cp_len.load(std::sync::atomic::Ordering::Relaxed);
+        if cached >= 0 {
+            return cached;
+        }
+        let len = (*str_ptr).len;
+        if len == 0 {
+            (*str_ptr).cp_len.store(0, std::sync::atomic::Ordering::Relaxed);
+            return 0;
+        }
+        // Count lead bytes on the RAW bytes, like the C runtime's
+        // `spl_core_string_cp_len`: a byte-offset `substring`/`slice` that cuts
+        // inside a code point yields text that is not valid UTF-8, and its
+        // `len()` must not be the -1 "not text" answer.
+        let bytes = (*str_ptr).as_bytes();
+        let cp = if text_is_ascii_memo(string, bytes) {
+            bytes.len()
+        } else {
+            bytes.iter().filter(|b| (**b & 0xC0) != 0x80).count()
+        };
+        if let Ok(cp_i64) = i64::try_from(cp) {
+            (*str_ptr).cp_len.store(cp_i64, std::sync::atomic::Ordering::Relaxed);
+            return cp_i64;
+        }
+        cp as i64
     }
-    let data = rt_string_data(string);
-    if len == 0 || data.is_null() {
-        return 0;
-    }
-    // Count lead bytes on the RAW bytes, like the C runtime's
-    // `spl_core_string_cp_len`: a byte-offset `substring`/`slice` that cuts
-    // inside a code point yields text that is not valid UTF-8, and its
-    // `len()` must not be the -1 "not text" answer.
-    let bytes = unsafe { std::slice::from_raw_parts(data, len as usize) };
-    text_cp_len_memo(string, bytes) as i64
 }
 
 /// `to_digit` on a one-character text (ADR-005): `Some(0..=9)` for an ASCII
@@ -8049,7 +8087,7 @@ pub extern "C" fn rt_slice(collection: RuntimeValue, start: i64, end: i64, step:
                 // `s[i]` and `index_of` use. ASCII text (one word-wise scan)
                 // keeps byte == code point, so the copy below is unchanged.
                 let ascii = text_is_ascii_memo(collection, src);
-                let len = if ascii { byte_len } else { text_cp_len_bytes(src) as i64 };
+                let len = if ascii { byte_len } else { text_cp_len_memo(collection, src) as i64 };
                 let start = normalize_index(start, len).max(0).min(len);
                 let end = normalize_index(end, len).max(0).min(len);
 
@@ -11468,6 +11506,30 @@ mod text_len_slice_codepoint_tests {
         assert_eq!(rt_string_len(e), 6);
         assert_eq!(rt_string_char_count(t("")), 0);
         assert_eq!(rt_string_char_count(RuntimeValue::NIL), -1);
+    }
+
+    #[test]
+    fn non_ascii_len_caches_cp_count_after_first_call() {
+        for (unit, count) in [("\u{e9}", 1024usize), ("\u{1F600}", 70_000usize)] {
+            let owned = unit.repeat(count);
+            let rv = t(&owned);
+            let ptr = get_typed_ptr::<RuntimeString>(rv, HeapObjectType::String).unwrap();
+            unsafe {
+                assert_eq!(
+                    (*ptr).cp_len.load(std::sync::atomic::Ordering::Relaxed),
+                    STRING_CP_LEN_UNCOMPUTED
+                );
+            }
+            assert_eq!(rt_string_char_count(rv), count as i64);
+            unsafe {
+                assert_eq!(
+                    (*ptr).cp_len.load(std::sync::atomic::Ordering::Relaxed),
+                    count as i64
+                );
+            }
+            assert_eq!(rt_string_char_count(rv), count as i64);
+            assert_eq!(rt_len(rv), count as i64);
+        }
     }
 
     #[test]

@@ -273,23 +273,19 @@ fn attributions_from_separate_lowerer_runs_are_all_visible_at_link_time() {
     );
 }
 
-/// Lenient mode replaces an expression that has no HIR lowering with `nil`,
-/// which silently turns e.g. a dict comprehension into nil in compiled code.
-/// The drop must be recorded so the JIT entry path can fall back to the
-/// interpreter (`seed_run_comprehension_empty_hybrid_splice_2026-11-04`).
-/// List comprehensions are lowered for real since 5a7b65c59db, so they must
-/// NOT be recorded (recording them would push importers off the JIT).
+/// Both list and dict comprehensions are desugared to loops in HIR, so
+/// neither is recorded as dropped (`jit_comprehension_fallback_interprets_whole_program_2026-11-06`).
 #[test]
-fn lenient_lowering_records_dropped_comprehension_but_not_lowered_list_comprehension() {
+fn lenient_lowering_does_not_drop_list_or_dict_comprehensions() {
     let _ = crate::hir::lower::take_dropped_unsupported_exprs();
     let _ = lower_lenient_with_file(
-        "fn pairs(xs: [i64]) -> any:\n    {for x in xs: (x, x)}\n",
-        "dropped_dict_comprehension.spl",
+        "fn pairs(xs: [i64]) -> any:\n    {x: x * 2 for x in xs}\n",
+        "lowered_dict_comprehension.spl",
     );
     let dropped = crate::hir::lower::take_dropped_unsupported_exprs();
     assert!(
-        dropped.iter().any(|k| k == "DictComprehension"),
-        "dropped dict comprehension must be recorded, got {dropped:?}"
+        !dropped.iter().any(|k| k == "DictComprehension"),
+        "a lowered dict comprehension must not be recorded as dropped, got {dropped:?}"
     );
 
     let _ = lower_lenient_with_file(

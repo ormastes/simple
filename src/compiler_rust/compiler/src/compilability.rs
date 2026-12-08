@@ -856,8 +856,9 @@ fn analyze_expr(expr: &Expr, reasons: &mut Vec<FallbackReason>, mode: Compilabil
             if let Some(cond) = condition {
                 analyze_expr(cond, reasons, mode);
             }
+            // Dict comprehensions are desugared to a dict-building loop in HIR
+            // (`lower_dict_comprehension`), so they no longer force a fallback.
             add_reason(reasons, FallbackReason::CollectionOps);
-            add_reason(reasons, FallbackReason::Comprehension);
         }
 
         // Path expressions now lower through HIR/MIR and should not force

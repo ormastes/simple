@@ -2029,7 +2029,16 @@ impl<'a> MirLowerer<'a> {
                     && self.leaf_expr_ok(then_branch, param)
                     && else_branch.as_ref().is_none_or(|e| self.leaf_expr_ok(e, param))
             }
+            HirExprKind::LetIn { local_idx, value, body } => {
+                *local_idx != param && self.leaf_expr_ok(value, param) && self.leaf_expr_ok(body, param)
+            }
             HirExprKind::Block(stmts) => stmts.iter().all(|s| self.leaf_stmt_ok(s, param)),
+            HirExprKind::BuiltinCall { name, args } => {
+                matches!(
+                    name.as_str(),
+                    "rt_enum_check_variant" | "rt_enum_discriminant" | "rt_is_some" | "rt_is_none" | "rt_panic"
+                ) && args.iter().all(|a| self.leaf_expr_ok(a, param))
+            }
             HirExprKind::MethodCall { receiver, method, args, .. } => {
                 let builtin_receiver = receiver.ty == TypeId::STRING
                     || matches!(
@@ -2074,7 +2083,16 @@ impl<'a> MirLowerer<'a> {
     fn is_pure_builtin_read_method(method: &str) -> bool {
         matches!(
             method,
-            "len" | "byte_len" | "is_empty" | "starts_with" | "ends_with" | "contains" | "index_of"
+            "len"
+                | "byte_len"
+                | "is_empty"
+                | "starts_with"
+                | "ends_with"
+                | "contains"
+                | "index_of"
+                | "byte_at"
+                | "char_code_at"
+                | "char_at"
         )
     }
 
