@@ -164,6 +164,11 @@ MALLOC_ARENA_MAX=2 MALLOC_TRIM_THRESHOLD_=0`. Fix ran first, then base.
 - HIR slope per shard child, whole HIR load: base 2,253 to 2,544 KiB/module,
   fix 1,475 to 1,720.
 - Largest process (`time -v`): base 2,731 MiB, fix 2,544 MiB.
+- Rerun with the final branch code (scalar row count, session id read through
+  `transient_session_heap_id_v1`), fix stage2 `d312f0d3dec2c701`, against the
+  same base outputs: 273 objects and 261 SMF parts byte-identical; every shard
+  child `shared_text_hits=490500 shared_texts=48054`; HIR slope 1,443 to 1,807
+  KiB/module; largest process 2,542 MiB.
 
 ## What still blocks 6 GB
 
