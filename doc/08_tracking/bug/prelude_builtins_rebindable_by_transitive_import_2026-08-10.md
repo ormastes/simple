@@ -1,7 +1,7 @@
 # Prelude builtins (`exit`, `eprint`, `dprint`) are silently rebindable by a transitively imported top-level `fn`
 
 - **Date:** 2026-08-10
-- **Status:** PARTIALLY FIXED (2026-08-10, commit `d21332ede1f`) — `exit` is
+- **Status:** wait-verify (PARTIALLY FIXED 2026-08-10, commit `d21332ede1f`; `exit`/`dprint`/`panic` fenced in Rust seed, native HIR fence & Rust rebuild pending) — `exit` is
   fenced in both lanes and every shadow now warns. The general hazard (the other
   50 user-facing prelude names remain shadowable, by an explicit and now-stated
   policy) is still OPEN. The one live instance (`eprint`) is
@@ -547,3 +547,10 @@ work. Left as PARTIALLY FIXED / OPEN for the remainder, no code change.
 behaviour-preserving). Spec `test/01_unit/interpreter/prelude_dprint_unshadowable_spec.spl`
 (RED on deployed seed, GREEN on test-only seed). Remaining: the other 49 prelude names keep
 warn-only shadowing per the 2026-08-10 policy; 22 of them have real `src/**` definitions.
+
+## 2026-12-08 ARM64 Linux verification (A2-V8)
+
+- **Status:** `wait-verify`
+- `sh scripts/check/check-prelude-builtins-unshadowable.shs` (`SIMPLE_BIN=/home/yoon/dev/simple/bin/local/simple`): `PASS — 3 probes checked` (exit 0).
+- `test/01_unit/interpreter/prelude_dprint_unshadowable_spec.spl` (`--mode=interpreter`): 1/1 PASS.
+- `PRELUDE_UNSHADOWABLE` in `src/compiler_rust/compiler/src/interpreter_eval.rs:494` includes `["exit", "dprint", "panic"]`, absent from pure-Simple `src/compiler/` HIR; Rust test rebuild, pure-Simple native HIR fence, and second distinct `.spl` spec remain pending.

@@ -57,7 +57,7 @@ self-hosted CLI admission, MCP smoke, full-suite or complete C1 qualification.
 
 - **ID:** private_symbol_collision_sshd_four_names_2026-07-28
 - **Date:** 2026-07-28
-- **Status:** C1 and C2 LANDED in the Rust seed source (verified by inspection
+- **Status:** wait-verify — C1 and C2 LANDED in the Rust seed source (verified by inspection
   2026-11-25 — see note at end); the "C1/C2 still OPEN" wording in the
   2026-08-09 entry below is stale. Behavioral re-verification is blocked on
   this host (no cargo/Rust build in this lane). Source-side renames landed
@@ -276,3 +276,9 @@ Behavioral verification is NOT claimed: this lane forbids cargo/Rust builds,
 so the seed could not be rebuilt or its test suite run here. The residual
 language-level items (general private-symbol isolation, structural-return
 coverage limits noted in the 2026-11-10 section) remain as recorded there.
+
+## 2026-12-08 ARM64 Linux verification (A2-V8)
+
+- **Status:** `wait-verify`
+- `test/01_unit/compiler/35.semantics/private_glob_import_module_local_resolution_spec.spl` (`--mode=interpreter`): timed out at 54–55s (`rc=124`, in-process HIR lowering).
+- Rust seed C1/C2 rebuild, native JIT verification, and second distinct `.spl` spec remain pending.

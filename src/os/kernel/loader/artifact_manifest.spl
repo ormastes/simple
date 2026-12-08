@@ -55,13 +55,6 @@ use os.kernel.loader.spawn_authority.{spawn_effective_rights, spawn_rights_is_su
 # the primitive this freestanding-adjacent module's own header discipline (no
 # unproven runtime dependencies) allows.
 use os.crypto.sha256.{sha256}
-use std.common.contracts.execution.simpleos_executable_v1.{
-    ManifestTarget as CommonManifestTarget,
-    ManifestResourceLimits as CommonManifestResourceLimits,
-    ManifestArgument as CommonManifestArgument,
-    ManifestPreload as CommonManifestPreload,
-    SimpleArtifactManifest as CommonSimpleArtifactManifest
-}
 use std.common.structural.execution.simple_artifact_manifest_v1_codec.{
     encode_simple_artifact_manifest_v1_signing_bytes
 }
@@ -196,68 +189,6 @@ pub fn manifest_reason_trust_anchor_missing() -> text:
 pub fn manifest_reason_invalid_trust_anchor() -> text:
     """Trust-anchor key_id or 32-byte Ed25519 public key is malformed or conflicting."""
     "invalid_trust_anchor"
-
-pub struct ManifestTarget:
-    """A target triple. `"any"` in a field is an explicit wildcard; an EMPTY
-    field is NOT a wildcard (fail closed — an unset target never matches)."""
-    os: text
-    arch: text
-    abi: text
-
-pub struct ManifestResourceLimits:
-    """Hard ceilings the process is created with. `0` means "no manifest
-    opinion"; the system policy ceiling still applies on top."""
-    max_memory_bytes: i64
-    max_open_handles: i64
-    max_threads: i64
-    cpu_budget_us: i64
-
-pub struct ManifestArgument:
-    """One entry of the §12 `argument_schema`. The generated minimal arg parser
-    accepts exactly these names — nothing else is parsed."""
-    name: text
-    value_kind: text
-    required: bool
-    default_value: text
-
-pub struct ManifestPreload:
-    """One entry of the §12 `startup_preloads`. Either `source_arg` (bind to a
-    declared argument) or `fixed_path` (a constant path). Only DECLARED
-    preloads are ever opened — no directory scanning."""
-    source_arg: text
-    fixed_path: text
-    mode: text
-    required: bool
-    maximum_bytes: i64
-    access: text
-    prefault: bool
-    hash_policy: text
-
-pub struct ManifestCheck:
-    """Plain outcome struct — deliberately NOT a cross-module `Result`, whose
-    `Ok`/`Err` constructors do not resolve inside imported method bodies."""
-    ok: bool
-    reason: text
-
-pub struct SimpleArtifactManifest:
-    """The single §5.3 descriptor for every artifact kind."""
-    format_version: i64
-    artifact_kind: text
-    target: ManifestTarget
-    entrypoint: text
-    required_abi_features: [text]
-    required_services: [text]
-    required_capabilities: u32
-    resource_limits: ManifestResourceLimits
-    namespace_template: text
-    native_libraries: [text]
-    smf_libraries: [text]
-    interpreter: text
-    argument_schema: [ManifestArgument]
-    startup_preloads: [ManifestPreload]
-    content_hashes: [text]
-    signature: text
-    debug_identity: text
 
 # ============================================================================
 # Running target
@@ -758,52 +689,6 @@ fn _manifest_parse_signature_envelope(signature: text) -> _ParsedSignatureEnvelo
         return _ParsedSignatureEnvelope(ok: false, key_id: "", signature: [])
     _ParsedSignatureEnvelope(ok: true, key_id: key_id, signature: sig_bytes)
 
-fn _manifest_to_common_v1(m: SimpleArtifactManifest) -> CommonSimpleArtifactManifest:
-    var args_out: [CommonManifestArgument] = []
-    for arg in m.argument_schema:
-        args_out.push(CommonManifestArgument(
-            name: arg.name,
-            value_kind: arg.value_kind,
-            required: arg.required,
-            default_value: arg.default_value
-        ))
-    var preloads_out: [CommonManifestPreload] = []
-    for pre in m.startup_preloads:
-        preloads_out.push(CommonManifestPreload(
-            source_arg: pre.source_arg,
-            fixed_path: pre.fixed_path,
-            mode: pre.mode,
-            required: pre.required,
-            maximum_bytes: pre.maximum_bytes,
-            access: pre.access,
-            prefault: pre.prefault,
-            hash_policy: pre.hash_policy
-        ))
-    CommonSimpleArtifactManifest(
-        format_version: m.format_version,
-        artifact_kind: m.artifact_kind,
-        target: CommonManifestTarget(os: m.target.os, arch: m.target.arch, abi: m.target.abi),
-        entrypoint: m.entrypoint,
-        required_abi_features: m.required_abi_features,
-        required_services: m.required_services,
-        required_capabilities: m.required_capabilities,
-        resource_limits: CommonManifestResourceLimits(
-            max_memory_bytes: m.resource_limits.max_memory_bytes,
-            max_open_handles: m.resource_limits.max_open_handles,
-            max_threads: m.resource_limits.max_threads,
-            cpu_budget_us: m.resource_limits.cpu_budget_us
-        ),
-        namespace_template: m.namespace_template,
-        native_libraries: m.native_libraries,
-        smf_libraries: m.smf_libraries,
-        interpreter: m.interpreter,
-        argument_schema: args_out,
-        startup_preloads: preloads_out,
-        content_hashes: m.content_hashes,
-        signature: m.signature,
-        debug_identity: m.debug_identity
-    )
-
 pub fn manifest_trust_anchors_clear():
     """Remove all registered trust anchors (for key reset or test isolation)."""
     _manifest_trust_anchor_keys = []
@@ -893,7 +778,7 @@ pub fn manifest_sign_ed25519(
     if not _manifest_hash_list_contains(hashes, resolved_hash):
         hashes = [resolved_hash]
     val normalized_manifest = manifest_with_signature(m, "", hashes)
-    val signing = encode_simple_artifact_manifest_v1_signing_bytes(_manifest_to_common_v1(normalized_manifest), resolved_hash)
+    val signing = encode_simple_artifact_manifest_v1_signing_bytes(normalized_manifest, resolved_hash)
     if not signing.ok:
         return m
     val sig_bytes = pure_ed25519_sign(private_seed, public_key, signing.bytes)
@@ -925,7 +810,7 @@ pub fn manifest_verify_signature_with_anchors(
     val anchor = anchors[idx]
     if anchor.public_key.len() != 32:
         return ManifestCheck(ok: false, reason: manifest_reason_invalid_trust_anchor())
-    val signing = encode_simple_artifact_manifest_v1_signing_bytes(_manifest_to_common_v1(m), resolved_hash)
+    val signing = encode_simple_artifact_manifest_v1_signing_bytes(m, resolved_hash)
     if not signing.ok:
         return ManifestCheck(ok: false, reason: manifest_reason_signature_verification_failed())
     if not pure_ed25519_verify(anchor.public_key, signing.bytes, parsed.signature):

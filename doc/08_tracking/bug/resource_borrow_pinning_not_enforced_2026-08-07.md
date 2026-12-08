@@ -271,3 +271,12 @@ Dispositions: the `55.borrow` static MIR / `BorrowGraph` / `MirCallOrigin`
 enforcement checks are verified and passing (`ALREADY-FIXED-VERIFIED` for the
 static borrow-checker suite; full runtime pinning / region infrastructure remains
 architectural multi-layer scope outside `55.borrow`).
+
+## 2026-12-08 ARM64 Linux verification (A2-V8)
+
+- **Status:** `wait-verify`
+- `test/01_unit/compiler/resource/resource_borrow_pinning_spec.spl`: 3/3 PASS (`--mode=interpreter`)
+- `test/01_unit/compiler/resource/foreign_call_borrow_origin_spec.spl`: 8/8 PASS (`--mode=interpreter`)
+- `test/01_unit/compiler/resource/resource_move_while_borrowed_spec.spl`: 3/3 PASS (`--mode=interpreter`)
+- `test/01_unit/compiler/resource/resource_pinning_lifetime_spec.spl`: 6/6 PASS (`--mode=interpreter`)
+- Native/self-hosted runtime verification and architectural call-scoped runtime pinning remain pending.

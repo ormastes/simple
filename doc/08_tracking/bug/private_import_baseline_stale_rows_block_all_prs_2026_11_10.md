@@ -1,6 +1,6 @@
 # Stale private-import baseline rows blocked release PRs
 
-- **status:** FIX-IMPLEMENTED-VERIFICATION-PENDING
+- **status:** wait-verify
 
 The shell regression passed. Formal closure still requires separate executable
 reproducer and prevention specs.
@@ -25,3 +25,8 @@ Provider-reported token counts are unavailable for this verification.
 The comparable BugDB token category is other. The release snapshot has no
 structured token receipts for that category, so the average and ratio are
 unavailable.
+
+## 2026-12-08 ARM64 Linux verification (A2-V8)
+
+- `sh scripts/check/check-private-import-baseline.shs --selftest`: PASS (`PASS - selftest fixtures ok`, exit 0).
+- Status set to `wait-verify`: shell gate script lacks 2 distinct executable `_spec.spl` files for `close_evidence`.
