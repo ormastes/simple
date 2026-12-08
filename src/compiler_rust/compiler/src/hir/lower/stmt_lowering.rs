@@ -1134,15 +1134,27 @@ impl Lowerer {
                 }
 
                 let target = self.lower_expr(assign_target, ctx)?;
-                // A lambda written into a function-typed local takes its
-                // parameter and result types from the local, as a `let` with
-                // an annotation does (todo 1110).
-                let lambda_expected = match (&target.kind, &assign.value) {
-                    (HirExprKind::Local(_), ast::ast::Expr::Lambda { .. }) => {
-                        matches!(self.module.types.get(target.ty), Some(HirType::Function { .. })).then_some(target.ty)
+                // A lambda (or a `>>` composition) written into a
+                // function-typed local takes its parameter and result types
+                // from the local, as a `let` with an annotation does (todo 1110).
+                let fn_target = matches!(target.kind, HirExprKind::Local(_))
+                    && matches!(self.module.types.get(target.ty), Some(HirType::Function { .. }));
+                // (An operand lambda of `>>` would itself pick up the slot's
+                // type, which is only right for the left one: keep those as
+                // they are.)
+                let takes_slot_type = match &assign.value {
+                    ast::ast::Expr::Lambda { .. } => true,
+                    ast::ast::Expr::Binary {
+                        op: ast::ast::BinOp::ShiftRight | ast::ast::BinOp::Compose,
+                        left,
+                        right,
+                    } => {
+                        !matches!(**left, ast::ast::Expr::Lambda { .. })
+                            && !matches!(**right, ast::ast::Expr::Lambda { .. })
                     }
-                    _ => None,
+                    _ => false,
                 };
+                let lambda_expected = (fn_target && takes_slot_type).then_some(target.ty);
                 let value = match lambda_expected {
                     Some(fn_ty) => {
                         let prev_expected = std::mem::replace(&mut self.expected_target_type, Some(fn_ty));

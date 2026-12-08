@@ -54,6 +54,14 @@ impl Lowerer {
     /// captures a user local that is written later (`f = f >> g`).
     fn lower_compose(&mut self, left: HirExpr, right: HirExpr, ctx: &mut FunctionContext) -> LowerResult<HirExpr> {
         let n = ctx.locals.len();
+        // A composition written into a function-typed slot (`f = a >> b`,
+        // `val f: fn(i64) -> i64 = a >> b`) takes the slot's parameter type,
+        // as a lambda does (todo 1110): the slot keeps ONE signature, and the
+        // argument is handed on to `a` through `a`'s own declared boundary.
+        let expected_params: Option<Vec<TypeId>> = match self.expected_target_type.and_then(|t| self.module.types.get(t)) {
+            Some(HirType::Function { params, .. }) if params.len() == 1 => Some(params.clone()),
+            _ => None,
+        };
         let left_fn_ty = self.function_value_type(&left, ctx);
         let right_fn_ty = self.function_value_type(&right, ctx);
         let mut stmts = Vec::with_capacity(3);
@@ -81,9 +89,10 @@ impl Lowerer {
         };
         let body = call(&g_name, call(&f_name, Expr::Identifier(x_name.clone())));
         let params = [ast::LambdaParam { name: x_name, ty: None }];
-        // The composed closure takes what `f` takes, when that is known.
-        let param_types: Vec<TypeId> = match left_fn_ty.and_then(|t| self.module.types.get(t)) {
-            Some(HirType::Function { params, .. }) if params.len() == 1 => params.clone(),
+        // Otherwise the composed closure takes what `f` takes, when known.
+        let param_types: Vec<TypeId> = match (expected_params, left_fn_ty.and_then(|t| self.module.types.get(t))) {
+            (Some(params), _) => params,
+            (None, Some(HirType::Function { params, .. })) if params.len() == 1 => params.clone(),
             _ => Vec::new(),
         };
         let lambda = if param_types.is_empty() {
