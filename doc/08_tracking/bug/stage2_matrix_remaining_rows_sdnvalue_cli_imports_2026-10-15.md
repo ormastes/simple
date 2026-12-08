@@ -630,3 +630,13 @@ messages for `compiler.common.gpu_target_metadata` (arrow-update diagnostic
 near a nullable return type); these are observed messages, not a diagnosed
 cause of the timeout or the original SDN failure. Keep this change in draft
 until actual regression execution, and do not begin another full bootstrap.
+
+A separate default `run` invocation (not an explicit backend selection)
+using the same admitted binary, `SIMPLE_LIB=src`, and source pin
+`82461c6eb5e487f77aee239766584bf80a8d9397` timed out after 240 seconds with
+exit **124**. It entered source parsing/surface construction and emitted
+unresolved facade re-export diagnostic messages; no fixture assertion or
+backend-qualified verdict was produced. Log SHA-256
+`cc89dcf92f11fe616643ba98d2b8fdecd9586548ba59d97ebe23cf814565c594`.
+These two bounded standalone probes do not establish the repair. Keep
+PR #15612 draft; no full bootstrap retry is started.
