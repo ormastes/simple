@@ -34,3 +34,7 @@ Choose one:
 
 The script forbids a verification lane from rewriting the baseline, so a lane
 must not do it.
+
+## Update 2026-12-08 (ARM64 Linux verification)
+
+- Re-verified `NO_DIRECT_RT_SELFTEST_CHILD=1 sh scripts/check/check-no-direct-rt.shs --roots src --rev HEAD`: exit `1`, `forbidden_product=6380` vs frozen baseline `6290` (`scanned_files=21147`, `direct_total=13736`, `allowed_provider=7356`, `extern_declarations=6780`). Status remains `open`.

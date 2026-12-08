@@ -239,3 +239,23 @@ Binary: `SIMPLE_LIB=<worktree>/src C:/dev/keep/seeds/simple-local-20261127l.exe 
 
   The spec and the product policy disagree, which is an owner call. The assertions were not changed.
 - `legacy_web_gui_wm_font_route_spec` 1/2: browser/CSS route, postponed by lane policy.
+
+## Update 2026-12-08 (ARM64 Linux verification & spec fixes)
+
+Verified via `bin/local/simple test <spec> --mode=interpreter`:
+
+- **Fixed (stale source/contract drift in spec):**
+  - `test/02_integration/os/port/make_os_disk_fat32_integrity_spec.spl`: 2/3 -> **3/3 PASS**. `scripts/os/make_os_disk.c` now `#include`s `scripts/os/make_os_disk_support.inc.c`, where `geometry_for_cluster_size`, `write_fat32_fsinfo`, and the FAT32 metadata writes were moved; updated the spec to assert the `#include` and check those moved tokens in `make_os_disk_support.inc.c`.
+  - `test/03_system/app/simpleos/feature/tmux_simpleos_spec.spl`: 14/15 -> **15/15 PASS**. `copy-mode` was implemented in `src/os/apps/smux/service_queries.spl` (which deliberately removed `"copy-mode"` from `smux_is_deferred_feature`), so updated line 253 from `true` to `false`.
+- **Verified already green on ARM64 Linux:**
+  - `test/03_system/app/simple_2d/feature/legacy_web_gui_wm_font_route_spec.spl`: **2/2 PASS**
+  - `test/03_system/quality/code_quality/warning_allow_root_cause_cleanup_spec.spl`: **3/3 PASS**
+  - `test/03_system/hardware/t32_tools/qemu_manual_spec.spl`: **1/1 PASS**
+  - `test/03_system/os/qemu/windows_sosix_qemu_matrix_runner_spec.spl`: **3/3 PASS**
+- **Verified still red/skipped:**
+  - `test/01_unit/lib/nogc_sync_mut/js/engine/js_vm_reclamation_spec.spl`: 0/4 (deliberate REQ-WEB-BROWSER-016..018)
+  - `test/03_system/compiler/rtl_mdsoc_byte_equal_spec.spl`: 2/6 (+ 3 skipped, missing baseline md)
+  - `test/03_system/app/simpleos/feature/simpleos_proton_substrate_spec.spl`: 7/10
+  - `test/03_system/os/vulkan/board_vulkan_img_bxe_submit_readback_system_spec.spl`: 0/0 (1 skipped)
+  - `test/03_system/feature/compiler/x86_avx2_custom_native_execution_spec.spl`: 0/0 (1 skipped)
+- Status remains `open`.

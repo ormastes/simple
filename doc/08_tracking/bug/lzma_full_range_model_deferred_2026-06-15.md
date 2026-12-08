@@ -121,3 +121,8 @@ Next step: delegate the typed decode and encode to the verified module, as the
 zstd fix did. Then commit xz-produced fixtures with a byte-for-byte spec, using
 the payloads in `test/fixtures/compress/zstd/*.raw` and checking them with
 host `xz -d`.
+
+## Update 2026-12-08 (ARM64 Linux verification)
+
+- Re-verified `test/01_unit/lib/common/compress/typed/lzma2_typed_spec.spl` via `bin/local/simple --mode=interpreter`: `30 total, 30 passed, 0 failed`.
+- Confirmed `src/lib/common/compress/typed/lzma2_typed.spl:9-10` still carries the deferral comment and no `LiteralCoder`, `LenCoder`, `PosSlot`, or `lzma2_compress_compressed` implementation exists under `src/lib/common/compress/`. Status remains `open`.
