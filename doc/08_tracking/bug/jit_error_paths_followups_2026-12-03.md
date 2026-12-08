@@ -7,7 +7,9 @@
   (fixed by PR #13970; independent review verdict LAND-WITH-FOLLOWUP).
 - **Affects:** seed Cranelift JIT lane; items 5 and 6 touch every lane.
 - **Items 2-7:** resolved on `work/jit-robust-followups-20261203` (see each
-  item). Item 1 and the full-bootstrap half of item 5 stay open. Item 8:
+  item). Item 1 stays open; the full-bootstrap half of item 5 was verified
+  on a Stage 3-compiled binary 2026-12-08 (unsanctioned self-build, no
+  receipt; see § 5). Item 8:
   resolved on `work/jit-pattern-heap-len-20261203`. Item 11: resolved on
   `work/jit-divergences-r2-20261203`. Items 9, 10, 12, 15 (and the item 11
   irrefutable array destructuring note): resolved on
@@ -434,7 +436,40 @@ under the 70 GB bar).
   `rt_index_get_text_codepoint` (4), `rt_array_min` (24),
   `rt_array_packed_reverse_index_enumerate` (65). All pass.
 
-Still open: the `!` lowering and exit 1 through a full bootstrap.
+**Full-bootstrap half verified 2026-12-08 on a Stage 3-compiled binary.**
+The Stage 3 compiler is an unsanctioned direct self-build with no receipt:
+the admitted Stage 2 of pin `35861602ee8f` replayed the official Stage 3
+argv/env, producing `/home/yoon/dev/stage3-direct-20261208/simple` (sha256
+`6d4214e8b462d5c7ebe62fb60eb6cd6dc260cfb750ec54e687cf0fee1bcfd49d`; details
+and caveats in the perf report § 6 item 4). It native-built the probes in
+`/home/yoon/dev/stage3-verify-20261207/probes` (backend `llvm`,
+`--runtime-bundle core-c-bootstrap`, expected output frozen before the run);
+`run.shs` printed:
+
+    PASS — 17 checked (compiler sha256=6d4214e8b462d5c7 backend=llvm; text divergence (twin text, not interpreter text): l02_unwrap_none l03_unwrap_nil_text; gap probes (not counted): g01_index_oob=FAIL g02_div_zero=FAIL)
+
+- **`!`:** a Stage 3-compiled program takes the pure-Simple twin's `Unwrap`
+  arm (`src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl`), not the
+  seed's lowering. On `None` and on a nil `text?` it exits 1 after `start`
+  with `panic: called \`!\` force-unwrap on a nil Option`; the interpreter
+  prints `force unwrap failed: expected Some or Ok, got Option::None`, so
+  the exit codes match and the texts do not (row 1101, fixed on
+  `release/1.0.0` by `#15360` after this pin). A present `!` prints
+  `4 5 x 0.5 1.5`.
+- **`assert` / `panic`:** `panic: assertion failed` and `panic: boom`, exit 1.
+- **Runtime symbols through `extern fn` (r01-r07):** kind 5 exits 1 with
+  `assertion failed: Assertion violation in function 'main': contract
+  condition failed`; kind 0 exits 1 without the prefix; `_msg` appends
+  ` (why)`; a passing check returns; `rt_trap_div_zero` (div and mod) and
+  `rt_trap_index_oob` exit 1 with the interpreter's text. This is the
+  fork harness above, now on a bootstrap-built binary.
+- **Gaps at this pin (not counted):** native `xs[7]` exits 1 with
+  `PANIC: bounds_check intrinsic index=7 len=3` (row 1100) and native
+  `a / 0` prints `0` and exits 0 (row 1099). Both are fixed on
+  `release/1.0.0` (`#15360`, `#15365`) after this pin; native confirmation
+  needs a compiler built from a tip that has them. The parent bug's
+  "out-of-bounds reads in native-built binaries still yield nil/0" is stale
+  for the out-of-bounds half.
 
 ## 6. A compiler worker's panic or assert now classifies as ERROR
 
