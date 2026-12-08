@@ -12,6 +12,7 @@ use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_create_exclusive, file_
 use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow, dir_remove}
 use std.nogc_sync_mut.io.{file_lock_acquire}
 use std.io_runtime.file_exists
+use std.nogc_sync_mut.io.time_ops.time_sample_unix_micros_or_failure
 
 val MAIL_HISTORY_EVENT_MAX_V1: i64 = 256
 val MAIL_HISTORY_WIRE_MAX_V1: i64 = 1048576
@@ -44,6 +45,20 @@ pub struct MailDeliveryHistoryV1:
     record: MailDeliveryRecordV1
     events: [MailHistoryEventV1]
     revision: text
+
+pub struct MailHistoryEventCountV1:
+    value: i64
+
+# Reserve a settlement slot before admitting a lease or a DATA boundary.
+# Capacity is evidence retention, never a reason to lose a final outcome.
+@allow(primitive_api) # capacity admission is a boolean predicate
+pub fn mail_history_capacity_allows_v1(count: MailHistoryEventCountV1, operation: MailHistoryOperationV1) -> bool:
+    if count.value < 0 or count.value > MAIL_HISTORY_EVENT_MAX_V1: return false
+    val needed = match operation:
+        case MailHistoryOperationV1.Lease: 3
+        case MailHistoryOperationV1.Boundary: 2
+        case _: 1
+    MAIL_HISTORY_EVENT_MAX_V1 - count.value >= needed
 
 pub enum MailHistoryDispositionV1:
     Applied
@@ -194,6 +209,8 @@ fn _decode_history(initial: MailDeliveryRecordV1, bytes: [u8]) -> Result<MailDel
         val event = _event_decode(row)?
         if ids.contains(event.event_id): return Err("duplicate history identity")
         ids.push(event.event_id)
+        if not mail_history_capacity_allows_v1(MailHistoryEventCountV1(value: events.len()), event.operation):
+            return Err("history capacity reservation")
         current = _apply_event(current, event, prior)?
         prior = event.at
         events.push(event)
@@ -263,15 +280,26 @@ fn _commit_locked(root: text, path: text, initial: MailDeliveryRecordV1, expecte
             if sdn_encode_canonical(_event_value(previous)) != encoded: return Err("event identity conflict")
             return Ok(MailHistoryCommitV1(history: current, disposition: MailHistoryDispositionV1.Replayed))
     if expected_revision != current.revision: return Err("stale history revision")
-    if current.events.len() >= MAIL_HISTORY_EVENT_MAX_V1: return Err("history capacity")
+    if not mail_history_capacity_allows_v1(MailHistoryEventCountV1(value: current.events.len()), event.operation):
+        return Err("history capacity reservation")
     val prior = if current.events.len() == 0: initial.next_attempt_at else: current.events[current.events.len() - 1].at
     val updated = _apply_event(current.record, event, prior)?
     var events = current.events
     events.push(event)
     val wire = _history_wire(initial, events)
     if wire.byte_len() > MAIL_HISTORY_WIRE_MAX_V1: return Err("history wire capacity")
+    # Retrospective observations may predate this write, but a new lease or
+    # submission intent must still be current at the actual publication.
+    val live_effect = _operation_text(event.operation) == "lease" or _operation_text(event.operation) == "boundary"
+    val before = time_sample_unix_micros_or_failure()
+    if before < 0 or event.at.value > before: return Err("history clock unavailable or future event")
+    if live_effect and before >= updated.expires_at.value: return Err("history effect fence expired")
     if not file_is_regular_no_follow(path) or not file_atomic_write_bytes_durable(path, wire.bytes()) or not directory_fsync(root):
         return Err("history commit uncertain")
+    if live_effect:
+        val after = time_sample_unix_micros_or_failure()
+        if after < before or after >= updated.expires_at.value:
+            return Err("history committed but effect fence no longer current")
     Ok(MailHistoryCommitV1(history: MailDeliveryHistoryV1(record: updated, events: events, revision: sha256_text(wire)), disposition: MailHistoryDispositionV1.Applied))
 
 pub fn mail_delivery_history_commit_v1(root: text, message: MailMessageIdV1, delivery: MailDeliveryIdV1, expected_revision: text, event: MailHistoryEventV1) -> Result<MailHistoryCommitV1, text>:
