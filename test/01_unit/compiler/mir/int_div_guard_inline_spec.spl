@@ -252,11 +252,29 @@ describe "integer div/mod guard keeps inlining and constant divisors cheap", tag
     it "runs split callers to the same results as the calls they replace":
         # @req REQ-COMPILER-MIR-INLINE-011
         step("Execute inlined MIR: loop body split, two calls in one block, a two-guard chain, an assert")
-        val src = SLOT_SRC + "fn mix(a: i64, b: i64, c: i64) -> i64:\n    (a / b) % c\n\nfn chk(a: i64) -> i64:\n    assert a >= 0\n    a * 2\n\nfn total(n: i64, cap: i64) -> i64:\n    var sum = 0\n    var i = 0\n    while i < n:\n        sum = sum + slot(i, cap)\n        i = i + 1\n    sum\n\nfn pair(a: i64, b: i64) -> i64:\n    slot(a, b) + slot(b, a)\n\nfn chain(a: i64, b: i64, c: i64) -> i64:\n    mix(a, b, c) + 1\n\nfn checked(a: i64) -> i64:\n    chk(a) + 1\n\nfn run_total() -> i64:\n    total(10, 7)\n\nfn run_total_zero() -> i64:\n    total(3, 0)\n\nfn run_pair() -> i64:\n    pair(7, 3)\n\nfn run_pair_zero() -> i64:\n    pair(7, 0)\n\nfn run_chain() -> i64:\n    chain(20, 3, 4)\n\nfn run_chain_zero() -> i64:\n    chain(20, 3, 0)\n\nfn run_checked() -> i64:\n    checked(5)\n\nfn run_checked_neg() -> i64:\n    checked(0 - 1)\n"
-        expect(count(lower_fn(src, "total", 1), ".slot\"")).to_equal(0)  # oracle: the executed callers really are inlined
-        expect(count(lower_fn(src, "pair", 1), ".slot\"")).to_equal(0)
-        expect(count(lower_fn(src, "chain", 1), ".mix\"")).to_equal(0)
-        expect(count(lower_fn(src, "checked", 1), ".chk\"")).to_equal(0)
+        # The guarded calls sit directly in the executed functions: the pass
+        # splices pre-pass callee bodies, so a wrapper around a single-block
+        # caller would run that caller's un-split body.
+        val src = SLOT_SRC + "fn mix(a: i64, b: i64, c: i64) -> i64:\n    (a / b) % c\n\nfn chk(a: i64) -> i64:\n    assert a >= 0\n    a * 2\n\nfn total(n: i64, cap: i64) -> i64:\n    var sum = 0\n    var i = 0\n    while i < n:\n        sum = sum + slot(i, cap)\n        i = i + 1\n    sum\n\nfn run_total() -> i64:\n    total(10, 7)\n\nfn run_total_zero() -> i64:\n    total(3, 0)\n\nfn run_pair() -> i64:\n    slot(7, 3) + slot(3, 7)\n\nfn run_pair_zero() -> i64:\n    slot(7, 3) + slot(3, 0)\n\nfn run_chain() -> i64:\n    mix(20, 3, 4) + 1\n\nfn run_chain_zero() -> i64:\n    mix(20, 3, 0) + 1\n\nfn run_checked() -> i64:\n    chk(5) + 1\n\nfn run_checked_neg() -> i64:\n    chk(0 - 1) + 1\n"
+        # oracle: every executed body is the split one (no call left, guards present)
+        val total_mir = lower_fn(src, "total", 1)
+        expect(count(total_mir, ".slot\"")).to_equal(0)
+        expect(count(total_mir, "rt_trap_div_zero")).to_equal(1)
+        for entry_name in ["run_pair", "run_pair_zero"]:
+            val pair_mir = lower_fn(src, entry_name, 1)
+            expect(clean(pair_mir)).to_equal(true)
+            expect(count(pair_mir, ".slot\"")).to_equal(0)
+            expect(count(pair_mir, "rt_trap_div_zero")).to_equal(2)
+        for entry_name in ["run_chain", "run_chain_zero"]:
+            val chain_mir = lower_fn(src, entry_name, 1)
+            expect(clean(chain_mir)).to_equal(true)
+            expect(count(chain_mir, ".mix\"")).to_equal(0)
+            expect(count(chain_mir, "rt_trap_div_zero")).to_equal(2)
+        for entry_name in ["run_checked", "run_checked_neg"]:
+            val checked_mir = lower_fn(src, entry_name, 1)
+            expect(clean(checked_mir)).to_equal(true)
+            expect(count(checked_mir, ".chk\"")).to_equal(0)
+            expect(count(checked_mir, "\"Abort\":\"assertion failed")).to_equal(1)
         for mode in [0, 1]:
             val (total_val, total_err) = run_fn(src, "run_total", mode)
             expect(total_err.is_some()).to_equal(false)
