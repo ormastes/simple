@@ -1,6 +1,6 @@
 # `dynsmf_session_unload_reload_spec` pins a 6-entry manifest that the product grew to 12 — red since the 2026-07-17 toolchain additions (2026-08-04)
 
-Status: OPEN (P2) — 2026-12-08 ARM64: `dynsmf_session_unload_reload_spec.spl` FAILS 3/5 (examples 1-3 manifest/policy pass; examples 4-5 admitted lifecycle fail: `expected 0 to equal 1` on `loaded.loaded.len()`, `expected load_admitted to equal reload`) and `dynsmf_session_spec.spl` FAILS 26/42 (`spec_stub_honesty_padded_bytes` not found + `admitted_artifact_bytes_required`); previously marked RESOLVED (2026-11-25) — see verification note at bottom.
+Status: FIXED (P2) — 2026-12-08 FIX-P2-1: Fixed host-arch trailer stamp in `test/helpers/dynsmf_admitted_startup_fixture.spl`, renamed colliding private `DynSmfLoadedLibrary` struct in `src/os/smf/smf_dynlib.spl`, extended `dynsmf_artifact_has_smf_magic` in `src/os/smf/dynsmf_session.spl` via `smf_header_trailer_offset`, and repaired rebase-mangled helpers/imports/admitted-only assertions in `test/01_unit/os/smf/dynsmf_session_spec.spl`. Verified `test/03_system/stdlib/dynload/dynsmf_session_unload_reload_spec.spl` 5/5 PASS and `test/01_unit/os/smf/dynsmf_session_spec.spl` 42/42 PASS (`--mode=interpreter`).
 Status re-verified 2026-08-17 by source inspection (triage shard 01).
 `SIMPLE_TIMEOUT_SECONDS=190 bin/simple test
 test/03_system/stdlib/dynload/dynsmf_session_unload_reload_spec.spl

@@ -1,6 +1,6 @@
 # Compiler test sweep residuals — 2026-08-16
 
-Status: OPEN (P2) — 2026-12-08 ARM64 re-verified: `parser_spec.spl` 24/24, `lang_basics_spec.spl` 4/4, `receive_spec.spl` 4/4, `exhaustiveness_spec.spl` 5/5, `branch_coverage_30_spec.spl` 56/56, `branch_coverage_35_spec.spl` 24/24, `parser_intensive_spec.spl` 40/40, `wasm_e2e_spec.spl` 4/4 PASS; HOWEVER `test/01_unit/compiler_core/parser/pipe_operator_spec.spl` still FAILS 7/8 (`pipe to placeholder lambda in parens`: `expected <lambda> to equal 15`) and `test/02_integration/compiler/llvm_parity_spec.spl` FAILS 0/7 (`compile_module_with_backend` missing `opt_level_i64` arg).
+Status: WAIT-VERIFY (P2) — 2026-12-08 FIX-P2-1: `test/02_integration/compiler/llvm_parity_spec.spl` fixed and verified 7/7 PASS (`--mode=interpreter`); `test/01_unit/compiler_core/parser/pipe_operator_spec.spl` root cause (`parse_pipe` in `src/compiler_rust/parser/src/expressions/binary.rs` not calling `transform_placeholder_lambda` on non-call RHS before `var_decl.rs` wraps the whole expression) fixed and verified with Rust unit test `pipe_to_paren_placeholder_lambda_binds_rhs_not_outer_pipe` (`cargo test -p simple-parser --lib`: 494 passed, 0 failed) — blocked on Rust seed rebuild of `bin/local/simple` to re-verify `pipe_operator_spec.spl` 8/8.
 Status re-verified 2026-08-17 by source inspection (triage shard 00).
 
 Triage of unfixed failures from the 2026-08-16 compiler test sweep. Engine:
