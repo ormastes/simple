@@ -22,7 +22,7 @@ Verify each item with `bin/simple test <spec>` (if the host binary rejects
 
 ## WI-A — Journal core: `src/app/cli_debug/output_journal_v1.spl`
 
-Create module per design §2.1: `JournalStreamV1`, `JournalSinkModeV1`,
+Create module per design §2.1 (`OutputJournalV1` is a `class`; `append`/`configure_sink` are `me fn` — handles are value copies, see debug_profile skill.md "The one hazard"): `JournalStreamV1`, `JournalSinkModeV1`,
 `JournalEntryV1`, `JournalReadV1`, `OutputJournalV1`, `output_journal_new_v1`.
 Session ring: keep `[JournalEntryV1]` plus `session_bytes`; evict from the
 front when over `session_cap_bytes`, adding evicted bytes to `dropped_bytes`
@@ -57,13 +57,13 @@ Turns green (J): "configure --output both writes a jsonl file...".
 ## WI-C — Contract types, exit map, latch: `src/app/cli_debug/ci_failure_contract_v1.spl`
 
 Create module with `CI_STATUS_SCHEMA_V1`, `CiRunIdentityV1`, `CiOutcomeV1`,
-`CiRawExitV1`, `CiFailureRecordV1`, `CiFailureLatchV1` (field
+`CiRawExitV1`, `CiFailureRecordV1`, `CiFailureLatchV1` (a `class`; `me fn latch`; field
 `first_record: Option<CiFailureRecordV1>`; `latch` returns `true` only when it
 was `None`), `ci_exit_code_v1` (Pass 0 / AssertAbort 134 / Timeout 124 /
 LaunchFailed 125), `CiDumpStatusV1`, trait `CiArtifactSinkV1`, struct
 `CiFileSinkV1` implementing it over
 `std.nogc_sync_mut.io.file_bytes.file_atomic_write_raw`, `CiStatusV1`,
-`CiFinishResultV1`. Stub `ci_write_starting_status_v1`, `ci_finish_v1`,
+`CiFinishResultV1`. Sink parameters are generic `<S: CiArtifactSinkV1>` (trait-bound generic, not a bare trait type). Bytes come from `std.common.base_encoding.text_to_bytes` in the specs. Stub `ci_write_starting_status_v1`, `ci_finish_v1`,
 `ci_console_lines_v1` as `Err("not implemented")`/empty so the file compiles;
 WI-D/E/F fill them. Export per the spec's import list.
 

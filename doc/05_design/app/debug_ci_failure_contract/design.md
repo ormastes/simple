@@ -49,12 +49,12 @@ pub struct JournalReadV1:
     dropped_bytes: i64          # total evicted/cut bytes so far
     log_path: text              # "" unless sink mode writes a file
 
-pub struct OutputJournalV1:
-    pub fn append(self, stream: JournalStreamV1, bytes: [u8]) -> i64   # returns seq
-    pub fn read_after(self, cursor: i64, max_entries: i64) -> JournalReadV1  # cursor EXCLUSIVE
-    pub fn configure_sink(self, mode: JournalSinkModeV1, file_path: text) -> Result<(), text>
-    pub fn tail_text(self, max_bytes: i64) -> text   # lossy, for error.md only
-    pub fn dropped_bytes(self) -> i64
+pub class OutputJournalV1:            # class, mutating methods `me fn` (handles are copies)
+    me fn append(stream: JournalStreamV1, bytes: [u8]) -> i64   # returns seq
+    fn read_after(cursor: i64, max_entries: i64) -> JournalReadV1  # cursor EXCLUSIVE
+    me fn configure_sink(mode: JournalSinkModeV1, file_path: text) -> Result<(), text>
+    fn tail_text(max_bytes: i64) -> text   # lossy, for error.md only
+    fn dropped_bytes() -> i64
 
 pub fn output_journal_new_v1(session_cap_bytes: i64, entry_cap_bytes: i64) -> OutputJournalV1
 ```
@@ -96,12 +96,12 @@ pub struct CiFailureRecordV1:
     thread: text
     raw: CiRawExitV1
 
-pub struct CiFailureLatchV1:          # set-once, lockless
-    pub fn latch(self, record: CiFailureRecordV1) -> bool   # true only for the FIRST
-    pub fn first(self) -> Option<CiFailureRecordV1>
+pub class CiFailureLatchV1:           # set-once, lockless; class so `me fn latch` mutates the handle
+    me fn latch(record: CiFailureRecordV1) -> bool   # true only for the FIRST
+    fn first() -> Option<CiFailureRecordV1>
 
 pub trait CiArtifactSinkV1:           # injectable so reporter failure is testable
-    fn write_atomic(self, path: text, content: text) -> bool
+    me fn write_atomic(path: text, content: text) -> bool   # `me`: a test sink counts attempts
 pub struct CiFileSinkV1               # file_atomic_write_raw
 
 pub struct CiDumpStatusV1: status: text ("written"|"unavailable"|"disabled"); reason: text; bundle_root: text
@@ -126,9 +126,9 @@ pub fn ci_console_lines_v1(test: text, record: CiFailureRecordV1, status_path: t
     # "FAILED <test> [SIGABRT] file:line failure=ID", "Status: ...", "Error: ...",
     # "Dump: unavailable (<reason>)" ; "Next: simple debug inspect <root>" ONLY if dump.status == "written"
 
-pub fn ci_write_starting_status_v1(sink, identity, backend, incarnation, test, build_id, now_ns) -> Result<text, text>
+pub fn ci_write_starting_status_v1<S: CiArtifactSinkV1>(sink: S, identity, backend, incarnation, test, build_id, now_ns) -> Result<text, text>
 pub struct CiFinishResultV1: exit_code: i64; status_written: bool; error_written: bool; reporter_errors: [text]
-pub fn ci_finish_v1(sink, identity, latch, journal, dump: CiDumpStatusV1,
+pub fn ci_finish_v1<S: CiArtifactSinkV1>(sink: S, identity, latch, journal, dump: CiDumpStatusV1,
                     drain_deadline_ns: i64, now_ns: i64) -> CiFinishResultV1
 ```
 
