@@ -37,6 +37,8 @@ use compiler.hir.generated.hir_codec.{hc_enc_hir_module, hc_dec_hir_module}
 use std.common.encoding.utf8.{text_byte_len}
 use std.common.crypto.sha256.{sha256_text}
 use std.env.{env_get}
+use std.nogc_sync_mut.sffi.transient.{transient_promote, transient_session_heap_id_v1}
+use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
 
 # v8 uses typed dictionary key order and rejects v7 bucket-order records.
 # v7 rejected v6 records whose integer 3 was serialized as nil (N).
@@ -590,20 +592,119 @@ fn hir_decode_intern_enabled() -> bool:
 fn hir_decode_interned_texts() -> i64:
     _hir_decode_interned_texts
 
+# Cross-entry sharing (2026-12-08). The per-module sharing above still left one
+# string per distinct text PER ENTRY, and every importer's entry repeats the
+# same module names, snapshot paths and declaration keys. On the 1,896-module
+# full-CLI closure a MIR shard worker kept ~0.55 MiB of decoded text per
+# cache-hit module, ~85 % of it equal to a text an earlier entry already held.
+# hir_cache_load (driver_hir_cache.spl), the one loader that owns its decode
+# scope, arms a process-wide table before that scope: a decoded line equal to
+# a text an earlier COMMITTED load kept points at that string; after the hit
+# is promoted, the lines first seen by this load are promoted and join the
+# table. So the table only ever holds strings that outlive the decode scope.
+# Texts are immutable values: the decoded module is value-identical and
+# re-encodes byte-for-byte.
+# - Lines shorter than HIR_DECODE_SHARE_MIN_BYTES_V1 stay per entry (scalars,
+#   sentinels and short names: little to gain, more table rows).
+# - Refused inside a scope (a HIR shard transaction or another owner's scope).
+# - Tied to the build session heap (on by default, SIMPLE_BUILD_SESSION): with
+#   a live session the table, its promoted strings and the decoded modules
+#   that point at them are all session-owned and die together at session end.
+#   The table is dropped and recreated whenever the session id differs from
+#   the one it was built under, so it never answers with a string a previous
+#   session freed, nor fills a session's table with persistent strings.
+# - A rejected decode commits nothing; its lines die with the scope.
+# - Cost: every distinct long line the loads see stays resident once, used or
+#   not (46.8 MiB with headers over all 1,895 full-CLI entries, measured).
+# SIMPLE_HIR_DECODE_SHARE=0 turns it off (A/B switch), read once.
+
+val HIR_DECODE_SHARE_MIN_BYTES_V1: i64 = 12
+var _hir_decode_share_ready: bool = false
+var _hir_decode_share_on: bool = false
+var _hir_decode_share_armed: bool = false
+var _hir_decode_share_session: u32 = 0u32
+var _hir_decode_shared_texts: Dict<text, text> = {}
+var _hir_decode_share_idle: [text] = []
+var _hir_decode_share_pending: [text] = []
+var _hir_decode_shared_hits: i64 = 0
+# Row count kept as a scalar: the summary line may print after the session
+# that owned the table ended, so nothing outside arm and commit touches the dict.
+var _hir_decode_shared_count: i64 = 0
+
+# Process-lifetime count of decoded lines that reused a text from an earlier entry.
+fn hir_decode_shared_hits_v1() -> i64:
+    _hir_decode_shared_hits
+
+fn hir_decode_shared_texts_count_v1() -> i64:
+    _hir_decode_shared_count
+
+# Arm sharing for the next decode. Call at scope state 0, right before opening
+# the decode scope the caller owns: a (re)created table and idle list belong to
+# the current session, or are persistent without one. False when refused.
+fn hir_decode_share_arm_v1() -> bool:
+    if transient_array_scope_state_v1() != 0:
+        return false
+    val session = transient_session_heap_id_v1()
+    if not _hir_decode_share_ready or session != _hir_decode_share_session:
+        if not _hir_decode_share_ready:
+            _hir_decode_share_on = (env_get("SIMPLE_HIR_DECODE_SHARE") ?? "") != "0"
+        _hir_decode_share_ready = true
+        _hir_decode_share_session = session
+        _hir_decode_shared_texts = {}
+        _hir_decode_shared_count = 0
+        _hir_decode_share_idle = []
+        _hir_decode_share_pending = _hir_decode_share_idle
+    _hir_decode_share_armed = _hir_decode_share_on
+    _hir_decode_share_armed
+
+# Close the armed decode. Call after the caller paused its decode scope (and
+# promoted a hit) and before it ends the scope, on every path. `hit` commits
+# this load's new lines; otherwise they die with the scope. Leaves the pending
+# list pointing at the idle list made at arm time, never at a scope-owned one. False
+# only when a line refused promotion (it is then left out of the table).
+fn hir_decode_share_commit_v1(hit: bool) -> bool:
+    if not _hir_decode_share_armed:
+        return true
+    var ok = true
+    if hit:
+        for line in _hir_decode_share_pending:
+            if not _hir_decode_shared_texts.contains_key(line):
+                if transient_promote(line):
+                    _hir_decode_shared_texts[line] = line
+                    _hir_decode_shared_count = _hir_decode_shared_count + 1
+                else:
+                    ok = false
+    _hir_decode_share_pending = _hir_decode_share_idle
+    _hir_decode_share_armed = false
+    ok
+
 fn hir_decode_intern_lines(lines: [text]) -> [text]:
     var canon: Dict<text, text> = {}
     var out: [text] = []
     var shared: i64 = 0
+    var cross: i64 = 0
+    var pending: [text] = []
+    val share = _hir_decode_share_armed
     for line in lines:
         if line.byte_len() < 3:
             out.push(line)
         elif canon.contains_key(line):
             out.push(canon[line])
             shared = shared + 1
+        elif share and line.byte_len() >= HIR_DECODE_SHARE_MIN_BYTES_V1 and _hir_decode_shared_texts.contains_key(line):
+            val kept: text = _hir_decode_shared_texts[line]
+            canon[line] = kept
+            out.push(kept)
+            cross = cross + 1
         else:
             canon[line] = line
             out.push(line)
+            if share and line.byte_len() >= HIR_DECODE_SHARE_MIN_BYTES_V1:
+                pending.push(line)
     _hir_decode_interned_texts = _hir_decode_interned_texts + shared
+    _hir_decode_shared_hits = _hir_decode_shared_hits + cross
+    if share:
+        _hir_decode_share_pending = pending
     out
 
 fn hir_module_decode(blob: text) -> HirModule?:
@@ -801,6 +902,7 @@ export hir_canonical_codec_generated_available_v1
 export HirDecodeLimits, HirDecodeAuditUsage, HirDecodeAuditObserver, HirDecodeError
 export hir_module_encode_calls
 export hir_decode_intern_lines, hir_decode_interned_texts
+export hir_decode_share_arm_v1, hir_decode_share_commit_v1, hir_decode_shared_hits_v1, hir_decode_shared_texts_count_v1
 export hir_module_encode, hir_module_encode_canonical, hir_module_encode_reason, hir_module_decode_reason
 export hir_module_has_rt_hal
 export hir_fn_scalars_at_v1
