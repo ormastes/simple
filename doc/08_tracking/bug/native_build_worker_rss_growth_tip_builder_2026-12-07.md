@@ -2,7 +2,7 @@
 
 - **Date:** 2026-12-07
 - **Severity:** high. The P4a Stage-4 build OOMs at 51 GB. The owner rule is that a build over 6 GB RSS is a bug.
-- **Status:** root cause found (2026-12-08, §0). Workaround landed (#15285): native-build opens its BuildCache with an empty `.tldr` companion root, so macro RR is off in native-build. Mechanism fix in review (`work/emit-parse-free-20261208`, §0 "Emit release"): the emit now runs in a transient scope it owns. The root stays unbound in native-build until an RSS run on a rebuilt builder shows the record path flat (pending the free build slot after P4b). Plain-mode growth (§5) is open. §6 (2026-12-08): the MIR-shard `build10` plateau is the per-worker frontend re-run on a builder older than the shard-retention fixes; every environment read leaked its UTF-8 admission (~20 KiB native), fixed in `sosix_env_get_nullable` (a side leak, not the plateau cause; release tip is still projected over 6 GB in the shard worker), whole-build check pending the next builder.
+- **Status:** root cause found (2026-12-08, §0). Workaround landed (#15285): native-build opens its BuildCache with an empty `.tldr` companion root, so macro RR is off in native-build. Mechanism fix in review (`work/emit-parse-free-20261208`, §0 "Emit release"): the emit now runs in a transient scope it owns. The root stays unbound in native-build until an RSS run on a rebuilt builder shows the record path flat (pending the free build slot after P4b). Plain-mode growth (§5) is open. §6 (2026-12-08): the MIR-shard `build10` plateau is the per-worker frontend re-run on a builder older than the shard-retention fixes; every environment read leaked its UTF-8 admission (~20 KiB native), fixed in `sosix_env_get_nullable` (a side leak, not the plateau cause; release tip is still projected over 6 GB in the shard worker), whole-build check pending the next builder. §6.4 (2026-12-08): `sha256_text` now digests in its own scratch scope (seed JIT: 5 -> 2 objects, 33 -> 0.1 KiB per 4 KiB digest; native pending). §6.5: per non-owned module a MIR shard worker keeps the surface and the interface HIR, not the AST or the source text; the interface HIR's imported symbol rows are the lever, and no frontend change was safe to make without a rebuilt builder.
 - **Area:** in-process MIR lowering and staged codegen in the `native-build` process (`SIMPLE_NATIVE_GO_TO_END=1` lane). Runtime raw-block registries.
 
 ## 0. Root cause (2026-12-08)
@@ -382,8 +382,8 @@ Spec: `test/01_unit/lib/nogc_async_mut/sosix/environment_scratch_spec.spl`.
 - Base: red (`expected 400 to be less than 21` on the absent reads).
 - Fix: green. `environment_spec.spl` is still green.
 
-Not fixed, same probe: `sha256_text` keeps 6 objects and ~9 KiB per 4 KiB
-digest, about 2.2× the input. Only the driver's scratch wrappers contain it today.
+Not fixed by that change, same probe: `sha256_text` kept 6 objects and ~9 KiB per 4 KiB
+digest, about 2.2× the input. Fixed in §6.4.
 
 **Pending: the whole-build check.** The getter is in `src/lib`, but the builder
 is a native binary, so the fix reaches a build only through the next builder.
@@ -391,6 +391,133 @@ That builder must come from a tree carrying this change, and the next
 P4a/builder run has to measure it. How much of the shard worker's plateau is
 environment reads was not measured: a per-caller count needs a call counter
 in a rebuilt builder.
+
+### 6.4 `sha256_text` digests in its own scratch scope (2026-12-08)
+
+`sha256_text` (`src/lib/common/crypto/sha256.spl`) widened the text to a
+`[u8]` and got a 32-byte digest array back from `rt_tls13_sha256`. Outside a
+transient scope neither was ever freed. 4,061 call sites in `src/` use it;
+only the driver's own scratch wrappers (`driver_scratch_sha256_text_v1`,
+`hir_cache_sha256_scratch_v1`) contained it.
+
+Fix:
+- The fast path runs in its own scratch scope. Only eight 32-bit digest words
+  (scalars) leave it. The hex text is built after the scope ends, so nothing
+  is promoted.
+- The plain path, unchanged, runs in these cases:
+  - under a caller's scope, including a paused one (state 2);
+  - on the first call of the process, so any lazy table is persistent;
+  - when no scope opens (another thread owns the C runtime's scope: `begin`
+    refuses);
+  - when the accelerator does not answer 32 bytes (the pure-Simple fallback).
+- The three scope probes are declared in `sha256.spl` itself, not imported
+  from `std.nogc_sync_mut.sffi`. The module is in freestanding kernel
+  closures, which define every extern a linked module names:
+  - arm64 fs-exec: pure-Simple shims in `src/os/kernel/arch/arm64/text_runtime_shims.spl`;
+  - x86_64: C stubs in `examples/09_embedded/simple_os/arch/x86_64/boot/baremetal_stubs.c`;
+  - riscv64 already had them.
+
+  Each answers "no scope", which keeps the plain path. Not run: the arm64
+  link gate (`check-simpleos-arm64-user-elf-link.shs`) and an x86_64 kernel
+  link. The x86_64 C file passes `clang --target=x86_64-unknown-none
+  -fsyntax-only`, as the base does.
+
+Measured on the **seed JIT** only (`bin/local/simple`, sha256 `c51f041049ac5486`,
+`SIMPLE_EXECUTION_MODE=jit`), base vs fix `sha256.spl`, same seed, runs alternated:
+
+| 4 KiB digest | base | fix |
+|---|---|---|
+| heap objects retained per call | 5 | 2 (hex text + its 64-byte buffer) |
+| RSS retained per call | 33.4 KiB | 0.05-0.11 KiB |
+| 20,000 calls, process max RSS | 700,000 KB | 36,900 KB |
+| 20,000 calls, wall | 1.07 / 1.04 s | 0.88 / 0.87 s |
+
+The seed interpreter (`bin/simple test`) keeps these arrays out of the heap
+registry, so an in-process count reads 0 on both. The spec shells out to the
+JIT for that reason.
+
+**Native before/after: pending.** The seed could not produce a native probe on this host:
+- run from the worktree, `native-build` exits 0 and writes no artifact;
+- run from a scratch git root, it interprets the shared checkout's
+  `src/app/cli` (`/home/yoon/dev/simple/src`, not this branch) and fails
+  there (`policy_names.spl:56`). That failure says nothing about this change.
+
+No pure-Simple builder is deployed on this host (`bin/simple` is the Rust seed).
+The §6.3 probe recipe applies to the next builder.
+
+Spec: `test/01_unit/lib/common/crypto/sha256_text_scratch_spec.spl`, with
+fixture `test/fixtures/crypto/sha256_text_retention_probe.spl`.
+- Base: red (`expected 5000 to be less than 2501` objects per 1000 calls,
+  `expected 32216 to be less than 1000` RSS).
+- Fix: green, all four examples. These cover the FIPS vectors, a caller's
+  scope, a caller's paused scope, and JIT retention.
+- `sha256_text_provider_parity_spec`, `sha256_boundary_vectors_spec`,
+  `sha256_core_vectors_spec` and `arm64_kernel_text_runtime_shims_spec`
+  (which gained a case) are green.
+
+Not changed: `check-no-direct-rt.shs --roots src` is already red on release
+(6381 > baseline 6290). This change adds 4 counted sites in `sha256.spl`: the
+three scope probes and the scoped `rt_tls13_sha256` call.
+
+### 6.5 Shard worker frontend: what a non-owned module keeps (2026-12-08, code reading)
+
+Route: a MIR shard child (`SIMPLE_MIR_SHARD`, streaming surfaces, lane env with
+`SIMPLE_FRONTEND_CACHE=1`). Read on release `0f20d42b804`; nothing below was measured.
+
+| per non-owned module | retained after HIR? | where |
+|---|---|---|
+| AST | no | `ctx.modules = {}` and `ast_reset()` before HIR (`driver_source_parse_streaming.spl` ~799); each file's parse scope ends in `parse_full_frontend_in_borrowed_scope_selected_v1` |
+| source text | no, freed after HIR | `reclaim_source_contents`, `reclaim_streaming_source_contents_owner` and `evict_sources` call `rt_string_free` (`driver_hir_pipeline_lowering.spl` ~1985); about 13 KiB per row |
+| token text | interned strings only | the token interner keeps ~0.32 M strings on the full CLI, 15 MiB |
+| `ModuleSurface` | yes, never freed | promoted per file, then the registry is deep-promoted (`driver_source_parse_streaming.spl` 500-534). Setting `module_surfaces = None` after HIR drops the reference only. About 80 KiB per row: 580 MiB live on 7,271 rows |
+| interface-only HIR | yes | ~1.1-2.0 MiB per module, about 70 % of it per-importer replicas of imported symbol rows (`hir_import_replica_residency_v1.md` §2) |
+
+Candidates looked at, none implemented:
+1. **Skeleton parse in MIR shard workers.** HIR shard workers use it through
+   `driver_surface_parse_text_v1`. It would be a no-op in this lane:
+   - with the frontend cache on, the streaming route deliberately reuses the
+     warm full-source cache entry (`driver_parse_shard_entry.spl` 309-313);
+   - it would not change the retained surface either.
+2. **Drop `imported_layouts` from the interface projection.** It is about 3 %
+   of the interface HIR, ~100 MiB at 1,872 modules. Not safe as is:
+   - the typecheck pass (`driver_hir_pipeline_passes.spl`, every module in
+     `hir_modules`) runs `run_hir_frontend_diagnostics`;
+   - that lint reads `imported_layouts` key membership
+     (`hir_frontend_diagnostics.spl:171`);
+   - so dropping the field would add spurious warnings for kept generic
+     bodies.
+3. **Interface-only symbol tables** (`hir_import_replica_residency_v1.md`
+   step 2, option 3). This is the lever that matters. It needs the reader
+   inventory of provider symbol tables in `50.mir` closed first (73 read
+   sites), and byte-identical objects on a rebuilt builder. Out of reach in
+   this change.
+4. **Per-surface scopes for the registry freeze.** Up to 562 MiB retained and
+   a 1.5 GB transient peak on the full CLI. It is risky for two reasons:
+   - `module_surface_registry_index` drops its hash memo whenever the scope
+     identity changes, so each surface would rebuild it;
+   - the outer freeze scope would have to nest.
+
+Per-row re-derivation of the shard worker estimate. `build10` has 2,455
+source files (`load_sources done=2455`) and 1,978 alias rows; 1,872 modules
+reach MIR. The rates below are the full-CLI measurements in
+`hir_mir_shard_retention_symbol_tables_2026-12-07.md` and
+`parse_phase_rss_growth_2026-12-07.md`, scaled by row count. That is an
+estimate, not a measurement.
+
+| step | rate | at 2,455 rows / 1,872 modules |
+|---|---|---|
+| `load_sources:start` | fixed | ~0.36 GB |
+| to `parse:start` | ~131 KiB per row (933 MiB / 7,271) | +0.31 GB |
+| parse | ~240 KiB per row (1,704 MiB / 7,271) | +0.56 GB |
+| interface HIR | 1.1-2.0 MiB per module | +2.0-3.7 GB |
+| MIR + staged codegen, 468 owned modules | ~0.3 MiB per module | +0.14 GB |
+| **total** | | **~3.4-5.1 GB** before the claim-time full-body reloads (1/4 of the closure per shard here) |
+
+So the "~3.5 GB pre-HIR" in §6.1 was the full CLI's 7,271-row floor. At
+`build10`'s size the frontend before HIR is ~1.2 GB, and the interface HIR is
+the dominant term: 60-75 % of the worker. A rebuilt builder decides whether
+one worker fits under 6 GB. Measuring the whole-compiler shard RSS needs that
+builder; it is **pending**.
 
 ## Repro
 
