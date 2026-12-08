@@ -1,49 +1,56 @@
 """
-# Enterprise General Ledger — balanced double-entry journal over the durable store
+# Enterprise General Ledger — the single owner of the business journal
 
 General-ledger vertical of the Simple Enterprise Suite over the durable
 enterprise store, following the FROZEN foundation contracts
-(`enterprise_sale/foundation.spl` is never edited). It complements the
-`enterprise_finance/reporting.spl` trial balance by owning the WRITE side: a
-guarded command posts a balanced journal entry, and pure folds prove the
-account balances and the ledger-integrity invariant.
+(`enterprise_sale/foundation.spl` is never edited). This module is the ONE
+owner of the business journal (ADR-008 `business_journal`): every journal
+write in the suite goes through it, and there is exactly one journal table.
 
-## The double-entry invariant (the core rule)
+## One journal, one owner (WP-16)
 
-A journal entry is a set of lines, each touching one account on exactly one
-side — a DEBIT or a CREDIT, never both, never neither. The entry is valid only
-when `sum(debits) == sum(credits)` across all its lines. An UNBALANCED entry
-(debits != credits) is a corrupt record and is DENIED with `invalid-record` —
-a member of the frozen closed reason set; no new reason is added. So is an
-entry with no lines, an empty entry id, a line with both sides zero, a line
-with both sides nonzero, or any negative amount.
+The ledger is the `journal` table `(tenant_id, order_id, account, side,
+amount_cents)` — one row per posted line, `side` is `debit` or `credit`,
+`order_id` carries the entry / reference id. It used to have a twin: this
+module wrote its own `gl_lines` table while `enterprise_store.records`
+wrote `journal` directly through `journal_post_pair`, so a manual GL entry
+was invisible to the finance trial balance and a sale was invisible to the
+GL folds. Both write paths now land here:
 
-## Storage model (insert-only + pure fold)
+- `gl_post` — the guarded command for a multi-line manual entry;
+- `gl_post_pair` — the period-checked balanced debit/credit pair used by
+  goods_sale, restaurant, procurement and finance settlement (formerly
+  `records.journal_post_pair`);
+- `gl_reverse` — the only correction: a reversing entry, never an edit.
 
-Posted lines are insert-only rows in `gl_lines (tenant_id, entry_id, account,
-debit_cents, credit_cents, posted_by)`. There is no UPDATE and no DELETE:
-state is derived by PURE folds over the rows. `gl_account_balance` sums
-`debit_cents - credit_cents` for one account; `gl_trial_balance` sums all
-debits and all credits across every posted line. Both folds filter on the
-session's authoritative tenant id — the per-tenant isolation seam, so tenant
-B's ledger can never read tenant A's lines.
+The read-only period seam (`records.journal_post_allowed`,
+`period_latest_close`) stays in `enterprise_store.records`; the GL owner
+consumes it.
 
-## Money
+## Invariants enforced here
 
-Integer minor units (cents) end to end — the folds are pure `i64` additions,
-never floats, so the debits==credits comparison is exact.
+- **Balanced**: every entry has at least one line, each line touches exactly
+  one side with a positive amount, and `sum(debits) == sum(credits)`.
+  `gl_entry_check` reports a typed `GlEntryCheck`; anything but `Balanced`
+  is DENIED `invalid-record` (a member of the frozen closed reason set) and
+  NOTHING is written — validation runs before the unit of work opens.
+- **Append-only**: rows are only ever INSERTed. There is no update and no
+  delete; an entry id is posted once (a re-post under a new idempotency key is
+  `invalid-record`), and a correction is a reversing entry via `gl_reverse`
+  that leaves the original in place.
+- **Exact money**: amounts are integer minor units (`i64`) end to end;
+  `gl_minor_units` parses decimal text ("0.10") into minor units without any
+  float, so `0.10 + 0.20` is exactly 30.
 
 ## RBAC (reuse, not a new grant)
 
-`gl_post` REUSES the existing `finance` role via the LOCAL `gl_role_allows`
-gate for the `gl.journal.post` action. The frozen `role_allows` table is NOT
-edited, and `enterprise_sale/rbac_registry.spl` is deliberately NOT touched.
-The frozen session -> rbac -> validation -> idempotency -> effects SEQUENCE is
-preserved exactly. Audit hashing goes only through `records.audit_append`
-(the `enterprise_store.audit_hash.audit_sha256_hex` facade) — this module
-never imports `std.common.crypto.sha256`.
+`gl_post` / `gl_reverse` REUSE the existing `finance` role via the LOCAL
+`gl_role_allows` gate for the `gl.journal.post` action. The frozen
+`role_allows` table is NOT edited. The frozen session -> rbac -> validation
+-> idempotency -> effects SEQUENCE is preserved. Audit hashing goes only
+through `records.audit_append`.
 
-Lane: .spipe/simple_enterprise_suite (W22-A).
+Lane: .spipe/simple_enterprise_suite (W22-A), WP-16.
 """
 
 use std.nogc_sync_mut.enterprise_store.store.{
@@ -52,35 +59,71 @@ use std.nogc_sync_mut.enterprise_store.store.{
 }
 use std.nogc_sync_mut.enterprise_store.records.{
     idempotency_seen, idempotency_result, idempotency_record,
-    outbox_append, audit_append
+    outbox_append, audit_append, period_latest_close
 }
-use std.nogc_sync_mut.io.sqlite_sffi.{sqlite_row_get}
+use std.nogc_sync_mut.io.sqlite_sffi.{SqliteRow, sqlite_row_get}
 use std.nogc_sync_mut.enterprise_sale.foundation.{
     TenantContext, ActorContext, SessionContext,
     CommandEnvelope, CommandResult,
     accepted, denied, session_valid
 }
 
+val GL_JOURNAL_COLUMNS = "id, tenant_id, order_id, account, side, amount_cents"
+
 # =============================================================================
-# Schema — insert-only journal lines
+# Schema — the one insert-only journal
 # =============================================================================
 
+# gl_setup creates the single journal table. The DDL is byte-identical to the
+# one goods_sale's `sale_004_journal` migration applies, so either setup order
+# yields the same table.
 fn gl_setup(store: EnterpriseStore) -> bool:
-    store_migrate(store, "gl_001_lines",
-        "CREATE TABLE IF NOT EXISTS gl_lines (id INTEGER PRIMARY KEY, tenant_id TEXT, entry_id TEXT, account TEXT, debit_cents TEXT, credit_cents TEXT, posted_by TEXT)")
+    store_migrate(store, "gl_002_journal",
+        "CREATE TABLE IF NOT EXISTS journal (id INTEGER PRIMARY KEY, tenant_id TEXT, order_id TEXT, account TEXT, side TEXT, amount_cents TEXT)")
 
 # =============================================================================
 # RBAC — reuse the finance role (see module docstring)
 # =============================================================================
 
-# gl_role_allows gates journal posting. admin passes for everything (matching
-# the frozen blanket rule); the finance role is REUSED for the ledger action.
 fn gl_role_allows(role: text, action: text) -> bool:
     if role == "admin":
         return true
     if role == "finance":
         return action == "gl.journal.post"
     false
+
+# =============================================================================
+# Exact decimal -> minor units
+# =============================================================================
+
+fn gl_all_digits(s: text) -> bool:
+    if s.len() == 0:
+        return false
+    var i = 0
+    while i < s.len():
+        if not "0123456789".contains(s.substring(i, i + 1)):
+            return false
+        i = i + 1
+    true
+
+# gl_minor_units parses a non-negative decimal amount with at most two
+# fraction digits ("12", "0.1", "0.10", "12.34") into integer minor units.
+# Pure text -> integer arithmetic: no float is ever formed. Malformed input
+# (sign, letters, three fraction digits, empty part) yields None.
+fn gl_minor_units(amount: text) -> i64?:
+    val parts = amount.split(".")
+    if parts.len() == 1:
+        if not gl_all_digits(parts[0]):
+            return None
+        return Some(int(parts[0]) * 100)
+    if parts.len() != 2:
+        return None
+    val whole = parts[0]
+    val frac = parts[1]
+    if not gl_all_digits(whole) or not gl_all_digits(frac) or frac.len() > 2:
+        return None
+    val frac_minor = if frac.len() == 1: int(frac) * 10 else: int(frac)
+    Some(int(whole) * 100 + frac_minor)
 
 # =============================================================================
 # Journal line + entry validation
@@ -92,9 +135,22 @@ struct GlLine:
     debit_cents: i64
     credit_cents: i64
 
+# Typed outcome of validating an entry before any write.
+enum GlEntryCheck:
+    Balanced
+    Empty
+    MalformedLine
+    Unbalanced
+
+fn gl_entry_check_name(c: GlEntryCheck) -> text:
+    match c:
+        GlEntryCheck.Balanced: "balanced"
+        GlEntryCheck.Empty: "empty"
+        GlEntryCheck.MalformedLine: "malformed-line"
+        GlEntryCheck.Unbalanced: "unbalanced"
+
 # gl_line_well_formed: a line names an account, is non-negative on both sides,
-# and has EXACTLY one nonzero side (a pure debit or a pure credit, never both,
-# never neither).
+# and has EXACTLY one nonzero side.
 fn gl_line_well_formed(line: GlLine) -> bool:
     if line.account == "":
         return false
@@ -104,47 +160,62 @@ fn gl_line_well_formed(line: GlLine) -> bool:
     val c = line.credit_cents > 0
     (d and not c) or (c and not d)
 
-# gl_entry_balanced: every line is well formed, there is at least one line, and
-# sum(debits) == sum(credits) across the entry. This is the double-entry
-# invariant the guarded command enforces before any effect.
-fn gl_entry_balanced(lines: [GlLine]) -> bool:
+# gl_entry_check classifies an entry: Empty, MalformedLine, Unbalanced
+# (sum(debits) != sum(credits) in exact minor units) or Balanced.
+fn gl_entry_check(lines: [GlLine]) -> GlEntryCheck:
     if lines.len() == 0:
-        return false
+        return GlEntryCheck.Empty
     var debits: i64 = 0
     var credits: i64 = 0
     for line in lines:
         if not gl_line_well_formed(line):
-            return false
+            return GlEntryCheck.MalformedLine
         debits = debits + line.debit_cents
         credits = credits + line.credit_cents
-    debits == credits
+    if debits != credits:
+        return GlEntryCheck.Unbalanced
+    GlEntryCheck.Balanced
+
+fn gl_entry_balanced(lines: [GlLine]) -> bool:
+    gl_entry_check_name(gl_entry_check(lines)) == "balanced"
 
 # =============================================================================
-# Pure reads — deterministic folds over the insert-only rows
+# Pure reads — deterministic folds over the insert-only journal
 # =============================================================================
+
+fn gl_row_debit(row: SqliteRow) -> i64:
+    if sqlite_row_get(row, "side") == "debit":
+        return int(sqlite_row_get(row, "amount_cents"))
+    0
+
+fn gl_row_credit(row: SqliteRow) -> i64:
+    if sqlite_row_get(row, "side") == "credit":
+        return int(sqlite_row_get(row, "amount_cents"))
+    0
+
+# gl_entry_lines_of returns the posted lines of one entry / reference id for
+# one tenant, in posting order (empty when nothing was posted under it).
+fn gl_entry_lines_of(store: EnterpriseStore, tenant_id: text, entry_id: text) -> [GlLine]:
+    var out: [GlLine] = []
+    for row in store_rows(store, "journal", GL_JOURNAL_COLUMNS):
+        if sqlite_row_get(row, "tenant_id") == tenant_id and sqlite_row_get(row, "order_id") == entry_id:
+            out.push(GlLine(account: sqlite_row_get(row, "account"), debit_cents: gl_row_debit(row), credit_cents: gl_row_credit(row)))
+    out
 
 # gl_account_balance_of folds every posted line for one account under one
-# tenant and returns sum(debit_cents - credit_cents). A debit-normal account
-# reads positive, a credit-normal account negative. Filters on tenant_id — the
-# per-tenant isolation seam.
+# tenant: sum(debit - credit). Filters on tenant_id (isolation seam).
 fn gl_account_balance_of(store: EnterpriseStore, tenant_id: text, account: text) -> i64:
     var bal: i64 = 0
-    val rows = store_rows(store, "gl_lines", "id, tenant_id, entry_id, account, debit_cents, credit_cents, posted_by")
-    for row in rows:
+    for row in store_rows(store, "journal", GL_JOURNAL_COLUMNS):
         if sqlite_row_get(row, "tenant_id") == tenant_id and sqlite_row_get(row, "account") == account:
-            bal = bal + int(sqlite_row_get(row, "debit_cents")) - int(sqlite_row_get(row, "credit_cents"))
+            bal = bal + gl_row_debit(row) - gl_row_credit(row)
     bal
 
-# gl_account_balance is the session-gated read (like the finance reports): an
-# invalid session yields 0. Uses the session's authoritative tenant, so the
-# fold can never cross tenants.
 fn gl_account_balance(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, account: text) -> i64:
     if not session_valid(session, tenant, who):
         return 0
     gl_account_balance_of(store, session.tenant_id, account)
 
-# GlTrialBalance is the folded ledger-integrity result across all posted lines
-# for one tenant: total debits, total credits, and whether they are equal.
 struct GlTrialBalance:
     debit_total: i64
     credit_total: i64
@@ -153,66 +224,95 @@ struct GlTrialBalance:
 fn gl_trial_balance_of(store: EnterpriseStore, tenant_id: text) -> GlTrialBalance:
     var debits: i64 = 0
     var credits: i64 = 0
-    val rows = store_rows(store, "gl_lines", "id, tenant_id, entry_id, account, debit_cents, credit_cents, posted_by")
-    for row in rows:
+    for row in store_rows(store, "journal", GL_JOURNAL_COLUMNS):
         if sqlite_row_get(row, "tenant_id") == tenant_id:
-            debits = debits + int(sqlite_row_get(row, "debit_cents"))
-            credits = credits + int(sqlite_row_get(row, "credit_cents"))
+            debits = debits + gl_row_debit(row)
+            credits = credits + gl_row_credit(row)
     GlTrialBalance(debit_total: debits, credit_total: credits, balanced: debits == credits)
 
-# gl_trial_balance is the session-gated trial balance for the session's tenant.
-# Because every posted entry is balanced (gl_post rejects otherwise), the total
-# debits always equal the total credits — the ledger nets to zero. An invalid
-# session yields an empty, trivially-balanced report.
 fn gl_trial_balance(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext) -> GlTrialBalance:
     if not session_valid(session, tenant, who):
         return GlTrialBalance(debit_total: 0, credit_total: 0, balanced: true)
     gl_trial_balance_of(store, session.tenant_id)
 
 # =============================================================================
-# Guarded command (frozen sequence)
+# The one write path
 # =============================================================================
 
-# gl_post records a balanced journal entry under the session's tenant. Runs the
-# frozen sequence session -> rbac -> validation -> idempotency -> effects in one
-# UoW. The CORE invariant sum(debits)==sum(credits) (and each line exactly one
-# nonzero side) is validation rung 3: an unbalanced entry is denied
-# `invalid-record`. All lines are inserted in a single unit of work — an
-# all-or-nothing post. A replayed idempotency key returns the recorded result
-# with no second effect.
+# gl_append_lines inserts already-validated lines. Private to the owner: every
+# public writer validates with gl_entry_check first. Call inside a UoW.
+fn gl_append_lines(store: EnterpriseStore, tenant_id: text, entry_id: text, lines: [GlLine]) -> bool:
+    for line in lines:
+        val side = if line.debit_cents > 0: "debit" else: "credit"
+        val amount = if line.debit_cents > 0: line.debit_cents else: line.credit_cents
+        if not store_insert_row(store,
+            "INSERT INTO journal (tenant_id, order_id, account, side, amount_cents) VALUES (?, ?, ?, ?, ?)",
+            [tenant_id, entry_id, line.account, side, "{amount}"]):
+            return false
+    true
+
+# gl_post_pair writes one balanced debit/credit pair (the shared posting seam
+# formerly `records.journal_post_pair`). DENIES (false, no rows) a posting
+# dated at or before the tenant's latest closed period, and a pair that is not
+# a valid balanced entry (empty account, amount <= 0). Call inside the
+# caller's unit of work; on false the caller rolls back and denies.
+fn gl_post_pair(store: EnterpriseStore, tenant_id: text, ref_id: text, debit_account: text, credit_account: text, amount_cents: i64, posted_at_epoch: i64) -> bool:
+    if posted_at_epoch <= period_latest_close(store, tenant_id):
+        return false
+    val lines = [
+        GlLine(account: debit_account, debit_cents: amount_cents, credit_cents: 0),
+        GlLine(account: credit_account, debit_cents: 0, credit_cents: amount_cents)]
+    if not gl_entry_balanced(lines):
+        return false
+    gl_append_lines(store, tenant_id, ref_id, lines)
+
+# gl_post records a balanced journal entry under the session's tenant. Frozen
+# sequence session -> rbac -> validation -> idempotency -> effects. An
+# entry that is not `Balanced` is denied `invalid-record` before the UoW opens,
+# so nothing is written. An entry id already present is denied too
+# (append-only: correct with gl_reverse). A replayed idempotency key returns
+# the recorded result with no second effect.
 fn gl_post(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, entry_id: text, lines: [GlLine]) -> CommandResult:
-    # 1. session
     if not session_valid(session, tenant, who):
         return denied("invalid-session", entry_id)
-    # 2. rbac (reuse finance/admin)
     if not gl_role_allows(who.role, "gl.journal.post"):
         return denied("forbidden", entry_id)
-    # 3. domain validation — non-empty entry id AND the double-entry invariant.
     if entry_id == "":
         return denied("invalid-record", entry_id)
     if not gl_entry_balanced(lines):
         return denied("invalid-record", entry_id)
-    # 4. idempotency — a replay returns the recorded outcome, no new effect.
     if idempotency_seen(store, tenant.tenant_id, envelope.idempotency_key):
         return CommandResult(ok: true, reason: "duplicate-key", detail: idempotency_result(store, tenant.tenant_id, envelope.idempotency_key))
-    # 5. effects — one unit of work, all lines or nothing
+    if gl_entry_lines_of(store, tenant.tenant_id, entry_id).len() > 0:
+        return denied("invalid-record", entry_id)
     val detail = entry_id + ":{lines.len()}"
     uow_begin(store)
-    for line in lines:
-        if not store_insert_row(store,
-            "INSERT INTO gl_lines (tenant_id, entry_id, account, debit_cents, credit_cents, posted_by) VALUES (?, ?, ?, ?, ?, ?)",
-            [tenant.tenant_id, entry_id, line.account, "{line.debit_cents}", "{line.credit_cents}", who.actor_id]):
-            uow_rollback(store)
-            return denied("store-error", detail)
+    if not gl_append_lines(store, tenant.tenant_id, entry_id, lines):
+        uow_rollback(store)
+        return denied("store-error", detail)
     outbox_append(store, tenant.tenant_id, "gl.journal.post", detail)
     audit_append(store, tenant.tenant_id, who.actor_id, "gl.journal.post", detail)
     idempotency_record(store, tenant.tenant_id, envelope.idempotency_key, detail)
     uow_commit(store)
     accepted(detail)
 
+# gl_reverse posts `reversal_id` as the mirror of `original_id` (every debit
+# becomes a credit of the same amount and vice versa). The original stays in
+# the journal; together they net to zero. Denied `invalid-record` when the
+# original has no lines (nothing to reverse) — same guarded sequence as
+# gl_post, which it reuses.
+fn gl_reverse(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, reversal_id: text, original_id: text) -> CommandResult:
+    var mirrored: [GlLine] = []
+    if session_valid(session, tenant, who):
+        for line in gl_entry_lines_of(store, session.tenant_id, original_id):
+            mirrored.push(GlLine(account: line.account, debit_cents: line.credit_cents, credit_cents: line.debit_cents))
+    gl_post(store, session, tenant, who, envelope, reversal_id, mirrored)
+
 export gl_setup
 export gl_role_allows
-export GlLine, gl_line_well_formed, gl_entry_balanced
-export gl_account_balance_of, gl_account_balance
+export gl_minor_units
+export GlLine, GlEntryCheck, gl_entry_check, gl_entry_check_name
+export gl_line_well_formed, gl_entry_balanced
+export gl_entry_lines_of, gl_account_balance_of, gl_account_balance
 export GlTrialBalance, gl_trial_balance_of, gl_trial_balance
-export gl_post
+export gl_post, gl_post_pair, gl_reverse

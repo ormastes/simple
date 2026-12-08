@@ -1,0 +1,194 @@
+"""
+## Purpose and audience
+Purpose: prove the general ledger (`enterprise_gl.gl`) is the ONE owner of the
+business journal — a manual GL entry and an operational posting (the seam
+goods_sale, restaurant, procurement and finance settlement use) land in the
+same journal and are seen once by both the GL folds and the finance trial
+balance. Audience: maintainers of the enterprise suite's finance lane and
+anyone closing WP-16 of the universal software infrastructure plan.
+
+# Business journal single owner (WP-16)
+
+## Invariants pinned here
+
+| Invariant | Oracle |
+|-----------|--------|
+| one journal | a GL entry of 1000 and a sale pair of 250 give 1250/1250 in BOTH the GL trial balance and the finance trial balance |
+| balanced or nothing | an entry off by one minor unit is `unbalanced`, denied `invalid-record`, journal row count unchanged |
+| append-only | a reversal nets the accounts to 0 while the original's 2 lines stay; a re-post of the same entry id is denied |
+| exact money | `0.1` + `0.2` parse to 10 + 20 = 30 minor units, equal to `0.3`; no float is formed |
+
+## Operator workflow
+`SIMPLE_TIMEOUT_SECONDS=900 src/compiler_rust/target/bootstrap/simple run test/01_unit/lib/nogc_sync_mut/enterprise_gl_journal_owner_spec.spl`
+and read the `SPEC FILE VERDICT` line.
+
+## Compatibility and limitations
+Money is integer minor units with at most two fraction digits; currencies
+with three (e.g. KWD) are out of scope for `gl_minor_units`.
+"""
+# Lifecycle: doc/01_research/local/simple_enterprise_suite_assessment_2026-08-14.md ;
+# doc/03_plan/app/universal_platform/simple_universal_software_infrastructure_plan_2026-12-08.md ;
+# doc/04_architecture/adr/ADR-008-capability-owner-tier-duplicates.md
+
+use std.spec.*
+use std.io_runtime.{file_exists, file_delete, dir_create_all}
+use std.nogc_sync_mut.enterprise_store.store.{EnterpriseStore, store_open, store_close, store_rows, uow_begin, uow_commit}
+use std.nogc_sync_mut.enterprise_sale.foundation.{
+    TenantContext, ActorContext, SessionContext, CommandEnvelope
+}
+use std.nogc_sync_mut.enterprise_sale.goods_sale.{sale_setup}
+use std.nogc_sync_mut.enterprise_finance.finance.{fin_trial_balance}
+use std.nogc_sync_mut.enterprise_gl.gl.{
+    gl_setup, gl_post, gl_post_pair, gl_reverse, GlLine,
+    gl_entry_check, gl_entry_check_name, gl_entry_lines_of, gl_minor_units,
+    gl_account_balance_of, gl_trial_balance_of
+}
+
+fn db_path(name: text) -> text:
+    "build/test-artifacts/gl_owner_" + name + ".db"
+
+fn tenant_a() -> TenantContext:
+    TenantContext(tenant_id: "tenant-a", name: "Alpha Trading")
+
+fn cfo_a() -> ActorContext:
+    ActorContext(actor_id: "cfo-1", role: "finance")
+
+fn session_for(who: ActorContext, tenant: TenantContext) -> SessionContext:
+    SessionContext(token: "tok-" + who.actor_id, actor_id: who.actor_id, tenant_id: tenant.tenant_id, active: true)
+
+fn envelope(key: text) -> CommandEnvelope:
+    CommandEnvelope(request_id: "req-" + key, idempotency_key: key, action: "gl.journal.post", payload: "")
+
+fn fresh_store(name: text):
+    dir_create_all("build/test-artifacts")
+    if file_exists(db_path(name)):
+        file_delete(db_path(name))
+    val store = store_open(db_path(name))
+    sale_setup(store)
+    gl_setup(store)
+    store
+
+fn journal_row_count(store: EnterpriseStore) -> i64:
+    store_rows(store, "journal", "id, tenant_id, order_id, account, side, amount_cents").len()
+
+fn minor_or(amount: text, fallback: i64) -> i64:
+    gl_minor_units(amount) ?? fallback
+
+# @manual_section: business journal single owner
+describe "business journal — the GL owner is the single source of truth":
+    it "a balanced GL entry and a sale pair are each seen once by GL and finance":
+        # @req REQ-WP16-001
+        val store = fresh_store("once")
+        val t = tenant_a()
+        val cfo = cfo_a()
+        val s = session_for(cfo, t)
+
+        step("Post a manual GL entry: cash debit 1000, revenue credit 1000")
+        val r = gl_post(store, s, t, cfo, envelope("k-1"), "je-1", [
+            GlLine(account: "cash", debit_cents: 1000, credit_cents: 0),
+            GlLine(account: "sales_revenue", debit_cents: 0, credit_cents: 1000)])
+        expect(r.reason).to_equal("accepted")
+
+        step("Post an operational pair through the shared seam used by goods_sale")
+        uow_begin(store)
+        val paired = gl_post_pair(store, "tenant-a", "order-1", "cash", "sales_revenue", 250, 100)
+        uow_commit(store)
+        assert_true(paired)
+
+        # @capture(statistics): journal row count and both trial-balance totals
+        step("Both read paths fold the same single journal")
+        expect(journal_row_count(store)).to_equal(4)  # oracle: 2 lines for je-1 + 2 for the pair, one table
+        val gl_tb = gl_trial_balance_of(store, "tenant-a")
+        val fin_tb = fin_trial_balance(store, "tenant-a")
+        expect(gl_tb.debit_total).to_equal(1250)  # oracle: 1000 + 250 minor units
+        expect(fin_tb.debit_total).to_equal(gl_tb.debit_total)
+        expect(fin_tb.credit_total).to_equal(gl_tb.credit_total)
+        expect(gl_account_balance_of(store, "tenant-a", "cash")).to_equal(1250)  # oracle: cash debited once per posting
+        expect(gl_entry_lines_of(store, "tenant-a", "je-1").len()).to_equal(2)  # oracle: the entry's two lines, not duplicated
+        store_close(store)
+
+    it "rejects an entry unbalanced by one minor unit with a typed error and writes nothing":
+        # @req REQ-WP16-002
+        val store = fresh_store("unbalanced")
+        val t = tenant_a()
+        val cfo = cfo_a()
+        val s = session_for(cfo, t)
+        val lines = [
+            GlLine(account: "cash", debit_cents: 1001, credit_cents: 0),
+            GlLine(account: "sales_revenue", debit_cents: 0, credit_cents: 1000)]
+
+        step("Classify the entry before posting")
+        expect(gl_entry_check_name(gl_entry_check(lines))).to_equal("unbalanced")
+
+        # @capture(statistics): denial reason and unchanged journal row count
+        step("Post it and observe the denial with the journal unchanged")
+        val before = journal_row_count(store)
+        val r = gl_post(store, s, t, cfo, envelope("k-bad"), "je-bad", lines)
+        expect(r.ok).to_be(false)
+        expect(r.reason).to_equal("invalid-record")
+        expect(journal_row_count(store)).to_equal(before)
+        expect(gl_account_balance_of(store, "tenant-a", "cash")).to_equal(0)  # oracle: nothing was posted
+
+        step("A zero-amount operational pair is refused by the same owner")
+        assert_false(gl_post_pair(store, "tenant-a", "order-0", "cash", "sales_revenue", 0, 100))
+        expect(journal_row_count(store)).to_equal(before)
+        store_close(store)
+
+    it "corrects by a reversing entry that nets to zero while the original stays":
+        # @req REQ-WP16-003
+        val store = fresh_store("reverse")
+        val t = tenant_a()
+        val cfo = cfo_a()
+        val s = session_for(cfo, t)
+
+        step("Post the original entry")
+        val r = gl_post(store, s, t, cfo, envelope("k-orig"), "je-7", [
+            GlLine(account: "expense", debit_cents: 4200, credit_cents: 0),
+            GlLine(account: "cash", debit_cents: 0, credit_cents: 4200)])
+        expect(r.reason).to_equal("accepted")
+
+        step("Re-posting the same entry id under a new key is refused (append-only)")
+        val again = gl_post(store, s, t, cfo, envelope("k-again"), "je-7", [
+            GlLine(account: "expense", debit_cents: 1, credit_cents: 0),
+            GlLine(account: "cash", debit_cents: 0, credit_cents: 1)])
+        expect(again.reason).to_equal("invalid-record")
+
+        # @capture(statistics): account balances and line counts after reversal
+        step("Reverse it and observe both accounts net to zero")
+        val rev = gl_reverse(store, s, t, cfo, envelope("k-rev"), "je-7-rev", "je-7")
+        expect(rev.reason).to_equal("accepted")
+        expect(gl_account_balance_of(store, "tenant-a", "expense")).to_equal(0)  # oracle: 4200 debit - 4200 credit
+        expect(gl_account_balance_of(store, "tenant-a", "cash")).to_equal(0)  # oracle: 4200 credit - 4200 debit
+        expect(gl_entry_lines_of(store, "tenant-a", "je-7").len()).to_equal(2)  # oracle: original kept intact
+        expect(gl_trial_balance_of(store, "tenant-a").debit_total).to_equal(8400)  # oracle: original + reversal, both retained
+
+        step("Reversing an entry that was never posted is refused")
+        val ghost = gl_reverse(store, s, t, cfo, envelope("k-ghost"), "je-x-rev", "je-x")
+        expect(ghost.reason).to_equal("invalid-record")
+        store_close(store)
+
+    it "keeps decimal amounts exact so 0.1 plus 0.2 posts as 30 minor units":
+        # @req REQ-WP16-004
+        val store = fresh_store("exact")
+        val t = tenant_a()
+        val cfo = cfo_a()
+        val s = session_for(cfo, t)
+
+        step("Parse decimal amounts into minor units")
+        val a = minor_or("0.1", -1)
+        val b = minor_or("0.2", -1)
+        expect(a + b).to_equal(30)  # oracle: 10 + 20 minor units, exact
+        expect(a + b).to_equal(minor_or("0.3", -1))
+        expect(minor_or("12.34", -1)).to_equal(1234)  # oracle: 12 * 100 + 34
+        expect(minor_or("0.105", -1)).to_equal(-1)  # oracle: three fraction digits are rejected
+        expect(minor_or("-1", -1)).to_equal(-1)  # oracle: signs are rejected
+
+        # @capture(statistics): posted cash balance in minor units
+        step("Post 0.1 and 0.2 debits against a 0.3 credit and read the exact balance")
+        val r = gl_post(store, s, t, cfo, envelope("k-dec"), "je-dec", [
+            GlLine(account: "cash", debit_cents: a, credit_cents: 0),
+            GlLine(account: "cash", debit_cents: b, credit_cents: 0),
+            GlLine(account: "sales_revenue", debit_cents: 0, credit_cents: minor_or("0.3", -1))])
+        expect(r.reason).to_equal("accepted")
+        expect(gl_account_balance_of(store, "tenant-a", "cash")).to_equal(30)  # oracle: 10 + 20 minor units
+        store_close(store)
