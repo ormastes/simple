@@ -126,3 +126,20 @@ Status reports unknown count and null overall oldest age when any pending age
 is unknown. A pinned v1 in-flight fixture verifies identity, fence and lease
 survive the format transition. No deployed migration receipt is claimed. Operator replay, retention and deployed
 supervision/restore qualification remain open.
+
+### Pure queue model dependency boundary
+
+The first standalone native model build (source `af8633e8375`, admitted
+attempt-4 compiler, two workers) timed out after 900 s; 24 of 266 native
+modules had been built at the last reported staging tick. No assertion ran.
+Log SHA-256: `5b852b3818307f23ae6c9f7f2dde4ab9b3cff6ddfd333b8b7756f7abd1d9a2d1`.
+The model previously imported the full provider publication module just for
+its immutable result record and deterministic topic identity. The new pure
+`gateway_github_publish_contract_v2` owner preserves identical field order,
+types and topic derivation; the old facade explicitly reexports both names.
+No queue transition or provider write policy changes. The standalone probe
+now imports the pure contract, tests a pre-expiry claim and independently
+rejects the current owner's stale fence; it does not exercise durable CAS or
+remote operations. The existing queue SSpec imports the old facade and
+passes the result directly to enqueue, so native execution of that SSpec
+also gates compatibility across the new boundary.
