@@ -41,6 +41,12 @@ scripts.
 `send` requires `--confirm`, a send-enabled API target, and an allowlisted
 room; the confirmation re-checks policy at dispatch time against the exact
 target/room/body digest. A DB-only target refuses send as a policy error.
+The body digest is `sha256:` followed by the SHA-256 of exact UTF-8 bytes;
+legacy unversioned FNV receipt values require reconfirmation. The receipt
+identity, confirmer and policy verdict must be structurally valid. This pure
+gate is not an authenticated or one-use confirmation store; the CLI still
+uses a stub port. A real sender must bind the verified user and durable intent
+and re-check current grants at dispatch.
 
 ## 3. Read contracts
 
