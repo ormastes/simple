@@ -44,8 +44,8 @@ use std.nogc_sync_mut.io.time_ops.{current_time_ms}
 use std.nogc_async_mut.file_system.event_watch.{FsWatchEvent}
 use std.scv.sj_capsule.{
     scv_sj_capsule_version, scv_sj_capsule_steps, scv_sj_capsule_seamed_steps,
-    scv_sj_step_is_seamed, scv_sj_lease_acquire, scv_sj_lease_release,
-    scv_sj_lease_is_held, scv_sj_lease_holder, scv_sj_cursor_sync,
+    scv_sj_step_is_seamed, scv_sj_lease_begin, scv_sj_lease_finish,
+    scv_sj_lease_is_held, scv_sj_lease_holder, scv_sj_lease_acquire, scv_sj_lease_release, scv_sj_cursor_sync,
     scv_sj_cursor_state, scv_sj_capture, scv_sj_capture_row_path,
     scv_sj_capture_row_id, scv_sj_write_objects, scv_sj_object_exists,
     scv_sj_update_index, scv_sj_commit_backend_map, scv_sj_backend_map_rows,
@@ -99,31 +99,36 @@ describe "scv sj-capsule transaction coordinator (B-01)":
         # @req REQ-SCV-SJ-CAPSULE-001
         val root = sj_scratch("lease")
         expect(scv_sj_lease_is_held(root)).to_equal(false)
-        val first = scv_sj_lease_acquire(root, "capsule-a")
-        expect(first.starts_with("ok")).to_equal(true)
+        expect(scv_sj_lease_acquire(root, "capsule-a").starts_with("error:")).to_equal(true)
+        expect(scv_sj_lease_is_held(root)).to_equal(false)
+        val first = scv_sj_lease_begin(root, "capsule-a")
+        expect(first.is_ok()).to_equal(true)
         expect(scv_sj_lease_is_held(root)).to_equal(true)
         expect(scv_sj_lease_holder(root)).to_equal("capsule-a")
         # Second attempt, lease still held: refused, and it names the holder.
-        val second = scv_sj_lease_acquire(root, "capsule-b")
-        expect(second.starts_with("conflict")).to_equal(true)
-        expect(second).to_contain("capsule-a")
+        val second = scv_sj_lease_begin(root, "capsule-b")
+        expect(second.unwrap_err()).to_equal("SCVDB_STORE_BUSY")
+        expect(scv_sj_lease_holder(root)).to_equal("capsule-a")
         # The loser cannot release a lease it does not own.
-        expect(scv_sj_lease_release(root, "capsule-b").starts_with("error")).to_equal(true)
+        expect(scv_sj_lease_release(root, "capsule-a").starts_with("error:")).to_equal(true)
+        expect(scv_sj_lease_finish(root, "capsule-b").is_err()).to_equal(true)
         expect(scv_sj_lease_is_held(root)).to_equal(true)
         # Owner releases; only then can the second capsule proceed.
-        expect(scv_sj_lease_release(root, "capsule-a")).to_equal("ok: released")
+        expect(scv_sj_lease_finish(root, first.unwrap()).is_ok()).to_equal(true)
         expect(scv_sj_lease_is_held(root)).to_equal(false)
-        expect(scv_sj_lease_acquire(root, "capsule-b").starts_with("ok")).to_equal(true)
+        val next_generation = scv_sj_lease_begin(root, "capsule-b").unwrap()
+        expect(scv_sj_lease_finish(root, next_generation).is_ok()).to_equal(true)
 
     it "rejects a whole transaction that cannot take the lease, writing nothing":
         # @req REQ-SCV-SJ-CAPSULE-001
         val root = sj_scratch("lease_txn")
-        expect(scv_sj_lease_acquire(root, "capsule-a").starts_with("ok")).to_equal(true)
+        val generation = scv_sj_lease_begin(root, "capsule-a").unwrap()
         val report = scv_sj_capsule_transaction(root, "capsule-b", "t1", [], [], scv_jj_executor_unavailable(), "tok-1", false, "")
         expect(scv_sj_capsule_verdict(report)).to_equal("rejected_no_lease")
         expect(scv_sj_head_state(root)).to_equal("absent")
         expect(scv_sj_cursor_state(root)).to_equal("absent")
         expect(scv_sj_capsule_is_anchored(report)).to_equal(false)
+        expect(scv_sj_lease_finish(root, generation).is_ok()).to_equal(true)
 
     it "keeps the jj seam honest: default and sj lanes are unavailable, never a pass":
         # @req REQ-SCV-SJ-CAPSULE-001

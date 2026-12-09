@@ -36,7 +36,7 @@
 #
 # NOTE: this file never runs a mutating jj/sj command against any repository.
 
-use app.io.mod (file_exists, file_read, file_delete, dir_create, dir_remove_all, is_dir)
+use app.io.mod (file_exists, file_read, dir_create, is_dir)
 use std.sosix.host_facade.{sosix_file_atomic_write}
 use std.scv.event_coalesce.{scv_coalesce_open, scv_coalesce_add, scv_coalesce_flush_ready, scv_coalesce_atomic_save}
 use std.nogc_async_mut.file_system.event_watch.{FsWatchEvent}
@@ -47,7 +47,7 @@ use std.scv.jj_adapter.{
     scv_jj_read_change_id, scv_jj_read_commit_id,
     scv_jj_read_operation_id, scv_jj_read_tree_id
 }
-use std.nogc_sync_mut.io.time_ops.{current_time_ms}
+export use std.scv.sj_lease.{scv_sj_lease_begin, scv_sj_lease_finish, scv_sj_lease_holder, scv_sj_lease_owns}
 
 fn scv_sj_capsule_version() -> text:
     "scv/sj-capsule/v1"
@@ -86,42 +86,21 @@ fn scv_sj_txn_state_path(root: text) -> text:
 
 # ----------------------------------------------------------------- lease ----
 #
-# The exclusion primitive is `dir_create` (mkdir), NOT a check-then-write on a
-# regular file. mkdir on an existing path fails at the syscall, so two capsule
-# attempts racing at the same instant cannot both observe success — the loser
-# gets `false` from the kernel, not from a TOCTOU window this code opened. A
-# read-modify-write lock file would have that window; this deliberately does
-# not. Verified on this host: first dir_create -> true, second -> false.
-
+# Legacy label-only mutation is refused before acquiring anything. Quiesce
+# older binaries before upgrading a checkout; existing leaves remain occupied.
 fn scv_sj_lease_acquire(root: text, holder: text) -> text:
-    dir_create(scv_sj_dir(root), true)
-    if not dir_create(scv_sj_lease_path(root), false):
-        return "conflict: lease held by {scv_sj_lease_holder(root)}"
-    scv_write_text(scv_sj_lease_holder_path(root), "holder={holder} utc={current_time_ms()}\n")
-    "ok: {holder}"
+    "error: generation handle required; use scv_sj_lease_begin"
 
-fn scv_sj_lease_holder(root: text) -> text:
-    val p = scv_sj_lease_holder_path(root)
-    if not file_exists(p):
-        return "unknown"
-    for line in file_read(p).split("\n"):
-        if line.starts_with("holder="):
-            return line[7:].split(" ")[0]
-    "unknown"
+fn scv_sj_lease_release(root: text, holder: text) -> text:
+    "error: generation handle required; use scv_sj_lease_finish"
 
 fn scv_sj_lease_is_held(root: text) -> bool:
     is_dir(scv_sj_lease_path(root))
 
-# Release is holder-checked: a capsule can never drop a lease it does not own.
-fn scv_sj_lease_release(root: text, holder: text) -> text:
-    if not scv_sj_lease_is_held(root):
-        return "error: no lease held"
-    val owner = scv_sj_lease_holder(root)
-    if owner != holder:
-        return "error: lease held by {owner}, not {holder}"
-    file_delete(scv_sj_lease_holder_path(root))
-    dir_remove_all(scv_sj_lease_path(root))
-    "ok: released"
+fn _scv_sj_finish_report(root: text, generation: text, report: text, verdict: text) -> text:
+    match scv_sj_lease_finish(root, generation):
+        case Ok(_): report + "release: ok: released\nverdict: {verdict}\n"
+        case Err(reason): report + "release: {reason}\nverdict: release_uncertain\n"
 
 # ------------------------------------------------------- jj executor seam ----
 #
@@ -360,9 +339,10 @@ fn scv_sj_failure_points() -> [text]:
 fn scv_sj_capsule_transaction(root: text, holder: text, txn_id: text, paths: [text], contents: [text], ex: ScvJjExecutor, cursor_token: text, overflowed: bool, fault: text) -> text:
     var report = ""
     # 1 lease
-    val lease = scv_sj_lease_acquire(root, holder)
-    if not lease.starts_with("ok"):
-        return "lease: {lease}\nverdict: rejected_no_lease\n"
+    val lease = scv_sj_lease_begin(root, holder)
+    if lease.is_err():
+        return "lease: {lease.unwrap_err()}\nverdict: rejected_no_lease\n"
+    val generation = lease.unwrap()
     report = report + "lease: acquired by {holder}\n"
 
     var verdict = ""
@@ -373,8 +353,7 @@ fn scv_sj_capsule_transaction(root: text, holder: text, txn_id: text, paths: [te
     if overflowed:
         report = report + "coalesce: skipped\ncapture: skipped\nwal: skipped\nobjects: skipped\nindex: skipped\n"
         report = report + "jj_snapshot: skipped\njj_read_ids: skipped\nbackend_map: skipped\npublish: skipped\n"
-        report = report + "release: {scv_sj_lease_release(root, holder)}\n"
-        return report + "verdict: {scv_sj_failure_behavior("watcher_overflow").split(":")[0]}\n"
+        return _scv_sj_finish_report(root, generation, report, scv_sj_failure_behavior("watcher_overflow").split(":")[0])
 
     # 3 coalesce — atomic-save folding from E-04 applied to the path batch.
     val batch = scv_sj_coalesce_paths(paths)
@@ -382,8 +361,7 @@ fn scv_sj_capsule_transaction(root: text, holder: text, txn_id: text, paths: [te
 
     if fault == "before_capture":
         report = report + "capture: aborted\nwal: skipped\nobjects: skipped\nindex: skipped\njj_snapshot: skipped\njj_read_ids: skipped\nbackend_map: skipped\npublish: skipped\n"
-        report = report + "release: {scv_sj_lease_release(root, holder)}\n"
-        return report + "verdict: aborted\n"
+        return _scv_sj_finish_report(root, generation, report, "aborted")
 
     # 4 capture
     val captured = scv_sj_capture(batch)
@@ -397,14 +375,12 @@ fn scv_sj_capsule_transaction(root: text, holder: text, txn_id: text, paths: [te
     val wal_recorded = scv_event_batch_record_all(root, txn_id, wal_events)
     if not wal_recorded:
         report = report + "wal: failed to durably record complete batch\nobjects: skipped\nindex: skipped\njj_snapshot: skipped\njj_read_ids: skipped\nbackend_map: skipped\npublish: skipped\n"
-        report = report + "release: {scv_sj_lease_release(root, holder)}\n"
-        return report + "verdict: aborted\n"
+        return _scv_sj_finish_report(root, generation, report, "aborted")
     val wal_committed = scv_event_batch_commit(root, txn_id)
     report = report + "wal: {if wal_committed: "committed" else: "failed"}\n"
     if not wal_committed:
         report = report + "objects: skipped\nindex: skipped\njj_snapshot: skipped\njj_read_ids: skipped\nbackend_map: skipped\npublish: skipped\n"
-        report = report + "release: {scv_sj_lease_release(root, holder)}\n"
-        return report + "verdict: aborted\n"
+        return _scv_sj_finish_report(root, generation, report, "aborted")
 
     # 6 objects
     val written = scv_sj_write_objects(root, captured, contents)
@@ -417,16 +393,14 @@ fn scv_sj_capsule_transaction(root: text, holder: text, txn_id: text, paths: [te
         report = report + "jj_snapshot: aborted\njj_read_ids: skipped\nbackend_map: unanchored\n"
         scv_sj_publish_head(root, txn_id, "unanchored")
         report = report + "publish: unanchored\n"
-        report = report + "release: {scv_sj_lease_release(root, holder)}\n"
-        return report + "verdict: unanchored\n"
+        return _scv_sj_finish_report(root, generation, report, "unanchored")
 
     # 8 jj_snapshot (SEAM unless live/recorded)
     val snap = _scv_jj_snapshot_in(ex, root)
     report = report + "jj_snapshot: {snap}\n"
     if snap.starts_with("fail"):
         report = report + "jj_read_ids: skipped\nbackend_map: skipped\npublish: skipped\n"
-        report = report + "release: {scv_sj_lease_release(root, holder)}\n"
-        return report + "verdict: rejected\n"
+        return _scv_sj_finish_report(root, generation, report, "rejected")
 
     # 9 jj_read_ids (SEAM unless live/recorded)
     val ids = if ex.mode == "live":
@@ -438,8 +412,7 @@ fn scv_sj_capsule_transaction(root: text, holder: text, txn_id: text, paths: [te
     # 10 backend_map
     if fault == "jj_ok_map_failed":
         report = report + "backend_map: failed\npublish: skipped\n"
-        report = report + "release: {scv_sj_lease_release(root, holder)}\n"
-        return report + "verdict: reconcile_required\n"
+        return _scv_sj_finish_report(root, generation, report, "reconcile_required")
     val mapped = scv_sj_commit_backend_map(root, txn_id, ids)
     report = report + "backend_map: {mapped}\n"
     verdict = if mapped == "mapped": "committed" else: "unanchored"
@@ -447,15 +420,13 @@ fn scv_sj_capsule_transaction(root: text, holder: text, txn_id: text, paths: [te
     # 11 publish
     if fault == "map_ok_publish_failed":
         report = report + "publish: failed\n"
-        report = report + "release: {scv_sj_lease_release(root, holder)}\n"
-        return report + "verdict: replay_required\n"
+        return _scv_sj_finish_report(root, generation, report, "replay_required")
     scv_sj_publish_head(root, txn_id, verdict)
     report = report + "publish: {verdict}\n"
 
     # 12 release
-    report = report + "release: {scv_sj_lease_release(root, holder)}\n"
     scv_write_text(scv_sj_txn_state_path(root), "{txn_id}|{verdict}\n")
-    report + "verdict: {verdict}\n"
+    _scv_sj_finish_report(root, generation, report, verdict)
 
 # Step 3 — the REAL E-04 coalescer, not a local re-implementation.
 #

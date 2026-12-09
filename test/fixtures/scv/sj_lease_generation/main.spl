@@ -1,0 +1,45 @@
+# Only the fixture harness creates the private scratch directory and token.
+# The test process accepts a fixed slot name and never deletes a scratch tree.
+use app.io.cli_ops.{get_args}
+use std.nogc_sync_mut.io.crypto_sffi.{secure_entropy_hex_valid}
+use std.nogc_sync_mut.io.file_ops.{file_create_exclusive, file_read_regular_no_follow_bounded, file_fsync, directory_fsync}
+use std.scv.sj_lease.{scv_sj_lease_begin, scv_sj_lease_finish, scv_sj_lease_owns, scv_sj_lease_holder}
+
+fn main() -> i64:
+    val args = get_args()
+    if args.len() < 5: return 90
+    val root = args[args.len() - 4]
+    val token = args[args.len() - 3]
+    val mode = args[args.len() - 2]
+    val slot = args[args.len() - 1]
+    if slot != "left" and slot != "right" and slot != "next" and slot != "wrong": return 91
+    if not secure_entropy_hex_valid(token): return 92
+    val marker = file_read_regular_no_follow_bounded(root + "/fixture-owner", 8192)
+    if marker.is_err() or marker.unwrap() != "sj-lease-fixture-v1\n{root}\n{token}\n": return 93
+    val checkout = root + "/checkout"
+    val saved = root + "/generation-" + slot
+    if mode == "begin":
+        val lease = scv_sj_lease_begin(checkout, "same-label")
+        if lease.is_err():
+            if lease.unwrap_err() == "SCVDB_STORE_BUSY": return 21
+            print lease.unwrap_err()
+            return 94
+        val generation = lease.unwrap()
+        if not scv_sj_lease_owns(checkout, generation) or scv_sj_lease_holder(checkout) != "same-label": return 95
+        if not file_create_exclusive(saved, generation) or not file_fsync(saved) or not directory_fsync(root): return 96
+        return 0
+    val readback = file_read_regular_no_follow_bounded(saved, 32)
+    if readback.is_err(): return 97
+    val generation = readback.unwrap()
+    if mode == "owns":
+        if scv_sj_lease_owns(checkout, generation): return 0
+        return 22
+    if mode != "finish": return 98
+    val released = scv_sj_lease_finish(checkout, generation)
+    if released.is_ok(): return 0
+    val reason = released.unwrap_err()
+    if reason == "SCVDB_STORE_LEASE_IDENTITY": return 22
+    if reason == "SCVDB_STORE_LEASE_RELEASE_CLAIM": return 23
+    if reason == "SCVDB_STORE_RELEASE_UNCERTAIN": return 24
+    print reason
+    99
