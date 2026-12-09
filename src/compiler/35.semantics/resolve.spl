@@ -1,6 +1,7 @@
 use compiler.hir.hir_types.{SymbolKind}
 # Method Resolution Pass (UFCS Support)
 use compiler.hir.binding_annotation_provenance.{hir_local_annotation_copy}
+use std.env.{env_get}
 #
 # Resolves method calls using UFCS (Uniform Function Call Syntax) rules:
 #   1. Instance method on receiver's type (highest priority)
@@ -169,6 +170,11 @@ class MethodResolver:
     local_value_types: Dict<i64, HirType>
     # Module-owned declarations used to bind eligible row-field identities.
     module_structs: Dict<SymbolId, HirStruct>
+    # Undeclared-import diagnostics collected during resolve_module_imports.
+    warnings: [ResolveError] = []
+    # When true, undeclared imported symbols emit [E-SEM-UNDECL-IMPORT-001] errors
+    # instead of [W-SEM-UNDECL-IMPORT-001] warnings (ratchet/strict mode).
+    strict_imports: bool = false
 
     static fn new(symbols: SymbolTable) -> MethodResolver:
         MethodResolver(
@@ -236,7 +242,9 @@ impl MethodResolver:
     # ========================================================================
 
     me resolve_module(module: HirModule) -> HirModule:
-        """Resolve all method calls in a module."""
+        """Resolve all method calls and validate explicit module imports."""
+        self.warnings = []
+        val resolved_imports = self.resolve_module_imports(module)
         # Record the module's function registry so call-site default-argument fill
         # can read callee signatures (params + defaults) during expression resolution.
         self.module_functions = module.functions
@@ -298,7 +306,7 @@ impl MethodResolver:
             local_annotation_provenance: hir_local_annotation_copy(module.local_annotation_provenance),
             name: module.name,
             path: module.path,
-            imports: module.imports,
+            imports: resolved_imports,
             exports: module.exports,
             domain_blocks: module.domain_blocks,
             symbols: module.symbols,
@@ -1047,6 +1055,187 @@ impl MethodResolver:
 
 
 # ============================================================================
+# Import Resolution & Undeclared Imported Symbol Checking
+# ============================================================================
+
+enum ImportResolutionPolicy:
+    """Ratchet policy for undeclared imported symbols in 35.semantics/resolve."""
+    Warn
+    StrictError
+
+fn _resolve_is_prelude_module(module_path: text) -> bool:
+    module_path == "prelude" or module_path == "std.prelude" or module_path == "core.prelude"
+
+fn _resolve_is_builtin_import_item(name: text) -> bool:
+    (name == "i8" or name == "i16" or name == "i32" or name == "i64" or
+     name == "u8" or name == "u16" or name == "u32" or name == "u64" or
+     name == "f32" or name == "f64" or name == "bool" or name == "char" or
+     name == "str" or name == "text" or name == "void" or name == "unit" or
+     name == "Any" or name == "Self" or name == "nil" or name == "Nil" or
+     name == "Option" or name == "Result" or name == "Some" or
+     name == "None" or name == "Ok" or name == "Err")
+
+fn _resolve_normalize_module_identity(name: text) -> text:
+    if name == "":
+        return ""
+    var out = name.replace("\\", "/")
+    while out.starts_with("../"):
+        out = out.substring(3)
+    if out.starts_with("./"):
+        out = out.substring(2)
+    if out.starts_with("src/lib/"):
+        out = "std/" + out.substring(8)
+    elif out.starts_with("src/"):
+        out = out.substring(4)
+    if out.ends_with("/__init__.spl"):
+        out = out.substring(0, out.byte_len() - 13)
+    elif out.ends_with(".spl"):
+        out = out.substring(0, out.byte_len() - 4)
+    out = out.replace("/", ".")
+    if out.starts_with("lib."):
+        out = "std." + out.substring(4)
+    out
+
+fn _resolve_same_module_identity(a: text, b: text) -> bool:
+    if a == "" or b == "":
+        return false
+    if a == b:
+        return true
+    val na = _resolve_normalize_module_identity(a)
+    val nb = _resolve_normalize_module_identity(b)
+    na != "" and nb != "" and na == nb
+
+fn _resolve_strict_imports_enabled(explicit_strict: bool) -> bool:
+    if explicit_strict:
+        return true
+    (env_get("SIMPLE_STRICT_IMPORTS") ?? "") == "1" or (env_get("SIMPLE_STRICT_USE") ?? "") == "1"
+
+impl MethodResolver:
+    me _resolve_qualified_import_raw(module_path: text, imported_name: text) -> i64:
+        val q_fn = self.symbols.lookup_qualified_function_raw(module_path, imported_name)
+        if q_fn >= 0:
+            return q_fn
+        val q_type = self.symbols.lookup_qualified_type_raw(module_path, imported_name)
+        if q_type >= 0:
+            return q_type
+        val m_call = self.symbols.module_callable_raw(module_path, imported_name)
+        if m_call >= 0:
+            return m_call
+        if module_path.starts_with("std."):
+            val lib_path = "lib." + module_path.substring(4)
+            val lib_fn = self.symbols.lookup_qualified_function_raw(lib_path, imported_name)
+            if lib_fn >= 0:
+                return lib_fn
+            val lib_type = self.symbols.lookup_qualified_type_raw(lib_path, imported_name)
+            if lib_type >= 0:
+                return lib_type
+            val lib_call = self.symbols.module_callable_raw(lib_path, imported_name)
+            if lib_call >= 0:
+                return lib_call
+        val colon_id = self.symbols.lookup_or_invalid(module_path + "::" + imported_name)
+        if colon_id.is_valid():
+            return colon_id.id
+        -1
+
+    me resolve_import_item_symbol_id(module: HirModule, module_path: text, item: HirImportItem) -> SymbolId?:
+        """Resolve an explicit HirImportItem against module.symbols.
+
+        Preserves direct imports, aliased imports, and transitive `export use`
+        re-exports, while refusing local same-module declarations that shadow
+        an unresolved import.
+        """
+        if val existing_id = item.resolved:
+            if existing_id.is_valid():
+                return Some(existing_id)
+        val imported_name = item.name
+        val local_name = if val alias_name = item.alias: alias_name else: imported_name
+        val qualified_raw = self._resolve_qualified_import_raw(module_path, imported_name)
+        if qualified_raw >= 0:
+            return Some(SymbolId(id: qualified_raw))
+        val local_sym_id = self.symbols.lookup_or_invalid(local_name)
+        if not local_sym_id.is_valid():
+            return None
+        val is_self_import = (_resolve_same_module_identity(module_path, module.name) or
+            _resolve_same_module_identity(module_path, module.path))
+        if val sym = self.symbols.get_symbol_raw(local_sym_id.id):
+            if val dm = sym.defining_module:
+                val defined_by_importer = (_resolve_same_module_identity(dm, module.name) or
+                    _resolve_same_module_identity(dm, module.path))
+                if defined_by_importer and not is_self_import:
+                    return None
+                return Some(local_sym_id)
+            val is_local_decl = (module.functions.contains_key(local_sym_id) or
+                module.structs.contains_key(local_sym_id) or
+                module.classes.contains_key(local_sym_id) or
+                module.enums.contains_key(local_sym_id) or
+                module.traits.contains_key(local_sym_id) or
+                module.constants.contains_key(local_sym_id))
+            if is_local_decl and not is_self_import:
+                return None
+            return Some(local_sym_id)
+        None
+
+    me resolve_module_imports(module: HirModule) -> [HirImport]:
+        """Resolve HirImportItems and record undeclared imported symbol diagnostics."""
+        if module.imports.len() == 0:
+            return module.imports
+        val strict = _resolve_strict_imports_enabled(self.strict_imports)
+        var resolved_imports: [HirImport] = []
+        for raw_imp in module.imports:
+            val imp: HirImport = raw_imp
+            if imp.items.len() == 0 or _resolve_is_prelude_module(imp.module_path):
+                resolved_imports = resolved_imports.push(imp)
+                continue
+            if imp.items.len() == 1:
+                val only_item: HirImportItem = imp.items[0]
+                if only_item.alias.? and only_item.name == imp.module_path:
+                    val alias_name = only_item.alias.unwrap()
+                    val alias_id = self.symbols.lookup_or_invalid(alias_name)
+                    if alias_id.is_valid():
+                        resolved_imports = resolved_imports.push(HirImport(
+                            module_path: imp.module_path,
+                            items: [HirImportItem(
+                                name: only_item.name,
+                                alias: only_item.alias,
+                                resolved: Some(alias_id)
+                            )],
+                            is_lazy: imp.is_lazy,
+                            span: imp.span
+                        ))
+                    else:
+                        resolved_imports = resolved_imports.push(imp)
+                    continue
+            var resolved_items: [HirImportItem] = []
+            for raw_item in imp.items:
+                val item: HirImportItem = raw_item
+                if item.name == "*" or _resolve_is_builtin_import_item(item.name):
+                    resolved_items = resolved_items.push(item)
+                    continue
+                if val resolved_id = self.resolve_import_item_symbol_id(module, imp.module_path, item):
+                    resolved_items = resolved_items.push(HirImportItem(
+                        name: item.name,
+                        alias: item.alias,
+                        resolved: Some(resolved_id)
+                    ))
+                else:
+                    resolved_items = resolved_items.push(item)
+                    val msg_body = "undeclared imported symbol '" + item.name + "' in `use " + imp.module_path + ".\{...\}` (module " + module.name + ")"
+                    if strict:
+                        self.add_error("[E-SEM-UNDECL-IMPORT-001] " + msg_body, imp.span)
+                    else:
+                        self.warnings = self.warnings.push(ResolveError(
+                            message: "[W-SEM-UNDECL-IMPORT-001] " + msg_body,
+                            span: imp.span
+                        ))
+            resolved_imports = resolved_imports.push(HirImport(
+                module_path: imp.module_path,
+                items: resolved_items,
+                is_lazy: imp.is_lazy,
+                span: imp.span
+            ))
+        resolved_imports
+
+# ============================================================================
 # Resolution Errors
 # ============================================================================
 
@@ -1072,8 +1261,10 @@ impl ResolveError:
 # module must read `resolve_methods_module_owner.?` instead of the tuple
 # slot. Assigned on every entry before return; single-threaded per lane.
 pub var resolve_methods_module_owner: HirModule? = nil
+pub var resolve_methods_warnings_owner: [ResolveError] = []
 
-export resolve_methods_module_owner
+export resolve_methods_module_owner, resolve_methods_warnings_owner
+export ImportResolutionPolicy, check_undeclared_imports, resolve_methods_strict_imports
 
 fn resolve_methods(module: HirModule) -> (HirModule, [ResolveError]):
     """Resolve all method calls in a module.
@@ -1090,7 +1281,32 @@ fn resolve_methods(module: HirModule) -> (HirModule, [ResolveError]):
     val resolver = create_method_resolver(module.symbols)
     val resolved = resolver.resolve_module(module)
     resolve_methods_module_owner = resolved
+    resolve_methods_warnings_owner = resolver.warnings
     (resolved, resolver.errors)
+
+fn resolve_methods_strict_imports(module: HirModule) -> (HirModule, [ResolveError]):
+    """Resolve method calls with strict undeclared-import checking enforced."""
+    var resolver = create_method_resolver(module.symbols)
+    resolver.strict_imports = true
+    val resolved = resolver.resolve_module(module)
+    resolve_methods_module_owner = resolved
+    resolve_methods_warnings_owner = resolver.warnings
+    (resolved, resolver.errors)
+
+fn check_undeclared_imports(module: HirModule, policy: ImportResolutionPolicy) -> [ResolveError]:
+    """Validate module.imports against module.symbols under the requested policy."""
+    var resolver = create_method_resolver(module.symbols)
+    match policy:
+        case ImportResolutionPolicy.StrictError:
+            resolver.strict_imports = true
+        case ImportResolutionPolicy.Warn:
+            resolver.strict_imports = false
+    val _resolved_imports = resolver.resolve_module_imports(module)
+    match policy:
+        case ImportResolutionPolicy.StrictError:
+            resolver.errors
+        case ImportResolutionPolicy.Warn:
+            resolver.warnings
 
 fn resolve_methods_quiet(module: HirModule) -> (HirModule, [ResolveError]):
     """Env-gated quiet variant (SIMPLE_RESOLVE_METHODS=1 driver pass).
@@ -1106,6 +1322,7 @@ fn resolve_methods_quiet(module: HirModule) -> (HirModule, [ResolveError]):
     resolver.quiet = true
     val resolved = resolver.resolve_module(module)
     resolve_methods_module_owner = resolved
+    resolve_methods_warnings_owner = resolver.warnings
     (resolved, resolver.errors)
 
 fn resolve_methods_with_solver(module: HirModule, solver: TraitSolver) -> (HirModule, [ResolveError]):
