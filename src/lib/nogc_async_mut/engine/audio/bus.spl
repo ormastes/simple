@@ -26,10 +26,13 @@ struct AudioBusNode:
     send_target is the name of the parent bus; "" means this is the master root.
     effect_ids lists opaque effect processor identifiers applied at this bus.
     muted = true zeroes this bus contribution without changing volume_db.
+    soloed = true: while any bus is soloed, render_period only hears sources
+    fed into a soloed bus or a bus below one; mute wins over solo.
     """
     name: text
     volume_db: f64
     muted: bool
+    soloed: bool
     send_target: text
     effect_ids: [i64]
 
@@ -70,6 +73,7 @@ impl BusGraph:
             name: name,
             volume_db: volume_db,
             muted: false,
+            soloed: false,
             send_target: send_target,
             effect_ids: []
         )
@@ -89,6 +93,7 @@ impl BusGraph:
                 name: bus.name,
                 volume_db: volume_db,
                 muted: bus.muted,
+                soloed: bus.soloed,
                 send_target: bus.send_target,
                 effect_ids: bus.effect_ids
             )
@@ -103,10 +108,40 @@ impl BusGraph:
                 name: bus.name,
                 volume_db: bus.volume_db,
                 muted: muted,
+                soloed: bus.soloed,
                 send_target: bus.send_target,
                 effect_ids: bus.effect_ids
             )
             return true
+        false
+
+    me set_soloed(name: text, soloed: bool) -> bool:
+        """Set the solo state of the named bus. Returns false if bus not found."""
+        if self.buses.contains_key(name):
+            val bus = self.buses[name]
+            self.buses[name] = AudioBusNode(
+                name: bus.name,
+                volume_db: bus.volume_db,
+                muted: bus.muted,
+                soloed: soloed,
+                send_target: bus.send_target,
+                effect_ids: bus.effect_ids
+            )
+            return true
+        false
+
+    fn _solo_on_chain(name: text) -> bool:
+        """True when `name` or any bus on its send_target chain is soloed."""
+        var cursor = name
+        var steps = 0
+        while cursor != "" and steps < 128:
+            if not self.buses.contains_key(cursor):
+                return false
+            val bus = self.buses[cursor]
+            if bus.soloed:
+                return true
+            cursor = bus.send_target
+            steps = steps + 1
         false
 
     me route(name: text, new_target: text) -> bool:
@@ -142,6 +177,7 @@ impl BusGraph:
             name: bus.name,
             volume_db: bus.volume_db,
             muted: bus.muted,
+            soloed: bus.soloed,
             send_target: new_target,
             effect_ids: bus.effect_ids
         )
@@ -188,6 +224,9 @@ impl BusGraph:
         (master, send_target "") is processed last. Per bus: multiply by
         `_db_to_linear(volume_db)`, or zero the block when muted, then add it
         into the parent bus (or into the returned master block for a root).
+        Solo: while any bus is soloed, a source is summed only when its bus or
+        a bus on its send chain is soloed; parent buses keep their gain, and a
+        muted bus stays silent even when soloed (mute wins).
 
         Errors: block_len <= 0, a source block whose length != block_len, a
         source naming an unknown bus, a graph with no root bus, or a bus with
@@ -205,8 +244,11 @@ impl BusGraph:
         var depths: Dict<text, i64> = {}
         var max_depth: i64 = 0
         var has_root = false
+        var any_solo = false
         for name in names:
             val bus = self.buses[name]
+            if bus.soloed:
+                any_solo = true
             if bus.effect_ids.len() > 0:
                 return Err("render_period: bus '{name}' has effect_ids; effect rendering is not implemented")
             if bus.send_target == "":
@@ -224,7 +266,8 @@ impl BusGraph:
                 return Err("render_period: source routed to unknown bus '{src.bus}'")
             if src.samples.len() != block_len:
                 return Err("render_period: source block for '{src.bus}' has {src.samples.len()} samples, expected {block_len}")
-            acc[src.bus] = _mix_into(acc[src.bus], src.samples, 1.0)
+            if not any_solo or self._solo_on_chain(src.bus):
+                acc[src.bus] = _mix_into(acc[src.bus], src.samples, 1.0)
 
         var master: [f64] = [0.0; block_len]
         var depth = max_depth
