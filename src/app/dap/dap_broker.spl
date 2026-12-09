@@ -1,0 +1,94 @@
+# reason: DAP variablesReference/frameId values and broker incarnations are protocol integers.
+#![allow(primitive_api)]
+# DAP over the debug broker (plan row R10), the part that needs no stdio server:
+#  - handle epochs: every frameId/variablesReference the adapter issues carries the epoch of the
+#    stop it describes; a resume/step bumps the epoch so every older handle is stale (DAP: handles
+#    are only valid until the next resume). Ids are never reused across epochs.
+#  - a retained client record (daemon, sid, incarnation, epoch, issued count) persisted between
+#    CLI calls, so a second `simple dap` call talks to the same broker session.
+#  - the inferior proof: live capabilities are advertised only after the program was really
+#    launched through the broker adapter.
+use std.io_runtime.{file_exists, read_file_text}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
+use app.debug_broker.ids.{QualifiedSessionId, DaemonName, qualified_id_format}
+use app.debug_broker.launch_payload.{launch_payload_encode}
+use app.debug_broker.backend.{BrokerBackendV1}
+use app.cli_debug.debug_broker_adapter_v1.{debug_service_backend_at_v1}
+
+val HANDLES_PER_EPOCH: i64 = 1000000
+
+pub struct DapBrokerClientV1:
+    daemon: text
+    sid: text
+    incarnation: i64
+    epoch: i64
+    issued: i64
+
+pub struct DapIssuedV1:
+    client: DapBrokerClientV1
+    handle: i64
+
+pub fn dap_client_new_v1(daemon: text, sid: text, incarnation: i64) -> DapBrokerClientV1:
+    DapBrokerClientV1(daemon: daemon, sid: sid, incarnation: incarnation, epoch: 1, issued: 0)
+
+# Issue the next handle of the current epoch (epoch * 1_000_000 + 1-based index; 0 is never valid).
+pub fn dap_handles_issue_v1(c: DapBrokerClientV1) -> DapIssuedV1:
+    val n = c.issued + 1
+    val next = DapBrokerClientV1(daemon: c.daemon, sid: c.sid, incarnation: c.incarnation, epoch: c.epoch, issued: n)
+    DapIssuedV1(client: next, handle: c.epoch * HANDLES_PER_EPOCH + n)
+
+pub fn dap_handle_valid_v1(c: DapBrokerClientV1, handle: i64) -> bool:
+    if handle <= 0:
+        return false
+    val n = handle % HANDLES_PER_EPOCH
+    handle / HANDLES_PER_EPOCH == c.epoch and n >= 1 and n <= c.issued
+
+# resume / step / continue: every handle issued so far is stale.
+pub fn dap_client_on_resume_v1(c: DapBrokerClientV1) -> DapBrokerClientV1:
+    DapBrokerClientV1(daemon: c.daemon, sid: c.sid, incarnation: c.incarnation, epoch: c.epoch + 1, issued: 0)
+
+pub fn dap_client_save_v1(path: text, c: DapBrokerClientV1) -> bool:
+    file_atomic_write(path, "daemon={c.daemon}\nsid={c.sid}\nincarnation={c.incarnation}\nepoch={c.epoch}\nissued={c.issued}\n")
+
+pub fn dap_client_load_v1(path: text) -> Option<DapBrokerClientV1>:
+    if not file_exists(path):
+        return None
+    var f: {text: text} = {}
+    for line in read_file_text(path).split("\n"):
+        val i = line.index_of("=")
+        if i > 0:
+            f[line.substring(0, i)] = line.substring(i + 1)
+    val daemon = f["daemon"] ?? ""
+    val sid = f["sid"] ?? ""
+    val incarnation = (f["incarnation"] ?? "").to_int()
+    val epoch = (f["epoch"] ?? "").to_int()
+    val issued = (f["issued"] ?? "").to_int()
+    if daemon == "" or sid == "" or incarnation.is_none() or epoch.is_none() or issued.is_none():
+        return None
+    Some(DapBrokerClientV1(daemon: daemon, sid: sid, incarnation: incarnation ?? 0, epoch: epoch ?? 1, issued: issued ?? 0))
+
+pub struct DapInferiorProofV1:
+    qid: text
+    state: text
+
+# Launch `argv` through the broker adapter (a real child, not a bookkeeping session) and prove it
+# started; the probe child is closed again. Err when the program cannot start.
+pub fn dap_preflight_launch_v1(root: text, daemon: text, argv: [text]) -> Result<DapInferiorProofV1, text>:
+    var be = debug_service_backend_at_v1(root)
+    val id = QualifiedSessionId(daemon: DaemonName(value: daemon), sid: "d1", incarnation: 1)
+    var spec: {text: text} = {}
+    spec["payload"] = launch_payload_encode(argv)
+    spec["core"] = ""
+    match be.launch(spec, id):
+        case Err(e):
+            Err(e)
+        case Ok(obs):
+            val proof = DapInferiorProofV1(qid: qualified_id_format(id), state: obs.detail)
+            be.close(id, "")
+            Ok(proof)
+
+# Live capabilities exist only with a proven inferior.
+pub fn dap_live_capabilities_v1(proven: bool, base: [text]) -> [text]:
+    if proven:
+        return base
+    []

@@ -1,0 +1,74 @@
+"""
+## Purpose and audience
+Purpose: acceptance for plan row R10 (DAP over the debug broker): the adapter proves a real
+inferior before advertising live capabilities, keeps its client record across CLI calls, and
+invalidates every issued handle when the target resumes.
+Audience: maintainers of the Simple DAP adapter and the session broker lane.
+"""
+# @req REQ-008
+use std.spec.{describe, it, expect}
+use std.io_runtime.{dir_remove_all, mkdir_p, host_os}
+use app.dap.dap_broker.{dap_handles_issue_v1, dap_handle_valid_v1, dap_client_new_v1, dap_client_on_resume_v1, dap_client_save_v1, dap_client_load_v1, dap_preflight_launch_v1, dap_live_capabilities_v1}
+
+val ROOT: text = "build/tmp/dap_broker_spec"
+
+describe "handles are invalidated on resume":
+    it "a handle issued before resume is stale after it, and new handles never reuse an old id":
+        var c = dap_client_new_v1("host", "d1", 4)
+        val a = dap_handles_issue_v1(c)
+        c = a.client
+        val b = dap_handles_issue_v1(c)
+        c = b.client
+        expect(a.handle != b.handle).to_equal(true)
+        expect(dap_handle_valid_v1(c, a.handle)).to_equal(true)
+        expect(dap_handle_valid_v1(c, b.handle)).to_equal(true)
+        c = dap_client_on_resume_v1(c)
+        expect(dap_handle_valid_v1(c, a.handle)).to_equal(false)
+        expect(dap_handle_valid_v1(c, b.handle)).to_equal(false)
+        val d = dap_handles_issue_v1(c)
+        expect(d.handle != a.handle and d.handle != b.handle).to_equal(true)
+        expect(dap_handle_valid_v1(d.client, d.handle)).to_equal(true)
+
+    it "rejects a handle that was never issued":
+        val c = dap_client_new_v1("host", "d1", 4)
+        expect(dap_handle_valid_v1(c, 0)).to_equal(false)
+        expect(dap_handle_valid_v1(c, 123456789)).to_equal(false)
+
+describe "the client survives across CLI calls":
+    it "round-trips daemon, sid, incarnation and handle state through its record file":
+        dir_remove_all("{ROOT}/c")
+        mkdir_p("{ROOT}/c")
+        var c = dap_client_new_v1("host", "d7", 9)
+        c = dap_handles_issue_v1(c).client
+        c = dap_client_on_resume_v1(c)
+        val issued = dap_handles_issue_v1(c)
+        expect(dap_client_save_v1("{ROOT}/c/dap_client", issued.client)).to_equal(true)
+        val back = dap_client_load_v1("{ROOT}/c/dap_client").unwrap()
+        expect(back.daemon).to_equal("host")
+        expect(back.sid).to_equal("d7")
+        expect(back.incarnation).to_equal(9)
+        expect(dap_handle_valid_v1(back, issued.handle)).to_equal(true)
+        val after = dap_client_on_resume_v1(back)
+        expect(dap_handle_valid_v1(after, issued.handle)).to_equal(false)
+
+    it "refuses a missing or corrupt record":
+        dir_remove_all("{ROOT}/m")
+        expect(dap_client_load_v1("{ROOT}/m/none").is_none()).to_equal(true)
+
+describe "live capabilities need a real inferior":
+    it "launches the program through the broker adapter and proves it started":
+        dir_remove_all("{ROOT}/p")
+        val argv = if host_os() == "windows": ["C:/Windows/System32/cmd.exe", "/c", "ping -n 2 127.0.0.1 >nul"] else: ["/bin/sh", "-c", "sleep 1"]
+        val proof = dap_preflight_launch_v1("{ROOT}/p", "dap", argv)
+        expect(proof.is_ok()).to_equal(true)
+        expect(proof.unwrap().qid).to_equal("dap/d1")
+
+    it "refuses to prove a program that cannot start":
+        dir_remove_all("{ROOT}/q")
+        val proof = dap_preflight_launch_v1("{ROOT}/q", "dap", ["C:/definitely/not/here.exe"])
+        expect(proof.is_err()).to_equal(true)
+
+    it "advertises no live capability without proof":
+        val base = ["supportsConfigurationDoneRequest", "supportsEvaluateForHovers"]
+        expect(dap_live_capabilities_v1(false, base).len()).to_equal(0)
+        expect(dap_live_capabilities_v1(true, base).len()).to_equal(2)
