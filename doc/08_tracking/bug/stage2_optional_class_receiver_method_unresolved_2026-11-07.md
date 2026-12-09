@@ -115,3 +115,11 @@ Remaining in engine.spl:
 - Dec-5 seed specs (`--mode=interpreter`): `optional_class_receiver_method_spec.spl` (`11/11`), `backend_cuda_renderbackend_spec.spl` (`31/31`)
 - Stage-3 LLVM `native-build` combined probe (`p_combined.spl` covering optional class receiver method): `BUILD_RC=0`, `PASS combined_a1_v4` (`RUN_RC=0`).
 - Remaining (`wait-verify`): full Stage-2 `compiler_cli_build` bootstrap run confirming the 293-error class is eliminated across the full CLI closure (and resolving `VulkanBackend.submit_batch_for_present` owner decision if still open).
+
+## Verification Update (2026-12-09 ARM64 Linux `bugs-6` @ `ad8a6ed4c56`)
+
+- Specs (`bin/local/simple --mode=interpreter`):
+  - `test/01_unit/compiler/50.mir/optional_class_receiver_method_spec.spl`: **11 total, 11 passed, 0 failed** (`EXIT=0`).
+  - `test/01_unit/lib/gc_async_mut/gpu/engine2d/backend_cuda_renderbackend_spec.spl`: **31 total, 31 passed, 0 failed** (`EXIT=0`).
+- Stage-3 ARM64 Linux LLVM `native-build` (`bin/simple` `f900ca27a82`) optional class receiver (`val ob: OptBox? = Some(OptBox(v: 7)); ob.get_v()`): `LLVM_BUILD_RC=0`, `ov=7`, `LLVM_RUN_RC=0`.
+- Remains `fix-implemented-verification-pending` pending full Stage 2/3 `engine2d` closure native compilation and `VulkanBackend.submit_batch_for_present` owner decision.
