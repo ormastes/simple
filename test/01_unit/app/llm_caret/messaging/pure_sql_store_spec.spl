@@ -161,6 +161,40 @@ describe "LLM Caret pure-Simple SQL store":
 
 describe "LLM Caret pure-Simple SQL store with a damaged database file":
     # @manual scenario evidence
+    it "rolls back cursor advance when its read receipt cannot be recorded":
+        step("Create three canonical messages and verify older read evidence is retained")
+        var store = PureSqlMessagingStore.open_memory().unwrap()
+        expect(store.create_room(room("atomic-cursor", RoomKind.Channel)).ok).to_equal(true)
+        expect(store.append_message(message("cursor-1", "atomic-cursor", "one"), "atomic-1").room_seq).to_equal(1)
+        expect(store.append_message(message("cursor-2", "atomic-cursor", "two"), "atomic-2").room_seq).to_equal(2)
+        expect(store.append_message(message("cursor-3", "atomic-cursor", "three"), "atomic-3").room_seq).to_equal(3)
+        expect(store.advance_cursor("atomic-cursor", "reader", 1, 40).ok).to_equal(true)
+        expect(store.advance_cursor("atomic-cursor", "reader", 2, 41).ok).to_equal(true)
+        var found_first = false
+        for receipt in store.receipts("cursor-1").unwrap():
+            if receipt.identity_id == "reader":
+                expect(receipt.occurred_at).to_equal(40)
+                found_first = true
+        expect(found_first).to_equal(true)
+        step("Remove the receipt table from this private test database")
+        expect(store.exec("DROP TABLE message_receipts").is_ok()).to_equal(true)
+        val failed = store.advance_cursor("atomic-cursor", "reader", 3, 42)
+        expect(failed.ok).to_equal(false)
+        expect(failed.error).to_equal("read_receipt_write_failed")
+        expect(store.cursor("atomic-cursor", "reader").unwrap()).to_equal(2)
+        step("Restore the fixture schema and retry the same cursor advance")
+        expect(store.initialize()).to_equal(true)
+        expect(store.advance_cursor("atomic-cursor", "reader", 3, 43).ok).to_equal(true)
+        expect(store.cursor("atomic-cursor", "reader").unwrap()).to_equal(3)
+        val receipts = store.receipts("cursor-3").unwrap()
+        expect(receipts.len()).to_equal(1)
+        expect(receipts[0].identity_id).to_equal("reader")
+        expect(receipts[0].occurred_at).to_equal(43)
+        expect(store.advance_cursor("atomic-cursor", "reader", 3, 44).ok).to_equal(true)
+        expect(store.receipts("cursor-3").unwrap()[0].occurred_at).to_equal(43)
+        expect(store.receipts("cursor-1").unwrap().len()).to_equal(0)
+        expect(store.close()).to_equal(true)
+
     it "reports the database error instead of crashing the process when the file is damaged":
         # @req REQ-SSPEC-APP
         step("As an operator, I point the store at a database file that is not a valid database")

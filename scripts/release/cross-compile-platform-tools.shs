@@ -18,7 +18,9 @@
 #   devhub        : devhub
 #   caret_devhub  : caret, caret_suite, cs, devhub
 #   caret_suite   : caret_suite, cs
-#   caret_suite_full : caret, caret_suite, cs, smux, ide, editor, svim, devhub, spm + ide_libs
+#   caret_suite_full : caret, caret_suite, cs, smux, ide, editor, svim, devhub, spm,
+#                      simple_browser + ide_libs
+#   simple_browser : headless Simple Browser CLI (text/json render; --open is opt-in)
 #   ide_libs      : libsimple_editor, libsimple_gui, libsimple_skia,
 #                   libsimple_tooling_kernel, libsimple_smux
 #   macos_sandbox : macos_sandbox_worker, macos_sandbox_host
@@ -38,9 +40,9 @@ DEVHUB_TOOLS="devhub"
 CARET_DEVHUB_TOOLS="caret,caret_suite,cs,devhub"
 IDE_LIB_TOOLS="libsimple_editor,libsimple_gui,libsimple_skia,libsimple_tooling_kernel,libsimple_smux"
 CARET_SUITE_TOOLS="caret_suite,cs"
-CARET_SUITE_FULL_TOOLS="caret,caret_suite,cs,smux,ide,editor,svim,devhub,spm,$IDE_LIB_TOOLS"
+CARET_SUITE_FULL_TOOLS="caret,caret_suite,cs,smux,ide,editor,svim,devhub,spm,simple_browser,$IDE_LIB_TOOLS"
 MACOS_SANDBOX_TOOLS="macos_sandbox_worker,macos_sandbox_host"
-ALL_TOOLS="simple_mcp_server,simple_lsp_mcp_server,simple_test_runner,simple_build_runner,simple_interpreter,serial_mcp,sj,cmm_lsp,t32_mcp,t32_lsp_mcp,t32_cli,caret,caret_suite,cs,smux,ide,editor,svim,devhub,spm,$IDE_LIB_TOOLS"
+ALL_TOOLS="simple_mcp_server,simple_lsp_mcp_server,simple_test_runner,simple_build_runner,simple_interpreter,serial_mcp,sj,cmm_lsp,t32_mcp,t32_lsp_mcp,t32_cli,caret,caret_suite,cs,smux,ide,editor,svim,devhub,spm,simple_browser,$IDE_LIB_TOOLS"
 
 usage() {
   cat <<'EOF'
@@ -55,7 +57,7 @@ Options:
   --simple-rc-tag <tag>      Simple RC tag that supplied --compiler (recorded in receipt)
   --out <dir>                Output directory for bin/, logs/, receipt.sdn
   --source-root <dir>        Repository root (default: script repo root)
-  --tools <spec>             all (default) | core | mcp | caret | devhub | caret_devhub | caret_suite | caret_suite_full | ide_libs | macos_sandbox | comma-separated tool names
+  --tools <spec>             all (default) | core | mcp | caret | devhub | caret_devhub | caret_suite | caret_suite_full | ide_libs | macos_sandbox | comma-separated tool names (e.g. simple_browser)
   --composition <spec>       auto (default -> core-host-slim if present) | core-host-slim | default
   --variant <mode>           release (default) | debug
   --link-mode <mode>         Link mode: one-binary (default) | dynlib | static
@@ -385,6 +387,17 @@ resolve_tool() {
         TOOL_EXTRA_SOURCES="src/compositions/cuda_disabled src/compositions/core_host_slim"
       else
         TOOL_EXTRA_SOURCES="src/compositions/cuda_disabled src/compositions/backends_host_only"
+      fi
+      ;;
+    simple_browser)
+      # Backend-only by default: text/json render needs no window; the winit
+      # GUI library is dlopen'd only for --open.
+      TOOL_ENTRY="src/app/browser/main.spl"
+      TOOL_KIND="cli"
+      if [ "$COMPOSITION" = "core-host-slim" ]; then
+        TOOL_EXTRA_SOURCES="src/compositions/cuda_disabled src/compositions/core_host_slim src/os"
+      else
+        TOOL_EXTRA_SOURCES="src/compositions/cuda_disabled src/compositions/backends_host_only src/os"
       fi
       ;;
     libsimple_editor)
@@ -724,6 +737,7 @@ run_selftest() {
   _dry_mac=$(sh "$0" --platform darwin-arm64 --compiler /bin/true --out "$_st_tmp/mac" --tools all --dry-run)
   printf '%s\n' "$_dry_mac" | grep -Fq 'TARGET_TRIPLE=aarch64-apple-darwin' || { echo "SELFTEST FAIL: missing darwin-arm64 triple" >&2; exit 1; }
   printf '%s\n' "$_dry_mac" | grep -Fq 'TOOL_ARTIFACT=t32_mcp' || { echo "SELFTEST FAIL: missing t32_mcp" >&2; exit 1; }
+  printf '%s\n' "$_dry_mac" | grep -Fqx 'TOOL_ARTIFACT=simple_browser' || { echo "SELFTEST FAIL: missing simple_browser in all" >&2; exit 1; }
   _dry_caret=$(sh "$0" --platform darwin-arm64 --compiler /bin/true --out "$_st_tmp/caret" --tools caret --dry-run)
   printf '%s\n' "$_dry_caret" | grep -Fq 'TARGET_TRIPLE=aarch64-apple-darwin' || { echo "SELFTEST FAIL: missing darwin-arm64 triple for caret" >&2; exit 1; }
   printf '%s\n' "$_dry_caret" | grep -Fq 'CACHE_SCOPE=tools-darwin-arm64-release' || { echo "SELFTEST FAIL: missing shared cache scope" >&2; exit 1; }
@@ -769,6 +783,11 @@ run_selftest() {
   printf '%s\n' "$_dry_cs_full" | grep -Fqx 'TOOL_ARTIFACT=ide' || { echo "SELFTEST FAIL: missing ide in caret_suite_full" >&2; exit 1; }
   printf '%s\n' "$_dry_cs_full" | grep -Fqx 'TOOL_ARTIFACT=editor' || { echo "SELFTEST FAIL: missing editor in caret_suite_full" >&2; exit 1; }
   printf '%s\n' "$_dry_cs_full" | grep -Fqx 'TOOL_ARTIFACT=svim' || { echo "SELFTEST FAIL: missing svim in caret_suite_full" >&2; exit 1; }
+  printf '%s\n' "$_dry_cs_full" | grep -Fqx 'TOOL_ARTIFACT=simple_browser' || { echo "SELFTEST FAIL: missing simple_browser in caret_suite_full" >&2; exit 1; }
+  printf '%s\n' "$_dry_cs_full" | grep -Fqx 'TOOL_EXTRA_SOURCES=simple_browser:src/compositions/cuda_disabled src/compositions/core_host_slim src/os' || { echo "SELFTEST FAIL: missing core_host_slim + src/os for simple_browser" >&2; exit 1; }
+  _dry_browser=$(sh "$0" --platform windows-x86_64-msvc --compiler /bin/true --out "$_st_tmp/browser" --tools simple_browser --dry-run)
+  printf '%s\n' "$_dry_browser" | grep -Fqx 'TOOL_ARTIFACT=simple_browser.exe' || { echo "SELFTEST FAIL: missing simple_browser.exe" >&2; exit 1; }
+  [ -f "$DEFAULT_SOURCE_ROOT/src/app/browser/main.spl" ] || { echo "SELFTEST FAIL: simple_browser entry src/app/browser/main.spl is missing" >&2; exit 1; }
   printf '%s\n' "$_dry_cs_full" | grep -Fqx 'TOOL_ARTIFACT=libsimple_editor.a' || { echo "SELFTEST FAIL: missing libsimple_editor.a in caret_suite_full" >&2; exit 1; }
   printf '%s\n' "$_dry_cs_full" | grep -Fqx 'TOOL_ARTIFACT=libsimple_smux.a' || { echo "SELFTEST FAIL: missing libsimple_smux.a in caret_suite_full" >&2; exit 1; }
   _dry_idelib=$(sh "$0" --platform windows-x86_64-msvc --compiler /bin/true --out "$_st_tmp/idelib" --tools ide_libs --dry-run)
@@ -797,6 +816,7 @@ mkdir -p "$(dirname -- "$out")"
 printf 'PWD=%s\nSDKROOT=%s\nMACOSX_DEPLOYMENT_TARGET=%s\nSIMPLE_LLVM_BIN=%s\n' \
   "$(pwd -P)" "${SDKROOT:-}" "${MACOSX_DEPLOYMENT_TARGET:-}" "${SIMPLE_LLVM_BIN:-}" > "${out}.env"
 printf 'mock-binary\n' > "$out"
+cp "$(dirname -- "$out")/../receipt.sdn" "${out}.receipt-during-build" 2>/dev/null || :
 EOF
   chmod +x "$_st_tmp/mock-darwin-compiler"
   _mac_exec_rc=0
@@ -818,7 +838,34 @@ EOF
   if [ "$(host_os 2>/dev/null || echo unknown)" = "macos" ]; then
     grep -Eq '^SDKROOT=.+' "$_mac_env" || { echo "SELFTEST FAIL: missing SDKROOT on macOS host" >&2; exit 1; }
   fi
-  echo "PASS — cross-compile-platform-tools selftest (11 platforms, 27 tools/libs + dry-run + darwin env verified)"
+  # A run killed while tool 2 of 2 builds must leave a receipt for tool 1 that
+  # claims neither tool 2 nor an "ok" platform.
+  (
+    cd "$_st_tmp" && \
+    sh "$_self_abs" \
+      --platform darwin-arm64 \
+      --compiler "$_st_tmp/mock-darwin-compiler" \
+      --out "$_st_tmp/partial" \
+      --tools simple_mcp_server,simple_lsp_mcp_server \
+      --llvm-bin "./mock-llvm" >/dev/null
+  ) || { echo "SELFTEST FAIL: two-tool mock build failed" >&2; exit 1; }
+  _mid="$_st_tmp/partial/bin/simple_lsp_mcp_server.receipt-during-build"
+  [ -f "$_mid" ] || { echo "SELFTEST FAIL: no receipt.sdn existed while tool 2 was building" >&2; exit 1; }
+  grep -Fqx 'tool_ok_count: 1' "$_mid" && grep -Fqx 'tool_total_count: 2' "$_mid" &&
+    grep -Fqx 'overall_status: partial' "$_mid" && grep -Fqx '  - tool: simple_mcp_server' "$_mid" || {
+    echo "SELFTEST FAIL: mid-build receipt must report 1 of 2 tools, partial" >&2; exit 1; }
+  if grep -Fq 'tool: simple_lsp_mcp_server' "$_mid"; then
+    echo "SELFTEST FAIL: mid-build receipt claims a tool that was not built yet" >&2
+    exit 1
+  fi
+  _first="$_st_tmp/partial/bin/simple_mcp_server.receipt-during-build"
+  grep -Fqx 'tool_ok_count: 0' "$_first" && grep -Fqx 'overall_status: failed' "$_first" || {
+    echo "SELFTEST FAIL: receipt before the first tool must report 0 ok, failed" >&2; exit 1; }
+  _end="$_st_tmp/partial/receipt.sdn"
+  grep -Fqx 'tool_ok_count: 2' "$_end" && grep -Fqx 'tool_fail_count: 0' "$_end" &&
+    grep -Fqx 'tool_total_count: 2' "$_end" && grep -Fqx 'overall_status: ok' "$_end" || {
+    echo "SELFTEST FAIL: completed receipt must report 2 of 2 tools, ok" >&2; exit 1; }
+  echo "PASS — cross-compile-platform-tools selftest (11 platforms, 28 tools/libs + dry-run + darwin env + per-tool receipt verified)"
   exit 0
 }
 
@@ -1047,6 +1094,9 @@ run_tool_build() {
   fi
   if [ "$FILE_WORKERS" -eq 1 ]; then
     _msvc_mode_env="SIMPLE_FILE_WORKERS=1 SIMPLE_FILE_WORKER_BATCH=${SIMPLE_FILE_WORKER_BATCH:-64}"
+    if [ -n "${SIMPLE_HIR_SHARDING:-}" ]; then
+      _msvc_mode_env="$_msvc_mode_env SIMPLE_HIR_SHARDING=${SIMPLE_HIR_SHARDING}"
+    fi
     _posix_mode_env="$_msvc_mode_env"
   else
     _msvc_mode_env="SIMPLE_FILE_WORKERS=0 SIMPLE_HIR_SHARDING=${SIMPLE_HIR_SHARDING:-0} SIMPLE_MIR_SHARDING=${SIMPLE_MIR_SHARDING:-1} SIMPLE_MIR_SHARD_COUNT=$_mir_shards SIMPLE_MIR_SHARD_INTERFACE_HIR=1"
@@ -1067,14 +1117,6 @@ run_tool_build() {
   esac
   _win_env=""
   [ "$T_FAMILY" = "windows-mingw" ] && _win_env="SIMPLE_WINDOWS_ABI=gnu"
-  _hir_sharding="${SIMPLE_HIR_SHARDING:-}"
-  if [ -z "$_hir_sharding" ]; then
-    if [ "$FILE_WORKERS" = "0" ]; then
-      _hir_sharding="1"
-    else
-      _hir_sharding="0"
-    fi
-  fi
   _rc_file="$OUT_DIR/tmp/$_tlabel.rc"
   rm -f "$_rc_file"
 
@@ -1239,9 +1281,46 @@ TOOL_ROWS="$OUT_DIR/tmp/tool-rows.sdn"
 : > "$TOOL_ROWS"
 : > "$OUT_DIR/bin/STATUS"
 TOOLS_OK=0
-TOOLS_FAIL=0
 TOOLS_TOTAL=0
+for _t in $(printf '%s' "$TOOLS_CSV" | tr ',' ' '); do
+  resolve_tool "$_t"
+  if [ -f "$SOURCE_ROOT/$TOOL_ENTRY" ]; then
+    TOOLS_TOTAL=$((TOOLS_TOTAL + 1))
+  fi
+done
 rm -f "$CACHE_DIR/hir/"*.peak_kib 2>/dev/null || true
+
+# Rewritten before the first tool and after every tool, so a run that is killed
+# mid-build (CI step time limit) leaves a receipt for what it finished.
+# tool_total_count is the PLANNED count: tools not built yet count as not ok,
+# so overall_status is "ok" only once every planned tool is.
+write_receipt() {
+  OVERALL_STATUS="ok"
+  if [ "$TOOLS_TOTAL" -gt 0 ] && [ "$TOOLS_OK" -eq 0 ]; then
+    OVERALL_STATUS="failed"
+  elif [ "$TOOLS_OK" -lt "$TOOLS_TOTAL" ]; then
+    OVERALL_STATUS="partial"
+  fi
+  {
+    echo "schema: simple-platform-tools-rc-receipt-v1"
+    echo "source_revision: $SOURCE_REV"
+    echo "simple_rc_tag: $SIMPLE_RC_TAG"
+    echo "platform: $T_PLATFORM"
+    echo "target_triple: $T_TRIPLE"
+    echo "variant: $VARIANT"
+    echo "link_mode: $LINK_MODE"
+    echo "host_platform: $HOST_PLAT"
+    echo "compiler_sha256: $COMPILER_SHA"
+    echo "overall_status: $OVERALL_STATUS"
+    echo "tool_ok_count: $TOOLS_OK"
+    echo "tool_fail_count: $((TOOLS_TOTAL - TOOLS_OK))"
+    echo "tool_total_count: $TOOLS_TOTAL"
+    echo "tools:"
+    cat "$TOOL_ROWS"
+  } > "$OUT_DIR/receipt.sdn.tmp"
+  mv -f "$OUT_DIR/receipt.sdn.tmp" "$OUT_DIR/receipt.sdn"
+}
+write_receipt
 
 for _t in $(printf '%s' "$TOOLS_CSV" | tr ',' ' '); do
   resolve_tool "$_t"
@@ -1249,7 +1328,6 @@ for _t in $(printf '%s' "$TOOLS_CSV" | tr ',' ' '); do
     echo "${TOOL_NAME}=not-built: missing $TOOL_ENTRY" >> "$OUT_DIR/bin/STATUS"
     continue
   fi
-  TOOLS_TOTAL=$((TOOLS_TOTAL + 1))
   if [ "$TOOL_KIND" = "lib" ]; then
     mkdir -p "$OUT_DIR/lib"
     _art_name="${TOOL_NAME}${T_LIB_EXT}"
@@ -1389,8 +1467,6 @@ for _t in $(printf '%s' "$TOOLS_CSV" | tr ',' ' '); do
 
   if [ "$_tstatus" = "ok" ]; then
     TOOLS_OK=$((TOOLS_OK + 1))
-  else
-    TOOLS_FAIL=$((TOOLS_FAIL + 1))
   fi
   echo "${TOOL_NAME}=${_tstatus}" >> "$OUT_DIR/bin/STATUS"
   {
@@ -1400,32 +1476,8 @@ for _t in $(printf '%s' "$TOOLS_CSV" | tr ',' ' '); do
     echo "    status: $_tstatus"
     echo "    sha256: $_tsha"
   } >> "$TOOL_ROWS"
+  write_receipt
 done
-
-OVERALL_STATUS="ok"
-if [ "$TOOLS_TOTAL" -gt 0 ] && [ "$TOOLS_OK" -eq 0 ]; then
-  OVERALL_STATUS="failed"
-elif [ "$TOOLS_FAIL" -gt 0 ]; then
-  OVERALL_STATUS="partial"
-fi
-
-{
-  echo "schema: simple-platform-tools-rc-receipt-v1"
-  echo "source_revision: $SOURCE_REV"
-  echo "simple_rc_tag: $SIMPLE_RC_TAG"
-  echo "platform: $T_PLATFORM"
-  echo "target_triple: $T_TRIPLE"
-  echo "variant: $VARIANT"
-  echo "link_mode: $LINK_MODE"
-  echo "host_platform: $HOST_PLAT"
-  echo "compiler_sha256: $COMPILER_SHA"
-  echo "overall_status: $OVERALL_STATUS"
-  echo "tool_ok_count: $TOOLS_OK"
-  echo "tool_fail_count: $TOOLS_FAIL"
-  echo "tool_total_count: $TOOLS_TOTAL"
-  echo "tools:"
-  cat "$TOOL_ROWS"
-} > "$OUT_DIR/receipt.sdn"
 
 cat "$OUT_DIR/receipt.sdn"
 if [ "$OVERALL_STATUS" != "ok" ]; then

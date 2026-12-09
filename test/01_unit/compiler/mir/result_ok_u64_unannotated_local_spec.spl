@@ -1,0 +1,103 @@
+"""Prevention spec for TODO #1104 (native Result<u64, text> / Option<u64> Ok/Some u64 boxing).
+
+Verifies that:
+1. Unannotated `val n = x.to_u64()` and `var n = x.to_u64()` preserve
+   `MirTypeKind.U64` so `Ok(n)` / `Some(n)` box payloads with `rt_value_u64`
+   instead of passing raw unboxed integers into `rt_enum_new`.
+2. Unannotated `?` propagation (`val p = make_res(x)?; Ok(p)`) decodes via
+   `rt_value_as_u64` and re-boxes via `rt_value_u64`.
+3. Integer literals and bare `u64` values flowing into declared `Result<u64, text>`
+   or `Option<u64>` slots box via `rt_value_u64`.
+"""
+use std.spec
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_data.*
+use compiler.mir.mir_instruction_graph.{MirFunction}
+use compiler.mir.mir_types.{MirConstValue}
+use compiler.mir.mir_instruction_support.{MirOperandKind}
+use compiler.mir.mir_instruction_kinds.{MirInstKind}
+use compiler.mir._MirLowering.module_lowering.*
+
+fn lower_u64_mir(source: text) -> (MirModule, [text]):
+    val ast = parse_full_frontend(source, "u64_enum_box.spl", "u64_enum_box.spl", Logger(level: 0))
+    var hl = HirLowering.with_filename("u64_enum_box.spl")
+    val hir = hl.lower_module(ast)
+    expect(hl.errors.len()).to_equal(0)
+    var ml = MirLowering.new(hir.symbols)
+    val mir = ml.lower_module(hir)
+    var errs: [text] = []
+    for err in ml.errors:
+        errs.push(err.message)
+    (mir, errs)
+
+fn find_mir_fn(mir: MirModule, name: text) -> MirFunction?:
+    for func in mir.functions.values():
+        if func.name == name or func.name.ends_with("." + name):
+            return Some(func)
+    nil
+
+fn fn_call_count(func: MirFunction, target_name: text) -> i64:
+    var count = 0
+    for block in func.blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case MirInstKind.Call(_, callee, _):
+                    match callee.kind:
+                        case MirOperandKind.Const(MirConstValue.Str(actual), _):
+                            if actual == target_name:
+                                count = count + 1
+                        case _: ()
+                case _: ()
+    count
+
+describe "TODO #1104 native Result<u64, text> and Option<u64> u64 boxing in MIR":
+    it "boxes unannotated val/var to_u64() payloads in Ok(n), Some(n), bare tail, and ? propagation":
+        val src = "fn get_u32(x: u32) -> u32:\n    x\n\nfn make_res_val(x: u32) -> Result<u64, text>:\n    val n = get_u32(x).to_u64()\n    Ok(n)\n\nfn make_res_var(x: u32) -> Result<u64, text>:\n    var n = get_u32(x).to_u64()\n    return Ok(n)\n\nfn make_opt_val(x: u32) -> Option<u64>:\n    val n = get_u32(x).to_u64()\n    Some(n)\n\nfn make_opt_bare_tail(x: u32) -> u64?:\n    val n = get_u32(x).to_u64()\n    n\n\nfn consume_try(x: u32) -> Result<u64, text>:\n    val packet_length = make_res_val(x)?\n    Ok(packet_length)\n"
+        val (mir, errs) = lower_u64_mir(src)
+        expect(errs.len()).to_equal(0)
+
+        val f_res_val = find_mir_fn(mir, "make_res_val")
+        expect(f_res_val.?).to_equal(true)
+        if val f = f_res_val:
+            expect(fn_call_count(f, "rt_value_u64")).to_be_greater_than(0)
+            expect(fn_call_count(f, "rt_enum_new")).to_be_greater_than(0)
+
+        val f_res_var = find_mir_fn(mir, "make_res_var")
+        expect(f_res_var.?).to_equal(true)
+        if val f = f_res_var:
+            expect(fn_call_count(f, "rt_value_u64")).to_be_greater_than(0)
+            expect(fn_call_count(f, "rt_enum_new")).to_be_greater_than(0)
+
+        val f_opt_val = find_mir_fn(mir, "make_opt_val")
+        expect(f_opt_val.?).to_equal(true)
+        if val f = f_opt_val:
+            expect(fn_call_count(f, "rt_value_u64")).to_be_greater_than(0)
+            expect(fn_call_count(f, "rt_enum_new")).to_be_greater_than(0)
+
+        val f_opt_bare = find_mir_fn(mir, "make_opt_bare_tail")
+        expect(f_opt_bare.?).to_equal(true)
+        if val f = f_opt_bare:
+            expect(fn_call_count(f, "rt_value_u64")).to_be_greater_than(0)
+            expect(fn_call_count(f, "rt_enum_new")).to_be_greater_than(0)
+
+        val f_try = find_mir_fn(mir, "consume_try")
+        expect(f_try.?).to_equal(true)
+        if val f = f_try:
+            expect(fn_call_count(f, "rt_value_as_u64")).to_be_greater_than(0)
+            expect(fn_call_count(f, "rt_value_u64")).to_be_greater_than(0)
+
+    it "boxes integer literals constructed directly for Result<u64, text> and Option<u64> slots":
+        val src = "fn lit_res_tail() -> Result<u64, text>:\n    Ok(12)\n\nfn lit_res_return() -> Result<u64, text>:\n    return Ok(12)\n\nfn lit_res_let() -> Result<u64, text>:\n    val r: Result<u64, text> = Ok(12)\n    r\n\nfn lit_opt_tail() -> Option<u64>:\n    Some(12)\n\nfn lit_opt_return() -> Option<u64>:\n    return Some(12)\n\nfn lit_opt_let() -> Option<u64>:\n    val o: Option<u64> = Some(12)\n    o\n"
+        val (mir, errs) = lower_u64_mir(src)
+        expect(errs.len()).to_equal(0)
+
+        for fn_name in ["lit_res_tail", "lit_res_return", "lit_res_let", "lit_opt_tail", "lit_opt_return", "lit_opt_let"]:
+            val fn_opt = find_mir_fn(mir, fn_name)
+            expect(fn_opt.?).to_equal(true)
+            if val f = fn_opt:
+                expect(fn_call_count(f, "rt_value_u64")).to_be_greater_than(0)
+                expect(fn_call_count(f, "rt_enum_new")).to_be_greater_than(0)

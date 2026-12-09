@@ -239,7 +239,689 @@ pub fn carbon_memory_qual_to_peer_v2_sdn_v1(
     ]
     lines.join("\n")
 
+pub val OFFLOAD_SCALE_QUAL_SCHEMA_V1: text = "simple.offload-scale-qual/v1"
+
+# reason: scalar thresholds encode 1024-module offload qualification budgets
+@allow(primitive_api)
+pub struct OffloadScaleThresholdsV1:
+    min_total_units: i64
+    min_pure_pct: i64
+    max_warm_0_dirty_ms: i64
+    max_one_dirty_ms: i64
+    max_coord_peak_rss_kib: i64
+    max_worker_peak_rss_kib: i64
+    max_unattributed_phase_bps: i64
+    max_payload_writes_on_hit: i64
+
+# reason: offload scale qualification sample carries measured unit, latency, RSS, CAS, and prebuilt counters
+@allow(primitive_api)
+pub struct OffloadScaleQualificationV1:
+    schema: text
+    workload_id: text
+    total_units: i64
+    pure_units: i64
+    pure_pct: i64
+    warm_0_dirty_ms: i64
+    one_dirty_ms: i64
+    coord_peak_rss_kib: i64
+    worker_peak_rss_kib: i64
+    unattributed_phase_bps: i64
+    payload_writes_on_hit: i64
+    prebuilt_packs_admitted: i64
+    prebuilt_parsed: i64
+    prebuilt_typed: i64
+    prebuilt_lowered: i64
+    prebuilt_emitted: i64
+    window_live_bytes_after_index: i64
+    inputs_ordered: bool
+    parity_ok: bool
+    coord_peak_rss_available: bool
+    worker_peak_rss_available: bool
+    unavailable_reason: text
+    warm_0_dirty_native_available: bool = true
+    one_dirty_native_available: bool = true
+    latency_unavailable_reason: text = ""
+
+# reason: offload scale qualification verdict carries axis verdicts, pure percentage, and failure reasons
+@allow(primitive_api)
+pub struct OffloadScaleVerdictV1:
+    overall_verdict: text
+    scale_verdict: text
+    latency_verdict: text
+    memory_verdict: text
+    transport_verdict: text
+    computed_pure_pct: i64
+    failure_reasons: [text]
+
+pub fn offload_scale_thresholds_default_v1() -> OffloadScaleThresholdsV1:
+    OffloadScaleThresholdsV1(
+        min_total_units: 1000,
+        min_pure_pct: 90,
+        max_warm_0_dirty_ms: 25,
+        max_one_dirty_ms: 250,
+        max_coord_peak_rss_kib: 262144,
+        max_worker_peak_rss_kib: 1258291,
+        max_unattributed_phase_bps: 500,
+        max_payload_writes_on_hit: 0
+    )
+
+pub fn adjudicate_offload_scale_qual_v1(
+    sample: OffloadScaleQualificationV1,
+    thresholds: OffloadScaleThresholdsV1
+) -> OffloadScaleVerdictV1:
+    var failures: [text] = []
+
+    var scale_v = "pass"
+    val computed_pct = if sample.total_units > 0 and sample.pure_units >= 0:
+        (sample.pure_units * 100) / sample.total_units
+    else:
+        sample.pure_pct
+    if sample.pure_units < 0 or sample.pure_units > sample.total_units:
+        scale_v = "fail"
+        failures.push("invalid-pure-unit-count")
+    if sample.total_units < thresholds.min_total_units:
+        scale_v = "fail"
+        failures.push("total-units-below-1000")
+    if sample.pure_pct < thresholds.min_pure_pct or computed_pct < thresholds.min_pure_pct:
+        scale_v = "fail"
+        failures.push("pure-unit-ratio-below-90pct")
+    if sample.prebuilt_parsed != 0 or sample.prebuilt_typed != 0 or sample.prebuilt_lowered != 0 or sample.prebuilt_emitted != 0:
+        scale_v = "fail"
+        failures.push("prebuilt-pack-work-nonzero")
+
+    var lat_v = "pass"
+    if not sample.warm_0_dirty_native_available:
+        lat_v = "unavailable"
+        val rsn = if sample.latency_unavailable_reason != "": sample.latency_unavailable_reason else: "warm-0-dirty-native-unmeasured"
+        failures.push("warm-0-dirty-unavailable:{rsn}")
+    else if sample.warm_0_dirty_ms < 0 or sample.warm_0_dirty_ms > thresholds.max_warm_0_dirty_ms:
+        lat_v = "fail"
+        failures.push("warm-0-dirty-exceeds-25ms")
+    if not sample.one_dirty_native_available:
+        if lat_v == "pass":
+            lat_v = "unavailable"
+        val rsn = if sample.latency_unavailable_reason != "": sample.latency_unavailable_reason else: "one-dirty-native-unmeasured"
+        failures.push("one-dirty-unavailable:{rsn}")
+    else if sample.one_dirty_ms < 0 or sample.one_dirty_ms > thresholds.max_one_dirty_ms:
+        lat_v = "fail"
+        failures.push("one-dirty-exceeds-250ms")
+    if sample.unattributed_phase_bps < 0 or sample.unattributed_phase_bps > thresholds.max_unattributed_phase_bps:
+        lat_v = "fail"
+        failures.push("unattributed-phase-exceeds-500bps")
+
+    var mem_v = "pass"
+    if not sample.coord_peak_rss_available:
+        mem_v = "unavailable"
+        val rsn = if sample.unavailable_reason != "": sample.unavailable_reason else: "coord-rss-unmeasured"
+        failures.push("coord-peak-rss-unavailable:{rsn}")
+    else if sample.coord_peak_rss_kib <= 0 or sample.coord_peak_rss_kib > thresholds.max_coord_peak_rss_kib:
+        mem_v = "fail"
+        failures.push("coord-peak-rss-exceeds-256mib")
+
+    if not sample.worker_peak_rss_available:
+        if mem_v == "pass":
+            mem_v = "unavailable"
+        val rsn = if sample.unavailable_reason != "": sample.unavailable_reason else: "worker-rss-unmeasured"
+        failures.push("worker-peak-rss-unavailable:{rsn}")
+    else if sample.worker_peak_rss_kib <= 0 or sample.worker_peak_rss_kib > thresholds.max_worker_peak_rss_kib:
+        mem_v = "fail"
+        failures.push("worker-peak-rss-exceeds-1_2gib")
+
+    var trans_v = "pass"
+    if sample.payload_writes_on_hit != thresholds.max_payload_writes_on_hit:
+        trans_v = "fail"
+        failures.push("payload-writes-on-hit-nonzero")
+    if sample.window_live_bytes_after_index != 0:
+        trans_v = "fail"
+        failures.push("window-live-bytes-after-index-nonzero")
+    if not sample.inputs_ordered:
+        trans_v = "fail"
+        failures.push("linker-inputs-not-ordered")
+    if not sample.parity_ok:
+        trans_v = "fail"
+        failures.push("output-parity-mismatch")
+
+    var overall = "pass"
+    if scale_v == "fail" or lat_v == "fail" or mem_v == "fail" or trans_v == "fail":
+        overall = "fail"
+    else if lat_v == "unavailable" or mem_v == "unavailable":
+        overall = "unavailable"
+
+    OffloadScaleVerdictV1(
+        overall_verdict: overall,
+        scale_verdict: scale_v,
+        latency_verdict: lat_v,
+        memory_verdict: mem_v,
+        transport_verdict: trans_v,
+        computed_pure_pct: computed_pct,
+        failure_reasons: failures
+    )
+
+fn _osq_sdn_quote(raw: text) -> text:
+    val esc = raw.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+    "\"{esc}\""
+
+fn _osq_sdn_unquote(raw: text) -> Result<text, text>:
+    val s = raw.trim()
+    val s_bytes = s.byte_len()
+    if s.starts_with("\"") or s.ends_with("\""):
+        if s_bytes < 2 or not s.starts_with("\"") or not s.ends_with("\""):
+            return Err("unclosed-sdn-quote")
+        val inner = s.substring(1, s_bytes - 1)
+        val inner_bytes = inner.byte_len()
+        var out: [text] = []
+        var run_start: i64 = 0
+        var i: i64 = 0
+        while i < inner_bytes:
+            if inner.byte_at(i) == 92:
+                if i > run_start:
+                    out.push(inner.substring(run_start, i))
+                if i + 1 >= inner_bytes:
+                    return Err("dangling-sdn-escape")
+                val nxt = inner.byte_at(i + 1)
+                if nxt == 92:
+                    out.push("\\")
+                else if nxt == 34:
+                    out.push("\"")
+                else if nxt == 110:
+                    out.push("\n")
+                else if nxt == 114:
+                    out.push("\r")
+                else if nxt == 116:
+                    out.push("\t")
+                else:
+                    return Err("unknown-sdn-escape")
+                i = i + 2
+                run_start = i
+            else:
+                i = i + 1
+        if run_start < inner_bytes:
+            out.push(inner.substring(run_start, inner_bytes))
+        return Ok(out.join(""))
+    Ok(s)
+
+fn _osq_parse_nonneg_i64(raw: text) -> Result<i64, text>:
+    val s = raw.trim()
+    if s == "":
+        return Err("empty-integer")
+    for ch in s.chars():
+        if ch < "0" or ch > "9":
+            return Err("invalid-nonneg-int:{s}")
+    match s.to_int():
+        case Some(v):
+            if v < 0: Err("negative-int:{s}") else: Ok(v)
+        case None:
+            Err("int-overflow:{s}")
+
+fn _osq_parse_bool(raw: text) -> Result<bool, text>:
+    val s = _osq_sdn_unquote(raw)?
+    val t = s.trim()
+    if t == "true":
+        return Ok(true)
+    if t == "false":
+        return Ok(false)
+    Err("invalid-bool:{t}")
+
+pub fn offload_scale_qual_to_sdn_v1(
+    sample: OffloadScaleQualificationV1,
+    verdict: OffloadScaleVerdictV1
+) -> text:
+    val eff_schema = if sample.schema != "": sample.schema else: OFFLOAD_SCALE_QUAL_SCHEMA_V1
+    val warm_str = if sample.warm_0_dirty_native_available: "{sample.warm_0_dirty_ms}" else: "null"
+    val one_dirty_str = if sample.one_dirty_native_available: "{sample.one_dirty_ms}" else: "null"
+    val coord_str = if sample.coord_peak_rss_available: "{sample.coord_peak_rss_kib}" else: "null"
+    val worker_str = if sample.worker_peak_rss_available: "{sample.worker_peak_rss_kib}" else: "null"
+    val reasons_joined = _osq_sdn_quote(verdict.failure_reasons.join(","))
+    var lines: [text] = [
+        "offload_scale_qualification_v1:",
+        "  schema: " + _osq_sdn_quote(eff_schema),
+        "  workload_id: " + _osq_sdn_quote(sample.workload_id),
+        "  overall_verdict: " + _osq_sdn_quote(verdict.overall_verdict),
+        "  scale_verdict: " + _osq_sdn_quote(verdict.scale_verdict),
+        "  latency_verdict: " + _osq_sdn_quote(verdict.latency_verdict),
+        "  memory_verdict: " + _osq_sdn_quote(verdict.memory_verdict),
+        "  transport_verdict: " + _osq_sdn_quote(verdict.transport_verdict),
+        "  total_units: {sample.total_units}",
+        "  pure_units: {sample.pure_units}",
+        "  pure_pct: {sample.pure_pct}",
+        "  computed_pure_pct: {verdict.computed_pure_pct}",
+        "  warm_0_dirty_ms: {warm_str}",
+        "  one_dirty_ms: {one_dirty_str}",
+        "  warm_0_dirty_native_available: {sample.warm_0_dirty_native_available}",
+        "  one_dirty_native_available: {sample.one_dirty_native_available}",
+        "  latency_unavailable_reason: " + _osq_sdn_quote(sample.latency_unavailable_reason),
+        "  coord_peak_rss_kib: {coord_str}",
+        "  worker_peak_rss_kib: {worker_str}",
+        "  unattributed_phase_bps: {sample.unattributed_phase_bps}",
+        "  payload_writes_on_hit: {sample.payload_writes_on_hit}",
+        "  prebuilt_packs_admitted: {sample.prebuilt_packs_admitted}",
+        "  prebuilt_parsed: {sample.prebuilt_parsed}",
+        "  prebuilt_typed: {sample.prebuilt_typed}",
+        "  prebuilt_lowered: {sample.prebuilt_lowered}",
+        "  prebuilt_emitted: {sample.prebuilt_emitted}",
+        "  window_live_bytes_after_index: {sample.window_live_bytes_after_index}",
+        "  inputs_ordered: {sample.inputs_ordered}",
+        "  parity_ok: {sample.parity_ok}",
+        "  coord_peak_rss_available: {sample.coord_peak_rss_available}",
+        "  worker_peak_rss_available: {sample.worker_peak_rss_available}",
+        "  unavailable_reason: " + _osq_sdn_quote(sample.unavailable_reason),
+        "  failure_reasons: {reasons_joined}"
+    ]
+    lines.join("\n")
+
+fn _osq_validate_verdict(raw: text) -> Result<text, text>:
+    val v = _osq_sdn_unquote(raw)?.trim()
+    if v == "pass" or v == "fail" or v == "unavailable" or v == "invalid":
+        return Ok(v)
+    Err("invalid-offload-scale-verdict:{v}")
+
+pub fn offload_scale_qual_parse_sdn_v1(sdn_text: text) -> Result<OffloadScaleQualificationV1, text>:
+    var out = OffloadScaleQualificationV1(
+        schema: "",
+        workload_id: "",
+        total_units: 0,
+        pure_units: 0,
+        pure_pct: 0,
+        warm_0_dirty_ms: 0,
+        one_dirty_ms: 0,
+        coord_peak_rss_kib: 0,
+        worker_peak_rss_kib: 0,
+        unattributed_phase_bps: 0,
+        payload_writes_on_hit: 0,
+        prebuilt_packs_admitted: 0,
+        prebuilt_parsed: 0,
+        prebuilt_typed: 0,
+        prebuilt_lowered: 0,
+        prebuilt_emitted: 0,
+        window_live_bytes_after_index: 0,
+        inputs_ordered: false,
+        parity_ok: false,
+        coord_peak_rss_available: false,
+        worker_peak_rss_available: false,
+        unavailable_reason: "",
+        warm_0_dirty_native_available: false,
+        one_dirty_native_available: false,
+        latency_unavailable_reason: ""
+    )
+    var seen_keys: Dict<text, bool> = {}
+    var saw_warm_null = false
+    var saw_warm_numeric = false
+    var saw_one_dirty_null = false
+    var saw_one_dirty_numeric = false
+    var saw_coord_null = false
+    var saw_coord_numeric = false
+    var saw_worker_null = false
+    var saw_worker_numeric = false
+    for raw_line in sdn_text.replace("\r", "").split("\n"):
+        val trimmed = raw_line.trim()
+        if trimmed == "" or trimmed.starts_with("#") or trimmed == "offload_scale_qualification_v1:":
+            continue
+        val idx = trimmed.index_of(":")
+        if idx <= 0:
+            return Err("malformed-sdn-line:{trimmed}")
+        val k = trimmed.substring(0, idx).trim()
+        if seen_keys.contains_key(k):
+            return Err("duplicate-offload-scale-qual-field:{k}")
+        seen_keys[k] = true
+        val raw_v = trimmed.substring(idx + 1).trim()
+        if k == "schema":
+            out.schema = _osq_sdn_unquote(raw_v)?
+        else if k == "workload_id":
+            out.workload_id = _osq_sdn_unquote(raw_v)?
+        else if k == "unavailable_reason":
+            out.unavailable_reason = _osq_sdn_unquote(raw_v)?
+        else if k == "latency_unavailable_reason":
+            out.latency_unavailable_reason = _osq_sdn_unquote(raw_v)?
+        else if k == "inputs_ordered":
+            out.inputs_ordered = _osq_parse_bool(raw_v)?
+        else if k == "parity_ok":
+            out.parity_ok = _osq_parse_bool(raw_v)?
+        else if k == "warm_0_dirty_native_available":
+            out.warm_0_dirty_native_available = _osq_parse_bool(raw_v)?
+        else if k == "one_dirty_native_available":
+            out.one_dirty_native_available = _osq_parse_bool(raw_v)?
+        else if k == "coord_peak_rss_available":
+            out.coord_peak_rss_available = _osq_parse_bool(raw_v)?
+        else if k == "worker_peak_rss_available":
+            out.worker_peak_rss_available = _osq_parse_bool(raw_v)?
+        else if k == "coord_peak_rss_kib":
+            if raw_v == "null":
+                saw_coord_null = true
+                out.coord_peak_rss_kib = 0
+            else:
+                saw_coord_numeric = true
+                out.coord_peak_rss_kib = _osq_parse_nonneg_i64(raw_v)?
+        else if k == "worker_peak_rss_kib":
+            if raw_v == "null":
+                saw_worker_null = true
+                out.worker_peak_rss_kib = 0
+            else:
+                saw_worker_numeric = true
+                out.worker_peak_rss_kib = _osq_parse_nonneg_i64(raw_v)?
+        else if k == "total_units":
+            out.total_units = _osq_parse_nonneg_i64(raw_v)?
+        else if k == "pure_units":
+            out.pure_units = _osq_parse_nonneg_i64(raw_v)?
+        else if k == "pure_pct":
+            out.pure_pct = _osq_parse_nonneg_i64(raw_v)?
+        else if k == "warm_0_dirty_ms":
+            if raw_v == "null":
+                saw_warm_null = true
+                out.warm_0_dirty_ms = 0
+            else:
+                saw_warm_numeric = true
+                out.warm_0_dirty_ms = _osq_parse_nonneg_i64(raw_v)?
+        else if k == "one_dirty_ms":
+            if raw_v == "null":
+                saw_one_dirty_null = true
+                out.one_dirty_ms = 0
+            else:
+                saw_one_dirty_numeric = true
+                out.one_dirty_ms = _osq_parse_nonneg_i64(raw_v)?
+        else if k == "unattributed_phase_bps":
+            out.unattributed_phase_bps = _osq_parse_nonneg_i64(raw_v)?
+        else if k == "payload_writes_on_hit":
+            out.payload_writes_on_hit = _osq_parse_nonneg_i64(raw_v)?
+        else if k == "prebuilt_packs_admitted":
+            out.prebuilt_packs_admitted = _osq_parse_nonneg_i64(raw_v)?
+        else if k == "prebuilt_parsed":
+            out.prebuilt_parsed = _osq_parse_nonneg_i64(raw_v)?
+        else if k == "prebuilt_typed":
+            out.prebuilt_typed = _osq_parse_nonneg_i64(raw_v)?
+        else if k == "prebuilt_lowered":
+            out.prebuilt_lowered = _osq_parse_nonneg_i64(raw_v)?
+        else if k == "prebuilt_emitted":
+            out.prebuilt_emitted = _osq_parse_nonneg_i64(raw_v)?
+        else if k == "window_live_bytes_after_index":
+            out.window_live_bytes_after_index = _osq_parse_nonneg_i64(raw_v)?
+        else if (k == "overall_verdict" or k == "scale_verdict" or k == "latency_verdict" or
+                k == "memory_verdict" or k == "transport_verdict"):
+            val _v = _osq_validate_verdict(raw_v)?
+        else if k == "computed_pure_pct":
+            val _cp = _osq_parse_nonneg_i64(raw_v)?
+        else if k == "failure_reasons":
+            val _fr = _osq_sdn_unquote(raw_v)?
+        else:
+            return Err("unknown-offload-scale-qual-field:{k}")
+    val required_keys = [
+        "schema", "workload_id", "total_units", "pure_units", "pure_pct",
+        "warm_0_dirty_ms", "one_dirty_ms", "coord_peak_rss_kib", "worker_peak_rss_kib",
+        "unattributed_phase_bps", "payload_writes_on_hit", "prebuilt_packs_admitted",
+        "prebuilt_parsed", "prebuilt_typed", "prebuilt_lowered", "prebuilt_emitted",
+        "window_live_bytes_after_index", "inputs_ordered", "parity_ok",
+        "warm_0_dirty_native_available", "one_dirty_native_available",
+        "coord_peak_rss_available", "worker_peak_rss_available"
+    ]
+    for rk in required_keys:
+        if not seen_keys.contains_key(rk):
+            return Err("missing-offload-scale-qual-field:{rk}")
+    if saw_warm_null and out.warm_0_dirty_native_available:
+        return Err("contradictory-warm-0-dirty-null-and-available")
+    if saw_warm_numeric and not out.warm_0_dirty_native_available:
+        return Err("contradictory-warm-0-dirty-numeric-and-unavailable")
+    if saw_one_dirty_null and out.one_dirty_native_available:
+        return Err("contradictory-one-dirty-null-and-available")
+    if saw_one_dirty_numeric and not out.one_dirty_native_available:
+        return Err("contradictory-one-dirty-numeric-and-unavailable")
+    if saw_coord_null and out.coord_peak_rss_available:
+        return Err("contradictory-coord-peak-rss-null-and-available")
+    if saw_coord_numeric and not out.coord_peak_rss_available:
+        return Err("contradictory-coord-peak-rss-numeric-and-unavailable")
+    if saw_worker_null and out.worker_peak_rss_available:
+        return Err("contradictory-worker-peak-rss-null-and-available")
+    if saw_worker_numeric and not out.worker_peak_rss_available:
+        return Err("contradictory-worker-peak-rss-numeric-and-unavailable")
+    if out.schema != OFFLOAD_SCALE_QUAL_SCHEMA_V1:
+        return Err("invalid-offload-scale-qual-schema:{out.schema}")
+    Ok(out)
+
 export DriverMemoryActivationPolicyV1, CarbonMemoryQualThresholdsV1
 export CarbonMemoryQualSampleV1, CarbonMemoryQualVerdictV1
 export evaluate_driver_memory_activation_v1, carbon_memory_qual_thresholds_default_v1
 export adjudicate_carbon_memory_qual_v1, carbon_memory_qual_to_peer_v2_sdn_v1
+export OFFLOAD_SCALE_QUAL_SCHEMA_V1
+export OffloadScaleThresholdsV1, OffloadScaleQualificationV1, OffloadScaleVerdictV1
+export offload_scale_thresholds_default_v1, adjudicate_offload_scale_qual_v1
+export offload_scale_qual_to_sdn_v1, offload_scale_qual_parse_sdn_v1
+
+# ---------------------------------------------------------------------------
+# IR SHM Phase 5 Live-Cache Qualification Helpers (appended below #15374 APIs)
+# ---------------------------------------------------------------------------
+
+# reason: numeric SHM physical-sharing, cgroup peak, latency, and leak thresholds
+@allow(primitive_api)
+pub struct ShmCacheMemoryThresholdsV1:
+    min_pss_reduction_pct: i64
+    max_mapped_private_dirty_kib: i64
+    max_cgroup_peak_mib: i64
+    max_warm_attach_ms: i64
+    max_decl_lookup_p95_us: i64
+    max_inline_body_loads: i64
+    max_blocked_foreign_resets: i64
+    max_leaked_fds: i64
+    max_leaked_map_handles: i64
+
+# reason: SHM cache telemetry sample carries scalar KiB/MiB/us counts and explicit availability provenance
+@allow(primitive_api)
+pub struct ShmCacheMemorySampleV1:
+    workload_id: text
+    release_sha: text
+    mapped_cache_kib: i64
+    mapped_cache_available: bool
+    mapped_cache_unavailable_reason: text
+    pss_reduction_pct: i64
+    pss_available: bool
+    pss_unavailable_reason: text
+    mapped_private_dirty_kib: i64
+    cgroup_peak_mib: i64
+    cgroup_peak_available: bool
+    cgroup_peak_unavailable_reason: text
+    warm_attach_ms: i64
+    decl_lookup_p95_us: i64
+    inline_body_loads: i64
+    blocked_foreign_resets: i64
+    leaked_fds: i64
+    leaked_map_handles: i64
+    stage3_binary_supports_ir_shm: bool
+    stage3_binary_unavailable_reason: text
+    corrupt_rejected: bool
+    bootstrap_fallback_parity: bool
+
+pub struct ShmCacheMemoryVerdictV1:
+    overall_verdict: text
+    shared_mapping_verdict: text
+    cgroup_verdict: text
+    latency_verdict: text
+    safety_verdict: text
+    stage3_live_status: text
+    stage3_unavailable_reason: text
+    failure_reasons: [text]
+
+pub fn shm_cache_memory_thresholds_default_v1() -> ShmCacheMemoryThresholdsV1:
+    ShmCacheMemoryThresholdsV1(
+        min_pss_reduction_pct: 70,
+        max_mapped_private_dirty_kib: 1024,
+        max_cgroup_peak_mib: 6144,
+        max_warm_attach_ms: 150,
+        max_decl_lookup_p95_us: 50,
+        max_inline_body_loads: 0,
+        max_blocked_foreign_resets: 0,
+        max_leaked_fds: 0,
+        max_leaked_map_handles: 0
+    )
+
+pub fn adjudicate_shm_cache_memory_v1(
+    sample: ShmCacheMemorySampleV1,
+    thresholds: ShmCacheMemoryThresholdsV1
+) -> ShmCacheMemoryVerdictV1:
+    var failures: [text] = []
+
+    var shared = "pass"
+    if not sample.mapped_cache_available:
+        shared = "unavailable"
+        val mc_rsn = if sample.mapped_cache_unavailable_reason != "": sample.mapped_cache_unavailable_reason else: "smaps-unavailable"
+        failures.push("mapped-cache-unavailable:{mc_rsn}")
+        if sample.mapped_cache_kib != 0:
+            shared = "fail"
+            failures.push("contradictory-mapped-cache-when-unavailable")
+    else if sample.mapped_cache_kib <= 0:
+        shared = "fail"
+        failures.push("mapped-cache-kib-nonpositive")
+
+    if not sample.pss_available:
+        if shared == "pass":
+            shared = "unavailable"
+        val pss_rsn = if sample.pss_unavailable_reason != "": sample.pss_unavailable_reason else: "smaps-rollup-unavailable"
+        failures.push("pss-reduction-unavailable:{pss_rsn}")
+        if sample.pss_reduction_pct != 0:
+            shared = "fail"
+            failures.push("contradictory-pss-when-unavailable")
+    else if sample.pss_reduction_pct < thresholds.min_pss_reduction_pct:
+        shared = "fail"
+        failures.push("pss-reduction-below-threshold")
+
+    if sample.mapped_private_dirty_kib < 0 or sample.mapped_private_dirty_kib > thresholds.max_mapped_private_dirty_kib:
+        shared = "fail"
+        failures.push("mapped-private-dirty-exceeds-budget")
+
+    var cgroup = "pass"
+    var stage3_status = "pass"
+    var stage3_reason = ""
+    if not sample.stage3_binary_supports_ir_shm:
+        stage3_status = "unavailable"
+        stage3_reason = if sample.stage3_binary_unavailable_reason != "": sample.stage3_binary_unavailable_reason else: "stage3-binary-predates-ir-shm"
+        cgroup = "unavailable"
+        failures.push("stage3-live-unavailable:{stage3_reason}")
+        if sample.cgroup_peak_available or sample.cgroup_peak_mib != 0:
+            stage3_status = "fail"
+            cgroup = "fail"
+            failures.push("contradictory-cgroup-when-stage3-unsupported")
+    else if not sample.cgroup_peak_available:
+        stage3_status = "unavailable"
+        stage3_reason = if sample.cgroup_peak_unavailable_reason != "": sample.cgroup_peak_unavailable_reason else: "cgroup-memory-peak-unmeasured"
+        cgroup = "unavailable"
+        failures.push("cgroup-peak-unavailable:{stage3_reason}")
+        if sample.cgroup_peak_mib != 0:
+            stage3_status = "fail"
+            cgroup = "fail"
+            failures.push("contradictory-cgroup-peak-when-unavailable")
+    else if sample.cgroup_peak_mib <= 0 or sample.cgroup_peak_mib > thresholds.max_cgroup_peak_mib:
+        stage3_status = "fail"
+        cgroup = "fail"
+        failures.push("cgroup-peak-exceeds-budget")
+
+    var lat = "pass"
+    if sample.warm_attach_ms < 0 or sample.warm_attach_ms > thresholds.max_warm_attach_ms:
+        lat = "fail"
+        failures.push("warm-attach-ms-exceeds-budget")
+    if sample.decl_lookup_p95_us < 0 or sample.decl_lookup_p95_us > thresholds.max_decl_lookup_p95_us:
+        lat = "fail"
+        failures.push("decl-lookup-p95-us-exceeds-budget")
+
+    var safety = "pass"
+    if sample.inline_body_loads < 0 or sample.inline_body_loads > thresholds.max_inline_body_loads:
+        safety = "fail"
+        failures.push("inline-body-loads-nonzero")
+    if sample.blocked_foreign_resets < 0 or sample.blocked_foreign_resets > thresholds.max_blocked_foreign_resets:
+        safety = "fail"
+        failures.push("blocked-foreign-resets-nonzero")
+    if sample.leaked_fds < 0 or sample.leaked_fds > thresholds.max_leaked_fds:
+        safety = "fail"
+        failures.push("leaked-fds-nonzero")
+    if sample.leaked_map_handles < 0 or sample.leaked_map_handles > thresholds.max_leaked_map_handles:
+        safety = "fail"
+        failures.push("leaked-map-handles-nonzero")
+    if not sample.corrupt_rejected:
+        safety = "fail"
+        failures.push("corrupt-slab-not-rejected")
+    if not sample.bootstrap_fallback_parity:
+        safety = "fail"
+        failures.push("bootstrap-fallback-parity-failed")
+
+    var overall = "pass"
+    if shared == "fail" or cgroup == "fail" or lat == "fail" or safety == "fail":
+        overall = "fail"
+    else if shared == "unavailable" or cgroup == "unavailable":
+        overall = "unavailable"
+
+    ShmCacheMemoryVerdictV1(
+        overall_verdict: overall,
+        shared_mapping_verdict: shared,
+        cgroup_verdict: cgroup,
+        latency_verdict: lat,
+        safety_verdict: safety,
+        stage3_live_status: stage3_status,
+        stage3_unavailable_reason: stage3_reason,
+        failure_reasons: failures
+    )
+
+pub fn shm_cache_memory_to_sdn_v1(
+    sample: ShmCacheMemorySampleV1,
+    verdict: ShmCacheMemoryVerdictV1
+) -> text:
+    val mc_str = if sample.mapped_cache_available: "{sample.mapped_cache_kib}" else: "null"
+    val mc_rsn = if sample.mapped_cache_available: "\"\"" else: "\"{sample.mapped_cache_unavailable_reason}\""
+    val pss_str = if sample.pss_available: "{sample.pss_reduction_pct}" else: "null"
+    val pss_rsn = if sample.pss_available: "\"\"" else: "\"{sample.pss_unavailable_reason}\""
+    val cg_str = if sample.stage3_binary_supports_ir_shm and sample.cgroup_peak_available: "{sample.cgroup_peak_mib}" else: "null"
+    val cg_rsn = if verdict.stage3_live_status == "unavailable": "\"{verdict.stage3_unavailable_reason}\"" else: "\"\""
+    var lines: [text] = [
+        "shm_cache_qualification_v1:",
+        "  schema: \"simple.shm-cache-qual/v1\"",
+        "  workload_id: \"{sample.workload_id}\"",
+        "  release_sha: \"{sample.release_sha}\"",
+        "  overall_verdict: \"{verdict.overall_verdict}\"",
+        "  shared_mapping_verdict: \"{verdict.shared_mapping_verdict}\"",
+        "  cgroup_verdict: \"{verdict.cgroup_verdict}\"",
+        "  latency_verdict: \"{verdict.latency_verdict}\"",
+        "  safety_verdict: \"{verdict.safety_verdict}\"",
+        "  mapped_cache_kib: {mc_str}",
+        "  mapped_cache_unavailable_reason: {mc_rsn}",
+        "  pss_reduction_pct: {pss_str}",
+        "  pss_unavailable_reason: {pss_rsn}",
+        "  mapped_private_dirty_kib: {sample.mapped_private_dirty_kib}",
+        "  cgroup_peak_mib: {cg_str}",
+        "  stage3_live_status: \"{verdict.stage3_live_status}\"",
+        "  stage3_unavailable_reason: {cg_rsn}",
+        "  warm_attach_ms: {sample.warm_attach_ms}",
+        "  decl_lookup_p95_us: {sample.decl_lookup_p95_us}",
+        "  inline_body_loads: {sample.inline_body_loads}",
+        "  blocked_foreign_resets: {sample.blocked_foreign_resets}",
+        "  leaked_fds: {sample.leaked_fds}",
+        "  leaked_map_handles: {sample.leaked_map_handles}",
+        "  corrupt_rejected: {sample.corrupt_rejected}",
+        "  bootstrap_fallback_parity: {sample.bootstrap_fallback_parity}"
+    ]
+    lines.join("\n")
+
+pub fn shm_cache_memory_to_peer_v2_sdn_v1(
+    base_sample: CarbonMemoryQualSampleV1,
+    base_verdict: CarbonMemoryQualVerdictV1,
+    activation: DriverMemoryActivationPolicyV1,
+    shm_sample: ShmCacheMemorySampleV1,
+    shm_verdict: ShmCacheMemoryVerdictV1
+) -> text:
+    val base_sdn = carbon_memory_qual_to_peer_v2_sdn_v1(base_sample, base_verdict, activation)
+    val mc_str = if shm_sample.mapped_cache_available: "{shm_sample.mapped_cache_kib}" else: "null"
+    val mc_rsn = if shm_sample.mapped_cache_available: "\"\"" else: "\"{shm_sample.mapped_cache_unavailable_reason}\""
+    val cg_rsn = if shm_verdict.stage3_live_status == "unavailable": "\"{shm_verdict.stage3_unavailable_reason}\"" else: "\"\""
+    var extra: [text] = [
+        base_sdn,
+        "  mapped_cache_kib: {mc_str}",
+        "  mapped_cache_unavailable_reason: {mc_rsn}",
+        "  mapped_private_dirty_kib: {shm_sample.mapped_private_dirty_kib}",
+        "  warm_attach_ms: {shm_sample.warm_attach_ms}",
+        "  decl_lookup_p95_us: {shm_sample.decl_lookup_p95_us}",
+        "  leaked_map_handles: {shm_sample.leaked_map_handles}",
+        "  inline_body_loads: {shm_sample.inline_body_loads}",
+        "  blocked_foreign_resets: {shm_sample.blocked_foreign_resets}",
+        "  leaked_fds: {shm_sample.leaked_fds}",
+        "  shm_overall_verdict: \"{shm_verdict.overall_verdict}\"",
+        "  stage3_live_status: \"{shm_verdict.stage3_live_status}\"",
+        "  stage3_unavailable_reason: {cg_rsn}"
+    ]
+    extra.join("\n")
+
+export ShmCacheMemoryThresholdsV1, ShmCacheMemorySampleV1, ShmCacheMemoryVerdictV1
+export shm_cache_memory_thresholds_default_v1, adjudicate_shm_cache_memory_v1
+export shm_cache_memory_to_sdn_v1, shm_cache_memory_to_peer_v2_sdn_v1

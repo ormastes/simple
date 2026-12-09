@@ -282,6 +282,11 @@ pub struct Lowerer {
     /// owner. Native-project builds populate this before expression lowering
     /// so duplicate bare functions do not turn the namespace into a global.
     pub(super) qualified_import_functions: Option<QualifiedImportFunctions>,
+    /// Native project: mangled symbols of inherited trait-default rows
+    /// (`imports.rs` `inherit_trait_defaults`). The import loader registers
+    /// an inherited default's signature only for a `Type.method` this module
+    /// binds to one of them; `None` (no project) registers none.
+    pub(super) inherited_default_symbols: Option<std::sync::Arc<std::collections::HashSet<String>>>,
     /// Local alias -> original symbol name, for selective imports written
     /// `use m.{f as g}`.
     ///
@@ -613,6 +618,7 @@ impl Lowerer {
             global_fn_return_types: None,
             global_method_param_defaults: None,
             qualified_import_functions: None,
+            inherited_default_symbols: None,
             lenient_types: false,
             lenient_globals: LenientGlobalCollector::new(),
             extern_fn_names: HashSet::new(),
@@ -734,6 +740,7 @@ impl Lowerer {
             global_fn_return_types: None,
             global_method_param_defaults: None,
             qualified_import_functions: None,
+            inherited_default_symbols: None,
             lenient_types: false,
             lenient_globals: LenientGlobalCollector::new(),
             extern_fn_names: HashSet::new(),
@@ -878,6 +885,7 @@ impl Lowerer {
             global_fn_return_types: None,
             global_method_param_defaults: None,
             qualified_import_functions: None,
+            inherited_default_symbols: None,
             lenient_types: false,
             lenient_globals: LenientGlobalCollector::new(),
             extern_fn_names: HashSet::new(),
@@ -1002,6 +1010,10 @@ impl Lowerer {
 
     pub(crate) fn set_qualified_import_functions(&mut self, functions: QualifiedImportFunctions) {
         self.qualified_import_functions = Some(functions);
+    }
+
+    pub(crate) fn set_inherited_default_symbols(&mut self, symbols: std::sync::Arc<std::collections::HashSet<String>>) {
+        self.inherited_default_symbols = Some(symbols);
     }
 
     pub fn set_duplicate_global_struct_defs(&mut self, defs: DuplicateGlobalStructDefs) {

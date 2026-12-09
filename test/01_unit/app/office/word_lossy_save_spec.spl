@@ -27,6 +27,7 @@ use std.spec
 use std.io_runtime.{env_get, mkdir_p, file_exists, file_delete, read_file, write_file}
 use std.nogc_sync_mut.io_runtime.{file_read_bytes}
 use std.nogc_sync_mut.file_system.permissions.{file_set_mode}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write_last_non_atomic}
 use common.rich_text.attributed_text.{RichDocument, DocBlock, BlockKind, TextSpan, InlineStyle, CommentDef, RevisionDef}
 use app.office.odf_ooxml.{docx_bytes_to_document, docx_document_xml_to_document}
 use app.office.office_api.{WriterSaveError, writer_save_as, writer_document_features, writer_all_features, writer_native_format}
@@ -295,13 +296,50 @@ describe "Writer save-as: lossy exports are refused or reported, never silent":
             outcome = _outcome(writer_save_as(_plain_doc(), target, "txt", false))
             kept = read_file("{target}/keep.txt")
         else:
+            # Owner-approved contract change 2026-12-09: a writable file in a
+            # read-only directory is now saved in place (reported non-atomic),
+            # so the refused write is pinned with a read-only file.
+            file_set_mode(path, 0o444)
             outcome = _outcome(writer_save_as(_plain_doc(), path, "txt", false))
             kept = read_file(path)
+            file_set_mode(path, 0o644)
         file_set_mode(dir, 0o755)
         # @capture(text): outcome and file content after the refused write
         step("Verify the save reported WriteFailed and the original content is unchanged")
         expect(outcome).to_equal("write_failed")
         expect(kept).to_equal("ORIGINAL")
+
+    it "saves a writable file in a read-only directory in place and reports it as non-atomic":
+        # @req REQ-WP12-010
+        # Owner-approved contract change 2026-12-09 (was: write_failed).
+        step("Save the document once to a writable directory for the expected bytes")
+        val t = env_get("TEMP")
+        val base = if t != "": t else: "/tmp"
+        val dir = "{base}/simple_wp12_lossy_save_inplace"
+        mkdir_p(dir)
+        file_set_mode(dir, 0o755)
+        val reference = _scratch("inplace_reference.txt")
+        expect(_outcome(writer_save_as(_plain_doc(), reference, "txt", false))).to_equal("ok:")
+        val path = "{dir}/report.txt"
+        write_file(path, "ORIGINAL")
+        step("Make the directory read-only and save over the writable file")
+        file_set_mode(dir, 0o555)
+        val probe = "{dir}/probe.tmp"
+        val as_root = write_file(probe, "x")
+        var outcome = "ok:"
+        var non_atomic = true
+        if not as_root:
+            outcome = _outcome(writer_save_as(_plain_doc(), path, "txt", false))
+            non_atomic = file_atomic_write_last_non_atomic()
+        file_set_mode(dir, 0o755)
+        if as_root:
+            file_delete(probe)
+        # @capture(text): outcome, non-atomic report and file content after the save
+        step("Verify success, the non-atomic report and exactly the reference bytes")
+        expect(outcome).to_equal("ok:")
+        assert_true(non_atomic)
+        if not as_root:
+            expect(read_file(path)).to_equal(read_file(reference))
 
     it "reads DOCX on/off toggles by their w:val, not by the element's presence":
         # @req REQ-WP12-011

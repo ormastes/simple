@@ -338,44 +338,70 @@ fn document_to_txt(doc: RichDocument) -> text:
 # CSV <-> Sheet (Calc)
 # =========================================================================
 
-fn _split_csv_line(line: text) -> [text]:
-    """Split one CSV line into fields, honoring double-quoted fields with commas.
-    ponytail: no escaped-quote ("") unescaping; add if real CSV files need it."""
-    var fields: [text] = []
-    var cur = ""
-    var in_quotes = false
-    var i = 0
-    while i < line.len():
-        val ch = line.slice(i, i + 1)
-        if ch == "\"":
-            in_quotes = not in_quotes
-        elif ch == "," and not in_quotes:
-            fields.push(cur)
-            cur = ""
-        else:
-            cur = "{cur}{ch}"
-        i = i + 1
-    fields.push(cur)
-    fields
+fn _csv_store_field(sheet: Sheet, col: i32, row: i32, field: text, quoted: bool) -> Sheet:
+    """Set one parsed field: quoted fields keep their exact text, unquoted
+    fields are trimmed; empty fields leave the cell empty."""
+    var s = sheet
+    val value = if quoted: field else: field.trim()
+    if value != "":
+        s.set_value("{col_to_letter(col)}{row + 1}", value)
+    s
 
 fn parse_csv_sheet(content: text, name: text) -> Sheet:
-    """Parse CSV text into a Sheet, one row per line, cells left-to-right."""
+    """Parse RFC 4180 CSV text into a Sheet, records top-to-bottom, fields
+    left-to-right from A1. A field that STARTS with a double quote is quoted:
+    it may hold commas, line breaks and `""` (one literal quote). A quote
+    elsewhere in an unquoted field is literal. CR outside quotes is ignored.
+    Scans bytes (the structural characters are ASCII, so a multi-byte UTF-8
+    sequence never matches one) and copies runs with byte-offset slices."""
     var sheet = Sheet.new(name)
-    val lines = content.split("\n")
     var row = 0
-    for line in lines:
-        if line.trim() == "" and row >= lines.len() - 1:
-            row = row + 1
-            continue
-        val fields = _split_csv_line(line)
-        var col = 0
-        for field in fields:
-            val value = field.trim()
-            if value != "":
-                val ref_str = "{col_to_letter(col)}{row + 1}"
-                sheet.set_value(ref_str, value)
-            col = col + 1
-        row = row + 1
+    var col = 0
+    var cur = ""
+    var quoted = false
+    var in_quotes = false
+    val n = content.byte_len()
+    var i = 0
+    var run = 0
+    while i < n:
+        val b = content.byte_at(i)
+        if in_quotes:
+            if b == 34:
+                cur = "{cur}{content.slice(run, i)}"
+                if i + 1 < n and content.byte_at(i + 1) == 34:
+                    cur = "{cur}\""
+                    i = i + 2
+                else:
+                    in_quotes = false
+                    i = i + 1
+                run = i
+            else:
+                i = i + 1
+        elif b == 34 and not quoted and cur == "" and run == i:
+            in_quotes = true
+            quoted = true
+            i = i + 1
+            run = i
+        elif b == 44 or b == 10:
+            cur = "{cur}{content.slice(run, i)}"
+            sheet = _csv_store_field(sheet, col, row, cur, quoted)
+            cur = ""
+            quoted = false
+            if b == 44:
+                col = col + 1
+            else:
+                col = 0
+                row = row + 1
+            i = i + 1
+            run = i
+        elif b == 13:
+            cur = "{cur}{content.slice(run, i)}"
+            i = i + 1
+            run = i
+        else:
+            i = i + 1
+    cur = "{cur}{content.slice(run, n)}"
+    sheet = _csv_store_field(sheet, col, row, cur, quoted)
     recalculate_formula_cells(sheet)
 
 struct SpillSpec:
@@ -795,24 +821,35 @@ fn recalculate_formula_cells(sheet: Sheet) -> Sheet:
     clear_parked_formulas()
     work
 
+fn _csv_field(value: text) -> text:
+    """RFC 4180 field: wrap in quotes (inner quotes doubled) when the value
+    holds a comma, quote or line break, or edge whitespace the reader would
+    trim from an unquoted field."""
+    val needs = value.contains(",") or value.contains("\"") or value.contains("\n") or value.contains("\r") or value != value.trim()
+    if not needs:
+        return value
+    val q = "\""
+    val escaped = value.replace(q, "{q}{q}")
+    "{q}{escaped}{q}"
+
 fn sheet_to_csv(sheet: Sheet) -> text:
-    """Serialize a Sheet's used range back to CSV text."""
+    """Serialize a Sheet to CSV text from A1 through the used range's
+    bottom-right corner, so leading empty rows/columns keep cell positions
+    on reload. Fields are quoted per RFC 4180."""
     val range_str = sheet.used_range()
     val parts = range_str.split(":")
-    val start = parse_cell_ref(parts[0])
     val end_ref = parse_cell_ref(parts[1])
-    if start.is_none() or end_ref.is_none():
+    if end_ref.is_none():
         return ""
-    var out = ""
-    var r = start.row
+    var lines: [text] = []
+    var r = 0
     while r <= end_ref.row:
         var cells: [text] = []
-        var c = start.col
+        var c = 0
         while c <= end_ref.col:
             val ref_str = cell_ref_to_string(CellRef(col: c, row: r))
-            cells.push(cell_display_text(sheet.get_cell(ref_str)))
+            cells.push(_csv_field(cell_display_text(sheet.get_cell(ref_str))))
             c = c + 1
-        val line = cells.join(",")
-        out = if r == start.row: line else: "{out}\n{line}"
+        lines.push(cells.join(","))
         r = r + 1
-    out
+    lines.join("\n")

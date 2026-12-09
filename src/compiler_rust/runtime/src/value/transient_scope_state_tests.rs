@@ -431,3 +431,49 @@ fn array_free_untracks_every_duplicate_entry() {
         assert!(!super::super::heap::is_registered_heap_ptr(object.as_heap_ptr()));
     }
 }
+
+/// `rt_tuple_new(0)` is the unit value: one immortal tuple, not a fresh
+/// allocation a scope owns. It still prints as `()`, compares equal, and
+/// survives `rt_tuple_free` and the end of the scope it was produced in.
+/// Bug: doc/08_tracking/bug/unit_match_arm_allocates_tuple_2026-12-09.md.
+#[test]
+fn unit_tuple_is_shared_immortal_and_untracked() {
+    assert!(rt_transient_array_scope_begin());
+    let before = TRANSIENT_HEAP_SCOPE.with(|s| s.borrow().as_ref().map(|s| s.objects.len()).unwrap());
+    let a = rt_tuple_new(0);
+    let b = rt_tuple_new(0);
+    let after = TRANSIENT_HEAP_SCOPE.with(|s| s.borrow().as_ref().map(|s| s.objects.len()).unwrap());
+    assert_eq!(a.0, b.0, "every () is the same unit tuple");
+    assert_eq!(after, before, "the unit tuple is never owned by a transient scope");
+    assert_eq!(rt_tuple_len(a), 0);
+    assert_eq!(crate::value::sffi::equality::rt_value_eq(a, b), 1);
+    rt_tuple_free(a);
+    assert!(rt_transient_array_scope_end());
+    assert_eq!(rt_tuple_len(b), 0, "unit tuple outlives free and scope end");
+    assert_eq!(rt_tuple_new(0).0, a.0);
+    // A non-empty tuple is still a fresh, scope-owned allocation.
+    let pair = rt_tuple_new(2);
+    assert_ne!(pair.0, a.0);
+    assert_eq!(rt_tuple_len(pair), 2);
+    rt_tuple_free(pair);
+}
+
+/// A unit held by a container survives the container being promoted out of
+/// its scope and the scope ending: promotion walks children, but only what
+/// the scope owned is released, and the unit tuple was never owned.
+#[test]
+fn unit_tuple_inside_promoted_array_survives_scope_end() {
+    let unit = rt_tuple_new(0);
+    assert!(rt_transient_array_scope_begin());
+    let kept = rt_array_new(2);
+    assert!(rt_array_push(kept, unit));
+    let dropped = rt_array_new(2);
+    assert!(rt_array_push(dropped, rt_tuple_new(0)));
+    assert!(rt_transient_array_scope_pause());
+    assert!(rt_transient_heap_promote(kept));
+    assert!(rt_transient_array_scope_end());
+    assert_eq!(rt_tuple_len(unit), 0);
+    assert_eq!(rt_tuple_new(0).0, unit.0);
+    rt_array_free(kept);
+    assert_eq!(rt_tuple_len(unit), 0);
+}

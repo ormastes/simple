@@ -1,0 +1,352 @@
+"""
+## Purpose and audience
+Recalculation correctness for Simple Calc (WP-13): what a user sees after
+changing an input cell. A dependency chain and a diamond settle in one
+`recalculate_formula_cells` pass with each formula evaluated once; a circular
+reference is reported as `#CIRC!` on every cell of the cycle instead of a
+bogus number or a hang; the matrix functions MMULT / TRANSPOSE / MDETERM /
+MINVERSE (backed by `std.linalg`) give exact answers on small integer
+matrices and an error value, never NaN, on a singular matrix; and decimal
+fractions follow IEEE-754 binary64 arithmetic, documented here.
+Audience: office maintainers changing the Calc formula engine or recalc driver.
+## Operator workflow
+bin/simple test test/01_unit/app/office/sheets/calc_recalc_matrix_spec.spl
+## Compatibility and limitations
+Spreadsheet numbers are binary doubles. SUM is a plain left-to-right IEEE
+addition (`formula.eval_sum`), so `SUM` of one thousand `0.1` cells is
+99.99999999999859 (15 significant digits: 99.9999999999986), not 100.
+LibreOffice (Kahan/Neumaier summation) shows 100 here; Simple Calc does not
+compensate, and this spec pins that documented behaviour rather than hiding it.
+`=0.1+0.2=0.3` is FALSE for the same reason (Excel's 15-digit equality fudge
+would say TRUE).
+## Verification guidance and troubleshooting
+If a chain cell shows a stale value, check `_ff_dep_plan` still orders cells
+topologically. If a cycle shows a number, check the plan still reports the
+cycle set. If the shared-RAND scenario shows different values in B1 and C1, a
+dependent re-evaluated its dependency instead of reading the parked result.
+"""
+# doc-path: doc/03_plan/app/universal_platform/simple_universal_software_infrastructure_plan_2026-12-08.md
+# @manual_section: calc-recalculation-and-matrix
+
+use std.spec
+use std.spec.step
+use app.office.sheets.spreadsheet.{Sheet}
+use app.office.sheets.cell.{CellValue, cell_display_text}
+use app.office.sheets.formula.{evaluate_formula, evaluate_formula_array}
+use app.office.sheets.grid_render.{office_grid_body}
+use common.ui.spreadsheet_grid.{spreadsheet_grid_default_metrics}
+use app.office.file_formats.{recalculate_formula_cells}
+
+fn _disp(sh: Sheet, ref_str: text) -> text:
+    cell_display_text(sh.get_cell(ref_str))
+
+fn _num(v: CellValue) -> f64:
+    """Numeric payload, or -12345.0 as a sentinel no oracle below uses."""
+    match v:
+        CellValue.NumberVal(value):
+            return value
+        _:
+            return -12345.0
+
+fn _is_error(v: CellValue) -> bool:
+    match v:
+        CellValue.ErrorVal(message):
+            return true
+        _:
+            return false
+
+fn _err_msg(v: CellValue) -> text:
+    """Error message of an ErrorVal, or "" for any non-error value."""
+    match v:
+        CellValue.ErrorVal(message):
+            return message
+        _:
+            return ""
+
+fn _grid_text(g: [[text]]) -> text:
+    var rows: [text] = []
+    for row in g:
+        rows.push(row.join(","))
+    rows.join(";")
+
+fn _put_matrix(sh: Sheet, col0: text, col1: text, col2: text, rows: [[text]]) -> Sheet:
+    """Write up to a 3-column matrix starting at row 1 in the named columns."""
+    var s = sh
+    val cols = [col0, col1, col2]
+    var r = 0
+    while r < rows.len():
+        var c = 0
+        while c < rows[r].len():
+            s.set_value("{cols[c]}{r + 1}", rows[r][c])
+            c = c + 1
+        r = r + 1
+    s
+
+describe "Calc recalculation in dependency order":
+
+    it "updates a chain A1->B1->C1 after A1 changes":
+        # @req REQ-WP13-001
+        step("Build A1=2, B1=A1*10, C1=B1+1 and recalculate")
+        var sh = Sheet.new("chain")
+        sh.set_value("C1", "=B1+1")
+        sh.set_value("B1", "=A1*10")
+        sh.set_value("A1", "2")
+        sh = recalculate_formula_cells(sh)
+        expect(_disp(sh, "B1")).to_equal("20")  # oracle: 2*10
+        expect(_disp(sh, "C1")).to_equal("21")  # oracle: 20+1
+        step("Change A1 to 5 and recalculate once")
+        sh.set_value("A1", "5")
+        sh = recalculate_formula_cells(sh)
+        expect(_disp(sh, "B1")).to_equal("50")  # oracle: 5*10
+        expect(_disp(sh, "C1")).to_equal("51")  # oracle: 50+1
+
+    it "updates a diamond A1 to B1 and C1 to D1 after A1 changes":
+        # @req REQ-WP13-002
+        step("Build A1=3, B1=A1*2, C1=A1+4, D1=B1*C1 and recalculate")
+        var sh = Sheet.new("diamond")
+        sh.set_value("D1", "=B1*C1")
+        sh.set_value("B1", "=A1*2")
+        sh.set_value("C1", "=A1+4")
+        sh.set_value("A1", "3")
+        sh = recalculate_formula_cells(sh)
+        expect(_disp(sh, "D1")).to_equal("42")  # oracle: (3*2)*(3+4)
+        step("Change A1 to 1 and recalculate once")
+        sh.set_value("A1", "1")
+        sh = recalculate_formula_cells(sh)
+        expect(_disp(sh, "B1")).to_equal("2")  # oracle: 1*2
+        expect(_disp(sh, "C1")).to_equal("5")  # oracle: 1+4
+        expect(_disp(sh, "D1")).to_equal("10")  # oracle: 2*5
+
+    it "evaluates a shared volatile dependency once so every dependent sees one value":
+        # @req REQ-WP13-003
+        step("Build a diamond over A1=RAND(): B1=A1, C1=A1, D1=B1-C1")
+        var sh = Sheet.new("once")
+        sh.set_value("D1", "=B1-C1")
+        sh.set_value("B1", "=A1")
+        sh.set_value("C1", "=A1")
+        sh.set_value("A1", "=RAND()")
+        sh = recalculate_formula_cells(sh)
+        step("Every reader of A1 shows the single value A1 was evaluated to")
+        # oracle: one evaluation of A1 per recalc => B1 == C1 == A1 and D1 == 0;
+        # a second evaluation of RAND() would differ with probability 1 - 1e-9.
+        expect(_disp(sh, "B1")).to_equal(_disp(sh, "A1"))
+        expect(_disp(sh, "C1")).to_equal(_disp(sh, "A1"))
+        expect(_disp(sh, "D1")).to_equal("0")
+
+    it "keeps full double precision across a parked chain":
+        # @req REQ-WP13-004
+        step("Build A1=1, B1=A1/3, C1=B1*3 and recalculate")
+        var sh = Sheet.new("precision")
+        sh.set_value("A1", "1")
+        sh.set_value("B1", "=A1/3")
+        sh.set_value("C1", "=B1*3")
+        sh = recalculate_formula_cells(sh)
+        # oracle: IEEE-754 binary64 fl(fl(1/3)*3) == 1.0 exactly; a value
+        # truncated to fewer digits while parked would give 0.999999...
+        expect(_disp(sh, "C1")).to_equal("1")
+
+describe "Calc circular references":
+
+    it "reports a two-cell cycle as #CIRC! on both cells without hanging":
+        # @req REQ-WP13-005
+        step("Build A1=B1+1, B1=A1+1, a dependent C1=A1*2 and an unrelated D1=2+2")
+        var sh = Sheet.new("cycle")
+        sh.set_value("A1", "=B1+1")
+        sh.set_value("B1", "=A1+1")
+        sh.set_value("C1", "=A1*2")
+        sh.set_value("D1", "=2+2")
+        sh = recalculate_formula_cells(sh)
+        # oracle: no finite fixpoint exists (x = x + 2), so every cycle cell
+        # and every cell that reaches one is an error (Excel/ODF behaviour).
+        expect(_disp(sh, "A1")).to_equal("#CIRC!")
+        expect(_disp(sh, "B1")).to_equal("#CIRC!")
+        expect(_disp(sh, "C1")).to_equal("#CIRC!")
+        expect(_disp(sh, "D1")).to_equal("4")  # oracle: 2+2, untouched by the cycle
+
+    it "reports a self-reference and a cycle through a range":
+        # @req REQ-WP13-006
+        step("Build A1=A1+1 and E1=SUM(F1:F3), F2=E1")
+        var sh = Sheet.new("cycle2")
+        sh.set_value("A1", "=A1+1")
+        sh.set_value("E1", "=SUM(F1:F3)")
+        sh.set_value("F2", "=E1")
+        sh = recalculate_formula_cells(sh)
+        expect(_disp(sh, "A1")).to_equal("#CIRC!")
+        expect(_disp(sh, "E1")).to_equal("#CIRC!")
+        expect(_disp(sh, "F2")).to_equal("#CIRC!")
+        step("Break the cycle by replacing F2 with a constant")
+        sh.set_value("F2", "7")
+        sh = recalculate_formula_cells(sh)
+        expect(_disp(sh, "E1")).to_equal("7")  # oracle: 0+7+0
+
+    it "returns a typed error, not a number, when a cyclic cell is evaluated directly":
+        # @req REQ-WP13-007
+        step("Evaluate =A1 on the two-cell cycle without the recalc driver")
+        var sh = Sheet.new("direct")
+        sh.set_value("A1", "=B1+1")
+        sh.set_value("B1", "=A1+1")
+        val v = evaluate_formula("A1", sh)
+        # oracle: a cycle has no value; the result must be an ErrorVal
+        expect(_is_error(v)).to_equal(true)
+
+    it "reports a cycle reached through a range or a function as an error on direct evaluation":
+        # @req REQ-WP13-007
+        step("Evaluate SUM over a range holding a cycle cell, and ABS of a cycle cell")
+        var sh = Sheet.new("direct2")
+        sh.set_value("A1", "=SUM(B1:B2)")
+        sh.set_value("B1", "=A1")
+        sh.set_value("C1", "5")
+        # oracle: A1 = SUM(A1, B2) has no finite value -> ErrorVal
+        expect(_is_error(evaluate_formula("SUM(B1:B2)", sh))).to_equal(true)
+        expect(_is_error(evaluate_formula("ABS(B1)+1", sh))).to_equal(true)
+        step("An acyclic direct evaluation right after still returns its number")
+        # oracle: 5*2 — the cycle flag must not leak into the next evaluation
+        expect(_num(evaluate_formula("C1*2", sh))).to_equal(10.0)
+
+    it "reports a cycle through MAXA as circular from either cell of the cycle":
+        # @req REQ-WP13-012
+        step("Build A1=MAXA(B1), B1=A1+1 and evaluate each cell directly")
+        var sh = Sheet.new("maxa_cycle")
+        sh.set_value("A1", "=MAXA(B1)")
+        sh.set_value("B1", "=A1+1")
+        # oracle: x = max(x+1) has no finite value; the answer must not
+        # depend on which cell of the cycle the evaluation starts from.
+        expect(_err_msg(evaluate_formula("A1", sh))).to_equal("Circular reference")
+        expect(_err_msg(evaluate_formula("B1", sh))).to_equal("Circular reference")
+
+    it "reports a cycle through OFFSET and INDIRECT as circular from either cell":
+        # @req REQ-WP13-012
+        step("Build A1=OFFSET(B1,0,0)+0, B1=A1+1 and C1=INDIRECT(\"D1\")*1, D1=C1+1")
+        var sh = Sheet.new("ref_cycle")
+        sh.set_value("A1", "=OFFSET(B1,0,0)+0")
+        sh.set_value("B1", "=A1+1")
+        sh.set_value("C1", "=INDIRECT(\"D1\")*1")
+        sh.set_value("D1", "=C1+1")
+        # oracle: x = x + 1 has no finite value (Excel reports a circular reference)
+        expect(_err_msg(evaluate_formula("A1", sh))).to_equal("Circular reference")
+        expect(_err_msg(evaluate_formula("B1", sh))).to_equal("Circular reference")
+        expect(_err_msg(evaluate_formula("C1", sh))).to_equal("Circular reference")
+        expect(_err_msg(evaluate_formula("D1", sh))).to_equal("Circular reference")
+
+    it "never labels a long acyclic chain as a circular reference":
+        # @req REQ-WP13-013
+        step("Build A1=1 and A(n)=A(n-1)+1 for n=2..40")
+        var sh = Sheet.new("chain40")
+        sh.set_value("A1", "1")
+        var n = 2
+        while n <= 40:
+            sh.set_value("A{n}", "=A{n - 1}+1")
+            n = n + 1
+        step("Evaluate the chain tip directly: either its value or a nesting-depth error")
+        val tip = evaluate_formula("A40", sh)
+        # oracle: the chain is acyclic, so "Circular reference" is a mislabel;
+        # direct evaluation is depth-bounded (MAX_EVAL_DEPTH), so it yields
+        # 40 (=1+39) or the distinct nesting-depth error.
+        expect(_err_msg(tip) == "Circular reference").to_equal(false)
+        expect(_num(tip) == 40.0 or _err_msg(tip) == "Formula nesting too deep").to_equal(true)
+        step("The recalc driver settles the whole chain")
+        sh = recalculate_formula_cells(sh)
+        expect(_disp(sh, "A40")).to_equal("40")  # oracle: 1 + 39 increments
+        step("A real cycle on the same sheet is still reported as circular")
+        sh.set_value("B1", "=B2")
+        sh.set_value("B2", "=B1")
+        expect(_err_msg(evaluate_formula("B1", sh))).to_equal("Circular reference")
+
+describe "Calc matrix functions on std.linalg":
+
+    it "multiplies, transposes, inverts and takes determinants of 2x2 matrices exactly":
+        # @req REQ-WP13-008
+        step("Place A=[[1,2],[3,4]] in A1:B2 and B=[[5,6],[7,8]] in D1:E2")
+        var sh = Sheet.new("m2")
+        sh = _put_matrix(sh, "A", "B", "C", [["1", "2"], ["3", "4"]])
+        sh = _put_matrix(sh, "D", "E", "F", [["5", "6"], ["7", "8"]])
+        # oracle: row-by-column products 1*5+2*7=19, 1*6+2*8=22, 3*5+4*7=43, 3*6+4*8=50
+        expect(_grid_text(evaluate_formula_array("MMULT(A1:B2,D1:E2)", sh))).to_equal("19,22;43,50")
+        # oracle: (A^T)[i][j] = A[j][i]
+        expect(_grid_text(evaluate_formula_array("TRANSPOSE(A1:B2)", sh))).to_equal("1,3;2,4")
+        # oracle: det = 1*4 - 2*3 = -2
+        expect(_num(evaluate_formula("MDETERM(A1:B2)", sh))).to_equal(-2.0)
+        # oracle: A^-1 = (1/det)[[4,-2],[-3,1]] = [[-2,1],[1.5,-0.5]] (all dyadic, exact in binary)
+        expect(_grid_text(evaluate_formula_array("MINVERSE(A1:B2)", sh))).to_equal("-2,1;1.5,-0.5")
+
+    it "inverts a 3x3 unimodular matrix and multiplies back to the identity":
+        # @req REQ-WP13-009
+        step("Place M=[[1,2,3],[0,1,4],[5,6,0]] (det 1) in A1:C3 and [[6,1,1],[4,-2,5],[2,8,7]] in E1:G3")
+        var sh = Sheet.new("m3")
+        sh = _put_matrix(sh, "A", "B", "C", [["1", "2", "3"], ["0", "1", "4"], ["5", "6", "0"]])
+        sh = _put_matrix(sh, "E", "F", "G", [["6", "1", "1"], ["4", "-2", "5"], ["2", "8", "7"]])
+        # oracle: cofactor expansion 1*(0-24) - 2*(0-20) + 3*(0-5) = 1
+        expect(_num(evaluate_formula("MDETERM(A1:C3)", sh))).to_equal(1.0)
+        # oracle: cofactor expansion 6*(-14-40) - 1*(28-10) + 1*(32+4) = -306
+        expect(_num(evaluate_formula("MDETERM(E1:G3)", sh))).to_equal(-306.0)
+        # oracle: adjugate of M (det 1) = [[-24,18,5],[20,-15,-4],[-5,4,1]]
+        expect(_grid_text(evaluate_formula_array("MINVERSE(A1:C3)", sh))).to_equal("-24,18,5;20,-15,-4;-5,4,1")
+        step("Write the inverse into I1:K3 and check M * M^-1 = I")
+        sh = _put_matrix(sh, "I", "J", "K", [["-24", "18", "5"], ["20", "-15", "-4"], ["-5", "4", "1"]])
+        expect(_grid_text(evaluate_formula_array("MMULT(A1:C3,I1:K3)", sh))).to_equal("1,0,0;0,1,0;0,0,1")
+
+    it "reports an error value, not NaN, for a singular matrix":
+        # @req REQ-WP13-010
+        step("Place the rank-1 matrix [[1,2],[2,4]] in A1:B2")
+        var sh = Sheet.new("singular")
+        sh = _put_matrix(sh, "A", "B", "C", [["1", "2"], ["2", "4"]])
+        # oracle: det = 1*4 - 2*2 = 0; no inverse exists -> Excel #NUM!
+        expect(_num(evaluate_formula("MDETERM(A1:B2)", sh))).to_equal(0.0)
+        expect(_grid_text(evaluate_formula_array("MINVERSE(A1:B2)", sh))).to_equal("#NUM!")
+        step("A non-square range is #VALUE!")
+        expect(_grid_text(evaluate_formula_array("MINVERSE(A1:B1)", sh))).to_equal("#VALUE!")
+
+    it "spills an MMULT result into the grid on recalculation":
+        # @req REQ-WP13-011
+        step("Place A in A1:B2, B in D1:E2 and =MMULT(A1:B2,D1:E2) in G1, then recalculate")
+        var sh = Sheet.new("spill")
+        sh = _put_matrix(sh, "A", "B", "C", [["1", "2"], ["3", "4"]])
+        sh = _put_matrix(sh, "D", "E", "F", [["5", "6"], ["7", "8"]])
+        sh.set_value("G1", "=MMULT(A1:B2,D1:E2)")
+        sh = recalculate_formula_cells(sh)
+        # @capture(tui_grid, "calc_mmult_spill_grid")
+        val grid = office_grid_body(sh, 0, 0, 8, 2, spreadsheet_grid_default_metrics())
+        print(grid)
+        step("The product spills into G1:H2")
+        expect(_disp(sh, "G1")).to_equal("19")  # oracle: 1*5+2*7
+        expect(_disp(sh, "H1")).to_equal("22")  # oracle: 1*6+2*8
+        expect(_disp(sh, "G2")).to_equal("43")  # oracle: 3*5+4*7
+        expect(_disp(sh, "H2")).to_equal("50")  # oracle: 3*6+4*8
+        expect(grid.contains("19")).to_equal(true)
+
+describe "Calc decimal arithmetic is IEEE-754 binary64":
+
+    it "sums one thousand 0.1 cells to the sequential binary64 result":
+        # @req REQ-WP13-012
+        step("Fill A1:A1000 with 0.1 and evaluate SUM(A1:A1000)")
+        var sh = Sheet.new("sum")
+        var i = 1
+        while i <= 1000:
+            sh.set_value("A{i}", "0.1")
+            i = i + 1
+        val got = _num(evaluate_formula("SUM(A1:A1000)", sh))
+        step("Compute the reference left-to-right binary64 sum")
+        var reference = 0.0
+        var k = 0
+        while k < 1000:
+            reference = reference + 0.1
+            k = k + 1
+        # oracle: IEEE-754 binary64 round-to-nearest, sequential addition of
+        # fl(0.1) 1000 times = 99.99999999999859 (15 sig. digits 99.9999999999986),
+        # NOT 100; Calc does not use compensated summation.
+        expect(reference == 100.0).to_equal(false)
+        expect(reference > 99.9999999999985 and reference < 99.9999999999987).to_equal(true)
+        expect(got).to_equal(reference)
+
+    it "compares 0.1+0.2 with 0.3 as binary doubles":
+        # @req REQ-WP13-013
+        step("Evaluate =0.1+0.2 and =0.1+0.2=0.3")
+        val sh = Sheet.new("dec")
+        # oracle: fl(fl(0.1)+fl(0.2)) = 0.30000000000000004 != fl(0.3)
+        expect(_num(evaluate_formula("0.1+0.2", sh)) == 0.3).to_equal(false)
+        expect(_num(evaluate_formula("0.1+0.2", sh))).to_equal(0.1 + 0.2)
+        match evaluate_formula("0.1+0.2=0.3", sh):
+            CellValue.BoolVal(value):
+                expect(value).to_equal(false)
+            _:
+                expect("non-bool").to_equal("BoolVal")

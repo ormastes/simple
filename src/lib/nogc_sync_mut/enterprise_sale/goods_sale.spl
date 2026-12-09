@@ -35,6 +35,7 @@ use std.nogc_sync_mut.enterprise_store.records.{
 }
 use std.nogc_sync_mut.ffi.system.{time_now}
 use std.nogc_sync_mut.enterprise_gl.gl.{gl_post_pair}
+use std.nogc_sync_mut.enterprise_finance.finance.{fin_order_ar_open}
 use std.nogc_sync_mut.io.sqlite_sffi.{sqlite_row_get}
 use std.nogc_sync_mut.enterprise_sale.foundation.{
     TenantContext, ActorContext, SessionContext, Money,
@@ -167,6 +168,11 @@ fn sale_place_order(store: EnterpriseStore, session: SessionContext, tenant: Ten
     # above (invalid-record, not-found) are state-independent and stay
     # unconditional.
     val replayed = idempotency_seen(store, tenant.tenant_id, envelope.idempotency_key)
+    # An order id names one document: a second order under the same id with a
+    # new idempotency key would post a second receivable (WP-17). Like stock,
+    # this is state-dependent on the command's own effect, so a replay skips it.
+    if not replayed and sale_order_status(store, tenant.tenant_id, order_id) != "":
+        return denied("invalid-record", order_id)
     if not replayed and sale_available_stock(store, tenant.tenant_id, sku) < qty:
         return denied("insufficient-stock", sku)
     if replayed:
@@ -216,12 +222,16 @@ fn sale_pay_order(store: EnterpriseStore, session: SessionContext, tenant: Tenan
     val posted_at = time_now()
     if not journal_post_allowed(store, tenant.tenant_id, posted_at):
         return denied("invalid-transition", order_id)
-    val amount = order_amount(store, tenant.tenant_id, order_id)
+    # Collect only the order's OPEN receivable (AR debits - credits under its
+    # ref), not the original revenue: a partial GL settlement already credited
+    # part of it, and crediting the full amount again would drive AR negative
+    # (WP-17 review). A fully settled order is recorded paid with no posting.
+    val open_cents = fin_order_ar_open(store, tenant.tenant_id, order_id)
     uow_begin(store)
     store_insert_row(store,
         "INSERT INTO order_events (tenant_id, order_id, event, detail) VALUES (?, ?, ?, ?)",
         [tenant.tenant_id, order_id, "paid", ""])
-    if not post_journal(store, tenant.tenant_id, order_id, "cash", "accounts_receivable", amount, posted_at):
+    if open_cents > 0 and not post_journal(store, tenant.tenant_id, order_id, "cash", "accounts_receivable", open_cents, posted_at):
         uow_rollback(store)
         return denied("invalid-transition", order_id)
     outbox_append(store, tenant.tenant_id, "payment.captured", order_id)

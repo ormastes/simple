@@ -1,0 +1,211 @@
+# W1 ordered knowledge scope composition. Scope selection and mount registry
+# are trusted workspace-owner inputs; access verdicts come from the current
+# mandatory policy owner. No implicit authorization or provider enumeration.
+pub enum KnowledgeScopeKindV1:
+    Common
+    Company
+    Organization
+    Project
+    User
+    Host
+
+pub struct KnowledgeScopeKeyV1:
+    kind: KnowledgeScopeKindV1
+    id: text
+
+pub struct KnowledgeScopeOrderV1:
+    value: i64
+
+pub enum KnowledgeScopeRequirementV1:
+    Required
+    Optional
+
+pub struct KnowledgeScopeSelectionV1:
+    key: KnowledgeScopeKeyV1
+    order: KnowledgeScopeOrderV1
+    requirement: KnowledgeScopeRequirementV1
+
+pub struct KnowledgeScopePolicyRevisionV1:
+    value: i64
+
+pub enum KnowledgeScopeAccessV1:
+    Allowed
+    Denied
+    Unavailable
+
+pub struct KnowledgeScopeAccessDecisionV1:
+    key: KnowledgeScopeKeyV1
+    revision: KnowledgeScopePolicyRevisionV1
+    verdict: KnowledgeScopeAccessV1
+
+# Only a trusted owner lookup may create this descriptor. No path is derived
+# from the opaque scope ID, and no candidate path is returned for a denial.
+pub struct KnowledgeScopeMountV1:
+    key: KnowledgeScopeKeyV1
+    owner_id: text
+    revision: text
+    wiki_root: text
+
+pub enum KnowledgeScopeMountErrorV1:
+    Missing
+    Invalid
+    Unavailable
+
+pub enum KnowledgeScopeDecisionV1:
+    Selected
+    Denied
+    AuthorityUnavailable
+    Missing
+    MountInvalid
+    MountUnavailable
+
+pub struct KnowledgeScopeExplanationV1:
+    key: KnowledgeScopeKeyV1
+    decision: KnowledgeScopeDecisionV1
+
+pub enum KnowledgeScopeStatusV1:
+    Ready
+    Incomplete
+
+pub struct KnowledgeScopeResolutionV1:
+    workspace_id: text
+    policy_revision: KnowledgeScopePolicyRevisionV1
+    status: KnowledgeScopeStatusV1
+    selected: [KnowledgeScopeMountV1]
+    explanation: [KnowledgeScopeExplanationV1]
+
+val KNOWLEDGE_SCOPE_LIMIT_V1: i64 = 128
+
+fn _scope_rank(kind: KnowledgeScopeKindV1) -> i64:
+    match kind:
+        case KnowledgeScopeKindV1.Common: 0
+        case KnowledgeScopeKindV1.Company: 1
+        case KnowledgeScopeKindV1.Organization: 2
+        case KnowledgeScopeKindV1.Project: 3
+        case KnowledgeScopeKindV1.User: 4
+        case KnowledgeScopeKindV1.Host: 5
+
+fn _scope_same(a: KnowledgeScopeKeyV1, b: KnowledgeScopeKeyV1) -> bool:
+    _scope_rank(a.kind) == _scope_rank(b.kind) and a.id == b.id
+
+fn _scope_text_valid(value: text, limit: i64) -> bool:
+    if value.byte_len() < 1 or value.byte_len() > limit or value.trim() != value: return false
+    for byte in value.bytes():
+        if byte < 32 or byte == 127: return false
+    true
+
+fn _scope_required(requirement: KnowledgeScopeRequirementV1) -> bool:
+    match requirement:
+        case KnowledgeScopeRequirementV1.Required: true
+        case KnowledgeScopeRequirementV1.Optional: false
+
+# Use explicit lexical bytes, as the canonical SDN encoder does. The
+# native text relational operator has an outstanding pointer-order defect.
+fn _scope_id_precedes(a: text, b: text) -> bool:
+    val count = if a.byte_len() < b.byte_len(): a.byte_len() else: b.byte_len()
+    for i in 0..count:
+        val av = a.byte_at(i)
+        val bv = b.byte_at(i)
+        if av != bv: return av < bv
+    a.byte_len() < b.byte_len()
+
+fn _scope_precedes(a: KnowledgeScopeSelectionV1, b: KnowledgeScopeSelectionV1) -> bool:
+    val ar = _scope_rank(a.key.kind)
+    val br = _scope_rank(b.key.kind)
+    if ar != br: return ar < br
+    if a.order.value != b.order.value: return a.order.value < b.order.value
+    _scope_id_precedes(a.key.id, b.key.id)
+
+fn _scope_validate(selections: [KnowledgeScopeSelectionV1]) -> Result<text, text>:
+    if selections.len() < 1 or selections.len() > KNOWLEDGE_SCOPE_LIMIT_V1:
+        return Err("scope selection bound")
+    var counts: [i64] = [0, 0, 0, 0, 0, 0]
+    var i = 0
+    while i < selections.len():
+        val selected = selections[i]
+        if not _scope_text_valid(selected.key.id, 256) or selected.order.value < 0:
+            return Err("invalid scope identity or order")
+        val rank = _scope_rank(selected.key.kind)
+        counts[rank] = counts[rank] + 1
+        if rank == 0 and not _scope_required(selected.requirement):
+            return Err("common scope must be required")
+        var j = 0
+        while j < i:
+            if _scope_same(selections[j].key, selected.key): return Err("duplicate selected scope")
+            j = j + 1
+        i = i + 1
+    if counts[0] != 1 or counts[1] > 1 or counts[4] > 1 or counts[5] > 1:
+        return Err("scope cardinality invalid")
+    Ok("valid")
+
+fn _scope_ordered(selections: [KnowledgeScopeSelectionV1]) -> [KnowledgeScopeSelectionV1]:
+    # Bounded insertion sort: at most 128 records; no provider enumeration.
+    var ordered = selections
+    var i = 1
+    while i < ordered.len():
+        val item = ordered[i]
+        var j = i
+        while j > 0:
+            if not _scope_precedes(item, ordered[j - 1]): break
+            ordered[j] = ordered[j - 1]
+            j = j - 1
+        ordered[j] = item
+        i = i + 1
+    ordered
+
+@allow(primitive_api)  # Shared validity predicate, not a domain identity or authority grant.
+pub fn knowledge_scope_mount_valid_v1(key: KnowledgeScopeKeyV1, mount: KnowledgeScopeMountV1) -> bool:
+    _scope_same(key, mount.key) and _scope_text_valid(mount.owner_id, 256) and
+        _scope_text_valid(mount.revision, 256) and _scope_text_valid(mount.wiki_root, 4096)
+
+fn _scope_explanation(key: KnowledgeScopeKeyV1, decision: KnowledgeScopeDecisionV1) -> KnowledgeScopeExplanationV1:
+    KnowledgeScopeExplanationV1(key: key, decision: decision)
+
+# Only the workspace/mandatory-policy owner calls this function. The explicit
+# authorization adapter must be bound to the verified caller and revision.
+# Lookup is invoked solely for a positively authorized, exactly bound key.
+# The resolution is a read observation, never a durable permission or a
+# substitute for rechecking authority at retrieval/writeback.
+pub fn resolve_active_scopes_v1(workspace_id: text, policy_revision: KnowledgeScopePolicyRevisionV1,
+        selections: [KnowledgeScopeSelectionV1],
+        authorize: fn(KnowledgeScopeKeyV1, KnowledgeScopePolicyRevisionV1) -> KnowledgeScopeAccessDecisionV1,
+        lookup: fn(KnowledgeScopeKeyV1) -> Result<KnowledgeScopeMountV1, KnowledgeScopeMountErrorV1>) -> Result<KnowledgeScopeResolutionV1, text>:
+    if not _scope_text_valid(workspace_id, 256) or policy_revision.value <= 0:
+        return Err("invalid workspace or policy revision")
+    val validated = _scope_validate(selections)?
+    val ordered = _scope_ordered(selections)
+    var mounts: [KnowledgeScopeMountV1] = []
+    var explanation: [KnowledgeScopeExplanationV1] = []
+    var complete = true
+    for scope in ordered:
+        val access = authorize(scope.key, policy_revision)
+        var decision = KnowledgeScopeDecisionV1.AuthorityUnavailable
+        if _scope_same(access.key, scope.key) and access.revision.value == policy_revision.value:
+            match access.verdict:
+                case KnowledgeScopeAccessV1.Denied:
+                    decision = KnowledgeScopeDecisionV1.Denied
+                case KnowledgeScopeAccessV1.Unavailable:
+                    decision = KnowledgeScopeDecisionV1.AuthorityUnavailable
+                case KnowledgeScopeAccessV1.Allowed:
+                    match lookup(scope.key):
+                        case Ok(mount):
+                            if knowledge_scope_mount_valid_v1(scope.key, mount):
+                                mounts.push(mount)
+                                decision = KnowledgeScopeDecisionV1.Selected
+                            else:
+                                decision = KnowledgeScopeDecisionV1.MountInvalid
+                        case Err(reason):
+                            match reason:
+                                case KnowledgeScopeMountErrorV1.Missing: decision = KnowledgeScopeDecisionV1.Missing
+                                case KnowledgeScopeMountErrorV1.Invalid: decision = KnowledgeScopeDecisionV1.MountInvalid
+                                case KnowledgeScopeMountErrorV1.Unavailable: decision = KnowledgeScopeDecisionV1.MountUnavailable
+        match decision:
+            case KnowledgeScopeDecisionV1.Selected: pass
+            case _:
+                if _scope_required(scope.requirement): complete = false
+        explanation.push(_scope_explanation(scope.key, decision))
+    # An incomplete required selection must not become a partially usable
+    # context. Keep only the coarse, selected-key explanation.
+    Ok(KnowledgeScopeResolutionV1(workspace_id: workspace_id, policy_revision: policy_revision,
+        status: if complete: KnowledgeScopeStatusV1.Ready else: KnowledgeScopeStatusV1.Incomplete,
+        selected: if complete: mounts else: [], explanation: explanation))

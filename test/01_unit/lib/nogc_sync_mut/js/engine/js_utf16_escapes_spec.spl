@@ -1,0 +1,61 @@
+# @cover src/lib/nogc_sync_mut/js/engine/parser.spl
+# @cover src/lib/nogc_sync_mut/js/engine/interpreter_eval.spl
+#
+# JS UTF-16 surrogate-pair escapes (\uXXXX\uYYYY), ES6 \u{...} code-point
+# escapes, and String.fromCodePoint (todo 694), verified against node 22.
+
+use std.spec.*
+use std.js.engine.js_error.{JsLogger, LogLevel}
+use std.js.engine.parser.{JsParser}
+use std.js.engine.interpreter_types.{js_to_string}
+use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter_exec.*
+
+fn run_js_mode(source: text, use_bc: bool) -> text:
+    val logger = JsLogger.new("js-utf16-escapes-spec", LogLevel.Error)
+    val parser = JsParser.new(source, logger)
+    match parser.parse_program():
+        Ok(statements):
+            var interp = JsInterpreter.new(logger)
+            interp.setup_globals()
+            var cache = interp.bytecode
+            cache.enabled = use_bc
+            interp.bytecode = cache
+            match interp.execute(statements):
+                Ok(_):
+                    match interp.lookup_global_value("r"):
+                        Some(v): js_to_string(v)
+                        None: "<no r>"
+                Err(error): "ERR: {error.message}"
+        Err(error): "PARSE-ERR: {error.message}"
+
+fn run_both(source: text) -> text:
+    val w = run_js_mode(source, false)
+    val b = run_js_mode(source, true)
+    if w == b:
+        return w
+    "DIFF walker={w} bytecode={b}"
+
+describe "JS UTF-16 surrogate-pair and code-point escapes":
+    it "decodes surrogate-pair \\uXXXX\\uYYYY escapes into astral characters":
+        expect(run_both(r"var s = '\ud83d\ude00'; var r = (s === '😀') + ':' + s.length + ':' + s.charCodeAt(0) + ':' + s.charCodeAt(1) + ':' + s.codePointAt(0);")).to_equal("true:2:55357:56832:128512")
+        expect(run_both(r"var s = 'a\uD83D\uDE00b'; var r = s + ':' + s.length + ':' + s.indexOf('b');")).to_equal("a😀b:4:3")
+        expect(run_both(r"var s = '\ud83c\udf89'; var r = (s === '🎉') + ':' + s.length;")).to_equal("true:2")
+
+    it "decodes ES6 \\u{...} brace code-point escapes":
+        expect(run_both(r"var r = '\u{41}:\u{e9}:\u{20AC}:\u{1F600}';")).to_equal("A:é:€:😀")
+        expect(run_both(r"var s = '\u{1F600}'; var r = (s === '😀') + ':' + s.length + ':' + s.codePointAt(0);")).to_equal("true:2:128512")
+        expect(run_both(r"var s = '\u{0}'; var r = s.length + ':' + s.charCodeAt(0);")).to_equal("1:0")
+
+    it "combines mixed brace and 4-hex surrogate-pair escapes":
+        expect(run_both(r"var r = ('\u{d83d}\ude00' === '😀') + ':' + ('\ud83d\u{de00}' === '😀') + ':' + ('\u{d83d}\u{de00}' === '😀');")).to_equal("true:true:true")
+
+    it "decodes escapes inside template literals, object keys, and JSON.parse":
+        expect(run_both(r"var x = 1; var r = `\ud83d\ude00:${x}:\u{1F600}`;")).to_equal("😀:1:😀")
+        expect(run_both(r"var o = {'\ud83d\ude00': 'smile', '\u{1F680}': 'rocket'}; var r = o['😀'] + ':' + o['🚀'];")).to_equal("smile:rocket")
+        expect(run_both("var s = JSON.parse('\"\\\\ud83d\\\\ude00\"'); var r = (s === '😀') + ':' + s.length;")).to_equal("true:2")
+
+    it "supports String.fromCodePoint for BMP, astral, surrogate pairs, and RangeError":
+        expect(run_both(r"var r = String.fromCodePoint(65, 0x1F600, 0xD83D, 0xDE00);")).to_equal("A😀😀")
+        expect(run_both(r"var r = ''; try { String.fromCodePoint(-1); } catch (e) { r = e.name; }")).to_equal("RangeError")
+        expect(run_both(r"var r = ''; try { String.fromCodePoint(0x110000); } catch (e) { r = e.name; }")).to_equal("RangeError")

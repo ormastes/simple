@@ -13,7 +13,7 @@ use std.common.traceability.test_query.{TestQueryRow, TestQualification, TestPla
 pub struct TraceRunOrderV1:
     value: i64
 
-# One attempt row together with what the row itself does not carry: the snapshot
+# One attempt or planned-without-attempt row together with the snapshot
 # the run was frozen against (TraceRunPlan.subject_id) and the run's order.
 pub struct TraceAttemptObservationV1:
     snapshot: TraceSnapshotIdV1
@@ -69,11 +69,12 @@ pub fn trace_passing_evidence_from_attempts_v1(graph: TraceGraph, sidecar: [Trac
     """Requirements whose every verifying spec passed at the current snapshot.
 
     Only observations frozen against `graph.subject.snapshot_id`, with a recorded
-    planned-case identity and an attempt identity, are considered. For each case
-    the latest attempt wins: the later run, then the higher attempt ordinal. A
-    case counts only when that attempt qualifies as Pass (skipped, cached,
-    failed, unfinished and unknown never do). A spec passes when it has at least
-    one observed case and all of them pass; a requirement is evidenced when it
+    planned-case identity are considered. For each case the later run wins,
+    then the higher attempt ordinal. A missing attempt is nonpassing and ranks
+    before any real attempt in that run, but after earlier runs. A case passes
+    only when a real attempt qualifies as Pass (skipped, cached, failed,
+    unfinished, unknown and never started cases do not). A spec passes when it
+    has at least one planned case and all of them pass; a requirement is evidenced when it
     has at least one verifying spec and all of them pass. Specs reached only
     through other relations (acceptance criteria) are not evidenced here.
     """
@@ -84,12 +85,11 @@ pub fn trace_passing_evidence_from_attempts_v1(graph: TraceGraph, sidecar: [Trac
         if obs.snapshot.value != current or not _has_plan_identity(obs.row.planned_case):
             continue
         val found_ordinal = _attempt_ordinal(obs.row.attempt)
-        if found_ordinal.is_none():
-            continue
-        val ordinal = found_ordinal.unwrap().value
+        # -1 is internal ordering only, never an invented attempt identity.
+        val ordinal = if found_ordinal.is_some(): found_ordinal.unwrap().value else: -1
         val path = obs.row.case_key.path.value
         val key = _scope_key(path, obs.row.case_key.name.value)
-        val passed = obs.row.qualification == TestQualification.Pass
+        val passed = found_ordinal.is_some() and obs.row.qualification == TestQualification.Pass
         var replace = true
         if latest.contains_key(key):
             val old = latest[key]

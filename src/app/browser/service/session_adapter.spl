@@ -11,7 +11,13 @@ use std.gc_async_mut.web.browser_session.{BrowserSession}
 use std.gc_async_mut.web.browser_session_loading.*
 use std.gc_async_mut.web.browser_session_runtime.*
 use std.gc_async_mut.web.browser_session_ui_access.{browser_session_win_text_snapshot}
+use std.gc_async_mut.web.browser_session_url.{url_origin}
+use app.browser.page_loader.{browser_load_page_html}
+use app.browser.service.cli_access.{browser_cli_execute}
 use app.browser.service.types.{
+    BROWSER_ENGINE_PURE_SIMPLE,
+    BROWSER_ATTACH_PROFILE_TASK_TAB,
+    BROWSER_RETENTION_USER_OWNED,
     RECEIPT_REJECTED,
     BrowserServiceError,
     BrowserTabState,
@@ -19,7 +25,11 @@ use app.browser.service.types.{
     BrowserActionOutcome,
     browser_service_error
 }
-use app.browser.service.ipc_auth.{BrowserIpcConnection}
+use app.browser.service.ipc_auth.{
+    IPC_TRANSPORT_POSIX_SOCKET,
+    BrowserIpcEndpointPolicy,
+    BrowserIpcConnection
+}
 use app.browser.service.broker.{BrowserServiceBroker}
 
 val _LIVE_SESSION_SURFACE_ID: text = "browser:session"
@@ -153,4 +163,64 @@ impl LiveBrowserSessionAdapter:
             )
         outcome
 
-export LiveBrowserSessionAdapter
+pub fn browser_cli_page_url(args: [text]) -> text:
+    """Value of `--page <url>` / `--page=<url>`, or "" when absent."""
+    var i: i64 = 0
+    while i < args.len():
+        if args[i] == "--page" and i + 1 < args.len():
+            return args[i + 1]
+        if args[i].starts_with("--page="):
+            return args[i].slice(7, args[i].byte_len())
+        i = i + 1
+    ""
+
+pub fn browser_cli_live_page_dispatch(args: [text]) -> Result<text, text>:
+    """Run one read-only semantic command (`tabs`, `tab show`, `find`,
+    `node describe`) against the page named by `--page`, loaded into a real
+    in-process BrowserSession. The session ends with the process, so the grant
+    is observe-only: `act` is denied instead of reporting an action nothing
+    can observe afterwards."""
+    val page_url = browser_cli_page_url(args)
+    val html = browser_load_page_html(page_url)?
+    var broker = BrowserServiceBroker.create(BrowserIpcEndpointPolicy(
+        transport_kind: IPC_TRANSPORT_POSIX_SOCKET,
+        socket_or_pipe_path: "in-process",
+        owner_uid_or_sid: "uid:0",
+        dir_mode_octal: "0700",
+        restrictive_acl: true
+    ))
+    val prof_res = broker.create_profile("cli-page", "CLI page", "part-cli-page", false)
+    if prof_res.is_err():
+        val e = prof_res.unwrap_err()
+        return Err("{e.code}: {e.message}")
+    val origin = url_origin(page_url)
+    var adapter = LiveBrowserSessionAdapter.create()
+    val tab_res = adapter.open_html_tab(
+        broker, "cli-page", BROWSER_ENGINE_PURE_SIMPLE, BROWSER_ATTACH_PROFILE_TASK_TAB,
+        BROWSER_RETENTION_USER_OWNED, page_url, origin, "", html,
+        Count(value: 1280), Count(value: 800), Millis(value: 1000)
+    )
+    if tab_res.is_err():
+        val e = tab_res.unwrap_err()
+        return Err("{e.code}: {e.message}")
+    val tab = tab_res.unwrap()
+    val grant_res = broker.issue_grant(
+        "cli-page", "cli-page", tab.tab_id, [origin], ["semantic"], ["observe"],
+        "local", Millis(value: 90000)
+    )
+    if grant_res.is_err():
+        val e = grant_res.unwrap_err()
+        return Err("{e.code}: {e.message}")
+    val conn = BrowserIpcConnection(
+        connection_id: "cli-page-conn",
+        principal_id: "cli-page",
+        grant_id: grant_res.unwrap().grant_id,
+        peer_uid_or_sid: "uid:0",
+        peer_pid: Count(value: 0),
+        authenticated: true
+    )
+    match browser_cli_execute(broker, conn, args, Millis(value: 1100)):
+        Ok(out): Ok(out)
+        Err(err): Err("{err.code}: {err.message}")
+
+export LiveBrowserSessionAdapter, browser_cli_page_url, browser_cli_live_page_dispatch

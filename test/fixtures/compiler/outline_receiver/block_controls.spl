@@ -23,7 +23,7 @@ impl BlockDefinition for OutlineControlBlockV1:
     fn parse_payload(payload: text, ctx: BlockContext) -> Result<BlockValue, BlockError>:
         Ok(BlockValue.Raw(payload))
     fn treesitter_outline(payload: text, pre_lex: PreLexInfo) -> BlockOutlineInfo:
-        BlockOutlineInfo(kind: "custom-dispatched", identifiers: [payload], external_refs: [], has_structure_kind: true, structure_kind: "control", is_opaque: false)
+        BlockOutlineInfo(kind: "custom-dispatched", identifiers: [payload], external_refs: [], structure_kind: Some("control"), is_opaque: false)
     fn skip_policy() -> BlockSkipPolicy: self.policy
     fn parse_full(payload: text, pre_lex: PreLexInfo, ctx: BlockContext) -> Result<BlockValue, BlockError>:
         self.parse_payload(payload, ctx)
@@ -187,7 +187,7 @@ fn outline_registry_dispatch_controls_v1() -> text:
         builder.register_builtin_block(OutlineControlBlockV1(policy: policy))
         val catalog = builder.build().unwrap()
         var parser = TreeSitter.with_fast_mode_catalog(true, catalog)
-        val block = BlockOutline(kind: "outline_control", payload: "actual-payload", payload_span: lex_span_new(0, 14, 1, 1), span: lex_span_new(0, 14, 1, 1), has_parent_context: false, parent_context: "", has_pre_lex_info: false, pre_lex_info: prelexinfo_empty(), has_outline_info: false, outline_info: BlockOutlineInfo(kind: "", identifiers: [], external_refs: [], has_structure_kind: false, structure_kind: "", is_opaque: true))
+        val block = BlockOutline(kind: "outline_control", payload: "actual-payload", payload_span: lex_span_new(0, 14, 1, 1), span: lex_span_new(0, 14, 1, 1), has_parent_context: false, parent_context: "", has_pre_lex_info: false, pre_lex_info: prelexinfo_empty(), has_outline_info: false, outline_info: BlockOutlineInfo(kind: "", identifiers: [], external_refs: [], structure_kind: None, is_opaque: true))
         val fast = parser.apply_outline_policy(block)
         if not fast.has_outline_info: return "actual custom policy failed to write outline presence"
         match policy:
@@ -195,7 +195,7 @@ fn outline_registry_dispatch_controls_v1() -> text:
                 if not fast.outline_info.is_opaque or fast.outline_info.kind != "outline_control": return "fast skippable policy ignored"
             case _:
                 if fast.outline_info.is_opaque or fast.outline_info.kind != "custom-dispatched": return "custom outline override ignored"
-                if not fast.outline_info.has_structure_kind or fast.outline_info.structure_kind != "control": return "custom outline metadata lost"
+                if (fast.outline_info.structure_kind ?? "") != "control": return "custom outline metadata lost"
                 if fast.outline_info.identifiers.len() != 1 or fast.outline_info.identifiers[0] != "actual-payload": return "custom payload not forwarded"
         parser.fast_mode = false
         val normal = parser.apply_outline_policy(block)
@@ -208,33 +208,33 @@ fn outline_registry_dispatch_controls_v1() -> text:
     # Inspect actual builtin results, rather than comparing source-shaped records.
     val math_handler = MathBlockDef.new()
     val math_outline = math_handler.treesitter_outline("alpha", prelexinfo_empty())
-    if not math_outline.has_structure_kind or math_outline.structure_kind != "expression" or math_outline.is_opaque:
+    if (math_outline.structure_kind ?? "") != "expression" or math_outline.is_opaque:
         return "math builtin outline presence/payload differs"
     if math_outline.identifiers.len() != 1 or math_outline.identifiers[0] != "alpha":
         return "math actual identifier extraction differs"
     val opaque = blockoutlineinfo_opaque("control")
-    if opaque.has_structure_kind or opaque.structure_kind != "" or not opaque.is_opaque:
+    if opaque.structure_kind.is_some() or not opaque.is_opaque:
         return "opaque outline absent metadata differs"
     for keyword in ["m", "loss", "nograd", "sh", "sql", "re", "json", "md"]:
         match block_registry().lookup(keyword):
             case Some(handler):
                 for example in handler.examples():
-                    if example.has_output or example.output != "": return "builtin example absent output differs"
+                    if example.output.is_some(): return "builtin example absent output differs"
             case nil: return "builtin metadata handler missing"
     match block_registry().lookup("sql"):
         case Some(sql_handler):
             val completions = sql_handler.completions("", 0)
             if completions.len() != 6: return "SQL completion count differs"
             val select = completions[0]
-            if select.label != "SELECT" or not select.has_detail or select.detail != "Query data": return "SELECT detail metadata differs"
-            if not select.has_insert_text or select.insert_text != "SELECT ": return "SELECT insertion metadata differs"
-            if not select.has_documentation or select.documentation != "Select columns from a table": return "SELECT documentation differs"
+            if select.label != "SELECT" or (select.detail ?? "") != "Query data": return "SELECT detail metadata differs"
+            if (select.insert_text ?? "") != "SELECT ": return "SELECT insertion metadata differs"
+            if (select.documentation ?? "") != "Select columns from a table": return "SELECT documentation differs"
             val from_item = completions[1]
-            if from_item.label != "FROM" or not from_item.has_detail or from_item.detail != "Specify table": return "FROM detail metadata differs"
-            if not from_item.has_insert_text or from_item.insert_text != "FROM ": return "FROM insertion metadata differs"
-            if from_item.has_documentation or from_item.documentation != "": return "FROM absent documentation differs"
+            if from_item.label != "FROM" or (from_item.detail ?? "") != "Specify table": return "FROM detail metadata differs"
+            if (from_item.insert_text ?? "") != "FROM ": return "FROM insertion metadata differs"
+            if from_item.documentation.is_some(): return "FROM absent documentation differs"
             val insert = completions[3]
-            if not insert.has_insert_text or insert.insert_text != r"INSERT INTO ${1:table} (${2:columns}) VALUES (${3:values})":
+            if (insert.insert_text ?? "") != r"INSERT INTO ${1:table} (${2:columns}) VALUES (${3:values})":
                 return "SQL snippet placeholder payload changed"
         case nil: return "SQL completion handler missing"
     # Existing byte-indexed lexer spans stay byte-indexed.

@@ -1,0 +1,121 @@
+# @req REQ-SSPEC-UNIT
+# T32 CLI qualified-session path -> broker client; per-op core binding (no process-wide leak).
+use std.spec
+use app.debug_broker.protocol_v1.{BrokerStatusV1, broker_reply_v1}
+use app.t32_cli.broker_client.{t32_broker_op_for, t32_broker_request, t32_broker_render, t32_pick_op_core, t32_broker_target, t32_broker_is_open, t32_broker_launch_payload, t32_owner_gate, t32_after_call, t32_broker_launch_render}
+use app.debug_broker.ids.{QualifiedSessionId, DaemonName}
+use app.debug_broker.state.{record_new}
+
+describe "T32 CLI broker client":
+    it "maps status to observe and lifecycle commands to broker ops":
+        expect(t32_broker_op_for(["status"]).unwrap()).to_equal("observe")
+        expect(t32_broker_op_for(["sessions", "close", "lab/t1"]).unwrap()).to_equal("close")
+        expect(t32_broker_op_for(["sessions", "detach", "lab/t1"]).unwrap()).to_equal("detach")
+        expect(t32_broker_op_for(["cmd", "go"]).unwrap()).to_equal("resume")
+        expect(t32_broker_op_for(["cmd", "step"]).unwrap()).to_equal("step")
+
+    it "refuses ops the broker has no verb for instead of faking them":
+        val r = t32_broker_op_for(["cmm", "x.cmm"])
+        expect(r.is_err()).to_equal(true)
+        expect(r.unwrap_err().contains("not supported")).to_equal(true)
+
+    it "builds a request addressed to daemon/sid with the explicit core":
+        val req = t32_broker_request("observe", "lab/t4", 3, "1", 2, "rid-1").unwrap()
+        expect(req.daemon).to_equal("lab")
+        expect(req.sid).to_equal("t4")
+        expect(req.core).to_equal("1")
+        expect(req.incarnation).to_equal(3)
+        expect(req.expected_stop_gen).to_equal(2)
+
+    it "rejects a malformed qualified id":
+        expect(t32_broker_request("observe", "t4", 3, "", 0, "r").is_err()).to_equal(true)
+
+    it "renders ok replies as exit 0 and owner_lost as non-zero":
+        val ok = broker_reply_v1("r", BrokerStatusV1.Ok, "", None, 4, 5, "")
+        expect(t32_broker_render(ok).1).to_equal(0)
+        val lost = broker_reply_v1("r", BrokerStatusV1.OwnerLost, "gone", None, 0, 0, "")
+        expect(t32_broker_render(lost).1).to_equal(1)
+        expect(t32_broker_render(lost).0.contains("gone")).to_equal(true)
+
+    it "picks the explicit core per op and prefers it over the ambient one":
+        expect(t32_pick_op_core("1", "0")).to_equal("1")
+        expect(t32_pick_op_core("", "0")).to_equal("0")
+        expect(t32_pick_op_core("", "")).to_equal("")
+
+    it "targets a qualified positional id when --session is absent":
+        expect(t32_broker_target(["sessions", "close", "lab/t1"], "", "").unwrap()).to_equal("lab/t1")
+        expect(t32_broker_target(["sessions", "detach", "lab/t1"], "", "lab").unwrap()).to_equal("lab/t1")
+
+    it "accepts a positional id that agrees with --session":
+        expect(t32_broker_target(["sessions", "close", "lab/t1"], "lab/t1", "").unwrap()).to_equal("lab/t1")
+        expect(t32_broker_target(["sessions", "close", "t1"], "lab/t1", "").unwrap()).to_equal("lab/t1")
+
+    it "rejects a positional id that differs from --session":
+        val r = t32_broker_target(["sessions", "close", "lab/t2"], "lab/t1", "")
+        expect(r.is_err()).to_equal(true)
+        expect(r.unwrap_err().contains("mismatch")).to_equal(true)
+        expect(t32_broker_target(["sessions", "detach", "t2"], "lab/t1", "").is_err()).to_equal(true)
+
+    it "rejects --daemon that differs from a qualified positional id":
+        val r = t32_broker_target(["sessions", "close", "lab/t1"], "", "other")
+        expect(r.is_err()).to_equal(true)
+        expect(r.unwrap_err().contains("daemon mismatch")).to_equal(true)
+
+    it "keeps --session alone as the target and non-broker commands off the broker":
+        expect(t32_broker_target(["sessions", "close"], "lab/t1", "").unwrap()).to_equal("lab/t1")
+        expect(t32_broker_target(["status"], "lab/t1", "").unwrap()).to_equal("lab/t1")
+        expect(t32_broker_target(["sessions", "close", "s1"], "", "").unwrap()).to_equal("")
+
+describe "T32 CLI broker owner routing (P0-2) and owner loss (P1-5)":
+    it "routes sessions open to the broker only when a daemon is selected":
+        expect(t32_broker_is_open(["sessions", "open", "h", "20000", "T32", "ARM"], "lab")).to_equal(true)
+        expect(t32_broker_is_open(["sessions", "open", "h", "20000", "T32", "ARM"], "")).to_equal(false)
+        expect(t32_broker_is_open(["sessions", "close", "lab/t1"], "lab")).to_equal(false)
+
+    it "builds the launch payload from host port name arch":
+        expect(t32_broker_launch_payload(["sessions", "open", "h", "20000", "T32", "ARM"]).unwrap()).to_equal("h 20000 T32 ARM")
+        expect(t32_broker_launch_payload(["sessions", "open", "h"]).is_err()).to_equal(true)
+
+    it "reports owner_lost at once when no owner holds the daemon lock":
+        val r = t32_owner_gate("lab", false, 3)
+        expect(r.is_err()).to_equal(true)
+        val shown = t32_broker_render(r.unwrap_err())
+        expect(shown.0.contains("status=owner_lost")).to_equal(true)
+        expect(shown.0.contains("incarnation 3")).to_equal(true)
+        expect(shown.1).to_equal(1)
+
+    it "reports owner_lost when no incarnation was ever published":
+        val r = t32_owner_gate("lab", true, 0)
+        expect(t32_broker_render(r.unwrap_err()).0.contains("status=owner_lost")).to_equal(true)
+
+    it "admits a live owner with its incarnation":
+        expect(t32_owner_gate("lab", true, 4).unwrap()).to_equal(4)
+
+    it "turns a deadline miss into owner_lost once the owner is gone or replaced":
+        val miss = broker_reply_v1("r", BrokerStatusV1.Error, "no reply within deadline", None, 0, 0, "")
+        expect(t32_broker_render(t32_after_call(miss, "lab", 2, false, 2)).0.contains("status=owner_lost")).to_equal(true)
+        expect(t32_broker_render(t32_after_call(miss, "lab", 2, true, 3)).0.contains("status=owner_lost")).to_equal(true)
+        expect(t32_broker_render(t32_after_call(miss, "lab", 2, true, 2)).0.contains("status=error")).to_equal(true)
+
+    it "keeps outcome_unknown for a lost go/step ack even when the owner died":
+        val lost_ack = broker_reply_v1("r", BrokerStatusV1.OutcomeUnknown, "no reply within deadline; request may have been applied", None, 0, 0, "")
+        val shown = t32_broker_render(t32_after_call(lost_ack, "lab", 2, false, 2)).0
+        expect(shown.contains("status=outcome_unknown")).to_equal(true)
+        expect(shown.contains("do not resend")).to_equal(true)
+
+    it "renders a launch reply as the qualified session id":
+        val bad = broker_reply_v1("r", BrokerStatusV1.Error, "launch: no host", None, 0, 0, "")
+        val shown = t32_broker_launch_render(bad)
+        expect(shown.1).to_equal(1)
+        expect(shown.0.contains("no host")).to_equal(true)
+
+describe "t32 broker client probe_disconnected":
+    it "renders probe_disconnected distinctly from owner_lost with a Next: reattach hint, non-zero exit":
+        val id = QualifiedSessionId(daemon: DaemonName(value: "lab"), sid: "t1", incarnation: 1)
+        val rec = record_new(id, "t32", 1)
+        val r = broker_reply_v1("r", BrokerStatusV1.ProbeDisconnected, "probe disconnected", Some(rec), 0, 0, "")
+        val shown = t32_broker_render(r)
+        expect(shown.1).to_equal(1)
+        expect(shown.0.contains("status=probe_disconnected")).to_equal(true)
+        expect(shown.0.contains("owner_lost")).to_equal(false)
+        expect(shown.0.contains("Next: simple t32 --session lab/t1 status")).to_equal(true)

@@ -16,6 +16,7 @@ use compiler.common.assurance.representation_manifest_v1.{RepresentationDeclarat
 use compiler.hir.hir_definitions.{HirFunction, HirClass, HirStruct, HirEnum, HirBitfield, HirTrait, HirImpl, HirConst, HirStaticAssert, HirAopAdvice, HirDiBinding, HirArchRule, HirMockDecl}
 use compiler.hir.hir_symbol_table_methods.*
 use std.string_core.{char_code}
+use std.nogc_sync_mut.io.process_ops.{eprint}
 
 # ============================================================================
 # HIR Module Structure
@@ -311,6 +312,17 @@ fn qualified_symbol_key(module_name: text, member_name: text) -> text:
 fn qualified_type_key(module_name: text, member_name: text) -> text:
     _hir_symbol_owner_module(module_name) + "#" + member_name
 
+# `define_with_binding` / `pop_scope` recover an absent or out-of-range
+# `current_scope` to the root. In a correct execution that never fires, so
+# when it does the first occurrence per process is said once on stderr
+# instead of silently re-homing symbols into scope 0.
+var _hir_scope_root_fallback_noted_v1: bool = false
+
+fn _note_hir_scope_root_fallback_v1(site: text, scope_id: i64):
+    if not _hir_scope_root_fallback_noted_v1:
+        _hir_scope_root_fallback_noted_v1 = true
+        eprint("[hir-scope] {site}: current scope {scope_id} is absent from the symbol table; recovered to the root scope (noted once per process)\n")
+
 class SymbolTable:
     """Symbol table for name resolution."""
     symbols: Dict<i64, HirSymbol>
@@ -477,6 +489,7 @@ impl SymbolTable:
         # the scope a flat/bootstrap symbol table is supposed to be in anyway.
         # doc/08_tracking/bug/stage3_symboltable_lookup_ud2_field_access_nil_receiver_2026-08-06.md
         if self.current_scope.id < 0 or self.current_scope.id >= self.next_scope_id or not self.scopes.has(self.current_scope.id):
+            _note_hir_scope_root_fallback_v1("define_with_binding", self.current_scope.id)
             self.current_scope = ScopeId(id: 0)
 
         # A lexical spelling is only a binding, never a type identity.  Two
@@ -702,6 +715,7 @@ impl SymbolTable:
         # receiver"); there is no parent to walk to in that state, so reset
         # to the root scope.
         if self.current_scope.id < 0 or self.current_scope.id >= self.next_scope_id or not self.scopes.has(self.current_scope.id):
+            _note_hir_scope_root_fallback_v1("pop_scope", self.current_scope.id)
             self.current_scope = ScopeId(id: 0)
             return
         val scope = self.scopes[self.current_scope.id]

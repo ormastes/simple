@@ -321,6 +321,10 @@ Traps:
   session-owned boxes; `rt_enum_release_fresh` refuses that case). Example:
   `module_surface_root_carrier_free` in
   `src/compiler/20.hir/hir_lowering/module_surface_registry.spl`.
+- Free a box's payload only after `rt_enum_box_free` returned exactly 1. With
+  no session and a paused scope the C runtime interns the box and the free is
+  refused (0); the box then outlives the loop and still points at its payload.
+  The bootstrap weak stub returns 3, so test `== 1`, not `!= 0`.
 
 Still open: symbol-table replicas (about 6 MiB per module) and
 `struct_prescan` (+2.8 GiB). Record:

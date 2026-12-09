@@ -25,15 +25,17 @@ pub struct SessionRecordV1:
     output_cursor: i64
     last_observed_at: i64
     core: text
+    exit_code: i64
 
+# exit_code is -1 until the target has exited (then its real exit status; 128+N for a signal death).
 pub fn record_new(id: QualifiedSessionId, backend: text, now: i64) -> SessionRecordV1:
-    SessionRecordV1(id: id, backend: backend, target: TargetStateV1.Launching, session: SessionStateV1.Attached, stop_generation: 0, output_cursor: 0, last_observed_at: now, core: "")
+    SessionRecordV1(id: id, backend: backend, target: TargetStateV1.Launching, session: SessionStateV1.Attached, stop_generation: 0, output_cursor: 0, last_observed_at: now, core: "", exit_code: -1)
 
 fn with_target(r: SessionRecordV1, t: TargetStateV1, stop_gen: i64, now: i64) -> SessionRecordV1:
-    SessionRecordV1(id: r.id, backend: r.backend, target: t, session: r.session, stop_generation: stop_gen, output_cursor: r.output_cursor, last_observed_at: now, core: r.core)
+    SessionRecordV1(id: r.id, backend: r.backend, target: t, session: r.session, stop_generation: stop_gen, output_cursor: r.output_cursor, last_observed_at: now, core: r.core, exit_code: r.exit_code)
 
 fn with_session(r: SessionRecordV1, s: SessionStateV1, now: i64) -> SessionRecordV1:
-    SessionRecordV1(id: r.id, backend: r.backend, target: r.target, session: s, stop_generation: r.stop_generation, output_cursor: r.output_cursor, last_observed_at: now, core: r.core)
+    SessionRecordV1(id: r.id, backend: r.backend, target: r.target, session: s, stop_generation: r.stop_generation, output_cursor: r.output_cursor, last_observed_at: now, core: r.core, exit_code: r.exit_code)
 
 pub fn record_on_stop(r: SessionRecordV1, now: i64) -> SessionRecordV1:
     with_target(r, TargetStateV1.Stopped, r.stop_generation + 1, now)
@@ -43,6 +45,13 @@ pub fn record_on_resume(r: SessionRecordV1, now: i64) -> SessionRecordV1:
 
 pub fn record_on_exit(r: SessionRecordV1, now: i64) -> SessionRecordV1:
     with_target(r, TargetStateV1.Exited, r.stop_generation, now)
+
+pub fn record_on_exit_code(r: SessionRecordV1, code: i64, now: i64) -> SessionRecordV1:
+    val e = with_target(r, TargetStateV1.Exited, r.stop_generation, now)
+    SessionRecordV1(id: e.id, backend: e.backend, target: e.target, session: e.session, stop_generation: e.stop_generation, output_cursor: e.output_cursor, last_observed_at: now, core: e.core, exit_code: code)
+
+pub fn record_with_cursor(r: SessionRecordV1, cursor: i64) -> SessionRecordV1:
+    SessionRecordV1(id: r.id, backend: r.backend, target: r.target, session: r.session, stop_generation: r.stop_generation, output_cursor: cursor, last_observed_at: r.last_observed_at, core: r.core, exit_code: r.exit_code)
 
 pub fn record_on_owner_restart(r: SessionRecordV1, now: i64) -> SessionRecordV1:
     with_session(r, SessionStateV1.Lost, now)
@@ -100,6 +109,7 @@ pub fn record_encode(r: SessionRecordV1) -> {text: text}:
         "output_cursor": "{r.output_cursor}",
         "last_observed_at": "{r.last_observed_at}",
         "core": r.core,
+        "exit_code": "{r.exit_code}",
     }
 
 fn field(f: {text: text}, key: text) -> Result<text, text>:
@@ -125,9 +135,16 @@ fn int_field(f: {text: text}, key: text) -> Result<i64, text>:
         return Err("field '{key}' is not an integer: '{raw}'")
     Ok(raw.to_int() ?? 0)
 
+fn exit_of(f: {text: text}) -> i64:
+    if not f.contains_key("exit_code"):
+        return -1
+    match int_field(f, "exit_code"):
+        case Ok(v): v
+        case Err(_): -1
+
 pub fn record_decode(f: {text: text}) -> Result<SessionRecordV1, text>:
     val qid = qualified_id_parse(field(f, "id")?)?
     val id = qualified_id_with_incarnation(qid, int_field(f, "incarnation")?)
     val target = target_parse(field(f, "target")?)?
     val session = session_parse(field(f, "session")?)?
-    Ok(SessionRecordV1(id: id, backend: field(f, "backend")?, target: target, session: session, stop_generation: int_field(f, "stop_generation")?, output_cursor: int_field(f, "output_cursor")?, last_observed_at: int_field(f, "last_observed_at")?, core: field(f, "core")?))
+    Ok(SessionRecordV1(id: id, backend: field(f, "backend")?, target: target, session: session, stop_generation: int_field(f, "stop_generation")?, output_cursor: int_field(f, "output_cursor")?, last_observed_at: int_field(f, "last_observed_at")?, core: field(f, "core")?, exit_code: exit_of(f)))

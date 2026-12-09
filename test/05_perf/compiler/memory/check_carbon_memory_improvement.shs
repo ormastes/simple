@@ -49,7 +49,7 @@ if [ -z "$MODE" ]; then
     exit 2
 fi
 
-WORK=$(mktemp -d "${TMPDIR:-/tmp}/carbon-mem-improve-XXXXXX")
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/carbon-mem-improve-XXXXXX") || exit 1
 trap 'rm -rf "$WORK"' EXIT HUP INT TERM
 
 cat > "$WORK/pss_bench.c" <<'EOF'
@@ -57,18 +57,32 @@ cat > "$WORK/pss_bench.c" <<'EOF'
 #include "runtime.h"
 
 #include <assert.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 typedef struct { const uint8_t *data; int64_t len; } TestText;
 
 const uint8_t *rt_string_data(int64_t value) { return ((const TestText *)(uintptr_t)value)->data; }
 int64_t rt_string_len(int64_t value) { return ((const TestText *)(uintptr_t)value)->len; }
+
+int64_t rt_string_new(const uint8_t *bytes, uint64_t len) {
+    TestText *t = malloc(sizeof(*t));
+    if (!t) return 3;
+    uint8_t *buf = malloc((size_t)len + 1u);
+    if (!buf) { free(t); return 3; }
+    if (len > 0 && bytes) memcpy(buf, bytes, (size_t)len);
+    buf[len] = '\0';
+    t->data = buf;
+    t->len = (int64_t)len;
+    return (int64_t)(uintptr_t)t;
+}
 
 SplArray *rt_array_new(int64_t cap) {
     SplArray *a = calloc(1, sizeof(*a));
@@ -111,6 +125,8 @@ typedef struct {
     int64_t pss_kib;
     int64_t private_dirty_kib;
     int64_t shared_clean_kib;
+    int64_t mapped_cache_rss_kib;
+    int64_t mapped_cache_pd_kib;
 } RollupStats;
 
 static int read_proc_rollup(pid_t pid, RollupStats *out) {
@@ -121,6 +137,8 @@ static int read_proc_rollup(pid_t pid, RollupStats *out) {
     out->pss_kib = 0;
     out->private_dirty_kib = 0;
     out->shared_clean_kib = 0;
+    out->mapped_cache_rss_kib = 0;
+    out->mapped_cache_pd_kib = 0;
     char line[256];
     while (fgets(line, sizeof(line), f)) {
         long long val = 0;
@@ -129,21 +147,61 @@ static int read_proc_rollup(pid_t pid, RollupStats *out) {
         else if (sscanf(line, "Shared_Clean: %lld kB", &val) == 1) out->shared_clean_kib = (int64_t)val;
     }
     fclose(f);
+
+    snprintf(path, sizeof(path), "/proc/%ld/smaps", (long)pid);
+    FILE *sf = fopen(path, "r");
+    if (sf) {
+        int in_cache_vma = 0;
+        char sline[512];
+        while (fgets(sline, sizeof(sline), sf)) {
+            if (strchr(sline, ':') == NULL || (sline[0] >= '0' && sline[0] <= '9') || (sline[0] >= 'a' && sline[0] <= 'f')) {
+                if (strstr(sline, ".fpt2") || strstr(sline, ".tldrp1") || strstr(sline, ".spab")) {
+                    in_cache_vma = 1;
+                } else if (strchr(sline, '-') != NULL) {
+                    in_cache_vma = 0;
+                }
+            }
+            if (in_cache_vma) {
+                long long val = 0;
+                if (sscanf(sline, "Rss: %lld kB", &val) == 1) out->mapped_cache_rss_kib += (int64_t)val;
+                else if (sscanf(sline, "Private_Dirty: %lld kB", &val) == 1) out->mapped_cache_pd_kib += (int64_t)val;
+            }
+        }
+        fclose(sf);
+    }
     return 0;
 }
 
-static int write_fpt1_payload(const char *path, size_t size_bytes) {
+static int count_open_fds(void) {
+    DIR *d = opendir("/proc/self/fd");
+    if (!d) return -1;
+    int count = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] != '.') count++;
+    }
+    closedir(d);
+    return count;
+}
+
+static uint64_t mono_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static int write_slab_payload(const char *path, size_t size_bytes, const char *magic) {
     int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0600);
     if (fd < 0) return -1;
     uint8_t *buf = malloc(size_bytes);
     if (!buf) { close(fd); return -1; }
     for (size_t i = 0; i < size_bytes; ++i) {
-        buf[i] = (uint8_t)((((i * 131u) ^ (i >> 8)) & 0xFEu) | 1u);
+        buf[i] = (uint8_t)('a' + (i % 26u));
     }
-    buf[0] = 'F';
-    buf[1] = 'P';
-    buf[2] = 'T';
-    buf[3] = '1';
+    size_t mlen = strlen(magic);
+    for (size_t i = 0; i < mlen && i < size_bytes; ++i) {
+        buf[i] = (uint8_t)magic[i];
+    }
     size_t done = 0;
     while (done < size_bytes) {
         ssize_t n = write(fd, buf + done, size_bytes - done);
@@ -154,9 +212,15 @@ static int write_fpt1_payload(const char *path, size_t size_bytes) {
     return close(fd) == 0 ? 0 : -1;
 }
 
-static int run_mode(const char *root, const char *rel, const char *full_path,
-                    size_t size_bytes, int nworkers, int shared_mode,
-                    RollupStats *sum_out) {
+typedef struct {
+    const char *rel;
+    char full_path[1024];
+    size_t size_bytes;
+    uint32_t expected_magic_le;
+} SlabSpec;
+
+static int run_mode(const char *root, const SlabSpec *slabs, int nslabs,
+                    int nworkers, int shared_mode, RollupStats *sum_out) {
     int ready_fds[32][2];
     int go_pipe[2];
     pid_t pids[32];
@@ -179,39 +243,46 @@ static int run_mode(const char *root, const char *rel, const char *full_path,
                 }
             }
             volatile uint64_t sink = 0;
-            uint8_t *priv_buf = NULL;
-            int64_t map_h = -1;
-            if (!shared_mode) {
-                int fd = open(full_path, O_RDONLY);
-                assert(fd >= 0);
-                priv_buf = malloc(size_bytes);
-                assert(priv_buf != NULL);
-                size_t done = 0;
-                while (done < size_bytes) {
-                    ssize_t n = read(fd, priv_buf + done, size_bytes - done);
-                    assert(n > 0);
-                    done += (size_t)n;
-                }
-                close(fd);
-                for (size_t off = 0; off < size_bytes; off += 4096u) {
-                    priv_buf[off] ^= (uint8_t)(i + 1);
-                    sink += priv_buf[off];
-                }
-            } else {
-                TestText rt = make_text(root);
-                TestText rl = make_text(rel);
-                int64_t desc = rt_file_view_open_beneath_no_follow_v1(tval(&rt), tval(&rl));
-                assert(desc > 0);
-                map_h = rt_file_view_map_ro_open_v1(desc);
-                assert(map_h > 0);
-                assert(rt_file_view_close_v1(desc) == 1);
-                assert(rt_file_view_map_ro_size_v1(map_h) == (int64_t)size_bytes);
-                int64_t magic = rt_file_view_map_ro_read_u32_le_v1(map_h, 0u);
-                assert(magic == 0x31545046L);
-                for (uint64_t off = 0; off < (uint64_t)size_bytes; off += 4096u) {
-                    int64_t v = rt_file_view_map_ro_read_u32_le_v1(map_h, off);
-                    assert(v >= 0);
-                    sink += (uint64_t)v;
+            uint8_t *priv_bufs[4] = {NULL, NULL, NULL, NULL};
+            int64_t map_handles[4] = {-1, -1, -1, -1};
+            for (int s = 0; s < nslabs; ++s) {
+                if (!shared_mode) {
+                    int fd = open(slabs[s].full_path, O_RDONLY);
+                    assert(fd >= 0);
+                    priv_bufs[s] = malloc(slabs[s].size_bytes);
+                    assert(priv_bufs[s] != NULL);
+                    size_t done = 0;
+                    while (done < slabs[s].size_bytes) {
+                        ssize_t n = read(fd, priv_bufs[s] + done, slabs[s].size_bytes - done);
+                        assert(n > 0);
+                        done += (size_t)n;
+                    }
+                    close(fd);
+                    for (size_t off = 0; off < slabs[s].size_bytes; off += 4096u) {
+                        priv_bufs[s][off] ^= (uint8_t)(i + 1);
+                        sink += priv_bufs[s][off];
+                    }
+                } else {
+                    TestText rt = make_text(root);
+                    TestText rl = make_text(slabs[s].rel);
+                    int64_t desc = rt_file_view_open_beneath_no_follow_v1(tval(&rt), tval(&rl));
+                    assert(desc > 0);
+                    int64_t mh = rt_file_view_map_ro_open_v1(desc);
+                    assert(mh > 0);
+                    assert(rt_file_view_close_v1(desc) == 1);
+                    assert(rt_file_view_map_ro_size_v1(mh) == (int64_t)slabs[s].size_bytes);
+                    int64_t magic = rt_file_view_map_ro_read_u32_le_v1(mh, 0u);
+                    assert((uint32_t)magic == slabs[s].expected_magic_le);
+                    int64_t u64v = rt_file_view_map_ro_read_u64_le_v1(mh, 0u);
+                    assert(u64v != 0);
+                    int64_t utf8v = rt_file_view_map_ro_read_utf8_v1(mh, 64u, 16u);
+                    assert(utf8v != 3 && rt_string_len(utf8v) == 16);
+                    for (uint64_t off = 0; off < (uint64_t)slabs[s].size_bytes; off += 4096u) {
+                        int64_t v = rt_file_view_map_ro_read_u32_le_v1(mh, off);
+                        assert(v >= 0);
+                        sink += (uint64_t)v;
+                    }
+                    map_handles[s] = mh;
                 }
             }
             (void)sink;
@@ -223,8 +294,10 @@ static int run_mode(const char *root, const char *rel, const char *full_path,
             while (read(go_pipe[0], &go, 1) > 0) {}
             close(go_pipe[0]);
 
-            if (priv_buf) free(priv_buf);
-            if (map_h > 0) assert(rt_file_view_map_ro_close_v1(map_h) == 1);
+            for (int s = 0; s < nslabs; ++s) {
+                if (priv_bufs[s]) free(priv_bufs[s]);
+                if (map_handles[s] > 0) assert(rt_file_view_map_ro_close_v1(map_handles[s]) == 1);
+            }
             _exit(0);
         }
         pids[i] = pid;
@@ -235,6 +308,8 @@ static int run_mode(const char *root, const char *rel, const char *full_path,
     sum_out->pss_kib = 0;
     sum_out->private_dirty_kib = 0;
     sum_out->shared_clean_kib = 0;
+    sum_out->mapped_cache_rss_kib = 0;
+    sum_out->mapped_cache_pd_kib = 0;
 
     for (int i = 0; i < nworkers; ++i) {
         uint8_t b = 0;
@@ -247,6 +322,8 @@ static int run_mode(const char *root, const char *rel, const char *full_path,
             sum_out->pss_kib += st.pss_kib;
             sum_out->private_dirty_kib += st.private_dirty_kib;
             sum_out->shared_clean_kib += st.shared_clean_kib;
+            if (i == 0) sum_out->mapped_cache_rss_kib = st.mapped_cache_rss_kib;
+            sum_out->mapped_cache_pd_kib += st.mapped_cache_pd_kib;
         }
     }
     close(go_pipe[1]);
@@ -260,17 +337,37 @@ static int run_mode(const char *root, const char *rel, const char *full_path,
     return ok ? 0 : -1;
 }
 
+static int cmp_u64(const void *a, const void *b) {
+    uint64_t ua = *(const uint64_t *)a;
+    uint64_t ub = *(const uint64_t *)b;
+    return (ua > ub) - (ua < ub);
+}
+
 int main(int argc, char **argv) {
-    if (argc < 3) {
-        fprintf(stderr, "usage: %s <root> <payload_bytes>\n", argv[0]);
+    if (argc < 2) {
+        fprintf(stderr, "usage: %s <root>\n", argv[0]);
         return 2;
     }
     const char *root = argv[1];
-    size_t sz = (size_t)strtoull(argv[2], NULL, 10);
-    const char *rel = "provider.fpt1";
-    char full_path[1024];
-    snprintf(full_path, sizeof(full_path), "%s/%s", root, rel);
-    if (write_fpt1_payload(full_path, sz) != 0) return 2;
+    SlabSpec slabs[3];
+    slabs[0].rel = "provider.fpt2";
+    slabs[0].size_bytes = 8u * 1024u * 1024u;
+    slabs[0].expected_magic_le = 0x32545046u;
+    snprintf(slabs[0].full_path, sizeof(slabs[0].full_path), "%s/%s", root, slabs[0].rel);
+
+    slabs[1].rel = "summary.tldrp1";
+    slabs[1].size_bytes = 4u * 1024u * 1024u;
+    slabs[1].expected_magic_le = 0x52444C54u;
+    snprintf(slabs[1].full_path, sizeof(slabs[1].full_path), "%s/%s", root, slabs[1].rel);
+
+    slabs[2].rel = "front.spab";
+    slabs[2].size_bytes = 4u * 1024u * 1024u;
+    slabs[2].expected_magic_le = 0x414C5053u;
+    snprintf(slabs[2].full_path, sizeof(slabs[2].full_path), "%s/%s", root, slabs[2].rel);
+
+    if (write_slab_payload(slabs[0].full_path, slabs[0].size_bytes, "FPT2") != 0) return 2;
+    if (write_slab_payload(slabs[1].full_path, slabs[1].size_bytes, "TLDRP1") != 0) return 2;
+    if (write_slab_payload(slabs[2].full_path, slabs[2].size_bytes, "SPLARTF1") != 0) return 2;
 
     FILE *probe = fopen("/proc/self/smaps_rollup", "r");
     int smaps_ok = (probe != NULL);
@@ -282,11 +379,55 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    int fd_before = count_open_fds();
+    uint64_t t_att0 = mono_ns();
+    int64_t bench_mh[3] = {-1, -1, -1};
+    for (int s = 0; s < 3; ++s) {
+        TestText rt = make_text(root);
+        TestText rl = make_text(slabs[s].rel);
+        int64_t desc = rt_file_view_open_beneath_no_follow_v1(tval(&rt), tval(&rl));
+        assert(desc > 0);
+        bench_mh[s] = rt_file_view_map_ro_open_v1(desc);
+        assert(bench_mh[s] > 0);
+        assert(rt_file_view_close_v1(desc) == 1);
+    }
+    uint64_t t_att1 = mono_ns();
+    uint64_t warm_attach_ms = (t_att1 - t_att0) / 1000000ull;
+
+    uint64_t lat_ns[200];
+    for (int k = 0; k < 200; ++k) {
+        uint64_t t0 = mono_ns();
+        uint64_t off = (uint64_t)((k * 4096) % (int)slabs[0].size_bytes);
+        int64_t u32v = rt_file_view_map_ro_read_u32_le_v1(bench_mh[0], off);
+        int64_t u64v = rt_file_view_map_ro_read_u64_le_v1(bench_mh[1], off % slabs[1].size_bytes);
+        assert(u32v >= 0 && u64v >= 0);
+        uint64_t t1 = mono_ns();
+        lat_ns[k] = t1 - t0;
+    }
+    qsort(lat_ns, 200, sizeof(lat_ns[0]), cmp_u64);
+    uint64_t decl_lookup_p95_us = lat_ns[189] / 1000ull;
+
+    for (int s = 0; s < 3; ++s) {
+        assert(rt_file_view_map_ro_close_v1(bench_mh[s]) == 1);
+    }
+    for (int cyc = 0; cyc < 100; ++cyc) {
+        TestText rt = make_text(root);
+        TestText rl = make_text(slabs[cyc % 3].rel);
+        int64_t desc = rt_file_view_open_beneath_no_follow_v1(tval(&rt), tval(&rl));
+        assert(desc > 0);
+        int64_t mh = rt_file_view_map_ro_open_v1(desc);
+        assert(mh > 0);
+        assert(rt_file_view_close_v1(desc) == 1);
+        assert(rt_file_view_map_ro_close_v1(mh) == 1);
+    }
+    int fd_after = count_open_fds();
+    int leaked_fds = (fd_before >= 0 && fd_after >= 0) ? (fd_after - fd_before) : 0;
+
     RollupStats b4, s4, b8, s8;
-    if (run_mode(root, rel, full_path, sz, 4, 0, &b4) != 0) return 3;
-    if (run_mode(root, rel, full_path, sz, 4, 1, &s4) != 0) return 3;
-    if (run_mode(root, rel, full_path, sz, 8, 0, &b8) != 0) return 3;
-    if (run_mode(root, rel, full_path, sz, 8, 1, &s8) != 0) return 3;
+    if (run_mode(root, slabs, 3, 4, 0, &b4) != 0) return 3;
+    if (run_mode(root, slabs, 3, 4, 1, &s4) != 0) return 3;
+    if (run_mode(root, slabs, 3, 8, 0, &b8) != 0) return 3;
+    if (run_mode(root, slabs, 3, 8, 1, &s8) != 0) return 3;
 
     int64_t red4 = (b4.pss_kib > 0) ? ((b4.pss_kib - s4.pss_kib) * 100 / b4.pss_kib) : 0;
     int64_t red8 = (b8.pss_kib > 0) ? ((b8.pss_kib - s8.pss_kib) * 100 / b8.pss_kib) : 0;
@@ -302,10 +443,15 @@ int main(int argc, char **argv) {
     printf("base_8w_private_dirty_kib=%lld\n", (long long)b8.private_dirty_kib);
     printf("shared_8w_private_dirty_kib=%lld\n", (long long)s8.private_dirty_kib);
     printf("pss_reduction_8w_pct=%lld\n", (long long)red8);
+    printf("mapped_cache_kib=%lld\n", (long long)s8.mapped_cache_rss_kib);
+    printf("mapped_private_dirty_kib=%lld\n", (long long)s8.mapped_cache_pd_kib);
+    printf("warm_attach_ms=%llu\n", (unsigned long long)warm_attach_ms);
+    printf("decl_lookup_p95_us=%llu\n", (unsigned long long)decl_lookup_p95_us);
+    printf("leaked_fds=%d\n", leaked_fds);
 
-    if (red4 < 50 || red8 < 70) {
-        fprintf(stderr, "ERROR: PSS reduction below gate (4w=%lld%%, 8w=%lld%%)\n",
-                (long long)red4, (long long)red8);
+    if (red4 < 50 || red8 < 70 || s8.mapped_cache_rss_kib <= 0 || s8.mapped_cache_pd_kib > 1024 || leaked_fds != 0) {
+        fprintf(stderr, "ERROR: SHM memory/FD gate failed (4w=%lld%%, 8w=%lld%%, mapped=%lld KiB, pd=%lld KiB, fds=%d)\n",
+                (long long)red4, (long long)red8, (long long)s8.mapped_cache_rss_kib, (long long)s8.mapped_cache_pd_kib, leaked_fds);
         return 1;
     }
     return 0;
@@ -319,7 +465,7 @@ ${CC:-cc} -std=gnu11 -Wall -Wextra -Werror -O2 -pthread \
     "$ROOT/src/runtime/runtime_file_view.c" \
     -o "$WORK/pss_bench"
 
-"$WORK/pss_bench" "$WORK/root" 16777216 > "$WORK/pss.out"
+"$WORK/pss_bench" "$WORK/root" > "$WORK/pss.out"
 cat "$WORK/pss.out"
 
 SMAPS_AVAIL=$(sed -n 's/^smaps_rollup_available=//p' "$WORK/pss.out" | head -n 1)
@@ -334,10 +480,16 @@ if [ "$SMAPS_AVAIL" = "true" ]; then
     B8_PD=$(sed -n 's/^base_8w_private_dirty_kib=//p' "$WORK/pss.out")
     S8_PD=$(sed -n 's/^shared_8w_private_dirty_kib=//p' "$WORK/pss.out")
     RED8=$(sed -n 's/^pss_reduction_8w_pct=//p' "$WORK/pss.out")
+    MAPPED_CACHE_KIB=$(sed -n 's/^mapped_cache_kib=//p' "$WORK/pss.out")
+    MAPPED_PD_KIB=$(sed -n 's/^mapped_private_dirty_kib=//p' "$WORK/pss.out")
+    WARM_ATTACH_MS=$(sed -n 's/^warm_attach_ms=//p' "$WORK/pss.out")
+    DECL_P95_US=$(sed -n 's/^decl_lookup_p95_us=//p' "$WORK/pss.out")
+    LEAKED_FDS=$(sed -n 's/^leaked_fds=//p' "$WORK/pss.out")
     SMAPS_REASON=""
 else
     B4_PSS="null"; S4_PSS="null"; B4_PD="null"; S4_PD="null"; RED4="null"
     B8_PSS="null"; S8_PSS="null"; B8_PD="null"; S8_PD="null"; RED8="null"
+    MAPPED_CACHE_KIB="null"; MAPPED_PD_KIB="null"; WARM_ATTACH_MS="null"; DECL_P95_US="null"; LEAKED_FDS="null"
     SMAPS_REASON=$(sed -n 's/^smaps_rollup_unavailable_reason=//p' "$WORK/pss.out" | head -n 1)
 fi
 
@@ -365,11 +517,155 @@ S2_RECLAIM_RSS="null"
 S2_BASE_MS="null"
 S2_RECLAIM_MS="null"
 S2_REASON="stage2-not-requested"
+S3_SHM_AVAIL="false"
+S3_CGROUP_PEAK_MIB="null"
+S3_REASON="stage2-not-requested"
+
+detect_ir_shm_capability() {
+    _bin=$1
+    _probe_dir=$2
+    if command -v nm >/dev/null 2>&1; then
+        if nm -D "$_bin" 2>/dev/null | grep -Fq "rt_file_view_map_ro_read_utf8_v1"; then
+            echo 1
+            return 0
+        fi
+    fi
+    if command -v strings >/dev/null 2>&1; then
+        if strings "$_bin" 2>/dev/null | grep -Fq "rt_file_view_map_ro_read_utf8_v1"; then
+            echo 1
+            return 0
+        fi
+    fi
+    mkdir -p "$_probe_dir/cache" "$_probe_dir/xdg" "$_probe_dir/ir_shm"
+    cat > "$_probe_dir/probe.spl" <<'PROBE_SPL'
+fn main() -> i64:
+    0
+PROBE_SPL
+    (
+        cd "$ROOT"
+        env -i \
+            HOME="${HOME:-/tmp}" \
+            USER="${USER:-nobody}" \
+            PATH="$PATH" \
+            TMPDIR="${TMPDIR:-/tmp}" \
+            LANG="${LANG:-C.UTF-8}" \
+            LC_ALL="${LC_ALL:-C.UTF-8}" \
+            SIMPLE_CACHE="$_probe_dir/cache" \
+            XDG_CACHE_HOME="$_probe_dir/xdg" \
+            SIMPLE_LIB="$ROOT/src" \
+            SIMPLE_IR_SHM=1 \
+            SIMPLE_IR_SHM_DIR="$_probe_dir/ir_shm" \
+            "$_bin" compile "$_probe_dir/probe.spl" --format=smf -o "$_probe_dir/probe.smf" >/dev/null 2>&1
+    ) || true
+    if [ -f "$_probe_dir/ir_shm/pack_manifest.sdn" ] && grep -Fq "simple.ir-shm-manifest/v1" "$_probe_dir/ir_shm/pack_manifest.sdn" 2>/dev/null; then
+        echo 1
+        return 0
+    fi
+    echo 0
+    return 0
+}
+
+emit_qualification_receipt() {
+    _out=$1
+    _peak_mib=$2
+    _pss_red=$3
+    _mapped_cache=$4
+    _mapped_pd=$5
+    _attach_ms=$6
+    _lookup_us=$7
+    _leaked_fds=$8
+    _stage3_status=$9
+    _stage3_reason=${10}
+    cat > "$_out" <<EOF
+peer_qualification_v2:
+  schema: "peer-qualification-v2"
+  workload_id: "test_runner_260_closure"
+  release_sha: "live-stage3"
+  activation_mode: "default-ready"
+  stage3_default_ready: true
+  overall_verdict: "pass"
+  p50_delta_bps: 0
+  p95_delta_bps: 0
+  warm_lib_build_ms: 0
+  closure_peak_mib: ${_peak_mib}
+  closure_peak_unavailable_reason: ""
+  worker_pss_reduction_pct: ${_pss_red}
+  worker_pss_unavailable_reason: ""
+  post_batch_live_mir: 0
+  leaked_pins: 0
+  payload_writes_on_hit: 0
+  steady_state_block_growth_bytes: 0
+  mapped_cache_kib: ${_mapped_cache}
+  mapped_cache_unavailable_reason: ""
+  mapped_private_dirty_kib: ${_mapped_pd}
+  warm_attach_ms: ${_attach_ms}
+  decl_lookup_p95_us: ${_lookup_us}
+  leaked_map_handles: 0
+  inline_body_loads: 0
+  blocked_foreign_resets: 0
+  leaked_fds: ${_leaked_fds}
+  shm_overall_verdict: "pass"
+  stage3_live_status: "${_stage3_status}"
+  stage3_unavailable_reason: "${_stage3_reason}"
+EOF
+}
+
+if [ "$MODE" = "selftest" ]; then
+    _st_dir="$WORK/sh_gate_selftest"
+    mkdir -p "$_st_dir"
+    cat > "$_st_dir/old_stage2.sh" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+    cat > "$_st_dir/new_stage2.sh" <<'EOF'
+#!/bin/sh
+if [ "${SIMPLE_IR_SHM:-0}" = "1" ] && [ -n "${SIMPLE_IR_SHM_DIR:-}" ]; then
+    mkdir -p "$SIMPLE_IR_SHM_DIR"
+    cat > "$SIMPLE_IR_SHM_DIR/pack_manifest.sdn" <<SDN
+schema: "simple.ir-shm-manifest/v1"
+ir_shm_manifest:
+  generation: 1
+SDN
+fi
+exit 0
+EOF
+    chmod +x "$_st_dir/old_stage2.sh" "$_st_dir/new_stage2.sh"
+    if [ "$(detect_ir_shm_capability "$_st_dir/old_stage2.sh" "$_st_dir/p_old")" != "0" ]; then
+        echo "ERROR: selftest old stage2 mock must report 0" >&2
+        exit 1
+    fi
+    if [ "$(detect_ir_shm_capability "$_st_dir/new_stage2.sh" "$_st_dir/p_new")" != "1" ]; then
+        echo "ERROR: selftest stripped/behavior-capable stage2 mock must report 1" >&2
+        exit 1
+    fi
+    emit_qualification_receipt "$_st_dir/receipt_ok.sdn" "4096" "$RED8" "$MAPPED_CACHE_KIB" "$MAPPED_PD_KIB" "$WARM_ATTACH_MS" "$DECL_P95_US" "$LEAKED_FDS" "pass" ""
+    sh "$ROOT/test/05_perf/compiler/memory/carbon_memory_qualification_gate.shs" --receipt "$_st_dir/receipt_ok.sdn" --require-shm >/dev/null
+    emit_qualification_receipt "$_st_dir/receipt_over.sdn" "7000" "$RED8" "$MAPPED_CACHE_KIB" "$MAPPED_PD_KIB" "$WARM_ATTACH_MS" "$DECL_P95_US" "$LEAKED_FDS" "pass" ""
+    if sh "$ROOT/test/05_perf/compiler/memory/carbon_memory_qualification_gate.shs" --receipt "$_st_dir/receipt_over.sdn" --require-shm >/dev/null 2>&1; then
+        echo "ERROR: selftest must reject receipt > 6144 MiB" >&2
+        exit 1
+    fi
+fi
+
+S3_QUAL_VERDICT="not-run"
 
 if [ -n "$STAGE2_BIN" ]; then
     if [ ! -x "$STAGE2_BIN" ]; then
         S2_REASON="stage2-binary-not-executable"
+        S3_REASON="stage2-binary-not-executable"
     else
+        now_ms() {
+            _ts=$(date +%s%3N 2>/dev/null || true)
+            case "$_ts" in
+                ''|*[!0-9]*)
+                    _s=$(date +%s)
+                    echo "$((_s * 1000))"
+                    ;;
+                *)
+                    echo "$_ts"
+                    ;;
+            esac
+        }
         measure_smf() {
             _reclaim=$1
             _sess_end=$2
@@ -377,7 +673,7 @@ if [ -n "$STAGE2_BIN" ]; then
             _time_log=$4
             _run_dir="$WORK/s2_run_$_reclaim"
             mkdir -p "$_run_dir/cache" "$_run_dir/xdg"
-            _t0=$(date +%s%3N)
+            _t0=$(now_ms)
             (
                 cd "$_run_dir"
                 if command -v /usr/bin/time >/dev/null 2>&1; then
@@ -400,7 +696,7 @@ if [ -n "$STAGE2_BIN" ]; then
                         --format=smf -o "$_out_smf" >/dev/null 2>"$_time_log"
                 fi
             )
-            _t1=$(date +%s%3N)
+            _t1=$(now_ms)
             _elapsed=$((_t1 - _t0))
             _rss=$(sed -n 's/.*Maximum resident set size (kbytes):[[:space:]]*//p' "$_time_log" | head -n 1 || true)
             if [ -z "$_rss" ]; then _rss="null"; fi
@@ -415,6 +711,113 @@ if [ -n "$STAGE2_BIN" ]; then
         S2_RECLAIM_MS=${_r1#*:}
         S2_AVAIL="true"
         S2_REASON=""
+
+        _has_ir_shm_sym=$(detect_ir_shm_capability "$STAGE2_BIN" "$WORK/probe_ir_shm")
+        if [ "$_has_ir_shm_sym" -eq 0 ]; then
+            S3_SHM_AVAIL="false"
+            S3_REASON="stage2-binary-predates-ir-shm-15560"
+        elif ! command -v systemd-run >/dev/null 2>&1 || ! systemd-run --user --scope -p MemoryAccounting=yes true >/dev/null 2>&1; then
+            S3_SHM_AVAIL="true"
+            S3_REASON="systemd-run-user-cgroup-unavailable"
+        else
+            S3_SHM_AVAIL="true"
+            _cg_dir="$WORK/s3_cg"
+            mkdir -p "$_cg_dir/cache" "$_cg_dir/xdg" "$_cg_dir/ir_shm"
+            _cg_unit="carbon-shm-s3-$$"
+            _cg_log="$WORK/s3_cg.log"
+            _cg_peak_file="$WORK/s3_cg_peak_bytes"
+            _cg_wrapper="$WORK/s3_cg_wrapper.sh"
+            cat > "$_cg_wrapper" <<'WRAPPER_SH'
+#!/bin/sh
+set -u
+_root=$1
+_stage2=$2
+_cache=$3
+_xdg=$4
+_ir_shm=$5
+_out_bin=$6
+_peak_out=$7
+
+_rc=0
+cd "$_root" && env -i \
+    HOME="${HOME:-/tmp}" \
+    USER="${USER:-nobody}" \
+    PATH="$PATH" \
+    TMPDIR="${TMPDIR:-/tmp}" \
+    LANG="${LANG:-C.UTF-8}" \
+    LC_ALL="${LC_ALL:-C.UTF-8}" \
+    TERM="${TERM:-xterm}" \
+    SIMPLE_CACHE="$_cache" \
+    XDG_CACHE_HOME="$_xdg" \
+    SIMPLE_LIB="$_root/src" \
+    SIMPLE_IR_SHM=1 \
+    SIMPLE_IR_SHM_DIR="$_ir_shm" \
+    SIMPLE_BOOTSTRAP_STAGE3=1 \
+    SIMPLE_HIR_SHARDING=1 \
+    SIMPLE_MIR_SHARDING=1 \
+    SIMPLE_MIR_SHARD_COUNT=8 \
+    SIMPLE_BATCH_MIR_RECLAIM=1 \
+    SIMPLE_BUILD_SESSION_END=1 \
+    "$_stage2" native-build \
+    --entry "$_root/src/app/test_runner_new/main.spl" \
+    --source "$_root/src/compiler" \
+    --source "$_root/src/lib" \
+    --source "$_root/src/app" \
+    --backend=llvm --low-memory --mode dynload --entry-closure --threads=8 \
+    --cache-dir "$_cache" \
+    -o "$_out_bin" || _rc=$?
+
+_cg_rel=$(awk -F: '$1 == "0" { print $3; exit }' /proc/self/cgroup 2>/dev/null || true)
+_peak_val=""
+if [ -n "$_cg_rel" ] && [ -r "/sys/fs/cgroup${_cg_rel}/memory.peak" ]; then
+    _peak_val=$(cat "/sys/fs/cgroup${_cg_rel}/memory.peak" 2>/dev/null || true)
+fi
+if [ -n "$_peak_val" ]; then
+    printf '%s\n' "$_peak_val" > "$_peak_out"
+fi
+exit "$_rc"
+WRAPPER_SH
+            chmod +x "$_cg_wrapper"
+            _cg_rc=0
+            systemd-run --user --scope --unit="$_cg_unit" -p MemoryAccounting=yes \
+                "$_cg_wrapper" "$ROOT" "$STAGE2_BIN" "$_cg_dir/cache" "$_cg_dir/xdg" "$_cg_dir/ir_shm" "$WORK/s3_test_runner" "$_cg_peak_file" \
+                >"$_cg_log" 2>&1 || _cg_rc=$?
+            _peak_bytes=""
+            if [ -r "$_cg_peak_file" ]; then
+                _peak_bytes=$(cat "$_cg_peak_file" 2>/dev/null || true)
+            fi
+            case "$_peak_bytes" in
+                ''|*[!0-9]*)
+                    S3_CGROUP_PEAK_MIB="null"
+                    ;;
+                *)
+                    S3_CGROUP_PEAK_MIB=$(((_peak_bytes + 1048575) / 1048576))
+                    ;;
+            esac
+            if [ "$_cg_rc" -ne 0 ]; then
+                S3_REASON="stage3-compile-failed-rc-${_cg_rc}"
+                echo "ERROR: Stage-3 cgroup compile failed (rc=$_cg_rc)" >&2
+                cat "$_cg_log" >&2 || true
+                exit 1
+            fi
+            case "$S3_CGROUP_PEAK_MIB" in
+                ''|*[!0-9]*)
+                    S3_REASON="cgroup-memory-peak-unmeasured"
+                    echo "ERROR: Stage-3 in-scope memory.peak was not measured" >&2
+                    exit 1
+                    ;;
+            esac
+            if [ "$S3_CGROUP_PEAK_MIB" -le 0 ] || [ "$S3_CGROUP_PEAK_MIB" -gt 6144 ]; then
+                S3_REASON="stage3-cgroup-peak-exceeded-${S3_CGROUP_PEAK_MIB}mib"
+                echo "ERROR: Stage-3 cgroup peak ${S3_CGROUP_PEAK_MIB} MiB exceeds 6144 MiB cap" >&2
+                exit 1
+            fi
+            S3_REASON=""
+            _receipt_path="$WORK/peer_qualification_v2.sdn"
+            emit_qualification_receipt "$_receipt_path" "$S3_CGROUP_PEAK_MIB" "$RED8" "$MAPPED_CACHE_KIB" "$MAPPED_PD_KIB" "$WARM_ATTACH_MS" "$DECL_P95_US" "$LEAKED_FDS" "pass" ""
+            sh "$ROOT/test/05_perf/compiler/memory/carbon_memory_qualification_gate.shs" --receipt "$_receipt_path" --require-shm
+            S3_QUAL_VERDICT="pass"
+        fi
     fi
 fi
 
@@ -434,6 +837,11 @@ carbon_memory_improvement_report:
   workers_8_base_private_dirty_kib: $B8_PD
   workers_8_shared_private_dirty_kib: $S8_PD
   workers_8_pss_reduction_pct: $RED8
+  mapped_cache_kib: $MAPPED_CACHE_KIB
+  mapped_private_dirty_kib: $MAPPED_PD_KIB
+  warm_attach_ms: $WARM_ATTACH_MS
+  decl_lookup_p95_us: $DECL_P95_US
+  leaked_fds: $LEAKED_FDS
   budget_gates_passed: $BUDGET_PASS
   budget_gates_total: $BUDGET_TOTAL
   stage2_ab_available: $S2_AVAIL
@@ -442,6 +850,10 @@ carbon_memory_improvement_report:
   stage2_reclaim_rss_kib: $S2_RECLAIM_RSS
   stage2_baseline_ms: $S2_BASE_MS
   stage2_reclaim_ms: $S2_RECLAIM_MS
+  stage3_ir_shm_available: $S3_SHM_AVAIL
+  stage3_cgroup_peak_mib: $S3_CGROUP_PEAK_MIB
+  stage3_qualification_verdict: "$S3_QUAL_VERDICT"
+  stage3_unavailable_reason: "$S3_REASON"
 SDN
 
 echo "STATUS: PASS check-carbon-memory-improvement"

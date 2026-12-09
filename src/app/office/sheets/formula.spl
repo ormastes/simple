@@ -46,8 +46,9 @@ struct FinSolve:
     ok: bool
     value: f64
 
-# Maximum cell-reference resolution depth. A chain longer than this (which
-# a circular reference always is) returns a circular-reference error.
+# Maximum cell-reference resolution depth. A chain longer than this returns a
+# "Formula nesting too deep" error; true cycles are detected separately by
+# `_eval_cell_formula` and reported as "Circular reference".
 val MAX_EVAL_DEPTH = 64
 
 use std.io_runtime.{time_now_unix_micros}
@@ -61,6 +62,20 @@ use std.io_runtime.{time_now_unix_micros}
 # direct evaluate_formula call with no cell context), bare ROW()/COLUMN() fail
 # closed with #ERR. See CARD 14.
 var _formula_origin_key: text = ""
+
+# Evaluation-wide error flags. Many helpers flatten a CellValue to f64
+# (`_to_number`, `_a_value_of`, `_resolve_cell_value`), so an error raised deep
+# in a reference chain cannot travel back as a value. Instead:
+# - `_cycle_hit` is set by `_eval_cell_formula` when a cell is re-entered while
+#   it is still being evaluated (a true circular reference);
+# - `_depth_bound_hit` is set at either MAX_EVAL_DEPTH bound (an acyclic chain
+#   nested too deeply).
+# `evaluate_formula` clears both before and reports them after, cycle first.
+# `_visiting_cells` is the stack of formula cells currently being evaluated.
+# Single-threaded per evaluation, like `_formula_origin_key`.
+var _depth_bound_hit: bool = false
+var _cycle_hit: bool = false
+var _visiting_cells: [text] = []
 
 fn set_formula_origin(key: text):
     """Record the origin cell key (e.g. "C5") for the formula about to be
@@ -171,12 +186,49 @@ fn _is_reserved_function_name(name: text, sheet: Sheet) -> bool:
 
 fn evaluate_formula(expr: text, sheet: Sheet) -> CellValue:
     """Evaluate a formula expression. Strips leading '=' if present.
-    Returns a CellValue with the result or an error."""
-    _evaluate_formula(expr, sheet, 0)
+    Returns a CellValue with the result or an error.
+
+    `_resolve_cell_value` returns a plain f64, so a reference chain that hit
+    MAX_EVAL_DEPTH (a circular reference always does) used to flatten to 0.0:
+    `A1=B1+1, B1=A1+1` evaluated directly gave a silent number. A cell that
+    re-enters its own evaluation is reported as "Circular reference"; an
+    acyclic chain that exceeds the depth bound is reported as the distinct
+    "Formula nesting too deep" (the recalc driver avoids that bound by parking
+    settled cells)."""
+    _depth_bound_hit = false
+    _cycle_hit = false
+    _visiting_cells = []
+    val result = _evaluate_formula(expr, sheet, 0)
+    val cycle = _cycle_hit
+    val too_deep = _depth_bound_hit
+    _depth_bound_hit = false
+    _cycle_hit = false
+    _visiting_cells = []
+    if cycle:
+        return CellValue.ErrorVal(message: "Circular reference")
+    if too_deep:
+        return CellValue.ErrorVal(message: "Formula nesting too deep")
+    result
+
+fn _eval_cell_formula(ref_str: text, expr: text, sheet: Sheet, depth: i32) -> CellValue:
+    """Evaluate the formula stored in cell `ref_str`, detecting re-entry.
+    Every path that evaluates a referenced cell's formula goes through here, so
+    a cycle is caught on its first repeat whatever functions it passes through
+    (plain refs, ranges, MAXA, info functions, OFFSET/INDIRECT)."""
+    val key = ref_str.replace("$", "").upper()
+    for v in _visiting_cells:
+        if v == key:
+            _cycle_hit = true
+            return CellValue.ErrorVal(message: "Circular reference")
+    _visiting_cells.push(key)
+    val result = _evaluate_formula(expr, sheet, depth)
+    _visiting_cells.pop()
+    result
 
 fn _evaluate_formula(expr: text, sheet: Sheet, depth: i32) -> CellValue:
     if depth > MAX_EVAL_DEPTH:
-        return CellValue.ErrorVal(message: "Circular reference")
+        _depth_bound_hit = true
+        return CellValue.ErrorVal(message: "Formula nesting too deep")
     var formula = expr.trim()
     if formula.len() == 0:
         return CellValue.Empty
@@ -2018,7 +2070,7 @@ fn _eval_aggregate(tokens: [text], pos: i32, sheet: Sheet, depth: i32) -> EvalRe
                 var resolved = cell.value
                 match cell.value:
                     CellValue.FormulaVal(expr, cached_display):
-                        resolved = _evaluate_formula(expr, sheet, depth + 1)
+                        resolved = _eval_cell_formula(ref_str, expr, sheet, depth + 1)
                     _:
                         resolved = cell.value
                 val ac = _agg_cell_value(resolved)
@@ -2131,7 +2183,7 @@ fn _eval_a_variant_function(name: text, tokens: [text], pos: i32, sheet: Sheet, 
                     if cell_display_text(cell) != "":
                         match cell.value:
                             CellValue.FormulaVal(expr, cached_display):
-                                vals.push(_a_value_of(_evaluate_formula(expr, sheet, depth + 1)))
+                                vals.push(_a_value_of(_eval_cell_formula(ref_str, expr, sheet, depth + 1)))
                             _:
                                 vals.push(_a_value_of(cell.value))
             cur_pos = cur_pos + 3
@@ -2143,7 +2195,7 @@ fn _eval_a_variant_function(name: text, tokens: [text], pos: i32, sheet: Sheet, 
                 if cell_display_text(cell) != "":
                     match cell.value:
                         CellValue.FormulaVal(expr, cached_display):
-                            vals.push(_a_value_of(_evaluate_formula(expr, sheet, depth + 1)))
+                            vals.push(_a_value_of(_eval_cell_formula(tok, expr, sheet, depth + 1)))
                         _:
                             vals.push(_a_value_of(cell.value))
                 cur_pos = cur_pos + 1
@@ -2539,7 +2591,7 @@ fn _eval_info_function(name: text, tokens: [text], pos: i32, sheet: Sheet, depth
             val cell = sheet.get_cell(tok)
             match cell.value:
                 CellValue.FormulaVal(expr, cached_display):
-                    args.push(_evaluate_formula(expr, sheet, depth + 1))
+                    args.push(_eval_cell_formula(tok, expr, sheet, depth + 1))
                 _:
                     args.push(cell.value)
             cur_pos = cur_pos + 1
@@ -2869,7 +2921,7 @@ fn _eval_cell_info(tokens: [text], pos: i32, sheet: Sheet, depth: i32) -> EvalRe
         val cell = sheet.get_cell(ref_tok)
         match cell.value:
             CellValue.FormulaVal(expr, cached_display):
-                return EvalResult(value: _evaluate_formula(expr, sheet, depth + 1), next_pos: end)
+                return EvalResult(value: _eval_cell_formula(ref_tok, expr, sheet, depth + 1), next_pos: end)
             CellValue.Empty:
                 # Excel CELL("contents") reports 0 for an empty cell.
                 return EvalResult(value: CellValue.NumberVal(value: 0.0), next_pos: end)
@@ -2883,7 +2935,7 @@ fn _ref_target_value(ref_str: text, sheet: Sheet, depth: i32) -> CellValue:
     val cell = sheet.get_cell(ref_str)
     match cell.value:
         CellValue.FormulaVal(expr, cached_display):
-            return _evaluate_formula(expr, sheet, depth + 1)
+            return _eval_cell_formula(ref_str, expr, sheet, depth + 1)
         CellValue.Empty:
             return CellValue.NumberVal(value: 0.0)
         _:
@@ -8540,6 +8592,7 @@ fn resolve_cell_value(ref_str: text, sheet: Sheet) -> f64:
 
 fn _resolve_cell_value(ref_str: text, sheet: Sheet, depth: i32) -> f64:
     if depth > MAX_EVAL_DEPTH:
+        _depth_bound_hit = true
         return 0.0
     val cell = sheet.get_cell(ref_str)
     match cell.value:
@@ -8564,7 +8617,7 @@ fn _resolve_cell_value(ref_str: text, sheet: Sheet, depth: i32) -> f64:
                     return cached_display.to_f64()
             # Recursively evaluate the formula, carrying depth so a circular
             # reference is caught instead of overflowing the stack.
-            val result = _evaluate_formula(expr, sheet, depth + 1)
+            val result = _eval_cell_formula(ref_str, expr, sheet, depth + 1)
             return _to_number(result)
         _:
             return 0.0

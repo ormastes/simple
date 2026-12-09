@@ -1,0 +1,43 @@
+# @req REQ-SSPEC-UNIT
+# Broker owner backend kind (P0-2): the owner process selects its backend by kind
+# (debug | t32), publishes the kind next to its incarnation, and mints sids with the
+# kind's prefix; a client never reuses an owner of another kind.
+use std.spec.{describe, it, expect}
+use std.io_runtime.{dir_remove_all, file_write}
+use app.debug_broker.owner.{owner_start, owner_with_sid_prefix}
+use app.debug_broker.owner_loop.{owner_main_args_v1, owner_sid_prefix_for}
+use app.debug_broker.transport.{broker_config, broker_prepare_dirs, broker_read_kind}
+
+describe "broker owner kind":
+    it "reads <root> <daemon> and defaults the kind to debug":
+        val a = owner_main_args_v1(["owner.spl", "/r", "lab"]).unwrap()
+        expect(a.root).to_equal("/r")
+        expect(a.daemon).to_equal("lab")
+        expect(a.kind).to_equal("debug")
+
+    it "reads an explicit kind after <root> <daemon>":
+        val a = owner_main_args_v1(["owner.spl", "/r", "lab", "--kind=t32"]).unwrap()
+        expect(a.root).to_equal("/r")
+        expect(a.daemon).to_equal("lab")
+        expect(a.kind).to_equal("t32")
+
+    it "rejects an unknown kind and a short argv":
+        expect(owner_main_args_v1(["owner.spl", "/r", "lab", "--kind=gdb"]).is_err()).to_equal(true)
+        expect(owner_main_args_v1(["owner.spl"]).is_err()).to_equal(true)
+
+    it "mints t-prefixed sids for a t32 owner and d-prefixed for debug":
+        expect(owner_sid_prefix_for("t32")).to_equal("t")
+        expect(owner_sid_prefix_for("debug")).to_equal("d")
+        val o = owner_with_sid_prefix(owner_start("lab", 0, 0, [], 1, 8, 1), "t")
+        expect(o.sid_prefix).to_equal("t")
+        expect(owner_start("lab", 0, 0, [], 1, 8, 1).sid_prefix).to_equal("d")
+
+    it "reads the published kind, treating a missing file as debug":
+        val root = "build/tmp/owner_kind_spec"
+        dir_remove_all(root)
+        val cfg = broker_config(root, "k")
+        broker_prepare_dirs(cfg)
+        expect(broker_read_kind(cfg)).to_equal("debug")
+        file_write("{root}/k/kind", "t32\n")
+        expect(broker_read_kind(cfg)).to_equal("t32")
+        dir_remove_all(root)

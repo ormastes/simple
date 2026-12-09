@@ -3,7 +3,7 @@
 
 use std.nogc_sync_mut.test_runner.test_runner_types.{TEST_OUTPUT_CAPTURE_BYTES}
 use std.nogc_sync_mut.io.process_ops.{ProcessResult}
-use std.nogc_sync_mut.io.resource_scope.{ExecutionResourceClass, standard_resource_budget, execution_resource_scope_with_budget, run_in_execution_resource_scope, run_in_owned_test_resource_scope}
+use std.nogc_sync_mut.io.resource_scope.{ExecutionResourceClass, ExecutionScopeResult, standard_resource_budget, execution_resource_scope_with_budget, run_in_execution_resource_scope, run_in_owned_test_resource_scope}
 use std.nogc_sync_mut.io.process_completion.{ProcessCompletionV1}
 use std.common.perf.execution_metrics.{ResourceUsage, ResourceBudget, DecisionStatus, TerminationCause, decision_status_name}
 
@@ -48,8 +48,25 @@ fn run_scoped_child(resource_class: ExecutionResourceClass, cmd: text, args: [te
         max_fds: effective_fds)
     val scope = execution_resource_scope_with_budget(resource_class, budget, TEST_OUTPUT_CAPTURE_BYTES)
     val scoped = if owned_test: run_in_owned_test_resource_scope(scope, cmd, args) else: run_in_execution_resource_scope(scope, cmd, args)
+    classify_scoped_child_scope(scoped, budget)
+
+pub fn classify_scoped_child_scope(scoped: ExecutionScopeResult, budget: ResourceBudget) -> ScopedChildRun:
+    """Classify a completed scoped child without masking real producer exits as infrastructure."""
     val termination = scoped.process.usage.termination
-    val limit_type = if termination == TerminationCause.InfrastructureFailure or (scoped.process.runtime_error != 0 and scoped.process.usage.exit_code.value < 0):
+    var exit_code = scoped.process.usage.exit_code.value
+    if exit_code < 0:
+        match scoped.process.completion:
+            case Some(receipt):
+                if receipt.exit_code >= 0 and not receipt.timed_out and not receipt.cancelled:
+                    exit_code = receipt.exit_code
+            case None: ()
+        if exit_code < 0 and termination == TerminationCause.Signal and scoped.process.usage.signal.value > 0:
+            exit_code = 128 + scoped.process.usage.signal.value
+    # Only treat InfrastructureFailure / runtime_error as an infrastructure limit when
+    # no real non-negative child exit was observed (except exit 125, which is the
+    # pre-exec ulimit failure sentinel in _run_with_unix_limits).
+    val is_infra = (termination == TerminationCause.InfrastructureFailure and (exit_code < 0 or exit_code == 125)) or (scoped.process.runtime_error != 0 and exit_code < 0)
+    val limit_type = if is_infra:
         "infrastructure"
     elif (termination == TerminationCause.MemoryMax or
             (scoped.budget_decision.status == DecisionStatus.Failure and scoped.budget_decision.reason.contains("memory"))):
@@ -61,7 +78,7 @@ fn run_scoped_child(resource_class: ExecutionResourceClass, cmd: text, args: [te
         "cpu"
     elif termination == TerminationCause.WallTimeout:
         "timeout"
-    elif effective_fds > 0 and scoped.process.stderr.lower().contains("too many open files"):
+    elif budget.max_fds > 0 and scoped.process.stderr.lower().contains("too many open files"):
         "fds"
     elif scoped.budget_decision.status == DecisionStatus.Failure:
         "budget"
@@ -69,7 +86,7 @@ fn run_scoped_child(resource_class: ExecutionResourceClass, cmd: text, args: [te
         ""
     ScopedChildRun(
         result: ProcessResult(stdout: scoped.process.stdout, stderr: scoped.process.stderr,
-            exit_code: scoped.process.usage.exit_code.value, limit_exceeded: limit_type != "", limit_type: limit_type),
+            exit_code: exit_code, limit_exceeded: limit_type != "", limit_type: limit_type),
         usage: scoped.process.usage,
         budget_status: decision_status_name(scoped.budget_decision.status),
         completion: scoped.process.completion)
@@ -80,4 +97,4 @@ pub fn scoped_child_usage(child: ScopedChildRun) -> ResourceUsage?:
 fn scoped_child_budget_status(child: ScopedChildRun) -> text:
     child.budget_status
 
-export ScopedChildRun, run_scoped_child, scoped_child_usage, scoped_child_budget_status, scoped_cpu_budget_ms
+export ScopedChildRun, run_scoped_child, classify_scoped_child_scope, scoped_child_usage, scoped_child_budget_status, scoped_cpu_budget_ms

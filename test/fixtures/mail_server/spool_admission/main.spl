@@ -1,0 +1,106 @@
+# Separate admit/reopen processes exercise retained bytes, not just memory.
+use app.mail_server.spool_admission_v1.*
+use app.mail_server.delivery_state_v1.*
+use std.io_runtime.{get_args, file_write, file_read}
+use std.common.crypto.sha256.sha256_text
+
+fn sample() -> MailSpoolAdmissionV1:
+    MailSpoolAdmissionV1(message_id: MailMessageIdV1(value: "msg/a"),
+        raw_message: [65, 0, 255, 13, 10],
+        envelope_sender: "sender@example.invalid", submission_identity: "submission-a",
+        recipients: [
+            MailSpoolRecipientV1(delivery_id: MailDeliveryIdV1(value: "delivery-a"), recipient: MailRecipientV1(value: "a@example.invalid")),
+            MailSpoolRecipientV1(delivery_id: MailDeliveryIdV1(value: "delivery-b"), recipient: MailRecipientV1(value: "b@example.invalid"))],
+        admitted_at: MailDeliveryClockV1(value: 23))
+
+fn maximum() -> MailSpoolAdmissionV1:
+    var record = sample()
+    record.message_id = MailMessageIdV1(value: "maximum")
+    record.envelope_sender = ""
+    var recipients: [MailSpoolRecipientV1] = []
+    for i in 0..64:
+        recipients.push(MailSpoolRecipientV1(delivery_id: MailDeliveryIdV1(value: "max-" + i.to_text()), recipient: MailRecipientV1(value: "a@example.invalid")))
+    record.recipients = recipients
+    record
+
+fn admit(root: text) -> i64:
+    val record = sample()
+    val result = mail_spool_admit_v1(root, record)
+    if not result.durable or result.disposition != "admitted": return 1
+    val replay = mail_spool_admit_v1(root, record)
+    if not replay.durable or replay.disposition != "replayed": return 2
+    var other = record
+    other.raw_message = [65, 1, 255, 13, 10]
+    val conflict = mail_spool_admit_v1(root, other)
+    if conflict.durable or conflict.disposition != "identity-conflict": return 3
+    var redirected = record
+    redirected.envelope_sender = "other@example.invalid"
+    if mail_spool_admit_v1(root, redirected).disposition != "identity-conflict": return 28
+    var unattributed = record
+    unattributed.message_id = MailMessageIdV1(value: "unattributed")
+    unattributed.submission_identity = ""
+    if mail_spool_admit_v1(root, unattributed).durable: return 29
+    var duplicate = record
+    duplicate.message_id = MailMessageIdV1(value: "duplicate")
+    duplicate.recipients = [record.recipients[0], record.recipients[0]]
+    if mail_spool_admit_v1(root, duplicate).durable: return 4
+    if mail_spool_load_admission_v1(root, duplicate.message_id).is_ok(): return 5
+    val max_batch = maximum()
+    if not mail_spool_admit_v1(root, max_batch).durable: return 23
+    var excessive = max_batch
+    excessive.message_id = MailMessageIdV1(value: "excessive")
+    excessive.recipients.push(MailSpoolRecipientV1(delivery_id: MailDeliveryIdV1(value: "max-64"), recipient: MailRecipientV1(value: "a@example.invalid")))
+    if mail_spool_admit_v1(root, excessive).durable: return 24
+    if mail_spool_load_admission_v1(root, excessive.message_id).is_ok(): return 25
+    print "PASS admitted 2 and 64 recipients, exact replay, conflict and invalid batch refusal"
+    0
+
+fn reopen(root: text) -> i64:
+    val loaded = mail_spool_load_admission_v1(root, sample().message_id)
+    if loaded.is_err(): return 6
+    val row = loaded.unwrap()
+    if row.admission.envelope_sender != "sender@example.invalid" or row.admission.submission_identity != "submission-a": return 30
+    if row.payload_digest.value != "sha256:76d04b349840e2065f489c0dfa011445ae0ddb640254e93b7d4c6f7968decdfb": return 7
+    if row.admission.raw_message.len() != 5: return 8
+    if row.admission.raw_message[0] != 65 or row.admission.raw_message[1] != 0 or row.admission.raw_message[2] != 255 or row.admission.raw_message[3] != 13 or row.admission.raw_message[4] != 10: return 9
+    if row.deliveries.len() != 2: return 10
+    if row.deliveries[0].delivery_id.value != "delivery-a" or row.deliveries[1].delivery_id.value != "delivery-b": return 11
+    if row.deliveries[0].recipient.value != "a@example.invalid" or row.deliveries[1].recipient.value != "b@example.invalid": return 12
+    for delivery in row.deliveries:
+        if delivery.message_id.value != "msg/a" or delivery.generation.value != 0 or delivery.next_attempt_at.value != 23: return 13
+        if delivery.payload_digest.value != row.payload_digest.value: return 14
+        match delivery.state:
+            case MailDeliveryStateV1.Pending: pass
+            case _: return 15
+    val max_loaded = mail_spool_load_admission_v1(root, maximum().message_id)
+    if max_loaded.is_err(): return 26
+    if max_loaded.unwrap().admission.envelope_sender != "": return 31
+    val max_records = max_loaded.unwrap().deliveries
+    if max_records.len() != 64 or max_records[63].delivery_id.value != "max-63": return 27
+    print "PASS reopened raw binary message, exact digest and 2/64 initial delivery identities"
+    0
+
+fn corrupt(root: text) -> i64:
+    # Fixture-only local corruption of the retained record, then refusal.
+    val id = sample().message_id
+    val path = root + "/" + sha256_text(id.value) + ".sdn"
+    if not file_write(path, "{version: 1}\n"): return 16
+    if mail_spool_load_admission_v1(root, id).is_ok(): return 17
+    if mail_spool_admit_v1(root, sample()).durable: return 18
+    if file_read(path) != "{version: 1}\n": return 19
+    var deep = "0"
+    for _ in 0..100: deep = "[" + deep + "]"
+    if not file_write(path, deep): return 20
+    if mail_spool_load_admission_v1(root, id).is_ok(): return 21
+    if mail_spool_admit_v1(root, sample()).durable or file_read(path) != deep: return 22
+    print "PASS corrupt and excessively nested retained admission refused without overwrite"
+    0
+
+fn main() -> i64:
+    val args = get_args()
+    if args.len() < 3: return 90
+    val root = args[args.len() - 2]
+    val mode = args[args.len() - 1]
+    val result = if mode == "admit": admit(root) else: if mode == "reopen": reopen(root) else: if mode == "corrupt": corrupt(root) else: 91
+    if result != 0: print "FAIL spool admission check {result}"
+    result

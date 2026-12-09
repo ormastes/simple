@@ -163,6 +163,10 @@ pub struct InstrContext<'a, M: Module> {
     /// there walked every instruction of the function per store (quadratic in
     /// function size -- the top frame of the 2026-10-30 seed JIT samples).
     pub implicit_param_slots: usize,
+    /// `closures_structs::float_closure_creates(func)`, computed once per function:
+    /// the lambdas this function creates whose signature crosses a float, which
+    /// an indirect call of that exact signature may enter through their raw body.
+    pub float_closure_creates: &'a [closures_structs::FloatClosureCreate],
     /// Reverse map: VReg → local_index, for VRegs produced by Load from a local.
     /// Used by push codegen to store the new array pointer back to the local Variable.
     pub vreg_from_local: &'a mut HashMap<VReg, usize>,
@@ -372,6 +376,7 @@ impl<'a, M: Module> InstrContext<'a, M> {
             extra_variables,
             extra_var_base: 1000,
             implicit_param_slots: crate::codegen::shared::implicit_local_param_slots(func),
+            float_closure_creates: &[],
             vreg_from_local,
             func,
             entry_block,

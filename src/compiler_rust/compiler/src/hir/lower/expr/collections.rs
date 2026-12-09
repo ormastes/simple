@@ -27,18 +27,8 @@ impl Lowerer {
         let mut types = Vec::new();
         for e in exprs {
             let hir = self.lower_expr(e, ctx)?;
-            // A lambda element's slot holds a closure, so the tuple records its
-            // function type (as an array literal does), not the lambda BODY's
-            // type the expression carries. A body-typed slot made a
-            // destructured `val (f, n) = (\: 1, 2)` an i64 local (todo 1109).
-            let elem_ty = match &hir.kind {
-                HirExprKind::Lambda { params, body, .. } => self.module.types.register(HirType::Function {
-                    params: params.iter().map(|(_, ty)| *ty).collect(),
-                    ret: body.ty,
-                }),
-                _ => hir.ty,
-            };
-            types.push(elem_ty);
+            // A lambda element is function-typed (todo 1109/1110).
+            types.push(hir.ty);
             hir_exprs.push(hir);
         }
 
@@ -102,16 +92,7 @@ impl Lowerer {
             self.expected_target_type = None;
 
             let elem_ty = if let Some(first) = hir_exprs.first() {
-                match &first.kind {
-                    HirExprKind::Lambda { params, body, .. } => {
-                        let param_types = params.iter().map(|(_, ty)| *ty).collect();
-                        self.module.types.register(HirType::Function {
-                            params: param_types,
-                            ret: body.ty,
-                        })
-                    }
-                    _ => first.ty,
-                }
+                first.ty
             } else if let Some(element) = elem_target {
                 element
             } else {
@@ -740,7 +721,9 @@ impl Lowerer {
                 // `class D: var n: i64 = 0; var m: i64 = 7` printed `n=3 m=3`
                 // under the JIT against `n=0 m=7` in the interpreter.
                 // A field with NO declared default still gets `Nil`, unchanged.
-                out.push(self.lower_expr(&default_expr, ctx)?);
+                let value = self.lower_expr(&default_expr, ctx)?;
+                let field_ty = trusted_field_types.as_ref().and_then(|t| t.get(field_index)).copied();
+                out.push(widen_int_default_for_float_field(field_ty, value));
             } else if let Some(default_expr) = global_defaults
                 .as_ref()
                 .and_then(|m| m.get(field_name.as_str()))
@@ -859,9 +842,6 @@ impl Lowerer {
         let receiver_hir = self.lower_expr(receiver, ctx)?;
         let receiver_ty = receiver_hir.ty;
 
-        // Determine result type (same as input for arrays/strings)
-        let result_ty = receiver_ty;
-
         // Lower start (default: 0)
         let start_hir = if let Some(s) = start {
             self.lower_expr(s, ctx)?
@@ -897,6 +877,8 @@ impl Lowerer {
         self.require_integer_index_operand(receiver_ty, end_hir.ty)?;
         self.require_integer_index_operand(receiver_ty, step_hir.ty)?;
 
+        let result_ty = self.slice_result_type(receiver_ty, &start_hir, &end_hir, &step_hir);
+
         // Generate a builtin call to rt_slice
         Ok(HirExpr {
             kind: HirExprKind::BuiltinCall {
@@ -906,6 +888,83 @@ impl Lowerer {
             ty: result_ty,
         })
     }
+
+    fn eval_const_slice_i64(expr: &HirExpr) -> Option<i64> {
+        match &expr.kind {
+            HirExprKind::Integer(n) => Some(*n),
+            HirExprKind::Unary {
+                op: UnaryOp::Neg,
+                operand,
+            } => Self::eval_const_slice_i64(operand).and_then(|n| n.checked_neg()),
+            HirExprKind::Binary { op, left, right } => {
+                let l = Self::eval_const_slice_i64(left)?;
+                let r = Self::eval_const_slice_i64(right)?;
+                match op {
+                    BinOp::Add => l.checked_add(r),
+                    BinOp::Sub => l.checked_sub(r),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn slice_result_type(&mut self, receiver_ty: TypeId, start: &HirExpr, end: &HirExpr, step: &HirExpr) -> TypeId {
+        let elem_types: Vec<TypeId> = match self.module.types.get(receiver_ty) {
+            Some(HirType::Tuple(elems)) if !elems.is_empty() => elems.clone(),
+            Some(HirType::LabeledTuple(fields)) if !fields.is_empty() => {
+                fields.iter().map(|(_, ty)| *ty).collect()
+            }
+            _ => return receiver_ty,
+        };
+        if let (Some(s), Some(e), Some(st)) = (
+            Self::eval_const_slice_i64(start),
+            Self::eval_const_slice_i64(end),
+            Self::eval_const_slice_i64(step),
+        ) {
+            if st > 0 {
+                let len = elem_types.len() as i64;
+                let begin = if s < 0 { (len + s).max(0) } else { s.min(len) };
+                let finish = if e < 0 { (len + e).max(0) } else { e.min(len) };
+                let mut sliced = Vec::new();
+                let mut idx = begin;
+                while idx < finish {
+                    sliced.push(elem_types[idx as usize]);
+                    idx = match idx.checked_add(st) {
+                        Some(next) => next,
+                        None => break,
+                    };
+                }
+                return self.module.types.register(HirType::Tuple(sliced));
+            }
+        }
+        self.module.types.register(HirType::Tuple(Vec::new()))
+    }
+}
+
+/// A declared field `= default` of an integer type stored into a float field
+/// widens like any int -> float assignment. The raw int word used to be
+/// stored as f64 bits: `val B = 2` into `y: f64` read 0 when built in one
+/// module. (A float default of an integer field is rejected where it is
+/// declared, `reject_unsound_field_defaults`.)
+fn widen_int_default_for_float_field(field_ty: Option<TypeId>, value: HirExpr) -> HirExpr {
+    match field_ty {
+        Some(target @ (TypeId::F32 | TypeId::F64)) if is_integer_type(value.ty) => HirExpr {
+            kind: HirExprKind::Cast {
+                expr: Box::new(value),
+                target,
+            },
+            ty: target,
+        },
+        _ => value,
+    }
+}
+
+fn is_integer_type(ty: TypeId) -> bool {
+    matches!(
+        ty,
+        TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64 | TypeId::U8 | TypeId::U16 | TypeId::U32 | TypeId::U64
+    )
 }
 
 /// A field `= default` that references no name, so it lowers identically in

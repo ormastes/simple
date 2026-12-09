@@ -1,0 +1,59 @@
+"""
+## Purpose and audience
+After the user inserts lines above a build problem, "next problem" must still
+land on the problem's text, not on the line number the build reported. This
+spec is IN DEVELOPMENT: problem markers do not shift with edits yet (the jump
+reports `stale` instead, covered by build_problems_navigation_spec.spl).
+Audience: editor/IDE authors implementing edit-tracking Problems markers.
+## Operator workflow
+bin/simple test test/01_unit/lib/editor/services/build_problems_marker_shift_spec.spl
+## Compatibility and limitations
+Expected to FAIL until DiagnosticStore markers are shifted by buffer edits.
+Bug record: doc/08_tracking/bug/ide_problem_markers_do_not_shift_with_edits_2026-12-09.md
+## Verification guidance and troubleshooting
+When this passes, remove the in-development tag and the stale-status fallback
+expectation can stay as a second line of defence.
+"""
+# @tag:in-development
+# @manual_section: ide-build-problems
+
+use std.spec
+use std.editor.core.session.{EditSession}
+use std.editor.buffer.buffer.*
+use std.editor.common.types.{editor_mode_insert}
+use app.editor.editor_controller.{EditorController}
+use app.editor.editor_ctrl_diagnostics.*
+use std.io_runtime.{file_write, dir_create_all, dir_remove_all, getpid, time_now_unix_micros, env_get_or}
+
+describe "problem markers follow edits":
+
+    it "jumps to the problem's shifted line after two lines are inserted above it":
+        # @req REQ-WP09-007
+        step("Open a file with a problem reported at line 3, col 13")
+        val base = env_get_or("TMPDIR", "/tmp")
+        val dir = "{base}/wp09_dé_shift_{getpid()}_{time_now_unix_micros()}"
+        dir_create_all(dir)
+        val a = dir + "/a.spl"
+        file_write(a, "fn main():\n    val a = 1\n    val b = héllo_missing\n")
+        var session = EditSession.new()
+        session.open_file(a)
+        var ctrl = EditorController.new(session)
+        ctrl_load_build_output(ctrl, "error: unknown name `héllo_missing`\n  --> " + a + ":3:13\n")
+        step("Insert two lines at the top through the controller's insert mode")
+        ctrl.session.mode = editor_mode_insert()
+        ctrl.handle_key("#", [])
+        ctrl.handle_key("\n", [])
+        ctrl.handle_key("#", [])
+        ctrl.handle_key("\n", [])
+        ctrl.handle_key("\x1b", [])
+        step("Jump to the next problem from the top of the file")
+        var top: EditorBuffer = ctrl.session.active_buffer()
+        top.move_cursor(0, 0)
+        ctrl.session.update_active_buffer(top)
+        ctrl_next_problem(ctrl)
+        val buf: EditorBuffer = ctrl.session.active_buffer()
+        # @capture(text): cursor after the jump
+        step("The cursor is on héllo_missing, now on 0-based line 4")
+        expect(buf.cursor_row).to_equal(4)   # oracle: build line 3 (0-based 2) + 2 inserted lines
+        expect(buf.cursor_col).to_equal(12)
+        dir_remove_all(dir)

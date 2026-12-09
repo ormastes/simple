@@ -234,6 +234,7 @@ fn build_vreg_types(
                         match dotted.rsplit('.').next() {
                             Some("to_float" | "to_f64") => { types_map.insert(*dest, TypeId::F64); }
                             Some("to_f32") => { types_map.insert(*dest, TypeId::F32); }
+                            Some("to_u64") => { types_map.insert(*dest, TypeId::U64); }
                             _ => {}
                         }
                         if dotted.rsplit('.').next().is_some_and(|m| super::super::scalar_float_methods::is_native_unary(m) || super::super::scalar_float_methods::rt_math_unary(m).is_some() || super::super::scalar_float_methods::rt_math_binary(m).is_some()) {
@@ -269,7 +270,13 @@ fn build_vreg_types(
                 MirInst::UnitSaturate { dest, .. } => {
                     types_map.insert(*dest, TypeId::I64);
                 }
-                MirInst::BoxInt { dest, .. } | MirInst::UnboxInt { dest, .. } => {
+                MirInst::BoxInt { dest, .. } => {
+                    // BoxInt produces a tagged RuntimeValue, not a raw i64
+                    // (mirrors instr/body.rs), so erased-index / membership
+                    // boxing helpers and nested BoxInt never double-box it.
+                    types_map.insert(*dest, TypeId::ANY);
+                }
+                MirInst::UnboxInt { dest, .. } => {
                     types_map.insert(*dest, TypeId::I64);
                 }
                 MirInst::BoxFloat { dest, .. } | MirInst::UnboxFloat { dest, .. } => {
@@ -312,6 +319,53 @@ fn implicit_local_param_slots(func: &MirFunction) -> usize {
         Some(max_idx) if max_idx + 1 > declared_slots => (max_idx + 1) - declared_slots,
         _ => 0,
     }
+}
+
+/// True when runtime call argument `arg_idx` (0 = receiver), whose vreg has
+/// static type `arg_ty`, must be boxed via `build_wrap_membership_needle`
+/// before the call. `rt_contains` takes a tagged needle of any primitive type.
+/// `rt_get` takes a tagged INT index (C and Rust `rt_get`: `(idx & 7) == INT`,
+/// then `idx >> 3`), so only an int is boxed, matching Cranelift's
+/// `box_dict_key` `key_is_int` gate: dict float keys are stored raw, and
+/// boxing an f64 key made an erased-receiver `d.get(x)` miss
+/// (doc/08_tracking/bug/seed_native_text_array_get_index1_none_2026-12-09.md).
+pub(in crate::codegen::llvm) fn llvm_rt_arg_is_tagged_value(
+    rt_name: &str,
+    arg_idx: usize,
+    arg_ty: Option<crate::hir::TypeId>,
+) -> bool {
+    use crate::hir::TypeId;
+    if arg_idx != 1 {
+        return false;
+    }
+    match rt_name {
+        "rt_contains" => true,
+        "rt_get" => matches!(
+            arg_ty,
+            Some(
+                TypeId::I8
+                    | TypeId::I16
+                    | TypeId::I32
+                    | TypeId::I64
+                    | TypeId::U8
+                    | TypeId::U16
+                    | TypeId::U32
+                    | TypeId::U64
+            )
+        ),
+        _ => false,
+    }
+}
+
+/// `Array.get` (either `.` or `_dot_` spelling) is the SAME operation as
+/// `Array.at` (owner decision 2026-11-09, mir/lower/lowering_expr_method.rs):
+/// route it to `rt_at`, whose index is a RAW i64 in both runtimes. That needs
+/// no boxing at all, so it does not depend on the LLVM vreg type map, which
+/// leaves runtime-call results such as `rt_array_len` / `rt_typed_words_i64_at`
+/// untyped (`xs.get(xs.len() - 1)` read element 1 through `rt_get`).
+pub(in crate::codegen::llvm) fn llvm_get_owner_is_array(func_name: &str) -> bool {
+    let dotted = func_name.replace("_dot_", ".");
+    matches!(dotted.rsplit_once('.').map(|(owner, _)| owner), Some("Array" | "array"))
 }
 
 impl LlvmBackend {
@@ -3265,6 +3319,7 @@ impl LlvmBackend {
                     "rfind" | "last_index_of" => Some("rt_string_rfind"),
                     "to_string" | "to_text" | "str" => Some("rt_to_string"),
                     "slice" | "substring" => Some("rt_slice_text_bytes"),
+                    "get" if llvm_get_owner_is_array(func_name) => Some("rt_at"),
                     "get" => Some("rt_get"),
                     "keys" => Some("rt_dict_keys"),
                     "values" => Some("rt_dict_values"),
@@ -3380,9 +3435,9 @@ impl LlvmBackend {
                     let mut arg_vals: Vec<inkwell::values::BasicMetadataValueEnum> = Vec::new();
                     for (arg_idx, arg) in all_args_vregs.iter().enumerate() {
                         let mut val = self.get_vreg(arg, vreg_map)?;
-                        // Membership needle must be boxed to match the tagged
-                        // store; see build_wrap_membership_needle.
-                        if (rt_name == "rt_contains" && arg_idx == 1)
+                        // Membership needle / `rt_get` index must be boxed to
+                        // match the tagged store; see llvm_rt_arg_is_tagged_value.
+                        if llvm_rt_arg_is_tagged_value(rt_name, arg_idx, vreg_types.get(arg).copied())
                             || (rt_name == "rt_collection_set" && arg_idx > 0)
                         {
                             val = self.build_wrap_membership_needle(*arg, val, vreg_types, builder, module)?;
@@ -3858,7 +3913,7 @@ impl LlvmBackend {
                 let rt_name: Option<&str> = match (receiver_type.as_str(), method.as_str()) {
                     ("Array" | "array", "push") => Some("rt_array_push"),
                     ("Array" | "array", "len") => Some("rt_array_len"),
-                    ("Array" | "array", "get") => Some("rt_get"),
+                    ("Array" | "array", "get") => Some("rt_at"), // see llvm_get_owner_is_array
                     ("Array" | "array", "set") => Some("rt_index_set"),
                     ("Array" | "array", "pop") => Some("rt_array_pop"),
                     ("Array" | "array", "clear") => Some("rt_array_clear"),

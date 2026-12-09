@@ -1326,6 +1326,22 @@ pub fn runtime_minimal_console_c_sources_v1() -> [text]:
     for src in runtime_core_c_sources_v1():
         if not excluded.contains(src):
             out.push(src)
+    _runtime_rt_core_with_font_fallback_v1(out)
+
+fn _runtime_rt_core_with_font_fallback_v1(sources: [text]) -> [text]:
+    """Give a font-less split exactly one `rt_font_load_bytes` owner.
+
+    runtime_core_host_services' `rt_font_load_array` calls `rt_font_load_bytes`,
+    whose real owner runtime_font is a UI owner dropped by `rt_core`. The
+    fail-closed runtime_core_font_fallback replaces it there; a list that keeps
+    runtime_font never gets the fallback (one definition per profile).
+    """
+    var out: [text] = []
+    for src in sources:
+        out.push(src)
+    if out.contains("runtime_core_host_services") and not out.contains("runtime_font") and
+            not out.contains("runtime_core_font_fallback"):
+        out.push("runtime_core_font_fallback")
     out
 
 fn _runtime_bytes_contains_ascii(data: [u8], needle: text) -> bool:
@@ -1431,7 +1447,7 @@ pub fn runtime_apply_c_split_profile_v1(sources: [text], rt_split_profile: text)
     for src in sources:
         if not excluded.contains(src):
             out.push(src)
-    out
+    _runtime_rt_core_with_font_fallback_v1(out)
 
 pub fn runtime_core_c_target_os_v1(target: text, host_windows: bool, host_os_name: text) -> text:
     """Which core-C platform owner set a native target takes: windows, linux, macos, freebsd or other.
@@ -2754,50 +2770,6 @@ pub fn runtime_build_rt_core_shared_v1(req: RuntimeRtCoreSharedRequestV1) -> Res
         all_objects.push(co_path)
     for eo_path in req.extra_objects:
         all_objects.push(eo_path)
-
-    # Console-only closure omits runtime_font; provide a fallback stub so -Wl,-z,now
-    # resolves cleanly. On ELF/Mach-O it is __attribute__((weak)) and not exported
-    # via the version script; on MSVC/COFF (no weak definitions) omit it if an
-    # extra object already supplies runtime_font.
-    var has_extra_font = false
-    for eo_path in req.extra_objects:
-        if eo_path.replace("\\", "/").contains("runtime_font"):
-            has_extra_font = true
-    if not plan.c_sources.contains("runtime_font") and not (use_msvc and has_extra_font):
-        val font_stub_c = "{tmp_dir}/rt_core_font_stub.c"
-        val font_stub_obj = "{tmp_dir}/rt_core_font_stub{ext}"
-        val font_sym = "rt_font_load_" + "bytes"
-        val stub_lines: [text] = [
-            "#include <stdint.h>",
-            "#if defined(__GNUC__) || defined(__clang__)",
-            "__attribute__((weak))",
-            "#endif",
-            "int64_t " + font_sym + "(int64_t data_ptr, int64_t size) {",
-            "    (void)data_ptr;",
-            "    (void)size;",
-            "    return 0;",
-            "}"
-        ]
-        if not file_write(font_stub_c, stub_lines.join("\n") + "\n"):
-            val _rm = dir_remove_all(tmp_dir)
-            return Err("libsimple_rt_core: cannot write {font_stub_c}")
-        var fs_args: [text] = []
-        if use_msvc:
-            fs_args = ["/c", "/O2", "/MD", "/Fo{font_stub_obj}", font_stub_c]
-        elif plan.os_kind == "windows-mingw":
-            fs_args = ["-c", "-O2", "--target=" + hosted_mingw_clang_target(plan.triple), "-o", font_stub_obj, font_stub_c]
-        else:
-            fs_args = ["-c", "-O2", "-fPIC"]
-            for ta in hosted_cross_c_target_args(plan.triple, host_os(), host_arch()):
-                fs_args.push(ta)
-            fs_args.push("-o")
-            fs_args.push(font_stub_obj)
-            fs_args.push(font_stub_c)
-        val (fso, fse, fs_rc) = process_run(cc, fs_args)
-        if fs_rc != 0:
-            val _rm = dir_remove_all(tmp_dir)
-            return Err("libsimple_rt_core: font stub compile failed (exit {fs_rc}): {fse}{fso}")
-        all_objects.push(font_stub_obj)
 
     if plan.os_kind == "windows-mingw" or plan.os_kind == "windows-msvc":
         val dllmain_c = "{tmp_dir}/dllmain.c"

@@ -1,0 +1,106 @@
+"""Array / dict `.get(i)` with an inline `t.len() - k` index, `t` text.
+
+Regression guard for
+`doc/08_tracking/bug/cranelift_inline_text_len_array_get_raw_index_2026-12-09.md`:
+on the Cranelift lanes `ts.get(t.len() - 2)` read element 1 instead of 8,
+`t.len() - 7` answered None, and `t.len() + 6` (16, past the end) answered
+Some(e2). The `str.len` result is a raw i64 that Cranelift's vreg type map
+left untyped, so the raw index reached `rt_get`, which reads a tagged one.
+
+Run it under a NAMED engine and score the VERDICT LINE, never the exit code:
+
+    SIMPLE_EXECUTION_MODE=interpret bin/simple run src/app/test/cranelift_inline_text_len_array_get_probe.spl
+    SIMPLE_EXECUTION_MODE=jit       bin/simple run src/app/test/cranelift_inline_text_len_array_get_probe.spl
+"""
+
+struct ProbePt:
+    x: i64
+
+class ProbeBox:
+    v: i64
+
+fn untyped_get(xs: [text], k) -> text:
+    xs.get(k) ?? "<none>"
+
+fn untyped_for(xs: [text], ks) -> text:
+    var acc = ""
+    for k in ks:
+        acc = acc + (xs.get(k) ?? "<none>") + ","
+    acc
+
+fn erased_inline(d, s: text) -> text:
+    d.get(s.len() - 2) ?? "<none>"
+
+fn erased_inline_m7(d, s: text) -> text:
+    d.get(s.len() - 7) ?? "<none>"
+
+fn check(failures: [text], name: text, ok: bool) -> [text]:
+    if ok:
+        return failures
+    failures + [name]
+
+fn main():
+    val t = "0123456789"
+    val ts: [text] = ["e0", "e1", "e2", "e3", "e4", "e5", "e6", "e7", "e8", "e9"]
+    val xs: [i64] = [10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    val fs: [f64] = [0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5]
+    var ps: [ProbePt] = []
+    var bs: [ProbeBox] = []
+    for i in 0..10:
+        ps.push(ProbePt(x: 100 + i))
+        bs.push(ProbeBox(v: 200 + i))
+    var di: Dict<i64, text> = {}
+    di[8] = "d8"
+    di[1] = "d1"
+    di[3] = "d3"
+    var f = []
+    f = check(f, "text.inline", (ts.get(t.len() - 2) ?? "<none>") == "e8")
+    f = check(f, "text.inline_m9", (ts.get(t.len() - 9) ?? "<none>") == "e1")
+    f = check(f, "text.inline_m7", (ts.get(t.len() - 7) ?? "<none>") == "e3")
+    f = check(f, "text.oor", ts.get(t.len() + 6).is_none())
+    f = check(f, "text.neg", ts.get(t.len() - 18).is_none())
+    f = check(f, "text.byte_len", (ts.get(t.byte_len() - 2) ?? "<none>") == "e8")
+    f = check(f, "text.at", (ts.at(t.len() - 2) ?? "<none>") == "e8")
+    f = check(f, "text.char_count", (ts.get(t.char_count() - 2) ?? "<none>") == "e8")
+    f = check(f, "text.length", (ts.get(t.length() - 2) ?? "<none>") == "e8")
+    val tp = (1, 2, 3)
+    f = check(f, "tuple_len", (ts.get(tp.len() + 5) ?? "<none>") == "e8")
+    f = check(f, "i64.inline", (xs.get(t.len() - 2) ?? -1) == 18)
+    f = check(f, "i64.inline_m7", (xs.get(t.len() - 7) ?? -1) == 13)
+    f = check(f, "i64.oor", xs.get(t.len() + 6).is_none())
+    f = check(f, "f64.inline", (fs.get(t.len() - 2) ?? -1.0) == 8.5)
+    f = check(f, "f64.oor", fs.get(t.len() + 6).is_none())
+    var px = -1
+    if val p = ps.get(t.len() - 2):
+        px = p.x
+    f = check(f, "struct.inline", px == 108)
+    f = check(f, "struct.oor", ps.get(t.len() + 6).is_none())
+    var bv = -1
+    if val b = bs.get(t.len() - 7):
+        bv = b.v
+    f = check(f, "class.inline_m7", bv == 203)
+    f = check(f, "class.oor", bs.get(t.len() + 6).is_none())
+    f = check(f, "dict_i64.inline", (di.get(t.len() - 2) ?? "<none>") == "d8")
+    f = check(f, "dict_len", (ts.get(di.len() + 5) ?? "<none>") == "e8")
+    f = check(f, "erased.arr.inline", erased_inline(ts, t) == "e8")
+    f = check(f, "erased.arr.inline_m7", erased_inline_m7(ts, t) == "e3")
+    f = check(f, "erased.dict_i64.inline", erased_inline(di, t) == "d8")
+    f = check(f, "erased.dict_i64.inline_m7", erased_inline_m7(di, t) == "d3")
+    f = check(f, "untyped.index8", untyped_get(ts, 8) == "e8")
+    f = check(f, "untyped.index3", untyped_get(ts, 3) == "e3")
+    f = check(f, "untyped.index1", untyped_get(ts, 1) == "e1")
+    val ks: [i64] = [8, 1, 3]
+    f = check(f, "untyped.for", untyped_for(ts, ks) == "e8,e1,e3,")
+    val lam = \k: ts.get(k) ?? "<none>"
+    f = check(f, "lambda.index8", lam(8) == "e8")
+    f = check(f, "lambda.index1", lam(1) == "e1")
+    f = check(f, "arr_len_m1", (ts.get(ts.len() - 1) ?? "<none>") == "e9")
+    val idxs: [i64] = [8, 1]
+    f = check(f, "elem.index", (ts.get(idxs[0]) ?? "<none>") == "e8")
+    val nums: [i64] = [1, 2, 18]
+    f = check(f, "contains.inline", nums.contains(t.len() + 8))
+    f = check(f, "contains.inline_miss", not nums.contains(t.len() - 2))
+    if f.len() == 0:
+        print("PROBE VERDICT: PASS array/dict get with inline text len index answers by index")
+    else:
+        print("PROBE VERDICT: FAIL " + f.join(","))

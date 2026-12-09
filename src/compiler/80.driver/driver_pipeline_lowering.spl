@@ -23,7 +23,17 @@ use compiler.driver.driver_build.native_staged_codegen.{native_staged_codegen_fl
 use compiler.driver.driver_build.batch_memory_reclaim_v1.{batch_mir_reclaim_enabled_v1,
     batch_memory_accounting_verbose_v1, batch_mir_module_heap_bytes_v1,
     batch_mir_estimate_bytes_v1, batch_memory_record_module_live_v1,
-    batch_mir_claim_module_v1}
+    batch_mir_claim_module_v1, BatchMemoryCountersV1}
+use compiler.hir.frozen_provider_mmap_v1.{FPT2_VERSION_V1, FPT2_HEADER_BYTES_V1,
+    FrozenProviderMmapPortV1, FrozenProviderMappedHandleV1,
+    frozen_provider_mmap_parse_fpt2_header_v1, frozen_provider_mmap_detach_v1}
+use compiler.hir.frozen_provider_mmap_live_port_v1.{frozen_provider_mmap_port_live_v1}
+use compiler.hir.frozen_provider_table_v1.{frozen_provider_fpt2_attach_artifact_v1,
+    frozen_provider_fpt2_lookup_decl_v1, frozen_provider_overlay_new_v1,
+    frozen_provider_overlay_bind_v1}
+use compiler.mir.mir_frozen_provider_port_v1.{MirFrozenProviderPortV1,
+    mir_frozen_provider_port_inactive_v1, mir_frozen_provider_port_new_v1,
+    mir_frozen_provider_port_attach_handle_v1, mir_frozen_provider_port_attach_overlay_v1}
 use compiler.driver.driver_build.go_to_end.{go_to_end_enabled_v1, GO_TO_END_UNATTRIBUTED_V1}
 use compiler.driver.driver_build.native_mir_shard.{native_mir_shard_spec_v1, native_mir_shard_queue_v1,
     native_mir_shard_claim_cap_v1, native_mir_shard_claim_v1, native_mir_shard_lpt_order_v1,
@@ -36,7 +46,8 @@ use compiler.driver.driver_build.native_file_worker_reuse_v1.{FILE_WORKER_REUSE_
 use compiler.driver.driver_hir_recovery.{hir_shard_recovery_inventory, hir_shard_recovery_excluded, hir_shard_claim_reason_v1}
 use compiler.driver.driver_build.native_mir_fork_v1.{native_mir_fork_at_claim_loop_v1, native_mir_fork_exit_v1,
     native_mir_fork_child_cap_v1, native_mir_fork_batch_v1, native_mir_fork_budget_cap_v1,
-    native_mir_fork_solo_rows_v1, native_mir_fork_front_load_v1}
+    native_mir_fork_solo_rows_v1, native_mir_fork_front_load_v1,
+    native_mir_fork_is_child_v1, native_mir_fork_set_ir_shm_active_v1}
 use compiler.driver.driver_ice_boundary.{
     ice_boundary_module_start, ice_message_arena_aborted,
     ice_boundary_module_done, ice_boundary_fail, ice_boundary_keep_going
@@ -63,10 +74,11 @@ use compiler.driver.driver_mir_physical_owners.{driver_mir_physical_source_indic
     driver_mir_schedule_name_v1, driver_mir_placeholder_owner_v1, driver_mir_unit_scoped_v1,
     driver_mir_unit_provider_keys_v1, driver_mir_excluded_owner_v1}
 use compiler.driver.driver_worker_surface_closure_v1.{worker_hir_loads_restricted_v1}
-use compiler.driver.driver_hir_cache.{hir_cache_reload_body_v1}
+use compiler.driver.driver_hir_cache.{hir_cache_reload_body_v1, hir_cache_ir_shm_enabled_v1}
 use compiler.driver.driver_mir_shard_hir_residency_v1.{
     mir_shard_hir_residency_kind_v1, mir_shard_hir_residency_reload_key_v1,
-    mir_shard_hir_residency_mark_full_v1, hir_residency_any_armed_v1}
+    mir_shard_hir_residency_mark_full_v1, mir_shard_hir_residency_mark_evicted_v1,
+    hir_residency_any_armed_v1}
 use compiler.driver.driver_mir_provider_aliases.{driver_mir_checked_provider_alias_indices_v1}
 use compiler.mir._MirLowering.provider_metadata.{mir_provider_callable_key}
 use compiler.driver.driver_native_prelower_cache.{driver_native_prelower_build_admissible_v1,
@@ -100,6 +112,7 @@ use compiler.driver.smf.runtime_std_mir_emission_types_v1.{
 use compiler.frontend.frontend_target_cfg_receipt_v1.{frontend_cfg_receipt_valid_v1}
 use compiler.driver.smf.runtime_std_mir_emission_v1.{
     runtime_std_mir_emit_module_v1}
+use compiler.driver.driver_frozen_provider_bridge_v1.{driver_ir_shm_startup_probe_and_attach_v1}
 
 
 fn _driver_release_mir_surface_rows_v1(driver: CompilerDriver):
@@ -110,6 +123,21 @@ fn _driver_release_mir_surface_rows_v1(driver: CompilerDriver):
 fn _driver_release_mir_feed_v1(ctx: CompileContext):
     """Release the MIR provider feed array once lowering no longer reads it."""
     ctx.mir_feed_modules = []
+
+fn _driver_pipeline_fpt2_missing_provider_modules_v1(
+    sources: [SourceFile],
+    hir_modules: Dict<text, HirModule>
+) -> [text]:
+    var out: [text] = []
+    var seen: Dict<text, bool> = {}
+    var i = 0
+    while i < sources.len():
+        val mname = sources[i].module_name
+        if mname != "" and not hir_modules.has(mname) and not seen.contains_key(mname):
+            seen[mname] = true
+            out.push(mname)
+        i = i + 1
+    out
 
 fn _driver_mcdc_mir_mode(ctx: CompileContext) -> i64:
     # EXPLICIT COMPARISONS, not `match`. The default is "off" -> 0, yet the
@@ -485,6 +513,196 @@ fn driver_collect_mir_advisories(ctx: CompileContext, advisories: [MirError]):
         errors_raised: 0
     ))
     log_phase("mir_advisories:receipt:done")
+
+var _driver_batch_mir_reclaim_memo_v1: i64 = -1
+
+pub fn driver_pipeline_batch_mir_reclaim_memo_reset_v1():
+    _driver_batch_mir_reclaim_memo_v1 = -1
+
+# Memoized per-lowering-session resolution of SIMPLE_BATCH_MIR_RECLAIM so the
+# per-module claim loop never re-reads the environment. Explicit 0/1 always
+# wins; when unset, forked COW children and active IR-SHM shard workers enable
+# batch MIR reclaim automatically.
+# reason: driver-internal boolean toggles for batch reclaim and fork-child state
+@allow(primitive_api)
+pub fn driver_pipeline_batch_mir_reclaim_active_v1(ir_shm_active: bool, fork_child: bool) -> bool:
+    if _driver_batch_mir_reclaim_memo_v1 < 0:
+        val raw = (sosix_env_get_nullable("SIMPLE_BATCH_MIR_RECLAIM") ?? "").trim()
+        if raw == "1":
+            _driver_batch_mir_reclaim_memo_v1 = 1
+        elif raw == "0":
+            _driver_batch_mir_reclaim_memo_v1 = 0
+        elif raw == "":
+            _driver_batch_mir_reclaim_memo_v1 = if ir_shm_active or fork_child: 1 else: 0
+        else:
+            _driver_batch_mir_reclaim_memo_v1 = 0
+    _driver_batch_mir_reclaim_memo_v1 == 1
+
+fn _driver_pipeline_split_slab_path_v1(full_path: text) -> (text, text):
+    val norm = full_path.replace("\\", "/")
+    val slash = norm.rfind("/")
+    if slash < 0:
+        return (".", norm)
+    val dir = if slash == 0: "/" else: norm.substring(0, slash)
+    val rel = norm.substring(slash + 1)
+    (dir, rel)
+
+fn _driver_pipeline_probe_fpt2_generation_v1(
+    mmap_port: FrozenProviderMmapPortV1,
+    root_dir: text,
+    rel_path: text
+) -> i64:
+    match (mmap_port.open_fn)(root_dir, rel_path):
+        case Err(_): 0
+        case Ok(view):
+            val sz = (mmap_port.size_fn)(view)
+            val hdr_res = (mmap_port.read_slice_fn)(view, 0u64, FPT2_HEADER_BYTES_V1.to_u64())
+            _ = (mmap_port.close_fn)(view)
+            match hdr_res:
+                case Err(_): 0
+                case Ok(hdr):
+                    match frozen_provider_mmap_parse_fpt2_header_v1(hdr, sz):
+                        case Ok(parsed): parsed.generation
+                        case Err(_): 0
+
+var _driver_persistent_fpt2_handles_v1: [FrozenProviderMappedHandleV1] = []
+
+pub fn driver_pipeline_set_persistent_fpt2_handles_v1(handles: [FrozenProviderMappedHandleV1]):
+    var copy: [FrozenProviderMappedHandleV1] = []
+    for h in handles:
+        if h.open and h.magic_valid and h.format_version == FPT2_VERSION_V1:
+            copy.push(h)
+    _driver_persistent_fpt2_handles_v1 = copy
+
+pub fn driver_pipeline_clear_persistent_fpt2_handles_v1():
+    _driver_persistent_fpt2_handles_v1 = []
+
+fn _driver_pipeline_bind_fpt2_overlays_v1(
+    port_in: MirFrozenProviderPortV1,
+    mmap_port: FrozenProviderMmapPortV1,
+    handles: [FrozenProviderMappedHandleV1],
+    hir_modules: Dict<text, HirModule>
+) -> MirFrozenProviderPortV1:
+    var port = port_in
+    val mod_keys = hir_modules.keys()
+    var mk_idx = 0
+    while mk_idx < mod_keys.len():
+        val mkey = mod_keys[mk_idx]
+        val hir_mod: HirModule = hir_modules[mkey]
+        if hir_mod.name != "" and hir_mod.imports.len() > 0:
+            var overlay = frozen_provider_overlay_new_v1(hir_mod.name)
+            var bound_any = false
+            for imp in hir_mod.imports:
+                val span_label = imp.span.file + ":" + imp.span.line.to_text()
+                for item in imp.items:
+                    var h_idx = 0
+                    var resolved_bound = false
+                    while h_idx < handles.len() and not resolved_bound:
+                        val r = frozen_provider_fpt2_lookup_decl_v1(
+                            mmap_port, handles[h_idx], imp.module_path, item.name)
+                        if r.is_ok():
+                            val resolved = r.unwrap()
+                            val local_name = item.alias ?? item.name
+                            overlay = frozen_provider_overlay_bind_v1(
+                                overlay, local_name, resolved.decl.decl_ref,
+                                false, span_label, resolved.decl.is_inline)
+                            bound_any = true
+                            resolved_bound = true
+                        h_idx = h_idx + 1
+            if bound_any:
+                port = mir_frozen_provider_port_attach_overlay_v1(port, hir_mod.name, overlay)
+        mk_idx = mk_idx + 1
+    port
+
+pub fn driver_pipeline_build_fpt2_mir_port_from_handles_v1(
+    handles: [FrozenProviderMappedHandleV1],
+    hir_modules: Dict<text, HirModule>,
+    mmap_port: FrozenProviderMmapPortV1
+) -> MirFrozenProviderPortV1:
+    var valid_handles: [FrozenProviderMappedHandleV1] = []
+    for h in handles:
+        if h.open and h.magic_valid and h.format_version == FPT2_VERSION_V1:
+            valid_handles.push(h)
+    if valid_handles.len() == 0:
+        return mir_frozen_provider_port_inactive_v1(mmap_port)
+    val port = mir_frozen_provider_port_new_v1(mmap_port, valid_handles)
+    _driver_pipeline_bind_fpt2_overlays_v1(port, mmap_port, valid_handles, hir_modules)
+
+# Build a read-only MirFrozenProviderPortV1 from attached FPT2 slabs and
+# importer declaration overlays, ready for installation onto MirLowering before
+# fork_shared_heap_v1() so COW children inherit the port read-only.
+# reason: expected_generation and shm_enabled configure FPT2 slab attachment
+@allow(primitive_api)
+pub fn driver_pipeline_build_fpt2_mir_port_v1(
+    fpt2_paths: [text],
+    hir_modules: Dict<text, HirModule>,
+    mmap_port: FrozenProviderMmapPortV1,
+    shm_enabled: bool,
+    expected_generation: i64 = 0
+) -> MirFrozenProviderPortV1:
+    var port = mir_frozen_provider_port_inactive_v1(mmap_port)
+    if not shm_enabled or fpt2_paths.len() == 0:
+        return port
+    var handles: [FrozenProviderMappedHandleV1] = []
+    var idx = 0
+    while idx < fpt2_paths.len():
+        val slab_path = fpt2_paths[idx]
+        if slab_path != "":
+            val (root_dir, rel_path) = _driver_pipeline_split_slab_path_v1(slab_path)
+            val gen = if expected_generation > 0:
+                expected_generation
+            else:
+                _driver_pipeline_probe_fpt2_generation_v1(mmap_port, root_dir, rel_path)
+            if gen > 0:
+                val att = frozen_provider_fpt2_attach_artifact_v1(
+                    mmap_port, root_dir, rel_path, "fpt2-pack-{idx}", gen, "", true)
+                if att.is_ok():
+                    match att.unwrap().mapped_handle:
+                        case Some(h):
+                            if h.open and h.magic_valid and h.format_version == FPT2_VERSION_V1:
+                                handles.push(h)
+                        case None:
+                            pass_do_nothing
+        idx = idx + 1
+    if handles.len() == 0:
+        return port
+    port = mir_frozen_provider_port_new_v1(mmap_port, handles)
+    _driver_pipeline_bind_fpt2_overlays_v1(port, mmap_port, handles, hir_modules)
+
+pub fn driver_pipeline_close_fpt2_mir_port_v1(port: MirFrozenProviderPortV1):
+    for h in port.slab_handles:
+        if h.open:
+            _ = frozen_provider_mmap_detach_v1(port.mmap_port, h)
+
+fn _driver_pipeline_close_opt_fpt2_port_v1(port_opt: MirFrozenProviderPortV1?):
+    if val port = port_opt:
+        driver_pipeline_close_fpt2_mir_port_v1(port)
+
+fn _driver_pipeline_evict_batch_hir_v1(
+    ctx: CompileContext,
+    batch_reloaded_names: [text],
+    batch_reloaded_paths: [text]
+):
+    var ev_i = 0
+    while ev_i < batch_reloaded_names.len():
+        val ev_name = batch_reloaded_names[ev_i]
+        if ctx.hir_modules.contains_key(ev_name):
+            ctx.hir_modules.remove(ev_name)
+        if ev_i < batch_reloaded_paths.len():
+            val _evicted = mir_shard_hir_residency_mark_evicted_v1(batch_reloaded_paths[ev_i])
+        ev_i = ev_i + 1
+
+# Preserve lto_bitcode_handoff_v1 retirement gate: LTO admission is valid only
+# after all producer MIR modules are retired (live_mir_modules == 0).
+# reason: lto_mode scalar selects whether MIR retirement is mandatory before LTO
+@allow(primitive_api)
+pub fn driver_pipeline_lto_retirement_gate_ready_v1(
+    counters: BatchMemoryCountersV1,
+    lto_mode: i64
+) -> bool:
+    if lto_mode == 0:
+        return true
+    counters.live_mir_modules == 0
 
 impl CompilerDriver:
     # --------------------------------------------------------------------------
@@ -1419,6 +1637,23 @@ impl CompilerDriver:
             direct_lowering.free_param_struct_copies = driver_mir_frees_param_struct_copies(self.ctx.options)
             direct_lowering.free_returned_structs = driver_mir_frees_returned_structs(self.ctx.options)
             direct_lowering.free_literal_object_locals = driver_mir_frees_literal_object_locals(self.ctx.options)
+            self.ensure_ir_shm_configured_v1()
+            val ir_shm_active_now = self.ir_shm_enabled and hir_cache_ir_shm_enabled_v1()
+            native_mir_fork_set_ir_shm_active_v1(ir_shm_active_now)
+            var mir_fpt2_port_opt: MirFrozenProviderPortV1? = None
+            if ir_shm_active_now and self.ir_shm_fpt2_pack_paths.len() > 0:
+                val mir_fpt2_port = driver_pipeline_build_fpt2_mir_port_v1(
+                    self.ir_shm_fpt2_pack_paths, self.ctx.hir_modules,
+                    frozen_provider_mmap_port_live_v1(), true)
+                mir_fpt2_port_opt = Some(mir_fpt2_port)
+                if mir_fpt2_port.enabled:
+                    direct_lowering.install_frozen_provider_port_v1(mir_fpt2_port)
+            elif ir_shm_active_now and _driver_persistent_fpt2_handles_v1.len() > 0:
+                val persistent_mir_port = driver_pipeline_build_fpt2_mir_port_from_handles_v1(
+                    _driver_persistent_fpt2_handles_v1, self.ctx.hir_modules,
+                    frozen_provider_mmap_port_live_v1())
+                if persistent_mir_port.enabled:
+                    direct_lowering.install_frozen_provider_port_v1(persistent_mir_port)
             # Seal the provider session HERE, before the SIMPLE_MIR_FORK_WORKERS
             # fork point below: the key is a per-process seal counter value,
             # so every forked shard inherits this one root key. Sealing after
@@ -1524,10 +1759,12 @@ impl CompilerDriver:
                             mir_prescan_scope_cut_v1(prescan_owner_i, prescan_owner_keys.len()):
                         if not driver_mir_inventory_scope_end_v1(direct_lowering):
                             self.ctx.add_error("MIR struct prescan transient scope failed (chunk at {prescan_owner_i} of {prescan_owner_keys.len()} modules)")
+                            _driver_pipeline_close_opt_fpt2_port_v1(mir_fpt2_port_opt)
                             return false
                         prescan_scope_active = transient_array_scope_begin_v1()
                 if prescan_scope_active and not driver_mir_inventory_scope_end_v1(direct_lowering):
                     self.ctx.add_error("MIR struct prescan transient scope failed (phase scope, {prescan_owner_keys.len()} modules)")
+                    _driver_pipeline_close_opt_fpt2_port_v1(mir_fpt2_port_opt)
                     return false
             else:
                 # Cycle-118: the flagged unwrap-bind branch -- same corruptor
@@ -1549,10 +1786,12 @@ impl CompilerDriver:
                             mir_prescan_scope_cut_v1(direct_prescan_idx, self.ctx.sources.len()):
                         if not driver_mir_inventory_scope_end_v1(direct_lowering):
                             self.ctx.add_error("MIR struct prescan transient scope failed (chunk at {direct_prescan_idx} of {self.ctx.sources.len()} modules)")
+                            _driver_pipeline_close_opt_fpt2_port_v1(mir_fpt2_port_opt)
                             return false
                         direct_prescan_scope_active = transient_array_scope_begin_v1()
                 if direct_prescan_scope_active and not driver_mir_inventory_scope_end_v1(direct_lowering):
                     self.ctx.add_error("MIR struct prescan transient scope failed (phase scope, {self.ctx.sources.len()} modules)")
+                    _driver_pipeline_close_opt_fpt2_port_v1(mir_fpt2_port_opt)
                     return false
             # PM3 unit lane: imports resolved through TLDR summary surfaces
             # have no HIR here, so the prescan above registered no call-origin
@@ -1576,6 +1815,13 @@ impl CompilerDriver:
                     param_rows.owners, param_rows.names, param_rows.param_counts,
                     param_rows.param_names_flat, param_rows.param_defaults_flat)
                 print "[mir-setup] surface-param-rows rows={surface_param_rows} candidates={param_rows.names.len()}"
+            if direct_lowering.has_frozen_provider_port_v1():
+                val fpt2_missing_mods = _driver_pipeline_fpt2_missing_provider_modules_v1(
+                    self.ctx.sources, self.ctx.hir_modules)
+                if fpt2_missing_mods.len() > 0:
+                    val fpt2_layouts_loaded = direct_lowering.prescan_frozen_provider_modules_v1(fpt2_missing_mods)
+                    if fpt2_layouts_loaded > 0:
+                        print "[ir-shm] mir-fpt2-prescan modules={fpt2_missing_mods.len()} layouts={fpt2_layouts_loaded}"
             _driver_release_mir_surface_rows_v1(self)
             log_phase("aot:mir_setup:struct_prescan:done")
             log_phase("aot:mir_setup:enum_inventory:start")
@@ -1609,6 +1855,7 @@ impl CompilerDriver:
                     log_phase("aot:mir_setup:enum_inventory visited={enum_inventory_idx} total={enum_inventory_modules.len()}")
             if enum_scope_active and not driver_mir_inventory_scope_end_v1(direct_lowering):
                 self.ctx.add_error("MIR enum inventory transient scope failed (phase scope, {enum_inventory_modules.len()} modules)")
+                _driver_pipeline_close_opt_fpt2_port_v1(mir_fpt2_port_opt)
                 return false
             log_phase("aot:mir_setup:enum_inventory:done")
             log_phase("aot:mir_setup:composite_inventory:start")
@@ -1630,6 +1877,7 @@ impl CompilerDriver:
                     log_phase("aot:mir_setup:composite_inventory visited={composite_inventory_idx} total={enum_inventory_modules.len()}")
             if composite_scope_active and not driver_mir_inventory_scope_end_v1(direct_lowering):
                 self.ctx.add_error("MIR composite inventory transient scope failed (phase scope, {enum_inventory_modules.len()} modules)")
+                _driver_pipeline_close_opt_fpt2_port_v1(mir_fpt2_port_opt)
                 return false
             log_phase("aot:mir_setup:composite_inventory:done")
             enum_inventory_modules = []
@@ -1680,6 +1928,7 @@ impl CompilerDriver:
                 if mir_shard_key == "" or not hir_shard_recovery_inventory(
                         mir_shard_queue, mir_shard_key, staged_source_names):
                     self.ctx.add_error("MIR shard ledger inventory refused for this worker")
+                    _driver_pipeline_close_opt_fpt2_port_v1(mir_fpt2_port_opt)
                     return false
                 # Excluded rows are never claimed; tell recovery so an exhausted
                 # root is not counted unfinished (and the frontend not rerun).
@@ -1699,6 +1948,7 @@ impl CompilerDriver:
                             mir_excluded_names = mir_excluded_names.push(excl_name)
                 if not hir_shard_recovery_excluded(mir_shard_queue, mir_shard_key, mir_excluded_names):
                     self.ctx.add_error("MIR shard ledger exclusion record refused for this worker")
+                    _driver_pipeline_close_opt_fpt2_port_v1(mir_fpt2_port_opt)
                     return false
             # Shard workers walk the schedule largest-first (source byte
             # length, canonical-name tie-break) so the slowest modules start
@@ -1773,7 +2023,9 @@ impl CompilerDriver:
                             self.ctx.mir_modules[prelower_skip_name] = prelower_skip_mir
                             if prelower_skip_name == "app.cli.bootstrap_main":
                                 self.ctx.set_bootstrap_entry_mir(prelower_skip_name, prelower_skip_mir)
-                        if not self.publish_runtime_std_mir_emissions_v1(): return false
+                        if not self.publish_runtime_std_mir_emissions_v1():
+                            _driver_pipeline_close_opt_fpt2_port_v1(mir_fpt2_port_opt)
+                            return false
                         _driver_release_mir_feed_v1(self.ctx)
                         mir_unit_providers = []
                         mir_source_indices = []
@@ -1781,6 +2033,7 @@ impl CompilerDriver:
                         staged_source_names = []
                         mir_shard_only_set = {}
                         prelower_names = []
+                        _driver_pipeline_close_opt_fpt2_port_v1(mir_fpt2_port_opt)
                         return self.ctx.error_count_value == 0
             # EXPERIMENTAL SIMPLE_MIR_FORK_WORKERS fork point (armed only by
             # aot_compile_mir_shard_v1; driver_build/native_mir_fork_v1.spl).
@@ -1793,6 +2046,7 @@ impl CompilerDriver:
             if mir_shard_queue != "":
                 val (fork_role, fork_code) = native_mir_fork_at_claim_loop_v1()
                 if fork_role == "root":
+                    _driver_pipeline_close_opt_fpt2_port_v1(mir_fpt2_port_opt)
                     native_mir_fork_exit_v1(fork_code)
                     return false
                 if fork_role == "child":
@@ -1839,6 +2093,11 @@ impl CompilerDriver:
                 reuse_plan = sosix_env_get_nullable(FILE_WORKER_REUSE_ENV_V1) ?? ""
             val reuse_rows = file_worker_reuse_load_v1(reuse_plan)
             var fallback_entry_index = -1
+            driver_pipeline_batch_mir_reclaim_memo_reset_v1()
+            val batch_mir_reclaim_on = driver_pipeline_batch_mir_reclaim_active_v1(
+                ir_shm_active_now, native_mir_fork_is_child_v1())
+            var batch_reloaded_paths: [text] = []
+            var batch_reloaded_names: [text] = []
             while direct_pos < mir_source_indices.len():
                 # Schedule position; the entry flag below keys on it, not on
                 # the walk counter.
@@ -1878,6 +2137,7 @@ impl CompilerDriver:
                             mir_shard_queue, name_direct, mir_shard_key)
                         if mir_shard_claim < 0:
                             self.ctx.add_error("MIR shard ledger refused claim for {name_direct}: {hir_shard_claim_reason_v1(mir_shard_claim)}")
+                            _driver_pipeline_close_opt_fpt2_port_v1(mir_fpt2_port_opt)
                             return false
                         mir_shard_owned = mir_shard_claim == 1
                     if not mir_shard_owned:
@@ -1892,11 +2152,13 @@ impl CompilerDriver:
                         val recorded_source = native_file_worker_record_source_v1(mir_shard_queue, name_direct, src_direct.path)
                         if recorded_source.is_err():
                             self.ctx.add_error(recorded_source.unwrap_err())
+                            _driver_pipeline_close_opt_fpt2_port_v1(mir_fpt2_port_opt)
                             return false
                     if val reused = file_worker_reuse_lookup_index_v1(reuse_rows, src_direct.path):
                         if not native_mir_shard_publish_pass_v1(mir_shard_queue, name_direct,
                                 reused.cached_object, reused.functions, reused.statics, reused.capsule):
                             self.ctx.add_error("MIR shard ledger refused cached object for {name_direct}")
+                            _driver_pipeline_close_opt_fpt2_port_v1(mir_fpt2_port_opt)
                             return false
                         direct_pos = direct_pos + 1
                         continue
@@ -1919,6 +2181,9 @@ impl CompilerDriver:
                         if residency_full.is_some():
                             self.ctx.hir_modules[source_lookup_name] = residency_full.unwrap()
                             mir_shard_hir_residency_mark_full_v1(src_direct.path)
+                            if not driver_source_matches_entry(self.ctx, src_direct.path, name_direct):
+                                batch_reloaded_paths.push(src_direct.path)
+                                batch_reloaded_names.push(source_lookup_name)
                         else:
                             print "[mir-shard] hir-residency body reload refused module={name_direct} path={src_direct.path}; this module fails closed"
                             self.ctx.hir_modules.remove(source_lookup_name)
@@ -1998,6 +2263,7 @@ impl CompilerDriver:
                             mir_failed_modules = build_phase_record_failed_module_v1(mir_failed_modules, true)
                             log_build_progress("mir", "modules", direct_pos + 1,
                                 mir_source_indices.len(), name_direct, 4, 6, mir_failed_modules, 0, "running")
+                            _driver_pipeline_close_opt_fpt2_port_v1(mir_fpt2_port_opt)
                             return false
                     lowered_entry
                 else:
@@ -2028,7 +2294,7 @@ impl CompilerDriver:
                     if name_direct == "app.cli.bootstrap_main":
                         self.ctx.set_bootstrap_entry_mir(name_direct, mir_direct)
                     val reclaim_on = self.native_staged_codegen.active and
-                        batch_mir_reclaim_enabled_v1() and
+                        batch_mir_reclaim_on and
                         name_direct != "app.cli.bootstrap_main"
                     val runtime_bytes = if reclaim_on or batch_memory_accounting_verbose_v1():
                         batch_mir_module_heap_bytes_v1(mir_direct)
@@ -2070,7 +2336,12 @@ impl CompilerDriver:
                         staged_pending, self.native_staged_codegen.batch_size,
                         direct_pos, mir_source_indices.len()):
                     if not self.native_staged_codegen_flush_v1(staged_batch_mir_failed and not go_to_end_active):
+                        _driver_pipeline_close_opt_fpt2_port_v1(mir_fpt2_port_opt)
                         return false
+                    if hir_residency_any_armed_v1() and (batch_mir_reclaim_on or native_mir_fork_is_child_v1()) and batch_reloaded_names.len() > 0:
+                        _driver_pipeline_evict_batch_hir_v1(self.ctx, batch_reloaded_names, batch_reloaded_paths)
+                        batch_reloaded_paths = []
+                        batch_reloaded_names = []
                     staged_pending = 0
                     staged_batch_mir_failed = false
             _driver_release_mir_feed_v1(self.ctx)
@@ -2082,7 +2353,12 @@ impl CompilerDriver:
                     self.native_staged_codegen.active, go_to_end_active,
                     staged_pending, mir_failed_modules):
                 if not self.native_staged_codegen_flush_v1(staged_batch_mir_failed):
+                    _driver_pipeline_close_opt_fpt2_port_v1(mir_fpt2_port_opt)
                     return false
+                if hir_residency_any_armed_v1() and (batch_mir_reclaim_on or native_mir_fork_is_child_v1()) and batch_reloaded_names.len() > 0:
+                    _driver_pipeline_evict_batch_hir_v1(self.ctx, batch_reloaded_names, batch_reloaded_paths)
+                    batch_reloaded_paths = []
+                    batch_reloaded_names = []
             # go-to-end: the whole schedule was attempted (no early return).
             self.go_to_end.mir_scan_complete = true
             log_phase("aot:mir_diagnostics:errors:start")
@@ -2102,8 +2378,12 @@ impl CompilerDriver:
                 val staged_failed_list = staged_failed.join("; ")
                 self.ctx.add_error("staged native codegen: {staged_failed.len()} batch(es) failed: {staged_failed_list}")
             if self.ctx.error_count_value != 0:
+                _driver_pipeline_close_opt_fpt2_port_v1(mir_fpt2_port_opt)
                 return false
-            if not self.publish_runtime_std_mir_emissions_v1(): return false
+            if not self.publish_runtime_std_mir_emissions_v1():
+                _driver_pipeline_close_opt_fpt2_port_v1(mir_fpt2_port_opt)
+                return false
+            _driver_pipeline_close_opt_fpt2_port_v1(mir_fpt2_port_opt)
             return self.ctx.error_count_value == 0
 
         # Canonical constructor — this was a SECOND hand-duplicated
@@ -2115,6 +2395,22 @@ impl CompilerDriver:
         lowering.free_param_struct_copies = driver_mir_frees_param_struct_copies(self.ctx.options)
         lowering.free_returned_structs = driver_mir_frees_returned_structs(self.ctx.options)
         lowering.free_literal_object_locals = driver_mir_frees_literal_object_locals(self.ctx.options)
+        self.ensure_ir_shm_configured_v1()
+        val fallback_ir_shm_active = self.ir_shm_enabled and hir_cache_ir_shm_enabled_v1()
+        var fallback_fpt2_port_opt: MirFrozenProviderPortV1? = None
+        if fallback_ir_shm_active and self.ir_shm_fpt2_pack_paths.len() > 0:
+            val fallback_fpt2_port = driver_pipeline_build_fpt2_mir_port_v1(
+                self.ir_shm_fpt2_pack_paths, self.ctx.hir_modules,
+                frozen_provider_mmap_port_live_v1(), true)
+            fallback_fpt2_port_opt = Some(fallback_fpt2_port)
+            if fallback_fpt2_port.enabled:
+                lowering.install_frozen_provider_port_v1(fallback_fpt2_port)
+        elif fallback_ir_shm_active and _driver_persistent_fpt2_handles_v1.len() > 0:
+            val persistent_fallback_port = driver_pipeline_build_fpt2_mir_port_from_handles_v1(
+                _driver_persistent_fpt2_handles_v1, self.ctx.hir_modules,
+                frozen_provider_mmap_port_live_v1())
+            if persistent_fallback_port.enabled:
+                lowering.install_frozen_provider_port_v1(persistent_fallback_port)
         lowering.provider_session_requested_key = mir_provider_session_content_key_v1(self.ctx.mir_feed_modules)
         if not allow_bootstrap_shortcuts:
             lowering.use_explicit_semantic_policy()
@@ -2134,6 +2430,11 @@ impl CompilerDriver:
                 lowering.prescan_module_struct_names(
                     self.ctx.hir_modules, prescan_provider_keys[prescan_provider_i])
                 prescan_provider_i = prescan_provider_i + 1
+            if lowering.has_frozen_provider_port_v1():
+                val fb_fpt2_missing_mods = _driver_pipeline_fpt2_missing_provider_modules_v1(
+                    self.ctx.sources, self.ctx.hir_modules)
+                if fb_fpt2_missing_mods.len() > 0:
+                    val _fb_loaded = lowering.prescan_frozen_provider_modules_v1(fb_fpt2_missing_mods)
             var fallback_done = 0
             var fallback_failed = 0
             for hir_module in self.ctx.mir_feed_modules:
@@ -2161,7 +2462,9 @@ impl CompilerDriver:
                     if not may_continue or mir_module_completion_progress_due(fallback_done, self.ctx.mir_feed_modules.len()):
                         log_build_progress("mir", "modules", fallback_done,
                             self.ctx.mir_feed_modules.len(), name, 4, 6, fallback_failed, 0, "running")
-                    if not may_continue: return false
+                    if not may_continue:
+                        _driver_pipeline_close_opt_fpt2_port_v1(fallback_fpt2_port_opt)
+                        return false
                     continue
                 val module_errors_before = lowering.errors.len()
                 val scoped_fallback = lowering.lower_module_transient_scoped(hir_module, self.ctx.mir_feed_modules, true)
@@ -2176,6 +2479,7 @@ impl CompilerDriver:
                     fallback_failed = build_phase_record_failed_module_v1(fallback_failed, true)
                     log_build_progress("mir", "modules", fallback_done,
                         self.ctx.mir_feed_modules.len(), name, 4, 6, fallback_failed, 0, "running")
+                    _driver_pipeline_close_opt_fpt2_port_v1(fallback_fpt2_port_opt)
                     return false
                 ice_boundary_module_done(name, "mir_lower")
                 var mir_module: MirModule = scoped_fallback.unwrap()
@@ -2197,6 +2501,7 @@ impl CompilerDriver:
             mir_unit_providers = []
             mir_source_indices = []
             log_debug("[lower_to_mir] MIR done")
+        _driver_pipeline_close_opt_fpt2_port_v1(fallback_fpt2_port_opt)
         return self.ctx.error_count_value == 0
         for src3 in self.ctx.sources:
             val name = src3.module_name

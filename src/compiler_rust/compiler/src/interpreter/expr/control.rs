@@ -296,6 +296,7 @@ pub(super) fn eval_control_expr(
             }
 
             for arm in arms {
+                crate::interpreter::check_pattern_uninitialized_block_enum(&arm.pattern, env)?;
                 let mut arm_bindings = HashMap::new();
                 if crate::interpreter::interpreter_patterns::match_arm_matches(&arm.pattern, &subject_val, &mut arm_bindings, enums, classes)? {
                     if let Some(guard) = &arm.guard {

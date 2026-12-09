@@ -1,12 +1,10 @@
 # Item 5 immutable artifact mapping acceptance criteria
 
-Status: NOT_IMPLEMENTED. These are planned observable acceptance criteria, not executed evidence.
+Status: COVERED FOR TRACK 2 IR-SHM (`SCN-SHM-01..08` in `test/03_system/app/compiler/feature/carbon_cross_process_ir_cache_sharing_spec.spl`); original item-5 runtime provider skeleton (`test/03_system/runtime/provider/item5_pending/p02_immutable_mapping_spec.spl`) remains separate.
 
 Scope: I5-02, I5-03, I5-04 and I5-08: immutable bytes, mapping identity, sealed compiled artifacts and retained-root receipts.
 
 Authority: the selected requirements in `doc/02_requirements/feature/runtime_optional_provider_binary_size_optimization.md` and the existing I5-01 through I5-14 acceptance plan remain intact. This package does not certify the whole item, any host, or any release.
-
-The matching SSpec contains explicit failing skeletons only. It intentionally has no implementation helpers, fake success or execution results. No runtime, compiler, verification or doc generation is requested for this scaffold.
 
 | Criterion | Requirement | Setup | Action | Observable threshold | Status |
 |---|---|---|---|---|---|

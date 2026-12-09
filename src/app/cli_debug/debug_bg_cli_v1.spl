@@ -1,19 +1,21 @@
 # reason: broker wire contract fixes i64 cursors/timeouts and text ids (design sections 5-6).
 #![allow(primitive_api)]
-# `simple debug` background/CI wiring (design item G): pure argument parser, mode inputs
-# and renderers, plus the in-process broker seam used until the cross-process launch (item H).
+# `simple debug` background/CI wiring (design item G): pure argument parser, mode inputs,
+# renderers and the cross-process broker client (owner = debug_owner_main_v1.spl).
 use std.common.json.serializer.{json_escape_string}
 use std.common.debug.contracts_v1.{debug_wire_v1}
-use std.nogc_sync_mut.io_runtime.{env_get_or, file_exists, time_now_monotonic_ms}
+use std.nogc_sync_mut.io_runtime.{env_get_or, file_exists, getpid, time_now_unix_micros, time_now_monotonic_ms}
 use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+use std.daemon_sdk.lock.{is_daemon_running}
 use app.debug_broker.ids.{qualified_id_grammar_ok, qualified_id_format}
-use app.debug_broker.state.{SessionRecordV1, TargetStateV1}
-use app.debug_broker.protocol_v1.{BrokerStatusV1, BrokerReplyV1, broker_request_v1}
+use app.debug_broker.state.{SessionRecordV1, SessionStateV1, TargetStateV1}
+use app.debug_broker.protocol_v1.{BrokerStatusV1, BrokerReplyV1, BrokerRequestV1, broker_request_v1, broker_reply_v1}
 use app.debug_broker.selection.{SelectionInputV1, ModeInputV1, DebugModeV1, ResourceKindV1, select_session, select_mode, classify_inspect_resource}
 use app.debug_broker.help.{help_topic}
 use app.debug_broker.registry.{registry_root, registry_current}
-use app.debug_broker.owner.{BrokerOwnerV1, owner_start, owner_handle_b}
-use app.cli_debug.debug_broker_adapter_v1.{DebugServiceBackendV1, debug_service_backend_v1}
+use app.debug_broker.transport.{broker_config, broker_call, broker_read_incarnation}
+use app.debug_broker.spawn.{broker_ensure_owner_kind}
+use app.debug_broker.launch_payload.{launch_payload_with_sink}
 use app.cli_debug.ci_failure_contract_v1.{CiFileSinkV1}
 use app.cli_debug.ci_supervisor_v1.{CiRunSpecV1, ci_supervise_v1}
 
@@ -31,6 +33,9 @@ pub struct DebugBgArgsV1:
     after: i64
     timeout_ms: i64
     backend: text
+    output_file: text
+    output_given: bool
+    stop_gen: i64
 
 fn is_digits(s: text) -> bool:
     if s.byte_len() == 0:
@@ -59,8 +64,11 @@ pub fn debug_duration_ms_v1(s: text) -> Result<i64, text>:
         return Err("invalid duration '{s}': expected e.g. 500ms, 5s, 2m")
     Ok((digits.to_int() ?? 0) * unit)
 
+fn is_mutation_verb(a: text) -> bool:
+    a == "resume" or a == "step" or a == "close"
+
 fn is_sub(a: text) -> bool:
-    a == "wait" or a == "help" or a == "inspect"
+    a == "wait" or a == "help" or a == "inspect" or is_mutation_verb(a)
 
 pub fn parse_debug_bg_args(args: [text]) -> Result<DebugBgArgsV1, text>:
     var sub = ""
@@ -72,17 +80,23 @@ pub fn parse_debug_bg_args(args: [text]) -> Result<DebugBgArgsV1, text>:
     var flag_ci = false
     var daemon = ""
     var output = "session"
+    var output_file = ""
+    var output_given = false
     var force_session = false
     var after = 0
     var timeout_ms = 5000
     var backend = ""
+    var stop_gen = -1
     var i = 0
     if args.len() > 0 and is_sub(args[0]):
         sub = args[0]
         i = 1
     while i < args.len():
         val a = args[i]
-        if a == "--bg" or a == "--background":
+        # Everything after the program belongs to the inferior (unchanged sdb REPL argv).
+        if sub == "" and program != "":
+            run_args.push(a)
+        elif a == "--bg" or a == "--background":
             flag_bg = true
         elif a == "--interactive":
             flag_interactive = true
@@ -94,17 +108,24 @@ pub fn parse_debug_bg_args(args: [text]) -> Result<DebugBgArgsV1, text>:
             backend = "interpreter"
         elif a == "--lldb":
             backend = "lldb"
-        elif a == "--daemon" or a == "--output" or a == "--after" or a == "--timeout" or a == "--backend":
+        elif a == "--daemon" or a == "--output" or a == "--output-file" or a == "--after" or a == "--timeout" or a == "--backend" or a == "--stop":
             if i + 1 >= args.len():
                 return Err("{a} requires a value")
             val v = args[i + 1]
             i = i + 1
             if a == "--daemon":
                 daemon = v
+            elif a == "--output-file":
+                output_file = v
             elif a == "--output":
+                output_given = true
                 if v != "session" and v != "file" and v != "both":
                     return Err("invalid --output '{v}': expected session, file or both")
                 output = v
+            elif a == "--stop":
+                if not is_digits(v):
+                    return Err("invalid --stop '{v}': expected a non-negative stop generation")
+                stop_gen = v.to_int() ?? 0
             elif a == "--after":
                 if not is_digits(v):
                     return Err("invalid --after '{v}': expected a non-negative cursor")
@@ -117,17 +138,16 @@ pub fn parse_debug_bg_args(args: [text]) -> Result<DebugBgArgsV1, text>:
                 backend = v
         elif sub != "" and target == "":
             target = a
-        elif sub == "" and program == "":
-            program = a
         elif sub == "":
-            run_args.push(a)
+            program = a
         i = i + 1
-    if sub == "wait":
+    if sub == "wait" or is_mutation_verb(sub):
         if not qualified_id_grammar_ok(target):
-            return Err("wait requires a qualified session id <daemon>/<sid>, e.g. host/d17")
+            return Err("{sub} requires a qualified session id <daemon>/<sid>, e.g. host/d17")
     Ok(DebugBgArgsV1(sub: sub, target: target, program: program, run_args: run_args,
         flag_bg: flag_bg, flag_interactive: flag_interactive, flag_ci: flag_ci, daemon: daemon,
-        output: output, force_session: force_session, after: after, timeout_ms: timeout_ms, backend: backend))
+        output: output, force_session: force_session, after: after, timeout_ms: timeout_ms, backend: backend,
+        output_file: output_file, output_given: output_given, stop_gen: stop_gen))
 
 pub fn debug_mode_input_v1(a: DebugBgArgsV1, env_ci: text, agent_ctx: bool, stdin_tty: bool, stdout_tty: bool) -> ModeInputV1:
     ModeInputV1(flag_bg: a.flag_bg, flag_interactive: a.flag_interactive, flag_ci: a.flag_ci,
@@ -145,11 +165,14 @@ pub fn debug_agent_ctx_from_env() -> bool:
 pub fn render_running_v1(qid: text, output_path: text) -> [text]:
     ["RUNNING {qid}", "Output: {output_path}", "Next: simple debug wait {qid} --after 0 --timeout 5s"]
 
-pub fn render_wait_v1(qid: text, state: text, stop: i64, cursor: i64, hint: text) -> [text]:
-    val head = "{state} {qid}  stop={stop}  cursor={cursor}"
+# The one executable next command for a wait/inspect reply (text `Next:` and JSON argv agree).
+pub fn wait_next_v1(qid: text, state: text, hint: text) -> text:
     if state == "STOPPED":
-        return [head, "Next: simple debug inspect {qid} --stop {stop}"]
-    [head, "Next: {hint}"]
+        return "simple debug inspect {qid}"
+    hint
+
+pub fn render_wait_v1(qid: text, state: text, stop: i64, cursor: i64, hint: text) -> [text]:
+    ["{state} {qid}  stop={stop}  cursor={cursor}", "Next: {wait_next_v1(qid, state, hint)}"]
 
 fn json_str(s: text) -> text:
     "\"" + json_escape_string(s) + "\""
@@ -194,39 +217,15 @@ fn shown(json: bool, lines: [text], status: text, qid: text, cursor: i64, hint: 
         return [render_json_v1(status, qid, cursor, argv_of(hint))]
     lines
 
-fn debug_fail_v1(json: bool, reason: text, code: i64) -> DebugOutV1:
+pub fn debug_fail_v1(json: bool, reason: text, code: i64) -> DebugOutV1:
     if json:
         return DebugOutV1(code: code, lines: [render_error_json_v1(reason)])
     DebugOutV1(code: code, lines: ["Error: {reason}"])
 
-# ---- in-process broker seam ----
-# ponytail: the owner loop runs in this process behind one seam. Item H replaces
-# `seam_call` with the real cross-process launch (transport + runner-scoped owner), after
-# which `wait`/`inspect` from a second invocation will see sessions launched by the first.
-# Until then a session only exists for the lifetime of one `simple debug` process.
-pub struct BrokerSeamV1:
-    owner: BrokerOwnerV1
-    backend: DebugServiceBackendV1
-
-pub fn seam_new(daemon: text) -> BrokerSeamV1:
-    BrokerSeamV1(owner: owner_start(daemon, 0, 0, [], time_now_monotonic_ms(), 64, 1), backend: debug_service_backend_v1())
-
-pub struct SeamCallV1:
-    seam: BrokerSeamV1
-    reply: BrokerReplyV1
-
-pub fn seam_call(seam: BrokerSeamV1, op: text, daemon: text, sid: text, payload: text, after: i64, timeout_ms: i64) -> SeamCallV1:
-    val now = time_now_monotonic_ms()
-    val rid = "cli-{now}-{op}-{sid}"
-    val inc = if op == "launch": 0 else: seam.owner.incarnation
-    val req = broker_request_v1(rid, op, daemon, sid, inc, "", 0, after, timeout_ms,
-        debug_wire_v1(rid, "{daemon}/{sid}", "control", "debug", op, "text", payload))
-    val step = owner_handle_b(seam.owner, seam.backend, req, now)
-    SeamCallV1(seam: BrokerSeamV1(owner: step.owner, backend: step.backend), reply: step.reply)
-
-pub struct SeamOutV1:
-    seam: BrokerSeamV1
-    out: DebugOutV1
+# ---- cross-process broker client ----
+# `simple debug` is a thin client: the broker owner is a separate detached process
+# (src/app/cli_debug/debug_owner_main_v1.spl) that outlives this one, so a second
+# `simple debug wait <d>/<sid>` invocation sees sessions a first one launched.
 
 fn debug_root_display() -> text:
     env_get_or("SIMPLE_DEBUG_ROOT", ".simple/debug")
@@ -246,66 +245,247 @@ fn resolve_daemon(explicit: text, qualified: text) -> Result<text, text>:
 fn split_qid(qid: text) -> [text]:
     qid.split("/")
 
-fn seam_out(seam: BrokerSeamV1, out: DebugOutV1) -> SeamOutV1:
-    SeamOutV1(seam: seam, out: out)
+# Unique per invocation and per call; never reused for a retry of a different payload.
+fn new_request_id(op: text) -> text:
+    "cli-{getpid()}-{time_now_unix_micros()}-{op}"
 
-# `daemon` is already resolved (explicit > task env > registry current > local).
-pub fn debug_bg_launch_on_v1(seam: BrokerSeamV1, daemon: text, a: DebugBgArgsV1, json: bool) -> SeamOutV1:
-    if a.program == "":
-        return seam_out(seam, debug_fail_v1(json, "--bg requires a program: simple debug --bg <program>", 2))
-    val call = seam_call(seam, "launch", daemon, "", a.program, 0, 5000)
-    match call.reply.record:
+# Agent default is both (journal + file); an explicit --output wins.
+pub fn debug_output_mode_v1(a: DebugBgArgsV1) -> text:
+    if a.output_given:
+        return a.output
+    "both"
+
+# The launch request: program + run_args travel in the payload (P2: they used to be dropped).
+pub fn debug_launch_request_v1(a: DebugBgArgsV1, daemon: text, rid: text) -> BrokerRequestV1:
+    val payload = launch_payload_with_sink([a.program] + a.run_args, debug_output_mode_v1(a), a.output_file)
+    broker_request_v1(rid, "launch", daemon, "", 0, "", 0, 0, 30000,
+        debug_wire_v1(rid, daemon, "control", "debug", "launch", "text", payload))
+
+fn session_request(op: text, daemon: text, sid: text, incarnation: i64, after: i64, timeout_ms: i64) -> BrokerRequestV1:
+    val rid = new_request_id(op)
+    broker_request_v1(rid, op, daemon, sid, incarnation, "", 0, after, timeout_ms,
+        debug_wire_v1(rid, "{daemon}/{sid}", "control", "debug", op, "text", ""))
+
+val OWNER_SCRIPT_REL: text = "src/app/cli_debug/debug_owner_main_v1.spl"
+
+# The owner script lives in the installed simple root, not the caller's cwd: an explicit
+# override wins, else the nearest ancestor of the binary (bin/simple -> 1 up,
+# bin/release/<triple>/simple -> 3 up) that holds the script, else the cwd-relative path.
+pub fn owner_script_for_exe(exe: text, override: text) -> text:
+    if override != "":
+        return override
+    var dir = exe.replace("\\", "/")
+    var depth = 0
+    while depth < 6:
+        val i = dir.last_index_of("/")
+        if i < 0:
+            break
+        dir = dir.substring(0, i)
+        val cand = "{dir}/{OWNER_SCRIPT_REL}"
+        if file_exists(cand):
+            return cand
+        depth = depth + 1
+    OWNER_SCRIPT_REL
+
+fn owner_script_path() -> text:
+    owner_script_for_exe(self_exe_path() ?? "", env_get_or("SIMPLE_DEBUG_OWNER_SCRIPT", ""))
+
+# Find a live owner, else spawn one. Replacement happens only for a proven-Absent owner;
+# a live lock holder that fails to answer is reported, never killed or replaced.
+fn ensure_owner(root: text, daemon: text) -> Result<bool, text>:
+    broker_ensure_owner_kind(root, daemon, "debug", self_exe_path() ?? "bin/simple", owner_script_path())
+
+fn call_existing(daemon: text, op: text, sid: text, after: i64, timeout_ms: i64) -> BrokerReplyV1:
+    val cfg = broker_config(registry_root(), daemon)
+    val req = session_request(op, daemon, sid, broker_read_incarnation(cfg), after, timeout_ms)
+    if not is_daemon_running(cfg.lock_path):
+        return broker_reply_v1(req.request_id, BrokerStatusV1.OwnerLost, "no live broker owner for daemon '{daemon}'", None, 0, 0, "")
+    broker_call(cfg, req, timeout_ms + 10000)
+
+fn reply_ok(r: BrokerReplyV1) -> bool:
+    match r.status:
+        case BrokerStatusV1.Ok: true
+        case _: false
+
+fn status_json(status: text, qid: text, reason: text, state: text, stop: i64, cursor: i64, next_argv: [text]) -> text:
+    val action = "\{\"name\":\"next\",\"argv\":" + json_str_list(next_argv) + "\}"
+    "\{\"status\":" + json_str(status) + ",\"session\":" + json_str(qid) + ",\"reason\":" + json_str(reason) + ",\"state\":" + json_str(state) + ",\"stop\":{stop},\"cursor\":{cursor},\"argv\":" + json_str_list(next_argv) + ",\"actions\":[" + action + "]\}"
+
+# One distinct status per non-Ok broker outcome (design section 4): OwnerLost, StaleStop and
+# OutcomeUnknown never collapse into a generic `Error:`. `qid_hint` names the session when
+# the reply carries no record. Every Next: is an inspect/observe, never a blind resubmit.
+fn debug_status_out_v1(reply: BrokerReplyV1, qid_hint: text, json: bool) -> DebugOutV1:
+    var qid = qid_hint
+    var state = "unknown"
+    var stop = 0
+    var word = "UNKNOWN"
+    match reply.record:
+        case Some(rec):
+            qid = qualified_id_format(rec.id)
+            word = state_word(rec)
+            state = word.lower()
+            stop = rec.stop_generation
+        case None: ()
+    val target = if qid == "": "<daemon>/<sid>" else: qid
+    val inspect = "simple debug inspect {target}"
+    match reply.status:
+        case BrokerStatusV1.OwnerLost:
+            val hint = if qid == "": "simple debug help daemon" else: inspect
+            if json:
+                return DebugOutV1(code: 4, lines: [status_json("owner_lost", qid, reply.reason, state, stop, reply.cursor, argv_of(hint))])
+            DebugOutV1(code: 4, lines: ["OWNER_LOST {target}  {reply.reason}", "Next: {hint}"])
+        case BrokerStatusV1.StaleStop:
+            if json:
+                return DebugOutV1(code: 3, lines: [status_json("stale_stop", qid, reply.reason, state, stop, reply.cursor, argv_of(inspect))])
+            DebugOutV1(code: 3, lines: ["STALE_STOP {target}  state={word}  stop={stop}  cursor={reply.cursor}  ({reply.reason})", "Next: {inspect}"])
+        case BrokerStatusV1.OutcomeUnknown:
+            if json:
+                return DebugOutV1(code: 5, lines: [status_json("outcome_unknown", qid, reply.reason, state, stop, reply.cursor, argv_of(inspect))])
+            DebugOutV1(code: 5, lines: ["OUTCOME_UNKNOWN {target}  {reply.reason}", "Next: {inspect}"])
+        case _:
+            debug_fail_v1(json, reply.reason, 1)
+
+# Where the output journal lives for this launch, exactly as the owner configured it.
+pub fn debug_output_shown_v1(a: DebugBgArgsV1, daemon: text, sid: text) -> text:
+    val mode = debug_output_mode_v1(a)
+    if mode == "session":
+        return "session (kept in the owner only; no file)"
+    if a.output_file != "":
+        return a.output_file
+    "{debug_root_display()}/{daemon}/{sid}/output.jsonl"
+
+# Launch reply -> RUNNING lines.
+pub fn debug_launch_out_v1(reply: BrokerReplyV1, daemon: text, json: bool) -> DebugOutV1:
+    val a = parse_debug_bg_args(["--bg", "program"]).unwrap()
+    debug_launch_out_args_v1(reply, a, daemon, json)
+
+pub fn debug_launch_out_args_v1(reply: BrokerReplyV1, a: DebugBgArgsV1, daemon: text, json: bool) -> DebugOutV1:
+    if not reply_ok(reply):
+        return debug_status_out_v1(reply, "", json)
+    match reply.record:
         case None:
-            seam_out(call.seam, debug_fail_v1(json, call.reply.reason, 1))
+            debug_fail_v1(json, reply.reason, 1)
         case Some(rec):
             val qid = qualified_id_format(rec.id)
-            val out = "{debug_root_display()}/{daemon}/{rec.id.sid}/output.jsonl"
+            val out = debug_output_shown_v1(a, daemon, rec.id.sid)
             val lines = shown(json, render_running_v1(qid, out), "running", qid, rec.output_cursor,
                 "simple debug wait {qid} --after 0 --timeout 5s")
-            seam_out(call.seam, DebugOutV1(code: 0, lines: lines))
+            DebugOutV1(code: 0, lines: lines)
 
-pub fn debug_wait_on_v1(seam: BrokerSeamV1, a: DebugBgArgsV1, json: bool) -> SeamOutV1:
-    val parts = split_qid(a.target)
-    val call = seam_call(seam, "wait", parts[0], parts[1], "", a.after, a.timeout_ms)
-    match call.reply.record:
+# wait / observe / resume / step / close reply -> state lines (sampled state + cursor on timeout).
+# The exited target's real exit status: `rc=N` on the state line, `exit_code` in the JSON object.
+fn with_exit_code(lines: [text], json: bool, rc: i64) -> [text]:
+    if lines.len() == 0:
+        return lines
+    var out: [text] = [lines[0]]
+    if json:
+        val s = lines[0]
+        out = [s.substring(0, s.byte_len() - 1) + ",\"exit_code\":{rc}}"]
+    else:
+        out = [lines[0] + "  rc={rc}"]
+    var i = 1
+    while i < lines.len():
+        out.push(lines[i])
+        i = i + 1
+    out
+
+pub fn debug_session_out_for_v1(reply: BrokerReplyV1, qid_hint: text, json: bool) -> DebugOutV1:
+    if not reply_ok(reply):
+        return debug_status_out_v1(reply, qid_hint, json)
+    match reply.record:
         case None:
-            seam_out(call.seam, debug_fail_v1(json, call.reply.reason, 1))
+            debug_fail_v1(json, reply.reason, 1)
         case Some(rec):
             val qid = qualified_id_format(rec.id)
+            if rec.session == SessionStateV1.Closed:
+                val lines = shown(json, ["CLOSED {qid}", "Next: simple debug --bg <program>"], "closed", qid, reply.cursor, "simple debug --bg <program>")
+                return DebugOutV1(code: 0, lines: lines)
             val word = state_word(rec)
-            val lines = shown(json, render_wait_v1(qid, word, rec.stop_generation, call.reply.cursor, call.reply.next_hint),
-                word.lower(), qid, call.reply.cursor, call.reply.next_hint)
-            seam_out(call.seam, DebugOutV1(code: 0, lines: lines))
+            var lines = shown(json, render_wait_v1(qid, word, rec.stop_generation, reply.cursor, reply.next_hint),
+                word.lower(), qid, reply.cursor, wait_next_v1(qid, word, reply.next_hint))
+            if rec.target == TargetStateV1.Exited:
+                lines = with_exit_code(lines, json, rec.exit_code)
+            DebugOutV1(code: 0, lines: lines)
 
-pub fn debug_inspect_session_on_v1(seam: BrokerSeamV1, a: DebugBgArgsV1, json: bool) -> SeamOutV1:
-    if not qualified_id_grammar_ok(a.target):
-        return seam_out(seam, debug_fail_v1(json, "inspect --session requires <daemon>/<sid>", 2))
-    val parts = split_qid(a.target)
-    val call = seam_call(seam, "observe", parts[0], parts[1], "", 0, 1000)
-    match call.reply.record:
-        case None:
-            seam_out(call.seam, debug_fail_v1(json, call.reply.reason, 1))
-        case Some(rec):
-            val qid = qualified_id_format(rec.id)
-            val word = state_word(rec)
-            val lines = shown(json, render_wait_v1(qid, word, rec.stop_generation, call.reply.cursor, call.reply.next_hint),
-                word.lower(), qid, call.reply.cursor, call.reply.next_hint)
-            seam_out(call.seam, DebugOutV1(code: 0, lines: lines))
+pub fn debug_session_out_v1(reply: BrokerReplyV1, json: bool) -> DebugOutV1:
+    debug_session_out_for_v1(reply, "", json)
 
-# CLI entry points: a fresh seam per process (see ponytail above).
+# The mutation request: request id (stable for this invocation), the owner incarnation the
+# CLI observed, and the stop generation the caller expects (stale-stop guard, design section 4).
+pub fn debug_mutation_request_v1(op: text, daemon: text, sid: text, incarnation: i64, expected_stop_gen: i64, rid: text) -> BrokerRequestV1:
+    broker_request_v1(rid, op, daemon, sid, incarnation, "", expected_stop_gen, 0, 5000,
+        debug_wire_v1(rid, "{daemon}/{sid}", "control", "debug", op, "text", ""))
+
+# resume | step | close <daemon>/<sid>: observe the current stop generation unless --stop
+# was given, then send the guarded mutation. Never retried under a fresh id.
+pub fn debug_mutate_v1(a: DebugBgArgsV1, json: bool) -> DebugOutV1:
+    match resolve_daemon(a.daemon, a.target):
+        case Err(e): debug_fail_v1(json, e, 2)
+        case Ok(daemon):
+            val parts = split_qid(a.target)
+            var expected = a.stop_gen
+            if expected < 0:
+                val seen = call_existing(daemon, "observe", parts[1], 0, 1000)
+                match seen.record:
+                    case Some(r):
+                        if not reply_ok(seen):
+                            return debug_session_out_for_v1(seen, a.target, json)
+                        expected = r.stop_generation
+                    case None:
+                        return debug_session_out_for_v1(seen, a.target, json)
+            val cfg = broker_config(registry_root(), daemon)
+            val req = debug_mutation_request_v1(a.sub, daemon, parts[1], broker_read_incarnation(cfg), expected, new_request_id(a.sub))
+            if not is_daemon_running(cfg.lock_path):
+                return debug_session_out_for_v1(broker_reply_v1(req.request_id, BrokerStatusV1.OwnerLost,
+                    "no live broker owner for daemon '{daemon}'", None, 0, 0, ""), a.target, json)
+            debug_session_out_for_v1(broker_call(cfg, req, a.timeout_ms + 10000), a.target, json)
+
 pub fn debug_bg_launch_v1(a: DebugBgArgsV1, json: bool) -> DebugOutV1:
+    if a.program == "":
+        return debug_fail_v1(json, "--bg requires a program: simple debug --bg <program>", 2)
     match resolve_daemon(a.daemon, ""):
         case Err(e): debug_fail_v1(json, e, 2)
-        case Ok(daemon): debug_bg_launch_on_v1(seam_new(daemon), daemon, a, json).out
+        case Ok(daemon):
+            val root = registry_root()
+            match ensure_owner(root, daemon):
+                case Err(e): debug_fail_v1(json, e, 1)
+                case Ok(_):
+                    val req = debug_launch_request_v1(a, daemon, new_request_id("launch"))
+                    debug_launch_out_args_v1(broker_call(broker_config(root, daemon), req, 30000), a, daemon, json)
+
+# wait honours --timeout: the owner blocks at most one slice per request, so poll here until the
+# state, stop generation or output cursor moves past the baseline or the deadline passes.
+fn wait_until_event(daemon: text, sid: text, a: DebugBgArgsV1) -> BrokerReplyV1:
+    val deadline = time_now_monotonic_ms() + a.timeout_ms
+    var first_gen = -1
+    while true:
+        val left = deadline - time_now_monotonic_ms()
+        val slice = if left < 250: (if left < 0: 0 else: left) else: 250
+        val r = call_existing(daemon, "wait", sid, a.after, slice)
+        if not reply_ok(r):
+            return r
+        match r.record:
+            case None: return r
+            case Some(rec):
+                if first_gen < 0:
+                    first_gen = rec.stop_generation
+                val quiet = rec.target == TargetStateV1.Running and r.cursor <= a.after and rec.stop_generation == first_gen
+                if not quiet or deadline - time_now_monotonic_ms() <= 0:
+                    return r
+    call_existing(daemon, "wait", sid, a.after, 0)
 
 pub fn debug_wait_v1(a: DebugBgArgsV1, json: bool) -> DebugOutV1:
     match resolve_daemon(a.daemon, a.target):
         case Err(e): debug_fail_v1(json, e, 2)
-        case Ok(daemon): debug_wait_on_v1(seam_new(daemon), a, json).out
+        case Ok(daemon):
+            val parts = split_qid(a.target)
+            debug_session_out_for_v1(wait_until_event(daemon, parts[1], a), a.target, json)
 
 pub fn debug_inspect_session_v1(a: DebugBgArgsV1, json: bool) -> DebugOutV1:
+    if not qualified_id_grammar_ok(a.target):
+        return debug_fail_v1(json, "inspect --session requires <daemon>/<sid>", 2)
     val parts = split_qid(a.target)
-    debug_inspect_session_on_v1(seam_new(parts[0]), a, json).out
+    debug_session_out_for_v1(call_existing(parts[0], "observe", parts[1], 0, 1000), a.target, json)
 
 # True when `inspect <arg>` names a live session rather than an evidence bundle.
 pub fn debug_inspect_is_session_v1(arg: text, force_session: bool) -> bool:

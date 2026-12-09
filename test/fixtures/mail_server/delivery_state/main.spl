@@ -1,0 +1,66 @@
+# Actual pure transition diagnostic; no external SMTP or mail operation.
+use app.mail_server.delivery_state_v1.*
+
+fn _clock(value: i64) -> MailDeliveryClockV1:
+    MailDeliveryClockV1(value: value)
+
+fn _code(value: i64) -> MailSmtpCodeV1:
+    MailSmtpCodeV1(value: value)
+
+fn _obs(value: text) -> MailDeliveryObservationV1:
+    MailDeliveryObservationV1(value: value)
+
+fn _admit(id: text, recipient: text) -> MailDeliveryRecordV1:
+    mail_delivery_admit_v1(MailDeliveryIdV1(value: id), MailMessageIdV1(value: "message"),
+        MailRecipientV1(value: recipient), MailPayloadDigestV1(value: "sha256:b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"), _clock(1)).unwrap()
+
+fn _lease(record: MailDeliveryRecordV1) -> MailDeliveryLeaseV1:
+    MailDeliveryLeaseV1(delivery_id: record.delivery_id, worker: record.worker, generation: record.generation)
+
+fn main() -> i64:
+    val worker = MailDeliveryWorkerV1(value: "worker-a")
+    val pending = _admit("delivery-a", "a@example.invalid")
+    val other = _admit("delivery-b", "b@example.invalid")
+    val leased = mail_delivery_lease_v1(pending, worker, _clock(2), _clock(10)).unwrap()
+    val lease = _lease(leased)
+    if leased.state != MailDeliveryStateV1.Leased or leased.generation.value != 1 or leased.delivery_id != pending.delivery_id or leased.payload_digest != pending.payload_digest:
+        return 1
+    if not mail_delivery_response_v1(leased, lease, _clock(3), MailSmtpResponsePhaseV1.Envelope, _code(250), _obs("rcpt"), _clock(4)).is_err():
+        return 2
+    val retry = mail_delivery_response_v1(leased, lease, _clock(3), MailSmtpResponsePhaseV1.Envelope, _code(450), _obs("temporary"), _clock(5)).unwrap()
+    if retry.state != MailDeliveryStateV1.Retry or retry.response.value != 450 or retry.next_attempt_at.value != 5 or retry.observation.value != "temporary":
+        return 3
+    if not mail_delivery_lease_v1(retry, worker, _clock(4), _clock(10)).is_err():
+        return 4
+    val second = mail_delivery_lease_v1(retry, worker, _clock(5), _clock(10)).unwrap()
+    val second_lease = _lease(second)
+    if second.generation.value != 2 or not mail_delivery_begin_submission_v1(second, lease, _clock(6)).is_err() or not mail_delivery_begin_submission_v1(second, second_lease, _clock(4)).is_err():
+        return 5
+    val posting = mail_delivery_begin_submission_v1(second, second_lease, _clock(6)).unwrap()
+    val wrong_worker = MailDeliveryLeaseV1(delivery_id: posting.delivery_id, generation: posting.generation, worker: MailDeliveryWorkerV1(value: "worker-b"))
+    if not mail_delivery_response_v1(posting, wrong_worker, _clock(7), MailSmtpResponsePhaseV1.FinalData, _code(250), _obs("wrong-worker"), _clock(8)).is_err():
+        return 12
+    if not mail_delivery_response_v1(posting, second_lease, _clock(5), MailSmtpResponsePhaseV1.Envelope, _code(250), _obs("delayed-rcpt"), _clock(8)).is_err() or not mail_delivery_response_v1(posting, second_lease, _clock(6), MailSmtpResponsePhaseV1.Envelope, _code(450), _obs("same-tick-envelope"), _clock(8)).is_err() or not mail_delivery_response_v1(posting, second_lease, _clock(5), MailSmtpResponsePhaseV1.FinalData, _code(250), _obs("before-boundary"), _clock(8)).is_err():
+        return 13
+    val accepted = mail_delivery_response_v1(posting, second_lease, _clock(7), MailSmtpResponsePhaseV1.FinalData, _code(250), _obs("remote-accept"), _clock(8)).unwrap()
+    if accepted.state != MailDeliveryStateV1.RemoteAccepted or accepted.observation.value != "remote-accept" or accepted.response.value != 250 or accepted.response_phase != Some(MailSmtpResponsePhaseV1.FinalData) or accepted.worker.value != "" or not mail_delivery_lease_v1(accepted, worker, _clock(8), _clock(12)).is_err():
+        return 6
+    val other_leased = mail_delivery_lease_v1(other, worker, _clock(2), _clock(10)).unwrap()
+    if not mail_delivery_response_v1(other_leased, lease, _clock(3), MailSmtpResponsePhaseV1.Envelope, _code(550), _obs("unrelated"), _clock(5)).is_err():
+        return 7
+    val permanent = mail_delivery_response_v1(other_leased, _lease(other_leased), _clock(3), MailSmtpResponsePhaseV1.Envelope, _code(550), _obs("permanent"), _clock(5)).unwrap()
+    if permanent.state != MailDeliveryStateV1.PermanentFailure or permanent.delivery_id != other.delivery_id or permanent.recipient != other.recipient or other.state != MailDeliveryStateV1.Pending:
+        return 7
+    val expired_pre = mail_delivery_recover_expired_v1(leased, _clock(10), _obs("pre-expiry"), _clock(11)).unwrap()
+    if expired_pre.state != MailDeliveryStateV1.Retry or expired_pre.next_attempt_at.value != 11:
+        return 8
+    val uncertain = mail_delivery_recover_expired_v1(posting, _clock(10), _obs("post-expiry"), _clock(11)).unwrap()
+    if uncertain.state != MailDeliveryStateV1.Uncertain or uncertain.response.value != 0 or not mail_delivery_lease_v1(uncertain, worker, _clock(11), _clock(12)).is_err():
+        return 9
+    val lost = mail_delivery_lost_v1(posting, second_lease, _clock(7), _obs("lost-response"), _clock(8)).unwrap()
+    if lost.state != MailDeliveryStateV1.Uncertain or lost.observation.value != "lost-response":
+        return 10
+    if not mail_delivery_response_v1(posting, second_lease, _clock(10), MailSmtpResponsePhaseV1.FinalData, _code(250), _obs("stale"), _clock(11)).is_err() or not mail_delivery_response_v1(posting, second_lease, _clock(7), MailSmtpResponsePhaseV1.FinalData, _code(354), _obs("intermediate"), _clock(8)).is_err():
+        return 11
+    print "PASS mail delivery transition: recipient outcomes, retry, lease fencing, SMTP acceptance and uncertain recovery"
+    0

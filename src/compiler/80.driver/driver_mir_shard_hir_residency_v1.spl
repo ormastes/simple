@@ -57,6 +57,20 @@ pub fn mir_shard_interface_hir_flag_v1(raw: text) -> text:
 
 # ===== arming predicate (pure) ==============================================
 
+fn _residency_parse_nonneg_i64_v1(raw: text) -> i64:
+    val n = raw.byte_len()
+    if n == 0 or n > 18:
+        return -1
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < n:
+        val d = (raw.byte_at(i) as i64) - 48
+        if d < 0 or d > 9:
+            return -1
+        acc = (acc * 10) + d
+        i = i + 1
+    acc
+
 # "" when this process may hold interface-only HIR for unclaimed modules;
 # otherwise the named refusal. Inputs are the raw env values so the rule is
 # testable without a process: `flag` SIMPLE_MIR_SHARD_INTERFACE_HIR,
@@ -95,7 +109,7 @@ pub fn mir_shard_hir_residency_refusal_v1(flag: text, shard_spec: text, link_led
     if any_aspect_claim: return "aspect-advice"
     if link_ledger != "": return "link-worker"
     if export_dir != "": return "export-writer"
-    if fork_workers == "auto" or (fork_workers.to_i64() ?? 0) > 1: return "fork-workers"
+    if fork_workers == "auto" or _residency_parse_nonneg_i64_v1(fork_workers) > 1: return "fork-workers"
     if file_worker_queue != "": return "file-worker-unit"
     if loads_restricted: return "module-scoped-unit"
     # The bootstrap flat-row store (_bootstrap_hir_store) is only adopted and
@@ -106,6 +120,27 @@ pub fn mir_shard_hir_residency_refusal_v1(flag: text, shard_spec: text, link_led
     # combination.
     if bootstrap_flat_rows and entry_closure_flat: return "bootstrap-flat-rows"
     ""
+
+# SHM-unified variant of mir_shard_hir_residency_refusal_v1: when
+# `ir_shm_active` is true (FPT2 + TLDRP1 mapped slabs active), `fork-workers`
+# (SIMPLE_MIR_FORK_WORKERS=N) is admitted so the fork root shares mapped
+# slabs and reloads only claimed bodies instead of holding 25-29 GiB pre-fork.
+# reason: driver-internal arm/selection state over raw env values, process flags and source-path text
+@allow(primitive_api)
+pub fn mir_shard_hir_residency_refusal_with_shm_v1(flag: text, shard_spec: text, link_ledger: text,
+        export_dir: text, fork_workers: text, file_worker_queue: text,
+        loads_restricted: bool, bootstrap_flat_rows: bool, entry_closure_flat: bool,
+        aot_mode: bool, any_nogc_strict: bool, any_aspect_claim: bool,
+        hir_cache_on: bool, shard_queue: text, ir_shm_active: bool) -> text:
+    if ir_shm_active and (fork_workers == "auto" or _residency_parse_nonneg_i64_v1(fork_workers) > 1):
+        return mir_shard_hir_residency_refusal_v1(
+            flag, shard_spec, link_ledger, export_dir, "", file_worker_queue,
+            loads_restricted, bootstrap_flat_rows, entry_closure_flat,
+            aot_mode, any_nogc_strict, any_aspect_claim, hir_cache_on, shard_queue)
+    mir_shard_hir_residency_refusal_v1(
+        flag, shard_spec, link_ledger, export_dir, fork_workers, file_worker_queue,
+        loads_restricted, bootstrap_flat_rows, entry_closure_flat,
+        aot_mode, any_nogc_strict, any_aspect_claim, hir_cache_on, shard_queue)
 
 # True when any module surface of the build is @no_gc(strict).
 pub fn hir_residency_any_nogc_strict_v1(surfaces: [ModuleSurface]) -> bool:
@@ -561,6 +596,7 @@ var _res_key: Dict<text, text> = {}           # source path -> HIR cache key
 var _res_binding: Dict<text, text> = {}       # source path -> parser binding
 var _res_library_mode: Dict<text, text> = {}  # source path -> library mode
 var _res_reloaded: i64 = 0
+var _res_evicted_count: i64 = 0
 
 # Set-once: the first decision wins so a later refusal cannot disarm a worker
 # whose modules are already interface-only. Returns the armed state.
@@ -633,6 +669,7 @@ pub fn mir_shard_hir_residency_reset_v1():
     _res_binding = {}
     _res_library_mode = {}
     _res_reloaded = 0
+    _res_evicted_count = 0
 
 # Record how one module was loaded and what a body reload needs.
 pub fn mir_shard_hir_residency_note_v1(path: text, module_name: text, key: text,
@@ -657,6 +694,27 @@ pub fn mir_shard_hir_residency_mark_full_v1(path: text):
     if _res_kind.contains_key(path) and _res_kind[path] != "full":
         _res_reloaded = _res_reloaded + 1
     _res_kind[path] = "full"
+
+# Retire a claimed non-entry module's full HIR body after its MIR batch has
+# been flushed, bounding per-shard HIR residency between batches.
+# reason: returns boolean transition status matching residency state mutators
+@allow(primitive_api)
+pub fn mir_shard_hir_residency_mark_evicted_v1(path: text) -> bool:
+    if not _res_kind.contains_key(path):
+        return false
+    if _res_kind[path] == "full":
+        _res_kind[path] = "evicted"
+        _res_evicted_count = _res_evicted_count + 1
+        return true
+    false
+
+# reason: scalar count of full HIR bodies evicted between flushed MIR batches
+@allow(primitive_api)
+pub fn mir_shard_hir_residency_evicted_count_v1() -> i64:
+    _res_evicted_count
+
+pub fn mir_shard_hir_residency_evicted_v1() -> [text]:
+    _res_modules_of_kind("evicted")
 
 fn _res_modules_of_kind(kind: text) -> [text]:
     var names: [text] = []

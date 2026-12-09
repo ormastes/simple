@@ -1,0 +1,145 @@
+# @req REQ-SSPEC-UNIT
+# bug: doc/08_tracking/bug/seed_native_text_array_get_index1_none_2026-12-09.md
+
+"""
+# Array `.get(i)` index reaches `rt_get` tagged on every lane
+
+**Status:** Implemented (Rust seed LLVM backend)
+
+## Overview
+
+Value contract for `[T].get(i)` (owner decision 2026-11-09: `T?`, present
+iff `0 <= i < len`, absence is a real `None`) across element types `text`,
+`i64`, `f64`, a struct and a class, and index shapes literal, variable,
+`i + 1`, `i32`, `len() - 1`, an array element, a parameter receiver and a
+field receiver.
+
+The Rust seed's LLVM native-build sent `Array.get` to `rt_get`, whose index
+is a tagged RuntimeValue in both runtimes, and passed the RAW i64. The INT tag
+is 0, so index 0 happened to work, any index whose low 3 bits were non-zero
+answered None, and index 8 read element 1. `Array.get` now goes to `rt_at`
+(raw index), the same operation as `.at(i)`. Cranelift and the interpreter
+were already right.
+
+## Known gap
+
+The sspec engine probe has no engine that reaches the seed's
+`native-build --backend llvm` lane, so these scenarios are green on the
+interpreter before and after the fix. The red/green carrier for the LLVM
+lane is the IR tests
+`array_get_routes_to_raw_index_rt_at_on_every_llvm_dispatch_path` and
+`erased_get_boxes_static_int_index_for_rt_get` in
+`src/compiler_rust/compiler/src/codegen/llvm/functions/calls.rs` plus the
+native matrix recorded in the bug record.
+"""
+
+use std.spec.step
+
+use std.spec
+
+struct GetPt:
+    x: i64
+    y: i64
+
+class GetBox:
+    v: i64
+
+struct GetHolder:
+    items: [text]
+
+fn text_at(xs: [text], k: i64) -> text:
+    xs.get(k) ?? "<none>"
+
+fn i64_at(xs: [i64], k: i64) -> i64:
+    xs.get(k) ?? -1
+
+fn f64_at(xs: [f64], k: i64) -> f64:
+    xs.get(k) ?? -1.0
+
+fn pt_x_at(xs: [GetPt], k: i64) -> i64:
+    if val p = xs.get(k):
+        return p.x
+    -1
+
+fn box_v_at(xs: [GetBox], k: i64) -> i64:
+    if val b = xs.get(k):
+        return b.v
+    -1
+
+describe "array .get(i) answers by index on every element type":
+    it "text: 0, 1, last hit; past-the-end and negative are None":
+        step("text: 0, 1, last hit; past-the-end and negative are None")
+        val xs: [text] = ["x", "y", "z"]
+        expect(xs.get(0) ?? "<none>").to_equal("x")
+        expect(xs.get(1) ?? "<none>").to_equal("y")
+        expect(xs.get(2) ?? "<none>").to_equal("z")
+        expect(xs.get(3).is_none()).to_equal(true)
+        expect(xs.get(-1).is_none()).to_equal(true)
+        expect(xs.get(1).is_some()).to_equal(true)
+        expect(text_at(xs, 1)).to_equal("y")
+        expect(text_at(xs, 5)).to_equal("<none>")
+
+    it "i64: 0, 1, last hit; past-the-end and negative are None":
+        step("i64: 0, 1, last hit; past-the-end and negative are None")
+        val xs: [i64] = [10, 20, 30]
+        expect(xs.get(0) ?? -1).to_equal(10)
+        expect(xs.get(1) ?? -1).to_equal(20)
+        expect(xs.get(2) ?? -1).to_equal(30)
+        expect(xs.get(3).is_none()).to_equal(true)
+        expect(xs.get(-1).is_none()).to_equal(true)
+        expect(i64_at(xs, 1)).to_equal(20)
+
+    it "f64: 0, 1, last hit; past-the-end is None":
+        step("f64: 0, 1, last hit; past-the-end is None")
+        val xs: [f64] = [1.5, 2.5, 3.5]
+        expect(xs.get(0) ?? -1.0).to_equal(1.5)
+        expect(xs.get(1) ?? -1.0).to_equal(2.5)
+        expect(xs.get(2) ?? -1.0).to_equal(3.5)
+        expect(xs.get(3).is_none()).to_equal(true)
+        expect(f64_at(xs, 1)).to_equal(2.5)
+
+    it "struct elements: 0, 1, last hit; past-the-end is None":
+        step("struct elements: 0, 1, last hit; past-the-end is None")
+        val xs: [GetPt] = [GetPt(x: 1, y: 2), GetPt(x: 3, y: 4), GetPt(x: 5, y: 6)]
+        expect(pt_x_at(xs, 0)).to_equal(1)
+        expect(pt_x_at(xs, 1)).to_equal(3)
+        expect(pt_x_at(xs, 2)).to_equal(5)
+        expect(pt_x_at(xs, 3)).to_equal(-1)
+        expect(xs.get(3).is_none()).to_equal(true)
+
+    it "class elements: 0, 1, last hit; past-the-end is None":
+        step("class elements: 0, 1, last hit; past-the-end is None")
+        val xs: [GetBox] = [GetBox(v: 7), GetBox(v: 8), GetBox(v: 9)]
+        expect(box_v_at(xs, 0)).to_equal(7)
+        expect(box_v_at(xs, 1)).to_equal(8)
+        expect(box_v_at(xs, 2)).to_equal(9)
+        expect(box_v_at(xs, 3)).to_equal(-1)
+        expect(xs.get(3).is_none()).to_equal(true)
+
+describe "array .get(i) index shapes":
+    it "index 8 reads element 8, not element 1":
+        step("index 8 reads element 8, not element 1")
+        val xs: [i64] = [100, 101, 102, 103, 104, 105, 106, 107, 108]
+        expect(xs.get(8) ?? -1).to_equal(108)
+        expect(xs.get(9).is_none()).to_equal(true)
+        val ts: [text] = ["a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8"]
+        expect(ts.get(8) ?? "<none>").to_equal("a8")
+
+    it "variable, i + 1, i32 and field receivers":
+        step("variable, i + 1, i32 and field receivers")
+        val xs: [text] = ["x", "y", "z"]
+        var i = 1
+        expect(xs.get(i) ?? "<none>").to_equal("y")
+        expect(xs.get(i + 1) ?? "<none>").to_equal("z")
+        val n32: i32 = 1
+        expect(xs.get(n32) ?? "<none>").to_equal("y")
+        val h = GetHolder(items: ["h0", "h1"])
+        expect(h.items.get(1) ?? "<none>").to_equal("h1")
+
+    it "len() - 1 and an array element as the index":
+        step("len() - 1 and an array element as the index")
+        val xs: [i64] = [100, 101, 102, 103, 104, 105, 106, 107, 108]
+        expect(xs.get(xs.len() - 1) ?? -1).to_equal(108)
+        val idxs: [i64] = [8, 2]
+        expect(xs.get(idxs[0]) ?? -1).to_equal(108)
+        expect(xs.get(idxs[1]) ?? -1).to_equal(102)

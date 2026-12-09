@@ -3,6 +3,7 @@
 # Atomic read/write operations with backup creation for the test database.
 
 use std.nogc_sync_mut.database.csm_seal.{csm_write_sealed}
+use std.common.hash.xxh3.{xxh3_64_hex_lf}
 use std.nogc_sync_mut.io.file_ops.{file_exists, file_read, file_copy}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
 use std.common.path_pure.{path_dirname}
@@ -21,6 +22,11 @@ val MAX_FILE_SIZE = 500 * 1024 * 1024  # 500 MB
 # Safe File Reading
 # =========================================================================
 
+fn db_content_revision(file_present: bool, content: text) -> text:
+    if not file_present:
+        return "absent"
+    "present:" + xxh3_64_hex_lf(content)
+
 fn read_db_file(path: text) -> Result<text, text>:
     if not file_exists(path):
         return Ok("")
@@ -28,6 +34,14 @@ fn read_db_file(path: text) -> Result<text, text>:
     if content.len() > MAX_FILE_SIZE:
         return Err("Database file {path} exceeds 500 MB limit")
     Ok(content)
+
+fn read_db_file_with_revision(path: text) -> Result<(text, text), text>:
+    if not file_exists(path):
+        return Ok(("", "absent"))
+    val content = file_read(path)
+    if content.len() > MAX_FILE_SIZE:
+        return Err("Database file {path} exceeds 500 MB limit")
+    Ok((content, db_content_revision(true, content)))
 
 # =========================================================================
 # Atomic Write with Locking
@@ -38,7 +52,7 @@ fn ensure_db_parent_dir(path: text):
     if parent != "" and parent != ".":
         dir_create_all(parent)
 
-fn write_db_file_locked(path: text, content: text) -> Result<(), text>:
+fn write_db_file_locked_expected(path: text, content: text, expected_revision: text) -> Result<text, text>:
     ensure_db_parent_dir(path)
     # Acquire lock (`FileLock.acquire` returns `FileLock?`).
     val acquired = FileLock.acquire(path, LOCK_TIMEOUT)
@@ -46,26 +60,37 @@ fn write_db_file_locked(path: text, content: text) -> Result<(), text>:
         return Err("Failed to acquire lock for {path} within {LOCK_TIMEOUT}s")
     var lock: FileLock = acquired.unwrap()
 
+    val file_present = file_exists(path)
+    val existing = if file_present: file_read(path) else: ""
+    val current_rev = db_content_revision(file_present, existing)
+    if expected_revision != "" and current_rev != expected_revision:
+        lock.release()
+        return Err("Stale database revision for {path}: expected {expected_revision}, found {current_rev}")
+
     # Guard against overwriting non-empty with empty
-    if content.trim() == "" and file_exists(path):
-        val existing = file_read(path)
+    if content.trim() == "" and file_present:
         if existing.trim() != "":
             lock.release()
             return Err("Refusing to overwrite non-empty {path} with empty content")
 
     # Create backup if file exists
-    if file_exists(path):
+    if file_present:
         val backup_path = "{path}.bak"
         file_copy(path, backup_path)
 
-    # Atomic write
+    # Atomic write while sidecar lock is held
     val success = csm_write_sealed(path, content)
     lock.release()
 
     if success:
-        Ok(())
+        Ok(db_content_revision(true, content))
     else:
         Err("Failed to write {path}")
+
+fn write_db_file_locked(path: text, content: text) -> Result<(), text>:
+    match write_db_file_locked_expected(path, content, ""):
+        Ok(_): Ok(())
+        Err(reason): Err(reason)
 
 # =========================================================================
 # Locked Read-Modify-Write

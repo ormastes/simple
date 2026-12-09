@@ -773,16 +773,19 @@ fn receiver_declared_optional(receiver: &Expr, env: &Env, classes: &HashMap<Stri
     match receiver {
         Expr::Identifier(name) => env.is_declared_optional(name),
         Expr::FieldAccess { receiver: owner, field } => {
-            let class_name = match static_field_path_value(owner, env) {
-                Some(Value::ClassInstance(inst)) => inst.class().to_string(),
-                Some(Value::Object { class, .. }) => class,
+            let class_def = match static_field_path_value(owner, env) {
+                Some(Value::ClassInstance(inst)) => {
+                    let class_name = inst.class().to_string();
+                    inst.with_fields(|fields| {
+                        crate::interpreter::resolve_class_for_instance(classes, &class_name, fields)
+                    })
+                }
+                Some(Value::Object { class, fields }) => {
+                    crate::interpreter::resolve_class_for_instance(classes, &class, &fields)
+                }
                 _ => return false,
             };
-            let Some(class_def) = classes
-                .get(&class_name)
-                .cloned()
-                .or_else(|| crate::interpreter::resolve_class_in_scope(classes, &class_name).ok().flatten())
-            else {
+            let Some(class_def) = class_def else {
                 return false;
             };
             class_def
@@ -1108,7 +1111,11 @@ pub(crate) fn evaluate_method_call(
                 }
             }
             // Try class methods
-            if let Some(class_def) = classes.get(type_name.as_str()).cloned() {
+            if let Some(class_def) = crate::interpreter::resolve_class_in_scope(classes, type_name.as_str())
+                .ok()
+                .flatten()
+                .or_else(|| classes.get(type_name.as_str()).cloned())
+            {
                 if let Some(func) = class_def.methods.iter().find(|m| m.name == method) {
                     // Same fix: build self_fields and pass via self_ctx instead of mutating outer_env.
                     let self_fields = Arc::new(
@@ -1566,8 +1573,13 @@ pub(crate) fn evaluate_method_call(
         // EnumType method call = variant constructor call
         // EnumName.VariantName(args) -> create enum with payload
         Value::EnumType { enum_name } => {
-            // Check module-local, block-scoped, and imported enums.
-            let enum_def = crate::interpreter::owner_module_enum(enum_name).or_else(|| enums.get(enum_name).cloned())
+            if crate::interpreter::block_enum_uninitialized(env, enum_name) {
+                return Err(crate::interpreter::block_enum_uninitialized_error(enum_name));
+            }
+            // Check block-local (lexical), module-local, block-scoped, and imported enums.
+            let enum_def = crate::interpreter::block_enum_def_in_scope(env, enum_name)
+                .or_else(|| crate::interpreter::owner_module_enum(enum_name))
+                .or_else(|| enums.get(enum_name).cloned())
                 .or_else(|| BLOCK_SCOPED_ENUMS.with(|cell| cell.borrow().get(enum_name).cloned()))
                 .or_else(|| GLOBAL_ENUMS.with(|cell| cell.borrow().get(enum_name).cloned()));
             if let Some(enum_def) = enum_def {
@@ -1616,9 +1628,8 @@ pub(crate) fn evaluate_method_call(
                 }
 
                 // A function- or block-local enum's statics shadow the module-wide
-                // table (`bind_block_enum_statics`), and run like a module static.
-                if let Some((def, table)) = crate::interpreter::block_enum_static(env, enum_name, method) {
-                    let mut frame = crate::interpreter::block_enum_frame(&table);
+                // table (`bind_block_enum_statics`), and run in their declaring scope's frame.
+                if let Some((def, mut frame)) = crate::interpreter::block_enum_static_frame(env, enum_name, method) {
                     return super::interpreter_call::exec_function_with_captured_env(
                         &def,
                         args,

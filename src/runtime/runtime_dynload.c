@@ -1,6 +1,9 @@
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
 /* Hosted dynamic loading for pure-Simple native binaries. */
 
 #ifdef _WIN32
@@ -11,6 +14,13 @@
 #include "platform/spl_win_utf16_private.h"
 #else
 #include <dlfcn.h>
+#ifndef RTLD_DEFAULT
+#if defined(__APPLE__) || defined(__FreeBSD__)
+#define RTLD_DEFAULT ((void*)(intptr_t)-2)
+#else
+#define RTLD_DEFAULT ((void*)0)
+#endif
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -3256,7 +3266,7 @@ int64_t spl_dlsym_process_checked(int64_t name_value, int64_t* out_symbol) {
     if (!symbol) return 3;
     *out_symbol = (int64_t)(intptr_t)symbol;
 #else
-    void* symbol = dlsym(NULL, name);
+    void* symbol = dlsym(RTLD_DEFAULT, name);
     if (!symbol) return 3;
     *out_symbol = (int64_t)(intptr_t)symbol;
 #endif

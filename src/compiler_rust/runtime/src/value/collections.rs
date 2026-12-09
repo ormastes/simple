@@ -492,6 +492,10 @@ fn allocation_uses_session_v1(alloc_depth: i32, module_running: bool) -> bool {
 }
 
 pub(crate) fn track_transient_heap(value: RuntimeValue) -> RuntimeValue {
+    // The unit tuple is immortal: no scope or session may own (and free) it.
+    if is_canonical_unit_tuple(value) {
+        return value;
+    }
     // Both owners below grow under a `RefCell` borrow; the sandbox heap guard
     // must not leave from inside that growth (it would stay borrowed).
     let _hold = crate::sandbox_exit::hold_raise_if_armed();
@@ -2590,10 +2594,10 @@ fn report_tuple_index_oob_under_jit(index: i64, len: i64) {
 }
 
 /// `rt_any_div` / `rt_any_mod` on a zero integer divisor: the interpreter's
-/// error while seed-JIT code runs, the lanes' shared answer 0 otherwise.
+/// error while seed-JIT or sandboxed code runs, the lanes' shared answer 0 otherwise.
 #[cold]
 fn report_div_zero_under_jit(is_modulo: i64) {
-    if super::sffi::config::rt_is_jit_runtime() {
+    if super::sffi::config::rt_is_jit_runtime() || crate::sandbox_exit::thread_armed() {
         rt_trap_div_zero(is_modulo);
     }
 }
@@ -2604,12 +2608,12 @@ fn report_div_zero_under_jit(is_modulo: i64) {
 /// Bug: doc/08_tracking/bug/jit_error_paths_diverge_from_interpreter_2026-12-03.md
 #[no_mangle]
 pub extern "C" fn rt_trap_div_zero(is_modulo: i64) {
+    crate::sandbox_exit::before_fatal_div_zero();
     if is_modulo != 0 {
         eprintln!("error: semantic: modulo by zero");
     } else {
         eprintln!("error[E2001]: division by zero\n  = help: check the divisor before dividing");
     }
-    crate::sandbox_exit::before_fatal();
     std::process::exit(1);
 }
 
@@ -4993,9 +4997,111 @@ pub extern "C" fn rt_string_free(value: RuntimeValue) -> i64 {
 // Tuple SFFI functions
 // ============================================================================
 
-/// Allocate a new tuple with the given length
+// `SIMPLE_TUPLE_NEW_CENSUS=1`: count `rt_tuple_new` calls and allocations by
+// arity and print them at exit (`[tuple-new-census] ...` on stderr). Off by
+// default: one cached flag read per call, no lock (atomic counters only).
+// Bug: doc/08_tracking/bug/unit_match_arm_allocates_tuple_2026-12-09.md.
+static TUPLE_NEW_CENSUS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static TUPLE_NEW_UNIT_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TUPLE_NEW_UNIT_ALLOCS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TUPLE_NEW_OTHER_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn tuple_new_census_enabled() -> bool {
+    *TUPLE_NEW_CENSUS.get_or_init(|| {
+        let enabled = std::env::var("SIMPLE_TUPLE_NEW_CENSUS").is_ok_and(|v| v == "1");
+        if enabled {
+            unsafe {
+                libc::atexit(tuple_new_census_report);
+            }
+        }
+        enabled
+    })
+}
+
+extern "C" fn tuple_new_census_report() {
+    use std::sync::atomic::Ordering::Relaxed;
+    eprintln!(
+        "[tuple-new-census] pid={} unit_calls={} unit_allocs={} other_calls={}",
+        std::process::id(),
+        TUPLE_NEW_UNIT_CALLS.load(Relaxed),
+        TUPLE_NEW_UNIT_ALLOCS.load(Relaxed),
+        TUPLE_NEW_OTHER_CALLS.load(Relaxed)
+    );
+}
+
+fn tuple_new_census_note(len: u64, allocated: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !tuple_new_census_enabled() {
+        return;
+    }
+    if len == 0 {
+        TUPLE_NEW_UNIT_CALLS.fetch_add(1, Relaxed);
+        if allocated {
+            TUPLE_NEW_UNIT_ALLOCS.fetch_add(1, Relaxed);
+        }
+    } else {
+        TUPLE_NEW_OTHER_CALLS.fetch_add(1, Relaxed);
+    }
+}
+
+// The unit value `()`: ONE immortal empty tuple per process, never tracked by a
+// transient scope or session and never freed (`rt_tuple_free` ignores it).
+// It stays a registered heap Tuple, so everything that inspects a unit value
+// behaves as before: it prints `()`, `() == ()` holds, `Some(())` is present
+// (a unit is not nil), and arrays/dicts can hold it. Allocating a fresh tuple
+// per evaluated `()` pinned one object per hit for a whole build session.
+// Published once by CAS (lockless); the loser of a racing first use frees its
+// own candidate. Bug: doc/08_tracking/bug/unit_match_arm_allocates_tuple_2026-12-09.md.
+static UNIT_TUPLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn unit_tuple_layout() -> std::alloc::Layout {
+    std::alloc::Layout::from_size_align(std::mem::size_of::<RuntimeTuple>(), 8).unwrap()
+}
+
+fn canonical_unit_tuple() -> RuntimeValue {
+    use std::sync::atomic::Ordering::{AcqRel, Acquire};
+    let mut addr = UNIT_TUPLE.load(Acquire);
+    if addr == 0 {
+        unsafe {
+            let ptr = std::alloc::alloc_zeroed(unit_tuple_layout()) as *mut RuntimeTuple;
+            if ptr.is_null() {
+                return RuntimeValue::NIL;
+            }
+            (*ptr).header = HeapHeader::new(HeapObjectType::Tuple, std::mem::size_of::<RuntimeTuple>() as u32);
+            (*ptr).len = 0;
+            match UNIT_TUPLE.compare_exchange(0, ptr as usize, AcqRel, Acquire) {
+                Ok(_) => addr = ptr as usize,
+                Err(winner) => {
+                    std::alloc::dealloc(ptr as *mut u8, unit_tuple_layout());
+                    addr = winner;
+                }
+            }
+        }
+    }
+    let ptr = addr as *mut HeapHeader;
+    // A bulk registry reset (`clear_heap_allocation_registry`) forgets it;
+    // the thread-local validation cache makes the common check lock-free.
+    if !super::heap::is_registered_heap_ptr(ptr) {
+        return unsafe { RuntimeValue::from_heap_ptr(ptr) };
+    }
+    RuntimeValue(addr as u64 | super::tags::TAG_HEAP)
+}
+
+/// True for the process-wide unit tuple (never freed).
+pub(crate) fn is_canonical_unit_tuple(value: RuntimeValue) -> bool {
+    let addr = UNIT_TUPLE.load(std::sync::atomic::Ordering::Acquire);
+    addr != 0 && value.is_heap() && value.as_heap_ptr() as usize == addr
+}
+
+/// Allocate a new tuple with the given length. A zero-length tuple is the
+/// unit value: the shared immortal unit tuple, no allocation.
 #[no_mangle]
 pub extern "C" fn rt_tuple_new(len: u64) -> RuntimeValue {
+    if len == 0 {
+        tuple_new_census_note(0, false);
+        return canonical_unit_tuple();
+    }
+    tuple_new_census_note(len, true);
     let size = std::mem::size_of::<RuntimeTuple>() + len as usize * std::mem::size_of::<RuntimeValue>();
     let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
 
@@ -5058,6 +5164,9 @@ pub extern "C" fn rt_tuple_len(tuple: RuntimeValue) -> i64 {
 #[no_mangle]
 #[allow(clippy::unused_unit)]
 pub extern "C" fn rt_tuple_free(tuple: RuntimeValue) {
+    if is_canonical_unit_tuple(tuple) {
+        return;
+    }
     let ptr = as_typed_ptr!(mut tuple, HeapObjectType::Tuple, RuntimeTuple, ());
     unsafe {
         let size = std::mem::size_of::<RuntimeTuple>() + (*ptr).len as usize * std::mem::size_of::<RuntimeValue>();
@@ -8073,6 +8182,37 @@ pub extern "C" fn rt_slice(collection: RuntimeValue, start: i64, end: i64, step:
                     idx += step;
                 }
 
+                result
+            }
+        }
+        Some(HeapObjectType::Tuple) => {
+            let Some(tup) = get_typed_ptr::<RuntimeTuple>(collection, HeapObjectType::Tuple) else {
+                return RuntimeValue::NIL;
+            };
+            unsafe {
+                let len = (*tup).len as i64;
+                let start = if start < 0 {
+                    (len + start).max(0)
+                } else {
+                    start.min(len)
+                };
+                let end = if end < 0 { (len + end).max(0) } else { end.min(len) };
+                if start >= end {
+                    return rt_tuple_new(0);
+                }
+                let result_len = ((end - start + step - 1) / step) as u64;
+                let result = rt_tuple_new(result_len);
+                if result.is_nil() {
+                    return result;
+                }
+                let src_slice = (*tup).as_slice();
+                let mut idx = start;
+                let mut out = 0u64;
+                while idx < end {
+                    rt_tuple_set(result, out, src_slice[idx as usize]);
+                    out += 1;
+                    idx += step;
+                }
                 result
             }
         }

@@ -82,9 +82,9 @@ pub struct CiRunIdentityV1:
 pub enum CiOutcomeV1: Pass | AssertAbort | Timeout | LaunchFailed
 
 pub fn ci_exit_code_v1(outcome: CiOutcomeV1) -> i64
-    # Pass 0, AssertAbort 134 (assert record or SIGABRT exit only), Timeout 124, LaunchFailed 125,
-    # Crash (ci_exit_code_for_record_v1): SEH/NTSTATUS exception -> 134, code in raw.exception;
-    # POSIX signal death (raw 129..191) -> 128+N; any other non-zero exit -> unchanged, clamped 1..255.
+    # Pass 0, AssertAbort 134 (assert record only), Timeout 124, LaunchFailed 125,
+    # Crash (ci_exit_code_for_record_v1): SEH/NTSTATUS exception (negative or unsigned >= 0x80000000) -> 134, code in raw.exception;
+    # POSIX signal death (raw 129..191, incl. SIGABRT 134 with no record) -> 128+N; any other non-zero exit -> unchanged, clamped 1..255.
     # Never a blanket 1.
     # the Windows crash has no SIGABRT; the signal goes in `raw`, the code here.
 

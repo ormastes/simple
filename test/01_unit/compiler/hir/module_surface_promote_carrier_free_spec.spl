@@ -64,6 +64,43 @@ fn top_level_fn_names(source: text) -> [text]:
                 names.push(head.substring(0, paren))
     names
 
+fn fresh_texts_site_kinds(source: text) -> [text]:
+    """One kind per `FreshTexts(` occurrence, in source order: "decl" (the
+    enum variant), "pattern" (a `case ModuleSurfaceRoot.FreshTexts(` arm),
+    "ctor" (`ModuleSurfaceRoot.FreshTexts([`, a list literal the carrier
+    allocates) or "bad@<offset>" (anything else, e.g. a retained list)."""
+    val marker = "FreshTexts("
+    val qualified = "ModuleSurfaceRoot."
+    val pattern = "case ModuleSurfaceRoot."
+    var kinds: [text] = []
+    var from = 0
+    var scanning = true
+    while scanning:
+        val at_rel = source.substring(from, source.len()).find(marker)
+        if at_rel < 0:
+            scanning = false
+        else:
+            val at = from + at_rel
+            val after = at + marker.len()
+            var kind = "bad@{at}"
+            if at >= pattern.len() and source.substring(at - pattern.len(), at) == pattern:
+                kind = "pattern"
+            elif at >= qualified.len() and source.substring(at - qualified.len(), at) == qualified:
+                if source.substring(after, after + 1) == "[":
+                    kind = "ctor"
+            elif at >= 5 and source.substring(at - 5, at) == "\n    ":
+                kind = "decl"
+            kinds.push(kind)
+            from = after
+    kinds
+
+fn kind_count(kinds: [text], kind: text) -> i64:
+    var count = 0
+    for k in kinds:
+        if k == kind:
+            count = count + 1
+    count
+
 fn root_summary(root: ModuleSurfaceRoot) -> text:
     match root:
         case ModuleSurfaceRoot.FreshTexts(values): "fresh:" + values.join("|")
@@ -146,8 +183,28 @@ describe "module-surface promote carriers are freed after the batched promote (f
         val registry = file_read(REGISTRY)
         val body = fn_body(registry, "fn module_surface_root_carrier_free_boxes(")
         expect(body.len() > 0).to_be_true()
-        expect(body).to_contain("case ModuleSurfaceRoot.FreshTexts(values): rt_array_free(values)")
+        expect(body).to_contain("case ModuleSurfaceRoot.FreshTexts(values):")
+        expect(body).to_contain("rt_array_free(values)")
+        # No unit `()` arm: it lowers to a session-owned rt_tuple_new(0) per root.
+        expect(body.contains("case _: ()")).to_equal(false)
         expect(body).to_contain("rt_enum_box_free(root)")
+        # The list is freed only after its own shell was (result exactly 1).
+        # A C-runtime shell interned while no session is live and the scope
+        # is paused is refused (0); freeing the list first left that shell
+        # pointing at a freed list. Pinned natively by section 7 of
+        # src/runtime/test/rt_enum_release_fresh_selfcheck.c.
+        val arm_at = body.find("case ModuleSurfaceRoot.FreshTexts(values):")
+        val arm_rest = body.substring(arm_at, body.len())
+        val arm = arm_rest.substring(0, arm_rest.find("case _:"))
+        val box_at = arm.find("rt_enum_box_free(root)")
+        val guard_at = arm.find("== 1:")
+        val list_at = arm.find("rt_array_free(values)")
+        expect(box_at > 0).to_be_true()
+        expect(guard_at > box_at).to_be_true()
+        expect(list_at > guard_at).to_be_true()
+        expect(arm.contains("!= 0")).to_equal(false)
+        val other_arm = arm_rest.substring(arm_rest.find("case _:"), arm_rest.len())
+        expect(other_arm).to_contain("rt_enum_box_free(root)")
         # The outer array is the caller's, freed (shallow) after the boxes.
         expect(body.contains("rt_array_free(roots)")).to_equal(false)
         expect(fn_body(registry, "fn module_surface_promote_roots(")).to_contain("rt_array_free(roots)")
@@ -160,6 +217,32 @@ describe "module-surface promote carriers are freed after the batched promote (f
         # module_surface_promote copies from is freed.
         expect(fn_body(registry, "fn module_surface_manifest_roots_v1(").contains("for values in [")).to_equal(false)
         expect(fn_body(registry, "pub fn module_surface_promote(")).to_contain("rt_array_free(manifest)")
+
+    it "tags only carrier-allocated list literals as FreshTexts":
+        # The free loop releases every FreshTexts list; one wrapping a
+        # retained list would be a use-after-free of that list's owner.
+        val registry = file_read(REGISTRY)
+        expect(registry.len() > 4000).to_be_true()
+        val kinds = fresh_texts_site_kinds(registry)
+        for kind in kinds:
+            if kind.starts_with("bad@"):
+                print "FreshTexts site does not wrap a list literal: {kind}"
+            expect(kind.starts_with("bad@")).to_equal(false)
+        expect(kind_count(kinds, "decl")).to_equal(1)
+        expect(kind_count(kinds, "pattern")).to_equal(1)
+        # manifest evidence, per read, per policy, library mode, route identity
+        expect(kind_count(kinds, "ctor")).to_equal(5)
+        expect(kinds.len()).to_equal(7)
+
+    it "flags a FreshTexts site that wraps a retained list":
+        val retained = "x\n    roots.push(ModuleSurfaceRoot.FreshTexts(policy.expose_paths))\n"
+        val kinds = fresh_texts_site_kinds(retained)
+        expect(kinds.len()).to_equal(1)
+        expect(kinds[0].starts_with("bad@")).to_be_true()
+        val literal = "x\n    roots.push(ModuleSurfaceRoot.FreshTexts([policy.source_path]))\n"
+        expect(fresh_texts_site_kinds(literal)).to_equal(["ctor"])
+        val unqualified = "x\n    roots.push(FreshTexts([a]))\n"
+        expect(fresh_texts_site_kinds(unqualified)[0].starts_with("bad@")).to_be_true()
 
     it "keeps the manifest carrier's payloads and order":
         val evidence = sample_evidence(2, 1)

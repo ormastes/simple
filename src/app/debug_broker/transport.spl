@@ -6,8 +6,9 @@
 use std.daemon_sdk.types.{DaemonConfig, DaemonRequest, DaemonResponse, daemon_config_new}
 use std.daemon_sdk.client.{daemon_submit_and_wait}
 use std.daemon_sdk.lock.{is_daemon_running, try_acquire_daemon_lock_owned, release_daemon_lock_owned, DaemonLockReceiptV1}
-use std.io_runtime.{read_file_text, file_exists, mkdir_p, dir_list_or_empty, getpid, time_now_unix_micros}
-use app.debug_broker.protocol_v1.{BrokerRequestV1, BrokerReplyV1, BrokerStatusV1, broker_request_v1, broker_reply_v1, request_encode, reply_decode, reply_from_spool_timeout}
+use std.io_runtime.{read_file_text, file_exists, mkdir_p, is_dir, host_os, dir_list_or_empty, getpid, time_now_unix_micros}
+use std.nogc_sync_mut.io.file_ops.{package_chmod, file_mode_bits}
+use app.debug_broker.protocol_v1.{BrokerRequestV1, BrokerReplyV1, BrokerStatusV1, broker_request_v1, broker_reply_v1, request_encode, reply_decode, op_changes_state, reply_from_spool_timeout}
 use std.common.debug.contracts_v1.{debug_wire_v1}
 
 pub enum OwnerHealthV1:
@@ -29,9 +30,26 @@ fn config_dir(cfg: DaemonConfig) -> text:
         return "."
     cfg.lock_path.substring(0, i)
 
-# Private spool dirs for this daemon. Idempotent.
+# Create `path` private to the current user, or fail closed. POSIX: mkdir -p, then chmod 0700 and
+# verify the mode (this also tightens a dir that already existed). Windows: chmod is not an ACL
+# primitive; the dir is created under the user's profile/workspace whose default ACL is user-only,
+# and the dir must exist.
+pub fn broker_private_dir(path: text) -> bool:
+    if not mkdir_p(path):
+        return false
+    if host_os() == "windows":
+        return is_dir(path)
+    if package_chmod(path, 448) != 0:
+        return false
+    (file_mode_bits(path) & 511) == 448
+
+# Private spool dirs for this daemon, root first. Idempotent. False = some dir is not private.
 pub fn broker_prepare_dirs(cfg: DaemonConfig) -> bool:
-    mkdir_p(cfg.request_dir) and mkdir_p(cfg.response_dir) and mkdir_p("{config_dir(cfg)}/sessions")
+    val d = config_dir(cfg)
+    val i = d.last_index_of("/")
+    if i > 0 and not broker_private_dir(d.substring(0, i)):
+        return false
+    broker_private_dir(d) and broker_private_dir(cfg.request_dir) and broker_private_dir(cfg.response_dir) and broker_private_dir("{d}/sessions") and broker_private_dir("{d}/ledger")
 
 # Exclusive owner creation: exactly one caller gets acquired == true.
 pub fn broker_owner_claim(cfg: DaemonConfig) -> DaemonLockReceiptV1:
@@ -41,16 +59,13 @@ pub fn broker_owner_claim(cfg: DaemonConfig) -> DaemonLockReceiptV1:
 pub fn broker_owner_release(receipt: DaemonLockReceiptV1) -> bool:
     release_daemon_lock_owned(receipt)
 
-fn is_mutation(op: text) -> bool:
-    op == "resume" or op == "step" or op == "close"
-
 # One call, one request id. A lost ack on a mutation is OutcomeUnknown under the SAME
 # id; the client never mints a replacement id (a retry is the caller re-sending `req`).
 pub fn broker_call(cfg: DaemonConfig, req: BrokerRequestV1, timeout_ms: i64) -> BrokerReplyV1:
     broker_prepare_dirs(cfg)
     val resp = daemon_submit_and_wait(request_encode(req), cfg, timeout_ms)
     if resp.request_id == "" and resp.status == -1:
-        if is_mutation(req.op):
+        if op_changes_state(req.op):
             return reply_from_spool_timeout(req)
         return broker_reply_v1(req.request_id, BrokerStatusV1.Error, "no reply within deadline", None, 0, 0, "")
     match reply_decode(resp):
@@ -62,6 +77,15 @@ pub fn broker_read_incarnation(cfg: DaemonConfig) -> i64:
     if not file_exists(p):
         return 0
     read_file_text(p).trim().to_i64() ?? 0
+
+# Backend kind the owner published at start ("debug" | "t32"); an owner that predates
+# the kind file is a debug owner.
+pub fn broker_read_kind(cfg: DaemonConfig) -> text:
+    val p = "{config_dir(cfg)}/kind"
+    if not file_exists(p):
+        return "debug"
+    val k = read_file_text(p).trim()
+    if k == "": "debug" else: k
 
 pub fn broker_outstanding_sessions(cfg: DaemonConfig) -> i64:
     var n: i64 = 0

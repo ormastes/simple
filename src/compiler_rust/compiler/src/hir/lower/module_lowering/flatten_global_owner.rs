@@ -150,9 +150,11 @@ fn inlinable_literal(value: &Expr, ty: Option<&Type>) -> Option<Expr> {
         return None;
     };
     let (suffix, min, max) = match name.as_str() {
-        "i8" => (NumericSuffix::I8, i8::MIN as i64, i8::MAX as i64),
-        "i16" => (NumericSuffix::I16, i16::MIN as i64, i16::MAX as i64),
-        "i32" => (NumericSuffix::I32, i32::MIN as i64, i32::MAX as i64),
+        // A plain integer literal is never negative: `-5` parses as a unary
+        // minus, which stays rejected under any annotation.
+        "i8" => (NumericSuffix::I8, 0, i8::MAX as i64),
+        "i16" => (NumericSuffix::I16, 0, i16::MAX as i64),
+        "i32" => (NumericSuffix::I32, 0, i32::MAX as i64),
         "u8" => (NumericSuffix::U8, 0, u8::MAX as i64),
         "u16" => (NumericSuffix::U16, 0, u16::MAX as i64),
         "u32" => (NumericSuffix::U32, 0, u32::MAX as i64),

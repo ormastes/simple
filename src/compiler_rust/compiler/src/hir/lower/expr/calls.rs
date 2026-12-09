@@ -213,14 +213,7 @@ impl Lowerer {
                     // Otherwise `Some(owned)` binds ANY and a later field read
                     // loses its authored record owner. Other shapes stay erased;
                     // no field-name or layout guessing may create an owner.
-                    // A local bound to a lambda keeps the lambda's expression
-                    // type; its function type lives in `lambda_local_fn_types`.
-                    let payload_ty = match args_hir.first() {
-                        Some(HirExpr { kind: HirExprKind::Local(idx), .. }) => {
-                            ctx.lambda_local_fn_types.get(idx).copied().or(args_hir.first().map(|p| p.ty))
-                        }
-                        other => other.map(|p| p.ty),
-                    };
+                    let payload_ty = args_hir.first().map(|p| p.ty);
                     let ty = match (name.as_str(), payload_ty) {
                         ("Some", Some(payload_ty))
                             // An array/dict LITERAL payload carries only a guessed element
@@ -1596,16 +1589,7 @@ impl Lowerer {
                     ));
                 }
                 let body_hir = Box::new(self.lower_expr(&args[0].value, ctx)?);
-                let payload_ty = match &body_hir.kind {
-                    HirExprKind::Lambda { params, body, .. } => {
-                        let param_types = params.iter().map(|(_, ty)| *ty).collect();
-                        self.module.types.register(HirType::Function {
-                            params: param_types,
-                            ret: body.ty,
-                        })
-                    }
-                    _ => body_hir.ty,
-                };
+                let payload_ty = body_hir.ty;
                 Ok(Some(HirExpr {
                     kind: HirExprKind::FutureCreate { body: body_hir },
                     ty: payload_ty,

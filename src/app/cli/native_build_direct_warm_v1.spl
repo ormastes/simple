@@ -20,6 +20,8 @@ use app.cli.native_build_warm_receipt.{NATIVE_BUILD_WARM_CANDIDATE_ENV,
     native_build_warm_try_early_restore_v1, native_build_warm_receipt_finish}
 use app.compiler_entrypoint.source_authority.{CompilerSourceAuthorityV1, compiler_source_authority_open_published_v1}
 use compiler.driver.driver_build.native_cache_lease.{native_cache_lease_end}
+use compiler.driver.driver_log_helpers.{native_build_coordinator_span_start_v1,
+    native_build_coordinator_span_end_v1}
 use compiler.driver.driver_build.native_group_request.{native_group_request_path_v1}
 use std.scv.compile_source_inventory_core.{compile_source_inventory_plain_checkout_v1}
 use std.nogc_sync_mut.io.file_ops.{file_is_regular_no_follow}
@@ -86,16 +88,22 @@ fn native_build_direct_warm_role_allowed_v1() -> bool:
         native_group_request_path_v1() == ""
 
 fn _native_build_direct_warm_admitted_v1(args: [text]) -> i64?:
-    val producer = match bootstrap_native_build_producer_binding(
-        cli_kernel_executable_path(), env_get("SIMPLE_BINARY") ?? "", env_get("SIMPLE_BIN") ?? ""):
+    val producer_start_ms = native_build_coordinator_span_start_v1()
+    val producer_result = bootstrap_native_build_producer_binding(
+        cli_kernel_executable_path(), env_get("SIMPLE_BINARY") ?? "", env_get("SIMPLE_BIN") ?? "")
+    native_build_coordinator_span_end_v1("direct_warm_producer", producer_start_ms)
+    val producer = match producer_result:
         case Ok(value): value
         case Err(_): return None
     # This is the authority the CLI entrypoint already acquired. Reopen it;
     # neither the early probe nor the miss path may acquire another generation.
+    val authority_start_ms = native_build_coordinator_span_start_v1()
     val root = compile_source_inventory_plain_checkout_v1(path_absolute("."))
     val authority = compiler_source_authority_open_published_v1(root)
+    native_build_coordinator_span_end_v1("direct_warm_authority_open", authority_start_ms)
     if not authority.valid or not authority.snapshot.valid or authority.snapshot.source_drifted:
         return None
+    val binding_start_ms = native_build_coordinator_span_start_v1()
     val owned_keys = ["SIMPLE_BINARY", "SIMPLE_BIN", "SIMPLE_FRONTEND_CACHE_DIR",
         NATIVE_BUILD_WARM_CANDIDATE_ENV, "SIMPLE_SCV_MODE",
         "SIMPLE_SCV_REVISION_ID", "SIMPLE_SCV_COMMIT_ID", "SIMPLE_SCV_TREE_ID",
@@ -108,10 +116,12 @@ fn _native_build_direct_warm_admitted_v1(args: [text]) -> i64?:
     val frontend = native_build_frontend_cache_dir_for_v1(args, env_get("SIMPLE_CACHE_SCOPE") ?? "")
     val bound = env_set("SIMPLE_BINARY", producer) and env_set("SIMPLE_BIN", producer) and
         (frontend == "" or env_set("SIMPLE_FRONTEND_CACHE_DIR", frontend))
+    native_build_coordinator_span_end_v1("direct_warm_env_bind", binding_start_ms)
     val code: i64? = if bound:
         _native_build_direct_warm_bound_v1(args, producer, authority)
     else:
         None
+    val env_restore_start_ms = native_build_coordinator_span_start_v1()
     # The snapshot root is the authority permission marker: restore it last
     # if the compiler changed the binding. Never retain a mixed generation.
     if not _native_build_direct_warm_authority_matches_v1(authority):
@@ -122,6 +132,7 @@ fn _native_build_direct_warm_admitted_v1(args: [text]) -> i64?:
             native_build_env_restore_v1(row.0, row.1)
         if not _native_build_direct_warm_saved_key_matches_v1(row.0, row.1):
             restored = false
+    native_build_coordinator_span_end_v1("direct_warm_env_restore", env_restore_start_ms)
     if not restored:
         eprint("native-build direct warm could not restore parent environment")
         return Some(1)
@@ -145,30 +156,44 @@ fn _native_build_direct_warm_authority_matches_v1(authority: CompilerSourceAutho
 
 fn _native_build_direct_warm_bound_v1(args: [text], producer: text,
         authority: CompilerSourceAuthorityV1) -> i64?:
-    val policy = match environment_variant_policy_handoff_prepare_v1(args):
+    val policy_start_ms = native_build_coordinator_span_start_v1()
+    val policy_result = environment_variant_policy_handoff_prepare_v1(args)
+    native_build_coordinator_span_end_v1("direct_warm_policy", policy_start_ms)
+    val policy = match policy_result:
         case Ok(value): value
         case Err(_): return None
-    val lease = match native_build_coordinator_cache_lease(args):
+    val lease_start_ms = native_build_coordinator_span_start_v1()
+    val lease_result = native_build_coordinator_cache_lease(args)
+    native_build_coordinator_span_end_v1("direct_warm_cache_lease", lease_start_ms)
+    val lease = match lease_result:
         case Ok(value): value
         case Err(_): return None
+    val lookup_start_ms = native_build_coordinator_span_start_v1()
     val early = native_build_warm_try_early_restore_v1(
         args, producer, policy.handoff.cache_identity, Some(authority), None, true)
+    native_build_coordinator_span_end_v1("direct_warm_lookup_restore", lookup_start_ms)
     val code: i64? = if early.restored:
         print "[native-build-warm] exact final artifact restored; direct compile skipped"
         Some(0)
     elif early.state.eligible and env_set(NATIVE_BUILD_WARM_CANDIDATE_ENV, early.state.candidate_path):
         # Same authenticated variant collection used to form the receipt key.
         # This calls the actual in-process compiler, not a worker or shard.
+        val compile_start_ms = native_build_coordinator_span_start_v1()
         val rc = cli_native_build_with_environment_variant_policy_v1(args, policy.handoff.collection)
+        native_build_coordinator_span_end_v1("direct_warm_compile", compile_start_ms)
+        val finish_start_ms = native_build_coordinator_span_start_v1()
         val output_ok = native_build_artifact_valid(
             file_is_regular_no_follow(early.state.output_path),
             file_size_signed(early.state.output_path), rc == 0)
         val _finished = native_build_warm_receipt_finish(early.state, "",
             rc == 0 and _native_build_direct_warm_authority_matches_v1(authority), output_ok)
+        native_build_coordinator_span_end_v1("direct_warm_receipt_finish", finish_start_ms)
         Some(rc)
     else:
         None
+    val release_start_ms = native_build_coordinator_span_start_v1()
     native_cache_lease_end(lease)
+    native_build_coordinator_span_end_v1("direct_warm_lease_release", release_start_ms)
     code
 
 # reason: full CLI command handler returns the actual direct compiler exit code
@@ -189,15 +214,24 @@ pub fn run_native_build_direct_warm_v1(full_args: [text]) -> i64:
     val invocation_cwd = match native_build_cache_invocation_cwd_v1():
         case Ok(value): value
         case Err(_): return cli_native_build(full_args)
-    val plan = match native_build_cache_admit_at_v1(request.args,
-            native_build_cache_flag_positions_v1(request.args), invocation_cwd):
+    val cache_start_ms = native_build_coordinator_span_start_v1()
+    val plan_result = native_build_cache_admit_at_v1(request.args,
+            native_build_cache_flag_positions_v1(request.args), invocation_cwd)
+    native_build_coordinator_span_end_v1("direct_warm_cache_admit", cache_start_ms)
+    val plan = match plan_result:
         case Ok(value): value
         case Err(_): return cli_native_build(full_args)
-    if not native_build_cache_admission_apply_v1(plan):
+    val cache_apply_start_ms = native_build_coordinator_span_start_v1()
+    val applied = native_build_cache_admission_apply_v1(plan)
+    native_build_coordinator_span_end_v1("direct_warm_cache_apply", cache_apply_start_ms)
+    if not applied:
         eprint("native-build direct warm cache admission could not bind admitted paths")
         return 1
     val code = _native_build_direct_warm_admitted_v1(plan.args)
-    if not native_build_cache_admission_restore_v1(plan):
+    val cache_restore_start_ms = native_build_coordinator_span_start_v1()
+    val restored = native_build_cache_admission_restore_v1(plan)
+    native_build_coordinator_span_end_v1("direct_warm_cache_restore", cache_restore_start_ms)
+    if not restored:
         eprint("native-build direct warm cache admission could not restore parent environment")
         return 1
     if code.is_some(): return code.unwrap()

@@ -10,6 +10,9 @@ use super::{safe_canonicalize, source_root_for_file};
 /// Import map build result.
 #[derive(Default)]
 pub(crate) struct ImportMapResult {
+    /// Mangled symbols of the inherited trait-default rows added by
+    /// `inherit_trait_defaults` (decided by declaring identity).
+    pub inherited_default_symbols: std::collections::HashSet<String>,
     /// raw name -> mangled name (unique entries get direct mapping, ambiguous pick first)
     pub map: std::collections::HashMap<String, String>,
     /// Set of raw names with multiple definitions
@@ -80,6 +83,11 @@ pub(crate) struct ImportMapResult {
     /// get incorrectly routed through the function-import fast path and
     /// `GlobalLoad` returns the symbol's address instead of its value.
     pub data_exports: std::collections::HashSet<String>,
+    /// Mangled module global -> the scalar literal a call site inlines for it
+    /// when a default names it (`const_literal_census`). Hashed into the
+    /// global's interface-slice row, so a literal-only edit reaches every
+    /// caller whose slice names the global.
+    pub data_literals: std::collections::HashMap<String, simple_parser::ast::Expr>,
     /// Mangled function name → declared parameter count. Used by the codegen
     /// backend to strip the spurious nil receiver that HIR→MIR lowering adds
     /// to module-qualified free function calls (`mod.func(args)` → MIR args
@@ -97,6 +105,9 @@ pub(crate) struct ImportMapResult {
     /// straight from the imported file, so the object cache key
     /// (`InterfaceSliceIndex`) needs them to see a default-only change.
     pub interface_param_defaults: std::collections::HashMap<String, Vec<Option<simple_parser::ast::Expr>>>,
+    /// Declaration-header rows of every item and method in the closure
+    /// (`InterfaceDeclRow`), hashed into each naming module's interface slice.
+    pub interface_decls: Vec<InterfaceDeclRow>,
 }
 
 /// Sanitize a mangled symbol name for the host platform.
@@ -108,6 +119,385 @@ fn sanitize_mangled(name: String) -> String {
     }
 }
 
+
+/// One declaration-HEADER row of the per-module interface slice
+/// (`InterfaceSliceIndex`). The HIR import loader reads every imported
+/// declaration header -- parameter types, method signatures, field defaults,
+/// global types, enum discriminants, type aliases, extern signatures -- and
+/// the caller's codegen depends on it (an `i64` argument bound to an `f64`
+/// parameter is converted AT THE CALL SITE). `digest` covers the whole header
+/// with spans, doc comments and bodies removed, so a body or doc edit stays
+/// local and any header edit reaches every module that names `key`.
+/// `tokens` are the identifiers inside the header's types and default
+/// expressions, followed transitively like the other rows' payloads.
+#[derive(Clone, Debug)]
+pub(crate) struct InterfaceDeclRow {
+    pub key: String,
+    pub digest: u64,
+    pub tokens: Vec<String>,
+}
+
+fn decl_row<H: std::fmt::Debug, T: std::fmt::Debug>(key: String, header: &H, token_source: &T) -> InterfaceDeclRow {
+    let payload = super::span_free_debug(header);
+    let digest = super::hash_one(&("decl", &key, &payload));
+    let tokens = super::quoted_payload_tokens(&super::span_free_debug(token_source));
+    InterfaceDeclRow { key, digest, tokens }
+}
+
+/// `HashMap` Debug order is per-process random; the digest must not be.
+fn sorted_bindings(
+    bindings: &std::collections::HashMap<String, simple_parser::Type>,
+) -> Vec<(&String, &simple_parser::Type)> {
+    let mut v: Vec<(&String, &simple_parser::Type)> = bindings.iter().collect();
+    v.sort_by(|a, b| a.0.cmp(b.0));
+    v
+}
+
+/// Header row of a free function or method. The destructuring is exhaustive
+/// on purpose: a new `FunctionDef` field fails to compile here until someone
+/// decides whether it is part of the interface.
+fn function_header_row(key: String, f: &simple_parser::ast::FunctionDef) -> InterfaceDeclRow {
+    let simple_parser::ast::FunctionDef {
+        span: _,
+        name,
+        generic_params,
+        params,
+        return_type,
+        where_clause,
+        body: _,
+        visibility,
+        effects,
+        decorators,
+        attributes,
+        doc_comment: _,
+        contract,
+        is_abstract,
+        is_sync,
+        bounds_block,
+        is_static,
+        is_me_method,
+        is_generator,
+        return_constraint,
+        is_generic_template,
+        specialization_of,
+        type_bindings,
+    } = f;
+    let header = (
+        (name, generic_params, params, return_type, where_clause, visibility, effects, decorators, attributes),
+        (contract, is_abstract, is_sync, bounds_block, is_static, is_me_method, is_generator, return_constraint),
+        (is_generic_template, specialization_of, sorted_bindings(type_bindings)),
+    );
+    let types_and_defaults: Vec<(&Option<simple_parser::Type>, &Option<simple_parser::ast::Expr>)> =
+        params.iter().map(|p| (&p.ty, &p.default)).collect();
+    decl_row(key, &header, &(types_and_defaults, return_type))
+}
+
+fn method_header_rows(prefix: &str, owner: &str, methods: &[simple_parser::ast::FunctionDef], rows: &mut Vec<InterfaceDeclRow>) {
+    for m in methods {
+        rows.push(function_header_row(sanitize_mangled(format!("{prefix}__{owner}.{}", m.name)), m));
+    }
+}
+
+fn field_defaults_of(fields: &[simple_parser::ast::Field]) -> Vec<&Option<simple_parser::ast::Expr>> {
+    fields.iter().map(|f| &f.default).collect()
+}
+
+/// Header rows of one top-level item: the item itself (without its methods
+/// or doc comment) plus one row per method, keyed exactly like the method's
+/// `fn_arities` row. Items with no cross-module header contribute nothing.
+fn item_header_rows(prefix: &str, item: &simple_parser::ast::Node, rows: &mut Vec<InterfaceDeclRow>) {
+    use simple_parser::ast::Node;
+    match item {
+        Node::Function(f) => rows.push(function_header_row(format!("{prefix}__{}", f.name), f)),
+        Node::Struct(s) => {
+            let simple_parser::ast::StructDef {
+                span: _,
+                name,
+                generic_params,
+                where_clause,
+                fields,
+                methods,
+                visibility,
+                attributes,
+                doc_comment: _,
+                invariant,
+                is_generic_template,
+                specialization_of,
+                type_bindings,
+            } = s;
+            let header = (
+                (name, generic_params, where_clause, fields, visibility, attributes, invariant),
+                (is_generic_template, specialization_of, sorted_bindings(type_bindings)),
+            );
+            rows.push(decl_row(format!("{prefix}__{name}"), &header, &field_defaults_of(fields)));
+            method_header_rows(prefix, name, methods, rows);
+        }
+        Node::Class(c) => {
+            let simple_parser::ast::ClassDef {
+                span: _,
+                name,
+                generic_params,
+                where_clause,
+                fields,
+                methods,
+                parent,
+                visibility,
+                effects,
+                attributes,
+                doc_comment: _,
+                is_generic_template,
+                specialization_of,
+                type_bindings,
+                invariant,
+                macro_invocations,
+                mixins,
+                is_value_type,
+            } = c;
+            let header = (
+                (name, generic_params, where_clause, fields, parent, visibility, effects, attributes),
+                (is_generic_template, specialization_of, sorted_bindings(type_bindings), invariant),
+                (macro_invocations, mixins, is_value_type),
+            );
+            rows.push(decl_row(format!("{prefix}__{name}"), &header, &field_defaults_of(fields)));
+            method_header_rows(prefix, name, methods, rows);
+        }
+        Node::Enum(e) => {
+            let simple_parser::ast::EnumDef {
+                span: _,
+                name,
+                generic_params,
+                where_clause,
+                variants,
+                methods,
+                visibility,
+                attributes,
+                doc_comment: _,
+                is_generic_template,
+                specialization_of,
+                type_bindings,
+            } = e;
+            let header = (
+                (name, generic_params, where_clause, variants, visibility, attributes),
+                (is_generic_template, specialization_of, sorted_bindings(type_bindings)),
+            );
+            let discriminants: Vec<&Option<simple_parser::ast::Expr>> = variants.iter().map(|v| &v.discriminant).collect();
+            rows.push(decl_row(format!("{prefix}__{name}"), &header, &discriminants));
+            method_header_rows(prefix, name, methods, rows);
+        }
+        Node::Trait(t) => {
+            let simple_parser::ast::TraitDef {
+                span: _,
+                name,
+                generic_params,
+                super_traits,
+                where_clause,
+                associated_types,
+                methods,
+                visibility,
+                doc_comment: _,
+                is_generic_template,
+                specialization_of,
+                type_bindings,
+            } = t;
+            let header = (
+                (name, generic_params, super_traits, where_clause, associated_types, visibility),
+                (is_generic_template, specialization_of, sorted_bindings(type_bindings)),
+            );
+            rows.push(decl_row(format!("{prefix}__{name}"), &header, &()));
+            method_header_rows(prefix, name, methods, rows);
+        }
+        Node::Impl(imp) => {
+            if let Some(type_name) = crate::hir::lower::Lowerer::impl_target_type_name(&imp.target_type) {
+                method_header_rows(prefix, &type_name, &imp.methods, rows);
+            }
+        }
+        Node::Extend(ext) => method_header_rows(prefix, &ext.target_type, &ext.methods, rows),
+        Node::Unit(u) => {
+            // The import loader registers every unit's scalar base
+            // (`register_record_unit_scalar`), so `unit Id: i64` -> `f64`
+            // changes how an importer lowers an `Id`-typed value.
+            let simple_parser::ast::UnitDef {
+                span: _,
+                name,
+                base_types,
+                suffix,
+                visibility,
+            } = u;
+            rows.push(decl_row(format!("{prefix}__{name}"), &(name, base_types, suffix, visibility), base_types));
+        }
+        Node::Mixin(m) => {
+            let simple_parser::ast::MixinDef {
+                span: _,
+                name,
+                generic_params,
+                required_traits,
+                required_mixins,
+                fields,
+                methods,
+                required_methods,
+                visibility,
+                doc_comment: _,
+            } = m;
+            let header = (name, generic_params, required_traits, required_mixins, fields, required_methods, visibility);
+            rows.push(decl_row(format!("{prefix}__{name}"), &header, &field_defaults_of(fields)));
+            method_header_rows(prefix, name, methods, rows);
+        }
+        Node::TypeAlias(ta) => {
+            let simple_parser::ast::TypeAliasDef {
+                span: _,
+                name,
+                ty,
+                visibility,
+                where_clause,
+                attributes,
+            } = ta;
+            rows.push(decl_row(format!("{prefix}__{name}"), &(name, ty, visibility, where_clause, attributes), ty));
+        }
+        Node::Bitfield(b) => {
+            let simple_parser::ast::BitfieldDef {
+                span: _,
+                name,
+                base_type,
+                fields,
+                constants,
+                visibility,
+                attributes,
+                doc_comment: _,
+            } = b;
+            rows.push(decl_row(
+                format!("{prefix}__{name}"),
+                &(name, base_type, fields, constants, visibility, attributes),
+                base_type,
+            ));
+        }
+        Node::Extern(e) => {
+            let simple_parser::ast::ExternDef {
+                span: _,
+                name,
+                params,
+                return_type,
+                visibility,
+                attributes,
+            } = e;
+            let types: Vec<&Option<simple_parser::Type>> = params.iter().map(|p| &p.ty).collect();
+            rows.push(decl_row(format!("{prefix}__{name}"), &(name, params, return_type, visibility, attributes), &(types, return_type)));
+        }
+        Node::ExternClass(ec) => {
+            for m in &ec.methods {
+                let types: Vec<&Option<simple_parser::Type>> = m.params.iter().map(|p| &p.ty).collect();
+                rows.push(decl_row(
+                    sanitize_mangled(format!("{prefix}__{}.{}", ec.name, m.name)),
+                    &(&ec.name, &ec.generic_params, &ec.attributes, m),
+                    &(types, &m.return_type),
+                ));
+            }
+        }
+        Node::Const(c) => {
+            let simple_parser::ast::ConstStmt {
+                span: _,
+                name,
+                ty,
+                value,
+                visibility,
+                attributes,
+            } = c;
+            rows.push(decl_row(format!("{prefix}__{name}"), &(name, ty, value, visibility, attributes), ty));
+        }
+        Node::Static(s) => {
+            let simple_parser::ast::StaticStmt {
+                span: _,
+                name,
+                ty,
+                value,
+                mutability,
+                visibility,
+                attributes,
+            } = s;
+            rows.push(decl_row(format!("{prefix}__{name}"), &(name, ty, value, mutability, visibility, attributes), ty));
+        }
+        Node::Let(l) => {
+            if let Some(name) = extract_let_name(&l.pattern) {
+                let simple_parser::ast::LetStmt {
+                    span: _,
+                    pattern,
+                    ty,
+                    value,
+                    mutability,
+                    storage_class,
+                    is_ghost,
+                    is_suspend,
+                } = l;
+                rows.push(decl_row(
+                    format!("{prefix}__{name}"),
+                    &(pattern, ty, value, mutability, storage_class, is_ghost, is_suspend),
+                    ty,
+                ));
+            }
+        }
+        // No interface row: the import loader reads no declaration from these
+        // (`use`/`export` forms are followed by the re-export resolution, not by
+        // rows; the rest are statements or kinds the loader skips). Listed by
+        // name (no `_` arm) so a new Node kind fails to compile here until
+        // someone decides whether it needs a row, instead of silently getting
+        // none.
+        Node::InterfaceBinding(_)
+        | Node::Actor(_)
+        | Node::ClassAlias(_)
+        | Node::FunctionAlias(_)
+        | Node::Macro(_)
+        | Node::UnitFamily(_)
+        | Node::CompoundUnit(_)
+        | Node::HandlePool(_)
+        | Node::LiteralFunction(_)
+        | Node::DomainBlock(_)
+        | Node::ModDecl(_)
+        | Node::UseStmt(_)
+        | Node::MultiUse(_)
+        | Node::CommonUseStmt(_)
+        | Node::ExportUseStmt(_)
+        | Node::StructuredExportStmt(_)
+        | Node::AutoImportStmt(_)
+        | Node::RequiresCapabilities(_)
+        | Node::FriendDecl(_)
+        | Node::InternalExportDecl(_)
+        | Node::LayerDecl(_)
+        | Node::AopAdvice(_)
+        | Node::DiBinding(_)
+        | Node::InjectGraph(_)
+        | Node::SecurityPolicy(_)
+        | Node::SecurityGate(_)
+        | Node::SandboxPolicy(_)
+        | Node::CapabilityPolicy(_)
+        | Node::UiPolicy(_)
+        | Node::ArchitectureRule(_)
+        | Node::MockDecl(_)
+        | Node::Assignment(_)
+        | Node::Return(_)
+        | Node::If(_)
+        | Node::Match(_)
+        | Node::For(_)
+        | Node::While(_)
+        | Node::Loop(_)
+        | Node::Break(_)
+        | Node::Continue(_)
+        | Node::Pass(_)
+        | Node::Skip(_)
+        | Node::Defer(_)
+        | Node::ErrDefer(_)
+        | Node::Guard(_)
+        | Node::Assert(_)
+        | Node::Assume(_)
+        | Node::Admit(_)
+        | Node::ProofHint(_)
+        | Node::Calc(_)
+        | Node::Context(_)
+        | Node::With(_)
+        | Node::Expression(_)
+        | Node::LeanBlock(_)
+        | Node::InlineAsm(_)
+        | Node::Newtype(_) => {}
+    }
+}
 fn has_concrete_body(body: &simple_parser::ast::Block) -> bool {
     !body.statements.is_empty() && !matches!(body.statements.as_slice(), [simple_parser::ast::Node::Pass(_)])
 }
@@ -165,6 +555,119 @@ fn method_arity(method: &simple_parser::ast::FunctionDef) -> usize {
     let has_self = method.params.iter().any(|param| param.name == "self");
     let implicit_self = !has_self && (!method.is_static || crate::hir::block_uses_self(&method.body));
     method.params.len() + usize::from(implicit_self)
+}
+
+/// The module declaring the type `type_name` that module `module_prefix`
+/// names: the module itself when it declares the type, otherwise the single
+/// module its `use` rows import `type_name` from (by name or glob).
+/// `None` when that is not exactly one module: callers then inherit nothing
+/// (fail closed to the pre-inheritance behaviour).
+fn declaring_module_of_type(
+    module_prefix: &str,
+    type_name: &str,
+    module_uses: &std::collections::HashMap<String, Vec<(Vec<String>, simple_parser::ast::ImportTarget)>>,
+    all_mangled: &std::collections::HashMap<String, Vec<String>>,
+    re_exports: &std::collections::HashMap<String, std::collections::HashMap<String, String>>,
+) -> Option<String> {
+    let type_suffix = format!("__{type_name}");
+    let declarations = all_mangled.get(type_name)?;
+    let declaring_prefix = |mangled: &String| mangled.strip_suffix(type_suffix.as_str()).map(str::to_string);
+    if declarations.iter().any(|mangled| declaring_prefix(mangled).as_deref() == Some(module_prefix)) {
+        return Some(module_prefix.to_string());
+    }
+    // Whether a `use` row binds `type_name` under its own name (an alias
+    // spelling resolves nothing here: fail closed).
+    fn imports_name(target: &simple_parser::ast::ImportTarget, type_name: &str) -> bool {
+        match target {
+            simple_parser::ast::ImportTarget::Single(name) => name == type_name,
+            simple_parser::ast::ImportTarget::Group(items) => items.iter().any(|item| imports_name(item, type_name)),
+            simple_parser::ast::ImportTarget::Glob => true,
+            simple_parser::ast::ImportTarget::Aliased { .. } => false,
+        }
+    }
+    let mut found: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for (segments, target) in module_uses.get(module_prefix).into_iter().flatten() {
+        if !imports_name(target, type_name) {
+            continue;
+        }
+        let segments: Vec<&str> = segments.iter().map(|s| if s == "std" { "lib" } else { s.as_str() }).collect();
+        if let Some(prefix) = resolve_import_name_strict(type_name, &segments, all_mangled, re_exports)
+            .as_ref()
+            .and_then(|mangled| declaring_prefix(mangled))
+        {
+            found.insert(prefix);
+        }
+    }
+    if found.len() == 1 {
+        return found.into_iter().next();
+    }
+    None
+}
+
+/// Default methods a type inherits from a trait it implements (an `impl Trait
+/// for Type` block, a struct trait header `struct T(Trait):`, or a `class T
+/// with Trait`). The impl's module lowers every non-overridden default body as
+/// its own `Type.method` (module_pass), so an importer must bind `Type.method`
+/// to `<impl prefix>__Type.method` like an own method. Without the row a
+/// cross-module `p.code()` bound to no definition and returned 3 (the nil tag).
+///
+/// Decided by IDENTITY: the impl's target is resolved to its declaring module
+/// D (`declaring_module_of_type`), and the type's own methods are those of
+/// every body or `impl` block (inherent or trait, in any module) that resolves
+/// to the same (D, type). A default is inherited only when that type has no
+/// own method of the name. An unresolvable target, or a trait name declared
+/// more than once, inherits nothing (fail closed). Returns the mangled symbols
+/// of the rows added; the HIR import loader registers a default's signature
+/// only for a call bound to one of them.
+fn inherit_trait_defaults(
+    pending: Vec<(String, String, String, std::collections::HashSet<String>)>,
+    trait_default_methods: &std::collections::HashMap<String, Vec<Vec<(String, usize, Option<Vec<Option<simple_parser::ast::Expr>>>)>>>,
+    type_method_sources: &[(String, String, std::collections::HashSet<String>)],
+    module_uses: &std::collections::HashMap<String, Vec<(Vec<String>, simple_parser::ast::ImportTarget)>>,
+    re_exports: &std::collections::HashMap<String, std::collections::HashMap<String, String>>,
+    fn_arities: &mut std::collections::HashMap<String, usize>,
+    mangled_method_defaults: &mut std::collections::HashMap<String, Vec<Option<simple_parser::ast::Expr>>>,
+    raw_to_mangled: &mut std::collections::HashMap<String, Vec<String>>,
+) -> std::collections::HashSet<String> {
+    let mut own_methods: std::collections::HashMap<(String, String), std::collections::HashSet<String>> =
+        std::collections::HashMap::new();
+    for (prefix, type_name, methods) in type_method_sources {
+        if let Some(declaring) = declaring_module_of_type(prefix, type_name, module_uses, raw_to_mangled, re_exports) {
+            own_methods.entry((declaring, type_name.clone())).or_default().extend(methods.iter().cloned());
+        }
+    }
+    let mut inherited_symbols = std::collections::HashSet::new();
+    let mut inherited_methods: std::collections::HashSet<(String, String, String)> = std::collections::HashSet::new();
+    for (impl_prefix, type_name, trait_name, block_methods) in pending {
+        let Some([defaults]) = trait_default_methods.get(&trait_name).map(Vec::as_slice) else {
+            continue;
+        };
+        let Some(declaring) = declaring_module_of_type(&impl_prefix, &type_name, module_uses, raw_to_mangled, re_exports) else {
+            continue;
+        };
+        let own = own_methods.get(&(declaring.clone(), type_name.clone()));
+        for (bare, arity, param_defaults) in defaults {
+            if block_methods.contains(bare) || own.is_some_and(|own| own.contains(bare)) {
+                continue;
+            }
+            // Two traits giving one type the same default name: the first wins.
+            if !inherited_methods.insert((declaring.clone(), type_name.clone(), bare.clone())) {
+                continue;
+            }
+            let raw = format!("{type_name}.{bare}");
+            let mangled = sanitize_mangled(format!("{impl_prefix}__{raw}"));
+            fn_arities.insert(mangled.clone(), *arity);
+            if let Some(param_defaults) = param_defaults {
+                mangled_method_defaults.entry(mangled.clone()).or_insert_with(|| param_defaults.clone());
+            }
+            inherited_symbols.insert(mangled.clone());
+            let owners = raw_to_mangled.entry(raw).or_default();
+            if !owners.contains(&mangled) {
+                owners.push(mangled);
+            }
+        }
+    }
+    inherited_symbols
 }
 
 /// Try alternate name forms to resolve a call target through use_map/import_map.
@@ -404,6 +907,7 @@ pub(crate) fn build_import_map(
     let mut enum_runtime_collision = None;
     let mut duplicate_enum_defs: HashSet<String> = HashSet::new();
     let mut data_exports: HashSet<String> = HashSet::new();
+    let mut data_literals: HashMap<String, simple_parser::ast::Expr> = HashMap::new();
     let mut fn_arities: HashMap<String, usize> = HashMap::new();
     let mut trait_impls: HashMap<String, Vec<String>> = HashMap::new();
     let mut vtable_type_owners: HashSet<String> = HashSet::new();
@@ -416,6 +920,16 @@ pub(crate) fn build_import_map(
     // declaration in the project has been scanned (see the resolution below).
     let mut pending_class_with: Vec<(String, String, String, HashSet<String>)> = Vec::new();
     let mut trait_abstract_methods: HashMap<String, Vec<HashSet<String>>> = HashMap::new();
+    // Trait name -> one entry per declaration: its default-bodied methods as
+    // (bare name, arity, defaults). See `inherit_trait_defaults` below.
+    let mut trait_default_methods: HashMap<String, Vec<Vec<(String, usize, Option<Vec<Option<simple_parser::ast::Expr>>>)>>> = HashMap::new();
+    // (owner module prefix, type name, trait name, names the owner defines itself).
+    let mut pending_inherited_defaults: Vec<(String, String, String, HashSet<String>)> = Vec::new();
+    // Module prefix -> its `use` rows, and every (module prefix, type name,
+    // method names) a type body or `impl` block declares. Together they give
+    // each type's own methods by declaring identity (`inherit_trait_defaults`).
+    let mut module_uses: HashMap<String, Vec<(Vec<String>, simple_parser::ast::ImportTarget)>> = HashMap::new();
+    let mut type_method_sources: Vec<(String, String, HashSet<String>)> = Vec::new();
     let mut mixin_def_names: HashSet<String> = HashSet::new();
     let mut trait_method_names: HashSet<String> = HashSet::new();
     // Bare function name -> declared return type. This includes primitive
@@ -424,6 +938,7 @@ pub(crate) fn build_import_map(
     let mut fn_return_types: HashMap<String, simple_parser::Type> = HashMap::new();
     let mut mangled_method_defaults: std::collections::HashMap<String, Vec<Option<simple_parser::ast::Expr>>> = HashMap::new();
     let mut interface_param_defaults: std::collections::HashMap<String, Vec<Option<simple_parser::ast::Expr>>> = HashMap::new();
+    let mut interface_decls: Vec<InterfaceDeclRow> = Vec::new();
 
     // Parse and summarize each physical module once in parallel so the worker
     // immediately drops function bodies and AST blocks before returning. The
@@ -474,6 +989,7 @@ pub(crate) fn build_import_map(
         Data {
             name: String,
             mangled: String,
+            literal: Option<simple_parser::ast::Expr>,
         },
         Struct {
             name: String,
@@ -504,6 +1020,7 @@ pub(crate) fn build_import_map(
         Impl {
             type_name: String,
             trait_name: Option<String>,
+            own_names: HashSet<String>,
             methods: Vec<CallableSummary>,
         },
         Extend {
@@ -514,7 +1031,11 @@ pub(crate) fn build_import_map(
     struct ModuleSummary {
         prefix: String,
         items: Vec<ItemSummary>,
+        decl_rows: Vec<InterfaceDeclRow>,
         export_metadata: Option<ExportMetadata>,
+        // This module's `use` rows: resolve which declaring module an
+        // `impl Trait for T` of an imported `T` targets (`inherit_trait_defaults`).
+        uses: Vec<(Vec<String>, simple_parser::ast::ImportTarget)>,
     }
 
     /// Method defaults as an omitting call site may lower them: a bare name of
@@ -572,12 +1093,15 @@ pub(crate) fn build_import_map(
                 return ModuleSummary {
                     prefix,
                     items: Vec::new(),
+                    decl_rows: Vec::new(),
                     export_metadata: None,
+                    uses: Vec::new(),
                 };
             };
 
             let own_consts = crate::hir::lower::module_lowering::const_literal_census(&ast.items);
             let mut items = Vec::new();
+            let mut decl_rows: Vec<InterfaceDeclRow> = Vec::new();
             let mut item_metadata = ExportMetadata {
                 path: canonical_path.clone(),
                 root: per_file_root,
@@ -587,6 +1111,7 @@ pub(crate) fn build_import_map(
             let mut internal_imports = Vec::new();
 
             for item in &ast.items {
+                item_header_rows(&prefix, item, &mut decl_rows);
                 match item {
                     simple_parser::ast::Node::UseStmt(u) => {
                         internal_imports.push((u.path.segments.clone(), u.target.clone()));
@@ -702,7 +1227,8 @@ pub(crate) fn build_import_map(
                     simple_parser::ast::Node::Let(l) => {
                         if let Some(name) = extract_let_name(&l.pattern) {
                             let mangled = format!("{}__{}", prefix, name);
-                            items.push(ItemSummary::Data { name, mangled });
+                            let literal = own_consts.get(&(None, name.clone())).cloned().flatten();
+                            items.push(ItemSummary::Data { name, mangled, literal });
                         }
                     }
                     simple_parser::ast::Node::Const(c) => {
@@ -710,6 +1236,7 @@ pub(crate) fn build_import_map(
                         items.push(ItemSummary::Data {
                             name: c.name.clone(),
                             mangled,
+                            literal: own_consts.get(&(None, c.name.clone())).cloned().flatten(),
                         });
                     }
                     simple_parser::ast::Node::Static(s) => {
@@ -717,6 +1244,7 @@ pub(crate) fn build_import_map(
                         items.push(ItemSummary::Data {
                             name: s.name.clone(),
                             mangled,
+                            literal: None,
                         });
                     }
                     simple_parser::ast::Node::Struct(s) => {
@@ -866,6 +1394,7 @@ pub(crate) fn build_import_map(
                             items.push(ItemSummary::Impl {
                                 type_name,
                                 trait_name: imp.trait_name.clone(),
+                                own_names: imp.methods.iter().map(|m| m.name.clone()).collect(),
                                 methods,
                             });
                         }
@@ -892,6 +1421,7 @@ pub(crate) fn build_import_map(
 
             item_metadata.bare_exports.sort();
             item_metadata.bare_exports.dedup();
+            let uses = internal_imports.clone();
             for (segments, target) in internal_imports {
                 if item_metadata
                     .bare_exports
@@ -907,7 +1437,9 @@ pub(crate) fn build_import_map(
             ModuleSummary {
                 prefix,
                 items,
+                decl_rows,
                 export_metadata: Some(item_metadata),
+                uses,
             }
         })
         .collect();
@@ -946,6 +1478,7 @@ pub(crate) fn build_import_map(
 
     for ((path, _, canonical_path), summary) in unique_files.iter().zip(summaries) {
         let prefix = summary.prefix;
+        module_uses.insert(prefix.clone(), summary.uses);
         // `path` is the exact declaration identity used by the resolver in
         // normal builds; retain its canonical spelling too for callers that
         // canonicalize before handing it to the HIR lowerer.
@@ -1002,6 +1535,7 @@ pub(crate) fn build_import_map(
                             }
                         }
                     }
+                    type_method_sources.push((prefix.clone(), name.clone(), own_methods.clone()));
                     for mixin_name in mixins {
                         pending_class_with.push((prefix.clone(), name.clone(), mixin_name, own_methods.clone()));
                     }
@@ -1023,7 +1557,10 @@ pub(crate) fn build_import_map(
                         raw_to_mangled.entry(bare).or_default().push(mangled);
                     }
                 }
-                ItemSummary::Data { name, mangled } => {
+                ItemSummary::Data { name, mangled, literal } => {
+                    if let Some(literal) = literal {
+                        data_literals.insert(mangled.clone(), literal);
+                    }
                     raw_to_mangled.entry(name).or_default().push(mangled.clone());
                     data_exports.insert(mangled);
                 }
@@ -1035,7 +1572,10 @@ pub(crate) fn build_import_map(
                     field_defaults,
                     methods,
                 } => {
+                    type_method_sources.push((prefix.clone(), name.clone(), methods.iter().map(|m| m.bare.clone()).collect()));
                     if let Some(trait_name) = implements_trait {
+                        let own_names = methods.iter().map(|m| m.bare.clone()).collect();
+                        pending_inherited_defaults.push((prefix.clone(), name.clone(), trait_name.clone(), own_names));
                         pending_vtable_impls.push((prefix.clone(), name.clone(), trait_name));
                     }
                     raw_to_mangled.entry(name.clone()).or_default().push(type_mangled.clone());
@@ -1151,6 +1691,10 @@ pub(crate) fn build_import_map(
                 } => {
                     trait_def_names.insert(name.clone());
                     trait_method_names.extend(method_names);
+                    trait_default_methods
+                        .entry(name.clone())
+                        .or_default()
+                        .push(concrete_methods.iter().map(|c| (c.bare.clone(), c.arity, c.defaults.clone())).collect());
                     trait_abstract_methods.entry(name).or_default().push(abstract_methods);
                     for c in concrete_methods {
                         fn_arities.insert(c.mangled.clone(), c.arity);
@@ -1164,9 +1708,12 @@ pub(crate) fn build_import_map(
                 ItemSummary::Impl {
                     type_name,
                     trait_name,
+                    own_names,
                     methods,
                 } => {
+                    type_method_sources.push((prefix.clone(), type_name.clone(), own_names.clone()));
                     if let Some(trait_name) = trait_name {
+                        pending_inherited_defaults.push((prefix.clone(), type_name.clone(), trait_name.clone(), own_names));
                         let implementations = trait_impls.entry(trait_name.clone()).or_default();
                         if !implementations.iter().any(|candidate| candidate == &type_name) {
                             implementations.push(type_name.clone());
@@ -1192,6 +1739,7 @@ pub(crate) fn build_import_map(
                 }
             }
         }
+        interface_decls.extend(summary.decl_rows);
         if let Some(item_metadata) = summary.export_metadata {
             metadata.push(item_metadata);
         }
@@ -1437,8 +1985,20 @@ pub(crate) fn build_import_map(
         if !implementations.iter().any(|candidate| candidate == &class_name) {
             implementations.push(class_name.clone());
         }
+        pending_inherited_defaults.push((class_prefix.clone(), class_name.clone(), trait_name.clone(), own_methods));
         pending_vtable_impls.push((class_prefix, class_name, trait_name));
     }
+
+    let inherited_default_symbols = inherit_trait_defaults(
+        pending_inherited_defaults,
+        &trait_default_methods,
+        &type_method_sources,
+        &module_uses,
+        &re_exports,
+        &mut fn_arities,
+        &mut mangled_method_defaults,
+        &mut raw_to_mangled,
+    );
 
     // Resolve trait-impl target ownership after every class/struct definition
     // has been scanned. Split `impl Trait for Type` files are common, so the
@@ -1554,7 +2114,9 @@ pub(crate) fn build_import_map(
     interface_param_defaults.extend(mangled_method_defaults.iter().map(|(k, v)| (k.clone(), v.clone())));
     ImportMapResult {
         method_param_defaults,
+        inherited_default_symbols,
         interface_param_defaults,
+        interface_decls,
         map,
         ambiguous,
         all_mangled: raw_to_mangled,
@@ -1574,6 +2136,7 @@ pub(crate) fn build_import_map(
         enum_runtime_names,
         enum_runtime_collision,
         data_exports,
+        data_literals,
         fn_arities,
         fn_return_types,
     }

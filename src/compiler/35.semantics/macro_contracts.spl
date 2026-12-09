@@ -27,16 +27,12 @@ enum MacroIntroKind:
 struct IntroducedSymbol:
     name: text
     kind: MacroIntroKind
-    # # DESUGARED: type_annotation: text
-    has_type_annotation: bool
-    type_annotation: text
+    type_annotation: text?
     is_const: bool
 
 struct InjectionSpec:
     anchor: MacroAnchor
-    # # DESUGARED: label: text
-    has_label: bool
-    label: text
+    label: text?
 
 # ============================================================================
 # Contract Result
@@ -52,12 +48,8 @@ struct MacroContractResult:
     injections: {text: [text]}              # anchor_name -> blocks
     inject_labels: {text: MacroAnchor}
     intro_function_labels: {text: text}     # label -> public name
-    # # DESUGARED: return_type: text
-    has_return_type: bool
-    return_type: text
-    # # DESUGARED: return_label: text
-    has_return_label: bool
-    return_label: text
+    return_type: text?
+    return_label: text?
 
 
 # ============================================================================
@@ -70,7 +62,7 @@ fn macrocontractresult_empty() -> MacroContractResult:
             introduced_types: {}, introduced_fields: [],
             introduced_vars: [], injections: {},
             inject_labels: {}, intro_function_labels: {},
-            return_type: nil, return_label: nil)
+            return_type: None, return_label: None)
 
 
 # ============================================================================
@@ -87,7 +79,7 @@ fn process_macro_contract(contract_items: [MacroContractItem],
     for item in contract_items:
         match item.kind:
             case "returns":
-                if item.has_type_name:
+                if val ty_name = item.type_name:
                     result = MacroContractResult(
                         introduced_functions: result.introduced_functions,
                         introduced_classes: result.introduced_classes,
@@ -97,31 +89,32 @@ fn process_macro_contract(contract_items: [MacroContractItem],
                         injections: result.injections,
                         inject_labels: result.inject_labels,
                         intro_function_labels: result.intro_function_labels,
-                        return_type: item.type_name,
+                        return_type: Some(ty_name),
                         return_label: item.label)
             case "intro":
                 # Check for shadowing
-                if item.name.? and existing_symbols.contains(item.name):
-                    return Err("macro intro '{item.name}' shadows existing symbol")
-                if item.name.? and introduced_names.contains(item.name):
-                    return Err("macro intro '{item.name}' already introduced")
-                if item.has_name:
-                    introduced_names = introduced_names.push(item.name)
+                if val intro_name = item.name:
+                    if existing_symbols.contains(intro_name):
+                        return Err("macro intro '{intro_name}' shadows existing symbol")
+                    if introduced_names.contains(intro_name):
+                        return Err("macro intro '{intro_name}' already introduced")
+                    introduced_names = introduced_names.push(intro_name)
             case "inject":
                 # Mirrors process_inject_item in the Rust original: the label
                 # is bound to its anchor and the anchor's injection bucket is
                 # seeded so later expansion has somewhere to append blocks.
-                if item.anchor.? and item.has_label:
-                    val anchor = match item.anchor_value:
+                if item.anchor.is_some() and item.label.is_some():
+                    val anchor_val = item.anchor_value ?? ""
+                    val anchor = match anchor_val:
                         case "head": MacroAnchor.Head
                         case "tail": MacroAnchor.Tail
                         case _: MacroAnchor.Here
-                    val anchor_name = match item.anchor_value:
+                    val anchor_name = match anchor_val:
                         case "head": "head"
                         case "tail": "tail"
                         case _: "here"
                     var new_labels = result.inject_labels
-                    new_labels[item.label] = anchor
+                    new_labels[item.label.unwrap()] = anchor
                     var new_injections = result.injections
                     if not new_injections.contains_key(anchor_name):
                         new_injections[anchor_name] = []
@@ -146,21 +139,11 @@ fn process_macro_contract(contract_items: [MacroContractItem],
 
 struct MacroContractItem:
     kind: text          # "returns", "intro", "inject"
-    # # DESUGARED: name: text
-    has_name: bool
-    name: text
-    # # DESUGARED: type_name: text
-    has_type_name: bool
-    type_name: text
-    # # DESUGARED: label: text
-    has_label: bool
-    label: text
-    # # DESUGARED: anchor: text
-    has_anchor: bool
-    anchor: text
-    # # DESUGARED: anchor_value: text
-    has_anchor_value: bool
-    anchor_value: text
+    name: text? = None
+    type_name: text? = None
+    label: text? = None
+    anchor: text? = None
+    anchor_value: text? = None
 
 struct SymbolScope:
     functions: [text]
@@ -188,10 +171,10 @@ fn macro_contract_canonical_text(contract_items: [MacroContractItem]) -> text:
     semantic side; absent optional fields frame as empty."""
     var out = "macro-contract-items/v1|{contract_items.len()}["
     for item in contract_items:
-        val name = if item.has_name: item.name else: ""
-        val ty = if item.has_type_name: item.type_name else: ""
-        val label = if item.has_label: item.label else: ""
-        val anchor = if item.has_anchor_value: item.anchor_value else: ""
+        val name = item.name ?? ""
+        val ty = item.type_name ?? ""
+        val label = item.label ?? ""
+        val anchor = item.anchor_value ?? ""
         out = out + "{item.kind.len()}:{item.kind}{name.len()}:{name}{ty.len()}:{ty}" +
             "{label.len()}:{label}{anchor.len()}:{anchor}"
     out + "]"
@@ -201,16 +184,17 @@ fn macro_contract_introduced_names(contract_items: [MacroContractItem]) -> [text
     public surface that feeds the module TLDR)."""
     var out: [text] = []
     for item in contract_items:
-        if item.kind == "intro" and item.has_name:
-            var i = 0
-            var dup = false
-            while i < out.len():
-                if out[i] == item.name:
-                    dup = true
-                    break
-                if item.name < out[i]:
-                    break
-                i = i + 1
-            if not dup:
-                out.insert(i, item.name)
+        if item.kind == "intro":
+            if val item_name = item.name:
+                var i = 0
+                var dup = false
+                while i < out.len():
+                    if out[i] == item_name:
+                        dup = true
+                        break
+                    if item_name < out[i]:
+                        break
+                    i = i + 1
+                if not dup:
+                    out.insert(i, item_name)
     out

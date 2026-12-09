@@ -1,0 +1,245 @@
+# Read-only A2UI data projection of the existing trace host snapshot. The
+# caller has already authorized the bundle, selection and upstream cursors.
+# No evidence is inferred from display state, and no command is created here.
+use app.editor.trace_view_host.{TraceEvidenceBundleV2}
+use app.traceability.query_scenario_matrix_v1.{cell_hit_status_name}
+use std.common.traceability.trace_ids_v1.{TracePageCompletenessV1}
+use std.common.traceability.selection_v1.{TraceRevisionPinModeV1}
+use std.common.traceability.model.{node_kind_name}
+use std.common.traceability.envelope_types_v1.{TraceCompletenessV1}
+use std.common.traceability.case_events.{trace_capture_completeness_name}
+use std.common.traceability.obligations.{trace_qualification_status_name, trace_test_kind_name}
+use std.common.traceability.coverage_v1.{trace_coverage_status_name_v1, trace_coverage_status_v1}
+use std.common.traceability.model_v2.{trace_test_level_name_v2, trace_capture_completeness_name_v2}
+use std.common.ui.a2ui.types.{A2uiValue, A2uiObjectEntry, A2uiDataEntry}
+use std.common.ui.a2ui.screen_table.{KeyedRowRecord, KeyedCollectionView}
+
+pub struct TraceA2uiEvidenceProjectionV1:
+    data: [A2uiDataEntry]
+    collections: [KeyedCollectionView]
+
+val TRACE_A2UI_ROWS_MAX_V1: i64 = 1024
+val TRACE_A2UI_LIST_MAX_V1: i64 = 128
+val TRACE_A2UI_TEXT_MAX_V1: i64 = 4096
+
+fn _trace_frame(value: text) -> text:
+    "{value.byte_len()}:{value}"
+
+fn _trace_text_field(key: text, value: text) -> A2uiObjectEntry:
+    A2uiObjectEntry(key: key, value: A2uiValue.Text(value))
+
+fn _trace_int_field(key: text, value: i64) -> A2uiObjectEntry:
+    A2uiObjectEntry(key: key, value: A2uiValue.Int(value))
+
+fn _trace_bool_field(key: text, value: bool) -> A2uiObjectEntry:
+    A2uiObjectEntry(key: key, value: A2uiValue.Bool(value))
+
+fn _trace_data_text(path: text, value: text) -> A2uiDataEntry:
+    A2uiDataEntry(path: path, value: A2uiValue.Text(value))
+
+fn _trace_data_bool(path: text, value: bool) -> A2uiDataEntry:
+    A2uiDataEntry(path: path, value: A2uiValue.Bool(value))
+
+fn _trace_optional_text(value: text?) -> A2uiValue:
+    if val present = value: return A2uiValue.Text(present)
+    A2uiValue.Null
+
+fn _trace_optional_step(value: i64?) -> A2uiValue:
+    if val present = value: return A2uiValue.Int(present)
+    A2uiValue.Null
+
+fn _trace_text_list(key: text, values: [text]) -> Result<A2uiObjectEntry, text>:
+    if values.len() > TRACE_A2UI_LIST_MAX_V1: return Err("trace_a2ui_list_bound")
+    var items: [A2uiValue] = []
+    for value in values:
+        if value.byte_len() > TRACE_A2UI_TEXT_MAX_V1: return Err("trace_a2ui_text_bound")
+        items.push(A2uiValue.Text(value))
+    Ok(A2uiObjectEntry(key: key, value: A2uiValue.Array(items)))
+
+fn _trace_collection(path: text, rows: [KeyedRowRecord]) -> Result<KeyedCollectionView, text>:
+    if rows.len() > TRACE_A2UI_ROWS_MAX_V1: return Err("trace_a2ui_page_bound")
+    var order: [text] = []
+    var seen: Dict<text, bool> = {}
+    for row in rows:
+        if row.key == "" or row.key.byte_len() > TRACE_A2UI_TEXT_MAX_V1 or seen.contains_key(row.key):
+            return Err("trace_a2ui_duplicate_or_invalid_row_key")
+        for field in row.fields:
+            match field.value:
+                case A2uiValue.Text(value):
+                    if value.byte_len() > TRACE_A2UI_TEXT_MAX_V1: return Err("trace_a2ui_text_bound")
+                case _: pass
+        seen[row.key] = true
+        order.push(row.key)
+    Ok(KeyedCollectionView(path: path, order: order, rows: rows))
+
+pub fn trace_a2ui_evidence_projection_v1(bundle: TraceEvidenceBundleV2) -> Result<TraceA2uiEvidenceProjectionV1, text>:
+    val s = bundle.selection
+    if s.repository_id == "" or s.snapshot_id == "" or s.graph_generation_id == "" or s.entity_id == "":
+        return Err("trace_a2ui_missing_selection_identity")
+    if s.repository_id != bundle.graph.subject.repository_id or s.snapshot_id != bundle.graph.subject.snapshot_id or s.graph_generation_id != bundle.graph.generation_id:
+        return Err("trace_a2ui_selection_graph_mismatch")
+    val partial = bundle.page_complete == TracePageCompletenessV1.Partial
+    if partial and bundle.next_cursor == "": return Err("trace_a2ui_missing_page_cursor")
+    if not partial and bundle.next_cursor != "": return Err("trace_a2ui_unexpected_page_cursor")
+    val data = [
+        _trace_data_text("/view/trace/repository", s.repository_id),
+        _trace_data_text("/view/trace/snapshot", s.snapshot_id),
+        _trace_data_text("/view/trace/graph_generation", s.graph_generation_id),
+        _trace_data_text("/view/trace/entity", s.entity_id),
+        _trace_data_text("/view/trace/entity_kind", node_kind_name(s.entity_kind)),
+        _trace_data_text("/view/trace/worktree_or_agent", s.worktree_or_agent_id),
+        A2uiDataEntry(path: "/view/trace/selected_attempt", value: _trace_optional_text(s.attempt_id)),
+        A2uiDataEntry(path: "/view/trace/selected_step", value: _trace_optional_step(s.step_index)),
+        A2uiDataEntry(path: "/view/trace/back_depth", value: A2uiValue.Int(s.back_stack.len())),
+        _trace_data_text("/view/trace/target_profile", s.target_profile),
+        _trace_data_text("/view/trace/feature_filter", s.filters.feature_key),
+        _trace_data_text("/view/trace/filter_target_profile", s.filters.target_profile),
+        _trace_data_bool("/view/trace/only_gaps", s.filters.only_gaps),
+        _trace_data_bool("/view/trace/show_inferred_edges", s.filters.show_inferred_edges),
+        _trace_data_bool("/view/trace/pinned", s.pin_mode == TraceRevisionPinModeV1.PinnedSnapshot),
+        _trace_data_bool("/view/trace/source_present", bundle.source_present),
+        _trace_data_text("/view/trace/stale_banner", bundle.stale_banner),
+        _trace_data_text("/view/trace/page_completeness", if partial: "partial" else: "complete"),
+        _trace_data_text("/view/trace/next_cursor", bundle.next_cursor)
+    ]
+    for item in data:
+        match item.value:
+            case A2uiValue.Text(value):
+                if value.byte_len() > TRACE_A2UI_TEXT_MAX_V1: return Err("trace_a2ui_text_bound")
+            case _: pass
+    var attempts: [KeyedRowRecord] = []
+    var cells: [KeyedRowRecord] = []
+    var modules: [KeyedRowRecord] = []
+    var obligations: [KeyedRowRecord] = []
+    var qualifications: [KeyedRowRecord] = []
+    var diagnostics: [KeyedRowRecord] = []
+    var coverage: [KeyedRowRecord] = []
+    var exclusions: [KeyedRowRecord] = []
+    var defects: [KeyedRowRecord] = []
+    val prefix = _trace_frame(s.repository_id) + _trace_frame(s.snapshot_id) + _trace_frame(s.graph_generation_id)
+    for matrix in bundle.matrices:
+        if attempts.len() >= TRACE_A2UI_ROWS_MAX_V1: return Err("trace_a2ui_page_bound")
+        if matrix.scenario_id == "" or matrix.attempt_id == "" or matrix.revision_id == "": return Err("trace_a2ui_missing_attempt_identity")
+        val attempt_key = prefix + _trace_frame(matrix.scenario_id) + _trace_frame(matrix.attempt_id) + _trace_frame(matrix.revision_id)
+        attempts.push(KeyedRowRecord(key: attempt_key, fields: [
+            _trace_text_field("scenario_id", matrix.scenario_id),
+            _trace_text_field("attempt_id", matrix.attempt_id),
+            _trace_text_field("revision_id", matrix.revision_id),
+            _trace_text_field("backend", matrix.backend),
+            _trace_text_field("target", matrix.target),
+            _trace_text_field("capture", trace_capture_completeness_name(matrix.capture_completeness)),
+            _trace_text_field("test_outcome", matrix.test_outcome),
+            _trace_text_field("formal_status", matrix.formal_status),
+            _trace_text_list("diagnostics", matrix.diagnostics)?,
+            _trace_bool_field("page_complete", matrix.page_complete)
+        ]))
+        for cell in matrix.cells:
+            if cells.len() >= TRACE_A2UI_ROWS_MAX_V1: return Err("trace_a2ui_page_bound")
+            if cell.feature_id == "" or cell.layer_id == "": return Err("trace_a2ui_missing_cell_identity")
+            val cell_key = attempt_key + _trace_frame(cell.feature_id) + _trace_frame(cell.layer_id)
+            cells.push(KeyedRowRecord(key: cell_key, fields: [
+                _trace_text_field("attempt_key", attempt_key),
+                _trace_text_field("feature_id", cell.feature_id),
+                _trace_text_field("layer_id", cell.layer_id),
+                _trace_text_field("capture", cell_hit_status_name(cell.hit_status))
+            ]))
+            for module in cell.modules:
+                if modules.len() >= TRACE_A2UI_ROWS_MAX_V1: return Err("trace_a2ui_page_bound")
+                if module.canonical_id == "": return Err("trace_a2ui_missing_module_identity")
+                modules.push(KeyedRowRecord(key: cell_key + _trace_frame(module.canonical_id), fields: [
+                    _trace_text_field("cell_key", cell_key),
+                    _trace_text_field("canonical_id", module.canonical_id),
+                    _trace_text_field("title", module.title),
+                    _trace_text_field("source_locator", module.source_locator),
+                    _trace_bool_field("declared", module.declared),
+                    _trace_bool_field("changed", module.changed),
+                    _trace_bool_field("executed", module.executed),
+                    _trace_bool_field("failed_check", module.failed_check),
+                    _trace_bool_field("arch_violation", module.arch_violation)
+                ]))
+    for qualification in bundle.quals:
+        if qualifications.len() >= TRACE_A2UI_ROWS_MAX_V1: return Err("trace_a2ui_page_bound")
+        if qualification.subject_id == "": return Err("trace_a2ui_missing_qualification_identity")
+        val qualification_key = prefix + _trace_frame(qualification.subject_id) + _trace_frame(qualification.run_id)
+        qualifications.push(KeyedRowRecord(key: qualification_key, fields: [
+            _trace_text_field("subject_id", qualification.subject_id),
+            _trace_text_field("run_id", qualification.run_id),
+            _trace_text_field("completeness", if qualification.complete == TraceCompletenessV1.Complete: "complete" else: "incomplete"),
+            _trace_int_field("structural_covered", qualification.structural_covered.value),
+            _trace_int_field("structural_total", qualification.structural_total.value),
+            _trace_int_field("execution_covered", qualification.execution_covered.value),
+            _trace_int_field("execution_total", qualification.execution_total.value)
+        ]))
+        for result in qualification.results:
+            if obligations.len() >= TRACE_A2UI_ROWS_MAX_V1: return Err("trace_a2ui_page_bound")
+            if qualification.subject_id == "" or result.obligation_id == "": return Err("trace_a2ui_missing_obligation_identity")
+            val key = qualification_key + _trace_frame(result.obligation_id)
+            obligations.push(KeyedRowRecord(key: key, fields: [
+                _trace_text_field("qualification_key", qualification_key),
+                _trace_text_field("subject_id", qualification.subject_id),
+                _trace_text_field("run_id", qualification.run_id),
+                _trace_text_field("obligation_id", result.obligation_id),
+                _trace_text_field("requirement_id", result.requirement_id),
+                _trace_text_field("criterion_id", result.criterion_id),
+                _trace_text_field("test_kind", trace_test_kind_name(result.test_kind)),
+                _trace_text_field("qualification_status", trace_qualification_status_name(result.status)),
+                _trace_text_list("observation_ids", result.selected_observation_ids)?,
+                _trace_text_list("reasons", result.reasons)?
+            ]))
+    for record in bundle.coverage:
+        if coverage.len() >= TRACE_A2UI_ROWS_MAX_V1: return Err("trace_a2ui_page_bound")
+        if record.metric_name == "" or record.source_revision == "": return Err("trace_a2ui_missing_coverage_identity")
+        val level = trace_test_level_name_v2(record.level)
+        val key = prefix + _trace_frame(level) + _trace_frame(record.metric_name) + _trace_frame(record.source_revision)
+        coverage.push(KeyedRowRecord(key: key, fields: [
+            _trace_text_field("level", level),
+            _trace_text_field("metric", record.metric_name),
+            _trace_text_field("source_revision", record.source_revision),
+            _trace_text_field("capture", trace_capture_completeness_name_v2(record.completeness)),
+            _trace_text_field("status", trace_coverage_status_name_v1(trace_coverage_status_v1(record))),
+            _trace_int_field("target_permille", record.target_ratio_permille),
+            _trace_int_field("eligible_denominator", record.eligible_denominator),
+            _trace_int_field("observed_numerator", record.observed_numerator),
+            _trace_int_field("excluded_count", record.excluded_count),
+            _trace_text_field("reduced_domain_note", record.reduced_domain_note)
+        ]))
+        for exclusion in record.exclusions:
+            if exclusions.len() >= TRACE_A2UI_ROWS_MAX_V1: return Err("trace_a2ui_page_bound")
+            if exclusion.target_id == "": return Err("trace_a2ui_missing_exclusion_identity")
+            exclusions.push(KeyedRowRecord(key: key + _trace_frame(exclusion.target_id) + _trace_frame(exclusion.reviewer_id) + _trace_frame(exclusion.reason), fields: [
+                _trace_text_field("coverage_key", key),
+                _trace_text_field("target_id", exclusion.target_id),
+                _trace_text_field("reason", exclusion.reason),
+                _trace_text_field("reviewer_id", exclusion.reviewer_id),
+                _trace_text_field("expires_snapshot_id", exclusion.expires_snapshot_id ?? "")
+            ]))
+    for defect in bundle.defects:
+        if defects.len() >= TRACE_A2UI_ROWS_MAX_V1: return Err("trace_a2ui_page_bound")
+        if defect.bug_id == "": return Err("trace_a2ui_missing_defect_identity")
+        defects.push(KeyedRowRecord(key: prefix + _trace_frame(defect.bug_id), fields: [
+            _trace_text_field("bug_id", defect.bug_id),
+            _trace_bool_field("reopened", defect.reopened),
+            _trace_int_field("recurrence_count", defect.recurrence_count)
+        ]))
+    for diagnostic in bundle.diagnostics:
+        if diagnostics.len() >= TRACE_A2UI_ROWS_MAX_V1: return Err("trace_a2ui_page_bound")
+        val key = prefix + _trace_frame(diagnostic.code) + _trace_frame(diagnostic.entity_id) + _trace_frame(diagnostic.path) + _trace_frame(diagnostic.rule_id) + _trace_frame(diagnostic.message)
+        diagnostics.push(KeyedRowRecord(key: key, fields: [
+            _trace_text_field("code", diagnostic.code),
+            _trace_text_field("severity", diagnostic.severity),
+            _trace_text_field("path", diagnostic.path),
+            _trace_text_field("entity_id", diagnostic.entity_id),
+            _trace_text_field("rule_id", diagnostic.rule_id),
+            _trace_text_field("message", diagnostic.message)
+        ]))
+    Ok(TraceA2uiEvidenceProjectionV1(data: data, collections: [
+        _trace_collection("/view/trace/attempts", attempts)?,
+        _trace_collection("/view/trace/cells", cells)?,
+        _trace_collection("/view/trace/modules", modules)?,
+        _trace_collection("/view/trace/qualifications", qualifications)?,
+        _trace_collection("/view/trace/obligations", obligations)?,
+        _trace_collection("/view/trace/diagnostics", diagnostics)?,
+        _trace_collection("/view/trace/coverage", coverage)?,
+        _trace_collection("/view/trace/exclusions", exclusions)?,
+        _trace_collection("/view/trace/defects", defects)?
+    ]))

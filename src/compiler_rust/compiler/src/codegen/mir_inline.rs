@@ -818,7 +818,17 @@ fn is_inlineable_outlined_lambda(func: &MirFunction) -> Option<Vec<usize>> {
                         return None;
                     }
                 }
-                MirInst::Load { addr, .. } if cap_addrs.contains(addr) => {}
+                // A capture is a raw word the parent loaded as `i64` (ClosureCreate
+                // `capture_types`); inlining substitutes that vreg by `Copy`, so a
+                // float read of it would reach float arithmetic as an INTEGER and
+                // be converted numerically (`\x: x * k` with `k = 0.5` answered
+                // 0.2 * bits(0.5) = 9.2e17). The outlined body reads the capture's
+                // bits through its own float load, so keep the call instead.
+                MirInst::Load { addr, ty, .. } if cap_addrs.contains(addr) => {
+                    if matches!(*ty, crate::hir::TypeId::F32 | crate::hir::TypeId::F64) {
+                        return None;
+                    }
+                }
                 other => {
                     for u in other.uses() {
                         if cap_addrs.contains(&u) {

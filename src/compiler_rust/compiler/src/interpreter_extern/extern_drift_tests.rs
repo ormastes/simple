@@ -147,15 +147,6 @@ const ALLOWED_KNOWN_GAPS: &[(&str, &str)] = &[
     ("rt_dh_curve25519_public_key", "see rt_dh_curve25519_free"),
     ("rt_dh_curve25519_shared_secret", "see rt_dh_curve25519_free"),
     ("rt_ed25519_sign_seed", "crypto.rs registers rt_ed25519_sign/_checked and verify/_checked, not the seed form"),
-    ("rt_file_view_close_v1", "file view v1 family (C owner runtime_file_view.c); no interpreter twin yet"),
-    ("rt_file_view_device_v1", "see rt_file_view_close_v1"),
-    ("rt_file_view_inode_v1", "see rt_file_view_close_v1"),
-    ("rt_file_view_map_copy_v1", "see rt_file_view_close_v1"),
-    ("rt_file_view_mapping_supported_v1", "see rt_file_view_close_v1"),
-    ("rt_file_view_open_beneath_no_follow_v1", "see rt_file_view_close_v1"),
-    ("rt_file_view_pread_exact_v1", "see rt_file_view_close_v1"),
-    ("rt_file_view_prefetch_v1", "see rt_file_view_close_v1"),
-    ("rt_file_view_size_v1", "see rt_file_view_close_v1"),
     ("rt_log_clear_scope_levels", "rt_log_* scoped logging family; only rt_simpleos_log_/rt_log_target_ are prefix-dispatched"),
     ("rt_log_emit", "see rt_log_clear_scope_levels"),
     ("rt_log_get_global_level", "see rt_log_clear_scope_levels"),
@@ -335,7 +326,9 @@ fn scan_spl(root: &Path) -> (BTreeSet<String>, BTreeSet<String>) {
 }
 
 fn served_by_prefix_dispatcher(name: &str) -> bool {
-    PREFIX_DISPATCHERS.iter().any(|prefix| name.starts_with(prefix)) || EXACT_NAME_DISPATCHERS.contains(&name)
+    PREFIX_DISPATCHERS.iter().any(|prefix| name.starts_with(prefix))
+        || EXACT_NAME_DISPATCHERS.contains(&name)
+        || super::cache_host::is_supported_name(name)
 }
 
 fn allowlisted(name: &str) -> bool {

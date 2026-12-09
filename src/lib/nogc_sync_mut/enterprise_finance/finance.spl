@@ -11,8 +11,9 @@ that `enterprise_sale.goods_sale.post_journal` and
 
 - **Reports** (pure reads returning data, no printing):
   `fin_trial_balance` (per-account debit/credit totals + balanced flag),
-  `fin_ar_open` (orders placed-but-unpaid, derived from `order_events` +
-  journal exactly like the dashboard derives), `fin_ap_open` (outstanding
+  `fin_ar_open` (orders placed-but-unpaid from `order_events`, each at its
+  remaining receivable `fin_order_ar_open` = journal `accounts_receivable`
+  debits minus credits under the order ref), `fin_ap_open` (outstanding
   payables derived from the journal's `accounts_payable` account, credits
   minus debits per ref — no `payables` table, the journal is the truth).
 - **Period close** (`fin_period_close`): an admin/finance-guarded command
@@ -115,8 +116,9 @@ fn fin_trial_balance_account(tb: FinTrialBalance, account: text) -> (i64, i64):
     (0, 0)
 
 # fin_ar_open lists (order_id, open_amount_cents) for orders whose latest
-# event is "created" (placed but unpaid) — derived from the order event
-# stream plus the order's sales_revenue credit, like the dashboard does.
+# event is "created" (placed but unpaid) and whose receivable is still
+# positive — derived from the order event stream plus the order's
+# accounts_receivable postings (fin_order_ar_open).
 fn fin_ar_open(store: EnterpriseStore, tenant_id: text) -> [(text, i64)]:
     var order_ids: [text] = []
     var statuses: [text] = []
@@ -140,17 +142,27 @@ fn fin_ar_open(store: EnterpriseStore, tenant_id: text) -> [(text, i64)]:
     var j = 0
     while j < order_ids.len():
         if statuses[j] == "created":
-            out.push((order_ids[j], fin_order_revenue(store, tenant_id, order_ids[j])))
+            val open_cents = fin_order_ar_open(store, tenant_id, order_ids[j])
+            if open_cents > 0:
+                out.push((order_ids[j], open_cents))
         j = j + 1
     out
 
-fn fin_order_revenue(store: EnterpriseStore, tenant_id: text, order_id: text) -> i64:
+# fin_order_ar_open is the order's outstanding receivable read from the
+# journal: accounts_receivable debits minus credits under the order's ref.
+# Not the revenue credit — a partial settlement (cash debit / AR credit under
+# the same ref) or a tax-inclusive receivable makes the two differ (WP-17).
+fn fin_order_ar_open(store: EnterpriseStore, tenant_id: text, order_id: text) -> i64:
+    var open_cents: i64 = 0
     val rows = store_rows(store, "journal", "id, tenant_id, order_id, account, side, amount_cents")
     for row in rows:
-        if sqlite_row_get(row, "tenant_id") == tenant_id and sqlite_row_get(row, "order_id") == order_id:
-            if sqlite_row_get(row, "account") == "sales_revenue" and sqlite_row_get(row, "side") == "credit":
-                return int(sqlite_row_get(row, "amount_cents"))
-    0
+        if sqlite_row_get(row, "tenant_id") == tenant_id and sqlite_row_get(row, "order_id") == order_id and sqlite_row_get(row, "account") == "accounts_receivable":
+            val amount = int(sqlite_row_get(row, "amount_cents"))
+            if sqlite_row_get(row, "side") == "debit":
+                open_cents = open_cents + amount
+            else:
+                open_cents = open_cents - amount
+    open_cents
 
 # fin_ap_open lists open payables (ref_id, outstanding_cents) DERIVED FROM THE
 # SHARED JOURNAL — the `accounts_payable` account, grouped by the posting's
@@ -280,6 +292,6 @@ fn fin_post_journal_guarded(store: EnterpriseStore, session: SessionContext, ten
 
 export fin_setup
 export FinAccountLine, FinTrialBalance
-export fin_trial_balance, fin_trial_balance_account, fin_ar_open, fin_ap_open
+export fin_trial_balance, fin_trial_balance_account, fin_ar_open, fin_order_ar_open, fin_ap_open
 export fin_period_status, fin_close_report
 export fin_period_close, fin_post_journal_guarded

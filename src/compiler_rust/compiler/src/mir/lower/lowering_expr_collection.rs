@@ -16,9 +16,9 @@ impl<'a> MirLowerer<'a> {
         let mut elem_regs = Vec::new();
         for elem in elements {
             let reg = self.lower_expr(elem)?;
-            // A lambda element is a closure handle whatever its BODY type is
-            // (HIR types the lambda expression by its body): boxing it as a
-            // scalar would shift and corrupt the pointer (todo 1109).
+            // A lambda element is a closure handle: boxing it as a scalar
+            // would shift and corrupt the pointer (todo 1109). HIR types it
+            // `fn(..) -> ..` since todo 1110, which the checks below never box.
             if matches!(elem.kind, HirExprKind::Lambda { .. }) {
                 elem_regs.push(reg);
                 continue;
