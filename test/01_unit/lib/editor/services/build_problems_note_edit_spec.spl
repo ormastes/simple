@@ -111,3 +111,63 @@ describe "DiagnosticStore.note_edit shifts build problems":
         store.set_source_diagnostics(P, "build", [build_problem(2, 12)])
         store.note_edit(P, "#\n" + BASE)
         expect(store.diagnostics_for(P)[0].line).to_equal(2)   # oracle: no base text, no shift
+
+fn numbered_lines(count: i64) -> [text]:
+    var lines: [text] = []
+    var i = 0
+    while i < count:
+        lines.push("    val v{i} = {i}")
+        i = i + 1
+    lines
+
+fn joined(lines: [text]) -> text:
+    lines.join("\n") + "\n"
+
+describe "DiagnosticStore.note_edit with several edits in one notification":
+
+    it "keeps a problem on untouched line 50 when lines 1 and 100 change in one notification":
+        # @req REQ-WP09-007
+        step("Rewrite line 1 and line 100 of a 101-line file in one edit, line count unchanged")
+        val before = numbered_lines(101)
+        var store = DiagnosticStore.new()
+        store.set_source_diagnostics(P, "build", [build_problem(50, 8)])
+        store.track_build_text(P, joined(before))
+        var after = numbered_lines(101)
+        after[1] = "    val first = 1"
+        after[100] = "    val last = 100"
+        store.note_edit(P, joined(after))
+        val d = store.diagnostics_for(P)[0]
+        # @capture(text): marker after a two-hunk edit
+        expect(d.line).to_equal(50)   # oracle: line 50 untouched, nothing inserted above it
+        expect(d.col).to_equal(8)
+
+    it "keeps a problem on untouched line 50 when lines 1 and 100 are deleted in one notification":
+        # @req REQ-WP09-007
+        step("Delete line 1 and line 100 of a 101-line file in one edit")
+        val before = numbered_lines(101)
+        var store = DiagnosticStore.new()
+        store.set_source_diagnostics(P, "build", [build_problem(50, 8)])
+        store.track_build_text(P, joined(before))
+        var after: [text] = []
+        var i = 0
+        while i < 101:
+            if i != 1 and i != 100:
+                after.push(before[i])
+            i = i + 1
+        store.note_edit(P, joined(after))
+        val left = store.diagnostics_for(P)
+        expect(left.len()).to_equal(1)   # oracle: line 50 was not deleted
+        if left.len() == 1:
+            expect(left[0].line).to_equal(49)   # oracle: 50 - 1 deleted line above (line 1)
+            expect(left[0].col).to_equal(8)
+
+    it "maps a problem on a duplicated line to its own occurrence":
+        # @req REQ-WP09-007
+        step("Old: A, X, M, X, B with the problem on the second X; change A and B, delete M")
+        var store = DiagnosticStore.new()
+        store.set_source_diagnostics(P, "build", [build_problem(3, 2)])
+        store.track_build_text(P, "A\n  X\nM\n  X\nB\n")
+        store.note_edit(P, "A2\n  X\n  X\nB2\n")
+        val d = store.diagnostics_for(P)[0]
+        expect(d.line).to_equal(2)   # oracle: LCS aligns old X(1)->new 1, old X(3)->new 2
+        expect(d.col).to_equal(2)

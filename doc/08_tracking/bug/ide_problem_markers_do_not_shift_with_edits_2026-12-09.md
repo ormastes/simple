@@ -29,15 +29,17 @@
    `DiagnosticStore.note_edit(path, new_text)` instead of
    `clear_live_diagnostics`. `ctrl_load_build_output` seeds the compiled
    text per file (`track_build_text`); `note_edit` diffs the last known text
-   against the new one (common prefix/suffix lines, then code points inside
-   the changed region) and maps each build marker: lines above unchanged,
-   lines below moved by the line delta, same-line inserts before the column
+   against the new one (unchanged prefix/suffix lines matched directly, the
+   lines between aligned by a line-level LCS, then code points inside each
+   changed hunk) and maps each build marker: surviving lines keep their text
+   and column, same-line inserts before the column
    move the column (code points), a split line carries the marker to the new
    line. **Decision:** a problem whose whole line is deleted is DROPPED (its
    text is gone; a jump would land on unrelated code); one whose characters
    were replaced but whose line survives moves to the edit start. Generalization
    spec: `test/01_unit/lib/editor/services/build_problems_note_edit_spec.spl`
-   (9 cases; disabling the diff turns 6 red).
+   (12 cases; disabling the diff turns 6 red; the 3 multi-hunk /
+   duplicate-line cases added after review were red on the single-region diff).
 
 ## Remaining mitigation
 
@@ -46,8 +48,10 @@ appends `(stale: buffer edited since build)` when the target buffer is dirty:
 the marker follows the text, but the problem itself may no longer hold.
 An edit path that does not call the hook leaves markers in place until the
 next hooked edit; that call diffs from the last known text, so it maps the
-skipped edits too (several unrelated edit regions collapse into one changed
-region, whose inner markers then move to the region start).
+skipped edits too. Each hunk is mapped on its own (review P1: a
+single-region diff moved a marker on untouched line 50 to line 1 when lines 1
+and 100 changed in one notification). Above 250k LCS cells the middle is
+aligned greedily in order (first identical line after the previous match).
 
 ## Related gap: build output has no producer in the editor (2026-12-09)
 

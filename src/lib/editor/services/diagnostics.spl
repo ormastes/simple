@@ -63,6 +63,18 @@ impl DiagnosticStore:
                 known = true
         if not known or old == content:
             return
+        var has_markers = false
+        for d in me.diagnostics:
+            if d.path == path and d.source == "build":
+                has_markers = true
+        if not has_markers:
+            # Nothing left to shift: stop holding the path's text.
+            var rest: [DiagnosticEditText] = []
+            for t in me.edit_texts:
+                if t.path != path:
+                    rest.push(t)
+            me.edit_texts = rest
+            return
         val diff = _diag_line_diff(old.split("\n"), content.split("\n"))
         var next: [EditorDiagnostic] = []
         for d in me.diagnostics:
@@ -182,29 +194,95 @@ fn _diag_edit_texts_with(texts: [DiagnosticEditText], path: text, content: text)
     next.push(DiagnosticEditText(path: path, content: content))
     next
 
-# One changed region between two texts, in lines: old lines [prefix,
-# old_count - suffix) became new lines [prefix, new_count - suffix).
+# Line alignment between two texts: old_to_new[i] is the new line index of
+# old line i when the line survived unchanged, else -1. Unchanged prefix and
+# suffix lines are matched directly; the lines between are aligned by a
+# line-level LCS, so an edit touching several far-apart places (one
+# notification covering line 1 and line 100) leaves untouched lines between
+# them on their own text.
 struct DiagLineDiff:
     old_lines: [text]
     new_lines: [text]
-    prefix: i64
-    suffix: i64
+    old_to_new: [i64]
 
 struct DiagShiftedPos:
     kept: bool
     line: i64
     col: i64
 
+# Above this many LCS cells (region old lines x new lines) the middle is
+# aligned greedily in order instead (first identical line at or after the
+# previous match) — bounded cost for huge rewrites, still never maps a line
+# onto different text.
+val DIAG_LCS_MAX_CELLS = 250000
+
 fn _diag_line_diff(old_lines: [text], new_lines: [text]) -> DiagLineDiff:
     val n_old = old_lines.len()
     val n_new = new_lines.len()
+    var map: [i64] = []
+    var i = 0
+    while i < n_old:
+        map.push(-1)
+        i = i + 1
     var p = 0
     while p < n_old and p < n_new and old_lines[p] == new_lines[p]:
+        map[p] = p
         p = p + 1
     var s = 0
     while s < n_old - p and s < n_new - p and old_lines[n_old - 1 - s] == new_lines[n_new - 1 - s]:
+        map[n_old - 1 - s] = n_new - 1 - s
         s = s + 1
-    DiagLineDiff(old_lines: old_lines, new_lines: new_lines, prefix: p, suffix: s)
+    val n = n_old - p - s
+    val m = n_new - p - s
+    if n > 0 and m > 0:
+        if n * m <= DIAG_LCS_MAX_CELLS:
+            map = _diag_lcs_align(old_lines, new_lines, p, n, m, map)
+        else:
+            var j = 0
+            var k = 0
+            while k < n:
+                var t = j
+                while t < m and old_lines[p + k] != new_lines[p + t]:
+                    t = t + 1
+                if t < m:
+                    map[p + k] = p + t
+                    j = t + 1
+                k = k + 1
+    DiagLineDiff(old_lines: old_lines, new_lines: new_lines, old_to_new: map)
+
+# LCS over old[p, p+n) x new[p, p+m); table[a*(m+1)+b] = LCS of the suffixes.
+fn _diag_lcs_align(old_lines: [text], new_lines: [text], p: i64, n: i64, m: i64, base: [i64]) -> [i64]:
+    var map = base
+    val w = m + 1
+    var table: [i64] = []
+    var c = 0
+    while c < (n + 1) * w:
+        table.push(0)
+        c = c + 1
+    var a = n - 1
+    while a >= 0:
+        var b = m - 1
+        while b >= 0:
+            if old_lines[p + a] == new_lines[p + b]:
+                table[a * w + b] = table[(a + 1) * w + b + 1] + 1
+            else:
+                val down = table[(a + 1) * w + b]
+                val right = table[a * w + b + 1]
+                table[a * w + b] = if down >= right then down else right
+            b = b - 1
+        a = a - 1
+    var x = 0
+    var y = 0
+    while x < n and y < m:
+        if old_lines[p + x] == new_lines[p + y]:
+            map[p + x] = p + y
+            x = x + 1
+            y = y + 1
+        elif table[(x + 1) * w + y] >= table[x * w + y + 1]:
+            x = x + 1
+        else:
+            y = y + 1
+    map
 
 fn _diag_region_chars(lines: [text], from: i64, to: i64) -> [char]:
     var out: [char] = []
@@ -217,25 +295,32 @@ fn _diag_region_chars(lines: [text], from: i64, to: i64) -> [char]:
         k = k + 1
     out
 
-# Map a 0-based (line, col) of the old text onto the new text. Lines above
-# the changed region keep their place; lines below move by the line delta;
-# inside the region the code points before/after the edit are matched (so a
-# same-line insert before the column moves the column, and a line split moves
-# the marker to the new line).
+# Map a 0-based (line, col) of the old text onto the new text. A line that
+# survived unchanged keeps its column on its new line. A changed line is
+# mapped inside its hunk (the unmatched old/new lines between the nearest
+# surviving lines): code points before/after the edit are matched, so a
+# same-line insert before the column moves the column and a line split moves
+# the marker to the new line.
 fn _diag_shift_position(diff: DiagLineDiff, line: i64, col: i64) -> DiagShiftedPos:
     val n_old = diff.old_lines.len()
     val n_new = diff.new_lines.len()
-    val old_end = n_old - diff.suffix
-    val new_end = n_new - diff.suffix
-    if line < diff.prefix:
-        return DiagShiftedPos(kept: true, line: line, col: col)
-    if line >= old_end:
+    if line >= n_old:
         return DiagShiftedPos(kept: true, line: line + n_new - n_old, col: col)
-    # Inside the changed lines; every old line of the region was removed.
-    if new_end <= diff.prefix:
+    if diff.old_to_new[line] >= 0:
+        return DiagShiftedPos(kept: true, line: diff.old_to_new[line], col: col)
+    var old_from = line
+    while old_from > 0 and diff.old_to_new[old_from - 1] < 0:
+        old_from = old_from - 1
+    val new_from = if old_from > 0 then diff.old_to_new[old_from - 1] + 1 else 0
+    var old_to = line + 1
+    while old_to < n_old and diff.old_to_new[old_to] < 0:
+        old_to = old_to + 1
+    val new_to = if old_to < n_old then diff.old_to_new[old_to] else n_new
+    # Every old line of the hunk was removed.
+    if new_to <= new_from:
         return DiagShiftedPos(kept: false, line: line, col: col)
-    val oc = _diag_region_chars(diff.old_lines, diff.prefix, old_end)
-    val nc = _diag_region_chars(diff.new_lines, diff.prefix, new_end)
+    val oc = _diag_region_chars(diff.old_lines, old_from, old_to)
+    val nc = _diag_region_chars(diff.new_lines, new_from, new_to)
     var p = 0
     while p < oc.len() and p < nc.len() and oc[p] == nc[p]:
         p = p + 1
@@ -243,7 +328,7 @@ fn _diag_shift_position(diff: DiagLineDiff, line: i64, col: i64) -> DiagShiftedP
     while s < oc.len() - p and s < nc.len() - p and oc[oc.len() - 1 - s] == nc[nc.len() - 1 - s]:
         s = s + 1
     var line_start = 0
-    var k = diff.prefix
+    var k = old_from
     while k < line:
         line_start = line_start + diff.old_lines[k].len() + 1
         k = k + 1
@@ -256,16 +341,17 @@ fn _diag_shift_position(diff: DiagLineDiff, line: i64, col: i64) -> DiagShiftedP
         no = o + nc.len() - oc.len()
     else:
         # The marker's characters were replaced. Its whole line removed
-        # (and the region lost lines) -> drop; otherwise the start of the edit.
-        if p <= line_start and oc.len() - s >= line_end and new_end - diff.prefix < old_end - diff.prefix:
+        # (and the hunk lost lines) -> drop; otherwise the start of the edit.
+        if p <= line_start and oc.len() - s >= line_end and new_to - new_from < old_to - old_from:
             return DiagShiftedPos(kept: false, line: line, col: col)
         no = p
-    var r = diff.prefix
+    var r = new_from
     var rem = no
-    while r < new_end - 1 and rem > diff.new_lines[r].len():
+    while r < new_to - 1 and rem > diff.new_lines[r].len():
         rem = rem - diff.new_lines[r].len() - 1
         r = r + 1
     DiagShiftedPos(kept: true, line: r, col: rem)
+
 
 fn diagnostic_severity_icon(severity: text) -> text:
     if severity == "error":
