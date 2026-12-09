@@ -9,6 +9,7 @@
 # loop is not published yet, so captured stdout/stderr feed the journal after
 # the run (same journal API the broker will use).
 use std.common.base_encoding.{text_to_bytes}
+use std.common.json.serializer.{json_escape_string}
 use std.nogc_sync_mut.io_runtime.{dir_create, dir_create_all, file_exists, file_write}
 use std.nogc_sync_mut.io.process_ops.{process_run_bounded, process_bounded_timed_out}
 use std.nogc_sync_mut.io.time_ops.{time_now_nanos}
@@ -161,6 +162,10 @@ impl CiBoardReleaseV1 for CiNoBoardV1:
     me fn release(worker: text, session_id: text, artifact_dir: text) -> Result<(), text>:
         Ok(())
 
+# Cleanup outcome sidecar `<dir>/cleanup.json` (plan section 6 "cleanup outcome").
+pub fn ci_write_cleanup_v1(dir: text, released: bool, release_error: text) -> bool:
+    file_write(dir + "/cleanup.json", "\{\"released\":{released},\"release_error\":\"" + json_escape_string(release_error) + "\"\}\n")
+
 pub fn ci_supervise_v1<S: CiArtifactSinkV1>(sink: S, spec: CiRunSpecV1) -> CiSuperviseResultV1:
     ci_supervise_release_v1(sink, spec, CiNoBoardV1(released: false))
 
@@ -243,4 +248,7 @@ pub fn ci_supervise_release_v1<S: CiArtifactSinkV1, B: CiBoardReleaseV1>(sink: S
             released = true
         case Err(why):
             release_error = why
+    # N4-P2-7: status.json is committed before release by design; the cleanup outcome goes
+    # to its own sidecar so it is never lost.
+    val _cleanup = ci_write_cleanup_v1(dir, released, release_error)
     CiSuperviseResultV1(finish: finish, artifact_dir: dir, console_lines: console, board_released: released, release_error: release_error)
