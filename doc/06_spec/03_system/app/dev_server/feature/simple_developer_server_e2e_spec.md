@@ -1,7 +1,7 @@
 # Simple Developer Server End-to-End Qualification — Scenario Manual
 
 **Status:** `AUTHORED` (manual mirror of [simple_developer_server_e2e_spec.spl](../../../../../test/03_system/app/dev_server/feature/simple_developer_server_e2e_spec.spl))
-**Source SHA-256:** `e76fe3a2264577f6565479d4600784f1a7450de35aa5a52477e6bb1b7cb2367d`
+**Source SHA-256:** `bde8af5f329ac726f2c4d429f922372c56a0acffe2e109869801569afb31110f`
 **Requirements Covered:** `REQ-SDS-001`, `REQ-SDS-002`, `REQ-SDS-003`, `REQ-SDS-004`, `REQ-SDS-005`, `REQ-SDS-006`, `REQ-SDS-007`, `REQ-SDS-008`, `REQ-SDS-009`, `REQ-SDS-010`, `REQ-SDS-011`, `REQ-SDS-012`, `REQ-SDS-013`, `REQ-SDS-014`
 **Plan, Architecture & Design:** [simple_developer_server_carbon_review_replan_2026-12-09.md](../../../../03_plan/release/1.0.0/simple_developer_server_carbon_review_replan_2026-12-09.md) · [simple_developer_server_carbon_v1.md](../../../../04_architecture/simple_developer_server_carbon_v1.md) · [simple_developer_server_carbon_design_2026-12-09.md](../../../../05_design/simple_developer_server_carbon_design_2026-12-09.md)
 
@@ -43,7 +43,7 @@ Covers all 14 `REQ-SDS-*` requirements end-to-end across `src/app/dev_server/` a
 exec captures:
 - policy_ok=true;entropy=true;swa_http=200;sdn=true;json=true
 - inv_rev=1;wiki_rev=2;fail_state=failed;orch=applied;scv=published:writes=1;closed=closed_verified;pass_state=verified
-- chat=MEMBERSHIP_REVOKED;mtg=MEETING_RECORDING_ACCESS_DENIED;file=SHARE_TICKET_REVOKED_OR_EXPIRED;restore_owners=13;workers=true
+- chat=MEMBERSHIP_REVOKED;mtg=MEETING_RECORDING_ACCESS_DENIED;file=SHARE_TICKET_REVOKED_OR_EXPIRED;restore_owners=13;workers=true;spk=service;api=200;cli=true
 ```
 
 ## Verification and Troubleshooting

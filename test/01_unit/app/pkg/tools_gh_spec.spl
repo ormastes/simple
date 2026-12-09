@@ -173,6 +173,8 @@ describe "Package Manager GitHub Tools Downloader (app.pkg.tools_gh)":
             .to_equal(["caret", "caret_suite", "cs", "devhub"])
         expect(expand_requested_tool_names(["browser", "simple_browser", "Simple-Browser"]))
             .to_equal(["simple_browser"])
+        expect(expand_requested_tool_names(["dev-server", "dev_server", "Simple-Dev-Server"]))
+            .to_equal(["simple_dev_server"])
         expect(expand_requested_tool_names(["ide-libs"]))
             .to_equal(["libsimple_editor", "libsimple_gui", "libsimple_skia", "libsimple_tooling_kernel", "libsimple_smux"])
         expect(expand_requested_tool_names(["mcp"]))
@@ -365,6 +367,42 @@ describe "Package Manager GitHub Tools Downloader (app.pkg.tools_gh)":
             case Ok(_): ""
             case Err(reason): reason
         expect(no_browser_msg).to_contain("Requested tool 'simple_browser' is not in release archive")
+
+        # 7. `dev-server` selects only the simple_dev_server binary; an archive
+        #    published before simple_dev_server shipped names the missing tool
+        val ds_root = tmp + "/ds-src/simple-tools-1.0.0-rc.77-linux-aarch64"
+        dir_create_all(ds_root + "/bin")
+        file_write(ds_root + "/LICENSE", "MIT\n")
+        file_write(ds_root + "/bin/simple_dev_server", "#!/bin/sh\necho dev-server-ok\n")
+        file_write(ds_root + "/bin/devhub", "#!/bin/sh\necho devhub-ok\n")
+        val ds_tar = tmp + "/simple-tools-dev-server.tar.gz"
+        val (_, _, ds_tar_rc) = process_run(tools_tar_command(), ["-czf", ds_tar, "-C", tmp + "/ds-src", "simple-tools-1.0.0-rc.77-linux-aarch64"])
+        expect(ds_tar_rc).to_equal(0)
+        val ds_tar_sha = _unwrap_text(compute_file_sha256(ds_tar))
+        val ds_tar_sha_file = ds_tar + ".sha256"
+        file_write(ds_tar_sha_file, "{ds_tar_sha}  simple-tools-dev-server.tar.gz\n")
+        val ds_install_dir = tmp + "/install-dev-server/bin"
+        val ds_res = _unwrap_install(download_and_install_github_tools(ToolsInstallRequest(
+            repo: "ormastes/simple", tag: "tools-1.0.0-rc.77", version: "", bundle: "tools",
+            platform: "linux-aarch64", variant: "release", tool_names: ["dev-server"],
+            install_dir: ds_install_dir, cache_dir: tmp + "/cache", github_cli: "",
+            local_archive: ds_tar, local_sha256_file: ds_tar_sha_file,
+            dry_run: false, force: false, channel_mode: SpmPrereleaseModeV1.Allow
+        )))
+        expect(ds_res.installed.len()).to_equal(1)
+        expect(file_exists(ds_install_dir + "/simple_dev_server")).to_equal(true)
+        expect(file_exists(ds_install_dir + "/devhub")).to_equal(false)
+        val no_ds_res = download_and_install_github_tools(ToolsInstallRequest(
+            repo: "ormastes/simple", tag: "tools-1.0.0-rc.77", version: "", bundle: "tools",
+            platform: "linux-aarch64", variant: "release", tool_names: ["dev-server"],
+            install_dir: tmp + "/install-no-dev-server/bin", cache_dir: tmp + "/cache", github_cli: "",
+            local_archive: archive_path, local_sha256_file: sha_path,
+            dry_run: false, force: false, channel_mode: SpmPrereleaseModeV1.Allow
+        ))
+        val no_ds_msg = match no_ds_res:
+            case Ok(_): ""
+            case Err(reason): reason
+        expect(no_ds_msg).to_contain("Requested tool 'simple_dev_server' is not in release archive")
 
         dir_remove_all(tmp)
 

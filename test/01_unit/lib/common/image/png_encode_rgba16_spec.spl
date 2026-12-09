@@ -1,0 +1,81 @@
+"""
+## Purpose and audience
+Pins the depth-16 encode path of the PNG owner
+(`std.common.image.png_encode.encode_rgba16_to_png` / `encode_gray16_to_png`)
+for the engineers who own the image codecs and the WP-19 photo pipeline. A
+16-bit image must survive decode -> edit -> encode -> decode with every sample
+bit intact; the 8-bit encoders are unchanged.
+## Operator workflow
+Run
+`SIMPLE_TIMEOUT_SECONDS=900 ./src/compiler_rust/target/bootstrap/simple run test/01_unit/lib/common/image/png_encode_rgba16_spec.spl`
+from the repo root. Everything is built in memory; no files, no network.
+## Compatibility and limitations
+Input is `[u16]`, interleaved R, G, B, A per pixel (the `PngImage16.samples`
+layout) for RGBA16, one sample per pixel for gray16. Output is a single IDAT
+of stored DEFLATE blocks with filter type 0, so files are not compressed.
+Round-trip uses `decode_png_to_rgba16` (PR #15795).
+## Verification guidance and troubleshooting
+Bug record: doc/08_tracking/bug/png_16bit_sample_precision_lost_2026-12-09.md.
+A failure here means 16-bit samples are truncated on save; do not weaken the oracles.
+"""
+# @req REQ-WP19-007
+# @manual_section: photo-pipeline-png16
+
+use std.spec.step
+use std.spec.{describe, it, expect}
+use std.common.image.png_encode.{encode_rgba16_to_png, encode_gray16_to_png}
+use std.common.image.png_decode.{decode_png_to_rgba16}
+
+fn round_trip(data: [u8]) -> [i64]:
+    """Decoded RGBA16 samples as i64, or [-1] on a decode error."""
+    match decode_png_to_rgba16(data):
+        Ok(image):
+            var out: [i64] = [image.width as i64, image.height as i64]
+            for s in image.samples: out.push(s.to_i64())
+            out
+        Err(message):
+            print "decode error: {message}"
+            [-1]
+
+describe "16-bit PNG encode keeps full precision":
+    # @manual scenario evidence
+    it "round-trips RGBA16 samples 0x1234, 0xFFFF, 0x0001 exactly":
+        # @req REQ-WP19-007
+        # oracle: ISO/IEC 15948 §7.1 — a 16-bit sample is stored big-endian and read back as the same 0..65535 value
+        step("Encode a 2x1 RGBA16 image whose samples differ in the low byte")
+        val samples: [u16] = [0x1234u16, 0xFFFFu16, 0x0001u16, 0x80FFu16, 0x0000u16, 0x1200u16, 0x12FFu16, 0xABCDu16]
+        val data = encode_rgba16_to_png(samples, 2, 1)
+        step("Decode it through the 16-bit path")
+        # @capture(statistics): width, height, decoded RGBA16 samples
+        expect(round_trip(data)).to_equal([2, 1, 0x1234, 0xFFFF, 0x0001, 0x80FF, 0x0000, 0x1200, 0x12FF, 0xABCD])
+
+    it "writes IHDR depth 16, color type 6 and big-endian sample bytes":
+        # oracle: ISO/IEC 15948 §11.2.2 IHDR layout (depth at byte 24, color type at 25); §7.1 MSB first
+        val data = encode_rgba16_to_png([0x1234u16, 0xFFFFu16, 0x0001u16, 0x0000u16], 1, 1)
+        expect(data[24] as i64).to_equal(16)
+        expect(data[25] as i64).to_equal(6)
+        step("Raw scanline starts after IDAT header (33..40), zlib header (41,42) and stored block header (43..47): filter byte at 48")
+        expect([data[48] as i64, data[49] as i64, data[50] as i64, data[51] as i64, data[52] as i64]).to_equal([0, 0x12, 0x34, 0xFF, 0xFF])
+
+    it "round-trips gray16 samples exactly":
+        # oracle: ISO/IEC 15948 §7.1 — gray16 decodes to R=G=B=sample, opaque A=65535
+        val data = encode_gray16_to_png([0x1234u16, 0x0001u16, 0xFFFFu16], 3, 1)
+        expect(data[25] as i64).to_equal(0)
+        expect(round_trip(data)).to_equal([3, 1,
+            0x1234, 0x1234, 0x1234, 0xFFFF,
+            0x0001, 0x0001, 0x0001, 0xFFFF,
+            0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF])
+
+    it "round-trips an image larger than one 65535-byte stored block":
+        # oracle: RFC 1951 §3.2.4 stored blocks hold <= 65535 bytes; 120x70 RGBA16 = 70 * (1 + 960) = 67270 raw bytes -> 2 blocks
+        val w = 120
+        val h = 70
+        var samples: [u16] = []
+        var expected: [i64] = [w as i64, h as i64]
+        var i: i64 = 0
+        while i < (w as i64) * (h as i64) * 4:
+            val v = (i * 0x0101 + 0x0001) & 0xFFFF
+            samples.push(v as u16)
+            expected.push(v)
+            i = i + 1
+        expect(round_trip(encode_rgba16_to_png(samples, w, h))).to_equal(expected)
