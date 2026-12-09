@@ -2475,7 +2475,12 @@ impl LlvmBackend {
                 "reserve" => Some("rt_array_reserve"),
                 "slice" => Some("rt_slice_text_bytes"),
                 "len" => Some("rt_len"),
-                "get" if super::llvm_get_owner_is_array(&qualified_name) => Some("rt_at"),
+                "get"
+                    if super::llvm_get_owner_is_array(&qualified_name)
+                        && super::llvm_array_get_index_is_raw_int(args.get(1).and_then(|a| vreg_types.get(a).copied())) =>
+                {
+                    Some("rt_at")
+                }
                 "get" => Some("rt_get"),
                 "set" => Some("rt_index_set"),
                 "keys" => Some("rt_dict_keys"),
@@ -3964,39 +3969,237 @@ mod tests {
         assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
     }
 
+    /// How v1, the `get` index, is produced in `array_get_ir_with`.
+    #[derive(Clone, Copy, Debug)]
+    enum GetIndex {
+        /// `1`.
+        Const,
+        /// `rt_array_len(v0) - 1` (`xs.get(xs.len() - 1)`).
+        ArrayLen,
+        /// `v0.str.len() - 2` (`ts.get(t.len() - 2)`).
+        TextLen,
+        /// `rt_typed_words_i64_at(v0, 0)` (`xs.get(idxs[0])`).
+        TypedWordsAt,
+        /// `rt_dict_len(v0)` (`xs.get(d.len())`).
+        DictLen,
+        /// `rt_tuple_len(v0)` (`xs.get(tp.len())`).
+        TupleLen,
+        /// An untyped parameter: its value is a TAGGED RuntimeValue
+        /// (`fn g(xs: [text], k): xs.get(k)`, a lambda `\k: ts.get(k)`).
+        UntypedParam,
+    }
+
     /// Build `main` with v0 = receiver text, v1 = an index, then `inst` -> v2,
     /// and return the emitted IR. `len_index` makes v1 `rt_array_len(v0) - 1`
-    /// (an untyped runtime-call result in the LLVM vreg map) instead of `1`.
+    /// instead of `1`.
     fn array_get_ir(label: &str, inst: MirInst, len_index: bool) -> String {
-        use crate::mir::CallTarget;
+        array_get_ir_with(label, inst, if len_index { GetIndex::ArrayLen } else { GetIndex::Const })
+    }
+
+    fn array_get_ir_with(label: &str, inst: MirInst, index: GetIndex) -> String {
+        use crate::mir::{CallTarget, LocalKind, MirLocal};
         let backend = LlvmBackend::new(Target::host()).unwrap();
         backend.create_module(&format!("array_get_{label}")).unwrap();
         let mut func = MirFunction::new("main".to_string(), T::I64, Visibility::Public);
+        if matches!(index, GetIndex::UntypedParam) {
+            // v0 is defined below, so only param 1 seeds v1 (type ANY).
+            for name in ["recv", "k"] {
+                func.params.push(MirLocal {
+                    name: name.to_string(),
+                    ty: T::ANY,
+                    kind: LocalKind::Parameter,
+                    is_ghost: false,
+                });
+            }
+        }
         let body = &mut func.blocks[0].instructions;
         body.push(MirInst::ConstString {
             dest: VReg(0),
             value: "recv".to_string(),
         });
-        if len_index {
-            body.push(MirInst::Call {
-                dest: Some(VReg(3)),
-                target: CallTarget::from_name("rt_array_len"),
-                args: vec![VReg(0)],
-            });
-            body.push(MirInst::ConstInt { dest: VReg(4), value: 1 });
+        let call = |dest: u32, name: &str, args: Vec<VReg>| MirInst::Call {
+            dest: Some(VReg(dest)),
+            target: CallTarget::from_name(name),
+            args,
+        };
+        let sub = |left: u32, k: i64, body: &mut Vec<MirInst>| {
+            body.push(MirInst::ConstInt { dest: VReg(4), value: k });
             body.push(MirInst::BinOp {
                 dest: VReg(1),
                 op: crate::hir::BinOp::Sub,
-                left: VReg(3),
+                left: VReg(left),
                 right: VReg(4),
             });
-        } else {
-            body.push(MirInst::ConstInt { dest: VReg(1), value: 1 });
+        };
+        match index {
+            GetIndex::Const => body.push(MirInst::ConstInt { dest: VReg(1), value: 1 }),
+            GetIndex::ArrayLen => {
+                body.push(call(3, "rt_array_len", vec![VReg(0)]));
+                sub(3, 1, body);
+            }
+            GetIndex::TextLen => {
+                body.push(MirInst::MethodCallStatic {
+                    dest: Some(VReg(3)),
+                    receiver: VReg(0),
+                    func_name: "str.len".to_string(),
+                    args: vec![],
+                });
+                sub(3, 2, body);
+            }
+            GetIndex::TypedWordsAt => {
+                body.push(MirInst::ConstInt { dest: VReg(5), value: 0 });
+                body.push(call(1, "rt_typed_words_i64_at", vec![VReg(0), VReg(5)]));
+            }
+            GetIndex::DictLen => body.push(call(1, "rt_dict_len", vec![VReg(0)])),
+            GetIndex::TupleLen => body.push(call(1, "rt_tuple_len", vec![VReg(0)])),
+            GetIndex::UntypedParam => {}
         }
         body.push(inst);
         func.blocks[0].terminator = Terminator::Return(Some(VReg(2)));
         backend.compile_function(&func).unwrap();
         backend.get_ir().unwrap()
+    }
+
+    /// The four statically-Array `get` dispatch shapes, index v1, dest v2.
+    fn array_get_shapes() -> Vec<(&'static str, MirInst)> {
+        use crate::mir::CallTarget;
+        vec![
+            (
+                "method_call_static",
+                MirInst::MethodCallStatic {
+                    dest: Some(VReg(2)),
+                    receiver: VReg(0),
+                    func_name: "Array.get".to_string(),
+                    args: vec![VReg(1)],
+                },
+            ),
+            (
+                "method_call_static_dot_",
+                MirInst::MethodCallStatic {
+                    dest: Some(VReg(2)),
+                    receiver: VReg(0),
+                    func_name: "Array_dot_get".to_string(),
+                    args: vec![VReg(1)],
+                },
+            ),
+            (
+                "builtin_method",
+                MirInst::BuiltinMethod {
+                    dest: Some(VReg(2)),
+                    receiver: VReg(0),
+                    receiver_type: "Array".to_string(),
+                    method: "get".to_string(),
+                    args: vec![VReg(1)],
+                },
+            ),
+            (
+                "qualified_call",
+                MirInst::Call {
+                    dest: Some(VReg(2)),
+                    target: CallTarget::from_name("Array.get"),
+                    args: vec![VReg(0), VReg(1)],
+                },
+            ),
+        ]
+    }
+
+    /// Every int-typed index shape that #15669 and the Cranelift fix cover
+    /// must reach the raw-index `rt_at` unboxed on every Array.get dispatch
+    /// path. Needs the LLVM vreg map to type the runtime-call / builtin
+    /// length results (doc/08_tracking/bug/
+    /// llvm_array_get_untyped_index_tagged_into_rt_at_2026-12-09.md).
+    #[test]
+    fn array_get_with_int_typed_index_calls_raw_rt_at() {
+        let mut failures = Vec::new();
+        for index in [
+            GetIndex::Const,
+            GetIndex::ArrayLen,
+            GetIndex::TextLen,
+            GetIndex::TypedWordsAt,
+            GetIndex::DictLen,
+            GetIndex::TupleLen,
+        ] {
+            for (label, inst) in array_get_shapes() {
+                let label = format!("{label}_{index:?}");
+                let ir = array_get_ir_with(&label, inst, index);
+                if ir.lines().any(|l| l.contains("call") && l.contains("@rt_get(")) {
+                    failures.push(format!("{label}: int index still calls tagged-index rt_get\n{ir}"));
+                } else if !ir.lines().any(|l| l.contains("call") && l.contains("@rt_at(")) {
+                    failures.push(format!("{label}: no rt_at call\n{ir}"));
+                } else if ir.contains("@rt_value_int(") {
+                    failures.push(format!("{label}: rt_at index must stay raw\n{ir}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
+    }
+
+    /// An untyped index is a TAGGED RuntimeValue (an untyped or lambda
+    /// parameter). `rt_at` reads a raw index, so a tagged 8 read as 64 gave
+    /// None and a tagged 1 read as 8 gave element 8. It must reach the
+    /// tagged-index `rt_get` as-is, not boxed again.
+    #[test]
+    fn array_get_with_untyped_index_keeps_tagged_rt_get() {
+        let mut failures = Vec::new();
+        for (label, inst) in array_get_shapes() {
+            let ir = array_get_ir_with(label, inst, GetIndex::UntypedParam);
+            if ir.lines().any(|l| l.contains("call") && l.contains("@rt_at(")) {
+                failures.push(format!("{label}: untyped (tagged) index reached raw-index rt_at\n{ir}"));
+            } else if !ir.lines().any(|l| l.contains("call") && l.contains("@rt_get(")) {
+                failures.push(format!("{label}: no rt_get call\n{ir}"));
+            } else if ir.contains("@rt_value_int(") {
+                failures.push(format!("{label}: tagged index boxed a second time\n{ir}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
+    }
+
+    /// A name-only (erased-receiver) `get` boxes an int index for `rt_get`.
+    /// The text / dict / tuple length and `[i64]` element results are raw
+    /// ints, so they must be boxed too: unboxed, `d.get(s.len() - 2)` read
+    /// element 1 (doc/08_tracking/bug/
+    /// erased_receiver_get_untyped_runtime_index_raw_2026-12-09.md).
+    #[test]
+    fn erased_get_boxes_runtime_len_and_element_indices() {
+        use crate::mir::CallTarget;
+        let mut failures = Vec::new();
+        for index in [
+            GetIndex::ArrayLen,
+            GetIndex::TextLen,
+            GetIndex::TypedWordsAt,
+            GetIndex::DictLen,
+            GetIndex::TupleLen,
+        ] {
+            let shapes: Vec<(&str, MirInst)> = vec![
+                (
+                    "method_call_static",
+                    MirInst::MethodCallStatic {
+                        dest: Some(VReg(2)),
+                        receiver: VReg(0),
+                        func_name: "get".to_string(),
+                        args: vec![VReg(1)],
+                    },
+                ),
+                (
+                    "bare_call",
+                    MirInst::Call {
+                        dest: Some(VReg(2)),
+                        target: CallTarget::from_name("get"),
+                        args: vec![VReg(0), VReg(1)],
+                    },
+                ),
+            ];
+            for (label, inst) in shapes {
+                let label = format!("{label}_{index:?}");
+                let ir = array_get_ir_with(&label, inst, index);
+                if !ir.lines().any(|l| l.contains("call") && l.contains("@rt_get(")) {
+                    failures.push(format!("{label}: no rt_get call\n{ir}"));
+                } else if !ir.lines().any(|l| l.contains("call") && l.contains("@rt_value_int(i64 ")) {
+                    failures.push(format!("{label}: raw int index not boxed for rt_get\n{ir}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
     }
 
     /// `[T].get(i)` is the same operation as `[T].at(i)` (owner decision
@@ -4006,7 +4209,8 @@ mod tests {
     /// worked, 1..7 answered None, and 8 read element 1
     /// (doc/08_tracking/bug/seed_native_text_array_get_index1_none_2026-12-09.md).
     /// Every statically-Array `get` path must call `rt_at` with the raw
-    /// index, including an index that the LLVM vreg map leaves untyped.
+    /// int-typed index. An untyped index keeps `rt_get`; see
+    /// `array_get_with_untyped_index_keeps_tagged_rt_get`.
     #[test]
     fn array_get_routes_to_raw_index_rt_at_on_every_llvm_dispatch_path() {
         use crate::mir::CallTarget;

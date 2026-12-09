@@ -59,7 +59,7 @@ fn binop_result_type(op: BinOp, lhs_ty: Option<TypeId>) -> Option<TypeId> {
 /// `len` may return anything, so only the builtin text owners qualify.
 /// Array/dict/tuple `len` lower to `rt_array_len` / `rt_dict_len` /
 /// `rt_tuple_len` Calls, typed in the `MirInst::Call` arm.
-fn is_builtin_len_method(func_name: &str) -> bool {
+pub(crate) fn is_builtin_len_method(func_name: &str) -> bool {
     let (owner, method) = match func_name.rsplit_once('.') {
         Some(split) => split,
         None => match func_name.rsplit_once("_dot_") {
