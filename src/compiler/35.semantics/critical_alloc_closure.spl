@@ -7,7 +7,7 @@
 # merely because they are not on the success path.
 
 use compiler.hir.hir.*
-use compiler.semantics.effect_validation.{effect_fn_names, effect_block_callees}
+use compiler.semantics.effect_validation.{effect_block_callees_resolved}
 
 val CRITICAL_ALLOC_MAX_FUNCTIONS: i64 = 65536
 val CRITICAL_ALLOC_MAX_EDGES: i64 = 1048576
@@ -248,19 +248,40 @@ fn critical_alloc_block_detail(block: HirBlock) -> text:
     ""
 
 fn critical_alloc_nodes_from_hir_v1(modules: Dict<text, HirModule>) -> [CriticalAllocNodeV1]:
-    val fn_names = effect_fn_names(modules)
     var nodes: [CriticalAllocNodeV1] = []
+    # Cheap pre-scan: no @no_alloc / @rt(hal) root means nothing to prove,
+    # so skip the per-function walk entirely.
+    var has_root = false
     for module_name in modules.keys():
         for function_ in modules[module_name].functions.values():
+            if function_.func_attr.is_no_alloc or function_.func_attr.is_rt_hal:
+                has_root = true
+    if not has_root:
+        return nodes
+    # Node identity is module-qualified so same-named functions in different
+    # modules are distinct nodes, not an "ambiguous duplicate".
+    var fn_names: Dict<i64, text> = {}
+    for module_name in modules.keys():
+        for function_ in modules[module_name].functions.values():
+            fn_names[function_.symbol.id] = module_name + "::" + function_.name
+    for module_name in modules.keys():
+        for function_ in modules[module_name].functions.values():
+            var callees: [text] = []
+            for raw in effect_block_callees_resolved(function_.body, fn_names):
+                # Unresolved NamedVar callees stay bare; bind them to this module.
+                if raw.contains("::"):
+                    callees.push(raw)
+                else:
+                    callees.push(module_name + "::" + raw)
             var detail = critical_alloc_block_detail(function_.body)
             if detail == "" and function_.func_attr.is_alloc:
                 detail = "callee is declared @alloc"
             if detail == "" and function_.is_extern and function_.func_attr.is_no_alloc == false:
                 detail = "external callee lacks @no_alloc proof"
             nodes.push(CriticalAllocNodeV1(
-                name: function_.name,
+                name: module_name + "::" + function_.name,
                 module_name: module_name,
-                callees: effect_block_callees(function_.body, fn_names),
+                callees: callees,
                 is_steady_root: function_.func_attr.is_no_alloc or function_.func_attr.is_rt_hal,
                 is_init_boundary: function_.func_attr.is_boot,
                 direct_alloc_detail: detail,
