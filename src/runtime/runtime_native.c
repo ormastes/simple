@@ -12048,6 +12048,13 @@ typedef struct RtCoreRcNode {
 #define RT_CORE_RC_RAW 0xFFFFu
 #if defined(SIMPLE_RUNTIME_MEMORY_OWNER)
 static uint64_t core_rc_raw_release_skipped = 0; /* lifecycle lock held */
+/* Owner raw blocks an rc release left live (limit (c)); diagnostic. */
+int64_t spl_rc_raw_release_skipped_v1(void) {
+    rt_core_heap_lifecycle_acquire();
+    int64_t n = (int64_t)core_rc_raw_release_skipped;
+    rt_core_heap_lifecycle_release();
+    return n;
+}
 #endif
 static int core_rc_raw_walk = 0; /* lifecycle lock held; set per rc API call */
 
