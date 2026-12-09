@@ -1,7 +1,7 @@
 # Default, Org, App & SPM SIMD and GPU Offload Compute Policy — Scenario Manual
 
 **Status:** `AUTHORED` (unexecuted `# @tag:in-development` acceptance specification; mirror of [spm_org_app_simd_gpu_policy_acceptance_spec.spl](../../../../test/03_system/app/spm/feature/spm_org_app_simd_gpu_policy_acceptance_spec.spl))
-**Source SHA-256:** `1329a21a0246a49a0793aab85141c060eeb19634d4483be173da4926babd17d0`
+**Source SHA-256:** `77845882a60c3c95a3189db7944d7921f51ebae16ea33200869dccf386519f7b`
 **Requirements Covered:** `REQ-ACC-001`, `REQ-ACC-002`, `REQ-ACC-003`, `REQ-ACC-004`
 **Plan & Design:** [remote_error_report_and_spm_deploy_plan.md](../../../03_plan/remote_error_report_and_spm_deploy_plan.md) · [remote_error_report_and_spm_deploy.md](../../../05_design/remote_error_report_and_spm_deploy.md) · [remote_error_report_and_spm_deploy_tui.md](../../../05_design/remote_error_report_and_spm_deploy_tui.md)
 
@@ -15,16 +15,16 @@ Simple package authors, application developers, CLI/TUI/GUI users, and maintaine
 
 ## Scope
 
-Covers all 25 shipped binaries (`compute_policy_tools.sdn` including `caret_suite` and `simple_browser` #25), org/app policy inheritance, locked org overrides, untrusted manifest guards, and `spm config compute` CLI/TUI flows.
+Covers all 26 shipped binaries (`compute_policy_tools.sdn` including `caret_suite`, `simple_browser` #25, and `simple_dev_server` #26), org/app policy inheritance, locked org overrides, untrusted manifest guards, and `spm config compute` CLI/TUI flows.
 
 ## Assumptions and Preconditions
 
-- [compute_policy_tools.sdn](../../../../config/tools/compute_policy_tools.sdn) lists all 25 shipped binaries with `simd_default: true` and `gpu_offload_default: false`.
+- [compute_policy_tools.sdn](../../../../config/tools/compute_policy_tools.sdn) lists all 26 shipped binaries with `simd_default: true` and `gpu_offload_default: false`.
 - Non-TTY and `CI=true` environments remain non-blocking (`0 ms`).
 
 ## Primary Workflow
 
-1. Read `config/tools/compute_policy_tools.sdn` across all 25 tools.
+1. Read `config/tools/compute_policy_tools.sdn` across all 26 tools.
 2. Verify org/app precedence, first-select GPU opt-in prompts, untrusted `package.sdn` guards, and `spm` CLI/menu persistence.
 
 ## Unsupported and Limitations
@@ -33,8 +33,8 @@ Covers all 25 shipped binaries (`compute_policy_tools.sdn` including `caret_suit
 
 ## Scenario Index
 
-1. **Declares `simd` enabled and `gpu_offload` disabled by default across all 25 shipped tools (`REQ-ACC-001`)**
-   - Audits [compute_policy_tools.sdn](../../../../config/tools/compute_policy_tools.sdn) to confirm all 25 shipped tools default to `simd_default: true` and `gpu_offload_default: false`, with 6 GPU-capable applications (`simple`, `caret_suite`, `cs`, `ide`, `editor`, `simple_browser`) eligible for explicit opt-in.
+1. **Declares `simd` enabled and `gpu_offload` disabled by default across all 26 shipped tools (`REQ-ACC-001`)**
+   - Audits [compute_policy_tools.sdn](../../../../config/tools/compute_policy_tools.sdn) to confirm all 26 shipped tools default to `simd_default: true` and `gpu_offload_default: false`, with 6 GPU-capable applications (`simple`, `caret_suite`, `cs`, `ide`, `editor`, `simple_browser`) eligible for explicit opt-in and `simple_dev_server` defaulting to `simd=true`, `gpu_offload=false`.
 2. **Resolves built-in and default `config.sdn` compute settings (`REQ-ACC-001`, `REQ-ACC-004`)**
    - Verifies absent user config resolves `simd=true`, `gpu_offload=false`, `simd_tier_policy=baseline_or_host`, and setting `simd: false` in `~/.config/simple/config.sdn` maps cleanly to `SpkSimdTier.Scalar`.
 3. **Prompts once to enable `gpu_offload` on org or app on first select (`REQ-ACC-003`)**
@@ -52,7 +52,7 @@ Covers all 25 shipped binaries (`compute_policy_tools.sdn` including `caret_suit
 
 ```text
 protocol_text captures retained per scenario:
-- canonical 25-tool compute policy catalog in config/tools/compute_policy_tools.sdn (count=25, gpu_capable=6 including caret_suite and simple_browser)
+- canonical 26-tool compute policy catalog in config/tools/compute_policy_tools.sdn (count=26, gpu_capable=6 including caret_suite and simple_browser, plus simple_dev_server)
 - resolved built-in defaults and global ~/.config/simple/config.sdn compute override output
 - first-select GPU prompt transcript, org/app precedence, untrusted manifest denial, spm CLI/menu output, and fail-closed SDN error diagnostics
 ```
@@ -64,3 +64,4 @@ protocol_text captures retained per scenario:
 ## Generation History
 
 - `2026-12-08`: Updated tool count to 25 (adding `simple_browser` alongside upstream `caret_suite`) and completed operator manual sections (`AUTHORED`).
+- `2026-12-09`: Updated tool count to 26 (adding `simple_dev_server`) (`AUTHORED`).

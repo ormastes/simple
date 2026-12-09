@@ -1,0 +1,230 @@
+"""
+## Purpose and audience
+Integration specification and operator manual covering Milestone 2 (`ssod` key gate, 7 federation profiles, reauth account linking, `devhub_project_authorize_v1`, `OperationCatalogV1`, `DevHubConnectorHostV1`), Milestone 3 (Tracker/Wiki/Caret Trace), Milestones 4–5 (SCV `64`/`16` queue supervision + post-crash reconcile, Orchestrator digest-pinned apply + CI DAG replay), and Milestone 6 (Files multipart/retention & Mail post-DATA `Uncertain`).
+Audience: DevHub, Identity, SCV, Orchestrator, Storage, and Mail maintainers.
+Requirements covered: REQ-SDS-001, REQ-SDS-006, REQ-SDS-007, REQ-SDS-008, REQ-SDS-009, REQ-SDS-010, REQ-SDS-011, REQ-SDS-012.
+
+## Operator workflow
+Run `SIMPLE_LIB=src bin/simple test test/02_integration/app/dev_server/devhub_scv_orch_files_mail_integration_spec.spl --mode=interpreter` and score via `sh scripts/check/sspec-score-seed-lane.shs test/02_integration/app/dev_server/devhub_scv_orch_files_mail_integration_spec.spl`.
+
+## Compatibility and limitations
+Composes directly with `app.devhub.project_authority_v1`, `app.scv.gateway_publish_queue_v1`, and `app.mail_server.delivery_state_v1` without external network hosts.
+
+## Verification guidance and troubleshooting
+Inspect `identity_and_devhub_v1.spl`, `project_services_v1.spl`, `scv_and_orchestrator_v1.spl`, and `files_and_mail_v1.spl` for integration invariants.
+"""
+# Lifecycle: doc/01_research/local/simple_developer_server.md ; doc/03_plan/release/1.0.0/simple_developer_server_carbon_review_replan_2026-12-09.md ; doc/04_architecture/simple_developer_server_carbon_v1.md ; doc/05_design/simple_developer_server_carbon_design_2026-12-09.md
+# @manual_section: devhub-scv-orch-files-mail
+
+use std.spec.{describe, context, it, expect}
+use std.spec.step
+use app.dev_server.types_v1.{DeploymentProfileKindV1}
+use app.dev_server.identity_and_devhub_v1.{
+    validate_ssod_deployment_keys_v1, FederationProviderPolicyV1, validate_federation_claim_v1,
+    link_upstream_account_v1, canonical_operation_catalog_v1, DevHubConnectorHostV1, ProviderBindingRecordV1,
+    authorize_devhub_project_action_v1
+}
+use app.devhub.project_authority_v1.{DevHubProjectOperationV1, DevHubProjectScopeV1, devhub_project_resource_v1}
+use std.common.contracts.security.authority_v1.{
+    AuthenticatedSessionV1, ExecutionPermitV1, AuditDurabilityObligation,
+    RealmId, PrincipalId, DeviceId, SessionId
+}
+use std.nogc_sync_mut.security.ssod.authority_store_v1.{AuthorityStoreV1}
+use app.dev_server.project_services_v1.{
+    HostedTrackerServiceV1, HostedWikiServiceV1, TraceEvidenceCaseV1, evaluate_caret_trace_rollup_v1
+}
+use app.dev_server.scv_and_orchestrator_v1.{SupervisedScvQueueServiceV1, OrchestratorControlServiceV1}
+use app.dev_server.files_and_mail_v1.{HostedFileServiceV1, HostedMailServiceV1}
+use app.mail_server.delivery_state_v1.{MailDeliveryStateV1}
+use std.common.crypto.sha256.{sha256_text}
+
+# @step: Validate ssod hosted key gate, federation policies, reauth account linking, realm admission, and connector loop suppression
+fn verify_identity_and_devhub_integration() -> text:
+    var fixture_seed: [u8] = []
+    var i: i64 = 0
+    while i < 32:
+        fixture_seed.push(((11 + i * 7) % 256).to_u8())
+        i = i + 1
+    val hosted_seed_err = match validate_ssod_deployment_keys_v1(DeploymentProfileKindV1.SingleTeam, "k1", fixture_seed, "rec1"):
+        case Ok(_): "OK"
+        case Err(e): e
+    val email_link_err = match link_upstream_account_v1("alice", "a@ex.com", "a@ex.com", "github", "gh-1", false, 1):
+        case Ok(_): "OK"
+        case Err(e): e
+    val slack_err = match validate_federation_claim_v1(
+        FederationProviderPolicyV1(profile_name: "slack", issuer: "https://slack.com", allowed_tenant_or_domain: "T1", app_installation_id: "inst-1", separate_bot_grant: true),
+        "https://slack.com", "U1", "T1", true, true
+    ):
+        case Ok(v): v
+        case Err(e): e
+
+    var store = AuthorityStoreV1.new("acme.lan")
+    store.register_principal("alice")
+    val sess = AuthenticatedSessionV1(
+        session_id: SessionId(value: "sess-1"), realm: RealmId(value: "acme.lan"),
+        principal: PrincipalId(value: "alice"), device_id: DeviceId(value: "dev-1"),
+        session_generation: 1, policy_revision: 1, expires_at_ms: 999999, revoked: false, assurance: "strong"
+    )
+    store.sessions["sess-1"] = sess
+    val scope_ok = DevHubProjectScopeV1(realm: RealmId(value: "acme.lan"), project_id: "proj-a", policy_revision: 1)
+    val scope_other = DevHubProjectScopeV1(realm: RealmId(value: "acme.lan"), project_id: "proj-b", policy_revision: 1)
+    val permit = ExecutionPermitV1(
+        permit_id: "perm-1", session_id: SessionId(value: "sess-1"), principal: PrincipalId(value: "alice"),
+        operation: "devhub.project.edit", resource: devhub_project_resource_v1(scope_ok),
+        session_generation: 1, policy_revision: 1, expires_at_ms: 999999,
+        durability: AuditDurabilityObligation.DurableIntentBeforeEffect
+    )
+    val adm_ok = authorize_devhub_project_action_v1(store, sess, scope_ok, DevHubProjectOperationV1.Edit, permit, 1000).is_ok()
+    val cross_proj = match authorize_devhub_project_action_v1(store, sess, scope_other, DevHubProjectOperationV1.Edit, permit, 1000):
+        case Ok(_): "OK"
+        case Err(e): e
+
+    var conn = DevHubConnectorHostV1.new(true)
+    conn.register_binding(ProviderBindingRecordV1(
+        tenant_id: "t1", project_id: "proj-a", resource_kind: "issue", local_id: "ISSUE-1",
+        provider_id: "github", installation_id: "inst-1", remote_id: "42",
+        local_revision: 1, remote_revision: 1, last_source_op_id: "op-out-1", sync_direction: "bi"
+    ))
+    val loop_msg = conn.ingest_webhook("wh-1", true, "t1|proj-a|issue|ISSUE-1|github", 2, "op-out-1").unwrap()
+    val unsup = match conn.check_provider_capability("bitbucket", "wiki.edit"):
+        case Ok(_): "OK"
+        case Err(e): e
+    val ops = canonical_operation_catalog_v1().len()
+    "seed={hosted_seed_err};link={email_link_err};slack={slack_err};adm={adm_ok};cross={cross_proj};loop={loop_msg};unsup={unsup};ops={ops}"
+
+# @step: Exercise Tracker alias/closure, Wiki move-safe IDs, Caret unattempted planned rollup, SCV crash reconcile, Orchestrator fencing, Files & Mail
+fn verify_project_scv_orch_files_mail() -> text:
+    var trk = HostedTrackerServiceV1.new()
+    val iss = trk.create_with_alias("offline:tmp-1", "Fix crash", "BUG-1", "FEAT-1")
+    val unverified_close = match trk.close_verified("offline:tmp-1", "rev-1", "spec-1"):
+        case Ok(_): "OK"
+        case Err(e): e
+    val _ed = trk.edit_checked("offline:tmp-1", 1, "", "files://repro.log").unwrap()
+    val closed = trk.close_verified(iss.issue_id, "rev-1", "spec-1").unwrap()
+
+    var wiki = HostedWikiServiceV1.new()
+    val p0 = wiki.create_page("project", "Build", "# Build", ["alice"]).unwrap()
+    val moved = wiki.move_page(p0.page_id, "Guides/Build").unwrap()
+    val wiki_dup = match wiki.create_page("project", "Guides/Build", "# Dup", ["alice"]):
+        case Ok(_): "OK"
+        case Err(e): e
+    val wiki_acl = match wiki.read_page(moved.page_id, "bob"):
+        case Ok(_): "OK"
+        case Err(e): e
+    val trace_res = evaluate_caret_trace_rollup_v1("REQ-SDS-008", [
+        TraceEvidenceCaseV1(req_id: "REQ-SDS-008", case_id: "c1", layer: "unit", snapshot_rev: "r1", state: "verified", run_id: "run-1", assertion_id: "a1"),
+        TraceEvidenceCaseV1(req_id: "REQ-SDS-008", case_id: "c2", layer: "system", snapshot_rev: "r1", state: "planned", run_id: "", assertion_id: "")
+    ])
+
+    var scv = SupervisedScvQueueServiceV1.new()
+    val web_denial = match scv.invoke_from_transport("web", "scv gateway publish queue-tick"):
+        case Ok(_): "OK"
+        case Err(e): e
+    val base40 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    val cand40 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    val content64 = sha256_text("candidate")
+    val _adm = scv.admit_candidate("org_repo", "alice", "req-9", base40, cand40, content64, 100).unwrap()
+    val job1 = scv.claim_tick("worker-1", 101, 30).unwrap().unwrap()
+    val _cr = scv.execute_remote_write_then_crash_before_ack(job1, 102).unwrap()
+    val rec_out = scv.reconcile_and_land_after_restart("worker-2", 105, 1).unwrap()
+    val writes = scv.remote_writes_for("org_repo", "alice", "req-9")
+
+    var orch = OrchestratorControlServiceV1.new(5)
+    val plan = orch.create_plan("proj-a", "wl-api", "sha256:img2")
+    val stale_ctrl = match orch.apply_plan(plan.plan_id, plan.plan_sha256, plan.project_generation, 4):
+        case Ok(_): "OK"
+        case Err(e): e
+    val op1 = orch.apply_plan(plan.plan_id, plan.plan_sha256, plan.project_generation, 5).unwrap()
+    val ci_first = orch.run_ci_dag_step("ci-1", "test")
+    val ci_replay = orch.run_ci_dag_step("ci-1", "test")
+
+    var files = HostedFileServiceV1.new()
+    val payload = "partA-partB"
+    val upl_id = files.create_multipart_upload("proj-a", "logs/repro.log", payload.byte_len(), sha256_text(payload)).unwrap()
+    val _p1 = files.upload_part(upl_id, 1, "partA-", 6).unwrap()
+    val _p2 = files.upload_part(upl_id, 2, "partB", 5).unwrap()
+    val fver = files.finalize_upload(upl_id, 2, ["alice"]).unwrap()
+    val _ret = files.attach_retention_evidence(fver.version_id, "EV-1").unwrap()
+    val del_block = match files.delete_file_version(fver.version_id):
+        case Ok(_): "OK"
+        case Err(e): e
+    val ticket = files.issue_share_ticket(fver.version_id, 9999).unwrap()
+    files.revoke_share_ticket(ticket)
+    val rev_dl = match files.download_with_ticket(ticket, "alice", 100):
+        case Ok(_): "OK"
+        case Err(e): e
+
+    files.set_project_quota("proj-q", 10)
+    val q1 = files.create_multipart_upload("proj-q", "a.bin", 6, sha256_text("abcdef")).unwrap()
+    val q2_err = match files.create_multipart_upload("proj-q", "b.bin", 6, sha256_text("abcdef")):
+        case Ok(_): "OK"
+        case Err(e): e
+    val size_err = match files.upload_part(q1, 1, "abc", 6):
+        case Ok(_): "OK"
+        case Err(e): e
+    val _qp = files.upload_part(q1, 1, "abcdef", 6).unwrap()
+    val qfv = files.finalize_upload(q1, 1, ["alice"]).unwrap()
+    val q_tkt = files.issue_share_ticket(qfv.version_id, 9999).unwrap()
+    val _q_del = files.delete_file_version(qfv.version_id).unwrap()
+    val q_dl_after_del = match files.download_with_ticket(q_tkt, "alice", 100):
+        case Ok(_): "OK"
+        case Err(e): e
+
+    var mail = HostedMailServiceV1.new(["alice@acme.lan"])
+    val relay_err = match mail.submit_message("mallory@evil", "del-0", "m-0", "bob@acme.lan", "hi", 100):
+        case Ok(_): "OK"
+        case Err(e): e
+    val _m1 = mail.submit_message("alice@acme.lan", "del-1", "m-1", "bob@acme.lan", "hello", 100).unwrap()
+    val unc = mail.simulate_post_data_disconnect("del-1", "smtp-1", 101).unwrap()
+    val unc_is = match unc.state:
+        case MailDeliveryStateV1.Uncertain: true
+        case _: false
+    val uid1 = mail.deliver_to_local_mailbox("alice@acme.lan", "m-1", "Seen").unwrap()
+
+    "close_fail={unverified_close};closed={closed.status};wiki_same={p0.page_id == moved.page_id};wdup={wiki_dup};wacl={wiki_acl};trace={trace_res.aggregate_state};web={web_denial};scv={rec_out}:writes={writes};orch_stale={stale_ctrl};op={op1.state};ci={ci_first}/{ci_replay};del={del_block};dl={rev_dl};qerr={q2_err};sz={size_err};qdel={q_dl_after_del};relay={relay_err};mail_unc={unc_is};uid={uid1}"
+
+describe "DevHub, Identity, Project Apps, SCV, Orchestrator, Files & Mail Integration":
+
+    it "enforces ssod hosted key provisioning, federation scopes, reauth linking, project isolation, and connector loop suppression":
+        # @req REQ-SDS-001
+        # @req REQ-SDS-006
+        # @req REQ-SDS-007
+        # @capture(exec): identity and DevHub cross-project / connector outputs
+        step("Verify hosted fixture seed block, reauth link guard, Slack bot separation, cross-project denial, and loop suppression")
+        val out = verify_identity_and_devhub_integration()
+        expect(out).to_contain("seed=SSOD_FIXTURE_SEED_FORBIDDEN_IN_HOSTED_MODE") # oracle: hosted profile rejects deterministic seed
+        expect(out).to_contain("link=ACCOUNT_LINK_REAUTH_REQUIRED") # oracle: email match alone cannot link upstream identity
+        expect(out).to_contain("slack=SLACK_USER_LOGIN_MUST_NOT_IMPLY_BOT_GRANT") # oracle: Slack login decoupled from bot rights
+        expect(out).to_contain("adm=true") # oracle: matching project scope and permit admitted
+        expect(out).to_contain("cross=PERMIT_SCOPE_DENIED") # oracle: cross-project lookup denied
+        expect(out).to_contain("loop=LOOP_SUPPRESSED:op-out-1") # oracle: webhook matching source_op_id suppressed
+        expect(out).to_contain("unsup=CAPABILITY_UNSUPPORTED:bitbucket:wiki.edit:alt=simple_native") # oracle: unsupported capability reports typed error
+        expect(out).to_contain("ops=9") # oracle: canonical catalog covers 9 typed operations
+
+    it "coordinates Tracker, Wiki, Caret Trace, SCV crash reconciliation, Orchestrator fencing, Files multipart, and Mail uncertainty":
+        # @req REQ-SDS-008
+        # @req REQ-SDS-009
+        # @req REQ-SDS-010
+        # @req REQ-SDS-011
+        # @req REQ-SDS-012
+        # @capture(exec): end-to-end integration state transitions across project/delivery/storage/mail owners
+        step("Execute Tracker/Wiki/Caret, SCV post-write crash reconcile, Orchestrator apply/CI replay, Files multipart, and Mail post-DATA recovery")
+        val out = verify_project_scv_orch_files_mail()
+        expect(out).to_contain("close_fail=CLOSURE_EVIDENCE_INCOMPLETE") # oracle: closure without reproducer rejected
+        expect(out).to_contain("closed=closed_verified") # oracle: closure with reproducer+fix+test succeeds
+        expect(out).to_contain("wiki_same=true") # oracle: Wiki move preserves page_id
+        expect(out).to_contain("wdup=WIKI_PATH_CONFLICT:project:Guides/Build") # oracle: duplicate wiki path rejected
+        expect(out).to_contain("wacl=WIKI_ACCESS_DENIED") # oracle: unauthorized wiki read denied
+        expect(out).to_contain("trace=incomplete_planned") # oracle: planned sibling prevents false verified
+        expect(out).to_contain("web=WEB_RAW_WORKER_FORBIDDEN") # oracle: web requests blocked from raw SCV worker commands
+        expect(out).to_contain("scv=published:writes=1") # oracle: SCV worker restart with ttl=1 produces exactly 1 remote topic write
+        expect(out).to_contain("orch_stale=STALE_CONTROLLER_GENERATION") # oracle: stale controller rejected
+        expect(out).to_contain("ci=executed/skipped_already_completed") # oracle: interrupted CI DAG replay skips completed job
+        expect(out).to_contain("del=RETENTION_REFERENCED_BY_EVIDENCE") # oracle: retained evidence blocks file purge
+        expect(out).to_contain("dl=SHARE_TICKET_REVOKED_OR_EXPIRED") # oracle: revoked share ticket blocks download
+        expect(out).to_contain("qerr=PROJECT_QUOTA_EXCEEDED") # oracle: reserved concurrent upload enforces project quota
+        expect(out).to_contain("sz=UPLOAD_PART_BYTE_SIZE_MISMATCH") # oracle: part payload length must match declared byte size
+        expect(out).to_contain("qdel=FILE_NOT_FOUND") # oracle: share ticket download fails cleanly after unretained deletion
+        expect(out).to_contain("relay=RELAY_UNAUTHORIZED") # oracle: unauthenticated mail relay denied
+        expect(out).to_contain("mail_unc=true") # oracle: post-DATA disconnect enters Uncertain state
+        expect(out).to_contain("uid=1") # oracle: IMAP mailbox assigns monotonic UID 1

@@ -51,6 +51,7 @@ typedef uint64_t VkDescriptorSet;
 typedef uint64_t VkCommandPool;
 typedef uint64_t VkFence;
 typedef uint64_t VkSemaphore;
+typedef uint64_t VkQueryPool;
 
 #define VK_SUCCESS 0
 #define VK_NOT_READY 1
@@ -76,6 +77,7 @@ enum {
     VK_STRUCTURE_TYPE_SUBMIT_INFO = 4,
     VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO = 5,
     VK_STRUCTURE_TYPE_FENCE_CREATE_INFO = 8,
+    VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO = 11,
     VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO = 12,
     VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO = 16,
     VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO = 18,
@@ -132,9 +134,14 @@ enum {
 #define VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT 0x00000001u
 #define VK_FENCE_CREATE_SIGNALED_BIT 0x00000001u
 
+#define VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT 0x00000001u
 #define VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT 0x00000800u
 #define VK_PIPELINE_STAGE_TRANSFER_BIT 0x00001000u
+#define VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT 0x00002000u
 #define VK_PIPELINE_STAGE_HOST_BIT 0x00004000u
+#define VK_QUERY_TYPE_TIMESTAMP 2u
+#define VK_QUERY_RESULT_64_BIT 0x00000001u
+#define VK_QUERY_RESULT_WAIT_BIT 0x00000002u
 #define VK_ACCESS_SHADER_READ_BIT 0x00000020u
 #define VK_ACCESS_SHADER_WRITE_BIT 0x00000040u
 #define VK_ACCESS_TRANSFER_READ_BIT 0x00000800u
@@ -589,6 +596,15 @@ typedef struct VkFenceCreateInfo {
     VkFlags flags;
 } VkFenceCreateInfo;
 
+typedef struct VkQueryPoolCreateInfo {
+    uint32_t sType;
+    const void *pNext;
+    VkFlags flags;
+    uint32_t queryType;
+    uint32_t queryCount;
+    VkFlags pipelineStatistics;
+} VkQueryPoolCreateInfo;
+
 /* Vulkan calling convention */
 #ifdef _WIN32
 #define VKAPI_CALL __stdcall
@@ -651,6 +667,11 @@ typedef void (VKAPI_CALL *PFN_vkDestroyFence)(VkDevice, VkFence, const void *);
 typedef VkResult (VKAPI_CALL *PFN_vkWaitForFences)(VkDevice, uint32_t, const VkFence *, VkBool32, uint64_t);
 typedef VkResult (VKAPI_CALL *PFN_vkResetFences)(VkDevice, uint32_t, const VkFence *);
 typedef VkResult (VKAPI_CALL *PFN_vkGetFenceStatus)(VkDevice, VkFence);
+typedef VkResult (VKAPI_CALL *PFN_vkCreateQueryPool)(VkDevice, const VkQueryPoolCreateInfo *, const void *, VkQueryPool *);
+typedef void (VKAPI_CALL *PFN_vkDestroyQueryPool)(VkDevice, VkQueryPool, const void *);
+typedef void (VKAPI_CALL *PFN_vkCmdResetQueryPool)(VkCommandBuffer, VkQueryPool, uint32_t, uint32_t);
+typedef void (VKAPI_CALL *PFN_vkCmdWriteTimestamp)(VkCommandBuffer, VkFlags, VkQueryPool, uint32_t);
+typedef VkResult (VKAPI_CALL *PFN_vkGetQueryPoolResults)(VkDevice, VkQueryPool, uint32_t, uint32_t, size_t, void *, VkDeviceSize, VkFlags);
 
 /* ============================================================================
  * Platform loader + synchronization primitives (zero ctors, zero TLS)
@@ -752,7 +773,8 @@ enum {
     MAX_COMMANDS = 1024,
     MAX_FENCES = 1024,
     MAX_QUARANTINED = 1024,
-    MAX_RETIRED_FENCES = 1024
+    MAX_RETIRED_FENCES = 1024,
+    MAX_QUERY_POOLS = 128
 };
 
 enum {
@@ -826,6 +848,11 @@ typedef struct VkDeviceApi {
     PFN_vkWaitForFences wait_for_fences;
     PFN_vkResetFences reset_fences;
     PFN_vkGetFenceStatus get_fence_status;
+    PFN_vkCreateQueryPool create_query_pool;
+    PFN_vkDestroyQueryPool destroy_query_pool;
+    PFN_vkCmdResetQueryPool cmd_reset_query_pool;
+    PFN_vkCmdWriteTimestamp cmd_write_timestamp;
+    PFN_vkGetQueryPoolResults get_query_pool_results;
 } VkDeviceApi;
 
 typedef struct PhysicalDeviceRecord {
@@ -835,6 +862,7 @@ typedef struct PhysicalDeviceRecord {
     uint32_t queue_family_count;
     uint32_t compute_family_index;
     uint32_t compute_queue_count;
+    uint32_t compute_timestamp_valid_bits;
     int has_compute;
     int has_maintenance4_ext;
     int64_t total_device_local_memory;
@@ -890,6 +918,12 @@ typedef struct FenceEntry {
     int in_use_by_wait;
 } FenceEntry;
 
+typedef struct QueryPoolEntry {
+    int64_t handle;
+    VkQueryPool pool;
+    uint32_t query_count;
+} QueryPoolEntry;
+
 typedef struct QuarantinedSubmission {
     VkCommandBuffer cmd;
     VkFence fence;
@@ -931,6 +965,7 @@ typedef struct VulkanProviderState {
     DescSetEntry desc_sets[MAX_DESC_SETS];
     CommandEntry commands[MAX_COMMANDS];
     FenceEntry fences[MAX_FENCES];
+    QueryPoolEntry query_pools[MAX_QUERY_POOLS];
     QuarantinedSubmission quarantined[MAX_QUARANTINED];
     uint32_t quarantined_count;
     int64_t retired_fences[MAX_RETIRED_FENCES];
@@ -1230,6 +1265,7 @@ static int ensure_instance_and_devices_locked(void) {
                 rec->has_compute = 1;
                 rec->compute_family_index = (uint32_t)best_q;
                 rec->compute_queue_count = qprops[best_q].queueCount;
+                rec->compute_timestamp_valid_bits = qprops[best_q].timestampValidBits;
             }
         }
 
@@ -1286,6 +1322,7 @@ static int has_live_device_resources_locked(void) {
     for (size_t i = 0; i < MAX_DESC_SETS; i++) if (g_vk.desc_sets[i].handle > 0) return 1;
     for (size_t i = 0; i < MAX_COMMANDS; i++) if (g_vk.commands[i].handle > 0) return 1;
     for (size_t i = 0; i < MAX_FENCES; i++) if (g_vk.fences[i].handle > 0) return 1;
+    for (size_t i = 0; i < MAX_QUERY_POOLS; i++) if (g_vk.query_pools[i].handle > 0) return 1;
     return 0;
 }
 
@@ -1421,6 +1458,11 @@ static int create_device_for_index_locked(uint32_t idx) {
     LOAD_VK_DEV_FN(&api, dev, wait_for_fences, "vkWaitForFences");
     LOAD_VK_DEV_FN(&api, dev, reset_fences, "vkResetFences");
     LOAD_VK_DEV_FN(&api, dev, get_fence_status, "vkGetFenceStatus");
+    LOAD_VK_DEV_FN(&api, dev, create_query_pool, "vkCreateQueryPool");
+    LOAD_VK_DEV_FN(&api, dev, destroy_query_pool, "vkDestroyQueryPool");
+    LOAD_VK_DEV_FN(&api, dev, cmd_reset_query_pool, "vkCmdResetQueryPool");
+    LOAD_VK_DEV_FN(&api, dev, cmd_write_timestamp, "vkCmdWriteTimestamp");
+    LOAD_VK_DEV_FN(&api, dev, get_query_pool_results, "vkGetQueryPoolResults");
 
     if (!api.destroy_device || !api.get_device_queue || !api.device_wait_idle ||
         !api.create_buffer || !api.destroy_buffer || !api.get_buffer_memory_requirements ||
@@ -1556,6 +1598,14 @@ static FenceEntry *find_fence_locked(int64_t handle) {
     if (handle <= 0) return NULL;
     for (size_t i = 0; i < MAX_FENCES; i++) {
         if (g_vk.fences[i].handle == handle) return &g_vk.fences[i];
+    }
+    return NULL;
+}
+
+static QueryPoolEntry *find_query_pool_locked(int64_t handle) {
+    if (handle <= 0) return NULL;
+    for (size_t i = 0; i < MAX_QUERY_POOLS; i++) {
+        if (g_vk.query_pools[i].handle == handle) return &g_vk.query_pools[i];
     }
     return NULL;
 }
@@ -1764,6 +1814,14 @@ SPL_VK_EXPORT int64_t rt_vulkan_shutdown(void) {
             if (g_vk.fences[i].handle > 0) {
                 g_vk.dev_api.destroy_fence(g_vk.device, g_vk.fences[i].fence, NULL);
                 memset(&g_vk.fences[i], 0, sizeof(g_vk.fences[i]));
+            }
+        }
+        for (size_t i = 0; i < MAX_QUERY_POOLS; i++) {
+            if (g_vk.query_pools[i].handle > 0) {
+                if (g_vk.dev_api.destroy_query_pool && g_vk.query_pools[i].pool != VK_NULL_HANDLE) {
+                    g_vk.dev_api.destroy_query_pool(g_vk.device, g_vk.query_pools[i].pool, NULL);
+                }
+                memset(&g_vk.query_pools[i], 0, sizeof(g_vk.query_pools[i]));
             }
         }
         for (size_t i = 0; i < MAX_DESC_SETS; i++) {
@@ -3293,7 +3351,46 @@ SPL_VK_EXPORT int64_t rt_vulkan_wait_fence(int64_t fence, int64_t timeout_ns) {
     unlock_state();
 
     VkResult res = wait_fn(dev, 1, &vk_fence, VK_TRUE, timeout);
-    return res == VK_SUCCESS ? 1 : 0;
+    if (res != VK_SUCCESS) {
+        return 0;
+    }
+
+    lock_state();
+    for (uint32_t i = 0; i < g_vk.quarantined_count; i++) {
+        if (!g_vk.quarantined[i].is_async_session_fence &&
+            (g_vk.quarantined[i].wait_handle == fence || g_vk.quarantined[i].fence == vk_fence)) {
+            VkCommandBuffer completed_cmd = g_vk.quarantined[i].cmd;
+            int64_t wh = g_vk.quarantined[i].wait_handle;
+            g_vk.quarantined[i] = g_vk.quarantined[--g_vk.quarantined_count];
+            memset(&g_vk.quarantined[g_vk.quarantined_count], 0, sizeof(QuarantinedSubmission));
+            if (g_vk.device && completed_cmd) {
+                g_vk.dev_api.free_command_buffers(g_vk.device, g_vk.command_pool, 1, &completed_cmd);
+            }
+            if (wh > 0) {
+                size_t fslot = MAX_FENCES;
+                for (size_t s = 0; s < MAX_FENCES; s++) {
+                    if (g_vk.fences[s].handle == 0) { fslot = s; break; }
+                }
+                if (fslot < MAX_FENCES) {
+                    g_vk.fences[fslot].handle = wh;
+                    g_vk.fences[fslot].fence = vk_fence;
+                    g_vk.fences[fslot].in_use_by_wait = 0;
+                } else {
+                    if (g_vk.device && vk_fence != VK_NULL_HANDLE) {
+                        g_vk.dev_api.destroy_fence(g_vk.device, vk_fence, NULL);
+                    }
+                    if (g_vk.retired_fence_count < MAX_RETIRED_FENCES) {
+                        g_vk.retired_fences[g_vk.retired_fence_count++] = wh;
+                    }
+                }
+            } else if (g_vk.device && vk_fence != VK_NULL_HANDLE) {
+                g_vk.dev_api.destroy_fence(g_vk.device, vk_fence, NULL);
+            }
+            break;
+        }
+    }
+    unlock_state();
+    return 1;
 }
 
 SPL_VK_EXPORT int64_t rt_vulkan_destroy_fence(int64_t fence) {
@@ -4484,4 +4581,179 @@ SPL_VK_EXPORT int64_t rt_vulkan_last_present_copy_rects(int64_t sc) {
 SPL_VK_EXPORT int64_t rt_vulkan_destroy_swapchain(int64_t sc) {
     (void)sc;
     return 0;
+}
+
+/* ============================================================================
+ * Timestamp Query Pool (Zero-SDK Hardware VkQueryPool ABI)
+ * ============================================================================ */
+
+static int timestamp_queries_supported_locked(void) {
+    if (!g_vk.device || g_vk.selected_device_idx >= g_vk.physical_device_count)
+        return 0;
+    const PhysicalDeviceRecord *rec = &g_vk.physical_devices[g_vk.selected_device_idx];
+    if (rec->compute_timestamp_valid_bits == 0u || rec->props.limits.timestampPeriod <= 0.0f)
+        return 0;
+    if (!g_vk.dev_api.create_query_pool || !g_vk.dev_api.destroy_query_pool ||
+        !g_vk.dev_api.cmd_reset_query_pool || !g_vk.dev_api.cmd_write_timestamp ||
+        !g_vk.dev_api.get_query_pool_results)
+        return 0;
+    return 1;
+}
+
+SPL_VK_EXPORT int64_t spl_vk_timestamp_queries_supported(void) {
+    lock_state();
+    int ok = timestamp_queries_supported_locked();
+    unlock_state();
+    return ok ? 1 : 0;
+}
+
+SPL_VK_EXPORT int64_t spl_vk_timestamp_valid_bits(void) {
+    lock_state();
+    int64_t bits = 0;
+    if (timestamp_queries_supported_locked()) {
+        bits = (int64_t)g_vk.physical_devices[g_vk.selected_device_idx].compute_timestamp_valid_bits;
+    }
+    unlock_state();
+    return bits;
+}
+
+SPL_VK_EXPORT int64_t spl_vk_timestamp_period_fs(void) {
+    lock_state();
+    int64_t period_fs = 0;
+    if (timestamp_queries_supported_locked()) {
+        double ns = (double)g_vk.physical_devices[g_vk.selected_device_idx].props.limits.timestampPeriod;
+        double fs = ns * 1000000.0 + 0.5;
+        if (fs > 0.0 && fs < (double)INT64_MAX) {
+            period_fs = (int64_t)fs;
+        }
+    }
+    unlock_state();
+    return period_fs;
+}
+
+SPL_VK_EXPORT int64_t spl_vk_create_timestamp_pool(int64_t query_count) {
+    if (query_count <= 0 || query_count > 4096) return 0;
+    lock_state();
+    if (!timestamp_queries_supported_locked()) {
+        set_last_error_locked("create_timestamp_pool: Vulkan timestamp queries not supported");
+        unlock_state();
+        return 0;
+    }
+    size_t slot = MAX_QUERY_POOLS;
+    for (size_t i = 0; i < MAX_QUERY_POOLS; i++) {
+        if (g_vk.query_pools[i].handle == 0) { slot = i; break; }
+    }
+    if (slot == MAX_QUERY_POOLS) {
+        set_last_error_locked("create_timestamp_pool: query pool table full");
+        unlock_state();
+        return 0;
+    }
+    VkQueryPoolCreateInfo qpci;
+    memset(&qpci, 0, sizeof(qpci));
+    qpci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+    qpci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    qpci.queryCount = (uint32_t)query_count;
+    VkQueryPool pool = VK_NULL_HANDLE;
+    VkResult res = g_vk.dev_api.create_query_pool(g_vk.device, &qpci, NULL, &pool);
+    if (res != VK_SUCCESS || pool == VK_NULL_HANDLE) {
+        set_last_error_locked("create_timestamp_pool: vkCreateQueryPool failed");
+        unlock_state();
+        return 0;
+    }
+    int64_t h = alloc_handle_locked();
+    if (h <= 0) {
+        g_vk.dev_api.destroy_query_pool(g_vk.device, pool, NULL);
+        unlock_state();
+        return 0;
+    }
+    g_vk.query_pools[slot].handle = h;
+    g_vk.query_pools[slot].pool = pool;
+    g_vk.query_pools[slot].query_count = (uint32_t)query_count;
+    unlock_state();
+    return h;
+}
+
+SPL_VK_EXPORT int64_t spl_vk_destroy_timestamp_pool(int64_t pool_handle) {
+    if (pool_handle <= 0) return 0;
+    lock_state();
+    QueryPoolEntry *qp = find_query_pool_locked(pool_handle);
+    if (!qp) {
+        unlock_state();
+        return 0;
+    }
+    if (g_vk.device && g_vk.dev_api.destroy_query_pool && qp->pool != VK_NULL_HANDLE) {
+        g_vk.dev_api.destroy_query_pool(g_vk.device, qp->pool, NULL);
+    }
+    memset(qp, 0, sizeof(*qp));
+    unlock_state();
+    return 1;
+}
+
+SPL_VK_EXPORT int64_t spl_vk_cmd_reset_timestamp_pool(
+    int64_t cmd_handle, int64_t pool_handle, int64_t first_query, int64_t query_count
+) {
+    if (cmd_handle <= 0 || pool_handle <= 0 || first_query < 0 || query_count <= 0) return 0;
+    lock_state();
+    if (!timestamp_queries_supported_locked()) {
+        unlock_state();
+        return 0;
+    }
+    CommandEntry *c = find_command_locked(cmd_handle);
+    QueryPoolEntry *qp = find_query_pool_locked(pool_handle);
+    if (!c || !qp || c->ended ||
+        (uint64_t)first_query > qp->query_count ||
+        (uint64_t)query_count > qp->query_count - (uint64_t)first_query) {
+        unlock_state();
+        return 0;
+    }
+    g_vk.dev_api.cmd_reset_query_pool(c->cmd, qp->pool, (uint32_t)first_query, (uint32_t)query_count);
+    unlock_state();
+    return 1;
+}
+
+SPL_VK_EXPORT int64_t spl_vk_cmd_write_timestamp(
+    int64_t cmd_handle, int64_t stage_is_bottom, int64_t pool_handle, int64_t query_index
+) {
+    if (cmd_handle <= 0 || pool_handle <= 0 || query_index < 0) return 0;
+    lock_state();
+    if (!timestamp_queries_supported_locked()) {
+        unlock_state();
+        return 0;
+    }
+    CommandEntry *c = find_command_locked(cmd_handle);
+    QueryPoolEntry *qp = find_query_pool_locked(pool_handle);
+    if (!c || !qp || c->ended || (uint64_t)query_index >= qp->query_count) {
+        unlock_state();
+        return 0;
+    }
+    VkFlags stage = stage_is_bottom ? VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+    g_vk.dev_api.cmd_write_timestamp(c->cmd, stage, qp->pool, (uint32_t)query_index);
+    unlock_state();
+    return 1;
+}
+
+SPL_VK_EXPORT int64_t spl_vk_read_timestamp_tick(int64_t pool_handle, int64_t query_index) {
+    if (pool_handle <= 0 || query_index < 0) return -1;
+    lock_state();
+    if (!timestamp_queries_supported_locked()) {
+        unlock_state();
+        return -1;
+    }
+    QueryPoolEntry *qp = find_query_pool_locked(pool_handle);
+    if (!qp || (uint64_t)query_index >= qp->query_count) {
+        unlock_state();
+        return -1;
+    }
+    VkDevice dev = g_vk.device;
+    VkQueryPool pool = qp->pool;
+    PFN_vkGetQueryPoolResults get_fn = g_vk.dev_api.get_query_pool_results;
+    unlock_state();
+
+    uint64_t tick = 0;
+    VkResult res = get_fn(
+        dev, pool, (uint32_t)query_index, 1u,
+        sizeof(uint64_t), &tick, (VkDeviceSize)sizeof(uint64_t),
+        VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+    if (res != VK_SUCCESS) return -1;
+    return (int64_t)(tick & 0x7FFFFFFFFFFFFFFFULL);
 }
