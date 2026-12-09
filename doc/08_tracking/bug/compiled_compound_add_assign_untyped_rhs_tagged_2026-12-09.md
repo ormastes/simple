@@ -1,6 +1,8 @@
 # Compiled lanes: `i += k` with an untyped `k` adds the tagged word
 
 Status: FIXED 2026-12-09, P1 (db row `BUG-COMPILED-COMPOUND-ADD-ASSIGN-UNTYPED-RHS-TAGGED-20261209`).
+The same desugar fix also landed upstream in `e9065b77679` (inline predicate);
+this branch replaces it with the shared `numeric_op_any_right_is_any`.
 Found 2026-12-09 by the index-source probe for
 `llvm_array_get_untyped_index_tagged_into_rt_at_2026-12-09.md`.
 

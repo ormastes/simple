@@ -33,6 +33,21 @@ fn main():
 3. With a trait declaring `get` in the module, an erased ARRAY receiver
    takes the trait vtable call instead of `rt_get`.
 
+4. With a trait declaring `get -> i64` in the module, an untyped receiver
+   holding a class whose own `get` returns another type (`-> text`,
+   `-> f64`) still takes the vtable call and crashes (JIT vtable error,
+   native SIGBUS/SIGSEGV), as before the get fix: HIR types the call with
+   the trait's return type, so that owner is left out of the dispatch
+   chain rather than have its result reinterpreted (Fable probe `p2c`).
+
+5. The erased-receiver dispatch tests each owner with its own
+   `rt_struct_check_type` call, so every MISS (an untyped array `.get`) pays
+   one runtime call per owner in the unit, closure-only owners included:
+   linear, see the cost table in
+   `erased_receiver_class_get_routed_to_rt_get_2026-12-09.md`. Bounding it
+   needs a one-read `rt_struct_type_id` entry, which waits on an owner
+   decision under the rt dual-implementation ratchet.
+
 Fix direction: decide in MIR from HIR types, as for `get`; extend the owner
 chain to every builtin-collection method name a user type also declares,
 and give the trait-virtual path a builtin-collection fallback.

@@ -47,6 +47,14 @@ bare name, so every native type test missed. This also broke the existing
 `match v: case Bag(..)` on an erased value (natives answered the `_` arm).
 `qualify_native_struct_layouts` now qualifies the tested id the same way.
 
+LLVM needed a third: it typed the allocation only once
+`rt_struct_check_type` was declared in the module, and that i8-returning
+runtime function is declared on its first call, so a class allocated in a
+function compiled before the first type test stayed untyped (`erased(make(),
+3)` answered 3; Fable probe `p6`). `codegen/llvm/functions/objects.rs` now also
+accepts `rt_struct_alloc_typed`, which is pre-declared before any body
+whenever the module references a type test.
+
 ## Limits
 
 - The allocation is typed (`rt_struct_alloc_typed`) only in a module that
@@ -59,9 +67,20 @@ bare name, so every native type test missed. This also broke the existing
   a class's own `contains` through an untyped receiver answers false on the
   JIT, true on the interpreter). Extending the chain needs each builtin's
   result representation fixed in MIR first.
-- Each tested owner costs one registry lookup (read lock + hash probe) per
-  call on an erased receiver, and typed allocation registers every struct
-  allocated in such a module.
+- **Miss-path cost is linear in the owners (open).** Each owner is one
+  `rt_struct_check_type` call (read lock + hash probe) on every erased call
+  that misses, e.g. every `.get` on an untyped array. Owners are every class
+  of the unit declaring the method, including ones only reachable through an
+  imported module's closure (12 `*Table.get` owners for one
+  `use std.db.dbfs_engine.schema.{InodeKey}`). Fable review of 92b000ef279,
+  10M untyped array `.get`, native Cranelift: 8 owners 0.10 -> 0.20 s,
+  32 owners 0.26 -> 0.60 s. The bounded form reads the id once
+  (`rt_struct_type_id`) and compares inline; it needs a new runtime entry,
+  which the rt dual-implementation ratchet rejects as C-only, so it waits on
+  an owner decision (designed-C-only row, or a Rust lane). Typed allocation
+  also registers every struct allocated in such a module.
 
 Regression tests: `mir/lower/tests/erased_receiver_owner_dispatch.rs`,
-`test/01_unit/compiler/erased_receiver_method_dispatch_spec.spl`.
+`tests/seed_jit_untyped_assign_class_get.rs`,
+`test/01_unit/bugs/untyped_assign_class_get_spec.spl`,
+`test/01_unit/bugs/untyped_assign_class_get_repro_spec.spl`.

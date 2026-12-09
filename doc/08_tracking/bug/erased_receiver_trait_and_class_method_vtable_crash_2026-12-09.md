@@ -37,15 +37,29 @@ receiver guard reports a missing vtable.
 ## Fix
 
 `mir/lower/lowering_expr_method.rs`: on that path (no static receiver type,
-no declared trait dispatch), MIR first tests the receiver against each class
-or struct that declares an instance `get` of the same arity and does NOT
-implement the trait (`rt_struct_check_type`), and calls a hit directly,
-converting its declared return type to the trait signature's. Only a miss
-takes the vtable call, so `TG` still dispatches through its vtable. The
+no declared trait dispatch), MIR first tests the receiver
+(`rt_struct_check_type`) against each class or struct that declares an
+instance `get` of the same arity, does NOT implement the trait, and returns
+exactly the trait signature's return type; a hit is called directly. Only a miss takes the vtable call, so `TG` still dispatches
+through its vtable. The
 native type-id qualification described in
 `erased_receiver_class_get_routed_to_rt_get_2026-12-09.md` applies here too,
 and so do the limits listed there (an object allocated in a module with no
 type test still reaches the vtable call).
 
+## Remaining (open, tracked in `erased_receiver_collection_method_gaps_2026-12-09.md`)
+
+HIR types the erased call with the TRAIT's return type
+(`agreed_trait_method_return_type`), so a non-implementing class whose `get`
+returns another type (`-> text`, `-> f64`) cannot answer there: converting
+its result to the trait's type printed `-> text` as an integer and `-> f64`
+as 0 or its bits (Fable review of 92b000ef279, probe `p2c`). Such owners are
+left out of the chain and still reach the vtable call, i.e. the pre-fix
+crash (JIT vtable error, native SIGBUS/SIGSEGV), never a wrong value. The
+real fix needs HIR to type the call `any` when the receiver is an
+unannotated parameter rather than a trait-typed one.
+
 Regression tests: `mir/lower/tests/erased_receiver_owner_dispatch.rs`,
-`test/01_unit/compiler/erased_receiver_method_dispatch_spec.spl`.
+`tests/seed_jit_untyped_assign_class_get.rs`,
+`test/01_unit/bugs/untyped_assign_class_get_spec.spl`,
+`test/01_unit/bugs/untyped_assign_class_get_repro_spec.spl`.

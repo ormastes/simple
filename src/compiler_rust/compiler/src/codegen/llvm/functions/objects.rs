@@ -34,8 +34,14 @@ impl LlvmBackend {
         let module_ref = self.module.borrow();
         let module = module_ref.as_ref().unwrap();
         let header_size = u64::from(vtable_symbol.is_some()) * 8;
-        let alloc_call = if let (Some(name), true) = (struct_name, module.get_function("rt_struct_check_type").is_some())
-        {
+        // `rt_struct_alloc_typed` is pre-declared (all-word signature) before
+        // any body is compiled whenever the module references a struct type
+        // test (`referenced_call_names`). The i8-returning `rt_struct_check_type`
+        // is declared only on its first call, so gating on it left classes
+        // allocated in functions compiled before that call untyped.
+        let module_tests_struct_types = module.get_function("rt_struct_check_type").is_some()
+            || module.get_function("rt_struct_alloc_typed").is_some();
+        let alloc_call = if let (Some(name), true) = (struct_name, module_tests_struct_types) {
             let alloc_typed_fn_type = i8_ptr_type.fn_type(&[i64_type.into(), i64_type.into()], false);
             let alloc_typed_fn = module
                 .get_function("rt_struct_alloc_typed")

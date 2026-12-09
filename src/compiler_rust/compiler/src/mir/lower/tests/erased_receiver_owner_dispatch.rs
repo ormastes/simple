@@ -7,6 +7,7 @@
 
 use super::super::lower_to_mir;
 use crate::codegen::shared::struct_runtime_type_id;
+use crate::hir::BinOp;
 use crate::mir::function::{MirFunction, MirModule};
 use crate::mir::{MirInst, VReg};
 
@@ -109,8 +110,10 @@ fn expanded(k) -> i64:
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// (owner ids tested with `rt_struct_check_type`, direct owner calls,
-/// `rt_get` calls, vtable calls) of `func`.
+/// Shape of the erased-receiver dispatch in `func`: (owner ids tested, direct
+/// owner calls, `rt_get` calls, vtable calls). An owner id is tested either as
+/// the `rt_struct_check_type` argument or as a constant compared with the
+/// `rt_struct_type_id` read.
 fn dispatch_shape(func: &MirFunction) -> (Vec<i64>, Vec<String>, usize, usize) {
     let insts = instructions(func);
     let const_of = |reg: VReg| {
@@ -119,6 +122,15 @@ fn dispatch_shape(func: &MirFunction) -> (Vec<i64>, Vec<String>, usize, usize) {
             _ => None,
         })
     };
+    let reads: Vec<VReg> = insts
+        .iter()
+        .filter_map(|i| match i {
+            MirInst::Call {
+                dest: Some(dest), target, ..
+            } if target.name() == "rt_struct_type_id" => Some(*dest),
+            _ => None,
+        })
+        .collect();
     let mut tested = Vec::new();
     let mut direct = Vec::new();
     let mut rt_get = 0;
@@ -128,12 +140,21 @@ fn dispatch_shape(func: &MirFunction) -> (Vec<i64>, Vec<String>, usize, usize) {
             MirInst::Call { target, args, .. } if target.name() == "rt_struct_check_type" => {
                 tested.push(const_of(args[1]).expect("tested id is a constant"));
             }
+            MirInst::BinOp {
+                op: BinOp::Eq, left, right, ..
+            } if reads.contains(left) => {
+                let id = const_of(*right).expect("compared id is a constant");
+                if id != 0 {
+                    tested.push(id);
+                }
+            }
             MirInst::Call { target, .. } if target.name() == "rt_get" => rt_get += 1,
             MirInst::MethodCallStatic { func_name, .. } => direct.push(func_name.clone()),
             MirInst::MethodCallVirtual { .. } => virtual_calls += 1,
             _ => {}
         }
     }
+    assert!(reads.len() <= 1, "at most one type-id read per erased call in {}", func.name);
     (tested, direct, rt_get, virtual_calls)
 }
 
@@ -232,4 +253,47 @@ fn tp(x: Getter) -> i64:
     let (tested, direct, _, virtual_calls) = dispatch_shape(function(&mir, "tp"));
     assert!(tested.is_empty() && direct.is_empty(), "a trait-typed receiver is not erased");
     assert_eq!(virtual_calls, 1);
+}
+
+/// HIR types an erased call of a trait-declared method with the TRAIT's
+/// return type, so a non-implementing owner whose method returns another
+/// type cannot answer there: its result would be reinterpreted as the
+/// trait's (`-> text` printed as an integer, `-> f64` as its bits). Only an
+/// owner returning exactly the trait's type joins the chain.
+#[test]
+fn erased_trait_call_skips_owners_with_another_return_type() {
+    const SRC: &str = r#"
+trait Getter:
+    fn get(i: i64) -> i64
+
+class Impl:
+    base: i64
+
+impl Getter for Impl:
+    fn get(i: i64) -> i64:
+        self.base + i
+
+class NonI:
+    base: i64
+    fn get(i: i64) -> i64:
+        self.base * i
+
+class NonT:
+    name: text
+    fn get(i: i64) -> text:
+        "{self.name}{i}"
+
+class NonF:
+    n: f64
+    fn get(i: i64) -> f64:
+        self.n + 0.5
+
+fn g(b, i):
+    b.get(i)
+"#;
+    let mir = lower_lenient(SRC);
+    let (tested, direct, rt_get, virtual_calls) = dispatch_shape(function(&mir, "g"));
+    assert_eq!(tested, vec![struct_runtime_type_id("NonI")], "NonT/NonF return another type");
+    assert_eq!(direct, vec!["NonI.get".to_string()]);
+    assert_eq!((rt_get, virtual_calls), (0, 1));
 }

@@ -3174,9 +3174,22 @@ impl<'a> MirLowerer<'a> {
                             .get_implementations(&trait_name)
                             .map(|impls| impls.to_vec())
                             .unwrap_or_default();
-                        let owners = self.erased_receiver_method_owners(method, args.len(), |owner| {
-                            implementers.iter().any(|i| i == owner)
-                        });
+                        // HIR typed this call with the TRAIT's return type
+                        // (`agreed_trait_method_return_type`), so only an owner
+                        // returning exactly that type can answer here; any
+                        // other result would be reinterpreted as it. Owners
+                        // with another return type keep the vtable call.
+                        let owners: Vec<(String, i64)> = self
+                            .erased_receiver_method_owners(method, args.len(), |owner| {
+                                implementers.iter().any(|i| i == owner)
+                            })
+                            .into_iter()
+                            .filter(|(func_name, _)| {
+                                self.hir_functions_by_name
+                                    .get(func_name)
+                                    .is_some_and(|f| f.return_type == return_type)
+                            })
+                            .collect();
                         self.lower_erased_receiver_owner_chain(receiver_reg, args, &arg_regs, &owners, return_type)?
                     } else {
                         None

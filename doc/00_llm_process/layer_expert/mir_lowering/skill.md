@@ -1986,6 +1986,14 @@ iteration cannot see a wrong free at list end; hold the alias in an outer
   `mir/lower/lowering_expr_method.rs`); a miss takes the original fallback
   (`rt_get`, or the vtable call with trait implementers skipped from the
   chain). The owner result is converted to the fallback's representation.
+- **Open (cost):** one `rt_struct_check_type` per owner makes the miss path
+  linear (8 owners: 0.10 -> 0.20 s per 10M array `.get`). The bounded form
+  reads `rt_struct_type_id(recv)` once and compares inline, but a new C-only
+  `rt_*` fails the dual-implementation ratchet: owner decision pending.
+- **Trap (trait return):** HIR types the erased call with the TRAIT's return
+  type, so an owner returning another type must stay OUT of the trait chain
+  (it was reinterpreted: `-> text` printed as an integer). It still reaches
+  the vtable call (pre-fix crash) until HIR can type such a call `any`.
   Only `get` has the chain on the builtin path; other
   `is_bare_builtin_collection_method` names (`contains`, `find`, ...) on an
   erased class receiver still reach their runtime builtin.
@@ -1995,6 +2003,9 @@ iteration cannot see a wrong free at list end; hold the alias in an outer
   A tested id must be qualified the same way (done there now); before, every
   native type test missed, including `match v: case Bag(..)` on an erased
   value.
+- **Trap (LLVM):** gate typed allocation on the pre-declared
+  `rt_struct_alloc_typed`, not on `rt_struct_check_type` (i8 return, declared
+  only at its first call: earlier functions allocated untyped).
 - **Limit:** allocation is typed only in a module that contains a type test,
   so an object built in another module still misses the test.
 - Tests: `mir/lower/tests/erased_receiver_owner_dispatch.rs`,
