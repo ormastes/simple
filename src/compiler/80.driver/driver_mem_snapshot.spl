@@ -4,7 +4,7 @@
 # of the append-only sink descriptor.  Driver call sites pass scalar
 # cardinalities; no HIR aggregate is copied or formatted for diagnostics.
 
-use std.nogc_sync_mut.io_runtime.{env_get_opt, file_exists, file_write_bytes}
+use std.nogc_sync_mut.io_runtime.{env_get_opt, file_write_bytes, getpid}
 use std.common.trace.observer_contract_v1.{TraceEventV1, TraceEventKindV1}
 use std.common.trace.observer_event_codec_v1.{trace_event_encode_v1}
 
@@ -35,21 +35,35 @@ var _mem_snapshot_last_error: text = ""
 var _mem_spy_path: text = ""
 var _mem_spy_bytes: [u8] = []
 
-fn _mem_spy_edge(kind: TraceEventKindV1, span: i64, seq: i64, ordinal: i64) -> [u8]:
+fn _mem_spy_edge(kind: TraceEventKindV1, span: i64, seq: i64, ordinal: i64, pid: i64) -> [u8]:
     trace_event_encode_v1(TraceEventV1(kind: kind, flags: 0, generation: 1, module_instance: 1,
         function_id: span as u32, site_id: span as u32, context_id: 1,
         sequence: ordinal as u64, timestamp: seq as u64, span_token: 0,
-        payload0: (seq + 1) as u64, payload1: 0, payload2: 0))
+        payload0: (seq + 1) as u64, payload1: pid as u64, payload2: 0))
 
 # Encoded Spy edges for the sample at `seq`: Exit of span seq-1 (seq > 0) then
 # Entry of span seq (not for the terminal sample). Pure; 0, 96 or 192 bytes.
-fn mem_snapshot_spy_markers_v1(event: text, seq: i64) -> [u8]:
+fn mem_snapshot_spy_markers_v1(event: text, seq: i64, pid: i64) -> [u8]:
     var out: [u8] = []
     if seq > 0:
-        out = out + _mem_spy_edge(TraceEventKindV1.Exit, seq - 1, seq, 2 * seq)
+        out = out + _mem_spy_edge(TraceEventKindV1.Exit, seq - 1, seq, 2 * seq, pid)
     if event != "terminal":
-        out = out + _mem_spy_edge(TraceEventKindV1.Entry, seq, seq, 2 * seq + 1)
+        out = out + _mem_spy_edge(TraceEventKindV1.Entry, seq, seq, 2 * seq + 1, pid)
     out
+
+# Claim the trace path with the snapshot sink's own exclusive create
+# (O_EXCL | O_NOFOLLOW, component-validated) and release the handle at once;
+# the claimed empty file is then the only writer-owned name. A refused claim
+# disables Spy markers (never the snapshot) and says so on stderr.
+fn _mem_spy_claim(spy_path: text):
+    if spy_path == "":
+        return
+    val claim_fd = rt_mem_snapshot_open(spy_path)
+    if claim_fd < 0:
+        eprint "SIMPLE_SPY_TRACE_FILE not claimed (exists, unsafe path or unavailable); Spy phase markers disabled: {spy_path}"
+        return
+    val _ = rt_mem_snapshot_close(claim_fd)
+    _mem_spy_path = spy_path
 
 fn _mem_spy_flush():
     if _mem_spy_path == "":
@@ -81,7 +95,7 @@ fn _snapshot_append(
         _mem_snapshot_failed = true
         return false
     if _mem_spy_path != "":
-        _mem_spy_bytes = _mem_spy_bytes + mem_snapshot_spy_markers_v1(event, _mem_snapshot_seq)
+        _mem_spy_bytes = _mem_spy_bytes + mem_snapshot_spy_markers_v1(event, _mem_snapshot_seq, getpid())
     _mem_snapshot_seq = _mem_snapshot_seq + 1
     true
 
@@ -111,9 +125,7 @@ fn mem_snapshot_begin() -> i64:
     _mem_snapshot_failed = false
     _mem_snapshot_seq = 0
     _mem_snapshot_last_error = ""
-    _mem_spy_path = env_get_opt("SIMPLE_SPY_TRACE_FILE") ?? ""
-    if _mem_spy_path != "" and file_exists(_mem_spy_path):
-        _mem_spy_path = ""
+    _mem_spy_path = ""
     _mem_spy_bytes = []
     _mem_snapshot_fd = rt_mem_snapshot_open(path)
     if _mem_snapshot_fd < 0:
@@ -122,9 +134,12 @@ fn mem_snapshot_begin() -> i64:
         _mem_snapshot_failed = true
         _mem_snapshot_last_error = mem_snapshot_format_open_error(path, open_rc)
         return open_rc
+    _mem_spy_claim(env_get_opt("SIMPLE_SPY_TRACE_FILE") ?? "")
     if not _snapshot_append("open", "hir", -1, "", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0):
         val _ = rt_mem_snapshot_close(_mem_snapshot_fd)
         _mem_snapshot_fd = -1
+        _mem_spy_path = ""
+        _mem_spy_bytes = []
         _mem_snapshot_last_error = "SIMPLE_MEM_SNAPSHOT_FILE could not write initial open record: {path}"
         return -1
     1

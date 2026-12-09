@@ -4,7 +4,8 @@
 # lines, one per record) to timed spans of a raw-edge trace. The join key is the
 # snapshot `seq`: an Entry event payload0 carries (begin seq + 1) and the
 # matching Exit event payload0 carries (end seq + 1); payload0 == 0 means the
-# edge has no marker. Snapshots are filtered by run id (`--run`, or the single
+# edge has no marker. payload1 of both edges carries the producing pid, which
+# must equal the pid of the joined snapshot sample. Snapshots are filtered by run id (`--run`, or the single
 # run id present in the file).
 #
 # A retained delta is printed only when the span is complete. Any of: producer
@@ -106,6 +107,7 @@ struct _SpyOpenEdge:
     function_id: u32
     context_id: u64
     marker: u64
+    pid: u64
 
 fn _spy_mem_sample_at(samples: [SpyMemSampleV1], seq: i64) -> i64:
     var i = 0
@@ -135,7 +137,7 @@ fn _spy_mem_unjoined_span(module: u64, function_id: u32, reasons: [text]) -> Spy
     SpyMemSpanV1(module: module, function_id: function_id, begin_seq: -1, end_seq: -1,
         baseline: -1, peak: -1, end_live: -1, owner: "-", reasons: reasons)
 
-fn _spy_mem_build_span(module: u64, function_id: u32, begin_marker: u64, end_marker: u64,
+fn _spy_mem_build_span(module: u64, function_id: u32, begin_marker: u64, begin_pid: u64, end_marker: u64, end_pid: u64,
         samples: [SpyMemSampleV1], base: [text]) -> SpyMemSpanV1:
     var span = _spy_mem_unjoined_span(module, function_id, base)
     if begin_marker == 0u64 or end_marker == 0u64:
@@ -152,6 +154,18 @@ fn _spy_mem_build_span(module: u64, function_id: u32, begin_marker: u64, end_mar
     val e = samples[ei]
     if e.seq < b.seq:
         span.reasons.push("unmatched boundary")
+        return span
+    # Trace edges carry the producing pid in payload1; a rotated snapshot paired
+    # with a stale trace must not yield numbers.
+    if (b.pid as u64) != begin_pid or (e.pid as u64) != end_pid:
+        span.reasons.push("trace/snapshot mismatch")
+        return span
+    var present = 0
+    for s in samples:
+        if s.seq >= span.begin_seq and s.seq <= span.end_seq:
+            present = present + 1
+    if present != span.end_seq - span.begin_seq + 1:
+        span.reasons.push("lost record")
         return span
     span.baseline = b.live
     span.end_live = e.live
@@ -179,6 +193,8 @@ pub fn spy_mem_spans_v1(bytes: [u8], snap: SpyMemSnapshotV1, run_id: text) -> [S
     if snap.present and snap.samples.len() > 0 and snap.terminal_outcome != "hir-complete":
         base.push("child terminated (no clean terminal record)")
     val samples = _spy_mem_filter_run(snap.samples, run_id)
+    if run_id != "" and samples.len() == 0 and snap.samples.len() > 0:
+        base.push("unknown run id")
     if _spy_mem_ambiguous_run(samples):
         base.push("ambiguous run id (use --run)")
     val width = TRACE_OBSERVER_EVENT_BYTES_V1
@@ -199,7 +215,7 @@ pub fn spy_mem_spans_v1(bytes: [u8], snap: SpyMemSnapshotV1, run_id: text) -> [S
     for ev in events:
         if ev.kind == TraceEventKindV1.Entry:
             open.push(_SpyOpenEdge(module: ev.module_instance, generation: ev.generation,
-                function_id: ev.function_id, context_id: ev.context_id, marker: ev.payload0))
+                function_id: ev.function_id, context_id: ev.context_id, marker: ev.payload0, pid: ev.payload1))
         elif ev.kind == TraceEventKindV1.Exit:
             var found = -1
             var i = open.len() - 1
@@ -221,7 +237,7 @@ pub fn spy_mem_spans_v1(bytes: [u8], snap: SpyMemSnapshotV1, run_id: text) -> [S
                         rest.push(open[j])
                     j = j + 1
                 open = rest
-                spans.push(_spy_mem_build_span(o.module, o.function_id, o.marker, ev.payload0, samples, base))
+                spans.push(_spy_mem_build_span(o.module, o.function_id, o.marker, o.pid, ev.payload0, ev.payload1, samples, base))
     for o in open:
         var reasons = base
         reasons.push("unmatched boundary")
