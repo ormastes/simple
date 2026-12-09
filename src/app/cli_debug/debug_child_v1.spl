@@ -5,7 +5,7 @@
 # Windows: the owned Job-object redirected spawn (exact argv, absolute image). POSIX: a
 # /bin/sh wrapper that only redirects and then exec's the program, so the pid IS the
 # program and process_wait yields its real exit status (128+N for a signal death).
-use std.io_runtime.{host_os, file_exists, file_size, file_read_bytes_at}
+use std.io_runtime.{host_os, file_exists, file_size, file_read_bytes_at, process_run}
 use std.nogc_sync_mut.io.process_ops.{process_spawn_redirected, process_spawn_async, process_wait, process_kill}
 
 pub struct DebugChildV1:
@@ -19,6 +19,10 @@ pub struct DebugChildV1:
 
 val CAPTURE_LIMIT_BYTES: i64 = 67108864
 
+fn posix_program_runnable(prog: text) -> bool:
+    val script = "case \"$1\" in */*) [ -f \"$1\" ] && [ -x \"$1\" ]; exit $?;; esac; p=$PATH; [ -z \"$p\" ] && p=/usr/bin:/bin; IFS=:; for d in $p; do [ -z \"$d\" ] && d=.; if [ -f \"$d/$1\" ] && [ -x \"$d/$1\" ]; then exit 0; fi; done; exit 1"
+    process_run("/bin/sh", ["-c", script, "_", prog]).2 == 0
+
 pub fn debug_child_spawn_v1(argv: [text], out_path: text, err_path: text) -> Result<DebugChildV1, text>:
     if argv.len() == 0 or argv[0] == "":
         return Err("launch has no program")
@@ -27,7 +31,9 @@ pub fn debug_child_spawn_v1(argv: [text], out_path: text, err_path: text) -> Res
     if host_os() == "windows":
         token = process_spawn_redirected(argv[0], argv[1:], out_path.replace("\\", "/"), err_path.replace("\\", "/"), 86400000, CAPTURE_LIMIT_BYTES)
     else:
-        var sh: [text] = ["-c", "o=$1; e=$2; shift 2; exec \"$@\" >\"$o\" 2>\"$e\"", "_", out_path, err_path] + argv
+        if not posix_program_runnable(argv[0]):
+            return Err("cannot start program '{argv[0]}'")
+        var sh: [text] = ["-c", "o=$1; e=$2; shift 2; exec \"$@\" </dev/null >\"$o\" 2>\"$e\"", "_", out_path, err_path] + argv
         token = process_spawn_async("/bin/sh", sh)
     if token <= 0:
         return Err("cannot start program '{argv[0]}'")
