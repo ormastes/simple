@@ -44,11 +44,21 @@ consumes it.
   (an all-voided bill, a zero-price item); a negative amount is refused.
 - **Upgrade**: `gl_setup` folds a pre-WP-16 `gl_lines` table into the
   journal once, keeping `posted_by` in `gl_entry_meta`.
+- **Posting dates**: `gl_post_at` / `gl_reverse_at` and `gl_post_pair` (once
+  `gl_setup` has run) record the posting epoch — the same `posted_at_epoch`
+  seconds the period lock compares — in the insert-only `gl_posting_dates`
+  sidecar (the shared `journal` DDL is untouched). `gl_account_balance_as_of`
+  folds only lines dated <= the as-of epoch and reports undated lines
+  separately instead of guessing their period. `gl_post` / `gl_reverse` stay
+  undated, and every pre-existing read is unchanged.
 
 ## RBAC (reuse, not a new grant)
 
 `gl_post` / `gl_reverse` REUSE the existing `finance` role via the LOCAL
-`gl_role_allows` gate for the `gl.journal.post` action. The frozen
+`gl_role_allows` gate for the `gl.journal.post` action. The read-only
+`gl.journal.read` action (finance, admin) gates the session-checked as-of
+balance `gl_account_balance_as_of_read`, so a report does not need the
+posting grant. The frozen
 `role_allows` table is NOT edited. The frozen session -> rbac -> validation
 -> idempotency -> effects SEQUENCE is preserved. Audit hashing goes only
 through `records.audit_append`.
@@ -79,6 +89,7 @@ val GL_JOURNAL_COLUMNS = "id, tenant_id, order_id, account, side, amount_cents"
 
 val GL_META_COLUMNS = "id, tenant_id, entry_id, posted_by, reverses"
 val GL_LEGACY_COLUMNS = "id, tenant_id, entry_id, account, debit_cents, credit_cents, posted_by"
+val GL_DATE_COLUMNS = "id, tenant_id, order_id, first_line, line_count, posted_at_epoch"
 
 # gl_setup creates the single journal table (DDL byte-identical to goods_sale's
 # `sale_004_journal`, so either setup order yields the same table) and the
@@ -90,6 +101,8 @@ fn gl_setup(store: EnterpriseStore) -> bool:
         "CREATE TABLE IF NOT EXISTS journal (id INTEGER PRIMARY KEY, tenant_id TEXT, order_id TEXT, account TEXT, side TEXT, amount_cents TEXT)")
     ok = ok and store_migrate(store, "gl_003_entry_meta",
         "CREATE TABLE IF NOT EXISTS gl_entry_meta (id INTEGER PRIMARY KEY, tenant_id TEXT, entry_id TEXT, posted_by TEXT, reverses TEXT)")
+    ok = ok and store_migrate(store, "gl_005_posting_dates",
+        "CREATE TABLE IF NOT EXISTS gl_posting_dates (id INTEGER PRIMARY KEY, tenant_id TEXT, order_id TEXT, first_line TEXT, line_count TEXT, posted_at_epoch TEXT)")
     ok and gl_fold_legacy_lines(store)
 
 # gl_record_meta appends the author (and reversal link) of a manual entry.
@@ -214,7 +227,7 @@ fn gl_role_allows(role: text, action: text) -> bool:
     if role == "admin":
         return true
     if role == "finance":
-        return action == "gl.journal.post"
+        return action == "gl.journal.post" or action == "gl.journal.read"
     false
 
 # =============================================================================
@@ -308,6 +321,78 @@ fn gl_account_balance(store: EnterpriseStore, session: SessionContext, tenant: T
         return 0
     gl_account_balance_of(store, session.tenant_id, account)
 
+# Balance of one account as of a posting date. `balance_cents` folds only the
+# lines whose posting epoch is <= `as_of_epoch`; a line posted with no date
+# (an undated `gl_post`, or a pre-dating journal row) is never guessed into or
+# out of the window — it is counted in `undated_lines` and left out of the
+# balance, so a caller can refuse a report that would depend on it.
+# `ok` is false only for a denied session-checked read.
+struct GlBalanceAsOf:
+    ok: bool
+    balance_cents: i64
+    undated_lines: i64
+
+# gl_line_epoch returns the posting epoch of the `index`-th journal line of
+# (tenant, order_id) from the posting-date rows, or 0 when the line is undated.
+fn gl_line_epoch(dates: [SqliteRow], tenant_id: text, order_id: text, index: i64) -> i64:
+    for row in dates:
+        if sqlite_row_get(row, "tenant_id") == tenant_id and sqlite_row_get(row, "order_id") == order_id:
+            val first = int(sqlite_row_get(row, "first_line"))
+            val count = int(sqlite_row_get(row, "line_count"))
+            if index >= first and index < first + count:
+                return int(sqlite_row_get(row, "posted_at_epoch"))
+    0
+
+# gl_entry_epoch returns the posting epoch of entry `entry_id` (its first
+# line's date), or 0 when the entry is undated or absent.
+fn gl_entry_epoch(store: EnterpriseStore, tenant_id: text, entry_id: text) -> i64:
+    gl_line_epoch(store_rows(store, "gl_posting_dates", GL_DATE_COLUMNS), tenant_id, entry_id, 0)
+
+# gl_account_balance_as_of folds one account under one tenant up to and
+# including `as_of_epoch` (posting epochs are the same `posted_at_epoch`
+# seconds the period lock uses). Unchecked read, like gl_account_balance_of.
+fn gl_account_balance_as_of(store: EnterpriseStore, tenant_id: text, account: text, as_of_epoch: i64) -> GlBalanceAsOf:
+    val dates = store_rows(store, "gl_posting_dates", GL_DATE_COLUMNS)
+    # Per-order line ordinal: the date rows address lines by their position
+    # under (tenant, order_id) in posting order.
+    var orders: [text] = []
+    var counts: [i64] = []
+    var bal: i64 = 0
+    var undated: i64 = 0
+    for row in store_rows(store, "journal", GL_JOURNAL_COLUMNS):
+        if sqlite_row_get(row, "tenant_id") != tenant_id:
+            continue
+        val order_id = sqlite_row_get(row, "order_id")
+        var k = 0
+        var found = false
+        while k < orders.len() and not found:
+            if orders[k] == order_id:
+                found = true
+            else:
+                k = k + 1
+        if not found:
+            orders.push(order_id)
+            counts.push(0)
+        val index = counts[k]
+        counts[k] = index + 1
+        if sqlite_row_get(row, "account") != account:
+            continue
+        val epoch = gl_line_epoch(dates, tenant_id, order_id, index)
+        if epoch <= 0:
+            undated = undated + 1
+        elif epoch <= as_of_epoch:
+            bal = bal + gl_row_debit(row) - gl_row_credit(row)
+    GlBalanceAsOf(ok: true, balance_cents: bal, undated_lines: undated)
+
+# gl_account_balance_as_of_read is the session-checked as-of read. It needs
+# only the read-only `gl.journal.read` action (finance, admin), not
+# `gl.journal.post`, so a report can be produced by a role that may view the
+# ledger without being able to post to it.
+fn gl_account_balance_as_of_read(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, account: text, as_of_epoch: i64) -> GlBalanceAsOf:
+    if not session_valid(session, tenant, who) or not gl_role_allows(who.role, "gl.journal.read"):
+        return GlBalanceAsOf(ok: false, balance_cents: 0, undated_lines: 0)
+    gl_account_balance_as_of(store, session.tenant_id, account, as_of_epoch)
+
 struct GlTrialBalance:
     debit_total: i64
     credit_total: i64
@@ -343,6 +428,22 @@ fn gl_append_lines(store: EnterpriseStore, tenant_id: text, entry_id: text, line
             return false
     true
 
+# gl_append_lines_at appends lines and, when `posted_at_epoch > 0`, records
+# their posting date in the insert-only `gl_posting_dates` sidecar: the lines
+# occupy positions [first_line, first_line + line_count) among the journal
+# lines of (tenant, entry_id). The journal table itself is unchanged (its DDL
+# is shared with goods_sale's `sale_004_journal`), so no column migration is
+# needed on either backend. `posted_at_epoch == 0` is the undated legacy path.
+fn gl_append_lines_at(store: EnterpriseStore, tenant_id: text, entry_id: text, lines: [GlLine], posted_at_epoch: i64) -> bool:
+    val first = gl_entry_lines_of(store, tenant_id, entry_id).len()
+    if not gl_append_lines(store, tenant_id, entry_id, lines):
+        return false
+    if posted_at_epoch <= 0:
+        return true
+    store_insert_row(store,
+        "INSERT INTO gl_posting_dates (tenant_id, order_id, first_line, line_count, posted_at_epoch) VALUES (?, ?, ?, ?, ?)",
+        [tenant_id, entry_id, "{first}", "{lines.len()}", "{posted_at_epoch}"])
+
 # gl_entry_reversed reports whether some posted entry already reverses
 # `original_id` for the tenant.
 fn gl_entry_reversed(store: EnterpriseStore, tenant_id: text, original_id: text) -> bool:
@@ -369,7 +470,12 @@ fn gl_post_pair(store: EnterpriseStore, tenant_id: text, ref_id: text, debit_acc
         GlLine(account: credit_account, debit_cents: 0, credit_cents: amount_cents)]
     if not gl_entry_balanced(lines):
         return false
-    gl_append_lines(store, tenant_id, ref_id, lines)
+    # Verticals that never ran gl_setup (goods_sale, restaurant, procurement
+    # set up only the shared journal) have no posting-date table: their pairs
+    # stay undated — reported as `undated_lines` by the as-of read, never
+    # guessed — instead of failing a posting that used to succeed.
+    val dated = if store_migration_applied(store, "gl_005_posting_dates"): posted_at_epoch else: 0
+    gl_append_lines_at(store, tenant_id, ref_id, lines, dated)
 
 # gl_post_entry is the shared body of gl_post and gl_reverse. Frozen sequence
 # session -> rbac -> validation -> idempotency -> effects. An entry that is
@@ -377,17 +483,32 @@ fn gl_post_pair(store: EnterpriseStore, tenant_id: text, ref_id: text, debit_acc
 # is written. Inside the UoW (so the read and the write are one unit): an entry
 # id already present is denied (append-only), and so is a second reversal of
 # the same original. A replayed idempotency key returns the recorded result.
-fn gl_post_entry(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, entry_id: text, lines: [GlLine], reverses: text) -> CommandResult:
+# `posted_at_epoch` 0 = undated (the gl_post / gl_reverse behaviour); a dated
+# entry (> 0) must fall after the tenant's latest closed period, the same
+# rule gl_post_pair applies, so a closed month's as-of balance cannot move.
+# It is denied `invalid-transition`, as finance's fin_post_journal_guarded
+# denies a posting into a closed period.
+fn gl_post_entry(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, entry_id: text, lines: [GlLine], reverses: text, posted_at_epoch: i64) -> CommandResult:
     if not session_valid(session, tenant, who):
         return denied("invalid-session", entry_id)
     if not gl_role_allows(who.role, "gl.journal.post"):
         return denied("forbidden", entry_id)
-    if entry_id == "":
+    if entry_id == "" or posted_at_epoch < 0:
         return denied("invalid-record", entry_id)
     if not gl_entry_balanced(lines):
         return denied("invalid-record", entry_id)
+    # Replay first: the period check below is state-dependent (a close after
+    # the original post must not turn its replay into a denial).
     if idempotency_seen(store, tenant.tenant_id, envelope.idempotency_key):
         return CommandResult(ok: true, reason: "duplicate-key", detail: idempotency_result(store, tenant.tenant_id, envelope.idempotency_key))
+    if posted_at_epoch > 0 and posted_at_epoch <= period_latest_close(store, tenant.tenant_id):
+        return denied("invalid-transition", entry_id + ":period-closed")
+    # A dated reversal may not precede the entry it reverses: a Nov-15
+    # reversal of a Dec-5 entry would make November's as-of balance carry
+    # the negation of a December posting. An original with no date (0) has
+    # nothing to compare against and is not refused here.
+    if reverses != "" and posted_at_epoch > 0 and posted_at_epoch < gl_entry_epoch(store, tenant.tenant_id, reverses):
+        return denied("invalid-record", entry_id + ":reversal-before-original")
     val detail = entry_id + ":{lines.len()}"
     uow_begin(store)
     if gl_entry_lines_of(store, tenant.tenant_id, entry_id).len() > 0:
@@ -396,7 +517,7 @@ fn gl_post_entry(store: EnterpriseStore, session: SessionContext, tenant: Tenant
     if reverses != "" and gl_entry_reversed(store, tenant.tenant_id, reverses):
         uow_rollback(store)
         return denied("invalid-record", entry_id)
-    if not gl_append_lines(store, tenant.tenant_id, entry_id, lines) or
+    if not gl_append_lines_at(store, tenant.tenant_id, entry_id, lines, posted_at_epoch) or
             not gl_record_meta(store, tenant.tenant_id, entry_id, who.actor_id, reverses):
         uow_rollback(store)
         return denied("store-error", detail)
@@ -408,23 +529,47 @@ fn gl_post_entry(store: EnterpriseStore, session: SessionContext, tenant: Tenant
 
 # gl_post records a balanced manual journal entry under the session's tenant.
 fn gl_post(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, entry_id: text, lines: [GlLine]) -> CommandResult:
-    gl_post_entry(store, session, tenant, who, envelope, entry_id, lines, "")
+    gl_post_entry(store, session, tenant, who, envelope, entry_id, lines, "", 0)
+
+# gl_post_at is gl_post with an explicit posting date (`posted_at_epoch` > 0,
+# the period-lock epoch convention), read back by gl_account_balance_as_of.
+fn gl_post_at(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, entry_id: text, lines: [GlLine], posted_at_epoch: i64) -> CommandResult:
+    if posted_at_epoch <= 0:
+        return denied("invalid-record", entry_id)
+    gl_post_entry(store, session, tenant, who, envelope, entry_id, lines, "", posted_at_epoch)
 
 # gl_reverse posts `reversal_id` as the mirror of `original_id` (every debit
 # becomes a credit of the same amount and vice versa). The original stays in
 # the journal; together they net to zero. Denied `invalid-record` when the
 # original has no lines (nothing to reverse) or was already reversed.
+# The reversal is UNDATED even when the original is dated: its lines count in
+# `undated_lines` and stay out of every as-of balance (never guessed), so the
+# original keeps contributing to as-of reads after its date; use
+# gl_reverse_at to date the reversal into a period.
 fn gl_reverse(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, reversal_id: text, original_id: text) -> CommandResult:
+    gl_reverse_entry(store, session, tenant, who, envelope, reversal_id, original_id, 0)
+
+# gl_reverse_at is gl_reverse dated at `posted_at_epoch` (> 0): the reversal
+# lands in the period it is posted in, the original keeps its own date. An
+# epoch earlier than a dated original's is denied
+# `invalid-record` (`<id>:reversal-before-original`).
+fn gl_reverse_at(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, reversal_id: text, original_id: text, posted_at_epoch: i64) -> CommandResult:
+    if posted_at_epoch <= 0:
+        return denied("invalid-record", reversal_id)
+    gl_reverse_entry(store, session, tenant, who, envelope, reversal_id, original_id, posted_at_epoch)
+
+fn gl_reverse_entry(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, reversal_id: text, original_id: text, posted_at_epoch: i64) -> CommandResult:
     var mirrored: [GlLine] = []
     if session_valid(session, tenant, who):
         for line in gl_entry_lines_of(store, session.tenant_id, original_id):
             mirrored.push(GlLine(account: line.account, debit_cents: line.credit_cents, credit_cents: line.debit_cents))
-    gl_post_entry(store, session, tenant, who, envelope, reversal_id, mirrored, original_id)
+    gl_post_entry(store, session, tenant, who, envelope, reversal_id, mirrored, original_id, posted_at_epoch)
 
 export gl_setup
 export gl_role_allows
 export GlLine, GlEntryCheck, gl_entry_check, gl_entry_check_name
 export gl_line_well_formed, gl_entry_balanced
 export gl_entry_lines_of, gl_entry_reversed, gl_account_balance_of, gl_account_balance
+export GlBalanceAsOf, gl_account_balance_as_of, gl_account_balance_as_of_read
 export GlTrialBalance, gl_trial_balance_of, gl_trial_balance
-export gl_post, gl_post_pair, gl_reverse
+export gl_post, gl_post_at, gl_post_pair, gl_reverse, gl_reverse_at

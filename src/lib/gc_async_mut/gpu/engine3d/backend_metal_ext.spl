@@ -12,8 +12,70 @@
 use std.gpu.engine3d.backend_metal.{MetalBackend3D}
 use std.gpu.engine3d.backend.{Engine3DExtended}
 use std.gpu.engine3d.bind_group3d.{BindGroupLayoutEntry3D, BindGroupEntry3D}
+use std.nogc_sync_mut.io.metal_sffi.{
+    metal_last_error,
+    metal_sffi_create_arg_layout,
+    metal_sffi_arg_layout_encoded_length,
+    metal_sffi_destroy_arg_layout,
+    metal_sffi_create_arg_buffer,
+    metal_sffi_arg_buffer_encoded_length,
+    metal_sffi_update_arg_buffer_slot,
+    metal_sffi_destroy_arg_buffer
+}
 
-val METAL_BIND_GROUP_UNSUPPORTED = "MetalBackend3D bind groups unsupported: Metal argument buffers are not implemented"
+val METAL_BIND_GROUP_UNINITIALIZED = "MetalBackend3D not initialized"
+val METAL_BIND_GROUP_NO_DEVICE = "MetalBackend3D bind groups unsupported: Metal device unavailable (native Metal runtime required)"
+
+fn _metal_find_i32_handle(ids: [i32], handles: [i64], target: i32) -> i64:
+    var i = 0
+    while i < ids.len():
+        if ids[i] == target and handles[i] > 0:
+            return handles[i]
+        i = i + 1
+    0
+
+fn _metal_resolve_entry_handle(b: MetalBackend3D, binding_type: i32, entry: BindGroupEntry3D) -> i64:
+    if binding_type >= 0 and binding_type <= 2:
+        return _metal_find_i32_handle(b.metal_buf_ids, b.metal_buf_handles, entry.buffer_id)
+    if binding_type == 3 or binding_type == 4:
+        return _metal_find_i32_handle(b.metal_tex_ids, b.metal_tex_handles, entry.texture_id)
+    if binding_type == 5 or binding_type == 6:
+        return _metal_find_i32_handle(b.metal_samp_ids, b.metal_samp_handles, entry.sampler_id)
+    0
+
+fn _metal_arg_res_type_to_binding_type(res_type: i32) -> i32:
+    # resource_types convention in MetalBackend3D argument buffers:
+    # 0=texture -> 3 (texture), 1=sampler -> 5 (sampler), 2=buffer -> 0 (uniform buffer)
+    if res_type == 0:
+        return 3
+    if res_type == 1:
+        return 5
+    if res_type == 2:
+        return 0
+    res_type
+
+fn _metal_resolve_raw_res_handle(b: MetalBackend3D, binding_type: i32, res_id: i32) -> i64:
+    if binding_type >= 0 and binding_type <= 2:
+        return _metal_find_i32_handle(b.metal_buf_ids, b.metal_buf_handles, res_id)
+    if binding_type == 3 or binding_type == 4:
+        return _metal_find_i32_handle(b.metal_tex_ids, b.metal_tex_handles, res_id)
+    if binding_type == 5 or binding_type == 6:
+        return _metal_find_i32_handle(b.metal_samp_ids, b.metal_samp_handles, res_id)
+    0
+
+fn metal_backend3d_arg_buffer_handle(b: MetalBackend3D, arg_id: i32) -> i64:
+    var i = 0
+    while i < b.arg_buf_ids.len():
+        if b.arg_buf_ids[i] == arg_id and b.arg_buf_handles[i] > 0:
+            return b.arg_buf_handles[i]
+        i = i + 1
+    0
+
+fn metal_backend3d_arg_buffer_encoded_length(b: MetalBackend3D, arg_id: i32) -> i64:
+    val h = metal_backend3d_arg_buffer_handle(b, arg_id)
+    if h <= 0:
+        return 0
+    metal_sffi_arg_buffer_encoded_length(h)
 
 # ============================================================================
 # Engine3DExtended — Metal Advanced 3D Features
@@ -64,26 +126,149 @@ impl Engine3DExtended for MetalBackend3D:
         # TODO(gpu-mesh): MTLMeshRenderPipelineDescriptor; mesh + object + fragment stages
         return
 
-    # -- Bind groups (Chrome WebGPU parity) --
-    # Metal maps a bind group to an argument buffer (MTLArgumentEncoder +
-    # MTLBuffer). The argument-buffer methods below are not implemented yet, so
-    # every bind-group call reports unsupported through last_error; the create
-    # calls return the -1 invalid handle used for the other unbuilt features.
-    # TODO(gpu-argbuf): back bind groups with Metal argument buffers (todo 610).
+    # -- Bind groups (Metal argument buffers: MTLArgumentEncoder + MTLBuffer) --
 
     me create_bind_group_layout(entries: [BindGroupLayoutEntry3D]) -> i32:
-        self.last_error = METAL_BIND_GROUP_UNSUPPORTED
-        return -1
+        if not self.initialized:
+            self.last_error = METAL_BIND_GROUP_UNINITIALIZED
+            return -1
+        if self.metal_dev_handle <= 0:
+            self.last_error = METAL_BIND_GROUP_NO_DEVICE
+            return -1
+        if entries.len() == 0:
+            self.last_error = "MetalBackend3D create_bind_group_layout: entries must be non-empty"
+            return -1
+        var types: [i32] = []
+        var bindings: [i32] = []
+        var i = 0
+        while i < entries.len():
+            val e = entries[i]
+            if e.binding < 0 or e.binding_type < 0 or e.binding_type > 6:
+                self.last_error = "MetalBackend3D create_bind_group_layout: invalid binding or binding_type"
+                return -1
+            var j = 0
+            while j < bindings.len():
+                if bindings[j] == e.binding:
+                    self.last_error = "MetalBackend3D create_bind_group_layout: duplicate binding index"
+                    return -1
+                j = j + 1
+            types.push(e.binding_type)
+            bindings.push(e.binding)
+            i = i + 1
+        val layout_handle = metal_sffi_create_arg_layout(self.metal_dev_handle, types, bindings)
+        if layout_handle <= 0:
+            val err = metal_last_error()
+            self.last_error = if err != "": err else: "MetalBackend3D create_bind_group_layout: MTLArgumentEncoder creation failed"
+            return -1
+        val lid = self.next_arg_id
+        self.next_arg_id = self.next_arg_id + 1
+        self.arg_layout_ids.push(lid)
+        self.arg_layout_handles.push(layout_handle)
+        self.arg_layout_types.push(types)
+        self.arg_layout_bindings.push(bindings)
+        self.last_error = ""
+        lid
 
     me create_bind_group(layout_id: i32, entries: [BindGroupEntry3D]) -> i32:
-        self.last_error = METAL_BIND_GROUP_UNSUPPORTED
-        return -1
+        if not self.initialized:
+            self.last_error = METAL_BIND_GROUP_UNINITIALIZED
+            return -1
+        if self.metal_dev_handle <= 0:
+            self.last_error = METAL_BIND_GROUP_NO_DEVICE
+            return -1
+        var layout_idx = -1
+        var i = 0
+        while i < self.arg_layout_ids.len():
+            if self.arg_layout_ids[i] == layout_id and self.arg_layout_handles[i] > 0:
+                layout_idx = i
+            i = i + 1
+        if layout_idx < 0:
+            self.last_error = "MetalBackend3D create_bind_group: invalid layout_id"
+            return -1
+        val layout_handle = self.arg_layout_handles[layout_idx]
+        val expected_types = self.arg_layout_types[layout_idx]
+        val expected_bindings = self.arg_layout_bindings[layout_idx]
+        if entries.len() != expected_bindings.len():
+            self.last_error = "MetalBackend3D create_bind_group: entry count does not match layout"
+            return -1
+        val ab_handle = metal_sffi_create_arg_buffer(layout_handle)
+        if ab_handle <= 0:
+            self.last_error = "MetalBackend3D create_bind_group: argument MTLBuffer allocation failed"
+            return -1
+        var k = 0
+        while k < expected_bindings.len():
+            val target_binding = expected_bindings[k]
+            val target_type = expected_types[k]
+            var matched = false
+            var res_handle: i64 = 0
+            var offset: i64 = 0
+            var m = 0
+            while m < entries.len():
+                if entries[m].binding == target_binding:
+                    res_handle = _metal_resolve_entry_handle(self, target_type, entries[m])
+                    offset = entries[m].offset as i64
+                    matched = true
+                m = m + 1
+            if not matched or res_handle <= 0 or offset < 0:
+                _ = metal_sffi_destroy_arg_buffer(ab_handle)
+                self.last_error = "MetalBackend3D create_bind_group: missing or invalid resource handle for layout binding"
+                return -1
+            if not metal_sffi_update_arg_buffer_slot(ab_handle, k as i64, target_type as i64, res_handle, offset):
+                _ = metal_sffi_destroy_arg_buffer(ab_handle)
+                val err = metal_last_error()
+                self.last_error = if err != "": err else: "MetalBackend3D create_bind_group: failed to encode argument buffer slot"
+                return -1
+            k = k + 1
+        val bg_id = self.next_arg_id
+        self.next_arg_id = self.next_arg_id + 1
+        self.arg_buf_ids.push(bg_id)
+        self.arg_buf_handles.push(ab_handle)
+        self.arg_buf_layout_ids.push(layout_id)
+        self.arg_buf_types.push(expected_types)
+        self.last_error = ""
+        bg_id
 
     me set_bind_group(slot: i32, bind_group_id: i32):
-        self.last_error = METAL_BIND_GROUP_UNSUPPORTED
+        if not self.initialized:
+            self.last_error = METAL_BIND_GROUP_UNINITIALIZED
+            return
+        if self.metal_dev_handle <= 0:
+            self.last_error = METAL_BIND_GROUP_NO_DEVICE
+            return
+        if slot < 0 or slot >= self.bound_bind_groups.len():
+            self.last_error = "MetalBackend3D set_bind_group: slot out of range"
+            return
+        if metal_backend3d_arg_buffer_handle(self, bind_group_id) <= 0:
+            self.last_error = "MetalBackend3D set_bind_group: invalid bind_group_id"
+            return
+        self.bound_bind_groups[slot] = bind_group_id
+        self.last_error = ""
 
     me destroy_bind_group(bind_group_id: i32):
-        self.last_error = METAL_BIND_GROUP_UNSUPPORTED
+        if not self.initialized:
+            self.last_error = METAL_BIND_GROUP_UNINITIALIZED
+            return
+        if self.metal_dev_handle <= 0:
+            self.last_error = METAL_BIND_GROUP_NO_DEVICE
+            return
+        var found = false
+        var i = 0
+        while i < self.arg_buf_ids.len():
+            if self.arg_buf_ids[i] == bind_group_id and self.arg_buf_handles[i] > 0:
+                _ = metal_sffi_destroy_arg_buffer(self.arg_buf_handles[i])
+                self.arg_buf_handles[i] = 0
+                self.arg_buf_ids[i] = -1
+                found = true
+            i = i + 1
+        var s = 0
+        while s < self.bound_bind_groups.len():
+            if self.bound_bind_groups[s] == bind_group_id:
+                self.bound_bind_groups[s] = -1
+            s = s + 1
+        if not found:
+            self.last_error = "MetalBackend3D destroy_bind_group: unknown bind_group_id"
+            return
+        self.last_error = ""
 
 # ============================================================================
 # MetalBackend3D — Metal 3D Hardware Extension Operations
@@ -97,27 +282,109 @@ impl MetalBackend3D:
     # binding each resource individually, enabling GPU-driven resource binding.
 
     me create_argument_buffer(resource_ids: [i32], resource_types: [i32]) -> i32:
-        # Metal: MTLArgumentEncoder encodes resources into a MTLBuffer.
-        # resource_types: 0=texture, 1=sampler, 2=buffer
-        # Returns an argument buffer ID (handle into backend resource table).
-        # TODO(gpu-argbuf): MTLArgumentEncoder + MTLBuffer layout encoding
-        return -1
+        if not self.initialized:
+            self.last_error = METAL_BIND_GROUP_UNINITIALIZED
+            return -1
+        if self.metal_dev_handle <= 0:
+            self.last_error = METAL_BIND_GROUP_NO_DEVICE
+            return -1
+        if resource_ids.len() == 0 or resource_ids.len() != resource_types.len():
+            self.last_error = "MetalBackend3D create_argument_buffer: resource_ids and resource_types must be non-empty and equal length"
+            return -1
+        var types: [i32] = []
+        var indices: [i32] = []
+        var i = 0
+        while i < resource_types.len():
+            types.push(_metal_arg_res_type_to_binding_type(resource_types[i]))
+            indices.push(i)
+            i = i + 1
+        val layout_handle = metal_sffi_create_arg_layout(self.metal_dev_handle, types, indices)
+        if layout_handle <= 0:
+            self.last_error = "MetalBackend3D create_argument_buffer: MTLArgumentEncoder creation failed"
+            return -1
+        val ab_handle = metal_sffi_create_arg_buffer(layout_handle)
+        if ab_handle <= 0:
+            _ = metal_sffi_destroy_arg_layout(layout_handle)
+            self.last_error = "MetalBackend3D create_argument_buffer: MTLBuffer allocation failed"
+            return -1
+        var k = 0
+        while k < resource_ids.len():
+            val res_h = _metal_resolve_raw_res_handle(self, types[k], resource_ids[k])
+            if res_h <= 0 or not metal_sffi_update_arg_buffer_slot(ab_handle, k as i64, types[k] as i64, res_h, 0):
+                _ = metal_sffi_destroy_arg_buffer(ab_handle)
+                _ = metal_sffi_destroy_arg_layout(layout_handle)
+                self.last_error = "MetalBackend3D create_argument_buffer: invalid resource handle"
+                return -1
+            k = k + 1
+        _ = metal_sffi_destroy_arg_layout(layout_handle)
+        val ab_id = self.next_arg_id
+        self.next_arg_id = self.next_arg_id + 1
+        self.arg_buf_ids.push(ab_id)
+        self.arg_buf_handles.push(ab_handle)
+        self.arg_buf_layout_ids.push(-1)
+        self.arg_buf_types.push(types)
+        self.last_error = ""
+        ab_id
 
     me bind_argument_buffer(arg_buffer_id: i32, stage: i32, index: i32):
-        # Metal: setBuffer(argBuffer, offset:0, index:index) on render/compute encoder.
-        # stage: 0=vertex, 1=fragment, 2=compute
-        # TODO(gpu-argbuf): MTLRenderCommandEncoder setBuffer at argument buffer slot
-        return
+        if not self.initialized:
+            self.last_error = METAL_BIND_GROUP_UNINITIALIZED
+            return
+        if self.metal_dev_handle <= 0:
+            self.last_error = METAL_BIND_GROUP_NO_DEVICE
+            return
+        if metal_backend3d_arg_buffer_handle(self, arg_buffer_id) <= 0:
+            self.last_error = "MetalBackend3D bind_argument_buffer: invalid arg_buffer_id"
+            return
+        var i = 0
+        while i < self.bound_arg_stages.len():
+            if self.bound_arg_stages[i] == stage and self.bound_arg_indices[i] == index:
+                self.bound_arg_ids[i] = arg_buffer_id
+                self.last_error = ""
+                return
+            i = i + 1
+        self.bound_arg_stages.push(stage)
+        self.bound_arg_indices.push(index)
+        self.bound_arg_ids.push(arg_buffer_id)
+        self.last_error = ""
 
     me destroy_argument_buffer(arg_buffer_id: i32):
-        # Metal: release the underlying MTLBuffer; remove from resource table.
-        # TODO(gpu-argbuf): release MTLBuffer + remove tracking entry
-        return
+        self.destroy_bind_group(arg_buffer_id)
+        var i = 0
+        while i < self.bound_arg_ids.len():
+            if self.bound_arg_ids[i] == arg_buffer_id:
+                self.bound_arg_ids[i] = -1
+            i = i + 1
 
     me update_argument_buffer(arg_buffer_id: i32, slot: i32, resource_id: i32):
-        # Metal: re-encode a single resource slot within an existing argument buffer.
-        # TODO(gpu-argbuf): MTLArgumentEncoder useResource / re-encode slot
-        return
+        if not self.initialized:
+            self.last_error = METAL_BIND_GROUP_UNINITIALIZED
+            return
+        if self.metal_dev_handle <= 0:
+            self.last_error = METAL_BIND_GROUP_NO_DEVICE
+            return
+        if slot < 0:
+            self.last_error = "MetalBackend3D update_argument_buffer: negative slot"
+            return
+        var idx = -1
+        var i = 0
+        while i < self.arg_buf_ids.len():
+            if self.arg_buf_ids[i] == arg_buffer_id and self.arg_buf_handles[i] > 0:
+                idx = i
+            i = i + 1
+        if idx < 0:
+            self.last_error = "MetalBackend3D update_argument_buffer: invalid arg_buffer_id"
+            return
+        val types = self.arg_buf_types[idx]
+        if slot >= types.len():
+            self.last_error = "MetalBackend3D update_argument_buffer: slot out of range"
+            return
+        val bt = types[slot]
+        val res_h = _metal_resolve_raw_res_handle(self, bt, resource_id)
+        if res_h <= 0 or not metal_sffi_update_arg_buffer_slot(self.arg_buf_handles[idx], slot as i64, bt as i64, res_h, 0):
+            self.last_error = "MetalBackend3D update_argument_buffer: invalid resource handle"
+            return
+        self.last_error = ""
 
     # -- Tile Shading (Apple Silicon / A11+) --
     # Tile shaders run in the tile memory stage between vertex and fragment,

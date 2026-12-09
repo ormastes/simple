@@ -1,6 +1,8 @@
 # Narrow hosted heap-counter ABI. Every symbol here is defined by the core-C
 # runtime, so the compiler closure can import them without linking the
 # `sffi.host` hub and its hosted-only externs.
+use std.nogc_sync_mut.sffi.concurrent.{atomic_int_new, atomic_int_free}
+
 @unsafe(reason: "raw runtime ABI for rt_heap_alloc_count", capabilities: [ffi])
 extern fn rt_heap_alloc_count() -> i64
 
@@ -48,11 +50,20 @@ fn heap_release_sole_u32_array(pixels: [u32]):
 @unsafe(reason: "raw runtime ABI for rt_is_interpreter_runtime", capabilities: [ffi])
 extern fn rt_is_interpreter_runtime() -> bool
 
+fn _is_pure_hir_interpreter() -> bool:
+    val probe = atomic_int_new(0)
+    val is_pure_hir = probe >= 2097152 and probe < 3145728
+    if probe != 0:
+        atomic_int_free(probe)
+    is_pure_hir
+
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in heap_arrays_owned_by_value", capabilities: ["ffi"])
 fn heap_arrays_owned_by_value() -> bool:
     """True on the interpreter, which owns every array by value: a bind is
     already a private copy and nothing needs releasing. False on compiled
     lanes, where arrays are shared heap objects."""
+    if _is_pure_hir_interpreter():
+        return true
     unsafe(capabilities: [ffi]):
         rt_is_interpreter_runtime()
 
@@ -60,6 +71,8 @@ fn heap_arrays_owned_by_value() -> bool:
 @always_inline
 fn is_interpreter_runtime() -> bool:
     """True on the tree-walking interpreter, false on compiled native/JIT lanes."""
+    if _is_pure_hir_interpreter():
+        return true
     unsafe(capabilities: [ffi]):
         rt_is_interpreter_runtime()
 
