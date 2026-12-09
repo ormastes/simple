@@ -716,11 +716,15 @@ conversions counted as fresh (`is_fresh_string_expr`), so `bang(w).len()`,
   result is a fresh string, an interned literal (shared-flagged, so
   `rt_string_free` refuses it), a `string_overwrite_locals` accumulator, or a
   call to another such function (greatest fixpoint). A parameter, global,
-  field, element, method result (`trim` may return its receiver) or
-  `rt_value_to_string` of text is never a leaf.
+  field, element, method result (some return their receiver, e.g.
+  `rt_string_trim` on empty text) or `rt_value_to_string` of text is never a
+  leaf.
 - **Lambdas** (`fresh_text_lambda_locals`): a local bound once to a lambda
   whose leaves are fresh, and only ever called. An untyped body `w + "!"`
-  qualifies when an operand is statically text (`rt_any_add` concatenates).
+  qualifies when an operand is statically text (`rt_any_add` concatenates),
+  but its `any` result is only freed as a `print` / concat piece: a bare
+  method on an `any` receiver may bind by name suffix to a linked `T.method`,
+  so only a text-typed lambda result is freed as a query receiver.
 - **Caller confirmation**: the call must lower through the plain `Call` arm
   (or the lambda's call) and its own result register is recorded in
   `fresh_text_call_regs`; a converted register is not admitted.
@@ -728,13 +732,14 @@ conversions counted as fresh (`is_fresh_string_expr`), so `bang(w).len()`,
   `rt_string_concat` interpolation piece (never an `rt_value_to_string`
   argument, which returns a string argument itself), a text `==`/`!=`
   operand, a `print` argument, and the receiver of a builtin scalar text
-  query (`len`, `contains`, ...; never a user `text.m` or UFCS function, and
-  for an `any` receiver no linked `*.method` at all, since codegen's suffix
-  scan may bind a bare method to one).
+  query (`len`, `contains`, ...; text-typed receivers only, never a user
+  `text.m` or UFCS function of that name).
 
-Not admitted yet (leaks, never a wrong free): call-argument temporaries,
-builtin/method results, `T.m` callees, a tail `if` statement, call writes to
-an accumulator, and typed/any lambda results bound by `val`. Spec:
+Not admitted yet (leaks, never a wrong free): an untyped lambda's result read
+as a receiver (`f(w).len()`, the todo's titled case), call-argument
+temporaries, builtin/method results (`trim`, `substring`, `replace`: not
+attempted), `T.m` callees, a tail `if` statement, call writes to an
+accumulator, and lambda results bound by `val`. Spec:
 `test/01_unit/compiler_core/interpreter/jit_fresh_text_call_release_spec.spl`.
 
 ## 6. Open owner decisions

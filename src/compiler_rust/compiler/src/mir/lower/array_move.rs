@@ -1593,8 +1593,9 @@ fn compute_fresh_returns(
 ///
 /// Soundness: a function is admitted only when NO result can alias a value
 /// some other holder keeps. A parameter, global, field, element, method
-/// result (`trim` may hand back its receiver) or generic conversion of a
-/// string is never a leaf, so `fn id(s: text) -> text: s` and
+/// result (some hand back their receiver: `rt_string_trim` on empty text,
+/// `rt_string_trim_start_matches` on a non-text pattern) or generic
+/// conversion of a string is never a leaf, so `fn id(s: text) -> text: s` and
 /// `fn name(o) -> text: o.name` stay out. Literals are admitted because
 /// every literal evaluation is an interned, shared-flagged string that
 /// `rt_string_free` refuses (a no-op drop, never a free).

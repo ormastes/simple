@@ -433,25 +433,15 @@ impl<'a> MirLowerer<'a> {
         );
         let lambda_call = matches!(&receiver.kind, HirExprKind::Call { func, .. }
             if matches!(&func.kind, HirExprKind::Local(idx) if self.fresh_text_lambdas.contains(idx)));
-        if receiver.ty == TypeId::STRING {
-            return scalar_result
-                && !TEXT_HASH_OWNERS
-                    .iter()
-                    .any(|owner| self.function_param_types.contains_key(&format!("{owner}.{method}")))
-                && (lambda_call || super::array_move::is_fresh_text_expr(receiver, Some(&self.borrow_summary)));
-        }
-        // An untyped lambda's result. An erased receiver's bare method may
-        // bind to any linked `T.method` (codegen's suffix scan, see
-        // `is_bare_builtin_collection_method`), so no function in the unit
-        // may be named `*.method`; the builtin query then answers a number or
-        // bool.
-        receiver.ty == TypeId::ANY
-            && (scalar_result || result_ty == TypeId::ANY)
-            && lambda_call
-            && !self
-                .function_param_types
-                .keys()
-                .any(|name| name.rsplit_once('.').is_some_and(|(_, m)| m == method))
+        // Text-typed only: a bare method on an erased (`any`) receiver may be
+        // bound by codegen's name-suffix scan to any linked `T.method`
+        // (`is_bare_builtin_collection_method`), which could keep it.
+        receiver.ty == TypeId::STRING
+            && scalar_result
+            && !TEXT_HASH_OWNERS
+                .iter()
+                .any(|owner| self.function_param_types.contains_key(&format!("{owner}.{method}")))
+            && (lambda_call || super::array_move::is_fresh_text_expr(receiver, Some(&self.borrow_summary)))
     }
 
     pub(super) fn lower_method_call_expr(
