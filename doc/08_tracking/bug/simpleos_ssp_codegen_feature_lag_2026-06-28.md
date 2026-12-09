@@ -141,3 +141,10 @@ policy and QEMU guest evidence.
 - **Why status stays `OPEN (P2)`:**
   - Cranelift 0.116 (`src/compiler_rust/compiler/src/codegen/cranelift_sffi.rs`) has no stack-smashing protector setting or frame-slot canary placement (only `enable_probestack`), so Cranelift SSP codegen under `src/compiler/**` remains unimplemented and cannot be added cleanly in pure-Simple alone.
   - QEMU guest execution of `test/03_system/os/qemu/os/harden/pie_ssp_relro_preset_spec.spl` remains blocked on this ARM64 host (`clang`, `ld.lld`, `qemu-system-x86_64` absent; `examples/09_embedded/simple_os/arch/x86_64/harden_probe_entry.spl:51` still prints `[hardening] link-time PIE/RELRO/SSP UNVERIFIED`).
+
+## 2026-12-09 Wave N+6 Scope Re-verification (`work/goal-w6-p2-scanner-json-ssp-20261209`)
+
+- Re-verified disjoint `src/app/compile/native.spl` and LLVM SSP policy specs (`--mode=interpreter`):
+  - `test/01_unit/app/compile/native_hardening_spec.spl`: **7/7 PASS**
+  - `test/01_unit/compiler/backend/simpleos_ssp_codegen_spec.spl`: **5/5 PASS**
+- Host cross-toolchain check confirms `clang`, `ld.lld`, and `qemu-system-x86_64` remain absent on this aarch64 Linux host, and `src/compiler_rust/compiler/` is owned by a sibling Wave N+6 lane; kept `open`.
