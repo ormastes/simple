@@ -15,9 +15,11 @@ Run this spec with `bin/simple run`; every scenario must pass.
 
 ## Compatibility and limitations
 
-Tempo values are integer BPM; invalid maps (no change at tick 0, unsorted
-changes, non-positive bpm/ppq/rate, negative tick) map to -1. The MIDI parser
-returns `Err` on truncated or malformed input. Timecode conversion is owned
+Tempo is microseconds per quarter (MIDI-native), built exactly from integer
+or rational BPM. Invalid maps (no change at tick 0, unsorted changes,
+non-positive tempo/ppq/rate, negative tick) and i64 overflow are `Err`; several
+changes on one tick: the last wins. The MIDI parser reads wire short messages
+(not SMF tracks) and returns `Err` on truncated or malformed input. Timecode conversion is owned
 by `std.common.media.timecode` and is not duplicated here.
 
 ## Verification guidance and troubleshooting
@@ -30,32 +32,32 @@ floating-point seconds; it must keep integer/rational sample positions.
 
 use std.spec.step
 use std.spec.{describe, it, expect}
-use std.common.media.tempo_map.{TempoChange, tempo_tick_to_sample}
-use std.common.media.midi.{MidiEvent, midi_parse_short_messages}
+use std.common.media.tempo_map.{TempoChange, tempo_change_bpm, tempo_change_bpm_ratio, tempo_change_uspq, tempo_tick_to_sample}
+use std.common.media.midi.{MidiKind, MidiEvent, midi_parse_short_messages}
 
 describe "music session tempo map":
     it "starts tick 480 at sample 24000 at 120 BPM":
         # @req REQ-WP23-010
         # @capture(statistics): sample index of tick 480 at 120 BPM, 480 PPQ, 48 kHz
         step("Map tick 480 through a single 120 BPM segment")
-        val changes = [TempoChange(at_tick: 0, bpm: 120)]
+        val changes = [tempo_change_bpm(0, 120)]
         # oracle: samples/tick = 48000 * 60 / (120 * 480) = 50; 480 * 50 = 24000
-        expect(tempo_tick_to_sample(changes, 480, 48000, 480)).to_equal(24000)
+        expect(tempo_tick_to_sample(changes, 480, 48000, 480).unwrap()).to_equal(24000)
 
     it "maps ticks after a bar-2 change to 90 BPM without drift over 10 minutes":
         # @req REQ-WP23-011
         # @capture(statistics): sample indices around and 10 minutes after a 120->90 BPM change
         step("Change tempo to 90 BPM at bar 2 (tick 1920 in 4/4)")
-        val changes = [TempoChange(at_tick: 0, bpm: 120), TempoChange(at_tick: 1920, bpm: 90)]
+        val changes = [tempo_change_bpm(0, 120), tempo_change_bpm(1920, 90)]
         step("Read samples at the change, 3 ticks after, and 10 minutes after")
         # oracle: bar 2 start = 1920 ticks * 50 = 96000
-        expect(tempo_tick_to_sample(changes, 480, 48000, 1920)).to_equal(96000)
+        expect(tempo_tick_to_sample(changes, 480, 48000, 1920).unwrap()).to_equal(96000)
         # oracle: 90 BPM -> 48000*60/(90*480) = 200/3 samples/tick; 3 ticks = 200
-        expect(tempo_tick_to_sample(changes, 480, 48000, 1923)).to_equal(96200)
+        expect(tempo_tick_to_sample(changes, 480, 48000, 1923).unwrap()).to_equal(96200)
         # oracle: floor(96000 + 200/3) = 96066
-        expect(tempo_tick_to_sample(changes, 480, 48000, 1921)).to_equal(96066)
+        expect(tempo_tick_to_sample(changes, 480, 48000, 1921).unwrap()).to_equal(96066)
         # oracle: 10 min at 90 BPM = 900 beats = 432000 ticks = 600 s * 48000 = 28800000 samples
-        expect(tempo_tick_to_sample(changes, 480, 48000, 1920 + 432000)).to_equal(96000 + 28800000)
+        expect(tempo_tick_to_sample(changes, 480, 48000, 1920 + 432000).unwrap()).to_equal(96000 + 28800000)
 
 describe "music session MIDI parse":
     it "parses note on/off with running status and velocity-0 note-off":
@@ -68,14 +70,14 @@ describe "music session MIDI parse":
         val ev = r.unwrap()
         step("Read four events in order")
         expect(ev.len()).to_equal(4)  # oracle: MIDI 1.0 running status reuses status 0x90 for 2 data pairs
-        expect(ev[0].kind).to_equal("note_on")
+        expect(ev[0].kind).to_equal(MidiKind.NoteOn)
         expect(ev[0].note).to_equal(60)
         expect(ev[0].velocity).to_equal(100)
-        expect(ev[1].kind).to_equal("note_on")
+        expect(ev[1].kind).to_equal(MidiKind.NoteOn)
         expect(ev[1].note).to_equal(64)
-        expect(ev[2].kind).to_equal("note_off")  # oracle: MIDI 1.0 spec, note-on velocity 0 == note-off
+        expect(ev[2].kind).to_equal(MidiKind.NoteOff)  # oracle: MIDI 1.0 spec, note-on velocity 0 == note-off
         expect(ev[2].note).to_equal(60)
-        expect(ev[3].kind).to_equal("note_off")
+        expect(ev[3].kind).to_equal(MidiKind.NoteOff)
         expect(ev[3].note).to_equal(64)
         expect(ev[3].channel).to_equal(0)
 
@@ -84,29 +86,75 @@ describe "music session tempo map edge cases":
         # @req REQ-WP23-014
         # @capture(statistics): samples across 120 -> 90 -> 140 BPM changes at 44.1 kHz
         step("Chain three tempos at 44.1 kHz with 96 PPQ")
-        val changes = [TempoChange(at_tick: 0, bpm: 120), TempoChange(at_tick: 96, bpm: 90), TempoChange(at_tick: 192, bpm: 140)]
+        val changes = [tempo_change_bpm(0, 120), tempo_change_bpm(96, 90), tempo_change_bpm(192, 140)]
         # oracle: 96 ticks at 120 BPM = 0.5 s = 22050 samples
-        expect(tempo_tick_to_sample(changes, 96, 44100, 96)).to_equal(22050)
+        expect(tempo_tick_to_sample(changes, 96, 44100, 96).unwrap()).to_equal(22050)
         # oracle: + 96 ticks at 90 BPM = 2/3 s = 29400 samples -> 51450
-        expect(tempo_tick_to_sample(changes, 96, 44100, 192)).to_equal(51450)
+        expect(tempo_tick_to_sample(changes, 96, 44100, 192).unwrap()).to_equal(51450)
         # oracle: + 1 tick at 140 BPM = 44100*60/(140*96) = 196.875 -> floor 51646
-        expect(tempo_tick_to_sample(changes, 96, 44100, 193)).to_equal(51646)
+        expect(tempo_tick_to_sample(changes, 96, 44100, 193).unwrap()).to_equal(51646)
         # oracle: + 8 ticks at 140 BPM = 1575 exactly (fractions add, not floors) -> 53025
-        expect(tempo_tick_to_sample(changes, 96, 44100, 200)).to_equal(53025)
+        expect(tempo_tick_to_sample(changes, 96, 44100, 200).unwrap()).to_equal(53025)
         step("A tick before the last change ignores later changes")
-        expect(tempo_tick_to_sample(changes, 96, 44100, 0)).to_equal(0)
+        expect(tempo_tick_to_sample(changes, 96, 44100, 0).unwrap()).to_equal(0)
 
-    it "rejects maps it cannot place exactly with -1":
+    it "rejects maps it cannot place exactly with an error":
         # @req REQ-WP23-015
-        # @capture(statistics): invalid tempo maps return the -1 sentinel
+        # @capture(statistics): invalid tempo maps return Err
         step("Feed an empty map, an unanchored map, an unsorted map and bad rates")
         val empty: [TempoChange] = []
-        expect(tempo_tick_to_sample(empty, 480, 48000, 10)).to_equal(-1)
-        expect(tempo_tick_to_sample([TempoChange(at_tick: 5, bpm: 120)], 480, 48000, 10)).to_equal(-1)
-        expect(tempo_tick_to_sample([TempoChange(at_tick: 0, bpm: 120), TempoChange(at_tick: 0, bpm: 90)], 480, 48000, 10)).to_equal(-1)
-        expect(tempo_tick_to_sample([TempoChange(at_tick: 0, bpm: 0)], 480, 48000, 10)).to_equal(-1)
-        expect(tempo_tick_to_sample([TempoChange(at_tick: 0, bpm: 120)], 0, 48000, 10)).to_equal(-1)
-        expect(tempo_tick_to_sample([TempoChange(at_tick: 0, bpm: 120)], 480, 48000, -1)).to_equal(-1)
+        expect(tempo_tick_to_sample(empty, 480, 48000, 10).is_err()).to_equal(true)
+        expect(tempo_tick_to_sample([tempo_change_bpm(5, 120)], 480, 48000, 10).is_err()).to_equal(true)
+        expect(tempo_tick_to_sample([tempo_change_bpm(0, 120), tempo_change_bpm(960, 90), tempo_change_bpm(480, 100)], 480, 48000, 10).is_err()).to_equal(true)
+        expect(tempo_tick_to_sample([tempo_change_bpm(0, 0)], 480, 48000, 10).is_err()).to_equal(true)
+        expect(tempo_tick_to_sample([tempo_change_bpm(0, 120)], 0, 48000, 10).is_err()).to_equal(true)
+        expect(tempo_tick_to_sample([tempo_change_bpm(0, 120)], 480, 48000, -1).is_err()).to_equal(true)
+
+    it "lets the last of several same-tick changes win":
+        # @req REQ-WP23-019
+        # @capture(statistics): sample of tick 480 when 120 and 90 BPM both sit on tick 0
+        step("Put 120 BPM then 90 BPM on tick 0, as SMF files may")
+        val changes = [tempo_change_bpm(0, 120), tempo_change_bpm(0, 90)]
+        # oracle: 480 ticks at 90 BPM = 2/3 s = 32000 samples at 48 kHz
+        expect(tempo_tick_to_sample(changes, 480, 48000, 480).unwrap()).to_equal(32000)
+
+    it "accepts rational BPM and MIDI-native microseconds per quarter":
+        # @req REQ-WP23-020
+        # @capture(statistics): one beat at 128.5 BPM and at 500000 us/quarter
+        step("Map one beat at 128.5 BPM (257/2) and at 500000 us per quarter")
+        # oracle: 1 beat = 60/128.5 s = 120/257 s; 48000*120/257 = 22412.45 -> 22412
+        expect(tempo_tick_to_sample([tempo_change_bpm_ratio(0, 257, 2)], 480, 48000, 480).unwrap()).to_equal(22412)
+        # oracle: 500000 us = 0.5 s = 24000 samples (SMF default tempo = 120 BPM)
+        expect(tempo_tick_to_sample([tempo_change_uspq(0, 500000)], 480, 48000, 480).unwrap()).to_equal(24000)
+
+    it "follows a 120 to 140 BPM accelerando in 1-BPM steps exactly":
+        # @req REQ-WP23-021
+        # @capture(statistics): sample at the end of a 21-step SMF-quantised accelerando
+        step("Build one beat per BPM from 120 to 140 in SMF integer us/quarter")
+        var changes: [TempoChange] = []
+        var b = 120
+        while b <= 140:
+            # SMF meta 0x51 stores round(60e6 / bpm) whole microseconds
+            changes.push(tempo_change_uspq((b - 120) * 480, (60000000 + b / 2) / b))
+            b = b + 1
+        step("Read the sample at the end of the 140 BPM beat")
+        # oracle: sum(round(60e6/b), b=120..140) = 9713416 us (computed independently);
+        # 9713416 us * 48000 / 1e6 = 466243.968 -> 466243
+        expect(tempo_tick_to_sample(changes, 480, 48000, 21 * 480).unwrap()).to_equal(466243)
+
+    it "reports i64 overflow as an error instead of a wrapped sample":
+        # @req REQ-WP23-022
+        # @capture(statistics): Err for positions and denominators beyond i64
+        step("Ask for a tick whose exact position overflows i64")
+        expect(tempo_tick_to_sample([tempo_change_uspq(0, 60000000)], 480, 48000, 4000000000000000000).is_err()).to_equal(true)
+        step("Chain exact integer BPMs whose common denominator overflows i64")
+        var changes: [TempoChange] = []
+        var b = 120
+        while b <= 140:
+            changes.push(tempo_change_bpm((b - 120) * 480, b))
+            b = b + 1
+        # oracle: lcm of the reduced us/quarter denominators (121, 41, 31, 127, 43, 131, 137, 139, ...) exceeds 2^63
+        expect(tempo_tick_to_sample(changes, 480, 48000, 21 * 480).is_err()).to_equal(true)
 
 describe "music session MIDI stream robustness":
     it "keeps running status across interleaved real-time bytes and skips sysex":
@@ -119,11 +167,11 @@ describe "music session MIDI stream robustness":
         val ev = r.unwrap()
         # oracle: MIDI 1.0 - real-time bytes may appear anywhere and do not affect running status
         expect(ev.len()).to_equal(3)
-        expect(ev[0].kind).to_equal("note_on")
+        expect(ev[0].kind).to_equal(MidiKind.NoteOn)
         expect(ev[0].velocity).to_equal(100)
-        expect(ev[1].kind).to_equal("note_on")
+        expect(ev[1].kind).to_equal(MidiKind.NoteOn)
         expect(ev[1].note).to_equal(64)
-        expect(ev[2].kind).to_equal("control_change")
+        expect(ev[2].kind).to_equal(MidiKind.ControlChange)
         expect(ev[2].channel).to_equal(1)
         expect(ev[2].note).to_equal(7)
         expect(ev[2].velocity).to_equal(127)
@@ -135,10 +183,10 @@ describe "music session MIDI stream robustness":
         val bytes: [u8] = [0xC2u8, 0x05u8, 0x06u8, 0xE0u8, 0x00u8, 0x40u8]
         val ev = midi_parse_short_messages(bytes).unwrap()
         expect(ev.len()).to_equal(3)
-        expect(ev[0].kind).to_equal("program_change")
-        expect(ev[1].kind).to_equal("program_change")
+        expect(ev[0].kind).to_equal(MidiKind.ProgramChange)
+        expect(ev[1].kind).to_equal(MidiKind.ProgramChange)
         expect(ev[1].note).to_equal(6)
-        expect(ev[2].kind).to_equal("pitch_bend")
+        expect(ev[2].kind).to_equal(MidiKind.PitchBend)
         expect(ev[2].note).to_equal(8192)  # oracle: LSB 0x00 | MSB 0x40 << 7 = 8192 (centre)
 
     it "returns an error, not a partial result, for truncated or orphan input":
@@ -156,6 +204,12 @@ describe "music session MIDI stream robustness":
         step("Leave a sysex unterminated")
         val open_sysex: [u8] = [0xF0u8, 0x7Eu8, 0x01u8]
         expect(midi_parse_short_messages(open_sysex).is_err()).to_equal(true)
+        step("A status byte inside a sysex ends it implicitly and is parsed")
+        val implicit_end: [u8] = [0xF0u8, 0x7Eu8, 0x01u8, 0x91u8, 0x3Cu8, 0x64u8]
+        val ie = midi_parse_short_messages(implicit_end).unwrap()
+        expect(ie.len()).to_equal(1)  # oracle: MIDI 1.0 - any status except real-time terminates sysex
+        expect(ie[0].kind).to_equal(MidiKind.NoteOn)
+        expect(ie[0].channel).to_equal(1)
         step("Use a data byte after sysex: sysex cancels running status")
         val after_sysex: [u8] = [0x90u8, 0x3Cu8, 0x64u8, 0xF0u8, 0xF7u8, 0x3Cu8, 0x00u8]
         expect(midi_parse_short_messages(after_sysex).is_err()).to_equal(true)

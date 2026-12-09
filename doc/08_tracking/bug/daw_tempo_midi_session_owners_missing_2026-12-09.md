@@ -53,8 +53,8 @@ Owners land (proposed: `std.common.media.tempo_map`, `std.common.media.midi`,
 ## Update 2026-12-09: tempo map and MIDI parser landed
 
 - `src/lib/common/media/tempo_map.spl` (`TempoChange`, `tempo_tick_to_sample`):
-  exact reduced-fraction accumulation per segment, one floor at the end; invalid
-  maps return -1.
+  tempo as exact us/quarter (MIDI-native, BPM constructors), fixed denominator,
+  one floor at the end; invalid maps and i64 overflow are Err (review fix).
 - `src/lib/common/media/midi.spl` (`MidiEvent`, `midi_parse_short_messages`):
   running status, velocity-0 note-off, real-time bytes skipped anywhere, sysex /
   system common skipped and cancel running status, truncated / interrupted /

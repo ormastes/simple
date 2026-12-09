@@ -1,17 +1,27 @@
-# Musical tempo map: MIDI tick -> audio sample index, exact integer rationals.
+# Musical tempo map: MIDI tick -> audio sample index, exact integer arithmetic.
 #
-# A segment at `bpm` beats per minute with `ppq` ticks per quarter note lasts
-# sample_rate * 60 / (bpm * ppq) samples per tick. Each segment's length is
-# added as an exact reduced fraction; only the final position is floored, so
-# there is no drift over any duration (no floating-point accumulation).
+# Tempo is stored the MIDI way, as microseconds per quarter note (SMF meta
+# event 0x51), here as an exact ratio uspq_num / uspq_den so that BPM values
+# whose period is not a whole microsecond (90 BPM = 2000000/3 us) stay exact.
+# MIDI-native tempos have uspq_den = 1.
 #
-# Invalid input returns -1: ppq, sample_rate or a bpm <= 0, a negative tick,
-# an empty change list, a first change not at tick 0, or changes not strictly
-# ascending by tick.
+# sample(tick) = floor(S * sample_rate / (1e6 * ppq * D)), where
+#   D = lcm of every uspq_den in the map, and
+#   S = sum over segments of ticks_i * uspq_num_i * (D / uspq_den_i).
+# Every step is an integer product checked for i64 overflow; an overflow is
+# Err(ResourceLimitExceeded), never a wrapped value. No floats, no drift.
+#
+# Changes must be non-decreasing by tick and start at tick 0; several changes
+# on one tick are allowed (SMF files carry them) and the last one wins.
+
+use std.common.media.core.{CodecError}
+
+val _I64_MAX = 9223372036854775807
 
 pub struct TempoChange:
     at_tick: i64
-    bpm: i64
+    uspq_num: i64
+    uspq_den: i64
 
 fn _gcd(a: i64, b: i64) -> i64:
     var x = if a < 0: -a else: a
@@ -22,46 +32,90 @@ fn _gcd(a: i64, b: i64) -> i64:
         y = t
     x
 
-fn _valid(changes: [TempoChange], ppq: i64, sample_rate: i64, tick: i64) -> bool:
-    if ppq <= 0 or sample_rate <= 0 or tick < 0 or changes.len() == 0:
-        return false
-    if changes[0].at_tick != 0:
-        return false
+fn _overflow(what: text) -> CodecError:
+    CodecError.ResourceLimitExceeded("tempo_map: i64 overflow in {what}")
+
+fn _mul(a: i64, b: i64, what: text) -> Result<i64, CodecError>:
+    """Product of two non-negative i64 values, or Err on overflow."""
+    if a != 0 and b > _I64_MAX / a:
+        return Err(_overflow(what))
+    Ok(a * b)
+
+fn _add(a: i64, b: i64, what: text) -> Result<i64, CodecError>:
+    if b > _I64_MAX - a:
+        return Err(_overflow(what))
+    Ok(a + b)
+
+# reason: MIDI-native integer tempo (microseconds per quarter note)
+@allow(primitive_api)
+pub fn tempo_change_uspq(at_tick: i64, uspq: i64) -> TempoChange:
+    """Tempo change in whole microseconds per quarter note, as stored in SMF."""
+    TempoChange(at_tick: at_tick, uspq_num: uspq, uspq_den: 1)
+
+# reason: exact rational BPM convenience constructor
+@allow(primitive_api)
+pub fn tempo_change_bpm_ratio(at_tick: i64, bpm_num: i64, bpm_den: i64) -> TempoChange:
+    """Tempo change at bpm_num / bpm_den BPM (128.5 BPM = 257 / 2), kept exact."""
+    if bpm_num <= 0 or bpm_den <= 0:
+        return TempoChange(at_tick: at_tick, uspq_num: 0, uspq_den: 1)
+    # oracle: uspq = 60e6 / bpm = 60e6 * bpm_den / bpm_num
+    val g1 = _gcd(60000000, bpm_num)
+    val num_a = 60000000 / g1
+    val den = bpm_num / g1
+    val g2 = _gcd(bpm_den, den)
+    TempoChange(at_tick: at_tick, uspq_num: num_a * (bpm_den / g2), uspq_den: den / g2)
+
+# reason: exact integer BPM convenience constructor
+@allow(primitive_api)
+pub fn tempo_change_bpm(at_tick: i64, bpm: i64) -> TempoChange:
+    """Tempo change at a whole BPM, kept exact (90 BPM = 2000000/3 us per quarter)."""
+    tempo_change_bpm_ratio(at_tick, bpm, 1)
+
+fn _validate(changes: [TempoChange], ppq: i64, sample_rate: i64, tick: i64) -> Result<Nil, CodecError>:
+    if ppq <= 0 or sample_rate <= 0:
+        return Err(CodecError.InvalidHeader("tempo_map: ppq and sample rate must be > 0"))
+    if tick < 0:
+        return Err(CodecError.InvalidHeader("tempo_map: negative tick"))
+    if changes.len() == 0 or changes[0].at_tick != 0:
+        return Err(CodecError.InvalidHeader("tempo_map: first tempo change must be at tick 0"))
     var i = 0
     while i < changes.len():
-        if changes[i].bpm <= 0:
-            return false
-        if i > 0 and changes[i].at_tick <= changes[i - 1].at_tick:
-            return false
+        if changes[i].uspq_num <= 0 or changes[i].uspq_den <= 0:
+            return Err(CodecError.InvalidHeader("tempo_map: tempo at index {i} must be > 0"))
+        if i > 0 and changes[i].at_tick < changes[i - 1].at_tick:
+            return Err(CodecError.InvalidHeader("tempo_map: changes not sorted at index {i}"))
         i = i + 1
-    true
+    Ok(nil)
 
-# reason: integer tick/sample positions are the exact rational tempo contract
+# reason: integer tick/sample positions are the exact tempo contract
 @allow(primitive_api)
-pub fn tempo_tick_to_sample(changes: [TempoChange], ppq: i64, sample_rate: i64, tick: i64) -> i64:
-    """First audio sample at or before `tick`: floor of the exact rational sum of segment lengths."""
-    if not _valid(changes, ppq, sample_rate, tick):
-        return -1
-    # Exact position acc_num / acc_den in samples, kept reduced.
-    var acc_num = 0
-    var acc_den = 1
+pub fn tempo_tick_to_sample(changes: [TempoChange], ppq: i64, sample_rate: i64, tick: i64) -> Result<i64, CodecError>:
+    """First audio sample at or before `tick` (floor of the exact position)."""
+    _validate(changes, ppq, sample_rate, tick)?
+    # D: common denominator of the tempos that are actually used.
+    var d = 1
     var i = 0
     while i < changes.len() and changes[i].at_tick <= tick:
-        val seg_start = changes[i].at_tick
+        val u_den = changes[i].uspq_den
+        val g = _gcd(d, u_den)
+        d = _mul(d / g, u_den, "tempo denominator")?
+        i = i + 1
+    # S: exact sum of ticks * uspq over the segments, in units of 1/D us.
+    var s = 0
+    i = 0
+    while i < changes.len() and changes[i].at_tick <= tick:
         var seg_end = tick
         if i + 1 < changes.len() and changes[i + 1].at_tick < tick:
             seg_end = changes[i + 1].at_tick
-        # oracle: samples = ticks * sample_rate * 60 / (bpm * ppq)
-        val seg_num = (seg_end - seg_start) * sample_rate * 60
-        val seg_den = changes[i].bpm * ppq
-        val g0 = _gcd(seg_num, seg_den)
-        val sn = seg_num / g0
-        val sd = seg_den / g0
-        val g1 = _gcd(acc_den, sd)
-        val lcm = (acc_den / g1) * sd
-        val num = acc_num * (lcm / acc_den) + sn * (lcm / sd)
-        val g2 = _gcd(num, lcm)
-        acc_num = if g2 == 0: 0 else: num / g2
-        acc_den = if g2 == 0: 1 else: lcm / g2
+        val ticks = seg_end - changes[i].at_tick
+        val scaled = _mul(changes[i].uspq_num, d / changes[i].uspq_den, "tempo scale")?
+        s = _add(s, _mul(ticks, scaled, "segment length")?, "position sum")?
         i = i + 1
-    acc_num / acc_den
+    # oracle: sample = floor(S * rate / (1e6 * ppq * D)); split S = q*den + r so
+    # S * rate is never formed.
+    val den = _mul(_mul(1000000, ppq, "denominator")?, d, "denominator")?
+    val q = s / den
+    val r = s % den
+    val whole = _mul(q, sample_rate, "sample index")?
+    val part = _mul(r, sample_rate, "sample remainder")? / den
+    _add(whole, part, "sample index")
