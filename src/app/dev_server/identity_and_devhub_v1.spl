@@ -1,0 +1,226 @@
+# reason: identity key provisioning, federation claim validation, and DevHub connector contracts expose epoch/revision/boolean wire fields
+#![allow(primitive_api)]
+#![allow(unnamed_duplicate_typed_args)]
+# Milestone 2: ssod Key Provisioning Gate, 7 External Federation Profiles,
+# Reauthenticated Account Linking, Realm-Bound Project Admission (devhub_project_authorize_v1),
+# Unified Typed OperationCatalogV1, and Bidirectional DevHubConnectorHostV1.
+
+use app.dev_server.types_v1.{DeploymentProfileKindV1, profile_code_v1}
+use app.devhub.project_authority_v1.{
+    DevHubProjectOperationV1, DevHubProjectScopeV1, DevHubProjectAdmissionV1,
+    devhub_project_authorize_v1, devhub_project_resource_v1
+}
+use std.common.contracts.security.authority_v1.{
+    AuthenticatedSessionV1, ExecutionPermitV1, RealmId, PrincipalId
+}
+use std.nogc_sync_mut.security.ssod.authority_store_v1.{AuthorityStoreV1}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.crypto.sha256.{sha256_text}
+
+@allow(primitive_api)
+pub struct SsodKeyProvisioningReceiptV1:
+    profile: text
+    key_id: text
+    recovery_key_id: text
+    entropy_verified: bool
+
+@allow(primitive_api)
+pub struct FederationProviderPolicyV1:
+    profile_name: text
+    issuer: text
+    allowed_tenant_or_domain: text
+    app_installation_id: text
+    separate_bot_grant: bool
+
+@allow(primitive_api)
+pub struct LinkedIdentityRecordV1:
+    local_principal: text
+    provider: text
+    provider_subject: text
+    reauthenticated: bool
+    active_claims_epoch: i64
+
+@allow(primitive_api)
+pub struct OperationSpecV1:
+    operation_id: text
+    resource: text
+    verb: text
+    cli_command: text
+    http_method: text
+    http_path: text
+    caret_action: text
+    requires_durable_intent: bool
+
+@allow(primitive_api)
+pub struct ProviderBindingRecordV1:
+    tenant_id: text
+    project_id: text
+    resource_kind: text
+    local_id: text
+    provider_id: text
+    installation_id: text
+    remote_id: text
+    local_revision: i64
+    remote_revision: i64
+    last_source_op_id: text
+    sync_direction: text
+
+fn _is_deterministic_ssod_seed_v1(seed: [u8], tag: u8) -> bool:
+    if seed.len() != 32:
+        return false
+    var i: i64 = 0
+    while i < 32:
+        val expected = ((tag.to_i64() + i * 7) % 256).to_u8()
+        if seed[i] != expected:
+            return false
+        i = i + 1
+    true
+
+pub fn validate_ssod_deployment_keys_v1(profile: DeploymentProfileKindV1, key_id: text, seed_bytes: [u8], recovery_key_id: text) -> Result<SsodKeyProvisioningReceiptV1, text>:
+    val pcode = profile_code_v1(profile)
+    val is_fixture = _is_deterministic_ssod_seed_v1(seed_bytes, 11u8) or
+        _is_deterministic_ssod_seed_v1(seed_bytes, 22u8) or
+        _is_deterministic_ssod_seed_v1(seed_bytes, 33u8) or
+        _is_deterministic_ssod_seed_v1(seed_bytes, 44u8)
+    if pcode != "local_dev":
+        if is_fixture or seed_bytes.len() < 32 or recovery_key_id.trim() == "" or key_id.trim() == "":
+            return Err("SSOD_FIXTURE_SEED_FORBIDDEN_IN_HOSTED_MODE")
+    Ok(SsodKeyProvisioningReceiptV1(
+        profile: pcode,
+        key_id: key_id,
+        recovery_key_id: recovery_key_id,
+        entropy_verified: not is_fixture and seed_bytes.len() >= 32
+    ))
+
+pub fn validate_federation_claim_v1(policy: FederationProviderPolicyV1, issuer: text, subject: text, tenant_or_domain: text, user_login_only: bool, bot_granted: bool) -> Result<text, text>:
+    if subject.trim() == "" or policy.issuer.trim() == "" or issuer != policy.issuer:
+        return Err("FEDERATION_ISSUER_OR_SUBJECT_MISMATCH")
+    if policy.profile_name == "entra" or policy.profile_name == "google_workspace":
+        if policy.allowed_tenant_or_domain != "" and tenant_or_domain != policy.allowed_tenant_or_domain:
+            return Err("FEDERATION_TENANT_OR_DOMAIN_REJECTED")
+    if policy.profile_name == "slack" and policy.separate_bot_grant and user_login_only and bot_granted:
+        return Err("SLACK_USER_LOGIN_MUST_NOT_IMPLY_BOT_GRANT")
+    if not ["entra", "google_workspace", "github", "gitlab", "slack", "atlassian_cloud", "enterprise_oidc_saml"].contains(policy.profile_name):
+        return Err("UNSUPPORTED_FEDERATION_PROFILE:" + policy.profile_name)
+    Ok("federated:{policy.profile_name}:{subject}")
+
+pub fn link_upstream_account_v1(local_principal: text, local_email: text, upstream_email: text, provider: text, provider_subject: text, explicit_reauth_verified: bool, current_epoch: i64) -> Result<LinkedIdentityRecordV1, text>:
+    if local_principal == "" or provider == "" or provider_subject == "":
+        return Err("ACCOUNT_LINK_INVALID_IDENTITY")
+    if not explicit_reauth_verified:
+        return Err("ACCOUNT_LINK_REAUTH_REQUIRED")
+    val _ = local_email
+    val _ = upstream_email
+    Ok(LinkedIdentityRecordV1(
+        local_principal: local_principal,
+        provider: provider,
+        provider_subject: provider_subject,
+        reauthenticated: true,
+        active_claims_epoch: current_epoch + 1
+    ))
+
+pub fn authorize_devhub_project_action_v1(store: AuthorityStoreV1, caller: AuthenticatedSessionV1, scope: DevHubProjectScopeV1, op: DevHubProjectOperationV1, permit: ExecutionPermitV1, now_ms: i64) -> Result<DevHubProjectAdmissionV1, text>:
+    match devhub_project_authorize_v1(store, caller, scope, op, permit, now_ms):
+        case Ok(adm): Ok(adm)
+        case Err(denial): Err(denial.code)
+
+fn _path_param(name: text) -> text:
+    "{" + name + "}"
+
+pub fn canonical_operation_catalog_v1() -> [OperationSpecV1]:
+    val p = _path_param("p")
+    val id = _path_param("id")
+    val page = _path_param("page")
+    val req = _path_param("req")
+    [
+        OperationSpecV1(operation_id: "issue.view", resource: "issue", verb: "view", cli_command: "devhub issue view <id>", http_method: "GET", http_path: "/v1/projects/" + p + "/issues/" + id, caret_action: "caret.issue.view", requires_durable_intent: false),
+        OperationSpecV1(operation_id: "issue.create", resource: "issue", verb: "create", cli_command: "devhub issue create", http_method: "POST", http_path: "/v1/projects/" + p + "/issues", caret_action: "caret.issue.create", requires_durable_intent: true),
+        OperationSpecV1(operation_id: "wiki.edit", resource: "wiki", verb: "edit", cli_command: "devhub wiki edit <page> --base <rev>", http_method: "PUT", http_path: "/v1/projects/" + p + "/wiki/" + page, caret_action: "caret.wiki.edit", requires_durable_intent: true),
+        OperationSpecV1(operation_id: "trace.view", resource: "trace", verb: "view", cli_command: "devhub trace view <req> --rev <commit>", http_method: "GET", http_path: "/v1/projects/" + p + "/trace/" + req, caret_action: "caret.trace.view", requires_durable_intent: false),
+        OperationSpecV1(operation_id: "files.upload", resource: "files", verb: "upload", cli_command: "devhub files upload <path>", http_method: "POST", http_path: "/v1/projects/" + p + "/files/uploads", caret_action: "caret.files.upload", requires_durable_intent: true),
+        OperationSpecV1(operation_id: "chat.send", resource: "chat", verb: "send", cli_command: "devhub chat send <room>", http_method: "POST", http_path: "/v1/rooms/" + id + "/messages", caret_action: "caret.chat.send", requires_durable_intent: true),
+        OperationSpecV1(operation_id: "meeting.join", resource: "meeting", verb: "join", cli_command: "devhub meeting join <id>", http_method: "POST", http_path: "/v1/meetings/" + id + "/join", caret_action: "caret.meeting.join", requires_durable_intent: false),
+        OperationSpecV1(operation_id: "delivery.view", resource: "delivery", verb: "view", cli_command: "devhub delivery view <id>", http_method: "GET", http_path: "/v1/projects/" + p + "/deliveries/" + id, caret_action: "caret.delivery.view", requires_durable_intent: false),
+        OperationSpecV1(operation_id: "workload.logs", resource: "workload", verb: "logs", cli_command: "devhub workload logs <id> --follow", http_method: "GET", http_path: "/v1/projects/" + p + "/operations/" + id + "/events", caret_action: "caret.workload.logs", requires_durable_intent: false)
+    ]
+
+pub fn render_capabilities_sdn_v1(origin: text, external_connectors_enabled: bool) -> text:
+    var op_rows: [SdnValue] = []
+    for spec in canonical_operation_catalog_v1():
+        op_rows.push(SdnValue.Dict({
+            "id": SdnValue.String(spec.operation_id),
+            "cli": SdnValue.String(spec.cli_command),
+            "http": SdnValue.String(spec.http_method + " " + spec.http_path),
+            "caret": SdnValue.String(spec.caret_action)
+        }))
+    sdn_encode_canonical(SdnValue.Dict({
+        "schema": SdnValue.String("simple.devhub-capabilities/v1"),
+        "origin": SdnValue.String(origin),
+        "externalConnectorsEnabled": SdnValue.Bool(external_connectors_enabled),
+        "operations": SdnValue.Array(op_rows)
+    }))
+
+fn _json_esc_id_v1(raw: text) -> text:
+    raw.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+
+pub fn render_capabilities_json_v1(origin: text, external_connectors_enabled: bool) -> text:
+    val ext = if external_connectors_enabled: "true" else: "false"
+    val catalog = canonical_operation_catalog_v1()
+    val count = catalog.len()
+    var op_strs: [text] = []
+    for spec in catalog:
+        val id_s = _json_esc_id_v1(spec.operation_id)
+        val cli_s = _json_esc_id_v1(spec.cli_command)
+        val http_s = _json_esc_id_v1(spec.http_method + " " + spec.http_path)
+        val caret_s = _json_esc_id_v1(spec.caret_action)
+        op_strs.push("{" + "\"id\":\"{id_s}\",\"cli\":\"{cli_s}\",\"http\":\"{http_s}\",\"caret\":\"{caret_s}\"" + "}")
+    val ops_arr = "[" + op_strs.join(",") + "]"
+    val orig_s = _json_esc_id_v1(origin)
+    "{" + "\"schema\":\"simple.devhub-capabilities/v1\",\"origin\":\"{orig_s}\",\"externalConnectorsEnabled\":{ext},\"operationCount\":{count},\"operations\":{ops_arr}" + "}"
+
+pub class DevHubConnectorHostV1:
+    external_enabled: bool
+    bindings: Dict<text, ProviderBindingRecordV1>
+    seen_webhook_ids: [text]
+    supported_ops_by_provider: Dict<text, [text]>
+
+    pub static fn new(external_enabled: bool) -> DevHubConnectorHostV1:
+        var caps: Dict<text, [text]> = {}
+        caps["simple_native"] = ["issue.view", "issue.create", "wiki.edit", "trace.view", "files.upload", "chat.send", "meeting.join", "delivery.view", "workload.logs"]
+        caps["github"] = ["issue.view", "issue.create", "delivery.view"]
+        caps["bitbucket"] = ["issue.view", "delivery.view"]
+        DevHubConnectorHostV1(external_enabled: external_enabled, bindings: {}, seen_webhook_ids: [], supported_ops_by_provider: caps)
+
+    pub fn check_provider_capability(provider_id: text, operation_id: text) -> Result<bool, text>:
+        if provider_id != "simple_native" and not self.external_enabled:
+            return Err("CAPABILITY_UNSUPPORTED:external_disabled:alt=simple_native")
+        if not self.supported_ops_by_provider.contains_key(provider_id):
+            return Err("CAPABILITY_UNSUPPORTED:unknown_provider:" + provider_id)
+        val ops = self.supported_ops_by_provider[provider_id]
+        if not ops.contains(operation_id):
+            return Err("CAPABILITY_UNSUPPORTED:{provider_id}:{operation_id}:alt=simple_native")
+        Ok(true)
+
+    pub me register_binding(rec: ProviderBindingRecordV1):
+        val key = "{rec.tenant_id}|{rec.project_id}|{rec.resource_kind}|{rec.local_id}|{rec.provider_id}"
+        self.bindings[key] = rec
+
+    pub me ingest_webhook(webhook_id: text, signature_valid: bool, key: text, incoming_remote_rev: i64, source_op_id: text) -> Result<text, text>:
+        if not signature_valid:
+            return Err("WEBHOOK_SIGNATURE_INVALID")
+        if self.seen_webhook_ids.contains(webhook_id):
+            return Ok("WEBHOOK_DUPLICATE_IGNORED")
+        self.seen_webhook_ids.push(webhook_id)
+        if self.bindings.contains_key(key):
+            val cur = self.bindings[key]
+            if cur.last_source_op_id == source_op_id and source_op_id != "":
+                return Ok("LOOP_SUPPRESSED:" + source_op_id)
+            if incoming_remote_rev <= cur.remote_revision:
+                return Err("REMOTE_REVISION_CONFLICT:expected>{cur.remote_revision}")
+            var next = cur
+            next.remote_revision = incoming_remote_rev
+            next.local_revision = cur.local_revision + 1
+            next.last_source_op_id = source_op_id
+            self.bindings[key] = next
+        Ok("WEBHOOK_APPLIED:" + sha256_text(webhook_id + ":" + source_op_id))

@@ -1,0 +1,153 @@
+"""
+## Purpose and audience
+Unit specification and operator manual for `collaboration_and_ops_v1` (Caret Messenger fenced room writer, gateway-group fan-out, gap-reporting device cursors, membership revocation, Visual Meeting E2EE/consent/moderator revocation, `1.2M` / `1,000` fail-closed scale qualifier, and 13-owner isolated egress-paused restore coordinator).
+Audience: Real-time collaboration, media control, and SRE/backup qualification engineers.
+Requirements covered: REQ-SDS-013, REQ-SDS-014.
+
+## Operator workflow
+Run `SIMPLE_LIB=src bin/simple test test/01_unit/app/dev_server/collaboration_and_restore_spec.spl --mode=interpreter` and verify `sh scripts/check/sspec-score-seed-lane.shs test/01_unit/app/dev_server/collaboration_and_restore_spec.spl` reports zero blockers.
+
+## Compatibility and limitations
+Exercises protocol/store state machines and scale-gate validators; actual 1.2M-socket and 1,000-participant multi-host load campaigns require distributed hardware receipts before qualifying PASS.
+
+## Verification guidance and troubleshooting
+Inspect `src/app/dev_server/collaboration_and_ops_v1.spl`. Any synthetic socket-only scale claim or unpaused-egress restore must fail closed.
+"""
+# Lifecycle: doc/01_research/local/simple_developer_server.md ; doc/03_plan/release/1.0.0/simple_developer_server_carbon_review_replan_2026-12-09.md ; doc/04_architecture/simple_developer_server_carbon_v1.md ; doc/05_design/simple_developer_server_carbon_design_2026-12-09.md
+# @manual_section: collaboration-and-restore
+
+use std.spec.{describe, context, it, expect}
+use std.spec.step
+use app.dev_server.collaboration_and_ops_v1.{
+    HostedMessengerGatewayV1, HostedMeetingControlV1,
+    compute_gateway_cluster_nodes_v1, MessengerScaleReceiptV1, evaluate_messenger_scale_gate_v1,
+    MeetingScaleReceiptV1, evaluate_meeting_scale_gate_v1,
+    create_and_verify_13_owner_restore_v1
+}
+
+# @step: Exercise messenger idempotency, gateway-group fan-out, gap-reporting cursor, and membership revocation
+fn verify_messenger_fanout_gaps_and_revocation() -> text:
+    var msg = HostedMessengerGatewayV1.new()
+    msg.add_member("room-1", "alice", "gw-us-1")
+    msg.add_member("room-1", "bob", "gw-us-1")
+    msg.add_member("room-1", "carol", "gw-eu-1")
+    val s1 = msg.send_message("room-1", "alice", "cmid-1", "hello", "fver-1").unwrap()
+    val s1_dup = msg.send_message("room-1", "alice", "cmid-1", "hello", "fver-1").unwrap()
+    val s2 = msg.send_message("room-1", "bob", "cmid-2", "second", "").unwrap()
+    val s3 = msg.send_message("room-1", "alice", "cmid-3", "third", "").unwrap()
+    msg.set_retained_floor("room-1", 2)
+    val gap_read = msg.read_since("room-1", "carol", 0)
+    msg.revoke_member("room-1", "carol")
+    val after_revoke_send = match msg.send_message("room-1", "carol", "cmid-4", "sneak", ""):
+        case Ok(_): "OK"
+        case Err(e): e
+    val after_revoke_read = msg.read_since("room-1", "carol", 2)
+    "seq1={s1.0.seq};dup_seq={s1_dup.0.seq};groups={s2.1};seq3={s3.0.seq};gap={gap_read.gap_detected}:{gap_read.gap_from_seq}-{gap_read.gap_to_seq};rev_send={after_revoke_send};rev_read={after_revoke_read.error_code}"
+
+# @step: Exercise meeting E2EE/consent conflict, moderator revocation, and fail-closed 1.2M/1,000 scale qualifiers
+fn verify_meetings_and_scale_gates() -> text:
+    var mtg = HostedMeetingControlV1.new()
+    val e2ee_err = match mtg.schedule_meeting("m-e2ee", "p1", "ISSUE-1", "interactive_1000", true, true, ["alice", "bob"]):
+        case Ok(_): "OK"
+        case Err(e): e
+    val _ok_m = mtg.schedule_meeting("m-1", "p1", "ISSUE-1", "webinar_1000", false, true, ["alice", "bob"]).unwrap()
+    val _rec = mtg.attach_recording("m-1", "fver-rec-1").unwrap()
+    mtg.revoke_participant_access("m-1", "bob")
+    val bob_pub = match mtg.check_publish_grant("m-1", "bob"):
+        case Ok(_): "OK"
+        case Err(e): e
+    val bob_rec = match mtg.access_recording("m-1", "bob"):
+        case Ok(_): "OK"
+        case Err(e): e
+
+    val nodes = compute_gateway_cluster_nodes_v1(1200000, 50000, 700, 3)
+    val fake_socket_gate = match evaluate_messenger_scale_gate_v1(MessengerScaleReceiptV1(
+        distinct_authenticated_users: 1200000, is_single_room_sum: false, is_socket_only_count: true,
+        distributed_multi_host: true, sends_per_sec: 10000, deliveries_per_sec: 200000,
+        p99_ack_ms: 120, p99_delivery_ms: 400, p99_catchup_ms: 15000, lost_acked_messages: 0
+    )):
+        case Ok(v): v
+        case Err(e): e
+    val valid_msg_gate = evaluate_messenger_scale_gate_v1(MessengerScaleReceiptV1(
+        distinct_authenticated_users: 1200000, is_single_room_sum: false, is_socket_only_count: false,
+        distributed_multi_host: true, sends_per_sec: 10000, deliveries_per_sec: 200000,
+        p99_ack_ms: 180, p99_delivery_ms: 650, p99_catchup_ms: 25000, lost_acked_messages: 0
+    )).unwrap()
+    val valid_mtg_gate = evaluate_meeting_scale_gate_v1(MeetingScaleReceiptV1(
+        profile_mode: "interactive_1000", distributed_multi_host: true, decoded_media_viewers: 1000,
+        concurrent_publishers: 1000, p95_join_ms: 2100, p95_audio_ms: 180, max_frame_gap_ms: 420, frozen_bps: 45
+    )).unwrap()
+    val bad_mtg_mode = match evaluate_meeting_scale_gate_v1(MeetingScaleReceiptV1(
+        profile_mode: "typo_mode", distributed_multi_host: true, decoded_media_viewers: 1000,
+        concurrent_publishers: 1000, p95_join_ms: 2100, p95_audio_ms: 180, max_frame_gap_ms: 420, frozen_bps: 45
+    )):
+        case Ok(v): v
+        case Err(e): e
+    val bad_freeze = match evaluate_meeting_scale_gate_v1(MeetingScaleReceiptV1(
+        profile_mode: "interactive_1000", distributed_multi_host: true, decoded_media_viewers: 1000,
+        concurrent_publishers: 1000, p95_join_ms: 2100, p95_audio_ms: 180, max_frame_gap_ms: 600, frozen_bps: 0
+    )):
+        case Ok(v): v
+        case Err(e): e
+    val neg_msg = match evaluate_messenger_scale_gate_v1(MessengerScaleReceiptV1(
+        distinct_authenticated_users: 1200000, is_single_room_sum: false, is_socket_only_count: false,
+        distributed_multi_host: true, sends_per_sec: 10000, deliveries_per_sec: 200000,
+        p99_ack_ms: -1, p99_delivery_ms: 650, p99_catchup_ms: 25000, lost_acked_messages: 0
+    )):
+        case Ok(v): v
+        case Err(e): e
+    "e2ee={e2ee_err};bob_pub={bob_pub};bob_rec={bob_rec};nodes={nodes};fake_sock={fake_socket_gate};msg_pass={valid_msg_gate};mtg_pass={valid_mtg_gate};bad_mode={bad_mtg_mode};bad_frz={bad_freeze};neg_msg={neg_msg}"
+
+# @step: Exercise 13-owner isolated restore coordinator requiring paused egress before worker release
+fn verify_13_owner_isolated_restore() -> text:
+    val extra: Dict<text, text> = {
+        "identity": "sha256:id1",
+        "files": "sha256:f1",
+        "meetings": "sha256:m1",
+        "packages": "sha256:p1",
+        "service_runtime": "sha256:sr1"
+    }
+    val unpaused = match create_and_verify_13_owner_restore_v1("chk-1", "rev-1", extra, false, true, true, true):
+        case Ok(_): "OK"
+        case Err(e): e
+    val ok_res = create_and_verify_13_owner_restore_v1("chk-1", "rev-1", extra, true, true, true, true).unwrap()
+    "unpaused={unpaused};owners={ok_res.extended_owners_verified.len()};released={ok_res.workers_released};egress_paused={ok_res.egress_paused}"
+
+describe "Messenger, Visual Meetings, Scale Gates & 13-Owner Restore":
+
+    it "orders room messages idempotently, reports retention gaps on cursor read, and revokes membership across send and history":
+        # @req REQ-SDS-013
+        # @capture(exec): messenger ordering, fan-out group count, gap detection, and revocation output
+        step("Send messages with duplicate client ID, advance retention floor, read cursor gap, and revoke member")
+        val out = verify_messenger_fanout_gaps_and_revocation()
+        expect(out).to_contain("seq1=1") # oracle: first send receives sequence 1
+        expect(out).to_contain("dup_seq=1") # oracle: duplicate client_message_id deduplicated to sequence 1
+        expect(out).to_contain("groups=2") # oracle: fan-out targets 2 gateway groups rather than per-user fan-out
+        expect(out).to_contain("gap=true:1-1") # oracle: cursor advancing past pruned floor reports exact retention gap
+        expect(out).to_contain("rev_send=MEMBERSHIP_REVOKED") # oracle: revoked user cannot send
+        expect(out).to_contain("rev_read=MEMBERSHIP_REVOKED") # oracle: revoked user cannot read history
+
+    it "enforces meeting E2EE/consent, moderator revocation, gateway node sizing, and fail-closed 1.2M/1000 scale qualifiers":
+        # @req REQ-SDS-013
+        # @capture(exec): meeting policy, cluster node arithmetic, and scale qualifier outputs
+        step("Validate E2EE+recording refusal, moderator revoke, 1.2M gateway formula, and scale gate verdicts")
+        val out = verify_meetings_and_scale_gates()
+        expect(out).to_contain("e2ee=E2EE_RECORDING_CONFLICT") # oracle: E2EE + server recording refused
+        expect(out).to_contain("bob_pub=MEETING_PUBLISH_REVOKED") # oracle: moderator revokes publish grant
+        expect(out).to_contain("bob_rec=MEETING_RECORDING_ACCESS_DENIED") # oracle: removed participant denied recording
+        expect(out).to_contain("nodes=38") # oracle: ceil(1,200,000 / (50,000 * 0.70)) + 3 = 35 + 3 = 38
+        expect(out).to_contain("fake_sock=QUALIFICATION_EVIDENCE_INCOMPLETE") # oracle: socket-only count cannot qualify 1.2M gate
+        expect(out).to_contain("msg_pass=PASS") # oracle: valid distributed 1.2M receipt passes
+        expect(out).to_contain("mtg_pass=PASS") # oracle: valid 1000-publisher decoded-media receipt passes
+        expect(out).to_contain("bad_mode=INVALID_MEETING_PROFILE:typo_mode") # oracle: unknown meeting profile refused fail-closed
+        expect(out).to_contain("bad_frz=MEETING_FREEZE_MEASUREMENT_INCONSISTENT") # oracle: frame gap > 500ms requires non-zero frozen bps
+        expect(out).to_contain("neg_msg=MESSENGER_INVALID_NEGATIVE_LATENCY") # oracle: negative latency rejected
+
+    it "requires paused egress and verifies all 13 owners before releasing workers on isolated restore":
+        # @req REQ-SDS-014
+        # @capture(exec): 13-owner isolated restore verification output
+        step("Refuse unpaused-egress restore, then verify full 13-owner DevHub+extended checkpoint restore")
+        val out = verify_13_owner_isolated_restore()
+        expect(out).to_contain("unpaused=RESTORE_EGRESS_MUST_BE_PAUSED") # oracle: unpaused egress rejected fail-closed
+        expect(out).to_contain("owners=13") # oracle: all 13 owners verified
+        expect(out).to_contain("released=true") # oracle: workers released only after egress-paused verification and outbox reconciliation
