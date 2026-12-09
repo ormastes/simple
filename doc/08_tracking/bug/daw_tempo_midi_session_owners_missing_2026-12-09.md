@@ -49,3 +49,25 @@ Owners land (proposed: `std.common.media.tempo_map`, `std.common.media.midi`,
 `std.nogc_sync_mut.io.file_ops.file_atomic_write`), registered in
 `config/api/capability_owners.sdn`; the spec passes unchanged and its
 `@tag:in-development` line is removed.
+
+## Update 2026-12-09: tempo map and MIDI parser landed
+
+- `src/lib/common/media/tempo_map.spl` (`TempoChange`, `tempo_tick_to_sample`):
+  tempo as exact us/quarter (MIDI-native, BPM constructors), fixed denominator,
+  one floor at the end; invalid maps and i64 overflow are Err (review fix).
+- `src/lib/common/media/midi.spl` (`MidiEvent`, `midi_parse_short_messages`):
+  running status, velocity-0 note-off, real-time bytes skipped anywhere, sysex /
+  system common skipped and cancel running status, truncated / interrupted /
+  orphan input is `Err(CodecError.*)`.
+- Reproducing spec: `test/01_unit/lib/engine/daw_tempo_midi_session_spec.spl`
+  (oracles unchanged; was import-fail, now 8/8 green, in-development tag removed).
+  Generalization scenarios in the same file: multi-change exact positions at
+  44.1 kHz, invalid maps, real-time interleave + sysex, program change / pitch
+  bend, truncated/orphan/interrupted/unterminated input. Sabotage (per-tick
+  floored rate; velocity-0 not mapped) -> 3 red; restored -> 8/8.
+
+Still open: session save/load. The scenario moved unchanged to
+`test/01_unit/lib/engine/daw_session_persistence_spec.spl` (still
+`@tag:in-development`, fails at import of `std.nogc_sync_mut.media.daw_session`).
+Unblock: that owner lands, saving through `file_atomic_write` with UTF-8-safe
+SDN escaping of track names, and the spec passes unchanged.

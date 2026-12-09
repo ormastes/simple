@@ -507,7 +507,10 @@ fn rsf_expr_mentions_place_v1(e: HirExpr, place: HirExpr, root: i64) -> bool:
                         return true
             false
 
-fn rsf_expr_may_change_place_v1(e: HirExpr, place: HirExpr, root: i64, captured: Dict<i64, bool>) -> bool:
+fn rsf_is_print_call_name_v1(name: text) -> bool:
+    name == "print" or name == "println" or name == "eprint" or name == "_cli_eprint"
+
+fn rsf_expr_may_change_place_v1(e: HirExpr, place: HirExpr, root: i64, captured: Dict<i64, bool>, print_callees: Dict<i64, bool>) -> bool:
     if rsf_same_place_v1(e, place):
         return true
     match e.kind:
@@ -517,54 +520,55 @@ fn rsf_expr_may_change_place_v1(e: HirExpr, place: HirExpr, root: i64, captured:
                     case HirExprKind.Var(_) | HirExprKind.NamedVar(_, _) | HirExprKind.Field(_, _, _):
                         return false
                     case _: ()
-            return rsf_expr_may_change_place_v1(receiver, place, root, captured)
+            return rsf_expr_may_change_place_v1(receiver, place, root, captured, print_callees)
         case HirExprKind.MethodCall(receiver, method, args, _):
             if rsf_same_place_v1(receiver, place) and rsf_read_only_array_method_v1(method):
                 for arg in args:
-                    if rsf_expr_may_change_place_v1(arg.value, place, root, captured):
+                    if rsf_expr_may_change_place_v1(arg.value, place, root, captured, print_callees):
                         return true
                 return false
             if rsf_is_place_prefix_v1(receiver, place):
                 return true
-            if rsf_expr_may_change_place_v1(receiver, place, root, captured):
+            if rsf_expr_may_change_place_v1(receiver, place, root, captured, print_callees):
                 return true
             for arg in args:
-                if rsf_is_place_prefix_v1(arg.value, place) or rsf_expr_may_change_place_v1(arg.value, place, root, captured):
+                if rsf_is_place_prefix_v1(arg.value, place) or rsf_expr_may_change_place_v1(arg.value, place, root, captured, print_callees):
                     return true
             false
         case HirExprKind.Index(receiver, index):
             if rsf_same_place_v1(receiver, place):
-                return rsf_expr_may_change_place_v1(index, place, root, captured)
-            if rsf_expr_may_change_place_v1(receiver, place, root, captured):
+                return rsf_expr_may_change_place_v1(index, place, root, captured, print_callees)
+            if rsf_expr_may_change_place_v1(receiver, place, root, captured, print_callees):
                 return true
-            rsf_expr_may_change_place_v1(index, place, root, captured)
+            rsf_expr_may_change_place_v1(index, place, root, captured, print_callees)
         case HirExprKind.Call(func, args, _):
-            var callee_name = ""
+            # A print-family callee only reads its arguments. A `Var` callee carries no name, so
+            # its symbol was resolved by the caller (`rsf_ix_print_callees_v1`); unresolved = not print.
+            var is_print = false
             match func.kind:
                 case HirExprKind.Var(csym):
-                    callee_name = csym.name
+                    is_print = print_callees.has(csym.id)
                 case HirExprKind.NamedVar(_, cname):
-                    callee_name = cname
+                    is_print = rsf_is_print_call_name_v1(cname)
                 case _:
                     return true
             if root >= 0 and captured.has(root):
                 return true
-            val is_print = callee_name == "print" or callee_name == "println" or callee_name == "eprint" or callee_name == "_cli_eprint"
             for arg in args:
                 if not is_print and rsf_is_place_prefix_v1(arg.value, place):
                     return true
-                if rsf_expr_may_change_place_v1(arg.value, place, root, captured):
+                if rsf_expr_may_change_place_v1(arg.value, place, root, captured, print_callees):
                     return true
             false
         case HirExprKind.StringLit(_, Some(interps)):
             for interp in interps:
-                if rsf_expr_may_change_place_v1(interp.expr, place, root, captured):
+                if rsf_expr_may_change_place_v1(interp.expr, place, root, captured, print_callees):
                     return true
             false
         case HirExprKind.Block(blk):
-            rsf_block_may_change_place_v1(blk, place, root, captured)
+            rsf_block_may_change_place_v1(blk, place, root, captured, print_callees)
         case HirExprKind.UnsafeBlock(blk):
-            rsf_block_may_change_place_v1(blk, place, root, captured)
+            rsf_block_may_change_place_v1(blk, place, root, captured, print_callees)
         case HirExprKind.Lambda(_, _, captures):
             if root >= 0:
                 for cap in captures:
@@ -575,45 +579,45 @@ fn rsf_expr_may_change_place_v1(e: HirExpr, place: HirExpr, root: i64, captured:
             for child in hir_children_of(HirNode.Expr(e)):
                 match child:
                     case HirNode.Expr(ce):
-                        if rsf_expr_may_change_place_v1(ce, place, root, captured):
+                        if rsf_expr_may_change_place_v1(ce, place, root, captured, print_callees):
                             return true
                     case HirNode.Stmt(cs):
-                        if rsf_stmt_may_change_place_v1(cs, place, root, captured):
+                        if rsf_stmt_may_change_place_v1(cs, place, root, captured, print_callees):
                             return true
                     case _: ()
             false
 
-fn rsf_stmt_may_change_place_v1(stmt: HirStmt, place: HirExpr, root: i64, captured: Dict<i64, bool>) -> bool:
+fn rsf_stmt_may_change_place_v1(stmt: HirStmt, place: HirExpr, root: i64, captured: Dict<i64, bool>, print_callees: Dict<i64, bool>) -> bool:
     match stmt.kind:
         case HirStmtKind.Assign(target, _, value):
-            return rsf_expr_mentions_place_v1(target, place, root) or rsf_expr_may_change_place_v1(value, place, root, captured)
+            return rsf_expr_mentions_place_v1(target, place, root) or rsf_expr_may_change_place_v1(value, place, root, captured, print_callees)
         case HirStmtKind.For(_, iterable, body, _):
-            if not rsf_same_place_v1(iterable, place) and rsf_expr_may_change_place_v1(iterable, place, root, captured):
+            if not rsf_same_place_v1(iterable, place) and rsf_expr_may_change_place_v1(iterable, place, root, captured, print_callees):
                 return true
-            return rsf_block_may_change_place_v1(body, place, root, captured)
+            return rsf_block_may_change_place_v1(body, place, root, captured, print_callees)
         case HirStmtKind.Block(nested):
-            return rsf_block_may_change_place_v1(nested, place, root, captured)
+            return rsf_block_may_change_place_v1(nested, place, root, captured, print_callees)
         case _:
             for child in hir_children_of(HirNode.Stmt(stmt)):
                 match child:
                     case HirNode.Expr(ce):
-                        if rsf_expr_may_change_place_v1(ce, place, root, captured):
+                        if rsf_expr_may_change_place_v1(ce, place, root, captured, print_callees):
                             return true
                     case HirNode.Stmt(cs):
-                        if rsf_stmt_may_change_place_v1(cs, place, root, captured):
+                        if rsf_stmt_may_change_place_v1(cs, place, root, captured, print_callees):
                             return true
                     case _: ()
             false
 
-fn rsf_block_may_change_place_v1(blk: HirBlock, place: HirExpr, root: i64, captured: Dict<i64, bool>) -> bool:
+fn rsf_block_may_change_place_v1(blk: HirBlock, place: HirExpr, root: i64, captured: Dict<i64, bool>, print_callees: Dict<i64, bool>) -> bool:
     for st in blk.stmts:
-        if rsf_stmt_may_change_place_v1(st, place, root, captured):
+        if rsf_stmt_may_change_place_v1(st, place, root, captured, print_callees):
             return true
     if blk.has:
-        return rsf_expr_may_change_place_v1(blk.value, place, root, captured)
+        return rsf_expr_may_change_place_v1(blk.value, place, root, captured, print_callees)
     false
 
-fn rsf_rest_may_change_place_v1(blk: HirBlock, stmt_index: i64, place: HirExpr, bound_sym: i64, captured: Dict<i64, bool>) -> bool:
+fn rsf_rest_may_change_place_v1(blk: HirBlock, stmt_index: i64, place: HirExpr, bound_sym: i64, captured: Dict<i64, bool>, print_callees: Dict<i64, bool>) -> bool:
     """True when statements after `stmt_index` in `blk` may change `place` or `bound_sym`."""
     match place.kind:
         case HirExprKind.Index(_, _) | HirExprKind.TupleIndex(_, _):
@@ -626,11 +630,11 @@ fn rsf_rest_may_change_place_v1(blk: HirBlock, stmt_index: i64, place: HirExpr, 
     var i = stmt_index + 1
     while i < blk.stmts.len():
         val st: HirStmt = blk.stmts[i]
-        if rsf_stmt_may_change_place_v1(st, place, place_root, captured) or rsf_stmt_may_change_place_v1(st, bound_expr, bound_sym, captured):
+        if rsf_stmt_may_change_place_v1(st, place, place_root, captured, print_callees) or rsf_stmt_may_change_place_v1(st, bound_expr, bound_sym, captured, print_callees):
             return true
         i = i + 1
     if blk.has:
-        if rsf_expr_may_change_place_v1(blk.value, place, place_root, captured) or rsf_expr_may_change_place_v1(blk.value, bound_expr, bound_sym, captured):
+        if rsf_expr_may_change_place_v1(blk.value, place, place_root, captured, print_callees) or rsf_expr_may_change_place_v1(blk.value, bound_expr, bound_sym, captured, print_callees):
             return true
     false
 
@@ -4009,6 +4013,29 @@ impl MirLowering:
             case _:
                 None
 
+    me rsf_ix_print_callees_v1(ix: RsfBodyIndexV1) -> Dict<i64, bool>:
+        """Symbol ids of indexed `Var` callees whose resolved name is a print-family builtin."""
+        var out: Dict<i64, bool> = {}
+        var seen: Dict<i64, bool> = {}
+        var i = 0
+        while i < ix.kind.len():
+            if ix.kind[i] == RSF_IX_CALL_V1:
+                match ix.nodes[i]:
+                    case HirNode.Expr(ce):
+                        match ce.kind:
+                            case HirExprKind.Call(func, _, _):
+                                match func.kind:
+                                    case HirExprKind.Var(csym):
+                                        if not seen.has(csym.id):
+                                            seen[csym.id] = true
+                                            if rsf_is_print_call_name_v1(self.bootstrap_resolved_call_name(csym)):
+                                                out[csym.id] = true
+                                    case _: ()
+                            case _: ()
+                    case _: ()
+            i = i + 1
+        out
+
     me scan_array_release_let_v1(fn_: HirFunction, blk: HirBlock, stmt_index: i64, stmt: HirStmt, sid: i64, init_expr: HirExpr, ix: RsfBodyIndexV1):
         """Admit `val r = [..]` / `val r = fresh_array_fn(..)` / a push-built `var r: [T] = []` for release at
         list fall-through and before later returns: one `Let`, every mention after it in its own list, every
@@ -4095,7 +4122,7 @@ impl MirLowering:
                         return
                 ix.ensure_v1(fn_.body)
                 if chain_depth < 2:
-                    if not rsf_rest_may_change_place_v1(blk, stmt_index, push_place, sid, rsf_ix_captured_locals_v1(ix)):
+                    if not rsf_rest_may_change_place_v1(blk, stmt_index, push_place, sid, rsf_ix_captured_locals_v1(ix), self.rsf_ix_print_callees_v1(ix)):
                         return
                 elem_layout = RSF_PRIM_LAYOUT_V1
                 val (pushes, _) = self.rsf_ix_push_scan_v1(ix, fn_.body, sid, elem_layout, false)

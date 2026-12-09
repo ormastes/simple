@@ -1,10 +1,15 @@
 # Package Installation Logic
-# Extracts and installs SPK packages
+# Extracts and installs SPK packages safely using bounded extraction and writer locks.
 
-use std.io
-import std.env
-use std.io
-import std.package_sffi
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.io_runtime.{file_exists, file_copy, file_delete, dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.dir_ops.{is_dir, dir_list}
+use std.nogc_sync_mut.io.file_ops.{file_is_regular_no_follow, package_chmod}
+use std.nogc_sync_mut.package_sffi.{create_symlink, set_permissions}
+use std.nogc_sync_mut.package.paths.{PackagePaths}
+use std.nogc_sync_mut.package.manifest.{PackageManifest}
+use std.nogc_sync_mut.package.safe_extract.{ExtractionLimits, extract_targz_file_to_private_stage}
+use std.db_atomic.{FileLock}
 use std.log.{error, warn, info, debug}
 
 class PackageInstall:
@@ -23,9 +28,12 @@ class PackageInstall:
 
         # Parse installation options
         var is_dry_run = false
+        var expected_sha256 = ""
         for arg in install_args:
             if arg == "--dry-run":
                 is_dry_run = true
+            elif arg.starts_with("--sha256="):
+                expected_sha256 = arg.substring(9, arg.byte_len())
 
         val paths = PackagePaths.from_args(install_args)
 
@@ -37,19 +45,40 @@ class PackageInstall:
         info("package", "Platform: {paths.platform}")
         print ""
 
-        # Extract package to temporary directory
-        val tmp_dir = "/tmp/simple-install-{process.pid()}"
-        dir_create_all(tmp_dir)
+        # Ensure cache parent exists for private staging and writer lock
+        val stage_parent = paths.cache_dir()
+        if not is_dir(stage_parent):
+            dir_create_all(stage_parent)
 
-        info("package", "Extracting package...")
-        val tar_cmd = "tar -xzf {package_path} -C {tmp_dir}"
-        # process_run(tar_cmd)
+        val lock_res = FileLock.acquire(paths.lib_dir() + "/.package", 10)
+        val lock = match lock_res:
+            case Ok(l): l
+            case Err(err):
+                error("package", "Failed to acquire installation lock: {err}")
+                return
+
+        # Extract package safely into private staging directory
+        info("package", "Extracting package safely...")
+        val extract_res = extract_targz_file_to_private_stage(
+            package_path,
+            stage_parent,
+            expected_sha256,
+            ExtractionLimits.defaults()
+        )
+        val receipt = match extract_res:
+            case Ok(r): r
+            case Err(err):
+                lock.release()
+                error("package", "Safe package extraction failed: {err}")
+                return
+        val tmp_dir = receipt.stage_root
 
         # Read manifest
         val manifest_path = tmp_dir + "/manifest.sdn"
         if not file_exists(manifest_path):
             error("package", "Invalid package - missing manifest.sdn")
             dir_remove_all(tmp_dir)
+            lock.release()
             return
 
         val manifest: PackageManifest = PackageManifest.from_file(manifest_path)
@@ -60,7 +89,7 @@ class PackageInstall:
         print ""
 
         # Verify platform compatibility
-        if manifest.platform != "all" and manifest.platform != paths.platform:
+        if manifest.platform != "all" and manifest.platform != "unknown" and manifest.platform != paths.platform:
             warn("package", "Platform mismatch!")
             warn("package", "  Package: {manifest.platform}")
             warn("package", "  System:  {paths.platform}")
@@ -88,7 +117,7 @@ class PackageInstall:
 
         # Install manifest
         if not is_dry_run:
-            fs.copy_file(manifest_path, paths.manifest_path())
+            file_copy(manifest_path, paths.manifest_path())
 
         # Configure PATH
         print ""
@@ -96,8 +125,9 @@ class PackageInstall:
         print ""
         configure_path(paths)
 
-        # Cleanup
+        # Cleanup private staging directory and release lock
         dir_remove_all(tmp_dir)
+        lock.release()
 
 fn create_install_dirs(paths: PackagePaths, dry_run: bool):
     val dirs = [
@@ -118,44 +148,59 @@ fn create_install_dirs(paths: PackagePaths, dry_run: bool):
 fn install_runtime(tmp_dir: text, paths: PackagePaths, dry_run: bool):
     val src = tmp_dir + "/bin/simple"
     val dst = paths.runtime_path()
+    if not file_exists(src):
+        return
 
     if dry_run:
         debug("package", "Would install: {src} -> {dst}")
     else:
-        fs.copy_file(src, dst)
-        fs.set_permissions(dst, 0o755)
+        file_copy(src, dst)
+        set_permissions(dst, 0o755)
 
 fn install_stdlib(tmp_dir: text, paths: PackagePaths, dry_run: bool):
     val src_dir = tmp_dir + "/lib/simple/stdlib"
 
-    if not file_exists(src_dir):
+    if not is_dir(src_dir):
         return
 
-    val files = fs.list_files(src_dir)
+    val files = dir_list(src_dir)
     for file in files:
         val src = src_dir + "/" + file
         val dst = paths.stdlib_dir() + "/" + file
+        if not file_is_regular_no_follow(src):
+            continue
 
         if dry_run:
             debug("package", "Would install: {file}")
         else:
-            fs.copy_file(src, dst)
+            file_copy(src, dst)
 
 fn install_apps(tmp_dir: text, paths: PackagePaths, dry_run: bool):
     val src_dir = tmp_dir + "/lib/simple/app"
 
-    if not file_exists(src_dir):
+    if not is_dir(src_dir):
         return
 
-    val app_dirs = fs.list_dirs(src_dir)
-    for app in app_dirs:
+    val entries = dir_list(src_dir)
+    for app in entries:
         val src = src_dir + "/" + app
         val dst = paths.app_dir() + "/" + app
-
         if dry_run:
             debug("package", "Would install: {app}/")
-        else:
-            fs.copy_dir(src, dst)
+        elif is_dir(src):
+            _copy_dir_recursive(src, dst)
+        elif file_is_regular_no_follow(src):
+            file_copy(src, dst)
+
+fn _copy_dir_recursive(src_dir: text, dst_dir: text):
+    dir_create_all(dst_dir)
+    for item in dir_list(src_dir):
+        val src = src_dir + "/" + item
+        val dst = dst_dir + "/" + item
+        if is_dir(src):
+            _copy_dir_recursive(src, dst)
+        elif file_is_regular_no_follow(src):
+            file_copy(src, dst)
 
 fn create_symlinks(paths: PackagePaths, dry_run: bool):
     val symlink = paths.bin_dir() + "/simple"
@@ -164,24 +209,23 @@ fn create_symlinks(paths: PackagePaths, dry_run: bool):
     if dry_run:
         debug("package", "Would create symlink: {symlink} -> {target}")
     else:
-        # Remove existing symlink if present
         if file_exists(symlink):
             file_delete(symlink)
 
-        fs.create_symlink(target, symlink)
+        create_symlink(target, symlink)
 
 fn configure_path(paths: PackagePaths):
     val bin_dir = paths.bin_dir()
 
     # Check if bin_dir is already in PATH
-    val current_path = env.get("PATH") ?? ""
+    val current_path = env_get("PATH")
     if current_path.contains(bin_dir):
         info("package", "PATH is already configured.")
         info("package", "You can now run: simple --version")
         return
 
     # Detect shell
-    val shell = env.get("SHELL") ?? ""
+    val shell = env_get("SHELL")
 
     print "To use Simple, add the following to your PATH:"
     print ""

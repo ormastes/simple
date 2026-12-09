@@ -219,14 +219,33 @@ pub fn verified_cas_get_v1(
         _cas_close_address(address)
         return Err(_cas_error(CacheErrorCodeV1.CacheCorrupt,
             RetryClassV1.Never, "cas-object-not-regular-or-oversized"))
-    var encoded_bytes = _cas_zero_bytes(encoded_size)
-    val read_count = cache_host_pread_receipt_v1(object, 0, encoded_bytes)
-    if read_count != encoded_size:
-        _ = _cas_quarantine(address, object, digest)
-        _ = cache_host_close_object_v1(object)
-        _cas_close_address(address)
-        return Err(_cas_error(CacheErrorCodeV1.CacheCorrupt,
-            RetryClassV1.Never, "cas-object-receipt-changed"))
+    var encoded_bytes: [u8] = []
+    if is_interpreter_runtime() and encoded_size <= 16777216:
+        val rel_path = "cas/{kind}/{digest.substring(0, 2)}/{digest.substring(2, 4)}/{digest.substring(4, 64)}"
+        match read_only_file_view_read_beneath_bounded_v1(root, rel_path, encoded_size):
+            case Ok(read_bytes):
+                if read_bytes.len() != encoded_size:
+                    _ = _cas_quarantine(address, object, digest)
+                    _ = cache_host_close_object_v1(object)
+                    _cas_close_address(address)
+                    return Err(_cas_error(CacheErrorCodeV1.CacheCorrupt,
+                        RetryClassV1.Never, "cas-object-receipt-changed"))
+                encoded_bytes = read_bytes
+            case Err(_):
+                _ = _cas_quarantine(address, object, digest)
+                _ = cache_host_close_object_v1(object)
+                _cas_close_address(address)
+                return Err(_cas_error(CacheErrorCodeV1.CacheCorrupt,
+                    RetryClassV1.Never, "cas-object-receipt-changed"))
+    else:
+        encoded_bytes = _cas_zero_bytes(encoded_size)
+        val read_count = cache_host_pread_receipt_v1(object, 0, encoded_bytes)
+        if read_count != encoded_size:
+            _ = _cas_quarantine(address, object, digest)
+            _ = cache_host_close_object_v1(object)
+            _cas_close_address(address)
+            return Err(_cas_error(CacheErrorCodeV1.CacheCorrupt,
+                RetryClassV1.Never, "cas-object-receipt-changed"))
     val encoded = bytes_to_string(encoded_bytes)
     val decoded_result = _cas_hex_decode(encoded, max_envelope_bytes)
     val bytes = match decoded_result:

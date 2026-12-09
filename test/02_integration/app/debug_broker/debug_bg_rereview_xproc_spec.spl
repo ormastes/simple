@@ -8,7 +8,7 @@
 #   (as cli_debug_ci_supervisor_spec does) before a real `assert`; the interpreter's own
 #   emission is covered by test/01_unit/app/cli/standalone_run_on_assert_spec.spl.
 # N-P1-2: `--output session` output is readable through `wait --after N` (text + --json).
-# N-P1-3: two concurrent waiters must not make a third `--bg` refuse with "live owner".
+# N-P1-3: four concurrent waiters must not make a further `--bg` refuse with "live owner".
 use std.spec.{describe, it, expect}
 use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
 use std.nogc_sync_mut.io.process_ops.{process_spawn_async, process_wait}
@@ -110,24 +110,27 @@ describe "simple debug --bg re-review fixes across processes":
         expect(line_with(past.0, "[1 stdout]")).to_equal("")
         stop_owner("so")
 
-    it "two concurrent waiters do not make a third --bg refuse a live owner":
+    it "four concurrent waiters do not make a further --bg refuse a live owner":
         fresh("cw")
         val a = debug_run(["--bg", "--daemon", "cw"] + sleeper())
         expect(a.2).to_equal(0)
         val owner = read_daemon_pid(broker_config(ROOT, "cw").lock_path)
-        val w1 = process_spawn_async(simple_bin(), ["run", MAIN, "wait", "cw/d1", "--after", "99", "--timeout", "20s"])
-        val w2 = process_spawn_async(simple_bin(), ["run", MAIN, "wait", "cw/d1", "--after", "99", "--timeout", "20s"])
-        expect(w1 > 0).to_equal(true)
-        expect(w2 > 0).to_equal(true)
-        # Let both waiters reach the owner and start looping on wait slices.
+        # Four waiters: before N-P1-3 one cycle drained every wait (4 x 250 ms slice), well past
+        # the client's 500 ms ping deadline; two waiters sat on that boundary and did not discriminate.
+        var ws: [i64] = []
+        for _ in 0..4:
+            val w = process_spawn_async(simple_bin(), ["run", MAIN, "wait", "cw/d1", "--after", "99", "--timeout", "20s"])
+            expect(w > 0).to_equal(true)
+            ws.push(w)
+        # Let the waiters reach the owner and start looping on wait slices.
         thread_sleep(8000)
         val c = debug_run(["--bg", "--daemon", "cw"] + sleeper())
         expect(c.1.contains("refusing to replace a live owner")).to_equal(false)
         expect(c.2).to_equal(0)
         expect(line_with(c.0, "RUNNING")).to_equal("RUNNING cw/d2")
         expect(read_daemon_pid(broker_config(ROOT, "cw").lock_path)).to_equal(owner)
-        process_wait(w1, 60000)
-        process_wait(w2, 60000)
+        for w in ws:
+            process_wait(w, 60000)
         debug_run(["close", "cw/d1"])
         debug_run(["close", "cw/d2"])
         stop_owner("cw")

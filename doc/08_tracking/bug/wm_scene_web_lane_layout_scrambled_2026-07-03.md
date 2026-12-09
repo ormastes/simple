@@ -59,3 +59,14 @@ split whatever remains into scene-HTML vs renderer bugs.
 
 - Verified on ARM64 Linux (`--mode=interpreter`): `simple_web_backdrop_admission_spec.spl` `3/3 PASS`, `glass_css_backdrop_admission_spec.spl` `5/5 PASS`; `backdrop_filter_blur_chrome159_spec.spl`, `wm_scene_spec.spl`, and `wm_scene_css_render_perf_spec.spl` timed out at 50s (`rc=124`).
 - `simple_web_html_layout_renderer_compose_support.spl:564` (`cpu-raster-backdrop-sampling-unavailable`) and `simple_web_html_layout_renderer_core.spl:2297` (`native-device-backdrop-path-pending`) confirm residual `backdrop-filter` blur and `host_compositor` gate timeout remain `open`.
+
+
+## 2026-12-09 Verification Addendum (`W7-9`)
+
+- **Status:** remains `open`
+- **Host specs verified (`--mode=interpreter --no-session-daemon --sequential`):**
+  - `test/01_unit/lib/gc_async_mut/gpu/browser_engine/simple_web_backdrop_admission_spec.spl`: `3 passed, 0 failed`
+  - `test/01_unit/lib/common/ui/glass_css_backdrop_admission_spec.spl`: `5 passed, 0 failed`
+  - `test/01_unit/os/compositor/wm_aetheric_web_material_spec.spl`: `1 passed, 0 failed`
+  - `test/01_unit/browser_engine/backdrop_filter_blur_chrome159_spec.spl` and `test/01_unit/os/compositor/wm_scene_css_render_perf_spec.spl` timed out at 55s (`rc=124`).
+- `simple_web_html_layout_renderer_compose_support.spl:564` (`cpu-raster-backdrop-sampling-unavailable`) and `simple_web_html_layout_renderer_core.spl:2297` (`native-device-backdrop-path-pending`) remain open alongside the `host_compositor` gate timeout.

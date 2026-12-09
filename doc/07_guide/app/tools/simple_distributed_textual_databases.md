@@ -95,6 +95,57 @@ the omitted context. A copied bare integer has no safe meaning and must be
 rejected. Accepted numbers are never reused, derived from row count, or
 renumbered by compaction.
 
+### Retained identity projection library contract
+
+The SCV library exports two typed projection operations from
+`std.scv.db_identity_resolve`:
+
+```simple:skip
+use std.scv.db_identity_resolve.db_resolve_reference
+use std.scv.db_identity_resolve.db_resolve_operations
+```
+
+| Signature | Contract |
+|---|---|
+| `db_resolve_reference(ref: EntityRef, identities: IdentityMap) -> Result<EntityRef, text>` | For a validated retained identity generation, return the same valid provisional reference in the matching namespace, or resolve a settled alias to its mapped provisional UID. A successful result is a reference to the stable identity, not a grant to access a row. |
+| `db_resolve_operations(operations: [DbOperation], identities: IdentityMap) -> Result<[DbOperation], text>` | Validate the whole identity map first. Return a new list in original operation order with entity references normalized, including typed references inside fields, edit values, collection values and expected-field preconditions. Preserve the operation kind, field names, dots, observed sets and precondition base/revision; no signed input bytes are rewritten. |
+
+The single-reference operation expects the retained generation to have been
+validated by its owner. It does not revalidate the whole map on every query.
+The settled case compares namespace, epoch, kind and sequence, scans the
+bindings once, refuses multiple matching bindings, and validates the selected
+UID's kind and namespace. A valid provisional reference does not need a
+settlement binding. A malformed reference returns `SCVDB_ENTITY_REF`; an
+incompatible namespace, epoch or selected UID returns `SCVDB_ALIAS_CONTEXT`;
+multiple matching bindings return `SCVDB_IDENTITY_AMBIGUOUS`; an unresolved
+alias returns `SCVDB_IDENTITY_UNKNOWN`. These are result errors, not row
+existence or authorization outcomes.
+
+The batch operation propagates any whole-map validation failure and any
+reference/value-resolution error; it does not return a partially normalized
+batch on failure. Recursive typed collection traversal refuses depth above 64
+with `SCVDB_DEPTH_QUOTA`. Plain scalar values are retained. It creates result
+lists and may allocate; the whole-map validation and repeated reference
+lookups are not a constant-time batch guarantee. Neither operation performs
+filesystem/network I/O, publishes a settlement, changes signed records or
+exposes an externally held resource or cancellation handle. No installed
+SDK/profile compatibility or allocation-free guarantee is established.
+
+**Executed scope.** At `f37bdcd2d027`, the admitted Stage2/core-c-bootstrap
+[native issue snapshot fixture](../../../../test/fixtures/devhub/issue_snapshot_read/main.spl)
+used the real single-reference owner through the DevHub read adapter. It
+resolved provisional and settled references to the same row after reopening
+actual local row/identity wire pairs, rejected foreign namespace and a
+synthetic ambiguous alias, and checked the adapter's 65,536-row bound. The
+adapter deliberately maps resolver failures to `issue_unavailable`; the
+fixture is not a direct assertion of every individual resolver error string.
+The batch contract above is source-reviewed; this receipt does not qualify
+its full traversal/error matrix. See [owner design and native receipt](../../../05_design/app/devhub/issue_snapshot_read_v1.md)
+and [resolver source](../../../../src/lib/scv/db_identity_resolve.spl). The
+source module, adapter and fixture are byte-identical to the tested source at
+this review pin; hosted authorization, installed import and cross-backend
+conformance remain separate gates.
+
 ## Settlement workflow
 
 The planned settlement worker performs this sequence:

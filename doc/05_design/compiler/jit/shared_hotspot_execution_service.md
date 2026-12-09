@@ -566,7 +566,7 @@ existing TODO 584 (§2.7). Row 584 stays open for its guard-exit half until
 | 660 | `src/lib/common/exec_contract` contracts + pure policy + specs | this doc landing |
 | 661 | `TieredJitManager` registers/plans/publishes through the contracts; `ProfileKey`-keyed counters; `safe_deopt` removed from eligibility | 660 |
 | 662 | `EntryCell` on `joinpoint_slots`/`hot_swap_pin`; version states and retirement | 661; hot-swap segment wiring (existing remaining work) |
-| 663 | Seed JIR v1 decode + validate + lower + `rt_jit_compile_ir` (the "584" item), phase A | seed sandbox lane PR |
+| 663 | Seed JIR v1 decode + validate + lower + `rt_jit_compile_ir` (the "584" item), phase A | seed sandbox lane PR; `rotl`/`rotr`/`clz`/`ctz`/`popcnt` lowered in `jit_jir.rs` (2026-12-09), `OP_CONST_F32` remains `E-JIR-900` |
 | 664 | Typed call descriptor extern + E2/E3 evidence | 663 |
 | 665 | JIR phase B linear memory | 663, seed trap path |
 | 666 | Converge `lib/nogc_sync_mut/jit/tiered_jit.spl` and JS `JitCompiler` profiling onto the service | 661 |
