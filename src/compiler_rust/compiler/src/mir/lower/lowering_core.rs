@@ -3923,6 +3923,7 @@ impl<'a> MirLowerer<'a> {
             .collect();
 
         let mut mir_func = MirFunction::new(func.name.clone(), func.return_type, func.visibility);
+        mir_func.closure_box_releases = self.struct_releases;
 
         // Populate metadata for AOP join point matching
         mir_func.module_path = self.current_module_path();

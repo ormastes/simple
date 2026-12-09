@@ -786,16 +786,29 @@ Traps:
     parameter whose every mention is a direct operand of `+ - * / %` or
     `< > <= >=` against a number/`any`, is "consumed"; an f64 result, or an
     `any` body whose every result leaf is such arithmetic, is "fresh".
+  - the facts travel WITH the closure: `compile_closure_create` stamps
+    `LambdaBoundaryFacts::encode()` (16 bits: consumed mask bits 0..10,
+    arity+1 in bits 11..14, fresh result bit 15; 0 = nothing known) via
+    `rt_closure_set_boundary_facts`, only for a closure over `L$boxed`. A
+    named fn value (`GlobalLoad` of `F$boxed`) gets the thunk's own facts
+    (f32/f64 param consumed, f32/f64 result fresh), recorded by
+    `closure_boxed_entry::record_named_fn_value_facts`. Rust keeps the word in
+    `RuntimeClosure.reserved`, C in `RtCoreClosure.reserved[2]`.
   - the boxed door (`compile_indirect_call`) frees a box it owns (its own
     `rt_value_float`, or a MIR `BoxFloat` read only by this call in this block)
-    via `rt_float_release_fresh`, only when `fn_ptr` equals the `L$boxed` of a
-    lambda this function creates whose facts cover the position. A fresh `any`
-    result read only by the next `UnboxFloat` is freed by that decode
-    (`InstrContext::closure_result_release`).
+    via `rt_float_release_fresh` when the callee closure's word
+    (`rt_closure_boundary_facts`) has the call's arity and the position's
+    consumed bit -- whoever created the closure (param, struct field,
+    factory). A fresh `any` result read only by the next `UnboxFloat` is
+    freed by that decode (`InstrContext::closure_result_release`). Gated by
+    `MirFunction::closure_box_releases` (off in the JIT sandbox, whose
+    allow-list has neither helper).
   - `lower_binary_expr` frees the `BoxFloat` of the concrete f64 side right
     after the mixed `rt_any_*` helper; no `rt_any_*` keeps an operand.
-  - A closure from anywhere else (a param, another function, `arr.map`) still
-    leaks on the boxed door. `rt_float_release_fresh` must be a codegen root
+  - Still leaking: closures without facts (an imported fn value, a
+    module-level `val G = F` closure, an LLVM-built closure, >11 params) and
+    runtime callers (`arr.map`). `rt_float_release_fresh`,
+    `rt_closure_set_boundary_facts` and `rt_closure_boundary_facts` must be codegen roots
     (`common_backend::runtime_symbol_is_codegen_root`) or the JIT drops the
     module with "missing runtime fn". Pinned by
     `compiler/tests/closure_boundary_box_release.rs`.

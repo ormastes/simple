@@ -232,6 +232,30 @@ pub extern "C" fn rt_closure_func_ptr(closure: RuntimeValue) -> *const u8 {
         .map_or(std::ptr::null(), |p| unsafe { (*p).func_ptr })
 }
 
+/// Todo 1124: record what the closure's entry does with the `f64` boxes that
+/// cross it (the compiler's `LambdaBoundaryFacts`, encoded in 16 bits), so a
+/// call site in ANY function -- not only the one that created the closure --
+/// can free a box the entry provably consumed or answered fresh. Written once
+/// by the creating code, right after `rt_closure_new`; 0 (the default) means
+/// "nothing known" and frees nothing. Answers 1 when stored.
+#[no_mangle]
+pub extern "C" fn rt_closure_set_boundary_facts(closure: RuntimeValue, facts: i64) -> i64 {
+    let Some(clos) = get_typed_ptr_mut::<RuntimeClosure>(closure, HeapObjectType::Closure) else {
+        return 0;
+    };
+    unsafe {
+        (*clos).reserved = (facts as u64 & 0xFFFF) as u32;
+    }
+    1
+}
+
+/// The facts word `rt_closure_set_boundary_facts` stored; 0 for a closure
+/// without facts or a value that is not a closure.
+#[no_mangle]
+pub extern "C" fn rt_closure_boundary_facts(closure: RuntimeValue) -> i64 {
+    get_typed_ptr::<RuntimeClosure>(closure, HeapObjectType::Closure).map_or(0, |p| unsafe { (*p).reserved as i64 })
+}
+
 /// Free a heap-allocated closure.
 #[no_mangle]
 pub extern "C" fn rt_closure_free(closure: RuntimeValue) {

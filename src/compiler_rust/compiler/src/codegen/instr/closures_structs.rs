@@ -536,11 +536,14 @@ pub(crate) fn compile_closure_create<M: Module>(
     // `rt_closure_func_ptr` rejected it and every `arr.map(lambda)` silently
     // answered an EMPTY array, which is why such shapes were refused outright.
     let boxed_name = crate::codegen::boxed_entry_name(func_name);
-    let entry_addr: Option<cranelift_codegen::ir::Value> = ctx
-        .func_ids
-        .get(boxed_name.as_str())
-        .or_else(|| ctx.func_ids.get(func_name))
-        .copied()
+    let boxed_id = ctx.func_ids.get(boxed_name.as_str()).copied();
+    // Todo 1124: the lambda's boundary facts describe its BOXED entry, so only
+    // a closure over `L$boxed` carries them (every other entry: 0, no facts).
+    let facts_word = boxed_id
+        .and_then(|_| ctx.func.lambda_boundary_facts.get(func_name))
+        .map_or(0, crate::mir::LambdaBoundaryFacts::encode);
+    let entry_addr: Option<cranelift_codegen::ir::Value> = boxed_id
+        .or_else(|| ctx.func_ids.get(func_name).copied())
         .map(|func_id| {
             let func_ref = ctx.module.declare_func_in_func(func_id, builder.func);
             builder.ins().func_addr(types::I64, func_ref)
@@ -612,6 +615,10 @@ pub(crate) fn compile_closure_create<M: Module>(
     let _ = capture_offsets;
     let count_val = builder.ins().iconst(types::I32, captures.len() as i64);
     let closure_val = call_runtime_2(ctx, builder, "rt_closure_new", fn_addr, count_val);
+    if facts_word != 0 {
+        let word = builder.ins().iconst(types::I64, facts_word);
+        call_runtime_2(ctx, builder, "rt_closure_set_boundary_facts", closure_val, word);
+    }
 
     // Captures are seated through `rt_closure_set_capture`, which stores the
     // word VERBATIM. That is deliberate: the transport is bit-preserving, so a
@@ -726,45 +733,43 @@ pub(crate) fn compile_indirect_call<M: Module>(
         }
         call_args.push(boxed);
     }
-    let releasers = boundary_releasers(ctx, builder, args.len());
+    // What the callee's boundary facts may let this call free: its argument
+    // boxes, an f64 result it decodes here, or an `any` result whose only
+    // reader is the next `UnboxFloat` (that decode frees it; the merge must
+    // have no other predecessor).
+    let float_result = dest.is_some() && matches!(return_type, TypeId::F32 | TypeId::F64);
+    let unbox_only_result = dest
+        .filter(|d| direct_blocks.is_empty() && ctx.closure_release_plan.unbox_only_results.contains(d))
+        .filter(|_| return_type != TypeId::VOID && !float_result);
+    let facts = (ctx.closure_release_plan.enabled
+        && args.len() <= crate::mir::LambdaBoundaryFacts::MAX_PARAMS
+        && (!owned_boxes.is_empty() || float_result || unbox_only_result.is_some()))
+    .then(|| closure_boundary_facts(ctx, builder, closure_ptr, args.len()));
 
     let call = builder.ins().call_indirect(sig_ref, fn_ptr, &call_args);
     let tagged_result = builder.inst_results(call)[0];
-    // The callee is one of this function's lambdas whose entry consumed the
-    // box: nothing can reach it any more.
-    for (i, boxed) in owned_boxes {
-        let consumers: Vec<_> = releasers
-            .iter()
-            .filter(|(_, facts)| facts.consumed_params[i])
-            .map(|(addr, _)| *addr)
-            .collect();
-        if let Some(hit) = entry_is_any_of(builder, fn_ptr, &consumers) {
+    // The callee's entry consumed the box: nothing can reach it any more.
+    if let Some((word, valid)) = facts {
+        for (i, boxed) in owned_boxes {
+            let hit = facts_flag(builder, word, valid, 1 << i);
             emit_release_if(ctx, builder, hit, boxed);
         }
     }
-    let fresh_result_entries: Vec<_> = releasers
-        .iter()
-        .filter(|(_, facts)| facts.fresh_result)
-        .map(|(addr, _)| *addr)
-        .collect();
+    let fresh_result =
+        facts.map(|(word, valid)| (word, valid, crate::mir::LambdaBoundaryFacts::FRESH_RESULT_BIT));
     let result = if dest.is_some() {
         let tagged = tagged_result;
         if return_type == TypeId::VOID {
             tagged
         } else {
             let value = unbox_from_closure_boundary(ctx, builder, tagged, return_type);
-            if matches!(return_type, TypeId::F32 | TypeId::F64) {
-                // Decoded to a raw double: the answered box is dead now.
-                if let Some(hit) = entry_is_any_of(builder, fn_ptr, &fresh_result_entries) {
+            if let Some((word, valid, bit)) = fresh_result {
+                let hit = facts_flag(builder, word, valid, bit);
+                if float_result {
+                    // Decoded to a raw double: the answered box is dead now.
                     emit_release_if(ctx, builder, hit, tagged);
-                }
-            } else if let Some(d) = dest {
-                // An `any` result whose only reader is the next `UnboxFloat`:
-                // that decode frees it (merge has no other predecessor).
-                if direct_blocks.is_empty() && ctx.closure_release_plan.unbox_only_results.contains(d) {
-                    if let Some(hit) = entry_is_any_of(builder, fn_ptr, &fresh_result_entries) {
-                        ctx.closure_result_release.insert(*d, hit);
-                    }
+                } else if let Some(d) = unbox_only_result {
+                    ctx.closure_result_release.insert(d, hit);
                 }
             }
             value
@@ -4239,13 +4244,18 @@ fn redirect_to_trait_vtable<M: Module>(
     builder.block_params(merge)[0]
 }
 
-/// Todo 1124: per function, what its indirect calls may free (see
-/// `crate::mir::LambdaBoundaryFacts`). Empty unless the function creates a
-/// lambda with recorded facts, so most functions pay one map probe.
+/// Todo 1124: per function, which f64 boxes its indirect calls may free. A
+/// call frees one only when the callee closure's boundary facts allow it:
+/// the facts word `rt_closure_boundary_facts` reads back, stamped at creation
+/// (`compile_closure_create`) from `crate::mir::LambdaBoundaryFacts`. The
+/// facts travel with the closure, so this holds for a closure the function
+/// was handed (a parameter, a struct field, a factory's result) as much as
+/// for one it created. Disabled for a function without indirect calls or
+/// with releases off (the JIT sandbox).
 #[derive(Default)]
 pub(crate) struct ClosureReleasePlan {
-    /// `(func_name, facts)` of each distinct lambda the function creates.
-    lambdas: Vec<(String, crate::mir::LambdaBoundaryFacts)>,
+    /// The function's indirect calls may read facts and free boxes.
+    pub(crate) enabled: bool,
     /// `BoxFloat` dests defined once and read once, by an `IndirectCall`
     /// later in the same block: a box made for that call alone.
     pub(crate) call_owned_boxes: std::collections::HashSet<VReg>,
@@ -4258,23 +4268,14 @@ pub(crate) fn closure_release_plan(func: &crate::mir::MirFunction) -> ClosureRel
     use crate::mir::MirInst;
     use std::collections::HashMap;
     let mut plan = ClosureReleasePlan::default();
-    if func.lambda_boundary_facts.is_empty() {
+    let has_indirect_call = func
+        .blocks
+        .iter()
+        .any(|block| block.instructions.iter().any(|inst| matches!(inst, MirInst::IndirectCall { .. })));
+    if !func.closure_box_releases || !has_indirect_call {
         return plan;
     }
-    for block in &func.blocks {
-        for inst in &block.instructions {
-            if let MirInst::ClosureCreate { func_name, .. } = inst {
-                if let Some(facts) = func.lambda_boundary_facts.get(func_name) {
-                    if !plan.lambdas.iter().any(|(name, _)| name == func_name) {
-                        plan.lambdas.push((func_name.clone(), facts.clone()));
-                    }
-                }
-            }
-        }
-    }
-    if plan.lambdas.is_empty() {
-        return plan;
-    }
+    plan.enabled = true;
     let mut uses: HashMap<VReg, usize> = HashMap::new();
     let mut defs: HashMap<VReg, usize> = HashMap::new();
     for block in &func.blocks {
@@ -4317,45 +4318,33 @@ pub(crate) fn closure_release_plan(func: &crate::mir::MirFunction) -> ClosureRel
     plan
 }
 
-/// The entry addresses of this function's lambdas whose facts cover a call
-/// with `nargs` arguments.
-fn boundary_releasers<M: Module>(
+/// The callee closure's boundary facts for a call with `nargs` arguments
+/// (`rt_closure_boundary_facts`), and the `i8` flag "the facts describe this
+/// arity". A closure without facts answers 0, whose arity field never
+/// matches, so nothing is freed.
+fn closure_boundary_facts<M: Module>(
     ctx: &mut InstrContext<'_, M>,
     builder: &mut FunctionBuilder,
+    closure_ptr: cranelift_codegen::ir::Value,
     nargs: usize,
-) -> Vec<(cranelift_codegen::ir::Value, crate::mir::LambdaBoundaryFacts)> {
-    let plan = ctx.closure_release_plan;
-    let mut out = Vec::new();
-    for (name, facts) in &plan.lambdas {
-        if facts.consumed_params.len() != nargs {
-            continue;
-        }
-        let boxed_name = crate::codegen::boxed_entry_name(name);
-        let Some(&id) = ctx.func_ids.get(boxed_name.as_str()) else {
-            continue;
-        };
-        let fref = ctx.module.declare_func_in_func(id, builder.func);
-        let addr = builder.ins().func_addr(types::I64, fref);
-        out.push((addr, facts.clone()));
-    }
-    out
+) -> (cranelift_codegen::ir::Value, cranelift_codegen::ir::Value) {
+    use crate::mir::LambdaBoundaryFacts as Facts;
+    let facts = call_runtime_1(ctx, builder, "rt_closure_boundary_facts", closure_ptr);
+    let arity = builder.ins().band_imm(facts, Facts::ARITY_MASK);
+    let valid = builder.ins().icmp_imm(IntCC::Equal, arity, Facts::arity_field(nargs));
+    (facts, valid)
 }
 
-/// `fn_ptr` equals one of `entries`, as an `i8` flag; `None` for no entries.
-fn entry_is_any_of(
+/// `valid && (facts & bit) != 0`, as an `i8` flag.
+fn facts_flag(
     builder: &mut FunctionBuilder,
-    fn_ptr: cranelift_codegen::ir::Value,
-    entries: &[cranelift_codegen::ir::Value],
-) -> Option<cranelift_codegen::ir::Value> {
-    let mut hit: Option<cranelift_codegen::ir::Value> = None;
-    for addr in entries {
-        let eq = builder.ins().icmp(IntCC::Equal, fn_ptr, *addr);
-        hit = Some(match hit {
-            Some(h) => builder.ins().bor(h, eq),
-            None => eq,
-        });
-    }
-    hit
+    facts: cranelift_codegen::ir::Value,
+    valid: cranelift_codegen::ir::Value,
+    bit: i64,
+) -> cranelift_codegen::ir::Value {
+    let masked = builder.ins().band_imm(facts, bit);
+    let set = builder.ins().icmp_imm(IntCC::NotEqual, masked, 0);
+    builder.ins().band(valid, set)
 }
 
 /// `if flag { rt_float_release_fresh(boxed) }`, continuing in a new block.

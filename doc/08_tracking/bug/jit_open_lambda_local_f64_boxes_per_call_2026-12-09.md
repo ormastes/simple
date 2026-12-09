@@ -1,6 +1,6 @@
 # JIT: an unannotated lambda local called with f64 heap-boxes 3 floats per call (2026-12-09)
 
-**Status:** FIXED for lambdas created in the calling function (todo 1124, 2026-12-09); see "Todo 1124" below. **Lane:** seed Cranelift JIT (`src/compiler_rust`).
+**Status:** FIXED for lambdas created in the calling function and for closures/named fns passed in (todo 1124, 2026-12-09); see "Todo 1124" below. **Lane:** seed Cranelift JIT (`src/compiler_rust`).
 
 ## Symptom
 
@@ -103,6 +103,57 @@ must keep their values:
 Forcing both facts to `true` makes 6 of these cases fail on the JIT, so the
 tests do check the guard.
 
-**Residual (open):** a closure the caller did not create gets no facts, for
-example one passed in as a parameter. It still leaks its argument and result
-boxes: `apply(f, x)` in a 1e6 loop is 115 MB on base and 110 MB on the fix.
+## Closures passed in (2026-12-09, work/closure-passin-1124-20261209)
+
+The residual above -- a closure the calling function did not create (a
+parameter, a struct field, a factory's result) had no facts and leaked -- is
+fixed by carrying the facts on the closure object instead of comparing entry
+addresses:
+
+- `compile_closure_create` stamps `LambdaBoundaryFacts::encode()` (16 bits:
+  bit `i` = parameter `i` consumed, bits 11..14 = arity + 1, bit 15 = fresh
+  result; 0 = nothing known) with `rt_closure_set_boundary_facts`, only for a
+  closure over the lambda's `L$boxed` entry. Rust stores it in
+  `RuntimeClosure.reserved`, C in `RtCoreClosure.reserved[2]`; a new closure
+  is 0, so closures from anywhere else (LLVM, runtime, imports) free nothing.
+- A named function used as a value (`GlobalLoad` of `F$boxed`) gets the
+  thunk's own facts (`closure_boxed_entry::record_named_fn_value_facts`):
+  the thunk decodes an f32/f64 parameter and boxes an f32/f64 result afresh,
+  so those are sound from the thunk alone, whatever the body does.
+- `compile_indirect_call` reads the word with `rt_closure_boundary_facts`
+  only when the call owns a box or decodes a float/unbox-only result, checks
+  the arity field against the call, and frees per position. The same-function
+  entry-pointer compare is gone (the stamped word covers it).
+- Gated by `MirFunction::closure_box_releases` (= `struct_releases`; off in
+  the JIT sandbox).
+
+Seed release binary, base `5393fb29bdd70ca0` (6626b24708d) vs fixed
+`d25b3ca4dca37c77`, `SIMPLE_EXECUTION_MODE=jit`:
+
+| repro (1e7 calls) | base | fixed |
+|-------------------|------|-------|
+| `run(\x: x * 0.5 + k, n)`, callee loops over a `fn(f64) -> f64` param | 6.69 s, 641 MB | 2.04 s, 30 MB |
+| `run(half, n)`, named `fn half(x: f64) -> f64` | 6.76 s, 641 MB | 2.01 s, 30 MB |
+| factory closure stored in a struct field, called by a third fn | 10.25 s, 643 MB | 5.14 s, 30 MB |
+| same-function open lambda (previous fix) | 3.02 s, 29 MB | 2.96-3.10 s, 30 MB (noise) |
+| `fn(i64) -> i64` param (control) | 0.10 s, 30 MB | 0.10 s, 30 MB |
+
+Tests added to `closure_boundary_box_release.rs`: growth bounds for a typed
+param, two params kept in an untyped array, a struct-field factory closure
+and a named fn; values (JIT == interpreter) for identity/keeper pairs through
+a param, an argument read from a caller-held array, a closure answering a
+struct, a returned capturing closure, closures in struct fields, a named fn
+and a lambda through one param, `fn(i64, f64) -> f64` / `fn(f64) -> i64`, a
+closure forwarded through two callees, a 12-parameter closure (word
+overflow: no facts) and `arr.map` plus a callee. Forcing every word to
+"all consumed, fresh" fails 11 of these on the JIT.
+
+**Still leaking (no facts):** a closure from an imported fn value or a
+module-level `val G = F`, an LLVM-built closure, a closure with more than 11
+parameters, and a closure the runtime calls (`arr.map`). `apply(f, x)`
+small enough to be inlined was already flat (the same-function path).
+
+**Found on the way:** the seed refuses `fn collect(f: fn(f64) -> [f64], ..)`
+called with `val f: fn(f64) -> [f64] = \x: [x]` with a self-contradictory
+E1003 ("declared `fn(f64) -> [f64]` but is passed a function
+`fn(f64) -> [f64]`").

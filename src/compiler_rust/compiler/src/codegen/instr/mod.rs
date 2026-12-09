@@ -610,6 +610,17 @@ pub fn compile_instruction<M: Module>(
                 let addr = builder.ins().func_addr(types::I64, func_ref);
                 let count = builder.ins().iconst(types::I32, 0);
                 let closure = helpers::call_runtime_2(ctx, builder, "rt_closure_new", addr, count);
+                // Todo 1124: the thunk's boundary facts
+                // (`closure_boxed_entry::record_named_fn_value_facts`).
+                let facts_word = ctx
+                    .func
+                    .lambda_boundary_facts
+                    .get(global_name.as_str())
+                    .map_or(0, crate::mir::LambdaBoundaryFacts::encode);
+                if facts_word != 0 {
+                    let word = builder.ins().iconst(types::I64, facts_word);
+                    helpers::call_runtime_2(ctx, builder, "rt_closure_set_boundary_facts", closure, word);
+                }
                 ctx.vreg_values.insert(*dest, closure);
             } else if let Some(&func_id) = ctx.func_ids.get(global_name) {
                 // A declared function with no `$boxed` entry: an `extern fn`

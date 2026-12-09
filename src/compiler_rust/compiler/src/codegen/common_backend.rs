@@ -872,6 +872,10 @@ pub(crate) fn runtime_symbol_is_codegen_root(name: &str) -> bool {
             // closure-boundary f64 box the callee consumed; neither is a MIR
             // call node, so the symbol must be declared without one.
             | "rt_float_release_fresh"
+            // Todo 1124: a closure's boundary facts are stamped at creation
+            // and read by the indirect-call door, both straight from codegen.
+            | "rt_closure_set_boundary_facts"
+            | "rt_closure_boundary_facts"
             // Runtime-facing closure convention (2026-08-21): ClosureCreate now
             // allocates a real `HeapObjectType::Closure` via rt_closure_new and
             // seats its captures with rt_closure_set_capture; the outlined body
@@ -3190,6 +3194,7 @@ impl<M: Module> CodegenBackend<M> {
         // before referenced_call_names so helper callees are declared.
         let mut functions =
             super::cold_outline::outline_cold_branch_calls(functions, &self.function_return_types);
+        super::closure_boxed_entry::record_named_fn_value_facts(mir, &mut functions);
         // Mark after inlining and outlining, so generated helper bodies are
         // sandboxed too.
         if let Some(state_addr) = self.sandbox_state_addr {
