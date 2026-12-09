@@ -108,3 +108,9 @@ with dest.open('w') as f:
  table('literal_edges_by_origin',['source','job','step','target'],sorted(edges))
 print('roots',len(roots),'steps',len(steps),'actions',len(actions),'nodes',len(nodes),'edges',len(edges),'kinds',dict(counts),'tracked',dict(all_by_type))
 ```
+
+## Published compiler producer order in the platform tools workflow
+
+The platform tools RC resolver reads up to 100 release names and orders the eligible compiler producers before it checks their assets for Linux, Darwin, and Windows MSVC. Its `gh --jq` expression retains the existing tag eligibility pattern. The SHS release discovery owner orders the resulting tag lines by major, minor, patch, stable-release status, and RC number. Equal versions retain API order, including aliases with different prefixes or leading zeroes.
+
+The pinned Python and SHS implementations emitted identical bytes for 11 fixtures containing 152 release names. Eight offline runs of the old and new workflow fragments checked automatic selection, caller-specified tags, fallback and failure. Both stopped before selecting a tag on query failure. In that case the new pipeline preserved the simulated query exit 13, while the old Python JSON parser exited 1. The existing release-discovery selftest also passed with new positive and malformed-input controls. The separate platform RC workflow checks out a caller-selected target for its producer jobs, so it retains its historical sorting path. Evidence covers offline selection through the resolver; live publication, downloads and cross-compilation were outside this run. [Source identities, fixture digests and replay receipts](completion_c2_compiler_producer_order_2026-12-09.sdn)
