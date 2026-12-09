@@ -142,19 +142,37 @@ describe "music session tempo map edge cases":
         # 9713416 us * 48000 / 1e6 = 466243.968 -> 466243
         expect(tempo_tick_to_sample(changes, 480, 48000, 21 * 480).unwrap()).to_equal(466243)
 
-    it "reports i64 overflow as an error instead of a wrapped sample":
+    it "reports an error only when the sample index itself exceeds i64":
         # @req REQ-WP23-022
-        # @capture(statistics): Err for positions and denominators beyond i64
-        step("Ask for a tick whose exact position overflows i64")
+        # @capture(statistics): Err for a sample index beyond i64
+        step("Ask for a tick whose sample index overflows i64")
+        # oracle: 4e18 ticks / 480 PPQ at 1 BPM = 8.33e15 min * 60 s * 48000 = 2.4e22 > 2^63
         expect(tempo_tick_to_sample([tempo_change_uspq(0, 60000000)], 480, 48000, 4000000000000000000).is_err()).to_equal(true)
-        step("Chain exact integer BPMs whose common denominator overflows i64")
+
+    it "places exact integer BPMs with large common denominators exactly":
+        # @req REQ-WP23-023
+        # @capture(statistics): samples of an exact 120->140 BPM accelerando and a 97/101/103/107 BPM song
+        step("Chain one beat at each exact BPM from 120 to 140")
         var changes: [TempoChange] = []
         var b = 120
         while b <= 140:
             changes.push(tempo_change_bpm((b - 120) * 480, b))
             b = b + 1
-        # oracle: lcm of the reduced us/quarter denominators (121, 41, 31, 127, 43, 131, 137, 139, ...) exceeds 2^63
-        expect(tempo_tick_to_sample(changes, 480, 48000, 21 * 480).is_err()).to_equal(true)
+        # oracle: lcm of the reduced us/quarter denominators (121, 41, 31, 127, 43, 131, ...)
+        # exceeds 2^63, so the exact BigNat path runs. Independently (bc, scale 40):
+        # sum_{b=120..140} 48000 * 60 / b = 2880000 * sum 1/b = 466244.0939... -> 466244
+        # (the SMF-quantised accelerando above gives 466243)
+        expect(tempo_tick_to_sample(changes, 480, 48000, 21 * 480).unwrap()).to_equal(466244)
+        step("Play a 10-minute song: 2.5 minutes each at 97, 101, 103 and 107 BPM")
+        # 2.5 min at b BPM = 2.5 * b beats = 1200 * b ticks at 480 PPQ:
+        # 97 -> 116400, 101 -> 121200, 103 -> 123600, 107 -> 128400 ticks.
+        val song = [tempo_change_bpm(0, 97), tempo_change_bpm(116400, 101), tempo_change_bpm(237600, 103), tempo_change_bpm(361200, 107)]
+        # oracle: end = 116400+121200+123600+128400 = 489600 ticks = 4 * 150 s = 600 s * 48000 = 28800000
+        expect(tempo_tick_to_sample(song, 480, 48000, 489600).unwrap()).to_equal(28800000)
+        # oracle: 1 tick into 101 BPM = 150 s * 48000 + floor(48000*60/(101*480)) = 7200000 + floor(6000/101 = 59.41) = 7200059
+        expect(tempo_tick_to_sample(song, 480, 48000, 116401).unwrap()).to_equal(7200059)
+        # oracle: 150 s + 150 s + 1 tick at 103 BPM = 14400000 + floor(6000/103 = 58.25) = 14400058
+        expect(tempo_tick_to_sample(song, 480, 48000, 237601).unwrap()).to_equal(14400058)
 
 describe "music session MIDI stream robustness":
     it "keeps running status across interleaved real-time bytes and skips sysex":
