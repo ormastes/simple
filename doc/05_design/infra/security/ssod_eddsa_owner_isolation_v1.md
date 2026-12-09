@@ -61,3 +61,59 @@ the Carbon version and build plan, check compiler/lib/MCP/LSP diagnostics,
 and record native producer scope precisely. The raw compatibility helper must also reject wrong key length, wrong
 segment count, wrong signature length and tampered payload under its
 existing error contract. No hosted ingress qualification is claimed.
+
+## Native evidence and reviewed rebase
+
+Admitted Stage2 producer SHA-256
+`11634635f66634cc8f8f56a6a5667d63ddc17f98282b99c747e570e225c53464`;
+all three bounded runs used explicit `core-c-bootstrap`, 19-module entry
+closure, two workers, isolated tmpfs source/cache/output, native counterpart
+header and tracked alias roots. No Rust runtime owner or RSA stub was used.
+
+| Exact source | Build | Actual fixture result |
+|---|---|---|
+| `9d07875efd3204ba53a6b530132545232eee533f` | Exit 0, 236s | Exit 17, 0.58s, peak RSS 24,652 KiB. Algorithm/key/seed controls and exact independent token passed; strict payload guard passed; raw roundtrip failed. |
+| `fcba3c7c049708a5dd55f339a70c87c6f69b3edb` | Exit 0, 201s | Exit 17, 0.93s, peak RSS 43,084 KiB. Added strict/tampered and direct literal RFC public-key verification passed. Legacy segment path input length 29 bytes, does not match exact signing input; signature bytes 64, match. Raw error: EdDSA signature verification failed. |
+| `f5498989d9074df5dac6dc0a1c06dd2c70c67d10` | Exit 0, 206s | Exit 0, 1.08s, peak RSS 50,764 KiB. Every fixture assertion passed, including all strict controls, exact independent token, strict/indexed/direct verification, raw roundtrip and four raw malformed/tampered denials. Legacy diagnostic still reproduces incorrect signed-input bytes; corrected raw helper no longer uses that path. |
+
+Cycle-three probe SHA-256
+`5e1d959243ac4eb4f362bb5c222d931e0c80af7fa1d8ca9c3b1ff0b9eade005e`,
+build log SHA-256
+`d3c86c16e05f4ae3ab58c39d527da0a405a8acb85274263cefd130b01b5be36d`.
+Observed 2026-12-09 19:08:32–19:11:58 KST; minimum root/tmpfs/available
+memory 12,444,400 / 24,809,164 / 23,767,652 KiB, respectively (reserves
+maintained). Persistent executable, logs and receipts:
+`/home/yoon/dev/simple-completion-eddsa-owner-native-20261209/attempt3`;
+earlier attempts at that directory root and `attempt2`.
+
+The source was rebased from `6d1cb606891` onto `60415d146f9` at
+`79064ba865cf5cee8634d5dc4ff359e31e03076d`. The 19 observed HIR module
+paths and Git blob IDs are identical to the executed candidate, including
+actual fixture and algorithm owner; the unrelated Vulkan provider changes
+were not an input to the core-C fixture link. Preserve newer pack changes:
+`simple_common` additive minor 1.16.0, ABI 1.16;
+`simple_nogc_sync_mut` compatible patch 1.27.1, ABI unchanged 1.27.
+A subsequent lint annotation documents the existing JWK signature
+`Result<bool, text>` verdict; no functional source change is claimed.
+
+Against those exact rebased base and candidate pins, the admitted Stage2
+compiler/lib/MCP/LSP checks all exited 1 on both inputs; observable
+normalized diagnostic multisets 27/157/1532/531 respectively, with zero
+added or removed selected rows (only exact checkout and SCV snapshot
+prefixes normalized). MCP interpreter integration exited 2 in both,
+optional test command missing, zero assertions executed. These are
+inherited failures, not broad verification PASS. Rebased Carbon version
+check passed 16 packs, build plan passed (2 library rebuilds, 14 rebuild
+and relink; no version bump required). Direct-env working/staged passed;
+executable-spec layout count zero. Sync-I/O audit failed with 12
+violations; the exact base output is identical. Retain the initial
+primitive-audit finding of one moved public bare-primitive signature and
+its scoped annotation correction. Gate logs:
+`/home/yoon/dev/simple-completion-eddsa-owner-gates-20261209/rebased`.
+
+This is real native qualification of the isolated EdDSA owner and its
+raw/strict fixture with actual independent known-answer evidence, not
+proof of generic RSA/ECDSA compatibility, installed SSOD ingress,
+complete runtime closure or broad release readiness. The separate
+SSOD access-session draft still requires strict typed claim/session
+admission and its own bounded native qualification.
