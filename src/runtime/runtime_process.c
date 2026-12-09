@@ -1732,6 +1732,21 @@ int64_t simple_piped_owner_write_v1(int64_t pid, const uint8_t* data, int64_t da
     return result;
 }
 
+int64_t simple_piped_owner_close_stdin_v1(int64_t pid) {
+    if (pid <= 0 || pid > UINT32_MAX) return -1;
+    AcquireSRWLockExclusive(&win_piped_lock);
+    struct WinPipedSlot* slot = win_piped_find((DWORD)pid);
+    int64_t result = -1;
+    if (slot && !slot->closing && !slot->retiring && slot->process) {
+        if (win_piped_cancel_pending(slot)) {
+            win_close_handle(&slot->stdin_write);
+            result = 0;
+        }
+    }
+    ReleaseSRWLockExclusive(&win_piped_lock);
+    return result;
+}
+
 #if !defined(SIMPLE_RUNTIME_RUST_PIPED_OBSERVER_V1)
 SplArray* rt_process_piped_exit_status_value(int64_t pid) {
     if (pid <= 0 || pid > UINT32_MAX)
@@ -3748,6 +3763,24 @@ int64_t simple_piped_owner_write_v1(int64_t pid, const uint8_t* data, int64_t da
     return result;
 }
 
+int64_t simple_piped_owner_close_stdin_v1(int64_t pid) {
+    if (pid <= 0 || (int64_t)(pid_t)pid != pid ||
+        pthread_mutex_lock(&s_proc_lock) != 0) return -1;
+    struct RtProcSlot* slot = proc_find((pid_t)pid);
+    int64_t result = -1;
+    if (slot && !slot->closing && !slot->stream_ticket && !slot->input_controlled) {
+        if (slot->stdin_fd >= 0) {
+            int fd = slot->stdin_fd;
+            slot->stdin_fd = -1;
+            result = close(fd) == 0 ? 0 : -1;
+        } else {
+            result = 0;
+        }
+    }
+    (void)pthread_mutex_unlock(&s_proc_lock);
+    return result;
+}
+
 #if !defined(SIMPLE_RUNTIME_RUST_PIPED_OBSERVER_V1)
 SplArray* rt_process_piped_exit_status_value(int64_t pid) {
     if (pid <= 0) return piped_exit_status_receipt(-1, 0, EINVAL);
@@ -5748,5 +5781,8 @@ int64_t rt_process_write_stdin_bytes_some_v1(int64_t pid, SplArray* data, int64_
         chunk[i] = (uint8_t)value;
     }
     return simple_piped_owner_write_v1(pid, chunk, want, 0, want);
+}
+int64_t rt_process_close_stdin_v1(int64_t pid) {
+    return pid > 0 ? simple_piped_owner_close_stdin_v1(pid) : -1;
 }
 #endif /* C exports selected unless a bound Rust observer object is linked. */

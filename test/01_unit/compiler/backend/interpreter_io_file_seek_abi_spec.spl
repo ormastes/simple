@@ -1,0 +1,55 @@
+# @req REQ-SSPEC-COMPILER
+# Reproducer for selfhosted_interpreter_rt_io_file_seek_unbound_2026-12-09:
+# Self-hosted interpreter ABI (`interpreter_run_abi`) lacked an `rt_io_file_seek`
+# arm (as well as `rt_io_file_read`, `rt_io_file_close`, `rt_io_file_close_value`,
+# and `rt_io_file_open`), breaking `FileTextSession` and `read_file_text`.
+#
+# @cover src/compiler/70.backend/backend/interpreter_run_abi.spl
+use std.spec.{describe, it, expect, fail, step}
+use compiler.backend.backend_types.{Value, BackendError}
+use compiler.backend.interpreter_run_abi.{interpreter_run_abi}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use std.nogc_sync_mut.io.file_ops.{file_write_text, secure_temp_dir}
+
+fn _io_seek_err(result: Result<Value, BackendError>?) -> text:
+    match result:
+        case Some(Err(error)): error.message
+        case _: ""
+
+fn _io_seek_int(result: Result<Value, BackendError>?) -> i64:
+    match result:
+        case Some(Ok(Value.Int(v))): v
+        case _: -999
+
+describe "Self-hosted interpreter rt_io_file_seek ABI":
+    it "binds rt_io_file_seek for SEEK_SET, SEEK_CUR, SEEK_END and fails closed on invalid inputs":
+        val parent = "build/test-artifacts/interpreter-io-file-seek"
+        if not dir_create_all(parent):
+            fail("Cannot create rt_io_file_seek fixture parent")
+            return
+        val root = match secure_temp_dir(parent, "seek-"):
+            case Ok(value): value
+            case Err(message):
+                fail(message)
+                return
+        val path = "{root}/sample.txt"
+        if not file_write_text(path, "abcdef"):
+            fail("Cannot write rt_io_file_seek fixture")
+            return
+        val owner = "lib.nogc_sync_mut.sffi.fs"
+        step("Open fixture file through interpreter_run_abi")
+        val fd = _io_seek_int(interpreter_run_abi("rt_io_file_open", owner, true, [Value.String(path), Value.Int(0)], []))
+        expect(fd >= 0).to_equal(true)
+        step("Probe SEEK_CUR=1, SEEK_END=2, and SEEK_SET=0")
+        expect(interpreter_run_abi("rt_io_file_seek", owner, true, [Value.Int(fd), Value.Int(0), Value.Int(1)], [])).to_equal(Some(Ok(Value.Int(0))))
+        expect(interpreter_run_abi("rt_io_file_seek", owner, true, [Value.Int(fd), Value.Int(0), Value.Int(2)], [])).to_equal(Some(Ok(Value.Int(6))))
+        expect(interpreter_run_abi("rt_io_file_seek", owner, true, [Value.Int(fd), Value.Int(2), Value.Int(0)], [])).to_equal(Some(Ok(Value.Int(2))))
+        expect(interpreter_run_abi("rt_io_file_seek", owner, true, [Value.Int(fd), Value.Int(3), Value.Int(1)], [])).to_equal(Some(Ok(Value.Int(5))))
+        step("Invalid whence, negative SEEK_SET, or closed/invalid fd returns -1")
+        expect(interpreter_run_abi("rt_io_file_seek", owner, true, [Value.Int(fd), Value.Int(0), Value.Int(9)], [])).to_equal(Some(Ok(Value.Int(-1))))
+        expect(interpreter_run_abi("rt_io_file_seek", owner, true, [Value.Int(fd), Value.Int(-1), Value.Int(0)], [])).to_equal(Some(Ok(Value.Int(-1))))
+        expect(interpreter_run_abi("rt_io_file_seek", owner, true, [Value.Int(-1), Value.Int(0), Value.Int(0)], [])).to_equal(Some(Ok(Value.Int(-1))))
+        step("Bad arity or non-integer arguments return BackendError")
+        expect(_io_seek_err(interpreter_run_abi("rt_io_file_seek", owner, true, [Value.Int(fd)], []))).to_contain("takes 3 argument")
+        expect(_io_seek_err(interpreter_run_abi("rt_io_file_seek", owner, true, [Value.String("bad"), Value.Int(0), Value.Int(0)], []))).to_contain("must be integers")
+        expect(interpreter_run_abi("rt_io_file_close_value", owner, true, [Value.Int(fd)], [])).to_equal(Some(Ok(Value.Int(1))))

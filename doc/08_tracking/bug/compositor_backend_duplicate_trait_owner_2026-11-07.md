@@ -2,7 +2,7 @@
 
 - **Date:** 2026-11-07
 - **Severity:** P1 (Stage 2 `compiler_cli_build`, bootstrap run 13)
-- **Status:** fix-implemented
+- **Status:** FIXED (2026-12-09 on Linux aarch64 — verified `compositor_backend_single_trait_owner_spec.spl` 2/2 PASS and `compositor_engine2d_surface_spec.spl` 10/10 PASS)
 
 ## 1. Duplicate trait owner
 

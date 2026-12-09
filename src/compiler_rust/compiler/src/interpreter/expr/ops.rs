@@ -473,6 +473,9 @@ pub(super) fn eval_op_expr(
             // Handle suspension boolean operators specially (lazy evaluation with await)
             // and~ : evaluate left, if truthy then await right and return logical AND
             // or~  : evaluate left, if truthy return true, else await right and return result
+            // Operands a special form already evaluated and then fell through
+            // (a `>>`/`<<` that is not a composition): never evaluated twice.
+            let mut pre_evaluated: Option<(Value, Value)> = None;
             match op {
                 BinOp::AndSuspend => {
                     let left_val = evaluate_expr(left, env, functions, classes, enums, impl_methods)?;
@@ -533,38 +536,48 @@ pub(super) fn eval_op_expr(
                     let right_val = evaluate_expr(right, env, functions, classes, enums, impl_methods)?;
                     return Ok(Some(Value::Bool(is_condition_present(right, &right_val))));
                 }
-                BinOp::ShiftRight | BinOp::Compose => {
-                    // Compose operator: f >> g → \__c0: g(f(__c0))
-                    // Creates a lambda that chains the two functions
+                BinOp::ShiftRight | BinOp::ShiftLeft | BinOp::Compose => {
+                    // Compose operators: f >> g → \__c0..: g(f(__c0..)),
+                    // f << g → \__c0..: f(g(__c0..)). The lambda takes what the
+                    // inner function takes (todo 1126).
                     let left_val = evaluate_expr(left, env, functions, classes, enums, impl_methods)?;
                     let right_val = evaluate_expr(right, env, functions, classes, enums, impl_methods)?;
-                    let is_func = |v: &Value| {
-                        matches!(
-                            v,
-                            Value::Function { .. } | Value::Lambda { .. } | Value::NativeFunction(_)
-                        )
+                    let arity = |v: &Value| match v {
+                        Value::Function { def, .. } => Some(def.params.len()),
+                        Value::Lambda { params, .. } => Some(params.len()),
+                        Value::NativeFunction(_) => Some(1),
+                        _ => None,
                     };
-                    if is_func(&left_val) && is_func(&right_val) {
-                        // Build AST body: __compose_g(__compose_f(__c0))
-                        let param_ident = Expr::Identifier("__c0".to_string());
+                    if let (Some(left_arity), Some(right_arity)) = (arity(&left_val), arity(&right_val)) {
+                        let backward = matches!(op, BinOp::ShiftLeft);
+                        let (inner, outer, inner_arity) = if backward {
+                            ("__compose_g", "__compose_f", right_arity)
+                        } else {
+                            ("__compose_f", "__compose_g", left_arity)
+                        };
+                        let params: Vec<String> = (0..inner_arity.max(1)).map(|i| format!("__c{i}")).collect();
                         let inner_call = Expr::Call {
-                            callee: Box::new(Expr::Identifier("__compose_f".to_string())),
-                            args: vec![simple_parser::ast::Argument::new(None, param_ident)],
+                            callee: Box::new(Expr::Identifier(inner.to_string())),
+                            args: params
+                                .iter()
+                                .map(|p| simple_parser::ast::Argument::new(None, Expr::Identifier(p.clone())))
+                                .collect(),
                         };
                         let outer_call = Expr::Call {
-                            callee: Box::new(Expr::Identifier("__compose_g".to_string())),
+                            callee: Box::new(Expr::Identifier(outer.to_string())),
                             args: vec![simple_parser::ast::Argument::new(None, inner_call)],
                         };
                         let mut captured_env: Env = Env::new();
                         captured_env.insert("__compose_f".to_string(), left_val);
                         captured_env.insert("__compose_g".to_string(), right_val);
                         return Ok(Some(Value::Lambda {
-                            params: vec!["__c0".to_string()],
+                            params,
                             body: Box::new(outer_call),
                             env: Arc::new(captured_env),
                         }));
                     }
-                    // Fall through to integer shift-right for non-function operands
+                    // Fall through to the integer shift for non-function operands
+                    pre_evaluated = Some((left_val, right_val));
                 }
                 BinOp::PipeForward => {
                     // Pipe forward: x |> f → f(x), x |> f(a) → f(x, a)
@@ -697,8 +710,13 @@ pub(super) fn eval_op_expr(
                 _ => {} // Fall through to normal handling
             }
 
-            let mut left_val = evaluate_expr(left, env, functions, classes, enums, impl_methods)?;
-            let mut right_val = evaluate_expr(right, env, functions, classes, enums, impl_methods)?;
+            let (mut left_val, mut right_val) = match pre_evaluated {
+                Some(values) => values,
+                None => (
+                    evaluate_expr(left, env, functions, classes, enums, impl_methods)?,
+                    evaluate_expr(right, env, functions, classes, enums, impl_methods)?,
+                ),
+            };
             // Cross-unit / unit-vs-bare-scalar deny (mirrors the pure-Simple matrix in
             // `compiler/30.types/units/unit_ops.spl`, code SPL-UNIT-002). Only
             // `unit`/numeric-`newtype` record classes take part; ordinary classes and

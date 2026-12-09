@@ -1,0 +1,210 @@
+"""
+## Purpose and audience
+Acceptance oracles for WP-25 of the universal software plan (domain-pack SDK):
+a new vertical is assembled from existing registered capabilities without
+copying them. Audience: an engineer writing a domain pack, who needs to know
+which manifest fields are required and which declarations are refused, and
+the WP-25 reviewer who must trust that a pack cannot ship its own store, auth,
+session or search stack when the capability-owner registry already names one.
+## Operator workflow
+bin/simple test test/01_unit/app/universal_platform/domain_pack_sdk_spec.spl
+## Compatibility and limitations
+A pack manifest is flat SDN read by the shared `std.common.sdn` parser; the
+registry is `config/api/capability_owners.sdn`. Only capabilities that have a
+registry row can be refused: an infrastructure concern with no row (auth/RBAC
+policy, record store) is not yet detected — see
+doc/08_tracking/bug/domain_pack_sdk_gaps_2026-12-09.md.
+## Verification guidance and troubleshooting
+Every refusal is a named `DPK-00n` message naming the field or capability.
+A `DPK-002 unknown capability` for a capability you know exists means its
+registry row is missing — propose the row; do not drop the requirement.
+"""
+# doc-path: doc/03_plan/app/universal_platform/simple_universal_software_infrastructure_plan_2026-12-08.md
+# @manual_section: domain-pack-sdk
+
+use std.spec.*
+use std.io_runtime.{file_read, file_exists, file_delete, dir_create_all}
+use std.nogc_sync_mut.domain_pack.manifest.{
+    DomainPack, domain_pack_load_and_validate
+}
+use std.nogc_sync_mut.enterprise_store.store.{store_open}
+use std.nogc_sync_mut.enterprise_sale.foundation.{
+    TenantContext, ActorContext, SessionContext, CommandEnvelope
+}
+use std.nogc_sync_mut.enterprise_gl.gl.{gl_trial_balance_of}
+use app.domain_packs.library_lending.lending.{
+    lending_setup, lending_register_copy, lend_copy, charge_late_fee, loan_status
+}
+
+val registry_path = "config/api/capability_owners.sdn"
+val pack_path = "src/app/domain_packs/library_lending/pack.sdn"
+
+# A complete, valid manifest body; cases append or swap one line to break it.
+val base_head = "name: p\nversion: \"0.1\"\nvocabulary: [t]\ninvariants: [i]\nworkflows: [w]\n"
+
+fn check(src: text) -> [text]:
+    domain_pack_load_and_validate(src, file_read(registry_path)).1
+
+fn tenant() -> TenantContext:
+    TenantContext(tenant_id: "lib-1", name: "Town Library")
+
+fn librarian() -> ActorContext:
+    ActorContext(actor_id: "librarian-1", role: "admin")
+
+fn session_for(who: ActorContext) -> SessionContext:
+    SessionContext(token: "tok-" + who.actor_id, actor_id: who.actor_id, tenant_id: "lib-1", active: true)
+
+fn envelope(key: text, action: text) -> CommandEnvelope:
+    CommandEnvelope(request_id: "req-" + key, idempotency_key: key, action: action, payload: "")
+
+fn fresh_store(name: text):
+    dir_create_all("build/test-artifacts")
+    val p = "build/test-artifacts/wp25_lending_" + name + ".db"
+    if file_exists(p):
+        file_delete(p)
+    val store = store_open(p)
+    lending_setup(store)
+    store
+
+describe "Domain-pack SDK (WP-25)":
+
+    it "loads the library-lending pack and validates it against the live registry":
+        # @req REQ-WP25-001
+        step("Load and validate the library-lending manifest against the live capability-owner registry")
+        val loaded = domain_pack_load_and_validate(file_read(pack_path), file_read(registry_path))
+        val pack = loaded.0
+        # @capture(statistics): parse + validation problems (expected none)
+        step("Verify the manifest declares vocabulary, invariants, workflows and requirements")
+        expect(loaded.1).to_equal([])
+        expect(pack.name).to_equal("library_lending")
+        expect(pack.vocabulary).to_contain("book_copy")
+        expect(pack.invariants).to_contain("copy_single_active_loan")
+        expect(pack.invariants).to_contain("late_fee_journal_balanced")
+        expect(pack.workflows).to_equal(["lend_copy", "charge_late_fee"])
+        expect(pack.required_caps).to_equal(["business_journal", "reservation_booking"])
+
+    it "refuses a manifest missing a required field with a named error":
+        # @req REQ-WP25-002
+        step("Load a manifest that has no workflows, invariants or provides section")
+        val problems = check("name: half_pack\nversion: \"0.1\"\nvocabulary: [thing]\nrequires: [business_journal]\n")
+        # @capture(statistics): named problems for the incomplete manifest
+        step("Verify each missing section is named")
+        expect(problems).to_contain("DPK-001 missing field invariants")
+        expect(problems).to_contain("DPK-001 missing field workflows")
+        expect(problems).to_contain("DPK-001 missing field provides")
+        step("A present-but-empty requires section is refused too")
+        expect(check(base_head + "requires: []\nprovides: []\n")).to_equal(["DPK-001 missing field requires"])
+
+    it "refuses a pack that re-implements a registered store, session or search owner":
+        # @req REQ-WP25-003
+        step("Load a pack that claims to provide its own search, session and DB server")
+        val problems = check(base_head + "requires: [business_journal]\nprovides: [search_fts, app_session, db_server, rogue_rules]\n")
+        # @capture(statistics): refusals naming each duplicated capability and its owner
+        step("Verify every duplicated capability is refused with its registered owner, and the pack-local one is allowed")
+        expect(problems).to_contain("DPK-003 reimplements registered capability search_fts (owner src/lib/nogc_sync_mut/db/dbfs_engine/fts)")
+        expect(problems).to_contain("DPK-003 reimplements registered capability app_session (owner src/lib/common/ui/access_session.spl)")
+        expect(problems).to_contain("DPK-003 reimplements registered capability db_server (owner src/lib/nogc_sync_mut/database/server)")
+        expect(problems.len()).to_equal(3)
+
+    it "closes the bypasses: unknown keys, case variants, scalar provides and duplicates":
+        # @req REQ-WP25-006
+        step("An unknown key such as a typo `provide:` or an `auth:` section is refused")
+        val typo = check(base_head + "requires: [business_journal]\nprovides: []\nprovide: [search_fts]\nauth: [own_login]\n")
+        # @capture(statistics): refusals for each bypass attempt
+        expect(typo).to_contain("DPK-004 unknown field provide")
+        expect(typo).to_contain("DPK-004 unknown field auth")
+        step("An id differing only by case or whitespace is refused and still matched to its owner")
+        val cased = check(base_head + "requires: [business_journal]\nprovides: [Search_FTS]\n")
+        expect(cased).to_contain("DPK-005 non-canonical id \"Search_FTS\" in provides")
+        expect(cased).to_contain("DPK-003 reimplements registered capability Search_FTS (owner src/lib/nogc_sync_mut/db/dbfs_engine/fts)")
+        step("A scalar provides value is refused, not silently read as empty")
+        val scalar = check(base_head + "requires: [business_journal]\nprovides: search_fts\n")
+        expect(scalar).to_contain("DPK-001 malformed field provides: expected array, got string")
+        step("A repeated key and a repeated id are refused")
+        val dup = check(base_head + "requires: [business_journal, business_journal]\nprovides: []\nprovides: [search_fts]\n")
+        expect(dup).to_contain("DPK-007 duplicate field provides")
+        expect(dup).to_contain("DPK-007 duplicate id business_journal in requires")
+        step("An indented repeat of a key is refused too (it overrides the first value)")
+        val indented = check(base_head + "requires: [business_journal]\nprovides: []\n  provides: [search_fts]\n")
+        expect(indented).to_contain("DPK-007 duplicate field provides")
+        step("A quoted list item containing a colon on a continuation line is not a key")
+        val quoted = check(base_head + "requires: [business_journal]\nprovides: [\n  \"a: b\",\n  \"a: c\"\n]\n")
+        var dpk7 = 0
+        for p in quoted:
+            if p.starts_with("DPK-007") or p.starts_with("DPK-000"):
+                dpk7 = dpk7 + 1
+        expect(dpk7).to_equal(0)
+
+    it "refuses validation against an empty or table-less registry":
+        # @req REQ-WP25-007
+        step("Validate a good pack against an empty registry and a registry with no capabilities table")
+        val good = base_head + "requires: [business_journal]\nprovides: []\n"
+        val empty = domain_pack_load_and_validate(good, "").1
+        val tableless = domain_pack_load_and_validate(good, "other: 1\n").1
+        # @capture(statistics): fail-closed refusal for an unusable registry
+        step("Verify both fail closed instead of reporting nothing owned")
+        expect(empty).to_equal(["DPK-006 registry has no owned capabilities (empty, unparsable or no capabilities table)"])
+        expect(tableless).to_equal(["DPK-006 registry has no owned capabilities (empty, unparsable or no capabilities table)"])
+
+    it "refuses a requirement on a capability the registry does not know":
+        # @req REQ-WP25-004
+        step("Load a pack requiring an unregistered capability")
+        val problems = check(base_head + "requires: [business_journal, teleport_engine]\nprovides: []\n")
+        # @capture(statistics): refusal for the unknown requirement
+        step("Verify the unknown requirement is named and the registered one passes")
+        expect(problems).to_equal(["DPK-002 unknown capability teleport_engine"])
+
+    it "assembles library lending from registered owners and enforces both invariants end to end":
+        # @req REQ-WP25-005
+        step("Load and validate the pack against the live registry")
+        expect(domain_pack_load_and_validate(file_read(pack_path), file_read(registry_path)).1).to_equal([])
+
+        val store = fresh_store("e2e")
+        val t = tenant()
+        val who = librarian()
+        val s = session_for(who)
+        step("Register one book copy as an exclusive reservable resource")
+        expect(lending_register_copy(store, s, t, who, "copy-42").reason).to_equal("accepted")
+
+        step("Run lend_copy: member A borrows copy-42 for [1000, 2000)")
+        val first = lend_copy(store, s, t, who, envelope("loan-a", "lend"), "loan-a", "copy-42", 1000, 2000, 900)
+        expect(first.reason).to_equal("accepted")
+        expect(loan_status(store, "lib-1", "loan-a")).to_equal("confirmed")
+
+        # oracle: exclusive-unit overlap rule — half-open ranges [a,b) and [c,d)
+        # overlap iff a < d and c < b (1500 < 2000 and 1000 < 2500).
+        step("Invariant copy_single_active_loan: an overlapping second loan is refused")
+        val second = lend_copy(store, s, t, who, envelope("loan-b", "lend"), "loan-b", "copy-42", 1500, 2500, 900)
+        expect(second.reason).to_equal("conflict")
+        step("A non-overlapping loan [2000, 3000) is accepted (half-open boundary)")
+        expect(lend_copy(store, s, t, who, envelope("loan-c", "lend"), "loan-c", "copy-42", 2000, 3000, 900).reason).to_equal("accepted")
+
+        step("Run charge_late_fee: 250 cents posted to the one journal owner")
+        expect(charge_late_fee(store, s, t, who, envelope("fee-a", "fee"), "fee-a", "member-a", 250).reason).to_equal("accepted")
+        # oracle: double-entry — sum(debits) == sum(credits) over the trial balance.
+        val tb = gl_trial_balance_of(store, "lib-1")
+        # @capture(statistics): trial balance after the late-fee posting
+        expect(tb.debit_total).to_equal(250)
+        expect(tb.credit_total).to_equal(250)
+        expect(tb.balanced).to_equal(true)
+        step("Invariant late_fee_journal_balanced: zero and negative fees are refused by the journal owner before any write")
+        expect(charge_late_fee(store, s, t, who, envelope("fee-b", "fee"), "fee-b", "member-a", 0).reason).to_equal("invalid-record")
+        expect(charge_late_fee(store, s, t, who, envelope("fee-c", "fee"), "fee-c", "member-a", -5).reason).to_equal("invalid-record")
+        expect(gl_trial_balance_of(store, "lib-1").debit_total).to_equal(250)
+
+    it "refuses both workflows for an actor without the lending or finance role":
+        # @req REQ-WP25-008
+        val store = fresh_store("authz")
+        val t = tenant()
+        val admin = librarian()
+        expect(lending_register_copy(store, session_for(admin), t, admin, "copy-7").reason).to_equal("accepted")
+        step("A viewer tries to lend a copy and to post a late fee")
+        val viewer = ActorContext(actor_id: "viewer-1", role: "viewer")
+        val vs = session_for(viewer)
+        # @capture(statistics): authorization denials and unchanged state
+        expect(lend_copy(store, vs, t, viewer, envelope("v-loan", "lend"), "v-loan", "copy-7", 1000, 2000, 900).reason).to_equal("forbidden")
+        expect(charge_late_fee(store, vs, t, viewer, envelope("v-fee", "fee"), "v-fee", "member-a", 250).reason).to_equal("forbidden")
+        step("Verify nothing was written: no loan, empty journal, copy still lendable")
+        expect(loan_status(store, "lib-1", "v-loan")).to_equal("")
+        expect(gl_trial_balance_of(store, "lib-1").debit_total).to_equal(0)
+        expect(lend_copy(store, session_for(admin), t, admin, envelope("a-loan", "lend"), "a-loan", "copy-7", 1000, 2000, 900).reason).to_equal("accepted")

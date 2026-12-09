@@ -125,3 +125,17 @@ Shard `doc/08_tracking/bug/db/macos_full_cli_gui_admission_process_proof_2026-07
 
 - Re-verified on Linux aarch64: `sh test/01_unit/scripts/macos_es_history_collector_contract.shs` exits `1` (non-Darwin host); `config/security/macos_gui_es_collector_policy.env` still records `status=unavailable`, `signing_identity=unassigned`, `team_identifier=unassigned`.
 - Shard transitioned `fixing` -> `open` (stale 2026-11-03 claim released; blocked on macOS host + Apple EndpointSecurity signing/entitlement).
+
+
+## Apple M4 Host Verification (2026-12-09, Wave 4)
+
+- **Host:** Apple M4 (`aarch64-apple-darwin`, macOS 26.5 `BuildVersion 25F71`, 24 GiB RAM)
+- **Contract checks:**
+  - `macos_gui_execution_history_boundary_contract.shs`: **PASS**
+  - `macos_gui_full_cli_provenance_contract.shs`: **PASS**
+  - `macos_gpu_trusted_build_admission_contract.shs`: **PASS**
+  - `macos_es_history_collector_contract.shs`: **PASS**
+  - `sh test/01_unit/scripts/macos_gui_run_pid_lookup_contract_test.shs`: **PASS** (`CONTRACT=PASS`)
+  - `test/01_unit/scripts/macos_gui_run_strict_contract_spec.spl`: 3/4 PASS in interpreter (4th fails on unbound `rt_process_run` in prebuilt interpreter; running the underlying shell command `SIMPLE_GUI_STRICT_EVIDENCE=1 SIMPLE_NO_BOOTSTRAP_DELEGATE=1 SIMPLE_GUI_BINARY=/usr/bin/env bash scripts/gui/gui-run.shs` exits `1` fail-closed as required).
+- **Endpoint Security runtime status (`config/security/macos_gui_es_collector_policy.env`):**
+  - Remains honestly blocked/unavailable on ad-hoc Mac without Apple signing entitlement (`status=unavailable`, `signing_identity=unassigned`, `team_identifier=unassigned`, `unavailable_reason=endpointsecurity-entitlement-and-signing-team-not-provisioned`).

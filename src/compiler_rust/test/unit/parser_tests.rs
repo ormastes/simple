@@ -308,13 +308,17 @@ fn test_parse_binary_shift_left() {
 }
 
 #[test]
-fn test_parse_binary_compose() {
-    // >> is now parsed as Compose (function composition), not ShiftRight
-    let module = parse("x >> y").unwrap();
-    if let Node::Expression(Expr::Binary { op, .. }) = &module.items[0] {
-        assert_eq!(*op, BinOp::Compose);
-    } else {
-        panic!("Expected binary expression");
+fn test_parse_binary_shift_right_or_compose() {
+    // `>>` (and `<<`) parse as shifts; HIR decides they are function
+    // composition when an operand is statically fn-valued
+    // (hir/lower/expr/operators.rs `lower_binary`, todo 1126).
+    for (src, want) in [("x >> y", BinOp::ShiftRight), ("x << y", BinOp::ShiftLeft)] {
+        let module = parse(src).unwrap();
+        if let Node::Expression(Expr::Binary { op, .. }) = &module.items[0] {
+            assert_eq!(*op, want, "{src}");
+        } else {
+            panic!("Expected binary expression");
+        }
     }
 }
 
