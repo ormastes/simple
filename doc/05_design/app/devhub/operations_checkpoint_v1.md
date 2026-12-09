@@ -101,3 +101,17 @@ existing SCV owners in a private Git fixture:
 4. Read the installed checkpoint from SCV. Compare the active generation
    head, checkpoint anchor and signed checkpoint bytes with the independent
    fixture expectations, and confirm the pending barrier clears.
+
+## Qualified operator-authorized SCV checkpoint install and resume slice
+
+- **Tested commit:** `a2a0e56032124ee871ff1360bfb20493093cb4bc` (`work/release/completion-a11-checkpoint-scv-install-20261209`, rebased onto `release/1.0.0` at `b1f06d042c8c35ed86a6d9c4b7383cf98fc4ff4b`).
+- **Admitted Stage 2 producer:** `/home/yoon/dev/simple-completion-m0-build-attempt6/stage3/x86_64-unknown-linux-gnu/stage2-admitted/simple` (SHA-256 `11634635f66634cc8f8f56a6a5667d63ddc17f98282b99c747e570e225c53464`), `--threads 2 --runtime-bundle core-c-bootstrap --entry-closure --strip`.
+- **Prior native cycles & root-cause fix:**
+  - **Cycle 1 (`449f7524f414794f512d70c29cf3fe54be8393b9`):** build exited `0` (`1063s`, `build.log` SHA-256 `93a08b000dc9545aa22ee20af0107b18ddffc86a8deeb96e012b02fb4926d25a`); refusal checks passed (`PASS`), then fixture exited `30` on `devhub_checkpoint_prepare_install_scv_v1`.
+  - **Cycle 2 (`449f7524f414` + diagnostic print):** build exited `0` (`1034s`, `build.log` SHA-256 `8d186fdbaf2ff315ae6a88dbf4709bd9f621463e2f3de078791ef29b601128b8`); fixture exited `30` (`PEAK_RSS_KIB=79204`) with `ERR_30=SCVDB_CHECKPOINT_PAGE_MISMATCH`. Root cause: `src/lib/scv/db_pages.spl` lacked `impl DbRecordPage: fn __eq__` and `impl DbPageManifest: fn __eq__`, so `build.pages[0] != page` in `src/app/scv/db/checkpoint_objects.spl` compared unimplemented struct array handles under `stage2-admitted`; additionally replaced direct `HostFinalPath` `!=` in `checkpoint_objects.spl` with `path_identity_same` and 3-tuple `!=` in `src/app/scv/db/checkpoint_store.spl` with explicit field checks.
+- **Cycle 3 (`a2a0e56032124ee871ff1360bfb20493093cb4bc`, `Wave 2C Code Reviewer` `P0=0, P1=0`):**
+  - Native build (`test/fixtures/devhub/checkpoint_scv_install/main.spl`): `BUILD_EXIT=0` (`1080s`), `build.log` SHA-256 `b5a015338fd7551976434f9b8c0a5e6cf735b87347e17427879c3d702ab29d7c`, probe SHA-256 `01448e7d2837426434ae06afb3accee11cb1b7b16657ff53b7dbb93ba0a03237`.
+  - Executed native probe: `RUN_EXIT=0`, `PEAK_RSS_KIB=111372`, `run.log` SHA-256 `d2d6fe6c00748079ef9a9b0c595af1315f9e167d8421efe8157c4bc013f48fc6`.
+  - Verified output: `PASS Read/Edit, wrong-scope/destination/signer, missing-page, channel-mismatch and stale head denied cleanly`, `PASS authorized SCV checkpoint prepare established barrier and blocked competing write`, and `PASS authorized SCV checkpoint resume cleared barrier, verified active bytes/head and enforced revocation`.
+  - Receipt logs directory: `/home/yoon/dev/simple-completion-w2c-scv-install-native-20261209/cycle3` (`cycle1/` and `cycle2/` retained alongside).
+- **Scope:** qualifies the operator-authorized SCV checkpoint restore adapter (`src/app/devhub/checkpoint_scv_install_v1.spl`), native structural equality repairs (`db_pages.spl`, `checkpoint_objects.spl`, `checkpoint_store.spl`), standalone native fixture, and SPipe BDD spec/manual (`test/02_integration/app/devhub/checkpoint_scv_install_spec.spl`, `doc/06_spec/02_integration/app/devhub/checkpoint_scv_install_spec.md`) from an empty clean repository on Linux x86-64. Modified `.page` corruption testing, non-empty prior active generation install tests, and hosted CLI/transport integration remain open.

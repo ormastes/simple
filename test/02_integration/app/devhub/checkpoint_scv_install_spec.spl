@@ -1,0 +1,206 @@
+# Integration layer, operator-authorized SCV checkpoint install & interrupted-barrier
+# resume with dedicated restoration permit and active readback verification (A11).
+# @manual_section: devhub-checkpoint-scv-install
+
+"""
+## Purpose and audience
+Purpose: verify that only an explicit destination-scoped restoration permit
+(devhub.checkpoint.restore) paired with durable-intent acknowledgement and
+verified signed checkpoint bundles can drive db_checkpoint_prepare_install,
+enforce the pending install barrier against competing writes, resume installation
+on exact expected_journal_head, clear the barrier, and verify active readback.
+Audience: maintainers of DevHub A11 checkpoint restore operations and SCV gates.
+"""
+
+use std.spec.*
+use app.build.trusted_git_process.run_isolated_build_git_v1
+use app.devhub.operations_checkpoint_v1.*
+use app.devhub.project_authority_v1.*
+use app.devhub.project_permit_issuer_v1.*
+use app.devhub.checkpoint_scv_install_v1.*
+use app.scv.db.checkpoint_objects.DbCheckpointPageSource
+use app.scv.db.checkpoint_store.db_checkpoint_read_active
+use app.scv.db.local_store.{db_store_read, db_store_commit, db_store_checkpoint_barrier}
+use app.io.mod.{dir_create, dir_remove_all, file_write_bytes}
+use std.common.base_encoding.utilities.text_to_bytes_linear
+use std.common.contracts.security.authority_v1.PrincipalId
+use std.common.crypto.sha256.sha256_text
+use std.nogc_sync_mut.io.file_ops.secure_temp_dir
+use std.nogc_sync_mut.security.ssod.authority_store_v1.AuthorityStoreV1
+use std.scv.db_admission.{DbAdmissionPolicy, db_admission_policy_digest}
+use std.scv.db_checkpoint.{DbCheckpointAuthority, db_checkpoint_encode, db_checkpoint_digest, db_checkpoint_signing_bytes, DbDatabaseCheckpoint, DbCheckpointStorage}
+use std.scv.db_checkpoint_history.{DbCheckpointMetadata, db_checkpoint_metadata_encode}
+use std.scv.db_confidentiality.{DbMetadataPolicy, db_metadata_policy_digest}
+use std.scv.db_conflict_catalog.{DbConflictCatalog, db_conflict_catalog_encode}
+use std.scv.db_identity_snapshot.db_identity_snapshot_encode
+use std.scv.db_pages.{DbPageQuota, DbPageBuild, db_pages_build, db_page_encode}
+use std.scv.db_policy_codec.{DbPolicyConfig, db_policy_digest}
+use std.scv.db_reducer.{MergePolicy, db_empty_state, db_state_digest}
+use std.scv.db_snapshot.db_snapshot_encode
+use std.scv.distributed_identity_map.identity_map_empty
+use std.common.crypto.ed25519.{pure_ed25519_keypair_from_seed, pure_ed25519_sign}
+
+val SCV_SPEC_NS = "00112233445566778899aabbccddeeff"
+
+fn _scv_ack_ok(intent: DevHubCheckpointInstallIntentV1) -> Result<bool, text>:
+    Ok(intent.operation_id != "" and intent.expected_checkpoint != "")
+
+fn _scv_ack_fail(intent: DevHubCheckpointInstallIntentV1) -> Result<bool, text>:
+    Ok(false)
+
+describe "DevHub operator-authorized SCV checkpoint install and resume":
+    it "rejects generic Read/Edit permits, establishes prepared barrier, resumes install and verifies active readback":
+        # @req REQ-A11-SCV-CHECKPOINT-INSTALL-001
+        step("Provision isolated Git repository destination, external page source and signed SCV checkpoint bundle")
+        val base_res = secure_temp_dir("/tmp", "spipe-scv-install-")
+        expect(base_res.is_ok()).to_equal(true)
+        if base_res.is_err(): return ()
+        val base = base_res.unwrap()
+        val dest = base + "/dest-repo"
+        val alt_dest = base + "/other-repo"
+        val ext_parent = base + "/external-parent"
+        val miss_parent = base + "/missing-external-parent"
+        val pages_dir = ext_parent + "/scv-checkpoint-pages-v1"
+        val dirs_ok = dir_create(dest, false) and dir_create(alt_dest, false) and
+            dir_create(ext_parent, false) and dir_create(miss_parent, false) and
+            dir_create(pages_dir, false) and dir_create(miss_parent + "/scv-checkpoint-pages-v1", false)
+        val git_ok = run_isolated_build_git_v1(["init", "--template=", dest], 5000, 4096).2 == 0 and
+            run_isolated_build_git_v1(["-C", dest, "-c", "user.name=Spec", "-c", "user.email=spec@invalid", "commit", "--allow-empty", "-m", "init"], 5000, 4096).2 == 0 and
+            run_isolated_build_git_v1(["init", "--template=", alt_dest], 5000, 4096).2 == 0 and
+            run_isolated_build_git_v1(["-C", alt_dest, "-c", "user.name=Spec", "-c", "user.email=spec@invalid", "commit", "--allow-empty", "-m", "init"], 5000, 4096).2 == 0
+        if not dirs_ok or not git_ok:
+            dir_remove_all(base)
+            expect(dirs_ok and git_ok).to_equal(true)
+            return ()
+
+        var metadata = DbMetadataPolicy(revision: "", rules: [])
+        metadata.revision = db_metadata_policy_digest(metadata).unwrap()
+        var admission = DbAdmissionPolicy(revision: "", repository: "a11-install-repo", namespace: SCV_SPEC_NS, epoch: 1, schema_revision: "s1", reducer_revision: "r1", keys: [], metadata: metadata)
+        admission.revision = db_admission_policy_digest(admission).unwrap()
+        var policy = DbPolicyConfig(revision: "", admission: admission, merge: MergePolicy(repository: "a11-install-repo", namespace: SCV_SPEC_NS, epoch: 1, schema_revision: "s1", reducer_revision: "r1", fields: [], constraints: []))
+        policy.revision = db_policy_digest(policy).unwrap()
+
+        var state = db_empty_state()
+        state.revision = db_state_digest(state).unwrap()
+        val record = db_checkpoint_metadata_encode(DbCheckpointMetadata.History(state.revision, 1u64, [], [], sha256_text(db_snapshot_encode(state).unwrap()))).unwrap()
+        val pages = db_pages_build([record], DbPageQuota(max_page_bytes: 16777216, max_page_records: 10000, max_records: 1000000)).unwrap()
+        var checkpoint = DbDatabaseCheckpoint(revision: "", repository: policy.admission.repository, namespace: policy.admission.namespace, epoch: policy.admission.epoch, schema_revision: policy.admission.schema_revision, reducer_revision: policy.admission.reducer_revision, policy_revision: policy.revision, predecessor_checkpoint: "", history_horizon: state.revision, current_revision: state.revision, metadata: pages.manifest, storage: DbCheckpointStorage.Reference(db_snapshot_encode(state).unwrap(), db_identity_snapshot_encode(identity_map_empty(policy.admission.namespace, policy.admission.epoch)).unwrap(), db_conflict_catalog_encode(DbConflictCatalog(records: [], resolutions: [])).unwrap()), signer: "checkpoint-authority", signature: [])
+        checkpoint.revision = db_checkpoint_digest(checkpoint).unwrap()
+        val (seed, key) = pure_ed25519_keypair_from_seed([61u8;32])
+        checkpoint.signature = pure_ed25519_sign(seed, key, db_checkpoint_signing_bytes(checkpoint).unwrap())
+        val authority = DbCheckpointAuthority(expected_checkpoint: checkpoint.revision, key_id: checkpoint.signer, public_key: key, policy: policy, paged_policy: None)
+        val wire = db_checkpoint_encode(checkpoint).unwrap()
+        val bundle = devhub_checkpoint_encode_v1(DevHubCheckpointV1(checkpoint_id: "a11-scv-install", source_revision: "fixture-source", members: [DevHubCheckpointMemberV1(owner: "scv", schema_revision: checkpoint.schema_revision, path: "database.checkpoint", data: text_to_bytes_linear(wire))])).unwrap()
+        val bundle_path = base + "/bundle.tar"
+        var wrote_ok = file_write_bytes(bundle_path, bundle.bytes)
+        for p in pages.pages:
+            val ep = db_page_encode(p, pages.manifest.quota).unwrap()
+            wrote_ok = wrote_ok and file_write_bytes(pages_dir + "/" + p.digest + ".page", ep)
+        val page_source = DbCheckpointPageSource(external_parent: ext_parent, maximum_pages: 16u64, maximum_bytes: 16777216u64)
+        val missing_pages = DbCheckpointPageSource(external_parent: miss_parent, maximum_pages: 16u64, maximum_bytes: 16777216u64)
+
+        var store = AuthorityStoreV1.new("ops")
+        store.register_principal("alice")
+        store.register_principal("bob")
+        val alice = store.create_session("alice", "ops-cli", "fixture", 100, 10000).unwrap()
+        val bob = store.create_session("bob", "dev-cli", "fixture", 100, 10000).unwrap()
+        val scope = DevHubProjectScopeV1(realm: alice.realm, project_id: "scv-ops", policy_revision: store.policy_revision)
+        val role_issuer = devhub_project_permit_issuer_v1(store, scope, [DevHubProjectRoleV1(name: "rw", operations: [DevHubProjectOperationV1.Read, DevHubProjectOperationV1.Edit])], [DevHubProjectRoleMemberV1(principal: PrincipalId(value: "alice"), role: "rw")]).unwrap()
+        val generic_read = role_issuer.issue(store, alice, scope, DevHubProjectOperationV1.Read, 200).unwrap()
+        val generic_edit = role_issuer.issue(store, alice, scope, DevHubProjectOperationV1.Edit, 200).unwrap()
+        val restore_issuer = devhub_checkpoint_restore_issuer_v1(store, scope, dest, [PrincipalId(value: "alice")]).unwrap()
+        val other_issuer = devhub_checkpoint_restore_issuer_v1(store, scope, alt_dest, [PrincipalId(value: "alice")]).unwrap()
+        val restore_permit = restore_issuer.issue(store, alice, scope, dest, 200).unwrap()
+        val other_permit = other_issuer.issue(store, alice, scope, alt_dest, 200).unwrap()
+
+        step("Verify Read/Edit, wrong-destination, unpermitted principal, missing-page, channel-mismatch, intent refusal and stale head denials preserve clean state")
+        # @capture(scv_refusals): exact denial codes and empty checkpoint-install/semantic stores
+        val unperm = restore_issuer.issue(store, bob, scope, dest, 200)
+        val read_deny = devhub_checkpoint_prepare_install_scv_v1(store, alice, scope, generic_read, 210, "op-read", dest, "semantic", bundle_path, bundle.sha256, "a11-scv-install", "fixture-source", authority, checkpoint.current_revision, "", page_source, _scv_ack_ok)
+        val edit_deny = devhub_checkpoint_prepare_install_scv_v1(store, alice, scope, generic_edit, 210, "op-edit", dest, "semantic", bundle_path, bundle.sha256, "a11-scv-install", "fixture-source", authority, checkpoint.current_revision, "", page_source, _scv_ack_ok)
+        val other_deny = devhub_checkpoint_prepare_install_scv_v1(store, alice, scope, other_permit, 210, "op-other", dest, "semantic", bundle_path, bundle.sha256, "a11-scv-install", "fixture-source", authority, checkpoint.current_revision, "", page_source, _scv_ack_ok)
+        val chan_deny = devhub_checkpoint_prepare_install_scv_v1(store, alice, scope, restore_permit, 210, "op-chan", dest, "paged", bundle_path, bundle.sha256, "a11-scv-install", "fixture-source", authority, checkpoint.current_revision, "", page_source, _scv_ack_ok)
+        val ack_deny = devhub_checkpoint_prepare_install_scv_v1(store, alice, scope, restore_permit, 210, "op-ack", dest, "semantic", bundle_path, bundle.sha256, "a11-scv-install", "fixture-source", authority, checkpoint.current_revision, "", page_source, _scv_ack_fail)
+        val bad_auth = DbCheckpointAuthority(expected_checkpoint: authority.expected_checkpoint, key_id: authority.key_id, public_key: [0u8; 32], policy: authority.policy, paged_policy: authority.paged_policy)
+        val bad_sig = devhub_checkpoint_prepare_install_scv_v1(store, alice, scope, restore_permit, 210, "op-sig", dest, "semantic", bundle_path, bundle.sha256, "a11-scv-install", "fixture-source", bad_auth, checkpoint.current_revision, "", page_source, _scv_ack_ok)
+        val miss_page = devhub_checkpoint_prepare_install_scv_v1(store, alice, scope, restore_permit, 210, "op-miss", dest, "semantic", bundle_path, bundle.sha256, "a11-scv-install", "fixture-source", authority, checkpoint.current_revision, "", missing_pages, _scv_ack_ok)
+        val stale_head = devhub_checkpoint_prepare_install_scv_v1(store, alice, scope, restore_permit, 210, "op-head", dest, "semantic", bundle_path, bundle.sha256, "a11-scv-install", "fixture-source", authority, checkpoint.current_revision, sha256_text("wrong-active-head"), page_source, _scv_ack_ok)
+        val pre_store_code = db_store_read(dest, "checkpoint-install").code
+        val pre_sem_code = db_store_read(dest, "semantic").code
+
+        step("Execute authorized prepare-install, confirm barrier blocks writes and bad journal head preserves barrier, then resume and verify full readback")
+        # @capture(scv_install): Prepared barrier, competing write refusal, preserved barrier on bad journal head, Installed activation and exact signed readback
+        val prep_res = devhub_checkpoint_prepare_install_scv_v1(store, alice, scope, restore_permit, 220, "op-prep", dest, "semantic", bundle_path, bundle.sha256, "a11-scv-install", "fixture-source", authority, checkpoint.current_revision, "", page_source, _scv_ack_ok)
+        var mid_barrier = false
+        var competing_code = ""
+        var jhead_ok = true
+        var after_bad_jhead_barrier = false
+        var resumed_phase = ""
+        var resumed_active_head = ""
+        var post_barrier = true
+        var live_head = ""
+        var live_anchor = ""
+        var active_rev = ""
+        var active_state_rev = ""
+        var active_wire = ""
+        var stale_pol_ok = true
+        var rev_ok = false
+        var post_rev_err = ""
+        if prep_res.is_ok():
+            val prep = prep_res.unwrap()
+            mid_barrier = db_store_checkpoint_barrier(dest).unwrap_or(false)
+            competing_code = db_store_commit(dest, "", sha256_text("competing-tx"), "{}", "semantic").code
+            val bad_jhead = devhub_checkpoint_resume_install_scv_v1(store, alice, scope, restore_permit, 230, "op-bad-j", dest, "semantic", sha256_text("wrong-journal"), checkpoint.current_revision, authority, _scv_ack_ok)
+            jhead_ok = bad_jhead.is_ok()
+            after_bad_jhead_barrier = db_store_checkpoint_barrier(dest).unwrap_or(false)
+            val resume_res = devhub_checkpoint_resume_install_scv_v1(store, alice, scope, restore_permit, 240, "op-resume", dest, "semantic", prep.journal_head, checkpoint.current_revision, authority, _scv_ack_ok)
+            if resume_res.is_ok():
+                val resumed = resume_res.unwrap()
+                resumed_phase = resumed.phase
+                resumed_active_head = resumed.active_head
+                post_barrier = db_store_checkpoint_barrier(dest).unwrap_or(true)
+                val live = db_store_read(dest, "semantic")
+                live_head = live.head
+                live_anchor = live.checkpoint_anchor
+                val active_res = db_checkpoint_read_active(dest, "semantic", authority)
+                if active_res.is_ok():
+                    val active = active_res.unwrap()
+                    active_rev = active.revision
+                    active_state_rev = active.current_revision
+                    active_wire = db_checkpoint_encode(active).unwrap_or("")
+                val stale_scope = DevHubProjectScopeV1(realm: alice.realm, project_id: "scv-ops", policy_revision: store.policy_revision + 1)
+                val stale_pol = devhub_checkpoint_prepare_install_scv_v1(store, alice, stale_scope, restore_permit, 245, "op-stale-pol", dest, "semantic", bundle_path, bundle.sha256, "a11-scv-install", "fixture-source", authority, checkpoint.current_revision, resumed.active_head, page_source, _scv_ack_ok)
+                stale_pol_ok = stale_pol.is_ok()
+                rev_ok = store.revoke_session(alice.session_id.value)
+                val post_rev = devhub_checkpoint_prepare_install_scv_v1(store, alice, scope, restore_permit, 250, "op-rev", dest, "semantic", bundle_path, bundle.sha256, "a11-scv-install", "fixture-source", authority, checkpoint.current_revision, resumed.active_head, page_source, _scv_ack_ok)
+                if post_rev.is_err():
+                    post_rev_err = post_rev.unwrap_err()
+        dir_remove_all(base)
+
+        expect(wrote_ok).to_equal(true)
+        expect(unperm.unwrap_err()).to_equal("scv_restore_denied")
+        expect(read_deny.unwrap_err()).to_equal("RESTORE_SCOPE_DENIED")
+        expect(edit_deny.unwrap_err()).to_equal("RESTORE_SCOPE_DENIED")
+        expect(other_deny.unwrap_err()).to_equal("RESTORE_SCOPE_DENIED")
+        expect(chan_deny.unwrap_err()).to_equal("scv_install_channel_mismatch")
+        expect(ack_deny.unwrap_err()).to_equal("scv_install_intent_refused")
+        expect(bad_sig.is_err()).to_equal(true)
+        expect(miss_page.is_err()).to_equal(true)
+        expect(stale_head.is_err()).to_equal(true)
+        expect(pre_store_code).to_equal("empty")
+        expect(pre_sem_code).to_equal("empty")
+        expect(prep_res.is_ok()).to_equal(true)
+        expect(mid_barrier).to_equal(true)
+        expect(competing_code).to_equal("SCVDB_CHECKPOINT_INSTALL_PENDING")
+        expect(jhead_ok).to_equal(false)
+        expect(after_bad_jhead_barrier).to_equal(true)
+        expect(resumed_phase).to_equal("Installed")
+        expect(post_barrier).to_equal(false)
+        expect(live_head).to_equal(resumed_active_head)
+        expect(live_anchor).to_equal(checkpoint.revision)
+        expect(active_rev).to_equal(checkpoint.revision)
+        expect(active_state_rev).to_equal(checkpoint.current_revision)
+        expect(active_wire).to_equal(wire)
+        expect(stale_pol_ok).to_equal(false)
+        expect(rev_ok).to_equal(true)
+        expect(post_rev_err).to_equal("SESSION_NOT_ACTIVE")

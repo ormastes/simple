@@ -1,0 +1,73 @@
+# Debug broker worker isolation (plan section 4, R25): the owner resolves sessions and serializes
+# control; a session's backend lives in an isolated worker. A worker that dies reports
+# `worker_lost_error(..)`; the owner then marks only that session Lost and stays up.
+# This wrapper is the owner-side proxy: once a session's worker is lost it is never called again.
+use app.debug_broker.ids.{QualifiedSessionId}
+use app.debug_broker.backend.{SessionObservationV1, BrokerBackendV1}
+
+val WORKER_LOST_PREFIX: text = "worker-lost:"
+
+pub fn worker_lost_error(detail: text) -> text:
+    WORKER_LOST_PREFIX + detail
+
+# reason: predicate over the worker-lost error-text convention.
+@allow(primitive_api)
+pub fn is_worker_lost(e: text) -> bool:
+    e.starts_with(WORKER_LOST_PREFIX)
+
+# Text after the prefix; the whole text when it is not a worker-lost error.
+pub fn worker_lost_detail(e: text) -> text:
+    if is_worker_lost(e):
+        return e.substring(WORKER_LOST_PREFIX.byte_len(), e.byte_len())
+    e
+
+pub class WorkerIsolatedBackendV1<B: BrokerBackendV1>:
+    inner: B
+    lost: [text] = []
+
+pub fn worker_isolated<B: BrokerBackendV1>(inner: B) -> WorkerIsolatedBackendV1<B>:
+    WorkerIsolatedBackendV1(inner: inner, lost: [])
+
+fn gate(lost: [text], id: QualifiedSessionId) -> Option<text>:
+    if lost.contains(id.sid):
+        return Some(worker_lost_error("worker for {id.sid} already lost"))
+    None
+
+impl<B: BrokerBackendV1> BrokerBackendV1 for WorkerIsolatedBackendV1<B>:
+    me fn launch(spec: {text: text}, id: QualifiedSessionId) -> Result<SessionObservationV1, text>:
+        self.track(id, self.inner.launch(spec, id))
+    me fn observe(id: QualifiedSessionId, core: text) -> Result<SessionObservationV1, text>:
+        match gate(self.lost, id):
+            case Some(e): return Err(e)
+            case None: ()
+        self.track(id, self.inner.observe(id, core))
+    me fn resume(id: QualifiedSessionId, core: text, step: bool) -> Result<SessionObservationV1, text>:
+        match gate(self.lost, id):
+            case Some(e): return Err(e)
+            case None: ()
+        self.track(id, self.inner.resume(id, core, step))
+    me fn close(id: QualifiedSessionId, core: text) -> Result<SessionObservationV1, text>:
+        match gate(self.lost, id):
+            case Some(e): return Err(e)
+            case None: ()
+        self.track(id, self.inner.close(id, core))
+    me fn detach(id: QualifiedSessionId, core: text) -> Result<SessionObservationV1, text>:
+        match gate(self.lost, id):
+            case Some(e): return Err(e)
+            case None: ()
+        self.track(id, self.inner.detach(id, core))
+    # reason: frozen BrokerBackendV1 contract (design section 8) fixes i64 cursor params.
+    @allow(primitive_api)
+    fn output_after(id: QualifiedSessionId, after: i64, max: i64) -> text:
+        if self.lost.contains(id.sid):
+            return ""
+        self.inner.output_after(id, after, max)
+
+impl<B: BrokerBackendV1> WorkerIsolatedBackendV1<B>:
+    me fn track(id: QualifiedSessionId, r: Result<SessionObservationV1, text>) -> Result<SessionObservationV1, text>:
+        match r:
+            case Err(e):
+                if is_worker_lost(e):
+                    self.lost.push(id.sid)
+            case Ok(_): ()
+        r

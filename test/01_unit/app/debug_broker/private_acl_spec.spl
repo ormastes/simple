@@ -2,8 +2,8 @@
 # Windows private-dir verification is a real DACL check (N3-P2-6), never `is_dir`; an
 # unverifiable host reports Unverified and broker_private_dir fails closed.
 use std.spec.{describe, it, expect}
-use std.io_runtime.{dir_remove_all, host_os, is_dir, process_run, env_get, mkdir_p}
-use app.debug_broker.private_acl.{PrivateDirV1, acl_listing_is_user_only, private_dir_status_windows, private_dir_verify_windows, private_dir_status_word}
+use std.io_runtime.{dir_remove_all, host_os, is_dir, process_run, env_get, mkdir_p, env_set_process, env_remove_process}
+use app.debug_broker.private_acl.{PrivateDirV1, acl_listing_is_user_only, acl_removal_plan, private_dir_status_windows, private_dir_verify_windows, private_dir_status_word}
 use app.debug_broker.transport.{broker_private_dir, broker_prepare_dirs, broker_config}
 
 val ROOT: text = "build/tmp/broker_private_acl_spec"
@@ -23,6 +23,16 @@ describe "acl listing parser":
 
     it "rejects an empty listing":
         expect(acl_listing_is_user_only("", "alice", "C:\w")).to_equal(false)
+
+    it "removal plan keeps the user ACE and removes foreign principals":
+        val p = acl_removal_plan("C:\w Everyone:(R)\n    PC\alice:(OI)(CI)(F)\n", "C:\w", "alice", "PC\alice").unwrap()
+        expect(p.len()).to_equal(1)
+        expect(p[0]).to_equal("Everyone")
+
+    it "removal plan refuses when the granted ACE is unrecognisable (self-lockout)":
+        val r = acl_removal_plan("C:\w S-1-5-21-1-2-3-1001:(OI)(CI)(F)\n    Everyone:(R)\n", "C:\w", "alice", "PC\alice")
+        expect(r.is_err()).to_equal(true)
+        expect(r.unwrap_err().contains("self-lockout")).to_equal(true)
 
 describe "windows private dir status":
     it "Windows: a made-private dir verifies as Private and its real icacls listing is user-only":
@@ -72,3 +82,12 @@ describe "windows private dir status":
             dir_remove_all("{ROOT}/s")
             expect(broker_private_dir("{ROOT}/s/a b&c(1)")).to_equal(true)
             expect(private_dir_status_word(private_dir_verify_windows("{ROOT}/s/a b&c(1)"))).to_equal("private")
+
+describe "windows DACL escape hatch":
+    it "SIMPLE_DEBUG_ACL=skip reports Private without touching the DACL":
+        if host_os() == "windows":
+            mkdir_p("{ROOT}/skip")
+            env_set_process("SIMPLE_DEBUG_ACL", "skip")
+            val w = private_dir_status_word(private_dir_status_windows("{ROOT}/skip"))
+            env_remove_process("SIMPLE_DEBUG_ACL")
+            expect(w).to_equal("private")
