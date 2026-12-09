@@ -1,35 +1,40 @@
-# reason: broker probe/ACL predicates are text paths and bool verdicts consumed by sibling broker modules; no domain type exists for them.
-#![allow(primitive_api)]
 # Windows private-directory enforcement and verification for the debug broker spool (N3-P2-6).
-# `private_dir_status_windows` resets the DACL to the current user alone (icacls) and then
-# READS it back and checks the principals. A host where icacls cannot be run or read reports
-# Unverified, never Private; broker_private_dir treats anything but Private as not private.
-use std.io_runtime.{is_dir, process_run, env_get}
+# `private_dir_status_windows` narrows the DACL to the current user alone (icacls) and then
+# READS it back and checks the principals. Every step only narrows the DACL: there is no
+# /reset on the daemon dir, so it is never briefly open to inherited principals. A host where
+# icacls cannot be run or read reports Unverified, never Private; broker_private_dir treats
+# anything but Private as not private. Principal names are matched in English; a localized
+# host (other names for SYSTEM/Administrators) or an unparseable listing verifies as Failed,
+# i.e. fail closed. icacls is spawned through CreateProcess with an argv array (no shell),
+# so paths with spaces or shell metacharacters are passed verbatim.
+use std.io_runtime.{is_dir, process_run, env_get, dir_list_or_empty}
 
 pub enum PrivateDirV1:
     Private
     Unverified(reason: text)
     Failed(reason: text)
 
+@allow(primitive_api)  # status word is the stable wire/log spelling of PrivateDirV1
 pub fn private_dir_status_word(s: PrivateDirV1) -> text:
     match s:
         case PrivateDirV1.Private: "private"
         case PrivateDirV1.Unverified(_): "unverified"
         case PrivateDirV1.Failed(_): "failed"
 
-fn principal_allowed(principal: text, user: text) -> bool:
+fn is_user(principal: text, user: text) -> bool:
     val p = principal.trim().lower()
     val u = user.lower()
-    if p == u or p.ends_with("\\" + u):
+    p == u or p.ends_with("\\" + u)
+
+fn principal_allowed(principal: text, user: text) -> bool:
+    if is_user(principal, user):
         return true
+    val p = principal.trim().lower()
     p == "nt authority\system" or p == "builtin\administrators" or p == "creator owner"
 
-# `icacls <dir>` lists one ACE per line, the first after the path. True only when every ACE
-# is the current user, SYSTEM, Administrators or CREATOR OWNER and the user is granted.
-pub fn acl_listing_is_user_only(listing: text, user: text, path: text) -> bool:
-    if user == "":
-        return false
-    var saw_user = false
+# Principals of every ACE in an `icacls <dir>` listing (one ACE per line, the first after the path).
+fn acl_principals(listing: text, path: text) -> [text]:
+    var out: [text] = []
     for raw in listing.split("\n"):
         var line = raw.trim_end()
         if path != "" and line.starts_with(path + " "):
@@ -37,11 +42,20 @@ pub fn acl_listing_is_user_only(listing: text, user: text, path: text) -> bool:
         val i = line.index_of(":(") ?? -1
         if i < 0:
             continue
-        val principal = line.substring(0, i)
+        out.push(line.substring(0, i).trim())
+    out
+
+# True only when every ACE is the current user, SYSTEM, Administrators or CREATOR OWNER and
+# the user is granted.
+@allow(primitive_api)  # parser over raw icacls stdout; listing/user/path are host text by nature
+pub fn acl_listing_is_user_only(listing: text, user: text, path: text) -> bool:
+    if user == "":
+        return false
+    var saw_user = false
+    for principal in acl_principals(listing, path):
         if not principal_allowed(principal, user):
             return false
-        val p = principal.trim().lower()
-        if p == user.lower() or p.ends_with("\\" + user.lower()):
+        if is_user(principal, user):
             saw_user = true
     saw_user
 
@@ -56,6 +70,7 @@ fn current_who() -> text:
     if domain == "": user else: domain + "\\" + user
 
 # Read-only: does the directory's real DACL admit the current user alone?
+@allow(primitive_api)  # host filesystem path
 pub fn private_dir_verify_windows(path: text) -> PrivateDirV1:
     if not is_dir(path):
         return PrivateDirV1.Failed("not a directory: {path}")
@@ -70,22 +85,37 @@ pub fn private_dir_verify_windows(path: text) -> PrivateDirV1:
         return PrivateDirV1.Private
     PrivateDirV1.Failed("DACL of {path} admits principals other than the current user")
 
-# Verify first; if not already private, apply (reset, drop inherited ACEs, grant the current user alone, inherited by children), then verify.
+# Verify first; if not already private: in ONE icacls call drop inherited ACEs and grant the
+# current user alone (inherited by children), then /remove every other explicit principal,
+# then /reset each pre-existing child so it inherits the now-private DACL (a child with
+# explicit foreign ACEs would otherwise survive), then verify.
+@allow(primitive_api)  # host filesystem path
 pub fn private_dir_status_windows(path: text) -> PrivateDirV1:
     if not is_dir(path):
         return PrivateDirV1.Failed("not a directory: {path}")
-    # Hot path: broker_call re-prepares every dir per call; an already-private dir costs one read.
+    # Hot path: an already-private dir costs one read.
     match private_dir_verify_windows(path):
         case PrivateDirV1.Private: return PrivateDirV1.Private
         case _: ()
     val who = current_who()
+    val user = env_get("USERNAME")
     if who == "":
         return PrivateDirV1.Unverified("USERNAME unset; cannot name the current user")
-    # /reset drops explicit ACEs a previous owner left (a /grant:r alone only replaces the user's own).
-    val (_r, _re, rcode) = process_run("icacls", [win_path(path), "/reset"])
-    if rcode != 0:
-        return PrivateDirV1.Unverified("icacls could not reset the DACL of {path} (exit {rcode})")
-    val (_o, _e, code) = process_run("icacls", [win_path(path), "/inheritance:r", "/grant:r", who + ":(OI)(CI)F"])
+    val wp = win_path(path)
+    val (_o, _e, code) = process_run("icacls", [wp, "/inheritance:r", "/grant:r", who + ":(OI)(CI)F"])
     if code != 0:
         return PrivateDirV1.Unverified("icacls could not set the DACL of {path} (exit {code})")
+    val (listing, _le, lcode) = process_run("icacls", [wp])
+    if lcode != 0:
+        return PrivateDirV1.Unverified("icacls could not read the DACL of {path} (exit {lcode})")
+    for principal in acl_principals(listing, wp):
+        if not is_user(principal, user):
+            val (_ro, _re, rcode) = process_run("icacls", [wp, "/remove", principal])
+            if rcode != 0:
+                return PrivateDirV1.Failed("icacls could not remove {principal} from {path} (exit {rcode})")
+    for child in dir_list_or_empty(path):
+        val cp = if child.contains("/") or child.contains("\\"): win_path(child) else: wp + "\\" + child
+        val (_co, _ce, ccode) = process_run("icacls", [cp, "/reset", "/T", "/C", "/Q"])
+        if ccode != 0:
+            return PrivateDirV1.Failed("icacls could not reset the pre-existing child {cp} (exit {ccode})")
     private_dir_verify_windows(path)
