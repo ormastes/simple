@@ -1,7 +1,7 @@
 use app.devhub.project_permit_issuer_v1.{DevHubProjectRoleV1, DevHubProjectRoleMemberV1, devhub_project_permit_issuer_v1}
 use app.devhub.project_authority_v1.{DevHubProjectOperationV1, DevHubProjectScopeV1,
     devhub_project_authorize_v1, devhub_project_operation_v1, devhub_project_resource_v1, devhub_project_current_session_v1}
-use std.common.contracts.security.authority_v1.{PrincipalId, RealmId, AuditDurabilityObligation}
+use std.common.contracts.security.authority_v1.{PrincipalId, RealmId, AuditDurabilityObligation, AuthenticatedSessionV1, AuthorizationDenialV1, ExecutionPermitV1}
 use std.nogc_sync_mut.security.ssod.authority_store_v1.AuthorityStoreV1
 
 fn _scope(store: AuthorityStoreV1, project: text) -> DevHubProjectScopeV1:
@@ -10,15 +10,46 @@ fn _scope(store: AuthorityStoreV1, project: text) -> DevHubProjectScopeV1:
 fn _member(principal: text, role: text) -> DevHubProjectRoleMemberV1:
     DevHubProjectRoleMemberV1(principal: PrincipalId(value: principal), role: role)
 
+fn _expected_permit_denial(stage: text, result: Result<ExecutionPermitV1, text>, expected: text) -> bool:
+    match result:
+        case Err(reason):
+            if reason == expected: return true
+            print "fixture failure stage={stage} expected={expected} observed={reason}"
+        case Ok(_): print "fixture failure stage={stage} expected={expected} observed=permit"
+    false
+
+fn _expected_session_denial(stage: text, result: Result<AuthenticatedSessionV1, AuthorizationDenialV1>, expected: text) -> bool:
+    match result:
+        case Err(reason):
+            if reason.code == expected: return true
+            print "fixture failure stage={stage} expected={expected} observed={reason.code}"
+        case Ok(_): print "fixture failure stage={stage} expected={expected} observed=session"
+    false
+
 fn main() -> i64:
     var north = AuthorityStoreV1.new("north")
     north.register_principal("alice")
     north.register_principal("bob")
     var south = AuthorityStoreV1.new("south")
     south.register_principal("alice")
-    val alice = north.create_session("alice", "device-a", "local", 100, 12000).unwrap()
-    val bob = north.create_session("bob", "device-b", "local", 100, 500).unwrap()
-    val foreign = south.create_session("alice", "device-a", "local", 100, 12000).unwrap()
+    print "fixture stage=alice"
+    val alice = match north.create_session("alice", "device-a", "local", 100, 12000):
+        case Ok(value): value
+        case Err(reason):
+            print "fixture failure stage=alice denial={reason}"
+            return 40
+    print "fixture stage=bob"
+    val bob = match north.create_session("bob", "device-b", "local", 100, 500):
+        case Ok(value): value
+        case Err(reason):
+            print "fixture failure stage=bob denial={reason}"
+            return 41
+    print "fixture stage=foreign"
+    val foreign = match south.create_session("alice", "device-a", "local", 100, 12000):
+        case Ok(value): value
+        case Err(reason):
+            print "fixture failure stage=foreign denial={reason}"
+            return 42
     if alice.session_id != foreign.session_id or alice.principal != foreign.principal: return 1
     val left = _scope(north, "left")
     val right = _scope(north, "right")
@@ -30,25 +61,61 @@ fn main() -> i64:
     val reader = DevHubProjectRoleV1(name: "reader", operations: [read])
     val operator = DevHubProjectRoleV1(name: "operator", operations: effects)
     val assignments = [_member("alice", "reader"), _member("alice", "operator"), _member("bob", "reader")]
-    val policy = devhub_project_permit_issuer_v1(north, left, [reader, operator], assignments).unwrap()
-    val other_project = devhub_project_permit_issuer_v1(north, right, [reader], [_member("bob", "reader")]).unwrap()
-    val other_realm = devhub_project_permit_issuer_v1(south, other, [reader], [_member("alice", "reader")]).unwrap()
-    if devhub_project_current_session_v1(north, alice, left, read, 200).unwrap() != alice: return 32
-    val permit = policy.issue(north, alice, left, read, 200).unwrap()
+    print "fixture stage=policy"
+    val policy = match devhub_project_permit_issuer_v1(north, left, [reader, operator], assignments):
+        case Ok(value): value
+        case Err(reason):
+            print "fixture failure stage=policy denial={reason}"
+            return 43
+    print "fixture stage=other_project"
+    val other_project = match devhub_project_permit_issuer_v1(north, right, [reader], [_member("bob", "reader")]):
+        case Ok(value): value
+        case Err(reason):
+            print "fixture failure stage=other_project denial={reason}"
+            return 44
+    print "fixture stage=other_realm"
+    val other_realm = match devhub_project_permit_issuer_v1(south, other, [reader], [_member("alice", "reader")]):
+        case Ok(value): value
+        case Err(reason):
+            print "fixture failure stage=other_realm denial={reason}"
+            return 45
+    print "fixture stage=verified-alice"
+    match devhub_project_current_session_v1(north, alice, left, read, 200):
+        case Ok(observed):
+            if observed != alice: return 32
+        case Err(reason):
+            print "fixture failure stage=verified-alice denial={reason.code}"
+            return 32
+    print "fixture stage=permit"
+    val permit = match policy.issue(north, alice, left, read, 200):
+        case Ok(value): value
+        case Err(reason):
+            print "fixture failure stage=permit denial={reason}"
+            return 46
     if permit.principal != alice.principal or permit.session_id != alice.session_id or permit.policy_revision != north.policy_revision or permit.session_generation != alice.session_generation: return 2
     if permit.resource != devhub_project_resource_v1(left) or permit.operation != devhub_project_operation_v1(read) or permit.expires_at_ms != 5200 or permit.durability != AuditDurabilityObligation.Buffered: return 3
     if devhub_project_authorize_v1(north, alice, left, read, permit, 201).is_err(): return 4
     if devhub_project_authorize_v1(north, alice, right, read, permit, 201).is_ok() or devhub_project_authorize_v1(north, alice, left, edit, permit, 201).is_ok(): return 5
     if devhub_project_authorize_v1(north, bob, left, read, permit, 201).is_ok() or devhub_project_authorize_v1(north, alice, left, read, permit, 5200).is_ok(): return 6
     for effect in effects:
-        val issued = policy.issue(north, alice, left, effect, 200).unwrap()
+        print "fixture stage=effect-" + devhub_project_operation_v1(effect)
+        val issued = match policy.issue(north, alice, left, effect, 200):
+            case Ok(value): value
+            case Err(reason):
+                print "fixture failure stage=issued denial={reason}"
+                return 47
         if issued.durability != AuditDurabilityObligation.DurableIntentBeforeEffect or issued.resource != permit.resource or issued.operation != devhub_project_operation_v1(effect): return 7
         if devhub_project_authorize_v1(north, alice, left, effect, issued, 201).is_err(): return 8
-        if policy.issue(north, bob, left, effect, 200).unwrap_err() != "ACCESS_DENIED": return 9
-    val shorter = other_project.issue(north, bob, right, read, 200).unwrap()
+        if not _expected_permit_denial("control-9", policy.issue(north, bob, left, effect, 200), "ACCESS_DENIED"): return 9
+    print "fixture stage=shorter"
+    val shorter = match other_project.issue(north, bob, right, read, 200):
+        case Ok(value): value
+        case Err(reason):
+            print "fixture failure stage=shorter denial={reason}"
+            return 48
     if shorter.expires_at_ms != bob.expires_at_ms or shorter.resource == permit.resource: return 10
-    if other_project.issue(north, alice, right, read, 200).unwrap_err() != "project_permit_denied": return 11
-    if policy.issue(north, alice, right, read, 200).unwrap_err() != "project_permit_scope": return 12
+    if not _expected_permit_denial("control-11", other_project.issue(north, alice, right, read, 200), "project_permit_denied"): return 11
+    if not _expected_permit_denial("control-12", policy.issue(north, alice, right, read, 200), "project_permit_scope"): return 12
     if policy.issue(north, foreign, left, read, 200).is_ok() or policy.issue(south, foreign, other, read, 200).is_ok(): return 13
     if other_realm.issue(south, foreign, other, read, 200).is_err() or other_realm.issue(south, foreign, other, edit, 200).is_ok(): return 14
     if devhub_project_authorize_v1(south, foreign, other, read, permit, 201).is_ok(): return 15
@@ -57,11 +124,11 @@ fn main() -> i64:
     if policy.issue(north, changed, left, read, 200).is_ok(): return 16
     changed = alice
     changed.expires_at_ms = alice.expires_at_ms + 1
-    if devhub_project_current_session_v1(north, changed, left, read, 200).unwrap_err().code != "CALLER_SESSION_MISMATCH": return 33
-    if policy.issue(north, changed, left, read, 200).unwrap_err() != "CALLER_SESSION_MISMATCH": return 17
+    if not _expected_session_denial("control-33", devhub_project_current_session_v1(north, changed, left, read, 200), "CALLER_SESSION_MISMATCH"): return 33
+    if not _expected_permit_denial("control-17", policy.issue(north, changed, left, read, 200), "CALLER_SESSION_MISMATCH"): return 17
     changed = alice
     changed.expires_at_ms = 300
-    if devhub_project_current_session_v1(north, changed, left, read, 200).unwrap_err().code != "CALLER_SESSION_MISMATCH": return 34
+    if not _expected_session_denial("control-34", devhub_project_current_session_v1(north, changed, left, read, 200), "CALLER_SESSION_MISMATCH"): return 34
     if policy.issue(north, alice, left, read, 0).is_ok() or policy.issue(north, bob, left, read, bob.expires_at_ms).is_ok(): return 18
     if devhub_project_permit_issuer_v1(north, left, [reader, reader], []).is_ok(): return 19
     val repeated = DevHubProjectRoleV1(name: "reader", operations: [read, read])
@@ -72,18 +139,38 @@ fn main() -> i64:
     if policy.issue(north, alice, left, read, 203).is_ok() or devhub_project_authorize_v1(north, alice, left, read, permit, 203).is_ok(): return 24
     if other_project.issue(north, bob, right, read, 203).is_err(): return 25
     north.policy_revision = north.policy_revision + 1
-    if other_project.issue(north, bob, right, read, 204).unwrap_err() != "STALE_PROJECT_POLICY": return 26
+    if not _expected_permit_denial("control-26", other_project.issue(north, bob, right, read, 204), "STALE_PROJECT_POLICY"): return 26
     if devhub_project_permit_issuer_v1(north, right, [reader], [_member("bob", "reader")]).is_ok(): return 27
     val current_scope = _scope(north, "right")
-    val current = devhub_project_permit_issuer_v1(north, current_scope, [reader], [_member("bob", "reader")]).unwrap()
+    print "fixture stage=current"
+    val current = match devhub_project_permit_issuer_v1(north, current_scope, [reader], [_member("bob", "reader")]):
+        case Ok(value): value
+        case Err(reason):
+            print "fixture failure stage=current denial={reason}"
+            return 49
     if current.issue(north, bob, current_scope, read, 204).is_ok(): return 28
-    val renewed = north.create_session("bob", "device-b", "local", 204, 500).unwrap()
+    print "fixture stage=renewed"
+    val renewed = match north.create_session("bob", "device-b", "local", 204, 500):
+        case Ok(value): value
+        case Err(reason):
+            print "fixture failure stage=renewed denial={reason}"
+            return 50
     if current.issue(north, renewed, current_scope, read, 205).is_err(): return 29
-    val near_max = north.create_session("bob", "device-b", "local", 9223372036854775700, 100).unwrap()
-    val near_expiry = current.issue(north, near_max, current_scope, read, 9223372036854775701).unwrap()
+    print "fixture stage=near_max"
+    val near_max = match north.create_session("bob", "device-b", "local", 9223372036854775700, 100):
+        case Ok(value): value
+        case Err(reason):
+            print "fixture failure stage=near_max denial={reason}"
+            return 51
+    print "fixture stage=near_expiry"
+    val near_expiry = match current.issue(north, near_max, current_scope, read, 9223372036854775701):
+        case Ok(value): value
+        case Err(reason):
+            print "fixture failure stage=near_expiry denial={reason}"
+            return 52
     if near_expiry.expires_at_ms != 9223372036854775800: return 30
     north.principals["bob"] = PrincipalId(value: "other")
-    if devhub_project_current_session_v1(north, renewed, current_scope, read, 205).unwrap_err().code != "SESSION_NOT_ACTIVE": return 35
-    if current.issue(north, renewed, current_scope, read, 205).unwrap_err() != "SESSION_NOT_ACTIVE": return 31
+    if not _expected_session_denial("control-35", devhub_project_current_session_v1(north, renewed, current_scope, read, 205), "SESSION_NOT_ACTIVE"): return 35
+    if not _expected_permit_denial("control-31", current.issue(north, renewed, current_scope, read, 205), "SESSION_NOT_ACTIVE"): return 31
     print "DevHub project permits issued by CapabilityGate, current scoped RBAC, expiry, durability and denial controls"
     0
