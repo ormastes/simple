@@ -1,0 +1,315 @@
+# Parent-issued alias authority. The closure walker supplies actual resolved
+# target keys, including cache hits, before physical discovery deduplication.
+# No receiver reconstructs authority from a mutable index's input stamp.
+use compiler.common.driver_core_types.{SourceFile, source_file_authored_path}
+use compiler.common.library_mode_policy_v1.{library_mode_import_key_v1, library_mode_effective_family_v1}
+use compiler.driver.driver_build.native_entry_closure_receipt.{NativeEntryClosureSelectionV1}
+use compiler.driver.driver_source_loading.{driver_scratch_sha256_text_v1}
+use std.nogc_sync_mut.io.file_ops.{file_create_exclusive, file_read_regular_no_follow_bounded}
+use std.common.crypto.sha256.{sha256_text}
+
+pub struct PreclosedAliasImportV2:
+    authored: text
+    logical: text
+    cache_key: text
+
+# One shared compiler-owned spelling/family rule for the parent and legacy
+# child resolver. The physical resolution itself is supplied by the caller.
+pub fn preclosed_alias_import_v2(importer_dir: text, module_name: text,
+        spec: text, library_mode: text) -> PreclosedAliasImportV2:
+    val importer = if module_name.ends_with(".__init__"):
+        module_name[0:module_name.len() - 9]
+    else: module_name
+    val authored = if spec.starts_with(".") and not spec.starts_with(".."):
+        importer + spec
+    else: spec
+    val family = if library_mode != "": library_mode_effective_family_v1(library_mode, module_name) else: ""
+    PreclosedAliasImportV2(authored, library_mode_import_key_v1(authored, library_mode, module_name),
+        # Raw relative and absolute spellings may select different physical
+        # targets even when their logical alias is the same. The effective
+        # importer context includes its authored expansion and family.
+        importer_dir + "\t" + family + "\t" + authored + "\n" + spec)
+
+# Captured from one physical closure input before discovery dedup, no source
+# body crosses the parent scratch checkpoint.
+@allow(primitive_api) # reason: exact authenticated source byte count is existing receipt wire
+pub struct PreclosedAliasOriginalV2:
+    key: text
+    identity: text
+    authored: text
+    module_name: text
+    digest: text
+    byte_count: i64
+
+pub struct PreclosedAliasEdgeV2:
+    importer_key: text
+    spelling: text
+    target_key: text
+    logical: text
+
+@allow(primitive_api) # reason: bounded logical and physical counts are exact alias wire dimensions
+pub struct PreclosedAliasMapV2:
+    physical_count: i64
+    original_count: i64
+    identities: [text]
+    authored: [text]
+    names: [text]
+    digests: [text]
+    byte_counts: [i64]
+
+fn relative_field(root: text, path: text) -> text:
+    if path == "": return ""
+    if not path.starts_with(root + "/"): return "@outside"
+    path.substring(root.byte_len() + 1)
+
+fn safe_field(field: text) -> bool:
+    field != "" and not field.contains("\n") and not field.contains("\r") and
+        not field.contains("\t") and not field.contains("\0")
+
+# Validate raw aliases before the loader's physical memo can replace content
+# or provenance. The first physical row is hashed once; aliases must be exact
+# byte copies of that owner, not merely equal memoized digests.
+pub fn preclosed_alias_capture_originals_v2(root: text, key: text,
+        sources: [SourceFile]) -> Result<[PreclosedAliasOriginalV2], text>:
+    if root == "" or key == "" or sources.is_empty():
+        return Err("preclosed-alias-original-missing")
+    val first = sources[0]
+    val identity = relative_field(root, first.path)
+    val authored = relative_field(root, source_file_authored_path(first))
+    if not safe_field(identity) or not safe_field(authored) or
+            identity == "@outside" or authored == "@outside":
+        return Err("preclosed-alias-original-outside")
+    val digest = driver_scratch_sha256_text_v1(first.content)
+    var rows: [PreclosedAliasOriginalV2] = []
+    var seen: {text: bool} = {}
+    for source in sources:
+        if source.path != first.path or source.authored_path != first.authored_path or
+                source.content != first.content or source.content.byte_len() != first.content.byte_len() or
+                not safe_field(source.module_name) or seen.has(source.module_name):
+            return Err("preclosed-alias-original-conflict")
+        seen[source.module_name] = true
+        rows.push(PreclosedAliasOriginalV2(key, identity, authored, source.module_name,
+            digest, first.content.byte_len()))
+    Ok(rows)
+
+# The actual parent selection vector is the authority for physical rows.
+# Original logical aliases stay in selection order; resolved edge aliases
+# follow in the exact per-importer traversal order.
+pub fn preclosed_alias_finalize_v2(selection: NativeEntryClosureSelectionV1,
+        originals: [PreclosedAliasOriginalV2], edges: [PreclosedAliasEdgeV2]) -> Result<PreclosedAliasMapV2, text>:
+    if selection.identities.is_empty() or originals.is_empty() or
+            selection.identities.len() != selection.digests.len() or
+            selection.identities.len() != selection.byte_counts.len():
+        return Err("preclosed-alias-selection-shape")
+    var result = PreclosedAliasMapV2(selection.identities.len(), originals.len(), [], [], [], [], [])
+    var selected: {text: i64} = {}
+    for i in 0..selection.identities.len():
+        if selected.has(selection.identities[i]): return Err("preclosed-alias-duplicate-physical")
+        selected[selection.identities[i]] = i
+    var key_owner: {text: i64} = {}
+    var name_owner: {text: i64} = {}
+    var physical_seen: {text: bool} = {}
+    var previous = -1
+    for original in originals:
+        if not selected.has(original.identity) or not safe_field(original.module_name) or
+                not safe_field(original.authored) or name_owner.has(original.module_name):
+            return Err("preclosed-alias-original-invalid")
+        val row = selected[original.identity]
+        if row < previous or row > previous + 1 or selection.digests[row] != original.digest or
+                selection.byte_counts[row] != original.byte_count:
+            return Err("preclosed-alias-original-selection-mismatch")
+        if key_owner.has(original.key):
+            val prior = key_owner[original.key]
+            if result.identities[prior] != original.identity or result.authored[prior] != original.authored:
+                return Err("preclosed-alias-original-conflict")
+        else:
+            if physical_seen.has(original.identity): return Err("preclosed-alias-original-conflict")
+            key_owner[original.key] = result.identities.len()
+            physical_seen[original.identity] = true
+        name_owner[original.module_name] = key_owner[original.key]
+        result.identities.push(original.identity)
+        result.authored.push(original.authored)
+        result.names.push(original.module_name)
+        result.digests.push(original.digest)
+        result.byte_counts.push(original.byte_count)
+        previous = row
+    if physical_seen.len() != selection.identities.len():
+        return Err("preclosed-alias-original-selection-mismatch")
+    for edge in edges:
+        if not key_owner.has(edge.importer_key) or not safe_field(edge.spelling) or
+                not safe_field(edge.logical):
+            return Err("preclosed-alias-edge-invalid")
+        if edge.target_key == "":
+            if edge.logical.contains("."): return Err("preclosed-alias-unresolved-import")
+            continue
+        if not key_owner.has(edge.target_key): return Err("preclosed-alias-target-not-selected")
+        val target = key_owner[edge.target_key]
+        if name_owner.has(edge.logical):
+            if name_owner[edge.logical] != target: return Err("preclosed-alias-owner-conflict")
+            continue
+        name_owner[edge.logical] = target
+        result.identities.push(result.identities[target])
+        result.authored.push(result.authored[target])
+        result.names.push(edge.logical)
+        result.digests.push(result.digests[target])
+        result.byte_counts.push(result.byte_counts[target])
+    Ok(result)
+
+fn map_shape(map: PreclosedAliasMapV2) -> bool:
+    val n = map.identities.len()
+    map.physical_count > 0 and map.physical_count <= 20000 and
+        map.original_count >= map.physical_count and map.original_count <= n and
+        n <= 100000 and map.authored.len() == n and map.names.len() == n and
+        map.digests.len() == n and map.byte_counts.len() == n
+
+# Domain-separated semantic map intentionally excludes rotating request and
+# absolute snapshot paths. Every logical spelling is bound in actual order.
+pub fn preclosed_alias_semantic_wire_v2(map: PreclosedAliasMapV2) -> Result<text, text>:
+    if not map_shape(map): return Err("preclosed-alias-map-shape")
+    var lines = ["native-preclosed-alias-map-v2", map.physical_count.to_text(),
+        map.original_count.to_text(), map.identities.len().to_text()]
+    for row in 0..map.identities.len():
+        if not safe_field(map.identities[row]) or not safe_field(map.authored[row]) or
+                not safe_field(map.names[row]) or map.digests[row].len() != 64 or map.byte_counts[row] < 0:
+            return Err("preclosed-alias-map-field")
+        lines.push([map.identities[row], map.authored[row], map.names[row],
+            map.digests[row], map.byte_counts[row].to_text()].join("\t"))
+    lines.push("")
+    Ok(lines.join("\n"))
+
+pub fn preclosed_alias_semantic_digest_v2(map: PreclosedAliasMapV2) -> Result<text, text>:
+    Ok(sha256_text(preclosed_alias_semantic_wire_v2(map)?))
+
+pub fn preclosed_alias_map_publish_v2(path: text, map: PreclosedAliasMapV2) -> Result<text, text>:
+    val wire = preclosed_alias_semantic_wire_v2(map)?
+    if wire.byte_len() > 32 * 1024 * 1024 or not file_create_exclusive(path, wire):
+        return Err("preclosed-alias-map-publication-failed")
+    Ok(sha256_text(wire))
+
+# The request's independently authenticated digest is mandatory. Never use a
+# self-reported checksum or the mutable alias index's stamp as authority.
+@allow(primitive_api) # reason: request wire carries bounded physical/original/logical dimensions
+pub fn preclosed_alias_map_open_v2(path: text, digest: text, physical_count: i64,
+        original_count: i64, logical_count: i64) -> Result<PreclosedAliasMapV2, text>:
+    val wire = file_read_regular_no_follow_bounded(path, 32 * 1024 * 1024)?
+    if sha256_text(wire) != digest: return Err("preclosed-alias-map-digest-mismatch")
+    val rows = wire.split("\n")
+    if rows.len() != logical_count + 5 or rows[0] != "native-preclosed-alias-map-v2" or
+            rows[1] != physical_count.to_text() or rows[2] != original_count.to_text() or
+            rows[3] != logical_count.to_text() or rows[rows.len() - 1] != "":
+        return Err("preclosed-alias-map-shape")
+    var map = PreclosedAliasMapV2(physical_count, original_count, [], [], [], [], [])
+    for i in 4..(rows.len() - 1):
+        val fields = rows[i].split("\t")
+        if fields.len() != 5: return Err("preclosed-alias-map-field")
+        map.identities.push(fields[0])
+        map.authored.push(fields[1])
+        map.names.push(fields[2])
+        map.digests.push(fields[3])
+        map.byte_counts.push(fields[4].to_i64() ?? -1)
+    if preclosed_alias_semantic_wire_v2(map)? != wire: return Err("preclosed-alias-map-wire")
+    Ok(map)
+
+# Validate loaded logical source rows before the owner's physical-content
+# memo, then derive exact appended aliases from the parent map. A cached index
+# can only replay these expected row/name pairs.
+pub fn preclosed_alias_map_originals_v2(root: text, map: PreclosedAliasMapV2,
+        sources: [SourceFile]) -> Result<[i64], text>:
+    if not map_shape(map) or sources.len() != map.original_count:
+        return Err("preclosed-alias-map-original-count")
+    var owner_by_identity: {text: i64} = {}
+    var names: {text: bool} = {}
+    for i in 0..sources.len():
+        val source = sources[i]
+        val identity = relative_field(root, source.path)
+        val authored = relative_field(root, source_file_authored_path(source))
+        if identity != map.identities[i] or authored != map.authored[i] or
+                source.module_name != map.names[i] or names.has(source.module_name) or
+                source.content.byte_len() != map.byte_counts[i]:
+            return Err("preclosed-alias-map-original-mismatch")
+        names[source.module_name] = true
+        if owner_by_identity.has(identity):
+            val owner = owner_by_identity[identity]
+            if source.content != sources[owner].content or source.authored_path != sources[owner].authored_path or
+                    map.digests[i] != map.digests[owner]:
+                return Err("preclosed-alias-raw-content-conflict")
+        else:
+            if driver_scratch_sha256_text_v1(source.content) != map.digests[i]:
+                return Err("preclosed-alias-raw-content-conflict")
+            owner_by_identity[identity] = i
+    if owner_by_identity.len() != map.physical_count: return Err("preclosed-alias-map-physical-count")
+    var indices: [i64] = []
+    for i in map.original_count..map.identities.len():
+        val identity = map.identities[i]
+        if not owner_by_identity.has(identity) or names.has(map.names[i]):
+            return Err("preclosed-alias-map-target-mismatch")
+        val owner = owner_by_identity[identity]
+        if map.authored[i] != map.authored[owner] or map.digests[i] != map.digests[owner] or
+                map.byte_counts[i] != map.byte_counts[owner]:
+            return Err("preclosed-alias-map-target-mismatch")
+        names[map.names[i]] = true
+        indices.push(owner)
+    Ok(indices)
+
+pub struct PreclosedAliasPhysicalRowsV2:
+    paths: [text]
+    digests: [text]
+    byte_counts: [i64]
+
+# Loader/AOT agree on exact ordered logical path/provenance/name and immutable
+# digest/length owner vectors. Return only original unique physical rows for
+# the strict source receipt validator.
+pub fn preclosed_alias_project_owner_v2(root: text, map: PreclosedAliasMapV2,
+        paths: [text], authored: [text], names: [text], digests: [text],
+        lengths: [i64]) -> Result<PreclosedAliasPhysicalRowsV2, text>:
+    val n = paths.len()
+    if not map_shape(map) or n != map.identities.len() or authored.len() != n or
+            names.len() != n or digests.len() != n or lengths.len() != n:
+        return Err("preclosed-alias-owner-shape")
+    var seen: {text: bool} = {}
+    var physical = PreclosedAliasPhysicalRowsV2([], [], [])
+    for i in 0..n:
+        if relative_field(root, paths[i]) != map.identities[i] or
+                relative_field(root, authored[i]) != map.authored[i] or names[i] != map.names[i] or
+                digests[i] != map.digests[i] or lengths[i] != map.byte_counts[i]:
+            return Err("preclosed-alias-owner-mutation")
+        if i < map.original_count and not seen.has(map.identities[i]):
+            seen[map.identities[i]] = true
+            physical.paths.push(paths[i])
+            physical.digests.push(digests[i])
+            physical.byte_counts.push(lengths[i])
+    if physical.paths.len() != map.physical_count: return Err("preclosed-alias-owner-shape")
+    Ok(physical)
+
+# Rebuild only the ordered semantic wire from already-owned metadata; neither
+# source bytes nor filesystem resolution participate in AOT revalidation.
+pub fn preclosed_alias_owner_revalidate_v2(root: text, owner: [text],
+        paths: [text], authored: [text], names: [text], digests: [text],
+        lengths: [i64]) -> Result<PreclosedAliasPhysicalRowsV2, text>:
+    if owner.len() != 4 or paths.len() != authored.len():
+        return Err("preclosed-alias-owner-shape")
+    var identities: [text] = []
+    var authored_ids: [text] = []
+    for i in 0..paths.len():
+        identities = identities.push(relative_field(root, paths[i]))
+        authored_ids = authored_ids.push(relative_field(root, authored[i]))
+    val map = PreclosedAliasMapV2(owner[1].to_i64() ?? -1, owner[2].to_i64() ?? -1,
+        identities, authored_ids, names, digests, lengths)
+    if preclosed_alias_semantic_digest_v2(map)? != owner[0]:
+        return Err("preclosed-alias-owner-mutation")
+    if preclosed_alias_mapping_digest_v2(map)? != owner[3]:
+        return Err("preclosed-alias-owner-mutation")
+    preclosed_alias_project_owner_v2(root, map, paths, authored, names, digests, lengths)
+
+# The transport map binds actual source bytes; module cache semantics bind the
+# ordered alias mapping only, leaving ordinary source/dependency invalidation
+# with its existing per-module witness owner.
+pub fn preclosed_alias_mapping_digest_v2(map: PreclosedAliasMapV2) -> Result<text, text>:
+    if not map_shape(map): return Err("preclosed-alias-map-shape")
+    var lines = ["native-preclosed-alias-mapping-v2", map.physical_count.to_text(),
+        map.original_count.to_text(), map.identities.len().to_text()]
+    for row in 0..map.identities.len():
+        if not safe_field(map.identities[row]) or not safe_field(map.authored[row]) or not safe_field(map.names[row]):
+            return Err("preclosed-alias-map-field")
+        lines.push([map.identities[row], map.authored[row], map.names[row]].join("\t"))
+    Ok(sha256_text(lines.join("\n") + "\n"))
