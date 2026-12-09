@@ -14,7 +14,7 @@ use compiler.hir.hir_types.{HirTypeKind}
 # Effect inference methods are in inference_effects.spl.
 
 use compiler.hir.hir.*
-use compiler.hir.hir_definitions.{HirBlock, HirStmt, HirParam, HirConst, HirClass, HirImpl, HirTrait}
+use compiler.hir.hir_definitions.{HirBlock, HirStmt, HirParam, HirConst, HirClass, HirStruct, HirField, HirImpl, HirTrait}
 use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
 use compiler.frontend.core.lexer.*
 use compiler.types.dim_constraints.*
@@ -585,13 +585,23 @@ impl HmInferContext:
                         match self.check_arrow_update(target, target_ty, value):
                             case Err(e): return Err(e)
                             case Ok(_): pass
-                        match self.check_unguarded_option_assign(value, target_ty):
-                            case Err(e): return Err(e)
-                            case Ok(_): pass
-                        match self.check_expr(value, target_ty):
-                            case Ok(_):
-                                Ok(HirType(kind: HirTypeKind.Unit, span: stmt.span))
-                            case Err(e): Err(e)
+                        val is_direct_opt_assign_shape = self.is_unguarded_option_assign_shape(value)
+                        if is_direct_opt_assign_shape:
+                            match self.synthesize_expr(value):
+                                case Ok(value_ty):
+                                    match self.check_unguarded_option_assign_with_type(value, value_ty, target_ty):
+                                        case Err(e): return Err(e)
+                                        case Ok(_): pass
+                                    match self._subsume_inferred(value, value_ty, target_ty):
+                                        case Ok(_):
+                                            Ok(HirType(kind: HirTypeKind.Unit, span: stmt.span))
+                                        case Err(e): Err(e)
+                                case Err(e): Err(e)
+                        else:
+                            match self.check_expr(value, target_ty):
+                                case Ok(_):
+                                    Ok(HirType(kind: HirTypeKind.Unit, span: stmt.span))
+                                case Err(e): Err(e)
                     case Err(e): Err(e)
 
             case Block(block):
@@ -600,41 +610,70 @@ impl HmInferContext:
             case _:
                 Ok(HirType(kind: HirTypeKind.Unit, span: stmt.span))
 
-    me check_unguarded_option_assign(value: HirExpr, target_ty: HirType) -> Result<(), TypeInferError>:
-        """E-OPTION-UNGUARDED-ASSIGN: `slot = opt` where `opt` is an immutable
-        `T?` local that no guard (`!= nil`, `.is_none()` early return, ...) has
-        narrowed, and `slot` is a non-optional named type. Native lowering would
-        otherwise unwrap it and trap on None at runtime. Mutable (`var`) locals
-        are never narrowed (unsound), so they are not flagged here."""
-        var sym_id = -1
+    fn is_unguarded_option_assign_shape(value: HirExpr) -> bool:
         match value.kind:
-            case Var(symbol): sym_id = symbol.id
-            case NamedVar(symbol, _): sym_id = symbol.id
-            case _: return Ok(())
-        val is_mutable = self.mutable_symbols.get(sym_id)
-        if is_mutable.? and is_mutable.unwrap():
+            case Var(_): true
+            case NamedVar(_, _): true
+            case Field(_, _, _): true
+            case Call(_, _, _): true
+            case MethodCall(_, _, _, _): true
+            case Index(_, _): true
+            case _: false
+
+    fn _option_assign_unwrap_inner(ty: HirType) -> HirType?:
+        match ty.kind:
+            case Optional(inner): Some(inner)
+            case Named(sym, type_args):
+                if type_args.len() == 1 and self.symbol_names.contains_key(sym.id) and self.symbol_names[sym.id] == "Option":
+                    return Some(type_args[0])
+                None
+            case _: None
+
+    fn _option_assign_is_non_optional_target(ty: HirType) -> bool:
+        match ty.kind:
+            case Optional(_) | Infer(_, _) | Any | Error | Never | TypeParam(_, _): false
+            case Named(sym, type_args):
+                if type_args.len() == 1 and self.symbol_names.contains_key(sym.id) and self.symbol_names[sym.id] == "Option":
+                    return false
+                true
+            case _: true
+
+    me check_unguarded_option_assign_with_type(value: HirExpr, value_ty: HirType, target_ty: HirType) -> Result<(), TypeInferError>:
+        """E-OPTION-UNGUARDED-ASSIGN: `slot = opt` where `opt` is an unnarrowed
+        `T?` value (`val`/`var` local, field, call, method call, or index) and
+        `slot` is a non-optional concrete type. Mutable (`var`) locals, fields,
+        and calls are never narrowed in NarrowingContext, so unguarded direct
+        assignments from them are rejected here unless unwrapped/coalesced or
+        bound to an immutable `val` and narrowed first."""
+        if not self.is_unguarded_option_assign_shape(value):
             return Ok(())
         val target = self.resolve(target_ty)
-        match target.kind:
-            case Named(_, _): pass
-            case DynTrait(_): pass
-            case _: return Ok(())
+        if not self._option_assign_is_non_optional_target(target):
+            return Ok(())
+        val resolved = self.resolve(value_ty)
+        if val Some(inner) = self._option_assign_unwrap_inner(resolved):
+            val inner_resolved = self.resolve(inner)
+            val concrete_inner = match inner_resolved.kind:
+                case Infer(_, _) | Error | Any | TypeParam(_, _): false
+                case _: true
+            if concrete_inner:
+                val val_name = self.nil_compare_type_name(inner_resolved) + "?"
+                val target_name = self.nil_compare_type_name(target)
+                return Err(TypeInferError.Other(
+                    "E-OPTION-UNGUARDED-ASSIGN: optional value of type '{val_name}' assigned to the non-optional type '{target_name}' without a presence guard; check `!= nil` / `.is_none()` first or call `.unwrap()`",
+                    value.span))
+        Ok(())
+
+    me check_unguarded_option_assign(value: HirExpr, target_ty: HirType) -> Result<(), TypeInferError>:
+        """Compatibility wrapper that synthesizes `value` before checking."""
+        if not self.is_unguarded_option_assign_shape(value):
+            return Ok(())
+        val target = self.resolve(target_ty)
+        if not self._option_assign_is_non_optional_target(target):
+            return Ok(())
         match self.synthesize_expr(value):
             case Ok(value_ty):
-                val resolved = self.resolve(value_ty)
-                match resolved.kind:
-                    case Optional(inner):
-                        val inner_resolved = self.resolve(inner)
-                        match inner_resolved.kind:
-                            case Named(_, _) | DynTrait(_):
-                                val val_name = self.nil_compare_type_name(resolved)
-                                val target_name = self.nil_compare_type_name(target)
-                                return Err(TypeInferError.Other(
-                                    "E-OPTION-UNGUARDED-ASSIGN: optional value of type '{val_name}' assigned to the non-optional type '{target_name}' without a presence guard; check `!= nil` / `.is_none()` first or call `.unwrap()`",
-                                    value.span))
-                            case _: pass
-                    case _: pass
-                Ok(())
+                self.check_unguarded_option_assign_with_type(value, value_ty, target_ty)
             case Err(_): Ok(())
 
     me check_arrow_update(target: HirExpr, target_ty: HirType, value: HirExpr) -> Result<(), TypeInferError>:
@@ -1042,10 +1081,14 @@ impl HmInferContext:
         if by_path != "":
             self.loaded_owner_modules[by_path] = true
 
-    me _register_owner_method_aliases(module: HirModule, sym_id: i64, type_name: text, method_name: text):
+    me _register_owner_method_aliases(module: HirModule, sym_id: i64, type_name: text, method_name: text, method_sym_id: i64):
         val mod_owner = hm_module_owner_name(module)
         val owner = hm_module_symbol_owner(module, sym_id, mod_owner)
         self.register_type_method_owner(owner, type_name, method_name)
+        if method_sym_id >= 0:
+            self.declared_type_method_symbols["{sym_id}::{method_name}"] = method_sym_id
+            if type_name != "":
+                self.declared_type_method_symbols["{owner}::{type_name}::{method_name}"] = method_sym_id
         val by_path = hm_canonical_owner_text(module.path)
         if by_path != "" and by_path != owner:
             var explicit_owner = ""
@@ -1053,6 +1096,26 @@ impl HmInferContext:
                 explicit_owner = hm_symbol_explicit_owner(sym)
             if explicit_owner == "":
                 self.register_type_method_owner(by_path, type_name, method_name)
+                if method_sym_id >= 0 and type_name != "":
+                    self.declared_type_method_symbols["{by_path}::{type_name}::{method_name}"] = method_sym_id
+
+    me _register_owner_field_aliases(module: HirModule, sym_id: i64, type_name: text, field_name: text, field_ty: HirType):
+        if type_name == "" or field_name == "":
+            return
+        match field_ty.kind:
+            case HirTypeKind.Infer(_, _) | HirTypeKind.Error: return
+            case _: pass
+        self.declared_type_fields["{sym_id}::{field_name}"] = field_ty
+        val mod_owner = hm_module_owner_name(module)
+        val owner = hm_module_symbol_owner(module, sym_id, mod_owner)
+        self.declared_type_fields["{owner}::{type_name}::{field_name}"] = field_ty
+        val by_path = hm_canonical_owner_text(module.path)
+        if by_path != "" and by_path != owner:
+            var explicit_owner = ""
+            if val sym = module.symbols.get_symbol_raw(sym_id):
+                explicit_owner = hm_symbol_explicit_owner(sym)
+            if explicit_owner == "":
+                self.declared_type_fields["{by_path}::{type_name}::{field_name}"] = field_ty
 
     me register_module_type_methods_with_traits(module: HirModule, project_trait_methods: Dict<text, [text]>):
         self._record_module_owner_aliases(module)
@@ -1071,16 +1134,27 @@ impl HmInferContext:
                     local_trait_methods["{by_path}::{hir_trait.name}"] = t_names
         for cls in module.classes.values():
             for method_name in cls.methods.keys():
-                self._register_owner_method_aliases(module, cls.symbol.id, cls.name, method_name)
+                val method_sym: SymbolId = cls.methods[method_name]
+                self._register_owner_method_aliases(module, cls.symbol.id, cls.name, method_name, method_sym.id)
+            if cls.type_params.len() == 0:
+                for raw_f in cls.fields:
+                    val f: HirField = raw_f
+                    self._register_owner_field_aliases(module, cls.symbol.id, cls.name, f.name, f.type_)
+        for s in module.structs.values():
+            if s.type_params.len() == 0:
+                for raw_f in s.fields:
+                    val f: HirField = raw_f
+                    self._register_owner_field_aliases(module, s.symbol.id, s.name, f.name, f.type_)
         for hir_impl in module.impls:
             match hir_impl.type_.kind:
-                case Named(sym_id, _):
+                case Named(sym_id, impl_type_args):
                     var target_name = hm_module_symbol_name(module, sym_id.id)
                     if target_name == "" and self.symbol_names.contains_key(sym_id.id):
                         target_name = self.symbol_names[sym_id.id]
                     if target_name != "":
                         for method_name in hir_impl.methods.keys():
-                            self._register_owner_method_aliases(module, sym_id.id, target_name, method_name)
+                            val m_id = if impl_type_args.len() == 0: hir_impl.methods[method_name].id else: -1
+                            self._register_owner_method_aliases(module, sym_id.id, target_name, method_name, m_id)
                         if hir_impl.has_trait_:
                             match hir_impl.trait_.kind:
                                 case Named(trait_sym_id, _):
@@ -1089,10 +1163,10 @@ impl HmInferContext:
                                     val trait_key = "{trait_owner}::{trait_name}"
                                     if local_trait_methods.contains_key(trait_key):
                                         for tm_name in local_trait_methods[trait_key]:
-                                            self._register_owner_method_aliases(module, sym_id.id, target_name, tm_name)
+                                            self._register_owner_method_aliases(module, sym_id.id, target_name, tm_name, -1)
                                     if project_trait_methods.contains_key(trait_key):
                                         for tm_name in project_trait_methods[trait_key]:
-                                            self._register_owner_method_aliases(module, sym_id.id, target_name, tm_name)
+                                            self._register_owner_method_aliases(module, sym_id.id, target_name, tm_name, -1)
                                 case _: pass
                 case _: pass
 

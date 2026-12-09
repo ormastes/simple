@@ -4,6 +4,14 @@ Source: [release/1.0.0 at dae46671801b](https://github.com/ormastes/simple/tree/
 
 The [SDN companion](completion_c2_release_literal_reachability_2026-12-09.sdn) records 11 release/workflow roots, 247 inline run steps, 135 action references, 1,773 distinct literal candidate nodes and 2,758 source-step/path edges. These are **source evidence, not an executed process tree**. There are 114 distinct existing literal target paths referenced directly from the run blocks. 205 run blocks have a job or step condition; six contain a textual generated-script/heredoc hint. No selected action row has a relative local-action reference.
 
+### Executed port of the release tool shard planner
+
+The platform tools RC resolver loads the SHS matrix formatter from the workflow revision before checking out the selected source commit. Each selected platform then runs that target's existing `cross-compile-platform-tools.shs --dry-run`. Its `TOOLS=` line supplies the ordered, resolved tool keys. The formatter keeps adjacent `caret_suite,cs` entries together. Cross, Darwin and Windows MSVC jobs consume the resulting JSON.
+
+The first candidate bound the new flag to the target's helper. Older targets lack that flag. Its 52 parity comparisons and six workflow-fragment cases covered the candidate's local catalog only. The retained [initial comparison](completion_c2_platform_tool_shards_2026-12-09.sdn) records that candidate. The corrected focused test uses two Git revisions and an alias defined only in the historical target.
+
+A separate sparse Git clone replayed the corrected workflow's formatter load, detached checkout, dry-run and output against the actual historical target `f98766763c87`. That target rejected the candidate's new flag and lacked the formatter file. All 52 comparisons produced the same shard JSON bytes as the historical Python planner. Two valid dispatches wrote the expected workflow output and five invalid dispatches exited with an empty output file. [Historical-target checkout receipt](completion_c2_platform_tool_shards_checkout_2026-12-09.sdn)
+
 | Entry workflow | Inline run blocks | Action references | Distinct literal targets in run blocks |
 |---|---:|---:|---:|
 | bootstrap-sanity-evidence | 3 | 1 | 3 |

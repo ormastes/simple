@@ -1,0 +1,152 @@
+use app.devhub.project_authority_v1.*
+use app.devhub.issue_snapshot_read_v1.*
+use std.common.contracts.security.authority_v1.{AuthenticatedSessionV1, ExecutionPermitV1, AuditDurabilityObligation, RealmId}
+use std.nogc_sync_mut.security.ssod.authority_store_v1.AuthorityStoreV1
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_create_exclusive, file_read_regular_no_follow_bounded}
+use std.io_runtime.cwd
+use std.scv.db_patch.*
+use std.scv.db_reducer.*
+use std.scv.db_snapshot.*
+use std.scv.db_identity_snapshot.*
+use std.scv.distributed_identity.*
+use std.scv.distributed_identity_map.*
+use std.common.crypto.sha256.sha256_text
+
+var fixture_root: text = ""
+var calls: i64 = 0
+var wrong_scope: bool = false
+var alias_generation_changed: bool = false
+var malformed_projection: text = ""
+
+fn uid(namespace: text, kind: text, counter: u64) -> EntityUid:
+    EntityUid(database_namespace: namespace, entity_kind: kind, actor: ActorIncarnation(hex: "ffeeddccbbaa99887766554433221100"), counter: counter)
+
+fn patch(namespace: text, operations: [DbOperation], counter: u64) -> Result<DbPatch, text>:
+    db_patch_seal(DbPatch(batch_id: "", repository: "repo", namespace: namespace, epoch: 1, actor: "ffeeddccbbaa99887766554433221100", actor_counter: counter, base_revision: "", causal_dependencies: [], schema_revision: "s1", reducer_revision: "r1", operations: operations, payload_digest: "", digest_algorithm: "sha256", digest_version: 1, signer: "fixture", signature_algorithm: "ed25519", signature_version: 1, signature: [], provenance: "fixture"))
+
+fn pair_revision(rows: text, aliases: text) -> text:
+    sha256_text("{rows.byte_len()}:{rows}{aliases.byte_len()}:{aliases}")
+
+fn build_snapshot(project: text, namespace: text, title: text) -> Result<text, text>:
+    val bug = uid(namespace, "bug", 1)
+    val feature = uid(namespace, "feature", 2)
+    val fields = [DbField(name: "title", value: DbValue.Text(title)), DbField(name: "feature", value: DbValue.Reference(entity_ref_provisional(feature))), DbField(name: "sspec", value: DbValue.Text("SSPEC-A5"))]
+    val policy = MergePolicy(repository: "repo", namespace: namespace, epoch: 1, schema_revision: "s1", reducer_revision: "r1", fields: [DbFieldSchema(kind: "bug", field: "title", rule: FieldMergeRule.ScalarConflict), DbFieldSchema(kind: "bug", field: "feature", rule: FieldMergeRule.ScalarConflict), DbFieldSchema(kind: "bug", field: "sspec", rule: FieldMergeRule.ScalarConflict), DbFieldSchema(kind: "feature", field: "title", rule: FieldMergeRule.ScalarConflict)], constraints: [])
+    val sealed = patch(namespace, [DbOperation.Create(entity_ref_provisional(feature), "feature", [DbField(name: "title", value: DbValue.Text("Fixture feature"))]), DbOperation.Create(entity_ref_provisional(bug), "bug", fields)], 1)?
+    val planned = db_plan_patch(db_empty_state(), sealed, policy)?
+    if planned.conflicts.len() != 0 or planned.proposed.rows.len() != 2: return Err("fixture_row")
+    val allocated = identity_map_allocate(identity_map_empty(namespace, 1), bug)
+    if allocated.code != "allocated" or allocated.sequence != 1: return Err("fixture_alias")
+    val feature_allocated = identity_map_allocate(allocated.state, feature)
+    if feature_allocated.code != "allocated" or feature_allocated.sequence != 1: return Err("fixture_feature_alias")
+    val rows = db_snapshot_encode(planned.proposed)?
+    val aliases = db_identity_snapshot_encode(feature_allocated.state)?
+    if not file_create_exclusive(fixture_root + "/" + project + "-rows", rows) or not file_create_exclusive(fixture_root + "/" + project + "-aliases", aliases): return Err("fixture_files")
+    Ok(pair_revision(rows, aliases))
+
+fn permit_for(session: AuthenticatedSessionV1, scope: DevHubProjectScopeV1) -> ExecutionPermitV1:
+    ExecutionPermitV1(permit_id: "fixture-{session.session_id.value}", operation: devhub_project_operation_v1(DevHubProjectOperationV1.Read), resource: devhub_project_resource_v1(scope), principal: session.principal, session_id: session.session_id, session_generation: session.session_generation, policy_revision: scope.policy_revision, expires_at_ms: 500, durability: AuditDurabilityObligation.Buffered)
+
+fn lookup(scope: DevHubProjectScopeV1) -> Result<DevHubIssueSnapshotV1, text>:
+    calls = calls + 1
+    if scope.realm.value != "team" or (scope.project_id != "left" and scope.project_id != "right"): return Err("fixture_scope")
+    val rows_wire = file_read_regular_no_follow_bounded(fixture_root + "/" + scope.project_id + "-rows", 1048576)?
+    val aliases_wire = file_read_regular_no_follow_bounded(fixture_root + "/" + scope.project_id + "-aliases", 1048576)?
+    var state = db_snapshot_decode(rows_wire)?
+    var aliases = db_identity_snapshot_decode(aliases_wire)?
+    var generation = pair_revision(rows_wire, aliases_wire)
+    if alias_generation_changed:
+        val next = identity_map_allocate(aliases, uid(aliases.database_namespace, "bug", 3))
+        if next.code != "allocated": return Err("fixture_new_alias")
+        aliases = next.state
+        generation = pair_revision(rows_wire, db_identity_snapshot_encode(aliases)?)
+    if malformed_projection != "":
+        var found: i64 = -1
+        for i in 0..state.rows.len():
+            if state.rows[i].kind == "bug": found = i
+        if found < 0: return Err("fixture_no_bug")
+        var row = state.rows[found]
+        if malformed_projection == "duplicate": state.rows.push(row)
+        if malformed_projection == "tombstone":
+            row.tombstoned = true
+            state.rows[found] = row
+        if malformed_projection == "wrong-kind":
+            row.kind = "feature"
+            state.rows[found] = row
+        if malformed_projection == "quota" or malformed_projection == "quota-boundary":
+            var rows: [DbRow] = [row]
+            var other = row
+            other.entity = "fixture-unrelated"
+            val count = if malformed_projection == "quota": 65536 else: 65535
+            for i in 0..count: rows.push(other)
+            state.rows = rows
+        if malformed_projection == "ambiguous-alias":
+            var idx: i64 = -1
+            for i in 0..aliases.bindings.len():
+                if aliases.bindings[i].entity_kind == "bug": idx = i
+            if idx < 0: return Err("fixture_no_alias")
+            aliases.bindings.push(aliases.bindings[idx])
+    var returned = scope
+    if wrong_scope: returned.project_id = "right"
+    Ok(DevHubIssueSnapshotV1(scope: returned, snapshot_revision: generation, state: state, identities: aliases))
+
+fn main() -> i64:
+    val root = secure_temp_dir(cwd(), "issue-snapshot-read-")
+    if root.is_err(): return 10
+    fixture_root = root.unwrap()
+    val left_ns = "00112233445566778899aabbccddeeff"
+    val right_ns = "ffeeddccbbaa99887766554433221100"
+    val left_rev = build_snapshot("left", left_ns, "Left issue")
+    val right_rev = build_snapshot("right", right_ns, "Right issue")
+    if left_rev.is_err() or right_rev.is_err(): return 11
+    var store = AuthorityStoreV1.new("team")
+    store.register_principal("alice")
+    store.register_principal("bob")
+    val alice = store.create_session("alice", "alice-device", "fixture", 100, 1000).unwrap()
+    val bob = store.create_session("bob", "bob-device", "fixture", 100, 1000).unwrap()
+    val policy = store.policy_revision
+    val left = DevHubProjectScopeV1(realm: RealmId(value: "team"), project_id: "left", policy_revision: policy)
+    val right = DevHubProjectScopeV1(realm: RealmId(value: "team"), project_id: "right", policy_revision: policy)
+    val lp = permit_for(alice, left)
+    val rp = permit_for(bob, right)
+    val provisional = entity_ref_provisional(uid(left_ns, "bug", 1))
+    val alias = entity_ref_settled(SettledAlias(database_namespace: left_ns, authority_epoch: 1, entity_kind: "bug", sequence: 1))
+    val right_alias = entity_ref_settled(SettledAlias(database_namespace: right_ns, authority_epoch: 1, entity_kind: "bug", sequence: 1))
+    val a = devhub_issue_snapshot_read_v1(store, alice, left, lp, 200, left_rev.unwrap(), provisional, lookup)
+    val b = devhub_issue_snapshot_read_v1(store, alice, left, lp, 200, left_rev.unwrap(), alias, lookup)
+    if a.is_err() or b.is_err(): return 12
+    val av = a.unwrap()
+    val bv = b.unwrap()
+    if av.scope.project_id != "left" or av.row.entity != entity_ref_canonical(provisional) or bv.row.entity != av.row.entity or bv.row.revision != av.row.revision or bv.snapshot_revision != left_rev.unwrap() or bv.row_snapshot_revision == "" or bv.row_snapshot_revision != av.row_snapshot_revision: return 13
+    if not db_values_equal(db_field_value(av.row.fields, "title"), DbValue.Text("Left issue")).unwrap(): return 14
+    if not db_values_equal(db_field_value(bv.row.fields, "feature"), DbValue.Reference(entity_ref_provisional(uid(left_ns, "feature", 2)))).unwrap(): return 15
+    if not db_values_equal(db_field_value(bv.row.fields, "sspec"), DbValue.Text("SSPEC-A5")).unwrap(): return 16
+    val r = devhub_issue_snapshot_read_v1(store, bob, right, rp, 200, right_rev.unwrap(), right_alias, lookup)
+    if r.is_err() or r.unwrap().scope.project_id != "right" or not db_values_equal(db_field_value(r.unwrap().row.fields, "title"), DbValue.Text("Right issue")).unwrap(): return 17
+    val before = calls
+    if devhub_issue_snapshot_read_v1(store, alice, right, lp, 200, right_rev.unwrap(), right_alias, lookup).is_ok() or calls != before: return 18
+    if devhub_issue_snapshot_read_v1(store, alice, left, lp, 200, left_rev.unwrap(), right_alias, lookup).is_ok(): return 19
+    val stale = devhub_issue_snapshot_read_v1(store, alice, left, lp, 200, "wrong", alias, lookup)
+    if stale.is_ok() or stale.unwrap_err() != "issue_revision_conflict": return 20
+    alias_generation_changed = true
+    val alias_stale = devhub_issue_snapshot_read_v1(store, alice, left, lp, 200, left_rev.unwrap(), alias, lookup)
+    if alias_stale.is_ok() or alias_stale.unwrap_err() != "issue_revision_conflict": return 24
+    alias_generation_changed = false
+    val missing = entity_ref_settled(SettledAlias(database_namespace: left_ns, authority_epoch: 1, entity_kind: "bug", sequence: 99))
+    if devhub_issue_snapshot_read_v1(store, alice, left, lp, 200, left_rev.unwrap(), missing, lookup).is_ok(): return 25
+    malformed_projection = "quota-boundary"
+    val boundary = devhub_issue_snapshot_read_v1(store, alice, left, lp, 200, left_rev.unwrap(), alias, lookup)
+    if boundary.is_err() or boundary.unwrap().row.entity != entity_ref_canonical(provisional): return 27
+    for mode in ["duplicate", "tombstone", "wrong-kind", "quota", "ambiguous-alias"]:
+        malformed_projection = mode
+        val malformed = devhub_issue_snapshot_read_v1(store, alice, left, lp, 200, left_rev.unwrap(), alias, lookup)
+        if malformed.is_ok() or malformed.unwrap_err() != "issue_unavailable": return 26
+    malformed_projection = ""
+    wrong_scope = true
+    if devhub_issue_snapshot_read_v1(store, alice, left, lp, 200, left_rev.unwrap(), alias, lookup).is_ok(): return 21
+    wrong_scope = false
+    if not store.revoke_session(alice.session_id.value): return 22
+    val after = calls
+    if devhub_issue_snapshot_read_v1(store, alice, left, lp, 200, left_rev.unwrap(), alias, lookup).is_ok() or calls != after: return 23
+    print "PASS authorized issue snapshot preserves provisional/settled identity and feature/SSpec fields"
+    0
