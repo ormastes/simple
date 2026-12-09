@@ -37,14 +37,41 @@ locally, about 42 s later the process exits 1 with
 `error: semantic: array index out of bounds: index is 0 but length is 0`; no location printed.
 A page error must not terminate the browser.
 
-## Open 3: memory exhaustion (run only under a memory cap)
+## Open 3: memory runaway — minimal reproduction (run only under a memory cap)
 
-- `SIMPLE_BROWSER_VIEWPORT=1024x768 SIMPLE_BROWSER_DUMP_PNG=<p> simple src/app/browser/main.spl https://www.wikipedia.org/`
-  ends with `memory allocation of 128 bytes failed` (rc 127); the host had about 69 GB of commit
-  free before and after.
-- `--open https://www.wikipedia.org/` (URL given at start) exits 139 during startup, twice; during
-  the first, other processes on the host failed with paging-file errors.
+Reduced 2026-12-09 from the live page by bisection, every run under a watchdog that kills the
+process above 14 GB of private commit. Headless command:
+`SIMPLE_BROWSER_VIEWPORT=1024x768 SIMPLE_BROWSER_DUMP_PNG=<p> simple src/app/browser/main.spl <url>`.
 
-Inferred, not measured: these runs are the source of the 82.7 GB host commit spike seen the same
-day. Next step: rerun under a job-object memory limit and find the allocation that grows in the
-first-paint path.
+    <!DOCTYPE html><html><head><meta charset="utf-8"><title>t</title></head><body>
+    <select id="s"><option value="ar">العربية</option></select></body></html>
+
+Private commit sits near 7.5 GB after startup, then grows about 1.5 GB/s until the process is
+killed (uncapped it ends with `memory allocation of 128 bytes failed`, rc 127, or exit 139 in the
+GUI). This is what the wikipedia.org language picker contains.
+
+Controls, same harness, all exit 0 at 8-10.7 GB peak:
+
+| page | result |
+|---|---|
+| the same `<select>` with a Cyrillic first option | ok |
+| `<select>` with three Latin options | ok |
+| Arabic or Persian text in a paragraph, Arabic in a `width:5px` block | ok |
+| the full wikipedia.org document with a byte-order mark before the doctype | ok (parsed differently) |
+| the full document minus scripts, styles, images, links | runaway |
+
+Ruled out: external scripts, inline scripts, style blocks, images, CSS background images, link
+tags, the document origin (`<base href>` makes no difference), the `lang` attribute, protocol-
+relative links, and `resolve_font_metrics_with_language("sans-serif", <Arabic>, 16..480)` called
+directly (valid widths, 0.6 GB).
+
+Not located: the allocation itself. It is in the path that only a `<select>` label with Arabic
+text takes — sizing the control from its option label or laying out and painting that label
+(`simple_web_html_layout_renderer_layout_engine.spl` near the `form_control_label_text_node`
+branch, `form_control_label_width_px`, `_measure_control_label_width_milli`).
+
+Also measured: a headless render of `simple://home` peaks at 9.2 GB of commit under the
+interpreted seed, so a few concurrent browser processes are enough to stress a 64 GB host.
+
+The host commit spike seen the same day is consistent with these runs; that attribution is
+inferred, not measured.
