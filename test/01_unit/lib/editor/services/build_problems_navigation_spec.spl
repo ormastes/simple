@@ -1,0 +1,277 @@
+"""
+## Purpose and audience
+The IDE edit -> diagnose -> jump loop (WP-09): compiler output captured from a
+build/test command becomes Problems entries with the exact file, line, column,
+severity and message; "next problem" moves the real EditorController cursor to
+that exact position across files and wraps; a test-run summary line maps to
+pass/fail counts. Audience: editor/IDE authors wiring a build or test task into
+the Problems panel.
+## Operator workflow
+bin/simple test test/01_unit/lib/editor/services/build_problems_navigation_spec.spl
+## Compatibility and limitations
+Accepted output formats are the two the compiler really emits (measured
+2026-12-09 on the Rust seed; F1 is also the pure-Simple
+`src/compiler/35.semantics/error_formatter.spl` `error_header` shape):
+  F1  `<severity>[CODE]: <message>` then `  --> <path>:<line>:<col>`
+  F2  `... <message> at <path>:<line>:<col>` (seed `check` HIR errors)
+Both carry 1-based lines and 1-based CODE-POINT columns (measured: an
+identifier after `"éé"` is reported at col 20, its byte column would be 22).
+Problems are stored 0-based in code points, the EditorBuffer cursor unit.
+A location-less line (`error: semantic: ...` from `run`) is not a jump target
+and is not listed. Markers do NOT shift with edits yet: a jump into an edited
+buffer is reported as stale in the status line (see
+build_problems_marker_shift_spec.spl, in development).
+## Verification guidance and troubleshooting
+If a jump lands a few columns right of the identifier on a line holding
+non-ASCII text, the parser has started treating columns as bytes.
+"""
+# @manual_section: ide-build-problems
+
+use std.spec
+use std.editor.core.session.{EditSession}
+use std.editor.buffer.buffer.*
+use std.editor.common.types.{editor_mode_insert}
+use std.editor.services.diagnostics.*
+use app.editor.editor_controller.{EditorController}
+use app.editor.editor_ctrl_diagnostics.*
+use std.test_runner.test_executor_parsing.{parse_test_output}
+use std.io_runtime.{file_write, dir_create_all, dir_remove_all, getpid, time_now_unix_micros, env_get_or}
+
+fn fresh_dir(tag: text) -> text:
+    val base = env_get_or("TMPDIR", "/tmp")
+    # Non-ASCII directory name on purpose: paths must survive parsing intact.
+    val dir = "{base}/wp09_dé_{tag}_{getpid()}_{time_now_unix_micros()}"
+    dir_create_all(dir)
+    dir
+
+fn file_a_text() -> text:
+    var lines: [text] = []
+    lines.push("fn main():")
+    lines.push("    val a = 1")
+    lines.push("    val b = héllo_missing")
+    var i = 3
+    while i < 12:
+        lines.push("    val pad{i} = {i}")
+        i = i + 1
+    lines.join("\n") + "\n"
+
+fn file_b_text() -> text:
+    "fn main():\n    val s = \"éé\" + undefined_zz\n"
+
+# Output text in the compiler's real formats (F1 with ANSI colour as the seed
+# prints it, F2 glued to a progress event exactly as `simple check` prints it).
+fn build_output(a: text, b: text) -> text:
+    var out = "WARNING: this Rust-built Simple binary is a bootstrap seed only; do not use it as the normal tool.\n"
+    out = out + "error: E-NAME-001: unknown name `héllo_missing` — did you mean `hello`?\n"
+    out = out + "  --> " + a + ":3:13\n"
+    out = out + "   |\n"
+    out = out + "\u{1b}[33mwarning\u{1b}[0m: W-PAD-001: unused binding `pad9`\n"
+    out = out + "  --> " + a + ":10:9\n"
+    out = out + "event=check_phase phase=file_done elapsed_ms=23249 done=1 total=1 current=" + b + " terminal=failedHIR lowering: HIR lowering error in " + b + ": unresolved name: undefined_zz at " + b + ":2:20\n"
+    out = out + "error: semantic: type mismatch: cannot initialize `i64` binding with a text literal\n"
+    out = out + "1 error(s) found in 1 of 1 file(s)\n"
+    out
+
+fn char_at_cp(line: text, col: i64) -> text:
+    var i = 0
+    for ch in line.chars():
+        if i == col:
+            return ch.to_text()
+        i = i + 1
+    ""
+
+fn open_ctrl(path: text) -> EditorController:
+    var session = EditSession.new()
+    session.open_file(path)
+    EditorController.new(session)
+
+describe "build output -> Problems entries":
+
+    it "parses both real compiler formats with exact path, 0-based line, code-point col, severity and message":
+        # @req REQ-WP09-001
+        step("Write two source files under a non-ASCII directory")
+        val dir = fresh_dir("parse")
+        val a = dir + "/a.spl"
+        val b = dir + "/b_漢.spl"
+        file_write(a, file_a_text())
+        file_write(b, file_b_text())
+        step("Parse captured compiler output")
+        val diags = diagnostics_parse_compiler_output(build_output(a, b))
+        # @capture(text): parsed problem rows
+        step("Check every field of every located problem; the location-less line is not listed")
+        expect(diags.len()).to_equal(3)
+        expect(diags[0].path).to_equal(a)
+        expect(diags[0].line).to_equal(2)        # oracle: 1-based line 3 -> 0-based 2
+        expect(diags[0].col).to_equal(12)        # oracle: 1-based col 13 -> 0-based 12
+        expect(diags[0].severity).to_equal("error")
+        expect(diags[0].message).to_equal("E-NAME-001: unknown name `héllo_missing` — did you mean `hello`?")
+        expect(diags[0].source).to_equal("build")
+        expect(diags[1].path).to_equal(a)
+        expect(diags[1].line).to_equal(9)
+        expect(diags[1].col).to_equal(8)
+        expect(diags[1].severity).to_equal("warning")  # oracle: ANSI SGR stripped before matching
+        expect(diags[1].message).to_equal("W-PAD-001: unused binding `pad9`")
+        expect(diags[2].path).to_equal(b)
+        expect(diags[2].line).to_equal(1)
+        expect(diags[2].col).to_equal(19)        # oracle: col 20 counts code points ("éé" = 2), bytes would give 22
+        expect(diags[2].severity).to_equal("error")
+        expect(diags[2].message).to_equal("unresolved name: undefined_zz")
+        dir_remove_all(dir)
+
+    it "parses the path:line:col: message form the seed prints for semantic errors":
+        # @req REQ-WP09-001
+        step("Parse a semantic error line whose path and message are non-ASCII")
+        val diags = diagnostics_parse_compiler_output("    semantic: /tmp/wp09_dé/b_漢.spl:98:9: function `héllo` not found\n2 examples, 1 failure\n")
+        # @capture(text): parsed problem row
+        step("Path, position, severity and message are exact")
+        expect(diags.len()).to_equal(1)
+        expect(diags[0].path).to_equal("/tmp/wp09_dé/b_漢.spl")
+        expect(diags[0].line).to_equal(97)
+        expect(diags[0].col).to_equal(8)
+        expect(diags[0].severity).to_equal("error")
+        expect(diags[0].message).to_equal("function `héllo` not found")
+
+    it "lands the cursor on the reported identifier even after multi-byte text":
+        # @req REQ-WP09-002
+        step("Load the build output into the real controller and jump to the problem in b")
+        val dir = fresh_dir("col")
+        val a = dir + "/a.spl"
+        val b = dir + "/b_漢.spl"
+        file_write(a, file_a_text())
+        file_write(b, file_b_text())
+        var ctrl = open_ctrl(b)
+        ctrl_load_build_output(ctrl, build_output(a, b))
+        ctrl_next_problem(ctrl)
+        val buf: EditorBuffer = ctrl.session.active_buffer()
+        # @capture(text): cursor row/col and the character under it
+        step("The character under the cursor is the first letter of undefined_zz")
+        expect(buf.path).to_equal(b)
+        expect(buf.cursor_row).to_equal(1)
+        expect(buf.cursor_col).to_equal(19)
+        expect(char_at_cp(buf.line_at(1), 19)).to_equal("u")
+        expect(char_at_cp(buf.line_at(2 - 1), 18)).to_equal(" ")
+        dir_remove_all(dir)
+
+describe "next problem navigation":
+
+    it "visits problems in order across files and wraps to the first":
+        # @req REQ-WP09-003
+        step("Open file a at the top and load three problems (two in a, one in b)")
+        val dir = fresh_dir("nav")
+        val a = dir + "/a.spl"
+        val b = dir + "/b_漢.spl"
+        file_write(a, file_a_text())
+        file_write(b, file_b_text())
+        var ctrl = open_ctrl(a)
+        ctrl_load_build_output(ctrl, build_output(a, b))
+        expect(ctrl.diagnostic_store.error_count()).to_equal(2)
+        expect(ctrl.diagnostic_store.warning_count()).to_equal(1)
+        step("Step through next-problem four times")
+        ctrl_next_problem(ctrl)
+        val b1: EditorBuffer = ctrl.session.active_buffer()
+        expect(b1.path).to_equal(a)
+        expect(b1.cursor_row).to_equal(2)
+        expect(b1.cursor_col).to_equal(12)
+        ctrl_next_problem(ctrl)
+        val b2: EditorBuffer = ctrl.session.active_buffer()
+        expect(b2.path).to_equal(a)
+        expect(b2.cursor_row).to_equal(9)
+        expect(b2.cursor_col).to_equal(8)
+        ctrl_next_problem(ctrl)
+        val b3: EditorBuffer = ctrl.session.active_buffer()
+        expect(b3.path).to_equal(b)
+        expect(b3.cursor_row).to_equal(1)
+        expect(b3.cursor_col).to_equal(19)
+        val action = ctrl_next_problem(ctrl)
+        val b4: EditorBuffer = ctrl.session.active_buffer()
+        # @capture(text): status line after the wrap
+        step("The fourth step wraps back to the first problem in a")
+        expect(b4.path).to_equal(a)
+        expect(b4.cursor_row).to_equal(2)
+        expect(b4.cursor_col).to_equal(12)
+        expect(action.status_msg).to_contain("1/3")
+        dir_remove_all(dir)
+
+    it "reports no problems instead of moving when the store is empty":
+        # @req REQ-WP09-004
+        step("Load output that holds no located problem")
+        val dir = fresh_dir("empty")
+        val a = dir + "/a.spl"
+        file_write(a, file_a_text())
+        var ctrl = open_ctrl(a)
+        ctrl_load_build_output(ctrl, "1 error(s) found\nerror: semantic: no location\n")
+        val action = ctrl_next_problem(ctrl)
+        val buf: EditorBuffer = ctrl.session.active_buffer()
+        step("Cursor stays at 0,0 and the status says so")
+        expect(buf.cursor_row).to_equal(0)
+        expect(buf.cursor_col).to_equal(0)
+        expect(action.status_msg).to_equal("no problems")
+        dir_remove_all(dir)
+
+    it "marks a jump into an edited buffer as stale rather than silently trusting the old line":
+        # @req REQ-WP09-005
+        step("Load problems, then insert two lines at the top of a directly in the buffer")
+        val dir = fresh_dir("stale")
+        val a = dir + "/a.spl"
+        val b = dir + "/b_漢.spl"
+        file_write(a, file_a_text())
+        file_write(b, file_b_text())
+        var ctrl = open_ctrl(a)
+        ctrl_load_build_output(ctrl, build_output(a, b))
+        var buf: EditorBuffer = ctrl.session.active_buffer()
+        buf.insert_at_cursor("# one\n# two\n")
+        ctrl.session.update_active_buffer(buf)
+        val action = ctrl_next_problem(ctrl)
+        # @capture(text): status line of the jump into the edited buffer
+        step("The status names the jump as stale until the next build")
+        expect(action.status_msg).to_contain("stale")
+        dir_remove_all(dir)
+
+    it "keeps build problems when the user types in insert mode, and reports the jump as stale":
+        # @req REQ-WP09-006
+        step("Load problems, then type two new lines at the top of a through the controller's insert mode")
+        val dir = fresh_dir("keys")
+        val a = dir + "/a.spl"
+        val b = dir + "/b_漢.spl"
+        file_write(a, file_a_text())
+        file_write(b, file_b_text())
+        var ctrl = open_ctrl(a)
+        ctrl_load_build_output(ctrl, build_output(a, b))
+        val before = ctrl.diagnostic_store.diagnostics_for(a).len()
+        ctrl.session.mode = editor_mode_insert()
+        ctrl.handle_key("#", [])
+        ctrl.handle_key("\n", [])
+        ctrl.handle_key("#", [])
+        ctrl.handle_key("\n", [])
+        ctrl.handle_key("\x1b", [])
+        step("The edit notification leaves a's build problems in the store")
+        expect(ctrl.diagnostic_store.diagnostics_for(a).len()).to_equal(before)
+        expect(before).to_equal(2)   # oracle: build_output reports a:3:13 and a:10:9
+        step("Jumping from the top of a lands on a build problem and names it stale")
+        var top: EditorBuffer = ctrl.session.active_buffer()
+        top.move_cursor(0, 0)
+        ctrl.session.update_active_buffer(top)
+        val action = ctrl_next_problem(ctrl)
+        # @capture(text): status line of the jump after real insert-mode keys
+        expect(action.status_msg).to_contain("a.spl:3:13")
+        expect(action.status_msg).to_contain("stale")
+        dir_remove_all(dir)
+
+describe "test-run summary -> pass/fail counts":
+
+    it "maps the runner's summary and verdict lines to exact counts":
+        # @req REQ-WP09-006
+        # The `SPEC FILE VERDICT:` record is corroboration only in this parser
+        # (test_executor_parsing.spl output_has_summary_line / all-skipped
+        # check); counts come from the summary lines the runner prints.
+        step("Feed the runner's Results summary and a spec-file `N examples, M failures` summary to the runner's parser")
+        val (p1, f1, s1, n1) = parse_test_output("Results: 7 total, 5 passed, 2 failed\n")
+        val (p2, f2, s2, n2) = parse_test_output("  ✓ é passes\n  ✓ b passes\n  ✓ c passes\n  ✗ d fails\n\n4 examples, 1 failure\n")
+        # @capture(text): parsed counts
+        step("Counts equal the numbers printed on the line")
+        expect(p1).to_equal(5)
+        expect(f1).to_equal(2)
+        expect(s1).to_equal(0)
+        expect(p2).to_equal(3)
+        expect(f2).to_equal(1)
+        expect(s2).to_equal(0)
