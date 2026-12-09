@@ -36,7 +36,9 @@ pub use ghost_erasure::{
     erase_ghost_from_module, ghost_variable_count, has_ghost_variables, GhostErasureError, GhostErasureStats,
 };
 pub use hybrid::{apply_hybrid_transform, referenced_function_names, HybridStats};
-pub use ast_reachability::{retain_reachable_ast_functions, retain_reachable_ast_functions_naming};
+pub use ast_reachability::{
+    retain_reachable_ast_functions, retain_reachable_ast_functions_matching, retain_reachable_ast_functions_naming,
+};
 pub use reachability::{reachable_function_names, retain_reachable_functions};
 pub use instructions::*;
 pub use lower::*;

@@ -78,6 +78,7 @@ pub(crate) fn capture_node_scope_shadows<'a>(nodes: &'a [Node], env: &mut Env) -
             _ => {}
         }
     }
+    capture_block_enum_cell(nodes, env);
     shadows
 }
 
@@ -119,10 +120,11 @@ fn capture_one_scope_shadow<'a>(name: &'a str, shadows: &mut Vec<(&'a str, Optio
     env.enter_block_local(name.to_owned());
 }
 
-/// A block-local enum binds its statics in the scope's block-enum table
-/// (`bind_block_enum_statics`) when the block starts, so a nested `fn`
-/// declared before the enum statement sees them too. The table ends with the
-/// block, so an enclosing scope's enum of the same name comes back.
+/// A block-local enum does NOT bind its statics or variants until its `enum`
+/// statement executes; at block entry we only shadow its name and record it in
+/// the block's TDZ cell ([`capture_block_enum_cell`]) so any reference before
+/// its declaration statement fails cleanly instead of half-hoisting or reaching
+/// an outer/module enum of the same name.
 fn capture_block_enum_shadows<'a>(
     enum_def: &'a simple_parser::ast::EnumDef,
     shadows: &mut Vec<(&'a str, Option<Value>)>,
@@ -134,7 +136,26 @@ fn capture_block_enum_shadows<'a>(
         shadows.push((key, env.get(key).cloned()));
         env.enter_block_local(key.to_owned());
     }
-    crate::interpreter::bind_block_enum_statics(enum_def, env);
+}
+
+/// Install a per-block [`BlockEnumCell`] listing every `Node::Enum` declared
+/// directly in `nodes` (no-op when `nodes` declares no enums).
+pub(crate) fn capture_block_enum_cell(nodes: &[Node], env: &mut Env) {
+    let mut declared = crate::value::FrameSet::default();
+    for stmt in nodes {
+        if let Node::Enum(enum_def) = stmt {
+            declared.insert(enum_def.name.clone());
+        }
+    }
+    if declared.is_empty() {
+        return;
+    }
+    let cell = crate::value::BlockEnumCell {
+        declared,
+        ready: HashMap::new(),
+        parent: env.block_enum_cell().cloned(),
+    };
+    env.set_block_enum_cell(Some(Arc::new(std::sync::RwLock::new(cell))));
 }
 
 fn capture_block_scope_shadows<'a>(block: &'a Block, env: &mut Env) -> Vec<(&'a str, Option<Value>)> {
@@ -203,6 +224,34 @@ pub(crate) fn restore_block_scope_shadows<N: AsRef<str>>(shadows: Vec<(N, Option
     }
 }
 
+pub(crate) struct SavedBlockEnumState {
+    had_block_enums: bool,
+    saved_block_enums: Option<Value>,
+    saved_defs: Option<Arc<HashMap<String, Arc<simple_parser::ast::EnumDef>>>>,
+    saved_cell: Option<Arc<std::sync::RwLock<crate::value::BlockEnumCell>>>,
+}
+
+pub(crate) fn save_block_enum_state(env: &Env) -> SavedBlockEnumState {
+    let had_block_enums = env.is_local(crate::interpreter::BLOCK_ENUMS);
+    let saved_block_enums = if had_block_enums {
+        env.get(crate::interpreter::BLOCK_ENUMS).cloned()
+    } else {
+        None
+    };
+    SavedBlockEnumState {
+        had_block_enums,
+        saved_block_enums,
+        saved_defs: env.block_enum_defs_snapshot(),
+        saved_cell: env.block_enum_cell().cloned(),
+    }
+}
+
+pub(crate) fn restore_block_enum_state(saved: SavedBlockEnumState, env: &mut Env) {
+    restore_block_enums_entry(saved.had_block_enums, saved.saved_block_enums, env);
+    env.set_block_enum_defs(saved.saved_defs);
+    env.set_block_enum_cell(saved.saved_cell);
+}
+
 pub(crate) fn restore_block_enums_entry(had_block_enums: bool, saved_block_enums: Option<Value>, env: &mut Env) {
     if !had_block_enums && env.is_local(crate::interpreter::BLOCK_ENUMS) {
         env.exit_block_local(crate::interpreter::BLOCK_ENUMS);
@@ -230,16 +279,11 @@ pub(crate) fn exec_block(
 ) -> Result<Control, CompileError> {
     // Block-scoped names and block-scoped enums end with the block on every exit, an error included.
     let _enum_scope = crate::interpreter::enter_block_enum_scope();
-    let had_block_enums = env.is_local(crate::interpreter::BLOCK_ENUMS);
-    let saved_block_enums = if had_block_enums {
-        env.get(crate::interpreter::BLOCK_ENUMS).cloned()
-    } else {
-        None
-    };
+    let saved_enum_state = save_block_enum_state(env);
     let shadows = capture_block_scope_shadows(block, env);
     let result = exec_block_statements(block, env, functions, classes, enums, impl_methods);
     restore_block_scope_shadows(shadows, env);
-    restore_block_enums_entry(had_block_enums, saved_block_enums, env);
+    restore_block_enum_state(saved_enum_state, env);
     result
 }
 
@@ -441,12 +485,7 @@ pub(crate) fn exec_block_fn_with_target(
 ) -> Result<(Control, Option<Value>), CompileError> {
     // Block-scoped names and block-scoped enums end with the block on every exit, an error included.
     let _enum_scope = crate::interpreter::enter_block_enum_scope();
-    let had_block_enums = env.is_local(crate::interpreter::BLOCK_ENUMS);
-    let saved_block_enums = if had_block_enums {
-        env.get(crate::interpreter::BLOCK_ENUMS).cloned()
-    } else {
-        None
-    };
+    let saved_enum_state = save_block_enum_state(env);
     let shadows = capture_block_scope_shadows(block, env);
     let result = exec_block_fn_statements(
         block,
@@ -458,7 +497,7 @@ pub(crate) fn exec_block_fn_with_target(
         tail_expected_target,
     );
     restore_block_scope_shadows(shadows, env);
-    restore_block_enums_entry(had_block_enums, saved_block_enums, env);
+    restore_block_enum_state(saved_enum_state, env);
     result
 }
 
