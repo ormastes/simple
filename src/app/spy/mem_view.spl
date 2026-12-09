@@ -1,0 +1,256 @@
+# Opt-in memory view for `simple spy profile <trace> --mem <snapshot> [--run <id>]`.
+#
+# Joins the compiler memory-snapshot sink (driver_mem_snapshot.spl; key=value
+# lines, one per record) to timed spans of a raw-edge trace. The join key is the
+# snapshot `seq`: an Entry event payload0 carries (begin seq + 1) and the
+# matching Exit event payload0 carries (end seq + 1); payload0 == 0 means the
+# edge has no marker. Snapshots are filtered by run id (`--run`, or the single
+# run id present in the file).
+#
+# A retained delta is printed only when the span is complete. Any of: producer
+# missing, truncated snapshot/trace record, dropped marker, unmatched boundary,
+# pid discontinuity or an unterminated/failed producer makes the span
+# incomplete, and then no definitive retained delta is shown.
+#
+# Heap values are bytes as reported by the producer (heap_live_bytes /
+# heap_peak_bytes); baseline/end are live bytes at the two marker samples and
+# peak is the largest heap_peak_bytes among samples in [begin, end].
+
+use std.common.trace.observer_contract_v1.{TraceEventV1, TraceEventKindV1, TRACE_OBSERVER_EVENT_BYTES_V1}
+use std.common.trace.observer_event_codec_v1.{trace_event_decode_v1}
+use std.nogc_sync_mut.io_runtime.{file_exists, file_read}
+use app.mem.mem_parse.{mem_parse_dec}
+
+# reason: byte counts and producer sequence numbers share the snapshot i64 representation
+@allow(primitive_api)
+pub struct SpyMemSampleV1:
+    run_id: text
+    seq: i64
+    pid: i64
+    event: text
+    phase: text
+    live: i64
+    peak: i64
+
+# reason: counters mirror the snapshot i64 columns
+@allow(primitive_api)
+pub struct SpyMemSnapshotV1:
+    present: bool
+    samples: [SpyMemSampleV1]
+    truncated_lines: i64
+    terminal_outcome: text
+
+# reason: byte values and seq numbers mirror snapshot i64 columns; -1 means absent
+@allow(primitive_api)
+pub struct SpyMemSpanV1:
+    module: u64
+    function_id: u32
+    begin_seq: i64
+    end_seq: i64
+    baseline: i64
+    peak: i64
+    end_live: i64
+    owner: text
+    reasons: [text]
+
+pub fn spy_mem_span_complete_v1(span: SpyMemSpanV1) -> bool:
+    span.reasons.len() == 0
+
+fn _spy_mem_field(parts: [text], key: text) -> text:
+    val prefix = "{key}="
+    for part in parts:
+        if part.starts_with(prefix):
+            return part[prefix.len():]
+    ""
+
+# Parse snapshot content. `present` is false when the producer file was absent.
+pub fn spy_mem_parse_snapshot_v1(content: text, present: bool) -> SpyMemSnapshotV1:
+    var snap = SpyMemSnapshotV1(present: present, samples: [], truncated_lines: 0, terminal_outcome: "")
+    for line in content.split("\n"):
+        if not line.starts_with("schema=simple.compiler.mem_snapshot.v1"):
+            continue
+        val parts = line.trim().split(" ")
+        # group_charge_peak_bytes is the last key the producer writes.
+        val last = _spy_mem_field(parts, "group_charge_peak_bytes")
+        val seq_text = _spy_mem_field(parts, "seq")
+        val live_text = _spy_mem_field(parts, "heap_live_bytes")
+        val peak_text = _spy_mem_field(parts, "heap_peak_bytes")
+        if last == "" or seq_text == "" or live_text == "" or peak_text == "":
+            snap.truncated_lines = snap.truncated_lines + 1
+            continue
+        val sample = SpyMemSampleV1(run_id: _spy_mem_field(parts, "run_id"),
+            seq: mem_parse_dec(seq_text), pid: mem_parse_dec(_spy_mem_field(parts, "pid")),
+            event: _spy_mem_field(parts, "event"), phase: _spy_mem_field(parts, "phase"),
+            live: mem_parse_dec(live_text), peak: mem_parse_dec(peak_text))
+        if sample.event == "terminal":
+            snap.terminal_outcome = sample.phase
+        snap.samples.push(sample)
+    snap
+
+pub fn spy_mem_read_snapshot_v1(path: text) -> SpyMemSnapshotV1:
+    if not file_exists(path):
+        return spy_mem_parse_snapshot_v1("", false)
+    spy_mem_parse_snapshot_v1(file_read(path), true)
+
+struct _SpyOpenEdge:
+    module: u64
+    generation: u64
+    function_id: u32
+    context_id: u64
+    marker: u64
+
+fn _spy_mem_sample_at(samples: [SpyMemSampleV1], seq: i64) -> i64:
+    var i = 0
+    while i < samples.len():
+        if samples[i].seq == seq:
+            return i
+        i = i + 1
+    -1
+
+fn _spy_mem_filter_run(samples: [SpyMemSampleV1], run_id: text) -> [SpyMemSampleV1]:
+    var out: [SpyMemSampleV1] = []
+    for s in samples:
+        if run_id == "" or s.run_id == run_id:
+            out.push(s)
+    out
+
+fn _spy_mem_ambiguous_run(samples: [SpyMemSampleV1]) -> bool:
+    if samples.len() == 0:
+        return false
+    val first = samples[0].run_id
+    for s in samples:
+        if s.run_id != first:
+            return true
+    false
+
+fn _spy_mem_unjoined_span(module: u64, function_id: u32, reasons: [text]) -> SpyMemSpanV1:
+    SpyMemSpanV1(module: module, function_id: function_id, begin_seq: -1, end_seq: -1,
+        baseline: -1, peak: -1, end_live: -1, owner: "-", reasons: reasons)
+
+fn _spy_mem_build_span(module: u64, function_id: u32, begin_marker: u64, end_marker: u64,
+        samples: [SpyMemSampleV1], base: [text]) -> SpyMemSpanV1:
+    var span = _spy_mem_unjoined_span(module, function_id, base)
+    if begin_marker == 0u64 or end_marker == 0u64:
+        span.reasons.push("dropped marker")
+        return span
+    span.begin_seq = (begin_marker - 1u64) as i64
+    span.end_seq = (end_marker - 1u64) as i64
+    val bi = _spy_mem_sample_at(samples, span.begin_seq)
+    val ei = _spy_mem_sample_at(samples, span.end_seq)
+    if bi < 0 or ei < 0:
+        span.reasons.push("dropped marker")
+        return span
+    val b = samples[bi]
+    val e = samples[ei]
+    if e.seq < b.seq:
+        span.reasons.push("unmatched boundary")
+        return span
+    span.baseline = b.live
+    span.end_live = e.live
+    span.owner = b.phase
+    var peak = b.peak
+    var pid_changed = false
+    for s in samples:
+        if s.seq >= span.begin_seq and s.seq <= span.end_seq:
+            if s.pid != b.pid:
+                pid_changed = true
+            if s.peak > peak:
+                peak = s.peak
+    span.peak = peak
+    if pid_changed:
+        span.reasons.push("child terminated (pid discontinuity)")
+    span
+
+# Decode `bytes` into timed spans and join each to the snapshot.
+pub fn spy_mem_spans_v1(bytes: [u8], snap: SpyMemSnapshotV1, run_id: text) -> [SpyMemSpanV1]:
+    var base: [text] = []
+    if not snap.present or snap.samples.len() == 0:
+        base.push("producer missing")
+    if snap.truncated_lines > 0:
+        base.push("truncated record (snapshot)")
+    if snap.present and snap.samples.len() > 0 and snap.terminal_outcome != "hir-complete":
+        base.push("child terminated (no clean terminal record)")
+    val samples = _spy_mem_filter_run(snap.samples, run_id)
+    if _spy_mem_ambiguous_run(samples):
+        base.push("ambiguous run id (use --run)")
+    val width = TRACE_OBSERVER_EVENT_BYTES_V1
+    var events: [TraceEventV1] = []
+    var trace_truncated = false
+    var offset = 0
+    while offset + width <= bytes.len():
+        match trace_event_decode_v1(bytes[offset:offset + width]):
+            case Ok(event): events.push(event)
+            case Err(_): trace_truncated = true
+        offset = offset + width
+    if offset < bytes.len():
+        trace_truncated = true
+    if trace_truncated:
+        base.push("truncated record (trace)")
+    var open: [_SpyOpenEdge] = []
+    var spans: [SpyMemSpanV1] = []
+    for ev in events:
+        if ev.kind == TraceEventKindV1.Entry:
+            open.push(_SpyOpenEdge(module: ev.module_instance, generation: ev.generation,
+                function_id: ev.function_id, context_id: ev.context_id, marker: ev.payload0))
+        elif ev.kind == TraceEventKindV1.Exit:
+            var found = -1
+            var i = open.len() - 1
+            while i >= 0 and found < 0:
+                val o = open[i]
+                if o.module == ev.module_instance and o.generation == ev.generation and o.function_id == ev.function_id and o.context_id == ev.context_id:
+                    found = i
+                i = i - 1
+            if found < 0:
+                var orphan = base
+                orphan.push("unmatched boundary")
+                spans.push(_spy_mem_unjoined_span(ev.module_instance, ev.function_id, orphan))
+            else:
+                val o = open[found]
+                var rest: [_SpyOpenEdge] = []
+                var j = 0
+                while j < open.len():
+                    if j != found:
+                        rest.push(open[j])
+                    j = j + 1
+                open = rest
+                spans.push(_spy_mem_build_span(o.module, o.function_id, o.marker, ev.payload0, samples, base))
+    for o in open:
+        var reasons = base
+        reasons.push("unmatched boundary")
+        spans.push(_spy_mem_unjoined_span(o.module, o.function_id, reasons))
+    spans
+
+fn _spy_mem_num(value: i64) -> text:
+    if value < 0:
+        return "n/a"
+    "{value}"
+
+pub fn spy_mem_lines_v1(spans: [SpyMemSpanV1]) -> [text]:
+    var lines: [text] = ["memory view: {spans.len()} span(s) (heap bytes from snapshot; opt-in --mem)"]
+    lines.push("module  function  baseline  peak  end  retained_delta  owner  status")
+    var all_complete = true
+    for span in spans:
+        val complete = spy_mem_span_complete_v1(span)
+        var delta = "n/a"
+        var status = "incomplete: " + span.reasons.join("; ")
+        if complete:
+            delta = "{span.end_live - span.baseline}"
+            status = "complete"
+        else:
+            all_complete = false
+        lines.push("{span.module}  {span.function_id}  {_spy_mem_num(span.baseline)}  {_spy_mem_num(span.peak)}  {_spy_mem_num(span.end_live)}  {delta}  {span.owner}  {status}")
+    if all_complete:
+        lines.push("mem status: complete")
+    else:
+        lines.push("mem status: incomplete (no definitive retained delta for incomplete spans)")
+    lines
+
+# CLI composition. mem_path == "" is the unchanged time-only output.
+pub fn spy_cli_output_lines_v1(bytes: [u8], time_lines: [text], mem_path: text, run_id: text) -> [text]:
+    if mem_path == "":
+        return time_lines
+    val snap = spy_mem_read_snapshot_v1(mem_path)
+    var out = time_lines
+    for line in spy_mem_lines_v1(spy_mem_spans_v1(bytes, snap, run_id)):
+        out.push(line)
+    out

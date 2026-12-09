@@ -1,0 +1,67 @@
+# @cover src/app/spy/mem_view.spl
+use std.spec.{describe, it, expect}
+use app.spy.main.{spy_profile_report_v2, spy_profile_lines_v2}
+use app.spy.mem_view.{spy_mem_parse_snapshot_v1, spy_mem_spans_v1, spy_mem_lines_v1, spy_cli_output_lines_v1, spy_mem_span_complete_v1}
+use std.common.trace.observer_contract_v1.{TraceEventV1, TraceEventKindV1}
+use std.common.trace.observer_event_codec_v1.{trace_event_encode_v1}
+
+fn ev(kind: TraceEventKindV1, sequence: u64, ticks: u64, marker: u64) -> TraceEventV1:
+    TraceEventV1(kind: kind, flags: 0, generation: 1, module_instance: 3,
+        function_id: 7, site_id: 7, context_id: 1, sequence: sequence,
+        timestamp: ticks, span_token: 0, payload0: marker, payload1: 0, payload2: 0)
+
+fn snap_line(seq: i64, pid: i64, event: text, phase: text, live: i64, peak: i64) -> text:
+    "schema=simple.compiler.mem_snapshot.v1 run_id=r1 seq={seq} pid={pid} monotonic_ms=1 event={event} phase={phase} source_index=-1 source_path_kind=none source_path=- retained_modules=0 validation_keys=0 validation_values=0 shared_traits=0 hir_names=0 hir_symbols=0 hir_functions=0 hir_constants=0 hir_enums=0 hir_structs=0 hir_classes=0 heap_live_bytes={live} heap_peak_bytes={peak} rss_kib=1 hwm_kib=1 group_charge_metric=unavailable group_charge_current_bytes=-1 group_charge_peak_bytes=-1\n"
+
+fn good_snapshot() -> text:
+    snap_line(0, 10, "open", "hir", 100, 100) + snap_line(1, 10, "snapshot", "lower", 150, 400) +
+        snap_line(2, 10, "snapshot", "lower", 180, 450) + snap_line(3, 10, "terminal", "hir-complete", 120, 450)
+
+fn span_trace(begin: u64, end: u64) -> [u8]:
+    trace_event_encode_v1(ev(TraceEventKindV1.Entry, 1, 10, begin)) +
+        trace_event_encode_v1(ev(TraceEventKindV1.Exit, 2, 20, end))
+
+describe "Spy memory view":
+    it "joins a matched span to snapshot markers":
+        val spans = spy_mem_spans_v1(span_trace(2u64, 3u64), spy_mem_parse_snapshot_v1(good_snapshot(), true), "")
+        expect(spans.len()).to_equal(1)
+        expect(spy_mem_span_complete_v1(spans[0])).to_equal(true)
+        val lines = spy_mem_lines_v1(spans)
+        expect(lines[2]).to_equal("3  7  150  450  180  30  lower  complete")
+        expect(lines[lines.len() - 1]).to_equal("mem status: complete")
+
+    it "marks missing producer incomplete with no delta":
+        val lines = spy_cli_output_lines_v1(span_trace(2u64, 3u64), ["t"], "no/such/snapshot.log", "")
+        expect(lines[3]).to_contain("n/a  n/a  n/a  n/a")
+        expect(lines[3]).to_contain("producer missing")
+        expect(lines[lines.len() - 1]).to_start_with("mem status: incomplete")
+
+    it "marks a truncated snapshot record incomplete":
+        val cut = good_snapshot() + "schema=simple.compiler.mem_snapshot.v1 run_id=r1 seq=4 pid=10 monotonic_ms=1 event=snap"
+        val spans = spy_mem_spans_v1(span_trace(2u64, 3u64), spy_mem_parse_snapshot_v1(cut, true), "")
+        expect(spy_mem_span_complete_v1(spans[0])).to_equal(false)
+        expect(spy_mem_lines_v1(spans)[2]).to_contain("truncated record (snapshot)")
+
+    it "refuses a definitive delta for an unmatched boundary":
+        val bytes = trace_event_encode_v1(ev(TraceEventKindV1.Entry, 1, 10, 2u64))
+        val spans = spy_mem_spans_v1(bytes, spy_mem_parse_snapshot_v1(good_snapshot(), true), "")
+        val line = spy_mem_lines_v1(spans)[2]
+        expect(line).to_contain("unmatched boundary")
+        expect(line).to_contain("n/a  n/a  n/a  n/a")
+
+    it "refuses a delta when a marked sample was dropped":
+        val spans = spy_mem_spans_v1(span_trace(2u64, 9u64), spy_mem_parse_snapshot_v1(good_snapshot(), true), "")
+        expect(spy_mem_lines_v1(spans)[2]).to_contain("dropped marker")
+
+    it "refuses a delta across a pid discontinuity":
+        val snap = snap_line(1, 10, "snapshot", "a", 150, 400) + snap_line(2, 11, "snapshot", "a", 90, 450) +
+            snap_line(3, 10, "terminal", "hir-complete", 0, 0)
+        val spans = spy_mem_spans_v1(span_trace(2u64, 3u64), spy_mem_parse_snapshot_v1(snap, true), "")
+        expect(spy_mem_lines_v1(spans)[2]).to_contain("pid discontinuity")
+
+    it "leaves time-only output byte-identical without the flag":
+        val bytes = span_trace(2u64, 3u64)
+        val time_lines = spy_profile_lines_v2(spy_profile_report_v2(bytes))
+        val out = spy_cli_output_lines_v1(bytes, time_lines, "", "")
+        expect(out.len()).to_equal(time_lines.len())
+        expect(out.join("\n")).to_equal(time_lines.join("\n"))
