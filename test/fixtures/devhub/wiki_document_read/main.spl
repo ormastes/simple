@@ -1,0 +1,71 @@
+use app.devhub.project_authority_v1.*
+use app.devhub.wiki_document_read_v1.*
+use app.spipe.knowledge_scope_resolver_v1.*
+use std.common.contracts.security.authority_v1.{AuthenticatedSessionV1, ExecutionPermitV1, AuditDurabilityObligation, RealmId}
+use std.nogc_sync_mut.security.ssod.authority_store_v1.AuthorityStoreV1
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_create_exclusive}
+use std.nogc_sync_mut.file_system.utilities.symlink_create
+use std.nogc_sync_mut.io_runtime.dir_create
+use std.io_runtime.{cwd, file_write_bytes}
+
+var fixture_root: text = ""
+var calls: i64 = 0
+var current_revision: text = "rev-one"
+
+fn permit_for(session: AuthenticatedSessionV1, scope: DevHubProjectScopeV1) -> ExecutionPermitV1:
+    ExecutionPermitV1(permit_id: "fixture-{session.session_id.value}", operation: devhub_project_operation_v1(DevHubProjectOperationV1.Read),
+        resource: devhub_project_resource_v1(scope), principal: session.principal, session_id: session.session_id,
+        session_generation: session.session_generation, policy_revision: scope.policy_revision, expires_at_ms: 500,
+        durability: AuditDurabilityObligation.Buffered)
+
+fn lookup(scope: DevHubProjectScopeV1, key: KnowledgeScopeKeyV1) -> Result<KnowledgeScopeMountV1, KnowledgeScopeMountErrorV1>:
+    calls = calls + 1
+    val root = if scope.realm.value == "team" and key.id == "left": fixture_root + "/left" else: if scope.realm.value == "team" and key.id == "right": fixture_root + "/right" else: ""
+    if root == "": return Err(KnowledgeScopeMountErrorV1.Missing)
+    Ok(KnowledgeScopeMountV1(key: key, owner_id: scope.realm.value, revision: current_revision, wiki_root: root))
+
+fn main() -> i64:
+    val root = secure_temp_dir(cwd(), "wiki-document-read-")
+    if root.is_err(): return 10
+    fixture_root = root.unwrap()
+    if not dir_create(fixture_root + "/left", false) or not dir_create(fixture_root + "/right", false) or not dir_create(fixture_root + "/left/nested", false): return 11
+    if not file_create_exclusive(fixture_root + "/left/nested/topic.md", "# Left\n") or not file_create_exclusive(fixture_root + "/right/topic.md", "# Right\n") or not file_create_exclusive(fixture_root + "/left/empty.md", ""): return 12
+    if not file_write_bytes(fixture_root + "/left/invalid.md", [255u8]): return 13
+    if not symlink_create(fixture_root + "/right/topic.md", fixture_root + "/left/link.md") or not symlink_create(fixture_root + "/right", fixture_root + "/left/linked"): return 14
+    var store = AuthorityStoreV1.new("team")
+    store.register_principal("alice")
+    store.register_principal("bob")
+    val alice = store.create_session("alice", "alice-device", "fixture", 100, 1000).unwrap()
+    val bob = store.create_session("bob", "bob-device", "fixture", 100, 1000).unwrap()
+    val revision = KnowledgeScopePolicyRevisionV1(value: store.policy_revision)
+    val left = DevHubProjectScopeV1(realm: RealmId(value: "team"), project_id: "left", policy_revision: revision.value)
+    val right = DevHubProjectScopeV1(realm: RealmId(value: "team"), project_id: "right", policy_revision: revision.value)
+    val lk = KnowledgeScopeKeyV1(kind: KnowledgeScopeKindV1.Project, id: "left")
+    val rk = KnowledgeScopeKeyV1(kind: KnowledgeScopeKindV1.Project, id: "right")
+    val lp = permit_for(alice, left)
+    val rp = permit_for(bob, right)
+    val a = devhub_wiki_document_read_v1(store, alice, left, lk, revision, lp, 200, "rev-one", "nested/topic.md", lookup)
+    if a.is_err():
+        print "READ=" + a.unwrap_err()
+        return 15
+    val av = a.unwrap()
+    if av.markdown != "# Left\n" or av.mount_revision != "rev-one" or av.owner_id != "team" or av.relative_path != "nested/topic.md" or av.content_sha256 != "ca02eeea1c1a393831052977a711de84dab9e7cb5fca77a2d8fa0e5d76cc714e": return 16
+    val b = devhub_wiki_document_read_v1(store, bob, right, rk, revision, rp, 200, "rev-one", "topic.md", lookup)
+    if b.is_err() or b.unwrap().markdown != "# Right\n" or b.unwrap().content_sha256 != "08ebf309c743b7a54c2eda92d0c12d243d743afafb04f01e4d1ecb42b62ada3b": return 17
+    val before = calls
+    if devhub_wiki_document_read_v1(store, alice, right, rk, revision, lp, 200, "rev-one", "topic.md", lookup).is_ok() or calls != before: return 18
+    if devhub_wiki_document_read_v1(store, alice, left, lk, revision, lp, 200, "rev-one", "../right/topic.md", lookup).is_ok() or calls != before: return 19
+    if devhub_wiki_document_read_v1(store, alice, left, lk, revision, lp, 200, "rev-one", "link.md", lookup).is_ok(): return 20
+    if devhub_wiki_document_read_v1(store, alice, left, lk, revision, lp, 200, "rev-one", "linked/topic.md", lookup).is_ok(): return 21
+    val empty = devhub_wiki_document_read_v1(store, alice, left, lk, revision, lp, 200, "rev-one", "empty.md", lookup)
+    if empty.is_err() or empty.unwrap().markdown != "" or empty.unwrap().content_sha256 != "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855": return 22
+    val invalid = devhub_wiki_document_read_v1(store, alice, left, lk, revision, lp, 200, "rev-one", "invalid.md", lookup)
+    if invalid.is_ok() or invalid.unwrap_err() != "wiki_document_invalid_utf8": return 23
+    current_revision = "rev-two"
+    val conflict = devhub_wiki_document_read_v1(store, alice, left, lk, revision, lp, 200, "rev-one", "nested/topic.md", lookup)
+    if conflict.is_ok() or conflict.unwrap_err() != "wiki_document_revision_conflict": return 24
+    if not store.revoke_session(alice.session_id.value): return 25
+    val after = calls
+    if devhub_wiki_document_read_v1(store, alice, left, lk, revision, lp, 200, "rev-two", "nested/topic.md", lookup).is_ok() or calls != after: return 26
+    print "PASS authorized exact Wiki document bytes and digest; scope, revision, revoked and file-boundary refusals"
+    0
