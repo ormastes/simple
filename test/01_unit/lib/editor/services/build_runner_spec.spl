@@ -13,6 +13,8 @@ then F8 / `:next-problem` to walk the problems. `:build` returns at once and
 the editor stays usable; the editor loop's tick (`ctrl_poll_build`) finishes
 the build. `:build-cancel` (palette "Cancel Build") stops a running build and
 keeps the problems already shown. A second `:build` while one runs is refused.
+Quitting the editor (TUI or GUI, any quit path) kills the running build's
+whole process group, so no build outlives the editor.
 ## Compatibility and limitations
 The command runs in the workspace root: `build_root` when set, else the
 nearest ancestor of the active file holding `.jj`, `.git` or `simple.sdn`,
@@ -68,6 +70,19 @@ fn sleeper_script(dir: text) -> text:
 fn slow_pid_script(dir: text) -> text:
     val script = dir + "/slow pid build.shs"
     file_write(script, "#!/bin/sh\necho $$ > \"$2\"\necho \"$1:1:1: error: partial\"\nexec sleep 30\n")
+    script
+
+# A build that forks a 30 s grandchild (recorded in "$2") and waits on it;
+# its own pid goes to "$1" last, so a written "$1" means "$2" is written too.
+fn tree_script(dir: text) -> text:
+    val script = dir + "/tree build.shs"
+    file_write(script, "#!/bin/sh\nsleep 30 &\necho $! > \"$2\"\necho $$ > \"$1\"\nwait\n")
+    script
+
+# A build that ignores SIGTERM: only SIGKILL stops it.
+fn stubborn_script(dir: text) -> text:
+    val script = dir + "/stubborn build.shs"
+    file_write(script, "#!/bin/sh\ntrap '' TERM\necho $$ > \"$1\"\nwhile :; do sleep 1; done\n")
     script
 
 fn open_ctrl() -> EditorController:
@@ -328,6 +343,110 @@ describe "non-blocking build and :build-cancel":
         # @capture(text): status line
         expect(action.status_msg).to_start_with("build failed (exit ")
         expect(action.status_msg).to_end_with("): 1 problems")
+        dir_remove_all(dir)
+
+describe "quitting the editor stops the build":
+
+    it "kills the whole build process group, grandchild included, when the editor quits":
+        # @req REQ-WP09-018
+        step("Start a build whose shell forks a 30 s grandchild and waits on it")
+        val dir = fresh_dir("quit")
+        val pid_file = dir + "/pid"
+        val gc_file = dir + "/gc"
+        var ctrl = open_ctrl()
+        ctrl.build_argv = ["sh", tree_script(dir), pid_file, gc_file]
+        ctrl.build_timeout_ms = 60000
+        ctrl_run_build(ctrl)
+        val pid = wait_pid(ctrl, pid_file)
+        assert_not_equal(pid, "")
+        var gc = ""
+        if val Ok(t) = read_file_text_result(gc_file):
+            gc = t.trim()
+        assert_not_equal(gc, "")
+        assert_true(process_alive(pid))
+        assert_true(process_alive(gc))
+        step("Quit, then run the shell's exit hook")
+        ctrl.running = false
+        assert_false(ctrl.is_running())
+        val gone = ctrl._shutdown_build()
+        # oracle: POSIX kill(2) signal 0 -> ESRCH once a process is gone and reaped
+        assert_true(gone)
+        assert_false(ctrl_build_running(ctrl))
+        assert_false(process_alive(pid))
+        assert_false(process_alive(gc))
+        dir_remove_all(dir)
+
+    it "runs the build exit hook after every TUI and GUI event loop":
+        # @req REQ-WP09-018
+        step("Every `while ...is_running():` loop in the shells is followed by _shutdown_build()")
+        for f in ["src/app/editor/tui_shell.spl", "src/app/editor/gui_shell.spl", "src/app/editor/gui_shell_core.spl"]:
+            var loops = 0
+            var hooks = 0
+            if val Ok(src) = read_file_text_result(f):
+                for line in src.split("\n"):
+                    val t = line.trim()
+                    if t.starts_with("while ") and t.ends_with(".is_running():"):
+                        loops = loops + 1
+                    if t == "ctrl._shutdown_build()" or t == "state.ctrl._shutdown_build()":
+                        hooks = hooks + 1
+            # @capture(text): file, loops, hooks
+            assert_true(loops > 0)
+            expect("{f}: {hooks}").to_equal("{f}: {loops}")
+
+    it "is a no-op when no build runs":
+        # @req REQ-WP09-018
+        var ctrl = open_ctrl()
+        assert_true(ctrl._shutdown_build())
+
+describe "a root that looks like a cd option is a directory, not an option":
+
+    it "refuses root - instead of entering OLDPWD":
+        # @req REQ-WP09-019
+        # oracle: POSIX cd: operand "-" means cd "$OLDPWD"; "./-" is the literal directory
+        var ctrl = open_ctrl()
+        ctrl.build_root = "-"
+        ctrl.build_argv = ["true"]
+        val action = drive_build(ctrl)
+        # @capture(text): status line
+        expect(action.status_msg).to_equal("build not run: cannot enter workspace root -: build problems cleared")
+
+    it "refuses root -P instead of reading it as a cd flag and entering HOME":
+        # @req REQ-WP09-019
+        # oracle: POSIX cd: `cd -P` with no operand is cd "$HOME"; "./-P" is the literal directory
+        var ctrl = open_ctrl()
+        ctrl.build_root = "-P"
+        ctrl.build_argv = ["true"]
+        val action = drive_build(ctrl)
+        # @capture(text): status line
+        expect(action.status_msg).to_equal("build not run: cannot enter workspace root -P: build problems cleared")
+
+describe ":build-cancel blocks the editor only briefly":
+
+    it "returns within about 200 ms for a build that ignores SIGTERM, with the child gone":
+        # @req REQ-WP09-020
+        step("Start a build that ignores SIGTERM (only the SIGKILL after the term grace stops it)")
+        val dir = fresh_dir("stubborn")
+        val pid_file = dir + "/pid"
+        var ctrl = open_ctrl()
+        ctrl.build_argv = ["sh", stubborn_script(dir), pid_file]
+        ctrl.build_timeout_ms = 60000
+        ctrl_run_build(ctrl)
+        val pid = wait_pid(ctrl, pid_file)
+        assert_not_equal(pid, "")
+        step("Cancel blocks the UI for at most the capped wait, and the child is gone")
+        val t0 = time_now_monotonic_ms()
+        val cancelled = ctrl_cancel_build(ctrl)
+        val ms = time_now_monotonic_ms() - t0
+        # oracle: the UI-blocking budget is ~200 ms (term grace 150 ms + reap); 400 ms
+        # is a scheduling margin that the previous 500 ms grace could never meet
+        expect(ms).to_be_less_than(400)
+        # @capture(text): status line after cancel
+        expect(cancelled.status_msg).to_equal("build cancelled")
+        assert_false(ctrl_build_running(ctrl))
+        assert_false(process_alive(pid))
+        step("A later tick has nothing left to reap")
+        val tick = ctrl_poll_build(ctrl)
+        assert_false(tick.redraw)
         dir_remove_all(dir)
 
 describe "build runs from the workspace root":

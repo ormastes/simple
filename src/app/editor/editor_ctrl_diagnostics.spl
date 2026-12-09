@@ -15,7 +15,7 @@ use app.editor.editor_lsp_helpers.*
 use app.editor.editor_path_text_helpers.*
 use std.common.path_pure.{path_normalize, path_dirname}
 use std.common.base_encoding.utilities.{validated_utf8_bytes_to_text_linear}
-use std.io_runtime.{cwd, read_file_text_result, file_exists}
+use std.io_runtime.{cwd, read_file_text_result, file_exists, time_now_monotonic_ms}
 use std.nogc_sync_mut.io.process_ops.{OwnedProcessLease}
 
 fn ctrl_request_quickfix(ctrl: mut EditorController) -> EditorAction:
@@ -237,12 +237,24 @@ fn _ctrl_load_build_output_at(ctrl: mut EditorController, output: text, base: te
 const BUILD_NOT_RUN_MARKER: text = "simple-build-not-run: "
 const BUILD_STATUS_DETAIL_MAX: i64 = 120
 const BUILD_OUTPUT_MAX: i64 = 16777216
-const BUILD_TERM_GRACE_MS: i64 = 500
+# The owned-process cancel is synchronous: it sends SIGTERM to the process
+# group, waits up to this grace, then SIGKILLs and reaps. It runs on the UI
+# thread (`:build-cancel`, timeout), so the grace caps how long the UI blocks.
+const BUILD_TERM_GRACE_MS: i64 = 150
 const BUILD_POLL_CHUNK: i64 = 65536
-const BUILD_STOP_POLLS: i64 = 400
+# How long `:build-cancel` / a timeout may poll after the cancel for the reap
+# to be confirmed; a child not confirmed reaped then is reaped by later ticks.
+const BUILD_STOP_WAIT_MS: i64 = 200
+const BUILD_STOP_POLL_MS: i64 = 25
+# Editor quit: wait past the term grace so a SIGTERM-ignoring child gets the
+# SIGKILL escalation before the editor exits.
+const BUILD_QUIT_WAIT_MS: i64 = 2000
 
+# A relative root gets "./" so `cd` reads it as a directory: a bare "-" would
+# mean $OLDPWD, "-P"/"-L" would be options, and CDPATH would be searched.
 fn _ctrl_build_launcher() -> text:
-    var s = "if ! cd \"$1\" 2>/dev/null; then echo \"" + BUILD_NOT_RUN_MARKER + "cannot enter workspace root $1\" >&2; exit 127; fi\n"
+    var s = "case \"$1\" in /*) d=\"$1\" ;; *) d=\"./$1\" ;; esac\n"
+    s = s + "if ! cd \"$d\" 2>/dev/null; then echo \"" + BUILD_NOT_RUN_MARKER + "cannot enter workspace root $1\" >&2; exit 127; fi\n"
     s = s + "shift\n"
     s = s + "if ! command -v \"$1\" >/dev/null 2>&1; then echo \"" + BUILD_NOT_RUN_MARKER + "command not found: $1\" >&2; exit 127; fi\n"
     s = s + "exec \"$@\"\n"
@@ -295,18 +307,20 @@ pub fn ctrl_run_build(ctrl: mut EditorController) -> EditorAction:
 # child exited and its output is fully drained. Never blocks. No running
 # build: no redraw.
 pub fn ctrl_poll_build(ctrl: mut EditorController) -> EditorAction:
+    if ctrl.build_stopping.len() > 0:
+        _ctrl_build_reap_stopping(ctrl, 0)
     if val lease = ctrl.build_lease:
         val polled = lease.poll(0, BUILD_POLL_CHUNK, BUILD_POLL_CHUNK)
         if val Err(e) = polled:
-            _ctrl_build_stop(lease)
+            _ctrl_build_stop(ctrl, lease, BUILD_STOP_WAIT_MS)
             return _ctrl_build_end(ctrl, "build failed: process poll: " + ctrl_build_status_detail(e) + ": build problems cleared", true)
         val p = polled.unwrap()
         _ctrl_build_take(ctrl, p.stdout, p.stderr)
         if p.timed_out:
-            _ctrl_build_stop(lease)
+            _ctrl_build_stop(ctrl, lease, BUILD_STOP_WAIT_MS)
             return _ctrl_build_end(ctrl, "build timed out after " + ctrl.build_timeout_ms.to_text() + " ms: build problems cleared", true)
         if p.runtime_error != 0:
-            _ctrl_build_stop(lease)
+            _ctrl_build_stop(ctrl, lease, BUILD_STOP_WAIT_MS)
             return _ctrl_build_end(ctrl, "build failed: process error " + p.runtime_error.to_text() + ": build problems cleared", true)
         val drained = p.terminal and p.stdout_delivered == p.stdout_kept and p.stderr_delivered == p.stderr_kept
         if not drained:
@@ -322,11 +336,22 @@ pub fn ctrl_poll_build(ctrl: mut EditorController) -> EditorAction:
 # build problems already shown (from the previous completed build) stay.
 pub fn ctrl_cancel_build(ctrl: mut EditorController) -> EditorAction:
     if val lease = ctrl.build_lease:
-        val reaped = _ctrl_build_stop(lease)
+        val reaped = _ctrl_build_stop(ctrl, lease, BUILD_STOP_WAIT_MS)
         if not reaped:
-            return _ctrl_build_end(ctrl, "build cancelled: exit not confirmed", false)
+            return _ctrl_build_end(ctrl, "build cancelled (stopping)", false)
         return _ctrl_build_end(ctrl, "build cancelled", false)
     _ctrl_build_status(ctrl, "no build running")
+
+# Editor exit hook (every TUI/GUI loop calls it after the loop ends, so every
+# quit path is covered): cancel the running build — the whole process group,
+# SIGTERM then SIGKILL after the grace — and wait, bounded, until it and any
+# build still stopping are reaped. True when none is left.
+pub fn ctrl_shutdown_build(ctrl: mut EditorController) -> bool:
+    if val lease = ctrl.build_lease:
+        val _cancelled = lease.cancel()
+        ctrl.build_stopping.push(lease)
+        _ctrl_build_clear_run(ctrl)
+    _ctrl_build_reap_stopping(ctrl, BUILD_QUIT_WAIT_MS)
 
 fn _ctrl_build_complete(ctrl: mut EditorController, code: i64) -> EditorAction:
     val out_res = validated_utf8_bytes_to_text_linear(ctrl.build_out)
@@ -349,34 +374,65 @@ fn _ctrl_build_complete(ctrl: mut EditorController, code: i64) -> EditorAction:
     val verdict = if code == 0 then "build ok" else: "build failed"
     _ctrl_build_status(ctrl, verdict + " (exit " + code.to_text() + "): " + n.to_text() + " problems")
 
-# Cancel the child, wait (bounded) until it is reaped and its pipes drained,
-# then collect and release the lease. True when the child is confirmed gone.
-fn _ctrl_build_stop(lease: OwnedProcessLease) -> bool:
+# Cancel the child (its process group) and wait at most `wait_ms` for it to
+# be reaped. True when it is gone; otherwise the lease joins
+# ctrl.build_stopping and later ticks (ctrl_poll_build) reap it.
+fn _ctrl_build_stop(ctrl: mut EditorController, lease: OwnedProcessLease, wait_ms: i64) -> bool:
     val _cancelled = lease.cancel()
-    var polls = 0
+    if _ctrl_build_reap(lease, wait_ms):
+        return true
+    ctrl.build_stopping.push(lease)
+    false
+
+# Reap every stopping build, each waiting at most `wait_ms`; keep the rest.
+# True when none is left.
+fn _ctrl_build_reap_stopping(ctrl: mut EditorController, wait_ms: i64) -> bool:
+    var left: [OwnedProcessLease] = []
+    for l in ctrl.build_stopping:
+        if not _ctrl_build_reap(l, wait_ms):
+            left.push(l)
+    ctrl.build_stopping = left
+    left.len() == 0
+
+# Poll a cancelled lease (dropping its output) for at most `wait_ms`; once
+# the child is reaped, collect and release it. True when it is gone.
+fn _ctrl_build_reap(lease: OwnedProcessLease, wait_ms: i64) -> bool:
+    val t0 = time_now_monotonic_ms()
     var done = false
-    while not done and polls < BUILD_STOP_POLLS:
-        polls = polls + 1
-        val polled = lease.poll(25, BUILD_POLL_CHUNK, BUILD_POLL_CHUNK)
+    var failed = false
+    var waiting = true
+    while waiting:
+        var left = wait_ms - (time_now_monotonic_ms() - t0)
+        if left < 0:
+            left = 0
+        var wait = BUILD_STOP_POLL_MS
+        if left < wait:
+            wait = left
+        val polled = lease.poll(wait, BUILD_POLL_CHUNK, BUILD_POLL_CHUNK)
         if polled.is_err():
-            break
-        val p = polled.unwrap()
-        done = p.terminal and p.stdout_delivered == p.stdout_kept and p.stderr_delivered == p.stderr_kept
+            failed = true
+        else:
+            val p = polled.unwrap()
+            # Output of a cancelled build is discarded, so only the reap
+            # matters (after a cancel the poll reports delivered counts of 0).
+            done = p.terminal and p.reaped
+        waiting = not done and not failed and left > 0
+    if not done and not failed:
+        return false
     val collected = lease.collect()
-    val _released = lease.release()
     if collected.is_err():
         return false
-    collected.unwrap().reaped
+    if not collected.unwrap().reaped:
+        return false
+    val _released = lease.release()
+    true
 
+# Append this tick's output in place (no copy of what was drained before).
 fn _ctrl_build_take(ctrl: mut EditorController, out: [u8], err: [u8]):
-    var o = ctrl.build_out
     for b in out:
-        o.push(b)
-    ctrl.build_out = o
-    var e = ctrl.build_err
+        ctrl.build_out.push(b)
     for b in err:
-        e.push(b)
-    ctrl.build_err = e
+        ctrl.build_err.push(b)
 
 fn _ctrl_build_clear_run(ctrl: mut EditorController):
     ctrl.build_lease = None
