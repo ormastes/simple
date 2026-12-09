@@ -4,6 +4,14 @@ Source: [release/1.0.0 at dae46671801b](https://github.com/ormastes/simple/tree/
 
 The [SDN companion](completion_c2_release_literal_reachability_2026-12-09.sdn) records 11 release/workflow roots, 247 inline run steps, 135 action references, 1,773 distinct literal candidate nodes and 2,758 source-step/path edges. These are **source evidence, not an executed process tree**. There are 114 distinct existing literal target paths referenced directly from the run blocks. 205 run blocks have a job or step condition; six contain a textual generated-script/heredoc hint. No selected action row has a relative local-action reference.
 
+### Executed port of the release tool shard planner
+
+The platform tools RC resolver loads the SHS matrix formatter from the workflow revision before checking out the selected source commit. Each selected platform then runs that target's existing `cross-compile-platform-tools.shs --dry-run`. Its `TOOLS=` line supplies the ordered, resolved tool keys. The formatter keeps adjacent `caret_suite,cs` entries together. Cross, Darwin and Windows MSVC jobs consume the resulting JSON.
+
+The first candidate bound the new flag to the target's helper. Older targets lack that flag. Its 52 parity comparisons and six workflow-fragment cases covered the candidate's local catalog only. The retained [initial comparison](completion_c2_platform_tool_shards_2026-12-09.sdn) records that candidate. The corrected focused test uses two Git revisions and an alias defined only in the historical target.
+
+A separate sparse Git clone replayed the corrected workflow's formatter load, detached checkout, dry-run and output against the actual historical target `f98766763c87`. That target rejected the candidate's new flag and lacked the formatter file. All 52 comparisons produced the same shard JSON bytes as the historical Python planner. Two valid dispatches wrote the expected workflow output and five invalid dispatches exited with an empty output file. [Historical-target checkout receipt](completion_c2_platform_tool_shards_checkout_2026-12-09.sdn)
+
 | Entry workflow | Inline run blocks | Action references | Distinct literal targets in run blocks |
 |---|---:|---:|---:|
 | bootstrap-sanity-evidence | 3 | 1 | 3 |
@@ -108,3 +116,104 @@ with dest.open('w') as f:
  table('literal_edges_by_origin',['source','job','step','target'],sorted(edges))
 print('roots',len(roots),'steps',len(steps),'actions',len(actions),'nodes',len(nodes),'edges',len(edges),'kinds',dict(counts),'tracked',dict(all_by_type))
 ```
+
+## Published compiler producer order in the platform tools workflow
+
+The platform tools RC resolver reads up to 100 release names and orders the eligible compiler producers before it checks their assets for Linux, Darwin, and Windows MSVC. Its `gh --jq` expression retains the existing tag eligibility pattern. The SHS release discovery owner orders the resulting tag lines by major, minor, patch, stable-release status, and RC number. Equal versions retain API order, including aliases with different prefixes or leading zeroes.
+
+The pinned Python and SHS implementations emitted identical bytes for 11 fixtures containing 152 release names. Eight offline runs of the old and new workflow fragments checked automatic selection, caller-specified tags, fallback and failure. Both stopped before selecting a tag on query failure. In that case the new pipeline preserved the simulated query exit 13, while the old Python JSON parser exited 1. The existing release-discovery selftest also passed with new positive and malformed-input controls. The separate platform RC workflow checks out a caller-selected target for its producer jobs, so it retains its historical sorting path. Evidence covers offline selection through the resolver; live publication, downloads and cross-compilation were outside this run. [Source identities, fixture digests and replay receipts](completion_c2_compiler_producer_order_2026-12-09.sdn)
+
+### Executed Linux Stage2 producer identity writer port
+
+The `build-binaries.yml` Linux Stage2 Hello qualification step now calls
+`scripts/check/write-item5-phase2-producer-identity.shs` instead of the
+first-party inline Python SHA-256/JSON writer. It retains the existing JSON
+wire schema consumed by `scripts/check/lib/item5-hello-receipt.py`, including
+sorted field order, spaces and the final LF. The writer uses the Linux job's
+existing `sha256sum` primitive, hashing stdin to avoid filename escape
+ambiguity. Source commit/tree IDs are validated against the consumer's
+existing lowercase 40/64-hex contract before any output is created.
+
+The exact prior Python body was extracted from release `88aadd7e6a3c` and
+workflow blob `1171662b3da1`. Thirteen in-contract old/new fixtures matched
+exit status, file/directory/absent state and output bytes: seven success
+cases (binary/empty data, unusual filenames, symlink input, 40/64-hex IDs)
+and six failures (missing/directory inputs, invalid output directory or
+missing parent). Input failure truncates a stale output, leaving no partial
+success JSON, as the prior writer did. Stderr text was retained separately,
+not compared. The new helper also rejects out-of-contract malformed OIDs
+before touching existing output; the historical writer accepted these, but
+the downstream receipt consumer already rejects them. The standalone SHS
+regression test and the exact current workflow run-block shell syntax check
+both exit 0. [Parity receipt](completion_c2_item5_phase2_producer_identity_2026-12-09.sdn)
+records each output identity. This removes one inline Python writer, not the
+separate receipt consumer or deployed Stage2/installed toolchain dependencies.
+
+### Executed cross/Darwin matrix list formatter port
+
+The platform-wide tools RC resolver no longer runs the two inline Python
+CSV-to-JSON commands for `cross_platforms_json` and `darwin_platforms_json`.
+Its existing workflow-owned, pre-checkout SHS formatter now handles these
+lists independently of the already migrated tool-shard planner. The target's
+actual dry-run still admits platform keys before either list is constructed.
+The new formatter preserves order, duplicates, empty-list behavior, ASCII
+whitespace trimming and the exact JSON field spacing/final LF; JSON-unsafe
+out-of-contract keys fail before any output. It does not replace the target
+platform catalog or change its validated keys.
+
+From source `e8c44941c2d1` and workflow blob `39a9afc7f625`, the exact old
+Python expression and new SHS function matched 16 direct output byte/exit
+comparisons. The extracted actual resolver selection/dry-run fragment matched
+14 old/new `GITHUB_OUTPUT`/exit comparisons: ten valid dispatches (including
+all/stable/cross, explicit/duplicate/whitespace selections, SimpleOS filter,
+Darwin-only and MSVC-only) and four invalid dispatches (unsupported platform,
+all skipped, invalid tools, invalid width), each refusing with empty output.
+The actual target dry-run owner blob was unchanged. Four direct invalid-key
+controls prove the new helper emits no partial JSON outside the admitted
+platform-key domain; the old unvalidated formatter accepted those strings.
+A tiny, explicitly synthetic historical checkout regression proves the actual
+workflow source-load/checkout/formatter call works even when the target lacks
+the new function; no real release query or build was attempted. The new
+matrix-list and existing shard SHS selftests passed. [Parity receipt](completion_c2_platform_matrix_list_2026-12-09.sdn).
+
+### Executed publish-side planned shard wire decoder port
+
+The platform-wide tools RC publish job's inline Python JSON-to-row decoder
+is replaced by a strict SHS/awk parser of the already admitted matrix wire.
+It consumes the planner's sequential string IDs and JSON-safe CSV tool keys,
+accepts JSON whitespace/key order, buffers rows until the whole object array
+validates, and emits the same `id tools` rows. Numeric/escaped/duplicate or
+out-of-sequence IDs, extra/missing fields, unsafe/empty tool keys and malformed
+JSON are refused without partial output. These are outside the actual
+planner contract; do not infer general-purpose JSON support. No new jq or
+Python runtime dependency is introduced.
+
+The publish job checks out the selected historical target in its root as
+before. A separate sparse checkout pinned to `github.workflow_sha` owns the
+wire decoder, so the target need not contain the new function. The new SHS
+selftest simulates separate revisions in a tiny local Git fixture and executes
+the actual merge run block; it does not claim a hosted Actions checkout.
+The existing resolver selftests now select the exact pre-checkout source line
+rather than matching both resolver and publish source paths.
+
+From baseline `7b9a133e6147`, workflow blob `28cd9ee5e50c`, thirteen direct
+historical/current decoder comparisons matched exact stdout/exit (eight valid
+including empty array, reversed keys and multi-digit IDs; five malformed
+JSON cases). Twelve actual historical/current merge run-block fixture
+comparisons matched exit, stdout and every generated path and file's bytes:
+complete/partial/all-missing, symlink receipt, multi-platform, invalid count,
+source/compiler/platform mismatches, over-count, empty and malformed plan.
+Six outcomes succeeded and six refused, preserving the older merge behavior
+including no aggregate receipt when all shard receipts are absent. Finished
+artifact/sidecar and incomplete-artifact filtering were exercised. Nine
+additional out-of-contract parser controls emitted no partial rows. All three
+related SHS selftests passed. [Parity receipt](completion_c2_platform_shard_merge_decoder_2026-12-09.sdn).
+No artifact download, release publication or native build was attempted.
+
+The remaining inline Python body in these eleven workflow roots is the
+Windows-only symlink checkout diagnostic in `rust-bootstrap-multiplatform.yml`.
+Its Python `lstat`/`is_symlink`/`readlink`, raw worktree/blob bytes and Windows
+Git `core.symlinks` evidence need actual Windows fixture parity; a Linux
+replacement is not a qualification of that OS-specific diagnostic. Separate
+Python scripts, test-oracle runners and dynamically reached commands remain
+outside these inline-body migration receipts.

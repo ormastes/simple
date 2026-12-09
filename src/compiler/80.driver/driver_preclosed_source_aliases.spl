@@ -1,5 +1,6 @@
 # Replay import names without expanding the admitted physical source frontier.
 use compiler.common.driver_core_types.{SourceFile}
+use compiler.driver.driver_preclosed_alias_authority_v2.{preclosed_alias_import_v2}
 use compiler.common.source_root_resolution.{SourceRootResolutionV1}
 use compiler.common.library_mode_policy_v1.{library_mode_import_key_v1,
     library_mode_effective_family_v1, library_mode_generic_import_v1}
@@ -75,17 +76,11 @@ pub fn driver_preclosed_source_aliases_v1(sources: [SourceFile],
     for source_index in physical_order:
         val source = sources[source_index]
         val importer_dir = _driver_entry_import_dirname(source.path)
-        val importer_module = if source.module_name.ends_with(".__init__"):
-            source.module_name[0:source.module_name.len() - 9]
-        else: source.module_name
-        val effective_family = if library_mode != "": library_mode_effective_family_v1(library_mode, source.module_name) else: ""
         for spec in _driver_preclosed_import_specs_scoped_v1(source.path, source.content, allow_scope):
-            val authored_alias = if spec.starts_with(".") and not spec.starts_with(".."):
-                importer_module + spec
-            else: spec
-            val alias = library_mode_import_key_v1(authored_alias, library_mode, source.module_name)
+            val context = preclosed_alias_import_v2(importer_dir, source.module_name, spec, library_mode)
+            val alias = context.logical
             if alias == "": return Err("LIBRARY_MODE_IMPORT_CONTEXT_INVALID: " + source.path)
-            val memo_key = importer_dir + "\t" + effective_family + "\n" + spec
+            val memo_key = context.cache_key
             var physical = ""
             var owner = ""
             if resolved_physical_by_key.contains_key(memo_key):
@@ -212,36 +207,37 @@ fn _driver_preclosed_alias_resolve_miss_body_v1(spec: text, source_roots: [text]
             return [PRECLOSED_ALIAS_MISS_ERROR_V1, "SOURCE_ROOT_AMBIGUOUS: preclosed import '" + spec + "' in '" + source_path + "' under '" + directory + "'", ""]
         case SourceRootResolutionV1.Missing:
             return [PRECLOSED_ALIAS_MISS_MISSING_V1, "", ""]
+    val authored = preclosed_alias_import_v2(importer_dir, module_name, spec, library_mode).authored
     var owner = selected_path
     var physical = ""
     val selected_phys = _driver_physical_source_key_strict_v1(selected_path)
     if library_mode == "" or not library_mode_generic_import_v1(spec):
-        val spelled = spec.replace(".", "/")
+        val spelled = authored.replace(".", "/")
         val at_own_path = selected_path.ends_with("/" + spelled + ".spl") or
             selected_path.ends_with("/" + spelled + "/__init__.spl") or
             selected_path.ends_with("/" + spelled + "/mod.spl")
         if selected_phys != "" and physical_rows.contains_key(selected_phys):
             if at_own_path:
                 physical = selected_phys
-            elif driver_file_natively_owns_in_memory_v1(selected_path, sources[physical_rows[selected_phys]].content, spec):
+            elif driver_file_natively_owns_in_memory_v1(selected_path, sources[physical_rows[selected_phys]].content, authored):
                 physical = selected_phys
             else:
-                val native_cand = _driver_resolve_entry_import(spec, importer_dir)
+                val native_cand = _driver_resolve_entry_import(authored, importer_dir)
                 val native_phys = if native_cand != "": _driver_physical_source_key_strict_v1(native_cand) else: ""
                 if native_cand != "" and native_cand != selected_path and native_phys != "" and physical_rows.contains_key(native_phys):
                     val nat_src = sources[physical_rows[native_phys]]
-                    if driver_file_natively_owns_in_memory_v1(native_cand, nat_src.content, spec):
+                    if driver_file_natively_owns_in_memory_v1(native_cand, nat_src.content, authored):
                         owner = native_cand
                         physical = native_phys
                     else:
                         physical = selected_phys
                 else:
-                    owner = driver_library_mode_native_owner_v1(selected_path, spec, importer_dir, library_mode, module_name)
+                    owner = driver_library_mode_native_owner_v1(selected_path, authored, importer_dir, library_mode, module_name)
                     physical = _driver_physical_source_key_strict_v1(owner)
         else:
-            owner = driver_library_mode_native_owner_v1(selected_path, spec, importer_dir, library_mode, module_name)
+            owner = driver_library_mode_native_owner_v1(selected_path, authored, importer_dir, library_mode, module_name)
             physical = _driver_physical_source_key_strict_v1(owner)
     else:
-        owner = driver_library_mode_native_owner_v1(selected_path, spec, importer_dir, library_mode, module_name)
+        owner = driver_library_mode_native_owner_v1(selected_path, authored, importer_dir, library_mode, module_name)
         physical = _driver_physical_source_key_strict_v1(owner)
     [PRECLOSED_ALIAS_MISS_FOUND_V1, physical, owner]

@@ -1,5 +1,7 @@
 # Package Signing
-# Ed25519 / HMAC-SHA256 signature types and hex helpers for .spk packages.
+# Ed25519 / HMAC-SHA256 / SHA-256 signature types and digest helpers for .spk packages.
+
+use std.common.crypto.sha256.{sha256_u8_hex}
 
 # Signature metadata stored in the registry index.
 class PackageSignature:
@@ -8,28 +10,33 @@ class PackageSignature:
     algorithm: text
     signed_at: text
 
-fn hex_to_bytes(hex: text) -> [u8]:
+pub fn hex_to_bytes(hex: text) -> [u8]:
     var result: [u8] = []
-    val len = hex.len()
+    val len = hex.byte_len()
+    if len % 2 != 0:
+        return result
     var i = 0
     while i + 1 < len:
-        val hi = hex_digit_value(hex.char_at(i))
-        val lo = hex_digit_value(hex.char_at(i + 1))
-        if hi >= 0 and lo >= 0:
-            result.push((hi * 16 + lo).to_u8())
+        val hi = hex_digit_value(hex.byte_at(i))
+        val lo = hex_digit_value(hex.byte_at(i + 1))
+        if hi < 0 or lo < 0:
+            return []
+        result.push((hi * 16 + lo).to_u8())
         i = i + 2
     result
 
-fn bytes_to_hex(data: [u8]) -> text:
+pub fn bytes_to_hex(data: [u8]) -> text:
     val hex_chars = "0123456789abcdef"
-    var result = ""
+    var parts: [text] = []
     for b in data:
         val hi = (b.to_i64() >> 4) & 15
         val lo = b.to_i64() & 15
-        result = result + hex_chars.slice(hi, hi + 1) + hex_chars.slice(lo, lo + 1)
-    result
+        parts.push(hex_chars.substring(hi, hi + 1))
+        parts.push(hex_chars.substring(lo, lo + 1))
+    parts.join("")
 
-fn hex_digit_value(ch: i64) -> i64:
+@allow(primitive_api) # reason: ASCII hex byte code lookup helper
+pub fn hex_digit_value(ch: i64) -> i64:
     if ch >= 48 and ch <= 57:
         return ch - 48
     if ch >= 65 and ch <= 70:
@@ -37,3 +44,25 @@ fn hex_digit_value(ch: i64) -> i64:
     if ch >= 97 and ch <= 102:
         return ch - 87
     -1
+
+pub fn sha256_hex_digest(data: [u8]) -> text:
+    """Compute lowercase 64-char SHA-256 hex digest of payload bytes."""
+    sha256_u8_hex(data)
+
+@allow(primitive_api) # reason: constant-time digest verification predicate
+pub fn verify_sha256_digest(data: [u8], expected_hex: text) -> bool:
+    """Constant-time verification of payload bytes against expected SHA-256 hex (with or without 'sha256:' prefix)."""
+    var normalized = expected_hex.trim().lower()
+    if normalized.starts_with("sha256:"):
+        normalized = normalized.substring(7, normalized.byte_len())
+    if normalized.byte_len() != 64:
+        return false
+    val actual = sha256_u8_hex(data)
+    if actual.byte_len() != 64:
+        return false
+    var diff: i64 = 0
+    var i = 0
+    while i < 64:
+        diff = diff | (actual.byte_at(i) ^ normalized.byte_at(i))
+        i = i + 1
+    diff == 0

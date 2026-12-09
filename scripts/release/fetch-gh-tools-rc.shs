@@ -25,6 +25,7 @@ Options:
   --include-mcp          Also download and extract simple-mcp-* (with --bundle tools)
   --dest <dir>           Destination directory for extracted binaries (default: bin/)
   --repo <owner/repo>    GitHub repository slug (optional)
+  --rank-compiler-producers  Order eligible Compiler RC tag lines on stdin (offline)
   --list                 List matching published releases and assets, then exit
   --dry-run              Print resolved release/asset plan without downloading
   --selftest             Run offline valid + tampered SHA-256 self-tests and exit
@@ -251,6 +252,56 @@ safe_extract_bundle() {
   return 0
 }
 
+# Input is one compiler producer accepted by the workflow tag filter per line.
+# Length-prefixed digits compare exactly across hosts without integer conversion.
+# The input ordinal preserves GitHub's order for aliases of the same version.
+compiler_producer_keys() {
+  _ordinal=0
+  while IFS= read -r _tag || [ -n "$_tag" ]; do
+    [ -n "$_tag" ] || continue
+    case "$_tag" in
+      compiler-v*) _version=${_tag#compiler-v} ;;
+      rc-*-rc.*) _version=${_tag#rc-} ;;
+      *) echo "invalid compiler producer tag: $_tag" >&2; return 2 ;;
+    esac
+    _base=${_version%%-rc.*}
+    _stable=1
+    _serial=0
+    if [ "$_version" != "$_base" ]; then
+      _stable=0
+      _serial=${_version#*-rc.}
+    fi
+    _major=${_base%%.*}
+    _tail=${_base#*.}
+    _minor=${_tail%%.*}
+    _patch=${_tail#*.}
+    if [ "$_base" != "$_major.$_minor.$_patch" ]; then
+      echo "invalid compiler producer version: $_tag" >&2
+      return 2
+    fi
+    for _number in "$_major" "$_minor" "$_patch" "$_stable" "$_serial"; do
+      case "$_number" in
+        ''|*[!0-9]*) echo "invalid compiler producer number: $_tag" >&2; return 2 ;;
+      esac
+      _digits=${_number#"${_number%%[!0]*}"}
+      _digits=${_digits:-0}
+      printf '%010d%s' "${#_digits}" "$_digits"
+    done
+    printf ' %d %s\n' "$_ordinal" "$_tag"
+    _ordinal=$((_ordinal + 1))
+  done
+}
+
+rank_compiler_producers() {
+  _keys=$(compiler_producer_keys) || return $?
+  if [ -z "$_keys" ]; then
+    printf '\n'
+    return 0
+  fi
+  _ordered=$(printf '%s\n' "$_keys" | LC_ALL=C sort -k1,1r -k2,2n) || return $?
+  printf '%s\n' "$_ordered" | cut -d ' ' -f3
+}
+
 list_matching_tags() {
   _lmt_bundle=$1
   if [ -n "${REPO:-}" ]; then
@@ -352,6 +403,21 @@ run_selftest() {
   _st_plat=$(resolve_host_platform)
   validate_platform "$_st_plat" || { echo "SELFTEST FAIL: invalid host platform $_st_plat" >&2; exit 1; }
 
+  # Rank stable releases before prereleases and preserve input order for aliases.
+  printf '%s\n' rc-1.0.0-rc.0002 compiler-v1.0.0-rc.2 compiler-v1.0.0 \
+    rc-1.0.0-rc.9007199254740992 rc-1.0.0-rc.9007199254740993 compiler-v1.10.0-rc.0 |
+    sh "$0" --rank-compiler-producers > "$_st_tmp/ranked"
+  printf '%s\n' compiler-v1.10.0-rc.0 compiler-v1.0.0 rc-1.0.0-rc.9007199254740993 \
+    rc-1.0.0-rc.9007199254740992 rc-1.0.0-rc.0002 compiler-v1.0.0-rc.2 > "$_st_tmp/expected"
+  cmp "$_st_tmp/expected" "$_st_tmp/ranked" || { echo "SELFTEST FAIL: compiler producer ordering" >&2; exit 1; }
+  for _bad in rc-1.0.0 compiler-v1.2 compiler-v1.2.3-rc. compiler-v1.2.3-rc.2.4; do
+    if printf '%s\n' compiler-v1.2.3 "$_bad" | sh "$0" --rank-compiler-producers > "$_st_tmp/ranked" 2>/dev/null; then
+      echo "SELFTEST FAIL: malformed producer accepted: $_bad" >&2
+      exit 1
+    fi
+    [ ! -s "$_st_tmp/ranked" ] || { echo "SELFTEST FAIL: partial producer selection" >&2; exit 1; }
+  done
+
   # 2. Dry-run offline plan with explicit tag
   _st_dry=$(sh "$0" --platform "$_st_plat" --tag tools-1.0.0-rc.1 --include-mcp --dest "$_st_tmp/dry-bin" --dry-run)
   printf '%s\n' "$_st_dry" | grep -Fq "PLATFORM=$_st_plat" || { echo "SELFTEST FAIL: missing PLATFORM in dry-run" >&2; exit 1; }
@@ -411,6 +477,12 @@ run_selftest() {
   echo "PASS — fetch-gh-tools-rc selftest (host=$_st_plat, valid SHA-256 extract + tampered SHA-256/archive fail-closed)"
   exit 0
 }
+
+if [ "${1:-}" = "--rank-compiler-producers" ]; then
+  [ "$#" -eq 1 ] || { usage >&2; exit 2; }
+  rank_compiler_producers
+  exit $?
+fi
 
 PLATFORM="auto"
 TAG=""

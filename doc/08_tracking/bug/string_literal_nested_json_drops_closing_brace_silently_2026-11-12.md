@@ -72,3 +72,8 @@ Verified on ARM64 Linux (`bin/local/simple` seed `f900ca27a82`, `--mode=interpre
   - `test/01_unit/compiler/frontend/string_interp_brace_escape_spec.spl`: **7/7 PASS**
   - `test/01_unit/compiler/lexer_brace_json_concat_prevention_spec.spl`: **2/2 PASS**
   - `test/01_unit/compiler/lexer_brace_nested_json_literal_spec.spl` (`@tag:in-development`): **0/1 PASS** (reproduces on Rust seed `bin/local/simple`; remains `open` awaiting owner decision on `W-STR-BRACE-001` vs seed region rule).
+
+## 2026-12-09 Wave N+6 Scope Re-verification (`work/goal-w6-p2-scanner-json-ssp-20261209`)
+
+- Pure-Simple `CoreLexer` diagnostic parity remains green (`test/01_unit/compiler/frontend/lexer_brace_nested_json_diagnostic_spec.spl`: **2/2 PASS**, `test/01_unit/compiler/lexer_brace_json_concat_prevention_spec.spl`: **2/2 PASS**, `--mode=interpreter`).
+- Remaining closure work requires either ratcheting `W-STR-BRACE-001` to error (blocked on the 18,394-site corpus codemod tracked in `string_interp_malformed_brace_warning_to_error_2026-11-09`) or updating the Rust seed `src/compiler_rust/parser/src/lexer/strings.rs` + seed rebuild (cross-lane / out of Wave N+6 scope); kept `open`.

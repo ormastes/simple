@@ -21,8 +21,11 @@ use std.gc_async_mut.gpu.browser_engine.script.event_loop.{ScriptEventLoop,
 use std.gc_async_mut.gpu.browser_engine.net.fetch_dispatch.{FetchDispatch}
 use std.gc_async_mut.gpu.browser_engine.script.event_api.{event_dispatch_route}
 use std.gc_async_mut.gpu.browser_engine.script.script_runner.{ScriptRunner, run_script}
+use std.gc_async_mut.gpu.browser_engine.script.dom_capability.{
+    DomCapabilityContext, DomCapabilitySet
+}
 use std.gc_async_mut.gpu.browser_engine.script.script_host.{
-    script_host_apply_action_to_route
+    script_host_apply_action_to_route_ctx
 }
 use std.gc_async_mut.gpu.browser_engine.script.simple_script_vm.{SimpleScriptDomVm}
 use std.gc_async_mut.gpu.browser_engine.script.network_api.{ScriptFetchRequest,
@@ -57,6 +60,7 @@ pub class SimpleScriptExecutor:
     fetch_dispatch: FetchDispatch?
     _runner: ScriptRunner
     dom_vm: SimpleScriptDomVm
+    _dom_ctx: DomCapabilityContext
 
     static fn new(event_loop: ScriptEventLoop, console_buf: ConsoleBuffer) -> SimpleScriptExecutor:
         """Create a SimpleScriptExecutor with empty DOM root."""
@@ -74,7 +78,8 @@ pub class SimpleScriptExecutor:
             _preserve_on_next_install: false,
             fetch_dispatch: None,
             _runner: ScriptRunner.new(),
-            dom_vm: vm
+            dom_vm: vm,
+            _dom_ctx: DomCapabilityContext.new(DomCapabilitySet.all())
         )
 
     me begin_same_document_dom_update():
@@ -269,22 +274,46 @@ pub class SimpleScriptExecutor:
         val dispatch = event_dispatch_route(
             self._dom_root, index, route, None, event
         )
+        var reset_ctx = self._dom_ctx
+        reset_ctx.begin_task()
+        self._dom_ctx = reset_ctx
         var action_index = 0
         while action_index < dispatch.actions.len():
-            self._dom_root = script_host_apply_action_to_route(
+            val (next_root, next_ctx) = script_host_apply_action_to_route_ctx(
                 self._dom_root, index,
                 dispatch.current_targets[action_index],
-                dispatch.actions[action_index], false
+                dispatch.actions[action_index], false, true,
+                self._dom_ctx
             )
+            self._dom_ctx = next_ctx
+            if self._dom_ctx.denied != "":
+                return Err(self._dom_ctx.denied)
+            self._dom_root = next_root
             action_index = action_index + 1
         if dispatch.default_action_allowed:
-            self._dom_root = script_host_apply_action_to_route(
+            val (next_root, next_ctx) = script_host_apply_action_to_route_ctx(
                 self._dom_root, index, route,
-                dispatch.default_action, true
+                dispatch.default_action, true, true,
+                self._dom_ctx
             )
-        if dispatch.actions.len() > 0 or dispatch.default_action_allowed:
+            self._dom_ctx = next_ctx
+            self._dom_root = next_root
+        if self._dom_ctx.mutations.len() > 0 or dispatch.actions.len() > 0 or dispatch.default_action_allowed:
             self._dom_dirty = true
         Ok(true)
+
+    me dom_ctx() -> DomCapabilityContext:
+        self._dom_ctx
+
+    me set_dom_capabilities(caps: DomCapabilitySet):
+        var ctx = self._dom_ctx
+        ctx.caps = caps
+        self._dom_ctx = ctx
+        var vm = self.dom_vm
+        var vm_ctx = vm.dom_ctx
+        vm_ctx.caps = caps
+        vm.dom_ctx = vm_ctx
+        self.dom_vm = vm
 
     me dom_root() -> BeDomNode:
         """Return the current (possibly Simple-mutated) DOM root."""

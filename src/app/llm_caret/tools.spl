@@ -140,11 +140,12 @@ fn _json_get_int(json: text, key: text, dflt: i64) -> i64:
     if idx < 0:
         return dflt
     val after = json.substring(idx + search.byte_len()).trim()
+    val after_bytes = after.byte_len()
     var end = 0
-    while end < after.len():
-        val ch = after.substring(end, end + 1)
-        val is_digit = ch >= "0" and ch <= "9"
-        val is_neg = ch == "-" and end == 0
+    while end < after_bytes:
+        val b = after.byte_at(end)
+        val is_digit = b >= 48 and b <= 57
+        val is_neg = b == 45 and end == 0
         if not (is_digit or is_neg):
             break
         end = end + 1
@@ -566,21 +567,22 @@ fn _extract_object_at(json: text, start: i64) -> text:
     var i = start
     var in_str = false
     var escaped = false
-    while i < json.len():
-        val ch = json.substring(i, i + 1)
+    val json_bytes = json.byte_len()
+    while i < json_bytes:
+        val b = json.byte_at(i)
         if in_str:
             if escaped:
                 escaped = false
-            elif ch == "\\":
+            elif b == 92:
                 escaped = true
-            elif ch == "\"":
+            elif b == 34:
                 in_str = false
         else:
-            if ch == "\"":
+            if b == 34:
                 in_str = true
-            elif ch == "{":
+            elif b == 123:
                 depth = depth + 1
-            elif ch == "}":
+            elif b == 125:
                 depth = depth - 1
                 if depth == 0:
                     return json.substring(start, i + 1)
@@ -590,7 +592,7 @@ fn _extract_object_at(json: text, start: i64) -> text:
 fn _rfind_brace(json: text, pos: i64) -> i64:
     var i = pos
     while i >= 0:
-        if json.substring(i, i + 1) == "{":
+        if json.byte_at(i) == 123:
             return i
         i = i - 1
     -1
@@ -601,20 +603,23 @@ fn _extract_input_object(obj: text) -> text:
     val idx = _idx(src, key)
     if idx < 0:
         return _LB() + _RB()
-    var j = idx + key.len()
-    while j < src.len() and src.substring(j, j + 1) != "{":
+    var j = idx + key.byte_len()
+    val src_bytes = src.byte_len()
+    while j < src_bytes and src.byte_at(j) != 123:
         j = j + 1
-    if j >= src.len():
+    if j >= src_bytes:
         return _LB() + _RB()
     _extract_object_at(src, j)
 
 # Parse all tool_use blocks out of an Anthropic-style content array / message.
 fn parse_tool_use_blocks(json: text) -> [ToolCall]:
     val src = _json_wire(json)
+    val src_bytes = src.byte_len()
     var calls: [ToolCall] = []
     val marker = _Q() + "type" + _Q() + ":" + _Q() + "tool_use" + _Q()
+    val marker_bytes = marker.byte_len()
     var search_from = 0
-    while search_from < src.len():
+    while search_from < src_bytes:
         val rest = src.substring(search_from)
         val rel = _idx(rest, marker)
         if rel < 0:
@@ -628,7 +633,7 @@ fn parse_tool_use_blocks(json: text) -> [ToolCall]:
         val name = _json_get_str(obj, "name")
         val input = _extract_input_object(obj)
         calls = calls + [ToolCall(id: id, name: name, input: input)]
-        search_from = abs_marker + marker.len()
+        search_from = abs_marker + marker_bytes
     calls
 
 # Text-protocol bridge for providers with no wire tool JSON (slang_local,
@@ -643,15 +648,17 @@ fn parse_tool_use_tags(content: text) -> [ToolCall]:
     var n: i64 = 0
     val open_t = "<tool_use>"
     val close_t = "</tool_use>"
+    val open_bytes = open_t.byte_len()
+    val content_bytes = content.byte_len()
     var scanning = true
     while scanning:
         val rel = _idx(content.substring(search_from), open_t)
         if rel < 0:
             scanning = false
         else:
-            val obj_start = search_from + rel + open_t.len()
+            val obj_start = search_from + rel + open_bytes
             val obj = _extract_object_at(content, obj_start)
-            var obj_end = content.len()
+            var obj_end = content_bytes
             val rel_close = _idx(content.substring(obj_start), close_t)
             if rel_close >= 0:
                 obj_end = obj_start + rel_close

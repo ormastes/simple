@@ -1,0 +1,186 @@
+use app.devhub.project_authority_v1.*
+use app.devhub.issue_snapshot_read_v1.*
+use app.devhub.wiki_document_read_v1.*
+use app.devhub.issue_evidence_read_v1.*
+use app.spipe.knowledge_scope_resolver_v1.*
+use std.common.contracts.security.authority_v1.{AuthenticatedSessionV1, ExecutionPermitV1, AuditDurabilityObligation, RealmId}
+use std.nogc_sync_mut.security.ssod.authority_store_v1.AuthorityStoreV1
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_create_exclusive, file_read_regular_no_follow_bounded}
+use std.io_runtime.cwd
+use std.scv.db_patch.*
+use std.scv.db_reducer.*
+use std.scv.db_snapshot.*
+use std.scv.db_identity_snapshot.*
+use std.scv.distributed_identity.*
+use std.scv.distributed_identity_map.*
+use std.common.crypto.sha256.sha256_text
+use app.editor.trace_view_host.TraceEvidenceBundleV2
+use app.traceability.query_scenario_matrix_v1.*
+use std.common.traceability.model.*
+use std.common.traceability.schema.trace_edge_id
+use std.common.traceability.envelope_types_v1.{TraceCompletenessV1, TraceCoverageCountV1}
+use std.common.traceability.trace_ids_v1.TracePageCompletenessV1
+use std.common.traceability.selection_v1.{TraceRevisionPinModeV1, trace_selection_new_v1}
+use std.common.traceability.case_events.TraceCaptureCompletenessV1
+use std.common.traceability.model_v2.{TraceCaptureCompletenessV2, TraceTestLevelV2, TraceDefectSummaryEntryV1}
+use std.common.traceability.coverage_v1.TraceCoverageRecordV1
+use std.common.traceability.evidence_model.TraceQualification
+use std.common.traceability.enforce_types_v1.TraceEnforceDiagnosticV1
+
+var root: text = ""
+var issue_calls: i64 = 0
+var wiki_calls: i64 = 0
+var trace_calls: i64 = 0
+var pin_calls: i64 = 0
+var mismatch: text = ""
+val NS = "00112233445566778899aabbccddeeff"
+val SPEC_ID = "SSPEC-DEVHUB-COMPOSITION"
+
+fn uid(kind: text, counter: u64) -> EntityUid:
+    EntityUid(database_namespace: NS, entity_kind: kind, actor: ActorIncarnation(hex: "ffeeddccbbaa99887766554433221100"), counter: counter)
+
+fn pair_revision(rows: text, aliases: text) -> text:
+    sha256_text("{rows.byte_len()}:{rows}{aliases.byte_len()}:{aliases}")
+
+fn prepare(feature_value: DbValue) -> Result<text, text>:
+    val bug = entity_ref_provisional(uid("bug", 1))
+    val feature = entity_ref_provisional(uid("feature", 2))
+    val fields = [DbField(name: "title", value: DbValue.Text("Observed fixture bug")), DbField(name: "feature", value: feature_value), DbField(name: "sspec", value: DbValue.Text(SPEC_ID))]
+    val policy = MergePolicy(repository: "repo", namespace: NS, epoch: 1, schema_revision: "s1", reducer_revision: "r1", fields: [DbFieldSchema(kind: "bug", field: "title", rule: FieldMergeRule.ScalarConflict), DbFieldSchema(kind: "bug", field: "feature", rule: FieldMergeRule.ScalarConflict), DbFieldSchema(kind: "bug", field: "sspec", rule: FieldMergeRule.ScalarConflict), DbFieldSchema(kind: "feature", field: "title", rule: FieldMergeRule.ScalarConflict)], constraints: [])
+    val raw = DbPatch(batch_id: "", repository: "repo", namespace: NS, epoch: 1, actor: "ffeeddccbbaa99887766554433221100", actor_counter: 1, base_revision: "", causal_dependencies: [], schema_revision: "s1", reducer_revision: "r1", operations: [DbOperation.Create(feature, "feature", [DbField(name: "title", value: DbValue.Text("Fixture feature"))]), DbOperation.Create(bug, "bug", fields)], payload_digest: "", digest_algorithm: "sha256", digest_version: 1, signer: "fixture", signature_algorithm: "ed25519", signature_version: 1, signature: [], provenance: "fixture")
+    val planned = db_plan_patch(db_empty_state(), db_patch_seal(raw)?, policy)?
+    if planned.conflicts.len() != 0 or planned.proposed.rows.len() != 2: return Err("fixture_rows")
+    val allocated = identity_map_allocate(identity_map_empty(NS, 1), uid("bug", 1))
+    if allocated.code != "allocated" or allocated.sequence != 1: return Err("fixture_alias")
+    val feature_map = identity_map_allocate(allocated.state, uid("feature", 2))
+    if feature_map.code != "allocated": return Err("fixture_feature_alias")
+    val rows = db_snapshot_encode(planned.proposed)?
+    val aliases = db_identity_snapshot_encode(feature_map.state)?
+    if not file_create_exclusive(root + "/rows", rows) or not file_create_exclusive(root + "/aliases", aliases) or not file_create_exclusive(root + "/review.md", "# Reviewed fixture wiki\n"): return Err("fixture_files")
+    Ok(pair_revision(rows, aliases))
+
+fn issue_lookup(scope: DevHubProjectScopeV1) -> Result<DevHubIssueSnapshotV1, text>:
+    issue_calls = issue_calls + 1
+    if scope.realm.value != "team" or scope.project_id != "left": return Err("fixture_scope")
+    val rows = file_read_regular_no_follow_bounded(root + "/rows", 1048576)?
+    val aliases = file_read_regular_no_follow_bounded(root + "/aliases", 1048576)?
+    Ok(DevHubIssueSnapshotV1(scope: scope, snapshot_revision: pair_revision(rows, aliases), state: db_snapshot_decode(rows)?, identities: db_identity_snapshot_decode(aliases)?))
+
+fn wiki_lookup(scope: DevHubProjectScopeV1, key: KnowledgeScopeKeyV1) -> Result<KnowledgeScopeMountV1, KnowledgeScopeMountErrorV1>:
+    wiki_calls = wiki_calls + 1
+    if scope.realm.value != "team" or scope.project_id != "left" or key.id != "left": return Err(KnowledgeScopeMountErrorV1.Unavailable)
+    Ok(KnowledgeScopeMountV1(key: key, owner_id: "wiki-owner", revision: "wiki-r1", wiki_root: root))
+
+# Trusted project selection is independent of the bundle returned by trace_lookup.
+fn pin_lookup(scope: DevHubProjectScopeV1) -> Result<DevHubProjectTracePinV1, text>:
+    pin_calls = pin_calls + 1
+    var observed_scope = scope
+    if mismatch == "pin-scope": observed_scope.project_id = "other"
+    Ok(DevHubProjectTracePinV1(scope: observed_scope, repository_id: if mismatch == "empty-pin": "" else: "repo", snapshot_id: "snapshot-r1", generation_id: "graph-r1", revision_id: "code-r1"))
+
+# Structural fixture relation only. The SSpec is linked and has not run.
+fn trace_lookup(scope: DevHubProjectScopeV1, issue: DevHubIssueReadV1, wiki: DevHubWikiDocumentV1, sspec: text, pin: DevHubProjectTracePinV1) -> Result<DevHubIssueTraceBindingV1, text>:
+    trace_calls = trace_calls + 1
+    if pin.scope.project_id != scope.project_id or pin.repository_id != "repo" or pin.snapshot_id != "snapshot-r1" or pin.generation_id != "graph-r1" or pin.revision_id != "code-r1": return Err("fixture_trace_pin")
+    val selected = if mismatch == "selection": "other-spec" else: sspec
+    val repo = if mismatch == "repository": "other-repo" else: "repo"
+    val snapshot = if mismatch == "snapshot": "other-snapshot" else: "snapshot-r1"
+    val gen = if mismatch == "generation": "other-generation" else: "graph-r1"
+    val rev = if mismatch == "revision": "other-revision" else: "code-r1"
+    var selection = trace_selection_new_v1(repo, snapshot, gen, selected, TraceNodeKind.TestCase, "")
+    if mismatch == "foreign-owner": selection.worktree_or_agent_id = "other-worktree"
+    if mismatch != "unpinned": selection.pin_mode = TraceRevisionPinModeV1.PinnedSnapshot
+    selection.attempt_id = Some("planned-fixture")
+    selection.target_profile = "linux"
+    var edges: [TraceEdge] = []
+    if mismatch != "feature-edge": edges.push(TraceEdge(id: trace_edge_id("FEATURE-FIXTURE", TraceRelation.Contains, "BUG-FIXTURE"), from_id: "FEATURE-FIXTURE", relation: TraceRelation.Contains, to_id: "BUG-FIXTURE"))
+    if mismatch != "wiki-edge": edges.push(TraceEdge(id: trace_edge_id("FEATURE-FIXTURE", TraceRelation.DescribedBy, "WIKI-FIXTURE"), from_id: "FEATURE-FIXTURE", relation: TraceRelation.DescribedBy, to_id: "WIKI-FIXTURE"))
+    if mismatch != "spec-edge": edges.push(TraceEdge(id: trace_edge_id("WIKI-FIXTURE", TraceRelation.GeneratedFrom, sspec), from_id: "WIKI-FIXTURE", relation: TraceRelation.GeneratedFrom, to_id: sspec))
+    val link_names = ["bug", "wiki", "spec"]
+    for i in 0..edges.len():
+        if mismatch == "malformed-id-" + link_names[i]:
+            var changed = edges[i]
+            changed.id = "noncanonical-edge"
+            edges[i] = changed
+    for i in 0..link_names.len():
+        if mismatch == "duplicate-edge-" + link_names[i]: edges.push(edges[i])
+    if mismatch == "shadow-edge-id":
+        var foreign = edges[0]
+        foreign.from_id = "FOREIGN-FEATURE"
+        edges.push(foreign)
+    var nodes = [TraceNode(id: "BUG-FIXTURE", kind: TraceNodeKind.Bug, title: "Fixture bug"), TraceNode(id: "WIKI-FIXTURE", kind: TraceNodeKind.Document, title: "Reviewed fixture wiki"), TraceNode(id: sspec, kind: TraceNodeKind.TestCase, title: "Linked but not run")]
+    val feature = TraceNode(id: "FEATURE-FIXTURE", kind: TraceNodeKind.Feature, title: "Fixture feature")
+    if mismatch != "missing-feature": nodes.push(feature)
+    if mismatch == "duplicate-feature": nodes.push(feature)
+    val graph = TraceGraph(subject: SnapshotSubject(repository_id: repo, snapshot_id: snapshot, kind: "worktree", revision_id: rev, tree_id: "tree", object_format: "sha256"), input_manifest_id: "manifest", nodes: nodes, test_definitions: [], claims: [], edges: edges, edge_origins: [], origins: [], locators: [], diagnostics: [], generation_id: gen, complete: if mismatch == "partial-graph": TraceCompletenessV1.Incomplete else: TraceCompletenessV1.Complete)
+    var matrix = ScenarioMatrixProjectionV1(scenario_id: sspec, attempt_id: "planned-fixture", revision_id: rev, backend: "aot", target: "linux", capture_completeness: TraceCaptureCompletenessV1.NotCollected, test_outcome: "not_run", formal_status: "not_run", features: ["FEATURE-FIXTURE"], layers: [], cells: [], unique_executed_ids: [], transitions: [], page_complete: true, diagnostics: [])
+    if mismatch == "matrix-spec": matrix.scenario_id = "other-spec"
+    if mismatch == "matrix-revision": matrix.revision_id = "other-revision"
+    if mismatch == "matrix-attempt": matrix.attempt_id = "other-attempt"
+    if mismatch == "matrix-target": matrix.target = "other-target"
+    if mismatch == "matrix-feature": matrix.features = ["other-feature"]
+    if mismatch == "matrix-diagnostic": matrix.diagnostics = ["foreign evidence"]
+    if mismatch == "cell": matrix.cells.push(FeatureLayerCellV1(feature_id: "other-feature", layer_id: "other-layer", hit_status: CellHitStatusV1.Executed, modules: []))
+    var bundle = TraceEvidenceBundleV2(selection: selection, graph: graph, quals: [], coverage: [], matrices: [matrix], defects: [], diagnostics: [], stale_banner: "", page_complete: TracePageCompletenessV1.Complete, next_cursor: "", source_present: true)
+    if mismatch == "extra-matrix": bundle.matrices.push(matrix)
+    if mismatch == "defect": bundle.defects.push(TraceDefectSummaryEntryV1(bug_id: "foreign", reopened: true, recurrence_count: 1))
+    if mismatch == "diagnostic": bundle.diagnostics.push(TraceEnforceDiagnosticV1(code: "foreign", severity: "error", path: "other", entity_id: "other-spec", rule_id: "rule", message: "foreign", repair_target: "", repair_action: ""))
+    if mismatch == "qualification":
+        val count = TraceCoverageCountV1(value: 1)
+        bundle.quals.push(TraceQualification(subject_id: "other-spec", run_id: "other", results: [], structural_covered: count, structural_total: count, execution_covered: count, execution_total: count, complete: TraceCompletenessV1.Complete))
+    if mismatch == "coverage":
+        bundle.coverage.push(TraceCoverageRecordV1(level: TraceTestLevelV2.Acceptance, metric_name: "foreign", target_ratio_permille: 1000, eligible_denominator: 1, observed_numerator: 1, excluded_count: 0, exclusions: [], source_revision: rev, completeness: TraceCaptureCompletenessV2.Complete, reduced_domain_note: ""))
+    val feature_ref = if mismatch == "feature-identity": entity_ref_provisional(uid("feature", 3)) else: entity_ref_provisional(uid("feature", 2))
+    Ok(DevHubIssueTraceBindingV1(scope: scope, issue_identity: issue.row.entity, issue_snapshot_revision: issue.snapshot_revision, issue_graph_id: "BUG-FIXTURE", feature_ref: feature_ref, feature_graph_id: feature.id, wiki_owner_id: wiki.owner_id, wiki_revision: wiki.mount_revision, wiki_path: wiki.relative_path, wiki_digest: if mismatch == "digest": "wrong" else: wiki.content_sha256, wiki_graph_id: "WIKI-FIXTURE", sspec_id: sspec, bundle: bundle))
+
+fn main() -> i64:
+    val private_root = secure_temp_dir(cwd(), "devhub-issue-evidence-")
+    if private_root.is_err(): return 10
+    root = private_root.unwrap()
+    val snapshot = prepare(DbValue.Reference(entity_ref_provisional(uid("feature", 2))))
+    if snapshot.is_err(): return 11
+    var store = AuthorityStoreV1.new("team")
+    store.register_principal("alice")
+    val alice = store.create_session("alice", "alice-device", "fixture", 100, 1000).unwrap()
+    val rev = store.policy_revision
+    val scope = DevHubProjectScopeV1(realm: RealmId(value: "team"), project_id: "left", policy_revision: rev)
+    val foreign = DevHubProjectScopeV1(realm: RealmId(value: "team"), project_id: "right", policy_revision: rev)
+    val key = KnowledgeScopeKeyV1(kind: KnowledgeScopeKindV1.Project, id: "left")
+    val policy = KnowledgeScopePolicyRevisionV1(value: rev)
+    val permit = ExecutionPermitV1(permit_id: "fixture-permit", operation: devhub_project_operation_v1(DevHubProjectOperationV1.Read), resource: devhub_project_resource_v1(scope), principal: alice.principal, session_id: alice.session_id, session_generation: alice.session_generation, policy_revision: rev, expires_at_ms: 500, durability: AuditDurabilityObligation.Buffered)
+    val alias = entity_ref_settled(SettledAlias(database_namespace: NS, authority_epoch: 1, entity_kind: "bug", sequence: 1))
+    val result = devhub_issue_evidence_read_v1(store, alice, scope, permit, 200, snapshot.unwrap(), alias, key, policy, "wiki-r1", "review.md", issue_lookup, wiki_lookup, pin_lookup, trace_lookup)
+    if result.is_err():
+        print "COMPOSE=" + result.unwrap_err()
+        return 12
+    val got = result.unwrap()
+    if got.sspec_id != SPEC_ID or got.issue.row.entity != entity_ref_canonical(entity_ref_provisional(uid("bug", 1))) or got.wiki.markdown != "# Reviewed fixture wiki\n" or not got.trace_html.contains("not_run") or not got.trace_html.contains(SPEC_ID): return 13
+    if not file_create_exclusive(root + "/trace.html", got.trace_html): return 14
+    val a = issue_calls
+    val b = wiki_calls
+    val c = trace_calls
+    val p = pin_calls
+    if devhub_issue_evidence_read_v1(store, alice, foreign, permit, 200, snapshot.unwrap(), alias, key, policy, "wiki-r1", "review.md", issue_lookup, wiki_lookup, pin_lookup, trace_lookup).is_ok() or issue_calls != a or wiki_calls != b or trace_calls != c or pin_calls != p: return 15
+    if devhub_issue_evidence_read_v1(store, alice, scope, permit, 200, snapshot.unwrap(), alias, key, policy, "stale", "review.md", issue_lookup, wiki_lookup, pin_lookup, trace_lookup).is_ok() or trace_calls != c or pin_calls != p: return 16
+    for mode in ["digest", "selection", "pin-scope", "empty-pin", "repository", "snapshot", "generation", "revision", "unpinned", "foreign-owner", "partial-graph",
+            "feature-identity", "feature-edge", "missing-feature", "duplicate-feature", "wiki-edge", "spec-edge",
+            "malformed-id-bug", "malformed-id-wiki", "malformed-id-spec", "duplicate-edge-bug", "duplicate-edge-wiki", "duplicate-edge-spec", "shadow-edge-id",
+            "matrix-spec", "matrix-revision", "matrix-attempt", "matrix-target", "matrix-feature", "matrix-diagnostic",
+            "extra-matrix", "cell", "coverage", "qualification", "diagnostic", "defect"]:
+        mismatch = mode
+        val prior_trace = trace_calls
+        val refused = devhub_issue_evidence_read_v1(store, alice, scope, permit, 200, snapshot.unwrap(), alias, key, policy, "wiki-r1", "review.md", issue_lookup, wiki_lookup, pin_lookup, trace_lookup)
+        if refused.is_ok() or refused.unwrap_err() != "issue_evidence_relation_mismatch": return 17
+        if (mode == "pin-scope" or mode == "empty-pin") and trace_calls != prior_trace: return 21
+    mismatch = ""
+    val invalid_root = secure_temp_dir(root, "wrong-field-")
+    if invalid_root.is_err(): return 18
+    root = invalid_root.unwrap()
+    val invalid = prepare(DbValue.Text("FEATURE-FIXTURE"))
+    if invalid.is_err(): return 19
+    val before_pin = pin_calls
+    val before_trace = trace_calls
+    val wrong_type = devhub_issue_evidence_read_v1(store, alice, scope, permit, 200, invalid.unwrap(), alias, key, policy, "wiki-r1", "review.md", issue_lookup, wiki_lookup, pin_lookup, trace_lookup)
+    if wrong_type.is_ok() or wrong_type.unwrap_err() != "issue_evidence_missing_feature" or pin_calls != before_pin or trace_calls != before_trace: return 20
+    print "PASS actual authorized issue/wiki bytes composed with exact linked SSpec not-run Caret surface"
+    0

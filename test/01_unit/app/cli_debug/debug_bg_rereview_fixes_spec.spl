@@ -1,0 +1,127 @@
+# @req REQ-SSPEC-APP
+# Fable re-review N-P0-1 / N-P1-2 / N-P1-3 (pure pieces, written first).
+# N-P0-1: a `.spl` program is launched as `<simple> run <abs.spl> --on-assert=debug [-- args]`
+#         and an ASSERT-RECORD line in its output becomes a STOPPED target with location+operands.
+# N-P1-2: wait/observe replies carry the journal entries after --after N; the CLI prints them
+#         as `[seq stream] text` and as a JSON `output` array.
+# N-P1-3: the owner serves pings and other short ops before at most one wait per cycle.
+use std.spec.{describe, it, expect}
+use std.common.debug.contracts_v1.{debug_wire_v1}
+use std.daemon_sdk.types.{DaemonRequest}
+use app.debug_broker.ids.{QualifiedSessionId, DaemonName}
+use app.debug_broker.state.{SessionRecordV1, SessionStateV1, TargetStateV1, record_new, record_on_resume, record_on_assert_stop, record_encode, record_decode}
+use app.debug_broker.protocol_v1.{BrokerStatusV1, broker_request_v1, broker_reply_v1, reply_with_output, reply_encode, reply_decode, request_encode}
+use app.debug_broker.output_wire.{OutputEntryV1, output_wire_encode, output_wire_decode}
+use app.debug_broker.schedule.{owner_schedule_v1}
+use app.cli_debug.debug_bg_cli_v1.{debug_bg_argv_v1, debug_session_out_v1}
+use app.cli_debug.debug_broker_adapter_v1.{debug_assert_stop_v1}
+use std.common.debug.assert_record_v1.{on_assert_parse_v1}
+
+fn qid1() -> QualifiedSessionId:
+    QualifiedSessionId(daemon: DaemonName(value: "xp"), sid: "d1", incarnation: 1)
+
+fn running_rec() -> SessionRecordV1:
+    record_on_resume(record_new(qid1(), "service-v1", 1), 2)
+
+fn spool(id: text, op: text) -> DaemonRequest:
+    request_encode(broker_request_v1(id, op, "xp", "d1", 1, "", 0, 0, 250,
+        debug_wire_v1(id, "xp/d1", "control", "debug", op, "text", "")))
+
+describe "N-P0-1 .spl launch argv":
+    it "rewrites a .spl program to simple run with --on-assert=debug and a -- separator":
+        val argv = debug_bg_argv_v1("C:/w/app.spl", ["x", "y z"], "C:/bin/simple.exe", "C:/w")
+        expect(argv.join("|")).to_equal("C:/bin/simple.exe|run|C:/w/app.spl|--on-assert=debug|--|x|y z")
+    it "omits the separator when the program has no arguments":
+        val argv = debug_bg_argv_v1("/w/app.spl", [], "/bin/simple", "/w")
+        expect(argv.join("|")).to_equal("/bin/simple|run|/w/app.spl|--on-assert=debug")
+    it "makes a relative .spl path absolute against the launcher cwd":
+        val argv = debug_bg_argv_v1("sub/app.spl", [], "/bin/simple", "/w")
+        expect(argv[2]).to_equal("/w/sub/app.spl")
+    it "leaves an executable program untouched":
+        val argv = debug_bg_argv_v1("./queue", ["1"], "/bin/simple", "/w")
+        expect(argv.join("|")).to_equal("./queue|1")
+
+describe "N-P0-1 assert stop":
+    it "finds the first ASSERT-RECORD line in drained output":
+        val out = "before\nASSERT-RECORD site=__assert at app.spl:4 thread=main cond=false message=a=3 b=4\nlater\n"
+        expect(debug_assert_stop_v1(out)).to_equal("assert at app.spl:4 thread=main cond=false message=a=3 b=4")
+    it "is empty when no assert record was printed":
+        expect(debug_assert_stop_v1("assertion failed\n")).to_equal("")
+    it "an assert stop moves the target to STOPPED, bumps the stop generation and keeps the exit code":
+        val r = record_on_assert_stop(running_rec(), "assert at app.spl:4 thread=main cond=false message=m", 1, 9)
+        expect(r.target).to_equal(TargetStateV1.Stopped)
+        expect(r.stop_generation).to_equal(1)
+        expect(r.exit_code).to_equal(1)
+        val back = record_decode(record_encode(r)).unwrap()
+        expect(back.core).to_equal("assert at app.spl:4 thread=main cond=false message=m")
+    it "inspect of an assert-stopped session shows location and operands":
+        val r = record_on_assert_stop(running_rec(), "assert at app.spl:4 thread=main cond=false message=a=3 b=4", 1, 9)
+        val o = debug_session_out_v1(broker_reply_v1("q", BrokerStatusV1.Ok, "", Some(r), 2, 9, ""), false)
+        expect(o.lines[0].starts_with("STOPPED xp/d1  stop=1")).to_equal(true)
+        expect(o.lines.join("\n").contains("Assert: at app.spl:4  cond=false  message=a=3 b=4")).to_equal(true)
+        expect(o.lines[o.lines.len() - 1]).to_equal("Next: simple debug inspect xp/d1")
+    it "json carries the stop location and operands":
+        val r = record_on_assert_stop(running_rec(), "assert at app.spl:4 thread=main cond=false message=m", 1, 9)
+        val o = debug_session_out_v1(broker_reply_v1("q", BrokerStatusV1.Ok, "", Some(r), 2, 9, ""), true)
+        expect(o.lines.len()).to_equal(1)
+        expect(o.lines[0].contains("\"location\":\"app.spl:4\"")).to_equal(true)
+        expect(o.lines[0].contains("\"operands\":[\"false\",\"m\"]")).to_equal(true)
+
+describe "N-P1-2 journal entries on wait":
+    it "the output wire codec round-trips seq, stream and multi-line text":
+        val es = [OutputEntryV1(seq: 1, stream: "stdout", text: "hello world\nline 2"), OutputEntryV1(seq: 2, stream: "stderr", text: "")]
+        val back = output_wire_decode(output_wire_encode(es))
+        expect(back.len()).to_equal(2)
+        expect(back[0].seq).to_equal(1)
+        expect(back[0].text).to_equal("hello world\nline 2")
+        expect(back[1].stream).to_equal("stderr")
+    it "a reply carries its output through the spool encoding":
+        val es = [OutputEntryV1(seq: 3, stream: "stdout", text: "hi")]
+        val r = reply_with_output(broker_reply_v1("q", BrokerStatusV1.Ok, "", Some(running_rec()), 3, 9, ""), output_wire_encode(es))
+        val back = reply_decode(reply_encode(r)).unwrap()
+        expect(output_wire_decode(back.output)[0].text).to_equal("hi")
+    it "wait prints the entries as [seq stream] text lines before Next":
+        val es = [OutputEntryV1(seq: 1, stream: "stdout", text: "hello\n"), OutputEntryV1(seq: 2, stream: "stderr", text: "oops\n")]
+        val r = reply_with_output(broker_reply_v1("q", BrokerStatusV1.Ok, "", Some(running_rec()), 2, 9, "simple debug wait xp/d1 --after 2 --timeout 5s"), output_wire_encode(es))
+        val o = debug_session_out_v1(r, false)
+        expect(o.lines[1]).to_equal("[1 stdout] hello")
+        expect(o.lines[2]).to_equal("[2 stderr] oops")
+        expect(o.lines[3]).to_equal("Next: simple debug wait xp/d1 --after 2 --timeout 5s")
+    it "--json returns the entries as an array inside the one object":
+        val es = [OutputEntryV1(seq: 1, stream: "stdout", text: "hello\n")]
+        val r = reply_with_output(broker_reply_v1("q", BrokerStatusV1.Ok, "", Some(running_rec()), 1, 9, ""), output_wire_encode(es))
+        val o = debug_session_out_v1(r, true)
+        expect(o.lines.len()).to_equal(1)
+        expect(o.lines[0].contains("\"output\":[\{\"seq\":1,\"stream\":\"stdout\",\"text\":\"hello\\n\"\}]")).to_equal(true)
+        expect(o.lines[0].ends_with("}")).to_equal(true)
+
+describe "N-P1-3 owner scheduling":
+    it "serves pings and short ops before waits and defers all but one wait":
+        val picked = owner_schedule_v1([spool("w1", "wait"), spool("w2", "wait"), spool("p1", "ping"), spool("l1", "launch")])
+        var ids: [text] = []
+        for d in picked:
+            ids.push(d.id)
+        expect(ids.join(",")).to_equal("p1,l1,w1")
+    it "serves the OLDEST wait first, not the first-listed one (no starvation)":
+        val old = spool("w-old", "wait")
+        val young = spool("w-new", "wait")
+        val picked = owner_schedule_v1([
+            DaemonRequest(id: young.id, kind: young.kind, timestamp: 200, fields: young.fields),
+            DaemonRequest(id: old.id, kind: old.kind, timestamp: 100, fields: old.fields)])
+        expect(picked.len()).to_equal(1)
+        expect(picked[0].id).to_equal("w-old")
+    it "keeps arrival order when there is no wait":
+        val picked = owner_schedule_v1([spool("o1", "observe"), spool("p1", "ping")])
+        expect(picked.len()).to_equal(2)
+        expect(picked[0].id).to_equal("o1")
+
+fn parsed_rest(args: [text]) -> text:
+    match on_assert_parse_v1(args):
+        case Ok(p): p.mode + "|" + p.rest.join(" ")
+        case Err(e): "err:" + e
+
+describe "N-P0-1 --on-assert position":
+    it "accepts --on-assert=debug before or after the program path":
+        expect(parsed_rest(["run", "--on-assert=debug", "/a/app.spl"])).to_equal("debug|run /a/app.spl")
+        expect(parsed_rest(["run", "/a/app.spl", "--on-assert=debug"])).to_equal("debug|run /a/app.spl")
+        expect(parsed_rest(["run", "/a/app.spl", "--", "--on-assert=debug"])).to_equal("abort|run /a/app.spl -- --on-assert=debug")

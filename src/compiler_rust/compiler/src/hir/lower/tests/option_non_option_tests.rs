@@ -537,3 +537,92 @@ fn spl_pat_001_location_names_defining_module_not_importer_file() {
         );
     }
 }
+
+#[test]
+fn hir_rejects_unguarded_option_assign_to_non_optional_named_or_trait() {
+    let cases = [
+        (
+            "struct local",
+            "struct Item:\n    v: i64\nfn f(opt: Item?) -> i64:\n    var slot = Item(v: 1)\n    slot = opt\n    slot.v\n",
+        ),
+        (
+            "struct field",
+            "struct Item:\n    v: i64\nclass Holder:\n    slot: Item\n    me put(opt: Item?):\n        self.slot = opt\n",
+        ),
+        (
+            "enum local",
+            "enum Kind:\n    A\n    B\nfn f(opt: Kind?) -> i64:\n    var slot = Kind.A\n    slot = opt\n    0\n",
+        ),
+        (
+            "trait local",
+            "trait Tag:\n    fn tag() -> i64\nclass Impl:\n    n: i64\n    fn tag() -> i64:\n        self.n\nfn f(opt: Tag?) -> i64:\n    var slot: Tag = Impl(n: 1)\n    slot = opt\n    slot.tag()\n",
+        ),
+        (
+            "trait field from trait optional",
+            "trait Tag:\n    fn tag() -> i64\nclass Impl:\n    n: i64\n    fn tag() -> i64:\n        self.n\nclass Box:\n    slot: Tag\n    me put(opt: Tag?):\n        self.slot = opt\n",
+        ),
+        (
+            "trait field from struct optional",
+            "trait Tag:\n    fn tag() -> i64\nclass Impl:\n    n: i64\n    fn tag() -> i64:\n        self.n\nclass Box:\n    slot: Tag\n    me put(opt: Impl?):\n        self.slot = opt\n",
+        ),
+    ];
+    for (label, src) in cases {
+        let msg = lower_err(src);
+        assert!(
+            msg.contains("E-OPTION-UNGUARDED-ASSIGN") && msg.contains(crate::hir::LOWERING_TYPE_ERROR_TAG),
+            "{label}: expected E1003 E-OPTION-UNGUARDED-ASSIGN, got: {msg}"
+        );
+    }
+}
+
+#[test]
+fn hir_accepts_guarded_and_optional_target_option_assignments() {
+    let cases = [
+        (
+            "early return is_none struct",
+            "struct Item:\n    v: i64\nfn f(opt: Item?) -> i64:\n    var slot = Item(v: 1)\n    if opt.is_none():\n        return 0\n    slot = opt\n    slot.v\n",
+        ),
+        (
+            "early return eq nil struct",
+            "struct Item:\n    v: i64\nfn f(opt: Item?) -> i64:\n    var slot = Item(v: 1)\n    if opt == nil:\n        return 0\n    slot = opt\n    slot.v\n",
+        ),
+        (
+            "early return not exists enum",
+            "enum Kind:\n    A\n    B\nfn f(opt: Kind?) -> i64:\n    var slot = Kind.A\n    if not opt.?:\n        return 0\n    slot = opt\n    1\n",
+        ),
+        (
+            "early return is_none trait",
+            "trait Tag:\n    fn tag() -> i64\nclass Impl:\n    n: i64\n    fn tag() -> i64:\n        self.n\nclass Box:\n    slot: Tag\n    me put(opt: Tag?) -> i64:\n        if opt.is_none():\n            return 0\n        self.slot = opt\n        self.slot.tag()\n",
+        ),
+        (
+            "positive ne nil then branch",
+            "struct Item:\n    v: i64\nfn f(opt: Item?) -> i64:\n    var slot = Item(v: 1)\n    if opt != nil:\n        slot = opt\n    slot.v\n",
+        ),
+        (
+            "positive is_some then branch",
+            "trait Tag:\n    fn tag() -> i64\nclass Impl:\n    n: i64\n    fn tag() -> i64:\n        self.n\nfn f(opt: Tag?) -> i64:\n    var slot: Tag = Impl(n: 1)\n    if opt.is_some():\n        slot = opt\n    slot.tag()\n",
+        ),
+        (
+            "negative is_none else branch",
+            "struct Item:\n    v: i64\nfn f(opt: Item?) -> i64:\n    var slot = Item(v: 1)\n    if opt.is_none():\n        return 0\n    else:\n        slot = opt\n    slot.v\n",
+        ),
+        (
+            "optional target slot",
+            "struct Item:\n    v: i64\nclass Box:\n    slot: Item?\n    me put(opt: Item?):\n        self.slot = opt\n",
+        ),
+        (
+            "explicit unwrap",
+            "struct Item:\n    v: i64\nfn f(opt: Item?) -> i64:\n    var slot = Item(v: 1)\n    slot = opt.unwrap()\n    slot.v\n",
+        ),
+        (
+            "if val binding",
+            "struct Item:\n    v: i64\nfn f(opt: Item?) -> i64:\n    var slot = Item(v: 1)\n    if val v = opt:\n        slot = v\n    slot.v\n",
+        ),
+    ];
+    for (label, src) in cases {
+        parse_and_lower(src).unwrap_or_else(|e| panic!("{label}: expected HIR pass, got: {e}"));
+    }
+    let mutable_var_src = "struct Item:\n    v: i64\nfn f(init: Item?) -> i64:\n    var opt = init\n    var slot = Item(v: 1)\n    slot = opt\n    slot.v\n";
+    super::parse_and_lower_lenient(mutable_var_src)
+        .unwrap_or_else(|e| panic!("mutable var optional source: expected lenient HIR pass, got: {e}"));
+}

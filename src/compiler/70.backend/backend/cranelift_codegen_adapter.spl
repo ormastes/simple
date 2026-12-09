@@ -1840,14 +1840,14 @@ fn cl_translate_binop(ctx: i64, cl_module: i64, op: MirBinOp, left_value: i64, r
         case Mul:
             if is_float: cranelift_fmul(ctx, a, b) else: cranelift_imul(ctx, a, b)
         case Div:
-            if is_float: cranelift_fdiv(ctx, a, b) elif is_unsigned: cranelift_udiv(ctx, a, b) else: cranelift_sdiv(ctx, a, b)
+            if is_float: cranelift_fdiv(ctx, a, b) elif is_unsigned: cranelift_udiv(ctx, a, b) else: cl_translate_signed_div_or_rem(ctx, a, b, result_type, false)
         case Rem:
             if is_float:
                 cl_translate_float_binary_import(ctx, cl_module, "fmod", a, b, float_type)
             elif is_unsigned:
                 cranelift_urem(ctx, a, b)
             else:
-                cranelift_srem(ctx, a, b)
+                cl_translate_signed_div_or_rem(ctx, a, b, result_type, true)
         case Pow:
             if is_float:
                 cl_translate_float_binary_import(ctx, cl_module, "rt_math_pow", a, b, float_type)
@@ -1902,6 +1902,33 @@ fn cl_translate_binop(ctx: i64, cl_module: i64, op: MirBinOp, left_value: i64, r
             # corrupted operator value of the function being lowered.
             cl_module_codegen_error(cl_module, "E-BACKEND-CRANELIFT-BINOP: in {func.name}: unsupported binary operation")
             cranelift_iconst(ctx, CL_TYPE_I64, 0)
+
+fn cl_translate_signed_div_or_rem(ctx: i64, a: i64, b: i64, result_type: MirType, is_rem: bool) -> i64:
+    """Lower signed Div/Rem with an INT_MIN / -1 wrap guard matching seed core.rs.
+
+    Hardware x86 idiv raises #DE (SIGFPE) on INT64_MIN / -1 and INT64_MIN % -1,
+    whereas the interpreter wraps Div to INT64_MIN and yields 0 for Rem. Branch
+    on b == -1 so the -1 path computes two's-complement negation (div) or 0
+    (rem) without executing sdiv/srem on -1."""
+    val zero = cranelift_iconst(ctx, CL_TYPE_I64, 0)
+    val neg_one = cranelift_iconst(ctx, CL_TYPE_I64, -1)
+    val is_neg_one = cranelift_icmp(ctx, CL_CMP_EQ, b, neg_one)
+    val result_slot = cranelift_stack_slot(ctx, 8, 8)
+    val result_addr = cranelift_stack_addr(ctx, result_slot, 0)
+    val neg_one_block = cranelift_create_block(ctx)
+    val normal_block = cranelift_create_block(ctx)
+    val done_block = cranelift_create_block(ctx)
+    cranelift_brif(ctx, is_neg_one, neg_one_block, normal_block)
+    cranelift_switch_to_block(ctx, neg_one_block)
+    val neg_one_val = if is_rem: zero else: cl_normalize_cast_integer(ctx, cranelift_isub(ctx, zero, a), result_type)
+    cranelift_store(ctx, neg_one_val, result_addr, 0)
+    cranelift_jump(ctx, done_block)
+    cranelift_switch_to_block(ctx, normal_block)
+    val normal_val = if is_rem: cranelift_srem(ctx, a, b) else: cranelift_sdiv(ctx, a, b)
+    cranelift_store(ctx, normal_val, result_addr, 0)
+    cranelift_jump(ctx, done_block)
+    cranelift_switch_to_block(ctx, done_block)
+    cranelift_load(ctx, CL_TYPE_I64, result_addr, 0)
 
 fn cl_mask_shift_count(ctx: i64, count: i64, result_type: MirType) -> i64:
     # SSA uses I64 even for narrow destinations, so the hardware's implicit

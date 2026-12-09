@@ -8,7 +8,8 @@ name: Platform-Wide Tools & MCP RC
 #   - serial_mcp, sj, cmm_lsp, t32_mcp, t32_lsp_mcp, t32_cli (extended tools)
 #   - caret, caret_suite, cs, devhub (Wave 1 priority suite via --tools caret_devhub; devhub via --tools devhub)
 #   - caret_suite (caret_suite, cs)
-#   - caret_suite_full (caret, caret_suite, cs, smux, ide, editor, svim, devhub, spm + ide_libs static archives)
+#   - caret_suite_full (caret, caret_suite, cs, smux, ide, editor, svim, devhub, spm, simple_browser + ide_libs static archives)
+#   - simple_browser (headless Simple Browser CLI; in all and caret_suite_full, or alone via --tools simple_browser)
 #   - ide_libs (libsimple_editor, libsimple_gui, libsimple_skia, libsimple_tooling_kernel, libsimple_smux)
 #
 # Platform tier policy (config/ci_platform_tiers.sdn):
@@ -39,7 +40,7 @@ on:
         type: string
         default: all
       tools:
-        description: "Tool set: all, core (incl. spm), mcp, caret, devhub, caret_devhub (caret, caret_suite, cs, devhub), caret_suite (caret_suite, cs), caret_suite_full, ide_libs, or comma-separated tool names"
+        description: "Tool set: all, core (incl. spm), mcp, caret, devhub, caret_devhub (caret, caret_suite, cs, devhub), caret_suite (caret_suite, cs), caret_suite_full, ide_libs, or comma-separated tool names (e.g. simple_browser)"
         type: string
         default: all
       tools_per_job:
@@ -129,8 +130,8 @@ jobs:
         run: |
           set -euo pipefail
           tags=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName \
-            --jq '[.[].tagName | select(test("^(rc-[0-9]+\\.[0-9]+\\.[0-9]+-rc\\.[0-9]+|compiler-v[0-9]+\\.[0-9]+\\.[0-9]+(-rc\\.[0-9]+)?)$"))]' \
-            | python3 -c 'import json, re, sys; xs=json.load(sys.stdin); key=lambda t: (lambda m: (int(m.group(1)), int(m.group(2)), int(m.group(3)), 0 if m.group(4) else 1, int(m.group(4) or 0)))(re.search(r"(\d+)\.(\d+)\.(\d+)(?:-rc\.(\d+))?$", t)); xs.sort(key=key, reverse=True); print("\n".join(xs))')
+            --jq '.[].tagName | select(test("^(rc-[0-9]+\\.[0-9]+\\.[0-9]+-rc\\.[0-9]+|compiler-v[0-9]+\\.[0-9]+\\.[0-9]+(-rc\\.[0-9]+)?)$"))' \
+            | sh scripts/release/fetch-gh-tools-rc.shs --rank-compiler-producers)
 
           SIMPLE_RC_TAG="$INPUT_SIMPLE_RC_TAG"
           if [ -z "$SIMPLE_RC_TAG" ]; then
@@ -152,6 +153,8 @@ jobs:
             TARGET_COMMIT=$(git rev-parse HEAD)
           fi
           printf '%s\n' "$TARGET_COMMIT" | grep -Eq '^[0-9a-f]{40}$'
+          # Keep matrix formatting at the workflow revision. The target owns its tool catalog.
+          . ./scripts/release/platform-tool-shards.shs
           git checkout --detach "$TARGET_COMMIT"
           sh scripts/release/cross-compile-platform-tools.shs --selftest
           sh scripts/release/platform-wide-tools-manifest.shs --selftest
@@ -216,11 +219,12 @@ jobs:
           DARWIN_LIST=""
           FILTERED_LIST=""
           WIN_MSVC="false"
+          tools_plan=""
           for p in $(printf '%s' "$PLATFORMS_CSV" | tr ',' ' '); do
             [ "$p" = "simpleos-x86_64" ] && continue
-            sh scripts/release/cross-compile-platform-tools.shs \
+            tools_plan=$(sh scripts/release/cross-compile-platform-tools.shs \
               --platform "$p" --compiler /bin/true --out "/tmp/dry-tools-$p" \
-              --tools "$INPUT_TOOLS" --variant "$INPUT_VARIANT" --dry-run > /tmp/dry-tools-plan.txt
+              --tools "$INPUT_TOOLS" --variant "$INPUT_VARIANT" --dry-run)
             FILTERED_LIST="${FILTERED_LIST:+$FILTERED_LIST,}$p"
             case "$p" in
               darwin-arm64|darwin-x86_64) DARWIN_LIST="${DARWIN_LIST:+$DARWIN_LIST,}$p" ;;
@@ -230,28 +234,8 @@ jobs:
           done
           PLATFORMS_CSV="$FILTERED_LIST"
 
-          # One job cannot build the whole tool list inside the 340-minute cap,
-          # so the resolved list (the same for every platform) is cut into
-          # shards of INPUT_TOOLS_PER_JOB tools; each (platform, shard) is one
-          # job and `publish` merges the shard receipts per platform. `cs` stays
-          # with `caret_suite` because the script alias-copies one from the other.
-          TOOLS_CSV=$(sed -n 's/^TOOLS=//p' /tmp/dry-tools-plan.txt | tail -n 1)
-          [ -n "$TOOLS_CSV" ] || { echo "no tools resolved for --tools '$INPUT_TOOLS'" >&2; exit 1; }
-          SHARDS_JSON=$(python3 - "$TOOLS_CSV" "$INPUT_TOOLS_PER_JOB" <<'PY'
-          import json, sys
-          tools = [t for t in sys.argv[1].split(",") if t]
-          per_job = int(sys.argv[2])
-          shards, cur = [], []
-          for t in tools:
-              if len(cur) >= per_job and not (t == "cs" and cur[-1] == "caret_suite"):
-                  shards.append(cur)
-                  cur = []
-              cur.append(t)
-          if cur:
-              shards.append(cur)
-          print(json.dumps([{"id": str(i + 1), "tools": ",".join(s)} for i, s in enumerate(shards)]))
-          PY
-          )
+          TOOLS_CSV=$(printf '%s\n' "$tools_plan" | sed -n 's/^TOOLS=//p')
+          SHARDS_JSON=$(tool_shards_json "$TOOLS_CSV" "$INPUT_TOOLS_PER_JOB")
           for _lane in "linux:$LINUX_TAG" "darwin:$DARWIN_TAG" "windows-msvc:$WIN_MSVC_TAG"; do
             case "${_lane#*:}" in
               "$SIMPLE_RC_TAG") ;;
@@ -260,8 +244,8 @@ jobs:
             esac
           done
 
-          CROSS_JSON=$(python3 -c 'import json, sys; s=sys.argv[1]; print(json.dumps([x.strip() for x in s.split(",") if x.strip()]))' "$CROSS_LIST")
-          DARWIN_JSON=$(python3 -c 'import json, sys; s=sys.argv[1]; print(json.dumps([x.strip() for x in s.split(",") if x.strip()]))' "$DARWIN_LIST")
+          CROSS_JSON=$(platform_list_json "$CROSS_LIST")
+          DARWIN_JSON=$(platform_list_json "$DARWIN_LIST")
 
           echo "simple_rc_tag=$SIMPLE_RC_TAG" >> "$GITHUB_OUTPUT"
           echo "target_commit=$TARGET_COMMIT" >> "$GITHUB_OUTPUT"
@@ -819,6 +803,16 @@ jobs:
         with:
           ref: ${{ needs.resolve.outputs.target_commit }}
           persist-credentials: false
+      # The selected target may predate the matrix decoder; wire parsing is
+      # owned by the exact workflow revision, independently of target code.
+      - name: Checkout workflow-owned shard decoder
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: build/platform-tools/workflow-owner
+          sparse-checkout: scripts/release/platform-tool-shards.shs
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - name: Download platform tools artifacts
         uses: actions/download-artifact@v7
         with:
@@ -836,9 +830,8 @@ jobs:
           set -euo pipefail
           src=build/platform-tools/shards
           mkdir -p build/platform-tools/in
-          printf '%s' "$TOOL_SHARDS_JSON" \
-            | python3 -c 'import json, sys; [print(s["id"], s["tools"]) for s in json.load(sys.stdin)]' \
-            > build/platform-tools/shards.txt
+          . ./build/platform-tools/workflow-owner/scripts/release/platform-tool-shards.shs
+          printf '%s' "$TOOL_SHARDS_JSON" | platform_shard_rows > build/platform-tools/shards.txt
           [ -s build/platform-tools/shards.txt ]
           field() { sed -n "s/^$2: //p" "$1" | tail -1; }
           for platform in $(printf '%s' "$PLATFORMS_CSV" | tr ',' ' '); do

@@ -25,14 +25,77 @@ struct DiagnosticPublishVersion:
     path: text
     version: i64
 
+# Last text a path's build-problem markers were mapped onto (see note_edit).
+struct DiagnosticEditText:
+    path: text
+    content: text
+
 class DiagnosticStore:
     diagnostics: [EditorDiagnostic]
     publish_versions: [DiagnosticPublishVersion]
+    edit_texts: [DiagnosticEditText]
 
 impl DiagnosticStore:
 
     static fn new() -> DiagnosticStore:
-        DiagnosticStore(diagnostics: [], publish_versions: [])
+        DiagnosticStore(diagnostics: [], publish_versions: [], edit_texts: [])
+
+    # Record the text the path's build problems refer to (what the build
+    # compiled); later note_edit calls shift the markers from it.
+    me track_build_text(path: text, content: text):
+        me.edit_texts = _diag_edit_texts_with(me.edit_texts, path, content)
+
+    # The ONE edit notification, called from the editor's edit hook after
+    # every buffer change with the buffer's full new text. Live (LSP/lint)
+    # diagnostics are dropped (republished after the change); build problems
+    # are shifted from the last known text to `content` (line/col, columns in
+    # code points). A build problem whose whole line was deleted is DROPPED —
+    # its text is gone, so a jump would land on unrelated code. One whose
+    # characters were replaced but whose line survives moves to the start of
+    # the edit. Without a tracked text (no build loaded) nothing is shifted.
+    me note_edit(path: text, content: text):
+        me.clear_live_diagnostics(path)
+        var old = ""
+        var known = false
+        for t in me.edit_texts:
+            if t.path == path:
+                old = t.content
+                known = true
+        if not known or old == content:
+            return
+        var has_markers = false
+        for d in me.diagnostics:
+            if d.path == path and d.source == "build":
+                has_markers = true
+        if not has_markers:
+            # Nothing left to shift: stop holding the path's text.
+            var rest: [DiagnosticEditText] = []
+            for t in me.edit_texts:
+                if t.path != path:
+                    rest.push(t)
+            me.edit_texts = rest
+            return
+        val diff = _diag_line_diff(old.split("\n"), content.split("\n"))
+        var next: [EditorDiagnostic] = []
+        for d in me.diagnostics:
+            if d.path == path and d.source == "build":
+                val start = _diag_shift_position(diff, d.line, d.col)
+                if start.kept:
+                    var moved = d
+                    moved.line = start.line
+                    moved.col = start.col
+                    val end = _diag_shift_position(diff, d.end_line, d.end_col)
+                    if end.kept and (end.line > start.line or (end.line == start.line and end.col >= start.col)):
+                        moved.end_line = end.line
+                        moved.end_col = end.col
+                    else:
+                        moved.end_line = start.line
+                        moved.end_col = start.col
+                    next.push(moved)
+            else:
+                next.push(d)
+        me.diagnostics = next
+        me.edit_texts = _diag_edit_texts_with(me.edit_texts, path, content)
 
     # Replace the path's live (LSP / lint) diagnostics; build problems and
     # editor-owned sources stay (see _diag_replace_where).
@@ -123,6 +186,173 @@ fn _diag_replace_where(current: [EditorDiagnostic], path: text, source: text, di
         new_list.push(d)
     new_list
 
+fn _diag_edit_texts_with(texts: [DiagnosticEditText], path: text, content: text) -> [DiagnosticEditText]:
+    var next: [DiagnosticEditText] = []
+    for t in texts:
+        if t.path != path:
+            next.push(t)
+    next.push(DiagnosticEditText(path: path, content: content))
+    next
+
+# Line alignment between two texts: old_to_new[i] is the new line index of
+# old line i when the line survived unchanged, else -1. Unchanged prefix and
+# suffix lines are matched directly; the lines between are aligned by a
+# line-level LCS, so an edit touching several far-apart places (one
+# notification covering line 1 and line 100) leaves untouched lines between
+# them on their own text.
+struct DiagLineDiff:
+    old_lines: [text]
+    new_lines: [text]
+    old_to_new: [i64]
+
+struct DiagShiftedPos:
+    kept: bool
+    line: i64
+    col: i64
+
+# Above this many LCS cells (region old lines x new lines) the middle is
+# aligned greedily in order instead (first identical line at or after the
+# previous match) — bounded cost for huge rewrites, still never maps a line
+# onto different text.
+val DIAG_LCS_MAX_CELLS = 250000
+
+fn _diag_line_diff(old_lines: [text], new_lines: [text]) -> DiagLineDiff:
+    val n_old = old_lines.len()
+    val n_new = new_lines.len()
+    var map: [i64] = []
+    var i = 0
+    while i < n_old:
+        map.push(-1)
+        i = i + 1
+    var p = 0
+    while p < n_old and p < n_new and old_lines[p] == new_lines[p]:
+        map[p] = p
+        p = p + 1
+    var s = 0
+    while s < n_old - p and s < n_new - p and old_lines[n_old - 1 - s] == new_lines[n_new - 1 - s]:
+        map[n_old - 1 - s] = n_new - 1 - s
+        s = s + 1
+    val n = n_old - p - s
+    val m = n_new - p - s
+    if n > 0 and m > 0:
+        if n * m <= DIAG_LCS_MAX_CELLS:
+            map = _diag_lcs_align(old_lines, new_lines, p, n, m, map)
+        else:
+            var j = 0
+            var k = 0
+            while k < n:
+                var t = j
+                while t < m and old_lines[p + k] != new_lines[p + t]:
+                    t = t + 1
+                if t < m:
+                    map[p + k] = p + t
+                    j = t + 1
+                k = k + 1
+    DiagLineDiff(old_lines: old_lines, new_lines: new_lines, old_to_new: map)
+
+# LCS over old[p, p+n) x new[p, p+m); table[a*(m+1)+b] = LCS of the suffixes.
+fn _diag_lcs_align(old_lines: [text], new_lines: [text], p: i64, n: i64, m: i64, base: [i64]) -> [i64]:
+    var map = base
+    val w = m + 1
+    var table: [i64] = []
+    var c = 0
+    while c < (n + 1) * w:
+        table.push(0)
+        c = c + 1
+    var a = n - 1
+    while a >= 0:
+        var b = m - 1
+        while b >= 0:
+            if old_lines[p + a] == new_lines[p + b]:
+                table[a * w + b] = table[(a + 1) * w + b + 1] + 1
+            else:
+                val down = table[(a + 1) * w + b]
+                val right = table[a * w + b + 1]
+                table[a * w + b] = if down >= right then down else right
+            b = b - 1
+        a = a - 1
+    var x = 0
+    var y = 0
+    while x < n and y < m:
+        if old_lines[p + x] == new_lines[p + y]:
+            map[p + x] = p + y
+            x = x + 1
+            y = y + 1
+        elif table[(x + 1) * w + y] >= table[x * w + y + 1]:
+            x = x + 1
+        else:
+            y = y + 1
+    map
+
+fn _diag_region_chars(lines: [text], from: i64, to: i64) -> [char]:
+    var out: [char] = []
+    var k = from
+    while k < to:
+        if k > from:
+            out.push('\n')
+        for c in lines[k].chars():
+            out.push(c)
+        k = k + 1
+    out
+
+# Map a 0-based (line, col) of the old text onto the new text. A line that
+# survived unchanged keeps its column on its new line. A changed line is
+# mapped inside its hunk (the unmatched old/new lines between the nearest
+# surviving lines): code points before/after the edit are matched, so a
+# same-line insert before the column moves the column and a line split moves
+# the marker to the new line.
+fn _diag_shift_position(diff: DiagLineDiff, line: i64, col: i64) -> DiagShiftedPos:
+    val n_old = diff.old_lines.len()
+    val n_new = diff.new_lines.len()
+    if line >= n_old:
+        return DiagShiftedPos(kept: true, line: line + n_new - n_old, col: col)
+    if diff.old_to_new[line] >= 0:
+        return DiagShiftedPos(kept: true, line: diff.old_to_new[line], col: col)
+    var old_from = line
+    while old_from > 0 and diff.old_to_new[old_from - 1] < 0:
+        old_from = old_from - 1
+    val new_from = if old_from > 0 then diff.old_to_new[old_from - 1] + 1 else 0
+    var old_to = line + 1
+    while old_to < n_old and diff.old_to_new[old_to] < 0:
+        old_to = old_to + 1
+    val new_to = if old_to < n_old then diff.old_to_new[old_to] else n_new
+    # Every old line of the hunk was removed.
+    if new_to <= new_from:
+        return DiagShiftedPos(kept: false, line: line, col: col)
+    val oc = _diag_region_chars(diff.old_lines, old_from, old_to)
+    val nc = _diag_region_chars(diff.new_lines, new_from, new_to)
+    var p = 0
+    while p < oc.len() and p < nc.len() and oc[p] == nc[p]:
+        p = p + 1
+    var s = 0
+    while s < oc.len() - p and s < nc.len() - p and oc[oc.len() - 1 - s] == nc[nc.len() - 1 - s]:
+        s = s + 1
+    var line_start = 0
+    var k = old_from
+    while k < line:
+        line_start = line_start + diff.old_lines[k].len() + 1
+        k = k + 1
+    val line_end = line_start + diff.old_lines[line].len()
+    val o = line_start + col
+    var no = o
+    if o < p:
+        no = o
+    elif o >= oc.len() - s:
+        no = o + nc.len() - oc.len()
+    else:
+        # The marker's characters were replaced. Its whole line removed
+        # (and the hunk lost lines) -> drop; otherwise the start of the edit.
+        if p <= line_start and oc.len() - s >= line_end and new_to - new_from < old_to - old_from:
+            return DiagShiftedPos(kept: false, line: line, col: col)
+        no = p
+    var r = new_from
+    var rem = no
+    while r < new_to - 1 and rem > diff.new_lines[r].len():
+        rem = rem - diff.new_lines[r].len() - 1
+        r = r + 1
+    DiagShiftedPos(kept: true, line: r, col: rem)
+
+
 fn diagnostic_severity_icon(severity: text) -> text:
     if severity == "error":
         return "E"
@@ -156,7 +386,7 @@ fn diagnostics_store_with_publish(store: DiagnosticStore, params_json: text) -> 
         return store
     val diags = _diag_parse_diagnostics(params_json, path)
     val new_list = _diag_replace_where(store.diagnostics, path, "", diags)
-    DiagnosticStore(diagnostics: new_list, publish_versions: _diag_publish_versions_with(store.publish_versions, path, version))
+    DiagnosticStore(diagnostics: new_list, publish_versions: _diag_publish_versions_with(store.publish_versions, path, version), edit_texts: store.edit_texts)
 
 fn diagnostics_publish_path(params_json: text) -> text:
     val uri = _diag_extract_uri(params_json)
@@ -183,11 +413,18 @@ fn code_actions_handle_response(result_json: text) -> [EditorCodeAction]:
         ))
     actions
 
+# True when `marker` occurs at code-point offset `i` of `json`. Every JSON
+# scanner below counts in code points (`len()`, `json[a:b]`); `slice()` is a
+# BYTE slice and must not be mixed in (a non-ASCII path before "diagnostics"
+# used to shift the two units apart and drop the whole publish).
+fn _diag_at(json: text, i: i64, marker: text) -> bool:
+    json[i:i + marker.len()] == marker
+
 fn _diag_extract_uri(json: text) -> text:
     val marker = "\"uri\":"
     var i = 0
     while i < json.len():
-        if json.slice(i, json.byte_len()).starts_with(marker):
+        if _diag_at(json, i, marker):
             var j = i + marker.len()
             while j < json.len() and json[j:j + 1] == " ":
                 j = j + 1
@@ -218,7 +455,7 @@ fn _diag_find_diagnostics_array(json: text) -> i64:
     val marker = "\"diagnostics\":"
     var i = 0
     while i < json.len():
-        if json.slice(i, json.byte_len()).starts_with(marker):
+        if _diag_at(json, i, marker):
             var j = i + marker.len()
             while j < json.len() and json[j:j + 1] == " ":
                 j = j + 1
@@ -255,7 +492,7 @@ fn _diag_split_array_entries(json: text, arr_start: i64) -> [text]:
             elif ch == "{":
                 val entry_end = _diag_extract_balanced_end(json, i, "{")
                 if entry_end > i:
-                    entries.push(json.slice(i, entry_end + 1))
+                    entries.push(json[i:entry_end + 1])
                     i = entry_end
         i = i + 1
     entries
@@ -320,7 +557,7 @@ fn _diag_extract_int(json: text, field: text) -> i64:
 fn _diag_extract_optional_int(json: text, field: text, missing: i64) -> i64:
     var i = 0
     while i < json.len():
-        if json.slice(i, json.byte_len()).starts_with(field):
+        if _diag_at(json, i, field):
             var j = i + field.len()
             while j < json.len() and (json[j:j + 1] == " " or json[j:j + 1] == ":"):
                 j = j + 1
@@ -362,7 +599,7 @@ fn _diag_publish_versions_with(versions: [DiagnosticPublishVersion], path: text,
 fn _diag_extract_string(json: text, field: text) -> text:
     var i = 0
     while i < json.len():
-        if json.slice(i, json.byte_len()).starts_with(field):
+        if _diag_at(json, i, field):
             var j = i + field.len()
             while j < json.len() and (json[j:j + 1] == " " or json[j:j + 1] == ":"):
                 j = j + 1
@@ -391,7 +628,7 @@ fn _diag_extract_string(json: text, field: text) -> text:
 fn _diag_extract_value_for_field(json: text, field: text) -> text:
     var i = 0
     while i < json.len():
-        if json.slice(i, json.byte_len()).starts_with(field):
+        if _diag_at(json, i, field):
             var j = i + field.len()
             while j < json.len() and (json[j:j + 1] == " " or json[j:j + 1] == ":"):
                 j = j + 1
@@ -434,9 +671,9 @@ fn _diag_extract_balanced(json: text, start: i64, open_ch: text) -> text:
             elif ch == close_ch:
                 depth = depth - 1
                 if depth == 0:
-                    return json.slice(start, i + 1)
+                    return json[start:i + 1]
         i = i + 1
-    json.slice(start, json.byte_len())
+    json[start:json.len()]
 
 # ---------------------------------------------------------------------------
 # Build / test output -> Problems (WP-09)

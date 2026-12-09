@@ -356,3 +356,10 @@ spec to rule out binary/source skew before assuming a fix regression; (2) if it
 reproduces on a fresh build, re-run with `SIMPLE_TRACE_FIELD_GET=1` per the
 2026-09-06 repro recipe to find the current byte offsets for all three
 scenarios. Left OPEN — no change made in this lane.
+
+## Verification Update (2026-12-09 ARM64 Linux `bugs-6` @ `ad8a6ed4c56`)
+
+- Stage-3 ARM64 Linux LLVM `native-build` (`bin/simple` `f900ca27a82`) local struct (`LocalS(name: "A")`): `LLVM_BUILD_RC=0`, `ls=A`, `LLVM_RUN_RC=0`.
+- Seed JIT strict check (`env -u SIMPLE_EXECUTION_MODE -u SIMPLE_RUNTIME_MODE SIMPLE_JIT_STRICT=1 /home/yoon/dev/simple/bin/local/simple run erased_receiver.spl`): fails closed `RC=1` (`cannot infer field type while lowering read_zzq: struct 'ANY' field 'zzq'`).
+- `test/03_system/compiler/native_struct_field_access_regression_spec.spl`: **3 total, 0 passed, 3 failed** (`EXIT=1`) in this worktree because the spec invokes relative `bin/simple` (absent in worktree; `/home/yoon/dev/simple/bin/simple` is `simple-runtime` lacking `run`).
+- Remains `fix-implemented-verification-pending` pending fresh Stage-2 binary hello + `storage_projection_lowering` hang verification + `native_struct_field_access_regression_spec` green.

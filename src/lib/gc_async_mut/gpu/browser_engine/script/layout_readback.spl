@@ -1,0 +1,750 @@
+#![allow(primitive_api)] # CSSOM layout box coordinates, lengths, and transition timing scalars
+# Layout readback and CSS transition tracking for page scripts (#715).
+#
+# Computes authoritative CSS computed styles and layout geometry from
+# `simple_web_html_layout_renderer`, overlays active CSS transitions, applies
+# sticky scroll clamping and 2D transform bounding-box math, and surfaces
+# snapshots for `BrowserSession` to publish to page scripts.
+
+use std.common.web.browser_renderer_protocol.{browser_text_input_overlay_empty}
+use std.gc_async_mut.gpu.browser_engine.dom.{BeDomNode}
+use std.gc_async_mut.gpu.browser_engine.dom_accessors.{
+    be_dom_find_by_id, be_dom_get_attr
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
+    HNode, HtmlChildIndex, LayoutResult, Style,
+    empty_i32_lists, simple_web_layout_prepare_retained,
+    web_html_layout_tree
+}
+use std.gc_async_mut.gpu.browser_engine.style.animation.{
+    BrowserCssAnimationInstance
+}
+use std.gc_async_mut.gpu.browser_engine.style.transform.{
+    parse_transform, transforms_to_matrix
+}
+
+pub class CssTransitionState:
+    node_id: i64
+    property: text
+    start_time_ms: i64
+    delay_ms: i64
+    duration_ms: i64
+    timing_fn: text
+    from_num: f64
+    to_num: f64
+    unit: text
+    fired_end: bool
+
+    fn end_ms() -> i64:
+        self.start_time_ms + self.delay_ms + self.duration_ms
+
+    fn current_num(now_ms: i64) -> f64:
+        if self.duration_ms <= 0:
+            return self.to_num
+        val elapsed = now_ms - (self.start_time_ms + self.delay_ms)
+        if elapsed <= 0:
+            return self.from_num
+        if elapsed >= self.duration_ms:
+            return self.to_num
+        val raw_t = elapsed.to_f64() / self.duration_ms.to_f64()
+        val eased = _layout_eval_timing_fn(self.timing_fn, raw_t)
+        self.from_num + (self.to_num - self.from_num) * eased
+
+    fn current_css_text(now_ms: i64) -> text:
+        val v = self.current_num(now_ms)
+        layout_format_f64_clean(v) + self.unit
+
+pub class LayoutVarRule:
+    selector: text
+    property: text
+    value: text
+
+pub class LayoutElementSnapshot:
+    node_id: i64
+    doc_left: i32
+    doc_top: i32
+    box_width: i32
+    box_height: i32
+    rect_left: f64
+    rect_top: f64
+    rect_width: f64
+    rect_height: f64
+    offset_top: i32
+    offset_left: i32
+    offset_width: i32
+    offset_height: i32
+    client_width: i32
+    client_height: i32
+    width_text: text
+    height_text: text
+    opacity_text: text
+    transform_text: text
+    transform_raw: text
+    color_text: text
+    background_color_text: text
+    display_text: text
+    position_text: text
+    top_text: text
+    left_text: text
+    right_text: text
+    bottom_text: text
+    margin_top_text: text
+    margin_left_text: text
+    margin_right_text: text
+    margin_bottom_text: text
+    padding_top_text: text
+    padding_left_text: text
+    padding_right_text: text
+    padding_bottom_text: text
+    font_size_text: text
+    z_index_text: text
+    visibility_text: text
+    overflow_text: text
+    flex_direction_text: text
+    flex_grow_text: text
+    flex_shrink_text: text
+    flex_basis_text: text
+    grid_template_columns_text: text
+    grid_template_rows_text: text
+    sticky_cb_bottom: i32
+    sticky_top_px: i32
+    is_sticky: bool
+    transition_property: text
+    transition_duration_ms: i32
+    transition_delay_ms: i32
+    transition_timing_function: text
+    style_attr_base: text
+
+pub class LayoutReadbackResult:
+    snapshots: [LayoutElementSnapshot]
+    snapshot_index_by_node_id: Dict<text, i32>
+    var_rules: [LayoutVarRule]
+
+pub fn layout_format_f64_clean(v: f64) -> text:
+    if v != v:
+        return "0"
+    val rounded_i = v.round().to_i64()
+    val diff = v - rounded_i.to_f64()
+    if diff > -0.000001 and diff < 0.000001:
+        if rounded_i == 0:
+            return "0"
+        return "{rounded_i}"
+    # Round to 4 decimals and strip trailing zeros.
+    val scaled = (v * 10000.0).round().to_i64()
+    if scaled == 0:
+        return "0"
+    val neg = scaled < 0
+    val abs_s = if neg: -scaled else: scaled
+    val whole = abs_s / 10000
+    val frac = abs_s % 10000
+    var out = if neg: "-{whole}" else: "{whole}"
+    if frac == 0:
+        return out
+    var frac_str = "{frac}"
+    while frac_str.len() < 4:
+        frac_str = "0" + frac_str
+    while frac_str.ends_with("0"):
+        frac_str = frac_str.slice(0, frac_str.len() - 1)
+    out + "." + frac_str
+
+pub fn layout_format_argb_css(argb: u32) -> text:
+    val a = (argb >> 24) & 255u32
+    val r = (argb >> 16) & 255u32
+    val g = (argb >> 8) & 255u32
+    val b = argb & 255u32
+    if a == 255u32:
+        return "rgb({r}, {g}, {b})"
+    if a == 0u32:
+        return "rgba({r}, {g}, {b}, 0)"
+    "rgba({r}, {g}, {b}, {layout_format_f64_clean(a.to_f64() / 255.0)})"
+
+pub fn layout_compose_transform_2d(raw: text) -> [f64]:
+    val trimmed = raw.trim()
+    if trimmed == "" or trimmed.lower() == "none":
+        return [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+    val fns = parse_transform(trimmed)
+    if fns.len() == 0:
+        return [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+    val m = transforms_to_matrix(fns)
+    [m.get(0, 0), m.get(1, 0), m.get(0, 1), m.get(1, 1), m.get(0, 3), m.get(1, 3)]
+
+pub fn layout_format_transform_matrix(raw: text) -> text:
+    val trimmed = raw.trim()
+    if trimmed == "" or trimmed.lower() == "none":
+        return "none"
+    val fns = parse_transform(trimmed)
+    if fns.len() == 0:
+        return "none"
+    val m = layout_compose_transform_2d(trimmed)
+    val a = layout_format_f64_clean(m[0])
+    val b = layout_format_f64_clean(m[1])
+    val c = layout_format_f64_clean(m[2])
+    val d = layout_format_f64_clean(m[3])
+    val e = layout_format_f64_clean(m[4])
+    val f = layout_format_f64_clean(m[5])
+    "matrix({a}, {b}, {c}, {d}, {e}, {f})"
+
+fn _layout_transformed_rect(
+    vp_left: f64, vp_top: f64, w: f64, h: f64, transform_raw: text
+) -> [f64]:
+    val trimmed = transform_raw.trim()
+    if trimmed == "" or trimmed.lower() == "none":
+        return [vp_left, vp_top, w, h]
+    val m = layout_compose_transform_2d(trimmed)
+    val a = m[0]
+    val b = m[1]
+    val c = m[2]
+    val d = m[3]
+    val e = m[4]
+    val f = m[5]
+    val cx = vp_left + w * 0.5
+    val cy = vp_top + h * 0.5
+    val xs = [vp_left, vp_left + w, vp_left, vp_left + w]
+    val ys = [vp_top, vp_top, vp_top + h, vp_top + h]
+    var min_x = 0.0
+    var max_x = 0.0
+    var min_y = 0.0
+    var max_y = 0.0
+    var ci = 0
+    while ci < 4:
+        val dx = xs[ci] - cx
+        val dy = ys[ci] - cy
+        val px = cx + a * dx + c * dy + e
+        val py = cy + b * dx + d * dy + f
+        if ci == 0:
+            min_x = px
+            max_x = px
+            min_y = py
+            max_y = py
+        else:
+            if px < min_x: min_x = px
+            if px > max_x: max_x = px
+            if py < min_y: min_y = py
+            if py > max_y: max_y = py
+        ci = ci + 1
+    [min_x, min_y, max_x - min_x, max_y - min_y]
+
+fn _layout_parse_css_num(raw: text) -> f64?:
+    val t = raw.trim().lower()
+    if t == "" or t == "auto" or t == "none":
+        return None
+    val num_str = if t.ends_with("px"):
+        t.slice(0, t.len() - 2).trim()
+    else:
+        t
+    num_str.parse_f64()
+
+fn _layout_transition_prop_enabled(transition_property: text, prop: text) -> bool:
+    val raw = transition_property.trim().lower()
+    if raw == "" or raw == "none":
+        return false
+    if raw == "all":
+        return true
+    for part in raw.split(","):
+        if part.trim() == prop:
+            return true
+    false
+
+fn _layout_snapshot_prop_value(snap: LayoutElementSnapshot, prop: text) -> text:
+    if prop == "width": return snap.width_text
+    if prop == "height": return snap.height_text
+    if prop == "opacity": return snap.opacity_text
+    if prop == "left": return snap.left_text
+    if prop == "top": return snap.top_text
+    ""
+
+pub fn layout_detect_transitions(
+    old_snaps: [LayoutElementSnapshot],
+    new_snaps: [LayoutElementSnapshot],
+    new_idx_by_nid: Dict<text, i32>,
+    existing: [CssTransitionState],
+    now_ms: i64
+) -> [CssTransitionState]:
+    var next: [CssTransitionState] = []
+    # Keep transitions that are still running and whose element still exists
+    # without being superseded below.
+    var active_by_key: Dict<text, CssTransitionState> = {}
+    for tr in existing:
+        if not tr.fired_end and now_ms < tr.end_ms():
+            active_by_key["{tr.node_id}:{tr.property}"] = tr
+
+    val props = ["width", "height", "opacity", "left", "top"]
+    for old_s in old_snaps:
+        val new_idx = new_idx_by_nid.get("{old_s.node_id}") ?? -1
+        if new_idx < 0 or new_idx >= new_snaps.len():
+            continue
+        val new_s = new_snaps[new_idx]
+        if new_s.transition_duration_ms <= 0:
+            continue
+        for prop in props:
+            val key = "{new_s.node_id}:{prop}"
+            if not _layout_transition_prop_enabled(new_s.transition_property, prop):
+                continue
+            val old_raw = _layout_snapshot_prop_value(old_s, prop)
+            val new_raw = _layout_snapshot_prop_value(new_s, prop)
+            if val Some(new_v) = _layout_parse_css_num(new_raw):
+                val unit = if prop == "opacity": "" else: "px"
+                if val Some(cur_tr) = active_by_key.get(key):
+                    if cur_tr.to_num == new_v:
+                        continue
+                    val cur_v = cur_tr.current_num(now_ms)
+                    active_by_key[key] = CssTransitionState(
+                        node_id: new_s.node_id,
+                        property: prop,
+                        start_time_ms: now_ms,
+                        delay_ms: new_s.transition_delay_ms.to_i64(),
+                        duration_ms: new_s.transition_duration_ms.to_i64(),
+                        timing_fn: new_s.transition_timing_function,
+                        from_num: cur_v,
+                        to_num: new_v,
+                        unit: unit,
+                        fired_end: false
+                    )
+                elif val Some(old_v) = _layout_parse_css_num(old_raw):
+                    if old_v != new_v:
+                        active_by_key[key] = CssTransitionState(
+                            node_id: new_s.node_id,
+                            property: prop,
+                            start_time_ms: now_ms,
+                            delay_ms: new_s.transition_delay_ms.to_i64(),
+                            duration_ms: new_s.transition_duration_ms.to_i64(),
+                            timing_fn: new_s.transition_timing_function,
+                            from_num: old_v,
+                            to_num: new_v,
+                            unit: unit,
+                            fired_end: false
+                        )
+    for k in active_by_key.keys():
+        if val Some(tr) = active_by_key.get(k):
+            next.push(tr)
+    next
+
+fn _layout_extract_var_rules(html: text) -> [LayoutVarRule]:
+    if not html.contains("var("):
+        return []
+    var out: [LayoutVarRule] = []
+    var pos: i64 = 0
+    val hlen = html.byte_len()
+    var guard = 0
+    while pos < hlen and guard < 128:
+        guard = guard + 1
+        val rel_sp = html.substring(pos, hlen).index_of("<style")
+        if rel_sp < 0:
+            break
+        val sp = pos + rel_sp
+        val rel_gt = html.substring(sp, hlen).index_of(">")
+        if rel_gt < 0:
+            break
+        val gt = sp + rel_gt
+        val rel_close = html.substring(gt, hlen).index_of("</style")
+        if rel_close < 0:
+            break
+        val close = gt + rel_close
+        val css = html.substring(gt + 1, close)
+        var cpos: i64 = 0
+        val clen = css.byte_len()
+        var rguard = 0
+        while cpos < clen and rguard < 1024:
+            rguard = rguard + 1
+            val rel_lb = css.substring(cpos, clen).index_of("{")
+            if rel_lb < 0:
+                break
+            val lb = cpos + rel_lb
+            val rel_rb = css.substring(lb, clen).index_of("}")
+            if rel_rb < 0:
+                break
+            val rb = lb + rel_rb
+            val sel = css.substring(cpos, lb).trim()
+            val body = css.substring(lb + 1, rb)
+            if not sel.starts_with("@") and body.contains("var("):
+                for decl in body.split(";"):
+                    val col = decl.index_of(":")
+                    if col > 0:
+                        val prop = decl.substring(0, col).trim().lower()
+                        val pval = decl.substring(col + 1, decl.byte_len()).trim()
+                        if prop != "" and pval.contains("var("):
+                            out.push(LayoutVarRule(
+                                selector: sel, property: prop, value: pval
+                            ))
+            cpos = rb + 1
+        pos = close + 1
+    out
+
+fn _layout_match_trees(
+    dom_node: BeDomNode, hnode_idx: i32,
+    nodes: [HNode], child_index: HtmlChildIndex,
+    generated_start: i64, mut pairs_dom: [BeDomNode], mut pairs_hidx: [i32]
+):
+    pairs_dom.push(dom_node)
+    pairs_hidx.push(hnode_idx)
+    var dom_elems: [BeDomNode] = []
+    for c in dom_node.children:
+        if c.tag_name != "#text" and c.tag_name != "#document":
+            dom_elems.push(c)
+    var h_elems: [i32] = []
+    var hc = child_index.first_child[hnode_idx]
+    while hc >= 0:
+        if generated_start < 0 or (hc as i64) < generated_start:
+            val htag = nodes[hc].tag
+            if htag != "#text" and htag != "#root" and htag != "!doctype":
+                h_elems.push(hc)
+        hc = child_index.next_sibling[hc]
+    var di = 0
+    var hi = 0
+    while di < dom_elems.len() and hi < h_elems.len():
+        if dom_elems[di].tag_name.lower() == nodes[h_elems[hi]].tag.lower():
+            _layout_match_trees(
+                dom_elems[di], h_elems[hi], nodes, child_index,
+                generated_start, pairs_dom, pairs_hidx
+            )
+            di = di + 1
+            hi = hi + 1
+        else:
+            # Skip mismatched head/title/style wrapper nodes if present
+            if nodes[h_elems[hi]].tag == "head" or nodes[h_elems[hi]].tag == "style" or nodes[h_elems[hi]].tag == "title":
+                hi = hi + 1
+            elif dom_elems[di].tag_name == "head" or dom_elems[di].tag_name == "style" or dom_elems[di].tag_name == "title":
+                di = di + 1
+            else:
+                hi = hi + 1
+
+fn _layout_find_element_hidx(nodes: [HNode], tag_lower: text, generated_start: i64) -> i32:
+    var i: i32 = 0
+    while i < nodes.len() as i32:
+        if generated_start >= 0 and (i as i64) >= generated_start:
+            break
+        if nodes[i].tag.lower() == tag_lower:
+            return i
+        i = i + 1
+    -1
+
+fn _layout_position_name(st: Style) -> text:
+    if st.position_fixed: return "fixed"
+    if st.position_sticky: return "sticky"
+    if st.position_absolute: return "absolute"
+    if st.position_relative: return "relative"
+    "static"
+
+fn _layout_offset_parent_index(
+    hidx: i32, nodes: [HNode], styles: [Style]
+) -> i32:
+    var cur = nodes[hidx].parent as i32
+    while cur >= 0 and cur < nodes.len() as i32:
+        val tag = nodes[cur].tag
+        if tag == "body" or tag == "html" or tag == "#root":
+            return cur
+        val st = styles[cur]
+        if st.position_relative or st.position_absolute or st.position_sticky or st.position_fixed:
+            return cur
+        cur = nodes[cur].parent as i32
+    -1
+
+pub fn layout_compute_dom_readback(
+    dom: BeDomNode,
+    html: text,
+    viewport_w: i32,
+    viewport_h: i32,
+    anim_time_ms: i64,
+    anim_instances: [BrowserCssAnimationInstance],
+    active_transitions: [CssTransitionState],
+    now_ms: i64,
+    scroll_x: i32,
+    scroll_y: i32
+) -> LayoutReadbackResult:
+    val prepared = simple_web_layout_prepare_retained(
+        html, viewport_w, viewport_h, true, anim_time_ms, scroll_y,
+        browser_text_input_overlay_empty(), anim_instances, []
+    )
+    val nodes = prepared.nodes
+    val child_index = prepared.child_index
+    var styles = prepared.styles
+
+    # Match BeDomNode tree to HNode arena indices.
+    var pairs_dom: [BeDomNode] = []
+    var pairs_hidx: [i32] = []
+    val gen_start = if nodes.len() > 0: nodes[0].generated_start else: -1
+    # Find <html> and <body> in both trees.
+    var dom_html: BeDomNode? = None
+    var dom_body: BeDomNode? = None
+    var stack: [BeDomNode] = [dom]
+    while stack.len() > 0:
+        val cur = stack[stack.len() - 1]
+        val _pop = stack.pop()
+        if cur.tag_name == "html" and dom_html.is_none():
+            dom_html = Some(cur)
+        if cur.tag_name == "body" and dom_body.is_none():
+            dom_body = Some(cur)
+        var ci = cur.children.len() - 1
+        while ci >= 0:
+            stack.push(cur.children[ci])
+            ci = ci - 1
+    if val Some(dh) = dom_html:
+        val hh = _layout_find_element_hidx(nodes, "html", gen_start)
+        if hh >= 0:
+            pairs_dom.push(dh)
+            pairs_hidx.push(hh)
+    if val Some(db) = dom_body:
+        val hb = _layout_find_element_hidx(nodes, "body", gen_start)
+        if hb >= 0:
+            _layout_match_trees(db, hb, nodes, child_index, gen_start, pairs_dom, pairs_hidx)
+
+    var trans_by_nid: Dict<text, [CssTransitionState]> = {}
+    for tr in active_transitions:
+        val key = "{tr.node_id}"
+        var lst = trans_by_nid.get(key) ?? []
+        lst.push(tr)
+        trans_by_nid[key] = lst
+
+    # Apply active CSS transition interpolations to Style before layout.
+    var pi = 0
+    while pi < pairs_dom.len() and pi < pairs_hidx.len():
+        val nid = pairs_dom[pi].node_id
+        val hidx = pairs_hidx[pi]
+        if val Some(tr_list) = trans_by_nid.get("{nid}"):
+            var st = styles[hidx]
+            for tr in tr_list:
+                val cur_v = tr.current_num(now_ms)
+                if tr.property == "width":
+                    st.width_px = cur_v.round().to_i32()
+                    st.width_milli = 0
+                    st.width_zero = st.width_px == 0
+                elif tr.property == "height":
+                    st.height_px = cur_v.round().to_i32()
+                    st.height_milli = 0
+                    st.height_auto = false
+                elif tr.property == "opacity":
+                    var pct = (cur_v * 100.0).round().to_i32()
+                    if pct < 0: pct = 0
+                    if pct > 100: pct = 100
+                    st.opacity_pct = pct
+                elif tr.property == "left":
+                    st.left_px = cur_v.round().to_i32()
+                    st.left_auto = false
+                elif tr.property == "top":
+                    st.top_px = cur_v.round().to_i32()
+                    st.top_auto = false
+            styles[hidx] = st
+        pi = pi + 1
+
+    val node_count = nodes.len() as i32
+    val boxes = web_html_layout_tree(
+        nodes, styles, child_index,
+        0, 0, 0, viewport_w, viewport_w, viewport_h,
+        _layout_zero_i32_list(node_count), _layout_zero_i32_list(node_count),
+        _layout_zero_i32_list(node_count), _layout_zero_i32_list(node_count),
+        empty_i32_lists(node_count), empty_i32_lists(node_count),
+        _layout_neg_one_i32_list(node_count)
+    )
+
+    var snapshots: [LayoutElementSnapshot] = []
+    var idx_map: Dict<text, i32> = {}
+    pi = 0
+    while pi < pairs_dom.len() and pi < pairs_hidx.len():
+        val dnode = pairs_dom[pi]
+        val hidx = pairs_hidx[pi]
+        val st = styles[hidx]
+        val has_tx = st.transform_raw != "" and st.transform_raw != "none"
+        val raw_doc_left = boxes.bx[hidx]
+        val raw_doc_top = boxes.by[hidx]
+        val raw_bw = boxes.bw[hidx]
+        val raw_bh = boxes.bh[hidx]
+        val doc_left = if has_tx: raw_doc_left - st.transform_fold_dx_px else: raw_doc_left
+        val doc_top = if has_tx: raw_doc_top - st.transform_fold_dy_px else: raw_doc_top
+        val bw = if has_tx and st.size_fold_w > 0: st.size_fold_w else: raw_bw
+        val bh = if has_tx and st.size_fold_h > 0: st.size_fold_h else: raw_bh
+
+        # Offset coordinates relative to offsetParent (or root origin when body/html)
+        val op_idx = _layout_offset_parent_index(hidx, nodes, styles)
+        var offset_left = doc_left
+        var offset_top = doc_top
+        if op_idx >= 0 and not st.position_fixed:
+            val op_tag = nodes[op_idx].tag
+            if op_tag != "body" and op_tag != "html" and op_tag != "#root":
+                offset_left = doc_left - boxes.bx[op_idx] - styles[op_idx].border_l
+                offset_top = doc_top - boxes.by[op_idx] - styles[op_idx].border_t
+
+        # Sticky containing block bottom (parent bottom)
+        val parent_idx = nodes[hidx].parent as i32
+        val sticky_cb_bottom = if parent_idx >= 0 and parent_idx < boxes.by.len() as i32:
+            boxes.by[parent_idx] + boxes.bh[parent_idx]
+        else:
+            viewport_h
+        val is_sticky = st.position_sticky and not st.top_auto
+        var vp_top = doc_top - scroll_y
+        if is_sticky:
+            if vp_top < st.top_px:
+                val max_top = sticky_cb_bottom - bh - scroll_y
+                vp_top = if st.top_px < max_top: st.top_px else: max_top
+        val vp_left = doc_left - scroll_x
+        val rect = _layout_transformed_rect(
+            vp_left.to_f64(), vp_top.to_f64(),
+            bw.to_f64(), bh.to_f64(), st.transform_raw
+        )
+
+        var width_text = "{bw}px"
+        var height_text = "{bh}px"
+        var opacity_text = layout_format_f64_clean(st.opacity_pct.to_f64() / 100.0)
+        var left_text = if st.left_auto: "auto" else: "{st.left_px}px"
+        var top_text = if st.top_auto: "auto" else: "{st.top_px}px"
+        if val Some(tr_list) = trans_by_nid.get("{dnode.node_id}"):
+            for tr in tr_list:
+                val t_str = tr.current_css_text(now_ms)
+                if tr.property == "width": width_text = t_str
+                elif tr.property == "height": height_text = t_str
+                elif tr.property == "opacity": opacity_text = t_str
+                elif tr.property == "left": left_text = t_str
+                elif tr.property == "top": top_text = t_str
+
+        val right_text = if st.right_auto: "auto" else: "{st.right_px}px"
+        val bottom_text = if st.bottom_auto: "auto" else: "{st.bottom_px}px"
+        val client_w = bw - st.border_l - st.border_r
+        val client_h = bh - st.border_t - st.border_b
+        val snap = LayoutElementSnapshot(
+            node_id: dnode.node_id,
+            doc_left: doc_left,
+            doc_top: doc_top,
+            box_width: bw,
+            box_height: bh,
+            rect_left: rect[0],
+            rect_top: rect[1],
+            rect_width: rect[2],
+            rect_height: rect[3],
+            offset_top: offset_top,
+            offset_left: offset_left,
+            offset_width: bw,
+            offset_height: bh,
+            client_width: if client_w > 0: client_w else: 0,
+            client_height: if client_h > 0: client_h else: 0,
+            width_text: width_text,
+            height_text: height_text,
+            opacity_text: opacity_text,
+            transform_text: layout_format_transform_matrix(st.transform_raw),
+            transform_raw: st.transform_raw,
+            color_text: layout_format_argb_css(st.fg),
+            background_color_text: layout_format_argb_css(st.bg),
+            display_text: st.display,
+            position_text: _layout_position_name(st),
+            top_text: top_text,
+            left_text: left_text,
+            right_text: right_text,
+            bottom_text: bottom_text,
+            margin_top_text: "{st.margin_t}px",
+            margin_left_text: "{st.margin_l}px",
+            margin_right_text: "{st.margin_r}px",
+            margin_bottom_text: "{st.margin_b}px",
+            padding_top_text: "{st.pad_t}px",
+            padding_left_text: "{st.pad_l}px",
+            padding_right_text: "{st.pad_r}px",
+            padding_bottom_text: "{st.pad_b}px",
+            font_size_text: "{st.font_size}px",
+            z_index_text: if st.position_relative or st.position_absolute or st.position_fixed or st.position_sticky or st.z_index != 0: "{st.z_index}" else: "auto",
+            visibility_text: if st.visibility_hidden: "hidden" else: "visible",
+            overflow_text: if st.overflow_hidden: "hidden" elif st.overflow_scroll_y: "scroll" elif st.overflow_auto_y: "auto" else: "visible",
+            flex_direction_text: st.flex_direction,
+            flex_grow_text: "{st.flex_grow}",
+            flex_shrink_text: "{st.flex_shrink}",
+            flex_basis_text: if st.flex_basis_zero: "0px" elif st.flex_basis_px > 0: "{st.flex_basis_px}px" else: "auto",
+            grid_template_columns_text: st.grid_template_columns,
+            grid_template_rows_text: st.grid_template_rows,
+            sticky_cb_bottom: sticky_cb_bottom,
+            sticky_top_px: st.top_px,
+            is_sticky: is_sticky,
+            transition_property: st.transition_property,
+            transition_duration_ms: st.transition_duration_ms,
+            transition_delay_ms: st.transition_delay_ms,
+            transition_timing_function: st.transition_timing_function,
+            style_attr_base: be_dom_get_attr(dnode, "style")
+        )
+        idx_map["{dnode.node_id}"] = snapshots.len() as i32
+        snapshots.push(snap)
+        pi = pi + 1
+
+    LayoutReadbackResult(
+        snapshots: snapshots,
+        snapshot_index_by_node_id: idx_map,
+        var_rules: _layout_extract_var_rules(html)
+    )
+
+fn _layout_zero_i32_list(count: i32) -> [i32]:
+    var out: [i32] = []
+    var i: i32 = 0
+    while i < count:
+        out.push(0)
+        i = i + 1
+    out
+
+fn _layout_neg_one_i32_list(count: i32) -> [i32]:
+    var out: [i32] = []
+    var i: i32 = 0
+    while i < count:
+        out.push(-1)
+        i = i + 1
+    out
+
+fn _layout_cubic_bezier(x1: f64, y1: f64, x2: f64, y2: f64, x: f64) -> f64:
+    if x <= 0.0: return 0.0
+    if x >= 1.0: return 1.0
+    var lo = 0.0
+    var hi = 1.0
+    var i = 0
+    while i < 14:
+        val t = (lo + hi) * 0.5
+        val u = 1.0 - t
+        val bx = 3.0 * u * u * t * x1 + 3.0 * u * t * t * x2 + t * t * t
+        if bx < x: lo = t else: hi = t
+        i = i + 1
+    val t = (lo + hi) * 0.5
+    val u = 1.0 - t
+    3.0 * u * u * t * y1 + 3.0 * u * t * t * y2 + t * t * t
+
+fn _layout_eval_timing_fn(timing_fn: text, raw_t: f64) -> f64:
+    val tf = timing_fn.trim().lower()
+    if tf == "linear": return raw_t
+    if tf == "ease-in": return _layout_cubic_bezier(0.42, 0.0, 1.0, 1.0, raw_t)
+    if tf == "ease-out": return _layout_cubic_bezier(0.0, 0.0, 0.58, 1.0, raw_t)
+    if tf == "ease-in-out": return _layout_cubic_bezier(0.42, 0.0, 0.58, 1.0, raw_t)
+    _layout_cubic_bezier(0.25, 0.1, 0.25, 1.0, raw_t)
+
+pub fn layout_find_node_id_for_target_key(dom: BeDomNode, target_key: text) -> i64:
+    """Resolve an animation target_key ('id:...', 'path:', or 'path:0/1') to a BeDomNode.node_id."""
+    if target_key.starts_with("id:"):
+        val author_id = target_key.slice(3, target_key.len())
+        if val Some(found) = be_dom_find_by_id(dom, author_id):
+            return found.node_id
+        return -1
+    if not target_key.starts_with("path:"):
+        return -1
+    var body_opt: BeDomNode? = None
+    var stack: [BeDomNode] = [dom]
+    while stack.len() > 0:
+        val cur = stack[stack.len() - 1]
+        val _pop = stack.pop()
+        if cur.tag_name == "body":
+            body_opt = Some(cur)
+            break
+        var ci = cur.children.len() - 1
+        while ci >= 0:
+            stack.push(cur.children[ci])
+            ci = ci - 1
+    var cur = match body_opt:
+        Some(b): b
+        None: return -1
+    val suffix = target_key.slice(5, target_key.len())
+    if suffix == "":
+        return cur.node_id
+    for part in suffix.split("/"):
+        val ord = part.to_int() ?? -1
+        if ord < 0:
+            return -1
+        var seen = 0
+        var matched: BeDomNode? = None
+        for child in cur.children:
+            if child.tag_name != "#text" and child.tag_name != "#document":
+                if seen == ord:
+                    matched = Some(child)
+                    break
+                seen = seen + 1
+        match matched:
+            Some(m): cur = m
+            None: return -1
+    cur.node_id
