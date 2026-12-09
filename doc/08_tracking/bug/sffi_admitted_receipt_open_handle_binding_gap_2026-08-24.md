@@ -162,3 +162,9 @@ Closes the open TODO(owner) above at the loader level:
   `test/03_system/acceptance/sffi_receipt_handle_binding_spec.spl`.
 - Still open: Linux sealed-provider end-to-end run (todo row
   sffi_receipt_binding_linux_e2e).
+
+## Update 2026-12-09 (Wave 6 / TODO #913)
+
+- Fixed `ExactArtifactDynLib.load_exact_linux` in `src/lib/nogc_sync_mut/sffi/dynamic.spl` to unwrap `actual_sha256` explicitly when constructing `ExactArtifactDynLib`.
+- Extended `test/02_integration/lib/sffi/sffi_receipt_handle_binding_integration_spec.spl` to compile a live temporary Linux shared library (`rt_probe_add`), exercise `spl_dynlib_snapshot_linux` + Ed25519 `SignatureVerifiedExactArtifactDynLib.load_signed_linux` + `resolve_i64_checked` + `call_checked([300, 42]) == Ok(342)`, and verify `E-SFFI-004` mismatch rejection on both `ExactArtifactDynLib.load_exact_linux` and `load_expected_signed_linux`.
+- Verified on Linux ARM64 (`--mode=interpreter`): `sffi_receipt_handle_binding_spec.spl` (7/7), `sffi_receipt_handle_binding_integration_spec.spl` (3/3), and `sffi_admission_spec.spl` (13/13) PASS. Native CLI execution of `_spec.spl` remains awaiting Stage-4 CLI.

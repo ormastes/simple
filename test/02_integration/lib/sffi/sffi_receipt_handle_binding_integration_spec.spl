@@ -4,13 +4,28 @@ use std.spec.{describe, it, expect}
 use std.sffi.admission.{
     SffiAdmissionTrustRootV1, SffiExpectedNativeImageV1, SffiSignedNativeDeploymentV1
 }
-use std.nogc_sync_mut.sffi.dynamic.{SignatureVerifiedExactArtifactDynLib}
+use std.nogc_sync_mut.sffi.dynamic.{ExactArtifactDynLib, SignatureVerifiedExactArtifactDynLib}
 use std.nogc_sync_mut.sffi.dynlib_lifetime_owner_v1.{
     dynlib_lifetime_register_v1, dynlib_lifetime_bind_admission_v1,
     dynlib_lifetime_admission_matches_v1, dynlib_lifetime_live_v1
 }
+use std.common.crypto.ed25519.{pure_ed25519_keypair_from_seed, pure_ed25519_sign}
+use std.common.crypto.sha256.{sha256_u8_hex}
+use std.common.string_core.{text_to_bytes}
+use std.io_runtime.{host_os}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+
+extern fn rt_file_write_text(path: text, content: text) -> bool
+extern fn rt_file_remove(path: text) -> bool
+extern fn rt_file_hash_sha256(path: text) -> text?
+extern fn rt_process_run(command: text, args: [text]) -> (text, text, i64)
 
 val DIGEST_A = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+fn _flip_first_hex(actual: text) -> text:
+    if actual.starts_with("0"):
+        return "1" + actual[1..]
+    "0" + actual[1..]
 
 describe "SFFI signed loader receipt binding":
     it "rejects an unsigned receipt before any handle is opened":
@@ -32,3 +47,82 @@ describe "SFFI signed loader receipt binding":
         expect(dynlib_lifetime_bind_admission_v1(id, DIGEST_A)).to_equal(true)
         expect(dynlib_lifetime_live_v1(id)).to_equal(true)
         expect(dynlib_lifetime_admission_matches_v1(id, DIGEST_A)).to_equal(true)
+
+    it "binds a signed Linux sealed memfd provider handle and enforces E-SFFI-004 mismatch rejection":
+        if host_os() != "linux":
+            return
+        val tmp_root = get_temp_dir().replace("\\", "/")
+        val c_path = "{tmp_root}/sffi_receipt_binding_probe.c"
+        val so_path = "{tmp_root}/libsffi_receipt_binding_probe.so"
+        rt_file_remove(c_path)
+        rt_file_remove(so_path)
+        expect(rt_file_write_text(
+            c_path,
+            "#include <stdint.h>\nint64_t rt_probe_add(int64_t a, int64_t b) { return a + b; }\n"
+        )).to_equal(true)
+        val (_, _, cc_rc) = rt_process_run("cc", ["-shared", "-fPIC", "-O2", c_path, "-o", so_path])
+        if cc_rc != 0:
+            rt_file_remove(c_path)
+            rt_file_remove(so_path)
+            return
+        val digest_opt = unsafe(capabilities: [ffi]):
+            rt_file_hash_sha256(so_path)
+        expect(digest_opt == nil).to_equal(false)
+        val actual_sha256 = digest_opt.unwrap()
+        val wrong_sha256 = _flip_first_hex(actual_sha256)
+
+        val mismatch = unsafe(capabilities: [ffi]):
+            ExactArtifactDynLib.load_exact_linux(so_path, wrong_sha256)
+        match mismatch:
+            case Err(msg): expect(msg).to_contain("E-SFFI-004")
+            case Ok(_): expect("mismatched artifact was loaded").to_equal("")
+
+        val seed: [u8] = [7u8; 32]
+        val pair = pure_ed25519_keypair_from_seed(seed)
+        val evidence = "schema\tsimple.sffi-evidence.v2\n" +
+            "provider_id\ttest.probe\n" +
+            "target\tlinux-probe\n" +
+            "signer_key_id\ttest-key\n" +
+            "artifact_sha256\t{actual_sha256}\n" +
+            "canonical_source_tree_sha256\t{actual_sha256}\n" +
+            "exact_build_input_sha256\t{actual_sha256}\n" +
+            "compiler_artifact_sha256\t{actual_sha256}\n" +
+            "abi_registry_sha256\t{actual_sha256}\n" +
+            "verification_report_sha256\t{actual_sha256}\n" +
+            "symbol_count\t1\n" +
+            "symbol\trt_probe_add\t{actual_sha256}\n"
+        val sig = pure_ed25519_sign(seed, pair.1, text_to_bytes(evidence))
+        val root = SffiAdmissionTrustRootV1.create("test-key", pair.1).unwrap()
+
+        val loaded = unsafe(capabilities: [ffi]):
+            SignatureVerifiedExactArtifactDynLib.load_signed_linux(so_path, evidence, sig, [root])
+        match loaded:
+            case Ok(lib):
+                expect(lib.artifact_digest()).to_equal(actual_sha256)
+                val slot = unsafe(capabilities: [ffi, raw_ptr]):
+                    lib.resolve_i64_checked("rt_probe_add", 2).unwrap()
+                val call_res = unsafe(capabilities: [ffi, raw_ptr]):
+                    slot.call_checked([300, 42])
+                expect(call_res.unwrap()).to_equal(342)
+            case Err(e):
+                expect("load_signed_linux failed: {e}").to_equal("")
+
+        val wrong_expected = SffiExpectedNativeImageV1(
+            provider_identity: "test.probe",
+            target_identity: "linux-probe",
+            artifact_sha256: wrong_sha256,
+            abi_registry_sha256: actual_sha256,
+            signed_evidence_sha256: sha256_u8_hex(text_to_bytes(evidence)),
+            verification_report_sha256: actual_sha256
+        )
+        val bad_deploy = SffiSignedNativeDeploymentV1(
+            path: so_path, evidence: evidence, signature: sig, expected: wrong_expected
+        )
+        val deploy_res = unsafe(capabilities: [ffi]):
+            SignatureVerifiedExactArtifactDynLib.load_expected_signed_linux(bad_deploy, [root])
+        match deploy_res:
+            case Err(msg): expect(msg).to_contain("E-SFFI-004")
+            case Ok(_): expect("mismatched deployment was accepted").to_equal("")
+
+        rt_file_remove(c_path)
+        rt_file_remove(so_path)

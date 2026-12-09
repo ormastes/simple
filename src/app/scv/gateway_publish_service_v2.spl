@@ -7,6 +7,8 @@ use app.scv.gateway_service_v1.{scv_gateway_authorized_v1}
 use app.scv.gateway_github_v1.{ScvGithubReadPolicyV1, ScvGithubReadRequestV1,
     ScvGithubReadResultV1, scv_gateway_github_read_live_v1}
 use app.scv.gateway_draft_store_v1.{ScvDraftBlobAdmittedScopeV1}
+use app.scv.gateway_publish_queue_store_v1.{scv_gateway_queue_store_open_v1, scv_gateway_queue_store_enqueue_v1}
+use std.nogc_sync_mut.io.time_ops.{time_sample_unix_micros_or_failure}
 use app.scv.db.git_candidate.{DbGitCandidateFile}
 use app.scv.gateway_github_publish_v2.{ScvGatewayGithubPublishPolicyV2,
     ScvGatewayGithubPublishRequestV2, ScvGatewayGithubPublishResultV2,
@@ -85,7 +87,7 @@ fn _scv_gateway_publish_wire_decode_v2(source: text) -> Result<_ScvGatewayPublis
         case _: return Err("wrong_type: request requires mapping")
     if scv_config_int_v1(fields["version"], "version", 2, 2)? != 2: return Err("GatewayPublishVersion")
     val method = scv_config_text_v1(fields["method"], "method")?
-    if not ["prepare", "reconcile", "publish", "landing-reconcile"].contains(method): return Err("GatewayPublishMethod")
+    if not ["prepare", "reconcile", "publish", "topic-enqueue", "landing-reconcile"].contains(method): return Err("GatewayPublishMethod")
     val tree_mode = if fields.contains_key("tree_mode"):
         scv_config_text_v1(fields["tree_mode"], "tree_mode")?
     else:
@@ -109,7 +111,7 @@ fn _scv_gateway_publish_wire_decode_v2(source: text) -> Result<_ScvGatewayPublis
 
 pub fn scv_gateway_publish_request_encode_v2(method: text,
         request: ScvGatewayGithubPublishRequestV2, content_sha256: text) -> Result<text, text>:
-    if not ["prepare", "reconcile", "publish", "landing-reconcile"].contains(method): return Err("GatewayPublishMethod")
+    if not ["prepare", "reconcile", "publish", "topic-enqueue", "landing-reconcile"].contains(method): return Err("GatewayPublishMethod")
     if (method == "prepare" and content_sha256 != "") or
        (method != "prepare" and not _scv_gateway_publish_digest_valid_v2(content_sha256)):
         return Err("GatewayPublishContentDigest")
@@ -180,10 +182,10 @@ fn _scv_gateway_landing_result_wire_v2(result: ScvGatewayGithubLandingResultV1) 
 
 fn _scv_gateway_publish_handler_scope_v2(policy: ScvGatewayGithubPublishPolicyV2,
         method: text) -> ScvDraftBlobAdmittedScopeV1:
-    val read_allowed = if method == "publish": policy.allow_topic_publish else:
+    val read_allowed = if method == "publish" or method == "topic-enqueue": policy.allow_topic_publish else:
         if method == "landing-reconcile": policy.allow_landing_reconcile else:
             if method == "reconcile": policy.allow_reconcile else: policy.allow_prepare
-    val write_allowed = if method == "publish": policy.allow_topic_publish else:
+    val write_allowed = if method == "publish" or method == "topic-enqueue": policy.allow_topic_publish else:
         if method == "landing-reconcile": policy.allow_landing_observation_write else:
             method == "prepare" and policy.allow_prepare
     ScvDraftBlobAdmittedScopeV1(repository_id: policy.repository.repository_id,
@@ -219,11 +221,59 @@ fn _scv_gateway_publish_status_v2(reason: text) -> HttpStatus:
     if reason == "SCV_GH_PUBLISH_BASE_STALE" or reason == "SCV_GH_PUBLISH_IDEMPOTENCY_CONFLICT": return HttpStatus.Conflict
     HttpStatus.BadRequest
 
-pub fn scv_gateway_publish_handle_with_landing_port_v2(config: ScvGatewayConfigV1,
+# A failed durable write/readback is not a definitive rejection: HEAD may
+# already be visible. The client must retry the same request and digest.
+pub fn scv_gateway_publish_queue_admission_error_v2(reason: text) -> HttpResponse:
+    if reason == "SCV_GHQ_BACKPRESSURE":
+        return _scv_gateway_publish_error_v2(HttpStatus.TooManyRequests, "gateway_queue_full")
+    if ["SCVDB_STORE_HEAD_ADVANCED", "SCVDB_STORE_BUSY", "SCV_GHQ_IDENTITY_CONFLICT", "SCV_GHQ_COLLISION"].contains(reason):
+        return _scv_gateway_publish_error_v2(HttpStatus.Conflict, "gateway_queue_admission_conflict")
+    if reason.starts_with("SCVDB_STORE_") or reason.starts_with("SCVDB_CHECKPOINT_") or
+       ["SCV_DRAFT_BLOB_SYNC", "SCV_DRAFT_BLOB_FILE", "SCV_GH_PUBLISH_DURABILITY"].contains(reason):
+        val fields: Dict<text, SdnValue> = {"version": SdnValue.Int(2), "status": SdnValue.String("error"),
+            "error": SdnValue.String("gateway_queue_admission_unknown"), "state": SdnValue.String("admission_unknown"),
+            "publication": SdnValue.String("not_acceptance")}
+        return _scv_gateway_publish_http_v2(HttpStatus.ServiceUnavailable, sdn_encode_canonical(SdnValue.Dict(fields)))
+    _scv_gateway_publish_error_v2(_scv_gateway_publish_status_v2(reason), "gateway_queue_admission_rejected")
+
+# Authenticated local admission only. The same immutable request is used by
+# the existing publisher; no transport callback or Git mutation is invoked.
+fn _scv_gateway_publish_queue_enqueue_v2(policy: ScvGatewayGithubPublishPolicyV2,
+        wire: _ScvGatewayPublishWireV2, lease_held: fn() -> bool, clock_micros: fn() -> i64) -> HttpResponse:
+    if not policy.allow_topic_publish:
+        return _scv_gateway_publish_error_v2(HttpStatus.Forbidden, "gateway_topic_publish_denied")
+    if lease_held():
+        return _scv_gateway_publish_error_v2(HttpStatus.Conflict, "gateway_queue_writer_busy")
+    val scope = _scv_gateway_publish_handler_scope_v2(policy, "topic-enqueue")
+    val current = match scv_gateway_queue_store_open_v1(policy.source_root):
+        case Ok(value): value
+        case Err(_): return _scv_gateway_publish_error_v2(HttpStatus.ServiceUnavailable, "gateway_queue_unavailable")
+    val micros = clock_micros()
+    if micros < 0:
+        return _scv_gateway_publish_error_v2(HttpStatus.ServiceUnavailable, "gateway_queue_clock_unavailable")
+    val committed = match scv_gateway_queue_store_enqueue_v1(policy, scope, wire.request,
+            wire.content_sha256, current.head, micros / 1000000):
+        case Ok(value): value
+        case Err(reason): return scv_gateway_publish_queue_admission_error_v2(reason)
+    for job in committed.queue.jobs:
+        if job.repository_id == scope.repository_id and job.principal_id == scope.principal_id and
+           job.request_id == wire.request.request_id and job.content_sha256 == wire.content_sha256:
+            val fields: Dict<text, SdnValue> = {"version": SdnValue.Int(2), "status": SdnValue.String("ok"),
+                "job_key": SdnValue.String(job.key), "state": SdnValue.String(job.state),
+                "repository_id": SdnValue.String(job.repository_id), "principal_id": SdnValue.String(job.principal_id),
+                "request_id": SdnValue.String(job.request_id), "expected_base_head": SdnValue.String(job.expected_base_head),
+                "candidate_oid": SdnValue.String(job.candidate_oid), "topic_ref": SdnValue.String(job.topic_ref), "content_sha256": SdnValue.String(job.content_sha256),
+                "publication": SdnValue.String("not_acceptance")}
+            # Existing bounded V2 transport accepts HTTP 200 only. This ACK
+            # is durable queue state, never Git publication or acceptance.
+            return _scv_gateway_publish_http_v2(HttpStatus.Ok, sdn_encode_canonical(SdnValue.Dict(fields)))
+    _scv_gateway_publish_error_v2(HttpStatus.ServiceUnavailable, "gateway_queue_readback_missing")
+
+pub fn scv_gateway_publish_handle_with_queue_clock_v2(config: ScvGatewayConfigV1,
         policy: ScvGatewayGithubPublishPolicyV2, token: text, http: HttpRequest,
         read: fn(ScvGithubReadPolicyV1, ScvGithubReadRequestV1) -> Result<ScvGithubReadResultV1, text>,
         landing_port: ScvGatewayGithubLandingPortV1,
-        lease_held: fn() -> bool) -> HttpResponse:
+        lease_held: fn() -> bool, clock_micros: fn() -> i64) -> HttpResponse:
     # Bearer verification is the first request-dependent operation. The
     # principal is mapped from host policy only after this boundary passes.
     if not scv_gateway_authorized_v1(http, token):
@@ -246,6 +296,8 @@ pub fn scv_gateway_publish_handle_with_landing_port_v2(config: ScvGatewayConfigV
         case Err(_): return _scv_gateway_publish_error_v2(HttpStatus.BadRequest, "gateway_invalid_request")
     if not _scv_gateway_publish_request_v2(config, policy, wire.request):
         return _scv_gateway_publish_error_v2(HttpStatus.Forbidden, "gateway_repository_denied")
+    if wire.method == "topic-enqueue":
+        return _scv_gateway_publish_queue_enqueue_v2(policy, wire, lease_held, clock_micros)
     if wire.method == "publish":
         if not policy.allow_topic_publish:
             return _scv_gateway_publish_error_v2(HttpStatus.Forbidden, "gateway_topic_publish_denied")
@@ -277,6 +329,14 @@ pub fn scv_gateway_publish_handle_with_landing_port_v2(config: ScvGatewayConfigV
         match result:
             case Ok(value): _scv_gateway_publish_http_v2(HttpStatus.Ok, _scv_gateway_publish_result_wire_v2(value))
             case Err(reason): _scv_gateway_publish_error_v2(_scv_gateway_publish_status_v2(reason), "gateway_publish_rejected")
+
+pub fn scv_gateway_publish_handle_with_landing_port_v2(config: ScvGatewayConfigV1,
+        policy: ScvGatewayGithubPublishPolicyV2, token: text, http: HttpRequest,
+        read: fn(ScvGithubReadPolicyV1, ScvGithubReadRequestV1) -> Result<ScvGithubReadResultV1, text>,
+        landing_port: ScvGatewayGithubLandingPortV1,
+        lease_held: fn() -> bool) -> HttpResponse:
+    scv_gateway_publish_handle_with_queue_clock_v2(config, policy, token, http, read,
+        landing_port, lease_held, time_sample_unix_micros_or_failure)
 
 pub fn scv_gateway_publish_handle_v2(config: ScvGatewayConfigV1,
         policy: ScvGatewayGithubPublishPolicyV2, token: text, http: HttpRequest,
@@ -342,4 +402,5 @@ pub fn scv_gateway_publish_serve_v2(config: ScvGatewayConfigV1,
 
 export scv_gateway_publish_request_encode_v2, scv_gateway_publish_handle_v2
 export scv_gateway_publish_handle_with_landing_port_v2
+export scv_gateway_publish_handle_with_queue_clock_v2, scv_gateway_publish_queue_admission_error_v2
 export scv_gateway_publish_server_policy_v2, scv_gateway_publish_serve_v2

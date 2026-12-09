@@ -1,0 +1,94 @@
+# @req REQ-SSPEC-APP
+# Fable re-review N-P1-1 (T32): a probe disconnect while the owner is alive is
+# probe_disconnected (session Detached, target Unknown), never owner_lost; it is not permanent;
+# a hardware action is never sent into a disconnected probe. Lost stays for a previous incarnation.
+use std.spec.{describe, it, expect}
+use std.common.debug.contracts_v1.{DebugWireV1, debug_wire_v1}
+use app.debug_broker.ids.{QualifiedSessionId}
+use app.debug_broker.state.{SessionRecordV1, SessionStateV1, TargetStateV1, record_new}
+use app.debug_broker.protocol_v1.{BrokerRequestV1, BrokerStatusV1, broker_request_v1}
+use app.debug_broker.backend.{SessionObservationV1, BrokerBackendV1, observation_v1}
+use app.debug_broker.owner.{BrokerOwnerV1, owner_start, owner_handle_b, owner_run_b}
+
+fn rec_with(id: QualifiedSessionId, target: TargetStateV1, session: SessionStateV1) -> SessionRecordV1:
+    val r = record_new(id, "fake", 1)
+    SessionRecordV1(id: r.id, backend: r.backend, target: target, session: session, stop_generation: 0,
+        output_cursor: 0, last_observed_at: 2, core: "", exit_code: -1)
+
+class DropBackendV1:
+    down: bool = false
+    resume_calls: i64 = 0
+    observe_calls: i64 = 0
+
+impl BrokerBackendV1 for DropBackendV1:
+    me fn launch(spec: {text: text}, id: QualifiedSessionId) -> Result<SessionObservationV1, text>:
+        Ok(observation_v1(rec_with(id, TargetStateV1.Running, SessionStateV1.Attached), 1, "launched"))
+    me fn observe(id: QualifiedSessionId, core: text) -> Result<SessionObservationV1, text>:
+        self.observe_calls = self.observe_calls + 1
+        if self.down:
+            return Ok(observation_v1(rec_with(id, TargetStateV1.Unknown, SessionStateV1.Detached), 3, "probe disconnected"))
+        Ok(observation_v1(rec_with(id, TargetStateV1.Running, SessionStateV1.Attached), 3, "observed"))
+    me fn resume(id: QualifiedSessionId, core: text, step: bool) -> Result<SessionObservationV1, text>:
+        self.resume_calls = self.resume_calls + 1
+        Ok(observation_v1(rec_with(id, TargetStateV1.Running, SessionStateV1.Attached), 4, "resumed"))
+    me fn close(id: QualifiedSessionId, core: text) -> Result<SessionObservationV1, text>:
+        Ok(observation_v1(rec_with(id, TargetStateV1.Unknown, SessionStateV1.Attached), 5, "closed"))
+    me fn detach(id: QualifiedSessionId, core: text) -> Result<SessionObservationV1, text>:
+        Ok(observation_v1(rec_with(id, TargetStateV1.Unknown, SessionStateV1.Attached), 5, "detached"))
+    fn output_after(id: QualifiedSessionId, after: i64, max: i64) -> text:
+        ""
+
+fn req(id: text, op: text, sid: text, inc: i64) -> BrokerRequestV1:
+    broker_request_v1(id, op, "host", sid, inc, "", 0, 0, 5000, debug_wire_v1(id, "host/d1", "control", "debug", "x", "text", ""))
+
+fn opened(b: DropBackendV1) -> BrokerOwnerV1:
+    owner_run_b(owner_start("host", 0, 0, [], 1, 64, 3), b, [req("r1", "launch", "", 0)], 10).owner
+
+describe "owner probe disconnect (N-P1-1)":
+    it "answers probe_disconnected, stores Detached/Unknown, with a reattach hint":
+        val b = DropBackendV1(down: true)
+        val o = opened(DropBackendV1())
+        val st = owner_handle_b(o, b, req("o1", "observe", "d1", 1), 20)
+        expect(st.reply.status == BrokerStatusV1.ProbeDisconnected).to_equal(true)
+        expect(st.reply.next_hint.contains("host/d1")).to_equal(true)
+        match st.reply.record:
+            case Some(r):
+                expect(r.session == SessionStateV1.Detached).to_equal(true)
+                expect(r.target == TargetStateV1.Unknown).to_equal(true)
+            case None: expect("no record").to_equal("")
+
+    it "is not permanent: the next observe reattaches when the probe is back":
+        val b = DropBackendV1(down: true)
+        val o = opened(DropBackendV1())
+        val down = owner_handle_b(o, b, req("o1", "observe", "d1", 1), 20)
+        b.down = false
+        val up = owner_handle_b(down.owner, b, req("o2", "observe", "d1", 1), 21)
+        expect(up.reply.status == BrokerStatusV1.Ok).to_equal(true)
+        match up.reply.record:
+            case Some(r): expect(r.session == SessionStateV1.Attached).to_equal(true)
+            case None: expect("no record").to_equal("")
+
+    it "never sends a resume into a still-disconnected probe, and reports probe_disconnected again":
+        val b = DropBackendV1(down: true)
+        val o = opened(DropBackendV1())
+        val down = owner_handle_b(o, b, req("o1", "observe", "d1", 1), 20)
+        val act = owner_handle_b(down.owner, b, req("m1", "resume", "d1", 1), 21)
+        expect(act.reply.status == BrokerStatusV1.ProbeDisconnected).to_equal(true)
+        expect(b.resume_calls).to_equal(0)
+
+    it "reconnects before a resume once the probe answers, then acts exactly once":
+        val b = DropBackendV1(down: true)
+        val o = opened(DropBackendV1())
+        val down = owner_handle_b(o, b, req("o1", "observe", "d1", 1), 20)
+        b.down = false
+        val act = owner_handle_b(down.owner, b, req("m1", "resume", "d1", 1), 22)
+        expect(act.reply.status == BrokerStatusV1.Ok).to_equal(true)
+        expect(b.resume_calls).to_equal(1)
+
+    it "keeps owner_lost only for a session of a previous incarnation":
+        val b = DropBackendV1(down: true)
+        val o = opened(DropBackendV1())
+        val down = owner_handle_b(o, b, req("o1", "observe", "d1", 1), 20)
+        val o2 = owner_start("host", down.owner.incarnation, down.owner.sid_counter, down.owner.records, 30, 64, 3)
+        val lost = owner_handle_b(o2, b, req("o3", "observe", "d1", 2), 31)
+        expect(lost.reply.status == BrokerStatusV1.OwnerLost).to_equal(true)

@@ -73,6 +73,7 @@ struct _ScvDraftBlobPathsV1:
     object: text
     intent: text
     receipt: text
+    gateway_prepared: text
 
 fn _scv_draft_blob_id_valid_v1(value: text) -> bool:
     if value.len() <= 0 or value.len() > 128 or value == "." or value == "..": return false
@@ -124,7 +125,8 @@ fn _scv_draft_blob_paths_v1(root: text, scope: ScvDraftBlobAdmittedScopeV1,
     val request_key = _scv_draft_blob_request_key_v1(scope.repository_id, scope.principal_id, request_id)
     _ScvDraftBlobPathsV1(scoped_root: scoped, objects: objects, requests: requests, roots: roots,
         object: "{objects}/{digest}.blob", intent: "{requests}/{request_key}.intent.sdn",
-        receipt: "{requests}/{request_key}.receipt.sdn")
+        receipt: "{requests}/{request_key}.receipt.sdn",
+        gateway_prepared: "{requests}/{request_key}.gateway-prepared.sdn")
 
 fn _scv_draft_blob_record_v1(kind: text, state: text, repository_id: text,
                             principal_id: text, request_id: text,
@@ -258,10 +260,25 @@ fn _scv_draft_blob_put_scope_v1(root: text, scope: ScvDraftBlobAdmittedScopeV1,
 
 pub fn scv_draft_blob_put_v1(store_root: text, admitted_scope: ScvDraftBlobAdmittedScopeV1,
                              request: ScvDraftBlobRequestV1) -> Result<ScvDraftBlobReceiptV1, text>:
+    _scv_draft_blob_put_owned_v1(store_root, admitted_scope, request, false)
+
+# Recovery may repair a receipt only for an existing immutable request intent.
+# A content-addressed object alone does not prove a particular preparation.
+pub fn scv_draft_blob_reaffirm_request_v1(store_root: text, admitted_scope: ScvDraftBlobAdmittedScopeV1,
+        request: ScvDraftBlobRequestV1) -> Result<ScvDraftBlobReceiptV1, text>:
+    _scv_draft_blob_put_owned_v1(store_root, admitted_scope, request, true)
+
+fn _scv_draft_blob_put_owned_v1(store_root: text, admitted_scope: ScvDraftBlobAdmittedScopeV1,
+        request: ScvDraftBlobRequestV1, require_intent: bool) -> Result<ScvDraftBlobReceiptV1, text>:
     # This scope is a trusted in-process value from the host policy resolver.
     # The request identity fields bind to it; they never create authorization.
     val paths = _scv_draft_blob_put_scope_v1(store_root, admitted_scope, request)?
     if not _scv_draft_blob_paths_scope_v1(store_root, paths): return Err("SCV_DRAFT_BLOB_SCOPE")
+    if require_intent:
+        match path_entry_present(paths.intent):
+            case Ok(present):
+                if not present: return Err("SCV_DRAFT_BLOB_INTENT_MISSING")
+            case Err(_): return Err("SCV_DRAFT_BLOB_SCOPE")
     val relative = paths.scoped_root[store_root.len() + 1:]
     val objects_relative = relative + "/objects"
     val requests_relative = relative + "/requests"
@@ -283,6 +300,7 @@ pub fn scv_draft_blob_put_v1(store_root: text, admitted_scope: ScvDraftBlobAdmit
         if not file_fsync(paths.intent) or not directory_fsync(requests):
             return Err("SCV_DRAFT_BLOB_SYNC")
     else:
+        if require_intent: return Err("SCV_DRAFT_BLOB_INTENT_MISSING")
         _scv_draft_blob_publish_record_v1(requests, paths.intent, intent)?
     val receipt_present = match path_entry_present(paths.receipt):
         Ok(value): value
@@ -310,6 +328,46 @@ pub fn scv_draft_blob_put_v1(store_root: text, admitted_scope: ScvDraftBlobAdmit
     Ok(ScvDraftBlobReceiptV1(repository_id: admitted_scope.repository_id,
         principal_id: admitted_scope.principal_id, request_id: request.request_id,
         content_sha256: request.content_sha256, byte_count: count, state: "local_durable"))
+
+# The gateway owner calls this only after candidate/base validation and
+# durable preparation. Generic draft admission cannot create this marker.
+pub fn scv_draft_blob_mark_gateway_prepared_v1(store_root: text, admitted_scope: ScvDraftBlobAdmittedScopeV1,
+        request: ScvDraftBlobRequestV1) -> Result<ScvDraftBlobReceiptV1, text>:
+    val paths = _scv_draft_blob_put_scope_v1(store_root, admitted_scope, request)?
+    if not _scv_draft_blob_paths_scope_v1(store_root, paths): return Err("SCV_DRAFT_BLOB_SCOPE")
+    val receipt = scv_draft_blob_reaffirm_request_v1(store_root, admitted_scope, request)?
+    val prepared = _scv_draft_blob_record_v1("gateway_publish_prepared", "local_durable",
+        admitted_scope.repository_id, admitted_scope.principal_id, request.request_id,
+        request.content_sha256, request.bytes.len() as i64)
+    val present = match path_entry_present(paths.gateway_prepared):
+        case Ok(value): value
+        case Err(_): return Err("SCV_DRAFT_BLOB_SCOPE")
+    if not present:
+        _scv_draft_blob_publish_record_v1(paths.requests, paths.gateway_prepared, prepared)?
+    if _scv_draft_blob_read_record_v1(paths.gateway_prepared)? != prepared:
+        return Err("SCV_DRAFT_BLOB_RECEIPT_CONFLICT")
+    if not file_fsync(paths.gateway_prepared) or not directory_fsync(paths.requests):
+        return Err("SCV_DRAFT_BLOB_SYNC")
+    Ok(receipt)
+
+# A queue admission may reaffirm a lost generic receipt only after this
+# owner-specific preparation marker has been independently verified.
+pub fn scv_draft_blob_reaffirm_gateway_prepared_v1(store_root: text, admitted_scope: ScvDraftBlobAdmittedScopeV1,
+        request: ScvDraftBlobRequestV1) -> Result<ScvDraftBlobReceiptV1, text>:
+    val paths = _scv_draft_blob_put_scope_v1(store_root, admitted_scope, request)?
+    if not _scv_draft_blob_paths_scope_v1(store_root, paths): return Err("SCV_DRAFT_BLOB_SCOPE")
+    val present = match path_entry_present(paths.gateway_prepared):
+        case Ok(value): value
+        case Err(_): return Err("SCV_DRAFT_BLOB_SCOPE")
+    if not present: return Err("SCV_DRAFT_BLOB_GATEWAY_PREPARED_MISSING")
+    val prepared = _scv_draft_blob_record_v1("gateway_publish_prepared", "local_durable",
+        admitted_scope.repository_id, admitted_scope.principal_id, request.request_id,
+        request.content_sha256, request.bytes.len() as i64)
+    if _scv_draft_blob_read_record_v1(paths.gateway_prepared)? != prepared:
+        return Err("SCV_DRAFT_BLOB_RECEIPT_CONFLICT")
+    if not file_fsync(paths.gateway_prepared) or not directory_fsync(paths.requests):
+        return Err("SCV_DRAFT_BLOB_SYNC")
+    scv_draft_blob_reaffirm_request_v1(store_root, admitted_scope, request)
 
 pub fn scv_draft_blob_get_v1(store_root: text, admitted_scope: ScvDraftBlobAdmittedScopeV1,
                              content_sha256: text) -> Result<[u8], text>:
@@ -539,3 +597,7 @@ pub fn scv_snapshot_offline_pin_import_v1(store_root: text,
 export ScvDraftSnapshotRootReceiptV1, ScvDraftSnapshotRootReadV1, scv_draft_blob_verify_present_v1
 export scv_draft_snapshot_root_publish_v1, scv_draft_snapshot_root_read_v1
 export scv_snapshot_offline_pin_import_v1
+
+export scv_draft_blob_reaffirm_request_v1
+
+export scv_draft_blob_mark_gateway_prepared_v1, scv_draft_blob_reaffirm_gateway_prepared_v1

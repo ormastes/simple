@@ -1,6 +1,19 @@
 # Windows Stage3 coordinator rejects its own policy handoff on exact 8b131cb
 
-Status: OPEN (P1). No Stage3 executable was produced by the coordinator lane.
+Status: WAIT-VERIFY (P1, 2026-12-09). Decoder `Corrupt` exits instrumented with distinct typed reasons; awaiting Windows Stage2 rebuild + Stage3 coordinator `--threads 12` preflight verification.
+
+## Instrumentation (2026-12-09)
+
+Split the three decoder `Corrupt` exits in `src/compiler/00.common/structural_contracts/environment_variant_policy_handoff_v1.spl` (`EnvironmentVariantPolicyHandoffErrorV1`) and mapped them in `src/app/cli/environment_variant_policy_handoff_owner_v1.spl` (`_handoff_error_label`) while retaining strict rejection:
+1. Strict Base64url decode failure -> `EnvironmentVariantPolicyHandoffErrorV1.CorruptBase64` (`invalid-internal-argument:corrupt-base64`)
+2. Malformed 64-hex-character `policy_digest` / `cache_identity` / `integrity_digest` -> `EnvironmentVariantPolicyHandoffErrorV1.CorruptDigestFormat` (`invalid-internal-argument:corrupt-digest-format`)
+3. Canonical recomputation mismatch -> `EnvironmentVariantPolicyHandoffErrorV1.CorruptDigestMismatch` (`invalid-internal-argument:corrupt-digest-mismatch`)
+
+Verified in interpreter mode:
+- `test/01_unit/compiler/common/environment_variant_policy_handoff_v1_spec.spl`: 6/6 passed (roundtrip + all 3 distinct `Corrupt*` exits)
+- `test/01_unit/app/cli/environment_variant_policy_handoff_owner_v1_spec.spl`: 6/6 passed (attach/extract boundaries + owner error labels for all 3 `Corrupt*` exits)
+- `test/01_unit/compiler/common/environment_variant_policy_handoff_try_text_spec.spl`: 5/5 passed
+- `test/01_unit/compiler/common/environment_variant_policy_handoff_try_text_regression_spec.spl`: 3/3 passed
 
 ## Authority and symptom
 

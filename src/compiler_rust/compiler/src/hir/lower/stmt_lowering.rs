@@ -16,8 +16,73 @@ use super::lowerer::Lowerer;
 /// this must move with it.
 const OPTION_ENUM_ID: i64 = 1;
 
-/// Subject name of a statement-level `if x.is_none():` / `if not x.?:` guard
-/// with no `elif`/`else` whose body ends by leaving the block.
+/// Subject name of an absence test (`x.is_none()`, `not x.?`, `x == nil`,
+/// `nil == x`).
+fn absence_guard_subject_expr(expr: &Expr) -> Option<&str> {
+    let subject = match expr {
+        Expr::MethodCall { receiver, method, args, .. } if method == "is_none" && args.is_empty() => receiver.as_ref(),
+        Expr::Unary { op: ast::UnaryOp::Not, operand } => match operand.as_ref() {
+            Expr::ExistsCheck(inner) => inner.as_ref(),
+            _ => return None,
+        },
+        Expr::Binary { op: ast::BinOp::Eq, left, right } => match (left.as_ref(), right.as_ref()) {
+            (Expr::Identifier(_), Expr::Nil) => left.as_ref(),
+            (Expr::Nil, Expr::Identifier(_)) => right.as_ref(),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    match subject {
+        Expr::Identifier(name) => Some(name.as_str()),
+        _ => None,
+    }
+}
+
+/// Subject names proven present by a condition (`x != nil`, `nil != x`,
+/// `x.is_some()`, `x.?`, `not (absence)`, or conjunctions via `and`).
+fn collect_presence_guard_subjects<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
+    match expr {
+        Expr::Binary { op: ast::BinOp::And, left, right } => {
+            collect_presence_guard_subjects(left, out);
+            collect_presence_guard_subjects(right, out);
+        }
+        Expr::Binary { op: ast::BinOp::NotEq, left, right } => {
+            let name = match (left.as_ref(), right.as_ref()) {
+                (Expr::Identifier(name), Expr::Nil) | (Expr::Nil, Expr::Identifier(name)) => Some(name.as_str()),
+                _ => None,
+            };
+            if let Some(name) = name.filter(|n| !out.contains(n)) {
+                out.push(name);
+            }
+        }
+        Expr::MethodCall { receiver, method, args, .. } if method == "is_some" && args.is_empty() => {
+            if let Expr::Identifier(name) = receiver.as_ref() {
+                if !out.contains(&name.as_str()) {
+                    out.push(name.as_str());
+                }
+            }
+        }
+        Expr::ExistsCheck(inner) => {
+            if let Expr::Identifier(name) = inner.as_ref() {
+                if !out.contains(&name.as_str()) {
+                    out.push(name.as_str());
+                }
+            }
+        }
+        Expr::Unary { op: ast::UnaryOp::Not, operand } => {
+            if let Some(name) = absence_guard_subject_expr(operand) {
+                if !out.contains(&name) {
+                    out.push(name);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Subject name of a statement-level `if x.is_none():` / `if not x.?:` /
+/// `if x == nil:` guard with no `elif`/`else` whose body ends by leaving the
+/// block.
 fn diverging_absence_guard_subject(node: &Node) -> Option<&str> {
     let Node::If(if_stmt) = node else { return None };
     if if_stmt.let_pattern.is_some() || !if_stmt.elif_branches.is_empty() || if_stmt.else_block.is_some() {
@@ -29,18 +94,7 @@ fn diverging_absence_guard_subject(node: &Node) -> Option<&str> {
     ) {
         return None;
     }
-    let subject = match &if_stmt.condition {
-        Expr::MethodCall { receiver, method, args, .. } if method == "is_none" && args.is_empty() => receiver.as_ref(),
-        Expr::Unary { op: ast::UnaryOp::Not, operand } => match operand.as_ref() {
-            Expr::ExistsCheck(inner) => inner.as_ref(),
-            _ => return None,
-        },
-        _ => return None,
-    };
-    match subject {
-        Expr::Identifier(name) => Some(name.as_str()),
-        _ => None,
-    }
+    absence_guard_subject_expr(&if_stmt.condition)
 }
 
 /// True when any later statement still uses `name` -- or a bare alias of it
@@ -390,6 +444,29 @@ impl Lowerer {
         }
     }
 
+    /// Unannotated `val x = self.trait_opt` / `val x = other_trait_opt`:
+    /// carry the source's optional-trait identity in the side map without
+    /// granting `trait_dispatch_owner` to the Option wrapper itself.
+    fn record_optional_trait_payload_from_init(
+        &self, init: Option<&Expr>, local_index: usize, ctx: &mut FunctionContext,
+    ) {
+        let dispatch = match init {
+            Some(Expr::Identifier(name)) => {
+                ctx.lookup(name).and_then(|idx| ctx.optional_trait_payloads.get(&idx)).cloned()
+            }
+            Some(Expr::FieldAccess { receiver, field }) => {
+                match self.receiver_field_declared_type(receiver, field, ctx) {
+                    Some((owner, ast::Type::Optional(inner))) => self.declared_trait_dispatch_in_owner(inner, owner),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some(dispatch) = dispatch {
+            ctx.optional_trait_payloads.insert(local_index, dispatch);
+        }
+    }
+
     /// The subject temp inherits only its Optional payload's exact trait
     /// identity. A field uses its authored type, never a method-name guess.
     pub(super) fn carry_optional_trait_subject(&self, subject: &Expr, subject_idx: usize, ctx: &mut FunctionContext) {
@@ -611,40 +688,30 @@ impl Lowerer {
         Ok(stmts)
     }
 
-    /// `if x.is_none(): return` (or `if not x.?:`) with no `elif`/`else` and
-    /// a then-block that ends in `return`/`break`/`continue` proves `x`
-    /// present for the rest of the enclosing block. Rebind `x` there to its
-    /// unwrapped struct/class payload so a struct- or trait-typed slot (call
-    /// argument, field init, field store, `val p = x`) receives the object and
-    /// not the Option word: the JIT read the `Some` box (`b.id` gave 1 for 42)
-    /// and trait dispatch missed the vtable (exit 70). The rebinding is
-    /// skipped when the tail still treats `x` as an Option (Option methods,
-    /// `??`, `.?`, `if val`/`match`/comparison on it) or reassigns it.
-    fn narrow_after_absence_guard(&mut self, node: &Node, tail: &[Node], ctx: &mut FunctionContext) -> Vec<HirStmt> {
-        let Some(name) = diverging_absence_guard_subject(node) else {
-            return Vec::new();
+    fn narrow_optional_local(&mut self, name: &str, tail: &[Node], ctx: &mut FunctionContext) -> Option<HirStmt> {
+        let subject_idx = ctx.lookup(name)?;
+        let (subject_ty, mutability) = ctx.locals.get(subject_idx).map(|local| (local.ty, local.mutability))?;
+        let trait_dispatch = ctx.optional_trait_payloads.get(&subject_idx).cloned();
+        let payload_ty = if trait_dispatch.is_some() {
+            TypeId::ANY
+        } else {
+            let inner = self
+                .optional_reference_payload_inner(subject_ty)
+                .or_else(|| self.optional_enum_payload_inner(subject_ty))?;
+            match self.module.types.get(inner) {
+                Some(HirType::Struct { .. }) => inner,
+                Some(HirType::Enum { name, .. }) if name != "Option" => inner,
+                _ => return None,
+            }
         };
-        let Some(subject_idx) = ctx.lookup(name) else {
-            return Vec::new();
-        };
-        let Some((subject_ty, mutability)) = ctx.locals.get(subject_idx).map(|local| (local.ty, local.mutability))
-        else {
-            return Vec::new();
-        };
-        let Some(payload_ty) = self
-            .optional_reference_payload_inner(subject_ty)
-            .or_else(|| self.optional_enum_payload_inner(subject_ty))
-        else {
-            return Vec::new();
-        };
-        if !matches!(self.module.types.get(payload_ty), Some(HirType::Struct { .. })) {
-            return Vec::new();
-        }
         if tail_keeps_optional_view(name, tail) {
-            return Vec::new();
+            return None;
         }
         let narrowed_idx = ctx.add_local(name.to_string(), payload_ty, mutability);
-        vec![HirStmt::Let {
+        if let Some(dispatch) = trait_dispatch {
+            ctx.locals[narrowed_idx].trait_dispatch_owner = Some(dispatch);
+        }
+        Some(HirStmt::Let {
             local_index: narrowed_idx,
             ty: payload_ty,
             value: Some(HirExpr {
@@ -657,7 +724,125 @@ impl Lowerer {
                 },
                 ty: payload_ty,
             }),
-        }]
+        })
+    }
+
+    fn lower_guarded_block(
+        &mut self,
+        block: &ast::Block,
+        guard_names: &[&str],
+        ctx: &mut FunctionContext,
+    ) -> LowerResult<Vec<HirStmt>> {
+        if guard_names.is_empty() {
+            return self.lower_block(block, ctx);
+        }
+        let saved_local_map = ctx.local_map.clone();
+        let mut prefix = Vec::new();
+        for &name in guard_names {
+            if let Some(stmt) = self.narrow_optional_local(name, &block.statements, ctx) {
+                prefix.push(stmt);
+            }
+        }
+        let mut stmts = self.lower_block(block, ctx)?;
+        ctx.local_map = saved_local_map;
+        if prefix.is_empty() {
+            return Ok(stmts);
+        }
+        prefix.append(&mut stmts);
+        Ok(prefix)
+    }
+
+    /// Reject `slot = opt` where `opt` is an unnarrowed immutable `T?` local
+    /// (`T` is a struct, non-Option enum, or trait) and `slot` is a non-optional
+    /// struct, non-Option enum, or trait slot. Mirrors
+    /// `E-OPTION-UNGUARDED-ASSIGN` in `src/compiler/30.types/type_infer/inference_control.spl`
+    /// (#907 item 1).
+    fn check_unguarded_option_assign(
+        &self,
+        assign_target: &ast::ast::Expr,
+        target: &HirExpr,
+        value: &HirExpr,
+        line: usize,
+        ctx: &FunctionContext,
+    ) -> LowerResult<()> {
+        let HirExprKind::Local(val_idx) = value.kind else {
+            return Ok(());
+        };
+        let Some(val_local) = ctx.locals.get(val_idx) else {
+            return Ok(());
+        };
+        if val_local.mutability != Mutability::Immutable || val_local.name.starts_with('$') {
+            return Ok(());
+        }
+        let val_name = if let Some(dispatch) = ctx.optional_trait_payloads.get(&val_idx) {
+            format!("{}?", dispatch.info.name)
+        } else if let Some(inner) = self
+            .optional_reference_payload_inner(value.ty)
+            .or_else(|| self.optional_enum_payload_inner(value.ty))
+        {
+            match self.module.types.get(inner) {
+                Some(HirType::Struct { name, .. }) => format!("{name}?"),
+                Some(HirType::Enum { name, .. }) if name != "Option" => format!("{name}?"),
+                _ => return Ok(()),
+            }
+        } else {
+            return Ok(());
+        };
+
+        let named_type_name = |ty: TypeId| -> Option<String> {
+            match self.module.types.get(ty) {
+                Some(HirType::Struct { name, .. }) => Some(name.clone()),
+                Some(HirType::Enum { name, .. }) if name != "Option" => Some(name.clone()),
+                _ => None,
+            }
+        };
+
+        let target_name = if let HirExprKind::Local(t_idx) = target.kind {
+            if ctx.optional_trait_payloads.contains_key(&t_idx) {
+                None
+            } else if let Some(dispatch) = ctx.locals.get(t_idx).and_then(|l| l.trait_dispatch_owner.as_ref()) {
+                Some(dispatch.info.name.clone())
+            } else {
+                named_type_name(target.ty)
+            }
+        } else if let ast::ast::Expr::FieldAccess { receiver, field } = assign_target {
+            if let Some((owner, declared)) = self.receiver_field_declared_type(receiver, field, ctx) {
+                if matches!(declared, ast::Type::Optional(_)) {
+                    None
+                } else if let Some(dispatch) = self.declared_trait_dispatch_in_owner(declared, owner) {
+                    Some(dispatch.info.name.clone())
+                } else {
+                    named_type_name(target.ty)
+                }
+            } else {
+                named_type_name(target.ty)
+            }
+        } else {
+            named_type_name(target.ty)
+        };
+
+        let Some(target_name) = target_name else {
+            return Ok(());
+        };
+        Err(LowerError::Unsupported(format!(
+            "{} E-OPTION-UNGUARDED-ASSIGN: optional value of type `{val_name}` assigned to the non-optional type `{target_name}` without a presence guard; check `!= nil` / `.is_none()` first or call `.unwrap()` ({}, line {line})",
+            super::error::LOWERING_TYPE_ERROR_TAG,
+            self.body_diagnostic_file(),
+        )))
+    }
+
+    /// `if x.is_none(): return` (or `if not x.?:` / `if x == nil:`) with no
+    /// `elif`/`else` and a then-block that ends in `return`/`break`/`continue`
+    /// proves `x` present for the rest of the enclosing block. Rebind `x`
+    /// there to its unwrapped struct/enum/trait payload so a struct- or
+    /// trait-typed slot receives the object and not the Option word. The
+    /// rebinding is skipped when the tail still treats `x` as an Option or
+    /// reassigns it.
+    fn narrow_after_absence_guard(&mut self, node: &Node, tail: &[Node], ctx: &mut FunctionContext) -> Vec<HirStmt> {
+        let Some(name) = diverging_absence_guard_subject(node) else {
+            return Vec::new();
+        };
+        self.narrow_optional_local(name, tail, ctx).into_iter().collect()
     }
 
     fn lower_elif_chain(
@@ -991,6 +1176,9 @@ impl Lowerer {
                     }
                 }
                 self.record_optional_trait_payload(let_stmt.ty.as_ref().or(pattern_type), local_index, ctx);
+                if let_stmt.ty.is_none() && pattern_type.is_none() {
+                    self.record_optional_trait_payload_from_init(let_stmt.value.as_ref(), local_index, ctx);
+                }
                 if let Some(result_payload_types) = result_projection_type {
                     ctx.result_projection_types.insert(local_index, result_payload_types);
                 }
@@ -1178,6 +1366,9 @@ impl Lowerer {
                 let untyped_empty = matches!(target.kind, HirExprKind::Local(i) if self.untyped_empty_array_locals.contains(&i));
                 if !untyped_empty {
                     self.reject_array_element_mismatch_at(target.ty, &value, "the assignment target", assign.span.line)?;
+                }
+                if compound_assign_binop(assign.op).is_none() {
+                    self.check_unguarded_option_assign(assign_target, &target, &value, assign.span.line, ctx)?;
                 }
 
                 // E1052: Check for self mutation in immutable fn method
@@ -1454,10 +1645,17 @@ impl Lowerer {
                 } else {
                     // Regular if (no pattern)
                     let condition = self.lower_condition(&if_stmt.condition, ctx)?;
-                    let then_block = self.lower_block(&if_stmt.then_block, ctx)?;
+                    let mut then_guards = Vec::new();
+                    collect_presence_guard_subjects(&if_stmt.condition, &mut then_guards);
+                    let then_block = self.lower_guarded_block(&if_stmt.then_block, &then_guards, ctx)?;
 
                     let else_block = if let Some(eb) = &if_stmt.else_block {
-                        Some(self.lower_block(eb, ctx)?)
+                        let else_guards: Vec<&str> = if if_stmt.elif_branches.is_empty() {
+                            absence_guard_subject_expr(&if_stmt.condition).into_iter().collect()
+                        } else {
+                            Vec::new()
+                        };
+                        Some(self.lower_guarded_block(eb, &else_guards, ctx)?)
                     } else {
                         None
                     };

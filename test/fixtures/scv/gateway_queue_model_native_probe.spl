@@ -1,0 +1,74 @@
+# Standalone diagnostic of the queue model and wire recovery only.
+# This does not execute a remote write, durable store, or worker process.
+use app.scv.gateway_github_publish_contract_v2.{ScvGatewayGithubPublishResultV2, scv_gateway_github_topic_ref_v2}
+use app.scv.gateway_publish_queue_v1.*
+use std.common.crypto.sha256.{sha256_text}
+
+fn prepared_queue_probe(request_id: text) -> ScvGatewayGithubPublishResultV2:
+    ScvGatewayGithubPublishResultV2(state: "export_prepared", publication: "not_acceptance",
+        repository_id: "repo-fixture", principal_id: "queue-owner", request_id: request_id,
+        base_ref: "refs/heads/main", expected_base_head: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        topic_ref: scv_gateway_github_topic_ref_v2("repo-fixture", "queue-owner", request_id),
+        candidate_oid: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        content_sha256: sha256_text("repo-fixture/{request_id}"))
+
+fn main() -> i64:
+    val prepared = prepared_queue_probe("one")
+    val admitted = scv_gateway_queue_enqueue_v1(scv_gateway_queue_empty_v1(), prepared, 10).unwrap()
+    val bytes = scv_gateway_queue_encode_v1(admitted).unwrap()
+    val reopened = scv_gateway_queue_decode_v1(bytes).unwrap()
+    val repeated = scv_gateway_queue_enqueue_v1(reopened, prepared, 11).unwrap()
+    if repeated.jobs.len() != 1 or repeated.jobs[0].admitted_at != 10 or
+            scv_gateway_queue_encode_v1(repeated).unwrap() != bytes:
+        print "FAIL: exact admitted identity round-trip"
+        return 1
+    var changed = prepared
+    changed.content_sha256 = sha256_text("different")
+    if not scv_gateway_queue_enqueue_v1(repeated, changed, 11).is_err():
+        print "FAIL: changed immutable request admitted"
+        return 2
+
+    val first = scv_gateway_queue_claim_v1(repeated, 10, 5, "worker-a", 1).unwrap()
+    val job = first.job.unwrap()
+    val frozen = scv_gateway_queue_decode_v1(scv_gateway_queue_encode_v1(first.queue).unwrap()).unwrap()
+    val early = scv_gateway_queue_claim_v1(frozen, 14, 5, "worker-b", 1).unwrap()
+    if not early.job.is_none():
+        print "FAIL: publish lease reclaimed before expiry"
+        return 8
+    val recovered = scv_gateway_queue_claim_v1(early.queue, 16, 5, "worker-b", 1).unwrap()
+    val resumed = recovered.job.unwrap()
+    if resumed.key != job.key or resumed.state != "lease_reconcile" or resumed.fence != job.fence + 1:
+        print "FAIL: expired publish lease did not become fenced reconciliation"
+        return 3
+    val evidence = sha256_text("synthetic exact readback")
+    if not scv_gateway_queue_finish_v1(recovered.queue, job.key, "worker-a", job.fence, 16,
+            "published", job.candidate_oid, evidence, 0).is_err():
+        print "FAIL: expired owner authorized"
+        return 4
+    if not scv_gateway_queue_finish_v1(recovered.queue, job.key, "worker-b", job.fence, 16,
+            "published", job.candidate_oid, evidence, 0).is_err():
+        print "FAIL: current owner with stale fence authorized"
+        return 9
+    val different = "cccccccccccccccccccccccccccccccccccccccc"
+    if not scv_gateway_queue_finish_v1(recovered.queue, resumed.key, "worker-b", resumed.fence, 16,
+            "published", different, evidence, 0).is_err():
+        print "FAIL: mismatched observation authorized"
+        return 5
+    val completed = scv_gateway_queue_finish_v1(recovered.queue, resumed.key, "worker-b", resumed.fence, 16,
+        "published", resumed.candidate_oid, evidence, 0).unwrap()
+    if completed.jobs.len() != 1 or completed.jobs[0].state != "published" or
+            not scv_gateway_queue_claim_v1(completed, 17, 5, "worker-c", 1).unwrap().job.is_none():
+        print "FAIL: exact readback did not settle one terminal identity"
+        return 6
+
+    val conflict_queue = scv_gateway_queue_enqueue_v1(scv_gateway_queue_empty_v1(), prepared_queue_probe("base"), 1).unwrap()
+    val conflict_claim = scv_gateway_queue_claim_v1(conflict_queue, 1, 5, "worker", 1).unwrap()
+    val conflict_job = conflict_claim.job.unwrap()
+    val conflict = scv_gateway_queue_finish_v1(conflict_claim.queue, conflict_job.key, "worker",
+        conflict_job.fence, 2, "base_conflict", different, sha256_text("synthetic changed base"), 0).unwrap()
+    if conflict.jobs[0].state != "base_conflict" or
+            not scv_gateway_queue_claim_v1(conflict, 20, 5, "worker", 1).unwrap().job.is_none():
+        print "FAIL: base conflict was not terminal"
+        return 7
+    print "PASS gateway_queue_model_native_probe: immutable identity, wire recovery, fencing, exact observation, base conflict"
+    0

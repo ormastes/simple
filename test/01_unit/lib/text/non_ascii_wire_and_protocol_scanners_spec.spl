@@ -1,0 +1,183 @@
+# Regression spec for doc/08_tracking/bug/len_bounded_byte_scanners_non_ascii_2026_11_14.md
+# Covers wire, JSON, protocol, and pure-twin scanners on multi-byte UTF-8 inputs
+# (2-byte é, 3-byte € / 日 / 本 / 語, 4-byte 😀) where char len() < byte_len().
+
+use std.spec.*
+use std.spec.step
+use std.common.str_pure_twins.{
+    twin_remove_prefix, twin_remove_suffix,
+    twin_trim_start_matches, twin_trim_end_matches,
+    twin_replace_first, twin_find_all,
+    twin_partition, twin_rpartition, twin_zfill
+}
+use common.ui.patch.{UIPatch, PatchKind}
+use common.ui.patch_wire.{encode_patch, decode_patch, PatchEnvelope, encode_envelope, decode_envelope}
+use common.ui.access.{UiAccessSnapshot, UI_ACCESS_PROTOCOL_VERSION}
+use common.ui.snapshot_wire.{encode_snapshot, decode_snapshot}
+use std.nogc_sync_mut.lsp.lsp_json.{extract_field, extract_field_raw, extract_nested, extract_nested_raw}
+use std.nogc_async_mut.mcp.fileio_json.{extract_json_string_v2, extract_json_value, parse_params_json}
+use std.nogc_sync_mut.mcp_sdk.core.jsonrpc.{jsonrpc_parse_params, jsonrpc_error_code, jsonrpc_error_message}
+use app.toolingd.protocol_adapters.framing.{tooling_edge_encode_frame_v1, tooling_edge_decode_frame_v1, ToolingEdgeStatusV1}
+use app.protocol.framing.{frame_parse_decimal, frame_encode}
+use app.cli.query_diagnostics.{_count_check_output_diagnostics_clean, _collect_check_output_diagnostics_json_clean}
+use app.cli_debug._DebugCommands.session_and_backend.{extract_json_field}
+use app.llm_caret.tools.{_json_get_int, parse_tool_use_blocks, parse_tool_use_tags}
+use app.llm_dashboard.data.jsonl_parser.{json_str, json_obj}
+use app.scv.db.github_provider.{db_github_json_depth, db_github_safe_component}
+use app.test_dep_graph_shared.{dep_graph_unescape_text}
+use compiler.tools.duplicate_check.ollama_client.{parse_first_float_array}
+
+describe "non-ASCII UTF-8 safety in wire, JSON, protocol, and twin scanners":
+    it "str_pure_twins prefix/suffix/replace/find_all/partition handle multibyte UTF-8":
+        step("exercise multibyte prefixes, suffixes, patterns, and byte offsets")
+        expect(twin_remove_prefix("caf\u{e9}!", "caf\u{e9}")).to_equal("!")
+        expect(twin_remove_suffix("!\u{96ea}\u{1f600}", "\u{96ea}\u{1f600}")).to_equal("!")
+        expect(twin_trim_start_matches("\u{e9}\u{e9}ok", "\u{e9}")).to_equal("ok")
+        expect(twin_trim_end_matches("ok\u{1f600}\u{1f600}", "\u{1f600}")).to_equal("ok")
+        expect(twin_replace_first("a\u{e9}b\u{e9}", "\u{e9}", "\u{20ac}")).to_equal("a\u{20ac}b\u{e9}")
+        expect(twin_find_all("a\u{e9}b\u{e9}", "\u{e9}")).to_equal([1, 4])
+        expect(twin_partition("a\u{1f600}b", "\u{1f600}")).to_equal(["a", "\u{1f600}", "b"])
+        expect(twin_rpartition("a\u{20ac}b\u{20ac}c", "\u{20ac}")).to_equal(["a\u{20ac}b", "\u{20ac}", "c"])
+        expect(twin_zfill("\u{e9}", 3)).to_equal("00\u{e9}")
+
+    it "UI patch_wire and snapshot_wire round-trip multibyte JSON fields":
+        step("encode and decode UIPatch, PatchEnvelope, and UiAccessSnapshot with UTF-8")
+        val patch = UIPatch(
+            kind: PatchKind.UpdateProp,
+            target_id: "surf#\u{e9}\u{1f600}",
+            parent_id: "",
+            prop_key: "label\u{20ac}",
+            prop_value: "caf\u{e9} \u{96ea}\u{1f600}",
+            node: nil
+        )
+        val decoded_patch = decode_patch(encode_patch(patch)).unwrap()
+        expect(decoded_patch.target_id).to_equal("surf#\u{e9}\u{1f600}")
+        expect(decoded_patch.prop_key).to_equal("label\u{20ac}")
+        expect(decoded_patch.prop_value).to_equal("caf\u{e9} \u{96ea}\u{1f600}")
+
+        val q = "\""
+        val lb = "{"
+        val rb = "}"
+        val nested_json = lb +
+            q + "op" + q + ":" + q + "insert_child" + q + "," +
+            q + "parent" + q + ":" + q + "p\u{1f600}" + q + "," +
+            q + "node" + q + ":" + lb + q + "canonical_id" + q + ":" + q + "c#\u{e9}\u{20ac}" + q + rb +
+            rb
+        val ins = decode_patch(nested_json).unwrap()
+        expect(ins.parent_id).to_equal("p\u{1f600}")
+        expect(ins.target_id).to_equal("c#\u{e9}\u{20ac}")
+
+        val env = PatchEnvelope(
+            session_id: "sess-\u{e9}\u{1f600}",
+            snapshot_revision: 42 as u64,
+            from_sequence: 1,
+            to_sequence: 9,
+            patches: []
+        )
+        val dec_env = decode_envelope(encode_envelope(env)).unwrap()
+        expect(dec_env.session_id).to_equal("sess-\u{e9}\u{1f600}")
+        expect(dec_env.to_sequence).to_equal(9)
+
+        val snap = UiAccessSnapshot(
+            protocol_version: UI_ACCESS_PROTOCOL_VERSION,
+            snapshot_revision: 7 as u64,
+            mode: "mode-\u{e9}\u{20ac}",
+            active_surface: "surf-\u{1f600}",
+            surfaces: [],
+            nodes: [],
+            recent_events: []
+        )
+        val dec_snap = decode_snapshot(encode_snapshot(snap, 7 as u64)).unwrap()
+        expect(dec_snap.snapshot.mode).to_equal("mode-\u{e9}\u{20ac}")
+        expect(dec_snap.snapshot.active_surface).to_equal("surf-\u{1f600}")
+
+    it "LSP, MCP fileio, and jsonrpc JSON scanners preserve multibyte UTF-8":
+        step("extract fields, params, and errors containing multibyte UTF-8")
+        val q = "\""
+        val lb = "{"
+        val rb = "}"
+        val lsp_msg = lb +
+            q + "id" + q + ":3," +
+            q + "params" + q + ":" + lb +
+                q + "k\u{e9}" + q + ":" + q + "caf\u{e9} \u{20ac} \u{1f600}" + q +
+            rb +
+            rb
+        expect(extract_nested(lsp_msg, "k\u{e9}")).to_equal("caf\u{e9} \u{20ac} \u{1f600}")
+        expect(extract_nested_raw(lsp_msg, "k\u{e9}")).to_equal(q + "caf\u{e9} \u{20ac} \u{1f600}" + q)
+        expect(extract_field(lsp_msg, "k\u{e9}")).to_equal("caf\u{e9} \u{20ac} \u{1f600}")
+        expect(extract_field_raw(lsp_msg, "k\u{e9}")).to_equal(q + "caf\u{e9} \u{20ac} \u{1f600}" + q)
+
+        val fileio_msg = lb +
+            q + "lead" + q + ":" + q + "\u{e9}\u{96ea}\u{1f600}" + q + "," +
+            q + "params" + q + ":" + lb + q + "path\u{e9}" + q + ":" + q + "/tmp/caf\u{e9}/\u{1f600}.spl" + q + "," + q + "count" + q + ":12" + rb +
+            rb
+        expect(extract_json_string_v2(fileio_msg, "path\u{e9}")).to_equal("/tmp/caf\u{e9}/\u{1f600}.spl")
+        expect(extract_json_value(fileio_msg, "count")).to_equal("12")
+        expect(parse_params_json(fileio_msg)).to_contain("/tmp/caf\u{e9}/\u{1f600}.spl")
+
+        val rpc_msg = lb +
+            q + "jsonrpc" + q + ":" + q + "2.0" + q + "," +
+            q + "params" + q + ":" + lb + q + "txt" + q + ":" + q + "caf\u{e9} \u{96ea} \u{1f600}" + q + rb +
+            rb
+        expect(jsonrpc_parse_params(rpc_msg)).to_equal(lb + q + "txt" + q + ":" + q + "caf\u{e9} \u{96ea} \u{1f600}" + q + rb)
+        val rpc_err = lb +
+            q + "error" + q + ":" + lb + q + "code" + q + ":-32602," + q + "message" + q + ":" + q + "bad \u{e9}\u{1f600}" + q + rb +
+            rb
+        expect(jsonrpc_error_code(rpc_err)).to_equal(-32602)
+        expect(jsonrpc_error_message(rpc_err)).to_equal("bad \u{e9}\u{1f600}")
+
+    it "protocol framing, diagnostics, tools, jsonl, github, dep_graph, and ollama handle multibyte UTF-8":
+        step("verify framing, diagnostics, tool calls, jsonl, github depth, dep_graph unescape, and float arrays")
+        val q = "\""
+        val lb = "{"
+        val rb = "}"
+        val body = lb + q + "msg" + q + ":" + q + "caf\u{e9} \u{20ac} \u{1f600}" + q + rb
+        val framed = tooling_edge_encode_frame_v1(body)
+        val dec = tooling_edge_decode_frame_v1(framed)
+        expect(dec.status).to_equal(ToolingEdgeStatusV1.Ok)
+        expect(dec.body).to_equal(body)
+        expect(frame_parse_decimal("42abc")).to_equal(42)
+        expect(frame_encode(body).starts_with("Content-Length: " + body.byte_len().to_text())).to_equal(true)
+
+        val long_diag = "a.spl:1:1: error: " + "\u{1f600}".repeat(20) + "\na.spl:2:1: warning: tail\n"
+        expect(_count_check_output_diagnostics_clean("a.spl", long_diag)).to_equal(2)
+        expect(_collect_check_output_diagnostics_json_clean("a.spl", long_diag).len()).to_equal(2)
+        val nonascii_file_diag = _collect_check_output_diagnostics_json_clean("caf\u{e9}.spl", "caf\u{e9}.spl:3:4: error: bad")
+        expect(nonascii_file_diag.len()).to_equal(1)
+        expect(nonascii_file_diag[0]).to_contain("\"line\":3")
+        expect(nonascii_file_diag[0]).to_contain("\"col\":4")
+
+        val dbg_json = lb + q + "output" + q + ":" + q + "caf\u{e9} \u{96ea} \u{1f600}" + q + rb
+        expect(extract_json_field(dbg_json, "output")).to_equal("caf\u{e9} \u{96ea} \u{1f600}")
+
+        val tool_json = "[" + lb +
+            q + "type" + q + ":" + q + "tool_use" + q + "," +
+            q + "id" + q + ":" + q + "t1" + q + "," +
+            q + "name" + q + ":" + q + "write_file" + q + "," +
+            q + "input" + q + ":" + lb + q + "content" + q + ":" + q + "caf\u{e9} \u{96ea} \u{1f600}" + q + "," + q + "n" + q + ":5" + rb +
+            rb + "]"
+        val blocks = parse_tool_use_blocks(tool_json)
+        expect(blocks.len()).to_equal(1)
+        expect(blocks[0].input).to_contain("caf\u{e9} \u{96ea} \u{1f600}")
+        expect(_json_get_int(blocks[0].input, "n", 0)).to_equal(5)
+
+        val tag_src = "<tool_use>" + lb + q + "name" + q + ":" + q + "echo" + q + "," + q + "input" + q + ":" + lb + q + "v" + q + ":" + q + "\u{e9}\u{1f600}" + q + rb + rb + "</tool_use>"
+        val tags = parse_tool_use_tags(tag_src)
+        expect(tags.len()).to_equal(1)
+        expect(tags[0].input).to_contain("\u{e9}\u{1f600}")
+
+        val jsonl = lb + q + "type" + q + ":" + q + "tool_use" + q + "," + q + "input" + q + ":" + lb + q + "prompt" + q + ":" + q + "caf\u{e9} \u{96ea} \u{1f600}" + q + rb + rb
+        val inp = json_obj(jsonl, "input")
+        expect(json_str(inp, "prompt")).to_equal("caf\u{e9} \u{96ea} \u{1f600}")
+
+        val gh_body = lb + q + "title" + q + ":" + q + "caf\u{e9} \u{96ea} \u{1f600}" + q + "," + q + "nested" + q + ":" + lb + q + "ok" + q + ":true" + rb + rb
+        expect(db_github_json_depth(gh_body).is_ok()).to_equal(true)
+        expect(db_github_safe_component("ab\u{1f600}", false)).to_equal(false)
+
+        expect(dep_graph_unescape_text("a\\nb\\\u{e9}c")).to_equal("a\nb\u{e9}c")
+
+        val ollama_json = lb + q + "note" + q + ":" + q + "\u{e9}\u{96ea}\u{1f600}" + q + "," + q + "embeddings" + q + ":[[1.5, 2.25]]" + rb
+        val floats = parse_first_float_array(ollama_json, 0)
+        expect(floats.len()).to_equal(2)
+        expect(floats[0]).to_equal(1.5)
+        expect(floats[1]).to_equal(2.25)

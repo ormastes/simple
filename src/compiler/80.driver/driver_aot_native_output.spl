@@ -243,6 +243,7 @@ use compiler.driver.driver_ice_boundary.{
 use std.common.crypto.sha256.{sha256_text}
 use compiler.driver.cache.native_build_environment_identity.{NativeBuildEnvironmentFingerprintV1, native_build_module_environment_fingerprint_v1,
     native_build_post_mir_environment_pair_v2, native_build_ordinary_scv_environment_pair_v1}
+use compiler.driver.driver_preclosed_alias_authority_v2.{preclosed_alias_owner_revalidate_v2}
 use compiler.driver.driver_build.native_entry_closure_receipt.{native_post_mir_source_admission_validate_v1, native_post_mir_source_admission_unpack_v1,
     native_post_mir_reuse_authority_unpack_v2, native_ordinary_scv_file_worker_transport_allowed_v1}
 use std.nogc_sync_mut.sffi.fs.{file_create_excl}
@@ -2442,15 +2443,23 @@ impl CompilerDriver:
         var ordinary_scv_transport_environment = ""
         var ordinary_scv_module_environment = ""
         if ctx.native_ordinary_scv_source_admission_owner_v1.len() > 0 or
-                ctx.native_ordinary_scv_authority_owner_v1.len() > 0:
+                ctx.native_ordinary_scv_authority_owner_v1.len() > 0 or ctx.native_ordinary_scv_alias_owner_v2.len() > 0:
             if post_mir_reuse_requested or (env_get_nullable("SIMPLE_NATIVE_POST_MIR_SOURCE_PROOF") ?? "") == "1":
                 return CompileResult.CodegenError("ordinary SCV source proof mode changed after admission")
             val unpacked = native_post_mir_source_admission_unpack_v1(
                 ctx.native_ordinary_scv_source_admission_owner_v1)
             if unpacked.is_err(): return CompileResult.CodegenError(unpacked.unwrap_err())
             val proof = unpacked.unwrap()
-            val checked = native_post_mir_source_admission_validate_v1(
-                proof, ctx.source_paths_owner, ctx.source_identities_owner, ctx.source_byte_lengths_owner)
+            val checked = if ctx.native_ordinary_scv_alias_owner_v2.len() > 0:
+                val physical = preclosed_alias_owner_revalidate_v2(proof.snapshot_root,
+                    ctx.native_ordinary_scv_alias_owner_v2, ctx.source_paths_owner, ctx.source_authored_paths_owner,
+                    ctx.source_module_names_owner, ctx.source_identities_owner, ctx.source_byte_lengths_owner)
+                if physical.is_err(): return CompileResult.CodegenError(physical.unwrap_err())
+                val rows = physical.unwrap()
+                native_post_mir_source_admission_validate_v1(proof, rows.paths, rows.digests, rows.byte_counts)
+            else:
+                native_post_mir_source_admission_validate_v1(
+                    proof, ctx.source_paths_owner, ctx.source_identities_owner, ctx.source_byte_lengths_owner)
             if checked.is_err(): return CompileResult.CodegenError(checked.unwrap_err())
             val authority = native_post_mir_reuse_authority_unpack_v2(
                 ctx.native_ordinary_scv_authority_owner_v1, proof)
@@ -2469,7 +2478,10 @@ impl CompilerDriver:
                     (env_get_nullable("SIMPLE_PHASE2_COMPATIBILITY_MANIFEST_READ") ?? "") != "" or
                     (env_get_nullable("SIMPLE_PHASE2_COMPATIBILITY_MANIFEST_WRITE") ?? "") != "")
             if ordinary_scope_allowed:
-                ordinary_scv_module_environment = pair.unwrap().1
+                ordinary_scv_module_environment = if ctx.native_ordinary_scv_alias_owner_v2.len() > 0:
+                    sha256_text("native-ordinary-scv-alias-map-witness-v2|" + pair.unwrap().1 + "|" + ctx.native_ordinary_scv_alias_owner_v2[3])
+                else:
+                    pair.unwrap().1
                 if trace:
                     print "native-ordinary-scv-module-env-v1 role=file-worker-object transport={ordinary_scv_transport_environment} projected={ordinary_scv_module_environment}"
             elif trace:

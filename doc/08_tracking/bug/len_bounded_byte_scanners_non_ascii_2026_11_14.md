@@ -248,3 +248,35 @@ Spec: test/01_unit/lib/text/text_unit_parity_scanner_spec.spl
   - `test/01_unit/app/llm_caret/session_spec.spl`: **10/10 PASS**
   - `test/01_unit/app/llm_caret/claude_api_spec.spl`: **23/23 PASS**
   - `test/01_unit/app/llm_caret/openai_api_spec.spl`: **21/21 PASS**
+
+## 2026-12-09 Wave N+6 Wire/JSON/Protocol/Twin Caller Migration (`work/goal-w6-p2-scanner-json-ssp-20261209`)
+
+- **Migrated 20 disjoint wire/JSON/LSP/MCP/protocol/CLI/twin files to byte-consistent (`byte_len()`, `byte_at()`, `substring()`/`slice()`) scanning:**
+  - `src/lib/common/str_pure_twins.spl` (`twin_remove_prefix`, `twin_remove_suffix`, `twin_trim_start_matches`, `twin_trim_end_matches`, `twin_pad_char`, `twin_zfill`, `twin_repeat`, `twin_squeeze`, `twin_replace_first`, `twin_find_all`, `twin_partition`, `twin_rpartition`)
+  - `src/lib/common/ui/patch_wire.spl` (`_extract_text_field`, `_extract_nested_text_field`, `_find_from`) and `src/lib/common/ui/snapshot_wire.spl` (`_sw_extract_num`, `_sw_extract_str`)
+  - `src/lib/nogc_sync_mut/lsp/lsp_json.spl`, `src/lib/nogc_async_mut/lsp/lsp_json.spl`, `src/lib/gc_async_mut/lsp/lsp_json.spl` (`extract_field`, `extract_field_raw`, `extract_nested`, `extract_nested_raw`)
+  - `src/lib/nogc_async_mut/mcp/fileio_json.spl` (`extract_json_string_v2`, `extract_json_value`, `parse_params_json`)
+  - `src/lib/nogc_sync_mut/mcp_sdk/core/jsonrpc.spl` (`jsonrpc_parse_params`, `jsonrpc_error_code`, `jsonrpc_error_message`)
+  - `src/app/toolingd/protocol_adapters/framing.spl` (`_decimal`, `tooling_edge_decode_frame_v1`, `tooling_edge_encode_frame_v1`) and `src/app/protocol/framing.spl` (`frame_parse_decimal`)
+  - `src/app/cli/query_diagnostics.spl` (`_count_check_output_diagnostics_clean`, `_collect_check_output_diagnostics_json_clean`, `_extract_query_check_diagnostics`, `query_check_line_to_diagnostic_v1`, `_strip_diag_severity_prefix`) + `test/01_unit/app/cli/query_check_output_line_cursor_spec.spl`
+  - `src/app/cli_debug/_DebugCommands/session_and_backend.spl` (`extract_json_field`)
+  - `src/app/llm_caret/tools.spl` (`_json_get_int`, `_extract_object_at`, `_rfind_brace`, `_extract_input_object`, `parse_tool_use_blocks`, `parse_tool_use_tags`)
+  - `src/app/llm_caret/messaging/adapter/server/primitive_dispatch.spl` (`primitive_http_find`, `primitive_http_text`, `primitive_http_i64`, `primitive_http_query_i64`) and `src/app/llm_caret/messaging/mcp/protocol.spl` (`write_message`, `find_text`, `arg_text`, `arg_i64`)
+  - `src/app/llm_dashboard/data/jsonl_parser.spl` (`json_str`, `json_obj`) and `src/app/llm_dashboard/collectors/schedule_collector.spl` (`_extract_field`)
+  - `src/app/scv/db/github_provider.spl` (`db_github_safe_component`, `db_github_decimal`, `db_github_source_validate`, `db_github_json_depth`, `db_github_response`, `db_github_oid_valid`)
+  - `src/app/test_dep_graph_shared.spl` (`dep_graph_unescape_text`), `src/app/lint/render_adapter.spl` (`extract_message`), and `src/compiler/90.tools/duplicate_check/ollama_client.spl` (`parse_first_float_array`, `parse_float_array_from`)
+- **Baselines pruned:** removed 24 cleared rows from `scripts/check/text_len_bounded_byte_scan_baseline.txt` (**750 -> 726**) and 29 cleared rows from `scripts/check/text_len_unit_mix_baseline.txt` (**708 -> 679**); `check-text-len-unit-mix.shs` reports 0 new and 0 remaining hits across all 20 modified files (431 functions checked).
+- **Verified (`--mode=interpreter`):**
+  - `test/01_unit/lib/text/non_ascii_wire_and_protocol_scanners_spec.spl`: **4/4 PASS** (new regression spec)
+  - `test/01_unit/lib/text/non_ascii_mcp_sdk_scanners_spec.spl`: **3/3 PASS**
+  - `test/01_unit/lib/text/text_unit_parity_scanner_spec.spl`: **3/3 PASS**
+  - `test/01_unit/app/cli/query_diagnostics_spec.spl`: **15/15 PASS**
+  - `test/01_unit/app/cli/query_check_output_line_cursor_spec.spl`: **2/2 PASS**
+  - `test/01_unit/app/mcp_unit/mcp_jsonrpc_spec.spl`: **23/23 PASS**
+  - `test/01_unit/app/mcp/fileio_main_spec.spl`: **34/34 PASS**
+  - `test/01_unit/app/llm_caret/tools_spec.spl`: **52/52 PASS**
+  - `test/01_unit/app/svim/toolingd_adapter_spec.spl`: **6/6 PASS**
+  - `test/01_unit/app/protocol/jsonrpc_framing_spec.spl`: **26/26 PASS**
+  - `test/01_unit/app/scv/github_provider_spec.spl`: **9/9 PASS**
+  - `test/01_unit/app/duplicate_check/semantic_spec.spl`: **41/41 PASS**
+  - `test/01_unit/app/lsp_handlers_spec.spl`: **8/8 PASS**
