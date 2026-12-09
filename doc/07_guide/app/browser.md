@@ -34,9 +34,8 @@ interpreted seed, against a local three-page site; each repaint ~0.5s):
 - Link click, Back / Forward / Reload buttons, and the page shortcuts
   (Backspace or Left = Back, Right = Forward, R or F5 = Reload, Escape = stop
   a load, otherwise close the window).
-- Scrolling with Up/Down, PageUp/PageDown and Home/End, including pages that
-  carry `<script>`. The wheel is wired the same way (`MouseWheel` ->
-  `_clamp_scroll_delta`) but was not exercised in that run.
+- Scrolling with the wheel, Up/Down, PageUp/PageDown and Home/End, including
+  pages that carry `<script>`.
 - Page forms: click a text field to focus it, type, Backspace, Enter to submit;
   click a button to run its `onclick` and submit its form. While a text field
   is focused it owns the keyboard (Backspace edits, Escape leaves the field).
@@ -52,9 +51,15 @@ Known gaps (2026-12-09):
 - A failed navigation (TLS refused, DNS) keeps the previous page and reports
   only in the status bar.
 - Navigation is synchronous: no frame is presented while a page loads.
-- `--ui-access-port=<port>` serves `/api/test/ready` and
-  `/api/test/ui/{snapshot,click,type,capture,quit}` on 127.0.0.1; `click` and
-  `type` enter at the shell, after the winit event decode.
+- `https://wikipedia.org` kills the process (exit 139) about a minute after
+  Enter, after `rt_font_glyph_index: font handle ... is not live` errors. Cause
+  not found.
+- A form with `method="post"` is sent without its body
+  (`pump_pending_document` passes only URL, method and headers).
+
+Automation: `--ui-access-port=<port>` serves `/api/test/ready` and
+`/api/test/ui/{snapshot,click,type,capture,quit}` on 127.0.0.1; `click` and
+`type` enter at the shell, after the winit event decode.
 
 Requirements:
 - `build/sffi/libspl_winit.<so|dylib|dll>` — build with

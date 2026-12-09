@@ -19,7 +19,12 @@ interactive shell (`simple browser --open`), driven through the same
 2. Clicking a submit button submits the form with the edited values.
 3. Back and Forward leave a finished load (Forward available, nothing left
    to stop).
-4. The shell paints the live session document, not the raw fetched source.
+4. The shell paints the live session document, not the raw fetched source,
+   and a page that carries a script still scrolls.
+
+Example 3 lets the session request `https://shell.test/site.css` (a reserved
+TLD, so one failed DNS lookup): the queued subresource is what a traversal
+must finish.
 """
 
 use std.spec.{describe, it, expect, step}
@@ -29,7 +34,7 @@ use app.browser.browser_types.{
     BrowserWindowEvent, BrowserWindowEventKind,
     BrowserBackendPreference, BrowserPoint, BrowserViewportExtent,
     BrowserCoord, BrowserPixelSize, BrowserKeyCode, BrowserScanCode,
-    BrowserMouseButton, BrowserWheelDelta, BrowserPortNumber, BrowserShellConfig
+    BrowserScrollOffset, BrowserMouseButton, BrowserWheelDelta, BrowserPortNumber, BrowserShellConfig
 }
 use app.browser.interactive_shell.{BrowserShellSession}
 use std.common.web.browser_renderer_protocol.{browser_text_input_overlay_empty}
@@ -78,6 +83,27 @@ fn _key(canon_code: i64) -> BrowserWindowEvent:
 fn _text(ch: text) -> BrowserWindowEvent:
     _event(BrowserWindowEventKind.TextInput, _origin(), 0, ch)
 
+fn _focus_address() -> BrowserWindowEvent:
+    BrowserWindowEvent(
+        kind: BrowserWindowEventKind.KeyDown,
+        x: BrowserCoord(value: 0),
+        y: BrowserCoord(value: 0),
+        width: BrowserPixelSize(value: 0),
+        height: BrowserPixelSize(value: 0),
+        wheel_x: BrowserWheelDelta(value: 0),
+        wheel_y: BrowserWheelDelta(value: 0),
+        button: BrowserMouseButton(value: 0),
+        keycode: BrowserKeyCode(value: CANON_L),
+        scancode: BrowserScanCode(value: 0),
+        text_ch: "",
+        modifiers: BrowserModifiers(
+            shift: BrowserModifierFlag.Unset,
+            ctrl: BrowserModifierFlag.Active,
+            alt: BrowserModifierFlag.Unset,
+            meta: BrowserModifierFlag.Unset
+        )
+    )
+
 fn _config() -> BrowserShellConfig:
     BrowserShellConfig(
         initial_url: "simple://home",
@@ -100,26 +126,7 @@ fn _open_form() -> BrowserShellSession:
     shell.controller.session.register_resource(FORM_URL, FORM_HTML)
     shell.controller.session.register_resource("https://shell.test/result?h=hid&a=&b=hel", RESULT_HTML)
     shell.controller.session.register_resource("https://shell.test/result?h=hid&a=x&b=", RESULT_HTML)
-    val accel = BrowserWindowEvent(
-        kind: BrowserWindowEventKind.KeyDown,
-        x: BrowserCoord(value: 0),
-        y: BrowserCoord(value: 0),
-        width: BrowserPixelSize(value: 0),
-        height: BrowserPixelSize(value: 0),
-        wheel_x: BrowserWheelDelta(value: 0),
-        wheel_y: BrowserWheelDelta(value: 0),
-        button: BrowserMouseButton(value: 0),
-        keycode: BrowserKeyCode(value: CANON_L),
-        scancode: BrowserScanCode(value: 0),
-        text_ch: "",
-        modifiers: BrowserModifiers(
-            shift: BrowserModifierFlag.Unset,
-            ctrl: BrowserModifierFlag.Active,
-            alt: BrowserModifierFlag.Unset,
-            meta: BrowserModifierFlag.Unset
-        )
-    )
-    val _ = shell.apply_window_event(accel)
+    val _ = shell.apply_window_event(_focus_address())
     val _ = shell.apply_window_event(_text(FORM_URL))
     val _ = shell.apply_window_event(_key(CANON_ENTER))
     shell
@@ -204,3 +211,40 @@ describe "Interactive shell page interaction":
         expect(forward.rendered == BrowserFlag.On).to_equal(true)
         expect(shell.controller.session.can_stop_loading()).to_equal(false)
         expect(shell.controller.session.can_go_back()).to_equal(true)
+
+    it "paints the session document of a scripted page and keeps the scroll offset":
+        val extent = BrowserViewportExtent(
+            width: BrowserPixelSize(value: 320),
+            height: BrowserPixelSize(value: 200)
+        )
+        var shell = BrowserShellSession.create_headless(_config(), extent).unwrap()
+        var rows = ""
+        var i = 0
+        while i < 40:
+            rows = rows + "<p>row {i}</p>"
+            i = i + 1
+        shell.controller.session.register_resource(
+            "https://shell.test/scripted",
+            "<html><head><title>Scripted</title></head><body>" + rows +
+                "<script>var loaded = 1;</script></body></html>"
+        )
+        val _ = shell.apply_window_event(_focus_address())
+        val _ = shell.apply_window_event(_text("https://shell.test/scripted"))
+        val _ = shell.apply_window_event(_key(CANON_ENTER))
+        expect(shell.controller.session.current_url).to_equal("https://shell.test/scripted")
+        expect(shell.page_html.contains("row 39")).to_equal(true)
+
+        step("a scripted page repaints differently once scrolled")
+        val top = shell.render_current_frame()
+        expect(top.pixels.len()).to_equal(320 * 200)
+        expect(top.backend).to_equal("cpu")
+        shell.scroll_y = BrowserScrollOffset(value: 300)
+        shell.compositor.mark_page_dirty()
+        val scrolled = shell.render_current_frame()
+        var differing = 0
+        var px = 0
+        while px < top.pixels.len():
+            if top.pixels[px] != scrolled.pixels[px]:
+                differing = differing + 1
+            px = px + 7
+        expect(differing > 0).to_equal(true)
