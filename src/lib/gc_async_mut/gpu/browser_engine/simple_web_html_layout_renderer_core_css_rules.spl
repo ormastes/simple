@@ -544,6 +544,18 @@ fn _media_group_applies(group: text, viewport_w: i32) -> bool:
                     unknown = true
                 elif viewport_w * 2 < px_x2:
                     ok = false
+            elif feat == "prefers-color-scheme":
+                val pref_val = term.substring(colon + 1, term.byte_len()).trim()
+                if pref_val != "light" and pref_val != "dark":
+                    unknown = true
+                elif pref_val != _web_active_color_scheme():
+                    ok = false
+            elif feat == "prefers-reduced-motion":
+                val pref_val = term.substring(colon + 1, term.byte_len()).trim()
+                if pref_val != "no-preference" and pref_val != "reduce":
+                    unknown = true
+                elif pref_val != _web_active_reduced_motion():
+                    ok = false
             else:
                 unknown = true
         i = rp + 1
@@ -857,6 +869,7 @@ class _CssExtractCacheEntry:
     raw_html: text
     style_key_len: i64
     style_key: text
+    media_pref_tag: text
     viewport_w: i32
     rule_limit: i32
     rules: Rules
@@ -865,6 +878,40 @@ val _CSS_EXTRACT_CACHE_MAX: i32 = 12
 var _css_extract_cache: [_CssExtractCacheEntry] = []
 var _css_extract_cache_hits_count: i64 = 0
 var _css_extract_cache_misses_count: i64 = 0
+
+# Single-element list sentinel so compiled & interpreted globals stay consistent.
+# Encodes "<color_scheme>|<reduced_motion>".
+var _web_media_pref_state: [text] = []
+
+fn _web_active_color_scheme() -> text:
+    if _web_media_pref_state.len() == 0:
+        return "light"
+    val parts = _web_media_pref_state[0].split("|")
+    if parts.len() >= 1 and parts[0] == "dark":
+        return "dark"
+    "light"
+
+fn _web_active_reduced_motion() -> text:
+    if _web_media_pref_state.len() == 0:
+        return "no-preference"
+    val parts = _web_media_pref_state[0].split("|")
+    if parts.len() >= 2 and parts[1] == "reduce":
+        return "reduce"
+    "no-preference"
+
+pub fn simple_web_current_media_preferences() -> text:
+    "{_web_active_color_scheme()}|{_web_active_reduced_motion()}"
+
+pub fn simple_web_configure_media_preferences(color_scheme: text, reduced_motion: text) -> text:
+    val norm_scheme = if color_scheme.trim().lower() == "dark": "dark" else: "light"
+    val norm_motion = if reduced_motion.trim().lower() == "reduce": "reduce" else: "no-preference"
+    val next_state = "{norm_scheme}|{norm_motion}"
+    val prev_state = simple_web_current_media_preferences()
+    _web_media_pref_state = [next_state]
+    if prev_state != next_state:
+        _css_extract_cache = []
+        web_style_cascade_memo_reset()
+    next_state
 
 # reason: test/telemetry reset hook for bounded CSS extract parse cache
 # @allow(primitive_api)
@@ -935,6 +982,7 @@ fn _css_extract_cache_store(
         raw_html: raw_html,
         style_key_len: style_key_len,
         style_key: style_key,
+        media_pref_tag: simple_web_current_media_preferences(),
         viewport_w: viewport_w,
         rule_limit: rule_limit,
         rules: rules
@@ -960,6 +1008,7 @@ fn _extract_css_vw_with_rule_limit(
     val _ppc_on = _web_phase_trace_enabled()
     val use_cache = (not trace_stages) and (not _ppc_on) and (not _web_style_trace_enabled())
     val raw_html_len = source_html.byte_len()
+    val media_pref_tag = simple_web_current_media_preferences()
     if use_cache:
         var ci = (_css_extract_cache.len() as i32) - 1
         while ci >= 0:
@@ -967,6 +1016,7 @@ fn _extract_css_vw_with_rule_limit(
             if (entry.raw_html_len == raw_html_len and
                 entry.viewport_w == viewport_w and
                 entry.rule_limit == rule_limit and
+                entry.media_pref_tag == media_pref_tag and
                 entry.raw_html == source_html):
                 _css_extract_cache_hits_count = _css_extract_cache_hits_count + 1
                 return entry.rules
@@ -993,6 +1043,7 @@ fn _extract_css_vw_with_rule_limit(
             if (entry.style_key_len == style_key_len and
                 entry.viewport_w == viewport_w and
                 entry.rule_limit == rule_limit and
+                entry.media_pref_tag == media_pref_tag and
                 entry.style_key == style_key):
                 _css_extract_cache_hits_count = _css_extract_cache_hits_count + 1
                 return entry.rules

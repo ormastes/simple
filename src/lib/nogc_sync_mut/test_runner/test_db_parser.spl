@@ -95,6 +95,40 @@ fn parse_fields(line: text) -> List<text>:
     fields
 
 # =========================================================================
+# Strict Scalar & Quote Helpers
+# =========================================================================
+
+fn _parse_strict_nonneg_int(s: text) -> i64:
+    val trimmed = s.trim()
+    if trimmed == "":
+        return -1
+    var i = 0
+    while i < trimmed.len():
+        val ch = trimmed[i]
+        if ch < "0" or ch > "9":
+            return -1
+        i = i + 1
+    trimmed.to_int() ?? -1
+
+fn _has_unclosed_quote(line: text) -> bool:
+    val trimmed = line.trim()
+    var i = 0
+    var in_quote = false
+    while i < trimmed.len():
+        val ch = trimmed[i]
+        if in_quote:
+            if ch == "\\" and i + 1 < trimmed.len():
+                i = i + 2
+                continue
+            if ch == "\"":
+                in_quote = false
+        else:
+            if ch == "\"":
+                in_quote = true
+        i = i + 1
+    in_quote
+
+# =========================================================================
 # Parse Stable DB (test_db.sdn)
 # =========================================================================
 
@@ -107,6 +141,7 @@ fn parse_stable_db(content: text) -> ParsedStableDb:
     var integrity_error = ""
 
     var current_table = ""
+    var seen_tables: List<text> = []
     var string_lines: List<text> = []
 
     val lines = content.split("\n")
@@ -125,6 +160,11 @@ fn parse_stable_db(content: text) -> ParsedStableDb:
             if current_table == "strings" and string_lines.len() > 0:
                 # Already parsed inline
                 pass
+            if table == "strings" or table == "files" or table == "suites" or table == "tests" or table == "resource_runs":
+                if seen_tables.contains(table) and integrity_error == "":
+                    integrity_error = "duplicate table header: {table}"
+                elif not seen_tables.contains(table):
+                    seen_tables.push(table)
             if table == "strings" or table == "files" or table == "suites" or table == "tests":
                 current_table = table
             elif table == "resource_runs":
@@ -152,11 +192,15 @@ fn parse_stable_db(content: text) -> ParsedStableDb:
 
         if current_table == "strings":
             # Parse: id, value
+            if _has_unclosed_quote(trimmed) and integrity_error == "":
+                integrity_error = "unterminated string literal in strings table"
             val fields = parse_fields(trimmed)
             if fields.len() == 2:
-                val sid = fields[0].to_int() ?? -1
+                val sid = _parse_strict_nonneg_int(fields[0])
                 if sid != interner.len() and integrity_error == "":
                     integrity_error = "strings IDs must be unique and contiguous"
+                if interner.index.has(fields[1]) and integrity_error == "":
+                    integrity_error = "duplicate string value in strings table"
                 interner.intern(fields[1])
             elif integrity_error == "":
                 integrity_error = "strings row does not match the V3 2-field schema"
@@ -164,12 +208,12 @@ fn parse_stable_db(content: text) -> ParsedStableDb:
         elif current_table == "files":
             val fields = parse_fields(trimmed)
             if fields.len() == 2:
-                val fid = fields[0].to_int() ?? -1
+                val fid = _parse_strict_nonneg_int(fields[0])
                 if fid != files.len() and integrity_error == "":
                     integrity_error = "file IDs must be unique and contiguous"
                 files.push(TrdFileRecord(
                     file_id: fid,
-                    path_str: fields[1].to_int() ?? -1
+                    path_str: _parse_strict_nonneg_int(fields[1])
                 ))
             elif integrity_error == "":
                 integrity_error = "file row does not match the V3 2-field schema"
@@ -177,13 +221,13 @@ fn parse_stable_db(content: text) -> ParsedStableDb:
         elif current_table == "suites":
             val fields = parse_fields(trimmed)
             if fields.len() == 3:
-                val sid = fields[0].to_int() ?? -1
+                val sid = _parse_strict_nonneg_int(fields[0])
                 if sid != suites.len() and integrity_error == "":
                     integrity_error = "suite IDs must be unique and contiguous"
                 suites.push(TrdSuiteRecord(
                     suite_id: sid,
-                    file_id: fields[1].to_int() ?? -1,
-                    name_str: fields[2].to_int() ?? -1
+                    file_id: _parse_strict_nonneg_int(fields[1]),
+                    name_str: _parse_strict_nonneg_int(fields[2])
                 ))
             elif integrity_error == "":
                 integrity_error = "suite row does not match the V3 3-field schema"
@@ -191,14 +235,16 @@ fn parse_stable_db(content: text) -> ParsedStableDb:
         elif current_table == "tests":
             val fields = parse_fields(trimmed)
             if fields.len() == 11:
-                val tid = fields[0].to_int() ?? -1
+                val tid = _parse_strict_nonneg_int(fields[0])
                 if tid != tests.len() and integrity_error == "":
                     integrity_error = "test IDs must be unique and contiguous"
+                if fields[7] != "true" and fields[7] != "false" and integrity_error == "":
+                    integrity_error = "test valid field must be true or false"
                 tests.push(TrdTestRecord(
-                    suite_id: fields[1].to_int() ?? -1,
-                    name_str: fields[2].to_int() ?? -1,
-                    category_str: fields[3].to_int() ?? -1,
-                    status_str: fields[4].to_int() ?? -1,
+                    suite_id: _parse_strict_nonneg_int(fields[1]),
+                    name_str: _parse_strict_nonneg_int(fields[2]),
+                    category_str: _parse_strict_nonneg_int(fields[3]),
+                    status_str: _parse_strict_nonneg_int(fields[4]),
                     tags_str: fields[5],
                     description_str: fields[6],
                     valid: fields[7] != "false",
@@ -292,10 +338,13 @@ fn parse_volatile_db(content: text) -> ParsedVolatileDb:
         val fields = parse_fields(trimmed)
 
         if current_table == "counters" and fields.len() >= 6:
+            val tid = _parse_strict_nonneg_int(fields[0])
+            if tid < 0:
+                continue
             val last_10 = if fields.len() >= 7: fields[6] else: ""
             val fail_rate = if fields.len() >= 8: fields[7].to_float() else: 0.0
             counters.push(TrdCounterRecord(
-                test_id: fields[0].to_int() ?? 0,
+                test_id: tid,
                 total_runs: fields[1].to_int() ?? 0,
                 passed: fields[2].to_int() ?? 0,
                 failed: fields[3].to_int() ?? 0,
@@ -306,8 +355,11 @@ fn parse_volatile_db(content: text) -> ParsedVolatileDb:
             ))
 
         elif current_table == "timing" and fields.len() >= 6:
+            val tid = _parse_strict_nonneg_int(fields[0])
+            if tid < 0:
+                continue
             timing.push(TrdTimingSummary(
-                test_id: fields[0].to_int() ?? 0,
+                test_id: tid,
                 last_ms: fields[1].to_float(),
                 p50: fields[2].to_float(),
                 p90: fields[3].to_float(),
@@ -329,16 +381,22 @@ fn parse_volatile_db(content: text) -> ParsedVolatileDb:
             ))
 
         elif current_table == "timing_runs" and fields.len() >= 4:
+            val tid = _parse_strict_nonneg_int(fields[0])
+            if tid < 0:
+                continue
             timing_runs.push(TrdTimingRun(
-                test_id: fields[0].to_int() ?? 0,
+                test_id: tid,
                 timestamp: fields[1],
                 duration_ms: fields[2].to_float(),
                 outlier: fields[3] == "true"
             ))
 
         elif current_table == "changes" and fields.len() >= 3:
+            val tid = _parse_strict_nonneg_int(fields[0])
+            if tid < 0:
+                continue
             changes.push(TrdChangeEvent(
-                test_id: fields[0].to_int() ?? 0,
+                test_id: tid,
                 change_type: fields[1],
                 run_id: fields[2]
             ))

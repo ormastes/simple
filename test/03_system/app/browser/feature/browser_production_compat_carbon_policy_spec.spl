@@ -2,7 +2,7 @@
 ## Purpose and audience
 System acceptance specification and scenario manual for the December 8, 2026 Simple Browser Production & Web Compatibility Carbon policy, M0 crash-recovery/negative-control gates, Section 3a Chrome motion comparison oracle, Section 4 paired `perf_joint_compare_v1` gates, and Section 5 frozen-denominator release gates.
 Audience: Browser shell, Engine2D, JS/SimpleScript, qualification runner, and release engineering maintainers.
-Requirements covered: REQ-BPWC-001, REQ-BPWC-002, REQ-BPWC-003, REQ-BPWC-004, REQ-BPWC-005, REQ-BPWC-006, REQ-BPWC-007, REQ-BPWC-008.
+Requirements covered: REQ-BPWC-001, REQ-BPWC-002, REQ-BPWC-003, REQ-BPWC-004, REQ-BPWC-005, REQ-BPWC-006, REQ-BPWC-007, REQ-BPWC-008, REQ-BPWC-009, REQ-BPWC-010.
 
 ## Operator workflow
 Run `SIMPLE_LIB=src bin/simple test test/03_system/app/browser/feature/browser_production_compat_carbon_policy_spec.spl --mode=interpreter` and verify `sh scripts/check/sspec-score-seed-lane.shs test/03_system/app/browser/feature/browser_production_compat_carbon_policy_spec.spl` reports zero blockers.
@@ -26,7 +26,8 @@ use app.browser.qual_policy_v1.{
     evaluate_m0_baseline_harness_gate_v1,
     evaluate_motion_comparison_gate_v1,
     evaluate_release_cohort_gate_v1,
-    evaluate_perf_joint_gate_v1
+    evaluate_perf_joint_gate_v1,
+    evaluate_gui_theme_parity_gate_v1
 }
 
 # @step: Inspect the canonical browser production and web compatibility policy SDN catalog
@@ -92,6 +93,21 @@ fn verify_release_cohort_and_perf_joint_gates(
     )
     "perf={perf_res};release={rel_res}"
 
+# @step: Evaluate unified browser GUI theme parity, WCAG AA contrast, and CSS media preference gates
+fn verify_gui_theme_parity_and_media_gate(
+    self_hosted: bool,
+    theme_count: i64,
+    contrast_milli: i64,
+    flipped_pixels: bool,
+    reduced_motion_ok: bool,
+    worker_wire_ok: bool,
+    chrome_bypass_count: i64
+) -> text:
+    evaluate_gui_theme_parity_gate_v1(
+        self_hosted, theme_count, contrast_milli, 4500,
+        flipped_pixels, reduced_motion_ok, worker_wire_ok, chrome_bypass_count
+    )
+
 describe "Simple Browser Production & Web Compatibility Carbon Policy":
 
     context "Policy manifest, owners, 10 markets, and milestones":
@@ -115,6 +131,8 @@ describe "Simple Browser Production & Web Compatibility Carbon Policy":
             expect(summary.planned_pages_target).to_equal(30000)  # oracle: Section 2 targets 30000 page fixtures
             expect(summary.planned_journeys_target).to_equal(3000)  # oracle: Section 2 targets 3000 journeys
             expect(summary.frame_4k_p95_budget_ms_tenths).to_equal(167)  # oracle: Section 4 sets 60 Hz 4K p95 <= 16.7 ms
+            expect(summary.gui_theme_count).to_equal(4)  # oracle: 4 canonical themes registered
+            expect(summary.gui_theme_contrast_min_milli).to_equal(4500)  # oracle: WCAG AA contrast floor
 
     context "M0 reproducible baseline, negative controls, and crash recovery":
         it "accepts self-hosted M0 when wrong screenshot, broken click, and killed renderer fail/recover accurately":
@@ -208,3 +226,17 @@ describe "Simple Browser Production & Web Compatibility Carbon Policy":
             expect(low_blocks_and_single_rc).to_contain("release=FAIL_CANDIDATE_OR_ROLLBACK")
             expect(no_rollback).to_contain("release=FAIL_CANDIDATE_OR_ROLLBACK")
             expect(bad_sdn.ok).to_be(false)
+
+    context "Unified GUI theme parity and CSS media preference gate":
+        it "passes self-hosted 4-theme parity above WCAG AA floor and rejects contrast/media/bypass failures":
+            # @req REQ-BPWC-009
+            # @req REQ-BPWC-010
+            step("Verify GUI theme parity gate passes when all 4 themes, WCAG AA contrast, @media flips, and worker wire pass")
+            val theme_pass = verify_gui_theme_parity_and_media_gate(true, 4, 6416, true, true, true, 0)
+            val theme_bypass = verify_gui_theme_parity_and_media_gate(true, 4, 6416, true, true, true, 1)
+            val theme_seed = verify_gui_theme_parity_and_media_gate(false, 4, 6416, true, true, true, 0)
+            # @capture(protocol_text): PASS, FAIL_HARDCODED_CHROME_BYPASS, and DIAGNOSTIC_SEED_ONLY verdicts
+            step("Assert PASS and fail-closed GUI theme gate diagnostics")
+            expect(theme_pass).to_equal("PASS")
+            expect(theme_bypass).to_equal("FAIL_HARDCODED_CHROME_BYPASS")
+            expect(theme_seed).to_equal("DIAGNOSTIC_SEED_ONLY")

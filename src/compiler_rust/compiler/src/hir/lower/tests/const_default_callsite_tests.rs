@@ -276,3 +276,74 @@ fn unknown_or_payload_enum_variant_default_stays_rejected() {
         assert!(err.contains(NOT_CONSTANT), "{head}: {err}");
     }
 }
+
+/// Caller body HIR for `call` (spans excluded), with `head` declaring `mk`.
+fn caller_body(head: &str, ret: &str, call: &str) -> String {
+    let text = lower_text(&format!("{head}fn caller() -> {ret}:\n    {call}\n")).unwrap_or_else(|e| panic!("{call}: {e}"));
+    let start = text.find("body:").expect("body field");
+    let end = text[start..].find(", visibility:").expect("visibility field") + start;
+    text[start..end].to_string()
+}
+
+/// A module-level `val` bound to a scalar literal is as constant as a
+/// `const`: an omitting call is filled exactly as if the literal had been
+/// passed explicitly. An integer annotation other than `i64` keeps its type:
+/// the slot is filled like the typed literal `268435456u64`
+/// (`read_only_file_view_open_v1`'s `address_space_budget: u64 =
+/// FILE_VIEW_DEFAULT_ADDRESS_SPACE_BUDGET_V1`, with
+/// `val FILE_VIEW_DEFAULT_ADDRESS_SPACE_BUDGET_V1: u64 = 268435456`).
+#[test]
+fn typed_and_untyped_val_literal_defaults_fill_like_explicit_argument() {
+    let cases = [
+        ("val B: u64 = 268435456\n", "u64", "268435456u64"),
+        ("val B = 7\n", "i64", "7"),
+        ("val B: i64 = 7\n", "i64", "7"),
+        ("val B: i32 = 7\n", "i32", "7i32"),
+        ("val B: u8 = 255\n", "u8", "255u8"),
+        ("val B: text = \"blocked\"\n", "text", "\"blocked\""),
+        ("const B: u64 = 5\n", "u64", "5u64"),
+    ];
+    for (decl, ty, literal) in cases {
+        let head = format!("{decl}\nfn mk(a: i64, b: {ty} = B) -> {ty}:\n    b\n");
+        let explicit = caller_body(&head, ty, &format!("mk(1, {literal})"));
+        for call in ["mk(1)", "mk(a: 1)"] {
+            let filled = caller_body(&head, ty, call);
+            assert_eq!(filled, explicit, "{decl} {call}: filled default must lower like the explicit argument");
+        }
+    }
+}
+
+#[test]
+fn imported_val_literal_default_resolves_in_callee_scope() {
+    for decl in ["val STATUS = \"callee_value\"\n", "val STATUS: text = \"callee_value\"\n"] {
+        let own = format!("{decl}\n{CALLEE}");
+        assert_callee_value(lower_flattened(&own, vec![]), decl);
+
+        let mut extra = vec![binding("callee.spl", "STATUS", "defs.spl", "STATUS")];
+        extra.extend(flattened(decl, "defs.spl"));
+        assert_callee_value(lower_flattened(CALLEE, extra), decl);
+    }
+}
+
+#[test]
+fn non_literal_or_ill_typed_val_defaults_stay_rejected() {
+    let cases = [
+        // out of range for the annotation
+        "val B: u8 = 300\nfn mk(a: text, c: u8 = B) -> text:\n    a\n",
+        // a negative literal under any annotation (unary minus is not inlined)
+        "val B: u64 = -1\nfn mk(a: text, c: u64 = B) -> text:\n    a\n",
+        "val B: i32 = -5\nfn mk(a: text, c: i32 = B) -> text:\n    a\n",
+        // annotation disagrees with the literal's kind
+        "val B: f64 = 1\nfn mk(a: text, c: f64 = B) -> text:\n    a\n",
+        // bound to a call
+        "fn f() -> i64:\n    1\nval B = f()\nfn mk(a: text, c: i64 = B) -> text:\n    a\n",
+        // declared twice by the same module
+        "val B = 1\nval B = 2\nfn mk(a: text, c: i64 = B) -> text:\n    a\n",
+        // mutable, typed
+        "var B: u64 = 1\nfn mk(a: text, c: u64 = B) -> text:\n    a\n",
+    ];
+    for head in cases {
+        let err = lower_text(&format!("{head}fn caller() -> text:\n    mk(\"a\")\n")).expect_err(head);
+        assert!(err.contains(NOT_CONSTANT), "{head}: {err}");
+    }
+}

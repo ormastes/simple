@@ -1,0 +1,78 @@
+# DevHub project operation authority adapter (A3)
+
+Source requirements: completion plan A3 and the existing
+REQ-SEC-PHASE0-AUTHORITY / REQ-SEC-PHASE2-SSOD-SSH security authority
+contracts. The existing SSOD authority store owns sessions, revocations and
+policy revision; the existing PermissionResolver/CapabilityGate owns
+authorization and permit issuance. DevHub owns project binding resolution
+and domain operation dispatch. It does not create another session/permit
+database.
+
+The new adapter is a check over the current authority store, a verified
+transport-bound realm/principal/device/session snapshot, an exact project binding from the trusted
+resolver, a typed operation and a permit issued by the existing authority.
+It rejects wildcard grants and cross-principal, cross-session, cross-realm (including equal local session IDs in separate realms),
+cross-project and cross-operation use. It applies session generation, policy
+revision and expiry checks and requires durable intent before a mutation.
+Its output records attribution but is not a transferable permit.
+
+The future CLI/browser/agent transport must derive the entire caller identity snapshot from
+verified transport, never a request body or raw forwarded header. The
+project binding and permit must be loaded/issued by their trusted owners.
+Call the same adapter within the current authority read/transaction
+boundary, before data lookup, indexes, caches, snapshots or mutations.
+For a write, the domain writer must validate the expected authority
+generation and policy revision at its admission boundary and retain the
+durable intent; the validation result alone cannot authorize later work.
+There is no network route, remote binding, credential parsing, permit
+minting or enforcement against actual project state in this slice.
+
+Executable unit: `test/01_unit/app/devhub/project_authority_v1_spec.spl`.
+Standalone native fixture: `test/fixtures/devhub/project_authority/main.spl`.
+The fixture uses two synthetic principals/projects and locally created
+authority records only. It exercises exact matching, distinct operations,
+durability, wildcard, expiry, revocation and revision rejection. Positive
+authorization observations are not executed effects.
+
+Remaining A3: connect the actual SSO verified session loader and project
+binding resolver, route CLI/web/agent through shared typed commands, apply
+the gate to every read/mutation and index/cache/stream surface, enforce
+atomic domain admission and audit; qualify authenticated TLS, restart,
+two real clients and two real project scopes. The existing read-only
+loopback dashboard remains unchanged.
+
+## Initial native observation and review
+
+Source `3fcf59c29a3c7ded845719d1ad53ee34df1b511c`, admitted attempt-6
+compiler SHA-256 `11634635f66634cc8f8f56a6a5667d63ddc17f98282b99c747e570e225c53464`.
+Native entry-closure build exit 0, executable SHA-256
+`926dc88a6606afba8632ebeeeab6657c0d3c49284acad4fbf26094d044714a26`,
+run exit 0. Build/run log hashes:
+`1e7c64369c682c4780e4910bee108413a16ecd4748ecca60041b0e2092bb95bb` /
+`76f8fe28862b0353ef7d2da1b535c9af4b400b352cdf086a22b43c7758a17737`.
+The initial fixture passed its original cases but Astra identified a missing
+caller realm binding and an incomplete operation-name oracle. The revised
+adapter carries the full verified caller snapshot and compares it to the
+current store record; the native fixture pins all seven operation strings
+and includes two independent realms allocating the same session ID.
+The original PASS does not qualify the revised source until re-executed.
+
+## Executed revised authority fixture
+
+Source `0ee6dfa5c56f29726335f19fc4a318ef0d188223` with the same admitted
+attempt-6 compiler. Native entry-closure build exit 0, executable SHA-256
+`a67f222ab63175bdd317684aec74a80959da5d0a190ba9809a1503ff63eecf4c`.
+Build/run log SHA-256:
+`8301630139924c54e09ecff99899faa1b14704db6ce2d875d7153c10066b3f37` /
+`76f8fe28862b0353ef7d2da1b535c9af4b400b352cdf086a22b43c7758a17737`.
+Run exit 0. The actual final fixture passed the earlier assertions and
+the same-local-session-ID/different-realm denial, wrong-device denial,
+and independent seven-operation-name oracle. No assertion performed a
+domain effect or authenticated a real transport. Astra's exact source
+review of this revised adapter closed the original P1 and P2; no
+remaining source findings.
+
+The public numeric fields deliberately preserve the existing SSOD
+`policy_revision` / `session_generation` and millisecond clock scalar
+contracts. The source carries narrow primitive-API allowances with these
+reasons; it does not introduce alternate units or a new authority encoding.

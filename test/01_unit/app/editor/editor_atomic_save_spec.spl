@@ -1,0 +1,393 @@
+"""
+## Purpose and audience
+Atomic editor saves (UAK-DOC): the editor controller's note writes, the wiki
+note writes, `EditorBuffer.save` and the editor config files go through the
+shared atomic writer (temp beside the target, fsync, rename). Success is
+reported only after the rename; on failure the original file is
+byte-identical, the failure is reported and no staging file is left behind.
+Each caller keeps its parent-directory contract: note writes that never
+created a missing parent still refuse it; buffer and config saves that did
+create one still do. A save through a symbolic link rewrites the link's
+target and keeps the link; a dangling link is refused.
+When no temp file can be staged beside an EXISTING, WRITABLE file (its
+directory is read-only, or a single-file bind mount refuses the rename), the
+save falls back to rewriting that file in place -- not crash-safe -- and
+`file_atomic_write_last_non_atomic()` reports it. A read-only file, or a file
+that does not exist yet, still fails with the original untouched.
+Audience: authors of editor persistence code who need to know what a failed
+save does to the user's file.
+## Operator workflow
+bin/simple test test/01_unit/app/editor/editor_atomic_save_spec.spl
+## Compatibility and limitations
+Scenarios run on real temp directories. The read-only-directory scenarios rely
+on POSIX directory permissions and a non-root user: the atomic writer cannot
+stage beside a file there, so these scenarios exercise the in-place fallback.
+OWNER-APPROVED CONTRACT CHANGE (2026-12-09): REQ-UAKDOC-021/023/024 used to
+pin a refusal for a writable file in a read-only directory; that save now
+succeeds non-atomically and reports it. The read-only-file cases pin that the
+fallback never writes a file the user cannot write.
+## Verification guidance and troubleshooting
+If a read-only-directory save of a writable file fails, the in-place fallback
+in `std.nogc_sync_mut.io.file_ops` (`_atomic_in_place_allowed`) has regressed.
+If a read-only FILE is rewritten, the fallback's writability check has.
+"""
+# doc-path: doc/03_plan/app/universal_platform/simple_universal_software_infrastructure_plan_2026-12-08.md
+# @manual_section: editor-atomic-save
+
+use std.spec
+use std.spec.{step}
+use std.editor.core.session.{EditSession}
+use std.editor.buffer.buffer.{EditorBuffer}
+use std.editor.common.types.{EditorBufferId}
+use std.editor.common.config.{editor_config_default, editor_config_save}
+use app.editor.editor_controller.{EditorController}
+use app.editor.editor_ctrl_wiki.{ctrl_wiki_template_insert}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_atomic_write_status, file_atomic_write_existing_parent, file_atomic_write_last_non_atomic, file_atomic_write_last_error}
+use std.nogc_sync_mut.fs.host_path.{host_is_windows_host}
+use std.io_runtime.{file_read, file_write, file_exists, dir_create_all, dir_list_or_empty, dir_remove_all, getpid, time_now_unix_micros, process_run, env_get_or}
+
+fn fresh_dir(tag: text) -> text:
+    val base = env_get_or("TMPDIR", "/tmp")
+    val dir = "{base}/uakdoc_edsave_{tag}_{getpid()}_{time_now_unix_micros()}"
+    dir_create_all(dir)
+    dir
+
+fn set_mode(path: text, mode: text):
+    process_run("chmod", [mode, path])
+
+describe "atomic editor saves":
+
+    it "controller template insert writes exact bytes and leaves no staging file":
+        # @req REQ-UAKDOC-020
+        step("Create a template and an existing note in a fresh directory")
+        val dir = fresh_dir("ctrl_ok")
+        file_write(dir + "/tpl.md", "# {{title}}")
+        file_write(dir + "/note.md", "before\n")
+        var ctrl = EditorController.new(EditSession.new())
+        step("Insert the template through the controller palette command")
+        val action = ctrl._execute_palette_command("template-insert", dir + "/tpl.md|" + dir + "/note.md|Plan|")
+        # @capture(text): status message, note bytes, directory listing
+        step("Confirm success, the exact note bytes and no temp sibling")
+        expect(action.status_msg).to_equal("inserted template: " + dir + "/tpl.md")
+        expect(file_read(dir + "/note.md")).to_equal("before\n# Plan")
+        expect(dir_list_or_empty(dir).len()).to_equal(2)  # oracle: only tpl.md and note.md
+        dir_remove_all(dir)
+
+    it "controller template insert into a read-only directory rewrites a writable note in place and reports it":
+        # @req REQ-UAKDOC-021
+        # Owner-approved contract change 2026-12-09: was "fails, note byte-identical".
+        step("Create template and a writable note, then make the directory read-only")
+        val dir = fresh_dir("ctrl_ro")
+        file_write(dir + "/tpl.md", "# {{title}}")
+        file_write(dir + "/note.md", "keep exactly\n")
+        set_mode(dir, "0555")
+        var ctrl = EditorController.new(EditSession.new())
+        step("Insert the template")
+        val action = ctrl._execute_palette_command("template-insert", dir + "/tpl.md|" + dir + "/note.md|Plan|")
+        val non_atomic = file_atomic_write_last_non_atomic()
+        set_mode(dir, "0755")
+        # @capture(text): status message, non-atomic flag, note bytes, directory listing
+        step("Verify success, the exact new bytes, the non-atomic report and no staging file")
+        expect(action.status_msg).to_equal("inserted template: " + dir + "/tpl.md")
+        assert_true(non_atomic)
+        expect(file_read(dir + "/note.md")).to_equal("keep exactly\n# Plan")
+        expect(dir_list_or_empty(dir).len()).to_equal(2)  # oracle: only tpl.md and note.md
+        dir_remove_all(dir)
+
+    it "controller template insert into a read-only note in a read-only directory fails and keeps it byte-identical":
+        # @req REQ-UAKDOC-021
+        step("Create template and a read-only note, then make the directory read-only")
+        val dir = fresh_dir("ctrl_ro_file")
+        file_write(dir + "/tpl.md", "# {{title}}")
+        file_write(dir + "/note.md", "keep exactly\n")
+        set_mode(dir + "/note.md", "0444")
+        set_mode(dir, "0555")
+        var ctrl = EditorController.new(EditSession.new())
+        step("Attempt the template insert")
+        val action = ctrl._execute_palette_command("template-insert", dir + "/tpl.md|" + dir + "/note.md|Plan|")
+        set_mode(dir, "0755")
+        set_mode(dir + "/note.md", "0644")
+        # @capture(text): status message, note bytes, directory listing
+        step("Verify the reported failure, the untouched note and no staging file")
+        expect(action.status_msg).to_equal("failed to insert template")
+        expect(file_read(dir + "/note.md")).to_equal("keep exactly\n")
+        expect(dir_list_or_empty(dir).len()).to_equal(2)  # oracle: only tpl.md and note.md
+        dir_remove_all(dir)
+
+    it "wiki note write succeeds byte-exactly and fails without touching a read-only note":
+        # @req REQ-UAKDOC-022
+        step("Insert a template into a wiki note in a writable directory")
+        val dir = fresh_dir("wiki")
+        file_write(dir + "/tpl.md", "## {{title}}")
+        file_write(dir + "/note.md", "wiki")
+        var ctrl = EditorController.new(EditSession.new())
+        val ok_action = ctrl_wiki_template_insert(ctrl, dir + "/tpl.md|" + dir + "/note.md|Day|")
+        # @capture(text): status messages, note bytes, directory listing
+        step("Confirm the exact note bytes and no temp sibling")
+        expect(ok_action.status_msg).to_equal("inserted template: " + dir + "/tpl.md")
+        expect(file_read(dir + "/note.md")).to_equal("wiki\n## Day")
+        expect(dir_list_or_empty(dir).len()).to_equal(2)  # oracle: only tpl.md and note.md
+        # Owner-approved contract change 2026-12-09: a writable note in a
+        # read-only directory used to refuse; it now saves in place, reported.
+        step("Make the directory read-only and insert again")
+        set_mode(dir, "0555")
+        val ro_action = ctrl_wiki_template_insert(ctrl, dir + "/tpl.md|" + dir + "/note.md|Again|")
+        val non_atomic = file_atomic_write_last_non_atomic()
+        set_mode(dir, "0755")
+        step("Verify the non-atomic success and the exact new bytes")
+        expect(ro_action.status_msg).to_equal("inserted template: " + dir + "/tpl.md")
+        assert_true(non_atomic)
+        expect(file_read(dir + "/note.md")).to_equal("wiki\n## Day\n## Again")
+        expect(dir_list_or_empty(dir).len()).to_equal(2)  # oracle: only tpl.md and note.md
+        step("Make the note read-only too and insert again")
+        set_mode(dir + "/note.md", "0444")
+        set_mode(dir, "0555")
+        val lost_action = ctrl_wiki_template_insert(ctrl, dir + "/tpl.md|" + dir + "/note.md|Lost|")
+        set_mode(dir, "0755")
+        set_mode(dir + "/note.md", "0644")
+        step("Verify the reported failure and the byte-identical note")
+        expect(lost_action.status_msg).to_equal("failed to insert template")
+        expect(file_read(dir + "/note.md")).to_equal("wiki\n## Day\n## Again")
+        expect(dir_list_or_empty(dir).len()).to_equal(2)  # oracle: only tpl.md and note.md
+        dir_remove_all(dir)
+
+    it "buffer save writes exact bytes; a read-only directory falls back in place, a read-only file keeps the dirty flag":
+        # @req REQ-UAKDOC-023
+        step("Save a buffer to a fresh file")
+        val dir = fresh_dir("buf")
+        val path = dir + "/buf.txt"
+        file_write(path, "original\n")
+        var buffer = EditorBuffer.from_text(EditorBufferId(value: 0), "saved bytes\n")
+        buffer.path = path
+        val ok = buffer.save()
+        # @capture(text): save outcomes, file bytes, dirty flag, directory listing
+        step("Confirm success, the exact bytes and no temp sibling")
+        expect(ok).to_equal(true)
+        expect(file_read(path)).to_equal("saved bytes\n")
+        expect(dir_list_or_empty(dir).len()).to_equal(1)  # oracle: only buf.txt
+        # Owner-approved contract change 2026-12-09: a writable file in a
+        # read-only directory used to refuse; it now saves in place, reported.
+        step("Make the directory read-only and save different content")
+        var ro_buffer = EditorBuffer.from_text(EditorBufferId(value: 0), "in place bytes\n")
+        ro_buffer.path = path
+        ro_buffer.dirty = true
+        set_mode(dir, "0555")
+        val ro_ok = ro_buffer.save()
+        val non_atomic = file_atomic_write_last_non_atomic()
+        set_mode(dir, "0755")
+        step("Verify the non-atomic success, the exact new bytes and the cleared dirty flag")
+        expect(ro_ok).to_equal(true)
+        assert_true(non_atomic)
+        expect(ro_buffer.dirty).to_equal(false)
+        expect(file_read(path)).to_equal("in place bytes\n")
+        expect(dir_list_or_empty(dir).len()).to_equal(1)  # oracle: only buf.txt
+        step("Make the file read-only too and save again")
+        var lost_buffer = EditorBuffer.from_text(EditorBufferId(value: 0), "lost bytes\n")
+        lost_buffer.path = path
+        lost_buffer.dirty = true
+        set_mode(path, "0444")
+        set_mode(dir, "0555")
+        val lost_ok = lost_buffer.save()
+        set_mode(dir, "0755")
+        set_mode(path, "0644")
+        step("Verify the failure, the byte-identical file and the kept dirty flag")
+        expect(lost_ok).to_equal(false)
+        expect(lost_buffer.dirty).to_equal(true)
+        expect(file_read(path)).to_equal("in place bytes\n")
+        expect(dir_list_or_empty(dir).len()).to_equal(1)  # oracle: only buf.txt
+        dir_remove_all(dir)
+
+    it "editor config save writes atomically, falls back in place in a read-only directory, refuses a read-only file":
+        # @req REQ-UAKDOC-024
+        step("Save the default config to a fresh path")
+        val dir = fresh_dir("cfg")
+        val path = dir + "/editor.sdn"
+        file_write(path, "old: config\n")
+        val ok = editor_config_save(editor_config_default(), path)
+        val saved = file_read(path)
+        # @capture(text): save outcomes, file bytes, directory listing
+        step("Confirm success, replaced bytes and no temp sibling")
+        expect(ok).to_equal(true)
+        expect(saved == "old: config\n").to_equal(false)
+        expect(saved.len() > 0).to_equal(true)
+        expect(dir_list_or_empty(dir).len()).to_equal(1)  # oracle: only editor.sdn
+        # Owner-approved contract change 2026-12-09: was "refuses a read-only directory".
+        step("Restore the old bytes, make the directory read-only and save again")
+        file_write(path, "old: config\n")
+        set_mode(dir, "0555")
+        val ro_ok = editor_config_save(editor_config_default(), path)
+        val non_atomic = file_atomic_write_last_non_atomic()
+        set_mode(dir, "0755")
+        step("Verify the non-atomic success with exactly the atomic save's bytes")
+        expect(ro_ok).to_equal(true)
+        assert_true(non_atomic)
+        expect(file_read(path)).to_equal(saved)
+        expect(dir_list_or_empty(dir).len()).to_equal(1)  # oracle: only editor.sdn
+        step("Restore the old bytes, make the file and the directory read-only and save again")
+        file_write(path, "old: config\n")
+        set_mode(path, "0444")
+        set_mode(dir, "0555")
+        val lost_ok = editor_config_save(editor_config_default(), path)
+        set_mode(dir, "0755")
+        set_mode(path, "0644")
+        step("Verify the failure and the byte-identical config")
+        expect(lost_ok).to_equal(false)
+        expect(file_read(path)).to_equal("old: config\n")
+        expect(dir_list_or_empty(dir).len()).to_equal(1)  # oracle: only editor.sdn
+        dir_remove_all(dir)
+
+    it "a note write under a missing parent directory is refused, not created":
+        # @req REQ-UAKDOC-025
+        step("Insert a template into a note whose parent directory does not exist")
+        val dir = fresh_dir("noparent")
+        file_write(dir + "/tpl.md", "# {{title}}")
+        var ctrl = EditorController.new(EditSession.new())
+        val action = ctrl._execute_palette_command("template-insert", dir + "/tpl.md|" + dir + "/absent/note.md|Plan|")
+        # @capture(text): status message, directory listing
+        step("Verify the refusal and that no parent was created")
+        expect(action.status_msg).to_equal("failed to insert template")
+        expect(dir_list_or_empty(dir).len()).to_equal(1)  # oracle: only tpl.md, no absent/ directory
+        dir_remove_all(dir)
+
+fn make_symlink(target: text, link: text):
+    process_run("ln", ["-s", target, link])
+
+fn is_symlink(path: text) -> bool:
+    val (_out, _err, code) = process_run("test", ["-L", path])
+    code == 0
+
+describe "atomic saves through a symbolic link":
+
+    it "saving through a symlink rewrites the target and keeps the link":
+        # @req REQ-UAKDOC-026
+        step("Create a real note and a symlink pointing at it by absolute path")
+        val dir = fresh_dir("symlink_abs")
+        file_write(dir + "/real.md", "old\n")
+        make_symlink(dir + "/real.md", dir + "/link.md")
+        step("Save new bytes through the link with the shared atomic writer")
+        val ok = file_atomic_write(dir + "/link.md", "new bytes\n")
+        # @capture(text): write status, link kind, target bytes, directory listing
+        step("Confirm the link survived and the real target carries the exact new bytes")
+        assert_true(ok)
+        assert_true(is_symlink(dir + "/link.md"))
+        expect(file_read(dir + "/real.md")).to_equal("new bytes\n")
+        expect(dir_list_or_empty(dir).len()).to_equal(2)  # oracle: real.md + link.md, no staging file
+        dir_remove_all(dir)
+
+    it "a relative symlink into another directory resolves against the link's directory":
+        # @req REQ-UAKDOC-027
+        step("Create notes/real.md and links/note.md -> ../notes/real.md")
+        val dir = fresh_dir("symlink_rel")
+        dir_create_all(dir + "/notes")
+        dir_create_all(dir + "/links")
+        file_write(dir + "/notes/real.md", "old\n")
+        make_symlink("../notes/real.md", dir + "/links/note.md")
+        step("Save through the relative link, including the status-reporting entry")
+        val status = file_atomic_write_status(dir + "/links/note.md", "rel bytes\n")
+        # @capture(text): write status, link kind, target bytes, listings of both directories
+        step("Confirm the target changed in its own directory and no temp was left in either")
+        expect(status).to_equal(0)
+        assert_true(is_symlink(dir + "/links/note.md"))
+        expect(file_read(dir + "/notes/real.md")).to_equal("rel bytes\n")
+        expect(dir_list_or_empty(dir + "/notes").len()).to_equal(1)  # oracle: only real.md
+        expect(dir_list_or_empty(dir + "/links").len()).to_equal(1)  # oracle: only the link
+        dir_remove_all(dir)
+
+    it "saving through a dangling symlink is refused and leaves the link in place":
+        # @req REQ-UAKDOC-028
+        step("Create a symlink whose target does not exist")
+        val dir = fresh_dir("symlink_dangling")
+        make_symlink(dir + "/missing.md", dir + "/link.md")
+        step("Attempt an atomic save through it")
+        val ok = file_atomic_write(dir + "/link.md", "x\n")
+        # @capture(text): write status, link kind, directory listing
+        step("Confirm the refusal: the link is still a symlink and nothing was created")
+        assert_false(ok)
+        assert_true(is_symlink(dir + "/link.md"))
+        expect(dir_list_or_empty(dir).len()).to_equal(1)  # oracle: only the dangling link
+        dir_remove_all(dir)
+
+    it "the existing-parent check splits on a backslash only in a Windows-shaped path":
+        # @req REQ-UAKDOC-029
+        # Contract change 2026-12-09 (post-merge review of #15557): on POSIX a
+        # backslash is a file-name byte, not a separator.
+        step("Name a note under a missing parent with a drive-letter Windows path")
+        val missing = "Z:\\uakdoc_absent_{getpid()}_{time_now_unix_micros()}\\note.md"
+        val win_ok = file_atomic_write_existing_parent(missing, "x\n")
+        step("On a POSIX host, name a note whose file name contains a backslash")
+        val dir = fresh_dir("backslash")
+        val posix_ok = if host_is_windows_host(): false else: file_atomic_write_existing_parent(dir + "/a\\b.md", "x\n")
+        # @capture(text): write statuses, directory listing
+        step("Confirm the Windows-shaped refusal created nothing, and the POSIX name is one file in dir")
+        assert_false(win_ok)
+        assert_false(file_exists(missing))
+        if not host_is_windows_host():
+            assert_true(posix_ok)
+            expect(dir_list_or_empty(dir)).to_equal(["a\\b.md"])  # oracle: one entry, backslash kept in the name
+        dir_remove_all(dir)
+
+fn fill_micros(dir: text, start: i64, count: i64) -> i64:
+    val t0 = time_now_unix_micros()
+    var i = start
+    while i < start + count:
+        file_atomic_write(dir + "/n{i}.md", "x")
+        i = i + 1
+    time_now_unix_micros() - t0
+
+describe "per-path target probe (post-merge review of #15557)":
+
+    it "a dangling symlink in a write-only directory is still refused":
+        # @req REQ-UAKDOC-030
+        step("Create a dangling link, then drop read permission from its directory")
+        val dir = fresh_dir("dangling_noread")
+        make_symlink(dir + "/missing.md", dir + "/link.md")
+        set_mode(dir, "0300")
+        step("Attempt an atomic save through the link")
+        val ok = file_atomic_write(dir + "/link.md", "x\n")
+        set_mode(dir, "0755")
+        # @capture(text): write status, link kind, directory listing
+        step("Confirm the refusal: an unlistable directory does not hide the link")
+        assert_false(ok)
+        assert_true(is_symlink(dir + "/link.md"))
+        expect(dir_list_or_empty(dir).len()).to_equal(1)  # oracle: only the dangling link
+        dir_remove_all(dir)
+
+    # Slow-tagged (SIMPLE_TEST_FILTER=slow selects it; a plain run still runs it).
+    slow_it "creating new files does not slow down as the directory fills":
+        # @req REQ-UAKDOC-031
+        step("Fill a fresh directory with 8200 new files through the atomic writer")
+        val dir = fresh_dir("fill")
+        val first = fill_micros(dir, 0, 200)
+        fill_micros(dir, 200, 7800)
+        val last = fill_micros(dir, 8000, 200)
+        # @capture(text): microseconds for the first and the last 200 creations
+        step("Confirm the last 200 creations cost about what the first 200 did")
+        expect(dir_list_or_empty(dir).len()).to_equal(8200)  # oracle: every file created, no staging left
+        # Per-path probe: constant cost per write (measured seed 2026-12-09 at
+        # 5200 files: first 531 ms, last 519 ms). A parent listing per write
+        # grows with the directory: at 5200 files first 587 ms, last 2124 ms
+        # (3.6x), more at 8200. The bound leaves 3x plus 250 ms for host noise.
+        expect(last).to_be_less_than(first * 3 + 250000)
+        dir_remove_all(dir)
+
+    it "a temp file refused for a non-permission reason never falls back in place":
+        # @req REQ-UAKDOC-032
+        step("Create a file whose name is so long that the temp sibling name exceeds NAME_MAX")
+        val dir = fresh_dir("longname")
+        var name = ""
+        while name.len() < 248:
+            name = name + "n"
+        val path = dir + "/" + name + ".md"
+        file_write(path, "original\n")
+        step("Save new content: temp-open fails with ENAMETOOLONG, not a permission error")
+        val ok = file_atomic_write(path, "new bytes\n")
+        val non_atomic = file_atomic_write_last_non_atomic()
+        val detail = file_atomic_write_last_error()
+        # @capture(text): write status, non-atomic flag, failure detail, file bytes, listing
+        step("Confirm the refusal, no in-place write and the byte-identical original")
+        assert_false(ok)
+        assert_false(non_atomic)
+        expect(detail).to_start_with("step=temp-open errno=36")
+        expect(file_read(path)).to_equal("original\n")
+        expect(dir_list_or_empty(dir).len()).to_equal(1)  # oracle: only the original, no staging file
+        dir_remove_all(dir)

@@ -487,16 +487,15 @@ pub(crate) const BLOCK_ENUMS: &str = "\u{1}block_enums";
 /// table: under the bare `Enum__m` they clobbered a module-level enum's
 /// statics and another scope's same-named enum, and outlived the scope.
 /// `Enum.m(..)` and `Enum__m(..)` resolve them with one env lookup and run
-/// them like a module static, in a frame that carries only this table
-/// ([`block_enum_frame`]); see [`block_enum_static`].
+/// them like a module static, in a frame that carries only the declaring
+/// scope's lexical block-enum table ([`block_enum_frame`]); see
+/// [`block_enum_static`].
 ///
 /// An enum without statics is bound with an empty group: an explicit shadow
 /// entry, so lookup stops at the innermost declaration instead of reaching an
 /// outer block enum or the module enum of the same name ([`block_enum_visible`]).
 pub(crate) fn bind_block_enum_statics(e: &simple_parser::ast::EnumDef, env: &mut Env) {
     let first = e.methods.iter().find(|m| is_enum_static(m));
-    // The block's pre-scan already bound this declaration: the statement
-    // itself must not clone and rebuild the table a second time.
     if env.is_local(BLOCK_ENUMS) {
         if let Some(Value::Dict(table)) = env.get(BLOCK_ENUMS) {
             if let Some(Value::Dict(group)) = table.get(&e.name) {
@@ -506,12 +505,32 @@ pub(crate) fn bind_block_enum_statics(e: &simple_parser::ast::EnumDef, env: &mut
                     }
                     None => group.is_empty(),
                 };
-                if bound {
+                if bound && env.block_enum_def(&e.name).is_some_and(|d| d.span == e.span) {
                     return;
                 }
             }
         }
     }
+    let mut outer_table = match env.get(BLOCK_ENUMS) {
+        Some(Value::Dict(table)) => (**table).clone(),
+        _ => crate::value::DictMap::default(),
+    };
+    outer_table.shift_remove(&e.name);
+    let outer_defs = env
+        .block_enum_defs_snapshot()
+        .map(|defs| {
+            let mut m = (*defs).clone();
+            m.remove(&e.name);
+            Arc::new(m)
+        })
+        .filter(|m| !m.is_empty());
+    let outer_env = if outer_table.is_empty() && outer_defs.is_none() {
+        Env::shared_empty()
+    } else {
+        let mut frame = block_enum_frame(&Arc::new(outer_table.clone()));
+        frame.set_block_enum_defs(outer_defs.clone());
+        Arc::new(frame)
+    };
     let group: crate::value::DictMap = e
         .methods
         .iter()
@@ -520,18 +539,43 @@ pub(crate) fn bind_block_enum_statics(e: &simple_parser::ast::EnumDef, env: &mut
             let member = Value::Function {
                 name: format!("{}__{}", e.name, method.name),
                 def: Arc::new(FunctionDef { is_static: true, ..method.clone() }),
-                captured_env: Env::shared_empty(),
+                captured_env: Arc::clone(&outer_env),
             };
             (method.name.clone(), member)
         })
         .collect();
-    let mut table = match env.get(BLOCK_ENUMS) {
-        Some(Value::Dict(table)) => (**table).clone(),
-        _ => crate::value::DictMap::default(),
-    };
-    table.insert(e.name.clone(), Value::Dict(Arc::new(group)));
+    let group_arc = Arc::new(group);
+    let mut table = outer_table.clone();
+    table.insert(e.name.clone(), Value::Dict(Arc::clone(&group_arc)));
     env.mark_local(BLOCK_ENUMS);
     env.insert_str(BLOCK_ENUMS, Value::Dict(Arc::new(table)));
+    let def_arc = Arc::new(e.clone());
+    env.insert_block_enum_def(e.name.clone(), Arc::clone(&def_arc));
+    if let Some(cell) = env.block_enum_cell().cloned() {
+        let outer_table_opt = (!outer_table.is_empty()).then(|| Arc::new(outer_table));
+        if let Ok(mut guard) = cell.write() {
+            guard.ready.insert(e.name.clone(), (def_arc, group_arc, outer_table_opt, outer_defs));
+        }
+    }
+}
+
+/// Execute a block-local `enum` declaration statement: registers variants in
+/// thread-local `BLOCK_SCOPED_ENUMS` (and `GLOBAL_ENUMS` when `register_global`
+/// is set for block-closure `it` bodies), binds `EnumName` in `env`, and binds
+/// its lexical statics / ready state.
+pub(crate) fn exec_block_enum_decl(e: &simple_parser::ast::EnumDef, env: &mut Env, register_global: bool) {
+    let def_arc = Arc::new(e.clone());
+    crate::interpreter::insert_block_scoped_enum(e.name.clone(), Arc::clone(&def_arc));
+    if register_global {
+        crate::interpreter::insert_block_global_enum(e.name.clone(), def_arc);
+    }
+    env.insert(
+        e.name.clone(),
+        Value::EnumType {
+            enum_name: e.name.clone(),
+        },
+    );
+    bind_block_enum_statics(e, env);
 }
 
 /// A method of an enum that is called on the enum, not on a value.
@@ -539,9 +583,9 @@ pub(crate) fn is_enum_static(method: &FunctionDef) -> bool {
     method.is_static || !method.params.iter().any(|p| p.name == "self")
 }
 
-/// The callee frame seed of a block-enum static: the block-enum table of the
-/// scope it was reached from, and nothing else (a module static's frame
-/// starts empty).
+/// The callee frame seed of a block-enum static: the block-enum table of its
+/// declaring lexical scope, and nothing else (a module static's frame starts
+/// empty).
 pub(crate) fn block_enum_frame(table: &Arc<crate::value::DictMap>) -> Env {
     let mut frame = Env::new();
     frame.mark_local(BLOCK_ENUMS);
@@ -549,41 +593,157 @@ pub(crate) fn block_enum_frame(table: &Arc<crate::value::DictMap>) -> Env {
     frame
 }
 
-/// Whether `env` sees a block-local enum named `name`, with or without statics
-/// (an enum without statics is an empty shadow entry).
+type ReadyBlockEnumEntry = (
+    Arc<simple_parser::ast::EnumDef>,
+    Arc<crate::value::DictMap>,
+    Option<Arc<crate::value::DictMap>>,
+    Option<Arc<HashMap<String, Arc<simple_parser::ast::EnumDef>>>>,
+);
+
+fn block_enum_ready_in_cell(env: &Env, name: &str) -> Option<ReadyBlockEnumEntry> {
+    let mut cur = env.block_enum_cell().cloned();
+    while let Some(cell_arc) = cur {
+        let Ok(cell) = cell_arc.read() else {
+            break;
+        };
+        if cell.declared.contains(name) {
+            return cell.ready.get(name).cloned();
+        }
+        cur = cell.parent.clone();
+    }
+    None
+}
+
+/// True when `name` is a block-local enum declared in the active lexical
+/// block chain whose `enum` statement has not yet executed (TDZ).
+pub(crate) fn block_enum_uninitialized(env: &Env, name: &str) -> bool {
+    let mut cur = env.block_enum_cell().cloned();
+    while let Some(cell_arc) = cur {
+        let Ok(cell) = cell_arc.read() else {
+            break;
+        };
+        if cell.declared.contains(name) {
+            return !cell.ready.contains_key(name);
+        }
+        cur = cell.parent.clone();
+    }
+    false
+}
+
+/// Error raised when a block-local enum is referenced before its declaration
+/// statement has executed.
+pub(crate) fn block_enum_uninitialized_error(name: &str) -> CompileError {
+    CompileError::semantic(format!("block-local enum `{name}` used before its declaration"))
+}
+
+/// For a mangled `Enum__m` name, returns `Some(Enum)` if `Enum` is an
+/// uninitialized block-local enum in `env`.
+pub(crate) fn block_enum_uninitialized_named<'a>(env: &Env, name: &'a str) -> Option<&'a str> {
+    if env.block_enum_cell().is_none() {
+        return None;
+    }
+    name.match_indices("__")
+        .map(|(at, _)| &name[..at])
+        .find(|enum_name| block_enum_uninitialized(env, enum_name))
+}
+
+/// The lexical `EnumDef` of a visible block-local enum `name` in `env`.
+pub(crate) fn block_enum_def_in_scope(env: &Env, name: &str) -> Option<Arc<simple_parser::ast::EnumDef>> {
+    if block_enum_uninitialized(env, name) {
+        return None;
+    }
+    env.block_enum_def(name)
+        .or_else(|| block_enum_ready_in_cell(env, name).map(|(def, _, _, _)| def))
+}
+
+/// Whether `env` sees an initialized block-local enum named `name`, with or
+/// without statics (an enum without statics is an empty shadow entry).
 pub(crate) fn block_enum_visible(env: &Env, name: &str) -> bool {
-    env.is_local(BLOCK_ENUMS) && matches!(env.get(BLOCK_ENUMS), Some(Value::Dict(table)) if table.contains_key(name))
+    if block_enum_uninitialized(env, name) {
+        return false;
+    }
+    (env.is_local(BLOCK_ENUMS) && matches!(env.get(BLOCK_ENUMS), Some(Value::Dict(table)) if table.contains_key(name)))
+        || block_enum_ready_in_cell(env, name).is_some()
+}
+
+fn block_enum_static_with_defs(
+    env: &Env,
+    enum_name: &str,
+    method: &str,
+) -> Option<(
+    Arc<FunctionDef>,
+    Arc<crate::value::DictMap>,
+    Option<Arc<HashMap<String, Arc<simple_parser::ast::EnumDef>>>>,
+)> {
+    if block_enum_uninitialized(env, enum_name) {
+        return None;
+    }
+    if env.is_local(BLOCK_ENUMS) {
+        if let Some(Value::Dict(table)) = env.get(BLOCK_ENUMS) {
+            if let Some(Value::Dict(group)) = table.get(enum_name) {
+                if let Some(Value::Function { def, captured_env, .. }) = group.get(method) {
+                    let lexical_table = match captured_env.get(BLOCK_ENUMS) {
+                        Some(Value::Dict(outer)) if !outer.is_empty() => {
+                            let mut merged = (**outer).clone();
+                            merged.insert(enum_name.to_string(), Value::Dict(Arc::clone(group)));
+                            Arc::new(merged)
+                        }
+                        _ if table.len() == 1 => Arc::clone(table),
+                        _ => {
+                            let mut only_self = crate::value::DictMap::default();
+                            only_self.insert(enum_name.to_string(), Value::Dict(Arc::clone(group)));
+                            Arc::new(only_self)
+                        }
+                    };
+                    let mut lexical_defs = captured_env
+                        .block_enum_defs_snapshot()
+                        .map(|m| (*m).clone())
+                        .unwrap_or_default();
+                    if let Some(self_def) = block_enum_def_in_scope(env, enum_name) {
+                        lexical_defs.insert(enum_name.to_string(), self_def);
+                    }
+                    let defs_opt = (!lexical_defs.is_empty()).then(|| Arc::new(lexical_defs));
+                    return Some((Arc::clone(def), lexical_table, defs_opt));
+                }
+                return None;
+            }
+        }
+    }
+    let (self_def, group, outer_table_opt, outer_defs_opt) = block_enum_ready_in_cell(env, enum_name)?;
+    let Value::Function { def, .. } = group.get(method)? else {
+        return None;
+    };
+    let mut merged = outer_table_opt.as_deref().cloned().unwrap_or_default();
+    merged.insert(enum_name.to_string(), Value::Dict(Arc::clone(&group)));
+    let mut lexical_defs = outer_defs_opt.as_deref().cloned().unwrap_or_default();
+    lexical_defs.insert(enum_name.to_string(), self_def);
+    Some((Arc::clone(def), Arc::new(merged), Some(Arc::new(lexical_defs))))
 }
 
 /// The static `method` of the block-local enum `enum_name` visible from `env`,
-/// with the block-enum table its frame starts from.
+/// with the declaring scope's block-enum table its frame starts from.
 pub(crate) fn block_enum_static(
     env: &Env,
     enum_name: &str,
     method: &str,
 ) -> Option<(Arc<FunctionDef>, Arc<crate::value::DictMap>)> {
-    // Every frame that sees the table holds it as a local (the declaring
-    // scope, frames copied from it, a static's frame): the cheap test
-    // answers a miss for every module enum dispatch.
-    if !env.is_local(BLOCK_ENUMS) {
-        return None;
-    }
-    let Some(Value::Dict(table)) = env.get(BLOCK_ENUMS) else {
-        return None;
-    };
-    let Some(Value::Dict(group)) = table.get(enum_name) else {
-        return None;
-    };
-    match group.get(method)? {
-        Value::Function { def, .. } => Some((Arc::clone(def), Arc::clone(table))),
-        _ => None,
-    }
+    block_enum_static_with_defs(env, enum_name, method).map(|(def, table, _)| (def, table))
+}
+
+/// [`block_enum_static`] paired with a ready-to-run lexical callee frame
+/// carrying both the declaring scope's `BLOCK_ENUMS` table and its
+/// `block_enum_defs`.
+pub(crate) fn block_enum_static_frame(env: &Env, enum_name: &str, method: &str) -> Option<(Arc<FunctionDef>, Env)> {
+    let (def, table, defs) = block_enum_static_with_defs(env, enum_name, method)?;
+    let mut frame = block_enum_frame(&table);
+    frame.set_block_enum_defs(defs);
+    Some((def, frame))
 }
 
 /// The enum of a mangled `Enum__m` name whose block-local declaration is
 /// visible from `env`: the name is masked, so it must not reach a module `Enum__m`.
 pub(crate) fn block_enum_masked_named<'a>(env: &Env, name: &'a str) -> Option<(&'a str, &'a str)> {
-    if !env.is_local(BLOCK_ENUMS) {
+    if !env.is_local(BLOCK_ENUMS) && env.block_enum_cell().is_none() {
         return None;
     }
     name.match_indices("__")
@@ -594,11 +754,58 @@ pub(crate) fn block_enum_masked_named<'a>(env: &Env, name: &'a str) -> Option<(&
 /// [`block_enum_static`] for a mangled `Enum__m` name. Every `__` is tried as
 /// the separator, so an enum or static whose own name contains `__` resolves.
 pub(crate) fn block_enum_static_named(env: &Env, name: &str) -> Option<(Arc<FunctionDef>, Arc<crate::value::DictMap>)> {
-    if !env.is_local(BLOCK_ENUMS) {
+    if !env.is_local(BLOCK_ENUMS) && env.block_enum_cell().is_none() {
         return None;
     }
     name.match_indices("__")
         .find_map(|(at, _)| block_enum_static(env, &name[..at], &name[at + 2..]))
+}
+
+/// [`block_enum_static_frame`] for a mangled `Enum__m` name.
+pub(crate) fn block_enum_static_frame_named(env: &Env, name: &str) -> Option<(Arc<FunctionDef>, Env)> {
+    if !env.is_local(BLOCK_ENUMS) && env.block_enum_cell().is_none() {
+        return None;
+    }
+    name.match_indices("__")
+        .find_map(|(at, _)| block_enum_static_frame(env, &name[..at], &name[at + 2..]))
+}
+
+/// Fail if `pattern` qualifies an enum variant (`Enum.Variant`) with a
+/// block-local enum declared in the current block whose declaration has not yet
+/// run.
+pub(crate) fn check_pattern_uninitialized_block_enum(
+    pattern: &simple_parser::ast::Pattern,
+    env: &Env,
+) -> Result<(), CompileError> {
+    if env.block_enum_cell().is_none() {
+        return Ok(());
+    }
+    use simple_parser::ast::Pattern;
+    match pattern {
+        Pattern::Enum { name, payload, .. } => {
+            if name != "_" && block_enum_uninitialized(env, name) {
+                return Err(block_enum_uninitialized_error(name));
+            }
+            if let Some(sub) = payload {
+                for p in sub {
+                    check_pattern_uninitialized_block_enum(p, env)?;
+                }
+            }
+        }
+        Pattern::Or(alts) | Pattern::Tuple(alts) | Pattern::Array(alts) => {
+            for p in alts {
+                check_pattern_uninitialized_block_enum(p, env)?;
+            }
+        }
+        Pattern::Struct { fields, .. } => {
+            for (_, p) in fields {
+                check_pattern_uninitialized_block_enum(p, env)?;
+            }
+        }
+        Pattern::Typed { pattern: inner, .. } => check_pattern_uninitialized_block_enum(inner, env)?,
+        _ => {}
+    }
+    Ok(())
 }
 
 pub(crate) fn exec_node(
@@ -1183,15 +1390,8 @@ pub(crate) fn exec_node(
             Ok(Control::Next)
         }
         Node::Enum(e) => {
-            // Register enum type in local scope via thread-local
-            BLOCK_SCOPED_ENUMS.with(|cell| cell.borrow_mut().insert(e.name.clone(), Arc::new(e.clone())));
-            env.insert(
-                e.name.clone(),
-                Value::EnumType {
-                    enum_name: e.name.clone(),
-                },
-            );
-            bind_block_enum_statics(e, env);
+            // Register enum type in local scope via thread-local and env (restored on block/match exit)
+            exec_block_enum_decl(e, env, false);
             Ok(Control::Next)
         }
         // A `use` written inside a function body or any block. Without this arm
@@ -1308,8 +1508,10 @@ fn try_assign_module_global_index(
     container_name: &str,
     index_val: &Value,
     value: Value,
+    env: &mut Env,
 ) -> Result<Option<Value>, CompileError> {
-    MODULE_GLOBALS.with(|cell| {
+    let mut synced_container: Option<Value> = None;
+    let result = MODULE_GLOBALS.with(|cell| {
         let mut globals = cell.borrow_mut();
         let Some(container) = globals.get_mut(container_name) else {
             return Ok(Some(value));
@@ -1319,12 +1521,14 @@ fn try_assign_module_global_index(
                 let idx = index_val.as_int()? as usize;
                 let arr = Arc::make_mut(arc);
                 arr.assign_index(idx, value);
+                synced_container = Some(container.clone());
                 Ok(None)
             }
             Value::Dict(dict) => {
                 let key = index_val.to_key_string();
                 let stored = Value::wrap_dict_entry(index_val, value);
                 crate::interpreter::interpreter_call::namespace_make_mut_for_write(dict)?.insert(key, stored);
+                synced_container = Some(container.clone());
                 Ok(None)
             }
             Value::Tuple(tuple) => {
@@ -1344,11 +1548,27 @@ fn try_assign_module_global_index(
                     ));
                 }
                 tuple[idx] = value;
+                synced_container = Some(container.clone());
                 Ok(None)
             }
             _ => Ok(Some(value)),
         }
-    })
+    })?;
+    if let Some(updated) = synced_container {
+        // Entry-script functions are tagged `<entry>` and read globals from
+        // `MODULE_GLOBALS_BY_OWNER`, while module functions read from their
+        // `CURRENT_EXEC_MODULE` store. Keep that owned store in step with the
+        // flat map so `dict[k] = v` / `arr[i] = v` inside a spec `it` block
+        // persists to helper functions in the same file.
+        let owner = crate::interpreter::CURRENT_EXEC_MODULE
+            .with(|cell| cell.borrow().clone())
+            .unwrap_or_else(|| Arc::from("<entry>"));
+        crate::interpreter::set_owned_global(&owner, container_name, updated, false);
+        if env.scope().is_some() {
+            env.refresh_scope(crate::interpreter::owned_globals_snapshot());
+        }
+    }
+    Ok(result)
 }
 
 /// The class of `obj_name` when it is a class/struct value with no field
@@ -2234,7 +2454,7 @@ pub(crate) fn exec_assignment(
                 && env.global_binding(container_name).is_none();
 
             if is_module_global {
-                if let Some(unhandled_value) = try_assign_module_global_index(container_name, &index_val, value)? {
+                if let Some(unhandled_value) = try_assign_module_global_index(container_name, &index_val, value, env)? {
                     value = unhandled_value;
                 } else {
                     return Ok(Control::Next);
@@ -2469,14 +2689,13 @@ pub(crate) fn exec_assignment(
 
                 // Update the correct storage
                 if is_module_global {
-                    // Publish exactly once. The non-local env entry is only a
-                    // module-load snapshot; identifier reads intentionally use
-                    // MODULE_GLOBALS for it. Avoid cloning `new_container`
-                    // merely to refresh that stale mirror (important for
-                    // tuple values, whose clone is O(n)).
-                    MODULE_GLOBALS.with(|cell| {
-                        cell.borrow_mut().insert(container_name.clone(), new_container);
-                    });
+                    // Publish to both MODULE_GLOBALS and the owning store (`<entry>`
+                    // or CURRENT_EXEC_MODULE). The non-local env entry remains as
+                    // the module-load name-precedence snapshot.
+                    super::interpreter_helpers::sync_flat_global(container_name, &new_container);
+                    if env.scope().is_some() {
+                        env.refresh_scope(crate::interpreter::owned_globals_snapshot());
+                    }
                 } else {
                     env.insert(container_name.clone(), new_container);
                 }
@@ -3962,6 +4181,46 @@ mod module_global_index_assignment_tests {
             8,
             "a rejected index conversion must not change Env lookup state"
         );
+        MODULE_GLOBALS.with(|cell| cell.borrow_mut().clear());
+    }
+
+    #[test]
+    fn it_block_dict_and_array_index_assign_syncs_entry_owned_store() {
+        MODULE_GLOBALS.with(|cell| cell.borrow_mut().clear());
+        let entry_owner: Arc<str> = Arc::from("<entry>");
+        let init_dict = Value::dict(HashMap::new());
+        let init_arr = Value::array(vec![Value::Int(0), Value::Int(0), Value::Int(0)]);
+        let mut env = Env::new();
+        install_module_snapshot(&mut env, "_it_dict", init_dict.clone());
+        install_module_snapshot(&mut env, "_it_arr", init_arr.clone());
+        crate::interpreter::set_owned_global(&entry_owner, "_it_dict", init_dict, true);
+        crate::interpreter::set_owned_global(&entry_owner, "_it_arr", init_arr, true);
+
+        let mut test_env = env.clone();
+        let dict_assign = simple_parser::ast::AssignmentStmt {
+            span: Span::new(0, 0, 0, 0),
+            target: Expr::Index {
+                receiver: Box::new(Expr::Identifier("_it_dict".to_string())),
+                index: Box::new(Expr::String("k".to_string())),
+            },
+            op: AssignOp::Assign,
+            value: Expr::Integer(2),
+        };
+        let arr_assign = assignment("_it_arr", 1, AssignOp::Assign, Expr::Integer(7));
+        exec(&dict_assign, &mut test_env).expect("dict index assign inside it env");
+        exec(&arr_assign, &mut test_env).expect("array index assign inside it env");
+
+        let owned_dict = crate::interpreter::owned_global(&entry_owner, "_it_dict")
+            .expect("entry owned _it_dict");
+        match owned_dict {
+            Value::Dict(map) => {
+                assert_eq!(map.get("k"), Some(&Value::Int(2)));
+            }
+            other => panic!("expected dict, got {:?}", other),
+        }
+        let owned_arr = crate::interpreter::owned_global(&entry_owner, "_it_arr")
+            .expect("entry owned _it_arr");
+        assert_eq!(array_elem(&owned_arr, 1), 7);
         MODULE_GLOBALS.with(|cell| cell.borrow_mut().clear());
     }
 }

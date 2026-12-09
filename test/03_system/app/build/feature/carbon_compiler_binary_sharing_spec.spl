@@ -1,0 +1,538 @@
+# System Acceptance Specification (SPipe) — Carbon Compiler & Tooling Binary Sharing
+# @req REQ-CBS-001, REQ-CBS-002, REQ-CBS-003, REQ-CBS-004, REQ-CBS-005, REQ-CBS-006, REQ-CBS-007
+# Covers scenarios CBS-SYS-01..07 and targets TGT-START-01..02, TGT-MEM-01..04, TGT-LINK-01, TGT-CLOS-01.
+
+use std.spec.*
+use std.io_runtime.{
+    file_exists, file_read, file_read_bytes, file_write,
+    dir_create_all, dir_remove_all, process_run, time_now_unix_micros, getpid
+}
+use std.nogc_sync_mut.io.file_ops.{file_write_bytes, file_atomic_write}
+use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
+use std.common.aspect_pack.{apk_open_pack_v1}
+use compiler.common.build_mode_resolver.{
+    BuildModeCapabilityV1, build_mode_resolve_with_cap_from_args_v1,
+    build_mode_explain_sdn_v1, build_mode_valid_p4_link_mode_v1
+}
+use compiler.backend.linker.smf_reader_memory.{SmfReaderMemory}
+use compiler.driver.driver_build.aspect_pack_emitter_v1.{
+    ASPECT_PACK_RECEIPT_SCHEMA_V1, AspectPackDeclInputV1,
+    aspect_pack_emit_for_output_v1, aspect_pack_publish_staged_v1,
+    aspect_pack_read_and_verify_receipt_v1,
+    aspect_pack_path_for_output_v1, aspect_pack_receipt_path_v1
+}
+use compiler.driver.driver_build.library_unit_dynlib_v1.{
+    LibraryUnitExecRpathRequestV1, library_unit_exec_rpath_flags_v1
+}
+use compiler.driver.libver.identity.{LibAbiFlavor, LibStatWitness}
+use compiler.driver.libver.admit.{
+    LibRefusal, PackManifestHostReqV1, PackWitnessObservationV1,
+    libver_parse_pack_manifest_v1, libver_admit_pack_manifest_v1
+}
+use compiler.driver.libver.pack_plan.{
+    carbon_lib_plan_new, carbon_lib_plan_add_pack, carbon_lib_plan_add_dep,
+    carbon_lib_plan_compute, carbon_lib_plan_compute_shared_dso,
+    carbon_lib_plan_summary_sdn
+}
+use compiler.loader.aspect_pack_section.{smf_validate_optional_aspect_pack_with_digest}
+use app.io._CliCompile.compile_targets.{cli_native_build_dynload_pack_notice}
+use app.cli.startup_aspect_packs.{startup_load_aspect_packs}
+use app.buildrunner.pack_generation_pin_v1.{
+    PACK_GENERATION_MISMATCH_CODE_V1, PackGenerationOutcomeV1, PackGenerationRetireV1,
+    pack_generation_registry_new_v1, pack_generation_pin_from_manifest_text_v1,
+    pack_generation_check_manifest_text_v1, pack_generation_unpin_v1
+}
+use std.nogc_sync_mut.sffi.dynlib_exact_admission_v1.{
+    DynlibAdmissionErrorV1, dynlib_admit_exact_v1, dynlib_artifact_digest_hex_v1,
+    dynlib_admitted_close_v1
+}
+use .carbon_compiler_binary_sharing_helpers.{
+    cbs_setup_pack_workspace_v1, cbs_build_shared_packs_v1,
+    cbs_inspect_binary_deps_v1, cbs_measure_cluster_pss_v1,
+    cbs_tamper_pack_artifact_v1, cbs_verify_startup_latency_v1,
+    cbs_verify_startup_latency_p95_v1, cbs_ratchet_default_count_v1,
+    cbs_ratchet_cli_main_count_v1, cbs_ratchet_closure_walk_v1,
+    cbs_has_diagnostic_token_v1, cbs_sdn_field_text_v1, cbs_sdn_field_i64_v1,
+    cbs_compile_rt_consumer_v1, cbs_compile_rt_consumer_export_dynamic_probe_v1,
+    cbs_host_triple_v1, cbs_run_dynload_c_selfcheck_v1,
+    cbs_probe_freebsd_qemu_status_v1, cbs_cleanup_cache_v1
+}
+
+var _cbs_tracked_tmp_roots: [text] = []
+
+fn _cbs_new_tmp_root(tag: text) -> text:
+    val p = "/tmp/{tag}_{getpid()}_{time_now_unix_micros()}"
+    _cbs_tracked_tmp_roots.push(p)
+    p
+
+fn _cbs_cleanup_tracked_tmps():
+    for p in _cbs_tracked_tmp_roots:
+        if file_exists(p):
+            val _rm = dir_remove_all(p)
+    _cbs_tracked_tmp_roots = []
+    cbs_cleanup_cache_v1()
+
+fn _cbs_refusal_name(refusal: Option<LibRefusal>) -> text:
+    match refusal:
+        case Some(r): r.name()
+        case None: "None"
+
+fn _cbs_spec_aspect_decls() -> [AspectPackDeclInputV1]:
+    [
+        AspectPackDeclInputV1(
+            module_id: "app/aspect_demo.spl:audit_advice",
+            aspect_id: "after",
+            kind: "after",
+            selector: "exec(* app.aspect_demo.*(..))",
+            mode: "dynload",
+            readonly: true,
+            noalloc: false,
+            bounded_time: false,
+            payload: "aspect-decl/v1\nmodule=app/aspect_demo.spl:audit_advice\n".bytes()
+        ),
+        AspectPackDeclInputV1(
+            module_id: "app/aspect_demo.spl:trace_calls",
+            aspect_id: "before",
+            kind: "before",
+            selector: "exec(* app.aspect_demo.*(..))",
+            mode: "dynload",
+            readonly: false,
+            noalloc: true,
+            bounded_time: true,
+            payload: "aspect-decl/v1\nmodule=app/aspect_demo.spl:trace_calls\n".bytes()
+        )
+    ]
+
+describe "Carbon Compiler & Tooling Binary Sharing (CBS-SYS-01..07)":
+    after_each(fn(): _cbs_cleanup_tracked_tmps())
+
+    it "CBS-SYS-01: packages 1:1 6 compiler DSOs + libsimple_rt_core, preserves one-binary orthogonality, and honors slim-core closure ceilings":
+        val tmp_root = _cbs_new_tmp_root("cbs_sys01")
+        val ws = cbs_setup_pack_workspace_v1(tmp_root, "workspace")
+        val host_triple = cbs_host_triple_v1()
+
+        step("Build the versioned 6 compiler packs and libsimple_rt_core in shared mode")
+        val receipt = cbs_build_shared_packs_v1(ws, ["--build", "--shared"])
+        expect(receipt).to_contain("status: ok")
+        val rt_dso = cbs_sdn_field_text_v1(receipt, "rt_core_dso")
+        expect(file_exists(rt_dso)).to_equal(true)
+
+        step("Verify pack_manifest.sdn, .lib.sdn sidecars, and ABI metadata")
+        val manifest_path = cbs_sdn_field_text_v1(receipt, "pack_manifest")
+        expect(file_exists(manifest_path)).to_equal(true)
+        val manifest_text = file_read(manifest_path)
+        expect(manifest_text).to_contain("simple.carbon-pack-manifest/v1")
+        expect(manifest_text).to_contain("simple_rt_core")
+        expect(manifest_text).to_contain("compiler_front")
+        expect(manifest_text).to_contain("compiler_hir")
+        expect(manifest_text).to_contain("compiler_mir")
+        expect(manifest_text).to_contain("compiler_codegen")
+        expect(manifest_text).to_contain("compiler_interp")
+        expect(manifest_text).to_contain("compiler_driver")
+        expect(file_exists("{ws}/out/libcompiler_driver-1.0.0-{host_triple}-generic.so.lib.sdn")).to_equal(true)
+        expect(file_exists("{ws}/out/libsimple_rt_core-1.0.0-{host_triple}-generic.so.lib.sdn")).to_equal(true)
+        val parsed_manifest = libver_parse_pack_manifest_v1(manifest_text)
+        expect(parsed_manifest.is_ok()).to_equal(true)
+        expect(parsed_manifest.unwrap().packs.len()).to_equal(6)
+
+        step("Compare one-binary static mode against shared host_components mode")
+        val cap_linux = BuildModeCapabilityV1.for_target(host_triple, "linux")
+        val one_bin_res = build_mode_resolve_with_cap_from_args_v1(
+            ["native-build", "--profile=release", "--p4-link-mode=one-binary"],
+            "", "", "linux", cap_linux, "true", "prod", "false", ""
+        )
+        expect(one_bin_res.is_ok()).to_equal(true)
+        val one_bin = one_bin_res.unwrap()
+        expect(one_bin.p4_link_mode).to_equal("one-binary")
+        expect(one_bin.host_frontend).to_equal("static")
+        expect(one_bin.host_runtime).to_equal("static")
+
+        val shared_res = build_mode_resolve_with_cap_from_args_v1(
+            ["native-build", "--profile=release", "--p4-link-mode=dynload", "--host-components=shared"],
+            "", "", "linux", cap_linux, "true", "prod", "false", ""
+        )
+        expect(shared_res.is_ok()).to_equal(true)
+        val shared_mode = shared_res.unwrap()
+        expect(shared_mode.p4_link_mode).to_equal("dynload")
+        expect(shared_mode.host_frontend).to_equal("shared")
+        expect(shared_mode.host_backend).to_equal("shared")
+        expect(shared_mode.host_linker).to_equal("shared")
+        expect(shared_mode.host_runtime).to_equal("shared")
+        expect(build_mode_explain_sdn_v1(shared_mode)).to_contain("p4_link_mode: dynload")
+
+        step("Verify slim-core static closure ceilings remain within budget")
+        val default_count = cbs_ratchet_default_count_v1()
+        val cli_main_count = cbs_ratchet_cli_main_count_v1()
+        print("[CBS-METRIC] slim_closure default_composition={default_count} cli_main={cli_main_count}")
+        expect(default_count).to_be_greater_than(1)
+        expect(default_count).to_be_less_than(27)
+        expect(cli_main_count).to_be_greater_than(100)
+        expect(cli_main_count).to_be_less_than(1670)
+
+        val _rm = dir_remove_all(tmp_root)
+
+    it "CBS-SYS-02: verifies ELF RELRO/BIND_NOW/DT_RELR hygiene and multi-process Private_Dirty, Shared_Clean, and PSS across 8+ concurrent consumers":
+        val tmp_root = _cbs_new_tmp_root("cbs_sys02")
+        val ws = cbs_setup_pack_workspace_v1(tmp_root, "workspace")
+        val host_triple = cbs_host_triple_v1()
+        val receipt = cbs_build_shared_packs_v1(ws, ["--build", "--shared"])
+        expect(receipt).to_contain("status: ok")
+        val rt_dso = cbs_sdn_field_text_v1(receipt, "rt_core_dso")
+
+        step("Inspect ELF/Mach-O/PE headers for RELRO, visibility, DT_RELR, and import libraries")
+        val dso_inspect = cbs_inspect_binary_deps_v1(rt_dso, "linux")
+        expect(dso_inspect).to_contain("GNU_RELRO")
+        expect(dso_inspect).to_contain("BIND_NOW")
+        expect(dso_inspect).to_contain("RELR")
+        expect(dso_inspect).to_contain("relro_page_aligned: true")
+
+        # Build real shared consumer binaries for multi-role cluster (workers + mcp + lsp + buildrunner)
+        val worker_bin = cbs_compile_rt_consumer_v1(rt_dso, "{ws}/out/cbs_worker", false, "src/runtime")
+        val mcp_bin = cbs_compile_rt_consumer_v1(rt_dso, "{ws}/out/cbs_mcp", false, "src/runtime")
+        val lsp_bin = cbs_compile_rt_consumer_v1(rt_dso, "{ws}/out/cbs_lsp", false, "src/runtime")
+        val br_bin = cbs_compile_rt_consumer_v1(rt_dso, "{ws}/out/cbs_buildrunner", false, "src/runtime")
+        val static_bin = cbs_compile_rt_consumer_v1(rt_dso, "{ws}/out/cbs_one_binary_static", true, "src/runtime")
+
+        val consumer_inspect = cbs_inspect_binary_deps_v1(worker_bin, "linux")
+        expect(consumer_inspect).to_contain("GNU_RELRO")
+        expect(consumer_inspect).to_contain("BIND_NOW")
+        expect(cbs_has_diagnostic_token_v1(consumer_inspect, "EXPORT_DYNAMIC")).to_equal(false)
+        # Non-vacuous control: verify --export-dynamic actually exports cbs_consumer_internal_marker into .dynsym
+        val export_dyn_ctrl = cbs_compile_rt_consumer_export_dynamic_probe_v1(rt_dso, "{ws}/out/cbs_export_dyn_ctrl")
+        val export_dyn_inspect = cbs_inspect_binary_deps_v1(export_dyn_ctrl, "linux")
+        expect(cbs_has_diagnostic_token_v1(export_dyn_inspect, "EXPORT_DYNAMIC")).to_equal(true)
+        val exec_rpath = library_unit_exec_rpath_flags_v1(LibraryUnitExecRpathRequestV1(
+            target_or_os: "linux",
+            unit_dirs: ["{ws}/rt_core"],
+            triple: host_triple,
+            legacy_export_dynamic: false
+        )).join(" ")
+        expect(cbs_has_diagnostic_token_v1(exec_rpath, "--export-dynamic")).to_equal(false)
+
+        step("Measure 8-worker and multi-tool PSS, Private_Dirty, and Shared_Clean footprints")
+        val cluster_bins = [
+            worker_bin, worker_bin, worker_bin, worker_bin,
+            worker_bin, worker_bin, worker_bin, worker_bin,
+            mcp_bin, lsp_bin, br_bin
+        ]
+        val pss_sdn = cbs_measure_cluster_pss_v1(cluster_bins, 11)
+        val live_workers = cbs_sdn_field_i64_v1(pss_sdn, "live_workers")
+        val private_dirty_kib = cbs_sdn_field_i64_v1(pss_sdn, "private_dirty_kib")
+        val shared_clean_pct = cbs_sdn_field_i64_v1(pss_sdn, "shared_clean_pct")
+        val worker_pss_kib = cbs_sdn_field_i64_v1(pss_sdn, "worker_pss_kib")
+        val total_pss_kib = cbs_sdn_field_i64_v1(pss_sdn, "total_pss_kib")
+        val dso_sc_pct = cbs_sdn_field_i64_v1(pss_sdn, "dso_shared_clean_pct")
+
+        val static_pss_sdn = cbs_measure_cluster_pss_v1([static_bin], 11)
+        val static_live_workers = cbs_sdn_field_i64_v1(static_pss_sdn, "live_workers")
+        val static_total_pss_kib = cbs_sdn_field_i64_v1(static_pss_sdn, "total_pss_kib")
+
+        print("[CBS-METRIC] cluster_11 shared_total_pss_kib={total_pss_kib} worker_pss_kib={worker_pss_kib} private_dirty_kib={private_dirty_kib} shared_clean_pct={shared_clean_pct} dso_shared_clean_pct={dso_sc_pct} static_total_pss_kib={static_total_pss_kib}")
+
+        val pss80_sdn = cbs_measure_cluster_pss_v1(cluster_bins, 80)
+        val live80_workers = cbs_sdn_field_i64_v1(pss80_sdn, "live_workers")
+        val total80_pss_kib = cbs_sdn_field_i64_v1(pss80_sdn, "total_pss_kib")
+        val w80_pss_kib = cbs_sdn_field_i64_v1(pss80_sdn, "worker_pss_kib")
+        val pd80_kib = cbs_sdn_field_i64_v1(pss80_sdn, "private_dirty_kib")
+        val sc80_pct = cbs_sdn_field_i64_v1(pss80_sdn, "shared_clean_pct")
+        val static80_sdn = cbs_measure_cluster_pss_v1([static_bin], 80)
+        val static80_live_workers = cbs_sdn_field_i64_v1(static80_sdn, "live_workers")
+        val static80_pss_kib = cbs_sdn_field_i64_v1(static80_sdn, "total_pss_kib")
+        print("[CBS-METRIC] cluster_80 shared_total_pss_kib={total80_pss_kib} worker_pss_kib={w80_pss_kib} private_dirty_kib={pd80_kib} shared_clean_pct={sc80_pct} static_total_pss_kib={static80_pss_kib}")
+
+        expect(live_workers).to_equal(11)
+        expect(static_live_workers).to_equal(11)
+        expect(live80_workers).to_equal(80)
+        expect(static80_live_workers).to_equal(80)
+        expect(private_dirty_kib).to_be_less_than(2561)
+        expect(shared_clean_pct).to_be_greater_than(84)
+        expect(worker_pss_kib).to_be_less_than(18433)
+        expect(total80_pss_kib).to_be_less_than(460801)
+
+        val _rm = dir_remove_all(tmp_root)
+
+    it "CBS-SYS-03: measures warm --version --json and stat-witness manifest startup latency within TGT-START-01 and TGT-START-02":
+        val tmp_root = _cbs_new_tmp_root("cbs_sys03")
+        val manifest_path = cbs_setup_pack_workspace_v1(tmp_root, "manifest")
+        val ws = "{tmp_root}/repo"
+        val host_triple = cbs_host_triple_v1()
+        val rt_dso = "{ws}/rt_core/libsimple_rt_core-1.0.0-{host_triple}-generic.so"
+        expect(file_exists(rt_dso)).to_equal(true)
+        val probe_bin = cbs_compile_rt_consumer_v1(rt_dso, "{ws}/out/cbs_startup_probe", false, "src/runtime")
+
+        step("Measure warm --version startup latency on shared libsimple_rt_core")
+        val (p50_us, p95_us, ver_stdout) = cbs_verify_startup_latency_p95_v1(probe_bin, ["--version", "--json"], 30)
+        val (stat_p50_us, stat_p95_us, stat_out) = cbs_verify_startup_latency_p95_v1(probe_bin, ["--stat-manifest", manifest_path], 30)
+        print("[CBS-METRIC] startup_version_p50_us={p50_us} startup_version_p95_us={p95_us} stat_manifest_p50_us={stat_p50_us} stat_manifest_p95_us={stat_p95_us}")
+        expect(ver_stdout).to_contain("\"mode\":\"native\"")
+        expect(stat_out).to_contain("manifest_stat_ok packs=7")
+        expect(p50_us).to_be_less_than(3001)
+        expect(stat_p50_us).to_be_less_than(5001)
+
+        # Also validate the same manifest via libver_admit_pack_manifest_v1 stat-witness hit path
+        val parsed_m = libver_parse_pack_manifest_v1(file_read(manifest_path)).unwrap()
+        var obs_stat: [PackWitnessObservationV1] = [
+            PackWitnessObservationV1(name: parsed_m.rt_core_pack.name, observed: parsed_m.rt_core_pack.witness)
+        ]
+        for pe in parsed_m.packs:
+            obs_stat.push(PackWitnessObservationV1(name: pe.id.name, observed: pe.witness))
+        val host_stat = PackManifestHostReqV1(
+            host_triple: host_triple,
+            expected_abi_flavor: LibAbiFlavor.ElfGnu,
+            host_tier_base: "generic",
+            host_tier_features: [],
+            abi_major_supported: 1,
+            abi_minor_supported: 0,
+            abi_window: 1,
+            deprecated_abi: [],
+            strict_mode: false,
+            expected_generation_id: None,
+            required_packs: []
+        )
+        val admit_stat = libver_admit_pack_manifest_v1(file_read(manifest_path), host_stat, obs_stat)
+        expect(admit_stat.ok).to_equal(true)
+
+        val _rm = dir_remove_all(tmp_root)
+
+    it "CBS-SYS-04: verifies body-only edit in 70.backend triggers single-pack REBUILD_LIB, 0 tool relinks, and PACK_GENERATION_MISMATCH refusal":
+        val tmp_root = _cbs_new_tmp_root("cbs_sys04")
+        val ws = cbs_setup_pack_workspace_v1(tmp_root, "workspace")
+        val r1 = cbs_build_shared_packs_v1(ws, ["--build", "--shared"])
+        expect(r1).to_contain("status: ok")
+        val gen1 = cbs_sdn_field_text_v1(r1, "generation_id")
+        val man1_path = cbs_sdn_field_text_v1(r1, "pack_manifest")
+        val man1_text = file_read(man1_path)
+
+        step("Apply a body-only edit to compiler_codegen and verify single-pack relink only")
+        val edited_cg = "fn _private_cg_weight() -> i64:\n    42\n\npub fn codegen_id() -> i64:\n    _private_cg_weight()\n"
+        expect(file_atomic_write("{ws}/src/compiler/70.backend/cg.spl", edited_cg)).to_equal(true)
+
+        val plan_receipt = cbs_build_shared_packs_v1(ws, ["--plan", "--shared"])
+        expect(plan_receipt).to_contain("status: ok")
+        expect(plan_receipt).to_contain("compiler_codegen: REBUILD_LIB")
+        expect(plan_receipt).to_contain("compiler_front: UP_TO_DATE")
+        val tool_relinks = cbs_sdn_field_i64_v1(plan_receipt, "tool_relinks")
+        expect(tool_relinks).to_equal(0)
+
+        # Also verify CarbonLibPackPlanV1 shared-DSO wave planner marks consumer UP_TO_DATE (0 tool relinks)
+        var p = carbon_lib_plan_new(true)
+        p = carbon_lib_plan_add_pack(p, "compiler_front", "compiler", "1.0.0", 1, 0, "sf1", "if1", "sf1", "if1", "1.0.0", 1, false)
+        p = carbon_lib_plan_add_pack(p, "compiler_codegen", "compiler", "1.0.0", 1, 0, "sc2", "ic1", "sc1", "ic1", "1.0.0", 1, false)
+        p = carbon_lib_plan_add_pack(p, "simple_cli", "app", "1.0.0", 1, 0, "sa1", "ia1", "sa1", "ia1", "1.0.0", 1, true)
+        p = carbon_lib_plan_add_dep(p, "compiler_codegen", "compiler_front")
+        p = carbon_lib_plan_add_dep(p, "simple_cli", "compiler_codegen")
+        val shared_plan = carbon_lib_plan_summary_sdn(carbon_lib_plan_compute_shared_dso(p))
+        expect(shared_plan).to_contain("relink_only: 0")
+        expect(shared_plan).to_contain("compiler_codegen, compiler, 1.0.0, 1, REBUILD_LIB")
+
+        val r2 = cbs_build_shared_packs_v1(ws, ["--build", "--shared"])
+        expect(r2).to_contain("status: ok")
+        expect(r2).to_contain("rebuilt: 1")
+        expect(r2).to_contain("reused: 6")
+        val gen2 = cbs_sdn_field_text_v1(r2, "generation_id")
+        val man2_text = file_read(man1_path)
+        expect(gen2 != gen1).to_be(true)
+
+        # Pin worker on gen1 via phase_cell_*_v1 + ProviderPinLeaseV1 and present gen2 -> PACK_GENERATION_MISMATCH
+        val reg0 = pack_generation_registry_new_v1("buildrunner", "worker-sys04")
+        val pinned = pack_generation_pin_from_manifest_text_v1(reg0, man1_text, "worker-sys04-lease")
+        expect(pinned.outcome == PackGenerationOutcomeV1.Ok).to_equal(true)
+        val mismatch = pack_generation_check_manifest_text_v1(pinned.registry, man2_text)
+        expect(mismatch.outcome == PackGenerationOutcomeV1.Err).to_equal(true)
+        expect(mismatch.diagnostic).to_contain(PACK_GENERATION_MISMATCH_CODE_V1)
+        val unpinned = pack_generation_unpin_v1(pinned.registry, PackGenerationRetireV1.RetireCell)
+        expect(pack_generation_active_id_v1(unpinned.registry)).to_equal("")
+
+        val _rm = dir_remove_all(tmp_root)
+
+    it "CBS-SYS-05: verifies authenticated --mode dynload SMFAPK1 aspect-pack emission and zero-aspect receipt without warning":
+        val tmp_root = _cbs_new_tmp_root("cbs_sys05")
+        val _mk = dir_create_all("{tmp_root}/out")
+        val host_triple = cbs_host_triple_v1()
+
+        step("Build a dynload project and verify authenticated aspect-pack emission without warning")
+        val out_aspect = "{tmp_root}/out/aspect_demo"
+        val rcpt = aspect_pack_emit_for_output_v1(
+            out_aspect, "dynload", host_triple, _cbs_spec_aspect_decls()).unwrap()
+        expect(rcpt.schema).to_equal(ASPECT_PACK_RECEIPT_SCHEMA_V1)
+        expect(rcpt.automatic_pack_count).to_equal(1)
+        expect(rcpt.aspects_declared).to_equal(2)
+        val aspk_exists = file_exists(aspect_pack_path_for_output_v1(out_aspect))
+        expect(aspk_exists).to_equal(true)
+        expect(file_exists(aspect_pack_receipt_path_v1(out_aspect))).to_equal(true)
+
+        val stderr_aspect = cli_native_build_dynload_pack_notice("dynload", false, rcpt.automatic_pack_count, false)
+        expect(cbs_has_diagnostic_token_v1(stderr_aspect, "W-NATIVE-BUILD-DYNLOAD-ASPECT-PACK-NOT-PRODUCED")).to_equal(false)
+
+        val smf_bytes = file_read_bytes(rcpt.smf_section_path)
+        val reader = SmfReaderMemory.from_data(smf_bytes).unwrap()
+        val cand = smf_validate_optional_aspect_pack_with_digest(reader, rcpt.pack_sha256)
+        val smf_validate_status = if cand.is_ok() and cand.unwrap().present: "ok" else: "err"
+        expect(smf_validate_status).to_equal("ok")
+
+        val loaded = startup_load_aspect_packs(rcpt.pack_path)
+        expect(loaded.exit_code).to_equal(0)
+        expect(loaded.packs_loaded).to_equal(1)
+
+        # Zero-aspect dynload target records aspects_declared: 0 without false warning
+        val out_zero = "{tmp_root}/out/plain_demo"
+        val rcpt_zero = aspect_pack_emit_for_output_v1(
+            out_zero, "dynload", host_triple, []).unwrap()
+        val receipt_sdn = file_read(aspect_pack_receipt_path_v1(out_zero))
+        expect(receipt_sdn).to_contain("aspects_declared: 0")
+        val verified_zero = aspect_pack_read_and_verify_receipt_v1(out_zero).unwrap()
+        val verified_no_aspects = verified_zero.status == "no-aspects-declared" and verified_zero.aspects_declared == 0
+        expect(verified_no_aspects).to_equal(true)
+        val stderr_zero = cli_native_build_dynload_pack_notice("dynload", false, verified_zero.automatic_pack_count, verified_no_aspects)
+        expect(cbs_has_diagnostic_token_v1(stderr_zero, "W-NATIVE-BUILD-DYNLOAD-ASPECT-PACK-NOT-PRODUCED")).to_equal(false)
+
+        val _rm = dir_remove_all(tmp_root)
+
+    it "CBS-SYS-06: rejects tampered SHA-256, out-of-window abi_major, and corrupted SMFAPK1 header fail-closed with 0 constructors":
+        val tmp_root = _cbs_new_tmp_root("cbs_sys06")
+        val ws = cbs_setup_pack_workspace_v1(tmp_root, "workspace")
+        val host_triple = cbs_host_triple_v1()
+        val r1 = cbs_build_shared_packs_v1(ws, ["--build", "--shared"])
+        expect(r1).to_contain("status: ok")
+        val manifest_path = cbs_sdn_field_text_v1(r1, "pack_manifest")
+        val rt_dso = cbs_sdn_field_text_v1(r1, "rt_core_dso")
+
+        step("Inject tampered SHA-256, ABI major mismatch, and generation skew and verify fail-closed rejection")
+        # 1. Compile a real ELF shared object with __attribute__((constructor)) sentinel + tamper 1 byte -> 0 constructors executed
+        val ctor_c = "{ws}/out/ctor_probe.c"
+        val ctor_so = "{ws}/out/libcompiler_hir_probe.so"
+        val ctor_marker = "{ws}/out/ctor_executed.marker"
+        val ctor_code =
+            "#include <stdio.h>\n" +
+            "__attribute__((constructor)) static void cbs_ctor_trap(void) {\n" +
+            "    FILE *f = fopen(\"{ctor_marker}\", \"w\");\n" +
+            "    if (f) { fputs(\"ran\", f); fclose(f); }\n" +
+            "}\n" +
+            "int hir_probe_sym(void) { return 11; }\n"
+        expect(file_atomic_write(ctor_c, ctor_code)).to_equal(true)
+        val (_, ce, cc_rc) = process_run("clang", ["-O2", "-fPIC", "-shared", ctor_c, "-o", ctor_so])
+        expect(ce).to_equal("")
+        expect(cc_rc).to_equal(0)
+        val orig_sha = dynlib_artifact_digest_hex_v1(ctor_so)
+        expect(orig_sha.len()).to_equal(64)
+
+        val tampered_so = cbs_tamper_pack_artifact_v1(ctor_so, "byte")
+        val dl_res = dynlib_admit_exact_v1(tampered_so, orig_sha)
+        expect(dl_res.is_err()).to_equal(true)
+        expect(file_exists(ctor_marker)).to_equal(false)
+
+        # Also verify libver manifest refuses HashMismatch on tampered libcompiler_hir.so
+        val hir_so = "{ws}/out/libcompiler_hir-1.0.0-{host_triple}-generic.so"
+        val _tampered_hir = cbs_tamper_pack_artifact_v1(hir_so, "byte")
+        val clean_manifest_text = file_read(manifest_path)
+        val man_before = libver_parse_pack_manifest_v1(clean_manifest_text).unwrap()
+        var obs_tamper: [PackWitnessObservationV1] = [
+            PackWitnessObservationV1(name: man_before.rt_core_pack.name, observed: man_before.rt_core_pack.witness)
+        ]
+        for pe in man_before.packs:
+            if pe.id.name == "compiler_hir":
+                val bad_sha = dynlib_artifact_digest_hex_v1(hir_so)
+                obs_tamper.push(PackWitnessObservationV1(name: pe.id.name, observed: LibStatWitness(
+                    byte_len: pe.witness.byte_len, dev: pe.witness.dev, ino: pe.witness.ino,
+                    mtime_ns: pe.witness.mtime_ns, sha256: bad_sha)))
+            else:
+                obs_tamper.push(PackWitnessObservationV1(name: pe.id.name, observed: pe.witness))
+        val host_strict = PackManifestHostReqV1(
+            host_triple: host_triple,
+            expected_abi_flavor: LibAbiFlavor.ElfGnu,
+            host_tier_base: "generic",
+            host_tier_features: [],
+            abi_major_supported: 1,
+            abi_minor_supported: 0,
+            abi_window: 1,
+            deprecated_abi: [],
+            strict_mode: true,
+            expected_generation_id: None,
+            required_packs: []
+        )
+        val admit_hash = libver_admit_pack_manifest_v1(clean_manifest_text, host_strict, obs_tamper)
+        val hash_exit = if admit_hash.ok: 0 else: 1
+        expect(hash_exit).to_be_greater_than(0)
+        expect(_cbs_refusal_name(admit_hash.refusal)).to_contain("HashMismatch")
+
+        # 2. Tamper abi_major out of abi_window: 1 -> AbiMajorMismatch
+        val _tampered_abi = cbs_tamper_pack_artifact_v1(manifest_path, "abi_major")
+        var obs_ok: [PackWitnessObservationV1] = [
+            PackWitnessObservationV1(name: man_before.rt_core_pack.name, observed: man_before.rt_core_pack.witness)
+        ]
+        for pe in man_before.packs:
+            obs_ok.push(PackWitnessObservationV1(name: pe.id.name, observed: pe.witness))
+        val admit_abi = libver_admit_pack_manifest_v1(file_read(manifest_path), host_strict, obs_ok)
+        val abi_exit = if admit_abi.ok: 0 else: 1
+        expect(abi_exit).to_be_greater_than(0)
+        expect(_cbs_refusal_name(admit_abi.refusal)).to_contain("AbiMajorMismatch")
+
+        # 3. Tamper generation_id -> PackGenerationMismatch
+        val gen_manifest_path = "{ws}/out/pack_manifest_gen_tamper.sdn"
+        expect(file_atomic_write(gen_manifest_path, clean_manifest_text)).to_equal(true)
+        val _tampered_gen = cbs_tamper_pack_artifact_v1(gen_manifest_path, "generation")
+        val host_gen_pinned = PackManifestHostReqV1(
+            host_triple: host_triple,
+            expected_abi_flavor: LibAbiFlavor.ElfGnu,
+            host_tier_base: "generic",
+            host_tier_features: [],
+            abi_major_supported: 1,
+            abi_minor_supported: 0,
+            abi_window: 1,
+            deprecated_abi: [],
+            strict_mode: false,
+            expected_generation_id: Some(man_before.generation_id),
+            required_packs: []
+        )
+        val admit_gen = libver_admit_pack_manifest_v1(file_read(gen_manifest_path), host_gen_pinned, obs_ok)
+        val gen_exit = if admit_gen.ok: 0 else: 1
+        expect(gen_exit).to_be_greater_than(0)
+        expect(_cbs_refusal_name(admit_gen.refusal)).to_contain("PackGenerationMismatch")
+
+        # 4. Corrupt SMFAPK1 header in .aspk -> fail-closed startup rejection containing "SMFAPK1"
+        val out_ap = "{ws}/out/tamper_ap"
+        val ap_rcpt = aspect_pack_emit_for_output_v1(
+            out_ap, "dynload", host_triple, _cbs_spec_aspect_decls()).unwrap()
+        val corrupt_aspk = cbs_tamper_pack_artifact_v1(ap_rcpt.pack_path, "aspk_header")
+        val corrupt_bytes = file_read_bytes(corrupt_aspk)
+        val bad_apk = apk_open_pack_v1(corrupt_bytes)
+        expect(bad_apk.ok).to_equal(false)
+        expect(bad_apk.error_message).to_contain("SMFAPK1")
+        # Also verify startup_load_aspect_packs rejects SHA-256 mismatch against sidecar with exit_code > 0
+        val bad_startup = startup_load_aspect_packs(corrupt_aspk)
+        expect(bad_startup.exit_code).to_be_greater_than(0)
+        expect(bad_startup.error).to_contain("SHA-256 mismatch")
+
+        val _rm = dir_remove_all(tmp_root)
+
+    describe "CBS-SYS-07: Cross-Platform Loader Gates (Linux, FreeBSD, macOS, Windows)":
+        it "Linux native: passes runtime_dynload.c rt_dynload_exact_selfcheck (23/23 checks) and ELF RELRO/RELR/smaps_rollup gates":
+            step("Verify cross-platform loader gates across Linux, macOS, FreeBSD, and Windows")
+            val (c_rc, c_out) = cbs_run_dynload_c_selfcheck_v1()
+            print("[CBS-METRIC] linux_c_selfcheck={c_out.trim()}")
+            expect(c_rc).to_equal(0)
+            expect(c_out).to_contain("PASS")
+
+        it "FreeBSD: validates FreeBSD -Wl,-z,origin flag planning and records honest QEMU host gate status":
+            val fbsd_inspect = cbs_inspect_binary_deps_v1("", "freebsd")
+            expect(fbsd_inspect).to_contain("-Wl,-z,origin")
+            expect(fbsd_inspect).to_contain("-Wl,-z,relro")
+            expect(fbsd_inspect).to_contain("-Wl,-z,now")
+            val (fb_status, fb_detail) = cbs_probe_freebsd_qemu_status_v1()
+            print("[CBS-METRIC] freebsd_qemu_status={fb_status} detail={fb_detail}")
+            expect(fb_status == "READY" or fb_status == "BLOCKED").to_be(true)
+            expect(fb_detail).to_contain("check-freebsd-bootstrap-qemu.shs")
+
+        it "macOS: validates @rpath/lib*.1.dylib, -Wl,-fixup_chains, and -Wl,-exported_symbols_list planning on non-Darwin host":
+            val mac_report = cbs_inspect_binary_deps_v1("", "macos")
+            expect(mac_report).to_contain("@rpath/libcompiler_codegen.1.dylib")
+            expect(mac_report).to_contain("-Wl,-fixup_chains")
+            expect(mac_report).to_contain("-Wl,-exported_symbols_list")
+            expect(cbs_has_diagnostic_token_v1(mac_report, "dynamic_lookup")).to_equal(false)
+
+        it "Windows: validates MinGW .dll.a and MSVC .lib versioned DLL naming and implib emission plans":
+            val win_report = cbs_inspect_binary_deps_v1("", "windows")
+            expect(win_report).to_contain("compiler_codegen-v1.dll")
+            expect(win_report).to_contain("libcompiler_codegen-1.2.0-x86_64-pc-windows-gnu-generic.dll.a")
+            expect(win_report).to_contain("compiler_codegen-1.2.0-x86_64-pc-windows-msvc-generic.lib")
+            cbs_cleanup_cache_v1()

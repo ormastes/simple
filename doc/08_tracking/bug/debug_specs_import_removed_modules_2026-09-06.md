@@ -90,3 +90,12 @@ at its line 1 carries the pointer into `todo_db.sdn`. The landed writer is
 decision); whether the orphaned lib-layer writer holds anything worth porting is an open
 question, not a fix.
 
+
+## Correction 2026-12-09 — `sdb_command_contract_v1` was deleted, not never-written
+
+The "never existed" classification above is wrong for `sdb_command_contract_v1`:
+it was defined at `e274cd33719a:src/app/cli_debug/_DebugCommands/session_and_backend.spl:129`
+and removed by the stale-snapshot rewind in `e9da588ee615`. Restored in the PR for
+`cli_debug_dispatch_command_option_match_on_i64_index_of_2026-12-09`;
+`debug_service_harmony_spec` is now `outcome=OK` (2/2). The `debug_wire_v1` and
+`evidence_bundle_writer_v1` parts of this record are not re-examined here.

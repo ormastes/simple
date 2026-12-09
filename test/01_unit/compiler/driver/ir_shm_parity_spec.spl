@@ -1,0 +1,613 @@
+# Purpose and audience: executable specification evidence for SIMPLE_IR_SHM=1 vs 0 parity and fallback.
+# @req REQ-IR-SHM-PARITY
+# @cover src/compiler/80.driver/driver_compiler_type.spl 80%
+# @cover src/compiler/80.driver/driver_frozen_provider_bridge_v1.spl 80%
+# @cover src/compiler/80.driver/driver_unit_tldr_imports_v1.spl 80%
+# @cover src/compiler/80.driver/driver_hir_cache.spl 80%
+# @cover src/compiler/80.driver/driver_hir_pipeline_lowering.spl 80%
+"""
+# IR SHM Phase 2 Lane C Parity & Fallback Suite
+
+Verifies:
+1. `CompilerDriver.create` policy & `SIMPLE_IR_SHM=1` vs `0` capability gating
+2. Pre-Stage-2 `map-ro-unavailable` fallback -> buffered FPT2 / TLDRP1 / HIR path
+3. Fail-closed rejection on corrupt/tampered FPT2 & TLDRP1 slabs (never falls back to corrupt data)
+4. 100% semantic parity between `SIMPLE_IR_SHM=1` (`FPT2` + `TLDRP1`) and `SIMPLE_IR_SHM=0`
+   (legacy buffered `.tldrs` + `.hirkey`), with `inline_body_loads == 0`
+"""
+use std.spec
+use std.common.crypto.sha256.{sha256_text}
+use std.common.text_bytes.{bytes_to_text, utf8_bytes_valid}
+use std.io_runtime.{file_write, getpid, rt_env_get, rt_env_set}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove}
+use std.nogc_sync_mut.io.file_ops.{file_write_bytes}
+use std.nogc_sync_mut.io.read_only_file_view.{
+    PersistentMappedFileViewV1, ReadOnlyFileViewErrorV1}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.common.driver_compile_options.{driver_core_compile_options_default}
+use compiler.hir.hir_types.{
+    HirModule, HirImport, HirImportItem, HirType, HirTypeKind,
+    SymbolId, SymbolTable}
+use compiler.hir.hir_definitions.{
+    HirFunction, HirStruct, HirField, HirBlock, HirExpr, HirExprKind, FunctionAttr}
+use compiler.hir.frozen_provider_mmap_v1.{
+    FrozenProviderMmapPortV1, frozen_provider_mmap_port_custom_v2,
+    frozen_provider_mmap_detach_v1}
+use compiler.hir.frozen_provider_table_v1.{
+    FPT_DECL_FN, FPT_DECL_STRUCT,
+    frozen_provider_store_new_v1,
+    frozen_provider_fpt2_encode_pack_v1, frozen_provider_fpt2_decode_validated_v1,
+    frozen_provider_fpt2_attach_artifact_v1,
+    frozen_provider_pin_v1, frozen_provider_retire_pin_v1}
+use compiler.driver.driver_compiler_type.{
+    CompilerDriver, driver_ir_shm_memo_reset_v1, driver_ir_shm_policy_parse_v1,
+    driver_ir_shm_policy_parse_strict_v1,
+    driver_ir_shm_policy_defaults_v1, driver_ir_shm_requested_v1}
+use compiler.driver.driver_frozen_provider_bridge_v1.{
+    driver_frozen_provider_probe_capability_v1,
+    driver_frozen_provider_publish_hir_module_v1,
+    driver_frozen_provider_project_hir_to_fpt2_v1,
+    driver_frozen_provider_attach_fpt2_slab_v1,
+    driver_frozen_provider_lookup_fpt2_decl_v1,
+    driver_frozen_provider_bind_fpt2_importer_v1}
+use compiler.driver.cache.tldr_summary_v1.{
+    TldrPackModuleInputV1, TldrPackPortV1, tldr_pack_port_custom_v1,
+    tldr_pack_encode_v1, tldr_pack_open_bytes_v1, tldr_pack_close_v1}
+use compiler.driver.driver_unit_tldr_imports_v1.{
+    unit_tldr_module_paths_v1, unit_tldr_plan_with_sources_v1,
+    unit_tldr_plan_with_packs_v1,
+    unit_tldr_open_packs_with_port_v1, unit_tldr_close_packs_v1,
+    unit_tldr_lookup_in_packs_v1}
+use compiler.driver.driver_hir_cache.{
+    hir_cache_ir_shm_memo_reset_v1, hir_cache_ir_shm_enabled_v1,
+    hir_shard_key_sidecar_write_v1,
+    hir_fpt2_provider_register_handle_v1, hir_fpt2_provider_clear_v1,
+    hir_fpt2_provider_has_module_v1, hir_fpt2_provider_verify_required_nominals_v1,
+    hir_fpt2_provider_inline_loads_v1}
+use compiler.driver.driver_hir_pipeline_lowering.{
+    driver_hir_pipeline_fpt2_satisfied_filter_v1}
+
+var _p_mem: [u8] = []
+var _p_unsupported: bool = false
+var _p_symlink_err: bool = false
+var _p_traversal_err: bool = false
+var _p_closed: i64 = 0
+
+fn _p_open(root: text, rel: text) -> Result<PersistentMappedFileViewV1, ReadOnlyFileViewErrorV1>:
+    if _p_symlink_err:
+        return Err(ReadOnlyFileViewErrorV1.symlink_or_non_regular)
+    if _p_traversal_err:
+        return Err(ReadOnlyFileViewErrorV1.path_outside_snapshot)
+    if _p_unsupported:
+        return Err(ReadOnlyFileViewErrorV1.mapping_unsupported)
+    if rel == "missing.fpt2":
+        return Err(ReadOnlyFileViewErrorV1.open_failed)
+    Ok(PersistentMappedFileViewV1(map_handle: 61, size: _p_mem.len(), open: true))
+
+fn _p_size(view: PersistentMappedFileViewV1) -> i64:
+    _p_mem.len()
+
+fn _p_read_u32_le(view: PersistentMappedFileViewV1, off: u64) -> Result<i64, ReadOnlyFileViewErrorV1>:
+    val o = off.to_i64()
+    if o < 0 or o + 4 > _p_mem.len():
+        return Err(ReadOnlyFileViewErrorV1.invalid_range)
+    val b0 = _p_mem[o] as i64
+    val b1 = _p_mem[o + 1] as i64
+    val b2 = _p_mem[o + 2] as i64
+    val b3 = _p_mem[o + 3] as i64
+    Ok(b0 + (b1 << 8) + (b2 << 16) + (b3 << 24))
+
+fn _p_read_u64_le(view: PersistentMappedFileViewV1, off: u64) -> Result<i64, ReadOnlyFileViewErrorV1>:
+    val o = off.to_i64()
+    if o < 0 or o + 8 > _p_mem.len():
+        return Err(ReadOnlyFileViewErrorV1.invalid_range)
+    var v: i64 = 0
+    var i = 7
+    while i >= 0:
+        v = (v << 8) + (_p_mem[o + i] as i64)
+        i = i - 1
+    Ok(v)
+
+fn _p_read_slice(view: PersistentMappedFileViewV1, off: u64, length: u64) -> Result<[u8], ReadOnlyFileViewErrorV1>:
+    val o = off.to_i64()
+    val l = length.to_i64()
+    if o < 0 or l < 0 or o + l > _p_mem.len():
+        return Err(ReadOnlyFileViewErrorV1.invalid_range)
+    var out: [u8] = []
+    var i = 0
+    while i < l:
+        out.push(_p_mem[o + i])
+        i = i + 1
+    Ok(out)
+
+fn _p_read_utf8(view: PersistentMappedFileViewV1, off: u64, length: u64) -> Result<text, ReadOnlyFileViewErrorV1>:
+    val o = off.to_i64()
+    val l = length.to_i64()
+    if o < 0 or l < 0 or o + l > _p_mem.len():
+        return Err(ReadOnlyFileViewErrorV1.invalid_range)
+    var out: [u8] = []
+    var i = 0
+    while i < l:
+        out.push(_p_mem[o + i])
+        i = i + 1
+    if not utf8_bytes_valid(out):
+        return Err(ReadOnlyFileViewErrorV1.invalid_range)
+    Ok(bytes_to_text(out))
+
+fn _p_close(view: PersistentMappedFileViewV1) -> bool:
+    _p_closed = _p_closed + 1
+    true
+
+fn _p_port() -> FrozenProviderMmapPortV1:
+    frozen_provider_mmap_port_custom_v2(
+        _p_open, _p_size, _p_read_u32_le, _p_read_slice, _p_close,
+        _p_read_u64_le, _p_read_utf8
+    )
+
+var _tp_mem: [u8] = []
+var _tp_unsupported: bool = false
+var _tp_symlink_err: bool = false
+var _tp_closed: i64 = 0
+
+fn _tp_open(root: text, rel: text) -> Result<PersistentMappedFileViewV1, ReadOnlyFileViewErrorV1>:
+    if _tp_symlink_err:
+        return Err(ReadOnlyFileViewErrorV1.symlink_or_non_regular)
+    if _tp_unsupported:
+        return Err(ReadOnlyFileViewErrorV1.mapping_unsupported)
+    Ok(PersistentMappedFileViewV1(map_handle: 71, size: _tp_mem.len(), open: true))
+
+fn _tp_size(view: PersistentMappedFileViewV1) -> i64:
+    _tp_mem.len()
+
+fn _tp_read_slice(view: PersistentMappedFileViewV1, off: u64, length: u64) -> Result<[u8], ReadOnlyFileViewErrorV1>:
+    val o = off.to_i64()
+    val l = length.to_i64()
+    if o < 0 or l < 0 or o + l > _tp_mem.len():
+        return Err(ReadOnlyFileViewErrorV1.invalid_range)
+    var out: [u8] = []
+    var i = 0
+    while i < l:
+        out.push(_tp_mem[o + i])
+        i = i + 1
+    Ok(out)
+
+fn _tp_read_utf8(view: PersistentMappedFileViewV1, off: u64, length: u64) -> Result<text, ReadOnlyFileViewErrorV1>:
+    val o = off.to_i64()
+    val l = length.to_i64()
+    if o < 0 or l < 0 or o + l > _tp_mem.len():
+        return Err(ReadOnlyFileViewErrorV1.invalid_range)
+    var out: [u8] = []
+    var i = 0
+    while i < l:
+        out.push(_tp_mem[o + i])
+        i = i + 1
+    if not utf8_bytes_valid(out):
+        return Err(ReadOnlyFileViewErrorV1.invalid_range)
+    Ok(bytes_to_text(out))
+
+fn _tp_close(view: PersistentMappedFileViewV1) -> bool:
+    _tp_closed = _tp_closed + 1
+    true
+
+fn _tp_port() -> TldrPackPortV1:
+    tldr_pack_port_custom_v1(_tp_open, _tp_size, _tp_read_slice, _tp_read_utf8, _tp_close)
+
+fn _copy_bytes(src: [u8]) -> [u8]:
+    var out: [u8] = []
+    for b in src:
+        out.push(b)
+    out
+
+fn _mk_fn(sym_id: i64, name: text) -> HirFunction:
+    val sp = Span.empty()
+    val unit_ty = HirType(kind: HirTypeKind.Unit, span: sp)
+    val expr = HirExpr(kind: HirExprKind.UnitLit, has_type_: false, type_: unit_ty, span: sp, is_uninit_marker: false)
+    val blk = HirBlock(stmts: [], has: false, value: expr, span: sp, unsafe_caps: [])
+    HirFunction(
+        symbol: SymbolId(id: sym_id), name: name, type_params: [], params: [],
+        return_type: unit_ty, body: blk, effects: [], visibility: Visibility.Public,
+        is_async: false, is_static: false, is_public: true, is_method: false,
+        is_mutable: false, is_const: false, is_extern: false,
+        func_attr: FunctionAttr.default(), has_suspension: false,
+        has_doc_comment: false, doc_comment: "", span: sp,
+        is_gpu_kernel: false, gpu_target: "", gpu_backend_order: "",
+        is_generic_template: false
+    )
+
+fn _mk_provider_hir() -> HirModule:
+    val sp = Span.empty()
+    val unit_ty = HirType(kind: HirTypeKind.Unit, span: sp)
+    var funcs: Dict<SymbolId, HirFunction> = {}
+    funcs[SymbolId(id: 1)] = _mk_fn(1, "make_span")
+    var structs: Dict<SymbolId, HirStruct> = {}
+    structs[SymbolId(id: 2)] = HirStruct(
+        symbol: SymbolId(id: 2),
+        name: "SpanBox",
+        type_params: [],
+        fields: [
+            HirField(symbol: SymbolId(id: 3), name: "lo", type_: unit_ty, has_default: false, default: HirExpr(kind: HirExprKind.UnitLit, has_type_: false, type_: unit_ty, span: sp, is_uninit_marker: false), visibility: Visibility.Public, is_public: true, is_volatile: false, has_bits_attr: false, bits_width: 0, has_fixed_address: false, fixed_address: 0, span: sp),
+            HirField(symbol: SymbolId(id: 4), name: "hi", type_: unit_ty, has_default: false, default: HirExpr(kind: HirExprKind.UnitLit, has_type_: false, type_: unit_ty, span: sp, is_uninit_marker: false), visibility: Visibility.Public, is_public: true, is_volatile: false, has_bits_attr: false, bits_width: 0, has_fixed_address: false, fixed_address: 0, span: sp)
+        ],
+        visibility: Visibility.Public,
+        is_public: true,
+        is_generic_template: false,
+        has_layout_attr: false,
+        layout_attr: nil,
+        span: sp
+    )
+    HirModule(
+        name: "pkg.span", path: "src/pkg/span.spl", imports: [],
+        exports: ["make_span", "SpanBox"],
+        domain_blocks: [], symbols: SymbolTable.new(), functions: funcs,
+        gpu_function_targets: {}, gpu_function_backend_orders: {},
+        classes: {}, structs: structs, enums: {}, bitfields: {}, traits: {},
+        impls: [], constants: {}, static_asserts: [], aop_advices: [],
+        di_bindings: [], arch_rules: [], mock_decls: [], types: []
+    )
+
+fn _mk_importer_hir() -> HirModule:
+    val sp = Span.empty()
+    val imp = HirImport(
+        module_path: "pkg.span",
+        items: [
+            HirImportItem(name: "make_span", alias: nil, resolved: nil),
+            HirImportItem(name: "SpanBox", alias: Some("BoxAlias"), resolved: nil)
+        ],
+        is_lazy: false,
+        span: sp
+    )
+    HirModule(
+        name: "app.consumer", path: "src/app/consumer.spl", imports: [imp],
+        exports: [], domain_blocks: [], symbols: SymbolTable.new(), functions: {},
+        gpu_function_targets: {}, gpu_function_backend_orders: {},
+        classes: {}, structs: {}, enums: {}, bitfields: {}, traits: {},
+        impls: [], constants: {}, static_asserts: [], aop_advices: [],
+        di_bindings: [], arch_rules: [], mock_decls: [], types: []
+    )
+
+describe "IR SHM Lane C gating, pre-Stage-2 fallback, and 1 vs 0 parity":
+    it "parses ir_shm_policy.sdn strictly and gates CompilerDriver.create on SIMPLE_IR_SHM":
+        val saved = rt_env_get("SIMPLE_IR_SHM") ?? ""
+        val policy = driver_ir_shm_policy_parse_v1("enabled: true\nmap_capacity_limit: 1024\nmax_slab_bytes: 268435456\nallow_bootstrap_fallback: true\n")
+        expect(policy.valid).to_equal(true)
+        expect(policy.enabled).to_equal(true)
+        expect(policy.map_capacity_limit).to_equal(1024)
+
+        val full_sdn = "schema: \"simple.ir-shm-policy/v1\"\nir_shm_policy:\n  enabled: false\n  map_capacity_limit: 512\n  require_trailer_sha256: true\n"
+        val strict_ok = driver_ir_shm_policy_parse_strict_v1(full_sdn)
+        expect(strict_ok.is_ok()).to_equal(true)
+        expect(strict_ok.unwrap().enabled).to_equal(false)
+        expect(strict_ok.unwrap().map_capacity_limit).to_equal(512)
+
+        # Corrupt / unknown keys / invalid booleans fail closed
+        expect(driver_ir_shm_policy_parse_strict_v1("bogus_line_no_colon").is_err()).to_equal(true)
+        expect(driver_ir_shm_policy_parse_strict_v1("schema: \"simple.ir-shm-policy/v1\"\nir_shm_policy:\n  unknown_key: true\n").is_err()).to_equal(true)
+        val bad_bool = driver_ir_shm_policy_parse_v1("require_trailer_sha256: not_a_bool\n")
+        expect(bad_bool.valid).to_equal(false)
+        expect(bad_bool.enabled).to_equal(false)
+        expect(bad_bool.require_trailer_sha256).to_equal(true)
+        expect(driver_ir_shm_requested_v1(bad_bool).enabled).to_equal(false)
+
+        # Strict nonneg i64 bounds: max i64, leading zero normalization, overflow, zero, nondigit
+        val max_i64_sdn = "schema: \"simple.ir-shm-policy/v1\"\nir_shm_policy:\n  map_capacity_limit: 9223372036854775807\n  max_slab_bytes: 00042\n"
+        val max_i64_ok = driver_ir_shm_policy_parse_strict_v1(max_i64_sdn)
+        expect(max_i64_ok.is_ok()).to_equal(true)
+        expect(max_i64_ok.unwrap().map_capacity_limit).to_equal(9223372036854775807)
+        expect(max_i64_ok.unwrap().max_slab_bytes).to_equal(42)
+        expect(driver_ir_shm_policy_parse_strict_v1("schema: \"simple.ir-shm-policy/v1\"\nir_shm_policy:\n  map_capacity_limit: 9223372036854775808\n").is_err()).to_equal(true)
+        expect(driver_ir_shm_policy_parse_strict_v1("schema: \"simple.ir-shm-policy/v1\"\nir_shm_policy:\n  map_capacity_limit: 99999999999999999999\n").is_err()).to_equal(true)
+        val zero_res = driver_ir_shm_policy_parse_strict_v1("schema: \"simple.ir-shm-policy/v1\"\nir_shm_policy:\n  map_capacity_limit: 0\n")
+        expect(zero_res.is_err()).to_equal(true)
+        expect(zero_res.unwrap_err()).to_equal("ir-shm-policy-nonpositive-int:map_capacity_limit")
+        expect(driver_ir_shm_policy_parse_strict_v1("schema: \"simple.ir-shm-policy/v1\"\nir_shm_policy:\n  map_capacity_limit: 0000\n").unwrap_err()).to_equal("ir-shm-policy-nonpositive-int:map_capacity_limit")
+        expect(driver_ir_shm_policy_parse_strict_v1("schema: \"simple.ir-shm-policy/v1\"\nir_shm_policy:\n  map_capacity_limit: 12x\n").is_err()).to_equal(true)
+        expect(driver_ir_shm_policy_parse_strict_v1("schema: \"simple.ir-shm-policy/v1\"\nir_shm_policy:\n  map_capacity_limit: -1\n").is_err()).to_equal(true)
+
+        rt_env_set("SIMPLE_IR_SHM", "0")
+        driver_ir_shm_memo_reset_v1()
+        val drv_off = CompilerDriver.create(driver_core_compile_options_default())
+        expect(drv_off.ir_shm_enabled).to_equal(false)
+        expect(drv_off.ir_shm_capability_reason).to_equal("env-disabled")
+
+        rt_env_set("SIMPLE_IR_SHM", "false")
+        driver_ir_shm_memo_reset_v1()
+        expect(driver_ir_shm_requested_v1(driver_ir_shm_policy_defaults_v1()).enabled).to_equal(false)
+
+        rt_env_set("SIMPLE_IR_SHM", "1")
+        driver_ir_shm_memo_reset_v1()
+        val drv_on = CompilerDriver.create(driver_core_compile_options_default())
+        expect(drv_on.ir_shm_enabled).to_equal(true)
+        expect(drv_on.ir_shm_capability_reason).to_equal("env-enabled")
+
+        rt_env_set("SIMPLE_IR_SHM", saved)
+        driver_ir_shm_memo_reset_v1()
+
+    it "falls back cleanly when map_ro is unsupported and rejects corrupt slabs fail-closed":
+        val saved = rt_env_get("SIMPLE_IR_SHM") ?? ""
+        rt_env_set("SIMPLE_IR_SHM", "1")
+        driver_ir_shm_memo_reset_v1()
+
+        val prov_mod = _mk_provider_hir()
+        val fpt2_in = driver_frozen_provider_project_hir_to_fpt2_v1(prov_mod, "x86_64-linux")
+        val slab = frozen_provider_fpt2_encode_pack_v1([fpt2_in], 3).unwrap()
+        val dec_art = frozen_provider_fpt2_decode_validated_v1(slab).unwrap()
+
+        val tmp = "build/tmp/ir_shm_fallback_{getpid()}"
+        expect(dir_create_all(tmp)).to_equal(true)
+        val slab_rel = "span.fpt2"
+        expect(file_write_bytes(tmp + "/" + slab_rel, slab)).to_equal(true)
+
+        # Simulate pre-Stage-2 runtime where map_ro is unsupported
+        _p_mem = _copy_bytes(slab)
+        _p_unsupported = true
+        val probe = driver_frozen_provider_probe_capability_v1(
+            _p_port(), tmp, slab_rel, driver_ir_shm_policy_defaults_v1()
+        )
+        expect(probe.map_ro_capable).to_equal(false)
+        expect(probe.used_fallback).to_equal(true)
+        expect(probe.reason).to_equal("map-ro-unavailable")
+
+        var store_fb = frozen_provider_store_new_v1(1048576, 8, "pre-stage2")
+        val fb_res = driver_frozen_provider_attach_fpt2_slab_v1(
+            store_fb, _p_port(), tmp, slab_rel, "pack-span", 3, dec_art.content_digest,
+            true, true, true
+        )
+        expect(fb_res.ok).to_equal(true)
+        expect(fb_res.provider_row_count).to_equal(2)
+        expect(fb_res.artifact.mapped_handle.is_none()).to_equal(true)
+        expect(fb_res.artifact.content_digest).to_equal(dec_art.content_digest)
+        # Fallback buffered FPT2 slab must still serve lookups and importer binds cleanly
+        val fb_lk = driver_frozen_provider_lookup_fpt2_decl_v1(_p_port(), fb_res.store, "pkg.span", "SpanBox")
+        expect(fb_lk.is_ok()).to_equal(true)
+        expect(fb_lk.unwrap().decl.kind).to_equal(FPT_DECL_STRUCT)
+        val fb_bind = driver_frozen_provider_bind_fpt2_importer_v1(_p_port(), fb_res.store, _mk_importer_hir())
+        expect(fb_bind.ok).to_equal(true)
+        expect(fb_bind.bound_count).to_equal(2)
+        expect(fb_bind.unresolved_count).to_equal(0)
+        expect(fb_bind.overlay.inline_body_loads).to_equal(0)
+
+        # Security/symlink/traversal errors must NEVER fall back even when allow_fallback=true
+        _p_unsupported = false
+        _p_symlink_err = true
+        val sym_res = driver_frozen_provider_attach_fpt2_slab_v1(
+            frozen_provider_store_new_v1(1048576, 8, "sym"),
+            _p_port(), tmp, slab_rel, "pack-span", 3, dec_art.content_digest,
+            true, true, true
+        )
+        expect(sym_res.ok).to_equal(false)
+        expect(sym_res.error).to_equal("symlink-or-non-regular")
+        _p_symlink_err = false
+
+        _p_traversal_err = true
+        val trav_res = driver_frozen_provider_attach_fpt2_slab_v1(
+            frozen_provider_store_new_v1(1048576, 8, "trav"),
+            _p_port(), tmp, slab_rel, "pack-span", 3, dec_art.content_digest,
+            true, true, true
+        )
+        expect(trav_res.ok).to_equal(false)
+        expect(trav_res.error).to_equal("path-outside-snapshot")
+        _p_traversal_err = false
+
+        # Now simulate Stage-2 map_ro ready and verify corrupt magic & bad trailer fail closed without fallback
+        var bad_magic = _copy_bytes(slab)
+        bad_magic[0] = 0x58u8
+        _p_mem = bad_magic
+        val magic_res = driver_frozen_provider_attach_fpt2_slab_v1(
+            frozen_provider_store_new_v1(1048576, 8, "bad-magic"),
+            _p_port(), tmp, slab_rel, "pack-span", 3, dec_art.content_digest,
+            true, true, true
+        )
+        expect(magic_res.ok).to_equal(false)
+        expect(magic_res.error).to_equal("fpt1-bad-magic")
+
+        var bad_slab = _copy_bytes(slab)
+        bad_slab[bad_slab.len() - 1] = if bad_slab[bad_slab.len() - 1] == 0x61u8: 0x62u8 else: 0x61u8
+        _p_mem = bad_slab
+        var store_bad = frozen_provider_store_new_v1(1048576, 8, "stage2-bad")
+        val bad_res = driver_frozen_provider_attach_fpt2_slab_v1(
+            store_bad, _p_port(), tmp, slab_rel, "pack-span", 3, dec_art.content_digest,
+            true, true, true
+        )
+        expect(bad_res.ok).to_equal(false)
+        expect(bad_res.error).to_equal("fpt2-content-digest-mismatch")
+
+        # Idempotent re-attach and digest-conflict publish failure must both detach redundant mapped handles
+        _p_mem = _copy_bytes(slab)
+        _p_closed = 0
+        val idem_pub = driver_frozen_provider_attach_fpt2_slab_v1(
+            fb_res.store, _p_port(), tmp, slab_rel, "pack-span", 3, dec_art.content_digest,
+            true, true, true
+        )
+        expect(idem_pub.ok).to_equal(true)
+        expect(_p_closed).to_equal(1)
+
+        var other_mod = _mk_provider_hir()
+        other_mod.name = "pkg.other"
+        val other_slab = frozen_provider_fpt2_encode_pack_v1(
+            [driver_frozen_provider_project_hir_to_fpt2_v1(other_mod, "x86_64-linux")], 3
+        ).unwrap()
+        val other_rel = "other.fpt2"
+        expect(file_write_bytes(tmp + "/" + other_rel, other_slab)).to_equal(true)
+        _p_mem = _copy_bytes(other_slab)
+        val conflict_seed = driver_frozen_provider_attach_fpt2_slab_v1(
+            frozen_provider_store_new_v1(1048576, 8, "conflict"),
+            _p_port(), tmp, other_rel, "pack-span", 3, "", true, false, true
+        )
+        expect(conflict_seed.ok).to_equal(true)
+        _p_mem = _copy_bytes(slab)
+        _p_closed = 0
+        val conflict_pub = driver_frozen_provider_attach_fpt2_slab_v1(
+            conflict_seed.store, _p_port(), tmp, slab_rel, "pack-span", 3, dec_art.content_digest,
+            true, true, true
+        )
+        expect(conflict_pub.ok).to_equal(false)
+        expect(conflict_pub.error).to_equal("generation-digest-conflict")
+        expect(_p_closed).to_equal(1)
+
+        _ = dir_remove(tmp, true)
+        rt_env_set("SIMPLE_IR_SHM", saved)
+        driver_ir_shm_memo_reset_v1()
+
+    it "achieves 100% semantic parity between SIMPLE_IR_SHM=1 (FPT2+TLDRP1) and SIMPLE_IR_SHM=0 with inline_body_loads == 0":
+        val saved = rt_env_get("SIMPLE_IR_SHM") ?? ""
+        val prov_mod = _mk_provider_hir()
+        val imp_mod = _mk_importer_hir()
+        val fpt2_in = driver_frozen_provider_project_hir_to_fpt2_v1(prov_mod, "x86_64-linux")
+        val slab = frozen_provider_fpt2_encode_pack_v1([fpt2_in], 5).unwrap()
+        val dec_art = frozen_provider_fpt2_decode_validated_v1(slab).unwrap()
+
+        val tmp = "build/tmp/ir_shm_parity_{getpid()}"
+        expect(dir_create_all(tmp + "/src/pkg")).to_equal(true)
+        expect(dir_create_all(tmp + "/src/app")).to_equal(true)
+        val span_src = "pub struct SpanBox:\n    lo: i64\n    hi: i64\n\npub fn make_span() -> i64:\n    1\n"
+        val app_src = "use pkg.span.{SpanBox, make_span}\n\nfn main() -> i64:\n    make_span()\n"
+        val span_path = tmp + "/src/pkg/span.spl"
+        val app_path = tmp + "/src/app/consumer.spl"
+        expect(file_write(span_path, span_src)).to_equal(true)
+        expect(file_write(app_path, app_src)).to_equal(true)
+        expect(file_write_bytes(tmp + "/span.fpt2", slab)).to_equal(true)
+
+        val mod_paths = unit_tldr_module_paths_v1(["pkg.span", "app.consumer"], [span_path, app_path])
+        var srcs: Dict<text, text> = {}
+        srcs[span_path] = span_src
+        srcs[app_path] = app_src
+
+        # Run with SIMPLE_IR_SHM=0 (legacy buffered .tldrs + .hirkey + buffered FPT2)
+        rt_env_set("SIMPLE_IR_SHM", "0")
+        driver_ir_shm_memo_reset_v1()
+        hir_cache_ir_shm_memo_reset_v1()
+        expect(hir_cache_ir_shm_enabled_v1()).to_equal(false)
+        val q_dir = tmp + "/hirq"
+        expect(dir_create_all(q_dir)).to_equal(true)
+        expect(hir_shard_key_sidecar_write_v1(q_dir, span_path, "span-key-1", sha256_text("bind"))).to_equal(true)
+        val plan_off = unit_tldr_plan_with_packs_v1(
+            "u-off", tmp + "/tldr", [app_path], mod_paths, srcs, [], {}, q_dir
+        )
+
+        var store_off = frozen_provider_store_new_v1(1048576, 8, "parity-0")
+        val pub_off = driver_frozen_provider_attach_fpt2_slab_v1(
+            store_off, _p_port(), tmp, "span.fpt2", "pack-span", 5, dec_art.content_digest,
+            true, false, true
+        )
+        expect(pub_off.ok).to_equal(true)
+        val bind_off = driver_frozen_provider_bind_fpt2_importer_v1(_p_port(), pub_off.store, imp_mod)
+        expect(bind_off.ok).to_equal(true)
+        expect(bind_off.bound_count).to_equal(2)
+        expect(bind_off.unresolved_count).to_equal(0)
+        val lk_off = driver_frozen_provider_lookup_fpt2_decl_v1(_p_port(), pub_off.store, "pkg.span", "SpanBox")
+        expect(lk_off.is_ok()).to_equal(true)
+
+        # Run with SIMPLE_IR_SHM=1 (mapped TLDRP1 + mapped FPT2)
+        rt_env_set("SIMPLE_IR_SHM", "1")
+        driver_ir_shm_memo_reset_v1()
+        hir_cache_ir_shm_memo_reset_v1()
+        expect(hir_cache_ir_shm_enabled_v1()).to_equal(true)
+
+        val tldr_bytes = tldr_pack_encode_v1([
+            TldrPackModuleInputV1(module_id: "pkg.span", source: span_src)
+        ], 5).unwrap()
+        expect(file_write_bytes(tmp + "/span.tldrp1", tldr_bytes)).to_equal(true)
+        _tp_mem = _copy_bytes(tldr_bytes)
+        _tp_unsupported = false
+        _tp_symlink_err = false
+        _tp_closed = 0
+        val opened_packs = unit_tldr_open_packs_with_port_v1(_tp_port(), tmp, ["span.tldrp1"], true, true)
+        expect(opened_packs.is_ok()).to_equal(true)
+        val tldr_packs = opened_packs.unwrap()
+        expect(tldr_packs.len()).to_equal(1)
+        val pk_hit = unit_tldr_lookup_in_packs_v1(tldr_packs, "pkg.span", span_src)
+        expect(pk_hit.is_some()).to_equal(true)
+
+        var fpt2_mods: Dict<text, bool> = {}
+        fpt2_mods["pkg.span"] = true
+        val plan_on = unit_tldr_plan_with_packs_v1(
+            "u-on", "", [app_path], mod_paths, srcs, tldr_packs, fpt2_mods
+        )
+        expect(unit_tldr_close_packs_v1(tldr_packs)).to_equal(true)
+        expect(_tp_closed).to_equal(1)
+
+        # Verify TLDRP1 fallback on map_ro unavailable and fail-closed rejection on corrupt TLDRP1
+        _tp_unsupported = true
+        val tldr_fb_res = unit_tldr_open_packs_with_port_v1(_tp_port(), tmp, ["span.tldrp1"], true, true)
+        expect(tldr_fb_res.is_ok()).to_equal(true)
+        expect(unit_tldr_close_packs_v1(tldr_fb_res.unwrap())).to_equal(true)
+        _tp_unsupported = false
+
+        var bad_tldr = _copy_bytes(tldr_bytes)
+        bad_tldr[0] = 0x58u8
+        _tp_mem = bad_tldr
+        val tldr_bad_res = unit_tldr_open_packs_with_port_v1(_tp_port(), tmp, ["span.tldrp1"], true, true)
+        expect(tldr_bad_res.is_err()).to_equal(true)
+        expect(tldr_bad_res.unwrap_err()).to_equal("tldrp1-bad-magic")
+
+        # TLDRP1 + FPT2 eliminates fallback on class/struct provider and matches surfaces
+        expect(plan_on.fallbacks).to_equal(0)
+        expect(plan_on.summaries).to_equal(1)
+        expect(plan_on.surfaces.len()).to_equal(1)
+        expect(plan_on.surfaces[0].module_name).to_equal("pkg.span")
+        expect(plan_on.import_hir_lowered).to_equal(0)
+        expect(plan_off.import_hir_lowered).to_equal(0)
+        expect(plan_off.summaries).to_equal(plan_on.summaries)
+        expect(plan_off.surfaces.len()).to_equal(plan_on.surfaces.len())
+        expect(plan_off.surfaces[0].module_name).to_equal(plan_on.surfaces[0].module_name)
+
+        # Bind importer on mapped FPT2 and verify 100% parity with buffered SIMPLE_IR_SHM=0 and inline_body_loads == 0
+        _p_mem = _copy_bytes(slab)
+        _p_unsupported = false
+        _p_closed = 0
+        var store_on = frozen_provider_store_new_v1(1048576, 8, "parity-1")
+        val pub_on = driver_frozen_provider_attach_fpt2_slab_v1(
+            store_on, _p_port(), tmp, "span.fpt2", "pack-span", 5, dec_art.content_digest,
+            true, true, true
+        )
+        expect(pub_on.ok).to_equal(true)
+        store_on = pub_on.store
+        expect(pub_on.artifact.mapped_handle.is_some()).to_equal(true)
+
+        val bind_on = driver_frozen_provider_bind_fpt2_importer_v1(_p_port(), store_on, imp_mod)
+        expect(bind_on.ok).to_equal(true)
+        expect(bind_on.bound_count).to_equal(bind_off.bound_count)
+        expect(bind_on.unresolved_count).to_equal(bind_off.unresolved_count)
+        expect(bind_on.overlay.inline_body_loads).to_equal(0)
+        expect(bind_off.overlay.inline_body_loads).to_equal(0)
+
+        val lk_struct = driver_frozen_provider_lookup_fpt2_decl_v1(_p_port(), store_on, "pkg.span", "SpanBox")
+        expect(lk_struct.is_ok()).to_equal(true)
+        expect(lk_struct.unwrap().decl.kind).to_equal(lk_off.unwrap().decl.kind)
+        expect(lk_struct.unwrap().decl.signature_digest).to_equal(lk_off.unwrap().decl.signature_digest)
+        expect(lk_struct.unwrap().layout_nodes.len()).to_equal(lk_off.unwrap().layout_nodes.len())
+
+        # Mixed FPT1 + buffered FPT2 store must skip FPT1 artifacts cleanly during FPT2 lookup/bind
+        var mixed_store = pub_off.store
+        var fpt1_mod = _mk_provider_hir()
+        fpt1_mod.name = "pkg.extra"
+        val fpt1_pub = driver_frozen_provider_publish_hir_module_v1(mixed_store, fpt1_mod, "x86_64-linux", 1)
+        expect(fpt1_pub.ok).to_equal(true)
+        mixed_store = fpt1_pub.store
+        val mixed_bind = driver_frozen_provider_bind_fpt2_importer_v1(_p_port(), mixed_store, imp_mod)
+        expect(mixed_bind.ok).to_equal(true)
+        expect(mixed_bind.bound_count).to_equal(2)
+        expect(mixed_bind.unresolved_count).to_equal(0)
+
+        # Verify driver_hir_cache FPT2 nominal check and pipeline filter
+        val h_on = pub_on.artifact.mapped_handle.unwrap()
+        expect(hir_fpt2_provider_register_handle_v1(h_on)).to_equal(true)
+        expect(hir_fpt2_provider_has_module_v1("pkg.span", Some(_p_port()))).to_equal(true)
+        expect(hir_fpt2_provider_verify_required_nominals_v1("pkg.span", ["struct SpanBox"], Some(_p_port()))).to_equal(true)
+        expect(hir_fpt2_provider_inline_loads_v1()).to_equal(0)
+
+        var req_map: Dict<text, [text]> = {}
+        req_map[span_path] = ["struct SpanBox"]
+        var sat_map: Dict<text, bool> = {}
+        sat_map[span_path] = true
+        val filtered = driver_hir_pipeline_fpt2_satisfied_filter_v1(req_map, sat_map)
+        expect(filtered.keys().len()).to_equal(0)
+
+        hir_fpt2_provider_clear_v1(Some(_p_port()))
+        expect(_p_closed).to_equal(1)
+
+        _ = dir_remove(tmp, true)
+        rt_env_set("SIMPLE_IR_SHM", saved)
+        driver_ir_shm_memo_reset_v1()
+        hir_cache_ir_shm_memo_reset_v1()

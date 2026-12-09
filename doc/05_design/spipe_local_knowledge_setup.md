@@ -94,18 +94,20 @@ returns deterministic segments, provenance and coverage plus runtime eligibility
 `explain_resolution` records selected, skipped, missing, and denied decisions.
 These are proposed shared contracts until their implementation is admitted.
 
-## September 29 workspace integration refinement
+## Workspace integration refinement (December 8 selected layout)
 
-New global installation selects `{home}/.spipe` as common and `{home}/spipe` as the
+New global installation selects `{home}/spipe` as common and `{home}/.spipe` as the
 private workspace, with `common` linking to that checkout. The original
 interactive `.spipe/.spipe` path remains a compatibility mode. The latest user
-refinement routes Simple `.spipe/common` to `{home}/.spipe`; existing `.spipe/spipe` remains a
+refinement routes unpinned Simple `.spipe/common` through `{home}/.spipe/common` to `{home}/spipe`; existing `.spipe/spipe` remains a
 migration fallback, with its recorded pin preserved until reviewed cutover.
 
-The shared locator order is explicit `SPIPE_HOME`, project `.spipe/common`,
-legacy project `.spipe/spipe`, `.spipe/spipe_project`, and direct `.spipe`,
-then `{home}/.spipe`, `{home}/spipe/common`, legacy `{home}/spipe`, legacy `{home}/.spipe/common`,
-and the current package. Validate selected package identity and declared project
+A recorded project gitlink at `.spipe/common`, `.spipe/spipe`,
+`.spipe/spipe_project` or direct `.spipe` takes precedence over global
+home roots. For unpinned projects use explicit root choices, then
+`{home}/spipe` and `{home}/.spipe/common`, then a positively identified
+existing reversed layout without moving its files. The wider shared locator
+and current-package integration remain W1. Validate selected package identity and declared project
 revision requirements before accepting a root. Invalid explicit roots and pin
 mismatches fail; optional candidates may be absent. Resolve workspace
 separately from common. Changing the route does not authorize removing the
@@ -148,6 +150,13 @@ Provider launchers, DFS execution, telemetry, learned grouping, and KV reuse are
 later waves. The setup guide may describe those contracts as planned; it must
 not expose an unimplemented command as working or assert a provider cache hit.
 
-The September 29 deployment uses `SPIPE_HOME` for core and `SPIPE_WORKSPACE`
-for private/local knowledge. Simple setup links project `.spipe/common` through
-`{home}/spipe/common`, rejects conflicting existing routes, and preserves legacy pins.
+The December 9 Simple wrapper uses canonical home defaults with existing
+reversed layout compatibility. Recorded Gitlinks are checked before global
+routes; dirty checkout, ambiguous pin or invalid package identity fails
+closed. A pin change also rejects ignored local content because checkout
+could replace it with a tracked path at the target commit. Core and private
+roots must be physically distinct before checkout or delegation; both
+expanded roots are forwarded. Package identity is parsed as a single
+top-level JSON object, not a nested string match. POSIX uses jq only in
+this bootstrap wrapper; PowerShell uses its native JSON parser. No live
+home migration or core installer publication is part of this change.

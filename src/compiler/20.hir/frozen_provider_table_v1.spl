@@ -152,7 +152,18 @@ pub struct FrozenProviderBuilderV1:
     seen_names: Dict<text, bool>
     sealed: bool
 
-# reason: immutable sealed FPT1/FPT2 artifact stores binary offsets, lengths, optional mapped handle, and generation number
+# reason: pin lease tracks generation, monotonic lease ID, active boolean guard, and optional SCV revision pin
+@allow(primitive_api)
+pub struct ProviderPinLeaseV1:
+    artifact_id: text
+    provider_id: text
+    generation: i64
+    process_instance_id: text
+    lease_id: i64
+    active: bool
+    scv_revision_id: text = ""
+
+# reason: immutable sealed FPT1/FPT2 artifact stores binary offsets, lengths, optional mapped handle, SCV pin, and generation number
 @allow(primitive_api)
 pub struct FrozenProviderArtifactV1:
     artifact_id: text
@@ -169,6 +180,12 @@ pub struct FrozenProviderArtifactV1:
     name_to_ordinal: Dict<text, i64>
     backing_path: text
     mapped_handle: FrozenProviderMappedHandleV1? = None
+    scv_revision_id: text = ""
+    pin_lease: ProviderPinLeaseV1? = None
+
+pub struct FrozenProviderScvPinPortV1:
+    pin_fn: fn(text, text) -> Result<i64, text>
+    unpin_fn: fn(text, text)
 
 # reason: FPT2 flat HirType arena record input carries integer type tag, flags, and parameter span
 @allow(primitive_api)
@@ -215,15 +232,7 @@ pub struct Fpt2ResolvedDeclV1:
     body_off: i64
     body_len: i64
 
-# reason: pin lease tracks generation, monotonic lease ID, and active boolean guard
-@allow(primitive_api)
-pub struct ProviderPinLeaseV1:
-    artifact_id: text
-    provider_id: text
-    generation: i64
-    process_instance_id: text
-    lease_id: i64
-    active: bool
+# Removed duplicate ProviderPinLeaseV1 (moved above FrozenProviderArtifactV1)
 
 # reason: private importer overlay entry stores reexport and inline-use booleans
 @allow(primitive_api)
@@ -257,6 +266,8 @@ pub struct FrozenProviderStoreV1:
     next_lease_id: i64
     process_instance_id: text
     storage_root: text
+    scv_pin_counts: Dict<text, i64> = {}
+    retired_lease_ids: Dict<text, bool> = {}
 
 # reason: pin operation result carries ok/error status around updated store and lease
 @allow(primitive_api)
@@ -1685,6 +1696,60 @@ pub fn frozen_provider_fpt2_lookup_decl_v1(
             )
     Err("decl-not-found")
 
+# Ordinary import lookup against a pinned mapped FPT2 slab. Loads ZERO provider bodies.
+pub fn frozen_provider_fpt2_resolve_ordinary_v1(
+    port: FrozenProviderMmapPortV1,
+    store: FrozenProviderStoreV1,
+    lease: ProviderPinLeaseV1,
+    overlay: ImporterBindingOverlayV1,
+    local_name: text
+) -> FrozenProviderResolveResultV1:
+    if not lease.active or lease.process_instance_id != store.process_instance_id:
+        return FrozenProviderResolveResultV1(ok: false, error: "lease-inactive-or-foreign",
+            decl: _fpt_empty_resolved(), overlay: overlay)
+    if not overlay.bindings.contains_key(local_name):
+        return FrozenProviderResolveResultV1(ok: false, error: "binding-not-found",
+            decl: _fpt_empty_resolved(), overlay: overlay)
+    val binding = overlay.bindings[local_name]
+    if binding.target_ref.generation != lease.generation:
+        return FrozenProviderResolveResultV1(ok: false, error: "lease-target-mismatch",
+            decl: _fpt_empty_resolved(), overlay: overlay)
+    val key = _fpt_artifact_key(lease.provider_id, lease.generation)
+    if not store.artifacts.contains_key(key):
+        return FrozenProviderResolveResultV1(ok: false, error: "artifact-missing",
+            decl: _fpt_empty_resolved(), overlay: overlay)
+    val art = store.artifacts[key]
+    match art.mapped_handle:
+        case None:
+            return FrozenProviderResolveResultV1(ok: false, error: "fpt2-handle-missing",
+                decl: _fpt_empty_resolved(), overlay: overlay)
+        case Some(handle):
+            if binding.target_ref.artifact_id != handle.content_digest:
+                return FrozenProviderResolveResultV1(ok: false, error: "lease-target-mismatch",
+                    decl: _fpt_empty_resolved(), overlay: overlay)
+            val ord = binding.target_ref.ordinal
+            if ord < 0 or ord >= handle.decl_row_count:
+                return FrozenProviderResolveResultV1(ok: false, error: "ordinal-out-of-bounds",
+                    decl: _fpt_empty_resolved(), overlay: overlay)
+            val row_off = handle.decl_table_off + ord * FPT2_DECL_ROW_BYTES_V1
+            val rd = frozen_provider_mmap_read_slice_v1(port, handle, row_off.to_u64(), FPT2_DECL_ROW_BYTES_V1.to_u64())
+            if not rd.ok:
+                return FrozenProviderResolveResultV1(ok: false, error: rd.error,
+                    decl: _fpt_empty_resolved(), overlay: overlay)
+            val decoded = _fpt2_decode_decl_from_row_bytes(
+                rd.bytes, binding.target_ref.provider_id, handle.content_digest, handle.generation, ord,
+                handle.type_arena_len, handle.layout_arena_len, handle.body_section_len, handle.str_pool_len,
+                \off, len: _fpt2_mmap_read_str(port, handle, off, len),
+                \off, len: _fpt2_mmap_read_slice_checked(port, handle, handle.type_arena_off, handle.type_arena_len, off, len),
+                \off, len: _fpt2_mmap_read_slice_checked(port, handle, handle.layout_arena_off, handle.layout_arena_len, off, len)
+            )
+            if decoded.is_err():
+                return FrozenProviderResolveResultV1(ok: false, error: decoded.unwrap_err(),
+                    decl: _fpt_empty_resolved(), overlay: overlay)
+            var next_overlay = overlay
+            next_overlay.ordinary_lookups = next_overlay.ordinary_lookups + 1
+            FrozenProviderResolveResultV1(ok: true, error: "", decl: decoded.unwrap().decl, overlay: next_overlay)
+
 pub fn frozen_provider_fpt2_load_inline_body_mmap_v1(
     port: FrozenProviderMmapPortV1,
     handle: FrozenProviderMappedHandleV1,
@@ -1698,6 +1763,466 @@ pub fn frozen_provider_fpt2_load_inline_body_mmap_v1(
         port, handle, handle.body_section_off, handle.body_section_len,
         resolved.body_off, resolved.body_len)
 
+# List every struct/class/enum declaration name for `module_id` in an attached FPT2 slab.
+pub fn frozen_provider_fpt2_module_layout_names_v1(
+    port: FrozenProviderMmapPortV1,
+    handle: FrozenProviderMappedHandleV1,
+    module_id: text
+) -> Result<[text], text>:
+    val mod_entry = frozen_provider_fpt2_lookup_module_v1(port, handle, module_id)?
+    var out: [text] = []
+    var i = 0
+    while i < mod_entry.decl_count:
+        val ord = mod_entry.decl_start_ord + i
+        val row_off = handle.decl_table_off + ord * FPT2_DECL_ROW_BYTES_V1
+        val rd = frozen_provider_mmap_read_slice_v1(port, handle, row_off.to_u64(), FPT2_DECL_ROW_BYTES_V1.to_u64())
+        if not rd.ok:
+            return Err(rd.error)
+        val rbytes = rd.bytes
+        val n_off = bytes_read_le_at(rbytes, 0, 4) as i64
+        val n_len = bytes_read_le_at(rbytes, 4, 4) as i64
+        val kind = bytes_read_le_at(rbytes, 8, 4) as i64
+        if kind == FPT_DECL_STRUCT or kind == FPT_DECL_CLASS or kind == FPT_DECL_ENUM:
+            if not _fpt_range_valid(handle.str_pool_len, n_off, n_len):
+                return Err("truncated-or-out-of-bounds")
+            val dname = _fpt2_mmap_read_str(port, handle, n_off, n_len)?
+            if dname != "":
+                out.push(dname)
+        i = i + 1
+    Ok(out)
+
+# Atomically seal an FPT2 pack slab under `{root_dir}/{rel_path}` with readback verification.
+# reason: generation is an explicit positive revision integer on the boundary
+@allow(primitive_api)
+pub fn frozen_provider_fpt2_seal_v1(
+    root_dir: text,
+    rel_path: text,
+    modules: [Fpt2ModuleInputV1],
+    generation: i64
+) -> Result<text, text>:
+    if root_dir == "" or rel_path == "":
+        return Err("invalid-seal-path")
+    val encoded = frozen_provider_fpt2_encode_pack_v1(modules, generation)?
+    val verified = frozen_provider_fpt2_decode_validated_v1(encoded)?
+    val dest = "{root_dir}/{rel_path}"
+    val slash = dest.rfind("/")
+    val parent = if slash > 0: dest.substring(0, slash) else: root_dir
+    if not dir_create_all(parent):
+        return Err("fpt2-dir-create-failed")
+    match file_read_regular_no_follow_bounded_bytes(dest, FPT2_MAX_BACKING_BYTES_V1):
+        case Ok(existing):
+            val parsed_existing = frozen_provider_fpt2_decode_validated_v1(existing)
+            if parsed_existing.is_ok() and parsed_existing.unwrap().content_digest == verified.content_digest:
+                return Ok(verified.content_digest)
+            return Err("fpt2-backing-collision")
+        case Err(_):
+            val stage_dir = secure_temp_dir_raw(parent, "fpt2-stage")
+            if stage_dir == "":
+                return Err("fpt2-stage-dir-failed")
+            val staged = "{stage_dir}/pack.fpt2"
+            if not file_write_bytes(staged, encoded):
+                dir_remove(stage_dir, true)
+                return Err("fpt2-stage-write-failed")
+            match file_read_regular_no_follow_bounded_bytes(staged, FPT2_MAX_BACKING_BYTES_V1):
+                case Err(_):
+                    dir_remove(stage_dir, true)
+                    return Err("fpt2-stage-readback-failed")
+                case Ok(rb):
+                    val rb_parsed = frozen_provider_fpt2_decode_validated_v1(rb)
+                    if rb_parsed.is_err() or rb_parsed.unwrap().content_digest != verified.content_digest:
+                        dir_remove(stage_dir, true)
+                        return Err("fpt2-stage-verify-failed")
+            val pub_status = file_publish_noreplace_raw(staged, dest)
+            dir_remove(stage_dir, true)
+            if pub_status == 1:
+                return Ok(verified.content_digest)
+            if pub_status == 0:
+                match file_read_regular_no_follow_bounded_bytes(dest, FPT2_MAX_BACKING_BYTES_V1):
+                    case Ok(existing2):
+                        val p2 = frozen_provider_fpt2_decode_validated_v1(existing2)
+                        if p2.is_ok() and p2.unwrap().content_digest == verified.content_digest:
+                            return Ok(verified.content_digest)
+                        return Err("fpt2-concurrent-mismatch")
+                    case Err(_):
+                        return Err("fpt2-concurrent-read-failed")
+            Err("fpt2-publish-failed")
+
+# ============================================================================
+# IAS M5 / REV-01: ProviderPinLeaseV1 + SCV Pin Binding & Kind-6 Envelope
+# ============================================================================
+
+pub val FPT_KIND6_SCHEMA_ID_V1: text = "simple.frozen-hir-provider-fpt1/v1"
+
+pub fn frozen_provider_scv_pin_port_v1(
+    pin_fn: fn(text, text) -> Result<i64, text>,
+    unpin_fn: fn(text, text)
+) -> FrozenProviderScvPinPortV1:
+    FrozenProviderScvPinPortV1(pin_fn: pin_fn, unpin_fn: unpin_fn)
+
+pub fn frozen_provider_attach_pin_lease_v1(
+    artifact: FrozenProviderArtifactV1,
+    lease: ProviderPinLeaseV1,
+    scv_revision_id: text = ""
+) -> Result<FrozenProviderArtifactV1, text>:
+    if not lease.active:
+        return Err("lease-inactive")
+    if (lease.artifact_id != artifact.artifact_id or
+            lease.provider_id != artifact.provider_id or
+            lease.generation != artifact.generation):
+        return Err("lease-artifact-mismatch")
+    val resolved_rev = if scv_revision_id != "": scv_revision_id else: lease.scv_revision_id
+    val bound_lease = ProviderPinLeaseV1(
+        artifact_id: lease.artifact_id,
+        provider_id: lease.provider_id,
+        generation: lease.generation,
+        process_instance_id: lease.process_instance_id,
+        lease_id: lease.lease_id,
+        active: true,
+        scv_revision_id: resolved_rev
+    )
+    var next_art = artifact
+    next_art.scv_revision_id = resolved_rev
+    next_art.pin_lease = Some(bound_lease)
+    Ok(next_art)
+
+fn _fpt_clone_i64_dict(src: Dict<text, i64>) -> Dict<text, i64>:
+    var out: Dict<text, i64> = {}
+    for k in src.keys():
+        out[k] = src[k]
+    out
+
+fn _fpt_clone_bool_dict(src: Dict<text, bool>) -> Dict<text, bool>:
+    var out: Dict<text, bool> = {}
+    for k in src.keys():
+        out[k] = src[k]
+    out
+
+fn _fpt_clone_artifacts_dict(
+    src: Dict<text, FrozenProviderArtifactV1>
+) -> Dict<text, FrozenProviderArtifactV1>:
+    var out: Dict<text, FrozenProviderArtifactV1> = {}
+    for k in src.keys():
+        out[k] = src[k]
+    out
+
+fn _fpt_scv_pin_key(scv_cache_root: text, scv_revision_id: text) -> text:
+    scv_cache_root + "|" + scv_revision_id
+
+# reason: integer generation parameter accompanies provider identity for SCV-pinned provider lease acquisition
+@allow(primitive_api)
+pub fn frozen_provider_pin_with_scv_v1(
+    store: FrozenProviderStoreV1,
+    provider_id: text,
+    generation: i64,
+    scv_cache_root: text,
+    scv_revision_id: text,
+    scv_port: FrozenProviderScvPinPortV1?
+) -> FrozenProviderPinResultV1:
+    val base = frozen_provider_pin_v1(store, provider_id, generation)
+    if not base.ok:
+        return base
+    var next_store = base.store
+    var next_scv_counts = _fpt_clone_i64_dict(next_store.scv_pin_counts)
+    if scv_revision_id != "" and scv_cache_root != "":
+        val scv_key = _fpt_scv_pin_key(scv_cache_root, scv_revision_id)
+        val prev_scv = next_scv_counts.get(scv_key) ?? 0
+        if prev_scv == 0:
+            match scv_port:
+                case Some(port):
+                    match (port.pin_fn)(scv_cache_root, scv_revision_id):
+                        case Err(err):
+                            val rolled_back = frozen_provider_retire_pin_v1(base.store, base.lease)
+                            return FrozenProviderPinResultV1(
+                                ok: false, error: err, store: rolled_back.store,
+                                lease: _fpt_empty_lease(store.process_instance_id))
+                        case Ok(_): pass
+                case None: pass
+        next_scv_counts[scv_key] = prev_scv + 1
+    next_store.scv_pin_counts = next_scv_counts
+    val bound_lease = ProviderPinLeaseV1(
+        artifact_id: base.lease.artifact_id,
+        provider_id: base.lease.provider_id,
+        generation: base.lease.generation,
+        process_instance_id: base.lease.process_instance_id,
+        lease_id: base.lease.lease_id,
+        active: true,
+        scv_revision_id: scv_revision_id
+    )
+    val key = _fpt_artifact_key(provider_id, generation)
+    if next_store.artifacts.contains_key(key):
+        val attached = frozen_provider_attach_pin_lease_v1(
+            next_store.artifacts[key], bound_lease, scv_revision_id)
+        if attached.is_ok():
+            var next_arts = _fpt_clone_artifacts_dict(next_store.artifacts)
+            next_arts[key] = attached.unwrap()
+            next_store.artifacts = next_arts
+    FrozenProviderPinResultV1(ok: true, error: "", store: next_store, lease: bound_lease)
+
+pub fn frozen_provider_retire_pin_with_scv_v1(
+    store: FrozenProviderStoreV1,
+    lease: ProviderPinLeaseV1,
+    scv_cache_root: text,
+    scv_port: FrozenProviderScvPinPortV1?
+) -> FrozenProviderPinResultV1:
+    val lid_key = "{lease.lease_id}"
+    if store.retired_lease_ids.contains_key(lid_key):
+        return FrozenProviderPinResultV1(
+            ok: false, error: "stale-or-foreign-lease", store: store, lease: lease)
+    val retired = frozen_provider_retire_pin_v1(store, lease)
+    if not retired.ok:
+        return retired
+    var next_store = retired.store
+    var next_retired = _fpt_clone_bool_dict(next_store.retired_lease_ids)
+    next_retired[lid_key] = true
+    next_store.retired_lease_ids = next_retired
+    val key = _fpt_artifact_key(lease.provider_id, lease.generation)
+    val remaining = next_store.pin_counts.get(key) ?? 0
+    if remaining == 0 and next_store.artifacts.contains_key(key):
+        var art = next_store.artifacts[key]
+        art.pin_lease = None
+        art.scv_revision_id = ""
+        var next_arts = _fpt_clone_artifacts_dict(next_store.artifacts)
+        next_arts[key] = art
+        next_store.artifacts = next_arts
+    if lease.scv_revision_id != "" and scv_cache_root != "":
+        val scv_key = _fpt_scv_pin_key(scv_cache_root, lease.scv_revision_id)
+        var next_scv_counts = _fpt_clone_i64_dict(next_store.scv_pin_counts)
+        val cur_scv = next_scv_counts.get(scv_key) ?? 0
+        val rem_scv = if cur_scv > 1: cur_scv - 1 else: 0
+        if rem_scv == 0:
+            next_scv_counts.remove(scv_key)
+            match scv_port:
+                case Some(port):
+                    (port.unpin_fn)(scv_cache_root, lease.scv_revision_id)
+                case None: pass
+        else:
+            next_scv_counts[scv_key] = rem_scv
+        next_store.scv_pin_counts = next_scv_counts
+    FrozenProviderPinResultV1(ok: true, error: "", store: next_store, lease: retired.lease)
+
+fn _fpt_kind6_type_args_digest(provider_id: text, type_args_digest: text) -> text:
+    if type_args_digest != "":
+        return type_args_digest
+    sha256_text("frozen-provider-table/v1:" + provider_id)
+
+fn _fpt_kind6_push_u16_le(mut buf: [u8], v: i64) -> [u8]:
+    buf.push((v & 255) as u8)
+    buf.push(((v >> 8) & 255) as u8)
+    buf
+
+fn _fpt_kind6_push_u32_le(mut buf: [u8], v: i64) -> [u8]:
+    var s = 0
+    while s < 32:
+        buf.push(((v >> s) & 255) as u8)
+        s = s + 8
+    buf
+
+fn _fpt_kind6_push_u64_le(mut buf: [u8], v: i64) -> [u8]:
+    var s = 0
+    while s < 64:
+        buf.push(((v >> s) & 255) as u8)
+        s = s + 8
+    buf
+
+fn _fpt_kind6_append_bytes(mut buf: [u8], xs: [u8]) -> [u8]:
+    for b in xs:
+        buf.push(b)
+    buf
+
+fn _fpt_kind6_copy_range(src: [u8], start: i64, end: i64) -> [u8]:
+    var out: [u8] = []
+    if start < 0 or end < start or end > src.len():
+        return out
+    var i = start
+    while i < end:
+        out.push(src[i])
+        i = i + 1
+    out
+
+fn _fpt_kind6_bytes_match_ascii(bytes: [u8], offset: i64, ascii: text) -> bool:
+    val exp = text_to_utf8_bytes(ascii)
+    if offset < 0 or offset > bytes.len() - exp.len():
+        return false
+    var i = 0
+    while i < exp.len():
+        if bytes[offset + i] != exp[i]:
+            return false
+        i = i + 1
+    true
+
+fn _fpt_kind6_read_le(bytes: [u8], offset: i64, count: i64) -> i64:
+    bytes_read_le_at(bytes, offset, count) as i64
+
+fn _fpt_kind6_raw_digest_hex(bytes: [u8], offset: i64) -> text:
+    val digits = "0123456789abcdef"
+    var out = ""
+    var i = 0
+    while i < 32:
+        val v = bytes[offset + i] as i64
+        out = out + digits.substring((v >> 4) & 15, ((v >> 4) & 15) + 1)
+        out = out + digits.substring(v & 15, (v & 15) + 1)
+        i = i + 1
+    out
+
+fn _fpt_kind6_seal(
+    schema_id: text,
+    type_args_digest: text,
+    revision_id: text,
+    fmt_tag: i64,
+    payload_len: i64,
+    payload_digest: text
+) -> text:
+    val canonical = "simple.frozen-immutable-bin-seal/v1\n" +
+        "{text_to_utf8_bytes(schema_id).len()}:{schema_id}\n" +
+        "{text_to_utf8_bytes(type_args_digest).len()}:{type_args_digest}\n" +
+        "{text_to_utf8_bytes(revision_id).len()}:{revision_id}\n" +
+        "{fmt_tag}\n" +
+        "{payload_len}\n" +
+        "{text_to_utf8_bytes(payload_digest).len()}:{payload_digest}"
+    sha256_u8_hex(text_to_utf8_bytes(canonical))
+
+pub fn frozen_provider_artifact_to_kind6_v1(
+    artifact: FrozenProviderArtifactV1,
+    revision_id: text,
+    type_args_digest: text = ""
+) -> Result<[u8], text>:
+    if artifact.encoded_bytes.len() < FPT_HEADER_BYTES_V1 + FPT_TRAILER_DIGEST_BYTES_V1:
+        return Err("E_FROZEN_TAMPERED: provider artifact has no encoded FPT1/FPT2 payload bytes")
+    val resolved_rev = if revision_id != "": revision_id else: artifact.scv_revision_id
+    if resolved_rev == "":
+        return Err("E_FROZEN_TAMPERED: invalid revision_id length")
+    val resolved_args = _fpt_kind6_type_args_digest(artifact.provider_id, type_args_digest)
+    val type_args_raw = hex_to_bytes(resolved_args)
+    if type_args_raw.len() != 32:
+        return Err("E_FROZEN_TAMPERED: invalid type_args_digest")
+    val is_fpt1 = (artifact.encoded_bytes.len() >= 4 and
+        artifact.encoded_bytes[0] == 0x46u8 and artifact.encoded_bytes[1] == 0x50u8 and
+        artifact.encoded_bytes[2] == 0x54u8 and artifact.encoded_bytes[3] == 0x31u8)
+    val fmt_tag = if is_fpt1: 2 else: 4
+    if is_fpt1 and artifact.encoded_bytes.len() < 116:
+        return Err("E_FROZEN_TAMPERED: fpt1 payload smaller than 116 bytes")
+    val schema_bytes = text_to_utf8_bytes(FPT_KIND6_SCHEMA_ID_V1)
+    val rev_bytes = text_to_utf8_bytes(resolved_rev)
+    val payload_digest = sha256_u8_hex(artifact.encoded_bytes)
+    val payload_digest_raw = hex_to_bytes(payload_digest)
+    val seal_hex = _fpt_kind6_seal(
+        FPT_KIND6_SCHEMA_ID_V1, resolved_args, resolved_rev,
+        fmt_tag, artifact.encoded_bytes.len(), payload_digest)
+    val seal_raw = hex_to_bytes(seal_hex)
+
+    var inner: [u8] = []
+    inner = _fpt_kind6_append_bytes(inner, text_to_utf8_bytes("FRZNIMM1"))
+    inner = _fpt_kind6_push_u16_le(inner, 1)
+    inner = _fpt_kind6_push_u16_le(inner, fmt_tag)
+    inner = _fpt_kind6_push_u32_le(inner, 0)
+    inner = _fpt_kind6_push_u64_le(inner, schema_bytes.len())
+    inner = _fpt_kind6_push_u64_le(inner, rev_bytes.len())
+    inner = _fpt_kind6_push_u64_le(inner, artifact.encoded_bytes.len())
+    inner = _fpt_kind6_append_bytes(inner, type_args_raw)
+    inner = _fpt_kind6_append_bytes(inner, payload_digest_raw)
+    inner = _fpt_kind6_append_bytes(inner, seal_raw)
+    inner = _fpt_kind6_append_bytes(inner, schema_bytes)
+    inner = _fpt_kind6_append_bytes(inner, rev_bytes)
+    inner = _fpt_kind6_append_bytes(inner, artifact.encoded_bytes)
+
+    val env_digest_raw = hex_to_bytes(sha256_u8_hex(inner))
+    var out: [u8] = []
+    out = _fpt_kind6_append_bytes(out, text_to_utf8_bytes("SMPLCAV1"))
+    out = _fpt_kind6_push_u16_le(out, 6)
+    out = _fpt_kind6_push_u16_le(out, 1)
+    out = _fpt_kind6_push_u32_le(out, 0)
+    out = _fpt_kind6_push_u64_le(out, inner.len())
+    out = _fpt_kind6_append_bytes(out, env_digest_raw)
+    out = _fpt_kind6_append_bytes(out, inner)
+    Ok(out)
+
+pub fn frozen_provider_artifact_from_kind6_v1(
+    encoded: [u8],
+    provider_id: text,
+    revision_id: text,
+    type_args_digest: text = ""
+) -> Result<FrozenProviderArtifactV1, text>:
+    val resolved_args = _fpt_kind6_type_args_digest(provider_id, type_args_digest)
+    if revision_id == "":
+        return Err("E_FROZEN_TAMPERED: pin expectation fields must be non-empty")
+    if encoded.len() < 192:
+        return Err("E_FROZEN_TAMPERED: truncated kind-6 header")
+    if not _fpt_kind6_bytes_match_ascii(encoded, 0, "SMPLCAV1"):
+        return Err("E_FROZEN_TAMPERED: invalid envelope magic")
+    val env_kind = _fpt_kind6_read_le(encoded, 8, 2)
+    val env_schema = _fpt_kind6_read_le(encoded, 10, 2)
+    val env_flags = _fpt_kind6_read_le(encoded, 12, 4)
+    if env_kind != 6 or env_schema != 1:
+        return Err("E_FROZEN_TAMPERED: kind_or_schema_mismatch")
+    if env_flags != 0:
+        return Err("E_FROZEN_TAMPERED: reserved_flags_nonzero")
+    val env_payload_len = _fpt_kind6_read_le(encoded, 16, 8)
+    if env_payload_len < 136 or env_payload_len != encoded.len() - 56:
+        return Err("E_FROZEN_TAMPERED: envelope size mismatch or trailing bytes")
+    val env_payload = _fpt_kind6_copy_range(encoded, 56, encoded.len())
+    if _fpt_kind6_raw_digest_hex(encoded, 24) != sha256_u8_hex(env_payload):
+        return Err("E_FROZEN_TAMPERED: payload_digest_mismatch")
+    if not _fpt_kind6_bytes_match_ascii(encoded, 56, "FRZNIMM1"):
+        return Err("E_FROZEN_TAMPERED: invalid frozen header magic")
+    val inner_ver = _fpt_kind6_read_le(encoded, 64, 2)
+    val fmt_tag = _fpt_kind6_read_le(encoded, 66, 2)
+    val inner_flags = _fpt_kind6_read_le(encoded, 68, 4)
+    if inner_ver != 1 or inner_flags != 0:
+        return Err("E_FROZEN_TAMPERED: invalid frozen header version or flags")
+    if fmt_tag != 2 and fmt_tag != 4:
+        return Err("E_FROZEN_TAMPERED: unexpected kind-6 provider payload format")
+    val schema_id_len = _fpt_kind6_read_le(encoded, 72, 8)
+    val rev_id_len = _fpt_kind6_read_le(encoded, 80, 8)
+    val inner_payload_len = _fpt_kind6_read_le(encoded, 88, 8)
+    if schema_id_len <= 0 or rev_id_len <= 0 or inner_payload_len <= 0:
+        return Err("E_FROZEN_TAMPERED: header length out of bounds")
+    val meta_budget = env_payload_len - 136
+    if schema_id_len > meta_budget or rev_id_len > meta_budget - schema_id_len:
+        return Err("E_FROZEN_TAMPERED: header text bounds exceed envelope")
+    if inner_payload_len != meta_budget - schema_id_len - rev_id_len:
+        return Err("E_FROZEN_TAMPERED: inner payload size mismatch or trailing bytes")
+    val schema_raw = _fpt_kind6_copy_range(encoded, 192, 192 + schema_id_len)
+    val rev_raw = _fpt_kind6_copy_range(encoded, 192 + schema_id_len, 192 + schema_id_len + rev_id_len)
+    if not utf8_bytes_valid(schema_raw) or not utf8_bytes_valid(rev_raw):
+        return Err("E_FROZEN_TAMPERED: invalid UTF-8 in kind-6 header")
+    val schema_id = bytes_to_text(schema_raw)
+    val rev_id = bytes_to_text(rev_raw)
+    if schema_id != FPT_KIND6_SCHEMA_ID_V1:
+        return Err("E_FROZEN_SCHEMA_MISMATCH: expected schema '{FPT_KIND6_SCHEMA_ID_V1}', got '{schema_id}'")
+    val hdr_type_args = _fpt_kind6_raw_digest_hex(encoded, 96)
+    if hdr_type_args != resolved_args:
+        return Err("E_FROZEN_TYPE_ARGS_MISMATCH: expected type_args_digest '{resolved_args}', got '{hdr_type_args}'")
+    if rev_id != revision_id:
+        return Err("E_FROZEN_REVISION_STALE: expected revision_id '{revision_id}', got '{rev_id}'")
+    val hdr_payload_digest = _fpt_kind6_raw_digest_hex(encoded, 128)
+    val hdr_seal = _fpt_kind6_raw_digest_hex(encoded, 160)
+    val expected_seal = _fpt_kind6_seal(
+        schema_id, hdr_type_args, rev_id, fmt_tag, inner_payload_len, hdr_payload_digest)
+    if hdr_seal != expected_seal:
+        return Err("E_FROZEN_TAMPERED: seal_sha256 mismatch")
+    val payload_start = 192 + schema_id_len + rev_id_len
+    val payload_bytes = _fpt_kind6_copy_range(encoded, payload_start, encoded.len())
+    if sha256_u8_hex(payload_bytes) != hdr_payload_digest:
+        return Err("E_FROZEN_TAMPERED: inner payload digest mismatch")
+    val is_fpt1_magic = (payload_bytes.len() >= 4 and
+        payload_bytes[0] == 0x46u8 and payload_bytes[1] == 0x50u8 and
+        payload_bytes[2] == 0x54u8 and payload_bytes[3] == 0x31u8)
+    val is_fpt2_magic = (payload_bytes.len() >= 4 and
+        payload_bytes[0] == 0x46u8 and payload_bytes[1] == 0x50u8 and
+        payload_bytes[2] == 0x54u8 and payload_bytes[3] == 0x32u8)
+    var art = if fmt_tag == 2:
+        if not is_fpt1_magic:
+            return Err("E_FROZEN_TAMPERED: Fpt1 format payload missing FPT1 magic")
+        frozen_provider_decode_validated_v1(payload_bytes)?
+    else:
+        if not is_fpt2_magic:
+            return Err("E_FROZEN_TAMPERED: Raw format provider payload missing FPT2 magic")
+        frozen_provider_fpt2_decode_validated_v1(payload_bytes)?
+    if art.provider_id != provider_id:
+        return Err("E_FROZEN_TAMPERED: decoded provider_id '{art.provider_id}' != '{provider_id}'")
+    art.scv_revision_id = revision_id
+    Ok(art)
+
 export FPT_HEADER_BYTES_V1, FPT_ROW_BYTES_V1, FPT_TRAILER_DIGEST_BYTES_V1, FPT_VERSION_V1, FPT_VERSION_V2
 export FPT_TABLE_DECL, FPT_TABLE_INLINE_BODY
 export FPT_DECL_FN, FPT_DECL_STRUCT, FPT_DECL_CLASS, FPT_DECL_ENUM, FPT_DECL_TRAIT, FPT_DECL_CONST, FPT_DECL_EXTERN_FN
@@ -1708,13 +2233,19 @@ export ProviderDeclInputV1, ProviderDeclRefV1, FrozenProviderDeclRowV1, Resolved
 export Fpt2TypeNodeInputV1, Fpt2LayoutNodeInputV1, Fpt2DeclInputV1, Fpt2ModuleInputV1
 export Fpt2ModuleDirectoryEntryV1, Fpt2ResolvedDeclV1
 export FrozenProviderBuilderV1, FrozenProviderArtifactV1, ProviderPinLeaseV1
+export FrozenProviderScvPinPortV1
+export FPT_KIND6_SCHEMA_ID_V1
+export frozen_provider_scv_pin_port_v1, frozen_provider_attach_pin_lease_v1
+export frozen_provider_pin_with_scv_v1, frozen_provider_retire_pin_with_scv_v1
+export frozen_provider_artifact_to_kind6_v1, frozen_provider_artifact_from_kind6_v1
 export ImporterBindingEntryV1, ImporterBindingOverlayV1, FrozenProviderStoreV1
 export FrozenProviderPinResultV1, FrozenProviderResolveResultV1, FrozenProviderBodyResultV1
 export frozen_provider_builder_new_v1, frozen_provider_builder_add_v1, frozen_provider_seal_v1
 export frozen_provider_decode_validated_v1
 export frozen_provider_fpt2_encode_pack_v1, frozen_provider_fpt2_decode_validated_v1
 export frozen_provider_fpt2_attach_artifact_v1, frozen_provider_fpt2_lookup_module_v1
-export frozen_provider_fpt2_lookup_decl_v1, frozen_provider_fpt2_load_inline_body_mmap_v1
+export frozen_provider_fpt2_lookup_decl_v1, frozen_provider_fpt2_resolve_ordinary_v1, frozen_provider_fpt2_load_inline_body_mmap_v1
+export frozen_provider_fpt2_module_layout_names_v1, frozen_provider_fpt2_seal_v1
 export frozen_provider_store_new_v1, frozen_provider_publish_v1
 export frozen_provider_evict_unpinned_v1, frozen_provider_evict_unpinned_mmap_v1
 export frozen_provider_pin_v1, frozen_provider_pin_latest_v1, frozen_provider_retire_pin_v1

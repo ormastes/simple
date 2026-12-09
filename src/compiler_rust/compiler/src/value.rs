@@ -22,7 +22,7 @@ use simple_common::manual_mem::{
     Handle as ManualHandle, HandlePool as ManualHandlePool, ManualGc, Shared as ManualShared, Unique as ManualUnique,
     WeakPtr as ManualWeak,
 };
-use simple_parser::ast::{Expr, FunctionDef, Node};
+use simple_parser::ast::{EnumDef, Expr, FunctionDef, Node};
 
 use crate::error::{codes, CompileError, ErrorContext};
 
@@ -1411,6 +1411,24 @@ pub struct CowEnv {
     /// the writer, not whoever invokes it. `None` = unstamped (strict).
     /// Bug: private_call_gate_skips_import_bound_and_entry_calls_2026-11-14.
     closure_caller: Option<Arc<str>>,
+    /// Lexical block-local enum definitions visible in this frame (`EnumDef`
+    /// per block-local enum name), carried beside `BLOCK_ENUMS` so variant
+    /// construction resolves lexically without touching frame `len()`.
+    block_enum_defs: Option<Arc<HashMap<String, Arc<EnumDef>>>>,
+    /// Active block's temporal-dead-zone / late-init cell for block-local enums
+    /// (`None` when the frame has no block-local enum declarations).
+    block_enum_cell: Option<Arc<RwLock<BlockEnumCell>>>,
+}
+
+/// Per-block lexical enum state shared with nested `fn` / lambda closures
+/// declared inside the block: tracks which block-local enums have not yet
+/// reached their declaration statement (`declared \ ready`) and holds the
+/// definitions + static groups of those that have.
+#[derive(Debug, Default)]
+pub struct BlockEnumCell {
+    pub declared: FrameSet<String>,
+    pub ready: HashMap<String, (Arc<EnumDef>, Arc<DictMap>, Option<Arc<DictMap>>, Option<Arc<HashMap<String, Arc<EnumDef>>>>)>,
+    pub parent: Option<Arc<RwLock<BlockEnumCell>>>,
 }
 
 /// Entry of [`CowEnv::declared_int_widths`] marking a binding declared
@@ -1561,7 +1579,34 @@ impl CowEnv {
             declared_int_widths: None,
             closure_in_test: false,
             closure_caller: None,
+            block_enum_defs: None,
+            block_enum_cell: None,
         }
+    }
+
+    pub fn block_enum_def(&self, name: &str) -> Option<Arc<EnumDef>> {
+        self.block_enum_defs.as_ref()?.get(name).cloned()
+    }
+
+    pub fn insert_block_enum_def(&mut self, name: String, def: Arc<EnumDef>) {
+        let map = self.block_enum_defs.get_or_insert_with(|| Arc::new(HashMap::new()));
+        Arc::make_mut(map).insert(name, def);
+    }
+
+    pub fn block_enum_defs_snapshot(&self) -> Option<Arc<HashMap<String, Arc<EnumDef>>>> {
+        self.block_enum_defs.clone()
+    }
+
+    pub fn set_block_enum_defs(&mut self, defs: Option<Arc<HashMap<String, Arc<EnumDef>>>>) {
+        self.block_enum_defs = defs;
+    }
+
+    pub fn block_enum_cell(&self) -> Option<&Arc<RwLock<BlockEnumCell>>> {
+        self.block_enum_cell.as_ref()
+    }
+
+    pub fn set_block_enum_cell(&mut self, cell: Option<Arc<RwLock<BlockEnumCell>>>) {
+        self.block_enum_cell = cell;
     }
 
     /// Look up a key: overlay, then (skipping tombstones) the live module
@@ -2364,6 +2409,11 @@ impl CowEnv {
         self.dirty_names.clear();
     }
 
+    /// Remove a single name from dirty tracking without altering its overlay entry.
+    pub fn clear_dirty_name(&mut self, name: &str) {
+        self.dirty_names.remove(name);
+    }
+
     /// Strict-mode only (plan M5 §3.2, "poison-on-free"/stale-state class):
     /// regression lock on the `copy_back_block_writes` invariant that broke
     /// once already (`block_exec.rs`, historical bug: copying every shared
@@ -2438,6 +2488,10 @@ impl CowEnv {
             .cloned()
             .collect();
         env.nonlocal_overlay = if projected.is_empty() { None } else { Some(projected) };
+        if names.contains("\u{1}block_enums") {
+            env.block_enum_defs = self.block_enum_defs.clone();
+        }
+        env.block_enum_cell = self.block_enum_cell.clone();
         env
     }
 
@@ -2491,6 +2545,8 @@ impl CowEnv {
             declared_int_widths: None,
             closure_in_test: false,
             closure_caller: None,
+            block_enum_defs: None,
+            block_enum_cell: None,
         }
     }
 
@@ -2513,6 +2569,8 @@ impl CowEnv {
             declared_int_widths: None,
             closure_in_test: false,
             closure_caller: None,
+            block_enum_defs: None,
+            block_enum_cell: None,
         }
     }
 
@@ -2628,6 +2686,8 @@ impl Clone for CowEnv {
             declared_int_widths: self.declared_int_widths.clone(),
             closure_in_test: self.closure_in_test,
             closure_caller: self.closure_caller.clone(),
+            block_enum_defs: self.block_enum_defs.clone(),
+            block_enum_cell: self.block_enum_cell.clone(),
         }
     }
 }

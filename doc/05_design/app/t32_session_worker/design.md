@@ -78,6 +78,19 @@ Resolution order (broker § 5): explicit daemon + qualified id (must agree) >
 qualified id > task selection > local default. `--core` is part of the op
 binding, never process state.
 
+Owner (2026-12-09, Fable review P0-2): with a daemon selected, `sessions open`
+calls `broker_ensure_owner_kind(root, daemon, "t32", ...)` (`app.debug_broker.spawn`),
+which reuses a live owner or spawns `debug_owner_main_v1.spl <root> <daemon> --kind=t32`
+detached. The kind travels in argv (a WMI-spawned owner inherits no env); the owner
+publishes `<root>/<daemon>/kind` before answering pings, mints `t<n>` sids, and serves
+the T32 worker backend over the live port (`t32_mcp/worker_port_live.spl`). A live owner
+of another kind is refused, never reused. Cross-process proof:
+`test/02_integration/app/t32_session_worker/t32_broker_owner_cross_process_spec.spl`
+(fake port fixture). Owner loss (P1-5): the CLI checks the daemon lock holder and the
+published incarnation before sending and after a deadline miss; a dead or replaced owner
+is `status=owner_lost` at once, and a failed mutation pre-observe is reported without a
+second wait.
+
 ## 7. Out of scope / open questions
 
 - Broker branch not pushed at design time; § 8 trait shape copied verbatim and

@@ -5,7 +5,9 @@
 //!
 //! Bug: doc/08_tracking/bug/interpreter_generic_overload_candidate_never_scores_2026-11-30.md
 
-use simple_compiler::interpreter::{clear_interpreter_state, clear_module_cache, evaluate_module};
+use simple_compiler::interpreter::{
+    clear_bdd_state, clear_interpreter_state, clear_module_cache, evaluate_module, get_test_results,
+};
 use simple_parser::Parser;
 
 fn eval(source: &str) -> i32 {
@@ -638,13 +640,11 @@ fn main() -> i64:
     assert_eq!(eval(&source), 11);
 }
 
-/// Pins current behaviour, not the lexical ideal: a static resolves OTHER
-/// block enums through the block-enum table of its call site. `Other.get()`
-/// called inside the inner block sees the inner `Opt` (2); lexical scoping
-/// would give the outer `Opt` (1) and 1131. The static's own group is always
-/// its declaration's.
+/// A static resolves OTHER block enums lexically through its declaring
+/// scope's block-enum table, not through its call site. `Other.get()` called
+/// inside the inner block still sees the outer `Opt` (1) and yields 1121.
 #[test]
-fn static_resolves_other_block_enums_by_call_site() {
+fn static_resolves_other_block_enums_lexically() {
     let source = format!(
         "{MODULE_OPT_BIG}
 fn local() -> i64:
@@ -672,7 +672,7 @@ fn main() -> i64:
     local()
 "
     );
-    assert_eq!(eval(&source), 1221);
+    assert_eq!(eval(&source), 1121);
 }
 
 #[test]
@@ -922,4 +922,550 @@ fn main() -> i64:
     local()
 ";
     assert_eq!(eval(source), 77);
+}
+
+#[test]
+fn match_arm_enum_variants_do_not_leak_after_match_expr() {
+    let source = "fn local() -> i64:
+    val x = match 1:
+        case 1:
+            enum Arm:
+                P
+                Q
+            0
+        case _:
+            1
+    val leaked = Arm.P
+    x
+
+fn main() -> i64:
+    local()
+";
+    assert!(
+        eval_is_err(source),
+        "enum Arm declared inside match-expression arm must not resolve after the match"
+    );
+}
+
+#[test]
+fn match_arm_enum_variants_do_not_leak_after_match_stmt() {
+    let source = "fn local() -> i64:
+    match 1:
+        case 1:
+            enum Arm:
+                P
+                Q
+            val ok = Arm.P
+        case _:
+            pass_do_nothing
+    val leaked = Arm.P
+    0
+
+fn main() -> i64:
+    local()
+";
+    assert!(
+        eval_is_err(source),
+        "enum Arm declared inside match-statement arm must not resolve after the match"
+    );
+}
+
+#[test]
+fn match_arm_enum_variants_restore_outer_same_named_enum() {
+    let source = "fn local() -> i64:
+    enum Arm:
+        P
+        Q
+    val inner = match 1:
+        case 1:
+            enum Arm:
+                X
+                Y
+            match Arm.X:
+                case Arm.X: 1
+                case _: 0
+        case _:
+            0
+    val outer = match Arm.P:
+        case Arm.P: 2
+        case _: 0
+    inner * 10 + outer
+
+fn main() -> i64:
+    local()
+";
+    assert_eq!(eval(source), 12);
+
+    let leaked_inner_variant = "fn local() -> i64:
+    enum Arm:
+        P
+        Q
+    val _ = match 1:
+        case 1:
+            enum Arm:
+                X
+                Y
+            0
+        case _:
+            0
+    val bad = Arm.X
+    0
+
+fn main() -> i64:
+    local()
+";
+    assert!(
+        eval_is_err(leaked_inner_variant),
+        "inner arm variant Arm.X must not remain visible over outer Arm"
+    );
+}
+
+#[test]
+fn if_block_enum_variants_do_not_leak_after_block() {
+    let source = "fn local() -> i64:
+    if true:
+        enum Arm:
+            P
+            Q
+        val _ok = Arm.P
+    val leaked = Arm.Q
+    0
+
+fn main() -> i64:
+    local()
+";
+    assert!(
+        eval_is_err(source),
+        "enum Arm declared inside if block must not resolve after the block"
+    );
+}
+
+#[test]
+fn it_block_match_arm_enum_variants_do_not_leak() {
+    let source = "var leaked = 0
+describe \"g\":
+    it \"x\":
+        val ok = match 1:
+            case 1:
+                enum Arm:
+                    P
+                    Q
+                val inside = Arm.P
+                1
+            case _:
+                0
+        if ok != 1:
+            leaked = 2
+        val bad = Arm.P
+        leaked = 1
+main = leaked
+";
+    clear_bdd_state();
+    assert_eq!(eval(source), 0);
+    assert_eq!(
+        get_test_results(),
+        vec![("g".to_string(), "x".to_string(), false, false)],
+        "enum Arm declared inside match arm of an it block must fail at Arm.P after the match"
+    );
+    clear_bdd_state();
+}
+
+#[test]
+fn macro_emit_enum_in_function_does_not_clobber_module_statics() {
+    let source = format!(
+        "{MODULE_OPT_BIG}
+macro mk() -> (returns result: i64):
+    emit result:
+        enum Opt:
+            Yes
+            No
+            static fn make() -> i64:
+                7
+
+fn local() -> i64:
+    mk!()
+    Opt.make() * 10 + Opt__make()
+
+fn main() -> i64:
+    val before = Opt.make()
+    val r = local()
+    val after = Opt.make()
+    val after_dunder = Opt__make()
+    if before != 7000 or r != 77 or after != 7000 or after_dunder != 7000:
+        return 1
+    0
+"
+    );
+    assert_eq!(eval(&source), 0);
+}
+
+#[test]
+fn macro_emit_enum_in_nested_if_does_not_clobber_enclosing_fn_enum() {
+    let source = format!(
+        "{MODULE_OPT_BIG}
+macro mk() -> (returns result: i64):
+    emit result:
+        enum Opt:
+            Yes
+            No
+            static fn make() -> i64:
+                7
+
+fn local() -> i64:
+    enum Opt:
+        Yes
+        No
+        static fn make() -> i64:
+            1
+    var inner = 0
+    if true:
+        mk!()
+        inner = Opt.make()
+    inner * 10 + Opt.make()
+
+fn main() -> i64:
+    val r = local()
+    if r != 71 or Opt.make() != 7000 or Opt__make() != 7000:
+        return 1
+    0
+"
+    );
+    assert_eq!(eval(&source), 0);
+}
+
+#[test]
+fn macro_emit_enum_in_function_ends_with_function() {
+    let source = "macro mk() -> (returns result: i64):
+    emit result:
+        enum Opt:
+            Yes
+            No
+            static fn make() -> i64:
+                7
+
+fn local() -> i64:
+    mk!()
+    Opt.make()
+
+fn main() -> i64:
+    val r = local()
+    if r != 7:
+        return 1
+    Opt.make()
+";
+    assert!(
+        eval_is_err(source),
+        "macro-emitted enum inside a function must not stay visible after the function returns"
+    );
+}
+
+/// Bug: doc/08_tracking/bug/db/block_enum_static_frame_inherits_caller_table_2026-12-05.sdn
+#[test]
+fn outer_helper_static_resolves_outer_opt_not_call_site_inner_opt() {
+    let source = "fn local() -> i64:
+    enum Opt:
+        Yes
+        No
+        static fn make() -> i64:
+            1
+    enum Helper:
+        A
+        static fn h() -> i64:
+            Opt.make()
+    if true:
+        enum Opt:
+            Yes
+            No
+            static fn make() -> i64:
+                2
+        return Helper.h()
+    0
+
+fn main() -> i64:
+    local()
+";
+    assert_eq!(eval(source), 1);
+}
+
+#[test]
+fn outer_helper_static_resolves_outer_variants_not_inner_variants() {
+    let source = "fn local() -> i64:
+    enum Opt:
+        OuterOnly
+        static fn make() -> i64:
+            1
+    enum Helper:
+        A
+        static fn h() -> i64:
+            match Opt.OuterOnly:
+                case Opt.OuterOnly: Opt.make()
+                case _: 99
+    if true:
+        enum Opt:
+            InnerOnly
+            static fn make() -> i64:
+                2
+        return Helper.h() * 10 + Opt.make()
+    0
+
+fn main() -> i64:
+    local()
+";
+    assert_eq!(eval(source), 12);
+}
+
+#[test]
+fn it_block_helper_static_resolves_other_block_enums_lexically() {
+    let source = "var captured = 0
+describe \"g\":
+    it \"x\":
+        enum Opt:
+            Yes
+            static fn make() -> i64:
+                1
+        enum Helper:
+            A
+            static fn h() -> i64:
+                Opt.make()
+        var r = Helper.h()
+        if true:
+            enum Opt:
+                No
+                static fn make() -> i64:
+                    2
+            r = r * 10 + Helper.h()
+            r = r * 10 + Opt.make()
+        captured = r * 10 + Helper.h()
+main = captured
+";
+    clear_bdd_state();
+    assert_eq!(eval(source), 1121);
+    clear_bdd_state();
+}
+
+/// Bug: doc/08_tracking/bug/db/block_enum_use_before_declaration_half_hoisted_2026-12-05.sdn
+#[test]
+fn block_enum_used_before_declaration_errors_on_variant_static_and_mangled() {
+    let early_variant = "enum Opt:
+    Yes
+    No
+    static fn c() -> i64:
+        9000
+
+fn local() -> i64:
+    val v = Opt.Yes
+    enum Opt:
+        Yes
+        No
+        Local
+        static fn c() -> Opt:
+            Opt.Local
+    0
+
+fn main() -> i64:
+    local()
+";
+    assert!(
+        eval_is_err(early_variant),
+        "Opt.Yes before local enum Opt declaration must error instead of reaching module Opt"
+    );
+
+    let early_static = "enum Opt:
+    Yes
+    No
+    static fn c() -> i64:
+        9000
+
+fn local() -> i64:
+    val v = Opt.c()
+    enum Opt:
+        Yes
+        No
+        Local
+        static fn c() -> Opt:
+            Opt.Local
+    0
+
+fn main() -> i64:
+    local()
+";
+    assert!(
+        eval_is_err(early_static),
+        "Opt.c() before local enum Opt declaration must error"
+    );
+
+    let early_mangled = "enum Opt:
+    Yes
+    No
+    static fn c() -> i64:
+        9000
+
+fn local() -> i64:
+    val v = Opt__c()
+    enum Opt:
+        Yes
+        No
+        Local
+        static fn c() -> Opt:
+            Opt.Local
+    0
+
+fn main() -> i64:
+    local()
+";
+    assert!(
+        eval_is_err(early_mangled),
+        "Opt__c() before local enum Opt declaration must error"
+    );
+
+    let after_decl = "enum Opt:
+    Yes
+    No
+    static fn c() -> i64:
+        9000
+
+fn local() -> i64:
+    enum Opt:
+        Yes
+        No
+        Local
+        static fn c() -> Opt:
+            Opt.Local
+    match Opt.c():
+        case Opt.Local: 42
+        case _: 0
+
+fn main() -> i64:
+    local()
+";
+    assert_eq!(
+        eval(after_decl),
+        42,
+        "local enum static constructing local-only variant must succeed after declaration even beside module Opt"
+    );
+}
+
+#[test]
+fn inner_block_enum_used_before_declaration_does_not_reach_outer_block_enum() {
+    let source = "fn local() -> i64:
+    enum Opt:
+        Yes
+        static fn make() -> i64:
+            1
+    if true:
+        val early = Opt.make()
+        enum Opt:
+            No
+            static fn make() -> i64:
+                2
+        return early
+    0
+
+fn main() -> i64:
+    local()
+";
+    assert!(
+        eval_is_err(source),
+        "inner block referencing Opt before its own enum Opt must error instead of reaching outer block Opt"
+    );
+}
+
+#[test]
+fn nested_fn_called_before_enum_declaration_errors_and_after_succeeds() {
+    let early_call = "enum Opt:
+    Yes
+    static fn c() -> i64:
+        9000
+
+fn local() -> i64:
+    fn before() -> i64:
+        Opt.c()
+    val bad = before()
+    enum Opt:
+        Yes
+        static fn c() -> i64:
+            1
+    bad
+
+fn main() -> i64:
+    local()
+";
+    assert!(
+        eval_is_err(early_call),
+        "calling nested fn before enum Opt executes must error"
+    );
+
+    let after_call = "enum Opt:
+    Yes
+    static fn c() -> i64:
+        9000
+
+fn local() -> i64:
+    fn before() -> Opt:
+        Opt.Local
+    enum Opt:
+        Yes
+        Local
+        static fn c() -> i64:
+            1
+    match before():
+        case Opt.Local: 7
+        case _: 0
+
+fn main() -> i64:
+    local()
+";
+    assert_eq!(
+        eval(after_call),
+        7,
+        "nested fn declared before enum Opt and called after it resolves local variants"
+    );
+}
+
+#[test]
+fn it_block_enum_used_before_declaration_errors() {
+    let source = "var reached = 0
+describe \"g\":
+    it \"x\":
+        val v = Opt.Yes
+        enum Opt:
+            Yes
+            Local
+            static fn c() -> Opt:
+                Opt.Local
+        reached = 1
+main = reached
+";
+    clear_bdd_state();
+    assert_eq!(eval(source), 0);
+    assert_eq!(
+        get_test_results(),
+        vec![("g".to_string(), "x".to_string(), false, false)],
+        "it-block enum used before declaration must fail the example before reaching reached = 1"
+    );
+    clear_bdd_state();
+}
+
+#[test]
+fn match_pattern_enum_used_before_declaration_errors() {
+    let source = "enum Opt:
+    Yes
+    No
+
+fn local(x: Opt) -> i64:
+    val r = match x:
+        case Opt.Yes: 1
+        case _: 0
+    enum Opt:
+        Yes
+        No
+    r
+
+fn main() -> i64:
+    local(Opt.Yes)
+";
+    assert!(
+        eval_is_err(source),
+        "match arm qualifying Opt.Yes before local enum Opt declaration must error"
+    );
 }

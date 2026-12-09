@@ -1,0 +1,425 @@
+# Paragraph bidi resolver (reduced UAX #9) — text_layout owner (ADR-008).
+#
+# Covers the UAX #9 subset UI text needs when it carries no explicit
+# embedding/override/isolate controls:
+#   P2/P3 paragraph level (or an explicit level 0 / 1),
+#   W1-W7 weak types, N1-N2 neutrals, I1-I2 implicit levels,
+#   L1 (segment/paragraph separators and trailing whitespace reset to the
+#   paragraph level, per line) and L2 (reverse from the highest level down to
+#   the lowest odd level). L2 reverses whole grapheme clusters, so a combining
+#   mark stays after its base (the L3 option).
+#
+# Limits, stated (ponytail): bidi classes come from a small range table
+# (`text_bidi_class_of`), not the full UnicodeData/DerivedBidiClass — Hebrew,
+# Arabic, Syriac, Thaana, NKo and the other RTL blocks, ASCII/Latin-1/General
+# Punctuation, digits (ASCII, Arabic-Indic, Extended Arabic-Indic, fullwidth,
+# super/subscript), currency signs and the common symbol blocks are exact;
+# any other code point defaults to L. No X1-X10 explicit embeddings (LRE, RLE,
+# LRO, RLO, PDF, LRI, RLI, FSI, PDI are treated as BN), no N0 bracket pairs,
+# no L4 mirroring. Boundary neutrals (BN: ZWJ, ZWNJ, ZWSP, soft hyphen,
+# controls) take the class of the preceding character, like NSM.
+
+use std.common.encoding.utf8.{text_codepoints, char_from_codepoint}
+use std.nogc_sync_mut.text_layout.text_line_break.{text_layout_grapheme_starts}
+
+# Bidi class codes (UAX #9 Table 4).
+pub val TEXT_BIDI_L: i64 = 0
+pub val TEXT_BIDI_R: i64 = 1
+pub val TEXT_BIDI_AL: i64 = 2
+pub val TEXT_BIDI_EN: i64 = 3
+pub val TEXT_BIDI_ES: i64 = 4
+pub val TEXT_BIDI_ET: i64 = 5
+pub val TEXT_BIDI_AN: i64 = 6
+pub val TEXT_BIDI_CS: i64 = 7
+pub val TEXT_BIDI_NSM: i64 = 8
+pub val TEXT_BIDI_BN: i64 = 9
+pub val TEXT_BIDI_B: i64 = 10
+pub val TEXT_BIDI_S: i64 = 11
+pub val TEXT_BIDI_WS: i64 = 12
+pub val TEXT_BIDI_ON: i64 = 13
+
+# Strong right-to-left code points (bidi class R or AL): Hebrew, Arabic,
+# Syriac, Thaana, NKo, Samaritan, Mandaic, their presentation forms, and the
+# supplementary RTL blocks. Moved down from the browser engine tier
+# (`simple_web_bidi_text.bidi_cp_is_rtl` now delegates here).
+# reason: single Unicode codepoint classification predicate, no domain unit
+# @allow(primitive_api)
+pub fn text_bidi_cp_is_rtl(cp: i64) -> bool:
+    (cp >= 0x0590 and cp <= 0x08FF) or (cp >= 0xFB1D and cp <= 0xFDFF) or
+        (cp >= 0xFE70 and cp <= 0xFEFF) or (cp >= 0x10800 and cp <= 0x10FFF) or
+        (cp >= 0x1E800 and cp <= 0x1EFFF)
+
+fn _in(cp: i64, lo: i64, hi: i64) -> bool:
+    cp >= lo and cp <= hi
+
+fn _is_nsm(cp: i64) -> bool:
+    _in(cp, 0x0300, 0x036F) or _in(cp, 0x0483, 0x0489) or _in(cp, 0x0591, 0x05BD) or cp == 0x05BF or
+        _in(cp, 0x05C1, 0x05C2) or _in(cp, 0x05C4, 0x05C5) or cp == 0x05C7 or
+        _in(cp, 0x0610, 0x061A) or _in(cp, 0x064B, 0x065F) or cp == 0x0670 or
+        _in(cp, 0x06D6, 0x06DC) or _in(cp, 0x06DF, 0x06E4) or _in(cp, 0x06E7, 0x06E8) or
+        _in(cp, 0x06EA, 0x06ED) or cp == 0x0711 or _in(cp, 0x0730, 0x074A) or
+        _in(cp, 0x07A6, 0x07B0) or _in(cp, 0x07EB, 0x07F3) or _in(cp, 0x1AB0, 0x1AFF) or
+        _in(cp, 0x1DC0, 0x1DFF) or _in(cp, 0x20D0, 0x20FF) or _in(cp, 0xFE00, 0xFE0F) or
+        _in(cp, 0xFE20, 0xFE2F) or cp == 0x3099 or cp == 0x309A or cp == 0xFB1E
+
+fn _is_bn(cp: i64) -> bool:
+    _in(cp, 0x00, 0x08) or _in(cp, 0x0E, 0x1B) or _in(cp, 0x7F, 0x84) or _in(cp, 0x86, 0x9F) or
+        cp == 0xAD or _in(cp, 0x200B, 0x200D) or _in(cp, 0x202A, 0x202E) or
+        _in(cp, 0x2060, 0x2069) or cp == 0xFEFF
+
+fn _is_en(cp: i64) -> bool:
+    _in(cp, 0x30, 0x39) or cp == 0xB2 or cp == 0xB3 or cp == 0xB9 or _in(cp, 0x06F0, 0x06F9) or
+        cp == 0x2070 or _in(cp, 0x2074, 0x2079) or _in(cp, 0x2080, 0x2089) or
+        _in(cp, 0xFF10, 0xFF19) or _in(cp, 0x1D7CE, 0x1D7FF)
+
+fn _is_an(cp: i64) -> bool:
+    _in(cp, 0x0600, 0x0605) or _in(cp, 0x0660, 0x0669) or _in(cp, 0x066B, 0x066C) or
+        cp == 0x06DD or cp == 0x08E2 or _in(cp, 0x10E60, 0x10E7E)
+
+fn _is_es(cp: i64) -> bool:
+    cp == 0x2B or cp == 0x2D or cp == 0x207A or cp == 0x207B or cp == 0x208A or cp == 0x208B or
+        cp == 0x2212 or cp == 0xFB29 or cp == 0xFE62 or cp == 0xFE63 or cp == 0xFF0B or cp == 0xFF0D
+
+fn _is_et(cp: i64) -> bool:
+    _in(cp, 0x23, 0x25) or _in(cp, 0xA2, 0xA5) or cp == 0xB0 or cp == 0xB1 or
+        _in(cp, 0x0609, 0x060A) or cp == 0x066A or cp == 0x09F2 or cp == 0x09F3 or
+        _in(cp, 0x2030, 0x2034) or _in(cp, 0x20A0, 0x20CF) or cp == 0x212E or cp == 0x2213 or
+        cp == 0xFE5F or cp == 0xFE69 or cp == 0xFE6A or _in(cp, 0xFF03, 0xFF05) or
+        cp == 0xFFE0 or cp == 0xFFE1 or cp == 0xFFE5 or cp == 0xFFE6
+
+fn _is_cs(cp: i64) -> bool:
+    cp == 0x2C or cp == 0x2E or cp == 0x2F or cp == 0x3A or cp == 0xA0 or cp == 0x060C or
+        cp == 0x202F or cp == 0x2044 or cp == 0xFE50 or cp == 0xFE52 or cp == 0xFE55 or
+        cp == 0xFF0C or _in(cp, 0xFF0E, 0xFF0F) or cp == 0xFF1A
+
+fn _is_ws(cp: i64) -> bool:
+    cp == 0x0C or cp == 0x20 or cp == 0x1680 or _in(cp, 0x2000, 0x200A) or cp == 0x2028 or
+        cp == 0x205F or cp == 0x3000
+
+fn _is_b(cp: i64) -> bool:
+    cp == 0x0A or cp == 0x0D or _in(cp, 0x1C, 0x1E) or cp == 0x85 or cp == 0x2029
+
+fn _is_on(cp: i64) -> bool:
+    if cp < 0x80:
+        return _in(cp, 0x21, 0x22) or _in(cp, 0x26, 0x2A) or _in(cp, 0x3B, 0x40) or
+            _in(cp, 0x5B, 0x60) or _in(cp, 0x7B, 0x7E)
+    cp == 0xA1 or _in(cp, 0xA6, 0xA9) or _in(cp, 0xAB, 0xAC) or _in(cp, 0xAE, 0xAF) or
+        cp == 0xB4 or _in(cp, 0xB6, 0xB8) or _in(cp, 0xBB, 0xBF) or cp == 0xD7 or cp == 0xF7 or
+        _in(cp, 0x2010, 0x2027) or _in(cp, 0x2035, 0x2043) or _in(cp, 0x2045, 0x205E) or
+        _in(cp, 0x2100, 0x2101) or _in(cp, 0x2190, 0x2BFF) or _in(cp, 0x3001, 0x3004) or
+        _in(cp, 0x3008, 0x3020) or _in(cp, 0xFE30, 0xFE4F) or _in(cp, 0xFF01, 0xFF02) or
+        _in(cp, 0xFF06, 0xFF0A) or _in(cp, 0xFF1B, 0xFF20) or _in(cp, 0xFF3B, 0xFF40) or
+        _in(cp, 0xFF5B, 0xFF65) or _in(cp, 0x1F000, 0x1FAFF)
+
+fn _is_al(cp: i64) -> bool:
+    _in(cp, 0x0600, 0x07BF) or _in(cp, 0x0860, 0x08FF) or _in(cp, 0xFB50, 0xFDFF) or
+        _in(cp, 0xFE70, 0xFEFE) or _in(cp, 0x1EE00, 0x1EEFF)
+
+# The UAX #9 bidi class of one code point (range table, limits in the header).
+# reason: single Unicode codepoint classification, class code out — no domain unit
+# @allow(primitive_api)
+pub fn text_bidi_class_of(cp: i64) -> i64:
+    if cp == 0x200E:
+        return TEXT_BIDI_L
+    if cp == 0x200F:
+        return TEXT_BIDI_R
+    if cp == 0x061C:
+        return TEXT_BIDI_AL
+    if _is_b(cp):
+        return TEXT_BIDI_B
+    if cp == 0x09 or cp == 0x0B or cp == 0x1F:
+        return TEXT_BIDI_S
+    if _is_ws(cp):
+        return TEXT_BIDI_WS
+    if _is_bn(cp):
+        return TEXT_BIDI_BN
+    if _is_nsm(cp):
+        return TEXT_BIDI_NSM
+    if _is_en(cp):
+        return TEXT_BIDI_EN
+    if _is_an(cp):
+        return TEXT_BIDI_AN
+    if _is_es(cp):
+        return TEXT_BIDI_ES
+    if _is_et(cp):
+        return TEXT_BIDI_ET
+    if _is_cs(cp):
+        return TEXT_BIDI_CS
+    if _is_on(cp):
+        return TEXT_BIDI_ON
+    if _is_al(cp):
+        return TEXT_BIDI_AL
+    if text_bidi_cp_is_rtl(cp):
+        return TEXT_BIDI_R
+    TEXT_BIDI_L
+
+# reason: codepoint array in, class-code array out — a classification table, no domain unit
+# @allow(primitive_api)
+pub fn text_bidi_classes(cps: [i64]) -> [i64]:
+    var out: [i64] = []
+    for cp in cps:
+        out.push(text_bidi_class_of(cp))
+    out
+
+# P2/P3: level 1 when the first strong character (L, R, AL) is R or AL, else 0.
+# reason: codepoint array in, embedding level out — no domain unit
+# @allow(primitive_api)
+pub fn text_bidi_paragraph_level(cps: [i64]) -> i64:
+    for cp in cps:
+        val c = text_bidi_class_of(cp)
+        if c == TEXT_BIDI_L:
+            return 0
+        if c == TEXT_BIDI_R or c == TEXT_BIDI_AL:
+            return 1
+        if c == TEXT_BIDI_B:
+            return 0
+    0
+
+fn _is_ni(c: i64) -> bool:
+    c == TEXT_BIDI_B or c == TEXT_BIDI_S or c == TEXT_BIDI_WS or c == TEXT_BIDI_ON
+
+# N1 direction of a resolved class: L -> L; R, EN, AN -> R; else -1 (neutral).
+fn _strong_dir(c: i64) -> i64:
+    if c == TEXT_BIDI_L:
+        return TEXT_BIDI_L
+    if c == TEXT_BIDI_R or c == TEXT_BIDI_EN or c == TEXT_BIDI_AN:
+        return TEXT_BIDI_R
+    -1
+
+# Resolved embedding level of every code point of one paragraph with no
+# explicit controls (one isolating run sequence, sos = eos = the paragraph
+# direction): W1-W7, N1-N2, I1-I2. `para_level` < 0 selects P2/P3. L1 is
+# per line — see `text_bidi_line_visual_order`.
+# reason: codepoint array + level in, level array out — UAX #9 resolution table, no domain unit
+# @allow(primitive_api)
+pub fn text_bidi_resolve_levels(cps: [i64], para_level: i64) -> [i64]:
+    val n = cps.len()
+    val level = if para_level < 0: text_bidi_paragraph_level(cps) else: para_level % 2
+    val sos = if level == 1: TEXT_BIDI_R else: TEXT_BIDI_L
+    var t = text_bidi_classes(cps)
+    # W1: NSM (and retained BN) takes the class of the previous character, sos at the start.
+    var i: i64 = 0
+    while i < n:
+        if t[i] == TEXT_BIDI_NSM or t[i] == TEXT_BIDI_BN:
+            t[i] = if i == 0: sos else: t[i - 1]
+        i = i + 1
+    # W2: EN after a last strong AL becomes AN. W3: AL becomes R.
+    var last_strong = sos
+    i = 0
+    while i < n:
+        val c = t[i]
+        if c == TEXT_BIDI_L or c == TEXT_BIDI_R or c == TEXT_BIDI_AL:
+            last_strong = c
+        elif c == TEXT_BIDI_EN and last_strong == TEXT_BIDI_AL:
+            t[i] = TEXT_BIDI_AN
+        i = i + 1
+    i = 0
+    while i < n:
+        if t[i] == TEXT_BIDI_AL:
+            t[i] = TEXT_BIDI_R
+        i = i + 1
+    # W4: a single ES between EN EN -> EN; a single CS between EN EN / AN AN -> that type.
+    i = 1
+    while i + 1 < n:
+        val c = t[i]
+        val a = t[i - 1]
+        val b = t[i + 1]
+        if c == TEXT_BIDI_ES and a == TEXT_BIDI_EN and b == TEXT_BIDI_EN:
+            t[i] = TEXT_BIDI_EN
+        elif c == TEXT_BIDI_CS and a == b and (a == TEXT_BIDI_EN or a == TEXT_BIDI_AN):
+            t[i] = a
+        i = i + 1
+    # W5: a sequence of ET adjacent to EN becomes EN.
+    i = 0
+    while i < n:
+        if t[i] == TEXT_BIDI_ET:
+            var e = i
+            while e < n and t[e] == TEXT_BIDI_ET:
+                e = e + 1
+            val touches_en = (i > 0 and t[i - 1] == TEXT_BIDI_EN) or (e < n and t[e] == TEXT_BIDI_EN)
+            if touches_en:
+                var k = i
+                while k < e:
+                    t[k] = TEXT_BIDI_EN
+                    k = k + 1
+            i = e
+        else:
+            i = i + 1
+    # W6: remaining separators and terminators become ON.
+    i = 0
+    while i < n:
+        val c = t[i]
+        if c == TEXT_BIDI_ES or c == TEXT_BIDI_ET or c == TEXT_BIDI_CS:
+            t[i] = TEXT_BIDI_ON
+        i = i + 1
+    # W7: EN after a last strong L (sos included) becomes L.
+    last_strong = sos
+    i = 0
+    while i < n:
+        val c = t[i]
+        if c == TEXT_BIDI_L or c == TEXT_BIDI_R:
+            last_strong = c
+        elif c == TEXT_BIDI_EN and last_strong == TEXT_BIDI_L:
+            t[i] = TEXT_BIDI_L
+        i = i + 1
+    # N1: a neutral sequence between two equal strong directions (EN/AN count
+    # as R) takes that direction; N2: otherwise the embedding direction.
+    i = 0
+    while i < n:
+        if _is_ni(t[i]):
+            var e = i
+            while e < n and _is_ni(t[e]):
+                e = e + 1
+            val before = if i == 0: sos else: _strong_dir(t[i - 1])
+            val after = if e == n: sos else: _strong_dir(t[e])
+            val resolved = if before == after and before >= 0: before else: sos
+            var k = i
+            while k < e:
+                t[k] = resolved
+                k = k + 1
+            i = e
+        else:
+            i = i + 1
+    # I1/I2: implicit levels.
+    var levels: [i64] = []
+    i = 0
+    while i < n:
+        val c = t[i]
+        if level == 0:
+            if c == TEXT_BIDI_R:
+                levels.push(1)
+            elif c == TEXT_BIDI_AN or c == TEXT_BIDI_EN:
+                levels.push(2)
+            else:
+                levels.push(0)
+        else:
+            if c == TEXT_BIDI_L or c == TEXT_BIDI_EN or c == TEXT_BIDI_AN:
+                levels.push(2)
+            else:
+                levels.push(1)
+        i = i + 1
+    levels
+
+fn _is_l1_reset(c: i64) -> bool:
+    c == TEXT_BIDI_WS or c == TEXT_BIDI_BN
+
+# Visual order of the line `[line_start, line_end)` of a paragraph: the
+# logical code point indices, left to right. `levels` comes from
+# `text_bidi_resolve_levels` over the whole paragraph. Applies L1 (S, B and
+# whitespace before them or at the line end take the paragraph level) and L2
+# over grapheme clusters (marks stay after their base).
+# reason: codepoints + levels + line bounds in, index permutation out — no domain unit
+# @allow(primitive_api)
+pub fn text_bidi_line_visual_order(cps: [i64], levels: [i64], para_level: i64, line_start: i64, line_end: i64) -> [i64]:
+    val base = para_level % 2
+    var lv: [i64] = []
+    var orig: [i64] = []
+    var k = line_start
+    while k < line_end:
+        lv.push(levels[k])
+        orig.push(text_bidi_class_of(cps[k]))
+        k = k + 1
+    val m = lv.len()
+    # L1: separators reset, and the whitespace run before them or at line end.
+    var trailing = true
+    var j = m - 1
+    while j >= 0:
+        val c = orig[j]
+        if c == TEXT_BIDI_S or c == TEXT_BIDI_B:
+            lv[j] = base
+            trailing = true
+        elif trailing and _is_l1_reset(c):
+            lv[j] = base
+        else:
+            trailing = false
+        j = j - 1
+    # Grapheme cluster units: a cluster takes the level of its first code point.
+    var line_cps: [i64] = []
+    k = line_start
+    while k < line_end:
+        line_cps.push(cps[k])
+        k = k + 1
+    val starts = text_layout_grapheme_starts(line_cps)
+    val units = starts.len()
+    var unit_lv: [i64] = []
+    var max_lv: i64 = 0
+    var min_odd: i64 = 1000
+    var u: i64 = 0
+    while u < units:
+        val l = lv[starts[u]]
+        unit_lv.push(l)
+        if l > max_lv:
+            max_lv = l
+        if l % 2 == 1 and l < min_odd:
+            min_odd = l
+        u = u + 1
+    var order: [i64] = []
+    u = 0
+    while u < units:
+        order.push(u)
+        u = u + 1
+    # L2: from the highest level down to the lowest odd level, reverse every
+    # maximal run of units at that level or higher.
+    var cur = max_lv
+    while cur >= min_odd and cur >= 1:
+        var s: i64 = 0
+        while s < units:
+            if unit_lv[order[s]] >= cur:
+                var e = s
+                while e < units and unit_lv[order[e]] >= cur:
+                    e = e + 1
+                var a = s
+                var b = e - 1
+                while a < b:
+                    val tmp = order[a]
+                    order[a] = order[b]
+                    order[b] = tmp
+                    a = a + 1
+                    b = b - 1
+                s = e
+            else:
+                s = s + 1
+        cur = cur - 1
+    var out: [i64] = []
+    for unit in order:
+        val us = starts[unit]
+        val ue = if unit + 1 < units: starts[unit + 1] else: m
+        var q = us
+        while q < ue:
+            out.push(line_start + q)
+            q = q + 1
+    out
+
+# Visual order of a whole single-line paragraph (logical indices, left to
+# right). `para_level` < 0 selects P2/P3.
+# reason: codepoint array + level in, index permutation out — no domain unit
+# @allow(primitive_api)
+pub fn text_bidi_visual_order(cps: [i64], para_level: i64) -> [i64]:
+    val level = if para_level < 0: text_bidi_paragraph_level(cps) else: para_level % 2
+    val levels = text_bidi_resolve_levels(cps, level)
+    text_bidi_line_visual_order(cps, levels, level, 0, cps.len())
+
+fn _needs_reorder(cps: [i64], level: i64) -> bool:
+    if level == 1:
+        return true
+    for cp in cps:
+        if cp >= 0x0590:
+            val c = text_bidi_class_of(cp)
+            if c == TEXT_BIDI_R or c == TEXT_BIDI_AL or c == TEXT_BIDI_AN:
+                return true
+    false
+
+# The text of a single-line paragraph in visual (left-to-right display) order.
+# `para_level` 0 = LTR, 1 = RTL, < 0 = P2/P3. An LTR paragraph with no R, AL
+# or AN code point is returned unchanged without resolving.
+# reason: text + level in, text out — a visual reordering of arbitrary UTF-8 text, no domain unit
+# @allow(primitive_api)
+pub fn text_bidi_visual_text(value: text, para_level: i64) -> text:
+    val cps = text_codepoints(value)
+    val level = if para_level < 0: text_bidi_paragraph_level(cps) else: para_level % 2
+    if not _needs_reorder(cps, level):
+        return value
+    var out = ""
+    for idx in text_bidi_visual_order(cps, level):
+        out = out + char_from_codepoint(cps[idx])
+    out

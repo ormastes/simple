@@ -1,0 +1,331 @@
+"""Unit tests for Windows warm runtime receipt fast paths, walk memo, MinGW hardlink archive staging, and rt_core profile selection."""
+
+use std.spec.*
+use std.io_runtime.{
+    dir_create_all, dir_remove_all, env_get_nullable, env_set,
+    file_delete, file_exists, file_hash_sha256_or_empty, file_read, file_write, getpid,
+    host_os, process_run
+}
+use std.common.crypto.sha256.{sha256_text}
+use app.compiler_entrypoint.source_authority.{CompilerSourceAuthorityV1}
+use std.scv.compile_snapshot.{ScvCompileSnapshotV1}
+use app.cli.native_build_warm_receipt.{
+    NATIVE_BUILD_WARM_CANDIDATE_ENV,
+    native_build_warm_candidate_publish_with_snapshot_v1,
+    native_build_warm_receipt_cache_reset_v1,
+    native_build_warm_receipt_finish_with_counters_v1,
+    native_build_warm_receipt_prepare_with_snapshot_v1,
+    native_build_warm_snapshot_open_v1
+}
+use compiler.backend.runtime_compiler.{
+    find_c_compiler_for_target,
+    runtime_apply_c_split_profile_v1,
+    runtime_core_c_sources_v1,
+    runtime_select_c_profile_v1
+}
+use compiler.backend.runtime_mingw_archive.{runtime_mingw_archive_inputs_v1}
+
+fn _fastpath_scratch(tag: text) -> text:
+    val base = (env_get_nullable("TEMP") ?? env_get_nullable("TMP") ?? "build/test_tmp").replace("\\", "/")
+    val path = "{base}/win_warm_fastpath_{tag}_{getpid()}"
+    val _rm = dir_remove_all(path)
+    val _mk = dir_create_all(path)
+    path
+
+fn _fastpath_flip_drive_case(path: text) -> text:
+    if path.byte_len() >= 2 and path.substring(1, 2) == ":":
+        val drive = path.substring(0, 1)
+        val rest = path.substring(1)
+        val flipped = if drive == drive.to_lower(): drive.to_upper() else: drive.to_lower()
+        return flipped + rest
+    path
+
+fn _fastpath_make_authority(snap_root: text, rev_id: text, manifest: text) -> CompilerSourceAuthorityV1:
+    val _made = dir_create_all(snap_root)
+    val _written = file_write(snap_root + "/SCV_COMPILE_INVENTORY", manifest)
+    val inv_digest = sha256_text(manifest)
+    val src_inv_digest = sha256_text("source-inv-" + rev_id + "-" + inv_digest)
+    val commit_id = "commit-" + rev_id
+    val tree_id = "tree-" + rev_id
+    val count = if manifest == "": 0 else: manifest.split("\n").len()
+    val _e1 = env_set("SIMPLE_SCV_SNAPSHOT_ROOT", snap_root)
+    val _e2 = env_set("SIMPLE_SCV_REVISION_ID", rev_id)
+    val _e3 = env_set("SIMPLE_SCV_COMMIT_ID", commit_id)
+    val _e4 = env_set("SIMPLE_SCV_TREE_ID", tree_id)
+    val _e5 = env_set("SIMPLE_SCV_INVENTORY_DIGEST", inv_digest)
+    val _e6 = env_set("SIMPLE_SCV_SOURCE_INVENTORY_DIGEST", src_inv_digest)
+    val _e7 = env_set("SIMPLE_SCV_INVENTORY_GENERATION", "1")
+    val _e8 = env_set("SIMPLE_SCV_SOURCE_DRIFTED", "0")
+    CompilerSourceAuthorityV1(
+        valid: true,
+        reason: "ok",
+        snapshot: ScvCompileSnapshotV1(
+            valid: true,
+            reason: "ok",
+            revision_id: rev_id,
+            commit_id: commit_id,
+            tree_id: tree_id,
+            inventory_digest: inv_digest,
+            inventory_count: count,
+            snapshot_root: snap_root,
+            provenance_path: "",
+            receipt_path: "",
+            source_drifted: false),
+        source_inventory_digest: src_inv_digest,
+        inventory_generation: 1)
+
+fn _fastpath_backdate_tree(paths: [text]):
+    if host_os() == "windows":
+        var quoted: [text] = []
+        for p in paths:
+            val win_p = p.replace("/", "\\").replace("'", "''")
+            quoted.push("'{win_p}'")
+        val cmd = "$t=(Get-Date).AddSeconds(-30); foreach($p in @(" + quoted.join(",") + ")){ (Get-Item -LiteralPath $p).LastWriteTime=$t }"
+        val _res = process_run("powershell", ["-NoProfile", "-Command", cmd])
+    else:
+        for p in paths:
+            val _res = process_run("touch", ["-t", "202001010000", p])
+
+describe "Windows warm runtime fast path":
+    it "hits reader.witnessed_digests even when Windows drive-letter case differs":
+        val root = _fastpath_scratch("snap_case")
+        val snap_root = root + "/snap_gen1"
+        val rt_dir = snap_root + "/src/runtime"
+        expect(dir_create_all(snap_root + "/src")).to_equal(true)
+        expect(dir_create_all(rt_dir)).to_equal(true)
+        expect(dir_create_all(root + "/cache")).to_equal(true)
+
+        val main_src = snap_root + "/src/main.spl"
+        val rt_c = rt_dir + "/runtime.c"
+        val rt_h = rt_dir + "/runtime.h"
+        val main_body = "fn main(): 0\n"
+        val rt_c_body = "#include \"runtime.h\"\n"
+        val rt_h_body = "#define RT_FASTPATH 1\n"
+        expect(file_write(main_src, main_body)).to_equal(true)
+        expect(file_write(rt_c, rt_c_body)).to_equal(true)
+        expect(file_write(rt_h, rt_h_body)).to_equal(true)
+
+        val bin_path = root + "/simple"
+        val plugin_path = root + "/backend.so"
+        val out_path = root + "/out"
+        val obj_path = root + "/cache/main.o"
+        expect(file_write(bin_path, "compiler-bin-v1\n")).to_equal(true)
+        expect(file_write(plugin_path, "plugin-v1\n")).to_equal(true)
+        expect(file_write(out_path, "exe-v1\n")).to_equal(true)
+        expect(file_write(obj_path, "obj-v1\n")).to_equal(true)
+        expect(file_write(obj_path + ".capsule-receipt", "native-capsule-result-v1\nok\n")).to_equal(true)
+        expect(file_write(root + "/cache/build_cache.sdn",
+            "version: 1\nentries: [\n  { source: \"" + main_src + "\", fingerprint: { hash: \"f\", size: 1, modified_time: 0 }, dependencies: [], outputs: [\"" + obj_path + "\"], deps_iface: \"\" }\n]\n")).to_equal(true)
+
+        val manifest = [
+            "src/main.spl|sha256_" + sha256_text(main_body) + "|" + main_body.len().to_text(),
+            "src/runtime/runtime.c|sha256_" + sha256_text(rt_c_body) + "|" + rt_c_body.len().to_text(),
+            "src/runtime/runtime.h|sha256_" + sha256_text(rt_h_body) + "|" + rt_h_body.len().to_text()
+        ].join("\n")
+
+        val old_fe = env_get_nullable("SIMPLE_FRONTEND_CACHE") ?? ""
+        val old_hir = env_get_nullable("SIMPLE_HIR_CACHE") ?? ""
+        val old_proj = env_get_nullable("SIMPLE_PROJECT_ROOT") ?? ""
+        val old_cache = env_get_nullable("SIMPLE_CACHE") ?? ""
+        val old_cand = env_get_nullable(NATIVE_BUILD_WARM_CANDIDATE_ENV) ?? ""
+        val old_idx = env_get_nullable("SIMPLE_PACKAGE_INDEX_DIGEST") ?? ""
+        val old_scv_root = env_get_nullable("SIMPLE_SCV_SNAPSHOT_ROOT") ?? ""
+        val old_scv_rev = env_get_nullable("SIMPLE_SCV_REVISION_ID") ?? ""
+        val old_scv_commit = env_get_nullable("SIMPLE_SCV_COMMIT_ID") ?? ""
+        val old_scv_tree = env_get_nullable("SIMPLE_SCV_TREE_ID") ?? ""
+        val old_scv_inv = env_get_nullable("SIMPLE_SCV_INVENTORY_DIGEST") ?? ""
+        val old_scv_src_inv = env_get_nullable("SIMPLE_SCV_SOURCE_INVENTORY_DIGEST") ?? ""
+        val old_scv_gen = env_get_nullable("SIMPLE_SCV_INVENTORY_GENERATION") ?? ""
+        val old_scv_drift = env_get_nullable("SIMPLE_SCV_SOURCE_DRIFTED") ?? ""
+
+        native_build_warm_receipt_cache_reset_v1()
+        env_set("SIMPLE_FRONTEND_CACHE", "1")
+        env_set("SIMPLE_HIR_CACHE", "1")
+        env_set("SIMPLE_CACHE", root + "/machine-cache")
+        env_set("SIMPLE_PACKAGE_INDEX_DIGEST", "")
+        # Force a drive-letter case difference between SIMPLE_PROJECT_ROOT and snapshot_root on Windows.
+        val project_root_for_test = if host_os() == "windows": _fastpath_flip_drive_case(snap_root) else: snap_root
+        env_set("SIMPLE_PROJECT_ROOT", project_root_for_test)
+
+        val auth = _fastpath_make_authority(snap_root, "rev-case-1", manifest)
+        val reader = native_build_warm_snapshot_open_v1(auth)
+        expect(reader.valid).to_equal(true)
+        expect(reader.witnessed_digests.len()).to_equal(3)
+
+        val args = [
+            "--entry-closure", "--source", snap_root + "/src", "--entry", main_src,
+            "--cache-dir", root + "/cache", "--backend-plugin", plugin_path,
+            "--output", out_path
+        ]
+        val cold = native_build_warm_receipt_prepare_with_snapshot_v1(
+            args, bin_path, "", Some(auth), Some(reader))
+        expect(cold.eligible).to_equal(true)
+        expect(cold.runtime_source_identity != "").to_equal(true)
+        expect(cold.counters.runtime_dir_scans).to_equal(0)
+        expect(cold.counters.witnessed_source_hits).to_equal(2)
+
+        env_set(NATIVE_BUILD_WARM_CANDIDATE_ENV, cold.candidate_path)
+        val (pub_ok, pub_c) = native_build_warm_candidate_publish_with_snapshot_v1(
+            [main_src], reader.witnessed_digests)
+        expect(pub_ok).to_equal(true)
+        expect(pub_c.witnessed_source_hits).to_equal(1)
+        expect(pub_c.disk_source_hashes).to_equal(0)
+
+        val complete = "[frontend-cache] hits=1 misses=0 parses=0\n[hir-cache] hits=1 misses=0 stores=0 refused=0 io_failed=0 reason=- dir=/tmp/hir\n"
+        val (fin_ok, fin_c) = native_build_warm_receipt_finish_with_counters_v1(cold, complete, true, true)
+        expect(fin_ok).to_equal(true)
+        expect(fin_c.runtime_dir_scans).to_equal(0)
+
+        env_set("SIMPLE_FRONTEND_CACHE", old_fe)
+        env_set("SIMPLE_HIR_CACHE", old_hir)
+        env_set("SIMPLE_PROJECT_ROOT", old_proj)
+        env_set("SIMPLE_CACHE", old_cache)
+        env_set(NATIVE_BUILD_WARM_CANDIDATE_ENV, old_cand)
+        env_set("SIMPLE_PACKAGE_INDEX_DIGEST", old_idx)
+        env_set("SIMPLE_SCV_SNAPSHOT_ROOT", old_scv_root)
+        env_set("SIMPLE_SCV_REVISION_ID", old_scv_rev)
+        env_set("SIMPLE_SCV_COMMIT_ID", old_scv_commit)
+        env_set("SIMPLE_SCV_TREE_ID", old_scv_tree)
+        env_set("SIMPLE_SCV_INVENTORY_DIGEST", old_scv_inv)
+        env_set("SIMPLE_SCV_SOURCE_INVENTORY_DIGEST", old_scv_src_inv)
+        env_set("SIMPLE_SCV_INVENTORY_GENERATION", old_scv_gen)
+        env_set("SIMPLE_SCV_SOURCE_DRIFTED", old_scv_drift)
+        native_build_warm_receipt_cache_reset_v1()
+        val _rm = dir_remove_all(root)
+
+    it "memoizes settled fallback runtime walk by (root, scv_binding) across prepare and finish":
+        val root = _fastpath_scratch("walk_memo")
+        val snap_root = root + "/snap_gen1"
+        val proj_rt = root + "/project/src/runtime"
+        expect(dir_create_all(snap_root + "/src")).to_equal(true)
+        expect(dir_create_all(proj_rt)).to_equal(true)
+        expect(dir_create_all(root + "/cache")).to_equal(true)
+
+        val main_src = snap_root + "/src/main.spl"
+        val rt_c = proj_rt + "/runtime.c"
+        val rt_h = proj_rt + "/runtime.h"
+        expect(file_write(main_src, "fn main(): 0\n")).to_equal(true)
+        expect(file_write(rt_c, "#include \"runtime.h\"\n")).to_equal(true)
+        expect(file_write(rt_h, "#define RT_MEMO 1\n")).to_equal(true)
+        _fastpath_backdate_tree([rt_c, rt_h, proj_rt])
+
+        val bin_path = root + "/simple"
+        val plugin_path = root + "/backend.so"
+        val out_path = root + "/out"
+        val obj_path = root + "/cache/main.o"
+        expect(file_write(bin_path, "compiler-bin-v1\n")).to_equal(true)
+        expect(file_write(plugin_path, "plugin-v1\n")).to_equal(true)
+        expect(file_write(out_path, "exe-v1\n")).to_equal(true)
+        expect(file_write(obj_path, "obj-v1\n")).to_equal(true)
+        expect(file_write(obj_path + ".capsule-receipt", "native-capsule-result-v1\nok\n")).to_equal(true)
+        expect(file_write(root + "/cache/build_cache.sdn",
+            "version: 1\nentries: [\n  { source: \"" + main_src + "\", fingerprint: { hash: \"f\", size: 1, modified_time: 0 }, dependencies: [], outputs: [\"" + obj_path + "\"], deps_iface: \"\" }\n]\n")).to_equal(true)
+
+        val old_fe = env_get_nullable("SIMPLE_FRONTEND_CACHE") ?? ""
+        val old_hir = env_get_nullable("SIMPLE_HIR_CACHE") ?? ""
+        val old_proj = env_get_nullable("SIMPLE_PROJECT_ROOT") ?? ""
+        val old_cache = env_get_nullable("SIMPLE_CACHE") ?? ""
+        val old_cand = env_get_nullable(NATIVE_BUILD_WARM_CANDIDATE_ENV) ?? ""
+        val old_idx = env_get_nullable("SIMPLE_PACKAGE_INDEX_DIGEST") ?? ""
+        val old_scv_root = env_get_nullable("SIMPLE_SCV_SNAPSHOT_ROOT") ?? ""
+        val old_scv_rev = env_get_nullable("SIMPLE_SCV_REVISION_ID") ?? ""
+        val old_scv_commit = env_get_nullable("SIMPLE_SCV_COMMIT_ID") ?? ""
+        val old_scv_tree = env_get_nullable("SIMPLE_SCV_TREE_ID") ?? ""
+        val old_scv_inv = env_get_nullable("SIMPLE_SCV_INVENTORY_DIGEST") ?? ""
+        val old_scv_src_inv = env_get_nullable("SIMPLE_SCV_SOURCE_INVENTORY_DIGEST") ?? ""
+        val old_scv_gen = env_get_nullable("SIMPLE_SCV_INVENTORY_GENERATION") ?? ""
+        val old_scv_drift = env_get_nullable("SIMPLE_SCV_SOURCE_DRIFTED") ?? ""
+
+        native_build_warm_receipt_cache_reset_v1()
+        env_set("SIMPLE_FRONTEND_CACHE", "1")
+        env_set("SIMPLE_HIR_CACHE", "1")
+        env_set("SIMPLE_CACHE", root + "/machine-cache")
+        env_set("SIMPLE_PACKAGE_INDEX_DIGEST", "")
+        env_set("SIMPLE_PROJECT_ROOT", root + "/project")
+
+        val auth = _fastpath_make_authority(snap_root, "rev-walk-1", "")
+        val args = [
+            "--entry-closure", "--source", snap_root + "/src", "--entry", main_src,
+            "--cache-dir", root + "/cache", "--backend-plugin", plugin_path,
+            "--output", out_path
+        ]
+        val cold = native_build_warm_receipt_prepare_with_snapshot_v1(
+            args, bin_path, "", Some(auth), None)
+        expect(cold.eligible).to_equal(true)
+        expect(cold.counters.runtime_dir_scans).to_equal(1)
+
+        env_set(NATIVE_BUILD_WARM_CANDIDATE_ENV, cold.candidate_path)
+        val (pub_ok, _pub_c) = native_build_warm_candidate_publish_with_snapshot_v1([main_src], {})
+        expect(pub_ok).to_equal(true)
+
+        val complete = "[frontend-cache] hits=1 misses=0 parses=0\n[hir-cache] hits=1 misses=0 stores=0 refused=0 io_failed=0 reason=- dir=/tmp/hir\n"
+        val (fin_ok, fin_c) = native_build_warm_receipt_finish_with_counters_v1(cold, complete, true, true)
+        expect(fin_ok).to_equal(true)
+        expect(fin_c.runtime_dir_scans).to_equal(1)
+
+        val warm = native_build_warm_receipt_prepare_with_snapshot_v1(
+            args, bin_path, "", Some(auth), None)
+        expect(warm.hit).to_equal(true)
+        expect(warm.counters.runtime_dir_scans).to_equal(0)
+
+        # Editing runtime.h still invalidates immediately.
+        expect(file_write(rt_h, "#define RT_MEMO 2\n")).to_equal(true)
+        val changed = native_build_warm_receipt_prepare_with_snapshot_v1(
+            args, bin_path, "", Some(auth), None)
+        expect(changed.hit).to_equal(false)
+
+        env_set("SIMPLE_FRONTEND_CACHE", old_fe)
+        env_set("SIMPLE_HIR_CACHE", old_hir)
+        env_set("SIMPLE_PROJECT_ROOT", old_proj)
+        env_set("SIMPLE_CACHE", old_cache)
+        env_set(NATIVE_BUILD_WARM_CANDIDATE_ENV, old_cand)
+        env_set("SIMPLE_PACKAGE_INDEX_DIGEST", old_idx)
+        env_set("SIMPLE_SCV_SNAPSHOT_ROOT", old_scv_root)
+        env_set("SIMPLE_SCV_REVISION_ID", old_scv_rev)
+        env_set("SIMPLE_SCV_COMMIT_ID", old_scv_commit)
+        env_set("SIMPLE_SCV_TREE_ID", old_scv_tree)
+        env_set("SIMPLE_SCV_INVENTORY_DIGEST", old_scv_inv)
+        env_set("SIMPLE_SCV_SOURCE_INVENTORY_DIGEST", old_scv_src_inv)
+        env_set("SIMPLE_SCV_INVENTORY_GENERATION", old_scv_gen)
+        env_set("SIMPLE_SCV_SOURCE_DRIFTED", old_scv_drift)
+        native_build_warm_receipt_cache_reset_v1()
+        val _rm = dir_remove_all(root)
+
+describe "MinGW archive hardlink and rt_core profile selection":
+    it "stages MinGW archive members via hardlink first with verified copy fallback":
+        val source = (file_read("src/compiler/70.backend/backend/runtime_mingw_archive.spl") ?? "").replace("\r\n", "\n")
+        expect(source).to_contain("file_hardlink(paths[i], member)")
+        expect(source).to_contain("if not linked:")
+        expect(source).to_contain("if not file_copy(paths[i], member) or file_hash_sha256_or_empty(member) != digests[i]:")
+        expect(source).to_contain("\"runtime_core_host_services\"")
+        expect(source).to_contain("\"runtime_font\"")
+
+    it "selects rt_core for multi-object non-GUI builds and fails closed on UI/GPU/media markers":
+        val root = _fastpath_scratch("rt_core_select")
+        val obj1 = root + "/mod1.o"
+        val obj2 = root + "/mod2.o"
+        val obj3 = root + "/mod3.o"
+        val obj_gui = root + "/gui.o"
+        expect(file_write(obj1, "main_entry helper_add ")).to_equal(true)
+        expect(file_write(obj2, "console_print math_sum ")).to_equal(true)
+        expect(file_write(obj3, "file_read_text ")).to_equal(true)
+        expect(file_write(obj_gui, "main_entry rt_sdl_init ")).to_equal(true)
+
+        expect(runtime_select_c_profile_v1("", [obj1, obj2, obj3], [])).to_equal("rt_core")
+        expect(runtime_select_c_profile_v1("", [obj1, obj2, obj_gui], [])).to_equal("rt_full")
+        expect(runtime_select_c_profile_v1("", [], [])).to_equal("rt_full")
+        expect(runtime_select_c_profile_v1("", [obj1], ["SDL2"])).to_equal("rt_full")
+        expect(runtime_select_c_profile_v1("core", [], [])).to_equal("rt_core")
+        expect(runtime_select_c_profile_v1("full", [obj1], [])).to_equal("rt_full")
+
+        val rt_core_sources = runtime_apply_c_split_profile_v1(runtime_core_c_sources_v1(), "rt_core")
+        expect(rt_core_sources).to_contain("runtime_native")
+        expect(rt_core_sources).to_contain("runtime_prof_sample")
+        expect(rt_core_sources).to_contain("runtime_core_host_services")
+        expect(rt_core_sources.contains("runtime_font")).to_equal(false)
+        expect(rt_core_sources).to_contain("runtime_core_font_fallback")
+        expect(runtime_apply_c_split_profile_v1(runtime_core_c_sources_v1(), "rt_full").contains("runtime_core_font_fallback")).to_equal(false)
+        expect(rt_core_sources.contains("runtime_sdl2")).to_equal(false)
+        expect(rt_core_sources.contains("runtime_glfw")).to_equal(false)
+        expect(rt_core_sources.contains("runtime_audio")).to_equal(false)
+        val _rm = dir_remove_all(root)

@@ -31,10 +31,10 @@ use compiler.common.build_mode_resolver.{build_mode_resolve_with_cap_from_args_v
 use compiler.backend.linker.mold.{probe_build_mode_capability_v1}
 use app.cli.bootstrap_focused_native_build_args.{focused_native_build_target}
 use app.compiler_entrypoint.source_authority.{CompilerSourceAuthorityV1,
-    compiler_source_authority_acquire_v1,
-    compiler_source_authority_publish_v1, compiler_source_authority_clear_v1,
+    compiler_source_authority_clear_v1,
     compiler_source_authority_open_published_v1,
     compiler_source_authority_selected_scope_v1}
+use app.compiler_entrypoint.admission.{compiler_entrypoint_admit_source_authority_v1}
 use app.cli.native_build_shard_admission.{native_build_hir_shard_policy_v1,
     native_build_capsule_hir_warmup_selected_v1,
     native_build_shard_count_for_closure_v1, native_build_small_closure_max_v1}
@@ -49,8 +49,7 @@ use app.io._CliCompile.native_build_closure_request_admit.{native_build_closure_
 use compiler.common.library_mode_policy_v1.{library_mode_parse_args_v1, library_mode_closure_digest_v1}
 use compiler.driver.driver_build.native_entry_closure_owner.{native_entry_closure_request_open_v1,
     native_entry_closure_handoff_prepare_capsule_v1, native_entry_closure_handoff_clear_v1}
-use std.scv.compile_source_inventory.{compile_source_inventory_plain_checkout_v1,
-    compile_source_inventory_checkout_cache_root_v1}
+use std.scv.compile_source_inventory.{compile_source_inventory_plain_checkout_v1}
 use app.io._CliCompile.native_build_snapshot_roots.{native_build_authority_source_roots_v1,
     native_build_is_value_consuming_flag, native_build_entry_and_sources_v1}
 use app.cli.optional_tool_dispatch_v1.{optional_tool_refresh_workarounds_here_v1}
@@ -79,7 +78,7 @@ use std.io_runtime.{file_write}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
 use std.io_runtime.{getpid}
 use std.io_runtime.{time_now_monotonic_ms}
-use std.io_runtime.{dir_create_all, dir_remove_all, dir_exists, dir_walk}
+use std.io_runtime.{dir_create_all, dir_remove_all, dir_exists, dir_walk, dir_list_or_empty}
 use app.cli.parse_shard_queue.{parse_shard_release_claims}
 use app.cli.shard_ledger_queue_v1.{shard_ledger_queue_dir_with_fallback_v1}
 use app.cli.shard_worker_reap_v1.{shard_worker_confirm_kill_v1, shard_worker_reaped_stopped_v1, parse_shard_reap_v1, PARSE_SHARD_DEATH_GRACE_MS_V1,
@@ -147,7 +146,7 @@ use compiler.driver.driver_build.native_file_worker_v1.{NATIVE_FILE_WORKERS_ENV_
     NATIVE_FILE_WORKER_QUEUE_ENV_V1, NATIVE_FILE_WORKER_HIR_QUEUE_ENV_V1, NATIVE_FILE_WORKER_OWNER_ENV_V1,
     NativeFileWorkerReceiptV1, native_bootstrap_stage3_per_file_selected_v1, native_unit_pool_pricing_selected_v1,
     native_file_worker_spec_from_args_v1,
-    native_file_worker_spec_valid_v1, native_file_worker_child_args_v1, native_file_worker_batch_from_env_v1,
+    native_file_worker_spec_valid_v1, native_file_worker_final_role_v1, native_file_worker_child_args_v1, native_file_worker_batch_from_env_v1,
     NATIVE_FILE_WORKER_BATCH_ENV_V1, native_file_worker_plan_batch_v1, native_file_worker_plan_batch_for_host_v1,
     native_file_worker_mir_count_v1, native_file_worker_receipt_publish_v1, native_file_worker_receipts_in_v1,
     native_file_worker_owner_claims_v1, native_file_worker_terminal_state_v1, native_file_worker_inventory_rows_v1,
@@ -171,7 +170,17 @@ use compiler.driver.driver_build.native_file_unit_loop_v1.{native_file_unit_work
 use std.nogc_sync_mut.io_runtime.{thread_sleep, env_get_nullable, file_hash_sha256_or_empty}
 use compiler.driver.cache.postbuild_coordinator_v1.{postbuild_record_v1}
 use compiler.driver.driver_build.native_file_worker_v1.{native_file_worker_error_reason_publish_v1, native_file_worker_error_reason_read_v1, native_file_worker_first_error_line_v1, native_file_worker_exit_receipt_publish_v1, native_file_worker_env_failure_receipt_publish_v1}
-use compiler.driver.driver_build.native_mir_fork_v1.{native_mir_fork_workers_of_v1}
+use compiler.driver.driver_build.native_mir_fork_v1.{
+    native_mir_fork_workers_of_v1, native_mir_fork_probe_supported_v1,
+    native_mir_fork_last_refusal_code_v1, native_mir_fork_queue_refusal_code_v1}
+use compiler.driver.driver_build.win_mapped_worker_pool_v1.{
+    WinShmPoolBackendModeV1, WinShmForkFallbackActionV1, WIN_SHM_PERSISTENT_ENV_V1,
+    WIN_SHM_FORK_UNSUPPORTED_CODE_V1,
+    win_shm_pool_select_mode_v1, win_shm_pool_mode_name_v1,
+    win_shm_handle_fork_result_v1,
+    win_shm_append_persistent_flag_v1, win_shm_pool_transport_live_v1,
+    win_mapped_pool_new_v1, win_mapped_pool_active_pin_count_v1,
+    win_mapped_pool_run_with_port_v1}
 use compiler.driver.driver_build.native_file_worker_reuse_v1.{FILE_WORKER_REUSE_ENV_V1}
 use compiler.driver.driver_build.native_file_worker_incremental_v1.{
     FILE_WORKER_INC_DIR_ENV_V1, FILE_WORKER_LINK_PLACED_ENV_V1, FILE_WORKER_INC_PRODUCER_ENV_V1,
@@ -1640,7 +1649,18 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
         val budget_ms = if timeout_ms > 0: timeout_ms else: 3600000
         val deadline = time_now_monotonic_ms() + budget_ms
         match worker_hir_profile_admit_v1(base[2:], selection[0], selection[1:], deadline):
-            case Ok(profile): hir_profiles = [profile]
+            case Ok(profile):
+                hir_profiles = [profile]
+                val shared_pin = worker_hir_shared_exec_pin_open_v1(hir_profiles[0], simple_bin)
+                if shared_pin.is_unavailable_v1():
+                    native_build_env_restore_v1(queue_env, old_queue)
+                    val raw_reason = shared_pin.refusal_reason_v1()
+                    val reason = if raw_reason != "": raw_reason else: "HIR worker shared launch pin unavailable"
+                    val pre_spawn_clean = not shared_pin.is_uncertain_launch_v1()
+                    eprint("[hir-shard] BLOCKED: " + reason)
+                    return LedgerShardRunV1(code: 1, failed_modules: 0, total_claims: 0,
+                        blocked_reason: reason, all_stopped: pre_spawn_clean, refused_before_spawn: pre_spawn_clean)
+                hir_shared_pins = [shared_pin]
             case Err(reason):
                 native_build_env_restore_v1(queue_env, old_queue)
                 eprint("[hir-shard] profile admission rejected: " + reason)
@@ -1710,6 +1730,8 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
     var peak_live: i64 = 0
     # Says once per pool when the probe ran unscoped (its garbage then leaks).
     var probe_scope_noted = false
+    # Same, once per pool, for the HIR steady-tick check's scope.
+    var steady_scope_noted = false
     while pending.len() > 0 and not hir_shard_recovery_blocked(queue_dir):
         var replacements: [i64] = []
         # Slot pool, not waves: a worker starts as soon as any of the
@@ -1839,8 +1861,6 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                 var shard_args = base
                 shard_args = shard_args.push("{flag}={index}/{count}")
                 if label == "hir-shard":
-                    if hir_shared_pins.is_empty():
-                        hir_shared_pins = [worker_hir_shared_exec_pin_open_v1(hir_profiles[0], simple_bin)]
                     val profile = worker_hir_profile_for_owner_v1(hir_profiles[0], owner, est_kib * 1024)
                     val hir_owner = worker_hir_owner_start_borrowed_v1(
                         profile, simple_bin, "{index}/{count}", hir_shared_pins[0])
@@ -1897,7 +1917,10 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                     val steady_scope = shard_pool_live_probe_scope_begin_v1()
                     hir_steady = not hir_shard_recovery_blocked(queue_dir) and
                         hir_owners[idx].tick_is_steady_v1(false, time_now_monotonic_ms())
-                    val _steady_scope_closed = shard_pool_live_probe_scope_end_v1(steady_scope)
+                    val steady_scope_closed = shard_pool_live_probe_scope_end_v1(steady_scope)
+                    if (not steady_scope or not steady_scope_closed) and not steady_scope_noted:
+                        steady_scope_noted = true
+                        eprint("[{label}] steady-tick check ran without a transient scope (begin={steady_scope} end={steady_scope_closed}); its garbage is not reclaimed")
                 if hir_steady:
                     pass
                 elif label == "hir-shard":
@@ -2351,6 +2374,198 @@ fn run_mir_shards_resume_v1(args: [text], queue_dir: text, count: i64,
     val owners = if cap > 0: (unclaimed + cap - 1) / cap else: count
     ("run", owners)
 
+# reason: selects POSIX fork COW vs Windows persistent SHM pool using host/probe scalars
+@allow(primitive_api)
+pub fn native_build_shm_pool_mode_v1(
+    fork_workers: i64,
+    parallel: i64,
+    is_windows: bool,
+    fork_probe_code: i64,
+    persistent_env: text
+) -> WinShmPoolBackendModeV1:
+    win_shm_pool_select_mode_v1(
+        is_windows, fork_workers, parallel, fork_probe_code, true, persistent_env)
+
+# reason: computes shard count and parallelism scalars from fork policy and SHM mode
+@allow(primitive_api)
+pub fn native_build_mir_shard_plan_with_shm_v1(
+    raw_count: i64,
+    parallel: i64,
+    fork_workers: i64,
+    mode: WinShmPoolBackendModeV1
+) -> (i64, i64):
+    val effective_fork = if mode == WinShmPoolBackendModeV1.PosixForkCow:
+        fork_workers
+    else:
+        0
+    native_build_mir_fork_root_plan_v1(raw_count, parallel, effective_fork)
+
+pub fn native_build_persistent_shm_worker_args_v1(
+    args: [text],
+    mode: WinShmPoolBackendModeV1
+) -> [text]:
+    if mode == WinShmPoolBackendModeV1.WinPersistentPool:
+        return win_shm_append_persistent_flag_v1(args)
+    var copy: [text] = []
+    for item in args:
+        copy.push(item)
+    copy
+
+# reason: boolean gate indicating Windows or fallback persistent SHM pool dispatch
+@allow(primitive_api)
+pub fn native_build_persistent_shm_dispatch_active_v1(
+    mode: WinShmPoolBackendModeV1,
+    persistent_env: text
+) -> bool:
+    mode == WinShmPoolBackendModeV1.WinPersistentPool and persistent_env.trim() != "0"
+
+pub fn native_build_collect_slab_paths_v1(slab_root: text, ext_suffix: text) -> [text]:
+    var out: [text] = []
+    if slab_root == "" or not dir_exists(slab_root):
+        return out
+    val norm_root = slab_root.replace("\\", "/")
+    val trimmed_root = if norm_root.ends_with("/") and norm_root.byte_len() > 1:
+        norm_root.substring(0, norm_root.byte_len() - 1)
+    else:
+        norm_root
+    val root_prefix = if trimmed_root == "/": "/" else: trimmed_root + "/"
+    for entry in dir_list_or_empty(slab_root):
+        val norm_entry = entry.replace("\\", "/")
+        val rel = if norm_entry.starts_with(root_prefix):
+            norm_entry.substring(root_prefix.byte_len())
+        else:
+            norm_entry
+        if rel != "" and rel != "." and not rel.starts_with("/") and not rel.contains(":") and rel.ends_with(ext_suffix):
+            out.push(rel)
+    out
+
+fn native_build_partition_inventory_batches_v1(queue_dir: text, batch_count: i64) -> [[text]]:
+    val safe_count = if batch_count > 0: batch_count else: 1
+    var rows: [text] = []
+    val inv_path = "{queue_dir}/inventory"
+    if queue_dir != "" and file_exists(inv_path):
+        val raw = file_read(inv_path)
+        for line in raw.split("\n"):
+            val trimmed = line.trim()
+            if trimmed != "" and not trimmed.starts_with("identity=") and not trimmed.starts_with("schema:"):
+                rows.push(trimmed)
+    var batches: [[text]] = []
+    var i: i64 = 0
+    while i < safe_count:
+        batches.push([])
+        i = i + 1
+    if rows.len() == 0:
+        return batches
+    var idx: i64 = 0
+    while idx < rows.len():
+        val slot = idx % safe_count
+        var b = batches[slot]
+        b.push(rows[idx])
+        batches[slot] = b
+        idx = idx + 1
+    batches
+
+fn native_build_worker_base_v1(base: [text]) -> [text]:
+    if base.len() >= 2 and base[0] == "run" and base[1] == "src/app/cli/native_build_worker.spl":
+        return base
+    var out = ["run", "src/app/cli/native_build_worker.spl"]
+    for item in base:
+        out.push(item)
+    out
+
+fn native_build_persistent_shm_pool_run_v1(
+    simple_bin: text,
+    base: [text],
+    queue_dir: text,
+    export_dir: text,
+    slab_root: text,
+    count: i64,
+    run_parallel: i64,
+    fork_probe: i64,
+    timeout_ms: i64
+) -> LedgerShardRunV1:
+    val effective_slab_root = if slab_root != "": slab_root else: (env_get("SIMPLE_IR_SHM_DIR") ?? "")
+    val batches = native_build_partition_inventory_batches_v1(queue_dir, count)
+    val fpt2_paths = native_build_collect_slab_paths_v1(effective_slab_root, ".fpt2")
+    val tldr_paths = native_build_collect_slab_paths_v1(effective_slab_root, ".tldrp1")
+    val spab_paths = native_build_collect_slab_paths_v1(effective_slab_root, ".spabpack")
+    val workers = if run_parallel > 0: run_parallel else: count
+    val pool = win_mapped_pool_new_v1(
+        WinShmPoolBackendModeV1.WinPersistentPool,
+        workers,
+        1,
+        native_build_compiler_identity(),
+        effective_slab_root,
+        fpt2_paths,
+        tldr_paths,
+        spab_paths,
+        queue_dir,
+        "",
+        fork_probe,
+        export_dir
+    )
+    val worker_base = native_build_worker_base_v1(base)
+    val old_fork_workers = native_build_env_saved_v1("SIMPLE_MIR_FORK_WORKERS")
+    env_unset("SIMPLE_MIR_FORK_WORKERS")
+    val fail_fast = compile_fail_fast_requested(base, env_get("SIMPLE_COMPILE_FAIL_FAST") ?? "", env_get("CI") ?? "")
+    val res = win_mapped_pool_run_with_port_v1(
+        pool,
+        batches,
+        worker_base,
+        win_shm_pool_transport_live_v1(simple_bin),
+        timeout_ms
+    )
+    native_build_env_restore_v1("SIMPLE_MIR_FORK_WORKERS", old_fork_workers)
+    match res:
+        case Ok(done_pool):
+            val all_stopped = win_mapped_pool_active_pin_count_v1(done_pool) == 0
+            if queue_dir != "" and file_exists("{queue_dir}/inventory"):
+                var claims_total: i64 = 0
+                for d_owner in done_pool.dispatched_owners:
+                    val prog = hir_shard_recovery_owner_tree_progress_v1(queue_dir, d_owner)
+                    if prog > 0:
+                        claims_total = claims_total + prog
+                val unfinished = if all_stopped: hir_shard_recovery_close_inventory(queue_dir, fail_fast) else: -1
+                var failed_workers = done_pool.failed_tasks_total
+                if unfinished != 0:
+                    failed_workers = failed_workers + 1
+                val failed_modules = hir_shard_recovery_failure_count(queue_dir)
+                val blocked = hir_shard_recovery_blocked(queue_dir)
+                val blocked_reason = if blocked: hir_shard_recovery_blocked_reason_v1(queue_dir) else: ""
+                val code = if blocked: 1 else: hir_shard_aggregate_exit(failed_workers, failed_modules)
+                return LedgerShardRunV1(
+                    code: code,
+                    failed_modules: failed_modules,
+                    total_claims: claims_total,
+                    blocked_reason: blocked_reason,
+                    all_stopped: all_stopped,
+                    refused_before_spawn: false,
+                    worker_termination: ""
+                )
+            val no_inv_blocked = if queue_dir != "" and hir_shard_recovery_blocked(queue_dir):
+                hir_shard_recovery_blocked_reason_v1(queue_dir)
+            else:
+                ""
+            LedgerShardRunV1(
+                code: 1,
+                failed_modules: done_pool.failed_tasks_total,
+                total_claims: 0,
+                blocked_reason: no_inv_blocked,
+                all_stopped: all_stopped,
+                refused_before_spawn: false,
+                worker_termination: ""
+            )
+        case Err(msg):
+            LedgerShardRunV1(
+                code: 1,
+                failed_modules: 1,
+                total_claims: 0,
+                blocked_reason: msg,
+                all_stopped: true,
+                refused_before_spawn: false,
+                worker_termination: msg
+            )
+
 # Returns (outcome, ledger): outcome is native_mir_shard_outcome_v1's
 # "link" (ledger = the sealed directory), "fail" or "fallback" (ledger "").
 fn run_mir_shards(args: [text], parallel: i64, simple_bin: text, timeout_ms: i64) -> (text, text):
@@ -2366,12 +2581,27 @@ fn run_mir_shards(args: [text], parallel: i64, simple_bin: text, timeout_ms: i64
     # forks N copy-on-write MIR children after HIR lowering
     # (compiler/80.driver/driver_build/native_mir_fork_v1.spl). K roots would
     # each fork N children and each hold a full HIR+MIR heap.
+    # On Windows or when fork_shared_heap_v1 returns -3, fall back cleanly to
+    # WinPersistentPool (multi-worker persistent mapped-slab pool).
     val fork_workers = native_mir_fork_workers_of_v1(env_get("SIMPLE_MIR_FORK_WORKERS") ?? "")
-    val (count, run_parallel) = native_build_mir_fork_root_plan_v1(
-        native_build_mir_shard_count(parallel), parallel, fork_workers)
-    if fork_workers > 0:
+    val persistent_shm_env = env_get(WIN_SHM_PERSISTENT_ENV_V1) ?? ""
+    val is_win = host_is_windows_host()
+    val fork_probe = if is_win:
+        WIN_SHM_FORK_UNSUPPORTED_CODE_V1
+    elif fork_workers > 0:
+        if native_mir_fork_probe_supported_v1(native_mir_fork_last_refusal_code_v1()): 0 else: native_mir_fork_last_refusal_code_v1()
+    else:
+        0
+    val shm_mode = native_build_shm_pool_mode_v1(
+        fork_workers, parallel, is_win, fork_probe, persistent_shm_env)
+    val effective_fork_workers = if shm_mode == WinShmPoolBackendModeV1.PosixForkCow: fork_workers else: 0
+    val (count, run_parallel) = native_build_mir_shard_plan_with_shm_v1(
+        native_build_mir_shard_count(parallel), parallel, fork_workers, shm_mode)
+    if shm_mode == WinShmPoolBackendModeV1.PosixForkCow:
         print "[mir-shard] fork_workers={fork_workers} (experimental): one root worker"
-    val (resume_code, spawn_limit) = run_mir_shards_resume_v1(args, queue_dir, count, fork_workers)
+    elif shm_mode == WinShmPoolBackendModeV1.WinPersistentPool:
+        print "[mir-shard] mode={win_shm_pool_mode_name_v1(shm_mode)} workers={run_parallel} fork_probe={fork_probe}"
+    val (resume_code, spawn_limit) = run_mir_shards_resume_v1(args, queue_dir, count, effective_fork_workers)
     if resume_code == "fail":
         return ("fail", "")
     if resume_code == "link":
@@ -2383,6 +2613,7 @@ fn run_mir_shards(args: [text], parallel: i64, simple_bin: text, timeout_ms: i64
     if not env_set("SIMPLE_MIR_SHARD_EXPORT_DIR", export_dir):
         if export_dir != "":
             val _rm_export = dir_remove_all(export_dir)
+        native_build_env_restore_v1("SIMPLE_MIR_SHARD_EXPORT_DIR", old_export_dir)
         eprint "[mir-shard] export directory environment could not be installed"
         return ("fail", "")
     # Export the LIVE owner count to the shard workers, as the per-file
@@ -2395,9 +2626,23 @@ fn run_mir_shards(args: [text], parallel: i64, simple_bin: text, timeout_ms: i64
     val old_live_owners = native_build_env_saved_v1("SIMPLE_NATIVE_FILE_WORKERS")
     val live_owners = if run_parallel > 0: run_parallel else: count
     env_set("SIMPLE_NATIVE_FILE_WORKERS", "{live_owners}")
-    val run = run_ledger_shards("mir-shard", "--mir-shard", "SIMPLE_MIR_SHARD_QUEUE",
-        "SIMPLE_MIR_SHARD_OWNER", base, queue_dir, args, count, run_parallel,
-        simple_bin, timeout_ms, spawn_limit)
+    var run = if native_build_persistent_shm_dispatch_active_v1(shm_mode, persistent_shm_env):
+        native_build_persistent_shm_pool_run_v1(
+            simple_bin, base, queue_dir, export_dir, env_get("SIMPLE_IR_SHM_DIR") ?? "", count, run_parallel, fork_probe, timeout_ms)
+    else:
+        run_ledger_shards("mir-shard", "--mir-shard", "SIMPLE_MIR_SHARD_QUEUE",
+            "SIMPLE_MIR_SHARD_OWNER", base, queue_dir, args, count, run_parallel,
+            simple_bin, timeout_ms, spawn_limit)
+    if shm_mode == WinShmPoolBackendModeV1.PosixForkCow and persistent_shm_env.trim() != "0":
+        val refusal_code = native_mir_fork_queue_refusal_code_v1(queue_dir)
+        if refusal_code == WIN_SHM_FORK_UNSUPPORTED_CODE_V1 and
+                win_shm_handle_fork_result_v1(refusal_code, is_win, true) == WinShmForkFallbackActionV1.FallbackToWinPersistentPool:
+            val fb_count = native_build_mir_shard_count(parallel)
+            val fb_owners = if parallel > 0: parallel else: fb_count
+            env_set("SIMPLE_NATIVE_FILE_WORKERS", "{fb_owners}")
+            print "[mir-shard] fork_shared_heap_v1 returned -3; falling back to win-persistent-pool workers={fb_owners}"
+            run = native_build_persistent_shm_pool_run_v1(
+                simple_bin, base, queue_dir, export_dir, env_get("SIMPLE_IR_SHM_DIR") ?? "", fb_count, parallel, refusal_code, timeout_ms)
     native_build_env_restore_v1("SIMPLE_NATIVE_FILE_WORKERS", old_live_owners)
     native_build_env_restore_v1("SIMPLE_MIR_SHARD_EXPORT_DIR", old_export_dir)
     if export_dir != "" and run.all_stopped and (env_get("SIMPLE_KEEP_SHARD_LEDGERS") ?? "") != "1":
@@ -2523,7 +2768,10 @@ pub fn native_build_focused_capsule_shards_v1(base: [text], args: [text], allow_
             capsule_closure_files, capsule_small_closure_max)
     if parse_count > 1 and (not allow_mir or not native_bootstrap_stage3_per_file_selected_v1(env_get_nullable(NATIVE_FILE_WORKERS_ENV_V1) ?? NATIVE_PER_FILE_PIPELINE_DEFAULT_V1, env_get(NATIVE_BOOTSTRAP_WHOLE_PROGRAM_ENV_V1) ?? "") or (env_get("SIMPLE_MIR_SHARDING") ?? "") == "0" or (env_get("SIMPLE_PARSE_SHARDING") ?? "") == "1"):
         print "[capsule-shard] parse shards={parse_count}"
-        run_parse_shards_with_base(base, parse_count, simple_bin, timeout_ms)
+        var parse_base = ["run", "src/app/cli/parse_shard_main.spl"]
+        for i in 2..base.len():
+            parse_base = parse_base.push(base[i])
+        run_parse_shards_with_base(parse_base, parse_count, simple_bin, timeout_ms)
     # The DEFAULT per-file worker pool (explicit SIMPLE_FILE_WORKERS=0 opts out)
     # replaces the HIR pass + MIR pass below with one claim-loop pool. A refused
     # pool returns "fail" (error on stderr); it never continues to the two-pass path.
@@ -2612,19 +2860,56 @@ pub fn native_build_focused_capsule_shards_v1(base: [text], args: [text], allow_
             val mir_queue = shard_ledger_queue_dir(args, "mir-queue", "mir-shard")
             if mir_queue != "":
                 # SIMPLE_MIR_FORK_WORKERS=N applies here as on the classic
-                # route (run_mir_shards): one root worker, which forks.
+                # route (run_mir_shards): one root worker, which forks,
+                # falling back cleanly to WinPersistentPool when fork_shared_heap_v1 returns -3.
                 val capsule_fork_workers = native_mir_fork_workers_of_v1(env_get("SIMPLE_MIR_FORK_WORKERS") ?? "")
-                val (capsule_count, capsule_parallel) = native_build_mir_fork_root_plan_v1(
-                    native_build_mir_shard_count(pool_parallel), pool_parallel, capsule_fork_workers)
-                if capsule_fork_workers > 0:
+                val capsule_persistent_env = env_get(WIN_SHM_PERSISTENT_ENV_V1) ?? ""
+                val capsule_is_win = host_is_windows_host()
+                val capsule_fork_probe = if capsule_is_win:
+                    WIN_SHM_FORK_UNSUPPORTED_CODE_V1
+                elif capsule_fork_workers > 0:
+                    if native_mir_fork_probe_supported_v1(native_mir_fork_last_refusal_code_v1()): 0 else: native_mir_fork_last_refusal_code_v1()
+                else:
+                    0
+                val capsule_shm_mode = native_build_shm_pool_mode_v1(
+                    capsule_fork_workers, pool_parallel, capsule_is_win, capsule_fork_probe, capsule_persistent_env)
+                val (capsule_count, capsule_parallel) = native_build_mir_shard_plan_with_shm_v1(
+                    native_build_mir_shard_count(pool_parallel), pool_parallel, capsule_fork_workers, capsule_shm_mode)
+                if capsule_shm_mode == WinShmPoolBackendModeV1.PosixForkCow:
                     print "[capsule-shard] fork_workers={capsule_fork_workers} (experimental): one root worker"
+                elif capsule_shm_mode == WinShmPoolBackendModeV1.WinPersistentPool:
+                    print "[capsule-shard] mode={win_shm_pool_mode_name_v1(capsule_shm_mode)} workers={capsule_parallel} fork_probe={capsule_fork_probe}"
                 print "[capsule-shard] mir shards={capsule_count} parallel={capsule_parallel} ledger={mir_queue}"
                 val old_capsule_live_owners = native_build_env_saved_v1("SIMPLE_NATIVE_FILE_WORKERS")
                 val capsule_live_owners = if capsule_parallel > 0: capsule_parallel else: capsule_count
                 env_set("SIMPLE_NATIVE_FILE_WORKERS", "{capsule_live_owners}")
-                val mir_run = run_ledger_shards("mir-shard", "--mir-shard", "SIMPLE_MIR_SHARD_QUEUE",
-                    "SIMPLE_MIR_SHARD_OWNER", base, mir_queue, args, capsule_count, capsule_parallel,
-                    simple_bin, timeout_ms)
+                val capsule_slab_root = env_get("SIMPLE_IR_SHM_DIR") ?? ""
+                val capsule_export_dir = env_get("SIMPLE_MIR_SHARD_EXPORT_DIR") ?? ""
+                val capsule_worker_base = native_build_worker_base_v1(base)
+                var mir_run = if native_build_persistent_shm_dispatch_active_v1(capsule_shm_mode, capsule_persistent_env):
+                    val old_cap_worker = native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_WORKER")
+                    env_set("SIMPLE_NATIVE_BUILD_WORKER", "1")
+                    val p_run = native_build_persistent_shm_pool_run_v1(
+                        simple_bin, capsule_worker_base, mir_queue, capsule_export_dir, capsule_slab_root, capsule_count, capsule_parallel, capsule_fork_probe, timeout_ms)
+                    native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_WORKER", old_cap_worker)
+                    p_run
+                else:
+                    run_ledger_shards("mir-shard", "--mir-shard", "SIMPLE_MIR_SHARD_QUEUE",
+                        "SIMPLE_MIR_SHARD_OWNER", base, mir_queue, args, capsule_count, capsule_parallel,
+                        simple_bin, timeout_ms)
+                if capsule_shm_mode == WinShmPoolBackendModeV1.PosixForkCow and capsule_persistent_env.trim() != "0":
+                    val cap_refusal = native_mir_fork_queue_refusal_code_v1(mir_queue)
+                    if cap_refusal == WIN_SHM_FORK_UNSUPPORTED_CODE_V1 and
+                            win_shm_handle_fork_result_v1(cap_refusal, capsule_is_win, true) == WinShmForkFallbackActionV1.FallbackToWinPersistentPool:
+                        val fb_cap_count = native_build_mir_shard_count(pool_parallel)
+                        val fb_cap_owners = if pool_parallel > 0: pool_parallel else: fb_cap_count
+                        env_set("SIMPLE_NATIVE_FILE_WORKERS", "{fb_cap_owners}")
+                        print "[capsule-shard] fork_shared_heap_v1 returned -3; falling back to win-persistent-pool workers={fb_cap_owners}"
+                        val old_cap_worker2 = native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_WORKER")
+                        env_set("SIMPLE_NATIVE_BUILD_WORKER", "1")
+                        mir_run = native_build_persistent_shm_pool_run_v1(
+                            simple_bin, capsule_worker_base, mir_queue, capsule_export_dir, capsule_slab_root, fb_cap_count, pool_parallel, cap_refusal, timeout_ms)
+                        native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_WORKER", old_cap_worker2)
                 native_build_env_restore_v1("SIMPLE_NATIVE_FILE_WORKERS", old_capsule_live_owners)
                 val ledger_outcome = native_build_mir_outcome_after_hir_failures_v1(
                     native_mir_shard_outcome_after_hir_errors_v1(
@@ -3266,6 +3551,16 @@ pub fn native_build_child_bind_parent_v1() -> bool:
 # child, then lowers + emits objects through a MIR child once the HIR ledger is
 # complete (whole-program HIR gate -- see native_file_worker_v1.spl). Exit 0 only
 # when every child succeeded and the MIR ledger has no unclaimed row.
+@allow(primitive_api)  # internal process exit status contract
+pub fn native_build_file_worker_admitted_entry_v1(payload: [text]) -> i64:
+    if (env_get("SIMPLE_NATIVE_BUILD_WORKER") ?? "") != "1" or not native_file_worker_final_role_v1(payload):
+        eprint "[file-worker] invalid admitted role"
+        return 1
+    var base = ["run", "src/app/cli/native_build_worker.spl"]
+    for arg in payload:
+        base = base.push(arg)
+    run_native_file_worker_v1(base)
+
 pub fn run_native_file_worker_v1(args: [text]) -> i64:
     val spec = native_file_worker_spec_from_args_v1(args)
     val owner = env_get(NATIVE_FILE_WORKER_OWNER_ENV_V1) ?? spec
@@ -3783,17 +4078,13 @@ fn _run_native_build_worker_request_v1(
             native_build_admission_hint_eprint_v1(args, scv_root)
             log_build_trace("coordinator:admission:refused reason=source-inventory-scope-unsupported (entry and --source dirs must live under root)")
             return 1
-        val cold_init = (env_get("SIMPLE_SCV_INVENTORY_COLD_INIT") ?? "") == "1"
-        val authority = compiler_source_authority_acquire_v1(scv_root,
-            compile_source_inventory_checkout_cache_root_v1(scv_root), source_roots, cold_init)
-        if not authority.valid:
-            eprint "SCV-E-ADMISSION: " + authority.reason
-            native_build_admission_hint_eprint_v1(args, scv_root)
-            log_build_trace("coordinator:admission:refused reason={authority.reason}")
-            return 1
-        if not compiler_source_authority_publish_v1(authority):
-            eprint "SCV-E-ADMISSION: snapshot-authority-env-publish-failed"
-            return 1
+        val authority = match compiler_entrypoint_admit_source_authority_v1(source_roots):
+            case Ok(value): value
+            case Err(reason):
+                eprint "SCV-E-ADMISSION: " + reason
+                native_build_admission_hint_eprint_v1(args, scv_root)
+                log_build_trace("coordinator:admission:refused reason={reason}")
+                return 1
         coordinator_authority = Some(authority)
     native_build_coordinator_span_end_v1("source_admission", source_admission_start_ms)
     if phase_tracker.is_some() and res_span_id >= 0:
@@ -3952,7 +4243,7 @@ fn _run_native_build_worker_request_v1(
                 env_get(NATIVE_BOOTSTRAP_WHOLE_PROGRAM_ENV_V1) ?? "",
                 env_get_nullable(NATIVE_FILE_WORKERS_ENV_V1) ?? NATIVE_PER_FILE_PIPELINE_DEFAULT_V1,
                 env_get("SIMPLE_MIR_SHARDING") ?? "")):
-        val unified_result = native_build_focused_capsule_shards_v1(forwarded_args, args, true)
+        val unified_result = native_build_focused_capsule_shards_v1(worker_args, args, true)
         if unified_result == "fail":
             native_build_env_restore_v1("SIMPLE_MIR_SHARD_LINK", old_mir_link)
             native_build_env_restore_v1("SIMPLE_MIR_SHARD_EXPORT_DIR", old_mir_export_dir)
@@ -4639,6 +4930,7 @@ pub fn native_build_coordinator_prepublish_closure_v1(worker_args: [text]) -> bo
             false
 
 # Return whether the current worker inherited a published parse closure.
+# reason: boolean predicate inspects worker parse-closure reuse env vars
 @allow(primitive_api)
 pub fn native_build_shard_worker_closure_reused_v1() -> bool:
     (env_get(NATIVE_BUILD_PARSE_CLOSURE_CONSUMER_ENV_V1) ?? "") == "1" and
@@ -4646,6 +4938,7 @@ pub fn native_build_shard_worker_closure_reused_v1() -> bool:
         (env_get("SIMPLE_PARSE_CLOSURE_REQUEST_DIGEST") ?? "") != ""
 
 # Ensure coordinator prepublishes entry closure before focused shard fan-out.
+# reason: boolean result indicates parse closure publication succeeded
 @allow(primitive_api)
 pub fn native_build_closure_ensure_published_for_shards_v1(args: [text]) -> bool:
     val shard_child = native_build_shard_child_env_v1(

@@ -1,6 +1,6 @@
 # Interpreter: `dict[key] = v` inside an `it` block does not persist into a module-level `Dict`
 
-**Status:** OPEN
+**Status:** WAIT-VERIFY (2026-12-08) — Rust seed fix landed in `node_exec.rs` / `place.rs` (`cargo test` 30/30 + 16/16 PASS); waiting on Rust seed rebuild to pass on deployed interpreter
 **Filed:** 2026-10-25 (found while landing BSM P5, PR #4804)
 **Severity:** P3 — silent wrong result in test code; a helper-function workaround exists.
 **Binary:** deployed `bin/simple` = Rust seed (seed WARNING banner), Windows 11.
@@ -98,3 +98,18 @@ Workaround (`_set_rc` helper) remains in `global_dataset_spec.spl`.
   - `test/01_unit/lib/mem/global_dataset_spec.spl` (`_set_rc` helper workaround) -> `10 total, 10 passed, 0 failed`.
   - Inline 5-line reproducer (`_it_dict["k"] = 2` and `_it_arr[1] = 7` directly in `it` block) -> `2 total, 0 passed, 2 failed`.
 - Root cause remains in `src/compiler_rust/compiler/src/interpreter/node_exec.rs` (`!env.is_local(container_name)` at line 2232); blocked on Rust seed rebuild. Status stays `open`.
+
+## Update 2026-12-08 (FIX-P3-HIR-SPECS, `work/goal-fix-p3-hir-specs-20261208`, ARM64 Linux)
+
+- **Root cause & Rust seed fix:**
+  - `src/compiler_rust/compiler/src/interpreter/node_exec.rs`: `try_assign_module_global_index` and the generic `is_module_global` publish branch previously updated only flat `MODULE_GLOBALS`, leaving `MODULE_GLOBALS_BY_OWNER["<entry>"]` (read by entry-script helper functions) stale. Both paths now sync the owning global store (`CURRENT_EXEC_MODULE` or `<entry>`) and refresh the active env scope when present (`set_owned_global` / `sync_flat_global` + `refresh_scope`).
+  - `src/compiler_rust/compiler/src/interpreter/place.rs`: `sync_module_global` now delegates the flat/entry store sync to `super::interpreter_helpers::sync_flat_global`.
+- **Tests added & verified:**
+  - Rust unit test `interpreter::node_exec::module_global_index_assignment_tests::it_block_dict_and_array_index_assign_syncs_entry_owned_store` added in `node_exec.rs`.
+  - `cargo test --manifest-path src/compiler_rust/Cargo.toml -p simple-compiler --lib interpreter::node_exec::` -> `30 passed; 0 failed`.
+  - `cargo test --manifest-path src/compiler_rust/Cargo.toml -p simple-compiler --lib interpreter::place::` -> `16 passed; 0 failed`.
+  - Added SSpec prevention/reproducer spec `test/01_unit/interpreter/it_block_dict_index_assign_persists_spec.spl`.
+- **Deployed un-rebuilt interpreter check (`wait-verify`):**
+  - `SIMPLE_LIB=/home/yoon/dev/simple-wt-goal-bugs-5/src SIMPLE_BIN=/home/yoon/dev/simple/bin/local/simple timeout 50 /home/yoon/dev/simple/bin/local/simple test test/01_unit/interpreter/it_block_dict_index_assign_persists_spec.spl --mode=interpreter` -> `Outcome=ERROR executed=3 passed=0 failed=3` (expected against pre-rebuild `bin/local/simple`).
+  - `test/01_unit/lib/mem/global_dataset_spec.spl --mode=interpreter` -> `10 total, 10 passed, 0 failed`.
+- Status moved to `wait-verify` until the Rust seed binary is rebuilt and `it_block_dict_index_assign_persists_spec.spl` passes on the deployed interpreter.

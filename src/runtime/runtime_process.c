@@ -3115,8 +3115,10 @@ SplArray* rt_process_run_bounded(const char* cmd, uint64_t cmd_len, SplArray* ar
     return posix_process_run_capture(cmd, cmd_len, args, timeout_ms, max_output_bytes, 0);
 }
 
-__attribute__((weak)) int64_t rt_process_run_bounded_bytes(const char* cmd, uint64_t cmd_len, SplArray* args,
-                                                         int64_t timeout_ms, int64_t max_output_bytes) {
+/* SPL_RUST_PEER_WEAK (runtime.h): strong beside the Rust archive, whose copy
+ * reads `args` (a C SplArray) as a RuntimeValue and returns a Rust array. */
+SPL_RUST_PEER_WEAK int64_t rt_process_run_bounded_bytes(const char* cmd, uint64_t cmd_len, SplArray* args,
+                                                       int64_t timeout_ms, int64_t max_output_bytes) {
     return (int64_t)(uintptr_t)posix_process_run_capture(cmd, cmd_len, args, timeout_ms, max_output_bytes, 1);
 }
 

@@ -65,6 +65,8 @@ pub use interpreter_state::{
 pub(crate) use interpreter_state::{
     ACTOR_INBOX, ACTOR_OUTBOX, ACTOR_SPAWNER, AOP_CONFIG, BASE_UNIT_DIMENSIONS, BDD_REGISTRY_CONTEXTS,
     BDD_REGISTRY_GROUPS, BDD_REGISTRY_SHARED, BITFIELDS, BLANKET_IMPL_METHODS, BLOCK_SCOPED_ENUMS,
+    BlockEnumScopeGuard, enter_block_enum_scope, in_local_block_scope, insert_block_global_enum,
+    insert_block_scoped_enum,
     COMPOUND_UNIT_DIMENSIONS, CONST_NAMES, CONTEXT_OBJECT, CONTEXT_VAR_NAME, CURRENT_FILE, DI_CONFIG, DI_SINGLETONS,
     EXECUTION_MODE, EXTERN_FUNCTIONS, GENERATOR_YIELDS, GLOBAL_ENUMS, GLOBAL_IMPL_METHODS, IMMUTABLE_VARS,
     IN_IMMUTABLE_FN_METHOD, INTERFACE_BINDINGS, INTERPRETER_ARGS, INTERRUPT_REQUESTED, MACRO_DEFINITION_ORDER,
@@ -115,15 +117,20 @@ pub(crate) mod place;
 mod node_exec;
 pub(crate) use node_exec::{
     coerce_to_declared_field_of, coerce_to_declared_type, coerce_let_value, coerce_to_declared_unsigned, exec_assignment, lazy_assign_target,
-    bind_block_enum_statics, block_enum_frame, block_enum_visible, is_enum_static, BLOCK_ENUMS, block_enum_static, block_enum_static_named, block_enum_masked_named, exec_augmented_assignment, exec_node, fixed_array_zero_element, record_let_declared_width,
+    bind_block_enum_statics, block_enum_def_in_scope, block_enum_frame, block_enum_static_frame, block_enum_static_frame_named,
+    block_enum_uninitialized, block_enum_uninitialized_error, block_enum_uninitialized_named, block_enum_visible,
+    check_pattern_uninitialized_block_enum, exec_block_enum_decl, is_enum_static, BLOCK_ENUMS, block_enum_static,
+    block_enum_static_named, block_enum_masked_named,
+    exec_augmented_assignment, exec_node, fixed_array_zero_element, record_let_declared_width,
     noinit_named_type_default_decl as node_exec_noinit_named_type_default_decl,
 };
 
 // Block execution
 mod block_exec;
 pub(crate) use block_exec::{
-    assert_dirty_names_invariant, capture_node_scope_shadows, exec_block, exec_block_fn, exec_block_fn_with_target,
-    exec_unsafe_block, bind_block_scope_shadows, restore_block_scope_shadows,
+    assert_dirty_names_invariant, capture_block_enum_cell, capture_node_scope_shadows, exec_block, exec_block_fn,
+    exec_block_fn_with_target, exec_unsafe_block, bind_block_scope_shadows, restore_block_enum_state,
+    restore_block_enums_entry, restore_block_scope_shadows, save_block_enum_state,
 };
 
 // Public API

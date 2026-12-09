@@ -838,6 +838,15 @@ impl ExecCore {
         // runs whichever variant is declared first (multivariant misdispatch).
         simple_compiler::pipeline::cfg_strip::strip_inactive_cfg_arch_fns_for_host(&mut ast);
 
+        // Auto-import `Set` for in-memory sources that use `s{...}` / `Set` without an explicit import.
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        simple_compiler::pipeline::module_loader::flatten_auto_set_import_if_needed(
+            &mut ast,
+            &cwd,
+            simple_common::target::TargetArch::host(),
+        )
+        .map_err(|e| format!("auto-import error: {}", e))?;
+
         // Lower to HIR
         let hir_module = hir::lower(&ast).map_err(|e| format!("HIR lowering error: {}", e))?;
 
@@ -1203,7 +1212,8 @@ impl ExecCore {
         use simple_compiler::interpreter::{evaluate_module, set_current_file};
         use simple_compiler::mir::lower_to_mir_jit_with_coverage as lower_to_mir_jit;
         use simple_compiler::pipeline::module_loader::{
-            load_module_with_imports_deferring_unnamed_lazy, load_module_with_imports_reusing_parses,
+            load_module_with_imports_deferring_unnamed_lazy, load_module_with_imports_reloading_lazy,
+            load_module_with_imports_reusing_parses, DeferredLazyKey,
         };
         use std::collections::HashSet;
 
@@ -1259,6 +1269,10 @@ impl ExecCore {
             let _scope = package_symbol_scope();
             load_module_with_imports_reusing_parses(path, &mut HashSet::new(), parsed).map_err(load_error)
         };
+        let reload_selective = |parsed, force_eager: &HashSet<DeferredLazyKey>| {
+            let _scope = package_symbol_scope();
+            load_module_with_imports_reloading_lazy(path, &mut HashSet::new(), parsed, force_eager).map_err(load_error)
+        };
         let prune_enabled = std::env::var("SIMPLE_JIT_AST_PRUNE").map_or(true, |v| v != "0");
         let scope = package_symbol_scope();
         let first = load_module_with_imports_deferring_unnamed_lazy(path, &mut HashSet::new()).map_err(load_error)?;
@@ -1269,92 +1283,65 @@ impl ExecCore {
             .items
             .iter()
             .any(|i| matches!(i, simple_parser::ast::Node::Function(f) if f.name == "main"));
-        // The tree scan runs only when the deferral can stand.
-        let defers = first.defers_any();
-        let scanned = (defers && prune_enabled && has_main).then(|| first.deferred_names());
-        let mut ast = first.module;
-        let mut first_parses = first.parsed;
-        let mut deferred_lazy_names = HashSet::new();
-        match scanned {
-            Some(Ok(names)) => deferred_lazy_names = names,
-            // An effect no name shows. If the reload fails (a deferred module
-            // that does not parse), keep the deferred AST, as an unused
-            // `use lazy` must not fail the run; the guard below still reloads
-            // (and reports the error) if a kept item names a name the scan
-            // read or an import binds.
-            // The reload is all or nothing: when a different deferred module
-            // fails it, the effects the other causes need are lost too, so
-            // name them. A cause in the file that failed is that broken file.
-            Some(Err((names, causes))) => match reload_eagerly(std::mem::take(&mut first_parses)) {
-                Ok(eager) => ast = eager,
-                Err(err) => {
-                    let lost: Vec<&str> =
-                        causes.iter().filter(|(file, _)| !err.contains(file.as_str())).map(|(_, at)| at.as_str()).collect();
-                    if !lost.is_empty() {
-                        eprintln!(
-                            "warning: use lazy: {} need(s) a lazy module loaded at startup, but the eager reload \
-                             failed ({err}); every unused `use lazy` stays deferred and those load-time effects do \
-                             not run",
-                            lost.join(", ")
-                        );
-                    } else if trace {
-                        eprintln!("[rust-jit] use lazy eager reload failed, deferral kept: {err}");
-                    }
-                    deferred_lazy_names = names;
+
+        let mut forced_eager: HashSet<DeferredLazyKey> = HashSet::new();
+        let resolve_scan_eager = |mut load: simple_compiler::pipeline::module_loader::DeferredLazyLoad,
+                                  forced: &mut HashSet<DeferredLazyKey>|
+         -> (
+            simple_parser::ast::Module,
+            HashSet<std::path::PathBuf>,
+            HashSet<String>,
+            Vec<(DeferredLazyKey, HashSet<String>)>,
+        ) {
+            loop {
+                if !load.defers_any() {
+                    return (load.module, load.parsed, HashSet::new(), Vec::new());
                 }
-            },
-            None if defers => ast = reload_eagerly(std::mem::take(&mut first_parses))?,
-            None => {}
-        }
+                let scan = load.scan_deferred_imports();
+                if scan.eager_keys.is_empty() {
+                    return (load.module, load.parsed, scan.deferred_names, scan.tree_names_by_import);
+                }
+                let mut next_forced = forced.clone();
+                next_forced.extend(scan.eager_keys.iter().cloned());
+                match reload_selective(std::mem::take(&mut load.parsed), &next_forced) {
+                    Ok(next) => {
+                        *forced = next_forced;
+                        load = next;
+                    }
+                    Err(err) => {
+                        let lost: Vec<&str> = scan
+                            .causes
+                            .iter()
+                            .filter(|(file, _)| !err.contains(file.as_str()))
+                            .map(|(_, at)| at.as_str())
+                            .collect();
+                        if !lost.is_empty() {
+                            eprintln!(
+                                "warning: use lazy: {} need(s) a lazy module loaded at startup, but the eager reload \
+                                 failed ({err}); every unused `use lazy` stays deferred and those load-time effects do \
+                                 not run",
+                                lost.join(", ")
+                            );
+                        } else if trace {
+                            eprintln!("[rust-jit] use lazy eager reload failed, deferral kept: {err}");
+                        }
+                        return (load.module, load.parsed, scan.all_names, scan.tree_names_by_import);
+                    }
+                }
+            }
+        };
+
+        let defers = first.defers_any();
+        let (mut ast, mut current_parses, mut deferred_lazy_names, mut tree_names_by_import) =
+            if defers && prune_enabled && has_main {
+                resolve_scan_eager(first, &mut forced_eager)
+            } else if defers {
+                (reload_eagerly(first.parsed)?, HashSet::new(), HashSet::new(), Vec::new())
+            } else {
+                (first.module, first.parsed, HashSet::new(), Vec::new())
+            };
         phase.mark("use_lazy_tree_scan");
 
-        // Drop wrong-arch @cfg(<arch>) fn variants: the JIT executes on the
-        // HOST, and codegen's declare_functions is first-wins by source order,
-        // so an unstripped wrong-arch variant declared first would be the one
-        // that runs (bug x64_freestanding_cfg_multivariant_misdispatch).
-        simple_compiler::pipeline::cfg_strip::strip_inactive_cfg_arch_fns_for_host(&mut ast);
-        phase.mark("cfg_strip");
-
-        // Spec files declare their examples at module level and have no `main`.
-        // Synthesize the spec entry (module statements in order, then the
-        // std.spec exit code) so the JIT executes the spec instead of bailing
-        // with `jit-bail:no-main-fn` to the interpreter.
-        // See doc/08_tracking/bug/seed_jit_spec_files_never_jit_2026-11-04.md.
-        // Opt-in until JIT/interpreter spec verdict parity holds: measured
-        // 2026-11-04, 4 of 6 sampled specs that pass on the interpreter fail on
-        // the compiled rt_bdd lane (value-encoding mismatches in
-        // rt_bdd_expect_eq_rv). Default-on would turn those green runs red
-        // for reasons unrelated to the code under test.
-        let spec_entry = spec_entry_requested && synthesize_spec_main(&mut ast.items);
-        if spec_entry {
-            simple_runtime::value::rt_bdd_clear_state();
-            if trace || std::env::var_os("SIMPLE_JIT_TRACE_SPEC_ENTRY").is_some() {
-                eprintln!("[jit-spec-entry] synthesized main for {}", path.display());
-            }
-        }
-
-        // A mainless SCRIPT (module-level statements, no BDD examples) can get
-        // the same treatment: without it every such program runs whole on the
-        // tree-walk interpreter (fib(28): 3.07 s there vs 0.19 s here).
-        // Default-on (owner decision 2026-12-04): `SIMPLE_JIT_SCRIPT_ENTRY=0`
-        // (or `false`/`off`) opts out and runs the script on the interpreter.
-        // The JIT error-path divergences that blocked this are fixed; see
-        // doc/08_tracking/bug/jit_error_paths_diverge_from_interpreter_2026-12-03.md
-        // and doc/03_plan/compiler/jit/script_entry_jit_admission_2026-12-03.md.
-        // A JIT compile error below still falls back to the interpreter,
-        // which reloads the module from disk.
-        let script_entry = !spec_entry
-            && script_entry_enabled(std::env::var_os("SIMPLE_JIT_SCRIPT_ENTRY").as_deref())
-            && synthesize_script_main(&mut ast.items);
-        if script_entry && trace {
-            eprintln!("[jit-script-entry] synthesized main for {}", path.display());
-        }
-
-        // HIR lowering has no list/dict comprehension form: under the lenient
-        // lowering used below it becomes `nil` (`[x*2 for x in xs].len()` prints
-        // -1). Only the interpreter evaluates comprehensions, so drop the whole
-        // module to it rather than miscompile.
-        // See doc/08_tracking/bug/seed_run_comprehension_empty_hybrid_splice_2026-11-04.md.
         let comprehension_error = |ast: &simple_parser::ast::Module| {
             simple_compiler::compilability::analyze_module(
                 &ast.items,
@@ -1374,11 +1361,62 @@ impl ExecCore {
                 )
             })
         };
-        let comprehension_fn = comprehension_error(&ast);
+
+        let prepare_ast = |ast: &mut simple_parser::ast::Module| -> Result<(bool, bool), String> {
+            // Drop wrong-arch @cfg(<arch>) fn variants: the JIT executes on the
+            // HOST, and codegen's declare_functions is first-wins by source order,
+            // so an unstripped wrong-arch variant declared first would be the one
+            // that runs (bug x64_freestanding_cfg_multivariant_misdispatch).
+            simple_compiler::pipeline::cfg_strip::strip_inactive_cfg_arch_fns_for_host(ast);
+
+            // Spec files declare their examples at module level and have no `main`.
+            // Synthesize the spec entry (module statements in order, then the
+            // std.spec exit code) so the JIT executes the spec instead of bailing
+            // with `jit-bail:no-main-fn` to the interpreter.
+            // See doc/08_tracking/bug/seed_jit_spec_files_never_jit_2026-11-04.md.
+            // Opt-in until JIT/interpreter spec verdict parity holds: measured
+            // 2026-11-04, 4 of 6 sampled specs that pass on the interpreter fail on
+            // the compiled rt_bdd lane (value-encoding mismatches in
+            // rt_bdd_expect_eq_rv). Default-on would turn those green runs red
+            // for reasons unrelated to the code under test.
+            let spec_entry = spec_entry_requested && synthesize_spec_main(&mut ast.items);
+            if spec_entry {
+                simple_runtime::value::rt_bdd_clear_state();
+                if trace || std::env::var_os("SIMPLE_JIT_TRACE_SPEC_ENTRY").is_some() {
+                    eprintln!("[jit-spec-entry] synthesized main for {}", path.display());
+                }
+            }
+
+            // A mainless SCRIPT (module-level statements, no BDD examples) can get
+            // the same treatment: without it every such program runs whole on the
+            // tree-walk interpreter (fib(28): 3.07 s there vs 0.19 s here).
+            // Default-on (owner decision 2026-12-04): `SIMPLE_JIT_SCRIPT_ENTRY=0`
+            // (or `false`/`off`) opts out and runs the script on the interpreter.
+            // The JIT error-path divergences that blocked this are fixed; see
+            // doc/08_tracking/bug/jit_error_paths_diverge_from_interpreter_2026-12-03.md
+            // and doc/03_plan/compiler/jit/script_entry_jit_admission_2026-12-03.md.
+            // A JIT compile error below still falls back to the interpreter,
+            // which reloads the module from disk.
+            let script_entry = !spec_entry
+                && script_entry_enabled(std::env::var_os("SIMPLE_JIT_SCRIPT_ENTRY").as_deref())
+                && synthesize_script_main(&mut ast.items);
+            if script_entry && trace {
+                eprintln!("[jit-script-entry] synthesized main for {}", path.display());
+            }
+
+            // HIR lowering has no list/dict comprehension form: under the lenient
+            // lowering used below it becomes `nil` (`[x*2 for x in xs].len()` prints
+            // -1). Only the interpreter evaluates comprehensions, so drop the whole
+            // module to it rather than miscompile.
+            // See doc/08_tracking/bug/seed_run_comprehension_empty_hybrid_splice_2026-11-04.md.
+            if let Some(err) = comprehension_error(ast) {
+                return Err(err);
+            }
+            Ok((spec_entry, script_entry))
+        };
+
+        let (mut spec_entry, mut script_entry) = prepare_ast(&mut ast)?;
         phase.mark("compilability");
-        if let Some(err) = comprehension_fn {
-            return Err(err);
-        }
 
         // Drop imported functions nothing reachable can name BEFORE HIR/MIR
         // lowering (wrapper: 1,283 lowered vs 174 reachable). Runs after the
@@ -1389,35 +1427,65 @@ impl ExecCore {
         // are safe). Methods are pruned by bare name (see mir/ast_reachability.rs). HIR/MIR errors in pruned dead code no longer force the
         // interpreter fallback.
         if prune_enabled {
-            let pruned = simple_compiler::mir::retain_reachable_ast_functions_naming(
-                &mut ast.items,
-                path,
-                &deferred_lazy_names,
-            );
-            if deferred_lazy_names.is_empty() {
-                if let (Some(((before, after), _)), true) = (pruned, trace) {
-                    eprintln!("[rust-jit] ast-reachability items={before} kept={after}");
+            loop {
+                if deferred_lazy_names.is_empty() {
+                    if let (Some((before, after)), true) = (
+                        simple_compiler::mir::retain_reachable_ast_functions(&mut ast.items, path),
+                        trace,
+                    ) {
+                        let tag = if forced_eager.is_empty() {
+                            ""
+                        } else {
+                            " (use lazy reloaded)"
+                        };
+                        eprintln!("[rust-jit] ast-reachability items={before} kept={after}{tag}");
+                    }
+                    break;
                 }
-            } else if let Some(((before, after), false)) = pruned {
-                // No kept item names a deferred `use lazy`: drop the entry's
-                // bare statements so HIR pass 0.5b does not parse their targets.
-                ast.items
-                    .retain(|item| !matches!(item, simple_parser::ast::Node::UseStmt(u) if u.is_lazy));
-                if trace {
-                    eprintln!("[rust-jit] ast-reachability items={before} kept={after} (use lazy deferred)");
-                }
-            } else {
-                // A kept item names a deferred `use lazy`: load as before.
-                ast = reload_eagerly(std::mem::take(&mut first_parses))?;
-                simple_compiler::pipeline::cfg_strip::strip_inactive_cfg_arch_fns_for_host(&mut ast);
-                if let Some(err) = comprehension_error(&ast) {
-                    return Err(err);
-                }
-                if let Some((before, after)) = simple_compiler::mir::retain_reachable_ast_functions(&mut ast.items, path) {
+                let Some(((before, after), matched)) = simple_compiler::mir::retain_reachable_ast_functions_matching(
+                    &mut ast.items,
+                    path,
+                    &deferred_lazy_names,
+                ) else {
+                    break;
+                };
+                if matched.is_empty() {
+                    // No kept item names any remaining deferred `use lazy`: drop
+                    // the entry's bare statements so HIR pass 0.5b does not parse
+                    // their targets.
+                    ast.items
+                        .retain(|item| !matches!(item, simple_parser::ast::Node::UseStmt(u) if u.is_lazy));
                     if trace {
-                        eprintln!("[rust-jit] ast-reachability items={before} kept={after} (use lazy reloaded)");
+                        eprintln!("[rust-jit] ast-reachability items={before} kept={after} (use lazy deferred)");
+                    }
+                    break;
+                }
+                let needed_keys: Vec<DeferredLazyKey> = tree_names_by_import
+                    .iter()
+                    .filter(|(_, names)| matched.iter().any(|name| names.contains(name)))
+                    .map(|(key, _)| key.clone())
+                    .collect();
+                let mut added_any = false;
+                for key in needed_keys {
+                    if forced_eager.insert(key) {
+                        added_any = true;
                     }
                 }
+                if !added_any {
+                    ast = reload_eagerly(std::mem::take(&mut current_parses))?;
+                    (spec_entry, script_entry) = prepare_ast(&mut ast)?;
+                    deferred_lazy_names.clear();
+                    tree_names_by_import.clear();
+                    continue;
+                }
+                let reloaded = reload_selective(std::mem::take(&mut current_parses), &forced_eager)?;
+                let (next_ast, next_parses, next_names, next_by_import) =
+                    resolve_scan_eager(reloaded, &mut forced_eager);
+                ast = next_ast;
+                current_parses = next_parses;
+                deferred_lazy_names = next_names;
+                tree_names_by_import = next_by_import;
+                (spec_entry, script_entry) = prepare_ast(&mut ast)?;
             }
         }
         // Block-local enums (with or without static methods) are lexical to

@@ -10,7 +10,7 @@ use std.editor.services.md_diagnostics.*
 use std.editor.services.md_diagnostics.{md_diagnose}
 use std.editor.services.file_watcher.*
 use std.editor.services.command_palette.*
-use std.editor.services.diagnostics.{diagnostics_store_with_publish}
+use std.editor.services.diagnostics.{diagnostics_store_with_publish, ProblemNavState, problem_nav_new}
 use std.editor.services.debug_session_registry.{
     editor_debug_first_session, editor_debug_session_id,
     editor_debug_launch_config_debug_type, editor_debug_launch_config_name,
@@ -66,7 +66,7 @@ use app.editor.ide_a2ui_shell_render.{ide_a2ui_poll_watcher_into_status}
 use std.io_runtime.{file_exists, time_now_monotonic_ms}
 extern fn rt_file_read_text(path: text) -> text?
 use std.io_runtime.{read_file_text}
-use std.io_runtime.{file_write_exact}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write_existing_parent}
 @unsafe(reason: "Editor Controller; contract: the result array, empty when the operation failed", capabilities: [ffi])
 extern fn rt_file_read_bytes(path: text) -> [u8]?
 use std.io_runtime.{file_write_bytes}
@@ -90,6 +90,7 @@ class EditorController:
     extension_host: ExtensionHost
     diagnostic_store: DiagnosticStore
     diagnostics_panel: DiagnosticsPanel
+    problem_nav: ProblemNavState
     diagnostics_view_mode: text
     diagnostics_view_payload: text
     file_watcher: FileWatcher
@@ -166,6 +167,7 @@ impl EditorController:
             extension_host: host,
             diagnostic_store: DiagnosticStore.new(),
             diagnostics_panel: diagnostics_panel_new(),
+            problem_nav: problem_nav_new([]),
             diagnostics_view_mode: "all",
             diagnostics_view_payload: "",
             file_watcher: FileWatcher.new(),
@@ -249,6 +251,8 @@ impl EditorController:
             return me._request_completion_action()
         if key_text.len() == 1 and key_text.char_at(0) == "K":
             return me._request_hover_action()
+        if key_text == "F8":
+            return ctrl_next_problem(me)
         if key_text.len() == 3 and key_text.starts_with("F12"):
             return me._request_definition_action()
         if key_text.len() == 15 and key_text.starts_with("Shift+Alt+Right"):
@@ -387,6 +391,8 @@ impl EditorController:
     me _execute_palette_command(command_name: text, command_payload: text) -> EditorAction:
         if command_name == "markdown.toggle_bold":
             return me._markdown_toggle_bold()
+        if command_name == "next-problem":
+            return ctrl_next_problem(me)
         if command_name == "problems":
             return me._show_diagnostics_panel()
         if command_name == "diagnostics-filter":
@@ -610,7 +616,7 @@ impl EditorController:
         val config = md_wiki_daily_note_config_with_title(folder, title_format, _editor_payload_part(payload, 4), template_body)
         val path = md_wiki_daily_note_path(config, date)
         val content = md_wiki_daily_note_content(config, date)
-        if not file_write_exact(path, content):
+        if not file_atomic_write_existing_parent(path, content):
             me.status_msg = "failed to create daily note"
             return EditorAction(redraw: true, quit: false, status_msg: me.status_msg)
         var session_daily = me.session
@@ -654,7 +660,7 @@ impl EditorController:
             existing = target_text
         # absent: a target that does not exist yet starts empty
         val sep = if existing == "" or existing.ends_with("\n") then "" else: "\n"
-        if not file_write_exact(target_path, existing + sep + rendered):
+        if not file_atomic_write_existing_parent(target_path, existing + sep + rendered):
             me.status_msg = "failed to insert template"
             return EditorAction(redraw: true, quit: false, status_msg: me.status_msg)
         me.status_msg = "inserted template: " + template_path
@@ -1623,7 +1629,7 @@ impl EditorController:
             val existing = existing_opt.unwrap()
             val next = md_tasks_set_checked(existing, checked)
             if next != existing:
-                if file_write_exact(file, next):
+                if file_atomic_write_existing_parent(file, next):
                     changed_count = changed_count + 1
                     me._refresh_open_document_from_disk_batch(file, next)
         val index = md_wiki_index_documents(_editor_markdown_vault_documents(root))
@@ -1686,7 +1692,7 @@ impl EditorController:
             val existing = existing_opt.unwrap()
             val next = _editor_markdown_property_content(existing, parsed.key, parsed.value)
             if next != existing:
-                if file_write_exact(file, next):
+                if file_atomic_write_existing_parent(file, next):
                     changed_count = changed_count + 1
                     me._refresh_open_document_from_disk_batch(file, next)
         val index = md_wiki_index_documents(_editor_markdown_vault_documents(parsed.root))
@@ -1768,7 +1774,7 @@ impl EditorController:
                     allowed_match = true
             if not allowed_match:
                 diags.push(EditorDiagnostic(path: doc.path(), line: line_index, col: 0, end_line: line_index, end_col: lines[line_index].len(), severity: "warning", message: "Invalid frontmatter value for " + schema_key + ": " + value, source: "markdown-properties"))
-        me.diagnostic_store.set_diagnostics(doc.path(), diags)
+        me.diagnostic_store.set_source_diagnostics(doc.path(), "markdown-properties", diags)
         me.diagnostics_panel = diagnostics_panel_from_store(me.diagnostic_store)
         me._show_right_dock("problems")
         me.status_msg = "property diagnostics: " + diags.len().to_text()
@@ -2372,7 +2378,7 @@ impl EditorController:
         if should_create:
             val heading = if title == "" then md_wiki_title_from_path(path) else: title
             val note_content = "# " + heading + "\n\n"
-            val written = file_write_exact(path, note_content)
+            val written = file_atomic_write_existing_parent(path, note_content)
             if not written:
                 me.status_msg = "failed to create note: " + path
                 return EditorAction(redraw: true, quit: false, status_msg: me.status_msg)
@@ -2916,7 +2922,7 @@ impl EditorController:
         buffer.clear_semantic_tokens()
         buffer.clear_code_lenses()
         me.session.update_active_buffer(buffer)
-        me.diagnostic_store.clear_diagnostics(doc.path())
+        me.diagnostic_store.clear_live_diagnostics(doc.path())
         if me.session.dock_layout.active_right_panel() == "problems":
             me._refresh_diagnostics_panel_view()
         if doc.language_id == "markdown" and me.md_lsp_state.running:

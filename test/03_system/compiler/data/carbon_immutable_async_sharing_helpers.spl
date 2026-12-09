@@ -1,0 +1,1250 @@
+# Shared Setup, Action, Checker & Teardown Helpers for IAS System & Perf Specs
+#
+# System Test Plan: doc/03_plan/sys_test/carbon_immutable_async_sharing.md §1.2
+# Frozen Helper Contract (9 helpers):
+#   - setup_temp_sharing_workspace
+#   - setup_async_registry_wait_port
+#   - setup_frozen_kind6_mmap
+#   - setup_lsp_multi_rev_session
+#   - check_hir_diagnostic_codes
+#   - check_phase_cell_oracle_parity
+#   - check_mmap_zero_copy_pss
+#   - check_scv_pin_retained_after_gc
+#   - cleanup_sharing_workspace
+
+use std.spec.{expect}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.string_core.{text_to_bytes}
+use std.common.sdn.strict_types_v1.{sdn_strict_limits_v1}
+use std.common.sdn.strict_v1.{sdn_parse_strict_v1}
+use std.env.variables.{env_set, env_get}
+use std.nogc_sync_mut.env.platform.{get_temp_dir, detect_os, detect_arch}
+use std.nogc_sync_mut.io.dir_ops.{dir_create, dir_remove_all, dir_list}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw, file_write_bytes, file_read}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+use std.nogc_sync_mut.io_runtime.{
+    file_write, file_exists, file_read_bytes, dir_exists, cwd, time_now_unix_micros
+}
+use std.nogc_sync_mut.sffi.host_heap.{is_interpreter_runtime}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.core.parser.{parser_has_errors}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_codec.{hir_module_encode}
+use compiler.hir.hir_lowering.types.{HirLowering, LoweringError, hirlowering_for_module}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.required_field_init_v1.*
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_instruction_graph.{mir_module_functions_sorted, mir_module_statics_sorted}
+use compiler.mir.mir_json.{serialize_mir_function}
+use compiler.common.data.node_lifecycle_contracts.*
+use compiler.common.data.async_init_registry_v1.*
+use std.nogc_async_mut.async.async_init_wait_port_v1.*
+use compiler.common.data.frozen_immutable_codec_v1.*
+use compiler.common.cache_contract.canonical_cache_codec_v1.*
+use compiler.driver.cache.cas.verified_cas_store.{
+    verified_cas_open_frozen_mapped_v1,
+    verified_cas_frozen_mapped_read_u32_le_v1,
+    verified_cas_close_frozen_mapped_v1
+}
+use std.scv.compile_snapshot_values_v1.{
+    scv_compile_snapshot_provenance_for_revision_v1,
+    scv_compile_snapshot_receipt_v1,
+    scv_compile_snapshot_receipt_path_v1
+}
+use std.scv.compile_snapshot_retention_v1.{
+    scv_compile_snapshot_retain_newest_v2,
+    scv_compile_snapshot_open_mapped_count_v1
+}
+use app.simple_lsp_mcp.session_state.{lsp_session_reset_pins_v1}
+use app.simple_lsp_mcp.lsp_query_session_v1.{
+    LspQuerySessionV1, lsp_query_session_with_scv_cache_v1
+}
+
+val _STAGE2_PINNED_REL_SUFFIX: text = "build/bootstrap/pinned-src/pinned-350aabeee470/build/phase_snapshots/phase1_1796553977_phase2_1796555346/simple"
+
+# Workspace root and env-override registries so cleanup_all_sharing_workspaces()
+# removes every isolated temp root and restores process env even when a spec fails.
+var _IAS_WORK_TO_ROOT: Dict<text, text> = {}
+var _IAS_WORK_TO_CACHE: Dict<text, text> = {}
+var _IAS_SAVED_ENV: Dict<text, text> = {}
+
+# reason: report carries scalar byte counts, PSS KiB, percentage, and latency metrics
+@allow(primitive_api)
+pub struct MmapZeroCopyPssReportV1:
+    worker_parity: bool
+    pss_savings_pct: i64
+    private_pss_kib: i64
+    shared_pss_kib: i64
+    shared_private_dirty_kib: i64
+    open_p95_us: i64
+    header_bytes_read: i64
+    worker_reads_ok: i64
+    smaps_available: bool
+
+# reason: report carries parsed C selfcheck timings and pass count
+@allow(primitive_api)
+pub struct PhaseCellProbeReportV1:
+    passed: bool
+    checks_passed: i64
+    fast_path_p50_ns_x100: i64
+    futex_wake_p50_us_x100: i64
+    futex_wake_p95_us_x100: i64
+    race_rounds: i64
+
+# reason: report carries real measured A/B compile timings, RSS, and digest match
+@allow(primitive_api)
+pub struct Stage2AbProbeReportV1:
+    available: bool
+    digest_match: bool
+    hir_digest: text
+    mir_digest: text
+    off_wall_ms: i64
+    on_wall_ms: i64
+    off_rss_kib: i64
+    on_rss_kib: i64
+    wall_delta_pct_x100: i64
+    rss_delta_pct_x100: i64
+    runtime_flavor: text
+
+# reason: receipt mirrors §5.2 SDN schema with runtime_flavor provenance
+@allow(primitive_api)
+pub struct FrozenAsyncSharingReceiptV1:
+    compiler_epoch: i64
+    required_init_mode: text
+    capability_escape_enabled: bool
+    async_init_slots_allocated: i64
+    async_init_cycles_rejected: i64
+    canonical_cache_kind_id: i64
+    frozen_blobs_mapped: i64
+    shared_mapped_bytes: i64
+    pss_savings_ratio_pct: i64
+    platform: text
+    runtime_flavor: text
+
+pub fn ias_repo_root_v1() -> text:
+    val from_env = env_get("SIMPLE_REPO_ROOT").trim().replace("\\", "/")
+    if from_env != "" and file_exists("{from_env}/src/runtime/runtime_file_view.c"):
+        return from_env
+    val from_lib = env_get("SIMPLE_LIB").trim().replace("\\", "/")
+    if from_lib.ends_with("/src"):
+        val cand = from_lib.substring(0, from_lib.byte_len() - 4)
+        if file_exists("{cand}/src/runtime/runtime_file_view.c"):
+            return cand
+    val cur = cwd().replace("\\", "/")
+    if cur != "" and file_exists("{cur}/src/runtime/runtime_file_view.c"):
+        return cur
+    "."
+
+pub fn ias_platform_triple_v1() -> text:
+    "{detect_os()}-{detect_arch()}"
+
+pub fn ias_resolve_stage2_bin_v1() -> text:
+    val from_env = env_get("SIMPLE_STAGE2_BIN").trim()
+    if from_env != "" and file_exists(from_env):
+        return from_env
+    val repo = ias_repo_root_v1()
+    val local_pinned = "{repo}/{_STAGE2_PINNED_REL_SUFFIX}"
+    if file_exists(local_pinned):
+        return local_pinned
+    val idx = repo.last_index_of("/")
+    if idx > 0:
+        val parent_dir = repo.substring(0, idx)
+        val sibling = "{parent_dir}/simple/{_STAGE2_PINNED_REL_SUFFIX}"
+        if file_exists(sibling):
+            return sibling
+    val arch = detect_arch()
+    val os_name = detect_os()
+    val release_cand = "{repo}/bin/release/{arch}-unknown-{os_name}-gnu/simple"
+    if file_exists(release_cand):
+        return release_cand
+    ""
+
+pub fn ias_save_and_set_env_v1(key: text, value: text):
+    if not _IAS_SAVED_ENV.contains_key(key):
+        _IAS_SAVED_ENV[key] = env_get(key)
+    val _ok = env_set(key, value)
+
+pub fn ias_restore_saved_env_v1():
+    for key in _IAS_SAVED_ENV.keys():
+        val _ok = env_set(key, _IAS_SAVED_ENV[key])
+    _IAS_SAVED_ENV = {}
+    required_init_check_mode_reload_v1()
+    init_capability_escape_mode_reload_v1()
+
+pub fn ias_runtime_flavor_v1() -> text:
+    if is_interpreter_runtime():
+        "rust_seed_interpreter"
+    else:
+        "compiled_native"
+
+fn _push_u16_le(mut out: [u8], v: i64) -> [u8]:
+    out.push((v & 255) as u8)
+    out.push(((v >> 8) & 255) as u8)
+    out
+
+fn _push_u32_le(mut out: [u8], v: i64) -> [u8]:
+    var s = 0
+    while s < 32:
+        out.push(((v >> s) & 255) as u8)
+        s = s + 8
+    out
+
+fn _push_u64_le(mut out: [u8], v: i64) -> [u8]:
+    var s = 0
+    while s < 64:
+        out.push(((v >> s) & 255) as u8)
+        s = s + 8
+    out
+
+fn _push_zeros(mut out: [u8], count: i64) -> [u8]:
+    val chunk: [u8] = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8
+    ]
+    var rem = count
+    while rem >= 64:
+        for b in chunk:
+            out.push(b)
+        rem = rem - 64
+    var i: i64 = 0
+    while i < rem:
+        out.push(0u8)
+        i = i + 1
+    out
+
+fn _pad_64(mut out: [u8]) -> [u8]:
+    while out.len() % 64 != 0:
+        out.push(0u8)
+    out
+
+fn _build_spab_nodes_blob(nodes: i64) -> ([u8], i64, i64):
+    val effective_nodes = if nodes > 0: nodes else: 10000
+    # Section 2 carries 1 byte/node + 4B tail sentinel rounded up to 64B alignment.
+    val raw_sec2 = effective_nodes + 4
+    val sec2_len = ((raw_sec2 + 63) / 64) * 64
+    val sec1_off: i64 = 192
+    val sec1_len: i64 = 64
+    val sec2_off: i64 = 256
+    val sec3_off: i64 = sec2_off + sec2_len
+    val str_bytes = text_to_bytes("fn_9999\u0000")
+    val sec3_len: i64 = str_bytes.len()
+    val total_blob_bytes: i64 = sec3_off + 64
+
+    var out: [u8] = []
+    for b in text_to_bytes("SPLARTF1"):
+        out.push(b)
+    out = _push_u16_le(out, 1)
+    out = _push_u16_le(out, 1)
+    out = _push_u16_le(out, 64)
+    out = _push_u16_le(out, 32)
+    out = _push_u32_le(out, 4)
+    out = _push_u32_le(out, 3)
+    out = _push_u64_le(out, 64)
+    out = _push_u64_le(out, total_blob_bytes)
+    out = _push_zeros(out, 24)
+
+    # Section 0: decl pool (0x0001)
+    out = _push_u32_le(out, 1)
+    out = _push_u16_le(out, 32769)
+    out = _push_u16_le(out, 0)
+    out = _push_u64_le(out, sec1_off)
+    out = _push_u64_le(out, sec1_len)
+    out = _push_zeros(out, 8)
+
+    # Section 1: node kind-tag pool (0x0200)
+    out = _push_u32_le(out, 512)
+    out = _push_u16_le(out, 32769)
+    out = _push_u16_le(out, 0)
+    out = _push_u64_le(out, sec2_off)
+    out = _push_u64_le(out, sec2_len)
+    out = _push_zeros(out, 8)
+
+    # Section 2: UTF-8 string pool (0x0502)
+    out = _push_u32_le(out, 1282)
+    out = _push_u16_le(out, 32774)
+    out = _push_u16_le(out, 0)
+    out = _push_u64_le(out, sec3_off)
+    out = _push_u64_le(out, sec3_len)
+    out = _push_zeros(out, 8)
+
+    out = _pad_64(out)
+    out = _push_u32_le(out, effective_nodes)
+    out = _push_zeros(out, 60)
+    out = _push_zeros(out, sec2_len - 4)
+    out = _push_u32_le(out, 0xCAFE1234)
+    for b in str_bytes:
+        out.push(b)
+    out = _pad_64(out)
+    (out, sec2_off + sec2_len - 4, sec3_off)
+
+fn _split_parent_and_leaf(path: text) -> (text, text):
+    val norm = path.replace("\\", "/")
+    val idx = norm.last_index_of("/")
+    if idx >= 0:
+        (norm.substring(0, idx), norm.substring(idx + 1))
+    else:
+        (".", norm)
+
+fn _parse_decimal_x100(raw: text) -> i64:
+    val s = raw.trim()
+    if s == "":
+        return -1
+    val dot = s.index_of(".")
+    if dot < 0:
+        val whole = s.to_int() ?? -1
+        if whole < 0: -1 else: whole * 100
+    else:
+        val int_part = s.substring(0, dot).to_int() ?? 0
+        val frac_raw = s.substring(dot + 1)
+        val frac_2 = if frac_raw.len() == 0:
+            "00"
+        elif frac_raw.len() == 1:
+            frac_raw + "0"
+        else:
+            frac_raw.substring(0, 2)
+        val frac_val = frac_2.to_int() ?? 0
+        int_part * 100 + frac_val
+
+fn _sort_i64(values: [i64]) -> [i64]:
+    var out: [i64] = []
+    for v in values:
+        out.push(v)
+    var i: i64 = 1
+    while i < out.len():
+        val held = out[i]
+        var j = i
+        while j > 0 and held < out[j - 1]:
+            out[j] = out[j - 1]
+            j = j - 1
+        out[j] = held
+        i = i + 1
+    out
+
+fn _extract_kv_i64(stdout: text, key: text) -> i64:
+    val prefix = key + "="
+    for raw_line in stdout.split("\n"):
+        val line = raw_line.trim()
+        if line.starts_with(prefix):
+            val rest = line.substring(prefix.len()).trim()
+            return rest.to_int() ?? -1
+    -1
+
+fn _extract_kv_text(stdout: text, key: text) -> text:
+    val prefix = key + "="
+    for raw_line in stdout.split("\n"):
+        val line = raw_line.trim()
+        if line.starts_with(prefix):
+            return line.substring(prefix.len()).trim()
+    ""
+
+# ---------------------------------------------------------------------------
+# Frozen Helper 1: setup_temp_sharing_workspace(tag: text)
+# ---------------------------------------------------------------------------
+pub fn setup_temp_sharing_workspace(tag: text) -> (text, text):
+    val tmp_base = get_temp_dir().replace("\\", "/")
+    val root = secure_temp_dir_raw(tmp_base, "ias-" + tag + "-")
+    assert(root.len() > 0, "setup_temp_sharing_workspace failed to create temp root for tag '{tag}'")
+    val cache_root = root + "/cache"
+    val work_dir = root + "/work"
+    assert(dir_create(cache_root + "/receipts", true), "failed to create {cache_root}/receipts")
+    assert(dir_create(cache_root + "/snapshots", true), "failed to create {cache_root}/snapshots")
+    assert(dir_create(work_dir, true), "failed to create {work_dir}")
+    _IAS_WORK_TO_ROOT[work_dir] = root
+    _IAS_WORK_TO_CACHE[work_dir] = cache_root
+    (cache_root, work_dir)
+
+# ---------------------------------------------------------------------------
+# Frozen Helper 2: setup_async_registry_wait_port(epoch: i64, capacity: i64)
+# ---------------------------------------------------------------------------
+# reason: returns owned lifecycle table, registry, and zero-slot wait port
+@allow(primitive_api)
+pub fn setup_async_registry_wait_port(epoch: i64, capacity: i64) -> (NodeRegionTableV1, AsyncInitRegistryV1, AsyncInitWaitPortV1):
+    assert(capacity >= 0, "setup_async_registry_wait_port: negative capacity {capacity}")
+    val owner = NodeRegionTableV1.create(epoch + 1)
+    val reg = async_init_attach_wait_port_v1(async_init_registry_new_v1(epoch))
+    val port = async_init_wait_port_new_v1(epoch)
+    (owner, reg, port)
+
+# ---------------------------------------------------------------------------
+# Frozen Helper 3: setup_frozen_kind6_mmap(work_dir: text, rev: text, nodes: i64)
+# ---------------------------------------------------------------------------
+# reason: builds and writes sealed kind-6 .spab artifact with node count and revision pin
+@allow(primitive_api)
+pub fn setup_frozen_kind6_mmap(work_dir: text, rev: text, nodes: i64) -> (text, FrozenImmutablePinV1):
+    assert(work_dir != "" and dir_exists(work_dir), "setup_frozen_kind6_mmap: invalid work_dir '{work_dir}'")
+    val (spab_blob, _, _) = _build_spab_nodes_blob(nodes)
+    val pin = frozen_immutable_pin_v1("simple.ast-pool.spab/v1", ["AstPool<Module>", "{nodes}"], rev)
+    val enc_res = canonical_frozen_immutable_encode_parts_v1(
+        pin.schema_id, pin.type_args_digest, pin.revision_id,
+        FrozenPayloadFormatV1.Spab, spab_blob
+    )
+    assert(enc_res.is_ok(), "setup_frozen_kind6_mmap: kind-6 encode failed")
+    val envelope = enc_res.unwrap()
+    val path = work_dir + "/frozen_{nodes}.spab.k6"
+    assert(file_write_bytes(path, envelope), "setup_frozen_kind6_mmap: failed to write {path}")
+    (path, pin)
+
+# ---------------------------------------------------------------------------
+# Frozen Helper 4: setup_lsp_multi_rev_session(cache_root: text, max_pins: i64)
+# ---------------------------------------------------------------------------
+# reason: initializes isolated SCV store and LSP query session bounded by max_pins
+@allow(primitive_api)
+pub fn setup_lsp_multi_rev_session(cache_root: text, max_pins: i64) -> LspQuerySessionV1:
+    assert(cache_root != "", "setup_lsp_multi_rev_session: cache_root must not be empty")
+    assert(max_pins > 0, "setup_lsp_multi_rev_session: max_pins must be positive")
+    lsp_session_reset_pins_v1()
+    assert(dir_create(cache_root + "/receipts", true), "failed to create receipts dir")
+    assert(dir_create(cache_root + "/snapshots", true), "failed to create snapshots dir")
+    assert(env_set("SIMPLE_SCV_PIN_MAX", "{max_pins}"), "failed to set SIMPLE_SCV_PIN_MAX")
+    lsp_query_session_with_scv_cache_v1(cache_root + "/workspace", cache_root)
+
+pub fn seed_scv_revision_snapshot(cache_root: text, rev_id: text):
+    val snap_dir = cache_root + "/snapshots/" + rev_id
+    assert(dir_create(snap_dir, true), "failed to create snapshot dir {snap_dir}")
+    val prov = scv_compile_snapshot_provenance_for_revision_v1(rev_id, "c", "t", "d", 1)
+    assert(file_write(snap_dir + "/SCV_COMPILE_SNAPSHOT", prov), "failed to write SCV_COMPILE_SNAPSHOT")
+    val rec_path = scv_compile_snapshot_receipt_path_v1(cache_root, snap_dir, rev_id)
+    assert(file_write(rec_path, scv_compile_snapshot_receipt_v1(prov, rev_id)), "failed to write receipt")
+    assert(file_write(cache_root + "/receipts/" + rev_id + ".used", "1"), "failed to write .used")
+
+# ---------------------------------------------------------------------------
+# Frozen Helper 5: check_hir_diagnostic_codes(src: text, expected_codes: [text])
+# ---------------------------------------------------------------------------
+fn _collect_hir_codes(errors: [LoweringError], report: RequiredInitReportV1) -> [text]:
+    var codes: [text] = []
+    for e in errors:
+        val parts = e.message.split(":")
+        val c = if parts.len() > 0: parts[0].trim() else: e.message
+        if c != "" and not codes.contains(c):
+            codes.push(c)
+    for row in report.rows:
+        if row.code != "" and not codes.contains(row.code):
+            codes.push(row.code)
+    codes
+
+pub fn check_hir_diagnostic_codes(src: text, expected_codes: [text]) -> [text]:
+    val saved_bootstrap = env_get("SIMPLE_BOOTSTRAP")
+    val saved_req = env_get(REQUIRED_INIT_CHECK_ENV)
+    val saved_esc = env_get(INIT_CAPABILITY_ESCAPE_ENV)
+    env_set("SIMPLE_BOOTSTRAP", "0")
+    env_set(REQUIRED_INIT_CHECK_ENV, "")
+    env_set(INIT_CAPABILITY_ESCAPE_ENV, "")
+    required_init_check_mode_reload_v1()
+    init_capability_escape_mode_reload_v1()
+
+    val mod_path = "ias_sys_check.spl"
+    val parsed = parse_full_frontend(src, mod_path, mod_path, Logger(level: 0))
+    val parse_err = parser_has_errors()
+    var hl = HirLowering.with_filename(mod_path)
+    val hir = hl.lower_module(parsed)
+    val report = hir_required_field_init_check_with_imports_v1(
+        hir.name, hir.path, hir.symbols, parsed.classes,
+        hir.classes, hir.structs, hir.functions,
+        hl.imported_required_init, parsed.functions, parsed.impls
+    )
+
+    env_set("SIMPLE_BOOTSTRAP", saved_bootstrap)
+    env_set(REQUIRED_INIT_CHECK_ENV, saved_req)
+    env_set(INIT_CAPABILITY_ESCAPE_ENV, saved_esc)
+    required_init_check_mode_reload_v1()
+    init_capability_escape_mode_reload_v1()
+
+    expect(parse_err).to_equal(false)
+    val codes = _collect_hir_codes(hl.errors, report)
+    if expected_codes.len() == 0:
+        expect(codes.len()).to_equal(0)
+    else:
+        for exp in expected_codes:
+            expect(codes).to_contain(exp)
+    codes
+
+pub fn check_hir_diagnostic_codes_with_import(
+    owner_src: text,
+    owner_path: text,
+    owner_mod: text,
+    user_src: text,
+    user_path: text,
+    user_mod: text,
+    expected_codes: [text]
+) -> (RequiredInitReportV1, [text]):
+    val saved_bootstrap = env_get("SIMPLE_BOOTSTRAP")
+    val saved_req = env_get(REQUIRED_INIT_CHECK_ENV)
+    val saved_esc = env_get(INIT_CAPABILITY_ESCAPE_ENV)
+    env_set("SIMPLE_BOOTSTRAP", "0")
+    env_set(REQUIRED_INIT_CHECK_ENV, "")
+    env_set(INIT_CAPABILITY_ESCAPE_ENV, "")
+    required_init_check_mode_reload_v1()
+    init_capability_escape_mode_reload_v1()
+
+    val owner_ast = parse_full_frontend(owner_src, owner_path, owner_mod, Logger(level: 0))
+    val owner_parse_err = parser_has_errors()
+    var modules: Dict<text, ParserModule> = {}
+    modules[owner_mod] = owner_ast
+    val sources = [SourceFile(path: owner_path, module_name: owner_mod, content: owner_src)]
+    val surfaces = module_surfaces_from_modules(modules, sources)
+
+    val user_ast = parse_full_frontend(user_src, user_path, user_mod, Logger(level: 0))
+    val user_parse_err = parser_has_errors()
+    var hl = if surfaces.is_ok(): hirlowering_for_module(user_path, surfaces.unwrap()) else: HirLowering.with_filename(user_path)
+    val hir = hl.lower_module(user_ast)
+    val report = hir_required_field_init_check_with_imports_v1(
+        hir.name, hir.path, hir.symbols, user_ast.classes,
+        hir.classes, hir.structs, hir.functions,
+        hl.imported_required_init, user_ast.functions, user_ast.impls
+    )
+
+    env_set("SIMPLE_BOOTSTRAP", saved_bootstrap)
+    env_set(REQUIRED_INIT_CHECK_ENV, saved_req)
+    env_set(INIT_CAPABILITY_ESCAPE_ENV, saved_esc)
+    required_init_check_mode_reload_v1()
+    init_capability_escape_mode_reload_v1()
+
+    expect(owner_parse_err).to_equal(false)
+    expect(surfaces.is_ok()).to_equal(true)
+    expect(user_parse_err).to_equal(false)
+    val codes = _collect_hir_codes(hl.errors, report)
+    if expected_codes.len() == 0:
+        expect(codes.len()).to_equal(0)
+    else:
+        for exp in expected_codes:
+            expect(codes).to_contain(exp)
+    (report, codes)
+
+# reason: runs hir_required_field_init_check_v1 across migrated compiler paths and counts E_ATTR_REQUIRED_UNINIT rows
+@allow(primitive_api)
+pub fn check_compiler_census_zero_uninit(paths: [text]) -> (i64, i64, i64):
+    val repo = ias_repo_root_v1()
+    val saved_bootstrap = env_get("SIMPLE_BOOTSTRAP")
+    val saved_req = env_get(REQUIRED_INIT_CHECK_ENV)
+    env_set("SIMPLE_BOOTSTRAP", "0")
+    env_set(REQUIRED_INIT_CHECK_ENV, "error")
+    required_init_check_mode_reload_v1()
+
+    var files_checked: i64 = 0
+    var uninit_rows: i64 = 0
+    var sites_judged: i64 = 0
+    var missing_files: i64 = 0
+    var parse_err_files: i64 = 0
+    for rel in paths:
+        val full = "{repo}/{rel}"
+        if not file_exists(full):
+            missing_files = missing_files + 1
+        else:
+            val source = file_read(full)
+            val module = parse_full_frontend(source, rel, rel, Logger(level: 0))
+            if parser_has_errors():
+                parse_err_files = parse_err_files + 1
+            var hl = HirLowering.with_filename(rel)
+            val hir = hl.lower_module(module)
+            val report = hir_required_field_init_check_v1(
+                hir.name, hir.path, hir.symbols, module.classes,
+                hir.classes, hir.structs, hir.functions
+            )
+            for row in report.rows:
+                if row.code == E_ATTR_REQUIRED_UNINIT:
+                    uninit_rows = uninit_rows + 1
+            sites_judged = sites_judged + report.sites_judged
+            files_checked = files_checked + 1
+
+    env_set("SIMPLE_BOOTSTRAP", saved_bootstrap)
+    env_set(REQUIRED_INIT_CHECK_ENV, saved_req)
+    required_init_check_mode_reload_v1()
+    expect(missing_files).to_equal(0)
+    expect(parse_err_files).to_equal(0)
+    (files_checked, uninit_rows, sites_judged)
+
+# ---------------------------------------------------------------------------
+# Frozen Helper 6: check_phase_cell_oracle_parity(port, reg, key)
+# ---------------------------------------------------------------------------
+pub fn check_phase_cell_oracle_parity(port: AsyncInitWaitPortV1, reg: AsyncInitRegistryV1, key: text) -> bool:
+    val oracle_present = reg.cells.cells.contains_key(key)
+    val port_sid = async_init_wait_port_find_slot_v1(port, key)
+    expect(port_sid >= 0).to_equal(oracle_present)
+    if not oracle_present:
+        return true
+
+    val cell = reg.cells.cells[key]
+    val oracle_code = phase_cell_state_code_v1(cell.state)
+    val slot = port.slots[port_sid]
+    val word = async_init_wait_port_slot_state_u32_v1(port, port_sid)
+    val wp_state = wait_port_unpack_state_v1(word)
+    val wp_has_waiters = wait_port_unpack_has_waiters_v1(word)
+    val wp_waiters = async_init_wait_port_slot_waiter_count_v1(port, port_sid)
+
+    if oracle_code == 0:
+        expect(wp_state == WAIT_PORT_STATE_PENDING_V1 or wp_state == WAIT_PORT_STATE_CLAIMED_V1).to_equal(true)
+        expect(wp_waiters).to_equal(cell.waiters.len())
+        expect(wp_has_waiters).to_equal(cell.waiters.len() > 0)
+    elif oracle_code == 1:
+        expect(wp_state).to_equal(WAIT_PORT_STATE_PUBLISHED_V1)
+        expect(wp_has_waiters).to_equal(false)
+        expect(wp_waiters).to_equal(0)
+        expect(slot.value_identity).to_equal(cell.value)
+    else:
+        expect(wp_state).to_equal(WAIT_PORT_STATE_FAILED_V1)
+        expect(wp_has_waiters).to_equal(false)
+        expect(wp_waiters).to_equal(0)
+        expect(slot.failure_reason).to_equal(cell.failure)
+
+    # Also verify live registry slot_wait_states matches when present
+    if reg.slot_ids.contains_key(key):
+        val reg_sid = reg.slot_ids[key]
+        val reg_word = async_init_slot_wait_state_v1(reg, reg_sid)
+        expect(wait_port_unpack_state_v1(reg_word)).to_equal(wp_state)
+        expect(wait_port_unpack_has_waiters_v1(reg_word)).to_equal(wp_has_waiters)
+    true
+
+# ---------------------------------------------------------------------------
+# Frozen Helper 7: check_mmap_zero_copy_pss(path, pin, workers)
+# ---------------------------------------------------------------------------
+# reason: spawns workers child readers via C MAP_SHARED runtime_file_view.c and reads /proc/<pid>/smaps_rollup
+@allow(primitive_api)
+pub fn check_mmap_zero_copy_pss(path: text, pin: FrozenImmutablePinV1, workers: i64) -> MmapZeroCopyPssReportV1:
+    expect(workers >= 1 and workers <= 16).to_equal(true)
+    expect(file_exists(path)).to_equal(true)
+
+    # 1. Verify O(1) kind-6 header & section framing via PersistentMappedFileViewV1 port contract
+    #    (reads ONLY fixed envelope + pin metadata + section directory, never full payload)
+    val (root_dir, leaf_name) = _split_parent_and_leaf(path)
+    val opened = verified_cas_open_frozen_mapped_v1(
+        root_dir, leaf_name, pin.schema_id, pin.type_args_digest, pin.revision_id
+    )
+    expect(opened.ok).to_equal(true)
+    var header_bytes_read: i64 = -1
+    if opened.ok:
+        val view = opened.view.unwrap()
+        header_bytes_read = view.header_bytes_read
+        expect(view.mapped_size).to_be_greater_than(512)
+        expect(view.spab_section_count).to_equal(3)
+        expect(verified_cas_frozen_mapped_read_u32_le_v1(view, 20).unwrap()).to_equal(3)
+        val closed_v = verified_cas_close_frozen_mapped_v1(view)
+        expect(closed_v.open).to_equal(false)
+
+    # Negative check: stale revision must fail closed on mapped open without leaving handle open
+    val stale_open = verified_cas_open_frozen_mapped_v1(
+        root_dir, leaf_name, pin.schema_id, pin.type_args_digest, pin.revision_id + ":stale"
+    )
+    expect(stale_open.ok).to_equal(false)
+    expect(stale_open.error).to_start_with("E_FROZEN_REVISION_STALE")
+
+    # 2. Spawn `workers` forked child processes mapping BOTH the kind-6 .spab file
+    #    and a 16 MiB shared slab via runtime_file_view.c (`rt_file_view_open_beneath_no_follow_v1`
+    #    + `rt_file_view_map_ro_open_v1`), verifying cross-process read parity and measuring
+    #    /proc/<pid>/smaps_rollup PSS vs private-heap replicas.
+    val os_name = detect_os()
+    if os_name == "windows" or not file_exists("/bin/sh"):
+        return MmapZeroCopyPssReportV1(
+            worker_parity: false,
+            pss_savings_pct: 0,
+            private_pss_kib: 0,
+            shared_pss_kib: 0,
+            shared_private_dirty_kib: 0,
+            open_p95_us: -1,
+            header_bytes_read: header_bytes_read,
+            worker_reads_ok: 0,
+            smaps_available: false
+        )
+
+    val repo = ias_repo_root_v1()
+    val probe_dir = root_dir + "/_c_mmap_probe"
+    val mk_ok = dir_create(probe_dir, true)
+    expect(mk_ok).to_equal(true)
+    val c_src_path = probe_dir + "/ias_mmap_pss_probe.c"
+    val c_bin_path = probe_dir + "/ias_mmap_pss_probe"
+    val c_code = _c_mmap_pss_probe_source()
+    val wr_ok = file_write(c_src_path, c_code)
+    expect(wr_ok).to_equal(true)
+
+    val cc_cmd = "cc -std=gnu11 -Wall -Wextra -Werror -O2 -pthread -I\"{repo}/src/runtime\" \"{c_src_path}\" \"{repo}/src/runtime/runtime_file_view.c\" -o \"{c_bin_path}\""
+    val (cc_out, cc_err, cc_rc) = process_run("/bin/sh", ["-c", cc_cmd])
+    if cc_rc != 0:
+        val _clean_cc = dir_remove_all(probe_dir)
+        expect(cc_rc).to_equal(0)
+        return MmapZeroCopyPssReportV1(
+            worker_parity: false, pss_savings_pct: 0, private_pss_kib: 0,
+            shared_pss_kib: 0, shared_private_dirty_kib: 0, open_p95_us: -1,
+            header_bytes_read: header_bytes_read, worker_reads_ok: 0, smaps_available: false
+        )
+
+    val (run_out, run_err, run_rc) = process_run(c_bin_path, [root_dir, leaf_name, probe_dir, "{workers}"])
+    val _clean = dir_remove_all(probe_dir)
+    if run_rc != 0:
+        expect(run_rc).to_equal(0)
+        return MmapZeroCopyPssReportV1(
+            worker_parity: false, pss_savings_pct: 0, private_pss_kib: 0,
+            shared_pss_kib: 0, shared_private_dirty_kib: 0, open_p95_us: -1,
+            header_bytes_read: header_bytes_read, worker_reads_ok: 0, smaps_available: false
+        )
+
+    val parity_val = _extract_kv_i64(run_out, "worker_parity")
+    val reads_ok = _extract_kv_i64(run_out, "worker_reads_ok")
+    val smaps_avail = _extract_kv_i64(run_out, "smaps_rollup_available") == 1
+    val priv_pss = _extract_kv_i64(run_out, "private_pss_kib")
+    val shared_pss = _extract_kv_i64(run_out, "shared_pss_kib")
+    val shared_pd = _extract_kv_i64(run_out, "shared_private_dirty_kib")
+    val pss_pct = _extract_kv_i64(run_out, "pss_savings_ratio_pct")
+    val open_p95_us = _extract_kv_i64(run_out, "open_p95_us")
+
+    MmapZeroCopyPssReportV1(
+        worker_parity: parity_val == 1,
+        pss_savings_pct: pss_pct,
+        private_pss_kib: priv_pss,
+        shared_pss_kib: shared_pss,
+        shared_private_dirty_kib: shared_pd,
+        open_p95_us: open_p95_us,
+        header_bytes_read: header_bytes_read,
+        worker_reads_ok: reads_ok,
+        smaps_available: smaps_avail
+    )
+
+fn _c_mmap_pss_probe_source() -> text:
+    "#define _POSIX_C_SOURCE 200809L\n" +
+    "#include \"runtime.h\"\n" +
+    "#include <errno.h>\n" +
+    "#include <fcntl.h>\n" +
+    "#include <stdint.h>\n" +
+    "#include <stdio.h>\n" +
+    "#include <stdlib.h>\n" +
+    "#include <string.h>\n" +
+    "#include <sys/stat.h>\n" +
+    "#include <sys/wait.h>\n" +
+    "#include <time.h>\n" +
+    "#include <unistd.h>\n" +
+    "typedef struct { const uint8_t *data; int64_t len; } TestText;\n" +
+    "const uint8_t *rt_string_data(int64_t v) { return ((const TestText *)(uintptr_t)v)->data; }\n" +
+    "int64_t rt_string_len(int64_t v) { return ((const TestText *)(uintptr_t)v)->len; }\n" +
+    "SplArray *rt_array_new(int64_t cap) {\n" +
+    "    SplArray *a = calloc(1, sizeof(*a));\n" +
+    "    if (!a) return NULL;\n" +
+    "    a->cap = cap;\n" +
+    "    a->items = cap ? calloc((size_t)cap, sizeof(*a->items)) : NULL;\n" +
+    "    if (cap && !a->items) { free(a); return NULL; }\n" +
+    "    return a;\n" +
+    "}\n" +
+    "SplArray *rt_byte_array_new_len(uint64_t len) {\n" +
+    "    if (len > (uint64_t)INT64_MAX) return NULL;\n" +
+    "    SplArray *a = rt_array_new((int64_t)len);\n" +
+    "    if (a) a->len = (int64_t)len;\n" +
+    "    return a;\n" +
+    "}\n" +
+    "void rt_array_free(SplArray *a) { if (a) { free(a->items); free(a); } }\n" +
+    "int8_t rt_array_push(SplArray *a, int64_t v) { if (!a || a->len >= a->cap) return 0; a->items[a->len++].as_int = v; return 1; }\n" +
+    "int8_t rt_array_set(SplArray *a, int64_t idx, int64_t v) { if (!a || idx < 0 || idx >= a->len) return 0; a->items[idx].as_int = v; return 1; }\n" +
+    "static TestText make_text(const char *s) { TestText t = {(const uint8_t *)s, (int64_t)strlen(s)}; return t; }\n" +
+    "static int64_t tval(const TestText *t) { return (int64_t)(uintptr_t)t; }\n" +
+    "static uint64_t now_us(void) {\n" +
+    "    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);\n" +
+    "    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;\n" +
+    "}\n" +
+    "static int cmp_i64(const void *a, const void *b) {\n" +
+    "    int64_t x = *(const int64_t *)a, y = *(const int64_t *)b;\n" +
+    "    return (x > y) - (x < y);\n" +
+    "}\n" +
+    "static int write_exact_fd(int fd, const void *buf, size_t len) {\n" +
+    "    const uint8_t *p = (const uint8_t *)buf;\n" +
+    "    size_t done = 0;\n" +
+    "    while (done < len) {\n" +
+    "        ssize_t n = write(fd, p + done, len - done);\n" +
+    "        if (n < 0) { if (errno == EINTR) continue; return -1; }\n" +
+    "        if (n == 0) return -1;\n" +
+    "        done += (size_t)n;\n" +
+    "    }\n" +
+    "    return 0;\n" +
+    "}\n" +
+    "static int read_exact_fd(int fd, void *buf, size_t len) {\n" +
+    "    uint8_t *p = (uint8_t *)buf;\n" +
+    "    size_t done = 0;\n" +
+    "    while (done < len) {\n" +
+    "        ssize_t n = read(fd, p + done, len - done);\n" +
+    "        if (n < 0) { if (errno == EINTR) continue; return -1; }\n" +
+    "        if (n == 0) return -1;\n" +
+    "        done += (size_t)n;\n" +
+    "    }\n" +
+    "    return 0;\n" +
+    "}\n" +
+    "typedef struct { int64_t pss_kib; int64_t pd_kib; } Rollup;\n" +
+    "static int read_rollup(pid_t pid, Rollup *out) {\n" +
+    "    char p[128]; int pn = snprintf(p, sizeof(p), \"/proc/%ld/smaps_rollup\", (long)pid);\n" +
+    "    if (pn < 0 || (size_t)pn >= sizeof(p)) return -1;\n" +
+    "    FILE *f = fopen(p, \"r\");\n" +
+    "    if (!f) return -1;\n" +
+    "    out->pss_kib = 0; out->pd_kib = 0;\n" +
+    "    char line[256];\n" +
+    "    while (fgets(line, sizeof(line), f)) {\n" +
+    "        long long v = 0;\n" +
+    "        if (sscanf(line, \"Pss: %lld kB\", &v) == 1) out->pss_kib = (int64_t)v;\n" +
+    "        else if (sscanf(line, \"Private_Dirty: %lld kB\", &v) == 1) out->pd_kib = (int64_t)v;\n" +
+    "    }\n" +
+    "    fclose(f); return 0;\n" +
+    "}\n" +
+    "static int write_fpt1_slab(const char *path, size_t sz) {\n" +
+    "    int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0600);\n" +
+    "    if (fd < 0) return -1;\n" +
+    "    uint8_t *buf = malloc(sz);\n" +
+    "    if (!buf) { close(fd); return -1; }\n" +
+    "    for (size_t i = 0; i < sz; ++i) buf[i] = (uint8_t)((((i * 131u) ^ (i >> 8)) & 0xFEu) | 1u);\n" +
+    "    memcpy(buf, \"FPT1\", 4);\n" +
+    "    int wrc = write_exact_fd(fd, buf, sz);\n" +
+    "    free(buf);\n" +
+    "    if (close(fd) != 0 || wrc != 0) return -1;\n" +
+    "    return 0;\n" +
+    "}\n" +
+    "static int run_workers(const char *k6_root, const char *k6_rel, const char *slab_root, const char *slab_rel, const char *slab_full, size_t slab_sz, int nworkers, int shared, Rollup *sum, int *reads_ok, int *rollup_ok) {\n" +
+    "    int go_pipe[2], ready[16][2], res_fds[16][2]; pid_t pids[16];\n" +
+    "    for (int i = 0; i < 16; ++i) { ready[i][0] = ready[i][1] = -1; res_fds[i][0] = res_fds[i][1] = -1; pids[i] = -1; }\n" +
+    "    if (pipe(go_pipe) != 0) return -1;\n" +
+    "    for (int i = 0; i < nworkers; ++i) {\n" +
+    "        if (pipe(ready[i]) != 0 || pipe(res_fds[i]) != 0) {\n" +
+    "            close(go_pipe[0]); close(go_pipe[1]);\n" +
+    "            for (int k = 0; k <= i; ++k) {\n" +
+    "                if (ready[k][0] >= 0) close(ready[k][0]); if (ready[k][1] >= 0) close(ready[k][1]);\n" +
+    "                if (res_fds[k][0] >= 0) close(res_fds[k][0]); if (res_fds[k][1] >= 0) close(res_fds[k][1]);\n" +
+    "            }\n" +
+    "            return -1;\n" +
+    "        }\n" +
+    "    }\n" +
+    "    for (int i = 0; i < nworkers; ++i) {\n" +
+    "        pid_t pid = fork();\n" +
+    "        if (pid < 0) {\n" +
+    "            close(go_pipe[0]); close(go_pipe[1]);\n" +
+    "            for (int k = 0; k < i; ++k) { int st = 0; waitpid(pids[k], &st, 0); }\n" +
+    "            for (int k = i; k < nworkers; ++k) {\n" +
+    "                close(ready[k][0]); close(ready[k][1]); close(res_fds[k][0]); close(res_fds[k][1]);\n" +
+    "            }\n" +
+    "            return -1;\n" +
+    "        }\n" +
+    "        if (pid == 0) {\n" +
+    "            close(go_pipe[1]);\n" +
+    "            for (int j = 0; j < nworkers; ++j) { if (j != i) { close(ready[j][0]); close(ready[j][1]); close(res_fds[j][0]); close(res_fds[j][1]); } else { close(ready[j][0]); close(res_fds[j][0]); } }\n" +
+    "            uint64_t digest_acc = 0; uint8_t *priv = NULL; int64_t k6_h = -1, slab_h = -1;\n" +
+    "            TestText krt = make_text(k6_root), krl = make_text(k6_rel);\n" +
+    "            int64_t kfd = rt_file_view_open_beneath_no_follow_v1(tval(&krt), tval(&krl));\n" +
+    "            if (kfd <= 0) _exit(10);\n" +
+    "            k6_h = rt_file_view_map_ro_open_v1(kfd);\n" +
+    "            if (k6_h <= 0 || rt_file_view_close_v1(kfd) != 1) _exit(11);\n" +
+    "            int64_t ksz = rt_file_view_map_ro_size_v1(k6_h);\n" +
+    "            if (ksz <= 512) _exit(12);\n" +
+    "            int64_t magic = rt_file_view_map_ro_read_u32_le_v1(k6_h, 0u);\n" +
+    "            if (magic < 0) _exit(13);\n" +
+    "            digest_acc ^= (uint64_t)magic ^ (uint64_t)ksz;\n" +
+    "            int64_t tail_v = rt_file_view_map_ro_read_u32_le_v1(k6_h, (uint64_t)(ksz - 4));\n" +
+    "            if (tail_v < 0) _exit(14);\n" +
+    "            digest_acc ^= ((uint64_t)tail_v << 17);\n" +
+    "            if (!shared) {\n" +
+    "                int fd = open(slab_full, O_RDONLY); if (fd < 0) _exit(15);\n" +
+    "                priv = malloc(slab_sz); if (!priv) { close(fd); _exit(16); }\n" +
+    "                if (read_exact_fd(fd, priv, slab_sz) != 0) { free(priv); close(fd); _exit(17); }\n" +
+    "                close(fd);\n" +
+    "                for (size_t off = 0; off < slab_sz; off += 4096u) { priv[off] ^= (uint8_t)(i + 1); digest_acc += priv[off]; }\n" +
+    "            } else {\n" +
+    "                TestText srt = make_text(slab_root), srl = make_text(slab_rel);\n" +
+    "                int64_t sfd = rt_file_view_open_beneath_no_follow_v1(tval(&srt), tval(&srl));\n" +
+    "                if (sfd <= 0) _exit(18);\n" +
+    "                slab_h = rt_file_view_map_ro_open_v1(sfd);\n" +
+    "                if (slab_h <= 0 || rt_file_view_close_v1(sfd) != 1) _exit(19);\n" +
+    "                if (rt_file_view_map_ro_size_v1(slab_h) != (int64_t)slab_sz) _exit(20);\n" +
+    "                if (rt_file_view_map_ro_read_u32_le_v1(slab_h, 0u) != 0x31545046L) _exit(21);\n" +
+    "                for (uint64_t off = 0; off < (uint64_t)slab_sz; off += 4096u) { int64_t v = rt_file_view_map_ro_read_u32_le_v1(slab_h, off); if (v < 0) _exit(22); digest_acc += (uint64_t)(v & 0xFF); }\n" +
+    "            }\n" +
+    "            uint8_t rdy = 1;\n" +
+    "            if (write_exact_fd(ready[i][1], &rdy, 1) != 0) _exit(23);\n" +
+    "            close(ready[i][1]);\n" +
+    "            if (write_exact_fd(res_fds[i][1], &digest_acc, sizeof(digest_acc)) != 0) _exit(24);\n" +
+    "            close(res_fds[i][1]);\n" +
+    "            for (;;) { uint8_t go = 0; ssize_t nr = read(go_pipe[0], &go, 1); if (nr < 0 && errno == EINTR) continue; if (nr <= 0) break; }\n" +
+    "            close(go_pipe[0]);\n" +
+    "            if (priv) free(priv);\n" +
+    "            if (k6_h > 0 && rt_file_view_map_ro_close_v1(k6_h) != 1) _exit(25);\n" +
+    "            if (slab_h > 0 && rt_file_view_map_ro_close_v1(slab_h) != 1) _exit(26);\n" +
+    "            _exit(0);\n" +
+    "        }\n" +
+    "        pids[i] = pid; close(ready[i][1]); close(res_fds[i][1]);\n" +
+    "    }\n" +
+    "    close(go_pipe[0]);\n" +
+    "    sum->pss_kib = 0; sum->pd_kib = 0; uint64_t first_acc = 0; int ok_cnt = 0;\n" +
+    "    int io_ok = 1;\n" +
+    "    for (int i = 0; i < nworkers; ++i) {\n" +
+    "        uint8_t b = 0; if (read_exact_fd(ready[i][0], &b, 1) != 0) io_ok = 0; close(ready[i][0]);\n" +
+    "        uint64_t acc = 0; if (read_exact_fd(res_fds[i][0], &acc, sizeof(acc)) != 0) io_ok = 0; close(res_fds[i][0]);\n" +
+    "        if (i == 0) first_acc = acc;\n" +
+    "        if (io_ok && acc == first_acc) ok_cnt++;\n" +
+    "    }\n" +
+    "    int all_rollups = 1;\n" +
+    "    for (int i = 0; i < nworkers; ++i) { Rollup st; if (read_rollup(pids[i], &st) == 0) { sum->pss_kib += st.pss_kib; sum->pd_kib += st.pd_kib; } else { all_rollups = 0; } }\n" +
+    "    *rollup_ok = all_rollups;\n" +
+    "    close(go_pipe[1]);\n" +
+    "    int status_ok = io_ok;\n" +
+    "    for (int i = 0; i < nworkers; ++i) {\n" +
+    "        int st = 0; pid_t w;\n" +
+    "        do { w = waitpid(pids[i], &st, 0); } while (w < 0 && errno == EINTR);\n" +
+    "        if (w != pids[i] || !WIFEXITED(st) || WEXITSTATUS(st) != 0) status_ok = 0;\n" +
+    "    }\n" +
+    "    *reads_ok = ok_cnt;\n" +
+    "    return status_ok ? 0 : -1;\n" +
+    "}\n" +
+    "int main(int argc, char **argv) {\n" +
+    "    if (argc < 5) return 2;\n" +
+    "    const char *k6_root = argv[1], *k6_rel = argv[2], *probe_dir = argv[3];\n" +
+    "    int workers = atoi(argv[4]);\n" +
+    "    if (workers < 1 || workers > 16) return 2;\n" +
+    "    size_t slab_sz = 16777216u;\n" +
+    "    char slab_full[1024];\n" +
+    "    int sn = snprintf(slab_full, sizeof(slab_full), \"%s/slab16m.fpt1\", probe_dir);\n" +
+    "    if (sn < 0 || (size_t)sn >= sizeof(slab_full)) return 3;\n" +
+    "    if (write_fpt1_slab(slab_full, slab_sz) != 0) return 3;\n" +
+    "    int64_t open_us[25];\n" +
+    "    TestText krt = make_text(k6_root), krl = make_text(k6_rel);\n" +
+    "    for (int it = 0; it < 25; ++it) {\n" +
+    "        uint64_t t0 = now_us();\n" +
+    "        int64_t fd = rt_file_view_open_beneath_no_follow_v1(tval(&krt), tval(&krl));\n" +
+    "        if (fd <= 0) { unlink(slab_full); return 6; }\n" +
+    "        int64_t mh = rt_file_view_map_ro_open_v1(fd);\n" +
+    "        if (mh <= 0 || rt_file_view_close_v1(fd) != 1) { unlink(slab_full); return 7; }\n" +
+    "        if (rt_file_view_map_ro_read_u32_le_v1(mh, 0u) <= 0) { rt_file_view_map_ro_close_v1(mh); unlink(slab_full); return 8; }\n" +
+    "        if (rt_file_view_map_ro_close_v1(mh) != 1) { unlink(slab_full); return 9; }\n" +
+    "        open_us[it] = (int64_t)(now_us() - t0);\n" +
+    "    }\n" +
+    "    qsort(open_us, 25, sizeof(int64_t), cmp_i64);\n" +
+    "    int64_t p95_us = open_us[(25 * 95) / 100];\n" +
+    "    FILE *fprobe = fopen(\"/proc/self/smaps_rollup\", \"r\");\n" +
+    "    int smaps_ok = (fprobe != NULL); if (fprobe) fclose(fprobe);\n" +
+    "    Rollup priv_sum = {0, 0}, shared_sum = {0, 0};\n" +
+    "    int priv_ok = 0, shared_ok = 0, priv_ru = 0, shared_ru = 0;\n" +
+    "    if (run_workers(k6_root, k6_rel, probe_dir, \"slab16m.fpt1\", slab_full, slab_sz, workers, 0, &priv_sum, &priv_ok, &priv_ru) != 0) { unlink(slab_full); return 4; }\n" +
+    "    if (run_workers(k6_root, k6_rel, probe_dir, \"slab16m.fpt1\", slab_full, slab_sz, workers, 1, &shared_sum, &shared_ok, &shared_ru) != 0) { unlink(slab_full); return 5; }\n" +
+    "    unlink(slab_full);\n" +
+    "    int64_t red = (priv_sum.pss_kib > 0) ? ((priv_sum.pss_kib - shared_sum.pss_kib) * 100 / priv_sum.pss_kib) : 0;\n" +
+    "    printf(\"worker_parity=%d\\n\", (shared_ok == workers) ? 1 : 0);\n" +
+    "    printf(\"worker_reads_ok=%d\\n\", shared_ok);\n" +
+    "    printf(\"smaps_rollup_available=%d\\n\", (smaps_ok && priv_ru && shared_ru) ? 1 : 0);\n" +
+    "    printf(\"private_pss_kib=%lld\\n\", (long long)priv_sum.pss_kib);\n" +
+    "    printf(\"shared_pss_kib=%lld\\n\", (long long)shared_sum.pss_kib);\n" +
+    "    printf(\"shared_private_dirty_kib=%lld\\n\", (long long)shared_sum.pd_kib);\n" +
+    "    printf(\"pss_savings_ratio_pct=%lld\\n\", (long long)red);\n" +
+    "    printf(\"open_p95_us=%lld\\n\", (long long)p95_us);\n" +
+    "    return 0;\n" +
+    "}\n"
+
+# ---------------------------------------------------------------------------
+# Frozen Helper 8: check_scv_pin_retained_after_gc(cache_root, pinned_revs, unpinned_rev)
+# ---------------------------------------------------------------------------
+pub fn check_scv_pin_retained_after_gc(cache_root: text, pinned_revs: [text], unpinned_rev: text) -> bool:
+    var keep_rev = ""
+    val snap_root = cache_root + "/snapshots"
+    if dir_exists(snap_root):
+        for name in dir_list(snap_root):
+            if name != unpinned_rev and not pinned_revs.contains(name) and name.starts_with("scv-revision-"):
+                keep_rev = name
+                break
+    val _evicted = scv_compile_snapshot_retain_newest_v2(cache_root, keep_rev, 1, 0)
+    for pinned in pinned_revs:
+        expect(dir_exists(cache_root + "/snapshots/" + pinned)).to_equal(true)
+        expect(file_exists(cache_root + "/snapshots/" + pinned + "/SCV_COMPILE_SNAPSHOT")).to_equal(true)
+    if unpinned_rev != "":
+        expect(dir_exists(cache_root + "/snapshots/" + unpinned_rev)).to_equal(false)
+    true
+
+# ---------------------------------------------------------------------------
+# Frozen Helper 9: cleanup_sharing_workspace(work_dir: text)
+# ---------------------------------------------------------------------------
+pub fn cleanup_sharing_workspace(work_dir: text) -> bool:
+    lsp_session_reset_pins_v1()
+    var cache_root = ""
+    if _IAS_WORK_TO_CACHE.contains_key(work_dir):
+        cache_root = _IAS_WORK_TO_CACHE[work_dir]
+    var leaked_open_cnt: i64 = 0
+    if cache_root != "" and dir_exists(cache_root + "/snapshots"):
+        for rev in dir_list(cache_root + "/snapshots"):
+            val open_cnt = scv_compile_snapshot_open_mapped_count_v1(cache_root, rev)
+            leaked_open_cnt = leaked_open_cnt + open_cnt
+    var target = work_dir
+    if _IAS_WORK_TO_ROOT.contains_key(work_dir):
+        target = _IAS_WORK_TO_ROOT[work_dir]
+        _IAS_WORK_TO_ROOT.remove(work_dir)
+    if _IAS_WORK_TO_CACHE.contains_key(work_dir):
+        _IAS_WORK_TO_CACHE.remove(work_dir)
+    var removed = true
+    if target != "" and dir_exists(target):
+        removed = dir_remove_all(target)
+    leaked_open_cnt == 0 and removed
+
+pub fn cleanup_all_sharing_workspaces() -> bool:
+    ias_restore_saved_env_v1()
+    var all_ok = true
+    var work_dirs: [text] = []
+    for k in _IAS_WORK_TO_ROOT.keys():
+        work_dirs.push(k)
+    for wd in work_dirs:
+        if not cleanup_sharing_workspace(wd):
+            all_ok = false
+    all_ok
+
+# ---------------------------------------------------------------------------
+# Additional Verification Probes for C Wait-Port, Stage 2 A/B & SDN Receipt
+# ---------------------------------------------------------------------------
+pub fn run_c_phase_cell_selfcheck(work_dir: text) -> PhaseCellProbeReportV1:
+    if detect_os() == "windows" or not file_exists("/bin/sh"):
+        return PhaseCellProbeReportV1(
+            passed: false, checks_passed: 0,
+            fast_path_p50_ns_x100: -1, futex_wake_p50_us_x100: -1,
+            futex_wake_p95_us_x100: -1, race_rounds: -1
+        )
+    val repo = ias_repo_root_v1()
+    val probe_dir = work_dir + "/_c_phase_cell_probe"
+    expect(dir_create(probe_dir, true)).to_equal(true)
+    val bin_path = probe_dir + "/rt_phase_cell_wait_selfcheck"
+    val cc_cmd = "cc -Wall -Wextra -Werror -O2 -pthread -I\"{repo}/src/runtime\" " +
+        "\"{repo}/src/runtime/test/rt_phase_cell_wait_selfcheck.c\" " +
+        "\"{repo}/src/runtime/runtime_thread.c\" " +
+        "\"{repo}/src/runtime/test/rt_pool_characterization_stubs.c\" " +
+        "-o \"{bin_path}\""
+    val (cc_out, cc_err, cc_rc) = process_run("/bin/sh", ["-c", cc_cmd])
+    if cc_rc != 0:
+        val _clean_cc = dir_remove_all(probe_dir)
+        expect(cc_rc).to_equal(0)
+        return PhaseCellProbeReportV1(
+            passed: false, checks_passed: 0,
+            fast_path_p50_ns_x100: -1, futex_wake_p50_us_x100: -1,
+            futex_wake_p95_us_x100: -1, race_rounds: -1
+        )
+
+    var fast_samples: [i64] = []
+    var w50_samples: [i64] = []
+    var w95_samples: [i64] = []
+    var rounds: i64 = -1
+    var checks: i64 = 0
+    var run_failed = false
+    var run_i: i64 = 0
+    while run_i < 3:
+        val (run_out, run_err, run_rc) = process_run(bin_path, [])
+        if run_rc != 0:
+            run_failed = true
+            break
+        for raw_line in run_out.split("\n"):
+            val line = raw_line.trim()
+            if line.starts_with("METRICS:"):
+                for part in line.substring(8).split(","):
+                    val p = part.trim()
+                    if p.starts_with("fast_path_p50="):
+                        val num = p.replace("fast_path_p50=", "").replace("ns/op", "").trim()
+                        fast_samples.push(_parse_decimal_x100(num))
+                    elif p.starts_with("futex_wake_p50="):
+                        val num = p.replace("futex_wake_p50=", "").replace("us", "").trim()
+                        w50_samples.push(_parse_decimal_x100(num))
+                    elif p.starts_with("futex_wake_p95="):
+                        val num = p.replace("futex_wake_p95=", "").replace("us", "").trim()
+                        w95_samples.push(_parse_decimal_x100(num))
+                    elif p.starts_with("race_rounds="):
+                        rounds = p.replace("race_rounds=", "").trim().to_int() ?? -1
+            elif line.starts_with("PASS: rt_phase_cell_wait_selfcheck ("):
+                val inner = line.replace("PASS: rt_phase_cell_wait_selfcheck (", "").replace("checks)", "").trim()
+                checks = inner.to_int() ?? 0
+        run_i = run_i + 1
+
+    val _clean_probe = dir_remove_all(probe_dir)
+    expect(run_failed).to_equal(false)
+
+    val s_fast = _sort_i64(fast_samples)
+    val s_w50 = _sort_i64(w50_samples)
+    val s_w95 = _sort_i64(w95_samples)
+    val fast_x100 = if s_fast.len() > 0: s_fast[s_fast.len() / 2] else: -1
+    val w50_x100 = if s_w50.len() > 0: s_w50[s_w50.len() / 2] else: -1
+    val w95_x100 = if s_w95.len() > 0: s_w95[s_w95.len() / 2] else: -1
+    PhaseCellProbeReportV1(
+        passed: (not run_failed) and checks >= 36,
+        checks_passed: checks,
+        fast_path_p50_ns_x100: fast_x100,
+        futex_wake_p50_us_x100: w50_x100,
+        futex_wake_p95_us_x100: w95_x100,
+        race_rounds: rounds
+    )
+
+fn _lower_hir_mir_digest_for_modes(rel_path: text, req_mode: text, esc_mode: text) -> (text, text):
+    val repo = ias_repo_root_v1()
+    val full_path = "{repo}/{rel_path}"
+    val source = file_read(full_path)
+    val saved_bootstrap = env_get("SIMPLE_BOOTSTRAP")
+    val saved_req = env_get(REQUIRED_INIT_CHECK_ENV)
+    val saved_esc = env_get(INIT_CAPABILITY_ESCAPE_ENV)
+    env_set("SIMPLE_BOOTSTRAP", "0")
+    env_set(REQUIRED_INIT_CHECK_ENV, req_mode)
+    env_set(INIT_CAPABILITY_ESCAPE_ENV, esc_mode)
+    required_init_check_mode_reload_v1()
+    init_capability_escape_mode_reload_v1()
+
+    val parsed = parse_full_frontend(source, rel_path, rel_path, Logger(level: 0))
+    val parse_err = parser_has_errors()
+    var hl = HirLowering.with_filename(rel_path)
+    val hir = hl.lower_module(parsed)
+    val rep = hir_required_field_init_check_with_imports_v1(
+        hir.name, hir.path, hir.symbols, parsed.classes,
+        hir.classes, hir.structs, hir.functions,
+        hl.imported_required_init, parsed.functions, parsed.impls
+    )
+    val hir_blob = hir_module_encode(hir)
+    var mir_lower = MirLowering.new(hir.symbols)
+    val mir = mir_lower.lower_module(hir)
+    var mir_parts: [text] = ["name:{mir.name}"]
+    for func in mir_module_functions_sorted(mir):
+        mir_parts.push("fn:" + func.name + ":" + serialize_mir_function(func))
+    for st in mir_module_statics_sorted(mir):
+        mir_parts.push("static:{st.symbol.id}:{st.name}:{st.is_mutable}")
+    val mir_fp = sha256_text(mir_parts.join("\n"))
+
+    env_set("SIMPLE_BOOTSTRAP", saved_bootstrap)
+    env_set(REQUIRED_INIT_CHECK_ENV, saved_req)
+    env_set(INIT_CAPABILITY_ESCAPE_ENV, saved_esc)
+    required_init_check_mode_reload_v1()
+    init_capability_escape_mode_reload_v1()
+
+    expect(parse_err).to_equal(false)
+    expect(rep.rows.len()).to_equal(0)
+    (sha256_text(hir_blob), mir_fp)
+
+pub fn run_stage2_ab_compile_probe(work_dir: text, rel_fixture_path: text, iterations: i64) -> Stage2AbProbeReportV1:
+    val repo = ias_repo_root_v1()
+    val stage2_bin = ias_resolve_stage2_bin_v1()
+    val (hir_off, mir_off) = _lower_hir_mir_digest_for_modes(rel_fixture_path, "off", "off")
+    val (hir_on, mir_on) = _lower_hir_mir_digest_for_modes(rel_fixture_path, "error", "on")
+    val digest_match = (hir_off == hir_on) and (mir_off == mir_on)
+
+    if stage2_bin == "" or detect_os() != "linux" or not file_exists("/usr/bin/time"):
+        return Stage2AbProbeReportV1(
+            available: false,
+            digest_match: digest_match,
+            hir_digest: hir_on,
+            mir_digest: mir_on,
+            off_wall_ms: -1,
+            on_wall_ms: -1,
+            off_rss_kib: -1,
+            on_rss_kib: -1,
+            wall_delta_pct_x100: 0,
+            rss_delta_pct_x100: 0,
+            runtime_flavor: ias_runtime_flavor_v1()
+        )
+
+    val iters = if iterations > 0: iterations else: 3
+    var off_walls: [i64] = []
+    var on_walls: [i64] = []
+    var off_rss_list: [i64] = []
+    var on_rss_list: [i64] = []
+
+    val cur_path = env_get("PATH")
+    val cur_home = env_get("HOME")
+    val ab_dir = work_dir + "/stage2_ab"
+    expect(dir_create(ab_dir, true)).to_equal(true)
+    # Unmeasured warmup run so OS page cache is warm for both A/B modes
+    val warm_dir = ab_dir + "/warmup"
+    expect(dir_create(warm_dir + "/cache", true)).to_equal(true)
+    expect(dir_create(warm_dir + "/xdg", true)).to_equal(true)
+    val warm_cmd = "cd \"{warm_dir}\" && env -i PATH=\"{cur_path}\" HOME=\"{cur_home}\" " +
+        "SIMPLE_LIB=\"{repo}/src\" SIMPLE_CACHE=\"{warm_dir}/cache\" XDG_CACHE_HOME=\"{warm_dir}/xdg\" " +
+        "SIMPLE_REQUIRED_INIT_CHECK=\"off\" SIMPLE_INIT_CAPABILITY_ESCAPE=\"off\" " +
+        "\"{stage2_bin}\" compile \"{repo}/{rel_fixture_path}\" --format=smf -o \"{warm_dir}/out.smf\" >/dev/null 2>&1"
+    val (_wo, _we, _wrc) = process_run("/bin/sh", ["-c", warm_cmd])
+
+    var compile_failed = false
+    var i: i64 = 0
+    while i < iters:
+        val modes = if i % 2 == 0: ["off", "on"] else: ["on", "off"]
+        for mode in modes:
+            val req = if mode == "off": "off" else: "error"
+            val esc = if mode == "off": "off" else: "on"
+            val run_dir = ab_dir + "/{mode}_{i}"
+            expect(dir_create(run_dir + "/cache", true)).to_equal(true)
+            expect(dir_create(run_dir + "/xdg", true)).to_equal(true)
+            val out_smf = run_dir + "/out.smf"
+            val tlog = run_dir + "/time.log"
+            val cmd = "cd \"{run_dir}\" && env -i PATH=\"{cur_path}\" HOME=\"{cur_home}\" " +
+                "SIMPLE_LIB=\"{repo}/src\" SIMPLE_CACHE=\"{run_dir}/cache\" XDG_CACHE_HOME=\"{run_dir}/xdg\" " +
+                "SIMPLE_REQUIRED_INIT_CHECK=\"{req}\" SIMPLE_INIT_CAPABILITY_ESCAPE=\"{esc}\" " +
+                "/usr/bin/time -v \"{stage2_bin}\" compile \"{repo}/{rel_fixture_path}\" --format=smf -o \"{out_smf}\" >/dev/null 2>\"{tlog}\""
+            val t0 = time_now_unix_micros()
+            val (_out, _err, rc) = process_run("/bin/sh", ["-c", cmd])
+            val dt_ms = (time_now_unix_micros() - t0) / 1000
+            if rc != 0 or not file_exists(out_smf) or file_read_bytes(out_smf).len() <= 0:
+                compile_failed = true
+                break
+            val ttxt = file_read(tlog)
+            var rss_kib: i64 = 0
+            for raw_line in ttxt.split("\n"):
+                val line = raw_line.trim()
+                if line.starts_with("Maximum resident set size (kbytes):"):
+                    val val_str = line.replace("Maximum resident set size (kbytes):", "").trim()
+                    rss_kib = val_str.to_int() ?? 0
+            if mode == "off":
+                off_walls.push(dt_ms)
+                off_rss_list.push(rss_kib)
+            else:
+                on_walls.push(dt_ms)
+                on_rss_list.push(rss_kib)
+        if compile_failed:
+            break
+        i = i + 1
+
+    val _clean_ab = dir_remove_all(ab_dir)
+    if compile_failed:
+        expect(compile_failed).to_equal(false)
+        return Stage2AbProbeReportV1(
+            available: false, digest_match: digest_match,
+            hir_digest: hir_on, mir_digest: mir_on,
+            off_wall_ms: -1, on_wall_ms: -1, off_rss_kib: -1, on_rss_kib: -1,
+            wall_delta_pct_x100: 0, rss_delta_pct_x100: 0,
+            runtime_flavor: "stage2_pinned_binary+" + ias_runtime_flavor_v1()
+        )
+    val s_off_w = _sort_i64(off_walls)
+    val s_on_w = _sort_i64(on_walls)
+    val s_off_r = _sort_i64(off_rss_list)
+    val s_on_r = _sort_i64(on_rss_list)
+    val mid = iters / 2
+    val off_w = s_off_w[mid]
+    val on_w = s_on_w[mid]
+    val off_r = s_off_r[mid]
+    val on_r = s_on_r[mid]
+    val wall_delta_x100 = if off_w > 0: ((on_w - off_w) * 10000) / off_w else: 0
+    val rss_delta_x100 = if off_r > 0: ((on_r - off_r) * 10000) / off_r else: 0
+
+    Stage2AbProbeReportV1(
+        available: true,
+        digest_match: digest_match,
+        hir_digest: hir_on,
+        mir_digest: mir_on,
+        off_wall_ms: off_w,
+        on_wall_ms: on_w,
+        off_rss_kib: off_r,
+        on_rss_kib: on_r,
+        wall_delta_pct_x100: wall_delta_x100,
+        rss_delta_pct_x100: rss_delta_x100,
+        runtime_flavor: "stage2_pinned_binary+" + ias_runtime_flavor_v1()
+    )
+
+pub fn emit_and_verify_sharing_receipt_sdn(work_dir: text, receipt: FrozenAsyncSharingReceiptV1) -> text:
+    val sdn_path = work_dir + "/frozen_async_sharing_receipt_v1.sdn"
+    val content =
+        "schema: \"simple.frozen-async-sharing-receipt/v1\"\n" +
+        "compiler_epoch: {receipt.compiler_epoch}\n" +
+        "required_init_mode: \"{receipt.required_init_mode}\"\n" +
+        "capability_escape_enabled: {receipt.capability_escape_enabled}\n" +
+        "async_init_slots_allocated: {receipt.async_init_slots_allocated}\n" +
+        "async_init_cycles_rejected: {receipt.async_init_cycles_rejected}\n" +
+        "canonical_cache_kind_id: {receipt.canonical_cache_kind_id}\n" +
+        "frozen_blobs_mapped: {receipt.frozen_blobs_mapped}\n" +
+        "shared_mapped_bytes: {receipt.shared_mapped_bytes}\n" +
+        "pss_savings_ratio_pct: {receipt.pss_savings_ratio_pct}\n" +
+        "platform: \"{receipt.platform}\"\n" +
+        "runtime_flavor: \"{receipt.runtime_flavor}\"\n"
+    assert(file_write(sdn_path, content), "failed to write {sdn_path}")
+    val parsed = sdn_parse_strict_v1(content, sdn_strict_limits_v1())
+    assert(parsed.is_ok(), "generated receipt SDN failed strict parse")
+    sdn_path

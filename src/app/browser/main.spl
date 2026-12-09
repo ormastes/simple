@@ -11,6 +11,7 @@ use app.browser.render_lane.{browser_backend_preference_from_text}
 use app.browser.browser_types.{
     BrowserFlag, BrowserPortNumber, BrowserShellConfig
 }
+use app.browser.gui_theme_v1.{apply_browser_gui_theme_to_engine_and_wm_v1}
 use app.browser.bookmark_store.{
     bookmark_store_default_path, bookmark_store_load_sdn,
     bookmark_store_save_sdn, export_bookmarks_json_file,
@@ -19,6 +20,8 @@ use app.browser.bookmark_store.{
 use app.browser.navigation_controller.{BrowserNavigationController}
 use app.browser.interactive_shell.{browser_run_interactive_shell}
 use app.browser.sandbox_status.{browser_sandbox_status, browser_sandbox_status_line}
+use app.browser.service.cli_dispatch.{cli_browser_is_semantic_command, cli_browser_semantic_dispatch}
+use app.browser.service.session_adapter.{browser_cli_page_url, browser_cli_live_page_dispatch}
 use std.common.json.{json_escape_string}
 
 val TOOL_NAME = "Simple Browser"
@@ -61,6 +64,18 @@ fn main() -> i64:
         browser_print_error(log_opts.log_mode, browser_sandbox_status_line(sandbox))
         return 1
 
+    # Backend-only (no window) semantic commands: `tabs`, `tab show`, `find`,
+    # `node describe` against `--page <url>`, or the `--demo` broker.
+    if cli_browser_is_semantic_command(args):
+        val outcome = if browser_cli_page_url(raw_args) != "": browser_cli_live_page_dispatch(raw_args) else: cli_browser_semantic_dispatch(raw_args)
+        match outcome:
+            Ok(output):
+                print output
+                return 0
+            Err(reason):
+                browser_print_error(log_opts.log_mode, reason)
+                return 1
+
     val unknown = browser_first_unknown_option(args)
     if unknown != "":
         val message = "Unknown browser option: {unknown}"
@@ -74,6 +89,10 @@ fn main() -> i64:
             browser_print_error(log_opts.log_mode, reason)
             return 1
 
+    val active_theme = apply_browser_gui_theme_to_engine_and_wm_v1(
+        shell_config.theme_id, shell_config.reduced_motion, BrowserFlag.Off
+    )
+
     if shell_config.open_window == BrowserFlag.On:
         return if browser_run_interactive_shell(shell_config) == BrowserFlag.On: 0 else: 1
 
@@ -85,6 +104,7 @@ fn main() -> i64:
     var config = RenderConfig.default()
     config.adapter_name = "browser"
     config.asset_path = url
+    config.theme = active_theme.theme_id
     config.format = if log_opts.log_mode == "json": "html" else: "text"
     val result = render_browser(config)
     # Page-load failure is reported truthfully: non-zero exit, and the json
@@ -151,11 +171,16 @@ fn print_help():
     print "  --open                        Launch the browser in a real GUI window (blocks until closed)"
     print "  --url=<url>                   Initial URL to open (default: {DEFAULT_URL})"
     print "  --backend=vulkan|directx|cpu|auto  Select 2D/GPU render backend (default: auto)"
+    print "  --theme=fluid_light|fluid_dark|aetheric_dark|aqua_light|auto  Select GUI theme"
+    print "  --reduced-motion              Honor prefers-reduced-motion: reduce"
     print "  --bookmarks-file=<path>       Path to bookmarks.sdn store"
     print "  --export-bookmarks-json=<p>   Export bookmarks to JSON file"
     print "  --import-bookmarks-json=<p>   Import bookmarks from JSON file into bookmarks.sdn"
     print "  --ui-access-port=<port>       Enable UI access automation hook on port"
     print "  --sandbox-status              Report sandbox posture (jailed/unjailed) and exit"
+    print ""
+    print "Backend-only commands (no window; run `service-help` for the full list):"
+    print "  tabs|tab show <tab_id>|find --tab <tab_id>|node describe <tab_id> <id>  with --page <http(s) url> [--json]"
     print ""
     print "Environment:"
     print "  SIMPLE_BROWSER_VIEWPORT=WxH  Page/window size in device pixels (default 3840x2160)"
@@ -202,12 +227,13 @@ fn browser_clean_log_args(args: [text]) -> [text]:
     cleaned
 
 fn browser_is_value_option(arg: text) -> bool:
-    arg == "--backend" or arg == "--bookmarks-file" or
+    arg == "--backend" or arg == "--theme" or arg == "--bookmarks-file" or
         arg == "--export-bookmarks-json" or arg == "--import-bookmarks-json" or
         arg == "--url" or arg == "--ui-access-port"
 
 fn browser_is_eq_option(arg: text) -> bool:
-    arg.starts_with("--backend=") or arg.starts_with("--bookmarks-file=") or
+    arg.starts_with("--backend=") or arg.starts_with("--theme=") or
+        arg.starts_with("--bookmarks-file=") or
         arg.starts_with("--export-bookmarks-json=") or arg.starts_with("--import-bookmarks-json=") or
         arg.starts_with("--url=") or arg.starts_with("--ui-access-port=")
 
@@ -215,7 +241,7 @@ fn browser_first_unknown_option(args: [text]) -> text:
     var i = 0
     while i < args.len():
         val arg = args[i]
-        if arg == "--open" or arg == "--sandbox-status" or browser_is_eq_option(arg):
+        if arg == "--open" or arg == "--sandbox-status" or arg == "--reduced-motion" or browser_is_eq_option(arg):
             i = i + 1
         elif browser_is_value_option(arg):
             i = i + 2
@@ -228,6 +254,8 @@ fn browser_first_unknown_option(args: [text]) -> text:
 fn browser_parse_shell_config(args: [text]) -> Result<BrowserShellConfig, text>:
     var url = ""
     var backend_raw = "auto"
+    var theme_id = "auto"
+    var reduced_motion = BrowserFlag.Off
     var bookmarks_file = ""
     var export_json = ""
     var import_json = ""
@@ -242,6 +270,17 @@ fn browser_parse_shell_config(args: [text]) -> Result<BrowserShellConfig, text>:
             i = i + 1
         elif arg == "--sandbox-status":
             i = i + 1
+        elif arg == "--reduced-motion":
+            reduced_motion = BrowserFlag.On
+            i = i + 1
+        elif arg.starts_with("--theme="):
+            theme_id = arg.slice(8, arg.byte_len())
+            i = i + 1
+        elif arg == "--theme":
+            if i + 1 >= args.len():
+                return Err("--theme requires a theme id (fluid_light, fluid_dark, aetheric_dark, aqua_light, or auto)")
+            theme_id = args[i + 1]
+            i = i + 2
         elif arg.starts_with("--backend="):
             backend_raw = arg.slice(10, arg.byte_len())
             i = i + 1
@@ -311,7 +350,9 @@ fn browser_parse_shell_config(args: [text]) -> Result<BrowserShellConfig, text>:
         export_bookmarks_json: export_json,
         import_bookmarks_json: import_json,
         ui_access_port: BrowserPortNumber(value: ui_access_port),
-        open_window: open_window
+        open_window: open_window,
+        theme_id: theme_id,
+        reduced_motion: reduced_motion
     ))
 
 fn browser_has_option(args: [text], name: text) -> bool:

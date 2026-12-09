@@ -183,6 +183,119 @@ impl Lowerer {
         }
     }
 
+    /// The non-abstract methods of `trait_name` that this module's calls on
+    /// `type_name` bind to an INHERITED default. The decision is the native
+    /// project binder's (`imports.rs` `inherit_trait_defaults`, by declaring
+    /// identity): a default is listed only when this module binds
+    /// `Type.method` to one of its inherited-default symbols, so a type's own
+    /// method of that name -- declared in any file -- and a same-named
+    /// unrelated type never get the default's signature. With no binder table
+    /// (outside a native project) nothing is inherited. The trait is looked up
+    /// in the declaring file, then among the traits that file imports.
+    fn inherited_trait_defaults(
+        &self,
+        type_name: &str,
+        trait_name: &str,
+        block_methods: &[simple_parser::ast::FunctionDef],
+        items: &[Node],
+        declaration_file: &std::path::Path,
+    ) -> Vec<simple_parser::ast::FunctionDef> {
+        let (Some(symbols), Some(bindings)) = (self.inherited_default_symbols.as_ref(), self.qualified_import_functions.as_ref())
+        else {
+            return Vec::new();
+        };
+        let binds_inherited = |method: &str| {
+            bindings
+                .get(&format!("{type_name}.{method}"))
+                .is_some_and(|bound| symbols.contains(bound))
+        };
+        let imported_decl;
+        let trait_def = match items.iter().find_map(|item| match item {
+            Node::Trait(t) if t.name == trait_name => Some(t),
+            _ => None,
+        }) {
+            Some(local) => local,
+            None => match self.trait_declaration_in_file(trait_name, Some(declaration_file)) {
+                Some(decl) => {
+                    imported_decl = decl;
+                    &imported_decl.declaration
+                }
+                None => return Vec::new(),
+            },
+        };
+        trait_def
+            .methods
+            .iter()
+            .filter(|m| !m.is_abstract && !block_methods.iter().any(|own| own.name == m.name) && binds_inherited(&m.name))
+            .cloned()
+            .collect()
+    }
+
+    /// Signatures of the trait defaults an imported type inherits through an
+    /// `impl Trait for T` block, a struct trait header (`struct T(Trait):`, an
+    /// `@implements(Trait)` attribute) or a `class T with Trait`. Without them a
+    /// default returning `f64` was read across modules as a raw int word. Rows
+    /// never replace a signature already registered (an own method always
+    /// wins); a default whose signature names a type this importer cannot
+    /// resolve stays unknown, as before.
+    fn register_inherited_trait_default_signatures(
+        &mut self,
+        type_name: &str,
+        trait_names: &[String],
+        block_methods: &[simple_parser::ast::FunctionDef],
+        items: &[Node],
+        declaration_file: &std::path::Path,
+        own_consts: &super::module_lowering::ConstLiteralCensus,
+        declared_aliases: &std::collections::HashMap<String, simple_parser::ast::Type>,
+    ) {
+        for trait_name in trait_names {
+            let inherited = self.inherited_trait_defaults(type_name, trait_name, block_methods, items, declaration_file);
+            if inherited.is_empty() {
+                continue;
+            }
+            self.record_imported_method_defaults(type_name, &inherited, items, own_consts);
+            self.register_imported_methods_param_types(type_name, None, &[], &inherited, declared_aliases);
+            for method in &inherited {
+                let Ok(ret_ty) = self.resolve_type_opt(&method.return_type) else { continue };
+                let method_full_name = format!("{}.{}", type_name, method.name);
+                self.globals.entry(method_full_name.clone()).or_insert(ret_ty);
+                self.method_return_types.entry(method_full_name.clone()).or_insert(ret_ty);
+                self.imported_function_names.insert(method_full_name);
+            }
+        }
+    }
+
+    /// Field `= default`s of an IMPORTED struct/class as a constructing module
+    /// may lower them. `register_struct`/`register_class` record the defaults
+    /// verbatim, and an omitted field is lowered in the CONSTRUCTING module's
+    /// scope, where a bare global of the declaring file is an untyped name:
+    /// `y: i64 = B` with `val B = 11` stored 1 (a tagged-value decode of the
+    /// raw word). A default that is the bare name of a scalar-literal
+    /// `const`/`val` of the declaring file (and no function of that name)
+    /// becomes that literal -- the same rule `imported_call_site_defaults`
+    /// applies to imported free-function defaults. Any other default is kept.
+    fn resolve_imported_field_defaults(
+        &mut self,
+        type_name: &str,
+        items: &[Node],
+        own_consts: &super::module_lowering::ConstLiteralCensus,
+    ) {
+        let Some(defaults) = self.struct_field_defaults.get_mut(type_name) else {
+            return;
+        };
+        for default in defaults.values_mut() {
+            let Expr::Identifier(name) = &*default else {
+                continue;
+            };
+            if items.iter().any(|item| matches!(item, Node::Function(f) if f.name == *name)) {
+                continue;
+            }
+            if let Some(literal) = own_consts.get(&(None, name.clone())).cloned().flatten() {
+                *default = literal;
+            }
+        }
+    }
+
     /// Parameter names and defaults of an imported enum or trait method: lets a
     /// named-argument method call bind by name (and fill omitted defaults).
     fn record_imported_method_names(
@@ -205,7 +318,7 @@ impl Lowerer {
         }
     }
 
-    fn hir_types_structurally_equal(
+    pub(super) fn hir_types_structurally_equal(
         &self,
         a: TypeId,
         b: TypeId,
@@ -1003,12 +1116,23 @@ impl Lowerer {
                         };
                         self.globals.insert(class_def.name.clone(), class_type_id);
                         self.record_imported_type_owner(&class_def.name);
+                        self.resolve_imported_field_defaults(&class_def.name, items, &own_consts);
                         self.record_imported_method_defaults(&class_def.name, &class_def.methods, items, &own_consts);
                         self.register_imported_methods_param_types(
                             &class_def.name,
                             Some(class_type_id),
                             &class_def.generic_params,
                             &class_def.methods,
+                            &declared_aliases,
+                        );
+                        let class_traits: Vec<String> = class_def.mixins.iter().map(|m| m.name.clone()).collect();
+                        self.register_inherited_trait_default_signatures(
+                            &class_def.name,
+                            &class_traits,
+                            &class_def.methods,
+                            items,
+                            declaration_file,
+                            &own_consts,
                             &declared_aliases,
                         );
                         imported_count += 1;
@@ -1072,12 +1196,32 @@ impl Lowerer {
                         };
                         self.globals.insert(struct_def.name.clone(), struct_type_id);
                         self.record_imported_type_owner(&struct_def.name);
+                        self.resolve_imported_field_defaults(&struct_def.name, items, &own_consts);
                         self.record_imported_method_defaults(&struct_def.name, &struct_def.methods, items, &own_consts);
                         self.register_imported_methods_param_types(
                             &struct_def.name,
                             Some(struct_type_id),
                             &struct_def.generic_params,
                             &struct_def.methods,
+                            &declared_aliases,
+                        );
+                        let struct_traits: Vec<String> = struct_def
+                            .attributes
+                            .iter()
+                            .filter(|a| a.name == "implements")
+                            .filter_map(|a| a.args.as_ref()?.first())
+                            .filter_map(|arg| match arg {
+                                Expr::Identifier(name) => Some(name.clone()),
+                                _ => None,
+                            })
+                            .collect();
+                        self.register_inherited_trait_default_signatures(
+                            &struct_def.name,
+                            &struct_traits,
+                            &struct_def.methods,
+                            items,
+                            declaration_file,
+                            &own_consts,
                             &declared_aliases,
                         );
                         imported_count += 1;
@@ -1300,6 +1444,17 @@ impl Lowerer {
                             })();
                             self.restore_impl_signature_scope(saved_scope);
                             loop_res?;
+                            if let Some(trait_name) = &impl_block.trait_name {
+                                self.register_inherited_trait_default_signatures(
+                                    type_name,
+                                    std::slice::from_ref(trait_name),
+                                    &impl_block.methods,
+                                    items,
+                                    declaration_file,
+                                    &own_consts,
+                                    &declared_aliases,
+                                );
+                            }
                             imported_count += 1;
                         }
                     }

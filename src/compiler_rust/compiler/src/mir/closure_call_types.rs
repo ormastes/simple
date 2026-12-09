@@ -14,10 +14,13 @@
 //! f(32)
 //! ```
 //!
-//! Here the callee is a plain local. HIR types a `Lambda` expression as its
-//! BODY type, never as a `HirType::Function`, so the local's type is not a
-//! function type and the signature falls back to `ANY` for the result and every
-//! parameter. An untyped call boundary is unimplementable for the Cranelift
+//! Here the callee is a plain local. Before todo 1110, HIR typed a `Lambda`
+//! expression as its BODY type, so the local's type was not a function type
+//! and the signature fell back to `ANY` for the result and every parameter.
+//! Since todo 1110 the lambda (and so the local) is typed `fn(params) -> body`
+//! and `function_signature_for_callee` declares that signature at the call
+//! site itself; this pass remains for closure values whose callee expression
+//! still has no function type (an `any`-typed slot). An untyped call boundary is unimplementable for the Cranelift
 //! closure ABI: a tagged encoding mis-decodes an f64, a raw encoding mis-decodes
 //! an i64, and neither is right for both — which is exactly why the previous
 //! closure-ABI attempt had to be reverted. See
@@ -188,11 +191,12 @@ fn propagate_in_function(function: &mut MirFunction) {
     let (reg_sig, addr_local, local_sig) = closure_flow(function);
     let body_blocks = outlined_body_blocks(function);
 
-    // The local that holds a closure is typed by HIR as the LAMBDA BODY's type
-    // (HIR has no function type for a lambda), so `val f = \\x: x * 1.5` gives
-    // the slot type f64 and the `Store`/`Load` pair moves the closure POINTER
-    // as an f64 — Cranelift then rejects `load.i64` on it. The slot holds an
-    // address; retype it.
+    // A local that holds a closure must move it as a pointer. Before todo 1110
+    // HIR typed it as the LAMBDA BODY's type, so `val f = \\x: x * 1.5` gave
+    // the slot type f64 and the `Store`/`Load` pair moved the closure POINTER
+    // as an f64 — Cranelift then rejected `load.i64` on it. A function-typed
+    // local is already pointer-sized; any other closure-holding slot is
+    // retyped here.
     let closure_locals: Vec<usize> = local_sig
         .iter()
         .filter(|(_, sig)| sig.is_some())

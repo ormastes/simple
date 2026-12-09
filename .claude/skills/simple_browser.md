@@ -77,3 +77,8 @@ silently reverted by a concurrent session's operation before you get a
 chance to commit them (already happened once to this app during
 development). Land new work via plumbing CAS promptly rather than leaving
 it uncommitted for multiple turns.
+
+## Unified GUI Theme & Media Preferences (2026-12-08)
+
+- `src/app/browser/gui_theme_v1.spl` is the single GUI theme authority (`aetheric_dark`, `fluid_dark`, `fluid_light`, `aqua_light`), wired into `main.spl` (`--theme`, `--reduced-motion`), `interactive_shell.spl` (`BrowserChromePaletteV1`), `render_adapter.spl` (`data-wm-theme*` + metadata), and `browser_engine` (`simple_web_configure_media_preferences`).
+- Never hardcode `CHROME_*` color constants inside `interactive_shell.spl` or `.browser-viewport` backgrounds in `render_adapter.spl`. Verify via `test/01_unit/app/browser/browser_gui_theme_media_spec.spl` and `test/03_system/app/browser/feature/browser_gui_theme_and_carbon_qual_spec.spl`.

@@ -1,0 +1,329 @@
+#!/bin/sh
+# check-pure-simple-parse-tree.shs — every src/**/*.spl must parse with the
+# PURE-SIMPLE parser; pre-existing failures are frozen in a baseline.
+#
+# WHY: the Rust seed accepts grammar the pure-Simple parser rejects
+# (`Some(mut x)`, `Ok(mut x)`, `\(a, b):`, `\():`). `bin/simple run/test` parse
+# with the seed, so specs stay green while every self-hosted / Stage 2 /
+# full-CLI native build stops in the parse phase on the first such file. That
+# broke the release tip twice on 2026-12-09 (#15639, #15640). See
+# doc/08_tracking/bug/pure_simple_parser_mut_pattern_paren_lambda_divergence_2026-12-09.md
+#
+# ORACLE: `$SIMPLE_BIN src/app/check/parse_tree_main.spl <list>` — a parse-only
+# worker over the pure-Simple parser SOURCE (parse_module_silent_checked, the
+# entry `simple lint` uses). It prints PARSE-OK / PARSE-FAIL / PARSE-UNREADABLE
+# per file and a `PARSE-DONE <n>` trailer. The seed is an acceptable runner:
+# it interprets the pure-Simple parser; it does not parse the files itself
+# (proved by the selftest: the seed accepts `\(a, b):`, the worker rejects it).
+#
+# SCOPE: src/**/*.spl minus src/compiler_rust/** and any */vendor/* path.
+# `find -type f` does not follow symlinked directories, so the four symlinks
+# src/app/{t32_lsp_mcp,cmm_lsp,t32_cli,mcp_t32} (into examples/10_tooling/
+# trace32_tools/) are NOT scanned; their sources live outside src/.
+#
+# FAIL CLOSED: an unreadable source (read error, or non-zero size that reads
+# back empty: permission denied, invalid UTF-8) is ERROR and can never be
+# baselined. A worker exit other than 0, a missing trailer, a trailer count
+# that differs from the chunk, or a record for a path outside the chunk is
+# ERROR. A NEW failure is re-parsed ALONE before it is reported; if it parses
+# alone the batch result is unexplained and the verdict is ERROR, never PASS.
+#
+# BASELINE: scripts/check/pure_simple_parse_tree_baseline.txt, one repo-relative
+# path per line. A failing path not in it FAILS; a baselined path that now
+# parses (or no longer exists) is STALE and FAILS. --generate-baseline is for
+# reviewed updates only; do not "fix" a FAIL with it.
+#
+# BOOTSTRAP ROW: `pure-simple-parse-tree` is in TODO mode, not automated. An
+# automated bootstrap row that exits non-zero is FATAL to bootstrap-from-scratch.sh,
+# which runs with the Stage 4 binary as SIMPLE_BIN, and the worker is unproven
+# there: the self-hosted interpreter has no rt_io_file_seek arm, so every std
+# file read fails (doc/08_tracking/bug/selfhosted_interpreter_rt_io_file_seek_unbound_2026-12-09.md).
+# Promote it to automated only after one PASS recorded with a real Stage 4
+# SIMPLE_BIN. Gate and baseline have been measured under the seed only.
+#
+# The worker fails closed (ERROR, never PASS) when it runs from a tree without
+# .git at its root, e.g. a git-archive export: private_import_baseline only
+# applies at the repo root. --root fixtures need no .git; the worker's own
+# checkout (this script's tree) does. (From review 2026-12-09; not re-measured here.)
+#
+# COST: whole tree 20478 files in ~167 s (4 jobs x 400, seed, aarch64, 3.5 GB peak
+# RSS, 2026-12-09); too slow for the 20 s push tier and fast-gates has no binary,
+# so this is a bootstrap-tier automated row, not a push/local row.
+#
+# Usage:
+#   sh scripts/check/check-pure-simple-parse-tree.shs [--root DIR] [--baseline FILE]
+#        [--jobs N] [--chunk N] [--generate-baseline]
+#   sh scripts/check/check-pure-simple-parse-tree.shs --selftest
+# Env: SIMPLE_BIN (default <root>/bin/simple), PURE_PARSE_TIMEOUT_S (per chunk, default 900)
+# Verdict (last stdout line):
+#   PASS  — <n> file(s) parsed, <k> baselined failure(s), 0 new, 0 stale   exit 0
+#   FAIL  — <n> file(s) parsed, new: <paths>; stale: <paths>               exit 1
+#   ERROR — nothing was checked (<reason>)                                 exit 2
+set -u
+_hs_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_hs_root/scripts/lib/host.shs"
+
+SELF_ROOT=$_hs_root
+ROOT=$SELF_ROOT
+BASELINE=""
+JOBS=${PURE_PARSE_JOBS:-4}
+CHUNK=${PURE_PARSE_CHUNK:-400}
+TIMEOUT_S=${PURE_PARSE_TIMEOUT_S:-900}
+GENERATE=0
+SELFTEST_ONLY=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --root) ROOT=${2:-}; shift 2 ;;
+        --baseline) BASELINE=${2:-}; shift 2 ;;
+        --jobs) JOBS=${2:-}; shift 2 ;;
+        --chunk) CHUNK=${2:-}; shift 2 ;;
+        --generate-baseline) GENERATE=1; shift ;;
+        --selftest) SELFTEST_ONLY=1; shift ;;
+        *) echo "ERROR — nothing was checked (unknown argument: $1)"; exit 2 ;;
+    esac
+done
+case "$JOBS" in ''|*[!0-9]*|0) echo "ERROR — nothing was checked (--jobs must be a positive integer)"; exit 2 ;; esac
+case "$CHUNK" in ''|*[!0-9]*|0) echo "ERROR — nothing was checked (--chunk must be a positive integer)"; exit 2 ;; esac
+[ -n "$BASELINE" ] || BASELINE="$ROOT/scripts/check/pure_simple_parse_tree_baseline.txt"
+WORKER="$SELF_ROOT/src/app/check/parse_tree_main.spl"
+
+# list_files ROOT OUT — repo-relative scope list, sorted.
+list_files() {
+    ( cd "$1" 2>/dev/null && find src -name '*.spl' -type f 2>/dev/null ) \
+        | grep -v '^src/compiler_rust/' | grep -v '/vendor/' | LC_ALL=C sort > "$2"
+}
+
+# run_chunk SIMPLE ROOT LIST OUT — runs the worker; writes rc to OUT.rc.
+run_chunk() {
+    ( cd "$2" && PURE_PARSE_LIST="$3" timeout "$TIMEOUT_S" "$1" "$WORKER" "$3" ) > "$4" 2>"$4.err" < /dev/null
+    _rc=$?
+    echo "$_rc" > "$4.rc"
+}
+
+# check_chunk LIST OUT FAILS — validates one chunk's output (fail closed),
+# appends failing paths to FAILS. Prints a reason and returns 2 on ERROR.
+check_chunk() {
+    _rc=$(cat "$2.rc" 2>/dev/null || echo missing)
+    if [ "$_rc" != 0 ]; then
+        echo "worker exit $_rc on $(basename "$1") ($(grep -v '^\[' "$2.err" 2>/dev/null | tail -n 1))"
+        return 2
+    fi
+    _want=$(grep -c . "$1" | tr -d ' ')
+    _done=$(awk -F '\t' '$1 == "PARSE-DONE" { print $2 }' "$2" | tail -n 1)
+    if [ "$_done" != "$_want" ]; then
+        echo "trailer PARSE-DONE '$_done' != $_want file(s) in $(basename "$1")"
+        return 2
+    fi
+    _recs=$(awk -F '\t' '$1 == "PARSE-OK" || $1 == "PARSE-FAIL" || $1 == "PARSE-UNREADABLE"' "$2" | grep -c . | tr -d ' ')
+    if [ "$_recs" != "$_want" ]; then
+        echo "$_recs record(s) for $_want file(s) in $(basename "$1")"
+        return 2
+    fi
+    _foreign=$(awk -F '\t' 'NR == FNR { want[$0] = 1; next }
+        ($1 == "PARSE-OK" || $1 == "PARSE-FAIL" || $1 == "PARSE-UNREADABLE") && !($2 in want) { print $2 }' "$1" "$2" | head -n 1)
+    if [ -n "$_foreign" ]; then
+        echo "record for a path outside the chunk: $_foreign"
+        return 2
+    fi
+    # An unreadable file (read error, or non-zero size that reads back empty:
+    # permission denied, invalid UTF-8) was not parsed at all, so it can
+    # never be baselined: the whole run is ERROR, naming it.
+    _unread=$(awk -F '\t' '$1 == "PARSE-UNREADABLE" { print $2 }' "$2" | head -n 1)
+    if [ -n "$_unread" ]; then
+        echo "unreadable source (not parsed): $_unread"
+        return 2
+    fi
+    awk -F '\t' '$1 == "PARSE-FAIL" { print $2 }' "$2" >> "$3"
+    awk -F '\t' '$1 == "PARSE-FAIL" { print $2 ": " $3 }' "$2" >> "$3.why"
+    return 0
+}
+
+# scan SIMPLE ROOT WORKDIR — sets SCAN_N, writes WORKDIR/fails (sorted).
+# Prints a reason and returns 2 on ERROR.
+scan() {
+    _s=$1; _r=$2; _w=$3
+    mkdir -p "$_w" || { echo "cannot create $_w"; return 2; }
+    list_files "$_r" "$_w/files"
+    SCAN_N=$(grep -c . "$_w/files" | tr -d ' ')
+    if [ "$SCAN_N" -eq 0 ]; then
+        echo "no src/**/*.spl in scope under $_r"
+        return 2
+    fi
+    split -l "$CHUNK" "$_w/files" "$_w/chunk." || { echo "split failed"; return 2; }
+    : > "$_w/fails"; : > "$_w/fails.why"
+    _running=0
+    for _c in "$_w"/chunk.*; do
+        case "$_c" in *.out|*.rc|*.err) continue ;; esac
+        run_chunk "$_s" "$_r" "$_c" "$_c.out" &
+        _running=$((_running + 1))
+        if [ "$_running" -ge "$JOBS" ]; then wait; _running=0; fi
+    done
+    wait
+    for _c in "$_w"/chunk.*; do
+        case "$_c" in *.out|*.rc|*.err) continue ;; esac
+        check_chunk "$_c" "$_c.out" "$_w/fails" || return 2
+    done
+    LC_ALL=C sort -u "$_w/fails" > "$_w/fails.s" && mv "$_w/fails.s" "$_w/fails"
+    return 0
+}
+
+# confirm_alone SIMPLE ROOT WORKDIR PATHS_FILE — every path must fail alone.
+confirm_alone() {
+    while IFS= read -r _p; do
+        [ -n "$_p" ] || continue
+        printf '%s\n' "$_p" > "$3/alone.list"
+        run_chunk "$1" "$2" "$3/alone.list" "$3/alone.out"
+        : > "$3/alone.fails"
+        check_chunk "$3/alone.list" "$3/alone.out" "$3/alone.fails" >/dev/null || { echo "re-parse of $_p alone did not finish"; return 2; }
+        grep -qxF "$_p" "$3/alone.fails" || { echo "$_p failed in its batch but parses alone (batch state leak)"; return 2; }
+    done < "$4"
+    return 0
+}
+
+# compare FAILS BASELINE OUTDIR — writes OUTDIR/new, OUTDIR/stale; returns 1 if either is non-empty.
+compare() {
+    grep -v '^[[:space:]]*#' "$2" 2>/dev/null | grep . | LC_ALL=C sort -u > "$3/base"
+    LC_ALL=C comm -23 "$1" "$3/base" > "$3/new"
+    LC_ALL=C comm -13 "$1" "$3/base" > "$3/stale"
+    [ -s "$3/new" ] || [ -s "$3/stale" ] && return 1
+    return 0
+}
+
+joined() { tr '\n' ' ' < "$1" | sed 's/ $//'; }
+
+ST_FAIL=0
+ST_N=0
+ST_SKIP=0
+st() { ST_N=$((ST_N + 1)); if [ "$2" = ok ]; then echo "selftest: ok   — $1"; else echo "selftest: FAIL — $1"; ST_FAIL=$((ST_FAIL + 1)); fi; }
+
+selftest() {
+    _t=$(mktemp -d 2>/dev/null) || { echo "ERROR — nothing was checked (selftest: mktemp failed)"; exit 2; }
+    _sb=${SIMPLE_BIN:-$SELF_ROOT/bin/simple}
+
+    # 1. empty tree -> ERROR (no binary needed)
+    mkdir -p "$_t/empty/src"
+    _o=$(scan "$_sb" "$_t/empty" "$_t/w0"); _rc=$?
+    [ "$_rc" -eq 2 ] && st "empty tree is ERROR ($_o)" ok || st "empty tree is ERROR (rc=$_rc)" bad
+
+    # 2. fake worker that crashes -> ERROR, never a pass
+    mkdir -p "$_t/one/src"; printf 'fn main() -> i64:\n    0\n' > "$_t/one/src/a.spl"
+    printf '#!/bin/sh\nexit 139\n' > "$_t/crash"; chmod +x "$_t/crash"
+    _o=$(scan "$_t/crash" "$_t/one" "$_t/w1"); _rc=$?
+    [ "$_rc" -eq 2 ] && st "crashing worker is ERROR" ok || st "crashing worker is ERROR (rc=$_rc)" bad
+
+    # 3. fake worker with a short trailer -> ERROR
+    printf '#!/bin/sh\necho "PARSE-DONE\t0"\n' > "$_t/short"; chmod +x "$_t/short"
+    _o=$(scan "$_t/short" "$_t/one" "$_t/w2"); _rc=$?
+    [ "$_rc" -eq 2 ] && st "missing records / short trailer is ERROR" ok || st "short trailer is ERROR (rc=$_rc)" bad
+
+    # 4-7. REAL pure-Simple parser over fixtures
+    mkdir -p "$_t/fx/src/compiler_rust" "$_t/fx/src/x/vendor"
+    printf 'fn main() -> i64:\n    val f = \\a, b: a + b\n    match Some(1):\n        Some(x): return f(x, 1)\n        None: return 0\n' > "$_t/fx/src/good.spl"
+    printf 'fn main() -> i64:\n    match Some(1):\n        Some(mut x):\n            x = x + 1\n            return x\n        None: return 0\n' > "$_t/fx/src/mut_pattern.spl"
+    printf 'fn main() -> i64:\n    val f = \\(a,b): a + b\n    return f(1, 2)\n' > "$_t/fx/src/paren_lambda.spl"
+    cp "$_t/fx/src/mut_pattern.spl" "$_t/fx/src/compiler_rust/excluded.spl"
+    cp "$_t/fx/src/paren_lambda.spl" "$_t/fx/src/x/vendor/excluded.spl"
+    : > "$_t/fx/src/empty.spl"
+    if [ ! -x "$_sb" ]; then
+        st "real parser fixtures need SIMPLE_BIN ($_sb not executable)" bad
+    else
+        _o=$(scan "$_sb" "$_t/fx" "$_t/w3"); _rc=$?
+        if [ "$_rc" -ne 0 ]; then
+            st "real parser fixture scan finished ($_o)" bad
+        else
+            _n=$(grep -c . "$_t/w3/files" | tr -d ' ')
+            [ "$_n" -eq 4 ] && st "compiler_rust/ and vendor/ excluded (4 files in scope)" ok || st "exclusions (scope $_n, want 4)" bad
+            grep -qxF src/empty.spl "$_t/w3/fails" && st "truly empty file parses" bad || st "truly empty file parses" ok
+            grep -qxF src/good.spl "$_t/w3/fails" && st "good file parses" bad || st "good file parses" ok
+            grep -qxF src/mut_pattern.spl "$_t/w3/fails" && st "Some(mut x) fails" ok || st "Some(mut x) fails" bad
+            grep -qxF src/paren_lambda.spl "$_t/w3/fails" && st "\\(a,b): fails" ok || st "\\(a,b): fails" bad
+            confirm_alone "$_sb" "$_t/fx" "$_t/w3" "$_t/w3/fails" >/dev/null && st "failures reproduce alone" ok || st "failures reproduce alone" bad
+            # 8-10. baseline comparison
+            printf 'src/mut_pattern.spl\nsrc/paren_lambda.spl\n' > "$_t/b_ok"
+            compare "$_t/w3/fails" "$_t/b_ok" "$_t/w3" && st "baseline covering both -> PASS" ok || st "baseline covering both -> PASS" bad
+            printf 'src/mut_pattern.spl\n' > "$_t/b_new"
+            compare "$_t/w3/fails" "$_t/b_new" "$_t/w3"; _c=$?
+            [ "$_c" -eq 1 ] && grep -qxF src/paren_lambda.spl "$_t/w3/new" && st "new failure -> FAIL naming it" ok || st "new failure -> FAIL" bad
+            printf 'src/mut_pattern.spl\nsrc/paren_lambda.spl\nsrc/good.spl\n' > "$_t/b_stale"
+            compare "$_t/w3/fails" "$_t/b_stale" "$_t/w3"; _c=$?
+            [ "$_c" -eq 1 ] && grep -qxF src/good.spl "$_t/w3/stale" && st "stale baseline entry -> FAIL naming it" ok || st "stale entry -> FAIL" bad
+        fi
+    fi
+    # 11-12. unreadable sources are ERROR, never PASS (and never baselinable)
+    if [ -x "$_sb" ]; then
+        mkdir -p "$_t/np/src" "$_t/nu/src"
+        printf 'fn f():\n    val g = \\(a,b): a\n' > "$_t/np/src/noperm.spl"; chmod 000 "$_t/np/src/noperm.spl"
+        printf 'fn f():\n    val g = \\(a,b): a\n# \377\376 bad\n' > "$_t/nu/src/nonutf8.spl"
+        if [ -r "$_t/np/src/noperm.spl" ]; then
+            ST_SKIP=$((ST_SKIP + 1)); echo "selftest: SKIP — chmod 000 file is ERROR (running user can read mode 000, e.g. root)"
+        else
+            _o=$(scan "$_sb" "$_t/np" "$_t/w4"); _rc=$?
+            [ "$_rc" -eq 2 ] && printf "%s" "$_o" | grep -q "unreadable source" && st "chmod 000 file is ERROR ($_o)" ok || st "chmod 000 file is ERROR (rc=$_rc)" bad
+        fi
+        chmod 600 "$_t/np/src/noperm.spl"
+        _o=$(scan "$_sb" "$_t/nu" "$_t/w5"); _rc=$?
+        [ "$_rc" -eq 2 ] && printf "%s" "$_o" | grep -q "unreadable source" && st "non-UTF-8 file is ERROR ($_o)" ok || st "non-UTF-8 file is ERROR (rc=$_rc)" bad
+    fi
+    rm -rf "$_t"
+    if [ "$ST_FAIL" -ne 0 ]; then
+        echo "ERROR — nothing was checked (selftest: $ST_FAIL fixture(s) failed)"
+        exit 2
+    fi
+}
+
+selftest
+if [ "$SELFTEST_ONLY" -eq 1 ]; then
+    echo "PASS — selftest: $ST_N fixture check(s) passed, $ST_SKIP skipped"
+    exit 0
+fi
+
+SIMPLE=${SIMPLE_BIN:-$ROOT/bin/simple}
+if [ ! -x "$SIMPLE" ]; then
+    echo "ERROR — nothing was checked ($SIMPLE not executable; set SIMPLE_BIN)"
+    exit 2
+fi
+SIMPLE_REAL=$(host_readlink_f "$SIMPLE" 2>/dev/null || echo "$SIMPLE")
+case $("$SIMPLE" --version 2>&1 | head -3) in
+    *"bootstrap seed"*) ORACLE="seed-interpreted pure-Simple parser via $SIMPLE_REAL" ;;
+    *) ORACLE="pure-Simple parser via $SIMPLE_REAL" ;;
+esac
+
+W=$(mktemp -d 2>/dev/null) || { echo "ERROR — nothing was checked (mktemp failed)"; exit 2; }
+trap 'rm -rf "$W"' EXIT
+T0=$(date +%s)
+_why=$(scan "$SIMPLE" "$ROOT" "$W/scan"); _rc=$?
+if [ "$_rc" -ne 0 ]; then
+    echo "ERROR — nothing was checked ($_why)"
+    exit 2
+fi
+N=$(grep -c . "$W/scan/files" | tr -d ' ')
+K=$(grep -c . "$W/scan/fails" | tr -d ' ')
+T1=$(date +%s)
+
+if [ "$GENERATE" -eq 1 ]; then
+    {
+        echo "# Pre-existing pure-Simple parse failures under src/ (repo-relative)."
+        echo "# Generated by: sh scripts/check/check-pure-simple-parse-tree.shs --generate-baseline"
+        echo "# Reviewed updates only. Bug: doc/08_tracking/bug/pure_simple_parser_mut_pattern_paren_lambda_divergence_2026-12-09.md"
+        cat "$W/scan/fails"
+    } > "$BASELINE"
+    sed 's/^/  /' "$W/scan/fails.why"
+    echo "PASS — baseline written: $K failure(s) of $N file(s) parsed in $((T1 - T0))s [$ORACLE]"
+    exit 0
+fi
+
+compare "$W/scan/fails" "$BASELINE" "$W/scan"; _c=$?
+if [ "$_c" -eq 0 ]; then
+    echo "PASS — $N file(s) parsed, $K baselined failure(s), 0 new, 0 stale (${JOBS}x${CHUNK}, $((T1 - T0))s) [$ORACLE]"
+    exit 0
+fi
+if [ -s "$W/scan/new" ]; then
+    _why=$(confirm_alone "$SIMPLE" "$ROOT" "$W/scan" "$W/scan/new"); _cr=$?
+    if [ "$_cr" -ne 0 ]; then
+        echo "ERROR — nothing was checked ($_why)"
+        exit 2
+    fi
+    grep -F -f "$W/scan/new" "$W/scan/fails.why" | sed 's/^/  new: /'
+fi
+echo "FAIL — $N file(s) parsed, new: $(joined "$W/scan/new"); stale: $(joined "$W/scan/stale") ($((T1 - T0))s) [$ORACLE]"
+exit 1

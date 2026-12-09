@@ -1,0 +1,253 @@
+# @req REQ-SSPEC-APP
+# design: doc/05_design/app/debug_session_broker/{design.md,impl_brief.md} item G
+# Pure argument parser, mode inputs, renderers and the DebugServiceV1 backend adapter.
+# No process spawning, no daemon, no registry access.
+use std.spec.{describe, it, expect}
+use app.debug_broker.selection.{DebugModeV1, select_mode}
+use app.debug_broker.ids.{QualifiedSessionId, DaemonName}
+use app.debug_broker.backend.{BrokerBackendV1}
+use app.cli_debug.debug_bg_cli_v1.{
+    DebugBgArgsV1, parse_debug_bg_args, debug_mode_input_v1, debug_duration_ms_v1,
+    render_running_v1, render_wait_v1, render_json_v1, wait_next_v1, debug_launch_request_v1,
+    debug_mutation_request_v1, debug_session_out_v1, debug_launch_out_v1,
+}
+use app.cli_debug.debug_broker_adapter_v1.{DebugServiceBackendV1, debug_service_backend_v1}
+use app.debug_broker.launch_payload.{launch_payload_encode, launch_payload_decode}
+use app.debug_broker.protocol_v1.{BrokerStatusV1, BrokerReplyV1, broker_reply_v1}
+use app.debug_broker.state.{SessionRecordV1, SessionStateV1, TargetStateV1}
+use app.debug_broker.help.{help_topic}
+
+fn parsed(args: [text]) -> DebugBgArgsV1:
+    parse_debug_bg_args(args).unwrap()
+
+describe "parse_debug_bg_args":
+    it "parses --bg with daemon, output and a program with args":
+        val a = parsed(["--daemon", "host", "--bg", "--output", "both", "./queue", "x", "y"])
+        expect(a.flag_bg).to_equal(true)
+        expect(a.daemon).to_equal("host")
+        expect(a.output).to_equal("both")
+        expect(a.program).to_equal("./queue")
+        expect(a.run_args.len()).to_equal(2)
+
+    it "accepts --background as an alias of --bg":
+        expect(parsed(["--background", "./p"]).flag_bg).to_equal(true)
+
+    it "parses wait with --after and --timeout":
+        val a = parsed(["wait", "host/d17", "--after", "3", "--timeout", "5s"])
+        expect(a.sub).to_equal("wait")
+        expect(a.target).to_equal("host/d17")
+        expect(a.after).to_equal(3)
+        expect(a.timeout_ms).to_equal(5000)
+
+    it "rejects wait without a qualified id and bad cursors":
+        expect(parse_debug_bg_args(["wait"]).is_err()).to_equal(true)
+        expect(parse_debug_bg_args(["wait", "d17"]).is_err()).to_equal(true)
+        expect(parse_debug_bg_args(["wait", "host/d1", "--after", "x"]).is_err()).to_equal(true)
+
+    it "parses help topics":
+        val a = parsed(["help", "bg"])
+        expect(a.sub).to_equal("help")
+        expect(a.target).to_equal("bg")
+
+    it "rejects an unknown --output sink":
+        expect(parse_debug_bg_args(["--bg", "--output", "tape", "./p"]).is_err()).to_equal(true)
+
+    it "parses --session as the inspect escape":
+        val a = parsed(["inspect", "--session", "host/d1"])
+        expect(a.force_session).to_equal(true)
+        expect(a.target).to_equal("host/d1")
+
+    it "leaves legacy sdb flags alone and keeps a plain program":
+        val a = parsed(["--backend", "lldb", "./bin"])
+        expect(a.backend).to_equal("lldb")
+        expect(a.program).to_equal("./bin")
+        expect(a.flag_bg).to_equal(false)
+
+describe "debug_duration_ms_v1":
+    it "reads ms, s, m and bare seconds":
+        expect(debug_duration_ms_v1("500ms").unwrap()).to_equal(500)
+        expect(debug_duration_ms_v1("5s").unwrap()).to_equal(5000)
+        expect(debug_duration_ms_v1("2m").unwrap()).to_equal(120000)
+        expect(debug_duration_ms_v1("7").unwrap()).to_equal(7000)
+        expect(debug_duration_ms_v1("soon").is_err()).to_equal(true)
+
+describe "mode selection inputs":
+    fn mode_for(args: [text], env_ci: text, agent: bool, tty: bool) -> DebugModeV1:
+        select_mode(debug_mode_input_v1(parsed(args), env_ci, agent, tty, tty)).unwrap()
+
+    it "explicit flag beats CI env":
+        expect(mode_for(["--interactive", "./p"], "true", false, false) == DebugModeV1.Interactive).to_equal(true)
+        expect(mode_for(["--bg", "./p"], "true", false, false) == DebugModeV1.Background).to_equal(true)
+        expect(mode_for(["--ci", "./p"], "", false, true) == DebugModeV1.Ci).to_equal(true)
+
+    it "CI=true selects CI and CI=false does not":
+        expect(mode_for(["./p"], "true", true, true) == DebugModeV1.Ci).to_equal(true)
+        expect(mode_for(["./p"], "false", true, true) == DebugModeV1.Background).to_equal(true)
+
+    it "agent context selects background; TTY selects interactive; no TTY alone is a script":
+        expect(mode_for(["./p"], "", true, false) == DebugModeV1.Background).to_equal(true)
+        expect(mode_for(["./p"], "", false, true) == DebugModeV1.Interactive).to_equal(true)
+        expect(mode_for(["./p"], "", false, false) == DebugModeV1.Script).to_equal(true)
+
+describe "renderers":
+    it "prints RUNNING, Output and exactly one Next line":
+        val lines = render_running_v1("host/d17", ".simple/debug/host/d17/output.jsonl")
+        expect(lines.len()).to_equal(3)
+        expect(lines[0]).to_equal("RUNNING host/d17")
+        expect(lines[1]).to_equal("Output: .simple/debug/host/d17/output.jsonl")
+        expect(lines[2]).to_equal("Next: simple debug wait host/d17 --after 0 --timeout 5s")
+
+    it "wait on a stopped session ends with STOPPED and an inspect hint":
+        val lines = render_wait_v1("host/d17", "STOPPED", 1, 3, "simple debug wait host/d17 --after 3 --timeout 5s")
+        expect(lines[0]).to_equal("STOPPED host/d17  stop=1  cursor=3")
+        expect(lines[1]).to_equal("Next: simple debug inspect host/d17")
+
+    it "wait on a running session reports sampled state and the wait hint":
+        val lines = render_wait_v1("host/d17", "RUNNING", 0, 3, "simple debug wait host/d17 --after 3 --timeout 5s")
+        expect(lines[0]).to_equal("RUNNING host/d17  stop=0  cursor=3")
+        expect(lines[1]).to_equal("Next: simple debug wait host/d17 --after 3 --timeout 5s")
+
+    it "json is one object with argv and actions":
+        val j = render_json_v1("running", "host/d17", 0, ["simple", "debug", "wait", "host/d17", "--after", "0"])
+        expect(j.starts_with("{")).to_equal(true)
+        expect(j.ends_with("}")).to_equal(true)
+        expect(j.contains("\"argv\":[\"simple\",\"debug\",\"wait\",\"host/d17\",\"--after\",\"0\"]")).to_equal(true)
+        expect(j.contains("\"actions\"")).to_equal(true)
+
+describe "DebugServiceBackendV1 adapter":
+    fn id_of(sid: text) -> QualifiedSessionId:
+        QualifiedSessionId(daemon: DaemonName(value: "host"), sid: sid, incarnation: 1)
+
+    it "launch opens a DebugServiceV1 session and observe sees it":
+        var b = debug_service_backend_v1()
+        var spec: {text: text} = {}
+        spec["payload"] = "./queue"
+        val l = b.launch(spec, id_of("d1"))
+        expect(l.is_ok()).to_equal(true)
+        expect(b.service_session_count()).to_equal(1)
+        val o = b.observe(id_of("d1"), "")
+        expect(o.is_ok()).to_equal(true)
+
+    it "close releases the underlying service session":
+        var b = debug_service_backend_v1()
+        var spec: {text: text} = {}
+        spec["payload"] = "./queue"
+        val _l = b.launch(spec, id_of("d1"))
+        val c = b.close(id_of("d1"), "")
+        expect(c.is_ok()).to_equal(true)
+        expect(b.service_session_count()).to_equal(0)
+
+    it "an unknown session is an error, not a fabricated record":
+        var b = debug_service_backend_v1()
+        expect(b.observe(id_of("d9"), "").is_err()).to_equal(true)
+
+describe "wait_next_v1":
+    it "a stopped target points at inspect in both text and JSON":
+        val n = wait_next_v1("host/d1", "STOPPED", "simple debug wait host/d1 --after 0 --timeout 5s")
+        expect(n).to_equal("simple debug inspect host/d1")
+        expect(render_wait_v1("host/d1", "STOPPED", 3, 0, "x")[1]).to_equal("Next: " + n)
+
+    it "a running target keeps the broker hint":
+        expect(wait_next_v1("host/d1", "RUNNING", "simple debug wait host/d1 --after 4 --timeout 5s")).to_equal("simple debug wait host/d1 --after 4 --timeout 5s")
+
+describe "parse_debug_bg_args REPL argv":
+    it "flags after the program are the inferior's arguments":
+        val r = parse_debug_bg_args(["prog", "--output", "verbose", "--timeout"])
+        expect(r.is_ok()).to_equal(true)
+        val a = r.unwrap()
+        expect(a.program).to_equal("prog")
+        expect(a.run_args.len()).to_equal(3)
+        expect(a.output).to_equal("session")
+
+describe "launch carries run_args (P2)":
+    it "puts the program and its run_args in the launch payload":
+        val a = parsed(["--bg", "./queue", "--n", "a b"])
+        val req = debug_launch_request_v1(a, "host", "rid-1")
+        expect(req.op).to_equal("launch")
+        expect(launch_payload_decode(req.wire.payload)).to_equal(["./queue", "--n", "a b"])
+
+    it "the DebugServiceV1 adapter sees the run_args":
+        var b = debug_service_backend_v1()
+        var spec: {text: text} = {}
+        spec["payload"] = launch_payload_encode(["./queue", "--n", "a b"])
+        val l = b.launch(spec, QualifiedSessionId(daemon: DaemonName(value: "host"), sid: "d1", incarnation: 1))
+        expect(l.unwrap().detail).to_equal("launched ./queue --n a b")
+
+describe "resume / step / close verbs (P1-2)":
+    it "parses each verb with a qualified id and an optional --stop":
+        for v in ["resume", "step", "close"]:
+            val a = parsed([v, "host/d3", "--stop", "4"])
+            expect(a.sub).to_equal(v)
+            expect(a.target).to_equal("host/d3")
+            expect(a.stop_gen).to_equal(4)
+        expect(parsed(["close", "host/d3"]).stop_gen).to_equal(-1)
+
+    it "rejects a verb without a qualified id":
+        expect(parse_debug_bg_args(["close"]).is_err()).to_equal(true)
+        expect(parse_debug_bg_args(["resume", "d3"]).is_err()).to_equal(true)
+
+    it "a mutation request carries request id, incarnation and expected stop generation":
+        val r = debug_mutation_request_v1("step", "host", "d3", 7, 4, "cli-1-2-step")
+        expect(r.op).to_equal("step")
+        expect(r.sid).to_equal("d3")
+        expect(r.incarnation).to_equal(7)
+        expect(r.expected_stop_gen).to_equal(4)
+        expect(r.request_id).to_equal("cli-1-2-step")
+
+    it "help bg documents the verbs":
+        val bg = help_topic("debug", "bg").unwrap()
+        expect(bg.contains("simple debug resume <daemon>/<sid>")).to_equal(true)
+        expect(bg.contains("simple debug step <daemon>/<sid>")).to_equal(true)
+        expect(bg.contains("simple debug close <daemon>/<sid>")).to_equal(true)
+        expect(bg.split("Next:").len()).to_equal(2)
+
+describe "distinct broker statuses (P1-3)":
+    fn rec(target: TargetStateV1, sess: SessionStateV1, stop: i64, cursor: i64) -> SessionRecordV1:
+        SessionRecordV1(id: QualifiedSessionId(daemon: DaemonName(value: "host"), sid: "d3", incarnation: 7),
+            backend: "interp", target: target, session: sess, stop_generation: stop, output_cursor: cursor, last_observed_at: 0, core: "", exit_code: -1)
+
+    fn reply(st: BrokerStatusV1, reason: text, r: Option<SessionRecordV1>) -> BrokerReplyV1:
+        broker_reply_v1("rid", st, reason, r, 5, 0, "")
+
+    it "OwnerLost is its own status with an inspect hint":
+        val o = debug_session_out_v1(reply(BrokerStatusV1.OwnerLost, "session lost across owner restart", Some(rec(TargetStateV1.Unknown, SessionStateV1.Lost, 1, 5))), false)
+        expect(o.code).to_equal(4)
+        expect(o.lines[0].starts_with("OWNER_LOST host/d3")).to_equal(true)
+        expect(o.lines[0].contains("Error:")).to_equal(false)
+        expect(o.lines[1].starts_with("Next: simple debug inspect host/d3")).to_equal(true)
+        val j = debug_session_out_v1(reply(BrokerStatusV1.OwnerLost, "x", None), true)
+        expect(j.lines[0].contains("\"status\":\"owner_lost\"")).to_equal(true)
+
+    it "StaleStop shows the current state and stop generation":
+        val rr = Some(rec(TargetStateV1.Stopped, SessionStateV1.Attached, 6, 9))
+        val o = debug_session_out_v1(reply(BrokerStatusV1.StaleStop, "stop generation is 6, request expected 4", rr), false)
+        expect(o.code).to_equal(3)
+        expect(o.lines[0].starts_with("STALE_STOP host/d3")).to_equal(true)
+        expect(o.lines[0].contains("state=STOPPED")).to_equal(true)
+        expect(o.lines[0].contains("stop=6")).to_equal(true)
+        expect(o.lines[1].starts_with("Next: simple debug inspect host/d3")).to_equal(true)
+        val j = debug_session_out_v1(reply(BrokerStatusV1.StaleStop, "r", rr), true)
+        expect(j.lines[0].contains("\"status\":\"stale_stop\"")).to_equal(true)
+        expect(j.lines[0].contains("\"stop\":6")).to_equal(true)
+        expect(j.lines[0].contains("\"state\":\"stopped\"")).to_equal(true)
+
+    it "OutcomeUnknown says the request may have been applied and never suggests a resubmit":
+        val o = debug_session_out_v1(reply(BrokerStatusV1.OutcomeUnknown, "no reply within deadline; request may have been applied", None), false)
+        expect(o.code).to_equal(5)
+        expect(o.lines[0].starts_with("OUTCOME_UNKNOWN")).to_equal(true)
+        expect(o.lines[1].starts_with("Next: simple debug inspect")).to_equal(true)
+        val j = debug_session_out_v1(reply(BrokerStatusV1.OutcomeUnknown, "r", None), true)
+        expect(j.lines[0].contains("\"status\":\"outcome_unknown\"")).to_equal(true)
+
+    it "a plain Error still renders as Error":
+        val o = debug_session_out_v1(reply(BrokerStatusV1.Error, "unknown session host/d9", None), false)
+        expect(o.lines[0]).to_equal("Error: unknown session host/d9")
+        expect(o.code).to_equal(1)
+
+    it "OwnerLost on launch never suggests relaunching the program":
+        val o = debug_launch_out_v1(reply(BrokerStatusV1.OwnerLost, "no live broker owner", None), "host", false)
+        expect(o.code).to_equal(4)
+        expect(o.lines[1].contains("--bg")).to_equal(false)
+        val j = debug_launch_out_v1(reply(BrokerStatusV1.OwnerLost, "x", None), "host", true)
+        expect(j.lines.len()).to_equal(1)
+        expect(j.lines[0].contains("--bg")).to_equal(false)

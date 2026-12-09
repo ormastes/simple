@@ -48,6 +48,8 @@ use std.nogc_sync_mut.cli.cli_util.{get_cli_args}
 use std.nogc_sync_mut.http_server.{SimpleHttpServer, SecureServerPolicy,
     plaintext_development_capability, Router, HttpRequest, HttpResponse,
     HttpStatus, http_method_to_text}
+use std.nogc_sync_mut.http_server.response.{write_response_limited, with_default_security_headers}
+use std.nogc_sync_mut.http_server.server.{DEFAULT_MAX_RESPONSE_BYTES}
 use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
 use std.log.{info as log_info}
 
@@ -87,6 +89,7 @@ use app.llm_caret.server.{handle_route, build_error_response,
     build_chat_completion_response, build_anthropic_response,
     build_models_response_with_image_v1,
     build_chat_completion_stream_response, build_anthropic_stream_response,
+    sse_response_head, emit_chat_completion_stream_frames, emit_anthropic_stream_frames,
     parse_chat_request_content, parse_chat_request_model,
     parse_chat_request_messages_json, multimodal_messages_have_image_v1,
     validate_proxy_image_messages_v1, validate_proxy_image_messages_with_limits_v1,
@@ -684,6 +687,28 @@ fn proxy_handle_stream_multimodal(path: text, body: text,
         return (200, "text/event-stream", build_anthropic_stream_response(resp.content, resp.model, resp.stop_reason, resp.input_tokens, resp.output_tokens))
     (200, "text/event-stream", build_chat_completion_stream_response(resp.content, resp.model, resp.stop_reason))
 
+fn proxy_handle_stream_chunked_multimodal(path: text, body: text,
+                                          dispatch: fn(text, text, text) -> LLMResponse,
+                                          emit: fn(text) -> bool) -> (i64, text):
+    val messages_json = parse_chat_request_messages_json(body)
+    if messages_json == "" or messages_json == "[]":
+        return (400, build_error_response("messages required", 400))
+    var dispatch_messages = messages_json
+    val top_system = parse_chat_request_system_text(body)
+    if path == "/v1/messages" and top_system != "":
+        dispatch_messages = "[" + build_message_json("system", top_system) +
+            "," + messages_json.substring(1)
+    val resp = dispatch(parse_chat_request_content(body), parse_chat_request_model(body), dispatch_messages)
+    if resp.is_error:
+        return (502, build_error_response(resp.error, 502))
+    if not emit(sse_response_head()):
+        return (200, "")
+    if path == "/v1/messages":
+        val _ = emit_anthropic_stream_frames(resp.content, resp.model, resp.stop_reason, resp.input_tokens, resp.output_tokens, emit)
+    else:
+        val _ = emit_chat_completion_stream_frames(resp.content, resp.model, resp.stop_reason, emit)
+    (200, "")
+
 fn _proxy_dispatch(content: text, model: text) -> LLMResponse:
     var use_model = model
     if use_model == "":
@@ -913,6 +938,38 @@ fn _agent_run_handle(body: text) -> (i64, text):
     hooks.on_persist(session_id, result.final_transcript)
     (agent_run_status(result.final_text), _agent_result_json(result, session_id))
 
+fn _write_json_stream_error(stream: TcpStream, code: i64, body: text):
+    val resp = with_default_security_headers(
+        HttpResponse(
+            status: _to_http_status(code),
+            headers: [("Content-Type", "application/json; charset=utf-8")],
+            body: body
+        ),
+        false
+    )
+    val _ = write_response_limited(stream, resp, DEFAULT_MAX_RESPONSE_BYTES)
+
+fn _http_stream_handle(req: HttpRequest, stream: TcpStream) -> bool:
+    val method = http_method_to_text(req.method)
+    val wants_stream = (method == "POST" and
+        (req.path == "/v1/chat/completions" or req.path == "/v1/messages") and
+        extract_json_bool(req.body, "stream"))
+    if not wants_stream:
+        return false
+    val guard = guard_request(req.header("Authorization"), req.body, required_token(), req.remote_addr, current_time_ms())
+    if not guard.0:
+        log_info("llm_caret.server", method + " " + req.path + " " + req.remote_addr + " -> " + guard.1.to_text())
+        _write_json_stream_error(stream, guard.1, guard.2)
+        return true
+    val result = proxy_handle_stream_chunked_multimodal(
+        req.path, req.body, _proxy_dispatch_multimodal,
+        \chunk: stream.write_text_status(chunk)
+    )
+    log_info("llm_caret.server", method + " " + req.path + " " + req.remote_addr + " -> " + result.0.to_text())
+    if result.0 != 200:
+        _write_json_stream_error(stream, result.0, result.1)
+    true
+
 fn run_server(port: i64) -> Result<(), text>:
     var router = Router.new()
     router.mount("/v1", _http_handle)
@@ -921,6 +978,7 @@ fn run_server(port: i64) -> Result<(), text>:
     if required_token() != "":
         print "  auth: bearer token required (LLM_CARET_TOKEN set)"
     var server = SimpleHttpServer.new("127.0.0.1", port.to_i32(), router)
+    server.with_stream_handler(_http_stream_handle)
     val capability = plaintext_development_capability(
         "llm_caret loopback-only authenticated HTTP proxy")?
     server.with_policy(SecureServerPolicy.plaintext_dev(capability))

@@ -651,6 +651,40 @@ pub extern "C" fn rt_enum_release_fresh(value: RuntimeValue) -> i64 {
     1
 }
 
+/// Free the box of an enum value the CALLER allocated and still owns
+/// exclusively, never its payload. Unlike `rt_enum_release_fresh` this is
+/// allowed while a transient scope or session heap is live: the caller states
+/// ownership, and the free leaves both owners' tracking (unregister ->
+/// `transient_untrack_freed_addr`) and any open promote-share window
+/// (`transient_promote_share_forget`). Returns 1 when the box was freed, 0
+/// (nothing freed) for a non-enum or unregistered value (also a double free)
+/// or a unit payload, which the C twin shares as a per-variant singleton.
+/// The erase re-checks the header type under the same registry shard lock
+/// (`unregister_heap_ptr_checked_typed`), so a value whose address stopped
+/// being an enum after the lookup above is refused, not deallocated.
+/// Twin of `rt_enum_box_free` in src/runtime/runtime_native.c.
+/// First user: the module-surface promote carriers built after the registry
+/// freeze scope is paused (doc/08_tracking/bug/parse_phase_rss_growth_2026-12-07.md,
+/// "Registry freeze: what pins the freed memory").
+#[no_mangle]
+pub extern "C" fn rt_enum_box_free(value: RuntimeValue) -> i64 {
+    let Some(ptr) = get_typed_ptr::<RuntimeEnum>(value, HeapObjectType::Enum) else {
+        return 0;
+    };
+    let payload = unsafe { (*ptr).payload };
+    if payload.is_nil() || payload.to_raw() == 0 || payload.is_bool() {
+        return 0;
+    }
+    if !super::heap::unregister_heap_ptr_checked_typed(ptr as *mut HeapHeader, HeapObjectType::Enum) {
+        return 0;
+    }
+    unsafe {
+        let layout = std::alloc::Layout::from_size_align(std::mem::size_of::<RuntimeEnum>(), 8).unwrap();
+        std::alloc::dealloc(ptr as *mut u8, layout);
+    }
+    1
+}
+
 /// Free a freshly heap-boxed float (`HeapFloat`) that the compiler proved the
 /// caller drops after a non-escaping call. Fail-closed: returns 0 for non-heap
 /// values (such as `None` or inline floats), non-`Float` heap objects,

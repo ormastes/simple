@@ -1,0 +1,376 @@
+"""
+Unit specification for CBS-W4 6-tool `pack_generation_id` pinning (`phase_cell_*_v1`
++ `ProviderPinLeaseV1`), fail-closed `PACK_GENERATION_MISMATCH` diagnostics, and
+`pack_manifest.sdn` admission across:
+  1. `simple` CLI (`build_mode_resolver` + `libver`)
+  2. `simple_lsp_mcp/main.spl`
+  3. `simple_lsp_mcp/lsp_query_owned_process_v1.spl` (LSP worker)
+  4. `mcp/main.spl`
+  5. `cli/orchestrator_entry_v1.spl`
+  6. `buildrunner/pack_generation_pin_v1.spl` + `scv_managed_session_v1.spl`
+"""
+
+use std.spec.*
+use std.common.crypto.sha256.{sha256_text}
+use std.common.build_manager.contracts.{BuildTaskV1}
+use std.scv.build_capture_v1.{BuildInputEntryV1}
+use compiler.common.build_mode_resolver.{build_mode_valid_p4_link_mode_v1}
+use compiler.driver.libver.identity.{LibAbiFlavor, LibStatWitness}
+use compiler.driver.libver.admit.{
+    LibRefusal, PackManifestHostReqV1, PackWitnessObservationV1,
+    libver_parse_pack_manifest_v1, libver_admit_pack_manifest_v1
+}
+use app.buildrunner.pack_generation_pin_v1.{
+    PACK_GENERATION_MISMATCH_CODE_V1,
+    PackGenerationOutcomeV1,
+    PackGenerationRetireV1,
+    PackGenerationPinStatusV1,
+    pack_generation_registry_new_v1,
+    pack_generation_active_id_v1,
+    pack_generation_active_pin_count_v1,
+    pack_generation_pin_id_v1,
+    pack_generation_verify_request_v1,
+    pack_generation_unpin_v1,
+    pack_generation_fail_cell_v1,
+    pack_generation_pin_from_manifest_text_v1,
+    pack_generation_check_manifest_text_v1
+}
+use app.buildrunner.task_context.{BuildRunnerTaskContextV1}
+use app.buildrunner.scv_managed_session_v1.{
+    BuildRunnerScvManagedSetV1,
+    build_runner_scv_managed_construct_v1,
+    build_runner_scv_managed_pin_generation_v1,
+    build_runner_scv_managed_verify_generation_v1,
+    build_runner_scv_managed_unpin_generation_v1,
+    build_runner_scv_managed_task_error_v1
+}
+use app.simple_lsp_mcp.main.{
+    lsp_reset_lifecycle_state,
+    lsp_pinned_pack_generation_id,
+    lsp_pin_pack_generation_v1,
+    lsp_check_pack_generation_v1,
+    lsp_unpin_pack_generation_v1,
+    lsp_handle_message,
+    lsp_exit_requested
+}
+use app.simple_lsp_mcp.lsp_query_owned_process_v1.{
+    LspQueryOwnedOutcomeV1,
+    LspQueryOwnedLaunchV1,
+    LspQueryOwnedObservationV1,
+    lsp_query_owned_provider_probe_v1,
+    lsp_query_owned_pin_generation_v1,
+    lsp_query_owned_admit_pinned_v1,
+    lsp_query_owned_run_observations_pinned_v1,
+    lsp_query_owned_run_live_v1
+}
+use app.mcp.main.{
+    mcp_reset_lifecycle_state,
+    mcp_pinned_pack_generation_id,
+    mcp_pin_pack_generation_v1,
+    mcp_check_pack_generation_v1,
+    mcp_unpin_pack_generation_v1,
+    mcp_handle_message,
+    mcp_exit_requested
+}
+use app.cli.orchestrator_entry_v1.{cli_orchestrator_entry_v1, orchestrator_pin_pack_generation_v1}
+use test.fixtures.buildrunner.scv_cli_fixture_v1.{setup_scv_cli_task_v1}
+
+fn _sample_manifest_sdn(gen_id: text) -> text:
+    "schema: \"simple.carbon-pack-manifest/v1\"\n" +
+    "generation_id: \"" + gen_id + "\"\n" +
+    "triple: \"x86_64-unknown-linux-gnu\"\n" +
+    "abi_flavor: \"elf-gnu\"\n" +
+    "tier: \"generic\"\n" +
+    "profile: \"release\"\n" +
+    "abi_window: 1\n" +
+    "rt_core_pack:\n" +
+    "    name: \"simple_rt_core\"\n" +
+    "    semver: \"1.0.0\"\n" +
+    "    abi_major: 1\n" +
+    "    abi_minor: 0\n" +
+    "    soname: \"libsimple_rt_core.so.1\"\n" +
+    "    filename: \"libsimple_rt_core-1.0.0-x86_64-unknown-linux-gnu-generic.so\"\n" +
+    "    import_lib: \"\"\n" +
+    "    sha256: \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n" +
+    "    byte_len: 1024\n" +
+    "    dev: 0\n" +
+    "    ino: 12\n" +
+    "    mtime_ns: 1796701200000000000\n" +
+    "\n" +
+    "packs |name, semver, abi_major, abi_minor, filename, soname, import_lib, iface_digest, sha256, byte_len, dev, ino, mtime_ns, deps|\n" +
+    "    compiler_codegen, 1.0.1, 1, 1, \"libcompiler_codegen-1.0.1-x86_64-unknown-linux-gnu-generic.so\", \"libcompiler_codegen.so.1\", \"\", \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\", 2048, 0, 13, 1796701200000000000, simple_rt_core\n"
+
+fn _sample_lsp_launch(gen_id: text) -> LspQueryOwnedLaunchV1:
+    LspQueryOwnedLaunchV1(
+        executable: "/workspace/bin/simple",
+        args: ["--version"],
+        workspace_root: "/workspace",
+        timeout_ms: 5000,
+        term_grace_ms: 500,
+        max_output_bytes: 65536,
+        poll_wait_ms: 100,
+        pack_generation_id: gen_id
+    )
+
+fn _sample_lsp_terminal() -> LspQueryOwnedObservationV1:
+    LspQueryOwnedObservationV1(
+        version: 1, live: false, terminal: true, timed_out: false, reaped: true,
+        cancel_requested: false, exit_code: 0, stdout_bytes: 16,
+        stderr_bytes: 0, runtime_error: 0)
+
+fn _sample_scv_set() -> BuildRunnerScvManagedSetV1:
+    var task = setup_scv_cli_task_v1()
+    task.inputs[1].digest = sha256_text("context")
+    val context = BuildRunnerTaskContextV1(
+        backend: "llvm",
+        runtime_digest: sha256_text("runtime"),
+        policy_digest: sha256_text("policy"),
+        environment_digest: sha256_text("environment"),
+        target_layout_digest: sha256_text("target"),
+        configuration_digest: sha256_text("config"))
+    val entries = [
+        BuildInputEntryV1(path: task.inputs[0].path, kind: "regular", mode: 420,
+            bytes: "fn main(): 1\n".bytes(), origin: "committed", producer_digest: task.producer_digest),
+        BuildInputEntryV1(path: task.inputs[1].path, kind: "regular", mode: 420,
+            bytes: "context".bytes(), origin: "configuration", producer_digest: task.producer_digest)
+    ]
+    val owner = build_runner_scv_managed_construct_v1(task, context, entries, "epoch-w4").unwrap()
+    BuildRunnerScvManagedSetV1(
+        tasks: {"compile": owner},
+        unavailable: {},
+        record_path: "/tmp/scv-pin-record.sdn",
+        record_payload: "",
+        source_session_digest: sha256_text("source-session")
+    )
+
+describe "CBS-W4 pack_generation_id pin registry (phase_cell_*_v1 + ProviderPinLeaseV1)":
+    it "pins from pack_manifest.sdn, enforces generation equality, and retires lease + cell on unpin":
+        val man_v1 = _sample_manifest_sdn("gen-20261208-aaaa1111")
+        val parsed = libver_parse_pack_manifest_v1(man_v1)
+        expect(parsed.is_ok()).to_equal(true)
+        expect(parsed.unwrap().generation_id).to_equal("gen-20261208-aaaa1111")
+
+        val reg0 = pack_generation_registry_new_v1("buildrunner", "proc-1")
+        val pin1 = pack_generation_pin_from_manifest_text_v1(reg0, man_v1, "worker-1")
+        expect(pin1.outcome == PackGenerationOutcomeV1.Ok).to_equal(true)
+        expect(pin1.status.name()).to_equal("Pinned")
+        expect(pin1.pinned_generation_id).to_equal("gen-20261208-aaaa1111")
+        expect(pack_generation_active_id_v1(pin1.registry)).to_equal("gen-20261208-aaaa1111")
+        expect(pack_generation_active_pin_count_v1(pin1.registry).value).to_equal(1)
+        expect(pin1.lease.unwrap().active).to_equal(true)
+
+        val ok_check = pack_generation_check_manifest_text_v1(pin1.registry, man_v1)
+        expect(ok_check.outcome == PackGenerationOutcomeV1.Ok).to_equal(true)
+
+        val man_v2 = _sample_manifest_sdn("gen-20261208-bbbb2222")
+        val bad_check = pack_generation_check_manifest_text_v1(pin1.registry, man_v2)
+        expect(bad_check.outcome == PackGenerationOutcomeV1.Err).to_equal(true)
+        expect(bad_check.status.name()).to_equal("GenerationMismatch")
+        expect(bad_check.diagnostic).to_contain(PACK_GENERATION_MISMATCH_CODE_V1)
+        expect(bad_check.diagnostic).to_contain("gen-20261208-aaaa1111")
+        expect(bad_check.diagnostic).to_contain("gen-20261208-bbbb2222")
+
+        val unpinned = pack_generation_unpin_v1(pin1.registry, PackGenerationRetireV1.RetireCell)
+        expect(unpinned.outcome == PackGenerationOutcomeV1.Ok).to_equal(true)
+        expect(unpinned.status.name()).to_equal("Unpinned")
+        expect(pack_generation_active_id_v1(unpinned.registry)).to_equal("")
+        expect(unpinned.registry.retired_generations).to_contain("gen-20261208-aaaa1111")
+
+        # After retiring, pinning the new generation succeeds cleanly.
+        val pin2 = pack_generation_pin_from_manifest_text_v1(unpinned.registry, man_v2, "worker-2")
+        expect(pin2.outcome == PackGenerationOutcomeV1.Ok).to_equal(true)
+        expect(pack_generation_active_id_v1(pin2.registry)).to_equal("gen-20261208-bbbb2222")
+        expect(pack_generation_active_pin_count_v1(pin2.registry).value).to_equal(1)
+
+    it "fails closed on missing/malformed manifests and failed phase cells":
+        val reg0 = pack_generation_registry_new_v1("buildrunner", "proc-2")
+        val empty_res = pack_generation_pin_from_manifest_text_v1(reg0, "", "worker-1")
+        expect(empty_res.outcome == PackGenerationOutcomeV1.Err).to_equal(true)
+        expect(empty_res.status.name()).to_equal("ManifestMissing")
+
+        val bad_res = pack_generation_pin_from_manifest_text_v1(reg0, "schema: wrong\n", "worker-1")
+        expect(bad_res.outcome == PackGenerationOutcomeV1.Err).to_equal(true)
+        expect(bad_res.status.name()).to_equal("ManifestMalformed")
+
+        val failed = pack_generation_fail_cell_v1(reg0, "gen-broken", "hash-mismatch")
+        expect(failed.outcome == PackGenerationOutcomeV1.Err).to_equal(true)
+        expect(failed.status.name()).to_equal("CellFailed")
+        val after_fail = pack_generation_pin_id_v1(failed.registry, "gen-broken", "worker-2")
+        expect(after_fail.outcome == PackGenerationOutcomeV1.Err).to_equal(true)
+        expect(after_fail.status.name()).to_equal("CellFailed")
+        expect(after_fail.diagnostic).to_equal("hash-mismatch")
+        expect(after_fail.registry.generation_seq.contains_key("gen-broken")).to_equal(false)
+
+        val unpinned_check = pack_generation_verify_request_v1(reg0, "gen-required")
+        expect(unpinned_check.outcome == PackGenerationOutcomeV1.Err).to_equal(true)
+        expect(unpinned_check.status.name()).to_equal("Unpinned")
+
+        val p_keep = pack_generation_pin_id_v1(reg0, "gen-keep-1", "worker-k")
+        expect(p_keep.outcome == PackGenerationOutcomeV1.Ok).to_equal(true)
+        val u_keep = pack_generation_unpin_v1(p_keep.registry, PackGenerationRetireV1.KeepCell)
+        expect(pack_generation_active_id_v1(u_keep.registry)).to_equal("")
+        expect(u_keep.registry.retired_generations.len()).to_equal(0)
+        val p_repin = pack_generation_pin_id_v1(u_keep.registry, "gen-keep-1", "worker-k2")
+        expect(p_repin.outcome == PackGenerationOutcomeV1.Ok).to_equal(true)
+
+describe "CBS-W4 6-tool pack_generation_id pin & mismatch refusal":
+    it "validates CLI --p4-link-mode=dynload and libver pack_manifest generation admission":
+        expect(build_mode_valid_p4_link_mode_v1("dynload").unwrap()).to_equal("dynload")
+        expect(build_mode_valid_p4_link_mode_v1("one-binary").unwrap()).to_equal("one-binary")
+        expect(build_mode_valid_p4_link_mode_v1("bogus").is_err()).to_equal(true)
+
+        val man = _sample_manifest_sdn("gen-cli-1")
+        val obs = [
+            PackWitnessObservationV1(name: "simple_rt_core", observed: LibStatWitness(
+                byte_len: 1024, dev: 0, ino: 12, mtime_ns: 1796701200000000000,
+                sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")),
+            PackWitnessObservationV1(name: "compiler_codegen", observed: LibStatWitness(
+                byte_len: 2048, dev: 0, ino: 13, mtime_ns: 1796701200000000000,
+                sha256: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"))
+        ]
+        val host_ok = PackManifestHostReqV1(
+            host_triple: "x86_64-unknown-linux-gnu",
+            expected_abi_flavor: LibAbiFlavor.ElfGnu,
+            host_tier_base: "generic",
+            host_tier_features: [],
+            abi_major_supported: 1,
+            abi_minor_supported: 1,
+            abi_window: 1,
+            deprecated_abi: [],
+            strict_mode: true,
+            expected_generation_id: Some("gen-cli-1"),
+            required_packs: ["compiler_codegen"]
+        )
+        expect(libver_admit_pack_manifest_v1(man, host_ok, obs).ok).to_equal(true)
+        val host_bad = PackManifestHostReqV1(
+            host_triple: "x86_64-unknown-linux-gnu",
+            expected_abi_flavor: LibAbiFlavor.ElfGnu,
+            host_tier_base: "generic",
+            host_tier_features: [],
+            abi_major_supported: 1,
+            abi_minor_supported: 1,
+            abi_window: 1,
+            deprecated_abi: [],
+            strict_mode: true,
+            expected_generation_id: Some("gen-cli-other"),
+            required_packs: ["compiler_codegen"]
+        )
+        val bad_admit = libver_admit_pack_manifest_v1(man, host_bad, obs)
+        expect(bad_admit.ok).to_equal(false)
+        expect(bad_admit.refusal.unwrap() == LibRefusal.PackGenerationMismatch).to_equal(true)
+
+    it "pins, rejects mismatch on tools/call, latches fail-closed, and unpins in simple_lsp_mcp/main.spl":
+        lsp_reset_lifecycle_state()
+        expect(lsp_pinned_pack_generation_id()).to_equal("")
+        expect(lsp_pin_pack_generation_v1("gen-lsp-1")).to_equal("")
+        expect(lsp_pinned_pack_generation_id()).to_equal("gen-lsp-1")
+        expect(lsp_check_pack_generation_v1("gen-lsp-1")).to_equal("")
+        val err = lsp_check_pack_generation_v1("gen-lsp-2")
+        expect(err).to_contain("PACK_GENERATION_MISMATCH")
+
+        val lb = "{"
+        val rb = "}"
+        val mismatch_req = lb + "\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":" + lb + "\"name\":\"simple_symbols\",\"pack_generation_id\":\"gen-lsp-2\",\"arguments\":" + lb + rb + rb + rb
+        val reply = lsp_handle_message(mismatch_req)
+        expect(reply).to_contain("-32002")
+        expect(reply).to_contain("PACK_GENERATION_MISMATCH")
+        expect(lsp_pinned_pack_generation_id()).to_equal("")
+        expect(lsp_exit_requested()).to_equal(true)
+
+        # Follow-up tools/call must stay fail-closed (never silently succeed after unpin).
+        val followup_req = lb + "\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":" + lb + "\"name\":\"simple_symbols\",\"arguments\":" + lb + rb + rb + rb
+        val followup_reply = lsp_handle_message(followup_req)
+        expect(followup_reply).to_contain("-32002")
+        expect(followup_reply).to_contain("PACK_GENERATION_MISMATCH")
+        lsp_reset_lifecycle_state()
+        expect(lsp_pinned_pack_generation_id()).to_equal("")
+
+    it "pins and fails closed on generation mismatch and early rejections in lsp_query_owned_process_v1":
+        val provider = lsp_query_owned_provider_probe_v1("native", true)
+        val reg0 = pack_generation_registry_new_v1("lsp-worker", "lsp-proc-1")
+        val pin_res = lsp_query_owned_pin_generation_v1(reg0, _sample_lsp_launch("gen-lsp-w1"), "lsp-worker")
+        expect(pin_res.outcome == PackGenerationOutcomeV1.Ok).to_equal(true)
+        val ok_pair = lsp_query_owned_run_observations_pinned_v1(
+            provider, _sample_lsp_launch("gen-lsp-w1"), pin_res.registry, [_sample_lsp_terminal()])
+        expect(ok_pair.0.outcome == LspQueryOwnedOutcomeV1.Completed).to_equal(true)
+        expect(ok_pair.0.pinned_pack_generation_id).to_equal("gen-lsp-w1")
+
+        val bad_pair = lsp_query_owned_run_observations_pinned_v1(
+            provider, _sample_lsp_launch("gen-lsp-w2"), ok_pair.1, [_sample_lsp_terminal()])
+        expect(bad_pair.0.outcome == LspQueryOwnedOutcomeV1.Failed).to_equal(true)
+        expect(bad_pair.0.reason).to_contain("PACK_GENERATION_MISMATCH")
+        expect(pack_generation_active_id_v1(bad_pair.1)).to_equal("")
+
+        # Launch validation failure in admit_pinned must also unpin cleanly.
+        val reg_admit = pack_generation_pin_id_v1(
+            pack_generation_registry_new_v1("lsp-worker", "lsp-proc-2"),
+            "gen-lsp-w3", "lsp-worker").registry
+        val bad_launch = LspQueryOwnedLaunchV1(
+            executable: "",
+            args: ["--version"],
+            workspace_root: "/workspace",
+            timeout_ms: 5000,
+            term_grace_ms: 500,
+            max_output_bytes: 65536,
+            poll_wait_ms: 100,
+            pack_generation_id: "gen-lsp-w3"
+        )
+        val bad_admit = lsp_query_owned_admit_pinned_v1(provider, bad_launch, reg_admit)
+        expect(bad_admit.0.outcome == LspQueryOwnedOutcomeV1.Failed).to_equal(true)
+        expect(pack_generation_active_id_v1(bad_admit.1)).to_equal("")
+
+        # Live runner refuses when provider unavailable without leaking pin.
+        val unavail = lsp_query_owned_provider_probe_v1("native", false)
+        val live_unavail = lsp_query_owned_run_live_v1(unavail, _sample_lsp_launch("gen-lsp-w4"))
+        expect(live_unavail.outcome == LspQueryOwnedOutcomeV1.Unavailable).to_equal(true)
+        expect(live_unavail.pinned_pack_generation_id).to_equal("")
+
+    it "pins, rejects mismatch on tools/call, latches fail-closed, and unpins in mcp/main.spl":
+        mcp_reset_lifecycle_state()
+        expect(mcp_pinned_pack_generation_id()).to_equal("")
+        expect(mcp_pin_pack_generation_v1("gen-mcp-1")).to_equal("")
+        expect(mcp_pinned_pack_generation_id()).to_equal("gen-mcp-1")
+        expect(mcp_check_pack_generation_v1("gen-mcp-1")).to_equal("")
+        val lb = "{"
+        val rb = "}"
+        val mismatch_req = lb + "\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":" + lb + "\"name\":\"simple_info\",\"pack_generation_id\":\"gen-mcp-2\",\"arguments\":" + lb + rb + rb + rb
+        val reply = mcp_handle_message(mismatch_req)
+        expect(reply).to_contain("-32002")
+        expect(reply).to_contain("PACK_GENERATION_MISMATCH")
+        expect(mcp_pinned_pack_generation_id()).to_equal("")
+        expect(mcp_exit_requested()).to_equal(true)
+
+        # Follow-up tools/call must remain poisoned/fail-closed instead of succeeding unpinned.
+        val followup_req = lb + "\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":" + lb + "\"name\":\"simple_info\",\"arguments\":" + lb + rb + rb + rb
+        val followup_reply = mcp_handle_message(followup_req)
+        expect(followup_reply).to_contain("-32002")
+        expect(followup_reply).to_contain("PACK_GENERATION_MISMATCH")
+        mcp_reset_lifecycle_state()
+
+    it "pins and refuses mismatch in cli/orchestrator_entry_v1":
+        val pin_res = orchestrator_pin_pack_generation_v1("gen-orc-1", "orc-test")
+        expect(pin_res.outcome == PackGenerationOutcomeV1.Ok).to_equal(true)
+        expect(pin_res.pinned_generation_id).to_equal("gen-orc-1")
+        val check = pack_generation_verify_request_v1(pin_res.registry, "gen-orc-2")
+        expect(check.outcome == PackGenerationOutcomeV1.Err).to_equal(true)
+        expect(check.diagnostic).to_contain("PACK_GENERATION_MISMATCH")
+        val unp = pack_generation_unpin_v1(pin_res.registry, PackGenerationRetireV1.RetireCell)
+        expect(pack_generation_active_id_v1(unp.registry)).to_equal("")
+        val help_rc = cli_orchestrator_entry_v1(["--help"])
+        expect(help_rc).to_equal(0)
+
+    it "pins, verifies, refuses mismatch, and unpins in buildrunner/scv_managed_session_v1":
+        val owners0 = _sample_scv_set()
+        val pinned = build_runner_scv_managed_pin_generation_v1(owners0, "gen-br-1").unwrap()
+        val owners1 = pinned.0
+        val reg1 = pinned.1
+        expect(owners1.pack_generation_id).to_equal("gen-br-1")
+        val reg2 = build_runner_scv_managed_verify_generation_v1(owners1, reg1, "gen-br-1").unwrap()
+        val bad = build_runner_scv_managed_verify_generation_v1(owners1, reg2, "gen-br-2")
+        expect(bad.is_err()).to_equal(true)
+        expect(bad.unwrap_err()).to_contain("PACK_GENERATION_MISMATCH")
+        val task_err = build_runner_scv_managed_task_error_v1(owners1, setup_scv_cli_task_v1())
+        expect(task_err.contains("PACK_GENERATION_MISMATCH")).to_equal(false)
+        val cleared = build_runner_scv_managed_unpin_generation_v1(owners1, reg2)
+        expect(cleared.0.pack_generation_id).to_equal("")
+        expect(pack_generation_active_id_v1(cleared.1)).to_equal("")

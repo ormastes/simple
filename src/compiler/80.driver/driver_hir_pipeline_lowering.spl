@@ -25,6 +25,9 @@ use compiler.driver.cache.driver_hir_source_body_custody_identity_v1.{
     driver_hir_source_body_lowerer_context_v1}
 use compiler.driver.cache.driver_hir_source_body_surfaces_v1.{driver_hir_source_body_replay_surfaces_v1}
 use std.io_runtime.{exit, hash_text, env_get_opt}
+use compiler.driver.driver_hir_shard_stage_v1.{DriverHirShardStageV1, driver_hir_shard_stage_write_v1,
+    driver_hir_shard_stage_take_v1, driver_hir_shard_stage_discard_v1,
+    driver_hir_shard_stage_should_stage_v1}
 use std.env.{env_get}
 use compiler.driver.driver_log_helpers.{build_trace_enabled, log_build_trace}
 use compiler.driver.driver_types.{CompileContext, driver_native_parsed_module_has_no_runtime_body_v1,
@@ -114,7 +117,7 @@ use std.nogc_sync_mut.io.process_ops.{eprint}
 use compiler.hir.hir_codec.{hir_codec_roundtrip_selfcheck, hir_codec_roundtrip_line, hir_module_has_rt_hal}
 use compiler.hir.hir_codec.{hir_module_first_fn_name_p_v1, hir_module_first_fn_name_wi_v1, hir_module_first_fn_name_via_decode_v1, hir_module_decode}
 use compiler.hir.hir_codec.{hir_module_functions_at_v1, hir_fn_scalars_at_v1, hir_module_first_fn_name_v1, hir_module_first_fn_name_in_v1, hir_module_first_fn_name_ordered_in_v1, hir_module_blob_in_v1}
-use compiler.driver.driver_hir_cache.{hir_cache_enabled, hir_cache_closure_digest, hir_cache_key, hir_cache_has, hir_cache_load, hir_cache_store, hir_cache_summary, hir_cache_hits, hir_cache_last_warnings, hir_cache_parser_binding_v1, hir_cache_last_parser_objectless, hir_cache_load_parsed_v1, hir_shard_store_refusal_note_v1, hir_shard_active, hir_shard_owns, hir_shard_levels, hir_shard_level_count, hir_shard_visit_order, hir_shard_note_cursor_v1, hir_shard_summary, hir_shard_deps_wanted_v1, hir_shard_publish_records_v1, hir_shard_dep_source_indices_v1, hir_shard_key_sidecar_write_v1, hir_shard_key_sidecar_published_v1, hir_shard_queue_dir_v1, hir_unit_import_interface_load_v1, hir_unit_import_iface_wait_ms_v1}
+use compiler.driver.driver_hir_cache.{hir_cache_enabled, hir_cache_closure_digest, hir_cache_key, hir_cache_has, hir_cache_load, hir_cache_store, hir_cache_summary, hir_cache_hits, hir_cache_last_warnings, hir_cache_parser_binding_v1, hir_cache_last_parser_objectless, hir_cache_load_parsed_v1, hir_shard_store_refusal_note_v1, hir_shard_active, hir_shard_owns, hir_shard_levels, hir_shard_level_count, hir_shard_visit_order, hir_shard_note_cursor_v1, hir_shard_summary, hir_shard_deps_wanted_v1, hir_shard_publish_records_v1, hir_shard_dep_source_indices_v1, hir_shard_key_sidecar_write_v1, hir_shard_key_sidecar_published_v1, hir_shard_queue_dir_v1, hir_unit_import_interface_load_v1, hir_unit_import_iface_wait_ms_v1, hir_cache_ir_shm_enabled_v1, hir_fpt2_provider_has_module_v1, hir_fpt2_provider_verify_required_nominals_v1, hir_fpt2_provider_inline_loads_v1}
 use compiler.driver.driver_worker_surface_closure_v1.{worker_hir_load_allowed_v1, worker_hir_loads_restricted_v1}
 use compiler.driver.driver_unit_tldr_metadata_v1.{unit_tldr_required_hir_error_v1}
 use compiler.driver.driver_surface_call_origin_rows_v1.{surface_call_origin_rows_capture_v1, surface_param_rows_capture_v1}
@@ -122,6 +125,7 @@ use compiler.driver.driver_build.native_mir_shard.{native_mir_shard_link_ledger_
 use compiler.driver.driver_build.native_mir_shard_export_v1.{native_mir_shard_export_write_dir_v1}
 use compiler.driver.driver_hir_cache.{hir_cache_interface_only_bodies_dropped_v1,
     hir_cache_note_interface_only_bodies_dropped_v1, hir_cache_symbol_rows_pruned_v1}
+use compiler.driver.driver_frozen_provider_bridge_v1.{driver_ir_shm_coordinator_seal_fpt2_pack_v1}
 use compiler.frontend.aspect_registry.{aspect_registry_claim_keys}
 use compiler.driver.driver_mir_shard_hir_residency_v1.{mir_shard_hir_residency_refusal_v1, mir_shard_interface_hir_flag_v1,
     mir_shard_hir_residency_arm_v1, mir_shard_hir_residency_armed_v1,
@@ -219,6 +223,41 @@ fn driver_hir_failed_shard_receipt_v1(status: i64) -> DriverHirShardTransactionR
 
 pub fn driver_hir_shard_cache_stored_v1(status: i64) -> bool:
     status == 0 or status == 1
+
+# Staged HIR shard store, second half (driver_hir_shard_stage_v1), after the
+# lowering scope has ended: takes the hand-off back in a scope of its own (the
+# file is removed whatever it holds), runs the unchanged store on it,
+# publishes the key sidecar. Only the bool escapes. When no scope can be
+# opened, or the hand-off is not this transaction's complete stage, the store
+# is refused and the row finishes PASS+UNCACHED (the main build lowers it).
+# Storing anyway is not an option there: the decode and self-check would run
+# unscoped and stay resident for the worker's life.
+fn driver_hir_shard_stage_publish_v1(queue: text, source_path: text, cache_key: text,
+        warnings: [text], library_mode: text) -> bool:
+    if transient_array_scope_state_v1() != 0 or not transient_scope_begin():
+        driver_hir_shard_stage_discard_v1(queue, source_path)
+        eprint("[hir-shard] staged store refused: no transient scope for {source_path}")
+        return false
+    var stored = false
+    if val stage = driver_hir_shard_stage_take_v1(queue, source_path, cache_key):
+        val body = HirEncodedBodyV1(module_name: stage.module_name, module_path: stage.module_path,
+            blob: stage.blob, digest: stage.digest)
+        stored = hir_cache_store_encoded_in_owned_scope(cache_key, body, warnings,
+            stage.parser_record, library_mode)
+        if stored:
+            hir_shard_key_sidecar_write_v1(queue, source_path, cache_key, stage.parser_binding)
+        else:
+            eprint(hir_shard_store_refusal_note_v1(source_path))
+    else:
+        # Never the cache's last refusal reason: no store ran for this module,
+        # so that reason belongs to another one.
+        eprint("[hir-shard] staged store refused: stage hand-off unreadable for {source_path}")
+    val paused = transient_scope_pause()
+    val reason_owned = paused and hir_cache_promote_diagnostic_owner_v1()
+    val ended = transient_scope_end()
+    if not paused or not reason_owned or not ended:
+        panic("HIR shard staged store scope ownership failed")
+    stored
 
 # The digest exists only for this trace line. Encoding the full typed ABI of
 # every module is not free (canon text + SHA-256 per module), so skip it when
@@ -915,6 +954,9 @@ impl CompilerDriver:
         var module: HirModule = nil
         var cached = false
         var stored = false
+        # True once the encoded body went to the stage hand-off: the store then
+        # runs in its own scope after this one ends (driver_hir_shard_stage_v1).
+        var staged_store = false
         # Set when the verified-cache store was REFUSED for a non-I/O reason
         # (codec encode-reject / selfcheck / unstable roundtrip). The blob is
         # not admitted as a cache entry. The caller records PASS+UNCACHED;
@@ -1009,11 +1051,25 @@ impl CompilerDriver:
                     infrastructure_error = "HIR shard parser binding unavailable for {source.path}"
                 else:
                     registration_body = Some(hir_encoded_body_v1(module))
-                    if val body = registration_body:
-                        stored = hir_cache_store_encoded_in_owned_scope(
-                            transaction_cache_key, body, warnings, parser_record,
-                            self.ctx.options.library_mode)
-                    if not stored:
+                    # Default shard route: hand the body to a second scope
+                    # (driver_hir_shard_stage_v1) so the store's decode and
+                    # self-check do not stack on this scope's parse AST and
+                    # lowering scratch. The archive route keeps its in-scope
+                    # store: its publisher below needs the same encoded body.
+                    if archive_input.is_none():
+                        if val body = registration_body:
+                            if driver_hir_shard_stage_should_stage_v1(body.blob.byte_len()):
+                                staged_store = driver_hir_shard_stage_write_v1(hir_shard_queue_dir_v1(),
+                                    DriverHirShardStageV1(source_path: source.path,
+                                        cache_key: transaction_cache_key, parser_record: parser_record,
+                                        parser_binding: parser_binding, module_name: body.module_name,
+                                        module_path: body.module_path, digest: body.digest, blob: body.blob))
+                    if not staged_store:
+                        if val body = registration_body:
+                            stored = hir_cache_store_encoded_in_owned_scope(
+                                transaction_cache_key, body, warnings, parser_record,
+                                self.ctx.options.library_mode)
+                    if not stored and not staged_store:
                         # Every refusal -- codec, storage cap, or an I/O
                         # publication failure the store already retried once --
                         # stays local until scratch reclamation and reports
@@ -1065,6 +1121,11 @@ impl CompilerDriver:
             val ended = driver_abort_reverse_reference_parse_scope_v1(reverse_token)
             # Retained memos may still reference this failed scope. Do not return
             # to the driver or inspect the lowerer after reclamation.
+            # These three failure exits drop a staged body without storing it.
+            # The transaction fails (exit, or status -1), so the row never
+            # becomes CACHE_STORED and is lowered again; a store here would
+            # decode in a scope this transaction no longer owns.
+            if staged_store: driver_hir_shard_stage_discard_v1(hir_shard_queue_dir_v1(), source.path)
             eprint("HIR shard scope pause failed; cleanup={ended}")
             exit(1)
             return driver_hir_failed_shard_receipt_v1(-1)
@@ -1095,12 +1156,21 @@ impl CompilerDriver:
             val ended = driver_abort_reverse_reference_parse_scope_v1(reverse_token)
             # Partial root promotion cannot authorize another task in this
             # process. The parent records an incomplete infrastructure failure.
+            if staged_store: driver_hir_shard_stage_discard_v1(hir_shard_queue_dir_v1(), source.path)
             eprint("HIR shard retained-root promotion failed; cleanup={ended}")
             exit(1)
             return driver_hir_failed_shard_receipt_v1(-1)
         if not driver_publish_reverse_reference_parse_scope_v1(reverse_token):
+            if staged_store: driver_hir_shard_stage_discard_v1(hir_shard_queue_dir_v1(), source.path)
             self.ctx.add_error("HIR shard scope publication/reclamation failed for {source.path}")
             return driver_hir_failed_shard_receipt_v1(-1)
+        # The staged store runs in a scope of its own, now that the parse AST and
+        # lowering scratch of this transaction are reclaimed.
+        if staged_store:
+            stored = driver_hir_shard_stage_publish_v1(hir_shard_queue_dir_v1(), source.path,
+                transaction_cache_key, warnings, self.ctx.options.library_mode)
+            if not stored:
+                store_refused_codec = true
         # These context allocations happen AFTER scratch reclamation.
         if abi_receipt.0 != "":
             driver_log_typed_hir_abi_result_v1(abi_receipt.0, abi_receipt.1, source.path, self.ctx.options.diagnostics_to_stderr)
@@ -1290,6 +1360,10 @@ impl CompilerDriver:
             self.ctx.add_error("HIR frozen inventory publication failed: {inventory_why}")
             return false
         var unit_import_interface_loads = 0
+        var fpt2_interface_loads = 0
+        var fpt2_satisfied_paths: Dict<text, bool> = {}
+        self.ensure_ir_shm_configured_v1()
+        val ir_shm_fpt2_active = self.ir_shm_enabled and hir_cache_ir_shm_enabled_v1()
         # One TOTAL wait budget per unit (not per row), so stale claims or
         # mutual imports cost at most this much in all.
         val unit_import_iface_wait_ms: i64 = hir_unit_import_iface_wait_ms_v1(sosix_env_get_nullable("SIMPLE_UNIT_IMPORT_IFACE_WAIT_MS") ?? "")
@@ -1417,14 +1491,25 @@ impl CompilerDriver:
                 # Only TLDR summary-bound import rows (the unit's real imports), not
                 # every frozen row; wait (bounded) for an in-flight provider.
                 if self.unit_tldr_summary_paths_v1.contains_key(source.path) and not phase_hir_modules.contains_key(source.module_name):
-                    val iface_hir: HirModule? = hir_unit_import_interface_load_v1(
-                        hir_shard_queue_dir_v1(), source.path, self.ctx.options.library_mode, unit_import_iface_deadline_ms - current_time_ms())
-                    if iface_hir.?:
-                        val iface_module: HirModule = iface_hir.unwrap()
-                        lowered_by_surface[surface_index] = iface_module
-                        streaming_hir_module_count = streaming_hir_module_count + 1
-                        phase_hir_modules[source.module_name] = iface_module
-                        unit_import_interface_loads = unit_import_interface_loads + 1
+                    var served_by_fpt2 = false
+                    if ir_shm_fpt2_active and hir_fpt2_provider_has_module_v1(source.module_name):
+                        val req_noms = if self.unit_tldr_required_nominals_v1.contains_key(source.path):
+                            self.unit_tldr_required_nominals_v1[source.path]
+                        else:
+                            []
+                        if hir_fpt2_provider_verify_required_nominals_v1(source.module_name, req_noms):
+                            fpt2_satisfied_paths[source.path] = true
+                            fpt2_interface_loads = fpt2_interface_loads + 1
+                            served_by_fpt2 = true
+                    if not served_by_fpt2:
+                        val iface_hir: HirModule? = hir_unit_import_interface_load_v1(
+                            hir_shard_queue_dir_v1(), source.path, self.ctx.options.library_mode, unit_import_iface_deadline_ms - current_time_ms())
+                        if iface_hir.?:
+                            val iface_module: HirModule = iface_hir.unwrap()
+                            lowered_by_surface[surface_index] = iface_module
+                            streaming_hir_module_count = streaming_hir_module_count + 1
+                            phase_hir_modules[source.module_name] = iface_module
+                            unit_import_interface_loads = unit_import_interface_loads + 1
                 hir_loop_pos = hir_loop_pos + 1
                 continue
             # Keep the retained surface in its canonical owner. ModuleSurface
@@ -1859,8 +1944,12 @@ impl CompilerDriver:
         canonical_lowered_modules = {}
         if hir_unit_mode:
             log_compiler_message_v1("[unit-tldr] import interface-hir loads={unit_import_interface_loads}", self.ctx.options.diagnostics_to_stderr)
+            if fpt2_interface_loads > 0:
+                log_compiler_message_v1("[ir-shm] fpt2_interface_loads={fpt2_interface_loads} inline_body_loads={hir_fpt2_provider_inline_loads_v1()}", self.ctx.options.diagnostics_to_stderr)
+            val remaining_required = driver_hir_pipeline_fpt2_satisfied_filter_v1(
+                self.unit_tldr_required_nominals_v1, fpt2_satisfied_paths)
             val provider_metadata_error = unit_tldr_required_hir_error_v1(
-                self.unit_tldr_required_nominals_v1, phase_hir_modules)
+                remaining_required, phase_hir_modules)
             if provider_metadata_error != "": self.ctx.add_error(provider_metadata_error)
         # Always printed (task 8a): a disabled cache prints
         # `[hir-cache] disabled reason=...`, so no build log is silent about it.
@@ -1912,6 +2001,11 @@ impl CompilerDriver:
         self.ctx.hir_modules = phase_hir_modules
         self.ctx.hir_module_count_value = streaming_hir_module_count
         self.ctx.bootstrap_entry_hir = phase_entry_hir
+        if self.ir_shm_enabled and not hir_shard_mode and not hir_unit_mode and self.ctx.error_count_value == 0 and phase_hir_modules.len() > 0:
+            val sealed_fpt2 = driver_ir_shm_coordinator_seal_fpt2_pack_v1(
+                self, phase_hir_modules, self.ctx.native_target)
+            if sealed_fpt2.len() > 0:
+                self.ir_shm_fpt2_pack_paths = sealed_fpt2
         log_phase("phase3:hir:ctx_publish:done modules={streaming_hir_module_count} errors={self.ctx.error_count_value}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
         # Poisoned/error-bearing HIR is deliberately excluded from every
         # downstream aggregate pass. Validate layouts only for a clean phase.
@@ -3095,6 +3189,20 @@ pub fn driver_hir_source_body_custody_reset_v1():
     _driver_source_body_lowerers_v1 = {}
     _driver_source_body_custody_v1 = {}
 
+pub fn driver_hir_pipeline_fpt2_satisfied_filter_v1(
+    required_by_path: Dict<text, [text]>,
+    fpt2_satisfied_paths: Dict<text, bool>
+) -> Dict<text, [text]>:
+    var out: Dict<text, [text]> = {}
+    for p in required_by_path.keys():
+        if not fpt2_satisfied_paths.contains_key(p):
+            var noms: [text] = []
+            for n in required_by_path[p]:
+                noms.push(n)
+            out[p] = noms
+    out
+
 use compiler.common.diagnostics.span.{Span}
 export DriverHirShardTransactionReceiptV1, driver_hir_source_body_custody_reset_v1
+export driver_hir_pipeline_fpt2_satisfied_filter_v1
 

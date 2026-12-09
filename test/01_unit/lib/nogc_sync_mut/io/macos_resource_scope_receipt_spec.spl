@@ -1,0 +1,69 @@
+"""Darwin process-group resource receipt spec (TODO 331).
+
+Verifies honest resource evidence classification on macOS:
+- In interpreter mode, confirms classification/budget logic and graceful handling.
+- In native-compiled mode (`skip_on_interpreter`), drives real owned children
+  through `run_in_execution_resource_scope` and asserts `SampledTree` + direct
+  child RSS, descendant PID count, `WallTimeout`, and `Signal(11)` classification.
+"""
+
+use std.spec.*
+use std.common.perf.execution_metrics.{
+    ResourceEvidenceQuality, TerminationCause, DecisionStatus, TerminationEvidence,
+    ResourceBudget, classify_termination
+}
+use std.nogc_sync_mut.io.resource_scope.{
+    ExecutionResourceClass, ExecutionResourceScope, execution_resource_scope_with_budget,
+    run_in_execution_resource_scope
+}
+
+fn _darwin_tiny_scope(wall_ms: i64) -> ExecutionResourceScope:
+    val budget = ResourceBudget(
+        max_wall_ms: wall_ms,
+        max_cpu_ms: 30_000,
+        max_tree_charge_bytes: 268_435_456,
+        max_direct_child_rss_bytes: 268_435_456,
+        max_io_read_bytes: 1_073_741_824,
+        max_io_write_bytes: 268_435_456,
+        max_pids: 0,
+        max_fds: 64
+    )
+    execution_resource_scope_with_budget(ExecutionResourceClass.Tiny, budget, 4_096)
+
+fn _verify_darwin_owned_resource_receipts():
+    val scope = _darwin_tiny_scope(4_000)
+    val tree_cmd = "/bin/sleep 0.25 & /bin/sleep 0.25 & wait"
+    val tree_res = run_in_execution_resource_scope(scope, "/bin/sh", ["-c", tree_cmd])
+    expect(tree_res.process.runtime_error).to_equal(0)
+    expect(tree_res.process.usage.exit_code.value).to_equal(0)
+    expect_not(tree_res.process.usage.evidence_quality == ResourceEvidenceQuality.Unavailable)
+    expect(tree_res.process.usage.peak_direct_child_rss_bytes.value).to_be_greater_than(0)
+    expect(tree_res.process.usage.peak_tree_charge_bytes.value).to_be_greater_than(0)
+    expect(tree_res.process.usage.pids_peak.value).to_be_greater_than(1)
+
+    val timeout_scope = _darwin_tiny_scope(50)
+    val to_res = run_in_execution_resource_scope(timeout_scope, "/bin/sh", ["-c", "sleep 2"])
+    expect(to_res.process.usage.termination).to_equal(TerminationCause.WallTimeout)
+
+    val segv_res = run_in_execution_resource_scope(scope, "/bin/sh", ["-c", "kill -SEGV $$"])
+    expect(segv_res.process.usage.signal.value).to_equal(11)
+    expect(segv_res.process.usage.termination).to_equal(TerminationCause.Signal)
+
+describe "Darwin process-group resource receipt (TODO 331)":
+    it "classifies affirmative signal termination without fabricating memory exhaustion":
+        val evidence = TerminationEvidence(
+            infrastructure_failed: false,
+            wall_watchdog_fired: false,
+            no_progress_watchdog_fired: false,
+            cpu_limit_event: false,
+            memory_high_event: false,
+            memory_max_event: false,
+            process_limit_event: false,
+            output_limit_event: false,
+            externally_terminated: false,
+            signal: 11,
+            exit_code: 139
+        )
+        expect(classify_termination(evidence)).to_equal(TerminationCause.Signal)
+
+    skip_on_interpreter("measures real Darwin process tree, wall timeout, and signal via owned runtime", _verify_darwin_owned_resource_receipts)

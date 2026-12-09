@@ -1,0 +1,144 @@
+# reason: pids are i64 across the process API.
+#![allow(primitive_api)]
+# Detached broker-owner spawn (impl_brief open question 1, todo 1120).
+# The owner must outlive its launcher's process tree / Windows Job Object teardown.
+# Windows: Win32_Process.Create via CIM. The new process is parented to the WMI
+# provider host, not to the launcher, and is outside the launcher's Job Object, so
+# neither `taskkill /T` nor kill-on-close reaches it. GAP: std has no CreateProcess
+# breakaway/DETACHED flag primitive; this goes through powershell (~1 s extra).
+# The script is passed via -EncodedCommand (UTF-16LE base64), so no value is ever
+# re-parsed by an outer command line; inside the script every value is a PowerShell
+# single-quoted literal (no `$`/backtick/`;` expansion) with all four quote forms
+# PowerShell accepts as `'` doubled.
+# POSIX: setsid session leader (process_spawn_session), outside the launcher's group.
+use std.io_runtime.{host_os, process_run, cwd, thread_sleep}
+use std.daemon_sdk.types.{DaemonConfig}
+use app.debug_broker.transport.{OwnerHealthV1, broker_config, broker_prepare_dirs, broker_owner_health, broker_read_kind}
+use app.debug_broker.owner_loop.{owner_plan_v1}
+use std.nogc_sync_mut.io.process_ops.{process_spawn_session}
+use std.common.base_encoding.base64.{base64_encode_bytes}
+
+# PowerShell treats U+2018..U+201B as single-quote delimiters too; double every form.
+pub fn ps_quote(s: text) -> text:
+    val q = s.replace("'", "''").replace("‘", "‘‘").replace("’", "’’").replace("‚", "‚‚").replace("‛", "‛‛")
+    "'" + q + "'"
+
+# One argv element in CommandLineToArgvW form: backslashes are literal except
+# before a `"`, where they are doubled; embedded `"` is backslash-escaped.
+fn win_quote_arg(a: text) -> text:
+    var out = "\""
+    var slashes = 0
+    for c in a.chars():
+        if c == "\\":
+            slashes = slashes + 1
+        elif c == "\"":
+            out = out + "\\".repeat(slashes * 2 + 1) + "\""
+            slashes = 0
+        else:
+            out = out + "\\".repeat(slashes) + c
+            slashes = 0
+    out + "\\".repeat(slashes * 2) + "\""
+
+pub fn win_command_line(argv: [text]) -> text:
+    var parts: [text] = []
+    for a in argv:
+        parts.push(win_quote_arg(a))
+    parts.join(" ")
+
+pub fn broker_win_spawn_script(argv: [text], dir: text) -> text:
+    "$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{{CommandLine={ps_quote(win_command_line(argv))}; CurrentDirectory={ps_quote(dir)}}}; if ($r.ReturnValue -ne 0) {{ exit 1 }}; Write-Output $r.ProcessId"
+
+# -EncodedCommand payload: base64 of the script's UTF-16LE encoding. Err on invalid UTF-8 / NUL.
+pub fn ps_encoded_command(script: text) -> Result<text, text>:
+    val b = script.bytes()
+    var out: [u8] = []
+    var i = 0
+    while i < b.len():
+        val c0 = b[i] as i64
+        var cp = 0
+        var w = if c0 < 128: 1 elif c0 < 224: 2 elif c0 < 240: 3 else: 4
+        if c0 == 0:
+            return Err("script contains NUL")
+        if (c0 >= 128 and c0 < 192) or c0 >= 248 or i + w > b.len():
+            return Err("script is not valid UTF-8")
+        if c0 < 128:
+            cp = c0
+        elif c0 < 224:
+            cp = ((c0 & 31) << 6) | ((b[i + 1] as i64) & 63)
+        elif c0 < 240:
+            cp = ((c0 & 15) << 12) | (((b[i + 1] as i64) & 63) << 6) | ((b[i + 2] as i64) & 63)
+        else:
+            cp = ((c0 & 7) << 18) | (((b[i + 1] as i64) & 63) << 12) | (((b[i + 2] as i64) & 63) << 6) | ((b[i + 3] as i64) & 63)
+        if cp >= 65536:
+            val v = cp - 65536
+            val hi = 55296 + (v >> 10)
+            val lo = 56320 + (v & 1023)
+            out.push((hi & 255) as u8)
+            out.push((hi >> 8) as u8)
+            out.push((lo & 255) as u8)
+            out.push((lo >> 8) as u8)
+        else:
+            out.push((cp & 255) as u8)
+            out.push((cp >> 8) as u8)
+        i = i + w
+    Ok(base64_encode_bytes(out))
+
+# Launch `argv` fully detached from the caller. Ok(pid) of the detached process.
+pub fn broker_spawn_detached(argv: [text]) -> Result<i64, text>:
+    if argv.len() == 0:
+        return Err("broker_spawn_detached: empty argv")
+    if host_os() == "windows":
+        val encoded = ps_encoded_command(broker_win_spawn_script(argv, cwd()))?
+        val (out, err, code) = process_run("powershell", ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded])
+        if code != 0:
+            return Err("detached spawn failed (exit {code}): {err.trim()}")
+        val pid = out.trim().to_int() ?? -1
+        if pid > 0:
+            return Ok(pid)
+        return Err("detached spawn returned no pid: {out.trim()}")
+    # Redirect stdio to /dev/null before exec so a detached owner never holds
+    # open a piped launcher's stdout/stderr write ends (which deadlocks
+    # process_run callers after the launcher exits). `exec "$@"` preserves the
+    # session-leader PID and exact argv with no shell re-parsing.
+    var sh_args: [text] = ["-c", "exec \"$@\" </dev/null >/dev/null 2>&1", "_"]
+    for a in argv:
+        sh_args.push(a)
+    process_spawn_session("/bin/sh", sh_args)
+
+# Owner = `<simple> run <owner_script> <root> <daemon>`.
+pub fn broker_spawn_owner(simple_bin: text, owner_script: text, root: text, daemon: text) -> Result<i64, text>:
+    broker_spawn_detached([simple_bin, "run", owner_script, root, daemon])
+
+# Owner of a given backend kind: `<simple> run <owner_script> <root> <daemon> --kind=<kind>`.
+pub fn broker_spawn_owner_kind(simple_bin: text, owner_script: text, root: text, daemon: text, kind: text) -> Result<i64, text>:
+    broker_spawn_detached([simple_bin, "run", owner_script, root, daemon, "--kind={kind}"])
+
+# Find a live owner of `kind`, else spawn one. Replacement happens only for a proven-Absent
+# owner; a live lock holder that fails to answer is reported, never killed or replaced, and a
+# live owner of another kind is refused (its backend cannot serve this kind's sessions).
+pub fn broker_ensure_owner_kind(root: text, daemon: text, kind: text, simple_bin: text, owner_script: text) -> Result<bool, text>:
+    val cfg = broker_config(root, daemon)
+    if not broker_prepare_dirs(cfg):
+        return Err("cannot make debug state dirs private for daemon '{daemon}' under {root}")
+    val plan = owner_plan_v1(broker_owner_health(cfg, daemon, 2))
+    if plan == "use":
+        return owner_kind_check(cfg, daemon, kind)
+    if plan == "refuse":
+        return Err("owner for daemon '{daemon}' holds its lock but did not answer; refusing to replace a live owner")
+    match broker_spawn_owner_kind(simple_bin, owner_script, root, daemon, kind):
+        case Err(e): return Err("cannot start broker owner for '{daemon}': {e}")
+        case Ok(_): pass
+    var waited = 0
+    while waited < 480:
+        match broker_owner_health(cfg, daemon, 1):
+            case OwnerHealthV1.Live(_): return owner_kind_check(cfg, daemon, kind)
+            case _: pass
+        thread_sleep(250)
+        waited = waited + 1
+    Err("broker owner for '{daemon}' did not become live within 120 s")
+
+fn owner_kind_check(cfg: DaemonConfig, daemon: text, kind: text) -> Result<bool, text>:
+    val have = broker_read_kind(cfg)
+    if have != kind:
+        return Err("daemon '{daemon}' is held by a {have} owner, not {kind}; pick another --daemon")
+    Ok(true)

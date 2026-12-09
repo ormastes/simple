@@ -1,0 +1,377 @@
+# Read-Only FPT2 Interface-HIR Query Port for 50.mir (SHM Phase 2 / Lane C).
+#
+# Design: doc/04_architecture/compiler/carbon_cross_process_ir_cache_sharing.md §2
+# Design: doc/05_design/compiler/memory/carbon_cross_process_ir_cache_sharing_design_v1.md §1.2, §2.2
+#
+# Preserves MDSOC / Carbon 16-pack DAG hygiene: `50.mir` depends ONLY downward
+# on `20.hir` and `00.common` — never imports `80.driver`.
+# Queries attached `FPT2` mapped slabs via `FrozenProviderMmapPortV1` in
+# O(log M + log D) without loading provider function bodies (`inline_body_loads == 0`)
+# and without retaining full heap `HirModule` graphs.
+
+use compiler.hir.frozen_provider_mmap_v1.{
+    FPT2_VERSION_V1,
+    FrozenProviderMmapPortV1, FrozenProviderMappedHandleV1
+}
+use compiler.hir.frozen_provider_table_v1.{
+    FPT_DECL_FN, FPT_DECL_STRUCT, FPT_DECL_CLASS, FPT_DECL_ENUM,
+    FPT_DECL_TRAIT, FPT_DECL_CONST, FPT_DECL_EXTERN_FN,
+    FPT2_LAYOUT_FIELD, FPT2_LAYOUT_VARIANT, FPT2_LAYOUT_VTABLE_SLOT, FPT2_LAYOUT_HEADER,
+    Fpt2TypeNodeInputV1, Fpt2LayoutNodeInputV1,
+    Fpt2ModuleDirectoryEntryV1, Fpt2ResolvedDeclV1,
+    ImporterBindingOverlayV1,
+    frozen_provider_fpt2_lookup_module_v1,
+    frozen_provider_fpt2_lookup_decl_v1,
+    frozen_provider_fpt2_module_layout_names_v1
+}
+
+# reason: layout summary carries scalar kind, field offsets, header alignment/size, and inline load counter
+@allow(primitive_api)
+pub struct MirFrozenProviderLayoutSummaryV1:
+    found: bool
+    module_id: text
+    decl_name: text
+    kind: i64
+    field_names: [text]
+    field_offsets: [i64]
+    field_type_indices: [i64]
+    header_align: i64
+    header_size: i64
+    variant_names: [text]
+    variant_tags: [i64]
+    vtable_methods: [text]
+    vtable_slots: [i64]
+    type_nodes: [Fpt2TypeNodeInputV1]
+    inline_body_loads: i64
+    error: text
+
+# reason: MIR query port tracks boolean activation and scalar lookup/hit/miss/inline counters
+@allow(primitive_api)
+pub struct MirFrozenProviderPortV1:
+    enabled: bool
+    mmap_port: FrozenProviderMmapPortV1
+    slab_handles: [FrozenProviderMappedHandleV1]
+    overlays: Dict<text, ImporterBindingOverlayV1>
+    decl_cache: Dict<text, Fpt2ResolvedDeclV1>
+    ordinary_lookups: i64
+    fpt2_slab_hits: i64
+    fpt2_slab_misses: i64
+    inline_body_loads: i64
+
+pub struct MirFrozenProviderDeclQueryV1:
+    port: MirFrozenProviderPortV1
+    result: Result<Fpt2ResolvedDeclV1, text>
+
+pub struct MirFrozenProviderLayoutQueryV1:
+    port: MirFrozenProviderPortV1
+    summary: MirFrozenProviderLayoutSummaryV1
+
+fn _mfp_copy_handles(src: [FrozenProviderMappedHandleV1]) -> [FrozenProviderMappedHandleV1]:
+    var out: [FrozenProviderMappedHandleV1] = []
+    for h in src:
+        out.push(h)
+    out
+
+fn _mfp_copy_overlays(src: Dict<text, ImporterBindingOverlayV1>) -> Dict<text, ImporterBindingOverlayV1>:
+    var out: Dict<text, ImporterBindingOverlayV1> = {}
+    for k in src.keys():
+        out[k] = src[k]
+    out
+
+fn _mfp_copy_decl_cache(src: Dict<text, Fpt2ResolvedDeclV1>) -> Dict<text, Fpt2ResolvedDeclV1>:
+    var out: Dict<text, Fpt2ResolvedDeclV1> = {}
+    for k in src.keys():
+        out[k] = src[k]
+    out
+
+fn _mfp_empty_layout(module_id: text, decl_name: text, error: text) -> MirFrozenProviderLayoutSummaryV1:
+    MirFrozenProviderLayoutSummaryV1(
+        found: false,
+        module_id: module_id,
+        decl_name: decl_name,
+        kind: 0,
+        field_names: [],
+        field_offsets: [],
+        field_type_indices: [],
+        header_align: 0,
+        header_size: 0,
+        variant_names: [],
+        variant_tags: [],
+        vtable_methods: [],
+        vtable_slots: [],
+        type_nodes: [],
+        inline_body_loads: 0,
+        error: error
+    )
+
+pub fn mir_frozen_provider_port_inactive_v1(mmap_port: FrozenProviderMmapPortV1) -> MirFrozenProviderPortV1:
+    MirFrozenProviderPortV1(
+        enabled: false,
+        mmap_port: mmap_port,
+        slab_handles: [],
+        overlays: {},
+        decl_cache: {},
+        ordinary_lookups: 0,
+        fpt2_slab_hits: 0,
+        fpt2_slab_misses: 0,
+        inline_body_loads: 0
+    )
+
+pub fn mir_frozen_provider_port_new_v1(
+    mmap_port: FrozenProviderMmapPortV1,
+    handles: [FrozenProviderMappedHandleV1]
+) -> MirFrozenProviderPortV1:
+    var active_handles: [FrozenProviderMappedHandleV1] = []
+    for h in handles:
+        if h.open and h.magic_valid and h.format_version == FPT2_VERSION_V1:
+            active_handles.push(h)
+    MirFrozenProviderPortV1(
+        enabled: active_handles.len() > 0,
+        mmap_port: mmap_port,
+        slab_handles: active_handles,
+        overlays: {},
+        decl_cache: {},
+        ordinary_lookups: 0,
+        fpt2_slab_hits: 0,
+        fpt2_slab_misses: 0,
+        inline_body_loads: 0
+    )
+
+pub fn mir_frozen_provider_port_attach_handle_v1(
+    port: MirFrozenProviderPortV1,
+    handle: FrozenProviderMappedHandleV1
+) -> MirFrozenProviderPortV1:
+    if not handle.open or not handle.magic_valid or handle.format_version != FPT2_VERSION_V1:
+        return port
+    for existing in port.slab_handles:
+        if (existing.backing_path == handle.backing_path and
+                existing.content_digest == handle.content_digest and
+                existing.generation == handle.generation):
+            return port
+    var next_handles = _mfp_copy_handles(port.slab_handles)
+    next_handles.push(handle)
+    MirFrozenProviderPortV1(
+        enabled: true,
+        mmap_port: port.mmap_port,
+        slab_handles: next_handles,
+        overlays: _mfp_copy_overlays(port.overlays),
+        decl_cache: _mfp_copy_decl_cache(port.decl_cache),
+        ordinary_lookups: port.ordinary_lookups,
+        fpt2_slab_hits: port.fpt2_slab_hits,
+        fpt2_slab_misses: port.fpt2_slab_misses,
+        inline_body_loads: port.inline_body_loads
+    )
+
+pub fn mir_frozen_provider_port_attach_overlay_v1(
+    port: MirFrozenProviderPortV1,
+    importer_id: text,
+    overlay: ImporterBindingOverlayV1
+) -> MirFrozenProviderPortV1:
+    if importer_id == "":
+        return port
+    var next_overlays = _mfp_copy_overlays(port.overlays)
+    next_overlays[importer_id] = overlay
+    MirFrozenProviderPortV1(
+        enabled: port.enabled,
+        mmap_port: port.mmap_port,
+        slab_handles: _mfp_copy_handles(port.slab_handles),
+        overlays: next_overlays,
+        decl_cache: _mfp_copy_decl_cache(port.decl_cache),
+        ordinary_lookups: port.ordinary_lookups,
+        fpt2_slab_hits: port.fpt2_slab_hits,
+        fpt2_slab_misses: port.fpt2_slab_misses,
+        inline_body_loads: port.inline_body_loads
+    )
+
+pub fn mir_frozen_provider_port_lookup_module_v1(
+    port: MirFrozenProviderPortV1,
+    module_id: text
+) -> Result<Fpt2ModuleDirectoryEntryV1, text>:
+    if not port.enabled or port.slab_handles.len() == 0:
+        return Err("mir-fpt2-port-inactive")
+    if module_id == "":
+        return Err("module-id-empty")
+    for h in port.slab_handles:
+        if h.open and h.magic_valid and h.format_version == FPT2_VERSION_V1:
+            val res = frozen_provider_fpt2_lookup_module_v1(port.mmap_port, h, module_id)
+            if res.is_ok():
+                return res
+            val err = res.unwrap_err()
+            if err != "module-not-found":
+                return Err(err)
+    Err("module-not-found")
+
+pub fn mir_frozen_provider_port_lookup_decl_v1(
+    port: MirFrozenProviderPortV1,
+    module_id: text,
+    decl_name: text
+) -> MirFrozenProviderDeclQueryV1:
+    if not port.enabled or port.slab_handles.len() == 0:
+        return MirFrozenProviderDeclQueryV1(port: port, result: Err("mir-fpt2-port-inactive"))
+    if module_id == "" or decl_name == "":
+        return MirFrozenProviderDeclQueryV1(port: port, result: Err("invalid-lookup-key"))
+
+    val cache_key = module_id + "::" + decl_name
+    if port.decl_cache.contains_key(cache_key):
+        val cached = port.decl_cache[cache_key]
+        val next_port = MirFrozenProviderPortV1(
+            enabled: port.enabled,
+            mmap_port: port.mmap_port,
+            slab_handles: _mfp_copy_handles(port.slab_handles),
+            overlays: _mfp_copy_overlays(port.overlays),
+            decl_cache: _mfp_copy_decl_cache(port.decl_cache),
+            ordinary_lookups: port.ordinary_lookups + 1,
+            fpt2_slab_hits: port.fpt2_slab_hits + 1,
+            fpt2_slab_misses: port.fpt2_slab_misses,
+            inline_body_loads: port.inline_body_loads
+        )
+        return MirFrozenProviderDeclQueryV1(port: next_port, result: Ok(cached))
+
+    for h in port.slab_handles:
+        if h.open and h.magic_valid and h.format_version == FPT2_VERSION_V1:
+            val res = frozen_provider_fpt2_lookup_decl_v1(port.mmap_port, h, module_id, decl_name)
+            if res.is_ok():
+                val resolved = res.unwrap()
+                var next_cache = _mfp_copy_decl_cache(port.decl_cache)
+                next_cache[cache_key] = resolved
+                val next_port = MirFrozenProviderPortV1(
+                    enabled: port.enabled,
+                    mmap_port: port.mmap_port,
+                    slab_handles: _mfp_copy_handles(port.slab_handles),
+                    overlays: _mfp_copy_overlays(port.overlays),
+                    decl_cache: next_cache,
+                    ordinary_lookups: port.ordinary_lookups + 1,
+                    fpt2_slab_hits: port.fpt2_slab_hits + 1,
+                    fpt2_slab_misses: port.fpt2_slab_misses,
+                    inline_body_loads: port.inline_body_loads
+                )
+                return MirFrozenProviderDeclQueryV1(port: next_port, result: Ok(resolved))
+            val err = res.unwrap_err()
+            if err != "module-not-found" and err != "decl-not-found":
+                val err_port = MirFrozenProviderPortV1(
+                    enabled: port.enabled,
+                    mmap_port: port.mmap_port,
+                    slab_handles: _mfp_copy_handles(port.slab_handles),
+                    overlays: _mfp_copy_overlays(port.overlays),
+                    decl_cache: _mfp_copy_decl_cache(port.decl_cache),
+                    ordinary_lookups: port.ordinary_lookups + 1,
+                    fpt2_slab_hits: port.fpt2_slab_hits,
+                    fpt2_slab_misses: port.fpt2_slab_misses + 1,
+                    inline_body_loads: port.inline_body_loads
+                )
+                return MirFrozenProviderDeclQueryV1(port: err_port, result: Err(err))
+
+    val miss_port = MirFrozenProviderPortV1(
+        enabled: port.enabled,
+        mmap_port: port.mmap_port,
+        slab_handles: _mfp_copy_handles(port.slab_handles),
+        overlays: _mfp_copy_overlays(port.overlays),
+        decl_cache: _mfp_copy_decl_cache(port.decl_cache),
+        ordinary_lookups: port.ordinary_lookups + 1,
+        fpt2_slab_hits: port.fpt2_slab_hits,
+        fpt2_slab_misses: port.fpt2_slab_misses + 1,
+        inline_body_loads: port.inline_body_loads
+    )
+    MirFrozenProviderDeclQueryV1(port: miss_port, result: Err("decl-not-found"))
+
+pub fn mir_frozen_provider_layout_from_decl_v1(
+    module_id: text,
+    resolved: Fpt2ResolvedDeclV1
+) -> MirFrozenProviderLayoutSummaryV1:
+    var field_names: [text] = []
+    var field_offsets: [i64] = []
+    var field_type_indices: [i64] = []
+    var header_align: i64 = 0
+    var header_size: i64 = 0
+    var variant_names: [text] = []
+    var variant_tags: [i64] = []
+    var vtable_methods: [text] = []
+    var vtable_slots: [i64] = []
+
+    for ln in resolved.layout_nodes:
+        if ln.layout_kind == FPT2_LAYOUT_HEADER:
+            header_align = ln.byte_offset_or_tag
+            header_size = ln.byte_size_or_type_idx
+        elif ln.layout_kind == FPT2_LAYOUT_FIELD:
+            field_names.push(ln.name)
+            field_offsets.push(ln.byte_offset_or_tag)
+            field_type_indices.push(ln.byte_size_or_type_idx)
+        elif ln.layout_kind == FPT2_LAYOUT_VARIANT:
+            variant_names.push(ln.name)
+            variant_tags.push(ln.byte_offset_or_tag)
+        elif ln.layout_kind == FPT2_LAYOUT_VTABLE_SLOT:
+            vtable_methods.push(ln.name)
+            vtable_slots.push(ln.ordinal_or_slot)
+
+    var tnodes: [Fpt2TypeNodeInputV1] = []
+    for tn in resolved.type_nodes:
+        tnodes.push(tn)
+
+    MirFrozenProviderLayoutSummaryV1(
+        found: true,
+        module_id: module_id,
+        decl_name: resolved.decl.name,
+        kind: resolved.decl.kind,
+        field_names: field_names,
+        field_offsets: field_offsets,
+        field_type_indices: field_type_indices,
+        header_align: header_align,
+        header_size: header_size,
+        variant_names: variant_names,
+        variant_tags: variant_tags,
+        vtable_methods: vtable_methods,
+        vtable_slots: vtable_slots,
+        type_nodes: tnodes,
+        inline_body_loads: 0,
+        error: ""
+    )
+
+pub fn mir_frozen_provider_port_lookup_layout_v1(
+    port: MirFrozenProviderPortV1,
+    module_id: text,
+    type_name: text
+) -> MirFrozenProviderLayoutQueryV1:
+    val q = mir_frozen_provider_port_lookup_decl_v1(port, module_id, type_name)
+    if q.result.is_err():
+        return MirFrozenProviderLayoutQueryV1(
+            port: q.port,
+            summary: _mfp_empty_layout(module_id, type_name, q.result.unwrap_err())
+        )
+    val summary = mir_frozen_provider_layout_from_decl_v1(module_id, q.result.unwrap())
+    MirFrozenProviderLayoutQueryV1(port: q.port, summary: summary)
+
+pub fn mir_frozen_provider_port_module_layout_names_v1(
+    port: MirFrozenProviderPortV1,
+    module_id: text
+) -> [text]:
+    if not port.enabled or port.slab_handles.len() == 0 or module_id == "":
+        return []
+    for h in port.slab_handles:
+        if h.open and h.magic_valid and h.format_version == FPT2_VERSION_V1:
+            val res = frozen_provider_fpt2_module_layout_names_v1(port.mmap_port, h, module_id)
+            if res.is_ok():
+                return res.unwrap()
+    []
+
+pub fn mir_frozen_provider_port_stats_sdn_v1(port: MirFrozenProviderPortV1) -> text:
+    var lines: [text] = [
+        "mir_frozen_provider_port:",
+        "  enabled: {port.enabled}",
+        "  slab_count: {port.slab_handles.len()}",
+        "  overlay_count: {port.overlays.keys().len()}",
+        "  cached_decls: {port.decl_cache.keys().len()}",
+        "  ordinary_lookups: {port.ordinary_lookups}",
+        "  fpt2_slab_hits: {port.fpt2_slab_hits}",
+        "  fpt2_slab_misses: {port.fpt2_slab_misses}",
+        "  inline_body_loads: {port.inline_body_loads}"
+    ]
+    lines.join("\n")
+
+export MirFrozenProviderLayoutSummaryV1, MirFrozenProviderPortV1
+export MirFrozenProviderDeclQueryV1, MirFrozenProviderLayoutQueryV1
+export mir_frozen_provider_port_inactive_v1, mir_frozen_provider_port_new_v1
+export mir_frozen_provider_port_attach_handle_v1, mir_frozen_provider_port_attach_overlay_v1
+export mir_frozen_provider_port_lookup_module_v1, mir_frozen_provider_port_lookup_decl_v1
+export mir_frozen_provider_layout_from_decl_v1, mir_frozen_provider_port_lookup_layout_v1
+export mir_frozen_provider_port_module_layout_names_v1
+export mir_frozen_provider_port_stats_sdn_v1

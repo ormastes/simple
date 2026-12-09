@@ -92,7 +92,12 @@ pub class HirLexicalBindingV1:
 
 impl SymbolTable:
     fn binding_version_v1(scope_id: i64, name: text) -> i64:
+        # -1 for an id this table does not hold. In range of `next_scope_id`
+        # is not enough: an interface-pruned table has gaps (see
+        # `lookup_binding_scope_raw_v1`), and a missing-key bracket read is
+        # not an error on the native path.
         if scope_id < 0 or scope_id >= self.next_scope_id: return -1
+        if not self.scopes.has(scope_id): return -1
         val scope: Scope = self.scopes[scope_id]
         if not rt_dict_contains(scope.binding_versions_v1, name): return 0
         val version: i64 = scope.binding_versions_v1[name]
@@ -302,44 +307,46 @@ impl SymbolTable:
         var scope_id = self.current_scope
 
         loop:
-            # DO NOT re-add an `if not rt_dict_contains(self.scopes,
-            # scope_id.id): break` guard here. It was added as
-            # "defense-in-depth" by 1ea6599e8fb and it broke the Stage 3
-            # self-host outright: `new()` DOES insert the id-0 root scope
-            # (`table.scopes[0] = Scope(...)` above) and `declare()` writes
-            # symbols into it, but `rt_dict_contains` under-reports
-            # membership on this struct-valued `Dict<i64, Scope>` (the
-            # documented native struct-valued-Dict pitfall,
-            # doc/07_guide/language/dict_native_pitfalls.md). The guard
-            # therefore ended the chain immediately and made lookup() a
-            # constant nil, which silently disabled the ONLY re-entrancy
-            # breakers in the HIR bootstrap-global cycle -- both
-            # try_register_bootstrap_global_symbol and
-            # register_imported_symbol memoize on `self.symbols.lookup(...)`
-            # -- producing unbounded mutual recursion (lower_type ->
-            # lower_named_kind -> try_register_bootstrap_global_symbol ->
-            # register_imported_symbol -> register_imported_type_methods ->
-            # declared_surface_callable_type -> lower_type) that overflowed
-            # the stack and SIGSEGVed Stage 3 with zero diagnostic output.
-            # See doc/08_tracking/bug/
-            # stage3_native_build_segv_generic_codegen_link_path_2026-08-06.md.
+            # Two checks, range first, then membership.
             #
-            # Instead: `self.scopes` is append-only and `next_scope_id` is
-            # its exact cardinality counter -- `push_scope` is the ONLY
-            # writer, always inserting `self.scopes[raw_id]` before
-            # advancing `next_scope_id = raw_id + 1`, and nothing anywhere
-            # in this file ever removes a key from `self.scopes`. So
-            # `scope_id.id in self.scopes` is EXACTLY
-            # `0 <= scope_id.id < self.next_scope_id` -- a plain scalar i64
-            # comparison, not a Dict operation, so it cannot exhibit the
-            # `rt_dict_contains` false-negative bug (that bug is specific to
-            # Dict membership calls on this struct-valued dict; a bare `<`
-            # on two `i64` fields is untouched by it). This also guards
-            # against the ud2 "field access on nil receiver" trap from an
-            # out-of-range `scope_id` reaching the bracket read below (see
-            # doc/08_tracking/bug/
+            # Range: `0 <= scope_id.id < next_scope_id`, a scalar compare.
+            # It keeps an out-of-range id (a corrupt/stale `current_scope`
+            # or parent) away from every Dict operation, including the
+            # bracket read below, which traps ud2 "field access on nil
+            # receiver" on a miss (doc/08_tracking/bug/
             # stage3_symboltable_lookup_ud2_field_access_nil_receiver_2026-08-06.md).
+            #
+            # Membership: `self.scopes.has(id)`. The range is NOT an exact
+            # substitute for membership: `push_scope` inserts every id below
+            # `next_scope_id`, but the interface-only HIR prune
+            # (`hir_interface_scope_prune_v1`, driver_mir_shard_hir_residency_v1)
+            # keeps only the current-scope chain and the root, so a pruned
+            # table has gaps. A missing-key `self.scopes[id]` reads 0 on the
+            # native path (dict_native_pitfalls.md, "`d[k]` indexed read --
+            # miss"), so a gap must end the walk as a miss (-1).
+            #
+            # History: 1ea6599e8fb added a free `rt_dict_contains(self.scopes,
+            # ..)` guard here and it broke the Stage 3 self-host (the call
+            # under-reported membership, lookup() became a constant nil, and
+            # the HIR bootstrap-global cycle recursed until
+            # SIGSEGV; doc/08_tracking/bug/
+            # stage3_native_build_segv_generic_codegen_link_path_2026-08-06.md).
+            # The evidence points to KEY TAGGING on the free call, not to the
+            # Dict's struct value type: the generic extern
+            # `rt_dict_contains<K>` takes its key as an erased `K`, and the
+            # same walk's bracket read (`rt_index_get`, in that doc's
+            # disassembly) tags the scope id `shl $0x3` as an Any-typed key,
+            # so an `i64` scope id can reach the runtime in a different
+            # encoding from the one the typed `Dict<i64, Scope>` insert stored.
+            # The method form `.has()` on this same Dict is what
+            # `advance_binding_version_v1`, `hir_interface_scope_chain_v1`
+            # and `portable_body_semantics` already rely on natively; the
+            # Stage 2 built from this change gives test_runner_new objects
+            # and SMF parts identical to base (a constant-miss lookup could
+            # not). Do not swap it back to the free `rt_dict_contains` call.
             if scope_id.id < 0 or scope_id.id >= self.next_scope_id:
+                break
+            if not self.scopes.has(scope_id.id):
                 break
             val scope = self.scopes[scope_id.id]
             # Dict.get can falsely report nil for a present tagged integer on
@@ -385,6 +392,8 @@ impl SymbolTable:
         """Look up only the current lexical scope, preserving outer shadowing."""
         val scope_id = self.current_scope.id
         if scope_id < 0 or scope_id >= self.next_scope_id:
+            return SymbolId(id: -1)
+        if not self.scopes.has(scope_id):
             return SymbolId(id: -1)
         val scope: Scope = self.scopes[scope_id]
         if rt_dict_contains(scope.symbols, name):
@@ -533,6 +542,15 @@ impl SymbolTable:
         if self.symbols.has(raw):
             match self.symbols[raw].kind:
                 case SymbolKind.Enum: return true
+                case _: return false
+        false
+
+    fn symbol_is_type_param_scalar_raw(raw: i64) -> bool:
+        """Prove a type-parameter symbol without transporting HirSymbol? (MIR
+        reads this per field of a method owner on every method call)."""
+        if self.symbols.has(raw):
+            match self.symbols[raw].kind:
+                case SymbolKind.TypeParam: return true
                 case _: return false
         false
 

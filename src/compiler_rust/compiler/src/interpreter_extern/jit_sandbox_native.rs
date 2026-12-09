@@ -143,7 +143,9 @@ struct CompiledFn {
 #[derive(Clone)]
 enum StagedArg {
     Int(i64),
+    Bool(bool),
     Text(String),
+    Any(Value),
 }
 
 #[derive(Default)]
@@ -164,6 +166,7 @@ struct Inner {
     staged: Vec<StagedArg>,
     result_int: i64,
     result_text: String,
+    result_any: Option<Value>,
     error: String,
     depth: usize,
     owner: Option<std::thread::ThreadId>,
@@ -437,6 +440,37 @@ fn raw_to_value(raw: i64, kind: Kind) -> Option<Value> {
     }
 }
 
+fn validate_any_iter<'a>(items: impl Iterator<Item = &'a Value>, depth: usize) -> Result<(), String> {
+    for item in items {
+        validate_any_value(item, depth + 1)?;
+    }
+    Ok(())
+}
+
+fn validate_any_value(value: &Value, depth: usize) -> Result<(), String> {
+    if depth >= MAX_VALUE_DEPTH {
+        return Err(format!("value nests deeper than {MAX_VALUE_DEPTH} levels"));
+    }
+    match value {
+        Value::Int(_)
+        | Value::UInt { .. }
+        | Value::Float(_)
+        | Value::Float32(_)
+        | Value::Bool(_)
+        | Value::Str(_)
+        | Value::Symbol(_)
+        | Value::Nil
+        | Value::ByteArray(_)
+        | Value::FrozenByteArray(_) => Ok(()),
+        Value::Array(items) | Value::FrozenArray(items) => validate_any_iter(items.iter(), depth),
+        Value::Tuple(items) => validate_any_iter(items.iter(), depth),
+        Value::FixedSizeArray { data, .. } => validate_any_iter(data.iter(), depth),
+        Value::LabeledTuple { values, .. } => validate_any_iter(values.iter(), depth),
+        Value::Dict(map) | Value::FrozenDict(map) => validate_any_iter(map.values(), depth),
+        _ => Err("value does not match the declared Any type".to_string()),
+    }
+}
+
 fn value_to_raw(value: &Value, kind: Kind) -> Result<i64, String> {
     match (kind, value) {
         (Kind::Void, _) => Ok(0),
@@ -447,7 +481,8 @@ fn value_to_raw(value: &Value, kind: Kind) -> Result<i64, String> {
         (Kind::Bool, Value::Bool(v)) => Ok(*v as i64),
         (Kind::Bool, Value::Int(v)) => Ok((*v != 0) as i64),
         (Kind::Text, Value::Str(_)) => Ok(value_to_runtime(value).to_raw() as i64),
-        (Kind::Any, Value::Int(_) | Value::Bool(_) | Value::Str(_) | Value::Nil) => {
+        (Kind::Any, _) => {
+            validate_any_value(value, 0)?;
             Ok(value_to_runtime(value).to_raw() as i64)
         }
         (kind, _) => Err(format!("value does not match the declared {kind:?} type")),
@@ -458,7 +493,14 @@ fn staged_to_raw(arg: &StagedArg, kind: Kind) -> Result<i64, String> {
     match (arg, kind) {
         (StagedArg::Int(v), Kind::JirF64) => Ok(*v),
         (StagedArg::Int(v), _) => value_to_raw(&Value::Int(*v), kind),
+        (StagedArg::Bool(v), _) => value_to_raw(&Value::Bool(*v), kind),
         (StagedArg::Text(v), _) => value_to_raw(&Value::text(v.clone()), kind),
+        (StagedArg::Any(v), Kind::JirF64) => match v {
+            Value::Float(f) => Ok(f.to_bits() as i64),
+            Value::Int(i) => Ok(*i),
+            _ => Err("value does not match the declared JirF64 type".to_string()),
+        },
+        (StagedArg::Any(v), _) => value_to_raw(v, kind),
     }
 }
 
@@ -1074,6 +1116,7 @@ fn invoke(sandbox: &Arc<Sandbox>, name: &str, host: *const HostContext) -> i64 {
         let staged = std::mem::take(&mut inner.staged);
         inner.result_int = 0;
         inner.result_text.clear();
+        inner.result_any = None;
         inner.error.clear();
         if !inner.compiled {
             return call_error(&mut inner, "no module is compiled in this instance".to_string());
@@ -1204,7 +1247,7 @@ fn invoke(sandbox: &Arc<Sandbox>, name: &str, host: *const HostContext) -> i64 {
                 }
                 value
             }
-            Kind::Bool => Some(Value::Int((result & 0xff != 0) as i64)),
+            Kind::Bool => Some(Value::Bool(result & 0xff != 0)),
             Kind::Int => Some(Value::Int(result)),
             Kind::JirI32 => Some(Value::Int((result as i32) as i64)),
             Kind::JirF64 => Some(Value::Int(result)),
@@ -1244,10 +1287,16 @@ fn invoke(sandbox: &Arc<Sandbox>, name: &str, host: *const HostContext) -> i64 {
         inner.error = format!("runtime panic in compiled code: {message}");
     }
     match returned {
-        Some(Value::Int(v)) => inner.result_int = v,
-        Some(Value::Bool(v)) => inner.result_int = v as i64,
-        Some(Value::Str(text)) => inner.result_text = text.as_str().to_string(),
-        _ => {}
+        Some(value) => {
+            match &value {
+                Value::Int(v) => inner.result_int = *v,
+                Value::Bool(v) => inner.result_int = *v as i64,
+                Value::Str(text) => inner.result_text = text.as_str().to_string(),
+                _ => {}
+            }
+            inner.result_any = Some(value);
+        }
+        None => {}
     }
     if too_deep {
         inner.error = format!("result nests deeper than {MAX_VALUE_DEPTH} levels");
@@ -1810,6 +1859,24 @@ pub fn rt_jit_sandbox_arg_i64(args: &[Value]) -> Result<Value, CompileError> {
     Ok(Value::Int(inner.staged.len() as i64))
 }
 
+/// rt_jit_sandbox_arg_bool(handle, value: bool) -> i64
+/// Stages the next boolean argument of the following invoke.
+pub fn rt_jit_sandbox_arg_bool(args: &[Value]) -> Result<Value, CompileError> {
+    let sandbox = sandbox_arg(args, "rt_jit_sandbox_arg_bool")?;
+    let value = match args.get(1) {
+        Some(Value::Bool(v)) => *v,
+        Some(Value::Int(v)) => *v != 0,
+        _ => {
+            return Err(CompileError::runtime(
+                "rt_jit_sandbox_arg_bool: argument 1 must be a boolean".to_string(),
+            ))
+        }
+    };
+    let mut inner = sandbox.inner.lock().unwrap();
+    inner.staged.push(StagedArg::Bool(value));
+    Ok(Value::Int(inner.staged.len() as i64))
+}
+
 /// rt_jit_sandbox_arg_text(handle, value: text) -> i64
 /// Stages the next argument (text) of the following invoke.
 pub fn rt_jit_sandbox_arg_text(args: &[Value]) -> Result<Value, CompileError> {
@@ -1817,6 +1884,19 @@ pub fn rt_jit_sandbox_arg_text(args: &[Value]) -> Result<Value, CompileError> {
     let value = text_arg(args, 1, "rt_jit_sandbox_arg_text")?;
     let mut inner = sandbox.inner.lock().unwrap();
     inner.staged.push(StagedArg::Text(value.to_string()));
+    Ok(Value::Int(inner.staged.len() as i64))
+}
+
+/// rt_jit_sandbox_arg_any(handle, value: any) -> i64
+/// Stages the next dynamically typed argument of the following invoke.
+pub fn rt_jit_sandbox_arg_any(args: &[Value]) -> Result<Value, CompileError> {
+    let sandbox = sandbox_arg(args, "rt_jit_sandbox_arg_any")?;
+    let value = args
+        .get(1)
+        .cloned()
+        .ok_or_else(|| CompileError::runtime("rt_jit_sandbox_arg_any: missing argument 1".to_string()))?;
+    let mut inner = sandbox.inner.lock().unwrap();
+    inner.staged.push(StagedArg::Any(value));
     Ok(Value::Int(inner.staged.len() as i64))
 }
 
@@ -1853,12 +1933,34 @@ pub fn rt_jit_sandbox_result_i64(args: &[Value]) -> Result<Value, CompileError> 
     Ok(Value::Int(value))
 }
 
+/// rt_jit_sandbox_result_bool(handle) -> bool
+/// The boolean result of the last successful invoke (false otherwise).
+pub fn rt_jit_sandbox_result_bool(args: &[Value]) -> Result<Value, CompileError> {
+    let sandbox = sandbox_arg(args, "rt_jit_sandbox_result_bool")?;
+    let inner = sandbox.inner.lock().unwrap();
+    let value = match &inner.result_any {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Int(i)) => *i != 0,
+        Some(_) => false,
+        None => inner.result_int != 0,
+    };
+    Ok(Value::Bool(value))
+}
+
 /// rt_jit_sandbox_result_text(handle) -> text
 /// The text result of the last successful invoke ("" otherwise).
 pub fn rt_jit_sandbox_result_text(args: &[Value]) -> Result<Value, CompileError> {
     let sandbox = sandbox_arg(args, "rt_jit_sandbox_result_text")?;
     let value = sandbox.inner.lock().unwrap().result_text.clone();
     Ok(Value::text(value))
+}
+
+/// rt_jit_sandbox_result_any(handle) -> any
+/// The dynamically typed result of the last successful invoke (nil otherwise).
+pub fn rt_jit_sandbox_result_any(args: &[Value]) -> Result<Value, CompileError> {
+    let sandbox = sandbox_arg(args, "rt_jit_sandbox_result_any")?;
+    let value = sandbox.inner.lock().unwrap().result_any.clone().unwrap_or(Value::Nil);
+    Ok(value)
 }
 
 /// rt_jit_sandbox_error(handle) -> text

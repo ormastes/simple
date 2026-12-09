@@ -1,0 +1,79 @@
+# Pure-Simple parse-only worker for scripts/check/check-pure-simple-parse-tree.shs.
+#
+# Usage: simple src/app/check/parse_tree_main.spl <list-file>
+#   <list-file> holds one source path per line.
+#   or PURE_PARSE_LIST=<list-file>. Workaround: a script interpreted by the
+#   Stage 2 bootstrap CLI sees get_args() empty (no script path, no trailing
+#   argv); see doc/08_tracking/bug/stage2_interpreted_script_get_args_empty_2026-12-09.md.
+#
+# For every path it runs the pure-Simple parser (the same
+# parse_module_silent_checked entry `simple lint` uses) and prints exactly one
+# record:
+#   PARSE-OK\t<path>
+#   PARSE-FAIL\t<path>\t<first parser error>
+#   PARSE-UNREADABLE\t<path>
+# then a trailer `PARSE-DONE\t<count>`. A missing trailer, or a count that
+# differs from the list, means the run did not finish; the gate treats that as
+# ERROR. Unlike `simple check --syntax-only`, no file is skipped (SSpec files
+# are parsed too) and no non-parse lint is mixed into the verdict.
+
+use compiler.core.parser.{parse_module_silent_checked, parser_first_error_get}
+use compiler.core.ast.{ast_reset}
+use compiler.core.types.{reset_all_pools}
+use compiler.frontend.core.lexer.{lexer_release_parse_source_globals}
+use compiler.frontend.core.lexer_struct.{core_token_text_intern_reset}
+use std.io_runtime.{get_args, env_get, file_exists, read_file_text, read_file_text_result, file_size_signed}
+
+fn parse_tree_list_arg() -> text:
+    val from_env = env_get("PURE_PARSE_LIST")
+    if from_env != "":
+        return from_env
+    val raw_args = get_args()
+    var i = 0
+    var found_entry = false
+    while i < raw_args.len():
+        val arg = raw_args[i]
+        if found_entry:
+            return arg
+        if arg.ends_with("parse_tree_main.spl"):
+            found_entry = true
+        i = i + 1
+    ""
+
+fn main() -> i64:
+    val list_path = parse_tree_list_arg()
+    if list_path == "" or not file_exists(list_path):
+        print "PARSE-USAGE\tsimple src/app/check/parse_tree_main.spl <list-file>"
+        return 2
+    var count = 0
+    for line in read_file_text(list_path).split("\n"):
+        val path = line.trim()
+        if path == "":
+            continue
+        count = count + 1
+        # Unreadable is fail-closed, never an empty parse: a read error, or a
+        # file whose on-disk size is non-zero but whose text reads back empty
+        # (permission denied, invalid UTF-8), would otherwise parse as an
+        # empty module and report PARSE-OK. A truly empty file (size 0) parses.
+        if not file_exists(path):
+            print "PARSE-UNREADABLE\t{path}"
+            continue
+        val read_result = read_file_text_result(path)
+        if read_result.is_err():
+            print "PARSE-UNREADABLE\t{path}"
+            continue
+        val source = read_result.unwrap()
+        if source == "" and file_size_signed(path) != 0:
+            print "PARSE-UNREADABLE\t{path}"
+            continue
+        reset_all_pools()
+        ast_reset()
+        val failed = parse_module_silent_checked(source, path)
+        if failed:
+            print "PARSE-FAIL\t{path}\t{parser_first_error_get()}"
+        else:
+            print "PARSE-OK\t{path}"
+        lexer_release_parse_source_globals()
+        core_token_text_intern_reset()
+    print "PARSE-DONE\t{count}"
+    0

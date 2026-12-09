@@ -1162,9 +1162,12 @@ SPL_CORE_C_WEAK bool rt_atomic_bool_compare_exchange(int64_t handle, bool curren
  * 1^1=0), the same reduction Rust's `rt_atomic_bool_fetch_not` uses
  * (`fetch_xor(true, SeqCst)`, runtime/src/value/sffi/atomic.rs). */
 /* CAS-loop fetch-modify on an RtCoreAtomicBool handle; returns the previous
- * value. `expr` may use `current` and `operand`. */
+ * value. `expr` may use `current` and `operand`. SPL_RUST_PEER_WEAK: beside
+ * the Rust archive, runtime.c's strong rt_atomic_bool_new hands out C
+ * pointers, while Rust's fetch_* look a counter handle up in ATOMIC_BOOL_MAP
+ * and miss (atomic.rs), so these three must stay C there. */
 #define RT_ATOMIC_BOOL_RMW(name, params, expr) \
-    SPL_CORE_C_WEAK bool name params { \
+    SPL_RUST_PEER_WEAK bool name params { \
         RtCoreAtomicBool* value = (RtCoreAtomicBool*)(intptr_t)handle; \
         if (!value) return false; \
         bool current = atomic_load_explicit(&value->value, memory_order_seq_cst); \
@@ -10273,14 +10276,10 @@ SPL_WEAK const char* spl_get_arg(int64_t idx) {
  * owner settled for runtime.c (see rt_cli_get_args below) holds for the Rust
  * archive too. Mach-O has no --allow-multiple-definition, so it is excluded.
  * doc/08_tracking/bug/hosted_native_all_rust_argv_overrides_c_array_owner_2026-11-07.md */
-#if defined(__ELF__) && defined(SIMPLE_RUNTIME_MEMORY_OWNER) && \
-    !defined(SIMPLE_CORE_C_STANDALONE) && !defined(__simpleos__) && \
-    defined(__STDC_HOSTED__) && __STDC_HOSTED__
+#if defined(SPL_HOSTED_RUST_ARCHIVE_PEER) /* runtime.h: the same condition */
 #define SPL_ARGV_RUST_ARCHIVE_PEER 1
-#define SPL_ARGV_FAMILY_OWNER
-#else
-#define SPL_ARGV_FAMILY_OWNER SPL_WEAK
 #endif
+#define SPL_ARGV_FAMILY_OWNER SPL_RUST_PEER_WEAK
 #if defined(_WIN32)
 void rt_set_args(int argc, char** argv) {
 #else
@@ -13911,7 +13910,7 @@ int64_t spl_dlsym_process_checked(int64_t name_value, int64_t* out_symbol) {
     if (!symbol) return 3;
     *out_symbol = (int64_t)(intptr_t)symbol;
 #else
-    void* symbol = dlsym(NULL, name);
+    void* symbol = dlsym(RTLD_DEFAULT, name);
     free(name);
     if (!symbol) return 3;
     *out_symbol = (int64_t)(intptr_t)symbol;
@@ -14920,6 +14919,26 @@ int64_t rt_enum_release_fresh(int64_t value) {
     if (!e) return 0;
     if (enum_payload_is_unit(e->payload)) return 0;
     if (e->transient_scope_id != 0) return 0;
+    if (enum_intern_find((int32_t)e->enum_id, (int32_t)e->discriminant, e->payload) == value) return 0;
+    if (!rt_core_unregister_immortal_ptr(e)) return 0;
+    free(e);
+    return 1;
+}
+
+/* Free the box of an enum value the CALLER allocated and owns exclusively,
+ * never its payload. Unlike rt_enum_release_fresh this is allowed for a box a
+ * transient scope or session owns: the caller states ownership, scope and
+ * session end skip an unregistered entry, and the unregister forgets the
+ * address in an open promote-share window. Returns 1 when freed, 0 (nothing
+ * freed) for a non-enum or unregistered value (also a double free), a unit
+ * payload (a shared per-variant singleton) or an interned box (shared by
+ * every holder of the same payload). Twin of rt_enum_box_free in
+ * src/compiler_rust/runtime/src/value/objects.rs; first user: the
+ * module-surface promote carriers (parse_phase_rss_growth_2026-12-07.md). */
+int64_t rt_enum_box_free(int64_t value) {
+    RtCoreEnum* e = rt_core_as_enum(value);
+    if (!e) return 0;
+    if (enum_payload_is_unit(e->payload)) return 0;
     if (enum_intern_find((int32_t)e->enum_id, (int32_t)e->discriminant, e->payload) == value) return 0;
     if (!rt_core_unregister_immortal_ptr(e)) return 0;
     free(e);
@@ -16207,6 +16226,12 @@ int64_t rt_index_get(int64_t collection, int64_t idx) {
 int64_t rt_get(int64_t collection, int64_t idx) {
     RtCoreArray* a = rt_core_as_array(collection);
     if (a) {
+        if (a->flags & RT_CORE_ARRAY_FLAG_TUPLE) {
+            if ((idx & RT_VALUE_TAG_MASK) != RT_VALUE_TAG_INT) return rt_core_nil();
+            int64_t raw_idx = idx >> 3;
+            if (raw_idx < 0 || raw_idx >= a->len) return rt_core_nil();
+            return rt_tuple_get(collection, raw_idx);
+        }
         if ((idx & RT_VALUE_TAG_MASK) != RT_VALUE_TAG_INT) return rt_enum_new(1, 1, rt_core_nil());
         return rt_array_at((SplArray*)a, idx >> 3);
     }
@@ -23846,7 +23871,11 @@ static SplArray* native_shell_capture(int64_t cmd_value) {
 #define rt_shell_exec_tuple core_c_shell_exec_tuple
 #define SHELL_C_WEAK
 #else
-#define SHELL_C_WEAK __attribute__((weak))
+/* Beside the Rust archive (SPL_RUST_PEER_WEAK, runtime.h) the C string and
+ * tuple owners are C, so exec, exec_tuple and exit_code (which reads the
+ * status exec records) are strong together; a Rust rt_shell_exec reads a C
+ * string as a RuntimeValue and keeps its exit code in its own thread-local. */
+#define SHELL_C_WEAK SPL_RUST_PEER_WEAK
 #endif
 
 SHELL_C_WEAK int64_t rt_shell_exit_code(void) {
@@ -25733,36 +25762,49 @@ int64_t rt_channel_send(int64_t id, int64_t value) {
     return rt_channel_send_checked(id, value) == 1 ? 1 : 0;
 }
 
-int64_t rt_channel_recv(int64_t id) {
-    if (id < 0 || id >= RT_CHAN_MAX) return 0;
+/* Checked receive status is determined at the dequeue decision point under
+ * the same channel lock. The out word changes only on Present (1), so a
+ * real zero (or any other runtime word) never denotes absence.
+ *   1 = Present; 2 = OpenEmpty (nonblocking only); 0 = Closed/invalid.
+ * Legacy scalar entrypoints below deliberately retain their zero sentinel. */
+static int64_t rt_channel_pop_checked(int64_t id, int64_t* out, int blocking) {
+    if (out == NULL || id < 0 || id >= RT_CHAN_MAX) return 0;
     RtChannel* ch = &rt_channels[id];
     if (!ch->in_use) return 0;
     pthread_mutex_lock(&ch->lock);
-    while (ch->count == 0 && !ch->closed)
+    while (blocking && ch->count == 0 && !ch->closed)
         pthread_cond_wait(&ch->not_empty, &ch->lock);
-    int64_t val = 0;
+    int64_t status = 0;
     if (ch->count > 0) {
-        val = ch->queue[ch->head];
+        *out = ch->queue[ch->head];
         ch->head = (ch->head + 1) % ch->capacity;
         ch->count--;
+        status = 1;
+    } else if (!ch->closed) {
+        status = 2;
     }
     pthread_mutex_unlock(&ch->lock);
-    return val;
+    return status;
+}
+
+int64_t rt_channel_recv_checked(int64_t id, int64_t* out) {
+    return rt_channel_pop_checked(id, out, 1);
+}
+
+int64_t rt_channel_try_recv_checked(int64_t id, int64_t* out) {
+    return rt_channel_pop_checked(id, out, 0);
+}
+
+int64_t rt_channel_recv(int64_t id) {
+    int64_t value = 0;
+    (void)rt_channel_recv_checked(id, &value);
+    return value;
 }
 
 int64_t rt_channel_try_recv(int64_t id) {
-    if (id < 0 || id >= RT_CHAN_MAX) return 0;
-    RtChannel* ch = &rt_channels[id];
-    if (!ch->in_use) return 0;
-    pthread_mutex_lock(&ch->lock);
-    int64_t val = 0;
-    if (ch->count > 0) {
-        val = ch->queue[ch->head];
-        ch->head = (ch->head + 1) % ch->capacity;
-        ch->count--;
-    }
-    pthread_mutex_unlock(&ch->lock);
-    return val;
+    int64_t value = 0;
+    (void)rt_channel_try_recv_checked(id, &value);
+    return value;
 }
 
 void rt_channel_close(int64_t id) {
@@ -25785,6 +25827,10 @@ int64_t rt_channel_new(void) { return -1; }
 int64_t rt_channel_new_bounded(int64_t max_capacity) { (void)max_capacity; return -1; }
 int64_t rt_channel_send_checked(int64_t id, int64_t v) { (void)id; (void)v; return 0; }
 int64_t rt_channel_send(int64_t id, int64_t v) { (void)id; (void)v; return 0; }
+/* Status 3 identifies a provider without channel support. No output word
+ * is written; the legacy scalar ABI remains unchanged. */
+int64_t rt_channel_recv_checked(int64_t id, int64_t* out) { (void)id; (void)out; return 3; }
+int64_t rt_channel_try_recv_checked(int64_t id, int64_t* out) { (void)id; (void)out; return 3; }
 int64_t rt_channel_recv(int64_t id) { (void)id; return 0; }
 int64_t rt_channel_try_recv(int64_t id) { (void)id; return 0; }
 void rt_channel_close(int64_t id) { (void)id; }

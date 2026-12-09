@@ -102,13 +102,16 @@ fn gl_record_meta(store: EnterpriseStore, tenant_id: text, entry_id: text, poste
 # copied into the journal (entry id, side, amount kept) with one
 # `gl_entry_meta` row per entry preserving `posted_by`; then `gl_lines` is
 # dropped under migration `gl_004_fold_gl_lines`. The copy is resumable (only
-# the missing tail of a partially copied entry is appended) and the marker +
-# drop happen only after every entry verifies (line count == legacy, debits ==
-# credits); otherwise setup returns false and gl_lines is kept. A re-run after
-# success is a no-op. Limits: the file backend records the marker but never
-# executes the DROP (no DDL there), so its gl_lines rows stay inert; a legacy
-# entry id equal to an existing operational order_id fails verification
-# (count mismatch) instead of merging — resolving that collision is follow-up.
+# the missing tail of a partially copied entry is appended, and only after
+# every journal row already under that id equals the corresponding legacy line
+# — account, side, amount, tenant) and the marker + drop happen only after
+# every entry verifies (line count == legacy, debits == credits); otherwise
+# setup returns false and gl_lines is kept. A re-run after success is a no-op.
+# Limits: the file backend records the marker but never executes the DROP (no
+# DDL there), so its gl_lines rows stay inert; a legacy entry id equal to an
+# existing operational order_id whose rows differ from the legacy lines is
+# refused (no copy, no marker, no drop) instead of merging — resolving that
+# collision is follow-up.
 fn gl_entry_has_meta(store: EnterpriseStore, tenant_id: text, entry_id: text) -> bool:
     for row in store_rows(store, "gl_entry_meta", GL_META_COLUMNS):
         if sqlite_row_get(row, "tenant_id") == tenant_id and sqlite_row_get(row, "entry_id") == entry_id:
@@ -161,17 +164,27 @@ fn gl_fold_legacy_lines(store: EnterpriseStore) -> bool:
     while i < keys.len():
         val tenant_id = tenants[i]
         val entry_id = entries[i]
-        val have = gl_entry_lines_of(store, tenant_id, entry_id).len()
+        val existing = gl_entry_lines_of(store, tenant_id, entry_id)
+        val have = existing.len()
         var seen = 0
         var author = ""
         for row in legacy:
             if sqlite_row_get(row, "tenant_id") != tenant_id or sqlite_row_get(row, "entry_id") != entry_id:
                 continue
             author = sqlite_row_get(row, "posted_by")
-            if seen >= have:
-                val line = GlLine(account: sqlite_row_get(row, "account"),
-                    debit_cents: int(sqlite_row_get(row, "debit_cents")),
-                    credit_cents: int(sqlite_row_get(row, "credit_cents")))
+            val line = GlLine(account: sqlite_row_get(row, "account"),
+                debit_cents: int(sqlite_row_get(row, "debit_cents")),
+                credit_cents: int(sqlite_row_get(row, "credit_cents")))
+            if seen < have:
+                # A row already under this id is skipped only if it IS this
+                # legacy line (same tenant via gl_entry_lines_of, account,
+                # side, amount); otherwise it belongs to something else (e.g.
+                # an operational order with the same id) — refuse the fold.
+                val prior = existing[seen]
+                if prior.account != line.account or prior.debit_cents != line.debit_cents or prior.credit_cents != line.credit_cents:
+                    uow_rollback(store)
+                    return false
+            else:
                 if not gl_append_lines(store, tenant_id, entry_id, [line]):
                     uow_rollback(store)
                     return false

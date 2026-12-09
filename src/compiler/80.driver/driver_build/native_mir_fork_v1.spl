@@ -62,8 +62,81 @@ pub const NATIVE_MIR_FORK_BATCH_DEFAULT_V1: i64 = 200
 # claimed and the child's end-of-batch codegen, which the budget does not see.
 pub const NATIVE_MIR_FORK_CHILD_KB_ENV_V1: text = "SIMPLE_MIR_FORK_CHILD_KB"
 pub const NATIVE_MIR_FORK_CHILD_KB_DEFAULT_V1: i64 = 12000000
+# Calibrated 4 GiB per-child budget when IR SHM (FPT2 + TLDRP1 mapped slabs)
+# is active (config/build/ir_shm_policy.sdn posix_fork_child_kb_default).
+pub const NATIVE_MIR_FORK_CHILD_KB_SHM_DEFAULT_V1: i64 = 4194304
+pub const NATIVE_MIR_FORK_UNSUPPORTED_CODE_V1: i64 = -3
 
 var _native_mir_fork_child_v1: bool = false
+var _native_mir_fork_ir_shm_active_v1: bool = false
+var _native_mir_fork_persistent_worker_v1: bool = false
+var _native_mir_fork_persistent_exit_code_v1: i64 = -1
+var _native_mir_fork_child_kb_memo_v1: i64 = -1
+var _native_mir_fork_batch_memo_v1: i64 = -1
+var _native_mir_fork_workers_memo_v1: i64 = -1
+var _native_mir_fork_last_refusal_code_v1: i64 = 0
+
+# reason: boolean flag keeps persistent --persistent-shm worker alive instead of calling exit()
+@allow(primitive_api)
+pub fn native_mir_fork_set_persistent_worker_v1(enabled: bool):
+    _native_mir_fork_persistent_worker_v1 = enabled
+    _native_mir_fork_persistent_exit_code_v1 = -1
+
+# reason: returns shard exit status captured when persistent worker skipped exit()
+@allow(primitive_api)
+pub fn native_mir_fork_persistent_exit_code_v1() -> i64:
+    _native_mir_fork_persistent_exit_code_v1
+
+# reason: IR-SHM activation boolean calibrates fork child budget and memoized env reads
+@allow(primitive_api)
+pub fn native_mir_fork_set_ir_shm_active_v1(active: bool):
+    _native_mir_fork_ir_shm_active_v1 = active
+    _native_mir_fork_child_kb_memo_v1 = -1
+
+pub fn native_mir_fork_env_memo_reset_v1():
+    _native_mir_fork_child_kb_memo_v1 = -1
+    _native_mir_fork_batch_memo_v1 = -1
+    _native_mir_fork_workers_memo_v1 = -1
+    _native_mir_fork_last_refusal_code_v1 = 0
+
+# reason: scalar last fork refusal code (-3 = unsupported host) for graceful fallback
+@allow(primitive_api)
+pub fn native_mir_fork_last_refusal_code_v1() -> i64:
+    _native_mir_fork_last_refusal_code_v1
+
+# reason: scalar fork return code predicate (true when host supports fork COW)
+@allow(primitive_api)
+pub fn native_mir_fork_probe_supported_v1(fork_code: i64) -> bool:
+    fork_code != NATIVE_MIR_FORK_UNSUPPORTED_CODE_V1
+
+# Read recorded fork refusal code from shard queue receipt (0 if absent).
+# reason: returns scalar fork refusal code persisted by declined root worker
+@allow(primitive_api)
+pub fn native_mir_fork_queue_refusal_code_v1(queue: text) -> i64:
+    if queue == "":
+        return 0
+    val raw = (file_read_nullable("{queue}/fork_refusal_code") ?? "").trim()
+    if raw == "":
+        return 0
+    if raw == "-3":
+        return NATIVE_MIR_FORK_UNSUPPORTED_CODE_V1
+    if raw == "-2":
+        return -2
+    0
+
+fn _native_mir_fork_parse_nonneg_i64_v1(raw: text, fallback: i64) -> i64:
+    val n = raw.byte_len()
+    if n == 0:
+        return fallback
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < n:
+        val d = (raw.byte_at(i) as i64) - 48
+        if d < 0 or d > 9:
+            return fallback
+        acc = (acc * 10) + d
+        i = i + 1
+    acc
 
 # Ceiling of a SIMPLE_MIR_FORK_WORKERS value; 0 = disabled. N (2..64) is a
 # ceiling on concurrent children and the share count; how many actually run at
@@ -73,9 +146,7 @@ var _native_mir_fork_child_v1: bool = false
 pub fn native_mir_fork_workers_of_v1(raw: text) -> i64:
     if raw == "auto":
         return native_mir_fork_auto_workers_of_v1(host_capacity_probe_v1().cpus)
-    if raw == "":
-        return 0
-    val parsed = raw.to_i64() ?? 0
+    val parsed = _native_mir_fork_parse_nonneg_i64_v1(raw, 0)
     if parsed < 2 or parsed > NATIVE_MIR_FORK_WORKERS_MAX_V1:
         return 0
     parsed
@@ -91,27 +162,45 @@ pub fn native_mir_fork_auto_workers_of_v1(cpus: i64) -> i64:
 # reason: env text and plain module/ledger-row counts, the same raw shape as the worker-count knob
 @allow(primitive_api)
 pub fn native_mir_fork_batch_of_v1(raw: text) -> i64:
-    if raw == "": return NATIVE_MIR_FORK_BATCH_DEFAULT_V1
-    val parsed = raw.to_i64() ?? -1
-    if parsed < 0: NATIVE_MIR_FORK_BATCH_DEFAULT_V1 else: parsed
+    _native_mir_fork_parse_nonneg_i64_v1(raw, NATIVE_MIR_FORK_BATCH_DEFAULT_V1)
 
+# reason: memoized batch cap scalar read from SIMPLE_MIR_FORK_BATCH
 @allow(primitive_api)
 pub fn native_mir_fork_batch_v1() -> i64:
-    native_mir_fork_batch_of_v1(env_get_nullable(NATIVE_MIR_FORK_BATCH_ENV_V1) ?? "")
+    if _native_mir_fork_batch_memo_v1 >= 0:
+        return _native_mir_fork_batch_memo_v1
+    val parsed = native_mir_fork_batch_of_v1(env_get_nullable(NATIVE_MIR_FORK_BATCH_ENV_V1) ?? "")
+    _native_mir_fork_batch_memo_v1 = parsed
+    parsed
 
 # Budget of a SIMPLE_MIR_FORK_CHILD_KB value (KiB): unset/malformed = default,
 # "0" = off.
 # reason: env text and a KiB scalar, the same raw shape as the batch knob
 @allow(primitive_api)
 pub fn native_mir_fork_child_kb_of_v1(raw: text) -> i64:
-    if raw == "": return NATIVE_MIR_FORK_CHILD_KB_DEFAULT_V1
-    val parsed = raw.to_i64() ?? -1
-    if parsed < 0: NATIVE_MIR_FORK_CHILD_KB_DEFAULT_V1 else: parsed
+    _native_mir_fork_parse_nonneg_i64_v1(raw, NATIVE_MIR_FORK_CHILD_KB_DEFAULT_V1)
+
+# Calibrated child memory budget: 4 GiB (4194304 KiB) when IR SHM mapped
+# slabs are active, 12000000 KiB otherwise, unless overridden explicitly.
+# reason: env text, IR-SHM activation boolean, and KiB budget scalar
+@allow(primitive_api)
+pub fn native_mir_fork_child_kb_calibrated_v1(raw: text, ir_shm_active: bool) -> i64:
+    val fallback = if ir_shm_active:
+        NATIVE_MIR_FORK_CHILD_KB_SHM_DEFAULT_V1
+    else:
+        NATIVE_MIR_FORK_CHILD_KB_DEFAULT_V1
+    _native_mir_fork_parse_nonneg_i64_v1(raw, fallback)
 
 # reason: KiB scalar, same shape as native_mir_fork_batch_v1
 @allow(primitive_api)
 pub fn native_mir_fork_child_kb_v1() -> i64:
-    native_mir_fork_child_kb_of_v1(env_get_nullable(NATIVE_MIR_FORK_CHILD_KB_ENV_V1) ?? "")
+    if _native_mir_fork_child_kb_memo_v1 >= 0:
+        return _native_mir_fork_child_kb_memo_v1
+    val parsed = native_mir_fork_child_kb_calibrated_v1(
+        env_get_nullable(NATIVE_MIR_FORK_CHILD_KB_ENV_V1) ?? "",
+        _native_mir_fork_ir_shm_active_v1)
+    _native_mir_fork_child_kb_memo_v1 = parsed
+    parsed
 
 # A child stops claiming once its private memory exceeds the budget, but only
 # after it holds at least one module: a single module larger than the budget
@@ -272,6 +361,7 @@ pub fn native_mir_fork_stat_exited_v1(stat: text) -> i64:
     if state == "Z" or state == "X": 1 else: 0
 
 # A forked child's claim cap: its share's cap, bounded by the batch.
+# reason: share_cap and batch are scalar claim counts
 @allow(primitive_api)
 pub fn native_mir_fork_child_cap_v1(share_cap: i64, batch: i64) -> i64:
     if batch > 0 and batch < share_cap: batch else: share_cap
@@ -284,6 +374,7 @@ pub fn native_mir_fork_child_cap_v1(share_cap: i64, batch: i64) -> i64:
 # once a failure stops a fail-fast build (`stop`) or under a BLOCKED ledger.
 # The child's own claim count replaces the old round-wide "the ledger shrank"
 # test, which needed every sibling reaped and so a round barrier.
+# reason: boolean control flags and scalar claim counts decide next batch admission
 @allow(primitive_api)
 pub fn native_mir_fork_next_batch_v1(batched: bool, finished: bool, stop: bool,
         blocked: bool, claimed: i64, unclaimed_after: i64) -> bool:
@@ -292,6 +383,14 @@ pub fn native_mir_fork_next_batch_v1(batched: bool, finished: bool, stop: bool,
 
 pub fn native_mir_fork_workers_v1() -> i64:
     native_mir_fork_workers_of_v1(env_get_nullable(NATIVE_MIR_FORK_WORKERS_ENV_V1) ?? "")
+
+# Memoized worker ceiling for hot coordinator/driver query paths.
+# reason: scalar worker ceiling matching native_mir_fork_workers_v1
+@allow(primitive_api)
+pub fn native_mir_fork_workers_cached_v1() -> i64:
+    if _native_mir_fork_workers_memo_v1 < 0:
+        _native_mir_fork_workers_memo_v1 = native_mir_fork_workers_v1()
+    _native_mir_fork_workers_memo_v1
 
 # Distinct from every coordinator owner ("<i>/<n>@<generation>"), so a root
 # replacement generation can never adopt a forked child's claims. Attempt k>0
@@ -320,11 +419,15 @@ pub fn native_mir_fork_is_child_v1() -> bool:
     _native_mir_fork_child_v1
 
 # Terminate a shard process. A forked child must not run atexit handlers or
-# allocator teardown over the parent's shared heap pages.
+# allocator teardown over the parent's shared heap pages. A persistent
+# `--persistent-shm` worker records its exit status and returns to its stdio loop.
 pub fn native_mir_fork_exit_v1(code: i64):
     stdout_flush()
     if _native_mir_fork_child_v1:
         fork_child_exit(code)
+    if _native_mir_fork_persistent_worker_v1:
+        _native_mir_fork_persistent_exit_code_v1 = code
+        return
     exit(code)
 
 # Arming: aot_compile_mir_shard_v1 arms the fork for its own lower_to_mir call;
@@ -337,7 +440,7 @@ var _native_mir_fork_armed_queue_v1: text = ""
 var _native_mir_fork_armed_owner_v1: text = ""
 
 pub fn native_mir_fork_arm_v1(queue: text, root_owner: text):
-    if queue == "" or _native_mir_fork_child_v1 or native_mir_fork_workers_v1() == 0:
+    if queue == "" or _native_mir_fork_child_v1 or _native_mir_fork_persistent_worker_v1 or native_mir_fork_workers_v1() == 0:
         return
     _native_mir_fork_armed_queue_v1 = queue
     _native_mir_fork_armed_owner_v1 = root_owner
@@ -394,14 +497,18 @@ pub fn native_mir_fork_shards_v1(queue: text, root_owner: text) -> (text, i64):
     val count = native_mir_fork_workers_v1()
     if count == 0 or _native_mir_fork_child_v1:
         return ("off", 0)
+    _native_mir_fork_last_refusal_code_v1 = 0
     val child_kb = native_mir_fork_child_kb_v1()
+    _native_mir_fork_child_kb_memo_v1 = child_kb
     # Never recurse: children see the experiment disabled.
     if not env_set(NATIVE_MIR_FORK_WORKERS_ENV_V1, ""):
         print "[mir-fork] refused: worker-count environment could not be cleared"
         return native_mir_fork_decline_v1(queue, root_owner)
+    _native_mir_fork_workers_memo_v1 = 0
     val fail_fast = native_mir_fork_fail_fast_v1(env_get_nullable("SIMPLE_COMPILE_FAIL_FAST") ?? "", env_get_nullable("CI") ?? "")
     val parent_pid = getpid()
     val batch = native_mir_fork_batch_v1()
+    _native_mir_fork_batch_memo_v1 = batch
     # A child stops early on its batch cap or its memory budget; either way it
     # finishes and the share needs a next batch.
     val batched = batch > 0 or child_kb > 0
@@ -524,8 +631,11 @@ pub fn native_mir_fork_shards_v1(queue: text, root_owner: text) -> (text, i64):
                 else:
                     # 0 without a new pid means the host runtime does not back the
                     # extern (an unbacked extern reads as nil/0): nothing forked.
+                    _native_mir_fork_last_refusal_code_v1 = pid
                     print "[mir-fork] fork {share}/{count} refused code={pid} (-2 = threads alive, -3 = unsupported host, 0 = primitive unbacked)"
                     if forked_total == 0:
+                        if queue != "" and pid < 0:
+                            val _recorded_refusal = file_write("{queue}/fork_refusal_code", "{pid}")
                         return native_mir_fork_decline_v1(queue, root_owner)
                     # A refused fork is retried like a dead child; the cap bounds both.
                     if native_mir_fork_reforkable_v1(fail_fast, blocked_now, false, retries[share], unclaimed_now):

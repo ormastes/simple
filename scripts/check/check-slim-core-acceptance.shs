@@ -285,6 +285,14 @@ is_elf_binary() {
     [ "$_ieb_magic" = "177ELF" ]
 }
 
+is_macho_binary() {
+    _imb_magic=$(head -c 4 "$1" 2>/dev/null | od -An -tx1 2>/dev/null | tr -d ' \t\r\n' | tr 'A-F' 'a-f')
+    case "$_imb_magic" in
+        feedface|feedfacf|cefaedfe|cffaedfe|cafebabe|cafebabf) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 # Inspect a binary or mock script for XRay instrumentation markers.
 # Sets XRAY_HIT_COUNT, XRAY_INSPECT_TOOL, XRAY_HIT_DETAIL.
 inspect_xray_markers() {
@@ -337,6 +345,52 @@ inspect_xray_markers() {
                     >> "$_ixm_hits" || true
             else
                 echo "ERROR — nothing was checked (missing llvm-readelf/readelf, nm, and strings for ELF inspection)"
+                return 2
+            fi
+        fi
+    elif is_macho_binary "$_ixm_bin"; then
+        _ixm_sect_tool=""
+        if command -v otool >/dev/null 2>&1; then
+            _ixm_sect_tool="otool"
+        elif command -v llvm-objdump >/dev/null 2>&1; then
+            _ixm_sect_tool="llvm-objdump"
+        fi
+
+        _ixm_nm=""
+        if command -v llvm-nm >/dev/null 2>&1; then
+            _ixm_nm="llvm-nm"
+        elif command -v nm >/dev/null 2>&1; then
+            _ixm_nm="nm"
+        fi
+
+        if [ "$_ixm_sect_tool" = "otool" ]; then
+            XRAY_INSPECT_TOOL="otool"
+            otool -l "$_ixm_bin" 2>/dev/null | \
+                awk '/sectname|segname/ { if ($2 ~ /xray/) print "section:" $2 }' >> "$_ixm_hits" || true
+        elif [ "$_ixm_sect_tool" = "llvm-objdump" ]; then
+            XRAY_INSPECT_TOOL="llvm-objdump"
+            llvm-objdump -h "$_ixm_bin" 2>/dev/null | \
+                awk '{ for (i = 1; i <= NF; i++) if ($i ~ /xray/) print "section:" $i }' >> "$_ixm_hits" || true
+        fi
+
+        if [ -n "$_ixm_nm" ]; then
+            if [ -n "$XRAY_INSPECT_TOOL" ]; then
+                XRAY_INSPECT_TOOL="$XRAY_INSPECT_TOOL+$_ixm_nm"
+            else
+                XRAY_INSPECT_TOOL="$_ixm_nm"
+            fi
+            "$_ixm_nm" -a "$_ixm_bin" 2>/dev/null | \
+                awk '{ n = $NF; if (n ~ /^(_?__xray_|_?__simple_xray|_?simple_xray_)/) print "symbol:" n }' >> "$_ixm_hits" || true
+        fi
+
+        if [ -z "$_ixm_sect_tool" ] && [ -z "$_ixm_nm" ]; then
+            if command -v strings >/dev/null 2>&1; then
+                XRAY_INSPECT_TOOL="strings"
+                strings "$_ixm_bin" 2>/dev/null | \
+                    grep -E '(xray_instr_map|\.simple_xray_map|xray_fn_idx|__xray_|__simple_xray|simple_xray_|--xray-instrumented)' \
+                    >> "$_ixm_hits" || true
+            else
+                echo "ERROR — nothing was checked (missing otool/llvm-objdump, nm, and strings for Mach-O inspection)"
                 return 2
             fi
         fi
@@ -432,8 +486,22 @@ run_acceptance() {
         return 2
     }
 
-    _ra_work=$(mktemp -d "${TMPDIR:-/tmp}/slim-core-accept.XXXXXX") || {
+    _ra_tmp_base=${TMPDIR:-/tmp}
+    _ra_tmp_base=${_ra_tmp_base%/}
+    [ -n "$_ra_tmp_base" ] || _ra_tmp_base=/tmp
+    case "/$_ra_tmp_base/" in
+        */[0-9]/*|*/[0-9][0-9]/*|*/[0-9][0-9][0-9]/*)
+            if [ -d /tmp ] && [ -w /tmp ]; then
+                _ra_tmp_base=/tmp
+            fi ;;
+    esac
+    _ra_work=$(mktemp -d "$_ra_tmp_base/slim-core-accept.XXXXXX") || {
         echo "ERROR — nothing was checked (cannot create scratch directory)"
+        return 2
+    }
+    _ra_work=$(CDPATH= cd -- "$_ra_work" && pwd -P) || {
+        rm -rf "$_ra_work" 2>/dev/null || true
+        echo "ERROR — nothing was checked (cannot canonicalize scratch directory)"
         return 2
     }
     trap 'rm -rf "$_ra_work"' EXIT INT TERM
@@ -714,7 +782,7 @@ EOF
                 _c8_st="fail"
                 _c8_bad_rc=1
                 _c8_msg="${_c8_msg}${_c8_be}:unexpected_rc_0 "
-            elif ! grep -Eqi '(PLUG-E-NOTFOUND|PLUG-E-UNSUPPORTED|unsupported.*backend|not built into|not linked)' "$_c8_one"; then
+            elif ! grep -Eqi '(PLUG-E-NOTFOUND|PLUG-E-UNSUPPORTED|PLUG-E-DISABLED|unsupported.*backend|not built into|not linked)' "$_c8_one"; then
                 _c8_st="fail"
                 _c8_bad_rc=$_c8_rc
                 _c8_msg="${_c8_msg}${_c8_be}:missing_refusal_diagnostic "

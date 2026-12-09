@@ -23,10 +23,12 @@
 use std.io_runtime.{read_file, write_file, file_exists}
 use common.rich_text.attributed_text.{RichDocument, DocBlock, BlockKind, TextSpan, InlineStyle}
 use app.office.file_formats.{parse_markdown_document, document_to_markdown, document_to_txt, parse_csv_sheet, sheet_to_csv, recalculate_formula_cells, parse_inline_spans}
-use app.office.sheets.spreadsheet.{Sheet}
-use app.office.sheets.cell.{cell_display_text}
-use app.office.slides.slide.{Slide, blank_slide, add_text_box}
-use app.office.slides.deck_format.{parse_deck, deck_to_text}
+use app.office.sheets.spreadsheet.{Sheet, Workbook}
+use app.office.sheets.cell.{Cell, cell_display_text, CellValue, default_style}
+use app.office.sheets.workbook_codec.{workbook_save}
+use app.office.slides.slide.{Slide, SlideElementKind, SlideLayout, blank_slide, add_text_box}
+use app.office.slides.deck_format.{parse_deck, deck_to_text, deck_geometry_lossless}
+use app.office.pptx_export.{deck_to_pptx_bytes}
 use app.office.render_adapter.{office_render_source}
 use app.office.sheets.chart.{sheet_bar_chart_svg}
 use app.office.sheets.data_ops.{sheet_sort_range, sheet_filter_rows}
@@ -41,8 +43,8 @@ use app.office.sheets.cond_format.{CondRule, cond_css_for_cell}
 use app.office.sheets.cell_format.{FormatSpec, SheetFormats, empty_sheet_formats, formats_set, sheet_set_number_format}
 use app.office.sheets.number_format.{cell_display_formatted}
 use app.office.sheets.validation.{ValidationRules, ValidationViolation, empty_validation_rules, validation_add, validation_check, validate_sheet}
-use app.office.odf_ooxml.{sheet_to_xlsx_bytes_formatted, document_to_docx_bytes, document_to_odt_bytes}
-use app.office.odf_export.{sheet_to_fods_formatted, document_to_fodt}
+use app.office.odf_ooxml.{sheet_to_xlsx_bytes_formatted, sheet_to_xlsx_bytes, sheet_to_ods_bytes, document_to_docx_bytes, document_to_odt_bytes}
+use app.office.odf_export.{sheet_to_fods_formatted, sheet_to_fods, document_to_fodt}
 use app.office.word.html_render.{render_document_html}
 use std.nogc_sync_mut.sffi.io.{file_write_bytes}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write_status, file_atomic_write_bytes_durable}
@@ -322,6 +324,240 @@ fn macro_add_slide(deck: [Slide], title: text, body: text) -> [Slide]:
 fn macro_save_deck(deck: [Slide], path: text) -> bool:
     """Serialize the deck back to deck-format text and write it to disk."""
     write_file(path, deck_to_text(deck))
+
+# -------------------------------------------------------------------------
+# Calc and Slides save-as: the Writer lossy-save contract (WP-15, plan §7.1
+# "format round-trip; never silently lossy"). Same shape as `writer_save_as`
+# and the same `WriterSaveError`: each format declares the model features
+# its exporter carries; a save that would drop a used feature is refused
+# with LossySave(dropped), writing nothing, unless `allow_lossy`.
+# -------------------------------------------------------------------------
+
+fn calc_all_features() -> [text]:
+    """Every Calc model feature, in the fixed order dropped lists use.
+    Detected from content actually present: `workbook_title` = a title other
+    than "" / the "Untitled Spreadsheet" default; `sheet_name` = a sheet name
+    other than the one the CSV reader assigns on load (the file path or its
+    basename); `cell_types` = a text/number/bool cell whose type or text would
+    not survive a CSV reload (`Sheet.set_value` re-inference: text such as
+    "007" / "true" that reloads as a number / bool); `error_cells` = an
+    ErrorVal cell, which every single-sheet writer emits as a plain string."""
+    ["multiple_sheets", "formulas", "cell_styles", "hidden_rows", "workbook_title", "sheet_name", "cell_types", "error_cells"]
+
+fn calc_native_format() -> text:
+    """The SDN workbook codec (.swbk) keeps every sheet and formula text."""
+    "swbk"
+
+fn calc_export_formats() -> [text]:
+    ["swbk", "xlsx", "ods", "fods", "csv"]
+
+fn calc_format_features(format: text) -> [text]:
+    """Features the format's exporter represents. xlsx/ods/fods write one
+    sheet (the active one, under its name) with typed text/number/bool cells
+    and <f>/table:formula, but no workbook title, and error cells as strings
+    (`_xlsx_cell_xml` inlineStr, ODF string cells); none of the exporters
+    reached here writes CellStyle or hidden rows; csv writes display text
+    only (no title, sheet name, cell types or error cells)."""
+    if format == "swbk":
+        return ["multiple_sheets", "formulas", "workbook_title", "sheet_name", "cell_types", "error_cells"]
+    if format == "xlsx" or format == "ods" or format == "fods":
+        return ["formulas", "sheet_name", "cell_types"]
+    []
+
+fn _cell_kind_tag(v: CellValue) -> text:
+    match v:
+        CellValue.Empty: return "empty"
+        CellValue.TextVal(value): return "text"
+        CellValue.NumberVal(value): return "number"
+        CellValue.BoolVal(value): return "bool"
+        CellValue.FormulaVal(expr, cached_display): return "formula"
+        CellValue.ErrorVal(message): return "error"
+
+fn _csv_reload_keeps_cell(cell: Cell) -> bool:
+    """True when the cell's display text, re-read the way parse_csv_sheet
+    reads it, yields the same type and text."""
+    val display = cell_display_text(cell)
+    if display == "":
+        return true
+    var probe = Sheet.new("probe")
+    probe.set_value("A1", display)
+    val back = probe.get_cell("A1")
+    _cell_kind_tag(back.value) == _cell_kind_tag(cell.value) and cell_display_text(back) == display
+
+fn _path_basename(path: text) -> text:
+    """Last component of `path`, splitting on both slash and backslash."""
+    val parts = path.replace("\\", "/").split("/")
+    parts[parts.len() - 1]
+
+fn calc_workbook_features(workbook: Workbook, path: text) -> [text]:
+    """Features the workbook actually uses, in `calc_all_features` order.
+    `path` is the save target: the CSV reader names the reloaded sheet after
+    it, so a sheet already carrying that name loses nothing."""
+    var used: [text] = []
+    if workbook.sheets.len() > 1:
+        used.push("multiple_sheets")
+    if workbook.title != "" and workbook.title != "Untitled Spreadsheet":
+        used.push("workbook_title")
+    val plain = default_style()
+    for sheet in workbook.sheets:
+        if sheet.name != path and sheet.name != _path_basename(path):
+            used.push("sheet_name")
+        if sheet.hidden_rows.len() > 0:
+            used.push("hidden_rows")
+        for key in sheet.cells.keys():
+            val cell = sheet.get_cell(key)
+            match cell.value:
+                CellValue.FormulaVal(expr, cached_display): used.push("formulas")
+                CellValue.ErrorVal(message): used.push("error_cells")
+                _:
+                    if not _csv_reload_keeps_cell(cell):
+                        used.push("cell_types")
+            val st = cell.style
+            if st.bold != plain.bold or st.italic != plain.italic or st.align != plain.align or st.format != plain.format:
+                used.push("cell_styles")
+    var out: [text] = []
+    for f in calc_all_features():
+        if used.contains(f):
+            out.push(f)
+    out
+
+fn calc_dropped_features(workbook: Workbook, format: text, path: text) -> [text]:
+    val supported = calc_format_features(format)
+    var dropped: [text] = []
+    for f in calc_workbook_features(workbook, path):
+        if not supported.contains(f):
+            dropped.push(f)
+    dropped
+
+fn _calc_write(workbook: Workbook, path: text, format: text) -> bool:
+    """Atomic: stage beside `path`, rename over it. Single-sheet formats
+    write the active sheet."""
+    if format == "swbk":
+        return file_atomic_write_status(path, workbook_save(workbook)) == 0
+    val sheet = workbook.active()
+    if format == "xlsx":
+        return file_atomic_write_bytes_durable(path, sheet_to_xlsx_bytes(sheet))
+    if format == "ods":
+        return file_atomic_write_bytes_durable(path, sheet_to_ods_bytes(sheet))
+    if format == "fods":
+        return file_atomic_write_status(path, sheet_to_fods(sheet)) == 0
+    file_atomic_write_status(path, sheet_to_csv(sheet)) == 0
+
+fn calc_save_as(workbook: Workbook, path: text, format: text, allow_lossy: bool) -> Result<[text], WriterSaveError>:
+    """Export `workbook` to `path` as `format`; same contract as
+    `writer_save_as`: Ok(dropped) ([] = lossless), Err(LossySave(dropped))
+    with nothing written unless `allow_lossy`, UnsupportedFormat for formats
+    with no exporter (e.g. pdf)."""
+    if not calc_export_formats().contains(format):
+        return Err(WriterSaveError.UnsupportedFormat(format: format))
+    val dropped = calc_dropped_features(workbook, format, path)
+    if dropped.len() > 0 and not allow_lossy:
+        return Err(WriterSaveError.LossySave(dropped: dropped))
+    if not _calc_write(workbook, path, format):
+        return Err(WriterSaveError.WriteFailed(path: path))
+    Ok(dropped)
+
+fn slides_all_features() -> [text]:
+    """Every Slides model feature, then the pptx-only flattenings, in the
+    fixed order dropped lists use. `free_text_box` = a text box whose id is
+    not title/body*/bullet* (the deck text format has no line for it);
+    `unmapped_transition` = a transition other than fade/wipe/push;
+    `non_png_image` = an image pptx cannot embed (alt text is written);
+    `layout_body` = body elements on a title-only/section slide, which pptx
+    renders as the title alone. `layout` = title-only/section slides;
+    `two_column_layout` has no writer in either format (Blank is written
+    as the default title-body arrangement, which it equals in both).
+    `element_geometry` = a title/body/bullet/image/table element the deck
+    text cannot reproduce as its own element (empty or multi-line text box,
+    empty title), so its geometry cannot be keyed by an `@geom:` line."""
+    ["notes", "transition", "layout", "two_column_layout", "image", "table", "shape", "background", "free_text_box", "unmapped_transition", "non_png_image", "layout_body", "element_geometry"]
+
+fn slides_native_format() -> text:
+    """The deck text format is the native Slides file."""
+    "deck"
+
+fn slides_export_formats() -> [text]:
+    ["deck", "pptx"]
+
+fn slides_format_features(format: text) -> [text]:
+    if format == "deck":
+        return ["notes", "transition", "layout", "image", "table", "unmapped_transition", "non_png_image", "layout_body"]
+    if format == "pptx":
+        return ["notes", "transition", "layout", "image", "table", "free_text_box", "element_geometry"]
+    []
+
+fn slides_deck_features(deck: [Slide]) -> [text]:
+    """Features the deck actually uses, in `slides_all_features` order."""
+    var used: [text] = []
+    for slide in deck:
+        if slide.notes != "":
+            used.push("notes")
+        if slide.transition != "":
+            used.push("transition")
+            if slide.transition != "fade" and slide.transition != "wipe" and slide.transition != "push":
+                used.push("unmapped_transition")
+        # "#FFFFFF" is the model default (`slide_with_elements`), which both
+        # formats reproduce on load.
+        if slide.background != "" and slide.background.to_upper() != "#FFFFFF":
+            used.push("background")
+        match slide.layout:
+            SlideLayout.TitleSlide: used.push("layout")
+            SlideLayout.SectionHeader: used.push("layout")
+            SlideLayout.TwoColumn: used.push("two_column_layout")
+            SlideLayout.Blank: used.push("")
+            SlideLayout.TitleContent: used.push("")
+        match slide.layout:
+            SlideLayout.TitleSlide:
+                if slide.elements.len() > 1:
+                    used.push("layout_body")
+            SlideLayout.SectionHeader:
+                if slide.elements.len() > 1:
+                    used.push("layout_body")
+            _: used.push("")
+        if not deck_geometry_lossless(slide):
+            used.push("element_geometry")
+        for el in slide.elements:
+            match el.kind:
+                SlideElementKind.TextBox(content):
+                    if el.id != "title" and not el.id.starts_with("body") and not el.id.starts_with("bullet"):
+                        used.push("free_text_box")
+                SlideElementKind.ImageEl(src, alt):
+                    used.push("image")
+                    if not (src.ends_with(".png") and file_exists(src)):
+                        used.push("non_png_image")
+                SlideElementKind.TableEl(rows): used.push("table")
+                SlideElementKind.ShapeEl(shape_type, fill_color): used.push("shape")
+    var out: [text] = []
+    for f in slides_all_features():
+        if used.contains(f):
+            out.push(f)
+    out
+
+fn slides_dropped_features(deck: [Slide], format: text) -> [text]:
+    val supported = slides_format_features(format)
+    var dropped: [text] = []
+    for f in slides_deck_features(deck):
+        if not supported.contains(f):
+            dropped.push(f)
+    dropped
+
+fn slides_save_as(deck: [Slide], path: text, format: text, allow_lossy: bool) -> Result<[text], WriterSaveError>:
+    """Export `deck` to `path` as `format`; same contract as
+    `writer_save_as` (LossySave refusal writes nothing unless
+    `allow_lossy`; odp/pdf have no exporter -> UnsupportedFormat)."""
+    if not slides_export_formats().contains(format):
+        return Err(WriterSaveError.UnsupportedFormat(format: format))
+    val dropped = slides_dropped_features(deck, format)
+    if dropped.len() > 0 and not allow_lossy:
+        return Err(WriterSaveError.LossySave(dropped: dropped))
+    var ok = false
+    if format == "pptx":
+        ok = file_atomic_write_bytes_durable(path, deck_to_pptx_bytes(deck))
+    else:
+        ok = file_atomic_write_status(path, deck_to_text(deck)) == 0
+    if not ok:
+        return Err(WriterSaveError.WriteFailed(path: path))
+    Ok(dropped)
 
 fn macro_chart_svg(sheet: Sheet, label_range: text, value_range: text, title: text) -> text:
     """An SVG bar chart from two sheet ranges (labels, values)."""

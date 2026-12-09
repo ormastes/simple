@@ -1,0 +1,286 @@
+# Purpose and audience: executable specification evidence for 50.mir FPT2 query port.
+# @req REQ-IR-SHM-MIR-PORT
+# @cover src/compiler/50.mir/mir_frozen_provider_port_v1.spl 80%
+"""
+# MIR Frozen Provider FPT2 Read-Only Query Port (Lane C)
+
+Verifies `MirFrozenProviderPortV1` and `MirLowering.query_frozen_provider_layout_v1`
+resolve struct/class field layouts, enum variants, and callable declarations
+directly from attached `FPT2` mapped slabs with `inline_body_loads == 0`,
+zero `80.driver` imports in `50.mir`, and clean miss/inactive fail-closed behavior.
+"""
+use std.spec
+use std.common.text_bytes.{text_to_utf8_bytes, bytes_to_text, utf8_bytes_valid}
+use std.io_runtime.{file_read, rt_env_get}
+use std.nogc_sync_mut.io.read_only_file_view.{
+    PersistentMappedFileViewV1, ReadOnlyFileViewErrorV1}
+use compiler.hir.hir_types.{SymbolTable}
+use compiler.hir.frozen_provider_mmap_v1.{
+    FrozenProviderMmapPortV1, frozen_provider_mmap_port_custom_v2,
+    frozen_provider_mmap_detach_v1}
+use compiler.hir.frozen_provider_table_v1.{
+    FPT_DECL_FN, FPT_DECL_STRUCT, FPT_DECL_CLASS, FPT_DECL_ENUM,
+    FPT2_TYPE_FN, FPT2_TYPE_PRIM, FPT2_TYPE_STRUCT, FPT2_TYPE_ENUM,
+    FPT2_LAYOUT_HEADER, FPT2_LAYOUT_FIELD, FPT2_LAYOUT_VARIANT, FPT2_LAYOUT_VTABLE_SLOT,
+    ProviderDeclInputV1, Fpt2TypeNodeInputV1, Fpt2LayoutNodeInputV1,
+    Fpt2DeclInputV1, Fpt2ModuleInputV1,
+    frozen_provider_fpt2_encode_pack_v1, frozen_provider_fpt2_attach_artifact_v1,
+    frozen_provider_overlay_new_v1, frozen_provider_overlay_bind_v1}
+use compiler.mir.mir_frozen_provider_port_v1.{
+    mir_frozen_provider_port_inactive_v1, mir_frozen_provider_port_new_v1,
+    mir_frozen_provider_port_attach_handle_v1,
+    mir_frozen_provider_port_attach_overlay_v1,
+    mir_frozen_provider_port_lookup_module_v1,
+    mir_frozen_provider_port_lookup_decl_v1,
+    mir_frozen_provider_port_lookup_layout_v1,
+    mir_frozen_provider_port_stats_sdn_v1}
+use compiler.mir.mir_lowering_types.{MirLowering}
+
+var _mir_fpt2_mem: [u8] = []
+var _mir_fpt2_closed: i64 = 0
+var _mir_fpt2_fail_reads: bool = false
+
+fn _mf_open(root: text, rel: text) -> Result<PersistentMappedFileViewV1, ReadOnlyFileViewErrorV1>:
+    if rel == "missing.fpt2":
+        return Err(ReadOnlyFileViewErrorV1.open_failed)
+    Ok(PersistentMappedFileViewV1(map_handle: 51, size: _mir_fpt2_mem.len(), open: true))
+
+fn _mf_size(view: PersistentMappedFileViewV1) -> i64:
+    _mir_fpt2_mem.len()
+
+fn _mf_read_u32_le(view: PersistentMappedFileViewV1, off: u64) -> Result<i64, ReadOnlyFileViewErrorV1>:
+    val o = off.to_i64()
+    if o < 0 or o + 4 > _mir_fpt2_mem.len():
+        return Err(ReadOnlyFileViewErrorV1.invalid_range)
+    val b0 = _mir_fpt2_mem[o] as i64
+    val b1 = _mir_fpt2_mem[o + 1] as i64
+    val b2 = _mir_fpt2_mem[o + 2] as i64
+    val b3 = _mir_fpt2_mem[o + 3] as i64
+    Ok(b0 + (b1 << 8) + (b2 << 16) + (b3 << 24))
+
+fn _mf_read_u64_le(view: PersistentMappedFileViewV1, off: u64) -> Result<i64, ReadOnlyFileViewErrorV1>:
+    val o = off.to_i64()
+    if o < 0 or o + 8 > _mir_fpt2_mem.len():
+        return Err(ReadOnlyFileViewErrorV1.invalid_range)
+    var v: i64 = 0
+    var i = 7
+    while i >= 0:
+        v = (v << 8) + (_mir_fpt2_mem[o + i] as i64)
+        i = i - 1
+    Ok(v)
+
+fn _mf_read_slice(view: PersistentMappedFileViewV1, off: u64, length: u64) -> Result<[u8], ReadOnlyFileViewErrorV1>:
+    if _mir_fpt2_fail_reads:
+        return Err(ReadOnlyFileViewErrorV1.identity_changed)
+    val o = off.to_i64()
+    val l = length.to_i64()
+    if o < 0 or l < 0 or o + l > _mir_fpt2_mem.len():
+        return Err(ReadOnlyFileViewErrorV1.invalid_range)
+    var out: [u8] = []
+    var i = 0
+    while i < l:
+        out.push(_mir_fpt2_mem[o + i])
+        i = i + 1
+    Ok(out)
+
+fn _mf_read_utf8(view: PersistentMappedFileViewV1, off: u64, length: u64) -> Result<text, ReadOnlyFileViewErrorV1>:
+    val o = off.to_i64()
+    val l = length.to_i64()
+    if o < 0 or l < 0 or o + l > _mir_fpt2_mem.len():
+        return Err(ReadOnlyFileViewErrorV1.invalid_range)
+    var out: [u8] = []
+    var i = 0
+    while i < l:
+        out.push(_mir_fpt2_mem[o + i])
+        i = i + 1
+    if not utf8_bytes_valid(out):
+        return Err(ReadOnlyFileViewErrorV1.invalid_range)
+    Ok(bytes_to_text(out))
+
+fn _mf_close(view: PersistentMappedFileViewV1) -> bool:
+    _mir_fpt2_closed = _mir_fpt2_closed + 1
+    true
+
+fn _mf_port() -> FrozenProviderMmapPortV1:
+    frozen_provider_mmap_port_custom_v2(
+        _mf_open, _mf_size, _mf_read_u32_le, _mf_read_slice, _mf_close,
+        _mf_read_u64_le, _mf_read_utf8
+    )
+
+fn _copy_bytes(src: [u8]) -> [u8]:
+    var out: [u8] = []
+    for b in src:
+        out.push(b)
+    out
+
+fn _sample_fpt2_modules() -> [Fpt2ModuleInputV1]:
+    val mod_geom = Fpt2ModuleInputV1(
+        provider_id: "pkg.geom",
+        variant_digest: "x86_64-linux-release",
+        decls: [
+            Fpt2DeclInputV1(
+                base: ProviderDeclInputV1(
+                    name: "Vec2", kind: FPT_DECL_STRUCT, is_public: true, is_inline: false,
+                    signature_digest: "sig-vec2", abi_digest: "abi-c-v1",
+                    body_digest: "body-vec2", inline_body_bytes: []
+                ),
+                type_nodes: [
+                    Fpt2TypeNodeInputV1(type_tag: FPT2_TYPE_STRUCT, flags: 0, name: "Vec2", param_start: 0, param_count: 2)
+                ],
+                layout_nodes: [
+                    Fpt2LayoutNodeInputV1(layout_kind: FPT2_LAYOUT_HEADER, ordinal_or_slot: 0, name: "Vec2", byte_offset_or_tag: 8, byte_size_or_type_idx: 16),
+                    Fpt2LayoutNodeInputV1(layout_kind: FPT2_LAYOUT_FIELD, ordinal_or_slot: 0, name: "x", byte_offset_or_tag: 0, byte_size_or_type_idx: 0),
+                    Fpt2LayoutNodeInputV1(layout_kind: FPT2_LAYOUT_FIELD, ordinal_or_slot: 1, name: "y", byte_offset_or_tag: 8, byte_size_or_type_idx: 0)
+                ]
+            ),
+            Fpt2DeclInputV1(
+                base: ProviderDeclInputV1(
+                    name: "BoxState", kind: FPT_DECL_CLASS, is_public: true, is_inline: false,
+                    signature_digest: "sig-box", abi_digest: "abi-c-v1",
+                    body_digest: "body-box", inline_body_bytes: []
+                ),
+                type_nodes: [
+                    Fpt2TypeNodeInputV1(type_tag: FPT2_TYPE_STRUCT, flags: 1, name: "BoxState", param_start: 0, param_count: 1)
+                ],
+                layout_nodes: [
+                    Fpt2LayoutNodeInputV1(layout_kind: FPT2_LAYOUT_HEADER, ordinal_or_slot: 0, name: "BoxState", byte_offset_or_tag: 8, byte_size_or_type_idx: 8),
+                    Fpt2LayoutNodeInputV1(layout_kind: FPT2_LAYOUT_FIELD, ordinal_or_slot: 0, name: "count", byte_offset_or_tag: 0, byte_size_or_type_idx: 0),
+                    Fpt2LayoutNodeInputV1(layout_kind: FPT2_LAYOUT_VTABLE_SLOT, ordinal_or_slot: 0, name: "get_count", byte_offset_or_tag: 0, byte_size_or_type_idx: 0)
+                ]
+            ),
+            Fpt2DeclInputV1(
+                base: ProviderDeclInputV1(
+                    name: "Axis", kind: FPT_DECL_ENUM, is_public: true, is_inline: false,
+                    signature_digest: "sig-axis", abi_digest: "abi-c-v1",
+                    body_digest: "body-axis", inline_body_bytes: []
+                ),
+                type_nodes: [
+                    Fpt2TypeNodeInputV1(type_tag: FPT2_TYPE_ENUM, flags: 0, name: "Axis", param_start: 0, param_count: 2)
+                ],
+                layout_nodes: [
+                    Fpt2LayoutNodeInputV1(layout_kind: FPT2_LAYOUT_VARIANT, ordinal_or_slot: 0, name: "X", byte_offset_or_tag: 0, byte_size_or_type_idx: 0),
+                    Fpt2LayoutNodeInputV1(layout_kind: FPT2_LAYOUT_VARIANT, ordinal_or_slot: 1, name: "Y", byte_offset_or_tag: 1, byte_size_or_type_idx: 0)
+                ]
+            ),
+            Fpt2DeclInputV1(
+                base: ProviderDeclInputV1(
+                    name: "dot", kind: FPT_DECL_FN, is_public: true, is_inline: false,
+                    signature_digest: "sig-dot", abi_digest: "abi-c-v1",
+                    body_digest: "body-dot", inline_body_bytes: []
+                ),
+                type_nodes: [
+                    Fpt2TypeNodeInputV1(type_tag: FPT2_TYPE_FN, flags: 1, name: "fn(2)", param_start: 0, param_count: 2)
+                ],
+                layout_nodes: []
+            )
+        ]
+    )
+    [mod_geom]
+
+describe "50.mir FPT2 read-only query port (Lane C)":
+    it "preserves 50.mir DAG hygiene (zero 80.driver imports)":
+        val env_lib = rt_env_get("SIMPLE_LIB") ?? ""
+        val lib_root = if env_lib != "": env_lib else: "src"
+        val src = file_read("{lib_root}/compiler/50.mir/mir_frozen_provider_port_v1.spl")
+        expect(src.len() > 0).to_equal(true)
+        for line in src.split("\n"):
+            val trimmed = line.trim()
+            if trimmed.starts_with("use ") or trimmed.starts_with("import ") or trimmed.starts_with("export use "):
+                expect(trimmed.contains("compiler.driver")).to_equal(false)
+                expect(trimmed.contains("80.driver")).to_equal(false)
+        val types_src = file_read("{lib_root}/compiler/50.mir/mir_lowering_types.spl")
+        expect(types_src.len() > 0).to_equal(true)
+        for line in types_src.split("\n"):
+            val trimmed = line.trim()
+            if trimmed.starts_with("use ") or trimmed.starts_with("import ") or trimmed.starts_with("export use "):
+                expect(trimmed.contains("compiler.driver")).to_equal(false)
+                expect(trimmed.contains("80.driver")).to_equal(false)
+
+    it "fails closed when inactive and queries FPT2 struct/class/enum layouts with zero inline body loads":
+        val port_in = _mf_port()
+        val inactive = mir_frozen_provider_port_inactive_v1(port_in)
+        expect(inactive.enabled).to_equal(false)
+        expect(mir_frozen_provider_port_lookup_module_v1(inactive, "pkg.geom").is_err()).to_equal(true)
+
+        val slab = frozen_provider_fpt2_encode_pack_v1(_sample_fpt2_modules(), 1).unwrap()
+        _mir_fpt2_mem = _copy_bytes(slab)
+        _mir_fpt2_closed = 0
+        val art = frozen_provider_fpt2_attach_artifact_v1(
+            port_in, "cas", "geom.fpt2", "pack-geom", 1, "", true
+        ).unwrap()
+        val handle = art.mapped_handle.unwrap()
+
+        var mir_port = mir_frozen_provider_port_new_v1(port_in, [handle])
+        expect(mir_port.enabled).to_equal(true)
+        # Attaching duplicate handle is deduplicated
+        mir_port = mir_frozen_provider_port_attach_handle_v1(mir_port, handle)
+        expect(mir_port.slab_handles.len()).to_equal(1)
+        val mod_dir = mir_frozen_provider_port_lookup_module_v1(mir_port, "pkg.geom")
+        expect(mod_dir.is_ok()).to_equal(true)
+        expect(mod_dir.unwrap().decl_count).to_equal(4)
+
+        val q_decl1 = mir_frozen_provider_port_lookup_decl_v1(mir_port, "pkg.geom", "dot")
+        expect(q_decl1.result.is_ok()).to_equal(true)
+        mir_port = q_decl1.port
+        expect(mir_port.fpt2_slab_hits).to_equal(1)
+        expect(mir_port.inline_body_loads).to_equal(0)
+
+        # Second query hits decl_cache
+        val q_decl2 = mir_frozen_provider_port_lookup_decl_v1(mir_port, "pkg.geom", "dot")
+        expect(q_decl2.result.is_ok()).to_equal(true)
+        mir_port = q_decl2.port
+        expect(mir_port.ordinary_lookups).to_equal(2)
+        expect(mir_port.inline_body_loads).to_equal(0)
+
+        # Missing decl counts as miss cleanly
+        val q_miss = mir_frozen_provider_port_lookup_decl_v1(mir_port, "pkg.geom", "missing_fn")
+        expect(q_miss.result.is_err()).to_equal(true)
+        mir_port = q_miss.port
+        expect(mir_port.fpt2_slab_misses).to_equal(1)
+
+        val ov = frozen_provider_overlay_new_v1("app.main")
+        mir_port = mir_frozen_provider_port_attach_overlay_v1(mir_port, "app.main", ov)
+
+        var lowering = MirLowering.new(SymbolTable.new())
+        expect(lowering.has_frozen_provider_port_v1()).to_equal(false)
+        lowering.install_frozen_provider_port_v1(mir_port)
+        expect(lowering.has_frozen_provider_port_v1()).to_equal(true)
+
+        val vec_lay = lowering.query_frozen_provider_layout_v1("pkg.geom", "Vec2")
+        expect(vec_lay.found).to_equal(true)
+        expect(vec_lay.field_names).to_equal(["x", "y"])
+        expect(vec_lay.field_offsets).to_equal([0, 8])
+        expect(vec_lay.header_align).to_equal(8)
+        expect(vec_lay.header_size).to_equal(16)
+        expect(vec_lay.inline_body_loads).to_equal(0)
+        expect(lowering.struct_field_order["Vec2"]).to_equal(["x", "y"])
+        expect(lowering.struct_field_order["pkg.geom::Vec2"]).to_equal(["x", "y"])
+
+        val box_lay = lowering.query_frozen_provider_layout_v1("pkg.geom", "BoxState")
+        expect(box_lay.found).to_equal(true)
+        expect(box_lay.vtable_methods).to_equal(["get_count"])
+        expect(lowering.class_type_names["BoxState"]).to_equal(true)
+
+        val axis_lay = lowering.query_frozen_provider_layout_v1("pkg.geom", "Axis")
+        expect(axis_lay.found).to_equal(true)
+        expect(axis_lay.variant_names).to_equal(["X", "Y"])
+        expect(axis_lay.variant_tags).to_equal([0, 1])
+        expect(lowering.enum_variant_index["Axis"]).to_equal(["X", "Y"])
+        expect(lowering.enum_variant_index_q["pkg.geom.Axis"]).to_equal(["X", "Y"])
+
+        val sdn = mir_frozen_provider_port_stats_sdn_v1(lowering.frozen_provider_port.unwrap())
+        expect(sdn.contains("inline_body_loads: 0")).to_equal(true)
+        expect(sdn.contains("overlay_count: 1")).to_equal(true)
+
+        # Slab read/corruption error propagates fail-closed instead of masking as not-found
+        _mir_fpt2_fail_reads = true
+        val mod_err = mir_frozen_provider_port_lookup_module_v1(lowering.frozen_provider_port.unwrap(), "pkg.geom")
+        expect(mod_err.is_err()).to_equal(true)
+        expect(mod_err.unwrap_err()).to_equal("mmap-slice-read-failed")
+        val decl_err = mir_frozen_provider_port_lookup_decl_v1(lowering.frozen_provider_port.unwrap(), "pkg.geom", "UncachedDecl")
+        expect(decl_err.result.is_err()).to_equal(true)
+        expect(decl_err.result.unwrap_err()).to_equal("mmap-slice-read-failed")
+        _mir_fpt2_fail_reads = false
+
+        _ = frozen_provider_mmap_detach_v1(port_in, handle)
+        expect(_mir_fpt2_closed).to_equal(1)

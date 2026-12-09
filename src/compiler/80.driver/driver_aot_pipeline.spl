@@ -117,6 +117,45 @@ fn _driver_default_output(input_files: [text]) -> text:
 fn _driver_non_host_canonical_plugin_name_v1(backend_name: text) -> text:
     driver_aot_non_host_canonical_plugin_name_v1(backend_name)
 
+fn _driver_reclaim_mir_modules_v1(driver: CompilerDriver, names: [text]):
+    """Evict `names` from ctx.mir_modules and fail-closed reclaim any RC-claimed
+    MirModule container graphs while updating staged memory counters."""
+    if names.len() == 0:
+        return
+    var reclaim_targets: [MirModule] = []
+    var reclaim_names: [text] = []
+    var reclaim_bytes: [i64] = []
+    var reclaim_claimed: [bool] = []
+    for held_name in names:
+        if driver.ctx.mir_modules.contains_key(held_name):
+            val held_mod: MirModule = driver.ctx.mir_modules[held_name]
+            val est = driver.native_staged_codegen.module_mir_bytes_est.get(held_name) ??
+                batch_mir_estimate_bytes_v1(
+                    driver.native_staged_codegen.module_functions.get(held_name) ?? held_mod.functions.keys().len(),
+                    driver.native_staged_codegen.module_statics.get(held_name) ?? held_mod.statics.keys().len(), 0)
+            val was_claimed = driver.native_staged_codegen.claimed_mir_modules.get(held_name) ?? false
+            reclaim_targets.push(held_mod)
+            reclaim_names.push(held_name)
+            reclaim_bytes.push(est)
+            reclaim_claimed.push(was_claimed)
+    driver.ctx.evict_mir_modules(names)
+    var r_idx = 0
+    while r_idx < reclaim_targets.len():
+        val r_name = reclaim_names[r_idx]
+        val was_claimed = reclaim_claimed[r_idx]
+        val est = reclaim_bytes[r_idx]
+        val physically_reclaimed = batch_mir_reclaim_module_v1(reclaim_targets[r_idx], was_claimed)
+        if was_claimed:
+            driver.native_staged_codegen.claimed_mir_modules.remove(r_name)
+        driver.native_staged_codegen.module_mir_bytes_est.remove(r_name)
+        driver.native_staged_codegen.memory_counters = batch_memory_record_module_retired_v1(
+            driver.native_staged_codegen.memory_counters, est, physically_reclaimed)
+        r_idx = r_idx + 1
+    reclaim_targets = []
+    reclaim_names = []
+    reclaim_bytes = []
+    reclaim_claimed = []
+
 impl CompilerDriver:
     fn mir_shard_link_only_v1(compile_mode_text: text) -> bool:
         """True when this invocation only links a pre-sealed MIR-shard ledger
@@ -474,16 +513,26 @@ impl CompilerDriver:
             log_phase("aot:bootstrap_native_context_dispatch")
             return self.compile_to_native(output)
         if driver_output_format_is_smf(format):
-            return self.compile_to_smf(output)
+            val smf_only_result = self.compile_to_smf(output)
+            self.native_staged_codegen.smf_part_manifests = {}
+            return smf_only_result
         if driver_output_format_is_self_contained(format):
-            return self.compile_to_self_contained(output)
+            val sc_result = self.compile_to_self_contained(output)
+            self.native_staged_codegen.smf_part_manifests = {}
+            return sc_result
         if smf_effective_output_is_both_v1(format):
             val native_result = self.compile_to_native(output)
             if not native_result.is_success():
+                self.native_staged_codegen.smf_part_manifests = {}
+                self.native_staged_codegen.smf_part_objects = smf_object_spool_release_v1(
+                    self.native_staged_codegen.smf_part_objects)
                 return native_result
             return self.emit_both_smf_half_v1(output)
         log_phase("aot:native_dispatch:start")
-        return self.compile_to_native(output)
+        self.native_staged_codegen.smf_part_manifests = {}
+        val native_only_result = self.compile_to_native(output)
+        self.native_staged_codegen.smf_part_manifests = {}
+        return native_only_result
 
     me emit_both_smf_half_v1(output: text) -> CompileResult:
         """OutputFormat.Both after the native half succeeded: package the SMF
@@ -493,19 +542,23 @@ impl CompilerDriver:
             val spool_err = self.native_staged_codegen.smf_part_objects.error
             self.native_staged_codegen.smf_part_objects = smf_object_spool_release_v1(
                 self.native_staged_codegen.smf_part_objects)
+            self.native_staged_codegen.smf_part_manifests = {}
             return CompileResult.CodegenError("SMF object spool: {spool_err}")
         val recorded_parts = smf_object_spool_count_v1(self.native_staged_codegen.smf_part_objects)
         if recorded_parts == 0 and self.ctx.mir_modules.len() == 0:
+            self.native_staged_codegen.smf_part_manifests = {}
             return CompileResult.CodegenError(
                 "SMF compile produced no MIR modules; nothing to package")
         if not native_file_worker_smf_sidecar_supported_for_target_v1(
                 self.ctx.options.native_target, Target.host().os):
             self.native_staged_codegen.smf_part_objects = smf_object_spool_release_v1(
                 self.native_staged_codegen.smf_part_objects)
+            self.native_staged_codegen.smf_part_manifests = {}
             return CompileResult.Success(output)
         val source_path = smf_entry_source_input_v1(self.ctx.options.input_files)
         val smf_cache_path = source_to_cache_path(source_path, native_build_cache_dir(), ".smf")
         val smf_result = self.compile_to_smf(smf_cache_path)
+        self.native_staged_codegen.smf_part_manifests = {}
         if smf_result.is_success():
             val source_result = file_read_result(source_path)
             val src = match source_result:
@@ -807,6 +860,8 @@ impl CompilerDriver:
                     self.ctx.add_error(smf_error)
                     batch_diag_detail = smf_error
                     batch_failed = true
+        if not smf_effective_output_is_both_v1(self.ctx.options.output_format):
+            self.native_staged_codegen.smf_part_manifests = {}
         log_phase("aot:staged_codegen:batch:smf_parts:done index={batch_index}")
         if batch_failed:
             val failed_units = batch_names.join(",")
@@ -838,34 +893,7 @@ impl CompilerDriver:
                 withheld_in_batch, smf_effective_output_is_both_v1(self.ctx.options.output_format)):
             if not self.shard_publish_flushed_batch_v1(batch_names, outcomes_before_batch):
                 self.ctx.add_error("MIR shard ledger refused a staged PASS in batch {batch_index}")
-        var reclaim_targets: [MirModule] = []
-        var reclaim_names: [text] = []
-        var reclaim_bytes: [i64] = []
-        var reclaim_claimed: [bool] = []
-        for held_name in batch_names:
-            if self.ctx.mir_modules.contains_key(held_name):
-                val est = self.native_staged_codegen.module_mir_bytes_est.get(held_name) ??
-                    batch_mir_estimate_bytes_v1(
-                        self.native_staged_codegen.module_functions.get(held_name) ?? 0,
-                        self.native_staged_codegen.module_statics.get(held_name) ?? 0, 0)
-                val was_claimed = self.native_staged_codegen.claimed_mir_modules.get(held_name) ?? false
-                reclaim_targets.push(self.ctx.mir_modules[held_name])
-                reclaim_names.push(held_name)
-                reclaim_bytes.push(est)
-                reclaim_claimed.push(was_claimed)
-        self.ctx.evict_mir_modules(batch_names)
-        var r_idx = 0
-        while r_idx < reclaim_targets.len():
-            val r_name = reclaim_names[r_idx]
-            val was_claimed = reclaim_claimed[r_idx]
-            val est = reclaim_bytes[r_idx]
-            val physically_reclaimed = batch_mir_reclaim_module_v1(reclaim_targets[r_idx], was_claimed)
-            if was_claimed:
-                self.native_staged_codegen.claimed_mir_modules.remove(r_name)
-            self.native_staged_codegen.module_mir_bytes_est.remove(r_name)
-            self.native_staged_codegen.memory_counters = batch_memory_record_module_retired_v1(
-                self.native_staged_codegen.memory_counters, est, physically_reclaimed)
-            r_idx = r_idx + 1
+        _driver_reclaim_mir_modules_v1(self, batch_names)
         self.native_staged_codegen.memory_counters = batch_memory_record_batch_flushed_v1(
             self.native_staged_codegen.memory_counters)
         if batch_memory_accounting_verbose_v1():
@@ -1102,9 +1130,10 @@ impl CompilerDriver:
                 log_error(ice_summary)
         val tail_mir_names = self.ctx.mir_modules.keys()
         if tail_mir_names.len() > 0:
-            self.ctx.evict_mir_modules(tail_mir_names)
+            _driver_reclaim_mir_modules_v1(self, tail_mir_names)
         self.native_staged_codegen.smf_part_objects = smf_object_spool_release_v1(
             self.native_staged_codegen.smf_part_objects)
+        self.native_staged_codegen.smf_part_manifests = {}
         # Like the HIR shard child: everything after this point (verdict,
         # link, output publication) is the final worker's job, and exiting
         # here is what returns this worker's MIR to the OS.
@@ -1186,6 +1215,9 @@ impl CompilerDriver:
         val output = self.ctx.options.output_file ?? _driver_default_output(self.ctx.options.input_files)
         val native_result = self.compile_to_native(output)
         if not link_both or not native_result.is_success():
+            self.native_staged_codegen.smf_part_manifests = {}
+            self.native_staged_codegen.smf_part_objects = smf_object_spool_release_v1(
+                self.native_staged_codegen.smf_part_objects)
             return native_result
         self.emit_both_smf_half_v1(output)
 
@@ -1217,5 +1249,6 @@ impl CompilerDriver:
                 return "MIR shard SMF part write failed: {claimed_name}"
         self.native_staged_codegen.smf_part_objects = smf_object_spool_release_v1(
             self.native_staged_codegen.smf_part_objects)
+        self.native_staged_codegen.smf_part_manifests = {}
         ""
 use compiler.common.diagnostics.span.{Span}

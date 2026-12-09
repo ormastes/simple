@@ -173,7 +173,7 @@ fn counts_in(mir: &MirModule, function: &str) -> (usize, usize, usize) {
 
 /// `body` is the loop body of `fn f`, already indented by 8 spaces.
 fn loop_fn(body: &str) -> String {
-    format!("fn f(n: i64, xs: [i64], s: text) -> i64:\n    var i = 0\n    var acc = 0\n    var keep: [Pt] = []\n    while i < n:\n{body}        i = i + 1\n    acc + keep.len()\n")
+    format!("fn f(n: i64, xs: [i64], s: text) -> i64:\n    var i = 0\n    var acc = 0\n    while i < n:\n{body}        i = i + 1\n    acc\n")
 }
 
 fn jit(body: &str) -> (usize, usize, usize) {
@@ -402,7 +402,7 @@ fn method_factory_that_keeps_its_result_is_kept() {
 fn method_factory_result_holding_its_receiver_frees_one_block() {
     // `wrap` returns a fresh `Outer` holding `self`: the result block is
     // freed, the receiver (kept in an array) and the field are not.
-    assert_eq!(jit("        val q = Pt(x: i, y: 1)\n        keep.push(q)\n        val o = q.wrap()\n        acc = acc + o.n + o.inner.y\n").0, 1);
+    assert_eq!(jit("        val q = Pt(x: i, y: 1)\n        g_kept.push(q)\n        val o = q.wrap()\n        acc = acc + o.n + o.inner.y\n").0, 1);
 }
 
 #[test]
@@ -424,7 +424,7 @@ fn trait_impl_method_factory_follows_the_dispatch() {
 
 #[test]
 fn escaping_static_factory_result_is_kept() {
-    assert_eq!(jit("        val p = Pt.make(i)\n        keep.push(p)\n        acc = acc + p.x\n").0, 0);
+    assert_eq!(jit("        val p = Pt.make(i)\n        g_kept.push(p)\n        acc = acc + p.x\n").0, 0);
 }
 
 #[test]

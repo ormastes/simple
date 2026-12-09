@@ -136,15 +136,15 @@ fn lambda_locals_with_scalar_bodies_stay_callable() {
 }
 
 /// A local that holds a lambda on one path and a scalar on another is not
-/// callable; HIR types it with the lambda body's type, so `f = 5` passes HIR
-/// and only MIR lowering can still refuse the call at compile time (otherwise
-/// it becomes a runtime "value is not callable").
+/// callable. Since todo 1110 the lambda is function-typed in HIR, so the
+/// write or the arm join is itself an E1003 type mismatch; a call through an
+/// int-typed local stays a MIR "is not callable" error.
 #[test]
 fn locals_mixing_lambda_and_scalar_writes_stay_compile_errors() {
     // var reassigned from a lambda to an int
     assert_not_callable("fn main() -> i64:\n    var f = \\: 1\n    f = 5\n    f()\n");
     // if expression with a lambda arm and an int arm
-    assert_not_callable("fn main() -> i64:\n    val c = true\n    val f = if c: \\: 1 else: 5\n    f()\n");
+    assert_type_mismatch("fn main() -> i64:\n    val c = true\n    val f = if c: \\: 1 else: 5\n    f()\n");
     // alias of such a local
     assert_not_callable("fn main() -> i64:\n    var f = \\: 1\n    f = 5\n    val g = f\n    g()\n");
     // an inner int shadowing an outer lambda local
@@ -186,4 +186,280 @@ fn closure_from_a_pipe_written_into_a_fn_local_is_not_rejected() {
 fn arithmetic_or_negated_scalar_written_into_a_fn_local_stays_a_compile_error() {
     assert_not_callable("fn main() -> i64:\n    var (f, n) = (\\: 1, 2)\n    f = 1 + 2\n    f()\n");
     assert_not_callable("fn add1(o: i64) -> i64:\n    o + 1\n\nfn main() -> i64:\n    var f = add1\n    f = -5\n    f(1)\n");
+}
+
+// ---------------------------------------------------------------------------
+// Todo 1110 stages 2-5. Owner decision 2026-12-08 ("like Rust"): a local bound
+// to a lambda has the lambda's function type. Writing a non-callable value or
+// a function of a DIFFERENT signature into it is an E1003 type mismatch at
+// HIR, whether or not the local is called afterwards; a same-signature lambda
+// may replace it.
+// ---------------------------------------------------------------------------
+
+fn assert_type_mismatch(src: &str) {
+    let err = lower(src).expect_err("the write must not lower");
+    assert!(err.contains("E1003") && err.contains("type mismatch"), "unexpected error: {err}");
+}
+
+#[test]
+fn scalar_written_into_a_lambda_local_is_a_type_mismatch() {
+    assert_type_mismatch("fn main() -> i64:\n    var f = \\: 1\n    f = 5\n    0\n");
+    assert_type_mismatch("fn main() -> i64:\n    var f = \\x: x + 1\n    f = \"s\"\n    0\n");
+    // not only literals: any value whose type is not callable
+    assert_type_mismatch("fn main() -> i64:\n    var f = \\: 1\n    val n = 5\n    f = n\n    0\n");
+}
+
+#[test]
+fn lambda_of_another_signature_written_into_a_lambda_local_is_a_type_mismatch() {
+    // arity differs
+    assert_type_mismatch("fn main() -> i64:\n    var f = \\x: x + 1\n    f = \\: 2\n    0\n");
+    // result type differs
+    assert_type_mismatch("fn main() -> i64:\n    var f = \\: 1\n    f = \\: 2.5\n    0\n");
+    assert_type_mismatch("fn main() -> i64:\n    var f = \\x: x * 10\n    f = \\x: x > 1\n    0\n");
+}
+
+#[test]
+fn if_arms_mixing_a_lambda_and_a_scalar_are_a_type_mismatch() {
+    assert_type_mismatch("fn main() -> i64:\n    val c = true\n    val f = if c: \\: 1 else: 5\n    0\n");
+}
+
+#[test]
+fn same_signature_lambda_shapes_run() {
+    let cases: &[(&str, i64)] = &[
+        // same-signature reassignment
+        ("fn main() -> i64:\n    var f = \\x: x + 1\n    f = \\y: y * 2\n    f(3)\n", 6),
+        // capturing closures, reassigned
+        ("fn main() -> i64:\n    val k = 10\n    var f = \\x: x + k\n    f = \\x: x - k\n    f(30)\n", 20),
+        // alias
+        ("fn main() -> i64:\n    val f = \\x: x + 1\n    val g = f\n    g(4)\n", 5),
+        // if-chosen lambdas of one signature
+        ("fn main() -> i64:\n    val c = false\n    val f = if c: \\x: x + 1 else: \\x: x * 2\n    f(3)\n", 6),
+        // match-chosen lambdas of one signature
+        ("fn main() -> i64:\n    val n = 1\n    val f = match n:\n        case 1: \\x: x + 7\n        case _: \\x: x\n    f(3)\n", 10),
+        // call result returning a lambda
+        ("fn mk(k: i64) -> fn(i64) -> i64:\n    \\x: x + k\n\nfn main() -> i64:\n    val g = mk(2)\n    g(3)\n", 5),
+        // annotated fn local reassigned to a lambda (params inferred from the local)
+        ("fn main() -> i64:\n    var f: fn(i64) -> i64 = \\x: x + 1\n    f = \\x: x * 2\n    f(5)\n", 10),
+        // named fn local reassigned to a lambda (params inferred from the local)
+        ("fn add1(o: i64) -> i64:\n    o + 1\n\nfn main() -> i64:\n    var f = add1\n    f = \\x: x + 2\n    f(1)\n", 3),
+        // lambda local handed to a fn-typed parameter
+        ("fn apply(f: fn(i64) -> i64, v: i64) -> i64:\n    f(v)\n\nfn main() -> i64:\n    val f = \\x: x + 1\n    apply(f, 4)\n", 5),
+        // tuple-destructured lambda
+        ("fn main() -> i64:\n    val (f, n) = (\\x: x * 3, 2)\n    f(n)\n", 6),
+    ];
+    let mut failures = Vec::new();
+    for (src, want) in cases {
+        match lower(src) {
+            Err(e) => failures.push(format!("{src:?}: lowering failed: {e}")),
+            Ok(m) => {
+                let mut jit = JitCompiler::new_static().expect("JIT");
+                match jit.compile_module(&m) {
+                    Err(e) => failures.push(format!("{src:?}: JIT compile failed: {e:?}")),
+                    Ok(_) => {
+                        let got = unsafe { jit.call_i64_void("main").expect("run") };
+                        if got != *want {
+                            failures.push(format!("{src:?}: got {got}, want {want}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Function-valued operators are typed from an operand in HIR; a local bound
+/// to their result must stay callable once the MIR closure-local workaround
+/// (todo 1107) is gone. (Lowering only: the Cranelift JIT does not dispatch
+/// `|>`.)
+#[test]
+fn local_bound_to_a_pipe_result_stays_callable() {
+    lower("fn mk(k: i64) -> fn(i64) -> i64:\n    \\x: x + k\n\nfn main() -> i64:\n    val h = 3 |> mk\n    h(1)\n")
+        .expect("a pipe that yields a closure is callable");
+}
+
+fn interp_run(src: &str) -> Result<i64, String> {
+    simple_compiler::interpreter::clear_module_cache();
+    simple_compiler::interpreter::clear_interpreter_state();
+    let source = format!("{src}\nmain = main()\n");
+    let module = simple_parser::Parser::new(&source).parse().map_err(|e| e.to_string())?;
+    simple_compiler::interpreter::evaluate_module(&module.items)
+        .map(i64::from)
+        .map_err(|e| e.to_string())
+}
+
+fn jit_run(src: &str) -> Result<i64, String> {
+    let m = lower(src)?;
+    let mut jit = JitCompiler::new_static().map_err(|e| e.to_string())?;
+    jit.compile_module(&m).map_err(|e| format!("{e:?}"))?;
+    unsafe { jit.call_i64_void("main").map_err(|e| e.to_string()) }
+}
+
+/// Every case on the interpreter AND the Cranelift JIT.
+fn check_both(cases: &[(&str, i64)]) {
+    let mut failures = Vec::new();
+    for (src, want) in cases {
+        for (engine, got) in [("interpreter", interp_run(src)), ("jit", jit_run(src))] {
+            match got {
+                Ok(v) if v == *want => {}
+                Ok(v) => failures.push(format!("[{engine}] {src:?}: got {v}, want {want}")),
+                Err(e) => failures.push(format!("[{engine}] {src:?}: error: {e}")),
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A lambda element of a LABELED tuple: the tuple slot must record the
+/// lambda's function type, not its body type, or the field read is typed as a
+/// scalar (int- or float-bodied) and the call through it is refused or the
+/// handle is unboxed as a number. Base: "value is not callable: the callee
+/// has an integer type" / "... a float type". (`t.f()` itself is a method
+/// call on a tuple, unsupported by BOTH engines on base and here alike.)
+#[test]
+fn labeled_tuple_lambda_elements_are_callable() {
+    check_both(&[
+        ("fn main() -> i64:\n    val t = (f: \\: 1, n: 2)\n    val g = t.f\n    g() + t.n\n", 3),
+        ("fn main() -> i64:\n    val t = (f: \\: 1, n: 2)\n    t.n\n", 2),
+        (
+            "fn main() -> i64:\n    val t = (f: \\: 1.5, n: 2)\n    val g = t.f\n    val x = g() + 0.25\n    if x == 1.75:\n        t.n\n    else:\n        0\n",
+            2,
+        ),
+    ]);
+}
+
+/// Stage 4 moved a lambda-local call onto its declared `fn(any) -> ..`
+/// signature (arguments boxed into the `ANY` slot by MIR): f64, text, bool
+/// and struct arguments keep their values on both engines.
+#[test]
+fn lambda_local_calls_keep_argument_values_of_every_kind() {
+    check_both(&[
+        ("fn main() -> i64:\n    val f = \\x: x * 1.5\n    val r = f(2.0) + f(4.0)\n    if r == 9.0:\n        1\n    else:\n        0\n", 1),
+        ("fn main() -> i64:\n    val f = \\x: \"v\" + x\n    (f(\"a\") + f(\"bc\")).len()\n", 5),
+        ("fn main() -> i64:\n    val f = \\b: if b: 1 else: 2\n    f(true) * 10 + f(false)\n", 12),
+        ("struct P:\n    a: i64\n    b: i64\n\nfn main() -> i64:\n    val f = \\p: p.a + p.b\n    f(P(a: 3, b: 4))\n", 7),
+    ]);
+}
+
+/// The one-signature rule also judges NAMED function values (if-arm joins,
+/// reassignment); identical signatures over struct, array and optional types
+/// still join and run.
+#[test]
+fn named_function_values_of_one_signature_still_join() {
+    check_both(&[(
+        "struct P:\n    a: i64\n\nfn g1(p: P) -> P:\n    P(a: p.a + 1)\n\nfn g2(p: P) -> P:\n    P(a: p.a * 2)\n\nfn h1(xs: [i64]) -> i64?:\n    xs.first()\n\nfn h2(xs: [i64]) -> i64?:\n    xs.last()\n\nfn main() -> i64:\n    val c = false\n    val g = if c: g1 else: g2\n    var h = h1\n    h = h2\n    val r = g(P(a: 5))\n    r.a + (h([1, 2, 3]) ?? 0)\n",
+        13,
+    )]);
+}
+
+/// With MIR's closure-local workaround (todo 1107) deleted, HIR is the only
+/// guard: a nil or scalar that would end up called through a lambda local is
+/// still a compile error, in `unsafe` code too for scalars (nil alone stays
+/// allowed there).
+#[test]
+fn nil_or_unsafe_scalar_in_a_lambda_slot_is_a_type_mismatch() {
+    assert_type_mismatch("fn main() -> i64:\n    var f = \\: 1\n    f = nil\n    f()\n");
+    assert_type_mismatch("fn main() -> i64:\n    val c = true\n    val f = if c: \\: 1 else: nil\n    f()\n");
+    assert_type_mismatch("fn main() -> i64:\n    unsafe:\n        var f = \\: 1\n        f = 5\n    0\n");
+}
+
+const FN_VALUES: &str = "struct H:\n    cb: fn(i64) -> i64\n\nfn dbl(x: i64) -> i64:\n    x * 2\n\nfn half(x: f64) -> f64:\n    x * 0.5\n\nfn bang(s: text) -> text:\n    s + \"!\"\n\n";
+
+fn with_fn_values(main_body: &str) -> String {
+    format!("{FN_VALUES}fn main() -> i64:\n{main_body}")
+}
+
+/// "Like Rust" (todo 1110): a parameter or result an unannotated lambda left
+/// open is not a signature of its own. A value known to be a lambda closure
+/// (a lambda literal, an immutable local bound to one, or an alias of it)
+/// unifies with a concrete signature: written into a concretely typed local,
+/// and beside a concrete arm, whose type the join takes.
+#[test]
+fn an_open_lambda_unifies_with_a_concrete_signature() {
+    let cases: Vec<(String, i64)> = vec![
+        (with_fn_values("    var f = dbl\n    val t = \\x: x + 100\n    f = t\n    f(2)\n"), 102),
+        (with_fn_values("    val t = \\x: x + 100\n    val u = t\n    var f = dbl\n    f = u\n    f(2)\n"), 102),
+        (with_fn_values("    val c = false\n    val g = if c: dbl else: \\x: x + 1\n    g(5)\n"), 6),
+        (with_fn_values("    val c = true\n    val g = if c: \\x: x + 1 else: dbl\n    g(5)\n"), 6),
+        (
+            with_fn_values(
+                "    val k = 1\n    val g = match k:\n        case 0: dbl\n        case 1: \\x: x + 1\n        case _: \\x: 0\n    g(5)\n",
+            ),
+            6,
+        ),
+        (
+            with_fn_values(
+                "    var g = half\n    val u = \\x: x + 0.25\n    g = u\n    if g(2.0) == 2.25:\n        1\n    else:\n        0\n",
+            ),
+            1,
+        ),
+        (
+            with_fn_values(
+                "    val c = false\n    val g = if c: \\x: x + 1.5 else: half\n    if g(4.0) == 2.0:\n        1\n    else:\n        0\n",
+            ),
+            1,
+        ),
+        (with_fn_values("    var s = bang\n    val w = \\x: x + \"?\"\n    s = w\n    s(\"q\").len()\n"), 2),
+    ];
+    let borrowed: Vec<(&str, i64)> = cases.iter().map(|(src, want)| (src.as_str(), *want)).collect();
+    check_both(&borrowed);
+}
+
+/// The other direction is E1003: a local whose own type is still open
+/// (`var f = \x: x`) takes no concrete function. Its type would keep saying
+/// "open", and an alias or element of it carried the function into a local of
+/// another signature (JIT: a raw f64 function called with an i64). The
+/// faithful rule needs function-wide inference; until then the local wants an
+/// annotation.
+#[test]
+fn a_concrete_function_does_not_fill_an_open_lambda_local() {
+    for body in [
+        "    val h = H(cb: dbl)\n    var f = \\x: x\n    f = h.cb\n    0\n",
+        "    var f = \\x: x\n    f = dbl\n    0\n",
+        "    var f = \\x: x\n    f = half\n    val g = f\n    var h = dbl\n    h = g\n    h(3)\n",
+        "    var f = \\x: x\n    f = half\n    var h = dbl\n    h = [f][0]\n    h(3)\n",
+        "    var f = \\x: x + 1\n    f = \\x: 5\n    0\n",
+    ] {
+        assert_type_mismatch(&with_fn_values(body));
+    }
+}
+
+/// An open lambda binds to ONE concrete signature, and concrete signatures
+/// never mix: on a write, across arms, and inside `unsafe`.
+#[test]
+fn function_values_of_two_concrete_signatures_never_share_a_slot() {
+    for body in [
+        "    val t = \\x: x\n    var f = dbl\n    f = t\n    var g = bang\n    g = t\n    0\n",
+        "    val k = 1\n    val g = match k:\n        case 0: dbl\n        case 1: \\x: x\n        case _: bang\n    0\n",
+        "    val k = 1\n    val g = match k:\n        case 0: \\x: x\n        case 1: dbl\n        case _: half\n    0\n",
+        "    val c = true\n    val g = if c: dbl else: half\n    0\n",
+        "    var f = dbl\n    f = \\x: \"t\"\n    0\n",
+        "    var f = dbl\n    unsafe:\n        f = half\n    0\n",
+    ] {
+        assert_type_mismatch(&with_fn_values(body));
+    }
+}
+
+/// Only a known lambda closure adapts to the boundary it is called through.
+/// Any other value typed `fn(_) -> _` -- a parameter, an element, a mutable
+/// local -- may be a function compiled for one concrete signature (call
+/// arguments are not checked), so it keeps strict equality.
+#[test]
+fn an_open_typed_value_that_is_not_a_known_lambda_keeps_strict_equality() {
+    for src in [
+        "fn half(x: f64) -> f64:\n    x * 0.5\n\nfn usep(g: fn(any) -> any) -> f64:\n    var f = half\n    f = g\n    f(2.0)\n\nfn main() -> i64:\n    0\n",
+        "fn half(x: f64) -> f64:\n    x * 0.5\n\nfn usea(g: fn(any) -> any, c: bool) -> f64:\n    val f = if c: half else: g\n    f(2.0)\n\nfn main() -> i64:\n    0\n",
+        "fn dbl(x: i64) -> i64:\n    x * 2\n\nfn main() -> i64:\n    val fs = [\\x: x + 100]\n    var f = dbl\n    f = fs[0]\n    0\n",
+        "fn dbl(x: i64) -> i64:\n    x * 2\n\nfn main() -> i64:\n    var t = \\x: x\n    var f = dbl\n    f = t\n    0\n",
+    ] {
+        assert_type_mismatch(src);
+    }
+}
+
+/// `nil` stays writable into a function-valued local inside `unsafe` (nil is
+/// unsafe-only); calling through it is a run-time "not callable", not a jump.
+#[test]
+fn nil_written_into_a_lambda_local_inside_unsafe_still_lowers() {
+    lower("fn main() -> i64:\n    var f = \\: 1\n    val a = f()\n    unsafe:\n        f = nil\n    a\n")
+        .expect("an unsafe nil write into a lambda local lowers");
 }

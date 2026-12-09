@@ -121,7 +121,7 @@ describe "devhub messenger policy — read-only matrix (§6.8)":
 
     it "denies every send/write/rekey/DDL path on a database source with exit 3":
         val target = _target(_db_target_sdn("vault"))
-        val send = check_send(target, "room_a", nil)
+        val send = check_send(target, "room_a", "hi", nil)
         expect(send.permitted).to_be(false)
         expect(send.code).to_equal(POLICY_READ_ONLY_SOURCE)
         expect(send.exit_code).to_equal(3)
@@ -147,7 +147,7 @@ describe "devhub messenger policy — send gate order (§6.7)":
     it "gate 1: a database source cannot send even with a confirm receipt":
         val target = _target(_db_target_sdn("vault"))
         val receipt = SendConfirmReceipt.create("r1", "vault", "room_a", messenger_body_digest("hi"), "tester")
-        val verdict = check_send(target, "room_a", receipt)
+        val verdict = check_send(target, "room_a", "hi", receipt)
         expect(verdict.permitted).to_be(false)
         expect(verdict.code).to_equal(POLICY_READ_ONLY_SOURCE)
 
@@ -172,13 +172,13 @@ messenger.s.policy:
 """
         val target = _target(content)
         expect(target_is_read_only(target)).to_be(false)
-        val verdict = check_send(target, "room_a", SendConfirmReceipt.create("r1", "s", "room_a", messenger_body_digest("hi"), "tester"))
+        val verdict = check_send(target, "room_a", "hi", SendConfirmReceipt.create("r1", "s", "room_a", messenger_body_digest("hi"), "tester"))
         expect(verdict.permitted).to_be(false)
         expect(verdict.code).to_equal(POLICY_SEND_DISABLED)
 
     it "gate 3: send_enabled false is refused":
         val target = _target(_plain_api_target_sdn("chat"))
-        val verdict = check_send(target, "room_a", SendConfirmReceipt.create("r1", "chat", "room_a", messenger_body_digest("hi"), "tester"))
+        val verdict = check_send(target, "room_a", "hi", SendConfirmReceipt.create("r1", "chat", "room_a", messenger_body_digest("hi"), "tester"))
         expect(verdict.permitted).to_be(false)
         expect(verdict.code).to_equal(POLICY_SEND_DISABLED)
 
@@ -201,13 +201,13 @@ messenger.s.policy:
     send_room_allowlist: room_a
 """
         val target = _target(content)
-        val verdict = check_send(target, "room_a", SendConfirmReceipt.create("r1", "s", "room_a", messenger_body_digest("hi"), "tester"))
+        val verdict = check_send(target, "room_a", "hi", SendConfirmReceipt.create("r1", "s", "room_a", messenger_body_digest("hi"), "tester"))
         expect(verdict.permitted).to_be(false)
         expect(verdict.code).to_equal(POLICY_SEND_NOT_ALLOWED)
 
     it "gate 5: an empty or 'none' send_room_allowlist denies every room":
         val target = _target(_plain_api_target_sdn("chat"))
-        val verdict = check_send(target, "any_room", SendConfirmReceipt.create("r1", "chat", "any_room", messenger_body_digest("hi"), "tester"))
+        val verdict = check_send(target, "any_room", "hi", SendConfirmReceipt.create("r1", "chat", "any_room", messenger_body_digest("hi"), "tester"))
         # send_enabled is false here too, so the gate-3 reason wins; allowlist
         # denial is pinned with a send-enabled fixture below.
         expect(verdict.permitted).to_be(false)
@@ -217,20 +217,20 @@ messenger.s.policy:
 
     it "gate 5: a room outside the allowlist is refused":
         val target = _target(_send_ready_api_target_sdn("snd"))
-        val verdict = check_send(target, "room_b", SendConfirmReceipt.create("r1", "snd", "room_b", messenger_body_digest("hi"), "tester"))
+        val verdict = check_send(target, "room_b", "hi", SendConfirmReceipt.create("r1", "snd", "room_b", messenger_body_digest("hi"), "tester"))
         expect(verdict.permitted).to_be(false)
         expect(verdict.code).to_equal(POLICY_ROOM_NOT_ALLOWLISTED)
 
     it "gate 6: a matching policy without explicit confirmation is refused":
         val target = _target(_send_ready_api_target_sdn("snd"))
-        val verdict = check_send(target, "room_a", nil)
+        val verdict = check_send(target, "room_a", "hi", nil)
         expect(verdict.permitted).to_be(false)
         expect(verdict.code).to_equal(POLICY_CONFIRMATION_REQUIRED)
         expect(verdict.exit_code).to_equal(3)
 
     it "gate 6: a confirmation receipt for a different room is refused":
         val target = _target(_send_ready_api_target_sdn("snd"))
-        val verdict = check_send(target, "room_a", SendConfirmReceipt.create("r1", "snd", "room_b", messenger_body_digest("hi"), "tester"))
+        val verdict = check_send(target, "room_a", "hi", SendConfirmReceipt.create("r1", "snd", "room_b", messenger_body_digest("hi"), "tester"))
         expect(verdict.permitted).to_be(false)
         expect(verdict.code).to_equal(POLICY_CONFIRMATION_REQUIRED)
 
@@ -239,7 +239,7 @@ messenger.s.policy:
         val parsed = parse_messenger_config(_send_ready_api_target_sdn("snd"))
         expect(parsed.ok).to_be(true)
         val receipt = SendConfirmReceipt.create("r1", "snd", "room_a", messenger_body_digest("hi"), "tester")
-        val verdict = check_send(target, "room_a", receipt)
+        val verdict = check_send(target, "room_a", "hi", receipt)
         expect(verdict.permitted).to_be(true)
         expect(verdict.code).to_equal(POLICY_OK)
         expect(verdict.exit_code).to_equal(0)
@@ -267,11 +267,28 @@ describe "devhub messenger policy — agent body access defaults deny (§12.2)":
 
 describe "devhub messenger policy — confirm receipt digest binding":
 
-    it "digests are stable, distinct, and 8 lowercase hex digits":
+    it "uses versioned SHA-256 over exact body bytes":
         val a = messenger_body_digest("hello world")
         val b = messenger_body_digest("hello world")
         val c = messenger_body_digest("hello worle")
         expect(a).to_equal(b)
         expect(a == c).to_be(false)
-        expect(a.len()).to_equal(8)
+        expect(a.len()).to_equal(71)
+        expect(a).to_equal("sha256:b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9")
         expect(a).to_equal(a.lower())
+
+    it "requires the current body and a structurally valid confirmation":
+        val target = _target(_send_ready_api_target_sdn("snd"))
+        val body = "hi\n안녕"
+        expect(messenger_body_digest(body)).to_equal("sha256:a8e778e5e18427ca513fdf529001de45dc148a1bbcc9ce9b1a1d01973724f573")
+        val receipt = SendConfirmReceipt.create("r1", "snd", "room_a", messenger_body_digest(body), "tester")
+        expect(check_send(target, "room_a", body, receipt).permitted).to_be(true)
+        expect(check_send(target, "room_a", "hi\n안녕 ", receipt).code).to_equal(POLICY_CONFIRMATION_REQUIRED)
+        val legacy = SendConfirmReceipt.create("r1", "snd", "room_a", "01234567", "tester")
+        expect(check_send(target, "room_a", body, legacy).code).to_equal(POLICY_CONFIRMATION_REQUIRED)
+        val absent_actor = SendConfirmReceipt.create("r1", "snd", "room_a", messenger_body_digest(body), "")
+        expect(check_send(target, "room_a", body, absent_actor).code).to_equal(POLICY_CONFIRMATION_REQUIRED)
+        val absent_id = SendConfirmReceipt.create("", "snd", "room_a", messenger_body_digest(body), "tester")
+        expect(check_send(target, "room_a", body, absent_id).code).to_equal(POLICY_CONFIRMATION_REQUIRED)
+        val denied = SendConfirmReceipt(receipt_id: "r1", target: "snd", room: "room_a", body_digest: messenger_body_digest(body), confirmed_by: "tester", policy_code: POLICY_SEND_NOT_ALLOWED)
+        expect(check_send(target, "room_a", body, denied).code).to_equal(POLICY_CONFIRMATION_REQUIRED)

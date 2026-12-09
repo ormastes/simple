@@ -1,0 +1,272 @@
+#![allow(REQC004)]
+# Canonical package.lock.sdn record and codec owner. Pure; no filesystem,
+# process or environment operations. The lock facade owns atomic file I/O.
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.parser.{parse_with_issues, SdnIssue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+
+# A single lock file entry
+struct LockEntry:
+    name: text
+    version: text
+    source_type: text           # "git", "path", or "registry"
+    git_url: text
+    git_commit: text
+    path: text
+
+impl LockEntry:
+    fn to_text() -> text:
+        if self.source_type == "git":
+            "{self.name} ({self.version}, git#{self.git_commit})"
+        elif self.source_type == "path":
+            "{self.name} ({self.version}, path: {self.path})"
+        else:
+            "{self.name} ({self.version})"
+
+
+# Lock file containing all resolved entries
+struct LockFile:
+    version: i64
+    entries: [LockEntry]
+    input_source: text = ""
+
+impl LockFile:
+    static fn empty() -> LockFile:
+        LockFile(version: 1, entries: [])
+
+    fn find_entry(name: text) -> LockEntry?:
+        for entry in self.entries:
+            if entry.name == name:
+                return Some(entry)
+        None
+
+    fn has_entry(name: text) -> bool:
+        self.find_entry(name).is_some()
+
+
+# Parse lock file from source text
+fn parse_lock(source: text) -> Result<LockFile, text>:
+    val result = parse_with_issues(source)
+    match result:
+        case Err(e):
+            return Err("Failed to parse lock file: {e}")
+        case Ok(parsed):
+            val root: SdnValue = parsed.0
+            val parse_issues: [SdnIssue] = parsed.1
+            if parse_issues.len() != 0:
+                val first_issue: SdnIssue = parse_issues[0]
+                return Err("Invalid package lock: {first_issue.message}")
+            match root:
+                case SdnValue.Dict(_): pass
+                case _: return Err("Lock file must contain an SDN dictionary")
+            var version = 1
+            var entries: [LockEntry] = []
+            var input_source = ""
+            if val Some(input) = root.get("input_source"):
+                match input:
+                    case SdnValue.String(value): input_source = value
+                    case _: return Err("Invalid lock input_source")
+
+            val ver = root.get("version")
+            if val Some(item) = ver:
+                match item:
+                    case SdnValue.Int(i): version = i
+                    case _: return Err("Lock file version must be an integer")
+            if version != 1 and version != 2:
+                return Err("Unsupported package lock version: {version}")
+
+            val pkgs = root.get("packages")
+            if val Some(pkg_section) = pkgs:
+                match pkg_section:
+                    case SdnValue.Array(arr):
+                        for item in arr:
+                            val entry = parse_lock_entry(item)
+                            if val Some(value) = entry:
+                                entries.push(value)
+                            else:
+                                return Err("Invalid package entry in lock file")
+                    case SdnValue.Dict(d):
+                        for (name, v) in d:
+                            match v:
+                                case SdnValue.Dict(_):
+                                    entries.push(parse_lock_entry_from_dict(name, v))
+                                case SdnValue.String(_):
+                                    entries.push(parse_lock_entry_from_dict(name, v))
+                                case _: return Err("Invalid lock entry for '{name}'")
+                    # Older empty locks emitted a bare packages header.
+                    case SdnValue.Null: pass
+                    case _: return Err("Invalid packages section in lock file")
+            elif version == 2:
+                return Err("Package lock is missing its packages section")
+
+            var seen: Dict<text, bool> = {}
+            for entry in entries:
+                if entry.name == "" or seen.contains_key(entry.name):
+                    return Err("Invalid or duplicate lock package name: '{entry.name}'")
+                seen[entry.name] = true
+
+            Ok(LockFile(version: version, entries: entries, input_source: input_source))
+
+
+# Parse a single lock entry from an SDN dict value
+fn parse_lock_entry(value: SdnValue) -> LockEntry?:
+    match value:
+        case SdnValue.Dict(d):
+            var name = ""
+            var version = "0.0.0"
+            var source_type = "registry"
+            var git_url = ""
+            var git_commit = ""
+            var path = ""
+
+            val n = d.get("name")
+            if val Some(item) = n:
+                match item:
+                    case SdnValue.String(s): name = s
+                    case _: pass
+
+            val v = d.get("version")
+            if val Some(item) = v:
+                match item:
+                    case SdnValue.String(s): version = s
+                    case _: pass
+
+            val st = d.get("source")
+            if val Some(item) = st:
+                match item:
+                    case SdnValue.String(s):
+                        if s.starts_with("git"):
+                            source_type = "git"
+                            # Parse git+url#commit format
+                            var url_str = s
+                            if url_str.starts_with("git+"):
+                                url_str = url_str[4:]
+                            val hash_idx = url_str.index_of("#")
+                            if hash_idx >= 0:
+                                git_url = url_str[0:hash_idx]
+                                git_commit = url_str[hash_idx + 1:]
+                            else:
+                                git_url = url_str
+                        elif s.starts_with("path"):
+                            source_type = "path"
+                            if s.starts_with("path+"):
+                                path = s[5:]
+                            else:
+                                path = s
+                        else:
+                            source_type = "registry"
+                    case _: pass
+
+            if name == "":
+                return None
+
+            Some(LockEntry(
+                name: name,
+                version: version,
+                source_type: source_type,
+                git_url: git_url,
+                git_commit: git_commit,
+                path: path
+            ))
+        case _:
+            None
+
+
+# Parse lock entry from dict key/value pair
+fn parse_lock_entry_from_dict(name: text, value: SdnValue) -> LockEntry:
+    var version = "0.0.0"
+    var source_type = "registry"
+    var git_url = ""
+    var git_commit = ""
+    var path = ""
+
+    match value:
+        case SdnValue.Dict(d):
+            val v = d.get("version")
+            if val Some(item) = v:
+                match item:
+                    case SdnValue.String(s): version = s
+                    case _: pass
+
+            # The writer emits source, so dictionary entries must read it too.
+            val source = d.get("source")
+            if val Some(item) = source:
+                match item:
+                    case SdnValue.String(s):
+                        if s.starts_with("git+"):
+                            source_type = "git"
+                            val binding = s[4:]
+                            val split = binding.index_of("#")
+                            if split >= 0:
+                                git_url = binding[0:split]
+                                git_commit = binding[split + 1:]
+                            else:
+                                git_url = binding
+                        elif s.starts_with("path+"):
+                            source_type = "path"
+                            path = s[5:]
+                    case _: pass
+
+            val g = d.get("git_url")
+            if val Some(item) = g:
+                match item:
+                    case SdnValue.String(s):
+                        git_url = s
+                        source_type = "git"
+                    case _: pass
+
+            val c = d.get("git_commit")
+            if val Some(item) = c:
+                match item:
+                    case SdnValue.String(s): git_commit = s
+                    case _: pass
+
+            val p = d.get("path")
+            if val Some(item) = p:
+                match item:
+                    case SdnValue.String(s):
+                        path = s
+                        source_type = "path"
+                    case _: pass
+        case SdnValue.String(s):
+            version = s
+        case _:
+            pass
+
+    LockEntry(
+        name: name,
+        version: version,
+        source_type: source_type,
+        git_url: git_url,
+        git_commit: git_commit,
+        path: path
+    )
+
+
+# Generate lock file content
+fn generate_lock_content(entries: [LockEntry], input_source: text = "") -> text:
+    var lines: [text] = []
+    lines.push("# package.lock.sdn - Auto-generated, do not edit manually")
+    lines.push("version: 2")
+    lines.push("input_source: " + sdn_encode_canonical(SdnValue.String(input_source)))
+    lines.push("")
+    if entries.len() == 0:
+        lines.push("packages: {{}}")
+        return lines.join("\n") + "\n"
+    lines.push("packages:")
+    for entry in entries:
+        lines.push("    {entry.name}:")
+        lines.push("        version: " + sdn_encode_canonical(SdnValue.String(entry.version)))
+        if entry.source_type == "git":
+            # Separate fields are unambiguous even when a URL contains '#'.
+            lines.push("        git_url: " + sdn_encode_canonical(SdnValue.String(entry.git_url)))
+            lines.push("        git_commit: " + sdn_encode_canonical(SdnValue.String(entry.git_commit)))
+        elif entry.source_type == "path":
+            lines.push("        path: " + sdn_encode_canonical(SdnValue.String(entry.path)))
+        else:
+            lines.push("        source: registry")
+        lines.push("")
+    lines.join("\n")
+
+
+export LockEntry, LockFile, parse_lock, parse_lock_entry, parse_lock_entry_from_dict, generate_lock_content

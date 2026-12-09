@@ -15,8 +15,12 @@ and Carbon `FiberSchedV1` high/low watermark backpressure coupling.
 """
 use std.spec.step
 use std.spec.{describe, it, assert_equal, assert_true, assert_false}
-use std.nogc_sync_mut.io.dir_ops.{dir_remove}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, is_dir, dir_remove}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_write_bytes}
+use std.common.crypto.sha256.{sha256_u8_hex}
 use std.common.task_runner.fiber_scheduler.{fiber_sched_new, fiber_sched_is_backpressured}
+use compiler.driver.cache.binary_object_cas.{binary_object_cas_put_file,
+    binary_object_cas_read, binary_object_cas_verify}
 use compiler.driver.driver_build.smf_object_spool_v1.{smf_object_spool_begin_v1,
     smf_object_spool_put_v1, smf_object_spool_release_v1}
 use compiler.driver.driver_build.object_handoff_descriptor_v1.{
@@ -28,7 +32,8 @@ use compiler.driver.driver_build.object_handoff_descriptor_v1.{
     object_handoff_publish_file_v1, object_handoff_admit_cached_v1,
     object_handoff_retire_pin_v1, object_handoff_ordered_descriptors_v1,
     object_handoff_linker_input_paths_v1, object_handoff_sync_fiber_sched_v1,
-    object_handoff_stats_sdn_v1}
+    object_window_begin_v1, object_window_index_descriptor_v1,
+    object_window_read_slice_v1, object_handoff_stats_sdn_v1}
 
 fn _fake_elf(tag: i64, total_len: i64) -> [u8]:
     var out: [u8] = [0x7Fu8, 0x45u8, 0x4Cu8, 0x46u8]
@@ -131,5 +136,148 @@ describe "Deterministic link ordering and Carbon FiberSchedV1 backpressure":
         assert_false(q.spilled_to_storage) # 0 <= low_watermark 100
         val sdn = object_handoff_stats_sdn_v1(q)
         assert_true(sdn.contains("payload_writes_on_hit: 0"))
+
+        dir_remove(tmp, true)
+
+describe "Bounded RO mapped linker window and retired spool cleanup":
+    it "indexes headers and rereads bounded offset slices without full-file reads":
+        # @req REQ-SSPEC-COMPILER
+        val policy = ObjectHandoffPolicyV1(
+            high_watermark_bytes: 4096,
+            low_watermark_bytes: 1024,
+            max_ram_object_bytes: 1024,
+            disk_free_reserve_bytes: 64,
+            provider_accepts_buffers: false,
+            single_unit_emergency_reserve_bytes: 64
+        )
+        val tmp = "build/tmp/object_handoff_spec_mapped_window"
+        dir_remove(tmp, true)
+        assert_true(dir_create_all(tmp))
+        var q = object_handoff_queue_new_v1(policy, "{tmp}/spool", "")
+
+        step("pack a container file with 64-byte prefix, 256-byte ELF member, and 32-byte trailer")
+        val member = _fake_elf(17, 256)
+        var packed: [u8] = []
+        var i = 0
+        while i < 64:
+            packed.push(0xAAu8)
+            i = i + 1
+        i = 0
+        while i < member.len():
+            packed.push(member[i])
+            i = i + 1
+        i = 0
+        while i < 32:
+            packed.push(0x55u8)
+            i = i + 1
+        val archive_path = "{tmp}/packed.a"
+        assert_true(file_write_bytes(archive_path, packed))
+
+        val adm = object_handoff_admit_cached_v1(
+            q, OBJ_INPUT_NATIVE, "x86_64-linux", "member.o", 0, 1,
+            archive_path, 64, 256, sha256_u8_hex(member))
+        assert_true(adm.ok)
+        q = adm.queue
+
+        step("index bounded 64-byte header window and reread [128..192) slice")
+        var win = object_window_begin_v1(64)
+        val idx_res = object_window_index_descriptor_v1(win, adm.descriptor)
+        assert_true(idx_res.is_ok())
+        win = idx_res.unwrap()
+        assert_equal(win.live_window_bytes, 0)
+        assert_equal(win.peak_window_bytes, 64)
+        assert_equal(win.indexed_count, 1)
+        assert_true(win.entries["member.o"].header_magic_ok)
+        assert_equal(win.entries["member.o"].indexed_header_bytes, 64)
+
+        val sl = object_window_read_slice_v1(win, adm.descriptor, 128, 64)
+        assert_true(sl.ok)
+        assert_equal(sl.bytes.len(), 64)
+        var k = 0
+        while k < 64:
+            assert_equal(sl.bytes[k], member[128 + k])
+            k = k + 1
+        win = sl.session
+        assert_equal(win.live_window_bytes, 0)
+        assert_equal(win.reread_count, 1)
+        assert_equal(win.reread_bytes, 64)
+
+        val oob = object_window_read_slice_v1(win, adm.descriptor, 224, 64)
+        assert_false(oob.ok)
+        assert_equal(oob.error, "slice-out-of-bounds")
+
+        val over_cap = object_window_read_slice_v1(win, adm.descriptor, 0, 128)
+        assert_false(over_cap.ok)
+        assert_equal(over_cap.error, "slice-exceeds-window-cap")
+
+        dir_remove(tmp, true)
+
+    it "cleans expired one-build spool files once active_pins hits 0 while preserving CAS and hits":
+        # @req REQ-SSPEC-COMPILER
+        val policy = ObjectHandoffPolicyV1(
+            high_watermark_bytes: 4096,
+            low_watermark_bytes: 1024,
+            max_ram_object_bytes: 1024,
+            disk_free_reserve_bytes: 64,
+            provider_accepts_buffers: false,
+            single_unit_emergency_reserve_bytes: 64
+        )
+        val tmp = "build/tmp/object_handoff_spec_spool_cleanup"
+        dir_remove(tmp, true)
+        assert_true(dir_create_all(tmp))
+
+        step("one-build spool files stay pinned while active_pins > 0 and are deleted at 0")
+        var q_spool = object_handoff_queue_new_v1(policy, "{tmp}/spool", "")
+        val s1 = object_handoff_publish_file_v1(q_spool, OBJ_INPUT_NATIVE, "x86_64-linux", "u1.o", 0, 1, _fake_elf(21, 64), 4096, false)
+        assert_true(s1.ok)
+        q_spool = s1.queue
+        val s2 = object_handoff_publish_file_v1(q_spool, OBJ_INPUT_NATIVE, "x86_64-linux", "u2.o", 1, 1, _fake_elf(22, 64), 4096, false)
+        assert_true(s2.ok)
+        q_spool = s2.queue
+        assert_true(file_exists(s1.descriptor.file_path))
+        assert_true(file_exists(s2.descriptor.file_path))
+
+        q_spool = object_handoff_retire_pin_v1(q_spool, s1.descriptor)
+        assert_equal(q_spool.active_pins, 1)
+        assert_true(file_exists(s1.descriptor.file_path))
+        assert_true(file_exists(s2.descriptor.file_path))
+
+        q_spool = object_handoff_retire_pin_v1(q_spool, s2.descriptor)
+        assert_equal(q_spool.active_pins, 0)
+        assert_false(file_exists(s1.descriptor.file_path))
+        assert_false(file_exists(s2.descriptor.file_path))
+
+        step("CAS blobs and external cache hits are never deleted on pin retirement")
+        assert_true(dir_create_all("{tmp}/ext"))
+        val hit_bytes = _fake_elf(31, 64)
+        val hit_path = "{tmp}/ext/cached_hit.o"
+        assert_true(file_write_bytes(hit_path, hit_bytes))
+
+        var q_cas = object_handoff_queue_new_v1(policy, "{tmp}/spool_cas", "{tmp}/cas")
+        val c1 = object_handoff_publish_file_v1(q_cas, OBJ_INPUT_NATIVE, "x86_64-linux", "cas_u.o", 0, 1, _fake_elf(32, 64), 4096, false)
+        assert_true(c1.ok)
+        q_cas = c1.queue
+        val h1 = object_handoff_admit_cached_v1(q_cas, OBJ_INPUT_NATIVE, "x86_64-linux", "ext_hit.o", 1, 1, hit_path, 0, hit_bytes.len(), sha256_u8_hex(hit_bytes))
+        assert_true(h1.ok)
+        q_cas = h1.queue
+        q_cas = object_handoff_retire_pin_v1(q_cas, c1.descriptor)
+        q_cas = object_handoff_retire_pin_v1(q_cas, h1.descriptor)
+        assert_equal(q_cas.active_pins, 0)
+        assert_true(file_exists(c1.descriptor.file_path))
+        assert_true(file_exists(hit_path))
+
+        step("binary_object_cas_put_file publishes via zero-copy hardlink and spares recent stage dirs")
+        val src_bytes = _fake_elf(41, 96)
+        val src_digest = sha256_u8_hex(src_bytes)
+        val src_path = "{tmp}/ext/link_src.o"
+        assert_true(file_write_bytes(src_path, src_bytes))
+        val shard_dir = "{tmp}/cas_link/objects/sha256/{src_digest.substring(0, 2)}"
+        val active_stage = "{shard_dir}/simple-object-cas-active"
+        assert_true(dir_create_all(active_stage))
+        val put_dig = binary_object_cas_put_file("{tmp}/cas_link", src_path)
+        assert_equal(put_dig, src_digest)
+        assert_true(binary_object_cas_verify("{tmp}/cas_link", src_digest))
+        assert_equal(binary_object_cas_read("{tmp}/cas_link", src_digest, 256) ?? [], src_bytes)
+        assert_true(is_dir(active_stage))
 
         dir_remove(tmp, true)

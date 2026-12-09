@@ -1,0 +1,87 @@
+# Regression: pre-spawn capability/pin refusal in HIR shard pool
+# (Windows core-c-bootstrap ENOTSUP on process_observation_capabilities_v4)
+# must return refused_before_spawn: true, all_stopped: true before entering
+# the spawn loop so auto/default builds fall back to serial in-process HIR,
+# while SIMPLE_HIR_SHARDING=1 stays fail-closed.
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use app.cli.worker_hir_owner_v1.{WorkerHirSharedExecPinV1}
+use app.cli.native_build_main.{LedgerShardRunV1}
+use app.cli.native_build_hir_warmup_outcome.{
+    native_build_hir_refusal_runs_serial_v1,
+    native_build_hir_refusal_blocks_v1,
+    native_build_hir_warmup_outcome_v1,
+    native_build_hir_warmup_go_to_end_outcome_v1,
+    native_build_hir_warmup_admits_mir_v1}
+
+describe "WorkerHirSharedExecPinV1 pre-spawn refusal":
+    it "reports clean pre-spawn refusal when executable is empty and uncertain_launch is false":
+        val pin = WorkerHirSharedExecPinV1(
+            _executable: [],
+            _digest: [],
+            _producer_digest: "",
+            _capability_bits: 0,
+            _reason: "process observation v4 unsupported (ENOTSUP)",
+            _uncertain_launch: false,
+            _closed: false)
+        expect(pin.is_unavailable_v1()).to_equal(true)
+        expect(pin.is_uncertain_launch_v1()).to_equal(false)
+        expect(pin.refusal_reason_v1()).to_equal("process observation v4 unsupported (ENOTSUP)")
+        val pre_spawn_clean = not pin.is_uncertain_launch_v1()
+        val run = LedgerShardRunV1(
+            code: 1,
+            failed_modules: 0,
+            total_claims: 0,
+            blocked_reason: pin.refusal_reason_v1(),
+            all_stopped: pre_spawn_clean,
+            refused_before_spawn: pre_spawn_clean)
+        expect(run.refused_before_spawn).to_equal(true)
+        expect(run.all_stopped).to_equal(true)
+        expect(native_build_hir_refusal_runs_serial_v1(run.code, run.refused_before_spawn, "")).to_equal(true)
+        expect(native_build_hir_refusal_blocks_v1(run.code, run.refused_before_spawn, "1")).to_equal(true)
+        expect(native_build_hir_refusal_runs_serial_v1(run.code, run.refused_before_spawn, "1")).to_equal(false)
+
+    it "withholds pre-spawn refusal when uncertain_launch is true":
+        val pin = WorkerHirSharedExecPinV1(
+            _executable: [],
+            _digest: [],
+            _producer_digest: "",
+            _capability_bits: 0,
+            _reason: "an earlier HIR owner still lacks retirement authority",
+            _uncertain_launch: true,
+            _closed: false)
+        expect(pin.is_unavailable_v1()).to_equal(true)
+        expect(pin.is_uncertain_launch_v1()).to_equal(true)
+        val pre_spawn_clean = not pin.is_uncertain_launch_v1()
+        val run = LedgerShardRunV1(
+            code: 1,
+            failed_modules: 0,
+            total_claims: 0,
+            blocked_reason: pin.refusal_reason_v1(),
+            all_stopped: pre_spawn_clean,
+            refused_before_spawn: pre_spawn_clean)
+        expect(run.refused_before_spawn).to_equal(false)
+        expect(run.all_stopped).to_equal(false)
+        expect(native_build_hir_refusal_runs_serial_v1(run.code, run.refused_before_spawn, "")).to_equal(false)
+        expect(native_build_hir_warmup_outcome_v1(run.code, run.all_stopped)).to_equal("fail")
+
+    it "feeds clean pre-spawn refusal into capsule fallback without admitting MIR shards":
+        val outcome = native_build_hir_warmup_outcome_v1(1, true)
+        expect(outcome).to_equal("fallback")
+        val g2e = native_build_hir_warmup_go_to_end_outcome_v1(outcome, true, 0, true)
+        expect(g2e).to_equal("fallback")
+        expect(native_build_hir_warmup_admits_mir_v1(g2e)).to_equal(false)
+
+    it "opens shared exec pin in run_ledger_shards before the spawn loop":
+        val src = file_read("src/app/cli/native_build_main.spl")
+        val start = src.index_of("fn run_ledger_shards(")
+        val fail_fast_pos = src.index_of("val fail_fast =", start)
+        val spawn_loop_pos = src.index_of("val hir_owner = worker_hir_owner_start_borrowed_v1(", start)
+        val pin_open_pos = src.index_of("worker_hir_shared_exec_pin_open_v1(hir_profiles[0], simple_bin)", start)
+        val unavail_pos = src.index_of("shared_pin.is_unavailable_v1()", start)
+        expect(start > 0).to_equal(true)
+        expect(pin_open_pos > start).to_equal(true)
+        expect(pin_open_pos < fail_fast_pos).to_equal(true)
+        expect(unavail_pos > pin_open_pos).to_equal(true)
+        expect(unavail_pos < fail_fast_pos).to_equal(true)
+        expect(src.index_of("worker_hir_shared_exec_pin_open_v1(", fail_fast_pos) < 0 or src.index_of("worker_hir_shared_exec_pin_open_v1(", fail_fast_pos) > spawn_loop_pos + 500).to_equal(true)

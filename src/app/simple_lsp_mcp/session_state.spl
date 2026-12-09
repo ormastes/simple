@@ -8,14 +8,266 @@
 # /tmp editor-state file. Mutated only through the accessors in this module.
 
 use std.nogc_sync_mut.sffi.transient.{transient_promote}
+use std.scv.compile_snapshot_retention_v1.{
+    scv_compile_snapshot_lease_pin_v1,
+    scv_compile_snapshot_lease_unpin_v1,
+    scv_compile_snapshot_pin_warning_v1
+}
+
+struct LspRevisionActivationV1:
+    document_uri: text
+    cache_root: text
+    active_revision_id: text
+    retired_revision_id: text
+    warning: text
+
+# reason: query lease carries active boolean guard and monotonic lease_id for RevisionImmutable reader scope
+@allow(primitive_api)
+struct LspRevisionQueryLeaseV1:
+    cache_root: text
+    document_uri: text
+    revision_id: text
+    active: bool
+    lease_id: i64 = 0
 
 var _LSP_LAST_FILE: text = ""
 var _LSP_LAST_LINE: i64 = 0
 
+var _LSP_DOC_URIS: [text] = []
+var _LSP_DOC_CACHE_ROOTS: [text] = []
+var _LSP_DOC_REVS: [text] = []
+
+var _LSP_REV_CACHE_ROOTS: [text] = []
+var _LSP_REV_IDS: [text] = []
+var _LSP_REV_QUERY_REFS: [i64] = []
+var _LSP_NEXT_LEASE_ID: i64 = 1
+var _LSP_ACTIVE_LEASE_IDS: [i64] = []
+
+fn _lsp_promote_text(s: text) -> text:
+    if s == "":
+        return ""
+    var copy = "" + s
+    val _ok = transient_promote(copy)
+    copy
+
+fn _lsp_has_active_lease_id(lease_id: i64) -> bool:
+    for lid in _LSP_ACTIVE_LEASE_IDS:
+        if lid == lease_id:
+            return true
+    false
+
+fn _lsp_remove_active_lease_id(lease_id: i64) -> bool:
+    var found = false
+    var remaining: [i64] = []
+    for lid in _LSP_ACTIVE_LEASE_IDS:
+        if lid == lease_id and not found:
+            found = true
+        else:
+            remaining.push(lid)
+    if found:
+        val _p = transient_promote(remaining)
+        _LSP_ACTIVE_LEASE_IDS = remaining
+    found
+
+fn _lsp_find_doc_idx(document_uri: text) -> i64:
+    var i = 0
+    while i < _LSP_DOC_URIS.len():
+        if _LSP_DOC_URIS[i] == document_uri:
+            return i
+        i = i + 1
+    -1
+
+fn _lsp_any_doc_holds_rev(cache_root: text, revision_id: text) -> bool:
+    var i = 0
+    while i < _LSP_DOC_URIS.len():
+        if _LSP_DOC_CACHE_ROOTS[i] == cache_root and _LSP_DOC_REVS[i] == revision_id:
+            return true
+        i = i + 1
+    false
+
+fn _lsp_find_rev_ref_idx(cache_root: text, revision_id: text) -> i64:
+    var i = 0
+    while i < _LSP_REV_IDS.len():
+        if _LSP_REV_CACHE_ROOTS[i] == cache_root and _LSP_REV_IDS[i] == revision_id:
+            return i
+        i = i + 1
+    -1
+
+fn _lsp_rev_refcount(cache_root: text, revision_id: text) -> i64:
+    val idx = _lsp_find_rev_ref_idx(cache_root, revision_id)
+    if idx < 0:
+        return 0
+    _LSP_REV_QUERY_REFS[idx]
+
+fn _lsp_maybe_unpin_retired(cache_root: text, revision_id: text):
+    if cache_root == "" or revision_id == "":
+        return
+    if _lsp_any_doc_holds_rev(cache_root, revision_id):
+        return
+    if _lsp_rev_refcount(cache_root, revision_id) > 0:
+        return
+    scv_compile_snapshot_lease_unpin_v1(cache_root, revision_id)
+
+fn lsp_session_activate_revision_v1(
+    cache_root: text, document_uri: text, revision_id: text
+) -> Result<LspRevisionActivationV1, text>:
+    if cache_root == "" or document_uri == "" or revision_id == "":
+        return Err("lsp session pin: cache_root, document_uri, and revision_id must be non-empty")
+    val doc_idx = _lsp_find_doc_idx(document_uri)
+    val old_rev = if doc_idx >= 0: _LSP_DOC_REVS[doc_idx] else: ""
+    val old_root = if doc_idx >= 0: _LSP_DOC_CACHE_ROOTS[doc_idx] else: ""
+    val p_root = _lsp_promote_text(cache_root)
+    val p_uri = _lsp_promote_text(document_uri)
+    val p_rev = _lsp_promote_text(revision_id)
+    if doc_idx >= 0 and old_root == p_root and old_rev == p_rev:
+        return Ok(LspRevisionActivationV1(
+            document_uri: p_uri,
+            cache_root: p_root,
+            active_revision_id: p_rev,
+            retired_revision_id: "",
+            warning: scv_compile_snapshot_pin_warning_v1(p_root)
+        ))
+    val _pinned = scv_compile_snapshot_lease_pin_v1(p_root, p_rev)?
+    if doc_idx >= 0:
+        _LSP_DOC_CACHE_ROOTS[doc_idx] = p_root
+        _LSP_DOC_REVS[doc_idx] = p_rev
+        if old_rev != "" and (old_rev != p_rev or old_root != p_root):
+            _lsp_maybe_unpin_retired(old_root, old_rev)
+    else:
+        _LSP_DOC_URIS.push(p_uri)
+        _LSP_DOC_CACHE_ROOTS.push(p_root)
+        _LSP_DOC_REVS.push(p_rev)
+    lsp_session_state_promote()
+    Ok(LspRevisionActivationV1(
+        document_uri: p_uri,
+        cache_root: p_root,
+        active_revision_id: p_rev,
+        retired_revision_id: old_rev,
+        warning: scv_compile_snapshot_pin_warning_v1(p_root)
+    ))
+
+fn lsp_session_acquire_query_revision_v1(document_uri: text) -> Result<LspRevisionQueryLeaseV1, text>:
+    val doc_idx = _lsp_find_doc_idx(document_uri)
+    if doc_idx < 0:
+        return Err("lsp session pin: document '{document_uri}' has no active pinned revision")
+    val cache_root = _LSP_DOC_CACHE_ROOTS[doc_idx]
+    val revision_id = _LSP_DOC_REVS[doc_idx]
+    lsp_session_acquire_specific_query_revision_v1(cache_root, document_uri, revision_id)
+
+fn lsp_session_acquire_specific_query_revision_v1(
+    cache_root: text, document_uri: text, revision_id: text
+) -> Result<LspRevisionQueryLeaseV1, text>:
+    if cache_root == "" or document_uri == "" or revision_id == "":
+        return Err("lsp session pin: cache_root, document_uri, and revision_id must be non-empty")
+    val p_root = _lsp_promote_text(cache_root)
+    val p_uri = _lsp_promote_text(document_uri)
+    val p_rev = _lsp_promote_text(revision_id)
+    val _pinned = scv_compile_snapshot_lease_pin_v1(p_root, p_rev)?
+    val ref_idx = _lsp_find_rev_ref_idx(p_root, p_rev)
+    if ref_idx >= 0:
+        _LSP_REV_QUERY_REFS[ref_idx] = _LSP_REV_QUERY_REFS[ref_idx] + 1
+    else:
+        _LSP_REV_CACHE_ROOTS.push(p_root)
+        _LSP_REV_IDS.push(p_rev)
+        _LSP_REV_QUERY_REFS.push(1)
+    val lid = _LSP_NEXT_LEASE_ID
+    _LSP_NEXT_LEASE_ID = lid + 1
+    _LSP_ACTIVE_LEASE_IDS.push(lid)
+    lsp_session_state_promote()
+    Ok(LspRevisionQueryLeaseV1(
+        cache_root: p_root,
+        document_uri: p_uri,
+        revision_id: p_rev,
+        active: true,
+        lease_id: lid
+    ))
+
+fn lsp_session_release_query_revision_v1(lease: LspRevisionQueryLeaseV1) -> bool:
+    if not lease.active or lease.lease_id <= 0:
+        return false
+    if not _lsp_has_active_lease_id(lease.lease_id):
+        return false
+    val _removed = _lsp_remove_active_lease_id(lease.lease_id)
+    val ref_idx = _lsp_find_rev_ref_idx(lease.cache_root, lease.revision_id)
+    if ref_idx < 0:
+        return false
+    val cur = _LSP_REV_QUERY_REFS[ref_idx]
+    if cur <= 1:
+        var next_roots: [text] = []
+        var next_ids: [text] = []
+        var next_refs: [i64] = []
+        var i = 0
+        while i < _LSP_REV_IDS.len():
+            if i != ref_idx:
+                next_roots.push(_LSP_REV_CACHE_ROOTS[i])
+                next_ids.push(_LSP_REV_IDS[i])
+                next_refs.push(_LSP_REV_QUERY_REFS[i])
+            i = i + 1
+        _LSP_REV_CACHE_ROOTS = next_roots
+        _LSP_REV_IDS = next_ids
+        _LSP_REV_QUERY_REFS = next_refs
+        lsp_session_state_promote()
+        _lsp_maybe_unpin_retired(lease.cache_root, lease.revision_id)
+    else:
+        _LSP_REV_QUERY_REFS[ref_idx] = cur - 1
+    true
+
+fn lsp_session_close_document_v1(cache_root: text, document_uri: text) -> bool:
+    val doc_idx = _lsp_find_doc_idx(document_uri)
+    if doc_idx < 0:
+        return false
+    val old_root = _LSP_DOC_CACHE_ROOTS[doc_idx]
+    val old_rev = _LSP_DOC_REVS[doc_idx]
+    if cache_root != "" and old_root != cache_root:
+        return false
+    var next_uris: [text] = []
+    var next_roots: [text] = []
+    var next_revs: [text] = []
+    var i = 0
+    while i < _LSP_DOC_URIS.len():
+        if i != doc_idx:
+            next_uris.push(_LSP_DOC_URIS[i])
+            next_roots.push(_LSP_DOC_CACHE_ROOTS[i])
+            next_revs.push(_LSP_DOC_REVS[i])
+        i = i + 1
+    _LSP_DOC_URIS = next_uris
+    _LSP_DOC_CACHE_ROOTS = next_roots
+    _LSP_DOC_REVS = next_revs
+    lsp_session_state_promote()
+    _lsp_maybe_unpin_retired(old_root, old_rev)
+    true
+
+fn lsp_session_active_revision_v1(document_uri: text) -> text:
+    val doc_idx = _lsp_find_doc_idx(document_uri)
+    if doc_idx < 0:
+        return ""
+    _LSP_DOC_REVS[doc_idx]
+
+fn lsp_session_query_refcount_v1(cache_root: text, revision_id: text) -> i64:
+    _lsp_rev_refcount(cache_root, revision_id)
+
+fn lsp_session_reset_pins_v1():
+    var i = 0
+    while i < _LSP_DOC_URIS.len():
+        scv_compile_snapshot_lease_unpin_v1(_LSP_DOC_CACHE_ROOTS[i], _LSP_DOC_REVS[i])
+        i = i + 1
+    i = 0
+    while i < _LSP_REV_IDS.len():
+        scv_compile_snapshot_lease_unpin_v1(_LSP_REV_CACHE_ROOTS[i], _LSP_REV_IDS[i])
+        i = i + 1
+    _LSP_DOC_URIS = []
+    _LSP_DOC_CACHE_ROOTS = []
+    _LSP_DOC_REVS = []
+    _LSP_REV_CACHE_ROOTS = []
+    _LSP_REV_IDS = []
+    _LSP_REV_QUERY_REFS = []
+    _LSP_ACTIVE_LEASE_IDS = []
+    _LSP_NEXT_LEASE_ID = 1
+
 fn lsp_record_location(file: text, line0: i64):
     if file == "":
         return
-    _LSP_LAST_FILE = file
+    _LSP_LAST_FILE = _lsp_promote_text(file)
     _LSP_LAST_LINE = if line0 >= 0: line0 + 1 else: 0
 
 fn lsp_last_location() -> text:
@@ -38,11 +290,34 @@ fn lsp_resolve_requester(explicit: text) -> (text, text):
         return (last, "last_read")
     ("", "none")
 
+fn _lsp_promote_text_list(src: [text]) -> [text]:
+    var out: [text] = []
+    for item in src:
+        out.push(_lsp_promote_text(item))
+    val _pa = transient_promote(out)
+    out
+
 fn lsp_session_state_promote():
-    val _p = transient_promote(_LSP_LAST_FILE)
+    _LSP_LAST_FILE = _lsp_promote_text(_LSP_LAST_FILE)
+    _LSP_DOC_URIS = _lsp_promote_text_list(_LSP_DOC_URIS)
+    _LSP_DOC_CACHE_ROOTS = _lsp_promote_text_list(_LSP_DOC_CACHE_ROOTS)
+    _LSP_DOC_REVS = _lsp_promote_text_list(_LSP_DOC_REVS)
+    _LSP_REV_CACHE_ROOTS = _lsp_promote_text_list(_LSP_REV_CACHE_ROOTS)
+    _LSP_REV_IDS = _lsp_promote_text_list(_LSP_REV_IDS)
+    val _p6 = transient_promote(_LSP_REV_QUERY_REFS)
+    val _p7 = transient_promote(_LSP_ACTIVE_LEASE_IDS)
 
 export lsp_record_location
 export lsp_last_location
 export lsp_reset_location
 export lsp_resolve_requester
 export lsp_session_state_promote
+export LspRevisionActivationV1, LspRevisionQueryLeaseV1
+export lsp_session_activate_revision_v1
+export lsp_session_acquire_query_revision_v1
+export lsp_session_acquire_specific_query_revision_v1
+export lsp_session_release_query_revision_v1
+export lsp_session_close_document_v1
+export lsp_session_active_revision_v1
+export lsp_session_query_refcount_v1
+export lsp_session_reset_pins_v1

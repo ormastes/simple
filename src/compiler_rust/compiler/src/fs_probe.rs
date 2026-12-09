@@ -45,7 +45,7 @@
 //! name as present where `metadata` would say absent.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -77,9 +77,36 @@ thread_local! {
     /// open maps to `None` too, so it is never retried.
     static DIR_LISTING_CACHE: RefCell<HashMap<PathBuf, Option<HashMap<String, Option<std::fs::FileType>>>>> =
         RefCell::new(HashMap::new());
+    /// Active dependency-recording frames for import resolution caching (#915).
+    /// Each frame collects the parent directories of every path probed while
+    /// it is at the top of the stack (even on `PATH_KIND_CACHE` hits).
+    static PROBED_PARENTS_STACK: RefCell<Vec<HashSet<PathBuf>>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn push_probe_parent_scope() {
+    PROBED_PARENTS_STACK.with(|stack| stack.borrow_mut().push(HashSet::new()));
+}
+
+pub(crate) fn pop_probe_parent_scope() -> HashSet<PathBuf> {
+    PROBED_PARENTS_STACK.with(|stack| stack.borrow_mut().pop().unwrap_or_default())
+}
+
+fn record_probe_parent(path: &Path) {
+    PROBED_PARENTS_STACK.with(|stack| {
+        let mut stack = stack.borrow_mut();
+        let Some(top) = stack.last_mut() else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                top.insert(parent.to_path_buf());
+            }
+        }
+    });
 }
 
 pub(crate) fn path_kind(path: &Path) -> PathKind {
+    record_probe_parent(path);
     STAT_CALLS.fetch_add(1, Ordering::Relaxed);
     if let Some(kind) = PATH_KIND_CACHE.with(|cache| cache.borrow().get(path).copied()) {
         return kind;

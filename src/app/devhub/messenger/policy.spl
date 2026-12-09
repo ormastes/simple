@@ -22,6 +22,7 @@
 # 4 unsupported capability. Denials here are always 3 unless noted.
 
 use app.devhub.messenger.config.{MessengerTarget, MessengerPolicy}
+use std.common.crypto.sha256.{sha256_text}
 
 
 val POLICY_OK = "ok"
@@ -54,9 +55,9 @@ class SendConfirmReceipt:
     """The explicit-confirmation receipt shape (§6.7 delivery contract).
 
     Pure data: confirmation is a USER decision recorded BEFORE any port call.
-    `body_digest` binds the exact body bytes (FNV-1a hex via the schema
-    profile hash discipline) so a replayed or edited body does not match a
-    stale receipt. The port send itself is stubbed CapabilityUnavailable in
+    `body_digest` is a versioned SHA-256 of the exact UTF-8 body bytes;
+    changed body bytes require a new confirmation. The receipt alone does not
+    establish authenticated identity, freshness or single-use admission. The port send itself is stubbed CapabilityUnavailable in
     this lane; the receipt is what the future sender must verify against
     target/room/body digest and re-check policy at dispatch time (§6.7)."""
     receipt_id: text
@@ -123,7 +124,7 @@ fn check_agent_body_access(target: MessengerTarget) -> PermissionVerdict:
 # Send path (gating only — the port send is CapabilityUnavailable this lane)
 # ----------------------------------------------------------------------------
 
-fn check_send(target: MessengerTarget, room: text, confirm: SendConfirmReceipt?) -> PermissionVerdict:
+fn check_send(target: MessengerTarget, room: text, body: text, confirm: SendConfirmReceipt?) -> PermissionVerdict:
     """Full send gate, in §6.7/§12.2 order:
 
       1. a read-only (database) source can NEVER send (type-level, §6.8);
@@ -132,7 +133,8 @@ fn check_send(target: MessengerTarget, room: text, confirm: SendConfirmReceipt?)
       4. policy allow_remote_send must be true;
       5. the room must be in send_room_allowlist (unless the allowlist is 'none'
          — which means NO room may be sent to; an empty allowlist denies);
-      6. an explicit, matching SendConfirmReceipt must be present.
+      6. an explicit, structurally valid SendConfirmReceipt must bind the
+         target, room and current body digest.
 
     Passing this gate only means the request may reach the send PORT; the
     port in this lane answers CapabilityUnavailable('send-not-integrated')."""
@@ -161,10 +163,14 @@ fn check_send(target: MessengerTarget, room: text, confirm: SendConfirmReceipt?)
             POLICY_CONFIRMATION_REQUIRED,
             "sending requires explicit user confirmation (--confirm with a fresh SendConfirmReceipt)")
     val receipt = confirm.?
+    if receipt.receipt_id.trim() == "" or receipt.confirmed_by.trim() == "" or receipt.policy_code != POLICY_OK:
+        return PermissionVerdict.deny(POLICY_CONFIRMATION_REQUIRED, "confirmation receipt identity or policy is invalid")
     if receipt.target != target.name or receipt.room != room:
         return PermissionVerdict.deny(
             POLICY_CONFIRMATION_REQUIRED,
             "confirmation receipt does not match target '{target.name}' room '{room}'")
+    if receipt.body_digest != messenger_body_digest(body):
+        return PermissionVerdict.deny(POLICY_CONFIRMATION_REQUIRED, "confirmation receipt does not match message body")
     PermissionVerdict.permit()
 
 
@@ -209,28 +215,7 @@ pub fn check_source_mutation(target: MessengerTarget, op: text) -> PermissionVer
 # Receipt digest helper (pure; binds a body to a confirmation)
 # ----------------------------------------------------------------------------
 
-fn _xor_nonneg(a: i64, b: i64) -> i64:
-    a + b - 2 * (a & b)
-
-
 fn messenger_body_digest(body: text) -> text:
-    """FNV-1a 32 over the body characters (same discipline as
-    schema_profile._fnv1a32_hex; kept separate to avoid importing a private).
-    Binds an exact body to a SendConfirmReceipt — a replayed or edited body
-    has a different digest and fails the confirmation match."""
-    val FNV_OFFSET: i64 = 2166136261
-    val FNV_PRIME: i64 = 16777619
-    val MASK: i64 = 4294967295
-    var hash: i64 = FNV_OFFSET
-    for ch in body.chars():
-        val c = ch.char_code_at(0) & MASK
-        hash = _xor_nonneg(hash, c) & MASK
-        hash = (hash * FNV_PRIME) & MASK
-    val digits = "0123456789abcdef"
-    var out = ""
-    var shift: i64 = 28
-    while shift >= 0:
-        val nibble = (hash >> shift) & 15
-        out = out + digits[nibble:nibble + 1]
-        shift = shift - 4
-    out
+    """Versioned SHA-256 over exact UTF-8 bytes. Legacy unversioned FNV receipt
+    values cannot authorize a body; obtain a new confirmation."""
+    "sha256:" + sha256_text(body)

@@ -14,14 +14,21 @@ staged codegen batches, and enforces fail-closed RC claim/release semantics.
 """
 use std.spec.step
 use std.spec.{describe, it, assert_equal, assert_true, assert_false}
+use std.io_runtime.{env_get, env_set}
+use compiler.mir.mir_instruction_graph.{MirModule}
 use compiler.driver.driver_build.batch_memory_reclaim_v1.{
     BatchMemoryCountersV1, BatchReclaimPortV1,
-    batch_memory_counters_empty_v1, batch_mir_estimate_bytes_v1,
+    batch_memory_counters_empty_v1, batch_mir_reclaim_enabled_v1,
+    batch_mir_estimate_bytes_v1,
     batch_memory_record_module_live_v1, batch_memory_record_module_retired_v1,
     batch_memory_record_batch_flushed_v1,
     batch_memory_record_object_handoff_v1, batch_memory_release_object_handoff_v1,
     batch_memory_counters_to_sdn_v1,
-    batch_mir_claim_handle_with_v1, batch_mir_reclaim_handle_with_v1}
+    batch_mir_claim_handle_with_v1, batch_mir_reclaim_handle_with_v1,
+    batch_mir_claim_module_v1, batch_mir_reclaim_module_v1}
+use compiler.driver.session.build_session.{
+    BuildSession, SessionEndPort, SessionKept,
+    build_session_inactive, session_kept_begin}
 
 var _claimed_handles: [i64] = []
 var _released_handles: [i64] = []
@@ -102,3 +109,67 @@ describe "Fail-closed batch MIR claim and release":
         assert_false(batch_mir_reclaim_handle_with_v1(2, false, port))
         assert_equal(_released_handles.len(), 1)
         assert_equal(_released_handles[0], 1)
+
+var _session_end_calls: [u32] = []
+
+fn _record_session_end(heap: u32) -> bool:
+    _session_end_calls.push(heap)
+    true
+
+describe "SIMPLE_BATCH_MIR_RECLAIM toggle and auto mode":
+    it "defaults off when unset or 0, enables on 1, and enables on auto only with SIMPLE_BOOTSTRAP_STAGE4=1":
+        # @req REQ-SSPEC-COMPILER
+        val saved_reclaim = env_get("SIMPLE_BATCH_MIR_RECLAIM")
+        val saved_stage4 = env_get("SIMPLE_BOOTSTRAP_STAGE4")
+
+        env_set("SIMPLE_BATCH_MIR_RECLAIM", "")
+        env_set("SIMPLE_BOOTSTRAP_STAGE4", "")
+        assert_false(batch_mir_reclaim_enabled_v1())
+
+        env_set("SIMPLE_BOOTSTRAP_STAGE4", "1")
+        assert_false(batch_mir_reclaim_enabled_v1())
+
+        env_set("SIMPLE_BATCH_MIR_RECLAIM", "0")
+        assert_false(batch_mir_reclaim_enabled_v1())
+
+        env_set("SIMPLE_BATCH_MIR_RECLAIM", "auto")
+        assert_true(batch_mir_reclaim_enabled_v1())
+
+        env_set("SIMPLE_BOOTSTRAP_STAGE4", "0")
+        assert_false(batch_mir_reclaim_enabled_v1())
+
+        env_set("SIMPLE_BATCH_MIR_RECLAIM", "1")
+        assert_true(batch_mir_reclaim_enabled_v1())
+
+        env_set("SIMPLE_BATCH_MIR_RECLAIM", saved_reclaim)
+        env_set("SIMPLE_BOOTSTRAP_STAGE4", saved_stage4)
+
+describe "Empty/already-released module reclaim and BuildSession.end hardening":
+    it "handles empty MirModule reclaim without double-release and keeps BuildSession.end idempotent":
+        # @req REQ-SSPEC-COMPILER
+        val empty_mod = MirModule(
+            name: "empty.mod",
+            functions: {},
+            statics: {},
+            constants: {},
+            types: {}
+        )
+        assert_false(batch_mir_claim_module_v1(empty_mod, false))
+        assert_false(batch_mir_reclaim_module_v1(empty_mod, false))
+        val claimed = batch_mir_claim_module_v1(empty_mod, true)
+        assert_equal(batch_mir_reclaim_module_v1(empty_mod, claimed), claimed)
+        assert_false(batch_mir_reclaim_module_v1(empty_mod, true))
+
+        _session_end_calls = []
+        val port = SessionEndPort(heap_end: _record_session_end)
+        var inactive = build_session_inactive()
+        assert_true(inactive.end(session_kept_begin(inactive)))
+
+        var live = build_session_inactive()
+        live.heap = 11u32
+        val kept = SessionKept(all_ok: true, session_active: true)
+        assert_true(live.end_with(kept, port))
+        assert_false(live.active())
+        assert_true(live.end_with(kept, port))
+        assert_true(live.end(kept))
+        assert_equal(_session_end_calls.len(), 1)

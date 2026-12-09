@@ -54,9 +54,33 @@ describe "atomic svim buffer save":
         expect(dir_list_or_empty(dir).len()).to_equal(1)  # oracle: only note.txt
         dir_remove_all(dir)
 
-    it "refuses to save into a read-only directory and keeps the original byte-identical":
+    it "saves a writable file in a read-only directory in place and says it was not atomic":
         # @req REQ-UAKDOC-014
+        # Owner-approved contract change 2026-12-09: a writable file in a
+        # read-only directory used to refuse; it now saves in place, reported.
         step("Create the original file, then make its directory read-only")
+        val dir = fresh_dir("ro_inplace")
+        val path = dir + "/note.txt"
+        file_write(path, "original\n")
+        var session = SvimSession.new()
+        session.execute_named("set-mode", "insert", 1, "")
+        session.execute_named("insert-text", "REPLACED", 1, "")
+        session.execute_named("set-mode", "normal", 1, "")
+        set_mode(dir, "0555")
+        step("Save the buffer over the original")
+        val saved = session.execute_named("save-as", path, 1, "")
+        set_mode(dir, "0755")
+        # @capture(text): save outcome, bytes on disk and directory listing
+        step("Verify the non-atomic success message, the exact new bytes and no staging file")
+        assert_true(saved.ok)
+        expect(saved.message).to_equal("saved {path} (non-atomic in-place save)")
+        expect(file_read(path)).to_equal("REPLACED")
+        expect(dir_list_or_empty(dir).len()).to_equal(1)  # oracle: only note.txt
+        dir_remove_all(dir)
+
+    it "refuses to save a read-only file in a read-only directory and keeps the original byte-identical":
+        # @req REQ-UAKDOC-014
+        step("Create the original file, then make it and its directory read-only")
         val dir = fresh_dir("ro")
         val path = dir + "/note.txt"
         val original = "keep me exactly\nline two\n"
@@ -65,10 +89,12 @@ describe "atomic svim buffer save":
         session.execute_named("set-mode", "insert", 1, "")
         session.execute_named("insert-text", "REPLACED", 1, "")
         session.execute_named("set-mode", "normal", 1, "")
+        set_mode(path, "0444")
         set_mode(dir, "0555")
         step("Attempt to save the buffer over the original")
         val saved = session.execute_named("save-as", path, 1, "")
         set_mode(dir, "0755")
+        set_mode(path, "0644")
         # @capture(text): save outcome, original bytes and directory listing
         step("Verify the failure message, the untouched original and no staging file")
         assert_false(saved.ok)

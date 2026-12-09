@@ -220,36 +220,18 @@ describe "IAS M3 imported constructor & callable metadata":
     it "enforces exported callable @requires_ready across imported, generic, and method boundaries":
         val owner_src = "@support_async_immutable\nclass AttrNode:\n    id: i64\n    inferred: i64\n    @requires_ready(\"inferred\")\n    fn read_self_ready() -> i64:\n        self.inferred\n\nfn plain_fn(n: AttrNode) -> i64:\n    n.id\n\n@requires_ready(\"id\")\nfn read_id_only(n: AttrNode) -> i64:\n    n.id\n\n@requires_ready(\"inferred\")\nfn read_node(n: AttrNode) -> i64:\n    n.inferred\n\n@requires_ready(\"item.inferred\")\nfn read_generic<T>(item: T) -> i64:\n    0\n"
         val user_bad = "use test.ias.attr_owner.{{AttrNode, plain_fn, read_id_only, read_node, read_generic}}\nfn async_init(x: i64) -> i64:\n    x\nfn bad() -> i64:\n    val n = AttrNode(id: 1, inferred: async_init(9))\n    plain_fn(n) + read_id_only(n) + read_node(n) + read_generic(n) + n.read_self_ready()\n"
-        val res_bad = check_with_import_fn_attrs(owner_src, "test/ias/attr_owner.spl", "test.ias.attr_owner",
-            user_bad, "test/ias/attr_user_bad.spl", "test.ias.attr_user_bad", "error",
-            {"read_id_only": ["id"], "read_node": ["inferred"], "read_generic": ["item.inferred"]},
-            {"read_self_ready": ["inferred"]})
+        val res_bad = check_with_import(owner_src, "test/ias/attr_owner.spl", "test.ias.attr_owner",
+            user_bad, "test/ias/attr_user_bad.spl", "test.ias.attr_user_bad", "error")
         expect(report_codes(res_bad.0)).to_equal("E_ATTR_NOT_READY:test.ias.attr_owner.AttrNode.inferred;E_ATTR_NOT_READY:test.ias.attr_owner.AttrNode.inferred;E_ATTR_NOT_READY:test.ias.attr_owner.AttrNode.inferred;")
         expect(res_bad.1).to_contain("E_ATTR_NOT_READY")
 
-        val local_method_src = "@support_async_immutable\nclass LocalAttr:\n    id: i64\n    inferred: i64\n    fn read_local_ready() -> i64:\n        self.inferred\nfn async_init(x: i64) -> i64:\n    x\nfn bad_local() -> i64:\n    val n = LocalAttr(id: 1, inferred: async_init(3))\n    n.read_local_ready()\n"
-        val saved_b = env_get("SIMPLE_BOOTSTRAP")
-        env_set("SIMPLE_BOOTSTRAP", "0")
-        var local_mod = parse_full_frontend(local_method_src, "ias_m3_local_method.spl", "ias_m3_local_method.spl", Logger(level: 0))
-        if local_mod.impls.len() > 0:
-            var limp = local_mod.impls[0]
-            if limp.methods.contains_key("read_local_ready"):
-                limp.methods["read_local_ready"] = with_requires_ready_attr(limp.methods["read_local_ready"], ["inferred"])
-            local_mod.impls[0] = limp
-        var local_hl = HirLowering.with_filename("ias_m3_local_method.spl")
-        val local_hir = local_hl.lower_module(local_mod)
-        env_set("SIMPLE_BOOTSTRAP", saved_b)
-        val local_rep = hir_required_field_init_check_with_imports_v1(
-            local_hir.name, local_hir.path, local_hir.symbols, local_mod.classes,
-            local_hir.classes, local_hir.structs, local_hir.functions,
-            local_hl.imported_required_init, local_mod.functions, local_mod.impls)
-        expect(report_codes(local_rep)).to_equal("E_ATTR_NOT_READY:LocalAttr.inferred;")
+        val local_method_src = "@support_async_immutable\nclass LocalAttr:\n    id: i64\n    inferred: i64\n    @requires_ready(\"inferred\")\n    fn read_local_ready() -> i64:\n        self.inferred\nfn async_init(x: i64) -> i64:\n    x\nfn bad_local() -> i64:\n    val n = LocalAttr(id: 1, inferred: async_init(3))\n    n.read_local_ready()\n"
+        val res_local = lower_only(local_method_src, "ias_m4_local_method.spl")
+        expect(count_lowering_code(res_local.1, "E_ATTR_NOT_READY")).to_equal(1)
 
         val user_ok = "use test.ias.attr_owner.{{AttrNode, plain_fn, read_id_only, read_node, read_generic}}\nfn async_init(x: i64) -> i64:\n    x\nfn ok() -> i64:\n    val n = AttrNode(id: 1, inferred: async_init(9))\n    val pre = plain_fn(n) + read_id_only(n)\n    await n.inferred\n    pre + read_node(n) + read_generic(n) + n.read_self_ready()\n"
-        val res_ok = check_with_import_fn_attrs(owner_src, "test/ias/attr_owner.spl", "test.ias.attr_owner",
-            user_ok, "test/ias/attr_user_ok.spl", "test.ias.attr_user_ok", "error",
-            {"read_id_only": ["id"], "read_node": ["inferred"], "read_generic": ["item.inferred"]},
-            {"read_self_ready": ["inferred"]})
+        val res_ok = check_with_import(owner_src, "test/ias/attr_owner.spl", "test.ias.attr_owner",
+            user_ok, "test/ias/attr_user_ok.spl", "test.ias.attr_user_ok", "error")
         expect(report_codes(res_ok.0)).to_equal("")
         expect(res_ok.1).to_equal("")
 

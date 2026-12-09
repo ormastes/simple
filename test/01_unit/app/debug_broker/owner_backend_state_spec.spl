@@ -1,0 +1,65 @@
+# @req REQ-SSPEC-APP
+# design: doc/05_design/app/debug_session_broker/design.md section 7/8 ; review P2 (item G)
+# The owner passes the backend by value; a STRUCT backend's own mutable state must survive
+# across requests through the *_b entry points (updated backend returned, lockless).
+use std.spec.{describe, it, expect}
+use std.common.debug.contracts_v1.{DebugWireV1, debug_wire_v1}
+use app.debug_broker.ids.{QualifiedSessionId}
+use app.debug_broker.state.{SessionRecordV1, record_new}
+use app.debug_broker.protocol_v1.{BrokerRequestV1, BrokerStatusV1, broker_request_v1}
+use app.debug_broker.backend.{SessionObservationV1, BrokerBackendV1, observation_v1}
+use app.debug_broker.owner.{BrokerOwnerV1, owner_start, owner_handle_b, owner_run_b}
+
+struct CountingBackendV1:
+    launches: i64
+    observes: i64
+
+fn rec_for(id: QualifiedSessionId, cursor: i64) -> SessionRecordV1:
+    val r = record_new(id, "counting", 1)
+    SessionRecordV1(id: r.id, backend: r.backend, target: r.target, session: r.session,
+        stop_generation: 0, output_cursor: cursor, last_observed_at: 2, core: "", exit_code: -1)
+
+impl BrokerBackendV1 for CountingBackendV1:
+    me fn launch(spec: {text: text}, id: QualifiedSessionId) -> Result<SessionObservationV1, text>:
+        self.launches = self.launches + 1
+        Ok(observation_v1(rec_for(id, 0), 1, "launched"))
+    me fn observe(id: QualifiedSessionId, core: text) -> Result<SessionObservationV1, text>:
+        self.observes = self.observes + 1
+        Ok(observation_v1(rec_for(id, self.observes), 3, "observed"))
+    me fn resume(id: QualifiedSessionId, core: text, step: bool) -> Result<SessionObservationV1, text>:
+        Ok(observation_v1(rec_for(id, 0), 4, "resumed"))
+    me fn close(id: QualifiedSessionId, core: text) -> Result<SessionObservationV1, text>:
+        Ok(observation_v1(rec_for(id, 0), 5, "closed"))
+    me fn detach(id: QualifiedSessionId, core: text) -> Result<SessionObservationV1, text>:
+        Ok(observation_v1(rec_for(id, 0), 5, "detached"))
+
+fn wire(id: text) -> DebugWireV1:
+    debug_wire_v1(id, "host/d1", "control", "debug", "x", "text", "")
+
+fn req(id: text, op: text, sid: text, inc: i64) -> BrokerRequestV1:
+    broker_request_v1(id, op, "host", sid, inc, "", 0, 0, 5000, wire(id))
+
+describe "debug broker owner keeps struct backend state":
+    it "carries the updated backend across requests in one run":
+        val b = CountingBackendV1(launches: 0, observes: 0)
+        val o = owner_start("host", 0, 0, [], 1, 64, 3)
+        val run = owner_run_b(o, b, [req("r1", "launch", "", 0), req("r2", "launch", "", 0), req("r3", "observe", "d1", 1)], 10)
+        expect(run.backend.launches).to_equal(2)
+        expect(run.backend.observes).to_equal(1)
+
+    it "carries the updated backend across separate owner_handle_b calls":
+        val b0 = CountingBackendV1(launches: 0, observes: 0)
+        val o0 = owner_start("host", 0, 0, [], 1, 64, 3)
+        val s1 = owner_handle_b(o0, b0, req("r1", "launch", "", 0), 10)
+        val s2 = owner_handle_b(s1.owner, s1.backend, req("r2", "observe", "d1", 1), 11)
+        val s3 = owner_handle_b(s2.owner, s2.backend, req("r3", "observe", "d1", 1), 12)
+        expect(s3.backend.launches).to_equal(1)
+        expect(s3.backend.observes).to_equal(2)
+        expect(s3.reply.status == BrokerStatusV1.Ok).to_equal(true)
+
+    it "does not run the backend again for a replayed request id":
+        val b0 = CountingBackendV1(launches: 0, observes: 0)
+        val o0 = owner_start("host", 0, 0, [], 1, 64, 3)
+        val s1 = owner_handle_b(o0, b0, req("r1", "launch", "", 0), 10)
+        val s2 = owner_handle_b(s1.owner, s1.backend, req("r1", "launch", "", 0), 11)
+        expect(s2.backend.launches).to_equal(1)

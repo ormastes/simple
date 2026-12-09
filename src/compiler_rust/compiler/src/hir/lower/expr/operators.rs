@@ -36,6 +36,80 @@ impl Lowerer {
         )
     }
 
+    /// The `Function` type of a function value, if `e` is statically one: a
+    /// lambda (typed `fn(params) -> body` since todo 1110), a local, slot or
+    /// arm holding one, a composition block, a named function, a fn-typed
+    /// param or local.
+    pub(crate) fn function_value_type(&mut self, e: &HirExpr, _ctx: &FunctionContext) -> Option<TypeId> {
+        matches!(self.module.types.get(e.ty), Some(HirType::Function { .. })).then_some(e.ty)
+    }
+
+    fn is_function_valued(&mut self, e: &HirExpr, ctx: &FunctionContext) -> bool {
+        self.function_value_type(e, ctx).is_some()
+    }
+
+    /// `f >> g` → `{ val $f = f; val $g = g; \x: $g($f(x)) }`. Both operands
+    /// are evaluated once, left to right, when the composition is built (as
+    /// the interpreter does), and held in fresh temps so the closure never
+    /// captures a user local that is written later (`f = f >> g`).
+    fn lower_compose(&mut self, left: HirExpr, right: HirExpr, ctx: &mut FunctionContext) -> LowerResult<HirExpr> {
+        let n = ctx.locals.len();
+        // A composition written into a function-typed slot (`f = a >> b`,
+        // `val f: fn(i64) -> i64 = a >> b`) takes the slot's parameter type,
+        // as a lambda does (todo 1110): the slot keeps ONE signature, and the
+        // argument is handed on to `a` through `a`'s own declared boundary.
+        let expected_params: Option<Vec<TypeId>> = match self.expected_target_type.and_then(|t| self.module.types.get(t)) {
+            Some(HirType::Function { params, .. }) if params.len() == 1 => Some(params.clone()),
+            _ => None,
+        };
+        let left_fn_ty = self.function_value_type(&left, ctx);
+        let right_fn_ty = self.function_value_type(&right, ctx);
+        let mut stmts = Vec::with_capacity(3);
+        // A temp holding a function value is typed with its `fn(..)` type, so
+        // the calls in the closure body go through a DECLARED signature (an
+        // undeclared `ANY` boundary is refused by the JIT closure ABI).
+        let mut bind = |name: String, value: HirExpr, fn_ty: Option<TypeId>, ctx: &mut FunctionContext| {
+            let ty = fn_ty.unwrap_or(value.ty);
+            let idx = ctx.add_local(name, ty, ast::Mutability::Immutable);
+            stmts.push(HirStmt::Let {
+                local_index: idx,
+                ty,
+                value: Some(value),
+            });
+        };
+        let f_name = format!("$compose_f{n}");
+        let g_name = format!("$compose_g{n}");
+        let x_name = format!("$compose_x{n}");
+        bind(f_name.clone(), left, left_fn_ty, ctx);
+        bind(g_name.clone(), right, right_fn_ty, ctx);
+
+        let call = |callee: &str, arg: Expr| Expr::Call {
+            callee: Box::new(Expr::Identifier(callee.to_string())),
+            args: vec![ast::Argument::new(None, arg)],
+        };
+        let body = call(&g_name, call(&f_name, Expr::Identifier(x_name.clone())));
+        let params = [ast::LambdaParam { name: x_name, ty: None }];
+        // Otherwise the composed closure takes what `f` takes, when known.
+        let param_types: Vec<TypeId> = match (expected_params, left_fn_ty.and_then(|t| self.module.types.get(t))) {
+            (Some(params), _) => params,
+            (None, Some(HirType::Function { params, .. })) if params.len() == 1 => params.clone(),
+            _ => Vec::new(),
+        };
+        let lambda = if param_types.is_empty() {
+            self.lower_lambda(&params, &body, false, ctx)?
+        } else {
+            self.lower_lambda_with_param_types(&params, &body, false, ctx, &param_types)?
+        };
+        // The composition is typed `fn(..)` for the same reason: a call
+        // through the composed value is a declared boundary.
+        let ty = lambda.ty;
+        stmts.push(HirStmt::Expr(lambda));
+        Ok(HirExpr {
+            kind: HirExprKind::Block(stmts),
+            ty,
+        })
+    }
+
     pub(super) fn lower_binary(
         &mut self,
         op: &ast::BinOp,
@@ -46,6 +120,15 @@ impl Lowerer {
         self.check_unit_binary(op, left, right, ctx)?;
         let left_hir = Box::new(self.lower_expr(left, ctx)?);
         let right_hir = Box::new(self.lower_expr(right, ctx)?);
+        // `>>` is function composition when an operand is a function value
+        // (`f >> g` = `\x: g(f(x))`, the interpreter's rule); the parser
+        // always emits ShiftRight, so this is the one place the two meanings
+        // are told apart. Integer `>>` never reaches the desugar.
+        if matches!(op, ast::BinOp::ShiftRight | ast::BinOp::Compose)
+            && (self.is_function_valued(&left_hir, ctx) || self.is_function_valued(&right_hir, ctx))
+        {
+            return self.lower_compose(*left_hir, *right_hir, ctx);
+        }
         self.reject_uninferred_operands(op, &left_hir, &right_hir, ctx)?;
 
         // Arithmetic / bitwise / ordered comparison on an UNNARROWED optional
@@ -238,6 +321,13 @@ impl Lowerer {
             // it decoded the raw 0/1 as a heap handle ("nil"/"0"). Branching
             // still worked, which is why this hid behind `if x not in y`.
             ast::BinOp::And | ast::BinOp::Or | ast::BinOp::Is | ast::BinOp::In | ast::BinOp::NotIn => TypeId::BOOL,
+            // `x |> f` is `f(x)`: its type is f's result, not the operand's
+            // (`3 |> mk` where `mk` returns a closure is function-typed, so a
+            // local bound to it stays callable -- todo 1110).
+            ast::BinOp::PipeForward => match self.module.types.get(right_hir.ty) {
+                Some(HirType::Function { ret, .. }) => *ret,
+                _ => left_hir.ty,
+            },
             // `u8 << n` / `u16 << n` promote to a 64-bit int (as the
             // interpreter does); typing it as the narrow LHS truncated `b0 << 8` to 0.
             ast::BinOp::ShiftLeft if matches!(left_hir.ty, TypeId::U8 | TypeId::U16) => TypeId::I64,

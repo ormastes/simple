@@ -304,3 +304,16 @@ the closure imports its module (PR #15249 pulled four old `tracker.finish()`
 calls into stage2 that way). The pure-Simple compiler has no such rejection.
 Specs: `hir/lower/tests/imported_default_metadata_tests.rs`. Bug:
 `doc/08_tracking/bug/seed_imported_method_const_default_rejected_2026-12-07.md`.
+
+## 2026-12-09 - literal `val` and narrow-int `const` defaults are call-site constants (seed HIR)
+`const_literal_census` (`module_lowering/flatten_global_owner.rs`) fed only
+`Node::Const` and accepted a plain integer only under `i64`/`int`, so
+`address_space_budget: u64 = FILE_VIEW_DEFAULT_ADDRESS_SPACE_BUDGET_V1` (a
+`val ...: u64 = 268435456`) failed with "not a call-site constant". An
+immutable plain-identifier `val` bound to a scalar literal is now recorded like
+a `const`, and an in-range integer under `i8..i32`/`u8..u64` is inlined as the
+typed literal (`268435456u64`). `var`, out-of-range, negative-unsigned and
+`f64 = 1` stay rejected. Same `--entry-closure` trap as the 2026-12-07 entry: six
+`src/app/build/scheduler/` calls were hidden until something imported them.
+Specs: `hir/lower/tests/const_default_callsite_tests.rs`. Bug:
+`doc/08_tracking/bug/seed_typed_val_default_not_callsite_constant_2026-12-09.md`.

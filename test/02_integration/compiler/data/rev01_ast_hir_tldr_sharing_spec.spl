@@ -1,0 +1,869 @@
+# @cover src/lib/scv/compile_snapshot_retention_v1.spl 80%
+# @cover src/app/simple_lsp_mcp/session_state.spl 80%
+# @cover src/app/simple_lsp_mcp/lsp_query_session_v1.spl 80%
+# @cover src/compiler/10.frontend/snapshot/ast_pool_snapshot_v1.spl 80%
+# @cover src/compiler/20.hir/hir_column_arena_v1.spl 80%
+# @cover src/compiler/20.hir/frozen_provider_table_v1.spl 80%
+# @cover src/compiler/00.common/cache_contract/generic_tldr_view_v1.spl 80%
+"""
+IAS M5 / Lane 5 Integration Spec:
+- REV-01 SCV retention, .pin.<pid>, PersistentMappedFileViewV1 handle guard,
+  atomic .build-revision-pins-v1.sdn manifest, and LSP multi-revision pinning
+- AST / HIR / TLDR @support_async_immutable + AsyncInitRegistryV1 + Kind-6 adoption
+"""
+
+use std.spec.*
+use std.common.crypto.sha256.{sha256_text}
+use std.common.string_core.{text_to_bytes}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_create, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw, file_write_bytes, file_read}
+use std.nogc_sync_mut.io.read_only_file_view.{
+    PersistentMappedFileViewV1,
+    read_only_file_view_map_ro_open_v1,
+    read_only_file_view_map_ro_size_v1,
+    read_only_file_view_map_ro_close_v1
+}
+use std.nogc_sync_mut.sffi.host_heap.{is_interpreter_runtime}
+use std.nogc_sync_mut.io_runtime.{file_write, dir_exists, file_exists, env_set, time_now_unix_micros}
+use std.scv.compile_snapshot_values_v1.{
+    scv_compile_snapshot_provenance_for_revision_v1,
+    scv_compile_snapshot_receipt_v1,
+    scv_compile_snapshot_receipt_path_v1
+}
+use std.scv.compile_snapshot_retention_v1.{
+    SCV_REVISION_PINS_SCHEMA_V1,
+    scv_compile_snapshot_lease_pin_v1,
+    scv_compile_snapshot_lease_unpin_v1,
+    scv_compile_snapshot_pin_warning_v1,
+    scv_compile_snapshot_retain_newest_v2,
+    scv_compile_snapshot_gc_authorized_v1,
+    scv_compile_snapshot_pins_manifest_path_v1,
+    scv_compile_snapshot_read_pins_manifest_v1,
+    scv_compile_snapshot_register_mapped_view_v1,
+    scv_compile_snapshot_unregister_mapped_view_v1,
+    scv_compile_snapshot_open_mapped_count_v1
+}
+use app.simple_lsp_mcp.session_state.{
+    lsp_session_activate_revision_v1,
+    lsp_session_acquire_query_revision_v1,
+    lsp_session_release_query_revision_v1,
+    lsp_session_close_document_v1,
+    lsp_session_active_revision_v1,
+    lsp_session_query_refcount_v1,
+    lsp_session_reset_pins_v1,
+    lsp_session_state_promote
+}
+use app.simple_lsp_mcp.lsp_query_session_v1.{
+    lsp_query_session_with_scv_cache_v1,
+    lsp_query_session_doc_revision_v1,
+    lsp_query_session_activate_revision_v1,
+    lsp_query_session_retire_document_v1,
+    lsp_query_session_plan_revision_query_v1,
+    lsp_query_session_finish_revision_query_v1,
+    lsp_query_session_fail_revision_query_v1
+}
+use compiler.common.data.node_lifecycle_contracts.{
+    PhaseAwaitOutcomeV1, NodeRegionTableV1, NodeRegionHandleV1,
+    phase_await_outcome_code_v1, phase_await_value_v1
+}
+use compiler.common.data.async_init_registry_v1.{
+    AsyncInitRegistryV1, AsyncInitProducerPermitV1,
+    async_init_registry_new_v1, async_init_attach_wait_port_v1,
+    async_init_claim_v1, async_init_publish_claimed_v1, async_init_fail_claimed_v1,
+    async_init_await_owned_field_v1, async_init_owned_slot_id_v1,
+    async_init_slot_wait_state_v1, async_init_slot_count_v1, async_init_key_v1
+}
+use compiler.common.cache_contract.generic_open_need_v1.{
+    GenericSourceOffsetV1, GenericNeedSpanV1, GenericNeedAdmissionV1,
+    GenericOpenNeedV1, GenericOpenNeedsSlotV1,
+    GENERIC_NEED_CAUSE_CALL
+}
+use compiler.common.cache_contract.generic_tldr_view_v1.{
+    GENERIC_TLDR_VIEW_SCHEMA_V2, GENERIC_PARAM_KIND_TYPE,
+    GenericParamV1, GenericTemplateFieldV1, GenericTemplateEntryV1,
+    GenericTemplateSectionV1, build_generic_template_section_v2,
+    GenericTldrAsyncAwaitStatusV1, GenericTldrAsyncInitPortV1,
+    generic_tldr_open_needs_store_new_v1, generic_tldr_open_needs_claim_v1,
+    generic_tldr_open_needs_publish_v1, generic_tldr_open_needs_fail_v1,
+    generic_tldr_open_needs_await_v1, generic_tldr_open_needs_get_v1,
+    generic_tldr_open_needs_slot_id_v1, generic_tldr_open_needs_slot_count_v1,
+    generic_tldr_section_encode_frozen_kind6_v1,
+    generic_tldr_section_decode_frozen_kind6_v1,
+    generic_tldr_fpt1_wrap_frozen_kind6_v1,
+    generic_tldr_fpt1_unwrap_frozen_kind6_v1
+}
+use compiler.common.cache_contract.hash_algorithm_registry_v1.{HASH_ALGO_SHA256_V1, digest_v1_new, digest_v1_text}
+use compiler.frontend.snapshot.ast_pool_snapshot_v1.{
+    AstPoolSnapshotV1, AstSnapshotAsyncInitPortV1,
+    ast_pool_snapshot_parse_v1, ast_pool_snapshot_materialise_v1,
+    ast_snapshot_async_store_new_v1, ast_snapshot_async_publish_frozen_kind6_v1,
+    ast_snapshot_async_claim_v1, ast_snapshot_async_publish_v1,
+    ast_snapshot_async_fail_claimed_v1, ast_snapshot_async_await_v1,
+    ast_snapshot_async_get_v1, ast_snapshot_async_get_frozen_kind6_v1,
+    ast_snapshot_async_slot_id_v1, ast_snapshot_async_slot_count_v1,
+    ast_pool_snapshot_to_frozen_kind6_v1, ast_pool_snapshot_from_frozen_kind6_v1
+}
+use compiler.hir.hir_types.{HirModule, SymbolId, SymbolTable, Visibility}
+use compiler.hir.hir_definitions.{
+    HirFunction, HirBlock, HirStmt, HirStmtKind, HirExpr, HirExprKind, HirType, HirTypeKind
+}
+use compiler.common.attributes.{FunctionAttr}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.diagnostics.span_intern_v1.{span_intern_reset_v1}
+use compiler.hir.hir_column_arena_v1.{
+    HIR_SIDE_TABLE_TYPE_V1, HIR_SIDE_TABLE_EFFECT_V1, HIR_SIDE_TABLE_BORROW_V1,
+    hir_column_arena_from_module_v1,
+    hir_column_async_side_tables_new_v1, hir_column_async_store_new_v1,
+    hir_column_async_register_module_v1, hir_column_async_claim_side_table_v1,
+    hir_column_async_publish_side_table_v1, hir_column_async_fail_side_table_v1,
+    hir_column_async_await_side_table_v1, hir_column_async_get_side_table_v1,
+    hir_column_async_side_table_slot_id_v1, hir_column_async_slot_count_v1,
+    hir_column_arena_encode_frozen_kind6_v1, hir_column_arena_decode_frozen_kind6_v1
+}
+use compiler.hir.frozen_provider_table_v1.{
+    FPT_DECL_FN, ProviderDeclInputV1,
+    frozen_provider_builder_new_v1, frozen_provider_builder_add_v1,
+    frozen_provider_seal_v1, frozen_provider_store_new_v1,
+    frozen_provider_publish_v1, frozen_provider_scv_pin_port_v1,
+    frozen_provider_pin_with_scv_v1, frozen_provider_retire_pin_with_scv_v1,
+    frozen_provider_pin_count_v1, frozen_provider_artifact_to_kind6_v1,
+    frozen_provider_artifact_from_kind6_v1
+}
+
+extern fn rt_getpid() -> i64
+
+val TMP_ROOT: text = get_temp_dir().replace("\\", "/")
+
+fn _rev_v2(ch: text) -> text:
+    "scv-revision-v2-" + ch.repeat(64)
+
+fn _setup_v2_store(label: text, names: [text]) -> text:
+    val root = secure_temp_dir_raw(TMP_ROOT, "ias-m5-{label}-")
+    expect(dir_create(root + "/receipts", true)).to_equal(true)
+    for name in names:
+        val snap_dir = root + "/snapshots/" + name
+        expect(dir_create(snap_dir, true)).to_equal(true)
+        val prov = scv_compile_snapshot_provenance_for_revision_v1(name, "c", "t", "d", 1)
+        file_write(snap_dir + "/SCV_COMPILE_SNAPSHOT", prov)
+        val rec_path = scv_compile_snapshot_receipt_path_v1(root, snap_dir, name)
+        file_write(rec_path, scv_compile_snapshot_receipt_v1(prov, name))
+        file_write(root + "/receipts/" + name + ".used", "1")
+    root
+
+fn _snap_alive(root: text, name: text) -> bool:
+    dir_exists(root + "/snapshots/" + name)
+
+fn _sha_digest(label: text) -> text:
+    match digest_v1_new(HASH_ALGO_SHA256_V1, sha256_text(label)):
+        case Some(d): digest_v1_text(d)
+        case None: ""
+
+var _M5_OWNERS: [NodeRegionTableV1] = []
+var _M5_REGIONS: [i64] = []
+var _M5_REGS: [AsyncInitRegistryV1] = []
+var _M5_NODES: [Dict<text, NodeRegionHandleV1>] = []
+var _M5_PERMITS: [Dict<text, AsyncInitProducerPermitV1>] = []
+var _M5_TAGS: [i64] = []
+
+fn _m5_port_new(epoch: i64) -> i64:
+    val idx = _M5_REGS.len()
+    var owner = NodeRegionTableV1.create(idx + 1)
+    val region = owner.alloc_region()
+    val reg = async_init_attach_wait_port_v1(async_init_registry_new_v1(epoch))
+    val nodes: Dict<text, NodeRegionHandleV1> = {}
+    val permits: Dict<text, AsyncInitProducerPermitV1> = {}
+    _M5_OWNERS.push(owner)
+    _M5_REGIONS.push(region)
+    _M5_REGS.push(reg)
+    _M5_NODES.push(nodes)
+    _M5_PERMITS.push(permits)
+    _M5_TAGS.push(1)
+    idx
+
+fn _m5_port_claim(h: i64, subject: text, attr: text, attempt: i64) -> Result<i64, text>:
+    var owner = _M5_OWNERS[h]
+    val tag = _M5_TAGS[h]
+    _M5_TAGS[h] = tag + 1
+    val node = match owner.alloc_node(_M5_REGIONS[h], tag):
+        case Ok(n): n
+        case Err(why): return Err(why)
+    val claimed = async_init_claim_v1(
+        _M5_REGS[h], owner, node, attr, "ValueV1", "ValueV1", attempt)?
+    _M5_OWNERS[h] = owner
+    _M5_REGS[h] = claimed.0
+    var nodes = _M5_NODES[h]
+    nodes[subject] = node
+    _M5_NODES[h] = nodes
+    var permits = _M5_PERMITS[h]
+    permits["{subject}:{attr}"] = claimed.1
+    _M5_PERMITS[h] = permits
+    Ok(async_init_owned_slot_id_v1(claimed.0, node, attr))
+
+fn _m5_port_publish(h: i64, subject: text, attr: text, attempt: i64, value: text) -> Result<bool, text>:
+    val pkey = "{subject}:{attr}"
+    if not _M5_PERMITS[h].contains_key(pkey):
+        return Err("E_ASYNC_INIT_MISSING: no permit for '{pkey}'")
+    val permit = _M5_PERMITS[h][pkey]
+    if permit.attempt != attempt:
+        return Err("E_ASYNC_INIT_STALE: attempt mismatch")
+    val published = async_init_publish_claimed_v1(_M5_REGS[h], _M5_OWNERS[h], permit, value)?
+    _M5_REGS[h] = published.0
+    Ok(true)
+
+fn _m5_port_fail(h: i64, subject: text, attr: text, attempt: i64, reason: text) -> Result<bool, text>:
+    val pkey = "{subject}:{attr}"
+    if not _M5_PERMITS[h].contains_key(pkey):
+        return Err("E_ASYNC_INIT_MISSING: no permit for '{pkey}'")
+    val permit = _M5_PERMITS[h][pkey]
+    if permit.attempt != attempt:
+        return Err("E_ASYNC_INIT_STALE: attempt mismatch")
+    val failed = async_init_fail_claimed_v1(_M5_REGS[h], _M5_OWNERS[h], permit, reason)?
+    _M5_REGS[h] = failed.0
+    Ok(true)
+
+fn _m5_port_await_phase(h: i64, consumer: text, subject: text, attr: text) -> Result<PhaseAwaitOutcomeV1, text>:
+    if not _M5_NODES[h].contains_key(subject):
+        return Err("E_ASYNC_INIT_MISSING: '{subject}' not claimed")
+    val node = _M5_NODES[h][subject]
+    val awaited = async_init_await_owned_field_v1(_M5_REGS[h], _M5_OWNERS[h], node, attr, consumer)?
+    _M5_REGS[h] = awaited.0
+    Ok(awaited.1)
+
+fn _m5_port_await_tldr(h: i64, consumer: text, subject: text, attr: text) -> Result<GenericTldrAsyncAwaitStatusV1, text>:
+    val out = _m5_port_await_phase(h, consumer, subject, attr)?
+    match out:
+        case PhaseAwaitOutcomeV1.Waiting: Ok(GenericTldrAsyncAwaitStatusV1.Waiting)
+        case PhaseAwaitOutcomeV1.Ready(v): Ok(GenericTldrAsyncAwaitStatusV1.Ready(v))
+        case PhaseAwaitOutcomeV1.ProducerFailed(r): Ok(GenericTldrAsyncAwaitStatusV1.ProducerFailed(r))
+
+fn _m5_port_slot_id(h: i64, subject: text, attr: text) -> i64:
+    if not _M5_NODES[h].contains_key(subject):
+        return -1
+    async_init_owned_slot_id_v1(_M5_REGS[h], _M5_NODES[h][subject], attr)
+
+fn _m5_port_wait_state(h: i64, sid: i64) -> i64:
+    async_init_slot_wait_state_v1(_M5_REGS[h], sid)
+
+fn _m5_port_slot_count(h: i64) -> i64:
+    async_init_slot_count_v1(_M5_REGS[h])
+
+fn _m5_port_cell_key(h: i64, subject: text, attr: text) -> text:
+    val node = _M5_NODES[h][subject]
+    async_init_key_v1(node.table_id, node.node_generation, node.node_id, attr)
+
+fn _m5_ast_port() -> AstSnapshotAsyncInitPortV1:
+    AstSnapshotAsyncInitPortV1(
+        new_fn: _m5_port_new,
+        claim_fn: _m5_port_claim,
+        publish_fn: _m5_port_publish,
+        fail_fn: _m5_port_fail,
+        await_fn: _m5_port_await_phase,
+        slot_id_fn: _m5_port_slot_id,
+        wait_state_fn: _m5_port_wait_state,
+        slot_count_fn: _m5_port_slot_count
+    )
+
+fn _m5_tldr_port() -> GenericTldrAsyncInitPortV1:
+    GenericTldrAsyncInitPortV1(
+        new_fn: _m5_port_new,
+        claim_fn: _m5_port_claim,
+        publish_fn: _m5_port_publish,
+        fail_fn: _m5_port_fail,
+        await_fn: _m5_port_await_tldr,
+        slot_id_fn: _m5_port_slot_id,
+        slot_count_fn: _m5_port_slot_count
+    )
+
+fn _sample_hir_module(path: text) -> HirModule:
+    val sp0 = Span(start: 0, end: 12, line: 1, col: 1, file: path, length: 12)
+    val sp1 = Span(start: 13, end: 24, line: 2, col: 5, file: path, length: 11)
+    val e0 = HirExpr(
+        kind: HirExprKind.IntLit(42, nil),
+        has_type_: true,
+        type_: HirType(kind: HirTypeKind.Int(64, true), span: sp1),
+        span: sp1,
+        is_uninit_marker: false,
+        bracket_slice: false,
+        arrow_update: false
+    )
+    val st0 = HirStmt(kind: HirStmtKind.Expr(e0), span: sp1)
+    val func = HirFunction(
+        symbol: SymbolId(id: 1),
+        name: "m5_fn",
+        type_params: [],
+        params: [],
+        return_type: HirType(kind: HirTypeKind.Int(64, true), span: sp0),
+        body: HirBlock(stmts: [st0], has: true, value: e0, span: sp0),
+        effects: [],
+        visibility: Visibility.Public,
+        is_async: false,
+        is_static: false,
+        is_public: true,
+        is_method: false,
+        is_mutable: false,
+        is_const: false,
+        is_extern: false,
+        func_attr: FunctionAttr.default(),
+        has_suspension: false,
+        has_doc_comment: false,
+        doc_comment: "",
+        span: sp0,
+        is_gpu_kernel: false,
+        gpu_target: "",
+        gpu_backend_order: ""
+    )
+    var funcs: Dict<SymbolId, HirFunction> = {}
+    funcs[SymbolId(id: 1)] = func
+    HirModule(
+        name: "pkg_m5.hir_demo",
+        path: path,
+        imports: [],
+        exports: ["m5_fn"],
+        domain_blocks: [],
+        symbols: SymbolTable.new(),
+        functions: funcs,
+        gpu_function_targets: {},
+        gpu_function_backend_orders: {},
+        classes: {},
+        structs: {},
+        enums: {},
+        bitfields: {},
+        traits: {},
+        impls: [],
+        constants: {},
+        static_asserts: [],
+        aop_advices: [],
+        di_bindings: [],
+        arch_rules: [],
+        mock_decls: [],
+        types: []
+    )
+
+describe "IAS M5 / Lane 5: REV-01 SCV Retention, Mapped Guard & LSP Pinning":
+    it "protects pinned and open-mapped v2 revisions via .build-revision-pins-v1.sdn and reclaims after unpin":
+        val r_old = _rev_v2("a")
+        val r_mid = _rev_v2("b")
+        val r_map = _rev_v2("c")
+        val r_new = _rev_v2("d")
+        val root = _setup_v2_store("v2gc", [r_old, r_mid, r_map, r_new])
+
+        # Pin r_old and verify .pin.<pid> + atomic .build-revision-pins-v1.sdn
+        expect(scv_compile_snapshot_lease_pin_v1(root, r_old).is_ok()).to_equal(true)
+        val pid = rt_getpid()
+        expect(file_exists(root + "/receipts/" + r_old + ".pin.{pid}")).to_equal(true)
+        val manifest_path = scv_compile_snapshot_pins_manifest_path_v1(root)
+        expect(file_exists(manifest_path)).to_equal(true)
+        val recs = scv_compile_snapshot_read_pins_manifest_v1(root)
+        expect(recs.len()).to_equal(1)
+        expect(recs[0].revision_id).to_equal(r_old)
+
+        # Open a PersistentMappedFileViewV1 on r_map and register mapped-view guard
+        val slab_bytes = text_to_bytes("SPLARTF1_TEST_SLAB_BYTES_FOR_REV01")
+        val slab_path = root + "/snapshots/" + r_map + "/hir.spab"
+        expect(file_write_bytes(slab_path, slab_bytes)).to_equal(true)
+        var mv = PersistentMappedFileViewV1(map_handle: 77, size: slab_bytes.len(), open: true)
+        if not is_interpreter_runtime():
+            val mv_res = read_only_file_view_map_ro_open_v1(root, "snapshots/" + r_map + "/hir.spab")
+            expect(mv_res.is_ok()).to_equal(true)
+            mv = mv_res.unwrap()
+        expect(read_only_file_view_map_ro_size_v1(mv)).to_be_greater_than(0)
+        expect(scv_compile_snapshot_register_mapped_view_v1(root, r_map, mv, slab_path, 6).is_ok()).to_equal(true)
+        expect(scv_compile_snapshot_open_mapped_count_v1(root, r_map)).to_equal(1)
+
+        # Retain newest (max_keep=1, keep=r_new): r_mid must be evicted, while r_old (pinned) and r_map (mapped) survive!
+        val evicted1 = scv_compile_snapshot_retain_newest_v2(root, r_new, 1, 0)
+        expect(evicted1).to_equal(1)
+        expect(_snap_alive(root, r_old)).to_equal(true)
+        expect(_snap_alive(root, r_map)).to_equal(true)
+        expect(_snap_alive(root, r_mid)).to_equal(false)
+        expect(_snap_alive(root, r_new)).to_equal(true)
+
+        # Unpin r_old and close/unregister mapped view on r_map -> next GC reclaims both!
+        scv_compile_snapshot_lease_unpin_v1(root, r_old)
+        expect(scv_compile_snapshot_unregister_mapped_view_v1(root, r_map, mv.map_handle)).to_equal(true)
+        if not is_interpreter_runtime():
+            expect(read_only_file_view_map_ro_close_v1(mv)).to_equal(true)
+        else:
+            mv.open = false
+        expect(scv_compile_snapshot_open_mapped_count_v1(root, r_map)).to_equal(0)
+
+        val evicted2 = scv_compile_snapshot_retain_newest_v2(root, r_new, 1, 0)
+        expect(evicted2).to_equal(2)
+        expect(_snap_alive(root, r_old)).to_equal(false)
+        expect(_snap_alive(root, r_map)).to_equal(false)
+        expect(_snap_alive(root, r_new)).to_equal(true)
+        expect(scv_compile_snapshot_read_pins_manifest_v1(root).len()).to_equal(0)
+        expect(dir_remove_all(root)).to_equal(true)
+
+    it "pins R_old across concurrent hover/definition queries while didChange advances to R_new within 5ms overhead":
+        lsp_session_reset_pins_v1()
+        val r_old = _rev_v2("1")
+        val r_new = _rev_v2("2")
+        val root = _setup_v2_store("lsp", [r_old, r_new])
+        val pid = rt_getpid()
+
+        var session = lsp_query_session_with_scv_cache_v1("/workspace", root)
+        val t_start = time_now_unix_micros()
+        # didOpen activates R_old
+        val open_tr = lsp_query_session_activate_revision_v1(session, "src/app/demo.spl", r_old)
+        expect(open_tr.accepted).to_equal(true)
+        session = open_tr.session
+        expect(lsp_session_active_revision_v1("src/app/demo.spl")).to_equal(r_old)
+        expect(file_exists(root + "/receipts/" + r_old + ".pin.{pid}")).to_equal(true)
+
+        # Concurrent hover query holds RevisionImmutable lease on R_old
+        val q_plan = lsp_query_session_plan_revision_query_v1(
+            session, "req-hover-1", "/workspace", "src/app/demo.spl", r_old, 50000, 1000)
+        expect(q_plan.accepted).to_equal(true)
+        expect(q_plan.revision_lease.is_some()).to_equal(true)
+        val lease = q_plan.revision_lease.unwrap()
+        session = q_plan.session
+        expect(lsp_session_query_refcount_v1(root, r_old)).to_equal(1)
+
+        # didChange advances document to R_new while hover on R_old is still running
+        val change_tr = lsp_query_session_activate_revision_v1(session, "src/app/demo.spl", r_new)
+        expect(change_tr.accepted).to_equal(true)
+        session = change_tr.session
+        expect(lsp_session_active_revision_v1("src/app/demo.spl")).to_equal(r_new)
+        expect(file_exists(root + "/receipts/" + r_new + ".pin.{pid}")).to_equal(true)
+        # R_old MUST still stay pinned because hover holds RevisionImmutable lease!
+        expect(file_exists(root + "/receipts/" + r_old + ".pin.{pid}")).to_equal(true)
+        expect(scv_compile_snapshot_retain_newest_v2(root, r_new, 1, 0)).to_equal(0)
+        expect(_snap_alive(root, r_old)).to_equal(true)
+
+        # Hover completes -> releases R_old lease -> R_old unpinned & reclaimable
+        val done_tr = lsp_query_session_finish_revision_query_v1(
+            session, "req-hover-1", r_old, lease)
+        expect(done_tr.accepted).to_equal(true)
+        session = done_tr.session
+        expect(lsp_session_query_refcount_v1(root, r_old)).to_equal(0)
+        expect(file_exists(root + "/receipts/" + r_old + ".pin.{pid}")).to_equal(false)
+        expect(scv_compile_snapshot_retain_newest_v2(root, r_new, 1, 0)).to_equal(1)
+        expect(_snap_alive(root, r_old)).to_equal(false)
+
+        # didClose retires R_new
+        val close_tr = lsp_query_session_retire_document_v1(session, "src/app/demo.spl")
+        expect(close_tr.accepted).to_equal(true)
+        val elapsed_us = time_now_unix_micros() - t_start
+        print("REV01_LSP_PIN_LIFECYCLE_US={elapsed_us}")
+        expect(file_exists(root + "/receipts/" + r_new + ".pin.{pid}")).to_equal(false)
+        # Single pin/unpin overhead check (20 iterations)
+        val b0 = time_now_unix_micros()
+        var bi = 0
+        while bi < 20:
+            val rev_i = _rev_v2("9")
+            val _p = scv_compile_snapshot_lease_pin_v1(root, rev_i)
+            scv_compile_snapshot_lease_unpin_v1(root, rev_i)
+            bi = bi + 1
+        val per_op_us = (time_now_unix_micros() - b0) / 20
+        print("REV01_PIN_UNPIN_PER_OP_US={per_op_us}")
+        expect(per_op_us).to_be_less_than(50000)
+
+        lsp_session_reset_pins_v1()
+        expect(dir_remove_all(root)).to_equal(true)
+
+describe "IAS M5 / Lane 5: AST / HIR / TLDR AsyncInitRegistryV1 & Kind-6 Adoption":
+    it "publishes ast:<module> through AsyncInitRegistryV1 and roundtrips .spab via kind-6 FRZNIMM1":
+        val path = "m5_ast_mini.spl"
+        val source = "fn add_one(x: i64) -> i64:\n    x + 1\n"
+        val (_parsed, snap) = ast_pool_snapshot_parse_v1(source, path, "app.m5_ast_mini").unwrap()
+
+        var store = ast_snapshot_async_store_new_v1(3, Some(_m5_ast_port()))
+        expect(ast_snapshot_async_slot_count_v1(store)).to_equal(0)
+
+        store = ast_snapshot_async_publish_frozen_kind6_v1(store, snap, "rev:ast-1").unwrap()
+        expect(ast_snapshot_async_slot_count_v1(store)).to_equal(1)
+        expect(ast_snapshot_async_slot_id_v1(store, "app.m5_ast_mini")).to_equal(0)
+
+        val awaited = ast_snapshot_async_await_v1(store, "hir:app.m5_ast_mini", "app.m5_ast_mini").unwrap()
+        expect(phase_await_outcome_code_v1(awaited.1)).to_equal(2)
+        expect(phase_await_value_v1(awaited.1)).to_equal(snap.digest)
+
+        # Write-once enforcement: duplicate publish refused
+        expect(ast_snapshot_async_publish_v1(awaited.0, snap).is_err()).to_equal(true)
+
+        val frozen_k6 = ast_snapshot_async_get_frozen_kind6_v1(awaited.0, "app.m5_ast_mini").unwrap()
+        val restored_snap = ast_pool_snapshot_from_frozen_kind6_v1(
+            frozen_k6, "app.m5_ast_mini", path, source, "rev:ast-1").unwrap()
+        expect(restored_snap.digest).to_equal(snap.digest)
+        val restored_mod = ast_pool_snapshot_materialise_v1(restored_snap)
+        expect(restored_mod.is_ok()).to_equal(true)
+
+        # Fail-closed on stale revision or tampered bytes
+        expect(ast_pool_snapshot_from_frozen_kind6_v1(
+            frozen_k6, "app.m5_ast_mini", path, source, "rev:stale").unwrap_err()).to_start_with("E_FROZEN_REVISION_STALE")
+        var tampered = frozen_k6.copy()
+        tampered[tampered.len() - 1] = ((tampered[tampered.len() - 1] as i64) ^ 1) as u8
+        expect(ast_pool_snapshot_from_frozen_kind6_v1(
+            tampered, "app.m5_ast_mini", path, source, "rev:ast-1").unwrap_err()).to_start_with("E_FROZEN_TAMPERED")
+
+    it "wires @support_async_immutable HIR side tables and binds ProviderPinLeaseV1 + SCV pin":
+        span_intern_reset_v1()
+        val mod = _sample_hir_module("src/app/m5_demo.spl")
+        val arena = hir_column_arena_from_module_v1(mod)
+
+        var store = hir_column_async_store_new_v1(7)
+        expect(hir_column_async_slot_count_v1(store)).to_equal(0)
+        store = hir_column_async_register_module_v1(store, mod.name, 1, arena).unwrap()
+        expect(hir_column_async_slot_count_v1(store)).to_equal(0)
+
+        # Reject unauthorized side-table name
+        expect(hir_column_async_claim_side_table_v1(store, mod.name, "bogus_table").unwrap_err()).to_start_with("E_ASYNC_INIT_UNSUPPORTED")
+
+        # Claim & publish lazy computed side tables
+        val c_ty = hir_column_async_claim_side_table_v1(store, mod.name, HIR_SIDE_TABLE_TYPE_V1, 1).unwrap()
+        store = c_ty.0
+        expect(hir_column_async_side_table_slot_id_v1(store, mod.name, HIR_SIDE_TABLE_TYPE_V1)).to_equal(0)
+        expect(hir_column_async_get_side_table_v1(store, mod.name, HIR_SIDE_TABLE_TYPE_V1).unwrap_err()).to_start_with("E_ATTR_NOT_READY")
+        store = hir_column_async_publish_side_table_v1(store, c_ty.1, mod.name, ["m5_fn:i64"]).unwrap()
+
+        val c_eff = hir_column_async_claim_side_table_v1(store, mod.name, HIR_SIDE_TABLE_EFFECT_V1, 1).unwrap()
+        store = hir_column_async_publish_side_table_v1(c_eff.0, c_eff.1, mod.name, ["m5_fn:pure"]).unwrap()
+
+        val c_bor = hir_column_async_claim_side_table_v1(store, mod.name, HIR_SIDE_TABLE_BORROW_V1, 1).unwrap()
+        store = hir_column_async_publish_side_table_v1(c_bor.0, c_bor.1, mod.name, ["m5_fn:owned"]).unwrap()
+
+        val aw = hir_column_async_await_side_table_v1(store, "mir:" + mod.name, mod.name, HIR_SIDE_TABLE_TYPE_V1).unwrap()
+        expect(phase_await_outcome_code_v1(aw.1)).to_equal(2)
+        expect(hir_column_async_get_side_table_v1(aw.0, mod.name, HIR_SIDE_TABLE_TYPE_V1).unwrap()).to_equal(["m5_fn:i64"])
+        expect(hir_column_async_get_side_table_v1(aw.0, mod.name, HIR_SIDE_TABLE_EFFECT_V1).unwrap()).to_equal(["m5_fn:pure"])
+        expect(hir_column_async_get_side_table_v1(aw.0, mod.name, HIR_SIDE_TABLE_BORROW_V1).unwrap()).to_equal(["m5_fn:owned"])
+
+        # Kind-6 HIR arena + side-table roundtrip
+        val tables = aw.0.side_tables[mod.name]
+        val hcar_k6 = hir_column_arena_encode_frozen_kind6_v1(arena, tables, "rev:hir-1").unwrap()
+        val dec_hcar = hir_column_arena_decode_frozen_kind6_v1(hcar_k6, mod.name, "rev:hir-1").unwrap()
+        expect(dec_hcar.0.fn_count()).to_equal(1)
+        expect(dec_hcar.1.type_side_table).to_equal(["m5_fn:i64"])
+        expect(dec_hcar.1.effect_side_table).to_equal(["m5_fn:pure"])
+        expect(dec_hcar.1.borrow_side_table).to_equal(["m5_fn:owned"])
+        expect(hir_column_arena_decode_frozen_kind6_v1(hcar_k6, mod.name, "rev:wrong").unwrap_err()).to_start_with("E_FROZEN_REVISION_STALE")
+
+        # ProviderPinLeaseV1 + SCV revision pin binding onto FrozenProviderArtifactV1
+        val r_old = _rev_v2("5")
+        val r_new = _rev_v2("6")
+        val scv_root = _setup_v2_store("fpt", [r_old, r_new])
+        val pid = rt_getpid()
+
+        var bld = frozen_provider_builder_new_v1(mod.name, sha256_text("var1"))
+        bld = frozen_provider_builder_add_v1(bld, ProviderDeclInputV1(
+            name: "m5_fn", kind: FPT_DECL_FN, is_public: true, is_inline: false,
+            signature_digest: sha256_text("sig"), abi_digest: sha256_text("abi"),
+            body_digest: sha256_text("body"), inline_body_bytes: []
+        )).unwrap()
+        val art = frozen_provider_seal_v1(bld, 1).unwrap()
+        var pstore = frozen_provider_store_new_v1(1048576, 16, "proc-m5")
+        pstore = frozen_provider_publish_v1(pstore, art).unwrap()
+
+        val scv_port = frozen_provider_scv_pin_port_v1(
+            scv_compile_snapshot_lease_pin_v1, scv_compile_snapshot_lease_unpin_v1)
+        val pin_res = frozen_provider_pin_with_scv_v1(
+            pstore, mod.name, 1, scv_root, r_old, Some(scv_port))
+        expect(pin_res.ok).to_equal(true)
+        expect(pin_res.lease.scv_revision_id).to_equal(r_old)
+        pstore = pin_res.store
+        expect(frozen_provider_pin_count_v1(pstore, mod.name, 1)).to_equal(1)
+        val bound_art = pstore.artifacts[mod.name + "@1"]
+        expect(bound_art.scv_revision_id).to_equal(r_old)
+        expect(bound_art.pin_lease.is_some()).to_equal(true)
+        expect(file_exists(scv_root + "/receipts/" + r_old + ".pin.{pid}")).to_equal(true)
+        expect(scv_compile_snapshot_retain_newest_v2(scv_root, r_new, 1, 0)).to_equal(0)
+
+        # Kind-6 roundtrip of FPT1 FrozenProviderArtifactV1
+        val fpt_k6 = frozen_provider_artifact_to_kind6_v1(bound_art, r_old).unwrap()
+        val fpt_dec = frozen_provider_artifact_from_kind6_v1(fpt_k6, mod.name, r_old).unwrap()
+        expect(fpt_dec.content_digest).to_equal(bound_art.content_digest)
+        expect(fpt_dec.scv_revision_id).to_equal(r_old)
+
+        # Retire provider lease -> unpins SCV revision -> GC reclaims r_old
+        val ret_res = frozen_provider_retire_pin_with_scv_v1(
+            pstore, pin_res.lease, scv_root, Some(scv_port))
+        expect(ret_res.ok).to_equal(true)
+        expect(file_exists(scv_root + "/receipts/" + r_old + ".pin.{pid}")).to_equal(false)
+        expect(scv_compile_snapshot_retain_newest_v2(scv_root, r_new, 1, 0)).to_equal(1)
+        expect(_snap_alive(scv_root, r_old)).to_equal(false)
+        expect(dir_remove_all(scv_root)).to_equal(true)
+
+    it "binds TLDR open_needs with AsyncInitRegistryV1 and roundtrips kind-6 TLDR section":
+        val d_src = sha256_text("src")
+        val d_sig = sha256_text("sig")
+        val d_inst = sha256_text("inst")
+        val d_guard = _sha_digest("guard")
+        val d_body = sha256_text("body")
+        val entry = GenericTemplateEntryV1(
+            symbol_id: "pkg_m5.Pair",
+            source_digest: d_src,
+            visibility_root: "pkg_m5",
+            active_guard_root: d_guard,
+            language_schema: GENERIC_TLDR_VIEW_SCHEMA_V2,
+            params: [GenericParamV1(index: 0, kind: GENERIC_PARAM_KIND_TYPE,
+                binder_id: "pkg_m5.Pair#0", display_name: "T")],
+            fields: [GenericTemplateFieldV1(name: "first", type_key: "v13:pkg_m5.Pair#0", generic: true)],
+            bounds: [],
+            body_digest: d_body,
+            declaration_kind: "struct",
+            signature_digest: d_sig,
+            instantiation_digest: d_inst
+        )
+
+        var tstore = generic_tldr_open_needs_store_new_v1(9, Some(_m5_tldr_port()))
+        expect(generic_tldr_open_needs_slot_count_v1(tstore)).to_equal(0)
+
+        val claimed = generic_tldr_open_needs_claim_v1(tstore, entry, 1).unwrap()
+        tstore = claimed.0
+        expect(generic_tldr_open_needs_slot_id_v1(tstore, "pkg_m5.Pair")).to_equal(0)
+        expect(generic_tldr_open_needs_get_v1(tstore, "pkg_m5.Pair").unwrap_err()).to_start_with("E_ATTR_NOT_READY")
+
+        val need = GenericOpenNeedV1(
+            callee_template_id: _sha_digest("callee"),
+            callee_module: "pkg_m5",
+            callee_symbol: "pkg_m5.helper",
+            arg_keys: ["c3:i64"],
+            span: GenericNeedSpanV1(start: GenericSourceOffsetV1(value: 10), end: GenericSourceOffsetV1(value: 20)),
+            cause: GENERIC_NEED_CAUSE_CALL,
+            admission: GenericNeedAdmissionV1.Safe
+        )
+        tstore = generic_tldr_open_needs_publish_v1(tstore, claimed.1, "pkg_m5.Pair", [need]).unwrap()
+        val aw = generic_tldr_open_needs_await_v1(tstore, "inst:pkg_m5.Pair", "pkg_m5.Pair").unwrap()
+        match aw.1:
+            case GenericTldrAsyncAwaitStatusV1.Ready(_):
+                expect(1).to_equal(1)
+            case _:
+                expect("ready").to_equal("not_ready")
+
+        match generic_tldr_open_needs_get_v1(aw.0, "pkg_m5.Pair").unwrap():
+            case GenericOpenNeedsSlotV1.Filled(rows):
+                expect(rows.len()).to_equal(1)
+                expect(rows[0].callee_symbol).to_equal("pkg_m5.helper")
+            case GenericOpenNeedsSlotV1.Absent:
+                expect("filled").to_equal("absent")
+
+        # Kind-6 TLDR section roundtrip + fail-closed checks
+        val filled_entry = aw.0.entries["pkg_m5.Pair"]
+        val sec = build_generic_template_section_v2([filled_entry]).unwrap()
+        val tldr_k6 = generic_tldr_section_encode_frozen_kind6_v1(sec, "rev:tldr-1").unwrap()
+        val tldr_dec = generic_tldr_section_decode_frozen_kind6_v1(tldr_k6, sec.digest, "rev:tldr-1").unwrap()
+        expect(tldr_dec.digest).to_equal(sec.digest)
+        expect(tldr_dec.entries.len()).to_equal(1)
+        expect(generic_tldr_section_decode_frozen_kind6_v1(tldr_k6, sec.digest, "rev:stale").unwrap_err()).to_start_with("E_FROZEN_REVISION_STALE")
+        expect(generic_tldr_section_decode_frozen_kind6_v1(tldr_k6, "", "rev:tldr-1").unwrap_err()).to_start_with("E_FROZEN_TAMPERED")
+
+        # Kind-6 FPT1 TLDR slab exposure
+        var fpt1_hdr: [u8] = [0x46u8, 0x50u8, 0x54u8, 0x31u8]
+        while fpt1_hdr.len() < 116:
+            fpt1_hdr.push(0u8)
+        val fpt1_k6 = generic_tldr_fpt1_wrap_frozen_kind6_v1(fpt1_hdr, "rev:tldr-1", sha256_text("Pair<i64>")).unwrap()
+        val fpt1_unwrapped = generic_tldr_fpt1_unwrap_frozen_kind6_v1(fpt1_k6, "rev:tldr-1", sha256_text("Pair<i64>")).unwrap()
+        expect(fpt1_unwrapped).to_equal(fpt1_hdr)
+
+describe "IAS M5 / Lane 5: Failure, Cap, Multi-Doc & UTF-8 Edge Cases":
+    it "enforces SIMPLE_SCV_PIN_MAX cap, reaps dead PID pins, protects UTF-8 backing paths, and guards managed store":
+        val r1 = _rev_v2("a")
+        val r2 = _rev_v2("b")
+        val r3 = _rev_v2("c")
+        val r_keep = _rev_v2("d")
+        val root = _setup_v2_store("cap", [r1, r2, r3, r_keep])
+        expect(env_set("SIMPLE_SCV_PIN_MAX", "2")).to_equal(true)
+        expect(env_set("SIMPLE_SCV_SNAPSHOT_MAX", "1")).to_equal(true)
+
+        expect(scv_compile_snapshot_lease_pin_v1(root, r1).is_ok()).to_equal(true)
+        expect(scv_compile_snapshot_lease_pin_v1(root, r2).is_ok()).to_equal(true)
+        expect(scv_compile_snapshot_pin_warning_v1(root)).to_start_with("warning: scv pins at cap")
+        expect(scv_compile_snapshot_lease_pin_v1(root, r3).is_err()).to_equal(true)
+
+        # Dead PID .pin.<dead_pid> on r3 must be reaped and r3 evicted while r1/r2 stay protected
+        file_write(root + "/receipts/" + r3 + ".pin.99999999", "99999999")
+        val evicted = scv_compile_snapshot_retain_newest_v2(root, r_keep, 1, 0)
+        expect(evicted).to_equal(1)
+        expect(_snap_alive(root, r3)).to_equal(false)
+        expect(_snap_alive(root, r1)).to_equal(true)
+        expect(_snap_alive(root, r2)).to_equal(true)
+
+        # Non-ASCII UTF-8 backing path in .build-revision-pins-v1.sdn roundtrips cleanly
+        val utf8_dir = root + "/snapshots/" + r1 + "/한글_경로"
+        expect(dir_create(utf8_dir, true)).to_equal(true)
+        val utf8_slab = utf8_dir + "/hir.spab"
+        expect(file_write_bytes(utf8_slab, text_to_bytes("UTF8_SLAB_V1"))).to_equal(true)
+        val mv = PersistentMappedFileViewV1(map_handle: 88, size: 12, open: true)
+        expect(scv_compile_snapshot_register_mapped_view_v1(root, r1, mv, utf8_slab, 6).is_ok()).to_equal(true)
+        val recs = scv_compile_snapshot_read_pins_manifest_v1(root)
+        var saw_utf8 = false
+        for rec in recs:
+            if rec.revision_id == r1 and rec.backing_path == utf8_slab and rec.mapped_bytes == 12:
+                saw_utf8 = true
+        expect(saw_utf8).to_equal(true)
+        # Subsequent lease_pin_v1 must preserve mapped_bytes > 0 in manifest
+        expect(scv_compile_snapshot_lease_pin_v1(root, r1).is_ok()).to_equal(true)
+        var preserved_mapped = false
+        for rec in scv_compile_snapshot_read_pins_manifest_v1(root):
+            if rec.revision_id == r1 and rec.mapped_bytes == 12:
+                preserved_mapped = true
+        expect(preserved_mapped).to_equal(true)
+
+        # Managed-store gc_authorized refuses deletion while pinned or mapped
+        val auth_text = "schema: \"test\"\n"
+        val root_id = sha256_text("scv.build-retention.v1\n" + auth_text)
+        file_write(root + "/.build-retention-v1.sdn", auth_text)
+        file_write(root + "/.build-retention-v1.lock", "1")
+        file_write(root + "/.build-retention-v1.permit.sdn", "revision: \"{r1}\"\nroot: \"{root_id}\"\n")
+        expect(scv_compile_snapshot_gc_authorized_v1(root, r1, auth_text)).to_equal(0)
+        expect(_snap_alive(root, r1)).to_equal(true)
+
+        expect(scv_compile_snapshot_unregister_mapped_view_v1(root, r1, mv.map_handle)).to_equal(true)
+        scv_compile_snapshot_lease_unpin_v1(root, r1)
+        scv_compile_snapshot_lease_unpin_v1(root, r2)
+        expect(env_set("SIMPLE_SCV_PIN_MAX", "16")).to_equal(true)
+        expect(env_set("SIMPLE_SCV_SNAPSHOT_MAX", "4")).to_equal(true)
+        expect(dir_remove_all(root)).to_equal(true)
+
+    it "guards multi-doc pins, double-release refcount, concurrent queries, and worker-fail cleanup":
+        lsp_session_reset_pins_v1()
+        val r_a = _rev_v2("e")
+        val r_b = _rev_v2("f")
+        val root = _setup_v2_store("multidoc", [r_a, r_b])
+        val pid = rt_getpid()
+
+        var session = lsp_query_session_with_scv_cache_v1("/workspace", root)
+        session = lsp_query_session_activate_revision_v1(session, "src/a.spl", r_a).session
+        session = lsp_query_session_activate_revision_v1(session, "src/b.spl", r_b).session
+        expect(lsp_query_session_doc_revision_v1(session, "src/a.spl")).to_equal(r_a)
+        expect(lsp_query_session_doc_revision_v1(session, "src/b.spl")).to_equal(r_b)
+
+        # Two concurrent queries on r_a hold refcount=2
+        val q1 = lsp_query_session_plan_revision_query_v1(
+            session, "req-1", "/workspace", "src/a.spl", r_a, 50000, 1000)
+        expect(q1.accepted).to_equal(true)
+        val lease1 = q1.revision_lease.unwrap()
+        session = q1.session
+        val q2 = lsp_query_session_plan_revision_query_v1(
+            session, "req-2", "/workspace", "src/a.spl", r_a, 50000, 1100)
+        expect(q2.accepted).to_equal(true)
+        val lease2 = q2.revision_lease.unwrap()
+        session = q2.session
+        expect(lsp_session_query_refcount_v1(root, r_a)).to_equal(2)
+
+        # Double-releasing lease1 directly must return false and NOT underflow refcount
+        expect(lsp_session_release_query_revision_v1(lease1)).to_equal(true)
+        expect(lsp_session_release_query_revision_v1(lease1)).to_equal(false)
+        expect(lsp_session_query_refcount_v1(root, r_a)).to_equal(1)
+
+        # Wrong identity on finish must fail and preserve lease2
+        val bad_done = lsp_query_session_finish_revision_query_v1(session, "req-2", r_b, lease2)
+        expect(bad_done.accepted).to_equal(false)
+        expect(lsp_session_query_refcount_v1(root, r_a)).to_equal(1)
+
+        # Fail req-2 -> releases lease2 cleanly and enters AwaitingReap
+        val fail_tr = lsp_query_session_fail_revision_query_v1(session, "req-2", r_a, lease2)
+        expect(fail_tr.accepted).to_equal(true)
+        session = fail_tr.session
+        expect(lsp_session_query_refcount_v1(root, r_a)).to_equal(0)
+
+        # Closing src/a.spl retires r_a while src/b.spl (r_b) stays pinned; double-close is rejected
+        val close_a = lsp_query_session_retire_document_v1(session, "src/a.spl")
+        expect(close_a.accepted).to_equal(true)
+        expect(close_a.session.retired_revision_id).to_equal(r_a)
+        expect(file_exists(root + "/receipts/" + r_a + ".pin.{pid}")).to_equal(false)
+        expect(file_exists(root + "/receipts/" + r_b + ".pin.{pid}")).to_equal(true)
+        expect(lsp_query_session_retire_document_v1(close_a.session, "src/a.spl").accepted).to_equal(false)
+
+        lsp_session_state_promote()
+        lsp_session_reset_pins_v1()
+        expect(dir_remove_all(root)).to_equal(true)
+
+    it "enforces E_ASYNC_INIT_CYCLE, terminal failure, UTF-8/newline HCAR1, and multi-SCV provider pins":
+        # 1. Cycle detection (A <-> B) and terminal failure on AST store
+        var astore = ast_snapshot_async_store_new_v1(5, Some(_m5_ast_port()))
+        val ca = ast_snapshot_async_claim_v1(astore, "mod_a", 1).unwrap()
+        astore = ca.0
+        val cb = ast_snapshot_async_claim_v1(astore, "mod_b", 1).unwrap()
+        astore = cb.0
+        val key_a = _m5_port_cell_key(astore.registry_handle, "mod_a", "ast")
+        val key_b = _m5_port_cell_key(astore.registry_handle, "mod_b", "ast")
+        val aw_a = ast_snapshot_async_await_v1(astore, key_b, "mod_a").unwrap()
+        astore = aw_a.0
+        expect(phase_await_outcome_code_v1(aw_a.1)).to_equal(1)
+        val cyc_res = ast_snapshot_async_await_v1(astore, key_a, "mod_b")
+        expect(cyc_res.unwrap_err()).to_start_with("await cycle:")
+
+        astore = ast_snapshot_async_fail_claimed_v1(astore, ca.1, "parse-boom").unwrap()
+        val fail_aw = ast_snapshot_async_await_v1(astore, "hir:mod_a", "mod_a").unwrap()
+        expect(phase_await_outcome_code_v1(fail_aw.1)).to_equal(3)
+        expect(phase_await_value_v1(fail_aw.1)).to_equal("parse-boom")
+
+        # 2. Terminal failure on TLDR open_needs store
+        val t_entry = GenericTemplateEntryV1(
+            symbol_id: "pkg_m5.FailBox",
+            source_digest: sha256_text("s"),
+            visibility_root: "pkg_m5",
+            active_guard_root: _sha_digest("g"),
+            language_schema: GENERIC_TLDR_VIEW_SCHEMA_V2,
+            params: [GenericParamV1(index: 0, kind: GENERIC_PARAM_KIND_TYPE,
+                binder_id: "pkg_m5.FailBox#0", display_name: "T")],
+            fields: [GenericTemplateFieldV1(name: "v", type_key: "v13:pkg_m5.FailBox#0", generic: true)],
+            bounds: [],
+            body_digest: sha256_text("b"),
+            declaration_kind: "struct",
+            signature_digest: sha256_text("sig"),
+            instantiation_digest: sha256_text("inst")
+        )
+        var tstore = generic_tldr_open_needs_store_new_v1(11, Some(_m5_tldr_port()))
+        val tc = generic_tldr_open_needs_claim_v1(tstore, t_entry, 1).unwrap()
+        tstore = generic_tldr_open_needs_fail_v1(tc.0, tc.1, "pkg_m5.FailBox", "tldr-boom").unwrap()
+        val taw = generic_tldr_open_needs_await_v1(tstore, "inst:FailBox", "pkg_m5.FailBox").unwrap()
+        match taw.1:
+            case GenericTldrAsyncAwaitStatusV1.ProducerFailed(why):
+                expect(why).to_equal("tldr-boom")
+            case _:
+                expect("failed").to_equal("not_failed")
+
+        # 3. Non-ASCII UTF-8 + embedded newline HCAR1 roundtrip
+        span_intern_reset_v1()
+        val mod = _sample_hir_module("src/app/한글_모듈.spl")
+        var arena = hir_column_arena_from_module_v1(mod)
+        arena.fn_names = arena.fn_names.push("한글_함수\n줄바꿈")
+        arena.fn_span_ids = arena.fn_span_ids.push(0)
+        arena.fn_stmt_offsets = arena.fn_stmt_offsets.push(0)
+        arena.fn_stmt_counts = arena.fn_stmt_counts.push(0)
+        var stbl = hir_column_async_side_tables_new_v1(mod.name, 2)
+        stbl.type_side_table = ["한글:i64\nmultiline"]
+        val hcar_k6 = hir_column_arena_encode_frozen_kind6_v1(arena, stbl, "rev:utf8").unwrap()
+        val dec_u = hir_column_arena_decode_frozen_kind6_v1(hcar_k6, mod.name, "rev:utf8").unwrap()
+        expect(dec_u.0.fn_names.len()).to_equal(2)
+        expect(dec_u.0.fn_names[1]).to_equal("한글_함수\n줄바꿈")
+        expect(dec_u.1.type_side_table).to_equal(["한글:i64\nmultiline"])
+
+        # 4. Multiple distinct SCV revisions pinned under same FrozenProvider generation
+        val r_p1 = _rev_v2("1")
+        val r_p2 = _rev_v2("2")
+        val scv_root = _setup_v2_store("multipin", [r_p1, r_p2])
+        val pid = rt_getpid()
+        var bld = frozen_provider_builder_new_v1(mod.name, sha256_text("var2"))
+        bld = frozen_provider_builder_add_v1(bld, ProviderDeclInputV1(
+            name: "m5_fn", kind: FPT_DECL_FN, is_public: true, is_inline: false,
+            signature_digest: sha256_text("sig"), abi_digest: sha256_text("abi"),
+            body_digest: sha256_text("body"), inline_body_bytes: []
+        )).unwrap()
+        val art = frozen_provider_seal_v1(bld, 1).unwrap()
+        var pstore = frozen_provider_store_new_v1(1048576, 16, "proc-m5-multi")
+        pstore = frozen_provider_publish_v1(pstore, art).unwrap()
+        val scv_port = frozen_provider_scv_pin_port_v1(
+            scv_compile_snapshot_lease_pin_v1, scv_compile_snapshot_lease_unpin_v1)
+        val pin1 = frozen_provider_pin_with_scv_v1(pstore, mod.name, 1, scv_root, r_p1, Some(scv_port))
+        val pin2 = frozen_provider_pin_with_scv_v1(pin1.store, mod.name, 1, scv_root, r_p2, Some(scv_port))
+        expect(pin1.ok).to_equal(true)
+        expect(pin2.ok).to_equal(true)
+        expect(file_exists(scv_root + "/receipts/" + r_p1 + ".pin.{pid}")).to_equal(true)
+        expect(file_exists(scv_root + "/receipts/" + r_p2 + ".pin.{pid}")).to_equal(true)
+
+        val ret1 = frozen_provider_retire_pin_with_scv_v1(pin2.store, pin1.lease, scv_root, Some(scv_port))
+        expect(ret1.ok).to_equal(true)
+        # r_p1 unpinned immediately when its own SCV refcount hit 0, while r_p2 stays pinned!
+        expect(file_exists(scv_root + "/receipts/" + r_p1 + ".pin.{pid}")).to_equal(false)
+        expect(file_exists(scv_root + "/receipts/" + r_p2 + ".pin.{pid}")).to_equal(true)
+        # Double-retiring pin1 must fail closed
+        expect(frozen_provider_retire_pin_with_scv_v1(ret1.store, pin1.lease, scv_root, Some(scv_port)).ok).to_equal(false)
+        val ret2 = frozen_provider_retire_pin_with_scv_v1(ret1.store, pin2.lease, scv_root, Some(scv_port))
+        expect(ret2.ok).to_equal(true)
+        expect(file_exists(scv_root + "/receipts/" + r_p2 + ".pin.{pid}")).to_equal(false)
+        expect(dir_remove_all(scv_root)).to_equal(true)

@@ -10,11 +10,20 @@
 # keeps `PinnedFileRange` zero-copy hits (`payload_writes_on_hit == 0`), and indexes
 # file headers through `ObjectWindowSessionV1` with `window_live_bytes_after_index == 0`.
 
-use compiler.driver.driver_build.object_handoff_descriptor_v1.*
+use compiler.common.driver_build_types.object_handoff_types_v1.*
+use std.common.linker.link_request_v1.{LinkRequestV1}
+use std.common.linker.link_policy_v1.{LinkExecutionPolicyV1}
+use std.common.linker.link_receipt_v1.{LinkAccountingClassV1, LinkOutcomeV1, LinkReceiptV1}
+use compiler.backend.linker.linker_wrapper.{NativeLinkConfig}
+use compiler.backend.linker.link_recipe_cache.{
+    LinkRecipeCacheStoreV1, link_recipe_input_graph_digest_v1}
 use compiler.backend.linker.link_engine_external.{
-    SharedPackLinkKindV1, SharedPackLinkInputV1,
-    shared_pack_link_kind_for_triple_v1, shared_pack_validate_inputs_v1, shared_pack_link_args_v1
+    SharedPackLinkKindV1, SharedPackLinkInputV1, LinkTransportRecipePreviewV1,
+    shared_pack_link_kind_for_triple_v1, shared_pack_validate_inputs_v1, shared_pack_link_args_v1,
+    link_engine_plan_recipe_preview_v1, link_request_to_native_with_transport_v1
 }
+
+pub val LINKER_TRANSPORT_PLAN_SCHEMA_V1: text = "simple.linker-transport-plan/v1"
 
 pub val LINK_TRANSPORT_EMBEDDED_BUFFER: i64 = 1
 pub val LINK_TRANSPORT_EXTERNAL_PATHS: i64 = 2
@@ -63,6 +72,14 @@ pub struct LinkerTransportPlanV1:
     shared_pack_paths: [text] = []
     import_lib_paths: [text] = []
     rpath_entries: [text] = []
+    schema: text = "simple.linker-transport-plan/v1"
+    linker_kind: text = ""
+    link_strategy: text = ""
+    recipe_key: text = ""
+    output_path: text = ""
+    inputs_ordered: bool = true
+    bitcode_input_count: i64 = 0
+    archive_input_count: i64 = 0
 
 # reason: constructs embedded-buffer transport config with explicit byte budget and window cap
 @allow(primitive_api)
@@ -107,7 +124,7 @@ fn _link_plan_error_v1(mode: i64, error: text, payload_writes_on_hit: i64) -> Li
     )
 
 fn _sdn_quote(s: text) -> text:
-    val escaped = s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r")
+    val escaped = s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
     "\"{escaped}\""
 
 # Builds a deterministic linker transport plan from `ObjectHandoffQueueV1`,
@@ -154,8 +171,19 @@ pub fn linker_transport_plan_from_queue_v1(queue: ObjectHandoffQueueV1,
     var pinned_file_input_count: i64 = 0
     var spooled_from_buffer_count: i64 = 0
     var zero_copy_hit_count: i64 = 0
+    var bitcode_input_count: i64 = 0
+    var archive_input_count: i64 = 0
+    var prev_pos: i64 = -1
+    var inputs_ordered = true
 
     for d in ordered:
+        if d.logical_position < prev_pos:
+            inputs_ordered = false
+        prev_pos = d.logical_position
+        if d.kind == OBJ_INPUT_BITCODE:
+            bitcode_input_count = bitcode_input_count + 1
+        elif d.kind == OBJ_INPUT_ARCHIVE:
+            archive_input_count = archive_input_count + 1
         if d.backing_kind == OBJ_BACKING_PINNED_FILE_RANGE or d.backing_kind == OBJ_BACKING_SPOOL_FILE:
             if d.file_path == "":
                 return _link_plan_error_v1(
@@ -300,21 +328,38 @@ pub fn linker_transport_plan_from_queue_v1(queue: ObjectHandoffQueueV1,
         zero_copy_hit_count: zero_copy_hit_count,
         payload_writes_on_hit: work_queue.payload_writes_on_hit,
         window_peak_bytes: window_session.peak_window_bytes,
-        window_live_bytes_after_index: window_session.live_window_bytes
+        window_live_bytes_after_index: window_session.live_window_bytes,
+        schema: LINKER_TRANSPORT_PLAN_SCHEMA_V1,
+        linker_kind: "",
+        link_strategy: "",
+        recipe_key: "",
+        output_path: cfg.output_path,
+        inputs_ordered: inputs_ordered,
+        bitcode_input_count: bitcode_input_count,
+        archive_input_count: archive_input_count
     )
 
 # Formats a `LinkerTransportPlanV1` as a canonical SDN receipt starting with `linker_transport_plan:`.
 pub fn linker_transport_plan_to_sdn_v1(plan: LinkerTransportPlanV1) -> text:
+    val eff_schema = if plan.schema != "": plan.schema else: LINKER_TRANSPORT_PLAN_SCHEMA_V1
     var lines: [text] = [
         "linker_transport_plan:",
+        "  schema: {_sdn_quote(eff_schema)}",
         "  ok: {plan.ok}",
         "  error: {_sdn_quote(plan.error)}",
         "  mode: {plan.mode}",
+        "  linker_kind: {_sdn_quote(plan.linker_kind)}",
+        "  link_strategy: {_sdn_quote(plan.link_strategy)}",
+        "  recipe_key: {_sdn_quote(plan.recipe_key)}",
+        "  output_path: {_sdn_quote(plan.output_path)}",
+        "  inputs_ordered: {plan.inputs_ordered}",
         "  buffer_input_count: {plan.buffer_input_count}",
         "  pinned_file_input_count: {plan.pinned_file_input_count}",
         "  spooled_from_buffer_count: {plan.spooled_from_buffer_count}",
         "  zero_copy_hit_count: {plan.zero_copy_hit_count}",
         "  payload_writes_on_hit: {plan.payload_writes_on_hit}",
+        "  bitcode_input_count: {plan.bitcode_input_count}",
+        "  archive_input_count: {plan.archive_input_count}",
         "  window_peak_bytes: {plan.window_peak_bytes}",
         "  window_live_bytes_after_index: {plan.window_live_bytes_after_index}",
         "  external_path_count: {plan.external_paths.len()}",
@@ -392,16 +437,409 @@ pub fn linker_transport_attach_shared_packs_v1(
         shared_pack_inputs: out_inputs,
         shared_pack_paths: out_paths,
         import_lib_paths: out_implibs,
-        rpath_entries: out_rpaths
+        rpath_entries: out_rpaths,
+        schema: plan.schema,
+        linker_kind: plan.linker_kind,
+        link_strategy: plan.link_strategy,
+        recipe_key: plan.recipe_key,
+        output_path: plan.output_path,
+        inputs_ordered: plan.inputs_ordered,
+        bitcode_input_count: plan.bitcode_input_count,
+        archive_input_count: plan.archive_input_count
     ))
 
 pub fn linker_transport_shared_pack_link_args_v1(plan: LinkerTransportPlanV1, triple: text) -> [text]:
     shared_pack_link_args_v1(plan.shared_pack_inputs, plan.rpath_entries, triple)
 
-export LINK_TRANSPORT_EMBEDDED_BUFFER, LINK_TRANSPORT_EXTERNAL_PATHS
-export SharedPackLinkKindV1, SharedPackLinkInputV1
+pub fn linker_transport_attach_recipe_v1(
+    plan: LinkerTransportPlanV1,
+    linker_kind: text,
+    link_strategy: text,
+    recipe_key: text
+) -> LinkerTransportPlanV1:
+    var out_inputs: [LinkerResolvedInputV1] = []
+    for inp in plan.inputs: out_inputs.push(inp)
+    var out_paths: [text] = []
+    for ep in plan.external_paths: out_paths.push(ep)
+    var out_sp_inputs: [SharedPackLinkInputV1] = []
+    for sp in plan.shared_pack_inputs: out_sp_inputs.push(sp)
+    var out_sp_paths: [text] = []
+    for spp in plan.shared_pack_paths: out_sp_paths.push(spp)
+    var out_implibs: [text] = []
+    for il in plan.import_lib_paths: out_implibs.push(il)
+    var out_rpaths: [text] = []
+    for rp in plan.rpath_entries: out_rpaths.push(rp)
+    LinkerTransportPlanV1(
+        ok: plan.ok,
+        error: plan.error,
+        mode: plan.mode,
+        inputs: out_inputs,
+        external_paths: out_paths,
+        buffer_input_count: plan.buffer_input_count,
+        pinned_file_input_count: plan.pinned_file_input_count,
+        spooled_from_buffer_count: plan.spooled_from_buffer_count,
+        zero_copy_hit_count: plan.zero_copy_hit_count,
+        payload_writes_on_hit: plan.payload_writes_on_hit,
+        window_peak_bytes: plan.window_peak_bytes,
+        window_live_bytes_after_index: plan.window_live_bytes_after_index,
+        shared_pack_inputs: out_sp_inputs,
+        shared_pack_paths: out_sp_paths,
+        import_lib_paths: out_implibs,
+        rpath_entries: out_rpaths,
+        schema: plan.schema,
+        linker_kind: linker_kind,
+        link_strategy: link_strategy,
+        recipe_key: recipe_key,
+        output_path: plan.output_path,
+        inputs_ordered: plan.inputs_ordered,
+        bitcode_input_count: plan.bitcode_input_count,
+        archive_input_count: plan.archive_input_count
+    )
+
+fn _bridge_unquote_v1(raw: text) -> Result<text, text>:
+    val s = raw.trim()
+    val n = s.byte_len()
+    if s.starts_with("\"") or s.ends_with("\""):
+        if n < 2 or not s.starts_with("\"") or not s.ends_with("\""):
+            return Err("unclosed quote in linker_transport_plan SDN")
+        val inner = s.substring(1, n - 1)
+        val ib = inner.byte_len()
+        var parts: [text] = []
+        var run_start = 0
+        var i = 0
+        while i < ib:
+            if inner.byte_at(i) == 92: # '\'
+                if i > run_start:
+                    parts.push(inner.substring(run_start, i))
+                if i + 1 >= ib:
+                    return Err("dangling escape in linker_transport_plan SDN")
+                val nxt = inner.byte_at(i + 1)
+                if nxt == 92: parts.push("\\")       # '\\'
+                elif nxt == 34: parts.push("\"")     # '\"'
+                elif nxt == 110: parts.push("\n")    # '\n'
+                elif nxt == 114: parts.push("\r")    # '\r'
+                elif nxt == 116: parts.push("\t")    # '\t'
+                else: return Err("unknown escape in linker_transport_plan SDN")
+                i = i + 2
+                run_start = i
+            else:
+                i = i + 1
+        if run_start < ib:
+            parts.push(inner.substring(run_start, ib))
+        return Ok(parts.join(""))
+    Ok(s)
+
+fn _bridge_parse_bool_v1(raw: text) -> Result<bool, text>:
+    val s = _bridge_unquote_v1(raw)?.trim()
+    if s == "true": return Ok(true)
+    if s == "false": return Ok(false)
+    Err("invalid boolean in linker_transport_plan SDN: " + s)
+
+fn _bridge_parse_i64_v1(raw: text) -> Result<i64, text>:
+    val s = raw.trim()
+    if s == "":
+        return Err("empty integer in linker_transport_plan SDN")
+    var neg = false
+    var body = s
+    if s.starts_with("-"):
+        neg = true
+        body = s.substring(1)
+    elif s.starts_with("+"):
+        body = s.substring(1)
+    if body.byte_len() == 0:
+        return Err("invalid integer in linker_transport_plan SDN: " + s)
+    var idx = 0
+    while idx < body.byte_len():
+        val ch = body.byte_at(idx) as i64
+        if ch < 48 or ch > 57:
+            return Err("invalid integer in linker_transport_plan SDN: " + s)
+        idx = idx + 1
+    var first_nonzero = 0
+    while first_nonzero < body.byte_len() and (body.byte_at(first_nonzero) as i64) == 48:
+        first_nonzero = first_nonzero + 1
+    val digits = if first_nonzero >= body.byte_len(): "0" else: body.substring(first_nonzero)
+    val max_mag = if neg: "9223372036854775808" else: "9223372036854775807"
+    if digits.byte_len() > 19 or (digits.byte_len() == 19 and digits > max_mag):
+        return Err("integer overflow in linker_transport_plan SDN: " + s)
+    if neg and digits == "9223372036854775808":
+        return Ok(-9223372036854775807 - 1)
+    match digits.to_int():
+        case Some(v): Ok(if neg: -v else: v)
+        case None: Err("invalid integer in linker_transport_plan SDN: " + s)
+
+fn _bridge_apply_input_field_v1(mut inp: LinkerResolvedInputV1, ik: text, iv: text) -> Result<LinkerResolvedInputV1, text>:
+    if ik == "logical_name": inp.logical_name = _bridge_unquote_v1(iv)?
+    elif ik == "logical_position": inp.logical_position = _bridge_parse_i64_v1(iv)?
+    elif ik == "group_id": inp.group_id = _bridge_parse_i64_v1(iv)?
+    elif ik == "kind": inp.kind = _bridge_parse_i64_v1(iv)?
+    elif ik == "backing_kind": inp.backing_kind = _bridge_parse_i64_v1(iv)?
+    elif ik == "file_path": inp.file_path = _bridge_unquote_v1(iv)?
+    elif ik == "range_offset": inp.range_offset = _bridge_parse_i64_v1(iv)?
+    elif ik == "range_length": inp.range_length = _bridge_parse_i64_v1(iv)?
+    elif ik == "is_cache_hit": inp.is_cache_hit = _bridge_parse_bool_v1(iv)?
+    elif ik == "in_memory_bytes": inp.in_memory_bytes = _bridge_parse_i64_v1(iv)?
+    elif ik == "uses_buffer_route": inp.uses_buffer_route = _bridge_parse_bool_v1(iv)?
+    else: return Err("unknown input field in linker_transport_plan SDN: " + ik)
+    Ok(inp)
+
+pub fn linker_transport_plan_parse_sdn_v1(sdn_text: text) -> Result<LinkerTransportPlanV1, text>:
+    var saw_header = false
+    var schema = ""
+    var ok_val = false
+    var err_val = ""
+    var mode_val: i64 = 0
+    var has_mode = false
+    var linker_kind = ""
+    var link_strategy = ""
+    var recipe_key = ""
+    var output_path = ""
+    var inputs_ordered = false
+    var has_inputs_ordered = false
+    var buffer_input_count: i64 = 0
+    var pinned_file_input_count: i64 = 0
+    var spooled_from_buffer_count: i64 = 0
+    var zero_copy_hit_count: i64 = 0
+    var payload_writes_on_hit: i64 = 0
+    var bitcode_input_count: i64 = 0
+    var archive_input_count: i64 = 0
+    var window_peak_bytes: i64 = 0
+    var window_live_bytes_after_index: i64 = 0
+    var external_paths: [text] = []
+    var inputs: [LinkerResolvedInputV1] = []
+    var shared_pack_paths: [text] = []
+    var import_lib_paths: [text] = []
+    var rpath_entries: [text] = []
+    var section = ""
+    var cur_in_active = false
+    var cur_in = LinkerResolvedInputV1(
+        logical_name: "", logical_position: 0, group_id: 0, kind: 0, backing_kind: 0,
+        file_path: "", range_offset: 0, range_length: 0, is_cache_hit: false,
+        in_memory_bytes: 0, uses_buffer_route: false)
+
+    for raw_line in sdn_text.split("\n"):
+        val trimmed = raw_line.trim()
+        if trimmed == "" or trimmed.starts_with("#"):
+            continue
+        if trimmed == "linker_transport_plan:":
+            saw_header = true
+            continue
+        if trimmed == "external_paths:":
+            if cur_in_active:
+                inputs.push(cur_in)
+                cur_in_active = false
+            section = "external_paths"
+            continue
+        if trimmed == "inputs:":
+            section = "inputs"
+            continue
+        if trimmed == "shared_pack_paths:":
+            if cur_in_active:
+                inputs.push(cur_in)
+                cur_in_active = false
+            section = "shared_pack_paths"
+            continue
+        if trimmed == "import_lib_paths:":
+            if cur_in_active:
+                inputs.push(cur_in)
+                cur_in_active = false
+            section = "import_lib_paths"
+            continue
+        if trimmed == "rpath_entries:":
+            if cur_in_active:
+                inputs.push(cur_in)
+                cur_in_active = false
+            section = "rpath_entries"
+            continue
+        if section != "" and trimmed.starts_with("- "):
+            val rest = trimmed.substring(2).trim()
+            if section == "external_paths":
+                external_paths.push(_bridge_unquote_v1(rest)?)
+                continue
+            elif section == "shared_pack_paths":
+                shared_pack_paths.push(_bridge_unquote_v1(rest)?)
+                continue
+            elif section == "import_lib_paths":
+                import_lib_paths.push(_bridge_unquote_v1(rest)?)
+                continue
+            elif section == "rpath_entries":
+                rpath_entries.push(_bridge_unquote_v1(rest)?)
+                continue
+            elif section == "inputs":
+                if cur_in_active:
+                    inputs.push(cur_in)
+                cur_in = LinkerResolvedInputV1(
+                    logical_name: "", logical_position: 0, group_id: 0, kind: 0, backing_kind: 0,
+                    file_path: "", range_offset: 0, range_length: 0, is_cache_hit: false,
+                    in_memory_bytes: 0, uses_buffer_route: false)
+                cur_in_active = true
+                val idx = rest.index_of(":")
+                if idx <= 0:
+                    return Err("malformed input entry in linker_transport_plan SDN")
+                val ik = rest.substring(0, idx).trim()
+                val iv = rest.substring(idx + 1).trim()
+                cur_in = _bridge_apply_input_field_v1(cur_in, ik, iv)?
+                continue
+        if section == "inputs" and cur_in_active and raw_line.starts_with("      "):
+            val idx = trimmed.index_of(":")
+            if idx <= 0:
+                return Err("malformed input field in linker_transport_plan SDN")
+            val ik = trimmed.substring(0, idx).trim()
+            val iv = trimmed.substring(idx + 1).trim()
+            cur_in = _bridge_apply_input_field_v1(cur_in, ik, iv)?
+            continue
+        if cur_in_active:
+            inputs.push(cur_in)
+            cur_in_active = false
+        section = ""
+        val idx = trimmed.index_of(":")
+        if idx <= 0:
+            return Err("malformed line in linker_transport_plan SDN: " + trimmed)
+        val k = trimmed.substring(0, idx).trim()
+        val v = trimmed.substring(idx + 1).trim()
+        if k == "schema": schema = _bridge_unquote_v1(v)?
+        elif k == "ok": ok_val = _bridge_parse_bool_v1(v)?
+        elif k == "error": err_val = _bridge_unquote_v1(v)?
+        elif k == "mode":
+            mode_val = _bridge_parse_i64_v1(v)?
+            has_mode = true
+        elif k == "linker_kind": linker_kind = _bridge_unquote_v1(v)?
+        elif k == "link_strategy": link_strategy = _bridge_unquote_v1(v)?
+        elif k == "recipe_key": recipe_key = _bridge_unquote_v1(v)?
+        elif k == "output_path": output_path = _bridge_unquote_v1(v)?
+        elif k == "inputs_ordered":
+            inputs_ordered = _bridge_parse_bool_v1(v)?
+            has_inputs_ordered = true
+        elif k == "buffer_input_count": buffer_input_count = _bridge_parse_i64_v1(v)?
+        elif k == "pinned_file_input_count": pinned_file_input_count = _bridge_parse_i64_v1(v)?
+        elif k == "spooled_from_buffer_count": spooled_from_buffer_count = _bridge_parse_i64_v1(v)?
+        elif k == "zero_copy_hit_count": zero_copy_hit_count = _bridge_parse_i64_v1(v)?
+        elif k == "payload_writes_on_hit": payload_writes_on_hit = _bridge_parse_i64_v1(v)?
+        elif k == "bitcode_input_count": bitcode_input_count = _bridge_parse_i64_v1(v)?
+        elif k == "archive_input_count": archive_input_count = _bridge_parse_i64_v1(v)?
+        elif k == "window_peak_bytes": window_peak_bytes = _bridge_parse_i64_v1(v)?
+        elif k == "window_live_bytes_after_index": window_live_bytes_after_index = _bridge_parse_i64_v1(v)?
+    if cur_in_active:
+        inputs.push(cur_in)
+    if not saw_header:
+        return Err("missing linker_transport_plan header")
+    if schema != LINKER_TRANSPORT_PLAN_SCHEMA_V1:
+        return Err("invalid linker_transport_plan schema: " + schema)
+    if not has_mode:
+        return Err("missing mode in linker_transport_plan SDN")
+    if ok_val and mode_val != LINK_TRANSPORT_EMBEDDED_BUFFER and mode_val != LINK_TRANSPORT_EXTERNAL_PATHS:
+        return Err("invalid mode in linker_transport_plan SDN")
+    if not has_inputs_ordered:
+        return Err("missing inputs_ordered in linker_transport_plan SDN")
+    if ok_val and not inputs_ordered:
+        return Err("linker_transport_plan ok=true requires inputs_ordered=true")
+    var prev_pos: i64 = 0
+    for inp in inputs:
+        if inp.logical_name == "":
+            return Err("missing logical_name in linker_transport_plan SDN input")
+        if inp.logical_position < 0:
+            return Err("negative logical_position in linker_transport_plan SDN")
+        if inp.range_offset < 0 or inp.range_length < 0:
+            return Err("negative byte range in linker_transport_plan SDN")
+        if inp.logical_position < prev_pos:
+            return Err("linker_transport_plan inputs are out of logical_position order")
+        prev_pos = inp.logical_position
+    Ok(LinkerTransportPlanV1(
+        ok: ok_val,
+        error: err_val,
+        mode: mode_val,
+        inputs: inputs,
+        external_paths: external_paths,
+        buffer_input_count: buffer_input_count,
+        pinned_file_input_count: pinned_file_input_count,
+        spooled_from_buffer_count: spooled_from_buffer_count,
+        zero_copy_hit_count: zero_copy_hit_count,
+        payload_writes_on_hit: payload_writes_on_hit,
+        window_peak_bytes: window_peak_bytes,
+        window_live_bytes_after_index: window_live_bytes_after_index,
+        shared_pack_inputs: [],
+        shared_pack_paths: shared_pack_paths,
+        import_lib_paths: import_lib_paths,
+        rpath_entries: rpath_entries,
+        schema: schema,
+        linker_kind: linker_kind,
+        link_strategy: link_strategy,
+        recipe_key: recipe_key,
+        output_path: output_path,
+        inputs_ordered: inputs_ordered,
+        bitcode_input_count: bitcode_input_count,
+        archive_input_count: archive_input_count
+    ))
+
+fn _bridge_plan_graph_digest_v1(plan: LinkerTransportPlanV1) -> text:
+    var paths: [text] = []
+    var names: [text] = []
+    var kinds: [i64] = []
+    for inp in plan.inputs:
+        val p = if inp.file_path != "": inp.file_path else: inp.logical_name
+        paths.push(p)
+        names.push(inp.logical_name)
+        kinds.push(inp.kind)
+    link_recipe_input_graph_digest_v1(paths, names, kinds)
+
+# reason: preview accepts boolean gc_sections matching link_engine_external
+@allow(primitive_api)
+pub fn linker_transport_preview_recipe_v1(
+    plan: LinkerTransportPlanV1,
+    req: LinkRequestV1,
+    config: NativeLinkConfig,
+    gc_sections: bool,
+    mut cache: LinkRecipeCacheStoreV1
+) -> (LinkerTransportPlanV1, LinkTransportRecipePreviewV1):
+    if not plan.ok or not plan.inputs_ordered:
+        val failed = LinkTransportRecipePreviewV1(
+            ok: false,
+            error: if not plan.ok: plan.error else: "transport-inputs-unordered",
+            linker_kind: "", link_strategy: "", recipe_key: "",
+            cache_hit: false, cache_reason: "rejected",
+            resolved_args: [], gc_flags: [])
+        return (plan, failed)
+    val graph_digest = _bridge_plan_graph_digest_v1(plan)
+    val preview = link_engine_plan_recipe_preview_v1(
+        req, config, plan.external_paths, plan.inputs_ordered,
+        plan.shared_pack_inputs, plan.rpath_entries, gc_sections,
+        [], graph_digest, cache)
+    if not preview.ok:
+        return (plan, preview)
+    val updated = linker_transport_attach_recipe_v1(
+        plan, preview.linker_kind, preview.link_strategy, preview.recipe_key)
+    (updated, preview)
+
+# reason: execution entrypoint accepts boolean gc_sections matching link_engine_external
+@allow(primitive_api)
+pub fn linker_transport_execute_external_v1(
+    plan: LinkerTransportPlanV1,
+    req: LinkRequestV1,
+    policy: LinkExecutionPolicyV1,
+    config: NativeLinkConfig,
+    gc_sections: bool
+) -> LinkReceiptV1:
+    if not plan.ok or not plan.inputs_ordered or plan.external_paths.len() == 0 or plan.buffer_input_count > 0:
+        return LinkReceiptV1(
+            header: req.header,
+            engine_id: "none",
+            host: req.target,
+            target: req.target,
+            policy_digest: policy.header.schema_digest,
+            accounting_class: LinkAccountingClassV1.NotCertified,
+            measured_peak_bytes: 0,
+            outcome: LinkOutcomeV1.InputError
+        )
+    val graph_digest = _bridge_plan_graph_digest_v1(plan)
+    link_request_to_native_with_transport_v1(
+        req, policy, config, plan.external_paths, plan.inputs_ordered,
+        plan.shared_pack_inputs, plan.rpath_entries, gc_sections,
+        [], graph_digest, plan.output_path)
+
+export LINK_TRANSPORT_EMBEDDED_BUFFER, LINK_TRANSPORT_EXTERNAL_PATHS, LINKER_TRANSPORT_PLAN_SCHEMA_V1
+export SharedPackLinkKindV1, SharedPackLinkInputV1, LinkTransportRecipePreviewV1
 export LinkerTransportConfigV1, LinkerResolvedInputV1, LinkerTransportPlanV1
 export linker_transport_config_embedded_v1, linker_transport_config_external_v1
-export linker_transport_plan_from_queue_v1, linker_transport_plan_to_sdn_v1
+export linker_transport_plan_from_queue_v1, linker_transport_plan_to_sdn_v1, linker_transport_plan_parse_sdn_v1
 export shared_pack_link_kind_for_triple_v1
 export linker_transport_attach_shared_packs_v1, linker_transport_shared_pack_link_args_v1
+export linker_transport_attach_recipe_v1, linker_transport_preview_recipe_v1, linker_transport_execute_external_v1

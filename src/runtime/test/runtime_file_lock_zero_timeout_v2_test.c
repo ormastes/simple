@@ -68,5 +68,6 @@ int main(void) {
     assert(reopened >= 0);
     assert(rt_file_unlock(reopened));
     assert(unlink(path) == 0 && rmdir(root) == 0);
+    printf("PASS: runtime_file_lock_zero_timeout_v2_test\n");
     return 0;
 }

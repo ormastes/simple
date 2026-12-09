@@ -29,7 +29,8 @@ use crate::value::Value;
 use simple_runtime::cache_daemon_host_authority_v1 as daemon;
 use simple_runtime::cache_host_authority_v1 as host;
 use simple_runtime::file_view as view;
-use simple_runtime::value::{rt_array_get, rt_array_len_safe, rt_string_new, HeapObjectType, RuntimeValue};
+use simple_runtime::phase_cell_wait as phase_cell;
+use simple_runtime::value::{rt_array_get, rt_array_len_safe, rt_string_data, rt_string_len, rt_string_new, HeapObjectType, RuntimeValue};
 
 fn arity(name: &str, args: &[Value], expected: usize) -> Result<(), CompileError> {
     if args.len() == expected {
@@ -93,6 +94,25 @@ fn runtime_bytes_or_nil(raw: i64) -> Value {
     Value::byte_array(data)
 }
 
+/// A file view UTF-8 read returns either a runtime `String` or a small status.
+fn runtime_text_or_nil(raw: i64) -> Value {
+    let rv = RuntimeValue::from_raw(raw as u64);
+    if rv.heap_type() != Some(HeapObjectType::String) {
+        return Value::Nil;
+    }
+    let len = rt_string_len(rv) as usize;
+    let ptr = rt_string_data(rv);
+    let bytes = if len == 0 || ptr.is_null() {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(ptr, len) }
+    };
+    match std::str::from_utf8(bytes) {
+        Ok(s) => Value::Str(s.to_string().into()),
+        Err(_) => Value::Nil,
+    }
+}
+
 pub fn is_supported_name(name: &str) -> bool {
     SUPPORTED.contains(&name)
 }
@@ -140,7 +160,11 @@ const SUPPORTED: &[&str] = &[
     "rt_file_view_map_ro_size_v1",
     "rt_file_view_map_ro_read_slice_v1",
     "rt_file_view_map_ro_read_u32_le_v1",
+    "rt_file_view_map_ro_read_u64_le_v1",
+    "rt_file_view_map_ro_read_utf8_v1",
     "rt_file_view_map_ro_close_v1",
+    "rt_phase_cell_wait_u32_v1",
+    "rt_phase_cell_wake_v1",
 ];
 
 pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, CompileError> {
@@ -413,9 +437,30 @@ pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, CompileError> {
                 arity(n, a, 2)?;
                 view::rt_file_view_map_ro_read_u32_le_v1(int(n, a, 0)?, int(n, a, 1)? as u64)
             }
+            "rt_file_view_map_ro_read_u64_le_v1" => {
+                arity(n, a, 2)?;
+                view::rt_file_view_map_ro_read_u64_le_v1(int(n, a, 0)?, int(n, a, 1)? as u64)
+            }
+            "rt_file_view_map_ro_read_utf8_v1" => {
+                arity(n, a, 3)?;
+                let raw = view::rt_file_view_map_ro_read_utf8_v1(
+                    int(n, a, 0)?,
+                    int(n, a, 1)? as u64,
+                    int(n, a, 2)? as u64,
+                );
+                return Ok(runtime_text_or_nil(raw));
+            }
             "rt_file_view_map_ro_close_v1" => {
                 arity(n, a, 1)?;
                 return Ok(Value::Bool(view::rt_file_view_map_ro_close_v1(int(n, a, 0)?) != 0));
+            }
+            "rt_phase_cell_wait_u32_v1" => {
+                arity(n, a, 3)?;
+                phase_cell::rt_phase_cell_wait_u32_v1(int(n, a, 0)?, int(n, a, 1)?, int(n, a, 2)?)
+            }
+            "rt_phase_cell_wake_v1" => {
+                arity(n, a, 2)?;
+                phase_cell::rt_phase_cell_wake_v1(int(n, a, 0)?, int(n, a, 1)?)
             }
             _ => return Err(super::common::unknown_function(name)),
         }

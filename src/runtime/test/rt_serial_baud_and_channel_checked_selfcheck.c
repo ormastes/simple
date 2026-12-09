@@ -21,17 +21,23 @@
 
 #include "runtime.h"
 
+#include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 extern int64_t rt_channel_new_bounded(int64_t max_capacity);
 extern int64_t rt_channel_send_checked(int64_t id, int64_t value);
 extern int64_t rt_channel_send(int64_t id, int64_t value);
 extern int64_t rt_channel_try_recv(int64_t id);
+extern int64_t rt_channel_recv_checked(int64_t id, int64_t* out);
+extern int64_t rt_channel_try_recv_checked(int64_t id, int64_t* out);
 extern void rt_channel_close(int64_t id);
 extern int64_t rt_channel_is_closed(int64_t id);
 
@@ -198,8 +204,125 @@ static void test_serial_open_fail_closed(void) {
     printf("serial_fail_closed_pty=%s\n", pty_tested ? "verified" : "unavailable");
 }
 
+typedef struct CheckedReceiveWaiter {
+    pthread_mutex_t lock;
+    pthread_cond_t changed;
+    int entered;
+    int done;
+    int64_t channel;
+    int64_t status;
+    int64_t out;
+} CheckedReceiveWaiter;
+
+static void* checked_receive_waiter(void* arg) {
+    CheckedReceiveWaiter* w = arg;
+    pthread_mutex_lock(&w->lock);
+    w->entered = 1;
+    pthread_cond_broadcast(&w->changed);
+    pthread_mutex_unlock(&w->lock);
+    int64_t out = 12345;
+    int64_t status = rt_channel_recv_checked(w->channel, &out);
+    pthread_mutex_lock(&w->lock);
+    w->status = status;
+    w->out = out;
+    w->done = 1;
+    pthread_cond_broadcast(&w->changed);
+    pthread_mutex_unlock(&w->lock);
+    return NULL;
+}
+
+/* Returns 1 for observed flag, 0 for timeout, -1 for wait error. */
+static int checked_wait_for(CheckedReceiveWaiter* w, int* flag, long ms) {
+    struct timespec end;
+    if (clock_gettime(CLOCK_REALTIME, &end) != 0) return -1;
+    end.tv_sec += ms / 1000;
+    end.tv_nsec += (ms % 1000) * 1000000L;
+    if (end.tv_nsec >= 1000000000L) { end.tv_sec++; end.tv_nsec -= 1000000000L; }
+    pthread_mutex_lock(&w->lock);
+    int rc = 0;
+    while (!*flag && rc == 0)
+        rc = pthread_cond_timedwait(&w->changed, &w->lock, &end);
+    int observed = *flag;
+    pthread_mutex_unlock(&w->lock);
+    if (observed) return 1;
+    return rc == ETIMEDOUT ? 0 : -1;
+}
+
+static void test_channel_blocking_checked_receive(void) {
+    /* Static lifetime is intentional: a broken provider may never return,
+     * so on the bounded timeout the detached waiter cannot outlive storage. */
+    static CheckedReceiveWaiter waiters[2];
+    for (int close_instead = 0; close_instead < 2; ++close_instead) {
+        CheckedReceiveWaiter* w = &waiters[close_instead];
+        w->channel = rt_channel_new_bounded(1);
+        CHECK(w->channel >= 0, "blocking receive channel allocation");
+        if (w->channel < 0) continue;
+        int err = pthread_mutex_init(&w->lock, NULL);
+        CHECK(err == 0, "waiter mutex initialization");
+        if (err) continue;
+        err = pthread_cond_init(&w->changed, NULL);
+        CHECK(err == 0, "waiter condition initialization");
+        if (err) { pthread_mutex_destroy(&w->lock); continue; }
+        pthread_t thread;
+        err = pthread_create(&thread, NULL, checked_receive_waiter, w);
+        CHECK(err == 0, "start checked receive waiter");
+        if (err) { pthread_cond_destroy(&w->changed); pthread_mutex_destroy(&w->lock); continue; }
+        CHECK(checked_wait_for(w, &w->entered, 5000) == 1, "waiter entered on open empty channel");
+        CHECK(checked_wait_for(w, &w->done, 100) == 0, "blocking receive did not return early on open empty channel");
+        if (close_instead) rt_channel_close(w->channel);
+        else CHECK(rt_channel_send_checked(w->channel, 0) == 1, "send wakes blocking checked receive");
+        if (checked_wait_for(w, &w->done, 5000) != 1) {
+            CHECK(0, "blocking receive did not wake within bound");
+            pthread_detach(thread);
+            continue;
+        }
+        CHECK(pthread_join(thread, NULL) == 0, "join checked receive waiter");
+        if (close_instead) CHECK(w->status == 0 && w->out == 12345, "close wakes waiter without writing output");
+        else {
+            CHECK(w->status == 1 && w->out == 0, "send wakes waiter with actual zero word");
+            rt_channel_close(w->channel);
+        }
+        pthread_cond_destroy(&w->changed);
+        pthread_mutex_destroy(&w->lock);
+    }
+}
+
+static void test_channel_checked_receive(void) {
+    int64_t ch = rt_channel_new_bounded(2);
+    CHECK(ch >= 0, "checked receive channel allocation");
+    if (ch < 0) return;
+    int64_t out = 12345;
+    CHECK(rt_channel_try_recv_checked(ch, &out) == 2 && out == 12345,
+          "open empty is distinct and leaves output untouched");
+    CHECK(rt_channel_send_checked(ch, 0) == 1, "queue actual zero word");
+    CHECK(rt_channel_send_checked(ch, -17) == 1, "queue second word");
+    CHECK(rt_channel_try_recv_checked(ch, NULL) == 0,
+          "missing out pointer is rejected before dequeue");
+    CHECK(rt_channel_try_recv_checked(ch, &out) == 1 && out == 0,
+          "actual zero word is present, not empty");
+    rt_channel_close(ch);
+    CHECK(rt_channel_recv_checked(ch, &out) == 1 && out == -17,
+          "closed channel drains buffered word via blocking receive");
+    out = 12345;
+    CHECK(rt_channel_recv_checked(ch, &out) == 0 && out == 12345,
+          "closed empty returns closed and leaves output untouched");
+    CHECK(rt_channel_try_recv_checked(ch, &out) == 0 && out == 12345,
+          "closed empty nonblocking status is closed");
+    CHECK(rt_channel_try_recv_checked(-1, &out) == 0 && out == 12345,
+          "invalid handle leaves output untouched");
+    printf("channel_checked_receive_status_out=verified\n");
+}
+
 int main(void) {
     test_channel_bounded_and_checked();
+    test_channel_checked_receive();
+    /* A regressed provider may hold its channel mutex and stall even the
+     * controlling send/close. Bound the whole blocking test process, not
+     * only the condition waits. Default SIGALRM termination fails the test. */
+    signal(SIGALRM, SIG_DFL);
+    alarm(30);
+    test_channel_blocking_checked_receive();
+    alarm(0);
     test_serial_open_fail_closed();
 
     if (g_failures != 0) {

@@ -8,7 +8,7 @@ use std.nogc_sync_mut.io.time_ops.{timestamp_year, timestamp_month, timestamp_da
 use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
 use std.test_runner.string_interner.TestDbStringInterner
 use std.test_runner.test_db_types.{TestStatus, TrdFileRecord, TrdSuiteRecord, TrdTestRecord, TrdCounterRecord, TrdTimingSummary, TrdTimingRun, TrdChangeEvent, TrdRunRecord, TrdResourceRunRecord, TimingConfig, status_to_str, change_type_str, is_flaky_change}
-use std.test_runner.test_db_io.{DB_PATH, RUNS_PATH, read_db_file, write_db_file_locked}
+use std.test_runner.test_db_io.{DB_PATH, RUNS_PATH, read_db_file, read_db_file_with_revision, write_db_file_locked, write_db_file_locked_expected}
 use std.test_runner.test_db_parser.{parse_stable_db, parse_volatile_db, ParsedStableDb, ParsedVolatileDb}
 use std.test_runner.test_db_serializer.{serialize_stable_db, serialize_volatile_db}
 use std.test_runner.test_stats.{compute_statistics, compute_percentiles, detect_outliers_iqr, sort_f64, percentile_at, detect_flaky_test}
@@ -52,6 +52,9 @@ struct RunnerTestDbCore:
     _runs_count: Dict<i64, i64>        # test_id -> number of entries in timing_runs
     _runs_by_test: Dict<i64, List<f64>>  # test_id -> newest durations (<= cap)
     _runs_overflow: i64                # entries above cap awaiting a prune pass
+    _stable_revision: text
+    _volatile_revision: text
+    _loaded_path: text
 
 impl RunnerTestDbCore:
     static fn empty() -> RunnerTestDbCore:
@@ -74,7 +77,10 @@ impl RunnerTestDbCore:
             _test_index: {},
             _runs_count: {},
             _runs_by_test: {},
-            _runs_overflow: 0
+            _runs_overflow: 0,
+            _stable_revision: "",
+            _volatile_revision: "",
+            _loaded_path: ""
         )
 
     # -----------------------------------------------------------------
@@ -128,10 +134,12 @@ impl RunnerTestDbCore:
     static fn load() -> Result<RunnerTestDbCore, text>:
         var db = RunnerTestDbCore.empty()
 
-        # Load stable data
-        val stable_content = match read_db_file(DB_PATH):
-            case Ok(content): content
+        # Load stable data and capture loaded revision
+        val (stable_content, stable_rev) = match read_db_file_with_revision(DB_PATH):
+            case Ok(pair): pair
             case Err(reason): return Err(reason)
+        db._stable_revision = stable_rev
+        db._loaded_path = DB_PATH
         if stable_content.trim() != "":
             val parsed = parse_stable_db(stable_content)
             if parsed.integrity_error != "":
@@ -142,12 +150,13 @@ impl RunnerTestDbCore:
             db.tests = parsed.tests
             db.resource_runs = parsed.resource_runs
 
-        # Load volatile data
-        match read_db_file(RUNS_PATH):
+        # Load volatile data and capture loaded revision
+        match read_db_file_with_revision(RUNS_PATH):
             case Err(reason):
                 # Volatile data is optional - log warning but continue
                 print "Warning: Could not read {RUNS_PATH}: {reason}"
-            case Ok(volatile_content):
+            case Ok((volatile_content, volatile_rev)):
+                db._volatile_revision = volatile_rev
                 if volatile_content.trim() != "":
                     val parsed_vol = parse_volatile_db(volatile_content)
                     db.counters = parsed_vol.counters
@@ -164,27 +173,31 @@ impl RunnerTestDbCore:
     # -----------------------------------------------------------------
 
     me save() -> Result<(), text>:
-        # Save stable data
+        # Save stable data with loaded revision check
         val stable_content = serialize_stable_db(
             self.interner, self.files, self.suites, self.tests, self.resource_runs
         )
         val stable_check = parse_stable_db(stable_content)
         if stable_check.integrity_error != "":
             return Err("Refusing to save invalid test database: {stable_check.integrity_error}")
-        match write_db_file_locked(DB_PATH, stable_content):
-            case Ok(_): pass
+        val expected_stable = if self._loaded_path == DB_PATH: self._stable_revision else: ""
+        match write_db_file_locked_expected(DB_PATH, stable_content, expected_stable):
+            case Ok(new_rev):
+                self._stable_revision = new_rev
+                self._loaded_path = DB_PATH
             case Err(reason): return Err(reason)
 
         # Enforce the per-test run cap once, before the file is written.
         self.prune_timing_runs(TimingConfig.defaults().max_runs_per_test)
 
-        # Save volatile data
+        # Save volatile data with loaded revision check
         val volatile_content = serialize_volatile_db(
             self.counters, self.timing, self.timing_runs,
             self.changes, self.test_runs
         )
-        match write_db_file_locked(RUNS_PATH, volatile_content):
-            case Ok(_): pass
+        match write_db_file_locked_expected(RUNS_PATH, volatile_content, self._volatile_revision):
+            case Ok(new_vrev):
+                self._volatile_revision = new_vrev
             case Err(reason): return Err(reason)
 
         self.dirty = false
@@ -196,9 +209,11 @@ impl RunnerTestDbCore:
 
     static fn load_from(path: text) -> Result<RunnerTestDbCore, text>:
         var db = RunnerTestDbCore.empty()
-        val stable_content = match read_db_file(path):
-            case Ok(content): content
+        val (stable_content, stable_rev) = match read_db_file_with_revision(path):
+            case Ok(pair): pair
             case Err(reason): return Err(reason)
+        db._stable_revision = stable_rev
+        db._loaded_path = path
         if stable_content.trim() != "":
             val parsed = parse_stable_db(stable_content)
             if parsed.integrity_error != "":
@@ -218,8 +233,11 @@ impl RunnerTestDbCore:
         val stable_check = parse_stable_db(stable_content)
         if stable_check.integrity_error != "":
             return Err("Refusing to save invalid test database: {stable_check.integrity_error}")
-        match write_db_file_locked(path, stable_content):
-            case Ok(_): pass
+        val expected = if self._loaded_path == path: self._stable_revision else: ""
+        match write_db_file_locked_expected(path, stable_content, expected):
+            case Ok(new_rev):
+                self._stable_revision = new_rev
+                self._loaded_path = path
             case Err(reason): return Err(reason)
         self.dirty = false
         Ok(())

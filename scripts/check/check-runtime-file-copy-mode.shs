@@ -1,9 +1,57 @@
 #!/bin/sh
 # Exercise BuildRunner's copy -> publish -> execute path through both C owners.
 set -eu
+
+if [ "${1:-}" = "--selftest" ]; then
+    st=$(mktemp -d "${TMPDIR:-/tmp}/file-copy-mode-selftest.XXXXXX")
+    trap 'rm -rf "$st"' EXIT HUP INT TERM
+    cat >"$st/pass_cc" <<'EOF'
+#!/bin/sh
+prev=""; out=""
+for a in "$@"; do
+    if [ "$prev" = "-o" ]; then out="$a"; fi
+    prev="$a"
+done
+case "$out" in
+    "") exit 0 ;;
+    *.o) : >"$out" ;;
+    *workspace_storage_owner_v1)
+        printf '#!/bin/sh\necho "PASS workspace storage negative native owner: 1 check"\n' >"$out"; chmod +x "$out" ;;
+    *workspace_storage_fork_origin_v1)
+        printf '#!/bin/sh\necho "PASS scoped workspace fork-origin fence: 1 check"\n' >"$out"; chmod +x "$out" ;;
+    *)
+        printf '#!/bin/sh\necho "rt_file_copy_mode_selfcheck: PASS (copy, publish, execute, data mode)"\n' >"$out"; chmod +x "$out" ;;
+esac
+EOF
+    cat >"$st/silent_cc" <<'EOF'
+#!/bin/sh
+prev=""; out=""
+for a in "$@"; do
+    if [ "$prev" = "-o" ]; then out="$a"; fi
+    prev="$a"
+done
+case "$out" in
+    "") exit 0 ;;
+    *.o) : >"$out" ;;
+    *) printf '#!/bin/sh\nexit 0\n' >"$out"; chmod +x "$out" ;;
+esac
+EOF
+    chmod +x "$st/pass_cc" "$st/silent_cc"
+    rc=0; out=$(CC="$st/pass_cc" sh "$0" 2>&1) || rc=$?
+    [ "$rc" -eq 0 ] && printf '%s\n' "$out" | grep -q '^PASS —' || { echo "FAIL — selftest pass_cc failed (rc=$rc): $out"; exit 1; }
+    rc=0; out=$(CC="$st/silent_cc" sh "$0" 2>&1) || rc=$?
+    [ "$rc" -eq 1 ] && printf '%s\n' "$out" | grep -q '^FAIL —' || { echo "FAIL — selftest silent_cc expected rc=1 FAIL, got rc=$rc: $out"; exit 1; }
+    rc=0; out=$(CC="$st/missing_cc" sh "$0" 2>&1) || rc=$?
+    [ "$rc" -eq 2 ] && printf '%s\n' "$out" | grep -q '^ERROR —' || { echo "FAIL — selftest missing_cc expected rc=2 ERROR, got rc=$rc: $out"; exit 1; }
+    echo "PASS — check-runtime-file-copy-mode selftest verified (3 fixtures)"
+    exit 0
+fi
+
 _hs_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 [ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_hs_root/scripts/lib/host.shs"
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+cc=${CC:-cc}
+command -v "$cc" >/dev/null 2>&1 || { echo "ERROR — nothing was checked (C compiler '$cc' not found)"; exit 2; }
 work=$(mktemp -d "${TMPDIR:-/tmp}/simple-file-copy-mode.XXXXXX")
 trap 'rm -rf "$work"' EXIT HUP INT TERM
 case $(host_os) in
@@ -11,10 +59,9 @@ case $(host_os) in
     # rt_heap_set_external_ptr_checker referenced from its constructor hook.
     macos) linker='-Wl,-dead_strip -Wl,-U,_rt_heap_set_external_ptr_checker' ;;
     linux|freebsd) linker=-Wl,--gc-sections ;;
-    *) echo "rt_file_copy_mode_selfcheck: SKIP (POSIX permissions required)"; exit 0 ;;
+    *) echo "ERROR — nothing was checked (POSIX permissions required)"; exit 2 ;;
 esac
-failed=0
-cc=${CC:-cc}
+checked=0
 runtime="$root/src/runtime"
 for provider in runtime.c runtime_native.c; do
     mkdir "$work/$provider"
@@ -25,20 +72,41 @@ for provider in runtime.c runtime_native.c; do
         -I"$runtime" "$work/$provider/runtime.o" "$runtime/test/rt_file_copy_mode_selfcheck.c" \
         $linker -lm -lpthread -o "$work/selfcheck"
     echo "Checking $provider"
-    if ! "$work/selfcheck" "$work/$provider"; then failed=1; fi
+    rc=0
+    run_out=$("$work/selfcheck" "$work/$provider" 2>&1) || rc=$?
+    printf '%s\n' "$run_out"
+    if [ "$rc" -ne 0 ] || ! printf '%s\n' "$run_out" | grep -q 'rt_file_copy_mode_selfcheck: PASS'; then
+        echo "FAIL — rt_file_copy_mode_selfcheck failed against $provider (rc=$rc)"
+        exit 1
+    fi
+    checked=$((checked + 1))
 done
 # Linux storage ownership tests share the production native object. The
 # origin fixture's wrappers observe allocations and inject one stat failure.
-if [ "$failed" -eq 0 ] && [ "$(host_os)" = linux ]; then
+if [ "$(host_os)" = linux ]; then
     for name in workspace_storage_owner_v1 workspace_storage_fork_origin_v1; do
         case "$name" in
-            workspace_storage_fork_origin_v1) set -- -Wl,--wrap=rt_string_new,--wrap=stat ;;
-            *) set -- ;;
+            workspace_storage_fork_origin_v1)
+                set -- -Wl,--wrap=rt_string_new,--wrap=stat
+                expected='PASS scoped workspace fork-origin fence:'
+                ;;
+            *)
+                set --
+                expected='PASS workspace storage negative native owner:'
+                ;;
         esac
         "$cc" -std=gnu11 -O0 -ffunction-sections -fdata-sections \
             -I"$runtime" "$runtime/test/${name}_selfcheck.c" "$work/runtime_native.c/runtime.o" \
             "$linker" "$@" -lm -lpthread -ldl -o "$work/$name"
-        TMPDIR="$work" timeout 30 "$work/$name"
+        rc=0
+        run_out=$(TMPDIR="$work" timeout 30 "$work/$name" 2>&1) || rc=$?
+        printf '%s\n' "$run_out"
+        if [ "$rc" -ne 0 ] || ! printf '%s\n' "$run_out" | grep -q "$expected"; then
+            echo "FAIL — $name selfcheck failed or lacked expected PASS line (rc=$rc)"
+            exit 1
+        fi
+        checked=$((checked + 1))
     done
 fi
-exit "$failed"
+echo "PASS — $checked runtime copy-mode / storage-ownership check(s) verified"
+exit 0

@@ -1,0 +1,206 @@
+# Composited Motion Promotion, SoA Track Table & Periodic Loop Oracle (BPWC-W3)
+#
+# Closes the `tools/composite_diff` gap with:
+#   - Structure-of-Arrays (SoA) `CompositedTrackTableV1` holding active composited
+#     transform & opacity animation tracks (never promoting static `z-index` or
+#     static `opacity: 1` negative controls).
+#   - Canonical 7-checkpoint finite schedule (`[0, 16, 80, 160, 320, 640, 1000] ms`).
+#   - 3-period, >= 4x Nyquist circular-autocorrelation periodic loop analyzer.
+#   - Explicit delegation to `evaluate_motion_comparison_gate_v1` preserving
+#     `lost_capture_frames > 0` -> `INCONCLUSIVE_TIMING` and the 5 PR controls.
+
+use app.browser.browser_types.{BrowserFlag, BrowserTimeMillis, BrowserCoord}
+use app.browser.qual_policy_v1.{evaluate_motion_comparison_gate_v1}
+
+pub struct CompositedLayerCandidateV1:
+    node_id: BrowserCoord
+    has_transform_animation: BrowserFlag
+    has_opacity_animation: BrowserFlag
+    has_will_change_transform: BrowserFlag
+    has_will_change_opacity: BrowserFlag
+    is_static_z_index_only: BrowserFlag
+    tx_milli: BrowserTimeMillis
+    ty_milli: BrowserTimeMillis
+    opacity_milli: BrowserTimeMillis
+
+@allow(primitive_api)  # SoA parallel arrays for composited animated tracks
+pub struct CompositedTrackTableV1:
+    node_ids: [i32]
+    property_kinds: [text]
+    transform_tx_milli: [i32]
+    transform_ty_milli: [i32]
+    opacity_milli: [i32]
+    active_flags: [i32]
+
+@allow(primitive_api)  # Periodic loop autocorrelation analysis result
+pub struct LoopAutocorrSummaryV1:
+    status: text
+    detected_period_samples: i64
+    detected_period_ms: i64
+    observed_periods: i64
+    ordered_intermediate_states: i64
+    period_ambiguous: bool
+
+pub fn browser_motion_7_checkpoints_ms_v1() -> [i64]:
+    """Return the canonical 7-checkpoint finite animation schedule (milliseconds)."""
+    [0, 16, 80, 160, 320, 640, 1000]
+
+pub fn promote_composited_tracks_v1(candidates: [CompositedLayerCandidateV1]) -> CompositedTrackTableV1:
+    """Promote only genuinely animated or dynamically hinted transform/opacity layers
+    to `CompositedTrackTableV1`; never promote static `z-index` negative controls."""
+    var node_ids: [i32] = []
+    var kinds: [text] = []
+    var txs: [i32] = []
+    var tys: [i32] = []
+    var ops: [i32] = []
+    var flags: [i32] = []
+    for cand in candidates:
+        if cand.is_static_z_index_only == BrowserFlag.On:
+            continue
+        val has_anim = (
+            cand.has_transform_animation == BrowserFlag.On or
+            cand.has_opacity_animation == BrowserFlag.On or
+            cand.has_will_change_transform == BrowserFlag.On or
+            cand.has_will_change_opacity == BrowserFlag.On
+        )
+        if not has_anim:
+            continue
+        val kind = if cand.has_transform_animation == BrowserFlag.On or cand.has_will_change_transform == BrowserFlag.On:
+            if cand.has_opacity_animation == BrowserFlag.On or cand.has_will_change_opacity == BrowserFlag.On:
+                "transform+opacity"
+            else:
+                "transform"
+        else:
+            "opacity"
+        node_ids.push(cand.node_id.value)
+        kinds.push(kind)
+        txs.push(cand.tx_milli.value.to_i32())
+        tys.push(cand.ty_milli.value.to_i32())
+        ops.push(cand.opacity_milli.value.to_i32())
+        flags.push(1)
+    CompositedTrackTableV1(
+        node_ids: node_ids,
+        property_kinds: kinds,
+        transform_tx_milli: txs,
+        transform_ty_milli: tys,
+        opacity_milli: ops,
+        active_flags: flags
+    )
+
+@allow(primitive_api)  # Deterministic integer periodic signal analyzer over captured loop samples
+pub fn analyze_loop_autocorr_v1(samples_px: [i64], sample_dt_ms: i64) -> LoopAutocorrSummaryV1:
+    """Analyze periodic motion samples using circular difference / autocorrelation.
+    Enforces >= 3 full periods and >= 4 samples per period (4x Nyquist)."""
+    val n = samples_px.len()
+    if n < 12 or sample_dt_ms <= 0:
+        return LoopAutocorrSummaryV1(
+            status: "INCONCLUSIVE_UNDERSAMPLED",
+            detected_period_samples: 0,
+            detected_period_ms: 0,
+            observed_periods: 0,
+            ordered_intermediate_states: 0,
+            period_ambiguous: false
+        )
+    var min_v = samples_px[0]
+    var max_v = samples_px[0]
+    for v in samples_px:
+        if v < min_v:
+            min_v = v
+        if v > max_v:
+            max_v = v
+    if max_v == min_v:
+        return LoopAutocorrSummaryV1(
+            status: "FAIL_FROZEN_MOTION",
+            detected_period_samples: 0,
+            detected_period_ms: 0,
+            observed_periods: 0,
+            ordered_intermediate_states: 0,
+            period_ambiguous: false
+        )
+    # Count distinct sample values as ordered intermediate states observed.
+    var distinct_vals: [i64] = []
+    for v in samples_px:
+        var seen = false
+        for d in distinct_vals:
+            if d == v:
+                seen = true
+                break
+        if not seen:
+            distinct_vals.push(v)
+
+    val max_lag = n / 3
+    if max_lag < 4:
+        return LoopAutocorrSummaryV1(
+            status: "INCONCLUSIVE_UNDERSAMPLED",
+            detected_period_samples: 0,
+            detected_period_ms: 0,
+            observed_periods: 0,
+            ordered_intermediate_states: distinct_vals.len(),
+            period_ambiguous: false
+        )
+    var best_lag: i64 = -1
+    var best_err: i64 = 9000000000000
+    var second_err: i64 = 9000000000000
+    var lag: i64 = 4
+    while lag <= max_lag:
+        var err_sum: i64 = 0
+        var i: i64 = 0
+        while i + lag < n:
+            val d = samples_px[i] - samples_px[i + lag]
+            err_sum = err_sum + (if d < 0: -d else: d)
+            i = i + 1
+        if err_sum < best_err:
+            if best_lag >= 0 and (lag % best_lag) != 0:
+                second_err = best_err
+            best_err = err_sum
+            best_lag = lag
+        elif best_lag >= 0 and (lag % best_lag) != 0 and err_sum < second_err:
+            second_err = err_sum
+        lag = lag + 1
+
+    val periods = if best_lag > 0: n / best_lag else: 0
+    val range_span = max_v - min_v
+    val ambiguous = (best_lag < 0) or (best_err > range_span * periods) or (second_err == best_err and best_err == 0 and best_lag < max_lag and (max_lag % 2 == 0))
+    val status = if periods < 3 or distinct_vals.len() < 3:
+        "INCONCLUSIVE_UNDERSAMPLED"
+    elif ambiguous:
+        "INCONCLUSIVE_AMBIGUOUS_PERIOD"
+    else:
+        "PASS"
+    LoopAutocorrSummaryV1(
+        status: status,
+        detected_period_samples: if best_lag > 0: best_lag else: 0,
+        detected_period_ms: if best_lag > 0: best_lag * sample_dt_ms else: 0,
+        observed_periods: periods,
+        ordered_intermediate_states: distinct_vals.len(),
+        period_ambiguous: ambiguous
+    )
+
+@allow(primitive_api)  # Motion suite verdict delegate matching Section 3a gate contract
+pub fn evaluate_motion_suite_oracle_v1(
+    has_clock_provenance: bool,
+    lost_capture_frames: i64,
+    primary_content_masked: bool,
+    dynamic_mask_pct: i64,
+    chrome_motion_px: i64,
+    simple_motion_px: i64,
+    is_loop: bool,
+    samples_px: [i64],
+    sample_dt_ms: i64,
+    period_drift_ms: i64,
+    max_checkpoint_diff_bps: i64
+) -> text:
+    """Evaluate Section 3a motion gate using loop autocorrelation + lost-frame guards."""
+    if is_loop:
+        val ac = analyze_loop_autocorr_v1(samples_px, sample_dt_ms)
+        return evaluate_motion_comparison_gate_v1(
+            has_clock_provenance, lost_capture_frames, primary_content_masked,
+            dynamic_mask_pct, 15, chrome_motion_px, simple_motion_px,
+            true, ac.observed_periods, ac.ordered_intermediate_states,
+            ac.period_ambiguous, period_drift_ms, 20, max_checkpoint_diff_bps, 50
+        )
+    evaluate_motion_comparison_gate_v1(
+        has_clock_provenance, lost_capture_frames, primary_content_masked,
+        dynamic_mask_pct, 15, chrome_motion_px, simple_motion_px,
+        false, 0, 0, false, 0, 20, max_checkpoint_diff_bps, 50
+    )

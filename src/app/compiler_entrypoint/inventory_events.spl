@@ -187,24 +187,52 @@ fn compiler_inventory_cursor_read_v1(
 # Wall bound for any inventory git subprocess. Raised 10 s -> 300 s on 2026-09-13
 # while the Windows untracked walk measured 47 s; remeasured 2026-11-03 at
 # 0.6 s (--cached) + 3.5 s (--others), so 120 s keeps ~25x margin without
-# hiding a regression for five minutes.
+# hiding a regression for five minutes. Cold-init `git ls-files` over a
+# freshly materialized 157k-file Windows worktree uses a 600 s bound (or
+# SIMPLE_SCV_GIT_TIMEOUT_MS override in 1000..1800000).
+fn _compiler_inventory_git_timeout_override_ms_v1() -> i64?:
+    val raw = env_get("SIMPLE_SCV_GIT_TIMEOUT_MS") ?? ""
+    if raw == "":
+        return None
+    val parsed = raw.trim().to_i64() ?? -1
+    if parsed >= 1000 and parsed <= 1800000:
+        return Some(parsed)
+    None
+
 fn compiler_inventory_git_bound_ms_v1() -> i64:
+    if val override_ms = _compiler_inventory_git_timeout_override_ms_v1():
+        return override_ms
+    if (env_get("SIMPLE_SCV_INVENTORY_COLD_INIT") ?? "") == "1":
+        return 600000
     120000
+
+fn compiler_inventory_cold_git_bound_ms_v1() -> i64:
+    if val override_ms = _compiler_inventory_git_timeout_override_ms_v1():
+        return override_ms
+    if host_os() == "windows":
+        return 600000
+    val base = compiler_inventory_git_bound_ms_v1()
+    if base > 600000: base else: 600000
 
 fn compiler_inventory_git_lines_v1(root: text, args: [text]) -> text?:
     _compiler_inventory_git_lines_traced_v1(root, args, None, 0)
 
-fn _compiler_inventory_git_lines_traced_v1(root: text, args: [text],
-        trace: CompilerInventoryTraceV1?, query_kind: i64) -> text?:
+fn _compiler_inventory_git_lines_with_bound_traced_v1(root: text, args: [text],
+        bound_ms: i64, trace: CompilerInventoryTraceV1?, query_kind: i64) -> text?:
     val (stdout, _stderr, status) = process_run_bounded(
         # 10s was too short: cold-init `ls-files` over ~60k files takes ~23s on
         # Windows and timed out, failing every refresh with git-event-refresh-failed.
         "git", ["-C", root, "--no-optional-locks"] + args,
-        compiler_inventory_git_bound_ms_v1(), 16 * 1024 * 1024)
+        bound_ms, 16 * 1024 * 1024)
     if trace.is_some(): trace!.captured_query(query_kind, status, stdout)
     if status != 0:
         return None
     Some(stdout)
+
+fn _compiler_inventory_git_lines_traced_v1(root: text, args: [text],
+        trace: CompilerInventoryTraceV1?, query_kind: i64) -> text?:
+    _compiler_inventory_git_lines_with_bound_traced_v1(
+        root, args, compiler_inventory_git_bound_ms_v1(), trace, query_kind)
 
 fn compiler_inventory_git_head_v1(root: text) -> text:
     val output = compiler_inventory_git_lines_v1(root, ["rev-parse", "HEAD"])
@@ -514,9 +542,10 @@ fn _compiler_inventory_git_events_traced_cost_v1(
         # --modified adds a `C` row (worktree differs from the index, deleted
         # included) beside the `H` row; with staged-only changes those are the
         # dirty tracked paths the sidecar must name.
-        val listed = _compiler_inventory_git_lines_traced_v1(
+        val listed = _compiler_inventory_git_lines_with_bound_traced_v1(
             root, ["-c", "core.quotePath=false", "ls-files", "-t",
-                "--cached", "--others", "--modified", "--exclude-standard", "--"] + source_roots, trace, 1)
+                "--cached", "--others", "--modified", "--exclude-standard", "--"] + source_roots,
+            compiler_inventory_cold_git_bound_ms_v1(), trace, 1)
         if listed.is_none():
             return Err("git-ls-files-failed")
         val staged = compiler_inventory_git_lines_v1(
@@ -1841,7 +1870,7 @@ fn compiler_inventory_refresh_native_filesystem_v1(
     CompilerInventoryRefreshV1(
         true, "ok", inventory.digest, inventory.inventory!.generation)
 
-export compiler_inventory_git_lines_v1, compiler_inventory_git_bound_ms_v1
+export compiler_inventory_git_lines_v1, compiler_inventory_git_bound_ms_v1, compiler_inventory_cold_git_bound_ms_v1
 export compiler_inventory_refresh_native_filesystem_v1
 export compiler_inventory_gc_v1, COMPILER_INVENTORY_GC_MIN_AGE_S
 export compiler_inventory_cursor_present_v1, compiler_inventory_admit_extra_roots_v1

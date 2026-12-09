@@ -30,11 +30,19 @@ use compiler.frontend.core.flat_pool_packed_v1.{SpabDigestV1, flat_packed_encode
     SPAB_SUBJECT_SOURCE, SPAB_SUBJECT_COMPILER, SPAB_SUBJECT_BODY}
 use compiler.core.ast.{expr_count, stmt_count}
 use compiler.common.cache_contract.hash_algorithm_registry_v1.{HASH_ALGO_SHA256_V1, HASH_ALGO_XXH3_128_V1}
+use compiler.common.cache_contract.canonical_cache_codec_v1.{
+    FrozenPayloadFormatV1,
+    canonical_frozen_immutable_encode_parts_v1,
+    canonical_frozen_immutable_decode_v1
+}
 use compiler.common.data.data_schema_contracts.{DataPolicyRuleV1, DataPolicyChoiceV1, DataSchemaDiagnosticV1}
 use compiler.common.data.data_schema_resolver.{data_attr_storage_resolve_v1, data_policy_rules_from_sdn_v1}
-use compiler.common.data.node_lifecycle_contracts.{PhaseCellTableV1, PhaseAwaitOutcomeV1,
+use compiler.common.data.node_lifecycle_contracts.{
+    PhaseCellTableV1, PhaseAwaitOutcomeV1,
     phase_cell_table_new_v1, phase_cell_declare_v1, phase_cell_publish_v1, phase_cell_await_v1,
-    phase_cell_key_v1}
+    phase_cell_key_v1
+}
+use std.common.crypto.sha256.{sha256_text}
 use std.nogc_sync_mut.sffi.runtime.{xxh3_128_text}
 use std.nogc_sync_mut.io_runtime.{time_now_unix_micros}
 
@@ -47,6 +55,7 @@ pub val AST_MODULE_NODES_ATTR_V1: text = "nodes"
 pub val AST_STORAGE_BOXED_TOKEN_V1: text = "direct"
 pub val AST_STORAGE_SNAPSHOT_TOKEN_V1: text = "column"
 pub val AST_SNAPSHOT_PHASE_V1: text = "ast"
+pub val AST_FROZEN_SCHEMA_ID_V1: text = "simple.frozen-ast-spab/v1"
 # Compiler-identity digest subject of an in-memory snapshot: it never leaves
 # the process, so the identity is the snapshot format, not a cache scope.
 val _SNAPSHOT_FORMAT_V1: text = "compiler.ast.pool_snapshot.v1"
@@ -180,7 +189,9 @@ pub fn ast_snapshot_store_publish_v1(store: AstPoolSnapshotStoreV1, snap: AstPoo
     else:
         phase_cell_declare_v1(store.cells, AST_SNAPSHOT_PHASE_V1, snap.module)?
     val published = phase_cell_publish_v1(declared, key, snap.digest)?
-    var snapshots = store.snapshots
+    var snapshots: Dict<text, AstPoolSnapshotV1> = {}
+    for sk in store.snapshots.keys():
+        snapshots[sk] = store.snapshots[sk]
     snapshots[key] = snap
     Ok(AstPoolSnapshotStoreV1(cells: published.0, snapshots: snapshots))
 
@@ -200,3 +211,317 @@ pub fn ast_snapshot_store_await_v1(store: AstPoolSnapshotStoreV1, consumer: text
         cells = phase_cell_declare_v1(cells, AST_SNAPSHOT_PHASE_V1, module)?
     val awaited = phase_cell_await_v1(cells, consumer, key)?
     Ok((AstPoolSnapshotStoreV1(cells: awaited.0, snapshots: store.snapshots), awaited.1))
+
+# ---------------------------------------------------------------------------
+# AsyncInitPort + Kind-6 FrozenImmutable (.spab / FRZNIMM1) adoption
+# ---------------------------------------------------------------------------
+# reason: port decouples 10.frontend/snapshot from compiler.common.data.async_init_registry_v1 and nogc_async_mut
+@allow(primitive_api)
+pub struct AstSnapshotAsyncInitPortV1:
+    new_fn: fn(i64) -> i64
+    claim_fn: fn(i64, text, text, i64) -> Result<i64, text>
+    publish_fn: fn(i64, text, text, i64, text) -> Result<bool, text>
+    fail_fn: fn(i64, text, text, i64, text) -> Result<bool, text>
+    await_fn: fn(i64, text, text, text) -> Result<PhaseAwaitOutcomeV1, text>
+    slot_id_fn: fn(i64, text, text) -> i64
+    wait_state_fn: fn(i64, i64) -> i64
+    slot_count_fn: fn(i64) -> i64
+
+# reason: producer permit carries module identity, wait-port slot ordinal, epoch, and attempt counter
+@allow(primitive_api)
+pub struct AstSnapshotProducerPermitV1:
+    module: text
+    attr: text
+    slot_id: i64
+    epoch: i64
+    attempt: i64
+
+@support_async_immutable("snapshot_digest", "frozen_envelope")
+pub class AstModuleSnapshotCellV1:
+    module_name: text
+    snapshot_digest: text
+    frozen_envelope: [u8]
+
+# reason: store tracks opaque port registry handle and epoch without nogc_async_mut deps
+@allow(primitive_api)
+pub struct AstPoolAsyncSnapshotStoreV1:
+    port: AstSnapshotAsyncInitPortV1?
+    registry_handle: i64
+    epoch: i64
+    cells: Dict<text, AstModuleSnapshotCellV1>
+    snapshots: Dict<text, AstPoolSnapshotV1>
+    frozen_envelopes: Dict<text, [u8]>
+
+fn _ast_clone_cells_v1(src: Dict<text, AstModuleSnapshotCellV1>) -> Dict<text, AstModuleSnapshotCellV1>:
+    var out: Dict<text, AstModuleSnapshotCellV1> = {}
+    for k in src.keys():
+        out[k] = src[k]
+    out
+
+fn _ast_clone_snaps_v1(src: Dict<text, AstPoolSnapshotV1>) -> Dict<text, AstPoolSnapshotV1>:
+    var out: Dict<text, AstPoolSnapshotV1> = {}
+    for k in src.keys():
+        out[k] = src[k]
+    out
+
+fn _ast_clone_envelopes_v1(src: Dict<text, [u8]>) -> Dict<text, [u8]>:
+    var out: Dict<text, [u8]> = {}
+    for k in src.keys():
+        out[k] = src[k]
+    out
+
+fn _ast_default_type_args_digest_v1(module: text, type_args_digest: text) -> text:
+    if type_args_digest != "":
+        return type_args_digest
+    sha256_text("ast-pool-snapshot/v1:" + module)
+
+# reason: build epoch integer forwarded to injected AsyncInitRegistryV1 port
+@allow(primitive_api)
+pub fn ast_snapshot_async_store_new_v1(
+    epoch: i64 = 1,
+    port: AstSnapshotAsyncInitPortV1? = None
+) -> AstPoolAsyncSnapshotStoreV1:
+    val reg_handle = match port:
+        case Some(p): (p.new_fn)(epoch)
+        case None: -1
+    val cells: Dict<text, AstModuleSnapshotCellV1> = {}
+    val snaps: Dict<text, AstPoolSnapshotV1> = {}
+    val envs: Dict<text, [u8]> = {}
+    AstPoolAsyncSnapshotStoreV1(
+        port: port,
+        registry_handle: reg_handle,
+        epoch: epoch,
+        cells: cells,
+        snapshots: snaps,
+        frozen_envelopes: envs
+    )
+
+# reason: producer attempt counter forwarded to injected AsyncInitRegistryV1 port
+@allow(primitive_api)
+pub fn ast_snapshot_async_claim_v1(
+    store: AstPoolAsyncSnapshotStoreV1, module: text, attempt: i64 = 1
+) -> Result<(AstPoolAsyncSnapshotStoreV1, AstSnapshotProducerPermitV1), text>:
+    if module == "":
+        return Err("ast async snapshot: module name must not be empty")
+    if store.cells.contains_key(module):
+        return Err("E_ASYNC_INIT_DUPLICATE: ast snapshot '{module}' already claimed")
+    val p = match store.port:
+        case Some(port): port
+        case None: return Err("E_ASYNC_INIT_MISSING: AstSnapshotAsyncInitPortV1 is not configured")
+    val slot_id = (p.claim_fn)(store.registry_handle, module, AST_SNAPSHOT_PHASE_V1, attempt)?
+    var next_cells = _ast_clone_cells_v1(store.cells)
+    next_cells[module] = AstModuleSnapshotCellV1(
+        module_name: module,
+        snapshot_digest: "",
+        frozen_envelope: []
+    )
+    val next_store = AstPoolAsyncSnapshotStoreV1(
+        port: store.port,
+        registry_handle: store.registry_handle,
+        epoch: store.epoch,
+        cells: next_cells,
+        snapshots: store.snapshots,
+        frozen_envelopes: store.frozen_envelopes
+    )
+    val permit = AstSnapshotProducerPermitV1(
+        module: module,
+        attr: AST_SNAPSHOT_PHASE_V1,
+        slot_id: slot_id,
+        epoch: store.epoch,
+        attempt: attempt
+    )
+    Ok((next_store, permit))
+
+pub fn ast_snapshot_async_publish_claimed_v1(
+    store: AstPoolAsyncSnapshotStoreV1,
+    permit: AstSnapshotProducerPermitV1,
+    snap: AstPoolSnapshotV1
+) -> Result<AstPoolAsyncSnapshotStoreV1, text>:
+    val key = ast_snapshot_cell_key_v1(snap.module)
+    if store.snapshots.contains_key(key):
+        return Err("E_ASYNC_INIT_DUPLICATE: ast snapshot '{snap.module}' is already published")
+    if permit.module != snap.module:
+        return Err("E_ASYNC_INIT_STALE: permit module mismatch for '{snap.module}'")
+    val p = match store.port:
+        case Some(port): port
+        case None: return Err("E_ASYNC_INIT_MISSING: AstSnapshotAsyncInitPortV1 is not configured")
+    val _ok = (p.publish_fn)(store.registry_handle, snap.module, permit.attr, permit.attempt, snap.digest)?
+    var next_snaps = _ast_clone_snaps_v1(store.snapshots)
+    next_snaps[key] = snap
+    var next_cells = _ast_clone_cells_v1(store.cells)
+    next_cells[snap.module] = AstModuleSnapshotCellV1(
+        module_name: snap.module,
+        snapshot_digest: snap.digest,
+        frozen_envelope: []
+    )
+    Ok(AstPoolAsyncSnapshotStoreV1(
+        port: store.port,
+        registry_handle: store.registry_handle,
+        epoch: store.epoch,
+        cells: next_cells,
+        snapshots: next_snaps,
+        frozen_envelopes: store.frozen_envelopes
+    ))
+
+# reason: producer attempt counter forwarded to injected AsyncInitRegistryV1 port
+@allow(primitive_api)
+pub fn ast_snapshot_async_publish_v1(
+    store: AstPoolAsyncSnapshotStoreV1,
+    snap: AstPoolSnapshotV1,
+    attempt: i64 = 1
+) -> Result<AstPoolAsyncSnapshotStoreV1, text>:
+    val claimed = ast_snapshot_async_claim_v1(store, snap.module, attempt)?
+    ast_snapshot_async_publish_claimed_v1(claimed.0, claimed.1, snap)
+
+pub fn ast_snapshot_async_fail_claimed_v1(
+    store: AstPoolAsyncSnapshotStoreV1,
+    permit: AstSnapshotProducerPermitV1,
+    reason: text
+) -> Result<AstPoolAsyncSnapshotStoreV1, text>:
+    val p = match store.port:
+        case Some(port): port
+        case None: return Err("E_ASYNC_INIT_MISSING: AstSnapshotAsyncInitPortV1 is not configured")
+    val _ok = (p.fail_fn)(store.registry_handle, permit.module, permit.attr, permit.attempt, reason)?
+    Ok(store)
+
+pub fn ast_snapshot_async_await_v1(
+    store: AstPoolAsyncSnapshotStoreV1,
+    consumer: text,
+    module: text
+) -> Result<(AstPoolAsyncSnapshotStoreV1, PhaseAwaitOutcomeV1), text>:
+    if not store.cells.contains_key(module):
+        return Err("E_ASYNC_INIT_MISSING: ast snapshot '{module}' has no claimed producer")
+    val p = match store.port:
+        case Some(port): port
+        case None: return Err("E_ASYNC_INIT_MISSING: AstSnapshotAsyncInitPortV1 is not configured")
+    val outcome = (p.await_fn)(store.registry_handle, consumer, module, AST_SNAPSHOT_PHASE_V1)?
+    Ok((store, outcome))
+
+pub fn ast_snapshot_async_get_v1(
+    store: AstPoolAsyncSnapshotStoreV1, module: text
+) -> Result<AstPoolSnapshotV1, text>:
+    val key = ast_snapshot_cell_key_v1(module)
+    if not store.snapshots.contains_key(key):
+        return Err("E_ATTR_NOT_READY: ast snapshot '{module}' is not published")
+    Ok(store.snapshots[key])
+
+# reason: returns numeric wait-port slot ordinal for a module AST cell, or -1 if unregistered
+@allow(primitive_api)
+pub fn ast_snapshot_async_slot_id_v1(store: AstPoolAsyncSnapshotStoreV1, module: text) -> i64:
+    if not store.cells.contains_key(module):
+        return -1
+    match store.port:
+        case Some(p): (p.slot_id_fn)(store.registry_handle, module, AST_SNAPSHOT_PHASE_V1)
+        case None: -1
+
+# reason: returns packed wait-port state u32 for a module AST cell, or -1 if unregistered
+@allow(primitive_api)
+pub fn ast_snapshot_async_wait_state_v1(store: AstPoolAsyncSnapshotStoreV1, module: text) -> i64:
+    val sid = ast_snapshot_async_slot_id_v1(store, module)
+    if sid < 0:
+        return -1
+    match store.port:
+        case Some(p): (p.wait_state_fn)(store.registry_handle, sid)
+        case None: -1
+
+# reason: returns allocated async slot count for AST snapshots (0 when unused)
+@allow(primitive_api)
+pub fn ast_snapshot_async_slot_count_v1(store: AstPoolAsyncSnapshotStoreV1) -> i64:
+    match store.port:
+        case Some(p): (p.slot_count_fn)(store.registry_handle)
+        case None: 0
+
+pub fn ast_pool_snapshot_to_frozen_kind6_v1(
+    snap: AstPoolSnapshotV1,
+    revision_id: text,
+    type_args_digest: text = ""
+) -> Result<[u8], text>:
+    val view = flat_packed_view_v1(snap.bytes)
+    if not view.valid:
+        return Err("E_FROZEN_TAMPERED: ast snapshot '{snap.module}' spab view invalid: {view.reason}")
+    if view.digest(SPAB_SUBJECT_BODY, HASH_ALGO_SHA256_V1) != snap.digest:
+        return Err("E_FROZEN_TAMPERED: ast snapshot '{snap.module}' body digest mismatch")
+    val resolved_args = _ast_default_type_args_digest_v1(snap.module, type_args_digest)
+    canonical_frozen_immutable_encode_parts_v1(
+        AST_FROZEN_SCHEMA_ID_V1, resolved_args, revision_id,
+        FrozenPayloadFormatV1.Spab, snap.bytes)
+
+pub fn ast_pool_snapshot_from_frozen_kind6_v1(
+    encoded: [u8],
+    module: text,
+    path: text,
+    source: text,
+    revision_id: text,
+    type_args_digest: text = ""
+) -> Result<AstPoolSnapshotV1, text>:
+    val resolved_args = _ast_default_type_args_digest_v1(module, type_args_digest)
+    val dec = canonical_frozen_immutable_decode_v1(
+        encoded, AST_FROZEN_SCHEMA_ID_V1, resolved_args, revision_id)
+    if not dec.ok:
+        return Err(dec.error)
+    val obj = match dec.value:
+        case Some(v): v
+        case None: return Err("E_FROZEN_TAMPERED: missing decoded kind-6 ast payload")
+    val fmt_ok = match obj.payload_format:
+        case FrozenPayloadFormatV1.Spab: true
+        case _: false
+    if not fmt_ok:
+        return Err("E_FROZEN_TAMPERED: unexpected kind-6 ast payload format")
+    val view = flat_packed_view_v1(obj.payload_bytes)
+    if not view.valid:
+        return Err("E_FROZEN_TAMPERED: decoded ast spab does not validate: {view.reason}")
+    val expected_source_key = xxh3_128_text(source)
+    val blob_source_key = view.digest(SPAB_SUBJECT_SOURCE, HASH_ALGO_XXH3_128_V1)
+    if blob_source_key == "" or blob_source_key != expected_source_key:
+        return Err("E_FROZEN_TAMPERED: ast snapshot '{module}' source key missing or mismatch")
+    val digest = view.digest(SPAB_SUBJECT_BODY, HASH_ALGO_SHA256_V1)
+    if digest == "":
+        return Err("E_FROZEN_TAMPERED: ast snapshot '{module}' missing body digest")
+    Ok(AstPoolSnapshotV1(
+        module: module,
+        path: path,
+        source: source,
+        source_key: expected_source_key,
+        bytes: obj.payload_bytes,
+        node_count: 0,
+        digest: digest,
+        parse_us: 0,
+        encode_us: 0
+    ))
+
+# reason: producer attempt counter forwarded to injected AsyncInitRegistryV1 port
+@allow(primitive_api)
+pub fn ast_snapshot_async_publish_frozen_kind6_v1(
+    store: AstPoolAsyncSnapshotStoreV1,
+    snap: AstPoolSnapshotV1,
+    revision_id: text,
+    type_args_digest: text = "",
+    attempt: i64 = 1
+) -> Result<AstPoolAsyncSnapshotStoreV1, text>:
+    val frozen_bytes = ast_pool_snapshot_to_frozen_kind6_v1(snap, revision_id, type_args_digest)?
+    val published = ast_snapshot_async_publish_v1(store, snap, attempt)?
+    val key = ast_snapshot_cell_key_v1(snap.module)
+    var next_envs = _ast_clone_envelopes_v1(published.frozen_envelopes)
+    next_envs[key] = frozen_bytes
+    var next_cells = _ast_clone_cells_v1(published.cells)
+    next_cells[snap.module] = AstModuleSnapshotCellV1(
+        module_name: snap.module,
+        snapshot_digest: snap.digest,
+        frozen_envelope: frozen_bytes
+    )
+    Ok(AstPoolAsyncSnapshotStoreV1(
+        port: published.port,
+        registry_handle: published.registry_handle,
+        epoch: published.epoch,
+        cells: next_cells,
+        snapshots: published.snapshots,
+        frozen_envelopes: next_envs
+    ))
+
+pub fn ast_snapshot_async_get_frozen_kind6_v1(
+    store: AstPoolAsyncSnapshotStoreV1, module: text
+) -> Result<[u8], text>:
+    val key = ast_snapshot_cell_key_v1(module)
+    if not store.frozen_envelopes.contains_key(key):
+        return Err("E_ATTR_NOT_READY: frozen kind-6 ast envelope for '{module}' is not published")
+    Ok(store.frozen_envelopes[key])

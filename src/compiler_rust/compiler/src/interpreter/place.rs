@@ -574,19 +574,9 @@ pub(crate) fn sync_module_global(env: &mut Env, root: &str) {
             }
         }
     }
-    MODULE_GLOBALS.with(|cell| {
-        // Peek before the write borrow: borrow_mut() on this generation-tracked
-        // cell invalidates every owned-env template (2026-08-21 stall record).
-        if !cell.borrow().contains_key(root) {
-            return;
-        }
-        let mut globals = cell.borrow_mut();
-        {
-            if let Some(updated) = env.get(root) {
-                globals.insert(root.to_string(), updated.clone());
-            }
-        }
-    });
+    if let Some(updated) = env.get(root).cloned() {
+        super::interpreter_helpers::sync_flat_global(root, &updated);
+    }
 }
 
 /// Produce an updated copy of the place's ROOT value with `value` stored at the

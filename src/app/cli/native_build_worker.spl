@@ -3,6 +3,8 @@ use app.io.env_ops.{env_get}
 use app.io.file_ops.{file_append}
 use app.cli.native_build_worker_entry.{run_native_build_worker_entry,
     native_build_worker_publish_failure_receipt_v1}
+use compiler.driver.driver_build.win_mapped_worker_pool_v1.{
+    win_shm_args_has_persistent_flag_v1}
 # This source entry remains the fallback for older CLI images. Their
 # `simple run` interpreter resolves
 # `compiler.driver.bootstrap_k1_selected` to the fail-closed stub
@@ -69,6 +71,11 @@ fn native_build_entry_args() -> [text]:
         i = i + 1
     args
 
+# reason: CLI flag predicate exposes persistent-shm mode selection for tests
+@allow(primitive_api)
+pub fn native_build_worker_is_persistent_shm_v1(args: [text]) -> bool:
+    win_shm_args_has_persistent_flag_v1(args)
+
 fn main() -> i64:
     if (env_get("SIMPLE_NATIVE_BUILD_WORKER") ?? "") != "1":
         print "error: native_build_worker.spl is an internal entrypoint"
@@ -89,10 +96,16 @@ fn main() -> i64:
         print "error: PLUG-E-TABLE: native-build worker backend composition refused: {diag}"
         val _r = native_build_worker_publish_failure_receipt_v1(native_build_entry_args(), 1, "PLUG-E-TABLE: native-build worker backend composition refused: {diag}")
         rt_exit(1)
-    mem_probe_dump("worker_entry")
+    val entry_args = native_build_entry_args()
+    val persistent_shm = native_build_worker_is_persistent_shm_v1(entry_args)
+    if persistent_shm and mem_probe_enabled():
+        eprint("[MEMPROBE] mode=persistent-shm")
+    if not persistent_shm:
+        mem_probe_dump("worker_entry")
     val phase_profile_sink = env_get("SIMPLE_COMPILER_PHASE_PROFILE_FILE") ?? ""
     if phase_profile_sink != "":
         val _ = file_append(phase_profile_sink, "native-build:worker-enter\n")
-    val worker_rc = run_native_build_worker_entry(native_build_entry_args())
-    mem_probe_dump("worker_exit")
+    val worker_rc = run_native_build_worker_entry(entry_args)
+    if not persistent_shm:
+        mem_probe_dump("worker_exit")
     worker_rc

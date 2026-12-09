@@ -1923,3 +1923,43 @@ iteration cannot see a wrong free at list end; hold the alias in an outer
   dict handle stayed the same across three modules, which suggests sharing but
   does not prove it. Do not rely on either when a table crosses a nested
   lowering.
+
+## 2026-12-08 — per-binding / per-method-call scans inside one module's transient scope
+
+- Everything allocated while one module is lowered is retained until the module's scope
+  ends, so a per-binding or per-call helper that allocates is multiplied by the size of the
+  module. The full-CLI MIR worker was killed in `switch_operators_calls`
+  (`doc/08_tracking/bug/mir_shard_first_module_lowering_growth_2026-12-08.md`).
+- Read one local in place: `MirBuilder.local_short_borrow(id)` and
+  `copy_local_short_provenance` go through `_local_position`. Never write
+  `for definition in self.builder.locals`: it binds each element to a `MirLocal` copy.
+- Read one symbol's kind with a `SymbolTable.symbol_is_*_scalar_raw(raw)` accessor
+  (`symbol_is_type_param_scalar_raw`, `symbol_is_type_declaration_scalar_raw`). On a hot
+  path, never use `get_symbol_raw(...)` just for `.kind`: it allocates an Option box.
+- The `compute_struct_return_releases_v1` walkers (about 1 GiB on that module) now share
+  one per-function body index; see the 2026-12-09 section below.
+- To measure one heavy module from the same starting state, seed the MIR queue with
+  claims for every other module. A claim file is `sha256(module name).claim` holding
+  `owner\nname\nkey\n`. The worker then lowers only the unclaimed targets.
+
+## 2026-12-09 — returned-struct release scan: one body index per function
+
+- `compute_struct_return_releases_v1` (`_MirLowering/returned_struct_free_v1.spl`) asks
+  many whole-body questions about each candidate `Let`: escape, mentions, tail mentions,
+  lends, pushes, scalar field / unwrap chains, read exemptions, iteration, wrapped reads,
+  variant tests. Each used to be a fresh `hir_children_of` BFS over `fn_.body`, and every
+  walk's child arrays stay alive until the module's transient scope ends.
+- `RsfBodyIndexV1` lists the body once in `hir_children_of` preorder: `nodes` plus `kind` /
+  `sym` / `aux` / `aux2` columns and `end[i]` (subtree end). It is built lazily by
+  `ensure_v1` on the first question and is local to `compute` (a `MirLowering` field would
+  have to be listed in `transient_owner.spl`'s promote list). It is a class, so it is passed
+  by reference.
+- Porting a walk: "do not descend" is `i = end[i]`; a `Let`'s init starts at `end[i + 1]`
+  (child 1 is the declared type); a block's statements and value are consecutive siblings,
+  so a let's tail is the next `rest` siblings after `end[let_pos]`. DFS order is safe only
+  because every question is a count or any/all — keep it that way.
+- Keep the per-node rule identical; a prefilter may only skip nodes the original rule
+  ignores. Module-prologue passes (`compute_entry_copy_params_v1` and friends) still use
+  the walks, and `returned_struct_free_body_index_spec.spl` compares every indexed question
+  with its walk for every symbol of a fixture. Add a new question there when you port one.
+  `returned_struct_free_let_verdicts_spec.spl` pins the per-let verdicts on both lanes.

@@ -7,7 +7,7 @@ use std.nogc_sync_mut.io.sysinfo_ops.{getpid, hostname}
 use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros, timestamp_year, timestamp_month, timestamp_day, timestamp_hour, timestamp_minute, timestamp_second}
 use std.test_runner.string_interner.TestDbStringInterner
 use std.test_runner.test_db_types.{TestStatus, TrdFileRecord, TrdSuiteRecord, TrdTestRecord, TrdCounterRecord, TrdTimingSummary, TrdTimingRun, TrdChangeEvent, TrdRunRecord, TrdResourceRunRecord, TimingConfig, status_to_str, change_type_str, is_flaky_change}
-use std.test_runner.test_db_io.{DB_PATH, RUNS_PATH, read_db_file, write_db_file_locked}
+use std.test_runner.test_db_io.{DB_PATH, RUNS_PATH, read_db_file, read_db_file_with_revision, write_db_file_locked, write_db_file_locked_expected}
 use std.test_runner.test_db_parser.{parse_stable_db, parse_volatile_db, ParsedStableDb, ParsedVolatileDb}
 use std.test_runner.test_db_serializer.{serialize_stable_db, serialize_volatile_db}
 use std.test_runner.test_stats.{compute_statistics, compute_percentiles, detect_outliers_iqr, sort_f64, percentile_at, abs_f64, detect_flaky_test}
@@ -33,6 +33,9 @@ struct TestDatabase:
     _suite_index: Dict<text, i64>      # "{file_id}:{name_str}" -> suite_id
     _counter_index: Dict<i64, i64>     # test_id -> index in counters
     _timing_index: Dict<i64, i64>      # test_id -> index in timing
+    _stable_revision: text
+    _volatile_revision: text
+    _loaded_path: text
 
 impl TestDatabase:
     static fn empty() -> TestDatabase:
@@ -51,7 +54,10 @@ impl TestDatabase:
             _file_index: {},
             _suite_index: {},
             _counter_index: {},
-            _timing_index: {}
+            _timing_index: {},
+            _stable_revision: "",
+            _volatile_revision: "",
+            _loaded_path: ""
         )
 
     # -----------------------------------------------------------------
@@ -84,11 +90,14 @@ impl TestDatabase:
     static fn load() -> Result<TestDatabase, text>:
         var db = TestDatabase.empty()
 
-        # Load stable data
-        val stable_result = read_db_file(DB_PATH)
-        val stable_content = match stable_result:
-            Ok(content): content
+        # Load stable data and capture loaded revision
+        val stable_result = read_db_file_with_revision(DB_PATH)
+        val stable_pair = match stable_result:
+            Ok(pair): pair
             Err(message): return Err(message)
+        val stable_content = stable_pair.0
+        db._stable_revision = stable_pair.1
+        db._loaded_path = DB_PATH
         if stable_content.trim() != "":
             val parsed = parse_stable_db(stable_content)
             if parsed.integrity_error != "":
@@ -99,13 +108,15 @@ impl TestDatabase:
             db.tests = parsed.tests
             db.resource_runs = parsed.resource_runs
 
-        # Load volatile data
-        val volatile_result = read_db_file(RUNS_PATH)
+        # Load volatile data and capture loaded revision
+        val volatile_result = read_db_file_with_revision(RUNS_PATH)
         match volatile_result:
             Err(message):
                 # Volatile data is optional - log warning but continue
                 print "Warning: Could not read {RUNS_PATH}: {message}"
-            Ok(volatile_content):
+            Ok(volatile_pair):
+                val volatile_content = volatile_pair.0
+                db._volatile_revision = volatile_pair.1
                 if volatile_content.trim() != "":
                     val parsed_vol = parse_volatile_db(volatile_content)
                     db.counters = parsed_vol.counters
@@ -122,26 +133,30 @@ impl TestDatabase:
     # -----------------------------------------------------------------
 
     me save() -> Result<(), text>:
-        # Save stable data
+        # Save stable data with loaded revision check
         val stable_content = serialize_stable_db(
             self.interner, self.files, self.suites, self.tests, self.resource_runs
         )
         val stable_check = parse_stable_db(stable_content)
         if stable_check.integrity_error != "":
             return Err("Refusing to save invalid test database: {stable_check.integrity_error}")
-        val stable_result = write_db_file_locked(DB_PATH, stable_content)
+        val expected_stable = if self._loaded_path == DB_PATH: self._stable_revision else: ""
+        val stable_result = write_db_file_locked_expected(DB_PATH, stable_content, expected_stable)
         match stable_result:
-            Ok(_): ()
+            Ok(new_rev):
+                self._stable_revision = new_rev
+                self._loaded_path = DB_PATH
             Err(message): return Err(message)
 
-        # Save volatile data
+        # Save volatile data with loaded revision check
         val volatile_content = serialize_volatile_db(
             self.counters, self.timing, self.timing_runs,
             self.changes, self.test_runs
         )
-        val volatile_result = write_db_file_locked(RUNS_PATH, volatile_content)
+        val volatile_result = write_db_file_locked_expected(RUNS_PATH, volatile_content, self._volatile_revision)
         match volatile_result:
-            Ok(_): ()
+            Ok(new_vrev):
+                self._volatile_revision = new_vrev
             Err(message): return Err(message)
 
         self.dirty = false
@@ -153,10 +168,13 @@ impl TestDatabase:
 
     static fn load_from(path: text) -> Result<TestDatabase, text>:
         var db = TestDatabase.empty()
-        val stable_result = read_db_file(path)
-        val stable_content = match stable_result:
-            Ok(content): content
+        val stable_result = read_db_file_with_revision(path)
+        val stable_pair = match stable_result:
+            Ok(pair): pair
             Err(message): return Err(message)
+        val stable_content = stable_pair.0
+        db._stable_revision = stable_pair.1
+        db._loaded_path = path
         if stable_content.trim() != "":
             val parsed = parse_stable_db(stable_content)
             if parsed.integrity_error != "":
@@ -176,9 +194,12 @@ impl TestDatabase:
         val stable_check = parse_stable_db(stable_content)
         if stable_check.integrity_error != "":
             return Err("Refusing to save invalid test database: {stable_check.integrity_error}")
-        val stable_result = write_db_file_locked(path, stable_content)
+        val expected = if self._loaded_path == path: self._stable_revision else: ""
+        val stable_result = write_db_file_locked_expected(path, stable_content, expected)
         match stable_result:
-            Ok(_): ()
+            Ok(new_rev):
+                self._stable_revision = new_rev
+                self._loaded_path = path
             Err(message): return Err(message)
         self.dirty = false
         Ok(())

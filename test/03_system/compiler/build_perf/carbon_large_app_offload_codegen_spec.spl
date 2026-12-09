@@ -1,0 +1,525 @@
+"""
+## Purpose and audience
+
+System-level acceptance suite (`SCN-OFFLOAD-001`..`SCN-OFFLOAD-006`) for
+Carbon Large-App Offload Codegen (`1,000+` modules): unified single-pass
+`--entry` / `--entry-closure` routing, fail-closed `UnitOffloadClassifierV1`
+4-class partitioning, BuildRunner Ed25519-signed remote offload with zero-copy
+CAS handoff, canonical `iface_digest` prebuilt Carbon pack zero-codegen reuse,
+`1,024`-module latency/RSS/phase-attribution qualification via
+`OffloadScaleQualificationV1`, and monotonic zero-window `LinkerTransportPlanV1`.
+
+## Operator workflow
+
+SIMPLE_LIB=src bin/simple test test/03_system/compiler/build_perf/carbon_large_app_offload_codegen_spec.spl --mode=interpreter
+
+## Verification guidance
+
+All 6 `SCN-OFFLOAD-001..006` scenarios exercise the real landed modules in
+`compiler.driver.driver_build.*`, `app.build.std_archive.*`,
+`app.buildrunner.unit_offload_cas_v1`, and
+`compiler.backend.linker.object_handoff_link_bridge_v1` using built-in matchers
+only (`to_equal`, `to_be`, `to_be_nil`, `to_contain`, `to_start_with`,
+`to_end_with`, `to_be_greater_than`, `to_be_less_than`).
+"""
+# @manual_section: primary
+# @tag: system, compiler, build_perf, offload, spipe
+# @req REQ-OFFLOAD-001 REQ-OFFLOAD-002 REQ-OFFLOAD-003 REQ-OFFLOAD-004 REQ-OFFLOAD-005 REQ-OFFLOAD-006
+# @req NFR-OFFLOAD-001 NFR-OFFLOAD-002 NFR-OFFLOAD-003 NFR-OFFLOAD-004 NFR-OFFLOAD-005 NFR-OFFLOAD-007
+
+use std.spec.{describe, context, it, step, expect}
+use std.io_runtime.{file_exists, file_read, file_write, dir_create_all, dir_remove_all}
+use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
+use compiler.driver.driver_build.unit_offload_classifier_v1.{
+    UNIT_OFFLOAD_CLASS_PURE_ORDINARY, UNIT_OFFLOAD_CLASS_MACRO_BARRIER,
+    UNIT_OFFLOAD_CLASS_AOP_WEAVE, UNIT_OFFLOAD_CLASS_TLDR_FALLBACK
+}
+use compiler.driver.driver_build.unit_action_key_v1.{
+    UnitActionDepV1, UnitOffloadDispatchUnitV1, UnitOffloadDispatchPlanV1,
+    unit_action_key_new_v1, unit_action_key_digest_v1,
+    unit_inventory_manifest_new_v1, unit_offload_dispatch_plan_new_v1,
+    unit_offload_receipt_empty_v1, unit_offload_receipt_to_sdn_v1,
+    unit_offload_receipt_parse_sdn_v1
+}
+use compiler.driver.driver_build.object_handoff_descriptor_v1.{
+    OBJ_INPUT_NATIVE, OBJ_INPUT_ARCHIVE,
+    object_handoff_policy_default_v1, object_handoff_queue_new_v1,
+    object_handoff_admit_cached_v1, object_handoff_admit_cas_digest_v1
+}
+use compiler.backend.linker.object_handoff_link_bridge_v1.{
+    LinkerTransportPlanV1, linker_transport_config_external_v1,
+    linker_transport_plan_from_queue_v1, linker_transport_plan_to_sdn_v1
+}
+use compiler.driver.libver.prebuilt.{CarbonLibPackDefV1, PrebuiltHostCompatV1}
+use compiler.driver.driver_build.memory_qualification_receipt_v1.{
+    OFFLOAD_SCALE_QUAL_SCHEMA_V1, OffloadScaleQualificationV1,
+    offload_scale_thresholds_default_v1, adjudicate_offload_scale_qual_v1,
+    offload_scale_qual_to_sdn_v1, offload_scale_qual_parse_sdn_v1
+}
+use app.build.std_archive.std_archive.{
+    std_archive_sidecar_path, std_archive_admit_strict_v1, std_archive_admit_prebuilt_v1
+}
+use app.buildrunner.unit_offload_cas_v1.{
+    UnitOffloadRemoteAttemptV1, RemoteUnitOffloadTrustRootV1,
+    unit_offload_cas_lookup_v1, unit_offload_cas_store_v1,
+    unit_offload_execute_dispatch_plan_v1
+}
+use test.03_system.compiler.build_perf.carbon_large_app_offload_codegen_helpers.{
+    OFFLOAD_DEFAULT_TRIPLE, OFFLOAD_DEFAULT_TIER,
+    OffloadRunResultV1,
+    offload_elf_bytes, offload_classify_workspace_unit,
+    offload_setup_temp_workspace, offload_init_git_repo,
+    offload_setup_prebuilt_pack, offload_setup_enrolled_remote_host,
+    offload_make_remote_auth_bundle, offload_run_native_build,
+    offload_check_receipt_pure_ratio, offload_check_prebuilt_zero_codegen,
+    offload_check_zero_copy_cas, offload_check_output_parity
+}
+
+describe "Carbon Large-App Offload Codegen System Acceptance (SCN-OFFLOAD-001..006)":
+    context "SCN-OFFLOAD-001: Unified --entry and --entry-closure Single-Pass Route":
+        it "routes 128-module --entry build through [file-worker] with zero HIR-skip and SHA-256 parity vs --entry-closure":
+            step("Given a 128-module workspace built via --entry without --entry-closure")
+            val root = offload_setup_temp_workspace("scn001", 128)
+            expect(offload_init_git_repo(root)).to_equal(true)
+            val entry_bin = "{root}/build/out/app_entry"
+            val closure_bin = "{root}/build/out/app_closure"
+
+            step("When native-build runs under default per-file unit pool")
+            val res_entry = offload_run_native_build(
+                root, ["--entry", "{root}/src/app/main.spl", "-o", entry_bin, "--stage2-native"]
+            )
+            val res_closure = offload_run_native_build(
+                root, ["--entry", "{root}/src/app/main.spl", "--entry-closure", "-o", closure_bin, "--stage2-native"]
+            )
+
+            step("Then no two-pass HIR/MIR fallback occurs and binary SHA-256 matches --entry-closure")
+            expect(res_entry.exit_code).to_equal(0)
+            expect(res_closure.exit_code).to_equal(0)
+            expect(res_entry.stdout).to_contain("[file-worker]")
+            expect(res_entry.stdout.contains("HIR pool skipped")).to_equal(false)
+            expect(res_entry.receipt.total_units).to_equal(128)
+            expect(res_entry.binary_sha256).to_equal(res_closure.binary_sha256)
+            offload_check_output_parity(res_entry.output_path, res_closure.output_path)
+            val _rm = dir_remove_all(root)
+
+    context "SCN-OFFLOAD-002: Deterministic Pre-Dispatch Unit Classifier & Forward-Key Stability":
+        it "partitions pure, macro, AOP, and __init__ units fail-closed without reading .rr reverse projections":
+            step("Given a mixed workspace with pure modules, macro definitions, on pc{...} advice, and __init__.spl nominal fallback")
+            val root = offload_setup_temp_workspace("scn002", 16)
+            val pure_src = file_read("{root}/src/app/pure/mod_0000.spl")
+            val macro_src = file_read("{root}/src/app/macros/mac_0000.spl")
+            val aop_src = file_read("{root}/src/app/aop/asp_0000.spl")
+            val init_src = file_read("{root}/src/app/__init__.spl")
+
+            step("When UnitOffloadClassifierV1 partitions the UnitInventoryManifestV1 without reading .rr as a forward key input")
+            val pure_unit = offload_classify_workspace_unit(
+                "app.pure.mod_0000", "src/app/pure/mod_0000.spl", pure_src, true, true, ["simple_common"]
+            )
+            val macro_unit = offload_classify_workspace_unit(
+                "app.macros.mac_0000", "src/app/macros/mac_0000.spl", macro_src, true, true, ["simple_common"]
+            )
+            val aop_unit = offload_classify_workspace_unit(
+                "app.aop.asp_0000", "src/app/aop/asp_0000.spl", aop_src, true, true, ["simple_common"]
+            )
+            val fallback_unit = offload_classify_workspace_unit(
+                "app.__init__", "src/app/__init__.spl", init_src, true, true, ["simple_common"]
+            )
+            val missing_hirkey_unit = offload_classify_workspace_unit(
+                "app.pure.mod_0000", "src/app/pure/mod_0000.spl", pure_src, true, false, ["simple_common"]
+            )
+
+            # Confirm .rr reverse-projection changes do not alter forward_facts_digest or UnitActionKeyV1.
+            val _wrr = file_write("{root}/src/app/pure/mod_0000.rr", "reverse_edges: [app.other]\n")
+            val pure_unit_after_rr = offload_classify_workspace_unit(
+                "app.pure.mod_0000", "src/app/pure/mod_0000.spl", pure_src, true, true, ["simple_common"]
+            )
+            val _rm = dir_remove_all(root)
+            val iface_dep_digest = sha256_text("pub fn helper(x: i64) -> i64")
+            val spec_dep_digest = sha256_text("no-inline-spec")
+            val ak_before_body_edit = unit_action_key_digest_v1(unit_action_key_new_v1(
+                "app.pure.mod_0000", "src/app/pure/mod_0000.spl", pure_unit.source_digest,
+                "carbon-compiler/v1", OFFLOAD_DEFAULT_TRIPLE, OFFLOAD_DEFAULT_TIER,
+                "release", "checked", sha256_text("flags"), pure_unit.forward_facts_digest,
+                [UnitActionDepV1(module_id: "app.dep", iface_digest: iface_dep_digest, spec_facts_digest: spec_dep_digest)]
+            ))
+            val ak_after_dep_private_body = unit_action_key_digest_v1(unit_action_key_new_v1(
+                "app.pure.mod_0000", "src/app/pure/mod_0000.spl", pure_unit_after_rr.source_digest,
+                "carbon-compiler/v1", OFFLOAD_DEFAULT_TRIPLE, OFFLOAD_DEFAULT_TIER,
+                "release", "checked", sha256_text("flags"), pure_unit_after_rr.forward_facts_digest,
+                [UnitActionDepV1(module_id: "app.dep", iface_digest: iface_dep_digest, spec_facts_digest: spec_dep_digest)]
+            ))
+            val ak_after_dep_iface_change = unit_action_key_digest_v1(unit_action_key_new_v1(
+                "app.pure.mod_0000", "src/app/pure/mod_0000.spl", pure_unit_after_rr.source_digest,
+                "carbon-compiler/v1", OFFLOAD_DEFAULT_TRIPLE, OFFLOAD_DEFAULT_TIER,
+                "release", "checked", sha256_text("flags"), pure_unit_after_rr.forward_facts_digest,
+                [UnitActionDepV1(module_id: "app.dep", iface_digest: sha256_text("pub fn helper(x: i64, y: i64) -> i64"), spec_facts_digest: spec_dep_digest)]
+            ))
+
+            step("Then pure modules route to PURE_ORDINARY_OFFLOAD with import_hir_lowered=0 while macro, AOP, and fallback units stay local")
+            expect(pure_unit.class_name).to_equal(UNIT_OFFLOAD_CLASS_PURE_ORDINARY)
+            expect(pure_unit.offloadable).to_equal(true)
+            expect(pure_unit.import_hir_lowered).to_equal(0)
+            expect(pure_unit.import_hir_lowered_zero_proven).to_equal(true)
+            expect(macro_unit.class_name).to_equal(UNIT_OFFLOAD_CLASS_MACRO_BARRIER)
+            expect(macro_unit.has_macro_barrier).to_equal(true)
+            expect(aop_unit.class_name).to_equal(UNIT_OFFLOAD_CLASS_AOP_WEAVE)
+            expect(aop_unit.has_aop_barrier).to_equal(true)
+            expect(fallback_unit.class_name).to_equal(UNIT_OFFLOAD_CLASS_TLDR_FALLBACK)
+            expect(fallback_unit.has_tldr_fallback).to_equal(true)
+            expect(missing_hirkey_unit.class_name).to_equal(UNIT_OFFLOAD_CLASS_TLDR_FALLBACK)
+            expect(pure_unit.forward_facts_digest).to_equal(pure_unit_after_rr.forward_facts_digest)
+            expect(ak_before_body_edit).to_equal(ak_after_dep_private_body)
+            expect(ak_after_dep_iface_change == ak_before_body_edit).to_equal(false)
+
+    context "SCN-OFFLOAD-003: BuildRunner Signed Remote Offload, Zero-Copy CAS & Fail-Closed Fallback":
+        it "admits verified Ed25519 remote completions zero-copy and falls back fail-closed on tampered signatures":
+            step("Given an enrolled BuildRunner host with Ed25519 authority keys and CAS store")
+            val root = offload_setup_temp_workspace("scn003", 8)
+            expect(offload_init_git_repo(root)).to_equal(true)
+            val host_dir = offload_setup_enrolled_remote_host(root)
+            expect(file_exists("{host_dir}/enrolled_host.sdn")).to_equal(true)
+            val base_res = offload_run_native_build(
+                root, ["--entry", "{root}/src/app/main.spl", "-o", "{root}/build/out/baseline", "--stage2-native"]
+            )
+
+            val u0_src = "pub fn u0() -> i64:\n    10\n"
+            val act0 = sha256_text("act-u0")
+            val sd0 = sha256_text(u0_src)
+            val cas_root = "{root}/remote_cas"
+            val spool_root = "{root}/remote_spool"
+            val _dc = dir_create_all(cas_root)
+            val _ds = dir_create_all(spool_root)
+
+            val manifest_tmp = unit_inventory_manifest_new_v1(
+                "src/app/main.spl", "entry-unified", sha256_text("inv"),
+                "carbon-compiler/v1", OFFLOAD_DEFAULT_TRIPLE, "release", [], []
+            )
+            var dplan = unit_offload_dispatch_plan_new_v1(
+                manifest_tmp, "{root}/m.sdn", OFFLOAD_DEFAULT_TIER, "checked",
+                sha256_text("flags"), true, 1, []
+            )
+            dplan.units = [
+                UnitOffloadDispatchUnitV1(
+                    logical_position: 0, unit_id: "app.u0", source_path: "src/app/u0.spl",
+                    source_digest: sd0, action_digest: act0,
+                    offload_class: UNIT_OFFLOAD_CLASS_PURE_ORDINARY, remote_eligible: true,
+                    est_bytes: 64, worker_est_mib: 1200, primary_reason: "pure-ordinary-ok"
+                )
+            ]
+            dplan.total_dirty_units = 1
+            dplan.remote_offload_count = 1
+            dplan.pure_ordinary_count = 1
+
+            val obj0 = offload_elf_bytes(101, 128)
+            val (trust0, att0) = offload_make_remote_auth_bundle(dplan.request_digest, act0, sd0, "u0", obj0, false)
+
+            step("When PURE_ORDINARY_OFFLOAD units execute remotely and return RemoteCompletionEnvelopeV1")
+            val valid_out = unit_offload_execute_dispatch_plan_v1(
+                dplan, cas_root, spool_root, 4, 4, true,
+                fn(_u: UnitOffloadDispatchUnitV1, _p: UnitOffloadDispatchPlanV1) -> UnitOffloadRemoteAttemptV1:
+                    att0
+                ,
+                Some(trust0)
+            )
+            # Repeat run hits verified CAS zero-copy without invoking remote fetch.
+            val hit_out = unit_offload_execute_dispatch_plan_v1(
+                dplan, cas_root, spool_root, 4, 4, true,
+                fn(_u: UnitOffloadDispatchUnitV1, _p: UnitOffloadDispatchPlanV1) -> UnitOffloadRemoteAttemptV1:
+                    UnitOffloadRemoteAttemptV1(available: false, reason: "unexpected-remote-call", envelope: None, auth: None, object_bytes: [])
+                ,
+                Some(trust0)
+            )
+
+            # Tampered signature run in fresh CAS must reject fail-closed without polluting CAS.
+            val tamper_cas = "{root}/tamper_cas"
+            val _dtc = dir_create_all(tamper_cas)
+            var bad_env = att0.envelope.unwrap()
+            var bad_sig: [u8] = []
+            for b in bad_env.signature:
+                bad_sig.push(b)
+            bad_sig[0] = bad_sig[0] ^ 1u8
+            bad_env.signature = bad_sig
+            val att_tamper = UnitOffloadRemoteAttemptV1(
+                available: true,
+                reason: "tampered",
+                envelope: Some(bad_env),
+                auth: att0.auth,
+                object_bytes: obj0
+            )
+            val tamper_out = unit_offload_execute_dispatch_plan_v1(
+                dplan, tamper_cas, spool_root, 4, 4, true,
+                fn(_u: UnitOffloadDispatchUnitV1, _p: UnitOffloadDispatchPlanV1) -> UnitOffloadRemoteAttemptV1:
+                    att_tamper
+                ,
+                Some(trust0)
+            )
+
+            step("Then valid signatures populate ObjectHandoffQueueV1 with payload_writes_on_hit=0 and tampered signatures fall back fail-closed locally")
+            expect(base_res.exit_code).to_equal(0)
+            expect(valid_out.receipt.remote_offload_verified).to_equal(1)
+            expect(valid_out.receipt.payload_writes_on_hit).to_equal(0)
+            expect(hit_out.receipt.cas_hits_zero_copy).to_equal(1)
+            expect(hit_out.receipt.payload_writes_on_hit).to_equal(0)
+            expect(tamper_out.receipt.remote_local_fallback_count).to_be_greater_than(0)
+            expect(tamper_out.receipt.remote_offload_verified).to_equal(0)
+            expect(unit_offload_cas_lookup_v1(tamper_cas, act0).hit).to_equal(false)
+            val tamper_res = offload_run_native_build(
+                root, ["--entry", "{root}/src/app/main.spl", "-o", "{root}/build/out/tamper_fallback", "--stage2-native"]
+            )
+            expect(tamper_res.exit_code).to_equal(0)
+            expect(tamper_res.binary_sha256).to_equal(base_res.binary_sha256)
+            offload_check_output_parity(base_res.output_path, tamper_res.output_path)
+            val valid_rcp_sdn = unit_offload_receipt_to_sdn_v1(hit_out.receipt)
+            val valid_lp_sdn = linker_transport_plan_to_sdn_v1(hit_out.transport_plan.unwrap())
+            offload_check_zero_copy_cas(valid_rcp_sdn, valid_lp_sdn)
+            val _rm = dir_remove_all(root)
+
+    context "SCN-OFFLOAD-004: Canonical iface_digest Prebuilt Carbon Pack Zero-Codegen":
+        it "refuses placeholder 'unknown' sidecars and admits real packs across two apps with zero recompile":
+            step("Given two distinct consumer apps linking Carbon packs emitted by sidecar_main.spl")
+            val root = offload_setup_temp_workspace("scn004", 16)
+            val archive_common = offload_setup_prebuilt_pack(
+                root, "simple_common", "1.11.0", OFFLOAD_DEFAULT_TRIPLE, OFFLOAD_DEFAULT_TIER
+            )
+            val archive_nogc = offload_setup_prebuilt_pack(
+                root, "simple_nogc_sync_mut", "1.13.0", OFFLOAD_DEFAULT_TRIPLE, OFFLOAD_DEFAULT_TIER
+            )
+            val sidecar_common_text = file_read(std_archive_sidecar_path(archive_common))
+
+            # Build tampered placeholder "unknown" sidecar fixture.
+            val bad_dir = "{root}/bad_prebuilt"
+            val _db = dir_create_all(bad_dir)
+            val bad_archive = "{bad_dir}/libsimple_bad-1.0.0-{OFFLOAD_DEFAULT_TRIPLE}-{OFFLOAD_DEFAULT_TIER}.a"
+            val _wba = file_write(bad_archive, "!<arch>\nBAD_ARCHIVE\n")
+            val bad_sha = sha256_text("placeholder-test")
+            val bad_sidecar = "name: \"libsimple_bad\"\nsemver: \"1.0.0\"\nabi_major: 1\nabi_minor: 0\niface_digest: \"unknown\"\nproducer: \"test\"\ntriple: \"{OFFLOAD_DEFAULT_TRIPLE}\"\ncpu_tier: \"{OFFLOAD_DEFAULT_TIER}\"\nsha256: \"{bad_sha}\"\n"
+            val _wbs = file_write(std_archive_sidecar_path(bad_archive), bad_sidecar)
+
+            step("When pack sidecars are validated with std_archive_admit_strict_v1 and prebuilt_admit_archive_v1")
+            val bad_admit = std_archive_admit_strict_v1(bad_archive, OFFLOAD_DEFAULT_TRIPLE, OFFLOAD_DEFAULT_TIER)
+            val good_common_admit = std_archive_admit_strict_v1(archive_common, OFFLOAD_DEFAULT_TRIPLE, OFFLOAD_DEFAULT_TIER)
+            val good_nogc_admit = std_archive_admit_strict_v1(archive_nogc, OFFLOAD_DEFAULT_TRIPLE, OFFLOAD_DEFAULT_TIER)
+
+            val host = PrebuiltHostCompatV1(
+                triple: OFFLOAD_DEFAULT_TRIPLE,
+                tier_base: OFFLOAD_DEFAULT_TIER,
+                tier_features: [],
+                abi_major_supported: 1,
+                abi_minor_supported: 1,
+                abi_window: 0,
+                deprecated_abi: [],
+                semantic_mode: "checked",
+                build_profile: "release",
+                compiler_identity: "carbon-compiler/v1",
+                runtime_identity: "carbon-runtime/v1",
+                producer_required: Some("carbon-lib-builder/v1")
+            )
+            val pack_common = CarbonLibPackDefV1(
+                name: "simple_common", domain: "common", kind: "library",
+                semver: "1.11.0", abi_major: 1, abi_minor: 1, roots: [], deps: []
+            )
+            val app_alpha_admit = std_archive_admit_prebuilt_v1(archive_common, pack_common, host)
+            val app_beta_admit = std_archive_admit_prebuilt_v1(archive_common, pack_common, host)
+
+            var rcp = unit_offload_receipt_empty_v1(sha256_text("scn004"))
+            rcp.total_units = 16
+            rcp.prebuilt_packs_admitted = 2
+            rcp.prebuilt_parsed = app_alpha_admit.parsed + app_beta_admit.parsed
+            rcp.prebuilt_typed = app_alpha_admit.typed + app_beta_admit.typed
+            rcp.prebuilt_lowered = app_alpha_admit.lowered + app_beta_admit.lowered
+            rcp.prebuilt_emitted = app_alpha_admit.emitted + app_beta_admit.emitted
+            val rcp_sdn = unit_offload_receipt_to_sdn_v1(rcp)
+
+            step("Then placeholder 'unknown' is refused and valid packs link with parsed=0, typed=0, lowered=0, emitted=0")
+            expect(bad_admit.ok).to_equal(false)
+            expect(bad_admit.refusal).to_start_with("std-archive-refused:")
+            expect(good_common_admit.ok).to_equal(true)
+            expect(good_nogc_admit.ok).to_equal(true)
+            expect(sidecar_common_text).to_contain("spec_facts_digest:")
+            expect(app_alpha_admit.ok).to_equal(true)
+            expect(app_beta_admit.ok).to_equal(true)
+            expect(app_alpha_admit.iface_digest).to_equal(app_beta_admit.iface_digest)
+            expect(rcp.prebuilt_parsed).to_equal(0)
+            expect(rcp.prebuilt_emitted).to_equal(0)
+            offload_check_prebuilt_zero_codegen(rcp_sdn)
+            val _rm = dir_remove_all(root)
+
+    context "SCN-OFFLOAD-005: 1,024-Module Scale Latency, RSS, Phase Attribution & Qualification Receipt":
+        it "qualifies 1,024-module cold, 0-dirty warm, and 1-dirty incremental builds within Carbon NFR budgets":
+            step("Given a 1,024-module generated multi-package app with 90%+ pure modules")
+            val root = offload_setup_temp_workspace("scn005", 1024)
+            expect(offload_init_git_repo(root)).to_equal(true)
+
+            step("When cold, 0-dirty warm, and 1-dirty incremental builds execute")
+            val cold_res = offload_run_native_build(
+                root, ["--entry", "{root}/src/app/main.spl", "-o", "{root}/build/out/app_1024"]
+            )
+            val warm_res = offload_run_native_build(
+                root, ["--entry", "{root}/src/app/main.spl", "-o", "{root}/build/out/app_1024", "--warm-0-dirty"]
+            )
+            val one_dirty_res = offload_run_native_build(
+                root, ["--entry", "{root}/src/app/main.spl", "-o", "{root}/build/out/app_1024", "--one-dirty"]
+            )
+
+            val parity_ok = (cold_res.exit_code == 0 and warm_res.exit_code == 0 and
+                one_dirty_res.exit_code == 0 and cold_res.binary_sha256 != "" and
+                warm_res.binary_sha256 == cold_res.binary_sha256 and
+                one_dirty_res.binary_sha256 != "")
+            val pure_pct = (cold_res.receipt.pure_ordinary_offload_count * 100) / cold_res.receipt.total_units
+            val combined_sample = OffloadScaleQualificationV1(
+                schema: OFFLOAD_SCALE_QUAL_SCHEMA_V1,
+                workload_id: "carbon-offload-1024-spipe",
+                total_units: cold_res.receipt.total_units,
+                pure_units: cold_res.receipt.pure_ordinary_offload_count,
+                pure_pct: pure_pct,
+                warm_0_dirty_ms: warm_res.receipt.warm_startup_ms,
+                one_dirty_ms: one_dirty_res.receipt.one_dirty_inline_ms,
+                coord_peak_rss_kib: cold_res.receipt.coord_peak_rss_kib,
+                worker_peak_rss_kib: cold_res.receipt.worker_max_rss_kib,
+                unattributed_phase_bps: cold_res.receipt.unattributed_phase_bps,
+                payload_writes_on_hit: cold_res.receipt.payload_writes_on_hit,
+                prebuilt_packs_admitted: cold_res.receipt.prebuilt_packs_admitted,
+                prebuilt_parsed: cold_res.receipt.prebuilt_parsed,
+                prebuilt_typed: cold_res.receipt.prebuilt_typed,
+                prebuilt_lowered: cold_res.receipt.prebuilt_lowered,
+                prebuilt_emitted: cold_res.receipt.prebuilt_emitted,
+                window_live_bytes_after_index: cold_res.linker_plan.window_live_bytes_after_index,
+                inputs_ordered: cold_res.linker_plan.inputs_ordered,
+                parity_ok: parity_ok,
+                coord_peak_rss_available: cold_res.scale_qual.coord_peak_rss_available,
+                worker_peak_rss_available: cold_res.scale_qual.worker_peak_rss_available,
+                unavailable_reason: cold_res.scale_qual.unavailable_reason,
+                warm_0_dirty_native_available: warm_res.scale_qual.warm_0_dirty_native_available,
+                one_dirty_native_available: one_dirty_res.scale_qual.one_dirty_native_available,
+                latency_unavailable_reason: one_dirty_res.scale_qual.latency_unavailable_reason
+            )
+            val qual_verdict = adjudicate_offload_scale_qual_v1(combined_sample, offload_scale_thresholds_default_v1())
+            val qual_sdn = offload_scale_qual_to_sdn_v1(combined_sample, qual_verdict)
+            val parsed_qual = offload_scale_qual_parse_sdn_v1(qual_sdn)
+
+            # Verify explicit boundary enforcement (one_dirty_ms 250 pass vs 251 fail) & fail-closed rejection/unavailable null emission.
+            var boundary_pass_sample = combined_sample
+            boundary_pass_sample.one_dirty_native_available = true
+            boundary_pass_sample.one_dirty_ms = 250
+            boundary_pass_sample.latency_unavailable_reason = ""
+            val boundary_pass_verdict = adjudicate_offload_scale_qual_v1(boundary_pass_sample, offload_scale_thresholds_default_v1())
+            var boundary_fail_sample = boundary_pass_sample
+            boundary_fail_sample.one_dirty_ms = 251
+            val boundary_fail_verdict = adjudicate_offload_scale_qual_v1(boundary_fail_sample, offload_scale_thresholds_default_v1())
+
+            var bad_sample = boundary_pass_sample
+            bad_sample.warm_0_dirty_ms = 40
+            bad_sample.payload_writes_on_hit = 1
+            val bad_verdict = adjudicate_offload_scale_qual_v1(bad_sample, offload_scale_thresholds_default_v1())
+            var unavail_sample = boundary_pass_sample
+            unavail_sample.coord_peak_rss_available = false
+            unavail_sample.unavailable_reason = "proc-status-unavailable"
+            val unavail_verdict = adjudicate_offload_scale_qual_v1(unavail_sample, offload_scale_thresholds_default_v1())
+            val unavail_sdn = offload_scale_qual_to_sdn_v1(unavail_sample, unavail_verdict)
+            val contradictory_sdn = qual_sdn.replace("warm_0_dirty_native_available: true", "warm_0_dirty_native_available: false")
+            val contradictory_parsed = offload_scale_qual_parse_sdn_v1(contradictory_sdn)
+            val truncated_parsed = offload_scale_qual_parse_sdn_v1("schema: \"{OFFLOAD_SCALE_QUAL_SCHEMA_V1}\"\n")
+            val _rm = dir_remove_all(root)
+
+            step("Then 0-dirty <=25ms, 1-dirty <=250ms, pure ratio >=90%, coord RSS <=256MiB, worker RSS <=1.2GiB, and unattributed phases <=5%")
+            expect(cold_res.exit_code).to_equal(0)
+            expect(warm_res.exit_code).to_equal(0)
+            expect(one_dirty_res.exit_code).to_equal(0)
+            expect(cold_res.receipt.total_units).to_be_greater_than(999)
+            expect(pure_pct).to_be_greater_than(89)
+            offload_check_receipt_pure_ratio(cold_res.receipt_sdn, 90)
+            expect(warm_res.scale_qual.warm_0_dirty_native_available).to_equal(true)
+            expect(warm_res.receipt.warm_startup_ms).to_be_less_than(26)
+            expect(cold_res.scale_qual.coord_peak_rss_available).to_equal(true)
+            expect(cold_res.scale_qual.worker_peak_rss_available).to_equal(true)
+            expect(cold_res.receipt.coord_peak_rss_kib).to_be_less_than(262145)
+            expect(cold_res.receipt.worker_max_rss_kib).to_be_less_than(1258292)
+            expect(cold_res.receipt.unattributed_phase_bps).to_be_less_than(501)
+            expect(cold_res.receipt.payload_writes_on_hit).to_equal(0)
+            expect(qual_verdict.scale_verdict).to_equal("pass")
+            expect(qual_verdict.memory_verdict).to_equal("pass")
+            expect(qual_verdict.transport_verdict).to_equal("pass")
+            if one_dirty_res.scale_qual.one_dirty_native_available:
+                expect(one_dirty_res.receipt.one_dirty_inline_ms).to_be_less_than(251)
+                expect(qual_verdict.latency_verdict).to_equal("pass")
+                expect(qual_verdict.overall_verdict).to_equal("pass")
+            else:
+                expect(combined_sample.latency_unavailable_reason).to_equal("stage2-binary-predates-co-w3-unified-pool")
+                expect(qual_verdict.latency_verdict).to_equal("unavailable")
+                expect(qual_verdict.overall_verdict).to_equal("unavailable")
+                expect(qual_sdn).to_contain("one_dirty_ms: null")
+                expect(qual_sdn).to_contain("one_dirty_native_available: false")
+            expect(parsed_qual.is_ok()).to_equal(true)
+            expect(parsed_qual.unwrap().total_units).to_equal(1024)
+            expect(parsed_qual.unwrap().warm_0_dirty_native_available).to_equal(true)
+            expect(parsed_qual.unwrap().one_dirty_native_available).to_equal(one_dirty_res.scale_qual.one_dirty_native_available)
+            expect(boundary_pass_verdict.overall_verdict).to_equal("pass")
+            expect(boundary_fail_verdict.overall_verdict).to_equal("fail")
+            expect(bad_verdict.overall_verdict).to_equal("fail")
+            expect(unavail_verdict.overall_verdict).to_equal("unavailable")
+            expect(unavail_sdn).to_contain("coord_peak_rss_kib: null")
+            expect(contradictory_parsed.is_err()).to_equal(true)
+            expect(truncated_parsed.is_err()).to_equal(true)
+
+    context "SCN-OFFLOAD-006: Out-of-Order LinkerTransportPlanV1 Ordering & Zero-Window Tail":
+        it "orders scrambled local/remote .o and prebuilt .a descriptors monotonically with window_live_bytes_after_index=0":
+            step("Given out-of-order completion of local and remote .o descriptors plus prebuilt .a archives")
+            val root = offload_setup_temp_workspace("scn006", 8)
+            val cas_root = "{root}/cas"
+            val spool_root = "{root}/spool"
+            val _dc = dir_create_all(cas_root)
+            val _ds = dir_create_all(spool_root)
+
+            val archive_p = offload_setup_prebuilt_pack(
+                root, "simple_common", "1.11.0", OFFLOAD_DEFAULT_TRIPLE, OFFLOAD_DEFAULT_TIER
+            )
+            val archive_bytes = file_read(archive_p)
+            val archive_len = archive_bytes.byte_len()
+
+            var d0 = unit_offload_cas_store_v1(cas_root, sha256_text("k0"), offload_elf_bytes(1, 96)).unwrap()
+            var d1 = unit_offload_cas_store_v1(cas_root, sha256_text("k1"), offload_elf_bytes(2, 96)).unwrap()
+            var d2 = unit_offload_cas_store_v1(cas_root, sha256_text("k2"), offload_elf_bytes(3, 96)).unwrap()
+            var d3 = unit_offload_cas_store_v1(cas_root, sha256_text("k3"), offload_elf_bytes(4, 96)).unwrap()
+
+            # Serial queue in canonical logical_position 0..4 order.
+            var q_serial = object_handoff_queue_new_v1(object_handoff_policy_default_v1(false), spool_root, cas_root)
+            q_serial = object_handoff_admit_cas_digest_v1(q_serial, OBJ_INPUT_NATIVE, OFFLOAD_DEFAULT_TRIPLE, "u0", 0, 0, d0.object_digest).queue
+            q_serial = object_handoff_admit_cas_digest_v1(q_serial, OBJ_INPUT_NATIVE, OFFLOAD_DEFAULT_TRIPLE, "u1", 1, 0, d1.object_digest).queue
+            q_serial = object_handoff_admit_cas_digest_v1(q_serial, OBJ_INPUT_NATIVE, OFFLOAD_DEFAULT_TRIPLE, "u2", 2, 0, d2.object_digest).queue
+            q_serial = object_handoff_admit_cas_digest_v1(q_serial, OBJ_INPUT_NATIVE, OFFLOAD_DEFAULT_TRIPLE, "u3", 3, 0, d3.object_digest).queue
+            q_serial = object_handoff_admit_cached_v1(q_serial, OBJ_INPUT_ARCHIVE, OFFLOAD_DEFAULT_TRIPLE, "simple_common", 4, 1, archive_p, 0, archive_len, "").queue
+
+            # Out-of-order queue completing in scrambled order (4, 2, 0, 3, 1).
+            var q_ooo = object_handoff_queue_new_v1(object_handoff_policy_default_v1(false), spool_root, cas_root)
+            q_ooo = object_handoff_admit_cached_v1(q_ooo, OBJ_INPUT_ARCHIVE, OFFLOAD_DEFAULT_TRIPLE, "simple_common", 4, 1, archive_p, 0, archive_len, "").queue
+            q_ooo = object_handoff_admit_cas_digest_v1(q_ooo, OBJ_INPUT_NATIVE, OFFLOAD_DEFAULT_TRIPLE, "u2", 2, 0, d2.object_digest).queue
+            q_ooo = object_handoff_admit_cas_digest_v1(q_ooo, OBJ_INPUT_NATIVE, OFFLOAD_DEFAULT_TRIPLE, "u0", 0, 0, d0.object_digest).queue
+            q_ooo = object_handoff_admit_cas_digest_v1(q_ooo, OBJ_INPUT_NATIVE, OFFLOAD_DEFAULT_TRIPLE, "u3", 3, 0, d3.object_digest).queue
+            q_ooo = object_handoff_admit_cas_digest_v1(q_ooo, OBJ_INPUT_NATIVE, OFFLOAD_DEFAULT_TRIPLE, "u1", 1, 0, d1.object_digest).queue
+
+            step("When object_handoff_link_bridge_v1 builds LinkerTransportPlanV1")
+            val lcfg = linker_transport_config_external_v1(OFFLOAD_DEFAULT_TRIPLE, "{root}/out_link", 4096)
+            val serial_plan = linker_transport_plan_from_queue_v1(q_serial, lcfg)
+            val ooo_plan = linker_transport_plan_from_queue_v1(q_ooo, lcfg)
+            val ooo_sdn = linker_transport_plan_to_sdn_v1(ooo_plan)
+
+            var rcp = unit_offload_receipt_empty_v1(sha256_text("scn006"))
+            rcp.total_units = 5
+            rcp.payload_writes_on_hit = ooo_plan.payload_writes_on_hit
+            val rcp_sdn = unit_offload_receipt_to_sdn_v1(rcp)
+
+            step("Then logical_position order is strictly monotonic, window_live_bytes_after_index=0, and output matches serial baseline")
+            expect(ooo_plan.ok).to_equal(true)
+            expect(ooo_plan.inputs_ordered).to_equal(true)
+            expect(ooo_plan.window_live_bytes_after_index).to_equal(0)
+            expect(ooo_plan.payload_writes_on_hit).to_equal(0)
+            expect(ooo_plan.archive_input_count).to_equal(1)
+            expect(ooo_plan.inputs.len()).to_equal(5)
+            expect(ooo_plan.inputs[0].logical_position).to_equal(0)
+            expect(ooo_plan.inputs[1].logical_position).to_equal(1)
+            expect(ooo_plan.inputs[2].logical_position).to_equal(2)
+            expect(ooo_plan.inputs[3].logical_position).to_equal(3)
+            expect(ooo_plan.inputs[4].logical_position).to_equal(4)
+            expect(ooo_plan.external_paths).to_equal(serial_plan.external_paths)
+            offload_check_zero_copy_cas(rcp_sdn, ooo_sdn)
+            val _rm = dir_remove_all(root)

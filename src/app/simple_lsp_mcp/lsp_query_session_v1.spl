@@ -5,6 +5,14 @@
 # explicit so the later V4 transport integration cannot silently start one
 # compiler per query or overlap a failed worker with its one-shot fallback.
 
+use app.simple_lsp_mcp.session_state.{
+    LspRevisionQueryLeaseV1,
+    lsp_session_activate_revision_v1,
+    lsp_session_acquire_specific_query_revision_v1,
+    lsp_session_release_query_revision_v1,
+    lsp_session_close_document_v1
+}
+
 const LSP_QUERY_SESSION_MAX_ID_BYTES_V1: i64 = 16384
 const LSP_QUERY_SESSION_MAX_GENERATION_BYTES_V1: i64 = 16384
 const LSP_QUERY_SESSION_MAX_ROOT_BYTES_V1: i64 = 16384
@@ -28,6 +36,19 @@ struct LspQuerySessionV1:
     failed_execution_generation: text
     request_deadline_ms: i64
     answer_cache_enabled: bool
+    scv_cache_root: text = ""
+    pinned_revision_id: text = ""
+    retired_revision_id: text = ""
+    pin_warning: text = ""
+    doc_revisions: Dict<text, text> = {}
+    active_query_ids: Dict<text, text> = {}
+    active_query_count: i64 = 0
+
+fn _clone_text_dict_v1(src: Dict<text, text>) -> Dict<text, text>:
+    var out: Dict<text, text> = {}
+    for k in src.keys():
+        out[k] = src[k]
+    out
 
 struct LspQuerySessionRequestPlanV1:
     session: LspQuerySessionV1
@@ -40,6 +61,7 @@ struct LspQuerySessionRequestPlanV1:
     observed_now_ms: i64
     remaining_deadline_ms: i64
     reason: text
+    revision_lease: LspRevisionQueryLeaseV1? = None
 
 struct LspQuerySessionTransitionV1:
     session: LspQuerySessionV1
@@ -149,6 +171,13 @@ fn lsp_query_session_plan_request_v1(
         failed_execution_generation: "",
         request_deadline_ms: absolute_deadline_ms,
         answer_cache_enabled: false,
+        scv_cache_root: session.scv_cache_root,
+        pinned_revision_id: session.pinned_revision_id,
+        retired_revision_id: session.retired_revision_id,
+        pin_warning: session.pin_warning,
+        doc_revisions: _clone_text_dict_v1(session.doc_revisions),
+        active_query_ids: _clone_text_dict_v1(session.active_query_ids),
+        active_query_count: session.active_query_count,
     )
     LspQuerySessionRequestPlanV1(
         session: next,
@@ -184,6 +213,13 @@ fn lsp_query_session_note_request_success_v1(
         failed_execution_generation: "",
         request_deadline_ms: 0,
         answer_cache_enabled: false,
+        scv_cache_root: session.scv_cache_root,
+        pinned_revision_id: session.pinned_revision_id,
+        retired_revision_id: session.retired_revision_id,
+        pin_warning: session.pin_warning,
+        doc_revisions: _clone_text_dict_v1(session.doc_revisions),
+        active_query_ids: _clone_text_dict_v1(session.active_query_ids),
+        active_query_count: session.active_query_count,
     )
     LspQuerySessionTransitionV1(session: next, accepted: true, reason: "")
 
@@ -208,6 +244,13 @@ fn lsp_query_session_note_worker_failure_v1(
         failed_execution_generation: execution_generation,
         request_deadline_ms: session.request_deadline_ms,
         answer_cache_enabled: false,
+        scv_cache_root: session.scv_cache_root,
+        pinned_revision_id: session.pinned_revision_id,
+        retired_revision_id: session.retired_revision_id,
+        pin_warning: session.pin_warning,
+        doc_revisions: _clone_text_dict_v1(session.doc_revisions),
+        active_query_ids: _clone_text_dict_v1(session.active_query_ids),
+        active_query_count: session.active_query_count,
     )
     LspQuerySessionTransitionV1(session: next, accepted: true, reason: "")
 
@@ -232,6 +275,13 @@ fn lsp_query_session_note_worker_reaped_v1(
         failed_execution_generation: session.failed_execution_generation,
         request_deadline_ms: session.request_deadline_ms,
         answer_cache_enabled: false,
+        scv_cache_root: session.scv_cache_root,
+        pinned_revision_id: session.pinned_revision_id,
+        retired_revision_id: session.retired_revision_id,
+        pin_warning: session.pin_warning,
+        doc_revisions: _clone_text_dict_v1(session.doc_revisions),
+        active_query_ids: _clone_text_dict_v1(session.active_query_ids),
+        active_query_count: session.active_query_count,
     )
     LspQuerySessionTransitionV1(session: next, accepted: true, reason: "")
 
@@ -266,6 +316,13 @@ fn lsp_query_session_plan_fallback_v1(
             failed_execution_generation: session.failed_execution_generation,
             request_deadline_ms: session.request_deadline_ms,
             answer_cache_enabled: false,
+            scv_cache_root: session.scv_cache_root,
+            pinned_revision_id: session.pinned_revision_id,
+            retired_revision_id: session.retired_revision_id,
+            pin_warning: session.pin_warning,
+            doc_revisions: _clone_text_dict_v1(session.doc_revisions),
+            active_query_ids: _clone_text_dict_v1(session.active_query_ids),
+            active_query_count: session.active_query_count,
         )
         return LspQuerySessionFallbackPlanV1(
             session: next, allowed: true, request_id: request_id,
@@ -277,6 +334,326 @@ fn lsp_query_session_plan_fallback_v1(
         execution_generation: execution_generation,
         remaining_deadline_ms: 0, reason: reason)
 
+fn lsp_query_session_with_scv_cache_v1(
+    workspace_root: text, scv_cache_root: text
+) -> LspQuerySessionV1:
+    LspQuerySessionV1(
+        workspace_root: workspace_root,
+        phase: LspQuerySessionPhaseV1.Dormant,
+        worker_start_count: 0,
+        accepted_request_count: 0,
+        last_request_id: "",
+        last_execution_generation: "",
+        failed_request_id: "",
+        failed_execution_generation: "",
+        request_deadline_ms: 0,
+        answer_cache_enabled: false,
+        scv_cache_root: scv_cache_root,
+        pinned_revision_id: "",
+        retired_revision_id: "",
+        pin_warning: "",
+    )
+
+fn lsp_query_session_doc_revision_v1(session: LspQuerySessionV1, document_uri: text) -> text:
+    session.doc_revisions.get(document_uri) ?? ""
+
+fn lsp_query_session_activate_revision_v1(
+    session: LspQuerySessionV1,
+    document_uri: text,
+    revision_id: text
+) -> LspQuerySessionTransitionV1:
+    if session.scv_cache_root == "":
+        return LspQuerySessionTransitionV1(
+            session: session, accepted: false, reason: "scv_cache_root_not_configured")
+    match lsp_session_activate_revision_v1(session.scv_cache_root, document_uri, revision_id):
+        case Err(err):
+            LspQuerySessionTransitionV1(session: session, accepted: false, reason: err)
+        case Ok(act):
+            var next_docs = _clone_text_dict_v1(session.doc_revisions)
+            next_docs[document_uri] = act.active_revision_id
+            val next = LspQuerySessionV1(
+                workspace_root: session.workspace_root,
+                phase: session.phase,
+                worker_start_count: session.worker_start_count,
+                accepted_request_count: session.accepted_request_count,
+                last_request_id: session.last_request_id,
+                last_execution_generation: session.last_execution_generation,
+                failed_request_id: session.failed_request_id,
+                failed_execution_generation: session.failed_execution_generation,
+                request_deadline_ms: session.request_deadline_ms,
+                answer_cache_enabled: session.answer_cache_enabled,
+                scv_cache_root: session.scv_cache_root,
+                pinned_revision_id: act.active_revision_id,
+                retired_revision_id: act.retired_revision_id,
+                pin_warning: act.warning,
+                doc_revisions: next_docs,
+                active_query_ids: _clone_text_dict_v1(session.active_query_ids),
+                active_query_count: session.active_query_count,
+            )
+            LspQuerySessionTransitionV1(session: next, accepted: true, reason: "")
+
+fn lsp_query_session_retire_document_v1(
+    session: LspQuerySessionV1,
+    document_uri: text
+) -> LspQuerySessionTransitionV1:
+    if session.scv_cache_root == "":
+        return LspQuerySessionTransitionV1(
+            session: session, accepted: false, reason: "scv_cache_root_not_configured")
+    val closed = lsp_session_close_document_v1(session.scv_cache_root, document_uri)
+    if not closed:
+        return LspQuerySessionTransitionV1(
+            session: session, accepted: false, reason: "document_not_pinned")
+    val closed_rev = session.doc_revisions.get(document_uri) ?? session.pinned_revision_id
+    var next_docs: Dict<text, text> = {}
+    var remaining_rev = ""
+    for k in session.doc_revisions.keys():
+        if k != document_uri:
+            next_docs[k] = session.doc_revisions[k]
+            if remaining_rev == "":
+                remaining_rev = session.doc_revisions[k]
+    val next = LspQuerySessionV1(
+        workspace_root: session.workspace_root,
+        phase: session.phase,
+        worker_start_count: session.worker_start_count,
+        accepted_request_count: session.accepted_request_count,
+        last_request_id: session.last_request_id,
+        last_execution_generation: session.last_execution_generation,
+        failed_request_id: session.failed_request_id,
+        failed_execution_generation: session.failed_execution_generation,
+        request_deadline_ms: session.request_deadline_ms,
+        answer_cache_enabled: session.answer_cache_enabled,
+        scv_cache_root: session.scv_cache_root,
+        pinned_revision_id: remaining_rev,
+        retired_revision_id: closed_rev,
+        pin_warning: session.pin_warning,
+        doc_revisions: next_docs,
+        active_query_ids: _clone_text_dict_v1(session.active_query_ids),
+        active_query_count: session.active_query_count,
+    )
+    LspQuerySessionTransitionV1(session: next, accepted: true, reason: "")
+
+fn _plan_concurrent_revision_query_v1(
+    session: LspQuerySessionV1,
+    request_id: text,
+    workspace_root: text,
+    document_uri: text,
+    revision_id: text,
+    absolute_deadline_ms: i64,
+    observed_now_ms: i64
+) -> LspQuerySessionRequestPlanV1:
+    if session.answer_cache_enabled:
+        return _request_refusal_v1(session, request_id, revision_id,
+            absolute_deadline_ms, observed_now_ms, "answer_cache_must_remain_disabled")
+    if session.workspace_root == "" or workspace_root != session.workspace_root:
+        return _request_refusal_v1(session, request_id, revision_id,
+            absolute_deadline_ms, observed_now_ms, "workspace_root_mismatch")
+    if request_id == "" or request_id.len() > LSP_QUERY_SESSION_MAX_ID_BYTES_V1:
+        return _request_refusal_v1(session, request_id, revision_id,
+            absolute_deadline_ms, observed_now_ms, "invalid_request_id")
+    if revision_id == "" or revision_id.len() > LSP_QUERY_SESSION_MAX_GENERATION_BYTES_V1:
+        return _request_refusal_v1(session, request_id, revision_id,
+            absolute_deadline_ms, observed_now_ms, "invalid_execution_generation")
+    if observed_now_ms < 0:
+        return _request_refusal_v1(session, request_id, revision_id,
+            absolute_deadline_ms, observed_now_ms, "invalid_monotonic_time")
+    if absolute_deadline_ms <= observed_now_ms:
+        return _request_refusal_v1(session, request_id, revision_id,
+            absolute_deadline_ms, observed_now_ms, "request_deadline_exhausted")
+    if session.active_query_ids.contains_key(request_id):
+        return _request_refusal_v1(session, request_id, revision_id,
+            absolute_deadline_ms, observed_now_ms, "duplicate_request_id")
+    if session.scv_cache_root == "":
+        return _request_refusal_v1(session, request_id, revision_id,
+            absolute_deadline_ms, observed_now_ms, "scv_cache_root_not_configured")
+    match lsp_session_acquire_specific_query_revision_v1(session.scv_cache_root, document_uri, revision_id):
+        case Err(err):
+            _request_refusal_v1(session, request_id, revision_id,
+                absolute_deadline_ms, observed_now_ms, err)
+        case Ok(lease):
+            var next_queries = _clone_text_dict_v1(session.active_query_ids)
+            next_queries[request_id] = revision_id
+            val next_dl = if absolute_deadline_ms > session.request_deadline_ms:
+                absolute_deadline_ms
+            else:
+                session.request_deadline_ms
+            val next_sess = LspQuerySessionV1(
+                workspace_root: session.workspace_root,
+                phase: LspQuerySessionPhaseV1.InFlight,
+                worker_start_count: session.worker_start_count,
+                accepted_request_count: session.accepted_request_count + 1,
+                last_request_id: request_id,
+                last_execution_generation: revision_id,
+                failed_request_id: "",
+                failed_execution_generation: "",
+                request_deadline_ms: next_dl,
+                answer_cache_enabled: false,
+                scv_cache_root: session.scv_cache_root,
+                pinned_revision_id: session.pinned_revision_id,
+                retired_revision_id: session.retired_revision_id,
+                pin_warning: session.pin_warning,
+                doc_revisions: _clone_text_dict_v1(session.doc_revisions),
+                active_query_ids: next_queries,
+                active_query_count: session.active_query_count + 1,
+            )
+            LspQuerySessionRequestPlanV1(
+                session: next_sess,
+                accepted: true,
+                start_worker: false,
+                reuse_worker: true,
+                request_id: request_id,
+                execution_generation: revision_id,
+                absolute_deadline_ms: absolute_deadline_ms,
+                observed_now_ms: observed_now_ms,
+                remaining_deadline_ms: absolute_deadline_ms - observed_now_ms,
+                reason: "",
+                revision_lease: Some(lease),
+            )
+
+fn lsp_query_session_plan_revision_query_v1(
+    session: LspQuerySessionV1,
+    request_id: text,
+    workspace_root: text,
+    document_uri: text,
+    revision_id: text,
+    absolute_deadline_ms: i64,
+    observed_now_ms: i64
+) -> LspQuerySessionRequestPlanV1:
+    if session.phase == LspQuerySessionPhaseV1.InFlight and session.active_query_count > 0:
+        return _plan_concurrent_revision_query_v1(
+            session, request_id, workspace_root, document_uri, revision_id,
+            absolute_deadline_ms, observed_now_ms)
+    val plan = lsp_query_session_plan_request_v1(
+        session, request_id, workspace_root, revision_id,
+        absolute_deadline_ms, observed_now_ms)
+    if not plan.accepted or session.scv_cache_root == "":
+        return plan
+    match lsp_session_acquire_specific_query_revision_v1(session.scv_cache_root, document_uri, revision_id):
+        case Err(err):
+            _request_refusal_v1(session, request_id, revision_id,
+                absolute_deadline_ms, observed_now_ms, err)
+        case Ok(lease):
+            var next_queries = _clone_text_dict_v1(plan.session.active_query_ids)
+            next_queries[request_id] = revision_id
+            val next_sess = LspQuerySessionV1(
+                workspace_root: plan.session.workspace_root,
+                phase: plan.session.phase,
+                worker_start_count: plan.session.worker_start_count,
+                accepted_request_count: plan.session.accepted_request_count,
+                last_request_id: plan.session.last_request_id,
+                last_execution_generation: plan.session.last_execution_generation,
+                failed_request_id: plan.session.failed_request_id,
+                failed_execution_generation: plan.session.failed_execution_generation,
+                request_deadline_ms: plan.session.request_deadline_ms,
+                answer_cache_enabled: plan.session.answer_cache_enabled,
+                scv_cache_root: plan.session.scv_cache_root,
+                pinned_revision_id: plan.session.pinned_revision_id,
+                retired_revision_id: plan.session.retired_revision_id,
+                pin_warning: plan.session.pin_warning,
+                doc_revisions: _clone_text_dict_v1(plan.session.doc_revisions),
+                active_query_ids: next_queries,
+                active_query_count: plan.session.active_query_count + 1,
+            )
+            LspQuerySessionRequestPlanV1(
+                session: next_sess,
+                accepted: true,
+                start_worker: plan.start_worker,
+                reuse_worker: plan.reuse_worker,
+                request_id: plan.request_id,
+                execution_generation: plan.execution_generation,
+                absolute_deadline_ms: plan.absolute_deadline_ms,
+                observed_now_ms: plan.observed_now_ms,
+                remaining_deadline_ms: plan.remaining_deadline_ms,
+                reason: "",
+                revision_lease: Some(lease),
+            )
+
+fn lsp_query_session_finish_revision_query_v1(
+    session: LspQuerySessionV1,
+    request_id: text,
+    execution_generation: text,
+    lease: LspRevisionQueryLeaseV1
+) -> LspQuerySessionTransitionV1:
+    if session.phase != LspQuerySessionPhaseV1.InFlight:
+        return LspQuerySessionTransitionV1(
+            session: session, accepted: false, reason: "completion_identity_mismatch")
+    if session.active_query_ids.contains_key(request_id):
+        if session.active_query_ids[request_id] != execution_generation:
+            return LspQuerySessionTransitionV1(
+                session: session, accepted: false, reason: "completion_identity_mismatch")
+        val _released = lsp_session_release_query_revision_v1(lease)
+        var next_queries: Dict<text, text> = {}
+        for k in session.active_query_ids.keys():
+            if k != request_id:
+                next_queries[k] = session.active_query_ids[k]
+        val remaining = if session.active_query_count > 1: session.active_query_count - 1 else: 0
+        val next_phase = if remaining == 0: LspQuerySessionPhaseV1.Ready else: LspQuerySessionPhaseV1.InFlight
+        val next_dl = if remaining == 0: 0 else: session.request_deadline_ms
+        val next = LspQuerySessionV1(
+            workspace_root: session.workspace_root,
+            phase: next_phase,
+            worker_start_count: session.worker_start_count,
+            accepted_request_count: session.accepted_request_count,
+            last_request_id: session.last_request_id,
+            last_execution_generation: session.last_execution_generation,
+            failed_request_id: "",
+            failed_execution_generation: "",
+            request_deadline_ms: next_dl,
+            answer_cache_enabled: false,
+            scv_cache_root: session.scv_cache_root,
+            pinned_revision_id: session.pinned_revision_id,
+            retired_revision_id: session.retired_revision_id,
+            pin_warning: session.pin_warning,
+            doc_revisions: _clone_text_dict_v1(session.doc_revisions),
+            active_query_ids: next_queries,
+            active_query_count: remaining,
+        )
+        return LspQuerySessionTransitionV1(session: next, accepted: true, reason: "")
+    val tr = lsp_query_session_note_request_success_v1(session, request_id, execution_generation)
+    if tr.accepted:
+        val _released = lsp_session_release_query_revision_v1(lease)
+    tr
+
+fn lsp_query_session_fail_revision_query_v1(
+    session: LspQuerySessionV1,
+    request_id: text,
+    execution_generation: text,
+    lease: LspRevisionQueryLeaseV1
+) -> LspQuerySessionTransitionV1:
+    if session.phase != LspQuerySessionPhaseV1.InFlight:
+        return LspQuerySessionTransitionV1(
+            session: session, accepted: false, reason: "failure_identity_mismatch")
+    val matches_active = session.active_query_ids.contains_key(request_id) and session.active_query_ids[request_id] == execution_generation
+    val matches_last = request_id == session.last_request_id and execution_generation == session.last_execution_generation
+    if not matches_active and not matches_last:
+        return LspQuerySessionTransitionV1(
+            session: session, accepted: false, reason: "failure_identity_mismatch")
+    val _released = lsp_session_release_query_revision_v1(lease)
+    var next_queries: Dict<text, text> = {}
+    for k in session.active_query_ids.keys():
+        if k != request_id:
+            next_queries[k] = session.active_query_ids[k]
+    val remaining = if session.active_query_count > 1: session.active_query_count - 1 else: 0
+    val next = LspQuerySessionV1(
+        workspace_root: session.workspace_root,
+        phase: LspQuerySessionPhaseV1.AwaitingReap,
+        worker_start_count: session.worker_start_count,
+        accepted_request_count: session.accepted_request_count,
+        last_request_id: session.last_request_id,
+        last_execution_generation: session.last_execution_generation,
+        failed_request_id: request_id,
+        failed_execution_generation: execution_generation,
+        request_deadline_ms: session.request_deadline_ms,
+        answer_cache_enabled: false,
+        scv_cache_root: session.scv_cache_root,
+        pinned_revision_id: session.pinned_revision_id,
+        retired_revision_id: session.retired_revision_id,
+        pin_warning: session.pin_warning,
+        doc_revisions: _clone_text_dict_v1(session.doc_revisions),
+        active_query_ids: next_queries,
+        active_query_count: remaining,
+    )
+    LspQuerySessionTransitionV1(session: next, accepted: true, reason: "")
+
 export LSP_QUERY_SESSION_MAX_ID_BYTES_V1, LSP_QUERY_SESSION_MAX_GENERATION_BYTES_V1
 export LSP_QUERY_SESSION_MAX_ROOT_BYTES_V1
 export LspQuerySessionPhaseV1, LspQuerySessionV1
@@ -286,3 +663,10 @@ export lsp_query_session_initial_v1, lsp_query_session_plan_request_v1
 export lsp_query_session_note_request_success_v1
 export lsp_query_session_note_worker_failure_v1, lsp_query_session_note_worker_reaped_v1
 export lsp_query_session_plan_fallback_v1
+export lsp_query_session_with_scv_cache_v1
+export lsp_query_session_doc_revision_v1
+export lsp_query_session_activate_revision_v1
+export lsp_query_session_retire_document_v1
+export lsp_query_session_plan_revision_query_v1
+export lsp_query_session_finish_revision_query_v1
+export lsp_query_session_fail_revision_query_v1

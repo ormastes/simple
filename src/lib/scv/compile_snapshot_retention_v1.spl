@@ -9,14 +9,15 @@ use std.scv.compile_snapshot_values_v1.*
 use std.scv.build_retention_v1.{build_retention_sdn_v1}
 use std.scv.build_retention_codec_v1.{build_retention_parse_v1}
 use std.scv.compile_source_inventory.{compile_source_inventory_cache_root_valid_v1, compile_source_inventory_plain_checkout_v1}
-use std.nogc_sync_mut.io.file_ops.{file_exists, file_delete}
-use std.nogc_sync_mut.io_runtime.{dir_exists}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_delete, file_modified_time, file_lock, file_unlock}
+use std.nogc_sync_mut.io_runtime.{dir_exists, dir_list_or_empty, dir_remove, getpid}
 use std.nogc_sync_mut.io.dir_ops.{dir_create}
+use std.nogc_sync_mut.io.read_only_file_view.{
+    PersistentMappedFileViewV1, read_only_file_view_map_ro_size_v1}
 use std.common.crypto.sha256.{sha256_text}
+use std.common.text_bytes.{text_to_utf8_bytes, bytes_to_text, utf8_bytes_valid}
 use std.io_runtime.{env_get}
 use std.nogc_sync_mut.io.time_ops.{time_now_seconds}
-use std.nogc_sync_mut.io.file_ops.{file_modified_time, file_lock, file_unlock}
-use std.nogc_sync_mut.io_runtime.{dir_list_or_empty, dir_remove, getpid}
 use std.nogc_sync_mut.io.process_ops.{process_exists, eprint}
 
 export scv_compile_snapshot_recover_v1, scv_compile_snapshot_gc_v1
@@ -27,6 +28,17 @@ export scv_compile_snapshot_retain_newest_v2
 export scv_compile_snapshot_lease_acquire_v1, scv_compile_snapshot_lease_release_v1
 export scv_compile_snapshot_lease_pin_v1, scv_compile_snapshot_lease_unpin_v1
 export scv_compile_snapshot_pin_warning_v1, scv_compile_snapshot_pin_max_v1
+export SCV_REVISION_PINS_SCHEMA_V1
+export ScvRevisionPinRecordV1
+export scv_compile_snapshot_pins_manifest_path_v1
+export scv_compile_snapshot_format_pins_sdn_v1
+export scv_compile_snapshot_read_pins_manifest_v1
+export scv_compile_snapshot_write_pins_manifest_v1
+export scv_compile_snapshot_sync_pins_manifest_v1
+export scv_compile_snapshot_register_mapped_view_v1
+export scv_compile_snapshot_unregister_mapped_view_v1
+export scv_compile_snapshot_open_mapped_count_v1
+export scv_compile_snapshot_has_open_mapped_view_v1
 
 fn _scv_parse_nonneg_i64_v1(raw: text) -> i64:
     val input = raw.trim().bytes()
@@ -216,6 +228,8 @@ fn scv_compile_snapshot_gc_authorized_v1(
         return 0
     if scv_compile_snapshot_read_text_v1(authority_path) != expected_authority:
         return 0
+    if scv_compile_snapshot_has_live_lease_v1(cache_root, revision):
+        return 0
     if not dir_remove(root, true): return 0
     if not scv_compile_snapshot_is_bundle_v2(revision): file_delete(receipt_path)
     file_delete("{cache_root}/receipts/{revision}.used")
@@ -297,8 +311,398 @@ fn scv_compile_snapshot_pin_warning_v1(cache_root: text) -> text:
         return "warning: scv pins ({count}) exceed SIMPLE_SCV_SNAPSHOT_MAX={scv_compile_snapshot_max_keep_v1()} in {cache_root}; retention cannot meet its cap until unpin"
     ""
 
-fn scv_compile_snapshot_lease_pin_v1(cache_root: text, name: text) -> Result<i64, text>:
+val SCV_REVISION_PINS_SCHEMA_V1: text = "simple.scv-revision-pins/v1"
+
+# reason: SDN manifest record tracks revision pin PID, acquisition epoch, cache kind, backing path, and mapped bytes
+@allow(primitive_api)
+pub struct ScvRevisionPinRecordV1:
+    revision_id: text
+    pid: i64
+    acquired_epoch_s: i64
+    cache_kind_id: i64
+    backing_path: text
+    mapped_bytes: i64
+
+struct _ScvMappedViewEntryV1:
+    cache_root: text
+    revision_id: text
+    backing_path: text
+    cache_kind_id: i64
+    mapped_bytes: i64
+    view: PersistentMappedFileViewV1
+
+var _SCV_OPEN_MAPPED_VIEWS_V1: [_ScvMappedViewEntryV1] = []
+
+fn _scv_pin_name_valid_v1(name: text) -> bool:
     if name == "" or name.contains("/") or name.contains("\\") or name.starts_with("."):
+        return false
+    val bs = text_to_utf8_bytes(name)
+    for b in bs:
+        val v = b as i64
+        if v < 32 or v == 127 or v == 34:
+            return false
+    true
+
+fn _scv_sdn_quote_v1(raw: text) -> text:
+    raw.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+
+fn _scv_mapped_view_live_v1(view: PersistentMappedFileViewV1) -> bool:
+    if not view.open or view.map_handle < 0:
+        return false
+    read_only_file_view_map_ro_size_v1(view) >= 0
+
+fn _scv_prune_closed_mapped_views_v1():
+    var live: [_ScvMappedViewEntryV1] = []
+    for entry in _SCV_OPEN_MAPPED_VIEWS_V1:
+        if _scv_mapped_view_live_v1(entry.view):
+            live.push(entry)
+    _SCV_OPEN_MAPPED_VIEWS_V1 = live
+
+fn scv_compile_snapshot_pins_manifest_path_v1(cache_root: text) -> text:
+    "{cache_root}/.build-revision-pins-v1.sdn"
+
+fn scv_compile_snapshot_format_pins_sdn_v1(
+    records: [ScvRevisionPinRecordV1], pin_cap: i64, snapshot_max_keep: i64
+) -> text:
+    var lines: [text] = [
+        "schema: \"{SCV_REVISION_PINS_SCHEMA_V1}\"",
+        "pin_cap: {pin_cap}",
+        "snapshot_max_keep: {snapshot_max_keep}",
+        "",
+        "active_pins |revision_id, pid, acquired_epoch_s, cache_kind_id, backing_path, mapped_bytes|"
+    ]
+    for r in records:
+        val rev_q = _scv_sdn_quote_v1(r.revision_id)
+        val path_q = _scv_sdn_quote_v1(r.backing_path)
+        lines.push("    \"{rev_q}\", {r.pid}, {r.acquired_epoch_s}, {r.cache_kind_id}, \"{path_q}\", {r.mapped_bytes}")
+    lines.join("\n") + "\n"
+
+fn _scv_unquote_sdn_text_v1(raw: text) -> Result<text, text>:
+    val t = raw.trim()
+    val bs = text_to_utf8_bytes(t)
+    if bs.len() < 2 or bs[0] != 34u8 or bs[bs.len() - 1] != 34u8:
+        return Err("expected quoted string")
+    var out: [u8] = []
+    var i = 1
+    val limit = bs.len() - 1
+    while i < limit:
+        val b = bs[i]
+        if b == 92u8:
+            if i + 1 >= limit:
+                return Err("dangling escape in quoted string")
+            val nxt = bs[i + 1]
+            if nxt == 92u8:
+                out.push(92u8)
+            elif nxt == 34u8:
+                out.push(34u8)
+            elif nxt == 110u8:
+                out.push(10u8)
+            elif nxt == 114u8:
+                out.push(13u8)
+            elif nxt == 116u8:
+                out.push(9u8)
+            else:
+                out.push(nxt)
+            i = i + 2
+        else:
+            out.push(b)
+            i = i + 1
+    if not utf8_bytes_valid(out):
+        return Err("invalid utf-8 in quoted string")
+    Ok(bytes_to_text(out))
+
+fn _scv_split_sdn_row_v1(line: text) -> [text]:
+    var fields: [text] = []
+    var cur: [u8] = []
+    var in_quotes = false
+    var escaped = false
+    val bs = text_to_utf8_bytes(line)
+    var i = 0
+    while i < bs.len():
+        val b = bs[i]
+        if escaped:
+            cur.push(b)
+            escaped = false
+        elif b == 92u8 and in_quotes:
+            cur.push(b)
+            escaped = true
+        elif b == 34u8:
+            in_quotes = not in_quotes
+            cur.push(b)
+        elif b == 44u8 and not in_quotes:
+            val ftxt = if utf8_bytes_valid(cur): bytes_to_text(cur).trim() else: ""
+            fields.push(ftxt)
+            cur = []
+        else:
+            cur.push(b)
+        i = i + 1
+    val last_txt = if utf8_bytes_valid(cur): bytes_to_text(cur).trim() else: ""
+    fields.push(last_txt)
+    fields
+
+fn scv_compile_snapshot_read_pins_manifest_v1(cache_root: text) -> [ScvRevisionPinRecordV1]:
+    val path = scv_compile_snapshot_pins_manifest_path_v1(cache_root)
+    if not file_exists(path):
+        return []
+    val raw = scv_compile_snapshot_read_text_v1(path)
+    if raw == "":
+        return []
+    val self_pid = getpid()
+    var saw_schema = false
+    var in_table = false
+    var out: [ScvRevisionPinRecordV1] = []
+    for raw_line in raw.split("\n"):
+        val line = raw_line.trim()
+        if line == "" or line.starts_with("#"):
+            continue
+        if line.starts_with("schema:"):
+            val val_str = line.substring(7).trim()
+            match _scv_unquote_sdn_text_v1(val_str):
+                case Ok(s):
+                    if s != SCV_REVISION_PINS_SCHEMA_V1:
+                        return []
+                    saw_schema = true
+                case Err(_): return []
+            in_table = false
+            continue
+        if line.starts_with("active_pins |"):
+            in_table = true
+            continue
+        if line.starts_with("pin_cap:") or line.starts_with("snapshot_max_keep:"):
+            in_table = false
+            continue
+        if in_table:
+            val cols = _scv_split_sdn_row_v1(line)
+            if cols.len() < 6:
+                continue
+            val rev_r = _scv_unquote_sdn_text_v1(cols[0])
+            val bpath_r = _scv_unquote_sdn_text_v1(cols[4])
+            if rev_r.is_err() or bpath_r.is_err():
+                continue
+            val rev = rev_r.unwrap()
+            val pid = _scv_parse_nonneg_i64_v1(cols[1])
+            val epoch_s = _scv_parse_nonneg_i64_v1(cols[2])
+            val kind_id = _scv_parse_nonneg_i64_v1(cols[3])
+            val mbytes = _scv_parse_nonneg_i64_v1(cols[5])
+            val alive = pid == self_pid or (pid > 0 and process_exists(pid))
+            if _scv_pin_name_valid_v1(rev) and alive:
+                out.push(ScvRevisionPinRecordV1(
+                    revision_id: rev,
+                    pid: pid,
+                    acquired_epoch_s: if epoch_s >= 0: epoch_s else: 0,
+                    cache_kind_id: if kind_id >= 0: kind_id else: 0,
+                    backing_path: bpath_r.unwrap(),
+                    mapped_bytes: if mbytes >= 0: mbytes else: 0
+                ))
+    if not saw_schema:
+        return []
+    out
+
+fn _scv_write_pins_manifest_locked_v1(
+    cache_root: text, records: [ScvRevisionPinRecordV1]
+) -> bool:
+    val content = scv_compile_snapshot_format_pins_sdn_v1(
+        records, scv_compile_snapshot_pin_max_v1(), scv_compile_snapshot_max_keep_v1())
+    scv_compile_write_text_v1(scv_compile_snapshot_pins_manifest_path_v1(cache_root), content)
+
+fn scv_compile_snapshot_write_pins_manifest_v1(
+    cache_root: text, records: [ScvRevisionPinRecordV1]
+) -> bool:
+    if cache_root == "":
+        return false
+    if not dir_exists(cache_root):
+        if not dir_create(cache_root, true):
+            return false
+    val lock = file_lock("{cache_root}/.build-revision-pins-v1.lock", 1)
+    if lock < 0:
+        return false
+    val ok = _scv_write_pins_manifest_locked_v1(cache_root, records)
+    val _u = file_unlock(lock)
+    ok
+
+fn _scv_upsert_pin_manifest_record_v1(
+    cache_root: text, record: ScvRevisionPinRecordV1
+) -> bool:
+    if cache_root == "" or not _scv_pin_name_valid_v1(record.revision_id):
+        return false
+    if not dir_exists(cache_root):
+        if not dir_create(cache_root, true):
+            return false
+    val lock = file_lock("{cache_root}/.build-revision-pins-v1.lock", 1)
+    if lock < 0:
+        return false
+    val existing = scv_compile_snapshot_read_pins_manifest_v1(cache_root)
+    var next: [ScvRevisionPinRecordV1] = []
+    var replaced = false
+    for r in existing:
+        if r.revision_id == record.revision_id and r.pid == record.pid:
+            if record.mapped_bytes == 0 and r.mapped_bytes > 0:
+                next.push(ScvRevisionPinRecordV1(
+                    revision_id: record.revision_id,
+                    pid: record.pid,
+                    acquired_epoch_s: record.acquired_epoch_s,
+                    cache_kind_id: r.cache_kind_id,
+                    backing_path: r.backing_path,
+                    mapped_bytes: r.mapped_bytes
+                ))
+            else:
+                next.push(record)
+            replaced = true
+        else:
+            next.push(r)
+    if not replaced:
+        next.push(record)
+    val ok = _scv_write_pins_manifest_locked_v1(cache_root, next)
+    val _u = file_unlock(lock)
+    ok
+
+fn _scv_remove_pin_manifest_record_v1(cache_root: text, revision_id: text, pid: i64) -> bool:
+    val path = scv_compile_snapshot_pins_manifest_path_v1(cache_root)
+    if not file_exists(path):
+        return true
+    val lock = file_lock("{cache_root}/.build-revision-pins-v1.lock", 1)
+    if lock < 0:
+        return false
+    val existing = scv_compile_snapshot_read_pins_manifest_v1(cache_root)
+    var next: [ScvRevisionPinRecordV1] = []
+    for r in existing:
+        if not (r.revision_id == revision_id and r.pid == pid):
+            next.push(r)
+    val ok = _scv_write_pins_manifest_locked_v1(cache_root, next)
+    val _u = file_unlock(lock)
+    ok
+
+fn scv_compile_snapshot_sync_pins_manifest_v1(cache_root: text) -> bool:
+    if cache_root == "":
+        return false
+    if not dir_exists(cache_root):
+        if not dir_create(cache_root, true):
+            return false
+    val lock = file_lock("{cache_root}/.build-revision-pins-v1.lock", 1)
+    if lock < 0:
+        return false
+    _scv_prune_closed_mapped_views_v1()
+    val pid = getpid()
+    val existing = scv_compile_snapshot_read_pins_manifest_v1(cache_root)
+    var merged: [ScvRevisionPinRecordV1] = []
+    var seen_own: Dict<text, bool> = {}
+    for r in existing:
+        if r.pid == pid:
+            val pin_exists = file_exists(scv_compile_snapshot_pin_path_v1(cache_root, r.revision_id, pid))
+            val mapped_open = scv_compile_snapshot_open_mapped_count_v1(cache_root, r.revision_id) > 0
+            if pin_exists or mapped_open:
+                seen_own[r.revision_id] = true
+                merged.push(r)
+        else:
+            merged.push(r)
+    val own_suffix = ".pin.{pid}"
+    for entry in dir_list_or_empty(cache_root + "/receipts"):
+        if entry.ends_with(own_suffix):
+            val rev = entry[:entry.len() - own_suffix.len()]
+            if _scv_pin_name_valid_v1(rev) and not seen_own.contains_key(rev):
+                seen_own[rev] = true
+                merged.push(ScvRevisionPinRecordV1(
+                    revision_id: rev,
+                    pid: pid,
+                    acquired_epoch_s: time_now_seconds(),
+                    cache_kind_id: 6,
+                    backing_path: "",
+                    mapped_bytes: 0
+                ))
+    for mv in _SCV_OPEN_MAPPED_VIEWS_V1:
+        if mv.cache_root == cache_root and not seen_own.contains_key(mv.revision_id):
+            seen_own[mv.revision_id] = true
+            merged.push(ScvRevisionPinRecordV1(
+                revision_id: mv.revision_id,
+                pid: pid,
+                acquired_epoch_s: time_now_seconds(),
+                cache_kind_id: mv.cache_kind_id,
+                backing_path: mv.backing_path,
+                mapped_bytes: mv.mapped_bytes
+            ))
+    val ok = _scv_write_pins_manifest_locked_v1(cache_root, merged)
+    val _u = file_unlock(lock)
+    ok
+
+fn scv_compile_snapshot_open_mapped_count_v1(cache_root: text, revision_id: text) -> i64:
+    _scv_prune_closed_mapped_views_v1()
+    var count = 0
+    for entry in _SCV_OPEN_MAPPED_VIEWS_V1:
+        if entry.cache_root == cache_root and entry.revision_id == revision_id:
+            count = count + 1
+    count
+
+fn scv_compile_snapshot_has_open_mapped_view_v1(cache_root: text, revision_id: text) -> bool:
+    scv_compile_snapshot_open_mapped_count_v1(cache_root, revision_id) > 0
+
+fn scv_compile_snapshot_register_mapped_view_v1(
+    cache_root: text,
+    revision_id: text,
+    view: PersistentMappedFileViewV1,
+    backing_path: text = "",
+    cache_kind_id: i64 = 6
+) -> Result<i64, text>:
+    if cache_root == "" or not _scv_pin_name_valid_v1(revision_id):
+        return Err("scv mapped guard: invalid cache_root or revision_id")
+    if not _scv_mapped_view_live_v1(view):
+        return Err("scv mapped guard: mapped view is closed or invalid")
+    _scv_prune_closed_mapped_views_v1()
+    val mapped_sz = read_only_file_view_map_ro_size_v1(view)
+    var prev_views: [_ScvMappedViewEntryV1] = []
+    for entry in _SCV_OPEN_MAPPED_VIEWS_V1:
+        prev_views.push(entry)
+    var found = false
+    var updated: [_ScvMappedViewEntryV1] = []
+    for entry in _SCV_OPEN_MAPPED_VIEWS_V1:
+        if entry.cache_root == cache_root and entry.revision_id == revision_id and entry.view.map_handle == view.map_handle:
+            found = true
+        updated.push(entry)
+    if not found:
+        updated.push(_ScvMappedViewEntryV1(
+            cache_root: cache_root,
+            revision_id: revision_id,
+            backing_path: backing_path,
+            cache_kind_id: cache_kind_id,
+            mapped_bytes: mapped_sz,
+            view: view
+        ))
+    _SCV_OPEN_MAPPED_VIEWS_V1 = updated
+    val synced = _scv_upsert_pin_manifest_record_v1(
+        cache_root,
+        ScvRevisionPinRecordV1(
+            revision_id: revision_id,
+            pid: getpid(),
+            acquired_epoch_s: time_now_seconds(),
+            cache_kind_id: cache_kind_id,
+            backing_path: backing_path,
+            mapped_bytes: mapped_sz
+        )
+    )
+    if not synced:
+        _SCV_OPEN_MAPPED_VIEWS_V1 = prev_views
+        return Err("scv mapped guard: failed to persist pins manifest")
+    Ok(scv_compile_snapshot_open_mapped_count_v1(cache_root, revision_id))
+
+fn scv_compile_snapshot_unregister_mapped_view_v1(
+    cache_root: text, revision_id: text, map_handle: i64
+) -> bool:
+    var removed = false
+    var remaining: [_ScvMappedViewEntryV1] = []
+    for entry in _SCV_OPEN_MAPPED_VIEWS_V1:
+        val matches_target = entry.cache_root == cache_root and entry.revision_id == revision_id and (map_handle < 0 or entry.view.map_handle == map_handle)
+        if matches_target:
+            removed = true
+        elif _scv_mapped_view_live_v1(entry.view):
+            remaining.push(entry)
+    _SCV_OPEN_MAPPED_VIEWS_V1 = remaining
+    val pid = getpid()
+    if scv_compile_snapshot_open_mapped_count_v1(cache_root, revision_id) == 0 and
+            not file_exists(scv_compile_snapshot_pin_path_v1(cache_root, revision_id, pid)):
+        val _cleaned = _scv_remove_pin_manifest_record_v1(cache_root, revision_id, pid)
+    removed
+
+fn scv_compile_snapshot_lease_pin_v1(cache_root: text, name: text) -> Result<i64, text>:
+    if not _scv_pin_name_valid_v1(name):
         return Err("scv pin: invalid revision name")
     if not dir_exists(cache_root + "/receipts"): dir_create(cache_root + "/receipts", true)
     val pid = getpid()
@@ -310,6 +714,20 @@ fn scv_compile_snapshot_lease_pin_v1(cache_root: text, name: text) -> Result<i64
         return Err("scv pin: cap SIMPLE_SCV_PIN_MAX={scv_compile_snapshot_pin_max_v1()} reached; unpin first")
     if not scv_compile_write_text_v1(path, "{pid}"):
         return Err("scv pin: write failed")
+    val manifest_ok = _scv_upsert_pin_manifest_record_v1(
+        cache_root,
+        ScvRevisionPinRecordV1(
+            revision_id: name,
+            pid: pid,
+            acquired_epoch_s: time_now_seconds(),
+            cache_kind_id: 6,
+            backing_path: "",
+            mapped_bytes: 0
+        )
+    )
+    if not manifest_ok:
+        val _rolled = file_delete(path)
+        return Err("scv pin: failed to persist pins manifest")
     val warning = scv_compile_snapshot_pin_warning_v1(cache_root)
     # Emit once, on the pin that crosses a threshold.
     if warning != "" and (before + 1 == scv_compile_snapshot_pin_max_v1() or
@@ -318,29 +736,37 @@ fn scv_compile_snapshot_lease_pin_v1(cache_root: text, name: text) -> Result<i64
     Ok(before + 1)
 
 fn scv_compile_snapshot_lease_unpin_v1(cache_root: text, name: text):
-    val path = scv_compile_snapshot_pin_path_v1(cache_root, name, getpid())
+    val pid = getpid()
+    val path = scv_compile_snapshot_pin_path_v1(cache_root, name, pid)
     if file_exists(path):
         val _deleted = file_delete(path)
+    if scv_compile_snapshot_open_mapped_count_v1(cache_root, name) == 0:
+        val _cleaned = _scv_remove_pin_manifest_record_v1(cache_root, name, pid)
 
 fn scv_compile_snapshot_has_live_lease_v1(cache_root: text, name: text) -> bool:
+    if scv_compile_snapshot_has_open_mapped_view_v1(cache_root, name):
+        return true
+    val self_pid = getpid()
     val receipts = cache_root + "/receipts"
-    if not dir_exists(receipts):
-        return false
-    val prefix = name + ".lease."
-    val pin_prefix = name + ".pin."
-    for entry in dir_list_or_empty(receipts):
-        var owner = ""
-        if entry.starts_with(prefix):
-            owner = entry[prefix.len():]
-        elif entry.starts_with(pin_prefix):
-            owner = entry[pin_prefix.len():]
-        if owner != "":
-            val pid = owner.to_i64() ?? 0
-            if pid > 0 and process_exists(pid):
-                return true
-            # The owner is gone: nobody else writes this file, so reaping it
-            # cannot race a live reader.
-            val _reaped = file_delete("{receipts}/{entry}")
+    if dir_exists(receipts):
+        val prefix = name + ".lease."
+        val pin_prefix = name + ".pin."
+        for entry in dir_list_or_empty(receipts):
+            var owner = ""
+            if entry.starts_with(prefix):
+                owner = entry[prefix.len():]
+            elif entry.starts_with(pin_prefix):
+                owner = entry[pin_prefix.len():]
+            if owner != "":
+                val pid = _scv_parse_nonneg_i64_v1(owner)
+                if pid > 0 and process_exists(pid):
+                    return true
+                # The owner is gone: nobody else writes this file, so reaping it
+                # cannot race a live reader.
+                val _reaped = file_delete("{receipts}/{entry}")
+    for rec in scv_compile_snapshot_read_pins_manifest_v1(cache_root):
+        if rec.revision_id == name and rec.pid != self_pid and rec.mapped_bytes > 0:
+            return true
     false
 
 # Records last use (epoch seconds) so retention is LRU, not first-publish.

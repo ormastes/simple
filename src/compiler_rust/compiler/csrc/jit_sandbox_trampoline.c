@@ -129,6 +129,7 @@ static _Thread_local uintptr_t spl_sandbox_stack_low;
 static _Thread_local int spl_sandbox_has_altstack;
 static struct sigaction spl_sandbox_previous_segv;
 static struct sigaction spl_sandbox_previous_bus;
+static struct sigaction spl_sandbox_previous_fpe;
 static atomic_int spl_sandbox_handler_state;
 
 #define SPL_SANDBOX_GUARD_BELOW ((uintptr_t)16 << 20)
@@ -136,14 +137,20 @@ static atomic_int spl_sandbox_handler_state;
 
 static void spl_sandbox_fault(int sig, siginfo_t *info, void *context) {
     if (spl_sandbox_armed && spl_sandbox_top != 0) {
-        uintptr_t address = (uintptr_t)info->si_addr;
-        uintptr_t low = spl_sandbox_stack_low;
-        int at_stack_guard = low != 0 && address + SPL_SANDBOX_GUARD_BELOW >= low && address < low + SPL_SANDBOX_GUARD_ABOVE;
         spl_sandbox_armed = 0;
-        spl_sandbox_code = at_stack_guard ? 5 : 6;
+        if (sig == SIGFPE) {
+            spl_sandbox_code = 4;
+        } else {
+            uintptr_t address = (uintptr_t)info->si_addr;
+            uintptr_t low = spl_sandbox_stack_low;
+            int at_stack_guard =
+                low != 0 && address + SPL_SANDBOX_GUARD_BELOW >= low && address < low + SPL_SANDBOX_GUARD_ABOVE;
+            spl_sandbox_code = at_stack_guard ? 5 : 6;
+        }
         _longjmp(spl_sandbox_top->jump_buffer, 1);
     }
-    struct sigaction *previous = sig == SIGSEGV ? &spl_sandbox_previous_segv : &spl_sandbox_previous_bus;
+    struct sigaction *previous =
+        sig == SIGSEGV ? &spl_sandbox_previous_segv : (sig == SIGBUS ? &spl_sandbox_previous_bus : &spl_sandbox_previous_fpe);
     if ((previous->sa_flags & SA_SIGINFO) && previous->sa_sigaction != 0) {
         previous->sa_sigaction(sig, info, context);
         return;
@@ -206,7 +213,8 @@ int64_t spl_jit_sandbox_install_fault_guard(void) {
     /* SA_NODEFER: the handler leaves with _longjmp, which restores no mask. */
     action.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
     if (sigaction(SIGSEGV, &action, &spl_sandbox_previous_segv) != 0 ||
-        sigaction(SIGBUS, &action, &spl_sandbox_previous_bus) != 0) {
+        sigaction(SIGBUS, &action, &spl_sandbox_previous_bus) != 0 ||
+        sigaction(SIGFPE, &action, &spl_sandbox_previous_fpe) != 0) {
         return 0;
     }
     action.sa_sigaction = spl_sandbox_abort;

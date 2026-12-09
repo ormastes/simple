@@ -1,0 +1,140 @@
+# @req REQ-SSPEC-APP
+# design: doc/05_design/app/debug_session_broker/design.md section 6 ; brief item E
+# Written FIRST (TDD). Fake spool dir: no owner process; responses are pre-written files.
+use std.spec.{describe, it, expect}
+use std.common.debug.contracts_v1.{debug_wire_v1}
+use std.daemon_sdk.types.{DaemonConfig}
+use std.daemon_sdk.protocol.{write_daemon_response}
+use std.io_runtime.{file_write, mkdir_p, dir_remove_all, getpid, file_exists, dir_list_or_empty}
+use app.debug_broker.protocol_v1.{BrokerStatusV1, broker_request_v1, broker_reply_v1, reply_encode, op_changes_state}
+use app.debug_broker.transport.{OwnerHealthV1, broker_config, broker_call, broker_prepare_dirs, broker_owner_claim, broker_owner_release, broker_owner_health_with, broker_may_replace_owner, broker_read_incarnation}
+
+val ROOT: text = "build/tmp/broker_transport_spec"
+
+fn fast(cfg: DaemonConfig) -> DaemonConfig:
+    DaemonConfig(lock_path: cfg.lock_path, request_dir: cfg.request_dir, response_dir: cfg.response_dir,
+        poll_interval_ms: 100, request_timeout_ms: 300, max_concurrent: 1)
+
+fn fresh(name: text) -> DaemonConfig:
+    dir_remove_all("{ROOT}/{name}")
+    val cfg = fast(broker_config(ROOT, name))
+    broker_prepare_dirs(cfg)
+    cfg
+
+fn fake_live_owner(cfg: DaemonConfig):
+    # lock file naming this (alive) process, as the SDK writes it
+    file_write(cfg.lock_path, "{getpid()}\n1")
+
+fn resume_req(id: text):
+    broker_request_v1(id, "resume", "lab", "d1", 3, "", 1, 0, 5000, debug_wire_v1(id, "lab/d1", "control", "debug", "resume", "text", ""))
+
+describe "debug broker file-IPC transport":
+    it "returns the recorded reply for a pre-written response":
+        val cfg = fresh("ok")
+        fake_live_owner(cfg)
+        write_daemon_response(reply_encode(broker_reply_v1("r-1", BrokerStatusV1.Ok, "done", None, 7, 9, "")), cfg.response_dir)
+        val reply = broker_call(cfg, resume_req("r-1"), 300)
+        var ok = false
+        match reply.status:
+            case BrokerStatusV1.Ok: ok = true
+            case _: ok = false
+        expect(ok).to_equal(true)
+        expect(reply.cursor).to_equal(7)
+
+    it "reports OutcomeUnknown with the same id when a mutation gets no reply":
+        val cfg = fresh("lost")
+        fake_live_owner(cfg)
+        val reply = broker_call(cfg, resume_req("r-2"), 200)
+        var unknown = false
+        match reply.status:
+            case BrokerStatusV1.OutcomeUnknown: unknown = true
+            case _: unknown = false
+        expect(unknown).to_equal(true)
+        expect(reply.request_id).to_equal("r-2")
+
+    it "publishes the request as a unique file and never re-mints the id":
+        val cfg = fresh("uniq")
+        fake_live_owner(cfg)
+        broker_call(cfg, resume_req("r-3"), 150)
+        broker_call(cfg, resume_req("r-3"), 150)
+        var reqs = 0
+        for n in dir_list_or_empty(cfg.request_dir):
+            if n.ends_with(".req"):
+                reqs = reqs + 1
+        expect(reqs).to_equal(1)
+
+describe "debug broker owner creation and health":
+    it "grants exclusive owner creation to exactly one claimant":
+        val cfg = fresh("claim")
+        val first = broker_owner_claim(cfg)
+        val second = broker_owner_claim(cfg)
+        expect(first.acquired).to_equal(true)
+        expect(second.acquired).to_equal(false)
+        broker_owner_release(first)
+        val third = broker_owner_claim(cfg)
+        expect(third.acquired).to_equal(true)
+        broker_owner_release(third)
+
+    it "is Absent when no process holds the lock":
+        val cfg = fresh("absent")
+        var absent = false
+        match broker_owner_health_with(cfg, "lab", 3, "h"):
+            case OwnerHealthV1.Absent: absent = true
+            case _: absent = false
+        expect(absent).to_equal(true)
+
+    it "is Live and reads the incarnation when a ping is answered":
+        val cfg = fresh("live")
+        fake_live_owner(cfg)
+        file_write("{ROOT}/live/incarnation", "4")
+        write_daemon_response(reply_encode(broker_reply_v1("h-0", BrokerStatusV1.Ok, "", None, 0, 1, "")), cfg.response_dir)
+        var inc: i64 = -1
+        match broker_owner_health_with(cfg, "lab", 3, "h"):
+            case OwnerHealthV1.Live(i): inc = i
+            case _: inc = -2
+        expect(inc).to_equal(4)
+
+    it "is Unresponsive, counting sessions, when pings go unanswered; and must not be replaced":
+        val cfg = fresh("hung")
+        fake_live_owner(cfg)
+        file_write("{ROOT}/hung/incarnation", "2")
+        mkdir_p("{ROOT}/hung/sessions")
+        file_write("{ROOT}/hung/sessions/d1.sdn", "x")
+        file_write("{ROOT}/hung/sessions/d2.sdn", "x")
+        val h = broker_owner_health_with(cfg, "lab", 3, "h")
+        var failed: i64 = -1
+        var inc: i64 = -1
+        var sessions: i64 = -1
+        match h:
+            case OwnerHealthV1.Unresponsive(f, i, s):
+                failed = f
+                inc = i
+                sessions = s
+            case _: failed = -2
+        expect(failed).to_equal(3)
+        expect(inc).to_equal(2)
+        expect(sessions).to_equal(2)
+        expect(broker_may_replace_owner(h)).to_equal(false)
+        expect(file_exists(cfg.lock_path)).to_equal(true)
+
+    it "allows replacement only for a proven-absent owner":
+        expect(broker_may_replace_owner(OwnerHealthV1.Absent)).to_equal(true)
+        expect(broker_may_replace_owner(OwnerHealthV1.Live(1))).to_equal(false)
+
+describe "debug broker state-changing op set":
+    it "treats every state-changing op as a mutation and reads as non-mutations":
+        for op in ["launch", "resume", "step", "close", "detach"]:
+            expect(op_changes_state(op)).to_equal(true)
+        for op in ["observe", "wait", "ping", "list"]:
+            expect(op_changes_state(op)).to_equal(false)
+
+    it "reports OutcomeUnknown for a launch that gets no reply":
+        val cfg = fresh("lostlaunch")
+        fake_live_owner(cfg)
+        val req = broker_request_v1("l-1", "launch", "lab", "", 0, "", 0, 0, 5000, debug_wire_v1("l-1", "", "control", "debug", "launch", "text", ""))
+        val reply = broker_call(cfg, req, 200)
+        var unknown = false
+        match reply.status:
+            case BrokerStatusV1.OutcomeUnknown: unknown = true
+            case _: unknown = false
+        expect(unknown).to_equal(true)

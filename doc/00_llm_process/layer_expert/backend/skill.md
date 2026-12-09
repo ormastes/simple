@@ -752,3 +752,84 @@ seed does not run this dispatch, so a seed control does not rule it out.
 To see the real owner, use gdb with a breakpoint on
 `compiler.backend.interpreter_run_abi.interpreter_run_abi` and
 `write(1, rt_string_data($x1), rt_string_len($x1))`.
+
+## Seed JIT closure calls: f64 boxing and the raw fast path (2026-12-09)
+
+Every seed-JIT indirect call enters a closure through `L$boxed`
+(`codegen/closure_boxed_entry.rs`, all-`RuntimeValue` ABI). So an f64
+argument or result costs one `rt_value_float` `HeapFloat` per crossing (measured: +2 live
+HeapFloat per call, none freed during the run). For example,
+`var f: fn(f64) -> f64` called 1e7 times took 6.1 s and 640 MB, while the
+same i64 loop took 0.15 s and 30 MB. `compile_indirect_call`
+(`codegen/instr/closures_structs.rs`) now compares `rt_closure_func_ptr`
+with the `L$boxed` address of each lambda this function creates with EXACTLY
+the call's f64/i64, f64-crossing signature (`float_closure_creates`, at
+most 4). On a match it calls the body `L` raw; otherwise it takes the boxed
+door. Measured after the fix: 0.12 s and 29.5 MB, flat in N.
+
+Traps:
+- A static `fn(f64)` slot does not prove the body was compiled with f64.
+  An open lambda can sit in a typed slot (#15600), so only a pointer match
+  may pick the raw ABI.
+- The inliner (`mir_inline.rs`) substitutes captures by `Copy` of the
+  parent's i64-typed capture load. A float read of a capture then reached
+  float math as an integer: `\x: x * k` with `k = 0.5` returned
+  0.2 * bits(0.5) = 9.2e17. Lambdas whose body reads a capture as f32/f64
+  are therefore not inlined; they stay a direct call.
+- An unannotated lambda local (`var f = \x: x - k`) is `any`. MIR itself boxes
+  three floats per call, and nothing at the ABI fixes that. See
+  `doc/08_tracking/bug/jit_open_lambda_local_f64_boxes_per_call_2026-12-09.md`.
+
+Pinned by `compiler/tests/f64_lambda_call_no_box.rs`
+(`rt_heap_live_count_by_kind(Float)` delta, plus interpreter/JIT parity over
+NaN, -0.0, inf and 0.1).
+
+## Seed LLVM `Array.get` index ABI (2026-12-09)
+
+- `rt_get` takes a TAGGED index (`(idx & 7) == INT`, `idx >> 3`) in both
+  runtimes; `rt_at` / `rt_array_at` take a RAW i64. A raw index into `rt_get`
+  shows up as "index 0 works, 1..7 are None, 8 reads element 1".
+- LLVM `build_vreg_types` (`codegen/llvm/functions.rs`) is NOT Cranelift's
+  map: runtime-call results such as `rt_array_len` / `rt_typed_words_i64_at`
+  stay untyped and `BoxInt` dests are typed I64. Do not fix an ABI mismatch with
+  a static-int boxing gate on LLVM. It missed `xs.get(xs.len() - 1)`. Route to
+  the raw-index entry instead. Statically-Array `get` goes to `rt_at` through
+  `llvm_get_owner_is_array`; a runtime name added to a qualified redirect table
+  also needs a `qualified_runtime_arity` row, or the call falls through to an
+  undefined `@Owner.method`.
+- Evidence and the remaining erased-receiver gap:
+  `doc/08_tracking/bug/seed_native_text_array_get_index1_none_2026-12-09.md`.
+
+## Array / erased `get` index: raw vs tagged is decided in MIR, not by vreg maps (2026-12-09)
+
+- `rt_get` reads a TAGGED index and `rt_at` a RAW one. A raw 8 sent to
+  `rt_get` reads element 1, 1..7 answer None, and 16 reads element 2. A
+  tagged 8 sent to `rt_at` reads 64, which is None.
+- **Trap: backend vreg maps are lossy.** `build_vreg_types` in Cranelift
+  (`codegen/instr/body.rs`) and LLVM (`codegen/llvm/functions.rs`) leaves
+  many raw-int producers untyped: user and trait method returns, imported
+  function returns, and runtime-call results. Also, an untyped value is not
+  always tagged, and a raw value is not always typed. Each attempt to gate
+  `rt_at`/`rt_get` or the index box on those maps found another hole
+  (`ts.get(c.at())`, `lib_eight()`, `n.max(3)`).
+- **Rule:** decide in MIR lowering from the HIR type
+  (`lower_method_call_expr_with_generics`, `mir/lower/lowering_expr_method.rs`):
+  - array receiver with an int index: `Call rt_at`;
+  - array receiver with any other index: `Call rt_get`, index as-is;
+  - array `contains` with an int needle: `Call rt_contains`, needle boxed;
+  - erased (`ANY`) receiver: `Call rt_get`, with the index boxed by
+    `box_runtime_key_by_hir_type` (int boxed, float raw). This happens ONLY in
+    the dynamic-dispatch fallback: a trait-bounded generic or a trait-typed
+    param also lowers to `ANY`, and deciding before trait dispatch broke them.
+
+  The backends map those calls as-is. Test at MIR level:
+  `mir/lower/tests/get_index_decided_in_mir.rs`.
+- Integer `n.max(k)` / `min` / `clamp` decode an untyped argument
+  (`coerce_args_for_param_slots`) before the raw compare.
+- The default `run` lane is the Cranelift JIT. Check
+  `SIMPLE_ENGINE_RECEIPT=1` (`engine=cranelift-jit ... demoted=no`) before you
+  blame the interpreter; `SIMPLE_EXECUTION_MODE=interpret` is the real
+  interpreter.
+- Records: `doc/08_tracking/bug/cranelift_inline_text_len_array_get_raw_index_2026-12-09.md`,
+  `doc/08_tracking/bug/llvm_array_get_untyped_index_tagged_into_rt_at_2026-12-09.md`.
+

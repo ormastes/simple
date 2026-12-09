@@ -413,19 +413,16 @@ pub(super) fn exec_block_closure_into(
         diagram_sffi::trace_call("<block>");
     }
 
+    let _enum_scope = crate::interpreter::enter_block_enum_scope();
     let mut local_env = out_env;
-    // A block's enums are bound before its first statement runs, as in
-    // `exec_block`, so a nested `fn` declared earlier sees them.
-    for node in nodes {
-        if let Node::Enum(e) = node {
-            crate::interpreter::bind_block_enum_statics(e, local_env);
-        }
-    }
+    let saved_enum_state = crate::interpreter::save_block_enum_state(local_env);
+    crate::interpreter::capture_block_enum_cell(nodes, local_env);
     // Advice declared by an `on pc{...}` statement in this block is scoped to
     // the block, like the const/immutable name sets this executor restores.
     let _aop_scope = super::core::aop_runtime::AdviceScope::enter();
     let _closure_fn_return_guard = crate::interpreter::push_current_fn_return_type(None);
     let _closure_expected_guard = crate::interpreter::push_expected_target_type(None);
+    let result = (|| -> Result<Value, CompileError> {
     let mut last_value = Value::Nil;
 
     for (idx, node) in nodes.iter().enumerate() {
@@ -928,6 +925,7 @@ pub(super) fn exec_block_closure_into(
                     )?;
                 let mut matched = false;
                 for arm in &match_stmt.arms {
+                    crate::interpreter::check_pattern_uninitialized_block_enum(&arm.pattern, local_env)?;
                     let mut bindings = std::collections::HashMap::new();
                     if crate::interpreter::interpreter_patterns::match_arm_matches(&arm.pattern, &subject, &mut bindings, enums, classes)? {
                         if let Some(guard) = &arm.guard {
@@ -1087,9 +1085,6 @@ pub(super) fn exec_block_closure_into(
                 use crate::interpreter::Control;
                 match exec_with(with_stmt, &mut local_env, functions, classes, enums, impl_methods)? {
                     Control::Return(val) => {
-                        // Restore CONST_NAMES and IMMUTABLE_VARS before returning
-                        CONST_NAMES.with(|cell| *cell.borrow_mut() = saved_const_names);
-                        IMMUTABLE_VARS.with(|cell| *cell.borrow_mut() = saved_immutable_vars);
                         return Ok(val);
                     }
                     _ => last_value = Value::Nil,
@@ -1105,19 +1100,7 @@ pub(super) fn exec_block_closure_into(
             }
             Node::Enum(e) => {
                 // Handle enum definitions inside block closures (e.g., in `it` blocks)
-                // Register the enum type in the local environment so EnumName.VariantName works
-                local_env.insert(
-                    e.name.clone(),
-                    Value::EnumType {
-                        enum_name: e.name.clone(),
-                    },
-                );
-                // Also register in BLOCK_SCOPED_ENUMS for pattern matching support
-                BLOCK_SCOPED_ENUMS.with(|cell| cell.borrow_mut().insert(e.name.clone(), Arc::new(e.clone())));
-                // Also register in GLOBAL_ENUMS for cross-function enum visibility
-                GLOBAL_ENUMS.with(|cell| cell.borrow_mut().insert(e.name.clone(), Arc::new(e.clone())));
-                // Statics as lexical locals of this block (never the module-wide table).
-                crate::interpreter::bind_block_enum_statics(e, local_env);
+                crate::interpreter::exec_block_enum_decl(e, local_env, true);
                 last_value = Value::Nil;
             }
             Node::Struct(s) => {
@@ -1405,16 +1388,12 @@ pub(super) fn exec_block_closure_into(
                     Ok(Some(value)) => last_value = value,
                     Ok(None) => {}
                     Err(error) => {
-                        CONST_NAMES.with(|cell| *cell.borrow_mut() = saved_const_names.clone());
-                        IMMUTABLE_VARS.with(|cell| *cell.borrow_mut() = saved_immutable_vars.clone());
                         return Err(error);
                     }
                 }
             }
             Node::Loop(loop_stmt) => loop {
                 if crate::interpreter::is_timeout_exceeded() {
-                    CONST_NAMES.with(|cell| *cell.borrow_mut() = saved_const_names.clone());
-                    IMMUTABLE_VARS.with(|cell| *cell.borrow_mut() = saved_immutable_vars.clone());
                     return Err(CompileError::TimeoutExceeded {
                         timeout_secs: crate::interpreter::timeout_limit_secs(),
                     });
@@ -1451,13 +1430,9 @@ pub(super) fn exec_block_closure_into(
                 } else {
                     None
                 };
-                CONST_NAMES.with(|cell| *cell.borrow_mut() = saved_const_names);
-                IMMUTABLE_VARS.with(|cell| *cell.borrow_mut() = saved_immutable_vars);
                 return Err(CompileError::LoopBreak(value));
             }
             Node::Continue(_) => {
-                CONST_NAMES.with(|cell| *cell.borrow_mut() = saved_const_names);
-                IMMUTABLE_VARS.with(|cell| *cell.borrow_mut() = saved_immutable_vars);
                 return Err(CompileError::LoopContinue);
             }
             Node::Return(ret) => {
@@ -1475,8 +1450,6 @@ pub(super) fn exec_block_closure_into(
                 } else {
                     Value::Nil
                 };
-                CONST_NAMES.with(|cell| *cell.borrow_mut() = saved_const_names);
-                IMMUTABLE_VARS.with(|cell| *cell.borrow_mut() = saved_immutable_vars);
                 return Err(CompileError::BlockReturn(value));
             }
             Node::Assert(assert_stmt) => {
@@ -1503,8 +1476,6 @@ pub(super) fn exec_block_closure_into(
                     impl_methods,
                 )?;
                 if !is_condition_present(&assert_stmt.condition, &condition_value) {
-                    CONST_NAMES.with(|cell| *cell.borrow_mut() = saved_const_names);
-                    IMMUTABLE_VARS.with(|cell| *cell.borrow_mut() = saved_immutable_vars);
                     return Err(assert_stmt_failure(assert_stmt, &condition_value));
                 }
                 last_value = Value::Nil;
@@ -1541,10 +1512,14 @@ pub(super) fn exec_block_closure_into(
         }
     }
 
-    // Restore CONST_NAMES and IMMUTABLE_VARS before returning
+    Ok(last_value)
+    })();
+
+    // Restore block enum state, CONST_NAMES, and IMMUTABLE_VARS before returning
+    crate::interpreter::restore_block_enum_state(saved_enum_state, local_env);
     CONST_NAMES.with(|cell| *cell.borrow_mut() = saved_const_names);
     IMMUTABLE_VARS.with(|cell| *cell.borrow_mut() = saved_immutable_vars);
-    Ok(last_value)
+    result
 }
 
 /// Execute statements in an already-existing mutable environment.
@@ -1557,9 +1532,12 @@ fn exec_block_closure_mut(
     enums: &Enums,
     impl_methods: &ImplMethods,
 ) -> Result<Value, CompileError> {
+    let _enum_scope = crate::interpreter::enter_block_enum_scope();
+    let saved_enum_state = crate::interpreter::save_block_enum_state(local_env);
     let shadows = crate::interpreter::capture_node_scope_shadows(nodes, local_env);
     let result = exec_block_closure_mut_inner(nodes, local_env, functions, classes, enums, impl_methods);
     crate::interpreter::restore_block_scope_shadows(shadows, local_env);
+    crate::interpreter::restore_block_enum_state(saved_enum_state, local_env);
     result
 }
 
@@ -1910,6 +1888,7 @@ fn exec_block_closure_mut_inner(
                     )?;
                 let mut matched = false;
                 for arm in &match_stmt.arms {
+                    crate::interpreter::check_pattern_uninitialized_block_enum(&arm.pattern, local_env)?;
                     let mut bindings = std::collections::HashMap::new();
                     if crate::interpreter::interpreter_patterns::match_arm_matches(&arm.pattern, &subject, &mut bindings, enums, classes)? {
                         if let Some(guard) = &arm.guard {
@@ -2007,19 +1986,7 @@ fn exec_block_closure_mut_inner(
             }
             Node::Enum(e) => {
                 // Handle enum definitions inside block closures (e.g., in `it` blocks)
-                // Register the enum type in the local environment so EnumName.VariantName works
-                local_env.insert(
-                    e.name.clone(),
-                    Value::EnumType {
-                        enum_name: e.name.clone(),
-                    },
-                );
-                // Also register in BLOCK_SCOPED_ENUMS for pattern matching support
-                BLOCK_SCOPED_ENUMS.with(|cell| cell.borrow_mut().insert(e.name.clone(), Arc::new(e.clone())));
-                // Also register in GLOBAL_ENUMS for cross-function enum visibility
-                GLOBAL_ENUMS.with(|cell| cell.borrow_mut().insert(e.name.clone(), Arc::new(e.clone())));
-                // Statics as lexical locals of this block (never the module-wide table).
-                crate::interpreter::bind_block_enum_statics(e, local_env);
+                crate::interpreter::exec_block_enum_decl(e, local_env, true);
                 last_value = Value::Nil;
             }
             Node::Struct(s) => {

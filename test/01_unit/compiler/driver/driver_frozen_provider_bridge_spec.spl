@@ -15,6 +15,9 @@ SDN deduplication accounting.
 """
 use std.spec.step
 use std.spec.{describe, it, assert_equal, assert_true, assert_false}
+use std.common.text_bytes.{bytes_to_text}
+use std.nogc_sync_mut.io.file_ops.{file_write_bytes}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove}
 use compiler.common.diagnostics.span.{Span}
 use compiler.common.dependency.visibility.{Visibility}
 use compiler.hir.hir_types.{
@@ -29,7 +32,10 @@ use compiler.driver.driver_frozen_provider_bridge_v1.{
     driver_frozen_provider_publish_hir_module_v1,
     driver_frozen_provider_bind_importer_v1,
     driver_frozen_provider_dedup_stats_v1,
-    driver_frozen_provider_dedup_report_sdn_v1}
+    driver_frozen_provider_dedup_report_sdn_v1,
+    driver_frozen_provider_load_mapped_v1,
+    driver_frozen_provider_read_mapped_header_v1,
+    driver_frozen_provider_read_mapped_inline_slice_v1}
 
 fn _bridge_fn(sym_id: i64, name: text, is_const: bool) -> HirFunction:
     val sp = Span.empty()
@@ -121,3 +127,58 @@ describe "Driver HirModule -> FrozenProviderStoreV1 bridge":
         val sdn = driver_frozen_provider_dedup_report_sdn_v1(stats)
         assert_true(sdn.contains("driver_frozen_provider_dedup:"))
         assert_true(sdn.contains("replicated_rows_avoided: 33"))
+
+    it "maps, validates, and decodes sealed FPT1 artifacts via PersistentMappedFileViewV1 with fallback":
+        val tmp = "build/tmp/dfp_mapped_test"
+        dir_remove(tmp, true)
+        assert_true(dir_create_all(tmp))
+        var store = frozen_provider_store_new_v1(1048576, 16, "driver-mapped-test", "{tmp}/store")
+        val prov = _bridge_provider_hir()
+        val pub_res = driver_frozen_provider_publish_hir_module_v1(store, prov, "x86_64-windows", 1)
+        assert_true(pub_res.ok)
+
+        val art_path = "{tmp}/core_io.fpt1"
+        assert_true(file_write_bytes(art_path, pub_res.artifact.encoded_bytes))
+
+        step("Inspect 52-byte FPT1 header without copying full file payload")
+        val hdr_r = driver_frozen_provider_read_mapped_header_v1(tmp, art_path)
+        assert_true(hdr_r.is_ok())
+        val hdr = hdr_r.unwrap()
+        assert_equal(hdr.row_count, 3)
+        assert_equal(hdr.generation, 1)
+        assert_equal(hdr.total_bytes, pub_res.artifact.encoded_bytes.len())
+
+        step("Decode validated FPT1 artifact via PersistentMappedFileViewV1 or safe fallback")
+        val loaded = driver_frozen_provider_load_mapped_v1(tmp, art_path)
+        assert_true(loaded.ok)
+        assert_true(loaded.used_mapped_view or loaded.used_fallback)
+        assert_equal(loaded.artifact.provider_id, "core.io")
+        assert_equal(loaded.artifact.generation, 1)
+        assert_equal(loaded.artifact.content_digest, pub_res.artifact.content_digest)
+        assert_equal(loaded.artifact.rows.len(), 3)
+        assert_equal(loaded.artifact.backing_path, art_path)
+        if loaded.used_mapped_view:
+            assert_equal(loaded.artifact.encoded_bytes.len(), 0)
+
+        step("Read single inline body slice and reject ordinary non-inline slice")
+        val inl_r = driver_frozen_provider_read_mapped_inline_slice_v1(tmp, loaded.artifact, "fast_crc")
+        assert_true(inl_r.is_ok())
+        assert_true(bytes_to_text(inl_r.unwrap()).contains("hir_inline:core.io::fast_crc"))
+        val ord_r = driver_frozen_provider_read_mapped_inline_slice_v1(tmp, loaded.artifact, "read_bytes")
+        assert_true(ord_r.is_err())
+
+        step("Fail closed on out-of-root paths and tampered digest trailers")
+        val outside = driver_frozen_provider_load_mapped_v1(tmp, "../outside.fpt1")
+        assert_false(outside.ok)
+        assert_false(outside.used_fallback)
+
+        var bad_bytes = pub_res.artifact.encoded_bytes
+        val last_idx = bad_bytes.len() - 1
+        bad_bytes[last_idx] = if bad_bytes[last_idx] == 0x61u8: 0x62u8 else: 0x61u8
+        val bad_path = "{tmp}/core_io_bad.fpt1"
+        assert_true(file_write_bytes(bad_path, bad_bytes))
+        val tampered = driver_frozen_provider_load_mapped_v1(tmp, bad_path)
+        assert_false(tampered.ok)
+        assert_equal(tampered.error, "content-digest-mismatch")
+
+        dir_remove(tmp, true)

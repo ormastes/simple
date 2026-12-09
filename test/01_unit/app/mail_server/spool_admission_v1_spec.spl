@@ -1,0 +1,81 @@
+use std.spec.{describe, it, expect}
+use app.mail_server.spool_admission_v1.*
+use app.mail_server.delivery_state_v1.*
+use std.nogc_sync_mut.io.file_ops.secure_temp_dir
+use std.nogc_sync_mut.io.dir_ops.dir_remove
+use std.io_runtime.{file_write, file_read}
+use std.common.crypto.sha256.sha256_text
+
+fn _batch() -> MailSpoolAdmissionV1:
+    MailSpoolAdmissionV1(message_id: MailMessageIdV1(value: "msg/a"),
+        raw_message: [65, 0, 255, 13, 10],
+        envelope_sender: "sender@example.invalid", submission_identity: "submission-a",
+        recipients: [
+            MailSpoolRecipientV1(delivery_id: MailDeliveryIdV1(value: "d1"), recipient: MailRecipientV1(value: "one@example.invalid")),
+            MailSpoolRecipientV1(delivery_id: MailDeliveryIdV1(value: "d2"), recipient: MailRecipientV1(value: "two@example.invalid"))],
+        admitted_at: MailDeliveryClockV1(value: 23))
+
+describe "mail spool initial durable admission A7":
+    it "admits an entire batch, loads binary payload and never overwrites exact identity":
+        val root = secure_temp_dir(".", "mail-admission-spec-").unwrap()
+        val batch = _batch()
+        val published = mail_spool_admit_v1(root, batch)
+        expect(published.durable).to_equal(true)
+        expect(published.disposition).to_equal("admitted")
+        val loaded = mail_spool_load_admission_v1(root, batch.message_id).unwrap()
+        expect(loaded.payload_digest.value).to_equal("sha256:76d04b349840e2065f489c0dfa011445ae0ddb640254e93b7d4c6f7968decdfb")
+        expect(loaded.admission.raw_message).to_equal(batch.raw_message)
+        expect(loaded.admission.envelope_sender).to_equal(batch.envelope_sender)
+        expect(loaded.admission.submission_identity).to_equal(batch.submission_identity)
+        expect(loaded.deliveries.len()).to_equal(2)
+        expect(loaded.deliveries[0].delivery_id.value).to_equal("d1")
+        expect(loaded.deliveries[1].delivery_id.value).to_equal("d2")
+        expect(loaded.deliveries[1].next_attempt_at.value).to_equal(23)
+        expect(mail_spool_admit_v1(root, batch).disposition).to_equal("replayed")
+        var changed = batch
+        changed.admitted_at = MailDeliveryClockV1(value: 24)
+        val conflict = mail_spool_admit_v1(root, changed)
+        expect(conflict.durable).to_equal(false)
+        expect(conflict.disposition).to_equal("identity-conflict")
+        expect(mail_spool_load_admission_v1(root, batch.message_id).unwrap().admission.admitted_at.value).to_equal(23)
+        expect(dir_remove(root, true)).to_equal(true)
+
+    it "rejects duplicate delivery identities and corrupted retained bytes":
+        val root = secure_temp_dir(".", "mail-admission-spec-").unwrap()
+        val batch = _batch()
+        var invalid = batch
+        invalid.recipients = [batch.recipients[0], batch.recipients[0]]
+        expect(mail_spool_admit_v1(root, invalid).durable).to_equal(false)
+        expect(mail_spool_load_admission_v1(root, batch.message_id).is_err()).to_equal(true)
+        expect(mail_spool_admit_v1(root, batch).durable).to_equal(true)
+        expect(file_write(root + "/" + sha256_text(batch.message_id.value) + ".sdn", "{version: 1}\n")).to_equal(true)
+        expect(mail_spool_load_admission_v1(root, batch.message_id).is_err()).to_equal(true)
+        expect(mail_spool_admit_v1(root, batch).durable).to_equal(false)
+        val path = root + "/" + sha256_text(batch.message_id.value) + ".sdn"
+        expect(file_read(path)).to_equal("{version: 1}\n")
+        var deep = "0"
+        for _ in 0..100: deep = "[" + deep + "]"
+        expect(file_write(path, deep)).to_equal(true)
+        expect(mail_spool_load_admission_v1(root, batch.message_id).is_err()).to_equal(true)
+        expect(mail_spool_admit_v1(root, batch).durable).to_equal(false)
+        expect(file_read(path)).to_equal(deep)
+        expect(dir_remove(root, true)).to_equal(true)
+
+    it "reads the largest admitted recipient batch and rejects one additional recipient":
+        val root = secure_temp_dir(".", "mail-admission-max-").unwrap()
+        var batch = _batch()
+        var rows: [MailSpoolRecipientV1] = []
+        for i in 0..64:
+            rows.push(MailSpoolRecipientV1(delivery_id: MailDeliveryIdV1(value: "d" + i.to_text()), recipient: MailRecipientV1(value: "a@example.invalid")))
+        batch.recipients = rows
+        batch.envelope_sender = ""
+        expect(mail_spool_admit_v1(root, batch).durable).to_equal(true)
+        val loaded = mail_spool_load_admission_v1(root, batch.message_id).unwrap()
+        expect(loaded.deliveries.len()).to_equal(64)
+        expect(loaded.admission.envelope_sender).to_equal("")
+        expect(loaded.deliveries[63].delivery_id.value).to_equal("d63")
+        batch.message_id = MailMessageIdV1(value: "excess")
+        batch.recipients.push(MailSpoolRecipientV1(delivery_id: MailDeliveryIdV1(value: "d64"), recipient: MailRecipientV1(value: "a@example.invalid")))
+        expect(mail_spool_admit_v1(root, batch).durable).to_equal(false)
+        expect(mail_spool_load_admission_v1(root, batch.message_id).is_err()).to_equal(true)
+        expect(dir_remove(root, true)).to_equal(true)

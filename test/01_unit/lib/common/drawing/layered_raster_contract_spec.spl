@@ -1,0 +1,181 @@
+"""
+## Purpose and audience
+Correctness contract for layered raster editing (WP-18) on the registered
+owners `raster_document` (src/lib/common/drawing/document.spl) and
+`raster_tools` (src/lib/nogc_sync_mut/drawing/, compositor.spl). Audience:
+the graphics engineer extending the drawing compositor toward an image editor,
+who needs exact 8-bit oracles for source-over compositing, the W3C
+Compositing blend modes the compositor implements, and the sRGB transfer
+function before building on them.
+## Operator workflow
+bin/simple test test/01_unit/lib/common/drawing/layered_raster_contract_spec.spl
+## Compatibility and limitations
+The compositor works on straight (non-premultiplied) RGBA channels packed as
+r*2^24 + g*2^16 + b*2^8 + a. The owner has no N-layer flatten API, no layer
+pixel-edit API and no byte-restoring undo; the 3-layer scenario folds the
+owner's per-pixel `blend_normal` with layer opacity applied to source alpha,
+storing every intermediate in 8 bits. Missing pieces are recorded in
+doc/08_tracking/bug/layered_raster_editing_gaps_2026-12-09.md.
+## Verification guidance and troubleshooting
+Every oracle is an exact 8-bit value computed in real arithmetic and rounded
+once (round half up); none uses a tolerance except the sRGB round trip, which
+the WP-18 plan bounds at +/-1. A 1-off failure means the compositor truncates
+instead of rounding; never relax an oracle to make it pass.
+"""
+# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+# @manual_section: layered-raster-contract
+
+use std.spec
+use std.spec.step
+use std.common.drawing.document.{DrawingLayer, DrawingDocument, BlendMode}
+use std.nogc_sync_mut.drawing.compositor.{blend_normal, blend_multiply, pack_rgba}
+use std.nogc_sync_mut.gpu.engine3d.color3d.{srgb_to_linear_component, linear_to_srgb_component}
+
+fn ch_r(v: i64) -> i64:
+    (v / 16777216) % 256
+
+fn ch_g(v: i64) -> i64:
+    (v / 65536) % 256
+
+fn ch_b(v: i64) -> i64:
+    (v / 256) % 256
+
+fn ch_a(v: i64) -> i64:
+    v % 256
+
+fn rgba_text(v: i64) -> text:
+    "{ch_r(v)},{ch_g(v)},{ch_b(v)},{ch_a(v)}"
+
+describe "layered raster: Porter-Duff source-over (8-bit exact)":
+    # oracle: Porter-Duff source-over (W3C Compositing Level 1, section 5.2), premultiplied form
+    #   co = cs*as + cb*ab*(1 - as) ;  ao = as + ab*(1 - as)
+    # straight output = co / ao, each channel rounded once to the nearest 8-bit value.
+    it "opaque backdrop under half-alpha red gives 128,0,127,255":
+        # @req REQ-WP18-001
+        # @capture(statistics): composited RGBA text retained for the opaque-backdrop oracle
+        step("Composite (255,0,0,a128) over opaque blue (0,0,255,255)")
+        # oracle: ao = 1 -> 255; r = 255*128/255 = 128; b = 255*127/255 = 127
+        val out = blend_normal(255, 0, 0, 128, 0, 0, 255, 255)
+        expect(rgba_text(out)).to_equal("128,0,127,255")
+
+    it "half-alpha over half-alpha rounds alpha to 192 not 191":
+        # @req REQ-WP18-002
+        # @capture(statistics): composited RGBA text retained for the translucent-backdrop oracle
+        step("Composite (255,0,0,a128) over (0,0,255,a128)")
+        # oracle: as = ab = 128/255; ao = 0.751942 -> 191.745 -> 192
+        # r = 255*as/ao = 170.23 -> 170 ; b = 255*ab*(1-as)/ao = 84.77 -> 85
+        val out = blend_normal(255, 0, 0, 128, 0, 0, 255, 128)
+        expect(rgba_text(out)).to_equal("170,0,85,192")
+
+    it "low-alpha source over translucent backdrop rounds every channel":
+        # @req REQ-WP18-003
+        # @capture(statistics): composited RGBA text retained for the mixed-channel oracle
+        step("Composite (200,100,50,a64) over (10,20,30,a200)")
+        # oracle: as = 64/255, ab = 200/255; ao*255 = 213.80 -> 214
+        # r = (200*as + 10*ab*(1-as))/ao = 66.65 -> 67 ; g = 43.70 -> 44 ; b = 35.73 -> 36
+        val out = blend_normal(200, 100, 50, 64, 10, 20, 30, 200)
+        expect(rgba_text(out)).to_equal("67,44,36,214")
+
+    it "transparent source leaves the backdrop bytes unchanged":
+        # @req REQ-WP18-004
+        # @capture(statistics): passthrough RGBA text retained
+        step("Composite a fully transparent source over (10,20,30,a200)")
+        # oracle: as = 0 -> co = cb*ab, ao = ab (identity)
+        val out = blend_normal(255, 255, 255, 0, 10, 20, 30, 200)
+        expect(rgba_text(out)).to_equal("10,20,30,200")
+
+    it "three layers with opacity flatten to 117,75,52,255":
+        # @req REQ-WP18-005
+        # @capture(statistics): flattened 3-layer RGBA text retained
+        step("Fold background, layer 1 (opacity 0.5) and layer 2 (opacity 0.25) bottom-up")
+        # oracle: layer opacity scales source alpha: a' = round(a*opacity)
+        #   L1 (250,10,10,255)*0.5 -> a 128 ; L2 (0,200,0,200)*0.25 -> a 50
+        #   step 1: L1 over bg (40,80,120,255) -> (145,45,65,255)
+        #   step 2: L2 over step 1           -> (117,75,52,255)
+        val doc = DrawingDocument.create(1, 1).add_layer("L1").add_layer("L2")
+        expect(doc.layer_count()).to_equal(3)
+        val l1_alpha = (255.0 * 0.5 + 0.5).to_i32()
+        val l2_alpha = (200.0 * 0.25 + 0.5).to_i32()
+        val step1 = blend_normal(250, 10, 10, l1_alpha, 40, 80, 120, 255)
+        expect(rgba_text(step1)).to_equal("145,45,65,255")
+        val step2 = blend_normal(0, 200, 0, l2_alpha, ch_r(step1).to_i32(), ch_g(step1).to_i32(), ch_b(step1).to_i32(), ch_a(step1).to_i32())
+        expect(rgba_text(step2)).to_equal("117,75,52,255")
+
+describe "layered raster: W3C separable blend modes":
+    # oracle: W3C Compositing Level 1, section 10.1 (separable blend modes)
+    #   multiply: B(cb, cs) = cb * cs
+    #   with an opaque source: co = (1 - ab)*cs + ab*B(cb, cs), ao = 1
+    it "BlendMode exposes the W3C multiply and screen names":
+        # @req REQ-WP18-006
+        # @capture(statistics): blend mode names retained
+        step("Read the CSS names of the claimed blend modes")
+        expect(BlendMode.Multiply.name()).to_equal("multiply")
+        expect(BlendMode.Screen.name()).to_equal("screen")
+
+    it "multiply of 200 by 200 on an opaque backdrop rounds to 157":
+        # @req REQ-WP18-007
+        # @capture(statistics): multiply RGBA text retained
+        step("Multiply opaque (200,128,0) over opaque (200,64,255)")
+        # oracle: 200*200/255 = 156.86 -> 157 ; 128*64/255 = 32.13 -> 32 ; 0*255 = 0
+        val out = blend_multiply(200, 128, 0, 255, 200, 64, 255, 255)
+        expect(rgba_text(out)).to_equal("157,32,0,255")
+
+    it "multiply over a half-alpha backdrop mixes by backdrop alpha":
+        # @req REQ-WP18-008
+        # @capture(statistics): multiply-over-translucent RGBA text retained
+        step("Multiply opaque (200,200,200) over (100,100,100,a128)")
+        # oracle: ab = 128/255; B = 200*100/255 = 78.43
+        #   co = (1-ab)*200 + ab*78.43 = 138.98 -> 139 ; ao = 1 -> 255
+        val out = blend_multiply(200, 200, 200, 255, 100, 100, 100, 128)
+        expect(rgba_text(out)).to_equal("139,139,139,255")
+
+describe "layered raster: sRGB transfer function":
+    # oracle: IEC 61966-2-1 sRGB EOTF
+    #   linear = c/12.92 if c <= 0.04045 else ((c + 0.055)/1.055)^2.4
+    #   srgb   = 12.92*l if l <= 0.0031308 else 1.055*l^(1/2.4) - 0.055
+    it "all 256 sRGB codes survive a linear round trip within 1":
+        # @req REQ-WP18-009
+        # @capture(statistics): worst round-trip error retained
+        step("Convert every 8-bit sRGB code to linear and back")
+        var worst = 0
+        var i = 0
+        while i < 256:
+            val lin = srgb_to_linear_component((i as f32) / 255.0)
+            val back = (linear_to_srgb_component(lin) * 255.0 + 0.5) as i32
+            var err = back - i
+            if err < 0:
+                err = 0 - err
+            if err > worst:
+                worst = err
+            i = i + 1
+        expect(worst <= 1).to_equal(true)
+
+    it "mid-grey 128 maps to linear 0.2158":
+        # @req REQ-WP18-010
+        # @capture(statistics): linear value of code 128 retained
+        step("Convert sRGB code 128 to linear")
+        # oracle: ((128/255 + 0.055)/1.055)^2.4 = 0.215861
+        val lin = srgb_to_linear_component((128 as f32) / 255.0)
+        val scaled = (lin * 10000.0 + 0.5) as i32
+        expect(scaled).to_equal(2159)
+
+describe "layered raster: layer value semantics":
+    it "replacing one layer's pixels keeps the prior layer bytes for undo":
+        # @req REQ-WP18-011
+        # @capture(statistics): pre-edit and post-edit pixel words retained
+        step("Build a 2x2 layer, derive an edited copy, and confirm the original is untouched")
+        # oracle: DrawingLayer is a value struct; an edit yields a new value and the
+        # previous value is the exact undo snapshot (no owner edit/undo API exists yet).
+        val before = DrawingLayer.create(7, "paint", 2, 2)
+        val filled = pack_rgba(255, 0, 0, 255)
+        val after = DrawingLayer(
+            layer_id: before.layer_id, name: before.name,
+            width: before.width, height: before.height,
+            pixels: [filled, filled, before.pixels[2], before.pixels[3]],
+            opacity: before.opacity, blend_mode: before.blend_mode,
+            visible: before.visible, locked: before.locked
+        )
+        expect(after.get_pixel(1, 0)).to_equal(filled)
+        expect(before.get_pixel(1, 0)).to_equal(0)
+        expect(before.get_pixel(0, 0)).to_equal(0)
+        expect(after.get_pixel(0, 1)).to_equal(0)

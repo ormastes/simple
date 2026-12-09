@@ -2,14 +2,17 @@
 # All commands route through bridge.spl (shared execution) + render.spl (formatting).
 
 use app.t32_cli.types.{T32BridgeResult}
-use app.t32_cli.bridge.{bridge_sessions_list, bridge_session_open, bridge_session_resume, bridge_session_close, bridge_session_info, bridge_core_list, bridge_core_select, bridge_cmd_run, bridge_cmm_run, bridge_eval, bridge_window_list, bridge_window_open, bridge_window_capture, bridge_window_describe, bridge_screenshot, bridge_action_invoke_with_request, t32_action_request_id, bridge_action_list, bridge_field_get, bridge_field_set, bridge_history_tail, bridge_resources_list, bridge_resource_read, bridge_setup_headless, bridge_area_read, bridge_cmm_commands, bridge_cmm_validate, bridge_status_snapshot, bridge_error_check, bridge_job_list, bridge_job_get, bridge_job_cancel, bridge_job_result, bridge_dialog_parse, bridge_dialog_get, bridge_dialog_set, bridge_dialog_click}
+use app.t32_cli.bridge.{bridge_sessions_list, bridge_session_open, bridge_session_resume, bridge_session_close, bridge_session_detach, bridge_session_reset, bridge_session_info, bridge_core_list, bridge_core_select, bridge_cmd_run, bridge_cmm_run, bridge_eval, bridge_window_list, bridge_window_open, bridge_window_capture, bridge_window_describe, bridge_screenshot, bridge_action_invoke_with_request, t32_action_request_id, bridge_action_list, bridge_field_get, bridge_field_set, bridge_history_tail, bridge_resources_list, bridge_resource_read, bridge_setup_headless, bridge_area_read, bridge_cmm_commands, bridge_cmm_validate, bridge_status_snapshot, bridge_error_check, bridge_job_list, bridge_job_get, bridge_job_cancel, bridge_job_result, bridge_dialog_parse, bridge_dialog_get, bridge_dialog_set, bridge_dialog_click}
 use app.t32_cli.render.{render_result, render_error}
 use app.t32_cli.commands.{all_top_level_names, subcmds_for, find_shared_access_command}
 use app.t32_cli.cli_shell.{start_t32_shell}
+use app.t32_cli.broker_client.{t32_broker_run, t32_broker_target, t32_pick_op_core, t32_broker_is_open, t32_broker_open_run}
+use app.t32_cli.session_flags.{t32_parse_session_flags, t32_help_text}
 use app.t32_cli.error_codes.{t32_err_unknown_cmd, t32_err_unknown_subcmd, t32_err_missing_args}
 export use app.t32_cli.access_error.{t32_map_access_error}
 use common.ui.access_cli_grammar.{AccessRequest, AccessError, access_validate_request, access_render_json, access_error_to_json, ACCESS_OPERATION_SURFACE, ACCESS_OPERATION_ACT, ACCESS_OUTPUT_HUMAN, ACCESS_OUTPUT_JSON}
 use app.io.mod.{eprint}
+use std.io_runtime.{env_get}
 use app.mcp_t32.session_state.{MCP_T32_CURRENT_SESSION, MCP_T32_CURRENT_CORE}
 use app.mcp_t32.session_tools.{t32_add_history_with_request}
 
@@ -21,6 +24,8 @@ var t32_access_exit_code: i64 = 0
 var t32_access_request_id: text = ""
 var t32_access_timeout_ms: i64 = 5000
 var t32_access_confirmed: bool = false
+var t32_cli_agent_mode: bool = false
+var t32_cli_op_core: text = ""
 
 pub fn t32_cli_main(args: [text]) -> i64:
     t32_access_exit_code = 0
@@ -28,7 +33,38 @@ pub fn t32_cli_main(args: [text]) -> i64:
         print_usage()
         return 0
 
-    val dispatch_args = match prepare_access_args(args):
+    if args.len() == 2 and args[0] == "help":
+        match t32_help_text(args[1]):
+            Ok(body): print body
+            Err(e):
+                print_access_error(e, false)
+        return t32_access_exit_code
+
+    val selection = match t32_parse_session_flags(args, "", env_get("SIMPLE_DEBUG_DAEMON"), env_get("SIMPLE_DEBUG_SESSION")):
+        Err(e):
+            print_access_error(e, false)
+            return t32_access_exit_code
+        Ok(sel): sel
+    # --core is bound per op (t32_cli_op_core is reassigned every invocation); it never
+    # touches MCP_T32_CURRENT_CORE, so a shell session cannot leak a core across commands.
+    t32_cli_op_core = selection.core
+    if selection.session == "" and t32_broker_is_open(selection.rest, selection.daemon):
+        return t32_broker_open_run(selection.daemon, selection.rest, selection.core)
+    val broker_target = match t32_broker_target(selection.rest, selection.session, if selection.session == "": selection.daemon else: ""):
+        Err(e):
+            print "error: {e}"
+            return 1
+        Ok(t): t
+    if broker_target != "":
+        return t32_broker_run(broker_target, selection.rest, selection.core)
+    if selection.session != "":
+        MCP_T32_CURRENT_SESSION = selection.session
+    t32_cli_agent_mode = selection.agent_mode
+    if selection.rest.len() == 0:
+        print_usage()
+        return 0
+
+    val dispatch_args = match prepare_access_args(selection.rest):
         Err(access_error):
             record_t32_access_failure(access_error)
             print_typed_access_error(access_error, true)
@@ -110,8 +146,8 @@ fn print_typed_access_error(access_error: AccessError, decorate_human: bool):
 fn record_t32_access_failure(access_error: AccessError):
     if t32_access_operation != ACCESS_OPERATION_ACT or t32_access_request_id == "":
         return
-    t32_add_history_with_request("access_request action", "request", MCP_T32_CURRENT_SESSION, MCP_T32_CURRENT_CORE, t32_access_request_id)
-    t32_add_history_with_request("access_result action", "code=" + access_error.code, MCP_T32_CURRENT_SESSION, MCP_T32_CURRENT_CORE, t32_access_request_id)
+    t32_add_history_with_request("access_request action", "request", MCP_T32_CURRENT_SESSION, t32_pick_op_core(t32_cli_op_core, MCP_T32_CURRENT_CORE), t32_access_request_id)
+    t32_add_history_with_request("access_result action", "code=" + access_error.code, MCP_T32_CURRENT_SESSION, t32_pick_op_core(t32_cli_op_core, MCP_T32_CURRENT_CORE), t32_access_request_id)
 
 pub fn prepare_access_args(args: [text]) -> Result<[text], AccessError>:
     t32_access_operation = ""
@@ -184,12 +220,15 @@ fn without_flag(args: [text], flag: text) -> [text]:
 # --- Help ---
 
 fn print_usage():
-    print "Usage: simple t32 <command> [args...]"
+    print "Usage: simple t32 [--daemon NAME] [--session <daemon>/<sid>] [--core N] <command> [args...]"
+    print "       simple t32 help bg|daemon"
     print ""
     print "Session Commands:"
     print "  sessions                    List all sessions"
     print "  sessions open <host> <port> <name> <arch>"
     print "  sessions close <id>         Close a session"
+    print "  sessions detach <id>        SYStem.Mode NoDebug, then close"
+    print "  sessions reset <id> --yes   SYStem.Up (refused without --yes)"
     print "  sessions use <id>           Switch active session"
     print "  sessions info <id>          Show session details"
     print "  cores                       List cores in current session"
@@ -265,6 +304,16 @@ fn cmd_sessions(args: [text]):
                 print t32_err_missing_args("sessions close", "sessions close <id>", "sessions close s1")
                 return
             print_bridge(bridge_session_close(args[1]))
+        "detach":
+            if args.len() < 2:
+                print t32_err_missing_args("sessions detach", "sessions detach <id>", "sessions detach t32_1_1")
+                return
+            print_bridge(bridge_session_detach(args[1], t32_cli_op_core))
+        "reset":
+            if args.len() < 2:
+                print t32_err_missing_args("sessions reset", "sessions reset <id> --yes", "sessions reset t32_1_1 --yes")
+                return
+            print_bridge(bridge_session_reset(args[1], has_flag(args, "--yes"), t32_cli_agent_mode, t32_cli_op_core))
         "use":
             if args.len() < 2:
                 print t32_err_missing_args("sessions use", "sessions use <id>", "sessions use s1")
@@ -306,7 +355,7 @@ fn cmd_cmd(args: [text]):
                 return
             val command = args[1]
             val force = has_flag(args, "--force")
-            print_bridge(bridge_cmd_run(command, force))
+            print_bridge(bridge_cmd_run(command, force, t32_cli_op_core))
         _: print t32_err_unknown_subcmd("cmd", sub, subcmds_for("cmd"))
 
 fn cmd_cmm(args: [text]):
@@ -320,7 +369,7 @@ fn cmd_cmm(args: [text]):
     val force = has_flag(args, "--force")
     val timeout_ms = get_flag_value(args, "--timeout", "0")
     val timeout = parse_int(timeout_ms)
-    print_bridge(bridge_cmm_run(script, wait, timeout, capture_area, force))
+    print_bridge(bridge_cmm_run(script, wait, timeout, capture_area, force, t32_cli_op_core))
 
 fn cmd_eval(args: [text]):
     if args.len() == 0:
@@ -400,7 +449,7 @@ fn cmd_action(args: [text]):
 # --- Observability Commands ---
 
 fn cmd_status(args: [text]):
-    print_bridge(bridge_status_snapshot())
+    print_bridge(bridge_status_snapshot(t32_cli_op_core))
 
 fn cmd_history(args: [text]):
     val count = if args.len() > 0: parse_int(args[0]) else: 20
@@ -448,7 +497,7 @@ fn cmd_area(args: [text]):
         "read":
             val name = if args.len() > 1 and not args[1].starts_with("--"): args[1] else: "A000"
             val clear = has_flag(args, "--clear")
-            print_bridge(bridge_area_read(name, clear))
+            print_bridge(bridge_area_read(name, clear, t32_cli_op_core))
         _: print t32_err_unknown_subcmd("area", sub, subcmds_for("area"))
 
 fn cmd_cmm_commands(args: [text]):
@@ -530,6 +579,9 @@ fn cmd_dialog(args: [text]):
 # --- Shell ---
 
 fn cmd_shell(args: [text]):
+    # --core seeds the shell's ambient core; inside the shell `core <id>` owns it.
+    if t32_cli_op_core != "":
+        MCP_T32_CURRENT_CORE = t32_cli_op_core
     start_t32_shell()
 
 # --- Argument Parsing Helpers ---

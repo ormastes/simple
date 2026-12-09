@@ -5,6 +5,7 @@ use std.js.types.ast_types.{DestructProp, JsStatement, JsExpression, SwitchCase}
 use std.js.engine.js_error.{JsError, JsLogger, js_script_error}
 use std.js.engine.lexer.{JsLexer}
 use std.js.types.js_types.{JsValue}
+use std.common.encoding.utf8.{char_from_codepoint}
 use std.nogc_sync_mut.js.engine.jobs.coroutine_types.{JS_CO_NONE, JS_CO_ASYNC, JS_CO_GENERATOR, JS_CO_ASYNC_GENERATOR, js_coroutine_mark_body, js_coroutine_kind, js_strict_directive, js_body_is_strict}
 
 class JsBinaryOpMatch:
@@ -2528,12 +2529,12 @@ fn _js_parser_template_literal_at(ps: JsParseState, d: i64, expr: text, pos: i64
             i = i + 2
             continue
         if b == 96:
-            quasis.push(expr.slice(quasi_start, i))
+            quasis.push(_js_parser_decode_string_literal(expr.slice(quasi_start, i)))
             return JsExpression.TemplateLiteral(quasis: quasis, expressions: expressions)
         if b == 36 and i + 1 < n and expr.byte_at(i + 1) == 123:
             if _js_parse_too_deep(ps, d + 1):
                 return JsExpression.TemplateLiteral(quasis: quasis, expressions: expressions)
-            quasis.push(expr.slice(quasi_start, i))
+            quasis.push(_js_parser_decode_string_literal(expr.slice(quasi_start, i)))
             val close = _js_need_close(ps, _js_parser_matching_brace_d(expr, i + 1, d + 1))
             if close < 0:
                 return JsExpression.TemplateLiteral(quasis: quasis, expressions: expressions)
@@ -2542,8 +2543,37 @@ fn _js_parser_template_literal_at(ps: JsParseState, d: i64, expr: text, pos: i64
             quasi_start = i
             continue
         i = i + 1
-    quasis.push(expr.slice(quasi_start, n))
+    quasis.push(_js_parser_decode_string_literal(expr.slice(quasi_start, n)))
     JsExpression.TemplateLiteral(quasis: quasis, expressions: expressions)
+
+class JsUEscape:
+    cp: i64
+    next_i: i64
+
+fn _js_parser_decode_u_at(raw: text, pos: i64, n: i64) -> JsUEscape:
+    if pos + 2 < n and raw.byte_at(pos + 2) == 123: # '{'
+        var j = pos + 3
+        var cp: i64 = 0
+        var digits: i64 = 0
+        while j < n:
+            val d = _js_parser_hex_digit_byte(raw.byte_at(j))
+            if d < 0:
+                break
+            if cp <= 0x10FFFF:
+                cp = (cp << 4) | d
+            digits = digits + 1
+            j = j + 1
+        if digits > 0 and j < n and raw.byte_at(j) == 125 and cp <= 0x10FFFF:
+            return JsUEscape(cp: cp, next_i: j + 1)
+        return JsUEscape(cp: -1, next_i: pos + 2)
+    if pos + 5 < n:
+        val h0 = _js_parser_hex_digit_byte(raw.byte_at(pos + 2))
+        val h1 = _js_parser_hex_digit_byte(raw.byte_at(pos + 3))
+        val h2 = _js_parser_hex_digit_byte(raw.byte_at(pos + 4))
+        val h3 = _js_parser_hex_digit_byte(raw.byte_at(pos + 5))
+        if h0 >= 0 and h1 >= 0 and h2 >= 0 and h3 >= 0:
+            return JsUEscape(cp: (h0 << 12) | (h1 << 8) | (h2 << 4) | h3, next_i: pos + 6)
+    JsUEscape(cp: -1, next_i: pos + 2)
 
 fn _js_parser_hex_digit_byte(b: i64) -> i64:
     if b >= 48 and b <= 57:
@@ -2587,14 +2617,18 @@ fn _js_parser_decode_string_literal(raw: text) -> text:
         elif esc_b == 92 or esc_b == 39 or esc_b == 34: # '\\', '\'', '"'
             out = out + raw.slice(i + 1, i + 2)
             i = i + 2
-        elif esc_b == 117 and i + 5 < n: # 'u'
-            val h0 = _js_parser_hex_digit_byte(raw.byte_at(i + 2))
-            val h1 = _js_parser_hex_digit_byte(raw.byte_at(i + 3))
-            val h2 = _js_parser_hex_digit_byte(raw.byte_at(i + 4))
-            val h3 = _js_parser_hex_digit_byte(raw.byte_at(i + 5))
-            if h0 >= 0 and h1 >= 0 and h2 >= 0 and h3 >= 0:
-                out = out + ((h0 << 12) | (h1 << 8) | (h2 << 4) | h3).chr()
-                i = i + 6
+        elif esc_b == 117: # 'u'
+            val u1 = _js_parser_decode_u_at(raw, i, n)
+            if u1.cp >= 0:
+                var cp = u1.cp
+                var next_i = u1.next_i
+                if cp >= 0xD800 and cp <= 0xDBFF and next_i + 1 < n and raw.byte_at(next_i) == 92 and raw.byte_at(next_i + 1) == 117:
+                    val u2 = _js_parser_decode_u_at(raw, next_i, n)
+                    if u2.cp >= 0xDC00 and u2.cp <= 0xDFFF:
+                        cp = 0x10000 + ((cp - 0xD800) * 1024) + (u2.cp - 0xDC00)
+                        next_i = u2.next_i
+                out = out + char_from_codepoint(cp)
+                i = next_i
             else:
                 out = out + raw.slice(i + 1, i + 2)
                 i = i + 2
@@ -2602,7 +2636,7 @@ fn _js_parser_decode_string_literal(raw: text) -> text:
             val h0 = _js_parser_hex_digit_byte(raw.byte_at(i + 2))
             val h1 = _js_parser_hex_digit_byte(raw.byte_at(i + 3))
             if h0 >= 0 and h1 >= 0:
-                out = out + ((h0 << 4) | h1).chr()
+                out = out + char_from_codepoint((h0 << 4) | h1)
                 i = i + 4
             else:
                 out = out + raw.slice(i + 1, i + 2)

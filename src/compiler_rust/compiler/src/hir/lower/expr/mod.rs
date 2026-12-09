@@ -1574,6 +1574,15 @@ impl Lowerer {
                     .and_then(|functions| functions.get(&qualified))
                     .cloned();
                 if let Some(target) = resolved {
+                    // The call binds the owner's mangled symbol, but the
+                    // imported parameter row is keyed `Owner.method`. Carry it
+                    // over to the symbol so MIR's argument coercion sees the
+                    // declared slots: `Pt.mk(3)` into `static fn mk(k: f64)`
+                    // passed the raw int word (read back as 0.0) across modules
+                    // while the same call in one module passed 3.0.
+                    if let Some(params) = self.module.imported_method_param_types.get(&qualified).cloned() {
+                        self.module.imported_method_param_types.entry(target.clone()).or_insert(params);
+                    }
                     let args_hir = self.lower_call_args(args, ctx)?;
                     // Look the return type up under the QUALIFIED name first.
                     // `method_return_types` is keyed `Owner.method` for every
@@ -2099,11 +2108,17 @@ impl Lowerer {
                 return fresh;
             }
         }
-        if !self.last_method_return_guessed.get() || !self.is_option_type(ty) {
+        if !self.last_method_return_guessed.get() {
             return ty;
         }
+        if !self.is_option_type(ty) {
+            return self.guessed_tuple_shape(ty).unwrap_or(ty);
+        }
         let fresh = match self.module.types.optional_inner(ty) {
-            Some(inner) => self.module.types.register_optional(inner),
+            Some(inner) => {
+                let inner = self.guessed_tuple_shape(inner).unwrap_or(inner);
+                self.module.types.register_optional(inner)
+            }
             None => match self.module.types.get(ty).cloned() {
                 Some(option_enum) => self.module.types.register(option_enum),
                 None => return ty,
@@ -2111,6 +2126,40 @@ impl Lowerer {
         };
         self.suffix_guessed_return_types.insert(fresh);
         fresh
+    }
+
+    /// A private copy of every tuple shape in a suffix-GUESSED return type
+    /// (the tuple itself, nested tuple elements, the element of an array of
+    /// tuples), each recorded in `suffix_guessed_return_types`. The guess
+    /// borrows some same-named method's declaration, so its arity is not
+    /// evidence: `o.pair()` on an untyped `o` may be typed by `A.pair() ->
+    /// (i64, i64)` while the value is `Bb.pair()`'s 3-tuple, and the
+    /// destructuring arity check (`bind_sequence_destructure`) must not reject
+    /// that program. `None` when `ty` holds no tuple shape.
+    fn guessed_tuple_shape(&mut self, ty: TypeId) -> Option<TypeId> {
+        let fresh = match self.module.types.get(ty).cloned()? {
+            HirType::Tuple(elems) => {
+                let elems = elems
+                    .into_iter()
+                    .map(|e| self.guessed_tuple_shape(e).unwrap_or(e))
+                    .collect();
+                self.module.types.register(HirType::Tuple(elems))
+            }
+            HirType::LabeledTuple(fields) => {
+                let fields = fields
+                    .into_iter()
+                    .map(|(name, e)| (name, self.guessed_tuple_shape(e).unwrap_or(e)))
+                    .collect();
+                self.module.types.register(HirType::LabeledTuple(fields))
+            }
+            HirType::Array { element, size } => {
+                let element = self.guessed_tuple_shape(element)?;
+                self.module.types.register(HirType::Array { element, size })
+            }
+            _ => return None,
+        };
+        self.suffix_guessed_return_types.insert(fresh);
+        Some(fresh)
     }
 
     /// Look up the return type of a method from pre-registered signatures.
@@ -3015,13 +3064,9 @@ impl Lowerer {
 
         if method == "map" && hir_args.len() == 1 {
             let mapped_payload_ty = hir_args.first().map_or(TypeId::ANY, |callback| {
-                if matches!(callback.kind, HirExprKind::Lambda { .. }) {
-                    callback.ty
-                } else {
-                    match self.module.types.get(callback.ty) {
-                        Some(HirType::Function { ret, .. }) => *ret,
-                        _ => TypeId::ANY,
-                    }
+                match self.module.types.get(callback.ty) {
+                    Some(HirType::Function { ret, .. }) => *ret,
+                    _ => TypeId::ANY,
                 }
             });
             let mapped_result_ty = match self.module.types.get(receiver.ty) {
@@ -3425,13 +3470,9 @@ impl Lowerer {
                 "join" => Some(TypeId::STRING),
                 "slice" | "filter" => Some(receiver.ty),
                 "map" => hir_args.first().map(|callback| {
-                    let element = if matches!(callback.kind, HirExprKind::Lambda { .. }) {
-                        callback.ty
-                    } else {
-                        match self.module.types.get(callback.ty) {
-                            Some(HirType::Function { ret, .. }) => *ret,
-                            _ => TypeId::ANY,
-                        }
+                    let element = match self.module.types.get(callback.ty) {
+                        Some(HirType::Function { ret, .. }) => *ret,
+                        _ => TypeId::ANY,
                     };
                     self.module.types.register(HirType::Array { element, size: None })
                 }),

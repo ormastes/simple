@@ -368,9 +368,71 @@ fn result_manifest_get(root: text, action_digest: text) -> ResultManifest?:
             cas_quarantine(root, path)
             return None
 
-export ActionManifest, ResultManifest
+fn cas_object_blob_path(root: text, digest: text) -> text:
+    if root == "" or not sha256_lower_hex_valid(digest):
+        return ""
+    "{root}/objects/sha256/{digest.substring(0, 2)}/{digest.substring(2, 64)}"
+
+# reason: verified ResultManifest lookup result carries boolean hit flag and reason
+@allow(primitive_api)
+pub struct ResultManifestVerifyV1:
+    hit: bool
+    manifest: ResultManifest?
+    reason: text
+
+# reason: CAS closure completeness predicate returns boolean verification result
+@allow(primitive_api)
+pub fn result_manifest_object_closure_complete(root: text, m: ResultManifest) -> bool:
+    if root == "" or m.artifact_digests.len() == 0:
+        return false
+    for d in m.artifact_digests:
+        val blob_path = cas_object_blob_path(root, d)
+        if blob_path == "":
+            return false
+        if not cas_file_exists_raw(blob_path) and not cas_has(root, d):
+            return false
+    true
+
+# reason: atomic object manifest write returns boolean success matching result_manifest_put
+@allow(primitive_api)
+pub fn result_manifest_put_object_v1(root: text, action_digest: text, m: ResultManifest) -> bool:
+    if root == "" or not sha256_lower_hex_valid(action_digest) or m.action_digest != action_digest:
+        return false
+    if m.producer_schema != CAS_SCHEMA_VERSION:
+        return false
+    if not result_manifest_object_closure_complete(root, m):
+        return false
+    val path = cas_action_path(root, action_digest)
+    dir_create_all(cas_parent_dir(path))
+    dir_create_all("{root}/tmp")
+    val tmp = "{root}/tmp/result-obj-{action_digest}.{cas_process_id_raw()}.tmp"
+    if not cas_file_write_text_raw(tmp, result_manifest_serialize(m)):
+        cas_file_delete_raw(tmp)
+        return false
+    if not cas_file_move_raw(tmp, path):
+        cas_file_delete_raw(tmp)
+        return cas_file_exists_raw(path)
+    true
+
+pub fn result_manifest_lookup_verified_v1(root: text, action_digest: text) -> ResultManifestVerifyV1:
+    if root == "" or not sha256_lower_hex_valid(action_digest):
+        return ResultManifestVerifyV1(hit: false, manifest: None, reason: "invalid-action-digest")
+    match result_manifest_get(root, action_digest):
+        case None:
+            ResultManifestVerifyV1(hit: false, manifest: None, reason: "action-miss")
+        case Some(m):
+            if m.producer_schema != CAS_SCHEMA_VERSION:
+                return ResultManifestVerifyV1(hit: false, manifest: None, reason: "schema-mismatch")
+            if m.artifact_digests.len() == 0:
+                return ResultManifestVerifyV1(hit: false, manifest: None, reason: "empty-artifacts")
+            if not result_manifest_object_closure_complete(root, m):
+                return ResultManifestVerifyV1(hit: false, manifest: None, reason: "dangling-artifact-digest")
+            ResultManifestVerifyV1(hit: true, manifest: Some(m), reason: "hit")
+
+export ActionManifest, ResultManifest, ResultManifestVerifyV1
 export cas_root, cas_open, cas_put, cas_get, cas_get_bounded_v1, cas_has, cas_quarantine
-export cas_blob_path, cas_action_path, cas_parent_dir
+export cas_blob_path, cas_object_blob_path, cas_action_path, cas_parent_dir
 export action_manifest_serialize, action_manifest_parse, action_put, action_get
 export result_manifest_encode, result_manifest_serialize, result_manifest_parse
 export result_manifest_closure_complete, result_manifest_put, result_manifest_get
+export result_manifest_object_closure_complete, result_manifest_put_object_v1, result_manifest_lookup_verified_v1
