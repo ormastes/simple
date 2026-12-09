@@ -12,8 +12,10 @@ Configuration files for build, test, packaging, and tooling.
 | `ci_platform_tiers.sdn` | Whole-platform CI tier classification across GitHub Actions RC, Tools & MCP, and Release workflows |
 | `cef` | CEF (Chromium Embedded Framework) binary-distribution pin (`cef_pin.sdn`) — version + per-platform archive digests for the Chrome render dynlib |
 | `container` | Container images for tooling (`caret_agent.Containerfile`: caret-suite agent image for `cs --container`) |
+| `dev_server` | Simple Developer Server canonical policy and qualification thresholds (`developer_server_policy_v1.sdn`) |
 | `critical_files.sdn` | Critical file guard configuration |
 | `critical_mode.sdn` | Mission-critical mode: dynamic-acquire lint severity + gpu.backend manifest pin |
+| `crypto` | Cryptographic algorithm and PQC policy registry (`policy_registry_v1.sdn`) |
 | `di.sdn` | Dependency injection configuration |
 | `dl.config.sdn` | Deep learning configuration |
 | `doc_coverage.sdn` | Documentation coverage configuration |
@@ -22,6 +24,7 @@ Configuration files for build, test, packaging, and tooling.
 | `docker-compose.yml` | Docker compose |
 | `log_opt` | Toolchain build-log optimizer plugin descriptors |
 | `mcp` | MCP server configurations |
+| `media` | Media codec and container format policy (`format_policy.sdn`) |
 | `packaging` | Packaging configurations |
 | `perf` | Entry-point import-closure baselines (`entry_closure_baselines.sdn`) frozen by check-entry-closure-ratchet.shs |
 | `policy` | Policy tables: `unsafe_region_owners.sdn` (E-MC-REP-001 owner/reviewers by path area), `diagnostic_policy.sdn` (scheduled per-rule diagnostic severity, DiagnosticRulePolicy), `host_access_policy.sdn` (reviewed SoSIX/HAL host-access grants and safe replacements) |

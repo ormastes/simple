@@ -1,0 +1,257 @@
+# reason: multipart storage transfers, share ticket expiry, and Mail IMAP UID state expose bounded byte/part/clock scalars
+#![allow(primitive_api)]
+#![allow(unnamed_duplicate_typed_args)]
+# Milestone 6: Hosted File Server (resumable multipart, quota, ACL recheck on move/history,
+# short-lived share revocation, evidence retention guard) and Hosted Mail Server
+# (composing MailDeliveryRecordV1, relay blocking, post-DATA uncertain recovery, IMAP UID persistence).
+
+use app.mail_server.delivery_state_v1.{
+    MailDeliveryIdV1, MailMessageIdV1, MailRecipientV1, MailPayloadDigestV1,
+    MailDeliveryClockV1, MailDeliveryWorkerV1, MailDeliveryLeaseV1, MailSmtpCodeV1,
+    MailDeliveryObservationV1, MailDeliveryRecordV1, MailSmtpResponsePhaseV1,
+    mail_delivery_admit_v1, mail_delivery_lease_v1, mail_delivery_begin_submission_v1,
+    mail_delivery_response_v1, mail_delivery_lost_v1
+}
+use std.common.crypto.sha256.{sha256_text}
+
+@allow(primitive_api)
+pub struct MultipartUploadSessionV1:
+    upload_id: text
+    project_id: text
+    path: text
+    expected_bytes: i64
+    expected_sha256: text
+    parts: Dict<i64, text>
+    part_sizes: Dict<i64, i64>
+    finalized_version_id: text
+
+@allow(primitive_api)
+pub struct FileVersionRecordV1:
+    file_id: text
+    version_id: text
+    project_id: text
+    path: text
+    byte_size: i64
+    content_sha256: text
+    allowed_principals: [text]
+    retained_by_evidence_id: text
+
+@allow(primitive_api)
+pub struct ShareTicketV1:
+    ticket_id: text
+    file_version_id: text
+    expires_at_ms: i64
+    revoked: bool
+
+val MAX_FILE_BYTES_V1: i64 = 1099511627776
+
+pub class HostedFileServiceV1:
+    quota_limit_bytes: Dict<text, i64>
+    quota_used_bytes: Dict<text, i64>
+    quota_reserved_bytes: Dict<text, i64>
+    uploads: Dict<text, MultipartUploadSessionV1>
+    files: Dict<text, FileVersionRecordV1>
+    shares: Dict<text, ShareTicketV1>
+    next_seq: i64
+
+    pub static fn new() -> HostedFileServiceV1:
+        HostedFileServiceV1(quota_limit_bytes: {}, quota_used_bytes: {}, quota_reserved_bytes: {}, uploads: {}, files: {}, shares: {}, next_seq: 1)
+
+    pub me set_project_quota(project_id: text, limit_bytes: i64):
+        if limit_bytes >= 0 and limit_bytes <= MAX_FILE_BYTES_V1:
+            self.quota_limit_bytes[project_id] = limit_bytes
+
+    pub me create_multipart_upload(project_id: text, path: text, expected_bytes: i64, expected_sha256: text) -> Result<text, text>:
+        if expected_bytes <= 0 or expected_bytes > MAX_FILE_BYTES_V1 or path == "":
+            return Err("UPLOAD_INVALID_PARAMS")
+        val limit = self.quota_limit_bytes.get(project_id) ?? 10737418240
+        val used = self.quota_used_bytes.get(project_id) ?? 0
+        val reserved = self.quota_reserved_bytes.get(project_id) ?? 0
+        if used > limit or reserved > limit or expected_bytes > (limit - used - reserved):
+            return Err("PROJECT_QUOTA_EXCEEDED")
+        self.quota_reserved_bytes[project_id] = reserved + expected_bytes
+        val uid = "upl-{self.next_seq}"
+        self.next_seq = self.next_seq + 1
+        self.uploads[uid] = MultipartUploadSessionV1(
+            upload_id: uid, project_id: project_id, path: path,
+            expected_bytes: expected_bytes, expected_sha256: expected_sha256,
+            parts: {}, part_sizes: {}, finalized_version_id: ""
+        )
+        Ok(uid)
+
+    pub me upload_part(upload_id: text, part_no: i64, part_payload: text, declared_bytes: i64) -> Result<bool, text>:
+        if not self.uploads.contains_key(upload_id) or part_no <= 0 or declared_bytes <= 0 or declared_bytes > MAX_FILE_BYTES_V1:
+            return Err("UPLOAD_PART_INVALID")
+        if part_payload.byte_len() != declared_bytes:
+            return Err("UPLOAD_PART_BYTE_SIZE_MISMATCH")
+        var sess = self.uploads[upload_id]
+        sess.parts[part_no] = part_payload
+        sess.part_sizes[part_no] = declared_bytes
+        self.uploads[upload_id] = sess
+        Ok(true)
+
+    pub fn uploaded_parts(upload_id: text) -> [i64]:
+        if not self.uploads.contains_key(upload_id):
+            return []
+        self.uploads[upload_id].parts.keys()
+
+    pub me finalize_upload(upload_id: text, part_count: i64, allowed_principals: [text]) -> Result<FileVersionRecordV1, text>:
+        if not self.uploads.contains_key(upload_id) or part_count <= 0:
+            return Err("UPLOAD_NOT_FOUND")
+        var sess = self.uploads[upload_id]
+        if sess.finalized_version_id != "":
+            return Ok(self.files[sess.finalized_version_id])
+        if sess.parts.len() != part_count:
+            return Err("UPLOAD_PART_COUNT_MISMATCH")
+        var combined = ""
+        var total_bytes: i64 = 0
+        var p: i64 = 1
+        while p <= part_count:
+            if not sess.parts.contains_key(p):
+                return Err("UPLOAD_PART_INCOMPLETE:missing={p}")
+            val p_data = sess.parts[p]
+            val p_len = p_data.byte_len()
+            if p_len != (sess.part_sizes.get(p) ?? -1) or total_bytes > MAX_FILE_BYTES_V1 - p_len:
+                return Err("UPLOAD_BYTE_COUNT_MISMATCH")
+            combined = combined + p_data
+            total_bytes = total_bytes + p_len
+            p = p + 1
+        if total_bytes != sess.expected_bytes:
+            return Err("UPLOAD_BYTE_COUNT_MISMATCH")
+        val digest = sha256_text(combined)
+        if digest != sess.expected_sha256:
+            return Err("UPLOAD_DIGEST_MISMATCH")
+        val limit = self.quota_limit_bytes.get(sess.project_id) ?? 10737418240
+        val used = self.quota_used_bytes.get(sess.project_id) ?? 0
+        if used > limit or total_bytes > (limit - used):
+            return Err("PROJECT_QUOTA_EXCEEDED")
+        val reserved = self.quota_reserved_bytes.get(sess.project_id) ?? 0
+        val next_reserved = if reserved >= sess.expected_bytes: reserved - sess.expected_bytes else: 0
+        self.quota_reserved_bytes[sess.project_id] = next_reserved
+        val vid = "fver-{self.next_seq}"
+        val fid = "file-" + sha256_text(sess.project_id + ":" + sess.path).slice(0, 12)
+        self.next_seq = self.next_seq + 1
+        val rec = FileVersionRecordV1(
+            file_id: fid, version_id: vid, project_id: sess.project_id, path: sess.path,
+            byte_size: total_bytes, content_sha256: digest,
+            allowed_principals: allowed_principals, retained_by_evidence_id: ""
+        )
+        sess.finalized_version_id = vid
+        self.uploads[upload_id] = sess
+        self.files[vid] = rec
+        self.quota_used_bytes[sess.project_id] = used + total_bytes
+        Ok(rec)
+
+    pub me move_directory_and_recheck_acl(version_id: text, new_path: text, new_acl: [text]) -> Result<FileVersionRecordV1, text>:
+        if not self.files.contains_key(version_id) or new_path == "":
+            return Err("FILE_NOT_FOUND")
+        var rec = self.files[version_id]
+        rec.path = new_path
+        rec.allowed_principals = new_acl
+        self.files[version_id] = rec
+        Ok(rec)
+
+    pub me attach_retention_evidence(version_id: text, evidence_id: text) -> Result<bool, text>:
+        if not self.files.contains_key(version_id) or evidence_id == "":
+            return Err("FILE_NOT_FOUND")
+        var rec = self.files[version_id]
+        rec.retained_by_evidence_id = evidence_id
+        self.files[version_id] = rec
+        Ok(true)
+
+    pub me delete_file_version(version_id: text) -> Result<bool, text>:
+        if not self.files.contains_key(version_id):
+            return Err("FILE_NOT_FOUND")
+        val rec = self.files[version_id]
+        if rec.retained_by_evidence_id != "":
+            return Err("RETENTION_REFERENCED_BY_EVIDENCE:" + rec.retained_by_evidence_id)
+        val used = self.quota_used_bytes.get(rec.project_id) ?? 0
+        self.quota_used_bytes[rec.project_id] = if used >= rec.byte_size: used - rec.byte_size else: 0
+        var next_files: Dict<text, FileVersionRecordV1> = {}
+        for k in self.files.keys():
+            if k != version_id:
+                next_files[k] = self.files[k]
+        self.files = next_files
+        Ok(true)
+
+    pub me issue_share_ticket(version_id: text, expires_at_ms: i64) -> Result<text, text>:
+        if not self.files.contains_key(version_id):
+            return Err("FILE_NOT_FOUND")
+        val tid = "shr-{self.next_seq}"
+        self.next_seq = self.next_seq + 1
+        self.shares[tid] = ShareTicketV1(ticket_id: tid, file_version_id: version_id, expires_at_ms: expires_at_ms, revoked: false)
+        Ok(tid)
+
+    pub me revoke_share_ticket(ticket_id: text):
+        if self.shares.contains_key(ticket_id):
+            var s = self.shares[ticket_id]
+            s.revoked = true
+            self.shares[ticket_id] = s
+
+    pub fn download_with_ticket(ticket_id: text, principal: text, now_ms: i64) -> Result<FileVersionRecordV1, text>:
+        if not self.shares.contains_key(ticket_id):
+            return Err("SHARE_TICKET_INVALID")
+        val s = self.shares[ticket_id]
+        if s.revoked or now_ms >= s.expires_at_ms:
+            return Err("SHARE_TICKET_REVOKED_OR_EXPIRED")
+        if not self.files.contains_key(s.file_version_id):
+            return Err("FILE_NOT_FOUND")
+        val rec = self.files[s.file_version_id]
+        if not rec.allowed_principals.contains(principal):
+            return Err("FILE_ACL_DENIED")
+        Ok(rec)
+
+@allow(primitive_api)
+pub struct ImapMailboxStateV1:
+    account: text
+    uid_validity: i64
+    next_uid: i64
+    messages: Dict<i64, text>
+    flags: Dict<i64, [text]>
+
+pub class HostedMailServiceV1:
+    authenticated_accounts: [text]
+    deliveries: Dict<text, MailDeliveryRecordV1>
+    mailboxes: Dict<text, ImapMailboxStateV1>
+
+    pub static fn new(accounts: [text]) -> HostedMailServiceV1:
+        var mboxes: Dict<text, ImapMailboxStateV1> = {}
+        for acc in accounts:
+            mboxes[acc] = ImapMailboxStateV1(account: acc, uid_validity: 1001, next_uid: 1, messages: {}, flags: {})
+        HostedMailServiceV1(authenticated_accounts: accounts, deliveries: {}, mailboxes: mboxes)
+
+    pub me submit_message(authenticated_sender: text, delivery_id: text, message_id: text, recipient: text, raw_body: text, now_sec: i64) -> Result<MailDeliveryRecordV1, text>:
+        if not self.authenticated_accounts.contains(authenticated_sender):
+            return Err("RELAY_UNAUTHORIZED")
+        val digest = "sha256:" + sha256_text(raw_body)
+        val rec = mail_delivery_admit_v1(
+            MailDeliveryIdV1(value: delivery_id),
+            MailMessageIdV1(value: message_id),
+            MailRecipientV1(value: recipient),
+            MailPayloadDigestV1(value: digest),
+            MailDeliveryClockV1(value: now_sec)
+        )?
+        self.deliveries[delivery_id] = rec
+        Ok(rec)
+
+    pub me simulate_post_data_disconnect(delivery_id: text, worker_id: text, now_sec: i64) -> Result<MailDeliveryRecordV1, text>:
+        if not self.deliveries.contains_key(delivery_id):
+            return Err("DELIVERY_NOT_FOUND")
+        val r0 = self.deliveries[delivery_id]
+        val r1 = mail_delivery_lease_v1(r0, MailDeliveryWorkerV1(value: worker_id), MailDeliveryClockV1(value: now_sec), MailDeliveryClockV1(value: now_sec + 60))?
+        val lease = MailDeliveryLeaseV1(delivery_id: r1.delivery_id, worker: MailDeliveryWorkerV1(value: worker_id), generation: r1.generation)
+        val r2 = mail_delivery_begin_submission_v1(r1, lease, MailDeliveryClockV1(value: now_sec + 1))?
+        val r3 = mail_delivery_lost_v1(r2, lease, MailDeliveryClockV1(value: now_sec + 2), MailDeliveryObservationV1(value: "eof_after_final_DATA"), MailDeliveryClockV1(value: now_sec + 10))?
+        self.deliveries[delivery_id] = r3
+        Ok(r3)
+
+    pub me deliver_to_local_mailbox(account: text, message_id: text, flag: text) -> Result<i64, text>:
+        if not self.mailboxes.contains_key(account):
+            return Err("MAILBOX_NOT_FOUND:" + account)
+        var box = self.mailboxes[account]
+        val uid = box.next_uid
+        box.next_uid = box.next_uid + 1
+        box.messages[uid] = message_id
+        box.flags[uid] = [flag]
+        self.mailboxes[account] = box
+        Ok(uid)
