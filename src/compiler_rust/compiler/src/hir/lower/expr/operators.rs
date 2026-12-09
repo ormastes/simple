@@ -48,22 +48,40 @@ impl Lowerer {
         self.function_value_type(e, ctx).is_some()
     }
 
-    /// `f >> g` → `{ val $f = f; val $g = g; \x: $g($f(x)) }`. Both operands
-    /// are evaluated once, left to right, when the composition is built (as
-    /// the interpreter does), and held in fresh temps so the closure never
-    /// captures a user local that is written later (`f = f >> g`).
-    fn lower_compose(&mut self, left: HirExpr, right: HirExpr, ctx: &mut FunctionContext) -> LowerResult<HirExpr> {
+    /// `f >> g` → `{ val $f = f; val $g = g; \x..: $g($f(x..)) }`, and the
+    /// backward form `f << g` → `{ val $f = f; val $g = g; \x..: $f($g(x..)) }`.
+    /// Both operands are evaluated once, left to right, when the composition
+    /// is built (as the interpreter does), and held in fresh temps so the
+    /// closure never captures a user local that is written later
+    /// (`f = f >> g`). The composition takes what its INNER function takes
+    /// (the left operand of `>>`, the right one of `<<`), so
+    /// `(add >> dbl)(a, b)` = `dbl(add(a, b))` (todo 1126).
+    fn lower_compose(
+        &mut self,
+        left: HirExpr,
+        right: HirExpr,
+        backward: bool,
+        ctx: &mut FunctionContext,
+    ) -> LowerResult<HirExpr> {
         let n = ctx.locals.len();
-        // A composition written into a function-typed slot (`f = a >> b`,
-        // `val f: fn(i64) -> i64 = a >> b`) takes the slot's parameter type,
-        // as a lambda does (todo 1110): the slot keeps ONE signature, and the
-        // argument is handed on to `a` through `a`'s own declared boundary.
-        let expected_params: Option<Vec<TypeId>> = match self.expected_target_type.and_then(|t| self.module.types.get(t)) {
-            Some(HirType::Function { params, .. }) if params.len() == 1 => Some(params.clone()),
-            _ => None,
-        };
         let left_fn_ty = self.function_value_type(&left, ctx);
         let right_fn_ty = self.function_value_type(&right, ctx);
+        let inner_params: Option<Vec<TypeId>> = match (if backward { right_fn_ty } else { left_fn_ty })
+            .and_then(|t| self.module.types.get(t))
+        {
+            Some(HirType::Function { params, .. }) => Some(params.clone()),
+            _ => None,
+        };
+        let arity = inner_params.as_ref().map_or(1, |p| p.len().max(1));
+        // A composition written into a function-typed slot (`f = a >> b`,
+        // `val f: fn(i64) -> i64 = a >> b`) takes the slot's parameter types,
+        // as a lambda does (todo 1110): the slot keeps ONE signature, and the
+        // arguments are handed on to the inner function through its own
+        // declared boundary.
+        let expected_params: Option<Vec<TypeId>> = match self.expected_target_type.and_then(|t| self.module.types.get(t)) {
+            Some(HirType::Function { params, .. }) if params.len() == arity => Some(params.clone()),
+            _ => None,
+        };
         let mut stmts = Vec::with_capacity(3);
         // A temp holding a function value is typed with its `fn(..)` type, so
         // the calls in the closure body go through a DECLARED signature (an
@@ -79,22 +97,24 @@ impl Lowerer {
         };
         let f_name = format!("$compose_f{n}");
         let g_name = format!("$compose_g{n}");
-        let x_name = format!("$compose_x{n}");
         bind(f_name.clone(), left, left_fn_ty, ctx);
         bind(g_name.clone(), right, right_fn_ty, ctx);
 
-        let call = |callee: &str, arg: Expr| Expr::Call {
+        let call = |callee: &str, args: Vec<Expr>| Expr::Call {
             callee: Box::new(Expr::Identifier(callee.to_string())),
-            args: vec![ast::Argument::new(None, arg)],
+            args: args.into_iter().map(|a| ast::Argument::new(None, a)).collect(),
         };
-        let body = call(&g_name, call(&f_name, Expr::Identifier(x_name.clone())));
-        let params = [ast::LambdaParam { name: x_name, ty: None }];
-        // Otherwise the composed closure takes what `f` takes, when known.
-        let param_types: Vec<TypeId> = match (expected_params, left_fn_ty.and_then(|t| self.module.types.get(t))) {
-            (Some(params), _) => params,
-            (None, Some(HirType::Function { params, .. })) if params.len() == 1 => params.clone(),
-            _ => Vec::new(),
-        };
+        let x_names: Vec<String> = (0..arity).map(|i| format!("$compose_x{n}_{i}")).collect();
+        let xs: Vec<Expr> = x_names.iter().map(|x| Expr::Identifier(x.clone())).collect();
+        let (inner, outer) = if backward { (&g_name, &f_name) } else { (&f_name, &g_name) };
+        let body = call(outer, vec![call(inner, xs)]);
+        let params: Vec<ast::LambdaParam> = x_names
+            .into_iter()
+            .map(|name| ast::LambdaParam { name, ty: None })
+            .collect();
+        // Otherwise the composed closure takes what the inner function takes,
+        // when known.
+        let param_types: Vec<TypeId> = expected_params.or(inner_params).unwrap_or_default();
         let lambda = if param_types.is_empty() {
             self.lower_lambda(&params, &body, false, ctx)?
         } else {
@@ -120,14 +140,19 @@ impl Lowerer {
         self.check_unit_binary(op, left, right, ctx)?;
         let left_hir = Box::new(self.lower_expr(left, ctx)?);
         let right_hir = Box::new(self.lower_expr(right, ctx)?);
-        // `>>` is function composition when an operand is a function value
-        // (`f >> g` = `\x: g(f(x))`, the interpreter's rule); the parser
-        // always emits ShiftRight, so this is the one place the two meanings
-        // are told apart. Integer `>>` never reaches the desugar.
-        if matches!(op, ast::BinOp::ShiftRight | ast::BinOp::Compose)
+        // `>>` / `<<` are function composition when an operand is statically a
+        // function value (`f >> g` = `\x: g(f(x))`, `f << g` = `\x: f(g(x))`,
+        // the interpreter's rule); the parser always emits ShiftRight /
+        // ShiftLeft, so this is the one place the two meanings are told apart.
+        // Integer shifts never reach the desugar. An operand whose type is
+        // unknown here (an unannotated parameter in the lenient run lane) is
+        // NOT guessed to be a function: it stays a shift and is reported as an
+        // uninferred use below (an error under SIMPLE_STRICT_ANY) — todo 1126.
+        if matches!(op, ast::BinOp::ShiftRight | ast::BinOp::ShiftLeft | ast::BinOp::Compose)
             && (self.is_function_valued(&left_hir, ctx) || self.is_function_valued(&right_hir, ctx))
         {
-            return self.lower_compose(*left_hir, *right_hir, ctx);
+            let backward = matches!(op, ast::BinOp::ShiftLeft);
+            return self.lower_compose(*left_hir, *right_hir, backward, ctx);
         }
         self.reject_uninferred_operands(op, &left_hir, &right_hir, ctx)?;
 
