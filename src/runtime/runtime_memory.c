@@ -643,6 +643,12 @@ int32_t spl_persistent_raw_stored_v1(uintptr_t ptr, uint64_t* stored_out) {
     return 1;
 }
 
+/* Drops a raw block from the persistent registry (rc release claims it under
+ * the heap lifecycle lock, before the block is rt_free'd outside it). */
+void spl_persistent_raw_unregister_v1(uintptr_t ptr) {
+    rt_persistent_raw_unregister((void*)ptr);
+}
+
 uint8_t* rt_struct_alloc(int64_t size) {
     if (size <= 0) return NULL;
     uint8_t* ptr = rt_alloc(size);

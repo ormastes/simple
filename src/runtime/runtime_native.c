@@ -1765,6 +1765,7 @@ extern int64_t spl_transient_raw_words_ptrmap_v1(
     uint64_t* ptrmap);
 extern int32_t rt_transient_raw_promote(uintptr_t ptr);
 extern int32_t spl_persistent_raw_stored_v1(uintptr_t ptr, uint64_t* stored_out);
+extern void spl_persistent_raw_unregister_v1(uintptr_t ptr);
 extern int32_t rt_transient_raw_scope_end(void);
 extern void spl_free_batch_v1(uint8_t** ptrs, size_t count);
 #endif
@@ -12381,12 +12382,21 @@ int8_t rt_rc_release(int64_t value) {
         }
         core_rc_walk_free(&kids);
     }
-    /* Raw blocks are freed after the lifecycle lock: rt_free takes the
+    /* Raw blocks are unregistered under the lifecycle lock (so no concurrent
+     * release can claim them again) and rt_free'd after it: rt_free takes the
      * struct / raw registry locks.  Their slots in `dead` are reused. */
     size_t raw_dead = 0;
     for (size_t i = 0; i < dead.len; i++) {
-        if (dead.nodes[i].kind == RT_CORE_RC_RAW) dead.nodes[raw_dead++] = dead.nodes[i];
-        else core_rc_free_node(dead.nodes[i]);
+        if (dead.nodes[i].kind == RT_CORE_RC_RAW) {
+#if defined(SIMPLE_RUNTIME_MEMORY_OWNER)
+            spl_persistent_raw_unregister_v1((uintptr_t)dead.nodes[i].ptr);
+#else
+            rt_persistent_raw_unregister(dead.nodes[i].ptr);
+#endif
+            dead.nodes[raw_dead++] = dead.nodes[i];
+        } else {
+            core_rc_free_node(dead.nodes[i]);
+        }
     }
     core_rc_walk_free(&zero_roots);
     rt_core_heap_lifecycle_release();

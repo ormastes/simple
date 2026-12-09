@@ -193,7 +193,10 @@ int main(int argc, char** argv) {
         set_raw_graph(1);
         check(rt_rc_share((int64_t)(uintptr_t)lone) == 0, "raw value refused as rc root");
         set_raw_graph(0);
+        int64_t lone_inner = lone[0];
         rt_free(lone);
+        rt_rc_share(lone_inner);
+        rt_rc_release(lone_inner);
     }
 
     if (failures) printf("SELFCHECK FAILED (%d failures)\n", failures);
