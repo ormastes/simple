@@ -13,9 +13,10 @@ use std.editor.view.diagnostics_panel.*
 use std.editor.view.lsp_result_panel.*
 use app.editor.editor_lsp_helpers.*
 use app.editor.editor_path_text_helpers.*
-use std.common.path_pure.{path_normalize}
-use std.io_runtime.{cwd, read_file_text_result}
-use std.nogc_sync_mut.io.process_ops.{process_run_bounded, process_bounded_timed_out}
+use std.common.path_pure.{path_normalize, path_dirname}
+use std.common.base_encoding.utilities.{validated_utf8_bytes_to_text_linear}
+use std.io_runtime.{cwd, read_file_text_result, file_exists}
+use std.nogc_sync_mut.io.process_ops.{OwnedProcessLease}
 
 fn ctrl_request_quickfix(ctrl: mut EditorController) -> EditorAction:
     val doc: EditorDocument = ctrl.session.documents[ctrl.session.active_index]
@@ -178,7 +179,11 @@ fn ctrl_dispatch_diagnostics_panel_key(ctrl: mut EditorController, key: text) ->
 # open buffers; the disk content of each problem file is snapshotted so a later
 # jump can tell whether the buffer still holds what the build compiled.
 pub fn ctrl_load_build_output(ctrl: mut EditorController, output: text) -> EditorAction:
-    val base = cwd()
+    _ctrl_load_build_output_at(ctrl, output, cwd())
+
+# As ctrl_load_build_output, with relative paths resolved against `base` (the
+# directory the build ran in).
+fn _ctrl_load_build_output_at(ctrl: mut EditorController, output: text, base: text) -> EditorAction:
     var parsed: [EditorDiagnostic] = []
     var snapshots: [BuildContentSnapshot] = []
     for raw in diagnostics_parse_compiler_output(output):
@@ -210,46 +215,219 @@ pub fn ctrl_load_build_output(ctrl: mut EditorController, output: text) -> Edito
     ctrl.status_msg = "build problems: " + parsed.len().to_text()
     EditorAction(redraw: true, quit: false, status_msg: ctrl.status_msg)
 
-# `:build`: run `ctrl.build_argv` (argv list, no shell) in the editor's cwd
-# under `ctrl.build_timeout_ms`, and replace the build problems with what its
-# stdout+stderr reports (ctrl_load_build_output; live problems untouched).
+# `:build` / `:build-cancel` — a non-blocking build runner.
+# `:build` starts `ctrl.build_argv` (argv list) in the workspace root
+# (ctrl_build_workspace_root) under `ctrl.build_timeout_ms` and returns at
+# once. The editor loop calls ctrl_poll_build every tick; it drains output and,
+# once the child has exited and its output is drained, replaces the build
+# problems with what stdout+stderr reports (live problems untouched). A second
+# `:build` while one runs is refused. `:build-cancel` kills the child and
+# leaves the existing build problems alone: a cancelled run is not a build.
 # A timed-out or unlaunchable run clears the previous build problems: its
 # output is not a complete build, and keeping the old ones would present a
-# stale build as current. The deadline is the cancel (no interactive cancel).
+# stale build as current.
+#
+# The process owner (OwnedProcessLease) has no working-directory parameter, so
+# the child starts through a FIXED `sh -c` launcher that `cd`s to the root and
+# `exec`s the argv. The root and every argv element are positional parameters,
+# never pasted into the script text, so none of them is shell-interpreted. The
+# launcher reports a launch failure with a marker line on stderr and exit 127;
+# that is the only "build not run" outcome for a child that started.
+
+const BUILD_NOT_RUN_MARKER: text = "simple-build-not-run: "
+const BUILD_STATUS_DETAIL_MAX: i64 = 120
+const BUILD_OUTPUT_MAX: i64 = 16777216
+const BUILD_TERM_GRACE_MS: i64 = 500
+const BUILD_POLL_CHUNK: i64 = 65536
+const BUILD_STOP_POLLS: i64 = 400
+
+fn _ctrl_build_launcher() -> text:
+    var s = "if ! cd \"$1\" 2>/dev/null; then echo \"" + BUILD_NOT_RUN_MARKER + "cannot enter workspace root $1\" >&2; exit 127; fi\n"
+    s = s + "shift\n"
+    s = s + "if ! command -v \"$1\" >/dev/null 2>&1; then echo \"" + BUILD_NOT_RUN_MARKER + "command not found: $1\" >&2; exit 127; fi\n"
+    s = s + "exec \"$@\"\n"
+    s
+
+# The directory a build runs in: `ctrl.build_root` when set, else the nearest
+# ancestor of the active file holding `.jj`, `.git` or `simple.sdn`, else cwd.
+pub fn ctrl_build_workspace_root(ctrl: EditorController) -> text:
+    if ctrl.build_root != "":
+        return ctrl.build_root
+    var path = ctrl.session.active_buffer().path
+    if path != "":
+        if not path.starts_with("/"):
+            path = cwd() + "/" + path
+        var dir = path_dirname(path_normalize(path))
+        while dir != "" and dir != "/":
+            if file_exists(dir + "/.jj") or file_exists(dir + "/.git") or file_exists(dir + "/simple.sdn"):
+                return dir
+            val up = path_dirname(dir)
+            if up == dir:
+                break
+            dir = up
+    cwd()
+
+pub fn ctrl_build_running(ctrl: EditorController) -> bool:
+    ctrl.build_lease.is_some()
+
 pub fn ctrl_run_build(ctrl: mut EditorController) -> EditorAction:
+    if ctrl.build_lease.is_some():
+        return _ctrl_build_status(ctrl, "build already running: :build-cancel stops it")
     val argv = ctrl.build_argv
     if argv.len() == 0 or argv[0] == "":
-        ctrl.status_msg = "no build command configured"
-        return EditorAction(redraw: true, quit: false, status_msg: ctrl.status_msg)
-    var args: [text] = []
-    var i = 1
-    while i < argv.len():
-        args.push(argv[i])
-        i = i + 1
-    val timeout_ms = ctrl.build_timeout_ms
-    val (stdout, stderr, code) = process_run_bounded(argv[0], args, timeout_ms, 16777216)
-    if process_bounded_timed_out(code, stderr):
-        ctrl_load_build_output(ctrl, "")
-        ctrl.status_msg = "build timed out after " + timeout_ms.to_text() + " ms: build problems cleared"
-        return EditorAction(redraw: true, quit: false, status_msg: ctrl.status_msg)
-    if code == -1:
-        ctrl_load_build_output(ctrl, "")
-        ctrl.status_msg = "build not run: " + _ctrl_first_line(stderr) + ": build problems cleared"
-        return EditorAction(redraw: true, quit: false, status_msg: ctrl.status_msg)
-    ctrl_load_build_output(ctrl, stdout + "\n" + stderr)
+        return _ctrl_build_status(ctrl, "no build command configured")
+    val root = ctrl_build_workspace_root(ctrl)
+    var args: [text] = ["-c", _ctrl_build_launcher(), "simple-build", root]
+    for a in argv:
+        args.push(a)
+    val started = OwnedProcessLease.start("sh", args, [], ctrl.build_timeout_ms, BUILD_TERM_GRACE_MS, BUILD_OUTPUT_MAX)
+    if val Err(e) = started:
+        _ctrl_load_build_output_at(ctrl, "", root)
+        return _ctrl_build_status(ctrl, "build not run: " + ctrl_build_status_detail(e) + ": build problems cleared")
+    ctrl.build_lease = Some(started.unwrap().lease())
+    ctrl.build_run_root = root
+    ctrl.build_out = []
+    ctrl.build_err = []
+    _ctrl_build_status(ctrl, "build running in " + ctrl_build_status_detail(root) + " (:build-cancel stops it)")
+
+# One editor tick: drain what the running build wrote; finish it once the
+# child exited and its output is fully drained. Never blocks. No running
+# build: no redraw.
+pub fn ctrl_poll_build(ctrl: mut EditorController) -> EditorAction:
+    if val lease = ctrl.build_lease:
+        val polled = lease.poll(0, BUILD_POLL_CHUNK, BUILD_POLL_CHUNK)
+        if val Err(e) = polled:
+            _ctrl_build_stop(lease)
+            return _ctrl_build_end(ctrl, "build failed: process poll: " + ctrl_build_status_detail(e) + ": build problems cleared", true)
+        val p = polled.unwrap()
+        _ctrl_build_take(ctrl, p.stdout, p.stderr)
+        if p.timed_out:
+            _ctrl_build_stop(lease)
+            return _ctrl_build_end(ctrl, "build timed out after " + ctrl.build_timeout_ms.to_text() + " ms: build problems cleared", true)
+        if p.runtime_error != 0:
+            _ctrl_build_stop(lease)
+            return _ctrl_build_end(ctrl, "build failed: process error " + p.runtime_error.to_text() + ": build problems cleared", true)
+        val drained = p.terminal and p.stdout_delivered == p.stdout_kept and p.stderr_delivered == p.stderr_kept
+        if not drained:
+            return EditorAction(redraw: false, quit: false, status_msg: ctrl.status_msg)
+        val collected = lease.collect()
+        val _released = lease.release()
+        if val Err(e) = collected:
+            return _ctrl_build_end(ctrl, "build failed: no exit status: " + ctrl_build_status_detail(e) + ": build problems cleared", true)
+        return _ctrl_build_complete(ctrl, collected.unwrap().exit_code)
+    EditorAction(redraw: false, quit: false, status_msg: ctrl.status_msg)
+
+# `:build-cancel`: kill the running build and drop its partial output. The
+# build problems already shown (from the previous completed build) stay.
+pub fn ctrl_cancel_build(ctrl: mut EditorController) -> EditorAction:
+    if val lease = ctrl.build_lease:
+        val reaped = _ctrl_build_stop(lease)
+        if not reaped:
+            return _ctrl_build_end(ctrl, "build cancelled: exit not confirmed", false)
+        return _ctrl_build_end(ctrl, "build cancelled", false)
+    _ctrl_build_status(ctrl, "no build running")
+
+fn _ctrl_build_complete(ctrl: mut EditorController, code: i64) -> EditorAction:
+    val out_res = validated_utf8_bytes_to_text_linear(ctrl.build_out)
+    val err_res = validated_utf8_bytes_to_text_linear(ctrl.build_err)
+    if out_res.is_err() or err_res.is_err():
+        return _ctrl_build_end(ctrl, "build failed (exit " + code.to_text() + "): output is not UTF-8: build problems cleared", true)
+    val stdout = out_res.unwrap()
+    val stderr = err_res.unwrap()
+    if code == 127 and stderr.starts_with(BUILD_NOT_RUN_MARKER):
+        # split, not substring: no byte/code-point offset arithmetic
+        val why = stderr.split(BUILD_NOT_RUN_MARKER)[1]
+        return _ctrl_build_end(ctrl, "build not run: " + ctrl_build_status_detail(why) + ": build problems cleared", true)
+    val root = ctrl.build_run_root
+    _ctrl_build_clear_run(ctrl)
+    _ctrl_load_build_output_at(ctrl, stdout + "\n" + stderr, root)
     var n = 0
     for d in ctrl.diagnostic_store.diagnostics:
         if d.source == "build":
             n = n + 1
     val verdict = if code == 0 then "build ok" else: "build failed"
-    ctrl.status_msg = verdict + " (exit " + code.to_text() + "): " + n.to_text() + " problems"
+    _ctrl_build_status(ctrl, verdict + " (exit " + code.to_text() + "): " + n.to_text() + " problems")
+
+# Cancel the child, wait (bounded) until it is reaped and its pipes drained,
+# then collect and release the lease. True when the child is confirmed gone.
+fn _ctrl_build_stop(lease: OwnedProcessLease) -> bool:
+    val _cancelled = lease.cancel()
+    var polls = 0
+    var done = false
+    while not done and polls < BUILD_STOP_POLLS:
+        polls = polls + 1
+        val polled = lease.poll(25, BUILD_POLL_CHUNK, BUILD_POLL_CHUNK)
+        if polled.is_err():
+            break
+        val p = polled.unwrap()
+        done = p.terminal and p.stdout_delivered == p.stdout_kept and p.stderr_delivered == p.stderr_kept
+    val collected = lease.collect()
+    val _released = lease.release()
+    if collected.is_err():
+        return false
+    collected.unwrap().reaped
+
+fn _ctrl_build_take(ctrl: mut EditorController, out: [u8], err: [u8]):
+    var o = ctrl.build_out
+    for b in out:
+        o.push(b)
+    ctrl.build_out = o
+    var e = ctrl.build_err
+    for b in err:
+        e.push(b)
+    ctrl.build_err = e
+
+fn _ctrl_build_clear_run(ctrl: mut EditorController):
+    ctrl.build_lease = None
+    ctrl.build_out = []
+    ctrl.build_err = []
+
+fn _ctrl_build_end(ctrl: mut EditorController, status: text, clear_problems: bool) -> EditorAction:
+    val root = ctrl.build_run_root
+    _ctrl_build_clear_run(ctrl)
+    if clear_problems:
+        _ctrl_load_build_output_at(ctrl, "", root)
+    _ctrl_build_status(ctrl, status)
+
+fn _ctrl_build_status(ctrl: mut EditorController, status: text) -> EditorAction:
+    ctrl.status_msg = status
     EditorAction(redraw: true, quit: false, status_msg: ctrl.status_msg)
 
-fn _ctrl_first_line(s: text) -> text:
-    for line in s.split("\n"):
-        if line.trim() != "":
-            return line.trim()
-    "no output"
+# Status-line form of untrusted child text: its first non-blank line, with
+# ANSI CSI escape sequences and every other control character (C0, DEL, C1)
+# removed, capped at BUILD_STATUS_DETAIL_MAX code points ("..." marks a cut).
+# Works on code points only (chars()), never byte offsets.
+pub fn ctrl_build_status_detail(s: text) -> text:
+    var line = ""
+    for l in s.split("\n"):
+        if l.trim() != "":
+            line = l
+            break
+    var out = ""
+    var n = 0
+    var cut = false
+    var esc = 0
+    for c in line.chars():
+        val code = c.ord()
+        if esc == 1:
+            esc = if c == '[' then 2 else: 0
+        elif esc == 2:
+            if code >= 64 and code <= 126:
+                esc = 0
+        elif code == 27:
+            esc = 1
+        elif code >= 32 and code != 127 and (code < 128 or code >= 160):
+            if n >= BUILD_STATUS_DETAIL_MAX:
+                cut = true
+                break
+            out = out + c.to_text()
+            n = n + 1
+    out = out.trim()
+    if out == "":
+        return "no output"
+    if cut:
+        return out + "..."
+    out
 
 fn _ctrl_build_path(path: text, base: text) -> text:
     if path.starts_with("/") or base == "":

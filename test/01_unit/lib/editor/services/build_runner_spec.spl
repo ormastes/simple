@@ -9,13 +9,19 @@ editor/IDE authors and operators configuring a build command.
 ## Operator workflow
 Set `EditorController.build_argv` (default `["bin/simple", "check"]`) and
 `build_timeout_ms` (default 300000), then `:build` (or palette "Build"),
-then F8 / `:next-problem` to walk the problems.
+then F8 / `:next-problem` to walk the problems. `:build` returns at once and
+the editor stays usable; the editor loop's tick (`ctrl_poll_build`) finishes
+the build. `:build-cancel` (palette "Cancel Build") stops a running build and
+keeps the problems already shown. A second `:build` while one runs is refused.
 ## Compatibility and limitations
-The command runs in the editor's working directory; relative paths in its
-output resolve against that directory. A run that times out, or that could
-not be launched, clears the previous build problems (its output is not a
-complete build) and says so in the status line. There is no interactive
-cancel yet: the deadline is the cancel.
+The command runs in the workspace root: `build_root` when set, else the
+nearest ancestor of the active file holding `.jj`, `.git` or `simple.sdn`,
+else the editor's working directory; relative paths (argv[0] and paths in the
+output) resolve against it. A run that times out, or that could not be
+launched, clears the previous build problems (its output is not a complete
+build) and says so in the status line. A cancelled run changes no problems.
+The TUI loop ticks once per key press, so there a finished build is reported
+on the next key.
 ## Verification guidance and troubleshooting
 If a path containing a space shows up truncated to its last word in the
 Problems list, the `path:line:col: message` parser split the path on " ".
@@ -27,8 +33,9 @@ use std.editor.core.session.{EditSession}
 use std.editor.services.diagnostics.*
 use app.editor.editor_controller.{EditorController}
 use app.editor.editor_ctrl_diagnostics.*
-use app.editor.commands.{editor_parse_commandline}
-use std.io_runtime.{file_write, dir_create_all, dir_remove_all, getpid, time_now_unix_micros, env_get_or}
+use app.editor.commands.{editor_parse_commandline, editor_all_commands}
+use std.io_runtime.{file_write, file_exists, read_file_text_result, dir_create_all, dir_remove_all, getpid, time_now_unix_micros, time_now_monotonic_ms, env_get_or, thread_sleep}
+use std.nogc_sync_mut.io.process_ops.{process_run}
 
 fn fresh_dir(tag: text) -> text:
     val base = env_get_or("TMPDIR", "/tmp")
@@ -53,11 +60,46 @@ fn fake_build_script(dir: text, code: i64) -> text:
 
 fn sleeper_script(dir: text) -> text:
     val script = dir + "/slow build.shs"
-    file_write(script, "#!/bin/sh\necho \"$1:1:1: error: partial\"\nsleep 20\n")
+    file_write(script, "#!/bin/sh\necho \"$1:1:1: error: partial\"\nexec sleep 20\n")
+    script
+
+# A slow build: records its pid in "$2" (the pid the build process keeps,
+# via exec), prints one problem, then sleeps 30 s.
+fn slow_pid_script(dir: text) -> text:
+    val script = dir + "/slow pid build.shs"
+    file_write(script, "#!/bin/sh\necho $$ > \"$2\"\necho \"$1:1:1: error: partial\"\nexec sleep 30\n")
     script
 
 fn open_ctrl() -> EditorController:
     EditorController.new(EditSession.new())
+
+# Start a build and tick the editor loop until it finishes (bounded: 30 s).
+fn drive_build(ctrl: EditorController) -> EditorAction:
+    var last = ctrl_run_build(ctrl)
+    var ticks = 0
+    while ctrl_build_running(ctrl) and ticks < 3000:
+        thread_sleep(10)
+        last = ctrl_poll_build(ctrl)
+        ticks = ticks + 1
+    last
+
+# Tick until the build's pid file is written (bounded: 10 s); "" if never.
+fn wait_pid(ctrl: EditorController, pid_file: text) -> text:
+    var ticks = 0
+    while ticks < 500:
+        ctrl_poll_build(ctrl)
+        if file_exists(pid_file):
+            if val Ok(t) = read_file_text_result(pid_file):
+                if t.trim() != "":
+                    return t.trim()
+        thread_sleep(20)
+        ticks = ticks + 1
+    ""
+
+# oracle: POSIX kill(2) with signal 0 fails (ESRCH) iff no such process exists.
+fn process_alive(pid: text) -> bool:
+    val (_o, _e, code) = process_run("kill", ["-0", pid])
+    code == 0
 
 fn live_diag(path: text) -> EditorDiagnostic:
     EditorDiagnostic(path: path, line: 0, col: 0, end_line: 0, end_col: 1, severity: "error", message: "live lsp problem", source: "lsp")
@@ -84,7 +126,7 @@ describe "build runner -> build Problems":
         ctrl.build_argv = ["sh", fake_build_script(dir, 1), a, b]
         ctrl.build_timeout_ms = 30000
         step("Run the build")
-        val action = ctrl_run_build(ctrl)
+        val action = drive_build(ctrl)
         # @capture(text): status line and build problem rows
         step("Exit status is reported and both problems are exact (path with spaces kept whole)")
         # oracle: script exits 1; 2 located diagnostics (line 3 col 5 -> 0-based 2/4; line 2 col 1 -> 1/0)
@@ -120,7 +162,7 @@ describe "build runner -> build Problems":
         ctrl_load_build_output(ctrl, dir + "/old.spl:9:9: error: stale\n")
         expect(count_source(ctrl, "build")).to_equal(1)
         ctrl.build_argv = ["sh", clean]
-        val action = ctrl_run_build(ctrl)
+        val action = drive_build(ctrl)
         # @capture(text): status line
         step("Old build problem gone, live problem kept, status names exit 0")
         expect(action.status_msg).to_equal("build ok (exit 0): 0 problems")
@@ -136,7 +178,7 @@ describe "build runner -> build Problems":
         ctrl_load_build_output(ctrl, dir + "/old.spl:9:9: error: stale\n")
         ctrl.build_argv = ["sh", sleeper_script(dir), dir + "/p.spl"]
         ctrl.build_timeout_ms = 1000
-        val action = ctrl_run_build(ctrl)
+        val action = drive_build(ctrl)
         # @capture(text): status line
         step("Timeout reported; partial output is not taken as a build; old problems are gone")
         expect(action.status_msg).to_equal("build timed out after 1000 ms: build problems cleared")
@@ -149,11 +191,10 @@ describe "build runner -> build Problems":
         var ctrl = open_ctrl()
         ctrl_load_build_output(ctrl, dir + "/old.spl:9:9: error: stale\n")
         ctrl.build_argv = [dir + "/no such build tool"]
-        val action = ctrl_run_build(ctrl)
+        val action = drive_build(ctrl)
         # @capture(text): status line
         step("Not-run is distinct from a failed build")
-        expect(action.status_msg).to_start_with("build not run: ")
-        expect(action.status_msg).to_end_with(": build problems cleared")
+        expect(action.status_msg).to_equal("build not run: command not found: " + dir + "/no such build tool: build problems cleared")
         expect(count_source(ctrl, "build")).to_equal(0)
         dir_remove_all(dir)
 
@@ -162,7 +203,7 @@ describe "build runner -> build Problems":
         var ctrl = open_ctrl()
         ctrl_load_build_output(ctrl, "/tmp/gap8_old.spl:9:9: error: stale\n")
         ctrl.build_argv = []
-        val action = ctrl_run_build(ctrl)
+        val action = drive_build(ctrl)
         expect(action.status_msg).to_equal("no build command configured")
         expect(count_source(ctrl, "build")).to_equal(1)
 
@@ -189,3 +230,168 @@ describe "path:line:col: message parsing (generalization)":
         expect(d3.len()).to_equal(1)
         expect(d3[0].path).to_equal("/tmp/a b/w.spl")
         expect(d3[0].severity).to_equal("warning")
+
+describe "non-blocking build and :build-cancel":
+
+    it "starts the build without blocking, then cancel kills it and keeps the existing problems":
+        # @req REQ-WP09-014
+        step("Seed a previous build problem and a live problem; configure a 30 s build")
+        val dir = fresh_dir("cancel")
+        val pid_file = dir + "/pid"
+        var ctrl = open_ctrl()
+        var store = ctrl.diagnostic_store
+        store.set_source_diagnostics(dir + "/x.spl", "lsp", [live_diag(dir + "/x.spl")])
+        ctrl.diagnostic_store = store
+        ctrl_load_build_output(ctrl, dir + "/old.spl:9:9: error: stale\n")
+        ctrl.build_argv = ["sh", slow_pid_script(dir), dir + "/p.spl", pid_file]
+        ctrl.build_timeout_ms = 60000
+        step("Run :build: it returns while the child still has 30 s to sleep")
+        val t0 = time_now_monotonic_ms()
+        val started = ctrl_run_build(ctrl)
+        val start_ms = time_now_monotonic_ms() - t0
+        # oracle: the child sleeps 30 s, so a return in < 2 s cannot have waited for it
+        expect(start_ms).to_be_less_than(2000)
+        expect(started.status_msg).to_start_with("build running in ")
+        assert_true(ctrl_build_running(ctrl))
+        step("The editor tick returns at once while the build runs")
+        val pid = wait_pid(ctrl, pid_file)
+        assert_not_equal(pid, "")
+        assert_true(process_alive(pid))
+        val t1 = time_now_monotonic_ms()
+        val tick = ctrl_poll_build(ctrl)
+        expect(time_now_monotonic_ms() - t1).to_be_less_than(2000)
+        assert_false(tick.redraw)
+        assert_true(ctrl_build_running(ctrl))
+        step("Cancel: the build process is gone, the problems are exactly as before")
+        val cancelled = ctrl_cancel_build(ctrl)
+        # @capture(text): status line after cancel
+        expect(cancelled.status_msg).to_equal("build cancelled")
+        assert_false(ctrl_build_running(ctrl))
+        assert_false(process_alive(pid))
+        expect(count_source(ctrl, "build")).to_equal(1)
+        expect(count_source(ctrl, "lsp")).to_equal(1)
+        var stale = ""
+        for d in ctrl.diagnostic_store.diagnostics:
+            if d.source == "build":
+                stale = d.message
+        expect(stale).to_equal("stale")
+        step("A later tick finds nothing to do; the partial output never became problems")
+        val idle = ctrl_poll_build(ctrl)
+        assert_false(idle.redraw)
+        expect(count_source(ctrl, "build")).to_equal(1)
+        dir_remove_all(dir)
+
+    it "refuses a second build while one is running":
+        # @req REQ-WP09-014
+        val dir = fresh_dir("double")
+        val pid_file = dir + "/pid"
+        var ctrl = open_ctrl()
+        ctrl.build_argv = ["sh", slow_pid_script(dir), dir + "/p.spl", pid_file]
+        ctrl.build_timeout_ms = 60000
+        ctrl_run_build(ctrl)
+        val pid = wait_pid(ctrl, pid_file)
+        step("Second :build is refused and does not replace the running one")
+        file_write(pid_file, "")
+        val second = ctrl_run_build(ctrl)
+        # @capture(text): refusal status
+        expect(second.status_msg).to_equal("build already running: :build-cancel stops it")
+        thread_sleep(300)
+        ctrl_poll_build(ctrl)
+        # oracle: a second child would rewrite the emptied pid file
+        if val Ok(t) = read_file_text_result(pid_file):
+            expect(t).to_equal("")
+        assert_true(process_alive(pid))
+        ctrl_cancel_build(ctrl)
+        assert_false(process_alive(pid))
+        dir_remove_all(dir)
+
+    it "says so when there is no build to cancel, and exposes :build-cancel":
+        # @req REQ-WP09-014
+        var ctrl = open_ctrl()
+        val action = ctrl_cancel_build(ctrl)
+        expect(action.status_msg).to_equal("no build running")
+        expect(editor_parse_commandline("build-cancel").name).to_equal("build-cancel")
+        var found = false
+        for e in editor_all_commands():
+            if e.command_name == "build-cancel":
+                found = true
+        assert_true(found)
+
+    it "reports a started build killed by a signal as a failed build, not as not run":
+        # @req REQ-WP09-015
+        val dir = fresh_dir("signal")
+        val script = dir + "/killed build.shs"
+        file_write(script, "#!/bin/sh\necho \"$1:2:1: error: before kill\"\nkill -9 $$\n")
+        var ctrl = open_ctrl()
+        ctrl.build_argv = ["sh", script, dir + "/k.spl"]
+        val action = drive_build(ctrl)
+        # @capture(text): status line
+        expect(action.status_msg).to_start_with("build failed (exit ")
+        expect(action.status_msg).to_end_with("): 1 problems")
+        dir_remove_all(dir)
+
+describe "build runs from the workspace root":
+
+    it "runs in the nearest ancestor of the active file that holds simple.sdn":
+        # @req REQ-WP09-016
+        step("Workspace with simple.sdn; active file two directories below; relative build script")
+        val root = fresh_dir("root")
+        dir_create_all(root + "/src/sub")
+        dir_create_all(root + "/tools")
+        file_write(root + "/simple.sdn", "name: demo\n")
+        file_write(root + "/src/sub/m.spl", "fn main():\n    pass\n")
+        # Prints a relative problem only when its cwd holds simple.sdn.
+        file_write(root + "/tools/b.shs", "#!/bin/sh\nif [ -f simple.sdn ]; then echo \"rel/ok.spl:1:1: error: in root\"; else echo \"rel/ok.spl:1:1: error: wrong cwd\"; fi\nexit 1\n")
+        var ctrl = open_ctrl()
+        var session = ctrl.session
+        session.open_file(root + "/src/sub/m.spl")
+        ctrl.session = session
+        expect(ctrl_build_workspace_root(ctrl)).to_equal(root)
+        ctrl.build_argv = ["sh", "tools/b.shs"]
+        val action = drive_build(ctrl)
+        # @capture(text): status line and problem path
+        expect(action.status_msg).to_equal("build failed (exit 1): 1 problems")
+        val diags = ctrl.diagnostic_store.diagnostics
+        expect(diags[0].message).to_equal("in root")
+        expect(diags[0].path).to_equal(root + "/rel/ok.spl")
+        dir_remove_all(root)
+
+    it "uses an explicit build_root over the discovered one":
+        # @req REQ-WP09-016
+        val root = fresh_dir("explicit")
+        var ctrl = open_ctrl()
+        ctrl.build_root = root
+        expect(ctrl_build_workspace_root(ctrl)).to_equal(root)
+        dir_remove_all(root)
+
+describe "status line shows sanitized child text":
+
+    it "strips escape sequences and control characters from the first line":
+        # @req REQ-WP09-017
+        # oracle: ECMA-48 CSI = ESC '[' params final-byte 0x40..0x7E; C0 (< 0x20), DEL (0x7F), C1 (0x80..0x9F) removed
+        expect(ctrl_build_status_detail("\n  \x1b[31mfatal:\x1b[0m bad\x07\tthing\r\nsecond line")).to_equal("fatal: badthing")
+        expect(ctrl_build_status_detail("")).to_equal("no output")
+        expect(ctrl_build_status_detail("\x1b[2J\x07")).to_equal("no output")
+
+    it "caps the detail at 120 code points, counting non-ASCII as one":
+        # @req REQ-WP09-017
+        var long = ""
+        var want = ""
+        var i = 0
+        while i < 130:
+            long = long + "é"
+            if i < 120:
+                want = want + "é"
+            i = i + 1
+        expect(ctrl_build_status_detail(long)).to_equal(want + "...")
+        expect(ctrl_build_status_detail(want)).to_equal(want)
+
+    it "sanitizes an unlaunchable command name before it reaches the status line":
+        # @req REQ-WP09-017
+        val dir = fresh_dir("ctl")
+        var ctrl = open_ctrl()
+        ctrl.build_argv = [dir + "/no\x1b[2Jtool"]
+        val action = drive_build(ctrl)
+        # @capture(text): status line
+        expect(action.status_msg).to_equal("build not run: command not found: " + dir + "/notool: build problems cleared")
+        dir_remove_all(dir)
