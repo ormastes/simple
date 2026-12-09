@@ -44,9 +44,9 @@ before `file_atomic_write` runs; an id that is not a bare SDN key returns
 - Export recurses `asset/**` preserving relative paths (a subdirectory used to
   abort export), also copies declared assets outside `asset/`, checks `fonts`,
   and rejects absolute / `..` / drive asset paths with `GAME-EXPORT-005`.
-- Export builds into `<out>.staging-<pid>` and renames over `<out>` only when
+- Export builds into the sibling `<parent>/.<base>.export-staging` (trailing `/` normalized) and swaps old -> `.<base>.export-old`, staging -> `<out>`, then drops the backup; a failed rename restores the old bundle (`GAME-EXPORT-008`). Earlier draft note: renamed over `<out>` only when
   complete; any failure removes the staging dir, so no partial bundle remains.
-  A non-empty `<out>` that is not an export bundle is refused (`GAME-EXPORT-006`).
+  A non-empty `<out>` is replaced only if it holds nothing but files its own manifest lists (`GAME-EXPORT-006`). Symlinks and special files under `asset/` are refused, never followed (`GAME-EXPORT-007`).
 - `scene_to_sdn` emits `rotation_deg` whenever its text is not `0.0`, so a
   `-0.0` rotation (hashed as "-0.0") no longer makes every save fail.
 

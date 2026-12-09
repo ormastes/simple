@@ -4,9 +4,9 @@
 # referenced assets, packages only required providers, and emits export_manifest.sdn
 # with SHA-256 content hashes plus a clean-host launcher script.
 
-use std.io_runtime.{file_exists, dir_exists, dir_list_or_empty, dir_remove_all, is_dir, rename_path, getpid, file_hash_sha256_or_empty, host_arch, host_os, process_run, cwd}
-use std.nogc_sync_mut.io.file_ops.{file_read_text, file_atomic_write, file_copy, package_chmod}
-use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use std.io_runtime.{file_exists, dir_exists, dir_list_or_empty, dir_remove_all, rename_path, file_hash_sha256_or_empty, host_arch, host_os, process_run, cwd}
+use std.nogc_sync_mut.io.file_ops.{file_read_text, file_atomic_write, file_copy, package_chmod, file_is_regular_no_follow}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_is_real_no_follow}
 use std.crypto.sha256.{sha256_text}
 use std.game.{GameManifestV1, SceneDescV1, parse_game_manifest_sdn, parse_scene_sdn, scene_content_hash}
 use std.common.sdn.parser.{parse_with_spans}
@@ -117,12 +117,52 @@ fn _copy_asset_tree(rel_dir: text, out_dir: text, hashes: [text]) -> Result<[tex
         val name = names[i]
         if name != ".gitkeep" and name != "." and name != "..":
             val rel = "{rel_dir}/{name}"
-            if is_dir(rel):
+            # No-follow probes: symlinks (incl. loops / dangling) and special
+            # files are refused rather than followed out of the project.
+            if dir_is_real_no_follow(rel):
                 next = _copy_asset_tree(rel, out_dir, next)?
-            else:
+            elif file_is_regular_no_follow(rel):
                 next = _copy_asset_file(rel, out_dir, next)?
+            else:
+                return Err("[GAME-EXPORT-007] asset '{rel}' is a symlink or special file; export refuses to follow it")
         i = i + 1
     Ok(next)
+
+# Collects files under root/rel that are not in `allowed` (no-follow walk).
+fn _unowned_files(root: text, rel: text, allowed: [text]) -> Result<[text], text>:
+    var out: [text] = []
+    val here = if rel == "": root else: "{root}/{rel}"
+    for name in dir_list_or_empty(here):
+        if name != "." and name != "..":
+            val r = if rel == "": name else: "{rel}/{name}"
+            val p = "{root}/{r}"
+            if dir_is_real_no_follow(p):
+                for u in _unowned_files(root, r, allowed)?:
+                    out.push(u)
+            elif file_is_regular_no_follow(p):
+                if not allowed.contains(r):
+                    out.push(r)
+            else:
+                return Err("contains symlink or special file '{r}'")
+    Ok(out)
+
+# A previous bundle may be replaced only if it holds nothing but the files its
+# own export_manifest.sdn lists (plus the manifest and launcher).
+fn _owned_bundle_check(dir: text) -> Result<i64, text>:
+    val man_path = "{dir}/export_manifest.sdn"
+    if not file_exists(man_path):
+        return Err("exists and is not an export bundle")
+    var allowed: [text] = ["export_manifest.sdn", "run_game.sh"]
+    for line in file_read_text(man_path).split("\n"):
+        if line.starts_with("    "):
+            val row = line.trim()
+            val comma = row.last_index_of(", ")
+            if comma > 0:
+                allowed.push(row.substring(0, comma))
+    val extra = _unowned_files(dir, "", allowed)?
+    if extra.len() > 0:
+        return Err("holds files not listed in its export_manifest.sdn ({extra[0]})")
+    Ok(0)
 
 # Declared asset paths from data/assets.sdn (images, sounds, fonts). Each must be
 # project-relative without `..` (GAME-EXPORT-005) and exist on disk (GAME-ASSET-001).
@@ -157,7 +197,7 @@ fn _declared_asset_paths(src: text) -> Result<[text], text>:
                                                     dotdot = true
                                             if p.starts_with("/") or p.starts_with("\\") or p.contains(":") or dotdot:
                                                 return Err("error[GAME-EXPORT-005]: asset '{kind}.{key}' path '{p}' must be project-relative without '..'")
-                                            if not file_exists(p) or is_dir(p):
+                                            if not file_is_regular_no_follow(p):
                                                 return Err("error[GAME-ASSET-001]: asset '{kind}.{key}' missing at '{p}'")
                                             out.push(p)
                                         case _: pass_do_nothing
@@ -221,14 +261,35 @@ fn cmd_export_with_aot(target: text, out_dir: text, aot: bool) -> i64:
 
     # Build into a private staging dir and rename it over the destination only
     # when complete, so a failed export never leaves a partial bundle behind.
-    val final_dest = if out_dir.trim() == "": "dist/desktop" else: out_dir
+    # Staging and backup are SIBLINGS of the destination (never inside it):
+    # `<parent>/.<base>.export-staging` and `<parent>/.<base>.export-old`.
+    var final_dest = if out_dir.trim() == "": "dist/desktop" else: out_dir.trim()
+    while final_dest.byte_len() > 1 and final_dest.ends_with("/"):
+        final_dest = final_dest.substring(0, final_dest.byte_len() - 1)
+    val slash = final_dest.last_index_of("/")
+    val dest_parent = if slash < 0: "." elif slash == 0: "" else: final_dest.substring(0, slash)
+    val dest_base = if slash < 0: final_dest else: final_dest.substring(slash + 1, final_dest.byte_len())
+    if dest_base == "" or dest_base == "." or dest_base == "..":
+        print "error[GAME-EXPORT-006]: export destination '{out_dir}' must name a directory (exit 2)"
+        return 2
+    var had_old = false
     if dir_exists(final_dest):
         val existing = dir_list_or_empty(final_dest)
-        if existing.len() > 0 and not file_exists("{final_dest}/export_manifest.sdn"):
-            print "error[GAME-EXPORT-006]: destination '{final_dest}' exists and is not an export bundle (exit 2)"
-            return 2
-    val dest = "{final_dest}.staging-{getpid()}"
-    val _ = dir_remove_all(dest)
+        if existing.len() > 0:
+            match _owned_bundle_check(final_dest):
+                case Err(msg):
+                    print "error[GAME-EXPORT-006]: destination '{final_dest}' {msg}; refusing to replace it (exit 2)"
+                    return 2
+                case Ok(_): pass_do_nothing
+        had_old = true
+    elif file_exists(final_dest):
+        print "error[GAME-EXPORT-006]: destination '{final_dest}' is a file (exit 2)"
+        return 2
+    val dest = "{dest_parent}/.{dest_base}.export-staging"
+    val old_dest = "{dest_parent}/.{dest_base}.export-old"
+    if dir_exists(dest) or file_exists(dest):
+        print "error[GAME-EXPORT-008]: staging path '{dest}' already exists (another export running, or a stale one: remove it) (exit 2)"
+        return 2
     if not dir_create_all(dest):
         print "error: cannot create export directory '{dest}'"
         return 2
@@ -236,12 +297,21 @@ fn cmd_export_with_aot(target: text, out_dir: text, aot: bool) -> i64:
     if rc != 0:
         val _ = dir_remove_all(dest)
         return rc
-    if dir_exists(final_dest):
-        val _ = dir_remove_all(final_dest)
+    # Swap: old -> backup, staging -> dest, drop backup. Any failure restores the
+    # old bundle and removes staging, so the destination is never left empty.
+    if had_old:
+        if not rename_path(final_dest, old_dest):
+            val _ = dir_remove_all(dest)
+            print "error[GAME-EXPORT-008]: cannot move previous bundle aside to '{old_dest}'; previous bundle kept (exit 2)"
+            return 2
     if not rename_path(dest, final_dest):
+        if had_old:
+            val _ = rename_path(old_dest, final_dest)
         val _ = dir_remove_all(dest)
-        print "error: cannot move staged bundle into '{final_dest}' (exit 2)"
+        print "error[GAME-EXPORT-008]: cannot move staged bundle into '{final_dest}'; previous bundle kept (exit 2)"
         return 2
+    if had_old:
+        val _ = dir_remove_all(old_dest)
     val renderer = if manifest.dimension == 3: "forward-renderer-3d" else: "cpu-renderer-2d"
     val aot_flag_text = if aot: "true" else: "false"
     print "Exported desktop bundle to '{final_dest}' (provider={renderer}, aot={aot_flag_text}, scene_hash={scene_content_hash(scene)})."
