@@ -249,28 +249,30 @@ fn handle_existing<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, req: Broker
         return handle_wait(o, backend, req, cur, now)
     handle_session_op(o, backend, req, cur, now)
 
-# The stop lease ran out: release the probe (backend detach, result ignored: the session is
-# Detached either way). A mutation then answers stale_stop and sends nothing; observe/wait
-# re-attach through the normal path with a fresh lease.
+# The stop lease ran out. Expiry is owner bookkeeping only: it never issues a backend op (for
+# T32 a detach is a real probe Detach that also unmaps the session, N4-P1-1). A read releases
+# the lease and is served through the normal path, which re-grants a fresh lease. A mutation
+# answers stale_stop, sends nothing, and the owner copy is marked Detached (lease expired) so no
+# lease is re-granted until the next observation re-attaches it.
 fn handle_lease_expired<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, req: BrokerRequestV1, cur: SessionRecordV1, now: i64) -> OwnerStepBV1<B>:
-    var be = backend
-    val _released = be.detach(cur.id, req.core)
+    val released_owner = BrokerOwnerV1(daemon: o.daemon, incarnation: o.incarnation, sid_counter: o.sid_counter,
+        ledger: o.ledger, records: o.records, wait_polls: o.wait_polls, sid_prefix: o.sid_prefix,
+        stop_leases: stop_lease_release(o.stop_leases, cur.id.sid))
+    if not is_mutation(req.op):
+        return with_journal(handle_existing(released_owner, backend, req, cur, now), req, cur)
     val det = SessionRecordV1(id: cur.id, backend: cur.backend, target: cur.target, session: SessionStateV1.Detached,
         stop_generation: cur.stop_generation, output_cursor: cur.output_cursor,
-        last_observed_at: cur.last_observed_at, core: cur.core, exit_code: cur.exit_code)
-    val base = owner_with(o, o.sid_counter, o.ledger, put_record(o.records, det))
-    val released_owner = BrokerOwnerV1(daemon: base.daemon, incarnation: base.incarnation, sid_counter: base.sid_counter,
+        last_observed_at: cur.last_observed_at, core: cur.core, exit_code: cur.exit_code,
+        capture: cur.capture, raw_exit_code: cur.raw_exit_code)
+    val base = owner_with(released_owner, o.sid_counter, o.ledger, put_record(o.records, det))
+    val det_owner = BrokerOwnerV1(daemon: base.daemon, incarnation: base.incarnation, sid_counter: base.sid_counter,
         ledger: base.ledger, records: base.records, wait_polls: base.wait_polls, sid_prefix: base.sid_prefix,
-        stop_leases: stop_lease_release(o.stop_leases, cur.id.sid))
-    if is_mutation(req.op):
-        val reply = broker_reply_v1(req.request_id, BrokerStatusV1.StaleStop,
-            "stop lease expired; the probe was released (stop generation {cur.stop_generation})", Some(det), det.output_cursor, now,
-            "simple debug observe {qid_of(req.daemon, cur.id.sid)} (then retry with the current stop generation)")
-        return finish(released_owner, be, req, reply, released_owner.records, o.sid_counter)
-    val attached = SessionRecordV1(id: cur.id, backend: cur.backend, target: cur.target, session: SessionStateV1.Attached,
-        stop_generation: cur.stop_generation, output_cursor: cur.output_cursor,
-        last_observed_at: cur.last_observed_at, core: cur.core, exit_code: cur.exit_code)
-    with_journal(handle_existing(released_owner, be, req, attached, now), req, attached)
+        stop_leases: released_owner.stop_leases)
+    val reply = broker_reply_v1(req.request_id, BrokerStatusV1.StaleStop,
+        "stop lease expired (stop generation {cur.stop_generation}); nothing was sent; re-observe the session",
+        Some(det), det.output_cursor, now,
+        "observe {qid_of(req.daemon, cur.id.sid)}, then retry with the current stop generation")
+    finish(det_owner, backend, req, reply, det_owner.records, o.sid_counter)
 
 # Core entry: returns the updated backend alongside the step. Use this (or owner_run_b)
 # whenever the backend keeps its own mutable state.
