@@ -1,0 +1,70 @@
+use std.spec
+use compiler.driver.driver_build.library_unit_plan_v1.{LibraryUnitDeclV1}
+use compiler.driver.driver_build.library_unit_resolve_v1.{
+    library_unit_scope_v1, library_unit_owner_v1, library_unit_import_check_v1}
+
+# Design: doc/05_design/lib/stdlib/semantic_library_units.md §5 item 5.
+# An import that resolves outside the importer unit's declared (direct)
+# dependencies is an error, never a silent pick. Enforced only for an importer
+# whose unit LISTS its sources (§7.1); today no manifest does, so the existing
+# tree is inert.
+
+fn unit(name: text, dir: text, sources: [text], deps: [text]) -> LibraryUnitDeclV1:
+    LibraryUnitDeclV1(name: name, kind: "library", dir: dir, deps: deps, sources: sources)
+
+fn fixture_units() -> [LibraryUnitDeclV1]:
+    [unit("std-root", "src/lib", [], ["src/lib/units/core", "src/lib/units/crypto", "src/lib/units/net"]),
+     unit("std-core", "src/lib/units/core", ["src/lib/common/core", "src/lib/nogc_sync_mut/core", "src/lib/common/core_main.spl"], []),
+     unit("std-crypto", "src/lib/units/crypto", ["src/lib/common/crypto"], ["src/lib/units/core"]),
+     unit("std-net", "src/lib/units/net", ["src/lib/nogc_async_mut/net"], ["src/lib/units/core"])]
+
+describe "library_unit_owner_v1":
+    it "picks the most specific listed entry, files beating directories":
+        val scope = library_unit_scope_v1(fixture_units())
+        expect(library_unit_owner_v1(scope, "src/lib/common/crypto/sha.spl")).to_equal("std-crypto")
+        expect(library_unit_owner_v1(scope, "src/lib/nogc_sync_mut/core/a/b.spl")).to_equal("std-core")
+        expect(library_unit_owner_v1(scope, "src/lib/common/core_main.spl")).to_equal("std-core")
+        expect(library_unit_owner_v1(scope, "src/lib/common/other.spl")).to_equal("std-root")
+        expect(library_unit_owner_v1(scope, "src/app/cli/main.spl")).to_equal("")
+
+    it "does not match a sibling that only shares a name prefix":
+        val scope = library_unit_scope_v1(fixture_units())
+        expect(library_unit_owner_v1(scope, "src/lib/common/crypto_extra/x.spl")).to_equal("std-root")
+
+describe "library_unit_import_check_v1":
+    it "accepts the importer's own unit and a declared dependency":
+        val scope = library_unit_scope_v1(fixture_units())
+        expect(library_unit_import_check_v1(scope, "src/lib/common/crypto/a.spl", "src/lib/common/crypto/b.spl", "std.crypto.b").is_ok()).to_equal(true)
+        expect(library_unit_import_check_v1(scope, "src/lib/common/crypto/a.spl", "src/lib/nogc_sync_mut/core/x.spl", "std.core.x").is_ok()).to_equal(true)
+
+    it "refuses a target in a unit the importer does not declare":
+        val scope = library_unit_scope_v1(fixture_units())
+        val r = library_unit_import_check_v1(scope, "src/lib/common/crypto/a.spl", "src/lib/nogc_async_mut/net/tcp.spl", "std.net.tcp")
+        expect(r.is_err()).to_equal(true)
+        match r:
+            case Err(msg):
+                expect(msg).to_contain("LIBRARY_UNIT_IMPORT_UNDECLARED")
+                expect(msg).to_contain("std-crypto")
+                expect(msg).to_contain("std-net")
+                expect(msg).to_contain("std.net.tcp")
+            case Ok(_): panic("undeclared unit import was accepted")
+
+    it "refuses a dependency of a dependency (direct dependencies only)":
+        val units = [unit("a", "u/a", ["s/a"], ["u/b"]), unit("b", "u/b", ["s/b"], ["u/c"]), unit("c", "u/c", ["s/c"], [])]
+        val scope = library_unit_scope_v1(units)
+        expect(library_unit_import_check_v1(scope, "s/a/x.spl", "s/c/y.spl", "c.y").is_err()).to_equal(true)
+
+    it "refuses a target that no declared unit owns":
+        val scope = library_unit_scope_v1(fixture_units())
+        val r = library_unit_import_check_v1(scope, "src/lib/common/crypto/a.spl", "src/compiler/00.common/x.spl", "compiler.common.x")
+        expect(r.is_err()).to_equal(true)
+
+    it "does not enforce for an importer whose unit lists no sources":
+        val scope = library_unit_scope_v1(fixture_units())
+        expect(library_unit_import_check_v1(scope, "src/lib/common/other.spl", "src/lib/nogc_async_mut/net/tcp.spl", "std.net.tcp").is_ok()).to_equal(true)
+
+    it "is inactive when no unit lists sources, as for today's tree":
+        val units = [unit("simple-std", "src/lib", [], ["src/compiler_rust"]), unit("simple-compiler", "src/compiler", [], ["src/lib"])]
+        val scope = library_unit_scope_v1(units)
+        expect(scope.active).to_equal(false)
+        expect(library_unit_import_check_v1(scope, "src/lib/nogc_sync_mut/x.spl", "src/compiler/80.driver/y.spl", "compiler.driver.y").is_ok()).to_equal(true)
