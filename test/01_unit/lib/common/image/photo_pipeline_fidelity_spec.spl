@@ -1,24 +1,26 @@
-# @tag:in-development
-# Known-RED WP-19 photo-fidelity contract: RAW/demosaic is not implemented (16-bit PNG decode is now green).
 """
 ## Purpose and audience
 Pins two WP-19 photo-pipeline capabilities of `std.common.image`, for the
 engineers who own the image decoders: 16-bit PNG samples must keep their full
 precision through the `decode_png_to_rgba16` carrier (the ARGB8888 view keeps
-only the high byte by design), and a camera RAW (DNG) container must be
-routable to a decoder that demosaics it (today no RAW decoder exists).
+only the high byte by design), and an uncompressed Bayer-CFA camera RAW (DNG)
+container must be routed to `std.common.image.dng`, black/white-level
+normalised, bilinear-demosaiced to linear RGB and handed to the photo pipeline.
 ## Operator workflow
 Run
 `SIMPLE_TIMEOUT_SECONDS=900 ./src/compiler_rust/target/bootstrap/simple run test/01_unit/lib/common/image/photo_pipeline_fidelity_spec.spl`
-from the repo root. The file is tagged in-development: it is expected RED and
-is skipped (but counted) in whole-suite runs; an UNEXPECTED PASS means it is
-ready to be promoted by removing the tag.
+from the repo root. DNG fixtures are built byte-by-byte in this file (TIFF 6.0
+header + one IFD + one strip), so every demosaic oracle below is hand-computed
+from the 4x4 raw grid printed next to `GRID`.
 ## Compatibility and limitations
+Only Compression=1, PhotometricInterpretation=32803, 8/16-bit, 2x2 Bayer
+patterns and a single BlackLevel/WhiteLevel are decoded; everything else must
+fail closed with a named error. Camera colour matrices are not applied.
 Bug records: doc/08_tracking/bug/png_16bit_sample_precision_lost_2026-12-09.md
 and doc/08_tracking/bug/raw_dng_demosaic_missing_2026-12-09.md.
 ## Verification guidance and troubleshooting
-Do not weaken either oracle to make it pass; implement a 16-bit carrier and a
-RAW decoder instead.
+Do not weaken an oracle to make it pass. A wrong colour at one pixel usually
+means the CFA index `(y % 2) * 2 + (x % 2)` or the strip byte order is off.
 """
 # @req REQ-WP19-006
 # @manual_section: photo-pipeline-fidelity
@@ -26,8 +28,122 @@ RAW decoder instead.
 use std.spec.step
 use std.spec.{describe, it, expect}
 use std.common.image.png_decode.{decode_png_to_rgba16}
-use std.common.image.image_decode.{image_decoder_format}
+use std.common.image.image_decode.{image_decoder_format, image_signature_valid, image_format_label, decode_image_to_argb_bounded}
+use std.common.image.dng.{decode_dng_to_linear_rgb_bounded, decode_dng_cfa_bounded, DngLinearRgb}
+use std.common.image.photo.adjust.{photo_document_new, photo_document_render}
 use std.common.compress.gzip.{gzip_crc32}
+
+# ---- DNG fixture builder (TIFF 6.0 §2: 8-byte header, IFD at 8, 12-byte entries) ----
+
+fn u16x(v: i64, little: bool) -> [u8]:
+    if little:
+        return [(v & 255).to_u8(), ((v >> 8) & 255).to_u8()]
+    [((v >> 8) & 255).to_u8(), (v & 255).to_u8()]
+
+fn u32x(v: i64, little: bool) -> [u8]:
+    if little:
+        return [(v & 255).to_u8(), ((v >> 8) & 255).to_u8(), ((v >> 16) & 255).to_u8(), ((v >> 24) & 255).to_u8()]
+    be32(v)
+
+fn short_inline(v: i64, little: bool) -> [u8]:
+    var out = u16x(v, little)
+    out.push(0u8)
+    out.push(0u8)
+    out
+
+fn ifd_entry(tag: i64, typ: i64, count: i64, value4: [u8], little: bool) -> [u8]:
+    var out = u16x(tag, little)
+    for b in u16x(typ, little): out.push(b)
+    for b in u32x(count, little): out.push(b)
+    for b in value4: out.push(b)
+    out
+
+fn dng_bytes(little: bool, w: i64, h: i64, bits: i64, compression: i64, photometric: i64, pattern: [i64], black: i64, white: i64, raw: [i64]) -> [u8]:
+    """15-entry raw IFD0, strip at offset 194 (8 + 2 + 15*12 + 4)."""
+    val bps = bits / 8
+    var strip: [u8] = []
+    for v in raw:
+        if bps == 1:
+            strip.push((v & 255).to_u8())
+        else:
+            for b in u16x(v, little): strip.push(b)
+    var out: [u8] = []
+    if little:
+        out = [73u8, 73u8, 42u8, 0u8]
+    else:
+        out = [77u8, 77u8, 0u8, 42u8]
+    for b in u32x(8, little): out.push(b)
+    for b in u16x(15, little): out.push(b)
+    var cfa_dim = u16x(2, little)
+    for b in u16x(2, little): cfa_dim.push(b)
+    var pat: [u8] = []
+    for p in pattern: pat.push(p.to_u8())
+    val entries = [
+        ifd_entry(254, 4, 1, u32x(0, little), little),
+        ifd_entry(256, 4, 1, u32x(w, little), little),
+        ifd_entry(257, 4, 1, u32x(h, little), little),
+        ifd_entry(258, 3, 1, short_inline(bits, little), little),
+        ifd_entry(259, 3, 1, short_inline(compression, little), little),
+        ifd_entry(262, 3, 1, short_inline(photometric, little), little),
+        ifd_entry(273, 4, 1, u32x(194, little), little),
+        ifd_entry(277, 3, 1, short_inline(1, little), little),
+        ifd_entry(278, 4, 1, u32x(h, little), little),
+        ifd_entry(279, 4, 1, u32x(strip.len(), little), little),
+        ifd_entry(33421, 3, 2, cfa_dim, little),
+        ifd_entry(33422, 1, 4, pat, little),
+        ifd_entry(50706, 1, 4, [1u8, 4u8, 0u8, 0u8], little),
+        ifd_entry(50714, 4, 1, u32x(black, little), little),
+        ifd_entry(50717, 4, 1, u32x(white, little), little)
+    ]
+    for e in entries:
+        for b in e: out.push(b)
+    for b in u32x(0, little): out.push(b)
+    for b in strip: out.push(b)
+    out
+
+fn patch(bytes: [u8], at: i64, vals: [u8]) -> [u8]:
+    var out: [u8] = []
+    var i: i64 = 0
+    while i < bytes.len():
+        if i >= at and i < at + vals.len():
+            out.push(vals[i - at])
+        else:
+            out.push(bytes[i])
+        i = i + 1
+    out
+
+# Raw 4x4 grid (row-major), deliberately non-linear so bilinear != copy:
+#   y0: 10 200  30 180
+#   y1: 220 40 160 100
+#   y2: 50 190  90 170
+#   y3: 210 80 150 120
+fn grid() -> [i64]:
+    [10, 200, 30, 180, 220, 40, 160, 100, 50, 190, 90, 170, 210, 80, 150, 120]
+
+val RGGB = [0, 1, 1, 2]
+val BGGR = [2, 1, 1, 0]
+val GRBG = [1, 0, 2, 1]
+val GBRG = [1, 2, 0, 1]
+
+fn grid8(pattern: [i64]) -> [u8]:
+    dng_bytes(true, 4, 4, 8, 1, 32803, pattern, 0, 255, grid())
+
+fn rgb_at(img: DngLinearRgb, x: i64, y: i64, c: i64) -> f64:
+    img.rgb[3 * (y * img.width + x) + c]
+
+fn near(a: f64, b: f64) -> bool:
+    val d = a - b
+    d < 0.000000001 and d > -0.000000001
+
+fn code_rgb(img: DngLinearRgb, x: i64, y: i64, r: f64, g: f64, b: f64) -> bool:
+    """Compare the demosaiced pixel, scaled back to raw code units (white=255), to (r, g, b)."""
+    near(rgb_at(img, x, y, 0) * 255.0, r) and near(rgb_at(img, x, y, 1) * 255.0, g) and near(rgb_at(img, x, y, 2) * 255.0, b)
+
+fn err_of(bytes: [u8]) -> text:
+    val r = decode_dng_cfa_bounded(bytes, 1000000)
+    if val Err(reason) = r:
+        return reason
+    "ok"
 
 fn be32(v: i64) -> [u8]:
     [((v >> 24) & 255).to_u8(), ((v >> 16) & 255).to_u8(), ((v >> 8) & 255).to_u8(), (v & 255).to_u8()]
@@ -88,3 +204,120 @@ describe "photo fidelity beyond 8-bit sRGB":
         # oracle: Adobe DNG 1.6 (TIFF/EP based) registered media type image/x-adobe-dng
         step("Ask the decoder dispatch for image/x-adobe-dng")
         expect(image_decoder_format("image/x-adobe-dng")).to_equal("dng")
+        expect(image_format_label("dng")).to_equal("DNG")
+        expect(image_signature_valid("dng", grid8(RGGB))).to_equal(true)
+        step("Decode a 2x2 RGGB 16-bit big-endian DNG through the dispatch")
+        # oracle: R=(1088-64)/4096=0.25, G=mean(0.5,0.75)=0.625, B=clamp((5000-64)/4096)=1.0;
+        #   IEC 61966-2-1 encode: 0.25 -> 137 (0x89), 0.625 -> 207 (0xCF), 1.0 -> 255
+        val bytes = dng_bytes(false, 2, 2, 16, 1, 32803, RGGB, 64, 4160, [1088, 2112, 3136, 5000])
+        val img = decode_image_to_argb_bounded("dng", bytes, 4).unwrap()
+        # @capture(statistics): sRGB ARGB of pixel (0,0)
+        expect(img.width).to_equal(2)
+        expect(img.pixels[0] as i64).to_equal(0xFF89CFFF)
+
+describe "DNG uncompressed Bayer CFA decode":
+    # @manual_section: photo-pipeline-fidelity
+    # @manual scenario evidence
+    it "demosaics an RGGB grid bilinearly at interior and edge pixels":
+        # @req REQ-WP19-007
+        # oracle: bilinear CFA interpolation (Malvar/He/Cutler 2004 §2 baseline): a missing
+        #   colour is the mean of same-colour samples in the 3x3 neighbourhood; at the border
+        #   only in-image samples count. Values in raw code units (black 0, white 255).
+        step("Decode the 4x4 8-bit RGGB grid to linear RGB")
+        val img = decode_dng_to_linear_rgb_bounded(grid8(RGGB), 16).unwrap()
+        step("Check interior pixels of every CFA site")
+        # (1,1) B=40: R diag (10+30+50+90)/4=45, G orth (200+220+160+190)/4=192.5
+        assert_true(code_rgb(img, 1, 1, 45.0, 192.5, 40.0))
+        # (2,1) G on a GB row: R vertical (30+90)/2=60, B horizontal (40+100)/2=70
+        assert_true(code_rgb(img, 2, 1, 60.0, 160.0, 70.0))
+        # (1,2) G on an RG row: R horizontal (50+90)/2=70, B vertical (40+80)/2=60
+        assert_true(code_rgb(img, 1, 2, 70.0, 190.0, 60.0))
+        # (2,2) R=90: G orth (160+190+170+150)/4=167.5, B diag (40+100+80+120)/4=85
+        assert_true(code_rgb(img, 2, 2, 90.0, 167.5, 85.0))
+        step("Check corner and edge pixels")
+        # @capture(statistics): demosaiced corner/edge pixels
+        # (0,0) R=10: G (200+220)/2=210, B (40)
+        assert_true(code_rgb(img, 0, 0, 10.0, 210.0, 40.0))
+        # (3,3) B=120: R (90), G (170+150)/2=160
+        assert_true(code_rgb(img, 3, 3, 90.0, 160.0, 120.0))
+        # (0,1) G on GB row at left edge: R (10+50)/2=30, B (40) only
+        assert_true(code_rgb(img, 0, 1, 30.0, 220.0, 40.0))
+        # (3,0) G on RG row at top-right: R (30) only, B (100) only
+        assert_true(code_rgb(img, 3, 0, 30.0, 180.0, 100.0))
+
+    it "honours every 2x2 Bayer CFAPattern":
+        # @req REQ-WP19-007
+        # oracle: DNG 1.6 CFAPattern (33422) colour indices 0=R 1=G 2=B, row-major 2x2
+        step("BGGR swaps the R and B sites of RGGB")
+        val bggr = decode_dng_to_linear_rgb_bounded(grid8(BGGR), 16).unwrap()
+        assert_true(code_rgb(bggr, 1, 1, 40.0, 192.5, 45.0))
+        assert_true(code_rgb(bggr, 2, 2, 85.0, 167.5, 90.0))
+        step("GRBG: (2,2) is G on a GR row")
+        val grbg = decode_dng_to_linear_rgb_bounded(grid8(GRBG), 16).unwrap()
+        # R horizontal (190+170)/2=180, B vertical (160+150)/2=155
+        assert_true(code_rgb(grbg, 2, 2, 180.0, 90.0, 155.0))
+        # (1,1) G on a BG row: B horizontal (220+160)/2=190, R vertical (200+190)/2=195
+        assert_true(code_rgb(grbg, 1, 1, 195.0, 40.0, 190.0))
+        # (1,2) is the R site of GRBG: G orth (40+50+90+80)/4=65, B diag (220+160+210+150)/4=185
+        assert_true(code_rgb(grbg, 1, 2, 190.0, 65.0, 185.0))
+        step("GBRG: (2,2) is G on a GB row")
+        val gbrg = decode_dng_to_linear_rgb_bounded(grid8(GBRG), 16).unwrap()
+        assert_true(code_rgb(gbrg, 2, 2, 155.0, 90.0, 180.0))
+        assert_true(code_rgb(gbrg, 1, 1, 190.0, 40.0, 195.0))
+        # (1,2) is the B site of GBRG
+        assert_true(code_rgb(gbrg, 1, 2, 185.0, 65.0, 190.0))
+
+    it "normalises by BlackLevel and WhiteLevel identically in either byte order":
+        # @req REQ-WP19-007
+        # oracle: DNG 1.6 ch.5 linearisation: (v - BlackLevel) / (WhiteLevel - BlackLevel), clamped to [0,1]
+        step("Encode the grid as 16-bit samples x256 with white 65280, both byte orders")
+        var scaled: [i64] = []
+        for v in grid(): scaled.push(v * 256)
+        val le = decode_dng_to_linear_rgb_bounded(dng_bytes(true, 4, 4, 16, 1, 32803, RGGB, 0, 65280, scaled), 16).unwrap()
+        val be = decode_dng_to_linear_rgb_bounded(dng_bytes(false, 4, 4, 16, 1, 32803, RGGB, 0, 65280, scaled), 16).unwrap()
+        assert_true(code_rgb(le, 2, 2, 90.0, 167.5, 85.0))
+        assert_true(code_rgb(be, 2, 2, 90.0, 167.5, 85.0))
+        step("Raise BlackLevel: samples below black clamp to 0, above white to 1")
+        # black 1024 (=4 code units of 256): (10*256-1024)/(65280-1024) at (0,0)
+        val lifted = decode_dng_to_linear_rgb_bounded(dng_bytes(true, 4, 4, 16, 1, 32803, RGGB, 1024, 65280, scaled), 16).unwrap()
+        assert_true(near(rgb_at(lifted, 0, 0, 0), (2560.0 - 1024.0) / 64256.0))
+        val levels = decode_dng_to_linear_rgb_bounded(dng_bytes(true, 2, 2, 16, 1, 32803, RGGB, 2200, 3000, [1088, 2112, 3136, 5000]), 4).unwrap()
+        # R 1088 < black -> 0; G (2112 -> 0, 3136 -> 1) mean 0.5; B 5000 > white -> 1
+        assert_true(near(rgb_at(levels, 0, 0, 0), 0.0))
+        assert_true(near(rgb_at(levels, 0, 0, 1), 0.5))
+        assert_true(near(rgb_at(levels, 0, 0, 2), 1.0))
+
+    it "hands the decoded RAW to the photo pipeline unchanged":
+        # @req REQ-WP19-007
+        # oracle: photo/adjust.spl contract — a document with no edits renders the original exactly
+        step("Decode via dispatch and wrap in a PhotoDocument")
+        val img = decode_image_to_argb_bounded("dng", grid8(RGGB), 16).unwrap()
+        val doc = photo_document_new(img.pixels, img.width, img.height)
+        expect(photo_document_render(doc).unwrap()).to_equal(img.pixels)
+
+    it "fails closed with a named error for unsupported or malformed RAW":
+        # @req REQ-WP19-007
+        # oracle: DNG 1.6 Compression=1 only in this slice; PhotometricInterpretation 34892 = LinearRaw;
+        #   TIFF 6.0 §2 IFD/value offsets must lie inside the file
+        step("Reject compressed, LinearRaw, 12-bit and non-Bayer layouts")
+        expect(err_of(dng_bytes(true, 4, 4, 8, 7, 32803, RGGB, 0, 255, grid()))).to_start_with("dng-compressed-unsupported")
+        expect(err_of(dng_bytes(true, 4, 4, 8, 1, 34892, RGGB, 0, 255, grid()))).to_start_with("dng-linear-raw-unsupported")
+        expect(err_of(dng_bytes(true, 4, 4, 12, 1, 32803, RGGB, 0, 255, grid()))).to_start_with("dng-unsupported-bits-per-sample")
+        expect(err_of(grid8([0, 0, 1, 2]))).to_start_with("dng-unsupported-cfa-pattern")
+        expect(err_of(dng_bytes(true, 4, 4, 8, 1, 32803, RGGB, 300, 255, grid()))).to_start_with("dng-invalid-levels")
+        step("Reject a pixel budget overrun before allocating")
+        val over = decode_dng_cfa_bounded(grid8(RGGB), 15)
+        var over_reason = "ok"
+        if val Err(reason) = over:
+            over_reason = reason
+        expect(over_reason).to_start_with("dng-pixel-budget-exceeded")
+        step("Reject malformed IFDs")
+        # @capture(statistics): named errors for malformed containers
+        # IFD0 offset (bytes 4..7) pointed past the end of the file
+        expect(err_of(patch(grid8(RGGB), 4, [0x10u8, 0x27u8, 0u8, 0u8]))).to_start_with("tiff-ifd-offset-out-of-range")
+        # entry count (bytes 8..9) = 0xFFFF overruns the file
+        expect(err_of(patch(grid8(RGGB), 8, [0xFFu8, 0xFFu8]))).to_start_with("tiff-ifd-truncated")
+        # CFAPattern (entry 11) count = 0x7FFFFFFF: value no longer inline and out of range
+        expect(err_of(patch(grid8(RGGB), 146, [0xFFu8, 0xFFu8, 0xFFu8, 0x7Fu8]))).to_start_with("tiff-value-out-of-range")
+        # StripOffsets (entry 6) value pointed past the end of the file
+        expect(err_of(patch(grid8(RGGB), 90, [0x10u8, 0x27u8, 0u8, 0u8]))).to_start_with("dng-strip-out-of-range")

@@ -1,0 +1,126 @@
+# TIFF 6.0 IFD reader over raw bytes — bounded, lazy, fail-closed.
+#
+# Normative: TIFF Revision 6.0 §2 (header, IFD, 12-byte entries, field types).
+# The header and every directory entry are validated when an IFD is read: an
+# IFD offset outside the file, an entry table that overruns the file, and an
+# entry whose value (type size x count) does not fit in the file are all
+# rejected with a named error instead of being read as zeros. Values are read
+# lazily per element through `tiff_entry_uint` / `tiff_entry_real`.
+#
+# `std.common.image.image_info` keeps its own text-based, scalar-only probe
+# for media-type sniffing; this module is the byte-level reader that decoders
+# needing arrays and value offsets (DNG strips, CFA patterns) build on.
+
+pub struct TiffHeader:
+    little: bool
+    ifd0: i64
+
+pub struct TiffEntry:
+    tag: i64
+    typ: i64
+    count: i64
+    value_offset: i64   # absolute file offset of element 0 (inline or pointed-to)
+
+pub struct TiffIfd:
+    entries: [TiffEntry]
+    next_ifd: i64
+
+fn _u8(data: [u8], off: i64) -> i64:
+    data[off] as i64
+
+fn _tiff_u16(data: [u8], off: i64, little: bool) -> i64:
+    if little:
+        return _u8(data, off) | (_u8(data, off + 1) << 8)
+    (_u8(data, off) << 8) | _u8(data, off + 1)
+
+fn _tiff_u32(data: [u8], off: i64, little: bool) -> i64:
+    if little:
+        return _u8(data, off) | (_u8(data, off + 1) << 8) | (_u8(data, off + 2) << 16) | (_u8(data, off + 3) << 24)
+    (_u8(data, off) << 24) | (_u8(data, off + 1) << 16) | (_u8(data, off + 2) << 8) | _u8(data, off + 3)
+
+pub fn tiff_type_size(typ: i64) -> i64:
+    """Byte size of one element of TIFF field type `typ` (TIFF 6.0 §2), 0 when unknown."""
+    if typ == 1 or typ == 2 or typ == 6 or typ == 7:
+        return 1
+    if typ == 3 or typ == 8:
+        return 2
+    if typ == 4 or typ == 9 or typ == 11 or typ == 13:
+        return 4
+    if typ == 5 or typ == 10 or typ == 12:
+        return 8
+    0
+
+pub fn tiff_signature_valid(bytes: [u8]) -> bool:
+    """`II*\\0` (little-endian) or `MM\\0*` (big-endian) TIFF header."""
+    bytes.len() >= 8 and
+        ((bytes[0] == 73u8 and bytes[1] == 73u8 and bytes[2] == 42u8 and bytes[3] == 0u8) or
+         (bytes[0] == 77u8 and bytes[1] == 77u8 and bytes[2] == 0u8 and bytes[3] == 42u8))
+
+pub fn tiff_read_header(bytes: [u8]) -> Result<TiffHeader, text>:
+    if not tiff_signature_valid(bytes):
+        return Err("tiff-bad-signature")
+    val little = bytes[0] == 73u8
+    Ok(TiffHeader(little: little, ifd0: _tiff_u32(bytes, 4, little)))
+
+pub fn tiff_read_ifd(bytes: [u8], little: bool, offset: i64) -> Result<TiffIfd, text>:
+    """Read and bounds-check the IFD at `offset`."""
+    val n = bytes.len()
+    if offset < 8 or offset + 2 > n:
+        return Err("tiff-ifd-offset-out-of-range: {offset}")
+    val count = _tiff_u16(bytes, offset, little)
+    if offset + 2 + (count * 12) + 4 > n:
+        return Err("tiff-ifd-truncated: {count} entries at {offset}")
+    var entries: [TiffEntry] = []
+    var i: i64 = 0
+    while i < count:
+        val e = offset + 2 + (i * 12)
+        val tag = _tiff_u16(bytes, e, little)
+        val typ = _tiff_u16(bytes, e + 2, little)
+        val cnt = _tiff_u32(bytes, e + 4, little)
+        val total = tiff_type_size(typ) * cnt
+        var voff = e + 8
+        if total > 4:
+            voff = _tiff_u32(bytes, e + 8, little)
+            if voff + total > n:
+                return Err("tiff-value-out-of-range: tag {tag} needs {total} bytes at {voff}")
+        entries.push(TiffEntry(tag: tag, typ: typ, count: cnt, value_offset: voff))
+        i = i + 1
+    val next = _tiff_u32(bytes, offset + 2 + (count * 12), little)
+    Ok(TiffIfd(entries: entries, next_ifd: next))
+
+pub fn tiff_find(ifd: TiffIfd, tag: i64) -> i64:
+    """Index of the entry for `tag` in `ifd`, or -1 when absent."""
+    var i: i64 = 0
+    while i < ifd.entries.len():
+        if ifd.entries[i].tag == tag:
+            return i
+        i = i + 1
+    -1
+
+pub fn tiff_entry_uint(bytes: [u8], little: bool, e: TiffEntry, index: i64) -> i64:
+    """Element `index` of an unsigned integer entry (BYTE, UNDEFINED, SHORT, LONG, IFD);
+    -1 for an out-of-range index or a non-integer type."""
+    if index < 0 or index >= e.count:
+        return -1
+    if e.typ == 1 or e.typ == 7:
+        return _u8(bytes, e.value_offset + index)
+    if e.typ == 3:
+        return _tiff_u16(bytes, e.value_offset + (index * 2), little)
+    if e.typ == 4 or e.typ == 13:
+        return _tiff_u32(bytes, e.value_offset + (index * 4), little)
+    -1
+
+pub fn tiff_entry_real(bytes: [u8], little: bool, e: TiffEntry, index: i64) -> Result<f64, text>:
+    """Element `index` as a real: unsigned integers and RATIONAL (num/den)."""
+    if e.typ == 5:
+        if index < 0 or index >= e.count:
+            return Err("tiff-index-out-of-range: tag {e.tag}")
+        val num = _tiff_u32(bytes, e.value_offset + (index * 8), little)
+        val den = _tiff_u32(bytes, e.value_offset + (index * 8) + 4, little)
+        if den == 0:
+            return Err("tiff-zero-denominator: tag {e.tag}")
+        return Ok(num.to_f64() / den.to_f64())
+    val v = tiff_entry_uint(bytes, little, e, index)
+    if v < 0:
+        return Err("tiff-unsupported-value-type: tag {e.tag} type {e.typ}")
+    Ok(v.to_f64())

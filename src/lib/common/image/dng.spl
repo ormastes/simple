@@ -1,0 +1,309 @@
+# DNG (camera RAW) decoder — uncompressed Bayer CFA slice — Pure Simple.
+#
+# Normative: Adobe DNG Specification 1.6 (TIFF/EP based) chapters 3-5 and
+# TIFF 6.0 for the container (std.common.image.tiff_ifd).
+#
+# Supported: the raw IFD (IFD0, or the first SubIFD with NewSubFileType 0)
+# with Compression=1, PhotometricInterpretation=32803 (CFA), SamplesPerPixel 1,
+# BitsPerSample 8 or 16 (file byte order), strips, CFARepeatPatternDim 2x2 and
+# CFAPattern RGGB / BGGR / GRBG / GBRG, a single BlackLevel and WhiteLevel.
+# Samples are normalised to linear [0,1] as clamp((v - black)/(white - black)),
+# then bilinear-demosaiced: each missing colour is the mean of the same-colour
+# samples in the 3x3 neighbourhood that lie inside the image (orthogonal pairs,
+# diagonal quads or orthogonal quads in the interior; fewer at the border).
+# The output stays camera-native linear RGB: ColorMatrix / AsShotNeutral are
+# not applied (white balance is a PhotoDocument edit).
+#
+# Everything else fails closed with a named error: compressed data, LinearRaw,
+# tiles, linearisation tables, per-CFA black levels, other CFA layouts.
+
+use std.common.image.tiff_ifd.{TiffEntry, TiffIfd, tiff_read_header, tiff_read_ifd, tiff_find, tiff_entry_uint, tiff_entry_real, tiff_signature_valid}
+use std.common.color.lab_xyz.{linear_channel_to_srgb}
+
+val TAG_NEW_SUBFILE_TYPE: i64 = 254
+val TAG_WIDTH: i64 = 256
+val TAG_HEIGHT: i64 = 257
+val TAG_BITS: i64 = 258
+val TAG_COMPRESSION: i64 = 259
+val TAG_PHOTOMETRIC: i64 = 262
+val TAG_STRIP_OFFSETS: i64 = 273
+val TAG_SAMPLES: i64 = 277
+val TAG_STRIP_BYTES: i64 = 279
+val TAG_TILE_WIDTH: i64 = 322
+val TAG_SUB_IFDS: i64 = 330
+val TAG_CFA_DIM: i64 = 33421
+val TAG_CFA_PATTERN: i64 = 33422
+val TAG_DNG_VERSION: i64 = 50706
+val TAG_CFA_PLANE_COLOR: i64 = 50710
+val TAG_CFA_LAYOUT: i64 = 50711
+val TAG_LINEARIZATION: i64 = 50712
+val TAG_BLACK_REPEAT: i64 = 50713
+val TAG_BLACK_LEVEL: i64 = 50714
+val TAG_BLACK_DELTA_H: i64 = 50715
+val TAG_BLACK_DELTA_V: i64 = 50716
+val TAG_WHITE_LEVEL: i64 = 50717
+
+val PHOTOMETRIC_CFA: i64 = 32803
+val PHOTOMETRIC_LINEAR_RAW: i64 = 34892
+
+pub struct DngCfaImage:
+    """Normalised linear CFA samples; `pattern` is the 2x2 colour index (0 R, 1 G, 2 B) row-major."""
+    width: i64
+    height: i64
+    pattern: [i64]
+    samples: [f64]
+
+pub struct DngLinearRgb:
+    """Demosaiced camera-native linear RGB, 3 values per pixel, row-major."""
+    width: i64
+    height: i64
+    rgb: [f64]
+
+pub struct DngImage:
+    pixels: [u32]
+    width: i32
+    height: i32
+
+pub fn dng_signature_valid(bytes: [u8]) -> bool:
+    tiff_signature_valid(bytes)
+
+pub fn dng_cfa_pattern_name(pattern: [i64]) -> text:
+    """"RGGB", "BGGR", "GRBG", "GBRG" for a supported Bayer pattern, else ""."""
+    if pattern.len() != 4:
+        return ""
+    val names = ["R", "G", "B"]
+    var s = ""
+    for c in pattern:
+        if c < 0 or c > 2:
+            return ""
+        s = s + names[c]
+    if s == "RGGB" or s == "BGGR" or s == "GRBG" or s == "GBRG":
+        return s
+    ""
+
+fn _uint_or(bytes: [u8], little: bool, ifd: TiffIfd, tag: i64, default_value: i64) -> i64:
+    val i = tiff_find(ifd, tag)
+    if i < 0:
+        return default_value
+    tiff_entry_uint(bytes, little, ifd.entries[i], 0)
+
+fn _is_cfa_ifd(bytes: [u8], little: bool, ifd: TiffIfd) -> bool:
+    val p = _uint_or(bytes, little, ifd, TAG_PHOTOMETRIC, -1)
+    p == PHOTOMETRIC_CFA or p == PHOTOMETRIC_LINEAR_RAW
+
+fn _select_raw_ifd(bytes: [u8], little: bool, ifd0: TiffIfd) -> Result<TiffIfd, text>:
+    if _is_cfa_ifd(bytes, little, ifd0):
+        return Ok(ifd0)
+    val si = tiff_find(ifd0, TAG_SUB_IFDS)
+    if si >= 0:
+        val e = ifd0.entries[si]
+        var k: i64 = 0
+        while k < e.count:
+            val sub = tiff_read_ifd(bytes, little, tiff_entry_uint(bytes, little, e, k))
+            if val Err(reason) = sub:
+                return Err(reason)
+            val ifd = sub.unwrap()
+            if _uint_or(bytes, little, ifd, TAG_NEW_SUBFILE_TYPE, 0) == 0 and _is_cfa_ifd(bytes, little, ifd):
+                return Ok(ifd)
+            k = k + 1
+    Err("dng-no-raw-ifd")
+
+fn _level(bytes: [u8], little: bool, ifd: TiffIfd, tag: i64, default_value: f64) -> Result<f64, text>:
+    val i = tiff_find(ifd, tag)
+    if i < 0:
+        return Ok(default_value)
+    val e = ifd.entries[i]
+    if e.count != 1:
+        return Err("dng-unsupported-level-pattern: tag {tag} count {e.count}")
+    tiff_entry_real(bytes, little, e, 0)
+
+pub fn decode_dng_cfa_bounded(bytes: [u8], max_pixels: i64) -> Result<DngCfaImage, text>:
+    """Parse the raw IFD and return normalised CFA samples within `max_pixels`."""
+    val header_r = tiff_read_header(bytes)
+    if val Err(reason) = header_r:
+        return Err(reason)
+    val header = header_r.unwrap()
+    val little = header.little
+    val ifd0_r = tiff_read_ifd(bytes, little, header.ifd0)
+    if val Err(reason) = ifd0_r:
+        return Err(reason)
+    val ifd0 = ifd0_r.unwrap()
+    if tiff_find(ifd0, TAG_DNG_VERSION) < 0:
+        return Err("dng-missing-dng-version")
+    val raw_r = _select_raw_ifd(bytes, little, ifd0)
+    if val Err(reason) = raw_r:
+        return Err(reason)
+    val ifd = raw_r.unwrap()
+
+    val photometric = _uint_or(bytes, little, ifd, TAG_PHOTOMETRIC, -1)
+    if photometric == PHOTOMETRIC_LINEAR_RAW:
+        return Err("dng-linear-raw-unsupported")
+    val compression = _uint_or(bytes, little, ifd, TAG_COMPRESSION, 1)
+    if compression != 1:
+        return Err("dng-compressed-unsupported: Compression={compression}")
+    if tiff_find(ifd, TAG_TILE_WIDTH) >= 0:
+        return Err("dng-tiled-unsupported")
+    if tiff_find(ifd, TAG_LINEARIZATION) >= 0:
+        return Err("dng-linearization-table-unsupported")
+    if tiff_find(ifd, TAG_BLACK_DELTA_H) >= 0 or tiff_find(ifd, TAG_BLACK_DELTA_V) >= 0:
+        return Err("dng-unsupported-level-pattern: black level deltas")
+    if tiff_find(ifd, TAG_BLACK_REPEAT) >= 0:
+        val bi = tiff_find(ifd, TAG_BLACK_REPEAT)
+        val be = ifd.entries[bi]
+        if tiff_entry_uint(bytes, little, be, 0) != 1 or tiff_entry_uint(bytes, little, be, 1) != 1:
+            return Err("dng-unsupported-level-pattern: BlackLevelRepeatDim")
+
+    val w = _uint_or(bytes, little, ifd, TAG_WIDTH, 0)
+    val h = _uint_or(bytes, little, ifd, TAG_HEIGHT, 0)
+    if w <= 0 or h <= 0:
+        return Err("dng-missing-dimensions")
+    if max_pixels <= 0 or w > max_pixels or h > max_pixels or w > max_pixels / h:
+        return Err("dng-pixel-budget-exceeded: {w}x{h} > {max_pixels}")
+    if w < 2 or h < 2:
+        return Err("dng-image-too-small: {w}x{h}")
+    val samples_pp = _uint_or(bytes, little, ifd, TAG_SAMPLES, 1)
+    if samples_pp != 1:
+        return Err("dng-unsupported-samples-per-pixel: {samples_pp}")
+    val bits = _uint_or(bytes, little, ifd, TAG_BITS, 1)
+    if bits != 8 and bits != 16:
+        return Err("dng-unsupported-bits-per-sample: {bits}")
+
+    val di = tiff_find(ifd, TAG_CFA_DIM)
+    val pi = tiff_find(ifd, TAG_CFA_PATTERN)
+    if di < 0 or pi < 0:
+        return Err("dng-missing-cfa-pattern")
+    val dim = ifd.entries[di]
+    if dim.count != 2 or tiff_entry_uint(bytes, little, dim, 0) != 2 or tiff_entry_uint(bytes, little, dim, 1) != 2:
+        return Err("dng-unsupported-cfa-pattern: repeat dim is not 2x2")
+    val pe = ifd.entries[pi]
+    if pe.count != 4:
+        return Err("dng-unsupported-cfa-pattern: count {pe.count}")
+    var pattern: [i64] = []
+    var k: i64 = 0
+    while k < 4:
+        pattern.push(tiff_entry_uint(bytes, little, pe, k))
+        k = k + 1
+    if dng_cfa_pattern_name(pattern) == "":
+        return Err("dng-unsupported-cfa-pattern: {pattern}")
+    val ci = tiff_find(ifd, TAG_CFA_PLANE_COLOR)
+    if ci >= 0:
+        val ce = ifd.entries[ci]
+        if ce.count != 3 or tiff_entry_uint(bytes, little, ce, 0) != 0 or tiff_entry_uint(bytes, little, ce, 1) != 1 or tiff_entry_uint(bytes, little, ce, 2) != 2:
+            return Err("dng-unsupported-cfa-pattern: CFAPlaneColor is not RGB")
+    if _uint_or(bytes, little, ifd, TAG_CFA_LAYOUT, 1) != 1:
+        return Err("dng-unsupported-cfa-pattern: CFALayout is not rectangular")
+
+    val max_code = ((1 << bits) - 1).to_f64()
+    val black_r = _level(bytes, little, ifd, TAG_BLACK_LEVEL, 0.0)
+    if val Err(reason) = black_r:
+        return Err(reason)
+    val white_r = _level(bytes, little, ifd, TAG_WHITE_LEVEL, max_code)
+    if val Err(reason) = white_r:
+        return Err(reason)
+    val black = black_r.unwrap()
+    val white = white_r.unwrap()
+    if white <= black:
+        return Err("dng-invalid-levels: white {white} <= black {black}")
+
+    val oi = tiff_find(ifd, TAG_STRIP_OFFSETS)
+    val bi2 = tiff_find(ifd, TAG_STRIP_BYTES)
+    if oi < 0 or bi2 < 0:
+        return Err("dng-missing-strips")
+    val offs = ifd.entries[oi]
+    val cnts = ifd.entries[bi2]
+    if offs.count != cnts.count or offs.count <= 0:
+        return Err("dng-strip-mismatch: {offs.count} offsets vs {cnts.count} byte counts")
+    val bps = bits / 8
+    val needed = w * h * bps
+    var data: [u8] = []
+    var s: i64 = 0
+    while s < offs.count and data.len() < needed:
+        val so = tiff_entry_uint(bytes, little, offs, s)
+        val sc = tiff_entry_uint(bytes, little, cnts, s)
+        if so < 0 or sc < 0 or so + sc > bytes.len():
+            return Err("dng-strip-out-of-range: strip {s} at {so} len {sc}")
+        var j: i64 = 0
+        while j < sc and data.len() < needed:
+            data.push(bytes[so + j])
+            j = j + 1
+        s = s + 1
+    if data.len() < needed:
+        return Err("dng-strip-truncated: {data.len()} of {needed} bytes")
+
+    val range = white - black
+    var samples: [f64] = []
+    var p: i64 = 0
+    while p < w * h:
+        var v: i64 = 0
+        if bps == 1:
+            v = data[p] as i64
+        elif little:
+            v = (data[2 * p] as i64) | ((data[2 * p + 1] as i64) << 8)
+        else:
+            v = ((data[2 * p] as i64) << 8) | (data[2 * p + 1] as i64)
+        var n = (v.to_f64() - black) / range
+        if n < 0.0:
+            n = 0.0
+        if n > 1.0:
+            n = 1.0
+        samples.push(n)
+        p = p + 1
+    Ok(DngCfaImage(width: w, height: h, pattern: pattern, samples: samples))
+
+pub fn dng_demosaic_bilinear(cfa: DngCfaImage) -> DngLinearRgb:
+    """Bilinear demosaic: missing colours are the mean of the in-image same-colour
+    samples of the 3x3 neighbourhood; the pixel's own colour is kept exactly."""
+    val w = cfa.width
+    val h = cfa.height
+    var rgb: [f64] = []
+    var y: i64 = 0
+    while y < h:
+        var x: i64 = 0
+        while x < w:
+            val own = cfa.pattern[(y % 2) * 2 + (x % 2)]
+            var c: i64 = 0
+            while c < 3:
+                if c == own:
+                    rgb.push(cfa.samples[y * w + x])
+                else:
+                    var sum = 0.0
+                    var n: i64 = 0
+                    var dy: i64 = -1
+                    while dy <= 1:
+                        var dx: i64 = -1
+                        while dx <= 1:
+                            val yy = y + dy
+                            val xx = x + dx
+                            if (dx != 0 or dy != 0) and yy >= 0 and yy < h and xx >= 0 and xx < w:
+                                if cfa.pattern[(yy % 2) * 2 + (xx % 2)] == c:
+                                    sum = sum + cfa.samples[yy * w + xx]
+                                    n = n + 1
+                            dx = dx + 1
+                        dy = dy + 1
+                    rgb.push(sum / n.to_f64())
+                c = c + 1
+            x = x + 1
+        y = y + 1
+    DngLinearRgb(width: w, height: h, rgb: rgb)
+
+pub fn decode_dng_to_linear_rgb_bounded(bytes: [u8], max_pixels: i64) -> Result<DngLinearRgb, text>:
+    val cfa = decode_dng_cfa_bounded(bytes, max_pixels)
+    if val Err(reason) = cfa:
+        return Err(reason)
+    Ok(dng_demosaic_bilinear(cfa.unwrap()))
+
+pub fn decode_dng_to_argb_bounded(bytes: [u8], max_pixels: i64) -> Result<DngImage, text>:
+    """Decode to opaque 8-bit sRGB ARGB (IEC 61966-2-1 encode of the linear RGB)."""
+    val lin = decode_dng_to_linear_rgb_bounded(bytes, max_pixels)
+    if val Err(reason) = lin:
+        return Err(reason)
+    val img = lin.unwrap()
+    var pixels: [u32] = []
+    var p: i64 = 0
+    while p < img.width * img.height:
+        val r = linear_channel_to_srgb(img.rgb[3 * p])
+        val g = linear_channel_to_srgb(img.rgb[3 * p + 1])
+        val b = linear_channel_to_srgb(img.rgb[3 * p + 2])
+        pixels.push(((255 << 24) | (r << 16) | (g << 8) | b) as u32)
+        p = p + 1
+    Ok(DngImage(pixels: pixels, width: img.width as i32, height: img.height as i32))
