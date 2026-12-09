@@ -1,0 +1,204 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+"""
+# Bound push result copies when block-end release owns the binding (TODO 1003)
+
+`p.push(x)` mutates `p` in place and returns `p`'s own buffer. In a `Let`
+binding (`var s = r.push(1)` or `var u = q.push(2).push(3)`) where the bound
+local is owned by block-end release (`free_returned_structs`), `scan_array_release_let_v1`
+marks it in `push_copy_let_syms` whenever the place or bound local may change in
+the rest of the block (or always for a chain), lowering materializes a private
+copy (`arrcopy_cond`), and `maybe_register_array_let_v1` frees that copy via
+`rt_array_free` at block end.
+
+Uncopied shapes (`val ro = h.push(7)` read only, returned `var result = heap.push(v); result`,
+or when `free_returned_structs` is false) keep zero copy loops.
+"""
+
+# @tag: unit, compiler, mir, arrays
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile, driver_core_compile_options_default}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_data.*
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+
+struct PushCopyShape:
+    errors: i64
+    copies: i64
+    frees: i64
+
+struct PushCopyModule:
+    errors: i64
+    mir: MirModule
+
+fn compile_push_cases(with_release: bool) -> PushCopyModule:
+    val log = Logger(level: 0)
+    val ast = parse_full_frontend(PUSH_CASES, "app/main.spl", "app.main", log)
+    var modules: Dict<text, Module> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: PUSH_CASES, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hir_lowering = hirlowering_for_module("app.main", surfaces)
+    val hir = hir_lowering.lower_module(ast)
+    var hir_modules: Dict<text, HirModule> = {}
+    hir_modules["app.main"] = hir
+    var mir_lowering = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    mir_lowering.free_returned_structs = with_release
+    mir_lowering.prescan_module_struct_names(hir_modules, "app.main")
+    val mir = mir_lowering.lower_module(hir)
+    PushCopyModule(errors: mir_lowering.errors.len(), mir: mir)
+
+var _PUSH_MOD_ON: PushCopyModule? = nil
+var _PUSH_MOD_OFF: PushCopyModule? = nil
+
+fn push_mod(with_release: bool) -> PushCopyModule:
+    if with_release:
+        if not _PUSH_MOD_ON.?:
+            _PUSH_MOD_ON = Some(compile_push_cases(true))
+        return _PUSH_MOD_ON.unwrap()
+    if not _PUSH_MOD_OFF.?:
+        _PUSH_MOD_OFF = Some(compile_push_cases(false))
+    _PUSH_MOD_OFF.unwrap()
+
+fn push_shape(src: text, fname: text, with_release: bool) -> PushCopyShape:
+    val m = push_mod(with_release)
+    var copies = 0
+    var frees = 0
+    for function in m.mir.functions.values():
+        if function.name == fname or function.name.ends_with("." + fname) or function.name.ends_with("__." + fname):
+            for block in function.blocks:
+                if (block.label ?? "") == "arrcopy_cond":
+                    copies = copies + 1
+                for instruction in block.instructions:
+                    match instruction.kind:
+                        case MirInstKind.Call(_, callee, _):
+                            match callee.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                    if name == "rt_array_free":
+                                        frees = frees + 1
+                                case _: pass
+                        case _: pass
+    PushCopyShape(errors: m.errors, copies: copies, frees: frees)
+
+val PUSH_CASES = """
+struct SB:
+    items: [i64]
+
+class Box:
+    items: [i64]
+    me addm(x: i64) -> i64:
+        var r = self.items.push(x)
+        r.push(x)
+        r.len() * 10 + self.items.len()
+
+fn let_bound() -> i64:
+    var r: [i64] = []
+    var s = r.push(1)
+    s.push(2)
+    r.len() * 10 + s.len()
+
+fn chain_bound() -> i64:
+    var q: [i64] = [1]
+    var u = q.push(2).push(3)
+    u.push(4)
+    u.push(5)
+    q.len() * 10 + u.len()
+
+fn val_place_changes() -> i64:
+    var r: [i64] = []
+    val v = r.push(9)
+    r.push(10)
+    r.len() * 10 + v.len()
+
+fn index_place_bound() -> i64:
+    var m: [[i64]] = [[1], [2]]
+    var row = m[0].push(5)
+    row.push(6)
+    m[0].len() * 10 + row.len()
+
+fn bytes_bound() -> i64:
+    var bytes: [u8] = [1u8]
+    var b2 = bytes.push(2u8)
+    b2.push(3u8)
+    bytes.len() * 10 + b2.len()
+
+fn struct_field_bound() -> i64:
+    var sb = SB(items: [1])
+    var t = sb.items.push(2)
+    t.push(3)
+    sb.items.len() * 10 + t.len()
+
+fn returned_alias(heap: [i64], value: i64) -> [i64]:
+    var result = heap.push(value)
+    result
+
+fn readonly_alias(h: [i64]) -> i64:
+    val ro = h.push(7)
+    ro.len() + h.len()
+"""
+
+describe "bound push result copy (TODO 1003)":
+    it "copies and frees var s = r.push(1) when s mutates":
+        val r = push_shape(PUSH_CASES, "let_bound", true)
+        expect(r.errors).to_equal(0)
+        expect(r.copies).to_equal(1)
+        expect(r.frees).to_equal(1)
+
+    it "copies the chain head once and frees var u = q.push(2).push(3)":
+        val r = push_shape(PUSH_CASES, "chain_bound", true)
+        expect(r.errors).to_equal(0)
+        expect(r.copies).to_equal(1)
+        expect(r.frees).to_equal(1)
+
+    it "copies and frees val v = r.push(9) when r mutates afterward":
+        val r = push_shape(PUSH_CASES, "val_place_changes", true)
+        expect(r.errors).to_equal(0)
+        expect(r.copies).to_equal(1)
+        expect(r.frees).to_equal(1)
+
+    it "copies and frees index place var row = m[0].push(5)":
+        val r = push_shape(PUSH_CASES, "index_place_bound", true)
+        expect(r.errors).to_equal(0)
+        expect(r.copies).to_equal(1)
+        expect(r.frees).to_equal(1)
+
+    it "copies and frees u8 byte array var b2 = bytes.push(2u8)":
+        val r = push_shape(PUSH_CASES, "bytes_bound", true)
+        expect(r.errors).to_equal(0)
+        expect(r.copies).to_equal(1)
+        expect(r.frees).to_equal(1)
+
+    it "copies and frees struct and class field push bindings":
+        val rs = push_shape(PUSH_CASES, "struct_field_bound", true)
+        expect(rs.errors).to_equal(0)
+        expect(rs.copies).to_equal(1)
+        expect(rs.frees).to_equal(1)
+        val rc = push_shape(PUSH_CASES, "addm", true)
+        expect(rc.errors).to_equal(0)
+        expect(rc.copies).to_equal(1)
+        expect(rc.frees).to_equal(1)
+
+    it "skips copy for returned push binding, readonly push binding, and when release is disabled":
+        val ret_r = push_shape(PUSH_CASES, "returned_alias", true)
+        expect(ret_r.errors).to_equal(0)
+        expect(ret_r.copies).to_equal(0)
+        expect(ret_r.frees).to_equal(0)
+        val ro_r = push_shape(PUSH_CASES, "readonly_alias", true)
+        expect(ro_r.errors).to_equal(0)
+        expect(ro_r.copies).to_equal(0)
+        expect(ro_r.frees).to_equal(0)
+        val no_rel = push_shape(PUSH_CASES, "let_bound", false)
+        expect(no_rel.errors).to_equal(0)
+        expect(no_rel.copies).to_equal(0)
+        expect(no_rel.frees).to_equal(0)
