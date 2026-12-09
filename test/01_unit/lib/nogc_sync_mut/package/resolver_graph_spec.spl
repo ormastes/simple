@@ -1,0 +1,198 @@
+"""
+Transitive dependency resolver, SemVer caret/prerelease, and lockfile graph correctness tests (#784).
+
+**Requirements:** N/A
+**Plan:** doc/08_tracking/todo/package_registry_remaining_acceptance_2026-12-02.md
+**Design:** doc/05_design/infra/simple_registry_package_distribution.md
+**Research:** N/A
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.package.types.{
+    Version, VersionConstraint, Dependency, DependencySource,
+    PackageInfo, Manifest, LockedPackage, Lockfile
+}
+use std.nogc_sync_mut.package.semver.{parse_version, parse_constraint, satisfies, satisfies_with_options, version_greater}
+use std.nogc_sync_mut.package.lockfile.{validate_checksum, validate_lockfile, validate_lockfile_detailed}
+use std.nogc_sync_mut.package.resolver.{
+    RegistryPackageRelease, RegistryCatalog, ResolveOptions,
+    resolve_dependency_graph, resolve_frozen_lockfile
+}
+
+fn _v(s: text) -> Version:
+    val (ok, vo, _) = parse_version(s)
+    expect(ok).to_equal(true)
+    vo.unwrap()
+
+fn _c(s: text) -> VersionConstraint:
+    val (ok, co, _) = parse_constraint(s)
+    expect(ok).to_equal(true)
+    co.unwrap()
+
+fn _hash_a() -> text:
+    "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+
+fn _hash_b() -> text:
+    "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+
+fn _hash_c() -> text:
+    "sha256:3333333333333333333333333333333333333333333333333333333333333333"
+
+fn _root_manifest(deps: [Dependency]) -> Manifest:
+    Manifest(
+        package: PackageInfo(
+            name: "app",
+            version: _v("0.1.0"),
+            description: nil,
+            authors: [],
+            license: nil,
+            repository: nil,
+            homepage: nil
+        ),
+        dependencies: deps,
+        dev_dependencies: []
+    )
+
+describe "Transitive Dependency Resolver and Graph-Lock (#784)":
+    it "enforces SemVer 0.x/0.0.x caret rules and prerelease boundaries":
+        step("checks SemVer 2.0.0 caret and prerelease matching")
+        expect(satisfies(_v("0.2.5"), _c("^0.2.3"))).to_equal(true)
+        expect(satisfies(_v("0.3.0"), _c("^0.2.3"))).to_equal(false)
+        expect(satisfies(_v("0.0.3"), _c("^0.0.3"))).to_equal(true)
+        expect(satisfies(_v("0.0.4"), _c("^0.0.3"))).to_equal(false)
+        expect(satisfies(_v("1.3.0-alpha.1"), _c("^1.2.0"))).to_equal(false)
+        expect(satisfies(_v("1.2.3-alpha.2"), _c("^1.2.3-alpha.1"))).to_equal(true)
+        expect(version_greater(_v("1.0.0-beta.2"), _v("1.0.0-beta.11"))).to_equal(false)
+        expect(version_greater(_v("1.0.0"), _v("1.0.0-rc.1"))).to_equal(true)
+
+    it "resolves transitive diamond dependencies with backtracking":
+        step("converges on shared diamond dependency version satisfying both parents")
+        var catalog = RegistryCatalog.empty()
+        catalog.add_release(RegistryPackageRelease(
+            name: "left", version: _v("1.0.0"), source: DependencySource.Registry,
+            checksum: _hash_a(), yanked: false,
+            dependencies: [Dependency.registry("core", _c("^1.0.0"))]
+        ))
+        catalog.add_release(RegistryPackageRelease(
+            name: "right", version: _v("1.0.0"), source: DependencySource.Registry,
+            checksum: _hash_b(), yanked: false,
+            dependencies: [Dependency.registry("core", _c("=1.1.0"))]
+        ))
+        catalog.add_release(RegistryPackageRelease(
+            name: "core", version: _v("1.2.0"), source: DependencySource.Registry,
+            checksum: _hash_c(), yanked: false, dependencies: []
+        ))
+        catalog.add_release(RegistryPackageRelease(
+            name: "core", version: _v("1.1.0"), source: DependencySource.Registry,
+            checksum: _hash_c(), yanked: false, dependencies: []
+        ))
+
+        val root = _root_manifest([
+            Dependency.registry("left", _c("^1.0.0")),
+            Dependency.registry("right", _c("^1.0.0"))
+        ])
+        val res = resolve_dependency_graph(root, catalog, nil, ResolveOptions.defaults())
+        expect(res.is_success()).to_equal(true)
+        val lock = res.lockfile.unwrap()
+        expect(lock.find_package("core").unwrap().version.to_string()).to_equal("1.1.0")
+        expect(validate_lockfile(lock)).to_equal(true)
+
+    it "detects dependency cycles, version conflicts, and un-lockable descriptors":
+        step("rejects cycles, incompatible diamonds, and missing checksums")
+        var cycle_cat = RegistryCatalog.empty()
+        cycle_cat.add_release(RegistryPackageRelease(
+            name: "a", version: _v("1.0.0"), source: DependencySource.Registry,
+            checksum: _hash_a(), yanked: false,
+            dependencies: [Dependency.registry("b", _c("^1.0.0"))]
+        ))
+        cycle_cat.add_release(RegistryPackageRelease(
+            name: "b", version: _v("1.0.0"), source: DependencySource.Registry,
+            checksum: _hash_b(), yanked: false,
+            dependencies: [Dependency.registry("a", _c("^1.0.0"))]
+        ))
+        val cycle_res = resolve_dependency_graph(
+            _root_manifest([Dependency.registry("a", _c("^1.0.0"))]),
+            cycle_cat, nil, ResolveOptions.defaults()
+        )
+        expect(cycle_res.is_success()).to_equal(false)
+        expect(cycle_res.conflicts[0]).to_contain("cycle")
+
+        var conflict_cat = RegistryCatalog.empty()
+        conflict_cat.add_release(RegistryPackageRelease(
+            name: "a", version: _v("1.0.0"), source: DependencySource.Registry,
+            checksum: _hash_a(), yanked: false,
+            dependencies: [Dependency.registry("c", _c("^1.0.0"))]
+        ))
+        conflict_cat.add_release(RegistryPackageRelease(
+            name: "b", version: _v("1.0.0"), source: DependencySource.Registry,
+            checksum: _hash_b(), yanked: false,
+            dependencies: [Dependency.registry("c", _c("^2.0.0"))]
+        ))
+        conflict_cat.add_release(RegistryPackageRelease(
+            name: "c", version: _v("1.0.0"), source: DependencySource.Registry,
+            checksum: _hash_c(), yanked: false, dependencies: []
+        ))
+        conflict_cat.add_release(RegistryPackageRelease(
+            name: "c", version: _v("2.0.0"), source: DependencySource.Registry,
+            checksum: _hash_c(), yanked: false, dependencies: []
+        ))
+        val conflict_res = resolve_dependency_graph(
+            _root_manifest([Dependency.registry("a", _c("^1.0.0")), Dependency.registry("b", _c("^1.0.0"))]),
+            conflict_cat, nil, ResolveOptions.defaults()
+        )
+        expect(conflict_res.is_success()).to_equal(false)
+
+        var bad_desc_cat = RegistryCatalog.empty()
+        bad_desc_cat.add_release(RegistryPackageRelease(
+            name: "badpkg", version: _v("1.0.0"), source: DependencySource.Registry,
+            checksum: "sha256:not-a-valid-hex-digest", yanked: false, dependencies: []
+        ))
+        val unlockable_res = resolve_dependency_graph(
+            _root_manifest([Dependency.registry("badpkg", _c("^1.0.0"))]),
+            bad_desc_cat, nil, ResolveOptions.defaults()
+        )
+        expect(unlockable_res.is_success()).to_equal(false)
+
+    it "validates lockfile checksums, acyclicity, and strict frozen replay":
+        step("verifies frozen replay passes when matched and refuses tampered/cyclic locks")
+        expect(validate_checksum(_hash_a())).to_equal(true)
+        expect(validate_checksum("sha256:zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz")).to_equal(false)
+
+        val cyclic_lock = Lockfile(
+            version: 1,
+            generated: "2026-12-09T00:00:00Z",
+            packages: [
+                LockedPackage(name: "x", version: _v("1.0.0"), source: "registry", checksum: _hash_a(), dependencies: ["y@1.0.0"]),
+                LockedPackage(name: "y", version: _v("1.0.0"), source: "registry", checksum: _hash_b(), dependencies: ["x@1.0.0"])
+            ]
+        )
+        expect(validate_lockfile(cyclic_lock)).to_equal(false)
+
+        var catalog = RegistryCatalog.empty()
+        catalog.add_release(RegistryPackageRelease(
+            name: "web", version: _v("1.2.0"), source: DependencySource.Registry,
+            checksum: _hash_a(), yanked: false,
+            dependencies: [Dependency.registry("tls", _c("^2.0.0"))]
+        ))
+        catalog.add_release(RegistryPackageRelease(
+            name: "tls", version: _v("2.1.0"), source: DependencySource.Registry,
+            checksum: _hash_b(), yanked: false, dependencies: []
+        ))
+        val root = _root_manifest([Dependency.registry("web", _c("^1.0.0"))])
+        val solved = resolve_dependency_graph(root, catalog, nil, ResolveOptions.defaults())
+        expect(solved.is_success()).to_equal(true)
+        val lock = solved.lockfile.unwrap()
+
+        val frozen_ok = resolve_frozen_lockfile(root, catalog, lock, false, false)
+        expect(frozen_ok.is_success()).to_equal(true)
+
+        val tampered_lock = Lockfile(
+            version: 1,
+            generated: lock.generated,
+            packages: [
+                LockedPackage(name: "tls", version: _v("2.1.0"), source: "registry", checksum: _hash_c(), dependencies: []),
+                LockedPackage(name: "web", version: _v("1.2.0"), source: "registry", checksum: _hash_a(), dependencies: ["tls@2.1.0"])
+            ]
+        )
+        val frozen_bad = resolve_frozen_lockfile(root, catalog, tampered_lock, false, false)
+        expect(frozen_bad.is_success()).to_equal(false)

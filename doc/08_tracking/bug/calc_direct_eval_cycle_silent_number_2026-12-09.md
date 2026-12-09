@@ -46,12 +46,22 @@ defects remained (post-merge review):
 - The recalc driver (`file_formats.recalculate_formula_cells`) parks settled
   cells, so a 40-row chain still recalculates to 40 there.
 
-## Open
-- `sheets_app._recalculate_formulas` (`src/app/office/sheets/sheets_app.spl:290`)
-  still evaluates every cell directly with no dependency order or parking, so a
-  chain longer than ~32 cells shows `#ERR: Formula nesting too deep` there
-  (honest, no longer mislabelled). Unblock: route it through
-  `file_formats.recalculate_formula_cells`.
+## App recalc routing (FIXED, `work/wp13-sheet-recalc-routing-20261209`)
+- `sheets_app._recalculate_formulas` evaluated every cell directly with no
+  dependency order or parking, so a 40-row chain showed
+  `#ERR: Formula nesting too deep` and a real cycle `#ERR: Circular reference`.
+  Deleted; `SheetsApp.confirm_edit` now writes back
+  `file_formats.recalculate_formula_cells(active sheet)` (no duplicate
+  driver): the chain shows 40, a cycle shows `#CIRC!`.
+- IFERROR decision: both flags stay sticky through IFERROR (no engine change).
+  Excel's IFERROR traps only error values (#N/A, #VALUE!, #REF!, #DIV/0!,
+  #NUM!, #NAME?, #NULL!); a circular reference is a warning, not a value it
+  can trap, and LibreOffice marks cycle cells Err:522. The depth error is an
+  engine limit on an acyclic chain whose Excel value is an ordinary number
+  (IFERROR(A40,0) = 40 there), so returning the fallback 0 would be a silent
+  wrong number. The recalc driver (what the app uses) gives the Excel 40.
+- Direct-eval depth oracle pinned exactly: A32 = 32, A33/A40 = "Formula
+  nesting too deep" (MAX_EVAL_DEPTH 64, 2 depth per plain-ref hop).
 
 ## Specs (`test/01_unit/app/office/sheets/calc_recalc_matrix_spec.spl`)
 - Repro (first fix): "returns a typed error, not a number, when a cyclic cell
@@ -61,5 +71,11 @@ defects remained (post-merge review):
   cycle"; generalization: "reports a cycle through OFFSET and INDIRECT as
   circular from either cell".
 - Repro P2: "never labels a long acyclic chain as a circular reference"
-  (40-row chain; recalc driver gives 40; a real cycle on the same sheet still
-  says circular).
+  (40-row chain; exact direct-eval bound A32/A33; recalc driver gives 40; a
+  real cycle on the same sheet still says circular).
+- Repro app routing: "shows 40 at the end of a 40-row chain after an edit";
+  generalization: "shows the circular error on a real cycle after an edit"
+  and "does not report a diamond that shares one input as circular".
+- IFERROR: "keeps a circular reference visible through IFERROR", "keeps the
+  nesting-depth limit visible through IFERROR and gives the Excel value on
+  recalc".

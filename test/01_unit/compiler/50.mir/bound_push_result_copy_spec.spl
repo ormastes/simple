@@ -30,6 +30,8 @@ use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
 use compiler.hir.hir_types.*
 use compiler.mir.mir_lowering_types.{MirLowering}
 use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir._MirLowering.returned_struct_free_v1.*
+use compiler.hir.hir_definitions.*
 use compiler.mir.mir_data.*
 use compiler.driver.driver_mir_target.{driver_mir_target_context}
 
@@ -146,6 +148,21 @@ fn returned_alias(heap: [i64], value: i64) -> [i64]:
 fn readonly_alias(h: [i64]) -> i64:
     val ro = h.push(7)
     ro.len() + h.len()
+
+fn print_only_alias() -> i64:
+    var sb = SB(items: [1])
+    val pv = sb.items.push(9)
+    print(sb)
+    pv.len()
+
+fn sink(a: SB) -> i64:
+    a.items.len()
+
+fn sink_alias() -> i64:
+    var sb = SB(items: [1])
+    val sv = sb.items.push(9)
+    sink(sb)
+    sv.len()
 """
 
 describe "bound push result copy (TODO 1003)":
@@ -202,3 +219,43 @@ describe "bound push result copy (TODO 1003)":
         expect(no_rel.errors).to_equal(0)
         expect(no_rel.copies).to_equal(0)
         expect(no_rel.frees).to_equal(0)
+
+    it "treats passing the pushed place's owner to print as a read, to any other call as a change":
+        val pr = push_shape(PUSH_CASES, "print_only_alias", true)
+        expect(pr.errors).to_equal(0)
+        expect(pr.copies).to_equal(0)
+        expect(pr.frees).to_equal(0)
+        val sk = push_shape(PUSH_CASES, "sink_alias", true)
+        expect(sk.errors).to_equal(0)
+        expect(sk.copies).to_equal(1)
+        expect(sk.frees).to_equal(1)
+
+fn rsf_spec_expr(kind: HirExprKind) -> HirExpr:
+    HirExpr(kind: kind, has_type_: false, type_: HirType(kind: HirTypeKind.Error, span: Span.empty()), span: Span.empty())
+
+fn rsf_spec_var_call(callee_id: i64, arg: HirExpr) -> HirExpr:
+    val callee = rsf_spec_expr(HirExprKind.Var(SymbolId(id: callee_id)))
+    rsf_spec_expr(HirExprKind.Call(callee, [HirCallArg(has_name: false, name: "", value: arg, span: Span.empty())], []))
+
+describe "place-change scan over a Var callee (symbol resolved by the caller)":
+    it "reads a Var callee resolved as print-family, changes on an unresolved one":
+        val owner = rsf_spec_expr(HirExprKind.Var(SymbolId(id: 41)))
+        val place = rsf_spec_expr(HirExprKind.Field(owner, "items", None))
+        val call = rsf_spec_var_call(77, owner)
+        var captured: Dict<i64, bool> = {}
+        var prints: Dict<i64, bool> = {}
+        expect(rsf_expr_may_change_place_v1(call, place, 41, captured, prints)).to_equal(true)
+        prints[77] = true
+        expect(rsf_expr_may_change_place_v1(call, place, 41, captured, prints)).to_equal(false)
+        # Passing the place itself is still a change, print or not.
+        expect(rsf_expr_may_change_place_v1(rsf_spec_var_call(77, place), place, 41, captured, prints)).to_equal(true)
+        captured[41] = true
+        expect(rsf_expr_may_change_place_v1(call, place, 41, captured, prints)).to_equal(true)
+
+    it "names only the print family":
+        expect(rsf_is_print_call_name_v1("print")).to_equal(true)
+        expect(rsf_is_print_call_name_v1("println")).to_equal(true)
+        expect(rsf_is_print_call_name_v1("eprint")).to_equal(true)
+        expect(rsf_is_print_call_name_v1("_cli_eprint")).to_equal(true)
+        expect(rsf_is_print_call_name_v1("sink")).to_equal(false)
+        expect(rsf_is_print_call_name_v1("")).to_equal(false)

@@ -1,0 +1,129 @@
+# Regression & migration coverage for P1 #339:
+# Reject Option/Result patterns on non-Option/non-Result scrutinees while
+# preserving valid Option<T>, T?, Result<T, E>, and user-enum matches.
+# @tag: unit, compiler, type_infer
+
+use std.spec.*
+use std.spec.step
+use std.nogc_async_mut.io.env_ops.{env_get, env_set}
+use compiler.tools.lint.semantic_check.{simple_semantic_check_source}
+use compiler.types.type_infer.context.*
+use compiler.types.type_infer.inference_control.*
+use compiler.types.type_infer_types.*
+use compiler.hir.hir.*
+use compiler.hir.hir_definitions.{HirEnum, HirVariant, HirVariantKind}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+
+fn _sp() -> Span:
+    Span.empty()
+
+describe "Option & Result pattern enum/composite migration (#339)":
+    it "rejects Some(_) on a declared non-Option enum lacking Some":
+        step("verify Color enum without Some fails with SPL-PAT-001")
+        val src = "enum Color:\n    Red\n    Green\n\nfn f(c: Color) -> i64:\n    match c:\n        case Some(_): 1\n        case _: 0\n"
+        val res = simple_semantic_check_source(src, "color_some.spl")
+        val joined = res.diagnostics.join("\n")
+        expect(joined).to_contain("SPL-PAT-001")
+        expect(joined).to_contain("Color")
+
+    it "rejects Option.Some on a custom enum that defines Some while allowing unqualified Some":
+        step("verify explicit Option.Some rejects custom enum while unqualified Some passes")
+        var ctx = HmInferContext.new()
+        val sp = _sp()
+        val opt_sym = SymbolId(id: 200)
+        val my_sym = SymbolId(id: 201)
+        val color_sym = SymbolId(id: 202)
+        ctx.symbol_names[200] = "Option"
+        ctx.symbol_names[201] = "MyOpt"
+        ctx.symbol_kinds[201] = "enum"
+        ctx.symbol_names[202] = "Color"
+        ctx.symbol_kinds[202] = "enum"
+        ctx.declared_enums_known["201"] = true
+        ctx.declared_enum_variants["201::Some"] = true
+        ctx.declared_enum_variants["201::None"] = true
+        ctx.declared_enums_known["202"] = true
+        ctx.declared_enum_variants["202::Red"] = true
+
+        val opt_owner = HirType(kind: HirTypeKind.Named(opt_sym, []), span: sp)
+        val my_ty = HirType(kind: HirTypeKind.Named(my_sym, []), span: sp)
+        val color_ty = HirType(kind: HirTypeKind.Named(color_sym, []), span: sp)
+        val err_owner = HirType(kind: HirTypeKind.Error, span: sp)
+
+        val pat_explicit = HirPattern(kind: HirPatternKind.Enum(opt_owner, "Some", None), has_type_: false, type_: opt_owner, span: sp)
+        match ctx.infer_pattern(pat_explicit, my_ty):
+            case Err(e): expect(e.message()).to_contain("SPL-PAT-001")
+            case Ok(_): expect("expected Option.Some rejection on MyOpt").to_equal("")
+
+        val pat_unqual = HirPattern(kind: HirPatternKind.Enum(err_owner, "Some", None), has_type_: false, type_: err_owner, span: sp)
+        match ctx.infer_pattern(pat_unqual, my_ty):
+            case Ok(_): pass
+            case Err(e): expect("unqualified Some on MyOpt should be allowed: " + e.message()).to_equal("")
+
+        match ctx.infer_pattern(pat_unqual, color_ty):
+            case Err(e): expect(e.message()).to_contain("SPL-PAT-001")
+            case Ok(_): expect("expected unqualified Some rejection on Color").to_equal("")
+
+    it "rejects Some(_) nested inside array and or patterns on non-Option scrutinees":
+        step("verify Array and Or patterns recurse into infer_pattern")
+        val arr_src = "fn f(xs: [i64]) -> i64:\n    match xs:\n        case [Some(v)]: v\n        case _: 0\n"
+        val arr_joined = simple_semantic_check_source(arr_src, "arr_some.spl").diagnostics.join("\n")
+        expect(arr_joined).to_contain("SPL-PAT-001")
+
+        var ctx = HmInferContext.new()
+        val sp = _sp()
+        val i_ty = HirType(kind: HirTypeKind.Int(64, true), span: sp)
+        val err_owner = HirType(kind: HirTypeKind.Error, span: sp)
+        val lit1 = HirExpr(kind: HirExprKind.IntLit(1, None), has_type_: true, type_: i_ty, span: sp)
+        val pat_lit = HirPattern(kind: HirPatternKind.Literal(lit1), has_type_: false, type_: i_ty, span: sp)
+        val pat_some = HirPattern(kind: HirPatternKind.Enum(err_owner, "Some", None), has_type_: false, type_: err_owner, span: sp)
+        val pat_or = HirPattern(kind: HirPatternKind.Or([pat_lit, pat_some]), has_type_: false, type_: i_ty, span: sp)
+        match ctx.infer_pattern(pat_or, i_ty):
+            case Err(e): expect(e.message()).to_contain("SPL-PAT-001")
+            case Ok(_): expect("expected Or pattern with Some to fail on i64").to_equal("")
+
+    it "binds Ok/Err payloads on Result<T, E> and rejects non-Result scrutinees when strict":
+        step("verify Result<i64, text> binds Ok/Err and strict mode rejects i64 / i64?")
+        val ok_src = "fn f(r: Result<i64, text>) -> i64:\n    match r:\n        case Ok(v): v\n        case Err(_): 0\n"
+        val ok_res = simple_semantic_check_source(ok_src, "res_ok.spl")
+        expect(ok_res.diagnostics.len()).to_equal(0)
+
+        val saved = env_get("SIMPLE_DIAG_OPTION_PATTERN_SHAPE")
+        val _s1 = env_set("SIMPLE_DIAG_OPTION_PATTERN_SHAPE", "error")
+        val bad_int_src = "fn f(n: i64) -> i64:\n    match n:\n        case Ok(_): 1\n        case _: 0\n"
+        val bad_int_joined = simple_semantic_check_source(bad_int_src, "res_bad_int.spl").diagnostics.join("\n")
+        val bad_opt_src = "fn f(o: i64?) -> i64:\n    match o:\n        case Err(_): 1\n        case _: 0\n"
+        val bad_opt_joined = simple_semantic_check_source(bad_opt_src, "res_bad_opt.spl").diagnostics.join("\n")
+        val _s2 = env_set("SIMPLE_DIAG_OPTION_PATTERN_SHAPE", saved)
+        expect(bad_int_joined).to_contain("SPL-PAT-001")
+        expect(bad_opt_joined).to_contain("SPL-PAT-001")
+
+    it "accepts valid Option<T> and T? match, if val, while val, and nested array/tuple patterns":
+        step("verify genuine Option patterns produce zero diagnostics and bind inner payload types")
+        val src = "fn f(a: Option<i64>, b: i64?, c: i64?) -> i64:\n    val r1 = match a:\n        case Some(v): v\n        case None: 0\n    val r2 = if val Some(w) = b:\n        w\n    else:\n        0\n    var total = r1 + r2\n    while val Some(u) = c:\n        return total + u\n    total\n"
+        val res = simple_semantic_check_source(src, "valid_opt_all.spl")
+        expect(res.diagnostics.len()).to_equal(0)
+
+        var ctx = HmInferContext.new()
+        val sp = _sp()
+        val i_ty = HirType(kind: HirTypeKind.Int(64, true), span: sp)
+        val opt_i_ty = HirType(kind: HirTypeKind.Optional(i_ty), span: sp)
+        val err_owner = HirType(kind: HirTypeKind.Error, span: sp)
+        val bind_x = HirPattern(kind: HirPatternKind.Binding(SymbolId(id: 910), false), has_type_: false, type_: err_owner, span: sp)
+        val pat_some_x = HirPattern(kind: HirPatternKind.Enum(err_owner, "Some", Some(HirPatternPayload.Tuple([bind_x]))), has_type_: false, type_: err_owner, span: sp)
+        val pat_arr = HirPattern(kind: HirPatternKind.Array([pat_some_x], None), has_type_: false, type_: err_owner, span: sp)
+        val arr_ty = HirType(kind: HirTypeKind.Array(opt_i_ty, None), span: sp)
+        expect(ctx.infer_pattern(pat_arr, arr_ty).is_ok()).to_be(true)
+        val x_ty = ctx.lookup("910", sp)
+        expect(x_ty.is_ok()).to_be(true)
+        expect("{ctx.resolve(x_ty.unwrap()).kind}").to_contain("Int")
+
+        val bind_p = HirPattern(kind: HirPatternKind.Binding(SymbolId(id: 911), false), has_type_: false, type_: err_owner, span: sp)
+        val pat_some_p = HirPattern(kind: HirPatternKind.Enum(err_owner, "Some", Some(HirPatternPayload.Tuple([bind_p]))), has_type_: false, type_: err_owner, span: sp)
+        val pat_wc = HirPattern(kind: HirPatternKind.Wildcard, has_type_: false, type_: err_owner, span: sp)
+        val pat_tup = HirPattern(kind: HirPatternKind.Tuple([pat_some_p, pat_wc]), has_type_: false, type_: err_owner, span: sp)
+        val tup_ty = HirType(kind: HirTypeKind.Tuple([opt_i_ty, HirType(kind: HirTypeKind.Str, span: sp)]), span: sp)
+        expect(ctx.infer_pattern(pat_tup, tup_ty).is_ok()).to_be(true)
+        val p_ty = ctx.lookup("911", sp)
+        expect(p_ty.is_ok()).to_be(true)
+        expect("{ctx.resolve(p_ty.unwrap()).kind}").to_contain("Int")

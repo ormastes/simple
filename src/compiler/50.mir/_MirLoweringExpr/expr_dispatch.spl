@@ -4460,20 +4460,28 @@ impl MirLowering:
         `Option::Some(v)` / `Option::None` form, an array
         through rt_to_string (`[1, 2]`, elements unquoted), a nested user
         enum through ITS shared render function, a struct / class as its
-        `<Name>` / `<object>` label, a tuple / dict as the interpreter's
-        constant `<tuple>` / `<dict>`. An array renders through rt_to_string when
-        its elements are self-describing (enum_payload_array_self_describing_v1);
-        other arrays and generic type parameters render `<?>` (TODO 1007)."""
+        `<Name>` / `<object>` label, a tuple / dict / Result as the
+        interpreter's constant `<tuple>` / `<dict>` / `<result>`. An array
+        renders through rt_to_string when its elements are self-describing
+        (enum_payload_array_self_describing_v1), else element by element
+        (render_enum_payload_array_elements_v1: char / f32 / u64 / record /
+        Optional elements); generic type parameters (and arrays of them)
+        render `<?>` (TODO 1007)."""
         var supported = false
         match slot_type.kind:
             case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Str | HirTypeKind.Char | HirTypeKind.Optional(_):
                 supported = true
-            case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_):
+            case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
                 supported = self.enum_payload_array_self_describing_v1(slot_type)
+                if not supported and self.enum_payload_element_renderable_v1(element):
+                    val array_value = if tuple_slot: self.decode_enum_tuple_payload_slot_v1(raw, slot_type) else: self.decode_declared_enum_payload_slot(raw, slot_type)
+                    return self.render_enum_payload_array_elements_v1(array_value, element)
             case HirTypeKind.Tuple(_):
                 return self.emit_interpolation_segment("<tuple>")
             case HirTypeKind.Dict(_, _):
                 return self.emit_interpolation_segment("<dict>")
+            case HirTypeKind.Result(_, _):
+                return self.emit_interpolation_segment("<result>")
             case HirTypeKind.Named(_, _):
                 val nested_owner = self.interp_enum_owner_id(slot_type)
                 if nested_owner < 0:
@@ -4563,6 +4571,113 @@ impl MirLowering:
             case _: ()
         false
 
+    me enum_payload_element_renderable_v1(element: HirType) -> bool:
+        """An array element render_enum_payload_array_elements_v1 renders by
+        its declared type (TODO 1007): every scalar with a lossless box
+        (an int wider than 64 bits has none), text, char, an Optional, a
+        record / enum, a tuple / dict / Result label, and nested arrays of
+        those. A type parameter (an array of `T` in the per-enum function)
+        has no declared element type: the whole slot stays `<?>`."""
+        match element.kind:
+            case HirTypeKind.Int(bits, _): return bits <= 64
+            case HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Str | HirTypeKind.Char | HirTypeKind.Optional(_) | HirTypeKind.Named(_, _) | HirTypeKind.Tuple(_) | HirTypeKind.Dict(_, _) | HirTypeKind.Result(_, _):
+                return true
+            case HirTypeKind.Array(inner, _) | HirTypeKind.Slice(inner):
+                return self.enum_payload_array_self_describing_v1(element) or self.enum_payload_element_renderable_v1(inner)
+            case _: ()
+        false
+
+    me render_enum_payload_array_elements_v1(array_value: LocalId, element: HirType) -> LocalId:
+        """Fresh tagged `[e0, e1, ...]` of an array payload slot whose boxed
+        elements rt_to_string cannot decode (TODO 1007): a loop over
+        rt_array_len reads each element and renders it through
+        render_enum_payload_slot_text with tuple_slot = true (the boxed
+        RuntimeValue decode a 2+ slot tuple field uses: a char / f32 box is
+        unboxed by its declared type, an Optional keeps its Option form, a
+        record its `<Name>` label), joined with ", " -- the interpreter's
+        value_to_string text. A u64 element is read through the layout-aware
+        rt_typed_words_u64_at (a packed lane is raw, not a box) and renders
+        through rt_raw_u64_to_string. Each partial string is freed once the
+        next one is built, so the loop holds one accumulator."""
+        val len_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_array_len"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        var is_u64 = false
+        match element.kind:
+            case HirTypeKind.Int(64, false): is_u64 = true
+            case _: ()
+        val get_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str(if is_u64: "rt_typed_words_u64_at" else: "rt_array_get"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        var b = self.builder
+        val length = b.emit_call(len_fn, [mir_operand_copy(array_value)], MirType.i64()) ?? array_value
+        val index = b.new_temp(MirType.i64())
+        b.emit_const(index, MirConstValue.Int(0), MirType.i64())
+        val acc = b.new_temp(MirType.i64())
+        self.builder = b
+        val open = self.emit_interpolation_segment("[")
+        self.fresh_text_temps[open.id] = false
+        self.mark_tagged_text_local(acc.id)
+        var b_init = self.builder
+        b_init.emit_copy(acc, open)
+        val cond_block = b_init.new_block(Some("enum_array_render_cond"))
+        val sep_block = b_init.new_block(Some("enum_array_render_sep"))
+        val elem_block = b_init.new_block(Some("enum_array_render_elem"))
+        val exit_block = b_init.new_block(Some("enum_array_render_exit"))
+        b_init.terminate_goto(cond_block)
+        b_init.switch_to_block(cond_block)
+        val more = b_init.emit_binop(MirBinOp.Lt, mir_operand_copy(index), mir_operand_copy(length), MirType.bool())
+        val body_block = b_init.new_block(Some("enum_array_render_body"))
+        b_init.terminate_if(mir_operand_copy(more), body_block, exit_block)
+        b_init.switch_to_block(body_block)
+        val zero = b_init.emit_const_int(0)
+        val is_first = b_init.emit_binop(MirBinOp.Eq, mir_operand_copy(index), mir_operand_copy(zero), MirType.bool())
+        b_init.terminate_if(mir_operand_copy(is_first), elem_block, sep_block)
+        b_init.switch_to_block(sep_block)
+        self.builder = b_init
+        # ", " after every element but the last: acc = acc + ", ".
+        val sep = self.emit_interpolation_segment(", ")
+        val with_sep = self.emit_interpolation_concat(acc, mir_operand_copy(sep))
+        self.fresh_text_temps[acc.id] = true
+        self.emit_text_temp_free(acc.id)
+        self.emit_text_temp_free(sep.id)
+        self.fresh_text_temps[with_sep.id] = false
+        var b_sep = self.builder
+        b_sep.emit_copy(acc, with_sep)
+        b_sep.terminate_goto(elem_block)
+        b_sep.switch_to_block(elem_block)
+        val item = b_sep.emit_call(get_fn, [mir_operand_copy(array_value), mir_operand_copy(index)], MirType.i64()) ?? index
+        self.builder = b_sep
+        var item_text = LocalId(id: -1)
+        if is_u64:
+            if val u64_text = self.emit_interp_raw_render(item, "rt_raw_u64_to_string", MirType.i64()):
+                item_text = u64_text
+            else:
+                item_text = self.emit_interpolation_segment("<?>")
+        else:
+            item_text = self.render_enum_payload_slot_text(item, element, true)
+        val with_item = self.emit_interpolation_concat(acc, mir_operand_copy(item_text))
+        self.fresh_text_temps[acc.id] = true
+        self.emit_text_temp_free(acc.id)
+        self.emit_text_temp_free(item_text.id)
+        self.fresh_text_temps[with_item.id] = false
+        var b_next = self.builder
+        b_next.emit_copy(acc, with_item)
+        val one = b_next.emit_const_int(1)
+        val next_index = b_next.emit_binop(MirBinOp.Add, mir_operand_copy(index), mir_operand_copy(one), MirType.i64())
+        b_next.emit_copy(index, next_index)
+        b_next.terminate_goto(cond_block)
+        b_next.switch_to_block(exit_block)
+        self.builder = b_next
+        val close = self.emit_interpolation_segment("]")
+        val closed = self.emit_interpolation_concat(acc, mir_operand_copy(close))
+        self.fresh_text_temps[acc.id] = true
+        self.emit_text_temp_free(acc.id)
+        self.emit_text_temp_free(close.id)
+        closed
+
     me render_enum_interp_text(word: LocalId, owner_id: i64, instance: HirType? = None) -> LocalId:
         """Fresh tagged text of a user-enum handle: its VARIANT, in every lane
         (owner decision 2026-12-07; the seed's text): `Color::Red`, payload
@@ -4624,13 +4739,24 @@ impl MirLowering:
         render `<?>`)."""
         if val inst = instance:
             match inst.kind:
-                case HirTypeKind.Named(_, args):
+                case HirTypeKind.Named(inst_sym, args):
                     if args.len() == 0:
                         return ""
+                    var parts: [text] = []
                     for arg in args:
                         if hir_type_has_unresolved_type_param(arg) or self.hir_type_is_bare_type_param(arg):
                             return ""
-                    return hir_type_shape_key(inst, true)
+                        # hir_type_shape_key has no Result shape (its or-binding
+                        # check leaves Result slots unknown); a Result argument
+                        # renders the constant `<result>`, so one key serves
+                        # every Result instantiation.
+                        var arg_key = hir_type_shape_key(arg, true)
+                        if arg_key == "":
+                            match arg.kind:
+                                case HirTypeKind.Result(_, _): arg_key = "result"
+                                case _: return ""
+                        parts.push(arg_key)
+                    return "named#{inst_sym.id}<" + parts.join(",") + ">"
                 case _: ()
         ""
 
@@ -4901,15 +5027,17 @@ impl MirLowering:
         declared slot with the enum's type parameters replaced by
         `instance`'s arguments (substitute_enum_payload_type_params_v1, the
         match-binding substitution), kept for records / enums, scalars, text,
-        and self-describing collection / tuple / dict instantiations. For
-        those kinds render_enum_payload_slot_text decodes or renders directly;
-        other instantiations (e.g. Result / Optional / non-self-describing arrays)
-        or no instance keep the declared slot (`T` renders `<?>`)."""
+        collection / tuple / dict instantiations, an Optional (its slot word
+        is the Option handle or the nil word in every lane, decided by
+        rt_is_none) and a Result (the constant `<result>` label, the word is
+        never read). For those kinds render_enum_payload_slot_text decodes or
+        renders directly; any other kind or no instance keeps the declared
+        slot (`T` renders `<?>`)."""
         if instance.is_none():
             return declared
         val substituted = self.substitute_enum_render_slot_type_params_v1(owner_key, short, declared, instance)
         match substituted.kind:
-            case HirTypeKind.Named(_, _) | HirTypeKind.Float(_) | HirTypeKind.Int(_, _) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Str | HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _) | HirTypeKind.Tuple(_):
+            case HirTypeKind.Named(_, _) | HirTypeKind.Float(_) | HirTypeKind.Int(_, _) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Str | HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _) | HirTypeKind.Tuple(_) | HirTypeKind.Optional(_) | HirTypeKind.Result(_, _):
                 return substituted
             case _: ()
         declared
