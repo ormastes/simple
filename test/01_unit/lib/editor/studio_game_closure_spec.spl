@@ -34,7 +34,7 @@ use std.game.{ObjectId, InputContext, action_frame_from_controller, parse_scene_
 use std.game2d.{GameTest}
 use std.nogc_sync_mut.editor.scene_authoring.{EditorSceneDocument}
 use std.nogc_sync_mut.io.file_ops.{file_read_text, file_atomic_write}
-use std.io_runtime.{file_exists, dir_create_all, dir_list_or_empty, getpid, time_now_unix_micros, env_get_or, cwd, process_run}
+use std.io_runtime.{file_exists, dir_exists, dir_create_all, dir_list_or_empty, getpid, time_now_unix_micros, env_get_or, cwd, process_run}
 use app.game.new.{cmd_new_with_template}
 
 fn wp20_fresh_dir(tag: text) -> text:
@@ -253,15 +253,43 @@ describe "studio starter closure: create, edit, save, play, export":
         expect(o2 + e2).to_contain("GAME-EXPORT-005")
         # oracle: no partial bundle and no staging leftovers in the destination parent
         expect(dir_list_or_empty(parent_bad).len()).to_equal(0)
-        step("Fail after staging started (unreadable nested asset) and keep the previous bundle")
+        step("Restore valid assets, change a.png and re-export to 'dist/' (trailing slash) over the old bundle")
         expect(file_atomic_write("{proj}/data/assets.sdn", "assets:\n  schema_version: 1\n  images: {{}}\n  sounds: {{}}\n  fonts: {{}}\n")).to_equal(true)
-        expect(file_atomic_write("{proj}/asset/sprites/locked.png", "LOCKED")).to_equal(true)
-        val _ = process_run("chmod", ["000", "{proj}/asset/sprites/locked.png"])
-        val (o3, e3, rc3) = process_run("/bin/sh", ["-c", cmd_ok])
-        val _ = process_run("chmod", ["644", "{proj}/asset/sprites/locked.png"])
-        # @capture(exec, after_step): o3, e3, rc3 of the export that fails mid-copy
-        # oracle: a mid-copy failure exits 2, leaves the earlier bundle byte-identical and no staging dir
-        expect(rc3).to_equal(2)
-        expect(file_exists("{out_ok}/asset/sprites/locked.png")).to_equal(false)
-        expect(file_read_text("{out_ok}/asset/sprites/a.png")).to_equal("PNG-A")
+        expect(file_atomic_write("{proj}/asset/sprites/a.png", "PNG-A2")).to_equal(true)
+        val cmd_slash = "cd '{proj}' && SIMPLE_BINARY='{rt}' SIMPLE_LIB='{repo}/src/lib' '{rt}' '{repo}/src/app/game/main.spl' -- export --target desktop --out '{out_ok}/'"
+        val (o3, e3, rc3) = process_run("/bin/sh", ["-c", cmd_slash])
+        # @capture(exec, after_step): o3, e3, rc3 of the trailing-slash re-export
+        # oracle: staging is a sibling, so the swap replaces the bundle and leaves only 'dist'
+        expect(rc3).to_equal(0)
+        expect(file_read_text("{out_ok}/asset/sprites/a.png")).to_equal("PNG-A2")
         expect(dir_list_or_empty(wp20_parent(out_ok)).len()).to_equal(1)
+        step("Refuse to replace a bundle that holds a file its manifest does not list")
+        expect(file_atomic_write("{out_ok}/notes.txt", "user notes")).to_equal(true)
+        val (o4, e4, rc4) = process_run("/bin/sh", ["-c", cmd_ok])
+        # oracle: unknown content in the destination => GAME-EXPORT-006, user file kept
+        expect(rc4).to_equal(2)
+        expect(o4 + e4).to_contain("GAME-EXPORT-006")
+        expect(file_read_text("{out_ok}/notes.txt")).to_equal("user notes")
+        val _ = process_run("rm", ["-f", "{out_ok}/notes.txt"])
+        step("Fail mid-copy on a symlinked asset and keep the previous bundle")
+        val _ = process_run("ln", ["-s", "/etc", "{proj}/asset/sprites/loop"])
+        val (o5, e5, rc5) = process_run("/bin/sh", ["-c", cmd_ok])
+        val _ = process_run("rm", ["-f", "{proj}/asset/sprites/loop"])
+        # @capture(exec, after_step): o5, e5, rc5 of the export that hits a symlink while staging
+        # oracle: symlinks are refused (GAME-EXPORT-007), staging is removed, old bundle byte-identical
+        expect(rc5).to_equal(2)
+        expect(o5 + e5).to_contain("GAME-EXPORT-007")
+        expect(file_read_text("{out_ok}/asset/sprites/a.png")).to_equal("PNG-A2")
+        expect(dir_list_or_empty(wp20_parent(out_ok)).len()).to_equal(1)
+        step("Fail the swap rename (backup slot occupied) and keep the previous bundle")
+        val blocker = wp20_parent(out_ok) + "/.dist.export-old"
+        dir_create_all(blocker)
+        expect(file_atomic_write("{blocker}/keep", "x")).to_equal(true)
+        expect(file_atomic_write("{proj}/asset/sprites/a.png", "PNG-A3")).to_equal(true)
+        val (o6, e6, rc6) = process_run("/bin/sh", ["-c", cmd_ok])
+        # @capture(exec, after_step): o6, e6, rc6 of the export whose rename fails
+        # oracle: rename(2) onto a non-empty dir fails => GAME-EXPORT-008, old bundle intact, no staging left
+        expect(rc6).to_equal(2)
+        expect(o6 + e6).to_contain("GAME-EXPORT-008")
+        expect(file_read_text("{out_ok}/asset/sprites/a.png")).to_equal("PNG-A2")
+        expect(dir_exists(wp20_parent(out_ok) + "/.dist.export-staging")).to_equal(false)
