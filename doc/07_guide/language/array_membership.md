@@ -3,7 +3,9 @@
 The builtin array membership query `values.contains(candidate)` returns a
 Boolean. It is true if at least one element compares equal to the candidate
 under the array element's equality semantics, and false if no element does.
-It does not mutate the array or transfer the candidate's ownership.
+The query does not mutate the array. Candidate ownership for affine or
+move-only element types is a separate type-system contract and is not
+qualified by this membership review.
 
 A missing value is false for an empty array and for an array of any supported
 length. The return contract does not depend on the storage representation,

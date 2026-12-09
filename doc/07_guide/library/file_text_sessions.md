@@ -120,14 +120,15 @@ A descriptor writer must preserve the byte sequence for both packed and
 generic backing. When the existing provider supports a packed span, the
 owner borrows its validated pointer only while the synchronous write is
 in flight. Generic backing is copied with checked allocation and checked
-byte pushes into a verified packed span. Invalid descriptors, invalid
-backing, allocation failure or transport failure must not be reported as
-a successful transfer. No raw address or representation assumption is
+byte pushes into a verified packed span. Out-of-range descriptor numbers, invalid backing, allocation failure or
+a reported nonempty transport failure must not be reported as a successful
+transfer. An empty write-all may succeed as a no-op without invoking an
+OS write; that success is not proof the descriptor is open. No raw address or representation assumption is
 part of the application-level text-session contract.
 
 The [descriptor correction and native receipt](../../08_tracking/bug/native_descriptor_packed_option_write_2026-12-09.md)
-exercised binary bytes including zero and 255 through both descriptor
-operations, packed text append and three-process PureDatabase-backed room
-recovery. The general compiler defect in packed storage returned through
+exercised write-all with bytes 65, 0, 255 and single-write with bytes
+66, 67; the combined readback checked all five. It also exercised packed
+text append and three-process PureDatabase-backed room recovery. The general compiler defect in packed storage returned through
 Option/Result remains separately unqualified; the owner-local correction
 does not establish all engines or all byte-buffer APIs.
