@@ -15,10 +15,8 @@ before `file_atomic_write` runs; an id that is not a bare SDN key returns
 
 ## Still open (not fixed here)
 
-1. **No Studio IDE profile.** `src/app/editor/profile_plan.spl:19-22` knows only
-   `caret` and `editor`; nothing activates scene authoring / play / export as a
-   game-studio workspace. Unblock: a `studio` profile row whose steps reuse
-   `EditorSceneDocument` and `app.game.*` (no second implementation).
+1. **(Fixed 2026-12-10, see "Studio IDE profile" below.)** No Studio IDE
+   profile: `src/app/editor/profile_plan.spl` knew only `caret` and `editor`.
 2. **Edit surface is move-only.** `EditorSceneDocument`
    (`scene_authoring.spl`) offers gizmo move + undo; no add/remove object,
    prefab/sprite/asset assignment or label edit. Unblock: `add_object` /
@@ -72,3 +70,30 @@ before `file_atomic_write` runs; an id that is not a bare SDN key returns
 document: SDN comments, key order inside an object, and unknown keys are
 dropped. Only fields modelled by `SceneObjectDescV1` survive. Unblock for
 lossless save: a span-preserving SDN rewrite that patches only changed values.
+
+## Studio IDE profile (gap 1, fixed 2026-12-10)
+
+- `studio` profile row in `src/app/editor/profile_plan.spl`
+  (`profile_names`, `profile_activation_plan`): steps `language:simple` +
+  `event:onProfile:studio`, never the `event:*` wildcard.
+- Builtin extension `game.studio`
+  (`src/lib/editor/extensions/builtin/game_studio_ext.spl`, registered in
+  `builtin/index.spl`) contributes exactly `game.scene.open`,
+  `game.scene.save`, `game.play_here`, `game.export`, each naming an existing
+  owner (`EditorSceneDocument.open/save/play_here_start`,
+  `app.game.export.cmd_export`). No dispatch handler is attached yet (the
+  owners need an open document/project the host does not hold); the commands
+  are therefore `activatable`, not `bound`.
+- Persistence: `profile_persist` / `profile_restore` store `ide.profile` in
+  the existing `WorkspaceConfig` (`<root>/.simple-editor/workspace.sdn`,
+  `file_atomic_write`). Before this change no profile was persisted at all,
+  and `std.editor.core.workspace` exported nothing, so its load/save were
+  unreachable (red: "private fn `workspace_load` ... is not visible"); it now
+  exports its API. An unknown profile name is refused before any write.
+- Specs: `test/01_unit/app/ide/studio_profile_spec.spl` (6/6 on the seed).
+  Reproducing: "persists the chosen profile and restores it on the next
+  start". Generalization: "editor and caret profiles never expose the studio
+  commands" (sabotage: adding `onProfile:caret` to the manifest turns it red).
+- Still open: gaps 2-6 above (Play-Here 3D dispatch = gap 3); the palette
+  (`editor_all_commands`) lists no extension-contributed commands for any
+  profile, caret included; command handlers for the four studio ids.
