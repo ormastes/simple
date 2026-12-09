@@ -37,7 +37,9 @@ use app.llm_caret.cs_dashboard.{cs_resolve_exe, windows_executable_names,
 use std.common.layout.text_metrics.{text_cell_width}
 use std.common.encoding.utf8.{char_from_codepoint}
 use app.llm_caret.pane_backend.{pane_spawn, pane_kill}
-use std.nogc_async_mut.sosix.host_facade.{sosix_which}
+use app.io.mod.{env_get, env_set, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
 use app.llm_caret.cs_orchestrator_v1.{cs_orchestrator_dispatch_v1}
 
 fn _launched(session: text, specs: [text]) -> CsDashboard:
@@ -488,12 +490,20 @@ describe "cs dashboard - outcomes name only what happened":
         expect(outcome).to_equal("no such agent: nope")
 
     it "reports nothing to reap for a session that owns no containers":
-        if sosix_which("podman") != "":
-            pending("BLOCKED: podman is on PATH, so the outcome depends on a live podman answering")
-            return
+        val prev_path = env_get("PATH") ?? ""
+        val prev_backend = env_get("CS_PANE_BACKEND") ?? ""
+        val prev_store = env_get("SIMPLE_CONTAINER_SESSION_ROOT") ?? ""
+        val empty_bin = secure_temp_dir(get_temp_dir().replace("\\", "/"), "cs-nopod-").unwrap()
+        env_set("PATH", empty_bin)
+        env_set("CS_PANE_BACKEND", "smux")
+        env_set("SIMPLE_CONTAINER_SESSION_ROOT", empty_bin + "/store")
         step("reap a session that never launched anything")
         val d = cs_dashboard_new("cs-dashboard-spec-reap-empty")
         val (_after, outcome) = cs_apply_action(d, "container:reap-session")
+        env_set("PATH", prev_path)
+        env_set("CS_PANE_BACKEND", prev_backend)
+        env_set("SIMPLE_CONTAINER_SESSION_ROOT", prev_store)
+        val _rm = dir_remove_all(empty_bin)
         expect(outcome).to_equal("no containers owned by session cs-dashboard-spec-reap-empty")
 
     it "says restored, not maximized, when /max toggles a maximized pane back":
