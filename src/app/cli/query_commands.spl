@@ -61,11 +61,12 @@ fn query_rename(symbol: text, file: text, line_num: i64, cmd_args: [text]) -> i6
         val trimmed = line.trim()
         if trimmed != "":
             # Parse file:line:content
+            val tlen = trimmed.byte_len()
             var colon1 = -1
             var colon2 = -1
             var ci = 0
-            while ci < trimmed.len():
-                if trimmed.substring(ci, ci + 1) == ":":
+            while ci < tlen:
+                if trimmed.byte_at(ci) == 58:
                     if colon1 == -1:
                         colon1 = ci
                     elif colon2 == -1:
@@ -312,26 +313,27 @@ fn query_call_hierarchy(symbol: text, file: text, cmd_args: [text]) -> i64:
         var bi = fn_start + 1
         while bi < lines.len():
             val bline = lines[bi]
-            if bline.len() == 0:
+            val b_bytes = bline.byte_len()
+            if b_bytes == 0:
                 bi = bi + 1
                 continue
-            val first_ch = bline.substring(0, 1)
-            if first_ch != " " and first_ch != "\t":
+            val first_b = bline.byte_at(0)
+            if first_b != 32 and first_b != 9:
                 break
             # Scan for identifier( patterns
             var ci = 0
-            while ci < bline.len():
-                val ch = bline.substring(ci, ci + 1)
-                val is_alpha = (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or ch == "_"
+            while ci < b_bytes:
+                val b = bline.byte_at(ci)
+                val is_alpha = (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or b == 95
                 if is_alpha:
                     var end_ci = ci + 1
-                    while end_ci < bline.len():
-                        val wc = bline.substring(end_ci, end_ci + 1)
-                        val ww = (wc >= "a" and wc <= "z") or (wc >= "A" and wc <= "Z") or (wc >= "0" and wc <= "9") or wc == "_"
+                    while end_ci < b_bytes:
+                        val wb = bline.byte_at(end_ci)
+                        val ww = (wb >= 97 and wb <= 122) or (wb >= 65 and wb <= 90) or (wb >= 48 and wb <= 57) or wb == 95
                         if not ww:
                             break
                         end_ci = end_ci + 1
-                    if end_ci < bline.len() and bline.substring(end_ci, end_ci + 1) == "(":
+                    if end_ci < b_bytes and bline.byte_at(end_ci) == 40:
                         val call_name = bline.substring(ci, end_ci)
                         var already = false
                         for s in seen_calls:
@@ -342,7 +344,8 @@ fn query_call_hierarchy(symbol: text, file: text, cmd_args: [text]) -> i64:
                             seen_calls.push(call_name)
                     ci = end_ci
                 else:
-                    ci = ci + 1
+                    val cw = if b < 128: 1 elif b < 224: 2 elif b < 240: 3 else: 4
+                    ci = ci + cw
             bi = bi + 1
 
         if seen_calls.len() == 0:
@@ -431,33 +434,40 @@ fn query_semantic_tokens(file: text, cmd_args: [text]) -> i64:
     var li = start_line
     while li <= end_line and li <= lines.len():
         val line = lines[li - 1]
+        val line_bytes = line.byte_len()
         var ci = 0
-        while ci < line.len() and token_count < 500:
-            val ch = line.substring(ci, ci + 1)
+        while ci < line_bytes and token_count < 500:
+            val b = line.byte_at(ci)
 
-            if ch == " " or ch == "\t":
+            if b == 32 or b == 9:
                 ci = ci + 1
                 continue
 
             # Comment
-            if ch == "#":
-                val comment_len = line.len() - ci
+            if b == 35:
+                val comment_len = line_bytes - ci
                 print "{li}:{ci}:{comment_len}:comment"
                 token_count = token_count + 1
                 break
 
             # String literal
-            if ch == "\"":
+            if b == 34:
                 var si = ci + 1
-                while si < line.len():
-                    val sc = line.substring(si, si + 1)
-                    if sc == "\\":
-                        si = si + 2
+                while si < line_bytes:
+                    val sb = line.byte_at(si)
+                    if sb == 92:
+                        if si + 1 < line_bytes:
+                            val nb = line.byte_at(si + 1)
+                            val nw = if nb < 128: 1 elif nb < 224: 2 elif nb < 240: 3 else: 4
+                            si = si + 1 + nw
+                        else:
+                            si = si + 1
                         continue
-                    if sc == "\"":
+                    if sb == 34:
                         si = si + 1
                         break
-                    si = si + 1
+                    val sw = if sb < 128: 1 elif sb < 224: 2 elif sb < 240: 3 else: 4
+                    si = si + sw
                 val str_len = si - ci
                 print "{li}:{ci}:{str_len}:string"
                 token_count = token_count + 1
@@ -465,18 +475,15 @@ fn query_semantic_tokens(file: text, cmd_args: [text]) -> i64:
                 continue
 
             # Number
-            val is_digit = ch >= "0" and ch <= "9"
+            val is_digit = b >= 48 and b <= 57
             if is_digit:
                 var ni = ci + 1
-                while ni < line.len():
-                    val nc = line.substring(ni, ni + 1)
-                    val nd = nc >= "0" and nc <= "9"
-                    if (not nd and nc != "." and nc != "_" and
-                        nc != "x" and nc != "b" and nc != "o" and
-                        nc != "a" and nc != "c" and nc != "d" and
-                        nc != "e" and nc != "f" and nc != "A" and
-                        nc != "B" and nc != "C" and nc != "D" and
-                        nc != "E" and nc != "F"):
+                while ni < line_bytes:
+                    val nb = line.byte_at(ni)
+                    val nd = nb >= 48 and nb <= 57
+                    val is_hex = (nb >= 97 and nb <= 102) or (nb >= 65 and nb <= 70)
+                    if (not nd and not is_hex and nb != 46 and nb != 95 and
+                        nb != 120 and nb != 98 and nb != 111):
                         break
                     ni = ni + 1
                 val num_len = ni - ci
@@ -486,12 +493,12 @@ fn query_semantic_tokens(file: text, cmd_args: [text]) -> i64:
                 continue
 
             # Identifier or keyword
-            val is_alpha = (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or ch == "_"
+            val is_alpha = (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or b == 95
             if is_alpha:
                 var wi = ci + 1
-                while wi < line.len():
-                    val wc = line.substring(wi, wi + 1)
-                    val ww = (wc >= "a" and wc <= "z") or (wc >= "A" and wc <= "Z") or (wc >= "0" and wc <= "9") or wc == "_"
+                while wi < line_bytes:
+                    val wb = line.byte_at(wi)
+                    val ww = (wb >= 97 and wb <= 122) or (wb >= 65 and wb <= 90) or (wb >= 48 and wb <= 57) or wb == 95
                     if not ww:
                         break
                     wi = wi + 1
@@ -505,7 +512,7 @@ fn query_semantic_tokens(file: text, cmd_args: [text]) -> i64:
                 continue
 
             # Operator (multi-char)
-            if ci + 1 < line.len():
+            if ci + 1 < line_bytes and b < 128 and line.byte_at(ci + 1) < 128:
                 val two = line.substring(ci, ci + 2)
                 var is_op = false
                 for op in op_list:
@@ -518,7 +525,8 @@ fn query_semantic_tokens(file: text, cmd_args: [text]) -> i64:
                     ci = ci + 2
                     continue
 
-            ci = ci + 1
+            val cw = if b < 128: 1 elif b < 224: 2 elif b < 240: 3 else: 4
+            ci = ci + cw
 
         li = li + 1
 
@@ -538,25 +546,26 @@ fn query_selection_range(file: text, line_num: i64, col: i64) -> i64:
         return 1
 
     val target_line = lines[line_num - 1]
+    val target_bytes = target_line.byte_len()
     val target_indent = _count_indent(target_line)
 
     # 1. Word at cursor
     var word_start = col - 1
     var word_end = col - 1
-    if col > 0 and col <= target_line.len():
+    if col > 0 and col <= target_bytes:
         for _i in range(0, col):
             if word_start <= 0:
                 break
-            val ch = target_line.substring(word_start - 1, word_start)
-            val iw = (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or (ch >= "0" and ch <= "9") or ch == "_"
+            val b = target_line.byte_at(word_start - 1)
+            val iw = (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 95
             if not iw:
                 break
             word_start = word_start - 1
         for _i in range(0, 200):
-            if word_end >= target_line.len():
+            if word_end >= target_bytes:
                 break
-            val ch = target_line.substring(word_end, word_end + 1)
-            val iw = (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or (ch >= "0" and ch <= "9") or ch == "_"
+            val b = target_line.byte_at(word_end)
+            val iw = (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 95
             if not iw:
                 break
             word_end = word_end + 1
@@ -564,11 +573,11 @@ fn query_selection_range(file: text, line_num: i64, col: i64) -> i64:
 
     # 2. Full line (trimmed content)
     val trim_start = target_indent
-    val trim_end = target_line.len()
+    val trim_end = target_bytes
     print "Range: {line_num}:{trim_start} - {line_num}:{trim_end} (expression)"
 
     # 3. Full line including indent
-    print "Range: {line_num}:0 - {line_num}:{target_line.len()} (line)"
+    print "Range: {line_num}:0 - {line_num}:{target_bytes} (line)"
 
     # 4. Block at same or deeper indent level
     var block_start = line_num
