@@ -1,0 +1,90 @@
+# @tag:in-development
+# Known-RED WP-19 photo-fidelity contract: 16-bit PNG samples and RAW/demosaic are not implemented.
+"""
+## Purpose and audience
+Pins the two WP-19 photo-pipeline capabilities that `std.common.image` does
+not have yet, for the engineers who own the image decoders: 16-bit PNG
+samples must keep their full precision (today the decoder keeps only the high
+byte), and a camera RAW (DNG) container must be routable to a decoder that
+demosaics it (today no RAW decoder exists).
+## Operator workflow
+Run
+`SIMPLE_TIMEOUT_SECONDS=900 ./src/compiler_rust/target/bootstrap/simple run test/01_unit/lib/common/image/photo_pipeline_fidelity_spec.spl`
+from the repo root. The file is tagged in-development: it is expected RED and
+is skipped (but counted) in whole-suite runs; an UNEXPECTED PASS means it is
+ready to be promoted by removing the tag.
+## Compatibility and limitations
+Bug records: doc/08_tracking/bug/png_16bit_sample_precision_lost_2026-12-09.md
+and doc/08_tracking/bug/raw_dng_demosaic_missing_2026-12-09.md.
+## Verification guidance and troubleshooting
+Do not weaken either oracle to make it pass; implement a 16-bit carrier and a
+RAW decoder instead.
+"""
+# @req REQ-WP19-006
+# @manual_section: photo-pipeline-fidelity
+
+use std.spec.step
+use std.spec.{describe, it, expect}
+use std.common.image.png_decode.{decode_png_to_argb}
+use std.common.image.image_decode.{image_decoder_format}
+use std.common.compress.gzip.{gzip_crc32}
+
+fn be32(v: i64) -> [u8]:
+    [((v >> 24) & 255).to_u8(), ((v >> 16) & 255).to_u8(), ((v >> 8) & 255).to_u8(), (v & 255).to_u8()]
+
+fn chunk(kind: [u8], body: [u8]) -> [u8]:
+    var typed: [u8] = []
+    for b in kind: typed.push(b)
+    for b in body: typed.push(b)
+    var out = be32(body.len())
+    for b in typed: out.push(b)
+    for b in be32(gzip_crc32(typed).to_i64()): out.push(b)
+    out
+
+fn adler32(data: [u8]) -> i64:
+    var a: i64 = 1
+    var b: i64 = 0
+    for byte in data:
+        a = (a + byte.to_i64()) % 65521
+        b = (b + a) % 65521
+    (b << 16) | a
+
+fn zlib_stored(raw: [u8]) -> [u8]:
+    val n = raw.len()
+    var out: [u8] = [0x78u8, 0x01u8, 0x01u8, (n & 255).to_u8(), ((n >> 8) & 255).to_u8(),
+        ((n & 255) ^ 255).to_u8(), (((n >> 8) & 255) ^ 255).to_u8()]
+    for b in raw: out.push(b)
+    for b in be32(adler32(raw)): out.push(b)
+    out
+
+fn gray16_png(sample_hi: u8, sample_lo: u8) -> [u8]:
+    """1x1 16-bit grayscale PNG (color type 0, depth 16), filter None."""
+    var out: [u8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    var ihdr = be32(1)
+    for b in be32(1): ihdr.push(b)
+    ihdr.push(16u8)
+    ihdr.push(0u8)
+    ihdr.push(0u8)
+    ihdr.push(0u8)
+    ihdr.push(0u8)
+    for b in chunk([73u8, 72u8, 68u8, 82u8], ihdr): out.push(b)
+    for b in chunk([73u8, 68u8, 65u8, 84u8], zlib_stored([0u8, sample_hi, sample_lo])): out.push(b)
+    for b in chunk([73u8, 69u8, 78u8, 68u8], []): out.push(b)
+    out
+
+describe "photo fidelity beyond 8-bit sRGB":
+    # @manual scenario evidence
+    it "keeps two 16-bit samples that differ only in the low byte distinct":
+        # @req REQ-WP19-006
+        # oracle: ISO/IEC 15948 §7.1 — a 16-bit sample is a 0..65535 value; 0x1200 != 0x12FF must survive decode
+        step("Decode 16-bit gray 0x1200 and 0x12FF")
+        val lo = decode_png_to_argb(gray16_png(0x12u8, 0x00u8)).unwrap()
+        val hi = decode_png_to_argb(gray16_png(0x12u8, 0xFFu8)).unwrap()
+        # @capture(statistics): decoded pixels for the two samples
+        expect(lo.pixels == hi.pixels).to_equal(false)
+
+    it "routes a DNG camera RAW media type to a demosaicing decoder":
+        # @req REQ-WP19-007
+        # oracle: Adobe DNG 1.6 (TIFF/EP based) registered media type image/x-adobe-dng
+        step("Ask the decoder dispatch for image/x-adobe-dng")
+        expect(image_decoder_format("image/x-adobe-dng")).to_equal("dng")

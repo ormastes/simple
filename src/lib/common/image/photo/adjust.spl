@@ -1,0 +1,156 @@
+# Photo adjust — non-destructive edit list over an 8-bit sRGB ARGB buffer.
+#
+# A PhotoDocument holds the ORIGINAL pixels plus an ordered edit list. Edits
+# are applied only by `photo_document_render`, which returns a new buffer;
+# the original is never mutated, every derived document owns its own copy of
+# it, and a document with no edits renders the original bytes exactly.
+# Exposure and white balance operate in linear light (IEC 61966-2-1 sRGB
+# transfer from std.common.color.lab_xyz), clamped to [0, 1] after each edit
+# before re-encoding. Alpha is passed through unchanged.
+#
+# Edit constructors reject non-finite parameters (NaN / +-inf) with an Err
+# rather than letting them render as black; render rejects an unknown edit
+# kind with an Err rather than silently skipping it.
+
+use std.common.math.{math_pow}
+use std.common.color.lab_xyz.{srgb_channel_to_linear, linear_channel_to_srgb}
+
+pub val PHOTO_EDIT_EXPOSURE: text = "exposure"
+pub val PHOTO_EDIT_WHITE_BALANCE: text = "white_balance"
+
+# reason: Non-destructive photo edit record stores exposure EV and linear RGB gain scalars
+@allow(primitive_api)
+pub class PhotoEdit:
+    """One edit. Exposure uses `ev`; white balance uses the three gains."""
+    kind: text
+    ev: f64
+    gain_r: f64
+    gain_g: f64
+    gain_b: f64
+
+# reason: PhotoDocument stores immutable raster dimensions alongside original pixel buffer
+@allow(primitive_api)
+pub class PhotoDocument:
+    original: [u32]
+    width: i32
+    height: i32
+    edits: [PhotoEdit]
+
+fn _photo_copy_pixels(pixels: [u32]) -> [u32]:
+    var copy: [u32] = []
+    for p in pixels:
+        copy.push(p)
+    copy
+
+fn _photo_finite(v: f64) -> bool:
+    # NaN != NaN, and inf - inf is NaN, so both fail this test.
+    v == v and (v - v) == 0.0
+
+# reason: Public photo document constructor takes pixel width/height dimensions
+@allow(primitive_api)
+pub fn photo_document_new(pixels: [u32], width: i32, height: i32) -> PhotoDocument:
+    """Wrap a copy of `pixels` as the original with no edits."""
+    PhotoDocument(original: _photo_copy_pixels(pixels), width: width, height: height, edits: [])
+
+# reason: Public exposure edit constructor takes stop adjustment EV scalar
+@allow(primitive_api)
+pub fn photo_edit_exposure(ev: f64) -> Result<PhotoEdit, text>:
+    """Exposure in stops: linear light is multiplied by 2^ev (+1 EV doubles it)."""
+    if not _photo_finite(ev):
+        return Err("photo exposure: ev must be finite")
+    Ok(PhotoEdit(kind: PHOTO_EDIT_EXPOSURE, ev: ev, gain_r: 1.0, gain_g: 1.0, gain_b: 1.0))
+
+# reason: Public white-balance edit constructor takes linear R/G/B channel gains
+@allow(primitive_api)
+pub fn photo_edit_white_balance(gain_r: f64, gain_g: f64, gain_b: f64) -> Result<PhotoEdit, text>:
+    """Per-channel linear gains; negative gains clamp to 0, results clamp to 1."""
+    if not (_photo_finite(gain_r) and _photo_finite(gain_g) and _photo_finite(gain_b)):
+        return Err("photo white balance: gains must be finite")
+    Ok(PhotoEdit(kind: PHOTO_EDIT_WHITE_BALANCE, ev: 0.0, gain_r: gain_r, gain_g: gain_g, gain_b: gain_b))
+
+fn _photo_with_edits(doc: PhotoDocument, edits: [PhotoEdit]) -> PhotoDocument:
+    PhotoDocument(original: _photo_copy_pixels(doc.original), width: doc.width, height: doc.height, edits: edits)
+
+pub fn photo_document_with_edit(doc: PhotoDocument, edit: PhotoEdit) -> PhotoDocument:
+    """New document with `edit` appended; `doc` is unchanged."""
+    var edits: [PhotoEdit] = []
+    for e in doc.edits:
+        edits.push(e)
+    edits.push(edit)
+    _photo_with_edits(doc, edits)
+
+# reason: Public edit-list removal API takes 0-based edit list index
+@allow(primitive_api)
+pub fn photo_document_without_edit(doc: PhotoDocument, index: i64) -> PhotoDocument:
+    """New document with the edit at `index` removed (out of range: no change)."""
+    var edits: [PhotoEdit] = []
+    var i: i64 = 0
+    for e in doc.edits:
+        if i != index:
+            edits.push(e)
+        i = i + 1
+    _photo_with_edits(doc, edits)
+
+pub fn photo_document_clear_edits(doc: PhotoDocument) -> PhotoDocument:
+    _photo_with_edits(doc, [])
+
+fn _photo_clamp01(v: f64) -> f64:
+    if v < 0.0:
+        return 0.0
+    if v > 1.0:
+        return 1.0
+    v
+
+fn _photo_gain(g: f64) -> f64:
+    if g < 0.0:
+        return 0.0
+    g
+
+fn _photo_linear_table() -> [f64]:
+    var table: [f64] = []
+    var v: i64 = 0
+    while v < 256:
+        table.push(srgb_channel_to_linear(v.to_f64()))
+        v = v + 1
+    table
+
+pub fn photo_document_render(doc: PhotoDocument) -> Result<[u32], text>:
+    """Render the edit list over the original into a NEW buffer."""
+    if doc.edits.len() == 0:
+        return Ok(_photo_copy_pixels(doc.original))
+    # Resolve every edit to per-channel linear multipliers once.
+    var mr: [f64] = []
+    var mg: [f64] = []
+    var mb: [f64] = []
+    for e in doc.edits:
+        if e.kind == PHOTO_EDIT_EXPOSURE:
+            val m = math_pow(2.0, e.ev)
+            mr.push(m)
+            mg.push(m)
+            mb.push(m)
+        else if e.kind == PHOTO_EDIT_WHITE_BALANCE:
+            mr.push(_photo_gain(e.gain_r))
+            mg.push(_photo_gain(e.gain_g))
+            mb.push(_photo_gain(e.gain_b))
+        else:
+            return Err("photo render: unknown edit kind '{e.kind}'")
+    val lin = _photo_linear_table()
+    val n = mr.len()
+    var out: [u32] = []
+    # Apply in order, clamping after each edit so a later edit cannot
+    # resurrect clipped light.
+    for p in doc.original:
+        val pi = p.to_i64()
+        var r = lin[(pi >> 16) & 255]
+        var g = lin[(pi >> 8) & 255]
+        var b = lin[pi & 255]
+        var k: i64 = 0
+        while k < n:
+            r = _photo_clamp01(r * mr[k])
+            g = _photo_clamp01(g * mg[k])
+            b = _photo_clamp01(b * mb[k])
+            k = k + 1
+        val a = (pi >> 24) & 255
+        val packed = (a << 24) | (linear_channel_to_srgb(r) << 16) | (linear_channel_to_srgb(g) << 8) | linear_channel_to_srgb(b)
+        out.push(packed.to_u32())
+    Ok(out)
