@@ -20,14 +20,22 @@ simple_dev_server capabilities --json
 # Inspect an SWA archive (enforces META-SWA/descriptor.sdn & rejects conflicting duplicates)
 simple_dev_server swa-inspect path/to/app.swa
 
+# Inspect a non-web .spk package (service_manifest.sdn / cli_manifest.sdn / composition.sdn)
+simple_dev_server spk-inspect path/to/service.spk
+
 # Managed service lifecycle
 simple_dev_server service list
 simple_dev_server service deploy tracker-edit 1.0.0
 simple_dev_server service inspect tracker-edit
 simple_dev_server service rollback tracker-edit
 
-# Start loopback HTTP host (routes: /health, /v1/capabilities, /app/<mount>/..., /v1/invoke)
+# Start loopback HTTP host (routes: /health, /v1/capabilities, /v1/{projects,rooms,meetings}/..., /app/<mount>/..., /v1/invoke)
 simple_dev_server --serve 127.0.0.1:8780 --max-requests 50
+
+# Bidirectional remote client CLI over HTTP
+simple_dev_server client capabilities --addr=127.0.0.1:8780
+simple_dev_server client issue-create --addr=127.0.0.1:8780 --principal=alice --project=simple --body="Defect title"
+simple_dev_server client issue-view --addr=127.0.0.1:8780 --principal=alice --project=simple --arg=ISSUE-1
 ```
 
 ## Operational Safety Notes

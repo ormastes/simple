@@ -543,6 +543,9 @@ impl Lowerer {
                         .collect();
                     let fn_ty = self.module.types.register(HirType::Function { params, ret: ret_ty });
                     self.declared_function_value_types.insert(f.name.clone(), fn_ty);
+                    if f.return_type.is_none() {
+                        self.unannotated_fn_value_owner.insert(fn_ty, f.name.clone());
+                    }
                 }
                 self.register_generic_identity_param(&symbol, f);
                 if owner.is_none() {
@@ -2966,6 +2969,7 @@ impl Lowerer {
         // placeholders are not authoritative result-type declarations.
         self.method_return_types.retain(|_, ty| *ty != TypeId::ANY);
         self.judge_pending_uninferred_uses()?;
+        self.judge_pending_fn_result_checks()?;
         super::super::lenient_global_diag::record_batch_for_link_diagnostics(&self.lenient_globals);
         ensure_struct_array_types(&mut self.module);
         Ok((self.module, self.method_return_types))
@@ -3238,6 +3242,7 @@ impl Lowerer {
         self.module.imported_function_names = self.imported_function_names.clone();
 
         self.judge_pending_uninferred_uses()?;
+        self.judge_pending_fn_result_checks()?;
 
         // Take warnings before consuming self
         let warnings = std::mem::take(&mut self.memory_warnings);

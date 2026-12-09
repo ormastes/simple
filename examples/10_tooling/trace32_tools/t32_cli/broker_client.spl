@@ -104,13 +104,18 @@ pub fn t32_broker_target(args: [text], session: text, daemon: text) -> Result<te
             return Err("session mismatch: --session {session} vs {pos}")
         val slash = pos.index_of("/").unwrap()
         val qd = pos.substring(0, slash)
-        if session == "" and daemon != "" and daemon != qd:
+        if daemon != "" and daemon != qd:
             return Err("daemon mismatch: --daemon {daemon} vs session {pos}")
         return Ok(pos)
     if session.contains("/"):
+        val sd = session.substring(0, session.index_of("/").unwrap())
+        if daemon != "" and daemon != sd:
+            return Err("daemon mismatch: --daemon {daemon} vs session {session}")
         if pos != "" and not session.ends_with("/" + pos):
             return Err("session mismatch: --session {session} vs {pos}")
         return Ok(session)
+    if session != "" and pos != "" and session != pos:
+        return Err("session mismatch: --session {session} vs {pos}")
     Ok("")
 
 fn fresh_id(tag: text) -> text:
@@ -154,6 +159,19 @@ pub fn t32_after_call(r: BrokerReplyV1, daemon: text, incarnation: i64, lock_hel
                 None, 0, 0, "simple t32 --daemon {daemon} sessions open <host> <port> <name> <arch>")
         _: ()
     owner_lost(daemon, why)
+
+# Post-call for `sessions open`: the launch ack is the only proof the session exists, so a
+# lost ack (deadline miss, owner alive or not) is outcome_unknown, never a bare error.
+pub fn t32_open_after_call(r: BrokerReplyV1, daemon: text, incarnation: i64, lock_held: bool, incarnation_now: i64) -> BrokerReplyV1:
+    if not is_deadline_miss(r):
+        return r
+    var why = "launch ack lost"
+    if not lock_held:
+        why = "{why}; owner of daemon {daemon} (incarnation {incarnation}) died during the request"
+    elif incarnation_now != incarnation:
+        why = "{why}; owner of daemon {daemon} was replaced (incarnation {incarnation} -> {incarnation_now})"
+    broker_reply_v1(r.request_id, BrokerStatusV1.OutcomeUnknown, "{r.reason}; {why}; the session may exist, do not resend",
+        None, 0, 0, "simple t32 --daemon {daemon} sessions list (check for a new session before opening again)")
 
 fn call_checked(cfg: DaemonConfig, req: BrokerRequestV1, daemon: text, inc: i64) -> BrokerReplyV1:
     val r = broker_call(cfg, req, 5000)
@@ -227,7 +245,9 @@ pub fn t32_broker_open(daemon: text, args: [text], core: text) -> (text, i64):
     val wire = debug_wire_v1(rid, daemon, "control", "debug", "launch", "text", payload)
     val req = broker_request_v1(rid, "launch", daemon, "", 0, core, 0, 0, 30000, wire)
     val cfg = broker_config(root, daemon)
-    t32_broker_launch_render(broker_call(cfg, req, 30000))
+    val inc = broker_read_incarnation(cfg)
+    val reply = broker_call(cfg, req, 30000)
+    t32_broker_launch_render(t32_open_after_call(reply, daemon, inc, is_daemon_running(cfg.lock_path), broker_read_incarnation(cfg)))
 
 pub fn t32_broker_open_run(daemon: text, args: [text], core: text) -> i64:
     val shown = t32_broker_open(daemon, args, core)
@@ -235,4 +255,4 @@ pub fn t32_broker_open_run(daemon: text, args: [text], core: text) -> i64:
     shown.1
 
 export t32_pick_op_core, t32_broker_target, t32_broker_op_for, t32_broker_request, t32_broker_render, t32_broker_run, t32_broker_exec
-export t32_owner_gate, t32_after_call, t32_broker_is_open, t32_broker_launch_payload, t32_broker_launch_render, t32_broker_open, t32_broker_open_run
+export t32_owner_gate, t32_after_call, t32_open_after_call, t32_broker_is_open, t32_broker_launch_payload, t32_broker_launch_render, t32_broker_open, t32_broker_open_run
