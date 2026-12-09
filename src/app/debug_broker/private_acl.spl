@@ -2,7 +2,8 @@
 # `private_dir_status_windows` narrows the DACL to the current user alone (icacls) and then
 # READS it back and checks the principals. Every step only narrows the DACL: there is no
 # /reset on the daemon dir, so it is never briefly open to inherited principals. A host where
-# icacls cannot be run or read reports Unverified, never Private; broker_private_dir treats
+# icacls cannot be run or read reports Unverified (Private only via the logged SIMPLE_DEBUG_ACL=skip
+# escape); broker_private_dir treats
 # anything but Private as not private. Principal names are matched in English; a localized
 # host (other names for SYSTEM/Administrators) or an unparseable listing verifies as Failed,
 # i.e. fail closed. icacls is spawned through CreateProcess with an argv array (no shell),
@@ -59,6 +60,30 @@ pub fn acl_listing_is_user_only(listing: text, user: text, path: text) -> bool:
             saw_user = true
     saw_user
 
+# Explicit escape hatch (N4-P2-10): SIMPLE_DEBUG_ACL=skip disables DACL narrowing and
+# verification; every check logs a warning to stderr so the downgrade is never silent.
+val ACL_RECOVERY: text = "recovery: icacls <dir> /reset /T, or set SIMPLE_DEBUG_ACL=skip (logged, spool not private)"
+
+fn private_acl_skip_requested() -> bool:
+    env_get("SIMPLE_DEBUG_ACL") == "skip"
+
+# Principals to /remove after granting `who`. Never removes the user's own ACE (matched by
+# USERNAME or by the exact grant target `who`); if no surviving ACE is recognisably the
+# user (unresolved SID, MicrosoftAccount\..., odd domain spelling), refuses to remove
+# anything: removing would leave a DACL that locks the user out of its own spool.
+@allow(primitive_api)  # parser over raw icacls stdout; host text by nature
+pub fn acl_removal_plan(listing: text, path: text, user: text, who: text) -> Result<[text], text>:
+    var remove: [text] = []
+    var keeps_user = false
+    for principal in acl_principals(listing, path):
+        if is_user(principal, user) or principal.trim().lower() == who.lower():
+            keeps_user = true
+        else:
+            remove.push(principal)
+    if not keeps_user:
+        return Err("granted ACE for {who} not recognisable in the icacls listing; refusing to remove principals (self-lockout)")
+    Ok(remove)
+
 fn win_path(path: text) -> text:
     path.replace("/", "\\")
 
@@ -80,10 +105,10 @@ pub fn private_dir_verify_windows(path: text) -> PrivateDirV1:
     val wp = win_path(path)
     val (out, _err, code) = process_run("icacls", [wp])
     if code != 0:
-        return PrivateDirV1.Unverified("icacls could not read the DACL of {path} (exit {code})")
+        return PrivateDirV1.Unverified("icacls could not read the DACL of {path} (exit {code}); " + ACL_RECOVERY)
     if acl_listing_is_user_only(out, user, wp):
         return PrivateDirV1.Private
-    PrivateDirV1.Failed("DACL of {path} admits principals other than the current user")
+    PrivateDirV1.Failed("DACL of {path} admits principals other than the current user; " + ACL_RECOVERY)
 
 # Verify first; if not already private: in ONE icacls call drop inherited ACEs and grant the
 # current user alone (inherited by children), then /remove every other explicit principal,
@@ -93,6 +118,9 @@ pub fn private_dir_verify_windows(path: text) -> PrivateDirV1:
 pub fn private_dir_status_windows(path: text) -> PrivateDirV1:
     if not is_dir(path):
         return PrivateDirV1.Failed("not a directory: {path}")
+    if private_acl_skip_requested():
+        eprint "warning: SIMPLE_DEBUG_ACL=skip: DACL of {path} NOT narrowed or verified; the debug spool may be readable by other principals"
+        return PrivateDirV1.Private
     # Hot path: an already-private dir costs one read.
     match private_dir_verify_windows(path):
         case PrivateDirV1.Private: return PrivateDirV1.Private
@@ -104,15 +132,17 @@ pub fn private_dir_status_windows(path: text) -> PrivateDirV1:
     val wp = win_path(path)
     val (_o, _e, code) = process_run("icacls", [wp, "/inheritance:r", "/grant:r", who + ":(OI)(CI)F"])
     if code != 0:
-        return PrivateDirV1.Unverified("icacls could not set the DACL of {path} (exit {code})")
+        return PrivateDirV1.Unverified("icacls could not set the DACL of {path} (exit {code}); " + ACL_RECOVERY)
     val (listing, _le, lcode) = process_run("icacls", [wp])
     if lcode != 0:
-        return PrivateDirV1.Unverified("icacls could not read the DACL of {path} (exit {lcode})")
-    for principal in acl_principals(listing, wp):
-        if not is_user(principal, user):
-            val (_ro, _re, rcode) = process_run("icacls", [wp, "/remove", principal])
-            if rcode != 0:
-                return PrivateDirV1.Failed("icacls could not remove {principal} from {path} (exit {rcode})")
+        return PrivateDirV1.Unverified("icacls could not read the DACL of {path} (exit {lcode}); " + ACL_RECOVERY)
+    val plan = match acl_removal_plan(listing, wp, user, who):
+        case Err(e): return PrivateDirV1.Failed("{e} ({path}); recovery: icacls \"{wp}\" /reset /T, or SIMPLE_DEBUG_ACL=skip")
+        case Ok(p): p
+    for principal in plan:
+        val (_ro, _re, rcode) = process_run("icacls", [wp, "/remove", principal])
+        if rcode != 0:
+            return PrivateDirV1.Failed("icacls could not remove {principal} from {path} (exit {rcode})")
     for child in dir_list_or_empty(path):
         val cp = if child.contains("/") or child.contains("\\"): win_path(child) else: wp + "\\" + child
         val (_co, _ce, ccode) = process_run("icacls", [cp, "/reset", "/T", "/C", "/Q"])
