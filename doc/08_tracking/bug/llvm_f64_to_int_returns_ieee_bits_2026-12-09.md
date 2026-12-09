@@ -70,9 +70,37 @@ An i64 carrier of an F64 value is its IEEE bits and is bitcast back to f64
 before the conversion, never converted as an integer. Integer receivers,
 text `to_int` and erased receivers keep their previous paths.
 
+**Parallel fix e9065b77679 (gemini-neon, landed on release while this lane
+was in review).** It added plain `fptosi`/`fptoui` arms to `compile_cast`
+and the method arms, verification-pending. This lane supersedes them on
+rebase: `compile_cast` keeps only the saturating arm (plain `fptosi` is
+poison for NaN/out-of-range), its bare-name, vreg-typed method fallback now
+calls `compile_float_to_int`, and its IR test is kept with the saturating
+intrinsic as the expectation
+(`explicit_float_to_int_casts_emit_saturating_fptosi_and_fptoui`).
+
+**Mixed int/float arithmetic (review fix).** The first cut of this fix
+trusted an i64 carrier of an F64 vreg to be float bits, which exposed a
+producer that broke that: `compile_binop`'s "mixed types" arm
+(`llvm/instructions.rs`) fptosi'd the float side and did INTEGER math, and
+the f64 result slot then bitcast that integer word. `5 * 2.5` gave 10 on base
+and 0 after the first cut (a denormal); `val b = n + 0.5` printed `{b}` as
+`0.0` on base already. MIR emits `BinOp Mul(int, float)` with no cast, as
+Cranelift expects (`coerce_binop_operands` promotes the int side). The LLVM
+arm now does the same for `+ - * / % **` and `< <= > >=`: the integer
+operand becomes a float by its MIR type (sitofp; uitofp for unsigned or
+bool; a bitcast if the MIR type says it already is f32/f64 bits), and the
+op runs in the float arm. `==`/`!=` stay on `rt_native_eq`, because the
+lanes disagree there (see below).
+
+The `emitter.rs` method-arm twin is changed to match, but it is probably
+unexercised: `LlvmEmitter` is only reached through
+`compile_emitter_simd_instruction` and the shared emitter tests, never by the
+native build path the matrix uses.
+
 ## Truth table (aarch64, LLVM native + C bundle)
 
-Fixture `test/fixtures/native/f64_to_int_matrix/main.spl`, 25 rows, 131
+Fixture `test/fixtures/native/f64_to_int_matrix/main.spl`, 33 rows, 157
 cells; `expected.txt` is the interpreter's stdout.
 
 | shape (row) | base LLVM wrong | after |
@@ -88,11 +116,15 @@ cells; `expected.txt` is the interpreter's stdout.
 | user method result `h.get_v()` | 3/4 | 0 |
 | lambda `\y: y as i32` | 0/1 | 0 |
 | dict value `d["a"]` | 2/2 | 0 |
-| **total** | **104/131** | **0/131** |
+| mixed `n + 0.5`, `5 * 2.5`, `n - 0.25`, `n / 2.0`, `2.5 * n` (`{b}`, `.to_int()`, `as i64`) | 1/3, 3/3, 3/3, 1/3, 3/3 | 0 |
+| mixed `-3 * 2.5` (+ `as u8`) | 4/4 | 0 |
+| mixed compare `n < 5.5`, `n > 4.5`, `n >= 5.0`, `2.5 < n` | 1/4 | 0 |
+| mixed f32 `m32 * n` | 3/3 | 0 |
+| **total** | **123/157** | **0/157** |
 
 stdout md5 after: interpreter, Cranelift JIT, Cranelift native and LLVM
-native all `4164c5c44c4eb2e4dbd39691d8961420`; base LLVM
-`3ef4c6b097780e653e455d1b6145b43d`.
+native all `e24a6dbeced1fed7c062f01c99a73ae9`; base LLVM
+`3b6c966d6d8e85ad0655d0cceaacc680`.
 
 ## Tests
 
@@ -104,10 +136,13 @@ native all `4164c5c44c4eb2e4dbd39691d8961420`; base LLVM
 - `casts.rs` `llvm_f64_bits_carrier_cast_reinterprets_before_converting`:
   an i64 carrier of f64 bits casts to the value. Red on base.
 - `casts.rs` `float_to_int_targets_and_owners_are_read_from_mir_names`.
+- `casts.rs` `llvm_mixed_int_float_binop_promotes_before_conversion`: JIT-runs
+  `n + 0.5`, `n * 2.5`, `n - 0.25`, `n / 2.0`, `2.5 - n` -> `f64.to_int` over
+  4 inputs; asserts `sitofp i64`.
 - `compiler/tests/f64_to_int_matrix_engines.rs`: native Cranelift and (with
   `llvm`) native LLVM stdout must equal `expected.txt`.
 - `test/01_unit/bugs/llvm_f64_to_int_value_conversion_spec.spl` (reproducer,
-  3/3) and `llvm_f64_to_int_saturation_spec.spl` (prevention, 1/1), green on
+  4/4, including the mixed int/float rows) and `llvm_f64_to_int_saturation_spec.spl` (prevention, 1/1), green on
   the self-hosted binary and on the seed. The sspec engine probe cannot drive the
   seed's `native-build --backend llvm`, so it pins the interpreter/JIT only;
   the LLVM carriers are the tests above.
@@ -137,3 +172,9 @@ native all `4164c5c44c4eb2e4dbd39691d8961420`; base LLVM
   undefined `to_int_any_opt`. Same before and after.
 - `(-8).to_i32()` on an INT receiver prints 4294967288 (the i32 result is
   zero-extended). Same before and after.
+- Mixed `5 == 5.0` / `5 != 5.5` disagree across lanes (interpreter
+  `false true`, Cranelift `true true`, LLVM `true false`), before and after;
+  left out of the matrix and unchanged here.
+- A float captured by a lambda converts wrongly on Cranelift JIT and native
+  (LLVM is right after this fix):
+  `captured_f64_lambda_to_int_jit_bits_cranelift_value_2026-12-09.md`.

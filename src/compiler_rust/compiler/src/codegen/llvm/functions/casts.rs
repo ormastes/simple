@@ -106,10 +106,13 @@ impl LlvmBackend {
     /// `cvttsd2si` does not).
     ///
     /// `from_type` is the HIR float type (MIR `Cast.from_ty`, or the `f64.`/
-    /// `f32.` owner of a cast method). A float travelling through the i64
-    /// tagged-value ABI is the raw IEEE bits of that float (see
-    /// `coerce_value_to_type`'s f64 <-> i64 bitcast arms), so an integer
-    /// carrier is reinterpreted, never value-converted.
+    /// `f32.` owner of a cast method). An integer carrier of such a value is
+    /// ASSUMED to hold the float's IEEE bits (`coerce_value_to_type`'s
+    /// f64 <-> i64 bitcast arms) and is reinterpreted, not value-converted.
+    /// That holds only when every producer of an F32/F64 vreg yields a float
+    /// or its bits; a producer that leaves an integer VALUE in a float-typed
+    /// vreg makes this read a denormal (mixed int/float binops did, fixed in
+    /// `compile_binop`). Fix such a producer; do not guess here.
     ///
     /// The result is widened back to the runtime integer width (sign-extended
     /// for signed targets, zero-extended for unsigned) so a narrow result
@@ -640,6 +643,67 @@ mod tests {
         for x in [-8.7f64, 8.7, 3.0e9, f64::NAN] {
             assert_eq!(unsafe { f(x.to_bits() as i64) }, x as i32 as i64, "{x}");
         }
+    }
+
+    /// Mixed int/float arithmetic promotes the integer side to float, so the
+    /// following conversion sees the real product. Before, `compile_binop`'s
+    /// mixed arm did integer math (`5 * 2.5` = 10) and the f64 slot bitcast
+    /// that integer into a denormal, so `.to_int()` answered 0.
+    #[cfg(feature = "llvm")]
+    #[test]
+    fn llvm_mixed_int_float_binop_promotes_before_conversion() {
+        use crate::codegen::llvm::LlvmBackend;
+        use crate::hir::BinOp;
+        use crate::mir::{MirFunction, MirInst, MirLocal, LocalKind, Terminator, VReg};
+        use simple_common::target::Target;
+
+        let cases: [(&str, BinOp, f64, bool, fn(i64) -> i64); 5] = [
+            ("mix_add", BinOp::Add, 0.5, false, |n| (n as f64 + 0.5) as i64),
+            ("mix_mul", BinOp::Mul, 2.5, false, |n| (n as f64 * 2.5) as i64),
+            ("mix_sub", BinOp::Sub, 0.25, false, |n| (n as f64 - 0.25) as i64),
+            ("mix_div", BinOp::Div, 2.0, false, |n| (n as f64 / 2.0) as i64),
+            ("mix_rsub", BinOp::Sub, 2.5, true, |n| (2.5 - n as f64) as i64),
+        ];
+        let backend = LlvmBackend::new(Target::host()).unwrap();
+        backend.create_module("mixed_int_float").unwrap();
+        for (name, op, constant, float_left, _) in cases {
+            let mut func = MirFunction::new(name.to_string(), TypeId::I64, simple_parser::ast::Visibility::Public);
+            func.params.push(MirLocal {
+                name: "n".to_string(),
+                ty: TypeId::I64,
+                kind: LocalKind::Parameter,
+                is_ghost: false,
+            });
+            let block = &mut func.blocks[0].instructions;
+            block.push(MirInst::ConstFloat { dest: VReg(1), value: constant });
+            let (left, right) = if float_left { (VReg(1), VReg(0)) } else { (VReg(0), VReg(1)) };
+            block.push(MirInst::BinOp { dest: VReg(2), op, left, right });
+            block.push(MirInst::MethodCallStatic {
+                dest: Some(VReg(3)),
+                receiver: VReg(2),
+                func_name: "f64.to_int".to_string(),
+                args: vec![],
+            });
+            func.blocks[0].terminator = Terminator::Return(Some(VReg(3)));
+            backend.compile_function(&func).unwrap();
+        }
+        let ir = backend.get_ir().unwrap();
+        assert!(ir.contains("sitofp i64"), "the integer operand must be value-converted:\n{ir}");
+        backend.verify().unwrap();
+        let module = backend.take_module().unwrap();
+        let engine = module.create_jit_execution_engine(inkwell::OptimizationLevel::None).unwrap();
+        let mut wrong = Vec::new();
+        for (name, _, _, _, expect) in cases {
+            let addr = engine.get_function_address(name).unwrap();
+            let f: unsafe extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(addr) };
+            for n in [5i64, -3, 0, 7] {
+                let got = unsafe { f(n) };
+                if got != expect(n) {
+                    wrong.push(format!("{name}({n}) = {got}, want {}", expect(n)));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
     }
 
     /// Kept from the parallel fix e9065b77679 (gemini-neon lane): an

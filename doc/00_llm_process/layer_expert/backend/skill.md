@@ -880,3 +880,9 @@ f64 -> i64 ABI bitcast, and `compile_cast` had no float -> int arm at all.
   missing `to_int_any_opt`; `(-8).to_i32()` on an INT receiver prints
   4294967288 (zero-extended i32).
 - Record: `doc/08_tracking/bug/llvm_f64_to_int_returns_ieee_bits_2026-12-09.md`.
+- Follow-up (same lane): `compile_binop`'s mixed int/float arm did integer
+  math (`5 * 2.5` = 10) and left an int word in an f64 slot. It now promotes
+  the int operand (sitofp, uitofp when unsigned/bool, bitcast when MIR types it
+  f32/f64) for `+ - * / % **` and orderings; `==`/`!=` stay on `rt_native_eq`
+  (lanes disagree on `5 == 5.0`). Test:
+  `llvm_mixed_int_float_binop_promotes_before_conversion`.
