@@ -1,9 +1,11 @@
-# GitHub Releases downloader and installer for Simple tools, MCP, & backend plugin archives.
+# GitHub Releases downloader and installer for Simple compiler, tools, MCP, libs, & backend plugin archives.
 #
-# Consumes immutable platform archives published by `platform-wide-tools-rc.yml`
-# (`tools-<version>` / `tools-v<version>`) and compiler/backends releases (`rc-*` / `compiler-v*`):
+# Consumes immutable platform archives published by `platform-wide-rc.yml` and
+# `platform-wide-tools-rc.yml`:
+#   - simple-bootstrap-<version>-<platform>[-debug].spk (+ .sha256)
 #   - simple-tools-<version>-<platform>[-debug].tar.gz (+ .sha256)
 #   - simple-mcp-<version>-<platform>[-debug].tar.gz (+ .sha256)
+#   - simple-libs-<version>-<platform|noarch>.tar.gz (+ .sha256)
 #   - simple-backends-<version>-<platform>.tar.gz (+ .sha256)
 #
 # Uses sanctioned env/process/fs facades only (no local rt_* declarations).
@@ -165,11 +167,15 @@ pub fn validate_tools_platform(platform: text) -> Result<text, text>:
 
 pub fn validate_tools_bundle(bundle: text) -> Result<text, text>:
     val clean = str_to_lower(bundle.trim())
-    if clean == "tools" or clean == "mcp" or clean == "backends":
+    if clean == "tools" or clean == "mcp" or clean == "backends" or clean == "simple" or clean == "libs":
         return Ok(clean)
     if clean == "plugin" or clean == "plugins":
         return Ok("backends")
-    Err("Unsupported bundle '{bundle}'; expected 'tools', 'mcp', 'backends', or 'plugin'")
+    if clean == "compiler":
+        return Ok("simple")
+    if clean == "lib" or clean == "stdlib":
+        return Ok("libs")
+    Err("Unsupported bundle '{bundle}'; expected 'simple', 'tools', 'mcp', 'libs', 'backends', or 'plugin'")
 
 pub fn validate_tools_variant(variant: text) -> Result<text, text>:
     val clean = str_to_lower(variant.trim())
@@ -216,10 +222,14 @@ pub fn expand_requested_tool_names(names: [text]) -> [text]:
 
 pub fn tools_archive_name(bundle: text, version: text, platform: text, variant: text) -> text:
     val clean_bundle = str_to_lower(bundle.trim())
+    val suffix = if variant == "debug": "-debug" else: ""
+    if clean_bundle == "simple" or clean_bundle == "compiler":
+        return "simple-bootstrap-{version}-{platform}{suffix}.spk"
+    if clean_bundle == "libs" or clean_bundle == "lib" or clean_bundle == "stdlib":
+        return "simple-libs-{version}-{platform}.tar.gz"
     if clean_bundle == "backends" or clean_bundle == "plugin" or clean_bundle == "plugins":
         return "simple-backends-{version}-{platform}.tar.gz"
     val prefix = if clean_bundle == "mcp": "simple-mcp" else: "simple-tools"
-    val suffix = if variant == "debug": "-debug" else: ""
     "{prefix}-{version}-{platform}{suffix}.tar.gz"
 
 pub fn tools_github_download_url(repo: text, tag: text, asset_name: text) -> Result<text, text>:
@@ -364,6 +374,30 @@ pub fn default_plugins_install_dir() -> text:
         return data_root + "/simple/plugins"
     ".simple/plugins"
 
+pub fn default_simple_install_dir() -> text:
+    val env_dir = (env_get("SIMPLE_BIN_DIR") ?? "").trim()
+    if env_dir != "":
+        val sep = if detect_os() == "windows": ";" else: ":"
+        val parts = env_dir.split(sep)
+        if parts.len() > 0 and parts[0].trim() != "":
+            return parts[0].trim()
+    val data_root = _host_data_dir()
+    if data_root != "":
+        return data_root + "/simple/bin"
+    ".simple/bin"
+
+pub fn default_libs_install_dir() -> text:
+    val env_dir = (env_get("SIMPLE_LIBS_DIR") ?? "").trim()
+    if env_dir != "":
+        val sep = if detect_os() == "windows": ";" else: ":"
+        val parts = env_dir.split(sep)
+        if parts.len() > 0 and parts[0].trim() != "":
+            return parts[0].trim()
+    val data_root = _host_data_dir()
+    if data_root != "":
+        return data_root + "/simple/libs"
+    ".simple/libs"
+
 pub fn default_tools_cache_dir() -> text:
     val cache_root = _host_cache_dir()
     if cache_root != "":
@@ -461,11 +495,25 @@ pub fn parse_sha256_sidecar(content: text, expected_filename: text) -> Result<te
         return Err("SHA-256 sidecar filename mismatch: expected '{expected_filename}', got '{recorded}'")
     Ok(digest)
 
+fn _parse_certutil_sha256(output: text) -> Result<text, text>:
+    for raw in output.split("\n"):
+        val compact = str_to_lower(raw.trim().replace(" ", "").replace("\r", ""))
+        if sha256_lower_hex_valid(compact):
+            return Ok(compact)
+    Err("Malformed certutil SHA-256 output")
+
 pub fn compute_file_sha256(path: text) -> Result<text, text>:
     if not file_exists(path):
         return Err("Cannot hash missing file: {path}")
     # Fast native OS digest tools handle multi-megabyte tool archives without
-    # interpreter byte-loop overhead; fall back to pure-Simple SHA-256.
+    # pure-Simple byte-loop overhead; fall back to pure-Simple SHA-256.
+    if detect_os() == "windows":
+        val win_path = path.replace("/", "\\")
+        val (out_win, _, code_win) = process_run("certutil", ["-hashfile", win_path, "SHA256"])
+        if code_win == 0:
+            match _parse_certutil_sha256(out_win):
+                case Ok(d): return Ok(d)
+                case Err(_): ()
     val (out1, _, code1) = process_run("sha256sum", [path])
     if code1 == 0:
         match parse_sha256_sidecar(out1, ""):
@@ -513,8 +561,10 @@ fn _basename_of(path: text) -> text:
     norm.substring(slash + 1)
 
 fn _tag_matches_bundle(tag: text, bundle: text) -> bool:
-    if bundle == "backends":
+    if bundle == "backends" or bundle == "simple":
         return is_backends_release_tag(tag)
+    if bundle == "libs":
+        return is_tools_release_tag(tag) or is_backends_release_tag(tag)
     is_tools_release_tag(tag)
 
 pub fn tools_release_entry_channel_v1(entry: GithubToolsReleaseEntry) -> SpmReleaseChannelKindV1:
@@ -598,11 +648,41 @@ pub fn list_github_tools_releases(
         return Err("Failed to query GitHub releases for {clean_repo} via gh and curl: {detail}")
     _parse_github_releases_json(curl_out, norm_bundle, channel_mode)
 
-fn _platform_fallback_candidates(platform: text) -> [text]:
+fn _platform_fallback_candidates_for_bundle(bundle: text, platform: text) -> [text]:
+    var out: [text] = []
     match platform:
-        case "windows-x86_64": ["windows-x86_64", "windows-x86_64-msvc"]
-        case "windows-x86_64-msvc": ["windows-x86_64-msvc", "windows-x86_64"]
-        case _: [platform]
+        case "windows-x86_64":
+            out.push("windows-x86_64")
+            out.push("windows-x86_64-msvc")
+            if bundle == "simple":
+                out.push("x86_64-pc-windows-msvc")
+        case "windows-x86_64-msvc":
+            out.push("windows-x86_64-msvc")
+            if bundle == "simple":
+                out.push("x86_64-pc-windows-msvc")
+            out.push("windows-x86_64")
+        case _:
+            out.push(platform)
+    if bundle == "libs" and not out.contains("noarch"):
+        out.push("noarch")
+    out
+
+pub fn release_matching_host_asset(
+    entry: GithubToolsReleaseEntry,
+    bundle: text,
+    platform: text,
+    variant: text = "release"
+) -> text:
+    val norm_bundle = match validate_tools_bundle(if bundle.trim() == "": "tools" else: bundle):
+        case Ok(b): b
+        case Err(_): "tools"
+    val ver = tools_version_from_tag(entry.tag)
+    val candidates = _platform_fallback_candidates_for_bundle(norm_bundle, platform)
+    for cand_plat in candidates:
+        val cand_asset = tools_archive_name(norm_bundle, ver, cand_plat, variant)
+        if entry.assets.contains(cand_asset):
+            return cand_asset
+    ""
 
 pub fn select_tools_release_from_entries(
     entries: [GithubToolsReleaseEntry],
@@ -615,7 +695,7 @@ pub fn select_tools_release_from_entries(
 ) -> Result<(text, text, text), text>:
     val norm_bundle = validate_tools_bundle(if bundle.trim() == "": "tools" else: bundle)?
     val sorted = _sort_releases_newest_first(entries)
-    val candidates = _platform_fallback_candidates(platform)
+    val candidates = _platform_fallback_candidates_for_bundle(norm_bundle, platform)
     val allow_pre = channel_mode == SpmPrereleaseModeV1.Allow
     if requested_tag.trim() != "":
         val tag = validate_gh_tools_tag(requested_tag)?
@@ -733,6 +813,39 @@ fn _dir_has_shared_library(dir_path: text) -> bool:
         if _is_shared_library_name(name):
             return true
     false
+
+fn _find_extracted_libs_root(stage_root: text) -> Result<text, text>:
+    if dir_is_real_no_follow(stage_root + "/src/lib") or dir_is_real_no_follow(stage_root + "/lib") or file_exists(stage_root + "/lib-manifest.sdn"):
+        return Ok(stage_root)
+    val entries = dir_list(stage_root)
+    for name in entries:
+        val sub = stage_root + "/" + name
+        if dir_is_real_no_follow(sub + "/src/lib") or dir_is_real_no_follow(sub + "/lib") or file_exists(sub + "/lib-manifest.sdn"):
+            return Ok(sub)
+    Err("Extracted libs archive does not contain src/lib/, lib/, or lib-manifest.sdn")
+
+fn _copy_regular_tree_recursive(src_dir: text, dst_dir: text, rel_prefix: text, installed: [InstalledToolEntry]) -> Result<[InstalledToolEntry], text>:
+    if not dir_is_real_no_follow(dst_dir):
+        if not dir_create_all(dst_dir) or not dir_is_real_no_follow(dst_dir):
+            return Err("Cannot create library destination directory: {dst_dir}")
+    var out = installed
+    for entry_name in dir_list(src_dir):
+        if entry_name == "." or entry_name == ".." or entry_name.starts_with("."):
+            continue
+        val src_path = src_dir + "/" + entry_name
+        val dst_path = dst_dir + "/" + entry_name
+        val rel_name = if rel_prefix == "": entry_name else: rel_prefix + "/" + entry_name
+        if dir_is_real_no_follow(src_path):
+            out = _copy_regular_tree_recursive(src_path, dst_path, rel_name, out)?
+        elif file_is_regular_no_follow(src_path):
+            if not file_copy(src_path, dst_path):
+                return Err("Failed copying library file '{rel_name}' into '{dst_dir}'")
+            # Record top-level manifest/module summary without per-file sha256 overhead on thousands of .spl files
+            if out.len() < 64:
+                out.push(InstalledToolEntry(name: rel_name, path: dst_path, sha256: ""))
+        else:
+            return Err("Refusing non-regular entry in libs archive: '{rel_name}'")
+    Ok(out)
 
 fn _find_extracted_backends_dir(stage_root: text) -> Result<text, text>:
     if _dir_has_shared_library(stage_root + "/lib"):
@@ -857,6 +970,10 @@ pub fn download_and_install_github_tools(req: ToolsInstallRequest) -> Result<Too
         req.install_dir.trim()
     elif bundle == "backends":
         default_plugins_install_dir()
+    elif bundle == "simple":
+        default_simple_install_dir()
+    elif bundle == "libs":
+        default_libs_install_dir()
     else:
         default_tools_install_dir()
     val cache_dir = if req.cache_dir.trim() == "": default_tools_cache_dir() else: req.cache_dir.trim()
@@ -971,7 +1088,9 @@ pub fn download_and_install_github_tools(req: ToolsInstallRequest) -> Result<Too
         return Err("SHA-256 verification failed for '{asset_name}': expected {expected_sha}, got {actual_sha}")
 
     val tar_cmd = tools_tar_command()
-    val (list_out, list_err, list_code) = process_run_bounded(tar_cmd, ["-tzf", archive_path], 30000, 1048576)
+    val list_timeout_ms: i64 = if bundle == "simple" or bundle == "libs": 120000 else: 30000
+    val list_max_bytes: i64 = if bundle == "simple" or bundle == "libs": 16777216 else: 1048576
+    val (list_out, list_err, list_code) = process_run_bounded(tar_cmd, ["-tzf", archive_path], list_timeout_ms, list_max_bytes)
     if list_code != 0:
         val detail = if list_err.trim() != "": list_err.trim() else: "exit {list_code}"
         return Err("Failed listing tools archive '{asset_name}': {detail}")
@@ -988,6 +1107,106 @@ pub fn download_and_install_github_tools(req: ToolsInstallRequest) -> Result<Too
         val detail = if extract_err.trim() != "": extract_err.trim() else: "exit {extract_code}"
         return Err("Failed extracting tools archive '{asset_name}': {detail}")
 
+    var installed: [InstalledToolEntry] = []
+    var matched_names: [text] = []
+
+    if bundle == "libs":
+        val libs_root = match _find_extracted_libs_root(stage_dir):
+            case Ok(d): d
+            case Err(reason):
+                dir_remove_all(stage_dir)
+                return Err(reason)
+        val manifest_src = libs_root + "/lib-manifest.sdn"
+        if file_exists(manifest_src) and file_is_regular_no_follow(manifest_src):
+            val staged_manifest = match _install_single_staged_entry(manifest_src, "lib-manifest.sdn", install_dir, false):
+                case Ok(item): item
+                case Err(reason):
+                    dir_remove_all(stage_dir)
+                    return Err(reason)
+            installed.push(staged_manifest)
+        val static_lib_src = libs_root + "/lib"
+        if dir_is_real_no_follow(static_lib_src):
+            val lib_dst = install_dir + "/lib"
+            for entry_name in dir_list(static_lib_src):
+                if entry_name.ends_with(".sha256") or entry_name == "STATUS" or entry_name.starts_with("."):
+                    continue
+                if not _is_static_library_name(entry_name):
+                    continue
+                if clean_tools.len() > 0 and not _matches_requested_tool(entry_name, clean_tools, is_win_target, "tools"):
+                    continue
+                if not dir_is_real_no_follow(lib_dst):
+                    if not dir_create_all(lib_dst) or not dir_is_real_no_follow(lib_dst):
+                        dir_remove_all(stage_dir)
+                        return Err("Cannot create libs static archive directory: {lib_dst}")
+                val staged_lib = match _install_single_staged_entry(static_lib_src + "/" + entry_name, entry_name, lib_dst, false):
+                    case Ok(item): item
+                    case Err(reason):
+                        dir_remove_all(stage_dir)
+                        return Err(reason)
+                installed.push(staged_lib)
+                val stem = _tool_entry_stem(entry_name, "tools", is_win_target)
+                matched_names.push(entry_name)
+                matched_names.push(stem)
+        val src_lib_dir = libs_root + "/src/lib"
+        if dir_is_real_no_follow(src_lib_dir):
+            val src_lib_dst = install_dir + "/src/lib"
+            if clean_tools.len() == 0:
+                installed = match _copy_regular_tree_recursive(src_lib_dir, src_lib_dst, "src/lib", installed):
+                    case Ok(items): items
+                    case Err(reason):
+                        dir_remove_all(stage_dir)
+                        return Err(reason)
+            else:
+                for ns in dir_list(src_lib_dir):
+                    if ns == "." or ns == ".." or ns.starts_with("."):
+                        continue
+                    if not clean_tools.contains(ns):
+                        continue
+                    val ns_src = src_lib_dir + "/" + ns
+                    val ns_dst = src_lib_dst + "/" + ns
+                    if dir_is_real_no_follow(ns_src):
+                        installed = match _copy_regular_tree_recursive(ns_src, ns_dst, "src/lib/" + ns, installed):
+                            case Ok(items): items
+                            case Err(reason):
+                                dir_remove_all(stage_dir)
+                                return Err(reason)
+                        matched_names.push(ns)
+                    elif file_is_regular_no_follow(ns_src):
+                        if not dir_is_real_no_follow(src_lib_dst):
+                            dir_create_all(src_lib_dst)
+                        val staged_mod = match _install_single_staged_entry(ns_src, ns, src_lib_dst, false):
+                            case Ok(item): item
+                            case Err(reason):
+                                dir_remove_all(stage_dir)
+                                return Err(reason)
+                        installed.push(staged_mod)
+                        matched_names.push(ns)
+        dir_remove_all(stage_dir)
+        for req_name in clean_tools:
+            if not matched_names.contains(req_name):
+                return Err("Requested library '{req_name}' is not in release archive '{asset_name}'")
+        if installed.len() == 0:
+            return Err("No library files found in archive '{asset_name}'")
+        var lib_result = ToolsInstallResult(
+            status: "installed",
+            repo: repo,
+            tag: resolved_tag,
+            version: resolved_ver,
+            bundle: bundle,
+            platform: platform,
+            variant: variant,
+            asset_name: asset_name,
+            archive_url: archive_url,
+            archive_sha256: actual_sha,
+            install_dir: install_dir,
+            receipt_path: "",
+            installed: installed,
+            dry_run: false
+        )
+        val lib_receipt_path = _write_tools_install_receipt(lib_result)?
+        lib_result.receipt_path = lib_receipt_path
+        return Ok(lib_result)
+
     val bin_dir_res = if bundle == "backends":
         _find_extracted_backends_dir(stage_dir)
     else:
@@ -999,16 +1218,16 @@ pub fn download_and_install_github_tools(req: ToolsInstallRequest) -> Result<Too
             return Err(reason)
 
     val bin_entries = dir_list(bin_dir)
-    var installed: [InstalledToolEntry] = []
-    var matched_names: [text] = []
     for entry_name in bin_entries:
-        if entry_name.ends_with(".sha256") or entry_name == "STATUS" or entry_name.starts_with("."):
+        if entry_name.ends_with(".sha256") or entry_name == "STATUS" or entry_name == "ESSENTIALS" or entry_name.starts_with("."):
             continue
         if bundle == "backends" and not _is_shared_library_name(entry_name):
             continue
         if not _matches_requested_tool(entry_name, clean_tools, is_win_target, bundle):
             continue
         val src_path = bin_dir + "/" + entry_name
+        if not file_is_regular_no_follow(src_path):
+            continue
         val staged_entry = match _install_single_staged_entry(src_path, entry_name, install_dir, true):
             case Ok(item): item
             case Err(reason):
@@ -1018,6 +1237,31 @@ pub fn download_and_install_github_tools(req: ToolsInstallRequest) -> Result<Too
         val stem = _tool_entry_stem(entry_name, bundle, is_win_target)
         matched_names.push(entry_name)
         matched_names.push(stem)
+
+    if bundle == "simple":
+        val spk_lib_dir = _find_extracted_lib_dir(stage_dir)
+        if spk_lib_dir != "":
+            val spk_backends_dir = spk_lib_dir + "/backends"
+            val lib_src = if dir_is_real_no_follow(spk_backends_dir): spk_backends_dir else: spk_lib_dir
+            val lib_install_dir = _resolve_lib_install_dir(install_dir)
+            for entry_name in dir_list(lib_src):
+                if entry_name.ends_with(".sha256") or entry_name == "STATUS" or entry_name.starts_with("."):
+                    continue
+                if not _is_shared_library_name(entry_name) and not _is_static_library_name(entry_name):
+                    continue
+                if not dir_is_real_no_follow(lib_install_dir):
+                    if not dir_create_all(lib_install_dir) or not dir_is_real_no_follow(lib_install_dir):
+                        dir_remove_all(stage_dir)
+                        return Err("Cannot create simple lib directory: {lib_install_dir}")
+                val src_path = lib_src + "/" + entry_name
+                if not file_is_regular_no_follow(src_path):
+                    continue
+                val staged_lib = match _install_single_staged_entry(src_path, entry_name, lib_install_dir, false):
+                    case Ok(item): item
+                    case Err(reason):
+                        dir_remove_all(stage_dir)
+                        return Err(reason)
+                installed.push(staged_lib)
 
     if bundle == "tools":
         val lib_dir = _find_extracted_lib_dir(stage_dir)

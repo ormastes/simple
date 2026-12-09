@@ -21,7 +21,7 @@ verify SHA-256 via host_sha256_file, and extract binaries safely into --dest.
 Options:
   --platform <name>      Target platform or 'auto' (default: auto)
   --tag <tag>            Exact GitHub release tag (default: newest matching release)
-  --bundle <kind>        tools (default) | mcp | backends
+  --bundle <kind>        tools (default) | mcp | backends | simple | libs
   --include-mcp          Also download and extract simple-mcp-* (with --bundle tools)
   --dest <dir>           Destination directory for extracted binaries (default: bin/)
   --repo <owner/repo>    GitHub repository slug (optional)
@@ -195,7 +195,7 @@ safe_extract_bundle() {
   mkdir -p "$_seb_dest"
   _seb_copied=0
   case "$_seb_kind" in
-    tools|mcp)
+    tools|mcp|simple)
       _seb_src_bin="$_seb_root/bin"
       if [ ! -d "$_seb_src_bin" ]; then
         rm -rf "$_seb_tmp"
@@ -206,7 +206,7 @@ safe_extract_bundle() {
         [ -f "$_seb_f" ] && [ ! -L "$_seb_f" ] || continue
         _seb_base=$(basename -- "$_seb_f")
         case "$_seb_base" in
-          STATUS|*.sha256) continue ;;
+          STATUS|ESSENTIALS|*.sha256) continue ;;
         esac
         cp "$_seb_f" "$_seb_dest/$_seb_base"
         chmod +x "$_seb_dest/$_seb_base" 2>/dev/null || true
@@ -227,6 +227,29 @@ safe_extract_bundle() {
           cp "$_seb_f" "$_seb_lib_dest/$_seb_base"
           _seb_copied=$((_seb_copied + 1))
         done
+      fi
+      ;;
+    libs)
+      if [ -f "$_seb_root/lib-manifest.sdn" ] && [ ! -L "$_seb_root/lib-manifest.sdn" ]; then
+        cp "$_seb_root/lib-manifest.sdn" "$_seb_dest/lib-manifest.sdn"
+        _seb_copied=$((_seb_copied + 1))
+      fi
+      if [ -d "$_seb_root/lib" ]; then
+        mkdir -p "$_seb_dest/lib"
+        for _seb_f in "$_seb_root/lib"/*; do
+          [ -f "$_seb_f" ] && [ ! -L "$_seb_f" ] || continue
+          _seb_base=$(basename -- "$_seb_f")
+          case "$_seb_base" in
+            STATUS|*.sha256) continue ;;
+          esac
+          cp "$_seb_f" "$_seb_dest/lib/$_seb_base"
+          _seb_copied=$((_seb_copied + 1))
+        done
+      fi
+      if [ -d "$_seb_root/src/lib" ]; then
+        mkdir -p "$_seb_dest/src/lib"
+        cp -R "$_seb_root/src/lib/." "$_seb_dest/src/lib/"
+        _seb_copied=$((_seb_copied + 1))
       fi
       ;;
     backends)
@@ -310,8 +333,11 @@ list_matching_tags() {
     _lmt_raw=$(gh release list --limit 100 --json tagName --jq '.[].tagName')
   fi
   case "$_lmt_bundle" in
-    backends)
+    backends|simple)
       _lmt_re='^(rc-[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+(\.[0-9]+)?|compiler-v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+(\.[0-9]+)?)?)$'
+      ;;
+    libs)
+      _lmt_re='^(tools-[0-9]+\.[0-9]+\.[0-9]+-rc\.[1-9][0-9]*(\.[1-9][0-9]*)?|tools-v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?(\.[1-9][0-9]*)?|rc-[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+(\.[0-9]+)?|compiler-v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+(\.[0-9]+)?)?)$'
       ;;
     *)
       _lmt_re='^(tools-[0-9]+\.[0-9]+\.[0-9]+-rc\.[1-9][0-9]*(\.[1-9][0-9]*)?|tools-v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?(\.[1-9][0-9]*)?)$'
@@ -356,7 +382,23 @@ find_release_asset() {
   else
     _fra_assets=$(gh release view "$_fra_tag" --json assets --jq '.assets[].name')
   fi
-  for _fra_cand in $(platform_asset_candidates "$_fra_plat"); do
+  if [ "$_fra_prefix" = "simple-simple" ]; then
+    for _fra_cand in $(platform_asset_candidates "$_fra_plat") x86_64-pc-windows-msvc; do
+      [ "$_fra_cand" = "x86_64-pc-windows-msvc" ] && case "$_fra_plat" in windows-*) ;; *) continue ;; esac
+      _fra_spk=$(printf '%s\n' "$_fra_assets" | grep -E "^simple-bootstrap-.*-${_fra_cand}\\.spk\$" | head -n 1 || true)
+      if [ -n "$_fra_spk" ]; then
+        printf '%s\n' "$_fra_spk"
+        return 0
+      fi
+    done
+    printf '%s\n' ""
+    return 0
+  fi
+  _fra_cands=$(platform_asset_candidates "$_fra_plat")
+  if [ "$_fra_prefix" = "simple-libs" ]; then
+    _fra_cands=$(printf '%s\nnoarch\n' "$_fra_cands")
+  fi
+  for _fra_cand in $_fra_cands; do
     _fra_rel=$(printf '%s\n' "$_fra_assets" | grep -E "^${_fra_prefix}-.*-${_fra_cand}\\.tar\\.gz\$" | head -n 1 || true)
     if [ -n "$_fra_rel" ]; then
       printf '%s\n' "$_fra_rel"
@@ -518,8 +560,8 @@ done
 [ "$DO_SELFTEST" -eq 1 ] && run_selftest
 
 case "$BUNDLE" in
-  tools|mcp|backends) ;;
-  *) echo "fetch-gh-tools-rc: unsupported --bundle '$BUNDLE' (expected tools|mcp|backends)" >&2; exit 2 ;;
+  tools|mcp|backends|simple|libs) ;;
+  *) echo "fetch-gh-tools-rc: unsupported --bundle '$BUNDLE' (expected simple|tools|mcp|libs|backends)" >&2; exit 2 ;;
 esac
 
 if [ "$PLATFORM" = "auto" ]; then
