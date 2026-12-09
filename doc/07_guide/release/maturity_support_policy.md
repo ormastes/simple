@@ -20,25 +20,32 @@ self-hosted binary, a native build, or any other platform.
 
 ## The claims file
 
-`config/release/maturity_claims.sdn` lists every product family against every
-platform in `config/ci_platform_tiers.sdn`. A platform nobody has evidence for
-is written as `unknown` — it is published as unknown, never dropped and never
-shown as a successful placeholder.
+`config/release/maturity_claims.sdn` names the required product families
+(`required_products`) and lists each against every platform in
+`config/ci_platform_tiers.sdn` (`maturity_claims`). A platform nobody has
+evidence for is written as `unknown`: it is published as unknown, never
+dropped and never shown as a successful placeholder.
 
 ## The gate
 
 ```bash
-sh scripts/check/check-maturity-claims.shs            # scan the claims file
-sh scripts/check/check-maturity-claims.shs --selftest # 10 fixtures
+sh scripts/check/check-maturity-claims.shs              # judge HEAD
+sh scripts/check/check-maturity-claims.shs --rev <sha>  # judge another commit
+sh scripts/check/check-maturity-claims.shs --selftest   # 21 fixtures
 ```
 
-Fail-closed, last stdout line is the verdict: `PASS` exit 0 / `FAIL` exit 1 /
-`ERROR — nothing was checked` exit 2. It FAILs on: an omitted platform, an
-unlisted platform, a level outside `D0..D6|unknown`, a duplicate
-(product, platform, backend), a claim >= D3 without an existing receipt, a D6
-without an existing competitive receipt, or any receipt path that does not
-exist. The selftest runs before every scan and is fatal. Wired as the advisory
-local-tier row `local-maturity-claims` in `config/check/must_check_gates.sdn`.
+It judges **committed content** (`git ls-tree` / `git show` of the rev), so a
+sparse checkout gets the same verdict as a full clone; commit a receipt before
+citing it. Fail-closed, last stdout line is the verdict: `PASS` exit 0 /
+`FAIL` exit 1 / `ERROR — nothing was checked` exit 2. It FAILs on: a missing
+required product or an unlisted one, an omitted or unlisted platform, a level
+outside `D0..D6|unknown`, a duplicate (product, platform, backend), a claim
+>= D3 without a receipt, a D6 without a competitive receipt, a receipt that is
+not a regular file in the commit or is not a plain relative path
+(`[A-Za-z0-9._/-]`, no absolute, empty, `.` or `..` component), and CRLF
+lines. Receipt text never reaches a shell. The selftest runs before every scan
+and is fatal. Wired as the advisory local-tier row `local-maturity-claims` in
+`config/check/must_check_gates.sdn`.
 
 ## Raising a grade
 
