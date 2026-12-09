@@ -1,0 +1,67 @@
+# Musical tempo map: MIDI tick -> audio sample index, exact integer rationals.
+#
+# A segment at `bpm` beats per minute with `ppq` ticks per quarter note lasts
+# sample_rate * 60 / (bpm * ppq) samples per tick. Each segment's length is
+# added as an exact reduced fraction; only the final position is floored, so
+# there is no drift over any duration (no floating-point accumulation).
+#
+# Invalid input returns -1: ppq, sample_rate or a bpm <= 0, a negative tick,
+# an empty change list, a first change not at tick 0, or changes not strictly
+# ascending by tick.
+
+pub struct TempoChange:
+    at_tick: i64
+    bpm: i64
+
+fn _gcd(a: i64, b: i64) -> i64:
+    var x = if a < 0: -a else: a
+    var y = if b < 0: -b else: b
+    while y != 0:
+        val t = x % y
+        x = y
+        y = t
+    x
+
+fn _valid(changes: [TempoChange], ppq: i64, sample_rate: i64, tick: i64) -> bool:
+    if ppq <= 0 or sample_rate <= 0 or tick < 0 or changes.len() == 0:
+        return false
+    if changes[0].at_tick != 0:
+        return false
+    var i = 0
+    while i < changes.len():
+        if changes[i].bpm <= 0:
+            return false
+        if i > 0 and changes[i].at_tick <= changes[i - 1].at_tick:
+            return false
+        i = i + 1
+    true
+
+# reason: integer tick/sample positions are the exact rational tempo contract
+@allow(primitive_api)
+pub fn tempo_tick_to_sample(changes: [TempoChange], ppq: i64, sample_rate: i64, tick: i64) -> i64:
+    """First audio sample at or before `tick`: floor of the exact rational sum of segment lengths."""
+    if not _valid(changes, ppq, sample_rate, tick):
+        return -1
+    # Exact position acc_num / acc_den in samples, kept reduced.
+    var acc_num = 0
+    var acc_den = 1
+    var i = 0
+    while i < changes.len() and changes[i].at_tick <= tick:
+        val seg_start = changes[i].at_tick
+        var seg_end = tick
+        if i + 1 < changes.len() and changes[i + 1].at_tick < tick:
+            seg_end = changes[i + 1].at_tick
+        # oracle: samples = ticks * sample_rate * 60 / (bpm * ppq)
+        val seg_num = (seg_end - seg_start) * sample_rate * 60
+        val seg_den = changes[i].bpm * ppq
+        val g0 = _gcd(seg_num, seg_den)
+        val sn = seg_num / g0
+        val sd = seg_den / g0
+        val g1 = _gcd(acc_den, sd)
+        val lcm = (acc_den / g1) * sd
+        val num = acc_num * (lcm / acc_den) + sn * (lcm / sd)
+        val g2 = _gcd(num, lcm)
+        acc_num = if g2 == 0: 0 else: num / g2
+        acc_den = if g2 == 0: 1 else: lcm / g2
+        i = i + 1
+    acc_num / acc_den
