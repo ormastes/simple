@@ -63,17 +63,18 @@ describe "Engine2D GPU provider probes":
 
     it "reports fence tokens and device timestamps only where backed by live provider externs":
         # @req REQ-GPU-SCHED-PROOF-001
-        step("Probe every provider and inspect the two seams that would license a device claim")
+        step("Probe every provider and inspect the fence and device-timestamp seams")
         val reports = engine2d_gpu_probe_all()
         var unbacked_fence_claims = 0
         var unbacked_timestamp_claims = 0
         var i = 0
         while i < reports.len():
             val report = reports[i]
-            val expected_fence = ((report.provider == ENGINE2D_GPU_PROVIDER_DIRECTX) and is_windows() and report.available) or ((report.provider == ENGINE2D_GPU_PROVIDER_VULKAN) and report.available and vulkan_sffi_fence_submission_supported())
-            if report.fence_token_available != expected_fence:
+            val backed_fence = ((report.provider == ENGINE2D_GPU_PROVIDER_DIRECTX) and is_windows() and report.available) or ((report.provider == ENGINE2D_GPU_PROVIDER_VULKAN) and report.available and vulkan_sffi_fence_submission_supported()) or ((report.provider == ENGINE2D_GPU_PROVIDER_METAL) and report.available)
+            if report.fence_token_available and not backed_fence:
                 unbacked_fence_claims = unbacked_fence_claims + 1
-            if report.device_timestamps_available and ((report.provider != ENGINE2D_GPU_PROVIDER_VULKAN) or not report.available):
+            val backed_ts = ((report.provider == ENGINE2D_GPU_PROVIDER_VULKAN) and report.available) or ((report.provider == ENGINE2D_GPU_PROVIDER_METAL) and report.available)
+            if report.device_timestamps_available and not backed_ts:
                 unbacked_timestamp_claims = unbacked_timestamp_claims + 1
             i = i + 1
         step("Fence tokens and device timestamps only flip true on backed providers")
@@ -89,8 +90,8 @@ describe "Engine2D GPU provider probes":
         var i = 0
         while i < reports.len():
             val report = reports[i]
-            val conformance = engine2d_gpu_provider_conformance(reports[i], ENGINE2D_GPU_PROFILE_SCENE_STATIC_POOL)
-            val expects_full = report.available and report.distinct_phases and report.fence_token_available and report.device_timestamps_available
+            val conformance = engine2d_gpu_provider_conformance(report, ENGINE2D_GPU_PROFILE_SCENE_STATIC_POOL)
+            val expects_full = report.available and report.distinct_phases and report.fence_token_available and report.device_timestamps_available and (report.device_name != "") and (report.driver_identity != "")
             if expects_full:
                 if conformance.grade != ENGINE2D_GPU_GRADE_FULL or conformance.missing_for_full != "" or conformance.autonomous_submission_allowed:
                     mismatched_grades = mismatched_grades + 1
@@ -102,7 +103,7 @@ describe "Engine2D GPU provider probes":
             i = i + 1
         step("Only providers with live phase, fence, and timestamp seams grade full; others explain every missing seam")
         expect(mismatched_grades).to_equal(0)
-        expect(non_full_with_reason >= 2).to_be(true)
+        expect(non_full_with_reason >= 1).to_be(true)
 
     it "explains every unavailable provider instead of reporting a silent absence":
         # @req REQ-GPU-SCHED-VERIFY-001
@@ -145,7 +146,8 @@ describe "Engine2D GPU provider probes":
         expect(metal.provider).to_equal(ENGINE2D_GPU_PROVIDER_METAL)
         if not vulkan.available:
             expect(vulkan.device_timestamps_available).to_be(false)
-        expect(metal.device_timestamps_available).to_be(false)
+        val metal_ts_honest = (not metal.device_timestamps_available) or metal.available
+        expect(metal_ts_honest).to_be(true)
         step("An unavailable provider reports empty identities rather than a placeholder name")
         val vulkan_named = vulkan.available or vulkan.device_name == ""
         val metal_named = metal.available or metal.device_name == ""

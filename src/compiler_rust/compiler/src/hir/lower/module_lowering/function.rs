@@ -1864,6 +1864,21 @@ impl Lowerer {
         if let Some(verdict) = self.unannotated_return_fns.get_mut(&func_name) {
             *verdict = Some(return_type != TypeId::VOID && !Self::body_ends_in_unit(&body));
         }
+        if declared_return_type.is_none() {
+            // Keyed by the emitted symbol (`K.h` for a method); the bare name
+            // only for a free, non-flatten-owned function, which is what
+            // `declared_function_value_types` keys. A same-named method must
+            // not replace a free function's result.
+            let result = Self::unannotated_body_result(&body);
+            let emitted = match owner_type {
+                Some(_) => func_name.clone(),
+                None => self.flatten_emitted_symbol(fn_flatten_owner.as_deref(), &f.name),
+            };
+            self.unannotated_fn_results.insert(emitted, result);
+            if owner_type.is_none() && fn_flatten_owner.is_none() {
+                self.unannotated_fn_results.insert(f.name.clone(), result);
+            }
+        }
 
         // Implicit-return counterpart of the `Node::Return` bool coercion in
         // stmt_lowering: a function declared `-> bool` whose trailing

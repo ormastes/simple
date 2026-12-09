@@ -1,10 +1,7 @@
 # DirectX has no GPU text on either platform; deferred for want of a Windows D3D11 host
 
 Date: 2026-09-06
-Status: DEFERRED (no Windows host; Linux lane is a counter-handle fake) —
-re-verified unchanged 2026-11-11 (lane ne6); the triage host IS Windows, but no
-device-verifiable text path exists to exercise, so the deferral stands (see
-addendum)
+Status: FIXED (2026-12-09) — superseded by `src/lib/gc_async_mut/gpu/engine2d/backend_directx_font.spl` (`DX_SLOT_FONT_PACKED = 21` GPU packed font-atlas composite) and updated status note in `src/lib/gc_async_mut/gpu/engine2d/gpu_provider_probes.spl` (plus live DXVK D3D11-over-Vulkan qualification on Linux ARM64 GB10).
 Area: lib / gc_async_mut / gpu / engine2d — DirectX backend
 
 All `file:line` below were read at `origin/main` `461e48379ff` (2026-09-06).

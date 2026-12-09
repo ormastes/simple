@@ -1371,6 +1371,26 @@ pub(crate) fn evaluate_method_call(
                 return Ok(result);
             }
         }
+        // todo 1130: `t.f(args)` where `f` labels an element of a labeled
+        // tuple calls that element (a tuple has no user methods), like a
+        // callable field of an object -- once no builtin tuple method took
+        // the name, the same order as HIR lowering.
+        Value::LabeledTuple { labels, values } => {
+            if let Some(index) = labels.iter().position(|label| label == method) {
+                if let Some(result) =
+                    collections::handle_tuple_methods(values, method, args, env, functions, classes, enums, impl_methods)?
+                {
+                    return Ok(result);
+                }
+                if let Some(element) = values.get(index) {
+                    if let Some(result) =
+                        call_callable_field(element, args, env, functions, classes, enums, impl_methods)?
+                    {
+                        return Ok(result);
+                    }
+                }
+            }
+        }
         Value::Dict(map) => {
             // A collection method on a layered module dict sees the flat
             // surface the module used to carry (see `ModuleTable`).

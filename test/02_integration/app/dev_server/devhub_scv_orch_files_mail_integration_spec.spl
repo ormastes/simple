@@ -111,6 +111,13 @@ fn verify_project_scv_orch_files_mail() -> text:
     val wiki_acl = match wiki.read_page(moved.page_id, "bob"):
         case Ok(_): "OK"
         case Err(e): e
+    val wiki_edit_denied = match wiki.edit_page_authorized(moved.page_id, moved.revision, "# Hack", "bob"):
+        case Ok(_): "OK"
+        case Err(e): e
+    val wiki_move_denied = match wiki.move_page_authorized(moved.page_id, "Guides/Hack", "bob"):
+        case Ok(_): "OK"
+        case Err(e): e
+    val wiki_edit_ok = wiki.edit_page_authorized(moved.page_id, moved.revision, "# Updated", "alice").unwrap()
     val trace_res = evaluate_caret_trace_rollup_v1("REQ-SDS-008", [
         TraceEvidenceCaseV1(req_id: "REQ-SDS-008", case_id: "c1", layer: "unit", snapshot_rev: "r1", state: "verified", run_id: "run-1", assertion_id: "a1"),
         TraceEvidenceCaseV1(req_id: "REQ-SDS-008", case_id: "c2", layer: "system", snapshot_rev: "r1", state: "planned", run_id: "", assertion_id: "")
@@ -129,6 +136,16 @@ fn verify_project_scv_orch_files_mail() -> text:
     val rec_out = scv.reconcile_and_land_after_restart("worker-2", 105, 1).unwrap()
     val writes = scv.remote_writes_for("org_repo", "alice", "req-9")
 
+    var scv_cap = SupervisedScvQueueServiceV1.new()
+    var k: i64 = 1
+    while k <= 64:
+        val _fill = scv_cap.admit_candidate("org_repo", "alice", "req-{k}", base40, cand40, content64, 100 + k).unwrap()
+        k = k + 1
+    val retry_at_cap = scv_cap.admit_candidate("org_repo", "alice", "req-1", base40, cand40, content64, 200).is_ok()
+    val cap_err = match scv_cap.admit_candidate("org_repo", "alice", "req-65", base40, cand40, content64, 201):
+        case Ok(_): "OK"
+        case Err(e): e
+
     var orch = OrchestratorControlServiceV1.new(5)
     val plan = orch.create_plan("proj-a", "wl-api", "sha256:img2")
     val stale_ctrl = match orch.apply_plan(plan.plan_id, plan.plan_sha256, plan.project_generation, 4):
@@ -144,6 +161,9 @@ fn verify_project_scv_orch_files_mail() -> text:
     val _p1 = files.upload_part(upl_id, 1, "partA-", 6).unwrap()
     val _p2 = files.upload_part(upl_id, 2, "partB", 5).unwrap()
     val fver = files.finalize_upload(upl_id, 2, ["alice"]).unwrap()
+    val post_fin_part = match files.upload_part(upl_id, 1, "partA-", 6):
+        case Ok(_): "OK"
+        case Err(e): e
     val _ret = files.attach_retention_evidence(fver.version_id, "EV-1").unwrap()
     val del_block = match files.delete_file_version(fver.version_id):
         case Ok(_): "OK"
@@ -166,6 +186,9 @@ fn verify_project_scv_orch_files_mail() -> text:
     val qfv = files.finalize_upload(q1, 1, ["alice"]).unwrap()
     val q_tkt = files.issue_share_ticket(qfv.version_id, 9999).unwrap()
     val _q_del = files.delete_file_version(qfv.version_id).unwrap()
+    val post_del_fin = match files.finalize_upload(q1, 1, ["alice"]):
+        case Ok(_): "OK"
+        case Err(e): e
     val q_dl_after_del = match files.download_with_ticket(q_tkt, "alice", 100):
         case Ok(_): "OK"
         case Err(e): e
@@ -181,7 +204,7 @@ fn verify_project_scv_orch_files_mail() -> text:
         case _: false
     val uid1 = mail.deliver_to_local_mailbox("alice@acme.lan", "m-1", "Seen").unwrap()
 
-    "close_fail={unverified_close};closed={closed.status};wiki_same={p0.page_id == moved.page_id};wdup={wiki_dup};wacl={wiki_acl};trace={trace_res.aggregate_state};web={web_denial};scv={rec_out}:writes={writes};orch_stale={stale_ctrl};op={op1.state};ci={ci_first}/{ci_replay};del={del_block};dl={rev_dl};qerr={q2_err};sz={size_err};qdel={q_dl_after_del};relay={relay_err};mail_unc={unc_is};uid={uid1}"
+    "close_fail={unverified_close};closed={closed.status};wiki_same={p0.page_id == moved.page_id};wdup={wiki_dup};wacl={wiki_acl};wed_den={wiki_edit_denied};wmv_den={wiki_move_denied};wed_rev={wiki_edit_ok.revision};trace={trace_res.aggregate_state};web={web_denial};scv={rec_out}:writes={writes};cap_retry={retry_at_cap};cap_err={cap_err};orch_stale={stale_ctrl};op={op1.state};ci={ci_first}/{ci_replay};del={del_block};dl={rev_dl};post_fin_part={post_fin_part};qerr={q2_err};sz={size_err};qdel={q_dl_after_del};post_del_fin={post_del_fin};relay={relay_err};mail_unc={unc_is};uid={uid1}"
 
 describe "DevHub, Identity, Project Apps, SCV, Orchestrator, Files & Mail Integration":
 
@@ -215,16 +238,23 @@ describe "DevHub, Identity, Project Apps, SCV, Orchestrator, Files & Mail Integr
         expect(out).to_contain("wiki_same=true") # oracle: Wiki move preserves page_id
         expect(out).to_contain("wdup=WIKI_PATH_CONFLICT:project:Guides/Build") # oracle: duplicate wiki path rejected
         expect(out).to_contain("wacl=WIKI_ACCESS_DENIED") # oracle: unauthorized wiki read denied
+        expect(out).to_contain("wed_den=WIKI_ACCESS_DENIED") # oracle: unauthorized edit_page_authorized denied
+        expect(out).to_contain("wmv_den=WIKI_ACCESS_DENIED") # oracle: unauthorized move_page_authorized denied
+        expect(out).to_contain("wed_rev=3") # oracle: authorized edit_page_authorized advances revision to 3
         expect(out).to_contain("trace=incomplete_planned") # oracle: planned sibling prevents false verified
         expect(out).to_contain("web=WEB_RAW_WORKER_FORBIDDEN") # oracle: web requests blocked from raw SCV worker commands
         expect(out).to_contain("scv=published:writes=1") # oracle: SCV worker restart with ttl=1 produces exactly 1 remote topic write
+        expect(out).to_contain("cap_retry=true") # oracle: identical retry of req-1 at 64/64 queue capacity returns Ok
+        expect(out).to_contain("cap_err=SCV_QUEUE_AT_CAPACITY") # oracle: 65th distinct request req-65 fails with SCV_QUEUE_AT_CAPACITY
         expect(out).to_contain("orch_stale=STALE_CONTROLLER_GENERATION") # oracle: stale controller rejected
         expect(out).to_contain("ci=executed/skipped_already_completed") # oracle: interrupted CI DAG replay skips completed job
         expect(out).to_contain("del=RETENTION_REFERENCED_BY_EVIDENCE") # oracle: retained evidence blocks file purge
         expect(out).to_contain("dl=SHARE_TICKET_REVOKED_OR_EXPIRED") # oracle: revoked share ticket blocks download
+        expect(out).to_contain("post_fin_part=UPLOAD_ALREADY_FINALIZED") # oracle: upload_part after finalize rejected
         expect(out).to_contain("qerr=PROJECT_QUOTA_EXCEEDED") # oracle: reserved concurrent upload enforces project quota
         expect(out).to_contain("sz=UPLOAD_PART_BYTE_SIZE_MISMATCH") # oracle: part payload length must match declared byte size
         expect(out).to_contain("qdel=FILE_NOT_FOUND") # oracle: share ticket download fails cleanly after unretained deletion
+        expect(out).to_contain("post_del_fin=FILE_NOT_FOUND") # oracle: finalize_upload on deleted file fails with FILE_NOT_FOUND
         expect(out).to_contain("relay=RELAY_UNAUTHORIZED") # oracle: unauthenticated mail relay denied
         expect(out).to_contain("mail_unc=true") # oracle: post-DATA disconnect enters Uncertain state
         expect(out).to_contain("uid=1") # oracle: IMAP mailbox assigns monotonic UID 1
