@@ -6048,6 +6048,7 @@ pub(crate) fn exec_match_core(
     }
 
     for arm in match_stmt.arms.iter() {
+        crate::interpreter::check_pattern_uninitialized_block_enum(&arm.pattern, env)?;
         let mut bindings = HashMap::new();
         if crate::interpreter::interpreter_patterns::match_arm_matches(&arm.pattern, &subject, &mut bindings, enums, classes)? {
             if let Some(guard) = &arm.guard {

@@ -322,6 +322,15 @@ pub(super) fn eval_literal_expr(
                     return Ok(Some(Value::Constructor { class_name }));
                 }
             }
+            // A block-local enum declared in this block whose `enum` statement
+            // has not yet executed cannot be referenced (nor fall back to an
+            // outer/module namesake).
+            if crate::interpreter::block_enum_uninitialized(env, name) {
+                return Err(crate::interpreter::block_enum_uninitialized_error(name));
+            }
+            if let Some(enum_name) = crate::interpreter::block_enum_uninitialized_named(env, name) {
+                return Err(crate::interpreter::block_enum_uninitialized_error(enum_name));
+            }
             // Imported globals can change during a nested call, so refresh only
             // bindings with exact owner provenance at the point of each read.
             if let Some(val) = env.get(name) {
@@ -399,12 +408,12 @@ pub(super) fn eval_literal_expr(
                 }));
             }
             // `Opt__m` of a visible block-local enum `Opt`, as a value: it closes
-            // over the block-enum table only, as its calls do.
-            if let Some((def, table)) = crate::interpreter::block_enum_static_named(env, name) {
+            // over the declaring scope's block-enum table, as its calls do.
+            if let Some((def, frame)) = crate::interpreter::block_enum_static_frame_named(env, name) {
                 return Ok(Some(Value::Function {
                     name: name.clone(),
                     def,
-                    captured_env: Arc::new(crate::interpreter::block_enum_frame(&table)),
+                    captured_env: Arc::new(frame),
                 }));
             }
             // Then check functions for top-level function definitions
