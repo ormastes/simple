@@ -661,6 +661,28 @@ fn an_inferred_integer_result_fits_only_a_slot_that_holds_it() {
     ]);
 }
 
+/// Fable round-4 review of todo 1123: an unsuffixed literal result (`5`,
+/// `2.5`) has no width of its own (it is typed i64 / f64 only by default),
+/// so it fits any integer / float slot: `fn h(x: i32): 5` passed as
+/// `fn(i32) -> i32` was a false E1003 (the interpreter printed 6). A
+/// computed result keeps its width (an `i64` sum into `i32` stays E1003), and
+/// a literal is still only a number (`5` into a `text` result is E1003).
+#[test]
+fn an_unsuffixed_literal_result_fits_a_narrower_slot() {
+    let into_i32 = "fn apply(g: fn(i32) -> i32, v: i32) -> i64:\n    val t = g(v)\n    t + 1\n";
+    let into_f32 = "fn applyf(g: fn(f32) -> f32, v: f32) -> i64:\n    val t = g(v)\n    if t == 2.5:\n        1\n    else:\n        0\n";
+    check_both(&[
+        (format!("fn h(x: i32):\n    5\n\n{into_i32}\nfn main() -> i64:\n    apply(h, 7)\n").as_str(), 6),
+        (format!("{into_i32}\nfn main() -> i64:\n    apply(h, 7)\n\nfn h(x: i32):\n    5\n").as_str(), 6),
+        (format!("fn h(x: i32):\n    x + 1\n\n{into_i32}\nfn main() -> i64:\n    apply(h, 7)\n").as_str(), 9),
+        (format!("fn hf(x: f32):\n    2.5\n\n{into_f32}\nfn main() -> i64:\n    applyf(hf, 1.0)\n").as_str(), 1),
+    ]);
+    assert_type_mismatch(&format!("fn h(x: i64):\n    x + 1\n\n{into_i32}\nfn main() -> i64:\n    apply(h, 7)\n"));
+    assert_type_mismatch(
+        "fn h(x: i32):\n    5\n\nfn apply(g: fn(i32) -> text, v: i32) -> i64:\n    val t = g(v)\n    1\n\nfn main() -> i64:\n    apply(h, 7)\n",
+    );
+}
+
 /// Fable review of todo 1123 (fix 3): a local bound to a function declared
 /// after it (`val f = later_fn`) holds that function, not its result.
 #[test]

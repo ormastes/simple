@@ -194,32 +194,56 @@ impl Lowerer {
     /// and of every top-level `return`, when they agree; ANY when one is
     /// unknown (a statement-form `match`, an erased value) or they disagree.
     /// VOID for a body with no value. Not a declaration: lowering keeps such
-    /// a function's `return_type` at ANY (value) or VOID.
-    pub(in crate::hir::lower) fn unannotated_body_result(body: &[HirStmt]) -> TypeId {
-        let mut found: Option<TypeId> = None;
-        let mut values = body.iter().filter_map(|stmt| match stmt {
-            HirStmt::Return(Some(e)) => Some(e.ty),
+    /// a function's `return_type` at ANY (value) or VOID. The flag is set
+    /// when every value is an unsuffixed literal (`5`, `2.5`, typed i64 / f64
+    /// only by default): such a result has no width of its own. A literal
+    /// beside a computed value of the same kind takes that value's type.
+    pub(in crate::hir::lower) fn unannotated_body_result(body: &[HirStmt]) -> (TypeId, bool) {
+        let literal = |e: &HirExpr| match e.kind {
+            HirExprKind::Integer(_) => e.ty == TypeId::I64,
+            HirExprKind::Float(_) => e.ty == TypeId::F64,
+            _ => false,
+        };
+        let returns = body.iter().filter_map(|stmt| match stmt {
+            HirStmt::Return(Some(e)) => Some(e),
             _ => None,
         });
         let tail = match body.last() {
-            Some(HirStmt::Expr(tail)) if tail.ty != TypeId::NIL && tail.ty != TypeId::VOID => Some(tail.ty),
+            Some(HirStmt::Expr(tail)) if tail.ty != TypeId::NIL && tail.ty != TypeId::VOID => Some(tail),
             _ => None,
         };
-        for ty in values.by_ref().chain(tail) {
-            match found {
-                None => found = Some(ty),
-                Some(prev) if prev == ty => {}
-                Some(_) => return TypeId::ANY,
+        let (mut computed, mut lit): (Option<TypeId>, Option<TypeId>) = (None, None);
+        for e in returns.chain(tail) {
+            let slot = if literal(e) { &mut lit } else { &mut computed };
+            match *slot {
+                None => *slot = Some(e.ty),
+                Some(prev) if prev == e.ty => {}
+                Some(_) => return (TypeId::ANY, false),
             }
         }
-        match (found, Self::body_ends_in_unit(body)) {
-            (Some(ty), _) => ty,
-            (None, true) => TypeId::VOID,
-            (None, false) => match body.last() {
-                Some(HirStmt::Expr(_)) | None => TypeId::VOID,
-                Some(_) => TypeId::ANY,
+        match (computed, lit) {
+            (Some(ty), None) => (ty, false),
+            (None, Some(l)) => (l, true),
+            (Some(ty), Some(l)) if (Self::is_int_type(ty) && l == TypeId::I64) || (Self::is_float_result(ty) && l == TypeId::F64) => (ty, false),
+            (Some(_), Some(_)) => (TypeId::ANY, false),
+            (None, None) if Self::body_ends_in_unit(body) => (TypeId::VOID, false),
+            (None, None) => match body.last() {
+                Some(HirStmt::Expr(_)) | None => (TypeId::VOID, false),
+                Some(_) => (TypeId::ANY, false),
             },
         }
+    }
+
+    fn is_float_result(ty: TypeId) -> bool {
+        ty == TypeId::F32 || ty == TypeId::F64
+    }
+
+    /// `fn_result_fits` for a recorded unannotated result: an unsuffixed
+    /// literal result fits any slot of its kind (`5` into `i32` or `u8`,
+    /// `2.5` into `f32`).
+    fn unannotated_result_fits(&self, slot: TypeId, (result, literal): (TypeId, bool)) -> bool {
+        (literal && ((Self::is_int_type(slot) && result == TypeId::I64) || (Self::is_float_result(slot) && result == TypeId::F64)))
+            || self.fn_result_fits(slot, result)
     }
 
     /// Whether a function result `value` may stand where a fn-typed slot's
@@ -265,10 +289,10 @@ impl Lowerer {
     /// named a function with no annotated result before its body was lowered.
     pub(crate) fn judge_pending_fn_result_checks(&mut self) -> LowerResult<()> {
         for (symbol, slot_ret, prefix) in std::mem::take(&mut self.pending_fn_result_checks) {
-            let Some(&result) = self.unannotated_fn_results.get(&symbol) else {
+            let Some(&(result, literal)) = self.unannotated_fn_results.get(&symbol) else {
                 continue;
             };
-            if !self.fn_result_fits(slot_ret, result) {
+            if !self.unannotated_result_fits(slot_ret, (result, literal)) {
                 return Err(LowerError::Unsupported(format!(
                     "{prefix} `{symbol}`, whose body returns `{}`; a function value keeps one signature",
                     self.join_type_name(result)
@@ -373,7 +397,7 @@ impl Lowerer {
                             self.join_type_name(slot_ty)
                         );
                         match self.unannotated_fn_results.get(&symbol).copied() {
-                            Some(result) if !self.fn_result_fits(slot_ret, result) => {
+                            Some((result, literal)) if !self.unannotated_result_fits(slot_ret, (result, literal)) => {
                                 return Err(LowerError::Unsupported(format!(
                                     "{prefix} `{symbol}`, whose body returns `{}`; a function value keeps one signature",
                                     self.join_type_name(result)

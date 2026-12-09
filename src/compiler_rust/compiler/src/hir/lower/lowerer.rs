@@ -385,8 +385,9 @@ pub struct Lowerer {
     /// also through a local bound to it (`val f = label`).
     pub(super) unannotated_fn_value_owner: HashMap<TypeId, String>,
     /// The result a lowered function with no annotated result produces
-    /// (`unannotated_body_result`); its `return_type` is only ANY or VOID.
-    pub(super) unannotated_fn_results: HashMap<String, TypeId>,
+    /// (`unannotated_body_result`: the type, and whether it is only an
+    /// unsuffixed literal); its `return_type` is only ANY or VOID.
+    pub(super) unannotated_fn_results: HashMap<String, (TypeId, bool)>,
     /// fn-value argument result checks against a function with no annotated
     /// result whose body was not lowered yet: (symbol, slot result, message
     /// prefix), judged once every body is lowered
