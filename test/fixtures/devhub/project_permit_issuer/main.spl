@@ -1,0 +1,83 @@
+use app.devhub.project_permit_issuer_v1.{DevHubProjectRoleV1, DevHubProjectRoleMemberV1, devhub_project_permit_issuer_v1}
+use app.devhub.project_authority_v1.{DevHubProjectOperationV1, DevHubProjectScopeV1,
+    devhub_project_authorize_v1, devhub_project_operation_v1, devhub_project_resource_v1}
+use std.common.contracts.security.authority_v1.{PrincipalId, RealmId, AuditDurabilityObligation}
+use std.nogc_sync_mut.security.ssod.authority_store_v1.AuthorityStoreV1
+
+fn _scope(store: AuthorityStoreV1, project: text) -> DevHubProjectScopeV1:
+    DevHubProjectScopeV1(realm: RealmId(value: store.realm), project_id: project, policy_revision: store.policy_revision)
+
+fn _member(principal: text, role: text) -> DevHubProjectRoleMemberV1:
+    DevHubProjectRoleMemberV1(principal: PrincipalId(value: principal), role: role)
+
+fn main() -> i64:
+    var north = AuthorityStoreV1.new("north")
+    north.register_principal("alice")
+    north.register_principal("bob")
+    var south = AuthorityStoreV1.new("south")
+    south.register_principal("alice")
+    val alice = north.create_session("alice", "device-a", "local", 100, 12000).unwrap()
+    val bob = north.create_session("bob", "device-b", "local", 100, 500).unwrap()
+    val foreign = south.create_session("alice", "device-a", "local", 100, 12000).unwrap()
+    if alice.session_id != foreign.session_id or alice.principal != foreign.principal: return 1
+    val left = _scope(north, "left")
+    val right = _scope(north, "right")
+    val other = _scope(south, "left")
+    val read = DevHubProjectOperationV1.Read
+    val edit = DevHubProjectOperationV1.Edit
+    val effects = [edit, DevHubProjectOperationV1.WikiPromote, DevHubProjectOperationV1.MessengerSend,
+        DevHubProjectOperationV1.MailSend, DevHubProjectOperationV1.GithubPublish, DevHubProjectOperationV1.ContainerExecute]
+    val reader = DevHubProjectRoleV1(name: "reader", operations: [read])
+    val operator = DevHubProjectRoleV1(name: "operator", operations: effects)
+    val assignments = [_member("alice", "reader"), _member("alice", "operator"), _member("bob", "reader")]
+    val policy = devhub_project_permit_issuer_v1(north, left, [reader, operator], assignments).unwrap()
+    val other_project = devhub_project_permit_issuer_v1(north, right, [reader], [_member("bob", "reader")]).unwrap()
+    val other_realm = devhub_project_permit_issuer_v1(south, other, [reader], [_member("alice", "reader")]).unwrap()
+    val permit = policy.issue(north, alice, left, read, 200).unwrap()
+    if permit.principal != alice.principal or permit.session_id != alice.session_id or permit.policy_revision != north.policy_revision or permit.session_generation != alice.session_generation: return 2
+    if permit.resource != devhub_project_resource_v1(left) or permit.operation != devhub_project_operation_v1(read) or permit.expires_at_ms != 5200 or permit.durability != AuditDurabilityObligation.Buffered: return 3
+    if devhub_project_authorize_v1(north, alice, left, read, permit, 201).is_err(): return 4
+    if devhub_project_authorize_v1(north, alice, right, read, permit, 201).is_ok() or devhub_project_authorize_v1(north, alice, left, edit, permit, 201).is_ok(): return 5
+    if devhub_project_authorize_v1(north, bob, left, read, permit, 201).is_ok() or devhub_project_authorize_v1(north, alice, left, read, permit, 5200).is_ok(): return 6
+    for effect in effects:
+        val issued = policy.issue(north, alice, left, effect, 200).unwrap()
+        if issued.durability != AuditDurabilityObligation.DurableIntentBeforeEffect or issued.resource != permit.resource or issued.operation != devhub_project_operation_v1(effect): return 7
+        if devhub_project_authorize_v1(north, alice, left, effect, issued, 201).is_err(): return 8
+        if policy.issue(north, bob, left, effect, 200).unwrap_err() != "ACCESS_DENIED": return 9
+    val shorter = other_project.issue(north, bob, right, read, 200).unwrap()
+    if shorter.expires_at_ms != bob.expires_at_ms or shorter.resource == permit.resource: return 10
+    if other_project.issue(north, alice, right, read, 200).unwrap_err() != "project_permit_denied": return 11
+    if policy.issue(north, alice, right, read, 200).unwrap_err() != "project_permit_scope": return 12
+    if policy.issue(north, foreign, left, read, 200).is_ok() or policy.issue(south, foreign, other, read, 200).is_ok(): return 13
+    if other_realm.issue(south, foreign, other, read, 200).is_err() or other_realm.issue(south, foreign, other, edit, 200).is_ok(): return 14
+    if devhub_project_authorize_v1(south, foreign, other, read, permit, 201).is_ok(): return 15
+    var changed = alice
+    changed.session_generation = alice.session_generation + 1
+    if policy.issue(north, changed, left, read, 200).is_ok(): return 16
+    changed = alice
+    changed.expires_at_ms = alice.expires_at_ms + 1
+    if policy.issue(north, changed, left, read, 200).unwrap_err() != "project_permit_session": return 17
+    if policy.issue(north, alice, left, read, 0).is_ok() or policy.issue(north, bob, left, read, bob.expires_at_ms).is_ok(): return 18
+    if devhub_project_permit_issuer_v1(north, left, [reader, reader], []).is_ok(): return 19
+    val repeated = DevHubProjectRoleV1(name: "reader", operations: [read, read])
+    if devhub_project_permit_issuer_v1(north, left, [repeated], []).is_ok(): return 20
+    if devhub_project_permit_issuer_v1(north, left, [reader], [_member("alice", "reader"), _member("alice", "reader")]).is_ok(): return 21
+    if devhub_project_permit_issuer_v1(north, left, [reader], [_member("alice", "unknown")]).is_ok() or devhub_project_permit_issuer_v1(north, left, [reader], [_member("unknown", "reader")]).is_ok(): return 22
+    if not north.revoke_session(alice.session_id.value): return 23
+    if policy.issue(north, alice, left, read, 203).is_ok() or devhub_project_authorize_v1(north, alice, left, read, permit, 203).is_ok(): return 24
+    if other_project.issue(north, bob, right, read, 203).is_err(): return 25
+    north.policy_revision = north.policy_revision + 1
+    if other_project.issue(north, bob, right, read, 204).unwrap_err() != "STALE_PROJECT_POLICY": return 26
+    if devhub_project_permit_issuer_v1(north, right, [reader], [_member("bob", "reader")]).is_ok(): return 27
+    val current_scope = _scope(north, "right")
+    val current = devhub_project_permit_issuer_v1(north, current_scope, [reader], [_member("bob", "reader")]).unwrap()
+    if current.issue(north, bob, current_scope, read, 204).is_ok(): return 28
+    val renewed = north.create_session("bob", "device-b", "local", 204, 500).unwrap()
+    if current.issue(north, renewed, current_scope, read, 205).is_err(): return 29
+    val near_max = north.create_session("bob", "device-b", "local", 9223372036854775700, 100).unwrap()
+    val near_expiry = current.issue(north, near_max, current_scope, read, 9223372036854775701).unwrap()
+    if near_expiry.expires_at_ms != 9223372036854775800: return 30
+    north.principals["bob"] = PrincipalId(value: "other")
+    if current.issue(north, renewed, current_scope, read, 205).unwrap_err() != "project_permit_session": return 31
+    print "DevHub project permits issued by CapabilityGate, current scoped RBAC, expiry, durability and denial controls"
+    0

@@ -1,0 +1,98 @@
+# Operator-owned project RBAC configuration. Identity, active-session checks,
+# capability containment and permit minting stay with their existing owners.
+use app.devhub.project_authority_v1.{DevHubProjectOperationV1, DevHubProjectScopeV1,
+    devhub_project_operation_v1, devhub_project_resource_v1, devhub_project_current_session_v1}
+use std.common.contracts.security.authority_v1.{AuthenticatedSessionV1, PrincipalId,
+    ExecutionPermitV1, AuditDurabilityObligation}
+use std.nogc_sync_mut.security.ssod.authority_store_v1.AuthorityStoreV1
+use std.security.types.SecurityContext
+use std.security.enforcement.capability.{Capability, CapabilityStore}
+use std.security.enforcement.resolver.PermissionResolver
+use std.security.enforcement.gate.CapabilityGate
+
+pub struct DevHubProjectRoleV1:
+    name: text
+    operations: [DevHubProjectOperationV1]
+
+pub struct DevHubProjectRoleMemberV1:
+    principal: PrincipalId
+    role: text
+
+@allow(primitive_api)  # The authority's trusted millisecond clock is the only scalar passed to issuance.
+pub struct DevHubProjectPermitIssuerV1:
+    _issue: fn(AuthorityStoreV1, AuthenticatedSessionV1, DevHubProjectScopeV1, DevHubProjectOperationV1, i64) -> Result<ExecutionPermitV1, text>
+
+    @allow(primitive_api)  # Same current authority millisecond clock as immediate effect admission.
+    pub fn issue(self, store: AuthorityStoreV1, caller: AuthenticatedSessionV1, scope: DevHubProjectScopeV1,
+            operation: DevHubProjectOperationV1, now_ms: i64) -> Result<ExecutionPermitV1, text>:
+        val issue_bound = self._issue
+        issue_bound(store, caller, scope, operation, now_ms)
+
+fn _project_role_atom_v1(value: text) -> bool:
+    if value == "" or value.byte_len() > 128: return false
+    for i in 0..value.byte_len():
+        val b = value.byte_at(i)
+        if not ((b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 45 or b == 95): return false
+    true
+
+fn _issue_project_v1(gate: CapabilityGate, members: Dict<text, [text]>, bound: DevHubProjectScopeV1,
+        store: AuthorityStoreV1, caller: AuthenticatedSessionV1, scope: DevHubProjectScopeV1,
+        operation: DevHubProjectOperationV1, now_ms: i64) -> Result<ExecutionPermitV1, text>:
+    if scope != bound: return Err("project_permit_scope")
+    val current = devhub_project_current_session_v1(store, caller, scope, operation, now_ms)
+    if current.is_err(): return Err(current.unwrap_err().code)
+    val session = current.unwrap()
+    if caller != session or store.principals[session.principal.value] != session.principal: return Err("project_permit_session")
+    if not members.contains_key(session.principal.value): return Err("project_permit_denied")
+    val ctx = SecurityContext(peer_addr: "", session_id: session.session_id.value,
+        user_id: session.principal.value, correlation_id: "", capabilities: [])
+    val name = devhub_project_operation_v1(operation)
+    val resource = devhub_project_resource_v1(scope)
+    val required = Capability.Custom(name: name, scope: resource)
+    # Subtract positive, ordered timestamps first. The addition cannot exceed
+    # the current session expiry even when the clock is close to signed max.
+    val expiry = if session.expires_at_ms - now_ms > 5000: now_ms + 5000 else: session.expires_at_ms
+    val durability = if operation == DevHubProjectOperationV1.Read: AuditDurabilityObligation.Buffered else: AuditDurabilityObligation.DurableIntentBeforeEffect
+    val admitted = gate.admit_operation(ctx, members[session.principal.value], required, name, resource,
+        session.session_generation, store.policy_revision, expiry, now_ms, durability)
+    if admitted.is_err(): return Err(admitted.unwrap_err().code)
+    Ok(admitted.unwrap())
+
+# The operator installs one immutable configuration per resolved project and
+# authority policy revision. No context, caller-supplied grants or permit is
+# accepted at issuance. Replacing a live policy requires a new owner revision.
+pub fn devhub_project_permit_issuer_v1(store: AuthorityStoreV1, scope: DevHubProjectScopeV1,
+        roles: [DevHubProjectRoleV1], assignments: [DevHubProjectRoleMemberV1]) -> Result<DevHubProjectPermitIssuerV1, text>:
+    if scope.realm.value == "" or scope.project_id == "" or scope.realm.value != store.realm or
+            scope.policy_revision <= 0 or scope.policy_revision != store.policy_revision: return Err("project_permit_scope")
+    if roles.len() > 64 or assignments.len() > 256: return Err("project_permit_policy_bound")
+    val resource = devhub_project_resource_v1(scope)
+    var resolver = PermissionResolver.new(CapabilityStore.new())
+    var names: Dict<text, bool> = {}
+    for role in roles:
+        if not _project_role_atom_v1(role.name) or names.contains_key(role.name) or role.operations.len() > 7: return Err("project_permit_role")
+        names[role.name] = true
+        var capabilities: [Capability] = []
+        var seen: Dict<text, bool> = {}
+        for operation in role.operations:
+            val name = devhub_project_operation_v1(operation)
+            if seen.contains_key(name): return Err("project_permit_role")
+            seen[name] = true
+            capabilities.push(Capability.Custom(name: name, scope: resource))
+        resolver.add_role(role.name, capabilities)
+    var members: Dict<text, [text]> = {}
+    for assignment in assignments:
+        val principal = assignment.principal.value
+        if principal == "" or principal.byte_len() > 256 or not store.principals.contains_key(principal) or
+                store.principals[principal] != assignment.principal or not names.contains_key(assignment.role):
+            return Err("project_permit_assignment")
+        var assigned: [text] = []
+        if members.contains_key(principal): assigned = members[principal]
+        if assigned.contains(assignment.role): return Err("project_permit_assignment")
+        assigned.push(assignment.role)
+        members[principal] = assigned
+    val gate = CapabilityGate.new(resolver)
+    val issue_bound = fn(current: AuthorityStoreV1, caller: AuthenticatedSessionV1, requested: DevHubProjectScopeV1,
+            operation: DevHubProjectOperationV1, now_ms: i64) -> Result<ExecutionPermitV1, text>:
+        _issue_project_v1(gate, members, scope, current, caller, requested, operation, now_ms)
+    Ok(DevHubProjectPermitIssuerV1(_issue: issue_bound))

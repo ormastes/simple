@@ -141,3 +141,43 @@ Local receipts, argv and the retained native fixture are under
 `/home/yoon/dev/simple-completion-a3-project-binding-native-20261209`.
 The `evidence.sha256` manifest SHA-256 is
 `eb039dd675dc3f9a529a040974adde15594e5cd5c43b1a7c9dc08187dbf89546`.
+
+### Operator project roles and immediate permit issuance
+
+Within the trusted local composition boundary, the operator binds role
+definitions and registered principal assignments to one resolved project
+scope and its current positive authority revision. A role grants one or
+more of the existing typed DevHub operations, or grants none. The owner
+accepts up to 64 roles and 256 assignments. Duplicate role definitions,
+operations or assignments and unknown roles or principals reject the
+configuration before a permit issuer is returned. The captured issuer
+has no operation for changing the configured rules. The operator must
+advance the authority policy revision when replacing live role permissions.
+
+The project issuer builds an existing `PermissionResolver` for the project
+with an empty direct-grant store. Each role capability is a typed
+`Capability.Custom` containing the literal operation and the exact framed
+project resource. At issuance, the owner checks the current authority
+store, session, principal, realm, session generation and policy revision.
+It builds a `SecurityContext` from the current record with an empty
+capability list. The verified caller supplies neither this context nor
+a permit or role list. Current project membership selects the roles passed
+to `CapabilityGate.admit_operation`, which performs the access decision
+and creates the existing `ExecutionPermitV1`.
+
+The permit expires at the earlier of session expiry and five seconds
+after the authority clock observation. A read carries `Buffered`. All six
+effecting operations carry `DurableIntentBeforeEffect`. The downstream
+project gate checks the complete permit at immediate admission, and the
+effect owner must acknowledge the actual durable intent before acting.
+The generic permit identifier includes the operation and session generation
+but omits the resource and expiry. A consumer needs the complete permit for
+admission and its own operation identity for idempotency.
+
+The private fixture at `test/fixtures/devhub/project_permit_issuer/main.spl`
+uses the existing authority store, role resolver, permit issuer and project
+gate. It exercises two realms with equal local session IDs, two projects,
+two principals, multiple roles, all operations, mismatched scopes and
+sessions, stale policy, near-limit clock arithmetic and revocation.
+The fixture supplies local authority records directly. Hosted authentication
+and remote transport are separate integration boundaries.
