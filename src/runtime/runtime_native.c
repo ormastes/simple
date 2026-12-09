@@ -1764,6 +1764,7 @@ extern int64_t spl_transient_raw_words_ptrmap_v1(
     int64_t value, const uintptr_t** words, uintptr_t* canonical_ptr,
     uint64_t* ptrmap);
 extern int32_t rt_transient_raw_promote(uintptr_t ptr);
+extern int32_t spl_persistent_raw_stored_v1(uintptr_t ptr, uint64_t* stored_out);
 extern int32_t rt_transient_raw_scope_end(void);
 extern void spl_free_batch_v1(uint8_t** ptrs, size_t count);
 #endif
@@ -12023,7 +12024,22 @@ static void core_rc_set_free(RtCoreRcSet* set) {
 typedef struct RtCoreRcNode {
     void* ptr;
     uint32_t kind;
+    size_t bytes; /* RT_CORE_RC_RAW only: walk size word (rt_ptrmap.h) */
 } RtCoreRcNode;
+
+/* A persistent raw block (struct) reached as a CHILD of an rc graph.  Never
+ * an rc root.  Walked only with SIMPLE_RC_RAW_GRAPH=1: without it the walk
+ * stops at raw structs and every container behind one (a MirModule's
+ * function bodies) leaks on release.
+ * See doc/08_tracking/bug/mir_shard_staged_batch_rss_growth_2026-12-07.md */
+#define RT_CORE_RC_RAW 0xFFFFu
+static int core_rc_raw_walk = 0; /* lifecycle lock held; set per rc API call */
+
+static void core_rc_raw_walk_load(void) {
+    char* e = rt_env_owned("SIMPLE_RC_RAW_GRAPH");
+    core_rc_raw_walk = e && e[0] == '1';
+    free(e);
+}
 
 /* 1 = registered graph node; 0 = immediate, unregistered, or unknown kind.
  * Membership is checked before any dereference. */
@@ -12047,6 +12063,28 @@ static int core_rc_node(int64_t value, RtCoreRcNode* node) {
         default:
             return 0;
     }
+}
+
+/* Child edge: a registered heap node, or (raw walk on) a persistent raw
+ * block.  Scope-owned transient raw blocks are left to their scope. */
+static int core_rc_child_node(int64_t value, RtCoreRcNode* node) {
+    if (core_rc_node(value, node)) return 1;
+    if (!core_rc_raw_walk) return 0;
+    uintptr_t raw = (uintptr_t)value;
+    if ((raw & RT_VALUE_TAG_MASK) > 1) return 0;
+    uintptr_t ptr = raw & ~(uintptr_t)RT_VALUE_TAG_MASK;
+    if (!ptr) return 0;
+#if defined(SIMPLE_RUNTIME_MEMORY_OWNER)
+    uint64_t stored = 0;
+    if (!spl_persistent_raw_stored_v1(ptr, &stored)) return 0;
+#else
+    size_t stored = 0;
+    if (!rt_persistent_raw_lookup_stored((void*)ptr, &stored)) return 0;
+#endif
+    node->ptr = (void*)ptr;
+    node->kind = RT_CORE_RC_RAW;
+    node->bytes = rt_ptrmap_walk_stored((size_t)stored);
+    return 1;
 }
 
 static uint32_t* core_rc_scope_slot(const RtCoreRcNode* n) {
@@ -12078,6 +12116,7 @@ static int64_t core_rc_child_count(const RtCoreRcNode* n) {
         }
         case RT_VALUE_HEAP_ENUM: return 1;
         case RT_VALUE_HEAP_CLOSURE: return ((RtCoreClosure*)n->ptr)->capture_count;
+        case RT_CORE_RC_RAW: return (int64_t)(rt_ptrmap_size(n->bytes) / sizeof(int64_t));
         default: return 0;
     }
 }
@@ -12098,6 +12137,10 @@ static int core_rc_child_at(const RtCoreRcNode* n, int64_t i, int64_t* out) {
             return 1;
         case RT_VALUE_HEAP_CLOSURE:
             *out = ((RtCoreClosure*)n->ptr)->captures[i];
+            return 1;
+        case RT_CORE_RC_RAW:
+            if (!rt_ptrmap_word_walked(rt_ptrmap_bits(n->bytes), (size_t)i)) return 0;
+            memcpy(out, (const uint8_t*)n->ptr + (size_t)i * sizeof(int64_t), sizeof(*out));
             return 1;
         default:
             return 0;
@@ -12122,6 +12165,7 @@ static int64_t core_rc_node_bytes(const RtCoreRcNode* n) {
         case RT_VALUE_HEAP_CLOSURE:
             return (int64_t)sizeof(RtCoreClosure) +
                 ((RtCoreClosure*)n->ptr)->capture_count * (int64_t)sizeof(int64_t);
+        case RT_CORE_RC_RAW: return (int64_t)rt_ptrmap_size(n->bytes);
         default: return (int64_t)sizeof(RtCoreFloat);
     }
 }
@@ -12181,7 +12225,7 @@ static int core_rc_collect(RtCoreRcNode root, uint32_t allowed_scope,
         for (int64_t j = 0; j < count; j++) {
             int64_t value;
             RtCoreRcNode child;
-            if (!core_rc_child_at(&n, j, &value) || !core_rc_node(value, &child)) continue;
+            if (!core_rc_child_at(&n, j, &value) || !core_rc_child_node(value, &child)) continue;
             if (core_rc_set_find(&rt_core_rc_table, (uintptr_t)child.ptr)) {
                 if (rc_children && !core_rc_walk_push(rc_children, child)) return 0;
                 continue;
@@ -12221,7 +12265,7 @@ static int core_rc_has_cycle(RtCoreRcNode root) {
         int64_t value;
         RtCoreRcNode child;
         int64_t j = f->next++;
-        if (!core_rc_child_at(&f->n, j, &value) || !core_rc_node(value, &child)) continue;
+        if (!core_rc_child_at(&f->n, j, &value) || !core_rc_child_node(value, &child)) continue;
         uint32_t* c = core_rc_set_find(&color, (uintptr_t)child.ptr);
         if (c) {
             if (*c == 1) { result = 1; break; }
@@ -12268,6 +12312,7 @@ int8_t rt_rc_share(int64_t value) {
     RtCoreRcWalk owned = {0};
     int8_t ok = 0;
     rt_core_heap_lifecycle_acquire();
+    core_rc_raw_walk_load();
     if (!core_rc_node(value, &root)) goto out;
     if (core_rc_set_find(&rt_core_rc_table, (uintptr_t)root.ptr)) { ok = 1; goto out; }
     if (root.kind == RT_VALUE_HEAP_STRING &&
@@ -12310,6 +12355,7 @@ int8_t rt_rc_retain(int64_t value) {
 int8_t rt_rc_release(int64_t value) {
     RtCoreRcNode root;
     rt_core_heap_lifecycle_acquire();
+    core_rc_raw_walk_load();
     uint32_t* rc = core_rc_node(value, &root)
         ? core_rc_set_find(&rt_core_rc_table, (uintptr_t)root.ptr) : NULL;
     if (!rc) { rt_core_heap_lifecycle_release(); return 0; }
@@ -12335,10 +12381,17 @@ int8_t rt_rc_release(int64_t value) {
         }
         core_rc_walk_free(&kids);
     }
-    for (size_t i = 0; i < dead.len; i++) core_rc_free_node(dead.nodes[i]);
-    core_rc_walk_free(&dead);
+    /* Raw blocks are freed after the lifecycle lock: rt_free takes the
+     * struct / raw registry locks.  Their slots in `dead` are reused. */
+    size_t raw_dead = 0;
+    for (size_t i = 0; i < dead.len; i++) {
+        if (dead.nodes[i].kind == RT_CORE_RC_RAW) dead.nodes[raw_dead++] = dead.nodes[i];
+        else core_rc_free_node(dead.nodes[i]);
+    }
     core_rc_walk_free(&zero_roots);
     rt_core_heap_lifecycle_release();
+    for (size_t i = 0; i < raw_dead; i++) rt_free(dead.nodes[i].ptr);
+    core_rc_walk_free(&dead);
     return 1;
 }
 
@@ -12361,6 +12414,7 @@ int64_t rt_heap_graph_bytes(int64_t value) {
     RtCoreRcNode root;
     int64_t total = -1;
     rt_core_heap_lifecycle_acquire();
+    core_rc_raw_walk_load();
     if (core_rc_node(value, &root)) {
         RtCoreRcWalk owned = {0};
         if (core_rc_collect(root, core_rc_active_scope(), &owned, NULL)) {

@@ -43,6 +43,14 @@ static void set_cycle_check(int on) {
 #endif
 }
 
+static void set_raw_graph(int on) {
+#if defined(_WIN32)
+    _putenv(on ? "SIMPLE_RC_RAW_GRAPH=1" : "SIMPLE_RC_RAW_GRAPH=");
+#else
+    if (on) setenv("SIMPLE_RC_RAW_GRAPH", "1", 1); else unsetenv("SIMPLE_RC_RAW_GRAPH");
+#endif
+}
+
 /* One array root holding n distinct strings: n + 1 registered objects. */
 static int64_t build_graph(int n) {
     int64_t root = arr();
@@ -153,6 +161,40 @@ int main(int argc, char** argv) {
     check(shared && released && rt_heap_registry_count() == before, "100k graph fully freed");
     printf("  info share=%.3fms release=%.3fms (100001 objects)\n",
            1000.0 * (t1 - t0) / CLOCKS_PER_SEC, 1000.0 * (t2 - t1) / CLOCKS_PER_SEC);
+
+    printf("(g) raw-struct owned children (SIMPLE_RC_RAW_GRAPH)\n");
+    /* A MirModule-like graph: rc-root array -> persistent raw struct (rt_alloc
+     * outside any scope) -> word 0 an array holding a string, word 1 a
+     * scalar.  Before the raw walk the rc graph stopped at the raw pointer and
+     * the array behind it leaked on release (mir_shard_staged_batch_rss_growth
+     * "SIMPLE_BATCH_MIR_RECLAIM reclaims 14,672 bytes"). */
+    {
+        int64_t* raw = (int64_t*)rt_alloc(2 * (int64_t)sizeof(int64_t));
+        int64_t inner = arr();                 /* 64 */
+        push(inner, mkstr("raw-held"));       /* 16 + 8 = 24 */
+        raw[0] = inner;
+        raw[1] = rt_value_int(5);
+        int64_t holder = arr();                /* 64 */
+        push(holder, (int64_t)(uintptr_t)raw);
+        set_raw_graph(0);
+        check(rt_heap_graph_bytes(holder) == 64, "off: walk stops at the raw struct");
+        set_raw_graph(1);
+        check(rt_heap_graph_bytes(holder) == 64 + 16 + 64 + 24,
+              "on: graph bytes include raw struct + array + string behind it");
+        before = rt_heap_registry_count();
+        check(rt_rc_share(holder) == 1 && rt_rc_release(holder) == 1, "share + release");
+        check(rt_heap_registry_count() == before - 3,
+              "release frees holder + array + string behind the raw struct");
+        set_raw_graph(0);
+
+        /* A raw value is never an rc root. */
+        int64_t* lone = (int64_t*)rt_alloc((int64_t)sizeof(int64_t));
+        lone[0] = arr();
+        set_raw_graph(1);
+        check(rt_rc_share((int64_t)(uintptr_t)lone) == 0, "raw value refused as rc root");
+        set_raw_graph(0);
+        rt_free(lone);
+    }
 
     if (failures) printf("SELFCHECK FAILED (%d failures)\n", failures);
     else printf("SELFCHECK PASSED (0 failures)\n");
