@@ -330,3 +330,30 @@ describe "a dispatch retried after a write fault issues stock once":
         expect(dispatch(store, t, "di-2", "ship-2")).to_equal("insufficient-stock")  # oracle: 3 > reserved 2
         expect(issue_rows(store)).to_equal(1)
         store_close(store)
+
+    it "excuses only an exact replay of a ref's issue and refuses any other quantity, SKU or location":
+        # @req REQ-WP26-GAP2-009
+        val store = fresh_store("retry_mismatch")
+        val t = tenant_a()
+        receive(store, t, "rc1", "SKU-1", "wh-1", 2000)
+        reserve(store, t, "rs1", "SKU-1", "wh-1", 1500)
+        receive(store, t, "rc2", "SKU-2", "wh-1", 10)
+        reserve(store, t, "rs2", "SKU-2", "wh-1", 10)
+        receive(store, t, "rc3", "SKU-1", "wh-2", 10)
+        reserve(store, t, "rs3", "SKU-1", "wh-2", 10)
+        step("Issue SKU-1 x2 at wh-1 under ref-1")
+        expect(stock_issue_reserved(store, "tenant-a", "SKU-1", "wh-1", 2, "ref-1")).to_equal(true)
+        # @capture(statistics): verdicts for the replay and each mismatch
+        step("The same ref with another quantity, SKU or location is refused and writes nothing")
+        expect(stock_issue_reserved(store, "tenant-a", "SKU-1", "wh-1", 6, "ref-1")).to_equal(false)
+        expect(stock_issue_reserved(store, "tenant-a", "SKU-2", "wh-1", 5, "ref-1")).to_equal(false)
+        expect(stock_issue_reserved(store, "tenant-a", "SKU-1", "wh-1", 999, "ref-1")).to_equal(false)
+        expect(stock_issue_reserved(store, "tenant-a", "SKU-1", "wh-2", 2, "ref-1")).to_equal(false)
+        expect(issue_rows(store)).to_equal(1)  # oracle: only the original issue row
+        step("The exact replay is excused without a second row")
+        expect(stock_issue_reserved(store, "tenant-a", "SKU-1", "wh-1", 2, "ref-1")).to_equal(true)
+        expect(issue_rows(store)).to_equal(1)
+        expect(stock_on_hand(store, "tenant-a", "SKU-1", "wh-1")).to_equal(1998)  # oracle: 2000 - 2
+        expect(stock_reserved(store, "tenant-a", "SKU-1", "wh-1")).to_equal(1498)  # oracle: 1500 - 2
+        expect(stock_reserved(store, "tenant-a", "SKU-2", "wh-1")).to_equal(10)  # oracle: untouched
+        store_close(store)
