@@ -19,6 +19,30 @@ impl Lowerer {
         matches!(ty, TypeId::F32 | TypeId::F64)
     }
 
+    /// A numeric scalar LEFT operand with an `any` RIGHT operand: the MIR
+    /// computes the op tag-dispatched (or re-boxes the raw result), so the
+    /// expression's value is TAGGED and its type is `any` (see the `_` arm of
+    /// `lower_binary`). Shared with the `x op= v` desugar, whose combined
+    /// `x op v` must carry the same type so the store into the raw slot
+    /// decodes it.
+    pub(crate) fn numeric_op_any_right_is_any(left: TypeId, right: TypeId) -> bool {
+        left != TypeId::ANY
+            && right == TypeId::ANY
+            && matches!(
+                left,
+                TypeId::I8
+                    | TypeId::I16
+                    | TypeId::I32
+                    | TypeId::I64
+                    | TypeId::U8
+                    | TypeId::U16
+                    | TypeId::U32
+                    | TypeId::U64
+                    | TypeId::F32
+                    | TypeId::F64
+            )
+    }
+
     /// `Some(x)` as lowered by the short enum-constructor grammar
     /// (`Call { func: Global("Some"), args: [x] }`, hir/lower/expr/calls.rs).
     fn is_some_constructor(e: &HirExpr) -> bool {
@@ -391,24 +415,7 @@ impl Lowerer {
             // Mirrors the MIR guard precisely: that band-aid only unboxes/re-boxes
             // when the concrete side is a numeric scalar, so `"s" + any_value`
             // (string concat) is NOT covered there and must NOT be retyped here.
-            _ if left_hir.ty != TypeId::ANY
-                && right_hir.ty == TypeId::ANY
-                && matches!(
-                    left_hir.ty,
-                    TypeId::I8
-                        | TypeId::I16
-                        | TypeId::I32
-                        | TypeId::I64
-                        | TypeId::U8
-                        | TypeId::U16
-                        | TypeId::U32
-                        | TypeId::U64
-                        | TypeId::F32
-                        | TypeId::F64
-                ) =>
-            {
-                TypeId::ANY
-            }
+            _ if Self::numeric_op_any_right_is_any(left_hir.ty, right_hir.ty) => TypeId::ANY,
             // NUMERIC PROMOTION. Falling through to `left_hir.ty` typed
             // `x * 1.5` as I64 whenever `x` was an integer — including every
             // untyped lambda parameter, which `lower_lambda` defaults to I64.
