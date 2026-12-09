@@ -1534,6 +1534,7 @@ impl Lowerer {
                     // seed_lowering_error_names_entry_file_not_defining_module_2026-11-26
                     self.reject_array_element_mismatch(ctx.return_type, &expr, "the return value")
                         .and_then(|()| self.validate_declared_return_type(ctx.return_type, expr.ty))
+                        .and_then(|()| self.reject_out_of_range_return_literal(ctx.return_type, &expr))
                         .map_err(|error| match error {
                             LowerError::Unsupported(message) => LowerError::Unsupported(format!(
                                 "{message} ({}, return at line {})",

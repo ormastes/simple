@@ -856,7 +856,8 @@ impl Lowerer {
         match body.last() {
             Some(HirStmt::Expr(expr)) => {
                 self.reject_array_element_mismatch(expected, expr, "the return value")?;
-                self.validate_declared_return_type(expected, expr.ty)
+                self.validate_declared_return_type(expected, expr.ty)?;
+                self.reject_out_of_range_return_literal(expected, expr)
             }
             Some(HirStmt::If {
                 then_block,

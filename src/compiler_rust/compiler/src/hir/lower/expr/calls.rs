@@ -199,24 +199,105 @@ impl Lowerer {
     /// by their default type: a body of only literals is `(I64 / F64,
     /// Some(range))`; a literal beside a computed value of the same kind
     /// takes that type when its range holds the literals, else I64 / F64.
-    pub(in crate::hir::lower) fn unannotated_body_result(body: &[HirStmt]) -> (TypeId, Option<LiteralRange>) {
-        let literal = |e: &HirExpr| -> Option<LiteralRange> {
-            let (neg, inner) = match &e.kind {
-                HirExprKind::Unary { op: UnaryOp::Neg, operand } => (true, operand.as_ref()),
-                _ => (false, e),
-            };
-            match inner.kind {
-                HirExprKind::Integer(n) if Self::is_int_type(inner.ty) => {
-                    let v = if neg { n.checked_neg()? } else { n };
-                    Some(LiteralRange::Int(v, v))
-                }
-                HirExprKind::Float(f) if Self::is_float_result(inner.ty) => {
-                    let v = if neg { -f } else { f };
-                    Some(LiteralRange::Float(v, v))
-                }
-                _ => None,
-            }
+    ///
+    /// The third element is the range of every integer literal the body
+    /// returns on ANY path (`path_int_literals`), nested ones included: the
+    /// first two describe only the top-level tail and `return`s (todo 1132).
+    pub(in crate::hir::lower) fn unannotated_body_result(
+        body: &[HirStmt],
+    ) -> (TypeId, Option<LiteralRange>, Option<(i64, i64)>) {
+        let (ty, literal) = Self::unannotated_top_level_result(body);
+        (ty, literal, Self::path_int_literals(body))
+    }
+
+    /// The value of a literal expression (`5`, `-1`, `2.5`, `5i64`), whatever
+    /// type the expected-target context gave it.
+    fn literal_range(e: &HirExpr) -> Option<LiteralRange> {
+        let (neg, inner) = match &e.kind {
+            HirExprKind::Unary { op: UnaryOp::Neg, operand } => (true, operand.as_ref()),
+            _ => (false, e),
         };
+        match inner.kind {
+            HirExprKind::Integer(n) if Self::is_int_type(inner.ty) => {
+                let v = if neg { n.checked_neg()? } else { n };
+                Some(LiteralRange::Int(v, v))
+            }
+            HirExprKind::Float(f) if Self::is_float_result(inner.ty) => {
+                let v = if neg { -f } else { f };
+                Some(LiteralRange::Float(v, v))
+            }
+            _ => None,
+        }
+    }
+
+    /// The range of every integer literal `body` returns on any path: a
+    /// `return` at any depth (loop bodies included), the tail, and the tails
+    /// of a tail `if`'s branches (a `match` tail lowers to such an `if`
+    /// chain). Lambdas are expressions, so their bodies are not entered.
+    fn path_int_literals(body: &[HirStmt]) -> Option<(i64, i64)> {
+        fn walk(body: &[HirStmt], tail: bool, acc: &mut Option<(i64, i64)>) {
+            let mut add = |e: &HirExpr, acc: &mut Option<(i64, i64)>| {
+                if let Some(LiteralRange::Int(v, _)) = Lowerer::literal_range(e) {
+                    *acc = Some(acc.map_or((v, v), |(lo, hi)| (lo.min(v), hi.max(v))));
+                }
+            };
+            let len = body.len();
+            for (i, stmt) in body.iter().enumerate() {
+                let is_tail = tail && i + 1 == len;
+                match stmt {
+                    HirStmt::Return(Some(e)) => add(e, acc),
+                    HirStmt::Expr(e) if is_tail => add(e, acc),
+                    HirStmt::If {
+                        then_block, else_block, ..
+                    } => {
+                        walk(then_block, is_tail, acc);
+                        if let Some(else_block) = else_block {
+                            walk(else_block, is_tail, acc);
+                        }
+                    }
+                    HirStmt::While { body, .. } | HirStmt::For { body, .. } | HirStmt::Loop { body, .. } => {
+                        walk(body, false, acc)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut acc = None;
+        walk(body, true, &mut acc);
+        acc
+    }
+
+    /// A function declared `-> <int>` returning an integer literal outside
+    /// that type's range (`-> i32` returning `5000000000`, `-> u8` returning
+    /// `300` or `-1`) is an E1003 type mismatch on every return path: the
+    /// tail, `return`, a nested `return`, an if/else tail (todo 1132). The
+    /// JIT silently truncated it. Judged by the literal's value, not by the
+    /// type the expected-target context gave it; a non-integer slot (int ->
+    /// f64 is allowed) and `u64` (a literal above `i64::MAX` is held wrapped)
+    /// are not judged.
+    pub(in crate::hir::lower) fn reject_out_of_range_return_literal(
+        &self,
+        expected: TypeId,
+        expr: &HirExpr,
+    ) -> LowerResult<()> {
+        if !Self::is_int_type(expected) || expected == TypeId::U64 {
+            return Ok(());
+        }
+        match Self::literal_range(expr) {
+            Some(range @ LiteralRange::Int(value, _)) if !Self::literal_fits(expected, range) => {
+                let func = self.current_function_name.clone().unwrap_or_default();
+                let want = self.join_type_name(expected);
+                Err(LowerError::Unsupported(format!(
+                    "{} type mismatch: `{func}` is declared to return `{want}` but returns the literal `{value}`, which is out of range for `{want}`",
+                    crate::hir::lower::error::LOWERING_TYPE_ERROR_TAG
+                )))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn unannotated_top_level_result(body: &[HirStmt]) -> (TypeId, Option<LiteralRange>) {
+        let literal = Self::literal_range;
         let returns = body.iter().filter_map(|stmt| match stmt {
             HirStmt::Return(Some(e)) => Some(e),
             _ => None,
@@ -292,8 +373,20 @@ impl Lowerer {
 
     /// `fn_result_fits` for a recorded unannotated result: a literal result
     /// fits a slot whose range holds every literal (`literal_fits`), or an
-    /// open slot.
-    fn unannotated_result_fits(&self, slot: TypeId, (result, literal): (TypeId, Option<LiteralRange>)) -> bool {
+    /// open slot. Whatever the result type, an integer literal returned on
+    /// any path must fit an integer slot (`5000000000` behind
+    /// `if x > 3: return` is not an `i32`). A `u64` slot is not judged: a
+    /// literal above `i64::MAX` is held wrapped, so its value is unknown.
+    fn unannotated_result_fits(
+        &self,
+        slot: TypeId,
+        (result, literal, path_ints): (TypeId, Option<LiteralRange>, Option<(i64, i64)>),
+    ) -> bool {
+        if let Some((lo, hi)) = path_ints {
+            if Self::is_int_type(slot) && slot != TypeId::U64 && !Self::literal_fits(slot, LiteralRange::Int(lo, hi)) {
+                return false;
+            }
+        }
         match literal {
             Some(range) => Self::literal_fits(slot, range) || self.fn_result_fits(slot, result),
             None => self.fn_result_fits(slot, result),
@@ -343,10 +436,10 @@ impl Lowerer {
     /// named a function with no annotated result before its body was lowered.
     pub(crate) fn judge_pending_fn_result_checks(&mut self) -> LowerResult<()> {
         for (symbol, slot_ret, prefix) in std::mem::take(&mut self.pending_fn_result_checks) {
-            let Some(&(result, literal)) = self.unannotated_fn_results.get(&symbol) else {
+            let Some(&(result, literal, path_ints)) = self.unannotated_fn_results.get(&symbol) else {
                 continue;
             };
-            if !self.unannotated_result_fits(slot_ret, (result, literal)) {
+            if !self.unannotated_result_fits(slot_ret, (result, literal, path_ints)) {
                 return Err(LowerError::Unsupported(format!(
                     "{prefix} `{symbol}`, whose body returns `{}`; a function value keeps one signature",
                     self.join_type_name(result)
@@ -451,7 +544,7 @@ impl Lowerer {
                             self.join_type_name(slot_ty)
                         );
                         match self.unannotated_fn_results.get(&symbol).copied() {
-                            Some((result, literal)) if !self.unannotated_result_fits(slot_ret, (result, literal)) => {
+                            Some((result, literal, path_ints)) if !self.unannotated_result_fits(slot_ret, (result, literal, path_ints)) => {
                                 return Err(LowerError::Unsupported(format!(
                                     "{prefix} `{symbol}`, whose body returns `{}`; a function value keeps one signature",
                                     self.join_type_name(result)
