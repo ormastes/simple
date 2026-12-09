@@ -980,6 +980,23 @@ spl_i64 rt_enum_new(spl_u32 enum_id, spl_u32 discriminant, spl_i64 payload) {
     return rt_heap(value);
 }
 
+spl_i64 rt_enum_new_none(spl_u32 enum_id, spl_u32 discriminant, spl_i64 payload) {
+    return rt_enum_new(enum_id, discriminant, payload);
+}
+
+void rt_enum_register_name(spl_u32 enum_id, spl_u32 discriminant, const spl_u8 *name_ptr, spl_i64 name_len, spl_i64 arity) {
+    (void)enum_id;
+    (void)discriminant;
+    (void)name_ptr;
+    (void)name_len;
+    (void)arity;
+}
+
+void rt_enum_register_renderer(spl_u32 enum_id, spl_i64 (*render)(spl_i64)) {
+    (void)enum_id;
+    (void)render;
+}
+
 spl_i64 rt_enum_payload(spl_i64 value) {
     RtEnum *enum_value = rt_as_enum(value);
     return enum_value ? enum_value->payload : rt_nil();
