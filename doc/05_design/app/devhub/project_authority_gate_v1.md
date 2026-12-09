@@ -118,3 +118,26 @@ copy isolation, invalid fields, conflicting owners and both sides of the
 ID, row-count and source-byte limits. A valid empty document padded with
 legal whitespace to 262144 bytes resolves no projects. One additional byte
 triggers the syntax-bound refusal.
+
+#### Native project binding evidence
+
+The standalone private fixture built and exited 0 at source
+`72c8c9d3ad973e0af556028df953bb2df5502345` on Linux x86-64. The admitted
+Stage 2 compiler SHA-256 was
+`11634635f66634cc8f8f56a6a5667d63ddc17f98282b99c747e570e225c53464`.
+Two native workers used `--entry-closure` and the `core-c-bootstrap` runtime.
+The executable SHA-256 was
+`468d3ca4b84132ea2bb62b93d24ae90c8629d4dbf1ca9300f2a982cd59b471ae`.
+It printed `DevHub project bindings resolved exact scoped owners, current policy, duplicate and malformed controls` after the final byte-limit refusal.
+
+Cycle 1 on `01c5d47a799f373e00f2de536a33337d38428b10` stopped before
+link because MIR lost a callable signature after unwrapping a function
+alias result. Cycle 2 ran the concrete resolver against operator SDN in
+memory. This qualifies registry loading and resolution in the private
+fixture. Transport authentication and production configuration installation
+remain separate integration steps.
+
+Local receipts, argv and the retained native fixture are under
+`/home/yoon/dev/simple-completion-a3-project-binding-native-20261209`.
+The `evidence.sha256` manifest SHA-256 is
+`eb039dd675dc3f9a529a040974adde15594e5cd5c43b1a7c9dc08187dbf89546`.
