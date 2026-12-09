@@ -19,6 +19,10 @@ pub struct DebugChildV1:
 
 val CAPTURE_LIMIT_BYTES: i64 = 67108864
 
+# Per-stream capture cap (Windows enforces it in the spawn; POSIX in the tail below).
+pub fn debug_capture_limit_v1() -> i64:
+    CAPTURE_LIMIT_BYTES
+
 fn posix_program_runnable(prog: text) -> bool:
     val script = "case \"$1\" in */*) [ -f \"$1\" ] && [ -x \"$1\" ]; exit $?;; esac; p=$PATH; [ -z \"$p\" ] && p=/usr/bin:/bin; IFS=:; for d in $p; do [ -z \"$d\" ] && d=.; if [ -f \"$d/$1\" ] && [ -x \"$d/$1\" ]; then exit 0; fi; done; exit 1"
     process_run("/bin/sh", ["-c", script, "_", prog]).2 == 0
@@ -39,15 +43,18 @@ pub fn debug_child_spawn_v1(argv: [text], out_path: text, err_path: text) -> Res
         return Err("cannot start program '{argv[0]}'")
     Ok(DebugChildV1(token: token, out_path: out_path, err_path: err_path, out_off: 0, err_off: 0, exited: false, exit_code: -1))
 
-# New bytes of `path` past `off`, and the advanced offset.
-pub fn debug_tail_v1(path: text, off: i64) -> ([u8], i64):
+# New bytes of `path` past `off` (never reading past `limit` bytes of the stream), the advanced
+# offset, and whether the capture file reached the limit, i.e. later output is not kept.
+pub fn debug_tail_capped_v1(path: text, off: i64, limit: i64) -> ([u8], i64, bool):
     if not file_exists(path):
-        return ([], off)
+        return ([], off, false)
     val size = file_size(path)
-    if size <= off:
-        return ([], off)
-    val chunk = file_read_bytes_at(path, off, size - off) ?? []
-    (chunk, off + chunk.len())
+    val reached = size >= limit
+    val end = if reached: limit else: size
+    if end <= off:
+        return ([], off, reached)
+    val chunk = file_read_bytes_at(path, off, end - off) ?? []
+    (chunk, off + chunk.len(), reached)
 
 # process_wait result -> exit state: None while running (-2); a POSIX signal death, which the
 # runtime reports as -(128+N), becomes 128+N; any other error is -1.

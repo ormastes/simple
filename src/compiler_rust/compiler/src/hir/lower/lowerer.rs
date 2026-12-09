@@ -56,6 +56,13 @@ pub(crate) struct WordArraySlot {
     pub leaf: TypeId,
 }
 
+/// The values a literal-only unannotated result spans (`unannotated_body_result`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum LiteralRange {
+    Int(i64, i64),
+    Float(f64, f64),
+}
+
 pub struct Lowerer {
     pub(super) module: HirModule,
     pub(super) globals: HashMap<String, TypeId>,
@@ -375,6 +382,24 @@ pub struct Lowerer {
     /// at registration so a module-level `val G = f` (lowered before any body)
     /// is typed as a function value rather than ANY.
     pub(super) declared_function_value_types: HashMap<String, TypeId>,
+    /// `HirType::Function` of a lowered function used as a call argument or
+    /// callee, registered once per symbol by `global_fn_value_type`: the type
+    /// registry does not intern, so registering per call grew RSS.
+    pub(super) global_fn_value_type_memo: HashMap<String, TypeId>,
+    /// The value types (registered at declaration, and once lowered) of a
+    /// function with no annotated result, mapped to its symbol. The registry
+    /// does not intern, so a TypeId names the function it was registered for,
+    /// also through a local bound to it (`val f = label`).
+    pub(super) unannotated_fn_value_owner: HashMap<TypeId, String>,
+    /// The result a lowered function with no annotated result produces
+    /// (`unannotated_body_result`: the type, and the range of a literal-only
+    /// result); its `return_type` is only ANY or VOID.
+    pub(super) unannotated_fn_results: HashMap<String, (TypeId, Option<LiteralRange>)>,
+    /// fn-value argument result checks against a function with no annotated
+    /// result whose body was not lowered yet: (symbol, slot result, message
+    /// prefix), judged once every body is lowered
+    /// (`judge_pending_fn_result_checks`).
+    pub(super) pending_fn_result_checks: Vec<(String, TypeId, String)>,
     /// Generic free functions `fn f<T>(.., x: T, ..) -> T`: name -> parameter
     /// index/name and generic parameter index of the returned type param.
     /// Erased generics type the call as Any; a struct/class argument (or
@@ -626,6 +651,10 @@ impl Lowerer {
             imported_function_value_types: HashMap::new(),
             imported_method_param_collisions: HashSet::new(),
             declared_function_value_types: HashMap::new(),
+            global_fn_value_type_memo: HashMap::new(),
+            unannotated_fn_value_owner: HashMap::new(),
+            unannotated_fn_results: HashMap::new(),
+            pending_fn_result_checks: Vec::new(),
             generic_identity_param: HashMap::new(),
             unannotated_return_fns: HashMap::new(),
             pending_uninferred_uses: Vec::new(),
@@ -748,6 +777,10 @@ impl Lowerer {
             imported_function_value_types: HashMap::new(),
             imported_method_param_collisions: HashSet::new(),
             declared_function_value_types: HashMap::new(),
+            global_fn_value_type_memo: HashMap::new(),
+            unannotated_fn_value_owner: HashMap::new(),
+            unannotated_fn_results: HashMap::new(),
+            pending_fn_result_checks: Vec::new(),
             generic_identity_param: HashMap::new(),
             unannotated_return_fns: HashMap::new(),
             pending_uninferred_uses: Vec::new(),
@@ -893,6 +926,10 @@ impl Lowerer {
             imported_function_value_types: HashMap::new(),
             imported_method_param_collisions: HashSet::new(),
             declared_function_value_types: HashMap::new(),
+            global_fn_value_type_memo: HashMap::new(),
+            unannotated_fn_value_owner: HashMap::new(),
+            unannotated_fn_results: HashMap::new(),
+            pending_fn_result_checks: Vec::new(),
             generic_identity_param: HashMap::new(),
             unannotated_return_fns: HashMap::new(),
             pending_uninferred_uses: Vec::new(),
