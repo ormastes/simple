@@ -3,6 +3,9 @@ use std.scv.db_patch.*
 use std.scv.distributed_identity.*
 use std.scv.distributed_identity_map.*
 
+# The projection owner must supply a validated retained identity generation.
+# This single-reference resolver is linear in bindings; it does not revalidate
+# the whole map for each lookup. Refuse ambiguous matching aliases.
 fn db_resolve_reference(ref: EntityRef, identities: IdentityMap) -> Result<EntityRef, text>:
     if not entity_ref_validate(ref).valid: return Err("SCVDB_ENTITY_REF")
     if val uid = ref.provisional:
@@ -10,9 +13,16 @@ fn db_resolve_reference(ref: EntityRef, identities: IdentityMap) -> Result<Entit
         return Ok(ref)
     if val alias = ref.settled:
         if alias.database_namespace != identities.database_namespace or alias.authority_epoch != identities.authority_epoch: return Err("SCVDB_ALIAS_CONTEXT")
-        for binding in identities.bindings:
+        var found: i64 = -1
+        for i in 0..identities.bindings.len():
+            val binding = identities.bindings[i]
             if binding.entity_kind == alias.entity_kind and binding.sequence == alias.sequence:
-                return Ok(entity_ref_provisional(binding.uid))
+                if found >= 0: return Err("SCVDB_IDENTITY_AMBIGUOUS")
+                found = i
+        if found >= 0:
+            val uid = identities.bindings[found].uid
+            if uid.database_namespace != identities.database_namespace or uid.entity_kind != alias.entity_kind or not entity_uid_validate(uid).valid: return Err("SCVDB_ALIAS_CONTEXT")
+            return Ok(entity_ref_provisional(uid))
     Err("SCVDB_IDENTITY_UNKNOWN")
 
 fn db_resolve_value(value: DbValue, identities: IdentityMap, depth: i64) -> Result<DbValue, text>:
@@ -66,4 +76,4 @@ fn db_resolve_operations(operations: [DbOperation], identities: IdentityMap) -> 
             RemoveSetMember(entity, field, member, dot, observed): resolved.push(DbOperation.RemoveSetMember(db_resolve_reference(entity, identities)?, field, db_resolve_value(member, identities, 0)?, dot, observed))
     Ok(resolved)
 
-export db_resolve_operations
+export db_resolve_reference, db_resolve_operations
