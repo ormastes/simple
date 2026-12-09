@@ -8,7 +8,8 @@ use std.daemon_sdk.types.{DaemonRequest}
 use std.io_runtime.{time_now_monotonic_ms, thread_sleep}
 use app.debug_broker.ids.{QualifiedSessionId, DaemonName, qualified_id_format, qualified_id_with_incarnation, next_sid}
 use app.debug_broker.state.{SessionRecordV1, SessionStateV1, TargetStateV1, record_on_owner_restart, record_close}
-use app.debug_broker.protocol_v1.{BrokerRequestV1, BrokerReplyV1, BrokerStatusV1, broker_reply_v1, validate_request, op_changes_state}
+use app.debug_broker.protocol_v1.{BrokerRequestV1, BrokerReplyV1, BrokerStatusV1, broker_reply_v1, reply_with_output, validate_request, op_changes_state}
+use app.debug_broker.output_wire.{output_wire_decode}
 use app.debug_broker.dedup.{RequestLedgerV1, AdmitV1, ledger_new, ledger_admit, ledger_record, stale_stop_check}
 use app.debug_broker.cursor.{wait_timeout_reply}
 use app.debug_broker.backend.{SessionObservationV1, BrokerBackendV1}
@@ -259,7 +260,28 @@ pub fn owner_handle_b<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, req: Bro
         case None:
             unchanged(o, backend, reject(req, BrokerStatusV1.Error, "unknown session {qid_of(req.daemon, req.sid)}", None, now))
         case Some(cur):
-            handle_existing(o, backend, req, cur, now)
+            with_journal(handle_existing(o, backend, req, cur, now), req, cur)
+
+# wait/observe replies carry the journal entries after the request's cursor (N-P1-2). When
+# the entries are capped, the reply cursor is the last delivered seq so `--after` resumes there.
+val OUTPUT_MAX_ENTRIES: i64 = 1024
+
+fn with_journal<B: BrokerBackendV1>(step: OwnerStepBV1<B>, req: BrokerRequestV1, cur: SessionRecordV1) -> OwnerStepBV1<B>:
+    if req.op != "wait" and req.op != "observe":
+        return step
+    match step.reply.status:
+        case BrokerStatusV1.Ok: ()
+        case _: return step
+    val out = step.backend.output_after(cur.id, req.after_cursor, OUTPUT_MAX_ENTRIES)
+    if out == "":
+        return step
+    var reply = reply_with_output(step.reply, out)
+    val es = output_wire_decode(out)
+    if es.len() >= OUTPUT_MAX_ENTRIES and es[es.len() - 1].seq < reply.cursor:
+        val last = es[es.len() - 1].seq
+        reply = reply_with_output(broker_reply_v1(reply.request_id, reply.status, reply.reason, reply.record, last, reply.observed_at,
+            "simple debug wait {qid_of(req.daemon, cur.id.sid)} --after {last} --timeout 5s"), out)
+    OwnerStepBV1(owner: step.owner, reply: reply, backend: step.backend)
 
 pub fn owner_run_b<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, reqs: [BrokerRequestV1], now: i64) -> OwnerRunBV1<B>:
     var cur = o
