@@ -1,6 +1,13 @@
 # Public RFC 8032 TEST 1 seed from existing jwt_rfc7519_kat_spec.
 use std.common.jwt.eddsa.{jwt_sign_eddsa_v1, jwt_verify_eddsa_v1, verify_jwt_eddsa_with_jwks_v1}
-use std.common.jwt.encode.base64url_encode
+use std.common.jwt.encode.{base64url_encode, base64url_decode_to_bytes, jwt_signing_input_bytes_v1}
+use std.common.crypto.ed25519.pure_ed25519_verify
+
+fn _same_bytes(a: [u8], b: [u8]) -> bool:
+    if a.len() != b.len(): return false
+    for i in 0..a.len():
+        if a[i] != b[i]: return false
+    true
 
 fn main() -> i64:
     val seed: [u8] = [
@@ -37,9 +44,31 @@ fn main() -> i64:
     print "PASS exact EdDSA JWT known answer"
     val verified = verify_jwt_eddsa_with_jwks_v1(token.unwrap(), jwks)
     if verified.is_err() or verified.unwrap() != payload: return 16
-    val raw = jwt_verify_eddsa_v1(token.unwrap(), pubkey)
-    if raw.is_err() or raw.unwrap() != payload: return 17
     val bad_payload = pieces[0] + "." + base64url_encode("{\"sub\":\"changed\"}") + "." + pieces[2]
     if verify_jwt_eddsa_with_jwks_v1(bad_payload, jwks).is_ok(): return 18
-    print "PASS strict and raw EdDSA roundtrip and tampered payload refusal"
+    print "PASS strict EdDSA roundtrip and tampered payload refusal"
+    # Isolate the old raw helper's exact fixture key and segment-access path.
+    val decoded_pubkey = base64url_decode_to_bytes("11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo")
+    if not _same_bytes(pubkey, decoded_pubkey):
+        print "raw diagnostic: literal RFC public key differs from decoded JWK"
+        return 19
+    val indexed_input = jwt_signing_input_bytes_v1(pieces[0] + "." + pieces[1])
+    val indexed_sig = base64url_decode_to_bytes(pieces[2])
+    if not pure_ed25519_verify(pubkey, indexed_input, indexed_sig):
+        print "raw diagnostic: direct public-key verification rejected indexed input"
+        return 20
+    print "PASS direct RFC public-key verification of indexed signing input"
+    var legacy_parts = token.unwrap().split(".")
+    val legacy_input = jwt_signing_input_bytes_v1(legacy_parts.get(0) + "." + legacy_parts.get(1))
+    val legacy_sig = base64url_decode_to_bytes(legacy_parts.get(2))
+    print "raw diagnostic: legacy signing input bytes={legacy_input.len()} match={_same_bytes(legacy_input, indexed_input)} signature bytes={legacy_sig.len()} match={_same_bytes(legacy_sig, indexed_sig)}"
+    match jwt_verify_eddsa_v1(token.unwrap(), pubkey):
+        case Err(reason):
+            print "raw diagnostic: error={reason}"
+            return 17
+        case Ok(observed):
+            if observed != payload:
+                print "raw diagnostic: unexpected payload={observed}"
+                return 17
+    print "PASS raw EdDSA roundtrip"
     0
