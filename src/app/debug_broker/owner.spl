@@ -86,9 +86,6 @@ fn probe_disconnected_reply(req: BrokerRequestV1, rec: SessionRecordV1, now: i64
     broker_reply_v1(req.request_id, BrokerStatusV1.ProbeDisconnected, "probe disconnected; target state unknown", Some(rec),
         rec.output_cursor, now, "reattach: observe {qid_of(req.daemon, rec.id.sid)} (the next op retries the probe)")
 
-fn is_probe_op(op: text) -> bool:
-    op == "observe" or op == "resume" or op == "step"
-
 fn stored_record(obs: SessionObservationV1, id: QualifiedSessionId) -> SessionRecordV1:
     val r = obs.record
     SessionRecordV1(id: id, backend: r.backend, target: r.target, session: r.session,
@@ -154,8 +151,15 @@ fn handle_session_op<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, req: Brok
                 rec = SessionRecordV1(id: rec.id, backend: rec.backend, target: rec.target, session: SessionStateV1.Detached,
                     stop_generation: rec.stop_generation, output_cursor: rec.output_cursor,
                     last_observed_at: rec.last_observed_at, core: rec.core, exit_code: rec.exit_code)
-            if is_probe_op(req.op) and rec.session == SessionStateV1.Detached:
+            if rec.session == SessionStateV1.Detached and req.op == "observe":
                 return finish(o, be, req, probe_disconnected_reply(req, rec, now), put_record(o.records, rec), o.sid_counter)
+            if rec.session == SessionStateV1.Detached and (req.op == "resume" or req.op == "step"):
+                # The action was sent, then the probe dropped before it was confirmed: the outcome
+                # is unknown (never probe_disconnected, which promises nothing reached the hardware).
+                val unk = broker_reply_v1(req.request_id, BrokerStatusV1.OutcomeUnknown,
+                    "probe dropped after {req.op} was sent; outcome unknown", Some(rec), rec.output_cursor, now,
+                    "simple debug observe {qid_of(req.daemon, rec.id.sid)} (check the stop generation before acting again)")
+                return finish(o, be, req, unk, put_record(o.records, rec), o.sid_counter)
             finish(o, be, req, ok_reply(req, rec, now), put_record(o.records, rec), o.sid_counter)
 
 # wait = repeated observe until the stop generation, the output cursor or the target state
