@@ -76,7 +76,6 @@ Options:
   --verify                   Verify ELF64/PE32+/Mach-O format & target arch
   --smoke-host               Run live JSON-RPC / --help smoke checks on host-runnable binaries
   --dry-run                  Print resolved target + tool plan without building
-  --tools-per-job <1..4>     Include GitHub Actions tool shards in --dry-run output
   --list-platforms           List supported platforms and exit
   --list-tools               List supported tools and their entrypoints and exit
   --selftest                 Run isolated self-tests and exit
@@ -252,40 +251,6 @@ resolve_tools_csv() {
   IFS=$_old_ifs
   echo "$_out_csv"
 }
-
-# TOOLS_CSV is the ordered, de-duplicated catalog result. Keep an adjacent
-# caret_suite/cs pair in one build job: cs may copy the binary just built by
-# caret_suite. Job IDs are strings in the workflow matrix wire format.
-tool_shards_json() (
-  _width=$2
-  _id=1
-  _count=0
-  _batch=""
-  _previous=""
-  # Isolate word splitting and disable pathname expansion for catalog keys.
-  set -f
-  IFS=,
-  printf '['
-  for _tool in $1; do
-    case "$_tool" in
-      '') continue ;;
-      *[!A-Za-z0-9_-]*) exit 2 ;;
-    esac
-    if [ "$_count" -ge "$_width" ] && [ "$_previous:$_tool" != "caret_suite:cs" ]; then
-      printf '{"id": "%d", "tools": "%s"}, ' "$_id" "$_batch"
-      _id=$((_id + 1))
-      _count=0
-      _batch=""
-    fi
-    _batch="${_batch:+$_batch,}$_tool"
-    _count=$((_count + 1))
-    _previous=$_tool
-  done
-  if [ "$_count" -gt 0 ]; then
-    printf '{"id": "%d", "tools": "%s"}' "$_id" "$_batch"
-  fi
-  printf ']\n'
-)
 
 # Resolve tool metadata into TOOL_ENTRY, TOOL_KIND, TOOL_EXTRA_SOURCES
 resolve_tool() {
@@ -927,7 +892,6 @@ FREEBSD_SYSROOT=""
 VERIFY=0
 SMOKE_HOST=0
 DRY_RUN=0
-TOOLS_PER_JOB=
 DO_LIST_PLATFORMS=0
 DO_LIST_TOOLS=0
 DO_SELFTEST=0
@@ -976,7 +940,6 @@ while [ "$#" -gt 0 ]; do
     --verify) VERIFY=1; shift ;;
     --smoke-host) SMOKE_HOST=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
-    --tools-per-job) TOOLS_PER_JOB=${2:?}; shift 2 ;;
     --list-platforms) DO_LIST_PLATFORMS=1; shift ;;
     --list-tools) DO_LIST_TOOLS=1; shift ;;
     --selftest) DO_SELFTEST=1; shift ;;
@@ -985,12 +948,6 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-if [ -n "$TOOLS_PER_JOB" ]; then
-  case "$DRY_RUN:$TOOLS_PER_JOB" in
-    1:[1-4]) ;;
-    *) echo "cross-compile-platform-tools: --tools-per-job requires --dry-run and a size from 1 through 4" >&2; exit 2 ;;
-  esac
-fi
 [ "$DO_SELFTEST" -eq 1 ] && run_selftest
 if [ "$DO_LIST_PLATFORMS" -eq 1 ]; then
   for _p in $ALL_PLATFORMS; do
@@ -1059,11 +1016,6 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "LIBRARY_UNITS=$LIBRARY_UNITS"
   echo "CACHE_SCOPE=tools-$T_PLATFORM-$VARIANT"
   echo "TOOLS=$TOOLS_CSV"
-  if [ -n "$TOOLS_PER_JOB" ]; then
-    [ -n "$TOOLS_CSV" ] || { echo "cross-compile-platform-tools: tool shard plan is empty" >&2; exit 2; }
-    _shards=$(tool_shards_json "$TOOLS_CSV" "$TOOLS_PER_JOB") || exit 2
-    printf 'TOOL_SHARDS_JSON=%s\n' "$_shards"
-  fi
   for _t in $(printf '%s' "$TOOLS_CSV" | tr ',' ' '); do
     resolve_tool "$_t"
     if [ "$TOOL_KIND" = "lib" ]; then
