@@ -704,6 +704,39 @@ rows as the base.
   asserted that 1,000 returned arrays stay live. The caller now releases
   them, so the rows assert the values only.
 
+## 5c. Fresh text returned by a call (todo 1125, 2026-12-09)
+
+A string a call returns had no owner: only `+`, `to_string` and scalar
+conversions counted as fresh (`is_fresh_string_expr`), so `bang(w).len()`,
+`val t = bang(w)` and `bang(w) == "x"` leaked one string per evaluation
+(1.27 GB at 2e7 calls). Same shape as S3's fresh arrays:
+
+- **Callee proof** (`array_move.rs` `compute_fresh_texts`, `BorrowSummary::
+  returns_fresh_text`): a `-> text` free function whose every `return_leaves`
+  result is a fresh string, an interned literal (shared-flagged, so
+  `rt_string_free` refuses it), a `string_overwrite_locals` accumulator, or a
+  call to another such function (greatest fixpoint). A parameter, global,
+  field, element, method result (`trim` may return its receiver) or
+  `rt_value_to_string` of text is never a leaf.
+- **Lambdas** (`fresh_text_lambda_locals`): a local bound once to a lambda
+  whose leaves are fresh, and only ever called. An untyped body `w + "!"`
+  qualifies when an operand is statically text (`rt_any_add` concatenates).
+- **Caller confirmation**: the call must lower through the plain `Call` arm
+  (or the lambda's call) and its own result register is recorded in
+  `fresh_text_call_regs`; a converted register is not admitted.
+- **Release sites**: a let-bound local (S1 block release), a `+` piece, an
+  `rt_string_concat` interpolation piece (never an `rt_value_to_string`
+  argument, which returns a string argument itself), a text `==`/`!=`
+  operand, a `print` argument, and the receiver of a builtin scalar text
+  query (`len`, `contains`, ...; never a user `text.m` or UFCS function, and
+  for an `any` receiver no linked `*.method` at all, since codegen's suffix
+  scan may bind a bare method to one).
+
+Not admitted yet (leaks, never a wrong free): call-argument temporaries,
+builtin/method results, `T.m` callees, a tail `if` statement, call writes to
+an accumulator, and typed/any lambda results bound by `val`. Spec:
+`test/01_unit/compiler_core/interpreter/jit_fresh_text_call_release_spec.spl`.
+
 ## 6. Open owner decisions
 
 - **D1. Which memory model governs.** `memory.md` says GC is the default domain; the

@@ -949,7 +949,7 @@ impl<'a> MirLowerer<'a> {
                     };
                     boxed_arg_regs.push(boxed);
                 } else {
-                    if super::array_move::is_fresh_string_expr(arg) {
+                    if self.is_owned_fresh_text(arg, arg_reg) {
                         fresh_print_strings.push(arg_reg);
                     }
                     boxed_arg_regs.push(arg_reg);
@@ -1007,7 +1007,15 @@ impl<'a> MirLowerer<'a> {
         {
             args.iter()
                 .zip(arg_regs.iter())
-                .filter_map(|(arg, reg)| super::array_move::is_fresh_string_expr(arg).then_some(*reg))
+                .filter_map(|(arg, reg)| {
+                    // Todo 1125: a fresh-text call result only as a concat
+                    // piece. `rt_value_to_string` returns a string argument
+                    // itself (Rust and C runtimes), so dropping one there
+                    // would free the conversion's result.
+                    (super::array_move::is_fresh_string_expr(arg)
+                        || (name == "rt_string_concat" && self.is_owned_fresh_text(arg, *reg)))
+                    .then_some(*reg)
+                })
                 .collect()
         } else {
             Vec::new()

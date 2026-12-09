@@ -376,6 +376,17 @@ pub struct MirLowerer<'a> {
     /// (`borrow_summary`) must be lowered that way, and a `Let` treats a call
     /// result as a fresh array only when it is exactly this register.
     pub(super) last_plain_call: Option<(String, crate::mir::VReg)>,
+    /// Todo 1125: result registers of plain direct calls (see
+    /// `last_plain_call`) to a function that returns a string only the caller
+    /// holds (`BorrowSummary::returns_fresh_text`). Per function.
+    pub(super) fresh_text_call_regs: HashSet<crate::mir::VReg>,
+    /// Todo 1125: the fresh-text receiver (by HIR address) of the method call
+    /// being lowered, and once lowered, its register and the block it was
+    /// produced in (`lower_expr`).
+    /// Todo 1125: lambda locals whose every call returns a fresh string
+    /// (`array_move::fresh_text_lambda_locals`). Per function.
+    pub(super) fresh_text_lambdas: HashSet<usize>,
+    pub(super) fresh_text_receiver: Option<(usize, Option<(crate::mir::VReg, BlockId)>)>,
     /// Todo 898 (a): the innermost `p.push(a)` node of the chain a
     /// `push_copy_lets` binding is about to lower
     /// (`array_move::pushed_chain_head`). `lower_push_receiver` takes it when
@@ -650,6 +661,9 @@ impl<'a> MirLowerer<'a> {
             block_release_ready: HashMap::new(),
             borrow_summary: Default::default(),
             last_plain_call: None,
+            fresh_text_call_regs: HashSet::new(),
+            fresh_text_receiver: None,
+            fresh_text_lambdas: HashSet::new(),
             push_chain_copy_head: None,
             last_plain_method: None,
             last_method_result: None,
@@ -749,6 +763,9 @@ impl<'a> MirLowerer<'a> {
             block_release_ready: HashMap::new(),
             borrow_summary: Default::default(),
             last_plain_call: None,
+            fresh_text_call_regs: HashSet::new(),
+            fresh_text_receiver: None,
+            fresh_text_lambdas: HashSet::new(),
             push_chain_copy_head: None,
             last_plain_method: None,
             last_method_result: None,
@@ -3829,6 +3846,8 @@ impl<'a> MirLowerer<'a> {
         }
         self.block_release_ready.clear();
         self.last_plain_call = None;
+        self.fresh_text_call_regs.clear();
+        self.fresh_text_receiver = None;
         self.last_plain_method = None;
         self.last_method_result = None;
         self.struct_init_raw_fields.clear();
@@ -3857,6 +3876,11 @@ impl<'a> MirLowerer<'a> {
                 &self.inject_functions,
                 self.block_array_release.then_some(&self.borrow_summary),
             );
+        self.fresh_text_lambdas = if self.block_array_release {
+            super::array_move::fresh_text_lambda_locals(func, Some(&self.borrow_summary))
+        } else {
+            HashSet::new()
+        };
         self.struct_release_ready.clear();
         self.closure_owned_results.clear();
         self.struct_return_releases =
