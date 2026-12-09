@@ -173,6 +173,26 @@ val open = db.query_by_status(BugStatus.Open)
 db.save()
 ```
 
+### Bug closure evidence gate (explicit synchronous tier)
+
+`std.nogc_sync_mut.database.bug_close_gate` exports the CU-015 lexical check:
+
+```simple:skip
+use std.nogc_sync_mut.database.bug_close_gate.{bug_close_gate}
+
+val reason = bug_close_gate("test/nested/space name_spec.spl", "test/nested/valid_spec.spl", true, true)
+# reason == "" for the supplied evidence names and existence flags
+```
+
+Signature: `bug_close_gate(reproducer: text, prevention: text, reproducer_exists: bool, prevention_exists: bool) -> text`.
+
+- The two evidence paths must be nonempty, repository-relative slash-separated spellings ending `_spec.spl`. The lexical rule rejects an initial slash, any `..` substring, `//`, backslash, colon, newline, carriage return, tab, or a standalone `.` path component. Embedded spaces are allowed.
+- Reproducer and prevention strings must differ. Both caller-supplied existence flags must be true. An empty return means the lexical gate accepted these inputs; a nonempty return is a rejection message, not a machine-readable error code. Checks occur in order: reproducer spelling, prevention spelling, distinctness, reproducer existence, prevention existence.
+- This synchronous helper reads and writes no files, resolves no path or snapshot, and grants no closure authority. It takes text values and booleans, returns text, and does not expose a borrowed resource or cancellation handle. It can construct a diagnostic string; no allocation-free or cross-runtime performance guarantee is made. The caller owns evidence lookup, authorization and exact revision validation before any state transition. Do not supply fabricated existence flags in a real closure request.
+- The import is explicit for the guarded `nogc_sync_mut` source module. No default-tier alias, installed SDK compatibility or all-backend guarantee is asserted here.
+
+**Source and conformance:** [module](../../../../src/lib/nogc_sync_mut/database/bug_close_gate.spl), [native fixture](../../../../test/fixtures/bug/closure_path_native/main.spl), [receipt](../../../08_tracking/evidence/completion_a5_closure_path_native_2026-12-09.md). At source `4a4437dc1aef`, the admitted Stage2/core-c-bootstrap standalone fixture executed 21 checks, including the example, and exited successfully. The example supplies synthetic existence flags, not filesystem evidence. Installed compiler/backend and complete BugDB closure qualification remain open.
+
 ### TestDatabase
 
 Track test execution results, timing, and flakiness.
