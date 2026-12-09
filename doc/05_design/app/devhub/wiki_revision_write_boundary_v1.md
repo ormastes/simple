@@ -33,7 +33,9 @@ separate from this hosted SPipe Wiki work.
 2. DevHub performs immediate project Edit (or distinct WikiPromote) admission
    using verified authority and durable-intent permit, before resolving write
    paths or materializing content. Read grants do not authorize writes.
-   Opaque user selectors may identify the intended page and expected revision;
+   Project grants authorize only the matching canonical Project scope, not
+   common, organization, user or host scopes. Opaque user selectors may
+   identify the intended page and expected revision;
    caller-supplied repository paths, refs, policy or permission are not trust.
 3. The actual mount writer validates the page path and bounded UTF-8, creates
    an isolated draft from exactly the expected immutable parent, and computes
@@ -41,7 +43,14 @@ separate from this hosted SPipe Wiki work.
    or equivalent tree construction; no arbitrary shared worktree/index
    mutation. Publish through a guarded atomic comparison of current owning
    revision against the expected revision. Competing updates must not race
-   between a preflight check and publication.
+   between a preflight check and publication. Before the guarded publication,
+   require the owning durable-intent acknowledgment binding canonical project
+   and mount, operation identity, expected parent, page and content digest,
+   and verified caller. Revalidate current authority/session generation,
+   policy revision, permit validity and exact project/mount/operation at
+   publication, including after reopening a persisted draft. Refuse
+   publication if acknowledgment fails or authority has changed; a stored
+   draft is not a deferred grant.
 4. A revision conflict returns the current authorized revision and preserves
    both drafts without changing the current authoritative generation. A durable
    success receipt binds owner, old/new revision, exact page/digest, principal,
@@ -75,6 +84,9 @@ contract above exists; no production/cache/remote writes.
 - Reject unauthorized/cross-scope or Read-only requests before candidate
   construction; reject stale policy and invalid path/encoding/size. Verify
   no unauthorized generation or path appears in the actual repository.
+  Prepare a draft, revoke or expire the caller's permit/session, then
+  attempt publication: refuse and assert the actual ref/content unchanged.
+  Also refuse a failed durable-intent acknowledgment with unchanged ref.
 - Restart after draft construction and after the guarded publication but
   before receipt; recover actual ref/content and reconcile the same operation.
   The scoped reader returns only matching generation and content. Verify
