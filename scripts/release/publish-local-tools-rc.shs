@@ -333,7 +333,8 @@ spk_asset_pattern() {
 resolve_compiler_from_rc() {
   _rcf_plat=$1
   _rcf_rc_tag=$2
-  _rcf_work=$3
+  # /c/... form: GNU tar under Git Bash reads a C:/... archive name as a remote host.
+  _rcf_work=$(CDPATH= cd -- "$3" && pwd -P)
   command -v gh >/dev/null 2>&1 || {
     echo "publish-local-tools-rc: gh CLI is required when --compiler is omitted" >&2
     return 1
@@ -541,7 +542,7 @@ EOF
   _st_mpkg="$_st_tmp/pkg/simple-mcp-1.0.0-rc.9-${_st_host}.tar.gz"
   [ -f "$_st_tpkg" ] && [ -f "${_st_tpkg}.sha256" ] || { echo "SELFTEST FAIL: missing packaged tools archive or sha256" >&2; exit 1; }
   [ -f "$_st_mpkg" ] && [ -f "${_st_mpkg}.sha256" ] || { echo "SELFTEST FAIL: missing packaged mcp archive or sha256" >&2; exit 1; }
-  tar -tzf "$_st_tpkg" | grep -Fq "lib/libsimple_editor.a" || { echo "SELFTEST FAIL: missing lib/libsimple_editor.a in tools archive" >&2; exit 1; }
+  (cd "$_st_tmp/pkg" && tar -tzf "${_st_tpkg##*/}") | grep -Fq "lib/libsimple_editor.a" || { echo "SELFTEST FAIL: missing lib/libsimple_editor.a in tools archive" >&2; exit 1; }
   verify_sha256_file "$_st_tpkg" "${_st_tpkg}.sha256" || { echo "SELFTEST FAIL: tools sha256 verification failed" >&2; exit 1; }
   verify_sha256_file "$_st_mpkg" "${_st_mpkg}.sha256" || { echo "SELFTEST FAIL: mcp sha256 verification failed" >&2; exit 1; }
   grep -Fq "release_status: ready" "$_st_manifest" || { echo "SELFTEST FAIL: manifest not ready" >&2; exit 1; }
@@ -570,6 +571,13 @@ simple-bootstrap-1.0.0-rc.80-x86_64-pc-windows-msvc.spk"
     echo "SELFTEST FAIL: SPK pattern matched .spk.sha256" >&2
     exit 1
   fi
+  # A live run with no --tag/--simple-rc-tag must refuse the VERSION-derived tag
+  # (the unreachable repo and compiler keep this offline even if it did not).
+  _st_live=$(sh "$0" --repo selftest.invalid/none --compiler "$_st_tmp/no-such-compiler" 2>&1 || true)
+  case "$_st_live" in
+    *"derived from the VERSION file"*) ;;
+    *) echo "SELFTEST FAIL: live publish accepted a VERSION-derived tools tag" >&2; exit 1 ;;
+  esac
 
   echo "PASS — publish-local-tools-rc selftest (args, host=$_st_host, dry-run, mock package + payload + manifest qualified)"
   exit 0
@@ -632,6 +640,13 @@ validate_platform "$PLATFORM" || exit $?
 TOOLS_CSV=$(resolve_tools_spec "$TOOLS_SPEC") || exit $?
 resolve_cross_compile_tools_arg "$TOOLS_SPEC" "$TOOLS_CSV"
 
+# The VERSION file lags the published RC line, so a tag derived from it alone
+# is never published: it would create a wrongly numbered immutable release.
+TAG_FROM_VERSION_FILE=0
+case "$TOOLS_TAG:$SIMPLE_RC_TAG" in
+  :rc-*|:compiler-v*) ;;
+  :*) TAG_FROM_VERSION_FILE=1 ;;
+esac
 TOOLS_TAG=$(derive_tools_tag "$TOOLS_TAG" "$SIMPLE_RC_TAG") || exit $?
 TOOLS_VER=$(tag_to_version "$TOOLS_TAG")
 VAR_SFX=""
@@ -680,6 +695,11 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "MANIFEST=$OUT_DIR/platform-wide-tools-rc-manifest.sdn"
   exit 0
 fi
+
+[ "$TAG_FROM_VERSION_FILE" -eq 0 ] || {
+  echo "publish-local-tools-rc: refusing to publish $TOOLS_TAG derived from the VERSION file; pass --tag or --simple-rc-tag" >&2
+  exit 2
+}
 
 printf '%s\n' "$SOURCE_REV" | grep -Eq '^[0-9a-f]{40}$' || {
   echo "publish-local-tools-rc: valid 40-hex git HEAD required in $REPO_ROOT (got '$SOURCE_REV')" >&2
