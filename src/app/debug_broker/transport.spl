@@ -10,6 +10,9 @@ use std.io_runtime.{read_file_text, file_exists, mkdir_p, is_dir, host_os, dir_l
 use std.nogc_sync_mut.io.file_ops.{package_chmod, file_mode_bits}
 use app.debug_broker.protocol_v1.{BrokerRequestV1, BrokerReplyV1, BrokerStatusV1, broker_request_v1, broker_reply_v1, request_encode, reply_decode, op_changes_state, reply_from_spool_timeout}
 use std.common.debug.contracts_v1.{debug_wire_v1}
+use app.debug_broker.private_acl.{private_dir_status_windows, private_dir_status_word}
+use std.daemon_sdk.client.{daemon_submit, daemon_poll_result}
+use std.io_runtime.{time_now_monotonic_ms}
 
 pub enum OwnerHealthV1:
     Live(incarnation: i64)
@@ -31,14 +34,13 @@ fn config_dir(cfg: DaemonConfig) -> text:
     cfg.lock_path.substring(0, i)
 
 # Create `path` private to the current user, or fail closed. POSIX: mkdir -p, then chmod 0700 and
-# verify the mode (this also tightens a dir that already existed). Windows: chmod is not an ACL
-# primitive; the dir is created under the user's profile/workspace whose default ACL is user-only,
-# and the dir must exist.
+# verify the mode (this also tightens a dir that already existed). Windows: the DACL is reset to
+# the current user and read back (private_acl.spl); Unverified (icacls unusable) fails closed.
 pub fn broker_private_dir(path: text) -> bool:
     if not mkdir_p(path):
         return false
     if host_os() == "windows":
-        return is_dir(path)
+        return private_dir_status_word(private_dir_status_windows(path)) == "private"
     if package_chmod(path, 448) != 0:
         return false
     match file_mode_bits(path):
@@ -53,6 +55,11 @@ pub fn broker_prepare_dirs(cfg: DaemonConfig) -> bool:
     val i = d.last_index_of("/")
     if i > 0 and not mkdir_p(d.substring(0, i)):
         return false
+    if host_os() == "windows":
+        # icacls costs ~2 s a spawn: reset+verify the daemon dir once; its children are created
+        # under it and inherit the user-only DACL; pre-existing children are reset to inherit
+        # when the dir is repaired (private_acl.spl; private_acl_spec re-verifies them).
+        return broker_private_dir(d) and mkdir_p(cfg.request_dir) and mkdir_p(cfg.response_dir) and mkdir_p("{d}/sessions") and mkdir_p("{d}/ledger")
     broker_private_dir(d) and broker_private_dir(cfg.request_dir) and broker_private_dir(cfg.response_dir) and broker_private_dir("{d}/sessions") and broker_private_dir("{d}/ledger")
 
 # Exclusive owner creation: exactly one caller gets acquired == true.
@@ -66,7 +73,10 @@ pub fn broker_owner_release(receipt: DaemonLockReceiptV1) -> bool:
 # One call, one request id. A lost ack on a mutation is OutcomeUnknown under the SAME
 # id; the client never mints a replacement id (a retry is the caller re-sending `req`).
 pub fn broker_call(cfg: DaemonConfig, req: BrokerRequestV1, timeout_ms: i64) -> BrokerReplyV1:
-    broker_prepare_dirs(cfg)
+    # N4-P2-4: the owner prepares (and on Windows ACL-locks) the dirs; a client only creates
+    # them when they are missing, so an ordinary call never spawns icacls.
+    if not file_exists(cfg.request_dir) or not file_exists(cfg.response_dir):
+        broker_prepare_dirs(cfg)
     val resp = daemon_submit_and_wait(request_encode(req), cfg, timeout_ms)
     if resp.request_id == "" and resp.status == -1:
         if op_changes_state(req.op):
@@ -137,3 +147,38 @@ pub fn broker_may_replace_owner(h: OwnerHealthV1) -> bool:
     match h:
         case OwnerHealthV1.Absent: true
         case _: false
+
+# A wait slice is short so that owner loss is noticed in well under 2 s (A12).
+val WATCH_SLICE_MS: i64 = 250
+
+# Same single request id as broker_call, but the wait re-checks the owner between slices: a dead
+# lock holder, or an incarnation other than the one the request named, ends the wait at once
+# instead of at the spool deadline. Reads answer OwnerLost; a mutation, whose effect cannot be
+# known, answers OutcomeUnknown under the SAME id.
+pub fn broker_call_watching(cfg: DaemonConfig, req: BrokerRequestV1, timeout_ms: i64) -> BrokerReplyV1:
+    # No broker_prepare_dirs here: the owner prepared its dirs, and on Windows that costs seconds.
+    val id = daemon_submit(request_encode(req), cfg)
+    if id == "":
+        return broker_reply_v1(req.request_id, BrokerStatusV1.OwnerLost, "no live broker owner", None, 0, 0, "")
+    val deadline = time_now_monotonic_ms() + timeout_ms
+    while true:
+        val resp = daemon_poll_result(id, cfg, WATCH_SLICE_MS)
+        if resp.request_id != "":
+            match reply_decode(resp):
+                case Ok(r): return r
+                case Err(e): return broker_reply_v1(req.request_id, BrokerStatusV1.Error, "bad reply: {e}", None, 0, 0, "")
+        if not broker_owner_current(cfg, req.incarnation):
+            if op_changes_state(req.op):
+                return reply_from_spool_timeout(req)
+            return broker_reply_v1(req.request_id, BrokerStatusV1.OwnerLost, "broker owner exited or was replaced while waiting", None, 0, 0, "")
+        if time_now_monotonic_ms() >= deadline:
+            break
+    if op_changes_state(req.op):
+        return reply_from_spool_timeout(req)
+    broker_reply_v1(req.request_id, BrokerStatusV1.Error, "no reply within deadline", None, 0, 0, "")
+
+fn broker_owner_current(cfg: DaemonConfig, incarnation: i64) -> bool:
+    if not is_daemon_running(cfg.lock_path):
+        return false
+    val now = broker_read_incarnation(cfg)
+    incarnation == 0 or now == 0 or now == incarnation

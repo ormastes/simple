@@ -2334,6 +2334,108 @@ int64_t rt_cuda_device_get_attribute(int64_t device, int64_t attribute) {
     return result;
 }
 
+/* CUDA-Vulkan external memory and semaphore interop forwarders
+ * (`src/lib/nogc_sync_mut/gpu/engine2d/sffi_cuda.spl`). Mirrors
+ * `cuda_runtime.rs` 1:1 with fail-closed unavailable sentinels (0 for
+ * bool/devptr queries, -3 for handles/status) when no CUDA provider
+ * library is loaded so Engine2D native builds link cleanly on non-CUDA
+ * hosts (e.g. macOS). */
+int64_t rt_cuda_vulkan_interop_supported(int64_t cuda_dev) {
+    typedef int64_t (*Fn)(int64_t);
+    SimpleGpuCallPinV1 pin;
+    int64_t result;
+    if (!simple_gpu_call_acquire_v1(
+            SIMPLE_GPU_BACKEND_CUDA, "rt_cuda_vulkan_interop_supported", &pin))
+        return 0;
+    result = ((Fn)pin.symbol)(cuda_dev);
+    simple_gpu_call_release_v1(&pin);
+    return result;
+}
+
+int64_t rt_cuda_import_external_memory_fd(int64_t fd, int64_t size) {
+    typedef int64_t (*Fn)(int64_t, int64_t);
+    SimpleGpuCallPinV1 pin;
+    int64_t result;
+    if (!simple_gpu_call_acquire_v1(
+            SIMPLE_GPU_BACKEND_CUDA, "rt_cuda_import_external_memory_fd", &pin))
+        return -3;
+    result = ((Fn)pin.symbol)(fd, size);
+    simple_gpu_call_release_v1(&pin);
+    return result;
+}
+
+int64_t rt_cuda_external_memory_devptr(int64_t handle) {
+    typedef int64_t (*Fn)(int64_t);
+    SimpleGpuCallPinV1 pin;
+    int64_t result;
+    if (!simple_gpu_call_acquire_v1(
+            SIMPLE_GPU_BACKEND_CUDA, "rt_cuda_external_memory_devptr", &pin))
+        return 0;
+    result = ((Fn)pin.symbol)(handle);
+    simple_gpu_call_release_v1(&pin);
+    return result;
+}
+
+int64_t rt_cuda_destroy_external_memory(int64_t handle) {
+    typedef int64_t (*Fn)(int64_t);
+    SimpleGpuCallPinV1 pin;
+    int64_t result;
+    if (!simple_gpu_call_acquire_v1(
+            SIMPLE_GPU_BACKEND_CUDA, "rt_cuda_destroy_external_memory", &pin))
+        return -3;
+    result = ((Fn)pin.symbol)(handle);
+    simple_gpu_call_release_v1(&pin);
+    return result;
+}
+
+int64_t rt_cuda_import_external_semaphore_fd(int64_t fd) {
+    typedef int64_t (*Fn)(int64_t);
+    SimpleGpuCallPinV1 pin;
+    int64_t result;
+    if (!simple_gpu_call_acquire_v1(
+            SIMPLE_GPU_BACKEND_CUDA, "rt_cuda_import_external_semaphore_fd", &pin))
+        return -3;
+    result = ((Fn)pin.symbol)(fd);
+    simple_gpu_call_release_v1(&pin);
+    return result;
+}
+
+int64_t rt_cuda_wait_external_semaphore(int64_t sem_handle, int64_t stream) {
+    typedef int64_t (*Fn)(int64_t, int64_t);
+    SimpleGpuCallPinV1 pin;
+    int64_t result;
+    if (!simple_gpu_call_acquire_v1(
+            SIMPLE_GPU_BACKEND_CUDA, "rt_cuda_wait_external_semaphore", &pin))
+        return -3;
+    result = ((Fn)pin.symbol)(sem_handle, stream);
+    simple_gpu_call_release_v1(&pin);
+    return result;
+}
+
+int64_t rt_cuda_signal_external_semaphore(int64_t sem_handle, int64_t stream) {
+    typedef int64_t (*Fn)(int64_t, int64_t);
+    SimpleGpuCallPinV1 pin;
+    int64_t result;
+    if (!simple_gpu_call_acquire_v1(
+            SIMPLE_GPU_BACKEND_CUDA, "rt_cuda_signal_external_semaphore", &pin))
+        return -3;
+    result = ((Fn)pin.symbol)(sem_handle, stream);
+    simple_gpu_call_release_v1(&pin);
+    return result;
+}
+
+int64_t rt_cuda_destroy_external_semaphore(int64_t sem_handle) {
+    typedef int64_t (*Fn)(int64_t);
+    SimpleGpuCallPinV1 pin;
+    int64_t result;
+    if (!simple_gpu_call_acquire_v1(
+            SIMPLE_GPU_BACKEND_CUDA, "rt_cuda_destroy_external_semaphore", &pin))
+        return -3;
+    result = ((Fn)pin.symbol)(sem_handle);
+    simple_gpu_call_release_v1(&pin);
+    return result;
+}
+
 /* 11 C-ABI params (module, the Simple `text` func_name as ONE NUL-terminated
  * C string, then grid/block/shared_bytes/stream/args_ptr) matching
  * rt_cuda_launch_kernel_ex's Rust signature exactly. The name has no

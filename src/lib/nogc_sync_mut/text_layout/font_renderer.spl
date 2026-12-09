@@ -1035,9 +1035,10 @@ fn _managed_face_memo_misses() -> i64:
     _managed_face_memo_miss_count
 
 fn _managed_face_load(ttf_path: text) -> FontFaceBytes:
-    if selected_font_asset_candidate_for_path(ttf_path).is_none():
+    val cand_identity = selected_font_asset_identity_for_path(ttf_path)
+    if cand_identity == "":
         return FontFaceBytes(bytes: [])
-    val key = ttf_path + "|" + selected_font_asset_identity_for_path(ttf_path) + "|" + (env_get("SIMPLE_ASSET_ROOT") ?? "") + "|" + (env_get("SIMPLE_RUNTIME_MODE") ?? "")
+    val key = ttf_path + "|" + cand_identity + "|" + (env_get("SIMPLE_ASSET_ROOT") ?? "") + "|" + (env_get("SIMPLE_RUNTIME_MODE") ?? "")
     val active_lock = _browser_default_font_lock_acquire()
     var index: i64 = 0
     while index < _managed_face_memo_keys.len():
@@ -1980,10 +1981,9 @@ class FontRenderer:
     fn selected_face_has_glyph(codepoint: i32) -> bool:
         """True only when the active selected face maps this codepoint to a
         nonzero glyph. Bitmap/vector fallback and `.notdef` do not count."""
-        val active = self.ttf_rasterizer
-        if active == nil:
-            return false
-        active.has_glyph(codepoint as i64)
+        if val Some(active) = self.ttf_rasterizer:
+            return active.has_glyph(codepoint as i64)
+        false
 
     # -----------------------------------------------------------------------
     # Phase 3b: opt-in SFFI spl_fonts TrueType backend
@@ -2002,8 +2002,8 @@ class FontRenderer:
             return false
         val old = self.ttf_rasterizer
         self.ttf_rasterizer = rasterizer
-        if old != nil:
-            old.close()
+        if val Some(prev) = old:
+            prev.close()
         var cache = self.cache
         cache.invalidate()
         self.cache = cache
@@ -2073,8 +2073,7 @@ class FontRenderer:
         registered.1 and self.try_load_selected_bytes(local_path, registered.0)
 
     me clear_ttf():
-        val rast = self.ttf_rasterizer
-        if rast != nil:
+        if val Some(rast) = self.ttf_rasterizer:
             rast.close()
         self.ttf_rasterizer = nil
         self.selected_outline = FontFaceBytes(bytes: [])
@@ -2090,15 +2089,14 @@ class FontRenderer:
     me receipt_cache_hits_zero() -> bool: self.cache.hits == 0
 
     me current_font_identity() -> text:
-        val rasterizer = self.ttf_rasterizer
-        if rasterizer == nil:
-            return ""
-        val face_generation = rasterizer.cache_identity_generation()
-        val face_identity = rasterizer.cache_identity()
-        var cache = self.cache
-        cache.sync_face_identity(face_generation, face_identity)
-        self.cache = cache
-        face_identity
+        if val Some(rasterizer) = self.ttf_rasterizer:
+            val face_generation = rasterizer.cache_identity_generation()
+            val face_identity = rasterizer.cache_identity()
+            var cache = self.cache
+            cache.sync_face_identity(face_generation, face_identity)
+            self.cache = cache
+            return face_identity
+        ""
 
     me reset_cache_stats():
         var cache = self.cache
@@ -2994,9 +2992,8 @@ class FontRenderer:
             return false
         val candidate = selected.?
         val expected_identity = selected_font_asset_identity(candidate)
-        val active = self.ttf_rasterizer
-        if active != nil:
-            if active.?.cache_identity() == expected_identity:
+        if val Some(active) = self.ttf_rasterizer:
+            if active.cache_identity() == expected_identity:
                 return true
         if self.try_load_registered_identity(expected_identity):
             return self.current_font_identity() == expected_identity
@@ -3020,14 +3017,12 @@ class FontRenderer:
         false
 
     fn has_sffi_ttf() -> bool:
-        val rasterizer = self.ttf_rasterizer
-        if rasterizer == nil:
-            return false
-        rasterizer.is_current()
+        if val Some(rasterizer) = self.ttf_rasterizer:
+            return rasterizer.is_current()
+        false
 
     me horizontal_kern(left_codepoint: i32, right_codepoint: i32, font_size: i32) -> i32:
-        val rast = self.ttf_rasterizer
-        if rast != nil:
+        if val Some(rast) = self.ttf_rasterizer:
             # No memo lookup here, deliberately. The foreign kern call is ~0.01 ms;
             # resolving the face identity and scanning the slot table in front of
             # it costs ~0.35 ms, so a memo checked HERE is 35x slower than the
@@ -3078,8 +3073,9 @@ class FontRenderer:
             return foreign * 1000
         if self.selected_outline.bytes.len() == 0:
             return 0
-        val kern_rast = self.ttf_rasterizer
-        val identity: text = if kern_rast != nil: kern_rast.?.cache_identity() else: ""
+        var identity: text = ""
+        if val Some(kern_rast) = self.ttf_rasterizer:
+            identity = kern_rast.cache_identity()
         if identity == "":
             return 0
         val gid_slot = _gid_warm(identity, self.selected_outline.bytes)
@@ -3092,22 +3088,19 @@ class FontRenderer:
         sfnt_kern_face_pair_size_milli_px(self.selected_outline.bytes, _gid_kern[gid_slot], left_gid, right_gid, font_size_milli.to_i64()) as i32
 
     me horizontal_line_metric(font_size: i32, field: i32) -> i32:
-        val rast = self.ttf_rasterizer
-        if rast != nil:
+        if val Some(rast) = self.ttf_rasterizer:
             # Same erased-result `.to_i32()` misdispatch class as horizontal_kern.
             val metric_value: i64 = rast.horizontal_line_metric(font_size as i64, field as i64)
             return metric_value as i32
         0
 
     me layout_text(content: text, font_size: i32, max_width: i32) -> [LayoutGlyph]:
-        val rast = self.ttf_rasterizer
-        if rast != nil:
+        if val Some(rast) = self.ttf_rasterizer:
             return rast.layout_text(content, font_size.to_i64(), max_width.to_i64())
         []
 
     me rasterize_subpixel(codepoint: i32, font_size: i32) -> SubpixelGlyphBitmap?:
-        val rast = self.ttf_rasterizer
-        if rast != nil:
+        if val Some(rast) = self.ttf_rasterizer:
             return rast.rasterize_subpixel(codepoint.to_i64(), font_size.to_i64())
         nil
 
@@ -3136,9 +3129,12 @@ class FontRenderer:
             print("[vec-glyph-probe] gwc-entry cp={codepoint} font_size={font_size} cache_entries={cache.entries.len()} cache_rcfg_id_len={cache.observed_render_config_identity.len()}")
         if codepoint < 0 or codepoint > 1114111 or font_size <= 0 or font_size > FONT_RENDER_MAX_SIZE_PX:
             return CachedGlyph.empty(codepoint, font_size)
-        val active_rasterizer = self.ttf_rasterizer
-        if active_rasterizer != nil:
-            cache.sync_face_identity(active_rasterizer.cache_identity_generation(), active_rasterizer.cache_identity())
+        var _active_rast_id: text = ""
+        var _has_active_rast: bool = false
+        if val Some(active_rasterizer) = self.ttf_rasterizer:
+            _active_rast_id = active_rasterizer.cache_identity()
+            _has_active_rast = true
+            cache.sync_face_identity(active_rasterizer.cache_identity_generation(), _active_rast_id)
         # Check cache first
         val cached = cache.lookup(codepoint, font_size)
         # `if val Some(...)` narrowing — NOT `.unwrap()` and NOT bare field
@@ -3177,8 +3173,8 @@ class FontRenderer:
         # "Rasterize" below (ttf handle, vector outline, or bitmap), so the tier
         # is part of the key: an empty identity alone served the vector 'A'
         # (7 px) to a bitmap-tier renderer (8x16).
-        val raster_identity = if active_rasterizer != nil:
-            active_rasterizer.cache_identity()
+        val raster_identity = if _has_active_rast:
+            _active_rast_id
         else if self.has_ttf():
             "fallback=ttf:{self.ttf_handle}"
         else if self.use_vector:
@@ -3224,17 +3220,19 @@ class FontRenderer:
         # static-fn Option<T> returns are typed as T directly, so we use
         # `!= nil` rather than `if val Some(x) =` destructuring.
         var handled = false
-        val rast = active_rasterizer
         # A positive id from the face table is what `has_glyph` reports true
         # for over the same blob, and lets the measure pass below select by
         # index; 0 and -1 keep the original `has_glyph` path.
         val known_gid = self._selected_outline_gid(codepoint)
-        val rast_has_glyph = known_gid > 0 or (rast != nil and rast.has_glyph(codepoint.to_i64()))
+        var rast_has_glyph = known_gid > 0
+        if not rast_has_glyph:
+            if val Some(rast) = self.ttf_rasterizer:
+                rast_has_glyph = rast.has_glyph(codepoint.to_i64())
         if rast_has_glyph:
             self.glyph_phase_rasterizer_maps = true
         if _VEC_ATLAS_PROBE and _vec_glyph_probe_count < 8:
             _vec_glyph_probe_count = _vec_glyph_probe_count + 1
-            print("[vec-glyph-probe] gwc-pre-rasterize cp={codepoint} rast_nil={rast == nil} has_glyph={rast_has_glyph}")
+            print("[vec-glyph-probe] gwc-pre-rasterize cp={codepoint} rast_nil={not _has_active_rast} has_glyph={rast_has_glyph}")
         # A frame being filled passed the checks of the block below when it was
         # deferred (glyph id, measure, ink), with this advance: raster it.
         if filling_frame and known_gid > 0 and self._lcd_applies(font_size):
@@ -3400,67 +3398,68 @@ class FontRenderer:
                                 glyph = self._lcd_glyph(lcd_kind, lcd_value, codepoint, -1, 0, font_size, glyph)
                             handled = true
             else:
-                val gb = rast.rasterize(codepoint.to_i64(), font_size.to_i64())
-                val gb_is_nil = gb == nil
-                if _VEC_ATLAS_PROBE and _vec_glyph_probe_count < 8:
-                    _vec_glyph_probe_count = _vec_glyph_probe_count + 1
-                    print("[vec-glyph-probe] gwc-post-rasterize cp={codepoint} gb_nil={gb_is_nil}")
-                if not gb_is_nil:
-                    self.glyph_phase_bitmap_non_nil = true
-                    val gbw = gb.gbm_width
-                    val gbh = gb.gbm_height
-                    val gbplen = gb.gbm_pixels.len()
-                    if gbw > 0 and gbh > 0:
-                        self.glyph_phase_bitmap_positive = true
-                    if gbw > 0 and gbh > 0 and gbplen == gbw * gbh:
-                        self.glyph_phase_bitmap_pixels_match = true
-                    val raw_glyph = _sffi_glyph_to_cached(gb, codepoint, font_size)
-                # ROOT CAUSE (GLYPH-FIX-4, 2026-07-19): raw_glyph was built in
-                # font_rasterizer.spl (a different module) and crosses back
-                # into this module on return. Boot serial (build/os/_wkheap/
-                # serial-ovmf.log, cr2=0 null deref) shows the fault lands
-                # AFTER this call's own first-read probe below succeeds but
-                # BEFORE the next get_glyph probe -- i.e. inside the OLD tail
-                # of this function, which re-read glyph.width/glyph.height/
-                # glyph.pixels.len() a SECOND time (once here for the probe,
-                # again down in the expected_pixels/cache.insert block) after
-                # the print() call had already run in between. That is the
-                # exact "field read after an intervening call resolves to
-                # unrelated heap memory" landmine already fixed once in
-                # spl_fonts.spl's _rasterize_selected_outline (see the
-                # `val gadv = metrics[2]`-style snapshot-to-locals comment
-                # there, 2026-07-19). Fix: read every field exactly ONCE,
-                # immediately, before any further call, into locals -- then
-                # rebuild `glyph` as a fresh same-module struct literal and
-                # never touch raw_glyph again.
-                    val gw = raw_glyph.width
-                    val gh = raw_glyph.height
-                    val gadv_raw = raw_glyph.advance
-                    val gbx = raw_glyph.bearing_x
-                    val gby = raw_glyph.bearing_y
-                    val gpixels = raw_glyph.pixels
-                    val gplen = gpixels.len()
-                    val gadv = if gadv_raw > 0: gadv_raw else: gw + 1
-                    if gw > 0 and gh > 0:
-                        self.glyph_phase_adapter_positive = true
-                    if gw > 0 and gh > 0 and gplen == gw.to_i64() * gh.to_i64():
-                        self.glyph_phase_adapter_pixels_match = true
-                    if gw <= 0 or gh <= 0:
-                    # Degenerate (0x0) glyph: cache an advance-only entry.
-                    # Use a fresh empty literal (not gpixels) so no
-                    # pixel-buffer deref or atlas insert is even reachable
-                    # for this entry downstream.
-                        glyph = CachedGlyph(codepoint: codepoint, face_id: 0, face_generation: 0, glyph_index: -1, font_size: font_size, width: 0, height: 0, advance: gadv, bearing_x: gbx, bearing_y: gby, pixels: [])
-                    else if gplen == gw.to_i64() * gh.to_i64():
-                        glyph = CachedGlyph(codepoint: codepoint, face_id: 0, face_generation: 0, glyph_index: -1, font_size: font_size, width: gw, height: gh, advance: gadv, bearing_x: gbx, bearing_y: gby, pixels: gpixels)
-                    else:
-                        glyph = CachedGlyph.empty(codepoint, font_size)
-                    if glyph.width > 0 and glyph.height > 0:
-                        self.glyph_phase_reconstructed_positive = true
+                if val Some(rast) = self.ttf_rasterizer:
+                    val gb = rast.rasterize(codepoint.to_i64(), font_size.to_i64())
+                    val gb_is_nil = gb == nil
                     if _VEC_ATLAS_PROBE and _vec_glyph_probe_count < 8:
                         _vec_glyph_probe_count = _vec_glyph_probe_count + 1
-                        print("[vec-glyph-probe] gwc-post-to_cached cp={codepoint} w={gw} h={gh} pixels_len={gplen}")
-                    handled = true
+                        print("[vec-glyph-probe] gwc-post-rasterize cp={codepoint} gb_nil={gb_is_nil}")
+                    if not gb_is_nil:
+                        self.glyph_phase_bitmap_non_nil = true
+                        val gbw = gb.gbm_width
+                        val gbh = gb.gbm_height
+                        val gbplen = gb.gbm_pixels.len()
+                        if gbw > 0 and gbh > 0:
+                            self.glyph_phase_bitmap_positive = true
+                        if gbw > 0 and gbh > 0 and gbplen == gbw * gbh:
+                            self.glyph_phase_bitmap_pixels_match = true
+                        val raw_glyph = _sffi_glyph_to_cached(gb, codepoint, font_size)
+                        # ROOT CAUSE (GLYPH-FIX-4, 2026-07-19): raw_glyph was built in
+                        # font_rasterizer.spl (a different module) and crosses back
+                        # into this module on return. Boot serial (build/os/_wkheap/
+                        # serial-ovmf.log, cr2=0 null deref) shows the fault lands
+                        # AFTER this call's own first-read probe below succeeds but
+                        # BEFORE the next get_glyph probe -- i.e. inside the OLD tail
+                        # of this function, which re-read glyph.width/glyph.height/
+                        # glyph.pixels.len() a SECOND time (once here for the probe,
+                        # again down in the expected_pixels/cache.insert block) after
+                        # the print() call had already run in between. That is the
+                        # exact "field read after an intervening call resolves to
+                        # unrelated heap memory" landmine already fixed once in
+                        # spl_fonts.spl's _rasterize_selected_outline (see the
+                        # `val gadv = metrics[2]`-style snapshot-to-locals comment
+                        # there, 2026-07-19). Fix: read every field exactly ONCE,
+                        # immediately, before any further call, into locals -- then
+                        # rebuild `glyph` as a fresh same-module struct literal and
+                        # never touch raw_glyph again.
+                        val gw = raw_glyph.width
+                        val gh = raw_glyph.height
+                        val gadv_raw = raw_glyph.advance
+                        val gbx = raw_glyph.bearing_x
+                        val gby = raw_glyph.bearing_y
+                        val gpixels = raw_glyph.pixels
+                        val gplen = gpixels.len()
+                        val gadv = if gadv_raw > 0: gadv_raw else: gw + 1
+                        if gw > 0 and gh > 0:
+                            self.glyph_phase_adapter_positive = true
+                        if gw > 0 and gh > 0 and gplen == gw.to_i64() * gh.to_i64():
+                            self.glyph_phase_adapter_pixels_match = true
+                        if gw <= 0 or gh <= 0:
+                            # Degenerate (0x0) glyph: cache an advance-only entry.
+                            # Use a fresh empty literal (not gpixels) so no
+                            # pixel-buffer deref or atlas insert is even reachable
+                            # for this entry downstream.
+                            glyph = CachedGlyph(codepoint: codepoint, face_id: 0, face_generation: 0, glyph_index: -1, font_size: font_size, width: 0, height: 0, advance: gadv, bearing_x: gbx, bearing_y: gby, pixels: [])
+                        else if gplen == gw.to_i64() * gh.to_i64():
+                            glyph = CachedGlyph(codepoint: codepoint, face_id: 0, face_generation: 0, glyph_index: -1, font_size: font_size, width: gw, height: gh, advance: gadv, bearing_x: gbx, bearing_y: gby, pixels: gpixels)
+                        else:
+                            glyph = CachedGlyph.empty(codepoint, font_size)
+                        if glyph.width > 0 and glyph.height > 0:
+                            self.glyph_phase_reconstructed_positive = true
+                        if _VEC_ATLAS_PROBE and _vec_glyph_probe_count < 8:
+                            _vec_glyph_probe_count = _vec_glyph_probe_count + 1
+                            print("[vec-glyph-probe] gwc-post-to_cached cp={codepoint} w={gw} h={gh} pixels_len={gplen}")
+                        handled = true
 
         if not handled:
             if self.has_ttf():
@@ -3548,9 +3547,10 @@ class FontRenderer:
     me get_glyph_advance_milli(codepoint: i32, font_size: i32) -> i32:
         if codepoint < 0 or codepoint > 1114111 or font_size <= 0 or font_size > FONT_RENDER_MAX_SIZE_PX:
             return 0
-        val active_rasterizer = self.ttf_rasterizer
         val _id_t0 = _fr_probe_now()
-        val _adv_identity: text = if active_rasterizer != nil: active_rasterizer.cache_identity() else: ""
+        var _adv_identity: text = ""
+        if val Some(active_rasterizer) = self.ttf_rasterizer:
+            _adv_identity = active_rasterizer.cache_identity()
         _fr_probe_add_identity(_fr_probe_now() - _id_t0)
         # Bounded advance-cache fast path (2026-07-29): short-circuits the
         # per-instance GlyphCache lookup AND, on the SFFI-dylib-without-
@@ -3571,7 +3571,7 @@ class FontRenderer:
         # dominant residual term in measure_text_advances, far above kerning.
         val _gi_t0 = _fr_probe_now()
         var cache = self.cache
-        if active_rasterizer != nil:
+        if val Some(active_rasterizer) = self.ttf_rasterizer:
             cache.sync_face_identity(active_rasterizer.cache_identity_generation(), _adv_identity)
         val cached = cache.lookup(codepoint, font_size)
         self.cache = cache
@@ -3665,7 +3665,9 @@ class FontRenderer:
                         (index_meta[2] as i32) * 1000
                     _adv_cache_store(_adv_identity, font_size, codepoint, _adv_index)
                     return _adv_index
-        val rast_has_glyph = active_rasterizer != nil and active_rasterizer.has_glyph(codepoint.to_i64())
+        var rast_has_glyph = false
+        if val Some(active_rasterizer) = self.ttf_rasterizer:
+            rast_has_glyph = active_rasterizer.has_glyph(codepoint.to_i64())
         if rast_has_glyph:
             if self.selected_outline.bytes.len() > 0:
                 var direct_meta: [i64] = [0; 20]
@@ -3867,7 +3869,9 @@ class FontRenderer:
         # Run-level memo: identical (face, size, text) runs recur across a
         # document (repeated labels, table cells, nav items). Keyed on the
         # loaded-face identity so a face swap cannot serve a stale run.
-        val _run_identity: text = if self.ttf_rasterizer.is_some(): self.ttf_rasterizer.?.cache_identity() else: ""
+        var _run_identity: text = ""
+        if val Some(_run_rast) = self.ttf_rasterizer:
+            _run_identity = _run_rast.cache_identity()
         if _run_identity != "" and content_len <= _RUN_MEMO_MAX_CHARS:
             val _run_hit = _run_memo_lookup(_run_identity, font_size, content)
             _fr_probe_add_run(_run_hit.len() > 0)
@@ -4439,8 +4443,9 @@ class FontRenderer:
         val cache_stats = self.cache.stats()
         var face_generation = cache_stats.generation
         var font_identity = cache_stats.font_identity
-        val active_rasterizer = self.ttf_rasterizer
-        if active_rasterizer != nil:
+        var _has_active_rasterizer = false
+        if val Some(active_rasterizer) = self.ttf_rasterizer:
+            _has_active_rasterizer = true
             face_generation = active_rasterizer.cache_identity_generation()
             font_identity = active_rasterizer.cache_identity()
         if font_size <= 0 or font_size > FONT_RENDER_MAX_SIZE_PX:
@@ -4545,7 +4550,7 @@ class FontRenderer:
                 # Memoized per (rasterizer identity, codepoint, size); see
                 # `_fallback_ascent_keys`. Only a live rasterizer identity
                 # names the blob, so anything else measures every time.
-                val ascent_memoizable = active_rasterizer != nil and font_identity != ""
+                val ascent_memoizable = _has_active_rasterizer and font_identity != ""
                 val ascent_key = "{font_identity};cp={fallback_cps[0]};fs={font_size}"
                 var face_ascent: i32 = -1
                 if ascent_memoizable:
@@ -4664,7 +4669,7 @@ class FontRenderer:
                     val end_cache_stats = self.cache.stats()
                     var end_generation = end_cache_stats.generation
                     var end_identity = end_cache_stats.font_identity
-                    if active_rasterizer != nil:
+                    if val Some(active_rasterizer) = self.ttf_rasterizer:
                         end_generation = active_rasterizer.cache_identity_generation()
                         end_identity = active_rasterizer.cache_identity()
                     if end_generation != face_generation or end_identity != font_identity:
@@ -5053,11 +5058,13 @@ class FontRenderer:
         staged
 
     me _stage_selected_glyph_run_active(payload: DrawIrGlyphRunPayload, color: u32, font_size: i32, pen_q4: [i32] = []) -> i64:
-        val active = self.ttf_rasterizer
-        if active == nil:
+        var generation: i64 = 0
+        var identity: text = ""
+        if val Some(active) = self.ttf_rasterizer:
+            generation = active.cache_identity_generation()
+            identity = active.cache_identity()
+        else:
             return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: "", face_generation: 0, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_live.pixels, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
-        val generation = active.cache_identity_generation()
-        val identity = active.cache_identity()
         val lengths_match = payload.glyph_ids.len() == payload.xs.len() and payload.glyph_ids.len() == payload.ys.len() and payload.glyph_ids.len() == payload.clusters.len()
         if (not payload.valid or not lengths_match or payload.glyph_ids.len() == 0 or
             generation <= 0 or identity == "" or font_size <= 0 or font_size > FONT_RENDER_MAX_SIZE_PX):
@@ -5153,8 +5160,11 @@ class FontRenderer:
                     self.atlas_generation = dependency_generation
                     self.atlas_owner_sequence = self.atlas_owner_sequence + 1
                     self.atlas_unpublished_mutation = false
-                val after_generation = active.cache_identity_generation()
-                val after_identity = active.cache_identity()
+                var after_generation = generation
+                var after_identity = identity
+                if val Some(active) = self.ttf_rasterizer:
+                    after_generation = active.cache_identity_generation()
+                    after_identity = active.cache_identity()
                 if after_generation != generation or after_identity != identity:
                     self._reset_font_atlas(after_generation, after_identity)
                     return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: after_identity, face_generation: after_generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: [], quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
@@ -5687,7 +5697,7 @@ fn _resolve_selected_shaped_glyph_run(candidate: FontAssetCandidate, content: te
         (shaper_shape_with_language(shaper, codepoints, font, 0.0, 0.0, language), 0, 0)
     else:
         val loaded = load_font(font_path)
-        if loaded.is_none():
+        if loaded == nil:
             return _resolved_font_empty_shaped()
         val face = loaded.?
         val font = sk_font_new(sk_typeface_from_attached_font(candidate.family, sk_font_style_normal(), font_path, face.handle), font_size.to_f64())
@@ -5987,13 +5997,14 @@ pub fn font_measure_probe_report() -> text:
 # memo is exact: same size in, byte-identical identity string out. Sizes on a
 # page number in the dozens, so this table is bounded by the page's distinct
 # font sizes and needs no eviction.
-var _default_cfg_identity_by_size: Dict<i32, text> = {}
+var _default_cfg_identity_by_size: Dict<text, text> = {}
 
 fn _default_render_config_identity_for_size(font_size: i32) -> text:
-    if val cached = _default_cfg_identity_by_size.get(font_size):
-        return cached
+    val size_key = font_size.to_string()
+    if _default_cfg_identity_by_size.has(size_key):
+        return _default_cfg_identity_by_size[size_key]
     val identity = font_render_config_identity(font_render_config_default_for_size(font_size))
-    _default_cfg_identity_by_size[font_size] = identity
+    _default_cfg_identity_by_size[size_key] = identity
     identity
 
 val RESOLVED_FONT_FRONT_CACHE_LIMIT: i64 = 4096

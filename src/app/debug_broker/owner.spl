@@ -14,6 +14,7 @@ use app.debug_broker.dedup.{RequestLedgerV1, AdmitV1, ledger_new, ledger_admit, 
 use app.debug_broker.cursor.{wait_timeout_reply}
 use app.debug_broker.backend.{SessionObservationV1, BrokerBackendV1, OUTPUT_CONFIGURE_CORE_PREFIX}
 use app.debug_broker.worker_proc.{is_worker_lost, worker_lost_detail}
+use app.debug_broker.stop_lease.{StopLeaseV1, stop_lease_expired, stop_leases_reconcile, stop_lease_release}
 
 pub struct BrokerOwnerV1:
     daemon: text
@@ -23,6 +24,7 @@ pub struct BrokerOwnerV1:
     records: [SessionRecordV1]
     wait_polls: i64
     sid_prefix: text
+    stop_leases: [StopLeaseV1] = []
 
 # prior_* come from the shell's persisted incarnation / next_sid / published records.
 # Every prior record is marked Lost; the incarnation is bumped; sids never recycle.
@@ -37,11 +39,11 @@ pub fn owner_start(daemon: text, prior_incarnation: i64, prior_sid_counter: i64,
 # Kind-specific sid prefix ("d" debug, "t" t32): `<daemon>/t1` names a T32 session.
 pub fn owner_with_sid_prefix(o: BrokerOwnerV1, prefix: text) -> BrokerOwnerV1:
     BrokerOwnerV1(daemon: o.daemon, incarnation: o.incarnation, sid_counter: o.sid_counter, ledger: o.ledger,
-        records: o.records, wait_polls: o.wait_polls, sid_prefix: prefix)
+        records: o.records, wait_polls: o.wait_polls, sid_prefix: prefix, stop_leases: o.stop_leases)
 
 fn owner_with(o: BrokerOwnerV1, counter: i64, ledger: RequestLedgerV1, records: [SessionRecordV1]) -> BrokerOwnerV1:
     BrokerOwnerV1(daemon: o.daemon, incarnation: o.incarnation, sid_counter: counter, ledger: ledger,
-        records: records, wait_polls: o.wait_polls, sid_prefix: o.sid_prefix)
+        records: records, wait_polls: o.wait_polls, sid_prefix: o.sid_prefix, stop_leases: o.stop_leases)
 
 fn find_record(records: [SessionRecordV1], sid: text) -> Option<SessionRecordV1>:
     for r in records:
@@ -196,6 +198,9 @@ fn handle_wait<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, req: BrokerRequ
     if budget > WAIT_SLICE_MS:
         budget = WAIT_SLICE_MS
     val started = time_now_monotonic_ms()
+    if req.core.starts_with(OUTPUT_CONFIGURE_CORE_PREFIX):
+        # N4-P2-5: the configure prefix is reserved for op "configure"; a wait never switches the sink.
+        return finish(o, be, req, reject(req, BrokerStatusV1.Error, "wait core may not carry an output-configure sink; use `simple debug output configure`", Some(cur), now), o.records, o.sid_counter)
     while true:
         polls = polls + 1
         match be.observe(cur.id, req.core):
@@ -226,7 +231,7 @@ fn reconnect_then<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, req: BrokerR
             # The probe could not be read: the last known target state no longer holds.
             val unknown = SessionRecordV1(id: cur.id, backend: cur.backend, target: TargetStateV1.Unknown, session: cur.session,
                 stop_generation: cur.stop_generation, output_cursor: cur.output_cursor,
-                last_observed_at: cur.last_observed_at, core: cur.core, exit_code: cur.exit_code)
+                last_observed_at: cur.last_observed_at, core: cur.core, exit_code: cur.exit_code, capture: cur.capture, raw_exit_code: cur.raw_exit_code)
             OwnerStepBV1(owner: owner_with(o, o.sid_counter, o.ledger, put_record(o.records, unknown)),
                 reply: reject(req, BrokerStatusV1.Error, e, Some(unknown), now), backend: be)
         case Ok(obs):
@@ -259,9 +264,34 @@ fn handle_existing<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, req: Broker
         return handle_wait(o, backend, req, cur, now)
     handle_session_op(o, backend, req, cur, now)
 
+# The stop lease ran out. Expiry is owner bookkeeping only: it never issues a backend op (for
+# T32 a detach is a real probe Detach that also unmaps the session, N4-P1-1). A read releases
+# the lease and is served through the normal path, which re-grants a fresh lease. A mutation
+# answers stale_stop, sends nothing, and the owner copy is marked Detached (lease expired) so no
+# lease is re-granted until the next observation re-attaches it.
+fn handle_lease_expired<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, req: BrokerRequestV1, cur: SessionRecordV1, now: i64) -> OwnerStepBV1<B>:
+    val released_owner = BrokerOwnerV1(daemon: o.daemon, incarnation: o.incarnation, sid_counter: o.sid_counter,
+        ledger: o.ledger, records: o.records, wait_polls: o.wait_polls, sid_prefix: o.sid_prefix,
+        stop_leases: stop_lease_release(o.stop_leases, cur.id.sid))
+    if not is_mutation(req.op):
+        return with_journal(handle_existing(released_owner, backend, req, cur, now), req, cur)
+    val det = SessionRecordV1(id: cur.id, backend: cur.backend, target: cur.target, session: SessionStateV1.Detached,
+        stop_generation: cur.stop_generation, output_cursor: cur.output_cursor,
+        last_observed_at: cur.last_observed_at, core: cur.core, exit_code: cur.exit_code,
+        capture: cur.capture, raw_exit_code: cur.raw_exit_code)
+    val base = owner_with(released_owner, o.sid_counter, o.ledger, put_record(o.records, det))
+    val det_owner = BrokerOwnerV1(daemon: base.daemon, incarnation: base.incarnation, sid_counter: base.sid_counter,
+        ledger: base.ledger, records: base.records, wait_polls: base.wait_polls, sid_prefix: base.sid_prefix,
+        stop_leases: released_owner.stop_leases)
+    val reply = broker_reply_v1(req.request_id, BrokerStatusV1.StaleStop,
+        "stop lease expired (stop generation {cur.stop_generation}); nothing was sent; re-observe the session",
+        Some(det), det.output_cursor, now,
+        "observe {qid_of(req.daemon, cur.id.sid)}, then retry with the current stop generation")
+    finish(det_owner, backend, req, reply, det_owner.records, o.sid_counter)
+
 # Core entry: returns the updated backend alongside the step. Use this (or owner_run_b)
 # whenever the backend keeps its own mutable state.
-pub fn owner_handle_b<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, req: BrokerRequestV1, now: i64) -> OwnerStepBV1<B>:
+fn owner_handle_inner_b<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, req: BrokerRequestV1, now: i64) -> OwnerStepBV1<B>:
     match ledger_admit(o.ledger, req):
         case AdmitV1.Replay(recorded):
             return unchanged(o, backend, recorded)
@@ -284,7 +314,20 @@ pub fn owner_handle_b<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, req: Bro
         case None:
             unchanged(o, backend, reject(req, BrokerStatusV1.Error, "unknown session {qid_of(req.daemon, req.sid)}", None, now))
         case Some(cur):
+            if stop_lease_expired(o.stop_leases, cur, now):
+                return handle_lease_expired(o, backend, req, cur, now)
             with_journal(handle_existing(o, backend, req, cur, now), req, cur)
+
+# Core entry: returns the updated backend alongside the step. Use this (or owner_run_b)
+# whenever the backend keeps its own mutable state. Stop leases are reconciled after every
+# request against the records the step produced.
+pub fn owner_handle_b<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, req: BrokerRequestV1, now: i64) -> OwnerStepBV1<B>:
+    val step = owner_handle_inner_b(o, backend, req, now)
+    val leases = stop_leases_reconcile(step.owner.stop_leases, step.owner.records, now)
+    OwnerStepBV1(owner: BrokerOwnerV1(daemon: step.owner.daemon, incarnation: step.owner.incarnation,
+        sid_counter: step.owner.sid_counter, ledger: step.owner.ledger, records: step.owner.records,
+        wait_polls: step.owner.wait_polls, sid_prefix: step.owner.sid_prefix, stop_leases: leases),
+        reply: step.reply, backend: step.backend)
 
 # wait/observe replies carry the journal entries after the request's cursor (N-P1-2). When
 # the entries are capped, the reply cursor is the last delivered seq so `--after` resumes there.

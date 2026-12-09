@@ -1,0 +1,49 @@
+# reason: leases are keyed by session-id text and measured in owner-clock milliseconds (design section 4).
+#![allow(primitive_api)]
+# Bounded stop lease (design section 4): an attached session that sits Stopped holds its probe
+# only for STOP_LEASE_MS of the owner clock. Pure; the owner threads the list through its steps.
+use app.debug_broker.state.{SessionRecordV1, SessionStateV1, TargetStateV1}
+
+val STOP_LEASE_MS: i64 = 600000
+
+pub struct StopLeaseV1:
+    sid: text
+    generation: i64
+    expires_at: i64
+
+fn lease_for(leases: [StopLeaseV1], sid: text) -> Option<StopLeaseV1>:
+    for l in leases:
+        if l.sid == sid:
+            return Some(l)
+    None
+
+# True when `rec` is a Stopped, attached session whose lease for its current stop generation ran out.
+pub fn stop_lease_expired(leases: [StopLeaseV1], rec: SessionRecordV1, now: i64) -> bool:
+    if rec.target != TargetStateV1.Stopped or rec.session != SessionStateV1.Attached:
+        return false
+    match lease_for(leases, rec.id.sid):
+        case Some(l): l.generation == rec.stop_generation and now >= l.expires_at
+        case None: false
+
+# Grant a lease to each Stopped+Attached record that has none for its stop generation (an existing
+# one is never extended, so polling cannot keep a stop alive); drop leases of every other record.
+pub fn stop_leases_reconcile(leases: [StopLeaseV1], records: [SessionRecordV1], now: i64) -> [StopLeaseV1]:
+    var out: [StopLeaseV1] = []
+    for r in records:
+        if r.target == TargetStateV1.Stopped and r.session == SessionStateV1.Attached:
+            match lease_for(leases, r.id.sid):
+                case Some(l):
+                    if l.generation == r.stop_generation:
+                        out.push(l)
+                    else:
+                        out.push(StopLeaseV1(sid: r.id.sid, generation: r.stop_generation, expires_at: now + STOP_LEASE_MS))
+                case None:
+                    out.push(StopLeaseV1(sid: r.id.sid, generation: r.stop_generation, expires_at: now + STOP_LEASE_MS))
+    out
+
+pub fn stop_lease_release(leases: [StopLeaseV1], sid: text) -> [StopLeaseV1]:
+    var out: [StopLeaseV1] = []
+    for l in leases:
+        if l.sid != sid:
+            out.push(l)
+    out

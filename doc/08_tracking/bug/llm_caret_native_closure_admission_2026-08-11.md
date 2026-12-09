@@ -150,3 +150,12 @@ Status stays OPEN (BLOCKED on the sanctioned bootstrap).
   - `test/01_unit/app/llm_caret/caret_native_closure_abi_spec.spl`: PASS (`4 passed, 0 failed`).
   - `test/03_system/app/llm_caret/feature/llm_caret_native_closure_spec.spl`: `BLOCKED` (`2 blocked`, exit `6`: `simple_core_archive_not_supplied` on Windows seed host).
 - Remaining verification (`waiting-for: native closure binary rebuild`): full self-hosted bootstrap (`libsimple_core.a` rebuild) + live `sh scripts/check/check-llm-caret-native-closure.shs --check`.
+
+
+## 2026-12-09 Apple M4 Verification (`work/mac-fix-bugs-20261209`)
+
+- **Host & ABI contract checks:**
+  - `sh scripts/check/check-llm-caret-native-closure-host.shs` -> `PASS Caret closure host and PE checker contracts (no product qualification)` (`EXIT=0`).
+  - `test/01_unit/app/llm_caret/caret_native_closure_abi_spec.spl` (`--mode=interpreter --no-session-daemon`) -> `1 file, 4 passed, 0 failed` (`28123ms`, `outcome=OK`).
+- **Native closure gate:** `sh scripts/check/check-llm-caret-native-closure.shs --check` -> `closure_status=BLOCKED`, `blocked_reason=simple_core_archive_not_supplied: set SIMPLE_SIMPLE_CORE_PATH to the phase-3 libsimple_core archive` (`EXIT=6`). No `libsimple_core.a` archive is staged in `/Users/ormastes/work/mac_rc` or `/Users/ormastes/simple/bin/release/`.
+- **Recommendation:** Keep `open` until the Stage-3/Stage-4 `libsimple_core.a` archive is produced and `SIMPLE_SIMPLE_CORE_PATH` is supplied to `check-llm-caret-native-closure.shs`.

@@ -165,8 +165,20 @@ pub fn record_decode(f: {text: text}) -> Result<SessionRecordV1, text>:
     val session = session_parse(field(f, "session")?)?
     Ok(SessionRecordV1(id: id, backend: field(f, "backend")?, target: target, session: session, stop_generation: int_field(f, "stop_generation")?, output_cursor: int_field(f, "output_cursor")?, last_observed_at: int_field(f, "last_observed_at")?, core: field(f, "core")?, exit_code: exit_of(f, "exit_code"), capture: f["capture"] ?? "", raw_exit_code: exit_of(f, "raw_exit_code")))
 
-# An assertion reported by the inferior (`ASSERT-RECORD`, --on-assert=debug): the target is
-# STOPPED at a new stop generation; `reason` (location + operands, one line) rides in `core`
-# and the child's real exit status is kept. A later exit never turns this back into EXITED.
+# A backend-confirmed halt on an assertion (a live backend that actually stopped the inferior,
+# e.g. a future break-in): the target is STOPPED at a new stop generation; `reason` (location +
+# operands, one line) rides in `core`. A dump-only ASSERT-RECORD uses record_on_assert_exit.
 pub fn record_on_assert_stop(r: SessionRecordV1, reason: text, code: i64, now: i64) -> SessionRecordV1:
     SessionRecordV1(id: r.id, backend: r.backend, target: TargetStateV1.Stopped, session: r.session, stop_generation: r.stop_generation + 1, output_cursor: r.output_cursor, last_observed_at: now, core: reason.replace("\n", " ").replace("\r", " "), exit_code: code, capture: r.capture, raw_exit_code: r.raw_exit_code)
+
+# N3-P1-1: an ASSERT-RECORD from an inferior nothing halted (--on-assert=debug dumps, then the
+# process exits). The target is EXITED with the real exit code; the assert is kept as `core`
+# for inspect. The stop generation does not move: STOPPED is for a backend-confirmed halt only.
+pub fn record_on_assert_exit(r: SessionRecordV1, reason: text, code: i64, now: i64) -> SessionRecordV1:
+    val e = record_on_exit_code(r, code, now)
+    SessionRecordV1(id: e.id, backend: e.backend, target: e.target, session: e.session, stop_generation: e.stop_generation, output_cursor: e.output_cursor, last_observed_at: now, core: reason.replace("\n", " ").replace("\r", " "), exit_code: e.exit_code, capture: e.capture, raw_exit_code: e.raw_exit_code)
+
+# The record was seen while the inferior is still exiting: keep the target as it is and keep
+# the reason until the exit code arrives (record_on_assert_exit).
+pub fn record_with_assert_reason(r: SessionRecordV1, reason: text, now: i64) -> SessionRecordV1:
+    SessionRecordV1(id: r.id, backend: r.backend, target: r.target, session: r.session, stop_generation: r.stop_generation, output_cursor: r.output_cursor, last_observed_at: now, core: reason.replace("\n", " ").replace("\r", " "), exit_code: r.exit_code, capture: r.capture, raw_exit_code: r.raw_exit_code)
