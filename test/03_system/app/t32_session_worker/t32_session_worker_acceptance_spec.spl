@@ -1,6 +1,7 @@
-# @tag:in-development
 # Tracks: auto_debug_plan.md section 9 (T32 acceptance scenarios); work items W2-W6 in doc/05_design/app/t32_session_worker/impl_brief.md
 # Purpose and audience: acceptance scenarios an agent or CI operator relies on when driving a TRACE32 board through the shared debug broker.
+# @req REQ-T32WORKER-003
+# @req REQ-T32WORKER-006
 # @req REQ-T32WORKER-008
 # @req REQ-T32WORKER-009
 # @req REQ-T32WORKER-010
@@ -8,7 +9,7 @@
 # @req REQ-T32WORKER-012
 # @manual: primary
 """
-T32 session worker acceptance (in-development)
+T32 session worker acceptance
 
 As an agent debugging a board through `simple t32`, I can tell a finished job
 from a running target from a lost probe, I never act on the wrong core, a dead
@@ -16,16 +17,32 @@ daemon is reported instead of silently retried, and a CI run always gives the
 board back. Synthetic peers only: no hardware claim is made by this spec.
 
 Operator workflow: run with `bin/simple run <this spec>`; each scenario prints
-its steps. Scenarios stay in-development until work items W2-W6 land.
+its steps.
 """
 
 use std.spec
-use app.mcp_t32.session_state.{McpT32Core, McpT32Session, MCP_T32_SESSIONS}
+use app.debug_broker.ids.{QualifiedSessionId, DaemonName}
+use app.debug_broker.backend.{BrokerBackendV1}
+use app.mcp_t32.session_state.{McpT32Core, McpT32Session, MCP_T32_SESSIONS, MCP_T32_CURRENT_CORE}
 use app.mcp_t32.session_worker.{
-    T32ObservationState, T32WorkerOp, t32_bind_op, t32_observe_with_exec, t32_lifecycle_verb,
-    t32_area_cursor_advance
+    T32ObservationState, T32WorkerOp, t32_bind_op, t32_observe_with_exec,
+    t32_observation_state_name, t32_lifecycle_verb, t32_lifecycle_run,
+    t32_area_cursor_advance, t32_area_setup_ready
 }
 use app.mcp_t32.session_identity.{T32SessionIdCheck, t32_session_id_check}
+use app.mcp_t32.worker_backend.{T32WorkerPort, t32_worker_backend_new, t32_worker_backend_attach}
+
+var peer_exec_calls: [text] = []
+
+fn counting_exec(local: text, cmd: text) -> (text, i64):
+    peer_exec_calls.push(local + "|" + cmd)
+    ("unexpected command: " + cmd, 1)
+
+fn noop_release(local: text) -> bool:
+    true
+
+fn noop_open(host: text, port: i64, name: text, arch: text) -> Result<text, text>:
+    Err("not used")
 
 fn peer(replies: [[text]]) -> fn(text) -> (text, i64):
     \cmd: peer_reply(replies, cmd)
@@ -39,20 +56,29 @@ fn peer_reply(replies: [[text]], cmd: text) -> (text, i64):
 
 fn t32_test_registry_seed():
     MCP_T32_SESSIONS = [McpT32Session(id: "t32_9_1", host: "h", port: 20000, intercom_name: "n", architecture: "arm64", connected: true, cores: [McpT32Core(core_id: "0", label: "c0", instance_binding: ""), McpT32Core(core_id: "1", label: "c1", instance_binding: "")])]
+
 describe "Scenario: job done vs target running vs probe disconnect (W4)":
     # @manual_section state classification
-    it "I can distinguish a finished PRACTICE job from a halted target and a lost probe":
+    it "I can distinguish a finished PRACTICE job from a running job, a halted target and a lost probe":
         step("Given a board whose PRACTICE job finished while the target keeps running")
         val fin = t32_observe_with_exec(T32WorkerOp.Observe, "0", peer([["PING", "OK", "0"], ["EVAL PRACTICE.STATE()", "0", "0"], ["EVAL STATE.RUN()", "1", "0"]])).unwrap()
+        step("And a board whose PRACTICE job is still running")
+        val run = t32_observe_with_exec(T32WorkerOp.Observe, "0", peer([["PING", "OK", "0"], ["EVAL PRACTICE.STATE()", "1", "0"], ["EVAL STATE.RUN()", "1", "0"]])).unwrap()
         step("And a board whose target halted at a breakpoint")
         val halt = t32_observe_with_exec(T32WorkerOp.Observe, "0", peer([["PING", "OK", "0"], ["EVAL PRACTICE.STATE()", "1", "0"], ["EVAL STATE.RUN()", "0", "0"]])).unwrap()
         step("And a board whose probe stopped answering PING")
         val lost = t32_observe_with_exec(T32WorkerOp.Observe, "0", peer([["PING", "refused", "1"]])).unwrap()
-        step("Then each reports its own detail and only the halt counts as a stop")
+        step("Then each reports its own state and detail and only the halt counts as a stop")
+        expect(t32_observation_state_name(fin.state)).to_equal("job_finished")
+        expect(t32_observation_state_name(run.state)).to_equal("job_running")
+        expect(t32_observation_state_name(halt.state)).to_equal("target_halted")
+        expect(t32_observation_state_name(lost.state)).to_equal("probe_disconnected")
         expect(fin.detail).to_contain("practice finished")
+        expect(run.detail).to_contain("practice running")
         expect(halt.detail).to_contain("halted")
         expect(lost.detail).to_contain("probe disconnected")
         expect(fin.stop_generation_delta).to_equal(0)
+        expect(run.stop_generation_delta).to_equal(0)
         expect(lost.stop_generation_delta).to_equal(0)
         expect(halt.stop_generation_delta).to_equal(1)
 
@@ -70,10 +96,14 @@ describe "Scenario: wrong core is never silently used (W2)":
     it "I keep my bound core when another client switches the current core":
         step("Given an op bound to core 0")
         t32_test_registry_seed()
+        MCP_T32_CURRENT_CORE = "0"
         val b = t32_bind_op("t32_9_1", "0", 9).unwrap()
         step("When another client selects core 1 mid-op")
+        MCP_T32_CURRENT_CORE = "1"
         step("Then my binding still names core 0")
         expect(b.core).to_equal("0")
+        expect(b.session_id).to_equal("t32_9_1")
+        expect(MCP_T32_CURRENT_CORE).to_equal("1")
 
 describe "Scenario: daemon death reports owner_lost (W2)":
     # @manual_section identity
@@ -90,17 +120,31 @@ describe "Scenario: daemon death reports owner_lost (W2)":
             T32SessionIdCheck.Stale(o, i): stale_id_inc = i
             _: pass
         expect(stale_id_inc).to_equal(11)
+        step("And the worker backend submits zero commands for a stale handle")
+        peer_exec_calls = []
+        val port = T32WorkerPort(exec: counting_exec, release: noop_release, open: noop_open)
+        var backend = t32_worker_backend_attach(t32_worker_backend_new(port, 12), "lab/t1", "t32_11_1")
+        val qid = QualifiedSessionId(daemon: DaemonName(value: "lab"), sid: "t1", incarnation: 11)
+        val res = backend.observe(qid, "0")
+        expect(res.is_err()).to_equal(true)
+        expect(res.unwrap_err()).to_start_with("owner_lost")
+        expect(peer_exec_calls.len()).to_equal(0)
 
 describe "Scenario: CI board lease is released on failure (W3)":
     # @manual_section lifecycle
     it "closing after a failed run releases the lease without touching the target":
         step("Given a CI run that failed and a peer that rejects Go, Break and SYStem.Down")
-        val exec = peer([["Go", "x", "1"], ["Break", "x", "1"], ["SYStem.Down", "x", "1"]])
+        peer_exec_calls = []
+        val exec = \cmd: counting_exec("t32_9_1", cmd)
         step("When the worker closes the session")
         val obs = t32_observe_with_exec(T32WorkerOp.Close, "0", exec)
+        val life = t32_lifecycle_run(T32WorkerOp.Close, false, false, false, exec)
         step("Then the lease is released and no target command ran")
         expect(obs.is_ok()).to_equal(true)
         expect(obs.unwrap().detail).to_contain("lease released")
+        expect(life.is_ok()).to_equal(true)
+        expect(life.unwrap()).to_contain("lease released")
+        expect(peer_exec_calls.len()).to_equal(0)
 
     it "close, detach and reset are distinct verbs":
         step("Collect the three verbs")
@@ -116,5 +160,13 @@ describe "Scenario: AREA output cursor is not advanced by failures (W5)":
     it "a failed read leaves the cursor so no lines are lost or duplicated":
         step("Given cursor 3 and two new lines read with rc 0")
         expect(t32_area_cursor_advance(3, "a\nb", 0)).to_equal(5)
-        step("When the next read fails with rc 1")
+        step("When the next read fails with rc 1 or returns empty OK output")
         expect(t32_area_cursor_advance(5, "a\nb", 1)).to_equal(5)
+        expect(t32_area_cursor_advance(5, "", 0)).to_equal(5)
+
+    it "AREA_READY is true only when both AREA.Create and AREA.Select succeed":
+        step("Check all (create_rc, select_rc) combinations")
+        expect(t32_area_setup_ready(0, 0)).to_equal(true)
+        expect(t32_area_setup_ready(0, 1)).to_equal(false)
+        expect(t32_area_setup_ready(1, 0)).to_equal(false)
+        expect(t32_area_setup_ready(1, 1)).to_equal(false)
