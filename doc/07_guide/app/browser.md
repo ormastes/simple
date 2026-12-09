@@ -22,8 +22,44 @@ bin/simple run src/app/browser/main.spl --help
 ## `--open` (real GUI window)
 
 Opens a real OS window via the `GuiRenderer` winit facade
-(`src/lib/nogc_sync_mut/ui/gui_renderer.spl`), presents one engine-rendered
-frame, and blocks until the window is closed (idle poll sleeps 16ms).
+(`src/lib/nogc_sync_mut/ui/gui_renderer.spl`) and runs the interactive shell
+(`src/app/browser/interactive_shell.spl`, `browser_run_interactive_shell`): it
+polls window events every 16ms, repaints after each one that changes the page
+or the chrome, and blocks until the window is closed.
+
+What works in the window (verified 2026-12-09 on Windows 11, 1024x768,
+interpreted seed, against a local three-page site; each repaint ~0.5s):
+- Address bar: click or Ctrl+L, type, Backspace/Delete/arrows, Enter or `Go`.
+  A URL typed without a scheme is loaded as `https://`.
+- Link click, Back / Forward / Reload buttons, and the page shortcuts
+  (Backspace or Left = Back, Right = Forward, R or F5 = Reload, Escape = stop
+  a load, otherwise close the window).
+- Scrolling with the wheel, Up/Down, PageUp/PageDown and Home/End, including
+  pages that carry `<script>`.
+- Page forms: click a text field to focus it, type, Backspace, Enter to submit;
+  click a button to run its `onclick` and submit its form. While a text field
+  is focused it owns the keyboard (Backspace edits, Escape leaves the field).
+- The page area paints the live `BrowserSession` document
+  (`render_html_document()`): external stylesheets, script-made DOM changes and
+  typed field values are visible.
+
+Known gaps (2026-12-09):
+- `<img>` content is fetched but not painted: the scrolled pixel entry
+  (`render_html_to_pixel_array_at_scroll`) takes no image resources.
+- The OS window title keeps the start URL: `libspl_winit` exports no
+  set-title entry. The address bar and status bar do update.
+- A failed navigation (TLS refused, DNS) keeps the previous page and reports
+  only in the status bar.
+- Navigation is synchronous: no frame is presented while a page loads.
+- `https://wikipedia.org` kills the process (exit 139) about a minute after
+  Enter, after `rt_font_glyph_index: font handle ... is not live` errors. Cause
+  not found.
+- A form with `method="post"` is sent without its body
+  (`pump_pending_document` passes only URL, method and headers).
+
+Automation: `--ui-access-port=<port>` serves `/api/test/ready` and
+`/api/test/ui/{snapshot,click,type,capture,quit}` on 127.0.0.1; `click` and
+`type` enter at the shell, after the winit event decode.
 
 Requirements:
 - `build/sffi/libspl_winit.<so|dylib|dll>` — build with
@@ -37,9 +73,8 @@ Requirements:
   `"Simple Browser - simple://home"` appears in ~60s; screenshot with
   `xwd -id <win> | convert` shows real glyph pixels.
 
-Window/render size is capped at 64x36 (`GUI_WINDOW_WIDTH/HEIGHT` in
-`main.spl`) because the engine runs interpreted on this path; see the
-ponytail note there before raising it.
+Window/render size defaults to the size `render_adapter.browser_viewport()`
+returns; `SIMPLE_BROWSER_VIEWPORT=<W>x<H>` overrides it.
 
 ## Pitfall: caller-frame silent interpreter fallback
 

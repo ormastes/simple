@@ -23,6 +23,7 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
 }
 use std.common.web.browser_renderer_protocol.{browser_text_input_overlay_empty}
 use std.gc_async_mut.web.browser_session_ui_access.*
+use std.gc_async_mut.gpu.browser_engine.dom_identity_index.{DomNodeRoute}
 use app.browser.browser_types.{
     BrowserCoord, BrowserPixelSize, BrowserPixelCoord, BrowserScrollOffset, BrowserTimeMillis,
     BrowserPortNumber, BrowserBookmarkCount, BrowserFlag,
@@ -47,7 +48,7 @@ use app.browser.bookmark_store.{
 use app.browser.render_lane.{browser_present_pixels_with_backend}
 use app.browser.render_adapter.{
     browser_viewport, browser_dump_png_if_requested,
-    browser_render_html_with_backend
+    browser_render_session_document_with_backend
 }
 use app.browser.window_state.{
     browser_hit_test_link_or_button, browser_resolve_relative_url
@@ -464,8 +465,7 @@ impl BrowserShellCompositor:
                 self.theme_id, self.reduced_motion, BrowserFlag.Off
             )
             val content_extent = BrowserViewportExtent(width: cr.width, height: cr.height)
-            val content_frame = browser_render_html_with_backend(
-                controller.session.current_url,
+            val content_frame = browser_render_session_document_with_backend(
                 page_html,
                 content_extent,
                 scroll_y,
@@ -594,8 +594,12 @@ impl BrowserShellSession:
             self.max_scroll_y = BrowserScrollOffset(value: 0)
             self.scroll_y = BrowserScrollOffset(value: 0)
             return
-        val src = self.controller.session.source_html
-        self.page_html = if src != "": src else: BROWSER_HOME_HTML
+        # Paint what the live session holds (post-script DOM, loaded external
+        # stylesheets, edited form values), not the raw fetched source.
+        self.page_html = if self.controller.session.source_html != "":
+            self.controller.session.render_html_document()
+        else:
+            BROWSER_HOME_HTML
         val layout = self.current_chrome_layout()
         val cw = layout.content_rect.width.value
         val ch = layout.content_rect.height.value
@@ -712,9 +716,7 @@ impl BrowserShellSession:
                             else:
                                 self.compositor.mark_chrome_dirty()
                             return BrowserFlag.On
-                    elif dom_hit.kind == "button":
-                        val label = if dom_hit.button_label != "": dom_hit.button_label else: dom_hit.button_id
-                        self.controller.status_message = "button:{label}"
+                    return self._activate_page_target(dom_hit.target_key)
                 self.compositor.mark_chrome_dirty()
                 BrowserFlag.On
             case BrowserChromeTargetKind.CaretSidebar:
@@ -724,6 +726,36 @@ impl BrowserShellSession:
                 BrowserFlag.On
             case BrowserChromeTargetKind.None:
                 BrowserFlag.Off
+
+    me _after_page_interaction() -> BrowserFlag:
+        """Repaint after the live session's DOM changed; when the interaction
+        queued a document request (form submit, script navigation), load it."""
+        if self.controller.session.is_loading and self.controller.live_fetch_enabled == BrowserFlag.On:
+            val _ = self.controller.pump_pending_document()
+            self.scroll_y = BrowserScrollOffset(value: 0)
+        self._refresh_page_html()
+        self.compositor.mark_page_dirty()
+        BrowserFlag.On
+
+    me _activate_page_target(target_key: text) -> BrowserFlag:
+        """Primary click on the page element behind a layout hit key, through
+        the live session: focuses a form field, toggles a checkbox, runs the
+        element's click handlers and submits its form."""
+        val generation = self.controller.session.document_generation()
+        match self.controller.session.route_for_layout_target_key(target_key, generation):
+            Ok(route):
+                val _ = self.controller.session.dispatch_dom_primary_pointer_down(route)
+                val _ = self.controller.session.dispatch_dom_primary_pointer_up(route, false, true)
+            Err(_):
+                self.controller.session.clear_dom_focus()
+        self._after_page_interaction()
+
+    me _focused_page_text_field() -> DomNodeRoute?:
+        """Route of the focused page text control (input/textarea), if any."""
+        if val Some(route) = self.controller.session.focused_dom_route():
+            if self.controller.session.ensure_dom_text_selection_route(route):
+                return Some(route)
+        None
 
     me _handle_key_down(ev: BrowserWindowEvent) -> BrowserFlag:
         self._handle_canon_key_down(winit_keycode_to_canon(ev.keycode.value), ev.modifiers)
@@ -816,6 +848,22 @@ impl BrowserShellSession:
                 self.compositor.mark_chrome_dirty()
                 return BrowserFlag.On
             return BrowserFlag.Off
+
+        # A focused page text field owns the keyboard: Backspace/arrows edit
+        # it and Enter submits its form, instead of the page-level shortcuts
+        # below (go back, reload, close). Escape leaves the field.
+        if val Some(field) = self._focused_page_text_field():
+            if canon == CANON_ESCAPE:
+                self.controller.session.clear_dom_focus()
+            else:
+                val shift = (
+                    self.active_modifiers.shift == BrowserModifierFlag.Active or
+                    ev_modifiers.shift == BrowserModifierFlag.Active
+                )
+                val _ = self.controller.session.dispatch_dom_keyboard_code_event(
+                    Some(field), canon, true, shift
+                )
+            return self._after_page_interaction()
 
         if canon == CANON_ESCAPE:
             if self.controller.session.can_stop_loading():
@@ -912,6 +960,10 @@ impl BrowserShellSession:
                         if self.controller.type_address_text(ev.text_ch) == BrowserFlag.On:
                             self.compositor.mark_chrome_dirty()
                             return BrowserFlag.On
+                elif not accel and _is_printable_text(ev.text_ch) == BrowserFlag.On:
+                    if val Some(field) = self._focused_page_text_field():
+                        val _ = self.controller.session.append_dom_text_input_route(field, ev.text_ch)
+                        return self._after_page_interaction()
                 BrowserFlag.Off
             case BrowserWindowEventKind.KeyDown:
                 self._handle_key_down(ev)
