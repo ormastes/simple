@@ -235,3 +235,9 @@ Spot-checked receivers in src/compiler: `enum_pattern_totality_v1.spl:305,309`
 `interpreter/value.spl:496` (Dict element). Native array `.get(int)` is rare
 in the bootstrap closure, which matches the expectation; most real array
 exposure is in src/lib and src/app.
+
+## Follow-Up C Runtime Verification (2026-12-09)
+
+- **C runtime (`src/runtime/runtime_native.c`)**: Verified `rt_get` / `rt_at` / `rt_array_at` Option contract for `[text]`, `[i64]` (including sentinel `3` and index >= 8), `[u64]`, and `[Struct]`, and fixed `rt_get` tuple handling (`RT_CORE_ARRAY_FLAG_TUPLE` -> `rt_tuple_get` / `rt_core_nil()`).
+- **C selfcheck (`src/runtime/test/rt_array_get_option_selfcheck.c`)**: `PASS rt_array_get_option_selfcheck checks=52`.
+- **Simple prevention spec (`test/01_unit/bugs/array_get_option_elements_prevention_spec.spl`)**: `4/4` passed in `--mode=interpreter` covering `[text]`, `[i64]`, `[Struct]`, and `[Class]` elements.
