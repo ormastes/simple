@@ -26,15 +26,17 @@ fn serialize_stable_db(
     parts.push(interner.serialize())
     parts.push("")
 
-    # Files table
+    # Files table (deterministic ascending file_id order)
+    val sorted_files = _sort_files_by_id(files)
     parts.push("files |file_id, path_str|")
-    for f in files:
+    for f in sorted_files:
         parts.push("    {f.file_id}, {f.path_str}")
     parts.push("")
 
-    # Suites table
+    # Suites table (deterministic ascending suite_id order)
+    val sorted_suites = _sort_suites_by_id(suites)
     parts.push("suites |suite_id, file_id, name_str|")
-    for s in suites:
+    for s in sorted_suites:
         parts.push("    {s.suite_id}, {s.file_id}, {s.name_str}")
     parts.push("")
 
@@ -97,37 +99,42 @@ fn serialize_volatile_db(
     parts.push("# version: 3.0")
     parts.push("")
 
-    # Counters table
+    # Counters table (deterministic ascending test_id order)
+    val sorted_counters = _sort_counters_by_id(counters)
     parts.push("counters |test_id, total_runs, passed, failed, flaky_count, last_change, last_10_runs, failure_rate_pct|")
-    for c in counters:
+    for c in sorted_counters:
         val l10 = format_optional_field(c.last_10_runs)
         parts.push("    {c.test_id}, {c.total_runs}, {c.passed}, {c.failed}, {c.flaky_count}, {c.last_change}, {l10}, {c.failure_rate_pct}")
     parts.push("")
 
-    # Timing table
+    # Timing table (deterministic ascending test_id order)
+    val sorted_timing = _sort_timing_by_id(timing)
     parts.push("timing |test_id, last_ms, p50, p90, p95, baseline_median, p99, min_time, max_time, iqr, mean, std_dev, cv_pct, baseline_mean, baseline_std_dev, baseline_cv_pct, baseline_last_updated, baseline_run_count, baseline_update_reason|")
-    for t in timing:
+    for t in sorted_timing:
         val blu = format_optional_field(t.baseline_last_updated)
         val bur = format_optional_field(t.baseline_update_reason)
         parts.push("    {t.test_id}, {t.last_ms}, {t.p50}, {t.p90}, {t.p95}, {t.baseline_median}, {t.p99}, {t.min_time}, {t.max_time}, {t.iqr}, {t.mean}, {t.std_dev}, {t.cv_pct}, {t.baseline_mean}, {t.baseline_std_dev}, {t.baseline_cv_pct}, {blu}, {t.baseline_run_count}, {bur}")
     parts.push("")
 
-    # Timing runs table
+    # Timing runs table (deterministic ascending (test_id, timestamp) order)
+    val sorted_timing_runs = _sort_timing_runs(timing_runs)
     parts.push("timing_runs |test_id, timestamp, duration_ms, outlier|")
-    for tr in timing_runs:
+    for tr in sorted_timing_runs:
         val outlier_str = if tr.outlier: "true" else: "false"
         parts.push("    {tr.test_id}, \"{tr.timestamp}\", {tr.duration_ms}, {outlier_str}")
     parts.push("")
 
-    # Changes table
+    # Changes table (deterministic ascending (test_id, run_id) order)
+    val sorted_changes = _sort_changes(changes)
     parts.push("changes |test_id, change_type, run_id|")
-    for ch in changes:
+    for ch in sorted_changes:
         parts.push("    {ch.test_id}, {ch.change_type}, {ch.run_id}")
     parts.push("")
 
-    # Test runs table
+    # Test runs table (deterministic ascending numeric run_id order)
+    val sorted_test_runs = _sort_test_runs(test_runs)
     parts.push("test_runs |run_id, start_time, end_time, pid, hostname, status, test_count, passed, failed, crashed, timed_out|")
-    for r in test_runs:
+    for r in sorted_test_runs:
         val end = if r.end_time != "": "\"{r.end_time}\"" else: ""
         parts.push("    {r.run_id}, \"{r.start_time}\", {end}, {r.pid}, {r.hostname}, {r.status}, {r.test_count}, {r.passed}, {r.failed}, {r.crashed}, {r.timed_out}")
     parts.push("")
@@ -145,4 +152,336 @@ fn format_optional_field(value: text) -> text:
         val escaped = escape_sdn_string(value)
         return "\"{escaped}\""
     value
+
+fn _parse_nonneg_or_max(s: text) -> i64:
+    val trimmed = s.trim()
+    if trimmed == "":
+        return 9223372036854775807
+    var i = 0
+    while i < trimmed.len():
+        val ch = trimmed[i]
+        if ch < "0" or ch > "9":
+            return 9223372036854775807
+        i = i + 1
+    trimmed.to_int() ?? 9223372036854775807
+
+fn _sort_files_by_id(items: List<TrdFileRecord>) -> List<TrdFileRecord>:
+    val n = items.len()
+    if n <= 1:
+        return items
+    var sorted = true
+    var i = 1
+    while i < n:
+        if items[i - 1].file_id > items[i].file_id:
+            sorted = false
+            break
+        i = i + 1
+    if sorted:
+        return items
+    val mid = n / 2
+    var left_in: List<TrdFileRecord> = []
+    var right_in: List<TrdFileRecord> = []
+    i = 0
+    while i < mid:
+        left_in.push(items[i])
+        i = i + 1
+    while i < n:
+        right_in.push(items[i])
+        i = i + 1
+    val left = _sort_files_by_id(left_in)
+    val right = _sort_files_by_id(right_in)
+    var out: List<TrdFileRecord> = []
+    var li = 0
+    var ri = 0
+    while li < left.len() and ri < right.len():
+        if left[li].file_id <= right[ri].file_id:
+            out.push(left[li])
+            li = li + 1
+        else:
+            out.push(right[ri])
+            ri = ri + 1
+    while li < left.len():
+        out.push(left[li])
+        li = li + 1
+    while ri < right.len():
+        out.push(right[ri])
+        ri = ri + 1
+    out
+
+fn _sort_suites_by_id(items: List<TrdSuiteRecord>) -> List<TrdSuiteRecord>:
+    val n = items.len()
+    if n <= 1:
+        return items
+    var sorted = true
+    var i = 1
+    while i < n:
+        if items[i - 1].suite_id > items[i].suite_id:
+            sorted = false
+            break
+        i = i + 1
+    if sorted:
+        return items
+    val mid = n / 2
+    var left_in: List<TrdSuiteRecord> = []
+    var right_in: List<TrdSuiteRecord> = []
+    i = 0
+    while i < mid:
+        left_in.push(items[i])
+        i = i + 1
+    while i < n:
+        right_in.push(items[i])
+        i = i + 1
+    val left = _sort_suites_by_id(left_in)
+    val right = _sort_suites_by_id(right_in)
+    var out: List<TrdSuiteRecord> = []
+    var li = 0
+    var ri = 0
+    while li < left.len() and ri < right.len():
+        if left[li].suite_id <= right[ri].suite_id:
+            out.push(left[li])
+            li = li + 1
+        else:
+            out.push(right[ri])
+            ri = ri + 1
+    while li < left.len():
+        out.push(left[li])
+        li = li + 1
+    while ri < right.len():
+        out.push(right[ri])
+        ri = ri + 1
+    out
+
+fn _sort_counters_by_id(items: List<TrdCounterRecord>) -> List<TrdCounterRecord>:
+    val n = items.len()
+    if n <= 1:
+        return items
+    var sorted = true
+    var i = 1
+    while i < n:
+        if items[i - 1].test_id > items[i].test_id:
+            sorted = false
+            break
+        i = i + 1
+    if sorted:
+        return items
+    val mid = n / 2
+    var left_in: List<TrdCounterRecord> = []
+    var right_in: List<TrdCounterRecord> = []
+    i = 0
+    while i < mid:
+        left_in.push(items[i])
+        i = i + 1
+    while i < n:
+        right_in.push(items[i])
+        i = i + 1
+    val left = _sort_counters_by_id(left_in)
+    val right = _sort_counters_by_id(right_in)
+    var out: List<TrdCounterRecord> = []
+    var li = 0
+    var ri = 0
+    while li < left.len() and ri < right.len():
+        if left[li].test_id <= right[ri].test_id:
+            out.push(left[li])
+            li = li + 1
+        else:
+            out.push(right[ri])
+            ri = ri + 1
+    while li < left.len():
+        out.push(left[li])
+        li = li + 1
+    while ri < right.len():
+        out.push(right[ri])
+        ri = ri + 1
+    out
+
+fn _sort_timing_by_id(items: List<TrdTimingSummary>) -> List<TrdTimingSummary>:
+    val n = items.len()
+    if n <= 1:
+        return items
+    var sorted = true
+    var i = 1
+    while i < n:
+        if items[i - 1].test_id > items[i].test_id:
+            sorted = false
+            break
+        i = i + 1
+    if sorted:
+        return items
+    val mid = n / 2
+    var left_in: List<TrdTimingSummary> = []
+    var right_in: List<TrdTimingSummary> = []
+    i = 0
+    while i < mid:
+        left_in.push(items[i])
+        i = i + 1
+    while i < n:
+        right_in.push(items[i])
+        i = i + 1
+    val left = _sort_timing_by_id(left_in)
+    val right = _sort_timing_by_id(right_in)
+    var out: List<TrdTimingSummary> = []
+    var li = 0
+    var ri = 0
+    while li < left.len() and ri < right.len():
+        if left[li].test_id <= right[ri].test_id:
+            out.push(left[li])
+            li = li + 1
+        else:
+            out.push(right[ri])
+            ri = ri + 1
+    while li < left.len():
+        out.push(left[li])
+        li = li + 1
+    while ri < right.len():
+        out.push(right[ri])
+        ri = ri + 1
+    out
+
+fn _timing_run_le(a: TrdTimingRun, b: TrdTimingRun) -> bool:
+    if a.test_id != b.test_id:
+        return a.test_id < b.test_id
+    a.timestamp <= b.timestamp
+
+fn _sort_timing_runs(items: List<TrdTimingRun>) -> List<TrdTimingRun>:
+    val n = items.len()
+    if n <= 1:
+        return items
+    var sorted = true
+    var i = 1
+    while i < n:
+        if not _timing_run_le(items[i - 1], items[i]):
+            sorted = false
+            break
+        i = i + 1
+    if sorted:
+        return items
+    val mid = n / 2
+    var left_in: List<TrdTimingRun> = []
+    var right_in: List<TrdTimingRun> = []
+    i = 0
+    while i < mid:
+        left_in.push(items[i])
+        i = i + 1
+    while i < n:
+        right_in.push(items[i])
+        i = i + 1
+    val left = _sort_timing_runs(left_in)
+    val right = _sort_timing_runs(right_in)
+    var out: List<TrdTimingRun> = []
+    var li = 0
+    var ri = 0
+    while li < left.len() and ri < right.len():
+        if _timing_run_le(left[li], right[ri]):
+            out.push(left[li])
+            li = li + 1
+        else:
+            out.push(right[ri])
+            ri = ri + 1
+    while li < left.len():
+        out.push(left[li])
+        li = li + 1
+    while ri < right.len():
+        out.push(right[ri])
+        ri = ri + 1
+    out
+
+fn _change_le(a: TrdChangeEvent, b: TrdChangeEvent) -> bool:
+    if a.test_id != b.test_id:
+        return a.test_id < b.test_id
+    a.run_id <= b.run_id
+
+fn _sort_changes(items: List<TrdChangeEvent>) -> List<TrdChangeEvent>:
+    val n = items.len()
+    if n <= 1:
+        return items
+    var sorted = true
+    var i = 1
+    while i < n:
+        if not _change_le(items[i - 1], items[i]):
+            sorted = false
+            break
+        i = i + 1
+    if sorted:
+        return items
+    val mid = n / 2
+    var left_in: List<TrdChangeEvent> = []
+    var right_in: List<TrdChangeEvent> = []
+    i = 0
+    while i < mid:
+        left_in.push(items[i])
+        i = i + 1
+    while i < n:
+        right_in.push(items[i])
+        i = i + 1
+    val left = _sort_changes(left_in)
+    val right = _sort_changes(right_in)
+    var out: List<TrdChangeEvent> = []
+    var li = 0
+    var ri = 0
+    while li < left.len() and ri < right.len():
+        if _change_le(left[li], right[ri]):
+            out.push(left[li])
+            li = li + 1
+        else:
+            out.push(right[ri])
+            ri = ri + 1
+    while li < left.len():
+        out.push(left[li])
+        li = li + 1
+    while ri < right.len():
+        out.push(right[ri])
+        ri = ri + 1
+    out
+
+fn _test_run_le(a: TrdRunRecord, b: TrdRunRecord) -> bool:
+    val ka = _parse_nonneg_or_max(a.run_id)
+    val kb = _parse_nonneg_or_max(b.run_id)
+    if ka != kb:
+        return ka < kb
+    a.run_id <= b.run_id
+
+fn _sort_test_runs(items: List<TrdRunRecord>) -> List<TrdRunRecord>:
+    val n = items.len()
+    if n <= 1:
+        return items
+    var sorted = true
+    var i = 1
+    while i < n:
+        if not _test_run_le(items[i - 1], items[i]):
+            sorted = false
+            break
+        i = i + 1
+    if sorted:
+        return items
+    val mid = n / 2
+    var left_in: List<TrdRunRecord> = []
+    var right_in: List<TrdRunRecord> = []
+    i = 0
+    while i < mid:
+        left_in.push(items[i])
+        i = i + 1
+    while i < n:
+        right_in.push(items[i])
+        i = i + 1
+    val left = _sort_test_runs(left_in)
+    val right = _sort_test_runs(right_in)
+    var out: List<TrdRunRecord> = []
+    var li = 0
+    var ri = 0
+    while li < left.len() and ri < right.len():
+        if _test_run_le(left[li], right[ri]):
+            out.push(left[li])
+            li = li + 1
+        else:
+            out.push(right[ri])
+            ri = ri + 1
+    while li < left.len():
+        out.push(left[li])
+        li = li + 1
+    while ri < right.len():
+        out.push(right[ri])
+        ri = ri + 1
+    out
+
+export format_optional_field, serialize_stable_db, serialize_volatile_db
 

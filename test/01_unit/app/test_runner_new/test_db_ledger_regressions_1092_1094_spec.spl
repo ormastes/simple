@@ -1,0 +1,126 @@
+# Regression spec for test ledger issues #1092, #1093, and #1094.
+
+use std.spec.*
+use std.io_runtime.{dir_create_all, dir_remove_all, file_exists, file_read, getpid, time_now_unix_micros}
+use std.test_runner.string_interner.{TestDbStringInterner}
+use std.test_runner.test_db_types.{
+    TrdChangeEvent, TrdCounterRecord, TrdFileRecord, TrdRunRecord,
+    TrdSuiteRecord, TrdTestRecord, TrdTimingRun, TrdTimingSummary
+}
+use std.test_runner.test_db_parser.{parse_stable_db, parse_volatile_db}
+use std.test_runner.test_db_serializer.{serialize_stable_db, serialize_volatile_db}
+use std.test_runner.test_db_io.{
+    RUNS_PATH, db_content_revision, read_db_file_with_revision,
+    write_db_file_locked, write_db_file_locked_expected
+}
+use std.test_runner.test_db_core.{RunnerTestDbCore}
+use std.test_runner.test_runner_db.{atomic_update_file_test_db}
+use app.test_runner_new.test_db_core.{TestDatabase}
+use app.test_runner_new.test_runner_db.{atomic_update_file_test_db as app_atomic_update_file_test_db}
+
+describe "Test ledger regressions (#1092-#1094)":
+    it "(#1092) rejects duplicate tables, duplicate strings, unclosed quotes, non-numeric IDs, and bad booleans":
+        val dup_table = "# version: 3.0\n\nstrings |id, value|\n    0, a\n\nstrings |id, value|\n    1, b\n"
+        expect(parse_stable_db(dup_table).integrity_error).to_contain("duplicate table header")
+
+        val dup_str = "# version: 3.0\n\nstrings |id, value|\n    0, same\n    1, same\n"
+        expect(parse_stable_db(dup_str).integrity_error).to_contain("duplicate string value")
+
+        val unclosed = "# version: 3.0\n\nstrings |id, value|\n    0, \"unterminated\n"
+        expect(parse_stable_db(unclosed).integrity_error).to_contain("unterminated string literal")
+
+        val bad_fid = "# version: 3.0\n\nstrings |id, value|\n    0, a\n\nfiles |file_id, path_str|\n    0x, 0\n"
+        expect(parse_stable_db(bad_fid).integrity_error).to_contain("file IDs")
+
+        val bad_valid = "# version: 3.0\n\nstrings |id, value|\n    0, a\n    1, s\n    2, t\n    3, u\n    4, p\n\nfiles |file_id, path_str|\n    0, 0\n\nsuites |suite_id, file_id, name_str|\n    0, 0, 1\n\ntests |test_id, suite_id, name_str, category_str, status_str, tags_str, description_str, valid, qualified_by, qualified_at, qualified_reason|\n    0, 0, 2, 3, 4, , , maybe, , , \n"
+        expect(parse_stable_db(bad_valid).integrity_error).to_contain("valid field")
+
+        val vol_bad = "# version: 3.0\n\ncounters |test_id, total_runs, passed, failed, flaky_count, last_change, last_10_runs, failure_rate_pct|\n    bad_id, 1, 1, 0, 0, no_change, P, 0.0\n    2, 3, 3, 0, 0, no_change, PPP, 0.0\n"
+        val parsed_vol = parse_volatile_db(vol_bad)
+        expect(parsed_vol.counters.len()).to_equal(1)
+        expect(parsed_vol.counters[0].test_id).to_equal(2)
+
+    it "(#1092) serializes numeric keys deterministically regardless of insertion order":
+        var interner = TestDbStringInterner.empty()
+        val p0 = interner.intern("b.spl")
+        val p1 = interner.intern("a.spl")
+        val sn = interner.intern("suite")
+        val files = [
+            TrdFileRecord(file_id: 1, path_str: p1),
+            TrdFileRecord(file_id: 0, path_str: p0)
+        ]
+        val suites = [
+            TrdSuiteRecord(suite_id: 1, file_id: 1, name_str: sn),
+            TrdSuiteRecord(suite_id: 0, file_id: 0, name_str: sn)
+        ]
+        val stable_sdn = serialize_stable_db(interner, files, suites, [])
+        val idx_f0 = stable_sdn.index_of("    0, 0") ?? -1
+        val idx_f1 = stable_sdn.index_of("    1, 1") ?? -1
+        expect(idx_f0).to_be_greater_than(-1)
+        expect(idx_f0).to_be_less_than(idx_f1)
+
+        val counters = [
+            TrdCounterRecord(test_id: 5, total_runs: 1, passed: 1, failed: 0, flaky_count: 0, last_change: "new_test", last_10_runs: "P", failure_rate_pct: 0.0),
+            TrdCounterRecord(test_id: 1, total_runs: 1, passed: 1, failed: 0, flaky_count: 0, last_change: "new_test", last_10_runs: "P", failure_rate_pct: 0.0)
+        ]
+        val runs = [
+            TrdRunRecord(run_id: "100", start_time: "s2", end_time: "e2", pid: 1, hostname: "h", status: "completed", test_count: 1, passed: 1, failed: 0, crashed: 0, timed_out: 0),
+            TrdRunRecord(run_id: "20", start_time: "s1", end_time: "e1", pid: 1, hostname: "h", status: "completed", test_count: 1, passed: 1, failed: 0, crashed: 0, timed_out: 0)
+        ]
+        val vol_sdn = serialize_volatile_db(counters, [], [], [], runs)
+        val c1 = vol_sdn.index_of("    1, 1, 1") ?? -1
+        val c5 = vol_sdn.index_of("    5, 1, 1") ?? -1
+        expect(c1).to_be_greater_than(-1)
+        expect(c1).to_be_less_than(c5)
+        val r20 = vol_sdn.index_of("    20, \"s1\"") ?? -1
+        val r100 = vol_sdn.index_of("    100, \"s2\"") ?? -1
+        expect(r20).to_be_greater_than(-1)
+        expect(r20).to_be_less_than(r100)
+
+    it "(#1093) detects stale revisions on alternate paths and preserves sequential saves":
+        val root = "build/test_tmp/tr_rev_1093_{getpid()}_{time_now_unix_micros()}"
+        val _mk = dir_create_all(root)
+        val db_path = "{root}/alt_test_db.sdn"
+
+        var db_a = RunnerTestDbCore.load_from(db_path).unwrap()
+        var db_b = TestDatabase.load_from(db_path).unwrap()
+
+        val _sa = db_a.get_or_create_suite("a_spec.spl", "suite a")
+        expect(db_a.save_to(db_path).is_ok()).to_equal(true)
+        # Sequential save from db_a must succeed using its refreshed revision
+        val _sa2 = db_a.get_or_create_suite("b_spec.spl", "suite b")
+        expect(db_a.save_to(db_path).is_ok()).to_equal(true)
+
+        # db_b still holds the "absent" revision and must fail closed without clobbering db_path
+        val _sb = db_b.get_or_create_suite("stale_spec.spl", "stale suite")
+        match db_b.save_to(db_path):
+            case Ok(_): fail("Expected stale-revision save failure")
+            case Err(msg): expect(msg).to_contain("Stale database revision")
+
+        val on_disk = file_read(db_path)
+        expect(on_disk).to_contain("b_spec.spl")
+        expect(on_disk.contains("stale_spec.spl")).to_equal(false)
+
+        val (_, rev) = read_db_file_with_revision(db_path).unwrap()
+        expect(write_db_file_locked_expected(db_path, on_disk, "absent").is_err()).to_equal(true)
+        expect(write_db_file_locked_expected(db_path, on_disk, rev).is_ok()).to_equal(true)
+        val _rm = dir_remove_all(root)
+
+    it "(#1094) routes legacy writers to volatile test_db_runs format with shared lock":
+        expect(RUNS_PATH).to_equal("doc/08_tracking/test/test_db_runs.sdn")
+        val root = "build/test_tmp/tr_legacy_1094_{getpid()}_{time_now_unix_micros()}"
+        val _mk = dir_create_all(root)
+        val stable_path = "{root}/test_db.sdn"
+        val runs_path = "{root}/test_db_runs.sdn"
+        expect(write_db_file_locked(stable_path, "# version: 3.0\n\nstrings |id, value|\n\nfiles |file_id, path_str|\n\nsuites |suite_id, file_id, name_str|\n\ntests |test_id, suite_id, name_str, category_str, status_str, tags_str, description_str, valid, qualified_by, qualified_at, qualified_reason|\n").is_ok()).to_equal(true)
+
+        expect(atomic_update_file_test_db(runs_path, 10, "10", "11", 2, 2, 0, 0).is_ok()).to_equal(true)
+        expect(app_atomic_update_file_test_db(runs_path, 20, "20", "21", 3, 2, 1, 0).is_ok()).to_equal(true)
+        expect(file_exists("{runs_path}.lock")).to_equal(true)
+
+        val runs_body = file_read(runs_path)
+        expect(runs_body).to_contain("# version: 3.0")
+        val parsed = parse_volatile_db(runs_body)
+        expect(parsed.test_runs.len()).to_equal(2)
+        expect(file_read(stable_path).contains("test_runs |")).to_equal(false)
+        val _rm = dir_remove_all(root)
