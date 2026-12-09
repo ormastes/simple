@@ -1,0 +1,78 @@
+use app.devhub.operations_checkpoint_v1.*
+use app.devhub.checkpoint_scv_prepare_v1.*
+use std.scv.db_checkpoint.{DbCheckpointAuthority, db_checkpoint_encode}
+use std.common.base_encoding.utilities.text_to_bytes_linear
+use std.common.crypto.sha256.sha256_text
+use std.nogc_sync_mut.io.file_ops.{file_create_exclusive, file_read_regular_no_follow_bounded, secure_temp_dir}
+use std.io_runtime.{cwd, file_write_bytes}
+use test.fixtures.scv.db_checkpoint_fixture.setup_item2_checkpoint
+
+fn archive(path: text, members: [DevHubCheckpointMemberV1]) -> Result<text, text>:
+    val bundle = devhub_checkpoint_encode_v1(DevHubCheckpointV1(checkpoint_id: "a11-scv", source_revision: "fixture-source", members: members))?
+    if not file_write_bytes(path, bundle.bytes): return Err("fixture_write")
+    Ok(bundle.sha256)
+
+fn prepare(path: text, digest: text, authority: DbCheckpointAuthority, generation: text) -> Result<DevHubScvCheckpointPlanV1, text>:
+    devhub_checkpoint_prepare_scv_v1(path, digest, "a11-scv", "fixture-source", authority, generation)
+
+fn main() -> i64:
+    val allocated = secure_temp_dir(cwd(), "a11-scv-")
+    if allocated.is_err(): return 10
+    val root = allocated.unwrap()
+    val owner = secure_temp_dir(root, "owner-")
+    if owner.is_err(): return 11
+    val active = owner.unwrap() + "/ACTIVE"
+    if not file_create_exclusive(active, "prior-owner-generation"): return 12
+
+    val (checkpoint, authority) = setup_item2_checkpoint()
+    val wire = db_checkpoint_encode(checkpoint)
+    if wire.is_err(): return 13
+    val expected = text_to_bytes_linear(wire.unwrap())
+    val member = DevHubCheckpointMemberV1(owner: "scv", schema_revision: checkpoint.schema_revision, path: "database.checkpoint", data: expected)
+    val path = root + "/bundle.tar"
+    val ok = archive(path, [member])
+    if ok.is_err(): return 14
+    val digest = ok.unwrap()
+    val generation = checkpoint.current_revision
+    val plan = prepare(path, digest, authority, generation)
+    if plan.is_err(): return 15
+    val ready = plan.unwrap()
+    if ready.envelope != expected or ready.checkpoint_revision != checkpoint.revision or ready.state_revision != generation: return 16
+    if prepare(path, "wrong", authority, generation).is_ok(): return 17
+    if devhub_checkpoint_prepare_scv_v1(path, digest, "wrong", "fixture-source", authority, generation).is_ok(): return 18
+    if devhub_checkpoint_prepare_scv_v1(path, digest, "a11-scv", "wrong", authority, generation).is_ok(): return 19
+    var badpin = authority
+    badpin.expected_checkpoint = sha256_text("other-checkpoint")
+    if prepare(path, digest, badpin, generation).is_ok(): return 20
+    var badkey = authority
+    badkey.public_key = [0u8;32]
+    if prepare(path, digest, badkey, generation).is_ok(): return 21
+    val stale = prepare(path, digest, authority, sha256_text("other-state"))
+    if stale.is_ok() or stale.unwrap_err() != "scv_checkpoint_state_revision": return 22
+
+    var other = member
+    other.owner = "trace"
+    val mixed = archive(path, [member, other])
+    if mixed.is_err(): return 23
+    val refused = prepare(path, mixed.unwrap(), authority, generation)
+    if refused.is_ok() or refused.unwrap_err() != "scv_checkpoint_members": return 24
+    val foreign = archive(path, [other])
+    if foreign.is_err(): return 25
+    val foreign_result = prepare(path, foreign.unwrap(), authority, generation)
+    if foreign_result.is_ok() or foreign_result.unwrap_err() != "scv_checkpoint_member": return 26
+    var wrong_schema = member
+    wrong_schema.schema_revision = "schema-other"
+    val schema = archive(path, [wrong_schema])
+    if schema.is_err(): return 27
+    val schema_result = prepare(path, schema.unwrap(), authority, generation)
+    if schema_result.is_ok() or schema_result.unwrap_err() != "scv_checkpoint_schema": return 28
+    var unexpected_path = member
+    unexpected_path.path = "other.checkpoint"
+    val unexpected = archive(path, [unexpected_path])
+    if unexpected.is_err(): return 29
+    val extra = prepare(path, unexpected.unwrap(), authority, generation)
+    if extra.is_ok() or extra.unwrap_err() != "scv_checkpoint_member": return 30
+    val still_active = file_read_regular_no_follow_bounded(active, 128)
+    if still_active.is_err() or still_active.unwrap() != "prior-owner-generation": return 31
+    print "PASS exact signed SCV checkpoint bytes prepared; private owner generation stayed intact"
+    0
