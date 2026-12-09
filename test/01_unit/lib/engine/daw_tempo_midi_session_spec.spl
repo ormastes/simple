@@ -1,0 +1,107 @@
+"""
+## Purpose and audience
+
+Executable contract for the three music-session pieces that have NO owner yet
+(WP-23): an exact tempo map, a raw-byte MIDI short-message parser and a
+DAW session save/load. Audience: whoever builds those owners. The spec is
+tagged in-development and is expected to fail until they exist; the oracles
+below are the acceptance bar and must not be weakened. Bug record:
+`doc/08_tracking/bug/daw_tempo_midi_session_owners_missing_2026-12-09.md`.
+
+## Operator workflow
+
+Run this spec; today it fails at import because the modules do not exist.
+When an owner lands, it must satisfy every expectation here unchanged, then
+the `@tag:in-development` line is removed.
+
+## Compatibility and limitations
+
+Module paths and function names below are the proposed owner surface; an
+implementer may rename them, but must keep the oracles. Timecode conversion
+is owned by `std.common.media.timecode` and is not duplicated here.
+
+## Verification guidance and troubleshooting
+
+A drift failure on the 10-minute tempo probe means the map accumulates
+floating-point seconds; it must keep integer/rational sample positions.
+"""
+# @tag:in-development
+# Lifecycle: plan: doc/03_plan/app/universal_platform/simple_universal_software_infrastructure_plan_2026-12-08.md ; architecture: doc/04_architecture/adr/ADR-008-capability-owner-tier-duplicates.md
+# @manual_section: music session tempo, MIDI and persistence
+
+use std.spec.step
+use std.spec.{describe, it, expect}
+use std.io_runtime.{getpid, time_now_unix_micros}
+use std.common.media.tempo_map.{TempoChange, tempo_tick_to_sample}
+use std.common.media.midi.{MidiEvent, midi_parse_short_messages}
+use std.nogc_sync_mut.media.daw_session.{DawSession, DawTrack, daw_session_save, daw_session_load}
+
+describe "music session tempo map":
+    it "starts tick 480 at sample 24000 at 120 BPM":
+        # @req REQ-WP23-010
+        # @capture(statistics): sample index of tick 480 at 120 BPM, 480 PPQ, 48 kHz
+        step("Map tick 480 through a single 120 BPM segment")
+        val changes = [TempoChange(at_tick: 0, bpm: 120)]
+        # oracle: samples/tick = 48000 * 60 / (120 * 480) = 50; 480 * 50 = 24000
+        expect(tempo_tick_to_sample(changes, 480, 48000, 480)).to_equal(24000)
+
+    it "maps ticks after a bar-2 change to 90 BPM without drift over 10 minutes":
+        # @req REQ-WP23-011
+        # @capture(statistics): sample indices around and 10 minutes after a 120->90 BPM change
+        step("Change tempo to 90 BPM at bar 2 (tick 1920 in 4/4)")
+        val changes = [TempoChange(at_tick: 0, bpm: 120), TempoChange(at_tick: 1920, bpm: 90)]
+        step("Read samples at the change, 3 ticks after, and 10 minutes after")
+        # oracle: bar 2 start = 1920 ticks * 50 = 96000
+        expect(tempo_tick_to_sample(changes, 480, 48000, 1920)).to_equal(96000)
+        # oracle: 90 BPM -> 48000*60/(90*480) = 200/3 samples/tick; 3 ticks = 200
+        expect(tempo_tick_to_sample(changes, 480, 48000, 1923)).to_equal(96200)
+        # oracle: floor(96000 + 200/3) = 96066
+        expect(tempo_tick_to_sample(changes, 480, 48000, 1921)).to_equal(96066)
+        # oracle: 10 min at 90 BPM = 900 beats = 432000 ticks = 600 s * 48000 = 28800000 samples
+        expect(tempo_tick_to_sample(changes, 480, 48000, 1920 + 432000)).to_equal(96000 + 28800000)
+
+describe "music session MIDI parse":
+    it "parses note on/off with running status and velocity-0 note-off":
+        # @req REQ-WP23-012
+        # @capture(protocol_binary): decoded events of 90 3C 64 40 64 3C 00 80 40 40
+        step("Parse raw bytes: note-on C4, running-status note-on E4, running-status vel-0 C4, explicit note-off E4")
+        val bytes: [u8] = [0x90u8, 0x3Cu8, 0x64u8, 0x40u8, 0x64u8, 0x3Cu8, 0x00u8, 0x80u8, 0x40u8, 0x40u8]
+        val r = midi_parse_short_messages(bytes)
+        expect(r.is_ok()).to_equal(true)
+        val ev = r.unwrap()
+        step("Read four events in order")
+        expect(ev.len()).to_equal(4)  # oracle: MIDI 1.0 running status reuses status 0x90 for 2 data pairs
+        expect(ev[0].kind).to_equal("note_on")
+        expect(ev[0].note).to_equal(60)
+        expect(ev[0].velocity).to_equal(100)
+        expect(ev[1].kind).to_equal("note_on")
+        expect(ev[1].note).to_equal(64)
+        expect(ev[2].kind).to_equal("note_off")  # oracle: MIDI 1.0 spec, note-on velocity 0 == note-off
+        expect(ev[2].note).to_equal(60)
+        expect(ev[3].kind).to_equal("note_off")
+        expect(ev[3].note).to_equal(64)
+        expect(ev[3].channel).to_equal(0)
+
+describe "music session persistence":
+    it "saves and loads a session exactly, including non-ASCII track names":
+        # @req REQ-WP23-013
+        # @capture(statistics): round-tripped track names, gains and mute/solo flags
+        step("Build a session with non-ASCII track names")
+        val session = DawSession(bpm: 120, ppq: 480, sample_rate: 48000, tracks: [
+            DawTrack(name: "Drums 🥁", volume_db: 0.0, muted: false, soloed: true),
+            DawTrack(name: "베이스", volume_db: -6.0, muted: true, soloed: false),
+            DawTrack(name: "Café", volume_db: 0.0, muted: false, soloed: false)
+        ])
+        val path = "/tmp/wp23_daw_session_roundtrip_{getpid()}_{time_now_unix_micros()}.sdn"
+        step("Save through the shared atomic writer and load it back")
+        expect(daw_session_save(path, session).is_ok()).to_equal(true)
+        val loaded = daw_session_load(path).unwrap()
+        step("Read every field back unchanged")
+        expect(loaded.tracks.len()).to_equal(3)
+        expect(loaded.tracks[0].name).to_equal("Drums 🥁")  # oracle: UTF-8 bytes preserved
+        expect(loaded.tracks[1].name).to_equal("베이스")
+        expect(loaded.tracks[2].name).to_equal("Café")
+        expect(loaded.tracks[1].volume_db).to_equal(-6.0)
+        expect(loaded.tracks[1].muted).to_equal(true)
+        expect(loaded.tracks[0].soloed).to_equal(true)
+        expect(loaded.bpm).to_equal(120)
