@@ -37,6 +37,7 @@ use app.llm_caret.cs_dashboard.{cs_resolve_exe, windows_executable_names,
 use std.common.layout.text_metrics.{text_cell_width}
 use std.common.encoding.utf8.{char_from_codepoint}
 use app.llm_caret.pane_backend.{pane_spawn, pane_kill}
+use std.nogc_async_mut.sosix.host_facade.{sosix_which}
 use app.llm_caret.cs_orchestrator_v1.{cs_orchestrator_dispatch_v1}
 
 fn _launched(session: text, specs: [text]) -> CsDashboard:
@@ -477,6 +478,42 @@ describe "cs dashboard - killing an agent":
         assert_false(polled.agents[0].status == "running")
         expect(polled.agents[0].status).to_contain("gone")
         assert_true(pane_kill(session, second.pane_id))
+
+describe "cs dashboard - outcomes name only what happened":
+    it "refuses to close an agent that does not exist instead of reporting it closed":
+        step("close an id that is neither on the roster nor a tracked container")
+        val d = cs_dashboard_new("cs-dashboard-spec-close-unknown")
+        val (after, action) = cs_handle_command(d, "/close nope")
+        val (_after2, outcome) = cs_apply_action(after, action)
+        expect(outcome).to_equal("no such agent: nope")
+
+    it "reports nothing to reap for a session that owns no containers":
+        if sosix_which("podman") != "":
+            pending("BLOCKED: podman is on PATH, so the outcome depends on a live podman answering")
+            return
+        step("reap a session that never launched anything")
+        val d = cs_dashboard_new("cs-dashboard-spec-reap-empty")
+        val (_after, outcome) = cs_apply_action(d, "container:reap-session")
+        expect(outcome).to_equal("no containers owned by session cs-dashboard-spec-reap-empty")
+
+    it "says restored, not maximized, when /max toggles a maximized pane back":
+        val session = "cs-dashboard-spec-max-toggle"
+        step("attach agent a1 to a live shell pane and select it")
+        val pane = pane_spawn(session, "a1", "sh", [])
+        expect(pane.pane_id).to_not_equal("")
+        val a1 = CsAgent(agent_id: "a1", spec: "caret:dummy", status: "running",
+            pid: pane.pid, pane_id: pane.pane_id, cpu_pct: -1.0, rss_mb: -1, detail: "")
+        val d = CsDashboard(session: session, manager_status: "", agents: [a1],
+            selected: 0, input: "", log: [], screen: [], pins: [], mru: [])
+
+        step("/max maximizes, a second /max restores the split")
+        val (d1, zoom_in) = cs_handle_command(d, "/max")
+        val (d2, first) = cs_apply_action(d1, zoom_in)
+        expect(first).to_equal("maximized pane " + pane.pane_id)
+        val (d3, zoom_out) = cs_handle_command(d2, "/max")
+        val (_d4, second) = cs_apply_action(d3, zoom_out)
+        expect(second).to_equal("restored pane " + pane.pane_id)
+        assert_true(pane_kill(session, pane.pane_id))
 
 describe "cs dashboard - agent screen colours":
     it "keeps an agent's colour runs, drops other escapes and resets each row":
