@@ -26,16 +26,27 @@ pub struct SessionRecordV1:
     last_observed_at: i64
     core: text
     exit_code: i64
+    capture: text = ""
+    raw_exit_code: i64 = -1
+
+# `exit_code` is the CI-facing status: a Windows NTSTATUS/SEH crash code (unsigned 32-bit value
+# >= 0x80000000) is reported as 134, exactly like ci_exit_code_for_record_v1; the raw value
+# stays in `raw_exit_code`. `capture` is "" while the output capture is complete, else a
+# `;`-joined list of "truncated" / "sink_error: <reason>" notes.
+pub fn exit_code_ci_v1(raw: i64) -> i64:
+    if raw >= 2147483648 and raw <= 4294967295:
+        return 134
+    raw
 
 # exit_code is -1 until the target has exited (then its real exit status; 128+N for a signal death).
 pub fn record_new(id: QualifiedSessionId, backend: text, now: i64) -> SessionRecordV1:
     SessionRecordV1(id: id, backend: backend, target: TargetStateV1.Launching, session: SessionStateV1.Attached, stop_generation: 0, output_cursor: 0, last_observed_at: now, core: "", exit_code: -1)
 
 fn with_target(r: SessionRecordV1, t: TargetStateV1, stop_gen: i64, now: i64) -> SessionRecordV1:
-    SessionRecordV1(id: r.id, backend: r.backend, target: t, session: r.session, stop_generation: stop_gen, output_cursor: r.output_cursor, last_observed_at: now, core: r.core, exit_code: r.exit_code)
+    SessionRecordV1(id: r.id, backend: r.backend, target: t, session: r.session, stop_generation: stop_gen, output_cursor: r.output_cursor, last_observed_at: now, core: r.core, exit_code: r.exit_code, capture: r.capture, raw_exit_code: r.raw_exit_code)
 
 fn with_session(r: SessionRecordV1, s: SessionStateV1, now: i64) -> SessionRecordV1:
-    SessionRecordV1(id: r.id, backend: r.backend, target: r.target, session: s, stop_generation: r.stop_generation, output_cursor: r.output_cursor, last_observed_at: now, core: r.core, exit_code: r.exit_code)
+    SessionRecordV1(id: r.id, backend: r.backend, target: r.target, session: s, stop_generation: r.stop_generation, output_cursor: r.output_cursor, last_observed_at: now, core: r.core, exit_code: r.exit_code, capture: r.capture, raw_exit_code: r.raw_exit_code)
 
 pub fn record_on_stop(r: SessionRecordV1, now: i64) -> SessionRecordV1:
     with_target(r, TargetStateV1.Stopped, r.stop_generation + 1, now)
@@ -48,10 +59,13 @@ pub fn record_on_exit(r: SessionRecordV1, now: i64) -> SessionRecordV1:
 
 pub fn record_on_exit_code(r: SessionRecordV1, code: i64, now: i64) -> SessionRecordV1:
     val e = with_target(r, TargetStateV1.Exited, r.stop_generation, now)
-    SessionRecordV1(id: e.id, backend: e.backend, target: e.target, session: e.session, stop_generation: e.stop_generation, output_cursor: e.output_cursor, last_observed_at: now, core: e.core, exit_code: code)
+    SessionRecordV1(id: e.id, backend: e.backend, target: e.target, session: e.session, stop_generation: e.stop_generation, output_cursor: e.output_cursor, last_observed_at: now, core: e.core, exit_code: exit_code_ci_v1(code), capture: e.capture, raw_exit_code: code)
 
 pub fn record_with_cursor(r: SessionRecordV1, cursor: i64) -> SessionRecordV1:
-    SessionRecordV1(id: r.id, backend: r.backend, target: r.target, session: r.session, stop_generation: r.stop_generation, output_cursor: cursor, last_observed_at: r.last_observed_at, core: r.core, exit_code: r.exit_code)
+    SessionRecordV1(id: r.id, backend: r.backend, target: r.target, session: r.session, stop_generation: r.stop_generation, output_cursor: cursor, last_observed_at: r.last_observed_at, core: r.core, exit_code: r.exit_code, capture: r.capture, raw_exit_code: r.raw_exit_code)
+
+pub fn record_with_capture(r: SessionRecordV1, capture: text) -> SessionRecordV1:
+    SessionRecordV1(id: r.id, backend: r.backend, target: r.target, session: r.session, stop_generation: r.stop_generation, output_cursor: r.output_cursor, last_observed_at: r.last_observed_at, core: r.core, exit_code: r.exit_code, capture: capture, raw_exit_code: r.raw_exit_code)
 
 pub fn record_on_owner_restart(r: SessionRecordV1, now: i64) -> SessionRecordV1:
     with_session(r, SessionStateV1.Lost, now)
@@ -110,6 +124,8 @@ pub fn record_encode(r: SessionRecordV1) -> {text: text}:
         "last_observed_at": "{r.last_observed_at}",
         "core": r.core,
         "exit_code": "{r.exit_code}",
+        "raw_exit_code": "{r.raw_exit_code}",
+        "capture": r.capture,
     }
 
 fn field(f: {text: text}, key: text) -> Result<text, text>:
@@ -135,10 +151,10 @@ fn int_field(f: {text: text}, key: text) -> Result<i64, text>:
         return Err("field '{key}' is not an integer: '{raw}'")
     Ok(raw.to_int() ?? 0)
 
-fn exit_of(f: {text: text}) -> i64:
-    if not f.contains_key("exit_code"):
+fn exit_of(f: {text: text}, key: text) -> i64:
+    if not f.contains_key(key):
         return -1
-    match int_field(f, "exit_code"):
+    match int_field(f, key):
         case Ok(v): v
         case Err(_): -1
 
@@ -147,22 +163,22 @@ pub fn record_decode(f: {text: text}) -> Result<SessionRecordV1, text>:
     val id = qualified_id_with_incarnation(qid, int_field(f, "incarnation")?)
     val target = target_parse(field(f, "target")?)?
     val session = session_parse(field(f, "session")?)?
-    Ok(SessionRecordV1(id: id, backend: field(f, "backend")?, target: target, session: session, stop_generation: int_field(f, "stop_generation")?, output_cursor: int_field(f, "output_cursor")?, last_observed_at: int_field(f, "last_observed_at")?, core: field(f, "core")?, exit_code: exit_of(f)))
+    Ok(SessionRecordV1(id: id, backend: field(f, "backend")?, target: target, session: session, stop_generation: int_field(f, "stop_generation")?, output_cursor: int_field(f, "output_cursor")?, last_observed_at: int_field(f, "last_observed_at")?, core: field(f, "core")?, exit_code: exit_of(f, "exit_code"), capture: f["capture"] ?? "", raw_exit_code: exit_of(f, "raw_exit_code")))
 
 # A backend-confirmed halt on an assertion (a live backend that actually stopped the inferior,
 # e.g. a future break-in): the target is STOPPED at a new stop generation; `reason` (location +
 # operands, one line) rides in `core`. A dump-only ASSERT-RECORD uses record_on_assert_exit.
 pub fn record_on_assert_stop(r: SessionRecordV1, reason: text, code: i64, now: i64) -> SessionRecordV1:
-    SessionRecordV1(id: r.id, backend: r.backend, target: TargetStateV1.Stopped, session: r.session, stop_generation: r.stop_generation + 1, output_cursor: r.output_cursor, last_observed_at: now, core: reason.replace("\n", " ").replace("\r", " "), exit_code: code)
+    SessionRecordV1(id: r.id, backend: r.backend, target: TargetStateV1.Stopped, session: r.session, stop_generation: r.stop_generation + 1, output_cursor: r.output_cursor, last_observed_at: now, core: reason.replace("\n", " ").replace("\r", " "), exit_code: code, capture: r.capture, raw_exit_code: r.raw_exit_code)
 
 # N3-P1-1: an ASSERT-RECORD from an inferior nothing halted (--on-assert=debug dumps, then the
 # process exits). The target is EXITED with the real exit code; the assert is kept as `core`
 # for inspect. The stop generation does not move: STOPPED is for a backend-confirmed halt only.
 pub fn record_on_assert_exit(r: SessionRecordV1, reason: text, code: i64, now: i64) -> SessionRecordV1:
     val e = record_on_exit_code(r, code, now)
-    SessionRecordV1(id: e.id, backend: e.backend, target: e.target, session: e.session, stop_generation: e.stop_generation, output_cursor: e.output_cursor, last_observed_at: now, core: reason.replace("\n", " ").replace("\r", " "), exit_code: code)
+    SessionRecordV1(id: e.id, backend: e.backend, target: e.target, session: e.session, stop_generation: e.stop_generation, output_cursor: e.output_cursor, last_observed_at: now, core: reason.replace("\n", " ").replace("\r", " "), exit_code: e.exit_code, capture: e.capture, raw_exit_code: e.raw_exit_code)
 
 # The record was seen while the inferior is still exiting: keep the target as it is and keep
 # the reason until the exit code arrives (record_on_assert_exit).
 pub fn record_with_assert_reason(r: SessionRecordV1, reason: text, now: i64) -> SessionRecordV1:
-    SessionRecordV1(id: r.id, backend: r.backend, target: r.target, session: r.session, stop_generation: r.stop_generation, output_cursor: r.output_cursor, last_observed_at: now, core: reason.replace("\n", " ").replace("\r", " "), exit_code: r.exit_code)
+    SessionRecordV1(id: r.id, backend: r.backend, target: r.target, session: r.session, stop_generation: r.stop_generation, output_cursor: r.output_cursor, last_observed_at: now, core: reason.replace("\n", " ").replace("\r", " "), exit_code: r.exit_code, capture: r.capture, raw_exit_code: r.raw_exit_code)

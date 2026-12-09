@@ -25,7 +25,8 @@ use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
 use std.common.mem_infra.config.{resolve_mem_infra, mem_infra_env_assignments}
 use app.io.cli_ops.{cli_current_exe_path, cli_file_exists, _cli_eprint, _cli_print_raw, cli_execution_intent_rejected_v1}
 use app.io.cli_compile.{cli_compile, cli_native_build}
-use app.io.cli_commands.{cli_run_code, cli_run_file, cli_run_repl,
+use app.cli._CliMain.script_argv.{cli_script_argv_v1}
+use app.io.cli_commands.{cli_run_code, cli_run_file, cli_run_file_with_links, cli_run_repl,
     cli_run_verify,
     cli_run_migrate, cli_run_mcp, cli_run_caret, cli_run_lsp, cli_run_diff, cli_constr, cli_run_query, cli_info,
     cli_run_spec_coverage, cli_replay, cli_gen_lean, cli_run_feature_gen,
@@ -252,6 +253,17 @@ fn filter_internal_flags(args: [text]) -> [text]:
                 result.push(arg)
         i = i + 1
     result
+
+# Direct script run: the program sees the seed's argv ([script, args...],
+# script_argv.spl), and `--link` libraries named after the script are loaded
+# as the seed loads them. `--target` is consumed like the seed does, but this
+# interpreter lane has no per-target runtime family to apply it to.
+fn _cli_run_script_v1(script: text, args: [text], flags: GlobalFlags) -> i64:
+    val plan = cli_script_argv_v1(args, script)
+    if plan.error != "":
+        print_error(plan.error)
+        return 1
+    cli_run_file_with_links(script, plan.program_args, flags.gc_log, flags.gc_off, plan.link_libs, script_argv: true)
 
 fn _cli_args_from(args: [text], start_idx: i64) -> [text]:
     var tail: [text] = []
@@ -545,12 +557,7 @@ fn _cli_main_with_args(force_interpreter: bool, has_prepared_args: bool, prepare
         # A new legacy branch is not executable until it has a structured
         # registry record. Existing file execution remains an explicit lane.
         if cli_file_exists(first):
-            var program_args = [first]
-            var file_arg = 1
-            while file_arg < filtered_args.len():
-                program_args.push(filtered_args[file_arg])
-                file_arg = file_arg + 1
-            return cli_run_file(first, program_args, flags.gc_log, flags.gc_off)
+            return _cli_run_script_v1(first, args, flags)
         print_error_with_help("file not found: {first}")
         return CLI_USAGE_ERROR_EXIT_CODE
     elif str_eq(first, "compile"):
@@ -882,12 +889,7 @@ fn _cli_main_with_args(force_interpreter: bool, has_prepared_args: bool, prepare
     elif str_eq(first, "cs"):
         return cli_run_file("src/app/llm_caret/cs_main.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
     elif cli_file_exists(first):
-        var program_args = [first]
-        var j = 1
-        while j < filtered_args.len():
-            program_args.push(filtered_args[j])
-            j = j + 1
-        return cli_run_file(first, program_args, flags.gc_log, flags.gc_off)
+        return _cli_run_script_v1(first, args, flags)
     else:
         # `first` is neither a known subcommand (elif chain above) nor an
         # existing file (checked just above): this is a usage error

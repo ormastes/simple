@@ -853,3 +853,45 @@ NaN, -0.0, inf and 0.1).
 - Records: `doc/08_tracking/bug/cranelift_inline_text_len_array_get_raw_index_2026-12-09.md`,
   `doc/08_tracking/bug/llvm_array_get_untyped_index_tagged_into_rt_at_2026-12-09.md`.
 
+
+## 2026-12-09 — seed LLVM float -> int converts the value (saturating)
+
+Closes the "LLVM backend still emits `fptosi`/`fptoui`" item of 2026-11-24.
+On a seed built `--features llvm`, `8.7.to_int()`, `8.7 as i64`, `as i32` and
+`as u8` all returned the IEEE bits (4621087282649523814): the method arm
+(`llvm/functions.rs` `MethodCallStatic`, and its `emitter.rs` twin) reshaped a
+float through `rt_to_int_dynamic` (identity) or `coerce_value_to_type`'s
+f64 -> i64 ABI bitcast, and `compile_cast` had no float -> int arm at all.
+
+- One helper, `LlvmBackend::compile_float_to_int` (`llvm/functions/casts.rs`):
+  `llvm.fpto{s,u}i.sat.iN.fM` at the target width, then sext/zext to the
+  runtime int width. Never plain `fptosi` (poison on NaN/out-of-range; aarch64
+  `fcvtzs` hides it, x86_64 does not), never `coerce_value_to_type` (its
+  f64 <-> i64 arms are deliberate ABI bitcasts).
+- The decision is MIR's HIR fact: `Cast.from_ty` F32/F64, or the `f64.`/`f32.`
+  owner MIR writes into `func_name` (`float_receiver_owner`). A FloatValue
+  receiver is also a real float. An i64 carrier of an F64 value is its bits and
+  is bitcast back first.
+- Test: `casts.rs` `llvm_f64_to_int_cast_and_methods_convert_the_value` (JIT,
+  9 forms x 11 inputs vs Rust `as`); native matrix
+  `test/fixtures/native/f64_to_int_matrix/` + `compiler/tests/f64_to_int_matrix_engines.rs`.
+- Still open on LLVM (not casts): an `f32` parameter arrives as garbage; an
+  untyped param holding a float reads garbage; `\y: y.to_int()` links to a
+  missing `to_int_any_opt`; `(-8).to_i32()` on an INT receiver prints
+  4294967288 (zero-extended i32).
+- Record: `doc/08_tracking/bug/llvm_f64_to_int_returns_ieee_bits_2026-12-09.md`.
+- Follow-up (same lane): `compile_binop`'s mixed int/float arm did integer
+  math (`5 * 2.5` = 10) and left an int word in an f64 slot. It now promotes
+  the int operand (sitofp, uitofp when unsigned/bool, bitcast when MIR types it
+  f32/f64) for `+ - * / % **` and orderings; `==`/`!=` stay on `rt_native_eq`
+  (lanes disagree on `5 == 5.0`). Test:
+  `llvm_mixed_int_float_binop_promotes_before_conversion`.
+- Trap: the LLVM vreg type map (`build_vreg_types` -> `binop_result_type`,
+  `llvm/functions.rs`) types a binop as its LEFT operand, like HIR. Any op the
+  emitter computes in a different type than the left operand must be typed
+  there too, or its result is stored in the wrong slot type and the next op
+  misreads it. Int-left mixed `+ - * / % **` now types as the float operand
+  (`w * s + 1.0` was 4609434218613702656.0). Test:
+  `llvm_int_left_mixed_binop_result_feeds_the_next_float_op`.
+- Open: integer `a ** b` on LLVM returns `a` (placeholder arm),
+  `doc/08_tracking/bug/llvm_integer_pow_returns_base_2026-12-09.md`.

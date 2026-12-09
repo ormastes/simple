@@ -11,9 +11,9 @@ use std.nogc_sync_mut.io_runtime.{time_now_monotonic_ms}
 use std.io_runtime.{mkdir_p}
 use std.common.text_bytes.{text_to_bytes, bytes_to_text}
 use app.cli_debug.output_journal_v1.{OutputJournalV1, JournalStreamV1, JournalSinkModeV1, output_journal_new_v1}
-use app.cli_debug.debug_child_v1.{DebugChildV1, debug_child_spawn_v1, debug_child_exit_v1, debug_child_kill_v1, debug_tail_v1}
+use app.cli_debug.debug_child_v1.{DebugChildV1, debug_child_spawn_v1, debug_child_exit_v1, debug_child_kill_v1, debug_tail_capped_v1, debug_capture_limit_v1}
 use app.debug_broker.ids.{QualifiedSessionId, qualified_id_format}
-use app.debug_broker.state.{SessionRecordV1, record_new, record_on_resume, record_close, record_on_exit_code, record_on_assert_exit, record_with_assert_reason, record_with_cursor, TargetStateV1}
+use app.debug_broker.state.{SessionRecordV1, record_new, record_on_resume, record_close, record_on_exit_code, record_on_assert_exit, record_with_assert_reason, record_with_cursor, record_with_capture, TargetStateV1}
 use app.debug_broker.backend.{SessionObservationV1, BrokerBackendV1, observation_v1}
 use app.debug_broker.launch_payload.{launch_payload_decode, launch_payload_sink}
 use app.debug_broker.output_wire.{OutputEntryV1, output_wire_encode}
@@ -51,6 +51,15 @@ fn find_record(records: [SessionRecordV1], qid: text) -> Option<SessionRecordV1>
             return Some(r)
     None
 
+# The capture status carried on the record: "" while complete, else `;`-joined notes.
+pub fn debug_capture_note_v1(truncated: bool, sink_error: text) -> text:
+    var notes: [text] = []
+    if truncated:
+        notes.push("truncated")
+    if sink_error != "":
+        notes.push("sink_error: " + sink_error)
+    notes.join("; ")
+
 # `assert at <file:line> thread=.. cond=.. message=..` from the first `ASSERT-RECORD` line
 # (assert_record_render_v1), or "" when the output holds none.
 pub fn debug_assert_stop_v1(output: text) -> text:
@@ -86,16 +95,17 @@ impl DebugServiceBackendV1:
             return rec
         var journal = self.journals[qid]
         val code = debug_child_exit_v1(c)
-        val (out_bytes, out_next) = debug_tail_v1(c.out_path, c.out_off)
+        val limit = debug_capture_limit_v1()
+        val (out_bytes, out_next, out_full) = debug_tail_capped_v1(c.out_path, c.out_off, limit)
         if out_bytes.len() > 0:
             journal.append(JournalStreamV1.Stdout, out_bytes)
-        val (err_bytes, err_next) = debug_tail_v1(c.err_path, c.err_off)
+        val (err_bytes, err_next, err_full) = debug_tail_capped_v1(c.err_path, c.err_off, limit)
         if err_bytes.len() > 0:
             journal.append(JournalStreamV1.Stderr, err_bytes)
         c.out_off = out_next
         c.err_off = err_next
         val now = time_now_monotonic_ms()
-        var next = record_with_cursor(rec, journal.next_seq - 1)
+        var next = record_with_capture(record_with_cursor(rec, journal.next_seq - 1), debug_capture_note_v1(out_full or err_full, journal.sink_failure()))
         # --on-assert=debug: the first ASSERT-RECORD line (assert_record_v1) is kept as the reason.
         # It only dumps; nothing halts the inferior, so the target stays RUNNING (polling goes on,
         # trailing output and the real exit code are drained) and becomes EXITED with the assert
@@ -186,7 +196,8 @@ impl BrokerBackendV1 for DebugServiceBackendV1:
                     case Some(sid):
                         val action = if step: "step" else: "resume"
                         if rec.target == TargetStateV1.Exited:
-                            return Err("{action} refused: {qualified_id_format(id)} has exited (rc={rec.exit_code}); nothing to resume. Next: simple debug inspect {qualified_id_format(id)}")
+                            val raw = if rec.raw_exit_code >= 0 and rec.raw_exit_code != rec.exit_code: "  raw_rc={rec.raw_exit_code}" else: ""
+                            return Err("{action} refused: {qualified_id_format(id)} has exited (rc={rec.exit_code}{raw}); nothing to resume. Next: simple debug inspect {qualified_id_format(id)}")
                         val receipt = self.service.authorize(sid, DebugRootOperationV1.Control, DebugPerturbationV1.Stopping, action)
                         if not receipt.allowed:
                             return Err("DebugServiceV1 denied {action}: {receipt.reason}")

@@ -71,6 +71,13 @@ fn is_mutation_verb(a: text) -> bool:
 fn is_sub(a: text) -> bool:
     a == "wait" or a == "help" or a == "inspect" or is_mutation_verb(a)
 
+# The arguments of a plain `--bg <program>` launch with every option at its default.
+pub fn debug_bg_args_default_v1() -> DebugBgArgsV1:
+    DebugBgArgsV1(sub: "", target: "", program: "", run_args: [],
+        flag_bg: true, flag_interactive: false, flag_ci: false, daemon: "",
+        output: "session", force_session: false, after: 0, timeout_ms: 5000, backend: "",
+        output_file: "", output_given: false, stop_gen: -1)
+
 pub fn parse_debug_bg_args(args: [text]) -> Result<DebugBgArgsV1, text>:
     var sub = ""
     var target = ""
@@ -375,8 +382,7 @@ pub fn debug_output_shown_v1(a: DebugBgArgsV1, daemon: text, sid: text) -> text:
 
 # Launch reply -> RUNNING lines.
 pub fn debug_launch_out_v1(reply: BrokerReplyV1, daemon: text, json: bool) -> DebugOutV1:
-    val a = parse_debug_bg_args(["--bg", "program"]).unwrap()
-    debug_launch_out_args_v1(reply, a, daemon, json)
+    debug_launch_out_args_v1(reply, debug_bg_args_default_v1(), daemon, json)
 
 pub fn debug_launch_out_args_v1(reply: BrokerReplyV1, a: DebugBgArgsV1, daemon: text, json: bool) -> DebugOutV1:
     if not reply_ok(reply):
@@ -392,21 +398,36 @@ pub fn debug_launch_out_args_v1(reply: BrokerReplyV1, a: DebugBgArgsV1, daemon: 
             DebugOutV1(code: 0, lines: lines)
 
 # wait / observe / resume / step / close reply -> state lines (sampled state + cursor on timeout).
-# The exited target's real exit status: `rc=N` on the state line, `exit_code` in the JSON object.
-fn with_exit_code(lines: [text], json: bool, rc: i64) -> [text]:
+# The exited target's CI-facing exit status: `rc=N` on the state line, `exit_code` in the JSON
+# object. When the CI status differs from the raw one (a Windows NTSTATUS crash maps to 134),
+# the raw value is shown too: `raw_rc=N` / `raw_exit_code`.
+fn with_exit_code(lines: [text], json: bool, rec: SessionRecordV1) -> [text]:
     if lines.len() == 0:
         return lines
+    val raw_differs = rec.raw_exit_code >= 0 and rec.raw_exit_code != rec.exit_code
     var out: [text] = [lines[0]]
     if json:
         val s = lines[0]
-        out = [s.substring(0, s.byte_len() - 1) + ",\"exit_code\":{rc}}"]
+        val raw = if raw_differs: ",\"raw_exit_code\":{rec.raw_exit_code}" else: ""
+        out = [s.substring(0, s.byte_len() - 1) + ",\"exit_code\":{rec.exit_code}{raw}}"]
     else:
-        out = [lines[0] + "  rc={rc}"]
+        val raw = if raw_differs: "  raw_rc={rec.raw_exit_code}" else: ""
+        out = [lines[0] + "  rc={rec.exit_code}{raw}"]
     var i = 1
     while i < lines.len():
         out.push(lines[i])
         i = i + 1
     out
+
+# An incomplete output capture (file sink write failure, size cap reached) is reported on the
+# state line's reply: a `Capture:` line (text) or a `capture` field (JSON), never silent.
+fn with_capture(lines: [text], json: bool, capture: text) -> [text]:
+    if lines.len() == 0 or capture == "":
+        return lines
+    if json:
+        val s = lines[0]
+        return [s.substring(0, s.byte_len() - 1) + ",\"capture_incomplete\":" + json_str(capture) + "\}"] + lines[1:]
+    [lines[0], "Capture: incomplete ({capture})"] + lines[1:]
 
 fn after_text(s: text, key: text) -> text:
     val i = s.index_of(key)
@@ -476,7 +497,8 @@ pub fn debug_session_out_for_v1(reply: BrokerReplyV1, qid_hint: text, json: bool
             var lines = shown(json, render_wait_v1(qid, word, rec.stop_generation, reply.cursor, reply.next_hint),
                 word.lower(), qid, reply.cursor, wait_next_v1(qid, word, reply.next_hint))
             if rec.target == TargetStateV1.Exited:
-                lines = with_exit_code(lines, json, rec.exit_code)
+                lines = with_exit_code(lines, json, rec)
+            lines = with_capture(lines, json, rec.capture)
             lines = with_stop_and_output(lines, json, rec, output_wire_decode(reply.output))
             DebugOutV1(code: 0, lines: lines)
 
