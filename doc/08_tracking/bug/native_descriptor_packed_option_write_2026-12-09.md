@@ -7,3 +7,7 @@ Retained native executable at `/home/yoon/dev/simple-completion-a6-room-restart-
 The descriptor SFFI owner must borrow the original verified backing and invoke its existing synchronous provider while that owner remains live. The repaired shared helper retains the packed input locally, does not return a byte array/borrowed address across the boundary, and retains the generic array's checked packed-copy fallback locally. One-write partial-count and write-all failure semantics remain distinct. Do not replace the WAL transaction or bypass its durability checks. The general compiler representation loss across returned Option arrays remains a separate underlying issue; no raw pointer escapes the owner.
 
 The new native fixture first checks actual generic binary descriptor writes and text appends, then the original separate-process room flow. Fresh execution and broad library gates are outstanding.
+
+## Second-cycle diagnostic
+
+Source `c206e7bf4cbb6aa993ada1ad8fb6d5f219c683ee` built native 0, then first process exited 53 with `UNEXPECTED_BINARY_BACKING=3/2`: the actual typed literals were packed, so the generic-branch oracle correctly refused before performing descriptor writes or room operations. Retained logs: `/home/yoon/dev/simple-completion-a6-room-restart-native-descriptor-fix`. The next fixture explicitly exercises the already-observed Option return representation change and still requires both input backing observations to be generic before writing. No provider or room PASS is inferred from this failed control.
