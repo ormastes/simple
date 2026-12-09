@@ -20,8 +20,12 @@ per-entry metadata policy and error handling to
 `std.common.jwt.verify_policy_v1`. It calls the selected signature-owner
 function. General verification continues to dispatch EdDSA, ES256 and RS256
 through its original owners; the EdDSA signature check is shared with the
-new fixed-allowlist `verify_jwt_eddsa_with_jwks_v1`. That strict function
-is the potential consumer for the separate SSOD ingress draft; the raw
+new fixed-allowlist `verify_jwt_eddsa_with_jwks_v1`. That function enforces the fixed EdDSA algorithm, signature and trusted
+key selection policy only, using the inherited shallow, noncanonical
+compact/header parser. It is a potential component of the separate SSOD
+ingress draft, which must still enforce strict typed header and claim
+parsing, purpose/audience/issuer checks and session admission; neither
+helper is itself session authority. The raw
 legacy `jwt_verify_eddsa` helper is not a strict header-aware admission
 operation and must not be used for that role. Preserve its existing
 signature-only behavior, rather than silently changing its public contract.
