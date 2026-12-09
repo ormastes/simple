@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-08 (reconciled post-rebase onto `origin/release/1.0.0` `614996471ee`, merged PR #15374)
 **Feature Slug:** `carbon_cross_process_ir_cache_sharing`
-**Worktree:** `/home/yoon/dev/simple-carbon-ir-shm` (`work/carbon-ir-shm-plan-20261208`)
+**Worktree:** isolated worktree (`work/shm-goal-fix-20261209`, rebased on `origin/release/1.0.0`)
 
 ---
 
@@ -124,4 +124,13 @@ Inspection of `src/` and `doc/` in the rebased worktree (`614996471ee`, includin
 | `mir_shard_hir_residency_v1.md` | `SIMPLE_MIR_SHARD_INTERFACE_HIR=1` (interface-only HIR in shard workers, reload on claim) | **LANDED** (default ON in shard workers; refuses `FORK>1`) | `mir_shard_hir_residency_v1.md:3-127`, `driver_mir_shard_hir_residency_v1.spl:61` | Unify `FPT2` mapped interface-HIR across shard, unit, and fork workers |
 | `mir_fork_workers_cow_v1.md` | `SIMPLE_MIR_FORK_WORKERS=N` post-mono COW fork | **PARTIAL** (implemented, unexecuted, Linux-only) | `native_mir_fork_v1.spl:39-718`, `runtime_fork.c:65-73,689-735` | Qualify POSIX fork COW + `BATCH_MIR_RECLAIM=1`; add Windows `CreateFileMappingW` persistent pool |
 | `immutable_views_async_init_revisions_2026-11-13.md` & `pseudo_immutable_cache_async_build_design.md` | `Immutable<T>`/`FrozenImmutable<T>`, `phase_cell_*_v1`, `REV-02` `FileAstV1`, `TldrTableV1`, `.spab` mmap | **PARTIAL** (`phase_cell`, `REV-02`, `TldrTableV1`, `.spab` landed; live `.spab` zero-copy & async wiring open) | `canonical_cache_codec_v1.spl:1-1601`, `tldr_table_v1.spl:25-51`, `flat_pool_packed_v1.spl:1-120`, `frontend_spab_cache_v1.spl:15-18` | Coordinate `.spab` `PersistentMappedFileViewV1` slabs with `REV-02`; map `TLDRP1` without breaking `TldrTableV1` |
-| `p02_immutable_mapping.md` & `item5_shared_provider_interfaces_2026-10-09.md` | `I5-P02-AC01..08` immutable provider mapping acceptance criteria | **REMAINING** (`NOT_IMPLEMENTED` skeleton) | `p02_immutable_mapping.md:1-22`, `item5_shared_provider_interfaces_2026-10-09.md:88-115` | Align `FPT2`/`TLDRP1` digest, pin, mutation-refusal & zero-source-parse checks with `I5-P02` |
+| `p02_immutable_mapping.md` & `item5_shared_provider_interfaces_2026-10-09.md` | `I5-P02-AC01..08` immutable provider mapping acceptance criteria | **LANDED IN `SCN-SHM-*`** | `p02_immutable_mapping.md:1-22`, `carbon_cross_process_ir_cache_sharing_spec.spl` | Verified in `SCN-SHM-01..08` (`FPT2`/`TLDRP1`/`SPAB` digest, pin, mutation-refusal & zero-source-parse checks) |
+
+---
+
+## 4. 2026-12-09 Stabilization Update (`work/shm-goal-fix-20261209`)
+
+1. **MDSOC Layer & Pure-Simple Stage-2 Fixes:** Shared object-handoff types extracted to `src/compiler/00.common/driver_build_types/object_handoff_types_v1.spl` (`70.backend/linker/object_handoff_link_bridge_v1.spl` has zero `80.driver` imports); `SPL-PAT-001` (`match s.to_i64()`) replaced in `driver_compiler_type.spl` and `object_handoff_link_bridge_v1.spl`; legacy `\(...)` lambdas in `win_mapped_worker_pool_v1_spec.spl` rewritten to `\x:`/`\:`.
+2. **Rust SFFI & Parity Baseline:** `rt_file_view_map_ro_*_v1` and `rt_phase_cell_{wait_u32,wake}_v1` registered in `runtime_sffi.rs`, `cache_host.rs`, and `runtime_symbols.rs`; `check-runtime-file-view.shs` exercises both `rt_file_view_selfcheck.c` and `rt_file_view_map_ro_v2_selfcheck.c`.
+3. **Slim-Core Closure & Live IR SHM Wiring:** `frozen_provider_table_v1.spl` decoupled from `canonical_cache_codec_v1.spl`, CLI flag helpers split into `win_shm_cli_flags_v1.spl` with `use lazy` on `win_mapped_worker_pool_v1.spl`, `<cache_root>/ir_shm/pack_manifest.sdn` (`simple.ir-shm-manifest/v1`) added, and coordinator/worker wiring completed across `CompilerDriver`, `ParseSessionRegistryV1`, `tldr_pack_seal_v1`, `hir_fpt2_provider_attach_v1`, and `MirLowering.query_frozen_provider_layout_v1` / `prescan_frozen_provider_modules_v1`.
+4. **Qualification Harness Fixes:** `check_carbon_memory_improvement.shs` uses capability probing rather than stripped `strings` alone, launches Stage-3 from repo root with explicit `--source` and sanitized `env -i` + 8-worker sharding, captures in-scope `memory.peak` before exit, and validates `peer-qualification-v2` receipts via `carbon_memory_qualification_gate.shs --require-shm`.

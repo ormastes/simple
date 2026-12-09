@@ -1,0 +1,97 @@
+# Lightweight Windows Persistent Mapped Worker Pool CLI Flag & Mode Helpers (SHM Phase 3-4).
+#
+# Kept dependency-free so CLI argument and mode checks do not eagerly pull the
+# full persistent worker pool / mmap / CAS closure into lightweight entrypoints.
+
+pub const WIN_SHM_PERSISTENT_FLAG_V1: text = "--persistent-shm"
+pub const WIN_SHM_PERSISTENT_ENV_V1: text = "SIMPLE_WIN_PERSISTENT_SHM_POOL"
+pub const WIN_SHM_FORK_UNSUPPORTED_CODE_V1: i64 = -3
+
+pub enum WinShmPoolBackendModeV1:
+    Disabled
+    PosixForkCow
+    WinPersistentPool
+
+pub enum WinShmForkFallbackActionV1:
+    UsePosixForkCow
+    FallbackToWinPersistentPool
+    DeclineFork
+
+# reason: scalar fork return code and boolean platform flags select typed backend mode
+@allow(primitive_api)
+pub fn win_shm_pool_select_mode_v1(
+    is_windows: bool,
+    fork_workers: i64,
+    requested_threads: i64,
+    fork_probe_code: i64,
+    win_pool_enabled: bool,
+    persistent_env: text
+) -> WinShmPoolBackendModeV1:
+    val env_norm = persistent_env.trim()
+    if env_norm == "0":
+        return WinShmPoolBackendModeV1.Disabled
+    if env_norm == "1":
+        if not win_pool_enabled:
+            return WinShmPoolBackendModeV1.Disabled
+        return WinShmPoolBackendModeV1.WinPersistentPool
+    val want_parallel = fork_workers > 1 or requested_threads > 1
+    if is_windows or fork_probe_code == WIN_SHM_FORK_UNSUPPORTED_CODE_V1:
+        if win_pool_enabled and want_parallel:
+            return WinShmPoolBackendModeV1.WinPersistentPool
+        return WinShmPoolBackendModeV1.Disabled
+    if fork_workers > 1:
+        return WinShmPoolBackendModeV1.PosixForkCow
+    WinShmPoolBackendModeV1.Disabled
+
+pub fn win_shm_pool_mode_name_v1(mode: WinShmPoolBackendModeV1) -> text:
+    match mode:
+        case WinShmPoolBackendModeV1.Disabled: "disabled"
+        case WinShmPoolBackendModeV1.PosixForkCow: "posix-fork-cow"
+        case WinShmPoolBackendModeV1.WinPersistentPool: "win-persistent-pool"
+
+# Handle rt_fork_shared_heap_v1() result gracefully: -3 on Windows (or
+# unsupported POSIX host) routes to the persistent mapped worker pool instead
+# of treating -3 as a build failure.
+# reason: raw fork status code and boolean host/policy flags drive fallback enum
+@allow(primitive_api)
+pub fn win_shm_handle_fork_result_v1(
+    fork_code: i64,
+    is_windows: bool,
+    win_pool_enabled: bool
+) -> WinShmForkFallbackActionV1:
+    if fork_code >= 0:
+        return WinShmForkFallbackActionV1.UsePosixForkCow
+    if (fork_code == WIN_SHM_FORK_UNSUPPORTED_CODE_V1 or is_windows) and win_pool_enabled:
+        return WinShmForkFallbackActionV1.FallbackToWinPersistentPool
+    WinShmForkFallbackActionV1.DeclineFork
+
+# reason: CLI argv predicate inspects presence of --persistent-shm flag
+@allow(primitive_api)
+pub fn win_shm_args_has_persistent_flag_v1(args: [text]) -> bool:
+    for arg in args:
+        if arg == WIN_SHM_PERSISTENT_FLAG_V1:
+            return true
+    false
+
+pub fn win_shm_strip_persistent_flag_v1(args: [text]) -> [text]:
+    var out: [text] = []
+    for arg in args:
+        if arg != WIN_SHM_PERSISTENT_FLAG_V1:
+            out.push(arg)
+    out
+
+pub fn win_shm_append_persistent_flag_v1(args: [text]) -> [text]:
+    var out: [text] = []
+    var seen = false
+    for arg in args:
+        if arg == WIN_SHM_PERSISTENT_FLAG_V1:
+            seen = true
+        out.push(arg)
+    if not seen:
+        out.push(WIN_SHM_PERSISTENT_FLAG_V1)
+    out
+
+export WIN_SHM_PERSISTENT_FLAG_V1, WIN_SHM_PERSISTENT_ENV_V1, WIN_SHM_FORK_UNSUPPORTED_CODE_V1
+export WinShmPoolBackendModeV1, WinShmForkFallbackActionV1
+export win_shm_pool_select_mode_v1, win_shm_pool_mode_name_v1, win_shm_handle_fork_result_v1
+export win_shm_args_has_persistent_flag_v1, win_shm_strip_persistent_flag_v1, win_shm_append_persistent_flag_v1
