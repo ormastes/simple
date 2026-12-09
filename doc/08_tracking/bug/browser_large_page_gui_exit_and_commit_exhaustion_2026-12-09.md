@@ -75,3 +75,19 @@ interpreted seed, so a few concurrent browser processes are enough to stress a 6
 
 The host commit spike seen the same day is consistent with these runs; that attribution is
 inferred, not measured.
+
+### Further narrowing (same day, same watchdog harness)
+
+- Not select-specific: `<button>العربية</button>` runs away the same way. A `<select>` or
+  `<button>` label with Arabic text is the trigger; the same text as flow text is fine.
+- Not the stale font handle of Open 1: with `load_font` switched locally to a path load the
+  `not live` lines disappear (0) and the runaway remains.
+- `SIMPLE_INTERPRETER_CALL_TRACE=all` prints no call lines during the growth, so the loop is
+  inside JIT-compiled or native code rather than an interpreted call sequence.
+- `resolve_font_metrics_with_language` at 480 px returns a valid width for Arabic under
+  `Arial`, `system-ui`, `Segoe UI` and `serif`, but the `_milli` variant returns
+  `valid=true width_milli=-1` for the first three (fallback face) and a real value for `serif`.
+  Callers checked so far guard `width_milli > 0`; whether an unguarded consumer exists in the
+  control-label path is not established.
+
+Next step: a native stack of the growing process (debugger attach or minidump at the cap).
