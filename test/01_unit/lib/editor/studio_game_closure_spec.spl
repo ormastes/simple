@@ -1,0 +1,267 @@
+"""
+## Purpose and audience
+Studio starter-runtime closure (WP-20): one closed authoring loop over the two
+installed starter templates (`platformer-2d` Coin Garden and
+`obstacle-course-3d` Sky Steps). A project is scaffolded from its template,
+edited in the editor-owned `EditorSceneDocument` (gizmo move), saved, reloaded
+from disk with an identical content hash, played headless for N fixed ticks
+with a reproducible state hash, and exported to a desktop bundle whose
+`export_manifest.sdn` lists every declared asset. A declared asset that is
+missing on disk must fail the export, never ship a silently broken bundle.
+Audience: game-studio and editor owners who need to know which parts of the
+create/edit/play/export loop are real today.
+## Operator workflow
+bin/simple test test/01_unit/lib/editor/studio_game_closure_spec.spl
+## Compatibility and limitations
+Projects are created in fresh temp directories. The export scenario runs the
+game CLI as a subprocess with the runtime named by `SIMPLE_BINARY` (falls back
+to `bin/simple`). Headless play covers the 2D host only; a 3D headless
+`GameTest` does not exist yet (see
+doc/08_tracking/bug/studio_game_closure_gaps_2026-12-09.md).
+## Verification guidance and troubleshooting
+If the reload hash differs from the edited hash, `scene_to_sdn` in
+`src/lib/common/game/schema_sdn.spl` lost a field or changed number text.
+If the missing-asset export exits 0, `cmd_export_with_aot` no longer routes
+`data/assets.sdn` through `load_assets`.
+"""
+# doc-path: doc/03_plan/app/universal_platform/simple_universal_software_infrastructure_plan_2026-12-08.md
+# @manual_section: studio-game-closure
+
+use std.spec
+use std.spec.step
+use std.spec.{describe, it, expect}
+use std.game.{ObjectId, InputContext, action_frame_from_controller, parse_scene_sdn, scene_content_hash, scene_to_sdn, SceneDescV1, SceneObjectDescV1}
+use std.game2d.{GameTest}
+use std.nogc_sync_mut.editor.scene_authoring.{EditorSceneDocument}
+use std.nogc_sync_mut.io.file_ops.{file_read_text, file_atomic_write}
+use std.io_runtime.{file_exists, dir_create_all, dir_list_or_empty, getpid, time_now_unix_micros, env_get_or, cwd, process_run}
+use app.game.new.{cmd_new_with_template}
+
+fn wp20_fresh_dir(tag: text) -> text:
+    val base = env_get_or("TMPDIR", "/tmp")
+    val dir = "{base}/wp20_studio_{tag}_{getpid()}_{time_now_unix_micros()}"
+    dir_create_all(dir)
+    dir
+
+fn wp20_parent(path: text) -> text:
+    path.substring(0, path.last_index_of("/"))
+
+fn wp20_runtime(repo: text) -> text:
+    val env_bin = env_get_or("SIMPLE_BINARY", "")
+    if env_bin != "" and file_exists(env_bin):
+        if env_bin.starts_with("/"):
+            return env_bin
+        return "{repo}/{env_bin}"
+    "{repo}/bin/simple"
+
+fn wp20_scaffold(tag: text, template_name: text) -> text:
+    val proj = wp20_fresh_dir(tag) + "/proj"
+    val rc = cmd_new_with_template(proj, template_name)
+    expect(rc).to_equal(0)
+    proj
+
+fn wp20_edit_save_reload(template_name: text, coin_id: text):
+    val proj = wp20_scaffold("rt_" + template_name, template_name)
+    val manifest = "{proj}/data/game.sdn"
+    var doc = EditorSceneDocument.open(manifest).unwrap()
+    val original_hash = doc.content_hash()
+    step("Drag {coin_id} by (+0.7, +0.3) through the gizmo and save")
+    expect(doc.begin_gizmo_drag(ObjectId.literal(coin_id))).to_equal(true)
+    doc.update_gizmo_drag(0.4, 0.1)
+    doc.update_gizmo_drag(0.3, 0.2)
+    doc.end_gizmo_drag()
+    val edited_hash = doc.content_hash()
+    val (ex, ey) = doc.position_of(ObjectId.literal(coin_id))
+    expect(doc.dirty).to_equal(true)
+    val saved = doc.save()
+    # @capture(text): save outcome and the scene text written to disk
+    expect(saved.is_ok()).to_equal(true)
+    expect(doc.dirty).to_equal(false)
+    step("Reload the project from disk and compare")
+    val again = EditorSceneDocument.open(manifest).unwrap()
+    # oracle: reload identity — scene_content_hash(reloaded) == scene_content_hash(edited in memory)
+    expect(again.content_hash()).to_equal(edited_hash)
+    expect(edited_hash != original_hash).to_equal(true)
+    val (rx, ry) = again.position_of(ObjectId.literal(coin_id))
+    # oracle: exact f64 round-trip (shortest repr text -> parse yields the same bits)
+    expect(rx).to_equal(ex)
+    expect(ry).to_equal(ey)
+    expect(again.objects.len()).to_equal(doc.objects.len())
+    step("Saving twice without edits writes byte-identical text")
+    val text1 = file_read_text(again.scene_path)
+    var again2 = EditorSceneDocument.open(manifest).unwrap()
+    val saved2 = again2.save()
+    expect(saved2.is_ok()).to_equal(true)
+    # oracle: serializer is a pure function of the document (idempotent save)
+    expect(file_read_text(again2.scene_path)).to_equal(text1)
+
+fn wp20_run_ticks(manifest: text, ticks: i64) -> text:
+    var gt = GameTest.open(manifest).unwrap().with_coin_garden_rules()
+    var t: i64 = 0
+    while t < ticks:
+        val f = action_frame_from_controller(1.0, 0.0, t == 22, t == 22, false, false, InputContext.Gameplay)
+        gt.step(f)
+        t = t + 1
+    "{gt.tick()}|{gt.player_x()}|{gt.player_y()}|{gt.score()}|{gt.frame_hash_str()}"
+
+describe "studio starter closure: create, edit, save, play, export":
+
+    it "scaffolds both installed starter templates into openable projects":
+        # @req REQ-WP20-001
+        step("Create platformer-2d and obstacle-course-3d projects in fresh directories")
+        val p2 = wp20_scaffold("new2d", "platformer-2d")
+        val p3 = wp20_scaffold("new3d", "obstacle-course-3d")
+        val d2 = EditorSceneDocument.open("{p2}/data/game.sdn")
+        val d3 = EditorSceneDocument.open("{p3}/data/game.sdn")
+        # @capture(text): both documents open and report their dimension
+        # oracle: template manifests declare dimension 2 and 3 respectively
+        expect(d2.is_ok()).to_equal(true)
+        expect(d3.is_ok()).to_equal(true)
+        expect(d2.unwrap().manifest.dimension).to_equal(2)
+        expect(d3.unwrap().manifest.dimension).to_equal(3)
+
+    it "saves an edited 2D scene and reloads it with the identical content hash":
+        # @req REQ-WP20-002
+        step("Edit, save and reload the Coin Garden scene")
+        wp20_edit_save_reload("platformer-2d", "coin_2")
+
+    it "saves an edited 3D scene and reloads it with the identical content hash":
+        # @req REQ-WP20-002
+        step("Edit, save and reload the Sky Steps scene")
+        wp20_edit_save_reload("obstacle-course-3d", "first_step")
+
+    it "plays the saved 2D project headless with a reproducible state hash":
+        # @req REQ-WP20-003
+        step("Scaffold, move a coin, save, then run 60 fixed ticks twice")
+        val proj = wp20_scaffold("tick", "platformer-2d")
+        val manifest = "{proj}/data/game.sdn"
+        var doc = EditorSceneDocument.open(manifest).unwrap()
+        expect(doc.begin_gizmo_drag(ObjectId.literal("coin_1"))).to_equal(true)
+        doc.update_gizmo_drag(0.5, 0.0)
+        doc.end_gizmo_drag()
+        expect(doc.save().is_ok()).to_equal(true)
+        val (mx, my) = doc.position_of(ObjectId.literal("coin_1"))
+        step("Confirm the simulation loaded the moved coin, not the template position")
+        val probe = GameTest.open(manifest).unwrap()
+        var found = false
+        var si: i64 = 0
+        while si < probe.host.scene.slot_obj_id.len():
+            if probe.host.scene.slot_obj_id[si] == "coin_1":
+                found = true
+                # oracle: sim slot position == saved editor position (1.0 + 0.5, 0.8)
+                expect(probe.host.scene.slot_pos_x[si]).to_equal(mx)
+                expect(probe.host.scene.slot_pos_y[si]).to_equal(my)
+            si = si + 1
+        expect(found).to_equal(true)
+        expect(mx).to_equal(1.5)
+        val run1 = wp20_run_ticks(manifest, 60)
+        val run2 = wp20_run_ticks(manifest, 60)
+        # @capture(text): run1 and run2 state strings
+        # oracle: determinism — same scene + same input frames => identical tick/pos/score/frame hash
+        expect(run1).to_equal(run2)
+        expect(run1.starts_with("60|")).to_equal(true)
+
+    it "exports a bundle listing every declared asset and refuses a missing one":
+        # @req REQ-WP20-004
+        step("Declare asset/hero.png in data/assets.sdn without creating the file")
+        val repo = cwd()
+        val rt = wp20_runtime(repo)
+        val proj = wp20_scaffold("export", "platformer-2d")
+        val assets_sdn = "assets:\n  schema_version: 1\n  images:\n    hero: {{ path: \"asset/hero.png\" }}\n  sounds: {{}}\n  fonts: {{}}\n"
+        expect(file_atomic_write("{proj}/data/assets.sdn", assets_sdn)).to_equal(true)
+        val out1 = wp20_fresh_dir("bundle_missing") + "/dist"
+        val cmd1 = "cd '{proj}' && SIMPLE_BINARY='{rt}' SIMPLE_LIB='{repo}/src/lib' '{rt}' '{repo}/src/app/game/main.spl' -- export --target desktop --out '{out1}'"
+        val (o1, e1, rc1) = process_run("/bin/sh", ["-c", cmd1])
+        # @capture(exec, after_step): o1, e1, rc1 of the export with a missing asset
+        # oracle: a declared-but-missing asset is a hard export error (exit 2), not a silent skip
+        expect(rc1).to_equal(2)
+        expect(o1 + e1).to_contain("hero")
+        expect(file_exists("{out1}/export_manifest.sdn")).to_equal(false)
+        step("Create the asset and export again")
+        expect(file_atomic_write("{proj}/asset/hero.png", "PNG-PLACEHOLDER")).to_equal(true)
+        val out2 = wp20_fresh_dir("bundle_ok") + "/dist"
+        val cmd2 = "cd '{proj}' && SIMPLE_BINARY='{rt}' SIMPLE_LIB='{repo}/src/lib' '{rt}' '{repo}/src/app/game/main.spl' -- export --target desktop --out '{out2}'"
+        val (o2, e2, rc2) = process_run("/bin/sh", ["-c", cmd2])
+        # @capture(exec, after_step): o2, e2, rc2 of the export with all assets present
+        expect(rc2).to_equal(0)
+        val man = file_read_text("{out2}/export_manifest.sdn")
+        # oracle: every declared asset and the scene appear as manifest rows with a sha256
+        expect(man).to_contain("asset/hero.png, ")
+        expect(man).to_contain("data/course.sdn, ")
+        expect(man).to_contain("data/assets.sdn, ")
+        expect(file_exists("{out2}/asset/hero.png")).to_equal(true)
+
+    it "round-trips every optional scene field and refuses an id it cannot write":
+        # @req REQ-WP20-002
+        step("Serialize a 3D scene using label, parent, rotation, checkpoint gate and asset fields")
+        val objs: [SceneObjectDescV1] = [
+            SceneObjectDescV1(id: "deck", label: "Deck \"é 漢\"", prefab: "Platform3D", parent: "", pos_x: 0.1 + 0.2, pos_y: -0.5, pos_z: 1.0 / 3.0, size_x: 6.0, size_y: 1.0, size_z: 5.0, has_size: true, rot_y_deg: 12.5, requires_checkpoint: "", asset_key: "deck_mesh"),
+            SceneObjectDescV1(id: "start", label: "start", prefab: "Spawn3D", parent: "deck", pos_x: 0.0, pos_y: 0.1, pos_z: 0.0, size_x: 1.0, size_y: 1.0, size_z: 1.0, has_size: false, rot_y_deg: 0.0, requires_checkpoint: "", asset_key: ""),
+            SceneObjectDescV1(id: "midway", label: "midway", prefab: "Checkpoint3D", parent: "", pos_x: 0.0, pos_y: 0.8, pos_z: -9.0, size_x: 1.0, size_y: 1.0, size_z: 1.0, has_size: false, rot_y_deg: 0.0, requires_checkpoint: "", asset_key: ""),
+            SceneObjectDescV1(id: "finish", label: "finish", prefab: "Goal3D", parent: "", pos_x: 0.0, pos_y: 0.55, pos_z: -17.0, size_x: 1.0, size_y: 1.0, size_z: 1.0, has_size: false, rot_y_deg: 0.0, requires_checkpoint: "midway", asset_key: "")
+        ]
+        val scene = SceneDescV1(schema_version: 1, dimension: 3, file_path: "mem.sdn", objects: objs)
+        val sdn = scene_to_sdn(scene).unwrap()
+        val back = parse_scene_sdn("mem.sdn", sdn, 3).unwrap()
+        # @capture(text): sdn
+        # oracle: parse(scene_to_sdn(s)) == s on hash and on the hash-excluded label
+        expect(scene_content_hash(back)).to_equal(scene_content_hash(scene))
+        expect(back.objects[0].label).to_equal("Deck \"é 漢\"")
+        expect(back.objects[1].parent).to_equal("deck")
+        step("Keep a negative-zero rotation and position, which hash as \"-0.0\"")
+        val nz = 0.0 * -1.0
+        val zobjs: [SceneObjectDescV1] = [SceneObjectDescV1(id: "start", label: "start", prefab: "Spawn3D", parent: "", pos_x: nz, pos_y: 0.0, pos_z: 0.0, size_x: 1.0, size_y: 1.0, size_z: 1.0, has_size: false, rot_y_deg: nz, requires_checkpoint: "", asset_key: "")]
+        val zscene = SceneDescV1(schema_version: 1, dimension: 3, file_path: "mem.sdn", objects: zobjs)
+        val zback = parse_scene_sdn("mem.sdn", scene_to_sdn(zscene).unwrap(), 3).unwrap()
+        # oracle: IEEE 754 -0.0 text survives the round trip, so save's hash check holds
+        expect(scene_content_hash(zback)).to_equal(scene_content_hash(zscene))
+        step("Reject an object id that is not a bare SDN key instead of writing a corrupt scene")
+        val bad = SceneDescV1(schema_version: 1, dimension: 3, file_path: "mem.sdn", objects: [SceneObjectDescV1(id: "a b", label: "a b", prefab: "Spawn3D", parent: "", pos_x: 0.0, pos_y: 0.0, pos_z: 0.0, size_x: 1.0, size_y: 1.0, size_z: 1.0, has_size: false, rot_y_deg: 0.0, requires_checkpoint: "", asset_key: "")])
+        # oracle: unwritable id => Err GAME-SCENE-011, never silent loss
+        val bad_res = scene_to_sdn(bad)
+        expect(bad_res.is_err()).to_equal(true)
+        match bad_res:
+            case Err(e): expect(e.code).to_equal("GAME-SCENE-011")
+            case Ok(_): expect("Ok").to_equal("Err GAME-SCENE-011")
+
+    it "exports nested asset folders and leaves no partial bundle on failure":
+        # @req REQ-WP20-004
+        step("Add asset/sprites/a.png and export")
+        val repo = cwd()
+        val rt = wp20_runtime(repo)
+        val proj = wp20_scaffold("nested", "platformer-2d")
+        dir_create_all("{proj}/asset/sprites")
+        expect(file_atomic_write("{proj}/asset/sprites/a.png", "PNG-A")).to_equal(true)
+        val out_ok = wp20_fresh_dir("bundle_nested") + "/dist"
+        val cmd_ok = "cd '{proj}' && SIMPLE_BINARY='{rt}' SIMPLE_LIB='{repo}/src/lib' '{rt}' '{repo}/src/app/game/main.spl' -- export --target desktop --out '{out_ok}'"
+        val (o1, e1, rc1) = process_run("/bin/sh", ["-c", cmd_ok])
+        # @capture(exec, after_step): o1, e1, rc1 of the nested-asset export
+        # oracle: a subdirectory is recursed, preserving its relative path
+        expect(rc1).to_equal(0)
+        expect(file_read_text("{out_ok}/asset/sprites/a.png")).to_equal("PNG-A")
+        expect(file_read_text("{out_ok}/export_manifest.sdn")).to_contain("asset/sprites/a.png, ")
+        step("Declare a font with a '..' path and export into a fresh destination")
+        val bad_sdn = "assets:\n  schema_version: 1\n  images: {{}}\n  sounds: {{}}\n  fonts:\n    ui: {{ path: \"../outside.ttf\" }}\n"
+        expect(file_atomic_write("{proj}/data/assets.sdn", bad_sdn)).to_equal(true)
+        val parent_bad = wp20_fresh_dir("bundle_bad")
+        val out_bad = parent_bad + "/dist"
+        val cmd_bad = "cd '{proj}' && SIMPLE_BINARY='{rt}' SIMPLE_LIB='{repo}/src/lib' '{rt}' '{repo}/src/app/game/main.spl' -- export --target desktop --out '{out_bad}'"
+        val (o2, e2, rc2) = process_run("/bin/sh", ["-c", cmd_bad])
+        # @capture(exec, after_step): o2, e2, rc2 of the rejected export
+        # oracle: escaping asset path => named error GAME-EXPORT-005, exit 2
+        expect(rc2).to_equal(2)
+        expect(o2 + e2).to_contain("GAME-EXPORT-005")
+        # oracle: no partial bundle and no staging leftovers in the destination parent
+        expect(dir_list_or_empty(parent_bad).len()).to_equal(0)
+        step("Fail after staging started (unreadable nested asset) and keep the previous bundle")
+        expect(file_atomic_write("{proj}/data/assets.sdn", "assets:\n  schema_version: 1\n  images: {{}}\n  sounds: {{}}\n  fonts: {{}}\n")).to_equal(true)
+        expect(file_atomic_write("{proj}/asset/sprites/locked.png", "LOCKED")).to_equal(true)
+        val _ = process_run("chmod", ["000", "{proj}/asset/sprites/locked.png"])
+        val (o3, e3, rc3) = process_run("/bin/sh", ["-c", cmd_ok])
+        val _ = process_run("chmod", ["644", "{proj}/asset/sprites/locked.png"])
+        # @capture(exec, after_step): o3, e3, rc3 of the export that fails mid-copy
+        # oracle: a mid-copy failure exits 2, leaves the earlier bundle byte-identical and no staging dir
+        expect(rc3).to_equal(2)
+        expect(file_exists("{out_ok}/asset/sprites/locked.png")).to_equal(false)
+        expect(file_read_text("{out_ok}/asset/sprites/a.png")).to_equal("PNG-A")
+        expect(dir_list_or_empty(wp20_parent(out_ok)).len()).to_equal(1)
