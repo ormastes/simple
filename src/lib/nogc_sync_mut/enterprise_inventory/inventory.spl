@@ -197,6 +197,18 @@ fn stock_adjust(store: EnterpriseStore, session: SessionContext, tenant: TenantC
     uow_commit(store)
     accepted(ref)
 
+# _stock_issued_for: the `inv-issue` movement already carrying this ref_id.
+# Returns "" when there is none, "same" when it issued exactly this
+# (sku, location, qty), and "other" when it issued something else.
+fn _stock_issued_for(store: EnterpriseStore, tenant_id: text, ref_id: text, sku: text, location: text, qty: i64) -> text:
+    val rows = store_rows(store, "inv_moves", "id, tenant_id, sku, location, delta, reason, ref_id")
+    for row in rows:
+        if sqlite_row_get(row, "tenant_id") == tenant_id and sqlite_row_get(row, "reason") == "inv-issue" and sqlite_row_get(row, "ref_id") == ref_id:
+            if sqlite_row_get(row, "sku") == sku and sqlite_row_get(row, "location") == location and sqlite_row_get(row, "delta") == "{qty}":
+                return "same"
+            return "other"
+    ""
+
 # stock_issue_reserved is the owner's seam for goods physically leaving a
 # location against an outstanding reservation (fulfillment dispatch), shaped
 # like enterprise_gl.gl_post_pair: the CALLER has already run the guarded
@@ -206,9 +218,23 @@ fn stock_adjust(store: EnterpriseStore, session: SessionContext, tenant: TenantC
 # on-hand count. The caller must roll back and deny on false — every check
 # runs before the single insert, so a refusal leaves no partial effect even on
 # the append-only file backend.
+#
+# Idempotent on (tenant_id, ref_id): when an `inv-issue` row with this ref_id
+# already issued exactly this (sku, location, qty) the goods have already
+# left, so it returns true and writes nothing; when that row issued anything
+# else the call is refused (false), never silently excused. On the non-ACID file backend a fault after this append (event/
+# outbox/audit write) can leave the issue row committed with the shipment
+# still pending; the caller's retry then re-enters here and must not consume
+# a second time (nor be refused because its own reservation is already gone).
 fn stock_issue_reserved(store: EnterpriseStore, tenant_id: text, sku: text, location: text, qty: i64, ref_id: text) -> bool:
     if tenant_id == "" or sku == "" or location == "" or qty <= 0:
         return false
+    if ref_id != "":
+        val prior = _stock_issued_for(store, tenant_id, ref_id, sku, location, qty)
+        if prior == "same":
+            return true
+        if prior == "other":
+            return false
     if qty > stock_reserved(store, tenant_id, sku, location):
         return false
     if qty > stock_on_hand(store, tenant_id, sku, location):
