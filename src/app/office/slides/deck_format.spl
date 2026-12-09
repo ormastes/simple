@@ -33,6 +33,13 @@
 #   @geom: <slot> <x> <y> <width> <height>
 # A missing `@geom:` line means the slot's default geometry, so older files
 # load unchanged.
+# Notes that a plain `@notes:` line cannot carry exactly (a line break, a CR,
+# or leading/trailing whitespace) are written as
+#   @notes-text: "<escaped>"
+# with `\\`, `\n`, `\r`, `\t` escapes; the value is everything between the
+# first and the last `"`. A slide with no title/body content line is written
+# with an `@slide:` marker line so it is kept on reload (a section with no
+# content and no marker — e.g. a stray trailing `---` — is still skipped).
 # Directive lines are not treated as title/body content. An empty transition
 # (the directive line absent) means "no transition"; an absent or `title-body`
 # layout tag means the default title+body arrangement.
@@ -43,6 +50,8 @@ val _NOTES_PREFIX = "@notes:"
 val _TRANSITION_PREFIX = "@transition:"
 val _LAYOUT_PREFIX = "@layout:"
 val _GEOM_PREFIX = "@geom:"
+val _NOTES_TEXT_PREFIX = "@notes-text:"
+val _SLIDE_MARKER = "@slide:"
 
 # =========================================================================
 # Bullet helpers (shared with pptx export and html render)
@@ -229,7 +238,9 @@ fn parse_deck(content: text) -> [Slide]:
       the run of table lines becomes ONE table element (id "table<n>",
       kind TableEl) in a single body slot, rows stored canonically
     - Blank lines skipped within slides
-    - Empty slides skipped
+    - Empty slides skipped, unless the section carries an `@slide:` marker
+      (then an element-less slide is kept)
+    - `@notes-text: "<escaped>"` sets notes exactly (multi-line, untrimmed)
 
     Returns list of slides with auto-generated ids "slide1", "slide2", etc.
     """
@@ -239,17 +250,18 @@ fn parse_deck(content: text) -> [Slide]:
 
     for section in slide_sections:
         val all_lines = _extract_slide_lines(section)
-        val notes = _extract_directive(all_lines, _NOTES_PREFIX)
+        val notes = _extract_notes(all_lines)
         val transition = _extract_directive(all_lines, _TRANSITION_PREFIX)
         val layout_tag = _extract_directive(all_lines, _LAYOUT_PREFIX)
         val slide_lines = _strip_directives(all_lines)
-        if slide_lines.len() > 0:
+        if slide_lines.len() > 0 or _has_slide_marker(all_lines):
             val slide_id = "slide{slide_num}"
             var s = blank_slide(slide_id)
 
             # Add title (first non-blank line)
-            val title_line = slide_lines[0]
-            s = add_text_box(s, "title", title_line.trim(), 60, 60, 840, 120)
+            if slide_lines.len() > 0:
+                val title_line = slide_lines[0]
+                s = add_text_box(s, "title", title_line.trim(), 60, 60, 840, 120)
 
             # Add body boxes (remaining lines)
             var body_idx = 1
@@ -363,14 +375,92 @@ fn _extract_directive(lines: [text], prefix: text) -> text:
     ""
 
 fn _strip_directives(lines: [text]) -> [text]:
-    """Remove `@layout:` / `@notes:` / `@transition:` directive lines,
-    leaving title/body content lines only."""
+    """Remove `@layout:` / `@notes:` / `@notes-text:` / `@transition:` /
+    `@geom:` / `@slide:` directive lines, leaving title/body content lines."""
     var out: [text] = []
     for line in lines:
         val t = line.trim()
-        if not (t.starts_with(_NOTES_PREFIX) or t.starts_with(_TRANSITION_PREFIX) or t.starts_with(_LAYOUT_PREFIX) or t.starts_with(_GEOM_PREFIX)):
+        if not (t.starts_with(_NOTES_PREFIX) or t.starts_with(_NOTES_TEXT_PREFIX) or t.starts_with(_TRANSITION_PREFIX) or t.starts_with(_LAYOUT_PREFIX) or t.starts_with(_GEOM_PREFIX) or t.starts_with(_SLIDE_MARKER)):
             out.push(line)
     out
+
+fn _has_slide_marker(lines: [text]) -> bool:
+    for line in lines:
+        if line.trim().starts_with(_SLIDE_MARKER):
+            return true
+    false
+
+fn _extract_notes(lines: [text]) -> text:
+    """Exact notes from the first `@notes-text:` line when present, else the
+    (trimmed) value of the first plain `@notes:` line."""
+    for line in lines:
+        val t = line.trim()
+        if t.starts_with(_NOTES_TEXT_PREFIX):
+            return _unescape_notes(t.slice(_NOTES_TEXT_PREFIX.byte_len(), t.byte_len()))
+    _extract_directive(lines, _NOTES_PREFIX)
+
+fn _notes_need_escape(notes: text) -> bool:
+    """Whether a plain `@notes:` line would change `notes` on reload."""
+    notes != notes.trim() or notes.contains("\n") or notes.contains("\r")
+
+fn _escape_notes(notes: text) -> text:
+    """`"`-wrapped notes with `\\`, `\n`, `\r`, `\t` escaped (byte scan; the
+    escaped bytes are ASCII, so UTF-8 sequences are copied untouched)."""
+    var out = ""
+    val n = notes.byte_len()
+    var run = 0
+    var i = 0
+    while i < n:
+        val b = notes.byte_at(i)
+        var esc = ""
+        if b == 92:
+            esc = "\\\\"
+        elif b == 10:
+            esc = "\\n"
+        elif b == 13:
+            esc = "\\r"
+        elif b == 9:
+            esc = "\\t"
+        if esc != "":
+            out = "{out}{notes.slice(run, i)}{esc}"
+            run = i + 1
+        i = i + 1
+    "\"{out}{notes.slice(run, n)}\""
+
+fn _unescape_notes(value: text) -> text:
+    """Inverse of `_escape_notes`: the text between the first and last `"`,
+    with `\\`, `\n`, `\r`, `\t` decoded (an unknown escape keeps its char)."""
+    val n = value.byte_len()
+    var first = -1
+    var last = -1
+    var k = 0
+    while k < n:
+        if value.byte_at(k) == 34:
+            if first < 0:
+                first = k
+            last = k
+        k = k + 1
+    if first < 0 or last <= first:
+        return value.trim()
+    var out = ""
+    var run = first + 1
+    var i = first + 1
+    while i < last:
+        if value.byte_at(i) == 92 and i + 1 < last:
+            val c = value.byte_at(i + 1)
+            var dec = value.slice(i + 1, i + 2)
+            if c == 110:
+                dec = "\n"
+            elif c == 114:
+                dec = "\r"
+            elif c == 116:
+                dec = "\t"
+            out = "{out}{value.slice(run, i)}{dec}"
+            i = i + 2
+            run = i
+        else:
+            i = i + 1
+    "{out}{value.slice(run, last)}"
 
 fn _apply_geometry(elements: [SlideElement], lines: [text]) -> [SlideElement]:
     """Override slot geometry from `@geom: <slot> <x> <y> <w> <h>` lines.
@@ -462,6 +552,20 @@ fn _emitted_elements(slide: Slide) -> [SlideElement]:
         out.push(b)
     out
 
+fn _element_lines(e: SlideElement) -> [text]:
+    """The deck lines one emitted element is written as."""
+    match e.kind:
+        SlideElementKind.TextBox(content: content):
+            if e.id.starts_with("bullet"):
+                return ["{_bullet_indent(bullet_id_level(e.id))}- {content}"]
+            return [content]
+        SlideElementKind.ImageEl(src: src, alt: alt):
+            return ["![{alt}]({src})"]
+        SlideElementKind.TableEl(rows: rows):
+            return rows.split("\n")
+        _:
+            return []
+
 fn _reparsed_elements(content_lines: [text]) -> [SlideElement]:
     """What parse_deck rebuilds from one slide's content lines (no @geom)."""
     val back = parse_deck(content_lines.join("\n"))
@@ -471,21 +575,30 @@ fn _reparsed_elements(content_lines: [text]) -> [SlideElement]:
 
 fn _geometry_slots(emitted: [SlideElement], reparsed: [SlideElement]) -> [i32]:
     """For each emitted element, the index of the reparsed element that
-    reproduces it, or -1. Matching scans forward, so an element the text
-    cannot reproduce (empty box, multi-line box) does not shift the slots
-    of the elements after it."""
+    reproduces it, or -1. An element's slot is where the parser's rebuilt
+    order puts it: the number of elements parse_deck rebuilds from the lines
+    written BEFORE it. It is reproduced only when its own lines add exactly
+    one element there with the same payload (an empty or multi-line box adds
+    0 or several, and is -1 without shifting later slots). If the prefix
+    counts do not add up to the full reparse (a later line changed how an
+    earlier one parses), every slot is -1."""
     var slots: [i32] = []
-    var p = 0
+    var prefix: [text] = []
+    var before = 0
     for e in emitted:
-        var q = p
-        var found = -1
-        while found < 0 and q < reparsed.len():
-            if _same_payload(e, reparsed[q]):
-                found = q
-            q = q + 1
-        slots.push(found)
-        if found >= 0:
-            p = found + 1
+        for line in _element_lines(e):
+            prefix.push(line)
+        val after = _reparsed_elements(prefix).len()
+        if after == before + 1 and before < reparsed.len() and _same_payload(e, reparsed[before]):
+            slots.push(before)
+        else:
+            slots.push(-1)
+        before = after
+    if before != reparsed.len():
+        var none: [i32] = []
+        for s in slots:
+            none.push(-1)
+        return none
     slots
 
 # reason: bool predicate reporting whether slide geometry round-trips in deck format
@@ -494,7 +607,9 @@ pub fn deck_geometry_lossless(slide: Slide) -> bool:
     """True when every title/body/bullet/image/table element of `slide` is
     reproduced as its own element on reload, so `@geom:` lines can key all
     their geometry. False for an empty title box, or an empty / multi-line
-    body box (blank lines are skipped and each line is its own box)."""
+    body box (blank lines are skipped and each line is its own box), and for
+    a slide with no title element whose first body would be promoted to the
+    title on reload."""
     for e in slide.elements:
         if e.id == "title":
             match e.kind:
@@ -503,6 +618,8 @@ pub fn deck_geometry_lossless(slide: Slide) -> bool:
                         return false
                 _: pass_do_nothing("non-text title handled below")
     val emitted = _emitted_elements(slide)
+    if emitted.len() > 0 and emitted[0].id != "title":
+        return false
     val slots = _geometry_slots(emitted, _reparsed_elements(_slide_content_lines(slide)))
     for s in slots:
         if s < 0:
@@ -569,44 +686,26 @@ fn _slide_content_lines(slide: Slide) -> [text]:
     """Extract text lines from a slide in order (title first, then bodies),
     then the layout / notes / transition directive lines."""
     var lines: [text] = []
-    var title_text = ""
-    var body_texts: [text] = []
+    var has_content = false
+    for e in _emitted_elements(slide):
+        for line in _element_lines(e):
+            lines.push(line)
+            if line.trim() != "":
+                has_content = true
 
-    # Scan elements for title, body, and bullet boxes
-    for e in slide.elements:
-        match e.kind:
-            SlideElementKind.TextBox(content: content):
-                if e.id == "title":
-                    title_text = content
-                elif e.id.starts_with("bullet"):
-                    val level = bullet_id_level(e.id)
-                    val indent = _bullet_indent(level)
-                    body_texts.push("{indent}- {content}")
-                elif e.id.starts_with("body"):
-                    body_texts.push(content)
-            SlideElementKind.ImageEl(src: src, alt: alt):
-                body_texts.push("![{alt}]({src})")
-            SlideElementKind.TableEl(rows: rows):
-                val row_lines = rows.split("\n")
-                for row_line in row_lines:
-                    body_texts.push(row_line)
-            _:
-                pass_do_nothing("shape elements ignored")
-
-    # Add title first
-    if title_text != "":
-        lines.push(title_text)
-
-    # Add bodies in order
-    for body in body_texts:
-        lines.push(body)
+    # A slide with no content line would vanish on reload: mark it.
+    if not has_content:
+        lines.push(_SLIDE_MARKER)
 
     # Directive lines (layout / notes / transition) come last
     val layout_tag = deck_layout_tag(slide.layout)
     if layout_tag != "":
         lines.push("{_LAYOUT_PREFIX} {layout_tag}")
     if slide.notes != "":
-        lines.push("{_NOTES_PREFIX} {slide.notes}")
+        if _notes_need_escape(slide.notes):
+            lines.push("{_NOTES_TEXT_PREFIX} {_escape_notes(slide.notes)}")
+        else:
+            lines.push("{_NOTES_PREFIX} {slide.notes}")
     if slide.transition != "":
         lines.push("{_TRANSITION_PREFIX} {slide.transition}")
 
