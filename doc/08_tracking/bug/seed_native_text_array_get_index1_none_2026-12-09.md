@@ -158,23 +158,53 @@ Tests:
   - The spec runner was `bin/local/simple`, a 2026-12-07 Rust seed of 55214880
     bytes. This host has no deployed pure-Simple binary.
 
-## Separate defect found (not fixed here)
+## Review fix: only an INT index is boxed for `rt_get` (2026-12-09)
 
-`ts.get(t.len() - 2)`, with `t` a 10-byte text and the expression inline in
-the call, returns element 1 instead of element 8. Through a local
-(`val k = t.len() - 2`) it is right, and so are `.at(...)` and `[...]`. It
-happens on the seed interpreter and on Cranelift, before and after this
-change. LLVM after this change is right. Likely an erased or boxed text-`len`
-result reaching `rt_get` / `get` boxed twice. Needs its own record.
+Fable's review of `dad90f1412d` found that the erased-`get` boxing went
+through `build_wrap_membership_needle`, which also boxes F32/F64. Dict float
+keys are stored raw (`mir/lower/lowering_expr_method.rs`, dict `set`/`insert`
+arm), so an erased-receiver `d.get(x)` with an f64 `x` stopped hitting.
+
+`llvm_rt_arg_is_tagged_value` now takes the arg's static type and boxes an
+`rt_get` index only when it is an int, matching Cranelift's `box_dict_key`
+`key_is_int` gate. `rt_contains` is unchanged.
+
+Native repro: `fn look(d, k: f64) -> text: d.get(k) ?? "<none>"` over a
+`Dict<f64, text>`. Expected: `erased get=one-half`.
+
+| seed | LLVM | Cranelift |
+|---|---|---|
+| base `45244853bbc` | hit | not run |
+| `dad90f1412d` | miss (`<none>`) | hit |
+| gated | hit | hit |
+
+The IR test `erased_get_keeps_f64_index_raw_for_rt_get` failed before the gate
+(`call i64 @rt_get(i64 %v01, i64 %box_float)` on both erased paths) and passes
+after. `cargo test --features llvm --lib codegen::llvm` gives 63 ok / the
+same 5 pre-existing failures. The matrix, shapes and side probes on the gated
+seed are byte-identical to the previous green run on both bundles.
+
+## Separate defects filed (not fixed here)
+
+- `cranelift_inline_text_len_array_get_raw_index_2026-12-09.md` (P1): inline
+  `ts.get(t.len() - 2)` returns Some(e1) on the seed interpreter/JIT and on
+  Cranelift. This is the raw-index-into-`rt_get` signature: Cranelift's
+  `key_is_int` misses the untyped inline text `len()` result. It is NOT double
+  boxing; double boxing would give None for 8.
+- `erased_receiver_get_untyped_runtime_index_raw_2026-12-09.md` (P2): on an
+  erased receiver, an untyped runtime-call result used as the index still
+  reaches `rt_get` raw.
 
 ## Remaining gaps
 
-- Name-only `get` (erased receiver) still relies on LLVM's incomplete vreg
-  type map. An erased-receiver `.get(<untyped runtime-call result>)` can still
-  pass a raw index, and a `BoxInt` index could be boxed twice. The same
-  latent hazard already exists for `rt_contains`. Porting Cranelift's
-  runtime-call stamps (`instr/body.rs`) to LLVM `build_vreg_types` is the real
-  fix, after an audit of every int-dependent consumer of that map.
+- Erased-receiver `get` still relies on the backend vreg type maps (filed
+  above). LLVM types `BoxInt` dests as I64, so a `BoxInt` int index into an
+  erased `get` could be boxed twice. The same latent hazard exists for
+  `rt_contains`.
+- An `any`-typed index that is already tagged, passed into a typed array
+  `.get`, was accidentally right through `rt_get` and is now wrong through
+  `rt_at`. This matches `.at`'s existing contract (raw index), and `any` is
+  confined to unsafe code.
 - Cranelift's tagged-key list also has `rt_index_get`, `rt_dict_remove`,
   `rt_collection_remove` and `rt_unwrap_or_value`. These were not probed on
   LLVM.

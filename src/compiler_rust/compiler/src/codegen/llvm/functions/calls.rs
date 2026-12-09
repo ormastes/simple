@@ -2285,7 +2285,7 @@ impl LlvmBackend {
                 // args[0] is the receiver; the membership needle / `rt_get` index (args[1])
                 // must be boxed to match the tagged store — see
                 // llvm_rt_arg_is_tagged_value (functions.rs).
-                if super::llvm_rt_arg_is_tagged_value(rt_fn_name, arg_idx) {
+                if super::llvm_rt_arg_is_tagged_value(rt_fn_name, arg_idx, vreg_types.get(arg).copied()) {
                     val = self.build_wrap_membership_needle(*arg, val, vreg_types, builder, module)?;
                 }
                 let casted = self.coerce_value_to_type(val, Some(i64_type.into()), builder)?;
@@ -2554,7 +2554,7 @@ impl LlvmBackend {
                             // args[0] is the receiver; the membership needle / `rt_get` index
                             // (args[1]) must be boxed to match the tagged store —
                             // see llvm_rt_arg_is_tagged_value (functions.rs).
-                            if super::llvm_rt_arg_is_tagged_value(rt_fn_name, arg_idx) {
+                            if super::llvm_rt_arg_is_tagged_value(rt_fn_name, arg_idx, vreg_types.get(arg).copied()) {
                                 val = self.build_wrap_membership_needle(*arg, val, vreg_types, builder, module)?;
                             }
                             let casted = self.coerce_value_to_type(val, Some(i64_type.into()), builder)?;
@@ -4112,6 +4112,57 @@ mod tests {
             let boxed_name = boxed.trim().split(' ').next().unwrap_or("");
             if !call.contains(&format!("i64 {boxed_name})")) {
                 failures.push(format!("{label}: rt_get index is not {boxed_name}: {call}\n{ir}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
+    }
+
+    /// Only an INT index is boxed for `rt_get`, as Cranelift's `box_dict_key`
+    /// gates on `key_is_int`. Dict float keys are stored raw
+    /// (mir/lower/lowering_expr_method.rs, dict `set`/`insert` arm), so boxing
+    /// an f64 key made an erased-receiver `d.get(x)` miss a stored entry.
+    #[test]
+    fn erased_get_keeps_f64_index_raw_for_rt_get() {
+        use crate::mir::CallTarget;
+        let shapes: Vec<(&str, MirInst)> = vec![
+            (
+                "method_call_static",
+                MirInst::MethodCallStatic {
+                    dest: Some(VReg(2)),
+                    receiver: VReg(0),
+                    func_name: "get".to_string(),
+                    args: vec![VReg(1)],
+                },
+            ),
+            (
+                "bare_call",
+                MirInst::Call {
+                    dest: Some(VReg(2)),
+                    target: CallTarget::from_name("get"),
+                    args: vec![VReg(0), VReg(1)],
+                },
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, inst) in shapes {
+            let backend = LlvmBackend::new(Target::host()).unwrap();
+            backend.create_module(&format!("erased_get_f64_{label}")).unwrap();
+            let mut func = MirFunction::new("main".to_string(), T::I64, Visibility::Public);
+            func.blocks[0].instructions.push(MirInst::ConstString {
+                dest: VReg(0),
+                value: "recv".to_string(),
+            });
+            func.blocks[0].instructions.push(MirInst::ConstFloat { dest: VReg(1), value: 1.5 });
+            func.blocks[0].instructions.push(inst);
+            func.blocks[0].terminator = Terminator::Return(Some(VReg(2)));
+            backend.compile_function(&func).unwrap();
+            let ir = backend.get_ir().unwrap();
+            let Some(call) = ir.lines().find(|l| l.contains("call") && l.contains("@rt_get(")) else {
+                failures.push(format!("{label}: no rt_get call\n{ir}"));
+                continue;
+            };
+            if ir.contains("%box_float") || ir.contains("@rt_value_float(") {
+                failures.push(format!("{label}: f64 index must reach rt_get raw: {call}\n{ir}"));
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n---\n"));

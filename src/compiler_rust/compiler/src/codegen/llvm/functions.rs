@@ -314,15 +314,40 @@ fn implicit_local_param_slots(func: &MirFunction) -> usize {
     }
 }
 
-/// True when runtime call argument `arg_idx` (0 = receiver) is a TAGGED
-/// RuntimeValue that a statically-int vreg must be boxed into first, via
-/// `build_wrap_membership_needle`. `rt_contains` takes a tagged needle;
-/// `rt_get` takes a tagged index (C and Rust `rt_get`: `(idx & 7) == INT`,
-/// then `idx >> 3`), matching Cranelift's `box_dict_key` list. A raw index
-/// made `[T].get(i)` answer None for 1..7 and element 1 for 8 while index 0
-/// worked (doc/08_tracking/bug/seed_native_text_array_get_index1_none_2026-12-09.md).
-pub(in crate::codegen::llvm) fn llvm_rt_arg_is_tagged_value(rt_name: &str, arg_idx: usize) -> bool {
-    arg_idx == 1 && matches!(rt_name, "rt_contains" | "rt_get")
+/// True when runtime call argument `arg_idx` (0 = receiver), whose vreg has
+/// static type `arg_ty`, must be boxed via `build_wrap_membership_needle`
+/// before the call. `rt_contains` takes a tagged needle of any primitive type.
+/// `rt_get` takes a tagged INT index (C and Rust `rt_get`: `(idx & 7) == INT`,
+/// then `idx >> 3`), so only an int is boxed, matching Cranelift's
+/// `box_dict_key` `key_is_int` gate: dict float keys are stored raw, and
+/// boxing an f64 key made an erased-receiver `d.get(x)` miss
+/// (doc/08_tracking/bug/seed_native_text_array_get_index1_none_2026-12-09.md).
+pub(in crate::codegen::llvm) fn llvm_rt_arg_is_tagged_value(
+    rt_name: &str,
+    arg_idx: usize,
+    arg_ty: Option<crate::hir::TypeId>,
+) -> bool {
+    use crate::hir::TypeId;
+    if arg_idx != 1 {
+        return false;
+    }
+    match rt_name {
+        "rt_contains" => true,
+        "rt_get" => matches!(
+            arg_ty,
+            Some(
+                TypeId::I8
+                    | TypeId::I16
+                    | TypeId::I32
+                    | TypeId::I64
+                    | TypeId::U8
+                    | TypeId::U16
+                    | TypeId::U32
+                    | TypeId::U64
+            )
+        ),
+        _ => false,
+    }
 }
 
 /// `Array.get` (either `.` or `_dot_` spelling) is the SAME operation as
@@ -3405,7 +3430,7 @@ impl LlvmBackend {
                         let mut val = self.get_vreg(arg, vreg_map)?;
                         // Membership needle / `rt_get` index must be boxed to
                         // match the tagged store; see llvm_rt_arg_is_tagged_value.
-                        if llvm_rt_arg_is_tagged_value(rt_name, arg_idx)
+                        if llvm_rt_arg_is_tagged_value(rt_name, arg_idx, vreg_types.get(arg).copied())
                             || (rt_name == "rt_collection_set" && arg_idx > 0)
                         {
                             val = self.build_wrap_membership_needle(*arg, val, vreg_types, builder, module)?;
