@@ -1,0 +1,187 @@
+# @req REQ-SSPEC-UNIT
+# Round-5 debug broker P2s: live backends report worker loss (R25), the lost set is keyed by
+# the full qualified id, a lost session drops its stop lease, the owner stop file is
+# authenticated, and the registry "current" + entry lifecycle are scoped/withdrawn.
+use std.spec.{describe, it, expect}
+use std.io_runtime.{cwd, file_write, file_exists, read_file_text, dir_remove_all, mkdir_p, getpid, env_set, env_remove}
+use std.common.debug.contracts_v1.{debug_wire_v1}
+use app.debug_broker.ids.{QualifiedSessionId, DaemonName}
+use app.debug_broker.state.{SessionRecordV1, SessionStateV1, TargetStateV1, record_new}
+use app.debug_broker.backend.{SessionObservationV1, BrokerBackendV1, observation_v1}
+use app.debug_broker.protocol_v1.{BrokerRequestV1, BrokerStatusV1, broker_request_v1}
+use app.debug_broker.owner.{owner_start, owner_handle_b}
+use app.debug_broker.worker_proc.{worker_isolated, worker_lost_error, worker_lost_in, worker_lost_normalize, lost_contains, is_worker_lost}
+use app.debug_broker.owner_loop.{owner_stop_requested}
+use app.debug_broker.transport.{broker_dir_is_link}
+use app.t32_cli.broker_client.{t32_broker_launch_payload}
+use app.debug_broker.launch_payload.{launch_payload_decode}
+use std.nogc_sync_mut.debug.assert_channel_v1.{assert_channel_publish_v1, assert_channel_record_v1, assert_channel_send_v1, assert_channel_remove_v1}
+use app.debug_broker.registry.{DaemonRecordV1, registry_publish, registry_withdraw, registry_list, registry_keyed_path}
+use app.cli_debug.debug_child_v1.{debug_wait_worker_lost_v1, debug_exit_from_wait_v1}
+use app.mcp_t32.worker_port_live.{t32_exec_worker_died}
+use app.mcp_t32.session_state.{McpT32Session, MCP_T32_SESSIONS}
+use app.mcp_t32.worker_backend.{T32WorkerPort, T32WorkerBackend, t32_worker_backend_new, t32_worker_backend_attach}
+
+fn q(sid: text, inc: i64) -> QualifiedSessionId:
+    QualifiedSessionId(daemon: DaemonName(value: "host"), sid: sid, incarnation: inc)
+
+fn rec_of(id: QualifiedSessionId, target: TargetStateV1) -> SessionRecordV1:
+    val r = record_new(id, "fake", 1)
+    SessionRecordV1(id: r.id, backend: r.backend, target: target, session: SessionStateV1.Attached, stop_generation: 1,
+        output_cursor: 0, last_observed_at: 2, core: "", exit_code: -1)
+
+# Launches Stopped (so the owner grants a stop lease); d1's worker dies on observe.
+class DyingBackendV1:
+    n: i64 = 0
+
+impl BrokerBackendV1 for DyingBackendV1:
+    me fn launch(spec: {text: text}, id: QualifiedSessionId) -> Result<SessionObservationV1, text>:
+        Ok(observation_v1(rec_of(id, TargetStateV1.Stopped), 1, "launched"))
+    me fn observe(id: QualifiedSessionId, core: text) -> Result<SessionObservationV1, text>:
+        if id.sid == "d1":
+            return Err(worker_lost_error("child died"))
+        Ok(observation_v1(rec_of(id, TargetStateV1.Stopped), 3, "observed"))
+    me fn resume(id: QualifiedSessionId, core: text, step: bool) -> Result<SessionObservationV1, text>:
+        Ok(observation_v1(rec_of(id, TargetStateV1.Running), 4, "resumed"))
+    me fn close(id: QualifiedSessionId, core: text) -> Result<SessionObservationV1, text>:
+        Ok(observation_v1(rec_of(id, TargetStateV1.Unknown), 5, "closed"))
+    me fn detach(id: QualifiedSessionId, core: text) -> Result<SessionObservationV1, text>:
+        Ok(observation_v1(rec_of(id, TargetStateV1.Unknown), 5, "detached"))
+    fn output_after(id: QualifiedSessionId, after: i64, max: i64) -> text:
+        ""
+
+fn req(id: text, op: text, sid: text) -> BrokerRequestV1:
+    broker_request_v1(id, op, "host", sid, 1, "", 0, 0, 5000, debug_wire_v1(id, "host/d1", "control", "debug", "x", "text", ""))
+
+# Fake T32 port whose remote-command child died: the live port's exec reports it as worker-lost.
+fn dead_exec(local: text, cmd: text) -> (text, i64):
+    (worker_lost_error("t32 remote worker for {local} died (rc=139): "), 139)
+
+fn ok_release(local: text) -> bool:
+    true
+
+fn ok_open(host: text, port: i64, name: text, arch: text) -> Result<text, text>:
+    Ok("t32_9_2")
+
+fn seed_t32_session():
+    MCP_T32_SESSIONS = [McpT32Session(id: "t32_9_2", host: "h", port: 20000, intercom_name: "n2", architecture: "arm64", connected: true, cores: [])]
+
+fn tmp_root() -> text:
+    "{cwd()}/build/tmp/debug_r5_p2c_spec"
+
+describe "debug broker round-5 P2s":
+    it "worker-lost text embedded in a wrapped error is found and normalized":
+        val wrapped = "continue failed: " + worker_lost_error("t32 died")
+        expect(worker_lost_in(wrapped).is_some()).to_equal(true)
+        expect(is_worker_lost(worker_lost_normalize(wrapped))).to_equal(true)
+        expect(worker_lost_in("continue failed: probe busy").is_none()).to_equal(true)
+        expect(worker_lost_normalize("plain")).to_equal("plain")
+
+    it "the lost set is keyed by daemon, sid and incarnation":
+        val lost = [q("d1", 1)]
+        expect(lost_contains(lost, q("d1", 1))).to_equal(true)
+        expect(lost_contains(lost, q("d1", 2))).to_equal(false)
+        val other = QualifiedSessionId(daemon: DaemonName(value: "lab"), sid: "d1", incarnation: 1)
+        expect(lost_contains(lost, other)).to_equal(false)
+
+    it "a session lost with its worker drops its stop lease":
+        var be = worker_isolated(DyingBackendV1())
+        val l1 = owner_handle_b(owner_start("host", 0, 0, [], 1, 64, 3), be, req("l1", "launch", ""), 10)
+        var leased = false
+        for l in l1.owner.stop_leases:
+            if l.sid == "d1":
+                leased = true
+        expect(leased).to_equal(true)
+        val bad = owner_handle_b(l1.owner, l1.backend, req("o1", "observe", "d1"), 20)
+        expect(bad.reply.status == BrokerStatusV1.OwnerLost).to_equal(true)
+        var still = false
+        for l in bad.owner.stop_leases:
+            if l.sid == "d1":
+                still = true
+        expect(still).to_equal(false)
+
+    it "the T32 backend turns a dead remote-command child into worker_lost":
+        seed_t32_session()
+        val port = T32WorkerPort(exec: dead_exec, release: ok_release, open: ok_open)
+        var b = t32_worker_backend_attach(t32_worker_backend_new(port, 9), "lab/t1", "t32_9_2")
+        val id = QualifiedSessionId(daemon: DaemonName(value: "lab"), sid: "t1", incarnation: 1)
+        val o = b.observe(id, "")
+        expect(o.is_err()).to_equal(true)
+        expect(is_worker_lost(o.unwrap_err())).to_equal(true)
+        val r = b.resume(id, "", false)
+        expect(r.is_err()).to_equal(true)
+        expect(is_worker_lost(r.unwrap_err())).to_equal(true)
+
+    it "classifies child deaths: dead remote worker rc, unreadable debug child wait":
+        expect(t32_exec_worker_died(139)).to_equal(true)
+        expect(t32_exec_worker_died(-1073741819)).to_equal(true)
+        expect(t32_exec_worker_died(1)).to_equal(false)
+        expect(t32_exec_worker_died(255)).to_equal(false)
+        expect(t32_exec_worker_died(-139)).to_equal(true)
+        expect(t32_exec_worker_died(-1)).to_equal(false)
+        expect(debug_wait_worker_lost_v1(-1)).to_equal(true)
+        expect(debug_wait_worker_lost_v1(-2)).to_equal(false)
+        expect(debug_wait_worker_lost_v1(-139)).to_equal(false)
+        expect(debug_exit_from_wait_v1(-139).unwrap()).to_equal(139)
+
+    it "the owner stop file is honoured only with this owner's token":
+        val root = tmp_root()
+        dir_remove_all(root)
+        mkdir_p(root)
+        val stop = "{root}/stop"
+        expect(owner_stop_requested(stop, "tok-1")).to_equal(false)
+        file_write(stop, "1")
+        expect(owner_stop_requested(stop, "tok-1")).to_equal(false)
+        expect(file_exists(stop)).to_equal(false)
+        file_write(stop, "tok-1\n")
+        expect(owner_stop_requested(stop, "tok-1")).to_equal(true)
+        dir_remove_all(root)
+
+    it "a registry entry is withdrawn only by its publishing owner":
+        val root = tmp_root()
+        dir_remove_all(root)
+        val r = registry_publish(root, DaemonRecordV1(name: "t32a", endpoint_dir: "{root}/t32a", pid: 4242, incarnation: 3, started_at: 1))
+        expect(r.is_ok()).to_equal(true)
+        expect(registry_withdraw(root, "t32a", 4242, 2)).to_equal(false)
+        expect(registry_withdraw(root, "t32a", 99, 3)).to_equal(false)
+        expect(registry_list(root).len()).to_equal(1)
+        expect(registry_withdraw(root, "t32a", 4242, 3)).to_equal(true)
+        expect(registry_list(root).len()).to_equal(0)
+        dir_remove_all(root)
+
+    it "the current-daemon file is scoped by the selection key":
+        expect(registry_keyed_path("r/daemons/current", "")).to_equal("r/daemons/current")
+        expect(registry_keyed_path("r/daemons/current", "agent 7")).to_equal("r/daemons/current.agent_7")
+
+    it "an empty channel base never writes a bare .record into the cwd":
+        expect(assert_channel_publish_v1("", "ASSERT-RECORD x")).to_equal(false)
+        expect(file_exists(".record")).to_equal(false)
+        expect(assert_channel_record_v1("").is_none()).to_equal(true)
+        expect(assert_channel_send_v1("", "continue")).to_equal(false)
+
+    it "closing removes every control-channel file":
+        val root = tmp_root()
+        dir_remove_all(root)
+        mkdir_p(root)
+        val base = "{root}/ctrl"
+        expect(assert_channel_publish_v1(base, "ASSERT-RECORD x")).to_equal(true)
+        expect(assert_channel_send_v1(base, "continue")).to_equal(true)
+        assert_channel_remove_v1(base)
+        expect(file_exists(base + ".record")).to_equal(false)
+        expect(file_exists(base + ".done")).to_equal(false)
+        expect(file_exists(base + ".cmd")).to_equal(false)
+        dir_remove_all(root)
+
+    it "a plain broker dir is not reported as a symlink":
+        val root = tmp_root()
+        dir_remove_all(root)
+        mkdir_p("{root}/d")
+        expect(broker_dir_is_link("{root}/d")).to_equal(false)
+        dir_remove_all(root)
+
+    it "a T32 launch payload keeps an argument that contains a space":
+        val p = t32_broker_launch_payload(["sessions", "open", "lab host", "20000", "my core", "arm64"]).unwrap()
+        val parts = launch_payload_decode(p)
+        expect(parts.len()).to_equal(4)
+        expect(parts[0]).to_equal("lab host")
+        expect(parts[2]).to_equal("my core")

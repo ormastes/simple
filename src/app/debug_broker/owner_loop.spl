@@ -17,7 +17,7 @@ use app.debug_broker.protocol_v1.{BrokerRequestV1, BrokerReplyV1, BrokerStatusV1
 use app.debug_broker.dedup.{LedgerEntryV1, RequestLedgerV1, ledger_restore, ledger_admit, ledger_seq_of, AdmitV1}
 use app.debug_broker.backend.{BrokerBackendV1}
 use app.debug_broker.transport.{OwnerHealthV1, broker_config, broker_prepare_dirs, broker_owner_claim, broker_owner_release, broker_read_incarnation, broker_dir}
-use app.debug_broker.registry.{DaemonRecordV1, registry_publish}
+use app.debug_broker.registry.{DaemonRecordV1, registry_publish, registry_withdraw}
 use app.debug_broker.lane.{ipc_lane_advertise, ipc_lane_effective_probe}
 use app.debug_broker.schedule.{owner_schedule_v1}
 
@@ -277,6 +277,12 @@ pub fn broker_owner_serve_kind<B: BrokerBackendV1>(root: text, daemon: text, kin
     val stop = "{broker_dir(root, daemon)}/stop"
     if file_exists(stop):
         file_delete(stop)
+    # The stop request is authenticated: only a `stop` carrying this owner's token (published
+    # in the private broker dir) ends the loop; a stray or earlier owner's stop is discarded.
+    val stop_token = "{getpid()}-{time_now_unix_micros()}"
+    if not file_atomic_write(broker_stop_token_path(root, daemon), stop_token):
+        broker_owner_release(receipt)
+        return false
     # R27b: advertise this owner's IPC lane (best effort; absent/unwritable means file IPC).
     ipc_lane_advertise(broker_dir(root, daemon), ipc_lane_effective_probe())
     if not file_atomic_write("{broker_dir(root, daemon)}/kind", kind):
@@ -289,7 +295,7 @@ pub fn broker_owner_serve_kind<B: BrokerBackendV1>(root: text, daemon: text, kin
     registry_publish(root, DaemonRecordV1(name: daemon, endpoint_dir: broker_dir(root, daemon), pid: getpid(),
         incarnation: owner.incarnation, started_at: time_now_unix_micros()))
     var be = backend
-    while not file_exists(stop):
+    while not owner_stop_requested(stop, stop_token):
         val c = owner_serve_cycle(cfg, owner, be, time_now_monotonic_ms())
         owner = c.owner
         be = c.backend
@@ -299,5 +305,28 @@ pub fn broker_owner_serve_kind<B: BrokerBackendV1>(root: text, daemon: text, kin
             be = d.backend
         if c.handled == 0:
             thread_sleep(cfg.poll_interval_ms)
+    # Withdraw this owner's registry entry (debug and t32 alike) before releasing the claim.
+    registry_withdraw(root, daemon, getpid(), owner.incarnation)
+    file_delete(stop)
+    file_delete(broker_stop_token_path(root, daemon))
     broker_owner_release(receipt)
     true
+
+pub fn broker_stop_token_path(root: text, daemon: text) -> text:
+    "{broker_dir(root, daemon)}/stop.token"
+
+# True when `stop` holds `token`; a stop file with any other content is removed and ignored.
+pub fn owner_stop_requested(stop: text, token: text) -> bool:
+    if not file_exists(stop):
+        return false
+    if read_file_text(stop).trim() == token:
+        return true
+    file_delete(stop)
+    false
+
+# Client side: ask the running owner of `daemon` to stop. False when no owner token exists.
+pub fn broker_request_stop(root: text, daemon: text) -> bool:
+    val tok = broker_stop_token_path(root, daemon)
+    if not file_exists(tok):
+        return false
+    file_atomic_write("{broker_dir(root, daemon)}/stop", read_file_text(tok).trim())

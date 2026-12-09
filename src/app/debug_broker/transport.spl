@@ -8,6 +8,7 @@ use std.daemon_sdk.client.{daemon_submit_and_wait}
 use std.daemon_sdk.lock.{is_daemon_running, try_acquire_daemon_lock_owned, release_daemon_lock_owned, DaemonLockReceiptV1}
 use std.io_runtime.{read_file_text, file_exists, mkdir_p, is_dir, host_os, dir_list_or_empty, getpid, time_now_unix_micros}
 use std.nogc_sync_mut.io.file_ops.{package_chmod, file_mode_bits}
+use std.nogc_sync_mut.sffi.fs.{file_canonicalize}
 use app.debug_broker.protocol_v1.{BrokerRequestV1, BrokerReplyV1, BrokerStatusV1, broker_request_v1, broker_reply_v1, request_encode, reply_decode, op_changes_state, reply_from_spool_timeout}
 use std.common.debug.contracts_v1.{debug_wire_v1}
 use app.debug_broker.private_acl.{private_dir_status_windows, private_dir_status_word}
@@ -34,14 +35,30 @@ fn config_dir(cfg: DaemonConfig) -> text:
         return "."
     cfg.lock_path.substring(0, i)
 
-# Create `path` private to the current user, or fail closed. POSIX: mkdir -p, then chmod 0700 and
-# verify the mode (this also tightens a dir that already existed). Windows: the DACL is reset to
-# the current user and read back (private_acl.spl); Unverified (icacls unusable) fails closed.
+# The final component of `path` is a symlink when its canonical form is not the canonical
+# parent plus its own name. A broker dir that is a link is refused: chmod would follow it
+# and make (or report) the link's target private instead of the broker's own dir.
+pub fn broker_dir_is_link(path: text) -> bool:
+    val i = path.last_index_of("/")
+    if i <= 0:
+        return false
+    val parent = (file_canonicalize(path.substring(0, i)) ?? "").replace("\\", "/")
+    val own = (file_canonicalize(path) ?? "").replace("\\", "/")
+    if parent == "" or own == "":
+        return false
+    own != "{parent}/{path.substring(i + 1, path.byte_len())}"
+
+# Create `path` private to the current user, or fail closed. POSIX: mkdir -p, refuse a symlinked
+# dir, then chmod 0700 and verify the mode (this also tightens a dir that already existed).
+# Windows: the DACL is reset to the current user and read back (private_acl.spl); Unverified
+# (icacls unusable) fails closed.
 pub fn broker_private_dir(path: text) -> bool:
     if not mkdir_p(path):
         return false
     if host_os() == "windows":
         return private_dir_status_word(private_dir_status_windows(path)) == "private"
+    if broker_dir_is_link(path):
+        return false
     if package_chmod(path, 448) != 0:
         return false
     match file_mode_bits(path):

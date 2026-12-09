@@ -120,9 +120,13 @@ fn unchanged<B>(o: BrokerOwnerV1, be: B, reply: BrokerReplyV1) -> OwnerStepBV1<B
 # A worker death is isolated to its session: Lost + OwnerLost reply, the owner and other sessions go on.
 fn worker_lost_step<B>(o: BrokerOwnerV1, be: B, req: BrokerRequestV1, cur: SessionRecordV1, e: text, now: i64) -> OwnerStepBV1<B>:
     val lost = record_on_owner_restart(cur, now)
+    # A lost worker holds no probe: its stop lease is released here, not at the next reconcile.
+    val released = BrokerOwnerV1(daemon: o.daemon, incarnation: o.incarnation, sid_counter: o.sid_counter,
+        ledger: o.ledger, records: o.records, wait_polls: o.wait_polls, sid_prefix: o.sid_prefix,
+        stop_leases: stop_lease_release(o.stop_leases, cur.id.sid))
     val reply = broker_reply_v1(req.request_id, BrokerStatusV1.OwnerLost, "backend worker lost: {worker_lost_detail(e)}", Some(lost),
         lost.output_cursor, now, "simple debug launch (session {qid_of(req.daemon, cur.id.sid)} lost with its backend worker; start a new session)")
-    finish(o, be, req, reply, put_record(o.records, lost), o.sid_counter)
+    finish(released, be, req, reply, put_record(o.records, lost), o.sid_counter)
 
 fn handle_launch<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, req: BrokerRequestV1, now: i64) -> OwnerStepBV1<B>:
     var be = backend
@@ -380,5 +384,8 @@ pub fn owner_drain_b<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, now: i64)
             match be.observe(r.id, ""):
                 case Ok(obs):
                     records = put_record(records, stored_record(obs, r.id))
-                case Err(_): ()
+                case Err(e):
+                    # R25: a worker that died between requests is marked Lost by the drain too.
+                    if is_worker_lost(e):
+                        records = put_record(records, record_on_owner_restart(r, now))
     OwnerStepBV1(owner: owner_with(o, o.sid_counter, o.ledger, records), reply: broker_reply_v1("drain", BrokerStatusV1.Ok, "", None, 0, now, ""), backend: be)
