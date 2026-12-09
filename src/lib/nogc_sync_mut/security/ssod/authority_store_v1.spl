@@ -37,6 +37,14 @@ pub struct RefreshFamilyRecordV1:
     revoked: bool
     generation: i64
 
+pub struct IssuerSessionTokensV1:
+    access_token: text
+    id_token: text
+
+pub struct IssuerSessionPublishedV1:
+    session: AuthenticatedSessionV1
+    tokens: IssuerSessionTokensV1
+
 pub enum RefreshRotationOutcomeV1:
     Rotated(new_token: text, family: RefreshFamilyRecordV1)
     ReplayDetectedRevokedFamily(family_id: text)
@@ -170,22 +178,34 @@ pub class AuthorityStoreV1:
     # the proposed row for signing; only this owner can publish it, after the
     # synchronous preflight succeeds. Ordinary create_session keeps its ABI.
     @allow(primitive_api)  # Session creation follows the existing millisecond clock and TTL.
-    pub me create_issuer_session_v1<T>(principal_id: text, device_id: text,
+    pub me create_issuer_session_v1(principal_id: text, device_id: text,
             assurance: text, now_ms: i64, ttl_ms: i64,
-            preflight: fn(AuthenticatedSessionV1) -> Result<T, text>) -> Result<(AuthenticatedSessionV1, T), text>:
-        var session = self.preview_session(principal_id, device_id, assurance, now_ms, ttl_ms)?
+            preflight: fn(AuthenticatedSessionV1) -> Result<IssuerSessionTokensV1, text>) -> Result<IssuerSessionPublishedV1, text>:
+        val base = self.preview_session(principal_id, device_id, assurance, now_ms, ttl_ms)?
         val suffix = match random_hex(16):
             case Some(value): value
             case None: return Err("SSOD_ACCESS_ENTROPY")
-        val slot = session.session_id.value
-        session.session_id = SessionId(value: "{slot}-{suffix}")
+        val slot = base.session_id.value
+        val session = AuthenticatedSessionV1(
+            session_id: SessionId(value: "{slot}-{suffix}"),
+            realm: base.realm,
+            principal: base.principal,
+            device_id: base.device_id,
+            session_generation: base.session_generation,
+            policy_revision: base.policy_revision,
+            expires_at_ms: base.expires_at_ms,
+            revoked: base.revoked,
+            assurance: base.assurance
+        )
         if self.sessions.contains_key(session.session_id.value): return Err("SSOD_ACCESS_SESSION_COLLISION")
         val accepted = preflight(session)?
-        if self._next_id_value("sess") != slot or self.sessions.contains_key(session.session_id.value):
+        if self._next_id_value("sess") != slot or self.sessions.contains_key(session.session_id.value) or
+                self.realm != session.realm.value or self.policy_revision != session.policy_revision or
+                not self.principals.contains_key(principal_id):
             return Err("SSOD_ACCESS_SESSION_CHANGED")
         self.next_id("sess")
         self.sessions[session.session_id.value] = session
-        Ok((session, accepted))
+        Ok(IssuerSessionPublishedV1(session: session, tokens: accepted))
 
     pub me revoke_session(session_id: text) -> bool:
         if not self.sessions.contains_key(session_id):

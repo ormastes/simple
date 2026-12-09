@@ -35,6 +35,7 @@ use std.nogc_sync_mut.security.sso.pkce_v1.{
 }
 use std.nogc_sync_mut.security.ssod.authority_store_v1.{
     AuthorityStoreV1,
+    IssuerSessionTokensV1,
     RefreshRotationOutcomeV1
 }
 use std.nogc_sync_mut.security.ssod.enrollment_service_v1.{
@@ -78,6 +79,60 @@ pub struct SsodHttpResponseV1:
     status: i64
     content_type: text
     body: text
+
+fn _mint_signed_tokens_v1(
+    server_realm: text,
+    store_realm: text,
+    store_policy_revision: i64,
+    issuer_url: text,
+    oidc_key: CaKeyPairV1,
+    registered_audience: bool,
+    session: AuthenticatedSessionV1,
+    client_id: text,
+    nonce: text,
+    scope: text,
+    now_sec: i64
+) -> Result<IssuerSessionTokensV1, text>:
+    if not registered_audience: return Err("SSOD_ACCESS_SCOPE")
+    if store_realm != server_realm or session.realm.value != server_realm or
+            now_sec < 0 or now_sec > 9223372036825975 or session.session_generation <= 0 or
+            session.policy_revision != store_policy_revision or session.policy_revision <= 0 or
+            session.session_generation > 999999999999999999 or session.policy_revision > 999999999999999999:
+        return Err("SSOD_ACCESS_SESSION")
+    val principal_id = session.principal.value
+    val session_id = session.session_id.value
+    # Escape expansion is checked on the same bytes passed to the signer.
+    for field in [issuer_url, principal_id, client_id, session_id, scope, server_realm]:
+        if not ssod_access_payload_fits_v1(field): return Err("SSOD_ACCESS_SIZE")
+    val exp_id = now_sec + 900
+    val exp_acc = now_sec + 900
+    val id_payload = "{" +
+        "\"iss\":\"" + json_value_escape_string(issuer_url) + "\"," +
+        "\"sub\":\"" + json_value_escape_string(principal_id) + "\"," +
+        "\"aud\":\"" + json_value_escape_string(client_id) + "\"," +
+        "\"nonce\":\"" + json_value_escape_string(nonce) + "\"," +
+        "\"sid\":\"" + json_value_escape_string(session_id) + "\"," +
+        "\"iat\":" + "{now_sec}" + "," +
+        "\"exp\":" + "{exp_id}" +
+        "}"
+    val acc_payload = "{" +
+        "\"iss\":\"" + json_value_escape_string(issuer_url) + "\"," +
+        "\"sub\":\"" + json_value_escape_string(principal_id) + "\"," +
+        "\"aud\":\"" + json_value_escape_string(client_id) + "\"," +
+        "\"scope\":\"" + json_value_escape_string(scope) + "\"," +
+        "\"sid\":\"" + json_value_escape_string(session.session_id.value) + "\"," +
+        "\"realm\":\"" + json_value_escape_string(session.realm.value) + "\"," +
+        "\"session_generation\":" + "{session.session_generation}" + "," +
+        "\"policy_revision\":" + "{session.policy_revision}" + "," +
+        "\"token_use\":\"access\"," +
+        "\"iat\":" + "{now_sec}" + "," +
+        "\"exp\":" + "{exp_acc}" +
+        "}"
+    if not ssod_access_payload_fits_v1(acc_payload): return Err("SSOD_ACCESS_SIZE")
+    val acc_tok = jwt_sign_eddsa_v1(acc_payload, oidc_key.seed_32, oidc_key.key_id)?
+    if not ssod_access_wire_fits_v1(acc_tok): return Err("SSOD_ACCESS_SIZE")
+    val id_tok = jwt_sign_eddsa_v1(id_payload, oidc_key.seed_32, oidc_key.key_id)?
+    Ok(IssuerSessionTokensV1(access_token: acc_tok, id_token: id_tok))
 
 pub class SsodServerV1:
     issuer_url: text
@@ -178,9 +233,11 @@ pub class SsodServerV1:
         validate_loopback_redirect_uri(reg.redirect_uri, redirect_uri)?
         if code_challenge_method != "S256" or code_challenge == "" or nonce == "" or state == "":
             return Err("S256 code_challenge, state, and nonce are required")
-        val begun = self.store.create_issuer_session_v1<bool>(principal_id, "browser-or-native",
-            "oidc-pkce", now_sec * 1000, 28800000, \session: Ok(true))?
-        val sess = begun.0
+        if now_sec < 0 or now_sec > 9223372036825975: return Err("SSOD_ACCESS_TIME")
+        val begun = self.store.create_issuer_session_v1(principal_id, "browser-or-native",
+            "oidc-pkce", now_sec * 1000, 28800000,
+            \_session: Ok(IssuerSessionTokensV1(access_token: "", id_token: "")))?
+        val sess = begun.session
         val seq = self.next_code_seq
         self.next_code_seq = self.next_code_seq + 1
         val code = sha256_text("authcode|{seq}|{client_id}|{principal_id}|{now_sec}")
@@ -222,48 +279,12 @@ pub class SsodServerV1:
         family_id: text,
         refresh_token: text
     ) -> Result<SsodTokenResponseV1, text>:
-        if not self._registered_access_audience_v1(client_id): return Err("SSOD_ACCESS_SCOPE")
-        if self.store.realm != self.realm or session.realm.value != self.realm or
-                now_sec < 0 or now_sec > 9223372036825975 or session.session_generation <= 0 or
-                session.policy_revision != self.store.policy_revision or session.policy_revision <= 0 or
-                session.session_generation > 999999999999999999 or session.policy_revision > 999999999999999999:
-            return Err("SSOD_ACCESS_SESSION")
-        val principal_id = session.principal.value
-        val session_id = session.session_id.value
-        # Escape expansion is checked on the same bytes passed to the signer.
-        for field in [self.issuer_url, principal_id, client_id, session_id, scope, self.realm]:
-            if not ssod_access_payload_fits_v1(field): return Err("SSOD_ACCESS_SIZE")
-        val exp_id = now_sec + 900
-        val exp_acc = now_sec + 900
-        val id_payload = "{" +
-            "\"iss\":\"" + json_value_escape_string(self.issuer_url) + "\"," +
-            "\"sub\":\"" + json_value_escape_string(principal_id) + "\"," +
-            "\"aud\":\"" + json_value_escape_string(client_id) + "\"," +
-            "\"nonce\":\"" + json_value_escape_string(nonce) + "\"," +
-            "\"sid\":\"" + json_value_escape_string(session_id) + "\"," +
-            "\"iat\":" + "{now_sec}" + "," +
-            "\"exp\":" + "{exp_id}" +
-            "}"
-        val acc_payload = "{" +
-            "\"iss\":\"" + json_value_escape_string(self.issuer_url) + "\"," +
-            "\"sub\":\"" + json_value_escape_string(principal_id) + "\"," +
-            "\"aud\":\"" + json_value_escape_string(client_id) + "\"," +
-            "\"scope\":\"" + json_value_escape_string(scope) + "\"," +
-            "\"sid\":\"" + json_value_escape_string(session.session_id.value) + "\"," +
-            "\"realm\":\"" + json_value_escape_string(session.realm.value) + "\"," +
-            "\"session_generation\":" + "{session.session_generation}" + "," +
-            "\"policy_revision\":" + "{session.policy_revision}" + "," +
-            "\"token_use\":\"access\"," +
-            "\"iat\":" + "{now_sec}" + "," +
-            "\"exp\":" + "{exp_acc}" +
-            "}"
-        if not ssod_access_payload_fits_v1(acc_payload): return Err("SSOD_ACCESS_SIZE")
-        val acc_tok = jwt_sign_eddsa_v1(acc_payload, self.oidc_key.seed_32, self.oidc_key.key_id)?
-        if not ssod_access_wire_fits_v1(acc_tok): return Err("SSOD_ACCESS_SIZE")
-        val id_tok = jwt_sign_eddsa_v1(id_payload, self.oidc_key.seed_32, self.oidc_key.key_id)?
+        val tokens = _mint_signed_tokens_v1(self.realm, self.store.realm, self.store.policy_revision,
+            self.issuer_url, self.oidc_key, self._registered_access_audience_v1(client_id),
+            session, client_id, nonce, scope, now_sec)?
         Ok(SsodTokenResponseV1(
-            access_token: acc_tok,
-            id_token: id_tok,
+            access_token: tokens.access_token,
+            id_token: tokens.id_token,
             refresh_token: refresh_token,
             refresh_family_id: family_id,
             token_type: "Bearer",
@@ -330,20 +351,32 @@ pub class SsodServerV1:
         device_code: text,
         now_sec: i64
     ) -> Result<SsodTokenResponseV1, text>:
-        val principal_id = self.device_flow.prepare_device_exchange(device_code, client_id, now_sec)?
         if now_sec < 0 or now_sec > 9223372036825975: return Err("SSOD_ACCESS_TIME")
+        val principal_id = self.device_flow.prepare_device_exchange(device_code, client_id, now_sec)?
         val init_rt = sha256_text("rt-dev|{device_code}|{now_sec}")
-        val prepared = self.store.create_issuer_session_v1<SsodTokenResponseV1>(principal_id, "headless-cli",
+        val store_realm = self.store.realm
+        val server_realm = self.realm
+        val store_policy_revision = self.store.policy_revision
+        val issuer_url = self.issuer_url
+        val oidc_key = self.oidc_key
+        val registered = self._registered_access_audience_v1(client_id)
+        val prepared = self.store.create_issuer_session_v1(principal_id, "headless-cli",
             "device-code", now_sec * 1000, 28800000,
-            \session: self._mint_token_pair(session, client_id, "device-flow", "openid", now_sec, "", init_rt))?
-        val sess = prepared.0
-        var issued = prepared.1
+            \session: _mint_signed_tokens_v1(server_realm, store_realm, store_policy_revision, issuer_url, oidc_key, registered, session, client_id, "device-flow", "openid", now_sec))?
+        val sess = prepared.session
+        val tokens = prepared.tokens
         # Preflight signs before the owner publishes the new session. There is
         # no yield or caller callback between that publication and consumption.
         self.device_flow.poll_device_code(device_code, client_id, now_sec)?
         val fam = self.store.issue_refresh_family(client_id, principal_id, sess.session_id.value, init_rt)
-        issued.refresh_family_id = fam.family_id
-        Ok(issued)
+        Ok(SsodTokenResponseV1(
+            access_token: tokens.access_token,
+            id_token: tokens.id_token,
+            refresh_token: init_rt,
+            refresh_family_id: fam.family_id,
+            token_type: "Bearer",
+            expires_in: 900
+        ))
 
     pub me authenticate_webauthn_and_create_session(
         resp: WebAuthnAssertionResponseV1,
