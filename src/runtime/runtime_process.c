@@ -254,6 +254,7 @@ static SplArray* process_timeout_result(const char* stdout_text, const char* std
 #include <psapi.h>
 #include "platform/windows_command_line_private.h"
 #include "platform/windows_program_resolve_private.h"
+#include "platform/win_crash_mode_private.h"
 #include "platform/spl_win_utf16_private.h"
 
 /* Peak working set (KiB) of the child reaped by the most recent
@@ -563,6 +564,7 @@ static SplArray* win_process_run_capture_environment_v1(const char* cmd, uint64_
     startup.StartupInfo.hStdInput = null_input;
     startup.StartupInfo.hStdOutput = stdout_write;
     startup.StartupInfo.hStdError = stderr_write;
+    rt_win_suppress_crash_modal();
     DWORD creation_flags = CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW;
     if (expires_at_unix_ms > 0) {
         int admitted = win_launch_admission_check_v1(expires_at_unix_ms);
@@ -1120,6 +1122,7 @@ static int64_t win_core_rt_process_spawn_piped(struct WinPipedSlot* slot, const 
     startup.StartupInfo.hStdInput = stdin_read;
     startup.StartupInfo.hStdOutput = stdout_write;
     startup.StartupInfo.hStdError = split_stderr ? stderr_write : stdout_write;
+    rt_win_suppress_crash_modal();
     DWORD creation_flags =
         CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT;
     LPVOID environment_block = (LPVOID)wide_environment;

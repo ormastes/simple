@@ -1,0 +1,139 @@
+"""
+## Purpose and audience
+Purpose: acceptance for plan row R37 (`simple debug output configure`, drain that is not
+poll-driven) and the wire half of A6/A7 (truncation and sink failures shipped to the client).
+Audience: maintainers of the Simple debug CLI and the session broker lane.
+"""
+# @req REQ-008 NFR-007
+use std.spec.{describe, it, expect}
+use std.common.debug.contracts_v1.{debug_wire_v1}
+use std.daemon_sdk.protocol.{write_daemon_request, read_daemon_response}
+use std.io_runtime.{dir_remove_all, file_exists, file_read, host_os, thread_sleep}
+use std.nogc_sync_mut.io_runtime.{dir_create_all}
+use app.debug_broker.protocol_v1.{BrokerStatusV1, broker_request_v1, request_encode, reply_decode, op_changes_state}
+use app.debug_broker.transport.{broker_config, broker_prepare_dirs}
+use app.debug_broker.owner.{owner_start, owner_drain_b}
+use app.debug_broker.owner_loop.{owner_publish_state, owner_serve_cycle}
+use app.debug_broker.launch_payload.{launch_payload_with_sink}
+use app.debug_broker.ids.{QualifiedSessionId, DaemonName}
+use app.debug_broker.output_wire.{output_wire_decode}
+use app.debug_broker.backend.{OUTPUT_CONFIGURE_CORE_PREFIX}
+use app.cli_debug.debug_bg_cli_v1.{parse_debug_bg_args, debug_configure_request_v1}
+use app.cli_debug.debug_broker_adapter_v1.{debug_service_backend_at_v1, debug_service_backend_v1}
+use app.cli_debug.output_journal_v1.{JournalStreamV1, JournalSinkModeV1, output_journal_new_v1}
+
+val ROOT: text = "build/tmp/debug_output_configure_spec"
+
+fn prog(win: text, posix: text) -> [text]:
+    if host_os() == "windows":
+        return ["C:/Windows/System32/cmd.exe", "/c", win]
+    ["/bin/sh", "-c", posix]
+
+fn launch_req(id: text, daemon: text, argv: [text], mode: text):
+    val p = launch_payload_with_sink(argv, mode, "")
+    broker_request_v1(id, "launch", daemon, "", 0, "", 0, 0, 5000, debug_wire_v1(id, daemon, "control", "debug", "launch", "text", p))
+
+fn configure_req(id: text, daemon: text, sid: text, mode: text, file: text):
+    val core = OUTPUT_CONFIGURE_CORE_PREFIX + launch_payload_with_sink([], mode, file)
+    broker_request_v1(id, "configure", daemon, sid, 1, core, 0, 0, 5000, debug_wire_v1(id, "{daemon}/{sid}", "control", "debug", "configure", "text", ""))
+
+describe "output configure CLI":
+    it "parses `output configure <sid> --output both --output-file PATH`":
+        val a = parse_debug_bg_args(["output", "configure", "host/d1", "--output", "both", "--output-file", "x/o.jsonl"]).unwrap()
+        expect(a.sub).to_equal("configure")
+        expect(a.target).to_equal("host/d1")
+        expect(a.output).to_equal("both")
+        expect(a.output_file).to_equal("x/o.jsonl")
+
+    it "requires --output and a qualified session id":
+        expect(parse_debug_bg_args(["output", "configure", "host/d1"]).is_err()).to_equal(true)
+        expect(parse_debug_bg_args(["output", "configure", "nosid", "--output", "file"]).is_err()).to_equal(true)
+
+    it "builds a state-changing configure request carrying the sink":
+        val a = parse_debug_bg_args(["output", "configure", "host/d1", "--output", "file", "--output-file", "o.jsonl"]).unwrap()
+        val r = debug_configure_request_v1(a, "host", "d1", 3, "rid-1")
+        expect(r.op).to_equal("configure")
+        expect(r.incarnation).to_equal(3)
+        expect(r.core.starts_with(OUTPUT_CONFIGURE_CORE_PREFIX)).to_equal(true)
+        expect(op_changes_state("configure")).to_equal(true)
+
+describe "output configure on a running session":
+    it "switches a session-only child to a file and the file fills without any waiter":
+        dir_remove_all("{ROOT}/a")
+        val cfg = broker_config("{ROOT}/a", "a")
+        broker_prepare_dirs(cfg)
+        val o0 = owner_start("a", 0, 0, [], 1, 64, 1)
+        val _p = owner_publish_state(cfg, o0)
+        val argv = prog("echo one& ping -n 3 127.0.0.1 >nul& echo two-late& exit 0", "echo one; sleep 2; echo two-late")
+        write_daemon_request(request_encode(launch_req("r-1", "a", argv, "session")), cfg.request_dir)
+        var cyc = owner_serve_cycle(cfg, o0, debug_service_backend_at_v1("{ROOT}/a"), 5)
+        val dest = "{ROOT}/a/switched.jsonl"
+        write_daemon_request(request_encode(configure_req("c-1", "a", "d1", "file", dest)), cfg.request_dir)
+        cyc = owner_serve_cycle(cfg, cyc.owner, cyc.backend, 6)
+        val r = reply_decode(read_daemon_response("c-1", cfg.response_dir)).unwrap()
+        expect(r.status == BrokerStatusV1.Ok).to_equal(true)
+        expect(r.reason.contains("switched.jsonl")).to_equal(true)
+        var o = cyc.owner
+        var be = cyc.backend
+        var i = 0
+        while i < 80 and not (file_exists(dest) and file_read(dest).contains("two-late")):
+            val d = owner_drain_b(o, be, 10 + i)
+            o = d.owner
+            be = d.backend
+            thread_sleep(100)
+            i = i + 1
+        expect(file_read(dest).contains("two-late")).to_equal(true)
+
+    it "reports an unwritable sink as an error":
+        dir_remove_all("{ROOT}/b")
+        val cfg = broker_config("{ROOT}/b", "b")
+        broker_prepare_dirs(cfg)
+        val o0 = owner_start("b", 0, 0, [], 1, 64, 1)
+        val _p = owner_publish_state(cfg, o0)
+        write_daemon_request(request_encode(launch_req("r-1", "b", prog("ping -n 3 127.0.0.1 >nul", "sleep 2"), "session")), cfg.request_dir)
+        val c1 = owner_serve_cycle(cfg, o0, debug_service_backend_at_v1("{ROOT}/b"), 5)
+        write_daemon_request(request_encode(configure_req("c-1", "b", "d1", "file", "{ROOT}/b/no/such/dir/o.jsonl")), cfg.request_dir)
+        val c2 = owner_serve_cycle(cfg, c1.owner, c1.backend, 6)
+        val r = reply_decode(read_daemon_response("c-1", cfg.response_dir)).unwrap()
+        expect(r.status == BrokerStatusV1.Error).to_equal(true)
+        expect(r.reason.contains("directory missing")).to_equal(true)
+        val smuggled = OUTPUT_CONFIGURE_CORE_PREFIX + launch_payload_with_sink([], "file", "{ROOT}/b/o2.jsonl")
+        write_daemon_request(request_encode(broker_request_v1("o-1", "observe", "b", "d1", 1, smuggled, 0, 0, 5000,
+            debug_wire_v1("o-1", "b/d1", "control", "debug", "observe", "text", ""))), cfg.request_dir)
+        val _c3 = owner_serve_cycle(cfg, c2.owner, c2.backend, 7)
+        val ro = reply_decode(read_daemon_response("o-1", cfg.response_dir)).unwrap()
+        expect(ro.status == BrokerStatusV1.Error).to_equal(true)
+        expect(file_exists("{ROOT}/b/o2.jsonl")).to_equal(false)
+
+describe "A6/A7 wire reports":
+    it "ships a dropped-bytes notice and visible escapes for invalid UTF-8":
+        val id = QualifiedSessionId(daemon: DaemonName(value: "w"), sid: "d1", incarnation: 1)
+        val j = output_journal_new_v1(65536, 8)
+        j.append(JournalStreamV1.Stderr, [104, 255, 10])
+        j.append(JournalStreamV1.Stdout, [120, 120, 120, 120, 120, 120, 120, 120, 120, 120, 120, 120])
+        var be = debug_service_backend_v1()
+        be.journals["w/d1"] = j
+        val es = output_wire_decode(be.output_after(id, 0, 10))
+        var streams: [text] = []
+        var joined = ""
+        for e in es:
+            streams.push(e.stream)
+            joined = joined + e.text
+        expect(streams.contains("dropped")).to_equal(true)
+        expect(joined.contains("xff")).to_equal(true)
+        expect(joined.contains("4 bytes dropped")).to_equal(true)
+
+    it "ships a sink-error entry when the file sink stops accepting writes":
+        dir_remove_all("{ROOT}/s")
+        dir_create_all("{ROOT}/s")
+        val id = QualifiedSessionId(daemon: DaemonName(value: "w"), sid: "d2", incarnation: 1)
+        val j = output_journal_new_v1(65536, 4096)
+        j.configure_sink(JournalSinkModeV1.Both, "{ROOT}/s/o.jsonl")
+        dir_remove_all("{ROOT}/s")
+        j.append(JournalStreamV1.Stdout, [97, 10])
+        var be = debug_service_backend_v1()
+        be.journals["w/d2"] = j
+        var streams: [text] = []
+        for e in output_wire_decode(be.output_after(id, 0, 10)):
+            streams.push(e.stream)
+        expect(streams.contains("sink-error")).to_equal(true)

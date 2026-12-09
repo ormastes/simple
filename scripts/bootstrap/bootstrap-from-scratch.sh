@@ -659,6 +659,9 @@ Options:
   --mode=<name>      Pure-Simple build mode: dynload or one-binary
                      (default: dynload; env: SIMPLE_BOOTSTRAP_MODE)
                      SIMPLE_NO_STUB_FALLBACK=1 also makes staged failures fatal
+  --composition=<name>
+                     Composition overlay: auto, default, or core-host-slim
+                     (default: auto)
   --full-cli         Relink the full CLI after the staged pure-Simple build
                      (supported on native Linux and macOS hosts).
                      Implied by --deploy and one-binary mode.

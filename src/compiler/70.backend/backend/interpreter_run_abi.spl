@@ -168,6 +168,12 @@ fn _interp_abi_byte_array(bytes: [u8]) -> Value:
         out.push(Value.Int(b as i64))
     backend_value_option_v1(Some(backend_value_array_v1(out)))
 
+# Contract violations (bad fd, whence, SEEK_SET offset, read size, open mode)
+# raise with the seed's io_file.rs texts; only OS failures return the
+# runtime's -1 / false / None (owner decision 2026-12-09).
+fn _interp_io_fd_error(symbol: text) -> Result<Value, BackendError>?:
+    Some(Err(BackendError.runtime_error("{symbol}: argument 0 must be a valid file descriptor", None)))
+
 fn interpreter_io_abi(name: text, args: [Value]) -> Result<Value, BackendError>?:
     if name == "rt_string_data":
         if args.len() != 1: return Some(Err(BackendError.runtime_error("rt_string_data takes one argument", None)))
@@ -190,20 +196,28 @@ fn interpreter_io_abi(name: text, args: [Value]) -> Result<Value, BackendError>?
         match args[1]:
             case Value.Int(v): open_mode = v
             case _: return Some(Err(BackendError.type_error("rt_io_file_open mode must be integer", None)))
+        if open_mode < 0 or open_mode > 3:
+            return Some(Err(BackendError.runtime_error("rt_io_file_open: invalid mode {open_mode}", None)))
         return Some(Ok(Value.Int(io_file_open(open_path, open_mode))))
     if name == "rt_io_file_seek":
         val ints = match interp_abi_ints(name, args, 3):
             case Ok(v): v
             case Err(e): return Some(Err(e))
-        if ints[0] < 0 or ints[2] < 0 or ints[2] > 2:
-            return Some(Ok(Value.Int(-1)))
+        if ints[0] < 0: return _interp_io_fd_error(name)
         if ints[2] == 0 and ints[1] < 0:
-            return Some(Ok(Value.Int(-1)))
+            return Some(Err(BackendError.runtime_error("rt_io_file_seek: negative SEEK_SET offset", None)))
+        val whence = ints[2]
+        if whence < 0 or whence > 2:
+            return Some(Err(BackendError.runtime_error("rt_io_file_seek: invalid whence {whence}", None)))
         return Some(Ok(Value.Int(io_file_seek(ints[0], ints[1], ints[2]))))
     if name == "rt_io_file_read":
         val ints = match interp_abi_ints(name, args, 2):
             case Ok(v): v
             case Err(e): return Some(Err(e))
+        if ints[0] < 0: return _interp_io_fd_error(name)
+        val size = ints[1]
+        if size < 0:
+            return Some(Err(BackendError.runtime_error("rt_io_file_read: size must be non-negative, got {size}", None)))
         match file_read_borrowed_bytes(ints[0], ints[1]):
             case Ok(bytes): return Some(Ok(_interp_abi_byte_array(bytes)))
             case Err(_): return Some(Ok(backend_value_option_v1(None)))
@@ -211,6 +225,7 @@ fn interpreter_io_abi(name: text, args: [Value]) -> Result<Value, BackendError>?
         val ints = match interp_abi_ints(name, args, 1):
             case Ok(v): v
             case Err(e): return Some(Err(e))
+        if ints[0] < 0: return _interp_io_fd_error("rt_io_file_read_all")
         val data_opt = io_file_read_all_binary(ints[0])
         if data_opt.is_none():
             return Some(Ok(backend_value_option_v1(None)))
@@ -219,11 +234,13 @@ fn interpreter_io_abi(name: text, args: [Value]) -> Result<Value, BackendError>?
         val ints = match interp_abi_ints(name, args, 1):
             case Ok(v): v
             case Err(e): return Some(Err(e))
+        if ints[0] < 0: return _interp_io_fd_error("rt_io_file_close")
         return Some(Ok(Value.Bool(io_file_close(ints[0]))))
     if name == "rt_io_file_close_value":
         val ints = match interp_abi_ints(name, args, 1):
             case Ok(v): v
             case Err(e): return Some(Err(e))
+        if ints[0] < 0: return _interp_io_fd_error("rt_io_file_close")
         return Some(Ok(Value.Int(if io_file_close(ints[0]): 1 else: 0)))
     var mode = -1
     if name == "rt_io_file_open_read": mode = 0
