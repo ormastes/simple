@@ -1,0 +1,22 @@
+#!/bin/sh
+set -eu
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+fail() { echo "platform_tool_shards_test: $*" >&2; exit 1; }
+
+# The RC matrix consumes string IDs and must keep the cs alias with its producer.
+shard_plan() {
+  sh "$ROOT/scripts/release/cross-compile-platform-tools.shs" --platform linux-x86_64 \
+    --compiler /bin/true --out /dev/null --dry-run "$@"
+}
+_plan=$(shard_plan --tools caret_devhub --tools-per-job 2)
+printf '%s\n' "$_plan" | grep -Fxq 'TOOL_SHARDS_JSON=[{"id": "1", "tools": "caret,caret_suite,cs"}, {"id": "2", "tools": "devhub"}]' || fail "caret_suite/cs crossed the shard boundary"
+_reverse=$(shard_plan --tools cs,caret_suite --tools-per-job 1)
+printf '%s\n' "$_reverse" | grep -Fxq 'TOOL_SHARDS_JSON=[{"id": "1", "tools": "cs"}, {"id": "2", "tools": "caret_suite"}]' || fail "shard planner reorders explicit tools"
+for _size in 0 5 bad; do
+  if shard_plan --tools core --tools-per-job "$_size" > /dev/null 2>&1; then fail "accepted invalid shard width $_size"; fi
+done
+if shard_plan --tools , --tools-per-job 2 > /dev/null 2>&1; then fail "accepted empty tool selection"; fi
+if shard_plan --tools unknown-c2-tool --tools-per-job 2 > /dev/null 2>&1; then fail "accepted unknown tool"; fi
+grep -Fq -- '--tools-per-job "$INPUT_TOOLS_PER_JOB"' "$ROOT/.github/workflows/platform-wide-tools-rc.yml" || fail "workflow dropped release shard planner"
+
+echo "platform_tool_shards_test: PASS"

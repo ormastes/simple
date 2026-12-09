@@ -4,6 +4,12 @@ Source: [release/1.0.0 at dae46671801b](https://github.com/ormastes/simple/tree/
 
 The [SDN companion](completion_c2_release_literal_reachability_2026-12-09.sdn) records 11 release/workflow roots, 247 inline run steps, 135 action references, 1,773 distinct literal candidate nodes and 2,758 source-step/path edges. These are **source evidence, not an executed process tree**. There are 114 distinct existing literal target paths referenced directly from the run blocks. 205 run blocks have a job or step condition; six contain a textual generated-script/heredoc hint. No selected action row has a relative local-action reference.
 
+### Executed port of the release tool shard planner
+
+The `resolve` job in `.github/workflows/platform-wide-tools-rc.yml` now asks the existing `cross-compile-platform-tools.shs` owner for `--dry-run --tools-per-job N`. Its JSON supplies the cross, Darwin and Windows MSVC job matrices and the per-platform receipt merge. The owner uses POSIX shell builtins to group its resolved tool keys. An adjacent `caret_suite,cs` pair stays together because the build can copy the suite executable to create the alias. The workflow no longer invokes Python for this grouping.
+
+The prior workflow at `f98766763c8724fe7b985eef514460c24a914c5e` supplied the Python comparison body. Thirteen tool selections at all four dispatch widths produced 52 byte-identical JSON outputs, including string shard IDs and the trailing newline. With a common source root the rest of each dry-run report also matched. Offline execution of the changed workflow plan fragment wrote the expected output for two valid selections and left the output empty for four rejected ones. The focused fixture passed with `sh test/01_unit/scripts/platform_tool_shards_test.shs`. The broader platform RC suite stopped in the existing mocked compiler check because this host lacks the Linux AArch64 cross sysroot. The baseline owner reproduced the same error. These runs cover local matrix preparation. Remote CI, cross compilation, packaging and the workflow’s other Python steps remain outside this result. [Pinned evidence and per-case output digests](completion_c2_platform_tool_shards_2026-12-09.sdn)
+
 | Entry workflow | Inline run blocks | Action references | Distinct literal targets in run blocks |
 |---|---:|---:|---:|
 | bootstrap-sanity-evidence | 3 | 1 | 3 |

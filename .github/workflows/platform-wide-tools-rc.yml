@@ -217,11 +217,13 @@ jobs:
           DARWIN_LIST=""
           FILTERED_LIST=""
           WIN_MSVC="false"
+          tools_plan=""
           for p in $(printf '%s' "$PLATFORMS_CSV" | tr ',' ' '); do
             [ "$p" = "simpleos-x86_64" ] && continue
-            sh scripts/release/cross-compile-platform-tools.shs \
+            tools_plan=$(sh scripts/release/cross-compile-platform-tools.shs \
               --platform "$p" --compiler /bin/true --out "/tmp/dry-tools-$p" \
-              --tools "$INPUT_TOOLS" --variant "$INPUT_VARIANT" --dry-run > /tmp/dry-tools-plan.txt
+              --tools "$INPUT_TOOLS" --variant "$INPUT_VARIANT" --dry-run \
+              --tools-per-job "$INPUT_TOOLS_PER_JOB")
             FILTERED_LIST="${FILTERED_LIST:+$FILTERED_LIST,}$p"
             case "$p" in
               darwin-arm64|darwin-x86_64) DARWIN_LIST="${DARWIN_LIST:+$DARWIN_LIST,}$p" ;;
@@ -231,28 +233,8 @@ jobs:
           done
           PLATFORMS_CSV="$FILTERED_LIST"
 
-          # One job cannot build the whole tool list inside the 340-minute cap,
-          # so the resolved list (the same for every platform) is cut into
-          # shards of INPUT_TOOLS_PER_JOB tools; each (platform, shard) is one
-          # job and `publish` merges the shard receipts per platform. `cs` stays
-          # with `caret_suite` because the script alias-copies one from the other.
-          TOOLS_CSV=$(sed -n 's/^TOOLS=//p' /tmp/dry-tools-plan.txt | tail -n 1)
-          [ -n "$TOOLS_CSV" ] || { echo "no tools resolved for --tools '$INPUT_TOOLS'" >&2; exit 1; }
-          SHARDS_JSON=$(python3 - "$TOOLS_CSV" "$INPUT_TOOLS_PER_JOB" <<'PY'
-          import json, sys
-          tools = [t for t in sys.argv[1].split(",") if t]
-          per_job = int(sys.argv[2])
-          shards, cur = [], []
-          for t in tools:
-              if len(cur) >= per_job and not (t == "cs" and cur[-1] == "caret_suite"):
-                  shards.append(cur)
-                  cur = []
-              cur.append(t)
-          if cur:
-              shards.append(cur)
-          print(json.dumps([{"id": str(i + 1), "tools": ",".join(s)} for i, s in enumerate(shards)]))
-          PY
-          )
+          SHARDS_JSON=$(printf '%s\n' "$tools_plan" | sed -n 's/^TOOL_SHARDS_JSON=//p')
+          [ -n "$SHARDS_JSON" ] || { echo "no tool shard plan for --tools '$INPUT_TOOLS'" >&2; exit 1; }
           for _lane in "linux:$LINUX_TAG" "darwin:$DARWIN_TAG" "windows-msvc:$WIN_MSVC_TAG"; do
             case "${_lane#*:}" in
               "$SIMPLE_RC_TAG") ;;
