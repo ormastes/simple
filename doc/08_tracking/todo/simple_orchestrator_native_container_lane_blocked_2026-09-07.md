@@ -402,3 +402,31 @@ Two facts this row must not blur:
 Source note: HTTPS fetching was unavailable in the session that wrote this
 (`HTTPS requires the TLS runtime`), so the two facts above are working knowledge
 plus the measured host probes in this file, not re-verified vendor docs.
+
+## 2026-12-09 — host lane UNBLOCKED by owner (scoped AppArmor profile)
+
+`kernel.apparmor_restrict_unprivileged_userns` stays `1`; the owner authorized a
+scoped sudo action. Loaded `/etc/apparmor.d/runc-simple`:
+
+    abi <abi/4.0>,
+    include <tunables/global>
+    profile runc-simple /usr/bin/runc flags=(unconfined) {
+      userns,
+    }
+
+via `apparmor_parser -r` (removable with `apparmor_parser -R
+/etc/apparmor.d/runc-simple`). Verification:
+
+- Trial bundle from this file (`runc spec --rootless`, static busybox rootfs,
+  args `["/bin/busybox","echo","SIMPLEORCH-CONTAINER-OK"]`):
+  `runc --root /tmp/simpleorch-state run simpleorch-probe` prints
+  **SIMPLEORCH-CONTAINER-OK, exit 0** (previously:
+  `nsexec-1: failed to unshare remaining namespaces: Operation not permitted`).
+- `pipeline_runner_spec.spl` 8/8 PASS on the Rust seed with the
+  available-lane branch (real container receipt, nonce round-trip, cgroup
+  limits read-back) — the blocked branch is no longer taken on this host.
+
+Remaining before this row closes: the 5 ms p95 churn budget (seed interpreter
+~100 ms/op; ext4 fsync floor ~15 ms/attempt) needs the native build plus
+`SIMPLEORCH_CHURN_JOURNAL=memory`; the self-hosted re-run stays gated on the P4
+binary (TODO 882 chain).
