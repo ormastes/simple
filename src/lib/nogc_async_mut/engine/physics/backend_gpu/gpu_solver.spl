@@ -17,34 +17,32 @@ use std.nogc_async_mut.engine.physics.data.constraint.{ContactConstraintSoA}
 use std.nogc_async_mut.engine.physics.backend_gpu.gpu_buffers.{GpuPhysicsBuffers}
 use std.nogc_async_mut.engine.physics.graph.graph_coloring.{ColorAssignment, greedy_color}
 use std.nogc_async_mut.engine.physics.config.{PhysicsConfig2D}
+use std.nogc_sync_mut.ptr.raw.{
+    rt_alloc, rt_free, rt_ptr_read_i64, rt_ptr_write_i64, rt_ptr_write_u8,
+    spl_f64_to_bits, spl_bits_to_f64
+}
 
-# ── CUDA extern bindings ────────────────────────────────────────────────────
-@unsafe(reason: "raw CUDA device/runtime ABI; contract: 0 means the operation failed", capabilities: [ffi])
+# ── CUDA extern bindings (all runtime-backed in cuda_runtime.rs & interp) ──
+@unsafe(reason: "raw CUDA device/runtime ABI; contract: 0 means initialized, non-zero means failure", capabilities: [ffi])
+extern fn rt_cuda_init() -> i64
+@unsafe(reason: "raw CUDA device/runtime ABI; contract: non-positive means the operation failed", capabilities: [ffi])
 extern fn rt_cuda_mem_alloc(size: i64) -> i64
-@unsafe(reason: "raw CUDA device/runtime ABI; contract: 0 means the operation failed", capabilities: [ffi])
-extern fn rt_cuda_mem_free(ptr: i64) -> i64
-@unsafe(reason: "raw CUDA device/runtime ABI; contract: false means the operation failed or was refused", capabilities: [ffi])
-extern fn rt_cuda_memcpy_h2d(dst_device: i64, src_host: [u8], size: i64) -> bool
-@unsafe(reason: "raw CUDA device/runtime ABI; contract: false means the operation failed or was refused", capabilities: [ffi])
-extern fn rt_cuda_memcpy_d2h(dst_host: [u8], src_device: i64, size: i64) -> bool
-@unsafe(reason: "raw CUDA device/runtime ABI; contract: 0 means the operation failed", capabilities: [ffi])
-extern fn rt_cuda_memset(ptr: i64, value: i64, size: i64) -> i64
-@unsafe(reason: "raw CUDA device/runtime ABI; contract: negative means the operation failed", capabilities: [ffi])
-extern fn rt_cuda_module_load_data(ptx: text) -> i64
-@unsafe(reason: "raw CUDA device/runtime ABI; contract: 0 means the operation failed", capabilities: [ffi])
-extern fn rt_cuda_module_get_function(module: i64, func_name: text) -> i64
 @unsafe(reason: "raw CUDA device/runtime ABI; contract: 0 means success, negative means error", capabilities: [ffi])
+extern fn rt_cuda_mem_free(ptr: i64) -> i64
+@unsafe(reason: "raw CUDA device/runtime ABI; contract: 0 means success, negative means error", capabilities: [ffi])
+extern fn rt_cuda_memcpy_htod_array(dst_device: i64, data: [u8], byte_count: i64) -> i64
+@unsafe(reason: "raw CUDA device/runtime ABI; contract: 0 means success, negative means error", capabilities: [ffi])
+extern fn rt_cuda_memcpy_dtoh(dst: i64, src: i64, size: i64) -> i64
+@unsafe(reason: "raw CUDA device/runtime ABI; contract: 0 means success, negative means error", capabilities: [ffi])
+extern fn rt_cuda_memset(ptr: i64, value: i64, size: i64) -> i64
+@unsafe(reason: "raw CUDA device/runtime ABI; contract: non-positive means failure", capabilities: [ffi])
+extern fn rt_cuda_module_load_data_bytes(ptx_ptr: i64, ptx_len: i64) -> i64
+@unsafe(reason: "raw CUDA launch pointer/status ABI; contract: 0 means success, negative means error", capabilities: [ffi])
 extern fn rt_cuda_launch_kernel(module: i64, func_name: text, grid_x: i64, grid_y: i64, grid_z: i64, block_x: i64, block_y: i64, block_z: i64, args_ptr: i64) -> i64
-@unsafe(reason: "raw CUDA device/runtime ABI; contract: negative means the operation failed", capabilities: [ffi])
+@unsafe(reason: "raw CUDA device/runtime ABI; contract: 0 means success, negative means error", capabilities: [ffi])
 extern fn rt_cuda_module_unload(module: i64) -> i64
-@unsafe(reason: "raw CUDA device/runtime ABI; contract: negative means the operation failed", capabilities: [ffi])
+@unsafe(reason: "raw CUDA device/runtime ABI; contract: 0 means success, negative means error", capabilities: [ffi])
 extern fn rt_cuda_sync() -> i64
-@unsafe(reason: "raw host staging allocation ABI; contract: zero means failure", capabilities: [ffi, raw_ptr])
-extern fn rt_alloc(size: i64) -> i64
-@unsafe(reason: "raw host staging release ABI; contract: ownership is caller-established", capabilities: [ffi, raw_ptr])
-extern fn rt_free(ptr: i64)
-@unsafe(reason: "raw pointer offset i64 write ABI; contract: caller establishes allocation bounds", capabilities: [ffi, raw_ptr])
-extern fn rt_ptr_write_i64(ptr: i64, offset: i64, value: i64)
 @unsafe(reason: "raw CUDA device/runtime ABI; contract: negative means creation failed, non-negative is a stream handle", capabilities: [ffi])
 extern fn rt_cuda_stream_create(flags: i64) -> i64
 @unsafe(reason: "raw CUDA device/runtime ABI; contract: 0 means the operation failed", capabilities: [ffi])
@@ -175,7 +173,7 @@ val VELOCITY_KERNEL_PTX: text = """.version 7.0
     .reg .u64  %base_a, %base_b, %base_nx, %base_ny, %base_px, %base_py;
     .reg .u64  %base_vx, %base_vy, %base_wz, %base_im, %base_ii;
     .reg .u64  %base_pen, %base_rest, %base_fric, %base_ln, %base_lt;
-    .reg .u64  %batch_start, %batch_count, %tid, %ci;
+    .reg .u64  %batch_start, %batch_count, %gtid, %ci;
     .reg .f64  %vax, %vay, %vbx, %vby, %wza, %wzb;
     .reg .f64  %ima, %imb, %iia, %iib;
     .reg .f64  %pax, %pay, %pbx, %pby;
@@ -190,16 +188,19 @@ val VELOCITY_KERNEL_PTX: text = """.version 7.0
     .reg .f64  %jt_raw, %old_lt, %new_lt, %jt;
     .reg .pred %p;
     .reg .u64  %offset, %addr;
-    .reg .u32  %tid32;
+    .reg .u32  %tid32, %ctaid32, %ntid32, %gtid32;
 
     mov.u32     %tid32, %tid.x;
+    mov.u32     %ctaid32, %ctaid.x;
+    mov.u32     %ntid32, %ntid.x;
+    mad.lo.u32  %gtid32, %ctaid32, %ntid32, %tid32;
     ld.param.u64 %batch_start, [p_batch_start];
     ld.param.u64 %batch_count, [p_batch_count];
-    cvt.u64.u32 %tid, %tid32;
-    setp.ge.u64 %p, %tid, %batch_count;
+    cvt.u64.u32 %gtid, %gtid32;
+    setp.ge.u64 %p, %gtid, %batch_count;
     @%p bra DONE;
 
-    add.u64     %ci, %tid, %batch_start;
+    add.u64     %ci, %gtid, %batch_start;
 
     // Load pointers
     ld.param.u64 %base_a,    [p_body_a];
@@ -337,7 +338,7 @@ val VELOCITY_KERNEL_PTX: text = """.version 7.0
 
     // apply normal impulse to vel_a, vel_b, ang_vel_a, ang_vel_b
     mul.f64 %jt, %nx, %jn;   // jx
-    mul.f64 %jraw, %ny, %jn; // jy  (reuse %jraw as tmp)
+    mul.f64 %lraw, %ny, %jn; // jy  (reuse %lraw as tmp)
     // vel_a -= (jx*ima, jy*ima);  ang_vel_a -= ra_cn*j*iia
     mul.lo.u64 %offset, %base_a, 8;
     ld.param.u64 %base_vx, [p_vel_x];
@@ -349,7 +350,7 @@ val VELOCITY_KERNEL_PTX: text = """.version 7.0
     st.global.f64 [%addr], %vax;
     add.u64 %addr, %base_vy, %offset;
     ld.global.f64 %vay, [%addr];
-    mul.f64 %tlen, %jraw, %ima;  sub.f64 %vay, %vay, %tlen;
+    mul.f64 %tlen, %lraw, %ima;  sub.f64 %vay, %vay, %tlen;
     st.global.f64 [%addr], %vay;
     add.u64 %addr, %base_wz, %offset;
     ld.global.f64 %wza, [%addr];
@@ -363,7 +364,7 @@ val VELOCITY_KERNEL_PTX: text = """.version 7.0
     st.global.f64 [%addr], %vbx;
     add.u64 %addr, %base_vy, %offset;
     ld.global.f64 %vby, [%addr];
-    mul.f64 %tlen, %jraw, %imb;  add.f64 %vby, %vby, %tlen;
+    mul.f64 %tlen, %lraw, %imb;  add.f64 %vby, %vby, %tlen;
     st.global.f64 [%addr], %vby;
     add.u64 %addr, %base_wz, %offset;
     ld.global.f64 %wzb, [%addr];
@@ -395,22 +396,25 @@ val POSITION_KERNEL_PTX: text = """.version 7.0
 {
     .reg .u64  %base_px, %base_py, %base_im, %base_a, %base_b;
     .reg .u64  %base_nx, %base_ny, %base_pen;
-    .reg .u64  %batch_start, %batch_count, %tid, %ci, %offset, %addr;
+    .reg .u64  %batch_start, %batch_count, %gtid, %ci, %offset, %addr;
     .reg .f64  %baumgarte, %slop, %pen, %nx, %ny;
     .reg .f64  %ima, %imb, %inv_sum, %correction;
     .reg .f64  %pax, %pay, %pbx, %pby, %tmp;
     .reg .u64  %ai, %bi;
     .reg .pred %p;
-    .reg .u32  %tid32;
+    .reg .u32  %tid32, %ctaid32, %ntid32, %gtid32;
 
     mov.u32     %tid32, %tid.x;
+    mov.u32     %ctaid32, %ctaid.x;
+    mov.u32     %ntid32, %ntid.x;
+    mad.lo.u32  %gtid32, %ctaid32, %ntid32, %tid32;
     ld.param.u64 %batch_start, [p_batch_start];
     ld.param.u64 %batch_count, [p_batch_count];
-    cvt.u64.u32 %tid, %tid32;
-    setp.ge.u64 %p, %tid, %batch_count;
+    cvt.u64.u32 %gtid, %gtid32;
+    setp.ge.u64 %p, %gtid, %batch_count;
     @%p bra DONE;
 
-    add.u64     %ci, %tid, %batch_start;
+    add.u64     %ci, %gtid, %batch_start;
     mul.lo.u64  %offset, %ci, 8;
 
     ld.param.u64 %base_pen, [p_pen];
@@ -565,17 +569,91 @@ impl GpuSolver:
             body_cap: 0, constraint_cap: 0
         )
 
+    # ── PTX loading & host-staged array helpers ─────────────────────────────
+    @unsafe(reason: "raw CUDA solver PTX staging and module load ABI", capabilities: [ffi, raw_ptr])
+    fn _load_ptx_module(ptx: text) -> i64:
+        val bytes = ptx.bytes()
+        val n = bytes.len().to_i64()
+        if n <= 0:
+            return -1
+        val staging = rt_alloc(n)
+        if staging == 0:
+            return -2
+        var i: i64 = 0
+        while i < n:
+            rt_ptr_write_u8(staging, i, bytes[i] as i64)
+            i = i + 1
+        val mod_h = rt_cuda_module_load_data_bytes(staging, n)
+        rt_free(staging)
+        mod_h
+
+    fn _push_i64_le(bytes: [u8], bits: i64) -> [u8]:
+        var out = bytes
+        out.push((bits & 255) as u8)
+        out.push(((bits >> 8) & 255) as u8)
+        out.push(((bits >> 16) & 255) as u8)
+        out.push(((bits >> 24) & 255) as u8)
+        out.push(((bits >> 32) & 255) as u8)
+        out.push(((bits >> 40) & 255) as u8)
+        out.push(((bits >> 48) & 255) as u8)
+        out.push(((bits >> 56) & 255) as u8)
+        out
+
+    @unsafe(reason: "raw host staging and CUDA f64 H2D transfer ABI", capabilities: [ffi, raw_ptr])
+    fn _upload_f64_array(dev_ptr: i64, src: [f64], count: i64) -> bool:
+        if dev_ptr <= 0 or count <= 0:
+            return false
+        val byte_n = count * 8
+        var bytes: [u8] = []
+        var i: i64 = 0
+        while i < count:
+            bytes = self._push_i64_le(bytes, spl_f64_to_bits(src[i]))
+            i = i + 1
+        rt_cuda_memcpy_htod_array(dev_ptr, bytes, byte_n) == 0
+
+    @unsafe(reason: "raw host staging and CUDA i64 H2D transfer ABI", capabilities: [ffi, raw_ptr])
+    fn _upload_i64_array(dev_ptr: i64, src: [i64], count: i64) -> bool:
+        if dev_ptr <= 0 or count <= 0:
+            return false
+        val byte_n = count * 8
+        var bytes: [u8] = []
+        var i: i64 = 0
+        while i < count:
+            bytes = self._push_i64_le(bytes, src[i])
+            i = i + 1
+        rt_cuda_memcpy_htod_array(dev_ptr, bytes, byte_n) == 0
+
+    @unsafe(reason: "raw host staging and CUDA f64 D2H transfer ABI", capabilities: [ffi, raw_ptr])
+    fn _download_f64_array(dev_ptr: i64, count: i64) -> ([f64], bool):
+        var out: [f64] = []
+        if dev_ptr <= 0 or count <= 0:
+            return (out, false)
+        val byte_n = count * 8
+        val host_ptr = rt_alloc(byte_n)
+        if host_ptr == 0:
+            return (out, false)
+        val rc = rt_cuda_memcpy_dtoh(host_ptr, dev_ptr, byte_n)
+        if rc == 0:
+            var i: i64 = 0
+            while i < count:
+                out.push(spl_bits_to_f64(rt_ptr_read_i64(host_ptr, i * 8)))
+                i = i + 1
+        rt_free(host_ptr)
+        (out, rc == 0)
+
     # ── Kernel compilation ──────────────────────────────────────────────────
     @unsafe(reason: "raw CUDA solver ownership and dispatch boundary", capabilities: [ffi])
     me ensure_kernels_compiled():
+        if rt_cuda_init() != 0:
+            return
         if self.vel_module <= 0:
-            self.vel_module = rt_cuda_module_load_data(VELOCITY_KERNEL_PTX)
+            self.vel_module = self._load_ptx_module(VELOCITY_KERNEL_PTX)
             if self.vel_module > 0:
-                self.vel_kernel = rt_cuda_module_get_function(self.vel_module, "solve_velocity_batch")
+                self.vel_kernel = self.vel_module
         if self.pos_module <= 0:
-            self.pos_module = rt_cuda_module_load_data(POSITION_KERNEL_PTX)
+            self.pos_module = self._load_ptx_module(POSITION_KERNEL_PTX)
             if self.pos_module > 0:
-                self.pos_kernel = rt_cuda_module_get_function(self.pos_module, "solve_position_batch")
+                self.pos_kernel = self.pos_module
 
     # Stage an [i64] parameter vector into the void** args_ptr expected by
     # rt_cuda_launch_kernel, launch on (module, func_name), and check status.
@@ -631,39 +709,43 @@ impl GpuSolver:
             rt_cuda_mem_alloc(need * 8)
 
     # ── Upload bodies ───────────────────────────────────────────────────────
-    @unsafe(reason: "raw CUDA solver ownership and dispatch boundary", capabilities: [ffi])
-    me upload_bodies(bodies: SolverBodyStore2D):
+    @unsafe(reason: "raw CUDA solver ownership and dispatch boundary", capabilities: [ffi, raw_ptr])
+    me upload_bodies(bodies: SolverBodyStore2D) -> bool:
         val n = bodies.body_count
         if n == 0:
-            return
+            return true
 
         # Grow device buffers if needed
         if n > self.body_cap:
-            self.d_vel_x      = self.ensure_f64_buf(self.d_vel_x,      self.body_cap, n)
-            self.d_vel_y      = self.ensure_f64_buf(self.d_vel_y,      self.body_cap, n)
-            self.d_ang_vel    = self.ensure_f64_buf(self.d_ang_vel,    self.body_cap, n)
-            self.d_pos_x      = self.ensure_f64_buf(self.d_pos_x,      self.body_cap, n)
-            self.d_pos_y      = self.ensure_f64_buf(self.d_pos_y,      self.body_cap, n)
-            self.d_inv_mass   = self.ensure_f64_buf(self.d_inv_mass,   self.body_cap, n)
+            self.d_vel_x       = self.ensure_f64_buf(self.d_vel_x,       self.body_cap, n)
+            self.d_vel_y       = self.ensure_f64_buf(self.d_vel_y,       self.body_cap, n)
+            self.d_ang_vel     = self.ensure_f64_buf(self.d_ang_vel,     self.body_cap, n)
+            self.d_pos_x       = self.ensure_f64_buf(self.d_pos_x,       self.body_cap, n)
+            self.d_pos_y       = self.ensure_f64_buf(self.d_pos_y,       self.body_cap, n)
+            self.d_inv_mass    = self.ensure_f64_buf(self.d_inv_mass,    self.body_cap, n)
             self.d_inv_inertia = self.ensure_f64_buf(self.d_inv_inertia, self.body_cap, n)
+            if (self.d_vel_x <= 0 or self.d_vel_y <= 0 or self.d_ang_vel <= 0 or
+                self.d_pos_x <= 0 or self.d_pos_y <= 0 or
+                self.d_inv_mass <= 0 or self.d_inv_inertia <= 0):
+                return false
             self.body_cap = n
 
-        val byte_n = n * 8
-        rt_cuda_memcpy_h2d(self.d_vel_x,       bodies.vel_x   as [u8], byte_n)
-        rt_cuda_memcpy_h2d(self.d_vel_y,       bodies.vel_y   as [u8], byte_n)
-        rt_cuda_memcpy_h2d(self.d_ang_vel,     bodies.ang_vel as [u8], byte_n)
-        rt_cuda_memcpy_h2d(self.d_pos_x,       bodies.pos_x   as [u8], byte_n)
-        rt_cuda_memcpy_h2d(self.d_pos_y,       bodies.pos_y   as [u8], byte_n)
-        rt_cuda_memcpy_h2d(self.d_inv_mass,    bodies.inv_mass    as [u8], byte_n)
-        rt_cuda_memcpy_h2d(self.d_inv_inertia, bodies.inv_inertia as [u8], byte_n)
+        if not self._upload_f64_array(self.d_vel_x, bodies.vel_x, n): return false
+        if not self._upload_f64_array(self.d_vel_y, bodies.vel_y, n): return false
+        if not self._upload_f64_array(self.d_ang_vel, bodies.ang_vel, n): return false
+        if not self._upload_f64_array(self.d_pos_x, bodies.pos_x, n): return false
+        if not self._upload_f64_array(self.d_pos_y, bodies.pos_y, n): return false
+        if not self._upload_f64_array(self.d_inv_mass, bodies.inv_mass, n): return false
+        if not self._upload_f64_array(self.d_inv_inertia, bodies.inv_inertia, n): return false
         self.buffers.body_count = n
+        true
 
     # ── Upload constraints ──────────────────────────────────────────────────
-    @unsafe(reason: "raw CUDA solver ownership and dispatch boundary", capabilities: [ffi])
-    me upload_constraints(constraints: ContactConstraintSoA):
+    @unsafe(reason: "raw CUDA solver ownership and dispatch boundary", capabilities: [ffi, raw_ptr])
+    me upload_constraints(constraints: ContactConstraintSoA) -> bool:
         val n = constraints.count
         if n == 0:
-            return
+            return true
 
         if n > self.constraint_cap:
             self.d_body_a      = self.ensure_i64_buf(self.d_body_a,      self.constraint_cap, n)
@@ -677,22 +759,29 @@ impl GpuSolver:
             self.d_friction    = self.ensure_f64_buf(self.d_friction,    self.constraint_cap, n)
             self.d_lambda_n    = self.ensure_f64_buf(self.d_lambda_n,    self.constraint_cap, n)
             self.d_lambda_t    = self.ensure_f64_buf(self.d_lambda_t,    self.constraint_cap, n)
+            if (self.d_body_a <= 0 or self.d_body_b <= 0 or
+                self.d_nx <= 0 or self.d_ny <= 0 or
+                self.d_px <= 0 or self.d_py <= 0 or
+                self.d_penetration <= 0 or self.d_restitution <= 0 or
+                self.d_friction <= 0 or self.d_lambda_n <= 0 or self.d_lambda_t <= 0):
+                return false
             self.constraint_cap = n
 
-        val byte_n  = n * 8
-        rt_cuda_memcpy_h2d(self.d_body_a,      constraints.body_a      as [u8], byte_n)
-        rt_cuda_memcpy_h2d(self.d_body_b,      constraints.body_b      as [u8], byte_n)
-        rt_cuda_memcpy_h2d(self.d_nx,          constraints.normal_x    as [u8], byte_n)
-        rt_cuda_memcpy_h2d(self.d_ny,          constraints.normal_y    as [u8], byte_n)
-        rt_cuda_memcpy_h2d(self.d_px,          constraints.point_x     as [u8], byte_n)
-        rt_cuda_memcpy_h2d(self.d_py,          constraints.point_y     as [u8], byte_n)
-        rt_cuda_memcpy_h2d(self.d_penetration, constraints.penetration as [u8], byte_n)
-        rt_cuda_memcpy_h2d(self.d_restitution, constraints.restitution as [u8], byte_n)
-        rt_cuda_memcpy_h2d(self.d_friction,    constraints.friction    as [u8], byte_n)
+        val byte_n = n * 8
+        if not self._upload_i64_array(self.d_body_a, constraints.body_a, n): return false
+        if not self._upload_i64_array(self.d_body_b, constraints.body_b, n): return false
+        if not self._upload_f64_array(self.d_nx, constraints.normal_x, n): return false
+        if not self._upload_f64_array(self.d_ny, constraints.normal_y, n): return false
+        if not self._upload_f64_array(self.d_px, constraints.point_x, n): return false
+        if not self._upload_f64_array(self.d_py, constraints.point_y, n): return false
+        if not self._upload_f64_array(self.d_penetration, constraints.penetration, n): return false
+        if not self._upload_f64_array(self.d_restitution, constraints.restitution, n): return false
+        if not self._upload_f64_array(self.d_friction, constraints.friction, n): return false
         # lambda arrays are zero-initialised on device each solve step
-        rt_cuda_memset(self.d_lambda_n, 0, byte_n)
-        rt_cuda_memset(self.d_lambda_t, 0, byte_n)
+        if rt_cuda_memset(self.d_lambda_n, 0, byte_n) != 0: return false
+        if rt_cuda_memset(self.d_lambda_t, 0, byte_n) != 0: return false
         self.buffers.constraint_count = n
+        true
 
     # ── Velocity solve dispatch ─────────────────────────────────────────────
     # One kernel launch per color batch; each thread solves one constraint.
@@ -745,9 +834,9 @@ impl GpuSolver:
                 val batch_count = coloring.batch_counts[color]
                 if batch_count > 0:
                     val grid_x = (batch_count + BLOCK - 1) / BLOCK
-                    # Pack baumgarte and slop as i64 bit-patterns for args array
-                    val baumgarte_bits = self.baumgarte as i64
-                    val slop_bits = self.slop as i64
+                    # Pack IEEE-754 f64 bit-patterns for args array
+                    val baumgarte_bits = spl_f64_to_bits(self.baumgarte)
+                    val slop_bits = spl_f64_to_bits(self.slop)
                     val args: [i64] = [
                         self.d_pos_x, self.d_pos_y,
                         self.d_inv_mass,
@@ -771,17 +860,30 @@ impl GpuSolver:
 
     # ── Download results ────────────────────────────────────────────────────
     # Copy modified velocity and position arrays back to CPU SolverBodyStore2D.
-    @unsafe(reason: "raw CUDA solver ownership and dispatch boundary", capabilities: [ffi])
-    me download_results(bodies: SolverBodyStore2D):
+    @unsafe(reason: "raw CUDA solver ownership and dispatch boundary", capabilities: [ffi, raw_ptr])
+    me download_results(bodies: SolverBodyStore2D) -> bool:
         val n = self.buffers.body_count
         if n == 0:
-            return
-        val byte_n = n * 8
-        rt_cuda_memcpy_d2h(bodies.vel_x   as [u8], self.d_vel_x,    byte_n)
-        rt_cuda_memcpy_d2h(bodies.vel_y   as [u8], self.d_vel_y,    byte_n)
-        rt_cuda_memcpy_d2h(bodies.ang_vel as [u8], self.d_ang_vel,  byte_n)
-        rt_cuda_memcpy_d2h(bodies.pos_x   as [u8], self.d_pos_x,    byte_n)
-        rt_cuda_memcpy_d2h(bodies.pos_y   as [u8], self.d_pos_y,    byte_n)
+            return true
+        val (vx, ok_vx) = self._download_f64_array(self.d_vel_x, n)
+        if not ok_vx: return false
+        val (vy, ok_vy) = self._download_f64_array(self.d_vel_y, n)
+        if not ok_vy: return false
+        val (wz, ok_wz) = self._download_f64_array(self.d_ang_vel, n)
+        if not ok_wz: return false
+        val (px, ok_px) = self._download_f64_array(self.d_pos_x, n)
+        if not ok_px: return false
+        val (py, ok_py) = self._download_f64_array(self.d_pos_y, n)
+        if not ok_py: return false
+        var i: i64 = 0
+        while i < n:
+            bodies.vel_x[i] = vx[i]
+            bodies.vel_y[i] = vy[i]
+            bodies.ang_vel[i] = wz[i]
+            bodies.pos_x[i] = px[i]
+            bodies.pos_y[i] = py[i]
+            i = i + 1
+        true
 
     # ── Top-level solve ─────────────────────────────────────────────────────
     @unsafe(reason: "orchestrates unverified raw CUDA solver operations", capabilities: [ffi, raw_ptr])
@@ -792,13 +894,15 @@ impl GpuSolver:
         self.ensure_kernels_compiled()
         if self.vel_module <= 0 or self.pos_module <= 0:
             return
-        self.upload_bodies(bodies)
-        self.upload_constraints(constraints)
+        if not self.upload_bodies(bodies):
+            return
+        if not self.upload_constraints(constraints):
+            return
         if not self.dispatch_velocity_solve(coloring):
             return
         if not self.dispatch_position_solve(coloring):
             return
-        self.download_results(bodies)
+        _ = self.download_results(bodies)
 
     # ── Cleanup ─────────────────────────────────────────────────────────────
     @unsafe(reason: "raw CUDA solver ownership and dispatch boundary", capabilities: [ffi])
