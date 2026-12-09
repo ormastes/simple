@@ -660,6 +660,49 @@ impl LlvmBackend {
                 };
                 Ok(result.into())
             }
+            (inkwell::values::BasicValueEnum::IntValue(_), inkwell::values::BasicValueEnum::FloatValue(_))
+            | (inkwell::values::BasicValueEnum::FloatValue(_), inkwell::values::BasicValueEnum::IntValue(_))
+                if matches!(
+                    op,
+                    BinOp::Add
+                        | BinOp::Sub
+                        | BinOp::Mul
+                        | BinOp::Div
+                        | BinOp::Mod
+                        | BinOp::Pow
+                        | BinOp::Lt
+                        | BinOp::LtEq
+                        | BinOp::Gt
+                        | BinOp::GtEq
+                ) =>
+            {
+                // Mixed int/float arithmetic or comparison (`n + 0.5`,
+                // `5 * 2.5`, `n < 2.5`): promote the integer side to float
+                // and operate in float, like the interpreter and Cranelift
+                // (`coerce_binop_operands`). The arm below used to fptosi the
+                // float and do INTEGER math (`5 * 2.5` = 10), then the f64
+                // result slot bitcast that integer word into a denormal.
+                // `==` / `!=` stay on `rt_native_eq` below: the interpreter answers
+                // `5 == 5.0` false (no numeric promotion for equality).
+                // The integer side's MIR type decides how it becomes a float:
+                // an integer type converts (sitofp, uitofp when unsigned), an
+                // f32/f64 type is that float's ABI bits (bitcast back).
+                // doc/08_tracking/bug/llvm_f64_to_int_returns_ieee_bits_2026-12-09.md
+                let (left, right) = match (left, right) {
+                    (inkwell::values::BasicValueEnum::IntValue(l), inkwell::values::BasicValueEnum::FloatValue(r)) => {
+                        (self.mixed_int_operand_to_float(l, lhs_type, r.get_type(), builder)?.into(), right)
+                    }
+                    (inkwell::values::BasicValueEnum::FloatValue(l), inkwell::values::BasicValueEnum::IntValue(r)) => {
+                        (left, self.mixed_int_operand_to_float(r, rhs_type, l.get_type(), builder)?.into())
+                    }
+                    _ => unreachable!("guarded by the mixed int/float pattern"),
+                };
+                let float_ty = |ty: Option<TypeId>| match ty {
+                    Some(TypeId::F32) => Some(TypeId::F32),
+                    _ => Some(TypeId::F64),
+                };
+                self.compile_binop(op, left, right, builder, module, None, float_ty(lhs_type), float_ty(rhs_type))
+            }
             _ => {
                 // Mixed types: cast both to i64 and operate as integers
                 let i64_type = self.runtime_int_type();
@@ -795,6 +838,46 @@ impl LlvmBackend {
                 Ok(result.into())
             }
         }
+    }
+
+    /// The integer operand of a mixed int/float binop, as a float of
+    /// `float_type`'s width. `ty` is the operand's MIR type: a float type means
+    /// the word is that float's ABI bits; otherwise it is an integer value
+    /// (signed unless the type says unsigned; an i1 is a bool, 0 or 1).
+    #[cfg(feature = "llvm")]
+    fn mixed_int_operand_to_float(
+        &self,
+        value: inkwell::values::IntValue<'static>,
+        ty: Option<crate::hir::TypeId>,
+        float_type: inkwell::types::FloatType<'static>,
+        builder: &Builder<'static>,
+    ) -> Result<inkwell::values::FloatValue<'static>, CompileError> {
+        use crate::hir::TypeId;
+        let width = value.get_type().get_bit_width();
+        let context = self.context_ref();
+        if matches!(ty, Some(TypeId::F32 | TypeId::F64)) && (width == 32 || width == 64) {
+            let carrier = if width == 32 { context.f32_type() } else { context.f64_type() };
+            let float = builder
+                .build_bit_cast(value, carrier, "mixed_float_bits")
+                .map_err(|e| crate::error::factory::llvm_build_failed("mixed float bits", &e))?
+                .into_float_value();
+            if float.get_type() == float_type {
+                return Ok(float);
+            }
+            return if carrier == context.f32_type() {
+                builder.build_float_ext(float, float_type, "mixed_fpext")
+            } else {
+                builder.build_float_trunc(float, float_type, "mixed_fptrunc")
+            }
+            .map_err(|e| crate::error::factory::llvm_build_failed("mixed float width", &e));
+        }
+        let unsigned = width == 1 || matches!(ty, Some(TypeId::U8 | TypeId::U16 | TypeId::U32 | TypeId::U64 | TypeId::BOOL));
+        if unsigned {
+            builder.build_unsigned_int_to_float(value, float_type, "mixed_uitofp")
+        } else {
+            builder.build_signed_int_to_float(value, float_type, "mixed_sitofp")
+        }
+        .map_err(|e| crate::error::factory::llvm_build_failed("mixed int to float", &e))
     }
 
     /// Coerce a value to an integer type for mixed-type operations
