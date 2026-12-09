@@ -209,16 +209,7 @@ impl<'a> MirLowerer<'a> {
                             _ => None,
                         };
                         if let Some(helper) = helper {
-                            return self.with_func(|func, current_block| {
-                                let dest = func.new_vreg();
-                                let block = func.block_mut(current_block).unwrap();
-                                block.instructions.push(MirInst::Call {
-                                    dest: Some(dest),
-                                    target: crate::mir::CallTarget::from_name(helper),
-                                    args: vec![left_reg, right_reg],
-                                });
-                                dest
-                            });
+                            return self.emit_any_helper_releasing(helper, left, right, left_reg, right_reg, None);
                         }
                     }
                     // Exactly one `ANY` side in a float-capable op: the any
@@ -258,21 +249,17 @@ impl<'a> MirLowerer<'a> {
                             _ => None,
                         };
                         if let (true, Some(helper)) = (numeric, helper) {
-                            if left_is_any {
+                            let boxed = if left_is_any {
                                 right_reg = self.box_arg_for_any_param(right_reg, right)?;
+                                right_reg
                             } else {
                                 left_reg = self.box_arg_for_any_param(left_reg, left)?;
-                            }
-                            return self.with_func(|func, current_block| {
-                                let dest = func.new_vreg();
-                                let block = func.block_mut(current_block).unwrap();
-                                block.instructions.push(MirInst::Call {
-                                    dest: Some(dest),
-                                    target: crate::mir::CallTarget::from_name(helper),
-                                    args: vec![left_reg, right_reg],
-                                });
-                                dest
-                            });
+                                left_reg
+                            };
+                            // Todo 1124: a float side was boxed (`BoxFloat`)
+                            // solely for this helper: free it right after.
+                            let boxed = matches!(concrete.ty, TypeId::F32 | TypeId::F64).then_some(boxed);
+                            return self.emit_any_helper_releasing(helper, left, right, left_reg, right_reg, boxed);
                         }
                     }
                     // Float-ness comes from a concrete side when there is one;
@@ -421,16 +408,7 @@ impl<'a> MirLowerer<'a> {
             // go through rt_string_concat, integers use arithmetic addition.
             // This matches the interpreter's BinOp::Add runtime dispatch on Value.
             if op == BinOp::Add && left.ty == TypeId::ANY && right.ty == TypeId::ANY {
-                return self.with_func(|func, current_block| {
-                    let dest = func.new_vreg();
-                    let block = func.block_mut(current_block).unwrap();
-                    block.instructions.push(MirInst::Call {
-                        dest: Some(dest),
-                        target: crate::mir::CallTarget::from_name("rt_any_add"),
-                        args: vec![left_reg, right_reg],
-                    });
-                    dest
-                });
+                return self.emit_any_helper_releasing("rt_any_add", left, right, left_reg, right_reg, None);
             }
 
             // `text * int` / `int * text` is repetition (interpreter BinOp::Mul).
@@ -1207,6 +1185,80 @@ impl<'a> MirLowerer<'a> {
                 target: crate::mir::CallTarget::from_name("rt_string_concat"),
                 args: vec![a, b],
             });
+            dest
+        })
+    }
+}
+
+impl<'a> MirLowerer<'a> {
+    /// `rt_any_*(left, right)` (none of them keeps an operand), then -- todo
+    /// 1124 -- `rt_float_release_fresh` of each box made solely for it: the
+    /// `BoxFloat` of a concrete f64 side (`boxed`), and an `any` operand that
+    /// is itself `+ - * / %` arithmetic whose `rt_any_*` result was just
+    /// emitted in this block (`(x * 0.5) + 1.0`: the inner product). The
+    /// runtime refuses anything but an unshared `HeapFloat`, so an int or text
+    /// result passes through untouched.
+    pub(super) fn emit_any_helper_releasing(
+        &mut self,
+        helper: &str,
+        left: &HirExpr,
+        right: &HirExpr,
+        left_reg: VReg,
+        right_reg: VReg,
+        boxed: Option<VReg>,
+    ) -> MirLowerResult<VReg> {
+        let release = self.struct_releases;
+        let fresh_operand = |expr: &HirExpr| {
+            expr.ty == TypeId::ANY
+                && matches!(
+                    &expr.kind,
+                    HirExprKind::Binary {
+                        op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod,
+                        ..
+                    }
+                )
+        };
+        let operand_candidates: Vec<VReg> = [(left, left_reg), (right, right_reg)]
+            .into_iter()
+            .filter(|(expr, _)| release && fresh_operand(expr))
+            .map(|(_, reg)| reg)
+            .collect();
+        self.with_func(|func, current_block| {
+            let block = func.block_mut(current_block).unwrap();
+            let made_here = |reg: VReg| {
+                block.instructions.iter().any(|inst| {
+                    matches!(
+                        inst,
+                        MirInst::Call { dest: Some(d), target, .. }
+                            if *d == reg
+                                && matches!(
+                                    target.name(),
+                                    "rt_any_add" | "rt_any_sub" | "rt_any_mul" | "rt_any_div" | "rt_any_mod"
+                                )
+                    )
+                })
+            };
+            let mut frees: Vec<VReg> = operand_candidates.into_iter().filter(|reg| made_here(*reg)).collect();
+            if release {
+                frees.extend(boxed);
+            }
+            if left_reg == right_reg {
+                frees.dedup();
+            }
+            let dest = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::Call {
+                dest: Some(dest),
+                target: crate::mir::CallTarget::from_name(helper),
+                args: vec![left_reg, right_reg],
+            });
+            for reg in frees {
+                block.instructions.push(MirInst::Call {
+                    dest: None,
+                    target: crate::mir::CallTarget::from_name("rt_float_release_fresh"),
+                    args: vec![reg],
+                });
+            }
             dest
         })
     }

@@ -1,0 +1,86 @@
+# WP-26 application-family packs — owner gaps (2026-12-09)
+
+Two §15 application families were assembled as domain packs from existing
+owners only (`src/app/domain_packs/personal_finance/`,
+`src/app/domain_packs/logistics_inventory/`). Where a workflow step has no
+owner, the step was NOT built; the scenario stays red as an in-development spec.
+
+## Gap 1 — journal has no posting date (personal finance month-end)
+
+- Where: `src/lib/nogc_sync_mut/enterprise_gl/gl.spl:88` (`gl_setup`: the
+  `journal` table is `tenant_id, order_id, account, side, amount_cents`) and
+  `gl.spl:336` (`gl_append_lines` writes no date). `gl_post_pair`
+  (`gl.spl:362`) uses `posted_at_epoch` only for the period lock. The same
+  limitation is documented in `src/lib/nogc_sync_mut/enterprise_finance/reporting.spl`
+  ("Known limitation").
+- Effect: the monthly reconciliation report can only use the as-of-now
+  checking balance. Reconciling November after a December posting reports a
+  difference of −90000 cents instead of 0, and ledger items posted in the month
+  but absent from the bank statement (uncleared items) cannot be listed.
+- Red spec: `test/01_unit/app/universal_platform/personal_finance_month_end_spec.spl`
+  (`@tag:in-development`; measured: `expected 170000 to equal 260000`,
+  `expected -90000 to equal 0`).
+- Unblock: the store/GL owner adds a per-row posting epoch to the journal (a
+  migration owned by the GL lane) and an as-of balance read
+  (`gl_account_balance_as_of(store, tenant, account, epoch)`); the pack then
+  passes the statement's month-end epoch. Promote the spec when it passes.
+
+## Gap 2 — shipping never consumes stock (logistics on-hand count)
+
+- Where: `src/lib/nogc_sync_mut/enterprise_inventory/inventory.spl:17-31`
+  (movement reasons are only `inv-receive`, `inv-reserve`, `inv-adjust`; no
+  issue / reservation-release movement) and
+  `src/lib/nogc_sync_mut/enterprise_fulfillment/shipments.spl:119-204`
+  (create / dispatch / deliver never touch `inv_moves`, and `shipment_create`
+  does not check stock or a reservation).
+- Effect: receive 10 → reserve 4 → ship 4 leaves on_hand 10, reserved 4,
+  available 6 (oracle: 6 / 0 / 6). An admin `stock_adjust(-4)` is not a
+  substitute: it is an audited correction, and the reservation would stay
+  outstanding (available 2).
+- Red spec: `test/01_unit/app/universal_platform/logistics_ship_on_hand_spec.spl`
+  (`@tag:in-development`; measured: `expected 10 to equal 6`,
+  `expected 4 to equal 0`).
+- Unblock: the inventory owner adds a guarded `stock_issue` (an `inv-issue`
+  movement that lowers on-hand and consumes the matching reservation), and the
+  fulfillment owner (or the pack's `ship_order`) calls it at dispatch. Promote
+  the spec when it passes.
+
+## Gap 3 — inventory has no session-checked read
+
+- Where: `src/lib/nogc_sync_mut/enterprise_inventory/inventory.spl:85-110`
+  (`stock_on_hand` / `stock_reserved` / `stock_available` take a bare
+  `tenant_id`; unlike `enterprise_gl.gl_account_balance` there is no
+  session-gated variant).
+- Effect: any caller of the owner can read any tenant's stock. The pack's
+  `count_on_hand` gates itself (session_valid + `proc.po.receive`) and reads
+  with the session's tenant; spec `logistics_inventory_pack_spec.spl`
+  "refuses the stock count to a viewer and to a session of another tenant".
+- Unblock: the inventory owner adds a session-checked read; the pack then
+  calls it instead of gating locally.
+
+Also: the GL owner has no read action, so `reconcile_month` gates on the
+finance posting grant (`gl.journal.post`: admin, finance).
+
+## Ownership note (for ADR-008 follow-up)
+
+`inventory_stock` was registered as owned by `enterprise_inventory/inventory.spl`.
+`src/lib/nogc_sync_mut/enterprise_transfer/transfer.spl` keeps its own
+per-location movement ledger (`xfer_moves`, `location_on_hand`) and
+`enterprise_warehouse/warehouse.spl` keeps bin-level lots; the warehouse
+docstring already defers aggregate on-hand to `enterprise_inventory`. Whether
+transfer should post into the inventory ledger (making it a non-owner
+candidate on the row) is an ADR-008 decision, not made here.
+
+## Fixed in this change
+
+- DPK-007 bypass: an indented repeat of a pack key (`provides: []` then
+  `  provides: [search_fts]`) overrode the first value without a duplicate
+  refusal, because `_top_level_keys` skipped indented lines
+  (`src/lib/nogc_sync_mut/domain_pack/manifest.spl:~73`). Keys are now read
+  from trimmed lines. Spec: `domain_pack_sdk_spec.spl` step "An indented repeat
+  of a key is refused too" (red before: only the DPK-003 for search_fts was
+  reported; green after).
+- False DPK-007 from a quoted continuation item containing a colon
+  (`provides: [\n  "a: b",\n  "a: c"\n]`): text before the colon is now a key
+  only if it has no quote, space, `[` or `,`. Spec: `domain_pack_sdk_spec.spl`
+  step "A quoted list item containing a colon ..." (red before: 1 DPK-007).

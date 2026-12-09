@@ -1,0 +1,51 @@
+"""
+# Library lending — workflows of the WP-25 proving domain pack
+
+Pure composition over existing owners (manifest: `pack.sdn`):
+- a book copy is an `exclusive-unit` reservable resource and a loan is a
+  confirmed booking on it (`std.nogc_sync_mut.enterprise_booking`), so the
+  invariant `copy_single_active_loan` is the booking owner's overlap rule;
+- a late fee is a balanced two-line entry posted to the one journal owner
+  (`std.nogc_sync_mut.enterprise_gl`), so `late_fee_journal_balanced` is the
+  GL owner's balance rule. No store, auth or ledger code lives here.
+"""
+
+use std.nogc_sync_mut.enterprise_store.store.{EnterpriseStore}
+use std.nogc_sync_mut.enterprise_sale.foundation.{
+    TenantContext, ActorContext, SessionContext, CommandEnvelope, CommandResult
+}
+use std.nogc_sync_mut.enterprise_booking.booking.{
+    booking_setup, booking_create_resource, booking_hold, booking_confirm, booking_cancel, booking_status
+}
+use std.nogc_sync_mut.enterprise_gl.gl.{gl_setup, gl_post, GlLine}
+
+fn lending_setup(store: EnterpriseStore) -> bool:
+    booking_setup(store) and gl_setup(store)
+
+fn lending_register_copy(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, copy_id: text) -> CommandResult:
+    booking_create_resource(store, session, tenant, who, copy_id, "exclusive-unit", 0, "")
+
+# Workflow lend_copy: hold then confirm the copy for [start_epoch, due_epoch).
+fn lend_copy(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, loan_id: text, copy_id: text, start_epoch: i64, due_epoch: i64, now_epoch: i64) -> CommandResult:
+    val ttl = due_epoch - now_epoch
+    val hold = booking_hold(store, session, tenant, who, envelope, loan_id, copy_id, start_epoch, due_epoch, 1, "", now_epoch, ttl)
+    if hold.reason != "accepted":
+        return hold
+    val confirm_env = CommandEnvelope(request_id: envelope.request_id + ":confirm", idempotency_key: envelope.idempotency_key + ":confirm", action: "booking.confirm", payload: envelope.payload)
+    val confirmed = booking_confirm(store, session, tenant, who, confirm_env, loan_id, now_epoch)
+    if confirmed.reason != "accepted" and confirmed.reason != "duplicate-key":
+        # Never leave a live hold blocking the copy when the loan was not made.
+        val release_env = CommandEnvelope(request_id: envelope.request_id + ":release", idempotency_key: envelope.idempotency_key + ":release", action: "booking.cancel", payload: envelope.payload)
+        booking_cancel(store, session, tenant, who, release_env, loan_id)
+    confirmed
+
+fn loan_status(store: EnterpriseStore, tenant_id: text, loan_id: text) -> text:
+    booking_status(store, tenant_id, loan_id)
+
+# Workflow charge_late_fee: debit the member's receivable, credit fee income.
+# A zero or negative amount is refused by the GL owner (malformed line).
+fn charge_late_fee(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, fee_id: text, member_id: text, amount_cents: i64) -> CommandResult:
+    val lines = [
+        GlLine(account: "member_receivable:" + member_id, debit_cents: amount_cents, credit_cents: 0),
+        GlLine(account: "late_fee_income", debit_cents: 0, credit_cents: amount_cents)]
+    gl_post(store, session, tenant, who, envelope, fee_id, lines)
